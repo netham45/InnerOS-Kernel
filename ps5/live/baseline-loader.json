@@ -1,0 +1,17 @@
+{
+  "idle_process_counts": [
+    79,
+    80,
+    81,
+    82,
+    83,
+    84
+  ],
+  "resident": {},
+  "observed": "2026-11-19 read-only `console.py ps` (artifacts/ps5-loader-review/console-ps-readonly-20261119.json): 82 processes; elfldr.elf pid 81, pldmgr.elf pid 83 and payload.elf pid 85 are daemons; no module_loader process. 83 is INFERRED (82 plus the transient SceNKWebProcess, as 80/81 in baseline.json). payload.elf is the user's hypervisor-defeat payload (user answer relayed by Main, 2026-11-19).",
+  "confirmed_by": "user 2026-11-19 (payload.elf = HV-defeat payload); idle counts 80/81 of the 2026-11-19 post-restart boot confirmed by Main; 79 observed on the 17:4x boot (same resident set), added by Ps5Loader",
+  "companions": {
+    "ftpsrv-ps5.elf": 1
+  },
+  "companions_note": "ftpsrv-ps5.elf = the user's own FTP server payload (/data/pldmgr/payloads/ftpsrv), listed by Payload Manager; launched by console.py ensure_ftp() only when FTP 2121 is closed (it was closed on this boot); harmless resident utility, shifts the idle counts by one. Added by Ps5Loader on Main's instruction 2026-11-19 (find the upload route in the repo)."
+}

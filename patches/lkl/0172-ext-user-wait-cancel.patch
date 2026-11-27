@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000172 Mon Sep 17 00:00:00 2001
+From: Nathan Ladwig <netham45@gmail.com>
+Date: Wed, 21 Oct 2026 00:00:00 +0000
+Subject: [PATCH] lkl: cancel terminal external-user waits
+
+A Linux PID 1 may legitimately block or ignore the supervisor's teardown
+signal while it is sleeping in wait4 or waitid.  Give terminal external-user
+teardown an explicit cancellation path which wakes the active wait, lets the
+kernel remove its wait-queue entry, and returns ECANCELED to the host dispatch
+without publishing a guest syscall result.  The caller must retire the stopped
+native endpoint rather than resume it.
+---
+ arch/lkl/Makefile                         |  3 +-
+ arch/lkl/include/asm/external_tasks.h     |  3 ++
+ arch/lkl/kernel/ext_user/entry.c          |  2 ++
+ arch/lkl/kernel/external_tasks.c          | 48 ++++++++++++++++++++++++
+ kernel/exit.c                             | 10 +++++
+ tools/lkl/include/lkl_external_task.h     | 11 ++++++
+ 6 files changed, 76 insertions(+), 1 deletion(-)
+
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -88,7 +88,8 @@ LKL_ENTRY_POINTS := lkl_start_kernel lkl_sys_halt lkl_syscall lkl_trigger_irq \
+ 	lkl_external_task_clone_tid lkl_external_task_set_tid_address \
+ 	lkl_external_task_set_robust_list lkl_external_task_get_robust_list \
+ 	lkl_external_task_exit_prepare lkl_external_task_exit_group \
+-	lkl_external_task_wait4 lkl_external_task_waitid \
++	lkl_external_task_wait4 lkl_external_task_waitid \
++	lkl_external_task_cancel_wait \
+ 	lkl_external_task_alarm lkl_external_task_vfork_wait \
+ 	lkl_external_task_vfork_cancel lkl_external_task_exec_detach \
+ 	lkl_external_task_set_proc_image lkl_external_proc_set_cpuinfo
+diff --git a/arch/lkl/include/asm/external_tasks.h b/arch/lkl/include/asm/external_tasks.h
+--- a/arch/lkl/include/asm/external_tasks.h
++++ b/arch/lkl/include/asm/external_tasks.h
+@@ -45,6 +45,9 @@ int lkl_external_task_wait4(struct lkl_external_task *parent, int pid,
+ int lkl_external_task_waitid(struct lkl_external_task *parent, int which,
+ 			     int id, int options,
+ 			     struct lkl_external_wait_result *result);
++int lkl_external_task_cancel_wait(struct lkl_external_task *task);
++bool lkl_external_task_wait_cancel_pending(void);
++bool lkl_external_task_finish_wait_cancel(struct lkl_external_task *task);
+ 
+ #define LKL_EXTERNAL_PROC_PATH_MAX 256
+ struct lkl_external_proc_map {
+diff --git a/arch/lkl/kernel/ext_user/entry.c b/arch/lkl/kernel/ext_user/entry.c
+--- a/arch/lkl/kernel/ext_user/entry.c
++++ b/arch/lkl/kernel/ext_user/entry.c
+@@ -472,6 +472,8 @@ static long lkl_ext_finish_user(struct lkl_external_task *handle,
+ 
+ 	if (irqs_disabled())
+ 		local_irq_enable();
++	if (lkl_external_task_finish_wait_cancel(handle))
++		return -ECANCELED;
+ 	lkl_ext_regs_from_pt(regs, &task->thread.regs, &task->thread);
+ 	action = lkl_ext_user_post_syscall(handle, regs);
+ 	if (action)
+diff --git a/arch/lkl/kernel/external_tasks.c b/arch/lkl/kernel/external_tasks.c
+--- a/arch/lkl/kernel/external_tasks.c
++++ b/arch/lkl/kernel/external_tasks.c
+@@ -244,6 +244,7 @@ struct lkl_external_task {
+ 	struct lkl_external_tid_ops tid_ops;
+ 	u64 tid_cookie;
+ 	bool tid_registered;
++	bool wait_cancel_pending;
+ 	bool ext_user;
+ #ifdef CONFIG_LKL_EXT_USER
+ 	struct completion ext_user_vfork_done;
+@@ -4345,6 +4346,53 @@ int lkl_external_task_wait4(struct lkl_external_task *parent,
+ 					options | WEXITED, result);
+ }
+ 
++int lkl_external_task_cancel_wait(struct lkl_external_task *handle)
++{
++	int ret = validate_handle(handle);
++
++	if (ret)
++		return ret;
++	ret = external_cpu_get();
++	if (ret < 0)
++		return ret;
++#ifdef CONFIG_LKL_EXT_USER
++	/* The owner is suspended in an external syscall.  Waking the Linux task
++	 * lets do_wait() remove its wait-queue entry before the host dispatch is
++	 * completed as cancelled.  No guest register image may be resumed. */
++	if (!handle->task->thread.ext_user_active ||
++	    handle->task->thread.ext_user_task != handle ||
++	    !handle->task->thread.ext_user_is_syscall) {
++		ret = -EAGAIN;
++		goto out;
++	}
++	WRITE_ONCE(handle->wait_cancel_pending, true);
++	wake_up_process(handle->task);
++	ret = 0;
++#else
++	ret = -EOPNOTSUPP;
++#endif
++out:
++	lkl_cpu_put();
++	return ret;
++}
++
++bool lkl_external_task_wait_cancel_pending(void)
++{
++	struct lkl_external_task *handle = current->thread.ext_user_task;
++
++	return current->thread.ext_user_active && handle &&
++		READ_ONCE(handle->wait_cancel_pending);
++}
++
++bool lkl_external_task_finish_wait_cancel(struct lkl_external_task *handle)
++{
++	if (validate_handle(handle) || require_bound(handle) ||
++	    !READ_ONCE(handle->wait_cancel_pending))
++		return false;
++	WRITE_ONCE(handle->wait_cancel_pending, false);
++	return true;
++}
++
+ int lkl_external_task_rollback(struct lkl_external_task *handle)
+ {
+ 	struct lkl_task_binding *binding;
+diff --git a/kernel/exit.c b/kernel/exit.c
+--- a/kernel/exit.c
++++ b/kernel/exit.c
+@@ -56,6 +56,10 @@
+ #include <linux/perf_event.h>
+ #include <trace/events/sched.h>
+ #include <linux/hw_breakpoint.h>
++#ifdef CONFIG_LKL
++#include <asm/external_tasks.h>
++#endif
++
+ #include <linux/oom.h>
+ #include <linux/writeback.h>
+ #include <linux/shm.h>
+@@ -1703,6 +1707,12 @@ static long do_wait(struct wait_opts *wo)
+ 		retval = __do_wait(wo);
+ 		if (retval != -ERESTARTSYS)
+ 			break;
++#ifdef CONFIG_LKL
++		if (lkl_external_task_wait_cancel_pending()) {
++			retval = -EINTR;
++			break;
++		}
++#endif
+ 		if (signal_pending(current))
+ 			break;
+ 		schedule();
+diff --git a/tools/lkl/include/lkl_external_task.h b/tools/lkl/include/lkl_external_task.h
+--- a/tools/lkl/include/lkl_external_task.h
++++ b/tools/lkl/include/lkl_external_task.h
+@@ -666,5 +666,16 @@ int lkl_external_task_waitid(
+ 	int which, int id, int options,
+ 	struct lkl_external_wait_result *result);
+ 
++/* Cancel an active external-user wait4/waitid host dispatch during terminal
++ * teardown.  The Linux wait unwinds normally and removes its wait-queue entry,
++ * but the dispatch completes to the host with -ECANCELED instead of publishing
++ * a guest register result.  A successful caller must stop its task-bound
++ * driver and retire the already-stopped native endpoint; it must never resume
++ * that endpoint.  Returns -EAGAIN if no external syscall dispatch is active.
++ * This is not a guest signal, wait result, or general syscall-cancellation API.
++ */
++int lkl_external_task_cancel_wait(
++	struct lkl_external_task *task);
++
+ /* Release only after actual reap (or automatic thread release). */
+ int lkl_external_task_release(struct lkl_external_task *task);
+-- 
+2.51.0

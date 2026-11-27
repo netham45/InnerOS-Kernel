@@ -1,0 +1,124 @@
+From: Refresh stale shared-file native quartet owners
+Subject: [PATCH] ext-user: repin a replaced shared file cache after revoking the old owner
+
+When file truncate replaces page-cache folios, the old native owner retains
+refs but no longer aliases the current shared VMA. Only replace that owner
+when every Linux PTE matches the new contiguous cache quartet. Revoke the
+old native mapping before dropping its pins, then publish the new owner.
+
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -163,6 +163,7 @@
+ 	unsigned long address, struct lkl_ext_user_projection *operation);
+ static bool lkl_ext_user_ticket_parked(struct mm_struct *mm,
+ 				      unsigned long address);
++static int lkl_ext_user_revoke_block(struct mm_struct *mm, unsigned long base);
+ int lkl_ext_user_flush_mm(struct mm_struct *mm);
+ /* A native projection is an mm user until its mappings are proven gone. */
+ static DEFINE_XARRAY(lkl_ext_user_projection_pins);
+@@ -1035,6 +1036,53 @@
+ 			vma ? (unsigned long)vma->vm_pgoff : 0UL);
+ }
+ 
++/* A replaced or truncated file cache can leave an owner pointing at old
++ * folios. Replace it only if every current Linux PTE names the new cache
++ * quartet; private COW or another file in the same block must not be lost.
++ */
++static bool lkl_ext_user_shared_cache_matches_pte(struct mm_struct *mm,
++	unsigned long base, struct page **pages, unsigned int mapped)
++{
++	pgd_t *pgd = pgd_offset(mm, base);
++	p4d_t *p4d;
++	pud_t *pud;
++	pmd_t *pmd;
++	pte_t *pte;
++	spinlock_t *ptl;
++	unsigned int i;
++	bool match = true;
++
++	if (pgd_none(*pgd) || pgd_bad(*pgd))
++		return false;
++	p4d = p4d_offset(pgd, base);
++	if (p4d_none(*p4d) || p4d_bad(*p4d))
++		return false;
++	pud = pud_offset(p4d, base);
++	if (pud_none(*pud) || pud_bad(*pud))
++		return false;
++	pmd = pmd_offset(pud, base);
++	if (pmd_none(*pmd) || pmd_bad(*pmd))
++		return false;
++	pte = pte_offset_map_lock(mm, pmd, base, &ptl);
++	if (!pte)
++		return false;
++	for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; ++i) {
++		pte_t entry = ptep_get(pte + i);
++
++		if ((mapped & BIT(i)) && !pte_present(entry)) {
++			match = false;
++			break;
++		}
++		if (pte_present(entry) &&
++		    pte_pfn(entry) != page_to_pfn(pages[i])) {
++			match = false;
++			break;
++		}
++	}
++	pte_unmap_unlock(pte, ptl);
++	return match;
++}
++
+ /* A short MAP_SHARED|PROT_WRITE VMA cannot have PTEs for the other 4 KiB
+  * slots. Retain its contiguous page-cache quartet; projection represents
+  * Linux's missing slots as accessible native holes in the same 16 KiB MAP.
+@@ -1165,7 +1213,10 @@
+ 			}
+ 		}
+ 		branch = "shared_owner_mismatch";
+-		goto unlock;
++		if (!block->shared_file ||
++		    !lkl_ext_user_shared_cache_matches_pte(mm, base, pages,
++			    mapped))
++			goto unlock;
+ 	}
+ 	mutex_unlock(&context->blocks_mutex);
+ 	/* Commit each writable file page before exposing any native R/W block.
+@@ -1190,14 +1241,33 @@
+ 			if (i == LKL_EXT_USER_ANON_QUARTET_PAGES) {
+ 				block->mapped |= mapped;
+ 				error = 0;
++				goto unlock;
+ 			}
+ 		}
+-		goto unlock;
+-	}
+-	block = kzalloc(sizeof(*block), GFP_KERNEL);
+-	if (!block) {
+-		error = -ENOMEM;
+-		goto unlock;
++		branch = "shared_owner_mismatch";
++		if (!block->shared_file ||
++		    !lkl_ext_user_shared_cache_matches_pte(mm, base, pages,
++			    mapped))
++			goto unlock;
++	}
++	{
++		struct lkl_ext_user_block *previous = block;
++
++		block = kzalloc(sizeof(*block), GFP_KERNEL);
++		if (!block) {
++			error = -ENOMEM;
++			goto unlock;
++		}
++		if (previous) {
++			/* Drop native access before freeing its old cache pins. */
++			error = lkl_ext_user_revoke_block(mm, base);
++			if (error) {
++				kfree(block);
++				goto unlock;
++			}
++			xa_erase(&context->blocks, lkl_ext_user_block_key(base));
++			lkl_ext_user_block_free(previous);
++		}
+ 	}
+ 	block->owner = context;
+ 	block->address = base;

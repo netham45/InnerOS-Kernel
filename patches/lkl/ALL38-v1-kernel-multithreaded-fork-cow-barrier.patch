@@ -1,0 +1,79 @@
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -3671,19 +3671,17 @@
+ }
+ 
+ /*
+- * PROTECTION_PAGE (fork COW, mkclean), PROTECTION_VMA (mprotect) and
+- * SOFT_DIRTY ranges never change a PTE's frame: every PTE that loses a
+- * permission reaches set_pte_at()/ptep_modify_prot_commit() or pte_clear()
+- * and is queued as its own exact op, and an upgrade needs no revocation. The
+- * range itself therefore neither stops nor revokes the secondary mapping, and
+- * no translation of unchanged code is retired; the queued per-PTE ops are
+- * flushed at range start and end as for any other range.
++ * PROTECTION_VMA and SOFT_DIRTY preserve frames; the exact PTE downgrade
++ * reaches the queued native projection. PROTECTION_PAGE also preserves the
++ * frame, but a second native thread can write an old writable mapping while
++ * copy_page_range() has already shared/write-protected its Linux PTE. Quiesce
++ * native workers before that PTE mutation rather than relying on the later
++ * downgrade to repair a COW page that has already been modified.
+  */
+ static bool lkl_ext_user_range_preserves_frames(
+ 	const struct mmu_notifier_range *range)
+ {
+-	return range->event == MMU_NOTIFY_PROTECTION_PAGE ||
+-		range->event == MMU_NOTIFY_PROTECTION_VMA ||
++	return range->event == MMU_NOTIFY_PROTECTION_VMA ||
+ 		range->event == MMU_NOTIFY_SOFT_DIRTY;
+ }
+ 
+@@ -3692,14 +3690,15 @@
+  * fork batching.  copy_page_range() write-protects every COW VMA of the
+  * parent inside an MMU_NOTIFY_PROTECTION_PAGE start/end pair.  Per VMA the
+  * end callback flushed the pending downgrade and reconciled all blocks of the
+- * VMA: one host projection call (0.3-1.4 ms) per VMA, 100+ per fork.  Native
+- * Linux defers the TLB flush of the whole dup_mmap() to its end, still under
+- * mmap_write_lock; the same invariant is kept here: from begin to end only
+- * the forking task (mmap_lock held for write) runs, the downgrade ops queue
+- * in pending[]; existing PTL unlock boundaries flush at half capacity so
+- * another complete 512-PTE page fits without host calls under the lock.
+- * lkl_ext_user_fork_batch_end() reconciles the recorded ranges and commits
+- * before mmap_lock is dropped.
++ * VMA: one host projection call (0.3-1.4 ms) per VMA, 100+ per fork. Only a
++ * single native thread may batch: it is stopped in the forking syscall and
++ * cannot write a COW page before the final downgrade. A shared mm's native
++ * siblings can write outside Linux's mmap_lock, so their parent must instead
++ * stop native workers synchronously at every PROTECTION_PAGE notifier start.
++ * In the single-thread case the downgrade ops queue in pending[]; existing
++ * PTL unlock boundaries flush at half capacity so another complete 512-PTE
++ * page fits without host calls under the lock. Batch end reconciles and
++ * commits before mmap_lock is dropped.
+  */
+ static bool lkl_ext_user_fork_batching(struct lkl_ext_mm *context,
+ 	const struct mmu_notifier_range *range)
+@@ -3748,7 +3747,11 @@
+ 		return;
+ 	context = oldmm->context.ext_user;
+ 	context->fork_nranges = 0;
+-	WRITE_ONCE(context->fork_batch_task, current);
++	/* The projection pin accounts for one mm_users reference in addition
++	 * to the forking task. Any more users can include native sibling runners
++	 * that bypass mmap_lock and must be stopped before a COW PTE downgrade. */
++	WRITE_ONCE(context->fork_batch_task,
++		   atomic_read(&oldmm->mm_users) > 2 ? NULL : current);
+ }
+ 
+ static int lkl_ext_user_block_reconcile_nf(struct mm_struct *mm,
+@@ -3824,8 +3827,9 @@
+ 	end = PAGE_ALIGN(range->end);
+ 	if (end <= start)
+ 		return -EINVAL;
+-	/* fork's COW downgrade: the ops stay pending and are flushed once by
+-	 * lkl_ext_user_fork_batch_end() before dup_mmap releases mmap_lock. */
++	/* A single native-thread fork batches the downgrade until batch end.
++	 * A shared mm takes the ordinary synchronous UNMAP/INVALIDATION_OPEN
++	 * barrier below before Linux write-protects any shared COW PTE. */
+ 	if (lkl_ext_user_fork_batching(context, range))
+ 		return 0;
+ 	error = lkl_ext_user_flush_mm(range->mm, false);

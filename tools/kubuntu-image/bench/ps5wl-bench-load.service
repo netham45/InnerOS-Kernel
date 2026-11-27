@@ -1,0 +1,15 @@
+[Unit]
+Description=PS5 Wayland benchmark-only sustained guest load
+Requires=ps5wl-bench-setup.service ps5wl-syslat-idle.service
+After=ps5wl-bench-setup.service ps5wl-syslat-idle.service display-manager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/ps5wl-bench-load
+Restart=always
+RestartSec=5s
+StandardOutput=append:/var/log/ps5wl-bench.log
+StandardError=journal
+
+[Install]
+WantedBy=graphical.target

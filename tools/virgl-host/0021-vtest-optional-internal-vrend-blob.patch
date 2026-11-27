@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000021 Mon Sep 17 00:00:00 2001
+From: WaylandBridge VirglHost <waylandbridge@localhost>
+Date: Sun, 22 Nov 2026 01:00:00 +0000
+Subject: [PATCH] vtest: opt into renderer-owned GL buffer storage for stand-in
+
+The stock virgl_test_server always passes VIRGL_RENDERER_USE_EXTERNAL_BLOB,
+which forbids vrend from exposing VIRGL_CAP_ARB_BUFFER_STORAGE even when
+host Zink implements persistent coherent GL mappings. The PS5 gpud does not
+set this flag. Permit the FreeBSD proof daemon to match gpud while keeping
+the original vtest default unchanged for other standalone users.
+
+---
+ vtest/vtest_renderer.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/vtest/vtest_renderer.c b/vtest/vtest_renderer.c
+--- a/vtest/vtest_renderer.c
++++ b/vtest/vtest_renderer.c
+@@ -672,8 +672,10 @@ int vtest_init_renderer(bool multi_clients,
+    if (!renderer.resources)
+       return -1;
+ 
+-   ctx_flags |= VIRGL_RENDERER_THREAD_SYNC |
+-                VIRGL_RENDERER_USE_EXTERNAL_BLOB;
++   ctx_flags |= VIRGL_RENDERER_THREAD_SYNC;
++   /* Only the stand-in needs renderer-owned persistent/coherent GL storage. */
++   if (!getenv("WB_VTEST_INTERNAL_BLOB"))
++      ctx_flags |= VIRGL_RENDERER_USE_EXTERNAL_BLOB;
+    ret = virgl_renderer_init(&renderer, ctx_flags, &renderer_cbs);
+    if (ret) {
+       fprintf(stderr, "failed to initialise renderer.\n");
+-- 
+2.45.1

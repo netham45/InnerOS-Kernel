@@ -1,0 +1,18 @@
+diff --git a/Makefile b/Makefile
+index d68c113dedc3..edc123d0b00b 100644
+--- a/Makefile
++++ b/Makefile
+@@ -10,11 +10,12 @@ ELF := module_loader.elf
+ BLOB := phase3_hello.blob
+ HOST_CC ?= cc
+ HOST_OBJCOPY ?= objcopy
+-CFLAGS := -Wall -Werror -Wno-unused-function -g -I./include
++CFLAGS := -Wall -Werror -Wno-unused-function -g -I./include $(EXTRA_CFLAGS)
+ SOURCES := phase3_runtime1060.c phase3_module1060.c phase2_router1060.c \
+            firmware_profile1060.c kdlsym.c paging.c util.c
+ HEADERS := loader_runtime_support1060.inc loader_bootstrap1060.inc \
+            $(wildcard include/*.h) $(wildcard include/offsets/*.h)
++HEADERS += $(wildcard loader_*.inc)
+ 
+ .PHONY: all release clean host-smoke
+ all: release

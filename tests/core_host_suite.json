@@ -1,0 +1,924 @@
+{
+  "schema_version": 1,
+  "timeout_seconds": 360,
+  "scope": "All registered in-kernel core host units, driver/protocol simulations, sanitizer and mutation tests. No VM or PS5 execution. Sealed blob closure checks are separate release validation.",
+  "output_policy": "Use a new output directory per invocation. Preserve/bank existing cited build outputs before a full suite reuses them. Direct vec/proc/dev runners receive invocation-unique output paths.",
+  "tasks": [
+    {
+      "name": "test_setup_transport",
+      "command": [
+        "{python}",
+        "scripts/kvm-kmod/test_setup_transport.py"
+      ]
+    },
+    {
+      "name": "uaccess_fair_host",
+      "command": [
+        "{python}",
+        "tests/uaccess_fair_host.py"
+      ]
+    },
+    {
+      "name": "bsd_iface_drain_host",
+      "command": [
+        "{python}",
+        "tests/bsd_iface_drain_host.py"
+      ]
+    },
+    {
+      "name": "core_pagealloc_ladder_host",
+      "command": [
+        "{python}",
+        "tests/core_pagealloc_ladder_host.py"
+      ]
+    },
+    {
+      "name": "native_helpers_host",
+      "command": [
+        "{python}",
+        "tests/native_helpers_host.py"
+      ]
+    },
+    {
+      "name": "core_bridge_host",
+      "command": [
+        "{python}",
+        "tests/core_bridge_host.py"
+      ]
+    },
+    {
+      "name": "core_window_host",
+      "command": [
+        "{python}",
+        "tests/core_window_host.py"
+      ]
+    },
+    {
+      "name": "core_ft_host",
+      "command": [
+        "{python}",
+        "tests/core_ft_host.py"
+      ]
+    },
+    {
+      "name": "core_gpu_host",
+      "command": [
+        "{python}",
+        "tests/core_gpu_host.py"
+      ]
+    },
+    {
+      "name": "core_gpu_host-tsan",
+      "command": [
+        "{python}",
+        "tests/core_gpu_host.py",
+        "--tsan"
+      ]
+    },
+    {
+      "name": "core_vpci_host",
+      "command": [
+        "{python}",
+        "tests/core_vpci_host.py"
+      ]
+    },
+    {
+      "name": "core_balloon_host",
+      "command": [
+        "{python}",
+        "tests/core_balloon_host.py",
+        "--mutants"
+      ]
+    },
+    {
+      "name": "core_snd_host",
+      "command": [
+        "{python}",
+        "tests/core_snd_host.py"
+      ]
+    },
+    {
+      "name": "core_b9_host",
+      "command": [
+        "{python}",
+        "tests/core_b9_host.py"
+      ]
+    },
+    {
+      "name": "core_k5_driver_host",
+      "command": [
+        "{python}",
+        "tests/core_k5_driver_host.py"
+      ]
+    },
+    {
+      "name": "core_k6_driver_host",
+      "command": [
+        "{python}",
+        "tests/core_k6_driver_host.py"
+      ]
+    },
+    {
+      "name": "guest_checks_host",
+      "command": [
+        "{python}",
+        "tests/guest_checks_host.py"
+      ]
+    },
+    {
+      "name": "parity_security_host",
+      "command": [
+        "{python}",
+        "tests/parity_security_host.py"
+      ]
+    },
+    {
+      "name": "parity_events_host",
+      "command": [
+        "{python}",
+        "tests/parity_events_host.py"
+      ]
+    },
+    {
+      "name": "parity_hz_compare_host",
+      "command": [
+        "{python}",
+        "tests/parity_hz_compare_host.py"
+      ]
+    },
+    {
+      "name": "core_interactive_host",
+      "command": [
+        "{python}",
+        "tests/core_interactive_host.py"
+      ]
+    },
+    {
+      "name": "kernel_config_required_host",
+      "command": [
+        "{python}",
+        "tests/kernel_config_required_host.py"
+      ]
+    },
+    {
+      "name": "net_proc_diag_host",
+      "command": [
+        "{python}",
+        "tests/net_proc_diag_host.py"
+      ]
+    },
+    {
+      "name": "net_bind_conflict_host",
+      "command": [
+        "{python}",
+        "tests/net_bind_conflict_host.py"
+      ]
+    },
+    {
+      "name": "net_recv_progress_host",
+      "command": [
+        "{python}",
+        "tests/net_recv_progress_host.py"
+      ]
+    },
+    {
+      "name": "net_validation_host",
+      "command": [
+        "{python}",
+        "tests/net_validation_host.py"
+      ]
+    },
+    {
+      "name": "net_cork_host",
+      "command": [
+        "{python}",
+        "tests/net_cork_host.py"
+      ]
+    },
+    {
+      "name": "net_udp_connected_host",
+      "command": [
+        "{python}",
+        "tests/net_udp_connected_host.py"
+      ]
+    },
+    {
+      "name": "net_epoll_race_host",
+      "command": [
+        "{python}",
+        "tests/net_epoll_race_host.py"
+      ]
+    },
+    {
+      "name": "net_timeouts_host",
+      "command": [
+        "{python}",
+        "tests/net_timeouts_host.py"
+      ]
+    },
+    {
+      "name": "net_connect_state_host",
+      "command": [
+        "{python}",
+        "tests/net_connect_state_host.py"
+      ]
+    },
+    {
+      "name": "net_sendfile_peer_close_host",
+      "command": [
+        "{python}",
+        "tests/net_sendfile_peer_close_host.py"
+      ]
+    },
+    {
+      "name": "slot_owner_guard_host",
+      "command": [
+        "{python}",
+        "tests/slot_owner_guard_host.py"
+      ]
+    },
+    {
+      "name": "lkl_elf_core_host",
+      "command": [
+        "{python}",
+        "tests/lkl_elf_core_host.py"
+      ]
+    },
+    {
+      "name": "lkl_mmap_layout_host",
+      "command": [
+        "{python}",
+        "tests/lkl_mmap_layout_host.py"
+      ]
+    },
+    {
+      "name": "kmod_no_translator_host",
+      "command": [
+        "{python}",
+        "tests/kmod_no_translator_host.py"
+      ]
+    },
+    {
+      "name": "core_raw_pointer_guard_host",
+      "command": [
+        "{python}",
+        "tests/core_raw_pointer_guard_host.py"
+      ]
+    },
+    {
+      "name": "native_console_completion_host",
+      "command": [
+        "{python}",
+        "tests/native_console_completion_host.py"
+      ]
+    },
+    {
+      "name": "native_console_sessions_host",
+      "command": [
+        "{python}",
+        "tests/native_console_sessions_host.py"
+      ]
+    },
+    {
+      "name": "probe_console_websocket_host",
+      "command": [
+        "{python}",
+        "tests/probe_console_websocket_host.py"
+      ]
+    },
+    {
+      "name": "nightly_matrix_host",
+      "command": [
+        "{python}",
+        "tests/nightly_matrix_host.py"
+      ]
+    },
+    {
+      "name": "core_smoke_host",
+      "command": [
+        "{python}",
+        "tests/core_smoke_host.py"
+      ]
+    },
+    {
+      "name": "pid1_acceptance_host",
+      "command": [
+        "{python}",
+        "tests/pid1_acceptance_host.py"
+      ]
+    },
+    {
+      "name": "retained_probe_consumers_host",
+      "command": [
+        "{python}",
+        "tests/retained_probe_consumers_host.py"
+      ]
+    },
+    {
+      "name": "core_blob_inputs_host",
+      "command": [
+        "{python}",
+        "tests/core_blob_inputs_host.py"
+      ]
+    },
+    {
+      "name": "core_blob_provenance_host",
+      "command": [
+        "{python}",
+        "tests/core_blob_provenance_host.py"
+      ]
+    },
+    {
+      "name": "core_build_guard_host",
+      "command": [
+        "{python}",
+        "tests/core_build_guard_host.py"
+      ]
+    },
+    {
+      "name": "bsd_ifacetest_host",
+      "command": [
+        "{python}",
+        "tests/bsd_ifacetest_host.py"
+      ]
+    },
+    {
+      "name": "bsd_iface_inventory_host",
+      "command": [
+        "{python}",
+        "tests/bsd_iface_inventory_host.py"
+      ]
+    },
+    {
+      "name": "core_kabi_caps_host",
+      "command": [
+        "{python}",
+        "tests/core_kabi_caps_host.py"
+      ]
+    },
+    {
+      "name": "core_kabi_caps_mutation",
+      "command": [
+        "{python}",
+        "tests/core_kabi_caps_host.py",
+        "--mutant-check"
+      ]
+    },
+    {
+      "name": "loader_compat110_host",
+      "command": [
+        "{python}",
+        "tests/loader_compat110_host.py"
+      ]
+    },
+    {
+      "name": "loader_compat110_mutation",
+      "command": [
+        "{python}",
+        "tests/loader_compat110_mutation.py"
+      ]
+    },
+    {
+      "name": "core_vec_fast_glue_host",
+      "command": [
+        "{python}",
+        "tests/core_vec_fast_glue_host.py"
+      ]
+    },
+    {
+      "name": "core_host_ops_host",
+      "command": [
+        "{python}",
+        "tests/core_host_ops_host.py"
+      ]
+    },
+    {
+      "name": "core_k1_driver_host",
+      "command": [
+        "{python}",
+        "tests/core_k1_driver_host.py"
+      ]
+    },
+    {
+      "name": "core_console_host",
+      "command": [
+        "{python}",
+        "tests/core_console_host.py"
+      ]
+    },
+    {
+      "name": "core_mm_host",
+      "command": [
+        "{python}",
+        "tests/core_mm_host.py"
+      ]
+    },
+    {
+      "name": "core_net_host",
+      "command": [
+        "{python}",
+        "tests/core_net_host.py"
+      ]
+    },
+    {
+      "name": "core_entry_host",
+      "command": [
+        "{python}",
+        "tests/core_entry_host.py"
+      ]
+    },
+    {
+      "name": "core_kernel_cache_host",
+      "command": [
+        "{python}",
+        "tests/core_kernel_cache_host.py"
+      ]
+    },
+    {
+      "name": "core_vec_fast_host",
+      "command": [
+        "{python}",
+        "tests/core_vec_fast_host.py"
+      ]
+    },
+    {
+      "name": "core_blob_publication_host",
+      "command": [
+        "{python}",
+        "tests/core_blob_publication_host.py"
+      ]
+    },
+    {
+      "name": "core_k0_driver_host",
+      "command": [
+        "{python}",
+        "tests/core_k0_driver_host.py"
+      ]
+    },
+    {
+      "name": "ps5_table_check_host",
+      "command": [
+        "{python}",
+        "tests/ps5_table_check_host.py"
+      ]
+    },
+    {
+      "name": "core_frame_host",
+      "command": [
+        "{python}",
+        "tests/core_frame_host.py"
+      ]
+    },
+    {
+      "name": "console_fail_fast_host",
+      "command": [
+        "{python}",
+        "tests/console_fail_fast_host.py"
+      ]
+    },
+    {
+      "name": "test_cpu_model",
+      "command": [
+        "{python}",
+        "scripts/kvm-kmod/test_cpu_model.py"
+      ]
+    },
+    {
+      "name": "test_core_matrix",
+      "command": [
+        "{python}",
+        "scripts/kvm-kmod/test_core_matrix.py"
+      ]
+    },
+    {
+      "name": "test_core_matrix_k6",
+      "command": [
+        "{python}",
+        "scripts/kvm-kmod/test_core_matrix_k6.py"
+      ]
+    },
+    {
+      "name": "test_matrix_resume",
+      "command": [
+        "{python}",
+        "scripts/kvm-kmod/test_matrix_resume.py"
+      ]
+    },
+    {
+      "name": "test_k6_parallel",
+      "command": [
+        "{python}",
+        "scripts/kvm-kmod/test_k6_parallel.py"
+      ]
+    },
+    {
+      "name": "test_core_stage_mode",
+      "command": [
+        "{python}",
+        "scripts/kvm-kmod/test_core_stage_mode.py"
+      ]
+    },
+    {
+      "name": "test_shutdown",
+      "command": [
+        "{python}",
+        "scripts/kvm-kmod/test_shutdown.py"
+      ]
+    },
+    {
+      "name": "test_shutdown_transport",
+      "command": [
+        "{python}",
+        "scripts/kvm-kmod/test_shutdown_transport.py"
+      ]
+    },
+    {
+      "name": "test_capture_output",
+      "command": [
+        "{python}",
+        "scripts/kvm-kmod/test_capture_output.py"
+      ]
+    },
+    {
+      "name": "test_fragment_memory",
+      "command": [
+        "{python}",
+        "scripts/kvm-kmod/test_fragment_memory.py"
+      ]
+    },
+    {
+      "name": "test_vm_key",
+      "command": [
+        "{python}",
+        "scripts/kvm-kmod/test_vm_key.py"
+      ]
+    },
+    {
+      "name": "test_debug_findings",
+      "command": [
+        "{python}",
+        "scripts/kvm-kmod/test_debug_findings.py"
+      ]
+    },
+    {
+      "name": "test_k6_probes",
+      "command": [
+        "{python}",
+        "scripts/kvm-kmod/test_k6_probes.py",
+        "--provenance",
+        "{provenance}",
+        "--output",
+        "{output}/k6-probe-simulation.json"
+      ]
+    },
+    {
+      "name": "wake-pass-model-selftest",
+      "command": [
+        "{python}",
+        "tests/pass_model.py",
+        "--selftest"
+      ],
+      "scope": "Wake-path scheduling pass accounting selftest; host model only"
+    },
+    {
+      "name": "test-analyze-boot-budget",
+      "command": [
+        "{python}",
+        "scripts/test-analyze-boot-budget.py"
+      ]
+    },
+    {
+      "name": "test-owned-process",
+      "command": [
+        "{python}",
+        "scripts/test-owned-process.py"
+      ]
+    },
+    {
+      "name": "test-profile-budget",
+      "command": [
+        "{python}",
+        "scripts/test-profile-budget.py"
+      ]
+    },
+    {
+      "name": "test-rootfs-isolation",
+      "command": [
+        "{python}",
+        "scripts/test-rootfs-isolation.py"
+      ]
+    },
+    {
+      "name": "lease-model-selftest",
+      "command": [
+        "{python}",
+        "tests/lease_model.py",
+        "--selftest"
+      ]
+    },
+    {
+      "name": "core-dev-host",
+      "command": [
+        "sh",
+        "core/dev/test/run.sh"
+      ],
+      "env": {
+        "DEV_TEST_OUT": "{output}/dev-plain"
+      }
+    },
+    {
+      "name": "core-dev-host-asan-ubsan",
+      "command": [
+        "sh",
+        "core/dev/test/run.sh",
+        "-fsanitize=address,undefined"
+      ],
+      "env": {
+        "DEV_TEST_OUT": "{output}/dev-asan"
+      }
+    },
+    {
+      "name": "core_host_ops_host-tsan",
+      "command": [
+        "{python}",
+        "tests/core_host_ops_host.py",
+        "--tsan"
+      ]
+    },
+    {
+      "name": "core_mm_host-tsan",
+      "command": [
+        "{python}",
+        "tests/core_mm_host.py",
+        "--tsan"
+      ]
+    },
+    {
+      "name": "core_net_host-tsan",
+      "command": [
+        "{python}",
+        "tests/core_net_host.py",
+        "--tsan"
+      ]
+    },
+    {
+      "name": "core_console_host-tsan",
+      "command": [
+        "{python}",
+        "tests/core_console_host.py",
+        "--tsan"
+      ]
+    },
+    {
+      "name": "core_frame_host-tsan",
+      "command": [
+        "{python}",
+        "tests/core_frame_host.py",
+        "--tsan"
+      ]
+    },
+    {
+      "name": "core_vec_fast_glue_host-tsan",
+      "command": [
+        "{python}",
+        "tests/core_vec_fast_glue_host.py",
+        "--tsan"
+      ]
+    },
+    {
+      "name": "core_host_ops_host-asan",
+      "command": [
+        "{python}",
+        "tests/core_host_ops_host.py",
+        "--asan"
+      ]
+    },
+    {
+      "name": "core_vec_fast_host-asan",
+      "command": [
+        "{python}",
+        "tests/core_vec_fast_host.py",
+        "--asan"
+      ]
+    },
+    {
+      "name": "core_vec_fast_glue_host-asan",
+      "command": [
+        "{python}",
+        "tests/core_vec_fast_glue_host.py",
+        "--asan"
+      ]
+    },
+    {
+      "name": "core_vec_fast_mutation",
+      "command": [
+        "{python}",
+        "tests/core_vec_fast_mutation.py"
+      ]
+    },
+    {
+      "name": "core_vec_fast_glue_mutation",
+      "command": [
+        "{python}",
+        "tests/core_vec_fast_glue_mutation.py"
+      ]
+    },
+    {
+      "name": "core-vec-host-plain",
+      "command": [
+        "sh",
+        "core/vec/test/run.sh"
+      ],
+      "env": {
+        "VEC_TEST_OUT": "{output}/vec-plain"
+      },
+      "scope": "Actual core/vec sources; both11.4/14.4 mock layouts, host model only"
+    },
+    {
+      "name": "core-vec-host-asan",
+      "command": [
+        "sh",
+        "core/vec/test/run.sh",
+        "-fsanitize=address"
+      ],
+      "env": {
+        "VEC_TEST_OUT": "{output}/vec-asan"
+      },
+      "scope": "Actual core/vec sources; both11.4/14.4 mock layouts, host model only"
+    },
+    {
+      "name": "core-vec-host-ubsan",
+      "command": [
+        "sh",
+        "core/vec/test/run.sh",
+        "-fsanitize=undefined"
+      ],
+      "env": {
+        "VEC_TEST_OUT": "{output}/vec-ubsan"
+      },
+      "scope": "Actual core/vec sources; both11.4/14.4 mock layouts, host model only"
+    },
+    {
+      "name": "core-vec-host-tsan",
+      "command": [
+        "setarch",
+        "x86_64",
+        "-R",
+        "sh",
+        "core/vec/test/run.sh",
+        "-fsanitize=thread"
+      ],
+      "env": {
+        "VEC_TEST_OUT": "{output}/vec-tsan"
+      },
+      "scope": "Actual core/vec sources; both11.4/14.4 mock layouts, TSAN host model only"
+    },
+    {
+      "name": "core-proc-host-plain",
+      "command": [
+        "sh",
+        "core/proc/test/run.sh"
+      ],
+      "env": {
+        "PROC_TEST_OUT": "{output}/proc-plain"
+      },
+      "scope": "Actual core/proc sources; both11.4/14.4 mock layouts, host model only"
+    },
+    {
+      "name": "core-proc-host-asan",
+      "command": [
+        "sh",
+        "core/proc/test/run.sh",
+        "-fsanitize=address"
+      ],
+      "env": {
+        "PROC_TEST_OUT": "{output}/proc-asan"
+      },
+      "scope": "Actual core/proc sources; both11.4/14.4 mock layouts, host model only"
+    },
+    {
+      "name": "core-proc-host-ubsan",
+      "command": [
+        "sh",
+        "core/proc/test/run.sh",
+        "-fsanitize=undefined"
+      ],
+      "env": {
+        "PROC_TEST_OUT": "{output}/proc-ubsan"
+      },
+      "scope": "Actual core/proc sources; both11.4/14.4 mock layouts, host model only"
+    },
+    {
+      "name": "core-proc-host-leak-mutant",
+      "command": [
+        "sh",
+        "core/proc/test/run.sh",
+        "--leak-mutant"
+      ],
+      "env": {
+        "PROC_TEST_OUT": "{output}/proc-leak-mutant"
+      },
+      "scope": "LeakSanitizer negative control: the deliberate dropped allocation must be reported; no native qualification"
+    },
+    {
+      "name": "core-proc-host-stale-handle-mutant",
+      "command": [
+        "sh",
+        "core/proc/test/run.sh",
+        "--uaf-mutant"
+      ],
+      "env": {
+        "PROC_TEST_OUT": "{output}/proc-stale-handle-mutant"
+      },
+      "scope": "Actual core/proc source negative control: stale-handle mutant must be detected; no native qualification"
+    },
+    {
+      "name": "core-stackwalk-host-plain",
+      "command": [
+        "{python}",
+        "tests/core_stackwalk_host.py"
+      ],
+      "env": {
+        "CORE_STACKWALK_TEST_OUT": "{output}/stackwalk-plain"
+      },
+      "scope": "Actual bounded LKL frame walk, guard-page windows, and unbounded mutant; host model only"
+    },
+    {
+      "name": "core-stackwalk-host-asan",
+      "command": [
+        "{python}",
+        "tests/core_stackwalk_host.py",
+        "--asan"
+      ],
+      "env": {
+        "CORE_STACKWALK_TEST_OUT": "{output}/stackwalk-asan"
+      },
+      "scope": "Actual bounded LKL frame walk, guard-page windows, and unbounded mutant under ASan/UBSan; host model only"
+    },
+    {
+      "name": "freeze_staged_source_host",
+      "command": [
+        "{python}",
+        "tests/freeze_staged_source_host.py"
+      ],
+      "scope": "Exact Git index archive, mandatory original-root marker, canonical external native paths, and no overwrite; host model only"
+    },
+    {
+      "name": "run_core_host_suite_host",
+      "command": [
+        "{python}",
+        "tests/run_core_host_suite_host.py"
+      ],
+      "scope": "Detached K6 benchmark source and binary provenance, explicit override, no idle compile and fail-closed missing fixture; host only"
+    },
+    {
+      "name": "k5_ssh_key_host",
+      "command": [
+        "{python}",
+        "tests/k5_ssh_key_host.py"
+      ]
+    },
+    {
+      "name": "hostops_watch_host",
+      "command": [
+        "{python}",
+        "tests/hostops_watch_host.py"
+      ]
+    },
+    {
+      "name": "core_prepared_host",
+      "command": [
+        "{python}",
+        "tests/core_prepared_host.py"
+      ]
+    },
+    {
+      "name": "regen_bsd_inventory_host",
+      "command": [
+        "{python}",
+        "tests/regen_bsd_inventory_host.py"
+      ]
+    },
+    {
+      "name": "core_lklctl_syntax_host",
+      "command": [
+        "{python}",
+        "tests/core_lklctl_syntax_host.py"
+      ]
+    },
+    {
+      "name": "outer_wl_host",
+      "command": [
+        "{python}",
+        "tests/outer_wl_host.py"
+      ]
+    },
+    {
+      "name": "gate_select_host",
+      "command": [
+        "{python}",
+        "tests/gate_select_host.py"
+      ]
+    }
+  ]
+}

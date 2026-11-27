@@ -1,0 +1,48 @@
+From: Native-projection OOM reaper release eligibility
+Subject: [PATCH] ext-user: reap managed mms after native vmspace release
+
+Keep nonblockable OOM invalidation disabled while native workers still map
+the victim. Once native release has cleared vmspace, let the reaper reclaim
+its anonymous memory rather than waiting for the victim exit path.
+
+--- a/arch/lkl/include/asm/ext_user_mm.h
++++ b/arch/lkl/include/asm/ext_user_mm.h
+@@ -34,6 +34,7 @@ int lkl_ext_user_mm_init(struct task_struct *task, struct mm_struct *mm);
+ void lkl_ext_user_mm_destroy(struct mm_struct *mm);
+ bool lkl_ext_user_mm_managed(struct mm_struct *mm);
+ bool lkl_ext_user_mm_native_projected(struct mm_struct *mm);
++bool lkl_ext_user_mm_native_attached(struct mm_struct *mm);
+ int lkl_ext_user_lock_current_mm(void);
+ int lkl_ext_user_flush_mm(struct mm_struct *mm);
+ struct lkl_ext_user_block *lkl_ext_user_block_prepare(struct mm_struct *mm,
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -595,6 +595,11 @@ bool lkl_ext_user_mm_native_projected(struct mm_struct *mm)
+ 	return READ_ONCE(context->vmspace) &&
+ 		!READ_ONCE(context->dying) && !READ_ONCE(context->failed);
+ }
++bool lkl_ext_user_mm_native_attached(struct mm_struct *mm)
++{
++	return lkl_ext_user_mm_managed(mm) &&
++		READ_ONCE(mm->context.ext_user->vmspace) != NULL;
++}
+ 
+ 
+ static unsigned long lkl_ext_user_block_key(unsigned long address)
+--- a/mm/oom_kill.c
++++ b/mm/oom_kill.c
+@@ -518,11 +518,10 @@ static bool __oom_reap_task_mm(struct mm_struct *mm)
+ 	VMA_ITERATOR(vmi, mm, 0);
+ 
+ #ifdef CONFIG_LKL_EXT_USER
+-	/* Native workers must be stopped before their mappings can be revoked.
+-	 * The reaper cannot do that from a nonblockable notifier; the victim's
+-	 * blockable exit_mmap will unmap the mm after native retirement instead.
++	/* Nonblockable invalidation cannot stop native workers. Once their
++	 * vmspace has been released, the reaper may free this mm's pages.
+ 	 */
+-	if (lkl_ext_user_mm_managed(mm))
++	if (lkl_ext_user_mm_native_attached(mm))
+ 		return false;
+ #endif
+ 

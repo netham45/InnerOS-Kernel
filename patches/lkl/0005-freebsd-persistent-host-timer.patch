@@ -1,0 +1,232 @@
+--- a/tools/lkl/lib/posix-host.c
++++ b/tools/lkl/lib/posix-host.c
+@@ -400,6 +400,221 @@
+ 	return 1e9*ts.tv_sec + ts.tv_nsec;
+ }
+ 
++#ifdef __FreeBSD__
++/*
++ * FreeBSD implements SIGEV_THREAD with a new detached pthread for every
++ * expiration.  Keep one waiter for the lifetime of the LKL clock event.
++ */
++struct lkl_timer {
++	pthread_t thread;
++	pthread_mutex_t lock;
++	pthread_cond_t cond;
++	struct timespec deadline;
++	void (*fn)(void);
++	unsigned long generation;
++	int armed;
++	int stop;
++	int callback_running;
++	int deferred_free;
++};
++
++static void freebsd_timer_destroy(struct lkl_timer *timer)
++{
++	WARN_PTHREAD(pthread_cond_destroy(&timer->cond));
++	WARN_PTHREAD(pthread_mutex_destroy(&timer->lock));
++	free(timer);
++}
++
++static void *freebsd_timer_thread(void *arg)
++{
++	struct lkl_timer *timer = arg;
++	struct timespec deadline;
++	unsigned long generation;
++	int err;
++	int deferred_free;
++
++	WARN_PTHREAD(pthread_mutex_lock(&timer->lock));
++	for (;;) {
++		while (!timer->stop && !timer->armed)
++			WARN_PTHREAD(pthread_cond_wait(&timer->cond,
++						      &timer->lock));
++		if (timer->stop)
++			break;
++
++		deadline = timer->deadline;
++		generation = timer->generation;
++		err = pthread_cond_timedwait(&timer->cond, &timer->lock,
++					     &deadline);
++		if (timer->stop)
++			continue;
++		if (err != ETIMEDOUT || !timer->armed ||
++		    generation != timer->generation)
++			continue;
++
++		timer->armed = 0;
++		timer->callback_running = 1;
++		WARN_PTHREAD(pthread_mutex_unlock(&timer->lock));
++		timer->fn();
++		WARN_PTHREAD(pthread_mutex_lock(&timer->lock));
++		timer->callback_running = 0;
++	}
++	deferred_free = timer->deferred_free;
++	WARN_PTHREAD(pthread_mutex_unlock(&timer->lock));
++
++	if (deferred_free)
++		freebsd_timer_destroy(timer);
++	return NULL;
++}
++
++static void *timer_alloc(void (*fn)(void))
++{
++	struct lkl_timer *timer;
++	pthread_condattr_t attr;
++	sigset_t mask;
++	sigset_t oldmask;
++	int err;
++	int restore_err;
++
++	timer = calloc(1, sizeof(*timer));
++	if (!timer)
++		return NULL;
++	timer->fn = fn;
++
++	err = pthread_mutex_init(&timer->lock, NULL);
++	if (err)
++		goto out_free;
++	err = pthread_condattr_init(&attr);
++	if (err)
++		goto out_mutex;
++	err = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
++	if (err)
++		goto out_attr;
++	err = pthread_cond_init(&timer->cond, &attr);
++	if (err)
++		goto out_attr;
++	err = pthread_condattr_destroy(&attr);
++	if (err)
++		goto out_cond;
++
++	/* Do not let this internal host thread consume asynchronous signals. */
++	sigfillset(&mask);
++	sigdelset(&mask, SIGBUS);
++	sigdelset(&mask, SIGILL);
++	sigdelset(&mask, SIGFPE);
++	sigdelset(&mask, SIGSEGV);
++	sigdelset(&mask, SIGTRAP);
++	err = pthread_sigmask(SIG_SETMASK, &mask, &oldmask);
++	if (err)
++		goto out_cond;
++	err = pthread_create(&timer->thread, NULL, freebsd_timer_thread, timer);
++	restore_err = pthread_sigmask(SIG_SETMASK, &oldmask, NULL);
++	if (err)
++		goto out_cond;
++	if (restore_err) {
++		WARN_PTHREAD(pthread_mutex_lock(&timer->lock));
++		timer->stop = 1;
++		WARN_PTHREAD(pthread_cond_signal(&timer->cond));
++		WARN_PTHREAD(pthread_mutex_unlock(&timer->lock));
++		WARN_PTHREAD(pthread_join(timer->thread, NULL));
++		err = restore_err;
++		goto out_cond;
++	}
++
++	return timer;
++
++out_attr:
++	pthread_condattr_destroy(&attr);
++out_mutex:
++	pthread_mutex_destroy(&timer->lock);
++out_free:
++	free(timer);
++	errno = err;
++	return NULL;
++
++out_cond:
++	pthread_cond_destroy(&timer->cond);
++	pthread_mutex_destroy(&timer->lock);
++	free(timer);
++	errno = err;
++	return NULL;
++}
++
++static int timer_set_oneshot(void *_timer, unsigned long ns)
++{
++	struct lkl_timer *timer = _timer;
++	struct timespec now;
++	int err;
++	int unlock_err;
++
++	err = pthread_mutex_lock(&timer->lock);
++	if (err)
++		goto out_error;
++	if (timer->stop) {
++		err = EINVAL;
++		goto out_unlock_error;
++	}
++
++	if (ns) {
++		if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) {
++			err = errno;
++			goto out_unlock_error;
++		}
++		timer->deadline.tv_sec = now.tv_sec + ns / 1000000000UL;
++		timer->deadline.tv_nsec = now.tv_nsec + ns % 1000000000UL;
++		if (timer->deadline.tv_nsec >= 1000000000L) {
++			timer->deadline.tv_sec++;
++			timer->deadline.tv_nsec -= 1000000000L;
++		}
++		timer->armed = 1;
++	} else {
++		timer->armed = 0;
++	}
++	timer->generation++;
++	err = pthread_cond_signal(&timer->cond);
++	unlock_err = pthread_mutex_unlock(&timer->lock);
++	if (!err)
++		err = unlock_err;
++	if (err)
++		goto out_error;
++	return 0;
++
++out_unlock_error:
++	unlock_err = pthread_mutex_unlock(&timer->lock);
++	if (!err)
++		err = unlock_err;
++out_error:
++	errno = err;
++	return -1;
++}
++
++static void timer_free(void *_timer)
++{
++	struct lkl_timer *timer = _timer;
++	int defer;
++
++	WARN_PTHREAD(pthread_mutex_lock(&timer->lock));
++	timer->stop = 1;
++	timer->armed = 0;
++	timer->generation++;
++	/*
++	 * A callback may be scheduled out while another host thread owns the
++	 * LKL CPU.  Let the waiter free itself rather than joining under that
++	 * ownership and deadlocking shutdown.
++	 */
++	defer = timer->callback_running;
++	timer->deferred_free = defer;
++	WARN_PTHREAD(pthread_cond_signal(&timer->cond));
++	if (defer)
++		WARN_PTHREAD(pthread_detach(timer->thread));
++	WARN_PTHREAD(pthread_mutex_unlock(&timer->lock));
++
++	if (defer)
++		return;
++	if (WARN_PTHREAD(pthread_join(timer->thread, NULL)))
++		return;
++	freebsd_timer_destroy(timer);
++}
++#else
+ static void lkl_timer_callback(union sigval sv)
+ {
+ 	void (*fn)(void) = sv.sival_ptr;
+@@ -445,6 +660,7 @@
+ 
+ 	timer_delete(timer);
+ }
++#endif
+ 
+ static void panic(void)
+ {

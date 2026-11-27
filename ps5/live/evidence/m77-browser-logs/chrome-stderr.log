@@ -1,0 +1,69 @@
+=====FILE chrome-stderr.log 8053 bytes
+[1982:1982:1106/094749.941239:VERBOSE1:chrome/app/chrome_crash_reporter_client.cc:223] GetCollectStatsConsent(): settings_consent: 0 so returning that
+[1982:1982:1106/094750.515169:VERBOSE1:chrome/app/chrome_crash_reporter_client.cc:223] GetCollectStatsConsent(): settings_consent: 0 so returning that
+[1982:1982:1106/094755.383468:VERBOSE1:components/policy/core/common/config_dir_policy_loader.cc:120] Skipping mandatory platform policies because no policy file was found at: /etc/opt/chrome/policies/managed
+[1982:1982:1106/094755.390771:VERBOSE1:components/policy/core/common/config_dir_policy_loader.cc:120] Skipping recommended platform policies because no policy file was found at: /etc/opt/chrome/policies/recommended
+[1982:1982:1106/094755.423048:VERBOSE1:components/enterprise/browser/controller/chrome_browser_cloud_management_controller.cc:129] DM token = empty
+[1982:1982:1106/094755.424107:VERBOSE1:components/enterprise/browser/controller/chrome_browser_cloud_management_controller.cc:136] Enrollment token = 
+[1982:1982:1106/094755.427304:VERBOSE1:components/enterprise/browser/controller/chrome_browser_cloud_management_controller.cc:137] Client ID = dSCwRR5uHxM_PbPXhO2G29i2HCw
+[1982:1982:1106/094755.465462:VERBOSE1:components/policy/core/common/policy_service_impl.cc:626] Taking initial snapshot of POLICY_DOMAIN_CHROME policies
+[1982:1982:1106/094755.933130:VERBOSE1:components/variations/service/variations_field_trial_creator.cc:84] VariationsSeedUsage:2
+[1982:1982:1106/094755.966427:VERBOSE1:components/variations/service/variations_field_trial_creator.cc:407] VariationsSetupComplete
+[1982:1982:1106/094757.059468:VERBOSE1:base/allocator/scheduler_loop_quarantine_config.cc:199] No entry found for browser/global.
+[1982:1982:1106/094757.072817:VERBOSE1:base/allocator/scheduler_loop_quarantine_config.cc:199] No entry found for browser/*.
+[1982:2043:1106/094757.077279:VERBOSE1:dbus/bus.cc:916] Method call: message_type: MESSAGE_METHOD_CALL
+interface: org.freedesktop.DBus
+member: GetNameOwner
+signature: s
+
+string "org.freedesktop.login1"
+
+[1982:2043:1106/094757.185675:ERROR:dbus/bus.cc:406] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")
+[1982:2043:1106/094802.937122:VERBOSE1:dbus/bus.cc:916] Method call: message_type: MESSAGE_METHOD_CALL
+interface: org.freedesktop.DBus
+member: GetNameOwner
+signature: s
+
+string "org.chromium.bluetooth.Manager"
+
+[1982:2043:1106/094802.977118:VERBOSE1:dbus/bus.cc:699] Filter function already exists: 1 with associated data: 0x10000ccd00
+[1982:2043:1106/094802.981470:VERBOSE1:dbus/bus.cc:916] Method call: message_type: MESSAGE_METHOD_CALL
+interface: org.freedesktop.DBus
+member: GetNameOwner
+signature: s
+
+string "org.freedesktop.login1"
+
+[1982:2043:1106/094803.002131:ERROR:dbus/bus.cc:406] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")
+[1982:1982:1106/094803.145105:VERBOSE1:chrome/browser/media/webrtc/webrtc_event_log_manager.cc:126] WebRTC remote-bound event logging enabled.
+[1982:2043:1106/094803.192881:ERROR:dbus/bus.cc:406] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")
+[1982:1982:1106/094803.341769:VERBOSE1:components/proxy_config/pref_proxy_config_tracker_impl.cc:510] 0x14000512c0: set chrome proxy config service to 0x14001a3a20
+[1982:1982:1106/094803.504366:VERBOSE1:components/device_event_log/device_event_log_impl.cc:214] [09:48:03.501] Display: EVENT: x11_display_manager.cc:110 Displays updated, count: 1
+[1982:1982:1106/094803.514107:VERBOSE1:components/device_event_log/device_event_log_impl.cc:214] [09:48:03.513] Display: EVENT: x11_display_manager.cc:112 Display[0] bounds=[0,0 1920x1080], workarea=[0,0 1920x1080], scale=1, rotation=0, panel_rotation=0 external detected
+[1982:1982:1106/094803.676545:VERBOSE1:chrome/common/media/cdm_registration.cc:214] Registering bundled Widevine 4.10.3112.0
+[1982:2074:1106/094803.806629:ERROR:dbus/bus.cc:406] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")
+[1982:2074:1106/094803.855633:WARNING:dbus/object_proxy.cc:439] Failed to connect to NameOwnerChanged signal for object: /org/freedesktop/portal/desktop
+[1982:2074:1106/094803.939401:ERROR:dbus/bus.cc:406] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")
+[1982:2074:1106/094803.942435:ERROR:dbus/bus.cc:406] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")
+[1982:2045:1106/094804.062383:VERBOSE1:base/files/file_util_posix.cc:560] Cannot stat "/tmp/c/component_crx_cache/metadata.json": No such file or directory (2)
+[1982:1982:1106/094804.964490:VERBOSE1:gen/media/audio/pulse/pulse_stubs.cc:911] dlopen(libpulse.so.0) failed.
+[1982:1982:1106/094804.967039:VERBOSE1:gen/media/audio/pulse/pulse_stubs.cc:913] dlerror() says:
+libpulse.so.0: cannot open shared object file: No such file or directory
+[1982:1982:1106/094804.968808:VERBOSE1:media/audio/pulse/pulse_util.cc:237] Failed on loading the Pulse library and symbols
+[1982:1982:1106/094804.972628:WARNING:media/audio/linux/audio_manager_linux.cc:53] Falling back to ALSA for audio output. PulseAudio is not available or could not be initialized.
+[1982:2043:1106/094805.361629:ERROR:dbus/bus.cc:406] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")
+[1982:2089:1106/094805.503113:VERBOSE1:gen/media/gpu/vaapi/va_stubs.cc:663] dlopen(libva.so.2) failed.
+[1982:2089:1106/094805.511441:VERBOSE1:gen/media/gpu/vaapi/va_stubs.cc:665] dlerror() says:
+libva.so.2: cannot open shared object file: No such file or directory
+[1982:2089:1106/094805.517569:VERBOSE1:media/gpu/vaapi/vaapi_wrapper.cc:1747] GetHandle(): Either VADisplayStateSingleton::PreSandboxInitialization() hasn't been called or that method failed to find a suitable render node
+[1982:2089:1106/094805.612003:VERBOSE1:components/viz/service/main/viz_main_impl.cc:87] VizNullHypothesis is disabled (not a warning)
+[1982:2097:1106/094805.768370:VERBOSE1:base/allocator/scheduler_loop_quarantine_config.cc:199] No entry found for browser/viz-compositor.
+[1982:2038:1106/094806.031736:VERBOSE1:components/component_updater/component_installer.cc:513] StartRegistration for Optimization Guide On DeviceModels Manifest
+[1982:1982:1106/094806.042992:VERBOSE1:components/enterprise/browser/controller/chrome_browser_cloud_management_controller.cc:220] Starting CBCM Controller Initialization
+[1982:1982:1106/094806.049766:INFO:components/enterprise/browser/controller/chrome_browser_cloud_management_controller.cc:247] No machine level policy manager exists.
+[1982:1982:1106/094806.869757:VERBOSE1:components/policy/core/common/cloud/user_cloud_policy_store.cc:186] [policy_type=google/chrome/user] Initiating immediate policy load from disk
+[1982:1982:1106/094806.888245:VERBOSE1:components/policy/core/common/cloud/user_cloud_policy_store.cc:304] [policy_type=google/chrome/user] No policy found on disk
+[1982:1982:1106/094806.893308:VERBOSE1:components/policy/core/common/cloud/user_cloud_policy_store.cc:186] [policy_type=google/extension-install-cloud-policy/chrome/user] Initiating immediate policy load from disk
+[1982:1982:1106/094806.898955:VERBOSE1:components/policy/core/common/cloud/user_cloud_policy_store.cc:304] [policy_type=google/extension-install-cloud-policy/chrome/user] No policy found on disk
+[1982:1982:1106/094806.939481:VERBOSE1:components/policy/core/common/policy_service_impl.cc:626] Taking initial snapshot of POLICY_DOMAIN_CHROME policies
+[1982:2038:1106/094808.371336:VERBOSE1:base/files/file_util_posix.cc:560] Cannot stat "/tmp/c/Default/Web Applications/Logs": No such file or directory (2)

@@ -1,0 +1,63 @@
+=====FILE chrome-stderr.log 9706 bytes
+[5447:5537:1106/135431.055212:ERROR:dbus/bus.cc:406] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")
+[5447:5537:1106/135434.459151:ERROR:dbus/bus.cc:406] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")
+[5447:5537:1106/135434.659176:ERROR:dbus/bus.cc:406] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")
+[5447:5563:1106/135435.043861:ERROR:dbus/bus.cc:406] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")
+[5447:5563:1106/135435.052224:ERROR:dbus/bus.cc:406] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")
+[5447:5563:1106/135435.058099:ERROR:dbus/bus.cc:406] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")
+[5576:5576:1106/135438.509687:ERROR:ui/gl/angle_platform_impl.cc:34] Display.cpp:1506 (initialize): ANGLE Display::initialize error 12289: Unsupported GLX version (requires at least 1.3).
+ERR: Display.cpp:1506 (initialize): ANGLE Display::initialize error 12289: Unsupported GLX version (requires at least 1.3).
+[5576:5576:1106/135438.558432:ERROR:ui/gl/egl_util.cc:92] EGL Driver message (Critical) eglInitialize: Unsupported GLX version (requires at least 1.3).
+[5576:5576:1106/135438.562219:ERROR:ui/gl/gl_display.cc:613] eglInitialize OpenGL failed with error EGL_NOT_INITIALIZED, trying next display type
+[5576:5576:1106/135438.574442:ERROR:ui/gl/angle_platform_impl.cc:34] Display.cpp:1506 (initialize): ANGLE Display::initialize error 12289: Unsupported GLX version (requires at least 1.3).
+ERR: Display.cpp:1506 (initialize): ANGLE Display::initialize error 12289: Unsupported GLX version (requires at least 1.3).
+[5576:5576:1106/135438.576313:ERROR:ui/gl/egl_util.cc:92] EGL Driver message (Critical) eglInitialize: Unsupported GLX version (requires at least 1.3).
+[5576:5576:1106/135438.577220:ERROR:ui/gl/gl_display.cc:613] eglInitialize OpenGLES failed with error EGL_NOT_INITIALIZED
+[5576:5576:1106/135438.578259:ERROR:ui/gl/gl_display.cc:648] Initialization of all (2) EGL display types failed.
+[5576:5576:1106/135438.586963:ERROR:ui/ozone/common/gl_ozone_egl.cc:26] GLDisplayEGL::Initialize failed.
+[5576:5576:1106/135438.627824:ERROR:ui/gl/angle_platform_impl.cc:34] Display.cpp:1506 (initialize): ANGLE Display::initialize error 12289: Unsupported GLX version (requires at least 1.3).
+ERR: Display.cpp:1506 (initialize): ANGLE Display::initialize error 12289: Unsupported GLX version (requires at least 1.3).
+[5576:5576:1106/135438.629140:ERROR:ui/gl/egl_util.cc:92] EGL Driver message (Critical) eglInitialize: Unsupported GLX version (requires at least 1.3).
+[5576:5576:1106/135438.629670:ERROR:ui/gl/gl_display.cc:613] eglInitialize OpenGL failed with error EGL_NOT_INITIALIZED, trying next display type
+[5576:5576:1106/135438.655703:ERROR:ui/gl/angle_platform_impl.cc:34] Display.cpp:1506 (initialize): ANGLE Display::initialize error 12289: Unsupported GLX version (requires at least 1.3).
+ERR: Display.cpp:1506 (initialize): ANGLE Display::initialize error 12289: Unsupported GLX version (requires at least 1.3).
+[5576:5576:1106/135438.657461:ERROR:ui/gl/egl_util.cc:92] EGL Driver message (Critical) eglInitialize: Unsupported GLX version (requires at least 1.3).
+[5576:5576:1106/135438.660186:ERROR:ui/gl/gl_display.cc:613] eglInitialize OpenGLES failed with error EGL_NOT_INITIALIZED
+[5576:5576:1106/135438.660987:ERROR:ui/gl/gl_display.cc:648] Initialization of all (2) EGL display types failed.
+[5576:5576:1106/135438.662889:ERROR:ui/ozone/common/gl_ozone_egl.cc:26] GLDisplayEGL::Initialize failed.
+[5576:5576:1106/135439.270744:ERROR:components/viz/service/main/viz_main_impl.cc:192] Exiting GPU process due to errors during initialization
+[5447:5447:1106/135440.049076:ERROR:dbus/object_proxy.cc:572] Failed to call method: org.freedesktop.DBus.NameHasOwner: object_path= /org/freedesktop/DBus: unknown error type: 
+[5447:5537:1106/135440.068015:ERROR:dbus/bus.cc:406] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")
+[5447:5447:1106/135440.090699:ERROR:dbus/object_proxy.cc:572] Failed to call method: org.freedesktop.DBus.NameHasOwner: object_path= /org/freedesktop/DBus: unknown error type: 
+[5447:5537:1106/135440.093333:ERROR:dbus/bus.cc:406] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")
+[5447:5447:1106/135442.660156:ERROR:dbus/object_proxy.cc:572] Failed to call method: org.freedesktop.DBus.NameHasOwner: object_path= /org/freedesktop/DBus: unknown error type: 
+[5447:5447:1106/135442.748807:ERROR:dbus/object_proxy.cc:572] Failed to call method: org.freedesktop.DBus.NameHasOwner: object_path= /org/freedesktop/DBus: unknown error type: 
+[5447:5537:1106/135442.862252:ERROR:dbus/bus.cc:406] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")
+[5447:5447:1106/135443.294469:ERROR:dbus/object_proxy.cc:572] Failed to call method: org.freedesktop.DBus.NameHasOwner: object_path= /org/freedesktop/DBus: unknown error type: 
+[5447:5537:1106/135443.303768:ERROR:dbus/bus.cc:406] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")
+[5447:5447:1106/135443.551539:ERROR:dbus/object_proxy.cc:572] Failed to call method: org.freedesktop.DBus.Properties.GetAll: object_path= /org/freedesktop/UPower/devices/DisplayDevice: org.freedesktop.DBus.Error.ServiceUnknown: The name org.freedesktop.UPower was not provided by any .service files
+[5447:5447:1106/135443.562704:ERROR:dbus/object_proxy.cc:572] Failed to call method: org.freedesktop.DBus.NameHasOwner: object_path= /org/freedesktop/DBus: unknown error type: 
+[5447:5537:1106/135443.566993:ERROR:dbus/bus.cc:406] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")
+[5447:5447:1106/135443.600596:ERROR:dbus/object_proxy.cc:572] Failed to call method: org.freedesktop.DBus.NameHasOwner: object_path= /org/freedesktop/DBus: unknown error type: 
+[5606:5606:1106/135447.328117:ERROR:ui/gl/angle_platform_impl.cc:34] Display.cpp:1506 (initialize): ANGLE Display::initialize error 12289: Unsupported GLX version (requires at least 1.3).
+ERR: Display.cpp:1506 (initialize): ANGLE Display::initialize error 12289: Unsupported GLX version (requires at least 1.3).
+[5606:5606:1106/135447.365183:ERROR:ui/gl/egl_util.cc:92] EGL Driver message (Critical) eglInitialize: Unsupported GLX version (requires at least 1.3).
+[5606:5606:1106/135447.369883:ERROR:ui/gl/gl_display.cc:613] eglInitialize OpenGL failed with error EGL_NOT_INITIALIZED, trying next display type
+[5606:5606:1106/135447.389932:ERROR:ui/gl/angle_platform_impl.cc:34] Display.cpp:1506 (initialize): ANGLE Display::initialize error 12289: Unsupported GLX version (requires at least 1.3).
+ERR: Display.cpp:1506 (initialize): ANGLE Display::initialize error 12289: Unsupported GLX version (requires at least 1.3).
+[5606:5606:1106/135447.395587:ERROR:ui/gl/egl_util.cc:92] EGL Driver message (Critical) eglInitialize: Unsupported GLX version (requires at least 1.3).
+[5606:5606:1106/135447.398787:ERROR:ui/gl/gl_display.cc:613] eglInitialize OpenGLES failed with error EGL_NOT_INITIALIZED
+[5606:5606:1106/135447.401611:ERROR:ui/gl/gl_display.cc:648] Initialization of all (2) EGL display types failed.
+[5606:5606:1106/135447.406688:ERROR:ui/ozone/common/gl_ozone_egl.cc:26] GLDisplayEGL::Initialize failed.
+[5606:5606:1106/135447.448201:ERROR:ui/gl/angle_platform_impl.cc:34] Display.cpp:1506 (initialize): ANGLE Display::initialize error 12289: Unsupported GLX version (requires at least 1.3).
+ERR: Display.cpp:1506 (initialize): ANGLE Display::initialize error 12289: Unsupported GLX version (requires at least 1.3).
+[5606:5606:1106/135447.454990:ERROR:ui/gl/egl_util.cc:92] EGL Driver message (Critical) eglInitialize: Unsupported GLX version (requires at least 1.3).
+[5606:5606:1106/135447.460972:ERROR:ui/gl/gl_display.cc:613] eglInitialize OpenGL failed with error EGL_NOT_INITIALIZED, trying next display type
+[5606:5606:1106/135447.477495:ERROR:ui/gl/angle_platform_impl.cc:34] Display.cpp:1506 (initialize): ANGLE Display::initialize error 12289: Unsupported GLX version (requires at least 1.3).
+ERR: Display.cpp:1506 (initialize): ANGLE Display::initialize error 12289: Unsupported GLX version (requires at least 1.3).
+[5606:5606:1106/135447.483554:ERROR:ui/gl/egl_util.cc:92] EGL Driver message (Critical) eglInitialize: Unsupported GLX version (requires at least 1.3).
+[5606:5606:1106/135447.487117:ERROR:ui/gl/gl_display.cc:613] eglInitialize OpenGLES failed with error EGL_NOT_INITIALIZED
+[5606:5606:1106/135447.489936:ERROR:ui/gl/gl_display.cc:648] Initialization of all (2) EGL display types failed.
+[5606:5606:1106/135447.494360:ERROR:ui/ozone/common/gl_ozone_egl.cc:26] GLDisplayEGL::Initialize failed.
+[5606:5606:1106/135449.160428:ERROR:components/viz/service/main/viz_main_impl.cc:192] Exiting GPU process due to errors during initialization
+[5447:5447:1106/135501.630785:ERROR:content/browser/gpu/gpu_process_host.cc:1042] GPU process exited unexpectedly: exit_code=9

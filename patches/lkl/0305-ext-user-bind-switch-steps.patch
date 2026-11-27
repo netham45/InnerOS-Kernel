@@ -1,0 +1,167 @@
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index ba55c8d..a11b1fe 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -62,6 +62,7 @@ LKL_ENTRY_POINTS := lkl_start_kernel lkl_sys_halt lkl_syscall lkl_trigger_irq \
+ 	lkl_cpu_lease_profile_snapshot \
+ 	lkl_ext_user_cpu_acct_snapshot lkl_external_task_acct_stamps \
+ 	lkl_cpu_acct_ext_other_sites lkl_cpu_acct_syscall_steps \
++	lkl_cpu_acct_switch_steps \
+ 	lkl_external_task_claim_init \
+ 	lkl_external_task_bind lkl_external_task_bind_diagnostic \
+ 	lkl_external_task_try_bind lkl_external_task_unbind \
+diff --git a/arch/lkl/include/asm/cpu_acct.h b/arch/lkl/include/asm/cpu_acct.h
+index 83b1df2..c23d188 100644
+--- a/arch/lkl/include/asm/cpu_acct.h
++++ b/arch/lkl/include/asm/cpu_acct.h
+@@ -133,4 +133,24 @@ u64 *lkl_external_task_acct_steps_slot(struct lkl_external_task *task);
+ void lkl_cpu_acct_steps_commit(u64 *step, u64 release);
+ int lkl_cpu_acct_syscall_steps(struct lkl_cpu_acct_steps *out);
+ 
++/*
++ * switch_to_host_task() accounting (every caller; the lease is held):
++ * how a bind reached the task and where the time of a real switch goes.
++ * Paths: 0 same (current is already the task: nothing to do), 1 jump (the
++ * calling host thread schedule()s through a setjmp'd frame and re-posts its
++ * own scheduling semaphore), 2 fiber (current is a fiber, e.g. idle).  For
++ * the two switching paths, cycles are split into wake (wake_up_process),
++ * sched (the schedule() round trip up to the new task running) and tail
++ * (schedule_tail).
++ */
++#define LKL_CPU_ACCT_SWITCH_PATHS 3
++struct lkl_cpu_acct_switch {
++	u64 version;
++	u64 count[LKL_CPU_ACCT_SWITCH_PATHS];
++	u64 wake_tsc[LKL_CPU_ACCT_SWITCH_PATHS];
++	u64 sched_tsc[LKL_CPU_ACCT_SWITCH_PATHS];
++	u64 tail_tsc[LKL_CPU_ACCT_SWITCH_PATHS];
++};
++int lkl_cpu_acct_switch_steps(struct lkl_cpu_acct_switch *out);
++
+ #endif /* _ASM_LKL_CPU_ACCT_H */
+diff --git a/arch/lkl/kernel/threads.c b/arch/lkl/kernel/threads.c
+index 34356b3..09050c9 100644
+--- a/arch/lkl/kernel/threads.c
++++ b/arch/lkl/kernel/threads.c
+@@ -252,22 +252,47 @@ int host_task_stub(void *unused)
+ 	return 0;
+ }
+ 
++static struct lkl_cpu_acct_switch acct_switch = { .version = 1 };
++
++int lkl_cpu_acct_switch_steps(struct lkl_cpu_acct_switch *out)
++{
++	const u64 *src = (const u64 *)&acct_switch;
++	u64 *dst = (u64 *)out;
++	size_t i;
++
++	BUILD_BUG_ON(sizeof(*out) != (1 + 4 * LKL_CPU_ACCT_SWITCH_PATHS) *
++		     sizeof(u64));
++	if (!out)
++		return -EINVAL;
++	/* Lock-free: a snapshot may span one bind being added. */
++	for (i = 0; i < sizeof(*out) / sizeof(u64); i++)
++		dst[i] = READ_ONCE(src[i]);
++	return 0;
++}
++
+ void switch_to_host_task(struct task_struct *task)
+ {
+ 	struct task_struct *selected;
++	u64 woke, scheduled, start;
++	unsigned int path;
+ 
+ 	if (WARN_ON(!test_tsk_thread_flag(task, TIF_HOST_THREAD)))
+ 		return;
+ 
+ 	task_thread_info(task)->tid = lkl_ops->thread_self();
+ 
+-	if (current == task)
++	if (current == task) {
++		acct_switch.count[0]++;
+ 		return;
++	}
+ 
++	start = lkl_cpu_acct_tsc();
+ 	if (READ_ONCE(task->__state) == TASK_NEW)
+ 		wake_up_new_task(task);
+ 	else
+ 		wake_up_process(task);
++	woke = lkl_cpu_acct_tsc();
++	path = current_thread_info()->fiber ? 2 : 1;
+ 	if (current_thread_info()->fiber) {
+ 		selected = lkl_run_current_fiber(task);
+ 		lkl_handle_fiber_result(selected);
+@@ -277,7 +302,12 @@ void switch_to_host_task(struct task_struct *task)
+ 		thread_sched_jb();
+ 		lkl_ops->sem_down(task_thread_info(task)->sched_sem);
+ 	}
++	scheduled = lkl_cpu_acct_tsc();
+ 	schedule_tail(abs_prev);
++	acct_switch.count[path]++;
++	acct_switch.wake_tsc[path] += woke - start;
++	acct_switch.sched_tsc[path] += scheduled - woke;
++	acct_switch.tail_tsc[path] += lkl_cpu_acct_tsc() - scheduled;
+ }
+ 
+ struct thread_bootstrap_arg {
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index 414a899..6e9f610 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -311,6 +311,25 @@ struct lkl_cpu_acct_steps {
+ };
+ int lkl_cpu_acct_syscall_steps(struct lkl_cpu_acct_steps *out);
+ 
++/*
++ * How external-task binds reach their task (switch_to_host_task, every
++ * caller).  Path 0: current already is the task (no switch); 1: jump switch
++ * on the calling host thread (schedule() through a setjmp'd frame); 2: the
++ * current task is a fiber.  count[p] binds took path p; for paths 1 and 2
++ * wake_tsc = wake_up_process, sched_tsc = schedule() round trip until the
++ * task runs, tail_tsc = schedule_tail, all cumulative TSC cycles.
++ * Lock-free copy; returns 0.
++ */
++#define LKL_CPU_ACCT_SWITCH_DECLARED_BY_KERNEL 1
++struct lkl_cpu_acct_switch {
++	uint64_t version;	/* 1 */
++	uint64_t count[3];
++	uint64_t wake_tsc[3];
++	uint64_t sched_tsc[3];
++	uint64_t tail_tsc[3];
++};
++int lkl_cpu_acct_switch_steps(struct lkl_cpu_acct_switch *out);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/tools/lkl/lib/jmp_buf.c b/tools/lkl/lib/jmp_buf.c
+index 4cce84b..ee55dbb 100644
+--- a/tools/lkl/lib/jmp_buf.c
++++ b/tools/lkl/lib/jmp_buf.c
+@@ -1,13 +1,23 @@
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
+ #include <setjmp.h>
+ #include <lkl_host.h>
+ 
++/*
++ * _setjmp/_longjmp, not setjmp/longjmp: BSD libc setjmp() saves and longjmp()
++ * restores the signal mask, one sigprocmask system call each.  Every LKL jump
++ * (thread_sched_jb, the external-user exit frame, the exit jump) is made and
++ * taken on the same host thread with an unchanged signal mask, so there is
++ * nothing to restore.
++ */
+ void jmp_buf_set(struct lkl_jmp_buf *jmpb, void (*f)(void))
+ {
+-	if (!setjmp(*((jmp_buf *)jmpb->buf)))
++	if (!_setjmp(*((jmp_buf *)jmpb->buf)))
+ 		f();
+ }
+ 
+ void jmp_buf_longjmp(struct lkl_jmp_buf *jmpb, int val)
+ {
+-	longjmp(*((jmp_buf *)jmpb->buf), val);
++	_longjmp(*((jmp_buf *)jmpb->buf), val);
+ }

@@ -1,0 +1,113 @@
+diff --git a/arch/lkl/include/asm/ext_user.h b/arch/lkl/include/asm/ext_user.h
+--- a/arch/lkl/include/asm/ext_user.h
++++ b/arch/lkl/include/asm/ext_user.h
+@@ -140,10 +140,14 @@
+ #define LKL_EXT_USER_PAGE_SOURCE_CACHE 2
+ #define LKL_EXT_USER_PAGE_SOURCE_SHARED 3
+ struct lkl_ext_user_page_state {
+ 	u64 vma_start, vma_end;
++	u64 vma_flags, file_size, file_offset;
++	u64 file_inode, file_device;
+ 	u64 physical_offset;
+ 	u32 vma_prot, pte_prot;
+ 	u32 pte_present, pte_source;
++	u32 file_present;
++	char file_path[224];
+ };
+ /* Diagnostic snapshot of the bound task's complete Linux VMA table. */
+ struct lkl_ext_user_vma_state {
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -4226,6 +4226,21 @@ int lkl_ext_user_page_state(struct lkl_external_task *handle, u64 address,
+ 	mmap_read_lock(mm);
+ 	vma = vma_lookup(mm, (unsigned long)address);
+ 	if (vma) {
++		state->vma_flags = vma->vm_flags;
++		state->file_offset = (u64)vma->vm_pgoff << PAGE_SHIFT;
++		if (vma->vm_file) {
++			struct inode *inode = file_inode(vma->vm_file);
++			char *path;
++
++			state->file_present = 1;
++			state->file_inode = inode->i_ino;
++			state->file_device = inode->i_sb->s_dev;
++			state->file_size = i_size_read(inode);
++			path = d_path(&vma->vm_file->f_path, state->file_path,
++				      sizeof(state->file_path));
++			if (!IS_ERR(path))
++				memmove(state->file_path, path, strlen(path) + 1);
++		}
+ 		state->vma_start = vma->vm_start;
+ 		state->vma_end = vma->vm_end;
+ 		if (vma->vm_flags & VM_READ)
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -71,7 +71,6 @@ struct lkl_cpu {
+ 	struct lkl_sem *shutdown_sem;
+ } cpu;
+ 
+-#if defined(LKL_EXT_DIAGNOSTIC) && LKL_EXT_DIAGNOSTIC
+ static void lkl_cpu_record_owner_task(void)
+ {
+ 	struct thread_info *ti = current_thread_info();
+@@ -91,9 +90,7 @@ static void lkl_cpu_record_owner_task(void)
+ 		WRITE_ONCE(cpu.owner_comm[i], READ_ONCE(ti->task->comm[i]));
+ }
+-#endif
+ 
+ /* A diagnostic callback never waits for CPU ownership. */
+-#if defined(LKL_EXT_DIAGNOSTIC) && LKL_EXT_DIAGNOSTIC
+ #define LKL_CPU_TRACE(op, thread) do { \
+ 	if (lkl_ops->cpu_lease_trace) \
+ 		lkl_ops->cpu_lease_trace(op, thread, cpu.owner_pid, \
+@@ -101,9 +98,6 @@ static void lkl_cpu_record_owner_task(void)
+ 			(unsigned long)__builtin_return_address(0), \
+ 			(unsigned long)__builtin_return_address(1)); \
+ } while (0)
+-#else
+-#define LKL_CPU_TRACE(op, thread) do { } while (0)
+-#endif
+ 
+ #if defined(PS5_HOTPATH) && PS5_HOTPATH
+ static struct lkl_cpu_lease_profile lease_profile;
+@@ -177,5 +171,8 @@ static int __cpu_try_get_lock(int n, bool woken)
+ 	if (!cpu.owner)
+ 		lkl_cpu_record_owner_task();
++#else
++	if (!cpu.owner && lkl_ops->cpu_lease_trace)
++		lkl_cpu_record_owner_task();
+ #endif
+ #if defined(PS5_HOTPATH) && PS5_HOTPATH
+ 	if (!cpu.owner) {
+@@ -203,9 +200,12 @@ void lkl_cpu_change_owner(lkl_thread_t owner)
+ 	lkl_ops->mutex_lock(cpu.lock);
+ 	if (cpu.count > 1)
+ 		lkl_bug("bad count while changing owner\n");
+-#if defined(LKL_EXT_DIAGNOSTIC) && LKL_EXT_DIAGNOSTIC
+ 	LKL_CPU_TRACE(2, cpu.owner);
++#if defined(LKL_EXT_DIAGNOSTIC) && LKL_EXT_DIAGNOSTIC
+ 	lkl_cpu_record_owner_task();
++#else
++	if (lkl_ops->cpu_lease_trace)
++		lkl_cpu_record_owner_task();
+ #endif
+ #if defined(PS5_HOTPATH) && PS5_HOTPATH
+ 	lease_profile.slots[cpu.profile_index].hold_ns +=
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -96,8 +96,12 @@
+ struct lkl_ext_user_page_state {
+ 	uint64_t vma_start, vma_end;
++	uint64_t vma_flags, file_size, file_offset;
++	uint64_t file_inode, file_device;
+ 	uint64_t physical_offset;
+ 	uint32_t vma_prot, pte_prot;
+ 	uint32_t pte_present, pte_source;
++	uint32_t file_present;
++	char file_path[224];
+ };
+ /* Diagnostic snapshot of the bound task's complete Linux VMA table. A NULL
+  * records pointer with zero capacity returns the required record count. */

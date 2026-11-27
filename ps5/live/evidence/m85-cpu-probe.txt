@@ -1,0 +1,15 @@
+[41156962 ms] lklfb-ubuntu-init: {"event":"cpu_probe_env","granted":"000000000000ea00","osrelease":"0.0-prototype","sw_version_rc":0,"sw_version":"10.600.006","sw_raw":"10600006"}
+[41156962 ms] lklfb-ubuntu-init: {"event":"cpu_solo","cpu":9,"pin_errno":0,"thread_mask":"0000000000000200","wall_ns":40362698,"cpu_ns":35604000,"iterations":15742000}
+[41156962 ms] lklfb-ubuntu-init: {"event":"cpu_solo","cpu":11,"pin_errno":0,"thread_mask":"0000000000000800","wall_ns":40000901,"cpu_ns":36110000,"iterations":16016000}
+[41156962 ms] lklfb-ubuntu-init: {"event":"cpu_solo","cpu":13,"pin_errno":0,"thread_mask":"0000000000002000","wall_ns":40001061,"cpu_ns":38467000,"iterations":17043000}
+[41156962 ms] lklfb-ubuntu-init: {"event":"cpu_solo","cpu":14,"pin_errno":0,"thread_mask":"0000000000004000","wall_ns":40000902,"cpu_ns":36914000,"iterations":16233000}
+[41156962 ms] lklfb-ubuntu-init: {"event":"cpu_solo","cpu":15,"pin_errno":0,"thread_mask":"0000000000008000","wall_ns":40001623,"cpu_ns":39568000,"iterations":16804000}
+[41156962 ms] lklfb-ubuntu-init: {"event":"pingpong","a":13,"b":13,"rounds":4000,"oneway_ns":{"min":6695,"p50":6736,"p95":10464,"p99":32555,"max":1972521},"pin_errno":[0,0]}
+[41156962 ms] lklfb-ubuntu-init: {"event":"pingpong","a":14,"b":14,"rounds":4000,"oneway_ns":{"min":6695,"p50":6736,"p95":10263,"p99":30430,"max":338663},"pin_errno":[0,0]}
+[41156962 ms] lklfb-ubuntu-init: {"event":"pingpong","a":15,"b":15,"rounds":4000,"oneway_ns":{"min":6695,"p50":6775,"p95":12388,"p99":35161,"max":2071871},"pin_errno":[0,0]}
+[41156962 ms] lklfb-ubuntu-init: {"event":"pingpong","a":13,"b":14,"rounds":4000,"oneway_ns":{"min":1563,"p50":7698,"p95":14553,"p99":56571,"max":1354813},"pin_errno":[0,0]}
+[41156962 ms] lklfb-ubuntu-init: {"event":"pingpong","a":14,"b":15,"rounds":4000,"oneway_ns":{"min":1643,"p50":7818,"p95":16278,"p99":56330,"max":1832397},"pin_errno":[0,0]}
+[41156962 ms] lklfb-ubuntu-init: {"event":"pingpong","a":13,"b":15,"rounds":4000,"oneway_ns":{"min":1523,"p50":7738,"p95":15516,"p99":42017,"max":5120401},"pin_errno":[0,0]}
+[41156962 ms] lklfb-ubuntu-init: {"event":"pingpong","a":9,"b":9,"rounds":4000,"oneway_ns":{"min":6735,"p50":6775,"p95":9742,"p99":26822,"max":476702},"pin_errno":[0,0]}
+[41156962 ms] lklfb-ubuntu-init: {"event":"pingpong","a":11,"b":11,"rounds":4000,"oneway_ns":{"min":6735,"p50":6775,"p95":9903,"p99":34680,"max":494142},"pin_errno":[0,0]}
+[41187125 ms] lklfb-ubuntu-init: RUNTIME {"event":"ps5_clocks","point":"periodic","tsc_hz":800000000,"have":[1,1,1,1,1],"core_rc":0,"core_mhz":[3200,3200,3200,3200,800,800,800,800],"soc_rc":0,"soc":[1254,500,762,762,762,2000,1000,1000,500,738,1000,1200,1200,600,1111,1250,1394,330,660,400,450,2000,2000,225,250,450]}

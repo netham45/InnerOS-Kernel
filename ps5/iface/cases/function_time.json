@@ -1,0 +1,459 @@
+{
+  "schema_version": 1,
+  "firmware": "10.60",
+  "family": "function_time",
+  "cases": [
+    {
+      "id": "kimports.callout_init",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:ia_callout",
+      "binding": {
+        "id": "kimports.callout_init",
+        "address": "0xb92110",
+        "address_space": "text",
+        "function": "callout_init",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct callout *",
+            "int"
+          ],
+          "variadic": false,
+          "c": "void callout_init(struct callout *, int);"
+        }
+      },
+      "invariant": "An actual one-shot target callout invokes the module handler exactly once within 100ms; a second future callout is cancelled, drained and never fires.",
+      "setup": "Initialize a private 64-byte target callout and schedule its first 1ms callback, preserving its typed heap argument through the bounded wait.",
+      "cleanup": "Cancel and drain both arms on success; cancel without blocking on callback timeout; retain the typed M_TEMP heap timer and callback argument on every path.",
+      "execution": "call",
+      "macro": "PS5_CASE_KIMPORTS_CALLOUT_INIT",
+      "binding_status": "proven",
+      "phase": "callback",
+      "callback_rank": 10,
+      "callback_timeout_ms": 100,
+      "runtime_owner": "SELF",
+      "kernel_callbacks": ["ps5_time_callout_fire"],
+      "supporting_bindings": ["kimports.callout_reset_sbt_on", "kimports.callout_stop_safe", "kimports.nanouptime", "kimports.pause_sbt", "kimports.malloc", "helpers.M_TEMP", "symbol.tick_sbt", "inline.struct.thread.td_critnest"]
+    },
+    {
+      "id": "kimports.callout_reset_sbt_on",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:ia_callout",
+      "binding": {
+        "id": "kimports.callout_reset_sbt_on",
+        "address": "0xb91430",
+        "address_space": "text",
+        "function": "callout_reset_sbt_on",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct callout *",
+            "int64_t",
+            "int64_t",
+            "void (*)(void *)",
+            "void *",
+            "int",
+            "int"
+          ],
+          "variadic": false,
+          "c": "int callout_reset_sbt_on(struct callout *, int64_t, int64_t, void (*)(void *), void *, int, int);"
+        }
+      },
+      "invariant": "A real one-shot reset invokes the module handler exactly once within 100ms; a future rearm is cancelled and drained while the heap callback argument remains pinned.",
+      "setup": "Initialize a private 64-byte target callout, then arm a 1ms one-shot with a simple module callback and independently sampled clock.",
+      "cleanup": "Cancel and drain both arms on success; cancel without blocking on callback timeout; retain the typed M_TEMP heap timer and callback argument on every path.",
+      "execution": "call",
+      "macro": "PS5_CASE_KIMPORTS_CALLOUT_RESET_SBT_ON",
+      "binding_status": "proven",
+      "phase": "callback",
+      "callback_rank": 10,
+      "callback_timeout_ms": 100,
+      "runtime_owner": "SELF",
+      "kernel_callbacks": ["ps5_time_callout_fire"],
+      "supporting_bindings": ["kimports.callout_init", "kimports.callout_stop_safe", "kimports.nanouptime", "kimports.pause_sbt", "kimports.malloc", "helpers.M_TEMP", "symbol.tick_sbt", "inline.struct.thread.td_critnest"]
+    },
+    {
+      "id": "kimports.callout_stop_safe",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:ia_callout",
+      "binding": {
+        "id": "kimports.callout_stop_safe",
+        "address": "0xb91920",
+        "address_space": "text",
+        "function": "_callout_stop_safe",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct callout *",
+            "int",
+            "void (*)(void *)"
+          ],
+          "variadic": false,
+          "c": "int _callout_stop_safe(struct callout *, int, void (*)(void *));"
+        }
+      },
+      "invariant": "Draining a fired one-shot completes its module callback; ordinary stop removes a second future timer and final drain leaves typed heap state pinned for an already-fetched callback.",
+      "setup": "Initialize and arm a real private callout with a 1ms callback; observe its bounded completion before a one-second rearm.",
+      "cleanup": "Cancel and drain both arms on success; cancel without blocking on callback timeout; retain the typed M_TEMP heap timer and callback argument on every path.",
+      "execution": "call",
+      "macro": "PS5_CASE_KIMPORTS_CALLOUT_STOP_SAFE",
+      "binding_status": "proven",
+      "phase": "callback",
+      "callback_rank": 10,
+      "callback_timeout_ms": 100,
+      "runtime_owner": "SELF",
+      "kernel_callbacks": ["ps5_time_callout_fire"],
+      "supporting_bindings": ["kimports.callout_init", "kimports.callout_reset_sbt_on", "kimports.nanouptime", "kimports.pause_sbt", "kimports.malloc", "helpers.M_TEMP", "symbol.tick_sbt", "inline.struct.thread.td_critnest"]
+    },
+    {
+      "id": "kimports.kern_clock_gettime",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:1191-1200",
+      "binding": {
+        "id": "kimports.kern_clock_gettime",
+        "address": "0x6d5e60",
+        "address_space": "text",
+        "function": "kern_clock_gettime",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "int",
+            "struct timespec *"
+          ],
+          "variadic": false,
+          "c": "int kern_clock_gettime(struct thread *, int, struct timespec *);"
+        }
+      },
+      "invariant": "CLOCK_MONOTONIC=4 must lie within independently sampled raw nanouptime before/after; INT_MAX must return EINVAL=22. The known PS5 resume-offset mismatch is reported FAIL, not normalized away.",
+      "setup": "Validate syscall td/GS identity and relocated text; initialize three stack timespecs; bind raw nanouptime separately from kern_clock_gettime.",
+      "cleanup": "No allocated resources, callbacks or sleeping.",
+      "execution": "call",
+      "macro": "PS5_CASE_KIMPORTS_KERN_CLOCK_GETTIME",
+      "binding_status": "proven",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "kimports.nanouptime",
+        "symbol.tick_sbt",
+        "helpers.binuptime",
+        "inline.struct.thread.td_critnest"
+      ]
+    },
+    {
+      "id": "kimports.pause_sbt",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_b.c:ib_time",
+      "binding": {
+        "id": "kimports.pause_sbt",
+        "address": "0xc026a0",
+        "address_space": "text",
+        "function": "pause_sbt",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "const char *",
+            "int64_t",
+            "int64_t",
+            "int"
+          ],
+          "variadic": false,
+          "c": "int pause_sbt(const char *, int64_t, int64_t, int);"
+        }
+      },
+      "invariant": "The bounded native pause returns EWOULDBLOCK=35; independently bound kern_clock_gettime elapsed time is at least the requested interval and at most100ms.",
+      "setup": "Read independent monotonic clock before/after a positive <=100ms pause. Tick pause converts one tick using validated live symbol.tick_sbt; SBT pause requests1ms.",
+      "cleanup": "No resources, callbacks or loops; every requested sleep is bounded by100ms.",
+      "execution": "call",
+      "binding_status": "proven",
+      "macro": "PS5_CASE_KIMPORTS_PAUSE_SBT",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "kimports.nanouptime",
+        "symbol.tick_sbt",
+        "helpers.binuptime",
+        "inline.struct.thread.td_critnest"
+      ]
+    },
+    {
+      "id": "loader._callout_stop_safe",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:ia_callout",
+      "binding": {
+        "id": "loader._callout_stop_safe",
+        "address": "0xb91920",
+        "address_space": "text",
+        "function": "_callout_stop_safe",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct callout *",
+            "int",
+            "void (*)(void *)"
+          ],
+          "variadic": false,
+          "c": "int _callout_stop_safe(struct callout *, int, void (*)(void *));"
+        }
+      },
+      "invariant": "Draining a fired one-shot completes its module callback; ordinary stop removes a second future timer and final drain leaves typed heap state pinned for an already-fetched callback.",
+      "setup": "Initialize and arm a real private callout with a 1ms callback; observe its bounded completion before a one-second rearm.",
+      "cleanup": "Cancel and drain both arms on success; cancel without blocking on callback timeout; retain the typed M_TEMP heap timer and callback argument on every path.",
+      "execution": "call",
+      "macro": "PS5_CASE_LOADER__CALLOUT_STOP_SAFE",
+      "binding_status": "proven",
+      "phase": "callback",
+      "callback_rank": 10,
+      "callback_timeout_ms": 100,
+      "runtime_owner": "SELF",
+      "kernel_callbacks": ["ps5_time_callout_fire"],
+      "supporting_bindings": ["kimports.callout_init", "kimports.callout_reset_sbt_on", "kimports.nanouptime", "kimports.pause_sbt", "kimports.malloc", "helpers.M_TEMP", "symbol.tick_sbt", "inline.struct.thread.td_critnest"]
+    },
+    {
+      "id": "loader.callout_init",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:ia_callout",
+      "binding": {
+        "id": "loader.callout_init",
+        "address": "0xb92110",
+        "address_space": "text",
+        "function": "callout_init",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct callout *",
+            "int"
+          ],
+          "variadic": false,
+          "c": "void callout_init(struct callout *, int);"
+        }
+      },
+      "invariant": "An actual one-shot target callout invokes the module handler exactly once within 100ms; a second future callout is cancelled, drained and never fires.",
+      "setup": "Initialize a private 64-byte target callout and schedule its first 1ms callback, preserving its typed heap argument through the bounded wait.",
+      "cleanup": "Cancel and drain both arms on success; cancel without blocking on callback timeout; retain the typed M_TEMP heap timer and callback argument on every path.",
+      "execution": "call",
+      "macro": "PS5_CASE_LOADER_CALLOUT_INIT",
+      "binding_status": "proven",
+      "phase": "callback",
+      "callback_rank": 10,
+      "callback_timeout_ms": 100,
+      "runtime_owner": "SELF",
+      "kernel_callbacks": ["ps5_time_callout_fire"],
+      "supporting_bindings": ["kimports.callout_reset_sbt_on", "kimports.callout_stop_safe", "kimports.nanouptime", "kimports.pause_sbt", "kimports.malloc", "helpers.M_TEMP", "symbol.tick_sbt", "inline.struct.thread.td_critnest"]
+    },
+    {
+      "id": "loader.callout_reset_sbt_on",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:ia_callout",
+      "binding": {
+        "id": "loader.callout_reset_sbt_on",
+        "address": "0xb91430",
+        "address_space": "text",
+        "function": "callout_reset_sbt_on",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct callout *",
+            "int64_t",
+            "int64_t",
+            "void (*)(void *)",
+            "void *",
+            "int",
+            "int"
+          ],
+          "variadic": false,
+          "c": "int callout_reset_sbt_on(struct callout *, int64_t, int64_t, void (*)(void *), void *, int, int);"
+        }
+      },
+      "invariant": "A real one-shot reset invokes the module handler exactly once within 100ms; a future rearm is cancelled and drained while the heap callback argument remains pinned.",
+      "setup": "Initialize a private 64-byte target callout, then arm a 1ms one-shot with a simple module callback and independently sampled clock.",
+      "cleanup": "Cancel and drain both arms on success; cancel without blocking on callback timeout; retain the typed M_TEMP heap timer and callback argument on every path.",
+      "execution": "call",
+      "macro": "PS5_CASE_LOADER_CALLOUT_RESET_SBT_ON",
+      "binding_status": "proven",
+      "phase": "callback",
+      "callback_rank": 10,
+      "callback_timeout_ms": 100,
+      "runtime_owner": "SELF",
+      "kernel_callbacks": ["ps5_time_callout_fire"],
+      "supporting_bindings": ["kimports.callout_init", "kimports.callout_stop_safe", "kimports.nanouptime", "kimports.pause_sbt", "kimports.malloc", "helpers.M_TEMP", "symbol.tick_sbt", "inline.struct.thread.td_critnest"]
+    },
+    {
+      "id": "loader.kern_clock_gettime",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:1191-1200",
+      "binding": {
+        "id": "loader.kern_clock_gettime",
+        "address": "0x6d5e60",
+        "address_space": "text",
+        "function": "kern_clock_gettime",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "int",
+            "struct timespec *"
+          ],
+          "variadic": false,
+          "c": "int kern_clock_gettime(struct thread *, int, struct timespec *);"
+        }
+      },
+      "invariant": "CLOCK_MONOTONIC=4 must lie within independently sampled raw nanouptime before/after; INT_MAX must return EINVAL=22. The known PS5 resume-offset mismatch is reported FAIL, not normalized away.",
+      "setup": "Validate syscall td/GS identity and relocated text; initialize three stack timespecs; bind raw nanouptime separately from kern_clock_gettime.",
+      "cleanup": "No allocated resources, callbacks or sleeping.",
+      "execution": "call",
+      "macro": "PS5_CASE_LOADER_KERN_CLOCK_GETTIME",
+      "binding_status": "proven",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "kimports.nanouptime",
+        "symbol.tick_sbt",
+        "helpers.binuptime",
+        "inline.struct.thread.td_critnest"
+      ]
+    },
+    {
+      "id": "loader.nanotime",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_b.c:ib_time / IFACE_SHARED_TIME_OBSERVATIONS",
+      "binding": {
+        "id": "loader.nanotime",
+        "address": "0xacd080",
+        "address_space": "text",
+        "function": "nanotime",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct timespec *"
+          ],
+          "variadic": false,
+          "c": "void nanotime(struct timespec *);"
+        }
+      },
+      "invariant": "nanotime returns normalized nanoseconds and is bracketed by independent kern_clock_gettime(CLOCK_REALTIME=0) observations, not three calls through the same binding.",
+      "setup": "Validate td/GS identity and relocated text; zero stack timespecs; use the independently bound three-argument kernel clock for bracketing.",
+      "cleanup": "No resources or waits.",
+      "execution": "call",
+      "macro": "PS5_CASE_LOADER_NANOTIME",
+      "binding_status": "proven",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "kimports.nanouptime",
+        "symbol.tick_sbt",
+        "helpers.binuptime",
+        "inline.struct.thread.td_critnest"
+      ]
+    },
+    {
+      "id": "loader.nanouptime",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_b.c:ib_time",
+      "binding": {
+        "id": "loader.nanouptime",
+        "address": "0xaccdb0",
+        "address_space": "text",
+        "function": "nanouptime",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct timespec *"
+          ],
+          "variadic": false,
+          "c": "void nanouptime(struct timespec *);"
+        }
+      },
+      "invariant": "Raw nanouptime must be normalized and bracketed by independently bound binuptime binary-fraction observations converted to nanoseconds, not repeated calls through nanouptime.",
+      "setup": "Validate relocated text and syscall td/GS identity; sample real helper binuptime before/after nanouptime with stack-owned output objects.",
+      "cleanup": "No resources, waits or kernel callbacks.",
+      "execution": "call",
+      "binding_status": "proven",
+      "macro": "PS5_CASE_LOADER_NANOUPTIME",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "prerequisite_ids": [
+        "helpers.binuptime"
+      ],
+      "supporting_bindings": [
+        "kimports.nanouptime",
+        "symbol.tick_sbt",
+        "helpers.binuptime",
+        "inline.struct.thread.td_critnest"
+      ]
+    },
+    {
+      "id": "loader.pause",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_b.c:ib_time",
+      "binding": {
+        "id": "loader.pause",
+        "address": "0xc026a0",
+        "address_space": "text",
+        "function": "pause_sbt",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "const char *",
+            "int64_t",
+            "int64_t",
+            "int"
+          ],
+          "variadic": false,
+          "c": "int pause_sbt(const char *, int64_t, int64_t, int);"
+        }
+      },
+      "invariant": "The bounded native pause returns EWOULDBLOCK=35; independently bound kern_clock_gettime elapsed time is at least the requested interval and at most100ms.",
+      "setup": "Read independent monotonic clock before/after a positive <=100ms pause. Tick pause converts one tick using validated live symbol.tick_sbt; SBT pause requests1ms.",
+      "cleanup": "No resources, callbacks or loops; every requested sleep is bounded by100ms.",
+      "execution": "call",
+      "binding_status": "proven",
+      "macro": "PS5_CASE_LOADER_PAUSE",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "kimports.nanouptime",
+        "symbol.tick_sbt",
+        "helpers.binuptime",
+        "inline.struct.thread.td_critnest"
+      ]
+    },
+    {
+      "id": "loader.pause_sbt",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_b.c:ib_time",
+      "binding": {
+        "id": "loader.pause_sbt",
+        "address": "0xc026a0",
+        "address_space": "text",
+        "function": "pause_sbt",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "const char *",
+            "int64_t",
+            "int64_t",
+            "int"
+          ],
+          "variadic": false,
+          "c": "int pause_sbt(const char *, int64_t, int64_t, int);"
+        }
+      },
+      "invariant": "The bounded native pause returns EWOULDBLOCK=35; independently bound kern_clock_gettime elapsed time is at least the requested interval and at most100ms.",
+      "setup": "Read independent monotonic clock before/after a positive <=100ms pause. Tick pause converts one tick using validated live symbol.tick_sbt; SBT pause requests1ms.",
+      "cleanup": "No resources, callbacks or loops; every requested sleep is bounded by100ms.",
+      "execution": "call",
+      "binding_status": "proven",
+      "macro": "PS5_CASE_LOADER_PAUSE_SBT",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "kimports.nanouptime",
+        "symbol.tick_sbt",
+        "helpers.binuptime",
+        "inline.struct.thread.td_critnest"
+      ]
+    }
+  ],
+  "kernel_callback_policy": "No kernel-to-module function pointer callbacks; all executing cases have kernel_callbacks:[]"
+}

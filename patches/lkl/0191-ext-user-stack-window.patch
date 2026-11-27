@@ -1,0 +1,297 @@
+diff --git a/arch/lkl/include/asm/ext_user.h b/arch/lkl/include/asm/ext_user.h
+index 3aac35f..06c4427 100644
+--- a/arch/lkl/include/asm/ext_user.h
++++ b/arch/lkl/include/asm/ext_user.h
+@@ -134,6 +134,16 @@ struct lkl_ext_user_page_state {
+ 	u32 vma_prot, pte_prot;
+ 	u32 pte_present, reserved;
+ };
++/* Diagnostic snapshot of the bound task's complete Linux VMA table. */
++struct lkl_ext_user_vma_state {
++	u64 start, end, file_offset;
++	u32 prot, shared;
++	char path[224];
++};
++int lkl_ext_user_vma_snapshot(struct lkl_external_task *,
++			      struct lkl_ext_user_vma_state *, u32 capacity,
++			      u32 *count);
++
+ 
+ struct lkl_ext_user_projection_ops {
+ 	int (*attach)(void *opaque, u64 mm_id, s32 pid, s32 tid);
+@@ -236,6 +246,10 @@ int lkl_ext_user_page_backing(struct lkl_external_task *task, u64 address,
+ 			      u64 *physical_offset);
+ int lkl_ext_user_page_state(struct lkl_external_task *task, u64 address,
+ 			    struct lkl_ext_user_page_state *state);
++/* Zero RSP reports the floor; a non-stack RSP does not expand it. */
++int lkl_ext_user_stack_window(struct lkl_external_task *, u64 rsp,
++			      u64 *populated_floor);
++
+ 
+ /* Implemented by the signal slice; entry calls this until exit work is clear. */
+ int lkl_ext_user_exit_to_user(struct lkl_external_task *task,
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+index 62a88b4..acd410d 100644
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -54,6 +54,11 @@ struct lkl_ext_mm {
+ 	 * never takes this mutex: that path may already hold a page-table lock.
+ 	 */
+ 	struct mutex blocks_mutex;
++	/* Independent of blocks_mutex: rehome may itself acquire that mutex. */
++	struct mutex stack_window_mutex;
++	unsigned long stack_original_start;
++	unsigned long stack_end;
++	unsigned long populated_floor;
+ 	struct xarray blocks;
+ 	atomic64_t copy_moves;
+ 	atomic64_t shared_move_rejects;
+@@ -289,10 +294,20 @@ int lkl_ext_user_mm_init(struct task_struct *task, struct mm_struct *mm)
+ 	if (!context)
+ 		return -ENOMEM;
+ 	mutex_init(&context->blocks_mutex);
++	mutex_init(&context->stack_window_mutex);
+ 	xa_init(&context->blocks);
+ 	atomic64_set(&context->copy_moves, 0);
+ 	atomic64_set(&context->shared_move_rejects, 0);
+ 	context->id = lkl_ext_user_new_mm_id();
++	/* dup_mm passes the new task; exec's mm_alloc passes current instead. */
++	if (task && task != current && current->mm &&
++	    lkl_ext_user_mm_managed(current->mm)) {
++		struct lkl_ext_mm *parent = current->mm->context.ext_user;
++
++		context->stack_original_start = READ_ONCE(parent->stack_original_start);
++		context->stack_end = READ_ONCE(parent->stack_end);
++		context->populated_floor = READ_ONCE(parent->populated_floor);
++	}
+ 	mm->context.ext_user = context;
+ 	/* Internal policy, not the guest's mlockall state. Ordinary mmap and
+ 	 * brk inherit VM_LOCKED; the exec argument stack is locked on attach.
+@@ -1210,8 +1225,9 @@ int lkl_ext_user_register_projection_ops(
+  */
+ static int lkl_ext_user_populate_initial_stack(struct mm_struct *mm)
+ {
++	struct lkl_ext_mm *context = mm->context.ext_user;
+ 	struct vm_area_struct *vma;
+-	unsigned long start, end, limit;
++	unsigned long start, end, limit, original_start;
+ 
+ 	limit = rlimit(RLIMIT_STACK);
+ 	if (limit == RLIM_INFINITY || limit > ULONG_MAX -
+@@ -1225,6 +1241,7 @@ static int lkl_ext_user_populate_initial_stack(struct mm_struct *mm)
+ 		return -EINVAL;
+ 	}
+ 	end = vma->vm_end;
++	original_start = vma->vm_start;
+ 	if (!limit || limit > end) {
+ 		mmap_read_unlock(mm);
+ 		return -ENOMEM;
+@@ -1238,11 +1255,54 @@ static int lkl_ext_user_populate_initial_stack(struct mm_struct *mm)
+ 		if (!vma)
+ 			return -ENOMEM;
+ 	}
+-	start = vma->vm_start;
++	if (context->stack_end != end) {
++		/* A fork retains its parent's window; exec gets a new mm and
++		 * seeds the top window from the pre-expansion argument VMA.
++		 */
++		context->stack_original_start = original_start;
++		context->stack_end = end;
++		context->populated_floor = max(vma->vm_start,
++			ALIGN_DOWN(min(original_start,
++				end - min(end, 1UL << 20)),
++				LKL_EXT_USER_LAYOUT_GRANULE));
++	}
+ 	mmap_read_unlock(mm);
+ 	return 0;
+ }
+ 
++/* mmap_lock protects the VMA and excludes fork's PTE copy until publication.
++ * The stack window mutex is separate from blocks_mutex because rehome takes
++ * blocks_mutex internally. All ranges start on a layout-granule boundary.
++ */
++static int lkl_ext_user_populate_vma_range(struct mm_struct *mm,
++	struct vm_area_struct *vma, unsigned long start, unsigned long end)
++{
++	unsigned long block;
++	long populated;
++	int error;
++
++	for (block = ALIGN_DOWN(start, LKL_EXT_USER_LAYOUT_GRANULE);
++	     block < end; block += LKL_EXT_USER_LAYOUT_GRANULE) {
++		unsigned long first = max(start, block);
++		unsigned long last = min(end, block +
++					LKL_EXT_USER_LAYOUT_GRANULE);
++
++		error = lkl_ext_user_rehome_block(mm, block);
++		if (error)
++			return error;
++		populated = populate_vma_page_range(vma, first, last, NULL);
++		if (populated != (last - first) >> PAGE_SHIFT)
++			return populated < 0 ? populated : -ENOMEM;
++		error = lkl_ext_user_rehome_block(mm, block);
++		if (error)
++			return error;
++		error = lkl_ext_user_project_mm_range(mm, first, last);
++		if (error)
++			return error;
++	}
++	return 0;
++}
++
+ /* Existing executable/argument mappings may precede vmspace attachment.
+  * Visit them after attachment, when PTE installation can publish native MAPs.
+  */
+@@ -1250,44 +1310,26 @@ static int lkl_ext_user_populate_managed_mm(struct mm_struct *mm)
+ {
+ 	VMA_ITERATOR(vmi, mm, 0);
+ 	struct vm_area_struct *vma;
+-	long populated;
++	struct lkl_ext_mm *context = mm->context.ext_user;
+ 
+ 	mmap_read_lock(mm);
+ 	for_each_vma(vmi, vma) {
+ 		unsigned long start = vma->vm_start;
+ 		unsigned long end = vma->vm_end;
+-		unsigned long block;
+ 		int error;
+ 
+ 		if (!vma_is_accessible(vma) ||
+ 		    (vma->vm_flags & (VM_IO | VM_PFNMAP)))
+ 			continue;
+-		for (block = ALIGN_DOWN(start, LKL_EXT_USER_LAYOUT_GRANULE);
+-		     block < end; block += LKL_EXT_USER_LAYOUT_GRANULE) {
+-			unsigned long first = max(start, block);
+-			unsigned long last = min(end, block +
+-						LKL_EXT_USER_LAYOUT_GRANULE);
+-
+-			error = lkl_ext_user_rehome_block(mm, block);
+-			if (error)
+-				goto population_error;
+-			populated = populate_vma_page_range(vma, first, last,
+-							    NULL);
+-			if (populated != (last - first) >> PAGE_SHIFT) {
+-				error = populated < 0 ? populated : -ENOMEM;
+-				goto population_error;
+-			}
+-			error = lkl_ext_user_rehome_block(mm, block);
+-			if (error)
+-				goto population_error;
+-			error = lkl_ext_user_project_mm_range(mm, first, last);
+-			if (error)
+-				goto population_error;
++		if (end == context->stack_end &&
++		    start <= mm->start_stack && mm->start_stack < end &&
++		    (vma->vm_flags & VM_GROWSDOWN))
++			start = max(start, context->populated_floor);
++		error = lkl_ext_user_populate_vma_range(mm, vma, start, end);
++		if (error) {
++			mmap_read_unlock(mm);
++			return error;
+ 		}
+-		continue;
+-population_error:
+-		mmap_read_unlock(mm);
+-		return error;
+ 	}
+ 	mmap_read_unlock(mm);
+ 	return lkl_ext_user_flush_mm(mm);
+@@ -1330,8 +1372,8 @@ int lkl_ext_user_attach_vmspace(struct lkl_external_task *handle, void *opaque)
+ 	}
+ 	if (!context->vmspace) {
+ 		/* setup_arg_pages installs the stack without inheriting def_flags.
+-		 * Lock existing VMAs and expand the stack before their first native
+-		 * projection; never expose a partially populated guest stack.
++		 * Lock existing VMAs and expand the stack before projecting its
++		 * committed top window into native memory.
+ 		 */
+ 		error = lkl_ext_user_lock_current_mm();
+ 		if (error)
+@@ -1619,6 +1661,70 @@ int lkl_ext_user_flush_projection(struct lkl_external_task *handle)
+ 	lkl_ext_user_end(handle);
+ 	return error;
+ }
++/*
++ * Only stopped native user threads call this: native faults are fatal, so the
++ * next resume must not precede Linux PTE population and native projection.
++ * A failed partial expansion leaves the old published floor intact.
++ */
++int lkl_ext_user_stack_window(struct lkl_external_task *handle, u64 rsp,
++			      u64 *populated_floor)
++{
++	struct lkl_ext_mm *context;
++	struct vm_area_struct *vma;
++	struct mm_struct *mm;
++	unsigned long floor, target;
++	int error;
++
++	if (!handle || !populated_floor)
++		return -EINVAL;
++	error = lkl_ext_user_begin(handle);
++	if (error)
++		return error;
++	if (lkl_ext_user_task_struct(handle) != current || !current->mm ||
++	    !lkl_ext_user_mm_managed(current->mm)) {
++		error = -EPERM;
++		goto out;
++	}
++	mm = current->mm;
++	context = mm->context.ext_user;
++	mutex_lock(&context->stack_window_mutex);
++	floor = READ_ONCE(context->populated_floor);
++	*populated_floor = floor;
++	if (context->failed || context->dying || !context->vmspace ||
++	    !context->stack_end) {
++		error = -ENODEV;
++		goto unlock;
++	}
++	if (!rsp || rsp > ULONG_MAX)
++		goto unlock;
++	mmap_read_lock(mm);
++	vma = vma_lookup(mm, mm->start_stack);
++	if (!vma || !(vma->vm_flags & VM_GROWSDOWN) ||
++	    vma->vm_end != context->stack_end ||
++	    rsp < vma->vm_start || rsp >= vma->vm_end ||
++	    (rsp > floor && rsp - floor >= (1UL << 20)))
++		goto unlock_mmap;
++	target = max(vma->vm_start, ALIGN_DOWN(
++		(unsigned long)(rsp - min(rsp, 2ULL << 20)),
++		LKL_EXT_USER_LAYOUT_GRANULE));
++	if (target < floor) {
++		error = lkl_ext_user_populate_vma_range(mm, vma, target, floor);
++		if (!error)
++			error = lkl_ext_user_flush_mm(mm);
++		if (error)
++			goto unlock_mmap;
++		WRITE_ONCE(context->populated_floor, target);
++		*populated_floor = target;
++	}
++unlock_mmap:
++	mmap_read_unlock(mm);
++unlock:
++	mutex_unlock(&context->stack_window_mutex);
++out:
++	lkl_ext_user_end(handle);
++	return error;
++}
++
+ 
+ static int lkl_ext_user_lookup_projection(struct mm_struct *mm,
+ 	unsigned long address, struct lkl_ext_user_projection *operation)
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index 32cd223..1a1e5a1 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -99,6 +99,12 @@ struct lkl_ext_user_vma_state {
+ int lkl_ext_user_vma_snapshot(struct lkl_external_task *,
+ 			     struct lkl_ext_user_vma_state *, uint32_t capacity,
+ 			     uint32_t *count);
++/* At most 1 MiB above the floor, grow toward RSP - 2 MiB in 16 KiB units.
++ * Zero RSP or an RSP outside the main grows-down stack only reports the floor.
++ * The returned floor is safe to project into the native address space. */
++int lkl_ext_user_stack_window(struct lkl_external_task *, uint64_t rsp,
++			      uint64_t *populated_floor);
++
+ struct lkl_ext_user_projection_ops {
+ 	int (*attach)(void *, uint64_t, int32_t, int32_t);
+ 	int (*project)(void *, const struct lkl_ext_user_projection *, uint32_t);

@@ -1,0 +1,31 @@
+{
+  "family": "static_forbidden",
+  "firmware": "10.60",
+  "cases": [
+    {
+      "id": "loader.panic",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.panic",
+        "address": "0x7fd7c0",
+        "address_space": "text",
+        "function": "panic",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "const char *"
+          ],
+          "variadic": true,
+          "c": "void panic(const char *, ...);"
+        }
+      },
+      "invariant": "Forbidden binding: invoking panic would terminate the kernel; no runtime invocation or PASS.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "NOT_IMPLEMENTED",
+      "reason": "exec_forbidden: panic terminates the kernel. No runtime call, callback, or console PASS.",
+      "exec_forbidden": true
+    }
+  ]
+}

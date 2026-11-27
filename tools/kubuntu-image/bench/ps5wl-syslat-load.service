@@ -1,0 +1,12 @@
+[Unit]
+Description=PS5 guest syscall latency under sustained desktop load
+Requires=ps5wl-bench-load.service
+After=ps5wl-bench-load.service
+
+[Service]
+Type=oneshot
+ExecStartPre=/usr/bin/systemctl is-active --quiet ps5wl-bench-load.service
+ExecStart=/usr/local/bin/ps5wl-syslat load
+StandardOutput=append:/var/log/ps5wl-bench.log
+StandardError=journal
+TimeoutStartSec=900s

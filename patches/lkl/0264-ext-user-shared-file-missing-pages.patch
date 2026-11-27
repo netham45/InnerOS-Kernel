@@ -1,0 +1,95 @@
+From: Materialize absent shared-file quartet pages
+Subject: [PATCH] ext-user: read missing writable shared cache pages and zero EOF ghosts
+
+Preserve the file-cache alias of each writable-shared page. A not-yet-faulted
+neighbor must be populated with file data, while slots beyond EOF are
+zero native ghosts and must not run page_mkwrite. Existing scattered cache
+folios still require a separate migration transaction.
+
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -1081,11 +1081,62 @@
+ 
+-		if (IS_ERR(folio)) {
+-			branch = "missing_file_cache_page";
+-			goto release;
+-		}
+-		if (folio_nr_pages(folio) != 1) {
+-			branch = "large_file_folio";
+-			folio_put(folio);
+-			goto release;
+-		}
++		bool locked = false;
++
++		if (IS_ERR(folio)) {
++			if (PTR_ERR(folio) != -ENOENT) {
++				error = PTR_ERR(folio);
++				goto release;
++			}
++			/* Creating the first missing slot can allocate the entire
++			 * aligned order-2 file-cache run, including native ghosts.
++			 */
++			folio = filemap_grab_folio(mapping, first + i);
++			if (IS_ERR(folio)) {
++				error = PTR_ERR(folio);
++				goto release;
++			}
++			locked = true;
++		}
++		if (folio_nr_pages(folio) != 1) {
++			branch = "large_file_folio";
++			if (locked)
++				folio_unlock(folio);
++			folio_put(folio);
++			goto release;
++		}
++		if (folio_pos(folio) < i_size_read(mapping->host) &&
++		    !folio_test_uptodate(folio)) {
++			/* A neighbor inside the file may not yet have faulted.
++			 * Read actual file bytes; never expose an empty cache page.
++			 */
++			if (locked)
++				folio_unlock(folio);
++			folio_put(folio);
++			filemap_invalidate_lock_shared(mapping);
++			folio = read_cache_folio(mapping, first + i, NULL,
++				vma->vm_file);
++			filemap_invalidate_unlock_shared(mapping);
++			if (IS_ERR(folio)) {
++				error = PTR_ERR(folio);
++				goto release;
++			}
++			locked = false;
++		}
++		if (folio_pos(folio) >= i_size_read(mapping->host)) {
++			/* Outside i_size, the native page needs a zero ghost, not
++			 * a page_mkwrite transaction against the filesystem.
++			 */
++			if (!locked)
++				folio_lock(folio);
++			if (folio->mapping != mapping) {
++				folio_unlock(folio);
++				folio_put(folio);
++				error = -EAGAIN;
++				goto release;
++			}
++			folio_zero_segment(folio, 0, PAGE_SIZE);
++			folio_mark_uptodate(folio);
++			folio_unlock(folio);
++		} else if (locked) {
++			folio_unlock(folio);
++		}
+ 		pages[i] = &folio->page;
+@@ -1121,5 +1172,8 @@
+ 	 * Do not hold blocks_mutex across filesystem page_mkwrite or IO. */
+-	for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; i++) {
+-		error = lkl_ext_user_prepare_shared_write(vma, pages[i],
+-			base + i * PAGE_SIZE);
++	for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; i++) {
++		if (folio_pos(page_folio(pages[i])) >=
++		    i_size_read(mapping->host))
++			continue;
++		error = lkl_ext_user_prepare_shared_write(vma, pages[i],
++			base + i * PAGE_SIZE);
+ 		if (error)

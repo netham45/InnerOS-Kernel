@@ -1,0 +1,198 @@
+diff --git a/vtest/vtest.h b/vtest/vtest.h
+index 2301126..6d3dee3 100644
+--- a/vtest/vtest.h
++++ b/vtest/vtest.h
+@@ -68,6 +68,8 @@ int vtest_resource_attach_backing(uint32_t length_dw);
+ int vtest_resource_detach_backing(uint32_t length_dw);
+ int vtest_resource_staging_push(uint32_t length_dw);
+ int vtest_resource_staging_pull(uint32_t length_dw);
++int vtest_resource_staging_release(uint32_t length_dw);
++int vtest_get_last_submit_status(uint32_t length_dw);
+ int vtest_resource_unref(uint32_t length_dw);
+ int vtest_resource_import(uint32_t length_dw);
+ int vtest_submit_cmd(uint32_t length_dw);
+diff --git a/vtest/vtest_protocol.h b/vtest/vtest_protocol.h
+index 715d9af..b93e133 100644
+--- a/vtest/vtest_protocol.h
++++ b/vtest/vtest_protocol.h
+@@ -103,6 +103,8 @@
+ #define VCMD_RESOURCE_DETACH_BACKING 0x105 /* [res_id] -> positive_errno */
+ #define VCMD_RESOURCE_STAGING_PUSH 0x106 /* [res_id, offset_lo, offset_hi, bytes], then bytes raw -> errno */
+ #define VCMD_RESOURCE_STAGING_PULL 0x107 /* [res_id, offset_lo, offset_hi, bytes] -> errno then bytes raw */
++#define VCMD_RESOURCE_STAGING_RELEASE 0x108 /* [res_id, offset_lo, offset_hi, bytes] -> errno; TO_HOST GPU fence already signaled */
++#define VCMD_GET_LAST_SUBMIT_STATUS 0x109 /* no payload -> [positive_errno], read-and-clear for virgl SUBMIT_CMD2 only */
+ /* test-only parity with ps5-wayland's gpud S1 (docs/PS5_WAYLAND_VENUS_PULSE_PLAN.md 3.11): [res_id, size_lo, size_hi, 0] then ONE data byte with ONE SCM_RIGHTS fd -> reply [errno] */
+ #define VCMD_RESOURCE_IMPORT 0x100
+ #define VCMD_PARAM_RESOURCE_IMPORT 0x100
+diff --git a/vtest/vtest_renderer.c b/vtest/vtest_renderer.c
+index f4ab1c6..f961440 100644
+--- a/vtest/vtest_renderer.c
++++ b/vtest/vtest_renderer.c
+@@ -175,6 +175,7 @@ struct vtest_context {
+    unsigned protocol_version;
+    unsigned capset_id;
+    bool context_initialized;
++   uint32_t last_submit_status;
+ 
+    struct util_hash_table *resource_table;
+    struct util_hash_table *sync_table;
+@@ -279,10 +280,14 @@ static struct vtest_renderer renderer = {
+    .next_sync_id = 1,
+ };
+ 
+-/* One process-wide quota; mappings are released when the final context drops its ID. */
+-#define VTEST_GLOBAL_BACKING_LIMIT (256u * 1024u * 1024u)
++/* Each private staging mmap reserves VA, not physical RAM.  Host3D mirrored
++ * blobs retain their separate, pre-existing 256 MiB resident quota. */
++#define VTEST_GLOBAL_BACKING_LIMIT (4ull << 30)
++#define VTEST_RESOURCE_BACKING_LIMIT (1ull << 30)
++#define VTEST_MIRRORED_BLOB_LIMIT (256u * 1024u * 1024u)
+ #define VTEST_STAGING_TRANSFER_LIMIT (64u * 1024u * 1024u)
+ static size_t private_backing_bytes;
++static unsigned staging_discard_warn_count;
+ static bool trace_virgl_resources;
+ static size_t mirrored_bytes;
+ 
+@@ -891,6 +896,7 @@ static struct vtest_context *vtest_new_context(struct vtest_input *input,
+    ctx->capset_id = 0;
+    ctx->context_initialized = false;
+ 
++   ctx->last_submit_status = 0;
+    return ctx;
+ }
+ 
+@@ -1554,8 +1560,8 @@ static int vtest_create_virgl_blob(struct vtest_context *ctx)
+       status = EINVAL;
+    else if (util_hash_table_get(renderer.resources, intptr_to_pointer(guest_id)))
+       status = EEXIST;
+-   else if (args.size > VTEST_GLOBAL_BACKING_LIMIT ||
+-            mirrored_bytes > VTEST_GLOBAL_BACKING_LIMIT - args.size)
++   else if (args.size > VTEST_MIRRORED_BLOB_LIMIT ||
++            mirrored_bytes > VTEST_MIRRORED_BLOB_LIMIT - args.size)
+       status = ENOMEM;
+    if (status)
+       goto error;
+@@ -1861,7 +1867,7 @@ int vtest_resource_attach_backing(uint32_t length_dw)
+       status = EINVAL;
+    else if (res->iov.iov_base)
+       status = EEXIST;
+-   else if (size > VTEST_GLOBAL_BACKING_LIMIT ||
++   else if (size > VTEST_RESOURCE_BACKING_LIMIT || size > SIZE_MAX ||
+             private_backing_bytes > VTEST_GLOBAL_BACKING_LIMIT - size)
+       status = ENOMEM;
+    else if ((ptr = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE,
+@@ -1914,6 +1920,66 @@ int vtest_resource_detach_backing(uint32_t length_dw)
+    return vtest_global_reply(ctx, VCMD_RESOURCE_DETACH_BACKING, status);
+ }
+ 
++/* FreeBSD MADV_DONTNEED only lowers reclaim priority; MADV_FREE makes whole
++ * anonymous pages reusable while retaining their VA for subsequent PUSH.
++ * Never discard a partial page that may contain another transfer's bytes. */
++static int vtest_private_staging_discard(struct vtest_resource *res,
++                                         uint64_t offset, uint32_t bytes)
++{
++   size_t page = (size_t)getpagesize();
++   size_t first = ((size_t)offset + page - 1) & ~(page - 1);
++   size_t end = ((size_t)offset + bytes) & ~(page - 1);
++
++   if (end <= first)
++      return 0;
++#ifdef MADV_FREE
++   if (madvise((char *)res->iov.iov_base + first, end - first, MADV_FREE))
++#else
++   if (madvise((char *)res->iov.iov_base + first, end - first, MADV_DONTNEED))
++#endif
++      return errno;
++   return 0;
++}
++
++/* Report vrend decode failures for an opaque draw on the same context
++ * socket.  A correctly framed renderer rejection is not a transport error. */
++int vtest_get_last_submit_status(uint32_t length_dw)
++{
++   struct vtest_context *ctx = vtest_get_current_context();
++   uint32_t status;
++
++   if (length_dw)
++      return -1;
++   status = ctx->last_submit_status;
++   ctx->last_submit_status = 0;
++   return vtest_global_reply(ctx, VCMD_GET_LAST_SUBMIT_STATUS, status);
++}
++
++/* The core waits for the TO_HOST GL fence before sending RELEASE.  Only the
++ * anchor's private iov can be discarded; forged ids/ranges remain command
++ * errors and do not close a context connection. */
++int vtest_resource_staging_release(uint32_t length_dw)
++{
++   struct vtest_context *ctx = vtest_get_current_context();
++   struct vtest_resource *res;
++   uint32_t req[4];
++   uint64_t offset;
++   int status = 0;
++
++   if (length_dw != 4 || ctx->input->read(ctx->input, req, sizeof(req)) != sizeof(req))
++      return -1;
++   offset = (uint64_t)req[1] | (uint64_t)req[2] << 32;
++   res = util_hash_table_get(ctx->resource_table, intptr_to_pointer(req[0]));
++   if (!res || !res->global_virgl || !res->private_backing)
++      status = ENOENT;
++   else if (!req[3] || req[3] > VTEST_RESOURCE_BACKING_LIMIT ||
++            offset > res->iov.iov_len || req[3] > res->iov.iov_len - offset)
++      status = EINVAL;
++   else
++      status = vtest_private_staging_discard(res, offset, req[3]);
++   return vtest_global_reply(ctx, VCMD_RESOURCE_STAGING_RELEASE, status);
++}
++
+ /* Exactly 'bytes' follow the four header words, with no socket padding.
+  * Reject malformed oversized frames rather than reading unbounded data. */
+ int vtest_resource_staging_push(uint32_t length_dw)
+@@ -1986,6 +2052,14 @@ int vtest_resource_staging_pull(uint32_t length_dw)
+                          (char *)res->iov.iov_base + (size_t)offset,
+                          req[3]) != req[3])
+       return -1;
++   if (!status && req[3]) {
++      int discard_status = vtest_private_staging_discard(res, offset, req[3]);
++      if (discard_status &&
++          __atomic_fetch_add(&staging_discard_warn_count, 1u, __ATOMIC_RELAXED) < 8u) {
++         fprintf(stderr, "vtest-global PULL discard id=%u status=%d\n",
++                 req[0], discard_status);
++      }
++   }
+    return 0;
+ }
+ 
+@@ -2962,6 +3036,11 @@ static int vtest_submit_cmd2_batch(struct vtest_context *ctx,
+    ret = virgl_renderer_submit_cmd((void *)cmds, ctx->ctx_id, batch->cmd_size);
+    if (ret) {
+       ret = report_failed_call("virgl_renderer_submit_cmd", ret);
++      if (ctx->capset_id != VTEST_CAPSET_VIRGL &&
++          ctx->capset_id != VTEST_CAPSET_VIRGL2)
++         goto out;
++      ctx->last_submit_status = ret < 0 ? (uint32_t)(-(int64_t)ret) : (uint32_t)ret;
++      ret = 0; /* the frame was consumed; the following 0x109 reports failure */
+       goto out;
+    }
+ 
+@@ -3092,6 +3171,7 @@ int vtest_submit_cmd2(uint32_t length_dw)
+       return -EINVAL;
+    }
+ 
++   ctx->last_submit_status = 0;
+    for (i = 0; i < batch_count; i++) {
+       struct vcmd_submit_cmd2_batch batch = {
+          .flags = submit_cmd2_buf[VCMD_SUBMIT_CMD2_BATCH_FLAGS(i)],
+diff --git a/vtest/vtest_server.c b/vtest/vtest_server.c
+index 3fd2e77..295ee7f 100644
+--- a/vtest/vtest_server.c
++++ b/vtest/vtest_server.c
+@@ -737,6 +737,8 @@ static const struct vtest_command {
+    HANDLER(RESOURCE_DETACH_BACKING,      resource_detach_backing,  true   ),
+    HANDLER(RESOURCE_STAGING_PUSH,        resource_staging_push,    true   ),
+    HANDLER(RESOURCE_STAGING_PULL,        resource_staging_pull,    true   ),
++   HANDLER(RESOURCE_STAGING_RELEASE,     resource_staging_release, true   ),
++   HANDLER(GET_LAST_SUBMIT_STATUS,       get_last_submit_status,  true   ),
+    /* S1 (test-only parity with gpud) */
+    HANDLER(RESOURCE_IMPORT,             resource_import,           true   ),
+ };

@@ -1,0 +1,122 @@
+--- a/tools/lkl/lib/fiber.c
++++ b/tools/lkl/lib/fiber.c
+@@ -17,6 +17,7 @@
+ #define LKL_FIBER_STACK_PAINT 0xa5
+ #define LKL_FIBER_HOST_CONTEXT_BYTES 8192U
+ #define LKL_FIBER_HOST_CONTEXT_SLOTS 8U
++#define LKL_FIBER_GUARD_SLOTS 256U
+ 
+ struct lkl_fiber_x87_environment {
+ 	unsigned short control, control_pad;
+@@ -119,6 +120,8 @@
+ 	size_t stack_size;
+ 	unsigned int type;
+ 	int painted;
++	unsigned int guard_slot;
++	unsigned long long guard_id;
+ 	struct lkl_fiber_host_context *host_context;
+ 	_Alignas(16) unsigned char host_storage[];
+ };
+@@ -138,6 +141,44 @@
+ static unsigned long long fiber_host_returns;
+ static unsigned long long fiber_max_stack_used;
+ static int fiber_profile = -1;
++/* Fault handlers read this fixed table without a lock or allocation. The
++ * address is published last and cleared before unmapping the stack. */
++struct fiber_guard_slot {
++	uintptr_t base, end;
++	size_t guard_size;
++	unsigned long long id;
++	unsigned int kind;
++};
++static struct fiber_guard_slot fiber_guards[LKL_FIBER_GUARD_SLOTS];
++
++int lkl_fiber_guard_query(unsigned long address, unsigned long long *id,
++			  unsigned int *kind)
++{
++	unsigned int index;
++
++	for (index = 0; index < LKL_FIBER_GUARD_SLOTS; ++index) {
++		struct fiber_guard_slot *slot = &fiber_guards[index];
++		uintptr_t base = __atomic_load_n(&slot->base, __ATOMIC_ACQUIRE);
++		uintptr_t end, guard_size;
++
++		if (base <= 1)
++			continue;
++		end = __atomic_load_n(&slot->end, __ATOMIC_RELAXED);
++		guard_size = __atomic_load_n(&slot->guard_size,
++					    __ATOMIC_RELAXED);
++		if (((address >= base && address - base < guard_size) ||
++		     (address >= end - guard_size && address < end)) &&
++		    base == __atomic_load_n(&slot->base, __ATOMIC_ACQUIRE)) {
++			if (id)
++				*id = __atomic_load_n(&slot->id, __ATOMIC_RELAXED);
++			if (kind)
++				*kind = __atomic_load_n(&slot->kind,
++						       __ATOMIC_RELAXED);
++			return 1;
++		}
++	}
++	return 0;
++}
+ 
+ extern void lkl_fiber_swap_asm(struct lkl_fiber_context *from,
+ 			       struct lkl_fiber_context *to);
+@@ -266,12 +307,33 @@
+ 	fiber->fn = fn;
+ 	fiber->arg = arg;
+ 	fiber->type = type;
++	fiber->guard_slot = UINT32_MAX;
+ 	sp = (uintptr_t *)((uintptr_t)fiber->stack + fiber->stack_size);
+ 	sp = (uintptr_t *)((uintptr_t)sp & ~(uintptr_t)0xf);
+ 	*--sp = 0;
+ 	*--sp = (uintptr_t)fiber_bootstrap;
+ 	fiber->context.rsp = (uintptr_t)sp;
+-	__atomic_fetch_add(&fibers_created, 1, __ATOMIC_RELAXED);
++	fiber->guard_id = __atomic_add_fetch(&fibers_created, 1,
++					    __ATOMIC_RELAXED);
++	for (unsigned int index = 0; index < LKL_FIBER_GUARD_SLOTS; ++index) {
++		struct fiber_guard_slot *slot = &fiber_guards[index];
++		uintptr_t empty = 0;
++
++		if (!__atomic_compare_exchange_n(&slot->base, &empty, 1, 0,
++						 __ATOMIC_ACQ_REL,
++						 __ATOMIC_RELAXED))
++			continue;
++		__atomic_store_n(&slot->end,
++				 (uintptr_t)fiber->mapping + fiber->mapping_size,
++				 __ATOMIC_RELAXED);
++		__atomic_store_n(&slot->guard_size, page_size, __ATOMIC_RELAXED);
++		__atomic_store_n(&slot->id, fiber->guard_id, __ATOMIC_RELAXED);
++		__atomic_store_n(&slot->kind, type, __ATOMIC_RELAXED);
++		fiber->guard_slot = index;
++		__atomic_store_n(&slot->base, (uintptr_t)fiber->mapping,
++				 __ATOMIC_RELEASE);
++		break;
++	}
+ 	__atomic_fetch_add(&fibers_live, 1, __ATOMIC_RELAXED);
+ 	return fiber;
+ }
+@@ -285,6 +347,9 @@
+ 		return;
+ 	if (carrier.current == fiber)
+ 		abort();
++	if (fiber->guard_slot != UINT32_MAX)
++		__atomic_store_n(&fiber_guards[fiber->guard_slot].base, 0,
++				 __ATOMIC_RELEASE);
+ 	update_stack_usage(fiber);
+ 	munmap(fiber->mapping, fiber->mapping_size);
+ 	free(fiber);
+--- a/tools/lkl/include/lkl_host.h
++++ b/tools/lkl/include/lkl_host.h
+@@ -24,6 +24,10 @@
+  */
+ int lkl_fiber_context_register(unsigned long size,
+ 			      void (*save)(void *), void (*restore)(const void *));
++/* Lock-free fault-handler lookup of the two protected pages around a live
++ * fiber stack; kind is zero for a host-bound fiber, one for a kernel/task fiber. */
++int lkl_fiber_guard_query(unsigned long address, unsigned long long *id,
++			  unsigned int *kind);
+ 
+ /**
+  * lkl_printf - print a message via the host print operation

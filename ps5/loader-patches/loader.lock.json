@@ -1,0 +1,49 @@
+{
+  "files": {
+    ".gitignore": "80236f2b5a42af940f53f7afa2222f93c4cd5e11e68071c7673e5328d21b7892",
+    "COPYING": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+    "Makefile": "f74fc842f79d1a0530d7fb3e6fbe72e08cd38294ede3d470ec840ae9b4253b7e",
+    "build_phase3_blob.py": "1b3c1b6b9309a37518a1021dbac63ef91934906c8b1ad8dbf2ac8779d20997f2",
+    "firmware_profile1060.c": "a1e26c6d3f3cc171c62a696365a0fb1c15bc618a275728550bc9ab6dbc2a9711",
+    "include/firmware_profile1060.h": "e9d8808ff6a026b818dcc0e514166aa5145ef5bebb7e1ae03ee030ca717df329",
+    "include/kdlsym.h": "23a0a3b6036e3542171d037d5f6d6db37b18ead74fdbbebe832f3d09a58bf7c7",
+    "include/offsets/10_60.h": "0fb780aa8a72c98a34737719dc025a1dea1c54f5d626f94e768bfdaea7c93a1b",
+    "include/paging.h": "9892e037ebbcf81622e1d54b78180b374df73c3ee64168c7479e55a58c8a7bea",
+    "include/phase2_router1060.h": "49dd48b8aee19dc8ef55547ec492d9e390410269610a7929e09cfacaa7196b6b",
+    "include/phase3_module1060.h": "a947d5d3f3657bde7b7bbee691b4469f8948f7f976c9acfe4b9ee1b85664031f",
+    "include/runtime_exec1060.h": "a7fdddcab7798fb579eb48ca472776d64ae56c35cfa2ace6f2e4256602673191",
+    "include/util.h": "65dc0534dd1cb50766ef557bc85178cea0f2f66de539a6fb29e219631e6bdcd4",
+    "kdlsym.c": "eb8a814a62fc9bec40b6714ed110d1adfc3e276335e81f15da929dbb12e59dad",
+    "loader_bootstrap1060.inc": "9da9a9d843dd6643cf9b5309544d07e2206ee8b8a23cd8c15b09cbe86555d9f6",
+    "loader_runtime_support1060.inc": "4c32da20483bbde0bc377914d179aa12938a081a614a5ff5a7f0b4e0faaa277a",
+    "paging.c": "db2cb6826a70981a9e5c0afa2fa31e387c5e144fae1f31ba70a907d3678d2bba",
+    "phase2_router1060.c": "f088c38844f48aaad93310d445f961404c137639a66150df08a3d33d16eb82cb",
+    "phase3_hello_blob.S": "d2e19cfaf2f7b77dc4ddb4a7d5048318c76965c034340746c0ff05e3d536a494",
+    "phase3_module1060.c": "f26fae5fe72db405b64ca9669cbad11a50361757cbd0575daf7ece0f879aea2a",
+    "phase3_runtime1060.c": "cba90d191504bf466ea3fac0234b9b4b97ea62f31e1125cf77a584d07d5c6799",
+    "phase3_smoke.c": "29de6a0e401cd1eb50b26e325d32f47cae082c607138492fe636350670f972a2",
+    "util.c": "84475f3f4579811d8825ddbbc1177bd4317f9f79832d264fceb016907eb41517"
+  },
+  "hello_blob_present_in_tree": true,
+  "loader": "standalone retail-10.60 module loader (user tree ~/ps5_module_loader; never modified here)",
+  "phase3_hello_blob_sha256": "33599be13ec57c0cafbf21aa7a846004c5748055e25de9d1dcc127b56dc0f8ec",
+  "readme": {
+    "note": "documentation only; not built, not part of the source state",
+    "sha256_actual": "aa2f93cc4fe375c9c1d00a154bd1f83002268e0d46896c172fa64b735fb198d0",
+    "sha256_listed": "ac0c9a2e8fbc8d23901141b0cd9124feb68b97553a0367f9c4a983ce2e34b8eb"
+  },
+  "sha256sums_file_sha256": "cd753d4dbd176a20b216c57c29e2470179d9c701e2c69ba64927df5db84cb038",
+  "user_built_elf": {
+    "sections": {
+      ".data": "eddcec007ba9302094f7719af42234ec53e77487872a1eeae3cbe64787e20603",
+      ".data.rel.ro": "2ace0fdd1a77df7ef0df8b2630b370c232b26f211a414b526d8473586f1b1a4d",
+      ".dynstr": "b8dc3727a6378123fb2384f2d88177cc2d55bdca8c1f9285875baa4edab33a3e",
+      ".dynsym": "4f1326917f105f32836f012e49276301db997557cb95efcef2a8b0c808048e97",
+      ".rela.dyn": "7e3baa6563a6e3a5ac06e55f356b85d19d0e0f47b3b58c7e2cf534c632fceb49",
+      ".rodata": "99abbb3cfdf1a80880ebd18ce36ed1c7f4a60a5640e88cefecaa72dbcf8b2646",
+      ".text": "6275c239baa2ae55a308181dd0bd54a17df5cf569f8a260112f1fda4cb57c718"
+    },
+    "sha256": "04d7bfe15af4422c770910985796ee81bd637e14ce94a88374810f9116950c0d",
+    "toolchain": "SDK v0.44 + host Ubuntu clang 18.1.3 / LLD 18.1.3 (from its .comment)"
+  }
+}

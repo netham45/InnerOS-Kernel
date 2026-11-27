@@ -1,0 +1,316 @@
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -110,6 +110,7 @@
+ 	lkl_ext_user_defer_translation_release \
+ 	lkl_ext_user_release_translation lkl_ext_user_reserve_native \
+ 	lkl_ext_user_release_native lkl_ext_user_reserve_foreign_arena \
++	lkl_ext_user_set_foreign_arena_layout \
+ 	lkl_ext_user_project_page \
+ 	lkl_ext_user_page_fault lkl_ext_user_fault_batch \
+ 	lkl_ext_user_fetch_instruction \
+--- a/arch/lkl/include/asm/ext_user.h
++++ b/arch/lkl/include/asm/ext_user.h
+@@ -9,10 +9,12 @@
+ struct completion;
+ struct kernel_clone_args;
+ struct linux_binprm;
+-void lkl_ext_user_prepare_exec(struct linux_binprm *);
++int lkl_ext_user_prepare_exec(struct linux_binprm *);
+ int lkl_ext_user_put_projection(u64 id);
+ int lkl_ext_user_flush_projection_releases(struct lkl_external_task *);
+ struct mm_struct;
++/* Caller holds LKL's CPU lease; NULL mm means no external task is bound. */
++int lkl_ext_user_bound_mm(struct mm_struct **mm);
+ bool lkl_ext_user_mmput_projection(struct mm_struct *, bool asynchronous);
+ void lkl_ext_user_mmput_projection_async(struct mm_struct *);
+ 
+--- a/arch/lkl/include/asm/ext_user_mm.h
++++ b/arch/lkl/include/asm/ext_user_mm.h
+@@ -83,6 +83,7 @@
+ 				    unsigned long start, unsigned long end);
+ int lkl_ext_user_prepare_unmap(struct mm_struct *mm, unsigned long start,
+ 			       unsigned long end);
++bool lkl_ext_user_elf_arena_overlap(unsigned long address, unsigned long length);
+ bool lkl_ext_user_translation_vma(const struct vm_area_struct *vma);
+ int lkl_ext_user_reject_special_mremap(struct mm_struct *mm,
+ 				       const struct vm_area_struct *vma);
+--- a/arch/lkl/kernel/external_tasks.c
++++ b/arch/lkl/kernel/external_tasks.c
+@@ -2588,6 +2588,22 @@
+ 		return NULL;
+ 	return handle->task;
+ }
++
++int lkl_ext_user_bound_mm(struct mm_struct **mm)
++{
++	struct lkl_task_binding *binding = current_binding();
++	int error;
++
++	*mm = NULL;
++	if (!binding || !binding->external)
++		return 0;
++	error = require_bound(binding->external);
++	if (error)
++		return error;
++	*mm = binding->task->mm;
++	return 0;
++}
++
+ struct task_struct *lkl_ext_user_task_struct_unbound(
+ 	struct lkl_external_task *handle)
+ {
+--- a/fs/exec.c
++++ b/fs/exec.c
+@@ -1298,7 +1298,9 @@
+ 	 */
+ 	acct_arg_size(bprm, 0);
+ #ifdef CONFIG_LKL_EXT_USER
+-	lkl_ext_user_prepare_exec(bprm);
++	retval = lkl_ext_user_prepare_exec(bprm);
++	if (retval)
++		goto out;
+ #endif
+ 	retval = exec_mmap(bprm->mm);
+ 	if (retval)
+--- a/fs/binfmt_elf.c
++++ b/fs/binfmt_elf.c
+@@ -922,6 +922,21 @@
+ 	if (!elf_phdata)
+ 		goto out;
+ 
++#ifdef CONFIG_LKL_EXT_USER
++	/* Reject fixed-address images while the old mm is still intact. After
++	 * begin_new_exec a collision would kill the process instead of returning
++	 * an exec error. The arena remains reserved in the new mm as well.
++	 */
++	if (elf_ex->e_type == ET_EXEC)
++		for (i = 0; i < elf_ex->e_phnum; i++)
++			if (elf_phdata[i].p_type == PT_LOAD &&
++			    lkl_ext_user_elf_arena_overlap(elf_phdata[i].p_vaddr,
++							    elf_phdata[i].p_memsz)) {
++				retval = -ENOMEM;
++				goto out_free_ph;
++			}
++#endif
++
+ 	elf_ppnt = elf_phdata;
+ 	for (i = 0; i < elf_ex->e_phnum; i++, elf_ppnt++) {
+ 		char *elf_interpreter;
+@@ -1022,6 +1037,18 @@
+ 						   interpreter);
+ 		if (!interp_elf_phdata)
+ 			goto out_free_dentry;
++
++#ifdef CONFIG_LKL_EXT_USER
++	if (interp_elf_ex->e_type == ET_EXEC)
++		for (i = 0; i < interp_elf_ex->e_phnum; i++)
++			if (interp_elf_phdata[i].p_type == PT_LOAD &&
++			    lkl_ext_user_elf_arena_overlap(
++				interp_elf_phdata[i].p_vaddr,
++				interp_elf_phdata[i].p_memsz)) {
++				retval = -ENOMEM;
++				goto out_free_dentry;
++			}
++#endif
+ 
+ 		/* Pass PT_LOPROC..PT_HIPROC headers to arch code */
+ 		elf_property_phdata = NULL;
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -149,6 +149,11 @@
+ 
+ static atomic64_t lkl_ext_user_next_mm_id = ATOMIC64_INIT(0);
+ static const struct lkl_ext_user_projection_ops *lkl_ext_user_projection_ops;
++/* The payload image has one stable native first-fit address for all runners.
++ * Access is serialized by LKL's CPU lease, as are exec and the host setter.
++ */
++static unsigned long lkl_ext_user_arena_address, lkl_ext_user_arena_length;
++static bool lkl_ext_user_first_exec;
+ static int lkl_ext_user_block_reconcile(struct mm_struct *mm,
+ 	unsigned long start, unsigned long end);
+ static int lkl_ext_user_lookup_projection(struct mm_struct *mm,
+@@ -465,20 +470,33 @@
+ 	return 0;
+ }
+ 
+-void lkl_ext_user_prepare_exec(struct linux_binprm *bprm)
++static int lkl_ext_user_install_foreign_arena(struct mm_struct *mm);
++
++int lkl_ext_user_prepare_exec(struct linux_binprm *bprm)
+ {
+ 	const struct cred *old = current_cred(), *new = bprm->cred;
+ 	struct mm_struct *mm = current->mm;
+ 	u32 old_label, new_label;
+ 	bool same;
++	int error;
+ 
+ 	current->thread.ext_user_exec_inplace = false;
++	/* bprm->mm already has the temporary argument stack, but no ELF maps.
++	 * Abort before switching mms if even that stack collides with the arena.
++	 */
++	if (lkl_ext_user_active() && bprm->mm &&
++	    lkl_ext_user_mm_managed(bprm->mm)) {
++		lkl_ext_user_first_exec = true;
++		error = lkl_ext_user_install_foreign_arena(bprm->mm);
++		if (error)
++			return error;
++	}
+ 	if (!lkl_ext_user_active() || !mm ||
+ 	    !lkl_ext_user_mm_managed(mm) || !new || bprm->secureexec ||
+ 	    atomic_read(&mm->mm_users) != 2 ||
+ 	    xa_load(&lkl_ext_user_projection_pins,
+ 		    mm->context.ext_user->id) != mm)
+-		return;
++		return 0;
+ 	security_cred_getsecid(old, &old_label);
+ 	security_cred_getsecid(new, &new_label);
+ 	same = uid_eq(old->uid, new->uid) && uid_eq(old->euid, new->euid) &&
+@@ -501,6 +519,7 @@
+ 	same = same && old->security == new->security;
+ #endif
+ 	current->thread.ext_user_exec_inplace = same;
++	return 0;
+ }
+ static int lkl_ext_user_fail_mm(struct mm_struct *mm, int error);
+ 
+@@ -533,6 +552,109 @@
+ 	.name = "[lkl-foreign]",
+ 	.fault = lkl_ext_user_translation_fault,
+ };
++
++/* Caller holds mmap_write_lock(mm). The same VMA is also inherited by fork;
++ * never replace a partial or alien mapping, including the exec argument stack.
++ */
++static int lkl_ext_user_install_foreign_arena_locked(struct mm_struct *mm,
++		unsigned long address, unsigned long length)
++{
++	struct vm_area_struct *vma = find_vma_intersection(mm, address,
++							address + length);
++
++	if (vma) {
++		if (vma->vm_start == address &&
++		    vma->vm_end == address + length &&
++		    vma_is_special_mapping(vma, &lkl_ext_user_foreign_arena_mapping))
++			return 0;
++		pr_warn("ext_user foreign_arena_conflict mm_id=%llu arena=%#lx-%#lx existing=%#lx-%#lx\n",
++			(unsigned long long)mm->context.ext_user->id,
++			address, address + length, vma->vm_start, vma->vm_end);
++		return -EEXIST;
++	}
++	vma = _install_special_mapping(mm, address, length,
++		VM_DONTEXPAND | VM_DONTDUMP,
++		&lkl_ext_user_foreign_arena_mapping);
++	return IS_ERR(vma) ? PTR_ERR(vma) : 0;
++}
++
++static int lkl_ext_user_install_foreign_arena(struct mm_struct *mm)
++{
++	int error;
++
++	if (!lkl_ext_user_arena_length)
++		return 0;
++	error = mmap_write_lock_killable(mm);
++	if (error)
++		return error;
++	error = lkl_ext_user_install_foreign_arena_locked(mm,
++		lkl_ext_user_arena_address, lkl_ext_user_arena_length);
++	mmap_write_unlock(mm);
++	return error;
++}
++
++int lkl_ext_user_set_foreign_arena_layout(unsigned long address,
++					  unsigned long length)
++{
++	struct mm_struct *mm;
++	int error;
++
++	if (!length || (address | length) &
++		(LKL_EXT_USER_LAYOUT_GRANULE - 1) ||
++	    address > LKL_EXT_USER_ADDRESS_MAX ||
++	    length - 1 > LKL_EXT_USER_ADDRESS_MAX - address ||
++	    length > TASK_SIZE - address)
++		return -EINVAL;
++	error = lkl_cpu_get();
++	if (error < 0)
++		return error;
++	if (lkl_ext_user_arena_length &&
++	    (lkl_ext_user_arena_address != address ||
++	     lkl_ext_user_arena_length != length)) {
++		error = -EBUSY;
++		goto out;
++	}
++	if (!lkl_ext_user_arena_length && lkl_ext_user_first_exec) {
++		error = -EBUSY;
++		goto out;
++	}
++	/* The CPU lease's current is not necessarily the bound guest task. */
++	error = lkl_ext_user_bound_mm(&mm);
++	if (error)
++		goto out;
++	/* No vmspace or even an external mm is required to configure the
++	 * global layout. If the caller already has an mm, make its placement
++	 * authoritative before publishing the layout for future execs.
++	 */
++	if (lkl_ext_user_mm_managed(mm)) {
++		error = mmap_write_lock_killable(mm);
++		if (error)
++			goto out;
++		error = lkl_ext_user_install_foreign_arena_locked(mm,
++			address, length);
++		mmap_write_unlock(mm);
++		if (error)
++			goto out;
++	}
++	lkl_ext_user_arena_address = address;
++	lkl_ext_user_arena_length = length;
++	error = 0;
++out:
++	lkl_cpu_put();
++	return error;
++}
++
++bool lkl_ext_user_elf_arena_overlap(unsigned long address, unsigned long length)
++{
++	if (!lkl_ext_user_active() || !lkl_ext_user_arena_length || !length)
++		return false;
++	/* A malformed PT_LOAD range must not evade the fixed-layout check. */
++	if (length > ULONG_MAX - address)
++		return true;
++	return address < lkl_ext_user_arena_address + lkl_ext_user_arena_length &&
++		address + length > lkl_ext_user_arena_address;
++}
++
+ 
+ bool lkl_ext_user_translation_vma(const struct vm_area_struct *vma)
+ {
+@@ -1329,11 +1451,11 @@
+ 	 * or VMA splitting mutates an mm. Explicit teardown is unaffected.
+ 	 */
+ 	if (!context->releasing_translation && !context->dying &&
+-	    !context->failed && context->vmspace) {
++	    !context->failed) {
+ 		for_each_vma_range(vmi, vma, end) {
+ 			if (lkl_ext_user_foreign_arena_vma(vma))
+ 				return -ENOMEM;
+-			if (lkl_ext_user_metadata_vma(vma)) {
++			if (context->vmspace && lkl_ext_user_metadata_vma(vma)) {
+ 				lkl_ext_user_log_metadata_refusal(mm, start, end);
+ 				return -ENOMEM;
+ 			}
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -179,6 +179,14 @@
+ 				     uint64_t);
+ int lkl_ext_user_reserve_native(struct lkl_external_task *, uint64_t,
+ 				uint64_t);
++/* Configure the runner image's native first-fit landing point before the
++ * first external exec. The calling task's managed mm (if any) receives the
++ * Linux-only VMA immediately, without requiring an attached vmspace; later
++ * exec mms receive it before ELF placement and fork inherits it.
++ * An identical repeat succeeds; conflicting/partial mappings fail.
++ */
++int lkl_ext_user_set_foreign_arena_layout(unsigned long address,
++					  unsigned long length);
+ /* Linux-only reservation above the runner image. Exact repetitions succeed;
+  * conflicting/partial mappings fail. It survives fork and CLONE_VM and
+  * cannot be replaced by guest mmap or munmap.

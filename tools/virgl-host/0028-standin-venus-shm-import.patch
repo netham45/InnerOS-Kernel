@@ -1,0 +1,143 @@
+From: WaylandBridge.VenusImport <waylandbridge@local>
+Subject: [PATCH] vtest: retain Venus SHM while virgl imports it
+
+---
+diff --git a/vtest/vtest_renderer.c b/vtest/vtest_renderer.c
+--- a/vtest/vtest_renderer.c
++++ b/vtest/vtest_renderer.c
+@@ -89,6 +89,9 @@
+    /* S1: a resource of ANOTHER context attached to this one (VCMD_RESOURCE_IMPORT): releasing it only detaches it, the creator's resource lives on */
+    bool imported;
+    int import_ctx_id;
++   struct vtest_resource *venus_source; /* virgl import pins the original blob */
++   uint64_t venus_size;
++   bool venus_blob;
+    unsigned references; /* one entry per connected context; the registry is weak */
+    bool global_virgl;
+    uint32_t target, format, width, height, depth, array_size, last_level;
+@@ -367,6 +370,9 @@
+ 
+    res->res_id = client_res_id ? client_res_id : res->server_res_id;
+    res->imported = false;
++   res->venus_source = NULL;
++   res->venus_size = 0;
++   res->venus_blob = false;
+    res->references = 1;
+    res->global_virgl = false;
+    res->private_backing = false;
+@@ -384,8 +390,11 @@
+ static void vtest_unref_resource(struct vtest_resource *res)
+ {
+    if (res->imported) {
++      struct vtest_resource *source = res->venus_source;
+       virgl_renderer_ctx_detach_resource(res->import_ctx_id, res->res_id);
+       free(res);
++      if (source)
++         vtest_unref_resource(source);
+       return;
+    }
+ 
+@@ -1711,6 +1720,9 @@
+          return report_failed_call("virgl_renderer_resource_export_blob", -EINVAL);
+       }
+    }
++   res->venus_blob = args.blob_mem == VIRGL_RENDERER_BLOB_MEM_HOST3D &&
++                     fd >= 0 && args.res_handle >= 0x80000000u;
++   res->venus_size = args.size;
+ 
+    if (util_hash_table_get(renderer.resources, intptr_to_pointer(res->res_id)) ||
+        util_hash_table_set(renderer.resources, intptr_to_pointer(res->res_id), res) != PIPE_OK) {
+@@ -2070,6 +2082,79 @@
+    return 0;
+ }
+ 
++/* High-half IDs identify Venus allocations.  A virgl context sees the same
++ * resource table as the Venus context in this stand-in; pin the original
++ * resource until its last virgl import has detached.  If its Venus owner
++ * has already exited, reconstruct the SHM resource from the core's fd. */
++static uint32_t vtest_import_venus_for_virgl(struct vtest_context *ctx,
++                                              uint32_t id, uint64_t size,
++                                              int fd, const struct stat *sent)
++{
++   struct vtest_resource *source, *ref;
++   struct stat mine;
++   uint32_t type = 0;
++   int exported = -1, status;
++
++   if (id < 0x80000000u || !size || size > (64u << 20))
++      return EINVAL;
++   if (util_hash_table_get(ctx->resource_table, intptr_to_pointer(id)))
++      return EEXIST;
++   source = util_hash_table_get(renderer.resources, intptr_to_pointer(id));
++   if (source) {
++      if (!source->venus_blob || source->venus_size != size ||
++          virgl_renderer_resource_export_blob(id, &type, &exported) ||
++          type != VIRGL_RENDERER_BLOB_FD_TYPE_SHM ||
++          fstat(exported, &mine) || mine.st_dev != sent->st_dev ||
++          mine.st_ino != sent->st_ino) {
++         if (exported >= 0)
++            close(exported);
++         return EINVAL;
++      }
++      close(exported);
++      ref = calloc(1, sizeof(*ref));
++      if (!ref)
++         return ENOMEM;
++      ref->res_id = id;
++      ref->imported = true;
++      ref->import_ctx_id = ctx->ctx_id;
++      ref->venus_source = source;
++      if (util_hash_table_set(ctx->resource_table, intptr_to_pointer(id), ref) != PIPE_OK) {
++         free(ref);
++         return ENOMEM;
++      }
++      source->references++;
++   } else {
++      struct virgl_renderer_resource_import_blob_args args = {
++         .res_handle = id,
++         .blob_mem = VIRGL_RENDERER_BLOB_MEM_HOST3D,
++         .fd_type = VIRGL_RENDERER_BLOB_FD_TYPE_SHM,
++         .fd = dup(fd),
++         .size = size,
++      };
++      if (args.fd < 0)
++         return ENOMEM;
++      status = virgl_renderer_resource_import_blob(&args);
++      if (status) {
++         /* virgl_resource_create_from_fd consumes its fd on failure too. */
++         return status < 0 ? -status : status;
++      }
++      ref = vtest_new_resource(id);
++      if (!ref) {
++         virgl_renderer_resource_unref(id);
++         return ENOMEM;
++      }
++      ref->venus_blob = true;
++      ref->venus_size = size;
++      if (util_hash_table_set(renderer.resources, intptr_to_pointer(id), ref) != PIPE_OK ||
++          util_hash_table_set(ctx->resource_table, intptr_to_pointer(id), ref) != PIPE_OK) {
++         vtest_unref_resource(ref);
++         return ENOMEM;
++      }
++   }
++   virgl_renderer_ctx_attach_resource(ctx->ctx_id, id);
++   return 0;
++}
++
+ /* S1 (test-only parity with gpud): the id names a resource another context of THIS process created; it is attached to this context (the render server worker maps the
+  * same shared pages), provided the descriptor sent along is that very object.  The reply carries an errno; a missing descriptor is a protocol error. */
+ int vtest_resource_import(UNUSED uint32_t length_dw)
+@@ -2090,7 +2175,12 @@
+       return -1;
+ 
+    size = buf[1] | ((uint64_t)buf[2] << 32);
+-   if (buf[0] && size && !buf[3] && !fstat(fd, &sent) && (uint64_t)sent.st_size >= size) {
++   if (buf[0] && size && !buf[3] && !fstat(fd, &sent) && (uint64_t)sent.st_size >= size &&
++       (ctx->capset_id == VTEST_CAPSET_VIRGL ||
++        ctx->capset_id == VTEST_CAPSET_VIRGL2)) {
++      status = vtest_import_venus_for_virgl(ctx, buf[0], size, fd, &sent);
++   } else if (buf[0] && size && !buf[3] && !fstat(fd, &sent) &&
++              (uint64_t)sent.st_size >= size) {
+       if (util_hash_table_get(ctx->resource_table, intptr_to_pointer(buf[0]))) {
+          status = EEXIST;
+       } else if (virgl_renderer_resource_export_blob(buf[0], &type, &exported) ||

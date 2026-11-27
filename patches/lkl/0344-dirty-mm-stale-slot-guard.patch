@@ -1,0 +1,52 @@
+From: AcctKernel
+Subject: [PATCH] ext-user: periodic dirty worker must not resurrect freed block pages
+
+lkl_ext_user_dirty_mm() did get_page(block->pages[i]) for every populated
+slot of a shared-file block that had any mapped slot, with no liveness check.
+A slot that is neither mapped (PTE owns the page) nor pinned (block owns it)
+can hold a dangling page pointer; get_page() on a freed page followed by
+put_page() frees it a second time (duplicate pcp/buddy list link).  Take the
+reference only for live slots with get_page_unless_zero(), under state_lock,
+and report a freed live slot once (trip_dirty_freed).
+---
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+index 6dbd9ab..c071b20 100644
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -266,15 +266,34 @@ static bool lkl_ext_user_dirty_mm(struct mm_struct *mm, struct file *file,
+ 
+ 		if (!block->shared_file || !block->mapped)
+ 			continue;
++		/*
++		 * A slot's page is owned by its PTE (mapped) or by the block's
++		 * pin (pinned); block->pages[] of any other slot may dangle.
++		 * get_page() on a freed page followed by put_page() frees it a
++		 * second time (a duplicate free-list link).  Take the
++		 * reference only for a live slot, and never resurrect a page
++		 * whose count already reached zero.
++		 */
++		spin_lock(&block->state_lock);
+ 		for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; i++) {
+ 			struct page *page = block->pages[i];
+ 
+-			if (!page || (file &&
++			if (!page ||
++			    !((block->mapped | block->pinned) & BIT(i)) ||
++			    (file &&
+ 			    folio_mapping(page_folio(page)) != file->f_mapping))
+ 				continue;
+-			get_page(page);
++			if (!get_page_unless_zero(page)) {
++				if (atomic_inc_return(&lkl_ext_user_trip_reports) <= 8)
++					pr_emerg("ext_user_diag stage=trip_dirty_freed pid=%d address=%#lx slot=%u pfn=%#lx mapped=%#x pinned=%#x\n",
++						task_pid_vnr(current), block->address, i,
++						page_to_pfn(page), block->mapped,
++						block->pinned);
++				continue;
++			}
+ 			pages[i] = page;
+ 		}
++		spin_unlock(&block->state_lock);
+ 		mutex_unlock(&context->blocks_mutex);
+ 		for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; i++) {
+ 			struct folio *folio;

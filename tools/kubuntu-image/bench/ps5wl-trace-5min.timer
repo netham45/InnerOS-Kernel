@@ -1,0 +1,10 @@
+[Unit]
+Description=PS5 guest trace capture five minutes after boot
+
+[Timer]
+OnBootSec=5min
+AccuracySec=1s
+Unit=ps5wl-trace@5min.service
+
+[Install]
+WantedBy=timers.target

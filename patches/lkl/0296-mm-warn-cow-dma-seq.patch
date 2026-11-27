@@ -1,0 +1,22 @@
+diff --git a/include/linux/mm.h b/include/linux/mm.h
+index b9ff24a..fc245c8 100644
+--- a/include/linux/mm.h
++++ b/include/linux/mm.h
+@@ -1956,7 +1956,16 @@ static inline bool folio_maybe_dma_pinned(struct folio *folio)
+ static inline bool folio_needs_cow_for_dma(struct vm_area_struct *vma,
+ 					  struct folio *folio)
+ {
+-	VM_BUG_ON(!(raw_read_seqcount(&vma->vm_mm->write_protect_seq) & 1));
++	/*
++	 * LKL: report the offending vma instead of panicking the whole runtime;
++	 * an anon folio in a non-COW vma (or a missing write_protect_seq write
++	 * section) is diagnosed from this record. No-op without DEBUG_VM.
++	 */
++	VM_WARN_ONCE(!(raw_read_seqcount(&vma->vm_mm->write_protect_seq) & 1),
++		"folio_needs_cow_for_dma without write_protect_seq: vma %#lx-%#lx flags %#lx file=%d anon_vma=%d anon=%d ops=%ps\n",
++		vma->vm_start, vma->vm_end, (unsigned long)vma->vm_flags,
++		!!vma->vm_file, !!vma->anon_vma, folio_test_anon(folio),
++		vma->vm_ops);
+ 
+ 	if (!test_bit(MMF_HAS_PINNED, &vma->vm_mm->flags))
+ 		return false;

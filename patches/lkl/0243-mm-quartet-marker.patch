@@ -1,0 +1,234 @@
+diff --git a/arch/lkl/include/asm/lkl_quartet.h b/arch/lkl/include/asm/lkl_quartet.h
+new file mode 100644
+index 00000000..823a4a71
+--- /dev/null
++++ b/arch/lkl/include/asm/lkl_quartet.h
+@@ -0,0 +1,64 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_LKL_QUARTET_H
++#define _ASM_LKL_QUARTET_H
++
++#include <linux/gfp.h>
++#include <linux/mm.h>
++#include <linux/page-flags.h>
++
++#define PG_lkl_quartet PG_arch_1
++
++static inline bool PageLklQuartet(const struct page *page)
++{
++	return test_bit(PG_lkl_quartet, &page->flags);
++}
++
++static inline void SetPageLklQuartet(struct page *page)
++{
++	set_bit(PG_lkl_quartet, &page->flags);
++}
++
++/* An order-2 run is kept as four independently reclaimable base folios. */
++static inline struct page *lkl_quartet_split(struct page *pages)
++{
++	unsigned int i;
++
++	if (!pages)
++		return NULL;
++	split_page(pages, 2);
++	for (i = 0; i < 4; i++) {
++		set_page_private(pages + i, 0);
++		SetPageLklQuartet(pages + i);
++	}
++	return pages;
++}
++
++static inline struct page *lkl_quartet_alloc(gfp_t gfp)
++{
++	return lkl_quartet_split(alloc_pages(gfp, 2));
++}
++
++static inline struct page *lkl_quartet_alloc_mpol(gfp_t gfp,
++		struct mempolicy *mpol, pgoff_t ilx, int nid)
++{
++	return lkl_quartet_split(alloc_pages_mpol(gfp, 2, mpol, ilx, nid));
++}
++
++/* A freed member loses the marker before reallocation. Isolation must
++ * revalidate all four folios under their LRU references after this hint.
++ */
++static inline bool lkl_quartet_intact(const struct page *page)
++{
++	unsigned long base = page_to_pfn(page) & ~3UL;
++	unsigned int i;
++
++	for (i = 0; i < 4; i++) {
++		const struct page *member = pfn_to_page(base + i);
++
++		if (PageBuddy(member) || !PageLklQuartet(member))
++			return false;
++	}
++	return true;
++}
++
++#endif /* _ASM_LKL_QUARTET_H */
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+index 927652e8..cec93ab3 100644
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -32,6 +32,7 @@
+ #include <asm/cpu.h>
+ #include <asm/ext_user.h>
+ #include <asm/ext_user_mm.h>
++#include <asm/lkl_quartet.h>
+ #include <asm/page.h>
+ #include <asm/vmalloc.h>
+ 
+@@ -948,16 +949,13 @@ struct lkl_ext_user_block *lkl_ext_user_block_prepare(struct mm_struct *mm,
+ 		block = kzalloc(sizeof(*block), GFP_KERNEL);
+ 		if (!block)
+ 			goto nomem;
+-		pages = alloc_pages(GFP_HIGHUSER_MOVABLE | __GFP_ZERO, 2);
++		pages = lkl_quartet_alloc(GFP_HIGHUSER_MOVABLE | __GFP_ZERO);
+ 		if (!pages) {
+ 			kfree(block);
+ 			goto nomem;
+ 		}
+-		split_page(pages, 2);
+-		for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; ++i) {
++		for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; ++i)
+ 			block->pages[i] = nth_page(pages, i);
+-			set_page_private(block->pages[i], 0);
+-		}
+ 		block->owner = context;
+ 		block->address = base;
+ 		spin_lock_init(&block->state_lock);
+diff --git a/mm/filemap.c b/mm/filemap.c
+index 8ed90d75..2bd779e7 100644
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -62,6 +62,7 @@
+ #include <asm/mman.h>
+ #ifdef CONFIG_LKL_EXT_USER
+ #include <asm/ext_user_mm.h>
++#include <asm/lkl_quartet.h>
+ #endif
+ 
+ #include "swap.h"
+@@ -1910,19 +1911,11 @@ static struct folio *lkl_ext_user_filemap_group(struct address_space *mapping,
+ 	    mapping_max_folio_order(mapping) != 0)
+ 		return NULL;
+ 
+-	pages = alloc_pages(gfp, LKL_EXT_USER_FILE_ORDER);
++	pages = lkl_quartet_alloc(gfp);
+ 	if (!pages)
+ 		return ERR_PTR(-ENOMEM);
+-	split_page(pages, LKL_EXT_USER_FILE_ORDER);
+-	/*
+-	 * post_alloc_hook() clears ->private only on the head page of a
+-	 * non-compound allocation; a tail may still hold a freed slab's
+-	 * counters, which folio_buffers() would read as buffer heads.
+-	 */
+-	for (i = 0; i < LKL_EXT_USER_FILE_PAGES; ++i) {
+-		set_page_private(pages + i, 0);
++	for (i = 0; i < LKL_EXT_USER_FILE_PAGES; ++i)
+ 		folios[i] = page_folio(pages + i);
+-	}
+ 
+ 	for (i = 0; i < LKL_EXT_USER_FILE_PAGES; ++i) {
+ 		if (fgp_flags & FGP_ACCESSED)
+diff --git a/mm/memory.c b/mm/memory.c
+index 208d9fd2..c16185e7 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -89,6 +89,7 @@
+ #include <asm/tlbflush.h>
+ #ifdef CONFIG_LKL_EXT_USER
+ #include <asm/ext_user_mm.h>
++#include <asm/lkl_quartet.h>
+ #endif
+ 
+ #ifdef CONFIG_LKL_EXT_USER
+@@ -3411,20 +3412,11 @@ static int lkl_ext_user_alloc_anon_group(struct vm_area_struct *vma,
+ 	struct page *pages;
+ 	unsigned int index;
+ 
+-	pages = alloc_pages(GFP_HIGHUSER_MOVABLE | __GFP_ZERO,
+-			    LKL_EXT_USER_ANON_ORDER);
++	pages = lkl_quartet_alloc(GFP_HIGHUSER_MOVABLE | __GFP_ZERO);
+ 	if (!pages)
+ 		return -ENOMEM;
+-	split_page(pages, LKL_EXT_USER_ANON_ORDER);
+-	/*
+-	 * post_alloc_hook() clears ->private only on the head page of a
+-	 * non-compound allocation; a tail may still hold a freed slab's
+-	 * counters, which would alias the folio's swap entry.
+-	 */
+-	for (index = 0; index < LKL_EXT_USER_ANON_PAGES; ++index) {
+-		set_page_private(pages + index, 0);
++	for (index = 0; index < LKL_EXT_USER_ANON_PAGES; ++index)
+ 		folios[index] = page_folio(pages + index);
+-	}
+ 	for (index = 0; index < LKL_EXT_USER_ANON_PAGES; ++index) {
+ 		if (mem_cgroup_charge(folios[index], vma->vm_mm, GFP_KERNEL))
+ 			goto release;
+diff --git a/mm/readahead.c b/mm/readahead.c
+index 03739474..1d75ee9b 100644
+--- a/mm/readahead.c
++++ b/mm/readahead.c
+@@ -130,6 +130,7 @@
+ #include <linux/sched/mm.h>
+ #ifdef CONFIG_LKL_EXT_USER
+ #include <asm/ext_user_mm.h>
++#include <asm/lkl_quartet.h>
+ #endif
+ 
+ #include "internal.h"
+@@ -214,18 +215,12 @@ static int lkl_ext_user_readahead_quartet(struct readahead_control *ractl,
+ 	for (i = 0; i < 4; i++)
+ 		if (xa_load(&mapping->i_pages, index + i))
+ 			return false;
+-	pages = alloc_pages(gfp, 2);
++	pages = lkl_quartet_alloc(gfp);
+ 	if (!pages)
+ 		return -ENOMEM;
+-	split_page(pages, 2);
+-	/* Tail ->private can retain freed slab counters after split_page().
+-	 * Clear them before filemap_add_folio() exposes these pages as folios.
+-	 * Unread siblings can be native-accessible holes before their disk read.
+-	 */
+-	for (i = 0; i < 4; i++) {
+-		set_page_private(pages + i, 0);
++	/* Unread siblings can be native-accessible holes before their read. */
++	for (i = 0; i < 4; i++)
+ 		clear_highpage(pages + i);
+-	}
+ 	for (i = 0; i < 4; i++) {
+ 		struct folio *folio = page_folio(pages + i);
+ 
+diff --git a/mm/shmem.c b/mm/shmem.c
+index 9a8be8fa..33401611 100644
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -84,6 +84,7 @@ static struct vfsmount *shm_mnt __ro_after_init;
+ #include <linux/uaccess.h>
+ #ifdef CONFIG_LKL_EXT_USER
+ #include <asm/ext_user_mm.h>
++#include <asm/lkl_quartet.h>
+ #endif
+ 
+ #include "internal.h"
+@@ -1832,16 +1833,12 @@ static struct folio *lkl_ext_user_shmem_alloc_group(gfp_t gfp,
+ 
+ 	mpol = shmem_get_pgoff_policy(info, first,
+ 				     LKL_EXT_USER_SHMEM_ORDER, &ilx);
+-	pages = alloc_pages_mpol(gfp, LKL_EXT_USER_SHMEM_ORDER, mpol, ilx,
+-				numa_node_id());
++	pages = lkl_quartet_alloc_mpol(gfp, mpol, ilx, numa_node_id());
+ 	mpol_cond_put(mpol);
+ 	if (!pages)
+ 		return ERR_PTR(-ENOMEM);
+-	split_page(pages, LKL_EXT_USER_SHMEM_ORDER);
+ 
+ 	for (i = 0; i < LKL_EXT_USER_SHMEM_PAGES; ++i) {
+-		/* Only the head's ->private was cleared by the allocator. */
+-		set_page_private(pages + i, 0);
+ 		folios[i] = page_folio(pages + i);
+ 		__folio_set_locked(folios[i]);
+ 		__folio_set_swapbacked(folios[i]);

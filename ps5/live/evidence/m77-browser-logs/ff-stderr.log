@@ -1,0 +1,10 @@
+=====FILE ff-stderr.log 826 bytes
+[896] Sandbox: CanCreateUserNamespace() clone() failure: EPERM
+[Parent 896, SoftwareVsyncThread] WARNING: clock_gettime(CLOCK_MONOTONIC) failed.: file /builds/worker/checkouts/gecko/ipc/chromium/src/base/time_posix.cc:183
+[Parent 896, SoftwareVsyncThread] WARNING: clock_gettime(CLOCK_MONOTONIC) failed.: file /builds/worker/checkouts/gecko/ipc/chromium/src/base/time_posix.cc:183
+[Parent 896, Main Thread] WARNING: Failed to create DBus proxy for org.a11y.Bus: Failed to execute child process “dbus-launch” (No such file or directory)
+: 'glib warning', file checkouts/gecko/toolkit/xre/nsSigHandlers.cpp:237
+
+** (ps5-20261106T0852032:896): WARNING **: 09:45:53.864: Failed to create DBus proxy for org.a11y.Bus: Failed to execute child process “dbus-launch” (No such file or directory)
+
+Exiting due to channel error.

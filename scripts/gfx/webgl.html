@@ -1,0 +1,17 @@
+<!doctype html><html><body style="margin:0;background:#fff"><canvas id=c width=256 height=256></canvas><pre id=r>pending</pre><script>
+const gl=document.getElementById('c').getContext('webgl');
+function done(s){document.getElementById('r').textContent=s;document.title=s;}
+if(!gl){done('WEBGL_FAIL no context');}
+else{
+ const vs=gl.createShader(gl.VERTEX_SHADER);gl.shaderSource(vs,'attribute vec2 p;void main(){gl_Position=vec4(p,0.,1.);}');gl.compileShader(vs);
+ const fs=gl.createShader(gl.FRAGMENT_SHADER);gl.shaderSource(fs,'precision mediump float;void main(){gl_FragColor=vec4(1.,0.,0.5,1.);}');gl.compileShader(fs);
+ const pr=gl.createProgram();gl.attachShader(pr,vs);gl.attachShader(pr,fs);gl.linkProgram(pr);gl.useProgram(pr);
+ const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
+ const l=gl.getAttribLocation(pr,'p');gl.enableVertexAttribArray(l);gl.vertexAttribPointer(l,2,gl.FLOAT,false,0,0);
+ let frames=0;const px=new Uint8Array(4);
+ function f(){gl.clearColor(0,0,0,1);gl.clear(gl.COLOR_BUFFER_BIT);gl.drawArrays(gl.TRIANGLES,0,3);gl.readPixels(128,128,1,1,gl.RGBA,gl.UNSIGNED_BYTE,px);
+  if(++frames<120){requestAnimationFrame(f);}
+  else{const ext=gl.getExtension('WEBGL_debug_renderer_info');const rend=ext?gl.getParameter(ext.UNMASKED_RENDERER_WEBGL):gl.getParameter(gl.RENDERER);
+   done((px[0]>250&&px[1]<5&&px[2]>120&&px[2]<135?'WEBGL_OK ':'WEBGL_FAIL pixel '+px.join(',')+' ')+frames+' frames '+rend);}}
+ f();}
+</script></body></html>

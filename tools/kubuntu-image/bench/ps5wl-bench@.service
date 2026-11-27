@@ -1,0 +1,9 @@
+[Unit]
+Description=PS5 Wayland %i guest microbenchmark
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ps5wl-bench %i
+StandardOutput=append:/var/log/ps5wl-bench.log
+StandardError=journal
+TimeoutStartSec=900s

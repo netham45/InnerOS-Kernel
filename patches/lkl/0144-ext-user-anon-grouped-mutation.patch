@@ -1,0 +1,358 @@
+diff --git a/mm/memory.c b/mm/memory.c
+index 1d5a8ef89..6b0e2b5bb 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -91,6 +91,21 @@
+ #include <asm/ext_user_mm.h>
+ #endif
+ 
++#ifdef CONFIG_LKL_EXT_USER
++#define LKL_EXT_USER_ANON_ORDER 2
++#define LKL_EXT_USER_ANON_PAGES (1U << LKL_EXT_USER_ANON_ORDER)
++
++static bool lkl_ext_user_anon_quartets(struct mm_struct *mm)
++{
++	return lkl_ext_user_mm_managed(mm);
++}
++#else
++static bool lkl_ext_user_anon_quartets(struct mm_struct *mm)
++{
++	return false;
++}
++#endif
++
+ #include "pgalloc-track.h"
+ #include "internal.h"
+ #include "swap.h"
+@@ -3314,6 +3329,228 @@ vm_fault_t __vmf_anon_prepare(struct vm_fault *vmf)
+ 	return ret;
+ }
+ 
++#ifdef CONFIG_LKL_EXT_USER
++static int lkl_ext_user_alloc_anon_group(struct vm_area_struct *vma,
++					 unsigned long addr,
++					 struct folio **folios)
++{
++	struct page *pages;
++	unsigned int index;
++
++	pages = alloc_pages(GFP_HIGHUSER_MOVABLE, LKL_EXT_USER_ANON_ORDER);
++	if (!pages)
++		return -ENOMEM;
++	split_page(pages, LKL_EXT_USER_ANON_ORDER);
++	for (index = 0; index < LKL_EXT_USER_ANON_PAGES; ++index)
++		folios[index] = page_folio(pages + index);
++	for (index = 0; index < LKL_EXT_USER_ANON_PAGES; ++index) {
++		if (mem_cgroup_charge(folios[index], vma->vm_mm, GFP_KERNEL))
++			goto release;
++		folio_throttle_swaprate(folios[index], GFP_KERNEL);
++		clear_user_highpage(&folios[index]->page,
++				    addr + index * PAGE_SIZE);
++	}
++	return 0;
++
++release:
++	for (index = 0; index < LKL_EXT_USER_ANON_PAGES; ++index)
++		folio_put(folios[index]);
++	return -ENOMEM;
++}
++
++static bool lkl_ext_user_anon_group_vma(struct vm_area_struct *vma,
++					unsigned long addr)
++{
++	unsigned long size = PAGE_SIZE << LKL_EXT_USER_ANON_ORDER;
++
++	return lkl_ext_user_anon_quartets(vma->vm_mm) &&
++	       vma->vm_file == NULL &&
++	       !(vma->vm_flags & (VM_SHARED | VM_MAYSHARE)) &&
++	       !userfaultfd_armed(vma) &&
++	       vma->vm_start <= addr && vma->vm_end - addr >= size;
++}
++
++/*
++ * Rebuild a partially populated or COW-shared anonymous host block as four
++ * independent base-page folios backed by one physically contiguous order-2
++ * allocation. PTE permissions remain per-page: only the faulting COW page is
++ * made writable, while untouched sibling COW PTEs stay read-only.
++ */
++static vm_fault_t lkl_ext_user_rebuild_anon_group(struct vm_fault *vmf,
++						   bool cow,
++						   bool *handled)
++{
++	struct vm_area_struct *vma = vmf->vma;
++	struct mm_struct *mm = vma->vm_mm;
++	unsigned long size = PAGE_SIZE << LKL_EXT_USER_ANON_ORDER;
++	unsigned long addr = ALIGN_DOWN(vmf->address, size);
++	unsigned int fault_index = (vmf->address - addr) >> PAGE_SHIFT;
++	struct folio *new_folios[LKL_EXT_USER_ANON_PAGES] = {};
++	struct page *old_pages[LKL_EXT_USER_ANON_PAGES] = {};
++	struct vm_area_struct *slot_vmas[LKL_EXT_USER_ANON_PAGES];
++	pte_t old_ptes[LKL_EXT_USER_ANON_PAGES];
++	struct mmu_notifier_range range;
++	spinlock_t *ptl;
++	pte_t *pte;
++	unsigned int index, present = 0;
++	bool installed = false;
++	vm_fault_t ret = 0;
++
++	*handled = false;
++	if (vmf->flags & FAULT_FLAG_VMA_LOCK) {
++		*handled = true;
++		return VM_FAULT_RETRY;
++	}
++	if (!lkl_ext_user_anon_quartets(mm))
++		return 0;
++	for (index = 0; index < LKL_EXT_USER_ANON_PAGES; ++index) {
++		unsigned long page_addr = addr + index * PAGE_SIZE;
++		struct vm_area_struct *slot_vma = find_vma(mm, page_addr);
++
++		if (!slot_vma || slot_vma->vm_start > page_addr ||
++		    slot_vma->vm_file != NULL ||
++		    (slot_vma->vm_flags & (VM_SHARED | VM_MAYSHARE)) ||
++		    userfaultfd_armed(slot_vma))
++			return 0;
++		slot_vmas[index] = slot_vma;
++	}
++
++	pte = pte_offset_map_lock(mm, vmf->pmd, addr, &ptl);
++	if (!pte) {
++		*handled = true;
++		return 0;
++	}
++	for (index = 0; index < LKL_EXT_USER_ANON_PAGES; ++index) {
++		unsigned long page_addr = addr + index * PAGE_SIZE;
++		struct folio *folio;
++
++		old_ptes[index] = ptep_get(pte + index);
++		if (pte_none(old_ptes[index]))
++			continue;
++		if (!pte_present(old_ptes[index]))
++			goto fallback_unlock;
++		old_pages[index] = vm_normal_page(slot_vmas[index], page_addr,
++						 old_ptes[index]);
++		if (!old_pages[index])
++			goto fallback_unlock;
++		folio = page_folio(old_pages[index]);
++		if (!folio_test_anon(folio) || folio_nr_pages(folio) != 1)
++			goto fallback_unlock;
++		folio_get(folio);
++		present++;
++	}
++	if (cow && !pte_same(old_ptes[fault_index], vmf->orig_pte)) {
++		*handled = true;
++		goto out_unlock;
++	}
++	if (!cow && (present == 0 || present == LKL_EXT_USER_ANON_PAGES)) {
++		*handled = present == LKL_EXT_USER_ANON_PAGES;
++		goto out_unlock;
++	}
++	pte_unmap_unlock(pte, ptl);
++	pte = NULL;
++
++	if (lkl_ext_user_alloc_anon_group(vma, addr, new_folios)) {
++		ret = VM_FAULT_OOM;
++		*handled = true;
++		goto out;
++	}
++	for (index = 0; index < LKL_EXT_USER_ANON_PAGES; ++index) {
++		if (old_pages[index]) {
++			copy_user_highpage(&new_folios[index]->page,
++					   old_pages[index],
++					   addr + index * PAGE_SIZE,
++					   slot_vmas[index]);
++			kmsan_copy_page_meta(&new_folios[index]->page,
++					    old_pages[index]);
++		}
++		__folio_mark_uptodate(new_folios[index]);
++	}
++
++	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, mm, addr,
++				addr + size);
++	mmu_notifier_invalidate_range_start(&range);
++	pte = pte_offset_map_lock(mm, vmf->pmd, addr, &ptl);
++	if (!pte)
++		goto changed;
++	for (index = 0; index < LKL_EXT_USER_ANON_PAGES; ++index)
++		if (!pte_same(ptep_get(pte + index), old_ptes[index]))
++			goto changed_unlock;
++
++	for (index = 0; index < LKL_EXT_USER_ANON_PAGES; ++index) {
++		unsigned long page_addr = addr + index * PAGE_SIZE;
++		struct vm_area_struct *slot_vma = slot_vmas[index];
++		pte_t entry = mk_pte(&new_folios[index]->page,
++				     slot_vma->vm_page_prot);
++
++		if (old_pages[index]) {
++			flush_cache_page(slot_vma, page_addr,
++					 pte_pfn(old_ptes[index]));
++			ptep_clear_flush(slot_vma, page_addr, pte + index);
++			folio_remove_rmap_pte(page_folio(old_pages[index]),
++					     old_pages[index], slot_vma);
++			if (pte_young(old_ptes[index]))
++				entry = pte_mkyoung(entry);
++			if (pte_dirty(old_ptes[index]))
++				entry = pte_mkdirty(entry);
++			if (pte_write(old_ptes[index]))
++				entry = maybe_mkwrite(entry, slot_vma);
++			if (pte_soft_dirty(old_ptes[index]))
++				entry = pte_mksoft_dirty(entry);
++			if (pte_uffd_wp(old_ptes[index]))
++				entry = pte_mkuffd_wp(entry);
++		} else {
++			entry = pte_sw_mkyoung(entry);
++			inc_mm_counter(mm, MM_ANONPAGES);
++		}
++		if (index == fault_index && (vmf->flags & FAULT_FLAG_WRITE) &&
++		    !(vmf->flags & FAULT_FLAG_UNSHARE))
++			entry = maybe_mkwrite(pte_mkdirty(entry), slot_vma);
++		folio_add_new_anon_rmap(new_folios[index], slot_vma, page_addr,
++				       RMAP_EXCLUSIVE);
++		folio_add_lru_vma(new_folios[index], slot_vma);
++		BUG_ON((vmf->flags & FAULT_FLAG_UNSHARE) && pte_write(entry));
++		set_pte_at(mm, page_addr, pte + index, entry);
++		update_mmu_cache_range(vmf, slot_vma, page_addr,
++				       pte + index, 1);
++	}
++	pte_unmap_unlock(pte, ptl);
++	pte = NULL;
++	installed = true;
++	*handled = true;
++	goto invalidate_end;
++
++changed_unlock:
++	update_mmu_tlb(vma, addr, pte);
++	pte_unmap_unlock(pte, ptl);
++	pte = NULL;
++changed:
++	*handled = true;
++invalidate_end:
++	mmu_notifier_invalidate_range_end(&range);
++	goto out;
++
++fallback_unlock:
++	*handled = false;
++out_unlock:
++	pte_unmap_unlock(pte, ptl);
++	pte = NULL;
++out:
++	for (index = 0; index < LKL_EXT_USER_ANON_PAGES; ++index) {
++		if (old_pages[index]) {
++			if (installed) {
++				free_swap_cache(page_folio(old_pages[index]));
++				folio_put(page_folio(old_pages[index]));
++			}
++			folio_put(page_folio(old_pages[index]));
++		}
++		if (!installed && new_folios[index])
++			folio_put(new_folios[index]);
++	}
++	return ret;
++}
++#endif
++
+ /*
+  * Handle the case of a page which we actually need to copy to a new page,
+  * either due to COW or unsharing.
+@@ -3343,6 +3580,9 @@ static vm_fault_t wp_page_copy(struct vm_fault *vmf)
+ 	struct mmu_notifier_range range;
+ 	vm_fault_t ret;
+ 	bool pfn_is_zero;
++#ifdef CONFIG_LKL_EXT_USER
++	bool grouped_handled;
++#endif
+ 
+ 	delayacct_wpcopy_start();
+ 
+@@ -3351,6 +3591,11 @@ static vm_fault_t wp_page_copy(struct vm_fault *vmf)
+ 	ret = vmf_anon_prepare(vmf);
+ 	if (unlikely(ret))
+ 		goto out;
++#ifdef CONFIG_LKL_EXT_USER
++	ret = lkl_ext_user_rebuild_anon_group(vmf, true, &grouped_handled);
++	if (grouped_handled)
++		goto out;
++#endif
+ 
+ 	pfn_is_zero = is_zero_pfn(pte_pfn(vmf->orig_pte));
+ 	new_folio = folio_prealloc(mm, vma, vmf->address, pfn_is_zero);
+@@ -4653,18 +4898,8 @@ static bool pte_range_none(pte_t *pte, int nr_pages)
+ 	return true;
+ }
+ 
+-static bool lkl_ext_user_anon_quartets(struct mm_struct *mm)
+-{
+-#ifdef CONFIG_LKL_EXT_USER
+-	return lkl_ext_user_mm_managed(mm);
+-#else
+-	return false;
+-#endif
+-}
+ 
+ #ifdef CONFIG_LKL_EXT_USER
+-#define LKL_EXT_USER_ANON_ORDER 2
+-#define LKL_EXT_USER_ANON_PAGES (1U << LKL_EXT_USER_ANON_ORDER)
+ 
+ static int lkl_ext_user_alloc_anon_quartet(struct vm_fault *vmf,
+ 					   struct folio **folios)
+@@ -4672,13 +4907,9 @@ static int lkl_ext_user_alloc_anon_quartet(struct vm_fault *vmf,
+ 	struct vm_area_struct *vma = vmf->vma;
+ 	unsigned long size = PAGE_SIZE << LKL_EXT_USER_ANON_ORDER;
+ 	unsigned long addr = ALIGN_DOWN(vmf->address, size);
+-	struct page *pages;
+ 	pte_t *pte;
+-	unsigned int index;
+ 
+-	if (!lkl_ext_user_anon_quartets(vma->vm_mm) ||
+-	    unlikely(userfaultfd_armed(vma)) ||
+-	    vma->vm_start > addr || vma->vm_end - addr < size)
++	if (!lkl_ext_user_anon_group_vma(vma, addr))
+ 		return 0;
+ 	pte = pte_offset_map(vmf->pmd, addr & PMD_MASK);
+ 	if (!pte)
+@@ -4695,25 +4926,9 @@ static int lkl_ext_user_alloc_anon_quartet(struct vm_fault *vmf,
+ 	 * four ordinary base-page folios to the VM. LKL does not enable THP,
+ 	 * whose split machinery is required for a mapped compound folio.
+ 	 */
+-	pages = alloc_pages(GFP_HIGHUSER_MOVABLE, LKL_EXT_USER_ANON_ORDER);
+-	if (!pages)
++	if (lkl_ext_user_alloc_anon_group(vma, addr, folios))
+ 		return 0;
+-	split_page(pages, LKL_EXT_USER_ANON_ORDER);
+-	for (index = 0; index < LKL_EXT_USER_ANON_PAGES; ++index)
+-		folios[index] = page_folio(pages + index);
+-	for (index = 0; index < LKL_EXT_USER_ANON_PAGES; ++index) {
+-		if (mem_cgroup_charge(folios[index], vma->vm_mm, GFP_KERNEL))
+-			goto release;
+-		folio_throttle_swaprate(folios[index], GFP_KERNEL);
+-		clear_user_highpage(&folios[index]->page,
+-				    addr + index * PAGE_SIZE);
+-	}
+ 	return LKL_EXT_USER_ANON_PAGES;
+-
+-release:
+-	for (index = 0; index < LKL_EXT_USER_ANON_PAGES; ++index)
+-		folio_put(folios[index]);
+-	return 0;
+ }
+ #endif
+ 
+@@ -4809,6 +5024,7 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
+ 	struct folio *quartet[LKL_EXT_USER_ANON_PAGES] = {};
+ 	int quartet_pages = 0;
+ 	int quartet_index;
++	bool grouped_handled;
+ #endif
+ 	int nr_pages = 1;
+ 	pte_t entry;
+@@ -4856,6 +5072,11 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
+ 	ret = vmf_anon_prepare(vmf);
+ 	if (ret)
+ 		return ret;
++#ifdef CONFIG_LKL_EXT_USER
++	ret = lkl_ext_user_rebuild_anon_group(vmf, false, &grouped_handled);
++	if (grouped_handled)
++		return ret;
++#endif
+ 	/* Returns NULL on OOM or ERR_PTR(-EAGAIN) if we must retry the fault */
+ #ifdef CONFIG_LKL_EXT_USER
+ 	quartet_pages = lkl_ext_user_alloc_anon_quartet(vmf, quartet);

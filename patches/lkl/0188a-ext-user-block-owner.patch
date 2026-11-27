@@ -1,0 +1,796 @@
+ext_user: retain per-mm native quartets across partial remaps
+
+A managed 4 KiB VMA may begin inside a native 16 KiB page. Own its physical
+quartet independently of the lifetime of any individual PTE. Admit a hole as
+a native ghost slot only while another slot of that quartet is mapped. Prepare
+new quartets off to the side and publish them only after every replacement PTE
+is ready. Adopt already populated private-file and anonymous groups before
+partial unmap, then reconcile the native mapping after Linux invalidation.
+Private moves retain source pins through the destination copy and native unmap.
+Count copy-moves and rejected shared owner moves in kernel telemetry.
+
+The slot fault/copy and rmap side of this interface is in 0188b.
+
+--- a/arch/lkl/include/asm/ext_user_mm.h
++++ b/arch/lkl/include/asm/ext_user_mm.h
+@@ -6,6 +6,8 @@
+ #include <linux/types.h>
+ 
+ struct mm_struct;
++struct page;
++struct lkl_ext_user_block;
+ struct task_struct;
+ struct vm_area_struct;
+ 
+@@ -22,6 +24,28 @@
+ void lkl_ext_user_mm_destroy(struct mm_struct *mm);
+ bool lkl_ext_user_mm_managed(struct mm_struct *mm);
+ int lkl_ext_user_lock_current_mm(void);
++struct lkl_ext_user_block *lkl_ext_user_block_prepare(struct mm_struct *mm,
++		unsigned long address, struct page **page);
++int lkl_ext_user_block_commit(struct lkl_ext_user_block *block);
++bool lkl_ext_user_block_exists(struct mm_struct *mm, unsigned long address);
++bool lkl_ext_user_block_range_owned(struct mm_struct *mm,
++				    unsigned long start, unsigned long end);
++int lkl_ext_user_block_reject_shared_move(struct mm_struct *mm);
++int lkl_ext_user_block_move_begin(struct mm_struct *mm,
++				  unsigned long start, unsigned long end,
++				  bool writable_shared);
++void lkl_ext_user_block_move_end(struct mm_struct *mm,
++				 unsigned long start, unsigned long end,
++				 bool moved, bool copied);
++struct page *lkl_ext_user_block_slot(struct lkl_ext_user_block *block,
++				    unsigned long address);
++int lkl_ext_user_rehome_block(struct mm_struct *mm, unsigned long address);
++void lkl_ext_user_block_installed(struct lkl_ext_user_block *block,
++		unsigned long address);
++void lkl_ext_user_block_unlock(struct lkl_ext_user_block *block);
++void lkl_ext_user_block_abort(struct lkl_ext_user_block *block);
++void lkl_ext_user_block_zapped(struct mm_struct *mm,
++		unsigned long address, struct page *page);
+ bool lkl_ext_user_pte_update(struct mm_struct *mm, unsigned long address,
+ 			     pte_t *old, pte_t first, unsigned int count);
+ bool lkl_ext_user_pte_clear(struct mm_struct *mm, unsigned long address,
+@@ -33,8 +57,8 @@
+ bool lkl_ext_user_translation_vma(const struct vm_area_struct *vma);
+ int lkl_ext_user_write_task(struct task_struct *task, unsigned long address,
+ 			    const void *from, unsigned long size);
+-int lkl_ext_user_project_mm_page(struct mm_struct *mm,
+-				 unsigned long address);
++int lkl_ext_user_project_mm_range(struct mm_struct *mm,
++				  unsigned long start, unsigned long end);
+ #else
+ static inline int lkl_ext_user_mm_init(struct task_struct *task,
+ 				      struct mm_struct *mm)
+@@ -85,10 +109,11 @@
+ {
+ 	return -EOPNOTSUPP;
+ }
+-static inline int lkl_ext_user_project_mm_page(struct mm_struct *mm,
+-					       unsigned long address)
++static inline int lkl_ext_user_project_mm_range(struct mm_struct *mm,
++						unsigned long start,
++						unsigned long end)
+ {
+-	return -EOPNOTSUPP;
++	return 0;
+ }
+ #endif
+ 
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -2,6 +2,9 @@
+ #include <linux/atomic.h>
+ #include <linux/errno.h>
+ #include <linux/fs.h>
++#include <linux/highmem.h>
++#include <linux/mutex.h>
++#include <linux/printk.h>
+ #include <linux/mm.h>
+ #include <linux/mmu_notifier.h>
+ #include <linux/pagemap.h>
+@@ -42,6 +45,13 @@
+ #define LKL_EXT_USER_ADDRESS_MAX		(0x000000f000000000ULL - 1)
+ 
+ struct lkl_ext_mm {
++	/* Protects the xarray and slot-fault/adoption initialization. PTE clear
++	 * never takes this mutex: that path may already hold a page-table lock.
++	 */
++	struct mutex blocks_mutex;
++	struct xarray blocks;
++	atomic64_t copy_moves;
++	atomic64_t shared_move_rejects;
+ 	u64 id;
+ 	void *vmspace;
+ 	struct lkl_ext_user_projection pending[LKL_EXT_USER_PENDING_PROJECTIONS];
+@@ -55,6 +65,26 @@
+ 	bool async_last_user;
+ };
+ 
++struct lkl_ext_user_block {
++	struct lkl_ext_mm *owner;
++	struct page *pages[LKL_EXT_USER_ANON_QUARTET_PAGES];
++	unsigned long address;
++	spinlock_t state_lock;
++	unsigned int mapped;
++	unsigned int moving;
++	bool published;
++	bool transient;
++};
++static void lkl_ext_user_block_free(struct lkl_ext_user_block *block)
++{
++	unsigned int i;
++
++	for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; ++i)
++		put_page(block->pages[i]);
++	kfree(block);
++}
++
++
+ struct lkl_ext_user_notifier {
+ 	struct mmu_notifier notifier;
+ 	struct lkl_ext_mm *context;
+@@ -63,6 +93,8 @@
+ 
+ static atomic64_t lkl_ext_user_next_mm_id = ATOMIC64_INIT(0);
+ static const struct lkl_ext_user_projection_ops *lkl_ext_user_projection_ops;
++static int lkl_ext_user_block_reconcile(struct mm_struct *mm,
++	unsigned long start, unsigned long end);
+ /* A native projection is an mm user until its mappings are proven gone. */
+ static DEFINE_XARRAY(lkl_ext_user_projection_pins);
+ static struct workqueue_struct *lkl_ext_user_release_wq;
+@@ -251,6 +283,10 @@
+ 	context = kzalloc(sizeof(*context), GFP_KERNEL);
+ 	if (!context)
+ 		return -ENOMEM;
++	mutex_init(&context->blocks_mutex);
++	xa_init(&context->blocks);
++	atomic64_set(&context->copy_moves, 0);
++	atomic64_set(&context->shared_move_rejects, 0);
+ 	context->id = lkl_ext_user_new_mm_id();
+ 	mm->context.ext_user = context;
+ 	/* Internal policy, not the guest's mlockall state. Ordinary mmap and
+@@ -264,6 +300,8 @@
+ void lkl_ext_user_mm_destroy(struct mm_struct *mm)
+ {
+ 	struct lkl_ext_mm *context = mm->context.ext_user;
++	struct lkl_ext_user_block *block;
++	unsigned long index;
+ 
+ 	if (!context)
+ 		return;
+@@ -274,6 +312,9 @@
+ 	    lkl_ext_user_projection_ops->release)
+ 		(void)lkl_ext_user_projection_ops->release(context->vmspace,
+ 			context->id);
++	xa_for_each(&context->blocks, index, block)
++		lkl_ext_user_block_free(block);
++	xa_destroy(&context->blocks);
+ 	mm->context.ext_user = NULL;
+ 	kfree(context);
+ }
+@@ -281,6 +322,327 @@
+ bool lkl_ext_user_mm_managed(struct mm_struct *mm)
+ {
+ 	return mm && mm != &init_mm && mm->context.ext_user;
++}
++
++static unsigned long lkl_ext_user_block_key(unsigned long address)
++{
++	return address / LKL_EXT_USER_LAYOUT_GRANULE;
++}
++
++static struct lkl_ext_user_block *
++lkl_ext_user_block_find(struct mm_struct *mm, unsigned long address)
++{
++	return xa_load(&mm->context.ext_user->blocks,
++		       lkl_ext_user_block_key(address));
++}
++
++bool lkl_ext_user_block_exists(struct mm_struct *mm, unsigned long address)
++{
++	return lkl_ext_user_mm_managed(mm) &&
++		lkl_ext_user_block_find(mm, address) != NULL;
++}
++
++struct page *lkl_ext_user_block_slot(struct lkl_ext_user_block *block,
++				    unsigned long address)
++{
++	unsigned int slot = (address - block->address) >> PAGE_SHIFT;
++
++	return block->pages[slot];
++}
++
++bool lkl_ext_user_block_range_owned(struct mm_struct *mm,
++				    unsigned long start, unsigned long end)
++{
++	unsigned long index = start / LKL_EXT_USER_LAYOUT_GRANULE;
++	unsigned long last;
++
++	if (!lkl_ext_user_mm_managed(mm) || end <= start)
++		return false;
++	last = (end - 1) / LKL_EXT_USER_LAYOUT_GRANULE;
++	return xa_find(&mm->context.ext_user->blocks, &index, last,
++		       XA_PRESENT) != NULL;
++}
++int lkl_ext_user_block_reject_shared_move(struct mm_struct *mm)
++{
++	struct lkl_ext_mm *context = mm->context.ext_user;
++
++	atomic64_inc(&context->shared_move_rejects);
++	pr_info_ratelimited("ext_user shared_move_rejects=%lld\n",
++		(long long)atomic64_read(&context->shared_move_rejects));
++	return -EINVAL;
++}
++
++int lkl_ext_user_block_move_begin(struct mm_struct *mm,
++				  unsigned long start, unsigned long end,
++				  bool writable_shared)
++{
++	struct lkl_ext_mm *context = mm->context.ext_user;
++	struct lkl_ext_user_block *block;
++	unsigned long index;
++
++	if (!lkl_ext_user_block_range_owned(mm, start, end))
++		return 0;
++	if (writable_shared)
++		return lkl_ext_user_block_reject_shared_move(mm);
++	mutex_lock(&context->blocks_mutex);
++	xa_for_each_range(&context->blocks, index, block,
++			  start / LKL_EXT_USER_LAYOUT_GRANULE,
++			  (end - 1) / LKL_EXT_USER_LAYOUT_GRANULE)
++		block->moving++;
++	mutex_unlock(&context->blocks_mutex);
++	return 1;
++}
++
++void lkl_ext_user_block_move_end(struct mm_struct *mm,
++				 unsigned long start, unsigned long end,
++				 bool moved, bool copied)
++{
++	struct lkl_ext_mm *context = mm->context.ext_user;
++	struct lkl_ext_user_block *block;
++	unsigned long index;
++
++	mutex_lock(&context->blocks_mutex);
++	xa_for_each_range(&context->blocks, index, block,
++			  start / LKL_EXT_USER_LAYOUT_GRANULE,
++			  (end - 1) / LKL_EXT_USER_LAYOUT_GRANULE) {
++		unsigned int slot;
++
++		if (!block->moving)
++			continue;
++		if (moved) {
++			spin_lock(&block->state_lock);
++			for (slot = 0; slot < LKL_EXT_USER_ANON_QUARTET_PAGES;
++			     ++slot) {
++				unsigned long address = block->address +
++					slot * PAGE_SIZE;
++
++				if (address >= start && address < end)
++					block->mapped &= ~BIT(slot);
++			}
++			spin_unlock(&block->state_lock);
++		}
++		block->moving--;
++	}
++	mutex_unlock(&context->blocks_mutex);
++	if (moved && context->vmspace) {
++		int error = lkl_ext_user_block_reconcile(mm, start, end);
++
++		if (error)
++			(void)lkl_ext_user_fail_mm(mm, error);
++	}
++	if (copied) {
++		atomic64_inc(&context->copy_moves);
++		pr_info_ratelimited("ext_user copy_moves=%lld\n",
++			(long long)atomic64_read(&context->copy_moves));
++	}
++}
++
++
++/* An owner reference on each split base page survives PTE zaps. Rehome
++ * prepares every source page before publishing this owner in the xarray.
++ * Caller holds mmap_lock and gets blocks_mutex until unlock or abort.
++ */
++struct lkl_ext_user_block *lkl_ext_user_block_prepare(struct mm_struct *mm,
++	unsigned long address, struct page **page)
++{
++	struct lkl_ext_mm *context = mm->context.ext_user;
++	unsigned long base = ALIGN_DOWN(address, LKL_EXT_USER_LAYOUT_GRANULE);
++	struct lkl_ext_user_block *block;
++	struct page *pages;
++	unsigned int i;
++
++	mutex_lock(&context->blocks_mutex);
++	block = lkl_ext_user_block_find(mm, address);
++	if (!block) {
++		block = kzalloc(sizeof(*block), GFP_KERNEL);
++		if (!block)
++			goto nomem;
++		pages = alloc_pages(GFP_HIGHUSER_MOVABLE, 2);
++		if (!pages) {
++			kfree(block);
++			goto nomem;
++		}
++		split_page(pages, 2);
++		for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; ++i) {
++			block->pages[i] = nth_page(pages, i);
++			set_page_private(block->pages[i], 0);
++			clear_highpage(block->pages[i]);
++		}
++		block->owner = context;
++		block->address = base;
++		spin_lock_init(&block->state_lock);
++	}
++	*page = block->pages[(address - base) >> PAGE_SHIFT];
++	return block;
++
++nomem:
++	mutex_unlock(&context->blocks_mutex);
++	return ERR_PTR(-ENOMEM);
++}
++
++/* Rehome calls this under the page-table lock only after every slot is
++ * prepared and validated. No PTE has changed if xa_insert fails.
++ */
++int lkl_ext_user_block_commit(struct lkl_ext_user_block *block)
++{
++	int error;
++
++	if (block->published)
++		return 0;
++	error = xa_insert(&block->owner->blocks,
++			  lkl_ext_user_block_key(block->address),
++			  block, GFP_ATOMIC);
++	if (!error) {
++		block->published = true;
++		block->transient = true;
++	}
++	return error;
++}
++
++void lkl_ext_user_block_installed(struct lkl_ext_user_block *block,
++	unsigned long address)
++{
++	unsigned int bit = (address - block->address) >> PAGE_SHIFT;
++
++	spin_lock(&block->state_lock);
++	block->mapped |= BIT(bit);
++	block->transient = false;
++	spin_unlock(&block->state_lock);
++}
++
++void lkl_ext_user_block_zapped(struct mm_struct *mm,
++	unsigned long address, struct page *page)
++{
++	struct lkl_ext_user_block *block;
++	unsigned int slot;
++
++	if (!lkl_ext_user_mm_managed(mm))
++		return;
++	block = lkl_ext_user_block_find(mm, address);
++	if (!block)
++		return;
++	slot = (address - block->address) >> PAGE_SHIFT;
++	if (page != block->pages[slot])
++		return;
++	spin_lock(&block->state_lock);
++	block->mapped &= ~BIT(slot);
++	spin_unlock(&block->state_lock);
++}
++
++void lkl_ext_user_block_unlock(struct lkl_ext_user_block *block)
++{
++	mutex_unlock(&block->owner->blocks_mutex);
++}
++/* A failed rehome has changed no PTE. Remove only a newly published,
++ * still-empty owner; retain a preexisting owner and all its ghost pins.
++ * This always releases blocks_mutex, including after freeing the block.
++ */
++void lkl_ext_user_block_abort(struct lkl_ext_user_block *block)
++{
++	struct lkl_ext_mm *context = block->owner;
++	bool discard = !block->published ||
++		(block->transient && !READ_ONCE(block->mapped));
++
++	if (discard) {
++		if (block->published)
++			xa_erase(&context->blocks,
++				 lkl_ext_user_block_key(block->address));
++		lkl_ext_user_block_free(block);
++	}
++	mutex_unlock(&context->blocks_mutex);
++}
++
++
++/* Called with mmap_lock for writing before the zap in MAP_FIXED / munmap.
++ * Full grouped private-file and anon PTEs already own contiguous quartets;
++ * take owner pins before those PTEs disappear. Refuse to adopt shared file
++ * pages, which must remain coherent with their original page cache.
++ */
++static int lkl_ext_user_block_adopt(struct mm_struct *mm, unsigned long addr)
++{
++	struct lkl_ext_mm *context = mm->context.ext_user;
++	struct lkl_ext_user_block *block;
++	struct page *pages[LKL_EXT_USER_ANON_QUARTET_PAGES];
++	struct vm_area_struct *vma;
++	spinlock_t *ptl;
++	pgd_t *pgd;
++	p4d_t *p4d;
++	pud_t *pud;
++	pmd_t *pmd;
++	pte_t *pte;
++	unsigned int i;
++	int error;
++
++	mutex_lock(&context->blocks_mutex);
++	if (lkl_ext_user_block_find(mm, addr)) {
++		mutex_unlock(&context->blocks_mutex);
++		return 0;
++	}
++	pgd = pgd_offset(mm, addr);
++	if (pgd_none(*pgd) || pgd_bad(*pgd))
++		goto no_group;
++	p4d = p4d_offset(pgd, addr);
++	if (p4d_none(*p4d) || p4d_bad(*p4d))
++		goto no_group;
++	pud = pud_offset(p4d, addr);
++	if (pud_none(*pud) || pud_bad(*pud))
++		goto no_group;
++	pmd = pmd_offset(pud, addr);
++	if (pmd_none(*pmd) || pmd_bad(*pmd))
++		goto no_group;
++	pte = pte_offset_map_lock(mm, pmd, addr, &ptl);
++	if (!pte)
++		goto no_group;
++	for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; ++i) {
++		unsigned long slot = addr + i * PAGE_SIZE;
++		pte_t entry = ptep_get(pte + i);
++
++		vma = vma_lookup(mm, slot);
++		if (!vma || !pte_present(entry))
++			goto no_group_unlock;
++		pages[i] = vm_normal_page(vma, slot, entry);
++		if (!pages[i] || !PageAnon(pages[i]) ||
++		    !PageAnonExclusive(pages[i]) ||
++		    folio_mapcount(page_folio(pages[i])) !=
++		    folio_nr_pages(page_folio(pages[i])))
++			goto no_group_unlock;
++	}
++	if (page_to_pfn(pages[0]) & (LKL_EXT_USER_ANON_QUARTET_PAGES - 1))
++		goto no_group_unlock;
++	for (i = 1; i < LKL_EXT_USER_ANON_QUARTET_PAGES; ++i)
++		if (page_to_pfn(pages[i]) != page_to_pfn(pages[0]) + i)
++			goto no_group_unlock;
++	block = kzalloc(sizeof(*block), GFP_ATOMIC);
++	if (!block) {
++		pte_unmap_unlock(pte, ptl);
++		mutex_unlock(&context->blocks_mutex);
++		return -ENOMEM;
++	}
++	block->owner = context;
++	block->address = addr;
++	block->mapped = GENMASK(LKL_EXT_USER_ANON_QUARTET_PAGES - 1, 0);
++	block->published = true;
++	spin_lock_init(&block->state_lock);
++	for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; ++i) {
++		block->pages[i] = pages[i];
++		get_page(pages[i]);
++	}
++	pte_unmap_unlock(pte, ptl);
++	error = xa_insert(&context->blocks, lkl_ext_user_block_key(addr),
++			  block, GFP_KERNEL);
++	if (error) {
++		for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; ++i)
++			put_page(block->pages[i]);
++		kfree(block);
++	}
++	mutex_unlock(&context->blocks_mutex);
++	return error;
++
++no_group_unlock:
++	pte_unmap_unlock(pte, ptl);
++no_group:
++	mutex_unlock(&context->blocks_mutex);
++	return 0;
+ }
+ 
+ int lkl_ext_user_prepare_unmap(struct mm_struct *mm, unsigned long start,
+@@ -292,6 +654,23 @@
+ 
+ 	if (!lkl_ext_user_mm_managed(mm) || end <= start)
+ 		return 0;
++	/* Only edge blocks need retaining: fully removed quartets can return to
++	 * Linux. Existing xarray owners already pin their physical pages.
++	 */
++	if (start & (LKL_EXT_USER_LAYOUT_GRANULE - 1)) {
++		int error = lkl_ext_user_block_adopt(mm,
++			ALIGN_DOWN(start, LKL_EXT_USER_LAYOUT_GRANULE));
++		if (error)
++			return error;
++	}
++	if ((end & (LKL_EXT_USER_LAYOUT_GRANULE - 1)) &&
++	    ALIGN_DOWN(end, LKL_EXT_USER_LAYOUT_GRANULE) !=
++	    ALIGN_DOWN(start, LKL_EXT_USER_LAYOUT_GRANULE)) {
++		int error = lkl_ext_user_block_adopt(mm,
++			ALIGN_DOWN(end, LKL_EXT_USER_LAYOUT_GRANULE));
++		if (error)
++			return error;
++	}
+ 	context = mm->context.ext_user;
+ 	if (context->releasing_translation || context->dying ||
+ 	    context->failed || !context->vmspace ||
+@@ -539,6 +918,20 @@
+ 	u32 protection;
+ 
+ 	if (!pte_present(pte)) {
++		struct lkl_ext_user_block *block =
++			lkl_ext_user_block_find(mm, address);
++		unsigned int slot = (address - ALIGN_DOWN(address,
++			LKL_EXT_USER_LAYOUT_GRANULE)) >> PAGE_SHIFT;
++
++		if (block && READ_ONCE(block->mapped)) {
++			*op = (struct lkl_ext_user_projection) {
++				.kind = LKL_EXT_USER_PROJECT_MAP,
++				.address = address, .length = PAGE_SIZE,
++				.physical_offset = page_to_phys(block->pages[slot]) -
++					memory_start, .mm_id = context->id,
++			};
++			return 0;
++		}
+ 		*op = (struct lkl_ext_user_projection) {
+ 			.kind = LKL_EXT_USER_PROJECT_UNMAP,
+ 			.address = address,
+@@ -583,6 +976,17 @@
+ 
+ 		if (previous_present && (!next_present ||
+ 		    pte_pfn(previous) != pte_pfn(next))) {
++			struct lkl_ext_user_block *block =
++				lkl_ext_user_block_find(mm, page);
++			unsigned int slot = (page - ALIGN_DOWN(page,
++				LKL_EXT_USER_LAYOUT_GRANULE)) >> PAGE_SHIFT;
++
++			if (block && page_to_pfn(block->pages[slot]) ==
++			    pte_pfn(previous)) {
++				spin_lock(&block->state_lock);
++				block->mapped &= ~BIT(slot);
++				spin_unlock(&block->state_lock);
++			}
+ 			operation = (struct lkl_ext_user_projection) {
+ 				.kind = LKL_EXT_USER_PROJECT_UNMAP,
+ 				.address = page,
+@@ -602,6 +1006,19 @@
+ 				lkl_ext_user_projection_append(context, operation);
+ 			}
+ 		}
++		if (next_present) {
++			struct lkl_ext_user_block *block =
++				lkl_ext_user_block_find(mm, page);
++			unsigned int slot = (page - ALIGN_DOWN(page,
++				LKL_EXT_USER_LAYOUT_GRANULE)) >> PAGE_SHIFT;
++
++			if (block && page_to_pfn(block->pages[slot]) ==
++			    pte_pfn(next)) {
++				spin_lock(&block->state_lock);
++				block->mapped |= BIT(slot);
++				spin_unlock(&block->state_lock);
++			}
++		}
+ 		next = __pte(pte_val(next) + (1UL << PFN_PTE_SHIFT));
+ 	}
+ 	return true;
+@@ -618,6 +1035,18 @@
+ 
+ 	if (!lkl_ext_user_mm_managed(mm))
+ 		return false;
++	if (pte_present(old)) {
++		struct lkl_ext_user_block *block =
++			lkl_ext_user_block_find(mm, address);
++		unsigned int slot = ((address & PAGE_MASK) -
++			ALIGN_DOWN(address, LKL_EXT_USER_LAYOUT_GRANULE)) >> PAGE_SHIFT;
++
++		if (block && page_to_pfn(block->pages[slot]) == pte_pfn(old)) {
++			spin_lock(&block->state_lock);
++			block->mapped &= ~BIT(slot);
++			spin_unlock(&block->state_lock);
++		}
++	}
+ 	if (pte_present(old))
+ 		lkl_ext_user_projection_append(mm->context.ext_user, operation);
+ 	return true;
+@@ -720,6 +1149,8 @@
+ 	if (!error && !lkl_ext_user_range_preserves_frames(range))
+ 		error = lkl_ext_user_projection_ops->translation_invalidate_end(
+ 			context->vmspace, context->id, start, end - start);
++	if (!error)
++		error = lkl_ext_user_block_reconcile(range->mm, start, end);
+ 	if (error)
+ 		(void)lkl_ext_user_fail_mm(range->mm, error);
+ }
+@@ -1199,6 +1630,19 @@
+ 
+ 	if (!context || !context->vmspace || context->failed || context->dying)
+ 		return context && context->failed ? -EIO : -ENODEV;
++	/* Ghosts have no PTE. The owner pin keeps the frame alive while a
++	 * neighboring Linux-visible slot still belongs to this quartet.
++	 */
++	if (lkl_ext_user_block_find(mm, address)) {
++		struct lkl_ext_user_block *block =
++			lkl_ext_user_block_find(mm, address);
++		unsigned int slot = (address & (LKL_EXT_USER_LAYOUT_GRANULE - 1)) >>
++			PAGE_SHIFT;
++
++		if (READ_ONCE(block->mapped) && !(READ_ONCE(block->mapped) & BIT(slot)))
++			return lkl_ext_user_projection_for_pte(mm, address,
++				__pte(0), operation);
++	}
+ 	pgd = pgd_offset(mm, address);
+ 	if (pgd_none(*pgd) || pgd_bad(*pgd))
+ 		return -EFAULT;
+@@ -1221,6 +1665,114 @@
+ 	return error;
+ }
+ 
++/* Native invalidation first drops the old page mapping. Re-install the
++ * quartet, including guest holes, only after the invalidation has ended.
++ * Keep owner references until that unmap completes on the host.
++ */
++static int lkl_ext_user_block_reconcile(struct mm_struct *mm,
++	unsigned long start, unsigned long end)
++{
++	struct lkl_ext_mm *context = mm->context.ext_user;
++	unsigned long base = ALIGN_DOWN(start, LKL_EXT_USER_LAYOUT_GRANULE);
++	int error = 0;
++
++	mutex_lock(&context->blocks_mutex);
++	while (base < end) {
++		struct lkl_ext_user_block *block =
++			lkl_ext_user_block_find(mm, base);
++		struct lkl_ext_user_projection ops[LKL_EXT_USER_ANON_QUARTET_PAGES];
++		unsigned int i;
++
++		if (!block)
++			goto next;
++		if (!READ_ONCE(block->mapped)) {
++			if (context->vmspace) {
++				ops[0] = (struct lkl_ext_user_projection) {
++					.kind = LKL_EXT_USER_PROJECT_UNMAP,
++					.address = base,
++					.length = LKL_EXT_USER_LAYOUT_GRANULE,
++					.mm_id = context->id,
++				};
++				error = lkl_ext_user_projection_ops->project(
++					context->vmspace, ops, 1);
++				if (error)
++					break;
++			}
++			if (!block->moving) {
++				xa_erase(&context->blocks,
++					 lkl_ext_user_block_key(base));
++				lkl_ext_user_block_free(block);
++			}
++			goto next;
++		}
++		for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; ++i) {
++			error = lkl_ext_user_lookup_projection(mm,
++				base + i * PAGE_SIZE, &ops[i]);
++			if (error)
++				break;
++		}
++		if (error)
++			break;
++		error = lkl_ext_user_projection_ops->project(context->vmspace,
++			ops, LKL_EXT_USER_ANON_QUARTET_PAGES);
++		if (error)
++			break;
++next:
++		if (base > ULONG_MAX - LKL_EXT_USER_LAYOUT_GRANULE)
++			break;
++		base += LKL_EXT_USER_LAYOUT_GRANULE;
++	}
++	mutex_unlock(&context->blocks_mutex);
++	return error;
++}
++
++int lkl_ext_user_project_mm_range(struct mm_struct *mm,
++	unsigned long start, unsigned long end)
++{
++	struct lkl_ext_mm *context = mm->context.ext_user;
++	struct lkl_ext_user_projection ops[16];
++	unsigned long base;
++	unsigned int count = 0, slot;
++	int error;
++
++	if (!context || !context->vmspace || context->failed)
++		return context && context->failed ? -EIO : 0;
++	if (end <= start)
++		return 0;
++	base = ALIGN_DOWN(start, LKL_EXT_USER_LAYOUT_GRANULE);
++	error = lkl_ext_user_flush_mm(mm);
++	if (error)
++		return error;
++	while (base < end) {
++		for (slot = 0; slot < LKL_EXT_USER_ANON_QUARTET_PAGES; ++slot) {
++			unsigned long address = base + slot * PAGE_SIZE;
++			struct lkl_ext_user_projection op;
++
++			error = lkl_ext_user_lookup_projection(mm, address, &op);
++			if (error == -EFAULT)
++				continue;
++			if (error)
++				return error;
++			ops[count++] = op;
++		}
++		if (count == ARRAY_SIZE(ops)) {
++			error = lkl_ext_user_projection_ops->project(
++				context->vmspace, ops, count);
++			if (error)
++				return lkl_ext_user_fail_mm(mm, error);
++			count = 0;
++		}
++		if (base > ULONG_MAX - LKL_EXT_USER_LAYOUT_GRANULE)
++			break;
++		base += LKL_EXT_USER_LAYOUT_GRANULE;
++	}
++	if (!count)
++		return 0;
++	error = lkl_ext_user_projection_ops->project(context->vmspace,
++						    ops, count);
++	return error ? lkl_ext_user_fail_mm(mm, error) : 0;
++}
++
+ static int lkl_ext_user_project_fault_page(struct mm_struct *mm,
+ 	unsigned long address)
+ {
+@@ -1235,9 +1787,17 @@
+ 	u32 count = 0;
+ 	int error;
+ 
++	mmap_read_lock(mm);
+ 	vma = vma_lookup(mm, address);
+-	if (!vma)
++	if (!vma) {
++		mmap_read_unlock(mm);
+ 		return -EFAULT;
++	}
++	if (lkl_ext_user_block_find(mm, address)) {
++		start = ALIGN_DOWN(page, LKL_EXT_USER_LAYOUT_GRANULE);
++		end = start + LKL_EXT_USER_LAYOUT_GRANULE;
++		goto scan;
++	}
+ 	if (vma->vm_file) {
+ 		start = page & ~(window_size - 1);
+ 		if (start < vma->vm_start)
+@@ -1253,6 +1813,7 @@
+ 		end = min(quartet_start + quartet_size, vma->vm_end);
+ 		end = min(end, (page & PMD_MASK) + PMD_SIZE);
+ 	}
++scan:
+ 	for (cursor = start; cursor < end; cursor += PAGE_SIZE) {
+ 		struct lkl_ext_user_projection operation;
+ 
+@@ -1272,15 +1833,20 @@
+ 				operations[count++] = operation;
+ 			continue;
+ 		}
+-		if (cursor == page)
++		if (cursor == page) {
++			mmap_read_unlock(mm);
+ 			return error;
+-	}
+-	if (!count)
++		}
++	}
++	if (!count) {
++		mmap_read_unlock(mm);
+ 		return -EFAULT;
++	}
+ 	error = lkl_ext_user_flush_mm(mm);
+ 	if (!error)
+ 		error = lkl_ext_user_projection_ops->project(context->vmspace,
+ 			operations, count);
++	mmap_read_unlock(mm);
+ 	return error ? lkl_ext_user_fail_mm(mm, error) : 0;
+ }
+ 

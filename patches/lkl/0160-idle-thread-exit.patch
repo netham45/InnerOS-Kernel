@@ -1,0 +1,31 @@
+diff --git a/arch/lkl/kernel/threads.c b/arch/lkl/kernel/threads.c
+index 667bde947e058baca79e6b067434bf9fa5d86d33..a218f91b420312b93a3e41a75f190ef31f6ea61d 100644
+--- a/arch/lkl/kernel/threads.c
++++ b/arch/lkl/kernel/threads.c
+@@ -122,7 +122,7 @@ void lkl_fiber_suspend(struct task_struct *result)
+ void lkl_handle_fiber_result(struct task_struct *selected)
+ {
+ 	struct thread_info *ti;
+-	bool remote;
++	bool wake;
+ 
+ 	if (selected == LKL_FIBER_IDLE_SHUTDOWN) {
+ 		lkl_cpu_cleanup_fiber();
+@@ -139,9 +139,15 @@ void lkl_handle_fiber_result(struct task_struct *selected)
+ 	BUG_ON(ti->fiber);
+ 	BUG_ON(!ti->tid);
+ 	lkl_cpu_assert_fiber_switch();
+-	remote = !lkl_ops->thread_equal(ti->tid, lkl_ops->thread_self());
++	/*
++	 * The carrier's Linux task, not its pthread identity, determines
++	 * whether returning from the fiber resumes the selected task. A
++	 * PARK retry can run idle with no home and select a task on the same
++	 * pthread; that task still needs its scheduling semaphore posted.
++	 */
++	wake = lkl_ops->fiber_home() != selected;
+ 	lkl_cpu_change_owner(ti->tid);
+-	if (remote) {
++	if (wake) {
+ 		lkl_sched_profile_event(LKL_SCHED_PROFILE_NON_JUMP_SWITCH);
+ 		lkl_ops->sem_up(ti->sched_sem);
+ 	}

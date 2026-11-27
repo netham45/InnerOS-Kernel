@@ -1,0 +1,240 @@
+From: Quartet failure provenance
+Subject: [PATCH] ext-user: log failed native quartet branches with VMA and cache PFNs
+
+Only failed shared-file/rehome paths emit diagnostics; no successful fault pays
+for path formatting. Preserve existing unsupported-mapping error returns.
+
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -989,2 +989,45 @@
+ 
++static void lkl_ext_user_log_pin_failure(struct vm_area_struct *vma,
++	unsigned long address, const char *branch, unsigned int slot,
++	struct page *pages[LKL_EXT_USER_ANON_QUARTET_PAGES])
++{
++	pr_warn_ratelimited("lkl_ext_user_quartet branch=%s address=%lx slot=%u "
++		"vma=%lx-%lx flags=%lx pgoff=%lu i_size=%lld file=%pD "
++		"pfn=%lx,%lx,%lx,%lx\n", branch, address, slot,
++		vma->vm_start, vma->vm_end, (unsigned long)vma->vm_flags,
++		(unsigned long)vma->vm_pgoff,
++		(long long)i_size_read(file_inode(vma->vm_file)),
++		vma->vm_file,
++		pages[0] ? page_to_pfn(pages[0]) : 0,
++		pages[1] ? page_to_pfn(pages[1]) : 0,
++		pages[2] ? page_to_pfn(pages[2]) : 0,
++		pages[3] ? page_to_pfn(pages[3]) : 0);
++}
++
++static void lkl_ext_user_log_pfn_failure(struct mm_struct *mm,
++	unsigned long address, unsigned long physical)
++{
++	struct vm_area_struct *vma = vma_lookup(mm, address);
++
++	if (vma && vma->vm_file)
++		pr_warn_ratelimited("lkl_ext_user_quartet branch=pfn_outside_ram "
++			"address=%lx physical=%lx ram=%lx-%lx "
++			"vma=%lx-%lx flags=%lx pgoff=%lu i_size=%lld "
++			"file=%pD\n", address, physical, memory_start,
++			memory_end, vma->vm_start, vma->vm_end,
++			(unsigned long)vma->vm_flags,
++			(unsigned long)vma->vm_pgoff,
++			(long long)i_size_read(file_inode(vma->vm_file)),
++			vma->vm_file);
++	else
++		pr_warn_ratelimited("lkl_ext_user_quartet branch=pfn_outside_ram "
++			"address=%lx physical=%lx ram=%lx-%lx "
++			"vma=%lx-%lx flags=%lx pgoff=%lu i_size=-1 "
++			"file=<anon>\n", address, physical, memory_start,
++			memory_end, vma ? vma->vm_start : 0UL,
++			vma ? vma->vm_end : 0UL,
++			vma ? (unsigned long)vma->vm_flags : 0UL,
++			vma ? (unsigned long)vma->vm_pgoff : 0UL);
++}
++
+ /* A short MAP_SHARED|PROT_WRITE VMA cannot have PTEs for the other 4 KiB
+@@ -1006,3 +1049,4 @@
+ 	unsigned int i;
+-	int error = -EINVAL;
++	int error = -EINVAL;
++	const char *branch = "invalid_shared_vma";
+ 
+@@ -1011,4 +1055,6 @@
+ 	    (vma->vm_flags & (VM_SHARED | VM_WRITE)) !=
+-	    (VM_SHARED | VM_WRITE))
+-		return -EINVAL;
++	    (VM_SHARED | VM_WRITE)) {
++		lkl_ext_user_log_pin_failure(vma, base, branch, 0, pages);
++		return -EINVAL;
++	}
+ 	if (vma->vm_start <= base)
+@@ -1020,4 +1066,7 @@
+ 
+-		if (vma->vm_pgoff < before)
+-			return -EINVAL;
++		if (vma->vm_pgoff < before) {
++			lkl_ext_user_log_pin_failure(vma, base,
++				"unaligned_file_offset", 0, pages);
++			return -EINVAL;
++		}
+ 		first = vma->vm_pgoff - before;
+@@ -1027,14 +1076,21 @@
+ 
+-		if (IS_ERR(folio))
+-			goto release;
+-		if (folio_nr_pages(folio) != 1) {
+-			folio_put(folio);
+-			goto release;
+-		}
+-		pages[i] = &folio->page;
+-		if (i == 0 && (page_to_pfn(pages[0]) &
+-		    (LKL_EXT_USER_ANON_QUARTET_PAGES - 1)))
+-			goto release;
+-		if (i && page_to_pfn(pages[i]) != page_to_pfn(pages[0]) + i)
+-			goto release;
++		if (IS_ERR(folio)) {
++			branch = "missing_file_cache_page";
++			goto release;
++		}
++		if (folio_nr_pages(folio) != 1) {
++			branch = "large_file_folio";
++			folio_put(folio);
++			goto release;
++		}
++		pages[i] = &folio->page;
++		if (i == 0 && (page_to_pfn(pages[0]) &
++		    (LKL_EXT_USER_ANON_QUARTET_PAGES - 1))) {
++			branch = "file_cache_pfn_unaligned";
++			goto release;
++		}
++		if (i && page_to_pfn(pages[i]) != page_to_pfn(pages[0]) + i) {
++			branch = "file_cache_pfn_discontiguous";
++			goto release;
++		}
+ 	}
+@@ -1054,3 +1110,4 @@
+ 		}
+-		goto unlock;
++		branch = "shared_owner_mismatch";
++		goto unlock;
+ 	}
+@@ -1111,4 +1168,6 @@
+ 	mutex_unlock(&context->blocks_mutex);
+-release:
+-	if (!error)
++release:
++	if (error == -EINVAL)
++		lkl_ext_user_log_pin_failure(vma, base, branch, i, pages);
++	if (!error)
+ 		schedule_delayed_work(&lkl_ext_user_dirty_work, 5 * HZ);
+@@ -1950,5 +2009,7 @@
+ 	physical = pte_pfn(pte) << PAGE_SHIFT;
+-	if (physical < memory_start || physical >= memory_end ||
+-	    physical > memory_end - PAGE_SIZE)
+-		return LKL_EXT_USER_PFN_OUTSIDE_RAM;
++	if (physical < memory_start || physical >= memory_end ||
++	    physical > memory_end - PAGE_SIZE) {
++		lkl_ext_user_log_pfn_failure(mm, address, physical);
++		return LKL_EXT_USER_PFN_OUTSIDE_RAM;
++	}
+ 	protection = lkl_ext_user_pte_protection(mm, address, pte);
+diff --git a/mm/memory.c b/mm/memory.c
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -54,2 +54,3 @@
+ #include <linux/pagemap.h>
++#include <linux/printk.h>
+ #include <linux/memremap.h>
+@@ -5409,2 +5410,24 @@
+ 
++static void lkl_ext_user_log_rehome_failure(const char *branch,
++	unsigned long address, const struct vm_area_struct *vma)
++{
++	if (vma && vma->vm_file) {
++		pr_warn_ratelimited("lkl_ext_user_quartet branch=%s address=%lx "
++			"vma=%lx-%lx flags=%lx pgoff=%lu i_size=%lld "
++			"file=%pD\n", branch, address, vma->vm_start,
++			vma->vm_end, (unsigned long)vma->vm_flags,
++			(unsigned long)vma->vm_pgoff,
++			(long long)i_size_read(file_inode(vma->vm_file)),
++			vma->vm_file);
++	} else {
++		pr_warn_ratelimited("lkl_ext_user_quartet branch=%s address=%lx "
++			"vma=%lx-%lx flags=%lx pgoff=%lu i_size=-1 "
++			"file=<anon>\n", branch, address,
++			vma ? vma->vm_start : 0UL,
++			vma ? vma->vm_end : 0UL,
++			vma ? (unsigned long)vma->vm_flags : 0UL,
++			vma ? (unsigned long)vma->vm_pgoff : 0UL);
++	}
++}
++
+ /*
+@@ -5519,3 +5542,5 @@
+ 		error = lkl_ext_user_pin_shared_file_block(mm, base, shared, mapped);
+-		return error == -EINVAL ? -EOPNOTSUPP : error;
++		if (error == -EINVAL)
++			lkl_ext_user_log_rehome_failure("shared_file_pin", base, shared);
++		return error == -EINVAL ? -EOPNOTSUPP : error;
+ 	}
+@@ -5522,3 +5524,6 @@
+-	if (shared_block && !obsolete)
+-		return -EOPNOTSUPP;
++	if (shared_block && !obsolete) {
++		lkl_ext_user_log_rehome_failure("live_shared_owner_mismatch",
++			base, vma_lookup(mm, base));
++		return -EOPNOTSUPP;
++	}
+ 
+@@ -5526,5 +5551,8 @@
+ 
+-		if (vma && (vma->vm_flags & (VM_SHARED | VM_WRITE)) ==
+-			   (VM_SHARED | VM_WRITE))
+-			return -EOPNOTSUPP;
++		if (vma && (vma->vm_flags & (VM_SHARED | VM_WRITE)) ==
++			   (VM_SHARED | VM_WRITE)) {
++			lkl_ext_user_log_rehome_failure("unpopulated_shared_writer",
++				base + i * PAGE_SIZE, vma);
++			return -EOPNOTSUPP;
++		}
+ 	}
+@@ -5537,5 +5565,8 @@
+ 					   noretry);
+-	if (IS_ERR(block)) {
+-		error = PTR_ERR(block);
+-		goto invalidate_end;
++	if (IS_ERR(block)) {
++		error = PTR_ERR(block);
++		if (error == -EOPNOTSUPP)
++			lkl_ext_user_log_rehome_failure("shared_owner_prepare",
++				base, vma_lookup(mm, base));
++		goto invalidate_end;
+ 	}
+@@ -5558,3 +5589,5 @@
+ 					(VM_SHARED | VM_WRITE)) {
+-				error = -EOPNOTSUPP;
++				lkl_ext_user_log_rehome_failure("absent_shared_writer_pte",
++					slot, slots[i].vma);
++				error = -EOPNOTSUPP;
+ 				break;
+@@ -5569,3 +5602,5 @@
+ 					(VM_SHARED | VM_WRITE)) {
+-				error = -EOPNOTSUPP;
++				lkl_ext_user_log_rehome_failure("shared_writer_same_pfn",
++					slot, slots[i].vma);
++				error = -EOPNOTSUPP;
+ 				break;
+@@ -5580,3 +5615,5 @@
+ 		    (VM_SHARED | VM_WRITE)) {
+-			error = -EOPNOTSUPP;
++			lkl_ext_user_log_rehome_failure("shared_writer_copy",
++				slot, slots[i].vma);
++			error = -EOPNOTSUPP;
+ 			break;
+@@ -5585,3 +5622,5 @@
+ 		if (!old && !is_zero_pfn(pte_pfn(entry))) {
+-			error = -EOPNOTSUPP;
++			lkl_ext_user_log_rehome_failure("non_normal_file_pte",
++				slot, slots[i].vma);
++			error = -EOPNOTSUPP;
+ 			break;

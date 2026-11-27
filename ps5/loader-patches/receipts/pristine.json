@@ -1,0 +1,39 @@
+{
+  "blob_path_on_console": "/data/module-loader/phase3_hello.blob",
+  "cflags_extra": [],
+  "elf": "module_loader.elf",
+  "elf_sha256": "04d28527fb1aab0b441c085bee7feec3890b52117e93cb59554bd8de3d40416b",
+  "elf_size": 272152,
+  "knobs": [],
+  "label": "pristine",
+  "loader_lock_sha256": "125e2806845763606471bd9d8c92187955c9a52edc1a67d976dc66b7f268cd40",
+  "patches": [
+    {
+      "name": "standalone-00-build-knobs.patch",
+      "sha256": "51b72aad9dc9a4e209e589bec45afa9cacc6b086ff3fff21628474dd8ef6106a"
+    }
+  ],
+  "repo_inputs": {},
+  "reproducible": {
+    "identical": true,
+    "second_build_dir": "repro/src (different path, same debug-prefix-map)",
+    "second_build_sha256": "04d28527fb1aab0b441c085bee7feec3890b52117e93cb59554bd8de3d40416b"
+  },
+  "sections": {
+    ".data": "eddcec007ba9302094f7719af42234ec53e77487872a1eeae3cbe64787e20603",
+    ".data.rel.ro": "2ace0fdd1a77df7ef0df8b2630b370c232b26f211a414b526d8473586f1b1a4d",
+    ".dynstr": "b8dc3727a6378123fb2384f2d88177cc2d55bdca8c1f9285875baa4edab33a3e",
+    ".dynsym": "4f1326917f105f32836f012e49276301db997557cb95efcef2a8b0c808048e97",
+    ".rela.dyn": "7e3baa6563a6e3a5ac06e55f356b85d19d0e0f47b3b58c7e2cf534c632fceb49",
+    ".rodata": "99abbb3cfdf1a80880ebd18ce36ed1c7f4a60a5640e88cefecaa72dbcf8b2646",
+    ".text": "6275c239baa2ae55a308181dd0bd54a17df5cf569f8a260112f1fda4cb57c718"
+  },
+  "sha256sums_file_sha256": "cd753d4dbd176a20b216c57c29e2470179d9c701e2c69ba64927df5db84cb038",
+  "source_state": "416d10eeb6dfb94542f43a937d2881a6cc86cfdf1ed4c16951526b1444477e9b",
+  "toolchain": {
+    "compiler": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+    "kind": "sdk-host",
+    "sdk_sha256": "4d06eab777bb135705b5a6816688c9132efb246093fe606ac488ab6cf65ca5b0",
+    "sdk_tag": "v0.44"
+  }
+}

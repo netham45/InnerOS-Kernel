@@ -1,0 +1,90 @@
+diff --git a/arch/lkl/include/asm/ext_user.h b/arch/lkl/include/asm/ext_user.h
+--- a/arch/lkl/include/asm/ext_user.h
++++ b/arch/lkl/include/asm/ext_user.h
+@@ -247,9 +247,12 @@
+ 					void *opaque);
+ int lkl_ext_user_flush_projection(struct lkl_external_task *task);
+ int lkl_ext_user_projection_pending(struct lkl_external_task *task);
++/* Metadata uses guest_address as an exclusive high bound; code islands use
++ * the requesting guest PC to preserve the relative branch reach.
++ */
+ int lkl_ext_user_reserve_translation(struct lkl_external_task *task,
+ 				     u64 guest_address, u64 length,
+-				     u64 *address);
++				     u64 *address, bool metadata);
+ int lkl_ext_user_release_translation(struct lkl_external_task *task,
+ 				     u64 address, u64 length);
+ int lkl_ext_user_reserve_native(struct lkl_external_task *task,
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -1953,7 +1953,7 @@
+ }
+ 
+ int lkl_ext_user_reserve_translation(struct lkl_external_task *handle,
+-	u64 guest_address, u64 length, u64 *address)
++	u64 guest_address, u64 length, u64 *address, bool metadata)
+ {
+ 	struct vm_area_struct *vma;
+ 	struct mm_struct *mm;
+@@ -1961,7 +1961,7 @@
+ 
+ 	if (!handle || !address || length < PAGE_SIZE ||
+ 	    !is_power_of_2(length) || (length & ~PAGE_MASK) ||
+-	    guest_address > LKL_EXT_USER_ADDRESS_MAX)
++	    (!metadata && guest_address > LKL_EXT_USER_ADDRESS_MAX))
+ 		return -EINVAL;
+ 	error = lkl_ext_user_begin(handle);
+ 	if (error)
+@@ -1980,7 +1980,26 @@
+ 	error = mmap_write_lock_killable(mm);
+ 	if (error)
+ 		goto out;
+-	error = lkl_ext_user_translation_area(guest_address, length, address);
++	if (metadata) {
++		/* Metadata has no relative-branch reach constraint. The caller
++		 * can retry beneath a refused native placement by passing its
++		 * former start as the next exclusive high limit.
++		 */
++		unsigned long gap = lkl_ext_user_translation_gap(length,
++			PAGE_SIZE,
++			min(guest_address, LKL_EXT_USER_ADDRESS_MAX + 1),
++			true);
++
++		if (IS_ERR_VALUE(gap))
++			error = -ENOMEM;
++		else {
++			*address = gap;
++			error = 0;
++		}
++	} else {
++		error = lkl_ext_user_translation_area(guest_address, length,
++							address);
++	}
+ 	if (!error) {
+ 		/* A native fork retains the caller's translator and heap. Preserve
+ 		 * their special reservations in the child's independent Linux mm;
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -3,6 +3,7 @@
+ #define _LKL_EXT_USER_H
+ 
+ #include <stdint.h>
++#include <stdbool.h>
+ 
+ #ifdef __cplusplus
+ extern "C" {
+@@ -161,8 +162,11 @@
+ int lkl_ext_user_flush_projection(struct lkl_external_task *);
+ /* Lock-free pending-op count for the caller's bound, live mm; negative on error. */
+ int lkl_ext_user_projection_pending(struct lkl_external_task *);
++/* metadata: guest_address is the exclusive top-down high bound; otherwise
++ * guest_address is the code PC and placement remains within branch reach.
++ */
+ int lkl_ext_user_reserve_translation(struct lkl_external_task *, uint64_t,
+-				     uint64_t, uint64_t *);
++				     uint64_t, uint64_t *, bool metadata);
+ int lkl_ext_user_release_translation(struct lkl_external_task *, uint64_t,
+ 				     uint64_t);
+ int lkl_ext_user_reserve_native(struct lkl_external_task *, uint64_t,

@@ -1,0 +1,370 @@
+From: WaylandBridge.VirglHost <waylandbridge@local>
+Subject: [PATCH] vtest: share guest virgl resources across contexts
+
+Reserve high-half resource IDs for server-created Venus objects, and share
+low-half device-created virgl resources across independently opened sockets.
+
+---
+diff --git a/vtest/vtest_protocol.h b/vtest/vtest_protocol.h
+--- a/vtest/vtest_protocol.h
++++ b/vtest/vtest_protocol.h
+@@ -93,6 +93,12 @@
+ #define VCMD_DRM_SYNC_QUERY 36
+ #define VCMD_DRM_SYNC_TRANSFER 37
+ #define VCMD_RESOURCE_EXPORT_FD 38
++
++/* Stand-in extension: device-owned 3D resources shared across vtest sockets.
++ * All words little endian; errno replies are [1, opcode, positive_errno]. */
++#define VCMD_RESOURCE_ATTACH_GLOBAL 0x101 /* [res_id] */
++#define VCMD_RESOURCE_CREATE_GLOBAL 0x102 /* RESOURCE_CREATE2 fields; low-half res_id, last word flags */
++#define VCMD_RESOURCE_TRANSFER_LAYOUT 0x103 /* ten words; response has six payload words */
+ /* test-only parity with ps5-wayland's gpud S1 (docs/PS5_WAYLAND_VENUS_PULSE_PLAN.md 3.11): [res_id, size_lo, size_hi, 0] then ONE data byte with ONE SCM_RIGHTS fd -> reply [errno] */
+ #define VCMD_RESOURCE_IMPORT 0x100
+ #define VCMD_PARAM_RESOURCE_IMPORT 0x100
+diff --git a/vtest/vtest.h b/vtest/vtest.h
+--- a/vtest/vtest.h
++++ b/vtest/vtest.h
+@@ -61,6 +61,9 @@
+ int vtest_send_caps2(uint32_t length_dw);
+ int vtest_create_resource(uint32_t length_dw);
+ int vtest_create_resource2(uint32_t length_dw);
++int vtest_resource_attach_global(uint32_t length_dw);
++int vtest_resource_create_global(uint32_t length_dw);
++int vtest_resource_transfer_layout(uint32_t length_dw);
+ int vtest_resource_unref(uint32_t length_dw);
+ int vtest_resource_import(uint32_t length_dw);
+ int vtest_submit_cmd(uint32_t length_dw);
+diff --git a/vtest/vtest_server.c b/vtest/vtest_server.c
+--- a/vtest/vtest_server.c
++++ b/vtest/vtest_server.c
+@@ -730,6 +730,9 @@
+    HANDLER(DRM_SYNC_TRANSFER,           drm_sync_transfer,         true   ),
+ #endif /* ENABLE_DRM */
+    HANDLER(RESOURCE_EXPORT_FD,          resource_export_fd,        true   ),
++   HANDLER(RESOURCE_ATTACH_GLOBAL,       resource_attach_global,   true   ),
++   HANDLER(RESOURCE_CREATE_GLOBAL,       resource_create_global,   true   ),
++   HANDLER(RESOURCE_TRANSFER_LAYOUT,     resource_transfer_layout, true   ),
+    /* S1 (test-only parity with gpud) */
+    HANDLER(RESOURCE_IMPORT,             resource_import,           true   ),
+ };
+diff --git a/vtest/vtest_renderer.c b/vtest/vtest_renderer.c
+--- a/vtest/vtest_renderer.c
++++ b/vtest/vtest_renderer.c
+@@ -59,6 +59,7 @@
+ #include "util.h"
+ #include "util/list.h"
+ #include "util/u_debug.h"
++#include "util/u_format.h"
+ #include "util/u_math.h"
+ #include "util/u_memory.h"
+ #include "util/u_pointer.h"
+@@ -74,6 +75,9 @@
+ #endif
+ 
+ #define VTEST_MAX_TIMELINE_COUNT 64
++/* virtgpu_drm.h capset IDs (cannot include it: DRM syncobj type is redeclared below). */
++#define VTEST_CAPSET_VIRGL 1
++#define VTEST_CAPSET_VIRGL2 2
+ 
+ struct vtest_resource {
+    struct list_head head;
+@@ -84,6 +88,9 @@
+    /* S1: a resource of ANOTHER context attached to this one (VCMD_RESOURCE_IMPORT): releasing it only detaches it, the creator's resource lives on */
+    bool imported;
+    int import_ctx_id;
++   unsigned references; /* one entry per connected context; the registry is weak */
++   bool global_virgl;
++   uint32_t target, format, width, height, depth, array_size, last_level;
+ 
+    struct iovec iov;
+ };
+@@ -193,7 +200,8 @@
+    int next_context_id;
+ 
+    struct list_head free_resources;
+-   int next_resource_id;
++   uint32_t next_resource_id;
++   struct util_hash_table *resources; /* ID -> live owning vtest_resource */
+ 
+    struct list_head free_syncs;
+    int next_sync_id;
+@@ -252,7 +260,7 @@
+ static struct vtest_renderer renderer = {
+    .max_length = UINT_MAX,
+    .next_context_id = 1,
+-   .next_resource_id = 1,
++   .next_resource_id = 0x80000000u,
+    .next_sync_id = 1,
+ };
+ 
+@@ -266,6 +274,11 @@
+          return NULL;
+       }
+ 
++      /* Keep server-generated Venus handles out of the low-half guest virgl ID space. */
++      if (!renderer.next_resource_id) {
++         free(res);
++         return NULL;
++      }
+       res->server_res_id = renderer.next_resource_id++;
+    } else {
+       res = LIST_ENTRY(struct vtest_resource, renderer.free_resources.next, head);
+@@ -274,6 +287,8 @@
+ 
+    res->res_id = client_res_id ? client_res_id : res->server_res_id;
+    res->imported = false;
++   res->references = 1;
++   res->global_virgl = false;
+    res->iov.iov_base = NULL;
+    res->iov.iov_len = 0;
+ 
+@@ -288,6 +303,14 @@
+       return;
+    }
+ 
++   assert(res->references);
++   if (--res->references)
++      return;
++
++   if (renderer.resources &&
++       util_hash_table_get(renderer.resources, intptr_to_pointer(res->res_id)) == res)
++      util_hash_table_remove(renderer.resources, intptr_to_pointer(res->res_id));
++
+    /* virgl_renderer_ctx_detach_resource and virgl_renderer_resource_detach_iov
+     * are implied
+     */
+@@ -368,6 +391,12 @@
+ u32_equal_func(const void *key1, const void *key2)
+ {
+    return key1 == key2;
++}
++
++/* Registry references are weak; context tables own the resource lifetime. */
++static void
++resource_registry_destroy(UNUSED void *value)
++{
+ }
+ 
+ static void
+@@ -621,12 +650,17 @@
+    list_inithead(&renderer.free_contexts);
+    list_inithead(&renderer.free_resources);
+    list_inithead(&renderer.free_syncs);
++   renderer.resources = util_hash_table_create(u32_hash_func, u32_equal_func, resource_registry_destroy);
++   if (!renderer.resources)
++      return -1;
+ 
+    ctx_flags |= VIRGL_RENDERER_THREAD_SYNC |
+                 VIRGL_RENDERER_USE_EXTERNAL_BLOB;
+    ret = virgl_renderer_init(&renderer, ctx_flags, &renderer_cbs);
+    if (ret) {
+       fprintf(stderr, "failed to initialise renderer.\n");
++      util_hash_table_destroy(renderer.resources);
++      renderer.resources = NULL;
+       return -1;
+    }
+ 
+@@ -664,7 +698,7 @@
+       }
+       list_inithead(&renderer.free_resources);
+ 
+-      renderer.next_resource_id = 1;
++      renderer.next_resource_id = 0x80000000u;
+    }
+ 
+    if (renderer.next_sync_id > 1) {
+@@ -680,6 +714,8 @@
+    }
+ 
+    virgl_renderer_cleanup(&renderer);
++   util_hash_table_destroy(renderer.resources);
++   renderer.resources = NULL;
+ }
+ 
+ static struct vtest_context *vtest_new_context(struct vtest_input *input,
+@@ -1289,6 +1325,11 @@
+       return report_failed_call("virgl_renderer_resource_create", ret);
+    }
+ 
++   if (util_hash_table_get(renderer.resources, intptr_to_pointer(res->res_id)) ||
++       util_hash_table_set(renderer.resources, intptr_to_pointer(res->res_id), res) != PIPE_OK) {
++      vtest_unref_resource(res);
++      return -ENOMEM;
++   }
+    virgl_renderer_ctx_attach_resource(ctx->ctx_id, res->res_id);
+ 
+    if (ctx->protocol_version >= 3) {
+@@ -1435,6 +1476,12 @@
+       }
+    }
+ 
++   if (util_hash_table_get(renderer.resources, intptr_to_pointer(res->res_id)) ||
++       util_hash_table_set(renderer.resources, intptr_to_pointer(res->res_id), res) != PIPE_OK) {
++      close(fd);
++      vtest_unref_resource(res);
++      return -ENOMEM;
++   }
+    virgl_renderer_ctx_attach_resource(ctx->ctx_id, res->res_id);
+ 
+    resp_buf[VTEST_CMD_LEN] = 1;
+@@ -1462,6 +1509,146 @@
+    return 0;
+ }
+ 
++/* The device keeps one anchor socket alive for GEM resources (Linux 3D
++ * resource creation has ctx_id=0).  Context sockets attach the same exact ID.
++ * Neither operation sends a descriptor; they do not implement Venus blobs.
++ * The renderer event loop serializes handlers and registry mutations. */
++static int vtest_global_reply(struct vtest_context *ctx, uint32_t cmd, int status)
++{
++   uint32_t reply[] = { 1, cmd, (uint32_t)status };
++   return vtest_block_write(ctx->out_fd, reply, sizeof(reply)) == sizeof(reply) ? 0 : -1;
++}
++
++int vtest_resource_create_global(uint32_t length_dw)
++{
++   struct vtest_context *ctx = vtest_get_current_context();
++   struct virgl_renderer_resource_create_args args = {0};
++   struct vtest_resource *res;
++   size_t wire_flags;
++   int status = 0;
++
++   if (length_dw != VCMD_RES_CREATE2_SIZE)
++      return -EINVAL;
++   if (vtest_create_resource_decode_args2(ctx, &args, &wire_flags))
++      return -1;
++   args.flags = (uint32_t)wire_flags;
++   if (ctx->protocol_version < 3 ||
++       (ctx->capset_id != VTEST_CAPSET_VIRGL &&
++        ctx->capset_id != VTEST_CAPSET_VIRGL2) ||
++       !args.handle || args.handle >= 0x80000000u)
++      status = EINVAL;
++   else if (util_hash_table_get(renderer.resources, intptr_to_pointer(args.handle)))
++      status = EEXIST;
++   else if (!(res = vtest_new_resource(args.handle)))
++      status = ENOMEM;
++   else {
++      res->global_virgl = true;
++      res->target = args.target;
++      res->format = args.format;
++      res->width = args.width;
++      res->height = args.height;
++      res->depth = args.depth;
++      res->array_size = args.array_size;
++      res->last_level = args.last_level;
++      status = virgl_renderer_resource_create(&args, NULL, 0);
++      if (status) {
++         /* The resource was not registered: do not unref a possibly colliding ID. */
++         list_add(&res->head, &renderer.free_resources);
++         if (status < 0)
++            status = -status;
++      } else if (util_hash_table_set(renderer.resources, intptr_to_pointer(args.handle), res) != PIPE_OK) {
++         status = ENOMEM;
++         vtest_unref_resource(res);
++      } else if (util_hash_table_set(ctx->resource_table, intptr_to_pointer(args.handle), res) != PIPE_OK) {
++         status = ENOMEM;
++         vtest_unref_resource(res);
++      } else {
++         virgl_renderer_ctx_attach_resource(ctx->ctx_id, args.handle);
++      }
++   }
++   return vtest_global_reply(ctx, VCMD_RESOURCE_CREATE_GLOBAL, status);
++}
++
++int vtest_resource_attach_global(uint32_t length_dw)
++{
++   struct vtest_context *ctx = vtest_get_current_context();
++   struct vtest_resource *res;
++   uint32_t id;
++   int status = 0;
++
++   if (length_dw != 1 || ctx->input->read(ctx->input, &id, sizeof(id)) != sizeof(id))
++      return -1;
++   if (ctx->protocol_version < 3 ||
++       (ctx->capset_id != VTEST_CAPSET_VIRGL &&
++        ctx->capset_id != VTEST_CAPSET_VIRGL2) || !id || id >= 0x80000000u)
++      status = EINVAL;
++   else if (util_hash_table_get(ctx->resource_table, intptr_to_pointer(id)))
++      status = EEXIST;
++   else if (!(res = util_hash_table_get(renderer.resources, intptr_to_pointer(id))) ||
++            !res->global_virgl)
++      status = ENOENT;
++   else if (util_hash_table_set(ctx->resource_table, intptr_to_pointer(id), res) != PIPE_OK)
++      status = ENOMEM;
++   else {
++      res->references++;
++      virgl_renderer_ctx_attach_resource(ctx->ctx_id, id);
++   }
++   return vtest_global_reply(ctx, VCMD_RESOURCE_ATTACH_GLOBAL, status);
++}
++
++/* Match vrend_transfer_size and check_iov_bounds in vrend_renderer.c: the
++ * caller transports only touched block rows, never overwrites padding. */
++int vtest_resource_transfer_layout(uint32_t length_dw)
++{
++   struct vtest_context *ctx = vtest_get_current_context();
++   uint32_t req[10], reply[] = { 6, VCMD_RESOURCE_TRANSFER_LAYOUT, EINVAL, 0, 0, 0, 0, 0 };
++   struct vtest_resource *res;
++   const struct util_format_description *desc;
++   uint64_t width, height, depth, rows, row_bytes, stride, layer, needed;
++   uint32_t level;
++
++   if (length_dw != 10 || ctx->input->read(ctx->input, req, sizeof(req)) != sizeof(req))
++      return -1;
++   res = util_hash_table_get(ctx->resource_table, intptr_to_pointer(req[0]));
++   if (!res || !res->global_virgl || req[1] > res->last_level ||
++       !req[5] || !req[6] || !req[7])
++      goto done;
++   desc = util_format_description((enum pipe_format)res->format);
++   if (!desc || !desc->block.width || !desc->block.height || !desc->block.bits)
++      goto done;
++   level = req[1];
++   width = u_minify(res->width, level);
++   height = u_minify(res->height, level);
++   depth = res->target == PIPE_TEXTURE_3D ? u_minify(res->depth, level) :
++           res->array_size > 1 ? res->array_size : res->depth;
++   if ((uint64_t)req[2] + req[5] > width ||
++       (uint64_t)req[3] + req[6] > height ||
++       (uint64_t)req[4] + req[7] > depth ||
++       req[2] % desc->block.width || req[3] % desc->block.height)
++      goto done;
++   row_bytes = util_format_get_stride((enum pipe_format)res->format, req[5]);
++   rows = util_format_get_nblocksy((enum pipe_format)res->format, req[6]);
++   stride = req[8] ? req[8] : util_format_get_stride((enum pipe_format)res->format, width);
++   layer = req[9] ? req[9] : util_format_get_2d_size((enum pipe_format)res->format,
++                                                     stride, height);
++   if (!row_bytes || !rows || stride < row_bytes || layer < stride * rows)
++      goto done;
++   needed = (uint64_t)(req[7] - 1) * layer + (rows - 1) * stride + row_bytes;
++   if (needed > UINT32_MAX || row_bytes > UINT32_MAX || rows > UINT32_MAX ||
++       stride > UINT32_MAX || layer > UINT32_MAX) {
++      reply[2] = EOVERFLOW;
++      goto done;
++   }
++   reply[2] = 0;
++   reply[3] = needed;
++   reply[4] = row_bytes;
++   reply[5] = rows;
++   reply[6] = stride;
++   reply[7] = layer;
++done:
++   return vtest_block_write(ctx->out_fd, reply, sizeof(reply)) == sizeof(reply) ? 0 : -1;
++}
++
+ int vtest_resource_unref(UNUSED uint32_t length_dw)
+ {
+    struct vtest_context *ctx = vtest_get_current_context();
+@@ -1476,7 +1663,12 @@
+    }
+ 
+    handle = res_unref_buf[VCMD_RES_UNREF_RES_HANDLE];
+-   util_hash_table_remove(ctx->resource_table, intptr_to_pointer(handle));
++   struct vtest_resource *res = util_hash_table_get(ctx->resource_table, intptr_to_pointer(handle));
++   if (res) {
++      if (res->global_virgl)
++         virgl_renderer_ctx_detach_resource(ctx->ctx_id, handle);
++      util_hash_table_remove(ctx->resource_table, intptr_to_pointer(handle));
++   }
+ 
+    return 0;
+ }

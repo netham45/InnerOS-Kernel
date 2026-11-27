@@ -1,0 +1,57 @@
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -8,9 +8,6 @@
+ #include <asm/sched.h>
+ #include <asm/syscalls.h>
+ #include <linux/cpu.h>
+-#if defined(PS5_HOTPATH) && PS5_HOTPATH
+-#include <linux/timekeeping.h>
+-#endif
+ 
+ /*
+  * This structure is used to get access to the "LKL CPU" that allows us to run
+@@ -177,7 +174,7 @@ static int __cpu_try_get_lock(int n, bool woken)
+ #if defined(PS5_HOTPATH) && PS5_HOTPATH
+ 	if (!cpu.owner) {
+ 		cpu.profile_index = lkl_cpu_profile_slot();
+-		cpu.hold_start_ns = ktime_get_ns();
++		cpu.hold_start_ns = lkl_ops->time();
+ 		lease_profile.slots[cpu.profile_index].acquisitions++;
+ 	}
+ #endif
+@@ -210,7 +207,7 @@ void lkl_cpu_change_owner(lkl_thread_t owner)
+ #if defined(PS5_HOTPATH) && PS5_HOTPATH
+ 	lease_profile.slots[cpu.profile_index].hold_ns +=
+-		ktime_get_ns() - cpu.hold_start_ns;
++		lkl_ops->time() - cpu.hold_start_ns;
+ 	cpu.profile_index = lkl_cpu_profile_slot();
+-	cpu.hold_start_ns = ktime_get_ns();
++	cpu.hold_start_ns = lkl_ops->time();
+ #endif
+ 	cpu.owner = owner;
+@@ -230,7 +227,7 @@ int lkl_cpu_get(void)
+ {
+ 	int ret;
+ #if defined(PS5_HOTPATH) && PS5_HOTPATH
+-	u64 started_ns = ktime_get_ns();
++	u64 started_ns = lkl_ops->time();
+ #endif
+ 
+ 	if (lkl_ops->cpu_acquire)
+@@ -250,6 +247,6 @@ int lkl_cpu_get(void)
+ #if defined(PS5_HOTPATH) && PS5_HOTPATH
+ 	if (ret >= 0 && cpu.count == 1)
+ 		lease_profile.slots[cpu.profile_index].wait_ns +=
+-			ktime_get_ns() - started_ns;
++			lkl_ops->time() - started_ns;
+ #endif
+ 	__cpu_try_get_unlock(ret, 1);
+@@ -337,6 +334,6 @@ static void __lkl_cpu_put(void)
+ 
+ #if defined(PS5_HOTPATH) && PS5_HOTPATH
+ 	lease_profile.slots[cpu.profile_index].hold_ns +=
+-		ktime_get_ns() - cpu.hold_start_ns;
++		lkl_ops->time() - cpu.hold_start_ns;
+ #endif
+ 	LKL_CPU_TRACE(2, cpu.owner);

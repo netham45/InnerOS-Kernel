@@ -1,0 +1,67 @@
+From: Guard-free Ubuntu regression bisection
+Subject: [PATCH] ext-user: independently bisect read-only direct and shared file quartet paths
+
+Diagnostic-only SDK builds may select the pre-direct anonymous snapshot for
+read-only private files, or separately reject short writable shared mappings
+instead of pinning their page-cache quartet. The default kernel retains both
+production paths. Keeping the switches at compile time preserves the ordinary
+fault and syscall behavior of each selected path.
+
+---
+diff --git a/mm/memory.c b/mm/memory.c
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -5498,7 +5498,10 @@ int lkl_ext_user_rehome_block(struct mm_struct *mm, unsigned long address)
+ 	/* Pin the remaining file-cache pages, not an anonymous copy. Every
+ 	 * guest-visible shared slot must alias the same underlying file.
+ 	 */
+-	if (shared)
++	if (shared) {
++		if (LKL_EXT_USER_DIAG_NO_SHARED_QUARTET)
++			return -EINVAL;
+ 		return lkl_ext_user_pin_shared_file_block(mm, base, shared, mapped);
++	}
+ 
+ 	for (i = 0; i < LKL_EXT_USER_ANON_PAGES; i++) {
+@@ -5752,6 +5755,7 @@ static vm_fault_t lkl_ext_user_fault_block(struct vm_fault *vmf,
+ 	     * synchronously rehomed before native projection. Writable
+ 	     * private files must still snapshot at map time.
+ 	     */
+-	    (file && !(vma->vm_flags & VM_WRITE)) ||
++	    (!LKL_EXT_USER_DIAG_NO_RO_DIRECT && file &&
++	     !(vma->vm_flags & VM_WRITE)) ||
+ 	    (file ? (!vma->vm_file || !vma->vm_ops || !vma->vm_ops->fault) :
+ 	     (!vma_is_anonymous(vma) ||
+diff --git a/mm/shmem.c b/mm/shmem.c
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -1792,6 +1792,14 @@ static bool lkl_ext_user_shmem_group(struct vm_fault *vmf,
+ 
+ 	if (!mm || !lkl_ext_user_mm_managed(mm))
+ 		return false;
++	if (LKL_EXT_USER_DIAG_NO_SHARED_QUARTET && vmf) {
++		struct vm_area_struct *vma = vmf->vma;
++		unsigned long size = PAGE_SIZE << LKL_EXT_USER_SHMEM_ORDER;
++		unsigned long addr = ALIGN_DOWN(vmf->address, size);
++
++		if (vma->vm_start > addr || vma->vm_end - addr < size)
++			return false;
++	}
+ 	if (vmf && userfaultfd_armed(vmf->vma))
+ 		return false;
+ 	return !xa_find(&mapping->i_pages, &found, last, XA_PRESENT);
+diff --git a/mm/gup.c b/mm/gup.c
+--- a/mm/gup.c
++++ b/mm/gup.c
+@@ -1913,8 +1913,9 @@ long populate_vma_page_range(struct vm_area_struct *vma,
+ 	 */
+ 	if ((vma->vm_flags & (VM_WRITE | VM_SHARED)) == VM_WRITE
+ #ifdef CONFIG_LKL_EXT_USER
+-	    || (lkl_ext_user_mm_managed(mm) &&
+-		(vma->vm_flags & VM_WRITE))
++	    || (lkl_ext_user_mm_managed(mm) && (vma->vm_flags & VM_WRITE) &&
++		(!LKL_EXT_USER_DIAG_NO_SHARED_QUARTET ||
++		 !(vma->vm_flags & VM_SHARED)))
+ #endif
+ 	   )
+ 		gup_flags |= FOLL_WRITE;

@@ -1,0 +1,58 @@
+=====FILE chrome-stderr.log 6249 bytes
+[2339:2339:1106/042858.469399:VERBOSE1:chrome/app/chrome_crash_reporter_client.cc:223] GetCollectStatsConsent(): settings_consent: 0 so returning that
+[2339:2339:1106/042858.817282:VERBOSE1:chrome/app/chrome_crash_reporter_client.cc:223] GetCollectStatsConsent(): settings_consent: 0 so returning that
+[2339:2339:1106/042901.592293:VERBOSE1:components/policy/core/common/config_dir_policy_loader.cc:120] Skipping mandatory platform policies because no policy file was found at: /etc/opt/chrome/policies/managed
+[2339:2339:1106/042901.599141:VERBOSE1:components/policy/core/common/config_dir_policy_loader.cc:120] Skipping recommended platform policies because no policy file was found at: /etc/opt/chrome/policies/recommended
+[2339:2339:1106/042901.629808:VERBOSE1:components/enterprise/browser/controller/chrome_browser_cloud_management_controller.cc:129] DM token = empty
+[2339:2339:1106/042901.632848:VERBOSE1:components/enterprise/browser/controller/chrome_browser_cloud_management_controller.cc:136] Enrollment token = 
+[2339:2339:1106/042901.635164:VERBOSE1:components/enterprise/browser/controller/chrome_browser_cloud_management_controller.cc:137] Client ID = dSCwRR5uHxM_PbPXhO2G29i2HCw
+[2339:2339:1106/042901.658769:VERBOSE1:components/policy/core/common/policy_service_impl.cc:626] Taking initial snapshot of POLICY_DOMAIN_CHROME policies
+[2339:2339:1106/042901.898248:VERBOSE1:components/variations/service/variations_field_trial_creator.cc:84] VariationsSeedUsage:2
+[2339:2339:1106/042901.913905:VERBOSE1:components/variations/service/variations_field_trial_creator.cc:407] VariationsSetupComplete
+[2339:2339:1106/042902.498628:VERBOSE1:base/allocator/scheduler_loop_quarantine_config.cc:199] No entry found for browser/global.
+[2339:2339:1106/042902.504761:VERBOSE1:base/allocator/scheduler_loop_quarantine_config.cc:199] No entry found for browser/*.
+[2378:2378:1106/042905.077285:VERBOSE1:chrome/common/media/cdm_registration.cc:214] Registering bundled Widevine 4.10.3112.0
+[2383:2383:1106/042905.186525:VERBOSE1:chrome/common/media/cdm_registration.cc:214] Registering bundled Widevine 4.10.3112.0
+[2378:2378:1106/042905.218581:INFO:third_party/webrtc/rtc_base/cpu_info.cc:77] Available number of cores: 1
+[2383:2383:1106/042905.956836:INFO:third_party/webrtc/rtc_base/cpu_info.cc:77] Available number of cores: 1
+[2378:2378:1106/042906.085541:VERBOSE1:content/zygote/zygote_main_linux.cc:202] ZygoteMain: initializing 0 fork delegates
+[2383:2383:1106/042906.112136:VERBOSE1:content/zygote/zygote_main_linux.cc:202] ZygoteMain: initializing 0 fork delegates
+[2339:2400:1106/042913.797527:VERBOSE1:dbus/bus.cc:916] Method call: message_type: MESSAGE_METHOD_CALL
+interface: org.freedesktop.DBus
+member: GetNameOwner
+signature: s
+
+string "org.freedesktop.login1"
+
+[2339:2400:1106/042913.849234:ERROR:dbus/bus.cc:406] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")
+[2339:2400:1106/042915.972852:VERBOSE1:dbus/bus.cc:916] Method call: message_type: MESSAGE_METHOD_CALL
+interface: org.freedesktop.DBus
+member: GetNameOwner
+signature: s
+
+string "org.chromium.bluetooth.Manager"
+
+[2339:2400:1106/042916.013876:VERBOSE1:dbus/bus.cc:699] Filter function already exists: 1 with associated data: 0x10000c0d00
+[2339:2400:1106/042916.028783:VERBOSE1:dbus/bus.cc:916] Method call: message_type: MESSAGE_METHOD_CALL
+interface: org.freedesktop.DBus
+member: GetNameOwner
+signature: s
+
+string "org.freedesktop.login1"
+
+[2339:2400:1106/042916.038531:ERROR:dbus/bus.cc:406] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")
+[2339:2339:1106/042916.093137:VERBOSE1:chrome/browser/media/webrtc/webrtc_event_log_manager.cc:126] WebRTC remote-bound event logging enabled.
+[2339:2400:1106/042916.134612:ERROR:dbus/bus.cc:406] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")
+[2339:2339:1106/042916.219956:VERBOSE1:components/proxy_config/pref_proxy_config_tracker_impl.cc:510] 0x140225d680: set chrome proxy config service to 0x14023a3a20
+[2339:2339:1106/042916.337220:VERBOSE1:components/device_event_log/device_event_log_impl.cc:214] [04:29:16.333] Display: EVENT: x11_display_manager.cc:110 Displays updated, count: 1
+[2339:2339:1106/042916.344483:VERBOSE1:components/device_event_log/device_event_log_impl.cc:214] [04:29:16.344] Display: EVENT: x11_display_manager.cc:112 Display[0] bounds=[0,0 1920x1080], workarea=[0,0 1920x1080], scale=1, rotation=0, panel_rotation=0 external detected
+[2339:2339:1106/042916.379650:VERBOSE1:chrome/common/media/cdm_registration.cc:214] Registering bundled Widevine 4.10.3112.0
+[2339:2539:1106/042916.458058:ERROR:dbus/bus.cc:406] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")
+[2339:2539:1106/042916.460929:WARNING:dbus/object_proxy.cc:439] Failed to connect to NameOwnerChanged signal for object: /org/freedesktop/portal/desktop
+[2339:2539:1106/042916.479616:ERROR:dbus/bus.cc:406] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")
+[2339:2539:1106/042916.482484:ERROR:dbus/bus.cc:406] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")
+[2339:2396:1106/042916.652699:VERBOSE1:base/files/file_util_posix.cc:560] Cannot stat "/tmp/c/component_crx_cache/metadata.json": No such file or directory (2)
+[2339:2400:1106/042917.283903:ERROR:dbus/bus.cc:406] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")
+[2558:2558:1106/042917.300169:VERBOSE1:base/allocator/scheduler_loop_quarantine_config.cc:199] No entry found for gpu-process/global.
+[2558:2558:1106/042917.318446:VERBOSE1:base/allocator/scheduler_loop_quarantine_config.cc:199] No entry found for gpu-process/*.
+[2558:2558:1106/042917.342988:VERBOSE1:base/allocator/scheduler_loop_quarantine_config.cc:199] No entry found for gpu-process/main.

@@ -1,0 +1,143 @@
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -3345,10 +3345,13 @@
+ {
+ 	struct mm_struct *parent = context->fork_parent;
+ 	struct vm_area_struct *vma;
++	/* Per-VMA uniform sampling: at most 128 quartets of every writable anon
++	 * VMA (stride = quartets/128) and 8192 page probes overall, so a large
++	 * heap and the stack are both represented. Counts are weighted by the
++	 * stride into estimates (est_*); raw counts are the sampled ones. */
+ 	unsigned int probes = 0, present = 0, equal = 0, differ = 0, absent = 0;
+-	unsigned int differ_quartets = 0, quartets = 0;
+-	unsigned int last_quartet_differs = 0;
+-	unsigned long last_quartet = ULONG_MAX;
++	unsigned int sampled = 0, sampled_differ = 0;
++	unsigned long est_quartets = 0, est_differ = 0;
+ 	VMA_ITERATOR(vmi, child, 0);
+ 
+ 	if (!parent || !mmget_not_zero(parent))
+@@ -3358,68 +3361,81 @@
+ 	if (!mmap_read_trylock(parent))
+ 		goto out_child;
+ 	for_each_vma(vmi, vma) {
+-		unsigned long addr;
++		unsigned long start, quartets, stride, q;
+ 
+ 		if (!(vma->vm_flags & VM_WRITE) || (vma->vm_flags & VM_SHARED) ||
+ 		    !vma->anon_vma)
+ 			continue;
+-		for (addr = vma->vm_start; addr < vma->vm_end &&
+-		     probes < 2048; addr += PAGE_SIZE) {
++		start = ALIGN(vma->vm_start, LKL_EXT_USER_LAYOUT_GRANULE);
++		if (start >= vma->vm_end)
++			continue;
++		quartets = (vma->vm_end - start) / LKL_EXT_USER_LAYOUT_GRANULE;
++		stride = max(1UL, DIV_ROUND_UP(quartets, 128UL));
++		for (q = 0; q < quartets && probes < 8192; q += stride) {
++			unsigned long base = start + q * LKL_EXT_USER_LAYOUT_GRANULE;
+ 			struct vm_area_struct *pvma;
+-			struct page *cp, *pp;
+-			unsigned long quartet = addr >> (PAGE_SHIFT + 2);
++			bool any = false, quartet_differs = false;
++			unsigned int slot;
+ 
+-			probes++;
+-			cp = lkl_ext_user_diag_get_page(vma, addr);
+-			if (!cp)
+-				continue;
+-			present++;
+-			if (quartet != last_quartet) {
+-				if (last_quartet != ULONG_MAX && last_quartet_differs)
+-					differ_quartets++;
+-				last_quartet = quartet;
+-				last_quartet_differs = 0;
+-				quartets++;
+-			}
+-			pvma = vma_lookup(parent, addr);
+-			pp = pvma && pvma->anon_vma ?
+-				lkl_ext_user_diag_get_page(pvma, addr) : NULL;
+-			if (!pp) {
+-				absent++;
+-				last_quartet_differs = 1;
++			for (slot = 0; slot < LKL_EXT_USER_ANON_QUARTET_PAGES;
++			     slot++) {
++				unsigned long addr = base + slot * PAGE_SIZE;
++				struct page *cp, *pp;
++
++				probes++;
++				cp = lkl_ext_user_diag_get_page(vma, addr);
++				if (!cp)
++					continue;
++				any = true;
++				present++;
++				pvma = vma_lookup(parent, addr);
++				pp = pvma && pvma->anon_vma ?
++					lkl_ext_user_diag_get_page(pvma, addr) :
++					NULL;
++				if (!pp) {
++					absent++;
++					quartet_differs = true;
++					put_page(cp);
++					continue;
++				}
++				{
++					void *a = kmap_local_page(cp);
++					void *b = kmap_local_page(pp);
++
++					if (memcmp(a, b, PAGE_SIZE)) {
++						differ++;
++						quartet_differs = true;
++					} else {
++						equal++;
++					}
++					kunmap_local(b);
++					kunmap_local(a);
++				}
++				put_page(pp);
+ 				put_page(cp);
+-				continue;
+ 			}
+-			{
+-				void *a = kmap_local_page(cp);
+-				void *b = kmap_local_page(pp);
+-
+-				if (memcmp(a, b, PAGE_SIZE)) {
+-					differ++;
+-					last_quartet_differs = 1;
+-				} else {
+-					equal++;
++			if (any) {
++				sampled++;
++				est_quartets += stride;
++				if (quartet_differs) {
++					sampled_differ++;
++					est_differ += stride;
+ 				}
+-				kunmap_local(b);
+-				kunmap_local(a);
+ 			}
+-			put_page(pp);
+-			put_page(cp);
+ 		}
+-		if (probes >= 2048)
++		if (probes >= 8192)
+ 			break;
+ 	}
+-	if (last_quartet != ULONG_MAX && last_quartet_differs)
+-		differ_quartets++;
+ 	mmap_read_unlock(parent);
+-	pr_info("ext_user_fork_diff child_mm=%llu parent_mm=%llu parent_threads=%u age_ms=%llu present=%u equal=%u differ=%u parent_absent=%u quartets=%u differ_quartets=%u probes=%u\n",
++	pr_info("ext_user_fork_diff child_mm=%llu parent_mm=%llu parent_threads=%u age_ms=%llu present=%u equal=%u differ=%u parent_absent=%u sampled_quartets=%u sampled_differ=%u est_quartets=%lu est_differ_quartets=%lu probes=%u\n",
+ 		(unsigned long long)context->id,
+ 		parent->context.ext_user ?
+ 			(unsigned long long)parent->context.ext_user->id : 0ULL,
+ 		context->fork_threads,
+ 		(unsigned long long)((ktime_get_ns() - context->fork_ns) /
+ 			NSEC_PER_MSEC),
+-		present, equal, differ, absent, quartets, differ_quartets, probes);
++		present, equal, differ, absent, sampled, sampled_differ,
++		est_quartets, est_differ, probes);
+ out_child:
+ 	mmap_read_unlock(child);
+ out_parent:

@@ -1,0 +1,228 @@
+## uptime 471.04 40.74 loadavg 9.15 4.23 1.95 2/120 1186 nproc 1
+## host1 pid=33
+    PID    PPID STAT PSR %CPU NLWP COMMAND
+     33       1 R      0 66.3    1 host1
+
+## top -b -H -n 3 -d 1 (first 22 lines of each iteration)
+top - 16:52:02 up 7 min,  2 users,  load average: 9.15, 4.23, 1.95
+Threads: 122 total,   2 running, 120 sleeping,   0 stopped,   0 zombie
+%Cpu(s):  0.0 us, 95.8 sy,  0.0 ni,  4.2 id,  0.0 wa,  0.0 hi,  0.0 si,  0.0 st 
+MiB Mem :   2013.0 total,    815.1 free,    665.8 used,    636.3 buff/cache     
+MiB Swap:      0.0 total,      0.0 free,      0.0 used.   1347.2 avail Mem 
+
+    PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+     33 root      20   0       0      0      0 R  80.0   0.0   5:13.65 host1
+   1192 root      20   0  603300   8176   5652 R   5.0   0.4   0:00.06 top
+      1 root      20   0  666516  15668   9360 S   0.0   0.8   0:05.00 systemd
+      2 root      20   0       0      0      0 S   0.0   0.0   0:00.00 kthreadd
+      3 root      20   0       0      0      0 S   0.0   0.0   0:00.00 pool_wo+
+      4 root       0 -20       0      0      0 I   0.0   0.0   0:00.00 kworker+
+      5 root       0 -20       0      0      0 I   0.0   0.0   0:00.00 kworker+
+      8 root      20   0       0      0      0 I   0.0   0.0   0:00.04 kworker+
+      9 root       0 -20       0      0      0 I   0.0   0.0   0:00.00 kworker+
+     10 root      20   0       0      0      0 S   0.0   0.0   0:00.90 ksoftir+
+     11 root      20   0       0      0      0 S   0.0   0.0   0:00.00 kdevtmp+
+     12 root       0 -20       0      0      0 I   0.0   0.0   0:00.00 kworker+
+     13 root      20   0       0      0      0 S   0.0   0.0   0:00.00 kauditd
+     14 root      20   0       0      0      0 S   0.0   0.0   0:00.00 oom_rea+
+     15 root      20   0       0      0      0 I   0.0   0.0   0:10.33 kworker+
+     16 root       0 -20       0      0      0 I   0.0   0.0   0:00.00 kworker+
+     17 root      20   0       0      0      0 S   0.0   0.0   0:00.00 kcompac+
+     18 root       0 -20       0      0      0 I   0.0   0.0   0:00.00 kworker+
+     19 root       0 -20       0      0      0 I   0.0   0.0   0:00.00 kworker+
+     21 root      20   0       0      0      0 S   0.0   0.0   0:00.00 kswapd0
+     22 root      20   0       0      0      0 I   0.0   0.0   0:00.19 kworker+
+     23 root       0 -20       0      0      0 I   0.0   0.0   0:00.00 kworker+
+     24 root       0 -20       0      0      0 I   0.0   0.0   0:00.00 kworker+
+     25 root       0 -20       0      0      0 I   0.0   0.0   0:00.00 kworker+
+     26 root       0 -20       0      0      0 I   0.0   0.0   0:00.00 kworker+
+     27 root     -51   0       0      0      0 S   0.0   0.0   0:00.00 card0-c+
+     28 root       0 -20       0      0      0 I   0.0   0.0   0:00.00 kworker+
+     29 root       0 -20       0      0      0 I   0.0   0.0   0:00.00 kworker+
+     30 root       0 -20       0      0      0 I   0.0   0.0   0:00.00 kworker+
+     31 root       0 -20       0      0      0 I   0.0   0.0   0:00.00 kworker+
+     32 root       0 -20       0      0      0 I   0.0   0.0   0:00.00 kworker+
+     34 root       0 -20       0      0      0 I   0.0   0.0   0:00.03 kworker+
+     35 root       0 -20       0      0      0 I   0.0   0.0   0:00.02 kworker+
+     36 root      20   0       0      0      0 S   0.0   0.0   0:00.03 jbd2/vd+
+     37 root       0 -20       0      0      0 I   0.0   0.0   0:00.00 kworker+
+     39 root       0 -20       0      0      0 I   0.0   0.0   0:00.00 kworker+
+     40 root       0 -20       0      0      0 I   0.0   0.0   0:00.00 kworker+
+    140 root      20   0       0      0      0 I   0.0   0.0   0:00.01 kworker+
+    153 root      20   0  623628  10104   8048 S   0.0   0.5   0:00.72 systemd+
+    171 root      -2   0       0      0      0 S   0.0   0.0   0:00.00 psimon
+    174 systemd+  20   0  699384  13756  12448 S   0.0   0.7   0:00.27 systemd+
+    179 systemd+  20   0  699384  13756  12448 S   0.0   0.7   0:00.06 sd-reso+
+    215 root      20   0       0      0      0 I   0.0   0.0   0:00.12 kworker+
+    246 root      20   0       0      0      0 I   0.0   0.0   0:00.06 kworker+
+    249 systemd+  20   0  639024  17592  15160 S   0.0   0.9   0:00.42 systemd+
+    264 systemd+  20   0  635404  14928  13492 S   0.0   0.7   0:00.15 systemd+
+    278 root      20   0  598136   3524   3104 S   0.0   0.2   0:00.08 cron
+    279 message+  20   0  626300   8488   7396 S   0.0   0.4   0:00.43 dbus-da+
+    282 polkitd   20   0  916568  11740  10308 S   0.0   0.6   0:00.39 polkitd
+    326 polkitd   20   0  916568  11740  10308 S   0.0   0.6   0:00.03 gmain
+    327 polkitd   20   0  916568  11740  10308 S   0.0   0.6   0:00.00 pool-sp+
+    331 polkitd   20   0  916568  11740  10308 S   0.0   0.6   0:00.07 gdbus
+    287 root      20   0  626532  14280  12928 S   0.0   0.7   0:00.83 systemd+
+    289 root      20   0 1119244  19816  16916 S   0.0   1.0   0:00.50 udisksd
+    303 root      20   0 1119244  19816  16916 S   0.0   1.0   0:00.01 gmain
+    304 root      20   0 1119244  19816  16916 S   0.0   1.0   0:00.00 pool-sp+
+    308 root      20   0 1119244  19816  16916 S   0.0   1.0   0:00.02 gdbus
+    345 root      20   0 1119244  19816  16916 S   0.0   1.0   0:00.00 probing+
+    379 root      20   0 1119244  19816  16916 S   0.0   1.0   0:00.00 cleanup
+    295 syslog    20   0  839060   8428   6896 S   0.0   0.4   0:00.19 rsyslogd
+    321 syslog    20   0  839060   8428   6896 S   0.0   0.4   0:00.05 in:imux+
+    322 syslog    20   0  839060   8428   6896 S   0.0   0.4   0:00.05 in:imkl+
+    323 syslog    20   0  839060   8428   6896 S   0.0   0.4   0:00.13 rs:main+
+
+## /proc/33/status
+Name:	host1
+Umask:	0022
+State:	R (running)
+Tgid:	33
+Ngid:	0
+Pid:	33
+PPid:	1
+TracerPid:	0
+Uid:	0	0	0	0
+Gid:	0	0	0	0
+FDSize:	64
+Groups:	 
+NStgid:	33
+NSpid:	33
+NSpgid:	0
+NSsid:	0
+Kthread:	1
+Threads:	1
+SigQ:	1/32207
+SigPnd:	0000000000000000
+ShdPnd:	0000000000000000
+SigBlk:	0000000000000000
+SigIgn:	0000000000000000
+SigCgt:	0000000000000000
+CapInh:	0000000000000000
+CapPrm:	000001ffffffffff
+CapEff:	000001ffffffffff
+CapBnd:	000001ffffffffff
+CapAmb:	0000000000000000
+NoNewPrivs:	0
+Seccomp:	0
+Seccomp_filters:	0
+Speculation_Store_Bypass:	unknown
+SpeculationIndirectBranch:	unsupported
+Cpus_allowed:	1
+Cpus_allowed_list:	0
+voluntary_ctxt_switches:	32341
+nonvoluntary_ctxt_switches:	1459374
+
+## /proc/33/stat
+33 (host1) R 1 0 0 0 -1 2097216 0 0 0 0 0 31571 0 0 20 0 1 0 9 0 0 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+
+## /proc/33/wchan
+0
+
+## /proc/33/stack
+
+## /proc/33/sched
+cat: /proc/33/sched: No such file or directory
+
+## /proc/33/schedstat
+316095430009 99918123649 1494681
+
+## 50 samples at 100 ms: state(3) utime(14) stime(15) cpu(39) wchan voluntary involuntary
+1 st=R ut=0 st=31630 cpu=0 wchan=0 ctxt=32385 1464076 
+2 st=R ut=0 st=31688 cpu=0 wchan=0 ctxt=32405 1466372 
+3 st=R ut=0 st=31746 cpu=0 wchan=0 ctxt=32418 1468683 
+4 st=R ut=0 st=31804 cpu=0 wchan=0 ctxt=32447 1471834 
+5 st=R ut=0 st=31867 cpu=0 wchan=0 ctxt=32462 1474088 
+6 st=R ut=0 st=31925 cpu=0 wchan=0 ctxt=32476 1476342 
+7 st=R ut=0 st=31982 cpu=0 wchan=0 ctxt=32510 1478836 
+8 st=R ut=0 st=32037 cpu=0 wchan=0 ctxt=32535 1481953 
+9 st=R ut=0 st=32096 cpu=0 wchan=0 ctxt=32557 1484267 
+10 st=R ut=0 st=32153 cpu=0 wchan=0 ctxt=32577 1486577 
+11 st=R ut=0 st=32212 cpu=0 wchan=0 ctxt=32592 1488820 
+12 st=R ut=0 st=32270 cpu=0 wchan=0 ctxt=32611 1491708 
+13 st=R ut=0 st=32327 cpu=0 wchan=0 ctxt=32623 1493929 
+14 st=R ut=0 st=32391 cpu=0 wchan=0 ctxt=32644 1496446 
+15 st=R ut=0 st=32449 cpu=0 wchan=0 ctxt=32663 1498687 
+16 st=R ut=0 st=32503 cpu=0 wchan=0 ctxt=32676 1500941 
+17 st=R ut=0 st=32560 cpu=0 wchan=0 ctxt=32691 1503764 
+18 st=R ut=0 st=32618 cpu=0 wchan=0 ctxt=32709 1506020 
+19 st=R ut=0 st=32681 cpu=0 wchan=0 ctxt=32723 1508260 
+20 st=R ut=0 st=32740 cpu=0 wchan=0 ctxt=32736 1510528 
+21 st=R ut=0 st=32791 cpu=0 wchan=0 ctxt=32754 1513393 
+22 st=R ut=0 st=32839 cpu=0 wchan=0 ctxt=32766 1515651 
+23 st=R ut=0 st=32893 cpu=0 wchan=0 ctxt=32779 1517885 
+24 st=R ut=0 st=32951 cpu=0 wchan=0 ctxt=32793 1520184 
+25 st=R ut=0 st=33010 cpu=0 wchan=0 ctxt=32816 1523183 
+26 st=R ut=0 st=33067 cpu=0 wchan=0 ctxt=32843 1525644 
+27 st=R ut=0 st=33124 cpu=0 wchan=0 ctxt=32877 1528091 
+28 st=R ut=0 st=33181 cpu=0 wchan=0 ctxt=32897 1530455 
+29 st=R ut=0 st=33240 cpu=0 wchan=0 ctxt=32926 1533477 
+30 st=R ut=0 st=33293 cpu=0 wchan=0 ctxt=33022 1536296 
+31 st=R ut=0 st=33353 cpu=0 wchan=0 ctxt=33051 1538780 
+32 st=R ut=0 st=33415 cpu=0 wchan=0 ctxt=33091 1541425 
+33 st=R ut=0 st=33470 cpu=0 wchan=0 ctxt=33121 1544006 
+34 st=R ut=0 st=33527 cpu=0 wchan=0 ctxt=33147 1546911 
+35 st=R ut=0 st=33581 cpu=0 wchan=0 ctxt=33165 1549212 
+36 st=R ut=0 st=33636 cpu=0 wchan=0 ctxt=33194 1551481 
+37 st=R ut=0 st=33694 cpu=0 wchan=0 ctxt=33208 1553735 
+38 st=R ut=0 st=33745 cpu=0 wchan=0 ctxt=33228 1556642 
+39 st=R ut=0 st=33803 cpu=0 wchan=0 ctxt=33245 1558891 
+40 st=R ut=0 st=33860 cpu=0 wchan=0 ctxt=33254 1561116 
+41 st=R ut=0 st=33917 cpu=0 wchan=0 ctxt=33265 1563382 
+42 st=R ut=0 st=33970 cpu=0 wchan=0 ctxt=33283 1566268 
+43 st=R ut=0 st=34030 cpu=0 wchan=0 ctxt=33296 1568500 
+44 st=R ut=0 st=34088 cpu=0 wchan=0 ctxt=33308 1570733 
+45 st=R ut=0 st=34139 cpu=0 wchan=0 ctxt=33324 1572983 
+46 st=R ut=0 st=34200 cpu=0 wchan=0 ctxt=33342 1575838 
+47 st=R ut=0 st=34256 cpu=0 wchan=0 ctxt=33362 1578098 
+48 st=R ut=0 st=34315 cpu=0 wchan=0 ctxt=33374 1580358 
+49 st=R ut=0 st=34373 cpu=0 wchan=0 ctxt=33383 1582588 
+50 st=R ut=0 st=34422 cpu=0 wchan=0 ctxt=33399 1584836 
+
+## per-thread utime/stime deltas over 5 s (all tasks of 33)
+tid=33 comm=host1 dutime=0 dstime=236 state=R
+
+## /proc/stat cpu delta over 5 s (user nice system idle iowait irq softirq steal)
+0 0 -44582 40623 4487 66 0 0 
+
+## /proc/interrupts diff
+
+## /proc/softirqs diff
+3c3
+<        TIMER:       7226
+---
+>        TIMER:       7288
+11c11
+<          RCU:     100347
+---
+>          RCU:     100992
+
+## sched diff
+diff: /tmp/sched0.1184: No such file or directory
+diff: /proc/33/sched: No such file or directory
+
+## perf-like tools: /usr/bin/strace 
+## /proc/schedstat head
+head: cannot open '/proc/schedstat' for reading: No such file or directory
+## /proc/sys/kernel/sched_* ,
+sched_cfs_bandwidth_slice_us
+sched_deadline_period_max_us
+sched_deadline_period_min_us
+sched_rr_timeslice_ms
+sched_rt_period_us
+sched_rt_runtime_us
+## timers (kernel threads busiest by cumulative utime+stime)
+    PID COMMAND             TIME %CPU PSR
+     33 host1           00:05:48 67.1   0
+     15 kworker/u4:1-ev 00:00:10  1.9   0
+      1 systemd         00:00:05  0.9   0
+   1024 chrome          00:00:03  3.3   0
+    341 ModemManager    00:00:02  0.4   0
+   1184 bash            00:00:01  2.7   0
+   1064 chrome          00:00:01  1.4   0
+   1068 chrome          00:00:01  1.4   0
+    766 xeyes           00:00:01  0.4   0
+    650 top             00:00:01  0.3   0
+     10 ksoftirqd/0     00:00:01  0.2   0

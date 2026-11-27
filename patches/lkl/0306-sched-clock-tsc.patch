@@ -1,0 +1,192 @@
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index a11b1fe..0417e0b 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -62,7 +62,7 @@ LKL_ENTRY_POINTS := lkl_start_kernel lkl_sys_halt lkl_syscall lkl_trigger_irq \
+ 	lkl_cpu_lease_profile_snapshot \
+ 	lkl_ext_user_cpu_acct_snapshot lkl_external_task_acct_stamps \
+ 	lkl_cpu_acct_ext_other_sites lkl_cpu_acct_syscall_steps \
+-	lkl_cpu_acct_switch_steps \
++	lkl_cpu_acct_switch_steps lkl_cpu_acct_clock_snapshot \
+ 	lkl_external_task_claim_init \
+ 	lkl_external_task_bind lkl_external_task_bind_diagnostic \
+ 	lkl_external_task_try_bind lkl_external_task_unbind \
+diff --git a/arch/lkl/include/asm/cpu_acct.h b/arch/lkl/include/asm/cpu_acct.h
+index c23d188..67ae4f9 100644
+--- a/arch/lkl/include/asm/cpu_acct.h
++++ b/arch/lkl/include/asm/cpu_acct.h
+@@ -153,4 +153,13 @@ struct lkl_cpu_acct_switch {
+ };
+ int lkl_cpu_acct_switch_steps(struct lkl_cpu_acct_switch *out);
+ 
++/* Time-source call counts, see time.c. */
++struct lkl_cpu_acct_clock {
++	u64 version;
++	u64 sched_clock_calls;	/* sched_clock() calls (scheduler clock) */
++	u64 clock_read_calls;	/* clocksource reads (ktime_get and friends) */
++	u64 tsc_mode;		/* 1 once sched_clock runs syscall-free on TSC */
++};
++int lkl_cpu_acct_clock_snapshot(struct lkl_cpu_acct_clock *out);
++
+ #endif /* _ASM_LKL_CPU_ACCT_H */
+diff --git a/arch/lkl/include/asm/vdso.h b/arch/lkl/include/asm/vdso.h
+index db28c83..dec2d97 100644
+--- a/arch/lkl/include/asm/vdso.h
++++ b/arch/lkl/include/asm/vdso.h
+@@ -36,6 +36,15 @@ extern const struct vdso_image vdso_image_64;
+ int __init init_vdso_image(const struct vdso_image *image);
+ int arch_setup_additional_pages(struct linux_binprm *bprm, int uses_interp);
+ int __init lkl_vdso_time_init(void);
++/* Host monotonic ns from the calibrated TSC; false before calibration. */
++#ifdef CONFIG_LKL_EXT_USER
++bool lkl_tsc_time_ns(u64 *ns);
++#else
++static inline bool lkl_tsc_time_ns(u64 *ns)
++{
++	return false;
++}
++#endif
+ struct vdso_data *arch_get_vdso_data(void *vvar_page);
+ #endif
+ 
+diff --git a/arch/lkl/kernel/ext_user/vdso.c b/arch/lkl/kernel/ext_user/vdso.c
+index d7e8582..ef67841 100644
+--- a/arch/lkl/kernel/ext_user/vdso.c
++++ b/arch/lkl/kernel/ext_user/vdso.c
+@@ -30,6 +30,14 @@ static void *lkl_vdso_text_data;
+ static const struct vdso_image *lkl_vdso_image;
+ static struct arch_vdso_data lkl_tsc_data;
+ static bool lkl_tsc_ready;
++/*
++ * Immutable copy of the calibration line for in-kernel time: lkl_tsc_data is
++ * rebased on every timekeeping update (for the vDSO), this one never moves, so
++ * it needs no seqcount and is safe from any context.
++ */
++static u64 lkl_fast_tsc_base, lkl_fast_ns_base;
++static u32 lkl_fast_mult;
++static bool lkl_fast_ready;
+ static unsigned int __read_mostly vdso_enabled = 1;
+ 
+ static int __init vdso_setup(char *value)
+@@ -127,6 +135,27 @@ static bool lkl_tsc_calibrate(void)
+ 	lkl_tsc_data.tsc_base = before + (after - before) / 2;
+ 	lkl_tsc_data.tsc_mult = mult;
+ 	lkl_tsc_data.tsc_shift = LKL_TSC_SHIFT;
++	lkl_fast_tsc_base = lkl_tsc_data.tsc_base;
++	lkl_fast_ns_base = lkl_tsc_data.ns_base;
++	lkl_fast_mult = mult;
++	smp_wmb();
++	WRITE_ONCE(lkl_fast_ready, true);
++	return true;
++}
++
++/*
++ * Host monotonic nanoseconds from the calibrated TSC line, with no system
++ * call (lkl_ops->time() is clock_gettime(): a real syscall on the PS5).
++ * False until calibration succeeded; the caller then asks the host.
++ */
++bool lkl_tsc_time_ns(u64 *ns)
++{
++	if (!READ_ONCE(lkl_fast_ready))
++		return false;
++	smp_rmb();
++	*ns = lkl_fast_ns_base + mul_u64_u32_shr(
++		lkl_rdtsc_ordered() - lkl_fast_tsc_base, lkl_fast_mult,
++		LKL_TSC_SHIFT);
+ 	return true;
+ }
+ 
+diff --git a/arch/lkl/kernel/time.c b/arch/lkl/kernel/time.c
+index 1951a9e..04e2f8e 100644
+--- a/arch/lkl/kernel/time.c
++++ b/arch/lkl/kernel/time.c
+@@ -9,6 +9,7 @@
+ #include <linux/delay.h>
+ #include <asm/host_ops.h>
+ #include <asm/vdso.h>
++#include <asm/cpu_acct.h>
+ 
+ 
+ static unsigned long long boot_time;
+@@ -44,16 +45,56 @@ void read_persistent_clock64(struct timespec64 *ts)
+  * Scheduler clock - returns current time in nanosec units.
+  *
+  */
++/*
++ * Call counts of the two time sources that cost a host clock_gettime() when
++ * TSC time is unavailable, see lkl_cpu_acct_clock_snapshot().  Racy plain
++ * adds: approximate.
++ */
++static struct lkl_cpu_acct_clock acct_clock = { .version = 1 };
++
++/*
++ * The scheduler reads the clock several times per ttwu/schedule(); on the
++ * PS5 lkl_ops->time() is a real system call, so use the calibrated TSC line
++ * whenever the vDSO calibration succeeded.
++ */
++static u64 lkl_fast_time(void)
++{
++	u64 ns;
++
++	if (likely(lkl_tsc_time_ns(&ns))) {
++		if (!acct_clock.tsc_mode)
++			acct_clock.tsc_mode = 1;
++		return ns;
++	}
++	return lkl_ops->time();
++}
++
+ unsigned long long sched_clock(void)
+ {
++	acct_clock.sched_clock_calls++;
+ 	if (!boot_time)
+ 		return 0;
+ 
+-	return lkl_ops->time() - boot_time;
++	return lkl_fast_time() - boot_time;
++}
++
++int lkl_cpu_acct_clock_snapshot(struct lkl_cpu_acct_clock *out)
++{
++	const u64 *src = (const u64 *)&acct_clock;
++	u64 *dst = (u64 *)out;
++	size_t i;
++
++	BUILD_BUG_ON(sizeof(*out) != 4 * sizeof(u64));
++	if (!out)
++		return -EINVAL;
++	for (i = 0; i < sizeof(*out) / sizeof(u64); i++)
++		dst[i] = READ_ONCE(src[i]);
++	return 0;
+ }
+ 
+ static u64 clock_read(struct clocksource *cs)
+ {
++	acct_clock.clock_read_calls++;
+ 	return lkl_ops->time();
+ }
+ 
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index 6e9f610..a6174a4 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -330,6 +330,19 @@ struct lkl_cpu_acct_switch {
+ };
+ int lkl_cpu_acct_switch_steps(struct lkl_cpu_acct_switch *out);
+ 
++/*
++ * Time-source call counts since boot (approximate, racy plain adds):
++ * sched_clock() calls (scheduler clock) and clocksource reads (ktime_get
++ * and friends).  tsc_mode is 1 once sched_clock() runs on the calibrated
++ * TSC, i.e. without a host clock_gettime() system call.  Returns 0.
++ */
++#define LKL_CPU_ACCT_CLOCK_DECLARED_BY_KERNEL 1
++struct lkl_cpu_acct_clock {
++	uint64_t version;	/* 1 */
++	uint64_t sched_clock_calls, clock_read_calls, tsc_mode;
++};
++int lkl_cpu_acct_clock_snapshot(struct lkl_cpu_acct_clock *out);
++
+ #ifdef __cplusplus
+ }
+ #endif

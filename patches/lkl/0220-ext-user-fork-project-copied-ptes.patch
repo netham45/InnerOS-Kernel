@@ -1,0 +1,255 @@
+diff --git a/arch/lkl/include/asm/ext_user_mm.h b/arch/lkl/include/asm/ext_user_mm.h
+--- a/arch/lkl/include/asm/ext_user_mm.h
++++ b/arch/lkl/include/asm/ext_user_mm.h
+@@ -28,10 +28,11 @@
+ int lkl_ext_user_lock_current_mm(void);
+ int lkl_ext_user_flush_mm(struct mm_struct *mm);
+ struct lkl_ext_user_block *lkl_ext_user_block_prepare(struct mm_struct *mm,
+-		unsigned long address, struct page **page);
++		unsigned long address, struct page **page, bool fresh);
+ int lkl_ext_user_block_commit(struct lkl_ext_user_block *block);
+ struct lkl_ext_user_block *lkl_ext_user_block_find(struct mm_struct *mm,
+ 						   unsigned long address);
++void lkl_ext_user_block_retire(struct lkl_ext_user_block *block);
+ bool lkl_ext_user_block_exists(struct mm_struct *mm, unsigned long address);
+ int lkl_ext_user_pin_shared_file_block(struct mm_struct *mm,
+ 		unsigned long address, struct vm_area_struct *vma,
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -75,11 +75,13 @@
+ 	bool releasing_translation;
+ 	struct work_struct release_work;
+ 	struct mm_struct *pinned_mm;
++	bool fork_child;
+ 	bool async_last_user;
+ };
+ 
+ struct lkl_ext_user_block {
+ 	struct lkl_ext_mm *owner;
++	struct lkl_ext_user_block *previous;
+ 	struct page *pages[LKL_EXT_USER_ANON_QUARTET_PAGES];
+ 	unsigned long address;
+ 	spinlock_t state_lock;
+@@ -438,6 +440,7 @@
+ 		context->stack_original_start = READ_ONCE(parent->stack_original_start);
+ 		context->stack_end = READ_ONCE(parent->stack_end);
+ 		context->populated_floor = READ_ONCE(parent->populated_floor);
++		context->fork_child = true;
+ 	}
+ 	mm->context.ext_user = context;
+ 	/* Internal policy, not the guest's mlockall state. Ordinary mmap and
+@@ -750,7 +753,7 @@
+  * Caller holds mmap_lock and gets blocks_mutex until unlock or abort.
+  */
+ struct lkl_ext_user_block *lkl_ext_user_block_prepare(struct mm_struct *mm,
+-	unsigned long address, struct page **page)
++	unsigned long address, struct page **page, bool fresh)
+ {
+ 	struct lkl_ext_mm *context = mm->context.ext_user;
+ 	unsigned long base = ALIGN_DOWN(address, LKL_EXT_USER_LAYOUT_GRANULE);
+@@ -764,7 +767,9 @@
+ 		mutex_unlock(&context->blocks_mutex);
+ 		return ERR_PTR(-EINVAL);
+ 	}
+-	if (!block) {
++	if (!block || fresh) {
++		struct lkl_ext_user_block *previous = block;
++
+ 		block = kzalloc(sizeof(*block), GFP_KERNEL);
+ 		if (!block)
+ 			goto nomem;
+@@ -781,6 +786,7 @@
+ 		block->owner = context;
+ 		block->address = base;
+ 		spin_lock_init(&block->state_lock);
++		block->previous = previous;
+ 	}
+ 	*page = block->pages[(address - base) >> PAGE_SHIFT];
+ 	return block;
+@@ -799,14 +805,35 @@
+ 
+ 	if (block->published)
+ 		return 0;
+-	error = xa_insert(&block->owner->blocks,
+-			  lkl_ext_user_block_key(block->address),
+-			  block, GFP_ATOMIC);
++	if (block->previous) {
++		void *old = xa_cmpxchg(&block->owner->blocks,
++			lkl_ext_user_block_key(block->address),
++			block->previous, block, GFP_ATOMIC);
++
++		if (xa_is_err(old))
++			return xa_err(old);
++		if (old != block->previous)
++			return -EAGAIN;
++		error = 0;
++	} else {
++		error = xa_insert(&block->owner->blocks,
++				 lkl_ext_user_block_key(block->address),
++				 block, GFP_ATOMIC);
++	}
+ 	if (!error) {
+ 		block->published = true;
+ 		block->transient = true;
+ 	}
+ 	return error;
++}
++
++/* The notifier revoked the old native mapping before its owner is freed. */
++void lkl_ext_user_block_retire(struct lkl_ext_user_block *block)
++{
++	if (block->previous) {
++		lkl_ext_user_block_free(block->previous);
++		block->previous = NULL;
++	}
+ }
+ 
+ void lkl_ext_user_block_installed(struct lkl_ext_user_block *block,
+@@ -854,9 +881,15 @@
+ 		(block->transient && !READ_ONCE(block->mapped));
+ 
+ 	if (discard) {
+-		if (block->published)
+-			xa_erase(&context->blocks,
+-				 lkl_ext_user_block_key(block->address));
++		if (block->published) {
++			if (block->previous)
++				xa_store(&context->blocks,
++					 lkl_ext_user_block_key(block->address),
++					 block->previous, GFP_ATOMIC);
++			else
++				xa_erase(&context->blocks,
++					 lkl_ext_user_block_key(block->address));
++		}
+ 		lkl_ext_user_block_free(block);
+ 	}
+ 	mutex_unlock(&context->blocks_mutex);
+@@ -1769,6 +1802,35 @@
+ 	return lkl_ext_user_flush_mm(mm);
+ }
+ 
++/* dup_mmap has already copied every present PTE, including file text.
++ * Project those PTEs without faulting or rehoming the fork child.
++ */
++static int lkl_ext_user_project_fork_mm(struct mm_struct *mm)
++{
++	VMA_ITERATOR(vmi, mm, 0);
++	struct lkl_ext_mm *context = mm->context.ext_user;
++	struct vm_area_struct *vma;
++	int error = 0;
++
++	mmap_read_lock(mm);
++	for_each_vma(vmi, vma) {
++		unsigned long start = vma->vm_start;
++
++		if (!vma_is_accessible(vma) ||
++		    (vma->vm_flags & (VM_IO | VM_PFNMAP)))
++			continue;
++		if ((vma->vm_flags & VM_GROWSDOWN) &&
++		    vma->vm_end == context->stack_end &&
++		    start <= mm->start_stack && mm->start_stack < vma->vm_end)
++			start = max(start, context->populated_floor);
++		error = lkl_ext_user_project_mm_range(mm, start, vma->vm_end);
++		if (error)
++			break;
++	}
++	mmap_read_unlock(mm);
++	return error;
++}
++
+ int lkl_ext_user_attach_vmspace(struct lkl_external_task *handle, void *opaque)
+ {
+ 	struct mmu_notifier *notifier;
+@@ -1835,9 +1897,13 @@
+ 			goto out;
+ 		}
+ 		context->vmspace = opaque;
+-		error = lkl_ext_user_populate_initial_stack(current->mm);
+-		if (!error)
+-			error = lkl_ext_user_populate_managed_mm(current->mm);
++		if (context->fork_child)
++			error = lkl_ext_user_project_fork_mm(current->mm);
++		else {
++			error = lkl_ext_user_populate_initial_stack(current->mm);
++			if (!error)
++				error = lkl_ext_user_populate_managed_mm(current->mm);
++		}
+ 		if (error) {
+ 			lkl_ext_user_fail_mm(current->mm, error);
+ 			goto out;
+diff --git a/mm/memory.c b/mm/memory.c
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -1131,6 +1131,7 @@
+ 	struct folio *quartet[4] = {NULL};
+ 	unsigned long quartet_base = ULONG_MAX;
+ 	bool early_copy = lkl_ext_user_mm_managed(src_mm) &&
++		(src_vma->vm_flags & VM_WRITE) &&
+ 		is_cow_mapping(src_vma->vm_flags);
+ 	int nr;
+ 
+@@ -1411,6 +1412,11 @@
+ 		return true;
+ 
+ 	if (src_vma->vm_flags & (VM_PFNMAP | VM_MIXEDMAP))
++		return true;
++	/* An attached managed child cannot fault missing file-backed PTEs:
++	 * copy the parent's resident mappings, including read-only text.
++	 */
++	if (lkl_ext_user_mm_managed(src_vma->vm_mm))
+ 		return true;
+ 
+ 	if (src_vma->anon_vma)
+@@ -5445,7 +5451,7 @@
+ 	unsigned int mapped = 0;
+ 	struct vm_area_struct *shared = NULL;
+ 	bool aligned = false, need_commit = false, file_write = false;
+-	bool same_slots = true, shared_cow = false;
++	bool same_slots = true, shared_cow = false, fresh;
+ 	int error = 0;
+ 
+ 	if (!lkl_ext_user_anon_quartets(mm))
+@@ -5529,11 +5535,12 @@
+ 			   (VM_SHARED | VM_WRITE))
+ 			return -EINVAL;
+ 	}
++	fresh = shared_cow && block;
+ 
+ 	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, mm, base,
+ 				base + LKL_EXT_USER_LAYOUT_GRANULE);
+ 	mmu_notifier_invalidate_range_start(&range);
+-	block = lkl_ext_user_block_prepare(mm, base, &fault_page);
++	block = lkl_ext_user_block_prepare(mm, base, &fault_page, fresh);
+ 	if (IS_ERR(block)) {
+ 		error = PTR_ERR(block);
+ 		goto invalidate_end;
+@@ -5703,8 +5710,8 @@
+ 		    !(vma->vm_flags & VM_SHARED) && (vma->vm_flags & VM_WRITE))
+ 			entry = pte_mkdirty(entry);
+ 		if (pte_write(slots[i].old) ||
+-		    (old && !PageAnon(old) && vma->vm_file &&
+-		     !(vma->vm_flags & VM_SHARED) && (vma->vm_flags & VM_WRITE)))
++		    (old && !(vma->vm_flags & VM_SHARED) &&
++		     (vma->vm_flags & VM_WRITE)))
+ 			entry = maybe_mkwrite(entry, vma);
+ 		if (pte_soft_dirty(slots[i].old))
+ 			entry = pte_mksoft_dirty(entry);
+@@ -5737,6 +5744,8 @@
+ 		lkl_ext_user_block_unlock(block);
+ invalidate_end:
+ 	mmu_notifier_invalidate_range_end(&range);
++	if (!error && fresh)
++		lkl_ext_user_block_retire(block);
+ 	if (error) {
+ 		int restore = lkl_ext_user_project_mm_range(mm, base,
+ 				base + LKL_EXT_USER_LAYOUT_GRANULE);
+@@ -5794,7 +5803,7 @@
+ 	if (pte_alloc(mm, vmf->pmd))
+ 		return VM_FAULT_OOM;
+ 
+-	block = lkl_ext_user_block_prepare(mm, addr, &page);
++	block = lkl_ext_user_block_prepare(mm, addr, &page, false);
+ 	if (IS_ERR(block))
+ 		return PTR_ERR(block) == -ENOMEM ? VM_FAULT_OOM : VM_FAULT_SIGBUS;
+ 	folio = page_folio(page);

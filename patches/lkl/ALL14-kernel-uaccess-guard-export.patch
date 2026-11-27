@@ -1,0 +1,12 @@
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -139,7 +139,8 @@
+ 	lkl_ext_user_fetch_instruction \
+ 	lkl_ext_user_copy_from_task lkl_ext_user_page_backing \
+ 	lkl_ext_user_uaccess_profile_snapshot \
++	lkl_ext_user_uaccess_guard_rejections \
+ 	lkl_ext_user_fault_profile_snapshot \
+ 	lkl_ext_user_native_ready_snapshot \
+ 	lkl_ext_user_page_state lkl_ext_user_vma_snapshot \
+ 	lkl_ext_user_stack_window \

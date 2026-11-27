@@ -1,0 +1,62 @@
+--- a/arch/lkl/include/asm/cpu_acct.h
++++ b/arch/lkl/include/asm/cpu_acct.h
+@@ -644,6 +644,7 @@
+ 	lkl_cpu_hostop_end(); \
+ 	_hr; })
+ bool lkl_cpu_try_get_nowait(void);
++void lkl_cpu_fiber_waiter_yield(void);
+ bool lkl_cpu_kthread_courtesy_due(void);
+ void lkl_cpu_kthread_courtesy_sleep(void);
+ void lkl_cpu_kthread_courtesy_done(u64 slept_tsc, unsigned int waiters);
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -1841,6 +1841,34 @@
+ 	run_irqs();
+ }
+ 
++/* A fiber can pass the lease through arbitrarily many fiber-to-fiber task
++ * switches without returning to the host carrier's outermost put. After the
++ * scheduler has released its runqueue lock, return that runnable fiber to
++ * its carrier when a host thread has waited beyond this switch/time budget.
++ * The carrier's existing put then reserves and posts one CPU semaphore
++ * sleeper. The runqueue lock has been released before the host handoff. */
++#define LKL_CPU_FIBER_FAIR_SWITCHES 8U
++#define LKL_CPU_FIBER_FAIR_TSC 2000000ULL
++
++void lkl_cpu_fiber_waiter_yield(void)
++{
++	struct thread_info *ti = current_thread_info();
++
++	if (!ti->fiber || !READ_ONCE(cpu.sleepers) ||
++	    READ_ONCE(cpu.count) != 1 ||
++	    !lkl_ops->thread_equal(READ_ONCE(cpu.owner), lkl_ops->thread_self()))
++		return;
++	if (READ_ONCE(cpu_acct_hold_switches) < LKL_CPU_FIBER_FAIR_SWITCHES &&
++	    lkl_cpu_acct_tsc() - READ_ONCE(cpu.acct_start) <
++	    LKL_CPU_FIBER_FAIR_TSC)
++		return;
++
++	/* finish_task_switch has completed, including its rq unlock; the
++	 * resumed fiber remains current and runnable on the next lease holder. */
++	lkl_cpu_assert_fiber_switch();
++	lkl_fiber_suspend(LKL_FIBER_IDLE_PARK);
++}
++
+ /*
+  * Kernel-thread courtesy (patch 0322).  The CPU lease is work-conserving: while
+  * any Linux task is runnable the lease is never released, so a guest syscall
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -5241,6 +5241,12 @@
+ 		put_task_struct_rcu_user(prev);
+ 	}
+ 
++#ifdef CONFIG_LKL
++	/* The rq lock is released; a fiber may now return to its carrier so
++	 * its outermost CPU put can wake a registered host lease sleeper. */
++	lkl_cpu_fiber_waiter_yield();
++#endif
++
+ 	return rq;
+ }
+ 

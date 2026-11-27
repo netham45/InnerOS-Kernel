@@ -1,0 +1,88 @@
+diff -r a/loader_reinit1060.inc b/loader_reinit1060.inc
+--- a/loader_reinit1060.inc
++++ b/loader_reinit1060.inc
+@@ -54,17 +54,74 @@
+   (void)p3phase(((reinit_prod_t *)c)->client, name, a, b);
+ }
+ 
++#ifdef PHASE3_TEMP_TRACE
++/*
++ * Temporary-route trace (PHASE3_TEMP_TRACE, default off; needs ACK_CHANNEL + REINIT): ack markers only, no change of any kernel-executed byte.  `loader-clock` (a = CLOCK_MONOTONIC ns =
++ * the console's uptime clock, b = this process's re-arm ordinal, i.e. per boot with one resident loader) at the start of every re-arm; `temp-syscall-begin` (a = handler size, b = ns) right
++ * before and `temp-syscall-return` (a = carry << 32 | low 32 bits of the result, b = ns) right after the temporary syscall of every handler the re-init runs (leaf table write / all-core
++ * sync); the last marker of a lost console then tells whether it died before entering the syscall or inside the handler.  PHASE3_TEMP_HEARTBEAT (needs TEMP_TRACE) additionally runs a
++ * second thread that sends `temp-hb` (a = count, b = ns) every ~1 ms while the syscall is outstanding (bounded 4000): how long the machine stayed alive inside the handler.  It adds
++ * a running thread during the window, so it is a separate, off-by-default knob.
++ */
++static unsigned g_temp_trace_ordinal;
++static uint64_t temp_trace_ns(void)
++{
++  struct timespec t;
++  if (clock_gettime(CLOCK_MONOTONIC, &t))
++    return 0;
++  return (uint64_t)t.tv_sec * 1000000000ULL + (uint64_t)t.tv_nsec;
++}
++#ifdef PHASE3_TEMP_HEARTBEAT
++#include <pthread.h>
++typedef struct {
++  int client;
++  int stop;
++} temp_hb_t;
++static void *temp_hb_main(void *arg)
++{
++  temp_hb_t *hb = arg;
++  struct timespec delay = {.tv_sec = 0, .tv_nsec = 1000000L};
++  for (unsigned n = 0; n < 4000 && !__atomic_load_n(&hb->stop, __ATOMIC_ACQUIRE); ++n) {
++    if (p3phase(hb->client, "temp-hb", n, temp_trace_ns()))
++      break;
++    (void)nanosleep(&delay, NULL);          /* a bounded sleep, never a spin */
++  }
++  return NULL;
++}
++#endif
++#endif
++
+ /* One temporary-route kernel call of an already built handler (leaf table write, or the all-core sync). */
+ static int rp_run_handler(reinit_prod_t *rp, const uint8_t *handler, size_t size)
+ {
+   temporary_route_t route = {.client = rp->client, .cave = rp->cave};
+   unsigned char carry = 0;
+   uint64_t result;
++#if defined(PHASE3_TEMP_TRACE) && defined(PHASE3_TEMP_HEARTBEAT)
++  temp_hb_t hb = {.client = rp->client, .stop = 0};
++  pthread_t hb_thread;
++  int hb_started = 0;
++#endif
+   if (temporary_route_open(&route, rp->page, handler, size)) {
+     (void)temporary_route_close(&route);
+     return -1;
+   }
++#ifdef PHASE3_TEMP_TRACE
++  (void)p3phase(rp->client, "temp-syscall-begin", size, temp_trace_ns());
++#ifdef PHASE3_TEMP_HEARTBEAT
++  hb_started = pthread_create(&hb_thread, NULL, temp_hb_main, &hb) == 0;
++#endif
++#endif
+   result = raw_syscall(TEMP_SYSCALL, 0, &carry);
++#ifdef PHASE3_TEMP_TRACE
++#ifdef PHASE3_TEMP_HEARTBEAT
++  if (hb_started) {
++    __atomic_store_n(&hb.stop, 1, __ATOMIC_RELEASE);
++    (void)pthread_join(hb_thread, NULL);    /* the thread ends within one marker round trip: the channel is ours again */
++  }
++#endif
++  (void)p3phase(rp->client, "temp-syscall-return", ((uint64_t)carry << 32) | (result & 0xffffffffULL), temp_trace_ns());
++#endif
+   if (temporary_route_close(&route))
+     return -1;
+   return carry || result ? -1 : 0;
+@@ -339,6 +396,9 @@
+   if (kernel_copyout(rp.ma, &m, sizeof(m)))
+     return (void)p3phase(client, "reinit-refused", 7, 0), REINIT_REFUSED;
+   (void)p3phase(client, "reinit-begin", m.state, g.state);
++#ifdef PHASE3_TEMP_TRACE
++  (void)p3phase(client, "loader-clock", temp_trace_ns(), ++g_temp_trace_ordinal);
++#endif
+ #ifdef PHASE3_SESSION_LOOP
+   if (g_keep_boot_valid) {
+     boot = g_keep_boot;     /* NO second bootstrap: no PTE writes, no all-core sync, same scratch page */

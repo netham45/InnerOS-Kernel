@@ -1,0 +1,138 @@
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -4362,5 +4362,6 @@ long lkl_ext_user_fault_batch(struct lkl_external_task *task,
+-long lkl_ext_user_page_fault(struct lkl_external_task *task, u64 address,
+-	u32 error_code, struct lkl_ext_user_regs *regs)
++static long lkl_ext_user_page_fault_common(struct lkl_external_task *task,
++	u64 address, u32 error_code, struct lkl_ext_user_regs *regs,
++	bool native_retry)
+ {
+ 	unsigned int fault_flags = FAULT_FLAG_DEFAULT | FAULT_FLAG_USER;
+ 	struct task_struct *linux_task;
+@@ -4397,7 +4398,8 @@ long lkl_ext_user_page_fault(struct lkl_external_task *task, u64 address,
+ 		goto out_cpu;
+ 	}
+ 	if (error_code & LKL_EXT_USER_PF_RESERVED) {
+-		result = lkl_ext_user_fault_signal(task, SIGSEGV, SEGV_ACCERR,
+-			address, error_code);
++		result = native_retry ? -EFAULT :
++			lkl_ext_user_fault_signal(task, SIGSEGV, SEGV_ACCERR,
++				address, error_code);
+ 		goto out_cpu;
+ 	}
+@@ -4435,5 +4437,5 @@ retry:
+ 	if (fault & VM_FAULT_RETRY) {
+ 		if (fatal_signal_pending(current)) {
+-			result = LKL_EXT_USER_RESUME;
++			result = native_retry ? -EFAULT : LKL_EXT_USER_RESUME;
+ 			goto out_cpu;
+ 		}
+@@ -4444,16 +4446,18 @@ retry:
+ 	if (fault & VM_FAULT_ERROR) {
+ 		mmap_read_unlock(mm);
+ 		if (fault & VM_FAULT_OOM) {
+ 			pagefault_out_of_memory();
+-			result = LKL_EXT_USER_RESUME;
++			result = native_retry ? -EFAULT : LKL_EXT_USER_RESUME;
+ 			goto out_cpu;
+ 		}
+ 		if (fault & (VM_FAULT_SIGBUS | VM_FAULT_HWPOISON |
+ 		    VM_FAULT_HWPOISON_LARGE))
+-			result = lkl_ext_user_fault_signal(task, SIGBUS, BUS_ADRERR,
+-				address, signal_error_code);
++			result = native_retry ? -EFAULT :
++				lkl_ext_user_fault_signal(task, SIGBUS, BUS_ADRERR,
++					address, signal_error_code);
+ 		else
+-			result = lkl_ext_user_fault_signal(task, SIGSEGV, signal_code,
+-				address, signal_error_code);
++			result = native_retry ? -EFAULT :
++				lkl_ext_user_fault_signal(task, SIGSEGV, signal_code,
++					address, signal_error_code);
+ 		goto out_cpu;
+ 	}
+@@ -4462,20 +4466,42 @@ project:
+ 	error = lkl_ext_user_project_fault_page(mm, address);
+ 	if ((error == LKL_EXT_USER_PFN_OUTSIDE_RAM ||
+ 	     error == -EOPNOTSUPP) &&
+ 	    !mm->context.ext_user->failed)
+-		result = lkl_ext_user_fault_signal(task, SIGBUS, BUS_ADRERR,
+-			address, signal_error_code);
++		result = native_retry ? -EOPNOTSUPP :
++			lkl_ext_user_fault_signal(task, SIGBUS, BUS_ADRERR,
++				address, signal_error_code);
++	else if (error == -EFAULT && !mm->context.ext_user->failed)
++		result = native_retry ? -EFAULT :
++			lkl_ext_user_fault_signal(task, SIGSEGV, signal_code,
++				address, signal_error_code);
+ 	else
+ 		result = error ? error : LKL_EXT_USER_RESUME;
+ 	goto out_cpu;
+ bad_area:
+ 	mmap_read_unlock(mm);
+ bad_area_unlocked:
+-	result = lkl_ext_user_fault_signal(task, SIGSEGV, signal_code, address,
+-		signal_error_code);
++	result = native_retry ? -EFAULT :
++		lkl_ext_user_fault_signal(task, SIGSEGV, signal_code, address,
++			signal_error_code);
+ out_cpu:
+ 	lkl_ext_user_end(task);
+-	if (result == LKL_EXT_USER_RESUME)
++	if (result == LKL_EXT_USER_RESUME && !native_retry)
+ 		return lkl_ext_user_resume(task, regs);
+ 	return result;
+ }
++
++long lkl_ext_user_page_fault(struct lkl_external_task *task, u64 address,
++	u32 error_code, struct lkl_ext_user_regs *regs)
++{
++	return lkl_ext_user_page_fault_common(task, address, error_code, regs,
++		false);
++}
++
++/* The tracer retries the native instruction only if its registers remain
++ * unchanged. Let the CPU-fault rendezvous deliver guest signals on failures. */
++long lkl_ext_user_page_fault_retry(struct lkl_external_task *task, u64 address,
++	u32 error_code, struct lkl_ext_user_regs *regs)
++{
++	return lkl_ext_user_page_fault_common(task, address, error_code, regs,
++		true);
++}
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -199,6 +199,8 @@ int lkl_ext_user_release_native(struct lkl_external_task *, uint64_t,
+ int lkl_ext_user_project_page(struct lkl_external_task *, uint64_t);
+ long lkl_ext_user_page_fault(struct lkl_external_task *, uint64_t, uint32_t,
+ 			     struct lkl_ext_user_regs *);
++long lkl_ext_user_page_fault_retry(struct lkl_external_task *, uint64_t,
++				   uint32_t, struct lkl_ext_user_regs *);
+ long lkl_ext_user_fault_batch(struct lkl_external_task *, const uint64_t *,
+ 			      uint32_t, const uint32_t *,
+ 			      struct lkl_ext_user_regs *);
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -113,6 +113,7 @@ LKL_ENTRY_POINTS += \
+ 	lkl_ext_user_set_foreign_arena_layout \
+ 	lkl_ext_user_project_page \
+-	lkl_ext_user_page_fault lkl_ext_user_fault_batch \
++	lkl_ext_user_page_fault lkl_ext_user_page_fault_retry \
++	lkl_ext_user_fault_batch \
+ 	lkl_ext_user_fetch_instruction \
+ 	lkl_ext_user_copy_from_task lkl_ext_user_page_backing \
+ 	lkl_ext_user_page_state lkl_ext_user_vma_snapshot \
+diff --git a/arch/lkl/include/asm/ext_user.h b/arch/lkl/include/asm/ext_user.h
+--- a/arch/lkl/include/asm/ext_user.h
++++ b/arch/lkl/include/asm/ext_user.h
+@@ -268,6 +268,8 @@ int lkl_ext_user_release_native(struct lkl_external_task *task,
+ int lkl_ext_user_project_page(struct lkl_external_task *task, u64 address);
+ long lkl_ext_user_page_fault(struct lkl_external_task *task, u64 address,
+ 			     u32 error_code, struct lkl_ext_user_regs *regs);
++long lkl_ext_user_page_fault_retry(struct lkl_external_task *task, u64 address,
++				   u32 error_code, struct lkl_ext_user_regs *regs);
+ long lkl_ext_user_fault_batch(struct lkl_external_task *task,
+ 			      const u64 *addresses, u32 count,
+ 			      const u32 *error_codes,

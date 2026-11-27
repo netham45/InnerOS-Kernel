@@ -1,0 +1,1475 @@
+{
+  "family": "loader_surface",
+  "firmware": "10.60",
+  "cases": [
+    {
+      "id": "loader.CTLFLAG_MPSAFE",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.CTLFLAG_MPSAFE",
+        "value": 262144
+      },
+      "invariant": "No independent target runtime fixture for CTLFLAG_MPSAFE is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_CTLFLAG_MPSAFE",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.CTLFLAG_RD",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.CTLFLAG_RD",
+        "value": 2147483648
+      },
+      "invariant": "No independent target runtime fixture for CTLFLAG_RD is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_CTLFLAG_RD",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.EALREADY",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.EALREADY",
+        "value": 37
+      },
+      "invariant": "No independent target runtime fixture for EALREADY is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_EALREADY",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.EBUSY",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.EBUSY",
+        "value": 16
+      },
+      "invariant": "No independent target runtime fixture for EBUSY is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_EBUSY",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.EINTR",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.EINTR",
+        "value": 4
+      },
+      "invariant": "No independent target runtime fixture for EINTR is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_EINTR",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.EINVAL",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.EINVAL",
+        "value": 22
+      },
+      "invariant": "No independent target runtime fixture for EINVAL is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_EINVAL",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.ENOMEM",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.ENOMEM",
+        "value": 12
+      },
+      "invariant": "No independent target runtime fixture for ENOMEM is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_ENOMEM",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.ENXIO",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.ENXIO",
+        "value": 6
+      },
+      "invariant": "No independent target runtime fixture for ENXIO is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_ENXIO",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.EOPNOTSUPP",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.EOPNOTSUPP",
+        "value": 45
+      },
+      "invariant": "No independent target runtime fixture for EOPNOTSUPP is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_EOPNOTSUPP",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.EPERM",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.EPERM",
+        "value": 1
+      },
+      "invariant": "No independent target runtime fixture for EPERM is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_EPERM",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.FOLLOW",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.FOLLOW",
+        "value": 64,
+        "value_semantics": "target-evidenced integer or null-pointer operand"
+      },
+      "invariant": "No independent target runtime fixture for FOLLOW is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_FOLLOW",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.FOREACH_PROC_IN_SYSTEM",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.FOREACH_PROC_IN_SYSTEM",
+        "address": "0x3425d70",
+        "address_space": "data",
+        "offset": 0,
+        "value_semantics": "allproc head pointer and proc next-link byte offset"
+      },
+      "invariant": "Observe actual kernel GS current thread or locked allproc first/next reciprocal links and user PID; no synthetic list.",
+      "setup": "Use real caller thread and nonblocking shared allproc lock when reading live list pointers.",
+      "cleanup": "Release allproc read lock before returning; other observations read-only.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_LOADER_FOREACH_PROC_IN_SYSTEM",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.allproc_try_slock",
+        "helpers.sx_sunlock",
+        "inline.struct.proc.p_list",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.vm_page.phys_addr",
+        "loader.vm_page_wired",
+        "symbol.allproc",
+        "symbol.allproc_lock"
+      ]
+    },
+    {
+      "id": "loader.FREAD",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.FREAD",
+        "value": 1
+      },
+      "invariant": "No independent target runtime fixture for FREAD is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_FREAD",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.IO_NODELOCKED",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.IO_NODELOCKED",
+        "value": 8,
+        "value_semantics": "target-evidenced integer or null-pointer operand"
+      },
+      "invariant": "No independent target runtime fixture for IO_NODELOCKED is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_IO_NODELOCKED",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.KERN_FAILURE",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.KERN_FAILURE",
+        "value": 5
+      },
+      "invariant": "No independent target runtime fixture for KERN_FAILURE is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_KERN_FAILURE",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.LIST_EMPTY",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.LIST_EMPTY",
+        "offset": 0,
+        "value_semantics": "head first-pointer byte offset; test loaded pointer for NULL"
+      },
+      "invariant": "Observe actual kernel GS current thread or locked allproc first/next reciprocal links and user PID; no synthetic list.",
+      "setup": "Use real caller thread and nonblocking shared allproc lock when reading live list pointers.",
+      "cleanup": "Release allproc read lock before returning; other observations read-only.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_LOADER_LIST_EMPTY",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.allproc_try_slock",
+        "helpers.sx_sunlock",
+        "inline.struct.proc.p_list",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.vm_page.phys_addr",
+        "loader.vm_page_wired",
+        "symbol.allproc",
+        "symbol.allproc_lock"
+      ]
+    },
+    {
+      "id": "loader.LIST_FIRST",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.LIST_FIRST",
+        "offset": 0,
+        "value_semantics": "head first-pointer byte offset; load pointer"
+      },
+      "invariant": "Observe actual kernel GS current thread or locked allproc first/next reciprocal links and user PID; no synthetic list.",
+      "setup": "Use real caller thread and nonblocking shared allproc lock when reading live list pointers.",
+      "cleanup": "Release allproc read lock before returning; other observations read-only.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_LOADER_LIST_FIRST",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.allproc_try_slock",
+        "helpers.sx_sunlock",
+        "inline.struct.proc.p_list",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.vm_page.phys_addr",
+        "loader.vm_page_wired",
+        "symbol.allproc",
+        "symbol.allproc_lock"
+      ]
+    },
+    {
+      "id": "loader.LIST_NEXT",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.LIST_NEXT",
+        "offset": 0,
+        "value_semantics": "proc p_list next-pointer byte offset; load pointer"
+      },
+      "invariant": "Observe actual kernel GS current thread or locked allproc first/next reciprocal links and user PID; no synthetic list.",
+      "setup": "Use real caller thread and nonblocking shared allproc lock when reading live list pointers.",
+      "cleanup": "Release allproc read lock before returning; other observations read-only.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_LOADER_LIST_NEXT",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.allproc_try_slock",
+        "helpers.sx_sunlock",
+        "inline.struct.proc.p_list",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.vm_page.phys_addr",
+        "loader.vm_page_wired",
+        "symbol.allproc",
+        "symbol.allproc_lock"
+      ]
+    },
+    {
+      "id": "loader.LOOKUP",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.LOOKUP",
+        "value": 0,
+        "value_semantics": "target-evidenced integer or null-pointer operand"
+      },
+      "invariant": "No independent target runtime fixture for LOOKUP is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_LOOKUP",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.MOD_LOAD",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.MOD_LOAD",
+        "value": 0,
+        "value_semantics": "target-evidenced integer or null-pointer operand"
+      },
+      "invariant": "No independent target runtime fixture for MOD_LOAD is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_MOD_LOAD",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.MOD_UNLOAD",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.MOD_UNLOAD",
+        "value": 1,
+        "value_semantics": "target-evidenced integer or null-pointer operand"
+      },
+      "invariant": "No independent target runtime fixture for MOD_UNLOAD is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_MOD_UNLOAD",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.M_WAITOK",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.M_WAITOK",
+        "value": 2
+      },
+      "invariant": "No independent target runtime fixture for M_WAITOK is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_M_WAITOK",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.M_ZERO",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.M_ZERO",
+        "value": 256
+      },
+      "invariant": "No independent target runtime fixture for M_ZERO is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_M_ZERO",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.NDF_ONLY_PNBUF",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.NDF_ONLY_PNBUF",
+        "value": 4294967263,
+        "value_semantics": "target-evidenced integer or null-pointer operand"
+      },
+      "invariant": "No independent target runtime fixture for NDF_ONLY_PNBUF is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_NDF_ONLY_PNBUF",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.NOCRED",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.NOCRED",
+        "value": 0,
+        "value_semantics": "target-evidenced integer or null-pointer operand"
+      },
+      "invariant": "No independent target runtime fixture for NOCRED is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_NOCRED",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.NULL",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.NULL",
+        "value": 0
+      },
+      "invariant": "No independent target runtime fixture for NULL is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_NULL",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.OID_AUTO",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.OID_AUTO",
+        "value": -1,
+        "value_semantics": "target-evidenced integer or null-pointer operand"
+      },
+      "invariant": "No independent target runtime fixture for OID_AUTO is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_OID_AUTO",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.PAGE_SIZE",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.PAGE_SIZE",
+        "value": 16384
+      },
+      "invariant": "Independent target allocator gate rejects wrong typed page-size, zero-bit or WIRED/ZERO operands before allocation; the real objectless page then exposes mapped four-quarter bytes, allocator-written PG_ZERO and balanced wire 1->0 before freeing.",
+      "setup": "Allocate one nonwaiting wired ZERO 16-KiB page from native allocator with all four typed operands, and map owned KVA.",
+      "cleanup": "Clear canonical native zero flag under page stripe lock; unmap PTEs, release KVA, unwire and free owned descriptor.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_LOADER_PAGE_SIZE",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.PTE_FOR_VA",
+        "helpers.allproc_try_slock",
+        "helpers.kernel_pmap",
+        "helpers.pmap_kextract",
+        "helpers.ptslot",
+        "helpers.sx_sunlock",
+        "helpers.vm_page_allocator_zero_flags_field",
+        "helpers.vm_page_lock_stripes",
+        "inline.struct.proc.p_list",
+        "inline.struct.vm_page.flags",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.vm_page.phys_addr",
+        "kimports.PHYS_TO_VM_PAGE",
+        "kimports.kva_alloc",
+        "kimports.kva_free",
+        "kimports.pmap_enter",
+        "kimports.pmap_protect",
+        "kimports.pmap_qenter",
+        "kimports.pmap_qremove",
+        "kimports.pmap_remove",
+        "loader.pmap_zero_page",
+        "loader.vm_page_alloc_contig",
+        "loader.vm_page_free",
+        "loader.vm_page_lock",
+        "loader.vm_page_unlock",
+        "loader.vm_page_unwire",
+        "loader.vm_page_wired",
+        "symbol.allproc",
+        "symbol.allproc_lock"
+      ]
+    },
+    {
+      "id": "loader.PG_ZERO",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.PG_ZERO",
+        "value": 8
+      },
+      "invariant": "Independent target allocator gate rejects wrong typed page-size, zero-bit or WIRED/ZERO operands before allocation; the real objectless page then exposes mapped four-quarter bytes, allocator-written PG_ZERO and balanced wire 1->0 before freeing.",
+      "setup": "Allocate one nonwaiting wired ZERO 16-KiB page from native allocator with all four typed operands, and map owned KVA.",
+      "cleanup": "Clear canonical native zero flag under page stripe lock; unmap PTEs, release KVA, unwire and free owned descriptor.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_LOADER_PG_ZERO",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.PTE_FOR_VA",
+        "helpers.allproc_try_slock",
+        "helpers.kernel_pmap",
+        "helpers.pmap_kextract",
+        "helpers.ptslot",
+        "helpers.sx_sunlock",
+        "helpers.vm_page_allocator_zero_flags_field",
+        "helpers.vm_page_lock_stripes",
+        "inline.struct.proc.p_list",
+        "inline.struct.vm_page.flags",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.vm_page.phys_addr",
+        "kimports.PHYS_TO_VM_PAGE",
+        "kimports.kva_alloc",
+        "kimports.kva_free",
+        "kimports.pmap_enter",
+        "kimports.pmap_protect",
+        "kimports.pmap_qenter",
+        "kimports.pmap_qremove",
+        "kimports.pmap_remove",
+        "loader.pmap_zero_page",
+        "loader.vm_page_alloc_contig",
+        "loader.vm_page_free",
+        "loader.vm_page_lock",
+        "loader.vm_page_unlock",
+        "loader.vm_page_unwire",
+        "loader.vm_page_wired",
+        "symbol.allproc",
+        "symbol.allproc_lock"
+      ]
+    },
+    {
+      "id": "loader.PQ_NONE",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.PQ_NONE",
+        "value": 255
+      },
+      "invariant": "Native page fixture requires a test-owned real kernel page, independent physical mapping and balanced allocation/free; no page lifecycle adapter is implemented here.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_PQ_NONE",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.PRIV_DRIVER",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.PRIV_DRIVER",
+        "value": 14,
+        "value_semantics": "target-evidenced integer or null-pointer operand"
+      },
+      "invariant": "No independent target runtime fixture for PRIV_DRIVER is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_PRIV_DRIVER",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.SI_ORDER_ANY",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.SI_ORDER_ANY",
+        "value": 268435455,
+        "value_semantics": "target-evidenced integer or null-pointer operand"
+      },
+      "invariant": "No independent target runtime fixture for SI_ORDER_ANY is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_SI_ORDER_ANY",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.SI_ORDER_MIDDLE",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.SI_ORDER_MIDDLE",
+        "value": 16777216,
+        "value_semantics": "target-evidenced integer or null-pointer operand"
+      },
+      "invariant": "No independent target runtime fixture for SI_ORDER_MIDDLE is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_SI_ORDER_MIDDLE",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.SI_ORDER_THIRD",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.SI_ORDER_THIRD",
+        "value": 2,
+        "value_semantics": "target-evidenced integer or null-pointer operand"
+      },
+      "invariant": "No independent target runtime fixture for SI_ORDER_THIRD is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_SI_ORDER_THIRD",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.SI_SUB_DRIVERS",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.SI_SUB_DRIVERS",
+        "value": 51380224,
+        "value_semantics": "target-evidenced integer or null-pointer operand"
+      },
+      "invariant": "No independent target runtime fixture for SI_SUB_DRIVERS is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_SI_SUB_DRIVERS",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.SI_SUB_KMEM",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.SI_SUB_KMEM",
+        "value": 25165824,
+        "value_semantics": "target-evidenced integer or null-pointer operand"
+      },
+      "invariant": "No independent target runtime fixture for SI_SUB_KMEM is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_SI_SUB_KMEM",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.SO_RCV",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.SO_RCV",
+        "value": 1
+      },
+      "invariant": "No independent target runtime fixture for SO_RCV is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_SO_RCV",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.TDS_CAN_RUN",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.TDS_CAN_RUN",
+        "value": 2
+      },
+      "invariant": "No independent target runtime fixture for TDS_CAN_RUN is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_TDS_CAN_RUN",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.UIO_READ",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.UIO_READ",
+        "value": 0
+      },
+      "invariant": "No independent target runtime fixture for UIO_READ is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_UIO_READ",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.UIO_SYSSPACE",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.UIO_SYSSPACE",
+        "value": 1
+      },
+      "invariant": "No independent target runtime fixture for UIO_SYSSPACE is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_UIO_SYSSPACE",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.VM_ALLOC_NOBUSY",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.VM_ALLOC_NOBUSY",
+        "value": 512
+      },
+      "invariant": "No independent target runtime fixture for VM_ALLOC_NOBUSY is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_VM_ALLOC_NOBUSY",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.VM_ALLOC_WIRED",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.VM_ALLOC_WIRED",
+        "value": 32
+      },
+      "invariant": "Independent target allocator gate rejects wrong typed page-size, zero-bit or WIRED/ZERO operands before allocation; the real objectless page then exposes mapped four-quarter bytes, allocator-written PG_ZERO and balanced wire 1->0 before freeing.",
+      "setup": "Allocate one nonwaiting wired ZERO 16-KiB page from native allocator with all four typed operands, and map owned KVA.",
+      "cleanup": "Clear canonical native zero flag under page stripe lock; unmap PTEs, release KVA, unwire and free owned descriptor.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_LOADER_VM_ALLOC_WIRED",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.PTE_FOR_VA",
+        "helpers.allproc_try_slock",
+        "helpers.kernel_pmap",
+        "helpers.pmap_kextract",
+        "helpers.ptslot",
+        "helpers.sx_sunlock",
+        "helpers.vm_page_allocator_zero_flags_field",
+        "helpers.vm_page_lock_stripes",
+        "inline.struct.proc.p_list",
+        "inline.struct.vm_page.flags",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.vm_page.phys_addr",
+        "kimports.PHYS_TO_VM_PAGE",
+        "kimports.kva_alloc",
+        "kimports.kva_free",
+        "kimports.pmap_enter",
+        "kimports.pmap_protect",
+        "kimports.pmap_qenter",
+        "kimports.pmap_qremove",
+        "kimports.pmap_remove",
+        "loader.pmap_zero_page",
+        "loader.vm_page_alloc_contig",
+        "loader.vm_page_free",
+        "loader.vm_page_lock",
+        "loader.vm_page_unlock",
+        "loader.vm_page_unwire",
+        "loader.vm_page_wired",
+        "symbol.allproc",
+        "symbol.allproc_lock"
+      ]
+    },
+    {
+      "id": "loader.VM_ALLOC_ZERO",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.VM_ALLOC_ZERO",
+        "value": 64
+      },
+      "invariant": "Independent target allocator gate rejects wrong typed page-size, zero-bit or WIRED/ZERO operands before allocation; the real objectless page then exposes mapped four-quarter bytes, allocator-written PG_ZERO and balanced wire 1->0 before freeing.",
+      "setup": "Allocate one nonwaiting wired ZERO 16-KiB page from native allocator with all four typed operands, and map owned KVA.",
+      "cleanup": "Clear canonical native zero flag under page stripe lock; unmap PTEs, release KVA, unwire and free owned descriptor.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_LOADER_VM_ALLOC_ZERO",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.PTE_FOR_VA",
+        "helpers.allproc_try_slock",
+        "helpers.kernel_pmap",
+        "helpers.pmap_kextract",
+        "helpers.ptslot",
+        "helpers.sx_sunlock",
+        "helpers.vm_page_allocator_zero_flags_field",
+        "helpers.vm_page_lock_stripes",
+        "inline.struct.proc.p_list",
+        "inline.struct.vm_page.flags",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.vm_page.phys_addr",
+        "kimports.PHYS_TO_VM_PAGE",
+        "kimports.kva_alloc",
+        "kimports.kva_free",
+        "kimports.pmap_enter",
+        "kimports.pmap_protect",
+        "kimports.pmap_qenter",
+        "kimports.pmap_qremove",
+        "kimports.pmap_remove",
+        "loader.pmap_zero_page",
+        "loader.vm_page_alloc_contig",
+        "loader.vm_page_free",
+        "loader.vm_page_lock",
+        "loader.vm_page_unlock",
+        "loader.vm_page_unwire",
+        "loader.vm_page_wired",
+        "symbol.allproc",
+        "symbol.allproc_lock"
+      ]
+    },
+    {
+      "id": "loader.VM_MEMATTR_DEFAULT",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.VM_MEMATTR_DEFAULT",
+        "value": 6
+      },
+      "invariant": "No independent target runtime fixture for VM_MEMATTR_DEFAULT is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_VM_MEMATTR_DEFAULT",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.VM_PAGE_TO_PHYS",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.VM_PAGE_TO_PHYS",
+        "offset": 48,
+        "value_semantics": "vm_page physical-base field offset; load uint64_t"
+      },
+      "invariant": "Owned wired page: typed physical field agrees with independently translated page descriptor and live mapped PA; typed wire counter transitions 1 to 0 through balanced native unwire before free.",
+      "setup": "Allocate one objectless wired native 16-KiB page; reserve and map one owned target KVA page; never install module callbacks.",
+      "cleanup": "Remove all four hardware PTEs before releasing KVA; balance page stripe lock, unwind wire count to zero, and free the owned page on every path.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_LOADER_VM_PAGE_TO_PHYS",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "supporting_bindings": [
+        "helpers.PTE_FOR_VA",
+        "helpers.allproc_try_slock",
+        "helpers.kernel_pmap",
+        "helpers.pmap_kextract",
+        "helpers.ptslot",
+        "helpers.sx_sunlock",
+        "helpers.vm_page_lock_stripes",
+        "inline.struct.proc.p_list",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.vm_page.phys_addr",
+        "kimports.PHYS_TO_VM_PAGE",
+        "kimports.kva_alloc",
+        "kimports.kva_free",
+        "kimports.pmap_enter",
+        "kimports.pmap_protect",
+        "kimports.pmap_qenter",
+        "kimports.pmap_qremove",
+        "kimports.pmap_remove",
+        "loader.pmap_zero_page",
+        "loader.vm_page_alloc_contig",
+        "loader.vm_page_free",
+        "loader.vm_page_lock",
+        "loader.vm_page_unlock",
+        "loader.vm_page_unwire",
+        "loader.vm_page_wired",
+        "symbol.allproc",
+        "symbol.allproc_lock"
+      ]
+    },
+    {
+      "id": "loader.VREG",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.VREG",
+        "value": 1
+      },
+      "invariant": "No independent target runtime fixture for VREG is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_VREG",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.__FreeBSD_version",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.__FreeBSD_version",
+        "value": 1100122,
+        "value_semantics": "target-evidenced integer or null-pointer operand"
+      },
+      "invariant": "No independent target runtime fixture for __FreeBSD_version is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_FREEBSD_VERSION",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.__curthread",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:inline_curthread / IFACE_SHARED_CURTHREAD",
+      "binding": {
+        "id": "loader.__curthread",
+        "offset": 0,
+        "value_semantics": "kernel GS current-thread slot offset; load pointer"
+      },
+      "invariant": "Observe actual kernel GS current thread or locked allproc first/next reciprocal links and user PID; no synthetic list.",
+      "setup": "Use real caller thread and nonblocking shared allproc lock when reading live list pointers.",
+      "cleanup": "Release allproc read lock before returning; other observations read-only.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_LOADER___CURTHREAD",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.allproc_try_slock",
+        "helpers.sx_sunlock",
+        "inline.struct.proc.p_list",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.vm_page.phys_addr",
+        "loader.vm_page_wired",
+        "symbol.allproc",
+        "symbol.allproc_lock"
+      ]
+    },
+    {
+      "id": "loader.__size_t",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.__size_t",
+        "value": 8,
+        "c_type": "uint64_t",
+        "value_semantics": "target ABI operand extent in bytes; not permission to reuse native struct layouts"
+      },
+      "invariant": "No independent target runtime fixture for __size_t is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_DUNDER_SIZE_T",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.__uintptr_t",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.__uintptr_t",
+        "value": 8,
+        "c_type": "uint64_t",
+        "value_semantics": "target ABI operand extent in bytes; not permission to reuse native struct layouts"
+      },
+      "invariant": "No independent target runtime fixture for __uintptr_t is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_DUNDER_UINTPTR_T",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.cap_rights_t",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.cap_rights_t",
+        "value": 16,
+        "c_type": "struct cap_rights",
+        "value_semantics": "target ABI operand extent in bytes; not permission to reuse native struct layouts"
+      },
+      "invariant": "No independent target runtime fixture for cap_rights_t is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_CAP_RIGHTS_T",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.curthread",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:inline_curthread / IFACE_SHARED_CURTHREAD",
+      "binding": {
+        "id": "loader.curthread",
+        "offset": 0,
+        "value_semantics": "kernel GS current-thread slot offset; load pointer"
+      },
+      "invariant": "Observe actual kernel GS current thread or locked allproc first/next reciprocal links and user PID; no synthetic list.",
+      "setup": "Use real caller thread and nonblocking shared allproc lock when reading live list pointers.",
+      "cleanup": "Release allproc read lock before returning; other observations read-only.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_LOADER_CURTHREAD",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.allproc_try_slock",
+        "helpers.sx_sunlock",
+        "inline.struct.proc.p_list",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.vm_page.phys_addr",
+        "loader.vm_page_wired",
+        "symbol.allproc",
+        "symbol.allproc_lock"
+      ]
+    },
+    {
+      "id": "loader.false",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.false",
+        "value": 0,
+        "value_semantics": "compile-local C boolean false"
+      },
+      "invariant": "Typed-table compile-local C boolean semantics, not PS5 behavior.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "measurement_scope": "compile-local",
+      "macro": "PS5_CASE_DATA_LOADER_FALSE",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.module_t",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.module_t",
+        "value": 8,
+        "c_type": "struct module *",
+        "value_semantics": "target ABI operand extent in bytes; not permission to reuse native struct layouts"
+      },
+      "invariant": "No independent target runtime fixture for module_t is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_MODULE_T",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.moduledata_t",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.moduledata_t",
+        "value": 24,
+        "c_type": "struct moduledata",
+        "value_semantics": "target ABI operand extent in bytes; not permission to reuse native struct layouts"
+      },
+      "invariant": "No independent target runtime fixture for moduledata_t is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_MODULEDATA_T",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.off_t",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.off_t",
+        "value": 8,
+        "c_type": "int64_t",
+        "value_semantics": "target ABI operand extent in bytes; not permission to reuse native struct layouts"
+      },
+      "invariant": "No independent target runtime fixture for off_t is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_OFF_T",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.register_t",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.register_t",
+        "value": 8,
+        "c_type": "int64_t",
+        "value_semantics": "target ABI operand extent in bytes; not permission to reuse native struct layouts"
+      },
+      "invariant": "No independent target runtime fixture for register_t is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_REGISTER_T",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.size_t",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.size_t",
+        "value": 8,
+        "c_type": "uint64_t",
+        "value_semantics": "target ABI operand extent in bytes; not permission to reuse native struct layouts"
+      },
+      "invariant": "No independent target runtime fixture for size_t is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_SIZE_T",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.ssize_t",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.ssize_t",
+        "value": 8,
+        "c_type": "int64_t",
+        "value_semantics": "target ABI operand extent in bytes; not permission to reuse native struct layouts"
+      },
+      "invariant": "No independent target runtime fixture for ssize_t is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_SSIZE_T",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.sysinit_cfunc_t",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.sysinit_cfunc_t",
+        "value": 8,
+        "c_type": "void (*)(const void *)",
+        "value_semantics": "target ABI operand extent in bytes; not permission to reuse native struct layouts"
+      },
+      "invariant": "No independent target runtime fixture for sysinit_cfunc_t is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_SYSINIT_CFUNC_T",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.sysinit_nfunc_t",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.sysinit_nfunc_t",
+        "value": 8,
+        "c_type": "void (*)(void *)",
+        "value_semantics": "target ABI operand extent in bytes; not permission to reuse native struct layouts"
+      },
+      "invariant": "No independent target runtime fixture for sysinit_nfunc_t is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_SYSINIT_NFUNC_T",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.true",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.true",
+        "value": 1,
+        "value_semantics": "compile-local C boolean true"
+      },
+      "invariant": "Typed-table compile-local C boolean semantics, not PS5 behavior.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "measurement_scope": "compile-local",
+      "macro": "PS5_CASE_DATA_LOADER_TRUE",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.u_char",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.u_char",
+        "value": 1,
+        "c_type": "uint8_t",
+        "value_semantics": "target ABI operand extent in bytes; not permission to reuse native struct layouts"
+      },
+      "invariant": "No independent target runtime fixture for u_char is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_U_CHAR",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.u_int",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.u_int",
+        "value": 4,
+        "c_type": "uint32_t",
+        "value_semantics": "target ABI operand extent in bytes; not permission to reuse native struct layouts"
+      },
+      "invariant": "No independent target runtime fixture for u_int is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_U_INT",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.u_long",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.u_long",
+        "value": 8,
+        "c_type": "uint64_t",
+        "value_semantics": "target ABI operand extent in bytes; not permission to reuse native struct layouts"
+      },
+      "invariant": "No independent target runtime fixture for u_long is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_U_LONG",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.uintptr_t",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.uintptr_t",
+        "value": 8,
+        "c_type": "uint64_t",
+        "value_semantics": "target ABI operand extent in bytes; not permission to reuse native struct layouts"
+      },
+      "invariant": "No independent target runtime fixture for uintptr_t is implemented; compile-local operand/typedef checks cannot establish PS5 behavior or live object size.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_UINTPTR_T",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.vm_map_t",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.vm_map_t",
+        "value": 8,
+        "c_type": "struct vm_map *",
+        "value_semantics": "target ABI operand extent in bytes; not permission to reuse native struct layouts"
+      },
+      "invariant": "Native page fixture requires a test-owned real kernel page, independent physical mapping and balanced allocation/free; no page lifecycle adapter is implemented here.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_VM_MAP_T",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.vm_memattr_t",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.vm_memattr_t",
+        "value": 1,
+        "c_type": "int8_t",
+        "value_semantics": "target ABI operand extent in bytes; not permission to reuse native struct layouts"
+      },
+      "invariant": "Native page fixture requires a test-owned real kernel page, independent physical mapping and balanced allocation/free; no page lifecycle adapter is implemented here.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_VM_MEMATTR_T",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.vm_object_t",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.vm_object_t",
+        "value": 8,
+        "c_type": "struct vm_object *",
+        "value_semantics": "target ABI operand extent in bytes; not permission to reuse native struct layouts"
+      },
+      "invariant": "Native page fixture requires a test-owned real kernel page, independent physical mapping and balanced allocation/free; no page lifecycle adapter is implemented here.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_VM_OBJECT_T",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.vm_offset_t",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.vm_offset_t",
+        "value": 8,
+        "c_type": "uint64_t",
+        "value_semantics": "target ABI operand extent in bytes; not permission to reuse native struct layouts"
+      },
+      "invariant": "Native page fixture requires a test-owned real kernel page, independent physical mapping and balanced allocation/free; no page lifecycle adapter is implemented here.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_VM_OFFSET_T",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.vm_ooffset_t",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.vm_ooffset_t",
+        "value": 8,
+        "c_type": "uint64_t",
+        "value_semantics": "target ABI operand extent in bytes; not permission to reuse native struct layouts"
+      },
+      "invariant": "Native page fixture requires a test-owned real kernel page, independent physical mapping and balanced allocation/free; no page lifecycle adapter is implemented here.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_VM_OOFFSET_T",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.vm_paddr_t",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.vm_paddr_t",
+        "value": 8,
+        "c_type": "uint64_t",
+        "value_semantics": "target ABI operand extent in bytes; not permission to reuse native struct layouts"
+      },
+      "invariant": "Native page fixture requires a test-owned real kernel page, independent physical mapping and balanced allocation/free; no page lifecycle adapter is implemented here.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_VM_PADDR_T",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.vm_page_t",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.vm_page_t",
+        "value": 8,
+        "c_type": "struct vm_page *",
+        "value_semantics": "target ABI operand extent in bytes; not permission to reuse native struct layouts"
+      },
+      "invariant": "Native page fixture requires a test-owned real kernel page, independent physical mapping and balanced allocation/free; no page lifecycle adapter is implemented here.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_VM_PAGE_T",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "loader.vm_page_wired",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.vm_page_wired",
+        "offset": 88,
+        "value_semantics": "vm_page wire-count field offset; load uint32_t"
+      },
+      "invariant": "Owned wired page: typed physical field agrees with independently translated page descriptor and live mapped PA; typed wire counter transitions 1 to 0 through balanced native unwire before free.",
+      "setup": "Allocate one objectless wired native 16-KiB page; reserve and map one owned target KVA page; never install module callbacks.",
+      "cleanup": "Remove all four hardware PTEs before releasing KVA; balance page stripe lock, unwind wire count to zero, and free the owned page on every path.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_LOADER_VM_PAGE_WIRED",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "supporting_bindings": [
+        "helpers.PTE_FOR_VA",
+        "helpers.allproc_try_slock",
+        "helpers.kernel_pmap",
+        "helpers.pmap_kextract",
+        "helpers.ptslot",
+        "helpers.sx_sunlock",
+        "helpers.vm_page_lock_stripes",
+        "inline.struct.proc.p_list",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.vm_page.phys_addr",
+        "kimports.PHYS_TO_VM_PAGE",
+        "kimports.kva_alloc",
+        "kimports.kva_free",
+        "kimports.pmap_enter",
+        "kimports.pmap_protect",
+        "kimports.pmap_qenter",
+        "kimports.pmap_qremove",
+        "kimports.pmap_remove",
+        "loader.pmap_zero_page",
+        "loader.vm_page_alloc_contig",
+        "loader.vm_page_free",
+        "loader.vm_page_lock",
+        "loader.vm_page_unlock",
+        "loader.vm_page_unwire",
+        "symbol.allproc",
+        "symbol.allproc_lock"
+      ]
+    },
+    {
+      "id": "loader.vm_prot_t",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.vm_prot_t",
+        "value": 2,
+        "c_type": "uint16_t",
+        "value_semantics": "target ABI operand extent in bytes; not permission to reuse native struct layouts"
+      },
+      "invariant": "Native page fixture requires a test-owned real kernel page, independent physical mapping and balanced allocation/free; no page lifecycle adapter is implemented here.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_LOADER_VM_PROT_T",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    }
+  ],
+  "requires_families": [
+    "data_symbols",
+    "function_vm"
+  ]
+}

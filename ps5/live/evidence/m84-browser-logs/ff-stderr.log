@@ -1,0 +1,7 @@
+=====FILE ff-stderr.log 415 bytes
+[Parent 953, Main Thread] WARNING: Failed to create DBus proxy for org.a11y.Bus: Failed to execute child process “dbus-launch” (No such file or directory)
+: 'glib warning', file checkouts/gecko/toolkit/xre/nsSigHandlers.cpp:237
+
+** (ps5-20261106T1110275:953): WARNING **: 12:04:20.760: Failed to create DBus proxy for org.a11y.Bus: Failed to execute child process “dbus-launch” (No such file or directory)
+
+bash: line 3: /tmp/ff-moz.log: No such file or directory

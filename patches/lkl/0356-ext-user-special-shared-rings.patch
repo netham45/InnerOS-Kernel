@@ -1,0 +1,350 @@
+diff --git a/arch/lkl/include/asm/ext_user_mm.h b/arch/lkl/include/asm/ext_user_mm.h
+index 8de6c6ea..f66fa850 100644
+--- a/arch/lkl/include/asm/ext_user_mm.h
++++ b/arch/lkl/include/asm/ext_user_mm.h
+@@ -75,8 +75,12 @@ bool lkl_ext_user_block_visible(struct mm_struct *mm, unsigned long address);
+ int lkl_ext_user_pin_shared_file_block(struct mm_struct *mm,
+ 		unsigned long address, struct vm_area_struct *vma,
+ 		unsigned int mapped);
++int lkl_ext_user_pin_shared_special_block(struct mm_struct *mm,
++		unsigned long address, struct vm_area_struct *vma);
+ struct folio *lkl_ext_user_filemap_grab_quartet(struct address_space *mapping,
+ 						pgoff_t index);
++struct folio *lkl_ext_user_filemap_grab_pseudo_quartet(
++		struct address_space *mapping, pgoff_t index, gfp_t gfp);
+ bool lkl_ext_user_block_range_owned(struct mm_struct *mm,
+ 				    unsigned long start, unsigned long end);
+ int lkl_ext_user_block_reject_shared_move(struct mm_struct *mm);
+diff --git a/mm/filemap.c b/mm/filemap.c
+index e0ff6043..496e325f 100644
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -1894,7 +1894,8 @@ void *filemap_get_entry(struct address_space *mapping, pgoff_t index)
+  */
+ static struct folio *__lkl_ext_user_filemap_group(struct address_space *mapping,
+ 						  pgoff_t index,
+-						  fgf_t fgp_flags, gfp_t gfp)
++						  fgf_t fgp_flags, gfp_t gfp,
++						  bool pseudo)
+ {
+ 	pgoff_t first = round_down(index,
+ 				  (pgoff_t)LKL_EXT_USER_FILE_PAGES);
+@@ -1905,7 +1906,7 @@ static struct folio *__lkl_ext_user_filemap_group(struct address_space *mapping,
+ 	unsigned int i;
+ 	int err;
+ 
+-	if (!S_ISREG(mapping->host->i_mode) ||
++	if ((!S_ISREG(mapping->host->i_mode) && !pseudo) ||
+ 	    (fgp_flags & FGP_NOWAIT) ||
+ 	    mapping_min_folio_order(mapping) != 0 ||
+ 	    mapping_max_folio_order(mapping) != 0)
+@@ -1953,7 +1954,8 @@ static struct folio *lkl_ext_user_filemap_group(struct address_space *mapping,
+ {
+ 	if (!current->mm || !lkl_ext_user_mm_managed(current->mm))
+ 		return NULL;
+-	return __lkl_ext_user_filemap_group(mapping, index, fgp_flags, gfp);
++	return __lkl_ext_user_filemap_group(mapping, index, fgp_flags, gfp,
++					     false);
+ }
+ 
+ /*
+@@ -1967,13 +1969,39 @@ struct folio *lkl_ext_user_filemap_grab_quartet(struct address_space *mapping,
+ 						pgoff_t index)
+ {
+ 	struct folio *folio = __lkl_ext_user_filemap_group(mapping, index,
+-		FGP_LOCK | FGP_CREAT | FGP_STABLE, mapping_gfp_mask(mapping));
++		FGP_LOCK | FGP_CREAT | FGP_STABLE, mapping_gfp_mask(mapping),
++		false);
+ 
+ 	if (folio)
+ 		return folio;
+ 	return filemap_grab_folio(mapping, index);
+ }
+ EXPORT_SYMBOL_GPL(lkl_ext_user_filemap_grab_quartet);
++
++/* AIO's pseudo inode is not S_IFREG, but its ring is an ordinary page-cache
++ * mapping. Its initial pages must come from intact aligned file quartets:
++ * unlike disk-backed files, these pages cannot be discarded and recreated.
++ * Only the ring creator calls this before publishing its file or mmap. */
++struct folio *lkl_ext_user_filemap_grab_pseudo_quartet(
++		struct address_space *mapping, pgoff_t index, gfp_t gfp)
++{
++	struct folio *folio = filemap_get_folio(mapping, index);
++
++	if (!IS_ERR(folio)) {
++		folio_lock(folio);
++		if (folio->mapping == mapping)
++			return folio;
++		folio_unlock(folio);
++		folio_put(folio);
++		return ERR_PTR(-EAGAIN);
++	}
++	if (PTR_ERR(folio) != -ENOENT)
++		return folio;
++	folio = __lkl_ext_user_filemap_group(mapping, index,
++		FGP_LOCK | FGP_ACCESSED | FGP_CREAT, gfp, true);
++	return folio ? folio : ERR_PTR(-EAGAIN);
++}
++EXPORT_SYMBOL_GPL(lkl_ext_user_filemap_grab_pseudo_quartet);
+ #endif
+ struct folio *__filemap_get_folio(struct address_space *mapping, pgoff_t index,
+ 		fgf_t fgp_flags, gfp_t gfp)
+diff --git a/fs/aio.c b/fs/aio.c
+index e8920178..c5529d38 100644
+--- a/fs/aio.c
++++ b/fs/aio.c
+@@ -47,6 +47,9 @@
+ #include <linux/nospec.h>
+ 
+ #include "internal.h"
++#ifdef CONFIG_LKL_EXT_USER
++#include <asm/ext_user_mm.h>
++#endif
+ 
+ #define KIOCB_KEY		0
+ 
+@@ -521,7 +524,13 @@ static int aio_setup_ring(struct kioctx *ctx, unsigned int nr_events)
+ 	for (i = 0; i < nr_pages; i++) {
+ 		struct folio *folio;
+ 
+-		folio = __filemap_get_folio(file->f_mapping, i,
++#ifdef CONFIG_LKL_EXT_USER
++		if (lkl_ext_user_mm_managed(mm))
++			folio = lkl_ext_user_filemap_grab_pseudo_quartet(
++				file->f_mapping, i, GFP_USER | __GFP_ZERO);
++		else
++#endif
++			folio = __filemap_get_folio(file->f_mapping, i,
+ 					    FGP_LOCK | FGP_ACCESSED | FGP_CREAT,
+ 					    GFP_USER | __GFP_ZERO);
+ 		if (IS_ERR(folio))
+@@ -541,6 +550,13 @@ static int aio_setup_ring(struct kioctx *ctx, unsigned int nr_events)
+ 	}
+ 
+ 	ctx->mmap_size = nr_pages * PAGE_SIZE;
++#ifdef CONFIG_LKL_EXT_USER
++	/* do_mmap() pads writable shared VMAs to whole native quartets.
++	 * io_destroy() must unmap that same extent, not leave a live tail. */
++	if (lkl_ext_user_mm_managed(mm))
++		ctx->mmap_size = ALIGN(ctx->mmap_size,
++				       LKL_EXT_USER_LAYOUT_GRANULE);
++#endif
+ 	pr_debug("attempting mmap of %lu bytes\n", ctx->mmap_size);
+ 
+ 	if (mmap_write_lock_killable(mm)) {
+diff --git a/io_uring/memmap.c b/io_uring/memmap.c
+index a0f32a25..64261671 100644
+--- a/io_uring/memmap.c
++++ b/io_uring/memmap.c
+@@ -9,6 +9,9 @@
+ #include <linux/io_uring.h>
+ #include <linux/io_uring_types.h>
+ #include <asm/shmparam.h>
++#ifdef CONFIG_LKL_EXT_USER
++#include <asm/ext_user_mm.h>
++#endif
+ 
+ #include "memmap.h"
+ #include "kbuf.h"
+@@ -61,17 +64,31 @@ void *io_pages_map(struct page ***out_pages, unsigned short *npages,
+ {
+ 	gfp_t gfp = GFP_KERNEL_ACCOUNT | __GFP_ZERO | __GFP_NOWARN;
+ 	struct page **pages;
++	bool quartet = false;
+ 	int nr_pages;
+ 	void *ret;
+ 
+-	nr_pages = (size + PAGE_SIZE - 1) >> PAGE_SHIFT;
++#ifdef CONFIG_LKL_EXT_USER
++	quartet = current->mm && lkl_ext_user_mm_managed(current->mm);
++#endif
++	/* Native shared mappings cannot project a scattered fallback or a
++	 * partial quartet. Allocate enough zeroed compound pages to cover
++	 * every page of the VMA rounded by do_mmap() to 16 KiB. */
++	if (quartet && get_order(size) > MAX_PAGE_ORDER)
++		return ERR_PTR(-ENOMEM);
++	nr_pages = quartet ? 1 << max(get_order(size), 2) :
++		(size + PAGE_SIZE - 1) >> PAGE_SHIFT;
+ 	pages = kvmalloc_array(nr_pages, sizeof(struct page *), gfp);
+ 	if (!pages)
+ 		return ERR_PTR(-ENOMEM);
+ 
+-	ret = io_mem_alloc_compound(pages, nr_pages, size, gfp);
++	ret = io_mem_alloc_compound(pages, nr_pages,
++				    quartet ? (size_t)nr_pages * PAGE_SIZE : size,
++				    gfp);
+ 	if (!IS_ERR(ret))
+ 		goto done;
++	if (quartet)
++		goto out_error;
+ 
+ 	ret = io_mem_alloc_single(pages, nr_pages, size, gfp);
+ 	if (!IS_ERR(ret)) {
+@@ -81,6 +98,7 @@ void *io_pages_map(struct page ***out_pages, unsigned short *npages,
+ 		return ret;
+ 	}
+ 
++out_error:
+ 	kvfree(pages);
+ 	*out_pages = NULL;
+ 	*npages = 0;
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+index 32fb75d1..d5251b6e 100644
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -176,6 +176,7 @@ struct lkl_ext_user_block {
+ 	unsigned int stale_ghosts;
+ 	unsigned int moving;
+ 	bool shared_file;
++	bool shared_special;
+ 	bool published;
+ 	bool transient;
+ 	bool fork_deferred;
+@@ -843,7 +844,11 @@ static unsigned long lkl_ext_user_populatable_end(
+ 	if (!vma_is_accessible(vma) || (vma->vm_flags & (VM_IO | VM_PFNMAP)) ||
+ 	    lkl_ext_user_unprojected_special_vma(vma))
+ 		return vma->vm_start;
+-	if (!vma->vm_file || !S_ISREG(file_inode(vma->vm_file)->i_mode))
++	/* AIO's pseudo inode has no S_IFREG mode, but uses filemap_fault()
++	 * and still has a real i_size. Never fault its padded native tail. */
++	if (!vma->vm_file ||
++	    (!S_ISREG(file_inode(vma->vm_file)->i_mode) &&
++	     (!vma->vm_ops || vma->vm_ops->fault != filemap_fault)))
+ 		return end;
+ 	bytes = i_size_read(file_inode(vma->vm_file));
+ 	pages = bytes > 0 ? ((u64)bytes + PAGE_SIZE - 1) >> PAGE_SHIFT : 0;
+@@ -1105,7 +1110,7 @@ lkl_ext_user_block_find(struct mm_struct *mm, unsigned long address)
+ 
+ bool lkl_ext_user_block_is_shared_file(struct lkl_ext_user_block *block)
+ {
+-	return block->shared_file;
++	return block->shared_file || block->shared_special;
+ }
+ 
+ bool lkl_ext_user_block_exists(struct mm_struct *mm, unsigned long address)
+@@ -1717,6 +1722,90 @@ realign:
+ 	goto release;
+ }
+ 
++/* vm_insert_pages() installs real refcounted pages, not page-cache folios.
++ * io_uring supplies complete aligned compound quartets. Keep their exact
++ * Linux PTE pages: a copy would detach native writes from the kernel ring.
++ * Other VM_MIXEDMAP providers with fragmented or partial runs fail closed. */
++int lkl_ext_user_pin_shared_special_block(struct mm_struct *mm,
++		unsigned long address, struct vm_area_struct *vma)
++{
++	struct lkl_ext_mm *context = mm->context.ext_user;
++	unsigned long base = ALIGN_DOWN(address, LKL_EXT_USER_LAYOUT_GRANULE);
++	struct lkl_ext_user_block *block, *old;
++	struct page *pages[LKL_EXT_USER_ANON_QUARTET_PAGES];
++	spinlock_t *ptl;
++	pgd_t *pgd;
++	p4d_t *p4d;
++	pud_t *pud;
++	pmd_t *pmd;
++	pte_t *pte;
++	unsigned int i;
++	int error = -EOPNOTSUPP;
++
++	if (!(vma->vm_flags & VM_MIXEDMAP) || (vma->vm_flags & VM_PFNMAP) ||
++	    vma->vm_start > base ||
++	    vma->vm_end < base + LKL_EXT_USER_LAYOUT_GRANULE)
++		return -EOPNOTSUPP;
++	block = kzalloc(sizeof(*block), GFP_KERNEL);
++	if (!block)
++		return -ENOMEM;
++	mutex_lock(&context->blocks_mutex);
++	old = lkl_ext_user_block_find(mm, base);
++	if (old) {
++		error = lkl_ext_user_revoke_block(mm, base);
++		if (error)
++			goto unlock;
++		xa_erase(&context->blocks, lkl_ext_user_block_key(base));
++		lkl_ext_user_block_free(old);
++	}
++	error = -EOPNOTSUPP;
++	pgd = pgd_offset(mm, base);
++	if (pgd_none(*pgd) || pgd_bad(*pgd))
++		goto unlock;
++	p4d = p4d_offset(pgd, base);
++	if (p4d_none(*p4d) || p4d_bad(*p4d))
++		goto unlock;
++	pud = pud_offset(p4d, base);
++	if (pud_none(*pud) || pud_bad(*pud))
++		goto unlock;
++	pmd = pmd_offset(pud, base);
++	if (pmd_none(*pmd) || pmd_bad(*pmd))
++		goto unlock;
++	pte = pte_offset_map_lock(mm, pmd, base, &ptl);
++	if (!pte)
++		goto unlock;
++	for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; i++) {
++		pte_t entry = ptep_get(pte + i);
++
++		if (!pte_present(entry) ||
++		    vma_lookup(mm, base + i * PAGE_SIZE) != vma)
++			break;
++		pages[i] = vm_normal_page(vma, base + i * PAGE_SIZE, entry);
++		if (!pages[i] ||
++		    (i == 0 && (page_to_pfn(pages[i]) &
++				(LKL_EXT_USER_ANON_QUARTET_PAGES - 1))) ||
++		    (i && page_to_pfn(pages[i]) != page_to_pfn(pages[0]) + i))
++			break;
++	}
++	if (i == LKL_EXT_USER_ANON_QUARTET_PAGES) {
++		block->owner = context;
++		block->address = base;
++		block->mapped = GENMASK(LKL_EXT_USER_ANON_QUARTET_PAGES - 1, 0);
++		block->shared_special = true;
++		block->published = true;
++		spin_lock_init(&block->state_lock);
++		memcpy(block->pages, pages, sizeof(pages));
++		error = xa_insert(&context->blocks, lkl_ext_user_block_key(base),
++				  block, GFP_ATOMIC);
++	}
++	pte_unmap_unlock(pte, ptl);
++unlock:
++	mutex_unlock(&context->blocks_mutex);
++	if (error)
++		kfree(block);
++	return error;
++}
++
+ int lkl_ext_user_block_reject_shared_move(struct mm_struct *mm)
+ {
+ 	struct lkl_ext_mm *context = mm->context.ext_user;
+@@ -1810,7 +1899,7 @@ struct lkl_ext_user_block *lkl_ext_user_block_prepare(struct mm_struct *mm,
+ 
+ 	mutex_lock(&context->blocks_mutex);
+ 	block = lkl_ext_user_block_find(mm, address);
+-	if (block && block->shared_file && !fresh) {
++	if (block && (block->shared_file || block->shared_special) && !fresh) {
+ 		mutex_unlock(&context->blocks_mutex);
+ 		return ERR_PTR(-EOPNOTSUPP);
+ 	}
+diff --git a/mm/memory.c b/mm/memory.c
+index 9460e01d..e834fbe9 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -5694,11 +5694,17 @@ static int __lkl_ext_user_rehome_block(struct mm_struct *mm,
+ 						file_write, false);
+ 		return -EOPNOTSUPP;
+ 	}
+-	/* Pin the remaining file-cache pages, not an anonymous copy. Every
+-	 * guest-visible shared slot must alias the same underlying file.
+-	 */
++	/* Real page-cache folios retain MAP_SHARED file identity. Special
++	 * vm_insert_pages() rings own their pages instead: never try to insert
++	 * them into a second, unrelated file-cache quartet or copy/rehome them.
++	 * A fragmented or partial special run cannot be exposed natively. */
+ 	if (shared) {
+-		error = lkl_ext_user_pin_shared_file_block(mm, base, shared, mapped);
++		if (shared->vm_flags & (VM_PFNMAP | VM_MIXEDMAP))
++			error = lkl_ext_user_pin_shared_special_block(mm, base,
++							       shared);
++		else
++			error = lkl_ext_user_pin_shared_file_block(mm, base,
++							   shared, mapped);
+ 		if (error == -EINVAL)
+ 			lkl_ext_user_log_rehome_failure("shared_file_pin", base, shared);
+ 		return error == -EINVAL ? -EOPNOTSUPP : error;

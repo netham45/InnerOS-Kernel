@@ -1,0 +1,1237 @@
+/*
+ * external_tasks.c: task handles, vfork, bind/unbind, fused syscall, syscall accessors.
+ * Part of external_tasks.c, #included by it in place (one translation unit);
+ * not compiled on its own.
+ */
+
+static int validate_handle(struct lkl_external_task *handle)
+{
+	if (!handle || handle->magic != LKL_EXT_MAGIC || !handle->task)
+		return -EINVAL;
+	return 0;
+}
+
+/*
+ * Lease held.  True iff `handle` is a live registered handle.  For readers that are NOT the owner of the task (the core's SNAPSHOT tasks,
+ * a control-plane thread): the core endpoint they hold a reference on does not pin this structure - the core's reap path releases the handle
+ * (free_handle: list_del + kfree + put_task_struct, all under the lease) while the endpoint object lives on with its old `handle` pointer.
+ * validate_handle() before the lease is a read of freed memory, and after the lease handle->task may be gone.  A pointer comparison against
+ * the registry never dereferences the candidate, so it is safe for a stale pointer; a recycled address names another live handle (the answer
+ * is then that task's, never a crash).  Owner-thread callers do not need it: a bound handle (handle->owner) is not releasable.
+ */
+static bool handle_registered_cpu_held(const struct lkl_external_task *handle)
+{
+	const struct lkl_external_task *h;
+
+	list_for_each_entry(h, &external_tasks, list)
+		if (h == handle)
+			return true;
+	return false;
+}
+
+void lkl_cpu_fatal_snapshot(struct lkl_cpu_fatal_state *out,
+			    unsigned long dead_owner)
+{
+	struct lkl_external_task *handle = NULL;
+	struct task_struct *task;
+	struct thread_info *ti;
+	unsigned int i;
+
+	if (!out)
+		return;
+
+	lkl_cpu_lease_snapshot(&out->lease);
+	out->version = LKL_CPU_FATAL_STATE_VERSION;
+	out->valid = 0;
+	out->thread_info = 0;
+	out->task = 0;
+	out->reserved_context = 0;
+	out->ti_flags = 0;
+	out->ti_tid = 0;
+	out->ti_preempt_count = 0;
+	out->pid = 0;
+	out->tgid = 0;
+	out->task_state = 0;
+	out->exit_state = 0;
+	out->external_active = 0;
+	out->external_binding = LKL_CPU_FATAL_BINDING_MISSING;
+	out->external_task = 0;
+	out->external_syscall_active = 0;
+	out->syscall_number = -1;
+	out->reserved = 0;
+	for (i = 0; i < ARRAY_SIZE(out->syscall_arguments); i++)
+		out->syscall_arguments[i] = 0;
+	out->regs_ip = 0;
+	out->regs_sp = 0;
+	out->regs_ax = 0;
+	out->regs_orig_ax = 0;
+	for (i = 0; i < sizeof(out->comm); i++)
+		out->comm[i] = 0;
+
+	if (!dead_owner || !out->lease.count ||
+	    out->lease.owner != dead_owner)
+		return;
+	out->valid |= LKL_CPU_FATAL_VALID_LEASE_MATCH;
+
+	ti = READ_ONCE(_current_thread_info);
+	if (!ti)
+		return;
+	out->valid |= LKL_CPU_FATAL_VALID_THREAD_INFO;
+	out->thread_info = (unsigned long)ti;
+	out->reserved_context = 0;
+	out->ti_flags = READ_ONCE(ti->flags);
+	out->ti_preempt_count = READ_ONCE(ti->preempt_count);
+	out->ti_tid = READ_ONCE(ti->tid);
+
+	task = READ_ONCE(ti->task);
+	if (!task)
+		return;
+	out->valid |= LKL_CPU_FATAL_VALID_TASK | LKL_CPU_FATAL_VALID_REGS;
+	out->task = (unsigned long)task;
+	out->pid = READ_ONCE(task->pid);
+	out->tgid = READ_ONCE(task->tgid);
+	out->task_state = READ_ONCE(task->__state);
+	out->exit_state = READ_ONCE(task->exit_state);
+	for (i = 0; i < sizeof(out->comm); i++)
+		out->comm[i] = READ_ONCE(task->comm[i]);
+	out->comm[sizeof(out->comm) - 1] = 0;
+	out->regs_ip = READ_ONCE(task->thread.regs.ip);
+	out->regs_sp = READ_ONCE(task->thread.regs.sp);
+	out->regs_ax = READ_ONCE(task->thread.regs.ax);
+	out->regs_orig_ax = READ_ONCE(task->thread.regs.orig_ax);
+
+	out->external_active = READ_ONCE(task->thread.ext_user_active);
+	handle = READ_ONCE(task->thread.ext_user_task);
+	out->external_task = (unsigned long)handle;
+	if (!out->external_active && !handle)
+		return;
+	if (!out->external_active || !handle) {
+		out->external_binding = LKL_CPU_FATAL_BINDING_INVALID;
+		return;
+	}
+	if (READ_ONCE(handle->magic) != LKL_EXT_MAGIC ||
+	    READ_ONCE(handle->task) != task) {
+		out->external_binding = LKL_CPU_FATAL_BINDING_INVALID;
+		return;
+	}
+
+	out->valid |= LKL_CPU_FATAL_VALID_EXTERNAL;
+	out->external_binding = LKL_CPU_FATAL_BINDING_VALID;
+	out->external_syscall_active = READ_ONCE(handle->syscall_active);
+	if (!out->external_syscall_active)
+		return;
+	out->valid |= LKL_CPU_FATAL_VALID_SYSCALL;
+	out->syscall_number = READ_ONCE(handle->syscall_number);
+	for (i = 0; i < ARRAY_SIZE(out->syscall_arguments); i++)
+		out->syscall_arguments[i] =
+			READ_ONCE(handle->syscall_arguments[i]);
+}
+
+static int require_bound(struct lkl_external_task *handle)
+{
+	struct lkl_task_binding *binding = current_binding();
+
+	if (!binding || binding->external != handle ||
+	    handle->owner != lkl_ops->thread_self())
+		return -EPERM;
+	if (binding->mapping_transaction)
+		return -EBUSY;
+	return 0;
+}
+
+s64 lkl_external_task_alarm(unsigned int seconds)
+{
+	struct lkl_task_binding *binding;
+	struct lkl_external_task *handle;
+	s64 ret;
+
+	ret = external_cpu_get();
+	if (ret < 0)
+		return ret;
+	binding = current_binding();
+	if (!binding || !binding->external) {
+		ret = -EPERM;
+		goto out;
+	}
+	handle = binding->external;
+	ret = validate_handle(handle);
+	if (ret)
+		goto out;
+	ret = require_bound(handle);
+	if (ret)
+		goto out;
+	if (handle->state != LKL_EXT_LIVE && handle->state != LKL_EXT_INIT) {
+		ret = -ESRCH;
+		goto out;
+	}
+#if BITS_PER_LONG < 64
+	/* Preserve x86-64's u32 input contract without the 32-bit alarm clamp. */
+	if (seconds > INT_MAX) {
+		ret = -EOVERFLOW;
+		goto out;
+	}
+#endif
+	switch_to_host_task(handle->task);
+#ifdef CONFIG_POSIX_TIMERS
+	/* Keep nanosecond old-state rounding inside the atomic kernel operation. */
+	ret = lkl_task_alarm(seconds);
+#else
+	ret = -ENOSYS;
+#endif
+out:
+	lkl_cpu_put();
+	return ret;
+}
+
+static void init_handle(struct lkl_external_task *handle,
+			struct task_struct *task, struct task_struct *parent,
+			enum lkl_external_task_state state,
+			struct lkl_external_futex_domain *domain)
+{
+	handle->magic = LKL_EXT_MAGIC;
+	handle->state = state;
+	handle->task = get_task_struct(task);
+	handle->parent = parent ? get_task_struct(parent) : NULL;
+	handle->futex_domain = domain;
+	INIT_LIST_HEAD(&handle->list);
+	list_add_tail(&handle->list, &external_tasks);
+}
+
+static struct lkl_external_task *alloc_handle(struct task_struct *task,
+					       struct task_struct *parent,
+					       enum lkl_external_task_state state)
+{
+	struct lkl_external_task *handle;
+	struct lkl_external_futex_domain *domain;
+
+	handle = kzalloc(sizeof(*handle), GFP_KERNEL);
+	if (!handle)
+		return NULL;
+	domain = kzalloc(sizeof(*domain), GFP_KERNEL);
+	if (!domain) {
+		kfree(handle);
+		return NULL;
+	}
+	refcount_set(&domain->references, 1);
+	init_handle(handle, task, parent, state, domain);
+	return handle;
+}
+
+struct task_struct *lkl_ext_user_task_struct(struct lkl_external_task *handle)
+{
+	if (validate_handle(handle) || require_bound(handle))
+		return NULL;
+	return handle->task;
+}
+
+int lkl_ext_user_bound_mm(struct mm_struct **mm)
+{
+	struct lkl_task_binding *binding = current_binding();
+	int error;
+
+	*mm = NULL;
+	if (!binding || !binding->external)
+		return 0;
+	error = require_bound(binding->external);
+	if (error)
+		return error;
+	*mm = binding->task->mm;
+	return 0;
+}
+
+struct task_struct *lkl_ext_user_task_struct_unbound(
+	struct lkl_external_task *handle)
+{
+	if (validate_handle(handle))
+		return NULL;
+	return handle->task;
+}
+struct completion *lkl_ext_user_prepare_vfork(struct task_struct *task)
+{
+	struct lkl_external_task *parent;
+
+	if (!task || !current->thread.ext_user_active)
+		return NULL;
+	parent = current->thread.ext_user_task;
+	if (validate_handle(parent) || require_bound(parent) ||
+	    parent->ext_user_vfork_pending)
+		return NULL;
+	init_completion(&parent->ext_user_vfork_done);
+	parent->ext_user_vfork_pending = true;
+	parent->ext_user_vfork_child = get_task_struct(task);
+	return &parent->ext_user_vfork_done;
+}
+
+int lkl_ext_user_vfork_complete_cpu_held(struct lkl_external_task *handle)
+{
+	int ret = validate_handle(handle);
+
+	if (ret)
+		return ret;
+	ret = require_bound(handle);
+	if (ret)
+		return ret;
+	if (!handle->ext_user_vfork_pending)
+		return -EINVAL;
+	if (!completion_done(&handle->ext_user_vfork_done))
+		return -EAGAIN;
+	handle->ext_user_vfork_pending = false;
+	if (handle->ext_user_vfork_child) {
+		put_task_struct(handle->ext_user_vfork_child);
+		handle->ext_user_vfork_child = NULL;
+	}
+	return 0;
+}
+
+/*
+ * The CLONE_VFORK parent of an ext_user fork does not sleep inside the clone syscall (kernel_clone defers the wait,
+ * lkl_ext_user_prepare_vfork); the host must hold the parent's user code until the child's exec or exit has run the stock
+ * complete_vfork_done().  This sleeps (killable, with the CPU lease released by the scheduler) until then and consumes the
+ * pending state.  0, -EINVAL (no vfork pending), -EINTR (fatal signal: the caller resumes the parent, which dies).
+ */
+int lkl_ext_user_vfork_wait(struct lkl_external_task *handle)
+{
+	int ret = validate_handle(handle);
+
+	if (ret)
+		return ret;
+	ret = external_cpu_get();
+	if (ret < 0)
+		return ret;
+	ret = require_bound(handle);
+	if (ret)
+		goto out;
+	if (!handle->ext_user_vfork_pending) {
+		ret = -EINVAL;
+		goto out;
+	}
+	switch_to_host_task(handle->task);
+	if (wait_for_completion_killable(&handle->ext_user_vfork_done)) {
+		/* As wait_for_vfork_done(): the child must not complete a completion the parent is about to free. */
+		struct task_struct *child = handle->ext_user_vfork_child;
+
+		if (child) {
+			task_lock(child);
+			child->vfork_done = NULL;
+			task_unlock(child);
+			put_task_struct(child);
+			handle->ext_user_vfork_child = NULL;
+		}
+		handle->ext_user_vfork_pending = false;
+		ret = -EINTR;
+		goto out;
+	}
+	/* complete_vfork_done() uses complete(): the wait above consumed the single count, so completion_done() is false now and
+	 * lkl_ext_user_vfork_complete_cpu_held() would answer -EAGAIN forever.  The wait IS the completion: consume the state. */
+	handle->ext_user_vfork_pending = false;
+	if (handle->ext_user_vfork_child) {
+		put_task_struct(handle->ext_user_vfork_child);
+		handle->ext_user_vfork_child = NULL;
+	}
+	ret = 0;
+out:
+	lkl_cpu_put();
+	return ret;
+}
+
+int lkl_ext_user_vfork_complete(struct lkl_external_task *handle)
+{
+	int ret;
+
+	if (!handle)
+		return -EINVAL;
+	ret = lkl_cpu_get();
+	if (ret < 0)
+		return ret;
+	ret = lkl_ext_user_vfork_complete_cpu_held(handle);
+	lkl_cpu_put();
+	return ret;
+}
+
+
+
+int lkl_ext_user_adopt_task(struct lkl_external_task *parent,
+			    struct task_struct *task, u64 clone_flags,
+			    struct lkl_external_task **child_out)
+{
+	struct lkl_external_futex_domain *domain;
+	struct lkl_external_task *child;
+	int ret;
+
+	if (!task || !child_out)
+		return -EINVAL;
+	ret = validate_handle(parent);
+	if (ret)
+		return ret;
+	ret = require_bound(parent);
+	if (ret)
+		return ret;
+	child = kzalloc(sizeof(*child), GFP_KERNEL);
+	if (!child)
+		return -ENOMEM;
+	if (clone_flags & CLONE_VM) {
+		domain = parent->futex_domain;
+		refcount_inc(&domain->references);
+	} else {
+		domain = kzalloc(sizeof(*domain), GFP_KERNEL);
+		if (!domain) {
+			kfree(child);
+			return -ENOMEM;
+		}
+		refcount_set(&domain->references, 1);
+	}
+	init_handle(child, task, parent->task, LKL_EXT_PREPARED, domain);
+	/*
+	 * Commit CHILD_SETTID through the authoritative child mm before the
+	 * deferred native child starts. schedule_tail() is used for every LKL
+	 * host-task switch, so leaving set_child_tid armed would replay the store
+	 * after exec into an unrelated mapping at the same virtual address.
+	 */
+	child->clone_flags = clone_flags & ~LKL_EXT_CLONE_TID;
+	if (clone_flags & CLONE_CHILD_SETTID) {
+		child->clone_flags |= CLONE_CHILD_SETTID;
+		child->child_tid_address =
+			(u64)(unsigned long)task->set_child_tid;
+		child->tid_registered = true;
+	}
+	child->ext_user = true;
+
+	*child_out = child;
+	return 0;
+}
+
+int lkl_ext_user_task_exited(struct lkl_external_task *handle)
+{
+	int ret = validate_handle(handle);
+
+	if (ret)
+		return ret;
+	ret = require_bound(handle);
+	if (ret)
+		return ret;
+	if (handle->state != LKL_EXT_LIVE && handle->state != LKL_EXT_INIT &&
+	    handle->state != LKL_EXT_EXITING)
+		return -EINVAL;
+	handle->state = LKL_EXT_EXITED;
+	return 0;
+}
+static void external_vfork_put(struct lkl_external_vfork *vfork)
+{
+	if (vfork && refcount_dec_and_test(&vfork->references)) {
+		put_task_struct(vfork->parent);
+		put_task_struct(vfork->child);
+		kfree(vfork);
+	}
+}
+
+static void external_vfork_release(struct lkl_external_task *handle)
+{
+	struct lkl_external_vfork *vfork = handle->vfork_parent;
+
+	if (!vfork)
+		return;
+	handle->vfork_parent = NULL;
+	complete_all(&vfork->done);
+	external_vfork_put(vfork);
+}
+
+int lkl_external_task_vfork_wait(struct lkl_external_task *handle)
+{
+	struct lkl_external_vfork *vfork;
+	int ret = validate_handle(handle);
+
+	if (ret)
+		return ret;
+	ret = external_cpu_get();
+	if (ret < 0)
+		return ret;
+	ret = require_bound(handle);
+	if (ret)
+		goto out;
+	switch_to_host_task(handle->task);
+	vfork = handle->vfork_child;
+	if (!vfork) {
+		ret = -EINVAL;
+		goto out;
+	}
+	/* Sleep the actual Linux parent. Fatal interruption still returns the
+	 * child PID, as kernel_clone does; deliver signals before native resume. */
+	ret = wait_for_completion_killable(&vfork->done);
+	if (!ret || ret == -ERESTARTSYS)
+		ret = vfork->cancelled ? -ECANCELED : task_pid_nr(vfork->child);
+	handle->vfork_child = NULL;
+	external_vfork_put(vfork);
+out:
+	lkl_cpu_put();
+	return ret;
+}
+
+int lkl_external_task_vfork_cancel(struct lkl_external_task *handle)
+{
+	int ret = validate_handle(handle);
+
+	if (ret)
+		return ret;
+	ret = external_cpu_get();
+	if (ret < 0)
+		return ret;
+	if (handle->vfork_child) {
+		handle->vfork_child->cancelled = true;
+		complete_all(&handle->vfork_child->done);
+	}
+	lkl_cpu_put();
+	return 0;
+}
+
+int lkl_external_task_exec_detach(struct lkl_external_task *handle)
+{
+	int ret = validate_handle(handle);
+
+	if (ret)
+		return ret;
+	ret = external_cpu_get();
+	if (ret < 0)
+		return ret;
+	ret = require_bound(handle);
+	if (!ret && handle->vfork_parent && !handle->exec_detach_pending)
+		ret = -EINVAL;
+	if (!ret) {
+		handle->exec_detach_pending = false;
+		external_vfork_release(handle);
+	}
+	lkl_cpu_put();
+	return ret;
+}
+
+static void free_handle(struct lkl_external_task *handle)
+{
+	list_del(&handle->list);
+	if (handle->ext_user_vfork_child) {		/* freed while a deferred vfork was still pending: the child must not see a stale completion */
+		struct task_struct *vchild = handle->ext_user_vfork_child;
+
+		task_lock(vchild);
+		vchild->vfork_done = NULL;
+		task_unlock(vchild);
+		put_task_struct(vchild);
+		handle->ext_user_vfork_child = NULL;
+	}
+	external_vfork_release(handle);
+	external_vfork_put(handle->vfork_child);
+	if (handle->executable) {
+		allow_write_access(handle->executable);
+		external_file_put(handle->executable);
+	}
+	if (handle->parent)
+		put_task_struct(handle->parent);
+	put_task_struct(handle->task);
+	if (handle->futex_domain &&
+	    refcount_dec_and_test(&handle->futex_domain->references))
+		kfree(handle->futex_domain);
+	kfree(handle->mapping_storage);
+	handle->magic = 0;
+	kfree(handle);
+}
+
+int lkl_external_task_claim_init(struct lkl_external_task **task_out)
+{
+	struct lkl_external_task *handle;
+	struct lkl_task_binding *binding;
+	int ret;
+
+	if (!task_out)
+		return -EINVAL;
+	ret = external_cpu_get();
+	if (ret < 0)
+		return ret;
+	if (external_mode) {
+		ret = -EALREADY;
+		goto out;
+	}
+	if (!task_key || current_binding()) {
+		ret = -EBUSY;
+		goto out;
+	}
+
+	switch_to_host_task(host0);
+	handle = alloc_handle(host0, NULL, LKL_EXT_INIT);
+	binding = kzalloc(sizeof(*binding), GFP_KERNEL);
+	if (!handle || !binding) {
+		if (handle)
+			free_handle(handle);
+		kfree(binding);
+		ret = -ENOMEM;
+		goto out;
+	}
+	/*
+	 * Reserve and initialize a private kernel management endpoint before PID 1
+	 * can acquire an application mm, image root, descriptors or pending
+	 * signals.  PF_KTHREAD keeps the endpoint out of userspace shutdown signal
+	 * and wait sweeps; a late clone could inherit PID 1's terminal state.
+	 */
+	ret = create_host_task(&halt_host, true, 0, true);
+	if (ret) {
+		free_handle(handle);
+		kfree(binding);
+		goto out;
+	}
+	switch_to_host_task(halt_host);
+	switch_to_host_task(host0);
+
+	init_pid_ns.child_reaper = host0;
+	kernel_sigaction(SIGCHLD, SIG_DFL);
+	handle->owner = lkl_ops->thread_self();
+	binding->task = host0;
+	binding->external = handle;
+	lkl_ops->tls_set(task_key, binding);
+	external_mode = true;
+	*task_out = handle;
+	ret = 0;
+out:
+	lkl_cpu_put();
+	return ret;
+}
+
+static int external_task_bind_cpu_held(
+	struct lkl_external_task *handle,
+	struct lkl_external_task_bind_diagnostic *diagnostic)
+{
+	struct lkl_task_binding *binding;
+	lkl_thread_t caller = lkl_ops->thread_self();
+	int ret;
+
+	if (diagnostic)
+		*diagnostic = (struct lkl_external_task_bind_diagnostic) {
+			.handle = (unsigned long)handle,
+			.caller_thread = caller,
+			.state = -1,
+		};
+	if (!handle) {
+		if (diagnostic)
+			diagnostic->reason = LKL_EXTERNAL_BIND_NULL_HANDLE;
+		return -EINVAL;
+	}
+	if (diagnostic)
+		diagnostic->magic = handle->magic;
+	if (handle->magic != LKL_EXT_MAGIC) {
+		if (diagnostic)
+			diagnostic->reason = LKL_EXTERNAL_BIND_BAD_MAGIC;
+		return -EINVAL;
+	}
+	if (diagnostic)
+		diagnostic->task_present = handle->task != NULL;
+	if (!handle->task) {
+		if (diagnostic)
+			diagnostic->reason = LKL_EXTERNAL_BIND_NULL_TASK;
+		return -EINVAL;
+	}
+	if (diagnostic) {
+		diagnostic->state = handle->state;
+		diagnostic->owner_thread = handle->owner;
+		diagnostic->task_exit_state = READ_ONCE(handle->task->exit_state);
+	}
+
+	binding = current_binding();
+	if (diagnostic && binding)
+		diagnostic->caller_bound_handle = (unsigned long)binding->external;
+	if (!external_mode) {
+		ret = -EBUSY;
+		if (diagnostic)
+			diagnostic->reason = LKL_EXTERNAL_BIND_EXTERNAL_MODE;
+		goto out;
+	}
+	if (binding) {
+		ret = -EBUSY;
+		if (diagnostic)
+			diagnostic->reason = LKL_EXTERNAL_BIND_CALLER_BOUND;
+		goto out;
+	}
+	if (handle->owner) {
+		ret = -EBUSY;
+		if (diagnostic)
+			diagnostic->reason = LKL_EXTERNAL_BIND_HANDLE_OWNED;
+		goto out;
+	}
+	if (handle->state != LKL_EXT_LIVE && handle->state != LKL_EXT_INIT &&
+	    !(handle->state == LKL_EXT_PREPARED && handle->ext_user)) {
+		ret = handle->state == LKL_EXT_EXITED ||
+		      handle->state == LKL_EXT_REAPED ? -ESRCH : -EBUSY;
+		if (diagnostic)
+			diagnostic->reason = LKL_EXTERNAL_BIND_HANDLE_STATE;
+		goto out;
+	}
+	if (READ_ONCE(handle->task->exit_state)) {
+		ret = -ESRCH;
+		if (diagnostic)
+			diagnostic->reason = LKL_EXTERNAL_BIND_TASK_EXITED;
+		goto out;
+	}
+	if (handle->ext_user) {
+		binding = &handle->ext_user_binding;
+		memset(binding, 0, sizeof(*binding));
+	} else {
+		binding = kzalloc(sizeof(*binding), GFP_KERNEL);
+		if (!binding) {
+			ret = -ENOMEM;
+			if (diagnostic)
+				diagnostic->reason = LKL_EXTERNAL_BIND_ALLOC;
+			goto out;
+		}
+	}
+	handle->owner = caller;
+	binding->task = handle->task;
+	binding->external = handle;
+	lkl_ops->tls_set(task_key, binding);
+	/* A forked/cloned task inherits the parent's affinity mask (dup_task_struct copies it) but its native thread is created from the core's kproc with the
+	 * kproc's cpuset: confine it now, or getaffinity reports a mask the thread does not obey. */
+	if (READ_ONCE(handle->task->thread.vcpu_mask))
+		(void)lkl_vcpu_apply_affinity(handle->task, handle->task->thread.vcpu_mask & lkl_vcpu_all_mask());
+	/*
+	 * A TASK_NEW child runs schedule_tail() during this first switch.
+	 * Its CHILD_SETTID store already targets the authoritative Linux mm.
+	 */
+	handle->task->thread.ext_user_task = handle;
+	handle->task->thread.ext_user_active = true;
+	switch_to_host_task(handle->task);
+	handle->task->thread.ext_user_active = false;
+	handle->task->thread.ext_user_task = NULL;
+	ret = 0;
+out:
+	if (diagnostic) {
+		diagnostic->state = handle->state;
+		diagnostic->owner_thread = handle->owner;
+		diagnostic->task_exit_state = READ_ONCE(handle->task->exit_state);
+	}
+	return ret;
+}
+
+static int external_task_bind(
+	struct lkl_external_task *handle,
+	struct lkl_external_task_bind_diagnostic *diagnostic,
+	bool wait_for_cpu)
+{
+	int ret = wait_for_cpu ? external_cpu_get() : external_cpu_try_get();
+
+	if (ret < 0) {
+		if (diagnostic)
+			*diagnostic = (struct lkl_external_task_bind_diagnostic) {
+				.handle = (unsigned long)handle,
+				.caller_thread = lkl_ops->thread_self(),
+				.state = -1,
+				.reason = LKL_EXTERNAL_BIND_CPU,
+			};
+		return ret;
+	}
+	ret = external_task_bind_cpu_held(handle, diagnostic);
+	lkl_cpu_put();
+	return ret;
+}
+
+int lkl_external_task_bind(struct lkl_external_task *handle)
+{
+	return external_task_bind(handle, NULL, true);
+}
+
+int lkl_external_task_try_bind(struct lkl_external_task *handle)
+{
+	return external_task_bind(handle, NULL, false);
+}
+
+int lkl_external_task_bind_diagnostic(
+	struct lkl_external_task *handle,
+	struct lkl_external_task_bind_diagnostic *diagnostic)
+{
+	if (!diagnostic)
+		return -EINVAL;
+	return external_task_bind(handle, diagnostic, true);
+}
+
+
+static int external_task_unbind_cpu_held(struct lkl_external_task *handle)
+{
+	struct lkl_task_binding *binding;
+	int ret = validate_handle(handle);
+
+	if (ret)
+		return ret;
+	binding = current_binding();
+	if (!binding || binding->external != handle ||
+	    handle->owner != lkl_ops->thread_self()) {
+		ret = -EPERM;
+		goto out;
+	}
+	if (binding->mapping_transaction) {
+		ret = -EBUSY;
+		goto out;
+	}
+	lkl_ops->tls_set(task_key, NULL);
+	handle->owner = 0;
+	if (binding != &handle->ext_user_binding)
+		kfree(binding);
+	ret = 0;
+out:
+	return ret;
+}
+
+int lkl_external_task_unbind(struct lkl_external_task *handle)
+{
+	int ret = validate_handle(handle);
+
+	if (ret)
+		return ret;
+	ret = external_cpu_get();
+	if (ret < 0)
+		return ret;
+	ret = external_task_unbind_cpu_held(handle);
+	lkl_cpu_put();
+	return ret;
+}
+
+/* No nested CPU holds: a blocking guest syscall may yield this sole lease. */
+long lkl_ext_user_syscall_fused(struct lkl_external_task *handle,
+			       struct lkl_ext_user_regs *regs,
+			       const struct lkl_ext_user_xstate *xstate_in,
+			       struct lkl_ext_user_xstate *xstate_out,
+			       struct lkl_ext_user_signal_events *signals,
+			       int *projection_pending, int *bind_result)
+{
+	long action;
+	int ret;
+	u64 enter, acquired, released = 0;
+
+	if (!handle || !regs || !xstate_in || !xstate_out || !signals ||
+	    !projection_pending || !bind_result)
+		return -EINVAL;
+	*projection_pending = 0;
+	*bind_result = 0;
+	ret = validate_handle(handle);
+	if (ret)
+		return ret;
+	enter = lkl_cpu_acct_tsc();
+	ret = external_cpu_get();
+	if (ret < 0)
+		return ret;
+	lkl_cpu_acct_hint(LKL_CPU_ACCT_HOLD_SYSCALL);
+	acquired = lkl_cpu_acct_acquired_tsc();
+	if (lkl_cpu_acct_route_nr(regs->rax))
+		lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_RT_LEASE_WAIT,
+					acquired - enter, 0, regs->rax);
+	ret = external_task_bind_cpu_held(handle, NULL);
+	if (ret) {
+		*bind_result = ret;
+		action = ret;
+		goto out;
+	}
+	action = lkl_ext_user_stop_cpu_held(handle, regs, NULL, xstate_in,
+					     xstate_out, signals);
+	if (action == LKL_EXT_USER_RESUME) {
+		ret = lkl_ext_user_projection_pending(handle);
+		if (ret < 0)
+			action = ret;
+		else
+			*projection_pending = ret;
+	}
+	ret = external_task_unbind_cpu_held(handle);
+	if (ret && action >= 0)
+		action = ret;
+	released = lkl_cpu_acct_tsc();
+	lkl_cpu_acct_steps_commit(handle->acct_step, released);
+out:
+	if (!released)
+		released = lkl_cpu_acct_tsc();
+	handle->acct_stamps.enter_tsc = enter;
+	handle->acct_stamps.acquired_tsc = acquired;
+	handle->acct_stamps.released_tsc = released;
+	lkl_cpu_put();
+	return action;
+}
+
+struct lkl_ext_acct_stamps *lkl_external_task_acct_slot(
+	struct lkl_external_task *handle)
+{
+	if (!handle || handle->magic != LKL_EXT_MAGIC)
+		return NULL;
+	return &handle->acct_stamps;
+}
+
+/*
+ * LEASE-FREE (plain loads/stores only; see docs/KERNEL_LKL_KPI.md): where is this task's current entry?  1 = waiting in lkl_cpu_get(), 2 = holds the lease and binds
+ * (switch_to_host_task), 3 = in the body (it may sleep inside Linux with the lease released), 4 = the last entry is over / never entered, 0 = unknown handle.  *since = the tsc
+ * the phase started.  Written by the task's own host thread (begin/end of the entry), read by the core's endpoint probe (ps5: ept stuck).
+ */
+void lkl_external_task_phase_set(struct lkl_external_task *handle, u32 phase, u64 tsc)
+{
+	if (!handle || READ_ONCE(handle->magic) != LKL_EXT_MAGIC)
+		return;
+	WRITE_ONCE(handle->ept_phase_tsc, tsc);
+	WRITE_ONCE(handle->ept_phase, phase);
+}
+
+int lkl_external_task_phase(struct lkl_external_task *handle, u64 *since)
+{
+	if (!handle || READ_ONCE(handle->magic) != LKL_EXT_MAGIC)
+		return 0;
+	if (since)
+		*since = READ_ONCE(handle->ept_phase_tsc);
+	return READ_ONCE(handle->ept_phase) ?: 4;
+}
+
+void lkl_sclat_save(struct lkl_external_task *handle, const u64 *step, bool sclat)
+{
+	unsigned int i;
+
+	for (i = 0; i < LKL_CPU_ACCT_STEP_STAMPS; i++)
+		handle->sclat_step[i] = step[i];
+	handle->sclat_is = sclat;
+	WRITE_ONCE(handle->sclat_valid, false);
+	handle->sclat_saved = true;
+}
+
+void lkl_sclat_done(struct lkl_external_task *handle, u64 held_ns)
+{
+	if (!handle->sclat_saved)
+		return;
+	handle->sclat_saved = false;
+	handle->sclat_held_ns = held_ns;
+	WRITE_ONCE(handle->sclat_valid, true);
+}
+
+int lkl_external_task_sclat_get(struct lkl_external_task *handle, u64 *out)
+{
+	unsigned int i;
+
+	if (!handle || !out || handle->magic != LKL_EXT_MAGIC || !READ_ONCE(handle->sclat_valid))
+		return 0;
+	for (i = 0; i < LKL_CPU_ACCT_STEP_STAMPS; i++)
+		out[i] = handle->sclat_step[i];
+	out[6] = handle->sclat_held_ns;
+	out[7] = handle->sclat_is;
+	WRITE_ONCE(handle->sclat_valid, false);
+	return 1;
+}
+
+u64 *lkl_external_task_acct_steps_slot(struct lkl_external_task *handle)
+{
+	if (!handle || handle->magic != LKL_EXT_MAGIC)
+		return NULL;
+	return handle->acct_step;
+}
+
+/*
+ * TSC stamps of the last fused syscall or fault/resume entry made through
+ * the handle: entry of the host call, lease held, lease about to be
+ * released.  The caller reads them after that entry returned; nothing else
+ * writes them in between.
+ */
+/*
+ * Native user time (plan 5, Scheduling): the host measures the FreeBSD thread's user ticks between two entries and notes the
+ * delta here without the lease (one atomic add); the next entry charges it into the Linux task's utime under the lease
+ * (lkl_ext_user_begin_cpu_held).  Never blocks, never prints.
+ */
+void lkl_external_task_note_user_ns(struct lkl_external_task *handle, u64 ns)
+{
+	if (handle && ns)
+		__atomic_fetch_add(&handle->user_ns_pending, ns, __ATOMIC_RELAXED);	/* lease-free: see struct field comment */
+}
+
+u64 lkl_external_task_take_user_ns(struct lkl_external_task *handle)
+{
+	return handle ? __atomic_exchange_n(&handle->user_ns_pending, 0, __ATOMIC_RELAXED) : 0;
+}
+
+/*
+ * ---- raw time fast path admission (core/vec/vec_fast.c) ----------------------------------------------------
+ *
+ * Runs on the endpoint's own thread while its task is in user mode (not bound, no lease, no scheduler involvement).  Everything
+ * read here is either written only by the task itself (nsproxy, seccomp mode on self) or a flag word other CPUs set atomically
+ * (thread_info flags); a concurrent writer is ordered before or after the syscall, and fast_recheck (after the clock was read)
+ * is the point where that order is decided.  Conservative by construction: any flag that makes the ordinary entry do something
+ * extra refuses.  The mirror of core/include/lkl_vdso_abi.h is asserted here against the real vvar structures.
+ */
+#ifdef CONFIG_GENERIC_ENTRY
+#error "raw time fast path: syscall user dispatch (SUD) is active with GENERIC_ENTRY; fast_task_quiet must refuse when it is enabled"
+#endif
+
+static bool lkl_fast_task_quiet(struct lkl_external_task *handle, struct task_struct *task)
+{
+	const unsigned long work = _TIF_SYSCALL_TRACE | _TIF_SECCOMP | _TIF_SYSCALL_TRACEPOINT | _TIF_SIGPENDING |
+				   _TIF_NOTIFY_SIGNAL | _TIF_NOTIFY_RESUME | _TIF_NEED_RESCHED | _TIF_RESTORE_SIGMASK;
+
+	if (READ_ONCE(handle->state) != LKL_EXT_LIVE)
+		return false;
+	if (READ_ONCE(task->exit_state) || (READ_ONCE(task->flags) & PF_EXITING))
+		return false;
+	if (READ_ONCE(task_thread_info(task)->flags) & work)
+		return false;
+	if (READ_ONCE(task->ptrace) || READ_ONCE(task->seccomp.mode) != SECCOMP_MODE_DISABLED)
+		return false;
+#ifdef CONFIG_AUDITSYSCALL		/* task_struct.audit_context exists only with syscall auditing (CONFIG_AUDIT alone has none) */
+	if (READ_ONCE(task->audit_context))
+		return false;
+#endif
+	if (READ_ONCE(task->jobctl) & JOBCTL_PENDING_MASK)
+		return false;
+	if (READ_ONCE(task->task_works) || READ_ONCE(task->thread.lifecycle_pending))
+		return false;
+	if (READ_ONCE(handle->signal_stopped) || READ_ONCE(handle->wait_cancel_pending))
+		return false;
+	return true;
+}
+
+int lkl_external_task_fast_bind(struct lkl_external_task *handle, struct lkl_fast_bind *out)
+{
+	struct task_struct *task;
+	struct nsproxy *nsp;
+	const struct vdso_data *real;
+
+	BUILD_BUG_ON(sizeof(struct vdso_data) != 272);
+	BUILD_BUG_ON(offsetof(struct vdso_data, clock_mode) != 4 || offsetof(struct vdso_data, cycle_last) != 8 ||
+		     offsetof(struct vdso_data, mask) != 16 || offsetof(struct vdso_data, mult) != 24 ||
+		     offsetof(struct vdso_data, shift) != 28 || offsetof(struct vdso_data, basetime) != 32 ||
+		     offsetof(struct vdso_data, tz_minuteswest) != 224 || offsetof(struct vdso_data, hrtimer_res) != 232 ||
+		     offsetof(struct vdso_data, arch_data) != 240 ||
+		     offsetof(struct arch_vdso_data, tsc_mult) != 16 || offsetof(struct arch_vdso_data, cpu) != 24 ||
+		     VDSO_BASES != 12 || CS_BASES != 2 || VDSO_CLOCKMODE_LKL_TSC != 1 || VDSO_CLOCKMODE_TIMENS != 0x7fffffff);
+	if (!handle || !out || validate_handle(handle))
+		return -EINVAL;
+	task = handle->task;
+	if (!lkl_fast_task_quiet(handle, task))
+		return -EAGAIN;
+	real = READ_ONCE(lkl_vdso_data);
+	nsp = READ_ONCE(task->nsproxy);
+	if (!real || !nsp)
+		return -EAGAIN;
+	out->real = real;
+	out->vd = real;
+#ifdef CONFIG_TIME_NS
+	{
+		/* find_timens_vvar_page(): the page a task of a non-initial time namespace sees at vvar page 0. */
+		struct time_namespace *tns = READ_ONCE(nsp->time_ns);
+		struct page *page = tns ? READ_ONCE(tns->vvar_page) : NULL;
+
+		if (page)
+			out->vd = arch_get_vdso_data(page_address(page));
+	}
+#endif
+	out->low_res_nsec = LOW_RES_NSEC;
+	out->pad = 0;
+	return 0;
+}
+
+int lkl_external_task_fast_recheck(struct lkl_external_task *handle)
+{
+	if (!handle || validate_handle(handle) || !lkl_fast_task_quiet(handle, handle->task))
+		return -EAGAIN;
+	return 0;
+}
+
+/*
+ * ---- identity fast path (core/vec/vec_fast.c, protocol: ident_gate.h) ------------------------------------------------------------
+ *
+ * lkl_external_task_fast_ident(): the whole attempt for one identity syscall, lease-free, on the endpoint's own thread.  Order:
+ * quiet (policy / return work, the same predicate as the time table) -> no uncharged native user time (the ordinary entry charges
+ * it into utime/sum_exec_runtime before returning; a hit must not defer that) -> gate load + snapshot read (THE linearization point,
+ * ident_gate.h) -> quiet again.  Every refusal leaves everything untouched; the refused task is marked `want` so its next final lease
+ * release publishes a fresh snapshot.
+ */
+void lkl_external_ident_enable(int on)
+{
+	WRITE_ONCE(lkl_ident_on, on != 0);
+}
+
+int lkl_external_task_fast_ident(struct lkl_external_task *handle, u32 nr, u64 *ret)
+{
+	unsigned int val;
+	int idx = lkl_ident_index(nr), r;
+
+	if (idx < 0 || !handle || validate_handle(handle) || !READ_ONCE(lkl_ident_on))
+		return LKL_FAST_IDENT_POLICY;
+	if (!lkl_fast_task_quiet(handle, handle->task))
+		return LKL_FAST_IDENT_POLICY;
+	if (READ_ONCE(handle->user_ns_pending)) {
+		WRITE_ONCE(handle->ident.want, 1);	/* the refusal's own entry charges it; publish then */
+		return LKL_FAST_IDENT_ACCT;
+	}
+	r = lkl_ident_read(&lkl_ident_gate, &handle->ident, idx, &val);
+	if (r != LKL_IDENT_OK)
+		return r == LKL_IDENT_BUSY ? LKL_FAST_IDENT_BUSY : LKL_FAST_IDENT_STALE;
+	if (!lkl_fast_task_quiet(handle, handle->task))
+		return LKL_FAST_IDENT_POLICY;
+	*ret = val;
+	return LKL_FAST_IDENT_OK;
+}
+
+/*
+ * Private FUTEX_WAKE fast path (docs/PS5_FUTEX_WAKE_FAST.md): lkl_external_task_fast_futex_wake() answers futex(uaddr, FUTEX_WAKE_PRIVATE | FUTEX_WAKE_BITSET_PRIVATE, ...) with
+ * "0 woken" without the CPU lease when the futex hash bucket of (mm, uaddr) has no waiter.  No gate and no snapshot: the bucket counter (kernel/futex/futex.h, lkl_futex_waiters_zero) is
+ * the whole state, ordered against a concurrent waiter by the Dekker pair [waker: user store of the futex word; FENCE; read counter] / [waiter: counter++; FENCE; read the futex word].  The
+ * policy half is the identity path's: the same quiet predicate before and after, uncharged native user time refuses.  Every refusal leaves everything untouched.
+ */
+extern bool lkl_futex_waiters_zero(struct mm_struct *mm, unsigned long uaddr);
+static int lkl_futex_fast_on;
+
+void lkl_external_futex_fast_enable(int on)
+{
+	WRITE_ONCE(lkl_futex_fast_on, on != 0);
+}
+
+int lkl_external_task_fast_futex_wake(struct lkl_external_task *handle, unsigned long uaddr, u64 *ret)
+{
+	struct mm_struct *mm;
+
+	if (!handle || validate_handle(handle) || !READ_ONCE(lkl_futex_fast_on))
+		return LKL_FAST_FUTEX_POLICY;
+	if (!lkl_fast_task_quiet(handle, handle->task))
+		return LKL_FAST_FUTEX_POLICY;
+	if (READ_ONCE(handle->user_ns_pending))
+		return LKL_FAST_FUTEX_ACCT;
+	if ((uaddr & 3) || uaddr > LKL_EXT_USER_TASK_SIZE - 4)	/* the ordinary entry answers -EINVAL / -EFAULT */
+		return LKL_FAST_FUTEX_ARGS;
+	mm = READ_ONCE(handle->task->mm);			/* the endpoint's own task is in user mode: its mm cannot change or go away under us */
+	if (!mm)
+		return LKL_FAST_FUTEX_POLICY;
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);		/* (B): the waker's user store of the futex word is globally visible before the counter is read */
+	if (!lkl_futex_waiters_zero(mm, uaddr))
+		return LKL_FAST_FUTEX_NONEMPTY;
+	if (!lkl_fast_task_quiet(handle, handle->task))
+		return LKL_FAST_FUTEX_POLICY;
+	*ret = 0;
+	return LKL_FAST_FUTEX_OK;
+}
+
+/* Called under the lease by lkl_ext_user_end_cpu_held (task == current): ask for a publication at the final release if the task wants one. */
+void lkl_external_ident_note_end(struct lkl_external_task *handle, struct task_struct *task)
+{
+	if (task == current && READ_ONCE(lkl_ident_on) && READ_ONCE(handle->ident.want))
+		task->thread.ident_handle = handle;
+	else
+		task->thread.ident_handle = NULL;
+}
+
+void lkl_external_ident_note_begin(struct task_struct *task)
+{
+	task->thread.ident_handle = NULL;
+}
+
+/* The final release of a lease hold that opened an interval (cpu_lease.inc, under cpu.lock, after all Linux code of the hold). */
+void lkl_ident_publish_final(void)
+{
+	struct lkl_external_task *handle = current->thread.ident_handle;
+	u32 v[LKL_IDENT_N];
+
+	if (!handle)
+		return;
+	current->thread.ident_handle = NULL;
+	if (handle->task != current || current->exit_state || (current->flags & PF_EXITING))
+		return;
+	if (!lkl_ext_ident_compute(v))
+		return;
+	lkl_ident_publish(&handle->ident, lkl_ident_gate_stamp(&lkl_ident_gate), v);
+}
+
+int lkl_external_task_acct_stamps(struct lkl_external_task *handle,
+				  struct lkl_ext_acct_stamps *out)
+{
+	if (!out || !handle || handle->magic != LKL_EXT_MAGIC)
+		return -EINVAL;
+	*out = handle->acct_stamps;
+	return 0;
+}
+
+int lkl_sched_profile_snapshot(struct lkl_sched_profile *profile)
+{
+	if (!profile)
+		return -EINVAL;
+	if (!lkl_ops->sched_profile_snapshot ||
+	    lkl_ops->sched_profile_snapshot(profile))
+		return -EOPNOTSUPP;
+	return 0;
+}
+
+int lkl_external_task_get_identity(struct lkl_external_task *handle,
+				   struct lkl_external_task_identity *identity)
+{
+	int ret;
+
+	if (!handle || !identity)
+		return -EINVAL;
+	ret = external_cpu_get();
+	if (ret < 0)
+		return ret;
+	if (!handle_registered_cpu_held(handle) || validate_handle(handle)) {	/* released since the caller looked: -ESRCH, never a use after free */
+		lkl_cpu_put();
+		return -ESRCH;
+	}
+	identity->pid = task_tgid_nr(handle->task);
+	identity->tid = task_pid_nr(handle->task);
+	identity->parent_pid = task_ppid_nr(handle->task);
+	identity->thread_group_id = task_tgid_nr(handle->task);
+	identity->ns_pid = task_tgid_nr_ns(handle->task,
+					   task_active_pid_ns(handle->task));
+	if (identity->ns_pid <= 0)
+		identity->ns_pid = identity->pid;
+	lkl_cpu_put();
+	return 0;
+}
+
+static struct lkl_external_task *active_syscall(void)
+{
+	struct lkl_task_binding *binding = current_binding();
+
+	if (!binding || !binding->external || !binding->external->syscall_active)
+		return NULL;
+	return binding->external;
+}
+
+long lkl_external_syscall_get_nr(void)
+{
+	struct lkl_external_task *handle = active_syscall();
+
+	if (!handle)
+		return -1;
+	/*
+	 * Strict mode's fixed allow-list is compiled with LKL's asm-generic
+	 * numbers. Filters receive the original x86-64 number through the
+	 * explicit seccomp_data passed below.
+	 */
+	if (current->seccomp.mode == SECCOMP_MODE_STRICT) {
+		switch (handle->syscall_number) {
+		case 0:
+			return __NR_read;
+		case 1:
+			return __NR_write;
+		case 15:
+			return __NR_rt_sigreturn;
+		case 60:
+			return __NR_exit;
+		}
+	}
+	return handle->syscall_number;
+}
+
+long lkl_external_syscall_get_result(void)
+{
+	struct lkl_external_task *handle = active_syscall();
+
+	return handle ? handle->syscall_result : -ENOSYS;
+}
+
+void lkl_external_syscall_set_result(long error, long value)
+{
+	struct lkl_external_task *handle = active_syscall();
+
+	if (handle)
+		handle->syscall_result = error ? error : value;
+}
+
+void lkl_external_syscall_get_arguments(unsigned long arguments[6])
+{
+	struct lkl_external_task *handle = active_syscall();
+	unsigned int index;
+
+	if (!handle) {
+		memset(arguments, 0, sizeof(unsigned long) * 6);
+		return;
+	}
+	for (index = 0; index < 6; index++)
+		arguments[index] = handle->syscall_arguments[index];
+}

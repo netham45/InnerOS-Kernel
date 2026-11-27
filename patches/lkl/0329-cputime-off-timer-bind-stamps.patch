@@ -1,0 +1,115 @@
+diff --git a/arch/lkl/include/asm/cpu_acct.h b/arch/lkl/include/asm/cpu_acct.h
+index ec1a5c0..bfc0a2c 100644
+--- a/arch/lkl/include/asm/cpu_acct.h
++++ b/arch/lkl/include/asm/cpu_acct.h
+@@ -292,6 +292,14 @@ enum lkl_cpu_acct_phase {
+ 	LKL_CPU_ACCT_PH_RECLAIM_FAULT,
+ 	LKL_CPU_ACCT_PH_RECLAIM_KTHREAD,
+ 	LKL_CPU_ACCT_PH_RECLAIM_OTHER,
++	/* patch 0329 */
++	LKL_CPU_ACCT_PH_TIMER_SET,	/* clockevent set_next_event: host
++					 * timer_set_oneshot (aux: delta ns >> 10) */
++	LKL_CPU_ACCT_PH_TIMER_SHUTDOWN,	/* clockevent shutdown (timer_free) */
++	LKL_CPU_ACCT_PH_BIND_FIBER_RUN,	/* bind from the idle fiber: the fiber
++					 * run until a task is selected */
++	LKL_CPU_ACCT_PH_BIND_FIBER_HANDLE, /* ... lkl_handle_fiber_result
++					 * (change_owner + wake) */
+ 	LKL_CPU_ACCT_PH_COUNT
+ };
+ #define LKL_CPU_ACCT_PH_SLOTS 64
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+index d54484b..cc98346 100644
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -477,7 +477,13 @@ int lkl_cpu_acct_irqs_snapshot(struct lkl_cpu_acct_irqs *out)
+  * lease, so the host can switch it off with lkl_cpu_acct_cputime_enable(0).
+  */
+ static struct lkl_cpu_acct_preempt cpu_acct_preempt = { .version = 1 };
+-static bool cpu_acct_cputime_off;
++/*
++ * Thread-CPU-time sampling costs a system call (~2.3 us on the PS5) per sample:
++ * two per lease hold (0317) plus two per lease slice (0325).  F192 showed it
++ * inflating every fixed syscall stage, so it is OFF unless the host enables it
++ * with lkl_cpu_acct_cputime_enable(1) (diagnostic runs only).
++ */
++static bool cpu_acct_cputime_off = true;
+ static u64 cpu_acct_hold_cpu0;
+ static lkl_thread_t cpu_acct_hold_thread;
+ static bool cpu_acct_hold_sampled;
+diff --git a/arch/lkl/kernel/threads.c b/arch/lkl/kernel/threads.c
+index 1fea4a6..ab9878f 100644
+--- a/arch/lkl/kernel/threads.c
++++ b/arch/lkl/kernel/threads.c
+@@ -322,8 +322,15 @@ void switch_to_host_task(struct task_struct *task)
+ 	woke = lkl_cpu_acct_tsc();
+ 	path = current_thread_info()->fiber ? 2 : 1;
+ 	if (current_thread_info()->fiber) {
++		u64 fiber_t0 = lkl_cpu_acct_tsc(), fiber_t1;
++
+ 		selected = lkl_run_current_fiber(task);
++		fiber_t1 = lkl_cpu_acct_tsc();
++		lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_BIND_FIBER_RUN,
++				    fiber_t1 - fiber_t0, 0);
+ 		lkl_handle_fiber_result(selected);
++		lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_BIND_FIBER_HANDLE,
++				    lkl_cpu_acct_tsc() - fiber_t1, 0);
+ 		if (selected != task)
+ 			lkl_ops->sem_down(task_thread_info(task)->sched_sem);
+ 	} else {
+diff --git a/arch/lkl/kernel/time.c b/arch/lkl/kernel/time.c
+index e1927ea..d847b91 100644
+--- a/arch/lkl/kernel/time.c
++++ b/arch/lkl/kernel/time.c
+@@ -8,6 +8,7 @@
+ #include <linux/sched/clock.h>
+ #include <linux/delay.h>
+ #include <asm/host_ops.h>
++#include <asm/cpu_acct.h>
+ #include <asm/vdso.h>
+ #include <asm/cpu_acct.h>
+ 
+@@ -126,11 +127,15 @@ static void timer_fn(void)
+ 
+ static int clockevent_set_state_shutdown(struct clock_event_device *evt)
+ {
++	u64 t0 = lkl_cpu_acct_tsc();
++
+ 	if (timer) {
+ 		lkl_ops->timer_free(timer);
+ 		timer = NULL;
+ 	}
+ 
++	lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_TIMER_SHUTDOWN,
++			    lkl_cpu_acct_tsc() - t0, 0);
+ 	return 0;
+ }
+ 
+@@ -155,8 +160,14 @@ static irqreturn_t timer_irq_handler(int irq, void *dev_id)
+ static int clockevent_next_event(unsigned long ns,
+ 				 struct clock_event_device *evt)
+ {
++	u64 t0 = lkl_cpu_acct_tsc();
++	int ret;
++
+ 	lkl_sched_profile_event(LKL_SCHED_PROFILE_TIMER_REPROGRAM);
+-	return lkl_ops->timer_set_oneshot(timer, ns);
++	ret = lkl_ops->timer_set_oneshot(timer, ns);
++	lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_TIMER_SET,
++				lkl_cpu_acct_tsc() - t0, 0, ns >> 10);
++	return ret;
+ }
+ 
+ static struct clock_event_device clockevent = {
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index df912c8..29cf9f6 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -439,6 +439,8 @@ int lkl_cpu_acct_holdhist_snapshot(struct lkl_cpu_acct_holdhist *out);
+  * 42 munmap_total 43 munmap_lock 44 munmap_gather 45 munmap_zap
+  * 46 munmap_pgtables 47 munmap_tlbfinish 48 munmap_remove 49 munmap_hostops
+  * 50-53 reclaim_syscall/fault/kthread/other (aux = caller key; 0326)
++ * 54 timer_set 55 timer_shutdown (clockevent host timer calls)
++ * 56 bind_fiber_run 57 bind_fiber_handle (bind from the idle fiber; 0329)
+  * (0314/0318: native page-fault, clone and page-cache fault stages).  Host ops (12..16) are
+  * synchronous host calls made with the lease held.
+  */

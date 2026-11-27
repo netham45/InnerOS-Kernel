@@ -1,0 +1,59 @@
+ext_user: clear ->private on every page of a split group allocation
+
+post_alloc_hook() clears page->private only on the head page of a
+non-compound high-order allocation. After split_page() a tail page can
+still carry the counters of a freed slab (__free_slab() does not clear
+them), e.g. 0x1e0000 = inuse 0 / objects 30. The external-user file,
+shmem and anonymous group allocators publish those tails as folios;
+folio_buffers() then returned the stale word and __find_get_block_slow()
+faulted on it (fs/buffer.c:213). Clear ->private on every page.
+
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -1913,8 +1913,15 @@
+ 	if (!pages)
+ 		return NULL;
+ 	split_page(pages, LKL_EXT_USER_FILE_ORDER);
+-	for (i = 0; i < LKL_EXT_USER_FILE_PAGES; ++i)
++	/*
++	 * post_alloc_hook() clears ->private only on the head page of a
++	 * non-compound allocation; a tail may still hold a freed slab's
++	 * counters, which folio_buffers() would read as buffer heads.
++	 */
++	for (i = 0; i < LKL_EXT_USER_FILE_PAGES; ++i) {
++		set_page_private(pages + i, 0);
+ 		folios[i] = page_folio(pages + i);
++	}
+ 
+ 	for (i = 0; i < LKL_EXT_USER_FILE_PAGES; ++i) {
+ 		if (fgp_flags & FGP_ACCESSED)
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -3341,8 +3341,15 @@
+ 	if (!pages)
+ 		return -ENOMEM;
+ 	split_page(pages, LKL_EXT_USER_ANON_ORDER);
+-	for (index = 0; index < LKL_EXT_USER_ANON_PAGES; ++index)
++	/*
++	 * post_alloc_hook() clears ->private only on the head page of a
++	 * non-compound allocation; a tail may still hold a freed slab's
++	 * counters, which would alias the folio's swap entry.
++	 */
++	for (index = 0; index < LKL_EXT_USER_ANON_PAGES; ++index) {
++		set_page_private(pages + index, 0);
+ 		folios[index] = page_folio(pages + index);
++	}
+ 	for (index = 0; index < LKL_EXT_USER_ANON_PAGES; ++index) {
+ 		if (mem_cgroup_charge(folios[index], vma->vm_mm, GFP_KERNEL))
+ 			goto release;
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -1839,6 +1839,8 @@
+ 	split_page(pages, LKL_EXT_USER_SHMEM_ORDER);
+ 
+ 	for (i = 0; i < LKL_EXT_USER_SHMEM_PAGES; ++i) {
++		/* Only the head's ->private was cleared by the allocator. */
++		set_page_private(pages + i, 0);
+ 		folios[i] = page_folio(pages + i);
+ 		__folio_set_locked(folios[i]);
+ 		__folio_set_swapbacked(folios[i]);

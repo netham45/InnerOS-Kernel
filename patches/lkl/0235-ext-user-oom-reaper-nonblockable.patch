@@ -1,0 +1,57 @@
+From: Native-projection OOM reaper safety
+Subject: [PATCH] ext-user: leave managed mm teardown to blockable exit_mmap
+
+The OOM reaper invokes the nonblockable MMU notifier before unmapping the
+victim's anonymous PTEs. Native projections cannot be revoked without stopping
+their workers, so the ext-user notifier must refuse this invalidation. Avoid
+entering the reaper at all for a managed mm: the SIGKILL victim's normal
+blockable teardown must release native mappings before freeing the pages.
+Keep the reaper's bounded retries and MMF_OOM_SKIP path, rather than claiming
+that pinned native memory has already been freed. On a refused nonblockable
+start, the generic notifier dispatch still calls end; it never opened a native
+invalidation, so do not attempt to close one or fail the mm.
+
+--- a/mm/oom_kill.c
++++ b/mm/oom_kill.c
+@@ -46,6 +46,10 @@
+ #include <linux/mmu_notifier.h>
+ #include <linux/cred.h>
+ 
++#ifdef CONFIG_LKL_EXT_USER
++#include <asm/ext_user_mm.h>
++#endif
++
+ #include <asm/tlb.h>
+ #include "internal.h"
+ #include "slab.h"
+@@ -512,7 +516,16 @@ static bool __oom_reap_task_mm(struct mm_struct *mm)
+ 	struct vm_area_struct *vma;
+ 	bool ret = true;
+ 	VMA_ITERATOR(vmi, mm, 0);
+ 
++#ifdef CONFIG_LKL_EXT_USER
++	/* Native workers must be stopped before their mappings can be revoked.
++	 * The reaper cannot do that from a nonblockable notifier; the victim's
++	 * blockable exit_mmap will unmap the mm after native retirement instead.
++	 */
++	if (lkl_ext_user_mm_managed(mm))
++		return false;
++#endif
++
+ 	/*
+ 	 * Tell all users of get_user/copy_from_user etc... that the content
+ 	 * is no longer stable. No barriers really needed because unmapping
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -1734,6 +1734,11 @@ static void lkl_ext_user_invalidate_notifier_end(struct mmu_notifier *mn,
+ 	if (context->releasing_translation || !context->vmspace ||
+ 	    context->failed || context->dying || range->end <= range->start)
+ 		return;
++	/* The nonblockable start returned -EAGAIN without opening an
++	 * invalidation. mmu_notifier dispatch still invokes its end callback.
++	 */
++	if (!mmu_notifier_range_blockable(range))
++		return;
+ 	atomic64_inc(&context->uaccess_generation);
+ 	start = range->start & PAGE_MASK;
+ 	end = PAGE_ALIGN(range->end);

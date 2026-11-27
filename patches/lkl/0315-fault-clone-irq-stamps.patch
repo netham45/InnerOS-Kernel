@@ -1,0 +1,634 @@
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index 3bea4c7..879dd16 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -66,6 +66,7 @@ LKL_ENTRY_POINTS := lkl_start_kernel lkl_sys_halt lkl_syscall lkl_trigger_irq \
+ 	lkl_cpu_acct_runs_snapshot lkl_cpu_acct_holdhist_snapshot \
+ 	lkl_cpu_acct_phases_snapshot lkl_cpu_acct_ext_runs \
+ 	lkl_cpu_acct_idle_snapshot lkl_cpu_acct_longholds_snapshot \
++	lkl_cpu_acct_irqs_snapshot \
+ 	lkl_external_task_claim_init \
+ 	lkl_external_task_bind lkl_external_task_bind_diagnostic \
+ 	lkl_external_task_try_bind lkl_external_task_unbind \
+diff --git a/arch/lkl/include/asm/cpu_acct.h b/arch/lkl/include/asm/cpu_acct.h
+index 9f1593b..b414449 100644
+--- a/arch/lkl/include/asm/cpu_acct.h
++++ b/arch/lkl/include/asm/cpu_acct.h
+@@ -232,17 +232,67 @@ enum lkl_cpu_acct_phase {
+ 	LKL_CPU_ACCT_PH_OP_RELEASE,	/* ops: release (native vmspace) */
+ 	LKL_CPU_ACCT_PH_OP_OVERLAP,	/* ops: translation_overlap */
+ 	LKL_CPU_ACCT_PH_OP_ATTACH,	/* ops: attach */
++	/* Native page-fault entry (patch 0314). */
++	LKL_CPU_ACCT_PH_PF_TOTAL,	/* whole fault entry with the lease held */
++	LKL_CPU_ACCT_PH_PF_MMFAULT,	/* handle_mm_fault */
++	LKL_CPU_ACCT_PH_PF_POPULATE,	/* project_fault_page: populate_block */
++	LKL_CPU_ACCT_PH_PF_REHOME,	/* project_fault_page: rehome_block */
++	LKL_CPU_ACCT_PH_PF_LOOKUP,	/* project_fault_page: slot lookups */
++	LKL_CPU_ACCT_PH_PF_AROUND,	/* project_fault_around */
++	LKL_CPU_ACCT_PH_PF_FLUSH,	/* flush of pending ops before project */
++	LKL_CPU_ACCT_PH_PF_PROJECT,	/* project_ops of the fault (host op) */
++	LKL_CPU_ACCT_PH_PREFETCH_EXEC,	/* lkl_ext_user_prefetch_exec */
++	/* fork/clone of a managed mm (aux: VMAs / pages) */
++	LKL_CPU_ACCT_PH_CLONE_TOTAL,	/* copy_process */
++	LKL_CPU_ACCT_PH_CLONE_DUPMM,	/* dup_mmap (aux: parent map_count) */
++	LKL_CPU_ACCT_PH_CLONE_COPYPTE,	/* copy_page_range per VMA (aux: pages) */
++	LKL_CPU_ACCT_PH_CLONE_ANONFORK,	/* anon_vma_fork per VMA */
++	/* page-cache fault of a managed mm */
++	LKL_CPU_ACCT_PH_FILEMAP_FAULT,	/* filemap_fault (aux: 1 = major) */
++	LKL_CPU_ACCT_PH_FILEMAP_RA,	/* do_{sync,async}_mmap_readahead */
+ 	LKL_CPU_ACCT_PH_COUNT
+ };
+-#define LKL_CPU_ACCT_PH_SLOTS 20
++#define LKL_CPU_ACCT_PH_SLOTS 32
+ struct lkl_cpu_acct_phases {
+ 	u64 version;
+ 	u64 count[LKL_CPU_ACCT_PH_SLOTS];
+ 	u64 wall_tsc[LKL_CPU_ACCT_PH_SLOTS];
+ 	u64 off_tsc[LKL_CPU_ACCT_PH_SLOTS];
++	/* Longest single instance and the size of its work (aux: pages
++	 * touched/projected, ops, ...; phase specific, 0 when not recorded). */
++	u64 max_tsc[LKL_CPU_ACCT_PH_SLOTS];
++	u64 max_aux[LKL_CPU_ACCT_PH_SLOTS];
+ };
+ int lkl_cpu_acct_phases_snapshot(struct lkl_cpu_acct_phases *out);
+ 
++/*
++ * Hard-interrupt handlers and softirq vectors run on the lease (patch 0314).
++ * sirq_*: per softirq vector (0 HI, 1 TIMER, 2 NET_TX, 3 NET_RX, 4 BLOCK,
++ * 5 IRQ_POLL, 6 TASKLET, 7 SCHED, 8 HRTIMER, 9 RCU): runs, cycles, longest
++ * single run.  irq_*: per hardirq number (< 63; slot 63 = everything above),
++ * handler cycles; irq_exit_*: irq_exit() cycles (which include softirqs run
++ * inline on the way out).
++ */
++#define LKL_CPU_ACCT_SIRQS 10
++#define LKL_CPU_ACCT_IRQS 64
++struct lkl_cpu_acct_irqs {
++	u64 version;
++	u64 sirq_count[LKL_CPU_ACCT_SIRQS];
++	u64 sirq_tsc[LKL_CPU_ACCT_SIRQS];
++	u64 sirq_max[LKL_CPU_ACCT_SIRQS];
++	u64 irq_count[LKL_CPU_ACCT_IRQS];
++	u64 irq_tsc[LKL_CPU_ACCT_IRQS];
++	u64 irq_max[LKL_CPU_ACCT_IRQS];
++	u64 irq_exit_count, irq_exit_tsc, irq_exit_max;
++	/* IRQs deferred because the lease was busy: post -> delivery wait. */
++	u64 defer_count, defer_tsc, defer_max;
++};
++int lkl_cpu_acct_irqs_snapshot(struct lkl_cpu_acct_irqs *out);
++void lkl_cpu_acct_sirq_add(unsigned int vec, u64 cycles);
++void lkl_cpu_acct_irq_add(unsigned int irq, u64 cycles);
++void lkl_cpu_acct_irq_exit_add(u64 cycles);
++void lkl_cpu_acct_irq_defer_add(u64 cycles);
++
+ /*
+  * Lease idle while somebody waits: from a release that leaves a sleeper or a
+  * reservation to the next acquisition.  Index 0: the woken (reserved) sleeper
+@@ -310,6 +360,7 @@ int lkl_cpu_acct_longholds_snapshot(struct lkl_cpu_acct_longholds *out);
+ /* Cumulative off-CPU cycles of the current task (task struct field). */
+ u64 lkl_cpu_acct_off_total(void);
+ void lkl_cpu_acct_ph_add(unsigned int ph, u64 wall, u64 off);
++void lkl_cpu_acct_ph_add_aux(unsigned int ph, u64 wall, u64 off, u64 aux);
+ /* Charge the lease owner's time slice since the last slice to @prev. */
+ void lkl_cpu_acct_seg_switch(struct task_struct *prev, u64 now, int override);
+ /*
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+index 1c3b921..9213dfb 100644
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -43,6 +43,8 @@ struct lkl_cpu {
+ 	#define MAX_THREADS 1000000
+ 	unsigned int shutdown_gate;
+ 	bool irqs_pending;
++	/* TSC at which the oldest still undelivered deferred IRQ was posted. */
++	u64 irq_pend_tsc;
+ 	/* no of threads waiting the CPU */
+ 	unsigned int sleepers;
+ 	/*
+@@ -224,7 +226,7 @@ static void lkl_cpu_acct_ext_run_add(u64 cycles);
+  * out to be long can be broken down when it ends.  Capped; the overflow is
+  * counted.  Written under the lease, reset at hold begin.
+  */
+-#define LKL_CPU_ACCT_SLICE_LOG 256
++#define LKL_CPU_ACCT_SLICE_LOG 8192
+ struct lkl_cpu_acct_slice {
+ 	u64 tsc;
+ 	u32 key;
+@@ -295,13 +297,71 @@ u64 lkl_cpu_acct_off_total(void)
+ 	return current->thread.acct_off_total;
+ }
+ 
+-void lkl_cpu_acct_ph_add(unsigned int ph, u64 wall, u64 off)
++static int lkl_cpu_acct_copy(const void *src_, void *dst_, size_t size);
++
++void lkl_cpu_acct_ph_add_aux(unsigned int ph, u64 wall, u64 off, u64 aux)
+ {
+ 	if (ph >= LKL_CPU_ACCT_PH_SLOTS)
+ 		return;
+ 	cpu_acct_phases.count[ph]++;
+ 	cpu_acct_phases.wall_tsc[ph] += wall;
+ 	cpu_acct_phases.off_tsc[ph] += off;
++	if (wall > cpu_acct_phases.max_tsc[ph]) {
++		cpu_acct_phases.max_tsc[ph] = wall;
++		cpu_acct_phases.max_aux[ph] = aux;
++	}
++}
++
++void lkl_cpu_acct_ph_add(unsigned int ph, u64 wall, u64 off)
++{
++	lkl_cpu_acct_ph_add_aux(ph, wall, off, 0);
++}
++
++static struct lkl_cpu_acct_irqs cpu_acct_irqs = { .version = 1 };
++
++void lkl_cpu_acct_sirq_add(unsigned int vec, u64 cycles)
++{
++	if (vec >= LKL_CPU_ACCT_SIRQS)
++		return;
++	cpu_acct_irqs.sirq_count[vec]++;
++	cpu_acct_irqs.sirq_tsc[vec] += cycles;
++	if (cycles > cpu_acct_irqs.sirq_max[vec])
++		cpu_acct_irqs.sirq_max[vec] = cycles;
++}
++
++void lkl_cpu_acct_irq_add(unsigned int irq, u64 cycles)
++{
++	if (irq >= LKL_CPU_ACCT_IRQS)
++		irq = LKL_CPU_ACCT_IRQS - 1;
++	cpu_acct_irqs.irq_count[irq]++;
++	cpu_acct_irqs.irq_tsc[irq] += cycles;
++	if (cycles > cpu_acct_irqs.irq_max[irq])
++		cpu_acct_irqs.irq_max[irq] = cycles;
++}
++
++/* Deferred IRQs: posted while the lease was busy/reserved, delivered at the
++ * next put: how long they waited. */
++void lkl_cpu_acct_irq_defer_add(u64 cycles)
++{
++	cpu_acct_irqs.defer_count++;
++	cpu_acct_irqs.defer_tsc += cycles;
++	if (cycles > cpu_acct_irqs.defer_max)
++		cpu_acct_irqs.defer_max = cycles;
++}
++
++void lkl_cpu_acct_irq_exit_add(u64 cycles)
++{
++	cpu_acct_irqs.irq_exit_count++;
++	cpu_acct_irqs.irq_exit_tsc += cycles;
++	if (cycles > cpu_acct_irqs.irq_exit_max)
++		cpu_acct_irqs.irq_exit_max = cycles;
++}
++
++int lkl_cpu_acct_irqs_snapshot(struct lkl_cpu_acct_irqs *out)
++{
++	if (!out)
++		return -EINVAL;
++	return lkl_cpu_acct_copy(&cpu_acct_irqs, out, sizeof(*out));
+ }
+ 
+ /* cpu.lock held, cpu.owner still none: the outermost acquire. */
+@@ -422,7 +482,8 @@ static void lkl_cpu_acct_long_record(u64 held, unsigned int kind, u64 now)
+ 		.switches = cpu_acct_hold_switches,
+ 		.nslices = cpu_acct_slice_n, .dropped = cpu_acct_slice_dropped,
+ 		.end_tsc = now };
+-	struct lkl_cpu_acct_lh_ent folded[LKL_CPU_ACCT_LONGHOLD_ENTS * 2];
++	/* Static: too big for the stack; only used under the lease. */
++	static struct lkl_cpu_acct_lh_ent folded[64];
+ 	unsigned int nfolded = 0, i, j, slot, victim;
+ 	u64 covered = 0;
+ 
+@@ -868,6 +929,8 @@ retry:
+ 
+ 	while (cpu.irqs_pending && !irqs_disabled()) {
+ 		cpu.irqs_pending = false;
++		lkl_cpu_acct_irq_defer_add(lkl_cpu_acct_tsc() -
++					   cpu.irq_pend_tsc);
+ 		lkl_ops->mutex_unlock(cpu.lock);
+ 		run_irqs();
+ 		lkl_ops->mutex_lock(cpu.lock);
+@@ -1228,6 +1291,8 @@ int lkl_cpu_try_run_irq(int irq)
+ 		cpu.acct_hint = LKL_CPU_ACCT_HOLD_IRQ + 1;
+ 	if (!ret) {
+ 		set_irq_pending(irq);
++		if (!cpu.irqs_pending)
++			cpu.irq_pend_tsc = lkl_cpu_acct_tsc();
+ 		cpu.irqs_pending = true;
+ 	}
+ 	__cpu_try_get_unlock(ret, 1);
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+index fc070d9..0208cee 100644
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -4305,6 +4305,7 @@ static int lkl_ext_user_project_fault_page(struct mm_struct *mm,
+ 	unsigned long base = ALIGN_DOWN(page, LKL_EXT_USER_LAYOUT_GRANULE);
+ 	unsigned long cursor;
+ 	u32 missing = 0, count = 0;
++	u64 acct_t, acct_now, acct_pages = 0;
+ 	int error;
+ 
+ 	mmap_read_lock(mm);
+@@ -4320,7 +4321,12 @@ static int lkl_ext_user_project_fault_page(struct mm_struct *mm,
+ 		mmap_read_unlock(mm);
+ 		return -EFAULT;
+ 	}
++	acct_t = lkl_cpu_acct_tsc();
+ 	error = lkl_ext_user_populate_block(mm, base, page, &missing);
++	acct_now = lkl_cpu_acct_tsc();
++	lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_PF_POPULATE, acct_now - acct_t, 0,
++				hweight32(missing));
++	acct_t = acct_now;
+ 	if (error == -EINTR) {
+ 		mmap_read_unlock(mm);
+ 		return error;
+@@ -4328,6 +4334,9 @@ static int lkl_ext_user_project_fault_page(struct mm_struct *mm,
+ 	if (error)
+ 		goto fail;
+ 	error = lkl_ext_user_rehome_block(mm, base);
++	acct_now = lkl_cpu_acct_tsc();
++	lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_PF_REHOME, acct_now - acct_t, 0,
++				error ? 1 : 0);
+ 	/* An unrepresentable quartet is a fault in this mapping, not
+ 	 * corruption of the whole mm. */
+ 	if (error == -EOPNOTSUPP) {
+@@ -4337,6 +4346,7 @@ static int lkl_ext_user_project_fault_page(struct mm_struct *mm,
+ 	if (error)
+ 		goto fail;
+ scan:
++	acct_t = lkl_cpu_acct_tsc();
+ 	for (cursor = base; cursor < base + LKL_EXT_USER_LAYOUT_GRANULE;
+ 	     cursor += PAGE_SIZE) {
+ 		struct lkl_ext_user_projection operation;
+@@ -4374,10 +4384,29 @@ scan:
+ 		mmap_read_unlock(mm);
+ 		return -EFAULT;
+ 	}
++	acct_now = lkl_cpu_acct_tsc();
++	lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_PF_LOOKUP, acct_now - acct_t, 0,
++				count);
++	acct_t = acct_now;
+ 	lkl_ext_user_project_fault_around(mm, vma, base, operations, &count);
++	acct_now = lkl_cpu_acct_tsc();
++	lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_PF_AROUND, acct_now - acct_t, 0,
++				count);
++	acct_t = acct_now;
+ 	error = lkl_ext_user_flush_mm(mm);
+-	if (!error)
++	acct_now = lkl_cpu_acct_tsc();
++	lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_PF_FLUSH, acct_now - acct_t, 0, 0);
++	acct_t = acct_now;
++	if (!error) {
++		u32 i;
++
++		for (i = 0; i < count; i++)
++			acct_pages += operations[i].length >> PAGE_SHIFT;
+ 		error = lkl_ext_user_project_ops(mm, operations, count);
++		lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_PF_PROJECT,
++					lkl_cpu_acct_tsc() - acct_t, 0,
++					acct_pages);
++	}
+ fail:
+ 	mmap_read_unlock(mm);
+ 	if (error == -EAGAIN)
+@@ -4394,9 +4423,22 @@ fail:
+  * 50 MB browser/library text segment) must not be projected in one call under
+  * the CPU lease; the rest stays lazy and fault-around fills it on demand. */
+ #define LKL_EXT_USER_PREFETCH_QUARTETS 128U
++static void __lkl_ext_user_prefetch_exec(struct mm_struct *mm,
++	unsigned long start, unsigned long end);
+ 
+ void lkl_ext_user_prefetch_exec(struct mm_struct *mm,
+ 	unsigned long start, unsigned long end)
++{
++	u64 t0 = lkl_cpu_acct_tsc();
++
++	__lkl_ext_user_prefetch_exec(mm, start, end);
++	lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_PREFETCH_EXEC,
++		lkl_cpu_acct_tsc() - t0, 0,
++		end > start ? (end - start) >> PAGE_SHIFT : 0);
++}
++
++static void __lkl_ext_user_prefetch_exec(struct mm_struct *mm,
++	unsigned long start, unsigned long end)
+ {
+ 	unsigned int budget = LKL_EXT_USER_PREFETCH_QUARTETS;
+ 	struct lkl_ext_mm *context = mm->context.ext_user;
+@@ -5135,6 +5177,8 @@ retry:
+ 		fault = handle_mm_fault(vma, address & PAGE_MASK, fault_flags,
+ 					NULL);
+ 		mm_cycles = lkl_fault_tsc() - mm_start;
++		lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_PF_MMFAULT, mm_cycles, 0,
++					file_backed ? 1 : 0);
+ 		lkl_fault_profile.mm_fault_cycles += mm_cycles;
+ 		if (file_backed)
+ 			lkl_fault_profile.file_calls++;
+@@ -5219,6 +5263,9 @@ out_cpu:
+ 	{
+ 		u64 lease_cycles = lkl_fault_tsc() - fault_lease;
+ 
++		lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_PF_TOTAL, lease_cycles,
++					0, error_code);
++
+ 		lkl_fault_profile.lease_cycles += lease_cycles;
+ 		if (lease_cycles > lkl_fault_profile.max_lease_cycles)
+ 			lkl_fault_profile.max_lease_cycles = lease_cycles;
+diff --git a/arch/lkl/kernel/irq.c b/arch/lkl/kernel/irq.c
+index fdbabc3..25d553a 100644
+--- a/arch/lkl/kernel/irq.c
++++ b/arch/lkl/kernel/irq.c
+@@ -58,10 +58,17 @@ static void run_irq(int irq)
+ 	struct pt_regs *old_regs = set_irq_regs((struct pt_regs *)&dummy);
+ 
+ 	/* interrupt handlers need to run with interrupts disabled */
++	u64 t0, t1, t2;
++
+ 	local_irq_save(flags);
+ 	irq_enter();
++	t0 = lkl_cpu_acct_tsc();
+ 	generic_handle_irq(irq);
++	t1 = lkl_cpu_acct_tsc();
+ 	irq_exit();
++	t2 = lkl_cpu_acct_tsc();
++	lkl_cpu_acct_irq_add(irq, t1 - t0);
++	lkl_cpu_acct_irq_exit_add(t2 - t1);
+ 	set_irq_regs(old_regs);
+ 	local_irq_restore(flags);
+ }
+diff --git a/kernel/fork.c b/kernel/fork.c
+index 24e1db0..d967201 100644
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -89,6 +89,7 @@
+ #ifdef CONFIG_LKL_EXT_USER
+ #include <asm/ext_user.h>
+ #include <asm/ext_user_mm.h>
++#include <asm/cpu_acct.h>
+ #endif
+ #include <linux/signalfd.h>
+ #include <linux/uprobes.h>
+@@ -652,8 +653,41 @@ static void dup_mm_exe_file(struct mm_struct *mm, struct mm_struct *oldmm)
+ }
+ 
+ #ifdef CONFIG_MMU
++#ifdef CONFIG_LKL_EXT_USER
++/* Time one fork step of a managed mm (patch 0314); the value of expr is kept. */
++#define LKL_ACCT_CLONE_STEP(mm, ph, aux, expr) ({ \
++	bool _acct = lkl_ext_user_mm_managed(mm); \
++	u64 _t0 = _acct ? lkl_cpu_acct_tsc() : 0; \
++	__typeof__(expr) _r = (expr); \
++	if (_acct) \
++		lkl_cpu_acct_ph_add_aux((ph), lkl_cpu_acct_tsc() - _t0, 0, \
++					(aux)); \
++	_r; })
++#else
++#define LKL_ACCT_CLONE_STEP(mm, ph, aux, expr) (expr)
++#endif
++
++static __latent_entropy int __dup_mmap(struct mm_struct *mm,
++					struct mm_struct *oldmm);
++
+ static __latent_entropy int dup_mmap(struct mm_struct *mm,
+ 					struct mm_struct *oldmm)
++{
++#ifdef CONFIG_LKL_EXT_USER
++	if (lkl_ext_user_mm_managed(oldmm)) {
++		u64 t0 = lkl_cpu_acct_tsc();
++		int ret = __dup_mmap(mm, oldmm);
++
++		lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_CLONE_DUPMM,
++			lkl_cpu_acct_tsc() - t0, 0, oldmm->map_count);
++		return ret;
++	}
++#endif
++	return __dup_mmap(mm, oldmm);
++}
++
++static __latent_entropy int __dup_mmap(struct mm_struct *mm,
++					struct mm_struct *oldmm)
+ {
+ 	struct vm_area_struct *mpnt, *tmp;
+ 	int retval;
+@@ -733,7 +767,9 @@ static __latent_entropy int dup_mmap(struct mm_struct *mm,
+ 			 * copy page for current vma.
+ 			 */
+ 			tmp->anon_vma = NULL;
+-		} else if (anon_vma_fork(tmp, mpnt))
++		} else if (LKL_ACCT_CLONE_STEP(oldmm, LKL_CPU_ACCT_PH_CLONE_ANONFORK,
++					       vma_pages(mpnt),
++					       anon_vma_fork(tmp, mpnt)))
+ 			goto fail_nomem_anon_vma_fork;
+ 		/* The managed-mm lock is internal residency, not guest mlockall state. */
+ #ifdef CONFIG_LKL_EXT_USER
+@@ -774,7 +810,9 @@ static __latent_entropy int dup_mmap(struct mm_struct *mm,
+ 		}
+ 
+ 		if (!(tmp->vm_flags & VM_WIPEONFORK))
+-			retval = copy_page_range(tmp, mpnt);
++			retval = LKL_ACCT_CLONE_STEP(oldmm,
++				LKL_CPU_ACCT_PH_CLONE_COPYPTE, vma_pages(mpnt),
++				copy_page_range(tmp, mpnt));
+ 
+ 		if (retval) {
+ 			mpnt = vma_next(&vmi);
+@@ -2172,11 +2210,36 @@ static void rv_task_fork(struct task_struct *p)
+  * parts of the process environment (as per the clone
+  * flags). The actual kick-off is left to the caller.
+  */
++static __latent_entropy struct task_struct *__copy_process(
++					struct pid *pid,
++					int trace,
++					int node,
++					struct kernel_clone_args *args);
++
+ __latent_entropy struct task_struct *copy_process(
+ 					struct pid *pid,
+ 					int trace,
+ 					int node,
+ 					struct kernel_clone_args *args)
++{
++#ifdef CONFIG_LKL_EXT_USER
++	if (current->mm && lkl_ext_user_mm_managed(current->mm)) {
++		u64 t0 = lkl_cpu_acct_tsc();
++		struct task_struct *p = __copy_process(pid, trace, node, args);
++
++		lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_CLONE_TOTAL,
++			lkl_cpu_acct_tsc() - t0, 0, current->mm->map_count);
++		return p;
++	}
++#endif
++	return __copy_process(pid, trace, node, args);
++}
++
++static __latent_entropy struct task_struct *__copy_process(
++					struct pid *pid,
++					int trace,
++					int node,
++					struct kernel_clone_args *args)
+ {
+ 	int pidfd = -1, retval;
+ 	struct task_struct *p;
+diff --git a/kernel/softirq.c b/kernel/softirq.c
+index d082e78..ba8d62c 100644
+--- a/kernel/softirq.c
++++ b/kernel/softirq.c
+@@ -33,6 +33,9 @@
+ 
+ #define CREATE_TRACE_POINTS
+ #include <trace/events/irq.h>
++#ifdef CONFIG_LKL
++#include <asm/cpu_acct.h>
++#endif
+ 
+ /*
+    - No shared variables, all the data are CPU local.
+@@ -551,7 +554,17 @@ restart:
+ 		kstat_incr_softirqs_this_cpu(vec_nr);
+ 
+ 		trace_softirq_entry(vec_nr);
++#ifdef CONFIG_LKL
++		{
++			u64 acct_t0 = lkl_cpu_acct_tsc();
++
++			h->action();
++			lkl_cpu_acct_sirq_add(vec_nr,
++					      lkl_cpu_acct_tsc() - acct_t0);
++		}
++#else
+ 		h->action();
++#endif
+ 		trace_softirq_exit(vec_nr);
+ 		if (unlikely(prev_count != preempt_count())) {
+ 			pr_err("huh, entered softirq %u %s %p with preempt_count %08x, exited with %08x?\n",
+diff --git a/mm/filemap.c b/mm/filemap.c
+index a77a60b..e0ff604 100644
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -62,6 +62,7 @@
+ #include <asm/mman.h>
+ #ifdef CONFIG_LKL_EXT_USER
+ #include <asm/ext_user_mm.h>
++#include <asm/cpu_acct.h>
+ #include <asm/lkl_quartet.h>
+ #endif
+ 
+@@ -3403,7 +3404,33 @@ static vm_fault_t filemap_fault_recheck_pte_none(struct vm_fault *vmf)
+  *
+  * Return: bitwise-OR of %VM_FAULT_ codes.
+  */
++/* Time the readahead of a managed mm's fault (patch 0314). */
++#define LKL_ACCT_FILEMAP_RA(vmf, expr) ({ \
++	bool _acct = lkl_ext_user_mm_managed((vmf)->vma->vm_mm); \
++	u64 _t0 = _acct ? lkl_cpu_acct_tsc() : 0; \
++	__typeof__(expr) _r = (expr); \
++	if (_acct) \
++		lkl_cpu_acct_ph_add((LKL_CPU_ACCT_PH_FILEMAP_RA), \
++				    lkl_cpu_acct_tsc() - _t0, 0); \
++	_r; })
++
++static vm_fault_t __filemap_fault(struct vm_fault *vmf);
++
+ vm_fault_t filemap_fault(struct vm_fault *vmf)
++{
++	bool acct = lkl_ext_user_mm_managed(vmf->vma->vm_mm);
++	u64 t0 = acct ? lkl_cpu_acct_tsc() : 0;
++	vm_fault_t ret = __filemap_fault(vmf);
++
++	if (acct)
++		lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_FILEMAP_FAULT,
++			lkl_cpu_acct_tsc() - t0, 0,
++			(ret & VM_FAULT_MAJOR) ? 1 : 0);
++	return ret;
++}
++EXPORT_SYMBOL(filemap_fault);
++
++static vm_fault_t __filemap_fault(struct vm_fault *vmf)
+ {
+ 	int error;
+ 	struct file *file = vmf->vma->vm_file;
+@@ -3431,7 +3458,8 @@ vm_fault_t filemap_fault(struct vm_fault *vmf)
+ 		 * the lock.
+ 		 */
+ 		if (!(vmf->flags & FAULT_FLAG_TRIED))
+-			fpin = do_async_mmap_readahead(vmf, folio);
++			fpin = LKL_ACCT_FILEMAP_RA(vmf,
++				do_async_mmap_readahead(vmf, folio));
+ 		if (unlikely(!folio_test_uptodate(folio))) {
+ 			filemap_invalidate_lock_shared(mapping);
+ 			mapping_locked = true;
+@@ -3445,7 +3473,7 @@ vm_fault_t filemap_fault(struct vm_fault *vmf)
+ 		count_vm_event(PGMAJFAULT);
+ 		count_memcg_event_mm(vmf->vma->vm_mm, PGMAJFAULT);
+ 		ret = VM_FAULT_MAJOR;
+-		fpin = do_sync_mmap_readahead(vmf);
++		fpin = LKL_ACCT_FILEMAP_RA(vmf, do_sync_mmap_readahead(vmf));
+ retry_find:
+ 		/*
+ 		 * See comment in filemap_create_folio() why we need
+@@ -3562,7 +3590,6 @@ out_retry:
+ 		fput(fpin);
+ 	return ret | VM_FAULT_RETRY;
+ }
+-EXPORT_SYMBOL(filemap_fault);
+ 
+ static bool filemap_map_pmd(struct vm_fault *vmf, struct folio *folio,
+ 		pgoff_t start)
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index ed6c2e2..626de32 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -417,15 +417,23 @@ int lkl_cpu_acct_holdhist_snapshot(struct lkl_cpu_acct_holdhist *out);
+  * with the lease.  Slots: 0 exit_pre 1 exit_mm 2 exit_files 3 exit_notify
+  * 4 mm_notifier_release 5 mm_unmap 6 mm_pgtables 7 mm_vmas 8 madv_total
+  * 9 madv_prep 10 madv_zap 11 madv_proj 12 op_project 13 op_inval_end
+- * 14 op_release 15 op_overlap 16 op_attach.  Host ops (12..16) are
++ * 14 op_release 15 op_overlap 16 op_attach 17 pf_total 18 pf_mmfault
++ * 19 pf_populate 20 pf_rehome 21 pf_lookup 22 pf_around 23 pf_flush
++ * 24 pf_project 25 prefetch_exec 26 clone_total 27 clone_dupmm
++ * 28 clone_copypte 29 clone_anonfork 30 filemap_fault 31 filemap_ra
++ * (0314: native page-fault, clone and page-cache fault stages).  Host ops (12..16) are
+  * synchronous host calls made with the lease held.
+  */
+-#define LKL_CPU_ACCT_PH_SLOTS 20
++#define LKL_CPU_ACCT_PH_SLOTS 32
+ struct lkl_cpu_acct_phases {
+ 	uint64_t version;	/* 1 */
+ 	uint64_t count[LKL_CPU_ACCT_PH_SLOTS];
+ 	uint64_t wall_tsc[LKL_CPU_ACCT_PH_SLOTS];
+ 	uint64_t off_tsc[LKL_CPU_ACCT_PH_SLOTS];
++	/* Longest single instance of each phase and its work size (pages,
++	 * ops...; phase specific, 0 when not recorded). */
++	uint64_t max_tsc[LKL_CPU_ACCT_PH_SLOTS];
++	uint64_t max_aux[LKL_CPU_ACCT_PH_SLOTS];
+ };
+ int lkl_cpu_acct_phases_snapshot(struct lkl_cpu_acct_phases *out);
+ 
+@@ -493,6 +501,31 @@ struct lkl_cpu_acct_longholds {
+ };
+ int lkl_cpu_acct_longholds_snapshot(struct lkl_cpu_acct_longholds *out);
+ 
++/*
++ * Hardirq handlers and softirq vectors (patch 0314): runs, cycles and the
++ * longest single run per softirq vector (0 HI 1 TIMER 2 NET_TX 3 NET_RX
++ * 4 BLOCK 5 IRQ_POLL 6 TASKLET 7 SCHED 8 HRTIMER 9 RCU) and per hardirq number
++ * (slot 63 = all higher numbers); irq_exit_* is irq_exit() including the
++ * softirqs it runs inline.
++ */
++#define LKL_CPU_ACCT_IRQS_DECLARED_BY_KERNEL 1
++#define LKL_CPU_ACCT_SIRQS 10
++#define LKL_CPU_ACCT_IRQS 64
++struct lkl_cpu_acct_irqs {
++	uint64_t version;	/* 1 */
++	uint64_t sirq_count[LKL_CPU_ACCT_SIRQS];
++	uint64_t sirq_tsc[LKL_CPU_ACCT_SIRQS];
++	uint64_t sirq_max[LKL_CPU_ACCT_SIRQS];
++	uint64_t irq_count[LKL_CPU_ACCT_IRQS];
++	uint64_t irq_tsc[LKL_CPU_ACCT_IRQS];
++	uint64_t irq_max[LKL_CPU_ACCT_IRQS];
++	uint64_t irq_exit_count, irq_exit_tsc, irq_exit_max;
++	/* IRQs deferred because the lease was busy or reserved: wait from the
++	 * trigger to the delivery at the next lease release. */
++	uint64_t defer_count, defer_tsc, defer_max;
++};
++int lkl_cpu_acct_irqs_snapshot(struct lkl_cpu_acct_irqs *out);
++
+ #ifdef __cplusplus
+ }
+ #endif

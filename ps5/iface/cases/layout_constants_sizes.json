@@ -1,0 +1,649 @@
+{
+  "family": "layout_constants_sizes",
+  "firmware": "10.60",
+  "cases": [
+    {
+      "id": "kabi.constant.LDT_MAX",
+      "kind": "constant",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_constant / IFACE_SHARED_LDT",
+      "binding": {
+        "id": "kabi.constant.LDT_MAX",
+        "address": "0x1aa2018",
+        "address_space": "data",
+        "c_type": "int32_t"
+      },
+      "invariant": "Must compare independent kernel-owned source/type against the selected live binding; a range, non-null or initialized bit is not sufficient.",
+      "setup": "No target resource acquired until an independently typed source with safe ownership and lifecycle is proven.",
+      "cleanup": "No target state changed.",
+      "execution": "NOT_IMPLEMENTED",
+      "prerequisite_ids": [
+        "helpers.kernel_sysctlbyname"
+      ],
+      "reason": "helpers.kernel_sysctlbyname (unproven): no independently qualified kernel-buffer value or target object identity oracle rejects another plausible in-range scalar/initialized object."
+    },
+    {
+      "id": "kabi.constant.LKL_KICK_SIG",
+      "kind": "constant",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout",
+      "binding": {
+        "id": "kabi.constant.LKL_KICK_SIG",
+        "value": 126
+      },
+      "invariant": "No safe independent runtime observation of LKL_KICK_SIG is implemented; comparing the emitted survey constant with a local copy would be tautological.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_KABI_CONSTANT_LKL_KICK_SIG",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "kabi.constant.MAXCOMLEN",
+      "kind": "constant",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout",
+      "binding": {
+        "id": "kabi.constant.MAXCOMLEN",
+        "value": 31
+      },
+      "invariant": "No safe independent runtime observation of MAXCOMLEN is implemented; comparing the emitted survey constant with a local copy would be tautological.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_KABI_CONSTANT_MAXCOMLEN",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "kabi.constant.PCATCH",
+      "kind": "constant",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout",
+      "binding": {
+        "id": "kabi.constant.PCATCH",
+        "value": 4096
+      },
+      "invariant": "No safe independent runtime observation of PCATCH is implemented; comparing the emitted survey constant with a local copy would be tautological.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_KABI_CONSTANT_PCATCH",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "kabi.constant.PCB_FULL_IRET",
+      "kind": "constant",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout",
+      "binding": {
+        "id": "kabi.constant.PCB_FULL_IRET",
+        "value": 1
+      },
+      "invariant": "No safe independent runtime observation of PCB_FULL_IRET is implemented; comparing the emitted survey constant with a local copy would be tautological.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_KABI_CONSTANT_PCB_FULL_IRET",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "kabi.constant.PS_NOCLDWAIT",
+      "kind": "constant",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout",
+      "binding": {
+        "id": "kabi.constant.PS_NOCLDWAIT",
+        "value": 1
+      },
+      "invariant": "No safe independent runtime observation of PS_NOCLDWAIT is implemented; comparing the emitted survey constant with a local copy would be tautological.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_KABI_CONSTANT_PS_NOCLDWAIT",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "kabi.constant.P_HADTHREADS",
+      "kind": "constant",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout",
+      "binding": {
+        "id": "kabi.constant.P_HADTHREADS",
+        "value": 128
+      },
+      "invariant": "No safe independent runtime observation of P_HADTHREADS is implemented; comparing the emitted survey constant with a local copy would be tautological.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_KABI_CONSTANT_P_HADTHREADS",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "kabi.constant.SA_NODEFER",
+      "kind": "constant",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout",
+      "binding": {
+        "id": "kabi.constant.SA_NODEFER",
+        "value": 16
+      },
+      "invariant": "No safe independent runtime observation of SA_NODEFER is implemented; comparing the emitted survey constant with a local copy would be tautological.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_KABI_CONSTANT_SA_NODEFER",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "kabi.constant.SO_RCV",
+      "kind": "constant",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout",
+      "binding": {
+        "id": "kabi.constant.SO_RCV",
+        "value": 1
+      },
+      "invariant": "No safe independent runtime observation of SO_RCV is implemented; comparing the emitted survey constant with a local copy would be tautological.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_KABI_CONSTANT_SO_RCV",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "kabi.constant.SO_SND",
+      "kind": "constant",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout",
+      "binding": {
+        "id": "kabi.constant.SO_SND",
+        "value": 2
+      },
+      "invariant": "No safe independent runtime observation of SO_SND is implemented; comparing the emitted survey constant with a local copy would be tautological.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_KABI_CONSTANT_SO_SND",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "kabi.constant.SRQ_HOLDTD",
+      "kind": "constant",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout",
+      "binding": {
+        "id": "kabi.constant.SRQ_HOLDTD",
+        "value": 0
+      },
+      "invariant": "No safe independent runtime observation of SRQ_HOLDTD is implemented; comparing the emitted survey constant with a local copy would be tautological.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_KABI_CONSTANT_SRQ_HOLDTD",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "kabi.constant.SYSENT_NARG_SIZE",
+      "kind": "constant",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout",
+      "binding": {
+        "id": "kabi.constant.SYSENT_NARG_SIZE",
+        "value": 4
+      },
+      "invariant": "No safe independent runtime observation of SYSENT_NARG_SIZE is implemented; comparing the emitted survey constant with a local copy would be tautological.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_KABI_CONSTANT_SYSENT_NARG_SIZE",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "kabi.constant.SY_THR_STATIC",
+      "kind": "constant",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout",
+      "binding": {
+        "id": "kabi.constant.SY_THR_STATIC",
+        "value": 1
+      },
+      "invariant": "No safe independent runtime observation of SY_THR_STATIC is implemented; comparing the emitted survey constant with a local copy would be tautological.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_KABI_CONSTANT_SY_THR_STATIC",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "kabi.constant.TDP_EXECVMSPC",
+      "kind": "constant",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout",
+      "binding": {
+        "id": "kabi.constant.TDP_EXECVMSPC",
+        "value": 1073741824
+      },
+      "invariant": "No safe independent runtime observation of TDP_EXECVMSPC is implemented; comparing the emitted survey constant with a local copy would be tautological.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_KABI_CONSTANT_TDP_EXECVMSPC",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "kabi.constant.TDS_CAN_RUN",
+      "kind": "constant",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout",
+      "binding": {
+        "id": "kabi.constant.TDS_CAN_RUN",
+        "value": 2
+      },
+      "invariant": "No safe independent runtime observation of TDS_CAN_RUN is implemented; comparing the emitted survey constant with a local copy would be tautological.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_KABI_CONSTANT_TDS_CAN_RUN",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "kabi.constant.TF_HASSEGS",
+      "kind": "constant",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout",
+      "binding": {
+        "id": "kabi.constant.TF_HASSEGS",
+        "value": 1
+      },
+      "invariant": "No safe independent runtime observation of TF_HASSEGS is implemented; comparing the emitted survey constant with a local copy would be tautological.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_KABI_CONSTANT_TF_HASSEGS",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "kabi.constant.T_PAGEFLT",
+      "kind": "constant",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout",
+      "binding": {
+        "id": "kabi.constant.T_PAGEFLT",
+        "value": 12
+      },
+      "invariant": "No safe independent runtime observation of T_PAGEFLT is implemented; comparing the emitted survey constant with a local copy would be tautological.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_KABI_CONSTANT_T_PAGEFLT",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "kabi.constant.UCODESEL",
+      "kind": "constant",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_constant / IFACE_SHARED_SELECTOR",
+      "binding": {
+        "id": "kabi.constant.UCODESEL",
+        "value": 67
+      },
+      "invariant": "Compare typed selector or LDT maximum with independently addressable live DATA/entering user trapframe.",
+      "setup": "Enter with real td/user trapframe and independently relocated DATA; read typed live selector or LDT scalar.",
+      "cleanup": "Read-only; no acquired resources or mutated return values.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_KABI_CONSTANT_UCODESEL",
+      "dependencies": [
+        {
+          "id": "kabi.offset.thread.td_frame",
+          "offset": 1120
+        },
+        {
+          "id": "kabi.offset.trapframe.tf_cs",
+          "offset": 240
+        }
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "kabi.offset.thread.td_frame",
+        "kabi.offset.trapframe.tf_cs",
+        "symbol._udatasel",
+        "symbol._ufssel",
+        "symbol._ugssel"
+      ]
+    },
+    {
+      "id": "kabi.constant.UDATASEL",
+      "kind": "constant",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_constant / IFACE_SHARED_SELECTOR",
+      "binding": {
+        "id": "kabi.constant.UDATASEL",
+        "value": 59
+      },
+      "invariant": "Compare typed selector or LDT maximum with independently addressable live DATA/entering user trapframe.",
+      "setup": "Enter with real td/user trapframe and independently relocated DATA; read typed live selector or LDT scalar.",
+      "cleanup": "Read-only; no acquired resources or mutated return values.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_KABI_CONSTANT_UDATASEL",
+      "dependencies": [
+        {
+          "id": "symbol._udatasel",
+          "address": "0x3a1c214",
+          "address_space": "data",
+          "c_type": "int32_t"
+        }
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "kabi.offset.thread.td_frame",
+        "kabi.offset.trapframe.tf_cs",
+        "symbol._udatasel",
+        "symbol._ufssel",
+        "symbol._ugssel"
+      ]
+    },
+    {
+      "id": "kabi.constant.UFSSEL",
+      "kind": "constant",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_constant / IFACE_SHARED_SELECTOR",
+      "binding": {
+        "id": "kabi.constant.UFSSEL",
+        "value": 19
+      },
+      "invariant": "Compare typed selector or LDT maximum with independently addressable live DATA/entering user trapframe.",
+      "setup": "Enter with real td/user trapframe and independently relocated DATA; read typed live selector or LDT scalar.",
+      "cleanup": "Read-only; no acquired resources or mutated return values.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_KABI_CONSTANT_UFSSEL",
+      "dependencies": [
+        {
+          "id": "symbol._ufssel",
+          "address": "0x3a1c218",
+          "address_space": "data",
+          "c_type": "int32_t"
+        }
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "kabi.offset.thread.td_frame",
+        "kabi.offset.trapframe.tf_cs",
+        "symbol._udatasel",
+        "symbol._ufssel",
+        "symbol._ugssel"
+      ]
+    },
+    {
+      "id": "kabi.constant.UGSSEL",
+      "kind": "constant",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_constant / IFACE_SHARED_SELECTOR",
+      "binding": {
+        "id": "kabi.constant.UGSSEL",
+        "value": 27
+      },
+      "invariant": "Compare typed selector or LDT maximum with independently addressable live DATA/entering user trapframe.",
+      "setup": "Enter with real td/user trapframe and independently relocated DATA; read typed live selector or LDT scalar.",
+      "cleanup": "Read-only; no acquired resources or mutated return values.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_KABI_CONSTANT_UGSSEL",
+      "dependencies": [
+        {
+          "id": "symbol._ugssel",
+          "address": "0x3a1c21c",
+          "address_space": "data",
+          "c_type": "int32_t"
+        }
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "kabi.offset.thread.td_frame",
+        "kabi.offset.trapframe.tf_cs",
+        "symbol._udatasel",
+        "symbol._ufssel",
+        "symbol._ugssel"
+      ]
+    },
+    {
+      "id": "kabi.constant.UIO_SYSSPACE",
+      "kind": "constant",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout",
+      "binding": {
+        "id": "kabi.constant.UIO_SYSSPACE",
+        "value": 1
+      },
+      "invariant": "No safe independent runtime observation of UIO_SYSSPACE is implemented; comparing the emitted survey constant with a local copy would be tautological.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_KABI_CONSTANT_UIO_SYSSPACE",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "kabi.size.callout",
+      "kind": "size",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout",
+      "binding": {
+        "id": "kabi.size.callout",
+        "value": 64,
+        "value_semantics": "operational_abi_extent"
+      },
+      "invariant": "No independent live adjacent-object extent or bounded API write-extent observation is implemented for callout. A local sizeof or surveyed allocation size is not a runtime size test.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_KABI_SIZE_CALLOUT",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "kabi.size.fork_req",
+      "kind": "size",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout",
+      "binding": {
+        "id": "kabi.size.fork_req",
+        "value": 48,
+        "value_semantics": "operational_abi_extent"
+      },
+      "invariant": "No independent live adjacent-object extent or bounded API write-extent observation is implemented for fork_req. A local sizeof or surveyed allocation size is not a runtime size test.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_KABI_SIZE_FORK_REQ",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "kabi.size.iovec",
+      "kind": "size",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout",
+      "binding": {
+        "id": "kabi.size.iovec",
+        "value": 16,
+        "value_semantics": "operational_abi_extent"
+      },
+      "invariant": "No independent live adjacent-object extent or bounded API write-extent observation is implemented for iovec. A local sizeof or surveyed allocation size is not a runtime size test.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_KABI_SIZE_IOVEC",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "kabi.size.msghdr",
+      "kind": "size",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout",
+      "binding": {
+        "id": "kabi.size.msghdr",
+        "value": 48,
+        "value_semantics": "operational_abi_extent"
+      },
+      "invariant": "No independent live adjacent-object extent or bounded API write-extent observation is implemented for msghdr. A local sizeof or surveyed allocation size is not a runtime size test.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_KABI_SIZE_MSGHDR",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "kabi.size.mtx",
+      "kind": "size",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout",
+      "binding": {
+        "id": "kabi.size.mtx",
+        "value": 32,
+        "value_semantics": "operational_abi_extent"
+      },
+      "invariant": "No independent live adjacent-object extent or bounded API write-extent observation is implemented for mtx. A local sizeof or surveyed allocation size is not a runtime size test.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_KABI_SIZE_MTX",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "kabi.size.sigaction",
+      "kind": "size",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout",
+      "binding": {
+        "id": "kabi.size.sigaction",
+        "value": 32,
+        "value_semantics": "operational_abi_extent"
+      },
+      "invariant": "No independent live adjacent-object extent or bounded API write-extent observation is implemented for sigaction. A local sizeof or surveyed allocation size is not a runtime size test.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_KABI_SIZE_SIGACTION",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "kabi.size.sockaddr_in",
+      "kind": "size",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout",
+      "binding": {
+        "id": "kabi.size.sockaddr_in",
+        "value": 16,
+        "value_semantics": "operational_abi_extent"
+      },
+      "invariant": "No independent live adjacent-object extent or bounded API write-extent observation is implemented for sockaddr_in. A local sizeof or surveyed allocation size is not a runtime size test.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_KABI_SIZE_SOCKADDR_IN",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "kabi.size.sockaddr_in6",
+      "kind": "size",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout",
+      "binding": {
+        "id": "kabi.size.sockaddr_in6",
+        "value": 28,
+        "value_semantics": "operational_abi_extent"
+      },
+      "invariant": "No independent live adjacent-object extent or bounded API write-extent observation is implemented for sockaddr_in6. A local sizeof or surveyed allocation size is not a runtime size test.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_KABI_SIZE_SOCKADDR_IN6",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "kabi.size.sockaddr_storage",
+      "kind": "size",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout",
+      "binding": {
+        "id": "kabi.size.sockaddr_storage",
+        "value": 128,
+        "value_semantics": "operational_abi_extent"
+      },
+      "invariant": "No independent live adjacent-object extent or bounded API write-extent observation is implemented for sockaddr_storage. A local sizeof or surveyed allocation size is not a runtime size test.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_KABI_SIZE_SOCKADDR_STORAGE",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "kabi.size.sx",
+      "kind": "size",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout",
+      "binding": {
+        "id": "kabi.size.sx",
+        "value": 32,
+        "value_semantics": "operational_abi_extent"
+      },
+      "invariant": "No independent live adjacent-object extent or bounded API write-extent observation is implemented for sx. A local sizeof or surveyed allocation size is not a runtime size test.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_KABI_SIZE_SX",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "kabi.size.syscall_args",
+      "kind": "size",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout",
+      "binding": {
+        "id": "kabi.size.syscall_args",
+        "value": 88,
+        "value_semantics": "operational_abi_extent"
+      },
+      "invariant": "No independent live adjacent-object extent or bounded API write-extent observation is implemented for syscall_args. A local sizeof or surveyed allocation size is not a runtime size test.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_KABI_SIZE_SYSCALL_ARGS",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "kabi.size.sysent",
+      "kind": "size",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout",
+      "binding": {
+        "id": "kabi.size.sysent",
+        "value": 48,
+        "value_semantics": "operational_abi_extent"
+      },
+      "invariant": "No independent live adjacent-object extent or bounded API write-extent observation is implemented for sysent. A local sizeof or surveyed allocation size is not a runtime size test.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_KABI_SIZE_SYSENT",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "kabi.size.trapframe",
+      "kind": "size",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout",
+      "binding": {
+        "id": "kabi.size.trapframe",
+        "value": 272,
+        "value_semantics": "operational_abi_extent"
+      },
+      "invariant": "No independent live adjacent-object extent or bounded API write-extent observation is implemented for trapframe. A local sizeof or surveyed allocation size is not a runtime size test.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_KABI_SIZE_TRAPFRAME",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "kabi.size.uio",
+      "kind": "size",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout",
+      "binding": {
+        "id": "kabi.size.uio",
+        "value": 48,
+        "value_semantics": "operational_abi_extent"
+      },
+      "invariant": "No independent live adjacent-object extent or bounded API write-extent observation is implemented for uio. A local sizeof or surveyed allocation size is not a runtime size test.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_KABI_SIZE_UIO",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    },
+    {
+      "id": "kabi.size.vm_page",
+      "kind": "size",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout",
+      "binding": {
+        "id": "kabi.size.vm_page",
+        "value": 120,
+        "value_semantics": "operational_abi_extent"
+      },
+      "invariant": "No independent live adjacent-object extent or bounded API write-extent observation is implemented for vm_page. A local sizeof or surveyed allocation size is not a runtime size test.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "macro": "PS5_CASE_DATA_KABI_SIZE_VM_PAGE",
+      "static_proof": "Production _Static_assert validates a compile-local typed constant/operand domain; not a live PS5 observation or console PASS."
+    }
+  ],
+  "requires_families": [
+    "layout_proc_thread"
+  ]
+}

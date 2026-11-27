@@ -1,0 +1,14 @@
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index 74c55fe..34db26e 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -108,7 +108,8 @@ LKL_ENTRY_POINTS += \
+ 	lkl_ext_user_page_fault lkl_ext_user_fault_batch \
+ 	lkl_ext_user_fetch_instruction \
+ 	lkl_ext_user_copy_from_task lkl_ext_user_page_backing \
+-	lkl_ext_user_page_state \
++	lkl_ext_user_page_state lkl_ext_user_vma_snapshot \
++	lkl_ext_user_stack_window \
+ 	lkl_ext_user_take_lifecycle lkl_ext_user_lifecycle_started \
+ 	lkl_ext_user_exec \
+ 	lkl_ext_user_vfork_complete

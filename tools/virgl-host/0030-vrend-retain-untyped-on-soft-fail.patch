@@ -1,0 +1,377 @@
+From: WaylandBridge.VenusImport
+Subject: [PATCH] vrend: retain failed Venus typing and skip unavailable sampler views
+
+---
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -676,6 +676,7 @@
+    // for elements of `views` and 'samplers' indicated by set dirty bits:
+    // texture-to-texture-unit binding is needed before next draw
+    uint32_t dirty_mask;
++   uint32_t venus_skip_mask;
+ 
+    // only used for gles host contexts to emulate textureQueryLevels().
+    // compact array corresponding only to valid elements of `views`, with length
+@@ -751,6 +752,9 @@
+ 
+    GLuint prog_ids[PIPE_SHADER_TYPES];
+    struct vrend_shader_view views[PIPE_SHADER_TYPES];
++   /* No heap allocation on a failed Venus view; scoped to this subcontext. */
++   uint32_t venus_skipped_views[64];
++   uint32_t venus_skipped_view_count;
+ 
+    struct vrend_constants consts[PIPE_SHADER_TYPES];
+    bool const_dirty[PIPE_SHADER_TYPES];
+@@ -891,6 +895,38 @@
+    struct hash_table *active_markers;
+ #endif
+ };
++
++static bool vrend_venus_skipped_view(struct vrend_context *ctx, uint32_t handle)
++{
++   for (uint32_t i = 0; i < ctx->sub->venus_skipped_view_count; i++)
++      if (ctx->sub->venus_skipped_views[i] == handle)
++         return true;
++   return false;
++}
++
++static bool vrend_venus_record_skipped_view(struct vrend_context *ctx, uint32_t handle)
++{
++   if (!handle)
++      return false;
++   if (vrend_venus_skipped_view(ctx, handle))
++      return true;
++   if (ctx->sub->venus_skipped_view_count ==
++       ARRAY_SIZE(ctx->sub->venus_skipped_views))
++      return false;
++   ctx->sub->venus_skipped_views[ctx->sub->venus_skipped_view_count++] = handle;
++   return true;
++}
++
++static void vrend_venus_forget_skipped_view(struct vrend_context *ctx, uint32_t handle)
++{
++   for (uint32_t i = 0; i < ctx->sub->venus_skipped_view_count; i++)
++      if (ctx->sub->venus_skipped_views[i] == handle) {
++         ctx->sub->venus_skipped_views[i] =
++            ctx->sub->venus_skipped_views[--ctx->sub->venus_skipped_view_count];
++         return;
++      }
++}
++
+ 
+ static int get_glsl_version(void);
+ static void vrend_pause_render_condition(struct vrend_context *ctx, bool pause);
+@@ -2701,8 +2737,11 @@
+    }
+ 
+    view = CALLOC_STRUCT(vrend_sampler_view);
+-   if (!view)
++   if (!view) {
++      if (res->venus_soft_failed && vrend_venus_record_skipped_view(ctx, handle))
++         return 0;
+       return ENOMEM;
++   }
+ 
+    pipe_reference_init(&view->reference, 1);
+    view->format = format;
+@@ -2912,6 +2951,8 @@
+    if (ret_handle == 0) {
+       vrend_resource_reference(&view->texture, NULL);
+       FREE(view);
++      if (res->venus_soft_failed && vrend_venus_record_skipped_view(ctx, handle))
++         return 0;
+       return ENOMEM;
+    }
+    return 0;
+@@ -3715,7 +3756,8 @@
+ 
+ static void vrend_venus_soft_fail(struct vrend_resource *gr, const char *reason)
+ {
+-   gr->venus_soft_failed = true;
++   if (gr)
++      gr->venus_soft_failed = true;
+    uint64_t count = ++venus_soft_fail_count;
+    if ((count & (count - 1)) == 0)
+       fprintf(stderr, "venus import_soft_fail=%llu reason=%s\n",
+@@ -3795,9 +3837,18 @@
+       view = vrend_object_lookup(ctx->sub->object_hash, handle, VIRGL_OBJECT_SAMPLER_VIEW);
+       if (!view) {
+          vrend_sampler_view_reference(&shader_view->views[index], NULL);
++         if (vrend_venus_skipped_view(ctx, handle)) {
++            if (index < 32) {
++               shader_view->venus_skip_mask |= 1u << index;
++               shader_view->dirty_mask |= 1u << index;
++            }
++            return;
++         }
+          vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_HANDLE, handle);
+          return;
+       }
++      if (index < 32)
++         shader_view->venus_skip_mask &= ~(1u << index);
+       if (shader_view->views[index] == view) {
+          return;
+       }
+@@ -3889,6 +3940,8 @@
+       }
+    }
+ 
++   if (!handle && index < 32)
++      shader_view->venus_skip_mask &= ~(1u << index);
+    vrend_sampler_view_reference(&shader_view->views[index], view);
+ }
+ 
+@@ -3901,8 +3954,11 @@
+    int i;
+ 
+    struct vrend_shader_view *shader_view = &ctx->sub->views[shader_type];
+-   for (i = last_slot; i < shader_view->max_num_views; i++)
++   for (i = last_slot; i < shader_view->max_num_views; i++) {
+       vrend_sampler_view_reference(&shader_view->views[i], NULL);
++      if (i < 32)
++         shader_view->venus_skip_mask &= ~(1u << i);
++   }
+ 
+    shader_view->max_num_views = last_slot;
+ }
+@@ -5364,6 +5420,14 @@
+    while (mask) {
+       int i = u_bit_scan(&mask);
+       struct vrend_sampler_view *tview = shader_view->views[i];
++      if ((dirty & (1 << i)) && !tview &&
++          (shader_view->venus_skip_mask & (1u << i))) {
++         /* A missing 2D view must not sample a stale previous texture. */
++         glActiveTexture(GL_TEXTURE0 + next_sampler_id);
++         glUniform1i(sprog->sampler_locs[shader_type][sampler_index],
++                     next_sampler_id);
++         glBindTexture(GL_TEXTURE_2D, 0);
++      }
+ 
+       if ((dirty & (1 << i)) && tview) {
+          glActiveTexture(GL_TEXTURE0 + next_sampler_id);
+@@ -11874,13 +11938,18 @@
+ void
+ vrend_renderer_object_destroy(struct vrend_context *ctx, uint32_t handle)
+ {
++   if (ctx->sub->venus_skipped_view_count)
++      vrend_venus_forget_skipped_view(ctx, handle);
+    vrend_object_remove(ctx->sub->object_hash, handle, 0);
+ }
+ 
+ uint32_t vrend_renderer_object_insert(struct vrend_context *ctx, void *data,
+                                       uint32_t handle, enum virgl_object_type type)
+ {
+-   return vrend_object_insert(ctx->sub->object_hash, data, handle, type);
++   uint32_t ret = vrend_object_insert(ctx->sub->object_hash, data, handle, type);
++   if (ret && ctx->sub->venus_skipped_view_count)
++      vrend_venus_forget_skipped_view(ctx, handle);
++   return ret;
+ }
+ 
+ static uint32_t query_stats_index_to_gl_map[] = {
+@@ -13594,6 +13663,17 @@
+    struct vrend_renderer_resource_create_args small = *args;
+    struct vrend_resource *gr;
+    int ret;
++#ifdef VREND_VENUS_FAULT_INJECT
++   /* Native fault proof only.  Production builds omit this branch entirely. */
++   static bool injected_once;
++   const char *fault = getenv("WB_VENUS_FAIL_PLACEHOLDER");
++   if (fault && (!strcmp(fault, "always") ||
++                 (!strcmp(fault, "once") && !injected_once))) {
++      injected_once = true;
++      fprintf(stderr, "VENUS_TEST_PLACEHOLDER_FAILURE mode=%s\n", fault);
++      return ENOMEM;
++   }
++#endif
+ 
+    small.width = 1;
+    small.height = 1;
+@@ -13712,26 +13792,118 @@
+ #endif
+ }
+ 
++static void vrend_venus_remove_untyped(struct vrend_context *ctx,
++                                       struct virgl_resource *res,
++                                       struct vrend_untyped_resource *untyped)
++{
++   if (ctx->untyped_resource_cache == res)
++      ctx->untyped_resource_cache = NULL;
++   else if (untyped) {
++      list_del(&untyped->head);
++      free(untyped);
++   }
++}
++
++/* Commit the typed replacement before releasing its untyped lookup entry.
++ * A failed tiny texture or hash-table insertion must leave its id retryable. */
++static struct vrend_resource *
++vrend_venus_commit_type(struct vrend_context *ctx, struct virgl_resource *res,
++                        struct vrend_untyped_resource *untyped,
++                        struct vrend_resource *gr)
++{
++   vrend_ctx_resource_insert(ctx->res_hash, res->res_id, gr);
++   if (vrend_renderer_ctx_res_lookup(ctx, res->res_id) != gr) {
++      vrend_renderer_resource_destroy(gr);
++      return NULL;
++   }
++   res->pipe_resource = &gr->base;
++   vrend_venus_remove_untyped(ctx, res, untyped);
++   return gr;
++}
++
++static struct vrend_resource *
++vrend_venus_attach_typed(struct vrend_context *ctx, struct virgl_resource *res,
++                         struct vrend_untyped_resource *untyped)
++{
++   struct vrend_resource *gr = (struct vrend_resource *)res->pipe_resource;
++   vrend_ctx_resource_insert(ctx->res_hash, res->res_id, gr);
++   if (vrend_renderer_ctx_res_lookup(ctx, res->res_id) != gr)
++      return NULL;
++   vrend_venus_remove_untyped(ctx, res, untyped);
++   return gr;
++}
++
++/* Mesa can create the sampler immediately after SET_TYPE.  If a tiny error
++ * texture was unavailable then, retry here; while still unavailable, a
++ * bounded no-heap skipped view is harmless instead of a lost compositor. */
++struct vrend_resource *
++vrend_renderer_venus_resolve_untyped(struct vrend_context *ctx, uint32_t res_id,
++                                     enum virgl_formats format, uint32_t view_handle,
++                                     bool *skipped)
++{
++   struct vrend_untyped_resource *untyped = NULL;
++   struct virgl_resource *res = NULL;
++   struct vrend_resource *gr = NULL;
++   const struct vrend_renderer_resource_create_args small = {
++      .target = PIPE_TEXTURE_2D,
++      .format = format,
++      .bind = PIPE_BIND_SAMPLER_VIEW,
++      .width = 1,
++      .height = 1,
++      .depth = 1,
++      .array_size = 1,
++   };
++   *skipped = false;
++   if (ctx->untyped_resource_cache &&
++       ctx->untyped_resource_cache->res_id == res_id)
++      res = ctx->untyped_resource_cache;
++   else {
++      untyped = vrend_renderer_find_untyped_resource(ctx, res_id);
++      if (untyped)
++         res = untyped->resource;
++   }
++   if (!res || res->fd_type != VIRGL_RESOURCE_FD_SHM)
++      return NULL;
++   if (res->pipe_resource) {
++      gr = vrend_venus_attach_typed(ctx, res, untyped);
++      if (gr)
++         return gr;
++      goto skip;
++   }
++   if (!vrend_venus_placeholder(&small, "deferred-sampler", &gr)) {
++      gr = vrend_venus_commit_type(ctx, res, untyped, gr);
++      if (gr)
++         return gr;
++   }
++skip:
++   vrend_venus_soft_fail(NULL, "untyped-sampler");
++   *skipped = vrend_venus_record_skipped_view(ctx, view_handle);
++   return NULL;
++}
++
+ int
+ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
+                                       uint32_t res_id,
+                                       const struct vrend_renderer_resource_set_type_args *args)
+ {
+    struct virgl_resource *res = NULL;
+-
+-   /* look up the untyped resource */
++   struct vrend_untyped_resource *untyped = NULL;
++
++   /* The SHM resource remains untyped until the GL replacement is usable. */
+    if (ctx->untyped_resource_cache &&
+        ctx->untyped_resource_cache->res_id == res_id) {
+       res = ctx->untyped_resource_cache;
+-      ctx->untyped_resource_cache = NULL;
++      if (res->fd_type != VIRGL_RESOURCE_FD_SHM)
++         ctx->untyped_resource_cache = NULL;
+    } else {
+-      /* cache miss */
+-      struct vrend_untyped_resource *untyped =
+-         vrend_renderer_find_untyped_resource(ctx, res_id);
++      untyped = vrend_renderer_find_untyped_resource(ctx, res_id);
+       if (untyped) {
+          res = untyped->resource;
+-         list_del(&untyped->head);
+-         free(untyped);
++         if (res->fd_type != VIRGL_RESOURCE_FD_SHM) {
++            list_del(&untyped->head);
++            free(untyped);
++            untyped = NULL;
++         }
+       }
+    }
+ 
+@@ -13742,6 +13914,12 @@
+ 
+       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, res_id);
+       return EINVAL;
++   }
++   if (res->fd_type == VIRGL_RESOURCE_FD_SHM && res->pipe_resource) {
++      /* A second virgl context may attach an already typed Venus blob. */
++      if (!vrend_venus_attach_typed(ctx, res, untyped))
++         vrend_venus_soft_fail(NULL, "shared-texture-hash-unavailable");
++      return 0;
+    }
+ 
+    /* resource is still untyped */
+@@ -13762,10 +13940,10 @@
+ 
+       if (res->fd_type == VIRGL_RESOURCE_FD_SHM) {
+          int ret = vrend_venus_set_type(res, args, &create_args, &gr);
+-         if (ret)
+-            return ret;
+-         res->pipe_resource = &gr->base;
+-         vrend_ctx_resource_insert(ctx->res_hash, res->res_id, gr);
++         if (ret || !vrend_venus_commit_type(ctx, res, untyped, gr)) {
++            vrend_venus_soft_fail(NULL, "minimal-texture-unavailable");
++            return 0;
++         }
+          return 0;
+       }
+       if (res->fd_type != VIRGL_RESOURCE_FD_DMABUF)
+diff --git a/src/vrend/vrend_renderer.h b/src/vrend/vrend_renderer.h
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -640,6 +640,12 @@
+                                       const struct vrend_renderer_resource_set_type_args *args);
+ /* One epoch per command submit, shared by all virgl contexts. */
+ void vrend_renderer_venus_begin_submit(void);
++/* Recover a failed SHM import at sampler creation, or safely skip its view
++ * while even the minimum black texture cannot be allocated. */
++struct vrend_resource *
++vrend_renderer_venus_resolve_untyped(struct vrend_context *ctx, uint32_t res_id,
++                                     enum virgl_formats format, uint32_t view_handle,
++                                     bool *skipped);
+ 
+ uint32_t vrend_renderer_resource_get_map_info(struct pipe_resource *pres);
+ 
+diff --git a/src/vrend/vrend_decode.c b/src/vrend/vrend_decode.c
+--- a/src/vrend/vrend_decode.c
++++ b/src/vrend/vrend_decode.c
+@@ -720,7 +720,12 @@
+    }
+ 
+    struct vrend_resource *res = vrend_renderer_ctx_res_lookup(ctx, res_handle);
++   bool skipped = false;
++   if (!res)
++      res = vrend_renderer_venus_resolve_untyped(ctx, res_handle, format, handle, &skipped);
+    if (!res || !res->gl_id) {
++      if (skipped)
++         return 0;
+       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, res_handle);
+       return EINVAL;
+    }

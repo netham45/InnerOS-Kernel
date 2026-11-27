@@ -1,0 +1,83 @@
+/*
+ * vec_fast.h - the raw-syscall fast table of lkl_dispatch: clock_gettime (228), gettimeofday (96), time (201), getcpu (309) and
+ * clock_getres (229) answered by the core from the live Linux vvar data, without taking the Linux CPU lease; and (a separate opt-in)
+ * the identity table getpid (39), gettid (186), getppid (110), getuid (102), geteuid (107), getgid (104), getegid (108) answered from
+ * a per-task snapshot the Linux side publishes at the final release of each lease hold (kernel/arch/lkl/kernel/ident_gate.h).
+ *
+ * Owner: HostOps (algorithm, kernel admission, tests); the hook in lkl_dispatch is Contract's.  Design and the admission /
+ * linearization argument: docs/KERNEL_LKL_KPI.md "Syscall fast paths".
+ */
+#ifndef LKL_VEC_FAST_H
+#define LKL_VEC_FAST_H
+
+#include "lkl_vec.h"
+#include "lkl_vdso_abi.h"
+
+/* Linux x86-64 syscall numbers served. */
+#define LKL_NR_GETTIMEOFDAY 96
+#define LKL_NR_TIME         201
+#define LKL_NR_CLOCK_GETTIME 228
+#define LKL_NR_CLOCK_GETRES 229
+#define LKL_NR_GETCPU       309
+
+/* Linux x86-64 identity syscall numbers served (index into lkl_vec_fast_stats.ident_per_call: this order). */
+#define LKL_NR_GETPID       39
+#define LKL_NR_GETTID       186
+#define LKL_NR_GETPPID      110
+#define LKL_NR_GETUID       102
+#define LKL_NR_GETEUID      107
+#define LKL_NR_GETGID       104
+#define LKL_NR_GETEGID      108
+#define LKL_FAST_IDENT_CALLS 7
+
+/* futex (202): FUTEX_WAKE_PRIVATE (0x81) and FUTEX_WAKE_BITSET_PRIVATE (0x8a) with no waiter in the futex's hash bucket (the third opt-in table: LKL_BOOT_F_FASTFUTEX). */
+#define LKL_NR_FUTEX        202
+
+/* vec_fast_try() results. */
+#define VF_NORMAL 0     /* not served: run the ordinary Linux entry (the trapframe and registers are untouched) */
+#define VF_DONE   1     /* served: regs->rax holds the result and the outputs are written; the caller writes the registers back */
+#define VF_DEAD   2     /* a core fault inside the fast frame: the core is DEAD, the caller leaves the thread (leave_dead) */
+
+int  vec_fast_try(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs);
+
+/* Lifecycle (core/entry boot.c): enable when BOOT reaches RUNNING (only with LKL_BOOT_F_FASTCALL / LKL_BOOT_F_FASTIDENT: opt-in, independent),
+ * quiesce at the start of HALT/RESET teardown.  quiesce() refuses new attempts and waits (sleeping, never spinning) until every attempt in
+ * flight has left the kernel structures: after it returns the Linux task_structs, nsproxies and vvar pages may be freed. */
+void lkl_vec_fast_enable(void);                 /* the time table */
+void lkl_vec_fastident_enable(void);            /* the identity table (also switches the Linux-side gate/publisher on) */
+void lkl_vec_fastfutex_enable(void);           /* the private futex-wake table (also switches the Linux-side knob on) */
+void lkl_vec_fast_quiesce(void);
+int  lkl_vec_fast_enabled(void);        /* 1 between enable and quiesce */
+int  lkl_vec_fastident_enabled(void);   /* 1 between fastident_enable and quiesce */
+int  lkl_vec_fastfutex_enabled(void);   /* 1 between fastfutex_enable and quiesce */
+
+struct lkl_vec_fast_stats {
+    lkl_u64 hits;               /* answered by the fast path (all five calls) */
+    lkl_u64 refused;            /* fell back to the ordinary path (any reason) */
+    lkl_u64 refused_fault;      /* ... because the copyout of an output faulted (systematic refusal of a page class shows here) */
+    lkl_u64 refused_policy;     /* ... because Linux-side admission (policy / return work) refused, at bind or recheck */
+    lkl_u64 per_call[5];        /* hits per call: gettimeofday, time, clock_gettime, clock_getres, getcpu */
+    /* The identity table (own counters: hits/refused above are the time table's).  A refusal is always the ordinary Linux entry's job. */
+    lkl_u64 ident_per_call[LKL_FAST_IDENT_CALLS];   /* hits per call: getpid, gettid, getppid, getuid, geteuid, getgid, getegid */
+    lkl_u64 ident_refused;      /* every refusal below, plus the native ones (kick, signal, exit, DEAD, not quiet) */
+    lkl_u64 ident_policy;       /* Linux policy or return work (seccomp, ptrace, audit, pending signal/work, exiting), or an invalid handle */
+    lkl_u64 ident_busy;         /* a Linux lease hold was open when the attempt looked (Linux was running) */
+    lkl_u64 ident_stale;        /* no snapshot for the current gate value: a lease hold ran since the task's last publication */
+    lkl_u64 ident_acct;         /* uncharged native user time (a tick was due): the ordinary entry charges it first */
+};
+void lkl_vec_fast_stats_get(struct lkl_vec_fast_stats *out);
+
+/* The private futex-wake table (own counters). */
+struct lkl_vec_fastfutex_stats {
+    lkl_u64 hits;               /* answered "0 woken" without the lease */
+    lkl_u64 bitset_hits;        /* ... of which FUTEX_WAKE_BITSET */
+    lkl_u64 refused;            /* every refusal below, plus the native ones (kick, signal, exit, DEAD, not quiet) */
+    lkl_u64 policy;             /* Linux policy or return work, invalid handle, no mm */
+    lkl_u64 nonempty;           /* the bucket had a waiter (this futex's or an unrelated one) */
+    lkl_u64 acct;               /* uncharged native user time */
+    lkl_u64 args;               /* unaligned / out-of-range address: the ordinary entry answers the error */
+    lkl_u64 attempts;           /* wake calls that reached the table (right op, table on) */
+};
+void lkl_vec_fastfutex_stats_get(struct lkl_vec_fastfutex_stats *out);
+
+#endif

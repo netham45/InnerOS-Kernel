@@ -1,0 +1,344 @@
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index e0ed1d486..0230b6258 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -69,7 +69,7 @@ LKL_ENTRY_POINTS := lkl_start_kernel lkl_sys_halt lkl_syscall lkl_trigger_irq \
+ 	lkl_external_file_read lkl_external_file_pread_fd \
+ 	lkl_external_file_release lkl_external_file_chdir \
+ 	lkl_external_mapping_create lkl_external_mapping_create_sysv_shm \
+-	lkl_external_mapping_retain \
++	lkl_external_drm_mapping_create lkl_external_mapping_retain \
+ 	lkl_external_mapping_split \
+ 	lkl_external_mapping_clone lkl_external_mapping_protect \
+ 	lkl_external_mapping_sync lkl_external_mapping_close \
+diff --git a/arch/lkl/kernel/external_tasks.c b/arch/lkl/kernel/external_tasks.c
+index 0d5e21b07..abe83c5c1 100644
+--- a/arch/lkl/kernel/external_tasks.c
++++ b/arch/lkl/kernel/external_tasks.c
+@@ -295,6 +295,7 @@ struct lkl_mapping {
+ 	struct file *file;
+ 	unsigned long address, length, offset;
+ 	unsigned int references;
++	bool drm_pfnmap;
+ 	bool busy;
+ 	struct list_head aliases;
+ };
+@@ -336,6 +337,7 @@ struct lkl_external_mapping_transaction {
+ 	struct inode *inodes[LKL_MAPPING_MAX_ACCESSES];
+ 	struct folio *folios[LKL_MAPPING_MAX_PAGES];
+ 	struct page *pins[LKL_MAPPING_MAX_PAGES];
++	bool pin_is_pfnmap[LKL_MAPPING_MAX_PAGES];
+ 	struct lkl_mapping_page pages[LKL_MAPPING_MAX_PAGES];
+ 	struct lkl_external_mapping_page fault;
+ 	unsigned int nr_maps, nr_inodes, nr_folios, nr_pins, nr_pages;
+@@ -1302,7 +1304,7 @@ int lkl_external_mapping_set_revoke_handler(
+ 
+ static int external_mapping_install(struct file *file, unsigned long length,
+ 				    unsigned long prot, unsigned long offset,
+-				    u64 *id)
++				    u64 *id, bool drm_pfnmap)
+ {
+ 	struct lkl_mapping *map;
+ 	struct vm_area_struct *vma;
+@@ -1329,8 +1331,8 @@ static int external_mapping_install(struct file *file, unsigned long length,
+ 	mmap_read_lock(current->mm);
+ 	vma = vma_lookup(current->mm, address);
+ 	if (!vma || !vma->vm_file || !(vma->vm_flags & VM_MAYSHARE) ||
+-	    vma->vm_flags & (VM_EXEC | VM_IO | VM_PFNMAP | VM_MIXEDMAP |
+-			    VM_HUGETLB)) {
++	    vma->vm_flags & (VM_EXEC | VM_IO | VM_MIXEDMAP | VM_HUGETLB) ||
++	    (!!(vma->vm_flags & VM_PFNMAP) != drm_pfnmap)) {
+ 		mmap_read_unlock(current->mm);
+ 		ret = -EOPNOTSUPP;
+ 		goto unmap;
+@@ -1342,6 +1344,7 @@ static int external_mapping_install(struct file *file, unsigned long length,
+ 	map->address = address;
+ 	map->length = length;
+ 	map->offset = offset;
++	map->drm_pfnmap = drm_pfnmap;
+ 	map->references = 1;
+ 	ret = xa_alloc_cyclic(&external_mappings, &allocated, map,
+ 			      XA_LIMIT(1, U32_MAX), &external_mapping_next_id,
+@@ -1387,7 +1390,7 @@ int lkl_external_mapping_create(int fd, u64 length, u32 prot, u64 offset,
+ 			goto put;
+ 		}
+ 	}
+-	ret = external_mapping_install(file, length, prot, offset, id);
++	ret = external_mapping_install(file, length, prot, offset, id, false);
+ put:
+ 	if (file)
+ 		external_file_put(file);
+@@ -1396,6 +1399,40 @@ int lkl_external_mapping_create(int fd, u64 length, u32 prot, u64 offset,
+ 	return ret;
+ }
+ 
++int lkl_external_drm_mapping_create(int fd, u64 length, u32 prot, u64 offset,
++				    u64 *id)
++{
++	struct file *file;
++	int ret = external_mapping_prot(prot);
++
++	if (ret)
++		return ret;
++	if (!id || fd < 0 || !length || length > ULONG_MAX ||
++	    offset > S64_MAX || length > S64_MAX - offset ||
++	    (length | offset) & ~PAGE_MASK)
++		return -EINVAL;
++	*id = 0;
++	ret = external_file_enter();
++	if (ret)
++		return ret;
++	file = fget(fd);
++	if (!file) {
++		ret = -EBADF;
++		goto out;
++	}
++	if (!S_ISCHR(file_inode(file)->i_mode) ||
++	    imajor(file_inode(file)) != 226) {
++		ret = -EOPNOTSUPP;
++		goto put;
++	}
++	ret = external_mapping_install(file, length, prot, offset, id, true);
++put:
++	external_file_put(file);
++out:
++	external_file_leave();
++	return ret;
++}
++
+ int lkl_external_mapping_create_sysv_shm(int shmid, u32 prot, u64 *id,
+ 					 u64 *length)
+ {
+@@ -1684,6 +1721,7 @@ int lkl_external_mapping_clone(u64 id, u64 *new_id)
+ 		.mm = map->mm, .file = get_file(map->file),
+ 		.address = address, .length = map->length,
+ 		.offset = map->offset, .references = 1,
++		.drm_pfnmap = map->drm_pfnmap,
+ 	};
+ 	INIT_LIST_HEAD(&copy->aliases);
+ 	mmget(copy->mm);
+@@ -1747,14 +1785,86 @@ static int external_mapping_vma(struct lkl_mapping_page *entry)
+ 	    ((access & LKL_MAPPING_READ) && !(vma->vm_flags & VM_READ)) ||
+ 	    ((access & LKL_MAPPING_WRITE) && !(vma->vm_flags & VM_WRITE)))
+ 		return -EFAULT;
+-	if (vma->vm_flags & (VM_EXEC | VM_IO | VM_PFNMAP | VM_MIXEDMAP |
+-			     VM_HUGETLB))
++	if (vma->vm_flags & (VM_EXEC | VM_IO | VM_MIXEDMAP | VM_HUGETLB) ||
++	    (!!(vma->vm_flags & VM_PFNMAP) != map->drm_pfnmap))
+ 		return -EOPNOTSUPP;
+-	if (size <= 0 || index > (size - 1) >> PAGE_SHIFT)
++	if (!map->drm_pfnmap &&
++	    (size <= 0 || index > (size - 1) >> PAGE_SHIFT))
+ 		return -ENXIO;
+ 	return 0;
+ }
+ 
++static int external_mapping_pfnmap_page(struct lkl_mapping_page *entry,
++					bool fault, struct page **page)
++{
++#ifndef CONFIG_MMU
++	return -EOPNOTSUPP;
++#else
++	struct lkl_mapping *map = entry->map;
++	unsigned long address = map->address + entry->result.page_offset;
++	struct vm_area_struct *vma = vma_lookup(map->mm, address);
++	struct follow_pfnmap_args args = {
++		.vma = vma,
++		.address = address,
++	};
++	struct page *resolved;
++	int ret;
++
++	if (!vma)
++		return -EFAULT;
++	ret = follow_pfnmap_start(&args);
++	if (ret && fault) {
++		bool unlocked = false;
++		unsigned int flags =
++			entry->result.permissions & LKL_MAPPING_WRITE ?
++			FAULT_FLAG_WRITE : 0;
++
++		ret = fixup_user_fault(map->mm, address, flags, &unlocked);
++		if (ret)
++			return ret;
++		if (unlocked)
++			return -EAGAIN;
++		ret = external_mapping_vma(entry);
++		if (ret)
++			return ret;
++		vma = vma_lookup(map->mm, address);
++		if (!vma)
++			return -EFAULT;
++		args = (struct follow_pfnmap_args) {
++			.vma = vma,
++			.address = address,
++		};
++		ret = follow_pfnmap_start(&args);
++	}
++	if (ret)
++		return ret;
++	if ((entry->result.permissions & LKL_MAPPING_WRITE) && !args.writable) {
++		ret = -EFAULT;
++		goto out;
++	}
++	if (!pfn_valid(args.pfn)) {
++		ret = -EOPNOTSUPP;
++		goto out;
++	}
++	resolved = pfn_to_page(args.pfn);
++	if (is_zone_device_page(resolved)) {
++		ret = -EOPNOTSUPP;
++		goto out;
++	}
++	if (*page) {
++		ret = *page == resolved ? 0 : -EAGAIN;
++	} else if (!get_page_unless_zero(resolved)) {
++		ret = -EAGAIN;
++	} else {
++		*page = resolved;
++		ret = 0;
++	}
++out:
++	follow_pfnmap_end(&args);
++	return ret;
++#endif
++}
++
+ static int external_mapping_pte(struct lkl_mapping_page *entry)
+ {
+ #ifdef CONFIG_MMU
+@@ -1935,6 +2045,10 @@ int lkl_external_mapping_pin(
+ 		ret = -EFAULT;
+ 		goto fail;
+ 	}
++	if (map->drm_pfnmap) {
++		ret = -EOPNOTSUPP;
++		goto fail;
++	}
+ 	first = offset & PAGE_MASK;
+ 	last = (offset + length - 1) & PAGE_MASK;
+ 	if (((last - first) >> PAGE_SHIFT) + 1 > LKL_MAPPING_MAX_PAGES) {
+@@ -2037,9 +2151,14 @@ static void external_mapping_unlock(struct lkl_external_mapping_transaction *tx)
+ 	while (tx->locked_mappings)
+ 		filemap_invalidate_unlock_shared(
+ 			tx->inodes[--tx->locked_mappings]->i_mapping);
+-	if (tx->nr_pins)
+-		unpin_user_pages(tx->pins, tx->nr_pins);
+-	tx->nr_pins = 0;
++	while (tx->nr_pins) {
++		unsigned int pin = --tx->nr_pins;
++
++		if (tx->pin_is_pfnmap[pin])
++			put_page(tx->pins[pin]);
++		else
++			unpin_user_page(tx->pins[pin]);
++	}
+ 	tx->nr_folios = 0;
+ 	if (tx->mmap_locked) {
+ 		mmap_read_unlock(tx->mm);
+@@ -2072,19 +2191,30 @@ static int external_mapping_pin(struct lkl_external_mapping_transaction *tx)
+ 		ret = external_mapping_vma(entry);
+ 		if (ret)
+ 			return ret;
+-		pinned = pin_user_pages_remote(tx->mm,
+-			entry->map->address + entry->result.page_offset,
+-			1, flags, &page, &tx->mmap_locked);
+-		if (pinned != 1)
+-			return pinned < 0 ? pinned : -EFAULT;
++		if (entry->map->drm_pfnmap) {
++			ret = external_mapping_pfnmap_page(entry, true, &page);
++			if (ret)
++				return ret;
++		} else {
++			pinned = pin_user_pages_remote(tx->mm,
++				entry->map->address + entry->result.page_offset,
++				1, flags, &page, &tx->mmap_locked);
++			if (pinned != 1)
++				return pinned < 0 ? pinned : -EFAULT;
++		}
+ 		entry->page = page;
+ 		for (j = 0; j < tx->nr_pins; j++)
+ 			if (tx->pins[j] == page)
+ 				break;
+-		if (j == tx->nr_pins)
+-			tx->pins[tx->nr_pins++] = page;
+-		else
++		if (j == tx->nr_pins) {
++			tx->pins[j] = page;
++			tx->pin_is_pfnmap[j] = entry->map->drm_pfnmap;
++			tx->nr_pins++;
++		} else if (entry->map->drm_pfnmap) {
++			put_page(page);
++		} else {
+ 			unpin_user_page(page);
++		}
+ 		if (!tx->mmap_locked)
+ 			return -EAGAIN;
+ 	}
+@@ -2119,12 +2249,21 @@ static int external_mapping_pin(struct lkl_external_mapping_transaction *tx)
+ 		ret = external_mapping_vma(entry);
+ 		if (ret)
+ 			return ret;
+-		if (folio->mapping != entry->map->file->f_mapping ||
+-		    folio->index + folio_page_idx(folio, entry->page) != index)
+-			return -EAGAIN;
+-		ret = external_mapping_pte(entry);
+-		if (ret)
+-			return ret;
++		if (entry->map->drm_pfnmap) {
++			struct page *page = entry->page;
++
++			ret = external_mapping_pfnmap_page(entry, false, &page);
++			if (ret)
++				return ret;
++		} else {
++			if (folio->mapping != entry->map->file->f_mapping ||
++			    folio->index + folio_page_idx(folio, entry->page) !=
++			    index)
++				return -EAGAIN;
++			ret = external_mapping_pte(entry);
++			if (ret)
++				return ret;
++		}
+ 		if (physical < memory_start || physical >= memory_end ||
+ 		    memory_end - physical < PAGE_SIZE ||
+ 		    (physical - memory_start) & ~PAGE_MASK)
+@@ -2220,12 +2359,14 @@ int lkl_external_mapping_begin(
+ 			map->busy = true;
+ 			tx->maps[tx->nr_maps++] = map;
+ 		}
+-		inode = file_inode(map->file);
+-		for (j = 0; j < tx->nr_inodes; j++)
+-			if (tx->inodes[j] == inode)
+-				break;
+-		if (j == tx->nr_inodes)
+-			tx->inodes[tx->nr_inodes++] = inode;
++		if (!map->drm_pfnmap) {
++			inode = file_inode(map->file);
++			for (j = 0; j < tx->nr_inodes; j++)
++				if (tx->inodes[j] == inode)
++					break;
++			if (j == tx->nr_inodes)
++				tx->inodes[tx->nr_inodes++] = inode;
++		}
+ 		last = (a->offset + a->length - 1) & PAGE_MASK;
+ 		for (offset = a->offset & PAGE_MASK; ; offset += PAGE_SIZE) {
+ 			for (j = 0; j < tx->nr_pages; j++)
+diff --git a/tools/lkl/include/lkl_external_task.h b/tools/lkl/include/lkl_external_task.h
+index a2f3092f8..aedcd0bdf 100644
+--- a/tools/lkl/include/lkl_external_task.h
++++ b/tools/lkl/include/lkl_external_task.h
+@@ -43,6 +43,13 @@ struct lkl_external_mapping_page {
+ };
+ int lkl_external_mapping_create(int fd, uint64_t length, uint32_t prot,
+ 			       uint64_t offset, uint64_t *id_out);
++/*
++ * Register a DRM GEM mmap offset from a Linux DRM primary/render character
++ * descriptor. Only major 226 and ordinary private-heap PFNs are admitted.
++ * Persistent pins are unsupported; begin/end provides the live page lease.
++ */
++int lkl_external_drm_mapping_create(int fd, uint64_t length, uint32_t prot,
++				   uint64_t offset, uint64_t *id_out);
+ /*
+  * Attach one System V shared-memory segment in the bound Linux task and
+  * return a canonical shared mapping capability over its complete rounded

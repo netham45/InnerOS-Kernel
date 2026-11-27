@@ -1,0 +1,102 @@
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -2092,56 +2092,73 @@ int lkl_ext_user_project_mm_range(struct mm_struct *mm,
+ 	unsigned long start, unsigned long end)
+ {
+ 	struct lkl_ext_mm *context = mm->context.ext_user;
+-	struct lkl_ext_user_projection ops[16];
++	struct lkl_ext_user_projection *ops;
+ 	unsigned long base;
+ 	unsigned int count = 0, slot;
+ 	int error;
+ 
+ 	if (!context || !context->vmspace || context->failed)
+ 		return context && context->failed ? -EIO : 0;
+ 	if (end <= start)
+ 		return 0;
+ 	base = ALIGN_DOWN(start, LKL_EXT_USER_LAYOUT_GRANULE);
+ 	error = lkl_ext_user_flush_mm(mm);
+ 	if (error)
+ 		return error;
++	/* The native control page accepts 128 operations. Keep this 6 KiB
++	 * batch off LKL's 4 KiB kernel stack.
++	 */
++	ops = kmalloc_array(LKL_EXT_USER_PENDING_PROJECTIONS,
++			    sizeof(*ops), GFP_KERNEL);
++	if (!ops)
++		return -ENOMEM;
+ 	while (base < end) {
+-		/* A previous block may have fewer than four PTEs. Leave room
+-		 * for the entire next block before appending its operations;
+-		 * equality after insertion alone permits a 13..15 + 4 overflow.
+-		 */
+-		if (count > ARRAY_SIZE(ops) - LKL_EXT_USER_ANON_QUARTET_PAGES) {
+-			error = lkl_ext_user_projection_ops->project(
+-				context->vmspace, ops, count);
+-			if (error)
+-				return lkl_ext_user_fail_mm(mm, error);
+-			count = 0;
+-		}
+ 		for (slot = 0; slot < LKL_EXT_USER_ANON_QUARTET_PAGES; ++slot) {
+ 			unsigned long address = base + slot * PAGE_SIZE;
+ 			struct lkl_ext_user_projection op;
++			struct lkl_ext_user_projection *last;
+ 
+ 			error = lkl_ext_user_lookup_projection(mm, address, &op);
+ 			if (error == -EFAULT)
+ 				continue;
+ 			if (error)
+-				return error;
++				goto out;
++			last = count ? &ops[count - 1] : NULL;
++			if (last && last->kind == op.kind &&
++			    last->prot == op.prot && last->flags == op.flags &&
++			    last->reserved == op.reserved &&
++			    last->mm_id == op.mm_id &&
++			    last->address + last->length == op.address &&
++			    (op.kind != LKL_EXT_USER_PROJECT_MAP ||
++			     last->physical_offset + last->length ==
++			     op.physical_offset)) {
++				last->length += op.length;
++				continue;
++			}
++			if (count == LKL_EXT_USER_PENDING_PROJECTIONS) {
++				error = lkl_ext_user_projection_ops->project(
++					context->vmspace, ops, count);
++				if (error) {
++					error = lkl_ext_user_fail_mm(mm, error);
++					goto out;
++				}
++				count = 0;
++			}
+ 			ops[count++] = op;
+ 		}
+-		if (count == ARRAY_SIZE(ops)) {
+-			error = lkl_ext_user_projection_ops->project(
+-				context->vmspace, ops, count);
+-			if (error)
+-				return lkl_ext_user_fail_mm(mm, error);
+-			count = 0;
+-		}
+ 		if (base > ULONG_MAX - LKL_EXT_USER_LAYOUT_GRANULE)
+ 			break;
+ 		base += LKL_EXT_USER_LAYOUT_GRANULE;
+ 	}
+-	if (!count)
+-		return 0;
+-	error = lkl_ext_user_projection_ops->project(context->vmspace,
+-						    ops, count);
+-	return error ? lkl_ext_user_fail_mm(mm, error) : 0;
++	if (!count) {
++		error = 0;
++		goto out;
++	}
++	error = lkl_ext_user_projection_ops->project(context->vmspace,
++							   ops, count);
++	if (error)
++		error = lkl_ext_user_fail_mm(mm, error);
++out:
++	kfree(ops);
++	return error;
+ }

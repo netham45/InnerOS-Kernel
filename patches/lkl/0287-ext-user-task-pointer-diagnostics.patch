@@ -1,0 +1,158 @@
+diff --git a/kernel/exit.c b/kernel/exit.c
+--- a/kernel/exit.c
++++ b/kernel/exit.c
+@@ -132,5 +132,46 @@ static __init int kernel_exit_sysfs_init(void)
+ late_initcall(kernel_exit_sysfs_init);
+ #endif
+ 
++#if defined(CONFIG_LKL_EXT_USER) && defined(LKL_EXT_DIAGNOSTIC) && LKL_EXT_DIAGNOSTIC
++/* An external host task must never alias a runner/control-page mapping. The
++ * LKL slab allocator owns only the kernel's physical RAM, not host mappings.
++ * Log the provenance before release_task dereferences an invalid task. */
++static bool lkl_ext_pointer_poisoned(const void *pointer)
++{
++	const unsigned char *bytes = pointer;
++	unsigned int n;
++
++	if (!pointer || !virt_addr_valid(pointer) ||
++	    !virt_addr_valid(bytes + 15))
++		return false;
++	for (n = 0; n < 16; n++)
++		if (READ_ONCE(bytes[n]) != 0xa5)
++			return false;
++	return true;
++}
++
++static void lkl_ext_exit_pointer_diagnostic(struct task_struct *task,
++					     const char *stage, void *caller)
++{
++	bool task_valid = virt_addr_valid(task) &&
++		!lkl_ext_pointer_poisoned(task);
++	struct signal_struct *signal = task_valid ? READ_ONCE(task->signal) : NULL;
++	bool signal_valid = virt_addr_valid(signal) &&
++		!lkl_ext_pointer_poisoned(signal);
++
++	if (likely(task_valid && signal_valid))
++		return;
++	pr_err("lkl_ext_task_pointer stage=%s task=%px signal=%px "
++	       "pid=%d tgid=%d task_usage=%d sigcnt=%d sig_live=%d "
++	       "task_valid=%d signal_valid=%d caller=%pS\n", stage,
++	       task, signal, task_valid ? READ_ONCE(task->pid) : -1,
++	       task_valid ? READ_ONCE(task->tgid) : -1,
++	       task_valid ? refcount_read(&task->usage) : -1,
++	       signal_valid ? refcount_read(&signal->sigcnt) : -1,
++	       signal_valid ? atomic_read(&signal->live) : -1,
++	       task_valid, signal_valid, caller);
++}
++#endif
++
+ static void __unhash_process(struct task_struct *p, bool group_dead)
+ {
+@@ -153,10 +194,16 @@ static void __unhash_process(struct task_struct *p, bool group_dead)
+  */
+ static void __exit_signal(struct task_struct *tsk)
+ {
+-	struct signal_struct *sig = tsk->signal;
+-	bool group_dead = thread_group_leader(tsk);
++	struct signal_struct *sig;
++	bool group_dead;
+ 	struct sighand_struct *sighand;
+ 	struct tty_struct *tty;
+ 	u64 utime, stime;
+ 
++#if defined(CONFIG_LKL_EXT_USER) && defined(LKL_EXT_DIAGNOSTIC) && LKL_EXT_DIAGNOSTIC
++	lkl_ext_exit_pointer_diagnostic(tsk, "__exit_signal",
++					__builtin_return_address(0));
++#endif
++	sig = tsk->signal;
++	group_dead = thread_group_leader(tsk);
+ 	sighand = rcu_dereference_check(tsk->sighand,
+@@ -252,5 +303,9 @@ void release_task(struct task_struct *p)
+ 	struct task_struct *leader;
+ 	struct pid *thread_pid;
+ 	int zap_leader;
++#if defined(CONFIG_LKL_EXT_USER) && defined(LKL_EXT_DIAGNOSTIC) && LKL_EXT_DIAGNOSTIC
++	lkl_ext_exit_pointer_diagnostic(p, "release_task",
++					__builtin_return_address(0));
++#endif
+ repeat:
+ 	/* don't need to get the RCU readlock here - the process is dead and
+diff --git a/arch/lkl/kernel/external_tasks.c b/arch/lkl/kernel/external_tasks.c
+--- a/arch/lkl/kernel/external_tasks.c
++++ b/arch/lkl/kernel/external_tasks.c
+@@ -2485,7 +2485,40 @@ static int external_file_leave(void)
+ 	return ret;
+ }
+ 
++#if defined(LKL_EXT_DIAGNOSTIC) && LKL_EXT_DIAGNOSTIC
++static void lkl_ext_handoff_pointer_diagnostic(struct task_struct *task,
++						 const char *stage, void *caller)
++{
++	bool valid = virt_addr_valid(task);
++	struct signal_struct *signal = valid ? READ_ONCE(task->signal) : NULL;
++	bool signal_valid = virt_addr_valid(signal);
++
++	if (likely(valid && signal_valid))
++		return;
++	pr_err("lkl_ext_task_pointer stage=%s task=%px signal=%px "
++	       "pid=%d tgid=%d task_usage=%d sigcnt=%d sig_live=%d "
++	       "task_valid=%d signal_valid=%d caller=%pS\n", stage,
++	       task, signal, valid ? READ_ONCE(task->pid) : -1,
++	       valid ? READ_ONCE(task->tgid) : -1,
++	       valid ? refcount_read(&task->usage) : -1,
++	       signal_valid ? refcount_read(&signal->sigcnt) : -1,
++	       signal_valid ? atomic_read(&signal->live) : -1,
++	       valid, signal_valid, caller);
++}
++#endif
++
+ static int validate_handle(struct lkl_external_task *handle)
+ {
++#if defined(LKL_EXT_DIAGNOSTIC) && LKL_EXT_DIAGNOSTIC
++	if (handle && unlikely(!virt_addr_valid(handle))) {
++		pr_err("lkl_ext_task_pointer stage=validate_handle "
++		       "handle=%px caller=%pS\n", handle,
++		       __builtin_return_address(0));
++		return -EINVAL;
++	}
++	if (handle && virt_addr_valid(handle) && handle->task)
++		lkl_ext_handoff_pointer_diagnostic(handle->task,
++				"validate_handle", __builtin_return_address(0));
++#endif
+ 	if (!handle || handle->magic != LKL_EXT_MAGIC || !handle->task)
+ 		return -EINVAL;
+@@ -2553,5 +2586,12 @@ static void init_handle(struct lkl_external_task *handle,
+ 			enum lkl_external_task_state state,
+ 			struct lkl_external_futex_domain *domain)
+ {
++#if defined(LKL_EXT_DIAGNOSTIC) && LKL_EXT_DIAGNOSTIC
++	lkl_ext_handoff_pointer_diagnostic(task, "init_handle_task",
++					__builtin_return_address(0));
++	if (parent)
++		lkl_ext_handoff_pointer_diagnostic(parent, "init_handle_parent",
++						__builtin_return_address(0));
++#endif
+ 	handle->magic = LKL_EXT_MAGIC;
+ 	handle->state = state;
+@@ -2912,4 +2952,12 @@ static int external_task_bind(struct lkl_external_task *handle,
+ 		return -EINVAL;
+ 	}
++#if defined(LKL_EXT_DIAGNOSTIC) && LKL_EXT_DIAGNOSTIC
++	if (unlikely(!virt_addr_valid(handle))) {
++		pr_err("lkl_ext_task_pointer stage=external_task_bind "
++		       "handle=%px caller=%pS\n", handle,
++		       __builtin_return_address(0));
++		return -EINVAL;
++	}
++#endif
+ 	if (diagnostic)
+ 		diagnostic->magic = handle->magic;
+@@ -2926,4 +2974,8 @@ static int external_task_bind(struct lkl_external_task *handle,
+ 		return -EINVAL;
+ 	}
++#if defined(LKL_EXT_DIAGNOSTIC) && LKL_EXT_DIAGNOSTIC
++	lkl_ext_handoff_pointer_diagnostic(handle->task, "external_task_bind",
++					__builtin_return_address(0));
++#endif
+ 	if (diagnostic) {
+ 		diagnostic->state = handle->state;

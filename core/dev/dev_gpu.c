@@ -1,0 +1,3831 @@
+/*
+ * dev_gpu.c - the virtio-gpu device: request parsing, the translation to vtest, contexts, fences, blobs, the lkl-gpu worker and the doorbell pump.  The contracts are in
+ * dev_gpu.h (read it first), the vtest client in dev_gpu_vtest.c.
+ *
+ * Threading: the LKL CPU-lease holder (guest QUEUE_NOTIFY -> dev_virtio.c process_one -> gpu_enqueue) only appends to the inbox and wakes the worker.  The worker
+ * (lkl-gpu) owns every context, resource, descriptor and window slot; the pump (lkl-gpu-bell) only turns kq events into entries of the event queue.  Nothing here prints.
+ */
+#include "dev_gpu.h"
+#include "window.h"
+#include "lkl_mw.h"
+#include "lkl_ft.h"
+
+#define KB (dev_kabi)
+
+static struct gpu_dev *gpu_dev0;
+struct lkl_gpu_stats gpu_st;
+struct gpu_ss_counters gpu_ss;
+struct gpu_as_counters gpu_as;
+extern int lkl_printf(const char *fmt, ...);
+#if LKL_TARGET_GPU_CTX_TRACE
+#define GPU_CTX_TRACE_LINES 512u
+#define GPU_CTX_TRACE_WINDOW_MS 15000u
+#define GPU_CTX_LOG(g, ...) do { if ((g)->trace_lines < GPU_CTX_TRACE_LINES) { (g)->trace_lines++; lkl_printf(__VA_ARGS__); } } while (0)
+#define GPU_CREATE_STAGE(why) (stage = #why)
+/* A bounded, worker-owned error ledger: no printing on the successful request
+ * path, and no per-command cost or storage in an ordinary core build. */
+/* -DLKL_GPU_FENCE_TRACE=1 (default off; needs the context trace): a ring line per 15 s window with the last fence id the core answered and everything it still holds (see below). */
+#ifndef LKL_GPU_FENCE_TRACE
+#define LKL_GPU_FENCE_TRACE 0
+#endif
+#if LKL_GPU_FENCE_TRACE
+/* The guest's fence ids as the core has answered them (the guest's /sys/kernel/debug/dri/0/virtio-gpu-irq-fence reads "last_signalled emitted": compare it with `last` below to tell a fence the core never
+ * answered from one it answered whose completion the guest did not take). */
+static u64 gpu_fresp_n, gpu_fresp_last;
+static u32 gpu_fresp_ctx, gpu_fresp_ring;
+
+/* Fence latency histogram (receive -> answered, every fenced request, per 15 s window): power-of-two buckets in microseconds, bucket b = [2^(b-1), 2^b) us (b = 0: under 1 us), plus the exact maximum and the
+ * type / context of the request that had it.  The printed percentiles are the inclusive upper bound of the bucket that holds them.  Default off with the rest of the fence trace; one clock read per request and one
+ * per answered fence, no allocation, no print on the request path. */
+#define GPU_FL_BUCKETS 28u
+static struct {
+    u64 n, max_ns;
+    u32 b[GPU_FL_BUCKETS];
+    u32 max_type, max_ctx;
+} gpu_fl;
+
+void
+gpu_fl_note(u64 ns, u32 type, u32 ctx)
+{
+    u64 us = ns / 1000u;
+    u32 b = 0;
+
+    while (us != 0 && b < GPU_FL_BUCKETS - 1u) {
+        b++;
+        us >>= 1;
+    }
+    gpu_fl.b[b]++;
+    gpu_fl.n++;
+    if (ns >= gpu_fl.max_ns) {
+        gpu_fl.max_ns = ns;
+        gpu_fl.max_type = type;
+        gpu_fl.max_ctx = ctx;
+    }
+}
+
+static u64
+gpu_fl_pct(u32 pct)
+{
+    u64 want = (gpu_fl.n * pct + 99u) / 100u, seen = 0;
+    u32 b;
+
+    for (b = 0; b < GPU_FL_BUCKETS; b++) {
+        seen += gpu_fl.b[b];
+        if (seen >= want && seen != 0)
+            return (((u64)1) << b) - 1u;
+    }
+    return 0;
+}
+
+void
+gpu_fl_print_reset(struct gpu_dev *g)
+{
+    if (gpu_fl.n != 0)
+        GPU_CTX_LOG(g, "ps5: gpu fence latency n=%llu p50_us<=%llu p99_us<=%llu max_us=%llu max_type=0x%x max_ctx=%u\n", (unsigned long long)gpu_fl.n, (unsigned long long)gpu_fl_pct(50),
+                    (unsigned long long)gpu_fl_pct(99), (unsigned long long)(gpu_fl.max_ns / 1000u), gpu_fl.max_type, gpu_fl.max_ctx);
+    dev_memset(&gpu_fl, 0, sizeof(gpu_fl));
+}
+#endif
+
+static void
+gpu_trace_response(struct gpu_dev *g, const struct gpu_job *j, u32 type)
+{
+    u32 i;
+
+#if LKL_GPU_FENCE_TRACE
+    if (g->trace_window_ms == 0)
+        g->trace_window_ms = gpu_now_ms();
+    if (j->hdr.flags & VGPU_FLAG_FENCE) {
+        gpu_fresp_n++;
+        gpu_fresp_last = j->hdr.fence_id;
+        gpu_fresp_ctx = j->hdr.ctx_id;
+        gpu_fresp_ring = (j->hdr.flags & VGPU_FLAG_INFO_RING_IDX) ? j->hdr.ring_idx : 0;
+        if (j->rx_ns != 0)
+            gpu_fl_note(gpu_now_ns() - j->rx_ns, j->hdr.type, j->hdr.ctx_id);
+    }
+#endif
+    if (type < 0x1200u)
+        return;
+    if (g->trace_window_ms == 0)
+        g->trace_window_ms = gpu_now_ms();
+    for (i = 0; i < 15; i++) {
+        if (g->trace_errors[i].count == 0 || g->trace_errors[i].cmd == j->hdr.type) {
+            g->trace_errors[i].cmd = j->hdr.type;
+            g->trace_errors[i].count++;
+            break;
+        }
+    }
+    if (i == 15) {
+        g->trace_errors[i].cmd = 0xffffffffu;
+        g->trace_errors[i].count++;               /* bounded overflow bucket */
+    }
+    if (type == VGPU_RESP_ERR_INVALID_CONTEXT_ID) {
+        for (i = 0; i < GPU_CTX_TABLE; i++)
+            if (g->trace_invalid[i].count == 0 || g->trace_invalid[i].id == j->hdr.ctx_id) {
+                u32 n = ++g->trace_invalid[i].count;
+
+                g->trace_invalid[i].id = j->hdr.ctx_id;
+                if (n == 1 || (n & 255u) == 0)
+                    GPU_CTX_LOG(g, "ps5: gpu ctx invalid id=%u cmd=0x%x first/count=%u\n",
+                                j->hdr.ctx_id, j->hdr.type, n);
+                break;
+            }
+    }
+}
+
+static void
+gpu_trace_window(struct gpu_dev *g)
+{
+    static u64 in_win_ms;                           /* the input devices' own window: they must report on a core whose gpu never errs */
+    u64 now = gpu_now_ms();
+    u32 i;
+
+    if (now - in_win_ms >= GPU_CTX_TRACE_WINDOW_MS) {
+        in_win_ms = now;
+        dev_input_trace_window();
+    }
+    if (g->trace_window_ms == 0 || now - g->trace_window_ms < GPU_CTX_TRACE_WINDOW_MS)
+        return;
+    for (i = 0; i < 16; i++)
+        if (g->trace_errors[i].count != 0) {
+            GPU_CTX_LOG(g, "ps5: gpu err window ms=%llu cmd=0x%x count=%u\n",
+                        (unsigned long long)(now - g->trace_window_ms),
+                        g->trace_errors[i].cmd, g->trace_errors[i].count);
+            g->trace_errors[i].count = 0;
+        }
+    if (g->trace_sc_flush[GPU_SC_KIND_2D] ||
+        g->trace_sc_flush[GPU_SC_KIND_BLOB] ||
+        g->trace_sc_flush[GPU_SC_KIND_3D] ||
+        g->trace_sc_flush[GPU_SC_KIND_REJECTED] ||
+        g->trace_sc_readback_count || g->trace_sc_readback_errors) {
+        GPU_CTX_LOG(g, "ps5: gpu sc window ms=%llu flush=2d:%u/blob:%u/3d:%u/rejected:%u readback_bytes=%llu readback_ms=%llu readback_avg_ms=%llu readback_errors=%u mirror_fallbacks=%llu\n",
+                    (unsigned long long)(now - g->trace_window_ms),
+                    g->trace_sc_flush[GPU_SC_KIND_2D],
+                    g->trace_sc_flush[GPU_SC_KIND_BLOB],
+                    g->trace_sc_flush[GPU_SC_KIND_3D],
+                    g->trace_sc_flush[GPU_SC_KIND_REJECTED],
+                    (unsigned long long)g->trace_sc_readback_bytes,
+                    (unsigned long long)g->trace_sc_readback_ms,
+                    (unsigned long long)(g->trace_sc_readback_count ?
+                        g->trace_sc_readback_ms / g->trace_sc_readback_count : 0),
+                    g->trace_sc_readback_errors,
+                    (unsigned long long)g->virgl_mirror_fallbacks);
+        dev_memset(g->trace_sc_flush, 0, sizeof(g->trace_sc_flush));
+        g->trace_sc_readback_bytes = 0;
+        g->trace_sc_readback_ms = 0;
+        g->trace_sc_readback_count = 0;
+        g->trace_sc_readback_errors = 0;
+    }
+#if LKL_GPU_FENCE_TRACE
+    {                                                   /* every window: what the core still holds, and the last fence id it answered */
+        struct gpu_job *hj;
+        u32 tl0 = 0, wait = 0, infl = 0, dq = 0, inq = 0, stp = 0, ringp = 0, ci, ri;
+        u64 oldest = 0;
+
+        for (hj = g->sc.tl0_head; hj != NULL; hj = hj->tnext)
+            tl0++;
+        for (hj = g->sc.wait_head; hj != NULL; hj = hj->snext)
+            wait++;
+        for (hj = g->sc.infl_head; hj != NULL; hj = hj->snext)
+            infl++;
+        for (ci = 0; ci < GPU_CTX_TABLE; ci++) {
+            struct gpu_ctx *hc = &g->ctx[ci];
+
+            if (hc->state != GC_LIVE)
+                continue;
+            for (hj = hc->dq_head; hj != NULL; hj = hj->next)
+                dq++;
+            stp += hc->c.status_pending != 0;
+            for (ri = 0; hc->rings != NULL && ri < hc->max_rings; ri++)
+                if (hc->rings[ri].head != NULL) {
+                    ringp++;
+                    if (oldest == 0 || hc->rings[ri].head->hdr.fence_id < oldest)
+                        oldest = hc->rings[ri].head->hdr.fence_id;
+                }
+        }
+        lkl_host_hlock_lock(g->lock);
+        for (hj = g->in_head; hj != NULL; hj = hj->next)
+            inq++;
+        lkl_host_hlock_unlock(g->lock);
+        GPU_CTX_LOG(g, "ps5: gpu fences window ms=%llu answered=%llu last_id=%llu (ctx %u ring %u) held: tl0=%u sc_wait=%u sc_infl=%u dq=%u status_pending=%u rings_pending=%u oldest_ring_fence=%llu inbox=%u zc_img=%d\n",
+                    (unsigned long long)(now - g->trace_window_ms), (unsigned long long)gpu_fresp_n, (unsigned long long)gpu_fresp_last, gpu_fresp_ctx, gpu_fresp_ring,
+                    tl0, wait, infl, dq, stp, ringp, (unsigned long long)oldest, inq, g->sc.zc ? g->sc.img_cur : -1);
+        gpu_fresp_n = 0;
+        gpu_fl_print_reset(g);
+    }
+#endif
+    if (gpu_as.settle_skipped != 0 || gpu_as.cursor_first != 0 || gpu_as.coalesced != 0 || gpu_as.fifo_followed != 0)         /* docs/PS5_GPU_LANES.md, docs/PS5_GPU_COALESCE.md (cumulative) */
+        GPU_CTX_LOG(g, "ps5: gpu lanes drained=%llu settle_skipped=%llu cursor_first=%llu coalesce_batches=%llu coalesced_jobs=%llu fifo_followed=%llu\n", (unsigned long long)gpu_as.drained,
+                    (unsigned long long)gpu_as.settle_skipped, (unsigned long long)gpu_as.cursor_first, (unsigned long long)gpu_as.coalesce_batches, (unsigned long long)gpu_as.coalesced,
+                    (unsigned long long)gpu_as.fifo_followed);
+#if LKL_TARGET_GPU_CTX_TRACE
+    {                                                   /* which blob resources the core holds (R26: a 640 KiB blob slice stayed live in the renderer after its context died): listed when the set changed */
+        static u64 blob_sig;
+        u32 i, n = 0;
+        u64 sig = 0;
+
+        for (i = 0; i < GPU_RES_MAX; i++) {
+            const struct gpu_res *br = &g->res[i];
+
+            if (br->state == GR_FREE || br->kind != GRK_BLOB)
+                continue;
+            n++;
+            sig = sig * 1099511628211ull + br->id + br->size + br->state;
+        }
+        if (sig != blob_sig) {
+            u32 shown = 0;
+
+            blob_sig = sig;
+            GPU_CTX_LOG(g, "ps5: gpu blobs live=%u (listing the first 8)\n", n);
+            for (i = 0; i < GPU_RES_MAX && shown < 8u; i++) {
+                const struct gpu_res *br = &g->res[i];
+
+                if (br->state == GR_FREE || br->kind != GRK_BLOB)
+                    continue;
+                shown++;
+                GPU_CTX_LOG(g, "ps5: gpu blob id=%u size=%lluK owner=c%u %s%s\n", br->id, (unsigned long long)(br->size >> 10), br->ctx_slot < GPU_CTX_TABLE ? g->ctx[br->ctx_slot].id : 0u,
+                            br->state == GR_MAPPED ? "mapped" : "created", br->pool != 0 ? " pool" : "");
+            }
+        }
+    }
+#endif
+    if (gpu_as.fence_legacy != 0 || gpu_as.fence_ringinfo != 0)                                 /* docs/PS5_FENCE_TIMELINES.md: render fences by timeline; inversions = early-signal hazards (cumulative) */
+        GPU_CTX_LOG(g, "ps5: gpu fence timelines legacy=%llu ringinfo=%llu inversions=%llu\n", (unsigned long long)gpu_as.fence_legacy, (unsigned long long)gpu_as.fence_ringinfo,
+                    (unsigned long long)gpu_as.fence_inv);
+    g->trace_window_ms = 0;
+}
+static void
+gpu_trace_ctx_name(char name[65], const struct vgpu_ctx_create *cmd)
+{
+    u32 k, n = cmd->nlen > 64 ? 64 : cmd->nlen;
+
+    for (k = 0; k < n; k++) {
+        u8 ch = (u8)cmd->debug_name[k];
+
+        name[k] = ch >= 32 && ch <= 126 ? (char)ch : '?';
+    }
+    name[n] = '\0';
+}
+
+void
+gpu_trace_sc_bind(struct gpu_dev *g, u32 kind, u32 res, u32 fmt, u32 w, u32 h, u32 reason)
+{
+    static const char *const kinds[] = {"none", "2d", "blob", "3d", "unknown"};
+    static const char *const reasons[] = {"ok", "bad-scanout", "bad-resource", "bad-format",
+                                           "bad-rect", "out-of-memory", "io-error"};
+    struct gpu_res *r;
+
+    if (kind > GPU_SC_KIND_REJECTED || reason > GPU_SC_BIND_IO)
+        return;
+    if (g->trace_sc_seen && g->trace_sc_kind == kind && g->trace_sc_reason == reason)
+        return;                                   /* one line per kind/reason transition */
+    g->trace_sc_seen = 1;
+    g->trace_sc_kind = kind;
+    g->trace_sc_reason = reason;
+    r = (kind == GPU_SC_KIND_2D || kind == GPU_SC_KIND_3D) ?
+        gpu_res_find(g, res) : NULL;
+    GPU_CTX_LOG(g, "ps5: gpu sc bind kind=%s res=%u fmt=%u flags=0x%x %ux%u %s\n",
+                kinds[kind], res, fmt, r != NULL ? r->flags : 0,
+                w, h, reasons[reason]);
+}
+
+void
+gpu_trace_sc_flush(struct gpu_dev *g, u32 kind)
+{
+    if (kind > GPU_SC_KIND_REJECTED)
+        kind = GPU_SC_KIND_REJECTED;
+    if (g->trace_window_ms == 0)
+        g->trace_window_ms = gpu_now_ms();
+    g->trace_sc_flush[kind]++;
+}
+
+void
+gpu_trace_sc_readback(struct gpu_dev *g, u32 bytes, u64 ms, int error)
+{
+    if (g->trace_window_ms == 0)
+        g->trace_window_ms = gpu_now_ms();
+    if (error)
+        g->trace_sc_readback_errors++;
+    else {
+        g->trace_sc_readback_bytes += bytes;
+        g->trace_sc_readback_ms += ms;
+        g->trace_sc_readback_count++;
+    }
+}
+
+#else
+#define GPU_CTX_LOG(g, ...) ((void)0)
+#define gpu_trace_response(g, j, type) ((void)0)
+#define gpu_trace_window(g) ((void)0)
+#define GPU_CREATE_STAGE(why) ((void)0)
+#endif
+
+/* -DLKL_GPU_RES_TRACE=1 (default off): a 512-event ring of every virgl resource create / attach / detach / unref / context release, dumped to the ring log once at a context's first refused stream (at most four dumps per device start).  Each event is op:ctx:res:status; ops: C create, c create refused (status = the renderer's errno), M mirror create of a dumb resource, A attach sent, a attach skipped (the context
+ * already holds it), f attach refused, D detach sent, d detach skipped (it holds nothing), U unref (ctx 0; status = the number of context connections that were told), u mirror free, X context released (res = imports it held).
+ * It answers 'Illegal resource N' in a stream: whether the core ever attached N to that context, whether it detached or unref'd it, and in which order. */
+#ifndef LKL_GPU_RES_TRACE
+#define LKL_GPU_RES_TRACE 0
+#endif
+#if LKL_GPU_RES_TRACE
+#define GPU_RT_N 512u
+static u32 gpu_rt_a[GPU_RT_N], gpu_rt_b[GPU_RT_N], gpu_rt_seq, gpu_rt_dumps;
+
+static void
+gpu_rt_note(char op, u32 ctx, u32 res, u32 st)
+{
+    u32 i = gpu_rt_seq++ % GPU_RT_N;
+
+    gpu_rt_a[i] = ((u32)(unsigned char)op << 24) | ((st & 0xffu) << 16) | (ctx & 0xffffu);
+    gpu_rt_b[i] = res;
+}
+
+static void
+gpu_rt_dump(const char *why, u32 ctx)
+{
+    u32 n = gpu_rt_seq < GPU_RT_N ? gpu_rt_seq : GPU_RT_N, first = gpu_rt_seq - n, pad = (8u - (n & 7u)) & 7u, k, i;
+
+    if (gpu_rt_dumps >= 4u)
+        return;
+    gpu_rt_dumps++;
+    lkl_printf("ps5: gpu res-trace dump why=%s ctx=%u events=%u total=%u (op:ctx:res:status, oldest first, '-' pads the first line)\n", why, ctx, n, gpu_rt_seq);
+    for (k = 0; k < n + pad; k += 8u) {
+        u32 a[8], r[8];
+
+        for (i = 0; i < 8u; i++) {
+            if (k + i < pad) {
+                a[i] = (u32)'-' << 24;
+                r[i] = 0;
+            } else {
+                u32 x = (first + k + i - pad) % GPU_RT_N;
+
+                a[i] = gpu_rt_a[x];
+                r[i] = gpu_rt_b[x];
+            }
+        }
+        lkl_printf("ps5: gpu rt %c:%u:%u:%u %c:%u:%u:%u %c:%u:%u:%u %c:%u:%u:%u %c:%u:%u:%u %c:%u:%u:%u %c:%u:%u:%u %c:%u:%u:%u\n",
+                   (char)(a[0] >> 24), a[0] & 0xffffu, r[0], (a[0] >> 16) & 0xffu, (char)(a[1] >> 24), a[1] & 0xffffu, r[1], (a[1] >> 16) & 0xffu,
+                   (char)(a[2] >> 24), a[2] & 0xffffu, r[2], (a[2] >> 16) & 0xffu, (char)(a[3] >> 24), a[3] & 0xffffu, r[3], (a[3] >> 16) & 0xffu,
+                   (char)(a[4] >> 24), a[4] & 0xffffu, r[4], (a[4] >> 16) & 0xffu, (char)(a[5] >> 24), a[5] & 0xffffu, r[5], (a[5] >> 16) & 0xffu,
+                   (char)(a[6] >> 24), a[6] & 0xffffu, r[6], (a[6] >> 16) & 0xffu, (char)(a[7] >> 24), a[7] & 0xffffu, r[7], (a[7] >> 16) & 0xffu);
+    }
+}
+#define GPU_RT(op, ctx, res, st) gpu_rt_note((op), (ctx), (res), (st))
+#define GPU_RT_DUMP(why, ctx) gpu_rt_dump((why), (ctx))
+#define GPU_RT_RESET() (gpu_rt_seq = gpu_rt_dumps = 0)
+#else
+#define GPU_RT(op, ctx, res, st) ((void)0)
+#define GPU_RT_DUMP(why, ctx) ((void)0)
+#define GPU_RT_RESET() ((void)0)
+#endif
+
+/* -DLKL_GPU_BLOB_TRACE=1 (default off, independent of the context trace): the first 16 refused / failed blob creates and failed blob maps as ring lines (ids, size, flags, mem, the server's errno), so a
+ * guest `response 0x1205 (command 0x10c)` can be attributed to the core's own checks or to the server's reply from the ring alone. */
+#ifndef LKL_GPU_BLOB_TRACE
+#define LKL_GPU_BLOB_TRACE 0
+#endif
+#if LKL_GPU_BLOB_TRACE
+static lkl_u32 gpu_blob_trace_n;
+#define GPU_BLOB_LOG(...) do { if (__atomic_add_fetch(&gpu_blob_trace_n, 1, __ATOMIC_RELAXED) <= 16u) lkl_printf(__VA_ARGS__); } while (0)
+#else
+#define GPU_BLOB_LOG(...) ((void)0)
+#endif
+
+/* -DLKL_GPU_REGION_STATS=1 (default off): the occupancy of the host-visible region as the GUEST's drm_mm sees it.  The guest allocates a node of `size` in its host-visible region at every
+ * RESOURCE_CREATE_BLOB with MAPPABLE (virtio_gpu_vram_create), long before MAP_BLOB, and a full region fails there with ENOSPC without any command reaching the core: the only place the core can
+ * see it is the sum of the live MAPPABLE blob sizes.  One ring line each time the high-water mark passes another 64 MiB (so at most region/64 MiB lines) and one at device shutdown; the gpu worker
+ * is the only writer (create / free), so plain integers. */
+#ifndef LKL_GPU_REGION_STATS
+#define LKL_GPU_REGION_STATS 0
+#endif
+#if LKL_GPU_REGION_STATS
+static lkl_u64 hv_live, hv_peak, hv_logged;
+static lkl_u32 hv_n;
+#define HV_STEP (64ull << 20)
+static void
+hv_line(struct gpu_dev *g, const char *what)
+{
+    lkl_printf("ps5: gpu region %s live=%lluMiB/%lluMiB n=%u peak=%lluMiB blobs=%llu mapped=%u\n", what, (unsigned long long)(hv_live >> 20),
+               (unsigned long long)(g->cfg.region_bytes >> 20), (unsigned)hv_n, (unsigned long long)(hv_peak >> 20),
+               (unsigned long long)__atomic_load_n(&gpu_st.blobs_live, __ATOMIC_RELAXED), (unsigned)__atomic_load_n(&gpu_st.blobs_mapped_live, __ATOMIC_RELAXED));
+}
+static void
+hv_add(struct gpu_dev *g, lkl_u64 size)
+{
+    hv_live += (size + 4095u) & ~4095ull;
+    hv_n++;
+    if (hv_live > hv_peak)
+        hv_peak = hv_live;
+    if (hv_peak >= hv_logged + HV_STEP) {
+        hv_logged = hv_peak - (hv_peak % HV_STEP);
+        hv_line(g, "high-water");
+    }
+}
+static void
+hv_sub(lkl_u64 size)
+{
+    const lkl_u64 b = (size + 4095u) & ~4095ull;
+
+    hv_live = hv_live >= b ? hv_live - b : 0;
+    if (hv_n != 0)
+        hv_n--;
+}
+#define HV_ADD(g, r) do { if ((r)->flags & VGPU_BLOB_FLAG_MAPPABLE) hv_add((g), (r)->size); } while (0)
+#define HV_SUB(r) do { if ((r)->flags & VGPU_BLOB_FLAG_MAPPABLE) hv_sub((r)->size); } while (0)
+#else
+#define HV_ADD(g, r) ((void)0)
+#define HV_SUB(r) ((void)0)
+#endif
+
+/* -DLKL_GPU_SLOW_JOB=1 (default off): who made a queued control-queue job wait.  The gpu worker runs ONE job at a time to completion (SUBMIT_3D / flush / transfer wait for the server's reply inside it), so every
+ * later command of every context, a CREATE_BLOB included, waits behind it, and the guest's synchronous waits (virtgpu_vq.c: CREATE_BLOB and CTX_CREATE) give up after their own timeout.  When a job
+ * starts later than LKL_GPU_SLOW_JOB_MS (default 2000) after the lease holder queued it, one ring line names it and the job that held the worker (the previous job's start to now); at most 16 per device
+ * start, printed by the worker only. */
+#ifndef LKL_GPU_SLOW_JOB
+#define LKL_GPU_SLOW_JOB 0
+#endif
+#ifndef LKL_GPU_SLOW_JOB_MS
+#define LKL_GPU_SLOW_JOB_MS 2000u
+#endif
+#if LKL_GPU_SLOW_JOB
+static lkl_u32 sj_n, sj_cur_type, sj_cur_ctx;
+static lkl_u64 sj_cur_start;
+static void
+sj_note(struct gpu_job *j)
+{
+    const lkl_u64 now = gpu_now_ms(), age = now >= j->enq_ms ? now - j->enq_ms : 0;
+
+    if (age >= LKL_GPU_SLOW_JOB_MS && sj_n < 16u) {
+        sj_n++;
+        lkl_printf("ps5: gpu slow job type=0x%x ctx=%u age=%llums blocked_by type=0x%x ctx=%u for=%llums\n", (unsigned)j->hdr.type, (unsigned)j->hdr.ctx_id, (unsigned long long)age,
+                   (unsigned)sj_cur_type, (unsigned)sj_cur_ctx, (unsigned long long)(sj_cur_start != 0 && now >= sj_cur_start ? now - sj_cur_start : 0));
+    }
+    sj_cur_type = j->hdr.type;
+    sj_cur_ctx = j->hdr.ctx_id;
+    sj_cur_start = now;
+}
+#define SJ_NOTE(j) sj_note(j)
+#define SJ_ENQ(j) ((j)->enq_ms = gpu_now_ms())
+#else
+#define SJ_NOTE(j) ((void)0)
+#define SJ_ENQ(j) ((void)0)
+#endif
+
+static lkl_u64 gpu_handshake_refused;
+
+/* ---- blob export for the bridge (S2) ------------------------------------------------------------------------------------------------------------------ */
+/* The bridge sends a Linux dma-buf that is a virtio-gpu blob to a Wayland server as the blob's own FreeBSD shared-memory object: lkl_gpu_blob_export() runs on the BRIDGE thread,
+ * the resource table is worker-only, so the descriptors live in this small registry (index = the resource slot) under its own short-section lock.  A reader takes a reference,
+ * fget()s the descriptor, installs the file again in the kproc table and drops both; the worker waits for the references of a slot it unpublishes BEFORE it closes the descriptor
+ * (so the number cannot be reused under a reader). */
+struct gpu_exp { u32 id; u32 refs; int fd; };
+static struct {
+    void *lock;
+    struct gpu_exp *e;                              /* GPU_RES_MAX entries */
+    u32 up, users;                                  /* up: the registry is usable; users: threads inside lkl_gpu_blob_export (atomic: the lock itself goes away at release) */
+} gx;
+
+static void
+gx_wait_ms(void)
+{
+    lkl_u32 w = 0;
+
+    (void)lkl_host_wait_ms_teardown(&w, 0, 1);      /* nobody changes `w`: a 1 ms sleep */
+}
+
+static void
+gx_publish(u32 slot, u32 id, int fd)
+{
+    if (gx.lock == NULL)
+        return;
+    lkl_host_hlock_lock(gx.lock);
+    gx.e[slot].id = id;
+    gx.e[slot].refs = 0;
+    gx.e[slot].fd = fd;
+    lkl_host_hlock_unlock(gx.lock);
+}
+
+/* Hide the slot and wait for the exporters that already hold it: afterwards nobody uses the descriptor. */
+static void
+gx_unpublish(u32 slot)
+{
+    if (gx.lock == NULL)
+        return;
+    lkl_host_hlock_lock(gx.lock);
+    gx.e[slot].id = 0;
+    while (gx.e[slot].refs != 0) {
+        lkl_host_hlock_unlock(gx.lock);
+        gx_wait_ms();
+        lkl_host_hlock_lock(gx.lock);
+    }
+    gx.e[slot].fd = -1;
+    lkl_host_hlock_unlock(gx.lock);
+}
+
+int
+lkl_gpu_blob_export(lkl_u32 res_id, int *kfd)
+{
+    struct gpu_exp *ent = NULL;
+    void *fp = NULL, *td = dev_curthread();
+    u32 i;
+    int e, kfd_src = -1;
+
+    if (res_id == 0 || kfd == NULL)
+        return GB_EINVAL;
+    __atomic_add_fetch(&gx.users, 1, __ATOMIC_SEQ_CST);                  /* the teardown waits for every user before it frees the lock and the table */
+    if (!__atomic_load_n(&gx.up, __ATOMIC_SEQ_CST) || dev_ki == NULL || dev_ki->finstall == NULL) {
+        __atomic_sub_fetch(&gx.users, 1, __ATOMIC_SEQ_CST);
+        return GB_ENOSYS;
+    }
+    lkl_host_hlock_lock(gx.lock);
+    for (i = 0; i < GPU_RES_MAX; i++)
+        if (gx.e[i].id == res_id && gx.e[i].fd >= 0) {
+            ent = &gx.e[i];
+            ent->refs++;
+            kfd_src = ent->fd;
+            break;
+        }
+    lkl_host_hlock_unlock(gx.lock);
+    if (ent == NULL) {
+        __atomic_sub_fetch(&gx.users, 1, __ATOMIC_SEQ_CST);
+        return GB_ENOENT;
+    }
+    e = DK(fget)(td, kfd_src, NULL, &fp);
+    if (e == 0) {
+        e = DK(finstall)(td, fp, kfd, 0, NULL);
+        (void)DK(fdrop)(fp, td);
+    }
+    lkl_host_hlock_lock(gx.lock);
+    ent->refs--;
+    lkl_host_hlock_unlock(gx.lock);
+    __atomic_sub_fetch(&gx.users, 1, __ATOMIC_SEQ_CST);
+    return e;
+}
+
+/* ---- small helpers ----------------------------------------------------------------------------------------------------------------------------- */
+
+int
+gpu_should_abort(struct gpu_dev *g)
+{
+    return __atomic_load_n(&g->stopping, __ATOMIC_ACQUIRE) != 0 || lkl_host_is_dead();
+}
+
+static void
+gpu_kick(struct gpu_dev *g)
+{
+    __atomic_add_fetch(&g->kick, 1, __ATOMIC_SEQ_CST);
+    lkl_host_wake(&g->kick);
+}
+
+static void
+gpu_done(struct gpu_dev *g)
+{
+    __atomic_add_fetch(&g->done, 1, __ATOMIC_SEQ_CST);
+    lkl_host_wake(&g->done);
+}
+
+static u32
+gpu_next_gen(struct gpu_dev *g)
+{
+    u32 v = ++g->cookie_seq;
+
+    if (v == 0)
+        v = ++g->cookie_seq;
+    return v;
+}
+
+/* kqueue wrappers (worker thread only; kq_op returns >= 0 or a negated errno) */
+static int
+kq_add(struct gpu_dev *g, int fd, u64 cookie)
+{
+    int r = DK(kq_op)(dev_curthread(), LKL_KQ_ADD_READ_ONESHOT, g->kq, fd, (void *)(unsigned long)cookie, NULL, 0, 0);
+
+    return r < 0 ? -r : 0;
+}
+
+static void
+kq_del(struct gpu_dev *g, int fd)
+{
+    (void)DK(kq_op)(dev_curthread(), LKL_KQ_DEL, g->kq, fd, NULL, NULL, 0, 0);
+}
+
+int
+gpu_kq_watch(struct gpu_dev *g, int fd, u64 cookie)
+{
+    return kq_add(g, fd, cookie);
+}
+
+void
+gpu_kq_unwatch(struct gpu_dev *g, int fd)
+{
+    kq_del(g, fd);
+}
+
+/* ---- jobs: the inbox, the free list, scatter/gather over the descriptor chain --------------------------------------------------------------------- */
+
+static struct gpu_job *
+job_get(struct gpu_dev *g)
+{
+    struct gpu_job *j;
+
+    lkl_host_hlock_lock(g->lock);
+    j = g->free_jobs;
+    if (j != NULL)
+        g->free_jobs = j->next;
+    lkl_host_hlock_unlock(g->lock);
+    if (j != NULL)
+        dev_memset(j, 0, sizeof(*j));
+    return j;
+}
+
+static void
+job_put(struct gpu_dev *g, struct gpu_job *j)
+{
+    if (j->tl0_in)
+        sc_tl0_forget(g, j);                        /* dropped without an answer (the device stops): never left in the fence-order list */
+    if (j->heap)
+        dev_free(j->iov);
+    lkl_host_hlock_lock(g->lock);
+    j->next = g->free_jobs;
+    g->free_jobs = j;
+    lkl_host_hlock_unlock(g->lock);
+}
+
+/* Fill j->iov/wr/niov and the byte totals from the request's chain.  0, or -1 when the chain does not fit in memory. */
+static int
+job_chain(struct gpu_job *j)
+{
+    struct dev_vreq *req = j->req;
+    u32 n = req->buf_count, i;
+
+    if (n <= DEV_VIRTIO_REQ_MAX_BUFS) {
+        j->iov = req->buf;
+        j->wr = req->buf_write;
+    } else {
+        j->iov = dev_alloc(n * (sizeof(struct dev_iovec) + 1));
+        if (j->iov == NULL)
+            return -1;
+        j->wr = (u8 *)(j->iov + n);
+        j->heap = 1;
+        (void)dev_virtio_req_chain(req, j->iov, j->wr, n);
+    }
+    j->niov = n;
+    for (i = 0; i < n; i++) {
+        if (j->wr[i])
+            j->in_bytes += (u32)j->iov[i].iov_len;
+        else
+            j->out_bytes += (u32)j->iov[i].iov_len;
+    }
+    return 0;
+}
+
+/* Copy up to n bytes of the device-readable stream starting at `off` into dst; returns the bytes copied. */
+u32
+jr(const struct gpu_job *j, u64 off, void *dst, u32 n)
+{
+    u64 pos = 0, cur = off;
+    u32 got = 0, i;
+
+    for (i = 0; i < j->niov && got < n; i++) {
+        u64 len;
+
+        if (j->wr[i])
+            continue;
+        len = j->iov[i].iov_len;
+        if (cur < pos + len) {
+            u64 start = cur - pos, take = len - start;
+
+            if (take > n - got)
+                take = n - got;
+            dev_memcpy((u8 *)dst + got, (const u8 *)j->iov[i].iov_base + start, (unsigned long)take);
+            got += (u32)take;
+            cur += take;
+        }
+        pos += len;
+    }
+    return got;
+}
+
+/* Copy up to n bytes into the device-writable stream at `off`; returns the bytes copied. */
+static u32
+jw(const struct gpu_job *j, u64 off, const void *src, u32 n)
+{
+    u64 pos = 0, cur = off;
+    u32 put = 0, i;
+
+    for (i = 0; i < j->niov && put < n; i++) {
+        u64 len;
+
+        if (!j->wr[i])
+            continue;
+        len = j->iov[i].iov_len;
+        if (cur < pos + len) {
+            u64 start = cur - pos, take = len - start;
+
+            if (take > n - put)
+                take = n - put;
+            dev_memcpy((u8 *)j->iov[i].iov_base + start, (const u8 *)src + put, (unsigned long)take);
+            put += (u32)take;
+            cur += take;
+        }
+        pos += len;
+    }
+    return put;
+}
+
+/* The segments of guest memory that hold readable bytes [off, off + len): up to max entries; returns how many, or 0 when they do not fit / are not all present. */
+static u32
+jslice(const struct gpu_job *j, u64 off, u64 len, struct dev_iovec *out, u32 max)
+{
+    u64 pos = 0, cur = off, end = off + len;
+    u32 n = 0, i;
+
+    for (i = 0; i < j->niov && cur < end; i++) {
+        u64 slen;
+
+        if (j->wr[i])
+            continue;
+        slen = j->iov[i].iov_len;
+        if (cur < pos + slen) {
+            u64 start = cur - pos, take = slen - start;
+
+            if (take > end - cur)
+                take = end - cur;
+            if (n >= max)
+                return 0;
+            out[n].iov_base = (u8 *)j->iov[i].iov_base + start;
+            out[n].iov_len = (unsigned long)take;
+            n++;
+            cur += take;
+        }
+        pos += slen;
+    }
+    return cur == end ? n : 0;
+}
+
+/* Function timers (docs/PS5_FN_TIMERS.md): the guest-visible latency of the two commands whose answer comes late, queued -> answered (fence signalled / frame shown). */
+static void
+gpu_ft_done(u32 type, lkl_u64 enq)
+{
+    lkl_u64 t1;
+
+    if (type != VGPU_CMD_SUBMIT_3D && type != VGPU_CMD_RESOURCE_FLUSH)
+        return;
+    t1 = lkl_ft_tsc();
+    if (type == VGPU_CMD_SUBMIT_3D) {
+        LKL_FT_SPAN("gpu.submit3d_total", enq, t1);
+    } else {
+        LKL_FT_SPAN("gpu.flush_total", enq, t1);
+    }
+}
+
+/* The request is done: publish the used ring (never while the core is DEAD or the device stops: the guest is gone) and recycle the job. */
+void
+job_finish(struct gpu_dev *g, struct gpu_job *j, u32 used)
+{
+    struct dev_vreq *req = j->req;
+    u32 ft_type = j->hdr.type;
+    lkl_u64 ft_enq = j->ft_enq;
+
+    if (!gpu_should_abort(g))
+        dev_virtio_req_complete(req, used);
+    GPIPE_JOB_DONE(g, j);
+    gpu_ft_done(ft_type, ft_enq);
+    job_put(g, j);
+}
+
+/* Write the response (header with the echoed fence, then the payload) and finish. */
+void
+job_resp(struct gpu_dev *g, struct gpu_job *j, u32 type, const void *payload, u32 plen)
+{
+    struct vgpu_hdr r;
+    u32 w = 0;
+
+    dev_memset(&r, 0, sizeof(r));
+    r.type = type;
+    if (j->hdr.flags & VGPU_FLAG_FENCE) {
+        r.flags = j->hdr.flags & (VGPU_FLAG_FENCE | VGPU_FLAG_INFO_RING_IDX);
+        r.fence_id = j->hdr.fence_id;
+        r.ctx_id = j->hdr.ctx_id;
+        r.ring_idx = j->hdr.ring_idx;
+    }
+    if (j->in_bytes >= sizeof(r)) {
+        w = jw(j, 0, &r, sizeof(r));
+        if (plen != 0)
+            w += jw(j, sizeof(r), payload, plen);
+    }
+    gpu_trace_response(g, j, type);
+    if (type >= 0x1200u)
+        GST_ADD(g, resp_err, 1);
+    else
+        GST_ADD(g, resp_ok, 1);
+    job_finish(g, j, w);
+}
+
+/* ---- contexts and fence rings ---------------------------------------------------------------------------------------------------------------------- */
+
+static struct gpu_ctx *
+ctx_find(struct gpu_dev *g, u32 id)
+{
+    u32 i;
+
+    if (id == 0)
+        return NULL;
+    for (i = 0; i < GPU_CTX_TABLE; i++)
+        if (g->ctx[i].state != GC_FREE && g->ctx[i].id == id)
+            return &g->ctx[i];
+    return NULL;
+}
+
+static u32
+ctx_slot(struct gpu_dev *g, struct gpu_ctx *c)
+{
+    return (u32)(c - g->ctx);
+}
+
+/* The EOF watch of the context's socket: registered while the worker is not inside a transaction that expects a reply. */
+static void
+watch_pause(struct gpu_dev *g, struct gpu_ctx *c)
+{
+    if (c->watch_armed) {
+        kq_del(g, c->c.fd);
+        c->watch_armed = 0;
+        c->watch_gen = 0;                       /* an event already queued for the old registration is stale */
+    }
+}
+
+/* 0 or a FreeBSD errno (the registration failed: the caller loses the context). */
+static int
+watch_arm(struct gpu_dev *g, struct gpu_ctx *c)
+{
+    u32 gen;
+    int e;
+
+    if (c->state != GC_LIVE || c->watch_armed)
+        return 0;
+    gen = gpu_next_gen(g);
+    e = kq_add(g, c->c.fd, GPU_CK_MAKE(GPU_CK_SOCK, ctx_slot(g, c), 0, gen));
+    if (e == 0) {
+        c->watch_armed = 1;
+        c->watch_gen = gen;
+    }
+    return e;
+}
+
+/* Append a job to its ring's FIFO (ascending seq) with the response it gets when the fence completes. */
+static void
+ring_append(struct gpu_dev *g, struct gpu_ring *r, struct gpu_job *j, u64 seq, u32 type, const void *payload, u32 plen)
+{
+    j->seq = seq;
+    j->resp_type = type;
+    j->plen = plen;
+    if (plen != 0)
+        dev_memcpy(j->payload, payload, plen);
+    j->next = NULL;
+    if (r->tail != NULL)
+        r->tail->next = j;
+    else
+        r->head = j;
+    r->tail = j;
+    GST_ADD(g, fences_pending, 1);
+}
+
+/* The early-signal hazard (docs/PS5_FENCE_TIMELINES.md "Per-file render timelines"): a fence WITHOUT ring info is on the guest's device-wide dma-fence context, and the stock driver signals every older fence of that context when
+ * a newer one is answered.  Answering j while an older such fence of ANOTHER context is still pending (in a ring, or its stream still in flight) makes the guest signal that older fence before its work ran: its waiter (the
+ * compositor sampling the client's buffer) reads a half-rendered frame.  Counted, never changed: a guest that gives every file its own fence context (ring info on every render fence) leaves this at 0. */
+static int
+fence_inverted(struct gpu_dev *g, const struct gpu_job *j)
+{
+    u32 ci, ri;
+
+    for (ci = 0; ci < GPU_CTX_TABLE; ci++) {
+        const struct gpu_ctx *o = &g->ctx[ci];
+
+        if (o->state != GC_LIVE)
+            continue;
+        for (ri = 0; o->rings != NULL && ri < o->max_rings; ri++) {
+            const struct gpu_job *h = o->rings[ri].head;
+
+            if (h != NULL && h != j && (h->hdr.flags & VGPU_FLAG_FENCE) && !(h->hdr.flags & VGPU_FLAG_INFO_RING_IDX) && h->hdr.fence_id < j->hdr.fence_id)
+                return 1;
+        }
+        if (o->vs.job != NULL && o->vs.job != j && o->vs.fenced && (o->vs.job->hdr.flags & VGPU_FLAG_FENCE) && !(o->vs.job->hdr.flags & VGPU_FLAG_INFO_RING_IDX) &&
+            o->vs.job->hdr.fence_id < j->hdr.fence_id)
+            return 1;
+    }
+    return 0;
+}
+
+static void
+ring_complete_upto(struct gpu_dev *g, struct gpu_ctx *c, struct gpu_ring *r, u64 seq)
+{
+    struct gpu_job *j;
+
+    while ((j = r->head) != NULL && j->seq <= seq) {
+        r->head = j->next;
+        if (r->head == NULL)
+            r->tail = NULL;
+        GST_SUB(g, fences_pending, 1);
+        GST_ADD(g, fences_completed, 1);
+        if (c->capset_id != GPU_CAPSET_ID && (j->hdr.flags & VGPU_FLAG_FENCE)) {
+            if (j->hdr.flags & VGPU_FLAG_INFO_RING_IDX) {
+                GPU_AS_NOTE(g, fence_ringinfo);
+            } else {
+                GPU_AS_NOTE(g, fence_legacy);
+                if (fence_inverted(g, j))
+                    GPU_AS_NOTE(g, fence_inv);
+            }
+        }
+        /* A virgl ring-0 fence without INFO_RING_IDX is on the display
+         * timeline too.  The renderer may finish before an older page flip,
+         * but the guest must observe that flip's fence first.  Venus keeps
+         * its existing per-ring completion behavior. */
+        if (c->capset_id != GPU_CAPSET_ID &&
+            !(j->hdr.flags & VGPU_FLAG_INFO_RING_IDX) &&
+            sc_defer_fenced(g, j, j->resp_type, j->payload, j->plen))
+            continue;
+        job_resp(g, j, j->resp_type, j->payload, j->plen);
+    }
+    gpu_sc_fence_done(g);                         /* a pending scanout can now read the completed writer */
+}
+
+/* Complete every pending fence of every ring with ERR_UNSPEC (the context is lost or destroyed): Linux's fences signal, nothing hangs. */
+static void
+ctx_fail_fences(struct gpu_dev *g, struct gpu_ctx *c)
+{
+    u32 i;
+
+    for (i = 0; c->rings != NULL && i < c->max_rings; i++) {
+        struct gpu_ring *r = &c->rings[i];
+        struct gpu_job *j;
+
+        while ((j = r->head) != NULL) {
+            r->head = j->next;
+            if (r->head == NULL)
+                r->tail = NULL;
+            GST_SUB(g, fences_pending, 1);
+            GST_ADD(g, fences_failed, 1);
+            job_resp(g, j, VGPU_RESP_ERR_UNSPEC, NULL, 0);
+        }
+    }
+}
+
+int
+res_has_import(const struct gpu_res *r, u32 slot)
+{
+    return (r->imports[slot / 64u] & (1ull << (slot % 64u))) != 0;
+}
+
+static void
+res_set_import(struct gpu_res *r, u32 slot)
+{
+    r->imports[slot / 64u] |= 1ull << (slot % 64u);
+}
+
+/* `slot` has just imported `r`: it now shares a resource with every other context that holds it.  The control queue is ordered and the stock guest relies on that between contexts (the Linux virtio-gpu
+ * driver has no implicit cross-context sync in execbuffer: a buffer rendered by one process, copied by Xorg and sampled by KWin is ordered only by arrival at the host), so a job of one sharing context waits for the
+ * other's pending SUBMIT_STATUS (handle_job). */
+static void
+ctx_share_note(struct gpu_dev *g, const struct gpu_res *r, u32 slot)
+{
+    u32 s;
+
+    for (s = 0; s < GPU_CTX_TABLE; s++) {
+        if (s == slot || !res_has_import(r, s))
+            continue;
+        g->ctx[slot].share[s / 64u] |= 1ull << (s % 64u);
+        g->ctx[s].share[slot / 64u] |= 1ull << (slot % 64u);
+    }
+}
+
+/* The context slot is released: it shares nothing any more. */
+static void
+ctx_share_clear(struct gpu_dev *g, u32 slot)
+{
+    u32 s;
+
+    for (s = 0; s < GPU_CTX_TABLE; s++)
+        g->ctx[s].share[slot / 64u] &= ~(1ull << (slot % 64u));
+    for (s = 0; s < GPU_CTX_TABLE / 64u; s++)
+        g->ctx[slot].share[s] = 0;
+}
+
+static void
+res_clear_import(struct gpu_res *r, u32 slot)
+{
+    r->imports[slot / 64u] &= ~(1ull << (slot % 64u));
+}
+
+/* The server dropped every resource this context had imported when its connection ended: forget them (blob slots are scanned: the table is small and this is a rare event). */
+static void
+res_forget_imports(struct gpu_dev *g, struct gpu_ctx *c)
+{
+    u32 i, slot = ctx_slot(g, c);
+
+    for (i = 0; i < GPU_RES_MAX; i++)
+        if (g->res[i].state != GR_FREE && res_has_import(&g->res[i], slot)) {
+            res_clear_import(&g->res[i], slot);
+            if (g->res[i].kind == GRK_BLOB)
+                GST_SUB(g, imports_live, 1);
+        }
+}
+
+/* Release everything a context holds (not its table entry): doorbells, socket, rings.  Pending fences complete with ERR_UNSPEC unless the device is stopping. */
+static void job_err(struct gpu_dev *g, struct gpu_job *j, u32 type);
+static void vs_pending_clear(struct gpu_dev *g, struct gpu_ctx *c);
+static void ctx_replay_deferred(struct gpu_dev *g, struct gpu_ctx *c);
+
+static void
+ctx_release(struct gpu_dev *g, struct gpu_ctx *c)
+{
+    u32 i;
+
+    GPU_RT('X', c->id, 0, 0);
+    res_forget_imports(g, c);
+    ctx_share_clear(g, ctx_slot(g, c));
+    c->watch_armed = 0;                         /* closing the socket drops the registration */
+    vs_pending_clear(g, c);
+    if (c->vs.job != NULL) {                    /* a SUBMIT_3D that waited for its status: the context is gone, the guest's submit fails */
+        struct gpu_job *vj = c->vs.job;
+
+        c->vs.job = NULL;
+        if (c->vs.heap)
+            dev_free(c->vs.seg);
+        c->vs.seg = NULL;
+        c->vs.heap = 0;
+        if (__atomic_load_n(&g->stopping, __ATOMIC_ACQUIRE))
+            job_put(g, vj);
+        else
+            job_err(g, vj, VGPU_RESP_ERR_UNSPEC);
+        while (c->vs.nmore != 0) {                  /* the jobs that went out in the same submit */
+            vj = c->vs.more[--c->vs.nmore];
+            if (__atomic_load_n(&g->stopping, __ATOMIC_ACQUIRE))
+                job_put(g, vj);
+            else
+                job_err(g, vj, VGPU_RESP_ERR_UNSPEC);
+        }
+    }
+    c->rewait_rings = 0;
+    if (c->dq_head != NULL) {                   /* jobs that waited for it: handled again, they find a lost context and fail like any other job of one */
+        if (__atomic_load_n(&g->stopping, __ATOMIC_ACQUIRE)) {
+            struct gpu_job *dj;
+
+            while ((dj = c->dq_head) != NULL) {
+                c->dq_head = dj->next;
+                job_put(g, dj);
+            }
+            c->dq_tail = NULL;
+        } else {
+            ctx_replay_deferred(g, c);
+        }
+    }
+    for (i = 0; c->rings != NULL && i < c->max_rings; i++) {
+        if (c->rings[i].bell_fd >= 0)
+            vt_fd_close(g, c->rings[i].bell_fd);
+        c->rings[i].bell_fd = -1;
+        c->rings[i].bell_gen = 0;
+    }
+    if (c->rings != NULL) {
+        struct gpu_job *j;
+
+        if (__atomic_load_n(&g->stopping, __ATOMIC_ACQUIRE)) {  /* the guest is gone: drop the jobs without completing them */
+            for (i = 0; i < c->max_rings; i++)
+                while ((j = c->rings[i].head) != NULL) {
+                    c->rings[i].head = j->next;
+                    GST_SUB(g, fences_pending, 1);
+                    job_put(g, j);
+                }
+        } else {
+            ctx_fail_fences(g, c);
+        }
+        dev_free(c->rings);
+        c->rings = NULL;
+    }
+    gpu_sc_fence_done(g);                         /* a lost writer must not strand its earlier flush */
+    c->max_rings = 0;
+    vt_close(g, &c->c);
+}
+
+#if LKL_TARGET_GPU_CTX_TRACE
+void
+gpu_io_err_note(struct gpu_dev *g, const char *file, unsigned line)
+{
+    static u32 n;
+    u32 k = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
+    const char *b = file;
+    const char *p;
+
+    (void)g;
+    for (p = file; *p != '\0'; p++)
+        if (*p == '/')
+            b = p + 1;
+    if (k <= 64u)
+        lkl_printf("ps5: gpu io_error #%u at %s:%u\n", (unsigned)k, b, line);
+}
+#endif
+
+/* A live context is lost: the server went away, broke the protocol or timed out.  The counters move before the pending fences complete: whoever sees a
+ * failed fence also sees the context lost. */
+static void
+ctx_lose(struct gpu_dev *g, struct gpu_ctx *c)
+{
+    if (c->state != GC_LIVE)
+        return;
+    c->state = GC_LOST;
+    GST_SUB(g, ctx_live, 1);
+    GST_ADD(g, ctx_lost_live, 1);
+    GST_ADD(g, ctx_lost, 1);
+    ctx_release(g, c);
+}
+#if LKL_TARGET_GPU_CTX_TRACE
+static void
+ctx_lose_traced(struct gpu_dev *g, struct gpu_ctx *c, const char *origin, u32 line)
+{
+    if (c->state != GC_LIVE)
+        return;
+    GPU_CTX_LOG(g, "ps5: gpu ctx LOST id=%u cap=%u origin=%s:%u wire=0x%x phase=%s err=%d live=%llu\n",
+                c->id, c->capset_id, origin, line, c->c.trace_cmd,
+                c->c.trace_phase != NULL ? c->c.trace_phase : "no-wire-error",
+                c->c.trace_error, (unsigned long long)GST_GET(g, ctx_live));
+    ctx_lose(g, c);
+}
+#define ctx_lose(g, c) ctx_lose_traced((g), (c), __func__, __LINE__)
+#endif
+
+/* CTX_DESTROY / teardown: the entry becomes free. */
+static void
+ctx_free(struct gpu_dev *g, struct gpu_ctx *c)
+{
+    if (c->state == GC_LIVE) {
+        if (!__atomic_load_n(&g->stopping, __ATOMIC_ACQUIRE) && c->capset_id != GPU_CAPSET_ID && c->c.fd >= 0) {
+            /* the context is destroyed by the guest: its connection's queued UNREFs have run and the server dropped the connection's references before the guest can reuse an id (virgl_unref_barrier skips contexts that are gone) */
+            watch_pause(g, c);
+            if (c->c.status_pending && c->c.settle != NULL)
+                (void)c->c.settle(g, &c->c);
+            if (c->state == GC_LIVE && c->c.fd >= 0) {
+                vt_close_wait(g, &c->c, GPU_CTX_CLOSE_WAIT_MS);
+            }
+        }
+        GST_SUB(g, ctx_live, 1);
+        ctx_release(g, c);
+    } else if (c->state == GC_LOST) {
+        GST_SUB(g, ctx_lost_live, 1);
+    }
+    dev_memset(c, 0, sizeof(*c));
+    c->c.fd = -1;
+    c->state = GC_FREE;
+}
+
+/* Issue the next SYNC_WAIT of a ring that has pending fences and none outstanding.  A transaction: the caller paused the socket watch.  0 or a FreeBSD errno. */
+static int
+ring_wait(struct gpu_dev *g, struct gpu_ctx *c, u32 ring)
+{
+    struct gpu_ring *r = &c->rings[ring];
+    int fd = -1, e;
+    u32 gen;
+    u64 target;
+
+    if (r->bell_fd >= 0 || r->head == NULL)
+        return 0;
+    /* The wait is for the OLDEST pending fence: every fence completes as soon as its own sync point is reached, never together with (= after) later work, which
+     * a guest that signals a CPU-side dependency of that later work after it saw the earlier fence would deadlock on.  Fences that are already signalled give
+     * an immediately readable doorbell, so a backlog drains in a short chain of round trips. */
+    target = r->head->seq;
+    e = vt_sync_wait(g, &c->c, r->sync_id, target, &fd);
+    if (e != 0)
+        return e;
+    gen = gpu_next_gen(g);
+    r->bell_fd = fd;
+    r->bell_seq = target;
+    r->bell_gen = gen;
+    e = kq_add(g, fd, GPU_CK_MAKE(GPU_CK_BELL, ctx_slot(g, c), ring, gen));
+    if (e != 0)
+        return e;
+    GST_ADD(g, waits_armed, 1);
+    return 0;
+}
+
+/* ---- capset cache ------------------------------------------------------------------------------------------------------------------------------ */
+
+/* Cache Venus at BOOT.  Host virgl is an explicit opt-in: without that flag,
+ * do not query 1/2, preserving the Venus-only device and handshake bytes. */
+static int
+capset_fetch(struct gpu_dev *g)
+{
+    struct vt_conn c;
+    u8 buf[GPU_CAPSET_MAX];
+    u32 len = 0, vl[2] = { 0, 0 }, i;
+    int e = vt_connect(g, &c);
+
+    if (e != 0) {
+        GST_ADD(g, connect_failures, 1);
+        return e;
+    }
+    GST_ADD(g, connects, 1);
+    e = vt_handshake(g, &c);
+    if (e == 0)
+        e = vt_get_capset(g, &c, buf, sizeof(buf), &len);
+    if (e == 0 && (g->cfg.flags & LKL_GPU_F_VIRGL) != 0)
+        c.probe_deadline_ms = gpu_now_ms() + GPU_VIRGL_PROBE_MS;
+    for (i = 0; e == 0 && c.probe_deadline_ms != 0 && i < 2; i++) {
+        int x = vt_get_capset_id(g, &c, i + 1, g->virgl_capset[i], sizeof(g->virgl_capset[i]), &vl[i]);
+
+        if (x != 0) {
+            /* Virgl is optional, even with the BOOT opt-in. A Venus-only
+             * gpud may close or not answer unknown capset queries; discard
+             * this socket but publish the already validated Venus bytes. */
+            vl[0] = vl[1] = 0;
+            break;
+        }
+    }
+    if (e == 0 && vl[0] >= 300 && vl[1] >= vl[0] && !__atomic_load_n(&gpu_staging, __ATOMIC_RELAXED)) {
+        /* Zero-copy target: virgl is offered to the guest only when the server can map guest RAM in place (and, with zero-copy presentation, export its scanout image).  The server's answer
+         * becomes valid only after ITS RAMMAP self-test, which can run only once this BOOT has reserved the guest RAM: wait here (bounded) so the guest's first virtio-gpu probe can never meet a
+         * server that will say no later (no silent llvmpipe guest); a server that never says yes fails the BOOT. */
+        u64 deadline = gpu_now_ms() + __atomic_load_n(&gpu_virgl_gate_ms, __ATOMIC_RELAXED);
+        int ok = 0, ok2 = 1;
+        int x = 0;
+
+        for (;;) {
+            lkl_u32 w = 0;
+
+            c.probe_deadline_ms = gpu_now_ms() + GPU_VIRGL_PROBE_MS;
+            x = vt_probe_runs(g, &c, &ok);
+            if (x == 0 && ok && __atomic_load_n(&gpu_zc_present, __ATOMIC_RELAXED))
+                x = vt_probe_scanout(g, &c, &ok2);
+            if (x != 0 || (ok && ok2) || gpu_now_ms() >= deadline)
+                break;
+            (void)lkl_host_wait_ms_teardown(&w, 0, 100);
+        }
+        if (x != 0 || !ok || !ok2) {
+            lkl_printf("ps5: gpu virgl: the server did not become ready for zero-copy (in-place backing %d, scanout export %d, err %d) within %u ms: BOOT refused\n", ok, ok2, x, (unsigned)__atomic_load_n(&gpu_virgl_gate_ms, __ATOMIC_RELAXED));
+            e = x != 0 ? x : GB_EPROTO;
+        }
+    }
+    vt_close(g, &c);
+    if (e == 0 && __atomic_load_n(&g->capset_len, __ATOMIC_ACQUIRE) == 0) {
+        dev_memcpy(g->capset, buf, len);
+        __atomic_store_n(&g->capset_len, len, __ATOMIC_RELEASE);
+        __atomic_store_n(&gpu_st.capset_size, len, __ATOMIC_RELEASE);
+        /* vrend's v1 capability block has a 300-byte common prefix;
+         * v2 extends v1. Do not advertise truncated replies to Mesa. */
+        if (vl[0] >= 300 && vl[1] >= vl[0]) {
+            for (i = 0; i < 2; i++) {
+                g->virgl_capset_len[i] = vl[i];
+            }
+            g->config[12] = 3;
+        }
+    }
+    return e;
+}
+
+static int
+capset_ensure(struct gpu_dev *g)
+{
+    if (__atomic_load_n(&g->capset_len, __ATOMIC_ACQUIRE) != 0)
+        return 0;
+    return capset_fetch(g);
+}
+
+/* ---- request handlers ------------------------------------------------------------------------------------------------------------------------------- */
+
+/* The response of a command: a fenced command behind pending fences of its ring is held until they complete (fence ids of a ring never complete out of order). */
+static void
+job_reply(struct gpu_dev *g, struct gpu_job *j, u32 type, const void *payload, u32 plen)
+{
+    if ((j->hdr.flags & VGPU_FLAG_FENCE) && !(j->hdr.flags & VGPU_FLAG_INFO_RING_IDX) && plen <= sizeof(j->payload) && sc_defer_fenced(g, j, type, payload, plen))
+        return;                                     /* behind a fenced flush still waiting for its frame: the driver signals every smaller fence of the timeline */
+    if ((j->hdr.flags & VGPU_FLAG_FENCE) && plen <= sizeof(j->payload)) {
+        struct gpu_ctx *c = ctx_find(g, j->hdr.ctx_id);
+        u32 ring = (j->hdr.flags & VGPU_FLAG_INFO_RING_IDX) ? j->hdr.ring_idx : 0;
+
+        if (c != NULL && c->state == GC_LIVE && ring < c->max_rings && c->rings[ring].head != NULL) {
+            ring_append(g, &c->rings[ring], j, c->rings[ring].seq_sub, type, payload, plen);
+            return;
+        }
+    }
+    job_resp(g, j, type, payload, plen);
+}
+
+static void
+job_err(struct gpu_dev *g, struct gpu_job *j, u32 type)
+{
+    job_reply(g, j, type, NULL, 0);
+}
+
+static void
+do_capset_info(struct gpu_dev *g, struct gpu_job *j)
+{
+    struct vgpu_get_capset_info cmd;
+    struct { u32 id, max_version, max_size, pad; } ri;
+
+    if (jr(j, 0, &cmd, sizeof(cmd)) < sizeof(cmd) || cmd.capset_index >= g->config[12]) {
+        GST_ADD(g, malformed, 1);
+        job_err(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
+        return;
+    }
+    if (capset_ensure(g) != 0) {
+        job_err(g, j, VGPU_RESP_ERR_UNSPEC);
+        return;
+    }
+    ri.id = cmd.capset_index == 0 ? GPU_CAPSET_ID : cmd.capset_index;
+    ri.max_version = ri.id == GPU_CAPSET_ID ? 0 : (ri.id == 1 ? 1 : 2);
+    ri.max_size = ri.id == GPU_CAPSET_ID ? __atomic_load_n(&g->capset_len, __ATOMIC_ACQUIRE) : g->virgl_capset_len[ri.id - 1];
+    ri.pad = 0;
+    job_reply(g, j, VGPU_RESP_OK_CAPSET_INFO, &ri, sizeof(ri));
+}
+
+static void
+do_capset(struct gpu_dev *g, struct gpu_job *j)
+{
+    struct vgpu_get_capset cmd;
+    u32 w = 0;
+
+    if (jr(j, 0, &cmd, sizeof(cmd)) < sizeof(cmd) ||
+        (cmd.capset_id != GPU_CAPSET_ID && (cmd.capset_id < 1 || cmd.capset_id > 2 || g->config[12] != 3)) ||
+        cmd.capset_version > (cmd.capset_id == GPU_CAPSET_ID ? 0u : (cmd.capset_id == 1 ? 1u : 2u))) {
+        GST_ADD(g, malformed, 1);
+        job_err(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
+        return;
+    }
+    if (capset_ensure(g) != 0) {
+        job_err(g, j, VGPU_RESP_ERR_UNSPEC);
+        return;
+    }
+    /* header + the cached bytes (truncated to the writable space) */
+    {
+        struct vgpu_hdr r;
+
+        dev_memset(&r, 0, sizeof(r));
+        r.type = VGPU_RESP_OK_CAPSET;
+        if (j->hdr.flags & VGPU_FLAG_FENCE) {
+            r.flags = j->hdr.flags & (VGPU_FLAG_FENCE | VGPU_FLAG_INFO_RING_IDX);
+            r.fence_id = j->hdr.fence_id;
+            r.ctx_id = j->hdr.ctx_id;
+            r.ring_idx = j->hdr.ring_idx;
+        }
+        if (j->in_bytes >= sizeof(r)) {
+            w = jw(j, 0, &r, sizeof(r));
+            if (cmd.capset_id == GPU_CAPSET_ID)
+                w += jw(j, sizeof(r), g->capset, __atomic_load_n(&g->capset_len, __ATOMIC_ACQUIRE));
+            else
+                w += jw(j, sizeof(r), g->virgl_capset[cmd.capset_id - 1], g->virgl_capset_len[cmd.capset_id - 1]);
+        }
+    }
+    GST_ADD(g, resp_ok, 1);
+    job_finish(g, j, w);
+}
+
+u32 gpu_edid_enable = LKL_GPU_EDID;
+#include "dev_gpu_edid.inc"
+
+/* GET_EDID {hdr, scanout, padding} -> OK_EDID {hdr, size, padding, edid[1024]}: the generated EDID of the scanout's CURRENT mode (cfg_w x cfg_h; the presenter's configure / lkl_dev_gpu_display change it and raise the
+ * DISPLAY event, after which the Linux driver asks again).  Only a device that offers VIRTIO_GPU_F_EDID answers: otherwise (no scanout, the feature off) the legacy ERR_UNSPEC. */
+static void
+do_edid(struct gpu_dev *g, struct gpu_job *j)
+{
+    struct { struct vgpu_hdr h; u32 scanout, pad; } cmd;
+    struct { u32 size, pad; u8 edid[1024]; } resp;
+
+    if ((g->dev.device_features >> VGPU_F_EDID & 1u) == 0 || g->sc.cfg_w == 0) {
+        job_err(g, j, VGPU_RESP_ERR_UNSPEC);
+        return;
+    }
+    if (jr(j, 0, &cmd, sizeof(cmd)) < sizeof(cmd) || cmd.scanout != 0) {
+        GST_ADD(g, malformed, 1);
+        job_err(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
+        return;
+    }
+    dev_memset(&resp, 0, sizeof(resp));
+    resp.size = EDID_LEN;
+    gpu_edid_build(resp.edid, g->sc.cfg_w, g->sc.cfg_h);
+    job_reply(g, j, VGPU_RESP_OK_EDID, &resp, sizeof(resp));
+}
+
+static void
+do_display_info(struct gpu_dev *g, struct gpu_job *j)
+{
+    struct vgpu_display_one pm[VGPU_MAX_SCANOUTS];
+
+    dev_memset(pm, 0, sizeof(pm));                  /* scanout 0 only when configured (plan 3.20); every other one is disabled */
+    if (g->sc.cfg_w != 0) {
+        pm[0].w = g->sc.cfg_w;
+        pm[0].hgt = g->sc.cfg_h;
+        pm[0].enabled = __atomic_load_n(&g->sc.connected, __ATOMIC_ACQUIRE) ? 1u : 0u;
+    }
+    job_resp(g, j, VGPU_RESP_OK_DISPLAY_INFO, pm, sizeof(pm));
+}
+
+static void
+do_ctx_create(struct gpu_dev *g, struct gpu_job *j)
+{
+    struct vgpu_ctx_create cmd;
+    struct gpu_ctx *c = NULL;
+    struct vt_conn conn;
+    u8 buf[GPU_CAPSET_MAX];
+    u32 i, len = 0, timelines = 0;
+    int e, refused;
+#if LKL_TARGET_GPU_CTX_TRACE
+    const char *stage = "ctx/table-or-quota";
+    char name[65];
+#endif
+
+    if (jr(j, 0, &cmd, sizeof(cmd)) < sizeof(cmd)) {
+        GPU_CTX_LOG(g, "ps5: gpu ctx refuse id=%u init=unavailable reason=malformed name=?\n",
+                    j->hdr.ctx_id);
+        GST_ADD(g, malformed, 1);
+        job_err(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
+        return;
+    }
+#if LKL_TARGET_GPU_CTX_TRACE
+    gpu_trace_ctx_name(name, &cmd);
+#endif
+    if (j->hdr.ctx_id == 0 || ctx_find(g, j->hdr.ctx_id) != NULL) {
+        GPU_CTX_LOG(g, "ps5: gpu ctx refuse id=%u init=0x%08x reason=%s name=%s\n",
+                    j->hdr.ctx_id, cmd.context_init,
+                    j->hdr.ctx_id == 0 ? "invalid-id" : "duplicate-id", name);
+        job_err(g, j, VGPU_RESP_ERR_INVALID_CONTEXT_ID);
+        return;
+    }
+    for (i = 0; i < GPU_CTX_TABLE; i++)
+        if (g->ctx[i].state == GC_FREE) {
+            c = &g->ctx[i];
+            break;
+        }
+    if (c == NULL) {
+        GPU_CTX_LOG(g, "ps5: gpu ctx refuse id=%u init=0x%08x reason=table-full name=%s live=%llu\n",
+                    j->hdr.ctx_id, cmd.context_init, name,
+                    (unsigned long long)GST_GET(g, ctx_live));
+        GST_ADD(g, ctx_rejected, 1);
+        job_err(g, j, VGPU_RESP_ERR_OUT_OF_MEMORY);
+        return;
+    }
+    dev_memset(c, 0, sizeof(*c));
+    c->c.fd = -1;
+    c->id = j->hdr.ctx_id;
+    c->capset_id = cmd.context_init & 0xffu;
+    c->gen = gpu_next_gen(g);
+    /* Linux lazily creates an ordinary DRM-file GL context with init=0 and
+     * does not wait for its reply.  On a dual-capset device this is QEMU's
+     * default VIRGL (v1), not an unsupported Venus context.  NUM_RINGS and
+     * POLL_RINGS_MASK are separate ioctls, not upper bits of context_init. */
+    if (cmd.context_init == 0 && g->config[12] == 3)
+        c->capset_id = 1;
+    if (c->capset_id != GPU_CAPSET_ID &&
+        ((cmd.context_init & 0xffffff00u) != 0 ||
+         (c->capset_id != 1 && c->capset_id != 2) ||
+         g->config[12] != 3)) {
+        GPU_CREATE_STAGE(unsupported_context_init);
+        GST_ADD(g, ctx_rejected, 1);
+        e = GB_EINVAL;
+        goto lost;                                  /* retain the id until CTX_DESTROY */
+    }
+    GPU_CREATE_STAGE(ctx_capacity);
+    if (GST_GET(g, ctx_live) >= g->cfg.max_contexts) {
+        GST_ADD(g, ctx_rejected, 1);
+        e = GB_ENOSPC;
+        goto lost;
+    }
+    GPU_CREATE_STAGE(kqueue_broken);
+    if (__atomic_load_n(&g->kq_broken, __ATOMIC_ACQUIRE)) {
+        e = GB_ECANCELED;
+        goto lost;
+    }
+    GPU_CREATE_STAGE(connect);
+    e = vt_connect(g, &conn);
+    if (e != 0) {
+        GST_ADD(g, connect_failures, 1);
+        goto lost;
+    }
+    GST_ADD(g, connects, 1);
+    c->c = conn;
+    GPU_CREATE_STAGE(handshake);
+    e = vt_handshake(g, &c->c);
+    if (e == 0 && c->capset_id != GPU_CAPSET_ID)
+        e = vt_probe_submit_status(g, &c->c);
+    if (e == 0)
+        GPU_CREATE_STAGE(capset);
+    if (e == 0) {
+        if (c->capset_id == GPU_CAPSET_ID)
+            e = vt_get_capset(g, &c->c, buf, sizeof(buf), &len);
+        else
+            e = vt_get_capset_id(g, &c->c, c->capset_id, buf, sizeof(buf), &len);
+    }
+    if (e == 0) {
+        u32 cached = c->capset_id == GPU_CAPSET_ID ? __atomic_load_n(&g->capset_len, __ATOMIC_ACQUIRE) : g->virgl_capset_len[c->capset_id - 1];
+        const u8 *old = c->capset_id == GPU_CAPSET_ID ? g->capset : g->virgl_capset[c->capset_id - 1];
+        u32 k;
+
+        if (cached == 0 && c->capset_id == GPU_CAPSET_ID) {
+            dev_memcpy(g->capset, buf, len);
+            __atomic_store_n(&g->capset_len, len, __ATOMIC_RELEASE);
+            __atomic_store_n(&gpu_st.capset_size, len, __ATOMIC_RELEASE);
+        } else {
+            for (k = 0; k < len && cached == len && old[k] == buf[k]; k++)
+                ;
+            if (cached != len || k != len) {
+                GST_ADD(g, capset_mismatch, 1);
+                e = GB_EPROTO;
+            }
+        }
+    }
+    if (e == 0)
+        GPU_CREATE_STAGE(timelines);
+    if (e == 0)
+        e = vt_get_timelines(g, &c->c, &timelines);
+    /* RESOURCE_IMPORT shares Venus SHM with virgl; preserve old-server virgl. */
+    if (e == 0)
+        e = vt_probe_import(g, &c->c, &c->can_import);
+#if LKL_TARGET_DMEM_POOL
+    if (e == 0)                                     /* Venus AND virgl contexts: the same kind record on both wires (docs/PS5_DMEM_BLOB_POOL.md, virgl HOST3D) */
+        e = vt_probe_dmem(g, &c->c, &c->can_dmem);
+#endif
+    if (e == 0)
+        GPU_CREATE_STAGE(context_init);
+    if (e == 0)
+        e = vt_context_init_id(g, &c->c, c->capset_id);
+    if (e == 0)
+        GPU_CREATE_STAGE(allocate_rings);
+    if (e == 0) {
+        c->max_rings = c->capset_id == GPU_CAPSET_ID ?
+            (timelines == 0 ? 1u : (timelines > GPU_RING_MAX ? GPU_RING_MAX : timelines)) : 1u;
+        c->rings = dev_alloc(c->max_rings * sizeof(struct gpu_ring));
+        if (c->rings == NULL) {
+            c->max_rings = 0;
+            e = GB_ENOMEM;
+        } else {
+            for (i = 0; i < c->max_rings; i++)
+                c->rings[i].bell_fd = -1;
+        }
+    }
+    if (e != 0)
+        goto lost;
+    c->state = GC_LIVE;
+    GST_ADD(g, ctx_live, 1);
+    GST_ADD(g, ctx_created, 1);
+    GPIPE_CTX_CREATE(g, ctx_slot(g, c), c->id, cmd.debug_name);
+    GPU_CTX_LOG(g, "ps5: gpu ctx create id=%u cap=%u init=0x%08x name=%s live=%llu\n",
+                c->id, c->capset_id, cmd.context_init, name,
+                (unsigned long long)GST_GET(g, ctx_live));
+    if (watch_arm(g, c) != 0) {
+        ctx_lose(g, c);
+        job_err(g, j, VGPU_RESP_ERR_UNSPEC);
+        return;
+    }
+    job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
+    return;
+lost:
+    /* vtest has no busy reply: a server at its connection limit accepts and
+     * immediately closes. Report capacity to Linux, not a missing device. An
+     * absent server fails connect with ECONNREFUSED and remains ENODEV. */
+    refused = e == GB_EPIPE || e == GB_ECONNRESET;
+    if (refused)
+        __atomic_add_fetch(&gpu_handshake_refused, 1, __ATOMIC_RELAXED);
+    GPU_CTX_LOG(g, "ps5: gpu ctx refuse id=%u init=0x%08x reason=%s name=%s err=%d\n",
+                c->id, cmd.context_init, stage, name, e);
+    GPU_CTX_LOG(g, "ps5: gpu ctx LOST id=%u cap=%u init=0x%x origin=create/%s wire=0x%x phase=%s err=%d live=%llu\n",
+                c->id, c->capset_id, cmd.context_init, stage, c->c.trace_cmd,
+                c->c.trace_phase != NULL ? c->c.trace_phase : "no-wire-error",
+                e, (unsigned long long)GST_GET(g, ctx_live));
+    vt_close(g, &c->c);
+    if (c->rings != NULL) {
+        dev_free(c->rings);
+        c->rings = NULL;
+    }
+    c->max_rings = 0;
+    c->state = GC_LOST;
+    GST_ADD(g, ctx_lost, 1);
+    GST_ADD(g, ctx_lost_live, 1);
+    job_err(g, j, (e == GB_ENOSPC || refused) ? VGPU_RESP_ERR_OUT_OF_MEMORY : VGPU_RESP_ERR_UNSPEC);
+}
+
+static void
+do_ctx_destroy(struct gpu_dev *g, struct gpu_job *j)
+{
+    struct gpu_ctx *c = ctx_find(g, j->hdr.ctx_id);
+
+    if (c == NULL) {
+        job_err(g, j, VGPU_RESP_ERR_INVALID_CONTEXT_ID);
+        return;
+    }
+    GPU_CTX_LOG(g, "ps5: gpu ctx destroy id=%u cap=%u live=%llu\n",
+                c->id, c->capset_id, (unsigned long long)GST_GET(g, ctx_live));
+    ctx_free(g, c);
+    GST_ADD(g, ctx_destroyed, 1);
+    job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
+}
+
+u32 gpu_async_status = LKL_GPU_ASYNC_STATUS;
+u32 gpu_coalesce_max = LKL_GPU_COALESCE;
+u32 gpu_settle_targeted = LKL_GPU_SETTLE_TARGETED;
+u32 gpu_cursor_lane = LKL_GPU_CURSOR_LANE;
+u32 gpu_staging = LKL_GPU_STAGING;
+u32 gpu_zc_present = LKL_GPU_ZC_PRESENT;
+u32 gpu_skipped_transfers;
+#ifndef LKL_GPU_ZC_CACHE_MAX
+#define LKL_GPU_ZC_CACHE_MAX GPU_ZC_CACHE      /* -DLKL_GPU_ZC_CACHE_MAX=1: every SET_SCANOUT rebind exports and imports again (the hwgl13x behaviour): an A/B knob for the console */
+#endif
+u32 gpu_zc_cache_max = LKL_GPU_ZC_CACHE_MAX;
+u32 gpu_virgl_gate_ms = GPU_VIRGL_GATE_MS;
+static int virgl_status_apply(struct gpu_dev *g, struct gpu_ctx *c, u32 status);
+
+/* The connection's SUBMIT_STATUS reply is pending / no longer pending (ctx_settle_status is the `settle` callback; the counter is the worker's deadline scan switch). */
+static int ctx_settle_status(struct gpu_dev *g, struct vt_conn *vc);
+static void
+vs_pending_set(struct gpu_dev *g, struct gpu_ctx *c)
+{
+    if (!c->c.status_pending)
+        __atomic_add_fetch(&g->vs_pending, 1, __ATOMIC_ACQ_REL);
+    c->c.status_pending = 1;
+    c->c.settle = ctx_settle_status;
+}
+
+static void
+vs_pending_clear(struct gpu_dev *g, struct gpu_ctx *c)
+{
+    if (c->c.status_pending)
+        __atomic_sub_fetch(&g->vs_pending, 1, __ATOMIC_ACQ_REL);
+    c->c.status_pending = 0;
+    c->c.settle = NULL;
+}
+typedef char gpu_vsub_seg_size_check[(sizeof(((struct gpu_vsub *)0)->seg_small) == DEV_VIRTIO_REQ_MAX_BUFS * sizeof(struct dev_iovec)) ? 1 : -1];
+
+static int virgl_submit_run(struct gpu_dev *g, struct gpu_ctx *c);
+
+/* The jobs that arrived for a context while its status was pending go back to the FRONT of the inbox, in their arrival order, ahead of anything newer. */
+static void
+ctx_replay_deferred(struct gpu_dev *g, struct gpu_ctx *c)
+{
+    struct gpu_job *h = c->dq_head, *t = c->dq_tail;
+
+    if (h == NULL)
+        return;
+    c->dq_head = c->dq_tail = NULL;
+    lkl_host_hlock_lock(g->lock);
+    t->next = g->in_head;
+    g->in_head = h;
+    if (g->in_tail == NULL)
+        g->in_tail = t;
+    lkl_host_hlock_unlock(g->lock);
+    gpu_kick(g);
+}
+
+/* The queue that holds an earlier job of context `id` (a parked job waits in its own context's queue or in a PEER's: handle_job), NULL when none of its jobs is parked.  Only a queue whose owner still has a status
+ * pending counts: that status is what replays it. */
+static struct gpu_ctx *
+ctx_parked_queue(struct gpu_dev *g, u32 id)
+{
+    u32 i;
+
+    for (i = 0; i < GPU_CTX_TABLE; i++) {
+        struct gpu_ctx *q = &g->ctx[i];
+        struct gpu_job *dj;
+
+        if (q->state != GC_LIVE || !q->c.status_pending)
+            continue;
+        for (dj = q->dq_head; dj != NULL; dj = dj->next)
+            if (dj->hdr.ctx_id == id)
+                return q;
+    }
+    return NULL;
+}
+
+/* The tail of a SUBMIT_3D once its stream is on the wire and its (optional) status answered: `e` is the result of the stream (0, an errno, GPU_VIRGL_SUBMIT_REJECTED).  The job and everything it needs are in c->vs. */
+static void
+submit_finish_inner(struct gpu_dev *g, struct gpu_ctx *c, int e)
+{
+    GPIPE_STATUS(g, c);
+    struct gpu_vsub *vs = &c->vs;
+    struct gpu_job *jobs[GPU_COALESCE_CAP];
+    struct gpu_ring *r = &c->rings[vs->ring];
+    const u32 fenced = vs->fenced;
+    const u32 cmd_size = vs->cmd_bytes;
+    const u64 base = vs->sync_value - vs->nfence;   /* the context's seq_sub before this submit: the k-th fenced job (arrival order) is base + k */
+    u32 n = 1 + vs->nmore, k, nf = 0;
+    u8 queued[GPU_COALESCE_CAP];
+    int invalid_stream;
+
+    jobs[0] = vs->job;
+    for (k = 1; k < n; k++)
+        jobs[k] = vs->more[k - 1];
+    dev_memset(queued, 0, sizeof(queued));
+    vs->job = NULL;
+    vs->nmore = 0;
+    if (vs->heap)
+        dev_free(vs->seg);
+    vs->seg = NULL;
+    vs->heap = 0;
+    vs->resume = VSR_NONE;
+    invalid_stream = c->capset_id != GPU_CAPSET_ID && e == GB_EINVAL;
+    if (e == GPU_VIRGL_SUBMIT_REJECTED) {
+        /* A renderer decode failure is not a malformed guest stream or a
+         * socket failure.  No more segments from this submission are sent. */
+        if (watch_arm(g, c) != 0)
+            ctx_lose(g, c);
+        for (k = 0; k < n; k++)
+            job_err(g, jobs[k], VGPU_RESP_ERR_INVALID_PARAMETER);
+        return;
+    }
+    if (invalid_stream) {
+        /* A malformed virgl command is a request error, not a broken renderer context.
+         * The stream is parsed in-band; the socket remains aligned for the next submit. */
+#if LKL_TARGET_GPU_CTX_TRACE
+        if (++c->trace_stream_invalid == 1 || (c->trace_stream_invalid & 255u) == 0)
+            GPU_CTX_LOG(g, "ps5: gpu virgl invalid stream id=%u count=%u wire=0x%x check=%s\n",
+                        c->id, c->trace_stream_invalid, c->c.trace_cmd,
+                        c->c.trace_phase != NULL ? c->c.trace_phase : "unknown");
+#endif
+        GST_ADD(g, malformed, 1);
+        if (watch_arm(g, c) != 0)
+            ctx_lose(g, c);
+        for (k = 0; k < n; k++)
+            job_err(g, jobs[k], VGPU_RESP_ERR_INVALID_PARAMETER);
+        return;
+    }
+    if (e == 0) {
+        GST_ADD(g, submits, n);
+        GST_ADD(g, submit_bytes, cmd_size);
+        GPIPE_SUBMIT(g, c, n, cmd_size);
+        if (fenced) {
+            for (k = 0; k < n; k++)
+                if ((jobs[k]->hdr.flags & VGPU_FLAG_FENCE) != 0) {
+                    ring_append(g, r, jobs[k], base + ++nf, VGPU_RESP_OK_NODATA, NULL, 0);    /* in arrival order: the ring answers them in order when the one sync of the submit signals */
+                    queued[k] = 1;
+                    GST_ADD(g, fences_submitted, 1);
+                }
+            r->seq_sub = vs->sync_value;
+            e = ring_wait(g, c, vs->ring);
+        }
+    }
+    if (e != 0) {
+        if (e != GB_ECANCELED)
+            GPU_IO_ERR(g);
+        ctx_lose(g, c);                             /* fails every pending fence, the queued jobs' included */
+        for (k = 0; k < n; k++)
+            if (!queued[k])
+                job_err(g, jobs[k], VGPU_RESP_ERR_UNSPEC);
+        return;
+    }
+    if ((fenced || c->capset_id != GPU_CAPSET_ID) && watch_arm(g, c) != 0) {
+        ctx_lose(g, c);
+        return;
+    }
+    for (k = 0; k < n; k++)
+        if (!queued[k])
+            job_reply(g, jobs[k], VGPU_RESP_OK_NODATA, NULL, 0);
+}
+
+static void
+submit_finish(struct gpu_dev *g, struct gpu_ctx *c, int e)
+{
+    const int was_fenced = c->vs.fenced != 0 && c->vs.ring == 0;
+
+    submit_finish_inner(g, c, e);
+    if (was_fenced)
+        gpu_sc_fence_done(g);                       /* a flush that waited for this stream while its status was pending: the fence is in the ring now (or the stream failed): look again */
+    if (c->state == GC_LIVE && c->rewait_rings != 0) {   /* doorbells that fired while the status was pending: their next SYNC_WAIT goes out now */
+        u64 m = c->rewait_rings;
+        u32 ri;
+
+        c->rewait_rings = 0;
+        for (ri = 0; ri < c->max_rings && ri < 64u && c->state == GC_LIVE; ri++)
+            if ((m >> ri & 1u) != 0 && c->rings[ri].head != NULL && c->rings[ri].bell_fd < 0) {
+                int we;
+
+                watch_pause(g, c);
+                we = ring_wait(g, c, ri);
+                if (we == 0)
+                    we = watch_arm(g, c);
+                if (we != 0) {
+                    if (we != GB_ECANCELED)
+                        GPU_IO_ERR(g);
+                    ctx_lose(g, c);
+                }
+            }
+    }
+    ctx_replay_deferred(g, c);                      /* the jobs that waited for this status go first, in order */
+}
+
+/* The status of the pending virgl stream arrived (the socket is readable) or a sender needs the connection (`block`): read it, apply it and go on with the stream.  The stream may pend again: asynchronously the
+ * socket watch is re-armed and the worker returns to its loop, blocking every following status is read in place.  The job completes in submit_finish. */
+static int
+vs_status_step(struct gpu_dev *g, struct gpu_ctx *c, int block)
+{
+    struct gpu_vsub *vs = &c->vs;
+
+    for (;;) {
+        u32 status = 0;
+        int e;
+
+        if (!c->c.status_pending || vs->job == NULL)
+            return 0;
+        vs_pending_clear(g, c);
+        watch_pause(g, c);
+        e = vt_virgl_status_recv(g, &c->c, &status);
+        if (e == 0)
+            e = virgl_status_apply(g, c, status);
+        if (e == 0)
+            e = virgl_submit_run(g, c);             /* the rest of the stream: it may send more and pend again */
+        if (e == GPU_VIRGL_SUBMIT_PENDING) {
+            GPU_AS_NOTE(g, pend_again);
+#if LKL_TARGET_GPU_PIPE
+            vs->pp_sent = gpu_now_ns();
+#endif
+            vs->deadline_ms = vt_status_deadline(g, &c->c);
+            if (block)
+                continue;
+            if (watch_arm(g, c) != 0) {
+                VT_TRACE_FAIL(&c->c, "event/status-watch", GB_EINVAL);
+                vs_pending_clear(g, c);
+                submit_finish(g, c, GB_EINVAL);
+            }
+            return 0;
+        }
+        GPU_AS_NOTE(g, completed);
+        submit_finish(g, c, e);
+        return c->state == GC_LIVE ? 0 : GB_ECONNRESET;
+    }
+}
+
+/* Every pending status is read now (blocking, in context order): the lifetime-ending jobs wait for the streams that may still be executing. */
+static void
+vs_settle_all(struct gpu_dev *g)
+{
+    u32 i;
+
+    for (i = 0; i < GPU_CTX_TABLE; i++) {
+        struct gpu_ctx *c = &g->ctx[i];
+
+        if (c->state == GC_LIVE && c->c.status_pending) {
+            GPU_AS_NOTE(g, drained);
+            (void)vs_status_step(g, c, 1);
+        }
+    }
+}
+
+static struct gpu_res *res_find(struct gpu_dev *g, u32 id);
+static struct gpu_ctx *ctx_find(struct gpu_dev *g, u32 id);
+
+/* The settle of a lifetime-ending job (docs/PS5_GPU_LANES.md): only the pending streams that can read what it ends.  CTX_DETACH_RESOURCE(X, R) ends X's use of R: X's stream only.  UNREF / DETACH_BACKING / ATTACH_BACKING /
+ * UNMAP_BLOB of R end R for everybody: the contexts that import R, its owner, and every context whose deferred queue holds a job that is not a plain SUBMIT_3D (an attach / detach / transfer that may name R is parked
+ * there and must run first: the arrival order the blanket settle gave).  A context that is not any of these cannot reference R in a stream (it never imported it), so its status stays pending and its parked jobs stay
+ * parked.  An unknown resource or context: the blanket settle. */
+static void
+vs_settle_for(struct gpu_dev *g, const struct gpu_job *j)
+{
+    u32 rid = 0, i;
+    struct gpu_res *r = NULL;
+    struct gpu_ctx *x = NULL;
+
+    if (!gpu_settle_targeted) {
+        vs_settle_all(g);
+        return;
+    }
+    if (j->hdr.type == VGPU_CMD_CTX_DETACH_RESOURCE) {
+        x = ctx_find(g, j->hdr.ctx_id);
+        if (x == NULL || x->state != GC_LIVE) {
+            vs_settle_all(g);
+            return;
+        }
+    } else if (jr(j, sizeof(j->hdr), &rid, 4) < 4 || (r = res_find(g, rid)) == NULL) {
+        vs_settle_all(g);
+        return;
+    }
+    for (i = 0; i < GPU_CTX_TABLE; i++) {
+        struct gpu_ctx *c = &g->ctx[i];
+        int need = 0;
+
+        if (c->state != GC_LIVE || !c->c.status_pending)
+            continue;
+        if (x != NULL) {
+            need = c == x;
+        } else {
+            struct gpu_job *dj;
+
+            need = res_has_import(r, i) || (r->kind == GRK_BLOB && r->ctx_slot == i);       /* ctx_slot is only meaningful for a blob (its creating context) */
+            for (dj = c->dq_head; !need && dj != NULL; dj = dj->next)
+                need = dj->hdr.type != VGPU_CMD_SUBMIT_3D;
+        }
+        if (need) {
+            GPU_AS_NOTE(g, drained);
+            (void)vs_status_step(g, c, 1);
+        } else {
+            GPU_AS_NOTE(g, settle_skipped);
+        }
+    }
+}
+
+/* vt_conn.settle: a command is about to be sent on a connection whose status reply is pending (every job of this context is deferred, so this is the safety net: an exotic path, a resource owner's socket). */
+static int
+ctx_settle_status(struct gpu_dev *g, struct vt_conn *vc)
+{
+    struct gpu_ctx *c = (struct gpu_ctx *)((char *)vc - __builtin_offsetof(struct gpu_ctx, c));
+
+    GPU_AS_NOTE(g, drained);
+    return vs_status_step(g, c, 1);
+}
+
+/* A pending status gave up (the server did not answer within the step bound) or the connection failed: the context is lost, the held job fails. */
+static void
+vs_status_fail(struct gpu_dev *g, struct gpu_ctx *c, const char *phase, int err)
+{
+    (void)phase;
+    VT_TRACE_FAIL(&c->c, phase, err);
+    vs_pending_clear(g, c);
+    GPU_AS_NOTE(g, failed);
+    watch_pause(g, c);
+    if (err == GB_ETIMEDOUT)
+        GST_ADD(g, io_timeouts, 1);
+    else if (err != GB_ECANCELED)
+        GPU_IO_ERR(g);
+    submit_finish(g, c, err);
+}
+
+static void
+do_submit(struct gpu_dev *g, struct gpu_job *j)
+{
+    struct vgpu_cmd_submit cmd;
+    struct gpu_ctx *c;
+    struct gpu_vsub *vs;
+    struct gpu_ring *r = NULL;
+    struct dev_iovec *seg;
+    u32 nseg, ring, fenced = (j->hdr.flags & VGPU_FLAG_FENCE) != 0;
+    u64 seq = 0;
+    int e = 0, heap = 0;
+
+    if (jr(j, 0, &cmd, sizeof(cmd)) < sizeof(cmd) || cmd.size > GPU_SUBMIT_MAX || (cmd.size & 3u) != 0 ||
+        (u64)sizeof(cmd) + cmd.size > j->out_bytes) {
+        GST_ADD(g, malformed, 1);
+        job_err(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
+        return;
+    }
+    c = ctx_find(g, j->hdr.ctx_id);
+    if (c == NULL) {
+        job_err(g, j, VGPU_RESP_ERR_INVALID_CONTEXT_ID);
+        return;
+    }
+    if (c->state != GC_LIVE) {
+        job_err(g, j, VGPU_RESP_ERR_UNSPEC);
+        return;
+    }
+    ring = (j->hdr.flags & VGPU_FLAG_INFO_RING_IDX) ? j->hdr.ring_idx : 0;
+    if (ring >= c->max_rings) {
+        job_err(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
+        return;
+    }
+    if (c->renderer_error) {
+        u32 n = ++c->renderer_error_replies;
+
+        if (n == 1 || (n & 1023u) == 0)
+            lkl_printf("ps5: gpu virgl renderer quarantined id=%u blocked=%u consecutive=%u\n",
+                       c->id, n, c->renderer_status_failures);
+        job_err(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
+        return;
+    }
+    if (c->c.status_pending) {                      /* cannot happen (the dispatcher defers the jobs of a pending context): never overwrite the held submit, finish it first */
+        (void)vs_status_step(g, c, 1);
+        if (c->state != GC_LIVE) {
+            job_err(g, j, VGPU_RESP_ERR_UNSPEC);
+            return;
+        }
+    }
+    vs = &c->vs;
+    dev_memset(vs, 0, sizeof(*vs));
+    /* docs/PS5_GPU_COALESCE.md: the consecutive SUBMIT_3D jobs of this context that wait right behind this one in the inbox (they were parked behind its predecessor's status and came back together, already parsed)
+     * go out in the SAME SUBMIT_CMD2: the renderer's submit path costs ~1.3 ms each, a frame has 20-40.  Only virgl (a Venus stream is not concatenated), only ring 0, only jobs that pass the same size checks; the
+     * first job that does not match ends the run (arrival order kept, nothing overtakes anything). */
+    {
+        u32 total = cmd.size, niov = j->niov, maxn = gpu_coalesce_max > GPU_COALESCE_CAP ? GPU_COALESCE_CAP : gpu_coalesce_max;
+
+        vs->nmore = 0;
+        if (maxn > 1 && c->capset_id != GPU_CAPSET_ID && ring == 0 && __atomic_load_n(&gpu_async_status, __ATOMIC_RELAXED) != 0 && c->c.submit_status_supported) {
+            lkl_host_hlock_lock(g->lock);
+            while (1u + vs->nmore < maxn) {
+                struct gpu_job *f = g->in_head;
+                struct vgpu_cmd_submit fc;
+
+                if (f == NULL || !f->deferred || f->hdr.type != VGPU_CMD_SUBMIT_3D || f->hdr.ctx_id != j->hdr.ctx_id)
+                    break;
+                if ((f->hdr.flags & VGPU_FLAG_INFO_RING_IDX) != 0 && f->hdr.ring_idx != 0)
+                    break;
+                if (jr(f, 0, &fc, sizeof(fc)) < sizeof(fc) || fc.size > GPU_SUBMIT_MAX || (fc.size & 3u) != 0 || (u64)sizeof(fc) + fc.size > f->out_bytes ||
+                    total + fc.size > GPU_SUBMIT_MAX || fc.size == 0 || niov + f->niov > 256u)
+                    break;
+                g->in_head = f->next;
+                if (g->in_head == NULL)
+                    g->in_tail = NULL;
+                f->next = NULL;
+                f->deferred = 0;
+                vs->more[vs->nmore++] = f;
+                total += fc.size;
+                niov += f->niov;
+            }
+            lkl_host_hlock_unlock(g->lock);
+        }
+        if (vs->nmore != 0) {
+            GPU_AS_NOTE(g, coalesce_batches);
+            __atomic_add_fetch(&gpu_as.coalesced, vs->nmore, __ATOMIC_RELAXED);
+        }
+        cmd.size = total;                           /* the whole run: its first job's header + the followers' sizes */
+        seg = vs->seg_small;
+        if (niov > DEV_VIRTIO_REQ_MAX_BUFS) {
+            seg = dev_alloc(niov * sizeof(struct dev_iovec));
+            if (seg == NULL) {
+                lkl_host_hlock_lock(g->lock);       /* the followers go back to the front of the inbox in their order */
+                while (vs->nmore != 0) {
+                    struct gpu_job *f = vs->more[--vs->nmore];
+
+                    f->deferred = 1;
+                    f->next = g->in_head;
+                    g->in_head = f;
+                    if (g->in_tail == NULL)
+                        g->in_tail = f;
+                }
+                lkl_host_hlock_unlock(g->lock);
+                job_err(g, j, VGPU_RESP_ERR_OUT_OF_MEMORY);
+                return;
+            }
+            heap = 1;
+        }
+        {
+            u32 k, off = 0, got;
+            struct gpu_job *jj;
+
+            nseg = 0;
+            for (k = 0; k <= vs->nmore; k++) {
+                struct vgpu_cmd_submit sc;
+                u32 cap = heap ? niov : DEV_VIRTIO_REQ_MAX_BUFS;
+
+                jj = k == 0 ? j : vs->more[k - 1];
+                if (jr(jj, 0, &sc, sizeof(sc)) < sizeof(sc))
+                    sc.size = 0;
+                if (sc.size == 0) {
+                    if (k == 0 && cmd.size != 0 && vs->nmore == 0)
+                        break;
+                    continue;
+                }
+                got = jslice(jj, sizeof(sc), sc.size, seg + off, cap - off);
+                if (got == 0) {
+                    nseg = 0;
+                    break;
+                }
+                off += got;
+                nseg = off;
+            }
+        }
+    }
+    if (cmd.size != 0 && nseg == 0) {
+        GST_ADD(g, malformed, 1);
+        if (heap)
+            dev_free(seg);
+        job_err(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
+        while (vs->nmore != 0)
+            job_err(g, vs->more[--vs->nmore], VGPU_RESP_ERR_INVALID_PARAMETER);
+        return;
+    }
+    r = &c->rings[ring];
+    {   /* the fences of the run: one sync (the last) for the whole submit, job k of the fenced ones is answered at seq_sub + k */
+        u32 k;
+
+        vs->nfence = fenced ? 1u : 0u;
+        for (k = 0; k < vs->nmore; k++)
+            if ((vs->more[k]->hdr.flags & VGPU_FLAG_FENCE) != 0)
+                vs->nfence++;
+        fenced = vs->nfence != 0;
+    }
+    if (!fenced && c->capset_id != GPU_CAPSET_ID)
+        watch_pause(g, c);                           /* staging PUSH/PULL replies share the context socket */
+    if (fenced) {
+        watch_pause(g, c);                          /* SYNC_CREATE / SYNC_WAIT are transactions with replies */
+        if (r->sync_id == 0)
+            e = vt_sync_create(g, &c->c, &r->sync_id);
+        seq = r->seq_sub + vs->nfence;
+    }
+    vs->job = j;
+    vs->seg = seg;
+    vs->nseg = nseg;
+    vs->heap = heap;
+    vs->cmd_bytes = cmd.size;
+    vs->ring = ring;
+    vs->fenced = fenced;
+    vs->sync_id = fenced ? r->sync_id : 0;
+    vs->sync_value = seq;
+    vs->started_ms = gpu_now_ms();
+    if (e == 0) {
+        if (c->capset_id == GPU_CAPSET_ID) {
+            e = vt_submit(g, &c->c, ring, seg, nseg, cmd.size, vs->sync_id, seq);
+        } else {
+            e = virgl_submit_run(g, c);
+            if (e == GPU_VIRGL_SUBMIT_PENDING) {
+                /* The query is on the wire, its reply is not read: the worker goes back to its loop; the socket becoming readable completes the submit (handle_event), the step bound is checked by vs_deadline_scan. */
+                GPU_AS_NOTE(g, started);
+#if LKL_TARGET_GPU_PIPE
+                vs->pp_sent = gpu_now_ns();
+#endif
+                vs->deadline_ms = vt_status_deadline(g, &c->c);
+                if (watch_arm(g, c) != 0) {
+                    VT_TRACE_FAIL(&c->c, "event/status-watch", GB_EINVAL);
+                    vs_pending_clear(g, c);
+                    submit_finish(g, c, GB_EINVAL);
+                }
+                return;
+            }
+        }
+    }
+    submit_finish(g, c, e);
+}
+
+/* The pending statuses of the contexts older than their step bound fail their contexts (the legacy blocking wait had the same bound); called from the worker's loop, free when nothing is pending. */
+static void
+vs_deadline_scan(struct gpu_dev *g)
+{
+    u32 i;
+    u64 now;
+
+    if (__atomic_load_n(&g->vs_pending, __ATOMIC_ACQUIRE) == 0)
+        return;
+    now = gpu_now_ms();
+    for (i = 0; i < GPU_CTX_TABLE; i++) {
+        struct gpu_ctx *c = &g->ctx[i];
+
+        if (c->state == GC_LIVE && c->c.status_pending && c->vs.job != NULL && now >= c->vs.deadline_ms)
+            vs_status_fail(g, c, "event/status-timeout", GB_ETIMEDOUT);
+    }
+}
+
+/* ---- blobs ------------------------------------------------------------------------------------------------------------------------------------- */
+
+static u32
+res_bucket(u32 id)
+{
+    return (id * 2654435761u) >> 16 & (GPU_RES_HASH - 1u);
+}
+
+struct gpu_res *
+gpu_res_find(struct gpu_dev *g, u32 id)
+{
+    u32 n;
+
+    if (id == 0)
+        return NULL;
+    for (n = g->res_head[res_bucket(id)]; n != 0; n = g->res[n - 1].hnext)
+        if (g->res[n - 1].id == id)
+            return &g->res[n - 1];
+    return NULL;
+}
+
+struct gpu_res *
+gpu_res_get(struct gpu_dev *g)
+{
+    struct gpu_res *r;
+
+    if (g->res_nfree == 0)
+        return NULL;
+    r = &g->res[g->res_free[--g->res_nfree]];
+    dev_memset(r, 0, sizeof(*r));
+    r->fd = -1;
+    return r;
+}
+
+void
+gpu_res_publish(struct gpu_dev *g, struct gpu_res *r)
+{
+    u32 *head = &g->res_head[res_bucket(r->id)];
+
+    r->hnext = *head;
+    *head = (u32)(r - g->res) + 1u;
+}
+
+void
+gpu_res_put(struct gpu_dev *g, struct gpu_res *r)
+{
+    u32 *p = &g->res_head[res_bucket(r->id)];
+    u32 idx = (u32)(r - g->res) + 1u;
+
+    while (*p != 0 && *p != idx)
+        p = &g->res[*p - 1].hnext;
+    if (*p == idx)
+        *p = r->hnext;
+    g->res_free[g->res_nfree++] = idx - 1u;
+}
+
+static struct gpu_res *
+res_find(struct gpu_dev *g, u32 id)
+{
+    return gpu_res_find(g, id);
+}
+
+/* A blob resource (the 3D commands never see a 2D resource: same id space, other kind). */
+static struct gpu_res *
+res_find_blob(struct gpu_dev *g, u32 id)
+{
+    struct gpu_res *r = res_find(g, id);
+
+    return r != NULL && r->kind == GRK_BLOB ? r : NULL;
+}
+
+/* The owner context while it is still the same LIVE context, else NULL. */
+static struct gpu_ctx *
+res_owner(struct gpu_dev *g, const struct gpu_res *r)
+{
+    struct gpu_ctx *c;
+
+    if (r->ctx_slot >= GPU_CTX_TABLE)
+        return NULL;
+    c = &g->ctx[r->ctx_slot];
+    return c->state == GC_LIVE && c->gen == r->ctx_gen ? c : NULL;
+}
+
+static u64
+res_span(const struct gpu_res *r)
+{
+    return (r->size + GPU_PAGE - 1) & ~(GPU_PAGE - 1);
+}
+
+static void
+res_unmap(struct gpu_dev *g, struct gpu_res *r)
+{
+    if (r->state != GR_MAPPED)
+        return;
+    (void)lkl_win_release(r->win_id);               /* ENOENT when the window already drained it: fine */
+    r->win_id = 0;
+    r->state = GR_CREATED;
+    GST_SUB(g, blobs_mapped_live, 1);
+    GST_ADD(g, blobs_unmapped, 1);
+}
+
+static void virgl_free_res(struct gpu_dev *g, struct gpu_res *r);
+/* Free a resource entry: unmap, drop the descriptor (the shared-memory object), the byte accounting.  The server's side is the caller's business. */
+static void
+res_free(struct gpu_dev *g, struct gpu_res *r)
+{
+    if (r->kind == GRK_2D) {
+        sc_free_res(g, r);
+        return;
+    }
+    if (r->kind == GRK_3D) {
+        virgl_free_res(g, r);
+        return;
+    }
+    sc_res_gone(g, r);
+    res_unmap(g, r);
+    gx_unpublish((u32)(r - g->res));                /* S2: no exporter is inside this descriptor any more */
+    vt_fd_close(g, r->fd);
+    GST_SUB(g, blobs_live, 1);
+    GST_SUB(g, blob_bytes_live, r->size);
+    HV_SUB(r);
+    gpu_res_put(g, r);
+    dev_memset(r, 0, sizeof(*r));
+    r->fd = -1;
+}
+
+static void
+do_blob_create(struct gpu_dev *g, struct gpu_job *j)
+{
+    struct vgpu_res_create_blob cmd;
+    struct gpu_ctx *c;
+    struct gpu_res *r = NULL;
+    void *td = dev_curthread(), *fp = NULL;
+    lkl_u64 osize = 0;
+    lkl_u32 oflags = 0;
+    u32 srv = 0, peer_errno = 0, virgl_id;
+    u64 pool = 0, pool_off = 0;
+    int e, fd = -1, report;
+
+    LKL_FT_SPAN("gpu.blob_wait", j->ft_enq, lkl_ft_tsc());     /* the guest's synchronous CREATE_BLOB wait (10 s in virtgpu_vq.c) includes this queue time */
+    if (jr(j, 0, &cmd, sizeof(cmd)) < sizeof(cmd)) {
+        dev_memset(&cmd, 0, sizeof(cmd));
+        report = 0;
+    } else {
+        report = (cmd.blob_flags & VGPU_BLOB_FLAG_LKL_REPORT_ID) != 0;
+        cmd.blob_flags &= ~VGPU_BLOB_FLAG_LKL_REPORT_ID;
+    }
+    if (cmd.size == 0 || cmd.nr_entries != 0 || cmd.size > GPU_BLOB_MAX ||
+        (cmd.blob_flags & ~(VGPU_BLOB_FLAG_MAPPABLE | VGPU_BLOB_FLAG_SHAREABLE | VGPU_BLOB_FLAG_CROSS_DEVICE)) != 0) {
+        GST_ADD(g, malformed, 1);
+        GPU_BLOB_LOG("ps5: gpu blob refused (malformed) ctx=%u res=%u mem=%u fl=%x size=%llx nr=%u\n", j->hdr.ctx_id, cmd.resource_id, cmd.blob_mem, cmd.blob_flags,
+                    (unsigned long long)cmd.size, cmd.nr_entries);
+        job_err(g, j, cmd.blob_mem == VGPU_BLOB_MEM_GUEST || cmd.blob_mem == VGPU_BLOB_MEM_HOST3D_GUEST ? VGPU_RESP_ERR_UNSPEC : VGPU_RESP_ERR_INVALID_PARAMETER);
+        return;
+    }
+    if (cmd.blob_mem != VGPU_BLOB_MEM_HOST3D) {
+        GST_ADD(g, blob_errors, 1);
+        job_err(g, j, VGPU_RESP_ERR_UNSPEC);        /* GUEST and HOST3D_GUEST blobs need guest backing pages the core does not offer */
+        return;
+    }
+    c = ctx_find(g, j->hdr.ctx_id);
+    if (c == NULL) {
+        job_err(g, j, VGPU_RESP_ERR_INVALID_CONTEXT_ID);
+        return;
+    }
+    if (c->state != GC_LIVE) {
+        GST_ADD(g, blob_errors, 1);
+        job_err(g, j, VGPU_RESP_ERR_UNSPEC);
+        return;
+    }
+    /* vrend's GL command stream names the Linux resource id verbatim.  A
+     * virgl HOST3D blob must use that exact id on the renderer too; capset 4
+     * keeps its original six-word vtest contract and server-assigned id. */
+    virgl_id = c->capset_id == GPU_CAPSET_ID ? 0 : cmd.resource_id;
+    if (virgl_id && (cmd.resource_id >= 0x80000000u ||
+                     cmd.size > GPU_VIRGL_HOST3D_BLOB_MAX)) {
+        GST_ADD(g, malformed, 1);
+        GPU_BLOB_LOG("ps5: gpu blob refused (virgl id/size) ctx=%u res=%u size=%llx fl=%x\n", j->hdr.ctx_id, cmd.resource_id, (unsigned long long)cmd.size, cmd.blob_flags);
+        job_err(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
+        return;
+    }
+    if (cmd.resource_id == 0 || res_find(g, cmd.resource_id) != NULL) {
+        job_err(g, j, VGPU_RESP_ERR_INVALID_RESOURCE_ID);
+        return;
+    }
+    if (g->res_nfree == 0) {
+        GST_ADD(g, blob_errors, 1);
+        job_err(g, j, VGPU_RESP_ERR_OUT_OF_MEMORY);
+        return;
+    }
+    watch_pause(g, c);
+    e = vt_blob_create(g, &c->c, cmd.blob_flags, cmd.size, cmd.blob_id,
+                       virgl_id, &srv, &fd, &peer_errno, c->can_dmem, &pool, &pool_off);
+    if (e != 0) {
+        if (e != GB_ECANCELED)
+            GPU_IO_ERR(g);
+        GST_ADD(g, blob_errors, 1);
+        GPU_BLOB_LOG("ps5: gpu blob wire error ctx=%u res=%u v=%u size=%llx fl=%x err=%d: ctx lost\n", j->hdr.ctx_id, cmd.resource_id, virgl_id,
+                    (unsigned long long)cmd.size, cmd.blob_flags, e);
+        ctx_lose(g, c);
+        job_err(g, j, VGPU_RESP_ERR_UNSPEC);
+        return;
+    }
+    if (peer_errno != 0) {
+        GST_ADD(g, blob_errors, 1);
+        GPU_BLOB_LOG("ps5: gpu blob refused by server ctx=%u res=%u v=%u size=%llx fl=%x mem=%u id=%llx errno=%u\n", j->hdr.ctx_id, cmd.resource_id,
+                    virgl_id, (unsigned long long)cmd.size, cmd.blob_flags, cmd.blob_mem, (unsigned long long)cmd.blob_id, peer_errno);
+        if (watch_arm(g, c) != 0)
+            ctx_lose(g, c);
+        job_err(g, j, peer_errno == (u32)GB_ENOMEM ?
+                VGPU_RESP_ERR_OUT_OF_MEMORY : VGPU_RESP_ERR_INVALID_PARAMETER);
+        return;
+    }
+    /* the descriptor must be a FreeBSD shared-memory object at least `size` bytes large (anything else cannot be projected into the guest); a pool slice (kind 1) has none: the pool table validates it at MAP */
+    if (pool != 0) {
+        e = 0;
+    } else {
+        e = DK(fget)(td, fd, NULL, &fp);
+        if (e == 0) {
+            e = DK(shm_file_info)(fp, &osize, &oflags);
+            (void)DK(fdrop)(fp, td);
+            if (e == 0 && osize < cmd.size)
+                e = GB_EINVAL;
+        }
+    }
+    if (e != 0) {
+        GST_ADD(g, blob_errors, 1);
+        vt_fd_close(g, fd);
+        if (vt_res_unref(g, &c->c, srv) != 0)
+            ctx_lose(g, c);
+        else if (watch_arm(g, c) != 0)
+            ctx_lose(g, c);
+        job_err(g, j, VGPU_RESP_ERR_UNSPEC);
+        return;
+    }
+    r = gpu_res_get(g);                             /* a free entry existed above and nothing else takes entries meanwhile (worker only) */
+    r->state = GR_CREATED;
+    r->id = cmd.resource_id;
+    gpu_res_publish(g, r);
+    r->srv_id = srv;
+    r->flags = cmd.blob_flags;
+    r->ctx_slot = ctx_slot(g, c);
+    r->ctx_gen = c->gen;
+    r->attached = 1;
+    r->size = cmd.size;
+    r->fd = fd;
+    r->pool = pool;
+    r->pool_off = pool_off;
+    if (fd >= 0)
+        gx_publish((u32)(r - g->res), r->id, fd);       /* a pool slice has no descriptor: the S2 export finds nothing (ENOENT) */
+    GST_ADD(g, blobs_created, 1);
+    GST_ADD(g, blobs_live, 1);
+    GST_ADD(g, blob_bytes_live, cmd.size);
+    HV_ADD(g, r);
+    if (watch_arm(g, c) != 0) {
+        ctx_lose(g, c);                             /* the blob itself stays: it is valid but stale */
+    }
+    if (report) {
+        u32 ids[2] = { srv, 0 };
+
+        job_reply(g, j, VGPU_RESP_OK_NODATA, ids, sizeof(ids));
+    } else {
+        job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
+    }
+}
+
+static void
+do_blob_map(struct gpu_dev *g, struct gpu_job *j)
+{
+    struct vgpu_res_map_blob cmd;
+    struct gpu_res *r;
+    struct lkl_win_info info;
+    struct vgpu_resp_map_info mi;
+    u64 span;
+    int e;
+
+    if (jr(j, 0, &cmd, sizeof(cmd)) < sizeof(cmd)) {
+        GST_ADD(g, malformed, 1);
+        job_err(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
+        return;
+    }
+    r = res_find_blob(g, cmd.resource_id);
+    if (r == NULL) {
+        job_err(g, j, VGPU_RESP_ERR_INVALID_RESOURCE_ID);
+        return;
+    }
+    span = res_span(r);
+    if (r->state != GR_CREATED || !(r->flags & VGPU_BLOB_FLAG_MAPPABLE) || (cmd.offset & (GPU_PAGE - 1)) != 0 ||
+        cmd.offset > g->cfg.region_bytes || span > g->cfg.region_bytes - cmd.offset) {
+        GPU_BLOB_LOG("ps5: gpu blob map refused res=%u off=%llx span=%llx state=%u fl=%x region=%llx\n", cmd.resource_id, (unsigned long long)cmd.offset, (unsigned long long)span, r->state,
+                     r->flags, (unsigned long long)g->cfg.region_bytes);
+        job_err(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
+        return;
+    }
+#if LKL_TARGET_DMEM_POOL
+    if (r->pool != 0)
+        e = lkl_win_import_pool_at(r->pool, r->pool_off, LKL_GPU_REGION_BASE + cmd.offset, span, &info);
+    else
+#endif
+    e = lkl_win_import_fd_at(r->fd, LKL_GPU_REGION_BASE + cmd.offset, span, &info);
+    if (e != 0) {
+        GST_ADD(g, blob_errors, 1);
+        GPU_BLOB_LOG("ps5: gpu blob map failed res=%u off=%llx span=%llx pool=%d err=%d\n", cmd.resource_id, (unsigned long long)cmd.offset, (unsigned long long)span, r->pool != 0, e);
+        /* EEXIST: the range overlaps another mapped blob (the window table is the one place that knows every Linux-visible range, in O(log n)) */
+        job_err(g, j, e == GB_EEXIST || (r->pool != 0 && e == GB_EINVAL) ? VGPU_RESP_ERR_INVALID_PARAMETER :
+                      e == GB_ENOMEM || e == GB_ENOSPC || e == 27 ? VGPU_RESP_ERR_OUT_OF_MEMORY : VGPU_RESP_ERR_UNSPEC);
+        return;
+    }
+    r->state = GR_MAPPED;
+    r->offset = cmd.offset;
+    r->win_id = info.id;
+    GST_ADD(g, blobs_mapped, 1);
+    GST_ADD(g, blobs_mapped_live, 1);
+    dev_memset(&mi, 0, sizeof(mi));
+    mi.map_info = VGPU_MAP_CACHE_CACHED;
+    job_reply(g, j, VGPU_RESP_OK_MAP_INFO, &mi.map_info, 8);
+}
+
+static void
+do_blob_unmap(struct gpu_dev *g, struct gpu_job *j)
+{
+    struct vgpu_res_ref cmd;
+    struct gpu_res *r;
+
+    if (jr(j, 0, &cmd, sizeof(cmd)) < sizeof(cmd)) {
+        GST_ADD(g, malformed, 1);
+        job_err(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
+        return;
+    }
+    r = res_find_blob(g, cmd.resource_id);
+    if (r == NULL) {
+        job_err(g, j, VGPU_RESP_ERR_INVALID_RESOURCE_ID);
+        return;
+    }
+    if (r->state != GR_MAPPED) {
+        job_err(g, j, VGPU_RESP_ERR_UNSPEC);
+        return;
+    }
+    res_unmap(g, r);
+    job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
+}
+
+static void
+do_res_unref(struct gpu_dev *g, struct gpu_job *j)
+{
+    struct vgpu_res_ref cmd;
+    struct gpu_res *r;
+    struct gpu_ctx *c;
+
+    if (jr(j, 0, &cmd, sizeof(cmd)) < sizeof(cmd)) {
+        GST_ADD(g, malformed, 1);
+        job_err(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
+        return;
+    }
+    r = res_find(g, cmd.resource_id);
+    if (r == NULL) {
+        job_err(g, j, VGPU_RESP_ERR_INVALID_RESOURCE_ID);
+        return;
+    }
+    if (r->kind == GRK_2D) {
+        sc_free_res(g, r);
+        job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
+        return;
+    }
+    if (r->kind == GRK_3D) {
+        virgl_free_res(g, r);
+        job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
+        return;
+    }
+    sc_res_gone(g, r);
+    res_unmap(g, r);
+    if (r->imports[0] != 0 || r->imports[1] != 0) { /* importing contexts drop their copies before the owner unrefs */
+        u32 slot;
+
+        for (slot = 0; slot < GPU_CTX_TABLE; slot++) {
+            struct gpu_ctx *ic = &g->ctx[slot];
+
+            if (!res_has_import(r, slot))
+                continue;
+            res_clear_import(r, slot);
+            GST_SUB(g, imports_live, 1);
+            if (ic->state != GC_LIVE)
+                continue;
+            GST_ADD(g, import_unrefs, 1);
+            watch_pause(g, ic);
+            if (vt_res_unref(g, &ic->c, r->srv_id) != 0 || watch_arm(g, ic) != 0)
+                ctx_lose(g, ic);
+        }
+    }
+    c = res_owner(g, r);
+    if (c != NULL && vt_res_unref(g, &c->c, r->srv_id) != 0)
+        ctx_lose(g, c);                             /* the connection is gone: the server dropped the resource with it */
+    res_free(g, r);
+    GST_ADD(g, blobs_unref, 1);
+    job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
+}
+
+static void virgl_attach(struct gpu_dev *g, struct gpu_job *j, struct gpu_ctx *c, struct gpu_res *r, int attach);
+static void
+do_attach(struct gpu_dev *g, struct gpu_job *j, int attach)
+{
+    struct vgpu_res_ref cmd;
+    struct gpu_res *r;
+    struct gpu_ctx *c;
+
+    if (jr(j, 0, &cmd, sizeof(cmd)) < sizeof(cmd)) {
+        GST_ADD(g, malformed, 1);
+        job_err(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
+        return;
+    }
+    c = ctx_find(g, j->hdr.ctx_id);
+    if (c == NULL) {
+        job_err(g, j, VGPU_RESP_ERR_INVALID_CONTEXT_ID);
+        return;
+    }
+    r = res_find(g, cmd.resource_id);
+    if (r != NULL && r->kind == GRK_3D) {
+        virgl_attach(g, j, c, r, attach);
+        return;
+    }
+    if (r != NULL && r->kind == GRK_2D) {
+        int e = 0;
+
+        if (g->config[12] != 3) {
+            job_err(g, j, VGPU_RESP_ERR_INVALID_RESOURCE_ID); /* Venus-only path is unchanged */
+            return;
+        }
+        if (c->state != GC_LIVE) {
+            job_err(g, j, VGPU_RESP_ERR_UNSPEC);
+            return;
+        }
+        if (c->capset_id == GPU_CAPSET_ID) {
+            r->attached = attach ? 1u : 0u;        /* dual-capset Venus context: no virgl mirror */
+            job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
+            return;
+        }
+        if (attach)
+            e = gpu_virgl_mirror_create(g, r);
+        if (c->state != GC_LIVE) {
+            job_err(g, j, VGPU_RESP_ERR_UNSPEC);
+            return;
+        }
+        if (e != 0) {
+            /* The unmirrorable or unavailable-server case is harmless for
+             * dumb GEM.  QEMU does not make the guest's CTX_ATTACH fail. */
+            if (e == GB_EINVAL || e == GB_ENOENT || e == GB_ECONNREFUSED ||
+                e == GB_ECONNRESET || e == GB_EPIPE || e == GB_ETIMEDOUT) {
+                g->virgl_mirror_fallbacks++;
+                job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
+                return;
+            }
+            job_err(g, j, VGPU_RESP_ERR_UNSPEC);
+            return;
+        }
+        if (g->virgl_anchor.fd >= 0 && r->ctx_gen == g->virgl_anchor_gen &&
+            (attach || res_has_import(r, ctx_slot(g, c)))) {
+            virgl_attach(g, j, c, r, attach);
+            return;
+        }
+        job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
+        return;
+    }
+    r = res_find_blob(g, cmd.resource_id);
+    if (r == NULL) {
+        job_err(g, j, VGPU_RESP_ERR_INVALID_RESOURCE_ID);
+        return;
+    }
+    if (r->ctx_slot != ctx_slot(g, c) || r->ctx_gen != c->gen) {
+        /* Venus and virgl contexts consume the same SHM object, but through
+         * separate renderer contexts.  Import under the Venus server ID:
+         * guest PIPE_RESOURCE_SET_TYPE refers to that high-half ID.  Keep
+         * the import until DETACH, UNREF, or connection teardown. */
+        u32 status = 0, slot = ctx_slot(g, c);
+        int e;
+
+        if (c->state != GC_LIVE || !c->can_import || r->state == GR_FREE || r->fd < 0) {
+            job_err(g, j, c->state != GC_LIVE ? VGPU_RESP_ERR_UNSPEC : VGPU_RESP_ERR_INVALID_RESOURCE_ID);
+            return;
+        }
+        if (!attach) {
+            if (!res_has_import(r, slot)) {
+                job_err(g, j, VGPU_RESP_ERR_INVALID_RESOURCE_ID);
+                return;
+            }
+            watch_pause(g, c);
+            e = vt_res_unref(g, &c->c, r->srv_id);
+            res_clear_import(r, slot);
+            GST_SUB(g, imports_live, 1);
+            GST_ADD(g, import_unrefs, 1);
+            if (e != 0 || watch_arm(g, c) != 0)
+                ctx_lose(g, c);
+            job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
+            return;
+        }
+        if (res_has_import(r, slot)) {                   /* attached already */
+            job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
+            return;
+        }
+        watch_pause(g, c);
+        e = vt_res_import(g, &c->c, r->srv_id, r->size, r->fd, &status);
+        if (e != 0) {
+            if (e != GB_ECANCELED)
+                GPU_IO_ERR(g);
+            GST_ADD(g, import_errors, 1);
+            ctx_lose(g, c);
+            job_err(g, j, VGPU_RESP_ERR_UNSPEC);
+            return;
+        }
+        if (watch_arm(g, c) != 0)
+            ctx_lose(g, c);
+        if (status != 0) {
+            GST_ADD(g, import_errors, 1);
+            job_err(g, j, status == (u32)GB_ENOMEM ? VGPU_RESP_ERR_OUT_OF_MEMORY : VGPU_RESP_ERR_INVALID_RESOURCE_ID);
+            return;
+        }
+        if (c->state == GC_LIVE) {
+            res_set_import(r, slot);
+            ctx_share_note(g, r, slot);
+            GST_ADD(g, imports, 1);
+            GST_ADD(g, imports_live, 1);
+        }
+        job_reply(g, j, c->state == GC_LIVE ? VGPU_RESP_OK_NODATA : VGPU_RESP_ERR_UNSPEC, NULL, 0);
+        return;
+    }
+    if (c->state != GC_LIVE) {
+        job_err(g, j, VGPU_RESP_ERR_UNSPEC);
+        return;
+    }
+    r->attached = attach ? 1u : 0u;
+    job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
+}
+
+#include "dev_gpu_virgl.inc"
+#include "dev_gpu_pipe.inc"
+
+/* Function timers: the time one command takes on the gpu worker (taken until answered or handed to the pending-fence / flush pipeline; the wait for the renderer's reply inside it is gpu.reply_wait). */
+static void
+gpu_ft_cmd(u32 type, lkl_u64 t0)
+{
+    switch (type) {
+    case VGPU_CMD_GET_DISPLAY_INFO:
+    case VGPU_CMD_GET_CAPSET_INFO:
+    case VGPU_CMD_GET_CAPSET:           LKL_FT_END("gpu.info", t0); break;
+    case VGPU_CMD_CTX_CREATE:           LKL_FT_END("gpu.ctx_create", t0); break;
+    case VGPU_CMD_CTX_DESTROY:
+    case VGPU_CMD_CTX_ATTACH_RESOURCE:
+    case VGPU_CMD_CTX_DETACH_RESOURCE:
+    case VGPU_CMD_RESOURCE_MAP_BLOB:
+    case VGPU_CMD_RESOURCE_UNMAP_BLOB:
+    case VGPU_CMD_RESOURCE_UNREF:
+    case VGPU_CMD_RESOURCE_CREATE_2D:
+    case VGPU_CMD_ATTACH_BACKING:
+    case VGPU_CMD_DETACH_BACKING:       LKL_FT_END("gpu.res", t0); break;       /* context / resource bookkeeping */
+    case VGPU_CMD_SUBMIT_3D:            LKL_FT_END("gpu.submit3d", t0); break;
+    case VGPU_CMD_RESOURCE_CREATE_BLOB: LKL_FT_END("gpu.blob_create", t0); break;
+    case VGPU_CMD_SET_SCANOUT:
+    case VGPU_CMD_SET_SCANOUT_BLOB:     LKL_FT_END("gpu.set_scanout", t0); break;
+    case VGPU_CMD_RESOURCE_FLUSH:       LKL_FT_END("gpu.flush", t0); break;
+    case VGPU_CMD_TRANSFER_TO_HOST_2D:  LKL_FT_END("gpu.transfer", t0); break;
+    default:                            LKL_FT_END("gpu.other", t0); break;
+    }
+}
+
+/* A RESOURCE_FLUSH has no context, so the async-status deferral never held it, yet the guest's flip does not wait for the frame's render fences (virtgpu_plane.c prepare_fb fences only dumb BOs): the device must show
+ * the frame only after EVERY stream that preceded the flush in the control queue ran.  The flush's writer snapshot (dev_gpu_scanout.c) sees what is in a ring or in flight; a stream parked in a queue because
+ * its context (or a context it shares a resource with) still owes a status has no sequence yet and is invisible to it.  So a flush of resource R that some importing context c of R still has a stream owed for
+ * (c's status pending, a non-empty queue of c, or a status pending at a context c shares with) is parked at the END of that queue, behind the writer's jobs; it is handled again when the status is done (and
+ * parked again if another stream went out meanwhile), and then finds only fences in the rings, which the snapshot covers.  Returns the context whose queue takes the flush, or NULL. */
+static struct gpu_ctx *
+flush_hold_ctx(struct gpu_dev *g, struct gpu_job *j)
+{
+    struct vgpu_res_flush cmd;
+    struct gpu_res *r;
+    u32 slot;
+
+    if (jr(j, 0, &cmd, sizeof(cmd)) < sizeof(cmd))
+        return NULL;
+    r = res_find(g, cmd.resource_id);
+    if (r == NULL || (r->kind != GRK_3D && r->kind != GRK_2D))
+        return NULL;
+    for (slot = 0; slot < GPU_CTX_TABLE; slot++) {
+        struct gpu_ctx *c = &g->ctx[slot];
+        u32 w;
+
+        if (c->state != GC_LIVE || c->capset_id == GPU_CAPSET_ID || !res_has_import(r, slot))
+            continue;
+        if (c->c.status_pending || c->dq_head != NULL)
+            return c;
+        for (w = 0; w < GPU_CTX_TABLE / 64u; w++) {
+            u64 m = c->share[w];
+
+            while (m != 0) {
+                struct gpu_ctx *peer = &g->ctx[w * 64u + (u32)__builtin_ctzll(m)];
+
+                m &= m - 1;
+                if (peer->state == GC_LIVE && peer->c.status_pending)
+                    return peer;
+            }
+        }
+    }
+    return NULL;
+}
+
+static void
+handle_job(struct gpu_dev *g, struct gpu_job *j)
+{
+    lkl_u64 ft0 = lkl_ft_tsc();
+    u32 ft_type;
+#if LKL_TARGET_GPU_PIPE
+    u64 pp_t0 = gpu_now_ns();
+    u32 pp_type = 0, pp_ctx = 0;
+#endif
+
+    if (j->deferred) {                              /* handled again after the pending status of its context: counted, chained and parsed the first time */
+        j->deferred = 0;
+        goto recheck;
+    }
+    LKL_FT_SPAN("gpu.queue_wait", j->ft_enq, ft0);     /* queued by the lease holder -> taken by the gpu worker */
+    GPIPE_TAKE_STAMP(j);
+    GST_ADD(g, requests, 1);
+    if (j->cursor)
+        GST_ADD(g, cursor_requests, 1);
+    if (job_chain(j) != 0) {
+        job_finish(g, j, 0);                        /* no memory for the chain: nothing to answer into */
+        return;
+    }
+    if (jr(j, 0, &j->hdr, sizeof(j->hdr)) < sizeof(j->hdr)) {
+        dev_memset(&j->hdr, 0, sizeof(j->hdr));
+        GST_ADD(g, malformed, 1);
+        if (j->cursor)
+            job_finish(g, j, 0);
+        else
+            job_resp(g, j, VGPU_RESP_ERR_UNSPEC, NULL, 0);
+        return;
+    }
+    GPIPE_TAKE(g, j);
+#if LKL_TARGET_GPU_PIPE
+    pp_type = j->hdr.type;
+    pp_ctx = j->hdr.ctx_id;
+#endif
+    if (j->cursor) {                                /* cursorq: nothing is answered */
+        if (!sc_handle(g, j))
+            job_finish(g, j, 0);
+        LKL_FT_END("gpu.cursor", ft0);
+        GPIPE_OCC(g, pp_type, pp_ctx, pp_t0);
+        return;
+    }
+    SJ_NOTE(j);
+#if LKL_GPU_RES_TRACE
+    if (j->hdr.type == VGPU_CMD_CTX_ATTACH_RESOURCE || j->hdr.type == VGPU_CMD_CTX_DETACH_RESOURCE || j->hdr.type == VGPU_CMD_SUBMIT_3D) {
+        /* arrival order at the worker (before any deferral): h = attach, k = detach, S = the FIRST stream of a context after such a command (one per batch: the ring must not drown in streams); R21: a stream named a
+         * resource its context had never attached, and the dump could not tell the guest's order from the core's */
+        static u8 s_after[GPU_CTX_TABLE];
+        struct gpu_ctx *rc = ctx_find(g, j->hdr.ctx_id);
+        u32 rid = 0, rs = rc != NULL ? ctx_slot(g, rc) : GPU_CTX_TABLE;
+
+        if (j->hdr.type != VGPU_CMD_SUBMIT_3D) {
+            (void)jr(j, sizeof(j->hdr), &rid, 4);
+            if (rs < GPU_CTX_TABLE)
+                s_after[rs] = 1;
+            GPU_RT(j->hdr.type == VGPU_CMD_CTX_ATTACH_RESOURCE ? 'h' : 'k', j->hdr.ctx_id, rid, 0);
+        } else if (rs < GPU_CTX_TABLE && s_after[rs]) {
+            s_after[rs] = 0;
+            GPU_RT('S', j->hdr.ctx_id, 0, 0);
+        }
+    }
+#endif
+recheck:
+#if LKL_TARGET_GPU_PIPE
+    pp_type = j->hdr.type;
+    pp_ctx = j->hdr.ctx_id;
+#endif
+    if (__atomic_load_n(&g->inplace_orphan, __ATOMIC_ACQUIRE) != 0 && lkl_host_ram_exports_live != NULL &&
+        (j->hdr.type == VGPU_CMD_DETACH_BACKING || j->hdr.type == VGPU_CMD_RESOURCE_UNREF)) {
+        u32 rid = 0;
+        struct gpu_res *hr;
+
+        if (jr(j, sizeof(j->hdr), &rid, 4) == 4 && (hr = res_find(g, rid)) != NULL && hr->inplace && lkl_host_ram_exports_live() != 0) {
+            /* a lost server's in-place windows still exist: the guest's pages are still mapped by it, so the guest is not told they are free (fail closed; released when the windows are gone) */
+            j->deferred = 1;
+            j->next = NULL;
+            if (g->hold_tail != NULL)
+                g->hold_tail->next = j;
+            else
+                g->hold_head = j;
+            g->hold_tail = j;
+            if (g->hold_logged++ == 0)
+                lkl_printf("ps5: gpu in-place hold: DETACH/UNREF of resource %u waits for the lost server's RAMMAP windows (%d live)\n", rid, lkl_host_ram_exports_live());
+            return;
+        }
+    }
+    if (__atomic_load_n(&g->vs_pending, __ATOMIC_ACQUIRE) != 0 &&
+        (j->hdr.type == VGPU_CMD_DETACH_BACKING || j->hdr.type == VGPU_CMD_ATTACH_BACKING || j->hdr.type == VGPU_CMD_RESOURCE_UNREF ||
+         j->hdr.type == VGPU_CMD_CTX_DETACH_RESOURCE || j->hdr.type == VGPU_CMD_RESOURCE_UNMAP_BLOB)) {
+        /* These end (or replace) what a stream that is still executing may be reading or writing: the guest pages behind a resource, the resource itself, a blob window.  The control queue is in order, so they are
+         * not answered before every pending stream has executed (the legacy behaviour of the blocking status wait): all pending statuses are settled first. */
+        struct gpu_job *h0;
+
+        lkl_host_hlock_lock(g->lock);
+        h0 = g->in_head;
+        lkl_host_hlock_unlock(g->lock);
+        vs_settle_for(g, j);
+        lkl_host_hlock_lock(g->lock);
+        if (g->in_head != h0) {
+            /* settling replayed older deferred jobs of some context to the front of the inbox: they arrived BEFORE this one, so they run first (a stream that names the resource must not meet its unref) */
+            struct gpu_job *pj = g->in_head;
+
+            j->deferred = 1;
+            while (pj->next != h0)
+                pj = pj->next;                      /* the replayed chain ends where the old inbox began */
+            pj->next = j;
+            j->next = h0;
+            if (h0 == NULL)
+                g->in_tail = j;
+            lkl_host_hlock_unlock(g->lock);
+            return;
+        }
+        lkl_host_hlock_unlock(g->lock);
+    }
+    if (__atomic_load_n(&g->vs_pending, __ATOMIC_ACQUIRE) != 0 && j->hdr.type == VGPU_CMD_RESOURCE_FLUSH && j->hdr.ctx_id == 0) {
+        struct gpu_ctx *hc = flush_hold_ctx(g, j);
+
+        if (hc != NULL) {
+            sc_flush_enter_tl0(g, j);
+            j->deferred = 1;
+            j->next = NULL;
+            if (hc->dq_tail != NULL)
+                hc->dq_tail->next = j;
+            else
+                hc->dq_head = j;
+            hc->dq_tail = j;
+            GPU_AS_NOTE(g, flush_deferred);
+            return;
+        }
+    }
+    if (__atomic_load_n(&g->vs_pending, __ATOMIC_ACQUIRE) != 0 && j->hdr.ctx_id != 0) {
+        struct gpu_ctx *pc = ctx_find(g, j->hdr.ctx_id);
+
+        if (pc != NULL && pc->state == GC_LIVE) {
+            /* A context's jobs run in the guest's order (R26: `Illegal resource 424`).  An earlier job of this context that is still parked (in its own queue or in a PEER's) must run first, and jobs of one context can
+             * be parked in DIFFERENT queues (the peer search takes the first pending peer; a replayed job parks again behind whichever peer is pending then), which replay in the order the statuses complete, not the
+             * order the jobs arrived (the attach of a resource ran after the stream that names it).  So: a job of a context that has parked jobs goes behind them, in the queue that holds them. */
+            struct gpu_ctx *fq = ctx_parked_queue(g, j->hdr.ctx_id);
+
+            if (fq != NULL) {
+                j->deferred = 1;
+                j->next = NULL;
+                if (fq->dq_tail != NULL)
+                    fq->dq_tail->next = j;
+                else
+                    fq->dq_head = j;
+                fq->dq_tail = j;
+                GPU_AS_NOTE(g, fifo_followed);
+                GPU_RT('F', j->hdr.ctx_id, j->hdr.type & 0xffu, fq->id);     /* behind the same context's parked jobs */
+                return;
+            }
+        }
+        if (pc != NULL && pc->state == GC_LIVE && pc->c.status_pending) {
+            /* This context's connection still owes the reply of its last submit: whatever this job sends would be answered behind it.  It waits in the context's queue (arrival order) and the worker goes on with the
+             * other contexts' jobs, the scanout and the events; vs_status_step replays it when the status is done. */
+            j->deferred = 1;
+            j->next = NULL;
+            if (pc->dq_tail != NULL)
+                pc->dq_tail->next = j;
+            else
+                pc->dq_head = j;
+            pc->dq_tail = j;
+            GPU_AS_NOTE(g, deferred);
+            GPU_RT('p', j->hdr.ctx_id, j->hdr.type & 0xffu, pc->id);        /* parked in its own context's queue */
+            return;
+        }
+        if (pc != NULL && pc->state == GC_LIVE) {
+            /* The context has no status pending itself, but another context that shares a resource with it does: that stream (an earlier job of the guest's control queue) must have executed before anything of this
+             * context is sent (pre-p39 the worker blocked in every status, which gave this order for free).  The job waits in the PEER's queue, behind everything that arrived before it, and the worker goes on with the
+             * unrelated contexts; ctx_replay_deferred puts it back at the front of the inbox when the peer's status is done. */
+            u32 s, w;
+
+            for (w = 0; w < GPU_CTX_TABLE / 64u; w++) {
+                u64 m = pc->share[w];
+
+                while (m != 0) {
+                    struct gpu_ctx *peer;
+
+                    s = w * 64u + (u32)__builtin_ctzll(m);
+                    m &= m - 1;
+                    peer = &g->ctx[s];
+                    if (peer->state != GC_LIVE || !peer->c.status_pending)
+                        continue;
+                    j->deferred = 1;
+                    j->next = NULL;
+                    if (peer->dq_tail != NULL)
+                        peer->dq_tail->next = j;
+                    else
+                        peer->dq_head = j;
+                    peer->dq_tail = j;
+                    GPU_AS_NOTE(g, peer_deferred);
+                    GPU_RT('q', j->hdr.ctx_id, j->hdr.type & 0xffu, peer->id);     /* parked in a PEER's queue */
+                    return;
+                }
+            }
+        }
+    }
+    ft_type = j->hdr.type;                          /* the job may be recycled once answered */
+    switch (j->hdr.type) {
+    case VGPU_CMD_GET_DISPLAY_INFO:   do_display_info(g, j); break;
+    case VGPU_CMD_GET_EDID:           do_edid(g, j); break;
+    case VGPU_CMD_GET_CAPSET_INFO:    do_capset_info(g, j); break;
+    case VGPU_CMD_GET_CAPSET:         do_capset(g, j); break;
+    case VGPU_CMD_CTX_CREATE:         do_ctx_create(g, j); break;
+    case VGPU_CMD_CTX_DESTROY:        do_ctx_destroy(g, j); break;
+    case VGPU_CMD_CTX_ATTACH_RESOURCE: do_attach(g, j, 1); break;
+    case VGPU_CMD_CTX_DETACH_RESOURCE: do_attach(g, j, 0); break;
+    case VGPU_CMD_RESOURCE_CREATE_3D:
+        if (g->config[12] != 3) job_err(g, j, VGPU_RESP_ERR_UNSPEC);
+        else virgl_create(g, j);
+        break;
+    case VGPU_CMD_TRANSFER_TO_HOST_3D:
+        if (g->config[12] != 3) job_err(g, j, VGPU_RESP_ERR_UNSPEC);
+        else virgl_transfer(g, j, 0);
+        break;
+    case VGPU_CMD_TRANSFER_FROM_HOST_3D:
+        if (g->config[12] != 3) job_err(g, j, VGPU_RESP_ERR_UNSPEC);
+        else virgl_transfer(g, j, 1);
+        break;
+    case VGPU_CMD_SUBMIT_3D:          do_submit(g, j); break;
+    case VGPU_CMD_RESOURCE_CREATE_BLOB: do_blob_create(g, j); break;
+    case VGPU_CMD_RESOURCE_MAP_BLOB:  do_blob_map(g, j); break;
+    case VGPU_CMD_RESOURCE_UNMAP_BLOB: do_blob_unmap(g, j); break;
+    case VGPU_CMD_RESOURCE_UNREF:     do_res_unref(g, j); break;
+    default:
+        if ((j->hdr.type == VGPU_CMD_ATTACH_BACKING || j->hdr.type == VGPU_CMD_DETACH_BACKING) &&
+            virgl_backing(g, j, j->hdr.type == VGPU_CMD_ATTACH_BACKING))
+            break;
+        if (!sc_handle(g, j))
+            job_err(g, j, VGPU_RESP_ERR_UNSPEC);    /* EDID, UUID ... */
+        break;
+    }
+    gpu_ft_cmd(ft_type, ft0);
+    GPIPE_OCC(g, pp_type, pp_ctx, pp_t0);
+}
+
+/* ---- events (doorbells and socket watches) ---------------------------------------------------------------------------------------------------------- */
+
+static void
+handle_event(struct gpu_dev *g, const struct gpu_evt *ev)
+{
+    u32 kind = GPU_CK_KIND(ev->cookie), slot = GPU_CK_CTX(ev->cookie), ring = GPU_CK_RING(ev->cookie), gen = GPU_CK_GEN(ev->cookie);
+    struct gpu_ctx *c;
+    int broken = (ev->flags & LKL_KQ_EV_ERROR) != 0, eof = (ev->flags & LKL_KQ_EV_EOF) != 0;
+    if (kind == GPU_CK_ANCHOR) {
+        if (g->virgl_anchor.fd >= 0 && g->virgl_anchor_watch_gen == gen) {
+            VT_TRACE_FAIL(&g->virgl_anchor, broken || eof ? "event/anchor-EOF" : "event/anchor-unexpected-bytes",
+                          broken || eof ? GB_ECONNRESET : GB_EPROTO);
+            virgl_anchor_drop(g);
+        } else
+            GST_ADD(g, stale_events, 1);
+        return;
+    }
+
+    if (kind == GPU_CK_WL) {
+        wl_on_event(g, ev);
+        return;
+    }
+    if (kind == GPU_CK_DISPLAY) {
+        gpu_sc_connection(g, (ev->flags & 1u) != 0, (u32)(ev->data & 0xffffffff), (u32)((u64)ev->data >> 32));
+        return;
+    }
+    if (kind == GPU_CK_PUMP) {                      /* the kqueue wait failed for good: no doorbell can be delivered any more */
+        u32 i;
+
+        __atomic_store_n(&g->kq_broken, 1, __ATOMIC_RELEASE);
+        for (i = 0; i < GPU_CTX_TABLE; i++)
+            ctx_lose(g, &g->ctx[i]);
+        return;
+    }
+    if (slot >= GPU_CTX_TABLE || g->ctx[slot].state != GC_LIVE) {
+        GST_ADD(g, stale_events, 1);
+        return;
+    }
+    c = &g->ctx[slot];
+    if (kind == GPU_CK_BELL) {
+        struct gpu_ring *r;
+
+        if (ring >= c->max_rings || c->rings[ring].bell_fd < 0 || c->rings[ring].bell_gen != gen) {
+            GST_ADD(g, stale_events, 1);
+            return;
+        }
+        r = &c->rings[ring];
+        if (broken || (eof && ev->data <= 0)) {     /* EOF with nothing to read: the server dropped its end without signalling */
+            GST_ADD(g, doorbell_eof, 1);
+            VT_TRACE_FAIL(&c->c, "event/doorbell-EOF", GB_ECONNRESET);
+            ctx_lose(g, c);
+            return;
+        }
+        GST_ADD(g, doorbells_fired, 1);
+        vt_fd_close(g, r->bell_fd);
+        r->bell_fd = -1;
+        r->bell_gen = 0;
+        ring_complete_upto(g, c, r, r->bell_seq);
+        if (r->head != NULL && c->c.status_pending) {
+            c->rewait_rings |= 1ull << ring;        /* the next SYNC_WAIT is a transaction: it goes out when the pending status is done (submit_finish) */
+            return;
+        }
+        if (r->head != NULL) {
+            int e;
+
+            watch_pause(g, c);
+            e = ring_wait(g, c, ring);
+            if (e == 0)
+                e = watch_arm(g, c);
+            if (e != 0) {
+                if (e != GB_ECANCELED)
+                    GPU_IO_ERR(g);
+                ctx_lose(g, c);
+            }
+        }
+        return;
+    }
+    if (kind == GPU_CK_SOCK) {
+        if (!c->watch_armed || c->watch_gen != gen) {
+            GST_ADD(g, stale_events, 1);
+            return;
+        }
+        c->watch_armed = 0;                         /* one-shot: consumed */
+        if (c->c.status_pending) {
+            /* not an unsolicited byte: the reply of the SUBMIT_STATUS the last submit is waiting for (or the server's EOF after it) */
+            if ((broken || eof) && ev->data <= 0) {
+                GST_ADD(g, socket_eof, 1);
+                vs_status_fail(g, c, "event/status-EOF", GB_ECONNRESET);
+                return;
+            }
+            (void)vs_status_step(g, c, 0);
+            return;
+        }
+        if (broken || eof)
+            GST_ADD(g, socket_eof, 1);
+        else
+            GPU_IO_ERR(g);               /* data nobody asked for: a protocol violation */
+        VT_TRACE_FAIL(&c->c, broken || eof ? "event/socket-EOF" : "event/unexpected-bytes",
+                      broken || eof ? GB_ECONNRESET : GB_EPROTO);
+        ctx_lose(g, c);
+        return;
+    }
+    GST_ADD(g, stale_events, 1);
+}
+
+/* The event queue: the pump pushes, the worker pops (both under g->lock). */
+static void
+evq_push(struct gpu_dev *g, u64 cookie, lkl_s64 data, u32 flags)
+{
+    lkl_host_hlock_lock(g->lock);
+    if (g->evq_tail - g->evq_head < g->evq_cap) {
+        struct gpu_evt *e = &g->evq[g->evq_tail % g->evq_cap];
+
+        e->cookie = cookie;
+        e->data = data;
+        e->flags = flags;
+        g->evq_tail++;
+    } else {
+        g->evq_dropped++;                           /* cannot happen: at most one armed registration per ring and per context */
+    }
+    lkl_host_hlock_unlock(g->lock);
+}
+
+static int
+evq_pop(struct gpu_dev *g, struct gpu_evt *out)
+{
+    int have = 0;
+
+    lkl_host_hlock_lock(g->lock);
+    if (g->evq_tail != g->evq_head) {
+        *out = g->evq[g->evq_head % g->evq_cap];
+        g->evq_head++;
+        have = 1;
+    }
+    lkl_host_hlock_unlock(g->lock);
+    return have;
+}
+
+static struct gpu_job *
+inbox_pop(struct gpu_dev *g)
+{
+    struct gpu_job *j;
+
+    lkl_host_hlock_lock(g->lock);
+    j = g->in_head;
+    if (j != NULL && gpu_cursor_lane && !j->cursor && g->lane_skips < GPU_LANE_MAX_SKIP) {
+        /* docs/PS5_GPU_LANES.md L1: a cursorq request depends on no queued control job (the guest waited for its image's transfer before posting it): the first one within the scan window goes first */
+        struct gpu_job *prev = j, *p = j->next;
+        u32 n;
+
+        for (n = 0; p != NULL && n < GPU_LANE_SCAN; n++, prev = p, p = p->next)
+            if (p->cursor) {
+                prev->next = p->next;
+                if (g->in_tail == p)
+                    g->in_tail = prev;
+                p->next = NULL;
+                g->lane_skips++;
+                GPU_AS_NOTE(g, cursor_first);
+                lkl_host_hlock_unlock(g->lock);
+                return p;
+            }
+    }
+    if (j != NULL) {
+        g->lane_skips = 0;
+        g->in_head = j->next;
+        if (g->in_head == NULL)
+            g->in_tail = NULL;
+        j->next = NULL;
+    }
+    lkl_host_hlock_unlock(g->lock);
+    return j;
+}
+
+/* The first cursorq request of the inbox (within GPU_LANE_SCAN * 4 jobs), unlinked; NULL when none. */
+static struct gpu_job *
+inbox_pop_cursor(struct gpu_dev *g)
+{
+    struct gpu_job *prev = NULL, *p;
+    u32 n;
+
+    lkl_host_hlock_lock(g->lock);
+    for (p = g->in_head, n = 0; p != NULL && n < GPU_LANE_SCAN * 4u; prev = p, p = p->next, n++)
+        if (p->cursor && !p->deferred) {
+            if (prev != NULL)
+                prev->next = p->next;
+            else
+                g->in_head = p->next;
+            if (g->in_tail == p)
+                g->in_tail = prev;
+            p->next = NULL;
+            lkl_host_hlock_unlock(g->lock);
+            return p;
+        }
+    lkl_host_hlock_unlock(g->lock);
+    return NULL;
+}
+
+#ifdef LKL_DEV_TEST
+u32 gpu_wait_service_off;                       /* host tests: 1 = no cursor service while the worker waits (the behaviour before F2: the lane test keeps its old expectations) */
+#endif
+void
+gpu_wait_service(struct gpu_dev *g)
+{
+    struct gpu_job *j;
+    u32 served = 0;
+
+#ifdef LKL_DEV_TEST
+    if (__atomic_load_n(&gpu_wait_service_off, __ATOMIC_RELAXED))
+        return;
+#endif
+    if (g->in_service || dev_curthread() != g->worker_td || gpu_should_abort(g) || g->sc.pres == NULL)
+        return;
+    g->in_service = 1;
+    while (served < 64u && (j = inbox_pop_cursor(g)) != NULL) {
+        handle_job(g, j);
+        served++;
+        GPU_AS_NOTE(g, cursor_in_wait);
+    }
+    g->in_service = 0;
+}
+
+/* ---- the doorbell pump -------------------------------------------------------------------------------------------------------------------------- */
+
+static void
+gpu_bell_main(void *arg)
+{
+    struct gpu_dev *g = arg;
+    struct lkl_kq_event ev[16];
+    void *td = dev_curthread();
+
+    for (;;) {
+        int n = DK(kq_op)(td, LKL_KQ_WAIT, g->kq, -1, NULL, ev, 16, -1), i;
+
+        if (__atomic_load_n(&g->bell_stop, __ATOMIC_ACQUIRE))
+            break;
+        if (n < 0) {
+            if (n == -GB_EINTR)
+                continue;
+            evq_push(g, GPU_CK_MAKE(GPU_CK_PUMP, 0, 0, 1), 0, 0);      /* the wait is broken: tell the worker, then stop */
+            gpu_kick(g);
+            break;
+        }
+        for (i = 0; i < n; i++)
+            evq_push(g, (u64)(unsigned long)ev[i].udata, ev[i].data, ev[i].flags);
+        if (n > 0)
+            gpu_kick(g);
+    }
+}
+
+/* ---- the worker ----------------------------------------------------------------------------------------------------------------------------------- */
+
+static int
+absent_server(int e)
+{
+    return e == GB_ENOENT || e == GB_ECONNREFUSED || e == GB_ECONNRESET || e == GB_EPIPE || e == GB_ETIMEDOUT || e == GB_EAGAIN;
+}
+
+static void
+do_open(struct gpu_dev *g)
+{
+    void *td = dev_curthread();
+    int e;
+
+    e = DK(finstall)(td, g->dir_fp, &g->dir_fd, 0, NULL);     /* finstall requires td == curthread of the owning process: the kproc's table */
+    if (e != 0) {
+        g->dir_fd = -1;
+        g->open_err = e;
+        return;
+    }
+    GST_ADD(g, native_fds, 1);
+    (void)DK(fdrop)(g->dir_fp, td);
+    g->dir_fp = NULL;
+    if (g->wl_dir_fp != NULL) {
+        e = DK(finstall)(td, g->wl_dir_fp, &g->wl_dir_fd, 0, NULL);
+        if (e != 0) {
+            g->wl_dir_fd = -1;
+            g->open_err = e;
+            return;
+        }
+        GST_ADD(g, native_fds, 1);
+        (void)DK(fdrop)(g->wl_dir_fp, td);
+        g->wl_dir_fp = NULL;
+    }
+    e = DK(kq_op)(td, LKL_KQ_CREATE, -1, -1, NULL, NULL, 0, 0);          /* returns the kqueue descriptor */
+    if (e < 0) {
+        g->kq = -1;
+        g->open_err = -e;
+        return;
+    }
+    g->kq = e;
+    GST_ADD(g, native_fds, 1);
+    g->bell = dev_ops->thread_create(gpu_bell_main, g);
+    if (g->bell == 0) {
+        g->open_err = GB_ENOMEM;
+        return;
+    }
+    g->bell_up = 1;
+    GST_ADD(g, nthreads, 1);
+    DEV_ATOMIC_ADD(&dev_stats.nworkers, 1);
+    e = capset_fetch(g);                                      /* BOOT-time capset cache */
+    if (e != 0 && (e == GB_EPROTO || !absent_server(e) || (g->cfg.flags & LKL_GPU_F_REQUIRE_SERVER) != 0)) {
+        g->open_err = e;
+        return;
+    }
+    e = sc_start(g);
+    if (e != 0) {
+        g->open_err = e;
+        return;
+    }
+    g->open_err = 0;
+}
+
+static void
+do_teardown(struct gpu_dev *g)
+{
+    void *td = dev_curthread();
+    u32 i;
+
+    sc_stop(g);                                     /* held flushes complete (their fences signal), the presenter goes, before the resources they read */
+    __atomic_store_n(&gx.up, 0, __ATOMIC_SEQ_CST);  /* no new export; the ones in flight finish before the blobs go */
+    while (__atomic_load_n(&gx.users, __ATOMIC_SEQ_CST) != 0)
+        gx_wait_ms();
+
+    while (g->hold_head != NULL) {                  /* held guest jobs: the guest is gone */
+        struct gpu_job *hj = g->hold_head;
+
+        g->hold_head = hj->next;
+        job_put(g, hj);
+    }
+    g->hold_tail = NULL;
+    for (i = 0; i < GPU_CTX_TABLE; i++)
+        if (g->ctx[i].state != GC_FREE)
+            ctx_free(g, &g->ctx[i]);
+    for (i = 0; g->res != NULL && i < GPU_RES_MAX; i++)
+        if (g->res[i].state != GR_FREE)
+            res_free(g, &g->res[i]);
+    vt_close(g, &g->virgl_anchor);
+    if (g->bell_up) {
+        __atomic_store_n(&g->bell_stop, 1, __ATOMIC_RELEASE);
+        (void)DK(kq_op)(td, LKL_KQ_WAKE, g->kq, -1, NULL, NULL, 0, 0);
+        dev_ops->thread_join(g->bell);
+        g->bell_up = 0;
+        GST_SUB(g, nthreads, 1);
+        DEV_ATOMIC_SUB(&dev_stats.nworkers, 1);
+    }
+    if (g->virgl_wait_kq >= 0) {
+        (void)DK(kern_close)(td, g->virgl_wait_kq);
+        g->virgl_wait_kq = -1;
+        GST_SUB(g, native_fds, 1);
+    }
+    if (g->kq >= 0) {
+        (void)DK(kern_close)(td, g->kq);
+        g->kq = -1;
+        GST_SUB(g, native_fds, 1);
+    }
+    if (g->dir_fd >= 0) {
+        (void)DK(kern_close)(td, g->dir_fd);
+        g->dir_fd = -1;
+        GST_SUB(g, native_fds, 1);
+    }
+    if (g->wl_dir_fd >= 0) {
+        (void)DK(kern_close)(td, g->wl_dir_fd);
+        g->wl_dir_fd = -1;
+        GST_SUB(g, native_fds, 1);
+    }
+}
+
+/* The worker's idle wait is DEAD-agnostic (HALT flags the core DEAD before the devices go): under DEAD it takes no more guest work (completing a request would run
+ * Linux) and only serves the stop, whose teardown closes the kproc descriptors that nobody else can. */
+static void
+gpu_worker(void *arg)
+{
+    struct gpu_dev *g = arg;
+    struct lkl_mw_w mw = LKL_MW_W(LKL_MW_SITE("gpu.worker"));
+
+    __atomic_store_n(&g->worker_td, dev_curthread(), __ATOMIC_RELEASE);
+    for (;;) {
+        u32 seen = __atomic_load_n(&g->kick, __ATOMIC_SEQ_CST);
+        struct gpu_evt ev;
+        struct gpu_job *j;
+        int stop, open;
+
+        lkl_host_hlock_lock(g->lock);
+        open = g->open_req == 1;
+        if (open)
+            g->open_req = 2;
+        stop = __atomic_load_n(&g->stopping, __ATOMIC_ACQUIRE);
+        lkl_host_hlock_unlock(g->lock);
+        if (open) {
+            lkl_mw_found(&mw, &g->kick);                /* producer-driven work (the open request, an event, a job) found after a timed-out wait with the kick word unmoved: the wake never came */
+            do_open(g);
+            lkl_host_hlock_lock(g->lock);
+            g->open_req = 3;
+            lkl_host_hlock_unlock(g->lock);
+            gpu_done(g);
+            continue;
+        }
+        if (stop)
+            break;
+        if (!lkl_host_is_dead()) {
+            gpu_trace_window(g);
+            vs_deadline_scan(g);
+            if (g->hold_head != NULL && (lkl_host_ram_exports_live == NULL || lkl_host_ram_exports_live() == 0)) {
+                struct gpu_job *hh = g->hold_head, *ht = g->hold_tail;
+
+                g->hold_head = g->hold_tail = NULL;
+                g->inplace_orphan = 0;
+                lkl_host_hlock_lock(g->lock);
+                ht->next = g->in_head;
+                g->in_head = hh;
+                if (g->in_tail == NULL)
+                    g->in_tail = ht;
+                lkl_host_hlock_unlock(g->lock);
+            }
+            GPIPE_BUSY(GPW_RB, sc_readback_done(g));     /* async GET completion commits only on this worker */
+            GPIPE_BUSY(GPW_TICK, sc_tick(g));
+            if (evq_pop(g, &ev)) {
+                lkl_mw_found(&mw, &g->kick);
+                {
+                    lkl_u64 ft0 = lkl_ft_tsc();
+
+                    GPIPE_BUSY(GPW_EVENT, handle_event(g, &ev));
+                    LKL_FT_END("gpu.event", ft0);
+                }
+                continue;
+            }
+            j = inbox_pop(g);
+            if (j != NULL) {
+                lkl_mw_found(&mw, &g->kick);
+                GPIPE_POP(g);
+                GPIPE_BUSY(GPW_JOB, handle_job(g, j));
+                continue;
+            }
+        }
+        {
+            u64 dl = sc_deadline_ms(g);
+            u32 ms = GPU_IDLE_MS;
+
+            if ((__atomic_load_n(&g->vs_pending, __ATOMIC_ACQUIRE) != 0 || g->hold_head != NULL) && ms > 250u)
+                ms = 250u;                          /* a pending status has a step bound: look at it often enough */
+
+            if (dl != 0) {                          /* the presenter's frame timer */
+                u64 now = gpu_now_ms();
+                u64 d = dl > now ? dl - now : 1;
+
+                if (d < ms)
+                    ms = (u32)d;
+            }
+            GPIPE_IDLE((void)lkl_mw_wait_ms_teardown(&mw, &g->kick, seen, ms));
+        }
+    }
+    __atomic_store_n(&g->worker_td, NULL, __ATOMIC_RELEASE);
+    do_teardown(g);
+}
+
+/* ---- the virtio side -------------------------------------------------------------------------------------------------------------------------------- */
+
+static int
+gpu_check_features(struct dev_vdev *dev)
+{
+    return (dev->driver_features & ~dev->device_features) == 0 ? 0 : -LKL_EINVAL;
+}
+
+/* Runs on the LKL CPU-lease holder: never sleeps, never touches the server. */
+static int
+gpu_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
+{
+    struct gpu_dev *g = (struct gpu_dev *)dev;
+    struct gpu_job *j;
+
+    if (q != 0 && g->sc.cfg_w == 0) {               /* cursorq without a scanout: no cursors exist; nothing to answer */
+        GST_ADD(g, cursor_requests, 1);
+        dev_virtio_req_complete(req, 0);
+        return 0;
+    }
+    j = job_get(g);
+    if (j == NULL || __atomic_load_n(&g->stopping, __ATOMIC_ACQUIRE)) {
+        if (j != NULL)
+            job_put(g, j);
+        dev_virtio_req_complete(req, 0);
+        return 0;
+    }
+    j->req = req;
+    j->cursor = q != 0;
+    j->ft_enq = lkl_ft_tsc();
+    GPIPE_ENQ(j);
+    SJ_ENQ(j);
+#if LKL_GPU_FENCE_TRACE
+    j->rx_ns = gpu_now_ns();
+#endif
+    lkl_host_hlock_lock(g->lock);
+    if (g->in_tail != NULL)
+        g->in_tail->next = j;
+    else
+        g->in_head = j;
+    g->in_tail = j;
+    lkl_host_hlock_unlock(g->lock);
+    gpu_kick(g);
+    return 0;
+}
+
+/* The driver wrote the config space: events_clear (offset 4) clears the bits of events_read (virtio-gpu spec).  Runs on the LKL CPU-lease holder. */
+static void
+gpu_config_write(struct dev_vdev *dev, int offset, int size)
+{
+    struct gpu_dev *g = (struct gpu_dev *)dev;
+
+    if (offset < 8 && offset + size > 4) {
+        u32 *ev_read = (u32 *)&g->config[0], *ev_clear = (u32 *)&g->config[4];
+        u32 clear = __atomic_exchange_n(ev_clear, 0, __ATOMIC_ACQ_REL);
+
+        __atomic_and_fetch(ev_read, ~clear, __ATOMIC_ACQ_REL);
+    }
+}
+
+void
+gpu_cfg_event(struct gpu_dev *g, u32 events)
+{
+    __atomic_or_fetch((u32 *)&g->config[0], events, __ATOMIC_ACQ_REL);
+    dev_virtio_config_changed(&g->dev);
+}
+
+static int
+gpu_shm_region(struct dev_vdev *dev, u32 id, u64 *base, u64 *len)
+{
+    struct gpu_dev *g = (struct gpu_dev *)dev;
+
+    if (id != VGPU_SHM_ID_HOST_VISIBLE)
+        return -1;
+    *base = LKL_GPU_REGION_BASE;
+    *len = g->cfg.region_bytes;
+    return 0;
+}
+
+static void
+gpu_shutdown(struct dev_vdev *dev)
+{
+    struct gpu_dev *g = (struct gpu_dev *)dev;
+    struct gpu_job *j;
+
+#if LKL_GPU_REGION_STATS
+    hv_line(g, "end");
+#endif
+    lkl_host_hlock_lock(g->lock);
+    __atomic_store_n(&g->stopping, 1, __ATOMIC_RELEASE);
+    while ((j = g->in_head) != NULL) {              /* queued work is dropped: the guest is gone */
+        g->in_head = j->next;
+        j->next = g->free_jobs;
+        g->free_jobs = j;
+    }
+    g->in_tail = NULL;
+    lkl_host_hlock_unlock(g->lock);
+    gpu_kick(g);
+    if (g->worker_up) {
+        dev_ops->thread_join(g->worker);
+        g->worker_up = 0;
+        GST_SUB(g, nthreads, 1);
+        DEV_ATOMIC_SUB(&dev_stats.nworkers, 1);
+    }
+}
+
+static void
+gpu_release(struct dev_vdev *dev)
+{
+    struct gpu_dev *g = (struct gpu_dev *)dev;
+
+    if (g->dir_fp != NULL)
+        (void)DK(fdrop)(g->dir_fp, dev_curthread());
+    if (g->wl_dir_fp != NULL)
+        (void)DK(fdrop)(g->wl_dir_fp, dev_curthread());
+    if (g->lock != NULL)
+        lkl_host_hlock_free(g->lock);
+    if (gx.lock != NULL) {
+        lkl_host_hlock_free(gx.lock);
+        gx.lock = NULL;
+    }
+    dev_free(gx.e);
+    gx.e = NULL;
+    dev_free(g->jobs);
+    dev_free(g->evq);
+    dev_free(g->res);
+    dev_free(g->res_head);
+    dev_free(g->res_free);
+    dev_free(g);
+}
+
+static const struct dev_vdev_ops gpu_vdev_ops = {
+    .check_features = gpu_check_features,
+    .enqueue = gpu_enqueue,
+    .shutdown = gpu_shutdown,
+    .shm_region = gpu_shm_region,
+    .config_write = gpu_config_write,
+};
+
+static int
+gpu_wait_open(struct gpu_dev *g)
+{
+    struct lkl_mw_w mw = LKL_MW_W(LKL_MW_SITE("gpu.open_wait"));
+
+    for (;;) {
+        u32 seen = __atomic_load_n(&g->done, __ATOMIC_SEQ_CST);
+        int reached;
+
+        lkl_host_hlock_lock(g->lock);
+        reached = g->open_req == 3;
+        lkl_host_hlock_unlock(g->lock);
+        if (reached) {
+            lkl_mw_found(&mw, &g->done);
+            return 0;
+        }
+        (void)lkl_mw_wait_ms_teardown(&mw, &g->done, seen, 100);
+    }
+}
+
+static int
+cfg_ok(const struct lkl_gpu_cfg *cfg)
+{
+    u32 i;
+
+    if (cfg->size != sizeof(*cfg) || (cfg->flags & ~(LKL_GPU_F_REQUIRE_SERVER | LKL_GPU_F_SCANOUT_CRC | LKL_GPU_F_VIRGL)) != 0 || cfg->dirfd < 0 || cfg->max_contexts > LKL_GPU_MAX_CONTEXTS ||
+        (cfg->region_bytes & (GPU_PAGE - 1)) != 0 || cfg->region_bytes > (1ull << 40) || cfg->reserved != 0)
+        return 0;
+    if ((cfg->scanout_w == 0) != (cfg->scanout_h == 0) || (u64)cfg->scanout_w * cfg->scanout_h > GPU_SC_MAX_PIXELS || cfg->scanout_w > 8192 || cfg->scanout_h > 8192 ||
+        (cfg->scanout_w != 0 && (cfg->scanout_w < 32 || cfg->scanout_h < 32)) || (cfg->scanout_w == 0 && (cfg->scanout_hz != 0 || (cfg->flags & LKL_GPU_F_SCANOUT_CRC) != 0)) ||
+        cfg->scanout_hz > 240)
+        return 0;
+    if (cfg->wl_name[0] != '\0') {
+        for (i = 0; i < sizeof(cfg->wl_name) && cfg->wl_name[i] != '\0'; i++)
+            ;
+        if (i == sizeof(cfg->wl_name) || cfg->wl_name[0] == '/' || cfg->scanout_w == 0 || cfg->wl_dirfd < 0 || cfg->wl_pad != 0)
+            return 0;
+    } else if (cfg->wl_dirfd != 0 || cfg->wl_pad != 0) {
+        return 0;
+    }
+    for (i = 0; i < sizeof(cfg->socket_name) && cfg->socket_name[i] != '\0'; i++)
+        ;
+    return i != 0 && i < sizeof(cfg->socket_name) && cfg->socket_name[0] != '/';
+}
+
+int
+lkl_dev_gpu_add(const struct lkl_gpu_cfg *cfg, int *id_out)
+{
+    const struct lkl_kimports *ki = dev_ki;
+    const struct lkl_kabi *k = dev_kabi;
+    struct gpu_dev *g;
+    int err;
+    u32 i;
+
+    if (ki == NULL || cfg == NULL || !cfg_ok(cfg))
+        return LKL_EINVAL;
+    if (gpu_dev0 != NULL)
+        return LKL_EBUSY;
+    if (ki->kq_op == NULL || ki->shm_map == NULL || ki->shm_unmap == NULL || ki->pmap_kextract == NULL || ki->shm_file_info == NULL ||
+        ki->m_freem == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL ||
+        ki->kern_setsockopt == NULL || ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL)
+        return LKL_ENOSYS;
+    if (k->sizeof_msghdr != 48 || k->sizeof_iovec != 16 || k->sizeof_uio > 160 || k->thread_td_retval == LKL_KABI_ABSENT || k->file_f_data == LKL_KABI_ABSENT ||
+        k->uio_uio_iov == LKL_KABI_ABSENT || k->uio_uio_iovcnt == LKL_KABI_ABSENT || k->uio_uio_offset == LKL_KABI_ABSENT || k->uio_uio_resid == LKL_KABI_ABSENT ||
+        k->uio_uio_segflg == LKL_KABI_ABSENT || k->uio_uio_rw == LKL_KABI_ABSENT || k->uio_uio_td == LKL_KABI_ABSENT || k->mbuf_m_next == LKL_KABI_ABSENT ||
+        k->mbuf_m_data == LKL_KABI_ABSENT || k->mbuf_m_len == LKL_KABI_ABSENT || k->k_UIO_SYSSPACE == 0)
+        return LKL_ENOSYS;
+    err = lkl_win_init();
+    if (err != 0)
+        return err;
+    dev_memset(&gpu_st, 0, sizeof(gpu_st));
+    dev_memset(&gpu_ss, 0, sizeof(gpu_ss));
+    dev_memset(&gpu_as, 0, sizeof(gpu_as));
+#if LKL_TARGET_GPU_PIPE
+    gpu_pipe_reset();
+#endif
+    __atomic_store_n(&gpu_handshake_refused, 0, __ATOMIC_RELAXED);
+#if LKL_GPU_BLOB_TRACE
+    __atomic_store_n(&gpu_blob_trace_n, 0, __ATOMIC_RELAXED);       /* the 16-line budget is per device start (BOOT) */
+#endif
+#if LKL_GPU_REGION_STATS
+    hv_live = hv_peak = hv_logged = 0;
+    hv_n = 0;
+#endif
+#if LKL_GPU_SLOW_JOB
+    sj_n = sj_cur_type = sj_cur_ctx = 0;
+    sj_cur_start = 0;
+#endif
+    g = dev_alloc(sizeof(*g));
+    if (g == NULL)
+        return LKL_ENOMEM;
+    GPU_RT_RESET();
+    dev_memcpy(&g->cfg, cfg, sizeof(g->cfg));      /* not a struct assignment: the freestanding core has no memcpy */
+    if (g->cfg.max_contexts == 0)
+        g->cfg.max_contexts = LKL_GPU_DEFAULT_CONTEXTS;
+    if (g->cfg.region_bytes == 0)
+        g->cfg.region_bytes = LKL_GPU_DEFAULT_REGION;
+    if (g->cfg.io_timeout_ms == 0)
+        g->cfg.io_timeout_ms = LKL_GPU_DEFAULT_IO_MS;
+    g->virgl_anchor.fd = -1;
+    g->dir_fd = -1;
+    g->wl_dir_fd = -1;
+    g->kq = -1;
+    g->virgl_wait_kq = -1;
+    for (i = 0; i < GPU_CTX_TABLE; i++)
+        g->ctx[i].c.fd = -1;
+    g->evq_cap = GPU_EVQ;
+    g->jobs = dev_alloc(GPU_QUEUE_NUM * sizeof(struct gpu_job));
+    g->evq = dev_alloc(g->evq_cap * sizeof(struct gpu_evt));
+    g->res = dev_alloc(GPU_RES_MAX * sizeof(struct gpu_res));
+    g->res_head = dev_alloc(GPU_RES_HASH * sizeof(u32));
+    g->res_free = dev_alloc(GPU_RES_MAX * sizeof(u32));
+    g->lock = lkl_host_hlock_alloc();
+    gx.lock = lkl_host_hlock_alloc();
+    gx.e = dev_alloc(GPU_RES_MAX * sizeof(struct gpu_exp));
+    __atomic_store_n(&gx.up, 0, __ATOMIC_SEQ_CST);
+    for (i = 0; gx.e != NULL && i < GPU_RES_MAX; i++)
+        gx.e[i].fd = -1;
+    if (g->jobs == NULL || g->evq == NULL || g->res == NULL || g->res_head == NULL || g->res_free == NULL || g->lock == NULL || gx.lock == NULL || gx.e == NULL) {
+        err = LKL_ENOMEM;
+        goto fail_unregistered;
+    }
+    for (i = 0; i < GPU_RES_MAX; i++) {
+        g->res[i].fd = -1;
+        g->res_free[GPU_RES_MAX - 1u - i] = i;      /* index 0 is handed out first */
+    }
+    g->res_nfree = GPU_RES_MAX;
+    for (i = 0; i < GPU_QUEUE_NUM; i++) {
+        g->jobs[i].next = g->free_jobs;
+        g->free_jobs = &g->jobs[i];
+    }
+    {
+        lkl_u64 rights[4];
+
+        (void)ki->cap_rights_init_(0, rights, 0ull);
+        err = ki->fget(dev_curthread(), cfg->dirfd, rights, &g->dir_fp);
+        if (err != 0) {
+            g->dir_fp = NULL;
+            goto fail_unregistered;
+        }
+        if (cfg->wl_name[0] != '\0') {
+            if (ki->shm_create == NULL || ki->kern_ftruncate == NULL || ki->shm_map == NULL || ki->shm_unmap == NULL || ki->m_get2 == NULL) {
+                err = LKL_ENOSYS;
+                goto fail_unregistered;
+            }
+            err = ki->fget(dev_curthread(), cfg->wl_dirfd, rights, &g->wl_dir_fp);
+            if (err != 0) {
+                g->wl_dir_fp = NULL;
+                goto fail_unregistered;
+            }
+        }
+    }
+    sc_init(g);
+    g->config[8] = g->sc.cfg_w != 0 ? 1 : 0;        /* num_scanouts (plan 3.20: one, opt-in) */
+    g->config[12] = 1;                              /* num_capsets = 1 */
+    g->dev.device_id = DEV_VIRTIO_ID_GPU;
+    g->dev.device_features = (1ull << VGPU_F_VIRGL) | (1ull << VGPU_F_RESOURCE_BLOB) | (1ull << VGPU_F_CONTEXT_INIT);
+    if (gpu_edid_enable != 0 && g->sc.cfg_w != 0)
+        g->dev.device_features |= 1ull << VGPU_F_EDID;   /* the scanout's EDID (docs/PS5_GPU_EDID.md) */
+    g->dev.config_data = g->config;
+    g->dev.config_len = sizeof(g->config);
+    g->dev.ops = &gpu_vdev_ops;
+    g->dev.async = 1;
+    g->dev.bufs_lazy = 1;
+    g->dev.release = gpu_release;
+    err = dev_virtio_setup_pci(&g->dev, 2, GPU_QUEUE_NUM, "gpu");
+    if (err != 0)
+        goto fail_unregistered;
+    gpu_dev0 = g;
+    g->worker = dev_ops->thread_create(gpu_worker, g);
+    if (g->worker == 0) {
+        gpu_dev0 = NULL;
+        dev_virtio_cleanup(&g->dev);                /* frees g */
+        return LKL_ENOMEM;
+    }
+    g->worker_up = 1;
+    GST_ADD(g, nthreads, 1);
+    DEV_ATOMIC_ADD(&dev_stats.nworkers, 1);
+    lkl_host_hlock_lock(g->lock);
+    g->open_req = 1;
+    lkl_host_hlock_unlock(g->lock);
+    gpu_kick(g);
+    (void)gpu_wait_open(g);
+    err = g->open_err;
+    if (err != 0) {
+        gpu_dev0 = NULL;
+        dev_virtio_cleanup(&g->dev);                /* shutdown joins the worker, which closes what it opened; release frees g */
+        return err;
+    }
+    if (id_out != NULL)
+        *id_out = (int)g->dev.mmio_id;
+    __atomic_store_n(&gx.up, 1, __ATOMIC_SEQ_CST);
+    return 0;
+fail_unregistered:
+    gpu_release(&g->dev);
+    return err;
+}
+
+int
+lkl_dev_gpu_display(int connected, lkl_u32 w, lkl_u32 h)
+{
+    struct gpu_dev *g = gpu_dev0;
+
+    if (g == NULL)
+        return LKL_ENXIO;
+    if (g->sc.cfg_w == 0 || !g->sc.headless || (connected && (w != 0 || h != 0) && (w < 32 || h < 32 || (u64)w * h > GPU_SC_MAX_PIXELS)))
+        return LKL_EINVAL;
+    evq_push(g, GPU_CK_MAKE(GPU_CK_DISPLAY, 0, 0, 0), (lkl_s64)((u64)w | ((u64)h << 32)), connected ? 1u : 0u);
+    gpu_kick(g);
+    return 0;
+}
+
+void
+dev_gpu_fini(void)
+{
+    struct gpu_dev *g = gpu_dev0;
+
+    if (g == NULL)
+        return;
+    gpu_dev0 = NULL;
+    dev_virtio_cleanup(&g->dev);                    /* shutdown (the worker closes every descriptor), then release frees g */
+}
+
+void
+lkl_dev_gpu_stats(struct lkl_gpu_stats *out)
+{
+    const lkl_u64 *src = (const lkl_u64 *)&gpu_st;
+    lkl_u64 *dst = (lkl_u64 *)out;
+    u32 i, n = (u32)(sizeof(*out) / sizeof(lkl_u64));
+
+    if (out == NULL)
+        return;
+    /* every field is a naturally aligned 8-byte word or an aligned pair of 4-byte words updated with relaxed atomics: copy word by word */
+    for (i = 0; i < n; i++)
+        dst[i] = __atomic_load_n(&src[i], __ATOMIC_RELAXED);
+}
+
+lkl_u64
+lkl_dev_gpu_handshake_refused(void)
+{
+    return __atomic_load_n(&gpu_handshake_refused, __ATOMIC_RELAXED);
+}

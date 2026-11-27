@@ -1,0 +1,113 @@
+From: LKL FreeBSD PS5 launch
+Subject: [PATCH] lkl: publish writable external-user anonymous quartets
+
+A managed 16 KiB host block is natively DIRECT only when its four Linux
+PTEs share one read/write permission. COW rebuilds made only the faulting
+copy writable and exclusive reuse upgraded only one PTE, leaving private
+anonymous blocks permanently MIXED after fork. Install every exclusive
+rebuilt copy writable in writable VMAs, and on exclusive reuse upgrade the
+sibling PTEs that Linux would reuse: exclusive pages, or sole-reference
+folios that wp_can_reuse_anon_folio() proves reusable, subject to
+can_change_pte_writable().
+---
+diff --git a/mm/memory.c b/mm/memory.c
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -3373,8 +3373,9 @@
+ /*
+  * Rebuild a partially populated or COW-shared anonymous host block as four
+  * independent base-page folios backed by one physically contiguous order-2
+- * allocation. PTE permissions remain per-page: only the faulting COW page is
+- * made writable, while untouched sibling COW PTEs stay read-only.
++ * allocation. Every installed folio is a new exclusive copy that Linux's own
++ * write-fault handler would reuse without copying, so writable VMAs publish
++ * all four slots writable: read-only siblings would keep the block MIXED.
+  */
+ static vm_fault_t lkl_ext_user_rebuild_anon_group(struct vm_fault *vmf,
+ 						   bool cow,
+@@ -3503,8 +3504,9 @@
+ 			entry = pte_sw_mkyoung(entry);
+ 			inc_mm_counter(mm, MM_ANONPAGES);
+ 		}
+-		if (index == fault_index && (vmf->flags & FAULT_FLAG_WRITE) &&
+-		    !(vmf->flags & FAULT_FLAG_UNSHARE))
++		if (!(vmf->flags & FAULT_FLAG_UNSHARE) &&
++		    (!old_pages[index] ||
++		     !pte_needs_soft_dirty_wp(slot_vma, old_ptes[index])))
+ 			entry = maybe_mkwrite(pte_mkdirty(entry), slot_vma);
+ 		folio_add_new_anon_rmap(new_folios[index], slot_vma, page_addr,
+ 				       RMAP_EXCLUSIVE);
+@@ -3549,6 +3551,63 @@
+ 	}
+ 	return ret;
+ }
++
++static bool wp_can_reuse_anon_folio(struct folio *folio,
++				    struct vm_area_struct *vma);
++
++/*
++ * Reusing one anonymous page makes only that PTE writable. Upgrade the other
++ * slots of a managed host block that Linux's write-fault handler would
++ * likewise reuse without copying: exclusive pages, or sole-reference folios
++ * that wp_can_reuse_anon_folio() proves reusable (fork leaves a parent's
++ * pages non-exclusive after the child has dropped them), and only when
++ * can_change_pte_writable() permits it (no soft-dirty or uffd-wp tracking).
++ * The block then regains a single native permission. Contents and
++ * ownership do not change. The caller holds the PTE lock covering the
++ * whole aligned block.
++ */
++static void lkl_ext_user_reuse_anon_group(struct vm_fault *vmf)
++{
++	struct vm_area_struct *vma = vmf->vma;
++	unsigned long size = PAGE_SIZE << LKL_EXT_USER_ANON_ORDER;
++	unsigned long fault_addr = vmf->address & PAGE_MASK;
++	unsigned long addr = ALIGN_DOWN(fault_addr, size);
++	pte_t *first = vmf->pte - ((fault_addr - addr) >> PAGE_SHIFT);
++	unsigned int index;
++
++	if (!lkl_ext_user_anon_quartets(vma->vm_mm) ||
++	    !(vma->vm_flags & VM_WRITE) ||
++	    (vma->vm_flags & (VM_SHARED | VM_MAYSHARE)) ||
++	    vma->vm_start > addr || vma->vm_end - addr < size)
++		return;
++	for (index = 0; index < LKL_EXT_USER_ANON_PAGES; ++index) {
++		unsigned long page_addr = addr + index * PAGE_SIZE;
++		pte_t old = ptep_get(first + index);
++		struct folio *folio;
++		struct page *page;
++		pte_t entry;
++
++		if (page_addr == fault_addr || !pte_present(old) ||
++		    pte_write(old))
++			continue;
++		page = vm_normal_page(vma, page_addr, old);
++		if (!page)
++			continue;
++		folio = page_folio(page);
++		if (!folio_test_anon(folio))
++			continue;
++		if (!PageAnonExclusive(page)) {
++			if (!wp_can_reuse_anon_folio(folio, vma))
++				continue;
++			SetPageAnonExclusive(page);
++		}
++		if (!can_change_pte_writable(vma, page_addr, old))
++			continue;
++		entry = maybe_mkwrite(pte_mkdirty(pte_mkyoung(old)), vma);
++		set_pte_at(vma->vm_mm, page_addr, first + index, entry);
++		update_mmu_cache_range(vmf, vma, page_addr, first + index, 1);
++	}
++}
+ #endif
+ 
+ /*
+@@ -3976,6 +4035,9 @@
+ 			pte_unmap_unlock(vmf->pte, vmf->ptl);
+ 			return 0;
+ 		}
++#ifdef CONFIG_LKL_EXT_USER
++		lkl_ext_user_reuse_anon_group(vmf);
++#endif
+ 		wp_page_reuse(vmf, folio);
+ 		return 0;
+ 	}

@@ -1,0 +1,111 @@
+From: LeanBuild3
+Subject: [PATCH] lkl: opt-in lease-keyed kthread courtesy (Option A)
+
+Default-off lkl_courtesy_lease=1 replaces the existing 100..150us courtesy
+sleep with TASK_IDLE parking on a waitqueue. The next successful outermost
+lkl_cpu_get wakes all courtesy sleepers, after unlocking cpu.lock while
+still holding the lease. Recursive/failed gets never wake them. Per-task
+stack wait entries handle multiple simultaneous sleepers; normal waitqueue
+autoremove/finish_wait cover primary, spurious and timeout wakeups.
+
+Keep a 2ms safety hrtimer for the case that no outermost get arrives. This
+is a nominal deadline, NOT a hard latency bound: IRQ delivery and Linux
+scheduling still require the lease and a running holder's drain point.
+Wakeups cannot preempt a host task outside Linux scheduling. No allocation,
+new host operations, priority/affinity changes, busy waits or kernel prints.
+Default mode retains the existing timed courtesy and accounting phase 40.
+
+Hazard C (Linux scheduling): compile-only design, NOT an archive or console
+candidate. Wake takes place after dropping the host CPU-status mutex; the
+existing due check still requires a sleepable kthread context and a waiter.
+No registry/pool changes (D), no cross-process calls (B), no teardown (G).
+---
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -10,6 +10,19 @@
+ #include <asm/vdso.h>
+ #include <asm/syscalls.h>
+ #include <linux/cpu.h>
++#include <linux/delay.h>
++#include <linux/hrtimer.h>
++#include <linux/wait.h>
++
++/* Patch 0366: opt-in, lease-keyed kthread courtesy. */
++static bool lkl_courtesy_lease __read_mostly;
++static DECLARE_WAIT_QUEUE_HEAD(lkl_courtesy_wait);
++
++static int __init lkl_courtesy_lease_setup(char *str)
++{
++	return !kstrtobool(str, &lkl_courtesy_lease);
++}
++__setup("lkl_courtesy_lease=", lkl_courtesy_lease_setup);
+ 
+ /*
+  * This structure is used to get access to the "LKL CPU" that allows us to run
+@@ -1245,6 +1258,14 @@
+ 		cpu_acct.wait_tsc += lkl_cpu_acct_tsc() - wait_start;
+ 	}
+ 	__cpu_try_get_unlock(ret, 1);
++	/*
++	 * Linux wakeups may change CPU ownership via scheduling hooks.  Run
++	 * them only after dropping the host CPU-status mutex, with the newly
++	 * acquired outermost lease still held.  Recursive gets are not handoffs.
++	 */
++	if (ret > 0 && cpu.count == 1 && lkl_courtesy_lease &&
++	    waitqueue_active(&lkl_courtesy_wait))
++		wake_up_all(&lkl_courtesy_wait);
+ 
+ 	return ret;
+ }
+@@ -1767,6 +1788,27 @@
+ 		LKL_CPU_COURTESY_TSC;
+ }
+ 
++void lkl_cpu_kthread_courtesy_sleep(void)
++{
++	DEFINE_WAIT(wait);
++	ktime_t safety = ms_to_ktime(2);
++
++	if (!lkl_courtesy_lease) {
++		usleep_range(100, 150);
++		return;
++	}
++	/*
++	 * Each parked kthread owns a stack wait entry: a single task pointer
++	 * would lose earlier sleepers when several kthreads drain the runqueue.
++	 * Publish TASK_IDLE before schedule can release the lease.  The next
++	 * outermost get wakes all entries; autoremove keeps stale entries out
++	 * of later acquisitions, and finish_wait handles timeout/spurious wake.
++	 */
++	prepare_to_wait(&lkl_courtesy_wait, &wait, TASK_IDLE);
++	schedule_hrtimeout(&safety, HRTIMER_MODE_REL);
++	finish_wait(&lkl_courtesy_wait, &wait);
++}
++
+ void lkl_cpu_kthread_courtesy_done(u64 slept_tsc, unsigned int waiters)
+ {
+ 	lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_KTHREAD_COURTESY, slept_tsc, 0,
+diff --git a/arch/lkl/include/asm/cpu_acct.h b/arch/lkl/include/asm/cpu_acct.h
+--- a/arch/lkl/include/asm/cpu_acct.h
++++ b/arch/lkl/include/asm/cpu_acct.h
+@@ -635,6 +635,7 @@
+ 	_hr; })
+ bool lkl_cpu_try_get_nowait(void);
+ bool lkl_cpu_kthread_courtesy_due(void);
++void lkl_cpu_kthread_courtesy_sleep(void);
+ void lkl_cpu_kthread_courtesy_done(u64 slept_tsc, unsigned int waiters);
+ void lkl_cpu_spin_configure(unsigned int max_spinners, unsigned long long window_tsc);
+ /* Charge the lease owner's time slice since the last slice to @prev. */
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -7258,7 +7258,7 @@
+ 		/* Let blocked guest syscalls take the lease (patch 0322). */
+ 		u64 t0 = lkl_cpu_acct_tsc();
+ 
+-		usleep_range(100, 150);
++		lkl_cpu_kthread_courtesy_sleep();
+ 		lkl_cpu_kthread_courtesy_done(lkl_cpu_acct_tsc() - t0, 1);
+ 		return 1;
+ 	}

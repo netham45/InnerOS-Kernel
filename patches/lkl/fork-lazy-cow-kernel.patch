@@ -1,0 +1,48 @@
+diff --git a/mm/memory.c b/mm/memory.c
+index f232b711..46288f76 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -99,6 +99,21 @@
+ #define LKL_EXT_USER_ANON_ORDER 2
+ #define LKL_EXT_USER_ANON_PAGES (1U << LKL_EXT_USER_ANON_ORDER)
+ 
++/* Opt-in experiment: use Linux's ordinary fork COW rather than copying every
++ * writable private anonymous page into an aligned child quartet. The fork
++ * batch commits parent native write-protection before the child can run; a
++ * subsequent write faults through the normal external-user Linux COW path.
++ * Keep the established eager-copy behavior unless explicitly enabled.
++ */
++static bool lkl_ext_user_fork_lazy_cow __read_mostly;
++
++static int __init lkl_ext_user_fork_lazy_cow_setup(char *str)
++{
++	lkl_ext_user_fork_lazy_cow = str && str[0] == '1';
++	return 1;
++}
++__setup("lkl_fork_lazy_cow=", lkl_ext_user_fork_lazy_cow_setup);
++
+ static bool lkl_ext_user_anon_quartets(struct mm_struct *mm)
+ {
+ 	return lkl_ext_user_mm_managed(mm);
+@@ -1025,8 +1040,9 @@
+ 		goto copy_pte;
+ 
+ 	folio = page_folio(page);
+-	/* Native guest writes cannot take a Linux COW fault. Give the child a
+-	 * fresh, aligned quartet without changing the parent's PTE or frame.
++	/* The default gives the child a fresh, aligned quartet without
++	 * changing the parent's PTE or frame. Opt-in ordinary Linux COW
++	 * protects the parent and resolves the child's first native write.
+ 	 */
+ 	if (early_copy && folio_test_anon(folio)) {
+ 		err = copy_present_page(dst_vma, src_vma, dst_pte, src_pte,
+@@ -1135,7 +1151,8 @@
+ 	struct folio *prealloc = NULL;
+ 	struct folio *quartet[4] = {NULL};
+ 	unsigned long quartet_base = ULONG_MAX;
+-	bool early_copy = lkl_ext_user_mm_managed(src_mm) &&
++	bool early_copy = !READ_ONCE(lkl_ext_user_fork_lazy_cow) &&
++		lkl_ext_user_mm_managed(src_mm) &&
+ 		(src_vma->vm_flags & VM_WRITE) &&
+ 		is_cow_mapping(src_vma->vm_flags);
+ 	int nr;

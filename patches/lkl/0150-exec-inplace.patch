@@ -1,0 +1,199 @@
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index 62b01c5fe..5beef5eed 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -97,7 +97,7 @@ ifeq ($(CONFIG_LKL_EXT_USER),y)
+ LKL_ENTRY_POINTS += \
+ 	lkl_ext_user_syscall lkl_ext_user_resume lkl_ext_user_fault \
+ 	lkl_ext_user_set_xstate lkl_ext_user_get_xstate \
+-	lkl_ext_user_take_signal_events \
++	lkl_ext_user_take_signal_events lkl_ext_user_put_projection \
+ 	lkl_ext_user_register_projection_ops lkl_ext_user_attach_vmspace \
+ 	lkl_ext_user_attach_vmspace_unbound lkl_ext_user_flush_projection \
+ 	lkl_ext_user_reserve_translation \
+diff --git a/arch/lkl/include/asm/ext_user.h b/arch/lkl/include/asm/ext_user.h
+index 6fb7bf8e2..d7b4d9e68 100644
+--- a/arch/lkl/include/asm/ext_user.h
++++ b/arch/lkl/include/asm/ext_user.h
+@@ -8,6 +8,9 @@ struct lkl_external_task;
+ struct task_struct;
+ struct completion;
+ struct kernel_clone_args;
++struct linux_binprm;
++void lkl_ext_user_prepare_exec(struct linux_binprm *);
++int lkl_ext_user_put_projection(u64 id);
+ 
+ /*
+  * Native x86-64 user register image.  The first 21 u64 fields deliberately
+@@ -64,6 +67,8 @@ enum lkl_ext_user_action {
+ 
+ /* LKL_EXT_USER_EXIT lifecycle flags. */
+ #define LKL_EXT_USER_EXIT_CORE_DUMP	(1U << 0)
++/* Valid only for EXEC_IMAGE_READY; unchanged credentials and unshared old mm. */
++#define LKL_EXT_USER_EXEC_INPLACE		(1U << 0)
+ 
+ /*
+  * One pending lifecycle request.  take_lifecycle() transfers one retained
+diff --git a/arch/lkl/include/asm/processor.h b/arch/lkl/include/asm/processor.h
+index b267d45ef..2579e03c5 100644
+--- a/arch/lkl/include/asm/processor.h
++++ b/arch/lkl/include/asm/processor.h
+@@ -63,6 +63,7 @@ struct thread_struct {
+ 	bool ext_user_active;
+ 	bool lifecycle_pending;
+ 	bool lifecycle_taken;
++	bool ext_user_exec_inplace;
+ };
+ 
+ #define INIT_THREAD { }
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+index 048cf524b..2ef795f72 100644
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -10,6 +10,10 @@
+ #include <linux/signal.h>
+ #include <linux/slab.h>
+ #include <linux/string.h>
++#include <linux/xarray.h>
++#include <linux/binfmts.h>
++#include <linux/cred.h>
++#include <linux/security.h>
+ 
+ #include <asm/cpu.h>
+ #include <asm/ext_user.h>
+@@ -42,6 +46,64 @@ struct lkl_ext_user_notifier {
+ 
+ static atomic64_t lkl_ext_user_next_mm_id = ATOMIC64_INIT(0);
+ static const struct lkl_ext_user_projection_ops *lkl_ext_user_projection_ops;
++/* A native projection is an mm user until its mappings are proven gone. */
++static DEFINE_XARRAY(lkl_ext_user_projection_pins);
++
++int lkl_ext_user_put_projection(u64 id)
++{
++	struct mm_struct *mm;
++	int error = lkl_cpu_get();
++
++	if (error < 0)
++		return error;
++	mm = xa_erase(&lkl_ext_user_projection_pins, id);
++	if (mm) {
++		/* The caller has unmapped or killed every native projector. */
++		mm->context.ext_user->vmspace = NULL;
++		mm->context.ext_user->released = true;
++		mmput(mm);
++	}
++	lkl_cpu_put();
++	return 0;
++}
++
++void lkl_ext_user_prepare_exec(struct linux_binprm *bprm)
++{
++	const struct cred *old = current_cred(), *new = bprm->cred;
++	struct mm_struct *mm = current->mm;
++	u32 old_label, new_label;
++	bool same;
++
++	current->thread.ext_user_exec_inplace = false;
++	if (!lkl_ext_user_active() || !mm ||
++	    !lkl_ext_user_mm_managed(mm) || !new || bprm->secureexec ||
++	    atomic_read(&mm->mm_users) != 2 ||
++	    xa_load(&lkl_ext_user_projection_pins,
++		    mm->context.ext_user->id) != mm)
++		return;
++	security_cred_getsecid(old, &old_label);
++	security_cred_getsecid(new, &new_label);
++	same = uid_eq(old->uid, new->uid) && uid_eq(old->euid, new->euid) &&
++		uid_eq(old->suid, new->suid) && uid_eq(old->fsuid, new->fsuid) &&
++		gid_eq(old->gid, new->gid) && gid_eq(old->egid, new->egid) &&
++		gid_eq(old->sgid, new->sgid) && gid_eq(old->fsgid, new->fsgid) &&
++		cap_issubset(old->cap_inheritable, new->cap_inheritable) &&
++		cap_issubset(new->cap_inheritable, old->cap_inheritable) &&
++		cap_issubset(old->cap_permitted, new->cap_permitted) &&
++		cap_issubset(new->cap_permitted, old->cap_permitted) &&
++		cap_issubset(old->cap_effective, new->cap_effective) &&
++		cap_issubset(new->cap_effective, old->cap_effective) &&
++		cap_issubset(old->cap_bset, new->cap_bset) &&
++		cap_issubset(new->cap_bset, old->cap_bset) &&
++		cap_issubset(old->cap_ambient, new->cap_ambient) &&
++		cap_issubset(new->cap_ambient, old->cap_ambient) &&
++		old->user_ns == new->user_ns && old_label == new_label;
++#ifdef CONFIG_SECURITY
++	/* An LSM without distinct secids must not authorize an unknown transition. */
++	same = same && old->security == new->security;
++#endif
++	current->thread.ext_user_exec_inplace = same;
++}
+ static int lkl_ext_user_fail_mm(struct mm_struct *mm, int error);
+ 
+ static vm_fault_t lkl_ext_user_translation_fault(
+@@ -534,9 +596,18 @@ int lkl_ext_user_attach_vmspace(struct lkl_external_task *handle, void *opaque)
+ 			error = PTR_ERR(notifier);
+ 			goto out;
+ 		}
++		error = xa_insert(&lkl_ext_user_projection_pins, context->id,
++				  current->mm, GFP_KERNEL);
++		if (error) {
++			mmu_notifier_put(notifier);
++			goto out;
++		}
++		mmget(current->mm);
+ 		error = lkl_ext_user_projection_ops->attach(opaque, context->id,
+ 			task_tgid_vnr(task), task_pid_vnr(task));
+ 		if (error) {
++			xa_erase(&lkl_ext_user_projection_pins, context->id);
++			mmput(current->mm);
+ 			mmu_notifier_put(notifier);
+ 			goto out;
+ 		}
+diff --git a/arch/lkl/kernel/ext_user/process.c b/arch/lkl/kernel/ext_user/process.c
+index 1880d8b28..9e36d9fe1 100644
+--- a/arch/lkl/kernel/ext_user/process.c
++++ b/arch/lkl/kernel/ext_user/process.c
+@@ -102,6 +102,9 @@ void start_thread(struct pt_regs *regs, unsigned long entry,
+ 
+         memset(lifecycle, 0, sizeof(*lifecycle));
+         lifecycle->action = LKL_EXT_USER_EXEC_IMAGE_READY;
++        lifecycle->flags = current->thread.ext_user_exec_inplace ?
++                LKL_EXT_USER_EXEC_INPLACE : 0;
++        current->thread.ext_user_exec_inplace = false;
+         lifecycle->pid = task_tgid_vnr(current);
+         lifecycle->tid = task_pid_vnr(current);
+         regs_to_external(current, &lifecycle->regs);
+diff --git a/fs/exec.c b/fs/exec.c
+index 64039b0d2..fe8b227e8 100644
+--- a/fs/exec.c
++++ b/fs/exec.c
+@@ -72,6 +72,9 @@
+ #include <linux/uaccess.h>
+ #include <asm/mmu_context.h>
+ #include <asm/tlb.h>
++#ifdef CONFIG_LKL_EXT_USER
++#include <asm/ext_user.h>
++#endif
+ 
+ #include <trace/events/task.h>
+ #include "internal.h"
+@@ -1277,6 +1280,9 @@ int begin_new_exec(struct linux_binprm * bprm)
+ 	 * Release all of the old mmap stuff
+ 	 */
+ 	acct_arg_size(bprm, 0);
++#ifdef CONFIG_LKL_EXT_USER
++	lkl_ext_user_prepare_exec(bprm);
++#endif
+ 	retval = exec_mmap(bprm->mm);
+ 	if (retval)
+ 		goto out;
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index d016d0711..2997afa72 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -39,6 +39,9 @@ enum lkl_ext_user_action {
+ 
+ /* LKL_EXT_USER_EXIT lifecycle flags. */
+ #define LKL_EXT_USER_EXIT_CORE_DUMP (1U << 0)
++#define LKL_EXT_USER_EXEC_INPLACE (1U << 0)
++/* Called only after every native mapping of this mm is gone. */
++int lkl_ext_user_put_projection(uint64_t mm_id);
+ 
+ /*
+  * One-shot lifecycle payload.  child remains retained until the supervisor

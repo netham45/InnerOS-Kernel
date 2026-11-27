@@ -1,0 +1,148 @@
+diff --git a/tools/lkl/lib/posix-host.c b/tools/lkl/lib/posix-host.c
+--- a/tools/lkl/lib/posix-host.c
++++ b/tools/lkl/lib/posix-host.c
+@@ -13,9 +13,11 @@
+ #include <errno.h>
+ #include <string.h>
+ #include <time.h>
++#include <inttypes.h>
+ #include <stdint.h>
+ #include <sys/uio.h>
+ #include <sys/types.h>
++#include <sys/resource.h>
+ #include <sys/socket.h>
+ #include <sys/syscall.h>
+ #include <sys/mman.h>
+@@ -37,6 +39,55 @@
+  * we will? */
+ #define SHARE_SEM 0
+ #endif /* _POSIX_SEMAPHORES */
++struct lkl_switch_profile {
++	int enabled;
++	int reported;
++	uintptr_t entry;
++	uint64_t sem_up_calls;
++	uint64_t sem_down_calls;
++	uint64_t timer_waits;
++	uint64_t timer_callbacks;
++	struct rusage started;
++};
++
++static _Thread_local struct lkl_switch_profile switch_profile;
++
++static void switch_profile_start(uintptr_t entry)
++{
++	const char *enabled = getenv("LKL_SWITCH_PROFILE");
++
++	memset(&switch_profile, 0, sizeof(switch_profile));
++	switch_profile.enabled = enabled && strcmp(enabled, "1") == 0;
++	switch_profile.entry = entry;
++	if (switch_profile.enabled)
++		(void)getrusage(RUSAGE_THREAD, &switch_profile.started);
++}
++
++static void switch_profile_report(const char *kind)
++{
++	struct rusage finished;
++	uint64_t voluntary = 0, involuntary = 0;
++
++	if (!switch_profile.enabled || switch_profile.reported ||
++	    getrusage(RUSAGE_THREAD, &finished) != 0)
++		return;
++	switch_profile.reported = 1;
++	if (finished.ru_nvcsw >= switch_profile.started.ru_nvcsw)
++		voluntary = (uint64_t)(finished.ru_nvcsw -
++		    switch_profile.started.ru_nvcsw);
++	if (finished.ru_nivcsw >= switch_profile.started.ru_nivcsw)
++		involuntary = (uint64_t)(finished.ru_nivcsw -
++		    switch_profile.started.ru_nivcsw);
++	lkl_printf("{\"event\":\"lkl_host_thread_switch_profile\","
++	    "\"kind\":\"%s\",\"entry\":%" PRIuPTR ","
++	    "\"sem_up_calls\":%" PRIu64 ",\"sem_down_calls\":%" PRIu64 ","
++	    "\"timer_waits\":%" PRIu64 ",\"timer_callbacks\":%" PRIu64 ","
++	    "\"voluntary_switches\":%" PRIu64 ","
++	    "\"involuntary_switches\":%" PRIu64 "}\n",
++	    kind, switch_profile.entry, switch_profile.sem_up_calls,
++	    switch_profile.sem_down_calls, switch_profile.timer_waits,
++	    switch_profile.timer_callbacks, voluntary, involuntary);
++}
+ 
+ static void print(const char *str, int len)
+ {
+@@ -116,6 +167,8 @@ static void sem_free(struct lkl_sem *sem)
+ 
+ static void sem_up(struct lkl_sem *sem)
+ {
++	if (switch_profile.enabled)
++		switch_profile.sem_up_calls++;
+ #ifdef _POSIX_SEMAPHORES
+ 	WARN_UNLESS(sem_post(&sem->sem));
+ #else
+@@ -130,6 +183,8 @@ static void sem_up(struct lkl_sem *sem)
+ 
+ static void sem_down(struct lkl_sem *sem)
+ {
++	if (switch_profile.enabled)
++		switch_profile.sem_down_calls++;
+ #ifdef _POSIX_SEMAPHORES
+ 	int err;
+ 
+@@ -205,8 +260,10 @@ void *lkl_thread_wrapper(void *arg)
+ 	void *fn_arg = lt->arg;
+ 
+ 	free(lt);
++	switch_profile_start((uintptr_t)fn);
+ 
+ 	fn(fn_arg);
++	switch_profile_report("lkl");
+ 	return NULL;
+ }
+ 
+@@ -235,6 +292,7 @@ static void thread_detach(void)
+ 
+ static void thread_exit(void)
+ {
++	switch_profile_report("lkl");
+ 	pthread_exit(NULL);
+ }
+ 
+@@ -432,17 +490,23 @@ static void *freebsd_timer_thread(void *arg)
+ 	unsigned long generation;
+ 	int err;
+ 	int deferred_free;
++	switch_profile_start((uintptr_t)timer->fn);
+ 
+ 	WARN_PTHREAD(pthread_mutex_lock(&timer->lock));
+ 	for (;;) {
+-		while (!timer->stop && !timer->armed)
++		while (!timer->stop && !timer->armed) {
++			if (switch_profile.enabled)
++				switch_profile.timer_waits++;
+ 			WARN_PTHREAD(pthread_cond_wait(&timer->cond,
+ 						      &timer->lock));
++		}
+ 		if (timer->stop)
+ 			break;
+ 
+ 		deadline = timer->deadline;
+ 		generation = timer->generation;
++		if (switch_profile.enabled)
++			switch_profile.timer_waits++;
+ 		err = pthread_cond_timedwait(&timer->cond, &timer->lock,
+ 					     &deadline);
+ 		if (timer->stop)
+@@ -455,11 +519,14 @@ static void *freebsd_timer_thread(void *arg)
+ 		timer->callback_running = 1;
+ 		WARN_PTHREAD(pthread_mutex_unlock(&timer->lock));
+ 		timer->fn();
++		if (switch_profile.enabled)
++			switch_profile.timer_callbacks++;
+ 		WARN_PTHREAD(pthread_mutex_lock(&timer->lock));
+ 		timer->callback_running = 0;
+ 	}
+ 	deferred_free = timer->deferred_free;
+ 	WARN_PTHREAD(pthread_mutex_unlock(&timer->lock));
++	switch_profile_report("timer");
+ 
+ 	if (deferred_free)
+ 		freebsd_timer_destroy(timer);

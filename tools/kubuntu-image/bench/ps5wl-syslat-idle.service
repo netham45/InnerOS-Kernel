@@ -1,0 +1,14 @@
+[Unit]
+Description=PS5 guest idle syscall latency baseline
+After=multi-user.target
+Before=display-manager.service ps5wl-bench-load.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ps5wl-syslat idle
+StandardOutput=append:/var/log/ps5wl-bench.log
+StandardError=journal
+TimeoutStartSec=900s
+
+[Install]
+WantedBy=graphical.target

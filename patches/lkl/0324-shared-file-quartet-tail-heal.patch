@@ -1,0 +1,195 @@
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -130,6 +130,9 @@
+ 	struct work_struct release_work;
+ 	struct mm_struct *pinned_mm;
+ 	bool fork_child;
++	/* Shared-quartet PTE heal budget (see lkl_ext_user_heal_shared_ptes). */
++	unsigned long shared_heal_base;
++	unsigned int shared_heal_count;
+ 	/* Fork-diff measurement (off by default): the parent mm of a forked
+ 	 * child (grabbed, not mmget), when it forked, and its thread count. */
+ 	struct mm_struct *fork_parent;
+@@ -1172,9 +1175,19 @@
+  * may replace a shared owner's cache folios. Neither replacement may expose
+  * another VMA's old native ghost or a private COW page through the file.
+  */
++/* Why a quartet's Linux state did not match its page-cache run. */
++enum lkl_ext_user_cache_mismatch {
++	LKL_CACHE_MISMATCH_NONE,
++	LKL_CACHE_MISMATCH_NO_TABLE,	/* no page table, but a slot is mapped */
++	LKL_CACHE_MISMATCH_OTHER_VMA,	/* a slot belongs to another mapping */
++	LKL_CACHE_MISMATCH_NOT_PRESENT,	/* mapped slot has no PTE */
++	LKL_CACHE_MISMATCH_PFN,		/* PTE maps a different page */
++};
++
+ static bool lkl_ext_user_shared_cache_matches_pte(struct mm_struct *mm,
+ 	unsigned long base, struct page **pages, unsigned int mapped,
+-	struct address_space *mapping, pgoff_t first)
++	struct address_space *mapping, pgoff_t first, unsigned int *reason,
++	unsigned int *reason_slot)
+ {
+ 	pgd_t *pgd = pgd_offset(mm, base);
+ 	p4d_t *p4d;
+@@ -1185,20 +1198,24 @@
+ 	unsigned int i;
+ 	bool match = true;
+ 
++	*reason = LKL_CACHE_MISMATCH_NONE;
++	*reason_slot = 0;
++	/* No page table at all: nothing is mapped, which matches unless a slot
++	 * is expected to be. */
+ 	if (pgd_none(*pgd) || pgd_bad(*pgd))
+-		return false;
++		goto no_table;
+ 	p4d = p4d_offset(pgd, base);
+ 	if (p4d_none(*p4d) || p4d_bad(*p4d))
+-		return false;
++		goto no_table;
+ 	pud = pud_offset(p4d, base);
+ 	if (pud_none(*pud) || pud_bad(*pud))
+-		return false;
++		goto no_table;
+ 	pmd = pmd_offset(pud, base);
+ 	if (pmd_none(*pmd) || pmd_bad(*pmd))
+-		return false;
++		goto no_table;
+ 	pte = pte_offset_map_lock(mm, pmd, base, &ptl);
+ 	if (!pte)
+-		return false;
++		goto no_table;
+ 	for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; ++i) {
+ 		unsigned long address = base + i * PAGE_SIZE;
+ 		struct vm_area_struct *vma = vma_lookup(mm, address);
+@@ -1208,20 +1225,61 @@
+ 		    vma->vm_file->f_mapping != mapping ||
+ 		    linear_page_index(vma, address) != first + i)) {
+ 			match = false;
++			*reason = LKL_CACHE_MISMATCH_OTHER_VMA;
++			*reason_slot = i;
+ 			break;
+ 		}
+ 		if ((mapped & BIT(i)) && !pte_present(entry)) {
+ 			match = false;
++			*reason = LKL_CACHE_MISMATCH_NOT_PRESENT;
++			*reason_slot = i;
+ 			break;
+ 		}
+ 		if (pte_present(entry) &&
+ 		    pte_pfn(entry) != page_to_pfn(pages[i])) {
+ 			match = false;
++			*reason = LKL_CACHE_MISMATCH_PFN;
++			*reason_slot = i;
+ 			break;
+ 		}
+ 	}
+ 	pte_unmap_unlock(pte, ptl);
+ 	return match;
++no_table:
++	if (!mapped)
++		return true;
++	*reason = LKL_CACHE_MISMATCH_NO_TABLE;
++	return false;
++}
++
++/* A shared quartet whose PTEs disagree with the page-cache run (a replaced
++ * cache page, a PTE left from an earlier owner) is healed by zapping the
++ * quartet's PTEs in this mapping: the shared file pages live in the page
++ * cache, nothing is lost, and the retried fault re-resolves them. Returns
++ * false after the budget is spent so a persistent mismatch still fails. */
++static bool lkl_ext_user_heal_shared_ptes(struct mm_struct *mm,
++	unsigned long base, struct address_space *mapping)
++{
++	struct lkl_ext_mm *context = mm->context.ext_user;
++	unsigned int i;
++
++	if (context->shared_heal_base != base) {
++		context->shared_heal_base = base;
++		context->shared_heal_count = 0;
++	}
++	if (context->shared_heal_count >= 4)
++		return false;
++	context->shared_heal_count++;
++	for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; i++) {
++		unsigned long address = base + i * PAGE_SIZE;
++		struct vm_area_struct *vma = vma_lookup(mm, address);
++
++		if (!vma || !(vma->vm_flags & VM_SHARED) || !vma->vm_file ||
++		    vma->vm_file->f_mapping != mapping)
++			continue;
++		zap_page_range_single(vma, address, PAGE_SIZE, NULL);
++	}
++	return true;
+ }
+ 
+ /* Drop the cached run behind a shared-file quartet so the pin can recreate
+@@ -1320,6 +1378,7 @@
+ 	int error = -EINVAL;
+ 	bool realigned = false;
+ 	const char *branch = "invalid_shared_vma";
++	unsigned int why = LKL_CACHE_MISMATCH_NONE, why_slot = 0;
+ 
+ 	if (vma->vm_end <= base || vma->vm_start >=
+ 	    base + LKL_EXT_USER_LAYOUT_GRANULE ||
+@@ -1434,7 +1493,7 @@
+ 		}
+ 		branch = "shared_owner_mismatch";
+ 		if (!lkl_ext_user_shared_cache_matches_pte(mm, base, pages,
+-		    mapped, mapping, first)) {
++		    mapped, mapping, first, &why, &why_slot)) {
+ 			branch = block->shared_file ?
+ 				"shared_cache_pte_mismatch" :
+ 				"anonymous_cache_pte_mismatch";
+@@ -1469,7 +1528,7 @@
+ 		}
+ 		branch = "shared_owner_mismatch";
+ 		if (!lkl_ext_user_shared_cache_matches_pte(mm, base, pages,
+-		    mapped, mapping, first)) {
++		    mapped, mapping, first, &why, &why_slot)) {
+ 			branch = block->shared_file ?
+ 				"shared_cache_pte_mismatch" :
+ 				"anonymous_cache_pte_mismatch";
+@@ -1521,6 +1580,23 @@
+ 		lkl_ext_user_block_free(block);
+ unlock:
+ 	mutex_unlock(&context->blocks_mutex);
++	if (error == -EINVAL && why != LKL_CACHE_MISMATCH_NONE) {
++		/* Say exactly what disagreed (first reports only), and heal a
++		 * stale PTE/cache disagreement instead of killing the access. */
++		pr_warn_ratelimited("lkl_ext_user_quartet_mismatch address=%lx reason=%u slot=%u mapped=%#x\n",
++			base, why, why_slot, mapped);
++		if ((why == LKL_CACHE_MISMATCH_PFN ||
++		     why == LKL_CACHE_MISMATCH_NOT_PRESENT ||
++		     why == LKL_CACHE_MISMATCH_NO_TABLE) &&
++		    lkl_ext_user_heal_shared_ptes(mm, base, mapping)) {
++			for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; i++)
++				if (pages[i]) {
++					put_page(pages[i]);
++					pages[i] = NULL;
++				}
++			return -EAGAIN;
++		}
++	}
+ release:
+ 	if (error == -EINVAL)
+ 		lkl_ext_user_log_pin_failure(vma, base, branch, i, pages);
+--- a/mm/mmap.c
++++ b/mm/mmap.c
+@@ -350,6 +350,17 @@
+ 	if (lkl_ext_user_mm_managed(mm) && !file &&
+ 	    !(flags & (MAP_FIXED | MAP_HUGETLB)))
+ 		len = ALIGN(len, LKL_EXT_USER_LAYOUT_GRANULE);
++	/* A shared writable file mapping must own every 4 KiB slot of its last
++	 * native quartet: its block aliases one four-page page-cache run, and a
++	 * later mapping placed into the free tail (a small file mapping whose
++	 * offset colour matches) can never share that run (F191: mandb's db file
++	 * mapping 784000-7b9000 and a neighbour in 7b8000-7bc000 made every
++	 * write fault fail with shared_file_pin). Reserve the tail the way
++	 * anonymous mappings do; pages past EOF stay SIGBUS in Linux. */
++	if (lkl_ext_user_mm_managed(mm) && file &&
++	    !(flags & (MAP_FIXED | MAP_FIXED_NOREPLACE | MAP_HUGETLB)) &&
++	    (flags & MAP_TYPE) != MAP_PRIVATE && (prot & PROT_WRITE))
++		len = ALIGN(len, LKL_EXT_USER_LAYOUT_GRANULE);
+ #endif
+ 	if (!len)
+ 		return -ENOMEM;

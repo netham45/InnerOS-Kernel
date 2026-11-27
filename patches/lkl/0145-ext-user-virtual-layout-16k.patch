@@ -1,0 +1,253 @@
+diff --git a/arch/lkl/include/asm/ext_user_mm.h b/arch/lkl/include/asm/ext_user_mm.h
+index 5eaea3d11..9c12afad3 100644
+--- a/arch/lkl/include/asm/ext_user_mm.h
++++ b/arch/lkl/include/asm/ext_user_mm.h
+@@ -9,6 +9,13 @@ struct mm_struct;
+ struct task_struct;
+ struct vm_area_struct;
+ 
++/*
++ * Native projection storage is allocated in 16 KiB units while Linux keeps
++ * its 4 KiB page ABI.  Non-fixed virtual layout may use this granule, but
++ * fixed mappings must retain their page-granular ABI.
++ */
++#define LKL_EXT_USER_LAYOUT_GRANULE	(16UL * 1024)
++
+ #ifdef CONFIG_LKL_EXT_USER
+ int lkl_ext_user_mm_init(struct task_struct *task, struct mm_struct *mm);
+ void lkl_ext_user_mm_destroy(struct mm_struct *mm);
+diff --git a/fs/binfmt_elf.c b/fs/binfmt_elf.c
+index 06dc4a57b..549ba09c4 100644
+--- a/fs/binfmt_elf.c
++++ b/fs/binfmt_elf.c
+@@ -49,6 +49,10 @@
+ #include <linux/rseq.h>
+ #include <asm/param.h>
+ #include <asm/page.h>
++#ifdef CONFIG_LKL_EXT_USER
++#include <asm/ext_user_mm.h>
++#endif
++
+ 
+ #ifndef ELF_COMPAT
+ #define ELF_COMPAT 0
+@@ -490,8 +494,41 @@ static unsigned long maximum_alignment(struct elf_phdr *cmds, int nr)
+ 		}
+ 	}
+ 
+-	/* ensure we align to at least one page */
+-	return ELF_PAGEALIGN(alignment);
++	/* Ensure native-managed layouts align to one projection granule. */
++	alignment = ELF_PAGEALIGN(alignment);
++#ifdef CONFIG_LKL_EXT_USER
++	if (lkl_ext_user_mm_managed(current->mm))
++		alignment = max(alignment, LKL_EXT_USER_LAYOUT_GRANULE);
++#endif
++	return alignment;
++}
++
++static unsigned long elf_layout_align_brk(unsigned long value)
++{
++#ifdef CONFIG_LKL_EXT_USER
++	if (lkl_ext_user_mm_managed(current->mm))
++		return ALIGN(value, LKL_EXT_USER_LAYOUT_GRANULE);
++#endif
++	return ELF_PAGEALIGN(value);
++}
++
++static unsigned long elf_layout_brk_gap(void)
++{
++#ifdef CONFIG_LKL_EXT_USER
++	if (lkl_ext_user_mm_managed(current->mm))
++		return LKL_EXT_USER_LAYOUT_GRANULE;
++#endif
++	return PAGE_SIZE;
++}
++
++static unsigned long elf_layout_dyn_base(void)
++{
++#ifdef CONFIG_LKL_EXT_USER
++	if (lkl_ext_user_mm_managed(current->mm))
++		return ALIGN_DOWN(ELF_ET_DYN_BASE,
++				  LKL_EXT_USER_LAYOUT_GRANULE);
++#endif
++	return ELF_ET_DYN_BASE;
+ }
+ 
+ /**
+@@ -1116,7 +1153,7 @@ static int load_elf_binary(struct linux_binprm *bprm)
+ 			 */
+ 			if (interpreter) {
+ 				/* On ET_DYN with PT_INTERP, we do the ASLR. */
+-				load_bias = ELF_ET_DYN_BASE;
++				load_bias = elf_layout_dyn_base();
+ 				if (current->flags & PF_RANDOMIZE)
+ 					load_bias += arch_mmap_rnd();
+ 				/* Adjust alignment as requested. */
+@@ -1229,7 +1266,8 @@ static int load_elf_binary(struct linux_binprm *bprm)
+ 	start_data += load_bias;
+ 	end_data += load_bias;
+ 
+-	current->mm->start_brk = current->mm->brk = ELF_PAGEALIGN(elf_brk);
++	current->mm->start_brk = current->mm->brk =
++		elf_layout_align_brk(elf_brk);
+ 
+ 	if (interpreter) {
+ 		elf_entry = load_elf_interp(interp_elf_ex,
+@@ -1295,10 +1333,11 @@ static int load_elf_binary(struct linux_binprm *bprm)
+ 		 */
+ 		if (IS_ENABLED(CONFIG_ARCH_HAS_ELF_RANDOMIZE) &&
+ 		    elf_ex->e_type == ET_DYN && !interpreter) {
+-			mm->brk = mm->start_brk = ELF_ET_DYN_BASE;
++			mm->brk = mm->start_brk = elf_layout_dyn_base();
+ 		} else {
+ 			/* Otherwise leave a gap between .bss and brk. */
+-			mm->brk = mm->start_brk = mm->brk + PAGE_SIZE;
++			mm->brk = mm->start_brk =
++				mm->brk + elf_layout_brk_gap();
+ 		}
+ 
+ 		mm->brk = mm->start_brk = arch_randomize_brk(mm);
+diff --git a/mm/mmap.c b/mm/mmap.c
+index e337bebac..ccfa31a66 100644
+--- a/mm/mmap.c
++++ b/mm/mmap.c
+@@ -754,6 +754,22 @@ unsigned long vm_unmapped_area(struct vm_unmapped_area_info *info)
+  *
+  * This function "knows" that -ENOMEM has the bits set.
+  */
++#ifdef CONFIG_LKL_EXT_USER
++static void lkl_ext_user_unmapped_alignment(struct mm_struct *mm,
++					    struct file *file,
++					    unsigned long pgoff,
++					    unsigned long *mask,
++					    unsigned long *offset)
++{
++	if (!lkl_ext_user_mm_managed(mm))
++		return;
++
++	*mask = LKL_EXT_USER_LAYOUT_GRANULE - 1;
++	if (file)
++		*offset = (pgoff << PAGE_SHIFT) & *mask;
++}
++#endif
++
+ unsigned long
+ generic_get_unmapped_area(struct file *filp, unsigned long addr,
+ 			  unsigned long len, unsigned long pgoff,
+@@ -763,6 +779,11 @@ generic_get_unmapped_area(struct file *filp, unsigned long addr,
+ 	struct vm_area_struct *vma, *prev;
+ 	struct vm_unmapped_area_info info = {};
+ 	const unsigned long mmap_end = arch_get_mmap_end(addr, len, flags);
++#ifdef CONFIG_LKL_EXT_USER
++	lkl_ext_user_unmapped_alignment(mm, filp, pgoff,
++					&info.align_mask, &info.align_offset);
++#endif
++
+ 
+ 	if (len > mmap_end - mmap_min_addr)
+ 		return -ENOMEM;
+@@ -772,6 +793,10 @@ generic_get_unmapped_area(struct file *filp, unsigned long addr,
+ 
+ 	if (addr) {
+ 		addr = PAGE_ALIGN(addr);
++#ifdef CONFIG_LKL_EXT_USER
++		addr += (info.align_offset - addr) & info.align_mask;
++#endif
++
+ 		vma = find_vma_prev(mm, addr, &prev);
+ 		if (mmap_end - len >= addr && addr >= mmap_min_addr &&
+ 		    (!vma || addr + len <= vm_start_gap(vma)) &&
+@@ -810,6 +835,11 @@ generic_get_unmapped_area_topdown(struct file *filp, unsigned long addr,
+ 	struct mm_struct *mm = current->mm;
+ 	struct vm_unmapped_area_info info = {};
+ 	const unsigned long mmap_end = arch_get_mmap_end(addr, len, flags);
++#ifdef CONFIG_LKL_EXT_USER
++	lkl_ext_user_unmapped_alignment(mm, filp, pgoff,
++					&info.align_mask, &info.align_offset);
++#endif
++
+ 
+ 	/* requested length too big for entire address space */
+ 	if (len > mmap_end - mmap_min_addr)
+@@ -821,6 +851,9 @@ generic_get_unmapped_area_topdown(struct file *filp, unsigned long addr,
+ 	/* requesting a specific address */
+ 	if (addr) {
+ 		addr = PAGE_ALIGN(addr);
++#ifdef CONFIG_LKL_EXT_USER
++		addr += (info.align_offset - addr) & info.align_mask;
++#endif
+ 		vma = find_vma_prev(mm, addr, &prev);
+ 		if (mmap_end - len >= addr && addr >= mmap_min_addr &&
+ 				(!vma || addr + len <= vm_start_gap(vma)) &&
+diff --git a/mm/util.c b/mm/util.c
+index 4f1275023..55f90200c 100644
+--- a/mm/util.c
++++ b/mm/util.c
+@@ -23,6 +23,10 @@
+ #include <linux/processor.h>
+ #include <linux/sizes.h>
+ #include <linux/compat.h>
++#ifdef CONFIG_LKL_EXT_USER
++#include <asm/ext_user_mm.h>
++#endif
++
+ 
+ #include <linux/uaccess.h>
+ 
+@@ -350,17 +354,23 @@ EXPORT_SYMBOL(vma_set_file);
+ 
+ unsigned long randomize_stack_top(unsigned long stack_top)
+ {
++	unsigned long alignment = PAGE_SIZE;
+ 	unsigned long random_variable = 0;
+ 
++#ifdef CONFIG_LKL_EXT_USER
++	if (lkl_ext_user_mm_managed(current->mm))
++		alignment = LKL_EXT_USER_LAYOUT_GRANULE;
++#endif
+ 	if (current->flags & PF_RANDOMIZE) {
+ 		random_variable = get_random_long();
+ 		random_variable &= STACK_RND_MASK;
+ 		random_variable <<= PAGE_SHIFT;
++		random_variable &= ~(alignment - 1);
+ 	}
+ #ifdef CONFIG_STACK_GROWSUP
+-	return PAGE_ALIGN(stack_top) + random_variable;
++	return ALIGN(stack_top, alignment) + random_variable;
+ #else
+-	return PAGE_ALIGN(stack_top) - random_variable;
++	return ALIGN(stack_top, alignment) - random_variable;
+ #endif
+ }
+ 
+@@ -399,11 +409,25 @@ unsigned long randomize_page(unsigned long start, unsigned long range)
+ #ifdef CONFIG_ARCH_WANT_DEFAULT_TOPDOWN_MMAP_LAYOUT
+ unsigned long __weak arch_randomize_brk(struct mm_struct *mm)
+ {
+-	/* Is the current task 32bit ? */
+-	if (!IS_ENABLED(CONFIG_64BIT) || is_compat_task())
+-		return randomize_page(mm->brk, SZ_32M);
++	unsigned long randomized;
++	unsigned long range;
+ 
+-	return randomize_page(mm->brk, SZ_1G);
++	/* Is the current task 32bit ? */
++	range = (!IS_ENABLED(CONFIG_64BIT) || is_compat_task()) ?
++		SZ_32M : SZ_1G;
++	randomized = randomize_page(mm->brk, range);
++#ifdef CONFIG_LKL_EXT_USER
++	if (lkl_ext_user_mm_managed(mm)) {
++		unsigned long minimum;
++
++		minimum = ALIGN(mm->brk, LKL_EXT_USER_LAYOUT_GRANULE);
++		randomized = ALIGN_DOWN(randomized,
++					LKL_EXT_USER_LAYOUT_GRANULE);
++		if (randomized < minimum)
++			randomized = minimum;
++	}
++#endif
++	return randomized;
+ }
+ 
+ unsigned long arch_mmap_rnd(void)

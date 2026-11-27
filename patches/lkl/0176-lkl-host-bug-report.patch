@@ -1,0 +1,112 @@
+From: LKL FreeBSD PS5 launch
+Subject: [PATCH] lkl: send BUG locations and panics to the host print callback
+
+The generic BUG() logs its location at the default message level, so a
+guest that lowers the console log level (Ubuntu's kernel.printk = 4 4 1 7)
+hides where LKL panicked. BUG and panic reports are host diagnostics.
+
+Define an arch BUG() that keeps the generic kernel log record and panic
+and also writes the location, the BUG site and the current task straight
+to lkl_ops->print. A panic notifier does the same for every panic message.
+The guest-visible log records and console log level are unchanged.
+
+---
+diff --git a/arch/lkl/kernel/console.c b/arch/lkl/kernel/console.c
+index ffa069322..005aa74ce 100644
+--- a/arch/lkl/kernel/console.c
++++ b/arch/lkl/kernel/console.c
+@@ -1,6 +1,9 @@
+ #include <linux/init.h>
+ #include <linux/kernel.h>
+ #include <linux/console.h>
++#include <linux/notifier.h>
++#include <linux/panic_notifier.h>
++#include <linux/sched.h>
+ #include <asm/host_ops.h>
+ 
+ static void console_write(struct console *con, const char *str, unsigned len)
+@@ -39,3 +42,55 @@ static int __init lkl_console_init(void)
+ }
+ core_initcall(lkl_console_init);
+ 
++/*
++ * BUG and panic reports are host diagnostics. They go straight to the host
++ * print callback, independent of the guest's console log level; the kernel
++ * log records themselves are unchanged.
++ */
++static __printf(1, 2) void lkl_host_report(const char *fmt, ...)
++{
++	char buf[320];
++	va_list ap;
++	int len;
++
++	if (!lkl_ops->print)
++		return;
++	va_start(ap, fmt);
++	len = vscnprintf(buf, sizeof(buf), fmt, ap);
++	va_end(ap);
++	lkl_ops->print(buf, len);
++}
++
++void __noreturn lkl_arch_bug(const char *file, int line, const char *func)
++{
++	lkl_host_report("lkl: BUG: failure at %s:%d/%s()! site %pS task %d/%d %s\n",
++			file, line, func, __builtin_return_address(0),
++			task_tgid_nr(current), task_pid_nr(current),
++			current->comm);
++	printk("BUG: failure at %s:%d/%s()!\n", file, line, func);
++	panic("BUG!");
++}
++EXPORT_SYMBOL(lkl_arch_bug);
++
++static int lkl_panic_report(struct notifier_block *nb, unsigned long event,
++			    void *msg)
++{
++	lkl_host_report("lkl: Kernel panic: %s task %d/%d %s\n",
++			(const char *)msg, task_tgid_nr(current),
++			task_pid_nr(current), current->comm);
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block lkl_panic_report_nb = {
++	.notifier_call = lkl_panic_report,
++	.priority = INT_MAX,
++};
++
++static int __init lkl_panic_report_init(void)
++{
++	atomic_notifier_chain_register(&panic_notifier_list,
++				       &lkl_panic_report_nb);
++	return 0;
++}
++early_initcall(lkl_panic_report_init);
++
+diff --git a/arch/lkl/include/asm/bug.h b/arch/lkl/include/asm/bug.h
+new file mode 100644
+index 000000000..e83ef03cc
+--- /dev/null
++++ b/arch/lkl/include/asm/bug.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_LKL_BUG_H
++#define _ASM_LKL_BUG_H
++
++#include <linux/compiler.h>
++
++#ifdef CONFIG_BUG
++/*
++ * Same kernel log record and panic as the generic BUG(), plus a copy of the
++ * location sent straight to the host print callback: a BUG is host
++ * diagnostics and must not depend on the guest's console log level.
++ */
++void __noreturn lkl_arch_bug(const char *file, int line, const char *func);
++
++#define HAVE_ARCH_BUG
++#define BUG() do {						\
++	lkl_arch_bug(__FILE__, __LINE__, __func__);		\
++} while (0)
++#endif
++
++#include <asm-generic/bug.h>
++
++#endif

@@ -1,0 +1,36 @@
+From: LKL FreeBSD prototype
+Subject: [PATCH] lkl: duplicate the native MMU backing for trusted transports
+
+Expose an owned CLOEXEC native descriptor and physical heap capacity to the
+native transport. This is not a Linux filesystem FD or mapping authorization;
+callers require live canonical page leases before using backing offsets.
+
+diff --git a/tools/lkl/lib/posix-host.c b/tools/lkl/lib/posix-host.c
+--- a/tools/lkl/lib/posix-host.c
++++ b/tools/lkl/lib/posix-host.c
+@@ -754,6 +754,25 @@
+ 	shared_mem_size = size;
+ 	assert(ftruncate(shared_mem_fd, shared_mem_size) == 0);
+ }
++
++/* Native transport capability; never a guest or LKL filesystem descriptor. */
++int lkl_posix_shmem_dup(unsigned long *size)
++{
++	int fd;
++
++	if (!size) {
++		errno = EINVAL;
++		return -1;
++	}
++	if (shared_mem_fd < 0) {
++		errno = EBADF;
++		return -1;
++	}
++	fd = fcntl(shared_mem_fd, F_DUPFD_CLOEXEC, 5);
++	if (fd >= 0)
++		*size = shared_mem_size;
++	return fd;
++}
+ 
+ static void *lkl_shmem_mmap(void *addr, unsigned long pg_off,
+ 		unsigned long size, enum lkl_prot mem_prot_flags)

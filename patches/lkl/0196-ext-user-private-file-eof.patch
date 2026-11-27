@@ -1,0 +1,55 @@
+From: Guard-free private-file EOF population
+Subject: [PATCH] ext-user: commit only backed private file pages beyond ELF EOF
+
+Linux file mappings may span pages entirely beyond EOF. Such pages have
+no PTE and fault with SIGBUS; eagerly fault only the file-backed prefix
+when committing external-user mappings. This permits the dynamic loader
+to reserve an ELF image including BSS past EOF without inventing backing.
+
+---
+diff --git a/mm/mmap.c b/mm/mmap.c
+index eac33e7..0296a93 100644
+--- a/mm/mmap.c
++++ b/mm/mmap.c
+@@ -564,6 +564,7 @@ unsigned long do_mmap(struct file *file, unsigned long addr,
+ #ifdef CONFIG_LKL_EXT_USER
+ 	if (!IS_ERR_VALUE(addr) && lkl_ext_user_mm_managed(mm)) {
+ 		struct vm_area_struct *vma = find_vma(mm, addr);
++		unsigned long populated_end = addr + len;
+ 		unsigned long block;
+ 		int error;
+ 		long nr;
+@@ -571,10 +572,31 @@ unsigned long do_mmap(struct file *file, unsigned long addr,
+ 		if (!vma_is_accessible(vma) ||
+ 		    (vma->vm_flags & (VM_IO | VM_PFNMAP)))
+ 			return addr;
++		if (file && !(vma->vm_flags & VM_SHARED) &&
++		    S_ISREG(file_inode(file)->i_mode) &&
++		    !is_file_hugepages(file)) {
++			loff_t file_bytes = i_size_read(file_inode(file));
++			u64 file_pages = file_bytes > 0 ?
++				((u64)file_bytes + PAGE_SIZE - 1) >> PAGE_SHIFT : 0;
++			u64 resident_pages = pgoff < file_pages ?
++				file_pages - pgoff : 0;
++
++			/*
++			 * A private file mmap may extend beyond EOF. Those
++			 * pages have no file backing and would SIGBUS on a
++			 * Linux fault; do not eagerly fault them. In particular,
++			 * ld.so temporarily maps an entire ELF image before
++			 * replacing its segments, including a BSS page beyond
++			 * the file. A missing native page is guest-fatal if
++			 * actually accessed.
++			 */
++			if (resident_pages < len >> PAGE_SHIFT)
++				populated_end = addr + resident_pages * PAGE_SIZE;
++		}
+ 		for (block = ALIGN_DOWN(addr, LKL_EXT_USER_LAYOUT_GRANULE);
+-		     block < addr + len; block += LKL_EXT_USER_LAYOUT_GRANULE) {
++		     block < populated_end; block += LKL_EXT_USER_LAYOUT_GRANULE) {
+ 			unsigned long first = max(addr, block);
+-			unsigned long last = min(addr + len, block +
++			unsigned long last = min(populated_end, block +
+ 						 LKL_EXT_USER_LAYOUT_GRANULE);
+ 
+ 			error = lkl_ext_user_rehome_block(mm, block);

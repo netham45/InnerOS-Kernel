@@ -1,0 +1,8 @@
+libs-y += lib/liblkl
+
+# tools/build/Makefile.build does not support parallel builds when
+# objects are shared between build objects so use tests-common-in.o
+# as a tests build prerequisite which gets linked into each binary.
+tests-priv-y := tests/tests-common
+tests-y := tests/boot
+tests-y += tests/ext-user-entry

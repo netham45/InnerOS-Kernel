@@ -1,0 +1,357 @@
+diff --git a/arch/lkl/Kconfig b/arch/lkl/Kconfig
+--- a/arch/lkl/Kconfig
++++ b/arch/lkl/Kconfig
+@@ -6,6 +6,7 @@ config LKL
+ 	select GENERIC_HWEIGHT
+ 	select FLATMEM
+ 	select HAVE_PAGE_SIZE_4KB
++	select HAVE_ARCH_HUGE_VMALLOC if MMU
+ 	select ARCH_HAS_DEVMEM_IS_ALLOWED
+ 	select GENERIC_CLOCKEVENTS
+ 	select GENERIC_CPU_DEVICES
+diff --git a/arch/lkl/include/asm/uaccess.h b/arch/lkl/include/asm/uaccess.h
+index c1f27c996..75c1a66db 100644
+--- a/arch/lkl/include/asm/uaccess.h
++++ b/arch/lkl/include/asm/uaccess.h
+@@ -11,8 +11,8 @@
+ #include <asm/ext_user.h>
+ #include <asm/page.h>
+ 
+-/* x86-64's four-level user address-space ceiling, exclusive. */
+-#define LKL_EXT_USER_TASK_SIZE	((1UL << 47) - PAGE_SIZE)
++/* Exclusive external-user ceiling, shared with asm/processor.h TASK_SIZE. */
++#define LKL_EXT_USER_TASK_SIZE	0x000000f000000000UL
+ 
+ static __always_inline int
+ lkl_ext_user_access_ok(const void __user *ptr, unsigned long size)
+diff --git a/arch/lkl/include/asm/vmalloc.h b/arch/lkl/include/asm/vmalloc.h
+index 84d8091a7..9e4203ffe 100644
+--- a/arch/lkl/include/asm/vmalloc.h
++++ b/arch/lkl/include/asm/vmalloc.h
+@@ -2,4 +2,7 @@
+ #ifndef _ASM_LKL_VMALLOC_H
+ #define _ASM_LKL_VMALLOC_H
+ 
++unsigned long lkl_host_page_size(void);
++#define arch_vmalloc_guard_size() lkl_host_page_size()
++
+ #endif
+diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/host_ops.h
+index 22d5c7885..c663bd8c6 100644
+--- a/arch/lkl/include/uapi/asm/host_ops.h
++++ b/arch/lkl/include/uapi/asm/host_ops.h
+@@ -204,6 +204,9 @@ struct lkl_host_operations {
+ 
+ 	/* Optional host lock-order check before every LKL CPU acquisition. */
+ 	void (*cpu_acquire)(void);
++
++	/* Native VM granule used for hosted aliases; defaults to LKL PAGE_SIZE. */
++	unsigned long (*host_page_size)(void);
+ };
+ 
+ /**
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+index 4e6cccbfb..e1baf23cd 100644
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -19,7 +19,7 @@
+ #define LKL_EXT_USER_PFN_OUTSIDE_RAM	(-ERANGE)
+ #define LKL_EXT_USER_TRANSLATION_CLEARANCE	(3ULL << 29)
+ #define LKL_EXT_USER_TRANSLATION_ATTEMPTS	64U
+-#define LKL_EXT_USER_ADDRESS_MAX		((1ULL << 47) - 1)
++#define LKL_EXT_USER_ADDRESS_MAX		(0x000000f000000000ULL - 1)
+ 
+ struct lkl_ext_mm {
+ 	u64 id;
+diff --git a/arch/lkl/mm/mmu_mem.c b/arch/lkl/mm/mmu_mem.c
+--- a/arch/lkl/mm/mmu_mem.c
++++ b/arch/lkl/mm/mmu_mem.c
+@@ -4,6 +4,7 @@
+ #include <asm/ext_user.h>
+ #include <asm/host_ops.h>
+ #include <asm/page.h>
++#include <asm/vmalloc.h>
+ 
+ pgd_t swapper_pg_dir[PTRS_PER_PGD];
+ 
+@@ -35,40 +36,72 @@
+ 	if (pgd) {
+ #ifdef CONFIG_LKL_EXT_USER
+ 		/*
+-		 * Legacy LKL mms execute in the supervisor address space and
+-		 * inherit its hosted mappings. External-user mms are independent:
+-		 * inheriting a user PGD entry would share page-table pages without
+-		 * charging the new mm, then corrupt RSS and pgtables_bytes when the
+-		 * new mm unmaps and frees them.
++		 * External mms, including bootstrap mms on large-granule hosts,
++		 * own their user page tables. Preserve legacy supervisor aliases
++		 * only before external activation on PAGE_SIZE-granule hosts.
+ 		 */
+-		if (lkl_ext_user_active()) {
++		if (lkl_ext_user_active() || lkl_host_page_size() > PAGE_SIZE) {
+ 			memset(pgd, 0, USER_PTRS_PER_PGD * sizeof(*pgd));
+ 			memcpy(pgd + USER_PTRS_PER_PGD,
+ 			       swapper_pg_dir + USER_PTRS_PER_PGD,
+-			       (PTRS_PER_PGD - USER_PTRS_PER_PGD) *
+-			       sizeof(*pgd));
++			       (PTRS_PER_PGD - USER_PTRS_PER_PGD) * sizeof(*pgd));
+ 		} else
++			memcpy(pgd, swapper_pg_dir, sizeof(swapper_pg_dir));
++#else
++		memcpy(pgd, swapper_pg_dir, sizeof(swapper_pg_dir));
+ #endif
+-			memcpy(pgd, swapper_pg_dir, sizeof(swapper_pg_dir));
+ 	}
+ 
+ 	return pgd;
+ }
+ 
++unsigned long lkl_host_page_size(void)
++{
++	unsigned long size = PAGE_SIZE;
++
++	if (lkl_ops->host_page_size)
++		size = lkl_ops->host_page_size();
++	BUG_ON(size < PAGE_SIZE || !is_power_of_2(size) ||
++	       size % PAGE_SIZE != 0);
++	return size;
++}
++
+ void mmap_pages_for_ptes(unsigned long va, unsigned int nr, pte_t pte)
+ {
+-	// TODO: At the moment we mmap memory as RWX. However, we should mmap pages
+-	// with proper access flags (read-only, read-write, etc)
++	/* Hosted kernel aliases remain RWX; user projections never use this path. */
+ 	enum lkl_prot prot = LKL_PROT_READ | LKL_PROT_WRITE | LKL_PROT_EXEC;
+ 	unsigned long pa = pte.pte & PAGE_MASK;
+ 	unsigned long pg_off = pa - (ARCH_PFN_OFFSET << PAGE_SHIFT);
++	unsigned long size = PAGE_SIZE * nr;
++	unsigned long granule = lkl_host_page_size();
++	void *res;
+ 
+-	void *res = lkl_ops->shmem_mmap((void *)va, pg_off, PAGE_SIZE * nr, prot);
+-
++	/* Large-granule hosts already expose the physical-memory direct map. */
++	if (granule > PAGE_SIZE && va == pa)
++		return;
++	if (!IS_ALIGNED(va, granule) || !IS_ALIGNED(pg_off, granule) ||
++	    !IS_ALIGNED(size, granule)) {
++		pr_err("unaligned hosted alias va=%#lx pa=%#lx offset=%#lx size=%#lx granule=%#lx nr=%u\n",
++		       va, pa, pg_off, size, granule, nr);
++		dump_stack();
++		BUG();
++	}
++	res = lkl_ops->shmem_mmap((void *)va, pg_off, size, prot);
+ 	BUG_ON(res != (void *)va);
+ }
+ 
+ void munmap_page_for_pte(unsigned long addr, pte_t *xp)
+ {
+-	BUG_ON(lkl_ops->munmap((void *)addr, PAGE_SIZE) != 0);
++	unsigned long granule = lkl_host_page_size();
++	unsigned int slot = (addr & (granule - 1)) >> PAGE_SHIFT;
++	unsigned int count = granule >> PAGE_SHIFT;
++	pte_t *base = xp - slot;
++
++	if (granule > PAGE_SIZE && addr == (xp->pte & PAGE_MASK))
++		return;
++	/* Keep the alias until the final authoritative slot is removed. */
++	for (unsigned int i = 0; i < count; i++)
++		if (i != slot && pte_present(base[i]))
++			return;
++	BUG_ON(lkl_ops->munmap((void *)ALIGN_DOWN(addr, granule), granule) != 0);
+ }
+diff --git a/include/linux/vmalloc.h b/include/linux/vmalloc.h
+index ad2ce7a6a..905a6ef77 100644
+--- a/include/linux/vmalloc.h
++++ b/include/linux/vmalloc.h
+@@ -15,6 +15,9 @@
+ #include <asm/vmalloc.h>
+ 
+ struct vm_area_struct;		/* vma defining user mapping in mm_types.h */
++#ifndef arch_vmalloc_guard_size
++#define arch_vmalloc_guard_size() PAGE_SIZE
++#endif
+ struct notifier_block;		/* in notifier.h */
+ struct iov_iter;		/* in uio.h */
+ 
+@@ -232,7 +235,7 @@ static inline size_t get_vm_area_size(const struct vm_struct *area)
+ {
+ 	if (!(area->flags & VM_NO_GUARD))
+ 		/* return actual size without guard page */
+-		return area->size - PAGE_SIZE;
++		return area->size - arch_vmalloc_guard_size();
+ 	else
+ 		return area->size;
+ 
+diff --git a/mm/vmalloc.c b/mm/vmalloc.c
+--- a/mm/vmalloc.c
++++ b/mm/vmalloc.c
+@@ -99,6 +99,18 @@
+ 	u64 pfn;
+ 	struct page *page;
+ 	unsigned long size = PAGE_SIZE;
++	unsigned long host_size = arch_vmalloc_guard_size();
++
++	/*
++	 * A hosted alias cannot publish less than one native container.  The
++	 * caller supplies a contiguous physical range; reject incomplete groups
++	 * before allocating page tables or publishing any PTE.
++	 */
++	if (host_size > PAGE_SIZE &&
++	    (!IS_ALIGNED(addr, host_size) || !IS_ALIGNED(end, host_size) ||
++	     !IS_ALIGNED(phys_addr, host_size) ||
++	     max_page_shift < ilog2(host_size)))
++		return -EINVAL;
+ 
+ 	pfn = phys_addr >> PAGE_SHIFT;
+ 	pte = pte_alloc_kernel_track(pmd, addr, mask);
+@@ -124,8 +136,12 @@
+ 			continue;
+ 		}
+ #endif
+-		set_pte_at(&init_mm, addr, pte, pfn_pte(pfn, prot));
+-		pfn++;
++		size = host_size;
++		for (unsigned int slot = 1; slot < PFN_DOWN(size); slot++)
++			if (WARN_ON(!pte_none(ptep_get(pte + slot))))
++				return -EBUSY;
++		set_ptes(&init_mm, addr, pte, pfn_pte(pfn, prot), PFN_DOWN(size));
++		pfn += PFN_DOWN(size);
+ 	} while (pte += PFN_DOWN(size), addr += size, addr != end);
+ 	*mask |= PGTBL_PTE_MODIFIED;
+ 	return 0;
+@@ -608,6 +624,26 @@
+ 		pgprot_t prot, struct page **pages, unsigned int page_shift)
+ {
+ 	unsigned int i, nr = (end - addr) >> PAGE_SHIFT;
++	unsigned int host_shift = ilog2(arch_vmalloc_guard_size());
++
++	if (host_shift > PAGE_SHIFT) {
++		unsigned int group = 1U << (host_shift - PAGE_SHIFT);
++
++		if (!IS_ALIGNED(addr, 1UL << host_shift) ||
++		    !IS_ALIGNED(end, 1UL << host_shift) ||
++		    nr % group != 0)
++			return -EINVAL;
++		for (i = 0; i < nr; i += group) {
++			unsigned long first = page_to_pfn(pages[i]);
++
++			if (!IS_ALIGNED(first, group))
++				return -EINVAL;
++			for (unsigned int slot = 1; slot < group; ++slot)
++				if (page_to_pfn(pages[i + slot]) != first + slot)
++					return -EINVAL;
++		}
++		page_shift = max(page_shift, host_shift);
++	}
+ 
+ 	WARN_ON(page_shift < PAGE_SHIFT);
+ 
+@@ -3108,7 +3144,7 @@
+ 		return NULL;
+ 
+ 	if (!(flags & VM_NO_GUARD))
+-		size += PAGE_SIZE;
++		size += arch_vmalloc_guard_size();
+ 
+ 	area->flags = flags;
+ 	area->caller = caller;
+@@ -3783,6 +3819,10 @@
+ 		align = max(real_align, 1UL << shift);
+ 		size = ALIGN(real_size, 1UL << shift);
+ 	}
++	/* Native containers are a minimum, not an optional huge-page attempt. */
++	shift = max_t(unsigned int, shift, ilog2(arch_vmalloc_guard_size()));
++	align = max(real_align, 1UL << shift);
++	size = ALIGN(real_size, 1UL << shift);
+ 
+ again:
+ 	area = __get_vm_area_node(real_size, align, shift, VM_ALLOC |
+@@ -3858,10 +3898,10 @@
+ 	return area->addr;
+ 
+ fail:
+-	if (shift > PAGE_SHIFT) {
+-		shift = PAGE_SHIFT;
+-		align = real_align;
+-		size = real_size;
++	if (shift > ilog2(arch_vmalloc_guard_size())) {
++		shift = ilog2(arch_vmalloc_guard_size());
++		align = max(real_align, 1UL << shift);
++		size = ALIGN(real_size, 1UL << shift);
+ 		goto again;
+ 	}
+ 
+diff --git a/tools/lkl/lib/posix-host.c b/tools/lkl/lib/posix-host.c
+index c95b2377b..4608aeed7 100644
+--- a/tools/lkl/lib/posix-host.c
++++ b/tools/lkl/lib/posix-host.c
+@@ -807,6 +807,13 @@ static void *posix_memmove(void *dest, const void *src, unsigned long n)
+ 	return memmove(dest, src, (size_t)n);
+ }
+ 
++static unsigned long posix_host_page_size(void)
++{
++	long size = sysconf(_SC_PAGESIZE);
++
++	return size > 0 ? (unsigned long)size : 4096UL;
++}
++
+ struct lkl_host_operations lkl_host_ops = {
+ 	.panic = panic,
+ 	.thread_create = thread_create,
+@@ -847,6 +854,7 @@ struct lkl_host_operations lkl_host_ops = {
+ 	.memmove = posix_memmove,
+ 	.mmap = lkl_mmap,
+ 	.munmap = lkl_munmap,
++	.host_page_size = posix_host_page_size,
+ #ifdef LKL_HOST_CONFIG_MMU
+ 	.shmem_init = shmem_init,
+ 	.shmem_mmap = lkl_shmem_mmap,
+diff --git a/arch/lkl/include/asm/pgtable-mmu-3level.h b/arch/lkl/include/asm/pgtable-mmu-3level.h
+--- a/arch/lkl/include/asm/pgtable-mmu-3level.h
++++ b/arch/lkl/include/asm/pgtable-mmu-3level.h
+@@ -409,8 +409,7 @@
+ 		if (mapping_changed) {
+ 			for (i = 0; i < nr; i++) {
+ 				if (pte_present(ptep[i]))
+-					munmap_page_for_pte(addr + i * PAGE_SIZE,
+-							   &ptep[i]);
++					pte_clear(mm, addr + i * PAGE_SIZE, &ptep[i]);
+ 			}
+ 			if (pte_present(pte))
+ 				mmap_pages_for_ptes(addr, nr, pte);
+diff --git a/tools/lkl/tests/boot.c b/tools/lkl/tests/boot.c
+--- a/tools/lkl/tests/boot.c
++++ b/tools/lkl/tests/boot.c
+@@ -595,6 +595,14 @@
+ 
+ static int lkl_test_shared_mmap(void)
+ {
++	if (lkl_host_ops.host_page_size &&
++	    lkl_host_ops.host_page_size() > 4096) {
++		lkl_test_logf("flat supervisor mmap aliases are unavailable with a "
++			      "host granule larger than the guest page; test Linux "
++			      "mappings through external-user projection instead\n");
++		return TEST_SKIP;
++	}
++
+ 	int fd = lkl_sys_open("/tmp_file_", LKL_O_RDWR | LKL_O_CREAT, LKL_S_IRWXU);
+ 
+ 	if (fd < 0)
+@@ -639,6 +647,14 @@
+ 
+ static int lkl_test_private_mmap(void)
+ {
++	if (lkl_host_ops.host_page_size &&
++	    lkl_host_ops.host_page_size() > 4096) {
++		lkl_test_logf("flat supervisor mmap aliases are unavailable with a "
++			      "host granule larger than the guest page; test Linux "
++			      "mappings through external-user projection instead\n");
++		return TEST_SKIP;
++	}
++
+ 	unsigned long mem_size = 3 * 4096;
+ 	int mem_prot = LKL_PROT_WRITE | LKL_PROT_READ;
+ 	// Super important to use LKL_MAP_POPULATE to force populating pages in the

@@ -1,0 +1,2024 @@
+// SPDX-License-Identifier: GPL-2.0
+#include <linux/file.h>
+#include <asm/cpu_acct.h>
+#include <linux/init.h>
+#include <linux/interrupt.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/inetdevice.h>
+#include <linux/in.h>
+#include <linux/in6.h>
+#include <linux/net.h>
+#include <linux/poll.h>
+#include <linux/sched/signal.h>
+#include <linux/slab.h>
+#include <linux/capability.h>
+#include <linux/socket.h>
+#include <linux/tcp.h>
+#include <linux/udp.h>
+#include <linux/workqueue.h>
+#include <linux/sockios.h>
+#include <linux/uaccess.h>
+#include <linux/uio.h>
+#include <net/sock.h>
+#include <net/ip.h>
+#include <net/route.h>
+#include <net/ipv6.h>
+#include <net/addrconf.h>
+#include <net/ip6_route.h>
+#include <asm/host_ops.h>
+#include <asm/external_tasks.h>
+#include <asm/ioctls.h>
+#include <asm/irq.h>
+
+#include <asm/host_socket_diag.h>
+
+#include "host_socket.h"
+
+/*
+ * The TCP-state mirror re-derives itself at every observation (poll, TCP_INFO, snapshots: host_state_heal()).  That is a defence in depth; the actors' own folds (recv EOF, shutdown,
+ * accept, connect completion, SYN_SENT -> ESTABLISHED) are the mechanism and must hold without it: build with -DHOST_SOCKET_NO_SELFHEAL to prove it (loopsmp_stress at 0 bad states).
+ */
+#ifdef HOST_SOCKET_NO_SELFHEAL
+#define host_state_heal(socket) do { } while (0)
+#else
+#define host_state_heal(socket) host_state_update(socket)
+#endif
+
+#define HOST_IO_BYTES (64U * 1024U)
+#define HOST_OPTION_BYTES 256U
+
+static LIST_HEAD(host_sockets);
+static DEFINE_SPINLOCK(host_sockets_lock);
+static int host_socket_irq;
+
+static struct lkl_host_sock *host_sk(struct socket *sock)
+{
+	return lkl_host_from_sk(sock->sk);
+}
+
+#ifdef HOST_SOCKET_TRACE
+/* The event ring's host-call hook: arg = what identifies the call (length / how / events / level<<16|option / ioctl command / new handle), port+addr when the request carries a v4 address. */
+static void host_trace_call(int operation, struct lkl_host_socket_request *request, int rc)
+{
+	unsigned int arg = 0, port = 0, addr = 0;
+	const struct sockaddr_in *name = request->address;
+
+	switch (operation) {
+	case LKL_HOST_SOCKET_SENDMSG:
+	case LKL_HOST_SOCKET_RECVMSG:
+		arg = request->length;
+		break;
+	case LKL_HOST_SOCKET_SHUTDOWN:
+		arg = request->how;
+		break;
+	case LKL_HOST_SOCKET_SETSOCKOPT:
+	case LKL_HOST_SOCKET_GETSOCKOPT:
+		arg = (unsigned int)request->level << 16 | (request->option_name & 0xffff);
+		break;
+	case LKL_HOST_SOCKET_IOCTL:
+		arg = request->command;
+		break;
+	case LKL_HOST_SOCKET_ACCEPT:
+	case LKL_HOST_SOCKET_CREATE:
+		arg = request->result_handle;
+		break;
+	case LKL_HOST_SOCKET_POLL:		/* the guest-level poll event carries the result and only logs a change */
+	case LKL_HOST_SOCKET_TRACE_COPY:
+		return;
+	default:
+		break;
+	}
+	if (name && request->address_length >= sizeof(*name) && name->sin_family == AF_INET && (rc >= 0 || operation == LKL_HOST_SOCKET_CONNECT || operation == LKL_HOST_SOCKET_BIND)) {
+		port = ntohs(name->sin_port);
+		addr = name->sin_addr.s_addr;
+	}
+	HT(operation, 0, 0, request->handle, 0, rc, arg, port, addr);
+}
+#endif
+
+static int host_call(int operation, struct lkl_host_socket_request *request)
+{
+	int result;
+
+	if (!lkl_ops->host_socket)
+		return -EAFNOSUPPORT;
+	result = LKL_CPU_HOSTOP(100, lkl_ops->host_socket(lkl_ops->host_socket_opaque, operation, request));	/* ph 100: the socket bridge (the slow-slice host op) */
+#ifdef HOST_SOCKET_TRACE
+	host_trace_call(operation, request, result);
+#endif
+	return result;
+}
+
+#ifdef HOST_SOCKET_TRACE
+static inline unsigned long host_trace_ino(const struct sock *sk)
+{
+	return sk->sk_socket ? SOCK_INODE(sk->sk_socket)->i_ino : 0;
+}
+#endif
+
+/* ---- the /proc/net + sock_diag mirror (see host_socket.h) ------------------------------------------------------------------------------------------------------- */
+
+static void host_names_stale(struct lkl_host_sock *socket)
+{
+	set_bit(LKL_HS_NAMES_STALE, &socket->flags);
+}
+
+static void host_name_store(struct sock *sk, const struct sockaddr_storage *name, bool peer)
+{
+	struct inet_sock *inet = inet_sk(sk);
+
+	if (name->ss_family == AF_INET) {
+		const struct sockaddr_in *address = (const void *)name;
+
+		if (peer) {
+			sk->sk_daddr = address->sin_addr.s_addr;
+			sk->sk_dport = address->sin_port;
+		} else {
+			sk->sk_rcv_saddr = address->sin_addr.s_addr;
+			inet->inet_saddr = address->sin_addr.s_addr;
+			inet->inet_sport = address->sin_port;
+			sk->sk_num = ntohs(address->sin_port);
+		}
+		return;
+	}
+#if IS_ENABLED(CONFIG_IPV6)
+	if (name->ss_family == AF_INET6) {
+		const struct sockaddr_in6 *address = (const void *)name;
+
+		if (peer) {
+			sk->sk_v6_daddr = address->sin6_addr;
+			sk->sk_dport = address->sin6_port;
+		} else {
+			sk->sk_v6_rcv_saddr = address->sin6_addr;
+			inet->inet_sport = address->sin6_port;
+			sk->sk_num = ntohs(address->sin6_port);
+		}
+		return;
+	}
+#endif
+	/* The host knows no such name (unbound, not connected): the empty address. */
+	if (peer) {
+		sk->sk_daddr = 0;
+		sk->sk_dport = 0;
+#if IS_ENABLED(CONFIG_IPV6)
+		memset(&sk->sk_v6_daddr, 0, sizeof(sk->sk_v6_daddr));
+#endif
+	} else {
+		sk->sk_rcv_saddr = 0;
+		inet->inet_saddr = 0;
+		inet->inet_sport = 0;
+		sk->sk_num = 0;
+#if IS_ENABLED(CONFIG_IPV6)
+		memset(&sk->sk_v6_rcv_saddr, 0, sizeof(sk->sk_v6_rcv_saddr));
+#endif
+	}
+}
+
+/* Ask the host for the socket's names once after anything that can change them (bind, connect, accept).  Sleepable; concurrent refreshes are idempotent. */
+static void host_names_refresh(struct lkl_host_sock *socket)
+{
+	struct sockaddr_storage local, peer;
+	struct lkl_host_socket_request request;
+
+	if (!test_and_clear_bit(LKL_HS_NAMES_STALE, &socket->flags))
+		return;
+	memset(&local, 0, sizeof(local));
+	memset(&peer, 0, sizeof(peer));
+	memset(&request, 0, sizeof(request));
+	request.handle = socket->handle;
+	request.address = (struct sockaddr *)&local;
+	request.address_length = sizeof(local);
+	if (host_call(LKL_HOST_SOCKET_GETSOCKNAME, &request))
+		memset(&local, 0, sizeof(local));
+	host_name_store(&socket->inet.sk, &local, false);
+	memset(&request, 0, sizeof(request));
+	request.handle = socket->handle;
+	request.address = (struct sockaddr *)&peer;
+	request.address_length = sizeof(peer);
+	if (host_call(LKL_HOST_SOCKET_GETPEERNAME, &request))
+		memset(&peer, 0, sizeof(peer));
+	host_name_store(&socket->inet.sk, &peer, true);
+}
+
+/*
+ * The TCP state of an established stream socket from what this side has seen: our shutdown(SHUT_WR/RDWR) and the peer's FIN.  An approximation of FreeBSD's state machine (no
+ * FIN_WAIT1 vs FIN_WAIT2 timing, no TIME_WAIT: a closed socket leaves the table at once).
+ *
+ * The state is a pure function of the two facts (sk_shutdown & SEND_SHUTDOWN, LKL_HS_PEER_EOF), and every actor sets its fact FIRST and then calls this: the loop converges on
+ * f(final facts) whatever the interleaving (the old read-modify-write let a stale thread overwrite CLOSE_WAIT with ESTABLISHED forever, and an EOF learned while the connect
+ * was still being finished - state not yet ESTABLISHED - was never folded in: a 2-vCPU loopback stress saw 1-3 % of rounds with TCP_INFO state 1 after recv() == 0).
+ */
+static void host_state_update(struct lkl_host_sock *socket)
+{
+	struct sock *sk = &socket->inet.sk;
+
+	if (sk->sk_type != SOCK_STREAM)
+		return;
+	for (;;) {
+		unsigned char old = READ_ONCE(sk->sk_state), state;
+		bool sent, eof;
+
+		if (old != TCP_ESTABLISHED && old != TCP_FIN_WAIT2 && old != TCP_CLOSE_WAIT && old != TCP_LAST_ACK)
+			return;
+		smp_mb();				/* order our caller's fact (set_bit / sk_shutdown) before the reads below */
+		sent = READ_ONCE(sk->sk_shutdown) & SEND_SHUTDOWN;
+		eof = test_bit(LKL_HS_PEER_EOF, &socket->flags);
+		if (sent && eof)
+			state = TCP_LAST_ACK;
+		else if (sent)
+			state = TCP_FIN_WAIT2;
+		else if (eof)
+			state = TCP_CLOSE_WAIT;
+		else
+			state = TCP_ESTABLISHED;
+		if (state == old)
+			return;
+		if (cmpxchg(&sk->sk_state, old, state) == old) {
+			HT(LKL_HT_STATE, old, state, socket->handle, host_trace_ino(sk), 0, sent << 1 | eof, 0, 0);
+			return;
+		}
+	}
+}
+
+/*
+ * tcp_reset() -> tcp_done(): a reset connection is TCP_CLOSE with both directions shut, whichever half-closed state it was in.  The host reports it as a pending socket error
+ * (POLL ERROR, or recv -ECONNRESET/-EPIPE/-ECONNABORTED/-ETIMEDOUT); the mirror follows, so TCP_INFO / ss agree with the error the guest just read.
+ */
+static void host_note_reset(struct lkl_host_sock *socket)
+{
+	struct sock *sk = &socket->inet.sk;
+
+	if (sk->sk_type != SOCK_STREAM)
+		return;
+	for (;;) {
+		unsigned char old = READ_ONCE(sk->sk_state);
+
+		if (old != TCP_ESTABLISHED && old != TCP_FIN_WAIT2 && old != TCP_CLOSE_WAIT && old != TCP_LAST_ACK)
+			return;
+		if (cmpxchg(&sk->sk_state, old, TCP_CLOSE) == old) {
+			HT(LKL_HT_RESET, old, TCP_CLOSE, socket->handle, host_trace_ino(sk), 0, 0, 0, 0);
+			WRITE_ONCE(sk->sk_shutdown, SHUTDOWN_MASK);
+			return;
+		}
+	}
+}
+
+/*
+ * A non-blocking connect() leaves the mirror in SYN_SENT until something polls (host_poll moves it).  A recv()/send() that moved data - or recv() == 0, the peer's FIN - proves the
+ * connection completed: without this a program that never polls its connecting socket (it just calls recv) kept TCP_INFO / ss at SYN_SENT forever, even after the FIN.
+ */
+static void host_connect_done(struct socket *sock)
+{
+	struct sock *sk = sock->sk;
+
+	if (sk->sk_type != SOCK_STREAM || READ_ONCE(sk->sk_state) != TCP_SYN_SENT)
+		return;
+	if (cmpxchg(&sk->sk_state, TCP_SYN_SENT, TCP_ESTABLISHED) != TCP_SYN_SENT)
+		return;
+	if (sock->state == SS_CONNECTING)
+		sock->state = SS_CONNECTED;
+	host_names_stale(host_sk(sock));
+	host_state_update(host_sk(sock));
+}
+
+/*
+ * The peer's FIN is visible to the host the moment it arrives, not when the guest next reads: poll/ss/TCP_INFO see CLOSE_WAIT as Linux's state machine has it.  `events` is a POLL
+ * result of the host (EPOLLRDHUP = the core's "peer FIN seen").
+ */
+static void host_learn_fin(struct lkl_host_sock *socket, int events)
+{
+	struct sock *sk = &socket->inet.sk;
+
+	/* our own shutdown(SHUT_RD) also reads as EOF at the host, and does not move Linux's state */
+	if (events > 0 && (events & EPOLLRDHUP) && sk->sk_type == SOCK_STREAM && !(READ_ONCE(sk->sk_shutdown) & RCV_SHUTDOWN)) {
+#ifdef HOST_SOCKET_NO_SELFHEAL
+		if (!test_and_set_bit(LKL_HS_PEER_EOF, &socket->flags))
+			host_state_update(socket);
+#else
+		set_bit(LKL_HS_PEER_EOF, &socket->flags);
+		host_state_update(socket);		/* idempotent: also when another actor set the bit first (an earlier fold may have raced a state write) */
+#endif
+	}
+}
+
+/* ss / /proc/net/tcp must show the peer's FIN even when nobody reads or polls the socket: ask the host once per snapshot for an ESTABLISHED stream socket. */
+static void host_probe_fin(struct lkl_host_sock *socket)
+{
+	struct lkl_host_socket_request poll = { .handle = socket->handle, .events = LKL_HOST_SOCKET_READABLE };
+
+	if (socket->inet.sk.sk_type == SOCK_STREAM && READ_ONCE(socket->inet.sk.sk_state) == TCP_ESTABLISHED)
+		host_learn_fin(socket, host_call(LKL_HOST_SOCKET_POLL, &poll));
+	host_state_heal(socket);
+}
+
+/* Serializes the refreshes of one snapshot against another: a second reader must not see a name that the first one is still writing. */
+static DEFINE_MUTEX(host_names_mutex);
+
+void lkl_host_snapshot_take(struct net *net, int type, struct lkl_host_snapshot *snapshot)
+{
+	struct lkl_host_sock *socket, **array = NULL;
+	unsigned int count = 0, capacity = 0, i;
+
+	snapshot->sock = NULL;
+	snapshot->count = 0;
+	rcu_read_lock();
+	list_for_each_entry_rcu(socket, &host_sockets, link)
+		count++;
+	rcu_read_unlock();
+	capacity = count + 16;
+	array = kvcalloc(capacity, sizeof(*array), GFP_KERNEL);
+	if (!array)
+		return;
+	count = 0;
+	rcu_read_lock();
+	list_for_each_entry_rcu(socket, &host_sockets, link) {
+		struct sock *sk = &socket->inet.sk;
+
+		if (count == capacity || sk->sk_type != type || !net_eq(sock_net(sk), net))
+			continue;
+		if (!refcount_inc_not_zero(&sk->sk_refcnt))
+			continue;
+		array[count++] = socket;
+	}
+	rcu_read_unlock();
+	mutex_lock(&host_names_mutex);
+	for (i = 0; i < count; i++) {
+		host_names_refresh(array[i]);
+		host_probe_fin(array[i]);
+	}
+	mutex_unlock(&host_names_mutex);
+	snapshot->sock = array;
+	snapshot->count = count;
+}
+
+void lkl_host_snapshot_put(struct lkl_host_snapshot *snapshot)
+{
+	unsigned int i;
+
+	for (i = 0; i < snapshot->count; i++)
+		sock_put(&snapshot->sock[i]->inet.sk);
+	kvfree(snapshot->sock);
+	snapshot->sock = NULL;
+	snapshot->count = 0;
+}
+
+static void host_sync_reuse(struct socket *sock);
+
+static int host_ready(struct socket *sock, int events)
+{
+	struct lkl_host_socket_request request = {
+		.handle = host_sk(sock)->handle,
+		.events = events,
+	};
+	int result;
+
+	host_sync_reuse(sock);
+	result = host_call(LKL_HOST_SOCKET_POLL, &request);
+	host_learn_fin(host_sk(sock), result);
+	host_state_heal(host_sk(sock));		/* self-healing: every observation re-derives the mirror from the two facts */
+	return result;
+}
+
+/*
+ * Wait until the host reports `events` (or an error / hangup).  *timeo is the remaining sock_rcvtimeo()/sock_sndtimeo() budget in jiffies, updated as it runs
+ * down (MAX_SCHEDULE_TIMEOUT = wait forever, the SO_RCVTIMEO/SO_SNDTIMEO default); it is spent across the callers' retry rounds like Linux's sk_wait_data().
+ * An expired budget is -EAGAIN (connect maps it to -EINPROGRESS), a signal -ERESTARTSYS with no timeout and -EINTR with one (sock_intr_errno()).
+ */
+static int host_wait(struct socket *sock, int events, long *timeo)
+{
+	DEFINE_WAIT(wait);
+	int result;
+
+	for (;;) {
+		prepare_to_wait(sk_sleep(sock->sk), &wait, TASK_INTERRUPTIBLE);
+		result = host_ready(sock, events);
+		if (result < 0 || (result & (events |
+		    LKL_HOST_SOCKET_ERROR | LKL_HOST_SOCKET_HANGUP)))
+			break;
+		if (signal_pending(current)) {
+			result = *timeo == MAX_SCHEDULE_TIMEOUT ? -ERESTARTSYS : -EINTR;
+			break;
+		}
+		if (!*timeo) {
+			result = -EAGAIN;
+			break;
+		}
+		*timeo = schedule_timeout(*timeo);
+	}
+	finish_wait(sk_sleep(sock->sk), &wait);
+	return result;
+}
+
+/*
+ * A host_wait that reports ready while the retried call still answers -EAGAIN makes no progress (MSG_ERRQUEUE was one such case).  The retry
+ * loops below must never monopolise the lease: after a few ready-but-EAGAIN rounds sleep a tick between rounds, interruptibly, so signals
+ * still end the syscall and every other guest thread runs.
+ */
+static int host_retry_pause(unsigned int *rounds)
+{
+	if (++*rounds <= 8)
+		return 0;
+	if (signal_pending(current))
+		return -ERESTARTSYS;
+	schedule_timeout_interruptible(1);
+	return 0;
+}
+
+
+/* The blocking / non-blocking host send loop shared by host_sendmsg and the cork flush. */
+static int host_send_loop(struct socket *sock, struct lkl_host_socket_request *request, long timeo)
+{
+	int result;
+
+	for (unsigned int rounds = 0;;) {
+		result = host_call(LKL_HOST_SOCKET_SENDMSG, request);
+		if (result != -EAGAIN || !timeo)
+			break;
+		result = host_wait(sock, LKL_HOST_SOCKET_WRITABLE, &timeo);
+		if (result < 0)
+			break;
+		if (result & (LKL_HOST_SOCKET_HANGUP | LKL_HOST_SOCKET_ERROR)) {
+			result = result & LKL_HOST_SOCKET_HANGUP ?
+				-EPIPE : -ECONNRESET;
+			break;
+		}
+		result = host_retry_pause(&rounds);
+		if (result)
+			break;
+	}
+	return result;
+}
+
+/*
+ * MSG_MORE / TCP_CORK / UDP_CORK: the data is held here (struct lkl_host_sock) and goes out with the next send without MSG_MORE (one segment / one datagram, as Linux's
+ * write queue would build it), when the socket is uncorked, on shutdown/close, or - streams - after Linux's 200 ms.  A full buffer (HOST_IO_BYTES: a datagram's maximum,
+ * what Linux's MSS-sized segments would already have gone out as) is sent at once.  All of it is guest-side: the host socket never sees a cork (the core keeps TCP_NODELAY on).
+ */
+#define HOST_CORK_DELAY msecs_to_jiffies(200)
+
+/* cork_lock held.  Stream: the unsent tail stays held; datagram: sent whole or dropped. */
+static int host_cork_flush(struct socket *sock, bool dontwait)
+{
+	struct lkl_host_sock *socket = host_sk(sock);
+	struct lkl_host_socket_request request = {
+		.handle = socket->handle,
+		.address = socket->cork_alen ? (struct sockaddr *)&socket->cork_addr : NULL,
+		.address_length = socket->cork_alen,
+		.buffer = socket->cork_buf,
+		.length = socket->cork_len,
+	};
+	int result;
+
+	if (!socket->cork_len)
+		return 0;
+	result = host_send_loop(sock, &request, dontwait ? 0 : MAX_SCHEDULE_TIMEOUT);
+	if (sock->type == SOCK_STREAM && (result == -EAGAIN || (result > 0 && (unsigned int)result < socket->cork_len))) {
+		if (result > 0) {
+			memmove(socket->cork_buf, socket->cork_buf + result, socket->cork_len - result);
+			socket->cork_len -= result;
+		}
+		return result;
+	}
+	socket->cork_len = 0;
+	socket->cork_alen = 0;
+	return result;
+}
+
+/*
+ * cork_lock held.  Linux's close()/shutdown()/uncork never wait for the peer: the held bytes are pushed asynchronously.  One non-blocking attempt now, the rest from the work item
+ * (every tick) - a non-blocking flush that met EAGAIN used to DROP the tail of a sendfile()/MSG_MORE stream (Go's net.TestSendfile: 524168 of 567198 bytes arrived).
+ */
+static void host_cork_flush_async(struct socket *sock)
+{
+	struct lkl_host_sock *socket = host_sk(sock);
+
+	(void)host_cork_flush(sock, true);
+	if (socket->cork_len)
+		mod_delayed_work(system_wq, &socket->cork_work, 1);
+}
+
+/* a closed socket whose held bytes could not all be sent yet: the work item owns the host handle until they are out (or the deadline), then closes it */
+struct host_orphan {
+	struct delayed_work work;
+	unsigned long handle;
+	void *buffer;
+	unsigned int length, offset;
+	unsigned long deadline;
+};
+
+static void host_orphan_work(struct work_struct *work)
+{
+	struct host_orphan *orphan = container_of(to_delayed_work(work), struct host_orphan, work);
+	struct lkl_host_socket_request request = { .handle = orphan->handle };
+
+	while (orphan->offset < orphan->length) {
+		int sent;
+
+		request.buffer = orphan->buffer + orphan->offset;
+		request.length = orphan->length - orphan->offset;
+		sent = host_call(LKL_HOST_SOCKET_SENDMSG, &request);
+		if (sent > 0) {
+			orphan->offset += sent;
+			continue;
+		}
+		if (sent == -EAGAIN && time_before(jiffies, orphan->deadline)) {
+			schedule_delayed_work(&orphan->work, 1);
+			return;
+		}
+		break;
+	}
+	memset(&request, 0, sizeof(request));
+	request.handle = orphan->handle;
+	(void)host_call(LKL_HOST_SOCKET_CLOSE, &request);
+	kvfree(orphan->buffer);
+	kfree(orphan);
+}
+
+static void host_cork_timer(struct work_struct *work)
+{
+	struct lkl_host_sock *socket = container_of(to_delayed_work(work), struct lkl_host_sock, cork_work);
+	struct socket *sock = READ_ONCE(socket->inet.sk.sk_socket);
+	int result;
+
+	if (!sock)
+		return;
+	mutex_lock(&socket->cork_lock);
+	result = host_cork_flush(sock, true);
+	if (socket->cork_len) {
+		schedule_delayed_work(&socket->cork_work, result == -EAGAIN ? 1 : 0);	/* the host buffer is full or the flush was partial: try again */
+	} else if (socket->cork_shutdown) {
+		struct lkl_host_socket_request request = { .handle = socket->handle, .how = socket->cork_shutdown - 1 };
+
+		socket->cork_shutdown = 0;						/* the FIN follows the last held byte */
+		(void)host_call(LKL_HOST_SOCKET_SHUTDOWN, &request);
+	} else if (result < 0) {
+		WRITE_ONCE(socket->inet.sk.sk_err, -result);			/* tcp_write_timer reports a failed deferred send through sk_err */
+		sk_error_report(&socket->inet.sk);
+	}
+	mutex_unlock(&socket->cork_lock);
+}
+
+static irqreturn_t host_socket_interrupt(int irq, void *opaque)
+{
+	struct lkl_host_sock *socket;
+	unsigned long flags;
+
+	spin_lock_irqsave(&host_sockets_lock, flags);
+	list_for_each_entry(socket, &host_sockets, link)
+		wake_up_interruptible(sk_sleep(&socket->inet.sk));
+	spin_unlock_irqrestore(&host_sockets_lock, flags);
+	return IRQ_HANDLED;
+}
+
+static int host_socket_initialize(void)
+{
+	struct lkl_host_socket_request request = {0};
+	int result;
+
+	if (!lkl_ops->host_socket)
+		return 0;
+	host_socket_irq = lkl_get_free_irq("host-socket");
+	if (host_socket_irq < 0)
+		return host_socket_irq;
+	result = request_irq(host_socket_irq, host_socket_interrupt, 0,
+		"host-socket", &host_sockets);
+	if (result)
+		goto release_irq;
+	request.irq = host_socket_irq;
+	result = host_call(LKL_HOST_SOCKET_REGISTER_IRQ, &request);
+	if (result)
+		goto release_handler;
+	result = lkl_host_proc_init();	/* /proc/net/{tcp,tcp6,udp,udp6} of the init netns */
+	if (result)
+		pr_warn("host sockets: /proc/net tables not installed: %d\n", result);
+	if (lkl_host_trace_init())
+		pr_warn("host sockets: event ring not installed\n");
+	return 0;
+
+release_handler:
+	free_irq(host_socket_irq, &host_sockets);
+release_irq:
+	lkl_put_irq(host_socket_irq, "host-socket");
+	host_socket_irq = 0;
+	return result;
+}
+late_initcall(host_socket_initialize);
+
+static struct proto host_socket_proto = {
+	.name = "HOSTSOCK",
+	.owner = THIS_MODULE,
+	.obj_size = sizeof(struct lkl_host_sock),
+};
+
+bool lkl_host_sock_is(const struct sock *sk)
+{
+	return sk->sk_prot == &host_socket_proto;
+}
+
+static int host_attach(struct net *net, struct socket *sock, int family,
+	int protocol, unsigned long handle, int kern)
+{
+	struct lkl_host_sock *socket;
+	struct sock *sk;
+	unsigned long flags;
+
+	sk = sk_alloc(net, family, GFP_KERNEL, &host_socket_proto, kern);
+	if (!sk)
+		return -ENOMEM;
+	sock_init_data(sock, sk);
+	set_bit(SOCK_CUSTOM_SOCKOPT, &sock->flags);		/* SOL_SOCKET options go through host_setsockopt (see there) */
+	mutex_init(&host_sk(sock)->cork_lock);
+	INIT_DELAYED_WORK(&host_sk(sock)->cork_work, host_cork_timer);
+	sk->sk_family = family;
+	sk->sk_protocol = protocol;
+	socket = host_sk(sock);
+	socket->handle = handle;
+	socket->family = family;
+	socket->protocol = protocol;
+	/* The views below (and sock_diag) read these under RCU or a reference: free through an RCU grace period, publish the mirror before the list. */
+	sock_set_flag(sk, SOCK_RCU_FREE);
+	sk->sk_state = TCP_CLOSE;
+#if IS_ENABLED(CONFIG_IPV6)
+	if (family == AF_INET6)
+		inet_sk(sk)->pinet6 = &socket->inet6;
+#endif
+	set_bit(LKL_HS_NAMES_STALE, &socket->flags);
+	spin_lock_irqsave(&host_sockets_lock, flags);
+	list_add_tail_rcu(&socket->link, &host_sockets);
+	spin_unlock_irqrestore(&host_sockets_lock, flags);
+	HT(LKL_HT_ATTACH, 0, TCP_CLOSE, handle, 0, kern, family << 16 | protocol, 0, 0);
+	return 0;
+}
+
+static int host_release_impl(struct socket *sock)
+{
+	struct lkl_host_socket_request request = {0};
+	struct sock *sk = sock->sk;
+	struct lkl_host_sock *socket;
+	struct host_orphan *orphaned = NULL;
+	unsigned long flags;
+	int result;
+
+	if (!sk)
+		return 0;
+	socket = host_sk(sock);
+	request.handle = socket->handle;
+	cancel_delayed_work_sync(&socket->cork_work);
+	if (socket->cork_len && sk->sk_type == SOCK_STREAM && !(sock_flag(sk, SOCK_LINGER) && !sk->sk_lingertime)) {
+		mutex_lock(&socket->cork_lock);					/* tcp_close sends what is held before the FIN; a datagram is dropped (udp_destroy_sock) */
+		(void)host_cork_flush(sock, true);
+		if (socket->cork_len) {
+			struct host_orphan *orphan = kzalloc(sizeof(*orphan), GFP_KERNEL);
+
+			if (orphan) {
+				INIT_DELAYED_WORK(&orphan->work, host_orphan_work);
+				orphan->handle = socket->handle;
+				orphan->buffer = socket->cork_buf;		/* the work item owns the rest, and with it the host handle */
+				orphan->length = socket->cork_len;
+				orphan->deadline = jiffies + 30 * HZ;
+				socket->cork_buf = NULL;
+				socket->cork_len = 0;
+				orphaned = orphan;
+			}
+		}
+		mutex_unlock(&socket->cork_lock);
+	}
+	kvfree(socket->cork_buf);
+	socket->cork_buf = NULL;
+	socket->cork_len = 0;
+	if (sock_flag(sk, SOCK_LINGER) && !sk->sk_lingertime && sk->sk_type == SOCK_STREAM) {
+		/*
+		 * SO_LINGER {1,0} is an abortive close (RST).  sock_setsockopt() keeps it on the guest sock and never tells the host, so the peer saw a clean FIN/EOF
+		 * instead of ECONNRESET.  Only the zero linger is passed on: a lingering close of N seconds would sleep inside the host.
+		 */
+		int linger[2] = { 1, 0 };
+		struct lkl_host_socket_request abort = {
+			.handle = socket->handle,
+			.level = SOL_SOCKET,
+			.option_name = SO_LINGER,
+			.option = linger,
+			.option_length = sizeof(linger),
+		};
+
+		(void)host_call(LKL_HOST_SOCKET_SETSOCKOPT, &abort);
+	}
+	spin_lock_irqsave(&host_sockets_lock, flags);
+	list_del_rcu(&socket->link);
+	spin_unlock_irqrestore(&host_sockets_lock, flags);
+	if (orphaned) {
+		schedule_delayed_work(&orphaned->work, 0);
+		result = 0;
+	} else {
+		result = host_call(LKL_HOST_SOCKET_CLOSE, &request);
+	}
+	sock_orphan(sk);
+	sock->sk = NULL;
+	sock_put(sk);
+	return result;
+}
+
+/*
+ * bind() conflicts between GUEST sockets, with Linux's rules.  The host (FreeBSD) refuses only what ITS sockets hold, and the core's non-forwarded bind turns a native
+ * EADDRINUSE into a silent re-bind on an ephemeral host port while recording the guest-requested port, so a second guest bind to a port another guest socket holds
+ * "succeeded" (Linux: EADDRINUSE; Python's asyncio/multiprocessing address-in-use handling, servers' port probing).  SO_REUSEADDR/SO_REUSEPORT are handled by the
+ * generic sock_setsockopt() into sk_reuse/sk_reuseport and never reach the core, so the check lives here, where those flags are: another host socket of the same
+ * netns and type bound to the same port with an overlapping address conflicts unless (inet_csk_bind_conflict / udp_lib_lport_inuse) both have SO_REUSEADDR and (TCP)
+ * the other one is not listening, or both have SO_REUSEPORT and the same uid.  The host-port-collision fallback in the core stays for what the guest cannot see.
+ */
+static bool host_bind_overlap(struct sock *self, struct sock *other, const struct sockaddr *address)
+{
+	bool other_any, wild;
+
+	if (address->sa_family == AF_INET) {
+		__be32 want = ((const struct sockaddr_in *)address)->sin_addr.s_addr;
+
+		if (other->sk_family == AF_INET)
+			return !want || !other->sk_rcv_saddr || want == other->sk_rcv_saddr;
+#if IS_ENABLED(CONFIG_IPV6)
+		if (other->sk_family == AF_INET6) {		/* a dual-stack :: listener holds every IPv4 address */
+			other_any = ipv6_addr_any(&other->sk_v6_rcv_saddr);
+			return other_any && !other->sk_ipv6only;
+		}
+#endif
+		return false;
+	}
+#if IS_ENABLED(CONFIG_IPV6)
+	if (address->sa_family == AF_INET6) {
+		const struct in6_addr *want = &((const struct sockaddr_in6 *)address)->sin6_addr;
+
+		if (other->sk_family == AF_INET6)
+			return ipv6_addr_any(want) || ipv6_addr_any(&other->sk_v6_rcv_saddr) || ipv6_addr_equal(want, &other->sk_v6_rcv_saddr);
+		if (other->sk_family == AF_INET) {
+			wild = ipv6_addr_any(want) && !self->sk_ipv6only;
+			return wild || (ipv6_addr_v4mapped(want) && want->s6_addr32[3] == other->sk_rcv_saddr);
+		}
+	}
+#endif
+	return false;
+}
+
+/*
+ * SOL_SOCKET options are applied by the generic sock_setsockopt() to the guest's struct sock and never reach this driver, so the host socket never learned them: SO_REUSEADDR /
+ * SO_REUSEPORT (a listener restart while a connection of the old listener is open - systemctl restart ssh.socket - got EADDRINUSE from the host), SO_OOBINLINE (the urgent
+ * byte of python's ftplib abort() / telnet stayed out of the stream), SO_KEEPALIVE, SO_BROADCAST, SO_DONTROUTE.  Tell the host what the guest set, lazily: a compare of
+ * six bits on the fast paths (bind, listen, connect, send, recv, poll), one host call per CHANGED option.  Buffer sizes (SO_SNDBUF/SO_RCVBUF) are not forwarded.
+ */
+static const struct { int option; unsigned int bit; } host_sync_table[] = {
+	{ SO_REUSEADDR, 0 }, { SO_REUSEPORT, 1 }, { SO_OOBINLINE, 2 }, { SO_KEEPALIVE, 3 }, { SO_BROADCAST, 4 }, { SO_DONTROUTE, 5 },
+};
+
+static unsigned int host_options_wanted(struct sock *sk)
+{
+	return (sk->sk_reuse ? 1U : 0) | (sk->sk_reuseport ? 2U : 0) | (sock_flag(sk, SOCK_URGINLINE) ? 4U : 0) | (sock_flag(sk, SOCK_KEEPOPEN) ? 8U : 0) |
+	       (sock_flag(sk, SOCK_BROADCAST) ? 16U : 0) | (sock_flag(sk, SOCK_LOCALROUTE) ? 32U : 0);
+}
+
+/*
+ * SO_SNDBUF / SO_RCVBUF only reach the guest's struct sock (sock_setsockopt), so the host socket kept its large auto-tuned buffers: a program that sets 4 KiB buffers to make
+ * the sender block (python's test_asyncio test_sendfile_close_peer_in_the_middle_of_receiving: 256 KiB sent into a peer that reads 1 KiB and closes) saw the whole transfer fit
+ * into the host's buffers, and no error, in about 1 of 150 runs.  The value is Linux's effective one (doubled, clamped, SOCK_xxxBUF_LOCK set); a refusal (FreeBSD's maxsockbuf)
+ * is ignored like Linux clamps to rmem_max.  Sent before the next bind/listen/connect/send/recv, i.e. before the handshake or the data it limits.
+ */
+static void host_sync_buffers(struct socket *sock)
+{
+	struct sock *sk = sock->sk;
+	struct lkl_host_sock *socket = host_sk(sock);
+	int value;
+
+	if ((sk->sk_userlocks & SOCK_SNDBUF_LOCK) && READ_ONCE(socket->sndbuf_synced) != (value = READ_ONCE(sk->sk_sndbuf))) {
+		struct lkl_host_socket_request request = { .handle = socket->handle, .level = SOL_SOCKET, .option_name = SO_SNDBUF, .option = &value, .option_length = sizeof(value) };
+
+		(void)host_call(LKL_HOST_SOCKET_SETSOCKOPT, &request);
+		WRITE_ONCE(socket->sndbuf_synced, value);
+	}
+	if ((sk->sk_userlocks & SOCK_RCVBUF_LOCK) && READ_ONCE(socket->rcvbuf_synced) != (value = READ_ONCE(sk->sk_rcvbuf))) {
+		struct lkl_host_socket_request request = { .handle = socket->handle, .level = SOL_SOCKET, .option_name = SO_RCVBUF, .option = &value, .option_length = sizeof(value) };
+
+		(void)host_call(LKL_HOST_SOCKET_SETSOCKOPT, &request);
+		WRITE_ONCE(socket->rcvbuf_synced, value);
+	}
+}
+
+static void host_sync_reuse(struct socket *sock)
+{
+	struct lkl_host_sock *socket = host_sk(sock);
+	unsigned int want, diff;
+
+	host_sync_buffers(sock);
+	want = host_options_wanted(sock->sk);
+	diff = want ^ READ_ONCE(socket->reuse_synced);
+
+	if (likely(!diff))
+		return;
+	for (int i = 0; i < ARRAY_SIZE(host_sync_table); i++) {
+		int value = !!(want & (1U << host_sync_table[i].bit));
+		struct lkl_host_socket_request request = {
+			.handle = socket->handle,
+			.level = SOL_SOCKET,
+			.option_name = host_sync_table[i].option,
+			.option = &value,
+			.option_length = sizeof(value),
+		};
+
+		if (!(diff & (1U << host_sync_table[i].bit)))
+			continue;
+		if (!host_call(LKL_HOST_SOCKET_SETSOCKOPT, &request))
+			socket->reuse_synced ^= 1U << host_sync_table[i].bit;
+	}
+}
+
+static int host_bind_conflict(struct socket *sock, const struct sockaddr *address, int length)
+{
+	struct sock *self = sock->sk;
+	struct lkl_host_snapshot snapshot;
+	unsigned int index;
+	int port = 0, result = 0;
+
+	if (length < (int)sizeof(address->sa_family))
+		return 0;
+	if (address->sa_family == AF_INET && length >= (int)sizeof(struct sockaddr_in))
+		port = ntohs(((const struct sockaddr_in *)address)->sin_port);
+#if IS_ENABLED(CONFIG_IPV6)
+	else if (address->sa_family == AF_INET6 && length >= (int)sizeof(struct sockaddr_in6))
+		port = ntohs(((const struct sockaddr_in6 *)address)->sin6_port);
+#endif
+	if (!port)
+		return 0;				/* an ephemeral port is the host's to pick */
+	/*
+	 * Linux's privileged-port rule (inet_bind/inet6_bind: inet_port_requires_bind_service + ns_capable(CAP_NET_BIND_SERVICE)).  The core maps guest ports below 1024 to
+	 * ephemeral host ports, so without this a non-root guest user could bind them (Node's test-cluster-bind-privileged-port).
+	 */
+	if (inet_port_requires_bind_service(sock_net(self), port) && !ns_capable(sock_net(self)->user_ns, CAP_NET_BIND_SERVICE))
+		return -EACCES;
+	lkl_host_snapshot_take(sock_net(self), self->sk_type, &snapshot);
+	for (index = 0; index < snapshot.count; index++) {
+		struct sock *other = &snapshot.sock[index]->inet.sk;
+
+		if (other == self || other->sk_num != port || !host_bind_overlap(self, other, address))
+			continue;
+		if (self->sk_reuseport && other->sk_reuseport && uid_eq(sock_i_uid(self), sock_i_uid(other)))
+			continue;
+		if (self->sk_reuse && other->sk_reuse && (self->sk_type != SOCK_STREAM || READ_ONCE(other->sk_state) != TCP_LISTEN))
+			continue;
+		result = -EADDRINUSE;
+		break;
+	}
+	lkl_host_snapshot_put(&snapshot);
+	return result;
+}
+
+/*
+ * Linux validates the address argument of bind/connect/sendto before the protocol does anything (inet_bind, inet6_bind, tcp_v4_connect, ip4_datagram_connect,
+ * udp_sendmsg ...); the host would translate the bytes and answer in its own errnos (a short address was EAFNOSUPPORT, a non-local one just worked).  The guest's own
+ * FIB knows which addresses are local, so the non-local bind check is Linux's (inet_addr_valid_or_nonlocal / ipv6_chk_addr).
+ */
+static int host_check_bind_address(struct socket *sock, const struct sockaddr *address, int length)
+{
+	struct sock *sk = sock->sk;
+	struct net *net = sock_net(sk);
+
+	if (length < (int)sizeof(address->sa_family))
+		return -EINVAL;
+	if (sk->sk_family == AF_INET) {
+		const struct sockaddr_in *sin = (const void *)address;
+
+		if (length < (int)sizeof(*sin))
+			return -EINVAL;
+		if (sin->sin_family != AF_INET && (sin->sin_family != AF_UNSPEC || sin->sin_addr.s_addr != htonl(INADDR_ANY)))
+			return -EAFNOSUPPORT;
+		if (!inet_addr_valid_or_nonlocal(net, &host_sk(sock)->inet, sin->sin_addr.s_addr,
+		    inet_addr_type_table(net, sin->sin_addr.s_addr, RT_TABLE_LOCAL)))
+			return -EADDRNOTAVAIL;
+		return 0;
+	}
+#if IS_ENABLED(CONFIG_IPV6)
+	if (sk->sk_family == AF_INET6) {
+		const struct sockaddr_in6 *sin6 = (const void *)address;
+		int type;
+
+		if (length < SIN6_LEN_RFC2133)
+			return -EINVAL;
+		if (sin6->sin6_family != AF_INET6)
+			return -EAFNOSUPPORT;
+		type = ipv6_addr_type(&sin6->sin6_addr);
+		if ((type & IPV6_ADDR_MULTICAST) && sk->sk_type == SOCK_STREAM)
+			return -EINVAL;
+		if (type == IPV6_ADDR_MAPPED) {
+			if (sk->sk_ipv6only)
+				return -EINVAL;
+			if (!inet_addr_valid_or_nonlocal(net, &host_sk(sock)->inet, sin6->sin6_addr.s6_addr32[3],
+			    inet_addr_type_table(net, sin6->sin6_addr.s6_addr32[3], RT_TABLE_LOCAL)))
+				return -EADDRNOTAVAIL;
+		} else if (type != IPV6_ADDR_ANY && !(type & (IPV6_ADDR_MULTICAST | IPV6_ADDR_LINKLOCAL)) &&
+			   !ipv6_can_nonlocal_bind(net, &host_sk(sock)->inet) && !ipv6_chk_addr(net, &sin6->sin6_addr, NULL, 0)) {
+			return -EADDRNOTAVAIL;
+		}
+	}
+#endif
+	return 0;
+}
+
+/* connect(): AF_UNSPEC is a disconnect and goes through; a connected stream socket is EISCONN before any address check (__inet_stream_connect). */
+static int host_check_connect_address(struct socket *sock, const struct sockaddr *address, int length)
+{
+	struct sock *sk = sock->sk;
+
+	if (length < (int)sizeof(address->sa_family))
+		return -EINVAL;
+	if (address->sa_family == AF_UNSPEC || (sock->type == SOCK_STREAM && sock->state != SS_UNCONNECTED))
+		return 0;
+	if (sk->sk_family == AF_INET) {
+		if (length < (int)sizeof(struct sockaddr_in))
+			return -EINVAL;
+		return address->sa_family == AF_INET ? 0 : -EAFNOSUPPORT;
+	}
+#if IS_ENABLED(CONFIG_IPV6)
+	if (sk->sk_family == AF_INET6) {
+		if (address->sa_family == AF_INET && sock->type == SOCK_DGRAM)		/* ip6_datagram_connect: a v4-mapped destination */
+			return length < (int)sizeof(struct sockaddr_in) ? -EINVAL : 0;
+		if (length < SIN6_LEN_RFC2133)
+			return -EINVAL;
+		return address->sa_family == AF_INET6 ? 0 : -EAFNOSUPPORT;
+	}
+#endif
+	return 0;
+}
+
+/* sendto()/sendmsg() destination of a datagram socket (udp_sendmsg / udpv6_sendmsg). */
+static int host_check_dgram_address(struct socket *sock, const struct sockaddr *address, int length)
+{
+	if (length < (int)sizeof(address->sa_family))
+		return -EINVAL;
+	if (sock->sk->sk_family == AF_INET) {
+		if (length < (int)sizeof(struct sockaddr_in))
+			return -EINVAL;
+		return address->sa_family == AF_INET || address->sa_family == AF_UNSPEC ? 0 : -EAFNOSUPPORT;
+	}
+#if IS_ENABLED(CONFIG_IPV6)
+	if (sock->sk->sk_family == AF_INET6) {
+		if (address->sa_family == AF_INET6)
+			return length < SIN6_LEN_RFC2133 ? -EINVAL : 0;
+		return address->sa_family == AF_INET || address->sa_family == AF_UNSPEC ? 0 : -EAFNOSUPPORT;
+	}
+#endif
+	return 0;
+}
+
+static int host_bind_impl(struct socket *sock, struct sockaddr *address, int length)
+{
+	struct lkl_host_socket_request request = {
+		.handle = host_sk(sock)->handle,
+		.address = address,
+		.address_length = length,
+	};
+	int result = host_check_bind_address(sock, address, length);
+
+	if (result)
+		return result;
+	result = host_bind_conflict(sock, address, length);
+
+	if (result)
+		return result;
+	host_sync_reuse(sock);
+	result = host_call(LKL_HOST_SOCKET_BIND, &request);
+
+	if (!result)
+		host_names_stale(host_sk(sock));
+	return result;
+}
+
+/*
+ * The guest's own routing table decides whether IPv6 can be used.  The bridge hands every AF_INET6 destination to the HOST's stack, which knows nothing of
+ * the guest's configuration: the guest here has no IPv6 address or route (netplan link-local: [], disable_ipv6), but the host may have a default route that
+ * leads nowhere (qemu user networking advertises one), so a connect to a global IPv6 address sat in SYN retransmission for minutes and every client that does
+ * not race address families (python, apt, git, java...) stalled on the AAAA record before trying IPv4.  Linux answers -ENETUNREACH at once when it has no
+ * route: do the same lookup in the guest FIB and fail the same way.  IPv4-mapped destinations are IPv4 and loopback keeps going to the host's loopback.
+ */
+static int host_ipv6_route_error(struct socket *sock, const struct sockaddr *address, int length)
+{
+#if IS_ENABLED(CONFIG_IPV6)
+	const struct sockaddr_in6 *destination = (const void *)address;
+	struct flowi6 flow = {};
+	struct dst_entry *dst;
+	int error;
+
+	if (!address || sock->sk->sk_family != AF_INET6 || length < (int)sizeof(*destination) ||
+	    destination->sin6_family != AF_INET6)
+		return 0;
+	if (ipv6_addr_any(&destination->sin6_addr) || ipv6_addr_loopback(&destination->sin6_addr) ||
+	    ipv6_addr_v4mapped(&destination->sin6_addr))
+		return 0;
+	flow.daddr = destination->sin6_addr;
+	if (ipv6_addr_type(&flow.daddr) & IPV6_ADDR_LINKLOCAL)
+		flow.flowi6_oif = destination->sin6_scope_id;
+	dst = ip6_route_output(sock_net(sock->sk), sock->sk, &flow);
+	error = dst->error;
+	dst_release(dst);
+	return error;
+#else
+	return 0;
+#endif
+}
+
+static int host_connect_impl(struct socket *sock, struct sockaddr *address,
+	int length, int flags)
+{
+	struct lkl_host_socket_request request = {
+		.handle = host_sk(sock)->handle,
+		.address = address,
+		.address_length = length,
+	};
+	int result = host_check_connect_address(sock, address, length);
+
+	if (result)
+		return result;
+	result = host_ipv6_route_error(sock, address, length);
+
+	if (result)
+		return result;
+	host_sync_reuse(sock);
+	result = host_call(LKL_HOST_SOCKET_CONNECT, &request);
+	/*
+	 * A non-blocking TCP connect() never returns 0 on Linux (tcp_v4_connect only sends the SYN; the handshake completes in softirq, the caller sees -EINPROGRESS and
+	 * POLLOUT), even on loopback.  The host often finishes the handshake inside the call and says 0 (2-27 % of loopback connects): Wine's wineserver takes 0 for "connected, no
+	 * FD_CONNECT will follow" and Chromium's TCPSocketWin then waits for FD_CONNECT forever (the Steam websocket stall).  Report -EINPROGRESS; host_poll promotes the
+	 * mirror to ESTABLISHED on the first POLLOUT, and recv/send before any poll do it too (host_connect_done).  A datagram connect() is 0 on Linux and stays so.
+	 */
+	if (!result && sock->type == SOCK_STREAM && (flags & O_NONBLOCK))
+		result = -EINPROGRESS;
+
+	if (result == -EINPROGRESS && !(flags & O_NONBLOCK)) {
+		int error = 0, ready;
+
+		request.option = &error;
+		request.option_length = sizeof(error);
+		long timeo = sock_sndtimeo(sock->sk, false);
+
+		ready = host_wait(sock, LKL_HOST_SOCKET_WRITABLE, &timeo);
+		if (ready == -EAGAIN)
+			ready = -EINPROGRESS;		/* inet_stream_connect(): the SO_SNDTIMEO budget ran out, the connection attempt goes on */
+		result = ready < 0 ? ready : 0;
+		if (!result) {
+			result = host_call(LKL_HOST_SOCKET_GET_ERROR, &request);
+			if (!result)
+				result = error ? -error :
+					(ready & (LKL_HOST_SOCKET_ERROR |
+					LKL_HOST_SOCKET_HANGUP)) ? -ECONNRESET : 0;
+		}
+	}
+	if (!result && address->sa_family == AF_UNSPEC && sock->type == SOCK_DGRAM) {
+		sock->state = SS_UNCONNECTED;				/* inet_dgram_connect(AF_UNSPEC): the association is dissolved */
+		host_names_stale(host_sk(sock));
+		return 0;
+	}
+	if (!result)
+		sock->state = SS_CONNECTED;
+	else if (result == -EINPROGRESS)
+		sock->state = SS_CONNECTING;
+	if (!result || result == -EINPROGRESS) {
+		host_names_stale(host_sk(sock));
+		WRITE_ONCE(sock->sk->sk_state, result ? TCP_SYN_SENT : TCP_ESTABLISHED);
+		host_state_update(host_sk(sock));		/* an EOF / shutdown seen by another thread before this write is folded in now */
+	}
+	return result;
+}
+
+static int host_listen_impl(struct socket *sock, int backlog)
+{
+	struct lkl_host_socket_request request = {
+		.handle = host_sk(sock)->handle,
+		.backlog = backlog,
+	};
+	int result;
+
+	host_sync_reuse(sock);
+	result = host_call(LKL_HOST_SOCKET_LISTEN, &request);
+	if (!result) {
+		WRITE_ONCE(sock->sk->sk_max_ack_backlog, backlog);
+		WRITE_ONCE(sock->sk->sk_state, TCP_LISTEN);
+		host_names_stale(host_sk(sock));		/* an unbound listen() picked a port */
+	}
+	return result;
+}
+
+static int host_accept_impl(struct socket *sock, struct socket *newsock,
+	struct proto_accept_arg *argument)
+{
+	struct lkl_host_socket_request request = {
+		.handle = host_sk(sock)->handle,
+	};
+	int result;
+
+	if (sock->type != SOCK_STREAM)			/* inet_dgram_ops.accept = sock_no_accept */
+		return -EOPNOTSUPP;
+	long timeo = sock_rcvtimeo(sock->sk, argument->flags & O_NONBLOCK);
+
+	for (unsigned int rounds = 0;;) {
+		result = host_call(LKL_HOST_SOCKET_ACCEPT, &request);
+		if (result != -EAGAIN || (argument->flags & O_NONBLOCK))
+			break;
+		result = host_wait(sock, LKL_HOST_SOCKET_READABLE, &timeo);
+		if (result < 0)
+			break;
+		if (result & (LKL_HOST_SOCKET_HANGUP | LKL_HOST_SOCKET_ERROR)) {
+			result = result & LKL_HOST_SOCKET_HANGUP ?
+				-EINVAL : -ECONNABORTED;
+			break;
+		}
+		result = host_retry_pause(&rounds);
+		if (result)
+			break;
+	}
+	if (result)
+		return result;
+	result = host_attach(sock_net(sock->sk), newsock, host_sk(sock)->family,
+		host_sk(sock)->protocol, request.result_handle, 0);
+	if (result) {
+		request.handle = request.result_handle;
+		(void)host_call(LKL_HOST_SOCKET_CLOSE, &request);
+		return result;
+	}
+	newsock->ops = sock->ops;
+	newsock->state = SS_CONNECTED;
+	/* sk_clone_lock(): an accepted socket carries its listener's SO_REUSEADDR / SO_REUSEPORT (the host's accepted socket inherited them in host_sync_reuse); the bind-conflict
+	 * rules of a LATER listener on the same port depend on it (systemctl restart ssh.socket while a connection is open). */
+	newsock->sk->sk_reuse = sock->sk->sk_reuse;
+	newsock->sk->sk_reuseport = sock->sk->sk_reuseport;
+	for (int flag = 0; flag < 4; flag++) {
+		static const enum sock_flags inherited[4] = { SOCK_URGINLINE, SOCK_KEEPOPEN, SOCK_BROADCAST, SOCK_LOCALROUTE };
+
+		if (sock_flag(sock->sk, inherited[flag]))
+			sock_set_flag(newsock->sk, inherited[flag]);
+	}
+	host_sk(newsock)->reuse_synced = host_sk(sock)->reuse_synced;
+	host_sk(newsock)->sndbuf_synced = host_sk(sock)->sndbuf_synced;		/* the accepted host socket inherited the listener's buffers */
+	host_sk(newsock)->rcvbuf_synced = host_sk(sock)->rcvbuf_synced;
+	WRITE_ONCE(newsock->sk->sk_state, TCP_ESTABLISHED);
+	host_state_update(host_sk(newsock));
+	host_names_stale(host_sk(newsock));
+	return 0;
+}
+
+static int host_getname_impl(struct socket *sock, struct sockaddr *address, int peer)
+{
+	struct lkl_host_socket_request request = {
+		.handle = host_sk(sock)->handle,
+		.address = address,
+		.address_length = sizeof(struct sockaddr_storage),
+	};
+	int result = host_call(peer ? LKL_HOST_SOCKET_GETPEERNAME :
+		LKL_HOST_SOCKET_GETSOCKNAME, &request);
+	return result ? result : request.address_length;
+}
+
+static __poll_t host_poll_impl(struct file *file, struct socket *sock,
+	poll_table *wait)
+{
+	int result;
+
+	sock_poll_wait(file, sock, wait);
+	/* EPOLLPRI (0x002, TCP urgent data) is not a member of enum lkl_host_socket_event: the numbers are epoll's, the core answers it for stream sockets */
+	result = host_ready(sock, LKL_HOST_SOCKET_READABLE |
+		LKL_HOST_SOCKET_WRITABLE | LKL_HOST_SOCKET_ERROR |
+		LKL_HOST_SOCKET_HANGUP | (sock->type == SOCK_STREAM ? EPOLLPRI : 0));
+	if (result >= 0 && (result & LKL_HOST_SOCKET_ERROR) &&
+	    sock->state == SS_CONNECTING && !READ_ONCE(sock->sk->sk_err)) {
+		/*
+		 * A non-blocking connect() failed on the host.  SOL_SOCKET options never reach this
+		 * driver (getsockopt(SO_ERROR) reads sk_err), so a poller (python's settimeout()
+		 * connect, curl, java) saw "connected" with SO_ERROR 0.  Fetch the host's error once
+		 * (it is consumed there) and park it in sk_err for SO_ERROR, like tcp_reset() does.
+		 */
+		struct lkl_host_socket_request request = {
+			.handle = host_sk(sock)->handle,
+		};
+		int error = 0;
+
+		request.option = &error;
+		request.option_length = sizeof(error);
+		if (!host_call(LKL_HOST_SOCKET_GET_ERROR, &request) && error) {
+			WRITE_ONCE(sock->sk->sk_err, error);
+			sock->state = SS_UNCONNECTED;
+		}
+	}
+	if (result >= 0 && (result & LKL_HOST_SOCKET_ERROR) && sock->state != SS_CONNECTING)
+		host_note_reset(host_sk(sock));		/* a host-reported socket error on a connected stream is a reset */
+	if (result >= 0 && READ_ONCE(sock->sk->sk_err))
+		result |= LKL_HOST_SOCKET_ERROR;
+	if (result >= 0 && READ_ONCE(sock->sk->sk_state) == TCP_SYN_SENT) {
+		/* A non-blocking connect() finished (or failed): the mirror follows what the poller now sees. */
+		if (result & LKL_HOST_SOCKET_ERROR) {
+			WRITE_ONCE(sock->sk->sk_state, TCP_CLOSE);
+		} else if (result & LKL_HOST_SOCKET_WRITABLE) {
+			if (cmpxchg(&sock->sk->sk_state, TCP_SYN_SENT, TCP_ESTABLISHED) == TCP_SYN_SENT)
+				host_state_update(host_sk(sock));	/* the FIN may already be in: fold it into the new state */
+			if (sock->state == SS_CONNECTING)	/* otherwise a later RST's error is mistaken for a failed connect() above */
+				sock->state = SS_CONNECTED;
+			host_names_stale(host_sk(sock));
+		}
+	}
+	if (result >= 0) {
+		unsigned int shutdown = READ_ONCE(sock->sk->sk_shutdown);
+
+		/* tcp_poll()/datagram_poll(): the mask follows sk_shutdown, which only this side knows after shutdown(2) */
+		if (shutdown == SHUTDOWN_MASK)
+			result |= EPOLLHUP;
+		if (shutdown & RCV_SHUTDOWN)
+			result |= EPOLLIN | EPOLLRDNORM | EPOLLRDHUP;
+	}
+	return result < 0 ? EPOLLERR : (__poll_t)result;
+}
+
+static int host_shutdown_impl(struct socket *sock, int how)
+{
+	struct lkl_host_socket_request request = {
+		.handle = host_sk(sock)->handle,
+		.how = how,
+	};
+	struct lkl_host_sock *socket = host_sk(sock);
+	int result;
+
+	bool deferred = false;
+
+	if (how != SHUT_RD && sock->type == SOCK_STREAM && READ_ONCE(socket->cork_len)) {
+		mutex_lock(&socket->cork_lock);			/* the FIN follows the data that was held back */
+		(void)host_cork_flush(sock, true);
+		if (socket->cork_len) {				/* the host buffer is full: the work item sends the rest, then the shutdown */
+			socket->cork_shutdown = how + 1;
+			mod_delayed_work(system_wq, &socket->cork_work, 1);
+			deferred = true;
+		}
+		mutex_unlock(&socket->cork_lock);
+	}
+	result = deferred ? 0 : host_call(LKL_HOST_SOCKET_SHUTDOWN, &request);
+	if (!result && how >= SHUT_RD && how <= SHUT_RDWR) {
+		WRITE_ONCE(sock->sk->sk_shutdown, sock->sk->sk_shutdown | (how + 1));
+		host_state_update(socket);
+		wake_up_interruptible_all(sk_sleep(sock->sk));	/* pollers registered before the shutdown (epoll) must re-evaluate */
+	}
+	return result;
+}
+
+static bool host_is_cork_option(struct socket *sock, int level, int option)
+{
+	return (level == IPPROTO_TCP && option == TCP_CORK && sock->type == SOCK_STREAM) ||
+	       (level == IPPROTO_UDP && option == UDP_CORK && sock->type == SOCK_DGRAM);
+}
+
+/* TCP_CORK / UDP_CORK are guest-side (see host_cork_flush): uncorking sends what was held (tcp_setsockopt/udp_lib_setsockopt ignore the push's result). */
+static int host_set_cork(struct socket *sock, sockptr_t value, unsigned int length)
+{
+	struct lkl_host_sock *socket = host_sk(sock);
+	int val;
+
+	if (length < sizeof(val))
+		return -EINVAL;
+	if (copy_from_sockptr(&val, value, sizeof(val)))
+		return -EFAULT;
+	mutex_lock(&socket->cork_lock);
+	WRITE_ONCE(socket->cork_on, !!val);
+	if (!val)
+		host_cork_flush_async(sock);
+	mutex_unlock(&socket->cork_lock);
+	return 0;
+}
+
+static int host_setsockopt(struct socket *sock, int level, int option,
+	sockptr_t value, unsigned int length)
+{
+	struct lkl_host_socket_request request = {
+		.handle = host_sk(sock)->handle,
+		.level = level,
+		.option_name = option,
+		.option_length = length,
+	};
+	void *buffer;
+	int val, result;
+
+	if (level == SOL_SOCKET) {
+		/*
+		 * SOCK_CUSTOM_SOCKOPT (host_attach) routes SOL_SOCKET here instead of straight to sock_setsockopt(): apply it to the guest sock as always, then tell the host AT ONCE
+		 * (SO_OOBINLINE must reach the host before the urgent byte arrives, a lazily synced option would be too late).
+		 */
+		result = sock_setsockopt(sock, level, option, value, length);
+		if (!result)
+			host_sync_reuse(sock);
+		return result;
+	}
+	if (host_is_cork_option(sock, level, option))
+		return host_set_cork(sock, value, length);
+	if ((level == IPPROTO_IP && option == IP_UNICAST_IF) ||
+	    (level == IPPROTO_IPV6 && option == IPV6_UNICAST_IF)) {
+		struct net_device *dev;
+		int index;
+		if (length != sizeof(val))
+			return -EINVAL;
+		if (copy_from_sockptr(&val, value, sizeof(val)))
+			return -EFAULT;
+		index = ntohl(val);
+		if (index) {
+			dev = dev_get_by_index(sock_net(sock->sk), index);
+			if (!dev)
+				return -EADDRNOTAVAIL;
+			dev_put(dev);
+		}
+		host_sk(sock)->unicast_ifindex = index;
+		return 0;
+	}
+
+	if (length > HOST_OPTION_BYTES)
+		return -EINVAL;
+	buffer = length ? kmalloc(length, GFP_KERNEL) : NULL;
+	if (length && !buffer)
+		return -ENOMEM;
+	if (length && copy_from_sockptr(buffer, value, length)) {
+		kfree(buffer);
+		return -EFAULT;
+	}
+	request.option = buffer;
+	result = host_call(LKL_HOST_SOCKET_SETSOCKOPT, &request);
+	if (!result && length >= sizeof(val)) {
+		memcpy(&val, buffer, sizeof(val));
+		if ((level == IPPROTO_IP && option == IP_PKTINFO) ||
+		    (level == IPPROTO_IPV6 && option == IPV6_RECVPKTINFO))
+			host_sk(sock)->recv_pktinfo = !!val;
+		if ((level == IPPROTO_IP && option == IP_RECVTTL) ||
+		    (level == IPPROTO_IPV6 && option == IPV6_RECVHOPLIMIT))
+			host_sk(sock)->recv_hoplimit = !!val;
+		/* the generic IPV6_V6ONLY never reaches a sock of ours: mirror it for the bind-conflict rules (systemd's ssh.socket binds 0.0.0.0:22 then [::]:22 with BindIPv6Only=ipv6-only) */
+		if (level == IPPROTO_IPV6 && option == IPV6_V6ONLY)
+			sock->sk->sk_ipv6only = !!val;
+		if (level == IPPROTO_IP && option == IP_RECVTOS)
+			host_sk(sock)->recv_tos = !!val;
+		if (level == IPPROTO_IPV6 && option == IPV6_RECVTCLASS)
+			host_sk(sock)->recv_tclass = !!val;
+		if ((level == IPPROTO_IP && option == IP_RECVORIGDSTADDR) ||
+		    (level == IPPROTO_IPV6 && option == IPV6_RECVORIGDSTADDR))
+			host_sk(sock)->recv_origdst = !!val;
+	}
+	kfree(buffer);
+	return result;
+}
+
+static int host_getsockopt(struct socket *sock, int level, int option,
+	char __user *value, int __user *user_length)
+{
+	struct lkl_host_socket_request request = {
+		.handle = host_sk(sock)->handle,
+		.level = level,
+		.option_name = option,
+	};
+	int length, result;
+	void *buffer;
+
+	/* Linux: an option level the protocol does not have is EOPNOTSUPP for getsockopt (ip_getsockopt / udp_lib_getsockopt: SOL_UDP on a TCP socket, SOL_TCP on a UDP one) */
+	if ((level == IPPROTO_UDP && sock->type != SOCK_DGRAM) || (level == IPPROTO_TCP && sock->type != SOCK_STREAM))
+		return -EOPNOTSUPP;
+	if (host_is_cork_option(sock, level, option)) {
+		int on = READ_ONCE(host_sk(sock)->cork_on);
+
+		if (get_user(length, user_length))
+			return -EFAULT;
+		if (length < 0)
+			return -EINVAL;
+		length = min_t(int, length, sizeof(on));
+		if (copy_to_user(value, &on, length) || put_user(length, user_length))
+			return -EFAULT;
+		return 0;
+	}
+	if ((level == IPPROTO_IP && option == IP_UNICAST_IF) ||
+	    (level == IPPROTO_IPV6 && option == IPV6_UNICAST_IF)) {
+		int index = host_sk(sock)->unicast_ifindex;
+		if (get_user(length, user_length))
+			return -EFAULT;
+		if (length < 0)
+			return -EINVAL;
+		length = min_t(int, length, sizeof(index));
+		index = htonl(index);
+		if (copy_to_user(value, &index, length) ||
+		    put_user(length, user_length))
+			return -EFAULT;
+		return 0;
+	}
+
+	if (level == IPPROTO_TCP && option == TCP_INFO && sock->type == SOCK_STREAM) {
+		/*
+		 * The host's TCP state machine is FreeBSD's and its tcp_info is not Linux's, so answer from the mirror (host_socket.h): the state numbers are Linux's
+		 * (sk_state) and everything the host owns reads as zero.  Wine's GetExtendedTcpTable derives each socket's MIB state from tcpi_state; native Linux fills
+		 * the struct, a failing getsockopt made every listener look ESTABLISHED.  Copy-out semantics are tcp_get_info()'s: min(user length, sizeof).
+		 */
+		struct tcp_info info;
+
+		if (get_user(length, user_length))
+			return -EFAULT;
+		if (length < 0)
+			return -EINVAL;
+		memset(&info, 0, sizeof(info));
+		host_probe_fin(host_sk(sock));		/* the peer's FIN is state CLOSE_WAIT at once on Linux, read or not */
+		host_state_heal(host_sk(sock));
+		info.tcpi_state = READ_ONCE(sock->sk->sk_state);
+		length = min_t(int, length, sizeof(info));
+		if (copy_to_user(value, &info, length) || put_user(length, user_length))
+			return -EFAULT;
+		return 0;
+	}
+
+	if (get_user(length, user_length))
+		return -EFAULT;
+	if (length < 0 || length > HOST_OPTION_BYTES)
+		return -EINVAL;
+	buffer = length ? kzalloc(length, GFP_KERNEL) : NULL;
+	if (length && !buffer)
+		return -ENOMEM;
+	request.option = buffer;
+	request.option_length = length;
+	result = host_call(LKL_HOST_SOCKET_GETSOCKOPT, &request);
+	if (!result && ((request.option_length &&
+		copy_to_user(value, buffer, request.option_length)) ||
+		put_user(request.option_length, user_length)))
+		result = -EFAULT;
+	kfree(buffer);
+	return result;
+}
+
+/*
+ * A stream socket that never connected (or whose connect failed, or a listener): tcp_sendmsg_locked -> sk_stream_wait_connect gives sk_err, else EPIPE.  The host would
+ * answer ENOTCONN or even 0.
+ */
+static int host_stream_send_state(struct socket *sock)
+{
+	int error;
+
+	error = sock_error(sock->sk);
+	if (sock->state != SS_UNCONNECTED)
+		return error ? -error : 0;		/* tcp_sendmsg_locked(): a pending sk_err (a deferred cork flush that failed, a reset) fails the send first */
+	return error ? -error : -EPIPE;
+}
+
+/*
+ * Send-side ancillary data (sendmsg's msg_control): IPV6_HOPLIMIT / IPV6_TCLASS (RFC 3542) and IP_TTL / IP_TOS name the hop limit / traffic class of THIS datagram.  The host
+ * has no per-send control message in our import set, so the value is applied as the socket option for the duration of the send and the previous value restored afterwards
+ * (python's test_socket Recvmsg*RFC3542Ancillary*Test; two threads sending on one fd with different cmsgs at the same instant is the known imprecision).
+ */
+struct host_cmsg_undo {
+	int level;
+	int option;
+	int old;
+};
+
+static const struct { int level, type, option; } host_cmsg_map[] = {
+	{ IPPROTO_IPV6, IPV6_HOPLIMIT, IPV6_UNICAST_HOPS },
+	{ IPPROTO_IPV6, IPV6_TCLASS, IPV6_TCLASS },
+	{ IPPROTO_IP, IP_TTL, IP_TTL },
+	{ IPPROTO_IP, IP_TOS, IP_TOS },
+};
+
+static int host_option_call(struct lkl_host_sock *socket, int operation, int level, int option, int *value)
+{
+	struct lkl_host_socket_request request = {
+		.handle = socket->handle,
+		.level = level,
+		.option_name = option,
+		.option = value,
+		.option_length = sizeof(*value),
+	};
+
+	return host_call(operation, &request);
+}
+
+static int host_cmsg_apply(struct socket *sock, struct msghdr *message, struct host_cmsg_undo *undo)
+{
+	struct lkl_host_sock *socket = host_sk(sock);
+	struct cmsghdr *cmsg;
+	int count = 0;
+
+	if (!message->msg_control || message->msg_controllen < sizeof(struct cmsghdr) || message->msg_control_is_user || sock->type != SOCK_DGRAM)
+		return 0;
+	for_each_cmsghdr(cmsg, message) {
+		int index, value, old;
+
+		if (!CMSG_OK(message, cmsg))
+			break;
+		for (index = 0; index < ARRAY_SIZE(host_cmsg_map); index++)
+			if (cmsg->cmsg_level == host_cmsg_map[index].level && cmsg->cmsg_type == host_cmsg_map[index].type)
+				break;
+		if (index == ARRAY_SIZE(host_cmsg_map) || cmsg->cmsg_len < CMSG_LEN(sizeof(int)) || count == 4)
+			continue;
+		memcpy(&value, CMSG_DATA(cmsg), sizeof(value));
+		old = 0;
+		if (host_option_call(socket, LKL_HOST_SOCKET_GETSOCKOPT, host_cmsg_map[index].level, host_cmsg_map[index].option, &old))
+			continue;					/* the host has no such option on this socket (an IPv6 one on an IPv4 socket) */
+		if (host_option_call(socket, LKL_HOST_SOCKET_SETSOCKOPT, host_cmsg_map[index].level, host_cmsg_map[index].option, &value))
+			continue;
+		undo[count].level = host_cmsg_map[index].level;
+		undo[count].option = host_cmsg_map[index].option;
+		undo[count].old = old;
+		count++;
+	}
+	return count;
+}
+
+static void host_cmsg_restore(struct socket *sock, struct host_cmsg_undo *undo, int count)
+{
+	while (count--)
+		(void)host_option_call(host_sk(sock), LKL_HOST_SOCKET_SETSOCKOPT, undo[count].level, undo[count].option, &undo[count].old);
+}
+
+/* Hold `length` more bytes (cork_lock held).  A datagram's destination is that of the first held send (udp_sendmsg continues the pending one). */
+static int host_cork_append(struct socket *sock, struct msghdr *message, size_t length)
+{
+	struct lkl_host_sock *socket = host_sk(sock);
+
+	if (!socket->cork_buf) {
+		socket->cork_buf = kvmalloc(HOST_IO_BYTES, GFP_KERNEL);
+		if (!socket->cork_buf)
+			return -ENOMEM;
+	}
+	if (!copy_from_iter_full(socket->cork_buf + socket->cork_len, length, &message->msg_iter))
+		return -EFAULT;
+	if (!socket->cork_len) {
+		if (sock->type == SOCK_DGRAM && message->msg_name) {
+			socket->cork_alen = min_t(int, message->msg_namelen, sizeof(socket->cork_addr));
+			memcpy(&socket->cork_addr, message->msg_name, socket->cork_alen);
+		} else {
+			socket->cork_alen = 0;
+		}
+		if (sock->type == SOCK_STREAM)
+			schedule_delayed_work(&socket->cork_work, HOST_CORK_DELAY);
+	}
+	socket->cork_len += length;
+	return length;
+}
+
+static int host_sendmsg_impl(struct socket *sock, struct msghdr *message,
+	size_t total)
+{
+	struct lkl_host_sock *socket = host_sk(sock);
+	int flags = message->msg_flags;
+	bool dgram = sock->type == SOCK_DGRAM, locked = false;
+	size_t length = min_t(size_t, total, HOST_IO_BYTES);
+	struct lkl_host_socket_request request = {
+		.handle = socket->handle,
+		.address = dgram ? message->msg_name : NULL,		/* tcp_sendmsg ignores the destination of a connected socket */
+		.address_length = dgram ? message->msg_namelen : 0,
+		.flags = flags & ~MSG_MORE,
+	};
+	size_t held = 0, sent = 0, size;
+	struct host_cmsg_undo undo[4];
+	int cmsgs = 0;
+	void *buffer;
+	int result;
+
+	host_sync_reuse(sock);
+	if (dgram) {
+		if (flags & MSG_OOB)					/* udp_sendmsg */
+			return -EOPNOTSUPP;
+		if (message->msg_name) {
+			result = host_check_dgram_address(sock, message->msg_name, message->msg_namelen);
+			if (result)
+				return result;
+		}
+		if (total > HOST_IO_BYTES)
+			return -EMSGSIZE;
+	} else {
+		result = host_stream_send_state(sock);
+		if (result) {
+			if (result == -EPIPE && !(flags & MSG_NOSIGNAL))
+				send_sig(SIGPIPE, current, 0);
+			return result;
+		}
+	}
+	if ((flags & MSG_MORE) || READ_ONCE(socket->cork_on) || READ_ONCE(socket->cork_len)) {
+		mutex_lock(&socket->cork_lock);
+		locked = true;
+		held = socket->cork_len;
+	}
+	if (locked && length && ((flags & MSG_MORE) || socket->cork_on) &&
+	    (dgram ? held + length <= HOST_IO_BYTES : held + length < HOST_IO_BYTES)) {
+		if (dgram && !held && !message->msg_name && sock->state != SS_CONNECTED)
+			result = -EDESTADDRREQ;
+		else
+			result = host_cork_append(sock, message, length);
+		goto out;
+	}
+	if (dgram && locked && held && length && held + length > HOST_IO_BYTES) {
+		result = -EMSGSIZE;
+		goto out;
+	}
+	if (!length && !held && !dgram) {
+		result = 0;
+		goto out;
+	}
+	if (!held) {
+		result = host_ipv6_route_error(sock, message->msg_name, message->msg_namelen);
+		if (result)
+			goto out;
+	}
+	size = held + length;
+	buffer = kvmalloc(max_t(size_t, size, 1), GFP_KERNEL);		/* a zero-length datagram is a datagram (node's test-dgram-send-empty-*): the host gets a valid pointer and length 0 */
+	if (!buffer) {
+		result = -ENOMEM;
+		goto out;
+	}
+	if (held) {
+		memcpy(buffer, socket->cork_buf, held);
+		request.address = socket->cork_alen ? (struct sockaddr *)&socket->cork_addr : (dgram ? message->msg_name : NULL);
+		request.address_length = socket->cork_alen ? socket->cork_alen : (dgram ? message->msg_namelen : 0);
+	}
+	if (!copy_from_iter_full(buffer + held, length, &message->msg_iter)) {
+		kvfree(buffer);
+		result = -EFAULT;
+		goto out;
+	}
+	iov_iter_revert(&message->msg_iter, length);
+	{
+		struct lkl_host_socket_request copy = request;
+
+		copy.buffer = buffer + held;
+		copy.length = length;
+		copy.events = 1; /* guest copy-in */
+		(void)host_call(LKL_HOST_SOCKET_TRACE_COPY, &copy);
+	}
+	/* a stream's held bytes go first: keep sending until at least one byte of THIS call went out (the partial-write contract), else the caller would see 0 */
+	cmsgs = host_cmsg_apply(sock, message, undo);
+	do {
+		request.buffer = buffer + sent;
+		request.length = size - sent;
+		result = host_send_loop(sock, &request, sock_sndtimeo(sock->sk, flags & MSG_DONTWAIT));
+		if (result > 0)
+			sent += result;
+	} while (!dgram && result > 0 && sent < held + (length ? 1 : 0));
+	host_cmsg_restore(sock, undo, cmsgs);
+	if (sent > 0)
+		host_connect_done(sock);
+	if (held) {
+		if (dgram || sent >= held) {
+			socket->cork_len = 0;
+			socket->cork_alen = 0;
+		} else if (sent) {
+			memmove(socket->cork_buf, socket->cork_buf + sent, held - sent);
+			socket->cork_len = held - sent;
+		}
+		if (!socket->cork_len)
+			cancel_delayed_work(&socket->cork_work);
+	}
+	if (result >= 0) {
+		result = dgram ? length : (int)(sent > held ? sent - held : 0);
+		if (result > 0)
+			iov_iter_advance(&message->msg_iter, result);
+	}
+	kvfree(buffer);
+out:
+	if (locked)
+		mutex_unlock(&socket->cork_lock);
+	if (result == -EPIPE && !(flags & MSG_NOSIGNAL))
+		send_sig(SIGPIPE, current, 0);
+	return result;
+}
+
+static int host_recvmsg_impl(struct socket *sock, struct msghdr *message,
+	size_t total, int flags)
+{
+	struct sockaddr_storage local = {0};
+	struct lkl_host_socket_request request = {
+		.handle = host_sk(sock)->handle,
+		.address = message->msg_name,
+		.address_length = message->msg_name ?
+			sizeof(struct sockaddr_storage) : 0,
+		.flags = flags,
+		.local_address = (host_sk(sock)->recv_pktinfo ||
+				  host_sk(sock)->recv_origdst) ? &local : NULL,
+		.local_address_length = sizeof(local),
+		.hoplimit = -1,
+		.tos = -1,
+		.traffic_class = -1,
+	};
+	size_t length = min_t(size_t, total, HOST_IO_BYTES);
+	void *buffer;
+	long timeo;
+	int result;
+
+	host_sync_reuse(sock);
+	if (!length && sock->type != SOCK_DGRAM)
+		return 0;
+	if (length && fault_in_iov_iter_writeable(&message->msg_iter, length))
+		return -EFAULT;
+	buffer = kvmalloc(length, GFP_KERNEL);
+	if (!buffer)
+		return -ENOMEM;
+	request.buffer = buffer;
+	request.length = length;
+	timeo = sock_rcvtimeo(sock->sk, flags & MSG_DONTWAIT);
+	for (unsigned int rounds = 0;;) {
+		result = host_call(LKL_HOST_SOCKET_RECVMSG, &request);
+		/* MSG_ERRQUEUE never blocks (ip_recv_error): the core answers -EAGAIN for it unconditionally, so waiting for READABLE (data pending) would spin forever */
+		if (result != -EAGAIN || (flags & (MSG_DONTWAIT | MSG_ERRQUEUE)))
+			break;
+		result = host_wait(sock, LKL_HOST_SOCKET_READABLE, &timeo);
+		if (result < 0)
+			break;
+		if (result & (LKL_HOST_SOCKET_HANGUP | LKL_HOST_SOCKET_ERROR)) {
+			result = result & LKL_HOST_SOCKET_HANGUP ?
+				0 : -ECONNRESET;
+			break;
+		}
+		result = host_retry_pause(&rounds);
+		if (result)
+			break;
+	}
+	if (result == 0 || result == -EAGAIN) {
+		/* Linux tcp_recvmsg()/udp_recvmsg(): with nothing to copy, a pending sk_err (host_poll parks a reset's error there) beats EOF and EAGAIN */
+		int error = sock_error(sock->sk);
+
+		if (error)
+			result = -error;
+	}
+	if (sock->type == SOCK_STREAM && (result == -ECONNRESET || result == -EPIPE || result == -ECONNABORTED || result == -ETIMEDOUT))
+		host_note_reset(host_sk(sock));
+	if (result >= 0 && length)
+		host_connect_done(sock);			/* data or EOF: the connection completed (see host_connect_done) */
+	if (result == 0 && length && sock->type == SOCK_STREAM) {
+		set_bit(LKL_HS_PEER_EOF, &host_sk(sock)->flags);
+		host_state_update(host_sk(sock));
+	}
+	if (result > 0) {
+		size_t available = min_t(size_t, result, length);
+		size_t copied = copy_to_iter(buffer, available,
+			&message->msg_iter);
+
+		if (copied != available)
+			result = copied ? copied : -EFAULT;
+	}
+	if (result >= 0) {
+		struct lkl_host_socket_request copy = {
+			.handle = request.handle,
+			.address = request.address,
+			.address_length = request.address_length,
+			.buffer = buffer,
+			.length = min_t(size_t, result, length),
+			.option_length = result,
+			.events = 2, /* guest copy-out */
+		};
+
+		(void)host_call(LKL_HOST_SOCKET_TRACE_COPY, &copy);
+	}
+	if (result >= 0) {
+		message->msg_namelen = request.address_length;
+		message->msg_flags = request.result_flags;
+		if (host_sk(sock)->recv_pktinfo && local.ss_family == AF_INET) {
+			struct sockaddr_in *address = (struct sockaddr_in *)&local;
+			struct in_pktinfo info = {
+				.ipi_spec_dst = address->sin_addr,
+				.ipi_addr = address->sin_addr,
+			};
+			struct net_device *dev = ip_dev_find(sock_net(sock->sk),
+				address->sin_addr.s_addr);
+			if (dev) {
+				info.ipi_ifindex = dev->ifindex;
+				dev_put(dev);
+			}
+			if (ipv4_is_loopback(address->sin_addr.s_addr))
+				info.ipi_ifindex = sock_net(sock->sk)->loopback_dev->ifindex;
+			put_cmsg(message, IPPROTO_IP, IP_PKTINFO,
+				sizeof(info), &info);
+		} else if (host_sk(sock)->recv_pktinfo &&
+			   local.ss_family == AF_INET6) {
+			struct sockaddr_in6 *address = (struct sockaddr_in6 *)&local;
+			struct in6_pktinfo info = {
+				.ipi6_addr = address->sin6_addr,
+				.ipi6_ifindex = address->sin6_scope_id,
+			};
+			struct net_device *dev = ipv6_dev_find(sock_net(sock->sk),
+				&address->sin6_addr, NULL);
+			if (dev) {
+				info.ipi6_ifindex = dev->ifindex;
+				dev_put(dev);
+			}
+			put_cmsg(message, IPPROTO_IPV6, IPV6_PKTINFO,
+				sizeof(info), &info);
+		}
+		/* IP_RECVORIGDSTADDR / IPV6_RECVORIGDSTADDR: the destination address and port of the datagram (the same address the
+		 * host's destination control message gave IP_PKTINFO, with the port the guest bound), as a sockaddr. */
+		if (host_sk(sock)->recv_origdst && local.ss_family == AF_INET)
+			put_cmsg(message, IPPROTO_IP, IP_ORIGDSTADDR,
+				sizeof(struct sockaddr_in), &local);
+		else if (host_sk(sock)->recv_origdst && local.ss_family == AF_INET6)
+			put_cmsg(message, IPPROTO_IPV6, IPV6_ORIGDSTADDR,
+				sizeof(struct sockaddr_in6), &local);
+		/* SO_TIMESTAMP / SO_TIMESTAMPNS (the generic socket layer already accepted the option and set the socket flags): the
+		 * host socket has no skb, so the receive time is stamped here. systemd-timesyncd rejects every NTP reply without it
+		 * ("Packet timestamp missing"), i.e. it could never sync from ntp.ubuntu.com. */
+		if (sock_flag(sock->sk, SOCK_RCVTSTAMP)) {
+			if (sock_flag(sock->sk, SOCK_RCVTSTAMPNS)) {
+				struct timespec64 ts;
+
+				ktime_get_real_ts64(&ts);
+				put_cmsg(message, SOL_SOCKET, sock_flag(sock->sk, SOCK_TSTAMP_NEW) ?
+					SO_TIMESTAMPNS_NEW : SO_TIMESTAMPNS_OLD, sizeof(ts), &ts);
+			} else {
+				struct __kernel_old_timeval tv;
+				struct timespec64 ts;
+
+				ktime_get_real_ts64(&ts);
+				tv.tv_sec = ts.tv_sec;
+				tv.tv_usec = ts.tv_nsec / NSEC_PER_USEC;
+				put_cmsg(message, SOL_SOCKET, sock_flag(sock->sk, SOCK_TSTAMP_NEW) ?
+					SO_TIMESTAMP_NEW : SO_TIMESTAMP_OLD, sizeof(tv), &tv);
+			}
+		}
+		if (host_sk(sock)->recv_hoplimit && request.hoplimit >= 0)
+			put_cmsg(message, host_sk(sock)->family == AF_INET ?
+				IPPROTO_IP : IPPROTO_IPV6,
+				host_sk(sock)->family == AF_INET ? IP_TTL :
+				IPV6_HOPLIMIT, sizeof(request.hoplimit),
+				&request.hoplimit);
+		/* IP_RECVTOS / IPV6_RECVTCLASS: the host delivered the TOS / traffic class of the datagram (FreeBSD IP_RECVTOS /
+		 * IPV6_TCLASS control messages), translated to the Linux cmsgs: IP_TOS (one byte) and IPV6_TCLASS (an int). */
+		if (host_sk(sock)->recv_tos && request.tos >= 0) {
+			u8 tos = request.tos;
+
+			put_cmsg(message, IPPROTO_IP, IP_TOS, sizeof(tos), &tos);
+		}
+		if (host_sk(sock)->recv_tclass && request.traffic_class >= 0)
+			put_cmsg(message, IPPROTO_IPV6, IPV6_TCLASS,
+				sizeof(request.traffic_class),
+				&request.traffic_class);
+	}
+	kvfree(buffer);
+	return result;
+}
+
+static int host_ioctl(struct socket *sock, unsigned int command,
+	unsigned long argument)
+{
+	struct lkl_host_socket_request request = {
+		.handle = host_sk(sock)->handle,
+		.command = command,
+	};
+	int value, result;
+
+	if (command != SIOCINQ)
+		return -ENOIOCTLCMD;
+	request.option = &value;
+	result = host_call(LKL_HOST_SOCKET_IOCTL, &request);
+	if (result)
+		return result;
+	return put_user(value, (int __user *)argument);
+}
+
+
+/* ---- the event ring's guest-level hooks: wrappers around the proto_ops entries (HOST_SOCKET_TRACE only; otherwise the table names the _impl functions) ---------------------- */
+#ifdef HOST_SOCKET_TRACE
+#define HT_OP(name) name##_traced
+#define HT_SK(sock) ((sock)->sk)
+static inline unsigned char host_ht_state(struct socket *sock)
+{
+	return sock->sk ? READ_ONCE(sock->sk->sk_state) : 0;
+}
+
+static void host_ht_name(struct socket *sock, unsigned int op, unsigned char before, int rc, unsigned int arg, const struct sockaddr *address, int length)
+{
+	const struct sockaddr_in *name = (const struct sockaddr_in *)address;
+	unsigned int port = 0, addr = 0;
+
+	if (address && length >= (int)sizeof(*name) && name->sin_family == AF_INET) {
+		port = ntohs(name->sin_port);
+		addr = name->sin_addr.s_addr;
+	}
+	HT(op, before, host_ht_state(sock), host_sk(sock)->handle, host_trace_ino(sock->sk), rc, arg, port, addr);
+}
+
+static int host_release_traced(struct socket *sock)
+{
+	unsigned char before = host_ht_state(sock);
+	unsigned long handle = sock->sk ? host_sk(sock)->handle : 0, ino = sock->sk ? host_trace_ino(sock->sk) : 0;
+	int rc = host_release_impl(sock);
+
+	HT(LKL_HT_RELEASE, before, 0, handle, ino, rc, 0, 0, 0);
+	return rc;
+}
+static int host_bind_traced(struct socket *sock, struct sockaddr *address, int length)
+{
+	unsigned char before = host_ht_state(sock);
+	int rc = host_bind_impl(sock, address, length);
+
+	host_ht_name(sock, LKL_HT_BIND, before, rc, 0, address, length);
+	return rc;
+}
+static int host_connect_traced(struct socket *sock, struct sockaddr *address, int length, int flags)
+{
+	unsigned char before = host_ht_state(sock);
+	int rc = host_connect_impl(sock, address, length, flags);
+
+	host_ht_name(sock, LKL_HT_CONNECT, before, rc, flags, address, length);
+	return rc;
+}
+static int host_listen_traced(struct socket *sock, int backlog)
+{
+	unsigned char before = host_ht_state(sock);
+	int rc = host_listen_impl(sock, backlog);
+
+	host_ht_name(sock, LKL_HT_LISTEN, before, rc, backlog, NULL, 0);
+	return rc;
+}
+static int host_accept_traced(struct socket *sock, struct socket *newsock, struct proto_accept_arg *argument)
+{
+	unsigned char before = host_ht_state(sock);
+	int rc = host_accept_impl(sock, newsock, argument);
+
+	if (rc != -EAGAIN)
+		HT(LKL_HT_ACCEPT, before, rc ? 0 : host_ht_state(newsock), host_sk(sock)->handle, host_trace_ino(sock->sk), rc, rc ? 0 : host_sk(newsock)->handle, 0, 0);
+	return rc;
+}
+static int host_getname_traced(struct socket *sock, struct sockaddr *address, int peer)
+{
+	unsigned char before = host_ht_state(sock);
+	int rc = host_getname_impl(sock, address, peer);
+
+	host_ht_name(sock, LKL_HT_GETNAME, before, rc, peer, rc >= 0 ? address : NULL, rc);
+	return rc;
+}
+static int host_shutdown_traced(struct socket *sock, int how)
+{
+	unsigned char before = host_ht_state(sock);
+	int rc = host_shutdown_impl(sock, how);
+
+	host_ht_name(sock, LKL_HT_SHUTDOWN, before, rc, how, NULL, 0);
+	return rc;
+}
+static int host_sendmsg_traced(struct socket *sock, struct msghdr *message, size_t total)
+{
+	unsigned char before = host_ht_state(sock);
+	int rc = host_sendmsg_impl(sock, message, total);
+
+	if (rc < 0 && rc != -EAGAIN)
+		host_ht_name(sock, LKL_HT_SEND_ERR, before, rc, total, NULL, 0);
+	return rc;
+}
+static int host_recvmsg_traced(struct socket *sock, struct msghdr *message, size_t total, int flags)
+{
+	unsigned char before = host_ht_state(sock);
+	int rc = host_recvmsg_impl(sock, message, total, flags);
+
+	if (rc <= 0 && rc != -EAGAIN)			/* EOF (0) and errors: the data-carrying receives are in the host-call events */
+		host_ht_name(sock, LKL_HT_RECV_END, before, rc, flags, NULL, 0);
+	return rc;
+}
+static __poll_t host_poll_traced(struct file *file, struct socket *sock, poll_table *wait)
+{
+	unsigned char before = host_ht_state(sock);
+	__poll_t rc = host_poll_impl(file, sock, wait);
+
+	if (sock->sk && host_sk(sock)->ht_poll_last != (unsigned int)rc + 1) {		/* log a change of the poll answer only */
+		host_sk(sock)->ht_poll_last = (unsigned int)rc + 1;
+		host_ht_name(sock, LKL_HT_POLL, before, 0, (__force unsigned int)rc, NULL, 0);
+	}
+	return rc;
+}
+#else
+#define HT_OP(name) name##_impl
+#endif
+
+static const struct proto_ops host_socket_ops = {
+	.family = PF_INET,
+	.owner = THIS_MODULE,
+	.release = HT_OP(host_release),
+	.bind = HT_OP(host_bind),
+	.connect = HT_OP(host_connect),
+	.socketpair = sock_no_socketpair,
+	.accept = HT_OP(host_accept),
+	.getname = HT_OP(host_getname),
+	.poll = HT_OP(host_poll),
+	.ioctl = host_ioctl,
+	.listen = HT_OP(host_listen),
+	.shutdown = HT_OP(host_shutdown),
+	.setsockopt = host_setsockopt,
+	.getsockopt = host_getsockopt,
+	.sendmsg = HT_OP(host_sendmsg),
+	.recvmsg = HT_OP(host_recvmsg),
+	.mmap = sock_no_mmap,
+};
+
+int lkl_host_socket_create(struct net *net, int family, int type, int protocol,
+	struct socket *sock, int kern)
+{
+	struct lkl_host_socket_request request = {
+		.family = family,
+		.type = type,
+		.protocol = protocol,
+	};
+	int result = host_call(LKL_HOST_SOCKET_CREATE, &request);
+
+	if (result)
+		return result;
+	sock->ops = &host_socket_ops;
+	result = host_attach(net, sock, family, protocol, request.result_handle,
+		kern);
+	if (result) {
+		request.handle = request.result_handle;
+		(void)host_call(LKL_HOST_SOCKET_CLOSE, &request);
+		sock->ops = NULL;
+	}
+	return result;
+}

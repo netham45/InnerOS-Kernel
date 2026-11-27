@@ -1,0 +1,483 @@
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index 179e1cb..ba0c57a 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -66,7 +66,7 @@ LKL_ENTRY_POINTS := lkl_start_kernel lkl_sys_halt lkl_syscall lkl_trigger_irq \
+ 	lkl_cpu_acct_runs_snapshot lkl_cpu_acct_holdhist_snapshot \
+ 	lkl_cpu_acct_phases_snapshot lkl_cpu_acct_ext_runs \
+ 	lkl_cpu_acct_idle_snapshot lkl_cpu_acct_longholds_snapshot \
+-	lkl_cpu_acct_irqs_snapshot lkl_cpu_acct_preempt_snapshot lkl_cpu_acct_slices_snapshot lkl_cpu_spin_configure \
++	lkl_cpu_acct_irqs_snapshot lkl_cpu_acct_preempt_snapshot lkl_cpu_acct_slices_snapshot lkl_external_stuck_snapshot lkl_cpu_lease_peek lkl_cpu_spin_configure \
+ 	lkl_cpu_acct_cputime_enable \
+ 	lkl_external_task_claim_init \
+ 	lkl_external_task_bind lkl_external_task_bind_diagnostic \
+diff --git a/arch/lkl/include/asm/cpu_acct.h b/arch/lkl/include/asm/cpu_acct.h
+index bfc0a2c..a316806 100644
+--- a/arch/lkl/include/asm/cpu_acct.h
++++ b/arch/lkl/include/asm/cpu_acct.h
+@@ -499,6 +499,30 @@ extern u64 lkl_cpu_acct_pte_total;
+  * by the distance to the next such point instead of the end of the hold.
+  */
+ void lkl_cpu_poll_irqs(void);
++/*
++ * Lock-free peek at the lease (patch 0330): who holds it, for how long, and
++ * where the current hold began (return addresses of the outermost
++ * lkl_cpu_get(); symbolize with nm on liblkl.a), plus the task that is
++ * current.  Takes neither the lease nor cpu.lock, so it works when the lease
++ * is wedged.  Values may be stale or torn.
++ */
++struct lkl_cpu_lease_peek {
++	u64 version;
++	u64 owner;		/* host thread id of the owner, 0 = free */
++	u64 count;
++	u64 sleepers, spinners, handoffs;
++	u64 held_ms;		/* age of the current hold */
++	u64 hold_hint;		/* hold kind + 1 declared at the acquire */
++	u64 pc, caller_pc;	/* lkl_cpu_get() return addresses of the hold */
++	u64 switches;		/* task switches inside the hold so far */
++	s32 cur_pid;
++	u32 cur_state;
++	u32 cur_key;
++	u32 pad;
++	char cur_comm[16];
++};
++int lkl_cpu_lease_peek(struct lkl_cpu_lease_peek *out);
++bool lkl_cpu_try_get_nowait(void);
+ bool lkl_cpu_kthread_courtesy_due(void);
+ void lkl_cpu_kthread_courtesy_done(u64 slept_tsc, unsigned int waiters);
+ void lkl_cpu_spin_configure(unsigned int max_spinners, unsigned long long window_tsc);
+diff --git a/arch/lkl/include/asm/external_tasks.h b/arch/lkl/include/asm/external_tasks.h
+index fb22f8d..1139cb1 100644
+--- a/arch/lkl/include/asm/external_tasks.h
++++ b/arch/lkl/include/asm/external_tasks.h
+@@ -5,6 +5,40 @@
+ #include <linux/types.h>
+ #include <linux/refcount.h>
+ 
++
++/*
++ * Stuck / traced external tasks (patch 0330): tasks that are ptraced, stopped
++ * or have a signal pending while not runnable, with the state needed to see
++ * why they never make progress.  Snapshot takes the CPU lease.
++ */
++#define LKL_EXTERNAL_STUCK_MAX 24
++struct lkl_external_stuck_task {
++	s32 pid, tgid, tracer;
++	u32 state;		/* task->__state */
++	u64 jobctl;
++	u32 ptrace;	/* task->ptrace */
++	u32 thread_flags;	/* thread_info flags (low 32 bits) */
++	u32 handle_state;	/* enum lkl_external_task_state */
++	u32 flags;		/* 1 ext_user_active, 2 notifier set, 4 exec_detach_pending,
++				 * 8 wait_cancel_pending, 16 syscall_active, 32 sigpending,
++				 * 64 ext_user_is_syscall */
++	s32 syscall_number;
++	u32 pad;
++	u64 off_ms;	/* time since last switched out (0 = running) */
++	/* ms since the last syscall/fault entry and release of its runner, since
++	 * the last signal-wake kick (0 = never), kicks issued / issued with no
++	 * notifier set, and whether an entry followed the last kick. */
++	u64 enter_ms_ago, release_ms_ago, notify_ms_ago;
++	u32 notify_count, notify_missing, notify_acked, pad2;
++	char comm[16];
++};
++struct lkl_external_stuck {
++	u64 version;
++	u64 scanned, count;
++	u64 lockfree;	/* 1: lease busy, list walked without it */
++	struct lkl_external_stuck_task tasks[LKL_EXTERNAL_STUCK_MAX];
++};
++
+ struct task_struct;
+ struct file;
+ struct lkl_external_task;
+@@ -13,6 +47,8 @@ struct lkl_external_wait_result;
+ struct lkl_external_exec_result;
+ 
+ int lkl_external_tasks_init(struct task_struct *host0);
++int lkl_external_stuck_snapshot(struct lkl_external_stuck *out,
++				unsigned int min_off_ms);
+ void lkl_external_tasks_cleanup(void);
+ struct task_struct *lkl_external_syscall_task(bool new_process, int *error);
+ void lkl_external_signal_wake(struct task_struct *task);
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+index 9ca58cb..49185c8 100644
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -1544,6 +1544,58 @@ void lkl_cpu_acct_life_add(enum lkl_cpu_acct_life which, u64 cycles)
+ 	}
+ }
+ 
++int lkl_cpu_lease_peek(struct lkl_cpu_lease_peek *out)
++{
++	struct thread_info *ti;
++	struct task_struct *task;
++	unsigned int i;
++	u64 start;
++
++	if (!out)
++		return -EINVAL;
++	memset(out, 0, sizeof(*out));
++	out->version = 1;
++	out->owner = (u64)READ_ONCE(cpu.owner);
++	out->count = READ_ONCE(cpu.count);
++	out->sleepers = READ_ONCE(cpu.sleepers);
++	out->spinners = READ_ONCE(cpu.spinners);
++	out->handoffs = READ_ONCE(cpu.handoffs);
++	out->hold_hint = READ_ONCE(cpu.acct_hint);
++	out->pc = READ_ONCE(cpu.acct_pc);
++	out->caller_pc = READ_ONCE(cpu.acct_caller_pc);
++	out->switches = READ_ONCE(cpu_acct_hold_switches);
++	start = READ_ONCE(cpu.acct_start);
++	if (out->owner && start) {
++		u64 now = lkl_cpu_acct_tsc();
++
++		out->held_ms = now > start ?
++			lkl_tsc_cycles_to_ns(now - start) / 1000000 : 0;
++	}
++	ti = READ_ONCE(_current_thread_info);
++	task = ti ? READ_ONCE(ti->task) : NULL;
++	if (task) {
++		out->cur_pid = READ_ONCE(task->pid);
++		out->cur_state = READ_ONCE(task->__state);
++		out->cur_key = READ_ONCE(task->thread.acct_key);
++		for (i = 0; i < sizeof(out->cur_comm) - 1; i++)
++			out->cur_comm[i] = READ_ONCE(task->comm[i]);
++	}
++	return 0;
++}
++
++/*
++ * Non-blocking lease acquire (patch 0330): true with the lease held (release
++ * with lkl_cpu_put()), false when it is busy or shut down.  Only the short
++ * cpu.lock mutex is taken.
++ */
++bool lkl_cpu_try_get_nowait(void)
++{
++	int ret = __cpu_try_get_lock(1, false, false);
++
++	__cpu_try_get_unlock(ret, 1);
++	return ret == 1;
++}
++
+ void lkl_cpu_poll_irqs(void)
+ {
+ 	if (likely(!READ_ONCE(cpu.irqs_pending)) || irqs_disabled() ||
+diff --git a/arch/lkl/kernel/ext_user/ptrace.c b/arch/lkl/kernel/ext_user/ptrace.c
+index fca6cfd..b9d9e13 100644
+--- a/arch/lkl/kernel/ext_user/ptrace.c
++++ b/arch/lkl/kernel/ext_user/ptrace.c
+@@ -365,3 +365,26 @@ long arch_ptrace(struct task_struct *child, long request, unsigned long addr,
+ 		return ptrace_request(child, request, addr, data);
+ 	}
+ }
++
++/*
++ * Diagnostic trace of ptrace stops/resumes of external tasks (patch 0330).
++ * phase: 0 stop entry, 1 resumed after the stop, 2 traceme, 3 attach/seize,
++ * 4 resume request (PTRACE_CONT/SYSCALL/...).  Compiled out of lean builds.
++ */
++void lkl_ext_user_ptrace_note(struct task_struct *task, int phase,
++			      long a, long b)
++{
++#if defined(LKL_EXT_DIAGNOSTIC) && LKL_EXT_DIAGNOSTIC
++	if (!task || !task->thread.ext_user_task)
++		return;
++	pr_emerg("ext_user_diag stage=ptrace_note phase=%d pid=%d comm=%s state=%#x jobctl=%#lx ptrace=%#x tracer=%d a=%ld b=%ld active=%d syscall=%d sigpending=%d\n",
++		 phase, task_pid_vnr(task), task->comm,
++		 (unsigned int)READ_ONCE(task->__state), task->jobctl,
++		 task->ptrace, task->ptrace && task->parent ?
++		 task_pid_vnr(task->parent) : 0, a, b,
++		 task->thread.ext_user_active, task->thread.ext_user_is_syscall,
++		 test_tsk_thread_flag(task, TIF_SIGPENDING));
++#else
++	(void)task; (void)phase; (void)a; (void)b;
++#endif
++}
+diff --git a/arch/lkl/kernel/external_tasks.c b/arch/lkl/kernel/external_tasks.c
+index bb735e1..ff60ccc 100644
+--- a/arch/lkl/kernel/external_tasks.c
++++ b/arch/lkl/kernel/external_tasks.c
+@@ -39,6 +39,7 @@
+ #include <linux/syscall_user_dispatch.h>
+ #include <linux/task_work.h>
+ #include <linux/uio.h>
++#include <asm/vdso.h>
+ #include <linux/user_events.h>
+ #include <linux/wait.h>
+ #include <linux/xarray.h>
+@@ -260,6 +261,9 @@ struct lkl_external_task {
+ #endif
+ 	struct lkl_external_vfork *vfork_parent, *vfork_child;
+ 	bool exec_detach_pending;
++	/* Patch 0330: signal-wake notifier calls (kick of the native runner). */
++	u64 notify_tsc;
++	u32 notify_count, notify_missing;
+ 	bool syscall_active;
+ 	s32 syscall_number;
+ 	u64 syscall_arguments[6];
+@@ -4729,6 +4733,104 @@ int lkl_external_task_set_signal_notifier(struct lkl_external_task *handle,
+ 	return 0;
+ }
+ 
++/*
++ * Patch 0330: report external tasks that are ptraced, stopped or hold a
++ * pending signal while not runnable (or have been off a core for at least
++ * @min_off_ms), so an unkillable / never-stopping tracee can be named from the
++ * periodic dump.
++ */
++int lkl_external_stuck_snapshot(struct lkl_external_stuck *out,
++				unsigned int min_off_ms)
++{
++	struct lkl_external_task *handle;
++	bool locked;
++	unsigned int guard = 0;
++
++	if (!out)
++		return -EINVAL;
++	/*
++	 * Never wait for the lease: this exists to report a wedged system.  If
++	 * it is busy walk the task list without it (the holder cannot change
++	 * the list while it is stuck; a racing change can only make the
++	 * snapshot stale, see lkl_cpu_lease_peek()).
++	 */
++	locked = lkl_cpu_try_get_nowait();
++	memset(out, 0, sizeof(*out));
++	out->version = 1;
++	out->lockfree = !locked;
++	list_for_each_entry(handle, &external_tasks, list) {
++		struct task_struct *t = handle->task;
++
++		if (++guard > 65536 || handle->magic != LKL_EXT_MAGIC)
++			break;
++		struct lkl_external_stuck_task *e;
++		u32 state;
++		bool pending, traced;
++		u64 off_ms = 0;
++
++		if (!t || READ_ONCE(t->exit_state))
++			continue;
++		out->scanned++;
++		state = READ_ONCE(t->__state);
++		if (!state)
++			continue;
++		pending = test_tsk_thread_flag(t, TIF_SIGPENDING);
++		traced = t->ptrace || (t->jobctl & (JOBCTL_STOP_PENDING |
++			JOBCTL_TRAP_MASK | JOBCTL_STOPPED | JOBCTL_TRACED));
++		if (!traced && !pending)
++			continue;
++		if (t->thread.acct_off_start) {
++			u64 now = lkl_cpu_acct_tsc();
++
++			if (now > t->thread.acct_off_start)
++				off_ms = lkl_tsc_cycles_to_ns(
++					now - t->thread.acct_off_start) / 1000000;
++		}
++		if (!t->ptrace && off_ms < min_off_ms)
++			continue;
++		if (out->count >= LKL_EXTERNAL_STUCK_MAX)
++			continue;
++		e = &out->tasks[out->count++];
++		e->pid = task_pid_vnr(t);
++		e->tgid = task_tgid_vnr(t);
++		e->tracer = t->ptrace && t->parent ? task_pid_vnr(t->parent) : 0;
++		e->state = state;
++		e->jobctl = t->jobctl;
++		e->ptrace = t->ptrace;
++		e->thread_flags = (u32)task_thread_info(t)->flags;
++		e->handle_state = handle->state;
++		e->flags = (t->thread.ext_user_active ? 1 : 0) |
++			(READ_ONCE(handle->notifier) ? 2 : 0) |
++			(handle->exec_detach_pending ? 4 : 0) |
++			(handle->wait_cancel_pending ? 8 : 0) |
++			(handle->syscall_active ? 16 : 0) | (pending ? 32 : 0) |
++			(t->thread.ext_user_is_syscall ? 64 : 0);
++		e->syscall_number = handle->syscall_number;
++		e->off_ms = off_ms;
++		{
++			u64 now = lkl_cpu_acct_tsc();
++			u64 enter = handle->acct_stamps.enter_tsc;
++			u64 rel = handle->acct_stamps.released_tsc;
++			u64 note = handle->notify_tsc;
++
++			e->enter_ms_ago = enter && now > enter ?
++				lkl_tsc_cycles_to_ns(now - enter) / 1000000 : 0;
++			e->release_ms_ago = rel && now > rel ?
++				lkl_tsc_cycles_to_ns(now - rel) / 1000000 : 0;
++			e->notify_ms_ago = note && now > note ?
++				lkl_tsc_cycles_to_ns(now - note) / 1000000 : 0;
++			e->notify_count = handle->notify_count;
++			e->notify_missing = handle->notify_missing;
++			/* The runner re-entered after the last kick. */
++			e->notify_acked = note && enter >= note;
++		}
++		memcpy(e->comm, t->comm, sizeof(e->comm));
++	}
++	if (locked)
++		lkl_cpu_put();
++	return 0;
++}
++
+ void lkl_external_signal_wake(struct task_struct *task)
+ {
+ 	struct lkl_external_task *handle;
+@@ -4742,8 +4844,13 @@ void lkl_external_signal_wake(struct task_struct *task)
+ 			continue;
+ 		notifier = READ_ONCE(handle->notifier);
+ 		opaque = handle->notifier_opaque;
+-		if (notifier)
++		handle->notify_tsc = lkl_cpu_acct_tsc();
++		if (notifier) {
++			handle->notify_count++;
+ 			notifier(opaque);
++		} else {
++			handle->notify_missing++;
++		}
+ 		return;
+ 	}
+ }
+diff --git a/kernel/ptrace.c b/kernel/ptrace.c
+index d5f89f9..b24152f 100644
+--- a/kernel/ptrace.c
++++ b/kernel/ptrace.c
+@@ -36,6 +36,14 @@
+ 
+ #include <asm/syscall.h>	/* for syscall_get_* */
+ 
++#ifdef CONFIG_LKL_EXT_USER
++void lkl_ext_user_ptrace_note(struct task_struct *task, int phase, long a,
++			      long b);
++#else
++static inline void lkl_ext_user_ptrace_note(struct task_struct *task, int phase,
++					    long a, long b) { }
++#endif
++
+ /*
+  * Access another process' address space via ptrace.
+  * Source/target buffer must be kernel space,
+@@ -413,6 +421,8 @@ static int ptrace_attach(struct task_struct *task, long request,
+ 	bool seize = (request == PTRACE_SEIZE);
+ 	int retval;
+ 
++	lkl_ext_user_ptrace_note(task, 3, request, task_pid_vnr(current));
++
+ 	if (seize) {
+ 		if (addr != 0)
+ 			return -EIO;
+@@ -488,6 +498,8 @@ static int ptrace_traceme(void)
+ {
+ 	int ret = -EPERM;
+ 
++	lkl_ext_user_ptrace_note(current, 2, 0, 0);
++
+ 	write_lock_irq(&tasklist_lock);
+ 	/* Are we already being traced? */
+ 	if (!current->ptrace) {
+@@ -823,6 +835,7 @@ static long ptrace_get_rseq_configuration(struct task_struct *task,
+ static int ptrace_resume(struct task_struct *child, long request,
+ 			 unsigned long data)
+ {
++	lkl_ext_user_ptrace_note(child, 4, request, data);
+ 	if (!valid_signal(data))
+ 		return -EIO;
+ 
+diff --git a/kernel/signal.c b/kernel/signal.c
+index fe3cfe1..c321040 100644
+--- a/kernel/signal.c
++++ b/kernel/signal.c
+@@ -2299,6 +2299,14 @@ void lkl_external_signal_notify_cld(void)
+  * with.  If the code did not stop because the tracer is gone,
+  * the stop signal remains unchanged unless clear_code.
+  */
++#ifdef CONFIG_LKL_EXT_USER
++void lkl_ext_user_ptrace_note(struct task_struct *task, int phase, long a,
++			      long b);
++#else
++static inline void lkl_ext_user_ptrace_note(struct task_struct *task, int phase,
++					    long a, long b) { }
++#endif
++
+ static int ptrace_stop(int exit_code, int why, unsigned long message,
+ 		       kernel_siginfo_t *info)
+ 	__releases(&current->sighand->siglock)
+@@ -2424,8 +2432,10 @@ static int ptrace_stop(int exit_code, int why, unsigned long message,
+ 	cgroup_enter_frozen();
+ 	if (!IS_ENABLED(CONFIG_PREEMPT_RT))
+ 		preempt_enable_no_resched();
++	lkl_ext_user_ptrace_note(current, 0, exit_code, why);
+ 	schedule();
+ 	cgroup_leave_frozen(true);
++	lkl_ext_user_ptrace_note(current, 1, current->exit_code, why);
+ 
+ 	/*
+ 	 * We are back.  Now reacquire the siglock before touching
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index 29cf9f6..5a4733d 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -607,6 +607,65 @@ struct lkl_cpu_acct_slices {
+ };
+ int lkl_cpu_acct_slices_snapshot(struct lkl_cpu_acct_slices *out);
+ void lkl_cpu_acct_cputime_enable(int on);
++#define LKL_CPU_LEASE_PEEK_DECLARED_BY_KERNEL 1
++/*
++ * Lock-free peek at the lease (patch 0330): who holds it, for how long, and
++ * where the current hold began (return addresses of the outermost
++ * lkl_cpu_get(); symbolize with nm on liblkl.a), plus the task that is
++ * current.  Takes neither the lease nor cpu.lock, so it works when the lease
++ * is wedged.  Values may be stale or torn.
++ */
++struct lkl_cpu_lease_peek {
++	uint64_t version;
++	uint64_t owner;		/* host thread id of the owner, 0 = free */
++	uint64_t count;
++	uint64_t sleepers, spinners, handoffs;
++	uint64_t held_ms;		/* age of the current hold */
++	uint64_t hold_hint;		/* hold kind + 1 declared at the acquire */
++	uint64_t pc, caller_pc;	/* lkl_cpu_get() return addresses of the hold */
++	uint64_t switches;		/* task switches inside the hold so far */
++	int32_t cur_pid;
++	uint32_t cur_state;
++	uint32_t cur_key;
++	uint32_t pad;
++	char cur_comm[16];
++};
++int lkl_cpu_lease_peek(struct lkl_cpu_lease_peek *out);
++#define LKL_EXTERNAL_STUCK_DECLARED_BY_KERNEL 1
++/*
++ * Stuck / traced external tasks (patch 0330): tasks that are ptraced, stopped
++ * or have a signal pending while not runnable, with the state needed to see
++ * why they never make progress.  Snapshot takes the CPU lease.
++ */
++#define LKL_EXTERNAL_STUCK_MAX 24
++struct lkl_external_stuck_task {
++	int32_t pid, tgid, tracer;
++	uint32_t state;		/* task->__state */
++	uint64_t jobctl;
++	uint32_t ptrace;	/* task->ptrace */
++	uint32_t thread_flags;	/* thread_info flags (low 32 bits) */
++	uint32_t handle_state;	/* enum lkl_external_task_state */
++	uint32_t flags;		/* 1 ext_user_active, 2 notifier set, 4 exec_detach_pending,
++				 * 8 wait_cancel_pending, 16 syscall_active, 32 sigpending,
++				 * 64 ext_user_is_syscall */
++	int32_t syscall_number;
++	uint32_t pad;
++	uint64_t off_ms;	/* time since last switched out (0 = running) */
++	/* ms since the last syscall/fault entry and release of its runner, since
++	 * the last signal-wake kick (0 = never), kicks issued / issued with no
++	 * notifier set, and whether an entry followed the last kick. */
++	uint64_t enter_ms_ago, release_ms_ago, notify_ms_ago;
++	uint32_t notify_count, notify_missing, notify_acked, pad2;
++	char comm[16];
++};
++struct lkl_external_stuck {
++	uint64_t version;
++	uint64_t scanned, count;
++	uint64_t lockfree;	/* 1: lease busy, list walked without it */
++	struct lkl_external_stuck_task tasks[LKL_EXTERNAL_STUCK_MAX];
++};
++int lkl_external_stuck_snapshot(struct lkl_external_stuck *out,
++				unsigned int min_off_ms);
+ 
+ /*
+  * Lease spinners (patch 0321): at most max_spinners threads spin on the lease

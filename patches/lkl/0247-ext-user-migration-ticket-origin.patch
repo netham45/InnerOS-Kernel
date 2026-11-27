@@ -1,0 +1,62 @@
+From: Native migration ticket origin
+Subject: [PATCH] ext-user: park only real migration PTE invalidations
+
+LKL allocates thread_info with kmalloc, not GFP_ZERO. Initialize the new
+migration-ticket pointer before any fork or attach can use the task. A
+MMU_NOTIFY_CLEAR also occurs when fork-child population rehomes a block;
+mark only reverse-map migration's notifier range and require that marker
+before PARK. Reconciliation's own rehome is never another migration.
+
+--- a/arch/lkl/kernel/threads.c
++++ b/arch/lkl/kernel/threads.c
+@@ -18,7 +18,8 @@ static int init_ti(struct thread_info *ti)
+ 	ti->dead = false;
+ 	ti->prev_sched = NULL;
+ 	ti->fiber = NULL;
+ 	ti->tid = 0;
++	ti->ext_migration_ticket = NULL;
+ 
+ 	return 0;
+ }
+--- a/arch/lkl/include/asm/ext_user_mm.h
++++ b/arch/lkl/include/asm/ext_user_mm.h
+@@ -21,6 +21,7 @@ struct vm_area_struct;
+  */
+ #define LKL_EXT_USER_LAYOUT_GRANULE	(16UL * 1024)
+ #define LKL_EXT_USER_GROUP_PAGES	4U
++#define LKL_EXT_USER_MIGRATION_INVALIDATION	(1U << 1)
+ 
+ struct lkl_ext_user_migration_ticket {
+ 	struct list_head entries;
+--- a/mm/rmap.c
++++ b/mm/rmap.c
+@@ -2049,7 +2049,13 @@ static bool try_to_migrate_one(struct folio *folio, struct vm_area_struct *vma,
+ 	 * try_to_unmap() must hold a reference on the page.
+ 	 */
+ 	range.end = vma_address_end(&pvmw);
+-	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, vma->vm_mm,
++	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR,
++#ifdef CONFIG_LKL_EXT_USER
++			LKL_EXT_USER_MIGRATION_INVALIDATION,
++#else
++			0,
++#endif
++			vma->vm_mm,
+ 				address, range.end);
+ 	if (folio_test_hugetlb(folio)) {
+ 		/*
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -2012,8 +2012,10 @@ static int lkl_ext_user_invalidate_notifier(struct mmu_notifier *mn,
+ 	error = lkl_ext_user_flush_mm(range->mm);
+ 	if (error || lkl_ext_user_range_preserves_frames(range))
+ 		return error;
+-	if (range->event == MMU_NOTIFY_CLEAR &&
+-	    current_thread_info()->ext_migration_ticket)
++	if (range->event == MMU_NOTIFY_CLEAR &&
++	    (range->flags & LKL_EXT_USER_MIGRATION_INVALIDATION) &&
++	    current_thread_info()->ext_migration_ticket &&
++	    !current_thread_info()->ext_migration_ticket->reconciling)
+ 		return lkl_ext_user_migration_park(range->mm, start, end);
+ 	/* rmap migration may call us without mmap_lock. The native projection
+ 	 * must be revoked before PTE mutation; conservatively retire code too.

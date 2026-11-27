@@ -1,0 +1,10 @@
+[
+  {"name": "A", "port": 2222, "key": "/root/lkl-freebsd/vm/id_ed25519", "known_hosts": "/root/lkl-freebsd/vm/known_hosts"},
+  {"name": "B", "port": 2232, "key": "/root/lkl-freebsd-sshlogin/vm/id_ed25519", "known_hosts": "/root/lkl-freebsd-sshlogin/vm/known_hosts"},
+  {"name": "C", "port": 2242, "key": "/root/lkl-freebsd-c/vm/id_ed25519", "known_hosts": "/root/lkl-freebsd-c/vm/known_hosts"},
+  {"name": "D", "port": 2252, "key": "/root/lkl-freebsd-d/vm/id_ed25519", "known_hosts": "/root/lkl-freebsd-d/vm/known_hosts"},
+  {"name": "E", "port": 2262, "key": "/root/lkl-freebsd-e/vm/id_ed25519", "known_hosts": "/root/lkl-freebsd-e/vm/known_hosts"},
+  {"name": "F", "port": 2272, "key": "/root/lkl-freebsd-f/vm/id_ed25519", "known_hosts": "/root/lkl-freebsd-f/vm/known_hosts"},
+  {"name": "G", "port": 2282, "user": "ubuntu", "key": "/root/lkl-freebsd-g/vm/id_ed25519", "known_hosts": "/etc/lkl-host-free-native-g.known_hosts"},
+  {"name": "H", "port": 2292, "key": "/root/lkl-freebsd-h/vm/id_ed25519", "known_hosts": "/root/lkl-freebsd-h/vm/known_hosts"}
+]

@@ -1,0 +1,159 @@
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -93,6 +93,8 @@
+ 	unsigned long stack_end;
+ 	unsigned long populated_floor;
+ 	struct xarray blocks;
++	/* Per-4KiB slots already committed to the native projection. */
++	struct xarray projected;
+ 	atomic64_t copy_moves;
+ 	atomic64_t shared_move_rejects;
+ 	atomic64_t uaccess_generation;
+@@ -625,6 +627,7 @@
+ 	mutex_init(&context->blocks_mutex);
+ 	mutex_init(&context->stack_window_mutex);
+ 	xa_init(&context->blocks);
++	xa_init(&context->projected);
+ 	atomic_set(&context->metadata_refusal_logged, 0);
+ 	atomic_set(&context->code_grant_omission_logged, 0);
+ 	atomic_set(&context->pending_ops, 0);
+@@ -668,6 +671,7 @@
+ 	xa_for_each(&context->blocks, index, block)
+ 		lkl_ext_user_block_free(block);
+ 	xa_destroy(&context->blocks);
++	xa_destroy(&context->projected);
+ 	mm->context.ext_user = NULL;
+ 	kfree(context);
+ }
+@@ -1569,6 +1573,58 @@
+ 	return error ? error : -EIO;
+ }
+ 
++/* Reconcile Linux PTE changes only for slots that a fault or translator
++ * source read has actually projected. MMU notifier callbacks also run on cold
++ * Linux PTEs; deriving a MAP from those PTEs would reintroduce eager mapping.
++ * Publish first, then record the exact native slots. A ledger allocation error
++ * tears down the entire native mm rather than leaving an untracked mapping.
++ */
++static int lkl_ext_user_project_ops(struct mm_struct *mm,
++	const struct lkl_ext_user_projection *ops, u32 count)
++{
++	struct lkl_ext_mm *context = mm->context.ext_user;
++	u32 index;
++	int error;
++
++	error = lkl_ext_user_projection_ops->project(context->vmspace,
++		ops, count);
++	if (error)
++		return error;
++	for (index = 0; index < count; index++) {
++		const struct lkl_ext_user_projection *op = &ops[index];
++		unsigned long addr, end;
++
++		if (op->kind != LKL_EXT_USER_PROJECT_MAP &&
++		    op->kind != LKL_EXT_USER_PROJECT_UNMAP)
++			continue;
++		addr = op->address;
++		end = addr + op->length;
++		for (; addr < end; addr += PAGE_SIZE) {
++			unsigned long key = lkl_ext_user_block_key(addr);
++			unsigned long previous = xa_to_value(
++				xa_load(&context->projected, key));
++			unsigned long bit = BIT((addr %
++				LKL_EXT_USER_LAYOUT_GRANULE) >> PAGE_SHIFT);
++			unsigned long next = op->kind ==
++				LKL_EXT_USER_PROJECT_MAP ?
++				previous | bit : previous & ~bit;
++			void *result;
++
++			if (next == previous)
++				continue;
++			if (!next) {
++				xa_erase(&context->projected, key);
++				continue;
++			}
++			result = xa_store(&context->projected, key,
++				xa_mk_value(next), GFP_KERNEL);
++			if (xa_is_err(result))
++				return xa_err(result);
++		}
++	}
++	return 0;
++}
++
+ int lkl_ext_user_flush_mm(struct mm_struct *mm)
+ {
+ 	struct lkl_ext_mm *context = mm->context.ext_user;
+@@ -1579,8 +1635,8 @@
+ 	if (context->failed || context->dying || !context->vmspace ||
+ 	    !lkl_ext_user_projection_ops)
+ 		return context->failed ? -EIO : context->vmspace ? -ESHUTDOWN : 0;
+-	error = lkl_ext_user_projection_ops->project(context->vmspace,
+-		context->pending, context->pending_count);
++	error = lkl_ext_user_project_ops(mm, context->pending,
++		context->pending_count);
+ 	if (error)
+ 		return lkl_ext_user_fail_mm(mm, error);
+ 	context->pending_count = 0;
+@@ -3191,6 +3247,12 @@
+ 			}
+ 			goto next;
+ 		}
++		/* A cold Linux PTE is not a reason to create a native mapping.
++		 * Keep migration/protection reconcile scoped to committed slots.
++		 */
++		if (!xa_load(&context->projected,
++			       lkl_ext_user_block_key(base)))
++			goto next;
+ 		/* Preserve the previous per-slot lookup, but publish the entire
+ 		 * range in projection batches rather than one host call per block.
+ 		 */
+@@ -3257,6 +3319,10 @@
+ 		return -ENOMEM;
+ 	}
+ 	while (base < end) {
++		/* Executable file writes cannot make a cold VMA native-resident. */
++		if (!xa_load(&context->projected,
++			       lkl_ext_user_block_key(base)))
++			goto next;
+ 		for (slot = 0; slot < LKL_EXT_USER_ANON_QUARTET_PAGES; ++slot) {
+ 			unsigned long address = base + slot * PAGE_SIZE;
+ 			struct lkl_ext_user_projection op;
+@@ -3280,8 +3346,7 @@
+ 				continue;
+ 			}
+ 			if (count == LKL_EXT_USER_PENDING_PROJECTIONS) {
+-				error = lkl_ext_user_projection_ops->project(
+-					context->vmspace, ops, count);
++				error = lkl_ext_user_project_ops(mm, ops, count);
+ 				if (error) {
+ 					error = lkl_ext_user_fail_mm(mm, error);
+ 					goto out;
+@@ -3290,6 +3355,7 @@
+ 			}
+ 			ops[count++] = op;
+ 		}
++next:
+ 		if (base > ULONG_MAX - LKL_EXT_USER_LAYOUT_GRANULE)
+ 			break;
+ 		base += LKL_EXT_USER_LAYOUT_GRANULE;
+@@ -3298,8 +3364,7 @@
+ 		error = 0;
+ 		goto out;
+ 	}
+-	error = lkl_ext_user_projection_ops->project(context->vmspace,
+-							   ops, count);
++	error = lkl_ext_user_project_ops(mm, ops, count);
+ 	if (error)
+ 		error = lkl_ext_user_fail_mm(mm, error);
+ out:
+@@ -3400,8 +3465,7 @@
+ 	}
+ 	error = lkl_ext_user_flush_mm(mm);
+ 	if (!error)
+-		error = lkl_ext_user_projection_ops->project(context->vmspace,
+-			operations, count);
++		error = lkl_ext_user_project_ops(mm, operations, count);
+ fail:
+ 	mmap_read_unlock(mm);
+ 	return error ? lkl_ext_user_fail_mm(mm, error) : 0;

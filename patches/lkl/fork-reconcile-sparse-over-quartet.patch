@@ -1,0 +1,154 @@
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -9,6 +9,7 @@
+ #include <linux/highmem.h>
+ #include <linux/delay.h>
+ #include <linux/dcache.h>
++#include <linux/init.h>
+ #include <linux/jiffies.h>
+ #include <linux/list.h>
+ #include <linux/migrate.h>
+@@ -3298,6 +3299,20 @@
+ 	return true;
+ }
+ 
++/*
++ * Keep all fork repair/promotion/publication work, but find native-visible
++ * quartets through the existing ledgers instead of walking cold holes.
++ */
++static bool lkl_ext_user_fork_sparse_reconcile __read_mostly;
++
++static int __init lkl_ext_user_fork_sparse_reconcile_setup(char *str)
++{
++	lkl_ext_user_fork_sparse_reconcile = str && str[0] == '1';
++	return 1;
++}
++__setup("lkl_fork_sparse_reconcile=",
++	lkl_ext_user_fork_sparse_reconcile_setup);
++
+ void lkl_ext_user_fork_batch_begin(struct mm_struct *oldmm)
+ {
+ 	struct lkl_ext_mm *context;
+@@ -3310,7 +3325,8 @@
+ }
+ 
+ static int lkl_ext_user_block_reconcile_nf(struct mm_struct *mm,
+-	unsigned long start, unsigned long end, bool flush, bool fork);
++	unsigned long start, unsigned long end, bool flush, bool fork,
++	bool sparse);
+ 
+ /* Close the batch: reconcile the deferred ranges, then ONE flush. */
+ int lkl_ext_user_fork_batch_end(struct mm_struct *oldmm)
+@@ -3333,7 +3349,8 @@
+ 	for (i = 0; !error && i < n; i++)
+ 		error = lkl_ext_user_block_reconcile_nf(oldmm,
+ 			context->fork_ranges[i].start,
+-			context->fork_ranges[i].end, false, true);
++			context->fork_ranges[i].end, false, true,
++			READ_ONCE(lkl_ext_user_fork_sparse_reconcile));
+ 	if (!error)
+ 		error = lkl_ext_user_flush_mm(oldmm);
+ 	/* ENOMEM during projection is a fork failure, not a reason to kill the
+@@ -4628,8 +4645,44 @@
+ 	return writable && shared;
+ }
+ 
++/*
++ * Re-search after each iteration: rehome/flush can replace owners or change
++ * the projected ledger. Fork's first pass needs owner OR projected entries
++ * for quartet revocation, not merely the owners needed by ordinary repair.
++ * Pending ops are not fully represented by those ledgers; that first pass
++ * stays dense whenever pending_count is nonzero. Publication needs the union.
++ *
++ * xa_find() takes its own RCU lock. As with the dense walk, mmap_lock and
++ * blocks_mutex (second pass only) protect the actual work, not this search.
++ */
++static bool lkl_ext_user_reconcile_next(struct lkl_ext_mm *context,
++	unsigned long *address, unsigned long end, bool projected,
++	struct lkl_ext_user_block **block)
++{
++	unsigned long first = lkl_ext_user_block_key(*address);
++	unsigned long owner = first;
++	unsigned long native = first;
++	unsigned long last = lkl_ext_user_block_key(end - 1);
++	bool have_native = false;
++
++	*block = xa_find(&context->blocks, &owner, last, XA_PRESENT);
++	/* An owner at the cursor is already the earliest possible candidate. */
++	if (projected && (!*block || owner != first))
++		have_native = xa_find(&context->projected, &native, last,
++				      XA_PRESENT) != NULL;
++	if (!*block && !have_native)
++		return false;
++	if (have_native && (!*block || native < owner)) {
++		owner = native;
++		*block = NULL;
++	}
++	*address = owner * LKL_EXT_USER_LAYOUT_GRANULE;
++	return true;
++}
++
+ static int lkl_ext_user_block_reconcile_nf(struct mm_struct *mm,
+-	unsigned long start, unsigned long end, bool flush, bool fork)
++	unsigned long start, unsigned long end, bool flush, bool fork,
++	bool sparse)
+ {
+ 	struct lkl_ext_mm *context = mm->context.ext_user;
+ 	unsigned long base = ALIGN_DOWN(start, LKL_EXT_USER_LAYOUT_GRANULE);
+@@ -4641,8 +4694,15 @@
+ 	 * notifier, so never invoke it while holding that mutex.
+ 	 */
+ 	for (cursor = base; cursor < end;) {
+-		struct lkl_ext_user_block *block =
+-			lkl_ext_user_block_find(mm, cursor);
++		struct lkl_ext_user_block *block;
++
++		if (sparse && !(fork && context->pending_count)) {
++			if (!lkl_ext_user_reconcile_next(context, &cursor, end,
++							fork, &block))
++				break;
++		} else {
++			block = lkl_ext_user_block_find(mm, cursor);
++		}
+ 
+ 		if (fork) {
+ 			bool owner_mapped = block && READ_ONCE(block->mapped);
+@@ -4704,17 +4764,24 @@
+ 
+ 	mutex_lock(&context->blocks_mutex);
+ 	while (base < end) {
+-		struct lkl_ext_user_block *block =
+-			lkl_ext_user_block_find(mm, base);
++		struct lkl_ext_user_block *block;
+ 		struct lkl_ext_user_migration_ticket *ticket =
+ 			current_thread_info()->ext_migration_ticket;
+ 		struct lkl_ext_user_ticket_mm *ticket_mm =
+ 			ticket && ticket->reconciling ?
+ 			lkl_ext_user_ticket_mm(mm) : NULL;
+-		struct lkl_ext_user_ticket_range *changed =
+-			ticket_mm ? lkl_ext_user_ticket_range(ticket_mm, base) :
+-			NULL;
++		struct lkl_ext_user_ticket_range *changed;
+ 		unsigned int i;
++
++		if (sparse) {
++			if (!lkl_ext_user_reconcile_next(context, &base, end,
++							true, &block))
++				break;
++		} else {
++			block = lkl_ext_user_block_find(mm, base);
++		}
++		changed = ticket_mm ?
++			lkl_ext_user_ticket_range(ticket_mm, base) : NULL;
+ 
+ 		if (block && !READ_ONCE(block->mapped) &&
+ 		    !lkl_ext_user_block_has_present_pte(mm, base)) {
+@@ -4825,7 +4892,7 @@
+ static int lkl_ext_user_block_reconcile(struct mm_struct *mm,
+ 	unsigned long start, unsigned long end)
+ {
+-	return lkl_ext_user_block_reconcile_nf(mm, start, end, true, false);
++	return lkl_ext_user_block_reconcile_nf(mm, start, end, true, false, false);
+ }
+ 
+ /* A new VMA can occupy an owner ghost without causing a native fault.

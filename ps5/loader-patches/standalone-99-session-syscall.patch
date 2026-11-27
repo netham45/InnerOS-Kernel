@@ -1,0 +1,216 @@
+diff -r s15base/include/loader_session1060.h s15/include/loader_session1060.h
+--- a/include/loader_session1060.h	2026-11-20 01:16:16.464678387 -0700
++++ b/include/loader_session1060.h	2026-11-20 01:16:16.464678387 -0700
+@@ -9,13 +9,18 @@
+ #include <stdint.h>
+ #include <string.h>
+ 
+-enum { SESSION_IFACE = 1, SESSION_CORE = 2, SESSION_END = 3 };
++enum { SESSION_IFACE = 1, SESSION_CORE = 2, SESSION_END = 3, SESSION_SYS = 4 };
+ 
+ typedef struct {
+   int mode;               /* SESSION_IFACE / SESSION_CORE */
+   uint32_t stage;         /* core: requested stage 0..3 (0 for `none`) */
+   uint32_t arg;           /* core: the raw 504 rdx = stage | mib << 8 (0..4095) | flags << 20 (12 bits), flags = keep | memsurvey << 1 | dmemwalk << 2 | memself << 3 | memproj << 4 | linger << 5 | route << 6 | attach << 7 | bind << 8 | prepare << 9 */
+   int stage_none;         /* core: plain hello, no status word expected */
++  uint32_t call, buf_len, init_len;   /* sys: syscall number, scratch buffer bytes (zeroed, then init), initial bytes */
++  uint32_t op;                        /* sys: first syscall argument (rdi); the buffer address is the second (rsi) */
++  uint8_t init[64];                   /* sys: initial buffer contents */
++  uint32_t drv_n;                     /* core: syscalls issued right after a successful 504 call, before the ring read-out */
++  struct { uint32_t call, op, buf_len, init_len; uint8_t init[32]; } drv[4];
+   uint8_t digest[32];
+ } session_t;
+ 
+@@ -33,11 +38,45 @@
+   return 0;
+ }
+ 
++
++/* One `<call>.<op>.<buflen>[.<hex>]` driver item (decimal call 1..923, op 0..65535, buffer 0..4096, init bytes <= 32 and <= buffer). */
++static int session_drv_item(const char **pp, const char *end, uint32_t *call, uint32_t *op, uint32_t *buf_len, uint8_t *init, uint32_t *init_len)
++{
++  const char *p = *pp;
++  unsigned digits;
++  uint32_t v;
++  for (v = 0, digits = 0; end - p > 0 && *p >= '0' && *p <= '9' && digits < 4; ++p, ++digits) v = v * 10 + (uint32_t)(*p - '0');
++  if (!digits || !v || v > 0x39b || end - p < 1 || *p != '.') return -1;
++  *call = v;
++  ++p;
++  for (v = 0, digits = 0; end - p > 0 && *p >= '0' && *p <= '9' && digits < 5; ++p, ++digits) v = v * 10 + (uint32_t)(*p - '0');
++  if (!digits || v > 0xffff || end - p < 1 || *p != '.') return -1;
++  *op = v;
++  ++p;
++  for (v = 0, digits = 0; end - p > 0 && *p >= '0' && *p <= '9' && digits < 4; ++p, ++digits) v = v * 10 + (uint32_t)(*p - '0');
++  if (!digits || v > 4096) return -1;
++  *buf_len = v;
++  *init_len = 0;
++  if (end - p > 1 && *p == '.') {
++    ++p;
++    while (end - p >= 2 && ((p[0] >= '0' && p[0] <= '9') || (p[0] >= 'a' && p[0] <= 'f')) &&
++           ((p[1] >= '0' && p[1] <= '9') || (p[1] >= 'a' && p[1] <= 'f'))) {
++      if (*init_len >= 32 || *init_len >= *buf_len) return -1;
++      init[(*init_len)++] = (uint8_t)(((p[0] <= '9' ? p[0] - '0' : p[0] - 'a' + 10) << 4) | (p[1] <= '9' ? p[1] - '0' : p[1] - 'a' + 10));
++      p += 2;
++    }
++    if (!*init_len) return -1;
++  }
++  *pp = p;
++  return 0;
++}
++
+ /* Exact grammar, pure (host-tested). Returns 0 and fills *out, or -1 (nothing assumed about *out). */
+ static int session_parse(const char *text, size_t length, session_t *out)
+ {
+   static const char iface_prefix[] = "mode=iface digest=";
+   static const char core_prefix[] = "mode=core stage=";
++  static const char sys_prefix[] = "mode=sys call=";
+   session_t s;
+   const char *p = text;
+   const char *end = text + length;
+@@ -55,6 +94,37 @@
+   if ((size_t)(end - p) > sizeof(iface_prefix) - 1 && !memcmp(p, iface_prefix, sizeof(iface_prefix) - 1)) {
+     s.mode = SESSION_IFACE;
+     p += sizeof(iface_prefix) - 1;
++  } else if ((size_t)(end - p) > sizeof(sys_prefix) - 1 && !memcmp(p, sys_prefix, sizeof(sys_prefix) - 1)) {
++    /* `mode=sys call=<1-4 digits> op=<1-5 digits> buf=<1-4 digits> [init=<even lowercase hex, <= 64 bytes>] digest=<64 hex>`:
++     * one raw syscall(call, op, &buffer) from the resident loader process, no blob use (the digest still binds the step to the blob). */
++    unsigned digits;
++    uint32_t v;
++    s.mode = SESSION_SYS;
++    p += sizeof(sys_prefix) - 1;
++    for (v = 0, digits = 0; end - p > 0 && *p >= '0' && *p <= '9' && digits < 4; ++p, ++digits) v = v * 10 + (uint32_t)(*p - '0');
++    if (!digits || !v || v > 0x39b || (size_t)(end - p) < 4 || memcmp(p, " op=", 4)) return -1;
++    s.call = v;
++    p += 4;
++    for (v = 0, digits = 0; end - p > 0 && *p >= '0' && *p <= '9' && digits < 5; ++p, ++digits) v = v * 10 + (uint32_t)(*p - '0');
++    if (!digits || v > 0xffff || (size_t)(end - p) < 5 || memcmp(p, " buf=", 5)) return -1;
++    s.op = v;
++    p += 5;
++    for (v = 0, digits = 0; end - p > 0 && *p >= '0' && *p <= '9' && digits < 4; ++p, ++digits) v = v * 10 + (uint32_t)(*p - '0');
++    if (!digits || v > 4096) return -1;
++    s.buf_len = v;
++    if ((size_t)(end - p) > 6 && !memcmp(p, " init=", 6)) {
++      p += 6;
++      while (end - p >= 2 && ((p[0] >= '0' && p[0] <= '9') || (p[0] >= 'a' && p[0] <= 'f')) &&
++             ((p[1] >= '0' && p[1] <= '9') || (p[1] >= 'a' && p[1] <= 'f'))) {
++        if (s.init_len >= sizeof(s.init) || s.init_len >= s.buf_len) return -1;
++        s.init[s.init_len++] = (uint8_t)(((p[0] <= '9' ? p[0] - '0' : p[0] - 'a' + 10) << 4) | (p[1] <= '9' ? p[1] - '0' : p[1] - 'a' + 10));
++        p += 2;
++      }
++      if (!s.init_len) return -1;
++    }
++    if ((size_t)(end - p) < 8 || memcmp(p, " digest=", 8))
++      return -1;
++    p += 8;
+   } else if ((size_t)(end - p) > sizeof(core_prefix) - 1 && !memcmp(p, core_prefix, sizeof(core_prefix) - 1)) {
+     s.mode = SESSION_CORE;
+     p += sizeof(core_prefix) - 1;
+@@ -132,6 +202,16 @@
+         noreap |= (uint32_t)(p[10] - '0');
+         p += 11;
+       }
++      if ((size_t)(end - p) > 5 && !memcmp(p, " drv=", 5)) {   /* optional: up to 4 syscalls right after the 504 call, items separated by '/' */
++        p += 5;
++        for (;;) {
++          if (s.drv_n >= 4 || session_drv_item(&p, end, &s.drv[s.drv_n].call, &s.drv[s.drv_n].op, &s.drv[s.drv_n].buf_len, s.drv[s.drv_n].init, &s.drv[s.drv_n].init_len))
++            return -1;
++          ++s.drv_n;
++          if (end - p > 0 && *p == '/') { ++p; continue; }
++          break;
++        }
++      }
+       s.arg = s.stage | (mib << 8) | ((keep | (memsurvey << 1) | (dmemwalk << 2) | (memself << 3) | (memproj << 4) | (linger << 5) | (route << 6) | (attach << 7) | (bind << 8) | (prepare << 9) | (noreap << 10) | (ramtest << 11)) << 20);
+     } else {
+       return -1;
+diff -r s15base/loader_session1060.inc s15/loader_session1060.inc
+--- a/loader_session1060.inc	2026-11-19 21:31:32.927271433 -0700
++++ b/loader_session1060.inc	2026-11-19 21:51:57.683029594 -0700
+@@ -4,6 +4,7 @@
+  * One loader ELF for a whole boot: each run is told WHAT to do with the blob it finds at PHASE3_BLOB_PATH by a small
+  * config file next to it (PHASE3_SESSION_PATH), uploaded by ps5/console.py together with the blob:
+  *
++ *     mode=sys call=<n> op=<n> buf=<n> [init=<hex>] digest=<64 hex>\n  one raw syscall from the resident loader process (session LOOP)
+  *     mode=iface digest=<64 hex>\n                  interface-test module (the catalog gateway drives it)
+  *     mode=core stage=<0|1|2|none> digest=<64 hex>\n  core: the staged 504 call + ring read-out; `none` = plain hello
+  *                                                    (milestone M1: no status word is expected)
+@@ -40,6 +41,7 @@
+ 
+ #include <errno.h>
+ #include <fcntl.h>
++#include <signal.h>
+ #include <string.h>
+ #include <unistd.h>
+ #include "iface_runtime_mode.h"
+@@ -53,6 +55,51 @@
+ #undef CORE_STATUS_ACCEPT
+ #define CORE_STATUS_ACCEPT(status) (g_session.stage_none || core_status_ok((status), g_session.stage))
+ 
++/* `mode=sys` step: one raw syscall(call, op, &buffer) from this resident process (e.g. the core's ctl syscall once the
++ * core attached its vector to it). The buffer is zeroed then filled with the config's init bytes; SIGSYS is ignored for
++ * the call so an unrouted slot ends as ENOSYS instead of killing the loader. Acknowledged: sys-call a=call b=op,
++ * sys-result a=rax b=carry (carry set: rax is an errno), sys-rdx a=rdx, then the buffer as `sys-buf` data lines. */
++static void session_sys_exec(int client, uint32_t call, uint32_t op, const uint8_t *init, uint32_t init_len, uint32_t buf_len)
++{
++  static uint8_t buffer[4096] __attribute__((aligned(16)));
++  struct sigaction ign, old;
++  register uint64_t rax __asm__("rax") = call;
++  register uint64_t rdi __asm__("rdi") = op;
++  register uint64_t rsi __asm__("rsi") = (uint64_t)(uintptr_t)buffer;
++  register uint64_t rdx __asm__("rdx") = 0;
++  unsigned char cf;
++  memset(buffer, 0, sizeof(buffer));
++  memcpy(buffer, init, init_len);
++  (void)loader_ack(client, "sys-call", call, op);
++  memset(&ign, 0, sizeof(ign));
++  ign.sa_handler = SIG_IGN;
++  sigemptyset(&ign.sa_mask);
++  sigaction(SIGSYS, &ign, &old);
++  __asm__ volatile("syscall\n\tsetc %[cf]" : "+a"(rax), "+D"(rdi), "+S"(rsi), "+d"(rdx), [cf] "=qm"(cf) : : "rcx", "r8", "r9", "r10", "r11", "memory", "cc");
++  sigaction(SIGSYS, &old, NULL);
++  (void)loader_ack(client, "sys-result", rax, cf);
++  (void)loader_ack(client, "sys-rdx", rdx, 0);
++  if (buf_len)
++    (void)loader_ack_data(client, "sys-buf", 0, buffer, buf_len);
++}
++
++/* `mode=sys` step: the one call of the config. */
++static void session_sys_run(int client)
++{
++  session_sys_exec(client, g_session.call, g_session.op, g_session.init, g_session.init_len, g_session.buf_len);
++}
++
++/* `mode=core ... drv=<items>`: the config's syscalls, in order, right after a successful 504 call (the core's ATTACH makes
++ * its ctl syscall reachable from this process; the last item must hand the process vector back, the loader's own cleanup
++ * quarantines a foreign vector). Nothing is issued when the core call failed. */
++static void session_drv_run(int client)
++{
++  if (g_session.mode != SESSION_CORE)
++    return;
++  for (uint32_t i = 0; i < g_session.drv_n; ++i)
++    session_sys_exec(client, g_session.drv[i].call, g_session.drv[i].op, g_session.drv[i].init, g_session.drv[i].init_len, g_session.drv[i].buf_len);
++}
++
+ /* Read the config, bind it to the blob by digest. Sends markers; returns 0 or SESSION_STATUS_CONFIG. */
+ static int session_load(int client, const phase3_blob_view_t *blob)
+ {
+diff -r s15base/phase3_runtime1060.c s15/phase3_runtime1060.c
+--- a/phase3_runtime1060.c	2026-11-19 21:31:32.930871433 -0700
++++ b/phase3_runtime1060.c	2026-11-19 21:51:57.683029594 -0700
+@@ -402,6 +402,9 @@
+     /* Everything below runs on success and on every mismatch; nothing here writes into the image. */
+     (void)p3phase(client,"core-504-after",core_rax,core_rdx);
+     (void)p3phase(client,"core-504-carry",core_carry,0);
++#ifdef PHASE3_SESSION_MODE
++    if(!core_carry&&core_rax==PHASE3_HELLO_RESULT&&CORE_STATUS_ACCEPT(core_rdx))session_drv_run(client);
++#endif
+     core_ok=!kernel_copyout(ma,m,sizeof(*m));
+     (void)p3phase(client,"core-module-state",((uint64_t)m->state<<32)|m->reserved,(m->hello_calls<<32)|m->inflight);
+     if(core_ok)core_ring_readout(client,m->image_address,m->image_size);
+@@ -709,6 +712,7 @@
+     if(session_load(client,&session_blob)){status=SESSION_STATUS_CONFIG;goto report;}
+ #ifdef PHASE3_SESSION_LOOP
+     if(g_session.mode==SESSION_END){status=0;goto report;}   /* `mode=end`: leave the loop, touch nothing */
++    if(g_session.mode==SESSION_SYS){session_sys_run(client);status=0;goto report;}   /* `mode=sys`: one raw syscall from this process, no module contact */
+     {
+       /* Read-only evidence for the native-function-pointer cases: what sysent[20].sy_call points at and its first bytes. */
+       uint64_t tab=KERNEL_ADDRESS_DATA_BASE+g_fw1060_profile.sysent_offset,fn=0,head=0,head2=0;

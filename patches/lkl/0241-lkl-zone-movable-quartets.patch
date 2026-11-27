@@ -1,0 +1,119 @@
+diff --git a/arch/lkl/mm/bootmem.c b/arch/lkl/mm/bootmem.c
+--- a/arch/lkl/mm/bootmem.c
++++ b/arch/lkl/mm/bootmem.c
+@@ -42,6 +42,11 @@ void __init bootmem_init(unsigned long mem_sz)
+ 	}
+ 	pr_info("memblock address range: 0x%lx - 0x%lx\n", memory_start,
+ 		memory_start+mem_size);
++	/* movablecore carves the top of RAM into ZONE_MOVABLE. Keep the early
++	 * zero page and the mem_map allocated by free_area_init in ZONE_NORMAL,
++	 * rather than reserving an order-0 hole inside a quartet-only zone.
++	 */
++	memblock_set_bottom_up(true);
+ 	/*
+ 	 * Give all the memory to the bootmap allocator, tell it to put the
+ 	 * boot mem_map at the start of memory.
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -4486,6 +4486,10 @@
+ 	return page;
+ }
+ 
++#ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
++atomic_t lkl_quartet_normal_low_hits = ATOMIC_INIT(0);
++#endif
++
+ static inline bool prepare_alloc_pages(gfp_t gfp_mask, unsigned int order,
+ 		int preferred_nid, nodemask_t *nodemask,
+ 		struct alloc_context *ac, gfp_t *alloc_gfp,
+@@ -4492,6 +4496,21 @@ static inline bool prepare_alloc_pages(gfp_t gfp_mask, unsigned int order,
+ 		unsigned int *alloc_flags)
+ {
+ 	ac->highest_zoneidx = gfp_zone(gfp_mask);
++#ifdef CONFIG_LKL_EXT_USER
++	/* Kernel order-0 churn must not fragment the quartet zone. Migration's
++	 * isolated freepage allocator bypasses this gate to consolidate orphans.
++	 */
++	if (ac->highest_zoneidx == ZONE_MOVABLE && order < 2) {
++#ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
++		struct zone *normal = &NODE_DATA(0)->node_zones[ZONE_NORMAL];
++
++		if (zone_managed_pages(normal) &&
++		    zone_page_state(normal, NR_FREE_PAGES) <= low_wmark_pages(normal))
++			atomic_inc(&lkl_quartet_normal_low_hits);
++#endif
++		ac->highest_zoneidx = ZONE_NORMAL;
++	}
++#endif
+ 	ac->zonelist = node_zonelist(preferred_nid, gfp_mask);
+ 	ac->nodemask = nodemask;
+ 	ac->migratetype = gfp_migratetype(gfp_mask);
+diff --git a/mm/compaction.c b/mm/compaction.c
+--- a/mm/compaction.c
++++ b/mm/compaction.c
+@@ -2815,6 +2815,49 @@
+ 	.llseek = noop_llseek,
+ };
+ 
++extern atomic_t lkl_quartet_normal_low_hits;
++static atomic_t lkl_quartet_zone_order0_normal = ATOMIC_INIT(0);
++static atomic_t lkl_quartet_zone_order2_movable = ATOMIC_INIT(0);
++
++/* Host-only proof that the allocation gate rejects 4 KiB requests while
++ * admitting 16 KiB runs into a populated ZONE_MOVABLE.
++ */
++static ssize_t lkl_quartet_zone_probe_write(struct file *file,
++		const char __user *buffer, size_t count, loff_t *position)
++{
++	char text[32], name[16];
++	struct page *page;
++	unsigned int order;
++	bool correct;
++
++	if (!count || count >= sizeof(text))
++		return -EINVAL;
++	if (copy_from_user(text, buffer, count))
++		return -EFAULT;
++	text[count] = '\0';
++	if (sscanf(text, "%15s %u", name, &order) != 2 ||
++	    strcmp(name, "Movable") || (order != 0 && order != 2))
++		return -EINVAL;
++	page = alloc_pages(GFP_HIGHUSER_MOVABLE, order);
++	if (!page)
++		return -ENOMEM;
++	correct = zone_idx(page_zone(page)) ==
++		(order == 0 ? ZONE_NORMAL : ZONE_MOVABLE);
++	__free_pages(page, order);
++	if (!correct)
++		return -ERANGE;
++	if (order)
++		atomic_inc(&lkl_quartet_zone_order2_movable);
++	else
++		atomic_inc(&lkl_quartet_zone_order0_normal);
++	return count;
++}
++
++static const struct file_operations lkl_quartet_zone_probe_fops = {
++	.write = lkl_quartet_zone_probe_write,
++	.llseek = noop_llseek,
++};
++
+ static void __init lkl_quartet_selftest_debugfs_init(void)
+ {
+ 	struct dentry *root, *quartet;
+@@ -2827,6 +2870,14 @@
+ 		return;
+ 	debugfs_create_file("compact_order", 0200, quartet, NULL,
+ 			    &lkl_quartet_compact_order_fops);
++	debugfs_create_file("zone_probe", 0200, quartet, NULL,
++			    &lkl_quartet_zone_probe_fops);
++	debugfs_create_atomic_t("zone_order0_normal", 0400, quartet,
++				&lkl_quartet_zone_order0_normal);
++	debugfs_create_atomic_t("zone_order2_movable", 0400, quartet,
++				&lkl_quartet_zone_order2_movable);
++	debugfs_create_atomic_t("zone_normal_low_hits", 0400, quartet,
++				&lkl_quartet_normal_low_hits);
+ }
+ #endif
+ 

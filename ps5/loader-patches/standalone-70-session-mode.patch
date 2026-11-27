@@ -1,0 +1,250 @@
+diff --git a/include/loader_session1060.h b/include/loader_session1060.h
+new file mode 100644
+index 000000000000..9ec8da9d59c3
+--- /dev/null
++++ b/include/loader_session1060.h
+@@ -0,0 +1,77 @@
++/*
++ * Pure part of session mode (PHASE3_SESSION_MODE): the config grammar. No loader symbol is used here so that
++ * tests/ps5_loader_session_host.c can compile and fuzz the real parser on the host.
++ */
++#ifndef LOADER_SESSION_PARSE1060_H
++#define LOADER_SESSION_PARSE1060_H
++
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++enum { SESSION_IFACE = 1, SESSION_CORE = 2 };
++
++typedef struct {
++  int mode;               /* SESSION_IFACE / SESSION_CORE */
++  uint32_t stage;         /* core: requested stage 0..2 (0 for `none`) */
++  int stage_none;         /* core: plain hello, no status word expected */
++  uint8_t digest[32];
++} session_t;
++
++static int session_hex32(const char *text, uint8_t out[32])
++{
++  for (unsigned i = 0; i < 64; ++i) {
++    const char c = text[i];
++    unsigned v;
++    if (c >= '0' && c <= '9') v = (unsigned)(c - '0');
++    else if (c >= 'a' && c <= 'f') v = (unsigned)(c - 'a') + 10;
++    else return -1;
++    if (i & 1) out[i / 2] |= (uint8_t)v;
++    else out[i / 2] = (uint8_t)(v << 4);
++  }
++  return 0;
++}
++
++/* Exact grammar, pure (host-tested). Returns 0 and fills *out, or -1 (nothing assumed about *out). */
++static int session_parse(const char *text, size_t length, session_t *out)
++{
++  static const char iface_prefix[] = "mode=iface digest=";
++  static const char core_prefix[] = "mode=core stage=";
++  session_t s;
++  const char *p = text;
++  const char *end = text + length;
++  memset(&s, 0, sizeof(s));
++  if (!text || length < 3 || length > 255 || text[length - 1] != '\n')
++    return -1;
++  for (size_t i = 0; i + 1 < length; ++i)
++    if ((unsigned char)text[i] < 0x20 || (unsigned char)text[i] > 0x7e)
++      return -1;
++  if ((size_t)(end - p) > sizeof(iface_prefix) - 1 && !memcmp(p, iface_prefix, sizeof(iface_prefix) - 1)) {
++    s.mode = SESSION_IFACE;
++    p += sizeof(iface_prefix) - 1;
++  } else if ((size_t)(end - p) > sizeof(core_prefix) - 1 && !memcmp(p, core_prefix, sizeof(core_prefix) - 1)) {
++    s.mode = SESSION_CORE;
++    p += sizeof(core_prefix) - 1;
++    if ((size_t)(end - p) >= 4 && !memcmp(p, "none", 4)) {
++      s.stage_none = 1;
++      p += 4;
++    } else if (end - p >= 1 && (*p == '0' || *p == '1' || *p == '2')) {
++      s.stage = (uint32_t)(*p - '0');
++      p += 1;
++    } else {
++      return -1;
++    }
++    if ((size_t)(end - p) < 8 || memcmp(p, " digest=", 8))
++      return -1;
++    p += 8;
++  } else {
++    return -1;
++  }
++  if ((size_t)(end - p) != 65 || p[64] != '\n' || session_hex32(p, s.digest))
++    return -1;
++  *out = s;
++  return 0;
++}
++
++
++#endif
+diff --git a/loader_session1060.inc b/loader_session1060.inc
+new file mode 100644
+index 000000000000..8bbb9dfc39f5
+--- /dev/null
++++ b/loader_session1060.inc
+@@ -0,0 +1,82 @@
++/*
++ * Session mode (PHASE3_SESSION_MODE, default off; needs PHASE3_ACK_CHANNEL, PHASE3_CORE_MODE, PHASE3_REINIT).
++ *
++ * One loader ELF for a whole boot: each run is told WHAT to do with the blob it finds at PHASE3_BLOB_PATH by a small
++ * config file next to it (PHASE3_SESSION_PATH), uploaded by ps5/console.py together with the blob:
++ *
++ *     mode=iface digest=<64 hex>\n                  interface-test module (the catalog gateway drives it)
++ *     mode=core stage=<0|1|2|none> digest=<64 hex>\n  core: the staged 504 call + ring read-out; `none` = plain hello
++ *                                                    (milestone M1: no status word is expected)
++ *
++ * digest = the blob header's own digest field (SHA-256 of the file with that field zeroed, checked by the blob
++ * validator), so a stale config can never steer a different blob. The grammar is exact (one line, lowercase hex, no
++ * extra bytes, at most 255 bytes); anything else is status 69 and the kernel is never touched. The mode is read once,
++ * before the first kernel access, on EVERY run (first install and re-init alike); the blob of a re-init is only
++ * written after FINI succeeded, see loader_reinit1060.inc.
++ *
++ * Interface mode: the same clone-vector extension and iface_run() loop as PHASE3_IFACE_MODE (patch 20), reached only
++ * when the config says `iface`; a pinned result (a case left callback state behind) quarantines the module as there.
++ */
++#ifndef LOADER_SESSION1060_INC
++#define LOADER_SESSION1060_INC
++
++#ifdef PHASE3_SESSION_MODE
++#ifndef PHASE3_ACK_CHANNEL
++#error "PHASE3_SESSION_MODE requires PHASE3_ACK_CHANNEL"
++#endif
++#ifndef PHASE3_CORE_MODE
++#error "PHASE3_SESSION_MODE requires PHASE3_CORE_MODE (the core runs are part of the session)"
++#endif
++#ifndef PHASE3_REINIT
++#error "PHASE3_SESSION_MODE requires PHASE3_REINIT (one boot, several runs)"
++#endif
++#ifdef PHASE3_IFACE_MODE
++#error "PHASE3_SESSION_MODE includes the interface mode itself; do not combine it with PHASE3_IFACE_MODE"
++#endif
++#ifndef PHASE3_SESSION_PATH
++#define PHASE3_SESSION_PATH "/data/module-loader/session.cfg"
++#endif
++#define SESSION_STATUS_CONFIG 69
++
++#include <errno.h>
++#include <fcntl.h>
++#include <string.h>
++#include <unistd.h>
++#include "iface_runtime_mode.h"
++#include "loader_session1060.h"
++
++static session_t g_session;
++
++/* Core-mode macros of patch 40 resolved at run time. */
++#undef PHASE3_CORE_STAGE
++#define PHASE3_CORE_STAGE (g_session.stage)
++#undef CORE_STATUS_ACCEPT
++#define CORE_STATUS_ACCEPT(status) (g_session.stage_none || core_status_ok((status), g_session.stage))
++
++/* Read the config, bind it to the blob by digest. Sends markers; returns 0 or SESSION_STATUS_CONFIG. */
++static int session_load(int client, const phase3_blob_view_t *blob)
++{
++  char text[256];
++  ssize_t got;
++  int fd = open(PHASE3_SESSION_PATH, O_RDONLY);
++  if (fd < 0) {
++    (void)loader_ack(client, "session-config-open-failed", (uint64_t)errno, 0);
++    return SESSION_STATUS_CONFIG;
++  }
++  got = read(fd, text, sizeof(text));
++  close(fd);
++  if (got <= 0 || got >= (ssize_t)sizeof(text) || session_parse(text, (size_t)got, &g_session)) {
++    (void)loader_ack(client, "session-config-invalid", (uint64_t)(got < 0 ? 0 : got), 0);
++    return SESSION_STATUS_CONFIG;
++  }
++  if (memcmp(g_session.digest, blob->header.digest, sizeof(g_session.digest))) {
++    (void)loader_ack(client, "session-config-digest-mismatch", 0, 0);
++    return SESSION_STATUS_CONFIG;
++  }
++  (void)loader_ack(client, "session-mode", (uint64_t)g_session.mode,
++                ((uint64_t)g_session.stage_none << 8) | g_session.stage);
++  return 0;
++}
++#endif
++
++#endif
+diff --git a/phase3_runtime1060.c b/phase3_runtime1060.c
+index adcf3954a621..21e9f8b416a0 100644
+--- a/phase3_runtime1060.c
++++ b/phase3_runtime1060.c
+@@ -15,6 +15,9 @@ _Static_assert(offsetof(struct sysent, sy_thrcnt) == 44, "firmware sy_thrcnt off
+ #ifdef PHASE3_CORE_MODE
+ #include "loader_core_mode1060.inc"
+ #endif
++#ifdef PHASE3_SESSION_MODE
++#include "loader_session1060.inc"
++#endif
+ 
+ 
+ #define PHASE3_MODULE_OFFSET 0x600ULL
+@@ -322,6 +325,27 @@ static int p3_attach_and_run(int client,phase2_router_global_t *g,uint64_t ga,
+   if(phase2_attach_begin(g,&a,proc,ov,ot,cv,ct)||copy_kernel_region(ct,ot,g_fw1060_profile.syscall_count*g_fw1060_profile.sysent_size)||
+      copy_kernel_region(cv,ov,g_fw1060_profile.sysentvec_size)||kernel_copyin(&ct,cv+g_fw1060_profile.sysentvec_table_offset,8)||
+      verify_p3_clone(ov,ot,cv,ct,0,0,0,0)||write_attachment(g->clone_address,&a)||phase2_attach_commit(g,&a)||write_attachment(g->clone_address,&a))goto out;
++#ifdef PHASE3_SESSION_MODE
++  if(g_session.mode==SESSION_IFACE){
++    committed=1; /* phase2_attach_commit already succeeded; unwind on failure */
++    /* This 64-byte writable extension is ours, not part of native sysentvec (same as PHASE3_IFACE_MODE).
++     * It precedes publication of proc->p_sysent and remains with the clone. */
++    struct iface_clone_extension_v1 extension = {
++      .magic = IFACE_CLONE_EXTENSION_MAGIC, .owner = 0
++    };
++    if(kernel_copyout(ov+IFACE_CLONE_NATIVE_SENDSIG_FIELD_OFFSET,
++        &extension.sendsig_original,sizeof(extension.sendsig_original))||
++       !extension.sendsig_original||
++       (extension.sendsig_original>>48)!=0xffff)goto out;
++    struct iface_clone_extension_v1 observed_extension;
++    if(g_fw1060_profile.sysentvec_size != IFACE_CLONE_NATIVE_VECTOR_BYTES ||
++       IFACE_CLONE_EXTENSION_OFFSET + sizeof(extension) >
++           ATTACH_TABLE_OFFSET - ATTACH_VECTOR_OFFSET ||
++       kernel_copyin(&extension,cv+IFACE_CLONE_EXTENSION_OFFSET,sizeof(extension))||
++       kernel_copyout(cv+IFACE_CLONE_EXTENSION_OFFSET,&observed_extension,sizeof(extension))||
++       memcmp(&extension,&observed_extension,sizeof(extension)))goto out;
++  }
++#endif
+   committed=1;g->calls=calls_before;if(write_global(ga,g))goto out;
+   m->attached_proc=proc;if(write_module(ma,m)||p3phase(client,"attachment-prepared",PHASE3_GENERATION,proc))goto out;
+   if(kernel_copyout(proc+g_fw1060_profile.proc_p_sysent_offset,&observed,8)||observed!=ov||kernel_copyin(&cv,proc+g_fw1060_profile.proc_p_sysent_offset,8))goto out;
+@@ -352,6 +376,21 @@ static int p3_attach_and_run(int client,phase2_router_global_t *g,uint64_t ga,
+   if(restore_stock_entry(ct,PHASE3_INIT_SYSCALL,entry_init)||write_route_entry(ct,PHASE3_HELLO_SYSCALL,entry_hello,g->cfi[1].thunk,&rb)||verify_p3_clone(ov,ot,cv,ct,0,1,0,g->cfi[1].thunk)||p3phase(client,"hello-route-pre-active",rb,m->state))goto out;
+   m->state=PHASE3_MODULE_ACTIVE;if(write_module(ma,m)||p3phase(client,"ACTIVE-commit",m->generation,m->state))goto out;
+   result=raw_syscall(PHASE3_INIT_SYSCALL,PHASE3_OPERATION_INIT,&carry);if(p3phase(client,"post-one-shot-init",result,carry)||!carry||result!=PHASE3_ENOSYS)goto out;
++#ifdef PHASE3_SESSION_MODE
++  if(g_session.mode==SESSION_IFACE){
++    int iface_result=iface_run(client,m,ma,cv,ct,
++      g_fw1060_profile.sysentvec_size+sizeof(struct iface_clone_extension_v1),
++      (uint64_t)g_fw1060_profile.syscall_count*g_fw1060_profile.sysent_size);
++    if(iface_result==1){
++      /* RESULT and terminal ledger were acknowledged. Never detach, release the clone, unload the image, or free
++       * late-callback state: the module stays quarantined and the session ends (reboot for the next run). */
++      m->quarantined=1;g->quarantined=1;g->state=PHASE2_ROUTER_QUARANTINED;
++      write_module(ma,m);write_global(ga,g);
++      return -1;
++    }
++    if(iface_result)goto out;
++  }else
++#endif
+ #ifdef PHASE3_CORE_MODE
+   {
+     uint64_t core_rax=0,core_rdx=0;unsigned char core_carry=0;int core_ok;
+@@ -638,6 +677,14 @@ int main(void){
+   if(flat==MAP_FAILED||p3phase(client,"blob-file-opened",flat_size,flat_size)){
+     status=14;goto report;
+   }
++#ifdef PHASE3_SESSION_MODE
++  {
++    /* What to do with this blob is decided here, before any kernel contact beyond the stock preflight. */
++    phase3_blob_view_t session_blob;
++    if(phase3_blob_validate(flat,flat_size,&session_blob)){status=15;goto report;}
++    if(session_load(client,&session_blob)){status=SESSION_STATUS_CONFIG;goto report;}
++  }
++#endif
+   if(kernel_copyout(cave+PHASE2_LOCATOR_OFFSET,&locator,sizeof(locator))){
+     status=11;goto report;
+   }

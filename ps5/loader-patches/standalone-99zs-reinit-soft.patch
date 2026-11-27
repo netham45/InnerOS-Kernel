@@ -1,0 +1,180 @@
+diff -r a/include/loader_reinit1060.h b/include/loader_reinit1060.h
+--- a/include/loader_reinit1060.h
++++ b/include/loader_reinit1060.h
+@@ -291,5 +291,111 @@
+   return REINIT_OK;
+ }
+ 
++#ifdef PHASE3_REINIT_SOFT
++/*
++ * SOFT same-blob re-init (PHASE3_REINIT_SOFT, default off): the module installed on this boot IS the requested blob (same digest), so its CODE pages (RX), the router page, the landings and the
++ * page tables are already exactly what a re-init would publish.  What a core that has run needs is fresh DATA: the core's own lifecycle is one-way (BOOTING -> RUNNING -> HALTED/DEAD) and only a
++ * new INIT, from the blob's initial data, makes it bootable again.  So: FINI (the module's own call, as in reinit_run), the same drain, then rewrite ONLY the segments the blob marks writable
++ * through their virtual addresses (their leaves are already present, writable and NX: no leaf is changed, nothing is flushed), reset the module record to PREPARED and let the caller run the
++ * normal attached INIT + stage.  There is no landing write, no leaf write, no temporary route, no sync, no bootstrap: o->landings / o->leaves are never called (the host test installs tripwires).
++ * Every page to be written is checked first through page_rw (present + writable + NX) and a refusal writes nothing.  FINALIZED is resumable: every later step is idempotent.
++ */
++typedef int (*reinit_page_rw_fn)(void *ctx, uint64_t address);
++
++static int reinit_run_soft(const reinit_ops_t *o, const reinit_env_t *e, reinit_page_rw_fn page_rw)
++{
++  phase2_router_global_t g;
++  phase3_module_state_t m;
++  const phase3_blob_view_t *blob = e->blob;
++  const uint64_t size = blob->header.image_size;
++  static const uint8_t zero[0x1000];
++  uint64_t image;
++  if (o->read(o->ctx, e->global_address, &g, sizeof(g)) || o->read(o->ctx, e->module_address, &m, sizeof(m)))
++    return REINIT_REFUSED;
++  image = g.code_address + PHASE3_BLOB_IMAGE_OFFSET;
++  if (phase2_global_validate(&g) || g.state != PHASE2_ROUTER_LIVE || g.quarantined || g.attachment_count || g.inflight || g.attached_proc ||
++      m.magic != REINIT_MODULE_MAGIC || m.generation != PHASE3_GENERATION || m.quarantined || m.inflight || m.attached_proc || m.image_address != image ||
++      m.image_size != size || PHASE3_BLOB_IMAGE_OFFSET + size > g.code_size ||
++      (m.state != PHASE3_MODULE_ACTIVE && m.state != PHASE3_MODULE_FINALIZED) || memcmp(m.digest, blob->header.digest, sizeof(m.digest))) {
++    o->mark(o->ctx, "reinit-soft-refused", m.state, g.state);
++    return REINIT_REFUSED;
++  }
++  for (uint32_t i = 0; i < blob->header.segment_count; ++i) {
++    const blob_segment_v1 *s = &blob->segments[i];
++    if (!(s->permissions & PHASE3_SEG_W))
++      continue;
++    for (uint64_t at = 0; at < s->memory_size; at += 0x1000)
++      if (!page_rw(o->ctx, image + s->image_offset + at)) {
++        o->mark(o->ctx, "reinit-soft-refused-page", i, s->image_offset + at);
++        return REINIT_REFUSED;
++      }
++  }
++  if (m.state == PHASE3_MODULE_ACTIVE) {
++    reinit_fini_result_t fini;
++    int issued, accepted;
++    memset(&fini, 0, sizeof(fini));
++    if (phase3_module_transition(&m, PHASE3_MODULE_ACTIVE, PHASE3_MODULE_FINALIZING) ||
++        reinit_put(o, e->module_address, &m, sizeof(m))) {
++      m.state = PHASE3_MODULE_ACTIVE;
++      (void)reinit_put(o, e->module_address, &m, sizeof(m));
++      return REINIT_STATE_FAILED;
++    }
++    o->mark(o->ctx, "reinit-fini-before", m.init_calls, m.hello_calls);
++    issued = !o->call_fini(o->ctx, &fini) && fini.entered;
++    o->mark(o->ctx, "reinit-fini-after", fini.rax, fini.rdx);
++    accepted = issued && !fini.carry && fini.rax == PHASE3_FINI_RESULT;
++    if (!accepted) {
++      if (!issued || (fini.carry && fini.rax == PHASE3_EBUSY)) {
++        if (phase3_module_transition(&m, PHASE3_MODULE_FINALIZING, PHASE3_MODULE_ACTIVE) || reinit_put(o, e->module_address, &m, sizeof(m))) {
++          reinit_quarantine(o, e, &g, &m, "reinit-fini-revert-failed");
++          return REINIT_FINI_AMBIGUOUS;
++        }
++        return REINIT_FINI_REFUSED;
++      }
++      reinit_quarantine(o, e, &g, &m, "reinit-fini-ambiguous");
++      return REINIT_FINI_AMBIGUOUS;
++    }
++  }
++  if (m.state == PHASE3_MODULE_FINALIZING) {
++    if (reinit_drain(o, e)) {
++      reinit_quarantine(o, e, &g, &m, "reinit-drain-failed");
++      return REINIT_DRAIN_FAILED;
++    }
++    if (phase3_module_transition(&m, m.state, PHASE3_MODULE_FINALIZED) || reinit_put(o, e->module_address, &m, sizeof(m))) {
++      reinit_quarantine(o, e, &g, &m, "reinit-finalized-write-failed");
++      return REINIT_DRAIN_FAILED;
++    }
++  }
++  o->mark(o->ctx, "reinit-finalized", m.state, 0);
++  for (uint32_t i = 0; i < blob->header.segment_count; ++i) {
++    const blob_segment_v1 *s = &blob->segments[i];
++    if (!(s->permissions & PHASE3_SEG_W))
++      continue;
++    for (uint64_t at = 0; at < s->memory_size;) {
++      size_t count = s->memory_size - at < sizeof(zero) ? (size_t)(s->memory_size - at) : sizeof(zero);
++      if (reinit_put(o, image + s->image_offset + at, zero, count))
++        return REINIT_IMAGE_FAILED;
++      at += count;
++    }
++    for (uint64_t at = 0; at < s->file_size;) {
++      size_t count = s->file_size - at < 0x1000 ? (size_t)(s->file_size - at) : 0x1000;
++      if (reinit_put(o, image + s->image_offset + at, blob->bytes + s->file_offset + at, count))
++        return REINIT_IMAGE_FAILED;
++      at += count;
++    }
++  }
++  m.init_calls = 0;
++  m.hello_calls = 0;
++  m.inflight = 0;
++  m.reserved = 0;
++  m.attached_proc = 0;
++  if (phase3_module_transition(&m, PHASE3_MODULE_FINALIZED, PHASE3_MODULE_LOADED) ||
++      phase3_module_transition(&m, PHASE3_MODULE_LOADED, PHASE3_MODULE_PREPARED) || reinit_put(o, e->module_address, &m, sizeof(m)))
++    return REINIT_STATE_FAILED;
++  o->mark(o->ctx, "reinit-soft-prepared", m.image_address, size);
++  return REINIT_OK;
++}
+ #endif
++
+ #endif
++#endif
+diff -r a/loader_reinit1060.inc b/loader_reinit1060.inc
+--- a/loader_reinit1060.inc
++++ b/loader_reinit1060.inc
+@@ -299,6 +299,18 @@
+ #endif
+ }
+ 
++#ifdef PHASE3_REINIT_SOFT
++/* present + writable + NX 4 KiB leaf: what the soft re-init may rewrite without touching a single page-table entry */
++static int rp_page_rw(void *c, uint64_t address)
++{
++  const reinit_prod_t *rp = c;
++  uint64_t leaf = 0, value = 0;
++  unsigned levels = 0;
++  return !find_mapping_leaf(rp->pmap, address, &leaf, &value, &levels) && levels == 4 && (value & FW1060_PAGE_PRESENT) && (value & FW1060_PAGE_WRITABLE) &&
++         (value & FW1060_PAGE_NX) && !(value & FW1060_PAGE_XOTEXT);
++}
++#endif
++
+ /* Entry point used by main() instead of p3_resume when a module is already present on this boot. */
+ static int p3_reinit(int client, uint64_t cave, const phase2_locator_t *locator, const uint8_t *flat,
+                      size_t flat_size)
+@@ -434,6 +446,42 @@
+   if (kernel_copyout(rp.ma, &m, sizeof(m)))
+     return (void)p3phase(client, "reinit-refused", 7, 0), REINIT_REFUSED;
+   (void)p3phase(client, "reinit-begin", m.state, g.state);
++#ifdef PHASE3_REINIT_SOFT
++  /* Same blob already installed: re-initialise its DATA only (reinit_run_soft); nothing is bootstrapped, flipped, flushed or routed.  A different blob takes the normal re-arm
++   * (PHASE3_REINIT_SOFT_ONLY refuses it instead). */
++  if (!memcmp(m.digest, blob.header.digest, sizeof(m.digest))) {
++    uint64_t pml4 = 0, cr3 = 0;
++    reinit_ops_t sops = {&rp, rp_read, rp_write, rp_call_fini, NULL, NULL, rp_pause, rp_mark};
++    int sstatus;
++#ifdef PHASE3_CORE_MODE
++    /* The soft re-init rewrites the data segments, and with them the previous run's log ring (what its process_exit handler, a kill or a kept guest left there): read it out FIRST, read-only,
++     * under the same tags as the full re-arm (ring0-header / ring0 / ring0-done). */
++    core_ring_readout_tagged(client, m.image_address, m.image_size, "ring0-header", "ring0", "ring0-done");
++#endif
++    if (loader_readq(pmap + 0x20, &pml4) || loader_readq(pmap + 0x28, &cr3) || !pml4 || !cr3)
++      return (void)p3phase(client, "reinit-refused", 13, 1), REINIT_REFUSED;
++    kdset_dmap_1060(pml4 - cr3);           /* the direct-map base every page-table walk needs (reads only) */
++    env.global_address = rp.ga;
++    env.module_address = rp.ma;
++    env.blob = &blob;
++    env.drain_pause_ms = 200;
++    env.drain_tries = 25;
++    sstatus = reinit_run_soft(&sops, &env, rp_page_rw);
++    (void)p3phase(client, "reinit-soft-status", (uint64_t)sstatus, 0);
++    if (sstatus)
++      return sstatus;
++    if (kernel_copyout(rp.ga, &g, sizeof(g)) || kernel_copyout(rp.ma, &m, sizeof(m)) || m.state != PHASE3_MODULE_PREPARED || m.init_calls || m.hello_calls)
++      return REINIT_STATE_FAILED;
++    if (p3_attach_and_run(client, &g, rp.ga, &m, rp.ma, &blob))
++      return 52;
++    if (kernel_copyout(rp.ga, &g, sizeof(g)) || kernel_copyout(rp.ma, &m, sizeof(m)) || g.attachment_count || g.inflight || m.attached_proc || m.inflight || m.quarantined)
++      return 53;
++    return 0;
++  }
++#ifdef PHASE3_REINIT_SOFT_ONLY
++  return (void)p3phase(client, "reinit-refused", 13, 2), REINIT_REFUSED;
++#endif
++#endif
+ #ifdef PHASE3_TEMP_TRACE
+   (void)p3phase(client, "loader-clock", temp_trace_ns(), ++g_temp_trace_ordinal);
+ #endif

@@ -1,0 +1,22 @@
+{
+  "11": {
+    "url": "https://archive.freebsd.org/old-releases/VM-IMAGES/11.4-RELEASE/amd64/Latest/FreeBSD-11.4-RELEASE-amd64.qcow2.xz",
+    "manifest_url": "https://archive.freebsd.org/old-releases/VM-IMAGES/11.4-RELEASE/amd64/Latest/CHECKSUM.SHA256",
+    "sha256": "2bc1b8c753a35e26c23ce25070c12653d7048990a71a1ae4316dcb58801eb61a",
+    "src_url": "https://archive.freebsd.org/old-releases/amd64/11.4-RELEASE/src.txz",
+    "src_sha256": "3e86b1105d0686a54af4283fbaa9b5570aa9833034150fe3cda1f5bc115d5351",
+    "prepared_sha256": "49280648eca646f5fd365b7b65328a9e7d23b767755d9b9a29e0da47536b86d0",
+    "prepared_image": "/root/klkl/images/freebsd-11.qcow2",
+    "prepared_backing": "/root/klkl/images/official-11.qcow2"
+  },
+  "14": {
+    "url": "https://download.freebsd.org/releases/VM-IMAGES/14.4-RELEASE/amd64/Latest/FreeBSD-14.4-RELEASE-amd64-ufs.qcow2.xz",
+    "manifest_url": "https://download.freebsd.org/releases/VM-IMAGES/14.4-RELEASE/amd64/Latest/CHECKSUM.SHA256",
+    "sha256": "56e2893161b1f207c5022c6b41a9512adba41815d4518b1c935b0fc5febbb8c0",
+    "src_url": "https://download.freebsd.org/releases/amd64/14.4-RELEASE/src.txz",
+    "src_sha256": "1b337069331dbf0791dc43129900377da256ba1ec0ef94e0d3f6e6232de84fe2",
+    "prepared_sha256": "1e7ff62c8fa7afa03d9b503709844e09e244a458058bf819e1af56c7d774bea0",
+    "prepared_image": "/root/klkl/images/freebsd-14.qcow2",
+    "prepared_backing": "/root/lkl-freebsd/vm/freebsd-base.qcow2"
+  }
+}

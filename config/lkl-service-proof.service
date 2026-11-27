@@ -1,0 +1,11 @@
+[Unit]
+Description=Real Linux task and service execution proof
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/lkl-service-proof
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

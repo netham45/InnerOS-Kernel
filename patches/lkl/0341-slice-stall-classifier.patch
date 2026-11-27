@@ -1,0 +1,310 @@
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index 6409567..5f2da6a 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -66,7 +66,7 @@ LKL_ENTRY_POINTS := lkl_start_kernel lkl_sys_halt lkl_syscall lkl_trigger_irq \
+ 	lkl_cpu_acct_runs_snapshot lkl_cpu_acct_holdhist_snapshot \
+ 	lkl_cpu_acct_phases_snapshot lkl_cpu_acct_ext_runs \
+ 	lkl_cpu_acct_idle_snapshot lkl_cpu_acct_longholds_snapshot \
+-	lkl_cpu_acct_irqs_snapshot lkl_cpu_acct_preempt_snapshot lkl_cpu_acct_slices_snapshot lkl_external_stuck_snapshot lkl_cpu_lease_peek lkl_cpu_spin_configure \
++	lkl_cpu_acct_irqs_snapshot lkl_cpu_acct_preempt_snapshot lkl_cpu_acct_slices_snapshot lkl_cpu_acct_stalls_snapshot lkl_cpu_acct_stall_enable lkl_external_stuck_snapshot lkl_cpu_lease_peek lkl_cpu_spin_configure \
+ 	lkl_cpu_acct_cputime_enable \
+ 	lkl_external_task_claim_init \
+ 	lkl_external_task_bind lkl_external_task_bind_diagnostic \
+diff --git a/arch/lkl/include/asm/cpu_acct.h b/arch/lkl/include/asm/cpu_acct.h
+index 03af220..6d39f57 100644
+--- a/arch/lkl/include/asm/cpu_acct.h
++++ b/arch/lkl/include/asm/cpu_acct.h
+@@ -470,6 +470,41 @@ struct lkl_cpu_acct_slices {
+ 	u64 lost_hist[LKL_CPU_ACCT_SLICE_HIST];
+ };
+ int lkl_cpu_acct_slices_snapshot(struct lkl_cpu_acct_slices *out);
++
++/*
++ * Slice stall classifier (patch 0341, default off).  A lease slice whose
++ * thread was off a core for more than the threshold (lost = wall - thread CPU
++ * time, the 0325 sampler) is classified by the host thread's RUSAGE_THREAD
++ * deltas over the slice: preempted (involuntary switches), blocked (voluntary
++ * switches), faulted (page faults, no switch) or none (counters did not move:
++ * stalled without a scheduling event), and whether it changed CPU.  Needs the
++ * cputime sampler on; costs one thread_rusage host call per slice boundary
++ * while enabled.
++ */
++#define LKL_CPU_ACCT_STALL_DECLARED_BY_KERNEL 1
++#define LKL_CPU_ACCT_STALL_WORST 16
++struct lkl_cpu_acct_stall_worst {
++	u64 lost_ns, run_ns;
++	u32 key, cpu0, cpu1, pad;
++	u64 d_nvcsw, d_nivcsw, d_minflt, d_majflt, d_blocks;
++};
++struct lkl_cpu_acct_stalls {
++	u64 version;
++	u64 enabled;
++	u64 threshold_ns;
++	u64 big[LKL_CPU_ACCT_KEYS];		/* slices over the threshold */
++	u64 big_lost_ns[LKL_CPU_ACCT_KEYS];
++	u64 involuntary[LKL_CPU_ACCT_KEYS];	/* classes: one per big slice */
++	u64 voluntary[LKL_CPU_ACCT_KEYS];
++	u64 faulted[LKL_CPU_ACCT_KEYS];
++	u64 none[LKL_CPU_ACCT_KEYS];
++	u64 migrated[LKL_CPU_ACCT_KEYS];	/* independent: CPU changed */
++	u64 class_lost_ns[4];			/* inv, vol, fault, none */
++	u64 worst_n;
++	struct lkl_cpu_acct_stall_worst worst[LKL_CPU_ACCT_STALL_WORST];
++};
++void lkl_cpu_acct_stall_enable(int on, unsigned long long threshold_ns);
++int lkl_cpu_acct_stalls_snapshot(struct lkl_cpu_acct_stalls *out);
+ void lkl_cpu_acct_slice_resume(void);
+ void lkl_cpu_acct_sirq_add(unsigned int vec, u64 cycles);
+ void lkl_cpu_acct_irq_add(unsigned int irq, u64 cycles);
+diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/host_ops.h
+index 148c7c1..757b8bb 100644
+--- a/arch/lkl/include/uapi/asm/host_ops.h
++++ b/arch/lkl/include/uapi/asm/host_ops.h
+@@ -258,6 +258,13 @@ struct lkl_host_socket_request {
+  *
+  * @pci_ops - pointer to PCI host operations
+  */
++/* Scheduling counters of one host thread (see thread_rusage). */
++struct lkl_thread_rusage {
++	unsigned long long nvcsw, nivcsw, minflt, majflt, blocks;
++	unsigned int cpu;	/* CPU the thread ran on at the sample (rdtscp aux) */
++	unsigned int valid;
++};
++
+ struct lkl_host_operations {
+ 	const char *virtio_devices;
+ 
+@@ -354,6 +361,13 @@ struct lkl_host_operations {
+ 	 * a long hold that computed from one whose host thread was preempted.
+ 	 */
+ 	unsigned long long (*thread_cputime)(void);
++
++	/*
++	 * Optional (patch 0341): the calling host thread's scheduling counters
++	 * (RUSAGE_THREAD) and the CPU it runs on, for the lease accounting's
++	 * stall classifier.  Returns 0 and fills @out, or -1.
++	 */
++	int (*thread_rusage)(struct lkl_thread_rusage *out);
+ };
+ 
+ /**
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+index fb0a3e2..3bb9831 100644
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -256,12 +256,84 @@ static unsigned int lkl_cpu_acct_slice_bucket(u64 ns)
+ }
+ 
+ /* A host thread resumed after a hand-off and now runs the lease. */
++/*
++ * Stall classifier state (patch 0341): rusage at the start of the slice in
++ * progress; sampled only while cpu_acct_stall_on.
++ */
++static struct lkl_cpu_acct_stalls cpu_acct_stalls = { .version = 1 };
++static bool cpu_acct_stall_on;
++static struct lkl_thread_rusage cpu_acct_sl_ru0;
++
++static bool lkl_cpu_acct_ru_sample(struct lkl_thread_rusage *ru)
++{
++	ru->valid = 0;
++	return !lkl_ops->thread_rusage(ru) && ru->valid;
++}
++
++void lkl_cpu_acct_stall_enable(int on, unsigned long long threshold_ns)
++{
++	cpu_acct_stalls.threshold_ns = threshold_ns ? threshold_ns : 10000000ULL;
++	cpu_acct_stall_on = on && lkl_ops->thread_rusage != NULL;
++}
++
++int lkl_cpu_acct_stalls_snapshot(struct lkl_cpu_acct_stalls *out)
++{
++	if (!out)
++		return -EINVAL;
++	cpu_acct_stalls.enabled = cpu_acct_stall_on && lkl_ops->thread_cputime &&
++		!cpu_acct_cputime_off;
++	return lkl_cpu_acct_copy(&cpu_acct_stalls, out, sizeof(*out));
++}
++
++/* A big slice ended: classify it from the rusage deltas. */
++static void lkl_cpu_acct_stall_record(unsigned int key, u64 lost, u64 run_ns,
++				      const struct lkl_thread_rusage *ru1)
++{
++	struct lkl_cpu_acct_stalls *st = &cpu_acct_stalls;
++	const struct lkl_thread_rusage *ru0 = &cpu_acct_sl_ru0;
++	u64 d_nv = ru1->nvcsw - ru0->nvcsw, d_niv = ru1->nivcsw - ru0->nivcsw;
++	u64 d_min = ru1->minflt - ru0->minflt, d_maj = ru1->majflt - ru0->majflt;
++	unsigned int cls, w, worst = 0;
++
++	if (!ru0->valid)
++		return;
++	cls = d_niv ? 0 : d_nv ? 1 : (d_min + d_maj) ? 2 : 3;
++	st->big[key]++;
++	st->big_lost_ns[key] += lost;
++	(&st->involuntary[0] + cls * LKL_CPU_ACCT_KEYS)[key]++;
++	st->class_lost_ns[cls] += lost;
++	if (ru0->cpu != ru1->cpu)
++		st->migrated[key]++;
++	/* keep the LKL_CPU_ACCT_STALL_WORST largest, replace-min */
++	for (w = 1; w < LKL_CPU_ACCT_STALL_WORST; w++)
++		if (st->worst[w].lost_ns < st->worst[worst].lost_ns)
++			worst = w;
++	if (lost > st->worst[worst].lost_ns) {
++		struct lkl_cpu_acct_stall_worst *e = &st->worst[worst];
++
++		e->lost_ns = lost;
++		e->run_ns = run_ns;
++		e->key = key;
++		e->cpu0 = ru0->cpu;
++		e->cpu1 = ru1->cpu;
++		e->d_nvcsw = d_nv;
++		e->d_nivcsw = d_niv;
++		e->d_minflt = d_min;
++		e->d_majflt = d_maj;
++		e->d_blocks = ru1->blocks - ru0->blocks;
++		if (st->worst_n < LKL_CPU_ACCT_STALL_WORST)
++			st->worst_n++;
++	}
++}
++
+ void lkl_cpu_acct_slice_resume(void)
+ {
+ 	if (!cpu_acct_hold_sampled)
+ 		return;
+ 	cpu_acct_sl_thread = lkl_ops->thread_self();
+ 	cpu_acct_sl_cpu0 = lkl_ops->thread_cputime();
++	if (cpu_acct_stall_on)
++		lkl_cpu_acct_ru_sample(&cpu_acct_sl_ru0);
+ 	cpu_acct_sl_run0 = lkl_cpu_acct_tsc();
+ 	cpu_acct_sl_valid = true;
+ }
+@@ -270,11 +342,14 @@ static void lkl_cpu_acct_slice_close(unsigned int key, u64 now,
+ 				     u64 prev_close)
+ {
+ 	struct lkl_cpu_acct_slices *sl = &cpu_acct_slices;
++	struct lkl_thread_rusage ru1 = { 0 };
+ 	u64 cpu1;
+ 
+ 	if (!cpu_acct_hold_sampled)
+ 		return;
+ 	cpu1 = lkl_ops->thread_cputime();
++	if (cpu_acct_stall_on)
++		lkl_cpu_acct_ru_sample(&ru1);
+ 	if (cpu_acct_sl_valid &&
+ 	    lkl_ops->thread_equal(cpu_acct_sl_thread, lkl_ops->thread_self()) &&
+ 	    cpu_acct_sl_run0 >= prev_close && now >= cpu_acct_sl_run0) {
+@@ -295,6 +370,9 @@ static void lkl_cpu_acct_slice_close(unsigned int key, u64 now,
+ 		sl->gap_hist[lkl_cpu_acct_slice_bucket(
+ 			lkl_tsc_cycles_to_ns(gap))]++;
+ 		sl->lost_hist[lkl_cpu_acct_slice_bucket(lost)]++;
++		if (cpu_acct_stall_on && ru1.valid &&
++		    lost > cpu_acct_stalls.threshold_ns)
++			lkl_cpu_acct_stall_record(key, lost, run_ns, &ru1);
+ 	} else {
+ 		sl->unmeasured[key]++;
+ 		sl->unmeasured_tsc[key] += now - prev_close;
+@@ -307,6 +385,8 @@ static void lkl_cpu_acct_slice_close(unsigned int key, u64 now,
+ 	 */
+ 	cpu_acct_sl_thread = lkl_ops->thread_self();
+ 	cpu_acct_sl_cpu0 = cpu1;
++	if (cpu_acct_stall_on)
++		cpu_acct_sl_ru0 = ru1;
+ 	cpu_acct_sl_run0 = now;
+ 	cpu_acct_sl_valid = true;
+ }
+@@ -547,6 +627,8 @@ static void lkl_cpu_acct_hold_begin(unsigned int who)
+ 	/* The first slice of the hold runs on the acquiring thread. */
+ 	cpu_acct_sl_thread = cpu_acct_hold_thread;
+ 	cpu_acct_sl_cpu0 = cpu_acct_hold_cpu0;
++	if (cpu_acct_stall_on && cpu_acct_hold_sampled)
++		lkl_cpu_acct_ru_sample(&cpu_acct_sl_ru0);
+ 	cpu_acct_sl_run0 = cpu.acct_start;
+ 	cpu_acct_sl_valid = cpu_acct_hold_sampled;
+ 	if (cpu_acct_idle_since) {
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index 9580346..681f196 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -624,6 +624,31 @@ struct lkl_cpu_acct_slices {
+ 	uint64_t lost_hist[LKL_CPU_ACCT_SLICE_HIST];
+ };
+ int lkl_cpu_acct_slices_snapshot(struct lkl_cpu_acct_slices *out);
++/* Slice stall classifier (patch 0341): see asm/cpu_acct.h in the kernel tree. */
++#define LKL_CPU_ACCT_STALL_DECLARED_BY_KERNEL 1
++#define LKL_CPU_ACCT_STALL_WORST 16
++struct lkl_cpu_acct_stall_worst {
++	uint64_t lost_ns, run_ns;
++	uint32_t key, cpu0, cpu1, pad;
++	uint64_t d_nvcsw, d_nivcsw, d_minflt, d_majflt, d_blocks;
++};
++struct lkl_cpu_acct_stalls {
++	uint64_t version;
++	uint64_t enabled;
++	uint64_t threshold_ns;
++	uint64_t big[LKL_CPU_ACCT_KEYS];
++	uint64_t big_lost_ns[LKL_CPU_ACCT_KEYS];
++	uint64_t involuntary[LKL_CPU_ACCT_KEYS];
++	uint64_t voluntary[LKL_CPU_ACCT_KEYS];
++	uint64_t faulted[LKL_CPU_ACCT_KEYS];
++	uint64_t none[LKL_CPU_ACCT_KEYS];
++	uint64_t migrated[LKL_CPU_ACCT_KEYS];
++	uint64_t class_lost_ns[4];
++	uint64_t worst_n;
++	struct lkl_cpu_acct_stall_worst worst[LKL_CPU_ACCT_STALL_WORST];
++};
++void lkl_cpu_acct_stall_enable(int on, unsigned long long threshold_ns);
++int lkl_cpu_acct_stalls_snapshot(struct lkl_cpu_acct_stalls *out);
+ void lkl_cpu_acct_cputime_enable(int on);
+ #define LKL_CPU_LEASE_PEEK_DECLARED_BY_KERNEL 1
+ /*
+diff --git a/tools/lkl/lib/posix-host.c b/tools/lkl/lib/posix-host.c
+index feea9df..760ffd5 100644
+--- a/tools/lkl/lib/posix-host.c
++++ b/tools/lkl/lib/posix-host.c
+@@ -564,6 +564,38 @@ static unsigned long long thread_cputime_ns(void)
+ 	return 1e9*ts.tv_sec + ts.tv_nsec;
+ }
+ 
++#if defined(__FreeBSD__) && defined(RUSAGE_THREAD)
++/* Scheduling counters of the calling thread and the CPU it is on. */
++static int thread_rusage_sample(struct lkl_thread_rusage *out)
++{
++	struct rusage ru;
++
++	if (getrusage(RUSAGE_THREAD, &ru))
++		return -1;
++	out->nvcsw = ru.ru_nvcsw;
++	out->nivcsw = ru.ru_nivcsw;
++	out->minflt = ru.ru_minflt;
++	out->majflt = ru.ru_majflt;
++	out->blocks = ru.ru_inblock + ru.ru_oublock;
++#if defined(__x86_64__)
++	{
++		unsigned int lo, hi, aux;
++
++		/* IA32_TSC_AUX holds the CPU id on FreeBSD. */
++		__asm__ volatile("rdtscp" : "=a"(lo), "=d"(hi), "=c"(aux));
++		out->cpu = aux & 0xfff;
++	}
++#else
++	out->cpu = 0;
++#endif
++	out->valid = 1;
++	return 0;
++}
++#define THREAD_RUSAGE_OP .thread_rusage = thread_rusage_sample,
++#else
++#define THREAD_RUSAGE_OP
++#endif
++
+ #ifdef __FreeBSD__
+ /*
+  * FreeBSD implements SIGEV_THREAD with a new detached pthread for every
+@@ -1090,6 +1122,7 @@ struct lkl_host_operations lkl_host_ops = {
+ 	.tls_get = tsd_get,
+ 	.time = time_ns,
+ 	.thread_cputime = thread_cputime_ns,
++	THREAD_RUSAGE_OP
+ 	.timer_alloc = timer_alloc,
+ 	.timer_set_oneshot = timer_set_oneshot,
+ 	.timer_free = timer_free,

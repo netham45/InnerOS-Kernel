@@ -1,0 +1,24 @@
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+index d54484b..22e0cdb 100644
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -1045,6 +1045,19 @@ static void __cpu_try_get_unlock(int lock_ret, int n)
+ 
+ void lkl_cpu_change_owner(lkl_thread_t owner)
+ {
++#if !LKL_CPU_OWNER_TRACE && !(defined(PS5_HOTPATH) && PS5_HOTPATH)
++	/*
++	 * Patch 0328: a task bind or scheduler pass on the thread that already
++	 * owns the lease (the common syscall bind: the calling thread schedules
++	 * its own task) changes nothing.  Only the owner changes cpu.owner, so
++	 * reading it unlocked is race-free; this skips a contended host mutex
++	 * round trip per switch (F191/F192: "__switch_to glue" 13.6 us per jump
++	 * bind).
++	 */
++	if (cpu.count == 1 && READ_ONCE(cpu.owner) &&
++	    lkl_ops->thread_equal(READ_ONCE(cpu.owner), owner))
++		return;
++#endif
+ 	lkl_ops->mutex_lock(cpu.lock);
+ 	if (cpu.count > 1)
+ 		lkl_bug("bad count while changing owner\n");

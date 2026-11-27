@@ -1,0 +1,6 @@
+Package: ps5wl-bench-load
+Version: 1.0
+Architecture: all
+Maintainer: PS5 Wayland Bench <benchmark@localhost>
+Description: Harmless local package to exercise APT under desktop load
+ Files installed by this package exist only in the isolated benchmark image.

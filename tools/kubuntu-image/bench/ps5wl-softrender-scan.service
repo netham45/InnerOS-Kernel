@@ -1,0 +1,8 @@
+[Unit]
+Description=List guest processes using LLVM software graphics renderers
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ps5wl-softrender-scan
+StandardOutput=append:/var/log/ps5wl-bench.log
+StandardError=journal

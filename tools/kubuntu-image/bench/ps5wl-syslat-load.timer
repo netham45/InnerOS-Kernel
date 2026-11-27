@@ -1,0 +1,12 @@
+[Unit]
+Description=One-shot guest syscall latency after sustained desktop load starts
+Requires=ps5wl-bench-load.service
+After=ps5wl-bench-load.service
+
+[Timer]
+OnActiveSec=60s
+AccuracySec=1s
+Unit=ps5wl-syslat-load.service
+
+[Install]
+WantedBy=graphical.target

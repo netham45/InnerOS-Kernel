@@ -1,0 +1,227 @@
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -53,7 +53,8 @@
+ LKL_ENTRY_POINTS := lkl_start_kernel lkl_sys_halt lkl_syscall lkl_trigger_irq \
+ 	lkl_get_free_irq lkl_put_irq lkl_is_running lkl_bug lkl_printf \
+ 	lkl_init lkl_cleanup lkl_external_task_claim_init \
+-	lkl_external_task_bind lkl_external_task_unbind \
++	lkl_external_task_bind lkl_external_task_bind_diagnostic \
++	lkl_external_task_unbind \
+ 	lkl_external_task_get_identity lkl_external_task_clone \
+ 	lkl_external_task_commit lkl_external_task_rollback \
+ 	lkl_external_task_exit_commit lkl_external_task_wait \
+diff --git a/tools/lkl/include/lkl_external_task.h b/tools/lkl/include/lkl_external_task.h
+--- a/tools/lkl/include/lkl_external_task.h
++++ b/tools/lkl/include/lkl_external_task.h
+@@ -362,6 +362,40 @@
+ 
+ /* Bind/unbind named LKL wrappers to one native caller for this Linux task. */
+ int lkl_external_task_bind(struct lkl_external_task *task);
++
++/*
++ * Opt-in bind diagnostics. This performs the bind once and reports the exact
++ * validation/state decision plus native caller/owner identities. Values are
++ * observations only; callers must not infer ownership or retry from them.
++ */
++enum lkl_external_task_bind_reason {
++	LKL_EXTERNAL_BIND_OK = 0,
++	LKL_EXTERNAL_BIND_NULL_HANDLE,
++	LKL_EXTERNAL_BIND_BAD_MAGIC,
++	LKL_EXTERNAL_BIND_NULL_TASK,
++	LKL_EXTERNAL_BIND_CPU,
++	LKL_EXTERNAL_BIND_EXTERNAL_MODE,
++	LKL_EXTERNAL_BIND_CALLER_BOUND,
++	LKL_EXTERNAL_BIND_HANDLE_OWNED,
++	LKL_EXTERNAL_BIND_HANDLE_STATE,
++	LKL_EXTERNAL_BIND_TASK_EXITED,
++	LKL_EXTERNAL_BIND_ALLOC
++};
++struct lkl_external_task_bind_diagnostic {
++	uint32_t reason;
++	uint32_t magic;
++	int32_t state;
++	uint32_t task_present;
++	int32_t task_exit_state;
++	uint32_t reserved;
++	uint64_t handle;
++	uint64_t caller_thread;
++	uint64_t owner_thread;
++	uint64_t caller_bound_handle;
++};
++int lkl_external_task_bind_diagnostic(
++	struct lkl_external_task *task,
++	struct lkl_external_task_bind_diagnostic *diagnostic);
+ int lkl_external_task_unbind(struct lkl_external_task *task);
+ 
+ /* Query identity without substituting a native worker PID. */
+diff --git a/arch/lkl/kernel/external_tasks.c b/arch/lkl/kernel/external_tasks.c
+--- a/arch/lkl/kernel/external_tasks.c
++++ b/arch/lkl/kernel/external_tasks.c
+@@ -133,6 +133,34 @@
+ 	s32 parent_pid;
+ 	s32 thread_group_id;
+ };
++
++enum lkl_external_task_bind_reason {
++	LKL_EXTERNAL_BIND_OK,
++	LKL_EXTERNAL_BIND_NULL_HANDLE,
++	LKL_EXTERNAL_BIND_BAD_MAGIC,
++	LKL_EXTERNAL_BIND_NULL_TASK,
++	LKL_EXTERNAL_BIND_CPU,
++	LKL_EXTERNAL_BIND_EXTERNAL_MODE,
++	LKL_EXTERNAL_BIND_CALLER_BOUND,
++	LKL_EXTERNAL_BIND_HANDLE_OWNED,
++	LKL_EXTERNAL_BIND_HANDLE_STATE,
++	LKL_EXTERNAL_BIND_TASK_EXITED,
++	LKL_EXTERNAL_BIND_ALLOC,
++};
++
++struct lkl_external_task_bind_diagnostic {
++	u32 reason;
++	u32 magic;
++	s32 state;
++	u32 task_present;
++	s32 task_exit_state;
++	u32 reserved;
++	u64 handle;
++	u64 caller_thread;
++	u64 owner_thread;
++	u64 caller_bound_handle;
++};
++
+ 
+ /* Keep layout in sync with tools/lkl/include/lkl_external_task.h. */
+ struct lkl_external_file_info {
+@@ -2326,40 +2354,119 @@
+ 	return ret;
+ }
+ 
+-int lkl_external_task_bind(struct lkl_external_task *handle)
++static int external_task_bind(
++	struct lkl_external_task *handle,
++	struct lkl_external_task_bind_diagnostic *diagnostic)
+ {
+ 	struct lkl_task_binding *binding;
+-	int ret = validate_handle(handle);
+-
+-	if (ret)
+-		return ret;
++	lkl_thread_t caller = lkl_ops->thread_self();
++	int ret;
++
++	if (diagnostic)
++		*diagnostic = (struct lkl_external_task_bind_diagnostic) {
++			.handle = (unsigned long)handle,
++			.caller_thread = caller,
++			.state = -1,
++		};
++	if (!handle) {
++		if (diagnostic)
++			diagnostic->reason = LKL_EXTERNAL_BIND_NULL_HANDLE;
++		return -EINVAL;
++	}
++	if (diagnostic)
++		diagnostic->magic = handle->magic;
++	if (handle->magic != LKL_EXT_MAGIC) {
++		if (diagnostic)
++			diagnostic->reason = LKL_EXTERNAL_BIND_BAD_MAGIC;
++		return -EINVAL;
++	}
++	if (diagnostic)
++		diagnostic->task_present = handle->task != NULL;
++	if (!handle->task) {
++		if (diagnostic)
++			diagnostic->reason = LKL_EXTERNAL_BIND_NULL_TASK;
++		return -EINVAL;
++	}
++	if (diagnostic) {
++		diagnostic->state = handle->state;
++		diagnostic->owner_thread = handle->owner;
++		diagnostic->task_exit_state = READ_ONCE(handle->task->exit_state);
++	}
+ 	ret = external_cpu_get();
+-	if (ret < 0)
+-		return ret;
+-	if (!external_mode || current_binding() || handle->owner ||
+-	    (handle->state != LKL_EXT_LIVE && handle->state != LKL_EXT_INIT)) {
++	if (ret < 0) {
++		if (diagnostic)
++			diagnostic->reason = LKL_EXTERNAL_BIND_CPU;
++		return ret;
++	}
++	binding = current_binding();
++	if (diagnostic && binding)
++		diagnostic->caller_bound_handle = (unsigned long)binding->external;
++	if (!external_mode) {
++		ret = -EBUSY;
++		if (diagnostic)
++			diagnostic->reason = LKL_EXTERNAL_BIND_EXTERNAL_MODE;
++		goto out;
++	}
++	if (binding) {
++		ret = -EBUSY;
++		if (diagnostic)
++			diagnostic->reason = LKL_EXTERNAL_BIND_CALLER_BOUND;
++		goto out;
++	}
++	if (handle->owner) {
++		ret = -EBUSY;
++		if (diagnostic)
++			diagnostic->reason = LKL_EXTERNAL_BIND_HANDLE_OWNED;
++		goto out;
++	}
++	if (handle->state != LKL_EXT_LIVE && handle->state != LKL_EXT_INIT) {
+ 		ret = handle->state == LKL_EXT_EXITED ||
+ 		      handle->state == LKL_EXT_REAPED ? -ESRCH : -EBUSY;
++		if (diagnostic)
++			diagnostic->reason = LKL_EXTERNAL_BIND_HANDLE_STATE;
+ 		goto out;
+ 	}
+ 	if (READ_ONCE(handle->task->exit_state)) {
+ 		ret = -ESRCH;
++		if (diagnostic)
++			diagnostic->reason = LKL_EXTERNAL_BIND_TASK_EXITED;
+ 		goto out;
+ 	}
+ 	binding = kzalloc(sizeof(*binding), GFP_KERNEL);
+ 	if (!binding) {
+ 		ret = -ENOMEM;
+-		goto out;
+-	}
+-	handle->owner = lkl_ops->thread_self();
++		if (diagnostic)
++			diagnostic->reason = LKL_EXTERNAL_BIND_ALLOC;
++		goto out;
++	}
++	handle->owner = caller;
+ 	binding->task = handle->task;
+ 	binding->external = handle;
+ 	lkl_ops->tls_set(task_key, binding);
+ 	switch_to_host_task(handle->task);
+ 	ret = 0;
+ out:
++	if (diagnostic) {
++		diagnostic->state = handle->state;
++		diagnostic->owner_thread = handle->owner;
++		diagnostic->task_exit_state = READ_ONCE(handle->task->exit_state);
++	}
+ 	lkl_cpu_put();
+ 	return ret;
++}
++
++int lkl_external_task_bind(struct lkl_external_task *handle)
++{
++	return external_task_bind(handle, NULL);
++}
++
++int lkl_external_task_bind_diagnostic(
++	struct lkl_external_task *handle,
++	struct lkl_external_task_bind_diagnostic *diagnostic)
++{
++	if (!diagnostic)
++		return -EINVAL;
++	return external_task_bind(handle, diagnostic);
+ }
+ 
+ int lkl_external_task_unbind(struct lkl_external_task *handle)

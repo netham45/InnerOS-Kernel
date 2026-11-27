@@ -1,0 +1,9 @@
+{"source": "kernel/arch/lkl/kernel/external_tasks.c",
+ "pieces": [
+  {"file": "kernel/arch/lkl/kernel/external_files.inc", "from": "external_file_enter_common", "title": "external files and console"},
+  {"file": "kernel/arch/lkl/kernel/external_mappings.inc", "from": "external_mapping_find", "title": "external mappings: aliases, create/split/clone, pin, begin/end"},
+  {"file": "kernel/arch/lkl/kernel/external_handles.inc", "from": "validate_handle", "title": "task handles, vfork, bind/unbind, fused syscall, syscall accessors"},
+  {"file": "kernel/arch/lkl/kernel/external_process.inc", "from": "lkl_external_task_seccomp", "title": "seccomp, futex, tid/robust list, exec, clone, commit, exit, wait"},
+  {"file": "kernel/arch/lkl/kernel/external_signals.inc", "from": "lkl_external_stuck_fill_task", "title": "stuck/census snapshots, signal queueing and delivery, mm release, halt"},
+  {"file": "kernel/arch/lkl/kernel/external_fibers.inc", "from": "lkl_ext_task_fiber_abort_bootstrap", "title": "M:N task fibers: prepare, submit, poll, execute, bootstrap, cleanup"}
+ ]}

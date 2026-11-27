@@ -1,0 +1,34 @@
+From: LKL FreeBSD PS5 launch
+Subject: [PATCH] lkl: do not rebuild anon groups into VMAs without an anon_vma
+
+lkl_ext_user_rebuild_anon_group() rebuilds a whole four-page host block
+and may cover neighbouring anonymous VMAs, but the fault handler prepares
+an anon_vma only for the faulting VMA. A neighbour that never held an
+anonymous page, such as glibc's PROT_NONE guard page beside a thread
+stack, has no anon_vma, so folio_add_new_anon_rmap() hit the BUG_ON in
+__folio_set_anon(). Ubuntu's multipathd (mlockall, then pthread_create)
+panicked LKL this way.
+
+Fall back to the ordinary single-page fault when a slot's VMA has no
+anon_vma. Linux would not populate that VMA either.
+
+---
+diff --git a/mm/memory.c b/mm/memory.c
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -3413,6 +3413,15 @@
+ 		    (slot_vma->vm_flags & (VM_SHARED | VM_MAYSHARE)) ||
+ 		    userfaultfd_armed(slot_vma))
+ 			return 0;
++		/*
++		 * The caller prepared only the faulting VMA. A neighbouring VMA
++		 * without an anon_vma has never held an anonymous page (for
++		 * example a PROT_NONE stack guard beside a thread stack); Linux
++		 * would not populate it, so leave the block to the single-page
++		 * path rather than install folios with no anon rmap.
++		 */
++		if (!slot_vma->anon_vma)
++			return 0;
+ 		slot_vmas[index] = slot_vma;
+ 	}
+ 

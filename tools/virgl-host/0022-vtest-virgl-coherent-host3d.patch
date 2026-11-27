@@ -1,0 +1,371 @@
+diff --git a/vtest/vtest_renderer.c b/vtest/vtest_renderer.c
+--- a/vtest/vtest_renderer.c
++++ b/vtest/vtest_renderer.c
+@@ -32,8 +32,9 @@
+ #include <time.h>
+ #include <unistd.h>
+ #include <fcntl.h>
+ #include <limits.h>
++#include <errno.h>
+ #include <c11/threads.h>
+ 
+ #include "virgl_hw.h"
+ #include "virglrenderer.h"
+@@ -93,8 +94,14 @@
+    uint32_t target, format, width, height, depth, array_size, last_level;
+    bool private_backing;
+ 
+    struct iovec iov;
++   /* Virgl HOST3D: mapped GL P and guest-visible FreeBSD shared-memory S. */
++   struct list_head mirror_head;
++   uint8_t *mirror_gl;
++   uint8_t *mirror_shadow;
++   size_t mirror_size;
++   bool mirror_registered;
+ };
+ 
+ struct vtest_sync {
+    struct list_head head;
+@@ -202,14 +209,19 @@
+ 
+    struct list_head free_resources;
+    uint32_t next_resource_id;
+    struct util_hash_table *resources; /* ID -> live owning vtest_resource */
++   struct list_head mirrored_resources;
++   mtx_t mirror_mutex;
+ 
+    struct list_head free_syncs;
+    int next_sync_id;
+ 
+    struct vtest_context *current_context;
+ };
++
++static void vtest_mirror_push(void);
++static void vtest_mirror_pull(void);
+ 
+ /*
+  * VCMD_RESOURCE_BUSY_WAIT is used to wait GPU works (VCMD_SUBMIT_CMD) or CPU
+  * works (VCMD_TRANSFER_GET2).  A fence is needed only for GPU works.
+@@ -221,8 +233,9 @@
+ 
+ static void vtest_write_implicit_fence(UNUSED void *cookie, uint32_t fence_id_in)
+ {
+    struct vtest_renderer *renderer = (struct vtest_renderer*)cookie;
++   vtest_mirror_pull();
+    renderer->implicit_fence_completed = fence_id_in;
+ }
+ 
+ static void vtest_signal_timeline(struct vtest_timeline *timeline,
+@@ -233,8 +246,9 @@
+                                       UNUSED uint32_t ring_idx,
+                                       uint64_t fence_id)
+ {
+    struct vtest_timeline_submit *submit = (void*)(uintptr_t)fence_id;
++   vtest_mirror_pull();
+    vtest_signal_timeline(submit->timeline, submit);
+ }
+ 
+ static int vtest_get_drm_fd(void *cookie)
+@@ -269,8 +283,67 @@
+ #define VTEST_GLOBAL_BACKING_LIMIT (256u * 1024u * 1024u)
+ #define VTEST_STAGING_TRANSFER_LIMIT (64u * 1024u * 1024u)
+ static size_t private_backing_bytes;
+ static bool trace_virgl_resources;
++static size_t mirrored_bytes;
++
++/* A FreeBSD shared-memory object cannot directly back Mesa Zink's GL
++ * buffer.  Keep guest-visible S and persistently mapped GL P in sync at
++ * command/fence boundaries.  Q records the last synchronized bytes.
++ * Check whole words first; merge individual bytes only when they differ,
++ * preserving independent CPU and GPU writes within one machine word. */
++static void vtest_mirror_copy(bool from_guest)
++{
++   struct vtest_resource *res;
++
++   mtx_lock(&renderer.mirror_mutex);
++   LIST_FOR_EACH_ENTRY(res, &renderer.mirrored_resources, mirror_head) {
++      uint8_t *s = res->iov.iov_base;
++      uint8_t *p = res->mirror_gl;
++      uint8_t *q = res->mirror_shadow;
++      size_t i = 0;
++
++      for (; res->mirror_size - i >= sizeof(uint64_t); i += sizeof(uint64_t)) {
++         uint64_t src = 0, last = 0;
++         memcpy(&src, (from_guest ? s : p) + i, sizeof(src));
++         memcpy(&last, q + i, sizeof(last));
++         if (src == last)
++            continue;
++         for (size_t j = 0; j < sizeof(uint64_t); j++) {
++            size_t at = i + j;
++            if (from_guest) {
++               if (s[at] != q[at])
++                  p[at] = q[at] = s[at];
++            } else if (p[at] != q[at] && s[at] == q[at]) {
++               s[at] = q[at] = p[at];
++            } else if (p[at] == s[at]) {
++               q[at] = p[at];
++            }
++         }
++      }
++      for (; i < res->mirror_size; i++) {
++         if (from_guest) {
++            if (s[i] != q[i])
++               p[i] = q[i] = s[i];
++         } else if (p[i] != q[i] && s[i] == q[i]) {
++            s[i] = q[i] = p[i];
++         } else if (p[i] == s[i]) {
++            q[i] = p[i];
++         }
++      }
++   }
++   mtx_unlock(&renderer.mirror_mutex);
++}
++
++static void vtest_mirror_push(void)
++{
++   vtest_mirror_copy(true);
++}
++
++static void vtest_mirror_pull(void)
++{
++   vtest_mirror_copy(false);
++}
+ 
+ static struct vtest_resource *vtest_new_resource(uint32_t client_res_id)
+ {
+    struct vtest_resource *res;
+@@ -296,8 +369,13 @@
+    res->imported = false;
+    res->references = 1;
+    res->global_virgl = false;
+    res->private_backing = false;
++   list_inithead(&res->mirror_head);
++   res->mirror_gl = NULL;
++   res->mirror_shadow = NULL;
++   res->mirror_size = 0;
++   res->mirror_registered = false;
+    res->iov.iov_base = NULL;
+    res->iov.iov_len = 0;
+ 
+    return res;
+@@ -313,8 +391,20 @@
+ 
+    assert(res->references);
+    if (--res->references)
+       return;
++   if (res->mirror_gl) {
++      if (res->mirror_registered) {
++         mtx_lock(&renderer.mirror_mutex);
++         list_del(&res->mirror_head);
++         mtx_unlock(&renderer.mirror_mutex);
++         mirrored_bytes -= res->mirror_size;
++      }
++      virgl_renderer_resource_unmap(res->res_id);
++      res->mirror_gl = NULL;
++   }
++   free(res->mirror_shadow);
++   res->mirror_shadow = NULL;
+ 
+    if (res->private_backing) {
+       virgl_renderer_resource_detach_iov(res->res_id, NULL, NULL);
+       private_backing_bytes -= res->iov.iov_len;
+@@ -664,13 +754,19 @@
+    list_inithead(&renderer.active_contexts);
+    list_inithead(&renderer.free_contexts);
+    list_inithead(&renderer.free_resources);
+    list_inithead(&renderer.free_syncs);
++   list_inithead(&renderer.mirrored_resources);
++   if (mtx_init(&renderer.mirror_mutex, mtx_plain) != thrd_success)
++      return -1;
+    private_backing_bytes = 0;
++   mirrored_bytes = 0;
+    trace_virgl_resources = getenv("VTEST_TRACE_VIRGL_RESOURCES") != NULL;
+    renderer.resources = util_hash_table_create(u32_hash_func, u32_equal_func, resource_registry_destroy);
+-   if (!renderer.resources)
+-      return -1;
++   if (!renderer.resources) {
++      mtx_destroy(&renderer.mirror_mutex);
++      return -1;
++   }
+ 
+    ctx_flags |= VIRGL_RENDERER_THREAD_SYNC;
+    /* Only the stand-in needs renderer-owned persistent/coherent GL storage. */
+    if (!getenv("WB_VTEST_INTERNAL_BLOB"))
+@@ -679,8 +775,9 @@
+    if (ret) {
+       fprintf(stderr, "failed to initialise renderer.\n");
+       util_hash_table_destroy(renderer.resources);
+       renderer.resources = NULL;
++      mtx_destroy(&renderer.mirror_mutex);
+       return -1;
+    }
+ 
+    renderer.multi_clients = multi_clients;
+@@ -734,8 +831,9 @@
+ 
+    virgl_renderer_cleanup(&renderer);
+    util_hash_table_destroy(renderer.resources);
+    renderer.resources = NULL;
++   mtx_destroy(&renderer.mirror_mutex);
+ }
+ 
+ static struct vtest_context *vtest_new_context(struct vtest_input *input,
+                                                int out_fd)
+@@ -1420,17 +1518,136 @@
+ 
+    return vtest_create_resource_internal(ctx, VCMD_RESOURCE_CREATE2, &args, shm_size);
+ }
+ 
+-int vtest_resource_create_blob(UNUSED uint32_t length_dw)
++/* Seven-word Linux guest extension, scoped to virgl capsets.  Unlike Venus'
++ * original six-word blob, this has an explicit guest resource ID and a
++ * real mapped-GL-buffer <-> FreeBSD shared-memory transport (not a fake
++ * export FD: vrend cannot export surfaceless GL buffers without GBM). */
++static int vtest_create_virgl_blob(struct vtest_context *ctx)
++{
++   uint32_t request[7], reply[4];
++   struct virgl_renderer_resource_create_blob_args args = {0};
++   struct vtest_resource *res = NULL;
++   void *map = NULL;
++   uint64_t mapped_size = 0;
++   uint32_t guest_id;
++   int fd = -1, status = 0, ret;
++   bool created = false;
++
++   if (ctx->input->read(ctx->input, request, sizeof(request)) != sizeof(request))
++      return -1;
++   guest_id = request[6];
++   args.blob_mem = request[0];
++   args.blob_flags = request[1];
++   args.size = (uint64_t)request[2] | (uint64_t)request[3] << 32;
++   args.blob_id = (uint64_t)request[4] | (uint64_t)request[5] << 32;
++   args.res_handle = guest_id;
++   args.ctx_id = ctx->ctx_id;
++
++   if (ctx->protocol_version < 3 ||
++       (ctx->capset_id != VTEST_CAPSET_VIRGL &&
++        ctx->capset_id != VTEST_CAPSET_VIRGL2) ||
++       args.blob_mem != VIRGL_RENDERER_BLOB_MEM_HOST3D ||
++       !(args.blob_flags & VIRGL_RENDERER_BLOB_FLAG_USE_MAPPABLE) ||
++       !guest_id || guest_id >= 0x80000000u || !args.size ||
++       args.size > SIZE_MAX)
++      status = EINVAL;
++   else if (util_hash_table_get(renderer.resources, intptr_to_pointer(guest_id)))
++      status = EEXIST;
++   else if (args.size > VTEST_GLOBAL_BACKING_LIMIT ||
++            mirrored_bytes > VTEST_GLOBAL_BACKING_LIMIT - args.size)
++      status = ENOMEM;
++   if (status)
++      goto error;
++
++   res = vtest_new_resource(guest_id);
++   if (!res) {
++      status = ENOMEM;
++      goto error;
++   }
++   res->mirror_shadow = calloc(1, (size_t)args.size);
++   if (!res->mirror_shadow) {
++      status = ENOMEM;
++      goto error;
++   }
++   fd = vtest_create_resource_setup_shm(res, (size_t)args.size);
++   if (fd < 0) {
++      status = errno ? errno : ENOMEM;
++      goto error;
++   }
++   ret = virgl_renderer_resource_create_blob(&args);
++   if (ret) {
++      status = ret < 0 ? -ret : ret;
++      goto error;
++   }
++   created = true;
++   ret = virgl_renderer_resource_map(guest_id, &map, &mapped_size);
++   if (ret || !map || mapped_size < args.size) {
++      status = ret ? (ret < 0 ? -ret : ret) : EINVAL;
++      goto error;
++   }
++   res->mirror_gl = map;
++   res->mirror_size = (size_t)args.size;
++   memset(map, 0, (size_t)args.size);
++   res->global_virgl = true;
++   if (util_hash_table_set(renderer.resources, intptr_to_pointer(guest_id), res) != PIPE_OK ||
++       util_hash_table_set(ctx->resource_table, intptr_to_pointer(guest_id), res) != PIPE_OK) {
++      status = ENOMEM;
++      goto error;
++   }
++   virgl_renderer_ctx_attach_resource(ctx->ctx_id, guest_id);
++   mtx_lock(&renderer.mirror_mutex);
++   list_addtail(&res->mirror_head, &renderer.mirrored_resources);
++   res->mirror_registered = true;
++   mirrored_bytes += res->mirror_size;
++   mtx_unlock(&renderer.mirror_mutex);
++
++   reply[0] = 1;
++   reply[1] = VCMD_RESOURCE_CREATE_BLOB;
++   reply[2] = guest_id;
++   ret = vtest_block_write(ctx->out_fd, reply, 3 * sizeof(uint32_t));
++   if (ret != 3 * (int)sizeof(uint32_t)) {
++      close(fd);
++      return -1; /* Context destruction owns the registered resource. */
++   }
++   ret = vtest_send_fd(ctx->out_fd, fd);
++   close(fd);
++   return ret < 0 ? -1 : 0;
++
++error:
++   if (fd >= 0)
++      close(fd);
++   if (res) {
++      if (created)
++         vtest_unref_resource(res);
++      else {
++         free(res->mirror_shadow);
++         if (res->iov.iov_base)
++            munmap(res->iov.iov_base, res->iov.iov_len);
++         list_add(&res->head, &renderer.free_resources);
++      }
++   }
++   reply[0] = 2;
++   reply[1] = VCMD_RESOURCE_CREATE_BLOB;
++   reply[2] = 0;
++   reply[3] = status;
++   return vtest_block_write(ctx->out_fd, reply, sizeof(reply)) == sizeof(reply) ? 0 : -1;
++}
++
++int vtest_resource_create_blob(uint32_t length_dw)
+ {
+    struct vtest_context *ctx = vtest_get_current_context();
+    uint32_t res_create_blob_buf[VCMD_RES_CREATE_BLOB_SIZE];
+    uint32_t resp_buf[VTEST_HDR_SIZE + 1];
+    struct virgl_renderer_resource_create_blob_args args;
+    struct vtest_resource *res;
+    int fd;
+    int ret;
++   if (length_dw == 7)
++      return vtest_create_virgl_blob(ctx);
++   if (length_dw != VCMD_RES_CREATE_BLOB_SIZE)
++      return -EINVAL;
+ 
+    ret = ctx->input->read(ctx->input, res_create_blob_buf,
+                           sizeof(res_create_blob_buf));
+    if (ret != sizeof(res_create_blob_buf))
+@@ -1923,8 +2140,9 @@
+       free(cbuf);
+       return -1;
+    }
+ 
++   vtest_mirror_push();
+    ret = virgl_renderer_submit_cmd(cbuf, ctx->ctx_id, length_dw);
+ 
+    free(cbuf);
+    if (ret)
+@@ -2737,8 +2955,9 @@
+       if (ret)
+          goto out;
+    }
+ 
++   vtest_mirror_push();
+    ret = virgl_renderer_submit_cmd((void *)cmds, ctx->ctx_id, batch->cmd_size);
+    if (ret)
+       goto out;
+ 

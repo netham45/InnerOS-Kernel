@@ -1,0 +1,9 @@
+[Unit]
+Description=PS5 guest %i scheduled trace capture
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ps5wl-trace
+StandardOutput=append:/var/log/ps5wl-trace.log
+StandardError=journal
+TimeoutStartSec=60s

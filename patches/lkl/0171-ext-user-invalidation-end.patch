@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000171 Mon Sep 17 00:00:00 2001
+From: Nathan Ladwig <netham45@gmail.com>
+Date: Mon, 19 Oct 2026 00:00:00 +0000
+Subject: [PATCH] lkl: pair translated invalidation with notifier end
+
+Keep translated-code publication closed from MMU notifier range start until the
+matching range end.  Flush ordinary queued PTE projections before opening and
+before closing the interval so no stale publication window exists around the
+Linux page-table mutation.
+---
+ arch/lkl/include/asm/ext_user.h  |  3 +++
+ arch/lkl/kernel/ext_user/mm.c    | 35 ++++++++++++++++++++++++++++++++++-
+ tools/lkl/include/lkl_ext_user.h |  2 ++
+ 3 files changed, 39 insertions(+), 1 deletion(-)
+
+diff --git a/arch/lkl/include/asm/ext_user.h b/arch/lkl/include/asm/ext_user.h
+index 23b8615a643823c3dca75a96e0161807387be652..6a0bb5c040eaf0a44601bc440a41f601681a0a84 100644
+--- a/arch/lkl/include/asm/ext_user.h
++++ b/arch/lkl/include/asm/ext_user.h
+@@ -95,10 +95,11 @@ struct lkl_ext_user_lifecycle {
+ #define LKL_EXT_USER_PROT_EXEC		(1U << 2)
+ 
+ #define LKL_EXT_USER_PROJECT_FILE_WORLD_READABLE	(1U << 0)
++#define LKL_EXT_USER_PROJECT_INVALIDATION_OPEN		(1U << 1)
+ #define LKL_EXT_USER_PROJECT_FILE		(1U << 2)
+ #define LKL_EXT_USER_PROJECT_SHARED		(1U << 3)
+ #define LKL_EXT_USER_PROJECT_COW		(1U << 4)
+ #define LKL_EXT_USER_PROJECT_FILE_MISALIGNED	(1U << 5)
+ 
+ enum lkl_ext_user_projection_kind {
+ 	LKL_EXT_USER_PROJECT_MAP = 1,
+@@ -127,6 +127,8 @@ struct lkl_ext_user_projection_ops {
+ 	int (*project)(void *opaque,
+ 		       const struct lkl_ext_user_projection *operations,
+ 		       u32 count);
++	int (*translation_invalidate_end)(void *opaque, u64 mm_id,
++					 u64 address, u64 length);
+ 	int (*translation_overlap)(void *opaque, u64 mm_id, u64 address,
+ 				   u64 length);
+ 	int (*release)(void *opaque, u64 mm_id);
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+index 539ce62f54978b8e8c533fee436504896972e61e..34ed70141d4650644f5aebd64044ddbb86188e2b 100644
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -194,7 +194,8 @@ static void lkl_ext_user_projection_append(struct lkl_ext_mm *context,
+ 	 * coalescing an always-safe over-revocation. */
+ 	operation.kind = LKL_EXT_USER_PROJECT_UNMAP;
+ 	operation.prot = 0;
+-	operation.flags = 0;
++	operation.flags &=
++		LKL_EXT_USER_PROJECT_INVALIDATION_OPEN;
+ 	operation.reserved = 0;
+ 	operation.physical_offset = 0;
+ 	operation.mm_id = context->id;
+@@ -437,6 +437,7 @@ static int lkl_ext_user_invalidate_notifier(struct mmu_notifier *mn,
+ 		struct lkl_ext_user_notifier, notifier);
+ 	struct lkl_ext_mm *context = notifier->context;
+ 	unsigned long start, end;
++	int error;
+ 	struct lkl_ext_user_projection operation;
+ 
+ 	if (context->releasing_translation || !context->vmspace ||
+@@ -448,8 +449,12 @@ static int lkl_ext_user_invalidate_notifier(struct mmu_notifier *mn,
+ 	end = PAGE_ALIGN(range->end);
+ 	if (end <= start)
+ 		return -EINVAL;
++	error = lkl_ext_user_flush_mm(range->mm);
++	if (error)
++		return error;
+ 	operation = (struct lkl_ext_user_projection) {
+ 		.kind = LKL_EXT_USER_PROJECT_UNMAP,
++		.flags = LKL_EXT_USER_PROJECT_INVALIDATION_OPEN,
+ 		.address = start,
+ 		.length = end - start,
+ 	};
+@@ -457,6 +462,30 @@ static int lkl_ext_user_invalidate_notifier(struct mmu_notifier *mn,
+ 	return lkl_ext_user_flush_mm(range->mm);
+ }
+ 
++static void lkl_ext_user_invalidate_notifier_end(struct mmu_notifier *mn,
++	const struct mmu_notifier_range *range)
++{
++	struct lkl_ext_user_notifier *notifier = container_of(mn,
++		struct lkl_ext_user_notifier, notifier);
++	struct lkl_ext_mm *context = notifier->context;
++	unsigned long start, end;
++	int error;
++
++	if (context->releasing_translation || !context->vmspace ||
++	    context->failed || context->dying || range->end <= range->start)
++		return;
++	start = range->start & PAGE_MASK;
++	end = PAGE_ALIGN(range->end);
++	if (end <= start)
++		return;
++	error = lkl_ext_user_flush_mm(range->mm);
++	if (!error)
++		error = lkl_ext_user_projection_ops->translation_invalidate_end(
++			context->vmspace, context->id, start, end - start);
++	if (error)
++		(void)lkl_ext_user_fail_mm(range->mm, error);
++}
++
+ static void lkl_ext_user_release_notifier(struct mmu_notifier *mn,
+ 	struct mm_struct *mm)
+ {
+@@ -485,6 +514,7 @@ static const struct mmu_notifier_ops lkl_ext_user_notifier_ops = {
+ 	.alloc_notifier = lkl_ext_user_alloc_notifier,
+ 	.free_notifier = lkl_ext_user_free_notifier,
+ 	.invalidate_range_start = lkl_ext_user_invalidate_notifier,
++	.invalidate_range_end = lkl_ext_user_invalidate_notifier_end,
+ 	.release = lkl_ext_user_release_notifier,
+ };
+ 
+@@ -492,7 +522,8 @@ int lkl_ext_user_register_projection_ops(
+ 	const struct lkl_ext_user_projection_ops *ops)
+ {
+ 	if (!ops || !ops->attach || !ops->project ||
+-	    !ops->translation_overlap || !ops->release)
++	    !ops->translation_invalidate_end || !ops->translation_overlap ||
++	    !ops->release)
+ 		return -EINVAL;
+ 	if (lkl_ext_user_projection_ops && lkl_ext_user_projection_ops != ops)
+ 		return -EBUSY;
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index 07119933cdf28a6bcf5eb5a571485abad0c5f435..1f052fac6500206ab7b5b66bd0973216cadac487 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -65,10 +65,11 @@ struct lkl_ext_user_lifecycle {
+ #define LKL_EXT_USER_PROT_WRITE (1U << 1)
+ #define LKL_EXT_USER_PROT_EXEC (1U << 2)
+ #define LKL_EXT_USER_PROJECT_FILE_WORLD_READABLE (1U << 0)
++#define LKL_EXT_USER_PROJECT_INVALIDATION_OPEN (1U << 1)
+ #define LKL_EXT_USER_PROJECT_FILE (1U << 2)
+ #define LKL_EXT_USER_PROJECT_SHARED (1U << 3)
+ #define LKL_EXT_USER_PROJECT_COW (1U << 4)
+ #define LKL_EXT_USER_PROJECT_FILE_MISALIGNED (1U << 5)
+ 
+ enum lkl_ext_user_projection_kind {
+ 	LKL_EXT_USER_PROJECT_MAP = 1,
+@@ -84,6 +84,7 @@ struct lkl_ext_user_page_state {
+ struct lkl_ext_user_projection_ops {
+ 	int (*attach)(void *, uint64_t, int32_t, int32_t);
+ 	int (*project)(void *, const struct lkl_ext_user_projection *, uint32_t);
++	int (*translation_invalidate_end)(void *, uint64_t, uint64_t, uint64_t);
+ 	int (*translation_overlap)(void *, uint64_t, uint64_t, uint64_t);
+ 	int (*release)(void *, uint64_t);
+ };
+-- 
+2.51.0

@@ -1,0 +1,1401 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/* Direct 4 KiB native fault service; included by mm_kernel.inc. */
+#include "mm_prot.h"
+#include <asm/hostshm.h>
+/* A native MAP that finds the host short of memory (the core's pmap_enter is PMAP_ENTER_NOSLEEP, so it never sleeps for a page under the lease) answers -EAGAIN: nothing native-visible was
+ * created, the task is resumed and simply faults again after the core's backoff outside the lease.  LKL_MAP_SHORTAGE_RETRIES consecutive refusals (about a minute of 5 ms naps) end in
+ * SIGBUS like any MAP that cannot be installed. */
+#define LKL_MAP_SHORTAGE_RETRIES 12000
+static atomic_long_t lkl_kernel_map_shortage;	/* faults resumed for a retry after -EAGAIN (counter) */
+static atomic_long_t lkl_kernel_map_refused;	/* MAP ops the core refused (answered with SIGBUS); a counter for the census/diagnostics */
+static struct lkl_ext_user_fault_profile lkl_kernel_fault_profile;
+/* Anonymous writable faults whose aligned 2 MiB window lies entirely inside the VMA: what a 2 MiB leaf (L1 / THP) could take */
+static atomic_long_t lkl_kernel_anon_w_2m;
+/* Where the lease time of a successful granule projection goes, by fault class (lkl_kernel_fault_class): [class][0] projections, [1] projection_lock wait, [2] pending-revocation flush, [3] lookup (PTL walk +
+ * page references), [4] the core's project() call.  TSC cycles, updated under the CPU lease. */
+static u64 lkl_kernel_pq_cost[6][5];
+
+/* The profile class of a faulting VMA (fields class_*[0..5], see struct lkl_ext_user_fault_profile): 0 anon writable, 1 anon read-only, 2 private file exec, 3 private file
+ * read-only, 4 private file writable, 5 shared or special (shmem, memfd/hostshm, device).  [6] and [7] stay the fault-around / prefault counters. */
+static unsigned int lkl_kernel_fault_class(struct vm_area_struct *vma)
+{
+	if (vma_is_anonymous(vma))
+		return (vma->vm_flags & VM_WRITE) ? 0 : 1;
+	if ((vma->vm_flags & (VM_SHARED | VM_IO | VM_PFNMAP | VM_MIXEDMAP)))
+		return 5;
+	if (vma->vm_flags & VM_EXEC)
+		return 2;
+	return (vma->vm_flags & VM_WRITE) ? 4 : 3;
+}
+
+
+/* release/tail/total/handoff accounting adds timestamp reads to every fault: compiled in only with KCFLAGS=-DLKL_FAULT_SPLIT=1 (default 0, no cost). */
+#ifndef LKL_FAULT_SPLIT
+#define LKL_FAULT_SPLIT 0
+#endif
+#if LKL_FAULT_SPLIT
+#define LKL_FS_STAMP() lkl_cpu_acct_tsc()
+#define LKL_FS_ADD(field, t0) (lkl_kernel_fault_profile.field += lkl_cpu_acct_tsc() - (t0))
+#else
+#define LKL_FS_STAMP() 0
+#define LKL_FS_ADD(field, t0) do { } while (0)
+#endif
+static struct lkl_ext_user_native_ready_profile lkl_kernel_native_ready_profile;
+
+/*
+ * What one present PTE may project natively (the per-PTE part of lkl_kernel_lookup, shared with the fault-around collector).  The PTL of the page table
+ * holding `pte` is held by the caller.  Returns 0 with *op filled and (RAM pages) a reference in *page, -EFAULT when the PTE grants nothing, -ERANGE for a PFN
+ * that is neither RAM nor a live hostshm window.
+ */
+static int lkl_kernel_pte_op(struct mm_struct *mm, struct vm_area_struct *vma,
+	unsigned long address, pte_t pte, bool write_fault,
+	struct lkl_ext_user_projection *op, struct page **page)
+{
+	unsigned long physical;
+	u32 prot;
+
+	*page = NULL;
+	prot = lkl_kernel_fault_prot(lkl_kernel_pte_prot(pte),
+		vma->vm_flags & VM_READ, vma->vm_flags & VM_WRITE,
+		vma->vm_flags & VM_EXEC, write_fault);
+	if (!prot)
+		return -EFAULT;
+	physical = pte_pfn(pte) << PAGE_SHIFT;
+	if (lkl_hostshm_pfn_window(pte_pfn(pte))) {
+		/* A page of a FreeBSD shared-memory object (hostshm file): see lkl_kernel_lookup(). */
+		*op = (struct lkl_ext_user_projection) {
+			.kind = LKL_EXT_USER_PROJECT_MAP,
+			.prot = prot,
+			.address = address & PAGE_MASK,
+			.length = PAGE_SIZE,
+			.physical_offset = physical - memory_start,
+			.mm_id = mm->context.ext_user->id,
+		};
+		return 0;
+	}
+	if (!pfn_valid(pte_pfn(pte)) || physical < memory_start ||
+	    physical >= memory_end || memory_end - physical < PAGE_SIZE)
+		return -ERANGE;
+	*page = pte_page(pte);
+	get_page(*page);
+	*op = (struct lkl_ext_user_projection) {
+		.kind = LKL_EXT_USER_PROJECT_MAP,
+		.prot = prot,
+		.address = address & PAGE_MASK,
+		.length = PAGE_SIZE,
+		.physical_offset = physical - memory_start,
+		.mm_id = mm->context.ext_user->id,
+	};
+	return 0;
+}
+
+/* mmap_lock held. The returned page reference survives dropping the PTL. */
+static int lkl_kernel_lookup(struct mm_struct *mm, unsigned long address,
+	bool write_fault, struct lkl_ext_user_projection *op, struct page **page,
+	pte_t *snapshot)
+{
+	struct vm_area_struct *vma = vma_lookup(mm, address);
+	pgd_t *pgd = pgd_offset(mm, address);
+	p4d_t *p4d;
+	pud_t *pud;
+	pmd_t *pmd;
+	pte_t *ptep, pte;
+	spinlock_t *ptl;
+	int error = -EFAULT;
+
+	*page = NULL;
+	if (!vma || pgd_none(*pgd) || pgd_bad(*pgd))
+		return error;
+	p4d = p4d_offset(pgd, address);
+	if (p4d_none(*p4d) || p4d_bad(*p4d))
+		return error;
+	pud = pud_offset(p4d, address);
+	if (pud_none(*pud) || pud_bad(*pud) || !pud_present(*pud))
+		return error;
+	pmd = pmd_offset(pud, address);
+	if (pmd_none(*pmd) || pmd_bad(*pmd) || !pmd_present(*pmd))
+		return error;
+#ifdef CONFIG_LKL_EXT_USER_THP
+	if (pmd_leaf(*pmd)) {
+		/* Diagnostics return the faulting 4 KiB subpage of a THP,
+		 * never reinterpret a leaf's PFN as a PTE-table address. */
+		ptl = pmd_lock(mm, pmd);
+		if (!pmd_trans_huge(*pmd) ||
+		    !(pmd_val(*pmd) & _PAGE_PRESENT) ||
+		    (pmd_val(*pmd) & _PAGE_PMD_INVALID)) {
+			spin_unlock(ptl);
+			return -EFAULT;
+		}
+		pte = pfn_pte(pmd_pfn(*pmd) +
+			((address & ~PMD_MASK) >> PAGE_SHIFT),
+			__pgprot((pmd_val(*pmd) & ~PAGE_MASK) & ~_PAGE_PSE));
+		if (snapshot)
+			*snapshot = pte;
+		error = lkl_kernel_pte_op(mm, vma, address, pte,
+					  write_fault, op, page);
+		spin_unlock(ptl);
+		return error;
+	}
+#endif
+	ptep = pte_offset_map_lock(mm, pmd, address, &ptl);
+	if (!ptep)
+		return error;
+	pte = ptep_get(ptep);
+	if (snapshot)
+		*snapshot = pte;
+	error = lkl_kernel_pte_op(mm, vma, address, pte, write_fault, op, page);
+	pte_unmap_unlock(ptep, ptl);
+	return error;
+}
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+static atomic_long_t lkl_kernel_quartet_range;
+static atomic_long_t lkl_kernel_quartet_rehome_failed;
+static atomic_long_t lkl_kernel_quartet_retry_exhausted;
+/* SIGBUS causes (read out of /proc/lkl_quartet; no printing from the fault path): by projection errno, and Linux's own VM_FAULT_SIGBUS; plus the last address/cause */
+static atomic_long_t lkl_kernel_sigbus_cause[5];	/* 0 ERANGE, 1 EOPNOTSUPP, 2 ENOMEM, 3 EIO, 4 handle_mm_fault VM_FAULT_SIGBUS/HWPOISON */
+static atomic_long_t lkl_kernel_sigbus_last_addr;
+static atomic_long_t lkl_kernel_sigbus_last_cause;
+static atomic_long_t lkl_kernel_rehome_eagain_retries;
+static atomic_long_t lkl_kernel_rehome_eagain_exhausted;
+#ifdef CONFIG_LKL_EXT_USER_THP
+enum lkl_map2m_ineligible_reason {
+	LKL_MAP2M_NO_CAP,
+	LKL_MAP2M_VMA_PARTIAL,
+	LKL_MAP2M_PERMISSION,
+	LKL_MAP2M_RAM,
+	LKL_MAP2M_FOLIO,
+	LKL_MAP2M_OFFSET,
+	LKL_MAP2M_NATIVE,
+	LKL_MAP2M_INVALID,
+	LKL_MAP2M_INELIGIBLE_COUNT,
+};
+static atomic_long_t lkl_kernel_map2m_sent;
+static atomic_long_t lkl_kernel_map2m_split_fallbacks;
+static atomic_long_t lkl_kernel_map2m_ineligible[LKL_MAP2M_INELIGIBLE_COUNT];
+#endif
+
+static void lkl_kernel_quartet_note_sigbus(unsigned long address, int cause)
+{
+	unsigned int k = cause == -ERANGE ? 0 : cause == -EOPNOTSUPP ? 1 :
+			 cause == -ENOMEM ? 2 : cause == -EIO ? 3 : 4;
+
+	atomic_long_inc(&lkl_kernel_sigbus_cause[k]);
+	atomic_long_set(&lkl_kernel_sigbus_last_addr, address);
+	atomic_long_set(&lkl_kernel_sigbus_last_cause, cause);
+}
+
+#ifdef CONFIG_LKL_EXT_USER_THP
+/*
+ * MAP2M sample -> install: the native fault owns the CPU lease and the
+ * mmap read lock. The fault projector takes projection_lock and drains
+ * revocations BEFORE taking the PMD PTL; the PTL protects the PMD snapshot
+ * and folio reference. It drops PTL but retains projection_lock, the folio
+ * reference and the lease across the synchronous host MAP2M call. The host
+ * callback cannot re-enter Linux, so no Linux PMD/PTE mutation can occur
+ * between sampling and installation. Splitting an ineligible PMD happens
+ * only AFTER dropping projection_lock: split's notifier START must acquire
+ * it to revoke. PMD changes (COW, split, fork WP, partial mprotect/munmap,
+ * mremap, MADV_DONTNEED/FREE, reclaim/swap, khugepaged collapse, userfaultfd)
+ * and notifier START revoke every native endpoint synchronously before a
+ * former PFN is reused or an old permission is weakened. Exit releases all
+ * endpoints; a child mm faults into its own endpoint. THP migration is
+ * disabled. Native partial UNMAP/PROTECT drops the whole leaf: no Linux
+ * per-leaf state is necessary, and the next access samples current tables.
+ */
+static int lkl_kernel_lookup_map2m(struct mm_struct *mm, pmd_t *pmd,
+	unsigned long address, bool write_fault,
+	struct lkl_ext_user_projection *op, struct page *pages[4])
+{
+	struct vm_area_struct *vma = vma_lookup(mm, address);
+	unsigned long base = address & PMD_MASK, pfn, physical;
+	struct page *head;
+	pmd_t entry;
+	spinlock_t *ptl = pmd_lock(mm, pmd);
+	u32 prot;
+	int reason = -1;
+
+	entry = *pmd;
+	if (!pmd_trans_huge(entry) ||
+	    !(pmd_val(entry) & _PAGE_PRESENT) ||
+	    (pmd_val(entry) & _PAGE_PMD_INVALID)) {
+		reason = LKL_MAP2M_INVALID;
+		goto retry;
+	}
+	if (!vma || vma->vm_start > base ||
+	    vma->vm_end < base + PMD_SIZE) {
+		reason = LKL_MAP2M_VMA_PARTIAL;
+		goto invalid_extent;
+	}
+	if (!mm->context.ext_user->native_2m_capable) {
+		reason = LKL_MAP2M_NO_CAP;
+		goto split;
+	}
+	if (vma->vm_flags & (VM_SPECIAL | VM_HUGETLB)) {
+		reason = LKL_MAP2M_PERMISSION;
+		goto split;
+	}
+	prot = lkl_kernel_fault_prot(lkl_kernel_pmd_prot(entry),
+		vma->vm_flags & VM_READ, vma->vm_flags & VM_WRITE,
+		vma->vm_flags & VM_EXEC, write_fault);
+	if (!(prot & LKL_EXT_USER_PROT_READ)) {
+		reason = LKL_MAP2M_PERMISSION;
+		goto split;
+	}
+	pfn = pmd_pfn(entry);
+	physical = pfn << PAGE_SHIFT;
+	if (lkl_hostshm_pfn_window(pfn) || !pfn_valid(pfn) ||
+	    physical < memory_start || physical >= memory_end ||
+	    memory_end - physical < PMD_SIZE) {
+		reason = LKL_MAP2M_RAM;
+		goto split;
+	}
+	head = pfn_to_page(pfn);
+	if (folio_order(page_folio(head)) != HPAGE_PMD_ORDER ||
+	    page_to_pfn(&page_folio(head)->page) != pfn) {
+		reason = LKL_MAP2M_FOLIO;
+		goto split;
+	}
+	if ((physical - memory_start) & (PMD_SIZE - 1)) {
+		reason = LKL_MAP2M_OFFSET;
+		goto split;
+	}
+	get_page(head);
+	pages[0] = head;
+	*op = (struct lkl_ext_user_projection) {
+		.kind = LKL_EXT_USER_PROJECT_MAP2M,
+		.prot = prot,
+		.address = base,
+		.length = PMD_SIZE,
+		.physical_offset = physical - memory_start,
+		.mm_id = mm->context.ext_user->id,
+	};
+	spin_unlock(ptl);
+	return 0;
+
+invalid_extent:
+	spin_unlock(ptl);
+	atomic_long_inc(&lkl_kernel_map2m_ineligible[reason]);
+	/* split_huge_pmd() BUGs if the VMA does not span its whole PMD. */
+	return -EOPNOTSUPP;
+retry:
+	spin_unlock(ptl);
+	atomic_long_inc(&lkl_kernel_map2m_ineligible[reason]);
+	return -EAGAIN;
+split:
+	spin_unlock(ptl);
+	atomic_long_inc(&lkl_kernel_map2m_ineligible[reason]);
+	return -E2BIG;
+}
+
+/* mmap_lock held; never take projection_lock across split or pte_alloc.
+ * For file/shmem Linux clears the PMD without creating PTEs. Install an
+ * empty table, then let the native thread refault through handle_mm_fault()
+ * with its normal retry/userfaultfd handling, rather than doing a blocking
+ * fault under the CPU lease. Returns 1 to request that native refault. */
+static int lkl_kernel_split_map2m(struct mm_struct *mm,
+	unsigned long address)
+{
+	struct vm_area_struct *vma = vma_lookup(mm, address);
+	pgd_t *pgd = pgd_offset(mm, address);
+	p4d_t *p4d;
+	pud_t *pud;
+	pmd_t *pmd;
+	unsigned long base = address & PMD_MASK;
+
+	if (!vma)
+		return -EFAULT;
+	if (vma->vm_start > base || vma->vm_end < base + PMD_SIZE)
+		return -EOPNOTSUPP;
+	if (pgd_none(*pgd) || pgd_bad(*pgd))
+		return -EFAULT;
+	p4d = p4d_offset(pgd, address);
+	if (p4d_none(*p4d) || p4d_bad(*p4d))
+		return -EFAULT;
+	pud = pud_offset(p4d, address);
+	if (pud_none(*pud) || pud_bad(*pud) || !pud_present(*pud))
+		return -EFAULT;
+	pmd = pmd_offset(pud, address);
+	if (pmd_none(*pmd) || pmd_bad(*pmd) || !pmd_present(*pmd))
+		return -EFAULT;
+	if (pmd_trans_huge(*pmd)) {
+		atomic_long_inc(&lkl_kernel_map2m_split_fallbacks);
+		split_huge_pmd(vma, pmd, address);
+	}
+	if (pmd_leaf(*pmd))
+		return -EOPNOTSUPP;
+	if (pmd_none(*pmd)) {
+		if (pte_alloc(mm, pmd))
+			return -ENOMEM;
+		return 1;
+	}
+	return 0;
+}
+#endif
+
+/*
+ * Sample one complete native granule under one PTL.  A present slot always
+ * participates in the owner test even when its current access nibble is zero.
+ */
+static int lkl_kernel_lookup_quartet(struct mm_struct *mm,
+	unsigned long address, bool write_fault,
+	struct lkl_ext_user_projection *op,
+	struct page *pages[4])
+{
+	unsigned long base = ALIGN_DOWN(address, LKL_EXT_USER_PROJECT_GRANULE);
+	unsigned long owner = 0;
+	pgd_t *pgd = pgd_offset(mm, base);
+	p4d_t *p4d;
+	pud_t *pud;
+	pmd_t *pmd;
+	pte_t *ptep;
+	spinlock_t *ptl;
+	u32 access[4] = {};
+	u32 prot = 0;
+	unsigned int i, present = 0;
+	bool direct = true, window = false;
+	int error = 0;
+
+	memset(pages, 0, sizeof(struct page *) * 4);
+	if (pgd_none(*pgd) || pgd_bad(*pgd))
+		return -EFAULT;
+	p4d = p4d_offset(pgd, base);
+	if (p4d_none(*p4d) || p4d_bad(*p4d))
+		return -EFAULT;
+	pud = pud_offset(p4d, base);
+	if (pud_none(*pud) || pud_bad(*pud) || !pud_present(*pud))
+		return -EFAULT;
+	pmd = pmd_offset(pud, base);
+	if (pmd_none(*pmd) || pmd_bad(*pmd) || !pmd_present(*pmd))
+		return -EFAULT;
+#ifdef CONFIG_LKL_EXT_USER_THP
+	if (pmd_leaf(*pmd))
+		return lkl_kernel_lookup_map2m(mm, pmd, address,
+					       write_fault, op, pages);
+#endif
+	ptep = pte_offset_map_lock(mm, pmd, base, &ptl);
+	if (!ptep)
+		return -EFAULT;
+	for (i = 0; i < 4; i++) {
+		unsigned long slot = base + i * PAGE_SIZE;
+		struct vm_area_struct *vma;
+		unsigned long pfn, physical, candidate;
+		pte_t pte = ptep_get(ptep + i);
+
+		if (!pte_present(pte))
+			continue;
+		present++;
+		vma = vma_lookup(mm, slot);
+		if (!vma) {
+			error = -EFAULT;
+			break;
+		}
+		pfn = pte_pfn(pte);
+		physical = pfn << PAGE_SHIFT;
+		/*
+		 * A hostshm window (a FreeBSD shared-memory object mapped by the
+		 * core) is a valid owner too when every present slot of the granule
+		 * is a window page of consecutive frames: it is projected by its
+		 * window offset (physical - memory_start), exactly like the 4 KiB
+		 * path, and holds no struct page reference.  A granule that mixes
+		 * window and RAM pages cannot be one native owner.
+		 */
+		if (present == 1)
+			window = lkl_hostshm_pfn_window(pfn);
+		if (lkl_hostshm_pfn_window(pfn) != window) {
+			lkl_quartet_note_lookup(9, i, pfn, vma->vm_flags);
+			error = -ERANGE;
+			break;
+		}
+		if (!window) {
+			if (!pfn_valid(pfn) || physical < memory_start ||
+			    physical >= memory_end ||
+			    memory_end - physical < PAGE_SIZE) {
+				lkl_quartet_note_lookup(10, i, pfn, vma->vm_flags);
+				error = -ERANGE;
+				break;
+			}
+			pages[i] = pte_page(pte);
+			get_page(pages[i]);
+		}
+		access[i] = lkl_kernel_fault_prot(lkl_kernel_pte_prot(pte),
+			vma->vm_flags & VM_READ, vma->vm_flags & VM_WRITE,
+			vma->vm_flags & VM_EXEC,
+			slot == (address & PAGE_MASK) ? write_fault : true);
+		prot |= access[i];
+		candidate = pfn >= i ? pfn - i : ~0UL;
+		if (present == 1)
+			owner = candidate;
+		if ((candidate & 3UL) || candidate != owner)
+			direct = false;
+	}
+	pte_unmap_unlock(ptep, ptl);
+	if (error)
+		goto out_put;
+	if (!present || !prot) {
+		error = -EFAULT;
+		goto out_put;
+	}
+	if (!direct) {
+		error = -EXDEV;
+		goto out_put;
+	}
+	if (window ? (((owner << PAGE_SHIFT) - memory_start) &
+		      (LKL_EXT_USER_PROJECT_GRANULE - 1)) != 0 :
+	    ((owner << PAGE_SHIFT) < memory_start ||
+	     memory_end - (owner << PAGE_SHIFT) < LKL_EXT_USER_PROJECT_GRANULE ||
+	     (((owner << PAGE_SHIFT) - memory_start) &
+	      (LKL_EXT_USER_PROJECT_GRANULE - 1)))) {
+		lkl_quartet_note_lookup(11, 0, owner, 0);
+		error = -ERANGE;
+		goto out_put;
+	}
+	*op = (struct lkl_ext_user_projection) {
+		.kind = LKL_EXT_USER_PROJECT_MAP,
+		.prot = prot,
+		.reserved = LKL_EXT_USER_SLOT_NIBBLE(access[0], access[1],
+						   access[2], access[3]),
+		.address = base,
+		.length = LKL_EXT_USER_PROJECT_GRANULE,
+		.physical_offset = (owner << PAGE_SHIFT) - memory_start,
+		.mm_id = mm->context.ext_user->id,
+	};
+	return 0;
+
+out_put:
+	for (i = 0; i < 4; i++) {
+		if (pages[i])
+			put_page(pages[i]);
+		pages[i] = NULL;
+	}
+	return error;
+}
+#endif
+
+
+/*
+ * Fewer faults per page (the lease is held per fault, so FEWER faults is the lever: one fault costs a lease hand-off, a sleep/wake of a host thread when another
+ * thread holds the lease).  /proc/lkl_faultaround, default 3:
+ *   bit 0 (around): a READ fault on a file/shmem mapping also projects the present PTEs FORWARD of the faulting page up to the end of its 16-page (64 KiB)
+ *         aligned window (what Linux's own fault-around mapped), in the same projection call;
+ *   bit 1 (prefault): a WRITE fault on an anonymous or shmem mapping that continues a sequential run (the thread's previous 255 such faults were the preceding
+ *         pages, see LKL_PREFAULT_MIN_RUN; and the VMA spans at least 1 MiB) populates the rest of the 64 KiB window in the same fault (handle_mm_fault per page, no retry flag so mmap_lock stays held) and projects
+ *         those pages, so a zero-fill loop faults once per 16 pages instead of once per page.
+ * Only pages FORWARD of the fault are projected: earlier ones of the window are usually natively mapped already and re-projecting them is wasted work.  Each
+ * projected neighbour gets the MOST its PTE grants (see lkl_kernel_collect_around).  Class counters of the fault profile: class_calls/blocks/cycles[6] = around
+ * projections / pages / cycles (collect + project), [7] = prefault runs / pages / cycles.
+ */
+#define LKL_FAULT_AROUND_PAGES 16U
+/* Prefault is residency Linux would not have produced (mincore/pagemap/Rss/st_blocks show the extra pages, like THP would), so it only starts where it pays for itself and
+ * cannot be seen by a short run: the thread must already have taken LKL_PREFAULT_MIN_RUN (255 = the u8 counter's maximum, so the first 256 pages of a run) consecutive page
+ * faults, and the VMA must span at least LKL_PREFAULT_MIN_VMA_PAGES (1 MiB).  Touching up to 256 pages one after another is therefore EXACTLY Linux's residency whatever
+ * the mapping is merged with (LTP mlock201: 8 pages, memset of 4, mlock2(ONFAULT) must lock 4); a longer sequential run runs at most one window (16 pages) ahead of the
+ * touched pages.  The cost is the first 256 faults of each run, 4% of a 25 MiB zero-fill. */
+#define LKL_PREFAULT_MIN_RUN 255U
+#define LKL_PREFAULT_MIN_VMA_PAGES 256UL
+static unsigned int lkl_kernel_faultaround_mode = 7;	/* bit0 around projection, bit1 sequential prefault, bit2 single lease hold per fault (resume inside the serving hold) */
+
+/* mmap_lock and projection_lock held.  Samples the present PTEs of [from, to) (one 64 KiB window, same page table) under one PTL; each gets a page reference, released by the caller.
+ * Each page is projected with the MOST its PTE grants (write_fault=true: WRITE only for a dirty+writable PTE), never less: a MAP replaces the native entry, so projecting a
+ * neighbour read-only while it is natively writable would DOWNGRADE it and two pages of one window written alternately would fault forever (seen: 230 M faults at boot). */
+static unsigned int lkl_kernel_collect_around(struct mm_struct *mm, struct vm_area_struct *vma,
+	unsigned long from, unsigned long end,
+	struct lkl_ext_user_projection *ops, struct page **pages)
+{
+	unsigned long start = max(from, vma->vm_start);
+	unsigned long a, address = start;
+	pgd_t *pgd = pgd_offset(mm, address);
+	p4d_t *p4d;
+	pud_t *pud;
+	pmd_t *pmd;
+	pte_t *ptep;
+	spinlock_t *ptl;
+	unsigned int n = 0;
+
+	if (pgd_none(*pgd) || pgd_bad(*pgd))
+		return 0;
+	p4d = p4d_offset(pgd, address);
+	if (p4d_none(*p4d) || p4d_bad(*p4d))
+		return 0;
+	pud = pud_offset(p4d, address);
+	if (pud_none(*pud) || pud_bad(*pud) || !pud_present(*pud))
+		return 0;
+	pmd = pmd_offset(pud, address);
+	if (pmd_none(*pmd) || pmd_bad(*pmd) || !pmd_present(*pmd))
+		return 0;
+#ifdef CONFIG_LKL_EXT_USER_THP
+	if (pmd_leaf(*pmd))
+		return 0;	/* fault-around must never descend a PMD leaf */
+#endif
+	ptep = pte_offset_map_lock(mm, pmd, start, &ptl);
+	if (!ptep)
+		return 0;
+	for (a = start; a < end; a += PAGE_SIZE) {
+		pte_t pte = ptep_get(ptep + ((a - start) >> PAGE_SHIFT));
+
+		if (!pte_present(pte))
+			continue;
+		if (lkl_kernel_pte_op(mm, vma, a, pte, true, &ops[n], &pages[n]))
+			continue;
+		n++;
+	}
+	pte_unmap_unlock(ptep, ptl);
+	return n;
+}
+
+#ifdef CONFIG_MEMCG
+#include <linux/memcontrol.h>
+static bool lkl_kernel_prefault_memcg_ok(void)
+{
+	struct mem_cgroup *memcg;
+	bool ok = true;
+
+	rcu_read_lock();
+	for (memcg = mem_cgroup_from_task(current); memcg; memcg = parent_mem_cgroup(memcg)) {
+		unsigned long max = READ_ONCE(memcg->memory.max);
+
+		if (max != PAGE_COUNTER_MAX &&
+		    max < page_counter_read(&memcg->memory) + 4UL * LKL_FAULT_AROUND_PAGES) {
+			ok = false;
+			break;
+		}
+	}
+	rcu_read_unlock();
+	return ok;
+}
+#else
+static bool lkl_kernel_prefault_memcg_ok(void) { return true; }
+#endif
+
+/* mmap_lock held for read.  Returns the end of the range this fault populated (0 = nothing); pages populated here may be projected writable. */
+static unsigned long lkl_kernel_prefault(struct vm_area_struct *vma, unsigned long address)
+{
+	struct thread_struct *t = &current->thread;
+	unsigned long page = address >> PAGE_SHIFT, a, end, window = (unsigned long)LKL_FAULT_AROUND_PAGES * PAGE_SIZE;
+	u64 start;
+
+	if (!(lkl_kernel_faultaround_mode & 2) || !(vma->vm_flags & VM_WRITE) ||
+	    (vma->vm_flags & (VM_GROWSDOWN | VM_LOCKED | VM_LOCKONFAULT | VM_IO | VM_PFNMAP | VM_MIXEDMAP | VM_HUGETLB)) ||
+	    !(vma_is_anonymous(vma) || vma_is_shmem(vma)) || userfaultfd_armed(vma) ||
+	    vma_pages(vma) < LKL_PREFAULT_MIN_VMA_PAGES)
+		return 0;
+	/* Speculative allocation must never be what pushes the system into reclaim/OOM: only prefault while more than 1/64 of RAM is free and the task's memory
+	 * cgroups (every level) keep headroom for a window; a memcg charge failure inside handle_mm_fault would otherwise leave a pending memcg OOM behind. */
+	if (global_zone_page_state(NR_FREE_PAGES) < (totalram_pages() >> 6) || !lkl_kernel_prefault_memcg_ok())
+		return 0;
+	if (t->pf_last + 1 != page) {
+		t->pf_last = page;
+		t->pf_run = 0;
+		return 0;
+	}
+	t->pf_last = page;
+	if (t->pf_run < 255)
+		t->pf_run++;
+	if (t->pf_run < LKL_PREFAULT_MIN_RUN)
+		return 0;
+	start = lkl_cpu_acct_tsc();
+	end = min((address & ~(window - 1)) + window, vma->vm_end);
+	for (a = (address & PAGE_MASK) + PAGE_SIZE; a < end; a += PAGE_SIZE) {
+		vm_fault_t f = handle_mm_fault(vma, a, FAULT_FLAG_USER | FAULT_FLAG_WRITE, NULL);
+
+		if (f & (VM_FAULT_ERROR | VM_FAULT_RETRY | VM_FAULT_COMPLETED))
+			break;
+	}
+	if (a > (address & PAGE_MASK) + PAGE_SIZE) {
+		lkl_kernel_fault_profile.class_calls[7]++;
+		lkl_kernel_fault_profile.class_blocks[7] += (a - (address & PAGE_MASK)) / PAGE_SIZE - 1;
+		lkl_kernel_fault_profile.class_cycles[7] += lkl_cpu_acct_tsc() - start;
+	}
+	t->pf_last = (a - PAGE_SIZE) >> PAGE_SHIFT;	/* the next fault of a continuing run is the first page not populated */
+	return a > (address & PAGE_MASK) + PAGE_SIZE ? a : 0;
+}
+
+
+/* mmap_lock held for read.  End of the range (forward of the faulting page) this fault projects beyond the page itself; 0 = just the page. */
+static unsigned long lkl_kernel_fault_range(struct vm_area_struct *vma, unsigned long address, unsigned int flags)
+{
+	unsigned long window = (unsigned long)LKL_FAULT_AROUND_PAGES * PAGE_SIZE;
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+	return 0;
+#endif
+
+
+	if (flags & FAULT_FLAG_WRITE)
+		return lkl_kernel_prefault(vma, address);
+	if ((lkl_kernel_faultaround_mode & 1) && vma->vm_file && !(vma->vm_flags & (VM_IO | VM_PFNMAP | VM_MIXEDMAP | VM_HUGETLB)))
+		return min((address & ~(window - 1)) + window, vma->vm_end);
+	return 0;
+}
+
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
+#include <linux/uaccess.h>
+static int lkl_faultaround_show(struct seq_file *m, void *v)
+{
+	seq_printf(m, "%u\n", lkl_kernel_faultaround_mode);
+	return 0;
+}
+static int lkl_faultaround_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, lkl_faultaround_show, NULL);
+}
+static ssize_t lkl_faultaround_write(struct file *file, const char __user *buf, size_t len, loff_t *off)
+{
+	char tmp[8] = { 0 };
+	unsigned int v;
+
+	if (len >= sizeof(tmp) || copy_from_user(tmp, buf, len) || kstrtouint(strim(tmp), 0, &v))
+		return -EINVAL;
+	WRITE_ONCE(lkl_kernel_faultaround_mode, v & 7);
+	return len;
+}
+static const struct proc_ops lkl_faultaround_ops = {
+	.proc_open = lkl_faultaround_open, .proc_read = seq_read, .proc_write = lkl_faultaround_write,
+	.proc_lseek = seq_lseek, .proc_release = single_release,
+};
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+static int lkl_quartet_show(struct seq_file *m, void *v)
+{
+	long refusal[6];
+
+	lkl_quartet_refusal_get(refusal);
+	seq_printf(m, "recolour_refused why %ld slot %ld pfn %lx order %ld index %ld flags %lx\n",
+		refusal[0], refusal[1], refusal[2], refusal[3], refusal[4], refusal[5]);
+	seq_printf(m,
+		"range %ld\nrehome_failed %ld\nretry_exhausted %ld\n"
+		"shared_unaligned_mmap %ld\nshared_mixed %ld\n"
+		"quartet_cache_orphans %ld\ncache_alloc_fallback %ld\n"
+		"recoloured %ld\nsigbus_erange %ld\nsigbus_eopnotsupp %ld\nsigbus_enomem %ld\nsigbus_eio %ld\nsigbus_vm_fault %ld\n"
+		"sigbus_last_addr %lx\nsigbus_last_cause %lx\n",
+		atomic_long_read(&lkl_kernel_quartet_range),
+		atomic_long_read(&lkl_kernel_quartet_rehome_failed),
+		atomic_long_read(&lkl_kernel_quartet_retry_exhausted),
+		lkl_quartet_shared_unaligned_count(),
+		lkl_quartet_shared_mixed_count(),
+		lkl_quartet_cache_orphans_count(),
+		lkl_quartet_cache_fallback_count(),
+		lkl_quartet_recoloured_count(),
+		atomic_long_read(&lkl_kernel_sigbus_cause[0]),
+		atomic_long_read(&lkl_kernel_sigbus_cause[1]),
+		atomic_long_read(&lkl_kernel_sigbus_cause[2]),
+		atomic_long_read(&lkl_kernel_sigbus_cause[3]),
+		atomic_long_read(&lkl_kernel_sigbus_cause[4]),
+		atomic_long_read(&lkl_kernel_sigbus_last_addr),
+		atomic_long_read(&lkl_kernel_sigbus_last_cause));
+	/* Fault classes of the projected faults (see lkl_kernel_fault_class), read by the console sampler to rank where faults come from. */
+	seq_printf(m,
+		"fault_calls %llu\nfault_anon_w %llu\nfault_anon_r %llu\nfault_file_x %llu\nfault_file_r %llu\nfault_file_w %llu\nfault_shared %llu\n"
+		"fault_major %llu\nfault_write %llu\nfault_file %llu\nfault_anon_w_2m %ld\n",
+		lkl_kernel_fault_profile.calls,
+		lkl_kernel_fault_profile.class_calls[0], lkl_kernel_fault_profile.class_calls[1], lkl_kernel_fault_profile.class_calls[2],
+		lkl_kernel_fault_profile.class_calls[3], lkl_kernel_fault_profile.class_calls[4], lkl_kernel_fault_profile.class_calls[5],
+		lkl_kernel_fault_profile.major_calls, lkl_kernel_fault_profile.write_calls, lkl_kernel_fault_profile.file_calls,
+		atomic_long_read(&lkl_kernel_anon_w_2m));
+	{
+		static const char *const cname[6] = { "anon_w", "anon_r", "file_x", "file_r", "file_w", "shared" };
+		unsigned int c;
+
+		for (c = 0; c < 6; c++)
+			seq_printf(m, "pq_%s n=%llu lock=%llu flush=%llu lookup=%llu project=%llu\n", cname[c], lkl_kernel_pq_cost[c][0], lkl_kernel_pq_cost[c][1],
+				   lkl_kernel_pq_cost[c][2], lkl_kernel_pq_cost[c][3], lkl_kernel_pq_cost[c][4]);
+	}
+	seq_printf(m,
+		"rehome_eagain_retries %ld\n"
+		"rehome_eagain_exhausted %ld\n"
+		"recolour_async_eagain %ld\n",
+		atomic_long_read(&lkl_kernel_rehome_eagain_retries),
+		atomic_long_read(&lkl_kernel_rehome_eagain_exhausted),
+		lkl_quartet_async_eagain_count());
+#ifdef CONFIG_LKL_EXT_USER_THP
+	seq_printf(m,
+		"map2m_capable_attaches %ld\nmap2m_sent %ld\n"
+		"map2m_split_fallbacks %ld\n"
+		"map2m_ineligible_no_cap %ld\n"
+		"map2m_ineligible_vma_partial %ld\n"
+		"map2m_ineligible_permission %ld\n"
+		"map2m_ineligible_ram %ld\n"
+		"map2m_ineligible_folio %ld\n"
+		"map2m_ineligible_offset %ld\n"
+		"map2m_ineligible_native %ld\n"
+		"map2m_ineligible_invalid %ld\n"
+		"recolour_large_split_ok %ld\n"
+		"recolour_large_split_fail %ld\n",
+		atomic_long_read(&lkl_kernel_map2m_capable_attaches),
+		atomic_long_read(&lkl_kernel_map2m_sent),
+		atomic_long_read(&lkl_kernel_map2m_split_fallbacks),
+		atomic_long_read(&lkl_kernel_map2m_ineligible[LKL_MAP2M_NO_CAP]),
+		atomic_long_read(&lkl_kernel_map2m_ineligible[LKL_MAP2M_VMA_PARTIAL]),
+		atomic_long_read(&lkl_kernel_map2m_ineligible[LKL_MAP2M_PERMISSION]),
+		atomic_long_read(&lkl_kernel_map2m_ineligible[LKL_MAP2M_RAM]),
+		atomic_long_read(&lkl_kernel_map2m_ineligible[LKL_MAP2M_FOLIO]),
+		atomic_long_read(&lkl_kernel_map2m_ineligible[LKL_MAP2M_OFFSET]),
+		atomic_long_read(&lkl_kernel_map2m_ineligible[LKL_MAP2M_NATIVE]),
+		atomic_long_read(&lkl_kernel_map2m_ineligible[LKL_MAP2M_INVALID]),
+		lkl_quartet_recolour_large_split_ok_count(),
+		lkl_quartet_recolour_large_split_fail_count());
+#endif
+	return 0;
+}
+
+static int lkl_quartet_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, lkl_quartet_show, NULL);
+}
+
+static const struct proc_ops lkl_quartet_ops = {
+	.proc_open = lkl_quartet_open,
+	.proc_read = seq_read,
+	.proc_lseek = seq_lseek,
+	.proc_release = single_release,
+};
+#endif
+static int __init lkl_faultaround_init(void)
+{
+	proc_create("lkl_faultaround", 0644, NULL, &lkl_faultaround_ops);
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+	proc_create("lkl_quartet", 0444, NULL, &lkl_quartet_ops);
+#endif
+	return 0;
+}
+late_initcall(lkl_faultaround_init);
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+static int lkl_kernel_project_quartet(struct mm_struct *mm,
+	unsigned long address, bool write_fault)
+{
+	struct lkl_ext_mm *context = mm->context.ext_user;
+	struct lkl_ext_user_projection op;
+	unsigned int attempt, i;
+	int error;
+	bool last_rehome_eagain = false;
+	u64 t_lock0, t_lock1, t_flush, t_lookup;
+
+	for (attempt = 0; attempt < 3; attempt++) {
+		struct lkl_kernel_projector *projector, *target = NULL;
+		struct page *pages[4];
+#ifdef CONFIG_LKL_EXT_USER_THP
+		bool leaf_fallback = false;
+
+retry_after_split:
+		target = NULL;
+		leaf_fallback = false;
+#endif
+
+		t_lock0 = lkl_cpu_acct_tsc();
+		mutex_lock(&context->projection_lock);
+		t_lock1 = lkl_cpu_acct_tsc();
+		lkl_kernel_flush_locked(context);
+		t_flush = lkl_cpu_acct_tsc();
+		list_for_each_entry(projector, &context->projectors, link)
+			if (projector->tgid == task_tgid_nr(current)) {
+				target = projector;
+				break;
+			}
+		if (!target || context->dying) {
+			mutex_unlock(&context->projection_lock);
+			return -ENODEV;
+		}
+		error = lkl_kernel_lookup_quartet(mm, address, write_fault,
+						 &op, pages);
+		t_lookup = lkl_cpu_acct_tsc();
+		if (error != -EXDEV) {
+			if (!error) {
+#ifdef CONFIG_LKL_EXT_USER_THP
+				if (op.kind == LKL_EXT_USER_PROJECT_MAP2M)
+					atomic_long_inc(&lkl_kernel_map2m_sent);
+#endif
+				error = lkl_kernel_projection_ops->project(
+					target->opaque, &op, 1);
+				for (i = 0; i < 4; i++)
+					if (pages[i])
+						put_page(pages[i]);
+				if (!error) {
+					struct vm_area_struct *cvma = vma_lookup(mm, address);
+					u64 *c = lkl_kernel_pq_cost[cvma ? lkl_kernel_fault_class(cvma) : 5];
+
+					c[0]++;
+					c[1] += t_lock1 - t_lock0;
+					c[2] += t_flush - t_lock1;
+					c[3] += t_lookup - t_flush;
+					c[4] += lkl_cpu_acct_tsc() - t_lookup;
+				}
+#ifdef CONFIG_LKL_EXT_USER_THP
+				if (op.kind == LKL_EXT_USER_PROJECT_MAP2M &&
+				    error == -LKL_EXT_USER_E_LEAF_INELIGIBLE) {
+					atomic_long_inc(&lkl_kernel_map2m_ineligible[LKL_MAP2M_NATIVE]);
+					leaf_fallback = true;
+				}
+#endif
+				if (unlikely(error && error != -ENOMEM &&
+					     error != -EAGAIN
+#ifdef CONFIG_LKL_EXT_USER_THP
+					     && !leaf_fallback
+#endif
+					     )) {
+					atomic_long_inc(&lkl_kernel_map_refused);
+					lkl_ext_user_record_map_refused(error,
+						op.prot, op.address);
+					error = -EIO;
+				}
+			} else if (error == -ERANGE) {
+				atomic_long_inc(&lkl_kernel_quartet_range);
+			}
+#ifdef CONFIG_LKL_EXT_USER_THP
+			else if (error == -E2BIG)
+				leaf_fallback = true;
+			if (leaf_fallback) {
+				/* Split outside projection_lock: notifier START must
+				 * synchronously revoke the old leaf before reuse. */
+				mutex_unlock(&context->projection_lock);
+				error = lkl_kernel_split_map2m(mm, address);
+				if (error == 1)
+					return 0; /* file/shmem: refault into PTE table */
+				if (error)
+					return error;
+				goto retry_after_split;
+			}
+#endif
+			mutex_unlock(&context->projection_lock);
+			return error;
+		}
+		mutex_unlock(&context->projection_lock);
+		if (attempt == 2) {
+			if (last_rehome_eagain) {
+				atomic_long_inc(&lkl_kernel_rehome_eagain_exhausted);
+				return -EAGAIN; /* refault after releasing CPU lease */
+			}
+			atomic_long_inc(&lkl_kernel_quartet_retry_exhausted);
+			return -EIO;
+		}
+		error = lkl_quartet_rehome(mm,
+			ALIGN_DOWN(address, LKL_EXT_USER_PROJECT_GRANULE));
+		last_rehome_eagain = error == -EAGAIN;
+		if (last_rehome_eagain)
+			atomic_long_inc(&lkl_kernel_rehome_eagain_retries);
+		if (error && error != -EAGAIN) {
+			atomic_long_inc(&lkl_kernel_quartet_rehome_failed);
+			return error;
+		}
+	}
+	return -EIO;
+}
+#endif
+
+
+/* mmap_lock held. Acquire the sleepable serialization before the PTL sample,
+ * and do not schedule Linux between the sample and the native installation.
+ */
+static int lkl_kernel_project_page(struct mm_struct *mm, unsigned long address,
+	bool write_fault, unsigned long range_end)
+{
+	struct lkl_ext_mm *context = mm->context.ext_user;
+	struct lkl_kernel_projector *projector, *target = NULL;
+	struct lkl_ext_user_projection op;
+	struct page *page;
+	int error;
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+	return lkl_kernel_project_quartet(mm, address, write_fault);
+#endif
+
+
+	mutex_lock(&context->projection_lock);
+	lkl_kernel_flush_locked(context);
+	list_for_each_entry(projector, &context->projectors, link)
+		if (projector->tgid == task_tgid_nr(current)) {
+			target = projector;
+			break;
+		}
+	if (!target || context->dying) {
+		error = -ENODEV;
+		goto out;
+	}
+	error = lkl_kernel_lookup(mm, address, write_fault, &op, &page, NULL);
+	if (!error) {
+		/*
+		 * Installing ONE native mapping may fail for lack of host memory (pmap_enter ENOMEM): nothing native-visible was
+		 * created and Linux's PTE is untouched, so this is a fault the task can be given an answer for (SIGBUS in
+		 * lkl_kernel_page_fault), never a reason to end the core.  Revocations stay fatal in lkl_kernel_project(): a failed
+		 * unmap/protect could leave a stale native PFN.  Any other MAP failure is still a core bug (panic).
+		 */
+		error = lkl_kernel_projection_ops->project(target->opaque, &op, 1);
+		if (unlikely(error && error != -ENOMEM && error != -EAGAIN)) {
+			/*
+			 * The core refused a MAP (a disagreement between this side and the native rules, e.g. an unsupported protection).  Nothing
+			 * native-visible was created, so this is a fault the task can be given an answer for (SIGBUS in lkl_kernel_page_fault), never a
+			 * reason to end the core: the state that triggers it is user-controlled.  Revocations stay fatal in lkl_kernel_project().
+			 */
+			atomic_long_inc(&lkl_kernel_map_refused);
+			lkl_ext_user_record_map_refused(error, op.prot, op.address);	/* no printk here: lease and projection_lock are held (fault_log.h) */
+			error = -EIO;
+		}
+		if (page)
+			put_page(page);
+		if (!error && range_end > (address & PAGE_MASK) + PAGE_SIZE) {
+			struct vm_area_struct *vma = vma_lookup(mm, address);
+			struct lkl_ext_user_projection ops[LKL_FAULT_AROUND_PAGES];
+			struct page *pages[LKL_FAULT_AROUND_PAGES];
+			unsigned int n, i;
+			u64 start = lkl_cpu_acct_tsc();
+
+			n = vma ? lkl_kernel_collect_around(mm, vma, (address & PAGE_MASK) + PAGE_SIZE, min(range_end, vma->vm_end), ops, pages) : 0;
+			if (n) {
+				/* Best effort: the faulting page is installed; a failure here only means those pages fault on their own. */
+				(void)lkl_kernel_projection_ops->project(target->opaque, ops, n);
+				for (i = 0; i < n; i++)
+					if (pages[i])
+						put_page(pages[i]);
+				lkl_kernel_fault_profile.class_calls[6]++;
+				lkl_kernel_fault_profile.class_blocks[6] += n;
+				lkl_kernel_fault_profile.class_cycles[6] += lkl_cpu_acct_tsc() - start;
+			}
+		}
+	}
+out:
+	mutex_unlock(&context->projection_lock);
+	return error;
+}
+
+int lkl_ext_user_project_page_mm_cpu_held(struct mm_struct *mm, u64 address)
+{
+	int error;
+
+	if (!lkl_ext_user_mm_managed(mm) || address >= LKL_EXT_USER_TASK_SIZE)
+		return -EFAULT;
+	mmap_read_lock(mm);
+	error = lkl_kernel_project_page(mm, address, false, 0);
+	mmap_read_unlock(mm);
+	return error == -EAGAIN ? -ENOMEM : error;	/* callers other than the fault entry cannot retry: the host short of memory is -ENOMEM to them, as before */
+}
+
+int lkl_ext_user_project_page_cpu_held(struct lkl_external_task *handle,
+	u64 address)
+{
+	int error = lkl_ext_user_begin_cpu_held(handle);
+
+	if (error)
+		return error;
+	error = lkl_ext_user_project_page_mm_cpu_held(current->mm, address);
+	lkl_ext_user_end_cpu_held(handle);
+	return error;
+}
+
+int lkl_ext_user_project_page(struct lkl_external_task *handle, u64 address)
+{
+	int error = lkl_ext_user_begin(handle);
+
+	if (error)
+		return error;
+	error = lkl_ext_user_project_page_mm_cpu_held(current->mm, address);
+	lkl_ext_user_end(handle);
+	return error;
+}
+
+static long lkl_kernel_fault_signal(struct lkl_external_task *handle,
+	int signal, int code, u64 address, u32 error_code)
+{
+	lkl_ext_user_set_sync_fault(handle, signal, code, address, 14, error_code);
+	return LKL_EXT_USER_RESUME;
+}
+
+static long lkl_kernel_page_fault(struct lkl_external_task *handle, u64 address,
+	u32 error_code, struct lkl_ext_user_regs *regs, bool cpu_held)
+{
+	unsigned int flags = FAULT_FLAG_DEFAULT | FAULT_FLAG_USER;
+	struct mm_struct *mm;
+	struct vm_area_struct *vma;
+	vm_fault_t fault;
+	u64 start = lkl_cpu_acct_tsc(), lease, before;
+	unsigned long range_end;
+	long result;
+	int error, code = SEGV_MAPERR;
+
+	if (!handle || !regs || error_code & ~(LKL_EXT_USER_PF_PRESENT |
+	    LKL_EXT_USER_PF_WRITE | LKL_EXT_USER_PF_USER |
+	    LKL_EXT_USER_PF_RESERVED | LKL_EXT_USER_PF_INSTRUCTION))
+		return -EINVAL;
+	error = cpu_held ? lkl_ext_user_begin_cpu_held(handle) :
+		lkl_ext_user_begin_acct(handle, LKL_CPU_ACCT_HOLD_FAULT);
+	if (error)
+		return error;
+	lease = lkl_cpu_acct_tsc();
+	lkl_kernel_fault_profile.calls++;
+	lkl_kernel_fault_profile.wait_cycles += lease - start;
+	{
+		struct lkl_ext_acct_stamps *stamps = lkl_external_task_acct_slot(handle);
+		u64 acquired = stamps ? stamps->acquired_tsc : 0, queue, handoff;
+		unsigned int b;
+
+		if (acquired >= start && lease >= acquired) {
+			queue = acquired - start;
+			lkl_kernel_fault_profile.queue_cycles += queue;
+			lkl_kernel_fault_profile.bind_cycles += lease - acquired;
+			b = queue ? 64u - (unsigned int)__builtin_clzll(queue) : 0u;
+			lkl_kernel_fault_profile.queue_hist[min(b, 23u)]++;
+			if (queue > LKL_FAULT_CONTENDED_CYCLES) {
+				lkl_kernel_fault_profile.contended_calls++;
+				if (LKL_FAULT_SPLIT) {
+					handoff = lkl_cpu_acct_handoff_tsc();
+					if (handoff >= start && acquired >= handoff) {
+						lkl_kernel_fault_profile.handoff_calls++;
+						lkl_kernel_fault_profile.handoff_cycles += acquired - handoff;
+					}
+				}
+			}
+		}
+	}
+	lkl_kernel_native_ready_profile.misses++;
+	mm = current->mm;
+	if (!lkl_ext_user_mm_native_projected(mm)) {
+		result = -ENODEV;
+		goto out;
+	}
+	current->thread.cr2 = address;
+	memcpy(&current->thread.regs, regs, sizeof(current->thread.regs));
+	current->thread.fs_base = regs->fs_base;
+	current->thread.gs_base = regs->gs_base;
+	lkl_ldt_import(current, regs);
+	if (error_code & LKL_EXT_USER_PF_WRITE) {
+		flags |= FAULT_FLAG_WRITE;
+		lkl_kernel_fault_profile.write_calls++;
+	}
+	if (error_code & LKL_EXT_USER_PF_INSTRUCTION)
+		flags |= FAULT_FLAG_INSTRUCTION;
+	if (address >= LKL_EXT_USER_TASK_SIZE ||
+	    (error_code & LKL_EXT_USER_PF_RESERVED)) {
+		result = lkl_kernel_fault_signal(handle, SIGSEGV, SEGV_ACCERR,
+			address, error_code);
+		goto out;
+	}
+retry:
+	mmap_read_lock(mm);
+	vma = find_vma(mm, address);
+	if (!vma)
+		goto bad_area;
+	if (vma->vm_start > address) {
+		if (!(vma->vm_flags & VM_GROWSDOWN))
+			goto bad_area;
+		vma = expand_stack(mm, address);
+		if (!vma)
+			goto bad_area_unlocked;
+	}
+	code = SEGV_ACCERR;
+	if (((flags & FAULT_FLAG_WRITE) && !(vma->vm_flags & VM_WRITE)) ||
+	    ((flags & FAULT_FLAG_INSTRUCTION) && !(vma->vm_flags & VM_EXEC)) ||
+	    (!(flags & (FAULT_FLAG_WRITE | FAULT_FLAG_INSTRUCTION)) &&
+	     !(vma->vm_flags & (VM_READ | VM_WRITE | VM_EXEC))))
+		goto bad_area;
+	if (vma->vm_file)
+		lkl_kernel_fault_profile.file_calls++;
+	before = lkl_cpu_acct_tsc();
+	fault = handle_mm_fault(vma, address & PAGE_MASK, flags, NULL);
+	before = lkl_cpu_acct_tsc() - before;
+	lkl_kernel_fault_profile.mm_fault_cycles += before;
+	if (fault & VM_FAULT_MAJOR) {
+		lkl_kernel_fault_profile.major_calls++;
+		lkl_kernel_fault_profile.major_cycles += before;
+	}
+	if (fault & VM_FAULT_COMPLETED)
+		goto project_unlocked;
+	if (fault & VM_FAULT_RETRY) {
+		lkl_kernel_fault_profile.retries++;
+		if (fatal_signal_pending(current)) {
+			result = LKL_EXT_USER_RESUME;
+			goto out;
+		}
+		flags |= FAULT_FLAG_TRIED;
+		goto retry;
+	}
+	if (fault & VM_FAULT_ERROR) {
+		const unsigned long vma_flags = vma->vm_flags;
+
+		mmap_read_unlock(mm);
+		if (fault & VM_FAULT_OOM) {
+			pagefault_out_of_memory();
+			result = LKL_EXT_USER_RESUME;
+		} else if (fault & (VM_FAULT_SIGBUS | VM_FAULT_HWPOISON |
+				    VM_FAULT_HWPOISON_LARGE)) {
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+			lkl_kernel_quartet_note_sigbus(address, 0x10000 | (fault & 0xffff));
+#endif
+			lkl_ext_user_record_sigbus(0x10000 | (fault & 0xffff), address, 0, vma_flags, 0);
+			result = lkl_kernel_fault_signal(handle, SIGBUS, BUS_ADRERR,
+				address, error_code);
+		} else {
+			result = lkl_kernel_fault_signal(handle, SIGSEGV, code,
+				address, error_code);
+		}
+		goto out;
+	}
+	range_end = lkl_kernel_fault_range(vma, address, flags);
+	before = lkl_cpu_acct_tsc();
+	{
+		const unsigned int fclass = lkl_kernel_fault_class(vma);
+
+		if (fclass == 0 && (address & PMD_MASK) >= vma->vm_start && (address & PMD_MASK) + PMD_SIZE <= vma->vm_end)
+			atomic_long_inc(&lkl_kernel_anon_w_2m);
+		error = lkl_kernel_project_page(mm, address, flags & FAULT_FLAG_WRITE, range_end);
+		lkl_kernel_fault_profile.class_calls[fclass]++;
+		lkl_kernel_fault_profile.class_cycles[fclass] += lkl_cpu_acct_tsc() - before;
+	}
+	mmap_read_unlock(mm);
+	goto projected;
+project_unlocked:
+	mmap_read_lock(mm);
+	vma = vma_lookup(mm, address);
+	range_end = vma ? lkl_kernel_fault_range(vma, address, flags) : 0;
+	before = lkl_cpu_acct_tsc();
+	{
+		const unsigned int fclass = vma ? lkl_kernel_fault_class(vma) : 5;
+
+		if (vma && fclass == 0 && (address & PMD_MASK) >= vma->vm_start && (address & PMD_MASK) + PMD_SIZE <= vma->vm_end)
+			atomic_long_inc(&lkl_kernel_anon_w_2m);
+		error = lkl_kernel_project_page(mm, address, flags & FAULT_FLAG_WRITE, range_end);
+		lkl_kernel_fault_profile.class_calls[fclass]++;
+		lkl_kernel_fault_profile.class_cycles[fclass] += lkl_cpu_acct_tsc() - before;
+	}
+	mmap_read_unlock(mm);
+projected:
+	lkl_kernel_fault_profile.project_calls++;
+	lkl_kernel_fault_profile.project_cycles += lkl_cpu_acct_tsc() - before;
+	if (error == -EAGAIN) {
+		/* host short of memory: retry by re-faulting, the core naps outside the lease first; bounded */
+		if (++current->thread.map_shortage_retries <= LKL_MAP_SHORTAGE_RETRIES) {
+			atomic_long_inc(&lkl_kernel_map_shortage);
+			result = LKL_EXT_USER_RESUME;
+			goto out;
+		}
+		error = -ENOMEM;
+	}
+	if (!error)
+		current->thread.map_shortage_retries = 0;
+	if (error == -ERANGE || error == -EOPNOTSUPP ||
+	    error == -ENOMEM || error == -EIO) {	/* no native backing could be installed (or the core refused the MAP): SIGBUS, like a vanished file page */
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+		lkl_kernel_quartet_note_sigbus(address, error);
+		{
+			long refusal[6];
+
+			lkl_quartet_refusal_get(refusal);
+			lkl_ext_user_record_sigbus(error, address, (u32)refusal[0], (u64)refusal[5], (u64)refusal[2]);
+		}
+#endif
+		result = lkl_kernel_fault_signal(handle, SIGBUS, BUS_ADRERR,
+			address, error_code);
+	}
+	else if (error == -EFAULT)
+		result = lkl_kernel_fault_signal(handle, SIGSEGV, code,
+			address, error_code);
+	else
+		result = error;
+	goto out;
+bad_area:
+	mmap_read_unlock(mm);
+bad_area_unlocked:
+	result = lkl_kernel_fault_signal(handle, SIGSEGV, code, address, error_code);
+out:
+	before = lkl_cpu_acct_tsc() - lease;
+	lkl_kernel_fault_profile.lease_cycles += before;
+	lkl_kernel_fault_profile.max_lease_cycles = max(
+		lkl_kernel_fault_profile.max_lease_cycles, before);
+	if ((lkl_kernel_faultaround_mode & 4) && result == LKL_EXT_USER_RESUME) {
+		/* Single hold: the return-to-user work runs in the hold that served the fault (one lease acquisition and one bind per fault, not two). */
+		before = LKL_FS_STAMP();
+		result = lkl_ext_user_resume_in_hold(handle, regs);
+		LKL_FS_ADD(tail_cycles, before);
+		before = LKL_FS_STAMP();
+		if (cpu_held)
+			lkl_ext_user_end_cpu_held(handle);
+		else
+			lkl_ext_user_end_acct(handle);
+		LKL_FS_ADD(release_cycles, before);
+		LKL_FS_ADD(total_cycles, start);
+		return result;
+	}
+	before = LKL_FS_STAMP();
+	if (cpu_held)
+		lkl_ext_user_end_cpu_held(handle);
+	else
+		lkl_ext_user_end_acct(handle);
+	LKL_FS_ADD(release_cycles, before);
+	if (result == LKL_EXT_USER_RESUME) {
+		long resumed;
+
+		before = LKL_FS_STAMP();
+		resumed = cpu_held ? lkl_ext_user_resume_chained_cpu_held(handle, regs) :
+			lkl_ext_user_resume_chained(handle, regs);
+		LKL_FS_ADD(tail_cycles, before);
+		LKL_FS_ADD(total_cycles, start);
+		return resumed;
+	}
+	LKL_FS_ADD(total_cycles, start);
+	return result;
+}
+
+long lkl_ext_user_page_fault(struct lkl_external_task *handle, u64 address,
+	u32 error_code, struct lkl_ext_user_regs *regs)
+{
+	return lkl_kernel_page_fault(handle, address, error_code, regs, false);
+}
+
+long lkl_ext_user_page_fault_cpu_held(struct lkl_external_task *handle,
+	u64 address, u32 error_code, struct lkl_ext_user_regs *regs)
+{
+	return lkl_kernel_page_fault(handle, address, error_code, regs, true);
+}
+
+int lkl_ext_user_page_backing(struct lkl_external_task *handle, u64 address,
+	u64 *physical_offset)
+{
+	struct lkl_ext_user_projection op;
+	struct page *page;
+	int error;
+
+	if (!physical_offset || address >= LKL_EXT_USER_TASK_SIZE)
+		return -EINVAL;
+	error = lkl_ext_user_begin(handle);
+	if (error)
+		return error;
+	if (!lkl_ext_user_mm_managed(current->mm)) {
+		lkl_ext_user_end(handle);
+		return -ENODEV;
+	}
+	mmap_read_lock(current->mm);
+	error = lkl_kernel_lookup(current->mm, address, false, &op, &page, NULL);
+	if (!error) {
+		*physical_offset = op.physical_offset;
+		if (page)
+			put_page(page);
+	}
+	mmap_read_unlock(current->mm);
+	lkl_ext_user_end(handle);
+	return error;
+}
+
+int lkl_ext_user_page_state(struct lkl_external_task *handle, u64 address,
+	struct lkl_ext_user_page_state *state)
+{
+	struct lkl_ext_user_projection op;
+	struct vm_area_struct *vma;
+	struct page *page;
+	pte_t pte = __pte(0);
+	int error;
+	char *path;
+
+	if (!state || address >= LKL_EXT_USER_TASK_SIZE)
+		return -EINVAL;
+	error = lkl_ext_user_begin(handle);
+	if (error)
+		return error;
+	memset(state, 0, sizeof(*state));
+	if (!lkl_ext_user_mm_managed(current->mm)) {
+		lkl_ext_user_end(handle);
+		return -ENODEV;
+	}
+	mmap_read_lock(current->mm);
+	vma = vma_lookup(current->mm, address);
+	if (!vma) {
+		error = -EFAULT;
+		goto out;
+	}
+	state->vma_start = vma->vm_start;
+	state->vma_end = vma->vm_end;
+	state->vma_flags = vma->vm_flags;
+	state->vma_prot = ((vma->vm_flags & VM_READ) ? LKL_EXT_USER_PROT_READ : 0) |
+		((vma->vm_flags & VM_WRITE) ? LKL_EXT_USER_PROT_WRITE : 0) |
+		((vma->vm_flags & VM_EXEC) ? LKL_EXT_USER_PROT_EXEC : 0);
+	error = lkl_kernel_lookup(current->mm, address, true, &op, &page, &pte);
+	state->pte_present = pte_present(pte);
+	state->pte_prot = lkl_kernel_pte_prot(pte);
+	if (!error) {
+		state->physical_offset = op.physical_offset;
+		state->pte_source = page && PageAnon(page) ? LKL_EXT_USER_PAGE_SOURCE_ANON :
+			LKL_EXT_USER_PAGE_SOURCE_CACHE;
+		if (page)
+			put_page(page);
+	}
+	/* A missing PTE is a valid diagnostic result, never a ghost mapping. */
+	if (error == -EFAULT)
+		error = 0;
+	if (vma->vm_file) {
+		struct inode *inode = file_inode(vma->vm_file);
+
+		state->file_present = 1;
+		state->file_inode = inode->i_ino;
+		state->file_device = inode->i_sb->s_dev;
+		state->file_size = i_size_read(inode);
+		state->file_offset = ((u64)vma->vm_pgoff << PAGE_SHIFT) +
+			(address - vma->vm_start);
+		path = d_path(&vma->vm_file->f_path, state->file_path,
+			      sizeof(state->file_path));
+		if (!IS_ERR(path))
+			memmove(state->file_path, path, strlen(path) + 1);
+	}
+out:
+	mmap_read_unlock(current->mm);
+	lkl_ext_user_end(handle);
+	return error;
+}
+
+int lkl_ext_user_vma_snapshot(struct lkl_external_task *handle,
+	struct lkl_ext_user_vma_state *records, u32 capacity, u32 *count)
+{
+	struct vm_area_struct *vma;
+	u32 used = 0;
+	int error;
+
+	if (!count || (!records && capacity))
+		return -EINVAL;
+	error = lkl_ext_user_begin(handle);
+	if (error)
+		return error;
+	if (!current->mm) {
+		lkl_ext_user_end(handle);
+		return -ENODEV;
+	}
+	mmap_read_lock(current->mm);
+	{
+		VMA_ITERATOR(vmi, current->mm, 0);
+
+		for_each_vma(vmi, vma) {
+			struct lkl_ext_user_vma_state *record;
+			char *path;
+
+			if (used++ >= capacity)
+				continue;
+			record = &records[used - 1];
+			memset(record, 0, sizeof(*record));
+			record->start = vma->vm_start;
+			record->end = vma->vm_end;
+			record->file_offset = (u64)vma->vm_pgoff << PAGE_SHIFT;
+			record->prot = ((vma->vm_flags & VM_READ) ? LKL_EXT_USER_PROT_READ : 0) |
+				((vma->vm_flags & VM_WRITE) ? LKL_EXT_USER_PROT_WRITE : 0) |
+				((vma->vm_flags & VM_EXEC) ? LKL_EXT_USER_PROT_EXEC : 0);
+			record->shared = !!(vma->vm_flags & VM_SHARED);
+			if (!vma->vm_file)
+				continue;
+			path = d_path(&vma->vm_file->f_path, record->path,
+				      sizeof(record->path));
+			if (!IS_ERR(path))
+				memmove(record->path, path, strlen(path) + 1);
+		}
+	}
+	mmap_read_unlock(current->mm);
+	*count = used;
+	lkl_ext_user_end(handle);
+	return used > capacity ? -ENOSPC : 0;
+}
+
+int lkl_ext_user_fault_profile_snapshot(struct lkl_ext_user_fault_profile *out)
+{
+	if (!out)
+		return -EINVAL;
+	*out = lkl_kernel_fault_profile;
+	return 0;
+}
+
+int lkl_ext_user_native_ready_snapshot(
+	struct lkl_ext_user_native_ready_profile *out)
+{
+	if (!out)
+		return -EINVAL;
+	*out = lkl_kernel_native_ready_profile;
+	return 0;
+}

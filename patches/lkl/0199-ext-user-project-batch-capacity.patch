@@ -1,0 +1,22 @@
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -1972,7 +1972,18 @@ int lkl_ext_user_project_mm_range(struct mm_struct *mm,
+ 	error = lkl_ext_user_flush_mm(mm);
+ 	if (error)
+ 		return error;
+ 	while (base < end) {
++		/* A previous block may have fewer than four PTEs. Leave room
++		 * for the entire next block before appending its operations;
++		 * equality after insertion alone permits a 13..15 + 4 overflow.
++		 */
++		if (count > ARRAY_SIZE(ops) - LKL_EXT_USER_ANON_QUARTET_PAGES) {
++			error = lkl_ext_user_projection_ops->project(
++				context->vmspace, ops, count);
++			if (error)
++				return lkl_ext_user_fail_mm(mm, error);
++			count = 0;
++		}
+ 		for (slot = 0; slot < LKL_EXT_USER_ANON_QUARTET_PAGES; ++slot) {
+ 			unsigned long address = base + slot * PAGE_SIZE;
+ 			struct lkl_ext_user_projection op;

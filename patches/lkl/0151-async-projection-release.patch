@@ -1,0 +1,230 @@
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index 5beef5e..34dbc85 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -98,6 +98,7 @@ LKL_ENTRY_POINTS += \
+ 	lkl_ext_user_syscall lkl_ext_user_resume lkl_ext_user_fault \
+ 	lkl_ext_user_set_xstate lkl_ext_user_get_xstate \
+ 	lkl_ext_user_take_signal_events lkl_ext_user_put_projection \
++	lkl_ext_user_flush_projection_releases \
+ 	lkl_ext_user_register_projection_ops lkl_ext_user_attach_vmspace \
+ 	lkl_ext_user_attach_vmspace_unbound lkl_ext_user_flush_projection \
+ 	lkl_ext_user_reserve_translation \
+diff --git a/arch/lkl/include/asm/ext_user.h b/arch/lkl/include/asm/ext_user.h
+index d7b4d9e..18fac47 100644
+--- a/arch/lkl/include/asm/ext_user.h
++++ b/arch/lkl/include/asm/ext_user.h
+@@ -11,6 +11,10 @@ struct kernel_clone_args;
+ struct linux_binprm;
+ void lkl_ext_user_prepare_exec(struct linux_binprm *);
+ int lkl_ext_user_put_projection(u64 id);
++int lkl_ext_user_flush_projection_releases(struct lkl_external_task *);
++struct mm_struct;
++bool lkl_ext_user_mmput_projection(struct mm_struct *, bool asynchronous);
++void lkl_ext_user_mmput_projection_async(struct mm_struct *);
+ 
+ /*
+  * Native x86-64 user register image.  The first 21 u64 fields deliberately
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+index 2ef795f..4885a29 100644
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -14,6 +14,9 @@
+ #include <linux/binfmts.h>
+ #include <linux/cred.h>
+ #include <linux/security.h>
++#include <linux/workqueue.h>
++#include <linux/file.h>
++#include <linux/task_work.h>
+ 
+ #include <asm/cpu.h>
+ #include <asm/ext_user.h>
+@@ -36,6 +39,9 @@ struct lkl_ext_mm {
+ 	bool dying;
+ 	bool released;
+ 	bool releasing_translation;
++	struct work_struct release_work;
++	struct mm_struct *pinned_mm;
++	bool async_last_user;
+ };
+ 
+ struct lkl_ext_user_notifier {
+@@ -48,6 +54,71 @@ static atomic64_t lkl_ext_user_next_mm_id = ATOMIC64_INIT(0);
+ static const struct lkl_ext_user_projection_ops *lkl_ext_user_projection_ops;
+ /* A native projection is an mm user until its mappings are proven gone. */
+ static DEFINE_XARRAY(lkl_ext_user_projection_pins);
++static struct workqueue_struct *lkl_ext_user_release_wq;
++static atomic_t lkl_ext_user_pending_releases = ATOMIC_INIT(0);
++#define LKL_EXT_USER_MAX_PENDING_RELEASES 32
++
++/*
++ * The projection pin must not postpone Linux VMA/file teardown past zombie
++ * publication. mmput calls this after dropping the final non-projection user;
++ * native unmapping is synchronous, but native process death need not be.
++ */
++bool lkl_ext_user_mmput_projection(struct mm_struct *mm, bool asynchronous)
++{
++	struct lkl_ext_mm *context = mm->context.ext_user;
++	int error;
++
++	if (!context || atomic_read(&mm->mm_users) != 1 ||
++	    xa_load(&lkl_ext_user_projection_pins, context->id) != mm ||
++	    context->async_last_user)
++		return false;
++	if (asynchronous) {
++		/* The stock mmput_async work owns the still-indexed pin. */
++		context->async_last_user = true;
++		return true;
++	}
++	error = context->vmspace && lkl_ext_user_projection_ops ?
++		lkl_ext_user_projection_ops->release(context->vmspace, context->id) : 0;
++	if (WARN_ON_ONCE(error))
++		return false; /* Never free pages without native unmapping proof. */
++	context->vmspace = NULL;
++	context->released = true;
++	xa_erase(&lkl_ext_user_projection_pins, context->id);
++	mmput(mm);
++	return true;
++}
++
++void lkl_ext_user_mmput_projection_async(struct mm_struct *mm)
++{
++	/* Explicit host pin releases cannot consume a queued last-user pin. */
++	mm->context.ext_user->async_last_user = false;
++	(void)lkl_ext_user_mmput_projection(mm, false);
++}
++
++static void lkl_ext_user_release_projection_work(struct work_struct *work)
++{
++	struct lkl_ext_mm *context = container_of(work, struct lkl_ext_mm,
++						release_work);
++	struct mm_struct *mm = context->pinned_mm;
++
++	/* mmput can sleep: a native reaper must never borrow another task here. */
++	mmput(mm);
++	atomic_dec(&lkl_ext_user_pending_releases);
++}
++
++int lkl_ext_user_flush_projection_releases(struct lkl_external_task *handle)
++{
++	int error = lkl_ext_user_begin(handle);
++
++	if (error)
++		return error;
++	if (lkl_ext_user_release_wq)
++		flush_workqueue(lkl_ext_user_release_wq);
++	task_work_run();
++	flush_delayed_fput();
++	lkl_ext_user_end(handle);
++	return 0;
++}
+ 
+ int lkl_ext_user_put_projection(u64 id)
+ {
+@@ -56,12 +127,24 @@ int lkl_ext_user_put_projection(u64 id)
+ 
+ 	if (error < 0)
+ 		return error;
++	mm = xa_load(&lkl_ext_user_projection_pins, id);
++	if (mm && mm->context.ext_user->async_last_user) {
++		lkl_cpu_put();
++		return -EAGAIN;
++	}
++	if (mm && atomic_read(&lkl_ext_user_pending_releases) >=
++			LKL_EXT_USER_MAX_PENDING_RELEASES) {
++		lkl_cpu_put();
++		return -EAGAIN;
++	}
+ 	mm = xa_erase(&lkl_ext_user_projection_pins, id);
+ 	if (mm) {
+ 		/* The caller has unmapped or killed every native projector. */
+ 		mm->context.ext_user->vmspace = NULL;
+ 		mm->context.ext_user->released = true;
+-		mmput(mm);
++		atomic_inc(&lkl_ext_user_pending_releases);
++		queue_work(lkl_ext_user_release_wq,
++			   &mm->context.ext_user->release_work);
+ 	}
+ 	lkl_cpu_put();
+ 	return 0;
+@@ -581,6 +664,14 @@ int lkl_ext_user_attach_vmspace(struct lkl_external_task *handle, void *opaque)
+ 		error = -EPERM;
+ 		goto out;
+ 	}
++	if (!lkl_ext_user_release_wq) {
++		lkl_ext_user_release_wq = alloc_workqueue("lkl_projection_release",
++						WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
++		if (!lkl_ext_user_release_wq) {
++			error = -ENOMEM;
++			goto out;
++		}
++	}
+ 	context = current->mm->context.ext_user;
+ 	if (context->failed || context->dying) {
+ 		error = -EIO;
+@@ -603,6 +694,8 @@ int lkl_ext_user_attach_vmspace(struct lkl_external_task *handle, void *opaque)
+ 			goto out;
+ 		}
+ 		mmget(current->mm);
++		INIT_WORK(&context->release_work, lkl_ext_user_release_projection_work);
++		context->pinned_mm = current->mm;
+ 		error = lkl_ext_user_projection_ops->attach(opaque, context->id,
+ 			task_tgid_vnr(task), task_pid_vnr(task));
+ 		if (error) {
+diff --git a/kernel/fork.c b/kernel/fork.c
+index 03a9eaf..0fa8c3d 100644
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -1394,6 +1394,10 @@ void mmput(struct mm_struct *mm)
+ 
+ 	if (atomic_dec_and_test(&mm->mm_users))
+ 		__mmput(mm);
++#ifdef CONFIG_LKL_EXT_USER
++	else if (atomic_read(&mm->mm_users) == 1)
++		(void)lkl_ext_user_mmput_projection(mm, false);
++#endif
+ }
+ EXPORT_SYMBOL_GPL(mmput);
+ 
+@@ -1406,12 +1410,29 @@ static void mmput_async_fn(struct work_struct *work)
+ 	__mmput(mm);
+ }
+ 
++#ifdef CONFIG_LKL_EXT_USER
++static void mmput_projection_async_fn(struct work_struct *work)
++{
++	struct mm_struct *mm = container_of(work, struct mm_struct,
++					    async_put_work);
++
++	lkl_ext_user_mmput_projection_async(mm);
++}
++#endif
++
+ void mmput_async(struct mm_struct *mm)
+ {
+ 	if (atomic_dec_and_test(&mm->mm_users)) {
+ 		INIT_WORK(&mm->async_put_work, mmput_async_fn);
+ 		schedule_work(&mm->async_put_work);
+ 	}
++#ifdef CONFIG_LKL_EXT_USER
++	else if (atomic_read(&mm->mm_users) == 1 &&
++		 lkl_ext_user_mmput_projection(mm, true)) {
++		INIT_WORK(&mm->async_put_work, mmput_projection_async_fn);
++		schedule_work(&mm->async_put_work);
++	}
++#endif
+ }
+ EXPORT_SYMBOL_GPL(mmput_async);
+ #endif
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index 2997afa..b80ed76 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -42,6 +42,7 @@ enum lkl_ext_user_action {
+ #define LKL_EXT_USER_EXEC_INPLACE (1U << 0)
+ /* Called only after every native mapping of this mm is gone. */
+ int lkl_ext_user_put_projection(uint64_t mm_id);
++int lkl_ext_user_flush_projection_releases(struct lkl_external_task *);
+ 
+ /*
+  * One-shot lifecycle payload.  child remains retained until the supervisor

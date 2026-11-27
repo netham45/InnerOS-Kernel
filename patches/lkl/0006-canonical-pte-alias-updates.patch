@@ -1,0 +1,47 @@
+From: LKL FreeBSD prototype
+Subject: [PATCH] lkl: retain physical aliases across metadata-only PTE updates
+
+A populated shared mapping's write fault updates an existing present PTE.
+Recreating the same physical host alias with MAP_FIXED_NOREPLACE fails on
+FreeBSD. Keep aliases for unchanged physical pages; on backing changes,
+remove only mappings owned by present old PTEs before installing new pages.
+This preserves the current RWX host realization without changing its MMU
+architecture or replacing unknown native mappings with MAP_FIXED.
+
+diff --git a/arch/lkl/include/asm/pgtable-mmu-3level.h b/arch/lkl/include/asm/pgtable-mmu-3level.h
+--- a/arch/lkl/include/asm/pgtable-mmu-3level.h
++++ b/arch/lkl/include/asm/pgtable-mmu-3level.h
+@@ -369,8 +369,31 @@
+ static inline void __set_ptes(struct mm_struct *mm, unsigned long addr,
+ 		pte_t *ptep, pte_t pte, unsigned int nr)
+ {
+-	if (pte_present(pte))
+-		mmap_pages_for_ptes(addr, nr, pte);
++	unsigned int i;
++	bool mapping_changed = false;
++
++	/*
++	 * Host aliases are currently RWX; dirty/access/protection-only PTE
++	 * updates must not recreate an already installed physical mapping.
++	 * MAP_FIXED_NOREPLACE rejects that on FreeBSD.  If physical backing
++	 * changes, remove only aliases owned by these present old PTEs.
++	 */
++	for (i = 0; i < nr; i++) {
++		if (!!pte_present(ptep[i]) != !!pte_present(pte) ||
++		    (pte_present(pte) &&
++		     pte_pfn(ptep[i]) != pte_pfn(pte) + i)) {
++			mapping_changed = true;
++			break;
++		}
++	}
++	if (mapping_changed) {
++		for (i = 0; i < nr; i++) {
++			if (pte_present(ptep[i]))
++				munmap_page_for_pte(addr + i * PAGE_SIZE, &ptep[i]);
++		}
++		if (pte_present(pte))
++			mmap_pages_for_ptes(addr, nr, pte);
++	}
+ 
+ 	for (;;) {
+ 		__set_pte(ptep, pte);

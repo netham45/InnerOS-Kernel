@@ -1,0 +1,100 @@
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -1218,10 +1218,22 @@ void lkl_cpu_change_owner(lkl_thread_t owner)
+ 	lkl_ops->mutex_unlock(cpu.lock);
+ }
+ void lkl_cpu_assert_fiber_switch(void)
+ {
++	lkl_thread_t self = lkl_ops->thread_self();
++	unsigned int wrong_count, missing_owner, wrong_owner;
++
+ 	lkl_ops->mutex_lock(cpu.lock);
+-	if (cpu.count != 1 || !cpu.owner ||
+-	    !lkl_ops->thread_equal(cpu.owner, lkl_ops->thread_self()))
++	wrong_count = cpu.count != 1;
++	missing_owner = !cpu.owner;
++	wrong_owner = !missing_owner &&
++		!lkl_ops->thread_equal(cpu.owner, self);
++	if (wrong_count || missing_owner || wrong_owner) {
++		/* The panic callback synchronously drains the host print ring. */
++		lkl_printf("fiber switch lease failure count=%u wrong_count=%u missing_owner=%u wrong_owner=%u owner=%p self=%p caller=%p\n",
++			cpu.count, wrong_count, missing_owner, wrong_owner,
++			(void *)cpu.owner, (void *)self,
++			__builtin_return_address(0));
+ 		lkl_bug("fiber switch outside outermost CPU ownership\n");
++	}
+ 	lkl_ops->mutex_unlock(cpu.lock);
+ }
+--- a/arch/lkl/include/asm/cpu_acct.h
++++ b/arch/lkl/include/asm/cpu_acct.h
+@@ -108,7 +108,11 @@ void lkl_ext_user_end_acct(struct lkl_external_task *task);
+  * lkl_ext_user_resume() that completes a fault entry: same hold kind, but
+  * only extends the handle's release stamp (see lkl_ext_user_page_fault()).
++ * The CPU-held form must not acquire another lease while a mailbox fiber is
++ * running: schedule() would switch fibers with a recursive CPU hold.
+  */
+ long lkl_ext_user_resume_chained(struct lkl_external_task *task,
+ 				 struct lkl_ext_user_regs *regs);
++long lkl_ext_user_resume_chained_cpu_held(struct lkl_external_task *task,
++					  struct lkl_ext_user_regs *regs);
+ 
+ int lkl_cpu_acct_ext_other_sites(struct lkl_cpu_acct_site *out,
+--- a/arch/lkl/kernel/ext_user/entry.c
++++ b/arch/lkl/kernel/ext_user/entry.c
+@@ -803,21 +803,37 @@ long lkl_ext_user_resume(struct lkl_external_task *handle,
+  * but it only moves the handle's release stamp, so the fault's enter and
+  * acquired stamps still bracket the whole fault event.
+  */
+-long lkl_ext_user_resume_chained(struct lkl_external_task *handle,
+-				 struct lkl_ext_user_regs *regs)
++static long lkl_ext_user_resume_chained_mode(struct lkl_external_task *handle,
++				struct lkl_ext_user_regs *regs, bool cpu_held)
+ {
+ 	long ret;
+ 
+ 	if (!handle || !regs)
+ 		return -EINVAL;
+-	ret = lkl_ext_user_begin(handle);
++	ret = cpu_held ? lkl_ext_user_begin_cpu_held(handle) :
++		lkl_ext_user_begin(handle);
+ 	if (ret)
+ 		return ret;
+ 	lkl_cpu_acct_hint(LKL_CPU_ACCT_HOLD_FAULT);
+ 	lkl_cpu_acct_stage(current, LKL_CPU_ACCT_KEY_FAULT, lkl_cpu_acct_tsc());
+ 	ret = lkl_ext_run(handle, regs, false);
+-	lkl_ext_user_end_acct(handle);
++	if (cpu_held)
++		lkl_ext_user_end_cpu_held(handle);
++	else
++		lkl_ext_user_end_acct(handle);
+ 	return ret;
+ }
+ 
++long lkl_ext_user_resume_chained(struct lkl_external_task *handle,
++				 struct lkl_ext_user_regs *regs)
++{
++	return lkl_ext_user_resume_chained_mode(handle, regs, false);
++}
++
++long lkl_ext_user_resume_chained_cpu_held(struct lkl_external_task *handle,
++					  struct lkl_ext_user_regs *regs)
++{
++	return lkl_ext_user_resume_chained_mode(handle, regs, true);
++}
++
+ long lkl_ext_user_fault(struct lkl_external_task *handle, int signal, int code,
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -7242,7 +7242,10 @@ out_cpu:
+ 		lkl_ext_user_end_cpu_held(task);
+ 	else
+ 		lkl_ext_user_end_acct(task);
+-	if (result == LKL_EXT_USER_RESUME && !native_retry)
+-		return lkl_ext_user_resume_chained(task, regs);
++	if (result == LKL_EXT_USER_RESUME && !native_retry) {
++		if (cpu_held)
++			return lkl_ext_user_resume_chained_cpu_held(task, regs);
++		return lkl_ext_user_resume_chained(task, regs);
++	}
+ 	return result;
+ }

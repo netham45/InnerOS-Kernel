@@ -1,0 +1,73 @@
+diff --git a/arch/lkl/include/asm/cpu_acct.h b/arch/lkl/include/asm/cpu_acct.h
+index f764c95..560e2be 100644
+--- a/arch/lkl/include/asm/cpu_acct.h
++++ b/arch/lkl/include/asm/cpu_acct.h
+@@ -347,6 +347,10 @@ enum lkl_cpu_acct_phase {
+ 	LKL_CPU_ACCT_PH_EXIT_REACQ,	/* exiting task: lease re-acquire wait */
+ 	LKL_CPU_ACCT_PH_EXIT_POST,	/* lkl_ext_user_post_exit */
+ 	LKL_CPU_ACCT_PH_REAP_RELEASE,	/* wait_task_zombie: release_task */
++	/* patch 0336: attach_vmspace sub-stamps */
++	LKL_CPU_ACCT_PH_ATT_BEGIN,	/* attach_vmspace: lease acquire wait */
++	LKL_CPU_ACCT_PH_ATT_NOTIFIER,	/* mmu_notifier_get (mm_take_all_locks) */
++	LKL_CPU_ACCT_PH_ATT_STACK,	/* lkl_ext_user_prepare_initial_stack */
+ 	LKL_CPU_ACCT_PH_COUNT
+ };
+ #define LKL_CPU_ACCT_PH_SLOTS 96
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+index 59b7b45..6dbd9ab 100644
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -3597,6 +3597,7 @@ int lkl_ext_user_attach_vmspace(struct lkl_external_task *handle, void *opaque)
+ 	struct mmu_notifier *notifier;
+ 	struct task_struct *task;
+ 	struct lkl_ext_mm *context;
++	u64 acct_t0;
+ 	const char *site = "task_or_mm";
+ 	int error;
+ 
+@@ -3605,7 +3606,11 @@ int lkl_ext_user_attach_vmspace(struct lkl_external_task *handle, void *opaque)
+ 			current->mm);
+ 		return -EINVAL;
+ 	}
++	acct_t0 = lkl_cpu_acct_tsc();
+ 	error = lkl_ext_user_begin(handle);
++	if (!error)
++		lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_ATT_BEGIN,
++				    lkl_cpu_acct_tsc() - acct_t0, 0);
+ 	if (error) {
+ 		lkl_ext_user_attach_failure("begin", error, current->mm);
+ 		return error;
+@@ -3663,7 +3668,10 @@ int lkl_ext_user_attach_vmspace(struct lkl_external_task *handle, void *opaque)
+ 		 */
+ 		sigfillset(&all_signals);
+ 		sigprocmask(SIG_BLOCK, &all_signals, &saved_signals);
++		acct_t0 = lkl_cpu_acct_tsc();
+ 		notifier = mmu_notifier_get(&lkl_ext_user_notifier_ops, current->mm);
++		lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_ATT_NOTIFIER,
++				    lkl_cpu_acct_tsc() - acct_t0, 0);
+ 		sigprocmask(SIG_SETMASK, &saved_signals, NULL);
+ 		if (IS_ERR(notifier)) {
+ 			error = PTR_ERR(notifier);
+@@ -3691,7 +3699,10 @@ int lkl_ext_user_attach_vmspace(struct lkl_external_task *handle, void *opaque)
+ 		}
+ 		context->vmspace = opaque;
+ 		site = "prepare_initial_stack";
++		acct_t0 = lkl_cpu_acct_tsc();
+ 		error = lkl_ext_user_prepare_initial_stack(current->mm);
++		lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_ATT_STACK,
++				    lkl_cpu_acct_tsc() - acct_t0, 0);
+ 		if (error) {
+ 			lkl_ext_user_fail_mm(current->mm, error);
+ 			goto out;
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index ea650ed..ba28a57 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -450,6 +450,7 @@ int lkl_cpu_acct_holdhist_snapshot(struct lkl_cpu_acct_holdhist *out);
+  * 80 exec_mmap 81 exec_argpages 82 exec_elfload 83 exec_interp
+  * 84 exec_tables 85 exec_finish 86 exit_tail 87 exit_reacq 88 exit_post
+  * 89 reap_release (fork/exec/exit route stamps; 0334)
++ * 90 att_begin 91 att_notifier 92 att_stack (attach_vmspace; 0336)
+  * (0314/0318: native page-fault, clone and page-cache fault stages).  Host ops (12..16) are
+  * synchronous host calls made with the lease held.
+  */

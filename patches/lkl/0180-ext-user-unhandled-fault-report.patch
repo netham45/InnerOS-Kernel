@@ -1,0 +1,85 @@
+From: LKL FreeBSD PS5 launch
+Subject: [PATCH] lkl: report unhandled synchronous user faults like x86
+
+An external-user task killed by a synchronous fault vanished without the
+"segfault at ... ip ... sp ... error ... in LIB" line (and the "traps:"
+line for other traps) that x86 prints under debug.exception-trace. Print
+the same report, plus the code bytes around ip, from
+lkl_ext_user_set_sync_fault() when the signal is unhandled. Non-#PF
+faults now record the fault-time registers in thread.regs first, as the
+page-fault entry already does.
+
+---
+diff --git a/arch/lkl/kernel/ext_user/entry.c b/arch/lkl/kernel/ext_user/entry.c
+--- a/arch/lkl/kernel/ext_user/entry.c
++++ b/arch/lkl/kernel/ext_user/entry.c
+@@ -577,6 +577,9 @@
+ 	ret = lkl_ext_user_begin(handle);
+ 	if (ret)
+ 		return ret;
++	/* As lkl_ext_user_page_fault(): the fault report reads these. */
++	memcpy(&lkl_ext_user_task_struct(handle)->thread.regs, regs,
++	       sizeof(struct pt_regs));
+ 	lkl_ext_user_set_sync_fault(handle, signal, code, address, trap_number,
+ 				    error_code);
+ 	lkl_ext_user_end(handle);
+diff --git a/arch/lkl/kernel/ext_user/signal.c b/arch/lkl/kernel/ext_user/signal.c
+--- a/arch/lkl/kernel/ext_user/signal.c
++++ b/arch/lkl/kernel/ext_user/signal.c
+@@ -8,6 +8,7 @@
+  */
+ #include <linux/errno.h>
+ #include <linux/kernel.h>
++#include <linux/mm.h>
+ #include <linux/restart_block.h>
+ #include <linux/resume_user_mode.h>
+ #include <linux/sched.h>
+@@ -596,6 +597,41 @@
+ 	return 0;
+ }
+ 
++/* x86 defines this in arch/x86/mm/fault.c with the same default. */
++int show_unhandled_signals = 1;
++
++/*
++ * x86 show_signal_msg() and show_signal() (debug.exception-trace): report an
++ * unhandled synchronous fault with its user context before it is delivered.
++ */
++static void lkl_ext_user_show_fault(int signal, u64 address, u32 trap_number,
++				    u32 error_code)
++{
++	struct pt_regs *regs = &current->thread.regs;
++	const char *loglvl = task_pid_nr(current) > 1 ? KERN_INFO : KERN_EMERG;
++	u8 code[32];
++
++	if (!show_unhandled_signals || !unhandled_signal(current, signal) ||
++	    !printk_ratelimit())
++		return;
++	if (trap_number == 14)
++		printk("%s%s[%d]: segfault at %llx ip %px sp %px error %x",
++		       loglvl, current->comm, task_pid_nr(current), address,
++		       (void *)regs->ip, (void *)regs->sp, error_code);
++	else
++		printk("%straps: %s[%d] trap %u ip:%lx sp:%lx error:%x",
++		       loglvl, current->comm, task_pid_nr(current), trap_number,
++		       regs->ip, regs->sp, error_code);
++	print_vma_addr(KERN_CONT " in ", regs->ip);
++	pr_cont("\n");
++	if (copy_from_user_nofault(code, (void __user *)(regs->ip - 16),
++				   sizeof(code)))
++		printk("%sCode: Unable to access opcode bytes at %px.\n",
++		       loglvl, (void *)(regs->ip - 16));
++	else
++		printk("%sCode: %*ph\n", loglvl, (int)sizeof(code), code);
++}
++
+ void lkl_ext_user_set_sync_fault(struct lkl_external_task *task, int signal,
+ 				 int code, u64 address, u32 trap_number,
+ 				 u32 error_code)
+@@ -610,5 +646,6 @@
+ 	current->thread.fault.trap_number = trap_number;
+ 	current->thread.fault.error_code = error_code;
+ 	current->thread.fault.pending = true;
++	lkl_ext_user_show_fault(signal, address, trap_number, error_code);
+ 	force_sig_fault(signal, code, (void __user *)(unsigned long)address);
+ }

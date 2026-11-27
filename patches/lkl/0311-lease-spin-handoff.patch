@@ -1,0 +1,279 @@
+diff --git a/arch/lkl/include/asm/cpu_acct.h b/arch/lkl/include/asm/cpu_acct.h
+index 1376d6d..f390f46 100644
+--- a/arch/lkl/include/asm/cpu_acct.h
++++ b/arch/lkl/include/asm/cpu_acct.h
+@@ -247,17 +247,19 @@ int lkl_cpu_acct_phases_snapshot(struct lkl_cpu_acct_phases *out);
+  * Lease idle while somebody waits: from a release that leaves a sleeper or a
+  * reservation to the next acquisition.  Index 0: the woken (reserved) sleeper
+  * took it; 1: any other thread did (an arrival that found the lease free, or
+- * barged past an expired reservation).  hist[who][b] counts intervals whose
++ * barged past an expired reservation); 2: a spinning waiter did (0311).  hist[who][b] counts intervals whose
+  * cycle count has b significant bits.  barges = arrivals that took the CPU
+  * despite a reservation (patch 0310 expiry).
+  */
+ #define LKL_CPU_ACCT_IDLE_BUCKETS 40
+ struct lkl_cpu_acct_idle {
+ 	u64 version;
+-	u64 count[2];
+-	u64 tsc[2];
+-	u64 hist[2][LKL_CPU_ACCT_IDLE_BUCKETS];
++	u64 count[3];
++	u64 tsc[3];
++	u64 hist[3][LKL_CPU_ACCT_IDLE_BUCKETS];
+ 	u64 barges;
++	u64 spin_attempts, spin_acquired, spin_timeout, spin_tsc;
++	u64 spin_grants, spin_forced_wakes;
+ };
+ int lkl_cpu_acct_idle_snapshot(struct lkl_cpu_acct_idle *out);
+ /* Cumulative off-CPU cycles of the current task (task struct field). */
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+index 1336601..28ee9aa 100644
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -59,6 +59,13 @@ struct lkl_cpu {
+ 	 */
+ 	u64 handoff_tsc;
+ 	unsigned int handoff_barges;
++	/*
++	 * Threads spinning for the CPU (registered under cpu.lock, they poll
++	 * cpu.owner without it) and releases handed to a spinner since a woken
++	 * sleeper last took the CPU (see LKL_CPU_MAX_SPIN_GRANTS).
++	 */
++	unsigned int spinners;
++	unsigned int spin_grants;
+ 	/* no of times the current thread got the CPU */
+ 	unsigned int count;
+ 	/* current thread that owns the CPU */
+@@ -271,13 +278,12 @@ void lkl_cpu_acct_ph_add(unsigned int ph, u64 wall, u64 off)
+ }
+ 
+ /* cpu.lock held, cpu.owner still none: the outermost acquire. */
+-static void lkl_cpu_acct_hold_begin(bool woken)
++static void lkl_cpu_acct_hold_begin(unsigned int who)
+ {
+ 	cpu.acct_start = lkl_cpu_acct_tsc();
+ 	if (cpu_acct_idle_since) {
+ 		/* Unowned with waiters since the last release. */
+ 		u64 idle = cpu.acct_start - cpu_acct_idle_since;
+-		unsigned int who = woken ? 0 : 1;
+ 		unsigned int bucket = min_t(unsigned int, fls64(idle),
+ 					    LKL_CPU_ACCT_IDLE_BUCKETS - 1);
+ 
+@@ -476,7 +482,61 @@ static bool lkl_cpu_handoff_expired(void)
+ 		LKL_CPU_HANDOFF_EXPIRE_TSC;
+ }
+ 
+-static int __cpu_try_get_lock(int n, bool woken)
++/*
++ * Spinning waiters (patch 0311).  A thread that finds the CPU busy spins on
++ * cpu.owner for up to LKL_CPU_SPIN_TSC cycles before sleeping on cpu.sem; at
++ * most LKL_CPU_MAX_SPINNERS spin at once.  The releasing owner hands the CPU
++ * to a spinner directly (no semaphore wake, no reservation: the spinner takes
++ * it within a cache-line round trip, so the CPU does not sit idle for a
++ * scheduler wake-up) and wakes a sleeper only when nobody spins.
++ *
++ * Anti-starvation (extends the 0174/0310 invariant): while sleepers exist, at
++ * most LKL_CPU_MAX_SPIN_GRANTS consecutive releases are handed to spinners;
++ * the next release wakes a sleeper with a reservation as before, so a sleeper
++ * waits at most MAX_SPIN_GRANTS holds plus the 0310 barge bound.  A spinner
++ * that times out falls through to the sleeping path under cpu.lock, so it can
++ * never miss a release.  Spinning needs the TSC; elsewhere it is disabled.
++ */
++#if defined(__x86_64__)
++#define LKL_CPU_SPIN_TSC 200000ULL
++#else
++#define LKL_CPU_SPIN_TSC 0ULL
++#endif
++#define LKL_CPU_MAX_SPINNERS 4U
++#define LKL_CPU_MAX_SPIN_GRANTS 4U
++
++static inline void lkl_cpu_pause(void)
++{
++#if defined(__x86_64__)
++	asm volatile("pause" ::: "memory");
++#else
++	barrier();
++#endif
++}
++
++/* Lock-free peek: the CPU is unowned and not (or no longer) reserved. */
++static bool lkl_cpu_looks_free(void)
++{
++	if (READ_ONCE(cpu.owner))
++		return false;
++	if (READ_ONCE(cpu.handoffs))
++		return lkl_cpu_handoff_expired();
++	return true;
++}
++
++static void lkl_cpu_spin(void)
++{
++	u64 start = lkl_cpu_acct_tsc();
++
++	do {
++		lkl_cpu_pause();
++		if (lkl_cpu_looks_free() ||
++		    READ_ONCE(cpu.shutdown_gate) >= MAX_THREADS)
++			return;
++	} while (lkl_cpu_acct_tsc() - start < LKL_CPU_SPIN_TSC);
++}
++
++static int __cpu_try_get_lock(int n, bool woken, bool spun)
+ {
+ 	lkl_thread_t self;
+ 
+@@ -485,6 +545,9 @@ static int __cpu_try_get_lock(int n, bool woken)
+ 
+ 	lkl_ops->mutex_lock(cpu.lock);
+ 
++	if (spun && cpu.spinners)
++		cpu.spinners--;
++
+ 	if (cpu.shutdown_gate >= MAX_THREADS)
+ 		return -1;
+ 
+@@ -521,9 +584,11 @@ static int __cpu_try_get_lock(int n, bool woken)
+ 	}
+ #endif
+ 	if (!cpu.owner)
+-		lkl_cpu_acct_hold_begin(woken);
+-	if (woken)
++		lkl_cpu_acct_hold_begin(woken ? 0 : spun ? 2 : 1);
++	if (woken) {
+ 		cpu.handoff_barges = 0;
++		cpu.spin_grants = 0;
++	}
+ 	cpu.owner = self;
+ 	cpu.count++;
+ 	LKL_CPU_TRACE(1, self);
+@@ -576,6 +641,7 @@ int lkl_cpu_get(void)
+ {
+ 	int ret;
+ 	bool blocked = false;
++	bool spun = false;
+ 	u64 wait_start = 0;
+ #if defined(PS5_HOTPATH) && PS5_HOTPATH
+ 	u64 started_ns = lkl_ops->time();
+@@ -584,11 +650,32 @@ int lkl_cpu_get(void)
+ 	if (lkl_ops->cpu_acquire)
+ 		lkl_ops->cpu_acquire();
+ 
+-	ret = __cpu_try_get_lock(1, false);
++	ret = __cpu_try_get_lock(1, false, false);
+ 
+ 	while (ret == 0) {
+ 		unsigned int waiters;
+ 
++		if (!spun && LKL_CPU_SPIN_TSC &&
++		    cpu.spinners < LKL_CPU_MAX_SPINNERS) {
++			u64 spin_start = lkl_cpu_acct_tsc();
++
++			spun = true;
++			cpu.spinners++;
++			cpu_acct_idle.spin_attempts++;
++			__cpu_try_get_unlock(ret, 0);
++			if (!blocked) {
++				blocked = true;
++				wait_start = spin_start;
++			}
++			lkl_cpu_spin();
++			ret = __cpu_try_get_lock(0, false, true);
++			cpu_acct_idle.spin_tsc += lkl_cpu_acct_tsc() - spin_start;
++			if (ret > 0)
++				cpu_acct_idle.spin_acquired++;
++			else if (ret == 0)
++				cpu_acct_idle.spin_timeout++;
++			continue;
++		}
+ 		cpu.sleepers++;
+ 		waiters = cpu.sleepers + cpu.handoffs;
+ 		if (waiters > cpu_acct.max_waiters)
+@@ -600,7 +687,7 @@ int lkl_cpu_get(void)
+ 		}
+ 		lkl_sched_profile_event(LKL_SCHED_PROFILE_CPU_SEM_WAIT);
+ 		lkl_ops->sem_down(cpu.sem);
+-		ret = __cpu_try_get_lock(0, true);
++		ret = __cpu_try_get_lock(0, true, false);
+ 	}
+ 
+ #if defined(PS5_HOTPATH) && PS5_HOTPATH
+@@ -625,7 +712,7 @@ int lkl_cpu_try_get(void)
+ {
+ 	int ret;
+ 
+-	ret = __cpu_try_get_lock(1, false);
++	ret = __cpu_try_get_lock(1, false, false);
+ 	__cpu_try_get_unlock(ret, 1);
+ 
+ 	return ret;
+@@ -694,14 +781,24 @@ retry:
+ 
+ 	lkl_cpu_acct_hold_end();
+ 
+-	if (cpu.sleepers) {
++	if (cpu.spinners &&
++	    (!cpu.sleepers || cpu.spin_grants < LKL_CPU_MAX_SPIN_GRANTS)) {
++		/* Direct hand-off: the spinner takes the free CPU. */
++		if (cpu.sleepers)
++			cpu.spin_grants++;
++		cpu_acct_idle.spin_grants++;
++	} else if (cpu.sleepers) {
++		if (cpu.spinners)
++			cpu_acct_idle.spin_forced_wakes++;
+ 		cpu.sleepers--;
+ 		cpu.handoffs++;
+ 		cpu.handoff_tsc = cpu_acct_hold_end_tsc;
+ 		lkl_sched_profile_event(LKL_SCHED_PROFILE_CPU_SEM_POST);
+ 		post = true;
++	} else {
++		cpu.spin_grants = 0;
+ 	}
+-	cpu_acct_idle_since = (cpu.sleepers || cpu.handoffs) ?
++	cpu_acct_idle_since = (cpu.sleepers || cpu.handoffs || cpu.spinners) ?
+ 		cpu_acct_hold_end_tsc : 0;
+ 
+ #if defined(PS5_HOTPATH) && PS5_HOTPATH
+@@ -983,7 +1080,7 @@ int lkl_cpu_try_run_irq(int irq)
+ {
+ 	int ret;
+ 
+-	ret = __cpu_try_get_lock(1, false);
++	ret = __cpu_try_get_lock(1, false, false);
+ 	if (ret == 1 && cpu.count == 1)
+ 		cpu.acct_hint = LKL_CPU_ACCT_HOLD_IRQ + 1;
+ 	if (!ret) {
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index 073e8c0..8743fed 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -432,18 +432,26 @@ int lkl_cpu_acct_phases_snapshot(struct lkl_cpu_acct_phases *out);
+ /*
+  * Lease idle while waiters exist (patch 0310): intervals from a release that
+  * leaves a sleeping waiter or a handoff reservation to the next acquisition.
+- * [0] = the woken, reserved sleeper took it, [1] = another thread did.
++ * [0] = the woken, reserved sleeper took it, [1] = another thread did,
++ * [2] = a spinning waiter did.
+  * hist[who][b]: intervals whose TSC cycle count has b significant bits.
+  * barges = acquisitions that took the lease despite an (expired) reservation.
+  */
+ #define LKL_CPU_ACCT_IDLE_DECLARED_BY_KERNEL 1
++#define LKL_CPU_ACCT_SPIN_DECLARED_BY_KERNEL 1
+ #define LKL_CPU_ACCT_IDLE_BUCKETS 40
+ struct lkl_cpu_acct_idle {
+ 	uint64_t version;	/* 1 */
+-	uint64_t count[2];
+-	uint64_t tsc[2];
+-	uint64_t hist[2][LKL_CPU_ACCT_IDLE_BUCKETS];
++	uint64_t count[3];
++	uint64_t tsc[3];
++	uint64_t hist[3][LKL_CPU_ACCT_IDLE_BUCKETS];
+ 	uint64_t barges;
++	/* Spinning waiters (0311): spins started, ended by acquiring / by
++	 * timing out, cycles spent spinning; releases handed to a spinner;
++	 * releases that woke a sleeper although spinners existed (the
++	 * anti-starvation bound). */
++	uint64_t spin_attempts, spin_acquired, spin_timeout, spin_tsc;
++	uint64_t spin_grants, spin_forced_wakes;
+ };
+ int lkl_cpu_acct_idle_snapshot(struct lkl_cpu_acct_idle *out);
+ 

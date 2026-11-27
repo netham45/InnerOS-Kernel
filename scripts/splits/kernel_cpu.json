@@ -1,0 +1,7 @@
+{"source": "kernel/arch/lkl/kernel/cpu.c",
+ "pieces": [
+  {"file": "kernel/arch/lkl/kernel/cpu_acct.inc", "from": "lkl_cpu_acct_wait_bucket", "title": "lease accounting: stalls, slices, phases, irqs, holds"},
+  {"file": "kernel/arch/lkl/kernel/cpu_lease.inc", "from": "lkl_cpu_handoff_expired", "title": "the CPU lease: spin, get/try_get/put, owner change"},
+  {"file": "kernel/arch/lkl/kernel/cpu_snapshots.inc", "from": "lkl_cpu_lease_snapshot", "title": "accounting snapshots and per-syscall step accounting"},
+  {"file": "kernel/arch/lkl/kernel/cpu_irq.inc", "from": "lkl_cpu_hostop_arg", "title": "host-op bracketing, lease peek, irq pump, courtesy, shutdown, init"}
+ ]}

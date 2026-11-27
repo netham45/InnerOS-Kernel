@@ -1,0 +1,170 @@
+diff -r s18base/include/ml_lib.h s18/include/ml_lib.h
+--- a/include/ml_lib.h	1969-12-31 17:00:00.000000000 -0700
++++ b/include/ml_lib.h	2026-11-19 22:33:02.938253155 -0700
+@@ -0,0 +1,29 @@
++/*
++ * Generic module-loader client library for a process that is NOT the loader (e.g. the foreground app; docs/PS5_WAYLAND_VENUS_PULSE_PLAN.md 6.2).
++ * The module was installed, initialised and left ACTIVE by the plain-payload loader (system area). This library only attaches the CALLING
++ * process to it, dispatches private syscall 504, and detaches again. No knowledge of what the module is; no fork, no thread, no allocation.
++ *
++ * Needs the ps5 payload SDK kernel access (kernel_copyin/out, kernel_get_proc): proven readable inside the foreground app (Q-L2).
++ * Build: compile ml_lib1060.c with the loader sources phase2_router1060.c phase3_module1060.c firmware_profile1060.c kdlsym.c paging.c util.c.
++ */
++#ifndef ML_LIB_H
++#define ML_LIB_H
++
++#include <stdint.h>
++
++/* Returns 0, or a nonzero step code:
++ *   10 firmware/SoC identity, 11 no retained module locator, 12 router not LIVE/idle, 13 module not ACTIVE and idle, 14 process lookup,
++ *   15 attach bookkeeping, 16 clone tables/route, 17 vector switch, 18 already attached (library state).
++ * On failure after bookkeeping began the attachment is unwound (vector restored, attachment released). */
++int ml_attach(void);
++
++/* One raw private-syscall-504 call from the attached process: rax = 504, rdi = op, rsi = a1, rdx = a2, r10 = a3, r8 = a4, r9 = a5.
++ * Returns rax (a FreeBSD errno when *carry is set); *rdx_out = rdx (td_retval[1]), *carry = carry flag. Requires ml_attach() == 0. */
++uint64_t ml_dispatch(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t *rdx_out, unsigned char *carry);
++
++/* Puts the stock vector back and releases the attachment. The process must be on the clone vector: if the module put its own vector on the
++ * process (a controller attach) it must hand it back first; otherwise this refuses with 20 and changes nothing.
++ * Returns 0, 19 (not attached), 20 (foreign vector), 21 (restore or release failed: the router is left for the next process's recovery). */
++int ml_detach(void);
++
++#endif
+diff -r s18base/ml_lib1060.c s18/ml_lib1060.c
+--- a/ml_lib1060.c	1969-12-31 17:00:00.000000000 -0700
++++ b/ml_lib1060.c	2026-11-19 22:33:43.209436817 -0700
+@@ -0,0 +1,133 @@
++/* Generic module-loader client library (include/ml_lib.h). One translation unit with the loader's own runtime so every kernel-structure
++ * helper (clone tables, attachment records, route entries, verification) is the code the plain loader already runs. `main` of the loader is
++ * renamed away; nothing here forks, creates threads or allocates. */
++#define main ml_loader_main_unused
++#include "phase3_runtime1060.c"
++#undef main
++#include "ml_lib.h"
++
++static struct {
++  int attached;
++  uint64_t proc, ov, ot, cv, ct, ga, ma;
++  phase2_attachment_t a;
++} g_ml;
++
++int ml_attach(void)
++{
++  phase2_locator_t locator;
++  phase2_router_global_t g;
++  phase3_module_state_t m;
++  phase2_attachment_t a;
++  uint8_t entry_hello[0x30];
++  uint64_t cave, proc, ov = 0, ot = 0, observed = 0, rb = 0, cv, ct, ga, ma;
++  int committed = 0, switched = 0, status = 0;
++  if (g_ml.attached)
++    return 18;
++  if (fw1060_identity_validate(kernel_get_fw_version(), sceKernelGetMainSocId(), FW1060_CPU_COUNT))
++    return 10;
++  cave = kdlsym(KERNEL_SYM_DATA_CAVE);
++  if (!cave || kernel_copyout(cave + PHASE2_LOCATOR_OFFSET, &locator, sizeof(locator)) || phase2_locator_validate(&locator))
++    return 11;
++  ga = locator.global_address;
++  if (kernel_copyout(ga, &g, sizeof(g)) || phase2_global_validate(&g) || g.state != PHASE2_ROUTER_LIVE || g.quarantined ||
++      g.attachment_count || g.inflight)
++    return 12;
++  ma = g.state_address + PHASE3_MODULE_OFFSET;
++  if (kernel_copyout(ma, &m, sizeof(m)) || m.magic != 0x33454c55444f4d50ULL || m.generation != PHASE3_GENERATION ||
++      m.state != PHASE3_MODULE_ACTIVE || m.quarantined || m.attached_proc || m.inflight)
++    return 13;
++  proc = kernel_get_proc(getpid());
++  if (!proc || kernel_copyout(proc + g_fw1060_profile.proc_p_sysent_offset, &ov, 8) || !ov ||
++      kernel_copyout(ov + g_fw1060_profile.sysentvec_table_offset, &ot, 8) || !ot ||
++      kernel_copyout(ot + (uint64_t)PHASE3_HELLO_SYSCALL * g_fw1060_profile.sysent_size, entry_hello, sizeof(entry_hello)))
++    return 14;
++  /* only a process on the firmware's stock vector/table may be cloned (the loader's install requires the same) */
++  if (ov != KERNEL_ADDRESS_DATA_BASE + g_fw1060_profile.sysentvec_offset || ot != KERNEL_ADDRESS_DATA_BASE + g_fw1060_profile.sysent_offset)
++    return 14;
++  cv = g.clone_address + ATTACH_VECTOR_OFFSET;
++  ct = g.clone_address + ATTACH_TABLE_OFFSET;
++  /* the same attach sequence the loader's FINI uses on an ACTIVE module (loader_reinit1060.inc rp_call_fini): fresh clone of this
++   * process's stock vector and table, hello (504) routed to the module, init (500) stays stock */
++  if (phase2_attach_begin(&g, &a, proc, ov, ot, cv, ct) ||
++      copy_kernel_region(ct, ot, g_fw1060_profile.syscall_count * g_fw1060_profile.sysent_size) ||
++      copy_kernel_region(cv, ov, g_fw1060_profile.sysentvec_size) ||
++      kernel_copyin(&ct, cv + g_fw1060_profile.sysentvec_table_offset, 8) ||
++      verify_p3_clone(ov, ot, cv, ct, 0, 0, 0, 0) || write_attachment(g.clone_address, &a) ||
++      phase2_attach_commit(&g, &a) || write_attachment(g.clone_address, &a) || write_global(ga, &g))
++    return 15;
++  committed = 1;
++  m.attached_proc = proc;
++  if (write_module(ma, &m) || write_route_entry(ct, PHASE3_HELLO_SYSCALL, entry_hello, g.cfi[1].thunk, &rb) ||
++      verify_p3_clone(ov, ot, cv, ct, 0, 1, 0, g.cfi[1].thunk)) {
++    status = 16;
++  } else if (kernel_copyout(proc + g_fw1060_profile.proc_p_sysent_offset, &observed, 8) || observed != ov ||
++             kernel_copyin(&cv, proc + g_fw1060_profile.proc_p_sysent_offset, 8)) {
++    status = 17;
++  } else {
++    switched = 1;
++    if (kernel_copyout(proc + g_fw1060_profile.proc_p_sysent_offset, &observed, 8) || observed != cv)
++      status = 17;
++  }
++  if (!status) {
++    g_ml.attached = 1;
++    g_ml.proc = proc; g_ml.ov = ov; g_ml.ot = ot; g_ml.cv = cv; g_ml.ct = ct; g_ml.ga = ga; g_ml.ma = ma; g_ml.a = a;
++    return 0;
++  }
++  /* unwind: stock vector back, attachment released, module record cleared (only when both inflight counters prove it safe) */
++  if (switched && !(kernel_copyin(&ov, proc + g_fw1060_profile.proc_p_sysent_offset, 8) ||
++                    kernel_copyout(proc + g_fw1060_profile.proc_p_sysent_offset, &observed, 8) || observed != ov))
++    switched = 0;
++  if (committed && !switched) {
++    phase2_router_global_t after;
++    phase3_module_state_t module_after;
++    if (!kernel_copyout(ga, &after, sizeof(after)) && !kernel_copyout(ma, &module_after, sizeof(module_after)) &&
++        !after.inflight && !module_after.inflight && !phase2_attach_release(&after, &a) && !write_attachment(after.clone_address, &a)) {
++      module_after.attached_proc = 0;
++      (void)write_module(ma, &module_after);
++      (void)write_global(ga, &after);
++    }
++  }
++  return status;
++}
++
++uint64_t ml_dispatch(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t *rdx_out, unsigned char *carry)
++{
++  register uint64_t rax __asm__("rax") = PHASE3_HELLO_SYSCALL;
++  register uint64_t rdi __asm__("rdi") = op;
++  register uint64_t rsi __asm__("rsi") = a1;
++  register uint64_t rdx __asm__("rdx") = a2;
++  register uint64_t r10 __asm__("r10") = a3;
++  register uint64_t r8 __asm__("r8") = a4;
++  register uint64_t r9 __asm__("r9") = a5;
++  unsigned char cf;
++  __asm__ volatile("syscall\n\tsetc %[cf]"
++                   : "+a"(rax), "+D"(rdi), "+S"(rsi), "+d"(rdx), "+r"(r10), "+r"(r8), "+r"(r9), [cf] "=qm"(cf)
++                   : : "rcx", "r11", "memory", "cc");
++  if (rdx_out) *rdx_out = rdx;
++  if (carry) *carry = cf;
++  return rax;
++}
++
++int ml_detach(void)
++{
++  uint64_t observed = 0;
++  phase2_router_global_t after;
++  phase3_module_state_t module_after;
++  if (!g_ml.attached)
++    return 19;
++  if (kernel_copyout(g_ml.proc + g_fw1060_profile.proc_p_sysent_offset, &observed, 8))
++    return 21;
++  if (observed != g_ml.cv)
++    return 20;
++  if (kernel_copyin(&g_ml.ov, g_ml.proc + g_fw1060_profile.proc_p_sysent_offset, 8) ||
++      kernel_copyout(g_ml.proc + g_fw1060_profile.proc_p_sysent_offset, &observed, 8) || observed != g_ml.ov)
++    return 21;
++  if (kernel_copyout(g_ml.ga, &after, sizeof(after)) || kernel_copyout(g_ml.ma, &module_after, sizeof(module_after)) || after.inflight ||
++      module_after.inflight || phase2_attach_release(&after, &g_ml.a) || write_attachment(after.clone_address, &g_ml.a))
++    return 21;
++  module_after.attached_proc = 0;
++  if (write_module(g_ml.ma, &module_after) || write_global(g_ml.ga, &after))
++    return 21;
++  g_ml.attached = 0;
++  return 0;
++}

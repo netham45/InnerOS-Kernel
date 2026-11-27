@@ -1,0 +1,18 @@
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -1507,10 +1507,11 @@ int lkl_ext_user_reserve_translation(struct lkl_external_task *handle,
+ 		goto out;
+ 	error = lkl_ext_user_translation_area(guest_address, length, address);
+ 	if (!error) {
+-		/* Translation state is per native endpoint. A fork child must
+-		 * find fresh island addresses; CLONE_VM does not copy VMAs. */
++		/* A native fork retains the caller's translator and heap. Preserve
++		 * their special reservations in the child's independent Linux mm;
++		 * CLONE_VM already shares the existing VMAs. */
+ 		vma = _install_special_mapping(mm, *address, length,
+-			VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP,
++			VM_DONTEXPAND | VM_DONTDUMP,
+ 			&lkl_ext_user_translation_mapping);
+ 		error = IS_ERR(vma) ? PTR_ERR(vma) : 0;
+ 	}

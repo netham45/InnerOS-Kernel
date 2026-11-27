@@ -1,0 +1,205 @@
+From: AcctKernel / LeanBuild3
+Subject: [PATCH] lkl: pre-native user-clone reservations and memory-only accounting
+
+Reserve atomically at the early task-count check, before copy_thread can
+create an LKL-owned native thread. Reservations cover in-flight clones and
+unfreed tasks; user clones that would exceed lkl_thread_cap fail there with
+-EAGAIN. No late tasklist_lock rejection remains. Default360, command-line
+lkl_thread_cap=N overrides it, 0 disables rejection but keeps counting.
+
+PF_KTHREAD tasks are counted but NEVER refused by this cap, so workqueue
+managers cannot be stranded by exhausting a finite kernel reserve. The
+user admission ceiling leaves host-thread margin for natural kthread growth.
+Stock max_threads/RLIMIT_NPROC behavior is unchanged.
+
+A per-task ownership marker is reset immediately after dup_task_struct.
+Every successful reservation is returned at final free_task, after LKL native
+stack teardown; failed copy_process paths reach the same hook through
+delayed_free_task. The refund is conservative across any RCU cleanup delay.
+Pre-reservation failures/refusals never refund another task's reservation.
+There is no heap or separate task registry.
+
+Accepted interim limitation (Main, after Cap0362Review): external-user
+reservations are refunded BEFORE the supervisor joins that task's native
+kernel_driver. This bounds Linux reservations, NOT native threads exactly.
+The operating margin is cap360 + fixed24 + historical lingering62 =446 <510.
+That is a historical margin, not a hard native-lifetime guarantee. DRVJOIN
+shortens driver-join lag; the architectural fix is M:N. Kthread growth can
+also exceed the user admission ceiling by design.
+
+Existing periodic acct wiring reads [current nr_threads, peak nr_threads,
+configured cap, cap-refused user clones, cap-refused kthreads] through the
+matching exported header. The last value stays zero by policy. Reads are
+approximate lock-free snapshots; hot paths only update memory, with no
+new host operation, lease acquisition, print or lock. Peak updates under
+the existing tasklist_lock. Hazard H (admission) and A (memory counters);
+the final-free hook also touches G (lifetime accounting only).
+---
+diff --git a/kernel/fork.c b/kernel/fork.c
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -146,6 +146,57 @@
+ 
+ static int max_threads;		/* tunable limit on nr_threads */
+ 
++#ifdef CONFIG_LKL_EXT_USER
++/*
++ * Admit user clones before copy_thread can create their native endpoint.
++ * Reservations include in-flight forks and tasks not yet finally freed.
++ * Kernel threads consume a reservation but are never refused by this cap:
++ * rejecting workqueue workers can strand their manager indefinitely.
++ */
++#define LKL_THREAD_CAP_DEFAULT	360
++static int lkl_thread_cap __read_mostly = LKL_THREAD_CAP_DEFAULT;
++static unsigned int lkl_thread_cap_peak;
++static u64 lkl_thread_cap_refused[2];	/* user, kthread; lease-serialized */
++static atomic_t lkl_thread_cap_reserved = ATOMIC_INIT(0);
++
++/* Periodic observation only: no lease, host operation or tasklist lock. */
++int lkl_thread_cap_snapshot(u64 out[5])
++{
++	if (!out)
++		return -EINVAL;
++	out[0] = READ_ONCE(nr_threads);
++	out[1] = READ_ONCE(lkl_thread_cap_peak);
++	out[2] = READ_ONCE(lkl_thread_cap);
++	out[3] = READ_ONCE(lkl_thread_cap_refused[0]);
++	out[4] = READ_ONCE(lkl_thread_cap_refused[1]);
++	return 0;
++}
++
++static int __init lkl_thread_cap_setup(char *str)
++{
++	int cap;
++
++	if (kstrtoint(str, 0, &cap) == 0 && cap >= 0)
++		lkl_thread_cap = cap;
++	return 1;
++}
++__setup("lkl_thread_cap=", lkl_thread_cap_setup);
++
++static bool lkl_thread_cap_reserve(struct task_struct *p)
++{
++	int reserved = atomic_inc_return(&lkl_thread_cap_reserved);
++	int cap = READ_ONCE(lkl_thread_cap);
++
++	if (!(p->flags & PF_KTHREAD) && cap && reserved > cap) {
++		atomic_dec(&lkl_thread_cap_reserved);
++		lkl_thread_cap_refused[0]++;
++		return false;
++	}
++	p->lkl_cap_reserved = true;
++	return true;
++}
++#endif
++
+ #define NAMED_ARRAY_INDEX(x)	[x] = __stringify(x)
+ 
+ static const char * const resident_page_types[] = {
+@@ -637,6 +688,14 @@
+ 	rt_mutex_debug_task_free(tsk);
+ 	ftrace_graph_exit_task(tsk);
+ 	arch_release_task_struct(tsk);
++#ifdef CONFIG_LKL_EXT_USER
++	/* Includes failed-copy_process cleanup, after LKL native stack teardown.
++	 * Supervisor-owned kernel_driver joins happen later and are not covered. */
++	if (tsk->lkl_cap_reserved) {
++		tsk->lkl_cap_reserved = false;
++		atomic_dec(&lkl_thread_cap_reserved);
++	}
++#endif
+ 	if (tsk->flags & PF_KTHREAD)
+ 		free_kthread_struct(tsk);
+ 	bpf_task_storage_free(tsk);
+@@ -2356,6 +2415,10 @@
+ 	p = dup_task_struct(current, node);
+ 	if (!p)
+ 		goto fork_out;
++#ifdef CONFIG_LKL_EXT_USER
++	/* dup_task_struct copied the parent's reservation marker, not ownership. */
++	p->lkl_cap_reserved = false;
++#endif
+ 	p->flags &= ~PF_KTHREAD;
+ 	if (args->kthread)
+ 		p->flags |= PF_KTHREAD;
+@@ -2407,6 +2470,10 @@
+ 	retval = -EAGAIN;
+ 	if (data_race(nr_threads >= max_threads))
+ 		goto bad_fork_cleanup_count;
++#ifdef CONFIG_LKL_EXT_USER
++	if (!lkl_thread_cap_reserve(p))
++		goto bad_fork_cleanup_count;
++#endif
+ 
+ 	delayacct_tsk_init(p);	/* Must remain after dup_task_struct() */
+ 	p->flags &= ~(PF_SUPERPRIV | PF_WQ_WORKER | PF_IDLE | PF_NO_SETAFFINITY);
+@@ -2697,6 +2764,7 @@
+ 		goto bad_fork_core_free;
+ 	}
+ 
++
+ 	/* No more failure paths after this point. */
+ 
+ 	/*
+@@ -2745,6 +2813,10 @@
+ 		}
+ 		attach_pid(p, PIDTYPE_PID);
+ 		nr_threads++;
++#ifdef CONFIG_LKL_EXT_USER
++		if ((unsigned int)nr_threads > lkl_thread_cap_peak)
++			lkl_thread_cap_peak = nr_threads;
++#endif
+ 	}
+ 	total_forks++;
+ 	hlist_del_init(&delayed.node);
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -796,6 +796,10 @@
+ 
+ 	void				*stack;
+ 	refcount_t			usage;
++#ifdef CONFIG_LKL_EXT_USER
++	/* One pre-native creation reservation, returned only at final free. */
++	bool				lkl_cap_reserved;
++#endif
+ 	/* Per task flags (PF_*), defined further below: */
+ 	unsigned int			flags;
+ 	unsigned int			ptrace;
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -61,6 +61,7 @@
+ 	lkl_init lkl_cleanup lkl_sched_profile_snapshot lkl_cpu_lease_snapshot \
+ 	lkl_cpu_lease_profile_snapshot \
+ 	lkl_ext_user_cpu_acct_snapshot lkl_external_task_acct_stamps \
++	lkl_thread_cap_snapshot \
+ 	lkl_cpu_acct_ext_other_sites lkl_cpu_acct_syscall_steps \
+ 	lkl_cpu_acct_switch_steps lkl_cpu_acct_clock_snapshot \
+ 	lkl_cpu_acct_runs_snapshot lkl_cpu_acct_holdhist_snapshot \
+diff --git a/arch/lkl/include/asm/cpu_acct.h b/arch/lkl/include/asm/cpu_acct.h
+--- a/arch/lkl/include/asm/cpu_acct.h
++++ b/arch/lkl/include/asm/cpu_acct.h
+@@ -90,6 +90,7 @@
+ void lkl_cpu_acct_life_add(enum lkl_cpu_acct_life which, u64 cycles);
+ 
+ int lkl_ext_user_cpu_acct_snapshot(struct lkl_cpu_acct_snapshot *out);
++int lkl_thread_cap_snapshot(u64 out[5]);
+ int lkl_external_task_acct_stamps(struct lkl_external_task *task,
+ 				  struct lkl_ext_acct_stamps *out);
+ /* Stamp storage inside the handle, or NULL for an invalid handle. */
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -10,6 +10,11 @@
+ #endif
+ 
+ struct lkl_external_task;
++
++/* 0362: approximate lock-free [current, peak, cap, refused user, kthread].
++ * Values are cumulative since boot, read by the existing periodic acct dump. */
++#define LKL_THREAD_CAP_ACCT_DECLARED_BY_KERNEL 1
++int lkl_thread_cap_snapshot(uint64_t out[5]);
+ 
+ struct lkl_ext_user_regs {
+ 	uint64_t r15, r14, r13, r12, rbp, rbx;

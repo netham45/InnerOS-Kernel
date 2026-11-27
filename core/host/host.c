@@ -1,0 +1,301 @@
+/*
+ * host.c - host layer life cycle, import access, counters.
+ */
+#include "host_internal.h"
+
+const struct lkl_kimports *host_ki;
+const struct lkl_kabi *host_kabi;
+struct lkl_host_cfg host_cfg;
+#ifndef LKL_HOST_TEST
+unsigned long host_pc_curthread_off;
+#endif
+int (*lkl_host_pri_hook)(void *td, int role);
+int (*lkl_host_ram_exports_live)(void);
+unsigned long long (*lkl_host_born_hook)(int path, void *creator_td, void *child_td, unsigned long long cookie);
+static u32 host_up;
+static u32 audit_leaks_last;
+
+/* Allocation audit.  Lock-free open-addressing table keyed by pointer: a slot is 0 (never used), TOMB (freed), BUSY (being
+ * filled) or a live pointer.  Insert claims a 0/TOMB slot with a CAS, removal turns the pointer into TOMB; probes pass over TOMB
+ * and BUSY.  The table itself is a raw malloc (never tracked); audit_tab == NULL means the audit is off. */
+#define AUDIT_SLOTS 8192u
+#define AUDIT_PROBE 64u
+#define AUDIT_TOMB  ((void *)1)
+#define AUDIT_BUSY  ((void *)2)
+struct audit_rec {
+    void *p;
+    u32 size, kind;
+    void *a, *b;
+};
+static struct audit_rec *audit_tab;
+static u32 audit_overflow;
+
+static u32
+audit_hash(const void *p)
+{
+    return (u32)(((unsigned long)p >> 4) * 2654435761ul) & (AUDIT_SLOTS - 1);
+}
+
+static void
+audit_add(struct audit_rec *tab, void *p, unsigned long size, u32 kind, void *a, void *b)
+{
+    u32 h = audit_hash(p), n;
+
+    for (n = 0; n < AUDIT_PROBE; n++, h = (h + 1) & (AUDIT_SLOTS - 1)) {
+        void *cur = __atomic_load_n(&tab[h].p, __ATOMIC_ACQUIRE);
+
+        if ((cur == NULL || cur == AUDIT_TOMB) &&
+            __atomic_compare_exchange_n(&tab[h].p, &cur, AUDIT_BUSY, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            tab[h].size = (u32)size;
+            tab[h].kind = kind;
+            tab[h].a = a;
+            tab[h].b = b;
+            __atomic_store_n(&tab[h].p, p, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+    __atomic_add_fetch(&audit_overflow, 1, __ATOMIC_RELAXED);
+}
+
+static void
+audit_del(struct audit_rec *tab, void *p)
+{
+    u32 h = audit_hash(p), n;
+
+    for (n = 0; n < AUDIT_PROBE; n++, h = (h + 1) & (AUDIT_SLOTS - 1)) {
+        void *cur = __atomic_load_n(&tab[h].p, __ATOMIC_ACQUIRE);
+
+        if (cur == NULL)
+            return;
+        if (cur == p) {
+            (void)__atomic_compare_exchange_n(&tab[h].p, &cur, AUDIT_TOMB, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+            return;
+        }
+    }
+}
+
+int
+host_alloc_audit_init(void)
+{
+    audit_overflow = 0;
+    audit_leaks_last = 0;
+    audit_tab = NULL;
+    if (!(host_cfg.flags & LKL_HOST_CFG_ALLOC_AUDIT))
+        return 0;
+    audit_tab = HK(malloc)(AUDIT_SLOTS * sizeof(struct audit_rec), HK(m_lkl), HOST_M_WAITOK | HOST_M_ZERO);
+    return audit_tab != NULL;
+}
+
+/* Called at the very end of lkl_host_fini (import pointers still valid, all host threads gone).  `ref` is the address of
+ * host_kmalloc_at: the symbolizer subtracts it from nm's value for that symbol to undo relocation. */
+void
+host_alloc_audit_report(void)
+{
+    struct audit_rec *tab = audit_tab;
+    u32 i, n = 0;
+
+    if (tab == NULL)
+        return;
+    for (i = 0; i < AUDIT_SLOTS; i++) {
+        void *p = __atomic_load_n(&tab[i].p, __ATOMIC_ACQUIRE);
+
+        if (p == NULL || p == AUDIT_TOMB || p == AUDIT_BUSY)
+            continue;
+        n++;
+        (void)host_log_printf("core: LEAK p=%p n=%u k=%u a=%p b=%p ref=%p", p, tab[i].size, tab[i].kind, tab[i].a,
+                              tab[i].b, (void *)host_kmalloc_at);
+    }
+    if (n != 0 || audit_overflow != 0)
+        (void)host_log_printf("core: LEAK total=%u untracked_overflow=%u", n, audit_overflow);
+    audit_leaks_last = n;
+    audit_tab = NULL;
+    HK(free)(tab, HK(m_lkl));
+}
+
+void *
+host_kmalloc_at(unsigned long size, int zero, u32 kind, void *caller)
+{
+    struct audit_rec *tab;
+    void *p;
+
+    if (host_ki == NULL)
+        return NULL;
+    p = HK(malloc)(size, HK(m_lkl), HOST_M_WAITOK | (zero ? HOST_M_ZERO : 0));
+    tab = __atomic_load_n(&audit_tab, __ATOMIC_RELAXED);
+    if (p != NULL && tab != NULL)
+        audit_add(tab, p, size, kind, __builtin_return_address(0), caller);
+    return p;
+}
+
+void
+host_kfree(void *p)
+{
+    struct audit_rec *tab;
+
+    if (p != NULL && host_ki != NULL) {
+        tab = __atomic_load_n(&audit_tab, __ATOMIC_RELAXED);
+        if (tab != NULL)
+            audit_del(tab, p);
+        HK(free)(p, HK(m_lkl));
+    }
+}
+
+static int
+imports_ok(const struct lkl_kimports *ki)
+{
+    return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&
+           ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&
+           ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&
+           ki->callout_init && ki->callout_reset_sbt_on && ki->callout_stop_safe &&
+           ki->nanotime && ki->nanouptime && ki->page_block_alloc && ki->page_block_free && ki->PHYS_TO_VM_PAGE &&
+           ki->kva_alloc && ki->kva_free && ki->pmap_qenter && ki->pmap_qremove;
+}
+
+/* A failed init whose launched thread had not even started (LKL_EBUSY from host_thread_init) leaves the host layer (wait buckets, imports, allocator audit) pinned:
+ * that thread still has to run its exit path through them.  The next init or fini releases it once the thread count has drained (0), else LKL_EBUSY. */
+static u32 host_pinned;
+
+static int
+host_unpin(void)
+{
+    if (!host_pinned)
+        return 0;
+    if (host_nkthread() != 0)
+        return LKL_EBUSY;
+    host_pinned = 0;
+    host_obj_reclaim();
+    host_wait_fini();
+    host_alloc_audit_report();
+    host_ki = NULL;
+    host_kabi = NULL;
+    return 0;
+}
+
+/* Native threads a FAILED init still has outstanding while it keeps the host layer pinned (host_up is 0 then, so lkl_host_stats must not be used): lifecycle accounting adds
+ * them so HALT/RESET/unload cannot proceed - and RESET cannot restore the host layer's data - under a thread that has not run yet.  0 whenever nothing is pinned. */
+lkl_u32
+lkl_host_pinned_threads(void)
+{
+    return host_pinned ? host_nkthread() : 0;
+}
+
+int
+lkl_host_init(const struct lkl_kimports *ki, const struct lkl_kabi *kabi,
+              const struct lkl_host_cfg *cfg)
+{
+    int err;
+
+    if (ki == NULL || kabi == NULL)
+        return LKL_EINVAL;
+    if (host_up)
+        return LKL_EALREADY;
+    err = host_unpin();
+    if (err != 0)
+        return err;
+    if (!imports_ok(ki))
+        return LKL_ENOSYS;
+    if (kabi->sizeof_mtx == 0 || kabi->sizeof_callout == 0 ||
+        kabi->thread_td_kstack == LKL_KABI_ABSENT ||
+        kabi->thread_td_kstack_pages == LKL_KABI_ABSENT ||
+        kabi->vm_page_phys_addr == LKL_KABI_ABSENT || kabi->mtx_mtx_lock == LKL_KABI_ABSENT)
+        return LKL_EINVAL;
+    if (cfg != NULL && cfg->one_cpu_plus1 != 0) {
+        if (ki->cpuset_setthread == NULL)
+            return LKL_ENOTSUP;                             /* an older loader, the PS5: no such import */
+        if (ki->mp_ncpus == NULL || cfg->one_cpu_plus1 - 1 >= (u32)*ki->mp_ncpus)
+            return LKL_EINVAL;                              /* not a CPU of this machine */
+    }
+    host_ki = ki;
+    host_kabi = kabi;
+    host_cfg.kthread_pages = cfg != NULL ? cfg->kthread_pages : 0;
+    host_cfg.flags = cfg != NULL ? cfg->flags : 0;
+    host_cfg.task_stack_pages = cfg != NULL ? cfg->task_stack_pages : 0;
+    host_cfg.one_cpu_plus1 = cfg != NULL ? cfg->one_cpu_plus1 : 0;
+#ifndef LKL_HOST_TEST
+    host_pc_curthread_off = kabi->pcpu_pc_curthread;
+#endif
+    host_stack_hw_reset();
+    (void)host_alloc_audit_init();
+    err = host_wait_init();
+    if (err != 0)
+        goto out;
+    err = host_obj_init();
+    if (err != 0)
+        goto out_wait;
+    host_dead_init();
+    err = host_irq_init();
+    if (err != 0)
+        goto out_wait;
+    err = host_stack_init();
+    if (err != 0)
+        goto out_wait;
+    err = host_thread_init();
+    if (err != 0) {
+        host_stack_fini();
+        if (err == LKL_EBUSY) {
+            host_pinned = 1;                    /* the launched anchor has not run yet: keep the layer it will exit through */
+            return err;
+        }
+        goto out_wait;
+    }
+    host_up = 1;
+    return 0;
+out_wait:
+    host_obj_reclaim();
+    host_wait_fini();
+out:
+    host_alloc_audit_report();
+    host_ki = NULL;
+    host_kabi = NULL;
+    return err;
+}
+
+int
+lkl_host_fini(void)
+{
+    int err;
+
+    if (!host_up)
+        return host_unpin();
+    if (lkl_ram_frame != NULL || host_stack_live() != 0)
+        return LKL_EBUSY;
+    err = host_thread_fini();
+    if (err != 0)
+        return err;
+    host_stack_fini();
+    host_obj_reclaim();                 /* objects LKL abandoned (DEAD): free what is still registered */
+    host_irq_fini();
+    host_dead_fini();
+    host_rec_free_all();
+    host_wait_fini();
+    lkl_host_dead_clear();
+    host_alloc_audit_report();          /* test blobs: one "core: LEAK" log line per M_LKL allocation still outstanding */
+    host_up = 0;
+    lkl_host_pri_hook = NULL;           /* a target re-installs its policy at the next INIT */
+    lkl_core_host_ops.sleep_pri = NULL;
+    lkl_host_born_hook = NULL;
+    lkl_host_ram_exports_live = NULL;
+    host_ki = NULL;
+    host_kabi = NULL;
+    return 0;
+}
+
+lkl_u32
+lkl_host_alloc_leaks(void)
+{
+    return audit_leaks_last;
+}
+
+void
+lkl_host_stats(struct lkl_host_stats *out)
+{
+    out->nkthread = host_nkthread();
+    out->ncallout = host_ncallout();
+    out->nparked = host_nparked();
+    out->nwaiters = host_nwaiters();
+    out->ram_wired_bytes = (lkl_u64)lkl_ram_nframes * 4096ull;
+    out->log_dropped = host_log_dropped();
+    out->ntask_stack = host_stack_live();
+    out->nobject = host_obj_live();
+    out->reclaimed = host_obj_reclaimed_last();
+}

@@ -1,0 +1,122 @@
+diff --git a/arch/lkl/include/asm/external_tasks.h b/arch/lkl/include/asm/external_tasks.h
+index 1139cb1..56fa4a5 100644
+--- a/arch/lkl/include/asm/external_tasks.h
++++ b/arch/lkl/include/asm/external_tasks.h
+@@ -11,7 +11,7 @@
+  * or have a signal pending while not runnable, with the state needed to see
+  * why they never make progress.  Snapshot takes the CPU lease.
+  */
+-#define LKL_EXTERNAL_STUCK_MAX 24
++#define LKL_EXTERNAL_STUCK_MAX 48
+ struct lkl_external_stuck_task {
+ 	s32 pid, tgid, tracer;
+ 	u32 state;		/* task->__state */
+@@ -31,6 +31,9 @@ struct lkl_external_stuck_task {
+ 	u64 enter_ms_ago, release_ms_ago, notify_ms_ago;
+ 	u32 notify_count, notify_missing, notify_acked, pad2;
+ 	char comm[16];
++	u32 task_flags, signal_flags, exit_state;
++	s32 nr_threads, live, mm_users, sibling_of;
++	u64 sig_pending, sig_shared_pending, sig_blocked, host_tid;
+ };
+ struct lkl_external_stuck {
+ 	u64 version;
+diff --git a/arch/lkl/kernel/external_tasks.c b/arch/lkl/kernel/external_tasks.c
+index 29102cf..80998fb 100644
+--- a/arch/lkl/kernel/external_tasks.c
++++ b/arch/lkl/kernel/external_tasks.c
+@@ -4742,6 +4742,26 @@ int lkl_external_task_set_signal_notifier(struct lkl_external_task *handle,
+  * @min_off_ms), so an unkillable / never-stopping tracee can be named from the
+  * periodic dump.
+  */
++/* Patch 0335: exit / signal / group state of a stuck task or its siblings. */
++static void lkl_external_stuck_fill_task(struct lkl_external_stuck_task *e,
++					 struct task_struct *t, s32 sibling_of)
++{
++	struct signal_struct *sig = t->signal;
++	struct mm_struct *mm = READ_ONCE(t->mm);
++
++	e->task_flags = READ_ONCE(t->flags);
++	e->exit_state = READ_ONCE(t->exit_state);
++	e->signal_flags = sig ? READ_ONCE(sig->flags) : 0;
++	e->nr_threads = sig ? READ_ONCE(sig->nr_threads) : 0;
++	e->live = sig ? atomic_read(&sig->live) : 0;
++	e->mm_users = mm ? atomic_read(&mm->mm_users) : -1;
++	e->sig_pending = t->pending.signal.sig[0];
++	e->sig_shared_pending = sig ? sig->shared_pending.signal.sig[0] : 0;
++	e->sig_blocked = t->blocked.sig[0];
++	e->host_tid = (u64)task_thread_info(t)->tid;
++	e->sibling_of = sibling_of;
++}
++
+ int lkl_external_stuck_snapshot(struct lkl_external_stuck *out,
+ 				unsigned int min_off_ms)
+ {
+@@ -4829,6 +4849,32 @@ int lkl_external_stuck_snapshot(struct lkl_external_stuck *out,
+ 			e->notify_acked = note && enter >= note;
+ 		}
+ 		memcpy(e->comm, t->comm, sizeof(e->comm));
++		lkl_external_stuck_fill_task(e, t, 0);
++		/* Every other thread of its group, exited ones included: a
++		 * stuck exit is usually waiting for a sibling. */
++		if (t->signal) {
++			struct task_struct *sibling;
++			unsigned int seen = 0;
++
++			rcu_read_lock();
++			list_for_each_entry_rcu(sibling, &t->signal->thread_head,
++						thread_node) {
++				struct lkl_external_stuck_task *s;
++
++				if (++seen > 32 || out->count >= LKL_EXTERNAL_STUCK_MAX)
++					break;
++				if (sibling == t)
++					continue;
++				s = &out->tasks[out->count++];
++				s->pid = task_pid_vnr(sibling);
++				s->tgid = e->tgid;
++				s->state = READ_ONCE(sibling->__state);
++				s->flags = 0;
++				memcpy(s->comm, sibling->comm, sizeof(s->comm));
++				lkl_external_stuck_fill_task(s, sibling, e->pid);
++			}
++			rcu_read_unlock();
++		}
+ 	}
+ 	if (locked)
+ 		lkl_cpu_put();
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index 8b038c3..ea650ed 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -649,7 +649,7 @@ int lkl_cpu_lease_peek(struct lkl_cpu_lease_peek *out);
+  * or have a signal pending while not runnable, with the state needed to see
+  * why they never make progress.  Snapshot takes the CPU lease.
+  */
+-#define LKL_EXTERNAL_STUCK_MAX 24
++#define LKL_EXTERNAL_STUCK_MAX 48
+ struct lkl_external_stuck_task {
+ 	int32_t pid, tgid, tracer;
+ 	uint32_t state;		/* task->__state */
+@@ -670,7 +670,20 @@ struct lkl_external_stuck_task {
+ 	uint64_t enter_ms_ago, release_ms_ago, notify_ms_ago;
+ 	uint32_t notify_count, notify_missing, notify_acked, pad2;
+ 	char comm[16];
+-};
++	/* Patch 0335 (stuck-task extension), all plain reads.  task_flags =
++	 * t->flags (PF_EXITING 0x4, PF_KTHREAD, ...), signal_flags =
++	 * t->signal->flags (SIGNAL_GROUP_EXIT 0x8, SIGNAL_GROUP_COREDUMP...),
++	 * exit_state (EXIT_ZOMBIE 0x20, EXIT_DEAD 0x10), nr_threads / live of the
++	 * thread group, mm_users (-1 no mm), the low words of the thread's
++	 * pending / shared pending / blocked signal sets, host_tid = the host
++	 * thread that runs the task (pthread id; sample its stack from the host),
++	 * sibling_of = pid of the stuck task this row is another thread of (0 =
++	 * a stuck task itself).  Sibling rows include exited zombies. */
++	uint32_t task_flags, signal_flags, exit_state;
++	int32_t nr_threads, live, mm_users, sibling_of;
++	uint64_t sig_pending, sig_shared_pending, sig_blocked, host_tid;
++};
++#define LKL_STUCK_EXT_DECLARED_BY_KERNEL 1
+ struct lkl_external_stuck {
+ 	uint64_t version;
+ 	uint64_t scanned, count;

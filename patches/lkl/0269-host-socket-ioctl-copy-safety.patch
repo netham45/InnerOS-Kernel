@@ -1,0 +1,70 @@
+From: Keep guest socket ioctl arguments in guest memory
+Subject: [PATCH] lkl: copy host socket ioctl results into guest and retain partial recv prefix
+
+Host ioctl must never receive a guest user pointer. Use a kernel int and
+put_user after the native operation. Return ENOIOCTLCMD for other commands
+so the socket layer can fall back to normal interface ioctls. Fault in the
+guest destination before consuming socket bytes; if a later copy_to_iter
+still stops short, return the delivered prefix instead of EFAULT.
+
+--- a/arch/lkl/kernel/host_socket.c
++++ b/arch/lkl/kernel/host_socket.c
+@@ -11,10 +11,13 @@
+ #include <linux/sched/signal.h>
+ #include <linux/slab.h>
+ #include <linux/socket.h>
++#include <linux/sockios.h>
++#include <linux/uaccess.h>
+ #include <linux/uio.h>
+ #include <net/sock.h>
+ #include <net/ipv6.h>
+ #include <net/addrconf.h>
+ #include <asm/host_ops.h>
++#include <asm/ioctls.h>
+ #include <asm/irq.h>
+ 
+@@ -447,5 +450,7 @@ static int host_recvmsg(struct socket *sock, struct msghdr *message,
+ 	if (!length && sock->type != SOCK_DGRAM)
+ 		return 0;
++	if (length && fault_in_iov_iter_writeable(&message->msg_iter, length))
++		return -EFAULT;
+ 	buffer = kmalloc(length, GFP_KERNEL);
+ 	if (!buffer)
+ 		return -ENOMEM;
+@@ -459,9 +464,14 @@ static int host_recvmsg(struct socket *sock, struct msghdr *message,
+ 		if (result)
+ 			break;
+ 	}
+-	if (result > 0 && copy_to_iter(buffer, min_t(size_t, result, length),
+-	    &message->msg_iter) != min_t(size_t, result, length))
+-		result = -EFAULT;
++	if (result > 0) {
++		size_t available = min_t(size_t, result, length);
++		size_t copied = copy_to_iter(buffer, available,
++			&message->msg_iter);
++
++		if (copied != available)
++			result = copied ? copied : -EFAULT;
++	}
+ 	if (result >= 0) {
+ 		struct lkl_host_socket_request copy = {
+ 			.handle = request.handle,
+@@ -524,9 +534,16 @@ static int host_ioctl(struct socket *sock, unsigned int command,
+ 	unsigned long argument)
+ {
+ 	struct lkl_host_socket_request request = {
+ 		.handle = host_sk(sock)->handle,
+ 		.command = command,
+-		.option = (void *)argument,
+ 	};
+-	return host_call(LKL_HOST_SOCKET_IOCTL, &request);
++	int value, result;
++
++	if (command != SIOCINQ)
++		return -ENOIOCTLCMD;
++	request.option = &value;
++	result = host_call(LKL_HOST_SOCKET_IOCTL, &request);
++	if (result)
++		return result;
++	return put_user(value, (int __user *)argument);
+ }

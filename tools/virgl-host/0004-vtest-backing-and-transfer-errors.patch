@@ -1,0 +1,249 @@
+From: WaylandBridge.VirglHost <waylandbridge@local>
+Subject: [PATCH] vtest: provide bounded staging IOV for virgl TRANSFER3D
+
+Apply after 0003-freebsd-venus-virgl-global.patch (or its pinned
+0003-vtest-virgl-global-resources.patch counterpart). A private backing
+allocation never maps guest RAM. VTEST_TRACE_VIRGL_RESOURCES=1 prints
+only resource lifecycle operations and failed vrend TRANSFER3D lookups.
+
+---
+diff --git a/vtest/vtest_protocol.h b/vtest/vtest_protocol.h
+--- a/vtest/vtest_protocol.h
++++ b/vtest/vtest_protocol.h
+@@ -99,6 +99,8 @@
+ #define VCMD_RESOURCE_ATTACH_GLOBAL 0x101 /* [res_id] */
+ #define VCMD_RESOURCE_CREATE_GLOBAL 0x102 /* RESOURCE_CREATE2 fields; low-half res_id, last word flags */
+ #define VCMD_RESOURCE_TRANSFER_LAYOUT 0x103 /* ten words; response has six payload words */
++#define VCMD_RESOURCE_ATTACH_BACKING 0x104 /* [res_id, bytes_lo, bytes_hi] -> positive_errno */
++#define VCMD_RESOURCE_DETACH_BACKING 0x105 /* [res_id] -> positive_errno */
+ /* test-only parity with ps5-wayland's gpud S1 (docs/PS5_WAYLAND_VENUS_PULSE_PLAN.md 3.11): [res_id, size_lo, size_hi, 0] then ONE data byte with ONE SCM_RIGHTS fd -> reply [errno] */
+ #define VCMD_RESOURCE_IMPORT 0x100
+ #define VCMD_PARAM_RESOURCE_IMPORT 0x100
+diff --git a/vtest/vtest.h b/vtest/vtest.h
+--- a/vtest/vtest.h
++++ b/vtest/vtest.h
+@@ -64,6 +64,8 @@
+ int vtest_resource_attach_global(uint32_t length_dw);
+ int vtest_resource_create_global(uint32_t length_dw);
+ int vtest_resource_transfer_layout(uint32_t length_dw);
++int vtest_resource_attach_backing(uint32_t length_dw);
++int vtest_resource_detach_backing(uint32_t length_dw);
+ int vtest_resource_unref(uint32_t length_dw);
+ int vtest_resource_import(uint32_t length_dw);
+ int vtest_submit_cmd(uint32_t length_dw);
+diff --git a/vtest/vtest_server.c b/vtest/vtest_server.c
+--- a/vtest/vtest_server.c
++++ b/vtest/vtest_server.c
+@@ -733,6 +733,8 @@
+    HANDLER(RESOURCE_ATTACH_GLOBAL,       resource_attach_global,   true   ),
+    HANDLER(RESOURCE_CREATE_GLOBAL,       resource_create_global,   true   ),
+    HANDLER(RESOURCE_TRANSFER_LAYOUT,     resource_transfer_layout, true   ),
++   HANDLER(RESOURCE_ATTACH_BACKING,      resource_attach_backing,  true   ),
++   HANDLER(RESOURCE_DETACH_BACKING,      resource_detach_backing,  true   ),
+    /* S1 (test-only parity with gpud) */
+    HANDLER(RESOURCE_IMPORT,             resource_import,           true   ),
+ };
+diff --git a/vtest/vtest_renderer.c b/vtest/vtest_renderer.c
+--- a/vtest/vtest_renderer.c
++++ b/vtest/vtest_renderer.c
+@@ -90,6 +90,7 @@
+    unsigned references; /* one entry per connected context; the registry is weak */
+    bool global_virgl;
+    uint32_t target, format, width, height, depth, array_size, last_level;
++   bool private_backing;
+ 
+    struct iovec iov;
+ };
+@@ -267,5 +268,10 @@
+    .next_sync_id = 1,
+ };
+ 
++/* One process-wide quota; mappings are released when the final context drops its ID. */
++#define VTEST_GLOBAL_BACKING_LIMIT (256u * 1024u * 1024u)
++static size_t private_backing_bytes;
++static bool trace_virgl_resources;
++
+ static struct vtest_resource *vtest_new_resource(uint32_t client_res_id)
+ {
+@@ -289,4 +294,5 @@
+    res->references = 1;
+    res->global_virgl = false;
++   res->private_backing = false;
+    res->iov.iov_base = NULL;
+    res->iov.iov_len = 0;
+@@ -303,6 +309,13 @@
+    if (--res->references)
+       return;
+ 
++   if (res->private_backing) {
++      virgl_renderer_resource_detach_iov(res->res_id, NULL, NULL);
++      private_backing_bytes -= res->iov.iov_len;
++      res->private_backing = false;
++      /* vtest_unref_resource still owns and unmaps res->iov below. */
++   }
++
+    if (renderer.resources &&
+        util_hash_table_get(renderer.resources, intptr_to_pointer(res->res_id)) == res)
+       util_hash_table_remove(renderer.resources, intptr_to_pointer(res->res_id));
+@@ -650,5 +663,7 @@
+    list_inithead(&renderer.free_resources);
+    list_inithead(&renderer.free_syncs);
++   private_backing_bytes = 0;
++   trace_virgl_resources = getenv("VTEST_TRACE_VIRGL_RESOURCES") != NULL;
+    renderer.resources = util_hash_table_create(u32_hash_func, u32_equal_func, resource_registry_destroy);
+    if (!renderer.resources)
+       return -1;
+@@ -1599,5 +1614,8 @@
+          virgl_renderer_ctx_attach_resource(ctx->ctx_id, args.handle);
+       }
+    }
++   if (trace_virgl_resources)
++      fprintf(stderr, "vtest-global CREATE ctx=%d id=%u target=%u format=%u flags=%u status=%d\n",
++              ctx->ctx_id, args.handle, args.target, args.format, args.flags, status);
+    return vtest_global_reply(ctx, VCMD_RESOURCE_CREATE_GLOBAL, status);
+ }
+@@ -1626,9 +1646,88 @@
+       res->references++;
+       virgl_renderer_ctx_attach_resource(ctx->ctx_id, id);
+    }
++   if (trace_virgl_resources)
++      fprintf(stderr, "vtest-global ATTACH ctx=%d id=%u status=%d local=%d\n",
++              ctx->ctx_id, id, status,
++              util_hash_table_get(ctx->resource_table, intptr_to_pointer(id)) != NULL);
+    return vtest_global_reply(ctx, VCMD_RESOURCE_ATTACH_GLOBAL, status);
+ }
+ 
++/* Stream TRANSFER3D has no inline iovec. Unlike socket TRANSFER_PUT/GET, it
++ * needs a persistent renderer-owned staging iovec, NOT a mapped guest window.
++ * Attaching does not copy guest memory; the device must mirror it separately. */
++int vtest_resource_attach_backing(uint32_t length_dw)
++{
++   struct vtest_context *ctx = vtest_get_current_context();
++   uint32_t req[3];
++   struct vtest_resource *res;
++   uint64_t size;
++   int status = 0;
++   void *ptr;
++
++   if (length_dw != 3 || ctx->input->read(ctx->input, req, sizeof(req)) != sizeof(req))
++      return -1;
++   size = (uint64_t)req[1] | (uint64_t)req[2] << 32;
++   res = util_hash_table_get(ctx->resource_table, intptr_to_pointer(req[0]));
++   if (!res || !res->global_virgl)
++      status = ENOENT;
++   else if (!size)
++      status = EINVAL;
++   else if (res->iov.iov_base)
++      status = EEXIST;
++   else if (size > VTEST_GLOBAL_BACKING_LIMIT ||
++            private_backing_bytes > VTEST_GLOBAL_BACKING_LIMIT - size)
++      status = ENOMEM;
++   else if ((ptr = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE,
++                        MAP_PRIVATE | MAP_ANON, -1, 0)) == MAP_FAILED)
++      status = ENOMEM;
++   else {
++      res->iov.iov_base = ptr;
++      res->iov.iov_len = (size_t)size;
++      status = virgl_renderer_resource_attach_iov(res->res_id, &res->iov, 1);
++      if (status) {
++         munmap(ptr, (size_t)size);
++         res->iov.iov_base = NULL;
++         res->iov.iov_len = 0;
++         if (status < 0)
++            status = -status;
++      } else {
++         res->private_backing = true;
++         private_backing_bytes += (size_t)size;
++      }
++   }
++   if (trace_virgl_resources)
++      fprintf(stderr, "vtest-global BACKING_ATTACH ctx=%d id=%u bytes=%llu status=%d quota=%zu\n",
++              ctx->ctx_id, req[0], (unsigned long long)size, status, private_backing_bytes);
++   return vtest_global_reply(ctx, VCMD_RESOURCE_ATTACH_BACKING, status);
++}
++
++int vtest_resource_detach_backing(uint32_t length_dw)
++{
++   struct vtest_context *ctx = vtest_get_current_context();
++   struct vtest_resource *res;
++   uint32_t id;
++   int status = 0;
++
++   if (length_dw != 1 || ctx->input->read(ctx->input, &id, sizeof(id)) != sizeof(id))
++      return -1;
++   res = util_hash_table_get(ctx->resource_table, intptr_to_pointer(id));
++   if (!res || !res->global_virgl || !res->private_backing)
++      status = ENOENT;
++   else {
++      virgl_renderer_resource_detach_iov(id, NULL, NULL);
++      private_backing_bytes -= res->iov.iov_len;
++      munmap(res->iov.iov_base, res->iov.iov_len);
++      res->iov.iov_base = NULL;
++      res->iov.iov_len = 0;
++      res->private_backing = false;
++   }
++   if (trace_virgl_resources)
++      fprintf(stderr, "vtest-global BACKING_DETACH ctx=%d id=%u status=%d quota=%zu\n",
++              ctx->ctx_id, id, status, private_backing_bytes);
++   return vtest_global_reply(ctx, VCMD_RESOURCE_DETACH_BACKING, status);
++}
++
+ /* Match vrend_transfer_size and check_iov_bounds in vrend_renderer.c: the
+  * caller transports only touched block rows, never overwrites padding. */
+ int vtest_resource_transfer_layout(uint32_t length_dw)
+@@ -1663,5 +1773,9 @@
+    handle = res_unref_buf[VCMD_RES_UNREF_RES_HANDLE];
+    struct vtest_resource *res = util_hash_table_get(ctx->resource_table, intptr_to_pointer(handle));
++   if (trace_virgl_resources && handle < 0x80000000u)
++      fprintf(stderr, "vtest-global UNREF ctx=%d id=%u local=%d refs=%u backing=%zu\n",
++              ctx->ctx_id, handle, res != NULL, res ? res->references : 0,
++              res && res->private_backing ? res->iov.iov_len : 0);
+    if (res) {
+       if (res->global_virgl)
+          virgl_renderer_ctx_detach_resource(ctx->ctx_id, handle);
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -25,6 +25,7 @@
+ #include "config.h"
+ #endif
+ 
++#include <stdlib.h>
+ #include <unistd.h>
+ #include <stdatomic.h>
+ #include <stdio.h>
+@@ -414,5 +415,6 @@
+ };
+ 
+ static struct global_renderer_state vrend_state;
++static bool trace_virgl_resources;
+ 
+ static inline bool has_feature(enum features_id feature_id)
+@@ -7570,5 +7572,6 @@
+    struct virgl_gl_ctx_param ctx_params = {0};
+ 
+    vrend_clicbs = cbs;
++   trace_virgl_resources = getenv("VTEST_TRACE_VIRGL_RESOURCES") != NULL;
+ 
+    /* Give some defaults to be able to run the tests */
+@@ -9992,14 +9995,20 @@
+ 
+    res = vrend_renderer_ctx_res_lookup(ctx, dst_handle);
+    if (!res) {
++      if (trace_virgl_resources)
++         fprintf(stderr, "vrend TRANSFER3D ctx=%d id=%u missing=1 direction=%d\n",
++                 ctx->ctx_id, dst_handle, transfer_mode);
+       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, dst_handle);
+       return EINVAL;
+    }
+ 
+    if (!check_transfer_iovec(res, info)) {
+       if (has_bit(res->storage_bits, VREND_STORAGE_EGL_IMAGE))
+          return 0;
+       else {
++         if (trace_virgl_resources)
++            fprintf(stderr, "vrend TRANSFER3D ctx=%d id=%u missing=0 backing=0 direction=%d\n",
++                    ctx->ctx_id, dst_handle, transfer_mode);
+          vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, dst_handle);
+          return EINVAL;
+       }

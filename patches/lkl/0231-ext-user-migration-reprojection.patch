@@ -1,0 +1,327 @@
+From 0000000000000000000000000000000000000231 Mon Sep 17 00:00:00 2001
+From: Nathan Ladwig <netham45@gmail.com>
+Date: Tue, 27 Oct 2026 00:00:00 +0000
+Subject: [PATCH] lkl: hold native invalidation until migration PTE restoration
+
+A migration notifier ends while the Linux PTE is still a non-present
+migration entry. Revoking the old native mapping is required, but releasing
+the mm's stopped native workers at that point lets guard-free runners touch an
+absent native page before remove_migration_ptes installs the replacement.
+The normal set_pte_at hook cannot perform a host projection under the PTE
+lock. Keep only that mm's invalidation depth open across the migration entry;
+after the rmap walk has released its PTE lock, reconcile the restored PTEs
+(including a failed migration's original pages) before ending the barrier.
+Other notifier events and non-migrating pages keep their existing ordering.
+Track quartet mapped bits by present PTEs, not the original owner pin PFN:
+replacement PFNs must project from the new PTE, and an empty mapped bitmap
+must still consult live PTEs before discarding a retained quartet.
+---
+ arch/lkl/include/asm/ext_user_mm.h |   7 ++
+ arch/lkl/kernel/ext_user/mm.c      | 160 ++++++++++++++++++++++++++++++++++--
+ mm/migrate.c                       |   8 ++
+ 3 files changed, 164 insertions(+), 11 deletions(-)
+
+diff --git a/arch/lkl/include/asm/ext_user_mm.h b/arch/lkl/include/asm/ext_user_mm.h
+--- a/arch/lkl/include/asm/ext_user_mm.h
++++ b/arch/lkl/include/asm/ext_user_mm.h
+@@ -73,6 +73,8 @@ int lkl_ext_user_populate_file_growth(struct address_space *mapping,
+ 				     loff_t old_size, loff_t new_size);
+ int lkl_ext_user_invalidate_file_write(struct address_space *mapping,
+ 				       loff_t offset, size_t length);
++void lkl_ext_user_migration_restore(struct mm_struct *mm,
++				    unsigned long start, unsigned long end);
+ #else
+ static inline int lkl_ext_user_mm_init(struct task_struct *task,
+ 				      struct mm_struct *mm)
+@@ -139,6 +141,11 @@ static inline int lkl_ext_user_invalidate_file_write(
+ {
+ 	return 0;
+ }
++static inline void lkl_ext_user_migration_restore(struct mm_struct *mm,
++					   unsigned long start,
++					   unsigned long end)
++{
++}
+ #endif
+ 
+ #endif /* _ASM_LKL_EXT_USER_MM_H */
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -6,5 +6,6 @@
+ #include <linux/dcache.h>
+ #include <linux/jiffies.h>
++#include <linux/list.h>
+ #include <linux/mutex.h>
+ #include <linux/printk.h>
+ #include <linux/mm.h>
+@@ -15,6 +16,8 @@
+ #include <linux/sched.h>
+ #include <linux/sched/signal.h>
+ #include <linux/signal.h>
++#include <linux/swap.h>
++#include <linux/swapops.h>
+ #include <linux/slab.h>
+ #include <linux/string.h>
+ #include <linux/xarray.h>
+@@ -50,10 +53,18 @@
+ #define LKL_EXT_USER_TRANSLATION_REACH		(7ULL << 28)
+ #define LKL_EXT_USER_ADDRESS_MAX		(0x000000f000000000ULL - 1)
+ 
++struct lkl_ext_user_migration_hold {
++	struct list_head link;
++	unsigned long start, end;
++};
++
+ struct lkl_ext_mm {
+ 	/* Protects the xarray and slot-fault/adoption initialization. PTE clear
+ 	 * never takes this mutex: that path may already hold a page-table lock.
+ 	 */
+ 	struct mutex blocks_mutex;
++	/* Migration restore publishes MAPs only after dropping the PTE lock. */
++	struct mutex migration_mutex;
++	struct list_head migration_holds;
+ 	/* Independent of blocks_mutex: rehome may itself acquire that mutex. */
+ 	struct mutex stack_window_mutex;
+@@ -425,5 +436,7 @@ int lkl_ext_user_mm_init(struct task_struct *task, struct mm_struct *mm)
+ 	if (!context)
+ 		return -ENOMEM;
+ 	mutex_init(&context->blocks_mutex);
++	mutex_init(&context->migration_mutex);
++	INIT_LIST_HEAD(&context->migration_holds);
+ 	mutex_init(&context->stack_window_mutex);
+ 	xa_init(&context->blocks);
+@@ -454,6 +467,7 @@ void lkl_ext_user_mm_destroy(struct mm_struct *mm)
+ {
+ 	struct lkl_ext_mm *context = mm->context.ext_user;
+ 	struct lkl_ext_user_block *block;
++	struct lkl_ext_user_migration_hold *hold, *next;
+ 	unsigned long index;
+ 
+ 	if (!context)
+@@ -467,6 +481,10 @@ void lkl_ext_user_mm_destroy(struct mm_struct *mm)
+ 	    lkl_ext_user_projection_ops->release)
+ 		(void)lkl_ext_user_projection_ops->release(context->vmspace,
+ 			context->id);
++	list_for_each_entry_safe(hold, next, &context->migration_holds, link) {
++		list_del(&hold->link);
++		kfree(hold);
++	}
+ 	xa_for_each(&context->blocks, index, block)
+ 		lkl_ext_user_block_free(block);
+ 	xa_destroy(&context->blocks);
+@@ -1380,8 +1398,8 @@ bool lkl_ext_user_pte_update(struct mm_struct *mm,
+ 				LKL_EXT_USER_LAYOUT_GRANULE)) >> PAGE_SHIFT;
+ 
+-			if (block && page_to_pfn(block->pages[slot]) ==
+-			    pte_pfn(previous)) {
++			/* A replacement PFN need not match the retained owner pin. */
++			if (block) {
+ 				spin_lock(&block->state_lock);
+ 				block->mapped &= ~BIT(slot);
+ 				spin_unlock(&block->state_lock);
+ 			}
+@@ -1428,8 +1446,7 @@ bool lkl_ext_user_pte_update(struct mm_struct *mm,
+ 				LKL_EXT_USER_LAYOUT_GRANULE)) >> PAGE_SHIFT;
+ 
+-			if (block && page_to_pfn(block->pages[slot]) ==
+-			    pte_pfn(next)) {
++			if (block) {
+ 				spin_lock(&block->state_lock);
+ 				block->mapped |= BIT(slot);
+ 				spin_unlock(&block->state_lock);
+ 			}
+@@ -1460,6 +1477,6 @@ bool lkl_ext_user_pte_clear(struct mm_struct *mm, unsigned long address,
+ 			ALIGN_DOWN(address, LKL_EXT_USER_LAYOUT_GRANULE)) >> PAGE_SHIFT;
+ 
+-		if (block && page_to_pfn(block->pages[slot]) == pte_pfn(old)) {
++		if (block) {
+ 			spin_lock(&block->state_lock);
+ 			block->mapped &= ~BIT(slot);
+ 			spin_unlock(&block->state_lock);
+@@ -1497,6 +1514,85 @@ static bool lkl_ext_user_range_preserves_frames(
+ 		range->event == MMU_NOTIFY_SOFT_DIRTY;
+ }
+ 
++/* The notifier may run without mmap_lock, but migration owns the folio and
++ * its PTE. The rmap callback has dropped its page-table lock by range-end. */
++static bool lkl_ext_user_has_migration_pte(struct mm_struct *mm,
++					   unsigned long start,
++					   unsigned long end)
++{
++	unsigned long address;
++
++	for (address = start; address < end; address += PAGE_SIZE) {
++		pgd_t *pgd = pgd_offset(mm, address);
++		p4d_t *p4d;
++		pud_t *pud;
++		pmd_t *pmd;
++		pte_t *ptep, pte;
++		spinlock_t *ptl;
++		bool migration;
++
++		if (pgd_none(*pgd) || pgd_bad(*pgd))
++			continue;
++		p4d = p4d_offset(pgd, address);
++		if (p4d_none(*p4d) || p4d_bad(*p4d))
++			continue;
++		pud = pud_offset(p4d, address);
++		if (pud_none(*pud) || pud_bad(*pud) || !pud_present(*pud))
++			continue;
++		pmd = pmd_offset(pud, address);
++		if (pmd_none(*pmd) || pmd_bad(*pmd) || !pmd_present(*pmd))
++			continue;
++		ptep = pte_offset_map_lock(mm, pmd, address, &ptl);
++		if (!ptep)
++			continue;
++		pte = ptep_get(ptep);
++		migration = is_swap_pte(pte) &&
++			is_migration_entry(pte_to_swp_entry(pte));
++		pte_unmap_unlock(ptep, ptl);
++		if (migration)
++			return true;
++	}
++	return false;
++}
++
++/* Called from remove_migration_pte after page_vma_mapped_walk releases the
++ * PTE lock. Reconcile every slot in each completed range, so a failed
++ * migration's restored old PFN is treated exactly like a successful new PFN.
++ */
++void lkl_ext_user_migration_restore(struct mm_struct *mm,
++				    unsigned long start, unsigned long end)
++{
++	struct lkl_ext_mm *context;
++	struct lkl_ext_user_migration_hold *hold, *next;
++	int error = 0;
++
++	if (!lkl_ext_user_mm_managed(mm) || end <= start)
++		return;
++	context = mm->context.ext_user;
++	if (!context->vmspace || context->failed || context->dying)
++		return;
++	mutex_lock(&context->migration_mutex);
++	list_for_each_entry_safe(hold, next, &context->migration_holds, link) {
++		if (end <= hold->start || start >= hold->end ||
++		    lkl_ext_user_has_migration_pte(mm, hold->start, hold->end))
++			continue;
++		/* Native MAP must complete before translation_invalidate_end lets
++		 * the owner dispatch resume any worker of this mm. */
++		error = lkl_ext_user_block_reconcile(mm, hold->start, hold->end);
++		if (!error)
++			error = lkl_ext_user_projection_ops->translation_invalidate_end(
++				context->vmspace, context->id, hold->start,
++				hold->end - hold->start);
++		list_del(&hold->link);
++		kfree(hold);
++		if (error)
++			break;
++	}
++	mutex_unlock(&context->migration_mutex);
++	if (error)
++		(void)lkl_ext_user_fail_mm(mm, error);
++}
++
+ static int lkl_ext_user_invalidate_notifier(struct mmu_notifier *mn,
+ 	const struct mmu_notifier_range *range)
+ {
+@@ -1551,12 +1647,30 @@ static void lkl_ext_user_invalidate_notifier_end(struct mmu_notifier *mn,
+ 	end = PAGE_ALIGN(range->end);
+ 	if (end <= start)
+ 		return;
+ 	error = lkl_ext_user_flush_mm(range->mm);
+-	if (!error && !lkl_ext_user_range_preserves_frames(range))
+-		error = lkl_ext_user_projection_ops->translation_invalidate_end(
+-			context->vmspace, context->id, start, end - start);
++	if (!error && !lkl_ext_user_range_preserves_frames(range)) {
++		if (range->event == MMU_NOTIFY_CLEAR &&
++		    lkl_ext_user_has_migration_pte(range->mm, start, end)) {
++			struct lkl_ext_user_migration_hold *hold;
++
++			hold = kmalloc(sizeof(*hold), GFP_ATOMIC);
++			if (!hold) {
++				error = -ENOMEM;
++			} else {
++				hold->start = start;
++				hold->end = end;
++				mutex_lock(&context->migration_mutex);
++				list_add_tail(&hold->link,
++					      &context->migration_holds);
++				mutex_unlock(&context->migration_mutex);
++			}
++		} else {
++			error = lkl_ext_user_projection_ops->translation_invalidate_end(
++				context->vmspace, context->id, start, end - start);
++		}
++	}
+ 	if (!error)
+ 		error = lkl_ext_user_block_reconcile(range->mm, start, end);
+ 	if (error)
+ 		(void)lkl_ext_user_fail_mm(range->mm, error);
+ }
+@@ -2399,5 +2513,28 @@
+-/* Native invalidation first drops the old page mapping. Re-install the
+- * quartet, including guest holes, only after the invalidation has ended.
++/* Native invalidation first drops the old page mapping. Restore the quartet
++ * from authoritative PTEs before migration's invalidation barrier ends.
+  * Keep owner references until that unmap completes on the host.
+  */
++/* Migration can replace the last mapped slot with a different PFN. Its old
++ * owner block has mapped == 0, but the replacement PTE still needs a native
++ * projection before invalidation ends. */
++static bool lkl_ext_user_block_has_present_pte(struct mm_struct *mm,
++					       unsigned long base)
++{
++	unsigned int i;
++
++	for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; ++i) {
++		struct lkl_ext_user_projection op;
++		int error = lkl_ext_user_lookup_projection(mm,
++			base + i * PAGE_SIZE, &op);
++
++		/* Leave lookup errors for the normal reconcile path to report;
++		 * never discard ownership on a failed PTE inspection. */
++		if (error && error != -EFAULT)
++			return true;
++		if (!error && op.kind == LKL_EXT_USER_PROJECT_MAP)
++			return true;
++	}
++	return false;
++}
++
+ static int lkl_ext_user_block_reconcile(struct mm_struct *mm,
+@@ -2414,5 +2551,6 @@
+ 		unsigned int i;
+ 
+-		if (block && !READ_ONCE(block->mapped)) {
++		if (block && !READ_ONCE(block->mapped) &&
++		    !lkl_ext_user_block_has_present_pte(mm, base)) {
+ 			struct lkl_ext_user_projection op = {
+ 				.kind = LKL_EXT_USER_PROJECT_UNMAP,
+diff --git a/mm/migrate.c b/mm/migrate.c
+--- a/mm/migrate.c
++++ b/mm/migrate.c
+@@ -46,5 +46,8 @@
+ #include <linux/pagewalk.h>
+ 
+ #include <asm/tlbflush.h>
++#ifdef CONFIG_LKL
++#include <asm/ext_user_mm.h>
++#endif
+ 
+ #include <trace/events/migrate.h>
+@@ -344,7 +347,12 @@ static bool remove_migration_pte(struct folio *folio,
+ 
+ 		/* No need to invalidate - it was non-present before */
+ 		update_mmu_cache(vma, pvmw.address, pvmw.pte);
+ 	}
++#ifdef CONFIG_LKL
++	/* The PTE walk dropped its lock; only now can native MAP block. */
++	lkl_ext_user_migration_restore(vma->vm_mm, addr,
++				       addr + folio_size(folio));
++#endif
+ 
+ 	return true;
+ }
+-- 
+2.51.0

@@ -1,0 +1,236 @@
+/*
+ * lkl_target.h - the ONE place that selects the build target (docs/PS5_PORT_PLAN.md 2.1).
+ *
+ * `LKL_TARGET=freebsd` (default) and `LKL_TARGET=ps5` (-DLKL_TARGET_PS5=1, set by core/build/core.mk) differ only here and
+ * in the per-target source directory core/target/<t>/.  Portable core directories (entry, host, dev, net, mm, proc, vec,
+ * console, frame, bridge) contain no `#if LKL_TARGET_*` and no runtime target test; they read the constants below.
+ *
+ * Assembler-safe (included by entry.S): plain numeric literals, no suffixes, no C-only syntax.
+ *
+ *   LKL_TARGET_BLOB_ALIGN  required base alignment of the placed image (header.align).  FreeBSD: the 16 KiB split of the
+ *                          wired RAM blocks.  PS5: the user's loader places the image at C+0x1000 of a kernel allocation
+ *                          (PS5BLB1 v1, docs/PS5_PORT_PLAN.md 3.1), so only 4 KiB is guaranteed; LKL RAM blocks are
+ *                          allocated separately and keep their own 16 KiB alignment.  The native kmod loader refuses a
+ *                          blob whose header.align differs from LKL_BLOB_ALIGN, so a PS5 blob can never be kldloaded.
+ *   LKL_TARGET_PMAP_GRANULE  the smallest unit the native pmap maps (pmap_qenter takes whole groups at granule-aligned VAs): 4 KiB on
+ *                          FreeBSD, 16 KiB on the PS5 (docs/PS5_RESEARCH_ANSWERS.md 2: Sony's pmap_qenter rounds a VA down to 0x4000).
+ *   LKL_TARGET_STACK_GUARD   bytes of unmapped guard in front of each LKL task stack (core/host/host_stack.c).  Equal to the granule so
+ *                          the first stack group stays granule-aligned: FreeBSD 4096 (codegen unchanged), PS5 16384.
+ *   LKL_TARGET_KSTACK_UNIT   bytes of one `pages` unit of a kernel thread's stack (kproc_create/kproc_kthread_add `pages`, td_kstack_pages): 4 KiB on
+ *                          FreeBSD, 16 KiB on the PS5 (vm_thread_new 0x560810: kva_alloc((pages << 14) + 0x4000)).
+ *   LKL_TARGET_KTHREAD_PAGES `pages` of every LKL kthread: 32 x 4 KiB = 128 KiB on FreeBSD, 8 x 16 KiB = 128 KiB on the PS5 (the PS5 clamps `pages` to 32).
+ *   LKL_TARGET_VMALLOC_RESERVE bytes of KVA host_mem reserves behind the RAM for Linux's hosted vmalloc window (Linux's window is 4 GiB; vmalloc grows
+ *                          upward from its start, a request beyond the reservation is refused cleanly): FreeBSD the full 4 GiB; PS5 256 MiB (each 2 MiB of new kernel KVA costs a page-table page from the OS-wide pool), because the
+ *                          size of the PS5's kernel_arena is not known (docs/PS5_FIRST_CORE_RUN.md Q8) and one failing kva_alloc must not be the first sign.
+ *   LKL_TARGET_TRACK_LEAVERS 1 = every LKL kthread records its thread before its final host-count decrement, and the target's finalizer can wait until each recorded
+ *                          thread has left the blob's text (core/host/host_thread.c `lkl_host_leavers_gone`).  Needed where nothing outside the blob waits for the kproc to
+ *                          vanish before the image is overwritten (PS5 re-init, docs/PS5_PORT_PLAN.md 3.5).  FreeBSD 0: the native loader's unload scan covers it and the
+ *                          generated code is unchanged.
+ *   LKL_TARGET_ENDPOINT_CRED_FROM_BOOT  1 = every endpoint process gets (a hold on) the BOOT caller's credentials (FreeBSD: the loader's root credentials).  0 = endpoints keep the credentials the
+ *                            kproc "lkl" gave them: the PS5 rule (user, 2026-11-20) is that the core's processes stay in the SYSTEM area, never in the foreground app's container, and the BOOT caller is the app.
+ *   LKL_TARGET_BOOT_NEEDS_PREPARE  1 = BOOT refuses (ENXIO) unless LKL_CTL_PREPARE created the host layer (the kproc) first: the BOOT caller is the foreground app, which must never create a process.
+ *   LKL_TARGET_RAM_DONATION  1 = guest RAM may come from physical memory DONATED to the core (core/target/ps5/ps5_ram.c, docs/PS5_FULL_SYSTEM_RAM_DESIGN.md): host_mem takes the frames from the lkl_target_ram_* hooks
+ *                          (core/host/lkl_host.h) when donated RAM covers the request, and maps them with the target's physical-range mapper; 0 = the page allocator only (the hooks are never referenced).
+ *   LKL_TARGET_DMEM_POOL     1 = the host-visible blob window may be backed by PHYSICAL RUNS of direct memory the controller exported (LKL_CTL_DMEMPOOL, core/target/ps5/ps5_ram.c, docs/PS5_DMEM_BLOB_POOL.md):
+ *                          core/bridge/window.c then also resolves slots by pool offset (lkl_target_dmem_*), dev_gpu.c accepts the zero-descriptor kind-1 blob reply.  0 = SHM descriptors only (the symbols are never referenced; the
+ *                          FreeBSD blob is unchanged).  Overridable for the host tests.
+ *   LKL_TARGET_RAM_HEADROOM  bytes the host must still be able to allocate (and immediately gives back) after BOOT has taken the guest's RAM: a BOOT that would leave the
+ *                          console with nothing free fails with ENOMEM instead of starving the kernel's own allocations (docs/PS5_MEMORY_PRESSURE_NOTE.md item 3, plain
+ *                          allocation probe: no free-count symbol is needed).  FreeBSD 0: no probe, unchanged.
+ */
+#ifndef LKL_TARGET_H
+#define LKL_TARGET_H
+
+#if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5
+#define LKL_TARGET_ID          2
+#define LKL_TARGET_BLOB_ALIGN  4096
+#define LKL_TARGET_PMAP_GRANULE 16384
+#define LKL_TARGET_STACK_GUARD  16384
+#define LKL_TARGET_KSTACK_UNIT  16384
+#define LKL_TARGET_KTHREAD_PAGES 8
+#define LKL_TARGET_VMALLOC_RESERVE (256ull << 20)   /* PS5: every 2 MiB of new kernel KVA costs the kernel one page-table page from a ~8000-page pool for the whole OS (ps5_ptpool.h): 128 pages, not 256 */
+#define LKL_TARGET_TRACK_LEAVERS 1
+#define LKL_TARGET_ENDPOINT_CRED_FROM_BOOT 0
+#define LKL_TARGET_BOOT_NEEDS_PREPARE 1
+#define LKL_TARGET_RAM_DONATION 1
+#ifndef LKL_TARGET_DMEM_POOL
+#define LKL_TARGET_DMEM_POOL 1
+#endif
+#ifndef LKL_TARGET_BALLOON
+#define LKL_TARGET_BALLOON 1                       /* virtio-balloon + LKL_CTL_BALLOON (core/dev/dev_balloon.c, docs/PS5_GPU_BALLOON.md): the guest lends 2 MiB windows of its donated RAM to the controller (gpud).  The device exists only when CONFIG enabled it before BOOT */
+#endif
+#define LKL_TARGET_BALLOON_CONTROLLER_ONLY 1       /* GET / PUT need the bound controller process (ps5_ram: donor_bound) */
+#define LKL_TARGET_HALT_UNBOOTED_READY 1           /* HALT of a core that never booted (INIT/PREPARE only: an app whose RAM donation or attach failed) is a no-op that leaves it BOOTING+prepared, ready for the next BIND/BOOT without the loader re-preparing it (FreeBSD: HALTED) */
+#ifndef LKL_TARGET_BLK_WB_BYTES
+#define LKL_TARGET_BLK_WB_BYTES (2u << 20)          /* virtio-blk write-back ring (core/dev/dev_blk.c, docs/PS5_BLK_WRITEBACK.md): a small write is answered from the ring, written to the host later and merged; 0 = write-through */
+#endif
+#define LKL_TARGET_RAM_QUIESCE_MS 5000              /* HALT waits this long for the app that holds RAMMAP windows to quiesce (LKL_RAMMAP_QUIESCE_*) before it revokes them */
+#define LKL_TARGET_GPU_EDID 1                        /* the virtio-gpu scanout offers VIRTIO_GPU_F_EDID + a generated EDID of its current mode (docs/PS5_GPU_EDID.md): the guest lists the standard modes below the native one and KDE gets an output identity of its own */
+#define LKL_TARGET_GPU_ZC_PRESENT 0                 /* PS5 zero-copy presentation (docs/PS5_ZERO_COPY_PRESENT.md): the guest's scanout stays a GPU image of the server and the presenter composes it; no readback, no row copy.  0 until the compositor implements it */
+#define LKL_TARGET_GPU_STAGING 0                     /* NO staging copy of a virgl resource's backing: the server maps the guest pages in place (RESOURCE_ATTACH_RUNS) or the resource is refused (OUT_OF_MEMORY); a server without ATTACH_RUNS is not used (docs/PS5_ZERO_STAGING_BACKING.md) */
+#define LKL_TARGET_GPU_SETTLE_TARGETED 1             /* a lifetime-ending gpu job (UNREF / DETACH / ATTACH_BACKING / CTX_DETACH_RESOURCE / UNMAP_BLOB) waits only for the pending streams that can read what it ends, not for every context's (docs/PS5_GPU_LANES.md) */
+#define LKL_TARGET_GPU_CURSOR_LANE 1                 /* a cursorq request is served before the queued control jobs (it depends on none of them), at most 16 in a row (docs/PS5_GPU_LANES.md) */
+#define LKL_TARGET_GPU_COALESCE 8                    /* up to this many consecutive queued SUBMIT_3D streams of one virgl context go out as ONE SUBMIT_CMD2 (docs/PS5_GPU_COALESCE.md): the gpud submit path costs ~1.3 ms per submit, a frame has 20-40; 0/1 = one submit per stream */
+#define LKL_TARGET_GPU_ASYNC_STATUS 1                /* a virgl submit does not block the gpu worker in the ordered SUBMIT_STATUS reply (docs/PS5_GPU_ASYNC_STATUS.md); the FreeBSD tier keeps the blocking wait */
+#define LKL_TARGET_NET_NAT 1                       /* the guest NIC answers DHCP/ARP/ICMP (core/dev/dev_net_nic.c) so stock NetworkManager/systemd-networkd configure it; FreeBSD guests are configured statically (the discard NIC) */
+#define LKL_TARGET_STATS_PERIOD_NS 15000000000ull    /* a counters-only `ps5: stats` ring line every 15 s from the guest's tick programming (host_timer.c; the m3ay slowness analysis had no time series) */
+/* -DLKL_GPU_TIMELINE=1 (default off, PS5 only): per-frame scanout timeline ring lines for 300-frame windows (core/target/ps5/ps5_gtl.c, docs/PS5_FIRST_CORE_RUN.md) */
+#ifndef LKL_GPU_TIMELINE
+#define LKL_GPU_TIMELINE 0
+#endif
+#define LKL_TARGET_GPU_TIMELINE (LKL_GPU_TIMELINE != 0)
+#ifndef LKL_TARGET_GUEST_POINTER                   /* overridable: the host test builds the PS5 value */
+#define LKL_TARGET_GUEST_POINTER 1                 /* the Wayland presenter owns the whole output and the guest owns the input devices (its libinput interprets the touchpad), so the host pointer never learns where the guest's cursor is: MOVE_CURSOR positions are forwarded to the compositor (zwlr_virtual_pointer_v1 motion_absolute, dev_gpu_wl.c) and the guest position rules.  0 = a windowed presenter: the host pointer drives the guest and MOVE_CURSOR is dropped */
+#endif
+/* -DLKL_GPU_PRESENT_TRACE=1 (default OFF since hwgl13c, PS5 only): the Wayland presenter's bounded per-present / frame done / frame timeout / buffer release ring lines (dev_gpu_wl.c WL_TRACE, 160 per boot): PS5 desktop bring-up */
+#ifndef LKL_GPU_PRESENT_TRACE
+#define LKL_GPU_PRESENT_TRACE 0
+#endif
+#define LKL_TARGET_GPU_PRESENT_TRACE (LKL_GPU_PRESENT_TRACE != 0)
+/* -DLKL_BOOT_LEDGER=1 (default OFF, PS5 only): a few cumulative-counter ring lines every 50 ms for the first 3 s of the guest's life (core/target/ps5/ps5_ledger.c, docs/PS5_FIRST_CORE_RUN.md): the evidence for the first-moments console wedges, which nothing in kernel memory survives */
+/* -DLKL_CENSUS=1 (default OFF, PS5 only): one `ps5: census` ring line at INIT, after PREPARE and at FINI start: every counter of the core that could ACCUMULATE across the sessions of one console boot
+ * (lifecycle: kthreads, callouts, upcalls, in-blob threads, wired bytes; page-table pool free + reserve; live RAMMAP exports) so two sessions of a boot can be compared (docs/PS5_FIRST_CORE_RUN.md, candidate (4)) */
+#ifndef LKL_CENSUS
+#define LKL_CENSUS 0
+#endif
+#define LKL_TARGET_CENSUS (LKL_CENSUS != 0)
+#ifndef LKL_BOOT_LEDGER
+#define LKL_BOOT_LEDGER 0
+#endif
+#define LKL_TARGET_BOOT_LEDGER (LKL_BOOT_LEDGER != 0)
+#define LKL_TARGET_RAM_HEADROOM (16ull << 20)      /* plus the guest, in the allocator's NORMAL class (the class every other kernel consumer uses): see docs/PS5_FIRST_CORE_RUN.md "What 'available' measures" */
+#else
+#define LKL_TARGET_FREEBSD     1
+#define LKL_TARGET_ID          1
+#define LKL_TARGET_BLOB_ALIGN  16384
+#define LKL_TARGET_ENDPOINT_CRED_FROM_BOOT 1
+#define LKL_TARGET_BOOT_NEEDS_PREPARE 0
+#define LKL_TARGET_RAM_DONATION 0
+#ifndef LKL_TARGET_DMEM_POOL
+#define LKL_TARGET_DMEM_POOL 0
+#endif
+#ifndef LKL_TARGET_BALLOON
+#define LKL_TARGET_BALLOON 0                       /* FreeBSD default: no balloon (blob unchanged); -DLKL_TARGET_BALLOON=1 builds the native test blob (docs/PS5_GPU_BALLOON.md) */
+#endif
+#define LKL_TARGET_BALLOON_CONTROLLER_ONLY 0
+#define LKL_TARGET_PMAP_GRANULE 4096
+#define LKL_TARGET_STACK_GUARD  4096
+#define LKL_TARGET_KSTACK_UNIT  4096
+#define LKL_TARGET_KTHREAD_PAGES 32
+#define LKL_TARGET_VMALLOC_RESERVE (4ull << 30)
+#define LKL_TARGET_TRACK_LEAVERS 0
+#define LKL_TARGET_GPU_PRESENT_TRACE 0
+#define LKL_TARGET_GPU_ZC_PRESENT 0
+#define LKL_TARGET_GPU_STAGING 1
+#define LKL_TARGET_GPU_ASYNC_STATUS 0
+#define LKL_TARGET_GPU_COALESCE 0
+#define LKL_TARGET_GPU_SETTLE_TARGETED 0
+#define LKL_TARGET_GPU_CURSOR_LANE 0
+#define LKL_TARGET_GPU_EDID 0
+#define LKL_TARGET_RAM_QUIESCE_MS 0
+#define LKL_TARGET_CENSUS 0
+#ifndef LKL_TARGET_BOOT_LEDGER                    /* overridable: the host test of core/target/ps5/ps5_ledger.c */
+#define LKL_TARGET_BOOT_LEDGER 0
+#endif
+#ifndef LKL_TARGET_GPU_TIMELINE                  /* overridable: the host test of core/target/ps5/ps5_gtl.c */
+#define LKL_TARGET_GPU_TIMELINE 0
+#endif
+#ifndef LKL_TARGET_GUEST_POINTER
+#define LKL_TARGET_GUEST_POINTER 0
+#endif
+#define LKL_TARGET_STATS_PERIOD_NS 0ull
+#define LKL_TARGET_NET_NAT 0
+#ifndef LKL_TARGET_BLK_WB_BYTES
+#define LKL_TARGET_BLK_WB_BYTES 0u                  /* write-through (the FreeBSD tiers' behaviour is unchanged) */
+#endif
+#define LKL_TARGET_HALT_UNBOOTED_READY 0
+#define LKL_TARGET_RAM_HEADROOM 0ull
+#endif
+
+/*
+ * Profiling groups (docs/PS5_FIRST_CORE_RUN.md "Profiling groups").  The profiling work is split into independent groups so the console can enable them one at a time: a bit mask
+ * LKL_PROF_GROUPS (-DLKL_PROF_GROUPS=n, e.g. through PS5_EXTRA_CFLAGS).  PS5 default 0 = none of it is compiled in as active code (new diagnostics are default-off); the FreeBSD tier keeps
+ * the always-on counters it had (function timers and missed-wake counters, nothing else).
+ *   1  KERNEL   the kernel's per-slice maxima / slow-slice ring / bracketed host-op duration (cpu_acct keystat), switched on at BOOT by lkl_cpu_prof_configure
+ *   2  PERF     the vec PERF phase timing and the per-syscall table (lkl_vec_sysstats), on from BOOT
+ *   4  FT       function timers (lkl_ft_*) in the host layer, devices, ctl, irq thread
+ *   8  MW       missed-wake counters (lkl_mw_*) and their timestamps in the host layer and devices
+ *   16 SAMPLER  the profile sampler kthread and the 15 s dump (ps5_prof.c: sys/slow/seg/ph/perf/ft/mw lines, lease-holder state classes)
+ *   32 STACKS   the sampler's stack reads (saved kernel stack of a blocked/preempted holder, the holder-side stack sample): reads other threads' memory, so it is its own group
+ * LKL_PAD_INPUT (-DLKL_PAD_INPUT=1) is a separate switch: BOOT's LKL_BOOT_F_PAD_INPUT only creates the virtio touchpad/gamepad devices when it is 1 (PS5 default 0, FreeBSD 1).
+ */
+#ifndef LKL_PROF_GROUPS
+#if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5
+#define LKL_PROF_GROUPS 0
+#else
+#define LKL_PROF_GROUPS 12
+#endif
+#endif
+#define LKL_TARGET_PROF_KERNEL  ((LKL_PROF_GROUPS & 1) != 0)
+/* -DLKL_RCU_NOWAKE=1 (default off, any target): the kernel's TINY_RCU raises RCU_SOFTIRQ without waking ksoftirqd (docs/PS5_SYSCALL_TIMING.md 9.5); passed to the kernel as profiling bit 32. */
+#ifndef LKL_RCU_NOWAKE
+#define LKL_RCU_NOWAKE 0
+#endif
+#define LKL_TARGET_RCU_NOWAKE (LKL_RCU_NOWAKE != 0)
+/* -DLKL_SWTRACE=1 (default off, any target): ring of the last context switches of the guest test `wakecount` (profiling bit 64; docs/PS5_SYSCALL_TIMING.md section 10). */
+#ifndef LKL_SWTRACE
+#define LKL_SWTRACE 0
+#endif
+#define LKL_TARGET_SWTRACE (LKL_SWTRACE != 0)
+/* -DLKL_EPT_PROBE=1 (default off, PS5 profiler): `ps5: ept` lines = the native run state of the guest's endpoint threads (spinning in user space vs asleep in the host kernel vs in an entry). */
+#ifndef LKL_EPT_PROBE
+#define LKL_EPT_PROBE 0
+#endif
+#define LKL_TARGET_EPT_PROBE (LKL_EPT_PROBE != 0)
+/* -DLKL_SLEEP_STACK=1 (default off, any target): uninterruptible sleepers record their own stack (kernel arch/lkl/kernel/stacktrace.c); passed to the kernel as profiling bit 16. */
+#ifndef LKL_SLEEP_STACK
+#define LKL_SLEEP_STACK 0
+#endif
+#define LKL_TARGET_SLEEP_STACK (LKL_SLEEP_STACK != 0)
+#define LKL_TARGET_PROF_PERF    ((LKL_PROF_GROUPS & 2) != 0)
+#define LKL_TARGET_PROF_FT      ((LKL_PROF_GROUPS & 4) != 0)
+#define LKL_TARGET_PROF_MW      ((LKL_PROF_GROUPS & 8) != 0)
+#define LKL_TARGET_PROF_SAMPLER ((LKL_PROF_GROUPS & 16) != 0)
+#define LKL_TARGET_PROF_STACKS  ((LKL_PROF_GROUPS & 32) != 0)
+/* -DLKL_PROC_STEPS=1 (default OFF, any target): per-step failure counters of native endpoint / thread creation (core/proc/proc_start.c: which allocation or call failed, its errno, how many processes, task
+ * stacks, kthreads and threads existed at that moment, fork1 duration), read through lkl_proc_steps_get() and written by the core's periodic stats line (`ps5: stats: proc-steps ...`).  Counts into
+ * memory only: nothing is printed from a fork/mm/fault path.  Evidence: R39 and R43t refused creation (`core: umh endpoint failed err=12`) with no record of the failing step. */
+#ifndef LKL_PROC_STEPS
+#define LKL_PROC_STEPS 0
+#endif
+#define LKL_TARGET_PROC_STEPS (LKL_PROC_STEPS != 0)
+/* host sem_up function timers (core/host/host_sem.c: the cost of waking a queued waiter): the PS5 with the FT group only (the FreeBSD tier's behaviour is unchanged) */
+#if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5
+#define LKL_TARGET_PROF_SEMUP LKL_TARGET_PROF_FT
+#define LKL_TARGET_PROF_MEM LKL_TARGET_PROF_FT      /* per-size-class counts of the guest kernel's memcpy/memset/memmove host ops (core/target/ps5/ps5_mem.c) */
+#define LKL_TARGET_MEM_FAST 1                       /* size-dispatched memcpy/memset/memmove (core/target/ps5/ps5_mem.{h,c}); the FreeBSD tiers keep rep movsb / the byte loops */
+#else
+#define LKL_TARGET_PROF_SEMUP 0
+#define LKL_TARGET_PROF_MEM 0
+#define LKL_TARGET_MEM_FAST 0
+#endif
+#define LKL_TARGET_PROFILE_SAMPLE_MS 2u            /* the sampler's period (a sleeping timed wait, never a spin) */
+#ifndef LKL_PAD_INPUT
+#if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5
+#define LKL_PAD_INPUT 0
+#else
+#define LKL_PAD_INPUT 1
+#endif
+#endif
+#define LKL_TARGET_PAD_INPUT (LKL_PAD_INPUT != 0)
+
+/* Opt-in PS5 GPU context-loss ring diagnostics; default builds have no trace
+ * state or per-command instrumentation. Enable with PS5_EXTRA_CFLAGS. */
+#ifndef LKL_TARGET_GPU_CTX_TRACE
+#define LKL_TARGET_GPU_CTX_TRACE 0
+#endif
+
+/* -DLKL_GPU_PIPE=1 (default OFF, any target): the display-pipeline instrumentation of the virtio-gpu device (core/dev/dev_gpu_pipe.inc, docs/PS5_DISPLAY_PIPELINE.md): a frame id carried from the guest's
+ * RESOURCE_FLUSH to the presenter's flip and back to the fence answer, per-stage timestamps and latency histograms in memory, the serial worker's busy fraction and per-command occupancy, inbox depth, per-context
+ * submit / fence latency; printed by lkl_dev_gpu_pipe_dump() from the 15 s profile dump (core/target/ps5/ps5_prof.c).  Counters only, never from a fault or mm path. */
+#ifndef LKL_GPU_PIPE
+#define LKL_GPU_PIPE 0
+#endif
+#define LKL_TARGET_GPU_PIPE (LKL_GPU_PIPE != 0)
+
+#endif /* LKL_TARGET_H */

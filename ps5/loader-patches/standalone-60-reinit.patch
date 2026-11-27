@@ -1,0 +1,772 @@
+diff --git a/include/loader_reinit1060.h b/include/loader_reinit1060.h
+new file mode 100644
+index 000000000000..aa7b59d1ba28
+--- /dev/null
++++ b/include/loader_reinit1060.h
+@@ -0,0 +1,295 @@
++/*
++ * Re-init without reboot (PHASE3_REINIT, default off): finalize the running module, drain it, overwrite the
++ * pinned code block with a new image of the SAME size and re-publish it. The orchestration here is pure: every
++ * kernel access goes through reinit_ops_t, so tests/ps5_loader_reinit_host.c drives it against a fake kernel with
++ * failure injection. The production ops live in loader_reinit1060.inc.
++ *
++ * Safety rules enforced here:
++ *   - The code block is only written when (a) the module state is FINALIZED (FINI succeeded with the exact result
++ *     word, or the module never ran), (b) all four CFI landings are restored (no new entry can reach the router),
++ *     (c) the router and global in-flight counters read zero twice in a row after a grace pause, (d) the code leaves
++ *     are writable again. Any doubt quarantines the module (pinned forever, never overwritten).
++ *   - A failed or refused FINI never touches the image. EBUSY (or a FINI that could not even be issued) restores
++ *     ACTIVE; every other outcome quarantines.
++ *   - FINALIZED is resumable: every later step is idempotent, so a killed or failed re-init can be re-run.
++ */
++#ifndef LOADER_REINIT1060_H
++#define LOADER_REINIT1060_H
++
++#ifdef PHASE3_REINIT
++
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++#include "firmware_profile1060.h"
++#include "phase2_router1060.h"
++#include "phase3_module1060.h"
++
++enum {
++  REINIT_OK = 0,
++  REINIT_REFUSED = 60,          /* precondition failed, nothing touched */
++  REINIT_FINI_REFUSED = 61,     /* EBUSY / not issued: module keeps running (ACTIVE restored), image pinned */
++  REINIT_FINI_AMBIGUOUS = 62,   /* quarantined */
++  REINIT_DRAIN_FAILED = 63,     /* quarantined */
++  REINIT_RESTORE_FAILED = 64,   /* FINALIZED, resumable */
++  REINIT_IMAGE_FAILED = 65,     /* FINALIZED, resumable */
++  REINIT_PUBLISH_FAILED = 66,   /* FINALIZED, resumable */
++  REINIT_LANDING_FAILED = 67,   /* FINALIZED (landings restored) or quarantined if they could not be restored */
++  REINIT_STATE_FAILED = 68      /* final state write failed: FINALIZED, resumable */
++};
++
++typedef struct {
++  uint64_t rax, rdx;            /* td retval0 / retval1 after the call */
++  unsigned char carry;
++  int entered;                  /* nonzero when the 504 syscall was actually issued */
++} reinit_fini_result_t;
++
++typedef struct {
++  void *ctx;
++  int (*read)(void *ctx, uint64_t address, void *destination, size_t length);
++  int (*write)(void *ctx, uint64_t address, const void *source, size_t length);
++  /* Attach, issue 504 op 3, detach. Returns nonzero only when the syscall could not be issued. */
++  int (*call_fini)(void *ctx, reinit_fini_result_t *result);
++  /* install=0: write the saved (int3) landings back; install=1: write the installed landings. Includes the
++   * all-core sync and read-back verification. Returns 0 only when verified. */
++  int (*landings)(void *ctx, int install);
++  /* final=0: restore the journal's original (writable) leaves; final=1: publish the journal's final leaves.
++   * Includes sync and the leaf re-walk. Returns 0 only when verified. */
++  int (*leaves)(void *ctx, int final);
++  void (*pause_ms)(void *ctx, unsigned milliseconds);
++  void (*mark)(void *ctx, const char *name, uint64_t a, uint64_t b);
++} reinit_ops_t;
++
++typedef struct {
++  uint64_t global_address;
++  uint64_t module_address;
++  const phase3_blob_view_t *blob;
++  unsigned drain_pause_ms;      /* grace pause and poll interval */
++  unsigned drain_tries;         /* polls before giving up */
++} reinit_env_t;
++
++#define REINIT_MODULE_MAGIC 0x33454c55444f4d50ULL
++
++static int reinit_put(const reinit_ops_t *o, uint64_t address, const void *data, size_t length)
++{
++  uint8_t back[0x1000];
++  if (length > sizeof(back))
++    return -1;
++  return o->write(o->ctx, address, data, length) || o->read(o->ctx, address, back, length) ||
++         memcmp(back, data, length) ? -1 : 0;
++}
++
++/*
++ * Segment-driven permissions: the journal's per-page `final` leaf follows the blob's segments (loader patch 30). A new
++ * blob may lay its segments out differently than the installed one (an all-RX interface module replaced by a core with
++ * RW data pages), so the `final` words are rewritten for the new blob right before they are published. Only `final` is
++ * touched (`original`, the rollback value, never), only the words that differ, each with read-back; idempotent. The
++ * journal's own checksum is not recomputed: it is read only by the install-time preallocation check.
++ */
++typedef uint64_t (*reinit_final_leaf_fn)(const phase3_blob_view_t *blob, uint64_t index, uint64_t changed);
++
++static int reinit_retarget_journal(const reinit_ops_t *o, uint64_t entries_address, uint64_t pages,
++                                   const phase3_blob_view_t *blob, reinit_final_leaf_fn final_leaf)
++{
++  for (uint64_t i = 0; i < pages; ++i) {
++    phase3_code_page_entry_t entry;
++    const uint64_t at = entries_address + i * sizeof(entry);
++    uint64_t changed, want;
++    if (o->read(o->ctx, at, &entry, sizeof(entry)))
++      return -1;
++    changed = (entry.original | FW1060_PAGE_WRITABLE) & ~(FW1060_PAGE_NX | FW1060_PAGE_XOTEXT);
++    want = final_leaf(blob, i, changed);
++    if (want != entry.final) {
++      entry.final = want;
++      if (reinit_put(o, at, &entry, sizeof(entry)))
++        return -1;
++    }
++  }
++  return 0;
++}
++
++static int reinit_save(const reinit_ops_t *o, const reinit_env_t *e, const phase2_router_global_t *g,
++                       const phase3_module_state_t *m)
++{
++  return reinit_put(o, e->global_address, g, sizeof(*g)) || reinit_put(o, e->module_address, m, sizeof(*m));
++}
++
++static void reinit_quarantine(const reinit_ops_t *o, const reinit_env_t *e, phase2_router_global_t *g,
++                              phase3_module_state_t *m, const char *why)
++{
++  g->quarantined = 1;
++  g->state = PHASE2_ROUTER_QUARANTINED;
++  m->quarantined = 1;
++  (void)reinit_save(o, e, g, m);
++  o->mark(o->ctx, why, m->state, 0);
++}
++
++static int reinit_drain(const reinit_ops_t *o, const reinit_env_t *e)
++{
++  unsigned zero_reads = 0;
++  o->pause_ms(o->ctx, e->drain_pause_ms);   /* grace: a CPU already past the landing finishes its entry */
++  for (unsigned tries = 0; tries < e->drain_tries; ++tries) {
++    phase2_router_global_t g;
++    phase3_module_state_t m;
++    if (o->read(o->ctx, e->global_address, &g, sizeof(g)) || o->read(o->ctx, e->module_address, &m, sizeof(m)))
++      return -1;
++    if (!g.inflight && !m.inflight) {
++      if (++zero_reads >= 2)
++        return 0;
++    } else {
++      zero_reads = 0;
++    }
++    o->pause_ms(o->ctx, e->drain_pause_ms);
++  }
++  return -1;
++}
++
++static void reinit_build_landing(uint8_t out[FW1060_LANDING_BYTES], const uint8_t saved[FW1060_LANDING_BYTES],
++                                 uint64_t code)
++{
++  memcpy(out, saved, FW1060_LANDING_BYTES);
++  out[0] = 0x48;
++  out[1] = 0xb8;
++  memcpy(out + 2, &code, 8);
++  out[10] = 0xff;
++  out[11] = 0xe0;
++}
++
++/* Zero the whole image, then copy every segment; each write is read back. */
++static int reinit_write_image(const reinit_ops_t *o, uint64_t image, const phase3_blob_view_t *blob)
++{
++  static const uint8_t zero[0x1000];
++  for (uint64_t at = 0; at < blob->header.image_size;) {
++    size_t count = blob->header.image_size - at < sizeof(zero) ? (size_t)(blob->header.image_size - at) : sizeof(zero);
++    if (reinit_put(o, image + at, zero, count))
++      return -1;
++    at += count;
++  }
++  for (uint32_t i = 0; i < blob->header.segment_count; ++i) {
++    const blob_segment_v1 *s = &blob->segments[i];
++    for (uint64_t at = 0; at < s->file_size;) {
++      size_t count = s->file_size - at < 0x1000 ? (size_t)(s->file_size - at) : 0x1000;
++      if (reinit_put(o, image + s->image_offset + at, blob->bytes + s->file_offset + at, count))
++        return -1;
++      at += count;
++    }
++  }
++  return 0;
++}
++
++static int reinit_run(const reinit_ops_t *o, const reinit_env_t *e)
++{
++  phase2_router_global_t g;
++  phase3_module_state_t m;
++  const phase3_blob_view_t *blob = e->blob;
++  const uint64_t size = blob->header.image_size;
++  uint8_t page[0x1000];
++  uint64_t image;
++  size_t init_size, hello_size;
++
++  if (o->read(o->ctx, e->global_address, &g, sizeof(g)) || o->read(o->ctx, e->module_address, &m, sizeof(m)))
++    return REINIT_REFUSED;
++  image = g.code_address + PHASE3_BLOB_IMAGE_OFFSET;
++  if (phase2_global_validate(&g) || g.state != PHASE2_ROUTER_LIVE || g.quarantined || g.attachment_count ||
++      g.inflight || g.attached_proc || m.magic != REINIT_MODULE_MAGIC || m.generation != PHASE3_GENERATION ||
++      m.quarantined || m.inflight || m.attached_proc || m.image_address != image || m.image_size != size ||
++      PHASE3_BLOB_IMAGE_OFFSET + size > g.code_size ||
++      (m.state != PHASE3_MODULE_ACTIVE && m.state != PHASE3_MODULE_PREPARED && m.state != PHASE3_MODULE_FINALIZED)) {
++    o->mark(o->ctx, "reinit-refused", m.state, g.state);
++    return REINIT_REFUSED;
++  }
++
++  if (m.state == PHASE3_MODULE_ACTIVE) {
++    reinit_fini_result_t fini;
++    int issued, accepted;
++    memset(&fini, 0, sizeof(fini));
++    if (phase3_module_transition(&m, PHASE3_MODULE_ACTIVE, PHASE3_MODULE_FINALIZING) ||
++        reinit_put(o, e->module_address, &m, sizeof(m))) {
++      m.state = PHASE3_MODULE_ACTIVE;       /* best effort; nothing has been called */
++      (void)reinit_put(o, e->module_address, &m, sizeof(m));
++      return REINIT_STATE_FAILED;
++    }
++    o->mark(o->ctx, "reinit-fini-before", m.init_calls, m.hello_calls);
++    issued = !o->call_fini(o->ctx, &fini) && fini.entered;
++    o->mark(o->ctx, "reinit-fini-after", fini.rax, fini.rdx);
++    accepted = issued && !fini.carry && fini.rax == PHASE3_FINI_RESULT;
++    if (!accepted) {
++      if (!issued || (fini.carry && fini.rax == PHASE3_EBUSY)) {
++        /* Module reported "nothing changed" or never saw the call: it keeps running, image stays pinned. */
++        if (phase3_module_transition(&m, PHASE3_MODULE_FINALIZING, PHASE3_MODULE_ACTIVE) ||
++            reinit_put(o, e->module_address, &m, sizeof(m))) {
++          reinit_quarantine(o, e, &g, &m, "reinit-fini-revert-failed");
++          return REINIT_FINI_AMBIGUOUS;
++        }
++        return REINIT_FINI_REFUSED;
++      }
++      reinit_quarantine(o, e, &g, &m, "reinit-fini-ambiguous");
++      return REINIT_FINI_AMBIGUOUS;
++    }
++  }
++  if (m.state == PHASE3_MODULE_FINALIZING || m.state == PHASE3_MODULE_PREPARED) {
++    /* Entries first (nothing new can reach router/module), then the counters. */
++    if (o->landings(o->ctx, 0) || reinit_drain(o, e)) {
++      reinit_quarantine(o, e, &g, &m, "reinit-drain-failed");
++      return REINIT_DRAIN_FAILED;
++    }
++    if (phase3_module_transition(&m, m.state, PHASE3_MODULE_FINALIZED) ||
++        reinit_put(o, e->module_address, &m, sizeof(m))) {
++      reinit_quarantine(o, e, &g, &m, "reinit-finalized-write-failed");
++      return REINIT_DRAIN_FAILED;
++    }
++  }
++  o->mark(o->ctx, "reinit-finalized", m.state, 0);
++
++  /* FINALIZED: from here every step is idempotent and may be re-run after a failure or kill. */
++  if (o->landings(o->ctx, 0) || o->leaves(o->ctx, 0))
++    return REINIT_RESTORE_FAILED;
++  if (reinit_write_image(o, image, blob))
++    return REINIT_IMAGE_FAILED;
++  memset(page, 0, sizeof(page));
++  init_size = phase3_build_init_router(page + 0x000, 0x200, e->module_address, g.cfi[2].thunk, PHASE2_TD_PROC_OFFSET,
++                                       g_fw1060_profile.thread_retval0_offset);
++  hello_size = phase3_build_hello_router_v2(page + 0x200, 0x200, e->module_address, g.cfi[3].thunk,
++                                            PHASE2_TD_PROC_OFFSET);
++  if (!init_size || !hello_size || reinit_put(o, g.code_address, page, sizeof(page)))
++    return REINIT_IMAGE_FAILED;
++
++  reinit_build_landing(g.cfi[2].installed_landing, g.cfi[2].saved_landing, image + blob->header.init_offset);
++  reinit_build_landing(g.cfi[3].installed_landing, g.cfi[3].saved_landing, image + blob->header.dispatch_offset);
++  m.blob_address = image;
++  m.blob_file_size = blob->size;
++  m.init_address = image + blob->header.init_offset;
++  m.dispatch_address = image + blob->header.dispatch_offset;
++  memcpy(m.digest, blob->header.digest, sizeof(m.digest));
++  m.init_calls = 0;
++  m.hello_calls = 0;
++  m.inflight = 0;
++  m.reserved = 0;
++  m.attached_proc = 0;
++  m.context.generation = m.generation;
++  m.context.module_base = image;
++  m.context.image_size = size;
++  m.context.allowed_operations = (1ULL << PHASE3_OPERATION_HELLO) | (1ULL << PHASE3_OPERATION_FINI);
++  if (reinit_save(o, e, &g, &m))
++    return REINIT_STATE_FAILED;
++
++  if (o->leaves(o->ctx, 1))
++    return REINIT_PUBLISH_FAILED;
++  if (o->landings(o->ctx, 1)) {
++    if (o->landings(o->ctx, 0)) {
++      reinit_quarantine(o, e, &g, &m, "reinit-landing-restore-failed");
++      return REINIT_LANDING_FAILED;
++    }
++    return REINIT_LANDING_FAILED;
++  }
++  if (phase3_module_transition(&m, PHASE3_MODULE_FINALIZED, PHASE3_MODULE_LOADED) ||
++      phase3_module_transition(&m, PHASE3_MODULE_LOADED, PHASE3_MODULE_PREPARED) ||
++      reinit_put(o, e->module_address, &m, sizeof(m)))
++    return REINIT_STATE_FAILED;
++  o->mark(o->ctx, "reinit-prepared", m.init_address, m.dispatch_address);
++  return REINIT_OK;
++}
++
++#endif
++#endif
+diff --git a/include/phase3_module1060.h b/include/phase3_module1060.h
+index cfdd8673f6ba..1f3755f58c11 100644
+--- a/include/phase3_module1060.h
++++ b/include/phase3_module1060.h
+@@ -35,6 +35,13 @@
+ #define PHASE3_MODULE_INITIALIZED 6U
+ #define PHASE3_MODULE_ACTIVE 7U
+ #define PHASE3_MODULE_FAILED 8U
++#ifdef PHASE3_REINIT
++#define PHASE3_MODULE_FINALIZING 9U   /* FINI op running; router admits op 3 only in this state */
++#define PHASE3_MODULE_FINALIZED 10U   /* FINI succeeded, entries removed and drained: code may be overwritten */
++#define PHASE3_OPERATION_FINI 3U
++#define PHASE3_FINI_RESULT 0x0301060a1fULL
++#define PHASE3_EBUSY 16U
++#endif
+ #define PHASE3_ENOSYS 78U
+ #define PHASE3_EINVAL 22U
+ 
+@@ -150,6 +157,12 @@ size_t phase3_build_hello_router(uint8_t *out, size_t capacity,
+                                  uint64_t module_address,
+                                  uint64_t blob_dispatch_thunk,
+                                  uint32_t td_proc_offset);
++#ifdef PHASE3_REINIT
++size_t phase3_build_hello_router_v2(uint8_t *out, size_t capacity,
++                                    uint64_t module_address,
++                                    uint64_t blob_dispatch_thunk,
++                                    uint32_t td_proc_offset);
++#endif
+ 
+ 
+ #endif
+diff --git a/loader_reinit1060.inc b/loader_reinit1060.inc
+new file mode 100644
+index 000000000000..871a3d794248
+--- /dev/null
++++ b/loader_reinit1060.inc
+@@ -0,0 +1,312 @@
++/*
++ * Production side of re-init without reboot (PHASE3_REINIT, default off). The orchestration and all of its safety
++ * rules are in include/loader_reinit1060.h (host-tested against a fake kernel); this file binds it to the real kernel:
++ * kernel_copyin/out, the temporary scratch route for the all-core sync, the journal's leaf-table handler (the same
++ * one the install rollback uses), an attached 504 call with op 3 (FINI) and bounded sleeps.
++ *
++ * NOT exercised by any offline test: the live behaviour of these bindings (TLB/CFI visibility, the real FINI,
++ * quiescence of other CPUs) can only be established on the console.
++ */
++#ifndef LOADER_REINIT1060_INC
++#define LOADER_REINIT1060_INC
++
++#ifdef PHASE3_REINIT
++#include <time.h>
++#include "loader_reinit1060.h"
++
++typedef struct {
++  int client;
++  uint64_t cave, ga, ma, pmap, journal_address, journal_pages;
++  const runtime_exec1060_page_t *page;
++  const phase3_blob_view_t *blob;
++} reinit_prod_t;
++
++static int rp_read(void *c, uint64_t address, void *destination, size_t length)
++{
++  (void)c;
++  return kernel_copyout(address, destination, length);
++}
++
++static int rp_write(void *c, uint64_t address, const void *source, size_t length)
++{
++  (void)c;
++  return kernel_copyin(source, address, length);
++}
++
++static void rp_pause(void *c, unsigned milliseconds)
++{
++  struct timespec delay = {.tv_sec = milliseconds / 1000, .tv_nsec = (long)(milliseconds % 1000) * 1000000L};
++  (void)c;
++  (void)nanosleep(&delay, NULL);   /* a bounded sleep, never a spin */
++}
++
++static void rp_mark(void *c, const char *name, uint64_t a, uint64_t b)
++{
++  (void)p3phase(((reinit_prod_t *)c)->client, name, a, b);
++}
++
++/* One temporary-route kernel call of an already built handler (leaf table write, or the all-core sync). */
++static int rp_run_handler(reinit_prod_t *rp, const uint8_t *handler, size_t size)
++{
++  temporary_route_t route = {.client = rp->client, .cave = rp->cave};
++  unsigned char carry = 0;
++  uint64_t result;
++  if (temporary_route_open(&route, rp->page, handler, size)) {
++    (void)temporary_route_close(&route);
++    return -1;
++  }
++  result = raw_syscall(TEMP_SYSCALL, 0, &carry);
++  if (temporary_route_close(&route))
++    return -1;
++  return carry || result ? -1 : 0;
++}
++
++static int rp_sync(reinit_prod_t *rp)
++{
++  uint8_t handler[TEMP_HANDLER_MAX] = {0};
++  size_t size = build_visibility_handler(handler);
++  return rp_run_handler(rp, handler, size);
++}
++
++static int rp_landings(void *c, int install)
++{
++  reinit_prod_t *rp = c;
++  phase2_router_global_t g;
++  if (kernel_copyout(rp->ga, &g, sizeof(g)) || phase2_global_validate(&g))
++    return -1;
++  for (unsigned i = 0; i < FW1060_CFI_PAIR_COUNT; ++i) {
++    uint8_t now[FW1060_LANDING_BYTES];
++    const uint8_t *want = install ? g.cfi[i].installed_landing : g.cfi[i].saved_landing;
++    if (kernel_copyin(want, g.cfi[i].landing, sizeof(now)) || kernel_copyout(g.cfi[i].landing, now, sizeof(now)) ||
++        memcmp(now, want, sizeof(now)))
++      return -1;
++  }
++  if (rp_sync(rp))
++    return -1;
++  /* Re-read after the sync: the thunks are untouched and every landing is in the requested state. */
++  return verify_cfi(&g, install ? 1 : 0) ? -1 : 0;
++}
++
++static int rp_retarget_journal(const reinit_prod_t *rp);
++
++static int rp_leaves(void *c, int final)
++{
++  reinit_prod_t *rp = c;
++  phase2_router_global_t g;
++  uint8_t handler[TEMP_HANDLER_MAX] = {0};
++  size_t size;
++  if (final && rp_retarget_journal(rp))
++    return -1;
++  size = build_leaf_table_write_handler(handler, rp->journal_address + offsetof(phase3_code_journal_t, entries),
++                                        rp->journal_pages, final ? 0 : 1);
++  if (kernel_copyout(rp->ga, &g, sizeof(g)) || phase2_global_validate(&g) || !size)
++    return -1;
++  if (rp_run_handler(rp, handler, size) || rp_sync(rp))
++    return -1;
++  return verify_phase3_permissions(&g, rp->journal_address, rp->journal_pages, rp->pmap, final ? 1 : 0) ? -1 : 0;
++}
++
++/* rax=504 rdi=op rsi=TEXT_BASE rdx=0 r10=DATA_BASE r8=getpid r9=0; same convention as the core mode. */
++static void rp_syscall_504(uint64_t operation, uint64_t *rax_out, uint64_t *rdx_out, unsigned char *carry)
++{
++  register uint64_t rax __asm__("rax") = PHASE3_HELLO_SYSCALL;
++  register uint64_t rdi __asm__("rdi") = operation;
++  register uint64_t rsi __asm__("rsi") = KERNEL_ADDRESS_TEXT_BASE;
++  register uint64_t rdx __asm__("rdx") = 0;
++  register uint64_t r10 __asm__("r10") = KERNEL_ADDRESS_DATA_BASE;
++  register uint64_t r8 __asm__("r8") = (uint32_t)getpid();
++  register uint64_t r9 __asm__("r9") = 0;
++  unsigned char cf;
++  __asm__ volatile("syscall\n\tsetc %[cf]"
++                   : "+a"(rax), "+D"(rdi), "+S"(rsi), "+d"(rdx), "+r"(r10), "+r"(r8), "+r"(r9), [cf] "=qm"(cf)
++                   : : "rcx", "r11", "memory", "cc");
++  *rax_out = rax;
++  *rdx_out = rdx;
++  *carry = cf;
++}
++
++/*
++ * Attach this process to the module (private clone vector, only 504 routed to the hello router), issue op 3, detach.
++ * Failure before the syscall: everything unwound, nonzero return (the module never saw the call). A detach failure
++ * after the syscall is reported to the core as an ambiguous result (quarantine).
++ */
++static int rp_call_fini(void *c, reinit_fini_result_t *result)
++{
++  reinit_prod_t *rp = c;
++  phase2_router_global_t g;
++  phase3_module_state_t m;
++  phase2_attachment_t a;
++  uint64_t proc = kernel_get_proc(getpid()), ov = 0, ot = 0, observed = 0, rb = 0;
++  uint64_t cv, ct;
++  uint8_t entry_hello[0x30];
++  int switched = 0, committed = 0, failed_before = 0, detach_failed = 0;
++  if (!proc || kernel_copyout(rp->ga, &g, sizeof(g)) || phase2_global_validate(&g) ||
++      kernel_copyout(rp->ma, &m, sizeof(m)) ||
++      kernel_copyout(proc + g_fw1060_profile.proc_p_sysent_offset, &ov, 8) || !ov ||
++      kernel_copyout(ov + g_fw1060_profile.sysentvec_table_offset, &ot, 8) || !ot ||
++      kernel_copyout(ot + (uint64_t)PHASE3_HELLO_SYSCALL * g_fw1060_profile.sysent_size, entry_hello,
++                     sizeof(entry_hello)))
++    return -1;
++  cv = g.clone_address + ATTACH_VECTOR_OFFSET;
++  ct = g.clone_address + ATTACH_TABLE_OFFSET;
++  if (phase2_attach_begin(&g, &a, proc, ov, ot, cv, ct) ||
++      copy_kernel_region(ct, ot, g_fw1060_profile.syscall_count * g_fw1060_profile.sysent_size) ||
++      copy_kernel_region(cv, ov, g_fw1060_profile.sysentvec_size) ||
++      kernel_copyin(&ct, cv + g_fw1060_profile.sysentvec_table_offset, 8) ||
++      verify_p3_clone(ov, ot, cv, ct, 0, 0, 0, 0) || write_attachment(g.clone_address, &a) ||
++      phase2_attach_commit(&g, &a) || write_attachment(g.clone_address, &a) || write_global(rp->ga, &g))
++    return -1;
++  committed = 1;
++  m.attached_proc = proc;
++  if (write_module(rp->ma, &m) ||
++      write_route_entry(ct, PHASE3_HELLO_SYSCALL, entry_hello, g.cfi[1].thunk, &rb) ||
++      verify_p3_clone(ov, ot, cv, ct, 0, 1, 0, g.cfi[1].thunk) ||
++      kernel_copyout(proc + g_fw1060_profile.proc_p_sysent_offset, &observed, 8) || observed != ov ||
++      kernel_copyin(&cv, proc + g_fw1060_profile.proc_p_sysent_offset, 8)) {
++    failed_before = 1;
++  } else {
++    switched = 1;
++    if (kernel_copyout(proc + g_fw1060_profile.proc_p_sysent_offset, &observed, 8) || observed != cv)
++      failed_before = 1;
++  }
++  if (!failed_before) {
++    unsigned char carry = 0;
++    uint64_t rax = 0, rdx = 0;
++    rp_syscall_504(PHASE3_OPERATION_FINI, &rax, &rdx, &carry);
++    result->entered = 1;
++    result->rax = rax;
++    result->rdx = rdx;
++    result->carry = carry;
++  }
++  if (switched) {
++    if (kernel_copyin(&ov, proc + g_fw1060_profile.proc_p_sysent_offset, 8) ||
++        kernel_copyout(proc + g_fw1060_profile.proc_p_sysent_offset, &observed, 8) || observed != ov)
++      detach_failed = 1;
++    else
++      switched = 0;
++  }
++  if (committed && !switched) {
++    phase2_router_global_t after;
++    phase3_module_state_t module_after;
++    if (kernel_copyout(rp->ga, &after, sizeof(after)) || kernel_copyout(rp->ma, &module_after, sizeof(module_after)) ||
++        after.inflight || module_after.inflight || phase2_attach_release(&after, &a) ||
++        write_attachment(after.clone_address, &a)) {
++      detach_failed = 1;
++    } else {
++      module_after.attached_proc = 0;
++      if (write_module(rp->ma, &module_after) || write_global(rp->ga, &after))
++        detach_failed = 1;
++    }
++  } else if (committed) {
++    detach_failed = 1;
++  }
++  if (detach_failed && result->entered) {
++    result->carry = 1;
++    result->rax = 0xdead;           /* ambiguous: the core quarantines */
++  }
++  return result->entered ? 0 : -1;
++}
++
++/*
++ * Segment-driven permissions (PHASE3_SEGMENT_PERMISSIONS): the journal's per-page `final` leaf follows the blob's
++ * segments, and the new blob may have a different segment layout than the one installed (e.g. an all-RX interface
++ * module replaced by a core with RW data pages). The journal is the loader's own state block; its `final` words are
++ * rewritten for the new blob right before they are published (the leaves are writable then and every entry's
++ * `original` is untouched, so rollback semantics do not change). Idempotent. Stock loader: every page ends RX
++ * whatever the segments say, nothing to do.
++ */
++static int rp_retarget_journal(const reinit_prod_t *rp)
++{
++#ifdef PHASE3_SEGMENT_PERMISSIONS
++  reinit_ops_t ops = {(void *)rp, rp_read, rp_write, NULL, NULL, NULL, NULL, NULL};
++  return reinit_retarget_journal(&ops, rp->journal_address + offsetof(phase3_code_journal_t, entries),
++                                 rp->journal_pages, rp->blob, loader_segment_final_leaf);
++#else
++  (void)rp;
++  return 0;   /* stock loader: every code page ends RX whatever the segments say */
++#endif
++}
++
++/* Entry point used by main() instead of p3_resume when a module is already present on this boot. */
++static int p3_reinit(int client, uint64_t cave, const phase2_locator_t *locator, const uint8_t *flat,
++                     size_t flat_size)
++{
++  phase2_router_global_t g;
++  phase3_module_state_t m;
++  phase3_blob_view_t blob;
++  loader_bootstrap_t boot;
++  reinit_prod_t rp;
++  reinit_ops_t ops = {&rp, rp_read, rp_write, rp_call_fini, rp_landings, rp_leaves, rp_pause, rp_mark};
++  reinit_env_t env;
++  uint64_t pmap = 0;
++  int status;
++  memset(&rp, 0, sizeof(rp));
++  /* Every precondition names itself (marker reinit-refused a=check number): a refusal touches nothing. */
++  if (phase2_locator_validate(locator))
++    return (void)p3phase(client, "reinit-refused", 1, 0), REINIT_REFUSED;
++  if (kernel_copyout(locator->global_address, &g, sizeof(g)))
++    return (void)p3phase(client, "reinit-refused", 2, 0), REINIT_REFUSED;
++  if (phase2_global_validate(&g))
++    return (void)p3phase(client, "reinit-refused", 3, 0), REINIT_REFUSED;
++  if (g.state != PHASE2_ROUTER_LIVE)
++    return (void)p3phase(client, "reinit-refused", 4, g.state), REINIT_REFUSED;
++  if (phase3_blob_validate(flat, flat_size, &blob))
++    return (void)p3phase(client, "reinit-refused", 5, 0), REINIT_REFUSED;
++  if (resolve_kernel_pmap(&pmap))
++    return (void)p3phase(client, "reinit-refused", 6, 0), REINIT_REFUSED;
++  rp.client = client;
++  rp.cave = cave;
++  rp.ga = locator->global_address;
++  rp.ma = g.state_address + PHASE3_MODULE_OFFSET;
++  rp.pmap = pmap;
++  rp.journal_address = g.state_address + PHASE3_JOURNAL_OFFSET;
++  rp.journal_pages = g.code_size / 0x1000;
++  rp.blob = &blob;
++  if (kernel_copyout(rp.ma, &m, sizeof(m)))
++    return (void)p3phase(client, "reinit-refused", 7, 0), REINIT_REFUSED;
++  (void)p3phase(client, "reinit-begin", m.state, g.state);
++  if (loader_prepare_exec_page(cave, &boot))
++    return 16;
++  rp.page = &boot.page;
++  if (!runtime_exec1060_is_post_resume_verified(&boot.page) || validate_mapping_contracts(client, &boot.page)) {
++    if (boot.exec_pipe_read >= 0) close(boot.exec_pipe_read);
++    return 16;
++  }
++  /* ACTIVE/PREPARED: the install must still be intact (router leaf RX, landings installed). A FINALIZED module
++   * (resume after a failed or killed re-init) has deliberately restored landings and writable leaves instead.
++   * Only after loader_prepare_exec_page/validate_mapping_contracts: they set the direct-map base every page-table
++   * walk needs (kdset_dmap_1060); before it find_mapping_leaf reads garbage (observed: refusal 8 on the console). */
++  if (m.state != PHASE3_MODULE_FINALIZED) {
++    int why = verify_router_permissions(&g, 1, pmap);
++    if (!why && verify_cfi(&g, 1))
++      why = 100;
++    if (why) {
++      (void)p3phase(client, "reinit-refused", 8, ((uint64_t)why << 32) | m.state);
++      if (boot.exec_pipe_read >= 0) close(boot.exec_pipe_read);
++      return REINIT_REFUSED;
++    }
++  }
++  env.global_address = rp.ga;
++  env.module_address = rp.ma;
++  env.blob = &blob;
++  env.drain_pause_ms = 200;
++  env.drain_tries = 25;                 /* about 5 s after the grace pause */
++  status = reinit_run(&ops, &env);
++  if (boot.exec_pipe_read >= 0)
++    close(boot.exec_pipe_read);
++  (void)p3phase(client, "reinit-status", (uint64_t)status, 0);
++  if (status)
++    return status;
++  if (kernel_copyout(rp.ga, &g, sizeof(g)) || kernel_copyout(rp.ma, &m, sizeof(m)) ||
++      m.state != PHASE3_MODULE_PREPARED || m.init_calls || m.hello_calls)
++    return REINIT_STATE_FAILED;
++  if (p3_attach_and_run(client, &g, rp.ga, &m, rp.ma, &blob))
++    return 52;
++  if (kernel_copyout(rp.ga, &g, sizeof(g)) || kernel_copyout(rp.ma, &m, sizeof(m)) || g.attachment_count ||
++      g.inflight || m.attached_proc || m.inflight || m.quarantined)
++    return 53;
++  return 0;
++}
++#endif
++
++#endif
+diff --git a/phase3_module1060.c b/phase3_module1060.c
+index c472a9d5cb43..456e9f87e125 100644
+--- a/phase3_module1060.c
++++ b/phase3_module1060.c
+@@ -227,6 +227,12 @@ int phase3_module_transition(phase3_module_state_t *m, uint32_t from, uint32_t t
+       (from==PHASE3_MODULE_PREPARED&&to==PHASE3_MODULE_REGISTERED) ||
+       (from==PHASE3_MODULE_REGISTERED&&to==PHASE3_MODULE_INITIALIZING) ||
+       (from==PHASE3_MODULE_INITIALIZING&&(to==PHASE3_MODULE_INITIALIZED||to==PHASE3_MODULE_FAILED)) ||
++#ifdef PHASE3_REINIT
++      (from==PHASE3_MODULE_ACTIVE&&to==PHASE3_MODULE_FINALIZING) ||
++      (from==PHASE3_MODULE_FINALIZING&&(to==PHASE3_MODULE_ACTIVE||to==PHASE3_MODULE_FINALIZED)) ||
++      (from==PHASE3_MODULE_PREPARED&&to==PHASE3_MODULE_FINALIZED) ||
++      (from==PHASE3_MODULE_FINALIZED&&to==PHASE3_MODULE_LOADED) ||
++#endif
+       (from==PHASE3_MODULE_INITIALIZED&&to==PHASE3_MODULE_ACTIVE);
+   if (!m || m->state!=from || !allowed) return -1;
+   m->state=to; return 0;
+@@ -355,3 +361,52 @@ size_t phase3_build_hello_router(uint8_t *o,size_t cap,uint64_t ma,
+ #undef EMIT
+   return a;
+ }
++
++#ifdef PHASE3_REINIT
++/* Router for 504 that also admits op 3 (FINI) while the module state is FINALIZING. op 2 (HELLO) is unchanged:
++ * state ACTIVE, counted in hello_calls on errno 0. The op is passed to the module as received in uap[0]. */
++size_t phase3_build_hello_router_v2(uint8_t *o,size_t cap,uint64_t ma,
++                                    uint64_t thunk,uint32_t proc_off){
++  size_t a=0,jgen,jproc,jop3,jfini_state,jcommon,jhello_state,jafter,jerrno,jskip;
++  size_t op_hello,common,end_dec,fail_after,fail;
++  uint64_t gen=PHASE3_GENERATION,ctx=ma+offsetof(phase3_module_state_t,context);
++#define EMIT(...) do{static const uint8_t x[] = __VA_ARGS__;if(machine_emit(o,cap,&a,x,sizeof(x)))return 0;}while(0)
++  EMIT({0x53,0x41,0x54,0x41,0x55,0x48,0xbb});if(machine_u64(o,cap,&a,ma))return 0;
++  EMIT({0x48,0xb8});if(machine_u64(o,cap,&a,gen))return 0;
++  EMIT({0x48,0x39,0x83});if(machine_u32(o,cap,&a,offsetof(phase3_module_state_t,generation)))return 0;
++  EMIT({0x0f,0x85});jgen=a;if(machine_u32(o,cap,&a,0))return 0;
++  EMIT({0x49,0x89,0xfc,0x49,0x89,0xf5,0x48,0x8b,0x87});if(machine_u32(o,cap,&a,proc_off))return 0;
++  EMIT({0x48,0x3b,0x83});if(machine_u32(o,cap,&a,offsetof(phase3_module_state_t,attached_proc)))return 0;
++  EMIT({0x0f,0x85});jproc=a;if(machine_u32(o,cap,&a,0))return 0;
++  EMIT({0x41,0x8b,0x45,0x00});                                   /* mov eax,[r13] */
++  EMIT({0x83,0xf8,0x02,0x0f,0x84});{size_t jop2=a;if(machine_u32(o,cap,&a,0))return 0;
++    EMIT({0x83,0xf8,0x03,0x0f,0x85});jop3=a;if(machine_u32(o,cap,&a,0))return 0;
++    /* op 3 */
++    EMIT({0x83,0xbb});if(machine_u32(o,cap,&a,offsetof(phase3_module_state_t,state)))return 0;
++    EMIT({PHASE3_MODULE_FINALIZING,0x0f,0x85});jfini_state=a;if(machine_u32(o,cap,&a,0))return 0;
++    EMIT({0xe9});jcommon=a;if(machine_u32(o,cap,&a,0))return 0;
++    /* op 2 */
++    op_hello=a;patch_rel32(o,jop2,op_hello);}
++  EMIT({0x83,0xbb});if(machine_u32(o,cap,&a,offsetof(phase3_module_state_t,state)))return 0;
++  EMIT({PHASE3_MODULE_ACTIVE,0x0f,0x85});jhello_state=a;if(machine_u32(o,cap,&a,0))return 0;
++  common=a;patch_rel32(o,jcommon,common);
++  EMIT({0xf0,0xff,0x83});if(machine_u32(o,cap,&a,offsetof(phase3_module_state_t,inflight)))return 0;
++  EMIT({0x8b,0x83});if(machine_u32(o,cap,&a,offsetof(phase3_module_state_t,state)))return 0;
++  EMIT({0x83,0xf8,PHASE3_MODULE_ACTIVE,0x74,0x09,0x83,0xf8,PHASE3_MODULE_FINALIZING,0x0f,0x85});
++  jafter=a;if(machine_u32(o,cap,&a,0))return 0;
++  EMIT({0x48,0xbf});if(machine_u64(o,cap,&a,ctx))return 0;
++  EMIT({0x41,0x8b,0x75,0x00,0x4c,0x89,0xe2,0x4c,0x89,0xe9,0x48,0xb8});if(machine_u64(o,cap,&a,thunk))return 0;
++  EMIT({0xff,0xd0,0x85,0xc0,0x0f,0x85});jerrno=a;if(machine_u32(o,cap,&a,0))return 0;
++  EMIT({0x41,0x83,0x7d,0x00,PHASE3_OPERATION_HELLO,0x0f,0x85});jskip=a;if(machine_u32(o,cap,&a,0))return 0;
++  EMIT({0xf0,0x48,0xff,0x83});if(machine_u32(o,cap,&a,offsetof(phase3_module_state_t,hello_calls)))return 0;
++  end_dec=a;patch_rel32(o,jerrno,end_dec);patch_rel32(o,jskip,end_dec);
++  EMIT({0xf0,0xff,0x8b});if(machine_u32(o,cap,&a,offsetof(phase3_module_state_t,inflight)))return 0;
++  EMIT({0x41,0x5d,0x41,0x5c,0x5b,0xc3});
++  fail_after=a;EMIT({0xf0,0xff,0x8b});if(machine_u32(o,cap,&a,offsetof(phase3_module_state_t,inflight)))return 0;
++  fail=a;EMIT({0xb8,PHASE3_ENOSYS,0,0,0,0x41,0x5d,0x41,0x5c,0x5b,0xc3});
++  patch_rel32(o,jgen,fail);patch_rel32(o,jproc,fail);patch_rel32(o,jop3,fail);
++  patch_rel32(o,jfini_state,fail);patch_rel32(o,jhello_state,fail);patch_rel32(o,jafter,fail_after);
++#undef EMIT
++  return a;
++}
++#endif
+diff --git a/phase3_runtime1060.c b/phase3_runtime1060.c
+index 739d416bf273..af01aad56abd 100644
+--- a/phase3_runtime1060.c
++++ b/phase3_runtime1060.c
+@@ -414,6 +414,9 @@ out:
+ }
+ 
+ #include "loader_bootstrap1060.inc"
++#ifdef PHASE3_REINIT
++#include "loader_reinit1060.inc"
++#endif
+ 
+ static int p3_install(int client,uint64_t cave,const runtime_exec1060_page_t *page,
+                       phase2_prealloc_record_t *pre,const uint8_t *flat,
+@@ -455,14 +458,23 @@ static int p3_install(int client,uint64_t cave,const runtime_exec1060_page_t *pa
+   for(unsigned i=0;i<FW1060_CFI_PAIR_COUNT;++i){const fw1060_cfi_pair_t *pair=&g_fw1060_profile.cfi_pairs[i];g.cfi[i].thunk=KERNEL_ADDRESS_TEXT_BASE+pair->thunk_offset;g.cfi[i].landing=KERNEL_ADDRESS_TEXT_BASE+pair->landing_offset;
+     if(kernel_copyout(g.cfi[i].thunk,g.cfi[i].saved_thunk,sizeof(g.cfi[i].saved_thunk))||kernel_copyout(g.cfi[i].landing,g.cfi[i].saved_landing,sizeof(g.cfi[i].saved_landing))||fw1060_verify_cfi_pair(pair,g.cfi[i].saved_thunk,g.cfi[i].saved_landing))return 41;g.cfi[i].owned=1;}
+   init_size=phase3_build_init_router(code+PHASE3_INIT_ROUTER_OFFSET,0x200,ma,g.cfi[2].thunk,PHASE2_TD_PROC_OFFSET,g_fw1060_profile.thread_retval0_offset);
++#ifdef PHASE3_REINIT
++  hello_size=phase3_build_hello_router_v2(code+PHASE3_HELLO_ROUTER_OFFSET,0x200,ma,g.cfi[3].thunk,PHASE2_TD_PROC_OFFSET);
++#else
+   hello_size=phase3_build_hello_router(code+PHASE3_HELLO_ROUTER_OFFSET,0x200,ma,g.cfi[3].thunk,PHASE2_TD_PROC_OFFSET);
++#endif
+   if(!init_size||!hello_size||
+      PHASE3_BLOB_IMAGE_OFFSET+blob.header.image_size>g.code_size)return 42;
+   build_landing(g.cfi[0].installed_landing,g.cfi[0].saved_landing,g.code_address+PHASE3_INIT_ROUTER_OFFSET);build_landing(g.cfi[1].installed_landing,g.cfi[1].saved_landing,g.code_address+PHASE3_HELLO_ROUTER_OFFSET);
+   build_landing(g.cfi[2].installed_landing,g.cfi[2].saved_landing,g.code_address+PHASE3_BLOB_IMAGE_OFFSET+blob.header.init_offset);build_landing(g.cfi[3].installed_landing,g.cfi[3].saved_landing,g.code_address+PHASE3_BLOB_IMAGE_OFFSET+blob.header.dispatch_offset);
+   g.immutable_checksum=phase2_global_immutable_checksum(&g);
+   m.magic=0x33454c55444f4d50ULL;m.generation=PHASE3_GENERATION;m.image_address=g.code_address+PHASE3_BLOB_IMAGE_OFFSET;m.blob_address=m.image_address;m.blob_file_size=flat_size;m.image_size=blob.header.image_size;m.code_leaf_address=g.code_leaf_address;m.code_leaf_original=g.code_leaf_original;m.code_leaf_final=g.code_leaf_final;m.init_address=m.image_address+blob.header.init_offset;m.dispatch_address=m.image_address+blob.header.dispatch_offset;memcpy(m.digest,blob.header.digest,32);
+-  m.context.abi_version=PHASE3_ABI_VERSION;m.context.size=sizeof(m.context);m.context.generation=m.generation;m.context.module_base=m.image_address;m.context.image_size=m.image_size;m.context.allowed_operations=1ULL<<PHASE3_OPERATION_HELLO;
++  m.context.abi_version=PHASE3_ABI_VERSION;m.context.size=sizeof(m.context);m.context.generation=m.generation;m.context.module_base=m.image_address;m.context.image_size=m.image_size;
++#ifdef PHASE3_REINIT
++  m.context.allowed_operations=(1ULL<<PHASE3_OPERATION_HELLO)|(1ULL<<PHASE3_OPERATION_FINI);
++#else
++  m.context.allowed_operations=1ULL<<PHASE3_OPERATION_HELLO;
++#endif
+   if(phase3_module_transition(&m,PHASE3_MODULE_EMPTY,PHASE3_MODULE_VALIDATED)||
+      kernel_copyin(code,g.code_address,sizeof(code))||
+      kernel_copyout(g.code_address,verify,sizeof(verify))||
+@@ -619,7 +631,12 @@ int main(void){
+     if(boot.exec_pipe_read>=0)close(boot.exec_pipe_read);
+   }else{
+     /* A retained module is reusable; no pre-resume allocations are required. */
++#ifdef PHASE3_REINIT
++    /* Module already present on this boot: finalize it, overwrite the pinned block with this blob, re-run. */
++    status=p3_reinit(client,cave,&locator,flat,flat_size);
++#else
+     status=p3_resume(client,&locator,flat,flat_size);
++#endif
+   }
+ report:
+   if(blob_fd>=0)close(blob_fd);

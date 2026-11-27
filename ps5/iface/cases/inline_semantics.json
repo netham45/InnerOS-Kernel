@@ -1,0 +1,2067 @@
+{
+  "family": "inline_semantics",
+  "firmware": "10.60",
+  "cases": [
+    {
+      "id": "inline.core.dev.dev_env.c.assembly.7ab4edd10524",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:inline_curthread / IFACE_SHARED_CURTHREAD",
+      "binding": {
+        "id": "inline.core.dev.dev_env.c.assembly.7ab4edd10524",
+        "offset": 0,
+        "value_semantics": "kernel-mode GS current-thread pointer load at byte offset zero"
+      },
+      "invariant": "Exercise real GS/current-thread identity, balanced kernel nesting or locked process chain; target-owned rights/nameidata fixture verifies returned state.",
+      "setup": "Enter with real user syscall context; use typed native lock/rights/VFS producer for owned live object.",
+      "cleanup": "Balance native critical/pin/lock operations and release all test-owned VFS/rights resources on every path.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_INLINE_CORE_DEV_DEV_ENV_C_ASSEMBLY_7AB4EDD10524",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.allproc_try_slock",
+        "helpers.sched_pin",
+        "helpers.sched_unpin",
+        "helpers.spinlock_enter",
+        "helpers.spinlock_exit",
+        "helpers.sx_sunlock",
+        "helpers.sys_getpid",
+        "inline.struct.nameidata.ni_vp",
+        "inline.struct.proc.p_children",
+        "inline.struct.proc.p_list",
+        "inline.struct.proc.p_pptr",
+        "inline.struct.proc.p_sibling",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "inline.struct.vnode.v_type",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.vm_page.phys_addr",
+        "kimports.cap_rights_init_",
+        "kimports.crfree",
+        "kimports.crhold",
+        "kimports.critical_enter",
+        "kimports.critical_exit",
+        "loader.PG_ZERO",
+        "loader.curthread",
+        "loader.vm_page_wired",
+        "symbol.allproc",
+        "symbol.allproc_lock",
+        "symbol.proctree_lock"
+      ]
+    },
+    {
+      "id": "inline.core.entry.blob_header.c.layout_assert.1310cdff5eb8",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.entry.blob_header.c.layout_assert.1310cdff5eb8"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(__builtin_offsetof(struct lkl_blob_header, reloc_off) == 112, \"H_RELOC_OFF\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_ENTRY_BLOB_HEADER_C_LAYOUT_ASSERT_1310CDFF5EB8",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.entry.blob_header.c.layout_assert.430533451a75",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.entry.blob_header.c.layout_assert.430533451a75"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(__builtin_offsetof(struct lkl_blob_header, reloc_count) == 120, \"H_RELOC_COUNT\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_ENTRY_BLOB_HEADER_C_LAYOUT_ASSERT_430533451A75",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.entry.blob_header.c.layout_assert.9144598307b0",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.entry.blob_header.c.layout_assert.9144598307b0"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(LKL_BLOB_MAGIC == 0x0045524F434C4B4CULL, \"entry.S magic\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_ENTRY_BLOB_HEADER_C_LAYOUT_ASSERT_9144598307B0",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.entry.blob_header.c.layout_assert.a2ea253c8d33",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.entry.blob_header.c.layout_assert.a2ea253c8d33"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(__builtin_offsetof(struct lkl_blob_header, version) == 8, \"H_VERSION\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_ENTRY_BLOB_HEADER_C_LAYOUT_ASSERT_A2EA253C8D33",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.entry.blob_header.c.layout_assert.a539ee481de9",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.entry.blob_header.c.layout_assert.a539ee481de9"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(__builtin_offsetof(struct lkl_blob_header, relocated_base) == 152, \"H_RELOCATED\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_ENTRY_BLOB_HEADER_C_LAYOUT_ASSERT_A539EE481DE9",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.entry.blob_header.c.layout_assert.a6aa521dbcd0",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.entry.blob_header.c.layout_assert.a6aa521dbcd0"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(LKL_BLOB_ALIGN == 16384u && LKL_CORE_ABI_VERSION == 1u, \"entry.S constants\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_ENTRY_BLOB_HEADER_C_LAYOUT_ASSERT_A6AA521DBCD0",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.entry.blob_header.c.layout_assert.aabace2d1672",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.entry.blob_header.c.layout_assert.aabace2d1672"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(__builtin_offsetof(struct lkl_blob_header, magic) == 0, \"H_MAGIC\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_ENTRY_BLOB_HEADER_C_LAYOUT_ASSERT_AABACE2D1672",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.entry.blob_header.c.layout_assert.c63c83f7531a",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.entry.blob_header.c.layout_assert.c63c83f7531a"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(__builtin_offsetof(struct lkl_blob_header, total_size) == 40, \"H_TOTAL_SIZE\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_ENTRY_BLOB_HEADER_C_LAYOUT_ASSERT_C63C83F7531A",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.entry.blob_header.c.layout_assert.e90bf7167352",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.entry.blob_header.c.layout_assert.e90bf7167352"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(sizeof(struct lkl_blob_header) <= 512, \"entry.S HDR_MIN is 512\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_ENTRY_BLOB_HEADER_C_LAYOUT_ASSERT_E90BF7167352",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.entry.blob_header.c.layout_assert.e924c9410f86",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.entry.blob_header.c.layout_assert.e924c9410f86"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(__builtin_offsetof(struct lkl_blob_header, image_size) == 32, \"H_IMAGE_SIZE\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_ENTRY_BLOB_HEADER_C_LAYOUT_ASSERT_E924C9410F86",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.entry.fault.c.layout_assert.27794692e39f",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.entry.fault.c.layout_assert.27794692e39f"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(LKL_HOST_DEAD_FAULT == 3, \"fault.c pad passes 3\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_ENTRY_FAULT_C_LAYOUT_ASSERT_27794692E39F",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.entry.keep.c.layout_assert.f07d254917ee",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.entry.keep.c.layout_assert.f07d254917ee"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(__builtin_offsetof(struct lkl_keep, reloc_state) == 0, \"entry.S gate word\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_ENTRY_KEEP_C_LAYOUT_ASSERT_F07D254917EE",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.entry.lease_internal.h.layout_assert.ad0c7dbb6377",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.entry.lease_internal.h.layout_assert.ad0c7dbb6377"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(sizeof(struct k_holdhist) == 8 + 2 * 8 * HIST_KINDS * HIST_BUCKETS + 5 * 8, \"holdhist mirror\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_ENTRY_LEASE_INTERNAL_H_LAYOUT_ASSERT_AD0C7DBB6377",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.entry.lease_internal.h.layout_assert.ec306097d366",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.entry.lease_internal.h.layout_assert.ec306097d366"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(sizeof(struct k_peek) == 160, \"peek mirror\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_ENTRY_LEASE_INTERNAL_H_LAYOUT_ASSERT_EC306097D366",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.entry.snap_kernel_internal.h.layout_assert.79d986cd584c",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.entry.snap_kernel_internal.h.layout_assert.79d986cd584c"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(sizeof(struct k_fault_profile) == 36 * 8, \"fault_profile mirror\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_ENTRY_SNAP_KERNEL_INTERNAL_H_LAYOUT_ASSERT_79D986CD584C",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.entry.snap_kernel_internal.h.layout_assert.aad1e72ee7df",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.entry.snap_kernel_internal.h.layout_assert.aad1e72ee7df"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(sizeof(struct k_guest_census) == 6 * 8 + 192 * LKL_SNAP_CENSUS_MAX, \"guest_census mirror\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_ENTRY_SNAP_KERNEL_INTERNAL_H_LAYOUT_ASSERT_AAD1E72EE7DF",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.entry.snap_kernel_internal.h.layout_assert.efa9f817252a",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.entry.snap_kernel_internal.h.layout_assert.efa9f817252a"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(sizeof(struct k_cpu_acct) == 33 * 8, \"cpu_acct mirror\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_ENTRY_SNAP_KERNEL_INTERNAL_H_LAYOUT_ASSERT_EFA9F817252A",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.frame.frame_uapi.h.layout_assert.05d99ebe195c",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.frame.frame_uapi.h.layout_assert.05d99ebe195c"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(sizeof(struct fx_crtc) == 104, \"drm_mode_crtc\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_FRAME_FRAME_UAPI_H_LAYOUT_ASSERT_05D99EBE195C",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.frame.frame_uapi.h.layout_assert.0c9b026db598",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.frame.frame_uapi.h.layout_assert.0c9b026db598"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(sizeof(struct fx_fb_cmd) == 28, \"drm_mode_fb_cmd\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_FRAME_FRAME_UAPI_H_LAYOUT_ASSERT_0C9B026DB598",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.frame.frame_uapi.h.layout_assert.383a50480989",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.frame.frame_uapi.h.layout_assert.383a50480989"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(sizeof(struct fx_card_res) == 64, \"drm_mode_card_res\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_FRAME_FRAME_UAPI_H_LAYOUT_ASSERT_383A50480989",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.frame.frame_uapi.h.layout_assert.4c8e92d3cf76",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.frame.frame_uapi.h.layout_assert.4c8e92d3cf76"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(sizeof(struct fx_gem_close) == 8, \"drm_gem_close\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_FRAME_FRAME_UAPI_H_LAYOUT_ASSERT_4C8E92D3CF76",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.frame.frame_uapi.h.layout_assert.87f73186a32d",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.frame.frame_uapi.h.layout_assert.87f73186a32d"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(sizeof(struct fx_modeinfo) == 68, \"drm_mode_modeinfo\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_FRAME_FRAME_UAPI_H_LAYOUT_ASSERT_87F73186A32D",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.frame.frame_uapi.h.layout_assert.f778bb661cc3",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.frame.frame_uapi.h.layout_assert.f778bb661cc3"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(sizeof(struct fx_map_dumb) == 16, \"drm_mode_map_dumb\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_FRAME_FRAME_UAPI_H_LAYOUT_ASSERT_F778BB661CC3",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.host.host_internal.h.assembly.0df39ef7e942",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:inline_curthread / IFACE_SHARED_CURTHREAD",
+      "binding": {
+        "id": "inline.core.host.host_internal.h.assembly.0df39ef7e942",
+        "offset": 0,
+        "value_semantics": "kernel-mode GS current-thread pointer load at byte offset zero"
+      },
+      "invariant": "Exercise real GS/current-thread identity, balanced kernel nesting or locked process chain; target-owned rights/nameidata fixture verifies returned state.",
+      "setup": "Enter with real user syscall context; use typed native lock/rights/VFS producer for owned live object.",
+      "cleanup": "Balance native critical/pin/lock operations and release all test-owned VFS/rights resources on every path.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_INLINE_CORE_HOST_HOST_INTERNAL_H_ASSEMBLY_0DF39EF7E942",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.allproc_try_slock",
+        "helpers.sched_pin",
+        "helpers.sched_unpin",
+        "helpers.spinlock_enter",
+        "helpers.spinlock_exit",
+        "helpers.sx_sunlock",
+        "helpers.sys_getpid",
+        "inline.struct.nameidata.ni_vp",
+        "inline.struct.proc.p_children",
+        "inline.struct.proc.p_list",
+        "inline.struct.proc.p_pptr",
+        "inline.struct.proc.p_sibling",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "inline.struct.vnode.v_type",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.vm_page.phys_addr",
+        "kimports.cap_rights_init_",
+        "kimports.crfree",
+        "kimports.crhold",
+        "kimports.critical_enter",
+        "kimports.critical_exit",
+        "loader.PG_ZERO",
+        "loader.curthread",
+        "loader.vm_page_wired",
+        "symbol.allproc",
+        "symbol.allproc_lock",
+        "symbol.proctree_lock"
+      ]
+    },
+    {
+      "id": "inline.core.host.host_log_layout.h.layout_assert.7072fc0b5c71",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.host.host_log_layout.h.layout_assert.7072fc0b5c71"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(sizeof(struct lkl_log_entry) == 128, \"log entry is 128 bytes\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_HOST_HOST_LOG_LAYOUT_H_LAYOUT_ASSERT_7072FC0B5C71",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.host.host_obj_layout.h.layout_assert.4abcc3508f6e",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.host.host_obj_layout.h.layout_assert.4abcc3508f6e"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(sizeof(struct host_obj) == 32, \"header keeps 16-byte payload alignment\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_HOST_HOST_OBJ_LAYOUT_H_LAYOUT_ASSERT_4ABCC3508F6E",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.host.host_ops.c.layout_assert.ace19d7697df",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.host.host_ops.c.layout_assert.ace19d7697df"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(sizeof(struct lkl_host_jb) <= sizeof(jmpb->buf), \"jmp buffer\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_HOST_HOST_OPS_C_LAYOUT_ASSERT_ACE19D7697DF",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.host.host_timer.c.layout_assert.699749df16f7",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.host.host_timer.c.layout_assert.699749df16f7"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(HOST_MAX_TIMERS == 32u, \"tm_due/tm_pending are sized 32\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_HOST_HOST_TIMER_C_LAYOUT_ASSERT_699749DF16F7",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.include.lkl_core_abi.h.layout_assert.71f18ff0202b",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.include.lkl_core_abi.h.layout_assert.71f18ff0202b"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(sizeof(struct lkl_trace_event) == 128, \"lkl_trace_event layout\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_INCLUDE_LKL_CORE_ABI_H_LAYOUT_ASSERT_71F18FF0202B",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.include.lkl_core_abi.h.layout_assert.93562a4e2e4c",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.include.lkl_core_abi.h.layout_assert.93562a4e2e4c"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(sizeof(struct lkl_snap_task) == 168, \"lkl_snap_task layout\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_INCLUDE_LKL_CORE_ABI_H_LAYOUT_ASSERT_93562A4E2E4C",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.include.lkl_core_abi.h.layout_assert.95c4d265ed3b",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.include.lkl_core_abi.h.layout_assert.95c4d265ed3b"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(sizeof(lkl_u64) == 8 && sizeof(lkl_u32) == 4, \"type widths\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_INCLUDE_LKL_CORE_ABI_H_LAYOUT_ASSERT_95C4D265ED3B",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.include.lkl_core_abi.h.layout_assert.a08ee17e0d59",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.include.lkl_core_abi.h.layout_assert.a08ee17e0d59"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(sizeof(struct lkl_blob_header) % 8 == 0, \"header is u64 aligned\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_INCLUDE_LKL_CORE_ABI_H_LAYOUT_ASSERT_A08EE17E0D59",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.include.lkl_core_abi.h.layout_assert.add497dbd4ae",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.include.lkl_core_abi.h.layout_assert.add497dbd4ae"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(sizeof(struct lkl_snap_census_task) == 192, \"lkl_snap_census_task layout\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_INCLUDE_LKL_CORE_ABI_H_LAYOUT_ASSERT_ADD497DBD4AE",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.include.lkl_core_abi.h.layout_assert.be57c418721c",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.include.lkl_core_abi.h.layout_assert.be57c418721c"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(sizeof(void *) == 8, \"LKL core ABI is LP64 only\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_INCLUDE_LKL_CORE_ABI_H_LAYOUT_ASSERT_BE57C418721C",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.include.lkl_core_abi.h.layout_assert.cdbc7154d2df",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.include.lkl_core_abi.h.layout_assert.cdbc7154d2df"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(sizeof(struct lkl_sys_ctl_args) == 16, \"sysent arg slots\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_INCLUDE_LKL_CORE_ABI_H_LAYOUT_ASSERT_CDBC7154D2DF",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.include.lkl_core_abi.h.layout_assert.e3045edd50fe",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.include.lkl_core_abi.h.layout_assert.e3045edd50fe"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(sizeof(struct lkl_ctl_console_args) == 48, \"lkl_ctl_console_args layout\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_INCLUDE_LKL_CORE_ABI_H_LAYOUT_ASSERT_E3045EDD50FE",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.include.lkl_core_abi.h.layout_assert.f8604ff88440",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.include.lkl_core_abi.h.layout_assert.f8604ff88440"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(sizeof(struct lkl_reloc) == 16, \"reloc entry\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_INCLUDE_LKL_CORE_ABI_H_LAYOUT_ASSERT_F8604FF88440",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.include.lkl_kimports.h.layout_assert.ab7939de6abc",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.include.lkl_kimports.h.layout_assert.ab7939de6abc"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(__builtin_offsetof(struct lkl_kimports, reserved) ==\n               __builtin_offsetof(struct lkl_kimports, reserved0) + 4 + 8 * (0 LKL_KIMPORTS_REQUIRED(LKI_COUNT_) LKL_KIMPORTS_OPTIONAL(LKI_COUNT_)),\n               \"LKL_KIMPORTS_REQUIRED/OPTIONAL must list every kimports field exactly once\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_INCLUDE_LKL_KIMPORTS_H_LAYOUT_ASSERT_AB7939DE6ABC",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.include.lkl_vdso_abi.h.layout_assert.106d646bb516",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.include.lkl_vdso_abi.h.layout_assert.106d646bb516"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(__builtin_offsetof(struct lkl_vdso_data, basetime) == 32, \"basetime\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_INCLUDE_LKL_VDSO_ABI_H_LAYOUT_ASSERT_106D646BB516",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.include.lkl_vdso_abi.h.layout_assert.4a068ca167b0",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.include.lkl_vdso_abi.h.layout_assert.4a068ca167b0"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(__builtin_offsetof(struct lkl_vdso_data, tsc_base) == 240, \"arch_data\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_INCLUDE_LKL_VDSO_ABI_H_LAYOUT_ASSERT_4A068CA167B0",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.include.lkl_vdso_abi.h.layout_assert.74683d563d76",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.include.lkl_vdso_abi.h.layout_assert.74683d563d76"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(sizeof(struct lkl_vdso_data) == 272, \"struct vdso_data + LKL arch data\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_INCLUDE_LKL_VDSO_ABI_H_LAYOUT_ASSERT_74683D563D76",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.include.lkl_vdso_abi.h.layout_assert.7e1b6071dcc1",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.include.lkl_vdso_abi.h.layout_assert.7e1b6071dcc1"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(__builtin_offsetof(struct lkl_vdso_data, tz_minuteswest) == 224, \"tz\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_INCLUDE_LKL_VDSO_ABI_H_LAYOUT_ASSERT_7E1B6071DCC1",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.mm.lkl_mm.h.layout_assert.c845a2ea214b",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.mm.lkl_mm.h.layout_assert.c845a2ea214b"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(sizeof(struct lkl_mm_projection) == 48, \"mirror of struct lkl_ext_user_projection\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_MM_LKL_MM_H_LAYOUT_ASSERT_C845A2EA214B",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.net.net_sock.c.layout_assert.c4285c8d11c0",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.net.net_sock.c.layout_assert.c4285c8d11c0"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(sizeof(struct fb_msghdr) == 48 && sizeof(struct fb_iovec) == 16, \"amd64 msghdr/iovec\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_NET_NET_SOCK_C_LAYOUT_ASSERT_C4285C8D11C0",
+      "static_proof": "Production _Static_assert of target typed msghdr/iovec extents and owned iovec declaration; C-private msghdr runtime layout is not observed."
+    },
+    {
+      "id": "inline.core.proc.ext_task_if.h.layout_assert.19873d4900bf",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.proc.ext_task_if.h.layout_assert.19873d4900bf"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(__builtin_offsetof(struct lkl_et_xstate, data) == 64, \"xstate data offset\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_PROC_EXT_TASK_IF_H_LAYOUT_ASSERT_19873D4900BF",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.proc.ext_task_if.h.layout_assert.1fff6fbfd49f",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.proc.ext_task_if.h.layout_assert.1fff6fbfd49f"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(sizeof(struct lkl_et_lifecycle) == 40 + 25 * 8 && __builtin_offsetof(struct lkl_et_lifecycle, regs) == 40,\n               \"lifecycle\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_PROC_EXT_TASK_IF_H_LAYOUT_ASSERT_1FFF6FBFD49F",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.proc.ext_task_if.h.layout_assert.489b426f3a22",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.proc.ext_task_if.h.layout_assert.489b426f3a22"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(sizeof(struct lkl_et_wait_result) == 320, \"wait result\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_PROC_EXT_TASK_IF_H_LAYOUT_ASSERT_489B426F3A22",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.proc.ext_task_if.h.layout_assert.b4753e023731",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.proc.ext_task_if.h.layout_assert.b4753e023731"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(sizeof(struct lkl_et_siginfo) == 40, \"siginfo\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_PROC_EXT_TASK_IF_H_LAYOUT_ASSERT_B4753E023731",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.vec.ext_user_if.h.layout_assert.7193060cab69",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.vec.ext_user_if.h.layout_assert.7193060cab69"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(__builtin_offsetof(struct lkl_vec_siginfo, address) == 32 && sizeof(struct lkl_vec_siginfo) == 40,\n               \"lkl_external_siginfo layout\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_VEC_EXT_USER_IF_H_LAYOUT_ASSERT_7193060CAB69",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.vec.lkl_vec.h.layout_assert.42b6f37f3200",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.vec.lkl_vec.h.layout_assert.42b6f37f3200"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(sizeof(struct lkl_vec_segemu) == 32, \"lkl_ext_user_segemu layout\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_VEC_LKL_VEC_H_LAYOUT_ASSERT_42B6F37F3200",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.vec.lkl_vec.h.layout_assert.bb573b07d72f",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.vec.lkl_vec.h.layout_assert.bb573b07d72f"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(sizeof(struct lkl_vec_regs) == 25 * 8, \"lkl_ext_user_regs layout\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_VEC_LKL_VEC_H_LAYOUT_ASSERT_BB573B07D72F",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.vec.vec_dispatch.c.layout_assert.fbc9882dddf6",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.core.vec.vec_dispatch.c.layout_assert.fbc9882dddf6"
+      },
+      "invariant": "Compile-local production predicate retained exactly from typed table; not kernel compatibility evidence.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "reason": "Compile-local assertion over production core declarations only; no PS5 live object is observed and runtime returns NOT_IMPLEMENTED.",
+      "measurement_scope": "compile-local",
+      "compile_local": {
+        "operation": "compile_local_assert",
+        "abi": "amd64_lp64",
+        "declaration": "_Static_assert(sizeof(perf) == sizeof(((struct lkl_snap_perf *)0)->entries) + sizeof(((struct lkl_snap_perf *)0)->phase_sum) +\n                   sizeof(((struct lkl_snap_perf *)0)->phase_max) + sizeof(((struct lkl_snap_perf *)0)->phase_hist), \"perf layout\")",
+        "expected": true
+      },
+      "macro": "PS5_CASE_DATA_INLINE_CORE_VEC_VEC_DISPATCH_C_LAYOUT_ASSERT_FBC9882DDDF6",
+      "static_proof": "Production _Static_assert of actual core declaration and native fixture constant; build-time only, never console PASS."
+    },
+    {
+      "id": "inline.core.vec.vec_internal.h.assembly.0c8f8d82fe40",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:inline_curthread / IFACE_SHARED_CURTHREAD",
+      "binding": {
+        "id": "inline.core.vec.vec_internal.h.assembly.0c8f8d82fe40",
+        "offset": 0,
+        "value_semantics": "kernel-mode GS current-thread pointer load at byte offset zero"
+      },
+      "invariant": "Exercise real GS/current-thread identity, balanced kernel nesting or locked process chain; target-owned rights/nameidata fixture verifies returned state.",
+      "setup": "Enter with real user syscall context; use typed native lock/rights/VFS producer for owned live object.",
+      "cleanup": "Balance native critical/pin/lock operations and release all test-owned VFS/rights resources on every path.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_INLINE_CORE_VEC_VEC_INTERNAL_H_ASSEMBLY_0C8F8D82FE40",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.allproc_try_slock",
+        "helpers.sched_pin",
+        "helpers.sched_unpin",
+        "helpers.spinlock_enter",
+        "helpers.spinlock_exit",
+        "helpers.sx_sunlock",
+        "helpers.sys_getpid",
+        "inline.struct.nameidata.ni_vp",
+        "inline.struct.proc.p_children",
+        "inline.struct.proc.p_list",
+        "inline.struct.proc.p_pptr",
+        "inline.struct.proc.p_sibling",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "inline.struct.vnode.v_type",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.vm_page.phys_addr",
+        "kimports.cap_rights_init_",
+        "kimports.crfree",
+        "kimports.crhold",
+        "kimports.critical_enter",
+        "kimports.critical_exit",
+        "loader.PG_ZERO",
+        "loader.curthread",
+        "loader.vm_page_wired",
+        "symbol.allproc",
+        "symbol.allproc_lock",
+        "symbol.proctree_lock"
+      ]
+    },
+    {
+      "id": "inline.sizeof.cap_rights",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.sizeof.cap_rights",
+        "value": 16,
+        "value_semantics": "operational_abi_extent"
+      },
+      "invariant": "Exercise real GS/current-thread identity, balanced kernel nesting or locked process chain; target-owned rights/nameidata fixture verifies returned state.",
+      "setup": "Enter with real user syscall context; use typed native lock/rights/VFS producer for owned live object.",
+      "cleanup": "Balance native critical/pin/lock operations and release all test-owned VFS/rights resources on every path.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_INLINE_SIZEOF_CAP_RIGHTS",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.allproc_try_slock",
+        "helpers.sched_pin",
+        "helpers.sched_unpin",
+        "helpers.spinlock_enter",
+        "helpers.spinlock_exit",
+        "helpers.sx_sunlock",
+        "helpers.sys_getpid",
+        "inline.struct.nameidata.ni_vp",
+        "inline.struct.proc.p_children",
+        "inline.struct.proc.p_list",
+        "inline.struct.proc.p_pptr",
+        "inline.struct.proc.p_sibling",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "inline.struct.vnode.v_type",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.vm_page.phys_addr",
+        "kimports.cap_rights_init_",
+        "kimports.crfree",
+        "kimports.crhold",
+        "kimports.critical_enter",
+        "kimports.critical_exit",
+        "loader.PG_ZERO",
+        "loader.curthread",
+        "loader.vm_page_wired",
+        "symbol.allproc",
+        "symbol.allproc_lock",
+        "symbol.proctree_lock"
+      ]
+    },
+    {
+      "id": "inline.sizeof.moduledata",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.sizeof.moduledata",
+        "value": 24,
+        "value_semantics": "operational_abi_extent"
+      },
+      "invariant": "Native live-object fixture for moduledata needs an independently located owned object and the corresponding operation adapter; a surveyed offset or local mirror cannot pass.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "static_proof": "Production _Static_assert constrains typed configured operand extent to native guarded buffer domain; target sizeof is not observed.",
+      "macro": "PS5_CASE_DATA_INLINE_SIZEOF_MODULEDATA"
+    },
+    {
+      "id": "inline.sizeof.vattr",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.sizeof.vattr",
+        "value": 168,
+        "value_semantics": "operational_abi_extent"
+      },
+      "invariant": "Native live-object fixture for vattr needs an independently located owned object and the corresponding operation adapter; a surveyed offset or local mirror cannot pass.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "static_only",
+      "static_proof": "Production _Static_assert constrains typed configured operand extent to native guarded buffer domain; target sizeof is not observed.",
+      "macro": "PS5_CASE_DATA_INLINE_SIZEOF_VATTR"
+    },
+    {
+      "id": "inline.struct.nameidata.ni_vp",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.struct.nameidata.ni_vp",
+        "offset": 96
+      },
+      "invariant": "Exercise real GS/current-thread identity, balanced kernel nesting or locked process chain; target-owned rights/nameidata fixture verifies returned state.",
+      "setup": "Enter with real user syscall context; use typed native lock/rights/VFS producer for owned live object.",
+      "cleanup": "Balance native critical/pin/lock operations and release all test-owned VFS/rights resources on every path.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_INLINE_STRUCT_NAMEIDATA_NI_VP",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.allproc_try_slock",
+        "helpers.sched_pin",
+        "helpers.sched_unpin",
+        "helpers.spinlock_enter",
+        "helpers.spinlock_exit",
+        "helpers.sx_sunlock",
+        "helpers.sys_getpid",
+        "inline.struct.proc.p_children",
+        "inline.struct.proc.p_list",
+        "inline.struct.proc.p_pptr",
+        "inline.struct.proc.p_sibling",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "inline.struct.vnode.v_type",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.vm_page.phys_addr",
+        "kimports.cap_rights_init_",
+        "kimports.crfree",
+        "kimports.crhold",
+        "kimports.critical_enter",
+        "kimports.critical_exit",
+        "loader.PG_ZERO",
+        "loader.curthread",
+        "loader.vm_page_wired",
+        "symbol.allproc",
+        "symbol.allproc_lock",
+        "symbol.proctree_lock"
+      ]
+    },
+    {
+      "id": "inline.struct.proc.p_children",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.struct.proc.p_children",
+        "offset": 248
+      },
+      "invariant": "Exercise real GS/current-thread identity, balanced kernel nesting or locked process chain; target-owned rights/nameidata fixture verifies returned state.",
+      "setup": "Enter with real user syscall context; use typed native lock/rights/VFS producer for owned live object.",
+      "cleanup": "Balance native critical/pin/lock operations and release all test-owned VFS/rights resources on every path.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_INLINE_STRUCT_PROC_P_CHILDREN",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.allproc_try_slock",
+        "helpers.sched_pin",
+        "helpers.sched_unpin",
+        "helpers.spinlock_enter",
+        "helpers.spinlock_exit",
+        "helpers.sx_sunlock",
+        "helpers.sys_getpid",
+        "inline.struct.nameidata.ni_vp",
+        "inline.struct.proc.p_list",
+        "inline.struct.proc.p_pptr",
+        "inline.struct.proc.p_sibling",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "inline.struct.vnode.v_type",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.vm_page.phys_addr",
+        "kimports.cap_rights_init_",
+        "kimports.crfree",
+        "kimports.crhold",
+        "kimports.critical_enter",
+        "kimports.critical_exit",
+        "loader.PG_ZERO",
+        "loader.curthread",
+        "loader.vm_page_wired",
+        "symbol.allproc",
+        "symbol.allproc_lock",
+        "symbol.proctree_lock"
+      ]
+    },
+    {
+      "id": "inline.struct.proc.p_list",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.struct.proc.p_list",
+        "offset": 0
+      },
+      "invariant": "Exercise real GS/current-thread identity, balanced kernel nesting or locked process chain; target-owned rights/nameidata fixture verifies returned state.",
+      "setup": "Enter with real user syscall context; use typed native lock/rights/VFS producer for owned live object.",
+      "cleanup": "Balance native critical/pin/lock operations and release all test-owned VFS/rights resources on every path.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_INLINE_STRUCT_PROC_P_LIST",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.allproc_try_slock",
+        "helpers.sched_pin",
+        "helpers.sched_unpin",
+        "helpers.spinlock_enter",
+        "helpers.spinlock_exit",
+        "helpers.sx_sunlock",
+        "helpers.sys_getpid",
+        "inline.struct.nameidata.ni_vp",
+        "inline.struct.proc.p_children",
+        "inline.struct.proc.p_pptr",
+        "inline.struct.proc.p_sibling",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "inline.struct.vnode.v_type",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.vm_page.phys_addr",
+        "kimports.cap_rights_init_",
+        "kimports.crfree",
+        "kimports.crhold",
+        "kimports.critical_enter",
+        "kimports.critical_exit",
+        "loader.PG_ZERO",
+        "loader.curthread",
+        "loader.vm_page_wired",
+        "symbol.allproc",
+        "symbol.allproc_lock",
+        "symbol.proctree_lock"
+      ]
+    },
+    {
+      "id": "inline.struct.proc.p_pptr",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.struct.proc.p_pptr",
+        "offset": 224
+      },
+      "invariant": "Exercise real GS/current-thread identity, balanced kernel nesting or locked process chain; target-owned rights/nameidata fixture verifies returned state.",
+      "setup": "Enter with real user syscall context; use typed native lock/rights/VFS producer for owned live object.",
+      "cleanup": "Balance native critical/pin/lock operations and release all test-owned VFS/rights resources on every path.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_INLINE_STRUCT_PROC_P_PPTR",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.allproc_try_slock",
+        "helpers.sched_pin",
+        "helpers.sched_unpin",
+        "helpers.spinlock_enter",
+        "helpers.spinlock_exit",
+        "helpers.sx_sunlock",
+        "helpers.sys_getpid",
+        "inline.struct.nameidata.ni_vp",
+        "inline.struct.proc.p_children",
+        "inline.struct.proc.p_list",
+        "inline.struct.proc.p_sibling",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "inline.struct.vnode.v_type",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.vm_page.phys_addr",
+        "kimports.cap_rights_init_",
+        "kimports.crfree",
+        "kimports.crhold",
+        "kimports.critical_enter",
+        "kimports.critical_exit",
+        "loader.PG_ZERO",
+        "loader.curthread",
+        "loader.vm_page_wired",
+        "symbol.allproc",
+        "symbol.allproc_lock",
+        "symbol.proctree_lock"
+      ]
+    },
+    {
+      "id": "inline.struct.proc.p_sibling",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.struct.proc.p_sibling",
+        "offset": 232
+      },
+      "invariant": "Exercise real GS/current-thread identity, balanced kernel nesting or locked process chain; target-owned rights/nameidata fixture verifies returned state.",
+      "setup": "Enter with real user syscall context; use typed native lock/rights/VFS producer for owned live object.",
+      "cleanup": "Balance native critical/pin/lock operations and release all test-owned VFS/rights resources on every path.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_INLINE_STRUCT_PROC_P_SIBLING",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.allproc_try_slock",
+        "helpers.sched_pin",
+        "helpers.sched_unpin",
+        "helpers.spinlock_enter",
+        "helpers.spinlock_exit",
+        "helpers.sx_sunlock",
+        "helpers.sys_getpid",
+        "inline.struct.nameidata.ni_vp",
+        "inline.struct.proc.p_children",
+        "inline.struct.proc.p_list",
+        "inline.struct.proc.p_pptr",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "inline.struct.vnode.v_type",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.vm_page.phys_addr",
+        "kimports.cap_rights_init_",
+        "kimports.crfree",
+        "kimports.crhold",
+        "kimports.critical_enter",
+        "kimports.critical_exit",
+        "loader.PG_ZERO",
+        "loader.curthread",
+        "loader.vm_page_wired",
+        "symbol.allproc",
+        "symbol.allproc_lock",
+        "symbol.proctree_lock"
+      ]
+    },
+    {
+      "id": "inline.struct.thread.td_critnest",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.struct.thread.td_critnest",
+        "offset": 1148
+      },
+      "invariant": "Exercise real GS/current-thread identity, balanced kernel nesting or locked process chain; target-owned rights/nameidata fixture verifies returned state.",
+      "setup": "Enter with real user syscall context; use typed native lock/rights/VFS producer for owned live object.",
+      "cleanup": "Balance native critical/pin/lock operations and release all test-owned VFS/rights resources on every path.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_INLINE_STRUCT_THREAD_TD_CRITNEST",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.allproc_try_slock",
+        "helpers.sched_pin",
+        "helpers.sched_unpin",
+        "helpers.spinlock_enter",
+        "helpers.spinlock_exit",
+        "helpers.sx_sunlock",
+        "helpers.sys_getpid",
+        "inline.struct.nameidata.ni_vp",
+        "inline.struct.proc.p_children",
+        "inline.struct.proc.p_list",
+        "inline.struct.proc.p_pptr",
+        "inline.struct.proc.p_sibling",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "inline.struct.vnode.v_type",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.vm_page.phys_addr",
+        "kimports.cap_rights_init_",
+        "kimports.crfree",
+        "kimports.crhold",
+        "kimports.critical_enter",
+        "kimports.critical_exit",
+        "loader.PG_ZERO",
+        "loader.curthread",
+        "loader.vm_page_wired",
+        "symbol.allproc",
+        "symbol.allproc_lock",
+        "symbol.proctree_lock"
+      ]
+    },
+    {
+      "id": "inline.struct.thread.td_intr_nesting_level",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.struct.thread.td_intr_nesting_level",
+        "offset": 312
+      },
+      "invariant": "Exercise real GS/current-thread identity, balanced kernel nesting or locked process chain; target-owned rights/nameidata fixture verifies returned state.",
+      "setup": "Enter with real user syscall context; use typed native lock/rights/VFS producer for owned live object.",
+      "cleanup": "Balance native critical/pin/lock operations and release all test-owned VFS/rights resources on every path.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_INLINE_STRUCT_THREAD_TD_INTR_NESTING_LEVEL",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.allproc_try_slock",
+        "helpers.sched_pin",
+        "helpers.sched_unpin",
+        "helpers.spinlock_enter",
+        "helpers.spinlock_exit",
+        "helpers.sx_sunlock",
+        "helpers.sys_getpid",
+        "inline.struct.nameidata.ni_vp",
+        "inline.struct.proc.p_children",
+        "inline.struct.proc.p_list",
+        "inline.struct.proc.p_pptr",
+        "inline.struct.proc.p_sibling",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "inline.struct.vnode.v_type",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.vm_page.phys_addr",
+        "kimports.cap_rights_init_",
+        "kimports.crfree",
+        "kimports.crhold",
+        "kimports.critical_enter",
+        "kimports.critical_exit",
+        "loader.PG_ZERO",
+        "loader.curthread",
+        "loader.vm_page_wired",
+        "symbol.allproc",
+        "symbol.allproc_lock",
+        "symbol.proctree_lock"
+      ]
+    },
+    {
+      "id": "inline.struct.thread.td_md",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.struct.thread.td_md",
+        "offset": 1152
+      },
+      "invariant": "Exercise real GS/current-thread identity, balanced kernel nesting or locked process chain; target-owned rights/nameidata fixture verifies returned state.",
+      "setup": "Enter with real user syscall context; use typed native lock/rights/VFS producer for owned live object.",
+      "cleanup": "Balance native critical/pin/lock operations and release all test-owned VFS/rights resources on every path.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_INLINE_STRUCT_THREAD_TD_MD",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.allproc_try_slock",
+        "helpers.sched_pin",
+        "helpers.sched_unpin",
+        "helpers.spinlock_enter",
+        "helpers.spinlock_exit",
+        "helpers.sx_sunlock",
+        "helpers.sys_getpid",
+        "inline.struct.nameidata.ni_vp",
+        "inline.struct.proc.p_children",
+        "inline.struct.proc.p_list",
+        "inline.struct.proc.p_pptr",
+        "inline.struct.proc.p_sibling",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "inline.struct.vnode.v_type",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.vm_page.phys_addr",
+        "kimports.cap_rights_init_",
+        "kimports.crfree",
+        "kimports.crhold",
+        "kimports.critical_enter",
+        "kimports.critical_exit",
+        "loader.PG_ZERO",
+        "loader.curthread",
+        "loader.vm_page_wired",
+        "symbol.allproc",
+        "symbol.allproc_lock",
+        "symbol.proctree_lock"
+      ]
+    },
+    {
+      "id": "inline.struct.thread.td_pinned",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.struct.thread.td_pinned",
+        "offset": 316
+      },
+      "invariant": "Exercise real GS/current-thread identity, balanced kernel nesting or locked process chain; target-owned rights/nameidata fixture verifies returned state.",
+      "setup": "Enter with real user syscall context; use typed native lock/rights/VFS producer for owned live object.",
+      "cleanup": "Balance native critical/pin/lock operations and release all test-owned VFS/rights resources on every path.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_INLINE_STRUCT_THREAD_TD_PINNED",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.allproc_try_slock",
+        "helpers.sched_pin",
+        "helpers.sched_unpin",
+        "helpers.spinlock_enter",
+        "helpers.spinlock_exit",
+        "helpers.sx_sunlock",
+        "helpers.sys_getpid",
+        "inline.struct.nameidata.ni_vp",
+        "inline.struct.proc.p_children",
+        "inline.struct.proc.p_list",
+        "inline.struct.proc.p_pptr",
+        "inline.struct.proc.p_sibling",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "inline.struct.vnode.v_type",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.vm_page.phys_addr",
+        "kimports.cap_rights_init_",
+        "kimports.crfree",
+        "kimports.crhold",
+        "kimports.critical_enter",
+        "kimports.critical_exit",
+        "loader.PG_ZERO",
+        "loader.curthread",
+        "loader.vm_page_wired",
+        "symbol.allproc",
+        "symbol.allproc_lock",
+        "symbol.proctree_lock"
+      ]
+    },
+    {
+      "id": "inline.struct.thread.td_realucred",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.struct.thread.td_realucred",
+        "offset": 320
+      },
+      "invariant": "Exercise real GS/current-thread identity, balanced kernel nesting or locked process chain; target-owned rights/nameidata fixture verifies returned state.",
+      "setup": "Enter with real user syscall context; use typed native lock/rights/VFS producer for owned live object.",
+      "cleanup": "Balance native critical/pin/lock operations and release all test-owned VFS/rights resources on every path.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_INLINE_STRUCT_THREAD_TD_REALUCRED",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.allproc_try_slock",
+        "helpers.sched_pin",
+        "helpers.sched_unpin",
+        "helpers.spinlock_enter",
+        "helpers.spinlock_exit",
+        "helpers.sx_sunlock",
+        "helpers.sys_getpid",
+        "inline.struct.nameidata.ni_vp",
+        "inline.struct.proc.p_children",
+        "inline.struct.proc.p_list",
+        "inline.struct.proc.p_pptr",
+        "inline.struct.proc.p_sibling",
+        "inline.struct.thread.td_uretoff",
+        "inline.struct.vnode.v_type",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.vm_page.phys_addr",
+        "kimports.cap_rights_init_",
+        "kimports.crfree",
+        "kimports.crhold",
+        "kimports.critical_enter",
+        "kimports.critical_exit",
+        "loader.PG_ZERO",
+        "loader.curthread",
+        "loader.vm_page_wired",
+        "symbol.allproc",
+        "symbol.allproc_lock",
+        "symbol.proctree_lock"
+      ]
+    },
+    {
+      "id": "inline.struct.thread.td_uretoff",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.struct.thread.td_uretoff",
+        "offset": 1032
+      },
+      "invariant": "Exercise real GS/current-thread identity, balanced kernel nesting or locked process chain; target-owned rights/nameidata fixture verifies returned state.",
+      "setup": "Enter with real user syscall context; use typed native lock/rights/VFS producer for owned live object.",
+      "cleanup": "Balance native critical/pin/lock operations and release all test-owned VFS/rights resources on every path.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_INLINE_STRUCT_THREAD_TD_URETOFF",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.allproc_try_slock",
+        "helpers.sched_pin",
+        "helpers.sched_unpin",
+        "helpers.spinlock_enter",
+        "helpers.spinlock_exit",
+        "helpers.sx_sunlock",
+        "helpers.sys_getpid",
+        "inline.struct.nameidata.ni_vp",
+        "inline.struct.proc.p_children",
+        "inline.struct.proc.p_list",
+        "inline.struct.proc.p_pptr",
+        "inline.struct.proc.p_sibling",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.vnode.v_type",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.vm_page.phys_addr",
+        "kimports.cap_rights_init_",
+        "kimports.crfree",
+        "kimports.crhold",
+        "kimports.critical_enter",
+        "kimports.critical_exit",
+        "loader.PG_ZERO",
+        "loader.curthread",
+        "loader.vm_page_wired",
+        "symbol.allproc",
+        "symbol.allproc_lock",
+        "symbol.proctree_lock"
+      ]
+    },
+    {
+      "id": "inline.struct.vattr.va_size",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.struct.vattr.va_size",
+        "offset": 32
+      },
+      "invariant": "Native live-object fixture for va_size needs an independently located owned object and the corresponding operation adapter; a surveyed offset or local mirror cannot pass.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "NOT_IMPLEMENTED",
+      "reason": "helpers.vn_lock (unproven): Raw0x6ca6c0 is a proposed vnode-lock candidate; exact consumed arguments, retry flags and lock ownership/return ABI are not established in this ledger.",
+      "prerequisite_ids": [
+        "helpers.vn_lock"
+      ]
+    },
+    {
+      "id": "inline.struct.vm_page.flags",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.struct.vm_page.flags",
+        "offset": 98
+      },
+      "invariant": "Wrong typed flags offset fails against independently disassembled allocator PG_ZERO writer before mapping or mutation; native allocator sets the bit on an owned ZERO page and a mapped 16-KiB independent byte scan proves zero contents.",
+      "setup": "Allocate one real objectless wired 16-KiB ZERO page using proven non-waiting native allocator; observe independently typed allocator field and map it only after the guard.",
+      "cleanup": "Under owned page stripe lock clear canonical PG_ZERO bit at independently disassembled field; remove mapping/PTEs, release KVA, balance unwire and free descriptor.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_INLINE_STRUCT_VM_PAGE_FLAGS",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "supporting_bindings": [
+        "helpers.PTE_FOR_VA",
+        "helpers.allproc_try_slock",
+        "helpers.kernel_pmap",
+        "helpers.pmap_kextract",
+        "helpers.ptslot",
+        "helpers.sched_pin",
+        "helpers.sched_unpin",
+        "helpers.spinlock_enter",
+        "helpers.spinlock_exit",
+        "helpers.sx_sunlock",
+        "helpers.sys_getpid",
+        "helpers.vm_page_allocator_zero_flags_field",
+        "helpers.vm_page_lock_stripes",
+        "inline.struct.nameidata.ni_vp",
+        "inline.struct.proc.p_children",
+        "inline.struct.proc.p_list",
+        "inline.struct.proc.p_pptr",
+        "inline.struct.proc.p_sibling",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "inline.struct.vnode.v_type",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.vm_page.phys_addr",
+        "kimports.PHYS_TO_VM_PAGE",
+        "kimports.cap_rights_init_",
+        "kimports.crfree",
+        "kimports.crhold",
+        "kimports.critical_enter",
+        "kimports.critical_exit",
+        "kimports.kva_alloc",
+        "kimports.kva_free",
+        "kimports.pmap_enter",
+        "kimports.pmap_protect",
+        "kimports.pmap_qenter",
+        "kimports.pmap_qremove",
+        "kimports.pmap_remove",
+        "loader.PG_ZERO",
+        "loader.curthread",
+        "loader.pmap_zero_page",
+        "loader.vm_page_alloc_contig",
+        "loader.vm_page_free",
+        "loader.vm_page_lock",
+        "loader.vm_page_unlock",
+        "loader.vm_page_unwire",
+        "loader.vm_page_wired",
+        "symbol.allproc",
+        "symbol.allproc_lock",
+        "symbol.proctree_lock"
+      ]
+    },
+    {
+      "id": "inline.struct.vm_page.wire_count",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.struct.vm_page.wire_count",
+        "offset": 88
+      },
+      "invariant": "Owned wired page: typed physical field agrees with independently translated page descriptor and live mapped PA; typed wire counter transitions 1 to 0 through balanced native unwire before free.",
+      "setup": "Allocate one objectless wired native 16-KiB page; reserve and map one owned target KVA page; never install module callbacks.",
+      "cleanup": "Remove all four hardware PTEs before releasing KVA; balance page stripe lock, unwind wire count to zero, and free the owned page on every path.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_INLINE_STRUCT_VM_PAGE_WIRE_COUNT",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "supporting_bindings": [
+        "helpers.PTE_FOR_VA",
+        "helpers.allproc_try_slock",
+        "helpers.kernel_pmap",
+        "helpers.pmap_kextract",
+        "helpers.ptslot",
+        "helpers.sched_pin",
+        "helpers.sched_unpin",
+        "helpers.spinlock_enter",
+        "helpers.spinlock_exit",
+        "helpers.sx_sunlock",
+        "helpers.sys_getpid",
+        "helpers.vm_page_lock_stripes",
+        "inline.struct.nameidata.ni_vp",
+        "inline.struct.proc.p_children",
+        "inline.struct.proc.p_list",
+        "inline.struct.proc.p_pptr",
+        "inline.struct.proc.p_sibling",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "inline.struct.vnode.v_type",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.vm_page.phys_addr",
+        "kimports.PHYS_TO_VM_PAGE",
+        "kimports.cap_rights_init_",
+        "kimports.crfree",
+        "kimports.crhold",
+        "kimports.critical_enter",
+        "kimports.critical_exit",
+        "kimports.kva_alloc",
+        "kimports.kva_free",
+        "kimports.pmap_enter",
+        "kimports.pmap_protect",
+        "kimports.pmap_qenter",
+        "kimports.pmap_qremove",
+        "kimports.pmap_remove",
+        "loader.PG_ZERO",
+        "loader.curthread",
+        "loader.pmap_zero_page",
+        "loader.vm_page_alloc_contig",
+        "loader.vm_page_free",
+        "loader.vm_page_lock",
+        "loader.vm_page_unlock",
+        "loader.vm_page_unwire",
+        "loader.vm_page_wired",
+        "symbol.allproc",
+        "symbol.allproc_lock",
+        "symbol.proctree_lock"
+      ]
+    },
+    {
+      "id": "inline.struct.vnode.v_type",
+      "kind": "inline",
+      "native_fixture": "kmod/lkl_ifacetest/iface_inline.c:iface_run_inline",
+      "binding": {
+        "id": "inline.struct.vnode.v_type",
+        "offset": 468
+      },
+      "invariant": "Exercise real GS/current-thread identity, balanced kernel nesting or locked process chain; target-owned rights/nameidata fixture verifies returned state.",
+      "setup": "Enter with real user syscall context; use typed native lock/rights/VFS producer for owned live object.",
+      "cleanup": "Balance native critical/pin/lock operations and release all test-owned VFS/rights resources on every path.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_INLINE_STRUCT_VNODE_V_TYPE",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.allproc_try_slock",
+        "helpers.sched_pin",
+        "helpers.sched_unpin",
+        "helpers.spinlock_enter",
+        "helpers.spinlock_exit",
+        "helpers.sx_sunlock",
+        "helpers.sys_getpid",
+        "inline.struct.nameidata.ni_vp",
+        "inline.struct.proc.p_children",
+        "inline.struct.proc.p_list",
+        "inline.struct.proc.p_pptr",
+        "inline.struct.proc.p_sibling",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.vm_page.phys_addr",
+        "kimports.cap_rights_init_",
+        "kimports.crfree",
+        "kimports.crhold",
+        "kimports.critical_enter",
+        "kimports.critical_exit",
+        "loader.PG_ZERO",
+        "loader.curthread",
+        "loader.vm_page_wired",
+        "symbol.allproc",
+        "symbol.allproc_lock",
+        "symbol.proctree_lock"
+      ]
+    }
+  ],
+  "requires_families": [
+    "function_socket",
+    "function_file_vfs",
+    "function_misc",
+    "data_symbols",
+    "layout_entry",
+    "layout_constants_sizes",
+    "function_vm"
+  ]
+}

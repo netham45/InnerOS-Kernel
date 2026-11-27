@@ -1,0 +1,69 @@
+From: Guard-free loader placement
+Subject: [PATCH] ext-user: reject ELF map errors and avoid eagerly populating the temporary ELF tail
+
+Reserve ET_DYN address space with an inaccessible anonymous mapping before
+replacing its first PT_LOAD with the file. The reservation is temporary and
+is removed before a guest executes; it must not eagerly fault the last BSS
+page past EOF. Reject negative errno values even though LKL TASK_SIZE is
+ULONG_MAX.
+
+---
+diff --git a/fs/binfmt_elf.c b/fs/binfmt_elf.c
+index 549ba09..58a70ab 100644
+--- a/fs/binfmt_elf.c
++++ b/fs/binfmt_elf.c
+@@ -112,7 +112,7 @@ static struct linux_binfmt elf_format = {
+ #endif
+ };
+ 
+-#define BAD_ADDR(x) (unlikely((unsigned long)(x) >= TASK_SIZE))
++#define BAD_ADDR(x) (unlikely(IS_ERR_VALUE(x) || (unsigned long)(x) >= TASK_SIZE))
+ 
+ /*
+  * We need to explicitly zero any trailing portion of the page that follows
+@@ -382,12 +382,41 @@ static unsigned long elf_map(struct file *filep, unsigned long addr,
+ 	*/
+ 	if (total_size) {
+ 		total_size = ELF_PAGEALIGN(total_size);
+-		map_addr = vm_mmap(filep, addr, total_size, prot, type, off);
+-		if (!BAD_ADDR(map_addr))
+-			vm_munmap(map_addr+size, total_size-size);
++#ifdef CONFIG_LKL_EXT_USER
++		if (lkl_ext_user_mm_managed(current->mm)) {
++			unsigned long reserved;
++
++			/*
++			 * The final PT_LOAD may end beyond the file (BSS). A
++			 * full-size file mapping would eagerly populate its
++			 * invalid EOF page before elf_map unmaps that tail.
++			 * Reserve only the address range, then commit the
++			 * real first segment at its final address.
++			 */
++			reserved = vm_mmap(NULL, addr, total_size, PROT_NONE,
++					   MAP_PRIVATE | MAP_ANONYMOUS |
++					   (type & (MAP_FIXED | MAP_FIXED_NOREPLACE)),
++					   0);
++			if (BAD_ADDR(reserved))
++				return reserved;
++			map_addr = vm_mmap(filep, reserved, size, prot,
++					   (type | MAP_FIXED) &
++					   ~MAP_FIXED_NOREPLACE, off);
++			if (map_addr != reserved) {
++				vm_munmap(reserved, total_size);
++				return BAD_ADDR(map_addr) ? map_addr : -EINVAL;
++			}
++			vm_munmap(reserved + size, total_size - size);
++		} else
++#endif
++		{
++			map_addr = vm_mmap(filep, addr, total_size, prot, type,
++					   off);
++			if (!BAD_ADDR(map_addr))
++				vm_munmap(map_addr + size, total_size - size);
++		}
+ 	} else
+ 		map_addr = vm_mmap(filep, addr, size, prot, type, off);
+-
+ 	if ((type & MAP_FIXED_NOREPLACE) &&
+ 	    PTR_ERR((void *)map_addr) == -EEXIST)
+ 		pr_info("%d (%s): Uhuuh, elf segment at %px requested but the memory is mapped already\n",

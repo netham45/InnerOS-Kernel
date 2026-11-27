@@ -1,0 +1,408 @@
+diff --git a/arch/lkl/kernel/ext_user/entry.c b/arch/lkl/kernel/ext_user/entry.c
+--- a/arch/lkl/kernel/ext_user/entry.c
++++ b/arch/lkl/kernel/ext_user/entry.c
+@@ -248,6 +248,7 @@
+ 	task->thread.ext_user_task = handle;
+ 	if (!READ_ONCE(task->exit_state))
+ 		switch_to_host_task(task);
++	lkl_ext_user_uaccess_reset();
+ 	lkl_ext_init_xstate(&task->thread);
+ 	return 0;
+ }
+@@ -255,6 +256,7 @@
+ void lkl_ext_user_end(struct lkl_external_task *handle)
+ {
+ 	struct task_struct *task = lkl_ext_user_task_struct(handle);
++	lkl_ext_user_uaccess_reset();
+ 
+ 	if (task) {
+ 		task->thread.ext_user_active = false;
+diff --git a/arch/lkl/kernel/ext_user/uaccess.c b/arch/lkl/kernel/ext_user/uaccess.c
+--- a/arch/lkl/kernel/ext_user/uaccess.c
++++ b/arch/lkl/kernel/ext_user/uaccess.c
+@@ -210,6 +210,153 @@
+ 	mmap_read_unlock(mapped->mm);
+ }
+ 
++/* One LKL CPU can execute external uaccess at a time. The entry/exit reset
++ * bounds this mapping to one task and one stop; notifier generation detects
++ * PTE replacement even while the page reference itself remains valid. */
++static struct {
++	struct task_struct *task;
++	struct mm_struct *mm;
++	struct page *page;
++	void *address;
++	unsigned long base;
++	u64 generation;
++	bool writable;
++	bool dirty;
++} lkl_uaccess_cache;
++
++void lkl_ext_user_uaccess_reset(void)
++{
++	struct page *page = lkl_uaccess_cache.page;
++	bool dirty = lkl_uaccess_cache.dirty;
++
++	if (!page)
++		return;
++	/* Dirty accounting and release may sleep. Never expose stale state to
++	 * another task that acquires the CPU while this caller is suspended. */
++	memset(&lkl_uaccess_cache, 0, sizeof(lkl_uaccess_cache));
++	if (dirty)
++		set_page_dirty_lock(page);
++	else
++		mark_page_accessed(page);
++	kunmap(page);
++	put_page(page);
++}
++
++static void *lkl_ext_user_cached_address(struct mm_struct *mm,
++					unsigned long address, bool write)
++{
++	struct lkl_ext_user_page mapped;
++	u64 generation = lkl_ext_user_uaccess_generation(mm);
++	void *kaddr;
++
++	if (lkl_uaccess_cache.page &&
++	    lkl_uaccess_cache.task == current && lkl_uaccess_cache.mm == mm &&
++	    lkl_uaccess_cache.base == (address & PAGE_MASK) &&
++	    lkl_uaccess_cache.generation == generation &&
++	    (!write || lkl_uaccess_cache.writable)) {
++		lkl_uaccess_cache.dirty |= write;
++		return (char *)lkl_uaccess_cache.address + offset_in_page(address);
++	}
++	lkl_ext_user_uaccess_reset();
++retry:
++	if (lkl_ext_user_map_page(mm, address, write, false, true, false,
++				  &mapped))
++		return NULL;
++	generation = lkl_ext_user_uaccess_generation(mm);
++	kunmap_local(mapped.address);
++	mmap_read_unlock(mm);
++	kaddr = kmap(mapped.page);
++	/* map_page and kmap may sleep, letting another task replace the cache. */
++	lkl_ext_user_uaccess_reset();
++	if (generation != lkl_ext_user_uaccess_generation(mm)) {
++		kunmap(mapped.page);
++		put_page(mapped.page);
++		goto retry;
++	}
++	lkl_uaccess_cache.task = current;
++	lkl_uaccess_cache.mm = mm;
++	lkl_uaccess_cache.page = mapped.page;
++	lkl_uaccess_cache.address = kaddr;
++	lkl_uaccess_cache.base = address & PAGE_MASK;
++	lkl_uaccess_cache.generation = generation;
++	lkl_uaccess_cache.writable = write;
++	lkl_uaccess_cache.dirty = write;
++	return (char *)kaddr + offset_in_page(address);
++}
++
++/* Returns a mapped contiguous prefix ending at a page boundary. */
++static void *lkl_ext_user_cached_chunk(struct mm_struct *mm,
++				      unsigned long address, bool write,
++				      unsigned long *length)
++{
++	void *ptr;
++
++	if (!lkl_ext_user_range_ok(address, 1))
++		return NULL;
++	ptr = lkl_ext_user_cached_address(mm, address, write);
++	if (ptr)
++		*length = min(*length, PAGE_SIZE - offset_in_page(address));
++	return ptr;
++}
++
++long lkl_ext_user_strncpy_from_user(char *dst, const char __user *src,
++				   long count)
++{
++	unsigned long cursor = (unsigned long)src;
++	unsigned long done = 0;
++
++	while (done < count) {
++		unsigned long chunk;
++		const char *mapped, *end;
++
++		if (cursor >= LKL_EXT_USER_TASK_SIZE)
++			return -EFAULT;
++		chunk = min_t(unsigned long, count - done,
++			      LKL_EXT_USER_TASK_SIZE - cursor);
++		mapped = lkl_ext_user_cached_chunk(current->mm, cursor, false,
++						  &chunk);
++		if (!mapped)
++			return -EFAULT;
++		end = memchr(mapped, 0, chunk);
++		if (end) {
++			unsigned long length = end - mapped;
++
++			memcpy(dst + done, mapped, length + 1);
++			return done + length;
++		}
++		memcpy(dst + done, mapped, chunk);
++		cursor += chunk;
++		done += chunk;
++	}
++	return done;
++}
++
++long lkl_ext_user_strnlen_user(const char __user *src, long count)
++{
++	unsigned long cursor = (unsigned long)src;
++	unsigned long done = 0;
++
++	while (done < count) {
++		unsigned long chunk;
++		const char *mapped, *end;
++
++		if (cursor >= LKL_EXT_USER_TASK_SIZE)
++			return 0;
++		chunk = min_t(unsigned long, count - done,
++			      LKL_EXT_USER_TASK_SIZE - cursor);
++		mapped = lkl_ext_user_cached_chunk(current->mm, cursor, false,
++						  &chunk);
++		if (!mapped)
++			return 0;
++		end = memchr(mapped, 0, chunk);
++		if (end)
++			return done + (end - mapped) + 1;
++		cursor += chunk;
++		done += chunk;
++	}
++	return count + 1;
++}
++
+ static unsigned long
+ lkl_ext_user_copy_from_mm(struct mm_struct *mm, void *to,
+ 			  unsigned long from, unsigned long n)
+@@ -225,11 +372,19 @@
+ 		unsigned long offset = offset_in_page(from);
+ 		unsigned long chunk = min(left, PAGE_SIZE - offset);
+ 
+-		if (lkl_ext_user_map_page(mm, from, false, false, !atomic,
+-					  atomic, &mapped))
+-			break;
+-		memcpy(to, (char *)mapped.address + offset, chunk);
+-		lkl_ext_user_unmap_page(&mapped, false);
++		if (lkl_ext_user_active() && !atomic) {
++			void *source = lkl_ext_user_cached_address(mm, from, false);
++
++			if (!source)
++				break;
++			memcpy(to, source, chunk);
++		} else {
++			if (lkl_ext_user_map_page(mm, from, false, false,
++						  !atomic, atomic, &mapped))
++				break;
++			memcpy(to, (char *)mapped.address + offset, chunk);
++			lkl_ext_user_unmap_page(&mapped, false);
++		}
+ 		to = (char *)to + chunk;
+ 		from += chunk;
+ 		left -= chunk;
+@@ -324,11 +479,20 @@
+ 		unsigned long offset = offset_in_page(to);
+ 		unsigned long chunk = min(left, PAGE_SIZE - offset);
+ 
+-		if (lkl_ext_user_map_page(mm, to, true, false, !atomic,
+-					  atomic, &mapped))
+-			break;
+-		memcpy((char *)mapped.address + offset, from, chunk);
+-		lkl_ext_user_unmap_page(&mapped, true);
++		if (lkl_ext_user_active() && !atomic) {
++			void *destination =
++				lkl_ext_user_cached_address(mm, to, true);
++
++			if (!destination)
++				break;
++			memcpy(destination, from, chunk);
++		} else {
++			if (lkl_ext_user_map_page(mm, to, true, false, !atomic,
++						  atomic, &mapped))
++				break;
++			memcpy((char *)mapped.address + offset, from, chunk);
++			lkl_ext_user_unmap_page(&mapped, true);
++		}
+ 		from = (const char *)from + chunk;
+ 		to += chunk;
+ 		left -= chunk;
+@@ -390,11 +554,20 @@
+ 		unsigned long offset = offset_in_page(address);
+ 		unsigned long chunk = min(left, PAGE_SIZE - offset);
+ 
+-		if (lkl_ext_user_map_page(mm, address, true, false, !atomic,
+-					  atomic, &mapped))
+-			break;
+-		memset((char *)mapped.address + offset, 0, chunk);
+-		lkl_ext_user_unmap_page(&mapped, true);
++		if (lkl_ext_user_active() && !atomic) {
++			void *destination =
++				lkl_ext_user_cached_address(mm, address, true);
++
++			if (!destination)
++				break;
++			memset(destination, 0, chunk);
++		} else {
++			if (lkl_ext_user_map_page(mm, address, true, false,
++						  !atomic, atomic, &mapped))
++				break;
++			memset((char *)mapped.address + offset, 0, chunk);
++			lkl_ext_user_unmap_page(&mapped, true);
++		}
+ 		address += chunk;
+ 		left -= chunk;
+ 	}
+@@ -727,6 +900,93 @@
+ 	mmput(mm);
+ }
+ 
++static void lkl_uaccess_string_boundary_test(struct kunit *test)
++{
++	struct lkl_uaccess_test_context *ctx = test->priv;
++	static const char text[] = "page boundary";
++	unsigned long start = ctx->address + PAGE_SIZE - 5;
++	unsigned long second;
++	bool active = current->thread.ext_user_active;
++	char output[sizeof(text)] = {};
++
++	kthread_use_mm(ctx->mm);
++	second = vm_mmap(NULL, ctx->address + PAGE_SIZE, PAGE_SIZE,
++			 PROT_READ | PROT_WRITE,
++			 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, 0);
++	if (IS_ERR_VALUE(second)) {
++		KUNIT_FAIL(test, "second-page mmap failed: %ld", (long)second);
++		kthread_unuse_mm(ctx->mm);
++		return;
++	}
++	KUNIT_EXPECT_EQ(test, lkl_ext_user_copy_to_mm(ctx->mm, start,
++				     text, sizeof(text)), 0UL);
++	current->thread.ext_user_active = true;
++	KUNIT_EXPECT_EQ(test,
++		lkl_ext_user_strncpy_from_user(output, (void __user *)start,
++					      sizeof(output)), (long)strlen(text));
++	KUNIT_EXPECT_MEMEQ(test, output, text, sizeof(text));
++	KUNIT_EXPECT_EQ(test,
++		lkl_ext_user_strnlen_user((void __user *)start,
++					 sizeof(output)), (long)sizeof(text));
++	lkl_ext_user_uaccess_reset();
++	current->thread.ext_user_active = active;
++	KUNIT_EXPECT_EQ(test, vm_munmap(second, PAGE_SIZE), 0);
++	kthread_unuse_mm(ctx->mm);
++}
++
++static void lkl_uaccess_string_fault_test(struct kunit *test)
++{
++	struct lkl_uaccess_test_context *ctx = test->priv;
++	unsigned long start = ctx->address + PAGE_SIZE - 2;
++	bool active = current->thread.ext_user_active;
++	char output[8] = {};
++	static const char text[2] = { 'a', 'b' };
++
++	kthread_use_mm(ctx->mm);
++	KUNIT_EXPECT_EQ(test, lkl_ext_user_copy_to_mm(ctx->mm, start,
++				     text, sizeof(text)), 0UL);
++	current->thread.ext_user_active = true;
++	KUNIT_EXPECT_EQ(test,
++		lkl_ext_user_strncpy_from_user(output, (void __user *)start,
++					      sizeof(output)), (long)-EFAULT);
++	KUNIT_EXPECT_EQ(test,
++		lkl_ext_user_strnlen_user((void __user *)start,
++					 sizeof(output)), 0L);
++	KUNIT_EXPECT_MEMEQ(test, output, text, sizeof(text));
++	lkl_ext_user_uaccess_reset();
++	current->thread.ext_user_active = active;
++	kthread_unuse_mm(ctx->mm);
++}
++
++static void lkl_uaccess_generation_test(struct kunit *test)
++{
++	struct lkl_uaccess_test_context *ctx = test->priv;
++	bool active = current->thread.ext_user_active;
++	u8 value = 42, observed = 0;
++	struct page *first;
++
++	kthread_use_mm(ctx->mm);
++	current->thread.ext_user_active = true;
++	KUNIT_EXPECT_EQ(test, lkl_ext_user_copy_to_mm(ctx->mm, ctx->address,
++				     &value, sizeof(value)), 0UL);
++	first = lkl_uaccess_cache.page;
++	KUNIT_EXPECT_NOT_NULL(test, first);
++	if (first) {
++		/* Simulate a notifier increment between two calls. */
++		lkl_uaccess_cache.generation--;
++		KUNIT_EXPECT_EQ(test,
++			lkl_ext_user_copy_from_mm(ctx->mm, &observed,
++						  ctx->address, sizeof(observed)), 0UL);
++		KUNIT_EXPECT_EQ(test, observed, value);
++		KUNIT_EXPECT_PTR_EQ(test, lkl_uaccess_cache.page, first);
++		KUNIT_EXPECT_EQ(test, lkl_uaccess_cache.generation,
++				lkl_ext_user_uaccess_generation(ctx->mm));
++	}
++	lkl_ext_user_uaccess_reset();
++	current->thread.ext_user_active = active;
++	kthread_unuse_mm(ctx->mm);
++}
++
+ static struct kunit_case lkl_uaccess_test_cases[] = {
+ 	KUNIT_CASE(lkl_uaccess_copy_test),
+ 	KUNIT_CASE(lkl_uaccess_clear_test),
+@@ -734,6 +994,9 @@
+ 	KUNIT_CASE(lkl_uaccess_high_address_test),
+ 	KUNIT_CASE(lkl_uaccess_futex_cmpxchg_test),
+ 	KUNIT_CASE(lkl_uaccess_external_pgd_isolation_test),
++	KUNIT_CASE(lkl_uaccess_string_boundary_test),
++	KUNIT_CASE(lkl_uaccess_string_fault_test),
++	KUNIT_CASE(lkl_uaccess_generation_test),
+ 	{}
+ };
+ 
+diff --git a/lib/strncpy_from_user.c b/lib/strncpy_from_user.c
+--- a/lib/strncpy_from_user.c
++++ b/lib/strncpy_from_user.c
+@@ -11,6 +11,9 @@
+ 
+ #include <asm/byteorder.h>
+ #include <asm/word-at-a-time.h>
++#ifdef CONFIG_LKL_EXT_USER
++#include <asm/ext_user.h>
++#endif
+ 
+ #ifdef CONFIG_HAVE_EFFICIENT_UNALIGNED_ACCESS
+ #define IS_UNALIGNED(src, dst)	0
+@@ -119,6 +122,13 @@
+ 		return -EFAULT;
+ 	if (unlikely(count <= 0))
+ 		return 0;
++#ifdef CONFIG_LKL_EXT_USER
++	if (lkl_ext_user_active() && !pagefault_disabled()) {
++		kasan_check_write(dst, count);
++		check_object_size(dst, count, false);
++		return lkl_ext_user_strncpy_from_user(dst, src, count);
++	}
++#endif
+ 
+ 	if (can_do_masked_user_access()) {
+ 		long retval;
+diff --git a/lib/strnlen_user.c b/lib/strnlen_user.c
+--- a/lib/strnlen_user.c
++++ b/lib/strnlen_user.c
+@@ -6,6 +6,9 @@
+ #include <linux/bitops.h>
+ 
+ #include <asm/word-at-a-time.h>
++#ifdef CONFIG_LKL_EXT_USER
++#include <asm/ext_user.h>
++#endif
+ 
+ /*
+  * Do a strnlen, return length of string *with* final '\0'.
+@@ -95,6 +98,10 @@
+ 
+ 	if (unlikely(count <= 0))
+ 		return 0;
++#ifdef CONFIG_LKL_EXT_USER
++	if (lkl_ext_user_active() && !pagefault_disabled())
++		return lkl_ext_user_strnlen_user(str, count);
++#endif
+ 
+ 	if (can_do_masked_user_access()) {
+ 		long retval;

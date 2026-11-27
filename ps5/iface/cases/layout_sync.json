@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "firmware": "10.60",
+  "family": "layout_sync",
+  "cases": [
+    {
+      "id": "kabi.offset.mtx.lock_object",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case; kmod/lkl_ifacetest/iface_shared_cases.h:IFACE_SHARED_MUTEX_INIT/OWNED",
+      "binding": {
+        "id": "kabi.offset.mtx.lock_object",
+        "offset": 0
+      },
+      "invariant": "The typed lock_object offset on an actual initialized test-owned mutex yields the exact caller-supplied unique lo_name pointer and initialized flag, cleared by destruction.",
+      "setup": "Initialize a real private 32-byte target mutex through _mtx_init, not fabricated metadata; validate td/GS identity before ownership comparison.",
+      "cleanup": "Unlock the test-owned mutex before typed destruction; no shared lock is touched.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_KABI_OFFSET_MTX_LOCK_OBJECT",
+      "binding_status": "proven",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "kimports.mtx_init",
+        "kimports.mtx_lock_flags_",
+        "kimports.mtx_unlock_flags_",
+        "kimports.mtx_destroy_",
+        "inline.struct.thread.td_critnest"
+      ]
+    },
+    {
+      "id": "kabi.offset.mtx.mtx_lock",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case; kmod/lkl_ifacetest/iface_shared_cases.h:IFACE_SHARED_MUTEX_INIT/OWNED",
+      "binding": {
+        "id": "kabi.offset.mtx.mtx_lock",
+        "offset": 24
+      },
+      "invariant": "The typed mtx_lock offset on an actual test-owned mutex changes unowned 4 to the independent syscall td owner, then unowned 4 and destroyed 6 under real typed lock operations.",
+      "setup": "Initialize a real private 32-byte target mutex through _mtx_init, not fabricated metadata; validate td/GS identity before ownership comparison.",
+      "cleanup": "Unlock the test-owned mutex before typed destruction; no shared lock is touched.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_KABI_OFFSET_MTX_MTX_LOCK",
+      "binding_status": "proven",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "kimports.mtx_init",
+        "kimports.mtx_lock_flags_",
+        "kimports.mtx_unlock_flags_",
+        "kimports.mtx_destroy_",
+        "inline.struct.thread.td_critnest"
+      ]
+    }
+  ],
+  "kernel_callback_policy": "No kernel-to-module function pointer callbacks; all executing cases have kernel_callbacks:[]"
+}

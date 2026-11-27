@@ -1,0 +1,245 @@
+/*
+ * PMD transition                 Native action before old PFN reuse
+ * none -> leaf                   none (fault projects on demand)
+ * leaf -> none/table             UNMAP 2 MiB (zap, split, COW, reclaim)
+ * leaf -> different PFN          UNMAP 2 MiB (COW, mremap replacement)
+ * leaf -> same PFN, less access  PROTECT 2 MiB (fork WP, mprotect, uffd)
+ * leaf -> invalid                UNMAP 2 MiB (split/collapse transition)
+ * leaf -> more access            none (next fault installs new access)
+ * table -> leaf                  existing PTE revokes / notifier START
+ *
+ * The producer holds the PMD PTL and CPU lease, not projection_lock. It
+ * enqueues without allocation/host calls; notifier END or gather flushes
+ * under projection_lock before old frames become reusable. START already
+ * synchronously revokes for rmap, collapse and external invalidations.
+ * Partial unmap/protect, MADV_DONTNEED/FREE and swap/reclaim pass through
+ * these hooks or notifier START; fork WP changes the parent here while the
+ * child's mm has no native mapping yet. Exit releases every projector.
+ * THP migration is disabled. No native leaf is tracked locally: any partial
+ * native revocation drops the entire leaf and faults rebuild current state.
+ */
+
+bool lkl_ext_user_pte_update(struct mm_struct *mm, unsigned long address,
+	pte_t *old, pte_t first, unsigned int count)
+{
+	unsigned int i;
+	pte_t next = first;
+
+	if (!lkl_ext_user_mm_managed(mm))
+		return false;
+	atomic64_inc(&mm->context.ext_user->uaccess_generation);
+	for (i = 0; i < count; i++) {
+		pte_t previous = ptep_get(old + i);
+		u32 before = lkl_kernel_pte_prot(previous);
+		u32 after = lkl_kernel_pte_prot(next);
+		struct lkl_ext_user_projection op = {
+			.kind = LKL_EXT_USER_PROJECT_UNMAP,
+			.address = (address & PAGE_MASK) + i * PAGE_SIZE,
+			.length = PAGE_SIZE,
+		};
+
+		if (before && (!after || pte_pfn(previous) != pte_pfn(next)))
+			lkl_kernel_queue(mm, op);
+		else if (before & ~after) {
+			op.kind = LKL_EXT_USER_PROJECT_PROTECT;
+			op.prot = before & after;
+			lkl_kernel_queue(mm, op);
+		}
+		/* Upgrades stay lazy; they never broaden another projector. */
+		next = __pte(pte_val(next) + (1UL << PFN_PTE_SHIFT));
+	}
+	return true;
+}
+
+bool lkl_ext_user_pte_clear(struct mm_struct *mm, unsigned long address,
+	pte_t old)
+{
+	if (!lkl_ext_user_mm_managed(mm))
+		return false;
+	atomic64_inc(&mm->context.ext_user->uaccess_generation);
+	if (pte_present(old))
+		lkl_kernel_queue(mm, (struct lkl_ext_user_projection) {
+			.kind = LKL_EXT_USER_PROJECT_UNMAP,
+			.address = address & PAGE_MASK,
+			.length = PAGE_SIZE,
+		});
+	return true;
+}
+
+#ifdef CONFIG_LKL_EXT_USER_THP
+static u32 lkl_kernel_pmd_prot(pmd_t pmd)
+{
+	u32 prot = 0;
+
+	/* Invalid PMDs are still pmd_present() for Linux split accounting. */
+	if (!(pmd_val(pmd) & _PAGE_PRESENT) || !pmd_leaf(pmd) ||
+	    (pmd_val(pmd) & _PAGE_PROTNONE))
+		return 0;
+	if (pmd_read(pmd))
+		prot |= LKL_EXT_USER_PROT_READ;
+	if (pmd_exec(pmd))
+		prot |= LKL_EXT_USER_PROT_EXEC;
+	if (pmd_write(pmd) && pmd_dirty(pmd))
+		prot |= LKL_EXT_USER_PROT_WRITE;
+	return prot;
+}
+
+bool lkl_ext_user_pmd_update(struct mm_struct *mm, unsigned long address,
+	pmd_t old, pmd_t new)
+{
+	struct lkl_ext_user_projection op = {
+		.kind = LKL_EXT_USER_PROJECT_UNMAP,
+		.address = address & PMD_MASK,
+		.length = PMD_SIZE,
+	};
+	u32 before, after;
+
+	if (!lkl_ext_user_mm_managed(mm))
+		return false;
+	if (!pmd_leaf(old))
+		return true;
+	atomic64_inc(&mm->context.ext_user->uaccess_generation);
+	before = lkl_kernel_pmd_prot(old);
+	after = lkl_kernel_pmd_prot(new);
+	if (!before)
+		return true;
+	if (!after || !pmd_leaf(new) || pmd_pfn(old) != pmd_pfn(new))
+		lkl_kernel_queue(mm, op);
+	else if (before & ~after) {
+		op.kind = LKL_EXT_USER_PROJECT_PROTECT;
+		op.prot = before & after;
+		lkl_kernel_queue(mm, op);
+	}
+	return true;
+}
+
+bool lkl_ext_user_pmd_clear(struct mm_struct *mm, unsigned long address,
+	pmd_t old)
+{
+	return lkl_ext_user_pmd_update(mm, address, old, __pmd(0));
+}
+#endif
+
+void lkl_ext_user_tlb_flush(struct mm_struct *mm, unsigned long start,
+	unsigned long end)
+{
+#ifdef CONFIG_LKL_EXT_USER_THP
+	/*
+	 * A PMD-range flush can accompany a raw pmd_clear() (collapse or
+	 * moving a page table), which has no mm/address argument. Queue an
+	 * overlapping UNMAP even if no PMD hook ran. Sony drops the entire
+	 * native leaf on partial overlap; ordinary PTE mappings can refault.
+	 */
+	if (lkl_ext_user_mm_managed(mm) && end > start &&
+	    start < LKL_EXT_USER_TASK_SIZE) {
+		unsigned long limit = min(end, (unsigned long)LKL_EXT_USER_TASK_SIZE);
+
+		if (limit > start) {
+			atomic64_inc(&mm->context.ext_user->uaccess_generation);
+			lkl_kernel_queue(mm, (struct lkl_ext_user_projection) {
+				.kind = LKL_EXT_USER_PROJECT_UNMAP,
+				.address = start & PAGE_MASK,
+				.length = PAGE_ALIGN(limit) - (start & PAGE_MASK),
+			});
+		}
+	}
+#else
+	/* May hold PTL: the PTE hooks already queued the exact revocations. */
+#endif
+}
+
+/* Live MMU notifiers (one per mm since mm_init() registers it): allocated by mmu_notifier_get(), freed from the SRCU callback after mmu_notifier_put().
+ * Always counted (a plain atomic); shown in the ext-user snapshot so a leak of a registration (mm_init failure teardown) is visible. */
+static atomic_t lkl_kernel_notifiers_live = ATOMIC_INIT(0);
+
+static struct mmu_notifier *lkl_kernel_alloc_notifier(struct mm_struct *mm)
+{
+	struct lkl_kernel_notifier *notifier;
+
+	notifier = kzalloc(sizeof(*notifier), GFP_KERNEL);
+	if (notifier)
+		atomic_inc(&lkl_kernel_notifiers_live);
+	return notifier ? &notifier->notifier : ERR_PTR(-ENOMEM);
+}
+
+static void lkl_kernel_free_notifier(struct mmu_notifier *notifier)
+{
+	atomic_dec(&lkl_kernel_notifiers_live);
+	kfree(container_of(notifier, struct lkl_kernel_notifier, notifier));
+}
+
+static int lkl_kernel_invalidate_start(struct mmu_notifier *notifier,
+	const struct mmu_notifier_range *range)
+{
+	struct lkl_ext_mm *context = range->mm->context.ext_user;
+	struct lkl_ext_user_projection op = {
+		.kind = LKL_EXT_USER_PROJECT_UNMAP,
+		.address = range->start & PAGE_MASK,
+		.mm_id = context->id,
+	};
+
+	if (!mmu_notifier_range_blockable(range))
+		return -EAGAIN;
+	atomic64_inc(&context->uaccess_generation);
+	mutex_lock(&context->projection_lock);
+	lkl_kernel_flush_locked(context);
+	if (!context->dying && range->end > range->start &&
+	    op.address < LKL_EXT_USER_TASK_SIZE) {
+		op.length = PAGE_ALIGN(min_t(unsigned long, range->end,
+			LKL_EXT_USER_TASK_SIZE)) - op.address;
+		lkl_kernel_revoke(context, &op, 1);
+		lkl_kernel_inval_profile.count[3][0]++;
+		if (range->flags & LKL_EXT_USER_RMAP_CLEAR_INVALIDATION)
+			((struct mmu_notifier_range *)range)->
+				lkl_ext_user_rmap_acked = true;
+	}
+	mutex_unlock(&context->projection_lock);
+	return 0;
+}
+
+static void lkl_kernel_invalidate_end(struct mmu_notifier *notifier,
+	const struct mmu_notifier_range *range)
+{
+	if (mmu_notifier_range_blockable(range)) {
+		lkl_ext_user_flush_mm(range->mm, false);
+		lkl_kernel_inval_profile.count[8][0]++;
+	}
+}
+
+static void lkl_kernel_release_locked(struct lkl_ext_mm *context)
+{
+	struct lkl_kernel_projector *projector, *next;
+
+	list_for_each_entry_safe(projector, next, &context->projectors, link) {
+		int error = lkl_kernel_projection_ops->release(projector->opaque,
+							     context->id);
+
+		if (unlikely(error))
+			panic("LKL synchronous projection release failed: %d", error);
+		list_del(&projector->link);
+		kfree(projector);
+	}
+	context->pending_count = 0;
+	context->revoke_all = false;
+}
+
+static void lkl_kernel_release_notifier(struct mmu_notifier *notifier,
+	struct mm_struct *mm)
+{
+	struct lkl_ext_mm *context = mm->context.ext_user;
+
+	mutex_lock(&context->projection_lock);
+	context->dying = true;
+	lkl_kernel_release_locked(context);
+	context->notifier = NULL;
+	mutex_unlock(&context->projection_lock);
+	mmu_notifier_put(notifier);
+}
+
+static const struct mmu_notifier_ops lkl_kernel_notifier_ops = {
+	.alloc_notifier = lkl_kernel_alloc_notifier,
+	.free_notifier = lkl_kernel_free_notifier,
+	.invalidate_range_start = lkl_kernel_invalidate_start,
+	.invalidate_range_end = lkl_kernel_invalidate_end,
+	.release = lkl_kernel_release_notifier,
+};

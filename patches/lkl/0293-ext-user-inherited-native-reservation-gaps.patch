@@ -1,0 +1,45 @@
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -3239,5 +3239,41 @@ static int lkl_ext_user_reserve_special(struct lkl_external_task *handle,
+ 	}
++	if (mapping == &lkl_ext_user_native_mapping) {
++		u64 cursor = address, end = address + length;
++		u64 next;
++
++		/* A fork inherits its parent's native VMAs, but another native
++		 * runner can enumerate a partially overlapping set of VMAs. Never
++		 * replace a guest VMA or a different kind of special mapping. */
++		for (vma = find_vma(mm, address); vma && vma->vm_start < end;
++		     vma = find_vma(mm, vma->vm_end)) {
++			if (vma->vm_end > address &&
++			    !vma_is_special_mapping(vma, mapping)) {
++				error = -EEXIST;
++				goto unlock;
++			}
++		}
++		while (cursor < end) {
++			next = end;
++			vma = find_vma(mm, cursor);
++			if (vma && vma->vm_start < end) {
++				if (vma->vm_start <= cursor) {
++					cursor = min_t(u64, vma->vm_end, end);
++					continue;
++				}
++				next = vma->vm_start;
++			}
++			vma = _install_special_mapping(mm, cursor, next - cursor,
++				VM_DONTEXPAND | VM_DONTDUMP, mapping);
++			if (IS_ERR(vma)) {
++				error = PTR_ERR(vma);
++				goto unlock;
++			}
++			cursor = next;
++		}
++		error = 0;
++		goto unlock;
++	}
+ 	vma = find_vma_intersection(mm, address, address + length);
+ 	if (vma && vma->vm_start == address &&
+ 	    vma->vm_end == address + length &&
+ 	    vma_is_special_mapping(vma, mapping)) {

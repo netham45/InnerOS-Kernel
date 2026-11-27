@@ -1,0 +1,110 @@
+diff --git a/arch/lkl/include/asm/ext_user_mm.h b/arch/lkl/include/asm/ext_user_mm.h
+--- a/arch/lkl/include/asm/ext_user_mm.h
++++ b/arch/lkl/include/asm/ext_user_mm.h
+@@ -69,6 +69,8 @@
+ struct page *lkl_ext_user_block_slot(struct lkl_ext_user_block *block,
+ 				    unsigned long address);
+ int lkl_ext_user_rehome_block(struct mm_struct *mm, unsigned long address);
++int lkl_ext_user_rehome_range(struct mm_struct *mm, unsigned long start,
++			      unsigned long end);
+ bool lkl_ext_user_defer_fault_rehome(struct mm_struct *mm,
+ 				      unsigned long address);
+ int lkl_ext_user_rehome_block_noretry(struct mm_struct *mm,
+diff --git a/mm/memory.c b/mm/memory.c
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -5805,7 +5805,71 @@ int lkl_ext_user_rehome_block(struct mm_struct *mm, unsigned long address)
+ {
+ 	return __lkl_ext_user_rehome_block(mm, address, false);
+ }
+ 
++/* Retain owner ghosts and present Linux slots, but do not walk a cold stack
++ * quartet's VMAs. An empty PMD skips 2 MiB without taking a page-table lock;
++ * a populated PMD scans its 4 KiB PTEs under one lock until rehome is needed.
++ * Rehome itself must run after dropping that lock: it may replace PTEs and
++ * synchronously notify the native vmspace.
++ */
++int lkl_ext_user_rehome_range(struct mm_struct *mm, unsigned long start,
++			      unsigned long end)
++{
++	unsigned long base = ALIGN_DOWN(start, LKL_EXT_USER_LAYOUT_GRANULE);
++
++	while (base < end) {
++		unsigned long limit = min(end, (base & PMD_MASK) + PMD_SIZE);
++		unsigned long candidate = base;
++		spinlock_t *ptl;
++		pgd_t *pgd = pgd_offset(mm, base);
++		p4d_t *p4d;
++		pud_t *pud;
++		pmd_t *pmd;
++		pte_t *first, *pte;
++		int error;
++
++		if (pgd_none(*pgd) || pgd_bad(*pgd))
++			goto next_pmd;
++		p4d = p4d_offset(pgd, base);
++		if (p4d_none(*p4d) || p4d_bad(*p4d))
++			goto next_pmd;
++		pud = pud_offset(p4d, base);
++		if (pud_none(*pud) || pud_bad(*pud))
++			goto next_pmd;
++		pmd = pmd_offset(pud, base);
++		if (pmd_none(*pmd) || pmd_bad(*pmd))
++			goto next_pmd;
++		first = pte_offset_map_lock(mm, pmd, base, &ptl);
++		if (!first)
++			goto next_pmd;
++		pte = first;
++		for (; candidate < limit;
++		     candidate += LKL_EXT_USER_LAYOUT_GRANULE,
++		     pte += LKL_EXT_USER_ANON_PAGES) {
++			unsigned int slot;
++
++			if (lkl_ext_user_block_exists(mm, candidate))
++				break;
++			for (slot = 0; slot < LKL_EXT_USER_ANON_PAGES; ++slot)
++				if (pte_present(ptep_get(pte + slot)))
++					break;
++			if (slot != LKL_EXT_USER_ANON_PAGES)
++				break;
++		}
++		pte_unmap_unlock(first, ptl);
++		if (candidate == limit)
++			goto next_pmd;
++		error = lkl_ext_user_rehome_block(mm, candidate);
++		if (error)
++			return error;
++		base = candidate + LKL_EXT_USER_LAYOUT_GRANULE;
++		continue;
++next_pmd:
++		base = limit;
++	}
++	return 0;
++}
++
+ int lkl_ext_user_rehome_block_noretry(struct mm_struct *mm,
+ 				     unsigned long address)
+ {
+diff --git a/mm/madvise.c b/mm/madvise.c
+--- a/mm/madvise.c
++++ b/mm/madvise.c
+@@ -894,16 +894,12 @@ static long lkl_ext_user_madvise_resident(struct vm_area_struct *vma,
+ 					 unsigned long start, unsigned long end)
+ {
+ 	struct mm_struct *mm = vma->vm_mm;
+ 	u64 began = ktime_get_ns();
+ 	u64 rehome_end, prepare_end, zap_end, finished;
+-	unsigned long block;
+ 	int error;
+ 
+-	for (block = ALIGN_DOWN(start, LKL_EXT_USER_LAYOUT_GRANULE);
+-	     block < end; block += LKL_EXT_USER_LAYOUT_GRANULE) {
+-		error = lkl_ext_user_rehome_block(mm, block);
+-		if (error)
+-			return error;
+-	}
++	error = lkl_ext_user_rehome_range(mm, start, end);
++	if (error)
++		return error;
+ 	rehome_end = ktime_get_ns();
+ 	error = lkl_ext_user_prepare_unmap(mm, start, end);

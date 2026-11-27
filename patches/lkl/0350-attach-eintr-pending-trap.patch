@@ -1,0 +1,87 @@
+From: AcctKernel
+Subject: [PATCH] ext-user: attach_vmspace must not fail with -EINTR on an inherited ptrace/job-control trap
+
+mmu_notifier_get() -> mm_take_all_locks() returns -EINTR while
+signal_pending(current).  Blocking all signals (already done around the call)
+does not clear TIF_SIGPENDING when a job-control stop or ptrace trap is pending
+(recalc_sigpending keeps it for JOBCTL_PENDING_MASK): a fork child of a
+ptraced parent starts with JOBCTL_TRAP_STOP and a pending SIGSTOP, so its first
+native attach failed and killed the process (PID 1 under strace -p 1).
+
+Hide TIF_SIGPENDING/TIF_NOTIFY_SIGNAL for the registration only (nothing is
+delivered while the task owns the CPU lease), restore them afterwards, never
+hide a fatal signal, retry up to 16 times if another task re-raises a trap
+during the lock sleeps.  The caller's sigprocmask(SIG_SETMASK) recalculates the
+pending state as well, so a stop/trap that arrived meanwhile is not lost.
+attach_failure now also logs sigpending/notify/fatal, jobctl, ptrace and the
+pending/shared/blocked signal words.
+---
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+index 2ac9385..138db13 100644
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -3659,10 +3659,53 @@ static int lkl_ext_user_prepare_initial_stack(struct mm_struct *mm)
+ static void lkl_ext_user_attach_failure(const char *site, int error,
+ 	struct mm_struct *mm)
+ {
+-	pr_warn("ext_user_attach_failure site=%s error=%d pid=%d mm=%px locked_vm=%lu rlimit_memlock=%lu cap_ipc_lock=%d\n",
++	pr_warn("ext_user_attach_failure site=%s error=%d pid=%d mm=%px locked_vm=%lu rlimit_memlock=%lu cap_ipc_lock=%d sigpending=%d notify=%d fatal=%d jobctl=%#lx ptrace=%#x sig_pending=%#lx shared_pending=%#lx blocked=%#lx\n",
+ 		site, error, task_pid_vnr(current), mm,
+ 		mm ? mm->locked_vm : 0UL, rlimit(RLIMIT_MEMLOCK),
+-		capable(CAP_IPC_LOCK));
++		capable(CAP_IPC_LOCK),
++		test_thread_flag(TIF_SIGPENDING),
++		test_thread_flag(TIF_NOTIFY_SIGNAL),
++		fatal_signal_pending(current), current->jobctl,
++		current->ptrace, current->pending.signal.sig[0],
++		current->signal ? current->signal->shared_pending.signal.sig[0] : 0UL,
++		current->blocked.sig[0]);
++}
++
++/*
++ * mmu_notifier_get() -> mm_take_all_locks() fails with -EINTR while
++ * signal_pending(current), i.e. TIF_SIGPENDING or TIF_NOTIFY_SIGNAL.  Blocking
++ * every signal does not clear TIF_SIGPENDING when a job-control or ptrace trap
++ * is pending (recalc_sigpending() keeps it set for JOBCTL_PENDING_MASK): a
++ * fork child of a ptraced parent starts with JOBCTL_TRAP_STOP and a pending
++ * SIGSTOP, so its first attach failed with -EINTR and killed the process (PID 1
++ * under `strace -p 1`).  Nothing is delivered while the task owns the CPU
++ * lease here, so hide the pending state for the registration only and restore
++ * it afterwards (the caller's sigprocmask(SIG_SETMASK) recalculates it too, so
++ * a stop or trap that arrived meanwhile is not lost).  A fatal signal is never
++ * hidden.  A trap/stop raised by another task during the lock sleeps can set
++ * the flag again: retry a few times.
++ */
++static struct mmu_notifier *lkl_ext_user_notifier_get(struct mm_struct *mm)
++{
++	struct mmu_notifier *notifier;
++	bool had_sig = false, had_notify = false;
++	int attempts = 0;
++
++	for (;;) {
++		if (!fatal_signal_pending(current)) {
++			had_sig |= test_and_clear_thread_flag(TIF_SIGPENDING);
++			had_notify |= test_and_clear_thread_flag(TIF_NOTIFY_SIGNAL);
++		}
++		notifier = mmu_notifier_get(&lkl_ext_user_notifier_ops, mm);
++		if (!IS_ERR(notifier) || PTR_ERR(notifier) != -EINTR ||
++		    fatal_signal_pending(current) || ++attempts >= 16)
++			break;
++	}
++	if (had_notify)
++		set_thread_flag(TIF_NOTIFY_SIGNAL);
++	if (had_sig)
++		set_thread_flag(TIF_SIGPENDING);
++	return notifier;
+ }
+ 
+ int lkl_ext_user_attach_vmspace(struct lkl_external_task *handle, void *opaque)
+@@ -3742,7 +3785,7 @@ int lkl_ext_user_attach_vmspace(struct lkl_external_task *handle, void *opaque)
+ 		sigfillset(&all_signals);
+ 		sigprocmask(SIG_BLOCK, &all_signals, &saved_signals);
+ 		acct_t0 = lkl_cpu_acct_tsc();
+-		notifier = mmu_notifier_get(&lkl_ext_user_notifier_ops, current->mm);
++		notifier = lkl_ext_user_notifier_get(current->mm);
+ 		lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_ATT_NOTIFIER,
+ 				    lkl_cpu_acct_tsc() - acct_t0, 0);
+ 		sigprocmask(SIG_SETMASK, &saved_signals, NULL);

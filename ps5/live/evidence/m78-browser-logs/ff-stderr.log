@@ -1,0 +1,8 @@
+=====FILE ff-stderr.log 508 bytes
+[957] Sandbox: CanCreateUserNamespace() clone() failure: EPERM
+[Parent 957, Main Thread] WARNING: Failed to create DBus proxy for org.a11y.Bus: Failed to execute child process “dbus-launch” (No such file or directory)
+: 'glib warning', file checkouts/gecko/toolkit/xre/nsSigHandlers.cpp:237
+
+** (ps5-20261106T0922496:957): WARNING **: 10:17:27.111: Failed to create DBus proxy for org.a11y.Bus: Failed to execute child process “dbus-launch” (No such file or directory)
+
+Exiting due to channel error.

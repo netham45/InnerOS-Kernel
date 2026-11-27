@@ -1,0 +1,980 @@
+{
+  "lkl": {
+    "url": "https://github.com/lkl/linux.git",
+    "commit": "d0f76a77e8c2ca68bd7d96190b8da09040eab072",
+    "patches": [
+      {
+        "path": "patches/lkl/0001-modpost-freebsd-arm-relocations.patch",
+        "sha256": "c9cf34f74431d227b7658e7cb72d7dfa1f56522e9aa566a31faa8986bc3952ff"
+      },
+      {
+        "path": "patches/lkl/0002-external-worker-tasks.patch",
+        "sha256": "480c498d65d8c24392bb212ddc1af9d953fbaf793833455d402fba5dc17fa002"
+      },
+      {
+        "path": "patches/lkl/0003-unlink-physical-memory-backing.patch",
+        "sha256": "c2e482914ce848338a95bbed3a04cac5b263d772b01ab23c61990d3361c20242"
+      },
+      {
+        "path": "patches/lkl/0004-uname-wrapper.patch",
+        "sha256": "6bf7b1fc7b2197bf10ff7f696d04445f61500f8352f2d805b3aaa10db648de12"
+      },
+      {
+        "path": "patches/lkl/0005-freebsd-persistent-host-timer.patch",
+        "sha256": "8ea1795e0e93c8337a9a0b9063ef64b1e785764b99b9fbb2422941809535467c"
+      },
+      {
+        "path": "patches/lkl/0006-canonical-pte-alias-updates.patch",
+        "sha256": "85f11acab627628102eda38544dd2dc74852aad494626c7066062b23dfe0bec5"
+      },
+      {
+        "path": "patches/lkl/0007-native-physical-backing-capability.patch",
+        "sha256": "0bc9af2d00fb8abafded87304c1a9bdf677e1ae88dc485ba51dde6f2001bfcdb"
+      },
+      {
+        "path": "patches/lkl/0008-write-sealed-readonly-mmap.patch",
+        "sha256": "665a7942c785a001f3f48a6f5ce240543346e4b267011b3386dc7777e57f7ffd"
+      },
+      {
+        "path": "patches/lkl/0009-external-task-bind-diagnostics.patch",
+        "sha256": "274035e4a0b85bdfed8184ecceb1632884d00aec751303b5f1b1fa1bff0b05fe"
+      },
+      {
+        "path": "patches/lkl/0010-external-task-try-bind.patch",
+        "sha256": "53764dcdb6e1c20e1f43ff5c20becede939efaf77a319c4296d5ed8ecb7e7417"
+      },
+      {
+        "path": "patches/lkl/0011-external-sysv-shm-mapping.patch",
+        "sha256": "fdde378be3f4bff44b67d9de01954d00cf9a4d2cf15df4a204a0dd6ecb46a555"
+      },
+      {
+        "path": "patches/lkl/0012-seccomp-namespaces.patch",
+        "sha256": "461cf8d518d569aab359bc641ed77d5448bbec3fb8620c634b89d597d111e723"
+      },
+      {
+        "path": "patches/lkl/0013-filesystem-desktop-config.patch",
+        "sha256": "f33d5b7d89fd5d87ac258d1007390e273540980e217e3790d939ad1e3705af08"
+      },
+      {
+        "path": "patches/lkl/0014-external-procfs-reflection.patch",
+        "sha256": "73d13630006299fdab018c4ecea2a04932a3554757a478d1500549244f63760c"
+      },
+      {
+        "path": "patches/lkl/0015-external-drm-mapping.patch",
+        "sha256": "91e4e29cc179f33bd270c1e8a06686fac8c6dde8ed202be8d45a91804463305d"
+      },
+      {
+        "path": "patches/lkl/0016-external-thread-groups.patch",
+        "sha256": "585bbdff61bf56739b55bb152a437635bc809ece1a6d781480dac9c30fc20a31"
+      },
+      {
+        "path": "patches/lkl/0017-file-handle-uapi.patch",
+        "sha256": "7d09653602a6babd9826687d297d58732d2233dd6bd619427f2ad4c85757e4aa"
+      },
+      {
+        "path": "patches/lkl/0018-external-sigcont-notifier.patch",
+        "sha256": "2bc99b6186d84d671b09f75a18e5e0499a8264a6f8addd0997cb1635dbd4bb83"
+      },
+      {
+        "path": "patches/lkl/0019-unmount-moved-block-device.patch",
+        "sha256": "c837a87d65ece5ee714d54d46569f6ee87577772113f2f38cd2feca6c957cd71"
+      },
+      {
+        "path": "patches/lkl/0100-ext-user.patch",
+        "sha256": "b990eb5a1d1683d0269e8638c5648b350adf24dc9d080234783455c2501b0a54"
+      },
+      {
+        "path": "patches/lkl/0101-ps5-16k-projection.patch",
+        "sha256": "552fab3030a5048b91c2c0f609033a36910b29fbf7c8aec5bfae25ce3a953efb"
+      },
+      {
+        "path": "patches/lkl/0110-switch-profile.patch",
+        "sha256": "28c274eefec72d8ede9a5c959272c13bf93bca6e65e0dba95f74a97183c01621"
+      },
+      {
+        "path": "patches/lkl/0120-perf-memory.patch",
+        "sha256": "1ce5ec7ef696bdb15a21091933a74e9a53a60ab987f7e29b4665f6dc09ab3d22"
+      },
+      {
+        "path": "patches/lkl/0122-perf-spawn.patch",
+        "sha256": "6efb533be50f46f0a8e1baa67e11c582c9393acbe390eabdfc298be72fb6ee7a"
+      },
+      {
+        "path": "patches/lkl/0124-perf-exec.patch",
+        "sha256": "0c0fc6a59258835dfc60d7e0e8cfcc44697ad611030aa54fd6b49dd283182cae"
+      },
+      {
+        "path": "patches/lkl/0125-perf-sched.patch",
+        "sha256": "787583ff48ad11e1fbdb9436550f2a0b95accc983dace460a062a29b60c2f43e"
+      },
+      {
+        "path": "patches/lkl/0130-ext-user-xstate-size.patch",
+        "sha256": "8414ab4eabe42c3fd466c50807eab3ed0465f02ef5548e4475de31935c3a20b1"
+      },
+      {
+        "path": "patches/lkl/0140-ps5-bootstrap-mm.patch",
+        "sha256": "5b34acbb2225b7d9472e88d104218f9ffc420690614818f5ea14215fd689bf7a"
+      },
+      {
+        "path": "patches/lkl/0142-host-socket-passthrough.patch",
+        "sha256": "0d84394cfb8de65b8539a41000252c249a47b951bd6862cad25886de762a0f4d"
+      },
+      {
+        "path": "patches/lkl/0143-ext-user-anon-quartets.patch",
+        "sha256": "21f9e4204494e5ce867b830b1ae3a0a6d0eb01e4b6e8754e707bced8f5012d48"
+      },
+      {
+        "path": "patches/lkl/0144-ext-user-anon-grouped-mutation.patch",
+        "sha256": "27848ff94a376b26249f0f80dc7211b6413c1d083e268a6ef3913e692a2d288d"
+      },
+      {
+        "path": "patches/lkl/0145-ext-user-virtual-layout-16k.patch",
+        "sha256": "a844dfa5e157ceeb5752a091054163e9c2af8fdc65d4657759d888647a1a3fe4"
+      },
+      {
+        "path": "patches/lkl/0146-ext-user-initial-stack-group.patch",
+        "sha256": "1cb2b3460437042ff2a3583c175af0bd29305e1d1c2f7d8191a0c0afeca36e32"
+      },
+      {
+        "path": "patches/lkl/0147-ext-user-file-shared-groups.patch",
+        "sha256": "0b9c1b94e67b6153fb3f21d7c823151bfcfa9c8b2e4c2cfde653770f43ef624f"
+      },
+      {
+        "path": "patches/lkl/0150-exec-inplace.patch",
+        "sha256": "2cd14e8b962030053dcfba8e5a2c9837bcb7b426c2028d0b3dac2b8eb4d0c9ad"
+      },
+      {
+        "path": "patches/lkl/0151-async-projection-release.patch",
+        "sha256": "e2675658a8e25a8f6979d76462f4b8bb6a23144f04b108492af223d435513cc3"
+      },
+      {
+        "path": "patches/lkl/0152-halt-host-task.patch",
+        "sha256": "34fd0a81afaefa2a8df3cd7d6a9e87d4254c81aa922fc2509eb732431a1257c3"
+      },
+      {
+        "path": "patches/lkl/0153-ext-user-child-continuation.patch",
+        "sha256": "4d30e498cc90758b3bdc41633dce9dd12e6e5a97c56104e4a395f05c24aa12e0"
+      },
+      {
+        "path": "patches/lkl/0154-halt-kernel-task.patch",
+        "sha256": "62a3d00b8f9943cc0973e435d98b0d5b5529c6f02d42a3ea262242504dd0a682"
+      },
+      {
+        "path": "patches/lkl/0160-idle-thread-exit.patch",
+        "sha256": "7cb97d15831c3f594a6f8bf5ef351a2cebb8a1f03679c5945fe148d3db580007"
+      },
+      {
+        "path": "patches/lkl/0171-ext-user-invalidation-end.patch",
+        "sha256": "a3a692be1754791264d2747c5647323c63c1a600be9c8c3df456008d17a3b4a7"
+      },
+      {
+        "path": "patches/lkl/0172-ext-user-wait-cancel.patch",
+        "sha256": "ecd07fa1b083dbcf2b4115b2f04ef6b93d38da49cd9fb2c4303e49795b15c88d"
+      },
+      {
+        "path": "patches/lkl/0173-ext-user-anon-quartet-writable.patch",
+        "sha256": "8af7b3d9606b9f994c19cf2f2099cb3721c8f3b9fdcf24689744093e497d3a35"
+      },
+      {
+        "path": "patches/lkl/0174-lkl-cpu-fair-handoff.patch",
+        "sha256": "daf4fdb77983dc2a7cb3fddea65e8c68d23459c9b87eaa9ba589b226a46d78ff"
+      },
+      {
+        "path": "patches/lkl/0175-ext-user-translation-reach.patch",
+        "sha256": "5c16eb58cc67a119c13ca9589318fc5bf225828a6955512a20c8dbd459ed9581"
+      },
+      {
+        "path": "patches/lkl/0176-lkl-host-bug-report.patch",
+        "sha256": "6d996cdb027516a04d11ba6c0d5379f6f2e567b908fe1d729bc9ae5b0017d280"
+      },
+      {
+        "path": "patches/lkl/0177-ext-user-anon-group-neighbour-anon-vma.patch",
+        "sha256": "ae0be12005fab7518d7589e2524feacd5189fe56fdf515a52d7dcdde413a2bac"
+      },
+      {
+        "path": "patches/lkl/0178-lkl-host-shmem-mmap-report.patch",
+        "sha256": "cc641b677364de7632899e5451be6453e876b942ea9873bcb666a66a4d0ad2a7"
+      },
+      {
+        "path": "patches/lkl/0179-ext-user-frame-preserving-notifier-ranges.patch",
+        "sha256": "680d7c7d2087e0fcee9b7fa9a615d0b27f2a7b6a5375e377b6cc89402ae25e5a"
+      },
+      {
+        "path": "patches/lkl/0180-ext-user-unhandled-fault-report.patch",
+        "sha256": "2395141e98ab8df3cf1c2afae08a1ce17a5b70f0e138e9e2e8d69209a462c319"
+      },
+      {
+        "path": "patches/lkl/0181-ext-user-group-tail-private.patch",
+        "sha256": "e0f0768829dba9ad5956ce313fe4523ca2a9280b600f23dab4ae142aa0137351"
+      },
+      {
+        "path": "patches/lkl/0182-ext-user-anon-group-fallback-ref.patch",
+        "sha256": "304697a1712a12a6b17a1353a80a91244729b32c7bd05e8805202899eacc4cdf"
+      },
+      {
+        "path": "patches/lkl/0183-hosted-alias-without-exec.patch",
+        "sha256": "be9788ba7e5953f52169bb0983ec2dfe5970b525721ed86bf6dedb2e1fd9625c"
+      },
+      {
+        "path": "patches/lkl/0187-ext-user-populate-placement.patch",
+        "sha256": "1daca221061526e9ea855f1de883d62ae32b24ffba03470d8e1161aceaaf0f45"
+      },
+      {
+        "path": "patches/lkl/0188a-ext-user-block-owner.patch",
+        "sha256": "b7d05ec7ed0c6c91285668ffcf722a6539936969513d7a2352b6d02526449035"
+      },
+      {
+        "path": "patches/lkl/0188b-ext-user-block-pte.patch",
+        "sha256": "41f3cb8eee2251c31d4c2ed800f0e96c6475c03c5ad2ff53e339db289d043337"
+      },
+      {
+        "path": "patches/lkl/0188c-ext-user-madvise-resident.patch",
+        "sha256": "187c93d28c4fbad9f7dc3fbcb61aeaf2fac4c6da2763eec1da050cf0aa1ef2c1"
+      },
+      {
+        "path": "patches/lkl/0189-ext-user-fork-early-copy.patch",
+        "sha256": "05630d400114bc0511905277ea610b3d29c11d2f894bc2b6caa2e5391e53fc00"
+      },
+      {
+        "path": "patches/lkl/0190-ext-user-vma-diagnostic.patch",
+        "sha256": "67aebf4dfd6f8d21aaf0e83a98e361382b5a2c03c1ba582a0b449fc3c78d216c"
+      },
+      {
+        "path": "patches/lkl/0191-ext-user-stack-window.patch",
+        "sha256": "516808df4816059e24bf8e512d6a1eebe138bb1ad8ced06889ae8a1429a24cc0"
+      },
+      {
+        "path": "patches/lkl/0192-ext-user-export-diagnostics.patch",
+        "sha256": "31b2ee9d9047dd88b62e2e5d6e90c245654f75e5cc85d5b154141ad90f95d519"
+      },
+      {
+        "path": "patches/lkl/0193-elf-reservation-bad-addr.patch",
+        "sha256": "f1b21363eb87bf0e8750e2d5b46667c7d2da81a26237514952ff6e6c24b44627"
+      },
+      {
+        "path": "patches/lkl/0194-ext-user-translation-fork-inherit.patch",
+        "sha256": "ebe048b64472a837fe08feb8cb7296952a59e990049fb82190886ce0a114bf8a"
+      },
+      {
+        "path": "patches/lkl/0195-ext-user-pending-projection.patch",
+        "sha256": "4adde8d36f53c6511ebb9149587ccfd26ad7378f3fb1b3b06f20238e18466d87"
+      },
+      {
+        "path": "patches/lkl/0196-ext-user-private-file-eof.patch",
+        "sha256": "5f9f06d258651339cbbeb4d9bab5a5715b83aef9a6b43671dff85eb301d381fd"
+      },
+      {
+        "path": "patches/lkl/0197-ext-user-file-cache-batch.patch",
+        "sha256": "0c882d1837b7a67ef8d2cd050581197f1e17a2bf1b2409e49dc032af428596c4"
+      },
+      {
+        "path": "patches/lkl/0198-ext-user-partial-shared-file.patch",
+        "sha256": "d8e14f9801bc02f493b7adbfdab84d6c20a0bfa4e6a20e774b909345a36fc8b0"
+      },
+      {
+        "path": "patches/lkl/0199-ext-user-project-batch-capacity.patch",
+        "sha256": "621100dba3935d071943f671ec492c67e800b49c94f2a2dee65a8de13fe3e63a"
+      },
+      {
+        "path": "patches/lkl/0200-ext-user-page-source-audit.patch",
+        "sha256": "12bb3cf81e183e65c4f03c0eec6ae5dadb81451fde9bdbdf525d8fc5b709a8a2"
+      },
+      {
+        "path": "patches/lkl/0201-ext-user-diagnostic-bisect.patch",
+        "sha256": "4d99474c69b43badbb5ae6eb33a2eaa8702aa3406190e82581dafd807059c805"
+      },
+      {
+        "path": "patches/lkl/0202-ext-user-ownerless-reprojection.patch",
+        "sha256": "963f5c42c450f256c0d6b928f41d626c1432b3e2f31d116aad076d1e58b92e89"
+      },
+      {
+        "path": "patches/lkl/0204-ext-user-pte-protect-no-young-revoke.patch",
+        "sha256": "5e8f1a730a1b39a46e07ff2e2eae33cbca30c79d8ca1fed9f30836be9f46c803"
+      },
+      {
+        "path": "patches/lkl/0205-ext-user-file-growth-projection.patch",
+        "sha256": "60e2e75a0f8e8c2206f5f939aa4c358b9aef9700dea26efe937957dfc1251545"
+      },
+      {
+        "path": "patches/lkl/0207-ext-user-writable-shared-writeback.patch",
+        "sha256": "73ca324085604c2ea9ac14d3ac1013f196a7bd6492114aaa08aef4d4b04c65a0"
+      },
+      {
+        "path": "patches/lkl/0208-ext-user-projection-runs.patch",
+        "sha256": "5ed5c9175706471688d855dfdcae45d1143a2c1c6d4005d788bcfe6866605f11"
+      },
+      {
+        "path": "patches/lkl/0209-lkl-cpu-handoff-retire.patch",
+        "sha256": "939c94e3e7f8e940a80aa8feb3612c28b1a2088a40777ca9f6f4dbf33032ede4"
+      },
+      {
+        "path": "patches/lkl/0210-lkl-cpu-lease-snapshot.patch",
+        "sha256": "2a349fb4f561d1e1f9899f921edc9491a7700fb2238fc2e7f924cd4153fd10a6"
+      },
+      {
+        "path": "patches/lkl/0211-lkl-cpu-lease-owner-task.patch",
+        "sha256": "539144b44730b8bb5a6f98458cdc721146af6666d4753a64063b4c1a81fed26c"
+      },
+      {
+        "path": "patches/lkl/0212-ext-user-shared-writeback-deferred.patch",
+        "sha256": "eb1a27c15b6c12ebd6b3b446397e0de8b7ab4a9e9ce0edcdc029f33977deb71a"
+      },
+      {
+        "path": "patches/lkl/0213-lkl-cpu-lease-trace.patch",
+        "sha256": "51eedfc8b823b4dca8d900f048b9f33eb50ed9eeff7a25f2f901e7e3cf12dca6"
+      },
+      {
+        "path": "patches/lkl/0214-ext-user-shared-map-mkwrite.patch",
+        "sha256": "fc65ed56d12fc975b67db59a05528b877a2f417332cae00df6c3cebdd335abe6"
+      },
+      {
+        "path": "patches/lkl/0216-ext-user-quartet-oom-regular-file.patch",
+        "sha256": "3cfedafdc3180ac165945ebf80ac47302baf457acdf51a6e93b588dcee2aafee"
+      },
+      {
+        "path": "patches/lkl/0218-ext-user-exec-content-stop-abi.patch",
+        "sha256": "d5429a68ccb22509b7ec0f7840f47f862f3b58e194bb63d39f41a1b16548705c"
+      },
+      {
+        "path": "patches/lkl/0219-ext-user-range-population.patch",
+        "sha256": "d0113d0d2c4d91c1efb9fed8a7ddb531b5acabf3254d153fccdcf002da379b25"
+      },
+      {
+        "path": "patches/lkl/0220-ext-user-fork-project-copied-ptes.patch",
+        "sha256": "279d34d8c4b2d1f0784a1f8872bf9c61ed4ddf332873bb690fbc6e7e9fc0b7f1"
+      },
+      {
+        "path": "patches/lkl/0221-lkl-ext-user-stop.patch",
+        "sha256": "e25e611c40482c3ea8b7b12d0dc1d03aa3ebccce6ab05cc28b862539903b9871"
+      },
+      {
+        "path": "patches/lkl/0223-async-block-io.patch",
+        "sha256": "6d47079f5805202d3dda360639388459ff10d487c24200c8c65d716a7195fe09"
+      },
+      {
+        "path": "patches/lkl/0224-lkl-ext-user-uaccess-cache.patch",
+        "sha256": "c6161f5aed6d8abaca2dde90454280de76d13187bf70957bf4aaf7bc693c7033"
+      },
+      {
+        "path": "patches/lkl/0225-ext-user-pid1-signal-diagnostic.patch",
+        "sha256": "451a8f20367fde30bc0576e5d722fa0f0c17bcfeded4fb4c163ac27081f16b1c"
+      },
+      {
+        "path": "patches/lkl/0226-ext-user-fork-populate-direct-blocks.patch",
+        "sha256": "1a197a9797a8d1dd1d95186bbdce5aa6b178272e6ba0410e79881e6ce6695c6c"
+      },
+      {
+        "path": "patches/lkl/0227-lkl-cpu-lease-owner-work.patch",
+        "sha256": "eee23484d913a23bec744672a258ba062f26d47d5bb469d3e06f0da7b6488aca"
+      },
+      {
+        "path": "patches/lkl/0228-virtio-synchronous-avail-progress.patch",
+        "sha256": "7b4ea53155855ec41e04ca18992397f387a4b711b6888a90630462d19f46331e"
+      },
+      {
+        "path": "patches/lkl/0229-ext-user-metadata-reservation-window.patch",
+        "sha256": "6c16e6487ed63ae70189688da26a59a5778c23e21e72152c15f01a9184be53af"
+      },
+      {
+        "path": "patches/lkl/0230-ext-user-notifier-no-vma-walk.patch",
+        "sha256": "94c0f7c8ad8bbfeb8a4139dab06d239313ffb178f1b9f11f695171b2ac2fc76e"
+      },
+      {
+        "path": "patches/lkl/0231-ext-user-migration-reprojection.patch",
+        "sha256": "207d4ccc54aed2eb42a590eaba5f2f072c21a5bac60896c005000f04bcb3be3f"
+      },
+      {
+        "path": "patches/lkl/0235-ext-user-oom-reaper-nonblockable.patch",
+        "sha256": "9a875970727a8b3e07c599a164f0d6837e09128997e367e606d9fb65ae639dbb"
+      },
+      {
+        "path": "patches/lkl/0236-ext-user-ghost-census.patch",
+        "sha256": "eb9a82311bd788610603b0e64b5493ef86e6c96928a6ff7fe8d3f7c7137fe90f"
+      },
+      {
+        "path": "patches/lkl/0237-ext-user-readahead-tail-private.patch",
+        "sha256": "7d6f23442c0120ce0a29c8e8bec383d99f647792b70088bc44a50b250bdc4bfa"
+      },
+      {
+        "path": "patches/lkl/0239-ext-user-attach-error-sites.patch",
+        "sha256": "5a03548ab420c7aaec471e4c5d0c57d3532f5b98059c27c5025fcb79d507fa3f"
+      },
+      {
+        "path": "patches/lkl/0240-ext-user-quartet-selftest-hooks.patch",
+        "sha256": "bd8727f3feeb2389b3b8f754f5b467c6ad11325f81dfa6ea4e3507eeb73ce8bf"
+      },
+      {
+        "path": "patches/lkl/0241-lkl-zone-movable-quartets.patch",
+        "sha256": "9e99a76cce427eadd77b967b1348576080557d89a6fff35c489f289899b7232a"
+      },
+      {
+        "path": "patches/lkl/0242-ext-user-unlimited-stack-window.patch",
+        "sha256": "bcf04b04aac51e6451614caa1c5541554295e4e50ad865586d76aff7b2425b65"
+      },
+      {
+        "path": "patches/lkl/0243-mm-quartet-marker.patch",
+        "sha256": "e9b6b23d3aa03fe6e274cbba690b7b7fefcec4ec17c721e51bb2587a62a4907e"
+      },
+      {
+        "path": "patches/lkl/0244-ext-user-migration-ticket.patch",
+        "sha256": "ed69e890bb99ece61b5a6bc24eb8d23e59b27c527927bd120b89f53213f80f60"
+      },
+      {
+        "path": "patches/lkl/0245-mm-quartet-atomic-migration.patch",
+        "sha256": "6b73e1781d80ced173325fd1740936ed4c4ed66348623fd995f319cc7aa2ff45"
+      },
+      {
+        "path": "patches/lkl/0246-ext-user-resume-oracle-heal.patch",
+        "sha256": "0165e8e787f5ee6ef1e8e95de039b42d6114b9b31faa57c0e6b1c44111edbb9f"
+      },
+      {
+        "path": "patches/lkl/0247-ext-user-migration-ticket-origin.patch",
+        "sha256": "498097b000b2da65d1de2cbfb9782e8e591720687d6e6e274b8bde1813a820bd"
+      },
+      {
+        "path": "patches/lkl/0248-ext-user-oom-reap-after-release.patch",
+        "sha256": "5b9300807afd9247e0e8e9ff27bb0c871fcb92b59ce6744623a258114b643643"
+      },
+      {
+        "path": "patches/lkl/0249-ext-user-real-oom-selftest.patch",
+        "sha256": "1f97ca297cbae977e4171ac2ac3a67df013a9894c4a0c39d9269630e5602df1c"
+      },
+      {
+        "path": "patches/lkl/0250-ext-user-deferred-code-release.patch",
+        "sha256": "5447fa561e897f5dc6998123a3ef730e4b463c3b808dd0286dc2b0f217c0ca57"
+      },
+      {
+        "path": "patches/lkl/0251-external-task-group-exit-commit.patch",
+        "sha256": "5aaa6403fc7924b70bf6038444791a069746f02b7b94a803698524fb85326352"
+      },
+      {
+        "path": "patches/lkl/0252-ext-user-foreign-arena.patch",
+        "sha256": "35dbcf6fe7714f862459c3317c186dcffa6ab2c690ab08dc8af611c870dd54cb"
+      },
+      {
+        "path": "patches/lkl/0253-ext-user-unprojected-special-vmas.patch",
+        "sha256": "89b01bc97fd91c847163fd4cbd3ae12a07c625c51236fc02f718479f056e29e3"
+      },
+      {
+        "path": "patches/lkl/0254-ext-user-fault-driven-projection.patch",
+        "sha256": "6c98ebcf932231667df417ac6aa09ee5d41dbfcad489062642f28872e92d7d96"
+      },
+      {
+        "path": "patches/lkl/0255-ext-user-reconcile-only-native-slots.patch",
+        "sha256": "56a1fca3f00d216a21d3a9e13d5db46667b356f30c3dc4a1a7943929058aa03f"
+      },
+      {
+        "path": "patches/lkl/0256-ext-user-selftest-projected-rollback.patch",
+        "sha256": "0c78cd7678e2c475ce9cb096e64b71354aa1dbc7a3541e4981a8d1c58cf637c4"
+      },
+      {
+        "path": "patches/lkl/0257-ext-user-early-foreign-arena.patch",
+        "sha256": "ea290ee805e35f6f5844825f64aa100c9d64d9cf9ee726d2622e69c2f814695f"
+      },
+      {
+        "path": "patches/lkl/0258-ext-user-composite-quartet-projection.patch",
+        "sha256": "15511f7c94dc25ad5320c23e3139366507ffaa15099a4c5052238c741b635a16"
+      },
+      {
+        "path": "patches/lkl/0259-ext-user-fail-mm-site.patch",
+        "sha256": "f75f8bfc049ce89925ad90213a400f9df0c900d94a3ae2bc286b8622e6663467"
+      },
+      {
+        "path": "patches/lkl/0260-ext-user-shared-quartet-fault-sigbus.patch",
+        "sha256": "eb6fbdb47eefc98b7ef0ed5a7f9a930994e048cf1e5e944c62cbbd89f94c71ab"
+      },
+      {
+        "path": "patches/lkl/0261-ext-user-native-retry-fault-signal.patch",
+        "sha256": "c834b1b012b317dc3e55c64ac325e819ea6df3b6c9a82237469c8c87e072064e"
+      },
+      {
+        "path": "patches/lkl/0262-ext-user-retire-obsolete-shared-block.patch",
+        "sha256": "34d02ba4f658cd21d959693732d070f6b88e3379f150d59533e47a7e95de2776"
+      },
+      {
+        "path": "patches/lkl/0263-ext-user-quartet-failure-diagnostics.patch",
+        "sha256": "f0b0f965fb9eed5a74e9da47132561902bd5a04f2b2452946e00ca8fa1c94bc2"
+      },
+      {
+        "path": "patches/lkl/0264-ext-user-shared-file-missing-pages.patch",
+        "sha256": "d0131a4dfed8683d6743229324d944cf72d7cfa561376222641c3fe75e617fa0"
+      },
+      {
+        "path": "patches/lkl/0265-ext-user-refresh-shared-file-owner.patch",
+        "sha256": "1a6c15c229edf9558e992853dc713cddd19a1cb4d786d41ca051459275fdc127"
+      },
+      {
+        "path": "patches/lkl/0266-ext-user-refresh-anonymous-shared-file-owner.patch",
+        "sha256": "96b077f2dccea44e192bfe53d9acf12ffdac91b30f2dc1cc44374ce6abb3a0b0"
+      },
+      {
+        "path": "patches/lkl/0267-ext-user-populate-interruption.patch",
+        "sha256": "bcf0b723ac718e5418a8e5cd16f2e3a970b6b974afc21e42fdc3e7fab70d5498"
+      },
+      {
+        "path": "patches/lkl/0268-host-socket-guest-copy-trace.patch",
+        "sha256": "ac0d2916f43036af5ba704322a3fa81403b8b56d88d06fd1a475ec8c2bf7f1bb"
+      },
+      {
+        "path": "patches/lkl/0269-host-socket-ioctl-copy-safety.patch",
+        "sha256": "cef4b27c21e968585d458794763d5caca7b24c10c1c785a1ecfd3664dd1fd6af"
+      },
+      {
+        "path": "patches/lkl/0270-native-fault-lease-diagnostics.patch",
+        "sha256": "639006ea9a5a61ea0dee2d9e8cf61b5fbdc1e52ac41a04f44c4dba285a411dce"
+      },
+      {
+        "path": "patches/lkl/0271-native-retry-fault-stage.patch",
+        "sha256": "2899cb7432a4d7ec1713b8be68e811bfde6c6671ab1542f01a62e6a28dbdf0eb"
+      },
+      {
+        "path": "patches/lkl/0272-ext-user-rehome-obsolete-shared-fault.patch",
+        "sha256": "59330ba8d8e2191cb531c2377668bff70404be49ef40eaace61687e547a48338"
+      },
+      {
+        "path": "patches/lkl/0273-ext-user-defer-shared-fault-rehome.patch",
+        "sha256": "182c9c90d25e7c4c3175228c1f5b5f0e1ceaf92b71877874485b6af2646e91f2"
+      },
+      {
+        "path": "patches/lkl/0274-ext-user-defer-fault-projection-barrier.patch",
+        "sha256": "f2e9d66fe2db7b7bc76f6cd685f3c72fcfd0e0ba20a89451f6213040c470a201"
+      },
+      {
+        "path": "patches/lkl/0275-ext-user-uaccess-lease-profile.patch",
+        "sha256": "35f2ea7d95cdb7ed894c88ca60458a5ad9573c30dcd02d7fe23e198403f1322a"
+      },
+      {
+        "path": "patches/lkl/0276-lkl-cpu-lease-host-time.patch",
+        "sha256": "d4b3ed4b944aa9d6870f5f36393df133eb3f5b1f434c65217a99cbe1a05f15c6"
+      },
+      {
+        "path": "patches/lkl/0277-host-socket-terminal-readiness.patch",
+        "sha256": "3159ec72c32b037158c0046e28a0340f8bb81d15058e5383048a840d3cc0bd28"
+      },
+      {
+        "path": "patches/lkl/0278-ext-user-resident-exec-fault-around.patch",
+        "sha256": "b10f1a3529a6db6c32b53d54a676eba3b4cfe8bfb5b0c03016f3e488e381e9d9"
+      },
+      {
+        "path": "patches/lkl/0279-ext-user-madvise-batch-reprojection.patch",
+        "sha256": "52c95f7153aba6b7f954d8ac6cb2d588dbf6c5c32b622d4e4d08100d390db1bd"
+      },
+      {
+        "path": "patches/lkl/0280-ext-user-madvise-phase-timing.patch",
+        "sha256": "1c555e9ae995ae6391f41781cde4a7601ba908e303947e1629b3c3d6019bdf58"
+      },
+      {
+        "path": "patches/lkl/0281-ext-user-exit-exec-phase-timing.patch",
+        "sha256": "fa96a4fa41d7c9473dc237a754d29bba22fbe4863e1ac813a35a4ea00265ba71"
+      },
+      {
+        "path": "patches/lkl/0282-ext-user-sparse-madvise-rehome.patch",
+        "sha256": "9a785a45dfb732a580b70254ac12e6331cda4ae32efeeab5d33757db3838b208"
+      },
+      {
+        "path": "patches/lkl/0283-ext-user-mm-teardown-phase-timing.patch",
+        "sha256": "e65f19d6b14cd8a6838aeca0c7efa6fb87070861fa5756df28866704039375f0"
+      },
+      {
+        "path": "patches/lkl/0284-ext-user-skip-cold-pte-unmap.patch",
+        "sha256": "ebbafbebfe1f4daed6d790853da0c1638d4173e59d027eb05feba2dfa1886995"
+      },
+      {
+        "path": "patches/lkl/0285-ext-user-skip-released-mm-pte-work.patch",
+        "sha256": "83c3f59dd9fe19588ee109be102e5c05d1e9e5803be3c6f590669ab307ee57ae"
+      },
+      {
+        "path": "patches/lkl/0286-ext-user-resident-exec-batch.patch",
+        "sha256": "3c9a3748f0300e0dcd4d157ff614f82bede82d303d54c1f1dc2bcd9fcc119138"
+      },
+      {
+        "path": "patches/lkl/0287-ext-user-task-pointer-diagnostics.patch",
+        "sha256": "39f9ea6278d3c661cfc7479ff27199a9019841f8a8bd645fdb3e353ffb1ac3f7"
+      },
+      {
+        "path": "patches/lkl/0288-ext-user-zap-dirty-folio-lock.patch",
+        "sha256": "770797393a6dea947b6f74bdb6df237b2eae8166da899f47ce6ef132d3a9ddc6"
+      },
+      {
+        "path": "patches/lkl/0289-ext-user-fused-syscall-lease.patch",
+        "sha256": "96c12f1cbcdbd5ccddee263f65843dae4e278afb2b6513ac5a17039909c783e8"
+      },
+      {
+        "path": "patches/lkl/0290-lkl-observability.patch",
+        "sha256": "1dcd63099335ed60c3eaac92e7b58227d31f59ce54bef18074121fc5f17ecd49"
+      },
+      {
+        "path": "patches/lkl/0291-lkl-syscall-observability.patch",
+        "sha256": "0cb693a46d5f20a6735e6bfb26864d810826c0a71abe4286bcb32059d8ce5145"
+      },
+      {
+        "path": "patches/lkl/0292-external-task-autonomous-reap.patch",
+        "sha256": "a982c739f6141b033456ac30dfcc58618c680cf894572af44f1c3db08037a294"
+      },
+      {
+        "path": "patches/lkl/0293-ext-user-inherited-native-reservation-gaps.patch",
+        "sha256": "ec41becf7bea372ed10188a45e67ceafb7d12a2e14b54a0e7947b2e7ce9b1414"
+      },
+      {
+        "path": "patches/lkl/0294-ext-user-perf-lean-gating.patch",
+        "sha256": "e6944405545b656c8935d057233357fec9eb9cfbd3ce5a833f769e1a7f0b3330"
+      },
+      {
+        "path": "patches/lkl/0295-ext-user-ptrace.patch",
+        "sha256": "254ebc5841f53fb606b7356a9add35f63da5dcb664ed3daa0bb98d9d9f4b3cef"
+      },
+      {
+        "path": "patches/lkl/0296-mm-warn-cow-dma-seq.patch",
+        "sha256": "a38886e6b885d92044fe03aa4e11cec592e36da5fa676e8fabb6a5db468f3286"
+      },
+      {
+        "path": "patches/lkl/0297-ext-user-ro-shared-private.patch",
+        "sha256": "d653bf2947f6089bba276e3ceb8f724ced3d700172dcfb03cbc7af71caf6781c"
+      },
+      {
+        "path": "patches/lkl/0298-ext-user-stale-ghost-fault.patch",
+        "sha256": "ebe4f810bf182d9a3da8a55f2ab04843ce3f60abafc6e6cc06c1236e4b4659f5"
+      },
+      {
+        "path": "patches/lkl/0299-ext-user-attach-eintr.patch",
+        "sha256": "50ae068248774e32ddb65eab5e24c39dd33fa7e64ed4d7f07b91a2224b3bb960"
+      },
+      {
+        "path": "patches/lkl/0301-ext-user-fault-profile.patch",
+        "sha256": "bac327b77910e52f0946ae50e1a3ec6eae20a76ea2214f8798cfaf5d3fa2995d"
+      },
+      {
+        "path": "patches/lkl/0302-ext-user-cpu-acct.patch",
+        "sha256": "131cca0ab8a6726391685f71a95105bff2cd687cd9e762c575c5512c676a6f58"
+      },
+      {
+        "path": "patches/lkl/0303-ext-user-cpu-acct-sites.patch",
+        "sha256": "c2a66c8f3a050b99f5bff628be939cb98082ed1b3ec40bef10c5c66a1a4e68b7"
+      },
+      {
+        "path": "patches/lkl/0304-ext-user-syscall-steps.patch",
+        "sha256": "31243f8fa0e07d12f6dfbd2cbf6bf763bb5449b7c62da14bbabeafbfcd4bf6e9"
+      },
+      {
+        "path": "patches/lkl/0305-ext-user-bind-switch-steps.patch",
+        "sha256": "07e2787a9a7d9b0e39c008603815ec65a675bf4c00f151a0c4e865cf965c8a01"
+      },
+      {
+        "path": "patches/lkl/0306-sched-clock-tsc.patch",
+        "sha256": "a99979063e3f4c9624063a207230e0ae078335fdac1782101b984626df2fce0a"
+      },
+      {
+        "path": "patches/lkl/0307-clocksource-tsc-switch-split.patch",
+        "sha256": "cb6336b057bc034600a4051ca9dac941da1e1db6c5c43068acda7c01e95250a5"
+      },
+      {
+        "path": "patches/lkl/0308-lease-occupancy-phases.patch",
+        "sha256": "c4291e65558e1ff19f5ee8ec89d2d4424f6f4023d5f516a7b78b42a2591f2026"
+      },
+      {
+        "path": "patches/lkl/0309-lease-occupancy-stages.patch",
+        "sha256": "117ce42f4c6587555a8499a803131471c2c1a835fda3f3ca9960f2cb9eac5788"
+      },
+      {
+        "path": "patches/lkl/0310-lease-handoff-expiry.patch",
+        "sha256": "83c03adce24f94288075aef9302bd1f1e4120088aeca7580dad406fca4da361a"
+      },
+      {
+        "path": "patches/lkl/0311-lease-spin-handoff.patch",
+        "sha256": "17389566d34c9895e049916da8ce55643060d2c41067d1eb9d51f59a1363398d"
+      },
+      {
+        "path": "patches/lkl/0312-lease-long-hold-breakdown.patch",
+        "sha256": "28c4dc3937ce8fb4e8e4c41bbaa18df6629fbfc0802e537e703c4b159e1c3c20"
+      },
+      {
+        "path": "patches/lkl/0313-ext-user-shared-file-realign.patch",
+        "sha256": "d190101547c16d6ee3eede8d592d342f9848cdcfc216b0a117a26c162058286a"
+      },
+      {
+        "path": "patches/lkl/0314-ext-user-prefetch-cap.patch",
+        "sha256": "8b246e64273b87020df8f118c39de737d908b1ac7926929d036e17c507ffec11"
+      },
+      {
+        "path": "patches/lkl/0315-fault-clone-irq-stamps.patch",
+        "sha256": "7d1a237433a6db5ce256a760189d614f23f7feeb2c27316ab9ca24877d900161"
+      },
+      {
+        "path": "patches/lkl/0316-ext-user-invalidate-end-symmetry.patch",
+        "sha256": "6ccacc4a0a88b2f563aaf6cc1eb7c6b798671809d5a3281dc3a7f3cd9136bd5d"
+      },
+      {
+        "path": "patches/lkl/0317-lease-host-cputime-preempt.patch",
+        "sha256": "eb6c4ce5d9e8471e39289849ef974a4534fe3817c8189304c5b3f08f412a4c83"
+      },
+      {
+        "path": "patches/lkl/0318-irq-poll-fork-batch-alloc-stamps.patch",
+        "sha256": "62078b0ba64307be8b8d0f6604bbc92182957f0f2f2880b98f4f9e126696288c"
+      },
+      {
+        "path": "patches/lkl/0319-ext-user-mprotect-lazy.patch",
+        "sha256": "ad981cf17999176d7990a56b2728ebce4bf8c892bcbdc8f866f3d9ad79652107"
+      },
+      {
+        "path": "patches/lkl/0320-lease-realign-hardening-op-attribution.patch",
+        "sha256": "5b098ae20f52cdb00157dce29863454cc4dba75a9af0a76e21ecf9fc6798565c"
+      },
+      {
+        "path": "patches/lkl/0321-lease-spin-config-verify-projection.patch",
+        "sha256": "de18ebeac41deae3433e44e3e69ac2cf6d187a635f3828731953c22157f0473a"
+      },
+      {
+        "path": "patches/lkl/0322-kthread-courtesy-fork-alloc-finish-wq.patch",
+        "sha256": "628f216196f6edbad488db3eb7d469f354d06648556784a6d66f221d92a3ad2d"
+      },
+      {
+        "path": "patches/lkl/0323-fork-diff-breakeven.patch",
+        "sha256": "bf02d5ccc7d78bcce9097b935ab81c92d98aaaecbd521fa67b821cdb7c3256fe"
+      },
+      {
+        "path": "patches/lkl/0324-shared-file-quartet-tail-heal.patch",
+        "sha256": "899c2b93b7ea5d45c909999373895033b1893aa02afe6384cdb7403bfcf08235"
+      },
+      {
+        "path": "patches/lkl/0325-per-slice-cputime.patch",
+        "sha256": "d4c55e651015be2809a5bbb0a1951e91a869a1c3d7ad94bb7e2ce0c9cb8ac994"
+      },
+      {
+        "path": "patches/lkl/0326-munmap-stages-reclaim-caller.patch",
+        "sha256": "1e6a0316ea472ce306fede0d8a83267586c8d8862962e44cb9a35eddd8efafd8"
+      },
+      {
+        "path": "patches/lkl/0327-fork-diff-sampling.patch",
+        "sha256": "33d0224523d3a08bfaef6925dc03401cbf7a88754db1374a4925beba8e20a517"
+      },
+      {
+        "path": "patches/lkl/0328-change-owner-noop.patch",
+        "sha256": "c255eeefa792629da81ca75fb1baafb0b192033a07251df7b05ac79064f29f96"
+      },
+      {
+        "path": "patches/lkl/0329-cputime-off-timer-bind-stamps.patch",
+        "sha256": "8f616d9a616a01177c13ca8fc450be8fda41179a32a0924fdba1eadb0d382eb9"
+      },
+      {
+        "path": "patches/lkl/0330-ptrace-stuck-dump-lease-peek.patch",
+        "sha256": "de35cbb8d802323604fb7409cd7dd9d759626aa9d2493b4f9859482d2b7bb9bd"
+      },
+      {
+        "path": "patches/lkl/0331-realign-transient-kill-flag.patch",
+        "sha256": "1671bb2d44c17ca69a831b171de99fdb1a2ae7ccf54b599f9fd31fa137fe0267"
+      },
+      {
+        "path": "patches/lkl/0332-anon-fault-stage-stamps.patch",
+        "sha256": "9026e4736b23961ff3d72611c86a2eb4f81dd2be4ac23b2ae82d117f2c3645d6"
+      },
+      {
+        "path": "patches/lkl/0333-hostop-inflight-marker.patch",
+        "sha256": "4e617c7f04c6419d819f5b675a1179ccef51a8ba8c71a197af305658389851e1"
+      },
+      {
+        "path": "patches/lkl/0334-fork-exec-route-stamps.patch",
+        "sha256": "90475f76f7885c2c73db25c53aa98266f8a317bd08232e69326999b9812b494b"
+      },
+      {
+        "path": "patches/lkl/0335-stuck-snapshot-extension.patch",
+        "sha256": "57e2b5fb1bc2c46fb269b16f6f28de4b417167fe847a49057d6ae8f0b61aa89b"
+      },
+      {
+        "path": "patches/lkl/0336-attach-vmspace-substamps.patch",
+        "sha256": "7b041bc801be36dd2eece8a0c79f891d561d2a84d509dd2f8da591a0ba8f20ce"
+      }
+,
+      {
+        "path": "patches/lkl/0337-fault-block-stage-stamps.patch",
+        "sha256": "bf201ee1feb14f530456d040a5daa0b638538e60def6a9d8d2d05589a2c86817"
+      },
+      {
+        "path": "patches/lkl/0338-exit-stage-sleep-site.patch",
+        "sha256": "538bc6f5e02abb61cf34bb6e41e2234709cb14b1ade3fb63d49deadbf6a62b5d"
+      },
+      {
+        "path": "patches/lkl/0340-fork-hot-prefetch.patch",
+        "sha256": "0901fc85352f280048d074ce612cb4563224d553e0c5204a1dd19212d6f342f4"
+      },
+      {
+        "path": "patches/lkl/0341-slice-stall-classifier.patch",
+        "sha256": "565c4d36aed1908dd477ac7be72344d8ca9363908b2d5c08502ec96c27ce6107"
+      },
+      {
+        "path": "patches/lkl/0343-compaction-free-quartet-put.patch",
+        "sha256": "998cc4c69d030dace50d3ca436916e112f9d8819264d115096f0cedcaddfba70"
+      },
+      {
+        "path": "patches/lkl/0344-dirty-mm-stale-slot-guard.patch",
+        "sha256": "a01a556f327715abc33d5a038c30dc57dd5063f35cd494dcb45c9484f0883f5d"
+      },
+      {
+        "path": "patches/lkl/0345-projection-pin-single-owner.patch",
+        "sha256": "74873d2aa769c131879733adc2f1393116cd21858395c66f83aa88806533780f"
+      }
+    ]
+  },
+  "xterm": {
+    "package": "@xterm/xterm",
+    "version": "5.5.0",
+    "git_commit": "9ba6c00a195c95fcf8292a2b9084d91450e5daae",
+    "archive_url": "https://registry.npmjs.org/@xterm/xterm/-/xterm-5.5.0.tgz",
+    "archive_size_bytes": 582820,
+    "archive_sha256": "bd954fa721872170188cc5d7e83e88db3c83c9a18a4e8d24c2783d26491f59d2",
+    "npm_integrity": "sha512-hqJHYaQb5OptNunnyAnkHyM8aCjZ1MEIDTQu1iIbbTD/xops91NB5yq1ZK/dC2JDbVWtF23zUtl9JE2NqwT87A==",
+    "vendored": {
+      "vendor/xterm/xterm.js": "1f991ac3b4b283ebf96e60ae23a00a52765dd3a2e46fa6fdda9f1aab032f7495",
+      "vendor/xterm/xterm.css": "ba8e6985669488981ccf40c0cefe3aba80722cb6c92de7ad628b0bd717faf2b6",
+      "vendor/xterm/LICENSE": "b569f629d00f2626a8100df2a1798210535621e42164dfd426a6fe5aac7b0ccd"
+    }
+  },
+  "xterm_fit": {
+    "package": "@xterm/addon-fit",
+    "version": "0.10.0",
+    "git_commit": "9ba6c00a195c95fcf8292a2b9084d91450e5daae",
+    "archive_url": "https://registry.npmjs.org/@xterm/addon-fit/-/addon-fit-0.10.0.tgz",
+    "archive_size_bytes": 4300,
+    "archive_sha256": "917ac44972453d5eed52edc1e50260c76398ce48cf2290c2e60671102bba0b33",
+    "npm_integrity": "sha512-UFYkDm4HUahf2lnEyHvio51TNGiLK66mqP2JoATy7hRZeXaGMRDr00JiSF7m63vR5WKATF605yEggJKsw0JpMQ==",
+    "vendored": {
+      "vendor/xterm/addon-fit.js": "bdaefa370b1bfc42ee88d46fe6072400902a4d4b2d45cd93438dda9b23c97089",
+      "vendor/xterm/addon-fit.LICENSE": "e256f01188af527e4d06d21d06fbf785ae9c50d4b328bf03cbe0ba7f0aa4228f"
+    }
+  },
+  "qrcodegen": {
+    "name": "Nayuki QR Code generator C library",
+    "version": "1.8.0",
+    "tag": "v1.8.0",
+    "git_commit": "720f62bddb7226106071d4728c292cb1df519ceb",
+    "license": "MIT",
+    "source_urls": {
+      "qrcodegen.c": "https://raw.githubusercontent.com/nayuki/QR-Code-generator/720f62bddb7226106071d4728c292cb1df519ceb/c/qrcodegen.c",
+      "qrcodegen.h": "https://raw.githubusercontent.com/nayuki/QR-Code-generator/720f62bddb7226106071d4728c292cb1df519ceb/c/qrcodegen.h"
+    },
+    "vendored": {
+      "vendor/qrcodegen/qrcodegen.c": "2cc48d468e0b46ee1197978ddd791d25a936b807a09f3aba55e4f35010a0d494",
+      "vendor/qrcodegen/qrcodegen.h": "8ba584c6feb9501318ca7e9a54e801425c012f2cb55e7a6d56975c7c56eb84f3",
+      "vendor/qrcodegen/LICENSE": "50ac73d01413f2b8028958e337ac2b51ea73e76bfab4a9467d84e1ee5c9e627c"
+    }
+  },
+  "lmbench": {
+    "name": "lmbench",
+    "version": "3.0-a9+debian.1",
+    "url": "https://deb.debian.org/debian/pool/non-free/l/lmbench/lmbench_3.0-a9+debian.1.orig.tar.gz",
+    "archive_size_bytes": 417941,
+    "sha256": "cbd5777d15f44eab7666dcac418054c3c09df99826961a397d9acf43d8a2a551",
+    "provenance": "Debian official source archive"
+  },
+  "busybox": {
+    "version": "1.37.0",
+    "url": "https://www.busybox.net/downloads/busybox-1.37.0.tar.bz2",
+    "archive_size_bytes": 2565764,
+    "sha256": "3311dff32e746499f4df0d5df04d7eb396382d7e108bb9250e7b519b837043a4",
+    "source_date_epoch": 1727386260
+  },
+  "freebsd": {
+    "release": "14.4-RELEASE",
+    "source_url": "https://github.com/freebsd/freebsd-src.git",
+    "source_commit": "a456f852d14544460204036ea55f45a9c7e04972",
+    "source_purpose": "read-only source review",
+    "patches": [],
+    "url": "https://download.freebsd.org/releases/VM-IMAGES/14.4-RELEASE/amd64/Latest/FreeBSD-14.4-RELEASE-amd64-ufs.qcow2.xz",
+    "manifest_url": "https://download.freebsd.org/releases/VM-IMAGES/14.4-RELEASE/amd64/Latest/CHECKSUM.SHA256",
+    "sha256": "56e2893161b1f207c5022c6b41a9512adba41815d4518b1c935b0fc5febbb8c0"
+  },
+  "ubuntu": {
+    "release": "24.04 LTS",
+    "codename": "noble",
+    "build": "20260926",
+    "architecture": "amd64",
+    "artifact": "ubuntu-24.04-server-cloudimg-amd64-root.tar.xz",
+    "url": "https://cloud-images.ubuntu.com/releases/noble/release-20260926/ubuntu-24.04-server-cloudimg-amd64-root.tar.xz",
+    "sha256": "820311e238ea34d76a8ca2643d6c01065212e9417109e7397d70472a236df261",
+    "artifact_size_bytes": 229623728,
+    "archive_format": "tar.xz",
+    "archive_uncompressed_size_bytes": 1111152640,
+    "archive_member_count": 47230,
+    "manifest": "ubuntu-24.04-server-cloudimg-amd64-root.manifest",
+    "manifest_url": "https://cloud-images.ubuntu.com/releases/noble/release-20260926/ubuntu-24.04-server-cloudimg-amd64-root.manifest",
+    "manifest_sha256": "7a1a34f50dcdae1d98c51dc08283492a5e012afbf9e3233c0ebc39ce85ddb5c2",
+    "manifest_size_bytes": 19263,
+    "sha256sums_url": "https://cloud-images.ubuntu.com/releases/noble/release-20260926/SHA256SUMS",
+    "sha256sums_sha256": "cd8934d937d1509d047798e6a5acfb839c0a2d29f3e5fc87b8ec7096ffe587ca",
+    "sha256sums_size_bytes": 7843,
+    "sha256sums_signature_url": "https://cloud-images.ubuntu.com/releases/noble/release-20260926/SHA256SUMS.gpg",
+    "sha256sums_signature_sha256": "1fc4b72f025f2e89f4484a196fffe5a3412e77bf9a8c78f8f13763f8056a0950",
+    "sha256sums_signature_size_bytes": 833,
+    "signing_key_url": "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0xD2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81",
+    "signing_key_sha256": "927138de292fac4d861105a052cf56e9c5921987da385c844d88f34d19b39ab0",
+    "signing_key_size_bytes": 3325,
+    "signing_key_fingerprint": "D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81",
+    "checksum_provenance": "Canonical signed SHA256SUMS from the pinned dated Ubuntu cloud image release",
+    "verification_documentation_url": "https://ubuntu.com/docs/public-images/public-images-how-to/verify-image-checksum/",
+    "expected_packages": {
+      "init": "1.66ubuntu1",
+      "libc6:amd64": "2.39-0ubuntu8.9",
+      "systemd": "255.4-1ubuntu8.17"
+    },
+    "output_format": "raw ext4",
+    "raw_image_size_bytes": 4294967296,
+    "filesystem_label": "cloudimg-rootfs",
+    "filesystem_uuid": "5da25a4d-289a-5a0e-bd39-01266733b30b"
+  },
+  "image_builder": {
+    "name": "e2fsprogs",
+    "version": "1.47.3",
+    "url": "https://github.com/tytso/e2fsprogs.git",
+    "commit": "da631e117dcf8797bfda0f48bdaa05ac0fbcf7af",
+    "purpose": "unprivileged archive-to-ext4 provisioning only, not Linux runtime"
+  },
+  "seed_image_builder": {
+    "name": "makefs",
+    "path": "/usr/sbin/makefs",
+    "freebsd_release": "14.4-RELEASE-p3",
+    "freebsd_version": 1404000,
+    "sha256": "95aa1a30c62221f61492152e3e124630609a8bfe8ccb57039465be6f72ef00ca",
+    "filesystem": "msdosfs FAT12",
+    "purpose": "deterministic unprivileged NoCloud CIDATA seed image creation"
+  },
+  "dxvk": {
+    "name": "DXVK",
+    "version": "2.7.1",
+    "tag": "v2.7.1",
+    "git_commit": "c3dd74be6baec53786d4e064a572185b70347a17",
+    "license": "zlib",
+    "url": "https://github.com/doitsujin/dxvk/releases/download/v2.7.1/dxvk-2.7.1.tar.gz",
+    "archive_size_bytes": 10310666,
+    "sha256": "d85ce7c79f57ecd765aaa1b9e7007cb875e6fde9f6d331df799bce73d513ce87",
+    "dlls_x64": [
+      "x64/d3d9.dll",
+      "x64/d3d10core.dll",
+      "x64/d3d11.dll",
+      "x64/dxgi.dll"
+    ],
+    "purpose": "B8 guest-side D3D9/D3D11 rows: upstream release DLLs installed into the test user's Wine prefix (plan decision C1); no distribution change",
+    "newest_stable_not_pinned": {
+      "version": "3.1.1",
+      "tag": "v3.1.1",
+      "git_commit": "b1a1c99ab52b687cf950d62c88bc2fa316b41663",
+      "url": "https://github.com/doitsujin/dxvk/releases/download/v3.1.1/dxvk-3.1.1.tar.gz",
+      "archive_size_bytes": 18041512,
+      "sha256": "40565b4a724aadc4433fa4e010b4b23916d9b1f1baeee64e17186db94f54e608",
+      "reason": "DXVK 3.x requires Wine 10 (its README) and device feature khrLoadStoreOpNone (VK_KHR_load_store_op_none), which Ubuntu 24.04's Wine 9.0 winevulkan does not expose (it knows only VK_EXT_load_store_op_none): on the stock distribution Wine DXVK 3.1.1 logs 'Device does not support required feature khrLoadStoreOpNone' / 'No adapters found' on any GPU (observed on lavapipe with Wine 9.0~repack-4build3). 2.7.1 is the newest release that runs on Wine 9.0 (README: Wine 7.1 or newer)"
+    }
+  },
+  "vkd3d_proton": {
+    "name": "vkd3d-proton",
+    "version": "3.1",
+    "tag": "v3.1",
+    "git_commit": "4522cc1a8b1347f1ab1b0f7b14a23ed9444d95d1",
+    "license": "LGPL-2.1-or-later",
+    "url": "https://github.com/HansKristian-Work/vkd3d-proton/releases/download/v3.1/vkd3d-proton-3.1.tar.zst",
+    "archive_size_bytes": 5665978,
+    "sha256": "b85ea8219b71093a3924913dd7aae6172333dc0c069983ed510816d67f02120b",
+    "dlls_x64": [
+      "x64/d3d12.dll",
+      "x64/d3d12core.dll"
+    ],
+    "purpose": "B8 guest-side D3D12 row: upstream release DLLs installed into the test user's Wine prefix (plan decision C1); no distribution change"
+  }
+}

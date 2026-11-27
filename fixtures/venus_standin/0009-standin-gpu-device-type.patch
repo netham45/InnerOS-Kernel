@@ -1,0 +1,42 @@
+From: lkl-kernel contributors
+Subject: [PATCH] vkr: report a GPU device type for the lavapipe stand-in (TEST-ONLY, FreeBSD stand-in server)
+
+lavapipe is a VK_PHYSICAL_DEVICE_TYPE_CPU device; the PS5 gpud serves RADV, a GPU.  Stock Mesa (zink, device selection) refuses/deprioritises CPU devices, so the stand-in
+reports INTEGRATED_GPU to run the paths the console runs.  Never part of the product.
+
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -585,7 +585,17 @@
+    vk->GetPhysicalDeviceFeatures(args->physicalDevice, args->pFeatures);
+ }
+ 
++/* TEST-ONLY (the FreeBSD stand-in server): the stand-in renders with lavapipe, a VK_PHYSICAL_DEVICE_TYPE_CPU device; the PS5's RADV is a GPU.  Stock Mesa treats the two
++ * differently (zink and Mesa's device selection refuse or deprioritise a CPU device unless the user forces software rendering), so a stand-in that reports CPU would test
++ * a path the console never takes.  Report what the device it stands for reports. */
+ static void
++vkr_standin_gpu_device_type(VkPhysicalDeviceProperties *props)
++{
++   if (props->deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU)
++      props->deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
++}
++
++static void
+ vkr_dispatch_vkGetPhysicalDeviceProperties(
+    UNUSED struct vn_dispatch_context *dispatch,
+    struct vn_command_vkGetPhysicalDeviceProperties *args)
+@@ -594,6 +604,7 @@
+       vkr_physical_device_from_handle(args->physicalDevice);
+ 
+    *args->pProperties = physical_dev->properties;
++   vkr_standin_gpu_device_type(args->pProperties);
+ }
+ 
+ static void
+@@ -689,6 +700,7 @@
+ 
+    vn_replace_vkGetPhysicalDeviceProperties2_args_handle(args);
+    vk->GetPhysicalDeviceProperties2(args->physicalDevice, args->pProperties);
++   vkr_standin_gpu_device_type(&args->pProperties->properties);
+ }
+ 
+ static void

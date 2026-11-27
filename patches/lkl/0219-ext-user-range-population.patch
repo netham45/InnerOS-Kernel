@@ -1,0 +1,315 @@
+diff --git a/arch/lkl/include/asm/ext_user_mm.h b/arch/lkl/include/asm/ext_user_mm.h
+--- a/arch/lkl/include/asm/ext_user_mm.h
++++ b/arch/lkl/include/asm/ext_user_mm.h
+@@ -30,6 +30,8 @@
+ struct lkl_ext_user_block *lkl_ext_user_block_prepare(struct mm_struct *mm,
+ 		unsigned long address, struct page **page);
+ int lkl_ext_user_block_commit(struct lkl_ext_user_block *block);
++struct lkl_ext_user_block *lkl_ext_user_block_find(struct mm_struct *mm,
++						   unsigned long address);
+ bool lkl_ext_user_block_exists(struct mm_struct *mm, unsigned long address);
+ int lkl_ext_user_pin_shared_file_block(struct mm_struct *mm,
+ 		unsigned long address, struct vm_area_struct *vma,
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -480,7 +480,7 @@
+ 	return address / LKL_EXT_USER_LAYOUT_GRANULE;
+ }
+ 
+-static struct lkl_ext_user_block *
++struct lkl_ext_user_block *
+ lkl_ext_user_block_find(struct mm_struct *mm, unsigned long address)
+ {
+ 	return xa_load(&mm->context.ext_user->blocks,
+@@ -768,7 +768,7 @@
+ 		block = kzalloc(sizeof(*block), GFP_KERNEL);
+ 		if (!block)
+ 			goto nomem;
+-		pages = alloc_pages(GFP_HIGHUSER_MOVABLE, 2);
++		pages = alloc_pages(GFP_HIGHUSER_MOVABLE | __GFP_ZERO, 2);
+ 		if (!pages) {
+ 			kfree(block);
+ 			goto nomem;
+@@ -777,7 +777,6 @@
+ 		for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; ++i) {
+ 			block->pages[i] = nth_page(pages, i);
+ 			set_page_private(block->pages[i], 0);
+-			clear_highpage(block->pages[i]);
+ 		}
+ 		block->owner = context;
+ 		block->address = base;
+@@ -1015,6 +1014,14 @@
+ 		return false;
+ 	left_end = left->address + left->length;
+ 	right_end = right->address + right->length;
++	/* Native MAP ranges also need physically contiguous frames. The
++	 * reconciliation queue may span separately allocated 16 KiB blocks.
++	 */
++	if (left->kind == LKL_EXT_USER_PROJECT_MAP &&
++	    (right->address != left_end ||
++	     left->physical_offset > U64_MAX - left->length ||
++	     right->physical_offset != left->physical_offset + left->length))
++		return false;
+ 	return right->address <= left_end && left->address <= right_end;
+ }
+ 
+@@ -1638,18 +1645,11 @@
+ 	long populated;
+ 	int error;
+ 
++	populated = populate_vma_page_range(vma, start, end, NULL);
++	if (populated != (end - start) >> PAGE_SHIFT)
++		return populated < 0 ? populated : -ENOMEM;
+ 	for (block = ALIGN_DOWN(start, LKL_EXT_USER_LAYOUT_GRANULE);
+ 	     block < end; block += LKL_EXT_USER_LAYOUT_GRANULE) {
+-		unsigned long first = max(start, block);
+-		unsigned long last = min(end, block +
+-					LKL_EXT_USER_LAYOUT_GRANULE);
+-
+-		error = lkl_ext_user_rehome_block(mm, block);
+-		if (error)
+-			return error;
+-		populated = populate_vma_page_range(vma, first, last, NULL);
+-		if (populated != (last - first) >> PAGE_SHIFT)
+-			return populated < 0 ? populated : -ENOMEM;
+ 		error = lkl_ext_user_rehome_block(mm, block);
+ 		if (error)
+ 			return error;
+@@ -2370,51 +2370,20 @@
+ 	while (base < end) {
+ 		struct lkl_ext_user_block *block =
+ 			lkl_ext_user_block_find(mm, base);
+-		struct lkl_ext_user_projection ops[LKL_EXT_USER_ANON_QUARTET_PAGES];
+ 		unsigned int i;
+ 
+-		if (!block) {
+-			unsigned int count = 0;
+-
+-			/* Notifier revocation also unmaps ownerless file quartets.
+-			 * Restore every still-present PTE before native execution.
+-			 */
+-			for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; ++i) {
+-				struct lkl_ext_user_projection op;
+-
+-				error = lkl_ext_user_lookup_projection(mm,
+-					base + i * PAGE_SIZE, &op);
+-				if (error == -EFAULT) {
+-					error = 0;
+-					continue;
+-				}
+-				if (error)
+-					break;
+-				ops[count++] = op;
+-			}
++		if (block && !READ_ONCE(block->mapped)) {
++			struct lkl_ext_user_projection op = {
++				.kind = LKL_EXT_USER_PROJECT_UNMAP,
++				.address = base,
++				.length = LKL_EXT_USER_LAYOUT_GRANULE,
++			};
++
++			lkl_ext_user_projection_append(mm, op);
++			/* Do not release the owner pins before native UNMAP finishes. */
++			error = lkl_ext_user_flush_mm(mm);
+ 			if (error)
+ 				break;
+-			if (count) {
+-				error = lkl_ext_user_projection_ops->project(
+-					context->vmspace, ops, count);
+-				if (error)
+-					break;
+-			}
+-			goto next;
+-		}
+-		if (!READ_ONCE(block->mapped)) {
+-			if (context->vmspace) {
+-				ops[0] = (struct lkl_ext_user_projection) {
+-					.kind = LKL_EXT_USER_PROJECT_UNMAP,
+-					.address = base,
+-					.length = LKL_EXT_USER_LAYOUT_GRANULE,
+-					.mm_id = context->id,
+-				};
+-				error = lkl_ext_user_projection_ops->project(
+-					context->vmspace, ops, 1);
+-				if (error)
+-					break;
+-			}
+ 			if (!block->moving) {
+ 				xa_erase(&context->blocks,
+ 					 lkl_ext_user_block_key(base));
+@@ -2422,16 +2391,26 @@
+ 			}
+ 			goto next;
+ 		}
++		/* Preserve the previous per-slot lookup, but publish the entire
++		 * range in projection batches rather than one host call per block.
++		 */
+ 		for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; ++i) {
++			struct lkl_ext_user_projection op;
++
+ 			error = lkl_ext_user_lookup_projection(mm,
+-				base + i * PAGE_SIZE, &ops[i]);
++				base + i * PAGE_SIZE, &op);
++			if (error == -EFAULT && !block) {
++				error = 0;
++				continue;
++			}
+ 			if (error)
+ 				break;
+-		}
+-		if (error)
+-			break;
+-		error = lkl_ext_user_projection_ops->project(context->vmspace,
+-			ops, LKL_EXT_USER_ANON_QUARTET_PAGES);
++			lkl_ext_user_projection_append(mm, op);
++			if (context->failed) {
++				error = -EIO;
++				break;
++			}
++		}
+ 		if (error)
+ 			break;
+ next:
+@@ -2439,6 +2418,8 @@
+ 			break;
+ 		base += LKL_EXT_USER_LAYOUT_GRANULE;
+ 	}
++	if (!error)
++		error = lkl_ext_user_flush_mm(mm);
+ 	mutex_unlock(&context->blocks_mutex);
+ 	return error;
+ }
+diff --git a/mm/mmap.c b/mm/mmap.c
+--- a/mm/mmap.c
++++ b/mm/mmap.c
+@@ -593,20 +593,13 @@
+ 			if (resident_pages < len >> PAGE_SHIFT)
+ 				populated_end = addr + resident_pages * PAGE_SIZE;
+ 		}
++		nr = populate_vma_page_range(vma, addr, populated_end, NULL);
++		if (nr != (populated_end - addr) >> PAGE_SHIFT) {
++			error = nr < 0 ? nr : -ENOMEM;
++			goto managed_unmap;
++		}
+ 		for (block = ALIGN_DOWN(addr, LKL_EXT_USER_LAYOUT_GRANULE);
+ 		     block < populated_end; block += LKL_EXT_USER_LAYOUT_GRANULE) {
+-			unsigned long first = max(addr, block);
+-			unsigned long last = min(populated_end, block +
+-						 LKL_EXT_USER_LAYOUT_GRANULE);
+-
+-			error = lkl_ext_user_rehome_block(mm, block);
+-			if (error)
+-				goto managed_unmap;
+-			nr = populate_vma_page_range(vma, first, last, NULL);
+-			if (nr != (last - first) >> PAGE_SHIFT) {
+-				error = nr < 0 ? nr : -ENOMEM;
+-				goto managed_unmap;
+-			}
+ 			error = lkl_ext_user_rehome_block(mm, block);
+ 			if (error)
+ 				goto managed_unmap;
+diff --git a/mm/memory.c b/mm/memory.c
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -3405,7 +3405,8 @@
+ 	struct page *pages;
+ 	unsigned int index;
+ 
+-	pages = alloc_pages(GFP_HIGHUSER_MOVABLE, LKL_EXT_USER_ANON_ORDER);
++	pages = alloc_pages(GFP_HIGHUSER_MOVABLE | __GFP_ZERO,
++			    LKL_EXT_USER_ANON_ORDER);
+ 	if (!pages)
+ 		return -ENOMEM;
+ 	split_page(pages, LKL_EXT_USER_ANON_ORDER);
+@@ -3422,8 +3423,6 @@
+ 		if (mem_cgroup_charge(folios[index], vma->vm_mm, GFP_KERNEL))
+ 			goto release;
+ 		folio_throttle_swaprate(folios[index], GFP_KERNEL);
+-		clear_user_highpage(&folios[index]->page,
+-				    addr + index * PAGE_SIZE);
+ 	}
+ 	return 0;
+ 
+@@ -5446,6 +5445,7 @@
+ 	unsigned int mapped = 0;
+ 	struct vm_area_struct *shared = NULL;
+ 	bool aligned = false, need_commit = false, file_write = false;
++	bool same_slots = true, shared_cow = false;
+ 	int error = 0;
+ 
+ 	if (!lkl_ext_user_anon_quartets(mm))
+@@ -5465,6 +5465,7 @@
+ 	pte = pte_offset_map_lock(mm, pmd, base, &ptl);
+ 	if (!pte)
+ 		return 0;
++	block = lkl_ext_user_block_find(mm, base);
+ 	for (i = 0; i < LKL_EXT_USER_ANON_PAGES; i++) {
+ 		struct vm_area_struct *vma;
+ 		pte_t entry = ptep_get(pte + i);
+@@ -5476,6 +5477,18 @@
+ 		else if (pte_pfn(entry) != previous_pfn + 1)
+ 			aligned = false;
+ 		vma = vma_lookup(mm, base + i * PAGE_SIZE);
++		if (block && pte_pfn(entry) !=
++		    page_to_pfn(lkl_ext_user_block_slot(block,
++						       base + i * PAGE_SIZE)))
++			same_slots = false;
++		if (vma && (vma->vm_flags & (VM_WRITE | VM_SHARED)) == VM_WRITE) {
++			struct page *page = vm_normal_page(vma,
++				base + i * PAGE_SIZE, entry);
++
++			if (page && PageAnon(page) &&
++			    folio_mapcount(page_folio(page)) > 1)
++				shared_cow = true;
++		}
+ 		if (vma && vma->vm_file &&
+ 		    (vma->vm_flags & (VM_SHARED | VM_WRITE)) ==
+ 		    (VM_SHARED | VM_WRITE)) {
+@@ -5494,8 +5507,10 @@
+ 		present++;
+ 	}
+ 	pte_unmap_unlock(pte, ptl);
+-	if ((!present && !lkl_ext_user_block_exists(mm, base)) ||
+-	    (present == LKL_EXT_USER_ANON_PAGES && aligned && !file_write))
++	if ((!present && !block) ||
++	    (present && block && same_slots && !file_write && !shared_cow) ||
++	    (!block && present == LKL_EXT_USER_ANON_PAGES && aligned &&
++	     !file_write && !shared_cow))
+ 		return 0;
+ 	/* Pin the remaining file-cache pages, not an anonymous copy. Every
+ 	 * guest-visible shared slot must alias the same underlying file.
+@@ -5598,7 +5613,8 @@
+ 		folio = page_folio(slots[i].new_page);
+ 		folio_lock(folio);
+ 		slots[i].locked = true;
+-		clear_user_highpage(slots[i].new_page, slot);
++		if (!slots[i].old_page)
++			clear_user_highpage(slots[i].new_page, slot);
+ 		if (slots[i].old_page) {
+ 			if (copy_mc_user_highpage(slots[i].new_page,
+ 						  slots[i].old_page, slot,
+diff --git a/mm/mprotect.c b/mm/mprotect.c
+--- a/mm/mprotect.c
++++ b/mm/mprotect.c
+@@ -887,20 +887,6 @@
+ 	if (!error && tmp < end)
+ 		error = -ENOMEM;
+ 
+-#ifdef CONFIG_LKL_EXT_USER
+-	if (!error && lkl_ext_user_mm_managed(current->mm) && prot) {
+-		unsigned long block;
+-
+-		for (block = ALIGN_DOWN(start, LKL_EXT_USER_LAYOUT_GRANULE);
+-		     block < end; block += LKL_EXT_USER_LAYOUT_GRANULE) {
+-			error = lkl_ext_user_rehome_block(current->mm, block);
+-			if (error) {
+-				force_sig(SIGKILL);
+-				break;
+-			}
+-		}
+-	}
+-#endif
+ out:
+ 	mmap_write_unlock(current->mm);
+ #ifdef CONFIG_LKL_EXT_USER

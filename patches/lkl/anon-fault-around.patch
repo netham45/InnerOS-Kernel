@@ -1,0 +1,107 @@
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+index 32fb75d1..415aa015 100644
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -63,6 +63,16 @@ extern long populate_vma_page_range(struct vm_area_struct *vma,
+ #define LKL_EXT_USER_ANON_QUARTET_PAGES 4U
+ #define LKL_EXT_USER_UNLIMITED_STACK_WINDOW (8UL << 20)
+ #define LKL_EXT_USER_PFN_OUTSIDE_RAM	(-ERANGE)
++/* Opt in from the kernel command line for sequential private-anonymous faults. */
++static bool lkl_ext_user_anon_fault_around __read_mostly;
++
++static int __init lkl_ext_user_anon_fault_around_setup(char *value)
++{
++	lkl_ext_user_anon_fault_around = value && !strcmp(value, "1");
++	return 1;
++}
++__setup("lkl_anon_fault_around=", lkl_ext_user_anon_fault_around_setup);
++
+ /*
+  * Translated islands prefer this distance from the code that requests them,
+  * leaving the neighboring ELF, loader and heap room to grow. They must stay
+@@ -5186,6 +5196,76 @@ static void lkl_ext_user_project_fault_around(struct mm_struct *mm,
+ 	}
+ }
+ 
++/* A fresh writable anonymous quartet has four real PTEs backed by one native
++ * block. Prefault at most three following quartets while still holding the
++ * accessed page's mmap lock, then send all maps in the same host projection.
++ * Never change a previously present or projected block (in particular, a
++ * fork/COW block); failure to prefault a neighbor leaves the original fault
++ * unchanged.
++ */
++static void lkl_ext_user_project_anon_fault_around(struct mm_struct *mm,
++	struct vm_area_struct *vma, unsigned long base,
++	struct lkl_ext_user_projection *ops, u32 *count)
++{
++	struct lkl_ext_mm *context = mm->context.ext_user;
++	unsigned long block;
++
++	if (!lkl_ext_user_anon_fault_around || !vma_is_anonymous(vma) ||
++	    !(vma->vm_flags & VM_WRITE) ||
++	    (vma->vm_flags & (VM_SHARED | VM_MAYSHARE | VM_EXEC | VM_IO |
++			     VM_PFNMAP | VM_MIXEDMAP | VM_HUGETLB |
++			     VM_LOCKONFAULT | VM_UFFD_MISSING |
++			     VM_UFFD_WP | VM_UFFD_MINOR)))
++		return;
++	if (base < vma->vm_start ||
++	    vma->vm_end - base <
++		LKL_EXT_USER_FAULT_AROUND_PAGES * PAGE_SIZE)
++		return;
++	for (block = base + LKL_EXT_USER_LAYOUT_GRANULE;
++	     block - base < LKL_EXT_USER_FAULT_AROUND_PAGES * PAGE_SIZE;
++	     block += LKL_EXT_USER_LAYOUT_GRANULE) {
++		unsigned long physical = 0;
++		u32 first = *count, slot;
++
++		if (lkl_ext_user_block_exists(mm, block) ||
++		    xa_load(&context->projected, lkl_ext_user_block_key(block)))
++			break;
++		for (slot = 0; slot < LKL_EXT_USER_ANON_QUARTET_PAGES; slot++)
++			if (lkl_ext_user_fault_pte_present(mm,
++					block + slot * PAGE_SIZE, NULL))
++				break;
++		if (slot != LKL_EXT_USER_ANON_QUARTET_PAGES ||
++		    populate_vma_page_range(vma,
++			    block, block + LKL_EXT_USER_LAYOUT_GRANULE,
++			    NULL) != LKL_EXT_USER_ANON_QUARTET_PAGES)
++			break;
++		for (slot = 0; slot < LKL_EXT_USER_ANON_QUARTET_PAGES; slot++) {
++			unsigned long address = block + slot * PAGE_SIZE;
++			struct lkl_ext_user_projection op;
++
++			if (!lkl_ext_user_fault_pte_present(mm, address, NULL) ||
++			    lkl_ext_user_lookup_projection(mm, address, &op) ||
++			    op.kind != LKL_EXT_USER_PROJECT_MAP ||
++			    !(op.prot & LKL_EXT_USER_PROT_WRITE))
++				break;
++			if (!slot) {
++				if (op.physical_offset &
++				    (LKL_EXT_USER_LAYOUT_GRANULE - 1))
++					break;
++				physical = op.physical_offset;
++			}
++			if (op.physical_offset != physical + slot * PAGE_SIZE)
++				break;
++			op.flags |= LKL_EXT_USER_PROJECT_QUARTET_FILL;
++			ops[(*count)++] = op;
++		}
++		if (slot != LKL_EXT_USER_ANON_QUARTET_PAGES) {
++			*count = first;
++			break;
++		}
++	}
++}
++
+ /* Fill the accessed 16 KiB native block before any optional fault-around. Fill
+  * its valid 4 KiB neighbors after Linux has successfully faulted the accessed
+  * page, and project the whole block including existing owner-pinned ghosts.
+@@ -5286,6 +5366,8 @@ scan:
+ 				count);
+ 	acct_t = acct_now;
+ 	lkl_ext_user_project_fault_around(mm, vma, base, operations, &count);
++	lkl_ext_user_project_anon_fault_around(mm, vma, base,
++					       operations, &count);
+ 	acct_now = lkl_cpu_acct_tsc();
+ 	lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_PF_AROUND, acct_now - acct_t, 0,
+ 				count);

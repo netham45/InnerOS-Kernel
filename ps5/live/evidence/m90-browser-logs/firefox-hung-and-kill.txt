@@ -1,0 +1,53 @@
+699.68
+---PS
+   5397    5391       00:00 R     9.4  7016              \_ ps -eo pid,ppid,etime,stat,pcpu,rss,args --forest
+   5402    5391       00:00 S     3.1  2572              \_ cut -c1-150
+   5404    5391       00:00 S     3.2  2576              \_ head -14
+    475       1       09:22 Ss    0.2  4196 /bin/bash /tmp/linux-profile.sh /tmp/linux-profile
+   4395     475       01:25 S     1.9  4196  \_ /bin/bash /tmp/linux-profile.sh /tmp/linux-profile
+   5406    4395       00:00 S    16.6  2564      \_ sleep 0.1
+    681       1       08:58 Ss    0.2  5852 /usr/bin/xeyes -geometry 400x300+1500+50
+    841       1       08:37 Dsl   1.0 126928 /opt/firefox/firefox --class ps5-20261106T1253251 --name ps5-20261106T1253251 file:///tmp/clock.html
+    898     841       08:29 Z     0.5     0  \_ [gfxtest] <defunct>
+   1215     841       07:29 Z     0.0     0  \_ [firefox-bin] <defunct>
+    849       1       08:36 Ss    0.4  4132 /bin/bash -c      t0=$(date +%s)     while systemctl is-active --quiet lklfb-ssh-firefox.service && [ $(( 
+    876       1       08:32 Sl    0.0  7396 /opt/firefox/crashhelper 841 9 /tmp/ 11 20261102144711
+   4990       1       00:31 Ss    2.1 17388 /usr/lib/systemd/systemd --user
+   5001    4990       00:30 S     0.0 17084  \_ (sd-pam)
+---THREADS
+    TID STAT %CPU WCHAN                COMMAND
+    841 Dsl   0.8 -                    firefox-bin
+    872 Ssl   0.0 -                    AsyncSi~lThread
+    878 Ssl   0.0 -                    pool-spawner
+    880 Ssl   0.0 -                    gmain
+    896 Ssl   0.0 -                    glean.d~patcher
+    903 Ssl   0.0 -                    IPC I/O Parent
+    907 Ssl   0.0 -                    Backgro~Pool #1
+    909 Ssl   0.0 -                    Timer
+    910 Ssl   0.0 -                    Netlink Monitor
+    911 Ssl   0.0 -                    Socket Thread
+    913 Ssl   0.0 -                    IPDL Background
+    937 Ssl   0.0 -                    firefox-bin
+    960 Ssl   0.0 -                    HTML5 Parser
+    970 Ssl   0.0 -                    gdbus
+    973 Ssl   0.0 -                    JS Watchdog
+   1000 Ssl   0.0 -                    Cache2 I/O
+   1006 Ssl   0.0 -                    Cookie
+   1034 Ssl   0.0 -                    TaskCon~ller #0
+   1037 Ssl   0.0 -                    TaskCon~ller #1
+   1040 Ssl   0.0 -                    StreamTrans #1
+   1051 Ssl   0.0 -                    BgIOThr~Pool #1
+   1078 Ssl   0.0 -                    StreamTrans #2
+   1090 Ssl   0.0 -                    StreamTrans #3
+   1174 Ssl   0.0 -                    Worker Launcher
+   1185 Ssl   0.0 -                    QuotaManager IO
+   1207 Ssl   0.0 -                    IndexedDB IO #1
+---STDERR
+---KILL
+killed_at 703.44
+   5447 Ssl  /usr/bin/google-chrome-stable --class=ps5-20261106T1253251 file:///usr/share/lklfb/hell
+   5484 Sl   /opt/google/chrome/chrome_crashpad_handler --monitor-self --monitor-self-annotation=pty
+   5490 Sl   /opt/google/chrome/chrome_crashpad_handler --no-periodic-tasks --monitor-self-annotatio
+   5493 D    /opt/google/chrome/chrome --type=zygote --no-zygote-sandbox --crashpad-handler-pid=0 --
+   5495 D    /opt/google/chrome/chrome --type=zygote --crashpad-handler-pid=0 --enable-crash-reporte
+after15 721.82

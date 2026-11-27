@@ -1,0 +1,45 @@
+{
+  "blob_path_on_console": "/data/module-loader/phase3_hello.blob",
+  "cflags_extra": [],
+  "elf": "module_loader.elf",
+  "elf_sha256": "cb4d1f4f2d26bcef57a233eb231fe25f72d28d219792c155774beea1ae62bb1d",
+  "elf_size": 271304,
+  "knobs": [],
+  "label": "container-pristine",
+  "loader_lock_sha256": "125e2806845763606471bd9d8c92187955c9a52edc1a67d976dc66b7f268cd40",
+  "patches": [
+    {
+      "name": "standalone-00-build-knobs.patch",
+      "sha256": "51b72aad9dc9a4e209e589bec45afa9cacc6b086ff3fff21628474dd8ef6106a"
+    }
+  ],
+  "repo_inputs": {},
+  "section_comparisons": {
+    "/home/netham45/ps5_module_loader/module_loader.elf": {
+      "compared": [
+        ".text",
+        ".rodata",
+        ".data",
+        ".data.rel.ro"
+      ],
+      "equal": false
+    }
+  },
+  "sections": {
+    ".data": "eddcec007ba9302094f7719af42234ec53e77487872a1eeae3cbe64787e20603",
+    ".data.rel.ro": "2ace0fdd1a77df7ef0df8b2630b370c232b26f211a414b526d8473586f1b1a4d",
+    ".dynstr": "b8dc3727a6378123fb2384f2d88177cc2d55bdca8c1f9285875baa4edab33a3e",
+    ".dynsym": "dfde0d08db0bafb973a6557442fedab3e20f8beb2b61e55eb7bb4ca3996def5a",
+    ".rela.dyn": "0cbd8a97ab5797d59e65c62ec0b9214dfd53b9ce9aaaa8fe4cd8c9ee3cfbe7ff",
+    ".rodata": "f41a1ebfa9990e099a580a73932306d5ed10bf0bbb88dcc52f07a739f779a859",
+    ".text": "ff86fa2ea42cbe0c9ab9cb5afd27985302cefd3dc84d102d2da3a711735e5fba"
+  },
+  "sha256sums_file_sha256": "cd753d4dbd176a20b216c57c29e2470179d9c701e2c69ba64927df5db84cb038",
+  "source_state": "b0164ab9d01e931853da774e8bf61a06a3a949d24726c5bff44822b21966ad56",
+  "toolchain": {
+    "compiler": "podman localhost/lklfb-ps5-build (ps5/env/env.lock.json), clang 23.1.1",
+    "kind": "container",
+    "sdk_sha256": "4d06eab777bb135705b5a6816688c9132efb246093fe606ac488ab6cf65ca5b0",
+    "sdk_tag": "v0.44"
+  }
+}

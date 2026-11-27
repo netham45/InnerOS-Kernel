@@ -1,0 +1,16 @@
+diff -r s13base/loader_bootstrap1060.inc s13/loader_bootstrap1060.inc
+--- a/loader_bootstrap1060.inc	2026-11-19 18:50:50.782494448 -0700
++++ b/loader_bootstrap1060.inc	2026-11-19 18:50:50.815494448 -0700
+@@ -344,9 +344,11 @@
+       boot->page.reservation_levels[i][side] = (uint8_t)levels;
+     }
+   }
+-  LOADER_MARK("bootstrap-ptes-applied", count, boot->page.pte_value);
++  /* No syscall (and so no ack-channel send) may run between the PTE writes above and the all-core sync: the page
++   * tables are changed but the translations are not yet flushed. The marker is sent after the sync. */
+   if (loader_sync_before_first_exec(cave))
+     goto rollback;
++  LOADER_MARK("bootstrap-ptes-applied", count, boot->page.pte_value);
+   LOADER_MARK("bootstrap-sync-done", boot->page.address, 0);
+   boot->page.magic = RUNTIME_EXEC1060_MAGIC;
+   boot->page.post_resume_state = RUNTIME_EXEC1060_POST_RESUME_VERIFIED;

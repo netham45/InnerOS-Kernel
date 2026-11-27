@@ -1,0 +1,249 @@
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index e8105cf..b629cd7 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -65,6 +65,7 @@ LKL_ENTRY_POINTS := lkl_start_kernel lkl_sys_halt lkl_syscall lkl_trigger_irq \
+ 	lkl_cpu_acct_switch_steps lkl_cpu_acct_clock_snapshot \
+ 	lkl_cpu_acct_runs_snapshot lkl_cpu_acct_holdhist_snapshot \
+ 	lkl_cpu_acct_phases_snapshot lkl_cpu_acct_ext_runs \
++	lkl_cpu_acct_idle_snapshot \
+ 	lkl_external_task_claim_init \
+ 	lkl_external_task_bind lkl_external_task_bind_diagnostic \
+ 	lkl_external_task_try_bind lkl_external_task_unbind \
+diff --git a/arch/lkl/include/asm/cpu_acct.h b/arch/lkl/include/asm/cpu_acct.h
+index 1228591..1376d6d 100644
+--- a/arch/lkl/include/asm/cpu_acct.h
++++ b/arch/lkl/include/asm/cpu_acct.h
+@@ -242,6 +242,24 @@ struct lkl_cpu_acct_phases {
+ 	u64 off_tsc[LKL_CPU_ACCT_PH_SLOTS];
+ };
+ int lkl_cpu_acct_phases_snapshot(struct lkl_cpu_acct_phases *out);
++
++/*
++ * Lease idle while somebody waits: from a release that leaves a sleeper or a
++ * reservation to the next acquisition.  Index 0: the woken (reserved) sleeper
++ * took it; 1: any other thread did (an arrival that found the lease free, or
++ * barged past an expired reservation).  hist[who][b] counts intervals whose
++ * cycle count has b significant bits.  barges = arrivals that took the CPU
++ * despite a reservation (patch 0310 expiry).
++ */
++#define LKL_CPU_ACCT_IDLE_BUCKETS 40
++struct lkl_cpu_acct_idle {
++	u64 version;
++	u64 count[2];
++	u64 tsc[2];
++	u64 hist[2][LKL_CPU_ACCT_IDLE_BUCKETS];
++	u64 barges;
++};
++int lkl_cpu_acct_idle_snapshot(struct lkl_cpu_acct_idle *out);
+ /* Cumulative off-CPU cycles of the current task (task struct field). */
+ u64 lkl_cpu_acct_off_total(void);
+ void lkl_cpu_acct_ph_add(unsigned int ph, u64 wall, u64 off);
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+index 0eaebe9..1336601 100644
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -52,6 +52,13 @@ struct lkl_cpu {
+ 	 * external syscalls) wins every race and starves the sleepers.
+ 	 */
+ 	unsigned int handoffs;
++	/*
++	 * TSC at which the newest reservation was made, and how many arrivals
++	 * have barged past it since a woken sleeper last took the CPU (see
++	 * LKL_CPU_HANDOFF_EXPIRE_TSC).
++	 */
++	u64 handoff_tsc;
++	unsigned int handoff_barges;
+ 	/* no of times the current thread got the CPU */
+ 	unsigned int count;
+ 	/* current thread that owns the CPU */
+@@ -181,6 +188,13 @@ static struct lkl_cpu_acct_holdhist cpu_acct_hist = { .version = 1 };
+ static struct lkl_cpu_acct_phases cpu_acct_phases = { .version = 1 };
+ static u64 cpu_acct_seg_start;
+ static u64 cpu_acct_hold_switches;
++/*
++ * Idle-with-waiters accounting: at a release that leaves a sleeper or a
++ * reservation, idle_since = release TSC; the next acquisition adds the
++ * interval to idle[who], who = 0 a woken (reserved) sleeper, 1 anyone else.
++ */
++static struct lkl_cpu_acct_idle cpu_acct_idle = { .version = 1 };
++static u64 cpu_acct_idle_since, cpu_acct_hold_end_tsc;
+ 
+ static unsigned int lkl_cpu_acct_task_key(struct task_struct *task)
+ {
+@@ -257,9 +271,21 @@ void lkl_cpu_acct_ph_add(unsigned int ph, u64 wall, u64 off)
+ }
+ 
+ /* cpu.lock held, cpu.owner still none: the outermost acquire. */
+-static void lkl_cpu_acct_hold_begin(void)
++static void lkl_cpu_acct_hold_begin(bool woken)
+ {
+ 	cpu.acct_start = lkl_cpu_acct_tsc();
++	if (cpu_acct_idle_since) {
++		/* Unowned with waiters since the last release. */
++		u64 idle = cpu.acct_start - cpu_acct_idle_since;
++		unsigned int who = woken ? 0 : 1;
++		unsigned int bucket = min_t(unsigned int, fls64(idle),
++					    LKL_CPU_ACCT_IDLE_BUCKETS - 1);
++
++		cpu_acct_idle.count[who]++;
++		cpu_acct_idle.tsc[who] += idle;
++		cpu_acct_idle.hist[who][bucket]++;
++		cpu_acct_idle_since = 0;
++	}
+ 	cpu_acct_seg_start = cpu.acct_start;
+ 	cpu_acct_hold_switches = 0;
+ 	cpu_acct.gets++;
+@@ -366,6 +392,7 @@ static void lkl_cpu_acct_hold_end(void)
+ 	}
+ 	cpu_acct_hist.count[kind][bucket]++;
+ 	cpu_acct_hist.tsc[kind][bucket] += held;
++	cpu_acct_hold_end_tsc = now;
+ 	lkl_cpu_acct_seg_close(current, now);
+ 	current->thread.acct_key = 0;
+ 	cpu_acct.holds[kind]++;
+@@ -421,6 +448,34 @@ int lkl_cpu_lease_profile_snapshot(struct lkl_cpu_lease_profile *profile)
+ }
+ #endif
+ 
++/*
++ * A release that wakes a sleeper reserves the unowned CPU for it (handoffs):
++ * arrivals that find the CPU unowned but reserved queue behind it.  The woken
++ * thread may need ~100 us to be scheduled, during which the CPU would idle
++ * with runnable work, so an arrival may take a reservation that is older than
++ * LKL_CPU_HANDOFF_EXPIRE_TSC cycles (a few us) -- a "barge".
++ *
++ * Invariant (anti-starvation, preserved from patch 0174): after a release that
++ * woke sleeper S, at most LKL_CPU_HANDOFF_MAX_BARGES arrivals can take the CPU
++ * before S does.  handoff_barges counts barges since a woken thread last took
++ * the CPU; at the limit the reservation is absolute again.  A sleeper that
++ * loses its reservation to a barge goes back to sleep (its token is consumed,
++ * sleepers is incremented again) and is woken, with a fresh reservation, by
++ * the barger's own release, so every sleeper is served after at most
++ * MAX_BARGES holds per wake-up.  Where the TSC is unavailable the age is
++ * always zero and nothing ever expires (original behaviour).
++ */
++#define LKL_CPU_HANDOFF_EXPIRE_TSC 20000ULL
++#define LKL_CPU_HANDOFF_MAX_BARGES 4U
++
++static bool lkl_cpu_handoff_expired(void)
++{
++	if (cpu.handoff_barges >= LKL_CPU_HANDOFF_MAX_BARGES)
++		return false;
++	return lkl_cpu_acct_tsc() - cpu.handoff_tsc >
++		LKL_CPU_HANDOFF_EXPIRE_TSC;
++}
++
+ static int __cpu_try_get_lock(int n, bool woken)
+ {
+ 	lkl_thread_t self;
+@@ -442,8 +497,12 @@ static int __cpu_try_get_lock(int n, bool woken)
+ 	if (cpu.owner && !lkl_ops->thread_equal(cpu.owner, self))
+ 		return 0;
+ 
+-	if (!cpu.owner && cpu.handoffs && !woken)
+-		return 0;
++	if (!cpu.owner && cpu.handoffs && !woken) {
++		if (!lkl_cpu_handoff_expired())
++			return 0;
++		cpu.handoff_barges++;
++		cpu_acct_idle.barges++;
++	}
+ 
+ #if LKL_CPU_OWNER_TRACE
+ #if defined(LKL_EXT_DIAGNOSTIC) && LKL_EXT_DIAGNOSTIC
+@@ -462,7 +521,9 @@ static int __cpu_try_get_lock(int n, bool woken)
+ 	}
+ #endif
+ 	if (!cpu.owner)
+-		lkl_cpu_acct_hold_begin();
++		lkl_cpu_acct_hold_begin(woken);
++	if (woken)
++		cpu.handoff_barges = 0;
+ 	cpu.owner = self;
+ 	cpu.count++;
+ 	LKL_CPU_TRACE(1, self);
+@@ -573,6 +634,7 @@ int lkl_cpu_try_get(void)
+ static void __lkl_cpu_put(void)
+ {
+ 	struct task_struct *selected;
++	bool post = false;
+ 
+ retry:
+ 	lkl_ops->mutex_lock(cpu.lock);
+@@ -635,9 +697,12 @@ retry:
+ 	if (cpu.sleepers) {
+ 		cpu.sleepers--;
+ 		cpu.handoffs++;
++		cpu.handoff_tsc = cpu_acct_hold_end_tsc;
+ 		lkl_sched_profile_event(LKL_SCHED_PROFILE_CPU_SEM_POST);
+-		lkl_ops->sem_up(cpu.sem);
++		post = true;
+ 	}
++	cpu_acct_idle_since = (cpu.sleepers || cpu.handoffs) ?
++		cpu_acct_hold_end_tsc : 0;
+ 
+ #if defined(PS5_HOTPATH) && PS5_HOTPATH
+ 	lease_profile.slots[cpu.profile_index].hold_ns +=
+@@ -651,7 +716,18 @@ retry:
+ #endif
+ 	cpu.owner = 0;
+ 
++	/*
++	 * Post after dropping cpu.lock: the woken thread's first act is to take
++	 * it, so posting under the lock makes it block on the mutex right away.
++	 * The gate keeps lkl_cpu_cleanup() from freeing cpu.sem under us.
++	 */
++	if (post)
++		__sync_fetch_and_add(&cpu.shutdown_gate, 1);
+ 	lkl_ops->mutex_unlock(cpu.lock);
++	if (post) {
++		lkl_ops->sem_up(cpu.sem);
++		__sync_fetch_and_sub(&cpu.shutdown_gate, 1);
++	}
+ }
+ 
+ void lkl_cpu_put(void)
+@@ -723,6 +799,13 @@ int lkl_cpu_acct_holdhist_snapshot(struct lkl_cpu_acct_holdhist *out)
+ 	return lkl_cpu_acct_copy(&cpu_acct_hist, out, sizeof(*out));
+ }
+ 
++int lkl_cpu_acct_idle_snapshot(struct lkl_cpu_acct_idle *out)
++{
++	if (!out)
++		return -EINVAL;
++	return lkl_cpu_acct_copy(&cpu_acct_idle, out, sizeof(*out));
++}
++
+ int lkl_cpu_acct_phases_snapshot(struct lkl_cpu_acct_phases *out)
+ {
+ 	if (!out)
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index ddacc2c..073e8c0 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -429,6 +429,24 @@ struct lkl_cpu_acct_phases {
+ };
+ int lkl_cpu_acct_phases_snapshot(struct lkl_cpu_acct_phases *out);
+ 
++/*
++ * Lease idle while waiters exist (patch 0310): intervals from a release that
++ * leaves a sleeping waiter or a handoff reservation to the next acquisition.
++ * [0] = the woken, reserved sleeper took it, [1] = another thread did.
++ * hist[who][b]: intervals whose TSC cycle count has b significant bits.
++ * barges = acquisitions that took the lease despite an (expired) reservation.
++ */
++#define LKL_CPU_ACCT_IDLE_DECLARED_BY_KERNEL 1
++#define LKL_CPU_ACCT_IDLE_BUCKETS 40
++struct lkl_cpu_acct_idle {
++	uint64_t version;	/* 1 */
++	uint64_t count[2];
++	uint64_t tsc[2];
++	uint64_t hist[2][LKL_CPU_ACCT_IDLE_BUCKETS];
++	uint64_t barges;
++};
++int lkl_cpu_acct_idle_snapshot(struct lkl_cpu_acct_idle *out);
++
+ #ifdef __cplusplus
+ }
+ #endif

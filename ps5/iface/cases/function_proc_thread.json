@@ -1,0 +1,1648 @@
+{
+  "family": "function_proc_thread",
+  "firmware": "10.60",
+  "cases": [
+    {
+      "id": "hook.sysentvec.sv_thread_detach",
+      "kind": "hook",
+      "native_fixture": "kmod/lkl_ifacetest/iface_hooks.c:hook_thread_detach",
+      "binding": {
+        "id": "hook.sysentvec.sv_thread_detach",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct thread *"
+          ],
+          "variadic": false,
+          "c": "void callback(struct thread *);"
+        },
+        "offset": 232
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "The +0xe8 hook fires only when an owned nonleader sibling enters native SINGLE_EXIT; ordinary user pthread/kern_thr_exit never calls it.",
+      "setup": "No user process is single-threaded and no fake detach callback is invoked: isolated proc0-owned multiworker SINGLE_EXIT and safe private-vector ownership are unproven.",
+      "cleanup": "None; no callback installed or sibling started.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "helpers.owned_sibling_detach_trigger is unproven: native +0xe8 requires a proc0-owned nonleader SINGLE_EXIT sibling and bounded retirement, not an ordinary user pthread exit",
+      "prerequisite_ids": [
+        "helpers.owned_sibling_detach_trigger"
+      ]
+    },
+    {
+      "id": "kimports.cpu_copy_thread",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_lifecycle.c:iface_run_lifecycle",
+      "binding": {
+        "id": "kimports.cpu_copy_thread",
+        "address": "0xa50c70",
+        "address_space": "text",
+        "function": "cpu_copy_thread",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct thread *",
+            "struct thread *"
+          ],
+          "variadic": false,
+          "c": "void cpu_copy_thread(struct thread *, struct thread *);"
+        }
+      },
+      "execution": "call",
+      "invariant": "The selected target copies a read-only invoking source into the distinct, stopped, proc0-owned child thread; native cpu_fork_kthread_handler then reinstalls the module worker entry, and that child runs once and reaches matching native thread destructor within the bound.",
+      "setup": "Allocate <=256-byte persistent M_TEMP callback state, register native thread destructor, create stopped one-page-stack proc0-owned child, call selected cpu_copy_thread(child, invoking 504 td), then reinstall worker entry on that child and enqueue under native thread lock.",
+      "cleanup": "Bound callback and native destructor observation; drain event handler, pin worker-reachable state for session including success and timeout; never copy over the invoking thread PCB/stack.",
+      "binding_status": "proven",
+      "runtime_owner": "THREAD",
+      "kernel_callbacks": [
+        "ps5_lifecycle_worker",
+        "ps5_lifecycle_thread_dtor"
+      ],
+      "macro": "PS5_CASE_KIMPORTS_CPU_COPY_THREAD",
+      "phase": "callback",
+      "callback_rank": 74,
+      "callback_timeout_ms": 12000,
+      "supporting_bindings": [
+        "kimports.cpu_copy_thread",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.thread.td_lock",
+        "kabi.offset.mtx.mtx_lock",
+        "kabi.offset.proc.p_threads",
+        "helpers.M_TEMP",
+        "symbol.proc0",
+        "kimports.pause_sbt",
+        "helpers.malloc",
+        "helpers.eventhandler_register",
+        "helpers.eventhandler_find_list",
+        "helpers.eventhandler_deregister",
+        "helpers.thread_dtor_name",
+        "helpers.process_dtor_name",
+        "helpers.kthread_add",
+        "helpers.kthread_exit",
+        "helpers.kproc_create",
+        "helpers.kproc_exit",
+        "helpers.thread_lock_flags_",
+        "helpers.mtx_unlock_spin_flags_",
+        "helpers.sched_add",
+        "kimports.cpu_fork_kthread_handler",
+        "kabi.offset.thread.td_pcb",
+        "kabi.offset.thread.td_kstack",
+        "kabi.offset.thread.td_kstack_pages",
+        "loader.PAGE_SIZE",
+        "kabi.offset.thread.td_frame"
+      ],
+      "smoke_scope": "Owned stopped child receives the selected target copy and is independently observed running and retiring; source current 504 thread is read-only."
+    },
+    {
+      "id": "kimports.cpu_fork_kthread_handler",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:ia_child_context/ia_child_exit/ia_child_thr_exit",
+      "binding": {
+        "id": "kimports.cpu_fork_kthread_handler",
+        "address": "0xa509e0",
+        "address_space": "text",
+        "function": "cpu_fork_kthread_handler",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct thread *",
+            "void (*)(void *)",
+            "void *"
+          ],
+          "variadic": false,
+          "c": "void cpu_fork_kthread_handler(struct thread *, void (*)(void *), void *);"
+        }
+      },
+      "execution": "call",
+      "invariant": "Owned stopped native worker enters the module exactly once on its independently published thread/process, invokes the selected target entry, and reaches matching native thread destructor before event handler drain and RESULT; native stack/state remain pinned through the session.",
+      "setup": "Allocate <=256-byte persistent kernel M_TEMP callback state, retained for the full session; register native thread/process destructor observers, create a stopped one-page-stack proc0-owned worker, invoke the selected function, then enqueue it under the native spin thread lock.",
+      "cleanup": "Bounded worker and native destructor observation, then drain registered event handlers. Callback state (at most one <=256-byte M_TEMP allocation per case) and module image remain retained for the full session, including success; timeout fail-stops without freeing pending resources.",
+      "binding_status": "proven",
+      "runtime_owner": "THREAD",
+      "kernel_callbacks": [
+        "ps5_lifecycle_worker",
+        "ps5_lifecycle_thread_dtor"
+      ],
+      "macro": "PS5_CASE_KIMPORTS_CPU_FORK_KTHREAD_HANDLER",
+      "phase": "callback",
+      "callback_rank": 70,
+      "callback_timeout_ms": 12000,
+      "supporting_bindings": [
+        "kimports.cpu_fork_kthread_handler",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.thread.td_lock",
+        "kabi.offset.mtx.mtx_lock",
+        "kabi.offset.proc.p_threads",
+        "helpers.M_TEMP",
+        "symbol.proc0",
+        "kimports.pause_sbt",
+        "helpers.malloc",
+        "helpers.eventhandler_register",
+        "helpers.eventhandler_find_list",
+        "helpers.eventhandler_deregister",
+        "helpers.thread_dtor_name",
+        "helpers.process_dtor_name",
+        "helpers.kthread_add",
+        "helpers.kthread_exit",
+        "helpers.kproc_create",
+        "helpers.kproc_exit",
+        "helpers.thread_lock_flags_",
+        "helpers.mtx_unlock_spin_flags_",
+        "helpers.sched_add"
+      ],
+      "smoke_scope": "Owned one-worker callback/terminal and native destructor fixture; does not claim native multiworker stop/single, fork inheritance, scheduler stress or fault injection."
+    },
+    {
+      "id": "kimports.endpoint_cred_set",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:ia_prepare_credential/ia_child_credential",
+      "binding": {
+        "id": "kimports.endpoint_cred_set",
+        "address": "0x2f57a0",
+        "address_space": "text",
+        "function": "proc_set_cred",
+        "prototype": {
+          "return_type": "struct ucred *",
+          "argument_types": [
+            "struct proc *",
+            "struct ucred *"
+          ],
+          "variadic": false,
+          "c": "struct ucred * proc_set_cred(struct proc *, struct ucred *);"
+        }
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Genuine endpoint_cred_set requires an owned child process and independently observed lifetime/retirement; fork inherits its parent private p_sysent vector.",
+      "setup": "No child created: fork inheritance and teardown of the private p_sysent vector are not proven.",
+      "cleanup": "None; no child is created and no current-context terminal call is made.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "private-vector fork lifetime unproven"
+    },
+    {
+      "id": "kimports.exit1",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:ia_child_context/ia_child_exit/ia_child_thr_exit",
+      "binding": {
+        "id": "kimports.exit1",
+        "address": "0xbd7e10",
+        "address_space": "text",
+        "function": "exit1",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct thread *",
+            "int",
+            "int"
+          ],
+          "variadic": false,
+          "c": "void exit1(struct thread *, int, int);"
+        }
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Genuine exit1 requires an owned child process and independently observed lifetime/retirement; fork inherits its parent private p_sysent vector.",
+      "setup": "No child created: fork inheritance and teardown of the private p_sysent vector are not proven.",
+      "cleanup": "None; no child is created and no current-context terminal call is made.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "private-vector fork lifetime unproven"
+    },
+    {
+      "id": "kimports.fork1",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:ia_child_context/ia_child_exit/ia_child_thr_exit",
+      "binding": {
+        "id": "kimports.fork1",
+        "address": "0xcabc10",
+        "address_space": "text",
+        "function": "fork1",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "struct fork_req_1060 *"
+          ],
+          "variadic": false,
+          "c": "int fork1(struct thread *, struct fork_req_1060 *);"
+        }
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Genuine fork1 requires an owned child process and independently observed lifetime/retirement; fork inherits its parent private p_sysent vector.",
+      "setup": "No child created: fork inheritance and teardown of the private p_sysent vector are not proven.",
+      "cleanup": "None; no child is created and no current-context terminal call is made.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "private-vector fork lifetime unproven"
+    },
+    {
+      "id": "kimports.kern_thr_alloc",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_lifecycle.c:iface_run_lifecycle",
+      "binding": {
+        "id": "kimports.kern_thr_alloc",
+        "address": "0xb88c20",
+        "address_space": "text",
+        "function": "thread_alloc_charged",
+        "prototype": {
+          "return_type": "struct thread *",
+          "argument_types": [
+            "int"
+          ],
+          "variadic": false,
+          "c": "struct thread * thread_alloc_charged(int);"
+        }
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Native thread_alloc_charged charges the CURRENT proc and returns td, NULL, or -1; release needs matching td_proc and charge rollback.",
+      "setup": "Do not charge a current process and retain an unlinked td without a matching owner/accounting/unwind fixture.",
+      "cleanup": "None; no target call or owned release before prerequisite proof.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "helpers.owned_thread_allocation_unwind is unproven: Prove the target-owned detached thread allocator/free contract: 0xb88bb0 accepts one page-count and yields td/NULL; 0xb88c20 charges current proc+0x5c4 and yields td/NULL/-1; 0xb88b10 unconditionally dereferences td_proc+8 for accounting, so an unowned bare td cannot be freed with it. The adapter must establish charge/owner, matching target stack+0x470 and PCB lifetime, and locked unlink/retirement before release.",
+      "prerequisite_ids": [
+        "helpers.owned_thread_allocation_unwind"
+      ]
+    },
+    {
+      "id": "kimports.kern_thr_exit",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:ia_child_context/ia_child_exit/ia_child_thr_exit",
+      "binding": {
+        "id": "kimports.kern_thr_exit",
+        "address": "0x477f50",
+        "address_space": "text",
+        "function": "kern_thr_exit",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *"
+          ],
+          "variadic": false,
+          "c": "int kern_thr_exit(struct thread *);"
+        }
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Genuine kern_thr_exit requires an owned child process and independently observed lifetime/retirement; fork inherits its parent private p_sysent vector.",
+      "setup": "No child created: fork inheritance and teardown of the private p_sysent vector are not proven.",
+      "cleanup": "None; no child is created and no current-context terminal call is made.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "private-vector fork lifetime unproven"
+    },
+    {
+      "id": "kimports.kproc_create",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_lifecycle.c:iface_run_lifecycle",
+      "binding": {
+        "id": "kimports.kproc_create",
+        "address": "0x92ae20",
+        "address_space": "text",
+        "function": "kproc_create",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "void (*)(void *)",
+            "void *",
+            "struct proc **",
+            "int",
+            "int",
+            "const char *"
+          ],
+          "variadic": true,
+          "c": "int kproc_create(void (*)(void *), void *, struct proc **, int, int, const char *, ...);"
+        }
+      },
+      "execution": "call",
+      "invariant": "Owned stopped native worker enters the module exactly once on its independently published thread/process, invokes the selected target entry, and reaches matching native thread/process destructor before event handler drain and RESULT; native stack/state remain pinned through the session.",
+      "setup": "Allocate <=256-byte persistent kernel M_TEMP callback state, retained for the full session; register native thread/process destructor observers, create a stopped one-page-stack proc0-owned worker, invoke the selected function, then enqueue it under the native spin thread lock.",
+      "cleanup": "Bounded worker and native destructor observation, then drain registered event handlers. Callback state (at most one <=256-byte M_TEMP allocation per case) and module image remain retained for the full session, including success; timeout fail-stops without freeing pending resources.",
+      "binding_status": "proven",
+      "runtime_owner": "THREAD",
+      "kernel_callbacks": [
+        "ps5_lifecycle_worker",
+        "ps5_lifecycle_thread_dtor",
+        "ps5_lifecycle_process_dtor"
+      ],
+      "macro": "PS5_CASE_KIMPORTS_KPROC_CREATE",
+      "phase": "callback",
+      "callback_rank": 80,
+      "callback_timeout_ms": 12000,
+      "supporting_bindings": [
+        "kimports.kproc_create",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.thread.td_lock",
+        "kabi.offset.mtx.mtx_lock",
+        "kabi.offset.proc.p_threads",
+        "helpers.M_TEMP",
+        "symbol.proc0",
+        "kimports.pause_sbt",
+        "helpers.malloc",
+        "helpers.eventhandler_register",
+        "helpers.eventhandler_find_list",
+        "helpers.eventhandler_deregister",
+        "helpers.thread_dtor_name",
+        "helpers.process_dtor_name",
+        "helpers.kthread_add",
+        "helpers.kthread_exit",
+        "helpers.kproc_create",
+        "helpers.kproc_exit",
+        "helpers.thread_lock_flags_",
+        "helpers.mtx_unlock_spin_flags_",
+        "helpers.sched_add"
+      ],
+      "smoke_scope": "Owned one-worker callback/terminal and native destructor fixture; does not claim native multiworker stop/single, fork inheritance, scheduler stress or fault injection."
+    },
+    {
+      "id": "kimports.kproc_exit",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_lifecycle.c:iface_run_lifecycle",
+      "binding": {
+        "id": "kimports.kproc_exit",
+        "address": "0x92b0c0",
+        "address_space": "text",
+        "function": "kproc_exit",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "int"
+          ],
+          "variadic": false,
+          "c": "void kproc_exit(int);"
+        }
+      },
+      "execution": "call",
+      "invariant": "Owned stopped native worker enters the module exactly once on its independently published thread/process, invokes the selected target entry, and reaches matching native thread/process destructor before event handler drain and RESULT; native stack/state remain pinned through the session.",
+      "setup": "Allocate <=256-byte persistent kernel M_TEMP callback state, retained for the full session; register native thread/process destructor observers, create a stopped one-page-stack proc0-owned worker, invoke the selected function, then enqueue it under the native spin thread lock.",
+      "cleanup": "Bounded worker and native destructor observation, then drain registered event handlers. Callback state (at most one <=256-byte M_TEMP allocation per case) and module image remain retained for the full session, including success; timeout fail-stops without freeing pending resources.",
+      "binding_status": "proven",
+      "runtime_owner": "THREAD",
+      "kernel_callbacks": [
+        "ps5_lifecycle_worker",
+        "ps5_lifecycle_thread_dtor",
+        "ps5_lifecycle_process_dtor"
+      ],
+      "macro": "PS5_CASE_KIMPORTS_KPROC_EXIT",
+      "phase": "callback",
+      "callback_rank": 90,
+      "callback_timeout_ms": 12000,
+      "supporting_bindings": [
+        "kimports.kproc_exit",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.thread.td_lock",
+        "kabi.offset.mtx.mtx_lock",
+        "kabi.offset.proc.p_threads",
+        "helpers.M_TEMP",
+        "symbol.proc0",
+        "kimports.pause_sbt",
+        "helpers.malloc",
+        "helpers.eventhandler_register",
+        "helpers.eventhandler_find_list",
+        "helpers.eventhandler_deregister",
+        "helpers.thread_dtor_name",
+        "helpers.process_dtor_name",
+        "helpers.kthread_add",
+        "helpers.kthread_exit",
+        "helpers.kproc_create",
+        "helpers.kproc_exit",
+        "helpers.thread_lock_flags_",
+        "helpers.mtx_unlock_spin_flags_",
+        "helpers.sched_add"
+      ],
+      "smoke_scope": "Owned one-worker callback/terminal and native destructor fixture; does not claim native multiworker stop/single, fork inheritance, scheduler stress or fault injection."
+    },
+    {
+      "id": "kimports.kproc_kthread_add",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_lifecycle.c:iface_run_lifecycle",
+      "binding": {
+        "id": "kimports.kproc_kthread_add",
+        "address": "0x92bb00",
+        "address_space": "text",
+        "function": "kproc_kthread_add",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "void (*)(void *)",
+            "void *",
+            "struct proc **",
+            "struct thread **",
+            "int",
+            "int",
+            "const char *",
+            "const char *"
+          ],
+          "variadic": true,
+          "c": "int kproc_kthread_add(void (*)(void *), void *, struct proc **, struct thread **, int, int, const char *, const char *, ...);"
+        }
+      },
+      "execution": "call",
+      "invariant": "Owned stopped native worker enters the module exactly once on its independently published thread/process, invokes the selected target entry, and reaches matching native thread/process destructor before event handler drain and RESULT; native stack/state remain pinned through the session.",
+      "setup": "Allocate <=256-byte persistent kernel M_TEMP callback state, retained for the full session; register native thread/process destructor observers, create a stopped one-page-stack proc0-owned worker, invoke the selected function, then enqueue it under the native spin thread lock.",
+      "cleanup": "Bounded worker and native destructor observation, then drain registered event handlers. Callback state (at most one <=256-byte M_TEMP allocation per case) and module image remain retained for the full session, including success; timeout fail-stops without freeing pending resources.",
+      "binding_status": "proven",
+      "runtime_owner": "THREAD",
+      "kernel_callbacks": [
+        "ps5_lifecycle_worker",
+        "ps5_lifecycle_thread_dtor",
+        "ps5_lifecycle_process_dtor"
+      ],
+      "macro": "PS5_CASE_KIMPORTS_KPROC_KTHREAD_ADD",
+      "phase": "callback",
+      "callback_rank": 80,
+      "callback_timeout_ms": 12000,
+      "supporting_bindings": [
+        "kimports.kproc_kthread_add",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.thread.td_lock",
+        "kabi.offset.mtx.mtx_lock",
+        "kabi.offset.proc.p_threads",
+        "helpers.M_TEMP",
+        "symbol.proc0",
+        "kimports.pause_sbt",
+        "helpers.malloc",
+        "helpers.eventhandler_register",
+        "helpers.eventhandler_find_list",
+        "helpers.eventhandler_deregister",
+        "helpers.thread_dtor_name",
+        "helpers.process_dtor_name",
+        "helpers.kthread_add",
+        "helpers.kthread_exit",
+        "helpers.kproc_create",
+        "helpers.kproc_exit",
+        "helpers.thread_lock_flags_",
+        "helpers.mtx_unlock_spin_flags_",
+        "helpers.sched_add"
+      ],
+      "smoke_scope": "Owned one-worker callback/terminal and native destructor fixture; does not claim native multiworker stop/single, fork inheritance, scheduler stress or fault injection."
+    },
+    {
+      "id": "kimports.kthread_exit",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_lifecycle.c:iface_run_lifecycle",
+      "binding": {
+        "id": "kimports.kthread_exit",
+        "address": "0x92b5b0",
+        "address_space": "text",
+        "function": "kthread_exit",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [],
+          "variadic": false,
+          "c": "void kthread_exit(void);"
+        }
+      },
+      "execution": "call",
+      "invariant": "Owned stopped native worker enters the module exactly once on its independently published thread/process, invokes the selected target entry, and reaches matching native thread destructor before event handler drain and RESULT; native stack/state remain pinned through the session.",
+      "setup": "Allocate <=256-byte persistent kernel M_TEMP callback state, retained for the full session; register native thread/process destructor observers, create a stopped one-page-stack proc0-owned worker, invoke the selected function, then enqueue it under the native spin thread lock.",
+      "cleanup": "Bounded worker and native destructor observation, then drain registered event handlers. Callback state (at most one <=256-byte M_TEMP allocation per case) and module image remain retained for the full session, including success; timeout fail-stops without freeing pending resources.",
+      "binding_status": "proven",
+      "runtime_owner": "THREAD",
+      "kernel_callbacks": [
+        "ps5_lifecycle_worker",
+        "ps5_lifecycle_thread_dtor"
+      ],
+      "macro": "PS5_CASE_KIMPORTS_KTHREAD_EXIT",
+      "phase": "callback",
+      "callback_rank": 90,
+      "callback_timeout_ms": 12000,
+      "supporting_bindings": [
+        "kimports.kthread_exit",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.thread.td_lock",
+        "kabi.offset.mtx.mtx_lock",
+        "kabi.offset.proc.p_threads",
+        "helpers.M_TEMP",
+        "symbol.proc0",
+        "kimports.pause_sbt",
+        "helpers.malloc",
+        "helpers.eventhandler_register",
+        "helpers.eventhandler_find_list",
+        "helpers.eventhandler_deregister",
+        "helpers.thread_dtor_name",
+        "helpers.process_dtor_name",
+        "helpers.kthread_add",
+        "helpers.kthread_exit",
+        "helpers.kproc_create",
+        "helpers.kproc_exit",
+        "helpers.thread_lock_flags_",
+        "helpers.mtx_unlock_spin_flags_",
+        "helpers.sched_add"
+      ],
+      "smoke_scope": "Owned one-worker callback/terminal and native destructor fixture; does not claim native multiworker stop/single, fork inheritance, scheduler stress or fault injection."
+    },
+    {
+      "id": "kimports.sched_add",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_lifecycle.c:iface_run_lifecycle",
+      "binding": {
+        "id": "kimports.sched_add",
+        "address": "0x6d17c0",
+        "address_space": "text",
+        "function": "sched_add",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct thread *",
+            "int"
+          ],
+          "variadic": false,
+          "c": "void sched_add(struct thread *, int);"
+        }
+      },
+      "execution": "call",
+      "invariant": "A stopped, native proc0-owned worker is enqueued exactly once by the selected sched_add target under its native spin thread lock, executes the module worker, and reaches its matching native thread destructor within the bound.",
+      "setup": "Register native thread destructor observer; create a stopped owned kthread with one page of stack and <=256-byte persistent M_TEMP state, lock its native thread spin lock, then call the selected sched_add entry and unlock.",
+      "cleanup": "Bound callback and thread destructor observation, drain event handler; pin all callback state and worker-reachable allocations for the session even on success, fail-stop on timeout.",
+      "binding_status": "proven",
+      "runtime_owner": "THREAD",
+      "kernel_callbacks": [
+        "ps5_lifecycle_worker",
+        "ps5_lifecycle_thread_dtor"
+      ],
+      "macro": "PS5_CASE_KIMPORTS_SCHED_ADD",
+      "phase": "callback",
+      "callback_rank": 75,
+      "callback_timeout_ms": 12000,
+      "supporting_bindings": [
+        "kimports.sched_add",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.thread.td_lock",
+        "kabi.offset.mtx.mtx_lock",
+        "kabi.offset.proc.p_threads",
+        "helpers.M_TEMP",
+        "symbol.proc0",
+        "kimports.pause_sbt",
+        "helpers.malloc",
+        "helpers.eventhandler_register",
+        "helpers.eventhandler_find_list",
+        "helpers.eventhandler_deregister",
+        "helpers.thread_dtor_name",
+        "helpers.process_dtor_name",
+        "helpers.kthread_add",
+        "helpers.kthread_exit",
+        "helpers.kproc_create",
+        "helpers.kproc_exit",
+        "helpers.thread_lock_flags_",
+        "helpers.mtx_unlock_spin_flags_",
+        "helpers.sched_add"
+      ],
+      "smoke_scope": "One safely owned stopped worker is enqueued by this exact target, retires, and is observed by native thread_dtor; no user 504 thread scheduling mutation."
+    },
+    {
+      "id": "kimports.sched_fork_thread",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_lifecycle.c:iface_run_lifecycle",
+      "binding": {
+        "id": "kimports.sched_fork_thread",
+        "address": "0x6d0140",
+        "address_space": "text",
+        "function": "sched_fork_thread",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct thread *",
+            "struct thread *"
+          ],
+          "variadic": false,
+          "c": "void sched_fork_thread(struct thread *, struct thread *);"
+        }
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Native sched_fork_thread needs an owned linked inactive child and locked leader to initialize child runqueue and affinity before first enqueue.",
+      "setup": "Do not mutate a live user leader or duplicate initialization of an already scheduled child.",
+      "cleanup": "None; no target call or owned release before prerequisite proof.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "helpers.owned_scheduler_fork_context is unproven: Prove a target-owned linked inactive child and locked leader, preserving leader lock handoff and child scheduler affinity before invoking 0x6d0140(leader,child); after call restore lock, state and eventual bounded worker retirement without running against user proc504.",
+      "prerequisite_ids": [
+        "helpers.owned_scheduler_fork_context"
+      ]
+    },
+    {
+      "id": "kimports.thread_alloc",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_lifecycle.c:iface_run_lifecycle",
+      "binding": {
+        "id": "kimports.thread_alloc",
+        "address": "0xb88bb0",
+        "address_space": "text",
+        "function": "thread_alloc",
+        "prototype": {
+          "return_type": "struct thread *",
+          "argument_types": [
+            "int"
+          ],
+          "variadic": false,
+          "c": "struct thread * thread_alloc(int);"
+        }
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Detached native thread_alloc returns unlinked td; prove matching owner/accounting and safe native release before calling on a live session.",
+      "setup": "Do not allocate a detached thread without an owned proc, matching stack/PCB and a proven release path.",
+      "cleanup": "None; no target call or owned release before prerequisite proof.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "helpers.owned_thread_allocation_unwind is unproven: Prove the target-owned detached thread allocator/free contract: 0xb88bb0 accepts one page-count and yields td/NULL; 0xb88c20 charges current proc+0x5c4 and yields td/NULL/-1; 0xb88b10 unconditionally dereferences td_proc+8 for accounting, so an unowned bare td cannot be freed with it. The adapter must establish charge/owner, matching target stack+0x470 and PCB lifetime, and locked unlink/retirement before release.",
+      "prerequisite_ids": [
+        "helpers.owned_thread_allocation_unwind"
+      ]
+    },
+    {
+      "id": "kimports.thread_cow_free",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_b.c:ib_cow_scoped",
+      "binding": {
+        "id": "kimports.thread_cow_free",
+        "address": "0xb88ad0",
+        "address_space": "text",
+        "function": "thread_cow_free",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct thread *"
+          ],
+          "variadic": false,
+          "c": "void thread_cow_free(struct thread *);"
+        }
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Genuine thread_cow_free requires an owned child process and independently observed lifetime/retirement; fork inherits its parent private p_sysent vector.",
+      "setup": "No child created: fork inheritance and teardown of the private p_sysent vector are not proven.",
+      "cleanup": "None; no child is created and no current-context terminal call is made.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "private-vector fork lifetime unproven"
+    },
+    {
+      "id": "kimports.thread_cow_get",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_b.c:ib_cow_scoped",
+      "binding": {
+        "id": "kimports.thread_cow_get",
+        "address": "0xb88d50",
+        "address_space": "text",
+        "function": "thread_cow_get",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct thread *",
+            "struct thread *"
+          ],
+          "variadic": false,
+          "c": "void thread_cow_get(struct thread *, struct thread *);"
+        }
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Genuine thread_cow_get requires an owned child process and independently observed lifetime/retirement; fork inherits its parent private p_sysent vector.",
+      "setup": "No child created: fork inheritance and teardown of the private p_sysent vector are not proven.",
+      "cleanup": "None; no child is created and no current-context terminal call is made.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "private-vector fork lifetime unproven"
+    },
+    {
+      "id": "kimports.thread_exit",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_lifecycle.c:iface_run_lifecycle",
+      "binding": {
+        "id": "kimports.thread_exit",
+        "address": "0xb88e60",
+        "address_space": "text",
+        "function": "thread_exit",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [],
+          "variadic": false,
+          "c": "void thread_exit(void);"
+        }
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Direct raw thread_exit requires native TID removal, umtx and signal cleanup precursor in a distinct owned nonleader worker; no bare terminal call.",
+      "setup": "Do not exit the invoking 504 thread or bypass the native terminal cleanup path.",
+      "cleanup": "None; no target call or owned release before prerequisite proof.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "helpers.thread_exit_precursor is unproven: Prove target native TID-removal, umtx and signal-cleanup precursor before terminal thread_exit 0xb88e60 in an owned nonleader worker; direct call from fixture supervisor cannot return and bypasses cleanup. Use 0x92b5b0 kthread_exit or establish matching predecessor and observed reaper completion.",
+      "prerequisite_ids": [
+        "helpers.thread_exit_precursor"
+      ]
+    },
+    {
+      "id": "kimports.thread_free",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_lifecycle.c:iface_run_lifecycle",
+      "binding": {
+        "id": "kimports.thread_free",
+        "address": "0xb88b10",
+        "address_space": "text",
+        "function": "thread_free",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct thread *"
+          ],
+          "variadic": false,
+          "c": "void thread_free(struct thread *);"
+        }
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Native thread_free unconditionally reads td_proc and decrements the owning proc accounting; only a distinct owned, fully unlinked and charged thread can be freed.",
+      "setup": "Do not free an unlinked bare td, a live worker, or the invoking 504 thread.",
+      "cleanup": "None; no target call or owned release before prerequisite proof.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "helpers.owned_thread_allocation_unwind is unproven: Prove the target-owned detached thread allocator/free contract: 0xb88bb0 accepts one page-count and yields td/NULL; 0xb88c20 charges current proc+0x5c4 and yields td/NULL/-1; 0xb88b10 unconditionally dereferences td_proc+8 for accounting, so an unowned bare td cannot be freed with it. The adapter must establish charge/owner, matching target stack+0x470 and PCB lifetime, and locked unlink/retirement before release.",
+      "prerequisite_ids": [
+        "helpers.owned_thread_allocation_unwind"
+      ]
+    },
+    {
+      "id": "kimports.thread_link",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_lifecycle.c:iface_run_lifecycle",
+      "binding": {
+        "id": "kimports.thread_link",
+        "address": "0xb881d0",
+        "address_space": "text",
+        "function": "thread_link",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct thread *",
+            "struct proc *"
+          ],
+          "variadic": false,
+          "c": "void thread_link(struct thread *, struct proc *);"
+        }
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Native thread_link inserts an owned detached child into a process and increments thread count; a matching locked unlink and native release must be established.",
+      "setup": "Do not re-link the already linked kthread_add worker or leak a detached linked child.",
+      "cleanup": "None; no target call or owned release before prerequisite proof.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "helpers.owned_thread_link_unwind is unproven: Prove an unlinked target-owned inactive child plus owned process lock; 0xb881d0 links td+0x10 into proc+0x10, stores td_proc+8, increments proc+0xb40 and sets td_state+0x400=0. A matching locked unlink/count reversal and owned thread reclamation must precede release.",
+      "prerequisite_ids": [
+        "helpers.owned_thread_link_unwind"
+      ]
+    },
+    {
+      "id": "kimports.thread_single",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_lifecycle.c:iface_run_lifecycle",
+      "binding": {
+        "id": "kimports.thread_single",
+        "address": "0xb89350",
+        "address_space": "text",
+        "function": "thread_single",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct proc *",
+            "int"
+          ],
+          "variadic": false,
+          "c": "int thread_single(struct proc *, int);"
+        }
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Native thread_single requires isolated owned multiworker proc, proper process lock and sibling suspend/restore, then bounded retire before releasing state.",
+      "setup": "Do not single-thread the runtime 504 proc or stop uncontrolled user siblings.",
+      "cleanup": "None; no target call or owned release before prerequisite proof.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "helpers.owned_single_exit_lifecycle is unproven: Prove an isolated owned multiworker process whose sibling workers reach target suspend checks, owner holds proper process lock, thread_single 0xb89350(p,SINGLE_EXIT=1) drains p_exitthreads+0x334 and restores flags, and observed sibling destructors are reaped; never run on the user 504 process.",
+      "prerequisite_ids": [
+        "helpers.owned_single_exit_lifecycle"
+      ]
+    },
+    {
+      "id": "loader.cpu_copy_thread",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_lifecycle.c:iface_run_lifecycle",
+      "binding": {
+        "id": "loader.cpu_copy_thread",
+        "address": "0xa50c70",
+        "address_space": "text",
+        "function": "cpu_copy_thread",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct thread *",
+            "struct thread *"
+          ],
+          "variadic": false,
+          "c": "void cpu_copy_thread(struct thread *, struct thread *);"
+        }
+      },
+      "execution": "call",
+      "invariant": "The selected target copies a read-only invoking source into the distinct, stopped, proc0-owned child thread; native cpu_fork_kthread_handler then reinstalls the module worker entry, and that child runs once and reaches matching native thread destructor within the bound.",
+      "setup": "Allocate <=256-byte persistent M_TEMP callback state, register native thread destructor, create stopped one-page-stack proc0-owned child, call selected cpu_copy_thread(child, invoking 504 td), then reinstall worker entry on that child and enqueue under native thread lock.",
+      "cleanup": "Bound callback and native destructor observation; drain event handler, pin worker-reachable state for session including success and timeout; never copy over the invoking thread PCB/stack.",
+      "binding_status": "proven",
+      "runtime_owner": "THREAD",
+      "kernel_callbacks": [
+        "ps5_lifecycle_worker",
+        "ps5_lifecycle_thread_dtor"
+      ],
+      "macro": "PS5_CASE_LOADER_CPU_COPY_THREAD",
+      "phase": "callback",
+      "callback_rank": 74,
+      "callback_timeout_ms": 12000,
+      "supporting_bindings": [
+        "loader.cpu_copy_thread",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.thread.td_lock",
+        "kabi.offset.mtx.mtx_lock",
+        "kabi.offset.proc.p_threads",
+        "helpers.M_TEMP",
+        "symbol.proc0",
+        "kimports.pause_sbt",
+        "helpers.malloc",
+        "helpers.eventhandler_register",
+        "helpers.eventhandler_find_list",
+        "helpers.eventhandler_deregister",
+        "helpers.thread_dtor_name",
+        "helpers.process_dtor_name",
+        "helpers.kthread_add",
+        "helpers.kthread_exit",
+        "helpers.kproc_create",
+        "helpers.kproc_exit",
+        "helpers.thread_lock_flags_",
+        "helpers.mtx_unlock_spin_flags_",
+        "helpers.sched_add",
+        "kimports.cpu_fork_kthread_handler",
+        "kabi.offset.thread.td_pcb",
+        "kabi.offset.thread.td_kstack",
+        "kabi.offset.thread.td_kstack_pages",
+        "loader.PAGE_SIZE",
+        "kabi.offset.thread.td_frame"
+      ],
+      "smoke_scope": "Owned stopped child receives the selected target copy and is independently observed running and retiring; source current 504 thread is read-only."
+    },
+    {
+      "id": "loader.cpu_fork_kthread_handler",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:ia_child_context/ia_child_exit/ia_child_thr_exit",
+      "binding": {
+        "id": "loader.cpu_fork_kthread_handler",
+        "address": "0xa509e0",
+        "address_space": "text",
+        "function": "cpu_fork_kthread_handler",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct thread *",
+            "void (*)(void *)",
+            "void *"
+          ],
+          "variadic": false,
+          "c": "void cpu_fork_kthread_handler(struct thread *, void (*)(void *), void *);"
+        }
+      },
+      "execution": "call",
+      "invariant": "Owned stopped native worker enters the module exactly once on its independently published thread/process, invokes the selected target entry, and reaches matching native thread destructor before event handler drain and RESULT; native stack/state remain pinned through the session.",
+      "setup": "Allocate <=256-byte persistent kernel M_TEMP callback state, retained for the full session; register native thread/process destructor observers, create a stopped one-page-stack proc0-owned worker, invoke the selected function, then enqueue it under the native spin thread lock.",
+      "cleanup": "Bounded worker and native destructor observation, then drain registered event handlers. Callback state (at most one <=256-byte M_TEMP allocation per case) and module image remain retained for the full session, including success; timeout fail-stops without freeing pending resources.",
+      "binding_status": "proven",
+      "runtime_owner": "THREAD",
+      "kernel_callbacks": [
+        "ps5_lifecycle_worker",
+        "ps5_lifecycle_thread_dtor"
+      ],
+      "macro": "PS5_CASE_LOADER_CPU_FORK_KTHREAD_HANDLER",
+      "phase": "callback",
+      "callback_rank": 70,
+      "callback_timeout_ms": 12000,
+      "supporting_bindings": [
+        "loader.cpu_fork_kthread_handler",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.thread.td_lock",
+        "kabi.offset.mtx.mtx_lock",
+        "kabi.offset.proc.p_threads",
+        "helpers.M_TEMP",
+        "symbol.proc0",
+        "kimports.pause_sbt",
+        "helpers.malloc",
+        "helpers.eventhandler_register",
+        "helpers.eventhandler_find_list",
+        "helpers.eventhandler_deregister",
+        "helpers.thread_dtor_name",
+        "helpers.process_dtor_name",
+        "helpers.kthread_add",
+        "helpers.kthread_exit",
+        "helpers.kproc_create",
+        "helpers.kproc_exit",
+        "helpers.thread_lock_flags_",
+        "helpers.mtx_unlock_spin_flags_",
+        "helpers.sched_add"
+      ],
+      "smoke_scope": "Owned one-worker callback/terminal and native destructor fixture; does not claim native multiworker stop/single, fork inheritance, scheduler stress or fault injection."
+    },
+    {
+      "id": "loader.exit1",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:ia_child_context/ia_child_exit/ia_child_thr_exit",
+      "binding": {
+        "id": "loader.exit1",
+        "address": "0xbd7e10",
+        "address_space": "text",
+        "function": "exit1",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct thread *",
+            "int",
+            "int"
+          ],
+          "variadic": false,
+          "c": "void exit1(struct thread *, int, int);"
+        }
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Genuine exit1 requires an owned child process and independently observed lifetime/retirement; fork inherits its parent private p_sysent vector.",
+      "setup": "No child created: fork inheritance and teardown of the private p_sysent vector are not proven.",
+      "cleanup": "None; no child is created and no current-context terminal call is made.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "private-vector fork lifetime unproven"
+    },
+    {
+      "id": "loader.fork1",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:ia_child_context/ia_child_exit/ia_child_thr_exit",
+      "binding": {
+        "id": "loader.fork1",
+        "address": "0xcabc10",
+        "address_space": "text",
+        "function": "fork1",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "struct fork_req_1060 *"
+          ],
+          "variadic": false,
+          "c": "int fork1(struct thread *, struct fork_req_1060 *);"
+        }
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Genuine fork1 requires an owned child process and independently observed lifetime/retirement; fork inherits its parent private p_sysent vector.",
+      "setup": "No child created: fork inheritance and teardown of the private p_sysent vector are not proven.",
+      "cleanup": "None; no child is created and no current-context terminal call is made.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "private-vector fork lifetime unproven"
+    },
+    {
+      "id": "loader.kern_thr_alloc",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_lifecycle.c:iface_run_lifecycle",
+      "binding": {
+        "id": "loader.kern_thr_alloc",
+        "address": "0xb88c20",
+        "address_space": "text",
+        "function": "thread_alloc_charged",
+        "prototype": {
+          "return_type": "struct thread *",
+          "argument_types": [
+            "int"
+          ],
+          "variadic": false,
+          "c": "struct thread * thread_alloc_charged(int);"
+        }
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Native thread_alloc_charged charges the CURRENT proc and returns td, NULL, or -1; release needs matching td_proc and charge rollback.",
+      "setup": "Do not charge a current process and retain an unlinked td without a matching owner/accounting/unwind fixture.",
+      "cleanup": "None; no target call or owned release before prerequisite proof.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "helpers.owned_thread_allocation_unwind is unproven: Prove the target-owned detached thread allocator/free contract: 0xb88bb0 accepts one page-count and yields td/NULL; 0xb88c20 charges current proc+0x5c4 and yields td/NULL/-1; 0xb88b10 unconditionally dereferences td_proc+8 for accounting, so an unowned bare td cannot be freed with it. The adapter must establish charge/owner, matching target stack+0x470 and PCB lifetime, and locked unlink/retirement before release.",
+      "prerequisite_ids": [
+        "helpers.owned_thread_allocation_unwind"
+      ]
+    },
+    {
+      "id": "loader.kern_thr_exit",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:ia_child_context/ia_child_exit/ia_child_thr_exit",
+      "binding": {
+        "id": "loader.kern_thr_exit",
+        "address": "0x477f50",
+        "address_space": "text",
+        "function": "kern_thr_exit",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *"
+          ],
+          "variadic": false,
+          "c": "int kern_thr_exit(struct thread *);"
+        }
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Genuine kern_thr_exit requires an owned child process and independently observed lifetime/retirement; fork inherits its parent private p_sysent vector.",
+      "setup": "No child created: fork inheritance and teardown of the private p_sysent vector are not proven.",
+      "cleanup": "None; no child is created and no current-context terminal call is made.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "private-vector fork lifetime unproven"
+    },
+    {
+      "id": "loader.kproc_create",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_lifecycle.c:iface_run_lifecycle",
+      "binding": {
+        "id": "loader.kproc_create",
+        "address": "0x92ae20",
+        "address_space": "text",
+        "function": "kproc_create",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "void (*)(void *)",
+            "void *",
+            "struct proc **",
+            "int",
+            "int",
+            "const char *"
+          ],
+          "variadic": true,
+          "c": "int kproc_create(void (*)(void *), void *, struct proc **, int, int, const char *, ...);"
+        }
+      },
+      "execution": "call",
+      "invariant": "Owned stopped native worker enters the module exactly once on its independently published thread/process, invokes the selected target entry, and reaches matching native thread/process destructor before event handler drain and RESULT; native stack/state remain pinned through the session.",
+      "setup": "Allocate <=256-byte persistent kernel M_TEMP callback state, retained for the full session; register native thread/process destructor observers, create a stopped one-page-stack proc0-owned worker, invoke the selected function, then enqueue it under the native spin thread lock.",
+      "cleanup": "Bounded worker and native destructor observation, then drain registered event handlers. Callback state (at most one <=256-byte M_TEMP allocation per case) and module image remain retained for the full session, including success; timeout fail-stops without freeing pending resources.",
+      "binding_status": "proven",
+      "runtime_owner": "THREAD",
+      "kernel_callbacks": [
+        "ps5_lifecycle_worker",
+        "ps5_lifecycle_thread_dtor",
+        "ps5_lifecycle_process_dtor"
+      ],
+      "macro": "PS5_CASE_LOADER_KPROC_CREATE",
+      "phase": "callback",
+      "callback_rank": 80,
+      "callback_timeout_ms": 12000,
+      "supporting_bindings": [
+        "loader.kproc_create",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.thread.td_lock",
+        "kabi.offset.mtx.mtx_lock",
+        "kabi.offset.proc.p_threads",
+        "helpers.M_TEMP",
+        "symbol.proc0",
+        "kimports.pause_sbt",
+        "helpers.malloc",
+        "helpers.eventhandler_register",
+        "helpers.eventhandler_find_list",
+        "helpers.eventhandler_deregister",
+        "helpers.thread_dtor_name",
+        "helpers.process_dtor_name",
+        "helpers.kthread_add",
+        "helpers.kthread_exit",
+        "helpers.kproc_create",
+        "helpers.kproc_exit",
+        "helpers.thread_lock_flags_",
+        "helpers.mtx_unlock_spin_flags_",
+        "helpers.sched_add"
+      ],
+      "smoke_scope": "Owned one-worker callback/terminal and native destructor fixture; does not claim native multiworker stop/single, fork inheritance, scheduler stress or fault injection."
+    },
+    {
+      "id": "loader.kproc_exit",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_lifecycle.c:iface_run_lifecycle",
+      "binding": {
+        "id": "loader.kproc_exit",
+        "address": "0x92b0c0",
+        "address_space": "text",
+        "function": "kproc_exit",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "int"
+          ],
+          "variadic": false,
+          "c": "void kproc_exit(int);"
+        }
+      },
+      "execution": "call",
+      "invariant": "Owned stopped native worker enters the module exactly once on its independently published thread/process, invokes the selected target entry, and reaches matching native thread/process destructor before event handler drain and RESULT; native stack/state remain pinned through the session.",
+      "setup": "Allocate <=256-byte persistent kernel M_TEMP callback state, retained for the full session; register native thread/process destructor observers, create a stopped one-page-stack proc0-owned worker, invoke the selected function, then enqueue it under the native spin thread lock.",
+      "cleanup": "Bounded worker and native destructor observation, then drain registered event handlers. Callback state (at most one <=256-byte M_TEMP allocation per case) and module image remain retained for the full session, including success; timeout fail-stops without freeing pending resources.",
+      "binding_status": "proven",
+      "runtime_owner": "THREAD",
+      "kernel_callbacks": [
+        "ps5_lifecycle_worker",
+        "ps5_lifecycle_thread_dtor",
+        "ps5_lifecycle_process_dtor"
+      ],
+      "macro": "PS5_CASE_LOADER_KPROC_EXIT",
+      "phase": "callback",
+      "callback_rank": 90,
+      "callback_timeout_ms": 12000,
+      "supporting_bindings": [
+        "loader.kproc_exit",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.thread.td_lock",
+        "kabi.offset.mtx.mtx_lock",
+        "kabi.offset.proc.p_threads",
+        "helpers.M_TEMP",
+        "symbol.proc0",
+        "kimports.pause_sbt",
+        "helpers.malloc",
+        "helpers.eventhandler_register",
+        "helpers.eventhandler_find_list",
+        "helpers.eventhandler_deregister",
+        "helpers.thread_dtor_name",
+        "helpers.process_dtor_name",
+        "helpers.kthread_add",
+        "helpers.kthread_exit",
+        "helpers.kproc_create",
+        "helpers.kproc_exit",
+        "helpers.thread_lock_flags_",
+        "helpers.mtx_unlock_spin_flags_",
+        "helpers.sched_add"
+      ],
+      "smoke_scope": "Owned one-worker callback/terminal and native destructor fixture; does not claim native multiworker stop/single, fork inheritance, scheduler stress or fault injection."
+    },
+    {
+      "id": "loader.kproc_kthread_add",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_lifecycle.c:iface_run_lifecycle",
+      "binding": {
+        "id": "loader.kproc_kthread_add",
+        "address": "0x92bb00",
+        "address_space": "text",
+        "function": "kproc_kthread_add",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "void (*)(void *)",
+            "void *",
+            "struct proc **",
+            "struct thread **",
+            "int",
+            "int",
+            "const char *",
+            "const char *"
+          ],
+          "variadic": true,
+          "c": "int kproc_kthread_add(void (*)(void *), void *, struct proc **, struct thread **, int, int, const char *, const char *, ...);"
+        }
+      },
+      "execution": "call",
+      "invariant": "Owned stopped native worker enters the module exactly once on its independently published thread/process, invokes the selected target entry, and reaches matching native thread/process destructor before event handler drain and RESULT; native stack/state remain pinned through the session.",
+      "setup": "Allocate <=256-byte persistent kernel M_TEMP callback state, retained for the full session; register native thread/process destructor observers, create a stopped one-page-stack proc0-owned worker, invoke the selected function, then enqueue it under the native spin thread lock.",
+      "cleanup": "Bounded worker and native destructor observation, then drain registered event handlers. Callback state (at most one <=256-byte M_TEMP allocation per case) and module image remain retained for the full session, including success; timeout fail-stops without freeing pending resources.",
+      "binding_status": "proven",
+      "runtime_owner": "THREAD",
+      "kernel_callbacks": [
+        "ps5_lifecycle_worker",
+        "ps5_lifecycle_thread_dtor",
+        "ps5_lifecycle_process_dtor"
+      ],
+      "macro": "PS5_CASE_LOADER_KPROC_KTHREAD_ADD",
+      "phase": "callback",
+      "callback_rank": 80,
+      "callback_timeout_ms": 12000,
+      "supporting_bindings": [
+        "loader.kproc_kthread_add",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.thread.td_lock",
+        "kabi.offset.mtx.mtx_lock",
+        "kabi.offset.proc.p_threads",
+        "helpers.M_TEMP",
+        "symbol.proc0",
+        "kimports.pause_sbt",
+        "helpers.malloc",
+        "helpers.eventhandler_register",
+        "helpers.eventhandler_find_list",
+        "helpers.eventhandler_deregister",
+        "helpers.thread_dtor_name",
+        "helpers.process_dtor_name",
+        "helpers.kthread_add",
+        "helpers.kthread_exit",
+        "helpers.kproc_create",
+        "helpers.kproc_exit",
+        "helpers.thread_lock_flags_",
+        "helpers.mtx_unlock_spin_flags_",
+        "helpers.sched_add"
+      ],
+      "smoke_scope": "Owned one-worker callback/terminal and native destructor fixture; does not claim native multiworker stop/single, fork inheritance, scheduler stress or fault injection."
+    },
+    {
+      "id": "loader.kthread_exit",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_lifecycle.c:iface_run_lifecycle",
+      "binding": {
+        "id": "loader.kthread_exit",
+        "address": "0x92b5b0",
+        "address_space": "text",
+        "function": "kthread_exit",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [],
+          "variadic": false,
+          "c": "void kthread_exit(void);"
+        }
+      },
+      "execution": "call",
+      "invariant": "Owned stopped native worker enters the module exactly once on its independently published thread/process, invokes the selected target entry, and reaches matching native thread destructor before event handler drain and RESULT; native stack/state remain pinned through the session.",
+      "setup": "Allocate <=256-byte persistent kernel M_TEMP callback state, retained for the full session; register native thread/process destructor observers, create a stopped one-page-stack proc0-owned worker, invoke the selected function, then enqueue it under the native spin thread lock.",
+      "cleanup": "Bounded worker and native destructor observation, then drain registered event handlers. Callback state (at most one <=256-byte M_TEMP allocation per case) and module image remain retained for the full session, including success; timeout fail-stops without freeing pending resources.",
+      "binding_status": "proven",
+      "runtime_owner": "THREAD",
+      "kernel_callbacks": [
+        "ps5_lifecycle_worker",
+        "ps5_lifecycle_thread_dtor"
+      ],
+      "macro": "PS5_CASE_LOADER_KTHREAD_EXIT",
+      "phase": "callback",
+      "callback_rank": 90,
+      "callback_timeout_ms": 12000,
+      "supporting_bindings": [
+        "loader.kthread_exit",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.thread.td_lock",
+        "kabi.offset.mtx.mtx_lock",
+        "kabi.offset.proc.p_threads",
+        "helpers.M_TEMP",
+        "symbol.proc0",
+        "kimports.pause_sbt",
+        "helpers.malloc",
+        "helpers.eventhandler_register",
+        "helpers.eventhandler_find_list",
+        "helpers.eventhandler_deregister",
+        "helpers.thread_dtor_name",
+        "helpers.process_dtor_name",
+        "helpers.kthread_add",
+        "helpers.kthread_exit",
+        "helpers.kproc_create",
+        "helpers.kproc_exit",
+        "helpers.thread_lock_flags_",
+        "helpers.mtx_unlock_spin_flags_",
+        "helpers.sched_add"
+      ],
+      "smoke_scope": "Owned one-worker callback/terminal and native destructor fixture; does not claim native multiworker stop/single, fork inheritance, scheduler stress or fault injection."
+    },
+    {
+      "id": "loader.proc_set_cred",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:ia_prepare_credential/ia_child_credential",
+      "binding": {
+        "id": "loader.proc_set_cred",
+        "address": "0x2f57a0",
+        "address_space": "text",
+        "function": "proc_set_cred",
+        "prototype": {
+          "return_type": "struct ucred *",
+          "argument_types": [
+            "struct proc *",
+            "struct ucred *"
+          ],
+          "variadic": false,
+          "c": "struct ucred * proc_set_cred(struct proc *, struct ucred *);"
+        }
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Genuine proc_set_cred requires an owned child process and independently observed lifetime/retirement; fork inherits its parent private p_sysent vector.",
+      "setup": "No child created: fork inheritance and teardown of the private p_sysent vector are not proven.",
+      "cleanup": "None; no child is created and no current-context terminal call is made.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "private-vector fork lifetime unproven"
+    },
+    {
+      "id": "loader.sched_add",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_lifecycle.c:iface_run_lifecycle",
+      "binding": {
+        "id": "loader.sched_add",
+        "address": "0x6d17c0",
+        "address_space": "text",
+        "function": "sched_add",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct thread *",
+            "int"
+          ],
+          "variadic": false,
+          "c": "void sched_add(struct thread *, int);"
+        }
+      },
+      "execution": "call",
+      "invariant": "A stopped, native proc0-owned worker is enqueued exactly once by the selected sched_add target under its native spin thread lock, executes the module worker, and reaches its matching native thread destructor within the bound.",
+      "setup": "Register native thread destructor observer; create a stopped owned kthread with one page of stack and <=256-byte persistent M_TEMP state, lock its native thread spin lock, then call the selected sched_add entry and unlock.",
+      "cleanup": "Bound callback and thread destructor observation, drain event handler; pin all callback state and worker-reachable allocations for the session even on success, fail-stop on timeout.",
+      "binding_status": "proven",
+      "runtime_owner": "THREAD",
+      "kernel_callbacks": [
+        "ps5_lifecycle_worker",
+        "ps5_lifecycle_thread_dtor"
+      ],
+      "macro": "PS5_CASE_LOADER_SCHED_ADD",
+      "phase": "callback",
+      "callback_rank": 75,
+      "callback_timeout_ms": 12000,
+      "supporting_bindings": [
+        "loader.sched_add",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.thread.td_lock",
+        "kabi.offset.mtx.mtx_lock",
+        "kabi.offset.proc.p_threads",
+        "helpers.M_TEMP",
+        "symbol.proc0",
+        "kimports.pause_sbt",
+        "helpers.malloc",
+        "helpers.eventhandler_register",
+        "helpers.eventhandler_find_list",
+        "helpers.eventhandler_deregister",
+        "helpers.thread_dtor_name",
+        "helpers.process_dtor_name",
+        "helpers.kthread_add",
+        "helpers.kthread_exit",
+        "helpers.kproc_create",
+        "helpers.kproc_exit",
+        "helpers.thread_lock_flags_",
+        "helpers.mtx_unlock_spin_flags_",
+        "helpers.sched_add"
+      ],
+      "smoke_scope": "One safely owned stopped worker is enqueued by this exact target, retires, and is observed by native thread_dtor; no user 504 thread scheduling mutation."
+    },
+    {
+      "id": "loader.sched_fork_thread",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_lifecycle.c:iface_run_lifecycle",
+      "binding": {
+        "id": "loader.sched_fork_thread",
+        "address": "0x6d0140",
+        "address_space": "text",
+        "function": "sched_fork_thread",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct thread *",
+            "struct thread *"
+          ],
+          "variadic": false,
+          "c": "void sched_fork_thread(struct thread *, struct thread *);"
+        }
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Native sched_fork_thread needs an owned linked inactive child and locked leader to initialize child runqueue and affinity before first enqueue.",
+      "setup": "Do not mutate a live user leader or duplicate initialization of an already scheduled child.",
+      "cleanup": "None; no target call or owned release before prerequisite proof.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "helpers.owned_scheduler_fork_context is unproven: Prove a target-owned linked inactive child and locked leader, preserving leader lock handoff and child scheduler affinity before invoking 0x6d0140(leader,child); after call restore lock, state and eventual bounded worker retirement without running against user proc504.",
+      "prerequisite_ids": [
+        "helpers.owned_scheduler_fork_context"
+      ]
+    },
+    {
+      "id": "loader.thread_alloc",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_lifecycle.c:iface_run_lifecycle",
+      "binding": {
+        "id": "loader.thread_alloc",
+        "address": "0xb88bb0",
+        "address_space": "text",
+        "function": "thread_alloc",
+        "prototype": {
+          "return_type": "struct thread *",
+          "argument_types": [
+            "int"
+          ],
+          "variadic": false,
+          "c": "struct thread * thread_alloc(int);"
+        }
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Detached native thread_alloc returns unlinked td; prove matching owner/accounting and safe native release before calling on a live session.",
+      "setup": "Do not allocate a detached thread without an owned proc, matching stack/PCB and a proven release path.",
+      "cleanup": "None; no target call or owned release before prerequisite proof.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "helpers.owned_thread_allocation_unwind is unproven: Prove the target-owned detached thread allocator/free contract: 0xb88bb0 accepts one page-count and yields td/NULL; 0xb88c20 charges current proc+0x5c4 and yields td/NULL/-1; 0xb88b10 unconditionally dereferences td_proc+8 for accounting, so an unowned bare td cannot be freed with it. The adapter must establish charge/owner, matching target stack+0x470 and PCB lifetime, and locked unlink/retirement before release.",
+      "prerequisite_ids": [
+        "helpers.owned_thread_allocation_unwind"
+      ]
+    },
+    {
+      "id": "loader.thread_cow_free",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_b.c:ib_cow_scoped",
+      "binding": {
+        "id": "loader.thread_cow_free",
+        "address": "0xb88ad0",
+        "address_space": "text",
+        "function": "thread_cow_free",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct thread *"
+          ],
+          "variadic": false,
+          "c": "void thread_cow_free(struct thread *);"
+        }
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Genuine thread_cow_free requires an owned child process and independently observed lifetime/retirement; fork inherits its parent private p_sysent vector.",
+      "setup": "No child created: fork inheritance and teardown of the private p_sysent vector are not proven.",
+      "cleanup": "None; no child is created and no current-context terminal call is made.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "private-vector fork lifetime unproven"
+    },
+    {
+      "id": "loader.thread_cow_get",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_b.c:ib_cow_scoped",
+      "binding": {
+        "id": "loader.thread_cow_get",
+        "address": "0xb88d50",
+        "address_space": "text",
+        "function": "thread_cow_get",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct thread *",
+            "struct thread *"
+          ],
+          "variadic": false,
+          "c": "void thread_cow_get(struct thread *, struct thread *);"
+        }
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Genuine thread_cow_get requires an owned child process and independently observed lifetime/retirement; fork inherits its parent private p_sysent vector.",
+      "setup": "No child created: fork inheritance and teardown of the private p_sysent vector are not proven.",
+      "cleanup": "None; no child is created and no current-context terminal call is made.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "private-vector fork lifetime unproven"
+    },
+    {
+      "id": "loader.thread_exit",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_lifecycle.c:iface_run_lifecycle",
+      "binding": {
+        "id": "loader.thread_exit",
+        "address": "0xb88e60",
+        "address_space": "text",
+        "function": "thread_exit",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [],
+          "variadic": false,
+          "c": "void thread_exit(void);"
+        }
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Direct raw thread_exit requires native TID removal, umtx and signal cleanup precursor in a distinct owned nonleader worker; no bare terminal call.",
+      "setup": "Do not exit the invoking 504 thread or bypass the native terminal cleanup path.",
+      "cleanup": "None; no target call or owned release before prerequisite proof.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "helpers.thread_exit_precursor is unproven: Prove target native TID-removal, umtx and signal-cleanup precursor before terminal thread_exit 0xb88e60 in an owned nonleader worker; direct call from fixture supervisor cannot return and bypasses cleanup. Use 0x92b5b0 kthread_exit or establish matching predecessor and observed reaper completion.",
+      "prerequisite_ids": [
+        "helpers.thread_exit_precursor"
+      ]
+    },
+    {
+      "id": "loader.thread_free",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_lifecycle.c:iface_run_lifecycle",
+      "binding": {
+        "id": "loader.thread_free",
+        "address": "0xb88b10",
+        "address_space": "text",
+        "function": "thread_free",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct thread *"
+          ],
+          "variadic": false,
+          "c": "void thread_free(struct thread *);"
+        }
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Native thread_free unconditionally reads td_proc and decrements the owning proc accounting; only a distinct owned, fully unlinked and charged thread can be freed.",
+      "setup": "Do not free an unlinked bare td, a live worker, or the invoking 504 thread.",
+      "cleanup": "None; no target call or owned release before prerequisite proof.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "helpers.owned_thread_allocation_unwind is unproven: Prove the target-owned detached thread allocator/free contract: 0xb88bb0 accepts one page-count and yields td/NULL; 0xb88c20 charges current proc+0x5c4 and yields td/NULL/-1; 0xb88b10 unconditionally dereferences td_proc+8 for accounting, so an unowned bare td cannot be freed with it. The adapter must establish charge/owner, matching target stack+0x470 and PCB lifetime, and locked unlink/retirement before release.",
+      "prerequisite_ids": [
+        "helpers.owned_thread_allocation_unwind"
+      ]
+    },
+    {
+      "id": "loader.thread_link",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_lifecycle.c:iface_run_lifecycle",
+      "binding": {
+        "id": "loader.thread_link",
+        "address": "0xb881d0",
+        "address_space": "text",
+        "function": "thread_link",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct thread *",
+            "struct proc *"
+          ],
+          "variadic": false,
+          "c": "void thread_link(struct thread *, struct proc *);"
+        }
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Native thread_link inserts an owned detached child into a process and increments thread count; a matching locked unlink and native release must be established.",
+      "setup": "Do not re-link the already linked kthread_add worker or leak a detached linked child.",
+      "cleanup": "None; no target call or owned release before prerequisite proof.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "helpers.owned_thread_link_unwind is unproven: Prove an unlinked target-owned inactive child plus owned process lock; 0xb881d0 links td+0x10 into proc+0x10, stores td_proc+8, increments proc+0xb40 and sets td_state+0x400=0. A matching locked unlink/count reversal and owned thread reclamation must precede release.",
+      "prerequisite_ids": [
+        "helpers.owned_thread_link_unwind"
+      ]
+    },
+    {
+      "id": "loader.thread_single",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_lifecycle.c:iface_run_lifecycle",
+      "binding": {
+        "id": "loader.thread_single",
+        "address": "0xb89350",
+        "address_space": "text",
+        "function": "thread_single",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct proc *",
+            "int"
+          ],
+          "variadic": false,
+          "c": "int thread_single(struct proc *, int);"
+        }
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Native thread_single requires isolated owned multiworker proc, proper process lock and sibling suspend/restore, then bounded retire before releasing state.",
+      "setup": "Do not single-thread the runtime 504 proc or stop uncontrolled user siblings.",
+      "cleanup": "None; no target call or owned release before prerequisite proof.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "helpers.owned_single_exit_lifecycle is unproven: Prove an isolated owned multiworker process whose sibling workers reach target suspend checks, owner holds proper process lock, thread_single 0xb89350(p,SINGLE_EXIT=1) drains p_exitthreads+0x334 and restores flags, and observed sibling destructors are reaped; never run on the user 504 process.",
+      "prerequisite_ids": [
+        "helpers.owned_single_exit_lifecycle"
+      ]
+    }
+  ]
+}

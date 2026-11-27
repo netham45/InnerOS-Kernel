@@ -1,0 +1,173 @@
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -114,4 +114,5 @@
+ 	lkl_ext_user_project_page \
+ 	lkl_ext_user_page_fault lkl_ext_user_page_fault_retry \
++	lkl_ext_user_authorize_rehome \
+ 	lkl_ext_user_fault_batch \
+ 	lkl_ext_user_fetch_instruction \
+diff --git a/arch/lkl/include/asm/ext_user.h b/arch/lkl/include/asm/ext_user.h
+--- a/arch/lkl/include/asm/ext_user.h
++++ b/arch/lkl/include/asm/ext_user.h
+@@ -70,3 +70,4 @@
+ 	LKL_EXT_USER_NEW_THREAD = 3,
+-	LKL_EXT_USER_FORK_CHILD = 4,
++	LKL_EXT_USER_FORK_CHILD = 4,
++	LKL_EXT_USER_DEFER_REHOME = 5,
+ };
+@@ -274,4 +275,6 @@
+ 			     u32 error_code, struct lkl_ext_user_regs *regs);
+-long lkl_ext_user_page_fault_retry(struct lkl_external_task *task, u64 address,
+-				   u32 error_code, struct lkl_ext_user_regs *regs);
++long lkl_ext_user_page_fault_retry(struct lkl_external_task *task, u64 address,
++				   u32 error_code, struct lkl_ext_user_regs *regs);
++/* Authorize one fault after the native vmspace is parked outside LKL. */
++int lkl_ext_user_authorize_rehome(struct lkl_external_task *task, u64 address);
+ long lkl_ext_user_fault_batch(struct lkl_external_task *task,
+diff --git a/arch/lkl/include/asm/ext_user_mm.h b/arch/lkl/include/asm/ext_user_mm.h
+--- a/arch/lkl/include/asm/ext_user_mm.h
++++ b/arch/lkl/include/asm/ext_user_mm.h
+@@ -24,3 +24,5 @@
+ #define LKL_EXT_USER_GROUP_PAGES	4U
+-#define LKL_EXT_USER_MIGRATION_INVALIDATION	(1U << 1)
++#define LKL_EXT_USER_MIGRATION_INVALIDATION	(1U << 1)
++/* Internal managed fault return: release the CPU before native PARK. */
++#define VM_FAULT_LKL_REHOME	(VM_FAULT_SIGBUS | (__force vm_fault_t)0x80000000U)
+ 
+@@ -68,3 +70,5 @@
+ 				    unsigned long address);
+-int lkl_ext_user_rehome_block(struct mm_struct *mm, unsigned long address);
++int lkl_ext_user_rehome_block(struct mm_struct *mm, unsigned long address);
++bool lkl_ext_user_defer_fault_rehome(struct mm_struct *mm,
++				      unsigned long address);
+ int lkl_ext_user_rehome_block_noretry(struct mm_struct *mm,
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -116,5 +116,9 @@
+ 	struct mm_struct *pinned_mm;
+-	bool fork_child;
+-	bool async_last_user;
+-};
++	bool fork_child;
++	bool async_last_user;
++	/* The driver authorizes exactly one fault after parking this vmspace. */
++	bool fault_rehome_deferrable;
++	bool fault_rehome_authorized;
++	unsigned long fault_rehome_address;
++};
+ 
+@@ -4587,3 +4591,37 @@
+ 
+-static long lkl_ext_user_page_fault_common(struct lkl_external_task *task,
++bool lkl_ext_user_defer_fault_rehome(struct mm_struct *mm,
++	unsigned long address)
++{
++	struct lkl_ext_mm *context = mm->context.ext_user;
++
++	return context->fault_rehome_deferrable &&
++		(!context->fault_rehome_authorized ||
++		 context->fault_rehome_address != address);
++}
++
++int lkl_ext_user_authorize_rehome(struct lkl_external_task *task, u64 address)
++{
++	struct lkl_ext_mm *context;
++	int error = lkl_ext_user_begin(task);
++
++	if (error)
++		return error;
++	if (lkl_ext_user_task_struct(task) != current || !current->mm ||
++	    !lkl_ext_user_mm_managed(current->mm)) {
++		error = -EPERM;
++		goto out;
++	}
++	context = current->mm->context.ext_user;
++	if (!context->vmspace || context->failed) {
++		error = -ENODEV;
++		goto out;
++	}
++	context->fault_rehome_address = address & PAGE_MASK;
++	context->fault_rehome_authorized = true;
++out:
++	lkl_ext_user_end(task);
++	return error;
++}
++
++static long lkl_ext_user_page_fault_common(struct lkl_external_task *task,
+ 	u64 address, u32 error_code, struct lkl_ext_user_regs *regs,
+@@ -4593,5 +4631,5 @@
+ 	struct task_struct *linux_task;
+-	struct mm_struct *mm;
+-	struct vm_area_struct *vma;
+-	vm_fault_t fault = 0;
++	struct mm_struct *mm = NULL;
++	struct vm_area_struct *vma;
++	vm_fault_t fault = 0;
+ 	long result;
+@@ -4658,8 +4696,15 @@
+ 		goto bad_area;
+-	if (!(error_code & (LKL_EXT_USER_PF_WRITE |
+-	    LKL_EXT_USER_PF_INSTRUCTION)) &&
+-	    !(vma->vm_flags & (VM_READ | VM_EXEC)))
+-		goto bad_area;
+-	fault = handle_mm_fault(vma, address & PAGE_MASK, fault_flags, NULL);
+-	if (fault & VM_FAULT_COMPLETED)
++	if (!(error_code & (LKL_EXT_USER_PF_WRITE |
++	    LKL_EXT_USER_PF_INSTRUCTION)) &&
++	    !(vma->vm_flags & (VM_READ | VM_EXEC)))
++		goto bad_area;
++	mm->context.ext_user->fault_rehome_deferrable = true;
++	fault = handle_mm_fault(vma, address & PAGE_MASK, fault_flags, NULL);
++	mm->context.ext_user->fault_rehome_deferrable = false;
++	if (fault & VM_FAULT_LKL_REHOME) {
++		mmap_read_unlock(mm);
++		result = LKL_EXT_USER_DEFER_REHOME;
++		goto out_cpu;
++	}
++	if (fault & VM_FAULT_COMPLETED)
+ 		goto project;
+@@ -4718,4 +4763,8 @@
+ 			signal_error_code);
+-out_cpu:
+-	if (native_retry && result == -EFAULT)
++out_cpu:
++	if (mm && mm->context.ext_user) {
++		mm->context.ext_user->fault_rehome_deferrable = false;
++		mm->context.ext_user->fault_rehome_authorized = false;
++	}
++	if (native_retry && result == -EFAULT)
+ 		pr_emerg("ext_user_native_fault pid=%d address=%#llx error=%#x stage=%s fault=%#x project_error=%d\n",
+diff --git a/mm/memory.c b/mm/memory.c
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -5864,3 +5864,9 @@
+ 
+-		/* An earlier writable shared-file mapping can leave a pinned
++		/* A notifier may have to wait for another native task to park.
++		 * Return to the driver first so PARK runs without the CPU lease.
++		 */
++		if (lkl_ext_user_defer_fault_rehome(mm, addr))
++			return VM_FAULT_LKL_REHOME;
++
++		/* An earlier writable shared-file mapping can leave a pinned
+ 		 * native ghost after its VMA is replaced by private anonymous
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -37,3 +37,4 @@
+ 	LKL_EXT_USER_NEW_THREAD = 3,
+-	LKL_EXT_USER_FORK_CHILD = 4,
++	LKL_EXT_USER_FORK_CHILD = 4,
++	LKL_EXT_USER_DEFER_REHOME = 5,
+ };
+@@ -205,4 +206,6 @@
+ 			     struct lkl_ext_user_regs *);
+-long lkl_ext_user_page_fault_retry(struct lkl_external_task *, uint64_t,
+-				   uint32_t, struct lkl_ext_user_regs *);
++long lkl_ext_user_page_fault_retry(struct lkl_external_task *, uint64_t,
++				   uint32_t, struct lkl_ext_user_regs *);
++/* Authorize one fault after the native vmspace is parked outside LKL. */
++int lkl_ext_user_authorize_rehome(struct lkl_external_task *, uint64_t);
+ long lkl_ext_user_fault_batch(struct lkl_external_task *, const uint64_t *,

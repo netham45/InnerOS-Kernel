@@ -1,0 +1,65 @@
+diff -r s11base/loader_reinit1060.inc s11/loader_reinit1060.inc
+--- a/loader_reinit1060.inc	2026-11-19 17:24:46.075919979 -0700
++++ b/loader_reinit1060.inc	2026-11-19 17:26:52.228703474 -0700
+@@ -257,6 +257,61 @@
+     return (void)p3phase(client, "reinit-refused", 2, 0), REINIT_REFUSED;
+   if (phase2_global_validate(&g))
+     return (void)p3phase(client, "reinit-refused", 3, 0), REINIT_REFUSED;
++  if (g.state == PHASE2_ROUTER_QUARANTINED) {
++    /* Recovery without a reboot. A quarantine means a previous run could not prove its callback finished; the loader
++     * process of that run is gone. Resume only when every counter is zero, the module is ACTIVE and the attached
++     * process's vector is not the module's clone (its process is gone or restored), then reopen the router as LIVE and
++     * let the normal re-init (FINI, drain, rewrite) run. Anything unexpected refuses and writes nothing. */
++    phase3_module_state_t qm;
++    phase2_attachment_t qa;
++    const uint64_t qma = g.state_address + PHASE3_MODULE_OFFSET;
++    uint64_t seen_vector = 0;
++    int why = 0;
++    (void)p3phase(client, "unquarantine-begin", g.attachment_count, ((uint64_t)g.inflight << 32) | g.quarantined);
++    if (kernel_copyout(qma, &qm, sizeof(qm)) || kernel_copyout(g.clone_address, &qa, sizeof(qa)))
++      why = 1;
++    else if (g.inflight || qm.inflight || qm.state != PHASE3_MODULE_ACTIVE)
++      why = 2;
++    else if (g.attachment_count > 1 || (g.attachment_count == 1 &&
++             (qa.state != PHASE2_ATTACHMENT_LIVE || g.attached_proc != qa.process_identity || qa.inflight)))
++      why = 3;
++    else if (g.attachment_count == 1 && g.attached_proc) {
++      /* The attached process must really be gone: walk allproc (p_list next at +0). A freed proc keeps stale bytes,
++       * so its old p_sysent (the clone vector) proves nothing unless the proc is still on the list. */
++      uint64_t walk = 0, hops;
++      int alive = 0;
++      if (!kernel_copyout(KERNEL_ADDRESS_ALLPROC, &walk, 8)) {
++        for (hops = 0; walk && hops < 8192; ++hops) {
++          if (walk == g.attached_proc) { alive = 1; break; }
++          if (kernel_copyout(walk, &walk, 8)) { alive = -1; break; }
++        }
++      } else {
++        alive = -1;
++      }
++      (void)p3phase(client, "unquarantine-attached-proc", g.attached_proc, (uint64_t)(alive + 1));
++      if (alive < 0)
++        why = 6;
++      else if (alive && !kernel_copyout(g.attached_proc + g_fw1060_profile.proc_p_sysent_offset, &seen_vector, 8) &&
++               seen_vector == qa.clone_vector)
++        why = 4;                       /* the attached process is alive and still on the module's clone vector */
++    }
++    (void)p3phase(client, "unquarantine-check", why, seen_vector);
++    if (!why) {
++      g.attached_proc = 0;
++      g.attachment_count = 0;
++      qa.state = PHASE2_ATTACHMENT_EMPTY;
++      g.state = PHASE2_ROUTER_LIVE;
++      g.quarantined = 0;
++      qm.quarantined = 0;
++      qm.attached_proc = 0;
++      if (write_attachment(g.clone_address, &qa) || write_global(locator->global_address, &g) ||
++          write_module(qma, &qm))
++        why = 5;
++    }
++    (void)p3phase(client, "unquarantine-result", why, g.state);
++    if (why)
++      return (void)p3phase(client, "reinit-refused", 9, why), REINIT_REFUSED;
++  }
+   if (g.state != PHASE2_ROUTER_LIVE)
+     return (void)p3phase(client, "reinit-refused", 4, g.state), REINIT_REFUSED;
+   if (phase3_blob_validate(flat, flat_size, &blob))

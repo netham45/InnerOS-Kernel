@@ -1,0 +1,18 @@
+#ifndef _ASM_LKL_HOST_OPS_H
+#define _ASM_LKL_HOST_OPS_H
+
+#include "irq.h"
+#include <uapi/asm/host_ops.h>
+
+extern struct lkl_host_operations *lkl_ops;
+
+static inline void lkl_sched_profile_event(
+	enum lkl_sched_profile_reason reason)
+{
+	if (lkl_ops->sched_profile_event)
+		lkl_ops->sched_profile_event(reason);
+}
+
+#define lkl_puts(text) lkl_ops->print(text, strlen(text))
+
+#endif

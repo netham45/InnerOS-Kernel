@@ -1,0 +1,96 @@
+--- a/arch/lkl/kernel/external_tasks.c
++++ b/arch/lkl/kernel/external_tasks.c
+@@ -271,6 +271,7 @@
+ };
+ 
+ static struct task_struct *host0;
++static struct task_struct *halt_host;
+ static struct lkl_tls_key *task_key;
+ static LIST_HEAD(external_tasks);
+ static bool external_mode;
+@@ -416,10 +417,11 @@
+ 	return task;
+ }
+ 
+-static int create_host_task(struct task_struct **task, bool new_process)
+-{
+-	unsigned long flags = CLONE_VM | CLONE_FS | CLONE_FILES |
+-			      CLONE_SIGHAND | CLONE_THREAD | SIGCHLD;
++static int create_host_task(struct task_struct **task, bool new_process,
++			    unsigned long sharing)
++{
++	unsigned long flags = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD |
++			      SIGCHLD | sharing;
+ 	pid_t pid;
+ 
+ 	switch_to_host_task(host0);
+@@ -514,7 +516,7 @@
+ 		*error = -ENOMEM;
+ 		return NULL;
+ 	}
+-	ret = create_host_task(&task, new_process);
++	ret = create_host_task(&task, new_process, CLONE_FS | CLONE_FILES);
+ 	if (ret) {
+ 		kfree(binding);
+ 		*error = ret;
+@@ -2836,6 +2838,20 @@
+ 		ret = -ENOMEM;
+ 		goto out;
+ 	}
++	/*
++	 * Reserve and initialize the private management endpoint before PID 1
++	 * can acquire an application mm, image root, descriptors or pending
++	 * signals.  A late clone can fail on those signals or be scheduled
++	 * before its native host endpoint has been initialized.
++	 */
++	ret = create_host_task(&halt_host, true, 0);
++	if (ret) {
++		free_handle(handle);
++		kfree(binding);
++		goto out;
++	}
++	switch_to_host_task(halt_host);
++	switch_to_host_task(host0);
+ 
+ 	init_pid_ns.child_reaper = host0;
+ 	kernel_sigaction(SIGCHLD, SIG_DFL);
+@@ -4786,6 +4802,7 @@
+ int lkl_external_task_prepare_halt(struct lkl_external_task *handle)
+ {
+ 	struct lkl_external_task *cursor;
++	struct lkl_task_binding *binding;
+ 	int ret = validate_handle(handle);
+ 
+ 	if (ret)
+@@ -4822,7 +4839,6 @@
+ 	handle->notifier = NULL;
+ 	kfree(handle->mapping_storage);
+ 	handle->mapping_storage = NULL;
+-	handle->state = LKL_EXT_HALTING;
+ 	switch_to_host_task(handle->task);
+ 	/*
+ 	 * Linux init cannot pass through do_exit(), so it otherwise retains its
+@@ -4839,15 +4855,21 @@
+ 		handle->task->thread.ext_user_active = false;
+ 		handle->task->thread.ext_user_task = NULL;
+ 	}
++	handle->state = LKL_EXT_HALTING;
+ 	/*
+ 	 * PID 1 cannot run do_exit(), so release the filesystem references
+-	 * which ordinary task teardown drops before a zombie is reaped.  No
+-	 * filesystem syscall is permitted after halt preparation.
++	 * which ordinary task teardown drops before a zombie is reaped.
+ 	 */
+ 	exit_files(handle->task);
+ 	exit_fs(handle->task);
+ 	task_work_run();
+ 	flush_delayed_fput();
++	binding = current_binding();
++	binding->task = halt_host;
++	binding->external = NULL;
++	binding->legacy = true;
++	handle->owner = 0;
++	switch_to_host_task(halt_host);
+ 	ret = 0;
+ out:
+ 	lkl_cpu_put();

@@ -1,0 +1,70 @@
+{
+ "elf_sha256": "d92fe000eb4ba342915936b011ee12e0f998c9c7ce017b528c03240871002f0b",
+ "repo": "/home/netham45/lkl-mn-runtime",
+ "commit": "5494060696d0dd6cb1314513abcfa1b8c3cd9eac",
+ "builder": "MNRuntime-2",
+ "entries": {
+  "1": "No supervisor- or zygote-issued SIGKILL/SIGSTOP/SIGCONT of a runner anywhere: native_kill, runner_zygote_kill*, runner_zygote_send_signal, zygote orphan sweep and stage watchdog kills deleted; termination = native_request_exit (poison all control pages + pause_pending, runner exits itself), wedged runners quarantined after 60 s and never signalled. ELF has no kill import and no worker_native_kill string. Evidence ps5/live/evidence/m66-facts-evidence.txt (commit 54940606); tests/mn_cooperative_exit.py.",
+  "3": "kern.proc: per-spawn sigbase VMMAP removed; zygote REAP/EOF lookups of runners removed; no fd census (compiled out/absent in ELF); census/diag functions have no callers in the PS5 ELF. Still present and NOT removed in M66: kernel_get_proc/copyout/setlong sigbase repair per runner birth, kernel_mprotect JIT validate, VMMAP of the live newborn runner (16K host) - all logged before/after (SDK_OP lines), serialized under the SDK lock and gated by the global teardown quiesce (no primitive starts while any runner is exiting; REAP under the lock). Zero-primitive design proposal sent to Main separately. Evidence ps5/live/evidence/m66-facts-evidence.txt (commit 54940606)",
+  "4": "No RT spin/poll introduced: the SDK quiesce wait is a condvar timed wait (blocking), the containment EBUSY retry uses the owner timer (2 ms) instead of requeue (the M64 hot loop), the M57 owner demotion (200 ms) and normal-priority sleeping threads are unchanged, anti-spin guard reverted (KNOWN_FACTS 10). ps5/live/evidence/m66-facts-evidence.txt (commit 54940606)",
+  "10": "The EBUSY tolerance that produced M64's 13,938-line hot loop now retries on the owner timer and logs once; no anti-spin guard (reverted e851898f). tests/mn_containment_busy_timer.py"
+ },
+ "allowed": {
+  "K1": [
+   {
+    "file": "host/freebsd/runner_trampoline.c",
+    "max": 1,
+    "why": "SIGKILL/SIGSTOP appear only in a validation comparison that REJECTS them as a runner pause-signal choice (config->pause_signal); nothing is sent. ps5/live/evidence/m66-facts-evidence.txt (commit 54940606) tests/mn_cooperative_exit.py scans every kill( call."
+   },
+   {
+    "file": "host/freebsd/runner_zygote.c",
+    "max": 2,
+    "why": "SIGKILL/SIGSTOP only in the zygote's sigaction disposition-snapshot loops (uncatchable signals are skipped); no kill. zygote KILL_CHILD handler replies EPERM, orphan-kill sweep and kill wrapper removed. ps5/live/evidence/m66-facts-evidence.txt (commit 54940606)"
+   },
+   {
+    "file": "host/freebsd/worker.c",
+    "max": 1,
+    "why": "one `: SIGKILL` default for an exit-status int (owner_exit_status fallback), not a signal send; native_kill() deleted, native_request_exit() poisons+pause_pending instead. ps5/live/evidence/m66-facts-evidence.txt (commit 54940606)"
+   },
+   {
+    "file": "src/lkl/worker_process.c",
+    "max": 3,
+    "why": "`native_status = SIGKILL` initial wait-status ints for containment records (3 sites), never passed to kill; kill_escalation_scan only starts containment=poison. ps5/live/evidence/m66-facts-evidence.txt (commit 54940606)"
+   }
+  ],
+  "K2": [
+   {
+    "file": "host/freebsd/control_page.c",
+    "max": 7,
+    "why": "7 sites: freebsd_native_jit_rx_exec/readable (control_island_event, only after an SDK mprotect failure/readback), census/thread/tree functions whose only entry freebsd_native_memory_census has NO callers in the PS5 ELF (objdump, PS5_PERF_LEAN), inherited_reservation_diagnostic (zygote preinit once). None in teardown. ps5/live/evidence/m66-facts-evidence.txt (commit 54940606)"
+   },
+   {
+    "file": "host/freebsd/runner_zygote.c",
+    "max": 3,
+    "why": "3 sites: runner_zygote_trim_once = the zygote's own KERN_PROC VMMAP/SIGTRAMP/PS_STRINGS at startup before any runner exists. REAP/EOF kern.proc lookups of runners were REMOVED (runner_zygote_process_state deleted). ps5/live/evidence/m66-facts-evidence.txt (commit 54940606)"
+   },
+   {
+    "file": "host/freebsd/worker.c",
+    "max": 16,
+    "why": "14 sites: sdk_mprotect (JIT_VALIDATE, quiesced+logged before/after), worker_vmmap_sysctl wraps the two live-runner VMMAPs (birth ranges 16K host, projection_state) with SDK_OP before/after lines; remaining ones are census/diag functions with no PS5-ELF callers (worker_fd_scan, trace_island_native_occupants ABSENT in ELF). Fd census compiled out. ps5/live/evidence/m66-facts-evidence.txt (commit 54940606)"
+   },
+   {
+    "file": "host/freebsd/zygote_client.c",
+    "max": 11,
+    "why": "11 sites: sigbase read/repair primitives (kernel_get_proc/copyout/setlong) once at supervisor start (zygote) + once per runner birth, serialized under the SDK lock behind the global teardown quiesce, each logged before/after (SDK_OP); per-spawn VMMAP removed (verify_rx only on the zygote). Not removable yet: design proposal pending with Main. ps5/live/evidence/m66-facts-evidence.txt (commit 54940606)"
+   }
+  ],
+  "K3": [
+   {
+    "file": "host/freebsd/socket_passthrough.c",
+    "max": 1,
+    "why": "rtprio_thread RTP_SET here DEMOTES the passthrough kevent thread to normal priority (sleeping thread, KNOWN_FACTS 4 compliant). ps5/live/evidence/m66-facts-evidence.txt (commit 54940606)"
+   },
+   {
+    "file": "host/freebsd/worker.c",
+    "max": 14,
+    "why": "14 sites: supervisor priority setup (PS5_SUPERVISOR_PRIO, unchanged since M26-M64 which ran on the PS5), demotion of async reaper/owner to normal (OWNER_BUSY_DEMOTE_NS 200 ms, tests/mn_owner_demotion.py), no sched_yield loops; the SDK quiesce wait blocks on a condvar (no polling). ps5/live/evidence/m66-facts-evidence.txt (commit 54940606)"
+   }
+  ]
+ }
+}

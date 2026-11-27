@@ -1,0 +1,10 @@
+[Unit]
+Description=PS5 Wayland guest microbenchmark five minutes after boot
+
+[Timer]
+OnBootSec=5min
+AccuracySec=1s
+Unit=ps5wl-bench@5min.service
+
+[Install]
+WantedBy=timers.target

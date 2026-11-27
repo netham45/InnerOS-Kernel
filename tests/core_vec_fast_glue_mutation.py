@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""Mutation check of core/vec/vec_fast.c: every gate, ordering step and result write is removed or weakened in turn; each mutant must
+be killed by tests/core_vec_fast_glue_host.c.  Exit 0 only if all die.  Writes build/core-vec-fast-glue-host/mutation.json."""
+import concurrent.futures, json, os, shutil, subprocess, sys, tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OUT = os.path.join(ROOT, "build", "core-vec-fast-glue-host")
+SRC = os.path.join(ROOT, "core", "vec", "vec_fast.c")
+sys.path.insert(0, os.path.join(ROOT, "tests"))
+from core_vec_fast_glue_host import cc_cmd  # noqa: E402
+
+MUTANT_TIMEOUT = 20      # a normal run of the host test takes ~5 ms; the "inflight leak" mutants die by hanging (quiesce waits for ever), so every second here is paid by each of them
+
+M = [
+    ("quiesce does not wait", "while (__atomic_load_n(&fast_inflight, __ATOMIC_SEQ_CST) != 0)", "while (0)"),
+    ("quiesce keeps alive", "__atomic_store_n(&fast_alive, 0, __ATOMIC_SEQ_CST);", "(void)0;"),
+    ("DEAD not checked", "return !lkl_host_is_dead() &&\n           !__atomic_load_n(&kt->killed", "return !__atomic_load_n(&kt->killed"),
+    ("killed not checked", "!__atomic_load_n(&kt->killed, __ATOMIC_SEQ_CST) &&\n", ""),
+    ("kick_pending not checked", "!__atomic_load_n(&kt->kick_pending, __ATOMIC_SEQ_CST) &&\n", ""),
+    ("in_entry not checked", "!__atomic_load_n(&kt->in_entry, __ATOMIC_SEQ_CST) &&\n", ""),
+    ("dying not checked", "!vec_dying(td) && !vec_single_exit(td) && !vec_other_pending(td);", "!vec_single_exit(td) && !vec_other_pending(td);"),
+    ("single-exit not checked", "!vec_dying(td) && !vec_single_exit(td) && !vec_other_pending(td);", "!vec_dying(td) && !vec_other_pending(td);"),
+    ("other signal not checked", "!vec_dying(td) && !vec_single_exit(td) && !vec_other_pending(td);", "!vec_dying(td) && !vec_single_exit(td);"),
+    ("post-compute quiet recheck dropped", "    if (!fast_quiet(td, kt)) {                  /* a kick", "    if (0) {                  /* a kick"),
+    ("bind refusal ignored", "    if (lkl_external_task_fast_bind(c->task, &b) != 0)\n        return;", "    (void)lkl_external_task_fast_bind(c->task, &b);"),
+    ("recheck refusal ignored", "    if (lkl_external_task_fast_recheck(c->task) != 0)\n        return;\n    c->why = WHY_OK;", "    (void)lkl_external_task_fast_recheck(c->task);\n    c->why = WHY_OK;"),
+    ("recheck skipped", "    c->why = WHY_POLICY;\n    if (lkl_external_task_fast_recheck(c->task) != 0)\n        return;\n    c->why = WHY_OK;", "    c->why = WHY_OK;"),
+    ("compute refusal served", "        if (fast_clock_gettime(b.vd, b.real, (lkl_s32)c->a0, &ts) != 0)\n            return;", "        (void)fast_clock_gettime(b.vd, b.real, (lkl_s32)c->a0, &ts);"),
+    ("getres refusal served", "        if (fast_clock_getres(b.vd, b.real, b.low_res_nsec, (lkl_s32)c->a0, &res) != 0)\n            return;", "        (void)fast_clock_getres(b.vd, b.real, b.low_res_nsec, (lkl_s32)c->a0, &res);"),
+    ("gettimeofday refusal served", "        if (fast_gettimeofday(b.vd, b.real, c->a0 != 0, c->a1 != 0, &sec, &usec, &minw, &dst) != 0)\n            return;", "        (void)fast_gettimeofday(b.vd, b.real, c->a0 != 0, c->a1 != 0, &sec, &usec, &minw, &dst);"),
+    ("NULL timespec served", "        if (c->a1 == 0) { c->why = WHY_ARGS; return; }\n", ""),
+    ("copyout fault ignored", "VI->copyout(c.out[i].buf, (void *)(unsigned long)c.out[i].uptr, c.out[i].len) != 0)", "VI->copyout(c.out[i].buf, (void *)(unsigned long)c.out[i].uptr, c.out[i].len) < 0)"),
+    ("copyout fault not counted", "            FST(refused_fault);\n", ""),
+    ("rax not set", "    regs->rax = (u64)c.ret;\n", ""),
+    ("user time not noted", "    vec_note_user_time(td, kt);\n", ""),
+    ("hits not counted", "    FST(hits);\n", ""),
+    ("DEAD mapped to normal", "return r == LKL_HOST_ENTRY_DEAD ? VF_DEAD : VF_NORMAL;", "return VF_NORMAL;"),
+    ("EXIT mapped to DEAD", "return r == LKL_HOST_ENTRY_DEAD ? VF_DEAD : VF_NORMAL;", "return VF_DEAD;"),
+    ("64-bit number accepted", "    if (regs->orig_rax >> 32)                   /* a 64-bit number that only truncates to ours */\n        return VF_NORMAL;\n", ""),
+    ("no ktask/handle check", "    if (kt == NULL || kt->handle == NULL)\n        return VF_NORMAL;\n", ""),
+    ("inflight leak on refusal", "        __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);\n        FST(refused);\n        return VF_NORMAL;", "        FST(refused);\n        return VF_NORMAL;"),
+    ("inflight held past the frame", "    __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);    /* the kernel structures are not touched again */\n", ""),
+    ("getres NULL result pointer written", "        if (c->a1 != 0) {                       /* a NULL result pointer is valid: only the clock id is checked */", "        {"),
+    ("time ret not the seconds", "        c->ret = fast_time(b.vd, b.real);", "        c->ret = 0;"),
+    # ---- the identity table ----
+    ("ident: native gates dropped", "FA_IDENT) || !fast_quiet(td, kt)) {  /* Dekker with quiesce, as above */", "FA_IDENT)) {  /* Dekker with quiesce, as above */"),
+    ("ident: due user-time tick ignored", "    if (vec_user_time_due(td, kt)) {", "    if (0) {"),
+    ("ident: post-attempt quiet recheck dropped", "    if (!fast_quiet(td, kt)) {                  /* a kick / signal / kill arrived during the attempt", "    if (0) {                  /* a kick / signal / kill arrived during the attempt"),
+    ("ident: kernel refusal ignored", "    if (c.rc != FI_OK) {", "    if (0) {"),
+    ("ident: rax not set", "    regs->rax = c.ret;\n    __atomic_add_fetch(&fst.ident_per_call[ii]", "    __atomic_add_fetch(&fst.ident_per_call[ii]"),
+    ("ident: hits not counted", "    __atomic_add_fetch(&fst.ident_per_call[ii], 1, __ATOMIC_RELAXED);\n", ""),
+    ("ident: wrong per-call slot", "    __atomic_add_fetch(&fst.ident_per_call[ii], 1, __ATOMIC_RELAXED);", "    __atomic_add_fetch(&fst.ident_per_call[0], 1, __ATOMIC_RELAXED);"),
+    ("ident: DEAD mapped to normal", "        FST(ident_refused);\n        return r == LKL_HOST_ENTRY_DEAD ? VF_DEAD : VF_NORMAL;", "        FST(ident_refused);\n        return VF_NORMAL;"),
+    ("ident: EXIT mapped to DEAD", "        FST(ident_refused);\n        return r == LKL_HOST_ENTRY_DEAD ? VF_DEAD : VF_NORMAL;", "        FST(ident_refused);\n        return VF_DEAD;"),
+    ("ident: 64-bit number accepted", "    if (regs->orig_rax >> 32)                   /* a 64-bit number that only truncates to ours */\n        return VF_NORMAL;\n    if (kt == NULL || kt->handle == NULL)\n        return VF_NORMAL;\n    __atomic_add_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);\n    if (!(__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_IDENT)", "    if (kt == NULL || kt->handle == NULL)\n        return VF_NORMAL;\n    __atomic_add_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);\n    if (!(__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_IDENT)"),
+    ("ident: no ktask/handle check", "    if (kt == NULL || kt->handle == NULL)\n        return VF_NORMAL;\n    __atomic_add_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);\n    if (!(__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_IDENT)", "    __atomic_add_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);\n    if (!(__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_IDENT)"),
+    ("ident: inflight leak on a due tick", "    if (vec_user_time_due(td, kt)) {\n        __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);\n", "    if (vec_user_time_due(td, kt)) {\n"),
+    ("ident: inflight leak on native refusal", "        __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);\n        FST(ident_refused);\n        return VF_NORMAL;\n    }\n    if (vec_user_time_due", "        FST(ident_refused);\n        return VF_NORMAL;\n    }\n    if (vec_user_time_due"),
+    ("ident: inflight held past the frame", "    __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);    /* the kernel structures are not touched again */\n    if (r != LKL_HOST_ENTRY_NORMAL) {\n        FST(ident_refused);", "    if (r != LKL_HOST_ENTRY_NORMAL) {\n        FST(ident_refused);"),
+    ("ident: quiesce leaves the Linux knob on", "    lkl_external_ident_enable(0);               /* after the drain", "    (void)0;               /* after the drain"),
+    ("ident: Linux knob not switched on", "    lkl_external_ident_enable(1);               /* the Linux side starts", "    (void)0;               /* the Linux side starts"),
+    ("ident: knob switched on after the table is admitted", "    lkl_external_ident_enable(1);               /* the Linux side starts opening gate intervals and publishing before any attempt is admitted */\n    __atomic_or_fetch(&fast_alive, FA_IDENT, __ATOMIC_SEQ_CST);", "    __atomic_or_fetch(&fast_alive, FA_IDENT, __ATOMIC_SEQ_CST);\n    lkl_external_ident_enable(1);"),
+    ("ident: fastident_enable also enables the time table", "    __atomic_or_fetch(&fast_alive, FA_IDENT, __ATOMIC_SEQ_CST);", "    __atomic_or_fetch(&fast_alive, FA_IDENT | FA_TIME, __ATOMIC_SEQ_CST);"),
+    ("ident: fast_enable also enables the identity table", "    __atomic_or_fetch(&fast_alive, FA_TIME, __ATOMIC_SEQ_CST);", "    __atomic_or_fetch(&fast_alive, FA_TIME | FA_IDENT, __ATOMIC_SEQ_CST);"),
+    ("ident: fast_enabled reports the identity bit", "    return (__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_TIME) != 0;", "    return (__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & (FA_TIME | FA_IDENT)) != 0;"),
+    ("ident: busy class not counted", "        case FI_BUSY: FST(ident_busy); break;\n", ""),
+    ("ident: stale class not counted", "        case FI_STALE: FST(ident_stale); break;\n", ""),
+    ("ident: acct class not counted", "        case FI_ACCT: FST(ident_acct); break;\n", ""),
+    ("ident: unknown class not a policy refusal", "        default: FST(ident_policy); break;", "        default: break;"),
+    ("ident: refusal not counted", "    if (c.rc != FI_OK) {\n        FST(ident_refused);", "    if (c.rc != FI_OK) {"),
+    ("ident: geteuid answered as getgid slot", "    case LKL_NR_GETEUID: return 4;", "    case LKL_NR_GETEUID: return 5;"),
+    ("ident: getppid not served", "    case LKL_NR_GETPPID: return 2;\n", ""),
+    ("ident: a number outside the table served", "    case LKL_NR_GETEGID: return 6;\n", "    case LKL_NR_GETEGID: return 6;\n    case 121: return 0;\n"),
+    ("ident: frame result not checked for NORMAL (EXIT served)", "    if (r != LKL_HOST_ENTRY_NORMAL) {\n        FST(ident_refused);", "    if (r == LKL_HOST_ENTRY_DEAD) {\n        FST(ident_refused);"),
+    ("ident: kernel asked with the wrong number", "    c.nr = (u32)regs->orig_rax;\n    c.rc = FI_POLICY;", "    c.nr = LKL_NR_GETPID;\n    c.rc = FI_POLICY;"),
+    # ---- the private futex-wake table ----
+    ("futex: private wait served", "if (!(regs->rsi == 0x81 ||", "if (!((regs->rsi & 0xff) == 0x80 || regs->rsi == 0x81 ||"),
+    ("futex: native gates dropped", "FA_FUTEX) || !fast_quiet(td, kt)) {     /* Dekker with quiesce, as above */", "FA_FUTEX)) {     /* Dekker with quiesce, as above */"),
+    ("futex: due user-time tick ignored", "    if (vec_user_time_due(td, kt)) {\n        __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);\n        FFXS(refused);", "    if (0) {\n        __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);\n        FFXS(refused);"),
+    ("futex: post-attempt quiet recheck dropped", "    if (!fast_quiet(td, kt)) {                  /* a kick / signal / kill arrived during the attempt: the ordinary entry sees it first */\n        FFXS(refused);", "    if (0) {\n        FFXS(refused);"),
+    ("futex: kernel refusal ignored", "    if (c.rc != FFX_OK) {\n        FFXS(refused);", "    if (0) {\n        FFXS(refused);"),
+    ("futex: rax not set", "    regs->rax = c.ret;\n    FFXS(hits);", "    FFXS(hits);"),
+    ("futex: hits not counted", "    FFXS(hits);\n    if (regs->rsi == 0x8a)", "    if (regs->rsi == 0x8a)"),
+    ("futex: bitset zero served", "(regs->rsi == 0x8a && (regs->r9 & 0xffffffffu) != 0)", "(regs->rsi == 0x8a)"),
+    ("futex: every op served", "    if (!(regs->rsi == 0x81 || (regs->rsi == 0x8a && (regs->r9 & 0xffffffffu) != 0)))\n        return VF_NORMAL;\n", ""),
+    ("futex: shared wake served", "if (!(regs->rsi == 0x81 ||", "if (!((regs->rsi & 0x7f) == 1 ||"),
+    ("futex: i386 process served", "regs->orig_rax >> 32 || kt == NULL || kt->handle == NULL || kt->ia32_process)", "regs->orig_rax >> 32 || kt == NULL || kt->handle == NULL)"),
+    ("futex: 64-bit number accepted", "    if (regs->orig_rax >> 32 || kt == NULL", "    if (kt == NULL"),
+    ("futex: quiesce leaves the Linux knob on", "    lkl_external_futex_fast_enable(0);", "    (void)0;"),
+    ("futex: Linux knob not switched on", "    lkl_external_futex_fast_enable(1);\n    __atomic_or_fetch(&fast_alive, FA_FUTEX", "    __atomic_or_fetch(&fast_alive, FA_FUTEX"),
+    ("futex: wrong address passed", "    c.uaddr = (unsigned long)regs->rdi;", "    c.uaddr = (unsigned long)regs->rsi;"),
+    ("futex: nonempty class not counted", "        case FFX_NONEMPTY: FFXS(nonempty); break;\n", ""),
+    ("futex: acct class not counted", "        case FFX_ACCT: FFXS(acct); break;\n", ""),
+    ("futex: args class not counted", "        case FFX_ARGS: FFXS(args); break;\n", ""),
+    ("futex: unknown class not a policy refusal", "        default: FFXS(policy); break;", "        default: break;"),
+    ("futex: inflight leak on a due tick", "    if (vec_user_time_due(td, kt)) {\n        __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);\n        FFXS(refused);", "    if (vec_user_time_due(td, kt)) {\n        FFXS(refused);"),
+    ("futex: inflight held past the frame", "    r = lkl_host_entry_run(&e, futex_frame, &c);\n    __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);", "    r = lkl_host_entry_run(&e, futex_frame, &c);"),
+    ("futex: DEAD mapped to normal", "        FFXS(refused);\n        return r == LKL_HOST_ENTRY_DEAD ? VF_DEAD : VF_NORMAL;", "        FFXS(refused);\n        return VF_NORMAL;"),
+    ("futex: EXIT mapped to DEAD", "        FFXS(refused);\n        return r == LKL_HOST_ENTRY_DEAD ? VF_DEAD : VF_NORMAL;", "        FFXS(refused);\n        return VF_DEAD;"),
+    ("futex: fastfutex_enable also enables the identity table", "    __atomic_or_fetch(&fast_alive, FA_FUTEX, __ATOMIC_SEQ_CST);", "    __atomic_or_fetch(&fast_alive, FA_FUTEX | FA_IDENT, __ATOMIC_SEQ_CST);"),
+    ("futex: attempts not counted", "    FFXS(attempts);\n", ""),
+]
+
+
+def main():
+    base = open(SRC).read()
+    both = base.replace("    if (!(__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_TIME))\n        return VF_NORMAL;\n", "", 1).replace("if (!(__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_TIME) || !fast_quiet(td, kt)) {", "if (!fast_quiet(td, kt)) {", 1)
+    both_ident = base.replace("    if (ii < 0 || !(__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_IDENT))\n        return VF_NORMAL;", "    if (ii < 0)\n        return VF_NORMAL;", 1).replace("if (!(__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_IDENT) || !fast_quiet(td, kt)) {", "if (!fast_quiet(td, kt)) {", 1)
+    assert both != base and both_ident != base
+
+    # Every mutant is an independent compile + run in its own temp dir: they run on a thread pool (the serial sum, 85+ compiles plus a 60 s timeout for each mutant that
+    # hangs instead of failing, overran the suite's 360 s per-task cap once the futex mutants were added).  Results keep the table order.
+    def build_run(src_text):
+        with tempfile.TemporaryDirectory() as d:
+            vec = os.path.join(d, "vec")
+            os.makedirs(vec)
+            for f in os.listdir(os.path.join(ROOT, "core", "vec")):
+                p = os.path.join(ROOT, "core", "vec", f)
+                if os.path.isfile(p):
+                    shutil.copy(p, vec)
+            open(os.path.join(vec, "vec_fast.c"), "w").write(src_text)
+            exe = os.path.join(d, "t")
+            b = subprocess.run(cc_cmd(src_dir_override=vec, extra=["-w"]) + ["-o", exe], capture_output=True, text=True)
+            if b.returncode != 0:
+                return "BUILD_FAILED", b.stderr[-300:]
+            try:
+                r = subprocess.run([exe], capture_output=True, text=True, timeout=MUTANT_TIMEOUT)
+                return ("killed" if r.returncode != 0 else "SURVIVED"), ""
+            except subprocess.TimeoutExpired:
+                return "killed", ""
+
+    def one(item):
+        name, old, new = item
+        if base.count(old) < 1:
+            return {"mutant": name, "status": "PATTERN_NOT_FOUND"}
+        st, err = build_run(base.replace(old, new, 1))
+        r = {"mutant": name, "status": st}
+        if st == "BUILD_FAILED":
+            r["stderr"] = err
+        return r
+
+    # the two alive-gate checks of each table back each other up (the second is the Dekker re-read): only removing both must be caught
+    items = list(M) + [("time table: both alive checks removed", None, both), ("identity table: both alive checks removed", None, both_ident)]
+
+    def run_item(item):
+        if item[1] is None:
+            st, _ = build_run(item[2])
+            return {"mutant": item[0], "status": "killed" if st == "killed" else "SURVIVED"}
+        return one(item)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(os.cpu_count() or 4, 8)) as ex:
+        res = list(ex.map(run_item, items))
+    surv = sum(1 for r in res if r["status"] != "killed")
+    json.dump({"mutants": res, "survivors": surv}, open(os.path.join(OUT, "mutation.json"), "w"), indent=1)
+    for r in res:
+        print(r["status"], "-", r["mutant"])
+    print("survivors:", surv)
+    return 1 if surv else 0
+
+
+if __name__ == "__main__":
+    os.makedirs(OUT, exist_ok=True)
+    sys.exit(main())

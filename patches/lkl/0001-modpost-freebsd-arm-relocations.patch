@@ -1,0 +1,43 @@
+From: LKL FreeBSD prototype
+Subject: [PATCH] modpost: provide missing ARM ELF relocation constants on BSD
+
+FreeBSD 14.4's host elf.h lacks the newer ARM constants used by Linux 6.12
+modpost, even when building LKL for x86-64. Supply the standard ELF ABI values
+only when the host header omits them. Values match glibc's elf.h and the ARM
+ELF ABI; this changes host-tool compilation, not LKL init or MMU architecture.
+
+--- a/scripts/mod/modpost.h
++++ b/scripts/mod/modpost.h
+@@ -11,6 +11,32 @@
+ #include <fcntl.h>
+ #include <unistd.h>
+ #include <elf.h>
++
++/* ARM ELF ABI relocations absent from some BSD host headers. */
++#ifndef R_ARM_CALL
++#define R_ARM_CALL 28
++#endif
++#ifndef R_ARM_JUMP24
++#define R_ARM_JUMP24 29
++#endif
++#ifndef R_ARM_THM_JUMP24
++#define R_ARM_THM_JUMP24 30
++#endif
++#ifndef R_ARM_MOVW_ABS_NC
++#define R_ARM_MOVW_ABS_NC 43
++#endif
++#ifndef R_ARM_MOVT_ABS
++#define R_ARM_MOVT_ABS 44
++#endif
++#ifndef R_ARM_THM_MOVW_ABS_NC
++#define R_ARM_THM_MOVW_ABS_NC 47
++#endif
++#ifndef R_ARM_THM_MOVT_ABS
++#define R_ARM_THM_MOVT_ABS 48
++#endif
++#ifndef R_ARM_THM_JUMP19
++#define R_ARM_THM_JUMP19 51
++#endif
+ #include "../../include/linux/module_symbol.h"
+ 
+ #include <list_types.h>

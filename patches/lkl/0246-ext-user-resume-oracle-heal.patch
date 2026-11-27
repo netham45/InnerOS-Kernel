@@ -1,0 +1,259 @@
+From: Native quartet resume oracle
+Subject: [PATCH] ext-user: prove DIRECT projections before resuming parked runners
+
+Compare every accessible 16 KiB native projection to Linux PTEs and ghost
+owner pages, rehome and retry transient mismatches for at most one second,
+and fail only the affected mm if no safe DIRECT mapping can be restored.
+
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -4,6 +4,7 @@
+ #include <linux/errno.h>
+ #include <linux/fs.h>
+ #include <linux/highmem.h>
++#include <linux/delay.h>
+ #include <linux/dcache.h>
+ #include <linux/jiffies.h>
+ #include <linux/list.h>
+@@ -152,6 +153,8 @@ static atomic_t lkl_ext_user_pending_releases = ATOMIC_INIT(0);
+ 
+ static atomic_t lkl_ext_user_ghost_oom_reported = ATOMIC_INIT(0);
+ static unsigned long lkl_ext_user_ghost_next_report;
++static atomic64_t lkl_ext_user_quartet_oracle_ok = ATOMIC64_INIT(0);
++static atomic64_t lkl_ext_user_quartet_oracle_heal = ATOMIC64_INIT(0);
+ static unsigned long lkl_ext_dirty_mm_cursor;
+ static unsigned long lkl_ext_dirty_block_cursor;
+ static void lkl_ext_user_dirty_workfn(struct work_struct *work);
+@@ -292,9 +295,11 @@ static void lkl_ext_user_ghost_census(const char *reason)
+ 			break;
+ 		}
+ 	}
+-	pr_info("lkl_ext_ghost reason=%s blocks=%lu mapped=%lu ghost=%lu ghost_bytes=%llu skipped_mms=%lu\n",
++	pr_info("lkl_ext_ghost reason=%s blocks=%lu mapped=%lu ghost=%lu ghost_bytes=%llu skipped_mms=%lu quartet_oracle_ok=%lld quartet_oracle_heal=%lld\n",
+ 		reason, blocks, mapped, 4 * blocks - mapped,
+-		(unsigned long long)(4 * blocks - mapped) * PAGE_SIZE, skipped);
++		(unsigned long long)(4 * blocks - mapped) * PAGE_SIZE, skipped,
++		(long long)atomic64_read(&lkl_ext_user_quartet_oracle_ok),
++		(long long)atomic64_read(&lkl_ext_user_quartet_oracle_heal));
+ 	for (i = 0; i < ARRAY_SIZE(top) && top[i].blocks; i++)
+ 		pr_info("lkl_ext_ghost_mm reason=%s rank=%u mm_id=%lu blocks=%lu mapped=%lu ghost=%lu ghost_bytes=%llu\n",
+ 			reason, i + 1, top[i].id, top[i].blocks, top[i].mapped,
+@@ -1579,9 +1584,52 @@ void lkl_ext_user_migration_restored(struct mm_struct *mm,
+ 		(void)lkl_ext_user_fail_mm(mm, -ENOMEM);
+ }
+ 
+-/* Direct compaction may run under the migrating task's mmap_write_lock.
+- * Reconcile and resume on an ordered worker: only that worker takes
+- * mmap_read_lock. Native runners remain parked until reconciliation ends.
++/* Check Linux's authoritative PTE/owner-pin state before any parked native
++ * runner may touch this block. Missing or noncontiguous backing is not a
++ * recoverable native fault on a guard-free host.
++ */
++static bool lkl_ext_user_ticket_direct(struct mm_struct *mm,
++				      unsigned long base)
++{
++	struct lkl_ext_mm *context = mm->context.ext_user;
++	struct lkl_ext_user_block *owner;
++	unsigned long first = 0;
++	bool accessible = false, direct = true;
++	unsigned int i;
++
++	mutex_lock(&context->blocks_mutex);
++	owner = lkl_ext_user_block_find(mm, base);
++	for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; i++) {
++		unsigned long address = base + i * PAGE_SIZE;
++		struct vm_area_struct *vma = vma_lookup(mm, address);
++		struct lkl_ext_user_projection op;
++		int error;
++
++		if (vma && (vma->vm_flags & (VM_READ | VM_WRITE | VM_EXEC)))
++			accessible = true;
++		if (owner && READ_ONCE(owner->mapped) &&
++		    !(READ_ONCE(owner->mapped) & BIT(i)))
++			accessible = true;
++		error = lkl_ext_user_lookup_projection(mm, address, &op);
++		if (error || op.kind != LKL_EXT_USER_PROJECT_MAP) {
++			direct = false;
++			continue;
++		}
++		if (!i) {
++			first = op.physical_offset;
++			if (first & (LKL_EXT_USER_LAYOUT_GRANULE - 1))
++				direct = false;
++		} else if (op.physical_offset != first + i * PAGE_SIZE) {
++			direct = false;
++		}
++	}
++	mutex_unlock(&context->blocks_mutex);
++	return !accessible || direct;
++}
++
++/* Direct compaction can run under the migrating task's mmap_write_lock.
++ * Reconcile, check Linux PTEs and resume on an ordered worker instead: only
++ * that worker takes mmap_read_lock. Native runners stay parked in between.
+  */
+ static int lkl_ext_user_ticket_reconcile(struct lkl_ext_user_ticket_mm *entry)
+ {
+@@ -1594,7 +1642,65 @@ static int lkl_ext_user_ticket_reconcile(struct lkl_ext_user_ticket_mm *entry)
+ 		if (error)
+ 			return error;
+ 	}
+-	return lkl_ext_user_flush_mm(entry->mm);
++	error = lkl_ext_user_flush_mm(entry->mm);
++	if (error)
++		return error;
++	list_for_each_entry(range, &entry->ranges, link) {
++		if (!lkl_ext_user_ticket_direct(entry->mm, range->base))
++			return -ERANGE;
++		atomic64_inc(&lkl_ext_user_quartet_oracle_ok);
++	}
++	return 0;
++}
++
++static int lkl_ext_user_ticket_heal(struct lkl_ext_user_ticket_mm *entry)
++{
++	struct lkl_ext_user_ticket_range *range;
++	unsigned long deadline = jiffies + msecs_to_jiffies(1000);
++	int error;
++
++	do {
++		error = 0;
++		list_for_each_entry(range, &entry->ranges, link) {
++			unsigned int i;
++
++			if (lkl_ext_user_ticket_direct(entry->mm, range->base))
++				continue;
++			for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; i++) {
++				unsigned long addr = range->base + i * PAGE_SIZE;
++				struct vm_area_struct *vma =
++					vma_lookup(entry->mm, addr);
++				long populated;
++
++				if (!vma || !vma_is_accessible(vma))
++					continue;
++				populated = populate_vma_page_range(vma, addr,
++								addr + PAGE_SIZE, NULL);
++				if (populated != 1)
++					return populated < 0 ?
++						populated : -ENOMEM;
++			}
++			error = lkl_ext_user_rehome_block_noretry(entry->mm,
++								range->base);
++			if (error && error != -ENOMEM)
++				return error;
++			if (error)
++				break;
++		}
++		if (!error) {
++			error = lkl_ext_user_ticket_reconcile(entry);
++			if (!error)
++				return 0;
++			if (error != -ERANGE && error != -ENOMEM)
++				return error;
++		}
++		if (time_after_eq(jiffies, deadline))
++			break;
++		mmap_read_unlock(entry->mm);
++		msleep(10);
++		mmap_read_lock(entry->mm);
++	} while (true);
++	return error;
+ }
+ 
+ static void lkl_ext_user_ticket_finish_work(struct work_struct *work)
+@@ -1613,6 +1719,10 @@ static void lkl_ext_user_ticket_finish_work(struct work_struct *work)
+ 	if (READ_ONCE(context->vmspace) &&
+ 	    !context->failed && !context->dying && !context->released) {
+ 		error = lkl_ext_user_ticket_reconcile(entry);
++		if (error == -ERANGE) {
++			atomic64_inc(&lkl_ext_user_quartet_oracle_heal);
++			error = lkl_ext_user_ticket_heal(entry);
++		}
+ 		if (!error && READ_ONCE(context->vmspace) &&
+ 		    !context->failed && !context->dying)
+ 			error = lkl_ext_user_projection_ops->
+@@ -1621,7 +1731,7 @@ static void lkl_ext_user_ticket_finish_work(struct work_struct *work)
+ 	}
+ 	mmap_read_unlock(entry->mm);
+ 	if (error) {
+-		pr_err("lkl_ext_user quartet reconcile failed mm_id=%llu errno=%d; releasing native mm\n",
++		pr_err("lkl_ext_user quartet heal/reconcile failed mm_id=%llu errno=%d; releasing native mm\n",
+ 		       (unsigned long long)context->id, error);
+ 		(void)lkl_ext_user_fail_mm(entry->mm, error);
+ 	}
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -5417,7 +5417,8 @@ static vm_fault_t __do_fault(struct vm_fault *vmf)
+  * bytes and ends only after releasing blocks_mutex: notifier-end itself
+  * reconciles owner blocks under that mutex.
+  */
+-int lkl_ext_user_rehome_block(struct mm_struct *mm, unsigned long address)
++static int __lkl_ext_user_rehome_block(struct mm_struct *mm,
++				      unsigned long address, bool noretry)
+ {
+ 	struct {
+ 		struct vm_area_struct *vma;
+@@ -5506,7 +5507,8 @@ int lkl_ext_user_rehome_block(struct mm_struct *mm, unsigned long address)
+ 	}
+ 	pte_unmap_unlock(pte, ptl);
+ 	if ((!present && !block) ||
+-	    (present && block && same_slots && !file_write && !shared_cow) ||
++	    (present && block && same_slots && !file_write &&
++	     !shared_cow && !noretry) ||
+ 	    (!block && present == LKL_EXT_USER_ANON_PAGES && aligned &&
+ 	     !file_write && !shared_cow))
+ 		return 0;
+@@ -5525,16 +5527,19 @@ int lkl_ext_user_rehome_block(struct mm_struct *mm, unsigned long address)
+ 			   (VM_SHARED | VM_WRITE))
+ 			return -EINVAL;
+ 	}
+-	fresh = shared_cow && block;
++	fresh = block && (shared_cow || noretry);
+ 
+ 	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, mm, base,
+ 				base + LKL_EXT_USER_LAYOUT_GRANULE);
+ 	mmu_notifier_invalidate_range_start(&range);
+-	block = lkl_ext_user_block_prepare(mm, base, &fault_page, fresh);
++	block = lkl_ext_user_block_prepare(mm, base, &fault_page, fresh,
++					   noretry);
+ 	if (IS_ERR(block)) {
+ 		error = PTR_ERR(block);
+ 		goto invalidate_end;
+ 	}
++	/* A native-accessible PTE-less ghost has no source PTE to copy below. */
++	lkl_ext_user_block_copy_ghosts(block);
+ 	pte = pte_offset_map_lock(mm, pmd, base, &ptl);
+ 	if (!pte) {
+ 		error = -EAGAIN;
+@@ -5746,9 +5751,19 @@ int lkl_ext_user_rehome_block(struct mm_struct *mm, unsigned long address)
+ 	return error;
+ }
+ 
+-/* One native block owns four ordinary 4 KiB folios, including PTE-less
+- * ghosts outside a VMA.  Only the faulted slot is installed into Linux: the
+- * owner reference is separate from the PTE reference and survives zap.
++int lkl_ext_user_rehome_block(struct mm_struct *mm, unsigned long address)
++{
++	return __lkl_ext_user_rehome_block(mm, address, false);
++}
++
++int lkl_ext_user_rehome_block_noretry(struct mm_struct *mm,
++				     unsigned long address)
++{
++	return __lkl_ext_user_rehome_block(mm, address, true);
++}
++
++/* One native block has four 4 KiB folios. The owner keeps only PTE-less
++ * ghosts pinned; a present slot is held by its installed PTE instead.
+  */
+ static vm_fault_t lkl_ext_user_fault_block(struct vm_fault *vmf,
+ 					  bool file, bool *handled)
+@@ -5792,7 +5807,7 @@ static vm_fault_t lkl_ext_user_fault_block(struct vm_fault *vmf,
+ 	if (pte_alloc(mm, vmf->pmd))
+ 		return VM_FAULT_OOM;
+ 
+-	block = lkl_ext_user_block_prepare(mm, addr, &page, false);
++	block = lkl_ext_user_block_prepare(mm, addr, &page, false, false);
+ 	if (IS_ERR(block))
+ 		return PTR_ERR(block) == -ENOMEM ? VM_FAULT_OOM : VM_FAULT_SIGBUS;
+ 	folio = page_folio(page);

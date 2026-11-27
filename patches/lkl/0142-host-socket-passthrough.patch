@@ -1,0 +1,689 @@
+--- a/arch/lkl/include/uapi/asm/host_ops.h
++++ b/arch/lkl/include/uapi/asm/host_ops.h
+@@ -99,6 +99,59 @@
+ };
+ #endif
+ 
++enum lkl_host_socket_operation {
++	LKL_HOST_SOCKET_REGISTER_IRQ = 1,
++	LKL_HOST_SOCKET_CREATE,
++	LKL_HOST_SOCKET_CLOSE,
++	LKL_HOST_SOCKET_BIND,
++	LKL_HOST_SOCKET_CONNECT,
++	LKL_HOST_SOCKET_LISTEN,
++	LKL_HOST_SOCKET_ACCEPT,
++	LKL_HOST_SOCKET_GETSOCKNAME,
++	LKL_HOST_SOCKET_GETPEERNAME,
++	LKL_HOST_SOCKET_SENDMSG,
++	LKL_HOST_SOCKET_RECVMSG,
++	LKL_HOST_SOCKET_SHUTDOWN,
++	LKL_HOST_SOCKET_SETSOCKOPT,
++	LKL_HOST_SOCKET_GETSOCKOPT,
++	LKL_HOST_SOCKET_GET_ERROR,
++	LKL_HOST_SOCKET_POLL,
++	LKL_HOST_SOCKET_IOCTL,
++};
++
++enum lkl_host_socket_event {
++	LKL_HOST_SOCKET_READABLE = 0x001,
++	LKL_HOST_SOCKET_WRITABLE = 0x004,
++	LKL_HOST_SOCKET_ERROR = 0x008,
++	LKL_HOST_SOCKET_HANGUP = 0x010,
++};
++
++struct lkl_host_socket_request {
++	unsigned long handle;
++	unsigned long result_handle;
++	int family;
++	int type;
++	int protocol;
++	int flags;
++	int result_flags;
++	int events;
++	int backlog;
++	int how;
++	int level;
++	int option_name;
++	unsigned int command;
++	int irq;
++	void *address;
++	unsigned int address_length;
++	void *buffer;
++	unsigned long length;
++	void *option;
++	unsigned int option_length;
++	void *local_address;
++	unsigned int local_address_length;
++	int hoplimit;
++};
++
+ /**
+  * lkl_host_operations - host operations used by the Linux kernel
+  *
+@@ -258,6 +308,11 @@
+ 	/* Optional, process-global scheduler handoff profiling. */
+ 	void (*sched_profile_event)(enum lkl_sched_profile_reason reason);
+ 	int (*sched_profile_snapshot)(struct lkl_sched_profile *profile);
++
++	/* Optional supervisor-owned AF_INET/AF_INET6 socket transport. */
++	void *host_socket_opaque;
++	int (*host_socket)(void *opaque, int operation,
++			   struct lkl_host_socket_request *request);
+ };
+ 
+ /**
+--- a/arch/lkl/kernel/Makefile
++++ b/arch/lkl/kernel/Makefile
+@@ -5,5 +5,5 @@
+ KASAN_SANITIZE_stacktrace.o := n
+ 
+ obj-y = setup.o threads.o irq.o time.o syscalls.o external_tasks.o misc.o \
+-	console.o syscalls_32.o cpu.o init.o stacktrace.o
++	console.o syscalls_32.o cpu.o init.o stacktrace.o host_socket.o
+ obj-$(CONFIG_LKL_EXT_USER) += ext_user/
+--- /dev/null
++++ b/arch/lkl/kernel/host_socket.c
+@@ -0,0 +1,557 @@
++// SPDX-License-Identifier: GPL-2.0
++#include <linux/file.h>
++#include <linux/init.h>
++#include <linux/interrupt.h>
++#include <linux/module.h>
++#include <linux/inetdevice.h>
++#include <linux/in.h>
++#include <linux/in6.h>
++#include <linux/net.h>
++#include <linux/poll.h>
++#include <linux/sched/signal.h>
++#include <linux/slab.h>
++#include <linux/socket.h>
++#include <linux/uio.h>
++#include <net/sock.h>
++#include <net/ipv6.h>
++#include <net/addrconf.h>
++#include <asm/host_ops.h>
++#include <asm/irq.h>
++
++#define HOST_IO_BYTES (64U * 1024U)
++#define HOST_OPTION_BYTES 256U
++
++struct lkl_host_sock {
++	struct sock sk;
++	struct list_head link;
++	unsigned long handle;
++	int family;
++	int protocol;
++	int unicast_ifindex;
++	bool recv_pktinfo;
++	bool recv_hoplimit;
++};
++
++static LIST_HEAD(host_sockets);
++static DEFINE_SPINLOCK(host_sockets_lock);
++static int host_socket_irq;
++
++static struct lkl_host_sock *host_sk(struct socket *sock)
++{
++	return container_of(sock->sk, struct lkl_host_sock, sk);
++}
++
++static int host_call(int operation, struct lkl_host_socket_request *request)
++{
++	if (!lkl_ops->host_socket)
++		return -EAFNOSUPPORT;
++	return lkl_ops->host_socket(lkl_ops->host_socket_opaque, operation,
++		request);
++}
++
++static int host_ready(struct socket *sock, int events)
++{
++	struct lkl_host_socket_request request = {
++		.handle = host_sk(sock)->handle,
++		.events = events,
++	};
++
++	return host_call(LKL_HOST_SOCKET_POLL, &request);
++}
++
++static int host_wait(struct socket *sock, int events)
++{
++	DEFINE_WAIT(wait);
++	int result;
++
++	for (;;) {
++		prepare_to_wait(sk_sleep(sock->sk), &wait, TASK_INTERRUPTIBLE);
++		result = host_ready(sock, events);
++		if (result < 0 || (result & (events |
++		    LKL_HOST_SOCKET_ERROR | LKL_HOST_SOCKET_HANGUP)))
++			break;
++		if (signal_pending(current)) {
++			result = -ERESTARTSYS;
++			break;
++		}
++		schedule();
++	}
++	finish_wait(sk_sleep(sock->sk), &wait);
++	return result < 0 ? result : 0;
++}
++
++static irqreturn_t host_socket_interrupt(int irq, void *opaque)
++{
++	struct lkl_host_sock *socket;
++	unsigned long flags;
++
++	spin_lock_irqsave(&host_sockets_lock, flags);
++	list_for_each_entry(socket, &host_sockets, link)
++		wake_up_interruptible(sk_sleep(&socket->sk));
++	spin_unlock_irqrestore(&host_sockets_lock, flags);
++	return IRQ_HANDLED;
++}
++
++static int host_socket_initialize(void)
++{
++	struct lkl_host_socket_request request = {0};
++	int result;
++
++	if (!lkl_ops->host_socket)
++		return 0;
++	host_socket_irq = lkl_get_free_irq("host-socket");
++	if (host_socket_irq < 0)
++		return host_socket_irq;
++	result = request_irq(host_socket_irq, host_socket_interrupt, 0,
++		"host-socket", &host_sockets);
++	if (result)
++		goto release_irq;
++	request.irq = host_socket_irq;
++	result = host_call(LKL_HOST_SOCKET_REGISTER_IRQ, &request);
++	if (result)
++		goto release_handler;
++	return 0;
++
++release_handler:
++	free_irq(host_socket_irq, &host_sockets);
++release_irq:
++	lkl_put_irq(host_socket_irq, "host-socket");
++	host_socket_irq = 0;
++	return result;
++}
++late_initcall(host_socket_initialize);
++
++static struct proto host_socket_proto = {
++	.name = "HOSTSOCK",
++	.owner = THIS_MODULE,
++	.obj_size = sizeof(struct lkl_host_sock),
++};
++
++static int host_attach(struct net *net, struct socket *sock, int family,
++	int protocol, unsigned long handle, int kern)
++{
++	struct lkl_host_sock *socket;
++	struct sock *sk;
++	unsigned long flags;
++
++	sk = sk_alloc(net, family, GFP_KERNEL, &host_socket_proto, kern);
++	if (!sk)
++		return -ENOMEM;
++	sock_init_data(sock, sk);
++	sk->sk_family = family;
++	sk->sk_protocol = protocol;
++	socket = host_sk(sock);
++	socket->handle = handle;
++	socket->family = family;
++	socket->protocol = protocol;
++	spin_lock_irqsave(&host_sockets_lock, flags);
++	list_add_tail(&socket->link, &host_sockets);
++	spin_unlock_irqrestore(&host_sockets_lock, flags);
++	return 0;
++}
++
++static int host_release(struct socket *sock)
++{
++	struct lkl_host_socket_request request = {0};
++	struct sock *sk = sock->sk;
++	struct lkl_host_sock *socket;
++	unsigned long flags;
++	int result;
++
++	if (!sk)
++		return 0;
++	socket = host_sk(sock);
++	request.handle = socket->handle;
++	spin_lock_irqsave(&host_sockets_lock, flags);
++	list_del_init(&socket->link);
++	spin_unlock_irqrestore(&host_sockets_lock, flags);
++	result = host_call(LKL_HOST_SOCKET_CLOSE, &request);
++	sock_orphan(sk);
++	sock->sk = NULL;
++	sock_put(sk);
++	return result;
++}
++
++static int host_bind(struct socket *sock, struct sockaddr *address, int length)
++{
++	struct lkl_host_socket_request request = {
++		.handle = host_sk(sock)->handle,
++		.address = address,
++		.address_length = length,
++	};
++	return host_call(LKL_HOST_SOCKET_BIND, &request);
++}
++
++static int host_connect(struct socket *sock, struct sockaddr *address,
++	int length, int flags)
++{
++	struct lkl_host_socket_request request = {
++		.handle = host_sk(sock)->handle,
++		.address = address,
++		.address_length = length,
++	};
++	int result = host_call(LKL_HOST_SOCKET_CONNECT, &request);
++
++	if (result == -EINPROGRESS && !(flags & O_NONBLOCK)) {
++		int error = 0;
++		request.option = &error;
++		request.option_length = sizeof(error);
++		result = host_wait(sock, LKL_HOST_SOCKET_WRITABLE);
++		if (!result)
++			result = host_call(LKL_HOST_SOCKET_GET_ERROR, &request);
++		if (!result && error)
++			result = -error;
++	}
++	if (!result)
++		sock->state = SS_CONNECTED;
++	else if (result == -EINPROGRESS)
++		sock->state = SS_CONNECTING;
++	return result;
++}
++
++static int host_listen(struct socket *sock, int backlog)
++{
++	struct lkl_host_socket_request request = {
++		.handle = host_sk(sock)->handle,
++		.backlog = backlog,
++	};
++	return host_call(LKL_HOST_SOCKET_LISTEN, &request);
++}
++
++static int host_accept(struct socket *sock, struct socket *newsock,
++	struct proto_accept_arg *argument)
++{
++	struct lkl_host_socket_request request = {
++		.handle = host_sk(sock)->handle,
++	};
++	int result;
++
++	for (;;) {
++		result = host_call(LKL_HOST_SOCKET_ACCEPT, &request);
++		if (result != -EAGAIN || (argument->flags & O_NONBLOCK))
++			break;
++		result = host_wait(sock, LKL_HOST_SOCKET_READABLE);
++		if (result)
++			break;
++	}
++	if (result)
++		return result;
++	result = host_attach(sock_net(sock->sk), newsock, host_sk(sock)->family,
++		host_sk(sock)->protocol, request.result_handle, 0);
++	if (result) {
++		request.handle = request.result_handle;
++		(void)host_call(LKL_HOST_SOCKET_CLOSE, &request);
++		return result;
++	}
++	newsock->ops = sock->ops;
++	newsock->state = SS_CONNECTED;
++	return 0;
++}
++
++static int host_getname(struct socket *sock, struct sockaddr *address, int peer)
++{
++	struct lkl_host_socket_request request = {
++		.handle = host_sk(sock)->handle,
++		.address = address,
++		.address_length = sizeof(struct sockaddr_storage),
++	};
++	int result = host_call(peer ? LKL_HOST_SOCKET_GETPEERNAME :
++		LKL_HOST_SOCKET_GETSOCKNAME, &request);
++	return result ? result : request.address_length;
++}
++
++static __poll_t host_poll(struct file *file, struct socket *sock,
++	poll_table *wait)
++{
++	int result;
++
++	sock_poll_wait(file, sock, wait);
++	result = host_ready(sock, LKL_HOST_SOCKET_READABLE |
++		LKL_HOST_SOCKET_WRITABLE | LKL_HOST_SOCKET_ERROR |
++		LKL_HOST_SOCKET_HANGUP);
++	return result < 0 ? EPOLLERR : (__poll_t)result;
++}
++
++static int host_shutdown(struct socket *sock, int how)
++{
++	struct lkl_host_socket_request request = {
++		.handle = host_sk(sock)->handle,
++		.how = how,
++	};
++	return host_call(LKL_HOST_SOCKET_SHUTDOWN, &request);
++}
++
++static int host_setsockopt(struct socket *sock, int level, int option,
++	sockptr_t value, unsigned int length)
++{
++	struct lkl_host_socket_request request = {
++		.handle = host_sk(sock)->handle,
++		.level = level,
++		.option_name = option,
++		.option_length = length,
++	};
++	void *buffer;
++	int val, result;
++
++	if ((level == IPPROTO_IP && option == IP_UNICAST_IF) ||
++	    (level == IPPROTO_IPV6 && option == IPV6_UNICAST_IF)) {
++		struct net_device *dev;
++		int index;
++		if (length != sizeof(val))
++			return -EINVAL;
++		if (copy_from_sockptr(&val, value, sizeof(val)))
++			return -EFAULT;
++		index = ntohl(val);
++		if (index) {
++			dev = dev_get_by_index(sock_net(sock->sk), index);
++			if (!dev)
++				return -EADDRNOTAVAIL;
++			dev_put(dev);
++		}
++		host_sk(sock)->unicast_ifindex = index;
++		return 0;
++	}
++
++	if (length > HOST_OPTION_BYTES)
++		return -EINVAL;
++	buffer = length ? kmalloc(length, GFP_KERNEL) : NULL;
++	if (length && !buffer)
++		return -ENOMEM;
++	if (length && copy_from_sockptr(buffer, value, length)) {
++		kfree(buffer);
++		return -EFAULT;
++	}
++	request.option = buffer;
++	result = host_call(LKL_HOST_SOCKET_SETSOCKOPT, &request);
++	if (!result && length >= sizeof(val)) {
++		memcpy(&val, buffer, sizeof(val));
++		if ((level == IPPROTO_IP && option == IP_PKTINFO) ||
++		    (level == IPPROTO_IPV6 && option == IPV6_RECVPKTINFO))
++			host_sk(sock)->recv_pktinfo = !!val;
++		if ((level == IPPROTO_IP && option == IP_RECVTTL) ||
++		    (level == IPPROTO_IPV6 && option == IPV6_RECVHOPLIMIT))
++			host_sk(sock)->recv_hoplimit = !!val;
++	}
++	kfree(buffer);
++	return result;
++}
++
++static int host_getsockopt(struct socket *sock, int level, int option,
++	char __user *value, int __user *user_length)
++{
++	struct lkl_host_socket_request request = {
++		.handle = host_sk(sock)->handle,
++		.level = level,
++		.option_name = option,
++	};
++	int length, result;
++	void *buffer;
++	if ((level == IPPROTO_IP && option == IP_UNICAST_IF) ||
++	    (level == IPPROTO_IPV6 && option == IPV6_UNICAST_IF)) {
++		int index = host_sk(sock)->unicast_ifindex;
++		if (get_user(length, user_length))
++			return -EFAULT;
++		if (length < 0)
++			return -EINVAL;
++		length = min_t(int, length, sizeof(index));
++		index = htonl(index);
++		if (copy_to_user(value, &index, length) ||
++		    put_user(length, user_length))
++			return -EFAULT;
++		return 0;
++	}
++
++	if (get_user(length, user_length))
++		return -EFAULT;
++	if (length < 0 || length > HOST_OPTION_BYTES)
++		return -EINVAL;
++	buffer = length ? kzalloc(length, GFP_KERNEL) : NULL;
++	if (length && !buffer)
++		return -ENOMEM;
++	request.option = buffer;
++	request.option_length = length;
++	result = host_call(LKL_HOST_SOCKET_GETSOCKOPT, &request);
++	if (!result && ((request.option_length &&
++		copy_to_user(value, buffer, request.option_length)) ||
++		put_user(request.option_length, user_length)))
++		result = -EFAULT;
++	kfree(buffer);
++	return result;
++}
++
++static int host_sendmsg(struct socket *sock, struct msghdr *message,
++	size_t total)
++{
++	struct lkl_host_socket_request request = {
++		.handle = host_sk(sock)->handle,
++		.address = message->msg_name,
++		.address_length = message->msg_namelen,
++		.flags = message->msg_flags,
++	};
++	size_t length = min_t(size_t, total, HOST_IO_BYTES);
++	void *buffer;
++	int result;
++
++	if (sock->type == SOCK_DGRAM && total > HOST_IO_BYTES)
++		return -EMSGSIZE;
++	if (!length)
++		return 0;
++	buffer = kmalloc(length, GFP_KERNEL);
++	if (!buffer)
++		return -ENOMEM;
++	if (!copy_from_iter_full(buffer, length, &message->msg_iter)) {
++		kfree(buffer);
++		return -EFAULT;
++	}
++	iov_iter_revert(&message->msg_iter, length);
++	request.buffer = buffer;
++	request.length = length;
++	for (;;) {
++		result = host_call(LKL_HOST_SOCKET_SENDMSG, &request);
++		if (result != -EAGAIN || (message->msg_flags & MSG_DONTWAIT))
++			break;
++		result = host_wait(sock, LKL_HOST_SOCKET_WRITABLE);
++		if (result)
++			break;
++	}
++	if (result > 0)
++		iov_iter_advance(&message->msg_iter, result);
++	kfree(buffer);
++	return result;
++}
++
++static int host_recvmsg(struct socket *sock, struct msghdr *message,
++	size_t total, int flags)
++{
++	struct sockaddr_storage local = {0};
++	struct lkl_host_socket_request request = {
++		.handle = host_sk(sock)->handle,
++		.address = message->msg_name,
++		.address_length = message->msg_name ?
++			sizeof(struct sockaddr_storage) : 0,
++		.flags = flags,
++		.local_address = host_sk(sock)->recv_pktinfo ? &local : NULL,
++		.local_address_length = sizeof(local),
++		.hoplimit = -1,
++	};
++	size_t length = min_t(size_t, total, HOST_IO_BYTES);
++	void *buffer;
++	int result;
++
++	if (!length && sock->type != SOCK_DGRAM)
++		return 0;
++	buffer = kmalloc(length, GFP_KERNEL);
++	if (!buffer)
++		return -ENOMEM;
++	request.buffer = buffer;
++	request.length = length;
++	for (;;) {
++		result = host_call(LKL_HOST_SOCKET_RECVMSG, &request);
++		if (result != -EAGAIN || (flags & MSG_DONTWAIT))
++			break;
++		result = host_wait(sock, LKL_HOST_SOCKET_READABLE);
++		if (result)
++			break;
++	}
++	if (result > 0 && copy_to_iter(buffer, min_t(size_t, result, length),
++	    &message->msg_iter) != min_t(size_t, result, length))
++		result = -EFAULT;
++	if (result >= 0) {
++		message->msg_namelen = request.address_length;
++		message->msg_flags = request.result_flags;
++		if (host_sk(sock)->recv_pktinfo && local.ss_family == AF_INET) {
++			struct sockaddr_in *address = (struct sockaddr_in *)&local;
++			struct in_pktinfo info = {
++				.ipi_spec_dst = address->sin_addr,
++				.ipi_addr = address->sin_addr,
++			};
++			struct net_device *dev = ip_dev_find(sock_net(sock->sk),
++				address->sin_addr.s_addr);
++			if (dev) {
++				info.ipi_ifindex = dev->ifindex;
++				dev_put(dev);
++			}
++			if (ipv4_is_loopback(address->sin_addr.s_addr))
++				info.ipi_ifindex = sock_net(sock->sk)->loopback_dev->ifindex;
++			put_cmsg(message, IPPROTO_IP, IP_PKTINFO,
++				sizeof(info), &info);
++		} else if (host_sk(sock)->recv_pktinfo &&
++			   local.ss_family == AF_INET6) {
++			struct sockaddr_in6 *address = (struct sockaddr_in6 *)&local;
++			struct in6_pktinfo info = {
++				.ipi6_addr = address->sin6_addr,
++				.ipi6_ifindex = address->sin6_scope_id,
++			};
++			struct net_device *dev = ipv6_dev_find(sock_net(sock->sk),
++				&address->sin6_addr, NULL);
++			if (dev) {
++				info.ipi6_ifindex = dev->ifindex;
++				dev_put(dev);
++			}
++			put_cmsg(message, IPPROTO_IPV6, IPV6_PKTINFO,
++				sizeof(info), &info);
++		}
++		if (host_sk(sock)->recv_hoplimit && request.hoplimit >= 0)
++			put_cmsg(message, host_sk(sock)->family == AF_INET ?
++				IPPROTO_IP : IPPROTO_IPV6,
++				host_sk(sock)->family == AF_INET ? IP_TTL :
++				IPV6_HOPLIMIT, sizeof(request.hoplimit),
++				&request.hoplimit);
++	}
++	kfree(buffer);
++	return result;
++}
++
++static int host_ioctl(struct socket *sock, unsigned int command,
++	unsigned long argument)
++{
++	struct lkl_host_socket_request request = {
++		.handle = host_sk(sock)->handle,
++		.command = command,
++		.option = (void *)argument,
++	};
++	return host_call(LKL_HOST_SOCKET_IOCTL, &request);
++}
++
++static const struct proto_ops host_socket_ops = {
++	.family = PF_INET,
++	.owner = THIS_MODULE,
++	.release = host_release,
++	.bind = host_bind,
++	.connect = host_connect,
++	.socketpair = sock_no_socketpair,
++	.accept = host_accept,
++	.getname = host_getname,
++	.poll = host_poll,
++	.ioctl = host_ioctl,
++	.listen = host_listen,
++	.shutdown = host_shutdown,
++	.setsockopt = host_setsockopt,
++	.getsockopt = host_getsockopt,
++	.sendmsg = host_sendmsg,
++	.recvmsg = host_recvmsg,
++	.mmap = sock_no_mmap,
++};
++
++int lkl_host_socket_create(struct net *net, int family, int type, int protocol,
++	struct socket *sock, int kern)
++{
++	struct lkl_host_socket_request request = {
++		.family = family,
++		.type = type,
++		.protocol = protocol,
++	};
++	int result = host_call(LKL_HOST_SOCKET_CREATE, &request);
++
++	if (result)
++		return result;
++	sock->ops = &host_socket_ops;
++	result = host_attach(net, sock, family, protocol, request.result_handle,
++		kern);
++	if (result) {
++		request.handle = request.result_handle;
++		(void)host_call(LKL_HOST_SOCKET_CLOSE, &request);
++		sock->ops = NULL;
++	}
++	return result;
++}
+--- a/net/socket.c
++++ b/net/socket.c
+@@ -109,6 +109,12 @@
+ #include <linux/errqueue.h>
+ #include <linux/ptp_clock_kernel.h>
+ #include <trace/events/sock.h>
++
++#ifdef CONFIG_LKL
++#include <asm/host_ops.h>
++int lkl_host_socket_create(struct net *net, int family, int type, int protocol,
++			   struct socket *sock, int kern);
++#endif
+ 
+ #ifdef CONFIG_NET_RX_BUSY_POLL
+ unsigned int sysctl_net_busy_read __read_mostly;
+@@ -1545,6 +1551,30 @@
+ 	}
+ 
+ 	sock->type = type;
++
++#ifdef CONFIG_LKL
++	if (!kern && lkl_ops->host_socket &&
++	    (family == PF_INET || family == PF_INET6) &&
++	    (type == SOCK_STREAM || type == SOCK_DGRAM)) {
++		err = lkl_host_socket_create(net, family, type, protocol, sock,
++					     kern);
++		if (err < 0) {
++			sock->sk = NULL;
++			goto out_sock_release;
++		}
++		if (!try_module_get(sock->ops->owner)) {
++			err = -EAFNOSUPPORT;
++			sock->ops = NULL;
++			goto out_sock_release;
++		}
++		err = security_socket_post_create(sock, family, type, protocol,
++						  kern);
++		if (err)
++			goto out_sock_release;
++		*res = sock;
++		return 0;
++	}
++#endif
+ 
+ #ifdef CONFIG_MODULES
+ 	/* Attempt to load a protocol module if the find failed.

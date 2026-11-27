@@ -1,0 +1,122 @@
+From: Bound fatal Linux thread-group exit
+Subject: [PATCH] external-task: commit fatal wait status through do_group_exit
+
+Ordinary exit_commit runs do_exit for one stopped target. When a Linux group
+leader has already exited normally and one sibling dies fatally before a
+second surviving sibling exits normally, parent wait4 observes status zero:
+the shared SIGNAL_GROUP_EXIT/group_exit_code was never set. Add a separate
+bound-target group_exit_commit which uses the existing task exit handoff,
+but runs the stock do_group_exit(status) in that target context. It zaps
+siblings and preserves the fatal status for wait4, with no changes to the
+existing public exit_commit or the general exit protocol. PID 1 remains on
+its separate init-death path.
+
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -66,7 +66,8 @@
+ 	lkl_external_task_get_identity lkl_external_task_clone \
+ 	lkl_external_task_seccomp \
+ 	lkl_external_task_commit lkl_external_task_rollback \
+-	lkl_external_task_exit_commit lkl_external_task_wait \
++	lkl_external_task_exit_commit \
++	lkl_external_task_group_exit_commit lkl_external_task_wait \
+ 	lkl_external_task_release lkl_external_task_set_signal_notifier \
+ 	lkl_external_task_queue_signal lkl_external_task_force_fault \
+ 	lkl_external_task_sigaltstack lkl_external_task_signal_enter \
+--- a/arch/lkl/kernel/external_tasks.c
++++ b/arch/lkl/kernel/external_tasks.c
+@@ -4101,9 +4101,15 @@
+ 	do_exit(current->exit_code);
+ }
+ 
+-static int exit_commit_locked(struct lkl_external_task *handle, int status,
+-			      bool allow_prepared,
+-			      struct lkl_task_binding *exit_binding, bool *cpu_held)
++static void external_do_group_exit(void)
++{
++	do_group_exit(current->exit_code);
++}
++
++static int exit_commit_locked_mode(struct lkl_external_task *handle, int status,
++				   bool allow_prepared,
++				   struct lkl_task_binding *exit_binding,
++				   bool *cpu_held, bool group_exit)
+ {
+ 	struct thread_info *ti;
+ 	struct lkl_task_binding *binding;
+@@ -4149,7 +4155,8 @@
+ 	current->exit_code = status;
+ 	ti = current_thread_info();
+ 	set_ti_thread_flag(ti, TIF_EXIT_JB);
+-	lkl_ops->jmp_buf_set(&ti->sched_jb, external_do_exit);
++	lkl_ops->jmp_buf_set(&ti->sched_jb, group_exit ?
++			     external_do_group_exit : external_do_exit);
+ 	/* do_exit scheduled another task and handed CPU ownership away before
+ 	 * returning through the jump buffer. Reacquire before touching state,
+ 	 * waiting/reaping or letting the caller release the CPU. */
+@@ -4170,6 +4177,15 @@
+ 	return 0;
+ }
+ 
++/* Preserve exit_commit's ordinary do_exit path, including vfork cleanup. */
++static int exit_commit_locked(struct lkl_external_task *handle, int status,
++			      bool allow_prepared,
++			      struct lkl_task_binding *exit_binding, bool *cpu_held)
++{
++	return exit_commit_locked_mode(handle, status, allow_prepared,
++				       exit_binding, cpu_held, false);
++}
++
+ int lkl_external_task_exit_commit(struct lkl_external_task *handle, int status)
+ {
+ 	int ret = validate_handle(handle);
+@@ -4190,6 +4206,31 @@
+ 		binding = current_binding();
+ 	}
+ 	ret = exit_commit_locked(handle, status, false, binding, &cpu_held);
++	if (cpu_held)
++		lkl_cpu_put();
++	return ret;
++}
++
++int lkl_external_task_group_exit_commit(struct lkl_external_task *handle,
++					int status)
++{
++	int ret = validate_handle(handle);
++	bool cpu_held = true;
++	struct lkl_task_binding *binding;
++
++	if (ret)
++		return ret;
++	ret = external_cpu_get();
++	if (ret < 0)
++		return ret;
++	ret = require_bound(handle);
++	if (ret || handle->state != LKL_EXT_LIVE) {
++		lkl_cpu_put();
++		return ret ? ret : -EINVAL;
++	}
++	binding = current_binding();
++	ret = exit_commit_locked_mode(handle, status, false, binding,
++				      &cpu_held, true);
+ 	if (cpu_held)
+ 		lkl_cpu_put();
+ 	return ret;
+--- a/tools/lkl/include/lkl_external_task.h
++++ b/tools/lkl/include/lkl_external_task.h
+@@ -628,6 +628,15 @@
+ 	struct lkl_external_task *task,
+ 	int wait_status);
+ 
++/* Fatal group exit is committed in the bound target's Linux context through
++ * the kernel's do_group_exit path. The binding is consumed as for exit_commit,
++ * and the parent observes wait_status even if the leader exited earlier.
++ * This API requires the target to be bound to the calling native thread.
++ */
++int lkl_external_task_group_exit_commit(
++	struct lkl_external_task *task,
++	int wait_status);
++
+ /* Wait/reap through the actual Linux parent; returns PID, 0, or -errno. */
+ int lkl_external_task_wait(
+ 	struct lkl_external_task *parent,

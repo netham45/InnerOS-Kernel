@@ -1,0 +1,70 @@
+{
+ "elf_sha256": "5cd09d831ce5d3a964cb9906d26a7da1d371037786dca23d980ab387c078beb2",
+ "repo": "/home/netham45/lkl-mn-runtime",
+ "commit": "39f7d2db4177c157e6b4049aa936f6d38f86a4b0",
+ "builder": "MNRuntime-2",
+ "entries": {
+  "1": "No supervisor- or zygote-issued SIGKILL/SIGSTOP/SIGCONT of a runner anywhere (native_kill, runner_zygote_kill*, send_signal, zygote orphan sweep, stage watchdog kills deleted). Termination = native_request_exit (poison control pages + pause_pending, runner exits itself); wedged runners quarantined after 60 s, never signalled. Runners exit THEMSELVES when the supervisor/zygote disappears (250 ms timed futex + getppid); natively SIGKILL of the supervisor leaves 0 descendants after 1 s; PS5-confirmed in M68 (no orphans). ELF: no kill import. Change in this build: M77 (M75+pin) + counters only: owner_rusage, wake sub-buckets, owner_wake_split, BYCOMM (default off) Evidence ps5/live/evidence/m78-facts-evidence.txt (commit 39f7d2db)",
+  "3": "kern.proc: per-spawn sigbase VMMAP removed; zygote REAP/EOF lookups removed; projection_state VMMAP disabled in the lean build; no fd census; census/diag functions have no callers in the PS5 ELF. Still present, NOT removed (unchanged since M68, PS5-confirmed no freeze): kernel_get_proc/copyout/setlong sigbase repair per runner birth, kernel_mprotect JIT validate, VMMAP of the live newborn runner (16K host) - all logged before/after (SDK_OP), serialized under the SDK lock; the teardown quiesce window opens ONLY for abnormal terminations and closes at reap (<=1 s). This build adds NO kernel primitive. Evidence ps5/live/evidence/m78-facts-evidence.txt (commit 39f7d2db)",
+  "4": "No RT spin/poll introduced: the SDK quiesce wait is a condvar timed wait; containment EBUSY retry uses the owner timer; the runner orphan check is a 250 ms timed futex wait in the runner process; this build REDUCES supervisor polling (native-exit kevent poll at most once per ms while busy). No anti-spin guard (KNOWN_FACTS 10). ps5/live/evidence/m78-facts-evidence.txt (commit 39f7d2db)",
+  "10": "No anti-spin guard; the containment EBUSY tolerance retries on the owner timer and logs once. tests/mn_containment_busy_timer.py"
+ },
+ "allowed": {
+  "K1": [
+   {
+    "file": "host/freebsd/runner_trampoline.c",
+    "max": 1,
+    "why": "SIGKILL/SIGSTOP appear only in a validation comparison that REJECTS them as a runner pause-signal choice (config->pause_signal); nothing is sent. ps5/live/evidence/m78-facts-evidence.txt (commit 39f7d2db) tests/mn_cooperative_exit.py scans every kill( call."
+   },
+   {
+    "file": "host/freebsd/runner_zygote.c",
+    "max": 2,
+    "why": "SIGKILL/SIGSTOP only in the zygote's sigaction disposition-snapshot loops (uncatchable signals are skipped); no kill. zygote KILL_CHILD replies EPERM, orphan sweep deleted (runners exit themselves). ps5/live/evidence/m78-facts-evidence.txt (commit 39f7d2db)"
+   },
+   {
+    "file": "host/freebsd/worker.c",
+    "max": 1,
+    "why": "one `: SIGKILL` default for an exit-status int (owner_exit_status fallback), not a signal send; native_kill() deleted, native_request_exit() poisons+pause_pending. ps5/live/evidence/m78-facts-evidence.txt (commit 39f7d2db)"
+   },
+   {
+    "file": "src/lkl/worker_process.c",
+    "max": 3,
+    "why": "`native_status = SIGKILL` initial wait-status ints for containment records (3 sites), never passed to kill. ps5/live/evidence/m78-facts-evidence.txt (commit 39f7d2db)"
+   }
+  ],
+  "K2": [
+   {
+    "file": "host/freebsd/control_page.c",
+    "max": 7,
+    "why": "7 sites: freebsd_native_jit_rx_exec/readable (control_island_event, only after an SDK mprotect failure), census/thread/tree functions with NO callers in the PS5 ELF (objdump, PS5_PERF_LEAN), inherited_reservation_diagnostic (zygote preinit once). None in teardown. ps5/live/evidence/m78-facts-evidence.txt (commit 39f7d2db)"
+   },
+   {
+    "file": "host/freebsd/runner_zygote.c",
+    "max": 3,
+    "why": "3 sites: runner_zygote_trim_once = the zygote's own KERN_PROC VMMAP/SIGTRAMP/PS_STRINGS at startup before any runner exists. REAP/EOF lookups of runners REMOVED. ps5/live/evidence/m78-facts-evidence.txt (commit 39f7d2db)"
+   },
+   {
+    "file": "host/freebsd/worker.c",
+    "max": 16,
+    "why": "16 sites: sdk_mprotect (JIT_VALIDATE, quiesced+logged), worker_vmmap_sysctl wraps the live-runner VMMAP of guest_worker_native_ranges (16K hosts, logged before/after, SDK_OP); guest_worker_projection_state VMMAP returns EOPNOTSUPP in the lean/PS5 build; remaining ones are census/diag functions with no PS5-ELF callers. ps5/live/evidence/m78-facts-evidence.txt (commit 39f7d2db)"
+   },
+   {
+    "file": "host/freebsd/zygote_client.c",
+    "max": 11,
+    "why": "11 sites: sigbase read/repair primitives (kernel_get_proc/copyout/setlong) once at supervisor start + once per runner birth, serialized under the SDK lock, each logged before/after (SDK_OP); per-spawn VMMAP removed. Unchanged since M68 (PS5-confirmed, no freeze). ps5/live/evidence/m78-facts-evidence.txt (commit 39f7d2db)"
+   }
+  ],
+  "K3": [
+   {
+    "file": "host/freebsd/socket_passthrough.c",
+    "max": 1,
+    "why": "rtprio_thread RTP_SET here DEMOTES the passthrough kevent thread to normal priority (sleeping thread, KNOWN_FACTS 4 compliant). ps5/live/evidence/m78-facts-evidence.txt (commit 39f7d2db)"
+   },
+   {
+    "file": "host/freebsd/worker.c",
+    "max": 14,
+    "why": "14 sites: supervisor priority setup (PS5_SUPERVISOR_PRIO, unchanged since M26-M68 which ran on the PS5), demotion of async reaper/owner to normal (OWNER_BUSY_DEMOTE_NS, tests/mn_owner_demotion.py), no sched_yield loops; the SDK quiesce wait blocks on a condvar. ps5/live/evidence/m78-facts-evidence.txt (commit 39f7d2db)"
+   }
+  ]
+ }
+}

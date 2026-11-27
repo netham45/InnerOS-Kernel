@@ -1,0 +1,2 @@
+[51704936 ms] lklfb-ubuntu-init: RUNTIME {"event":"stop_slow","native_worker":43165,"linux_tid":485,"control_state":1,"pause_pending":1,"spin_site":0,"spin_pc":385761280,"pause_sig_rip":0,"pause_sig_count":0,"private_start":8593375232,"threads":[]}
+[51707353 ms] lklfb-ubuntu-init: RUNTIME {"event":"stop_stuck_sample","native_worker":43165,"linux_tid":485,"lwp":102363,"sent":0,"count_before":0,"count_after":1,"rip":8593375868,"private_start":8593375232,"args":[0,0,0],"chain":[8593543357,8593482461,8593531764,0,0],"state":1,"result":-110}

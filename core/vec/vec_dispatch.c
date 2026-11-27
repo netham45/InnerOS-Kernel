@@ -1,0 +1,1013 @@
+/*
+ * vec_dispatch.c - lkl_dispatch (the single sysent entry) and the shared "enter Linux" machinery used by
+ * the syscall, page-fault, exception and kick routes (plan 3.2-3.4, 4.4, 5).
+ *
+ * Every route does the same: build the register image from the trapframe, run the ext_user call on the
+ * task's LKL stack inside a host entry frame (lkl_host_entry_run arms pcb_onfault and the DEAD unwind),
+ * then apply the result: resume, lifecycle action, or leave.  DEAD (a core bug, a contained kernel
+ * fault) sends the thread to exit1(SIGKILL) (plan 5 item 4).
+ */
+#include "vec_internal.h"
+#include "ext_user_if.h"
+#include "vec_fast.h"
+#include "vec_trace.h"
+#include "vec_perf_layout.h"
+#include "lkl_host.h"
+#include "lkl_prof.h"
+
+int lkl_call_on_stack(void *top, int (*fn)(void *), void *arg);      /* core/entry/fault.c */
+
+struct lkl_vec_stats vec_stats;
+
+/* ---- LKL_BOOT_F_PERF: phase timing (counters only) ------------------------------------------------ */
+static inline u64 perf_tsc(void)
+{
+    u32 lo, hi;
+
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((u64)hi << 32) | lo;
+}
+
+static u32 perf_enabled;
+static struct lkl_vec_sysstats sysst;           /* per-syscall timing (lkl_vec.h) */
+static struct vec_perf_counters perf;
+static u64 fault_perf[4];      /* native fault entries (VC_PFAULT/VC_FAULT): calls, PRE, EXT, POST cycle sums */
+
+void
+lkl_vec_perf_enable(int on)
+{
+    if (on) {
+        u64 *p = (u64 *)&perf;
+        unsigned i;
+
+        for (i = 0; i < sizeof(perf) / sizeof(u64); i++)
+            __atomic_store_n(&p[i], 0, __ATOMIC_RELAXED);
+        for (i = 0; i < 4; i++)
+            __atomic_store_n(&fault_perf[i], 0, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&perf_enabled, on ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+/* ---- per-stage latency histograms of the microbenchmark thread (lkl_vec.h struct lkl_vec_sclat) ---- */
+static struct lkl_vec_sclat sclat_h;
+static u32 sclat_on;
+
+void
+lkl_vec_sclat_enable(int on)
+{
+    __atomic_store_n(&sclat_on, on != 0, __ATOMIC_RELAXED);
+}
+
+static unsigned
+sclat_bucket(u64 v)
+{
+    unsigned msb, b;
+
+    if (v < 4)
+        return (unsigned)v;
+    msb = 63u - (unsigned)__builtin_clzll(v);
+    b = (msb - 1u) * 4u + (unsigned)((v >> (msb - 2u)) & 3u);
+    return b < LKL_VEC_SCLAT_BUCKETS ? b : LKL_VEC_SCLAT_BUCKETS - 1u;
+}
+
+lkl_u64
+lkl_vec_sclat_bucket_mid(lkl_u32 b)
+{
+    unsigned msb;
+    u64 base, w;
+
+    if (b < 4)
+        return b;
+    msb = b / 4u + 1u;
+    w = 1ull << (msb - 2u);
+    base = (1ull << msb) + (u64)(b % 4u) * w;
+    return base + w / 2;
+}
+
+void
+lkl_vec_sclat_take(struct lkl_vec_sclat *out)
+{
+    u32 *src = (u32 *)&sclat_h;
+    u32 *dst = (u32 *)out;
+    unsigned i;
+
+    for (i = 0; i < sizeof(sclat_h) / sizeof(u32); i++)
+        dst[i] = __atomic_exchange_n(&src[i], 0, __ATOMIC_RELAXED);
+}
+
+void
+lkl_vec_sysstats_get(struct lkl_vec_sysstats *out)
+{
+    const u64 *src = (const u64 *)&sysst;
+    u64 *dst = (u64 *)out;
+    unsigned i;
+
+    for (i = 0; i < sizeof(sysst) / sizeof(u64); i++)
+        dst[i] = __atomic_load_n(&src[i], __ATOMIC_RELAXED);
+}
+
+static void
+sys_max(u64 *m, u64 v)
+{
+    u64 o = __atomic_load_n(m, __ATOMIC_RELAXED);
+
+    while (v > o && !__atomic_compare_exchange_n(m, &o, v, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        ;
+}
+
+/* One finished entry into the per-syscall table; wait/linux are the kernel's own lease stamps (0 when unavailable). */
+static void
+sys_record(const struct vec_call *c, u64 wall, u64 wait, u64 lin, u64 ext, u64 t3, u64 held_ns, int have_held)
+{
+    unsigned row = c->kind == VC_SYSCALL ? (c->regs.orig_rax < 512 ? (unsigned)c->regs.orig_rax : 512u) :
+                   (c->kind == VC_PFAULT || c->kind == VC_FAULT) ? 513u : 514u;
+    struct lkl_vec_sysrow *r = &sysst.row[row];
+
+    __atomic_fetch_add(&r->n, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&r->wall, wall, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&r->wait, wait, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&r->linux_c, lin, __ATOMIC_RELAXED);
+    if (have_held) {
+        __atomic_fetch_add(&r->held_n, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&r->held_ns, held_ns, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&r->linux_held, lin, __ATOMIC_RELAXED);    /* the in-Linux cycles of exactly the entries whose held time is known */
+        sys_max(&r->held_max_ns, held_ns);
+    }
+    sys_max(&r->wall_max, wall);
+    sys_max(&r->wait_max, wait);
+    sys_max(&r->linux_max, lin);
+    if (wall >= LKL_VEC_SLOW_TSC) {
+        u64 i = __atomic_fetch_add(&sysst.slow_n, 1, __ATOMIC_RELAXED);
+        struct lkl_vec_slow *s = &sysst.slow[i % LKL_VEC_SLOW_RING];
+
+        __atomic_fetch_add(&r->slow, 1, __ATOMIC_RELAXED);
+        s->tsc = t3; s->wall = wall; s->wait = wait; s->linux_c = lin; s->ext = ext; s->pre_post = wall > ext ? wall - ext : 0;
+        s->row = row; s->kind = (lkl_u32)c->kind;
+    }
+}
+
+void
+lkl_vec_fault_perf_get(lkl_u64 *calls, lkl_u64 *pre, lkl_u64 *ext, lkl_u64 *post)
+{
+    *calls = __atomic_load_n(&fault_perf[0], __ATOMIC_RELAXED);
+    *pre = __atomic_load_n(&fault_perf[1], __ATOMIC_RELAXED);
+    *ext = __atomic_load_n(&fault_perf[2], __ATOMIC_RELAXED);
+    *post = __atomic_load_n(&fault_perf[3], __ATOMIC_RELAXED);
+}
+
+/* The perf stamp for entries that are not lkl_dispatch (0 = PERF off). */
+u64
+lkl_vec_perf_stamp(void)
+{
+    return __atomic_load_n(&perf_enabled, __ATOMIC_RELAXED) ? perf_tsc() : 0;
+}
+
+int
+lkl_vec_perf_on(void)
+{
+    return __atomic_load_n(&perf_enabled, __ATOMIC_RELAXED) != 0;
+}
+
+static void
+perf_add(unsigned phase, u64 cycles)
+{
+    unsigned b = cycles ? 64u - (unsigned)__builtin_clzll(cycles) : 0u;
+    u64 m = __atomic_load_n(&perf.max[phase], __ATOMIC_RELAXED);
+
+    if (b >= LKL_PERF_HIST)
+        b = LKL_PERF_HIST - 1;
+    __atomic_fetch_add(&perf.sum[phase], cycles, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&perf.hist[phase][b], 1, __ATOMIC_RELAXED);
+    while (cycles > m && !__atomic_compare_exchange_n(&perf.max[phase], &m, cycles, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        ;
+}
+
+void
+lkl_vec_perf_get(struct lkl_snap_perf *out)
+{
+    const u64 *src = (const u64 *)&perf;
+    u64 *dst = (u64 *)&out->entries;
+    unsigned i;
+
+    /* entries[], phase_sum[], phase_max[], phase_hist[][] are laid out in the same order in lkl_snap_perf */
+    _Static_assert(sizeof(perf) == sizeof(((struct lkl_snap_perf *)0)->entries) + sizeof(((struct lkl_snap_perf *)0)->phase_sum) +
+                   sizeof(((struct lkl_snap_perf *)0)->phase_max) + sizeof(((struct lkl_snap_perf *)0)->phase_hist), "perf layout");
+    for (i = 0; i < sizeof(perf) / sizeof(u64); i++)
+        dst[i] = __atomic_load_n(&src[i], __ATOMIC_RELAXED);
+    out->flags |= lkl_vec_perf_on() ? LKL_PERF_F_ON : 0;
+}
+const struct lkl_vec_ops *vec_ops;
+
+void
+lkl_vec_set_ops(const struct lkl_vec_ops *ops)
+{
+    vec_ops = ops;
+}
+
+void
+lkl_vec_stats_get(struct lkl_vec_stats *out)
+{
+    const u64 *src = (const u64 *)&vec_stats;
+    u64 *dst = (u64 *)out;
+    unsigned i;
+
+    for (i = 0; i < sizeof(*out) / sizeof(u64); i++)
+        dst[i] = __atomic_load_n(&src[i], __ATOMIC_RELAXED);
+}
+
+/* ---- running the ext_user call ----------------------------------------------------------------- */
+
+struct vec_run {
+    struct vec_call *c;
+    struct lkl_ktask *kt;
+    u64 t1, t2;                         /* LKL_BOOT_F_PERF: TSC before / after the ext_user call (0 = perf off) */
+};
+
+static int
+vec_stack_fn(void *arg)
+{
+    struct vec_run *r = arg;
+    struct vec_call *c = r->c;
+    void *task = r->kt->handle;
+
+    if (lkl_vec_perf_on())
+        r->t1 = perf_tsc();
+    lkl_prof(LKL_PROF_LINUX_BEGIN, (u64)(unsigned long)r->kt, c->kind);
+    switch (c->kind) {
+    case VC_SYSCALL:
+        c->action = lkl_ext_user_syscall(task, &c->regs);
+        break;
+    case VC_PFAULT:
+        c->action = lkl_ext_user_page_fault(task, c->address, c->error_code, &c->regs);
+        break;
+    case VC_FAULT:
+        c->action = lkl_ext_user_fault(task, c->signal, c->code, c->address, c->trap_number, c->error_code, &c->regs);
+        break;
+    case VC_SEGEMU:
+        c->action = lkl_ext_user_segemu(task, &c->segemu, &c->regs);
+        break;
+    case VC_VFORK: {
+        /* The clone syscall already returned the child's pid in regs.rax (the parent did not sleep in kernel_clone: the wait is
+         * deferred to here); hold the parent's user code until the child's exec/exit.  A fatal signal ends the wait: resume,
+         * the parent dies at exit-to-user like kernel_clone's killable wait. */
+        int wr = lkl_ext_user_vfork_wait(task);
+
+        if (wr != 0 && wr != -4 /* EINTR: fatal signal */ && wr != -22 /* nothing pending */)
+            VEC_STAT(ext_errors);                       /* unbound/busy: a core bug, visible in SNAPSHOT core vec_ext_errors */
+        c->action = lkl_ext_user_resume(task, &c->regs);
+        break;
+    }
+    default:
+        c->action = lkl_ext_user_resume(task, &c->regs);
+        break;
+    }
+    if (r->t1)
+        r->t2 = perf_tsc();
+    lkl_prof(LKL_PROF_LINUX_END, (u64)(unsigned long)r->kt, c->kind);
+    return 0;
+}
+
+static void
+vec_entry_fn(void *arg)
+{
+    struct vec_run *r = arg;
+
+    lkl_host_stack_set((unsigned long)r->kt->stack_base, (unsigned long)r->kt->stack_size);
+    (void)lkl_call_on_stack((void *)(unsigned long)(r->kt->stack_base + r->kt->stack_size), vec_stack_fn, r);
+    lkl_host_stack_set(0, 0);
+}
+
+struct vec_frame {
+    struct lkl_ktask *kt;
+    int (*fn)(void *);
+    void *arg;
+};
+
+static void
+vec_frame_entry(void *arg)
+{
+    struct vec_frame *f = arg;
+
+    lkl_host_stack_set((unsigned long)f->kt->stack_base, (unsigned long)f->kt->stack_size);
+    (void)lkl_call_on_stack((void *)(unsigned long)(f->kt->stack_base + f->kt->stack_size), f->fn, f->arg);
+    lkl_host_stack_set(0, 0);
+}
+
+/* ---- endpoint ktask registry ------------------------------------------------------------------------------------- */
+
+#define KT_BITS   14u                                   /* log2(KT_SLOTS): the table size is DERIVED from it, so it is a power of two by construction */
+#define KT_SLOTS  (1u << KT_BITS)                       /* 16384; a power of two; open addressing with 128 probes stays reliable up to ~50% load: 8192 endpoint tasks.  The kernel's thread cap
+                                                         * (lkl_thread_cap) must stay below that; each endpoint costs ~150 KiB of wired memory (128 KiB LKL stack + kernel stack), which bounds it first */
+#define KT_PROBES 128u
+#define KT_TOMB   ((struct lkl_ktask *)1)
+static struct lkl_ktask *kt_table[KT_SLOTS];            /* lock-free: CAS insert/remove, atomic reads */
+
+static unsigned
+kt_hash(const struct lkl_ktask *kt)
+{
+    return (unsigned)((((u64)(unsigned long)kt >> 4) * 0x9E3779B97F4A7C15ull) >> (64 - KT_BITS)) & (KT_SLOTS - 1u);   /* Fibonacci hashing: the TOP KT_BITS bits */
+}
+
+int
+lkl_vec_ktask_register(struct lkl_ktask *kt)
+{
+    unsigned i, h;
+
+    if (kt == NULL)
+        return -1;
+    h = kt_hash(kt);
+    for (i = 0; i < KT_PROBES; i++) {
+        struct lkl_ktask **slot = &kt_table[(h + i) & (KT_SLOTS - 1u)];
+        struct lkl_ktask *cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+
+        if (cur == kt)
+            return -1;
+        if ((cur == NULL || cur == KT_TOMB) &&
+            __atomic_compare_exchange_n(slot, &cur, kt, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return 0;
+    }
+    return -1;
+}
+
+void
+lkl_vec_ktask_unregister(struct lkl_ktask *kt)
+{
+    unsigned i, h;
+
+    if (kt == NULL)
+        return;
+    h = kt_hash(kt);
+    for (i = 0; i < KT_PROBES; i++) {
+        struct lkl_ktask **slot = &kt_table[(h + i) & (KT_SLOTS - 1u)];
+        struct lkl_ktask *cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+
+        if (cur == NULL)
+            return;
+        if (cur == kt) {
+            (void)__atomic_compare_exchange_n(slot, &cur, KT_TOMB, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+            return;
+        }
+    }
+}
+
+static int
+kt_registered(const struct lkl_ktask *kt)
+{
+    unsigned i, h = kt_hash(kt);
+
+    for (i = 0; i < KT_PROBES; i++) {
+        struct lkl_ktask *cur = __atomic_load_n(&kt_table[(h + i) & (KT_SLOTS - 1u)], __ATOMIC_ACQUIRE);
+
+        if (cur == NULL)
+            return 0;
+        if (cur == kt)
+            return 1;
+    }
+    return 0;
+}
+
+struct lkl_ktask *
+vec_ktask_of(void *td)
+{
+    struct lkl_ktask *kt;
+
+    if (td == NULL)
+        return NULL;
+    kt = (struct lkl_ktask *)FLDPTR(td, VK->thread_td_emuldata);
+    if (kt == NULL || kt == KT_TOMB || !kt_registered(kt))
+        return NULL;                                    /* stale / foreign pointer: never dereferenced */
+    return kt->td == td ? kt : NULL;
+}
+
+void
+lkl_vec_pri_end(struct lkl_ktask *kt)
+{
+    if (kt != NULL && lkl_host_pri_hook != NULL && __atomic_load_n(&kt->pri_slept, __ATOMIC_RELAXED))
+        (void)lkl_host_pri_hook(kt->td, LKL_PRI_ROLE_LEAVE);
+}
+
+int
+lkl_vec_run_frame(struct lkl_ktask *kt, int (*fn)(void *), void *arg)
+{
+    struct lkl_host_entry e;
+    struct vec_frame f;
+    int r;
+
+    if (!vec_usable(kt) || lkl_host_is_dead())
+        return LKL_HOST_ENTRY_DEAD;
+    f.kt = kt;
+    f.fn = fn;
+    f.arg = arg;
+    r = lkl_host_entry_run(&e, vec_frame_entry, &f);
+    lkl_host_stack_set(0, 0);
+    lkl_vec_pri_end(kt);                                /* a lease sleep inside the frame lent the thread a priority: end it on every path */
+    return r;
+}
+
+static void
+leave_dead(void *td)
+{
+    VEC_STAT(dead_exits);
+    FLDPTR(td, VK->thread_td_emuldata) = NULL;      /* the struct thread is recycled: leave no pointer into the endpoint behind */
+    VI->exit1(td, 0, LKL_VEC_SIGKILL);      /* does not return */
+}
+
+static void
+vec_send_kick(void *td)
+{
+    void *proc = TD_PROC(td);
+
+    /* tdsignal -> tdsendsignal asserts PROC_LOCK(p); it also needs the thread to stay valid: the notifier is cleared
+     * (under the Linux CPU lease the kick runs under) before the thread is torn down. */
+    VI->mtx_lock_flags_(vec_proc_lock(proc), 0, "lkl", 0);
+    /* tdsendsignal must not see an exiting process (P_WEXIT); the Linux task of a process FreeBSD is killing is driven
+     * to exit by the orphan adopter, nobody needs this kick. */
+    if ((FLD32(proc, VK->proc_p_flag) & VEC_BSD_P_WEXIT) == 0)
+        VI->tdsignal(td, (int)VK->k_LKL_KICK_SIG);
+    VI->mtx_unlock_flags_(vec_proc_lock(proc), 0, "lkl", 0);
+}
+
+static int
+vec_queue_linux_kill(struct lkl_ktask *kt)
+{
+    struct lkl_vec_siginfo si;
+    unsigned i;
+
+    for (i = 0; i < sizeof(si); i++)
+        ((u8 *)&si)[i] = 0;
+    si.signo = 9;                           /* Linux SIGKILL (the kernel targets the thread group) */
+    return lkl_external_task_queue_signal(kt->handle, &si);
+}
+
+int vec_handle(void *td, struct lkl_ktask *kt, struct vec_call *c);
+
+static int
+vec_kill_resume(void *td, struct lkl_ktask *kt)
+{
+    struct vec_call c;
+
+    __atomic_store_n(&kt->killed, 1, __ATOMIC_RELEASE);
+    VEC_STAT(tail_kills);
+    (void)vec_queue_linux_kill(kt);
+    c.kind = VC_RESUME;
+    c.action = 0;
+    lkl_vec_regs_from_tf(TD_FRAME(td), TD_PCB(td), (u64)-1, &c.regs);
+    return vec_handle(td, kt, &c);
+}
+
+/* One finished entry: PRE (dispatch/handle entry -> ext call), EXT, POST (-> before returning to user mode), and the
+ * kernel's own enter/acquired/released stamps of the same entry (LEASE_WAIT, LINUX). */
+struct perf_kstamps {
+    u64 enter, acquired, released;
+};
+/* One entry of the "sclat" thread: all stamps are TSC; a stage whose stamps are out of order is dropped (cannot be). */
+static void
+sclat_record(const struct vec_call *c, const struct vec_run *run, const struct perf_kstamps *ks, u64 t3, const u64 *s)
+{
+    static const unsigned nr_class[8] = { 39, 0, 1, 202, 228, 9, 11, 0 };
+    u64 nr = c->regs.orig_rax, v[LKL_VEC_SCLAT_STAGES];
+    unsigned cls, i;
+
+    for (cls = 0; cls < 7; cls++)
+        if (nr == nr_class[cls])
+            break;
+    v[0] = run->t1 - c->t0;                               /* pre: vec entry -> vec_stack_fn (frame, stack switch) */
+    v[1] = ks->enter - run->t1;                           /* gap: -> the kernel's entry stamp (before lkl_cpu_get) */
+    v[2] = ks->acquired - ks->enter;                      /* lease acquire (wait + lkl_cpu_get) */
+    v[3] = s[1] - s[0];                                   /* bind */
+    v[4] = s[2] - s[1];                                   /* import: regs -> pt_regs, fs/gs, ldt, ext uaccess reset ... */
+    v[5] = s[3] - s[2];                                   /* prebody: syscall entry work (ptrace/seccomp/audit) */
+    v[6] = s[4] - s[3];                                   /* body */
+    v[7] = s[5] - s[4];                                   /* export: audit exit, finish_user (signals, exit work, regs out) */
+    v[8] = ks->released - s[5];                           /* unbind stage (sigstat, steps) */
+    v[9] = run->t2 - ks->released;                        /* release: lkl_cpu_put + return to vec */
+    v[10] = t3 - run->t2;                                 /* post: stack switch back, frame exit, regs -> trapframe */
+    v[11] = t3 - c->t0;                                   /* the whole vec span */
+    __atomic_fetch_add(&sclat_h.n[cls], 1, __ATOMIC_RELAXED);
+    for (i = 0; i < LKL_VEC_SCLAT_STAGES; i++)
+        __atomic_fetch_add(&sclat_h.h[cls][i][sclat_bucket(v[i] > (1ull << 40) ? 0 : v[i])], 1, __ATOMIC_RELAXED);
+}
+
+static void
+vec_perf_record(struct lkl_ktask *kt, struct vec_call *c, struct vec_run *run)
+{
+    struct perf_kstamps ks = { 0, 0, 0 };
+    u64 t3 = perf_tsc();
+
+    __atomic_fetch_add(&perf.entries[c->kind == VC_SYSCALL ? 0 : (c->kind == VC_PFAULT || c->kind == VC_FAULT) ? 1 : 2], 1,
+        __ATOMIC_RELAXED);
+    if (c->t0 && run->t1 >= c->t0)
+        perf_add(LKL_PERF_PRE, run->t1 - c->t0);
+    if (c->kind == VC_PFAULT || c->kind == VC_FAULT) {
+        __atomic_fetch_add(&fault_perf[0], 1, __ATOMIC_RELAXED);
+        if (c->t0 && run->t1 >= c->t0)
+            __atomic_fetch_add(&fault_perf[1], run->t1 - c->t0, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&fault_perf[2], run->t2 - run->t1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&fault_perf[3], t3 - run->t2, __ATOMIC_RELAXED);
+    }
+    perf_add(LKL_PERF_EXT, run->t2 - run->t1);
+    perf_add(LKL_PERF_POST, t3 - run->t2);
+    if (lkl_external_task_acct_stamps(kt->handle, &ks) == 0 && ks.acquired >= ks.enter && ks.released >= ks.acquired &&
+        ks.enter != 0 && ks.released != 0) {
+        perf_add(LKL_PERF_LEASE_WAIT, ks.acquired - ks.enter);
+        perf_add(LKL_PERF_LINUX, ks.released - ks.acquired);
+    } else {
+        ks.enter = ks.acquired = ks.released = 0;
+    }
+    {
+        u64 st[LKL_SCLAT_OUT];
+        int got = __atomic_load_n(&sclat_on, __ATOMIC_RELAXED) && c->kind == VC_SYSCALL && c->t0 && lkl_external_task_sclat_get(kt->handle, st);
+
+        if (c->t0 && t3 >= c->t0)
+            sys_record(c, t3 - c->t0, ks.acquired - ks.enter, ks.released - ks.acquired, run->t2 - run->t1, t3, got ? st[6] : 0, got && st[6] != 0 && ks.released != 0);
+        if (got && st[7] && ks.released != 0 && run->t1 >= c->t0 && ks.enter >= run->t1 && st[5] <= ks.released && ks.released <= run->t2 && run->t2 <= t3)
+            sclat_record(c, run, &ks, t3, st);
+    }
+}
+
+/* Native user time (plan 5 Scheduling): the thread's td_uticks advance only in user mode, so the delta since the previous
+ * note is the user time of the Linux task since then.  Noted here without the lease (one atomic add in the kernel overlay), charged into utime under
+ * the lease at the next entry OR by the kernel's cputime poll (lkl_vec_sample_user_time, only for tasks with an armed CPU-time timer).  Off when the loader
+ * reports no td_uticks or no tick length.  The first note of a task only takes the baseline.
+ *
+ * The baseline (kt->reserved[0]: bit 32 = taken, low 32 = the last noted td_uticks) advances by compare-and-swap and only FORWARD, and the delta is noted by
+ * the caller that won the swap: the endpoint thread's entry and the lease thread's poll can run at the same instant and every tick is still counted exactly once
+ * (a loser re-reads the new baseline; a stale reading that is not ahead of it notes nothing). */
+void
+vec_note_user_time(void *td, struct lkl_ktask *kt)
+{
+    u32 tick_ns = VK->k_UTICK_NS;
+    u32 now;
+    u64 old;
+
+    if (VK->thread_td_uticks == LKL_KABI_ABSENT || tick_ns == 0)
+        return;
+    now = FLD32(td, VK->thread_td_uticks);
+    for (;;) {
+        s32 delta;
+
+        old = __atomic_load_n(&kt->reserved[0], __ATOMIC_ACQUIRE);
+        delta = (s32)(now - (u32)old);
+        if ((old >> 32) != 0 && delta <= 0)
+            return;                                         /* nothing new, or a reading older than the baseline */
+        if (__atomic_compare_exchange_n(&kt->reserved[0], &old, ((u64)1 << 32) | now, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if ((old >> 32) != 0)
+                lkl_external_task_note_user_ns(kt->handle, (u64)(u32)delta * tick_ns);
+            return;
+        }
+    }
+}
+
+static lkl_u32 vec_vcpus = 1;
+
+void
+lkl_vec_set_vcpus(lkl_u32 n)
+{
+    __atomic_store_n(&vec_vcpus, n ? n : 1, __ATOMIC_RELAXED);
+}
+
+lkl_u32
+lkl_vec_host_vcpu(void *td)
+{
+    u32 n = __atomic_load_n(&vec_vcpus, __ATOMIC_RELAXED), cpu;
+
+    if (n <= 1 || td == NULL)
+        return 0;
+    cpu = FLD32(td, VK->thread_td_oncpu) & 0xffu;       /* u_char on 11.x, int on later trees: the low byte is the CPU either way (mp_maxid < 255) */
+    return cpu < n ? cpu : cpu % n;
+}
+
+void
+lkl_vec_sample_user_time(unsigned long owner, void *handle)
+{
+    void *td = (void *)owner;
+    struct lkl_ktask *kt = vec_ktask_of(td);
+
+    if (kt != NULL && kt->handle == handle)
+        vec_note_user_time(td, kt);
+}
+
+/* 1 when vec_note_user_time() would note a delta right now (the thread's user ticks moved since the baseline): an attempt that does not enter
+ * Linux must refuse, because the ordinary entry is what charges that time into utime/sum_exec_runtime before the syscall returns.  Reads
+ * only; no baseline yet or no tick source = nothing would be noted = 0. */
+int
+vec_user_time_due(void *td, struct lkl_ktask *kt)
+{
+    if (VK->thread_td_uticks == LKL_KABI_ABSENT || VK->k_UTICK_NS == 0)
+        return 0;
+    {
+        u64 base = __atomic_load_n(&kt->reserved[0], __ATOMIC_ACQUIRE);
+
+        return (base >> 32) != 0 && (s32)(FLD32(td, VK->thread_td_uticks) - (u32)base) > 0;
+    }
+}
+
+struct vec_lc {
+    void *td;
+    struct lkl_ktask *kt;
+    long action;
+    struct lkl_vec_regs *regs;
+    int hr;
+};
+
+static void
+vec_lc_fn(void *arg)
+{
+    struct vec_lc *l = arg;
+
+    l->hr = vec_ops->lifecycle(l->td, l->kt, l->action, l->regs);
+}
+
+/* Rare-path diagnostic into the log ring (first few only): "core: vec unresumable fault pid= tid= addr= kind= err=". */
+static void
+vec_log_unresumable(void *td, struct lkl_ktask *kt, struct vec_call *c, long action)
+{
+    static u32 logged;
+    char line[160];
+    unsigned n = 0, i, k;
+    const char *pre = "core: vec unresumable fault";
+    struct { const char *name; u64 v; int neg; } f[5];
+    (void)td;
+
+    if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) >= 8)
+        return;
+    f[0].name = " tgid="; f[0].v = (u64)kt->linux_tgid; f[0].neg = 0;
+    f[1].name = " tid="; f[1].v = (u64)kt->linux_tid; f[1].neg = 0;
+    f[2].name = " addr=0x"; f[2].v = c->address; f[2].neg = 2;
+    f[3].name = c->kind == VC_PFAULT ? " pf err=" : " trap err="; f[3].v = c->error_code; f[3].neg = 0;
+    f[4].name = " action=-"; f[4].v = (u64)(-action); f[4].neg = 0;
+    for (i = 0; pre[i]; i++)
+        line[n++] = pre[i];
+    for (k = 0; k < 5; k++) {
+        char d[20];
+        unsigned m = 0, base = f[k].neg == 2 ? 16 : 10;
+        u64 x = f[k].v;
+
+        for (i = 0; f[k].name[i]; i++)
+            line[n++] = f[k].name[i];
+        do {
+            d[m++] = "0123456789abcdef"[x % base];
+            x /= base;
+        } while (x != 0 && m < sizeof(d));
+        while (m != 0)
+            line[n++] = d[--m];
+    }
+    line[n++] = '\n';
+    lkl_host_log_write(line, (int)n);
+}
+
+/* Test-image-only CPU migration proof: td_oncpu is the host CPU, not Linux's UP CPU id. */
+lkl_u32
+lkl_vec_ia32_migration(const struct lkl_ktask *kt)
+{
+#if LKL_CORE_TEST
+    return __atomic_load_n(&kt->ia32_migration, __ATOMIC_RELAXED);
+#else
+    (void)kt;
+    return 0;
+#endif
+}
+
+int
+vec_handle(void *td, struct lkl_ktask *kt, struct vec_call *c)
+{
+    struct lkl_host_entry e;
+    struct vec_run run;
+    void *tf = TD_FRAME(td);
+    void *pcb = TD_PCB(td);
+    int r;
+    int pri_lent = 0;
+    long action;
+
+    if (lkl_host_is_dead()) {
+        leave_dead(td);
+        return 1;
+    }
+#if LKL_CORE_TEST
+    if (kt->ia32_process) {
+        u32 cpu = FLD32(td, VK->thread_td_oncpu);
+        u32 packed = __atomic_load_n(&kt->ia32_migration, __ATOMIC_RELAXED);
+        u32 changes = packed >> 8;
+
+        if (kt->ia32_last_cpu_plus1 && kt->ia32_last_cpu_plus1 != cpu + 1 && changes < 0xffffffu)
+            changes++;
+        kt->ia32_last_cpu_plus1 = cpu + 1;
+        packed = (changes << 8) | (packed & 255u) | (cpu < 8 ? 1u << cpu : 0);
+        __atomic_store_n(&kt->ia32_migration, packed, __ATOMIC_RELAXED);
+    }
+#endif
+    run.c = c;
+    run.kt = kt;
+    run.t1 = run.t2 = 0;
+    if (vec_trace_on() && (c->kind == VC_PFAULT || c->kind == VC_FAULT)) {      /* remembered for the FAULT record of a fatal fault */
+        kt->fault_addr = c->address;
+        kt->fault_trap = c->kind == VC_PFAULT ? 14 : c->trap_number;
+        kt->fault_valid = 1;
+    }
+    if (lkl_vec_perf_on() && c->kind != VC_SYSCALL)
+        c->t0 = perf_tsc();            /* only lkl_dispatch stamps its own t0; the other creators leave it unset */
+    vec_note_user_time(td, kt);
+    if (lkl_host_pri_hook != NULL) {
+        if (__atomic_load_n(&kt->pri_slept, __ATOMIC_RELAXED))
+            (void)lkl_host_pri_hook(td, LKL_PRI_ROLE_LEAK);       /* a self-lend of the previous entry was never ended: end it and count it */
+        pri_lent = lkl_host_pri_hook(td, LKL_PRI_ROLE_ENTRY);     /* the target's priority policy for the thread that runs Linux (default none) */
+    }
+    __atomic_store_n(&kt->in_entry, 1, __ATOMIC_SEQ_CST);
+    r = lkl_host_entry_run(&e, vec_entry_fn, &run);
+    lkl_host_stack_set(0, 0);               /* also after a DEAD/exit unwind */
+    if (lkl_host_pri_hook != NULL && (pri_lent || __atomic_load_n(&kt->pri_slept, __ATOMIC_RELAXED)))
+        (void)lkl_host_pri_hook(td, LKL_PRI_ROLE_LEAVE);          /* end the lend (the entry's, or the thread's own before a lease sleep) on every path that returns here (the DEAD / EXIT unwinds too) */
+    __atomic_store_n(&kt->in_entry, 0, __ATOMIC_SEQ_CST);
+    /* A Linux signal wake that arrived while Linux was running this task could not be signalled (a pending BSD signal
+     * would spin the PCATCH sleeps of the frame): make it pending now, the user boundary delivers it. */
+    if (__atomic_exchange_n(&kt->kick_pending, 0, __ATOMIC_SEQ_CST))
+        vec_send_kick(td);
+    if (r == LKL_HOST_ENTRY_DEAD) {
+        leave_dead(td);
+        return 1;
+    }
+    action = r == LKL_HOST_ENTRY_EXIT ? LKL_EXT_USER_EXIT : c->action;
+    /* The core went DEAD (and its lease was quiesced) between the check above and this entry's lease acquisition: Linux refused the entry with -EPERM
+     * (the quiesced lease's -1) instead of unwinding the frame.  That is the teardown, not a fault Linux could not answer: leave like the DEAD unwind
+     * (no SIGKILL queued into a stopped Linux, no resume of a user image).  Seen in the ring of the m3bint11 Wayland run as
+     * "vec unresumable fault ... pf err=4 action=-1" right after process_exit. */
+    if (action < 0 && lkl_host_is_dead()) {
+        leave_dead(td);
+        return 1;
+    }
+
+    if (c->kind == VC_SEGEMU) {
+        if (action == LKL_EXT_USER_SEGEMU_DECLINED || action < 0) {   /* Linux changed nothing (or could not run): the caller runs the ordinary fault path */
+            if (action < 0)
+                VEC_STAT(ext_errors);
+            VEC_STAT(segemu_declined);
+            return 2;
+        }
+        if (action == 0)
+            VEC_STAT(segemu_done);
+    }
+
+    if (action < 0 && (c->kind == VC_PFAULT || c->kind == VC_FAULT)) {
+        /* A fault Linux could not answer (not a signal, not a mapping: e.g. -ENODEV, the mm has no native projection because the native side
+         * of an exec failed).  Resuming user mode at the same rip refaults at once, for ever (186k faults/s on the slot2 snap hook).  There is no
+         * user image to run: end the task the Linux way - queue SIGKILL, let Linux run its exit-to-user work, which ends in the EXIT lifecycle
+         * action (vec_kill_resume).  If that already happened and the thread still cannot make progress, end the FreeBSD process. */
+        VEC_STAT(ext_errors);
+        vec_log_unresumable(td, kt, c, action);
+        if (!__atomic_load_n(&kt->killed, __ATOMIC_ACQUIRE))
+            return vec_kill_resume(td, kt);
+        VI->exit1(td, 0, 9);
+        return 1;
+    }
+    if (action < 0) {                       /* no user image can resume: report the Linux errno */
+        VEC_STAT(ext_errors);
+        c->regs.rax = (u64)action;
+    } else if (action > 0) {
+        if (action > LKL_EXT_USER_FORK_CHILD) {
+            VEC_STAT(ext_errors);           /* DEFER_* never occur with synchronous projection */
+            c->regs.rax = (u64)(-(long long)LKL_VEC_ENOSYS_LINUX);
+        } else {
+            VEC_STAT(lifecycle);
+            if (vec_ops != NULL && vec_ops->lifecycle != NULL) {
+                /* In an entry frame: the hooks call into Linux outside any other frame, and a thread unwound by DEAD without one
+                 * parks for good (host_dead_unwind), never exits, and keeps its process (and the teardown) alive forever. */
+                struct lkl_host_entry le;
+                struct vec_lc lc;
+                int hr, lr;
+
+                lc.td = td; lc.kt = kt; lc.action = action; lc.regs = &c->regs; lc.hr = 0;
+                lr = lkl_host_entry_run(&le, vec_lc_fn, &lc);
+                lkl_vec_pri_end(kt);                /* the lifecycle hooks sleep on the lease too (fork / clone / exit): this frame runs after the main entry's LEAVE */
+                if (lr == LKL_HOST_ENTRY_DEAD) {
+                    lkl_host_stack_set(0, 0);
+                    leave_dead(td);
+                    return 1;
+                }
+                hr = lc.hr;
+
+                if (hr == LKL_VEC_NORETURN)
+                    return 1;
+                if (hr == LKL_VEC_DONE)
+                    return 0;
+            } else if (action == LKL_EXT_USER_EXIT) {
+                VI->exit1(td, 0, 0);        /* default policy: the task is gone, so is its thread */
+                return 1;
+            } else {
+                VEC_STAT(ext_errors);
+                c->regs.rax = (u64)(-(long long)LKL_VEC_ENOSYS_LINUX);
+            }
+        }
+    }
+    (void)lkl_vec_regs_to_tf(tf, pcb, &c->regs, kt->ia32_process);
+    if (run.t2 != 0)
+        vec_perf_record(kt, c, &run);
+    /* FreeBSD SIGKILL arrived while Linux ran this task but not while it slept (the sleep hook saw nothing): left alone the
+     * user boundary would sigexit the BSD process with the Linux task still alive.  Queue the Linux SIGKILL now and let
+     * Linux run its exit-to-user work, which ends in the EXIT lifecycle action. */
+    if (vec_dying(td) && !__atomic_load_n(&kt->killed, __ATOMIC_ACQUIRE))
+        return vec_kill_resume(td, kt);
+    return 0;
+}
+
+/* ---- the sysent entry ------------------------------------------------------------------------- */
+
+/* int80 always uses Linux's ia32 table, independently of the process ELF class.
+ * Tag only the transport number; Linux removes the tag before seccomp/ptrace. */
+int
+vec_int80(void *td, struct lkl_ktask *kt, void *tf)
+{
+    struct vec_call c;
+    u64 nr = TF64(tf, tf_rax) & 0xffffffffull;
+    u64 priv = LKL_NR_IA32_TAG | nr;
+    u64 trace_t0 = 0;
+    int left;
+    VEC_STAT(int80_served);
+    if (TF64(tf, tf_cs) != VK->k_UCODESEL)
+        VEC_STAT(compat_syscalls);
+    c.kind = VC_SYSCALL;
+    c.t0 = __atomic_load_n(&perf_enabled, __ATOMIC_RELAXED) ? perf_tsc() : 0;
+    c.action = 0;
+    lkl_vec_regs_from_tf(tf, TD_PCB(td), priv, &c.regs);
+    c.regs.rax = priv;                          /* the image's rax is the number Linux runs; the arguments stay in ebx/ecx/edx where Linux reads them */
+    if (vec_trace_on()) {
+        trace_t0 = vec_trace_tsc();
+        kt->fault_valid = 0;
+    }
+    left = vec_handle(td, kt, &c);
+    if (!left && (u32)c.regs.rax == (u32)-LKL_VEC_ENOSYS_LINUX)
+        VEC_STAT(int80_enosys);
+    if (trace_t0 != 0) {
+        int noret = left || ((nr == 11 || nr == 358) && (s32)c.regs.rax >= 0);
+        vec_trace_syscall(kt, (u32)nr, trace_t0,
+            noret ? 0 : (s32)c.regs.rax,
+            LKL_TRACE_FLAG_IA32 | (noret ? LKL_TRACE_FLAG_NORETURN : 0));
+    }
+    return LKL_VEC_EJUSTRETURN;
+}
+
+static lkl_u32 ept_track;      /* LKL_EPT_PROBE: record the last syscall of every endpoint (lkl_vec_ept_track_enable) */
+
+void
+lkl_vec_ept_track_enable(int on)
+{
+    __atomic_store_n(&ept_track, on != 0, __ATOMIC_RELAXED);
+}
+
+static inline void
+ept_begin(struct lkl_ktask *kt, const struct lkl_vec_regs *r)
+{
+    kt->ept_nr = r->orig_rax;
+    kt->ept_a0 = r->rdi;
+    kt->ept_a1 = r->rsi;
+    kt->ept_a2 = r->rdx;
+    kt->ept_fast = 0;
+    kt->ept_start_tsc = perf_tsc();
+    __atomic_store_n(&kt->ept_entries, kt->ept_entries + 1, __ATOMIC_RELAXED);
+}
+
+static inline void
+ept_end(struct lkl_ktask *kt, lkl_u32 fast)
+{
+    kt->ept_fast = fast;
+    __atomic_store_n(&kt->ept_end_tsc, perf_tsc(), __ATOMIC_RELAXED);
+}
+
+int
+lkl_dispatch(void *td, void *uap)
+{
+    struct lkl_ktask *kt = vec_ktask_of(td);
+    struct vec_call c;
+    void *tf = TD_FRAME(td);
+    u64 t_trace = 0, nr_trace = 0;
+
+    (void)uap;
+    VEC_STAT(syscalls);
+    if (!vec_usable(kt)) {
+        VEC_STAT(no_task);
+        TF64(tf, tf_rax) = (u64)(-(long long)LKL_VEC_ENOSYS_LINUX);
+        __atomic_fetch_or(&FLD32(TD_PCB(td), VK->pcb_pcb_flags), VK->k_PCB_FULL_IRET, __ATOMIC_RELAXED);
+        return LKL_VEC_EJUSTRETURN;
+    }
+    if (TF64(tf, tf_cs) != VK->k_UCODESEL || vec_entry_is_int80(tf))
+        return vec_int80(td, kt, tf);
+    c.kind = VC_SYSCALL;
+    c.t0 = __atomic_load_n(&perf_enabled, __ATOMIC_RELAXED) ? perf_tsc() : 0;
+    lkl_vec_regs_from_tf(tf, TD_PCB(td), TF64(tf, tf_rax), &c.regs);
+    if (__builtin_expect(__atomic_load_n(&ept_track, __ATOMIC_RELAXED), 0))
+        ept_begin(kt, &c.regs);
+    lkl_prof(LKL_PROF_SYS_ENTER, (u64)(unsigned long)kt, c.regs.orig_rax | ((c.regs.rsi & 0xffff) << 16));      /* arg: nr | (rsi << 16): the futex op */
+    c.action = 0;
+    /* The numbers from LKL_NR_PRIVATE_BASE up are the core's own (the i386-ABI calls it generates above); a user `syscall` can never reach them. */
+    if (__builtin_expect(c.regs.rax >= LKL_NR_PRIVATE_BASE, 0))
+        c.regs.rax = c.regs.orig_rax = 0xffffffffull;
+    if (c.regs.orig_rax == 0)
+        VEC_STAT(syscall_read0);
+    /* LKL_BOOT_F_TRACE (default off: this branch is the whole cost): stamp the entry; a syscall also ends the "last fault" window
+     * (a fault signal is attributed to a native fault only if no syscall ran in between). */
+    if (vec_trace_on()) {
+        t_trace = vec_trace_tsc();
+        nr_trace = c.regs.orig_rax;                         /* a successful execve overwrites the registers with the new image's start */
+        kt->fault_valid = 0;
+    }
+    /* Raw time fast table (vec_fast.c): served without the Linux lease, or refused with everything untouched.  Excluded from
+     * LKL_BOOT_F_PERF phase timing (they are not entries into Linux). */
+    switch (vec_fast_try(td, kt, &c.regs)) {
+    case VF_DONE:
+        (void)lkl_vec_regs_to_tf(tf, TD_PCB(td), &c.regs, kt->ia32_process);
+        if (__builtin_expect(__atomic_load_n(&ept_track, __ATOMIC_RELAXED), 0))
+            ept_end(kt, 1);
+        if (t_trace != 0)
+            vec_trace_syscall(kt, (lkl_u32)nr_trace, t_trace, (lkl_s64)c.regs.rax, LKL_TRACE_FLAG_FAST);
+        return LKL_VEC_EJUSTRETURN;
+    case VF_DEAD:
+        leave_dead(td);                 /* does not return in the kernel */
+        return LKL_VEC_EJUSTRETURN;
+    default:
+        break;
+    }
+    {
+        int left = vec_handle(td, kt, &c);
+
+        if (t_trace != 0) {
+            u64 nr = nr_trace;
+            /* A thread that left (exit) or a successful execve (the OLD image never sees a return: the registers are the new
+             * image's start) has no result: flagged, value 0 - never an invented return value. */
+            int nret = left || ((nr == 59 || nr == 322) && (long long)c.regs.rax >= 0);
+
+            vec_trace_syscall(kt, (lkl_u32)nr, t_trace, nret ? 0 : (lkl_s64)c.regs.rax, nret ? LKL_TRACE_FLAG_NORETURN : 0);
+        }
+    }
+    if (__builtin_expect(__atomic_load_n(&ept_track, __ATOMIC_RELAXED), 0))
+        ept_end(kt, 0);
+    lkl_prof(LKL_PROF_SYS_EXIT, (u64)(unsigned long)kt, c.regs.orig_rax | (c.regs.rax << 32));                    /* arg: nr | (result << 32) */
+    return LKL_VEC_EJUSTRETURN;
+}
+
+void
+lkl_vec_kick(struct lkl_ktask *kt)
+{
+    if (kt == NULL || kt->td == NULL)
+        return;
+    /* Dekker with vec_handle: publish the wake, then look at in_entry; the frame end clears in_entry, then looks at the
+     * wake.  One of the two always sends the signal. */
+    __atomic_store_n(&kt->kick_pending, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&kt->in_entry, __ATOMIC_SEQ_CST)) {
+        VEC_STAT(kicks_deferred);
+        return;
+    }
+    vec_send_kick(kt->td);
+}
+
+void
+lkl_vec_kick_notifier(void *opaque)
+{
+    lkl_vec_kick((struct lkl_ktask *)opaque);
+}
+
+int
+lkl_vec_sleep_priority(void)
+{
+    void *td = vec_curthread();
+    struct lkl_ktask *kt;
+
+    if (td == NULL)
+        return 0;
+    kt = vec_ktask_of(td);
+    if (kt == NULL || !__atomic_load_n(&kt->in_entry, __ATOMIC_RELAXED) || __atomic_load_n(&kt->killed, __ATOMIC_RELAXED))
+        return 0;
+    if (vec_other_pending(td) || vec_single_exit(td))   /* PCATCH would return EINTR forever: delivered at the user boundary */
+        return 0;
+    return (int)VK->k_PCATCH;
+}
+
+void
+lkl_vec_sleep_interrupted(void)
+{
+    void *td = vec_curthread();
+    struct lkl_ktask *kt;
+
+    if (td == NULL)
+        return;
+    kt = vec_ktask_of(td);
+    if (kt == NULL || !__atomic_load_n(&kt->in_entry, __ATOMIC_RELAXED))
+        return;
+    VEC_STAT(sleep_eintr);
+    if (!vec_dying(td) || __atomic_exchange_n(&kt->killed, 1, __ATOMIC_ACQ_REL))
+        return;
+    VEC_STAT(sleep_kills);
+    if (vec_ops != NULL && vec_ops->kill_task != NULL)
+        vec_ops->kill_task(kt);             /* Linux SIGKILL for the group, asynchronously; the sleeps now ignore signals */
+}
+
+int
+lkl_vec_vfork_wait(void *td, struct lkl_ktask *kt, const struct lkl_vec_regs *regs)
+{
+    struct vec_call c;
+
+    if (!vec_usable(kt))
+        return 0;
+    c.kind = VC_VFORK;
+    c.regs = *regs;
+    c.action = 0;
+    return vec_handle(td, kt, &c);
+}

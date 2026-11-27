@@ -1,0 +1,320 @@
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -132,6 +132,7 @@
+ 	lkl_ext_user_copy_from_task lkl_ext_user_page_backing \
+ 	lkl_ext_user_uaccess_profile_snapshot \
+ 	lkl_ext_user_fault_profile_snapshot \
++	lkl_ext_user_native_ready_snapshot \
+ 	lkl_ext_user_page_state lkl_ext_user_vma_snapshot \
+ 	lkl_ext_user_stack_window \
+ 	lkl_ext_user_take_lifecycle lkl_ext_user_lifecycle_started \
+diff --git a/arch/lkl/include/asm/ext_user.h b/arch/lkl/include/asm/ext_user.h
+--- a/arch/lkl/include/asm/ext_user.h
++++ b/arch/lkl/include/asm/ext_user.h
+@@ -238,6 +238,15 @@
+ 	u64 max_lease_cycles;
+ };
+ int lkl_ext_user_fault_profile_snapshot(struct lkl_ext_user_fault_profile *out);
++
++/* Optional native-only access-ready shortcut; existing profile ABIs unchanged.
++ * Counters are updated under the CPU lease; snapshots may straddle a fault.
++ */
++struct lkl_ext_user_native_ready_profile {
++	u64 hits, misses;
++};
++int lkl_ext_user_native_ready_snapshot(
++	struct lkl_ext_user_native_ready_profile *out);
+ long lkl_ext_user_strncpy_from_user(char *dst, const char __user *src,
+ 				    long count);
+ long lkl_ext_user_strnlen_user(const char __user *src, long count);
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -41,6 +41,15 @@
+ #include <asm/thread_info.h>
+ #include <asm/page.h>
+ #include <asm/vmalloc.h>
++
++#ifndef LKL_EXT_USER_NATIVE_READY
++#define LKL_EXT_USER_NATIVE_READY 0
++#endif
++#if LKL_EXT_USER_NATIVE_READY
++#include <linux/memcontrol.h>
++#include <asm/mmu_context.h>
++#include "native_ready.h"
++#endif
+ 
+ extern long populate_vma_page_range(struct vm_area_struct *vma,
+ 				    unsigned long start, unsigned long end,
+@@ -4841,8 +4850,14 @@
+ 	return error;
+ }
+ 
++struct lkl_ext_user_native_access {
++	struct vm_area_struct *vma;
++	u32 error_code;
++	bool ready;
++};
++
+ static bool lkl_ext_user_fault_pte_present(struct mm_struct *mm,
+-	unsigned long address);
++	unsigned long address, struct lkl_ext_user_native_access *access);
+ 
+ /* Populate every accessible VMA touching an owned native page, never just
+  * the VMA of the Linux fault that happened to enter it first.
+@@ -4867,7 +4882,7 @@
+ 		if (missing)
+ 			for (cursor = start; cursor < end; cursor += PAGE_SIZE)
+ 				if (cursor != fault_page &&
+-				    !lkl_ext_user_fault_pte_present(mm, cursor))
++				    !lkl_ext_user_fault_pte_present(mm, cursor, NULL))
+ 					*missing |= BIT((cursor - base) >> PAGE_SHIFT);
+ 		populated = populate_vma_page_range(vma, start, end, NULL);
+ 		if (populated != (end - start) >> PAGE_SHIFT) {
+@@ -4920,7 +4935,7 @@
+ 			unsigned long address = block + slot * PAGE_SIZE;
+ 			struct lkl_ext_user_projection op;
+ 
+-			if (!lkl_ext_user_fault_pte_present(mm, address) ||
++			if (!lkl_ext_user_fault_pte_present(mm, address, NULL) ||
+ 			    lkl_ext_user_lookup_projection(mm, address, &op) ||
+ 			    op.kind != LKL_EXT_USER_PROJECT_MAP ||
+ 			    !(op.prot & LKL_EXT_USER_PROT_EXEC))
+@@ -5532,7 +5547,7 @@
+ 
+ 
+ static bool lkl_ext_user_fault_pte_present(struct mm_struct *mm,
+-	unsigned long address)
++	unsigned long address, struct lkl_ext_user_native_access *access)
+ {
+ 	spinlock_t *ptl;
+ 	pgd_t *pgd;
+@@ -5540,8 +5555,14 @@
+ 	pud_t *pud;
+ 	pmd_t *pmd;
+ 	pte_t *ptep;
++	pte_t pte;
+ 	bool present;
+ 
++	(void)access;
++#if LKL_EXT_USER_NATIVE_READY
++	if (access)
++		access->ready = false;
++#endif
+ 	pgd = pgd_offset(mm, address);
+ 	if (pgd_none(*pgd) || pgd_bad(*pgd))
+ 		return false;
+@@ -5557,7 +5578,25 @@
+ 	ptep = pte_offset_map_lock(mm, pmd, address, &ptl);
+ 	if (!ptep)
+ 		return false;
+-	present = pte_get_bits(ptep_get(ptep), _PAGE_PRESENT);
++	pte = ptep_get(ptep);
++	present = pte_get_bits(pte, _PAGE_PRESENT);
++#if LKL_EXT_USER_NATIVE_READY
++	/* Reuse this PTL and snapshot. Unknown tracking modes and non-normal
++	 * pages must still enter Linux MM, even if raw permission bits match.
++	 */
++	if (access && !IS_ENABLED(CONFIG_MEM_SOFT_DIRTY) &&
++	    !IS_ENABLED(CONFIG_NUMA_BALANCING) && !IS_ENABLED(CONFIG_LRU_GEN) &&
++	    lkl_ext_user_native_ready_bits(pte_val(pte) & ~PAGE_MASK,
++		access->vma->vm_flags, access->error_code) &&
++	    arch_vma_access_permitted(access->vma,
++		access->error_code & LKL_EXT_USER_PF_WRITE,
++		access->error_code & LKL_EXT_USER_PF_INSTRUCTION, false) &&
++	    !task_in_memcg_oom(current) && pfn_valid(pte_pfn(pte))) {
++		struct page *page = vm_normal_page(access->vma, address, pte);
++
++		access->ready = page && !PageReserved(page) && !PageHWPoison(page);
++	}
++#endif
+ 	pte_unmap_unlock(ptep, ptl);
+ 	return present;
+ }
+@@ -5599,7 +5638,7 @@
+ 		if (!vma)
+ 			goto bad_area_unlocked;
+ 	}
+-	if (lkl_ext_user_fault_pte_present(mm, address))
++	if (lkl_ext_user_fault_pte_present(mm, address, NULL))
+ 		signal_error_code |= LKL_EXT_USER_PF_PRESENT;
+ 	signal_code = SEGV_ACCERR;
+ 	if ((error_code & LKL_EXT_USER_PF_WRITE) && !(vma->vm_flags & VM_WRITE))
+@@ -5793,6 +5832,24 @@
+ 	return 0;
+ }
+ 
++#if LKL_EXT_USER_NATIVE_READY
++static struct lkl_ext_user_native_ready_profile lkl_native_ready_profile;
++#endif
++
++int lkl_ext_user_native_ready_snapshot(
++	struct lkl_ext_user_native_ready_profile *out)
++{
++	if (!out)
++		return -EINVAL;
++#if LKL_EXT_USER_NATIVE_READY
++	out->hits = READ_ONCE(lkl_native_ready_profile.hits);
++	out->misses = READ_ONCE(lkl_native_ready_profile.misses);
++	return 0;
++#else
++	return -EOPNOTSUPP;
++#endif
++}
++
+ static long lkl_ext_user_page_fault_common(struct lkl_external_task *task,
+ 	u64 address, u32 error_code, struct lkl_ext_user_regs *regs,
+ 	bool native_retry)
+@@ -5808,6 +5865,9 @@
+ 	int error;
+ 	u64 fault_entry, fault_lease = 0;
+ 	const char *fault_stage = "pre_fault";
++#if LKL_EXT_USER_NATIVE_READY
++	struct lkl_ext_user_native_access native_access = {0};
++#endif
+ 
+ 	if (!task || !regs || error_code & ~(LKL_EXT_USER_PF_PRESENT |
+ 	    LKL_EXT_USER_PF_WRITE | LKL_EXT_USER_PF_USER |
+@@ -5863,7 +5923,15 @@
+ 		if (!vma)
+ 			goto bad_area_unlocked;
+ 	}
+-	if (lkl_ext_user_fault_pte_present(mm, address))
++#if LKL_EXT_USER_NATIVE_READY
++	native_access.vma = vma;
++	native_access.error_code = error_code;
++	if (lkl_ext_user_fault_pte_present(mm, address,
++	    native_retry && !(fault_flags & FAULT_FLAG_TRIED) ?
++		&native_access : NULL))
++#else
++	if (lkl_ext_user_fault_pte_present(mm, address, NULL))
++#endif
+ 		signal_error_code |= LKL_EXT_USER_PF_PRESENT;
+ 	signal_code = SEGV_ACCERR;
+ 	if ((error_code & LKL_EXT_USER_PF_WRITE) && !(vma->vm_flags & VM_WRITE))
+@@ -5875,6 +5943,21 @@
+ 	    LKL_EXT_USER_PF_INSTRUCTION)) &&
+ 	    !(vma->vm_flags & (VM_READ | VM_EXEC)))
+ 		goto bad_area;
++#if LKL_EXT_USER_NATIVE_READY
++	/* Count only initial, VMA-validated native retries. A Linux retry
++	 * keeps its normal handler and is not counted as a second attempt.
++	 */
++	if (native_retry && !(fault_flags & FAULT_FLAG_TRIED)) {
++		if (native_access.ready) {
++			++lkl_native_ready_profile.hits;
++			/* Preserve handle_mm_fault's task-state normalization. */
++			__set_current_state(TASK_RUNNING);
++			mmap_read_unlock(mm);
++			goto project;
++		}
++		++lkl_native_ready_profile.misses;
++	}
++#endif
+ 	mm->context.ext_user->fault_rehome_deferrable = true;
+ 	{
+ 		/* mmap_lock may be dropped on return: read vma before. */
+diff --git a/tools/lkl/include/lkl_external_task.h b/tools/lkl/include/lkl_external_task.h
+--- a/tools/lkl/include/lkl_external_task.h
++++ b/tools/lkl/include/lkl_external_task.h
+@@ -49,6 +49,16 @@
+ 	uint64_t project_calls, project_cycles, max_lease_cycles;
+ };
+ int lkl_ext_user_fault_profile_snapshot(struct lkl_ext_user_fault_profile *out);
++
++#define LKL_EXT_USER_NATIVE_READY_PROFILE_DECLARED 1
++/* Optional, memory-only native retry eligibility counters. The snapshot
++ * returns -LKL_EOPNOTSUPP when the kernel shortcut is compiled out.
++ */
++struct lkl_ext_user_native_ready_profile {
++	uint64_t hits, misses;
++};
++int lkl_ext_user_native_ready_snapshot(
++	struct lkl_ext_user_native_ready_profile *out);
+ 
+ /*
+  * Canonical, non-executable MAP_SHARED capabilities, not guest addresses.
+diff --git a/Documentation/lkl/lkl.txt b/Documentation/lkl/lkl.txt
+--- a/Documentation/lkl/lkl.txt
++++ b/Documentation/lkl/lkl.txt
+@@ -566,3 +566,33 @@
+ sysctl, SLAB/SLUB, etc. LKL behaves like any arch port, implementing the arch
+ level operations requested by the Linux kernel. LKL also offers a host interface
+ so that support for multiple hosts can be implemented.
++
++
++External-user native projection-only faults
++==========================================
++
++The experimental LKL_EXT_USER_NATIVE_READY compiler knob defaults to zero.
++Enable with KCFLAGS=-DLKL_EXT_USER_NATIVE_READY=1 alongside the usual kernel
++flags. It only shortcuts native-retry faults whose ordinary Linux PTE already
++grants the requested access and has the required accessed/dirty state. COW
++writes, old/clean PTEs requiring updates, special mappings, unsupported tracking
++modes and uncertain cases retain handle_mm_fault.
++
++The shortcut reuses the presence-check PTL and never projects ahead. VMA and
++architecture permission checks remain mandatory. The ordinary projection,
++rehome, queue, generation and invalidation paths remain unchanged.
++
++lkl_ext_user_native_ready_snapshot returns memory-only hit/miss counters, or
++-EOPNOTSUPP when compiled out. A hit means the shortcut was selected, not that
++the later projection succeeded. Misses count initial VMA-validated passes of
++native-retry invocations which keep handle_mm_fault. Linux VM_FAULT_RETRY loops
++are not counted a second time. These are not unique-page or child-age counts.
++Snapshots can straddle an increment and do not acquire the CPU lease.
++
++The optional supervisor kernel_native_ready_profile record is emitted by its
++existing periodic dump, never from the kernel fault path. The separate
++capability preserves the existing fault-profile and phase-snapshot ABI sizes.
++The host report also requires -DLKL_EXT_USER_NATIVE_READY=1 in its compiler
++flags; without it the new dump code is compiled out.
++Projection-only hits do not call handle_mm_fault's generic fault accounting;
++the existing native fault-profile calls/project counters still include them.
+diff --git a/arch/lkl/kernel/ext_user/native_ready.h b/arch/lkl/kernel/ext_user/native_ready.h
+new file mode 100644
+--- /dev/null
++++ b/arch/lkl/kernel/ext_user/native_ready.h
+@@ -0,0 +1,41 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef LKL_EXT_USER_NATIVE_READY_H
++#define LKL_EXT_USER_NATIVE_READY_H
++
++/* Only scalar permission/state tests: the caller owns the mmap lock and PTL.
++ * NEWPAGE/NEWPROT describe pending native bookkeeping, not Linux permissions;
++ * the unchanged projection path must still drain that bookkeeping.
++ */
++static inline bool lkl_ext_user_native_ready_bits(unsigned long bits,
++	unsigned long vm_flags, unsigned int error_code)
++{
++	const unsigned long known = _PAGE_PRESENT | _PAGE_NEWPAGE |
++		_PAGE_NEWPROT | _PAGE_RW | _PAGE_USER | _PAGE_ACCESSED | _PAGE_DIRTY;
++	const unsigned long required = _PAGE_PRESENT | _PAGE_USER | _PAGE_ACCESSED;
++	const unsigned long excluded = VM_SPECIAL | VM_HUGETLB | VM_UFFD_MISSING |
++		VM_UFFD_WP | VM_UFFD_MINOR | VM_LOCKED | VM_LOCKONFAULT | VM_SYNC |
++		VM_ARCH_1;
++	const unsigned int allowed = LKL_EXT_USER_PF_PRESENT |
++		LKL_EXT_USER_PF_WRITE | LKL_EXT_USER_PF_USER |
++		LKL_EXT_USER_PF_INSTRUCTION;
++
++	if ((error_code & ~allowed) || !(error_code & LKL_EXT_USER_PF_USER) ||
++	    (vm_flags & excluded) || (bits & ~known) ||
++	    (bits & required) != required)
++		return false;
++	if (error_code & LKL_EXT_USER_PF_WRITE) {
++		/* A writable VMA does not grant a write through a COW PTE. */
++		if ((error_code & LKL_EXT_USER_PF_INSTRUCTION) ||
++		    !(vm_flags & VM_WRITE) ||
++		    (bits & (_PAGE_RW | _PAGE_DIRTY)) != (_PAGE_RW | _PAGE_DIRTY))
++			return false;
++	} else if (error_code & LKL_EXT_USER_PF_INSTRUCTION) {
++		if (!(vm_flags & VM_EXEC))
++			return false;
++	} else if (!(vm_flags & (VM_READ | VM_EXEC))) {
++		return false;
++	}
++	return true;
++}
++
++#endif

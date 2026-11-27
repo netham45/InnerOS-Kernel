@@ -1,0 +1,413 @@
+diff --git a/arch/lkl/include/asm/cpu_acct.h b/arch/lkl/include/asm/cpu_acct.h
+index 1383f18..ef8c56f 100644
+--- a/arch/lkl/include/asm/cpu_acct.h
++++ b/arch/lkl/include/asm/cpu_acct.h
+@@ -265,9 +265,15 @@ enum lkl_cpu_acct_phase {
+ 					 * page_count 0 (put skipped) */
+ 	LKL_CPU_ACCT_PH_TRIP_PTEREF0,	/* PTE installed for a page with
+ 					 * page_count 0 */
++	/* patch 0322 */
++	LKL_CPU_ACCT_PH_KTHREAD_COURTESY, /* kernel thread slept at cond_resched
++					 * to let blocked lease waiters in
++					 * (wall: slept; aux: waiters) */
++	LKL_CPU_ACCT_PH_CLONE_QALLOC,	/* fork: anonymous quartet allocation
++					 * (aux: 0) */
+ 	LKL_CPU_ACCT_PH_COUNT
+ };
+-#define LKL_CPU_ACCT_PH_SLOTS 40
++#define LKL_CPU_ACCT_PH_SLOTS 48
+ struct lkl_cpu_acct_phases {
+ 	u64 version;
+ 	u64 count[LKL_CPU_ACCT_PH_SLOTS];
+@@ -425,6 +431,8 @@ extern u64 lkl_cpu_acct_pte_total;
+  * by the distance to the next such point instead of the end of the hold.
+  */
+ void lkl_cpu_poll_irqs(void);
++bool lkl_cpu_kthread_courtesy_due(void);
++void lkl_cpu_kthread_courtesy_done(u64 slept_tsc, unsigned int waiters);
+ void lkl_cpu_spin_configure(unsigned int max_spinners, unsigned long long window_tsc);
+ /* Charge the lease owner's time slice since the last slice to @prev. */
+ void lkl_cpu_acct_seg_switch(struct task_struct *prev, u64 now, int override);
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+index c829dca..20e8799 100644
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -1440,6 +1440,43 @@ void lkl_cpu_poll_irqs(void)
+ 	run_irqs();
+ }
+ 
++/*
++ * Kernel-thread courtesy (patch 0322).  The CPU lease is work-conserving: while
++ * any Linux task is runnable the lease is never released, so a guest syscall
++ * thread blocked in lkl_cpu_get() waits for every background kernel thread
++ * (kcompactd, kswapd, ksoftirqd, jbd2, kworkers) to go idle first.  F190 held
++ * the lease for 48 s in >0.66 ms holds, a third of that by such threads.
++ *
++ * At a cond_resched() (sleepable, no spinlock held) a kernel thread that has
++ * kept the lease for LKL_CPU_COURTESY_TSC cycles while host threads are blocked
++ * on it sleeps briefly instead: with no runnable task the scheduler idles, the
++ * lease is released and the oldest waiter enters.  Never applies to host
++ * (syscall) tasks.  The sleep is bounded and only paid while a waiter exists.
++ */
++#define LKL_CPU_COURTESY_TSC 500000ULL		/* ~300 us of lease hold */
++
++bool lkl_cpu_kthread_courtesy_due(void)
++{
++	struct thread_info *ti = current_thread_info();
++	unsigned int waiters;
++
++	if (!(current->flags & PF_KTHREAD) || test_ti_thread_flag(ti, TIF_HOST_THREAD) ||
++	    !task_is_running(current) || preempt_count() || irqs_disabled())
++		return false;
++	waiters = READ_ONCE(cpu.sleepers) + READ_ONCE(cpu.spinners) +
++		  READ_ONCE(cpu.handoffs);
++	if (!waiters || READ_ONCE(cpu.count) != 1 || !READ_ONCE(cpu.owner))
++		return false;
++	return lkl_cpu_acct_tsc() - READ_ONCE(cpu.acct_start) >=
++		LKL_CPU_COURTESY_TSC;
++}
++
++void lkl_cpu_kthread_courtesy_done(u64 slept_tsc, unsigned int waiters)
++{
++	lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_KTHREAD_COURTESY, slept_tsc, 0,
++				waiters);
++}
++
+ int lkl_cpu_try_run_irq(int irq)
+ {
+ 	int ret;
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+index 84af60f..e554ef3 100644
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -80,6 +80,7 @@ struct lkl_ext_user_ticket_mm {
+ 	struct lkl_ext_mm *context;
+ 	struct mm_struct *mm;
+ 	bool parked;
++	u64 queued_ns;
+ 	struct work_struct finish_work;
+ };
+ 
+@@ -94,6 +95,10 @@ struct lkl_ext_mm {
+ 	struct mutex blocks_mutex;
+ 	/* Independent of blocks_mutex: rehome may itself acquire that mutex. */
+ 	struct mutex stack_window_mutex;
++	/* Serializes this mm's quartet finish works (the workqueue itself is no
++	 * longer ordered: one stalled mm must not delay every other mm's window
++	 * close; F190: an exec waited 8 s on two migration windows). */
++	struct mutex finish_mutex;
+ 	unsigned long stack_original_start;
+ 	unsigned long stack_end;
+ 	unsigned long populated_floor;
+@@ -845,6 +850,7 @@ int lkl_ext_user_mm_init(struct task_struct *task, struct mm_struct *mm)
+ 		return -ENOMEM;
+ 	mutex_init(&context->blocks_mutex);
+ 	mutex_init(&context->stack_window_mutex);
++	mutex_init(&context->finish_mutex);
+ 	xa_init(&context->blocks);
+ 	xa_init(&context->projected);
+ 	xa_init(&context->projected_phys);
+@@ -2303,10 +2309,9 @@ int lkl_ext_user_flush_mm(struct mm_struct *mm)
+ 	return 0;
+ }
+ 
+-static u32 lkl_ext_user_pte_protection(struct mm_struct *mm,
+-	unsigned long address, pte_t pte)
++static u32 lkl_ext_user_pte_protection_vma(struct vm_area_struct *vma,
++	pte_t pte)
+ {
+-	struct vm_area_struct *vma = vma_lookup(mm, address);
+ 	u32 protection = 0;
+ 
+ 	if (!vma || !pte_present(pte))
+@@ -2320,6 +2325,12 @@ static u32 lkl_ext_user_pte_protection(struct mm_struct *mm,
+ 	return protection;
+ }
+ 
++static u32 lkl_ext_user_pte_protection(struct mm_struct *mm,
++	unsigned long address, pte_t pte)
++{
++	return lkl_ext_user_pte_protection_vma(vma_lookup(mm, address), pte);
++}
++
+ static u32 lkl_ext_user_projection_flags(struct mm_struct *mm,
+ 	unsigned long address, u32 protection, pte_t pte)
+ {
+@@ -2648,6 +2659,8 @@ static void lkl_ext_user_ticket_finish_work(struct work_struct *work)
+ 	struct lkl_ext_user_migration_ticket ticket;
+ 	struct lkl_ext_user_ticket_range *range, *next;
+ 	struct lkl_ext_mm *context = entry->context;
++	u64 mm_id = context->id, started = ktime_get_ns(), locked, mapped,
++		finished;
+ 	int error = 0;
+ 
+ #ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
+@@ -2657,10 +2670,13 @@ static void lkl_ext_user_ticket_finish_work(struct work_struct *work)
+ 		while (atomic_read(&lkl_test_hold_finish_mm) == -(int)context->id)
+ 			msleep(1);
+ #endif
++	mutex_lock(&context->finish_mutex);
++	locked = ktime_get_ns();
+ 	lkl_ext_user_migration_ticket_begin(&ticket);
+ 	list_add_tail(&entry->link, &ticket.entries);
+ 	ticket.reconciling = true;
+ 	mmap_read_lock(entry->mm);
++	mapped = ktime_get_ns();
+ 	if (READ_ONCE(context->vmspace) &&
+ 	    !context->failed && !context->dying && !context->released) {
+ 		error = lkl_ext_user_ticket_reconcile(entry);
+@@ -2675,6 +2691,20 @@ static void lkl_ext_user_ticket_finish_work(struct work_struct *work)
+ 						    context->id, 0, 0);
+ 	}
+ 	mmap_read_unlock(entry->mm);
++	mutex_unlock(&context->finish_mutex);
++	finished = ktime_get_ns();
++	/* A window whose end took long is the F190 stall; say where the time
++	 * went: queued behind other work, this mm's previous finish, mmap_lock,
++	 * or the reconcile/heal itself. */
++	if (finished - entry->queued_ns > 250 * NSEC_PER_MSEC)
++		pr_warn("ext_user_finish_slow mm_id=%llu queued_ms=%llu finish_mutex_ms=%llu mmap_lock_ms=%llu run_ms=%llu err=%d\n",
++			(unsigned long long)mm_id,
++			(unsigned long long)((started - entry->queued_ns) /
++				NSEC_PER_MSEC),
++			(unsigned long long)((locked - started) / NSEC_PER_MSEC),
++			(unsigned long long)((mapped - locked) / NSEC_PER_MSEC),
++			(unsigned long long)((finished - mapped) / NSEC_PER_MSEC),
++			error);
+ 	if (error) {
+ 		pr_err("lkl_ext_user quartet heal/reconcile failed mm_id=%llu errno=%d; releasing native mm\n",
+ 		       (unsigned long long)context->id, error);
+@@ -2704,6 +2734,7 @@ void lkl_ext_user_migration_ticket_done(
+ 		    !entry->context->released) {
+ 			INIT_WORK(&entry->finish_work,
+ 				  lkl_ext_user_ticket_finish_work);
++			entry->queued_ns = ktime_get_ns();
+ 			if (queue_work(lkl_ext_user_quartet_wq,
+ 				       &entry->finish_work))
+ 				continue;
+@@ -2778,6 +2809,16 @@ bool lkl_ext_user_pte_update(struct mm_struct *mm, unsigned long address,
+ 		return true;
+ 	atomic64_inc(&context->uaccess_generation);
+ 	lkl_cpu_acct_pte_total += count;
++	/*
++	 * The VMA and the block are looked up once per call / per 16 KiB
++	 * granule, not once per PTE (patch 0322): a fork copies thousands of
++	 * PTEs and the wrprotect path used to walk the maple tree twice for
++	 * each.  Neither changes within one call.
++	 */
++	struct vm_area_struct *cached_vma = NULL;
++	struct lkl_ext_user_block *cached_block = NULL;
++	unsigned long cached_key = ULONG_MAX;
++
+ 	for (unsigned int index = 0; index < count; ++index) {
+ 		pte_t previous = ptep_get(old + index);
+ 		struct lkl_ext_user_projection operation;
+@@ -2785,24 +2826,33 @@ bool lkl_ext_user_pte_update(struct mm_struct *mm, unsigned long address,
+ 		bool previous_present = pte_present(previous);
+ 		bool next_present = pte_present(next);
+ 		u32 previous_protection, next_protection;
+-		struct vm_area_struct *vma;
++		struct vm_area_struct *vma = NULL;
++		struct lkl_ext_user_block *block;
+ 		bool executable = false;
+ 
+ 		/* Only an unmap or protection change needs the VMA: a first
+ 		 * install (fork copies, faults) skips the maple tree walk. */
+ 		if (previous_present) {
+-			vma = vma_lookup(mm, page);
++			if (cached_vma && page >= cached_vma->vm_start &&
++			    page < cached_vma->vm_end)
++				vma = cached_vma;
++			else
++				vma = cached_vma = vma_lookup(mm, page);
+ 			executable = (vma && (vma->vm_flags & VM_EXEC)) ||
+ 				pte_exec(previous);
+ 		}
+ 
+ 		if (previous_present && (!next_present ||
+ 		    pte_pfn(previous) != pte_pfn(next))) {
+-			struct lkl_ext_user_block *block =
+-				lkl_ext_user_block_find(mm, page);
+ 			unsigned int slot = (page - ALIGN_DOWN(page,
+ 				LKL_EXT_USER_LAYOUT_GRANULE)) >> PAGE_SHIFT;
+ 
++			if (lkl_ext_user_block_key(page) != cached_key) {
++				cached_key = lkl_ext_user_block_key(page);
++				cached_block = lkl_ext_user_block_find(mm, page);
++			}
++			block = cached_block;
++
+ 			/* A replacement PFN need not match the retained owner pin. */
+ 			if (block) {
+ 				spin_lock(&block->state_lock);
+@@ -2830,7 +2880,7 @@ bool lkl_ext_user_pte_update(struct mm_struct *mm, unsigned long address,
+ 			if (previous_protection !=
+ 			    lkl_ext_user_pte_raw_protection(next)) {
+ 				next_protection =
+-					lkl_ext_user_pte_protection(mm, page, next);
++					lkl_ext_user_pte_protection_vma(vma, next);
+ 				operation = (struct lkl_ext_user_projection) {
+ 					.kind = LKL_EXT_USER_PROJECT_PROTECT,
+ 					.prot = next_protection,
+@@ -2850,11 +2900,15 @@ bool lkl_ext_user_pte_update(struct mm_struct *mm, unsigned long address,
+ 			}
+ 		}
+ 		if (next_present) {
+-			struct lkl_ext_user_block *block =
+-				lkl_ext_user_block_find(mm, page);
+ 			unsigned int slot = (page - ALIGN_DOWN(page,
+ 				LKL_EXT_USER_LAYOUT_GRANULE)) >> PAGE_SHIFT;
+ 
++			if (lkl_ext_user_block_key(page) != cached_key) {
++				cached_key = lkl_ext_user_block_key(page);
++				cached_block = lkl_ext_user_block_find(mm, page);
++			}
++			block = cached_block;
++
+ 			/* Tripwire (patch 0320): a PTE must hold a reference. */
+ 			if (unlikely(pfn_valid(pte_pfn(next)) &&
+ 				     !is_zero_pfn(pte_pfn(next)) &&
+@@ -3331,7 +3385,7 @@ int lkl_ext_user_attach_vmspace(struct lkl_external_task *handle, void *opaque)
+ 	 */
+ 	if (!lkl_ext_user_quartet_wq) {
+ 		lkl_ext_user_quartet_wq =
+-			alloc_ordered_workqueue("lkl_ext_quartet", WQ_MEM_RECLAIM);
++			alloc_workqueue("lkl_ext_quartet", WQ_MEM_RECLAIM, 8);
+ 		if (!lkl_ext_user_quartet_wq) {
+ 			site = "quartet_workqueue";
+ 			error = -ENOMEM;
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index d672332..2b49e2e 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -9,6 +9,7 @@
+  */
+ #include <linux/highmem.h>
+ #include <linux/hrtimer_api.h>
++#include <linux/delay.h>
+ #include <linux/ktime_api.h>
+ #include <linux/sched/signal.h>
+ #include <linux/syscalls_api.h>
+@@ -7219,6 +7220,14 @@ int __sched __cond_resched(void)
+ #ifdef CONFIG_LKL
+ 	/* A deferred tick must be able to raise need_resched in a long loop. */
+ 	lkl_cpu_poll_irqs();
++	if (unlikely(lkl_cpu_kthread_courtesy_due())) {
++		/* Let blocked guest syscalls take the lease (patch 0322). */
++		u64 t0 = lkl_cpu_acct_tsc();
++
++		usleep_range(100, 150);
++		lkl_cpu_kthread_courtesy_done(lkl_cpu_acct_tsc() - t0, 1);
++		return 1;
++	}
+ #endif
+ 	if (should_resched(0)) {
+ 		preempt_schedule_common();
+diff --git a/mm/compaction.c b/mm/compaction.c
+index 366d2b5..051e03f 100644
+--- a/mm/compaction.c
++++ b/mm/compaction.c
+@@ -2271,7 +2271,13 @@ static int sysctl_compact_unevictable_allowed __read_mostly = CONFIG_COMPACT_UNE
+  * aggressively the kernel should compact memory in the
+  * background. It takes values in the range [0, 100].
+  */
++#ifdef CONFIG_LKL
++/* Background proactive compaction runs under the single CPU lease and starves
++ * guest syscalls (F190: kcompactd 6.2 s in long lease holds); keep it opt-in. */
++static unsigned int __read_mostly sysctl_compaction_proactiveness;
++#else
+ static unsigned int __read_mostly sysctl_compaction_proactiveness = 20;
++#endif
+ static int sysctl_extfrag_threshold = 500;
+ static int __read_mostly sysctl_compact_memory;
+ 
+diff --git a/mm/memory.c b/mm/memory.c
+index cbaccb4..ab0c8bf 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -925,7 +925,8 @@ copy_nonpresent_pte(struct mm_struct *dst_mm, struct mm_struct *src_mm,
+ 
+ #ifdef CONFIG_LKL_EXT_USER
+ static int lkl_ext_user_alloc_anon_group(struct vm_area_struct *vma,
+-					 unsigned long addr, struct folio **folios);
++					 unsigned long addr, struct folio **folios,
++					 bool zero);
+ #endif
+ 
+ /*
+@@ -1263,9 +1264,20 @@ copy_pte_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma,
+ 	} else if (ret == -EAGAIN) {
+ 		if (early_copy) {
+ #ifdef CONFIG_LKL_EXT_USER
++			u64 qalloc_t0 = lkl_cpu_acct_tsc();
++			int qalloc_error;
++
+ 			quartet_base = ALIGN_DOWN(addr, 4UL * PAGE_SIZE);
+-			if (lkl_ext_user_alloc_anon_group(dst_vma, quartet_base,
+-							  quartet)) {
++			/*
++			 * Fork overwrites every slot it uses with a full page
++			 * copy and releases the rest: zeroing 16 KiB first is
++			 * pure waste (patch 0322).
++			 */
++			qalloc_error = lkl_ext_user_alloc_anon_group(dst_vma,
++				quartet_base, quartet, false);
++			lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_CLONE_QALLOC,
++					    lkl_cpu_acct_tsc() - qalloc_t0, 0);
++			if (qalloc_error) {
+ 				/* The allocator already released every slot. */
+ 				for (unsigned int slot = 0;
+ 				     slot < ARRAY_SIZE(quartet); ++slot)
+@@ -3440,12 +3452,13 @@ vm_fault_t __vmf_anon_prepare(struct vm_fault *vmf)
+ #ifdef CONFIG_LKL_EXT_USER
+ static int lkl_ext_user_alloc_anon_group(struct vm_area_struct *vma,
+ 					 unsigned long addr,
+-					 struct folio **folios)
++					 struct folio **folios, bool zero)
+ {
+ 	struct page *pages;
+ 	unsigned int index;
+ 
+-	pages = lkl_quartet_alloc(GFP_HIGHUSER_MOVABLE | __GFP_ZERO);
++	pages = lkl_quartet_alloc(GFP_HIGHUSER_MOVABLE |
++				  (zero ? __GFP_ZERO : 0));
+ 	if (!pages)
+ 		return -ENOMEM;
+ 	for (index = 0; index < LKL_EXT_USER_ANON_PAGES; ++index)
+@@ -3568,7 +3581,7 @@ static vm_fault_t lkl_ext_user_rebuild_anon_group(struct vm_fault *vmf,
+ 	pte_unmap_unlock(pte, ptl);
+ 	pte = NULL;
+ 
+-	if (lkl_ext_user_alloc_anon_group(vma, addr, new_folios)) {
++	if (lkl_ext_user_alloc_anon_group(vma, addr, new_folios, true)) {
+ 		ret = VM_FAULT_OOM;
+ 		*handled = true;
+ 		goto out;
+@@ -5105,7 +5118,7 @@ static int lkl_ext_user_alloc_anon_quartet(struct vm_fault *vmf,
+ 	 * four ordinary base-page folios to the VM. LKL does not enable THP,
+ 	 * whose split machinery is required for a mapped compound folio.
+ 	 */
+-	if (lkl_ext_user_alloc_anon_group(vma, addr, folios))
++	if (lkl_ext_user_alloc_anon_group(vma, addr, folios, true))
+ 		return -ENOMEM;
+ 	return LKL_EXT_USER_ANON_PAGES;
+ }
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index 8446cb7..2b570eb 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -428,10 +428,13 @@ int lkl_cpu_acct_holdhist_snapshot(struct lkl_cpu_acct_holdhist *out);
+  * 35 alloc_slow 36 alloc_compact 37 alloc_reclaim (aux: order)
+  * 38 trip_blockfree 39 trip_pteref0 (page-lifetime tripwires: count = hits,
+  * aux = pfn; 0320)
++ * 40 kthread_courtesy (kernel thread slept at cond_resched so blocked lease
++ * waiters could enter; wall = slept, aux = waiters; 0322)
++ * 41 clone_qalloc (fork: anonymous quartet allocation)
+  * (0314/0318: native page-fault, clone and page-cache fault stages).  Host ops (12..16) are
+  * synchronous host calls made with the lease held.
+  */
+-#define LKL_CPU_ACCT_PH_SLOTS 40
++#define LKL_CPU_ACCT_PH_SLOTS 48
+ struct lkl_cpu_acct_phases {
+ 	uint64_t version;	/* 1 */
+ 	uint64_t count[LKL_CPU_ACCT_PH_SLOTS];

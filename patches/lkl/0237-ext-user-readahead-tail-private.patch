@@ -1,0 +1,33 @@
+ext_user: clear stale slab metadata in readahead quartet tails
+
+post_alloc_hook() resets page->private only on the head of an order-2
+allocation. split_page() establishes tail refcounts but does not clear
+private. Readahead's quartet allocator was added after the three allocators
+fixed by 0181 and missed that reset. A tail recycled from a slab can retain
+its slab object count (for example 0xe0000), which folio_buffers() mistakes
+for a buffer_head pointer. block_read_full_folio() then faults reading the
+invalid pointer during ext4 mmap readahead.
+
+The buddy allocator checks mapping and _mapcount before handing pages out;
+those fields must already satisfy the ordinary order-0 page invariants. Only
+private needs the explicit per-tail reset before filemap_add_folio().
+
+--- a/mm/readahead.c
++++ b/mm/readahead.c
+@@ -218,10 +218,13 @@ static int lkl_ext_user_readahead_quartet(struct readahead_control *ractl,
+ 	if (!pages)
+ 		return -ENOMEM;
+ 	split_page(pages, 2);
+-	/* Unread sibling pages can be native-accessible holes before their
+-	 * first disk read. Never expose stale allocator contents.
++	/* Tail ->private can retain freed slab counters after split_page().
++	 * Clear them before filemap_add_folio() exposes these pages as folios.
++	 * Unread siblings can be native-accessible holes before their disk read.
+ 	 */
+-	for (i = 0; i < 4; i++)
++	for (i = 0; i < 4; i++) {
++		set_page_private(pages + i, 0);
+ 		clear_highpage(pages + i);
++	}
+ 	for (i = 0; i < 4; i++) {
+ 		struct folio *folio = page_folio(pages + i);

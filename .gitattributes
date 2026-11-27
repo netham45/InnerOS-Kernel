@@ -1,0 +1,9 @@
+tools/virgl-host/0001-allow-gbm-free-surfaceless-egl.patch whitespace=-blank-at-eol
+tools/virgl-host/0003-freebsd-venus-virgl-global.patch whitespace=-blank-at-eol
+tools/virgl-host/0004-vtest-backing-and-transfer-errors.patch whitespace=-blank-at-eol
+tools/virgl-host/0005-vtest-backing-mirror.patch whitespace=-blank-at-eol
+tools/virgl-host/0011-vrend-restore-current-context-on-create-destroy.patch whitespace=-blank-at-eol
+tools/virgl-host/0017-vrend-preserve-framebuffer-during-capset-query.patch whitespace=-blank-at-eol
+# Unified-diff blank context lines require a trailing space.
+tools/virgl-host/*.patch whitespace=-blank-at-eol,-blank-at-eof
+ps5/loader-patches/*.patch whitespace=-blank-at-eol,-blank-at-eof

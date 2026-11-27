@@ -1,0 +1,244 @@
+From: Guard-free writable shared file quartets
+Subject: [PATCH] ext-user: pin page-cache quartet around short shared mappings
+
+A writable shared mmap of a short file (systemd-journald's seqnum) covers
+only one Linux page. Its remaining three page-cache pages are nevertheless
+real contiguous backing for the native 16 KiB map. Pin these pages for the
+mapping lifetime, projecting the inaccessible Linux holes as the same
+physical quartet without allocating private copies. Linux page-cache writes
+stay visible through read(2). Populate writable shared PTEs with a Linux
+write fault at mmap time, before granting native writable access.
+
+---
+diff --git a/arch/lkl/include/asm/ext_user_mm.h b/arch/lkl/include/asm/ext_user_mm.h
+--- a/arch/lkl/include/asm/ext_user_mm.h
++++ b/arch/lkl/include/asm/ext_user_mm.h
+@@ -28,4 +28,7 @@
+ int lkl_ext_user_block_commit(struct lkl_ext_user_block *block);
+ bool lkl_ext_user_block_exists(struct mm_struct *mm, unsigned long address);
++int lkl_ext_user_pin_shared_file_block(struct mm_struct *mm,
++		unsigned long address, struct vm_area_struct *vma,
++		unsigned int mapped);
+ bool lkl_ext_user_block_range_owned(struct mm_struct *mm,
+ 				    unsigned long start, unsigned long end);
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -83,6 +83,7 @@ struct lkl_ext_user_block {
+ 	spinlock_t state_lock;
+ 	unsigned int mapped;
+ 	unsigned int moving;
++	bool shared_file;
+ 	bool published;
+ 	bool transient;
+ };
+@@ -386,5 +387,99 @@ bool lkl_ext_user_block_range_owned(struct mm_struct *mm,
+ 	return xa_find(&mm->context.ext_user->blocks, &index, last,
+ 		       XA_PRESENT) != NULL;
+ }
++
++/* A short MAP_SHARED|PROT_WRITE VMA cannot have PTEs for the other 4 KiB
++ * slots. Retain its contiguous page-cache quartet; projection represents
++ * Linux's missing slots as accessible native holes in the same 16 KiB MAP.
++ * All references are acquired before publishing the owner, so reclaim can
++ * never split an active quartet. Linux still sees its ordinary base folios.
++ */
++int lkl_ext_user_pin_shared_file_block(struct mm_struct *mm,
++		unsigned long address, struct vm_area_struct *vma,
++		unsigned int mapped)
++{
++	struct lkl_ext_mm *context = mm->context.ext_user;
++	unsigned long base = ALIGN_DOWN(address, LKL_EXT_USER_LAYOUT_GRANULE);
++	struct address_space *mapping = vma->vm_file->f_mapping;
++	pgoff_t first;
++	struct page *pages[LKL_EXT_USER_ANON_QUARTET_PAGES] = {};
++	struct lkl_ext_user_block *block;
++	unsigned int i;
++	int error = -EINVAL;
++
++	if (vma->vm_end <= base || vma->vm_start >=
++	    base + LKL_EXT_USER_LAYOUT_GRANULE ||
++	    (vma->vm_flags & (VM_SHARED | VM_WRITE)) !=
++	    (VM_SHARED | VM_WRITE))
++		return -EINVAL;
++	if (vma->vm_start <= base)
++		first = vma->vm_pgoff +
++			((base - vma->vm_start) >> PAGE_SHIFT);
++	else {
++		unsigned long before =
++			(vma->vm_start - base) >> PAGE_SHIFT;
++
++		if (vma->vm_pgoff < before)
++			return -EINVAL;
++		first = vma->vm_pgoff - before;
++	}
++	for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; i++) {
++		struct folio *folio = filemap_get_folio(mapping, first + i);
++
++		if (IS_ERR(folio))
++			goto release;
++		if (folio_nr_pages(folio) != 1) {
++			folio_put(folio);
++			goto release;
++		}
++		pages[i] = &folio->page;
++		if (i == 0 && (page_to_pfn(pages[0]) &
++		    (LKL_EXT_USER_ANON_QUARTET_PAGES - 1)))
++			goto release;
++		if (i && page_to_pfn(pages[i]) != page_to_pfn(pages[0]) + i)
++			goto release;
++	}
++	mutex_lock(&context->blocks_mutex);
++	block = lkl_ext_user_block_find(mm, base);
++	if (block) {
++		if (block->shared_file) {
++			for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; i++)
++				if (block->pages[i] != pages[i])
++					break;
++			if (i == LKL_EXT_USER_ANON_QUARTET_PAGES) {
++				block->mapped |= mapped;
++				error = 0;
++			}
++		}
++		goto unlock;
++	}
++	block = kzalloc(sizeof(*block), GFP_KERNEL);
++	if (!block) {
++		error = -ENOMEM;
++		goto unlock;
++	}
++	block->owner = context;
++	block->address = base;
++	block->mapped = mapped;
++	block->shared_file = true;
++	block->published = true;
++	spin_lock_init(&block->state_lock);
++	for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; i++) {
++		block->pages[i] = pages[i];
++		pages[i] = NULL;
++	}
++	error = xa_insert(&context->blocks, lkl_ext_user_block_key(base),
++			  block, GFP_KERNEL);
++	if (error)
++		lkl_ext_user_block_free(block);
++unlock:
++	mutex_unlock(&context->blocks_mutex);
++release:
++	for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; i++)
++		if (pages[i])
++			put_page(pages[i]);
++	return error;
++}
++
+ int lkl_ext_user_block_reject_shared_move(struct mm_struct *mm)
+ {
+@@ -475,4 +570,8 @@ struct lkl_ext_user_block *lkl_ext_user_block_prepare(struct mm_struct *mm,
+ 	mutex_lock(&context->blocks_mutex);
+ 	block = lkl_ext_user_block_find(mm, address);
++	if (block && block->shared_file) {
++		mutex_unlock(&context->blocks_mutex);
++		return ERR_PTR(-EINVAL);
++	}
+ 	if (!block) {
+ 		block = kzalloc(sizeof(*block), GFP_KERNEL);
+diff --git a/mm/memory.c b/mm/memory.c
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -5441,5 +5441,7 @@ int lkl_ext_user_rehome_block(struct mm_struct *mm, unsigned long address)
+ 	pmd_t *pmd;
+ 	pte_t *pte;
+ 	unsigned int present = 0, i;
++	unsigned int mapped = 0;
++	struct vm_area_struct *shared = NULL;
+ 	bool aligned = false, need_commit = false, file_write = false;
+ 	int error = 0;
+@@ -5473,3 +5475,9 @@ int lkl_ext_user_rehome_block(struct mm_struct *mm, unsigned long address)
+ 		vma = vma_lookup(mm, base + i * PAGE_SIZE);
++		if (vma && vma->vm_file &&
++		    (vma->vm_flags & (VM_SHARED | VM_WRITE)) ==
++		    (VM_SHARED | VM_WRITE)) {
++			shared = vma;
++			mapped |= BIT(i);
++		}
+ 		if (vma && vma->vm_file && !(vma->vm_flags & VM_SHARED) &&
+ 		    (vma->vm_flags & VM_WRITE)) {
+@@ -5486,5 +5494,10 @@ int lkl_ext_user_rehome_block(struct mm_struct *mm, unsigned long address)
+ 	if ((!present && !lkl_ext_user_block_exists(mm, base)) ||
+ 	    (present == LKL_EXT_USER_ANON_PAGES && aligned && !file_write))
+ 		return 0;
++	/* Pin the remaining file-cache pages, not an anonymous copy. Every
++	 * guest-visible shared slot must alias the same underlying file.
++	 */
++	if (shared)
++		return lkl_ext_user_pin_shared_file_block(mm, base, shared, mapped);
+ 
+ 	for (i = 0; i < LKL_EXT_USER_ANON_PAGES; i++) {
+diff --git a/mm/shmem.c b/mm/shmem.c
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -1792,14 +1792,7 @@ static bool lkl_ext_user_shmem_group(struct vm_fault *vmf,
+ 
+ 	if (!mm || !lkl_ext_user_mm_managed(mm))
+ 		return false;
+-	if (vmf) {
+-		struct vm_area_struct *vma = vmf->vma;
+-		unsigned long size = PAGE_SIZE << LKL_EXT_USER_SHMEM_ORDER;
+-		unsigned long addr = ALIGN_DOWN(vmf->address, size);
+-
+-		if (userfaultfd_armed(vma) || vma->vm_start > addr ||
+-		    vma->vm_end - addr < size)
+-			return false;
+-	}
++	if (vmf && userfaultfd_armed(vmf->vma))
++		return false;
+ 	return !xa_find(&mapping->i_pages, &found, last, XA_PRESENT);
+ }
+diff --git a/mm/gup.c b/mm/gup.c
+--- a/mm/gup.c
++++ b/mm/gup.c
+@@ -24,5 +24,8 @@
+ 
+ #include <asm/mmu_context.h>
+ #include <asm/tlbflush.h>
++#ifdef CONFIG_LKL_EXT_USER
++#include <asm/ext_user_mm.h>
++#endif
+ 
+ #include "internal.h"
+@@ -1901,13 +1904,18 @@ long populate_vma_page_range(struct vm_area_struct *vma,
+ 	gup_flags = FOLL_TOUCH;
+ 	/*
+ 	 * We want to touch writable mappings with a write fault in order
+-	 * to break COW, except for shared mappings because these don't COW
+-	 * and we would not want to dirty them for nothing.
++	 * to break COW. Managed native writable shared maps must also have
++	 * writable PTEs committed now, before the runner can write them.
+ 	 *
+ 	 * Otherwise, do a read fault, and use FOLL_FORCE in case it's not
+ 	 * readable (ie write-only or executable).
+ 	 */
+-	if ((vma->vm_flags & (VM_WRITE | VM_SHARED)) == VM_WRITE)
++	if ((vma->vm_flags & (VM_WRITE | VM_SHARED)) == VM_WRITE
++#ifdef CONFIG_LKL_EXT_USER
++	    || (lkl_ext_user_mm_managed(mm) &&
++		(vma->vm_flags & VM_WRITE))
++#endif
++	   )
+ 		gup_flags |= FOLL_WRITE;
+ 	else
+ 		gup_flags |= FOLL_FORCE;
+diff --git a/mm/readahead.c b/mm/readahead.c
+--- a/mm/readahead.c
++++ b/mm/readahead.c
+@@ -217,6 +217,11 @@ static bool lkl_ext_user_readahead_quartet(struct readahead_control *ractl,
+ 	pages = alloc_pages(gfp, 2);
+ 	if (!pages)
+ 		return false;
+ 	split_page(pages, 2);
++	/* Unread sibling pages can be native-accessible holes before their
++	 * first disk read. Never expose stale allocator contents.
++	 */
++	for (i = 0; i < 4; i++)
++		clear_highpage(pages + i);
+ 	for (i = 0; i < 4; i++) {
+ 		struct folio *folio = page_folio(pages + i);

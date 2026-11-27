@@ -1,0 +1,351 @@
+diff --git a/arch/lkl/include/asm/ext_user_mm.h b/arch/lkl/include/asm/ext_user_mm.h
+--- a/arch/lkl/include/asm/ext_user_mm.h
++++ b/arch/lkl/include/asm/ext_user_mm.h
+@@ -26,6 +26,18 @@ struct vm_area_struct;
+ /* Internal managed fault return: release the CPU before native PARK. */
+ #define VM_FAULT_LKL_REHOME	(VM_FAULT_SIGBUS | (__force vm_fault_t)0x80000000U)
+ 
++/*
++ * Success-path printk diagnostics (exit/exec/exit_mmap/madvise phase timing,
++ * periodic ghost census, copy_moves) cost host clock reads or a full scan per
++ * event; the lean perf build (KCFLAGS=-DLKL_PERF_LEAN=1) compiles them out.
++ * Error paths and the first-OOM census are never gated by this switch.
++ */
++#if defined(LKL_PERF_LEAN) && LKL_PERF_LEAN
++#define LKL_EXT_USER_DIAG_PRINTK	0
++#else
++#define LKL_EXT_USER_DIAG_PRINTK	1
++#endif
++
+ struct lkl_ext_user_migration_ticket {
+ 	struct list_head entries;
+ 	struct lkl_ext_user_migration_ticket *previous;
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -68,6 +68,18 @@ struct lkl_cpu {
+ 	struct lkl_sem *shutdown_sem;
+ } cpu;
+ 
++/*
++ * Owner attribution for the lease trace costs a task/comm copy per acquire
++ * and a callback test per get/put; the lean perf build (-DLKL_PERF_LEAN=1)
++ * compiles it out.  The callback is only ever installed by diagnostic builds.
++ */
++#if defined(LKL_PERF_LEAN) && LKL_PERF_LEAN
++#define LKL_CPU_OWNER_TRACE 0
++#else
++#define LKL_CPU_OWNER_TRACE 1
++#endif
++
++#if LKL_CPU_OWNER_TRACE
+ static void lkl_cpu_record_owner_task(void)
+ {
+ 	struct thread_info *ti = current_thread_info();
+@@ -95,6 +107,9 @@ static void lkl_cpu_record_owner_task(void)
+ 			(unsigned long)__builtin_return_address(0), \
+ 			(unsigned long)__builtin_return_address(1)); \
+ } while (0)
++#else
++#define LKL_CPU_TRACE(op, thread) do { } while (0)
++#endif
+ 
+ #if defined(PS5_HOTPATH) && PS5_HOTPATH
+ static struct lkl_cpu_lease_profile lease_profile;
+@@ -164,6 +179,7 @@ static int __cpu_try_get_lock(int n, bool woken)
+ 	if (!cpu.owner && cpu.handoffs && !woken)
+ 		return 0;
+ 
++#if LKL_CPU_OWNER_TRACE
+ #if defined(LKL_EXT_DIAGNOSTIC) && LKL_EXT_DIAGNOSTIC
+ 	if (!cpu.owner)
+ 		lkl_cpu_record_owner_task();
+@@ -171,6 +187,7 @@ static int __cpu_try_get_lock(int n, bool woken)
+ 	if (!cpu.owner && lkl_ops->cpu_lease_trace)
+ 		lkl_cpu_record_owner_task();
+ #endif
++#endif
+ #if defined(PS5_HOTPATH) && PS5_HOTPATH
+ 	if (!cpu.owner) {
+ 		cpu.profile_index = lkl_cpu_profile_slot();
+@@ -198,12 +215,14 @@ void lkl_cpu_change_owner(lkl_thread_t owner)
+ 	if (cpu.count > 1)
+ 		lkl_bug("bad count while changing owner\n");
+ 	LKL_CPU_TRACE(2, cpu.owner);
++#if LKL_CPU_OWNER_TRACE
+ #if defined(LKL_EXT_DIAGNOSTIC) && LKL_EXT_DIAGNOSTIC
+ 	lkl_cpu_record_owner_task();
+ #else
+ 	if (lkl_ops->cpu_lease_trace)
+ 		lkl_cpu_record_owner_task();
+ #endif
++#endif
+ #if defined(PS5_HOTPATH) && PS5_HOTPATH
+ 	lease_profile.slots[cpu.profile_index].hold_ns +=
+ 		lkl_ops->time() - cpu.hold_start_ns;
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -182,7 +182,9 @@ static atomic_t lkl_ext_user_ghost_oom_reported = ATOMIC_INIT(0);
+ atomic_t lkl_test_hold_finish_mm = ATOMIC_INIT(0);
+ atomic_t lkl_test_hold_release_mm = ATOMIC_INIT(0);
+ #endif
++#if LKL_EXT_USER_DIAG_PRINTK
+ static unsigned long lkl_ext_user_ghost_next_report;
++#endif
+ static atomic64_t lkl_ext_user_quartet_oracle_ok = ATOMIC64_INIT(0);
+ static atomic64_t lkl_ext_user_quartet_oracle_heal = ATOMIC64_INIT(0);
+ static unsigned long lkl_ext_dirty_mm_cursor;
+@@ -348,12 +350,14 @@ static void lkl_ext_user_dirty_workfn(struct work_struct *work)
+ 	unsigned long id, next = 0;
+ 	unsigned int budget = 1024;
+ 
++#if LKL_EXT_USER_DIAG_PRINTK
+ 	if (!lkl_ext_user_ghost_next_report)
+ 		lkl_ext_user_ghost_next_report = jiffies + 30 * HZ;
+ 	if (time_after_eq(jiffies, lkl_ext_user_ghost_next_report)) {
+ 		lkl_ext_user_ghost_next_report = jiffies + 30 * HZ;
+ 		lkl_ext_user_ghost_census("periodic");
+ 	}
++#endif
+ 	(void)work;
+ 	xa_for_each_start(&lkl_ext_user_projection_pins, id, mm,
+ 		lkl_ext_dirty_mm_cursor) {
+@@ -1403,11 +1407,13 @@ void lkl_ext_user_block_move_end(struct mm_struct *mm,
+ 		if (error)
+ 			(void)lkl_ext_user_fail_mm(mm, error);
+ 	}
++#if LKL_EXT_USER_DIAG_PRINTK
+ 	if (copied) {
+ 		atomic64_inc(&context->copy_moves);
+ 		pr_info_ratelimited("ext_user copy_moves=%lld\n",
+ 			(long long)atomic64_read(&context->copy_moves));
+ 	}
++#endif
+ }
+ 
+ 
+diff --git a/fs/exec.c b/fs/exec.c
+--- a/fs/exec.c
++++ b/fs/exec.c
+@@ -86,7 +86,7 @@
+ #include <asm/ext_user_mm.h>
+ #endif
+ 
+-#ifdef CONFIG_LKL_EXT_USER
++#if defined(CONFIG_LKL_EXT_USER) && LKL_EXT_USER_DIAG_PRINTK
+ static bool lkl_ext_user_exec_diag_due(u64 elapsed)
+ {
+ 	static atomic_t slow_exec_count = ATOMIC_INIT(0);
+@@ -1257,7 +1257,7 @@ int begin_new_exec(struct linux_binprm * bprm)
+ {
+ 	struct task_struct *me = current;
+ 	int retval;
+-#ifdef CONFIG_LKL_EXT_USER
++#if defined(CONFIG_LKL_EXT_USER) && LKL_EXT_USER_DIAG_PRINTK
+ 	bool profile = me->mm && lkl_ext_user_mm_managed(me->mm);
+ 	u64 started = profile ? ktime_get_ns() : 0;
+ 	u64 before_prepare = 0, after_prepare = 0, after_replace = 0;
+@@ -1317,18 +1317,22 @@ int begin_new_exec(struct linux_binprm * bprm)
+ 	 */
+ 	acct_arg_size(bprm, 0);
+ #ifdef CONFIG_LKL_EXT_USER
++#if LKL_EXT_USER_DIAG_PRINTK
+ 	if (profile)
+ 		before_prepare = ktime_get_ns();
++#endif
+ 	retval = lkl_ext_user_prepare_exec(bprm);
+ 	if (retval)
+ 		goto out;
++#if LKL_EXT_USER_DIAG_PRINTK
+ 	if (profile)
+ 		after_prepare = ktime_get_ns();
++#endif
+ #endif
+ 	retval = exec_mmap(bprm->mm);
+ 	if (retval)
+ 		goto out;
+-#ifdef CONFIG_LKL_EXT_USER
++#if defined(CONFIG_LKL_EXT_USER) && LKL_EXT_USER_DIAG_PRINTK
+ 	if (profile) {
+ 		after_replace = ktime_get_ns();
+ 		if (lkl_ext_user_exec_diag_due(after_replace - started))
+@@ -1941,7 +1945,7 @@ static int do_execveat_common(int fd, struct filename *filename,
+ {
+ 	struct linux_binprm *bprm;
+ 	int retval;
+-#ifdef CONFIG_LKL_EXT_USER
++#if defined(CONFIG_LKL_EXT_USER) && LKL_EXT_USER_DIAG_PRINTK
+ 	bool profile = current->mm && lkl_ext_user_mm_managed(current->mm);
+ 	u64 started = profile ? ktime_get_ns() : 0;
+ 	u64 args_done = 0, image_done = 0;
+@@ -2015,12 +2019,12 @@ static int do_execveat_common(int fd, struct filename *filename,
+ 		bprm->argc = 1;
+ 	}
+ 
+-#ifdef CONFIG_LKL_EXT_USER
++#if defined(CONFIG_LKL_EXT_USER) && LKL_EXT_USER_DIAG_PRINTK
+ 	if (profile)
+ 		args_done = ktime_get_ns();
+ #endif
+ 	retval = bprm_execve(bprm);
+-#ifdef CONFIG_LKL_EXT_USER
++#if defined(CONFIG_LKL_EXT_USER) && LKL_EXT_USER_DIAG_PRINTK
+ 	if (profile)
+ 		image_done = ktime_get_ns();
+ #endif
+@@ -2029,7 +2033,7 @@ out_free:
+ 
+ out_ret:
+ 	putname(filename);
+-#ifdef CONFIG_LKL_EXT_USER
++#if defined(CONFIG_LKL_EXT_USER) && LKL_EXT_USER_DIAG_PRINTK
+ 	if (profile && args_done && image_done) {
+ 		u64 finished = ktime_get_ns();
+ 
+diff --git a/kernel/exit.c b/kernel/exit.c
+--- a/kernel/exit.c
++++ b/kernel/exit.c
+@@ -949,7 +949,7 @@ void __noreturn do_exit(long code)
+ {
+ 	struct task_struct *tsk = current;
+ 	int group_dead;
+-#ifdef CONFIG_LKL_EXT_USER
++#if defined(CONFIG_LKL_EXT_USER) && LKL_EXT_USER_DIAG_PRINTK
+ 	static atomic_t slow_exit_count = ATOMIC_INIT(0);
+ 	static DEFINE_RATELIMIT_STATE(slow_exit_limit, HZ, 1);
+ 	bool profile = tsk->mm && lkl_ext_user_mm_managed(tsk->mm);
+@@ -1001,12 +1001,12 @@ void __noreturn do_exit(long code)
+ 	tsk->exit_code = code;
+ 	taskstats_exit(tsk, group_dead);
+ 
+-#ifdef CONFIG_LKL_EXT_USER
++#if defined(CONFIG_LKL_EXT_USER) && LKL_EXT_USER_DIAG_PRINTK
+ 	if (profile)
+ 		before_mm = ktime_get_ns();
+ #endif
+ 	exit_mm();
+-#ifdef CONFIG_LKL_EXT_USER
++#if defined(CONFIG_LKL_EXT_USER) && LKL_EXT_USER_DIAG_PRINTK
+ 	if (profile)
+ 		after_mm = ktime_get_ns();
+ #endif
+@@ -1024,7 +1024,7 @@ void __noreturn do_exit(long code)
+ 	exit_task_namespaces(tsk);
+ 	exit_task_work(tsk);
+ 	exit_thread(tsk);
+-#ifdef CONFIG_LKL_EXT_USER
++#if defined(CONFIG_LKL_EXT_USER) && LKL_EXT_USER_DIAG_PRINTK
+ 	if (profile)
+ 		after_cleanup = ktime_get_ns();
+ #endif
+@@ -1047,7 +1047,7 @@ void __noreturn do_exit(long code)
+ 
+ 	exit_tasks_rcu_start();
+ 	exit_notify(tsk, group_dead);
+-#ifdef CONFIG_LKL_EXT_USER
++#if defined(CONFIG_LKL_EXT_USER) && LKL_EXT_USER_DIAG_PRINTK
+ 	if (profile) {
+ 		u64 finished = ktime_get_ns();
+ 
+diff --git a/mm/madvise.c b/mm/madvise.c
+--- a/mm/madvise.c
++++ b/mm/madvise.c
+@@ -895,23 +895,32 @@ static long lkl_ext_user_madvise_resident(struct vm_area_struct *vma,
+ 					 unsigned long start, unsigned long end)
+ {
+ 	struct mm_struct *mm = vma->vm_mm;
++#if LKL_EXT_USER_DIAG_PRINTK
+ 	u64 began = ktime_get_ns();
+ 	u64 rehome_end, prepare_end, zap_end, finished;
++#endif
+ 	int error;
+ 
+ 	error = lkl_ext_user_rehome_range(mm, start, end);
+ 	if (error)
+ 		return error;
++#if LKL_EXT_USER_DIAG_PRINTK
+ 	rehome_end = ktime_get_ns();
++#endif
+ 	error = lkl_ext_user_prepare_unmap(mm, start, end);
+ 	if (error)
+ 		return error;
++#if LKL_EXT_USER_DIAG_PRINTK
+ 	prepare_end = ktime_get_ns();
++#endif
+ 	zap_page_range_single(vma, start, end - start, NULL);
++#if LKL_EXT_USER_DIAG_PRINTK
+ 	zap_end = ktime_get_ns();
++#endif
+ 	error = lkl_ext_user_project_mm_range(mm, start, end);
+ 	if (error)
+ 		goto project_failed;
++#if LKL_EXT_USER_DIAG_PRINTK
+ 	finished = ktime_get_ns();
+ 	if (finished - began > 50 * NSEC_PER_MSEC)
+ 		pr_info("ext_user_madvise_latency pid=%d start=%#lx end=%#lx rehome_ns=%llu prepare_ns=%llu zap_ns=%llu project_ns=%llu\n",
+@@ -920,6 +929,7 @@ static long lkl_ext_user_madvise_resident(struct vm_area_struct *vma,
+ 			(unsigned long long)(prepare_end - rehome_end),
+ 			(unsigned long long)(zap_end - prepare_end),
+ 			(unsigned long long)(finished - zap_end));
++#endif
+ 	return 0;
+ 
+ project_failed:
+diff --git a/mm/mmap.c b/mm/mmap.c
+--- a/mm/mmap.c
++++ b/mm/mmap.c
+@@ -1992,7 +1992,7 @@ void exit_mmap(struct mm_struct *mm)
+ 	unsigned long nr_accounted = 0;
+ 	VMA_ITERATOR(vmi, mm, 0);
+ 	int count = 0;
+-#ifdef CONFIG_LKL_EXT_USER
++#if defined(CONFIG_LKL_EXT_USER) && LKL_EXT_USER_DIAG_PRINTK
+ 	static atomic_t slow_mm_count = ATOMIC_INIT(0);
+ 	static DEFINE_RATELIMIT_STATE(slow_mm_limit, HZ, 1);
+ 	bool profile = lkl_ext_user_mm_managed(mm);
+@@ -2002,7 +2002,7 @@ void exit_mmap(struct mm_struct *mm)
+ 
+ 	/* mm's last user has gone, and its about to be pulled down */
+ 	mmu_notifier_release(mm);
+-#ifdef CONFIG_LKL_EXT_USER
++#if defined(CONFIG_LKL_EXT_USER) && LKL_EXT_USER_DIAG_PRINTK
+ 	if (profile)
+ 		released = ktime_get_ns();
+ #endif
+@@ -2013,7 +2013,7 @@ void exit_mmap(struct mm_struct *mm)
+ 	vma = vma_next(&vmi);
+ 	if (!vma || unlikely(xa_is_zero(vma))) {
+ 		/* Can happen if dup_mmap() received an OOM */
+-#ifdef CONFIG_LKL_EXT_USER
++#if defined(CONFIG_LKL_EXT_USER) && LKL_EXT_USER_DIAG_PRINTK
+ 		if (profile)
+ 			unmapped = tables_freed = ktime_get_ns();
+ #endif
+@@ -2029,7 +2029,7 @@ void exit_mmap(struct mm_struct *mm)
+ 	/* Use ULONG_MAX here to ensure all VMAs in the mm are unmapped */
+ 	unmap_vmas(&tlb, &vmi.mas, vma, 0, ULONG_MAX, ULONG_MAX, false);
+ 	mmap_read_unlock(mm);
+-#ifdef CONFIG_LKL_EXT_USER
++#if defined(CONFIG_LKL_EXT_USER) && LKL_EXT_USER_DIAG_PRINTK
+ 	if (profile)
+ 		unmapped = ktime_get_ns();
+ #endif
+@@ -2045,7 +2045,7 @@ void exit_mmap(struct mm_struct *mm)
+ 	free_pgtables(&tlb, &vmi.mas, vma, FIRST_USER_ADDRESS,
+ 		      USER_PGTABLES_CEILING, true);
+ 	tlb_finish_mmu(&tlb);
+-#ifdef CONFIG_LKL_EXT_USER
++#if defined(CONFIG_LKL_EXT_USER) && LKL_EXT_USER_DIAG_PRINTK
+ 	if (profile)
+ 		tables_freed = ktime_get_ns();
+ #endif
+@@ -2072,7 +2072,7 @@ destroy:
+ 	__mt_destroy(&mm->mm_mt);
+ 	mmap_write_unlock(mm);
+ 	vm_unacct_memory(nr_accounted);
+-#ifdef CONFIG_LKL_EXT_USER
++#if defined(CONFIG_LKL_EXT_USER) && LKL_EXT_USER_DIAG_PRINTK
+ 	if (profile) {
+ 		u64 finished = ktime_get_ns();
+ 

@@ -1,0 +1,254 @@
+diff --git a/arch/lkl/Kconfig b/arch/lkl/Kconfig
+index a7e10923ac7a1e92f77c0bb1d72e53919590008b..3934447cefe1bf66eb2b7ecbad5ee89803410ca4 100644
+--- a/arch/lkl/Kconfig
++++ b/arch/lkl/Kconfig
+@@ -36,6 +36,15 @@ config LKL_EXT_USER
+ 	  semantics while a host runner projects Linux PTEs into its address
+ 	  space.  Runtime selection remains controlled by the LKL host.
+ 
++config LKL_OBSERVABILITY
++	bool "Bounded LKL kernel observability"
++	depends on LKL
++	default n
++	help
++	  Build the diagnostic-only, kernel-owned aggregate snapshot exporter.
++	  Collection remains disabled unless lkl_observe=on is present on the
++	  kernel command line and the host supplies the optional emit operation.
++
+ config LKL_EXT_USER_QUARTET_SELFTEST
+ 	bool "External-user quartet compaction test controls"
+ 	depends on LKL_EXT_USER && COMPACTION && DEBUG_FS
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index aca23e93f91addb3c748f9b308c77bd5736647b2..f3180a5ba21c6af365d4f50be367ead52616902a 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -96,6 +96,10 @@ LKL_ENTRY_POINTS := lkl_start_kernel lkl_sys_halt lkl_syscall lkl_trigger_irq \
+ 	lkl_external_task_vfork_cancel lkl_external_task_exec_detach \
+ 	lkl_external_task_set_proc_image lkl_external_proc_set_cpuinfo
+ 
++ifeq ($(CONFIG_LKL_OBSERVABILITY),y)
++LKL_ENTRY_POINTS += lkl_observability_snapshot
++endif
++
+ ifeq ($(CONFIG_LKL_EXT_USER),y)
+ LKL_ENTRY_POINTS += \
+ 	lkl_ext_user_syscall lkl_ext_user_resume lkl_ext_user_fault \
+diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/host_ops.h
+index 268939b692219cf829e45f22ab3d37ec0e754291..d66fb9541299acf43f18a075e5f93c32d6c50ea2 100644
+--- a/arch/lkl/include/uapi/asm/host_ops.h
++++ b/arch/lkl/include/uapi/asm/host_ops.h
+@@ -341,6 +341,12 @@ struct lkl_host_operations {
+ 	void *host_socket_opaque;
+ 	int (*host_socket)(void *opaque, int operation,
+ 			   struct lkl_host_socket_request *request);
++
++	/* Optional bounded binary observability transport. */
++	unsigned char observability_run_nonce[16];
++	void *observability_opaque;
++	int (*observability_emit)(void *opaque, const void *record,
++				  unsigned int length);
+ };
+ 
+ /**
+diff --git a/arch/lkl/kernel/Makefile b/arch/lkl/kernel/Makefile
+index 3ed0b1ef385559741c2aa563ed22b474a8f9623c..b358519cf24ccfc24c7103748c2d421703f735f0 100644
+--- a/arch/lkl/kernel/Makefile
++++ b/arch/lkl/kernel/Makefile
+@@ -6,4 +6,5 @@ KASAN_SANITIZE_stacktrace.o := n
+ 
+ obj-y = setup.o threads.o irq.o time.o syscalls.o external_tasks.o misc.o \
+ 	console.o syscalls_32.o cpu.o init.o stacktrace.o host_socket.o
++obj-$(CONFIG_LKL_OBSERVABILITY) += observability.o
+ obj-$(CONFIG_LKL_EXT_USER) += ext_user/
+diff --git a/arch/lkl/kernel/observability.c b/arch/lkl/kernel/observability.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..02978ad465f159b9c38161512874bb6e3db462f0
+--- /dev/null
++++ b/arch/lkl/kernel/observability.c
+@@ -0,0 +1,173 @@
++// SPDX-License-Identifier: GPL-2.0
++#include <linux/types.h>
++#include <asm/byteorder.h>
++#include <linux/errno.h>
++#include <linux/init.h>
++#include <linux/jump_label.h>
++#include <linux/ktime.h>
++#include <linux/string.h>
++#include <linux/workqueue.h>
++
++#include <asm/cpu.h>
++#include <asm/host_ops.h>
++
++#define LKL_KOBS_MAGIC 0x53424f4bU
++#define LKL_KOBS_SCHEMA 1
++#define LKL_KOBS_REVISION 1
++#define LKL_KOBS_KIND_OBSERVER_READY 1
++#define LKL_KOBS_KIND_HEALTH 2
++#define LKL_KOBS_KIND_HOST_FINAL 3
++#define LKL_KOBS_HEALTH_INTERVAL (30 * HZ)
++
++struct lkl_kobs_header_v1 {
++	__le32 magic;
++	__le16 schema;
++	__le16 kind;
++	__le32 length;
++	u8 run_nonce[16];
++	__le64 sequence;
++	__le64 snapshot_id;
++	__le16 part;
++	__le16 parts;
++	__le64 kernel_time_ns;
++	__le32 payload_crc32c;
++	__le32 schema_revision;
++} __packed;
++
++struct lkl_kobs_health_v1 {
++	__le64 produced_records;
++	__le64 emitted_records;
++	__le64 emit_failures;
++	__le64 exporter_held_ns;
++	__le64 exporter_max_held_ns;
++	__le32 milestone;
++	__le32 reserved;
++} __packed;
++
++struct lkl_kobs_record_v1 {
++	struct lkl_kobs_header_v1 header;
++	struct lkl_kobs_health_v1 payload;
++} __packed;
++
++static DEFINE_STATIC_KEY_FALSE(lkl_observe_key);
++static struct delayed_work lkl_kobs_health_work;
++static bool lkl_kobs_requested;
++static u8 lkl_kobs_nonce[16];
++static u64 lkl_kobs_sequence;
++static u64 lkl_kobs_snapshot;
++static u64 lkl_kobs_emitted;
++static u64 lkl_kobs_emit_failures;
++static u64 lkl_kobs_exporter_ns;
++static u64 lkl_kobs_exporter_max_ns;
++
++static u32 lkl_kobs_crc32c(const void *data, size_t length)
++{
++	const u8 *bytes = data;
++	u32 crc = ~0U;
++	size_t index;
++	int bit;
++
++	for (index = 0; index < length; index++) {
++		crc ^= bytes[index];
++		for (bit = 0; bit < 8; bit++)
++			crc = (crc >> 1) ^ (0x82f63b78U &
++				-(s32)(crc & 1));
++	}
++	return ~crc;
++}
++
++static int lkl_kobs_emit(u16 kind)
++{
++	struct lkl_kobs_record_v1 record;
++	u64 start_ns, elapsed_ns;
++	int ret;
++
++	if (!static_branch_unlikely(&lkl_observe_key))
++		return -EOPNOTSUPP;
++	if (!lkl_ops->observability_emit)
++		return -ENOSYS;
++
++	memset(&record, 0, sizeof(record));
++	record.header.magic = cpu_to_le32(LKL_KOBS_MAGIC);
++	record.header.schema = cpu_to_le16(LKL_KOBS_SCHEMA);
++	record.header.kind = cpu_to_le16(kind);
++	record.header.length = cpu_to_le32(sizeof(record));
++	memcpy(record.header.run_nonce, lkl_kobs_nonce,
++	       sizeof(record.header.run_nonce));
++	record.header.sequence = cpu_to_le64(++lkl_kobs_sequence);
++	record.header.snapshot_id = cpu_to_le64(++lkl_kobs_snapshot);
++	record.header.part = cpu_to_le16(1);
++	record.header.parts = cpu_to_le16(1);
++	record.header.kernel_time_ns = cpu_to_le64(ktime_get_ns());
++	record.header.schema_revision = cpu_to_le32(LKL_KOBS_REVISION);
++	record.payload.produced_records = cpu_to_le64(lkl_kobs_sequence);
++	record.payload.emitted_records = cpu_to_le64(lkl_kobs_emitted + 1);
++	record.payload.emit_failures = cpu_to_le64(lkl_kobs_emit_failures);
++	record.payload.exporter_held_ns = cpu_to_le64(lkl_kobs_exporter_ns);
++	record.payload.exporter_max_held_ns =
++		cpu_to_le64(lkl_kobs_exporter_max_ns);
++	record.payload.milestone = cpu_to_le32(kind);
++	record.header.payload_crc32c = cpu_to_le32(lkl_kobs_crc32c(
++		&record.payload, sizeof(record.payload)));
++
++	start_ns = lkl_ops->time();
++	ret = lkl_ops->observability_emit(lkl_ops->observability_opaque,
++		&record, sizeof(record));
++	elapsed_ns = lkl_ops->time() - start_ns;
++	lkl_kobs_exporter_ns += elapsed_ns;
++	if (elapsed_ns > lkl_kobs_exporter_max_ns)
++		lkl_kobs_exporter_max_ns = elapsed_ns;
++	if (ret == 0)
++		lkl_kobs_emitted++;
++	else
++		lkl_kobs_emit_failures++;
++	return ret;
++}
++
++static void lkl_kobs_health_worker(struct work_struct *work)
++{
++	(void)work;
++	lkl_kobs_emit(LKL_KOBS_KIND_HEALTH);
++	schedule_delayed_work(&lkl_kobs_health_work,
++		LKL_KOBS_HEALTH_INTERVAL);
++}
++
++static int __init lkl_kobs_param(char *value)
++{
++	if (value && (!strcmp(value, "on") || !strcmp(value, "1")))
++		lkl_kobs_requested = true;
++	return 0;
++}
++early_param("lkl_observe", lkl_kobs_param);
++
++static int __init lkl_kobs_init(void)
++{
++	if (!lkl_kobs_requested)
++		return 0;
++	static_branch_enable(&lkl_observe_key);
++	memcpy(lkl_kobs_nonce, lkl_ops->observability_run_nonce,
++	       sizeof(lkl_kobs_nonce));
++	INIT_DELAYED_WORK(&lkl_kobs_health_work, lkl_kobs_health_worker);
++	lkl_kobs_emit(LKL_KOBS_KIND_OBSERVER_READY);
++	schedule_delayed_work(&lkl_kobs_health_work,
++		LKL_KOBS_HEALTH_INTERVAL);
++	return 0;
++}
++late_initcall(lkl_kobs_init);
++
++int lkl_observability_snapshot(unsigned int kind)
++{
++	int ret;
++
++	if (!static_branch_unlikely(&lkl_observe_key))
++		return -EOPNOTSUPP;
++	if (kind != LKL_KOBS_KIND_HOST_FINAL)
++		return -EINVAL;
++	ret = lkl_cpu_get();
++	if (ret < 0)
++		return ret;
++	cancel_delayed_work(&lkl_kobs_health_work);
++	ret = lkl_kobs_emit(kind);
++	lkl_cpu_put();
++	return ret;
++}
+diff --git a/tools/lkl/include/lkl_host.h b/tools/lkl/include/lkl_host.h
+index ae74f056af1ad4b13522fd671c98299aa0b133b0..a8da7b507732d049b1502f42a34c1d0d28613d3f 100644
+--- a/tools/lkl/include/lkl_host.h
++++ b/tools/lkl/include/lkl_host.h
+@@ -12,6 +12,8 @@ extern struct lkl_host_operations lkl_host_ops;
+ extern void lkl_change_tls_mode(void);
+ void lkl_cpu_lease_snapshot(struct lkl_cpu_lease_state *state);
+ int lkl_cpu_lease_profile_snapshot(struct lkl_cpu_lease_profile *profile);
++#define LKL_OBSERVABILITY_SNAPSHOT_HOST_FINAL 3U
++int lkl_observability_snapshot(unsigned int kind);
+ 
+ /**
+  * lkl_printf - print a message via the host print operation

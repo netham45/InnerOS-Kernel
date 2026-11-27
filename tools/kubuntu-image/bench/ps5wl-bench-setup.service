@@ -1,0 +1,14 @@
+[Unit]
+Description=Prepare isolated PS5 benchmark desktop account
+Before=display-manager.service
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ps5wl-bench-setup
+RemainAfterExit=yes
+StandardOutput=append:/var/log/ps5wl-bench.log
+StandardError=journal
+
+[Install]
+WantedBy=graphical.target

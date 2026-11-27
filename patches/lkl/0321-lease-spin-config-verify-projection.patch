@@ -1,0 +1,263 @@
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index d668afe..e8159c5 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -66,7 +66,7 @@ LKL_ENTRY_POINTS := lkl_start_kernel lkl_sys_halt lkl_syscall lkl_trigger_irq \
+ 	lkl_cpu_acct_runs_snapshot lkl_cpu_acct_holdhist_snapshot \
+ 	lkl_cpu_acct_phases_snapshot lkl_cpu_acct_ext_runs \
+ 	lkl_cpu_acct_idle_snapshot lkl_cpu_acct_longholds_snapshot \
+-	lkl_cpu_acct_irqs_snapshot lkl_cpu_acct_preempt_snapshot \
++	lkl_cpu_acct_irqs_snapshot lkl_cpu_acct_preempt_snapshot lkl_cpu_spin_configure \
+ 	lkl_cpu_acct_cputime_enable \
+ 	lkl_external_task_claim_init \
+ 	lkl_external_task_bind lkl_external_task_bind_diagnostic \
+@@ -124,7 +124,7 @@ LKL_ENTRY_POINTS += \
+ 	lkl_ext_user_release_translation lkl_ext_user_reserve_native \
+ 	lkl_ext_user_release_native lkl_ext_user_reserve_foreign_arena \
+ 	lkl_ext_user_set_foreign_arena_layout \
+-	lkl_ext_user_project_page \
++	lkl_ext_user_project_page lkl_ext_user_verify_configure \
+ 	lkl_ext_user_page_fault lkl_ext_user_page_fault_retry \
+ 	lkl_ext_user_authorize_rehome \
+ 	lkl_ext_user_fault_batch \
+diff --git a/arch/lkl/include/asm/cpu_acct.h b/arch/lkl/include/asm/cpu_acct.h
+index e1b9d53..1383f18 100644
+--- a/arch/lkl/include/asm/cpu_acct.h
++++ b/arch/lkl/include/asm/cpu_acct.h
+@@ -425,6 +425,7 @@ extern u64 lkl_cpu_acct_pte_total;
+  * by the distance to the next such point instead of the end of the hold.
+  */
+ void lkl_cpu_poll_irqs(void);
++void lkl_cpu_spin_configure(unsigned int max_spinners, unsigned long long window_tsc);
+ /* Charge the lease owner's time slice since the last slice to @prev. */
+ void lkl_cpu_acct_seg_switch(struct task_struct *prev, u64 now, int override);
+ /*
+diff --git a/arch/lkl/include/asm/ext_user_mm.h b/arch/lkl/include/asm/ext_user_mm.h
+index 8a6b953..f06bc46 100644
+--- a/arch/lkl/include/asm/ext_user_mm.h
++++ b/arch/lkl/include/asm/ext_user_mm.h
+@@ -58,6 +58,7 @@ bool lkl_ext_user_test_native_slot_projected(struct mm_struct *mm,
+ #endif
+ bool lkl_ext_user_mm_native_attached(struct mm_struct *mm);
+ int lkl_ext_user_flush_mm(struct mm_struct *mm);
++void lkl_ext_user_verify_configure(unsigned int every);
+ struct lkl_ext_user_block *lkl_ext_user_block_prepare(struct mm_struct *mm,
+ 		unsigned long address, struct page **page, bool fresh,
+ 		bool noretry);
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+index e93f5be..c829dca 100644
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -814,14 +814,36 @@ static bool lkl_cpu_handoff_expired(void)
+  * that times out falls through to the sleeping path under cpu.lock, so it can
+  * never miss a release.  Spinning needs the TSC; elsewhere it is disabled.
+  */
++/*
++ * Spinner count and window are runtime-configurable (patch 0321): the host
++ * knows how many cores the process may really use (a console may give it a
++ * handful of a 16-core machine, with real-time driver threads on them), and
++ * spinning threads that compete with the lease holder's own helpers for those
++ * cores do more harm than good.  Defaults are conservative: one spinner,
++ * ~30 us; lkl_cpu_spin_configure(0, 0) disables spinning.
++ */
+ #if defined(__x86_64__)
+-#define LKL_CPU_SPIN_TSC 200000ULL
++#define LKL_CPU_SPIN_TSC_DEFAULT 50000ULL
++#define LKL_CPU_MAX_SPINNERS_DEFAULT 1U
+ #else
+-#define LKL_CPU_SPIN_TSC 0ULL
++#define LKL_CPU_SPIN_TSC_DEFAULT 0ULL
++#define LKL_CPU_MAX_SPINNERS_DEFAULT 0U
+ #endif
+-#define LKL_CPU_MAX_SPINNERS 4U
++static u64 cpu_spin_tsc = LKL_CPU_SPIN_TSC_DEFAULT;
++static unsigned int cpu_spin_max = LKL_CPU_MAX_SPINNERS_DEFAULT;
++#define LKL_CPU_SPIN_TSC READ_ONCE(cpu_spin_tsc)
++#define LKL_CPU_MAX_SPINNERS READ_ONCE(cpu_spin_max)
+ #define LKL_CPU_MAX_SPIN_GRANTS 4U
+ 
++/* Host: set the lease spinner cap and spin window (TSC cycles). */
++void lkl_cpu_spin_configure(unsigned int max_spinners, unsigned long long window_tsc)
++{
++#if defined(__x86_64__)
++	WRITE_ONCE(cpu_spin_tsc, window_tsc);
++	WRITE_ONCE(cpu_spin_max, window_tsc ? max_spinners : 0);
++#endif
++}
++
+ static inline void lkl_cpu_pause(void)
+ {
+ #if defined(__x86_64__)
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+index 02d8acc..84af60f 100644
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -100,6 +100,10 @@ struct lkl_ext_mm {
+ 	struct xarray blocks;
+ 	/* Per-4KiB slots already committed to the native projection. */
+ 	struct xarray projected;
++	/* Verify mode only: page address >> PAGE_SHIFT -> native physical page
++	 * (offset >> PAGE_SHIFT) last projected there, and the sampling cursor. */
++	struct xarray projected_phys;
++	unsigned long verify_cursor;
+ 	atomic64_t copy_moves;
+ 	atomic64_t shared_move_rejects;
+ 	atomic64_t uaccess_generation;
+@@ -843,6 +847,7 @@ int lkl_ext_user_mm_init(struct task_struct *task, struct mm_struct *mm)
+ 	mutex_init(&context->stack_window_mutex);
+ 	xa_init(&context->blocks);
+ 	xa_init(&context->projected);
++	xa_init(&context->projected_phys);
+ 	atomic_set(&context->metadata_refusal_logged, 0);
+ 	atomic_set(&context->code_grant_omission_logged, 0);
+ 	atomic_set(&context->pending_ops, 0);
+@@ -887,6 +892,7 @@ void lkl_ext_user_mm_destroy(struct mm_struct *mm)
+ 		lkl_ext_user_block_free(block);
+ 	xa_destroy(&context->blocks);
+ 	xa_destroy(&context->projected);
++	xa_destroy(&context->projected_phys);
+ 	mm->context.ext_user = NULL;
+ 	kfree(context);
+ }
+@@ -2172,10 +2178,20 @@ static int lkl_ext_user_fail_mm_at(struct mm_struct *mm, int error,
+  * Publish first, then record the exact native slots. A ledger allocation error
+  * tears down the entire native mm rather than leaving an untracked mapping.
+  */
++static unsigned int lkl_ext_user_verify_every;
++static atomic_t lkl_ext_user_verify_calls = ATOMIC_INIT(0);
++static atomic_t lkl_ext_user_verify_reports = ATOMIC_INIT(0);
++
++void lkl_ext_user_verify_configure(unsigned int every)
++{
++	WRITE_ONCE(lkl_ext_user_verify_every, every);
++}
++
+ static int lkl_ext_user_project_ops(struct mm_struct *mm,
+ 	const struct lkl_ext_user_projection *ops, u32 count)
+ {
+ 	struct lkl_ext_mm *context = mm->context.ext_user;
++	bool verify = READ_ONCE(lkl_ext_user_verify_every) != 0;
+ 	u32 index;
+ 	int error;
+ 
+@@ -2200,6 +2216,18 @@ static int lkl_ext_user_project_ops(struct mm_struct *mm,
+ 			unsigned long key = lkl_ext_user_block_key(addr);
+ 			unsigned long previous = xa_to_value(
+ 				xa_load(&context->projected, key));
++
++			if (verify) {
++				unsigned long pkey = addr >> PAGE_SHIFT;
++
++				if (op->kind == LKL_EXT_USER_PROJECT_MAP)
++					(void)xa_store(&context->projected_phys, pkey,
++						xa_mk_value((op->physical_offset +
++							(addr - op->address)) >> PAGE_SHIFT),
++						GFP_KERNEL);
++				else
++					xa_erase(&context->projected_phys, pkey);
++			}
+ 			unsigned long bit = BIT((addr %
+ 				LKL_EXT_USER_LAYOUT_GRANULE) >> PAGE_SHIFT);
+ 			unsigned long next = op->kind ==
+@@ -4826,6 +4854,57 @@ static void __lkl_ext_user_prefetch_exec(struct mm_struct *mm,
+ 		(void)lkl_ext_user_fail_mm(mm, error);
+ }
+ 
++/* Verify mode: compare up to 64 native-projected pages (a rotating cursor
++ * over the projected_phys ledger) with the Linux PTEs / owner ghosts as they
++ * are now. A page the native side still maps although Linux dropped it, or
++ * whose backing page changed without an UNMAP reaching the runner, is the
++ * stale-mapping corruption class (F189). Log-only; skipped while operations
++ * are pending or mmap_lock is contended; the first 32 reports are printed. */
++static void lkl_ext_user_verify_projection(struct mm_struct *mm)
++{
++	struct lkl_ext_mm *context = mm->context.ext_user;
++	unsigned long index = context->verify_cursor, key;
++	void *entry;
++	unsigned int checked = 0;
++
++	if (context->pending_count || context->failed || context->dying ||
++	    !mmap_read_trylock(mm))
++		return;
++	xa_for_each_start(&context->projected_phys, key, entry, index) {
++		unsigned long address = key << PAGE_SHIFT;
++		struct lkl_ext_user_projection op;
++		int error;
++
++		index = key + 1;
++		if (++checked > 64)
++			break;
++		if (lkl_ext_user_ticket_parked(mm, address))
++			continue;
++		error = lkl_ext_user_lookup_projection(mm, address, &op);
++		if (error == -EAGAIN)
++			continue;
++		if ((error == -EFAULT ||
++		     (!error && op.kind == LKL_EXT_USER_PROJECT_MAP &&
++		      (op.physical_offset >> PAGE_SHIFT) !=
++		      xa_to_value(entry))) &&
++		    atomic_inc_return(&lkl_ext_user_verify_reports) <= 32)
++			pr_emerg("ext_user_verify STALE mm_id=%llu pid=%d addr=%#lx %s native_phys=%#lx linux_phys=%#llx vma=%#lx-%#lx\n",
++				(unsigned long long)context->id,
++				task_pid_vnr(current), address,
++				error ? "linux_has_no_page" : "backing_changed",
++				xa_to_value(entry) << PAGE_SHIFT,
++				error ? 0ULL : (unsigned long long)op.physical_offset,
++				({ struct vm_area_struct *v = vma_lookup(mm, address);
++				   v ? v->vm_start : 0; }),
++				({ struct vm_area_struct *v = vma_lookup(mm, address);
++				   v ? v->vm_end : 0; }));
++	}
++	if (!entry && checked <= 64)
++		index = 0;
++	context->verify_cursor = index;
++	mmap_read_unlock(mm);
++}
++
+ int lkl_ext_user_project_page(struct lkl_external_task *handle, u64 address)
+ {
+ 	struct task_struct *task;
+@@ -4857,6 +4936,11 @@ int lkl_ext_user_project_page(struct lkl_external_task *handle, u64 address)
+ 	if (error == LKL_EXT_USER_PFN_OUTSIDE_RAM &&
+ 	    !current->mm->context.ext_user->failed)
+ 		error = -EFAULT;
++	if (!error && READ_ONCE(lkl_ext_user_verify_every) &&
++	    current->mm && lkl_ext_user_mm_managed(current->mm) &&
++	    atomic_inc_return(&lkl_ext_user_verify_calls) %
++	    READ_ONCE(lkl_ext_user_verify_every) == 0)
++		lkl_ext_user_verify_projection(current->mm);
+ 	lkl_ext_user_end_acct(handle);
+ 	return error;
+ }
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index 9099b2e..8446cb7 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -210,6 +210,9 @@ int lkl_ext_user_release_native(struct lkl_external_task *, uint64_t,
+ 				uint64_t);
+ /* Project an already-present PTE without advancing task execution state. */
+ int lkl_ext_user_project_page(struct lkl_external_task *, uint64_t);
++/* Diagnostic: every Nth fault projection, verify a bounded sample of the
++ * native-projected pages against the current Linux PTEs (0 = off). */
++void lkl_ext_user_verify_configure(unsigned int every);
+ long lkl_ext_user_page_fault(struct lkl_external_task *, uint64_t, uint32_t,
+ 			     struct lkl_ext_user_regs *);
+ long lkl_ext_user_page_fault_retry(struct lkl_external_task *, uint64_t,
+@@ -573,6 +576,17 @@ struct lkl_cpu_acct_preempt {
+ int lkl_cpu_acct_preempt_snapshot(struct lkl_cpu_acct_preempt *out);
+ void lkl_cpu_acct_cputime_enable(int on);
+ 
++/*
++ * Lease spinners (patch 0321): at most max_spinners threads spin on the lease
++ * for up to window_tsc TSC cycles before sleeping; (0, 0) disables spinning.
++ * The host sets it from the cores the process may use (one spinner per ~5
++ * usable cores is a sensible default).  Kernel default: 1 spinner, 50000
++ * cycles.  Safe to call at any time.
++ */
++#define LKL_CPU_SPIN_CONFIGURE_DECLARED_BY_KERNEL 1
++void lkl_cpu_spin_configure(unsigned int max_spinners,
++			    unsigned long long window_tsc);
++
+ #ifdef __cplusplus
+ }
+ #endif

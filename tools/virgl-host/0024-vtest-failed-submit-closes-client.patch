@@ -1,0 +1,53 @@
+diff --git a/vtest/util.c b/vtest/util.c
+--- a/vtest/util.c
++++ b/vtest/util.c
+@@ -52,6 +52,7 @@ int __failed_call(const char* func, const char *called, int ret)
+ {
+    fprintf(stderr, "%s called %s which failed (%d)\n", func, called, ret);
+-   return ret;
++   /* virglrenderer reports positive errno; vtest handlers report negative errors. */
++   return ret > 0 ? -ret : ret;
+ }
+ 
+ int __failure(const char* func, const char *reason, int ret)
+diff --git a/vtest/vtest_renderer.c b/vtest/vtest_renderer.c
+--- a/vtest/vtest_renderer.c
++++ b/vtest/vtest_renderer.c
+@@ -866,9 +866,11 @@ int vtest_lazy_init_context(struct vtest_context *ctx)
+                                           strlen(ctx->debug_name),
+                                           ctx->debug_name);
+    }
+    ctx->context_initialized = (ret == 0);
++   if (ret)
++      return report_failed_call("virgl_renderer_context_create", ret);
+ 
+-   return ret;
++   return 0;
+ }
+ 
+ void vtest_destroy_context(struct vtest_context *ctx)
+@@ -2737,7 +2739,9 @@ static int vtest_submit_cmd2_batch(struct vtest_context *ctx,
+    }
+ 
+    ret = virgl_renderer_submit_cmd((void *)cmds, ctx->ctx_id, batch->cmd_size);
+-   if (ret)
++   if (ret) {
++      ret = report_failed_call("virgl_renderer_submit_cmd", ret);
+       goto out;
++   }
+ 
+    if ((batch->flags & VCMD_SUBMIT_CMD2_FLAG_OUT_FENCE_FD) || batch->num_out_syncobj) {
+diff --git a/vtest/vtest_server.c b/vtest/vtest_server.c
+--- a/vtest/vtest_server.c
++++ b/vtest/vtest_server.c
+@@ -796,7 +796,9 @@ static int vtest_client_dispatch_commands(struct vtest_client *client)
+    ret = cmd->dispatch(header[0]);
+    TRACE_SCOPE_END(trace_scope);
+ 
+-   if (ret < 0) {
++   /* Handlers return zero on success.  Reject positive virglrenderer errnos
++    * too: otherwise SUBMIT_CMD2 can discard a fence and strand the client. */
++   if (ret != 0) {
+       return VTEST_CLIENT_ERROR_COMMAND_DISPATCH;
+    }
+ 

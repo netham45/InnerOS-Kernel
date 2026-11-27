@@ -1,0 +1,16 @@
+diff -r s16base/loader_reinit1060.inc s16/loader_reinit1060.inc
+--- a/loader_reinit1060.inc	2026-11-19 21:47:50.652524556 -0700
++++ b/loader_reinit1060.inc	2026-11-19 21:47:50.681324553 -0700
+@@ -257,7 +257,11 @@
+     return (void)p3phase(client, "reinit-refused", 2, 0), REINIT_REFUSED;
+   if (phase2_global_validate(&g))
+     return (void)p3phase(client, "reinit-refused", 3, 0), REINIT_REFUSED;
+-  if (g.state == PHASE2_ROUTER_QUARANTINED) {
++  /* A LIVE router that still counts one attachment (inflight 0) means the previous loader process died without detaching (killed
++   * mid-call): the same proof and recovery as a quarantine applies (the attached process must be gone from allproc or off the
++   * module's clone vector), otherwise the re-init's own precondition (attachment_count == 0) refuses. */
++  if (g.state == PHASE2_ROUTER_QUARANTINED ||
++      (g.state == PHASE2_ROUTER_LIVE && g.attachment_count == 1 && g.attached_proc && !g.inflight && !g.quarantined)) {
+     /* Recovery without a reboot. A quarantine means a previous run could not prove its callback finished; the loader
+      * process of that run is gone. Resume only when every counter is zero, the module is ACTIVE and the attached
+      * process's vector is not the module's clone (its process is gone or restored), then reopen the router as LIVE and

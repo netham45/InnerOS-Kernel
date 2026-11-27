@@ -1,0 +1,28 @@
+diff --git a/arch/lkl/kernel/ext_user/entry.c b/arch/lkl/kernel/ext_user/entry.c
+index b95d11cf8..2f29db460 100644
+--- a/arch/lkl/kernel/ext_user/entry.c
++++ b/arch/lkl/kernel/ext_user/entry.c
+@@ -278,7 +278,10 @@ int lkl_ext_user_set_xstate(struct lkl_external_task *handle,
+ 	if (ret)
+ 		return ret;
+ 	task = lkl_ext_user_task_struct(handle);
+-	memcpy(&task->thread.xstate, xstate, sizeof(*xstate));
++	task->thread.xstate.size = xstate->size;
++	task->thread.xstate.reserved = xstate->reserved;
++	task->thread.xstate.xfeatures = xstate->xfeatures;
++	memcpy(task->thread.xstate.data, xstate->data, xstate->size);
+ 	lkl_ext_user_end(handle);
+ 	return 0;
+ }
+@@ -295,7 +298,10 @@ int lkl_ext_user_get_xstate(struct lkl_external_task *handle,
+ 	if (ret)
+ 		return ret;
+ 	task = lkl_ext_user_task_struct(handle);
+-	memcpy(xstate, &task->thread.xstate, sizeof(*xstate));
++	xstate->size = task->thread.xstate.size;
++	xstate->reserved = task->thread.xstate.reserved;
++	xstate->xfeatures = task->thread.xstate.xfeatures;
++	memcpy(xstate->data, task->thread.xstate.data, xstate->size);
+ 	lkl_ext_user_end(handle);
+ 	return 0;
+ }

@@ -1,0 +1,58 @@
+diff -r s19base/loader_core_mode1060.inc s19/loader_core_mode1060.inc
+--- a/loader_core_mode1060.inc	2026-11-19 22:48:17.514390170 -0700
++++ b/loader_core_mode1060.inc	2026-11-19 22:48:27.832389898 -0700
+@@ -111,7 +111,7 @@
+ }
+ 
+ /* Read-only copy of the core's header and log ring out of the retained module image. */
+-static void core_ring_readout(int client, uint64_t image, uint64_t image_size)
++static void core_ring_readout_tagged(int client, uint64_t image, uint64_t image_size, const char *tag_header, const char *tag_data, const char *tag_done)
+ {
+   uint8_t header[CORE_HDR_BYTES], chunk[CORE_RING_CHUNK];
+   uint64_t magic, log_off, log_size, done = 0, chunks = 0;
+@@ -119,7 +119,7 @@
+     (void)loader_ack(client, "ring-read-failed", image, image_size);
+     return;
+   }
+-  (void)loader_ack_data(client, "ring-header", 0, header, sizeof(header));
++  (void)loader_ack_data(client, tag_header, 0, header, sizeof(header));
+   memcpy(&magic, header + CORE_HDR_MAGIC_OFFSET, 8);
+   memcpy(&log_off, header + CORE_HDR_LOG_OFF_OFFSET, 8);
+   memcpy(&log_size, header + CORE_HDR_LOG_SIZE_OFFSET, 8);
+@@ -138,13 +138,19 @@
+       (void)loader_ack(client, "ring-read-failed", log_off + done, count);
+       return;
+     }
+-    if (loader_ack_data(client, "ring", log_off + done, chunk, count))
++    if (loader_ack_data(client, tag_data, log_off + done, chunk, count))
+       return; /* collector gone: stop reading, the run continues to its own cleanup */
+     done += count;
+     ++chunks;
+   }
+-  (void)loader_ack(client, "ring-done", log_size, chunks);
++  (void)loader_ack(client, tag_done, log_size, chunks);
+ }
++
++/* Read-only copy of the core's header and log ring out of the retained module image (tags ring-header / ring / ring-done). */
++static void core_ring_readout(int client, uint64_t image, uint64_t image_size)
++{
++  core_ring_readout_tagged(client, image, image_size, "ring-header", "ring", "ring-done");
++}
+ #endif
+ 
+ #endif
+diff -r s19base/loader_reinit1060.inc s19/loader_reinit1060.inc
+--- a/loader_reinit1060.inc	2026-11-19 22:48:17.514390170 -0700
++++ b/loader_reinit1060.inc	2026-11-19 22:48:27.832389898 -0700
+@@ -366,6 +366,11 @@
+       return REINIT_REFUSED;
+     }
+   }
++#ifdef PHASE3_CORE_MODE
++  /* The re-init overwrites the image, and with it the previous run's log ring (what its process_exit handler, a kill or a kept guest left
++   * there). Read it out FIRST, read-only, under its own tags (ring0-header / ring0 / ring0-done). */
++  core_ring_readout_tagged(client, m.image_address, m.image_size, "ring0-header", "ring0", "ring0-done");
++#endif
+   env.global_address = rp.ga;
+   env.module_address = rp.ma;
+   env.blob = &blob;

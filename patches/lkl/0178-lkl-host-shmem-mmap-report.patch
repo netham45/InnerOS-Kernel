@@ -1,0 +1,114 @@
+From: LKL FreeBSD PS5 launch
+Subject: [PATCH] lkl: report the host error when a hosted alias mmap fails
+
+mmap_pages_for_ptes() BUGs when lkl_ops->shmem_mmap() cannot place a hosted
+kernel alias, but the host errno was lost. Ubuntu on the PS5 hit that BUG
+in journald. Before returning NULL, print the address, offset, size,
+protection and errno through lkl_host_ops.print and, on FreeBSD, every
+native map entry overlapping the range plus the size of the native map, so
+the BUG report says whether the range was occupied (and by what) or the
+host ran out of mappings.
+
+---
+--- a/tools/lkl/lib/posix-host.c
++++ b/tools/lkl/lib/posix-host.c
+@@ -25,7 +25,10 @@
+ #include <limits.h>
+ #ifdef __FreeBSD__
+ #include <pthread_np.h>
++#include <sys/sysctl.h>
++#include <sys/user.h>
+ #endif
++#include <stdarg.h>
+ #include <lkl_host.h>
+ #include "iomem.h"
+ #include "jmp_buf.h"
+@@ -938,6 +941,73 @@
+ 	return fd;
+ }
+ 
++static void shmem_report(const char *format, ...)
++{
++	char line[256];
++	va_list args;
++	int len;
++
++	va_start(args, format);
++	len = vsnprintf(line, sizeof(line), format, args);
++	va_end(args);
++	if (len <= 0 || !lkl_host_ops.print)
++		return;
++	if (len >= (int)sizeof(line))
++		len = sizeof(line) - 1;
++	lkl_host_ops.print(line, len);
++}
++
++/*
++ * A hosted kernel alias that cannot be placed ends in BUG(). Say whether
++ * the host ran out of mappings or something already occupies the range,
++ * and what it is.
++ */
++static void shmem_report_failure(void *addr, unsigned long pg_off,
++		unsigned long size, int prot, int error)
++{
++	shmem_report("lkl: shmem_mmap failed addr=%p offset=%#lx size=%#lx prot=%d errno=%d\n",
++		     addr, pg_off, size, prot, error);
++#ifdef __FreeBSD__
++	int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, getpid() };
++	unsigned long start = (unsigned long)addr, entries = 0, mapped = 0;
++	unsigned char *buffer, *cursor, *end;
++	size_t length = 0;
++
++	if (sysctl(mib, 4, NULL, &length, NULL, 0) != 0 || length == 0)
++		return;
++	length += length / 8;
++	buffer = malloc(length);
++	if (!buffer)
++		return;
++	if (sysctl(mib, 4, buffer, &length, NULL, 0) != 0) {
++		free(buffer);
++		return;
++	}
++	end = buffer + length;
++	for (cursor = buffer; cursor < end;) {
++		const struct kinfo_vmentry *entry = (const void *)cursor;
++
++		if ((size_t)(end - cursor) < sizeof(entry->kve_structsize) ||
++		    entry->kve_structsize == 0 ||
++		    (size_t)entry->kve_structsize > (size_t)(end - cursor))
++			break;
++		cursor += entry->kve_structsize;
++		entries++;
++		mapped += entry->kve_end - entry->kve_start;
++		if (entry->kve_end <= start || entry->kve_start >= start + size)
++			continue;
++		shmem_report("lkl: shmem_mmap occupant start=%#lx end=%#lx type=%d protection=%d flags=%d offset=%#lx\n",
++			     (unsigned long)entry->kve_start,
++			     (unsigned long)entry->kve_end, entry->kve_type,
++			     entry->kve_protection, entry->kve_flags,
++			     (unsigned long)entry->kve_offset);
++	}
++	shmem_report("lkl: shmem_mmap native map entries=%lu mapped_bytes=%#lx\n",
++		     entries, mapped);
++	free(buffer);
++#endif
++}
++
+ static void *lkl_shmem_mmap(void *addr, unsigned long pg_off,
+ 		unsigned long size, enum lkl_prot mem_prot_flags)
+ {
+@@ -945,8 +1015,13 @@
+ 	int flags = MAP_SHARED | MAP_FIXED_NOREPLACE;
+ 	void *ret = mmap(addr, size, prot, flags, shared_mem_fd, pg_off);
+ 
+-	if (ret == MAP_FAILED)
++	if (ret == MAP_FAILED) {
++		int error = errno;
++
++		shmem_report_failure(addr, pg_off, size, prot, error);
++		errno = error;
+ 		return NULL;
++	}
+ 	return ret;
+ }
+ #endif // LKL_HOST_CONFIG_MMU

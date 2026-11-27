@@ -1,0 +1,13 @@
+*.o
+*.ko
+*.kld
+.depend*
+export_syms
+machine
+x86
+i386
+opt_global.h
+vnode_if*.h
+vnode_if*.c
+test/build/
+test/malloc.txt

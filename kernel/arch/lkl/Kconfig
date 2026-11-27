@@ -1,0 +1,257 @@
+config LKL
+	def_bool y
+	depends on !SMP && (!COREDUMP || LKL_HOST_FREEBSD_KERNEL) && !USER_RETURN_NOTIFIER
+	select ARCH_THREAD_STACK_ALLOCATOR
+	select GENERIC_ATOMIC64
+	select GENERIC_HWEIGHT
+	select FLATMEM
+	select HAVE_PAGE_SIZE_4KB
+	select HAVE_ARCH_HUGE_VMALLOC if MMU
+	select HAVE_ARCH_TRANSPARENT_HUGEPAGE if LKL_EXT_USER_QUARTET
+	select ARCH_HAS_DEVMEM_IS_ALLOWED
+	select GENERIC_CLOCKEVENTS
+	select CLOCKSOURCE_VALIDATE_LAST_CYCLE
+	select GENERIC_CPU_DEVICES
+	select NO_HZ_IDLE
+	select NO_PREEMPT
+	select ARCH_WANT_FRAME_POINTERS
+	select GENERIC_STRNCPY_FROM_USER
+	select GENERIC_STRNLEN_USER
+	select HAVE_ARCH_KASAN
+	select TRACING
+	select HAVE_ARCH_SECCOMP_FILTER
+	select HAVE_ARCH_TRACEHOOK
+	select MMU_NOTIFIER
+	select HAVE_SPARSE_SYSCALL_NR
+	select HAVE_GENERIC_VDSO
+	select GENERIC_GETTIMEOFDAY
+	select GENERIC_VDSO_TIME_NS
+	select GENERIC_TIME_VSYSCALL
+	select ARCH_HAS_VDSO_DATA
+
+config LKL_HOST_FREEBSD_KERNEL
+	bool "Kernel-resident FreeBSD host"
+	depends on 64BIT && OUTPUT_FORMAT = "elf64-x86-64"
+	default n
+	select ARCH_HAS_ELF_RANDOMIZE if MMU
+	select HAVE_ARCH_MMAP_RND_BITS if MMU
+	help
+	  Build the LKL object for the kernel-resident PIC core, without a red
+	  zone or floating-point/SIMD register use. The host implementation is
+	  provided by core/, not the userspace tools/lkl host library.
+
+config IA32_EMULATION
+	def_bool LKL_HOST_FREEBSD_KERNEL && MMU
+	select ARCH_WANT_OLD_COMPAT_IPC
+	select COMPAT_OLD_SIGACTION
+	select HAVE_UID16
+	select OLD_SIGSUSPEND3
+
+config COMPAT
+	def_bool IA32_EMULATION
+
+config COMPAT_FOR_U64_ALIGNMENT
+	def_bool COMPAT
+
+config ARCH_MMAP_RND_BITS_MIN
+	default 28 if LKL_HOST_FREEBSD_KERNEL
+
+config ARCH_MMAP_RND_BITS_MAX
+	default 32 if LKL_HOST_FREEBSD_KERNEL
+
+config LKL_EXT_USER_QUARTET
+	bool "Usermode quartets: 16 KiB native projection granule (PS5)"
+	depends on MMU
+	default n
+	help
+	  The native projector maps 16 KiB granules (docs/PS5_QUARTET_DESIGN.md):
+	  every present PTE of an aligned 16 KiB user range maps frame
+	  owner + slot of one physically contiguous, 16 KiB-aligned owner, and the
+	  kernel projects whole granules with per-slot accesses.  Anonymous faults
+	  allocate order-2 blocks, and a granule that breaks the invariant is
+	  rehomed into a fresh owner at its next fault.  Off for the FreeBSD
+	  targets: their object code is unchanged.
+
+config LKL_EXT_USER_THP
+	bool "Project PMD-mapped transparent huge pages into external users"
+	depends on LKL_EXT_USER_QUARTET && TRANSPARENT_HUGEPAGE
+	default n
+	help
+	  Enable 2 MiB PMD leaf mappings and synchronous native revocation for
+	  the PS5 external-user projector. Other LKL targets keep their existing
+	  page-table and projection paths.
+
+config LKL_OBSERVABILITY
+	bool "Bounded LKL kernel observability"
+	select HAVE_SYSCALL_TRACEPOINTS
+	default n
+	help
+	  Build the diagnostic-only, kernel-owned aggregate snapshot exporter.
+	  Collection remains disabled unless lkl_observe=on is present on the
+	  kernel command line and the host supplies the optional emit operation.
+
+config OUTPUT_FORMAT
+	string "Output format"
+	default $(shell,$(srctree)/arch/lkl/scripts/cc-objdump-file-format.sh)
+
+config ARCH_DMA_ADDR_T_64BIT
+	def_bool 64BIT
+
+config PHYS_ADDR_T_64BIT
+	def_bool 64BIT
+
+config 64BIT
+	bool "64bit kernel"
+	default y if OUTPUT_FORMAT = "pe-x86-64"
+	default $(success,$(srctree)/arch/lkl/scripts/cc-objdump-file-format.sh|grep -q '^elf64-') if OUTPUT_FORMAT != "pe-x86-64"
+
+config MMU
+	bool "LKL MMU implementation"
+	depends on 64BIT
+	default n
+
+if MMU
+config PGTABLE_LEVELS
+	int
+	default 4
+
+config LKL_MEMORY_START
+	hex "Base address of LKL kernel RAM"
+	default 0x50000000
+	help
+	  Base address of kernel virtual address space for LKL. No particular
+	  reason for picking this specific value. It is assumed that the host
+	  mmap is able to map requested amount of memory at this address.
+	  STACK_TOP and VMALLOC_START values depend on it.
+
+config LKL_SHARED_KERNEL
+	bool "Shared kernel: hosted vmalloc aliases confined to a 4 GiB window"
+	default n
+	help
+	  The kernel runs in more than one process (docs/SHARED_KERNEL.md), so
+	  hosted vmalloc aliases must stay inside a window every process
+	  reserves, instead of anywhere above RAM.
+
+config LKL_TASK_UNMAPPED_BASE
+	hex
+	default 0x100000
+	help
+	  Starting virtual address for LKL user-space mmap. It is assumed that
+	  the host mmap is able to map requested amount of memory starting from
+	  this address.
+
+endif
+
+config COREDUMP
+	def_bool LKL_HOST_FREEBSD_KERNEL
+
+config CPU_BIG_ENDIAN
+	bool "Big-endian kernel"
+	default y if OUTPUT_FORMAT = "elf64-s390"
+	default n if OUTPUT_FORMAT != "elf64-s390"
+
+config GENERIC_CSUM
+	def_bool y
+
+config GENERIC_HWEIGHT
+	def_bool y
+
+config NO_IOPORT_MAP
+	def_bool y
+
+if LKL_HOST_FREEBSD_KERNEL
+choice
+	prompt "LKL timer frequency"
+	default HZ_100
+
+config HZ_100
+	bool "100 HZ"
+
+config HZ_250
+	bool "250 HZ"
+
+config HZ_300
+	bool "300 HZ"
+
+config HZ_1000
+	bool "1000 HZ"
+endchoice
+endif
+
+config HZ
+	int
+	default 100 if HZ_100
+	default 250 if HZ_250
+	default 300 if HZ_300
+	default 1000 if HZ_1000
+	default 100
+
+config CONSOLE_LOGLEVEL_QUIET
+	int "quiet console loglevel (1-15)"
+	range 1 15
+	default "4"
+	help
+	  loglevel to use when "quiet" is passed on the kernel commandline.
+
+	  When "quiet" is passed on the kernel commandline this loglevel
+	  will be used as the loglevel. IOW passing "quiet" will be the
+	  equivalent of passing "loglevel=<CONSOLE_LOGLEVEL_QUIET>"
+
+config PCI
+	bool "PCI support"
+	select NO_GENERIC_PCI_IOPORT_MAP
+	select GENERIC_PCI_IOMAP
+	select HAS_DMA
+	select ARCH_HAS_DMA_OPS
+	select PCI_MSI_ARCH_FALLBACKS if PCI_MSI
+	default y
+
+config RAID6_PQ_BENCHMARK
+	bool
+	default n
+
+config STACKTRACE_SUPPORT
+	def_bool y
+
+if KASAN
+config KASAN_SHADOW_OFFSET
+	hex "KASAN shadow offset"
+	default "0x0000200000000000" if OUTPUT_FORMAT = "elf64-x86-64"
+	default "0" if OUTPUT_FORMAT != "elf64-x86-64"
+
+config KASAN_SHADOW_SIZE
+	hex "KASAN shadow size"
+	default "0x0000100000000000" if OUTPUT_FORMAT = "elf64-x86-64"
+	default "0" if OUTPUT_FORMAT != "elf64-x86-64"
+endif
+
+config BUILTIN_CMDLINE
+	string "Built-in kernel command string"
+	default ""
+	help
+	  Enter arguments here that should be compiled into the kernel
+	  image and used at boot time. The command line provided to
+	  lkl_start_kernel is appended to this string to form the full
+	  command line.
+
+config LKL_HOST_MEMCPY
+	bool "Host provides memcpy"
+	default $(success,$(srctree)/arch/lkl/scripts/cc-objdump-file-format.sh|grep -q '^elf64-') if 64BIT
+	default $(success,$(srctree)/arch/lkl/scripts/cc-objdump-file-format.sh|grep -q '^elf32-') if !64BIT
+	help
+	  Set to "y" if LKL should call the host memcpy hook instead of
+	  performing memory copies manually.
+
+config LKL_HOST_MEMSET
+	bool "Host provides memset"
+	default LKL_HOST_MEMCPY
+	help
+	  Set to "y" if LKL should call the host memset hook instead of
+	  performing memory sets manually.
+
+config LKL_HOST_MEMMOVE
+	bool "Host provides memmove"
+	default LKL_HOST_MEMCPY
+	help
+	  Set to "y" if LKL should call the host memmove hook instead of
+	  performing memory moves manually.

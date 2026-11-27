@@ -1,0 +1,28 @@
+From: LKL FreeBSD prototype
+Subject: [PATCH] lkl: export newuname and alternate-stack UAPI
+
+The generic number is __NR_uname but the definition emitter gates its
+newuname wrapper on __NR_newuname. Provide the alias and exported UTS type.
+Include Linux signal UAPI so the installed header graph exports SS_* flags.
+Guest x86-64 numbers still require explicit decode in the supervisor.
+
+diff --git a/arch/lkl/include/uapi/asm/syscalls.h b/arch/lkl/include/uapi/asm/syscalls.h
+--- a/arch/lkl/include/uapi/asm/syscalls.h
++++ b/arch/lkl/include/uapi/asm/syscalls.h
+@@ -88,6 +88,8 @@
+ 
+ #define __NR_mmap_pgoff __NR3264_mmap
+ 
++#define __NR_newuname __NR_uname
++#include <linux/utsname.h>
+ #include <linux/time.h>
+ #include <linux/times.h>
+ #include <linux/timex.h>
+@@ -115,6 +117,7 @@
+ #include <linux/eventpoll.h>
+ #include <linux/uio.h>
+ #include <asm/signal.h>
++#include <linux/signal.h>
+ #include <asm/siginfo.h>
+ #include <linux/utime.h>
+ #include <asm/socket.h>

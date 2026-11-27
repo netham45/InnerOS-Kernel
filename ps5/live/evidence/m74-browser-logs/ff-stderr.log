@@ -1,0 +1,10 @@
+=====FILE ff-stderr.log 962 bytes
+[1111] Sandbox: CanCreateUserNamespace() clone() failure: EPERM
+[Parent 1111, SoftwareVsyncThread] WARNING: clock_gettime(CLOCK_MONOTONIC) failed.: file /builds/worker/checkouts/gecko/ipc/chromium/src/base/time_posix.cc:183
+[Parent 1111, SoftwareVsyncThread] WARNING: clock_gettime(CLOCK_MONOTONIC) failed.: file /builds/worker/checkouts/gecko/ipc/chromium/src/base/time_posix.cc:183
+[Parent 1111, Main Thread] WARNING: Failed to create DBus proxy for org.a11y.Bus: Failed to execute child process “dbus-launch” (No such file or directory)
+: 'glib warning', file checkouts/gecko/toolkit/xre/nsSigHandlers.cpp:237
+
+** (ps5-20261106T0336081:1111): WARNING **: 04:27:54.404: Failed to create DBus proxy for org.a11y.Bus: Failed to execute child process “dbus-launch” (No such file or directory)
+
+[Parent 1111, IPC I/O Parent] WARNING: process 2051 exited on signal 4: file checkouts/gecko/ipc/chromium/src/chrome/common/process_watcher_posix_sigchld.cc:161

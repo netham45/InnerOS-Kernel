@@ -1,0 +1,136 @@
+## (1) last 2 guest_task_census rows with tgid 687
+[44994118 ms] lklfb-ubuntu-init: RUNTIME {"event":"guest_task_census","pid":710,"tgid":687,"ppid":1,"comm":"Netlink Monitor","state":"S","state_bits":1,"exit_state":0,"handle_state":1,"fiber":1,"mailbox":1,"linux_syscall":0,"pending_signals":0,"shared_signals":0,"notify_count":0,"notify_missing":0,"sleep_pc":[9289381,9289406,1673664],"native_pid":28965,"native_state":5,"native_stop_kind":0,"owner_busy":0,"owner_stage":10,"owner_completion":0,"owner_transport_hint":0,"owner_pending_handoff":0,"owner_ready_queued":0,"owner_vfork_waiting":0,"owner_running":0,"owner_handoff_token":0,"owner_resume_generation":0,"owner_claimed_at_tsc":0,"owner_claim_age_tsc":0}
+[44994119 ms] lklfb-ubuntu-init: RUNTIME {"event":"guest_task_census","pid":711,"tgid":687,"ppid":1,"comm":"Socket Thread","state":"S","state_bits":1,"exit_state":0,"handle_state":1,"fiber":1,"mailbox":1,"linux_syscall":0,"pending_signals":0,"shared_signals":0,"notify_count":0,"notify_missing":0,"sleep_pc":[9289381,9289406,1673664],"native_pid":28965,"native_state":5,"native_stop_kind":0,"owner_busy":0,"owner_stage":10,"owner_completion":0,"owner_transport_hint":0,"owner_pending_handoff":0,"owner_ready_queued":0,"owner_vfork_waiting":0,"owner_running":0,"owner_handoff_token":0,"owner_resume_generation":0,"owner_claimed_at_tsc":0,"owner_claim_age_tsc":0}
+[44994121 ms] lklfb-ubuntu-init: RUNTIME {"event":"guest_task_census","pid":712,"tgid":687,"ppid":1,"comm":"IPDL Background","state":"S","state_bits":8193,"exit_state":0,"handle_state":1,"fiber":1,"mailbox":1,"linux_syscall":0,"pending_signals":0,"shared_signals":0,"notify_count":0,"notify_missing":0,"sleep_pc":[613088,614784,615028],"native_pid":28965,"native_state":5,"native_stop_kind":0,"owner_busy":0,"owner_stage":10,"owner_completion":0,"owner_transport_hint":0,"owner_pending_handoff":0,"owner_ready_queued":0,"owner_vfork_waiting":0,"owner_running":0,"owner_handoff_token":0,"owner_resume_generation":0,"owner_claimed_at_tsc":0,"owner_claim_age_tsc":0}
+[44994121 ms] lklfb-ubuntu-init: RUNTIME {"event":"guest_task_census","pid":719,"tgid":687,"ppid":1,"comm":"firefox-bin","state":"S","state_bits":8193,"exit_state":0,"handle_state":1,"fiber":1,"mailbox":1,"linux_syscall":0,"pending_signals":0,"shared_signals":0,"notify_count":0,"notify_missing":0,"sleep_pc":[613088,614784,615028],"native_pid":28965,"native_state":5,"native_stop_kind":0,"owner_busy":0,"owner_stage":10,"owner_completion":0,"owner_transport_hint":0,"owner_pending_handoff":0,"owner_ready_queued":0,"owner_vfork_waiting":0,"owner_running":0,"owner_handoff_token":0,"owner_resume_generation":0,"owner_claimed_at_tsc":0,"owner_claim_age_tsc":0}
+[44994122 ms] lklfb-ubuntu-init: RUNTIME {"event":"guest_task_census","pid":726,"tgid":687,"ppid":1,"comm":"HTML5 Parser","state":"S","state_bits":8193,"exit_state":0,"handle_state":1,"fiber":1,"mailbox":1,"linux_syscall":0,"pending_signals":0,"shared_signals":0,"notify_count":0,"notify_missing":0,"sleep_pc":[613088,614784,615028],"native_pid":28965,"native_state":5,"native_stop_kind":0,"owner_busy":0,"owner_stage":10,"owner_completion":0,"owner_transport_hint":0,"owner_pending_handoff":0,"owner_ready_queued":0,"owner_vfork_waiting":0,"owner_running":0,"owner_handoff_token":0,"owner_resume_generation":0,"owner_claimed_at_tsc":0,"owner_claim_age_tsc":0}
+[44994123 ms] lklfb-ubuntu-init: RUNTIME {"event":"guest_task_census","pid":733,"tgid":687,"ppid":1,"comm":"gdbus","state":"D","state_bits":258,"exit_state":0,"handle_state":1,"fiber":1,"mailbox":1,"linux_syscall":0,"pending_signals":0,"shared_signals":0,"notify_count":0,"notify_missing":0,"sleep_pc":[-5722,-221759,0],"native_pid":28965,"native_state":5,"native_stop_kind":0,"owner_busy":0,"owner_stage":0,"owner_completion":0,"owner_transport_hint":0,"owner_pending_handoff":0,"owner_ready_queued":0,"owner_vfork_waiting":0,"owner_running":0,"owner_handoff_token":0,"owner_resume_generation":0,"owner_claimed_at_tsc":0,"owner_claim_age_tsc":0}
+[44994124 ms] lklfb-ubuntu-init: RUNTIME {"event":"guest_task_census","pid":734,"tgid":687,"ppid":1,"comm":"JS Watchdog","state":"D","state_bits":258,"exit_state":0,"handle_state":1,"fiber":1,"mailbox":1,"linux_syscall":0,"pending_signals":0,"shared_signals":0,"notify_count":0,"notify_missing":0,"sleep_pc":[-5722,-221759,0],"native_pid":28965,"native_state":5,"native_stop_kind":0,"owner_busy":0,"owner_stage":0,"owner_completion":0,"owner_transport_hint":0,"owner_pending_handoff":0,"owner_ready_queued":0,"owner_vfork_waiting":0,"owner_running":0,"owner_handoff_token":0,"owner_resume_generation":0,"owner_claimed_at_tsc":0,"owner_claim_age_tsc":0}
+[44994125 ms] lklfb-ubuntu-init: RUNTIME {"event":"guest_task_census","pid":748,"tgid":687,"ppid":1,"comm":"Cache2 I/O","state":"S","state_bits":8193,"exit_state":0,"handle_state":1,"fiber":1,"mailbox":1,"linux_syscall":0,"pending_signals":0,"shared_signals":0,"notify_count":0,"notify_missing":0,"sleep_pc":[613088,614784,615028],"native_pid":28965,"native_state":5,"native_stop_kind":0,"owner_busy":0,"owner_stage":10,"owner_completion":0,"owner_transport_hint":0,"owner_pending_handoff":0,"owner_ready_queued":0,"owner_vfork_waiting":0,"owner_running":0,"owner_handoff_token":0,"owner_resume_generation":0,"owner_claimed_at_tsc":0,"owner_claim_age_tsc":0}
+[44994125 ms] lklfb-ubuntu-init: RUNTIME {"event":"guest_task_census","pid":750,"tgid":687,"ppid":1,"comm":"Cookie","state":"S","state_bits":8193,"exit_state":0,"handle_state":1,"fiber":1,"mailbox":1,"linux_syscall":0,"pending_signals":0,"shared_signals":0,"notify_count":0,"notify_missing":0,"sleep_pc":[613088,614784,615028],"native_pid":28965,"native_state":5,"native_stop_kind":0,"owner_busy":0,"owner_stage":10,"owner_completion":0,"owner_transport_hint":0,"owner_pending_handoff":0,"owner_ready_queued":0,"owner_vfork_waiting":0,"owner_running":0,"owner_handoff_token":0,"owner_resume_generation":0,"owner_claimed_at_tsc":0,"owner_claim_age_tsc":0}
+[44994126 ms] lklfb-ubuntu-init: RUNTIME {"event":"guest_task_census","pid":753,"tgid":687,"ppid":1,"comm":"TaskCon~ller #0","state":"S","state_bits":8193,"exit_state":0,"handle_state":1,"fiber":1,"mailbox":1,"linux_syscall":0,"pending_signals":0,"shared_signals":0,"notify_count":0,"notify_missing":0,"sleep_pc":[613088,614784,615028],"native_pid":28965,"native_state":5,"native_stop_kind":0,"owner_busy":0,"owner_stage":10,"owner_completion":0,"owner_transport_hint":0,"owner_pending_handoff":0,"owner_ready_queued":0,"owner_vfork_waiting":0,"owner_running":0,"owner_handoff_token":0,"owner_resume_generation":0,"owner_claimed_at_tsc":0,"owner_claim_age_tsc":0}
+[44994127 ms] lklfb-ubuntu-init: RUNTIME {"event":"guest_task_census","pid":754,"tgid":687,"ppid":1,"comm":"TaskCon~ller #1","state":"S","state_bits":8193,"exit_state":0,"handle_state":1,"fiber":1,"mailbox":1,"linux_syscall":0,"pending_signals":0,"shared_signals":0,"notify_count":0,"notify_missing":0,"sleep_pc":[613088,614784,615028],"native_pid":28965,"native_state":5,"native_stop_kind":0,"owner_busy":0,"owner_stage":10,"owner_completion":0,"owner_transport_hint":0,"owner_pending_handoff":0,"owner_ready_queued":0,"owner_vfork_waiting":0,"owner_running":0,"owner_handoff_token":0,"owner_resume_generation":0,"owner_claimed_at_tsc":0,"owner_claim_age_tsc":0}
+[44994129 ms] lklfb-ubuntu-init: RUNTIME {"event":"guest_task_census","pid":767,"tgid":687,"ppid":1,"comm":"StreamTrans #1","state":"D","state_bits":258,"exit_state":0,"handle_state":1,"fiber":1,"mailbox":1,"linux_syscall":0,"pending_signals":0,"shared_signals":0,"notify_count":0,"notify_missing":0,"sleep_pc":[-5722,-221759,0],"native_pid":28965,"native_state":5,"native_stop_kind":0,"owner_busy":0,"owner_stage":0,"owner_completion":0,"owner_transport_hint":0,"owner_pending_handoff":0,"owner_ready_queued":0,"owner_vfork_waiting":0,"owner_running":0,"owner_handoff_token":0,"owner_resume_generation":0,"owner_claimed_at_tsc":0,"owner_claim_age_tsc":0}
+[44994130 ms] lklfb-ubuntu-init: RUNTIME {"event":"guest_task_census","pid":768,"tgid":687,"ppid":1,"comm":"BgIOThr~Pool #1","state":"D","state_bits":258,"exit_state":0,"handle_state":1,"fiber":1,"mailbox":1,"linux_syscall":0,"pending_signals":0,"shared_signals":0,"notify_count":0,"notify_missing":0,"sleep_pc":[-5722,-221759,0],"native_pid":28965,"native_state":5,"native_stop_kind":0,"owner_busy":0,"owner_stage":0,"owner_completion":0,"owner_transport_hint":0,"owner_pending_handoff":0,"owner_ready_queued":0,"owner_vfork_waiting":0,"owner_running":0,"owner_handoff_token":0,"owner_resume_generation":0,"owner_claimed_at_tsc":0,"owner_claim_age_tsc":0}
+[44994130 ms] lklfb-ubuntu-init: RUNTIME {"event":"guest_task_census","pid":778,"tgid":687,"ppid":1,"comm":"StreamTrans #2","state":"S","state_bits":8193,"exit_state":0,"handle_state":1,"fiber":1,"mailbox":1,"linux_syscall":0,"pending_signals":0,"shared_signals":0,"notify_count":0,"notify_missing":0,"sleep_pc":[613088,614784,615028],"native_pid":28965,"native_state":5,"native_stop_kind":0,"owner_busy":0,"owner_stage":10,"owner_completion":0,"owner_transport_hint":0,"owner_pending_handoff":0,"owner_ready_queued":0,"owner_vfork_waiting":0,"owner_running":0,"owner_handoff_token":0,"owner_resume_generation":0,"owner_claimed_at_tsc":0,"owner_claim_age_tsc":0}
+[44994131 ms] lklfb-ubuntu-init: RUNTIME {"event":"guest_task_census","pid":798,"tgid":687,"ppid":1,"comm":"Worker Launcher","state":"S","state_bits":8193,"exit_state":0,"handle_state":1,"fiber":1,"mailbox":1,"linux_syscall":0,"pending_signals":0,"shared_signals":0,"notify_count":0,"notify_missing":0,"sleep_pc":[613088,614784,615028],"native_pid":28965,"native_state":5,"native_stop_kind":0,"owner_busy":0,"owner_stage":10,"owner_completion":0,"owner_transport_hint":0,"owner_pending_handoff":0,"owner_ready_queued":0,"owner_vfork_waiting":0,"owner_running":0,"owner_handoff_token":0,"owner_resume_generation":0,"owner_claimed_at_tsc":0,"owner_claim_age_tsc":0}
+[44994132 ms] lklfb-ubuntu-init: RUNTIME {"event":"guest_task_census","pid":799,"tgid":687,"ppid":1,"comm":"QuotaManager IO","state":"S","state_bits":8193,"exit_state":0,"handle_state":1,"fiber":1,"mailbox":1,"linux_syscall":0,"pending_signals":0,"shared_signals":0,"notify_count":0,"notify_missing":0,"sleep_pc":[613088,614784,615028],"native_pid":28965,"native_state":5,"native_stop_kind":0,"owner_busy":0,"owner_stage":10,"owner_completion":0,"owner_transport_hint":0,"owner_pending_handoff":0,"owner_ready_queued":0,"owner_vfork_waiting":0,"owner_running":0,"owner_handoff_token":0,"owner_resume_generation":0,"owner_claimed_at_tsc":0,"owner_claim_age_tsc":0}
+[44994133 ms] lklfb-ubuntu-init: RUNTIME {"event":"guest_task_census","pid":812,"tgid":687,"ppid":1,"comm":"IndexedDB IO #1","state":"D","state_bits":258,"exit_state":0,"handle_state":1,"fiber":1,"mailbox":1,"linux_syscall":0,"pending_signals":0,"shared_signals":0,"notify_count":0,"notify_missing":0,"sleep_pc":[-5722,-221759,0],"native_pid":28965,"native_state":5,"native_stop_kind":0,"owner_busy":0,"owner_stage":0,"owner_completion":0,"owner_transport_hint":0,"owner_pending_handoff":0,"owner_ready_queued":0,"owner_vfork_waiting":0,"owner_running":0,"owner_handoff_token":0,"owner_resume_generation":0,"owner_claimed_at_tsc":0,"owner_claim_age_tsc":0}
+[44994134 ms] lklfb-ubuntu-init: RUNTIME {"event":"guest_task_census","pid":814,"tgid":687,"ppid":1,"comm":"Softwar~cThread","state":"S","state_bits":8193,"exit_state":0,"handle_state":1,"fiber":1,"mailbox":1,"linux_syscall":0,"pending_signals":0,"shared_signals":0,"notify_count":0,"notify_missing":0,"sleep_pc":[613088,614784,615028],"native_pid":28965,"native_state":5,"native_stop_kind":0,"owner_busy":0,"owner_stage":10,"owner_completion":0,"owner_transport_hint":0,"owner_pending_handoff":0,"owner_ready_queued":0,"owner_vfork_waiting":0,"owner_running":0,"owner_handoff_token":0,"owner_resume_generation":0,"owner_claimed_at_tsc":0,"owner_claim_age_tsc":0}
+[44994134 ms] lklfb-ubuntu-init: RUNTIME {"event":"guest_task_census","pid":816,"tgid":687,"ppid":1,"comm":"Renderer","state":"S","state_bits":8193,"exit_state":0,"handle_state":1,"fiber":1,"mailbox":1,"linux_syscall":0,"pending_signals":0,"shared_signals":0,"notify_count":0,"notify_missing":0,"sleep_pc":[613088,614784,615028],"native_pid":28965,"native_state":5,"native_stop_kind":0,"owner_busy":0,"owner_stage":10,"owner_completion":0,"owner_transport_hint":0,"owner_pending_handoff":0,"owner_ready_queued":0,"owner_vfork_waiting":0,"owner_running":0,"owner_handoff_token":0,"owner_resume_generation":0,"owner_claimed_at_tsc":0,"owner_claim_age_tsc":0}
+[44994135 ms] lklfb-ubuntu-init: RUNTIME {"event":"guest_task_census","pid":817,"tgid":687,"ppid":1,"comm":"WRWorker#0","state":"S","state_bits":8193,"exit_state":0,"handle_state":1,"fiber":1,"mailbox":1,"linux_syscall":0,"pending_signals":0,"shared_signals":0,"notify_count":0,"notify_missing":0,"sleep_pc":[613088,614784,615028],"native_pid":28965,"native_state":5,"native_stop_kind":0,"owner_busy":0,"owner_stage":10,"owner_completion":0,"owner_transport_hint":0,"owner_pending_handoff":0,"owner_ready_queued":0,"owner_vfork_waiting":0,"owner_running":0,"owner_handoff_token":0,"owner_resume_generation":0,"owner_claimed_at_tsc":0,"owner_claim_age_tsc":0}
+[44994136 ms] lklfb-ubuntu-init: RUNTIME {"event":"guest_task_census","pid":818,"tgid":687,"ppid":1,"comm":"WRWorkerLP#0","state":"S","state_bits":8193,"exit_state":0,"handle_state":1,"fiber":1,"mailbox":1,"linux_syscall":0,"pending_signals":0,"shared_signals":0,"notify_count":0,"notify_missing":0,"sleep_pc":[613088,614784,615028],"native_pid":28965,"native_state":5,"native_stop_kind":0,"owner_busy":0,"owner_stage":10,"owner_completion":0,"owner_transport_hint":0,"owner_pending_handoff":0,"owner_ready_queued":0,"owner_vfork_waiting":0,"owner_running":0,"owner_handoff_token":0,"owner_resume_generation":0,"owner_claimed_at_tsc":0,"owner_claim_age_tsc":0}
+[44994137 ms] lklfb-ubuntu-init: RUNTIME {"event":"guest_task_census","pid":819,"tgid":687,"ppid":1,"comm":"WrGlyph~terizer","state":"S","state_bits":8193,"exit_state":0,"handle_state":1,"fiber":1,"mailbox":1,"linux_syscall":0,"pending_signals":0,"shared_signals":0,"notify_count":0,"notify_missing":0,"sleep_pc":[613088,614784,615028],"native_pid":28965,"native_state":5,"native_stop_kind":0,"owner_busy":0,"owner_stage":10,"owner_completion":0,"owner_transport_hint":0,"owner_pending_handoff":0,"owner_ready_queued":0,"owner_vfork_waiting":0,"owner_running":0,"owner_handoff_token":0,"owner_resume_generation":0,"owner_claimed_at_tsc":0,"owner_claim_age_tsc":0}
+[44994138 ms] lklfb-ubuntu-init: RUNTIME {"event":"guest_task_census","pid":820,"tgid":687,"ppid":1,"comm":"WRScene~ilder#0","state":"S","state_bits":8193,"exit_state":0,"handle_state":1,"fiber":1,"mailbox":1,"linux_syscall":0,"pending_signals":0,"shared_signals":0,"notify_count":0,"notify_missing":0,"sleep_pc":[613088,614784,615028],"native_pid":28965,"native_state":5,"native_stop_kind":0,"owner_busy":0,"owner_stage":10,"owner_completion":0,"owner_transport_hint":0,"owner_pending_handoff":0,"owner_ready_queued":0,"owner_vfork_waiting":0,"owner_running":0,"owner_handoff_token":0,"owner_resume_generation":0,"owner_claimed_at_tsc":0,"owner_claim_age_tsc":0}
+[44994138 ms] lklfb-ubuntu-init: RUNTIME {"event":"guest_task_census","pid":821,"tgid":687,"ppid":1,"comm":"WRScene~derLP#0","state":"S","state_bits":8193,"exit_state":0,"handle_state":1,"fiber":1,"mailbox":1,"linux_syscall":0,"pending_signals":0,"shared_signals":0,"notify_count":0,"notify_missing":0,"sleep_pc":[613088,614784,615028],"native_pid":28965,"native_state":5,"native_stop_kind":0,"owner_busy":0,"owner_stage":10,"owner_completion":0,"owner_transport_hint":0,"owner_pending_handoff":0,"owner_ready_queued":0,"owner_vfork_waiting":0,"owner_running":0,"owner_handoff_token":0,"owner_resume_generation":0,"owner_claimed_at_tsc":0,"owner_claim_age_tsc":0}
+
+## (2) last 3 fiber_stuck_census rows with pid 687
+[44694077 ms] lklfb-ubuntu-init: RUNTIME {"event":"fiber_stuck_census","pid":687,"tid":812,"comm":"firefox-bin","age_ms":26154,"stage":10,"action":0,"exec_progress":0,"finish_defers":0,"busy":1,"running":0,"vfork_waiting":0,"vfork_child":0,"parent":0,"vfork_waiter":0,"mailbox_operation":1,"mailbox_pending":1,"mailbox_queued":0,"mailbox_processing":0,"mailbox_generation":561,"completion_ready":0,"native_pid":28965,"native_state":3,"native_wake":868,"runner_resume_received":0,"runner_stop_published":0,"runner_stop_kind":0,"last_linux_number":202}
+[44694078 ms] lklfb-ubuntu-init: RUNTIME {"event":"fiber_stuck_census","pid":687,"tid":799,"comm":"firefox-bin","age_ms":31772,"stage":10,"action":0,"exec_progress":0,"finish_defers":0,"busy":1,"running":0,"vfork_waiting":0,"vfork_child":0,"parent":0,"vfork_waiter":0,"mailbox_operation":1,"mailbox_pending":1,"mailbox_queued":0,"mailbox_processing":0,"mailbox_generation":570,"completion_ready":0,"native_pid":28965,"native_state":3,"native_wake":810,"runner_resume_received":0,"runner_stop_published":0,"runner_stop_kind":0,"last_linux_number":202}
+[44694079 ms] lklfb-ubuntu-init: RUNTIME {"event":"fiber_stuck_census","pid":687,"tid":798,"comm":"firefox-bin","age_ms":32469,"stage":10,"action":0,"exec_progress":0,"finish_defers":0,"busy":1,"running":0,"vfork_waiting":0,"vfork_child":0,"parent":0,"vfork_waiter":0,"mailbox_operation":1,"mailbox_pending":1,"mailbox_queued":0,"mailbox_processing":0,"mailbox_generation":59,"completion_ready":0,"native_pid":28965,"native_state":3,"native_wake":82,"runner_resume_received":0,"runner_stop_published":0,"runner_stop_kind":0,"last_linux_number":202}
+
+## (3) events after :4798 mentioning pid 687 / native_worker 28965 (non-census)
+[44705119 ms] lklfb-ubuntu-init: RUNTIME {"event":"runner_island_failed","native_worker":28965,"kind":2,"anchor":1619001344,"length":33554432,"result":0,"reply":-3,"control_state":4,"control_poison":0,"failure_site":0,"failure_result":0,"failure_pc":0}
+[44705124 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_containment_abandoned","pid":687,"failure":-3,"tasks":41}
+[44705125 ms] lklfb-ubuntu-init: RUNTIME {"event":"linux_process_contained_error","pid":687,"native_worker":28965,"result":-3,"stage":"fiber","busy":false,"running":false,"last_linux_number":0,"worker_event":0,"worker_fault":0,"linux_fault_valid":false,"error_code_valid":false,"linux_signal":0,"trap_number":0,"fault_address":0}
+
+## lkl_acct_lease lines after death
+[44724028 ms] lklfb-ubuntu-init: RUNTIME {"event":"lkl_acct_lease","v":1,"point":"periodic","seq":9,"owner":0,"count":0,"sleepers":0,"spinners":0,"handoffs":0,"held_ms":0,"hint":0,"pc":"0x0","caller":"0x0","switches":0,"cur":[33,0,0,"host1"],"hostop":[0,"0x0",0,0,0]}
+[44754081 ms] lklfb-ubuntu-init: RUNTIME {"event":"lkl_acct_lease","v":1,"point":"periodic","seq":10,"owner":0,"count":0,"sleepers":0,"spinners":0,"handoffs":0,"held_ms":0,"hint":0,"pc":"0x0","caller":"0x0","switches":0,"cur":[33,0,0,"host1"],"hostop":[0,"0x0",0,0,0]}
+[44784031 ms] lklfb-ubuntu-init: RUNTIME {"event":"lkl_acct_lease","v":1,"point":"periodic","seq":11,"owner":0,"count":0,"sleepers":0,"spinners":0,"handoffs":0,"held_ms":0,"hint":0,"pc":"0x0","caller":"0x0","switches":0,"cur":[33,0,0,"host1"],"hostop":[0,"0x0",0,0,0]}
+
+## (4) lease_blocked_site rows after death
+[44724062 ms] lklfb-ubuntu-init: RUNTIME {"event":"lease_blocked_site","point":"periodic","site":"projection_apply_dedicated","count":190561,"cycles":941544180,"longest":28497279}
+[44724062 ms] lklfb-ubuntu-init: RUNTIME {"event":"lease_blocked_site","point":"periodic","site":"barrier_member_lock","count":351618,"cycles":441016934,"longest":1798935}
+[44724062 ms] lklfb-ubuntu-init: RUNTIME {"event":"lease_blocked_site","point":"periodic","site":"projection_barrier_stop","count":351618,"cycles":1542985986,"longest":976703}
+[44724062 ms] lklfb-ubuntu-init: RUNTIME {"event":"lease_blocked_site","point":"periodic","site":"projection_flush","count":430,"cycles":2999624,"longest":432013}
+[44754115 ms] lklfb-ubuntu-init: RUNTIME {"event":"lease_blocked_site","point":"periodic","site":"projection_apply_dedicated","count":202531,"cycles":959124702,"longest":28497279}
+[44754115 ms] lklfb-ubuntu-init: RUNTIME {"event":"lease_blocked_site","point":"periodic","site":"barrier_member_lock","count":353104,"cycles":443460714,"longest":1798935}
+[44754115 ms] lklfb-ubuntu-init: RUNTIME {"event":"lease_blocked_site","point":"periodic","site":"projection_barrier_stop","count":353104,"cycles":1549532145,"longest":976703}
+[44754115 ms] lklfb-ubuntu-init: RUNTIME {"event":"lease_blocked_site","point":"periodic","site":"projection_flush","count":471,"cycles":3105674,"longest":432013}
+[44784064 ms] lklfb-ubuntu-init: RUNTIME {"event":"lease_blocked_site","point":"periodic","site":"projection_apply_dedicated","count":216051,"cycles":985080105,"longest":28497279}
+[44784064 ms] lklfb-ubuntu-init: RUNTIME {"event":"lease_blocked_site","point":"periodic","site":"barrier_member_lock","count":354928,"cycles":446554455,"longest":1798935}
+[44784064 ms] lklfb-ubuntu-init: RUNTIME {"event":"lease_blocked_site","point":"periodic","site":"projection_barrier_stop","count":354928,"cycles":1557421940,"longest":976703}
+[44784064 ms] lklfb-ubuntu-init: RUNTIME {"event":"lease_blocked_site","point":"periodic","site":"projection_flush","count":513,"cycles":3216946,"longest":432013}
+
+## guest-side (ssh at guest ~560 s): ps -L -o pid,tid,stat,wchan:32,comm -p 687 + /proc/687/task/*/stat
+    687     706 Ssl  -                                IPC I/O Parent
+    687     708 Dsl  -                                Backgro~Pool #1
+    687     709 Dsl  -                                Timer
+    687     710 Ssl  -                                Netlink Monitor
+    687     711 Ssl  -                                Socket Thread
+    687     712 Ssl  -                                IPDL Background
+    687     719 Ssl  -                                firefox-bin
+    687     726 Ssl  -                                HTML5 Parser
+    687     733 Dsl  -                                gdbus
+    687     734 Dsl  -                                JS Watchdog
+    687     748 Ssl  -                                Cache2 I/O
+    687     750 Ssl  -                                Cookie
+    687     753 Ssl  -                                TaskCon~ller #0
+    687     754 Ssl  -                                TaskCon~ller #1
+    687     767 Dsl  -                                StreamTrans #1
+    687     768 Dsl  -                                BgIOThr~Pool #1
+    687     778 Ssl  -                                StreamTrans #2
+    687     798 Ssl  -                                Worker Launcher
+    687     799 Ssl  -                                QuotaManager IO
+    687     812 Dsl  -                                IndexedDB IO #1
+    687     814 Ssl  -                                Softwar~cThread
+    687     816 S<sl -                                Renderer
+    687     817 Ssl  -                                WRWorker#0
+    687     818 Ssl  -                                WRWorkerLP#0
+    687     819 Ssl  -                                WrGlyph~terizer
+    687     820 Ssl  -                                WRScene~ilder#0
+    687     821 Ssl  -                                WRScene~derLP#0
+    687     822 Ssl  -                                WRRende~ckend#0
+    687     823 Ssl  -                                WRScene~ilder#1
+    687     824 Ssl  -                                WRScene~derLP#1
+    687     825 Ssl  -                                WRRende~ckend#1
+    687     826 Ssl  -                                Compositor
+    687     830 Ssl  -                                ImageIO
+    687     839 Ssl  -                                IPC Launch
+    687     857 Ssl  -                                Permission
+    687     876 Dsl  -                                firefox-bin
+---STAT
+      1 876 (firefox-bin) D
+      1 857 (Permission) S
+      1 839 (IPC Launch)
+      1 830 (ImageIO) S
+      1 826 (Compositor) S
+      1 825 (WRRende~ckend#1) S
+      1 824 (WRScene~derLP#1) S
+      1 823 (WRScene~ilder#1) S
+      1 822 (WRRende~ckend#0) S
+      1 821 (WRScene~derLP#0) S
+      1 820 (WRScene~ilder#0) S
+      1 819 (WrGlyph~terizer) S
+      1 818 (WRWorkerLP#0) S
+      1 817 (WRWorker#0) S
+      1 816 (Renderer) S
+      1 814 (Softwar~cThread) S
+      1 812 (IndexedDB IO
+      1 799 (QuotaManager IO)
+      1 798 (Worker Launcher)
+      1 778 (StreamTrans #2)
+      1 768 (BgIOThr~Pool #1)
+      1 767 (StreamTrans #1)
+      1 754 (TaskCon~ller #1)
+      1 753 (TaskCon~ller #0)
+      1 750 (Cookie) S
+      1 748 (Cache2 I/O)
+      1 734 (JS Watchdog)
+      1 733 (gdbus) D
+      1 726 (HTML5 Parser)
+      1 719 (firefox-bin) S
+      1 712 (IPDL Background)
+      1 711 (Socket Thread)
+      1 710 (Netlink Monitor)
+      1 709 (Timer) D
+      1 708 (Backgro~Pool #1)
+      1 706 (IPC I/O
+      1 704 (glean.d~patcher) S
+      1 698 (gmain) S
+      1 697 (pool-spawner) S
+      1 696 (AsyncSi~lThread) S
+---CPU
+    687 Dsl  /opt/firefox/firefox --no-remote --profile /root/ffprof --new-window file:///usr/share/
+    840 S    /opt/firefox/firefox-bin -contentproc -ipcHandle 0 -signalPipe 1 -initialChannelId {d08

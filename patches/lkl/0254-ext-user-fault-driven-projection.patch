@@ -1,0 +1,679 @@
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -643,11 +643,6 @@
+ 		context->fork_child = true;
+ 	}
+ 	mm->context.ext_user = context;
+-	/* Internal policy, not the guest's mlockall state. Ordinary mmap and
+-	 * brk inherit VM_LOCKED; the exec argument stack is locked on attach.
+-	 */
+-	mm->def_flags |= VM_LOCKED;
+-	mm->def_flags &= ~VM_LOCKONFAULT;
+ 	return 0;
+ }
+ 
+@@ -2346,22 +2341,10 @@
+ 	return 0;
+ }
+ 
+-static int lkl_ext_user_population_error(struct mm_struct *mm,
+-	struct vm_area_struct *vma, unsigned long start, unsigned long end,
+-	const char *site, int error)
+-{
+-	pr_warn("ext_user_populate_failure site=%s error=%d pid=%d mm=%px vma_start=%#lx vma_end=%#lx vm_flags=%#lx start=%#lx end=%#lx locked_vm=%lu rlimit_memlock=%lu cap_ipc_lock=%d\n",
+-		site, error, task_pid_vnr(current), mm,
+-		vma->vm_start, vma->vm_end, (unsigned long)vma->vm_flags,
+-		start, end, mm->locked_vm, rlimit(RLIMIT_MEMLOCK),
+-		capable(CAP_IPC_LOCK));
+-	return error;
+-}
+-
+-/* Called before first native projection, with the external task bound as
+- * current. Native faults cannot drive Linux's ordinary stack expansion.
++/* Reserve the guest stack VMA without populating its pages. Subsequent
++ * native faults enter Linux handle_mm_fault through the tracer.
+  */
+-static int lkl_ext_user_populate_initial_stack(struct mm_struct *mm)
++static int lkl_ext_user_prepare_initial_stack(struct mm_struct *mm)
+ {
+ 	struct lkl_ext_mm *context = mm->context.ext_user;
+ 	struct vm_area_struct *vma;
+@@ -2429,157 +2412,6 @@
+ 	return 0;
+ }
+ 
+-/* mmap_lock protects the VMA and excludes fork's PTE copy until publication.
+- * The stack window mutex is separate from blocks_mutex because rehome takes
+- * blocks_mutex internally. All ranges start on a layout-granule boundary.
+- */
+-static int lkl_ext_user_populate_vma_range(struct mm_struct *mm,
+-	struct vm_area_struct *vma, unsigned long start, unsigned long end)
+-{
+-	unsigned long block;
+-	long populated;
+-	int error;
+-
+-	populated = populate_vma_page_range(vma, start, end, NULL);
+-	if (populated != (end - start) >> PAGE_SHIFT)
+-		return lkl_ext_user_population_error(mm, vma, start, end,
+-			"populate_vma_page_range",
+-			populated < 0 ? (int)populated : -ENOMEM);
+-	for (block = ALIGN_DOWN(start, LKL_EXT_USER_LAYOUT_GRANULE);
+-	     block < end; block += LKL_EXT_USER_LAYOUT_GRANULE) {
+-		error = lkl_ext_user_rehome_block(mm, block);
+-		if (error)
+-			return lkl_ext_user_population_error(mm, vma, block,
+-				block + LKL_EXT_USER_LAYOUT_GRANULE,
+-				"rehome_block", error);
+-	}
+-	error = lkl_ext_user_project_mm_range(mm, start, end);
+-	if (error)
+-		return lkl_ext_user_population_error(mm, vma, start, end,
+-			"project_mm_range", error);
+-	return 0;
+-}
+-
+-/* i_mmap_rwsem -> mmap_lock is inverted against mmap's lock order. Snapshot
+- * live managed mms under i_mmap_rwsem, then drop it before faulting pages.
+- * Recheck each VMA under mmap_lock because it may have changed meanwhile.
+- */
+-int lkl_ext_user_populate_file_growth(struct address_space *mapping,
+-				     loff_t old_size, loff_t new_size)
+-{
+-	struct mm_struct **mms;
+-	struct vm_area_struct *vma;
+-	pgoff_t first, last;
+-	size_t capacity = 8, count, i;
+-	int error = 0;
+-
+-	if (old_size < 0 || new_size <= old_size)
+-		return 0;
+-	first = ((u64)old_size + PAGE_SIZE - 1) >> PAGE_SHIFT;
+-	last = ((u64)new_size + PAGE_SIZE - 1) >> PAGE_SHIFT;
+-	if (first >= last)
+-		return 0;
+-
+-retry:
+-	mms = kmalloc_array(capacity, sizeof(*mms), GFP_KERNEL);
+-	if (!mms)
+-		return -ENOMEM;
+-	count = 0;
+-	i_mmap_lock_read(mapping);
+-	vma_interval_tree_foreach(vma, &mapping->i_mmap, first, last - 1) {
+-		struct mm_struct *mm = vma->vm_mm;
+-
+-		if (!lkl_ext_user_mm_managed(mm))
+-			continue;
+-		for (i = 0; i < count; i++)
+-			if (mms[i] == mm)
+-				break;
+-		if (i < count)
+-			continue;
+-		if (count == capacity)
+-			break;
+-		if (mmget_not_zero(mm))
+-			mms[count++] = mm;
+-	}
+-	i_mmap_unlock_read(mapping);
+-	if (vma) {
+-		for (i = 0; i < count; i++)
+-			mmput(mms[i]);
+-		kfree(mms);
+-		if (capacity > SIZE_MAX / 2 / sizeof(*mms))
+-			return -ENOMEM;
+-		capacity *= 2;
+-		goto retry;
+-	}
+-
+-	for (i = 0; i < count; i++) {
+-		struct mm_struct *mm = mms[i];
+-		VMA_ITERATOR(vmi, mm, 0);
+-		int mm_error = 0;
+-
+-		mmap_read_lock(mm);
+-		for_each_vma(vmi, vma) {
+-			pgoff_t begin, end;
+-			unsigned long start, stop;
+-
+-			if (!vma->vm_file || vma->vm_file->f_mapping != mapping ||
+-			    !vma_is_accessible(vma) ||
+-			    (vma->vm_flags & (VM_IO | VM_PFNMAP)))
+-				continue;
+-			begin = max(vma->vm_pgoff, first);
+-			end = min(vma->vm_pgoff + vma_pages(vma), last);
+-			if (begin >= end)
+-				continue;
+-			start = vma->vm_start + (begin - vma->vm_pgoff) * PAGE_SIZE;
+-			stop = vma->vm_start + (end - vma->vm_pgoff) * PAGE_SIZE;
+-			mm_error = lkl_ext_user_populate_vma_range(mm, vma,
+-							      start, stop);
+-			if (mm_error)
+-				break;
+-		}
+-		if (!mm_error)
+-			mm_error = lkl_ext_user_flush_mm(mm);
+-		mmap_read_unlock(mm);
+-		if (mm_error && !error)
+-			error = lkl_ext_user_fail_mm(mm, mm_error);
+-		mmput(mm);
+-	}
+-	kfree(mms);
+-	return error;
+-}
+-
+-/* Existing executable/argument mappings may precede vmspace attachment.
+- * Visit them after attachment, when PTE installation can publish native MAPs.
+- */
+-static int lkl_ext_user_populate_managed_mm(struct mm_struct *mm)
+-{
+-	VMA_ITERATOR(vmi, mm, 0);
+-	struct vm_area_struct *vma;
+-	struct lkl_ext_mm *context = mm->context.ext_user;
+-
+-	mmap_read_lock(mm);
+-	for_each_vma(vmi, vma) {
+-		unsigned long start = vma->vm_start;
+-		unsigned long end = vma->vm_end;
+-		int error;
+-
+-		if (!vma_is_accessible(vma) ||
+-		    (vma->vm_flags & (VM_IO | VM_PFNMAP)))
+-			continue;
+-		if (end == context->stack_end &&
+-		    start <= mm->start_stack && mm->start_stack < end &&
+-		    (vma->vm_flags & VM_GROWSDOWN))
+-			start = max(start, context->populated_floor);
+-		error = lkl_ext_user_populate_vma_range(mm, vma, start, end);
+-		if (error) {
+-			mmap_read_unlock(mm);
+-			return error;
+-		}
+-	}
+-	mmap_read_unlock(mm);
+-	return lkl_ext_user_flush_mm(mm);
+-}
+-
+ static void lkl_ext_user_attach_failure(const char *site, int error,
+ 	struct mm_struct *mm)
+ {
+@@ -2646,14 +2478,6 @@
+ 		goto out;
+ 	}
+ 	if (!context->vmspace) {
+-		/* setup_arg_pages installs the stack without inheriting def_flags.
+-		 * Lock existing VMAs and expand the stack before projecting its
+-		 * committed top window into native memory.
+-		 */
+-		site = "lock_current_mm";
+-		error = lkl_ext_user_lock_current_mm();
+-		if (error)
+-			goto out;
+ 		site = "notifier_get";
+ 		notifier = mmu_notifier_get(&lkl_ext_user_notifier_ops, current->mm);
+ 		if (IS_ERR(notifier)) {
+@@ -2680,12 +2504,8 @@
+ 			goto out;
+ 		}
+ 		context->vmspace = opaque;
+-		site = "initial_stack";
+-		error = lkl_ext_user_populate_initial_stack(current->mm);
+-		if (!error) {
+-			site = "managed_mm";
+-			error = lkl_ext_user_populate_managed_mm(current->mm);
+-		}
++		site = "prepare_initial_stack";
++		error = lkl_ext_user_prepare_initial_stack(current->mm);
+ 		if (error) {
+ 			lkl_ext_user_fail_mm(current->mm, error);
+ 			goto out;
+@@ -3117,11 +2937,6 @@
+ 		(unsigned long)(rsp - min(rsp, 2ULL << 20)),
+ 		LKL_EXT_USER_LAYOUT_GRANULE));
+ 	if (target < floor) {
+-		error = lkl_ext_user_populate_vma_range(mm, vma, target, floor);
+-		if (!error)
+-			error = lkl_ext_user_flush_mm(mm);
+-		if (error)
+-			goto unlock_mmap;
+ 		WRITE_ONCE(context->populated_floor, target);
+ 		*populated_floor = target;
+ 	}
+@@ -3492,18 +3307,26 @@
+ 	return error;
+ }
+ 
++static bool lkl_ext_user_fault_pte_present(struct mm_struct *mm,
++	unsigned long address);
++
++/* Only the accessed 16 KiB block can become a native DIRECT mapping. Fill
++ * its valid 4 KiB neighbors after Linux has successfully faulted the accessed
++ * page, and project the whole block including existing owner-pinned ghosts.
++ * Mark exactly the newly filled Linux PTEs as quartet fill.
++ */
+ static int lkl_ext_user_project_fault_page(struct mm_struct *mm,
+ 	unsigned long address)
+ {
+ 	struct lkl_ext_mm *context = mm->context.ext_user;
+ 	struct lkl_ext_user_projection operations[
+-		LKL_EXT_USER_FAULT_AROUND_PAGES];
++		LKL_EXT_USER_ANON_QUARTET_PAGES];
+ 	struct vm_area_struct *vma;
+ 	unsigned long page = address & PAGE_MASK;
+-	unsigned long window_size =
+-		LKL_EXT_USER_FAULT_AROUND_PAGES * PAGE_SIZE;
++	unsigned long base = ALIGN_DOWN(page, LKL_EXT_USER_LAYOUT_GRANULE);
+ 	unsigned long start, end, cursor;
+-	u32 count = 0;
++	u32 missing = 0, count = 0;
++	long populated;
+ 	int error;
+ 
+ 	mmap_read_lock(mm);
+@@ -3512,26 +3335,38 @@
+ 		mmap_read_unlock(mm);
+ 		return -EFAULT;
+ 	}
+-	if (lkl_ext_user_block_find(mm, address)) {
+-		start = ALIGN_DOWN(page, LKL_EXT_USER_LAYOUT_GRANULE);
+-		end = start + LKL_EXT_USER_LAYOUT_GRANULE;
++	start = max(base, vma->vm_start);
++	end = min(base + LKL_EXT_USER_LAYOUT_GRANULE, vma->vm_end);
++	if (!vma_is_accessible(vma) ||
++	    (vma->vm_flags & (VM_IO | VM_PFNMAP)))
+ 		goto scan;
+-	}
+-	if (vma->vm_file) {
+-		start = page & ~(window_size - 1);
+-		if (start < vma->vm_start)
+-			start = vma->vm_start;
+-		end = min(start + window_size, vma->vm_end);
+-		end = min(end, (page & PMD_MASK) + PMD_SIZE);
+-	} else {
+-		unsigned long quartet_size =
+-			LKL_EXT_USER_ANON_QUARTET_PAGES * PAGE_SIZE;
+-		unsigned long quartet_start = page & ~(quartet_size - 1);
+-
+-		start = max(quartet_start, vma->vm_start);
+-		end = min(quartet_start + quartet_size, vma->vm_end);
+-		end = min(end, (page & PMD_MASK) + PMD_SIZE);
+-	}
++	if (vma->vm_file && S_ISREG(file_inode(vma->vm_file)->i_mode)) {
++		loff_t bytes = i_size_read(file_inode(vma->vm_file));
++		u64 pages = bytes > 0 ? ((u64)bytes + PAGE_SIZE - 1) >>
++			PAGE_SHIFT : 0;
++		u64 available = pages > vma->vm_pgoff ?
++			min_t(u64, pages - vma->vm_pgoff, vma_pages(vma)) : 0;
++
++		end = min_t(unsigned long, end,
++			vma->vm_start + available * PAGE_SIZE);
++	}
++	if (start >= end || page < start || page >= end) {
++		mmap_read_unlock(mm);
++		return -EFAULT;
++	}
++	for (cursor = start; cursor < end; cursor += PAGE_SIZE)
++		if (cursor != page &&
++		    !lkl_ext_user_fault_pte_present(mm, cursor))
++			missing |= BIT((cursor - base) >> PAGE_SHIFT);
++	populated = populate_vma_page_range(vma, start, end, NULL);
++	if (populated != (end - start) >> PAGE_SHIFT) {
++		error = populated < 0 ? (int)populated : -ENOMEM;
++		goto fail;
++	}
++	error = lkl_ext_user_rehome_block(mm, base);
++	if (error)
++		goto fail;
+ scan:
+-	for (cursor = start; cursor < end; cursor += PAGE_SIZE) {
++	for (cursor = base; cursor < base + LKL_EXT_USER_LAYOUT_GRANULE;
++	     cursor += PAGE_SIZE) {
+ 		struct lkl_ext_user_projection operation;
+@@ -3541,8 +3377,12 @@
+ 			struct lkl_ext_user_projection *last =
+ 				count ? &operations[count - 1] : NULL;
+ 
++			if (operation.kind == LKL_EXT_USER_PROJECT_MAP &&
++			    (missing & BIT((cursor - base) >> PAGE_SHIFT)))
++				operation.flags |= LKL_EXT_USER_PROJECT_QUARTET_FILL;
+ 			if (last && last->kind == operation.kind &&
+ 			    last->prot == operation.prot &&
++			    last->flags == operation.flags &&
+ 			    last->mm_id == operation.mm_id &&
+ 			    last->address + last->length == operation.address &&
+ 			    last->physical_offset + last->length ==
+@@ -3565,6 +3405,7 @@
+ 	if (!error)
+ 		error = lkl_ext_user_projection_ops->project(context->vmspace,
+ 			operations, count);
++fail:
+ 	mmap_read_unlock(mm);
+ 	return error ? lkl_ext_user_fail_mm(mm, error) : 0;
+ }
+diff --git a/arch/lkl/include/asm/ext_user_mm.h b/arch/lkl/include/asm/ext_user_mm.h
+--- a/arch/lkl/include/asm/ext_user_mm.h
++++ b/arch/lkl/include/asm/ext_user_mm.h
+@@ -36,7 +36,6 @@
+ bool lkl_ext_user_mm_managed(struct mm_struct *mm);
+ bool lkl_ext_user_mm_native_projected(struct mm_struct *mm);
+ bool lkl_ext_user_mm_native_attached(struct mm_struct *mm);
+-int lkl_ext_user_lock_current_mm(void);
+ int lkl_ext_user_flush_mm(struct mm_struct *mm);
+ struct lkl_ext_user_block *lkl_ext_user_block_prepare(struct mm_struct *mm,
+ 		unsigned long address, struct page **page, bool fresh,
+@@ -88,8 +87,6 @@
+ 			    const void *from, unsigned long size);
+ int lkl_ext_user_project_mm_range(struct mm_struct *mm,
+ 				  unsigned long start, unsigned long end);
+-int lkl_ext_user_populate_file_growth(struct address_space *mapping,
+-				     loff_t old_size, loff_t new_size);
+ int lkl_ext_user_invalidate_file_write(struct address_space *mapping,
+ 				       loff_t offset, size_t length);
+ void lkl_ext_user_ghost_census_oom(void);
+@@ -111,10 +108,6 @@
+ static inline bool lkl_ext_user_mm_managed(struct mm_struct *mm)
+ {
+ 	return false;
+-}
+-static inline int lkl_ext_user_lock_current_mm(void)
+-{
+-	return 0;
+ }
+ static inline bool lkl_ext_user_pte_update(struct mm_struct *mm,
+ 		unsigned long address, pte_t *old, pte_t first,
+@@ -164,11 +157,6 @@
+ {
+ 	return 0;
+ }
+-static inline int lkl_ext_user_populate_file_growth(
+-		struct address_space *mapping, loff_t old_size, loff_t new_size)
+-{
+-	return 0;
+-}
+ static inline int lkl_ext_user_invalidate_file_write(
+ 		struct address_space *mapping, loff_t offset, size_t length)
+ {
+diff --git a/mm/mlock.c b/mm/mlock.c
+--- a/mm/mlock.c
++++ b/mm/mlock.c
+@@ -759,23 +759,6 @@
+ 	return 0;
+ }
+ 
+-#ifdef CONFIG_LKL_EXT_USER
+-/* The ELF stack is installed after mm_init and does not inherit def_flags.
+- * Use the normal mlock fixup so existing pages move to the unevictable LRU.
+- */
+-int lkl_ext_user_lock_current_mm(void)
+-{
+-	struct mm_struct *mm = current->mm;
+-	int error;
+-
+-	if (mmap_write_lock_killable(mm))
+-		return -EINTR;
+-	error = apply_mlockall_flags(MCL_CURRENT | MCL_FUTURE);
+-	mmap_write_unlock(mm);
+-	return error;
+-}
+-#endif
+-
+ SYSCALL_DEFINE1(mlockall, int, flags)
+ {
+ 	unsigned long lock_limit;
+diff --git a/mm/mmap.c b/mm/mmap.c
+--- a/mm/mmap.c
++++ b/mm/mmap.c
+@@ -213,20 +213,6 @@
+ 	if (do_brk_flags(&vmi, brkvma, oldbrk, newbrk - oldbrk, 0) < 0)
+ 		goto out;
+ 
+-#ifdef CONFIG_LKL_EXT_USER
+-	if (lkl_ext_user_mm_managed(mm)) {
+-		long nr = populate_vma_page_range(find_vma(mm, oldbrk),
+-						  oldbrk, newbrk, NULL);
+-		int error = nr < 0 ? nr : -ENOMEM;
+-
+-		if (nr == (newbrk - oldbrk) >> PAGE_SHIFT)
+-			error = lkl_ext_user_project_mm_range(mm, oldbrk, newbrk);
+-		if (error) {
+-			do_munmap(mm, oldbrk, newbrk - oldbrk, &uf);
+-			goto out;
+-		}
+-	}
+-#endif
+ 	mm->brk = brk;
+ 	if (mm->def_flags & VM_LOCKED)
+ 		populate = true;
+@@ -561,59 +547,6 @@
+ 	}
+ 
+ 	addr = mmap_region(file, addr, len, vm_flags, pgoff, uf);
+-#ifdef CONFIG_LKL_EXT_USER
+-	if (!IS_ERR_VALUE(addr) && lkl_ext_user_mm_managed(mm)) {
+-		struct vm_area_struct *vma = find_vma(mm, addr);
+-		unsigned long populated_end = addr + len;
+-		unsigned long block;
+-		int error;
+-		long nr;
+-
+-		if (!vma_is_accessible(vma) ||
+-		    (vma->vm_flags & (VM_IO | VM_PFNMAP)))
+-			return addr;
+-		if (file &&
+-		    S_ISREG(file_inode(file)->i_mode) &&
+-		    !is_file_hugepages(file)) {
+-			loff_t file_bytes = i_size_read(file_inode(file));
+-			u64 file_pages = file_bytes > 0 ?
+-				((u64)file_bytes + PAGE_SIZE - 1) >> PAGE_SHIFT : 0;
+-			u64 resident_pages = pgoff < file_pages ?
+-				file_pages - pgoff : 0;
+-
+-			/*
+-			 * A file mmap may extend beyond EOF. Those
+-			 * pages have no file backing and would SIGBUS on a
+-			 * Linux fault; do not eagerly fault them. In particular,
+-			 * ld.so temporarily maps an entire ELF image before
+-			 * replacing its segments, including a BSS page beyond
+-			 * the file. A missing native page is guest-fatal if
+-			 * actually accessed.
+-			 */
+-			if (resident_pages < len >> PAGE_SHIFT)
+-				populated_end = addr + resident_pages * PAGE_SIZE;
+-		}
+-		nr = populate_vma_page_range(vma, addr, populated_end, NULL);
+-		if (nr != (populated_end - addr) >> PAGE_SHIFT) {
+-			error = nr < 0 ? nr : -ENOMEM;
+-			goto managed_unmap;
+-		}
+-		for (block = ALIGN_DOWN(addr, LKL_EXT_USER_LAYOUT_GRANULE);
+-		     block < populated_end; block += LKL_EXT_USER_LAYOUT_GRANULE) {
+-			error = lkl_ext_user_rehome_block(mm, block);
+-			if (error)
+-				goto managed_unmap;
+-		}
+-		error = lkl_ext_user_project_mm_range(mm, addr, populated_end);
+-		if (error)
+-			goto managed_unmap;
+-		return addr;
+-managed_unmap:
+-		/* Never return a partially resident mapping to a runner. */
+-		do_munmap(mm, addr, len, uf);
+-		return error;
+-	}
+-#endif
+ 	if (!IS_ERR_VALUE(addr) &&
+ 	    ((vm_flags & VM_LOCKED) ||
+ 	     (flags & (MAP_POPULATE | MAP_NONBLOCK)) == MAP_POPULATE))
+diff --git a/mm/madvise.c b/mm/madvise.c
+--- a/mm/madvise.c
++++ b/mm/madvise.c
+@@ -912,26 +912,13 @@
+ 		unsigned long first = max(start, block);
+ 		unsigned long last = min(end, block +
+ 					 LKL_EXT_USER_LAYOUT_GRANULE);
+-		long populated;
+-
+-		if (vma_is_accessible(vma)) {
+-			populated = populate_vma_page_range(vma, first, last,
+-						    NULL);
+-			if (populated != (last - first) >> PAGE_SHIFT) {
+-				error = populated < 0 ? populated : -ENOMEM;
+-				goto refill_failed;
+-			}
+-			error = lkl_ext_user_rehome_block(mm, block);
+-			if (error)
+-				goto refill_failed;
+-		}
+ 		error = lkl_ext_user_project_mm_range(mm, first, last);
+ 		if (error)
+-			goto refill_failed;
++			goto project_failed;
+ 	}
+ 	return 0;
+ 
+-refill_failed:
++project_failed:
+ 	force_sig(SIGKILL);
+ 	return error;
+ }
+diff --git a/fs/open.c b/fs/open.c
+--- a/fs/open.c
++++ b/fs/open.c
+@@ -34,15 +34,12 @@
+ #include <linux/mnt_idmapping.h>
+ #include <linux/filelock.h>
+ 
+-#include <asm/ext_user_mm.h>
+-
+ #include "internal.h"
+ 
+ int do_truncate(struct mnt_idmap *idmap, struct dentry *dentry,
+ 		loff_t length, unsigned int time_attrs, struct file *filp)
+ {
+ 	int ret;
+-	loff_t old_size = i_size_read(dentry->d_inode);
+ 	struct iattr newattrs;
+ 
+ 	/* Not pretty: "inode->i_size" shouldn't really be signed. But it is. */
+@@ -67,9 +64,6 @@
+ 	/* Note any delegations or leases have already been broken: */
+ 	ret = notify_change(idmap, dentry, &newattrs, NULL);
+ 	inode_unlock(dentry->d_inode);
+-	if (!ret)
+-		ret = lkl_ext_user_populate_file_growth(dentry->d_inode->i_mapping,
+-				old_size, i_size_read(dentry->d_inode));
+ 	return ret;
+ }
+ 
+@@ -252,7 +246,6 @@
+ int vfs_fallocate(struct file *file, int mode, loff_t offset, loff_t len)
+ {
+ 	struct inode *inode = file_inode(file);
+-	loff_t old_size;
+ 	long ret;
+ 	loff_t sum;
+ 
+@@ -336,7 +329,6 @@
+ 	if (!file->f_op->fallocate)
+ 		return -EOPNOTSUPP;
+ 
+-	old_size = i_size_read(inode);
+ 	file_start_write(file);
+ 	ret = file->f_op->fallocate(file, mode, offset, len);
+ 
+@@ -351,9 +343,6 @@
+ 		fsnotify_modify(file);
+ 
+ 	file_end_write(file);
+-	if (!ret)
+-		ret = lkl_ext_user_populate_file_growth(file->f_mapping,
+-				old_size, i_size_read(inode));
+ 	return ret;
+ }
+ EXPORT_SYMBOL_GPL(vfs_fallocate);
+diff --git a/fs/read_write.c b/fs/read_write.c
+--- a/fs/read_write.c
++++ b/fs/read_write.c
+@@ -23,7 +23,6 @@
+ #include "internal.h"
+ 
+ #include <linux/uaccess.h>
+-#include <asm/ext_user_mm.h>
+ #include <asm/unistd.h>
+ 
+ const struct file_operations generic_ro_fops = {
+@@ -664,7 +663,6 @@
+ ssize_t vfs_write(struct file *file, const char __user *buf, size_t count, loff_t *pos)
+ {
+ 	ssize_t ret;
+-	loff_t old_size;
+ 
+ 	if (!(file->f_mode & FMODE_WRITE))
+ 		return -EBADF;
+@@ -678,7 +676,6 @@
+ 		return ret;
+ 	if (count > MAX_RW_COUNT)
+ 		count =  MAX_RW_COUNT;
+-	old_size = i_size_read(file_inode(file));
+ 	file_start_write(file);
+ 	if (file->f_op->write)
+ 		ret = file->f_op->write(file, buf, count, pos);
+@@ -692,10 +689,6 @@
+ 	}
+ 	inc_syscw(current);
+ 	file_end_write(file);
+-	if (ret > 0 && S_ISREG(file_inode(file)->i_mode))
+-		if (lkl_ext_user_populate_file_growth(file->f_mapping,
+-				old_size, i_size_read(file_inode(file))))
+-			return -EIO;
+ 	return ret;
+ }
+ 
+@@ -975,7 +968,6 @@
+ {
+ 	size_t tot_len;
+ 	ssize_t ret;
+-	loff_t old_size;
+ 
+ 	if (!(file->f_mode & FMODE_WRITE))
+ 		return -EBADF;
+@@ -992,17 +984,12 @@
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	old_size = i_size_read(file_inode(file));
+ 	file_start_write(file);
+ 	ret = do_iter_readv_writev(file, iter, ppos, WRITE, flags);
+ 	if (ret > 0)
+ 		fsnotify_modify(file);
+ 	file_end_write(file);
+ 
+-	if (ret > 0 && S_ISREG(file_inode(file)->i_mode))
+-		if (lkl_ext_user_populate_file_growth(file->f_mapping,
+-				old_size, i_size_read(file_inode(file))))
+-			return -EIO;
+ 	return ret;
+ }
+ EXPORT_SYMBOL(vfs_iter_write);
+diff --git a/arch/lkl/include/asm/ext_user.h b/arch/lkl/include/asm/ext_user.h
+--- a/arch/lkl/include/asm/ext_user.h
++++ b/arch/lkl/include/asm/ext_user.h
+@@ -110,6 +110,7 @@
+ #define LKL_EXT_USER_PROJECT_FILE_MISALIGNED	(1U << 5)
+ #define LKL_EXT_USER_PROJECT_EXEC_CONTENT	(1U << 6)
+ #define LKL_EXT_USER_PROJECT_CONTENT_PRESERVED	(1U << 7)
++#define LKL_EXT_USER_PROJECT_QUARTET_FILL	(1U << 8)
+ 
+ enum lkl_ext_user_projection_kind {
+ 	LKL_EXT_USER_PROJECT_MAP = 1,
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -74,6 +74,7 @@
+ #define LKL_EXT_USER_PROJECT_FILE_MISALIGNED (1U << 5)
+ #define LKL_EXT_USER_PROJECT_EXEC_CONTENT (1U << 6)
+ #define LKL_EXT_USER_PROJECT_CONTENT_PRESERVED (1U << 7)
++#define LKL_EXT_USER_PROJECT_QUARTET_FILL (1U << 8)
+ 
+ enum lkl_ext_user_projection_kind {
+ 	LKL_EXT_USER_PROJECT_MAP = 1,

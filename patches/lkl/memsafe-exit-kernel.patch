@@ -1,0 +1,172 @@
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -147,6 +147,7 @@
+ 	atomic_t pending_ops;
+ 	bool projection_overflow;
+ 	bool retain_projection_pin;
++	bool exit_release_eligible;
+ 	struct mmu_gather_batch *deferred_batches;
+ 	struct list_head deferred_cow_folios;
+ 	bool failed;
+@@ -508,10 +509,28 @@
+ 	schedule_delayed_work(&lkl_ext_user_dirty_work, 5 * HZ);
+ }
+ 
++/* exit_mm calls this before dropping the task's mm_users reference. The
++ * dirty worker or another temporary holder may perform the actual last
++ * mmput, so the exit decision belongs to the mm, not that worker's task. */
++void lkl_ext_user_mark_exit_release(struct mm_struct *mm)
++{
++	struct lkl_ext_mm *context = mm->context.ext_user;
++
++	if (!context || !(current->flags & PF_EXITING) ||
++	    current->signal->group_exec_task ||
++	    (!(current->signal->flags & SIGNAL_GROUP_EXIT) &&
++	     atomic_read(&current->signal->live) != 0))
++		return;
++	WRITE_ONCE(context->exit_release_eligible, true);
++}
++
++
+ /*
+- * The projection pin must not postpone Linux VMA/file teardown past zombie
+- * publication. mmput calls this after dropping the final non-projection user;
+- * native unmapping is synchronous, but native process death need not be.
++ * The projection pin normally does not postpone Linux VMA/file teardown
++ * past zombie publication. A native process still carrying live siblings
++ * after exit_group is different: freeing their mapped frames before native
++ * NOTE_EXIT is unsafe. Its last mm user retains this pin until the native
++ * retire path proves death and calls lkl_ext_user_put_projection().
+  */
+ bool lkl_ext_user_mmput_projection(struct mm_struct *mm, bool asynchronous)
+ {
+@@ -536,10 +555,31 @@
+ 	 */
+ 	context->async_last_user = true;
+ 	lkl_ext_user_mark_shared_dirty(mm, NULL, 0, ULONG_MAX);
+-	error = context->vmspace && lkl_ext_user_projection_ops ?
+-		LKL_ACCT_OP(LKL_CPU_ACCT_PH_OP_RELEASE,
+-			lkl_ext_user_projection_ops->release(context->vmspace,
+-							     context->id)) : 0;
++	if (context->vmspace && lkl_ext_user_projection_ops) {
++		/* An exiting task marked this mm before its own mmput; the
++		 * dirty worker may now own the last temporary reference. */
++		bool ordinary_exit = READ_ONCE(context->exit_release_eligible);
++		int (*release)(void *, u64) =
++			ordinary_exit && lkl_ext_user_projection_ops->release_exit ?
++			lkl_ext_user_projection_ops->release_exit :
++			lkl_ext_user_projection_ops->release;
++
++		error = LKL_ACCT_OP(LKL_CPU_ACCT_PH_OP_RELEASE,
++			release(context->vmspace, context->id));
++		if (error == LKL_EXT_USER_RELEASE_DEFERRED &&
++		    ordinary_exit && lkl_ext_user_projection_ops->release_exit) {
++			/* The host's lifecycle retirement will issue native
++			 * process-wide death, observe NOTE_EXIT, then drop this
++			 * pin. Never free mapped frames before that proof. */
++			context->retain_projection_pin = true;
++			context->vmspace = NULL;
++			context->released = true;
++			context->async_last_user = false;
++			return true;
++		}
++	} else {
++		error = 0;
++	}
+ 	if (WARN_ON_ONCE(error)) {
+ 		/* Never free pages without native unmapping proof. */
+ 		context->async_last_user = false;
+--- a/arch/lkl/include/asm/ext_user.h
++++ b/arch/lkl/include/asm/ext_user.h
+@@ -16,6 +16,7 @@
+ struct mm_struct;
+ /* Caller holds LKL's CPU lease; NULL mm means no external task is bound. */
+ int lkl_ext_user_bound_mm(struct mm_struct **mm);
++void lkl_ext_user_mark_exit_release(struct mm_struct *);
+ bool lkl_ext_user_mmput_projection(struct mm_struct *, bool asynchronous);
+ void lkl_ext_user_mmput_projection_async(struct mm_struct *);
+ 
+@@ -164,6 +165,9 @@
+ 			      u32 *count);
+ 
+ 
++/* Successful release_exit deferral, distinct from any release error code. */
++#define LKL_EXT_USER_RELEASE_DEFERRED 1
++
+ struct lkl_ext_user_projection_ops {
+ 	int (*attach)(void *opaque, u64 mm_id, s32 pid, s32 tid);
+ 	int (*project)(void *opaque,
+@@ -176,6 +180,9 @@
+ 	int (*translation_overlap)(void *opaque, u64 mm_id, u64 address,
+ 				   u64 length);
+ 	int (*release)(void *opaque, u64 mm_id);
++	/* Linux-initiated group exit (including signals) or final thread.
++	 * Positive deferral retains its mm pin until native NOTE_EXIT. */
++	int (*release_exit)(void *opaque, u64 mm_id);
+ };
+ /* Both the kernel and host headers assert every callback slot; an appended
+  * callback must update both layouts before either side can compile. */
+@@ -192,8 +199,9 @@
+ LKL_PROJECTION_OPS_ABI_ASSERT(translation_invalidate_end, 3);
+ LKL_PROJECTION_OPS_ABI_ASSERT(translation_overlap, 4);
+ LKL_PROJECTION_OPS_ABI_ASSERT(release, 5);
++LKL_PROJECTION_OPS_ABI_ASSERT(release_exit, 6);
+ _Static_assert(sizeof(struct lkl_ext_user_projection_ops) ==
+-	       6 * sizeof(void (*)(void)), "projection callback table size");
++	       7 * sizeof(void (*)(void)), "projection callback table size");
+ #undef LKL_PROJECTION_OPS_ABI_ASSERT
+ 
+ 
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -123,6 +123,9 @@
+ int lkl_ext_user_stack_window(struct lkl_external_task *, uint64_t rsp,
+ 			      uint64_t *populated_floor);
+ 
++/* Successful release_exit deferral, distinct from any release error code. */
++#define LKL_EXT_USER_RELEASE_DEFERRED 1
++
+ struct lkl_ext_user_projection_ops {
+ 	int (*attach)(void *, uint64_t, int32_t, int32_t);
+ 	int (*project)(void *, const struct lkl_ext_user_projection *, uint32_t);
+@@ -130,6 +133,8 @@
+ 	int (*translation_invalidate_end)(void *, uint64_t, uint64_t, uint64_t);
+ 	int (*translation_overlap)(void *, uint64_t, uint64_t, uint64_t);
+ 	int (*release)(void *, uint64_t);
++	/* Positive deferral retains the mm pin until native NOTE_EXIT. */
++	int (*release_exit)(void *, uint64_t);
+ };
+ /* Mirror the kernel's offset/size checks for every callback slot. */
+ #ifdef __cplusplus
+@@ -150,8 +155,9 @@
+ LKL_PROJECTION_OPS_ABI_ASSERT(translation_invalidate_end, 3);
+ LKL_PROJECTION_OPS_ABI_ASSERT(translation_overlap, 4);
+ LKL_PROJECTION_OPS_ABI_ASSERT(release, 5);
++LKL_PROJECTION_OPS_ABI_ASSERT(release_exit, 6);
+ LKL_PROJECTION_OPS_STATIC_ASSERT(sizeof(struct lkl_ext_user_projection_ops) ==
+-	       6 * sizeof(void (*)(void)), "projection callback table size");
++	       7 * sizeof(void (*)(void)), "projection callback table size");
+ #undef LKL_PROJECTION_OPS_ABI_ASSERT
+ #undef LKL_PROJECTION_OPS_STATIC_ASSERT
+ 
+--- a/kernel/exit.c
++++ b/kernel/exit.c
+@@ -76,6 +76,7 @@
+ #include <linux/uaccess.h>
+ #ifdef CONFIG_LKL_EXT_USER
+ #include <asm/ext_user_mm.h>
++#include <asm/ext_user.h>
+ #include <asm/cpu_acct.h>
+ #include <linux/ktime.h>
+ #include <linux/ratelimit.h>
+@@ -605,6 +606,10 @@
+ 	exit_mm_release(current, mm);
+ 	if (!mm)
+ 		return;
++#ifdef CONFIG_LKL_EXT_USER
++	/* Preserve Linux-initiated exit across a temporary dirty-worker mmget. */
++	lkl_ext_user_mark_exit_release(mm);
++#endif
+ 	mmap_read_lock(mm);
+ 	mmgrab_lazy_tlb(mm);
+ 	BUG_ON(mm != current->active_mm);

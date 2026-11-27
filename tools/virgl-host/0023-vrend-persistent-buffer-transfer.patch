@@ -1,0 +1,89 @@
+diff --git a/src/vrend/vrend_renderer.h b/src/vrend/vrend_renderer.h
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -109,8 +109,10 @@
+ #endif
+ 
+    uint64_t size;
+    GLbitfield buffer_storage_flags;
++   /* Existing persistent GL map; transfers must not map/unmap this buffer again. */
++   void *mapped_buffer;
+    GLuint memobj;
+ 
+    uint32_t blob_id;
+    struct list_head head;
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -9255,8 +9255,18 @@
+                             res->ptr + info->box->x, info->box->width);
+       return 0;
+    }
+ 
++   /* This buffer is already mapped persistently for a HOST3D blob.
++    * A second glMapBufferRange is invalid, and glUnmapBuffer would
++    * invalidate the guest-visible mapping still held by the front end. */
++   if (res->mapped_buffer) {
++      vrend_read_from_iovec(iov, num_iovs, info->offset,
++                            (char *)res->mapped_buffer + info->box->x,
++                            info->box->width);
++      return 0;
++   }
++
+    if (has_bit(res->storage_bits, VREND_STORAGE_GL_BUFFER)) {
+       GLuint map_flags = GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_WRITE_BIT;
+       struct virgl_sub_upload_data d;
+       d.box = info->box;
+@@ -9903,8 +9913,15 @@
+    if (has_bit(res->storage_bits, VREND_STORAGE_HOST_SYSTEM_MEMORY)) {
+       assert(!res->iov);
+       vrend_write_to_iovec(iov, num_iovs, info->offset,
+                            res->ptr + info->box->x, info->box->width);
++      return 0;
++   }
++
++   if (res->mapped_buffer) {
++      vrend_write_to_iovec(iov, num_iovs, info->offset,
++                           (char *)res->mapped_buffer + info->box->x,
++                           info->box->width);
+       return 0;
+    }
+ 
+    if (has_bit(res->storage_bits, VREND_STORAGE_GL_BUFFER)) {
+@@ -13485,15 +13502,20 @@
+ {
+    struct vrend_resource *res = (struct vrend_resource *)pres;
+    if (!has_bits(res->storage_bits, VREND_STORAGE_GL_BUFFER | VREND_STORAGE_GL_IMMUTABLE))
+       return -EINVAL;
++   if (res->mapped_buffer)
++      return -EBUSY;
+ 
+    glBindBufferARB(res->target, res->gl_id);
+    *map = glMapBufferRange(res->target, 0, res->size, res->buffer_storage_flags);
+-   if (!*map)
++   if (!*map) {
++      glBindBufferARB(res->target, 0);
+       return -EINVAL;
++   }
+ 
+    glBindBufferARB(res->target, 0);
++   res->mapped_buffer = *map;
+    *out_size = res->size;
+    return 0;
+ }
+ 
+@@ -13501,11 +13523,14 @@
+ {
+    struct vrend_resource *res = (struct vrend_resource *)pres;
+    if (!has_bits(res->storage_bits, VREND_STORAGE_GL_BUFFER | VREND_STORAGE_GL_IMMUTABLE))
+       return -EINVAL;
++   if (!res->mapped_buffer)
++      return -EINVAL;
+ 
+    glBindBufferARB(res->target, res->gl_id);
+    glUnmapBuffer(res->target);
++   res->mapped_buffer = NULL;
+    glBindBufferARB(res->target, 0);
+    return 0;
+ }
+ 

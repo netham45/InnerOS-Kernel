@@ -1,0 +1,41 @@
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -2033,5 +2033,19 @@
+ #endif
+ 
++/* A cold Linux PTE has no secondary native mapping to revoke. A live owner
++ * can expose PTE-less ghosts, so consult ownership and projected-slot ledgers.
++ * Pending operations might include an unflushed MAP; keep their ordering.
++ */
++static bool lkl_ext_user_block_native_visible(struct mm_struct *mm,
++	unsigned long address)
++{
++	struct lkl_ext_mm *context = mm->context.ext_user;
++
++	return context->pending_count ||
++		lkl_ext_user_block_find(mm, address) ||
++		xa_load(&context->projected, lkl_ext_user_block_key(address));
++}
++
+ int lkl_ext_user_flush_mm(struct mm_struct *mm)
+ {
+ 	struct lkl_ext_mm *context = mm->context.ext_user;
+@@ -2553,7 +2567,8 @@ bool lkl_ext_user_pte_update(struct mm_struct *mm, unsigned long address,
+ 				.address = page,
+ 				.length = PAGE_SIZE,
+ 			};
+-			if (!(lkl_ext_user_ticket_parked(mm, page) &&
++			if (lkl_ext_user_block_native_visible(mm, page) &&
++			    !(lkl_ext_user_ticket_parked(mm, page) &&
+ 			      is_swap_pte(next) &&
+ 			      is_migration_entry(pte_to_swp_entry(next))))
+ 				lkl_ext_user_projection_append(mm, operation);
+@@ -2632,6 +2647,7 @@ bool lkl_ext_user_pte_clear(struct mm_struct *mm, unsigned long address,
+ 		}
+ 	}
+ 	if (pte_present(old) &&
++	    lkl_ext_user_block_native_visible(mm, address) &&
+ 	    !lkl_ext_user_ticket_parked(mm, address))
+ 		lkl_ext_user_projection_append(mm, operation);
+ 	return true;

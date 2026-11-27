@@ -1,0 +1,1328 @@
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index 0f3e794b6..f5df0b869 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -58,7 +58,8 @@ endif
+ LDFLAGS_vmlinux += -r
+ LKL_ENTRY_POINTS := lkl_start_kernel lkl_sys_halt lkl_syscall lkl_trigger_irq \
+ 	lkl_get_free_irq lkl_put_irq lkl_is_running lkl_bug lkl_printf \
+-	lkl_init lkl_cleanup lkl_external_task_claim_init \
++	lkl_init lkl_cleanup lkl_sched_profile_snapshot \
++	lkl_external_task_claim_init \
+ 	lkl_external_task_bind lkl_external_task_bind_diagnostic \
+ 	lkl_external_task_try_bind lkl_external_task_unbind \
+ 	lkl_external_task_get_identity lkl_external_task_clone \
+diff --git a/arch/lkl/include/asm/cpu.h b/arch/lkl/include/asm/cpu.h
+index 903bec8c6..5bccec45a 100644
+--- a/arch/lkl/include/asm/cpu.h
++++ b/arch/lkl/include/asm/cpu.h
+@@ -4,11 +4,14 @@
+ int lkl_cpu_get(void);
+ int lkl_cpu_try_get(void);
+ void lkl_cpu_put(void);
++void lkl_cpu_put_parked(void);
++void lkl_cpu_cleanup_fiber(void);
+ int lkl_cpu_try_run_irq(int irq);
+ int lkl_cpu_init(void);
+ void lkl_cpu_shutdown(void);
+ void lkl_cpu_wait_shutdown(void);
+ void lkl_cpu_change_owner(lkl_thread_t owner);
++void lkl_cpu_assert_fiber_switch(void);
+ void lkl_cpu_set_irqs_pending(void);
+ 
+ #endif /* _ASM_LKL_CPU_H */
+diff --git a/arch/lkl/include/asm/host_ops.h b/arch/lkl/include/asm/host_ops.h
+index 90d07a905..c0ccf9887 100644
+--- a/arch/lkl/include/asm/host_ops.h
++++ b/arch/lkl/include/asm/host_ops.h
+@@ -6,6 +6,13 @@
+ 
+ extern struct lkl_host_operations *lkl_ops;
+ 
++static inline void lkl_sched_profile_event(
++	enum lkl_sched_profile_reason reason)
++{
++	if (lkl_ops->sched_profile_event)
++		lkl_ops->sched_profile_event(reason);
++}
++
+ #define lkl_puts(text) lkl_ops->print(text, strlen(text))
+ 
+ #endif
+diff --git a/arch/lkl/include/asm/syscalls.h b/arch/lkl/include/asm/syscalls.h
+index 9113351b2..c7ab4719b 100644
+--- a/arch/lkl/include/asm/syscalls.h
++++ b/arch/lkl/include/asm/syscalls.h
+@@ -4,7 +4,6 @@
+ int syscalls_init(void);
+ void syscalls_cleanup(void);
+ long lkl_syscall(long no, long *params);
+-void wakeup_idle_host_task(void);
+ long lkl_sys_halt(void);
+ 
+ #define sys_mmap sys_mmap_pgoff
+diff --git a/arch/lkl/include/asm/thread_info.h b/arch/lkl/include/asm/thread_info.h
+index bfda49b78..ab16e8c05 100644
+--- a/arch/lkl/include/asm/thread_info.h
++++ b/arch/lkl/include/asm/thread_info.h
+@@ -33,6 +33,7 @@ struct thread_info {
+ 	struct lkl_sem *sched_sem;
+ 	struct lkl_jmp_buf sched_jb;
+ 	struct lkl_jmp_buf ext_user_exit_jb;
++	void *fiber;
+ 	bool dead;
+ 	lkl_thread_t tid;
+ 	struct task_struct *prev_sched;
+@@ -57,8 +58,13 @@ static inline struct thread_info *current_thread_info(void)
+ unsigned long *arch_alloc_thread_stack_node(struct task_struct *, int node);
+ void arch_free_thread_stack(struct task_struct *tsk);
+ 
+-void threads_init(void);
++int threads_init(void (*fn)(void *), void *arg);
+ void threads_cleanup(void);
++struct task_struct *lkl_run_current_fiber(struct task_struct *home);
++#define LKL_FIBER_IDLE_PARK ((struct task_struct *)(~0UL))
++#define LKL_FIBER_IDLE_SHUTDOWN ((struct task_struct *)(~1UL))
++void lkl_fiber_suspend(struct task_struct *result);
++void lkl_handle_fiber_result(struct task_struct *selected);
+ 
+ #define TIF_SYSCALL_TRACE		0
+ #define TIF_NOTIFY_RESUME		1
+diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/host_ops.h
+index c663bd8c6..b9f54b498 100644
+--- a/arch/lkl/include/uapi/asm/host_ops.h
++++ b/arch/lkl/include/uapi/asm/host_ops.h
+@@ -4,6 +4,7 @@
+ /* Defined in {posix,nt}-host.c */
+ struct lkl_mutex;
+ struct lkl_sem;
++struct lkl_fiber;
+ struct lkl_tls_key;
+ typedef unsigned long lkl_thread_t;
+ struct lkl_jmp_buf {
+@@ -63,6 +64,41 @@ enum lkl_prot {
+ 	LKL_PROT_EXEC = 4,
+ };
+ 
++enum lkl_sched_profile_reason {
++	LKL_SCHED_PROFILE_NON_JUMP_SWITCH,
++	LKL_SCHED_PROFILE_JUMP_SWITCH,
++	LKL_SCHED_PROFILE_REMOTE_JUMP_SWITCH,
++	LKL_SCHED_PROFILE_CPU_SEM_WAIT,
++	LKL_SCHED_PROFILE_CPU_SEM_POST,
++	LKL_SCHED_PROFILE_FAIRNESS_PASS,
++	LKL_SCHED_PROFILE_EXIT_RESCHEDULE,
++	LKL_SCHED_PROFILE_IDLE_ENTRY,
++	LKL_SCHED_PROFILE_TIMER_REPROGRAM,
++	LKL_SCHED_PROFILE_TIMER_WAKE,
++	LKL_SCHED_PROFILE_TIMER_CALLBACK,
++	LKL_SCHED_PROFILE_JMP_BUF_SET,
++	LKL_SCHED_PROFILE_JMP_BUF_LONGJMP,
++};
++
++#ifndef LKL_SCHED_PROFILE_DEFINED
++#define LKL_SCHED_PROFILE_DEFINED
++struct lkl_sched_profile {
++	unsigned long long non_jump_switches;
++	unsigned long long jump_switches;
++	unsigned long long remote_jump_switches;
++	unsigned long long cpu_sem_waits;
++	unsigned long long cpu_sem_posts;
++	unsigned long long fairness_passes;
++	unsigned long long exit_reschedules;
++	unsigned long long idle_entries;
++	unsigned long long timer_reprograms;
++	unsigned long long timer_wakes;
++	unsigned long long timer_callbacks;
++	unsigned long long jmp_buf_sets;
++	unsigned long long jmp_buf_longjmps;
++};
++#endif
++
+ /**
+  * lkl_host_operations - host operations used by the Linux kernel
+  *
+@@ -96,6 +132,12 @@ enum lkl_prot {
+  * @thread_join - wait for the given thread to terminate. Returns 0
+  * for success, -1 otherwise
+  * @thread_stack - get the thread stack base and size of the current thread
++ * @fiber_alloc - allocate a guarded host stack and initialize a fiber
++ * @fiber_free - release a fiber that is not currently executing
++ * @fiber_switch - switch between a fiber and its carrier or two fibers
++ * @fiber_home - return the Linux task represented by this carrier's stack
++ * @fiber_result - return the Linux task selected before returning to the carrier
++ *
+  *
+  * @tls_alloc - allocate a thread local storage key; returns 0 if successful; if
+  * destructor is not NULL it will be called when a thread terminates with its
+@@ -165,6 +207,11 @@ struct lkl_host_operations {
+ 	lkl_thread_t (*thread_self)(void);
+ 	int (*thread_equal)(lkl_thread_t a, lkl_thread_t b);
+ 	void *(*thread_stack)(unsigned long *size);
++	void *(*fiber_alloc)(void (*fn)(void *), void *arg, unsigned int type);
++	void (*fiber_free)(void *fiber);
++	void (*fiber_switch)(void *from, void *to, void *cookie);
++	void *(*fiber_home)(void);
++	void *(*fiber_result)(void);
+ 
+ 	struct lkl_tls_key *(*tls_alloc)(void (*destructor)(void *));
+ 	void (*tls_free)(struct lkl_tls_key *key);
+@@ -207,6 +254,10 @@ struct lkl_host_operations {
+ 
+ 	/* Native VM granule used for hosted aliases; defaults to LKL PAGE_SIZE. */
+ 	unsigned long (*host_page_size)(void);
++
++	/* Optional, process-global scheduler handoff profiling. */
++	void (*sched_profile_event)(enum lkl_sched_profile_reason reason);
++	int (*sched_profile_snapshot)(struct lkl_sched_profile *profile);
+ };
+ 
+ /**
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+index b0e4cd17e..da47a0c5e 100644
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -91,6 +91,15 @@ void lkl_cpu_change_owner(lkl_thread_t owner)
+ 	cpu.owner = owner;
+ 	lkl_ops->mutex_unlock(cpu.lock);
+ }
++void lkl_cpu_assert_fiber_switch(void)
++{
++	lkl_ops->mutex_lock(cpu.lock);
++	if (cpu.count != 1 || !cpu.owner ||
++	    !lkl_ops->thread_equal(cpu.owner, lkl_ops->thread_self()))
++		lkl_bug("fiber switch outside outermost CPU ownership\n");
++	lkl_ops->mutex_unlock(cpu.lock);
++}
++
+ 
+ int lkl_cpu_get(void)
+ {
+@@ -104,6 +113,7 @@ int lkl_cpu_get(void)
+ 	while (ret == 0) {
+ 		cpu.sleepers++;
+ 		__cpu_try_get_unlock(ret, 0);
++		lkl_sched_profile_event(LKL_SCHED_PROFILE_CPU_SEM_WAIT);
+ 		lkl_ops->sem_down(cpu.sem);
+ 		ret = __cpu_try_get_lock(0);
+ 	}
+@@ -123,8 +133,11 @@ int lkl_cpu_try_get(void)
+ 	return ret;
+ }
+ 
+-void lkl_cpu_put(void)
++static void __lkl_cpu_put(void)
+ {
++	struct task_struct *selected;
++
++retry:
+ 	lkl_ops->mutex_lock(cpu.lock);
+ 
+ 	if (!cpu.count || !cpu.owner ||
+@@ -138,13 +151,40 @@ void lkl_cpu_put(void)
+ 		lkl_ops->mutex_lock(cpu.lock);
+ 	}
+ 
+-	if (test_ti_thread_flag(current_thread_info(), TIF_HOST_THREAD) &&
+-	    !single_task_running() && cpu.count == 1) {
+-		if (in_interrupt())
+-			lkl_bug("%s: in interrupt\n", __func__);
+-		lkl_ops->mutex_unlock(cpu.lock);
+-		thread_sched_jb();
+-		return;
++	/*
++	 * Idle is not counted in nr_running.  Resume its fiber whenever another
++	 * task is runnable so schedule_idle() can wake the selected task's host
++	 * thread.  The host-task branch retains the original fairness pass.
++	 */
++	if (cpu.count == 1 &&
++	    ((current_thread_info()->fiber &&
++	      nr_running()) ||
++	     (test_ti_thread_flag(current_thread_info(), TIF_HOST_THREAD) &&
++	      !single_task_running()))) {
++		if (test_ti_thread_flag(current_thread_info(),
++					TIF_HOST_THREAD)) {
++			lkl_sched_profile_event(
++				LKL_SCHED_PROFILE_FAIRNESS_PASS);
++			if (in_interrupt())
++				lkl_bug("%s: in interrupt\n", __func__);
++			lkl_ops->mutex_unlock(cpu.lock);
++			thread_sched_jb();
++			return;
++		}
++		if (current_thread_info()->fiber) {
++			if (in_interrupt())
++				lkl_bug("%s: in interrupt\n", __func__);
++			lkl_ops->mutex_unlock(cpu.lock);
++			selected = lkl_run_current_fiber(NULL);
++			if (selected == LKL_FIBER_IDLE_SHUTDOWN) {
++				lkl_cpu_cleanup_fiber();
++				return;
++			}
++			if (selected == LKL_FIBER_IDLE_PARK)
++				goto retry;
++			lkl_handle_fiber_result(selected);
++			return;
++		}
+ 	}
+ 
+ 	if (--cpu.count > 0) {
+@@ -154,6 +182,7 @@ void lkl_cpu_put(void)
+ 
+ 	if (cpu.sleepers) {
+ 		cpu.sleepers--;
++		lkl_sched_profile_event(LKL_SCHED_PROFILE_CPU_SEM_POST);
+ 		lkl_ops->sem_up(cpu.sem);
+ 	}
+ 
+@@ -162,6 +191,16 @@ void lkl_cpu_put(void)
+ 	lkl_ops->mutex_unlock(cpu.lock);
+ }
+ 
++void lkl_cpu_put(void)
++{
++	__lkl_cpu_put();
++}
++
++void lkl_cpu_put_parked(void)
++{
++	__lkl_cpu_put();
++}
++
+ int lkl_cpu_try_run_irq(int irq)
+ {
+ 	int ret;
+@@ -204,24 +245,31 @@ static void lkl_cpu_cleanup(bool shutdown)
+ 		lkl_ops->mutex_free(cpu.lock);
+ }
+ 
++void lkl_cpu_cleanup_fiber(void)
++{
++	lkl_ops->mutex_lock(cpu.lock);
++	while (cpu.sleepers--)
++		lkl_ops->sem_up(cpu.sem);
++	lkl_ops->mutex_unlock(cpu.lock);
++
++	lkl_cpu_cleanup(true);
++}
++
+ void arch_cpu_idle(void)
+ {
++	lkl_sched_profile_event(LKL_SCHED_PROFILE_IDLE_ENTRY);
+ 	if (cpu.shutdown_gate >= MAX_THREADS) {
+-
+-		lkl_ops->mutex_lock(cpu.lock);
+-		while (cpu.sleepers--)
+-			lkl_ops->sem_up(cpu.sem);
+-		lkl_ops->mutex_unlock(cpu.lock);
+-
+-		lkl_cpu_cleanup(true);
+-
+-		lkl_ops->thread_exit();
++		lkl_fiber_suspend(LKL_FIBER_IDLE_SHUTDOWN);
++		lkl_bug("shutdown idle fiber resumed\n");
+ 	}
+-	/* enable irqs now to allow direct irqs to run */
+-	local_irq_enable();
+ 
+-	/* switch to idle_host_task */
+-	wakeup_idle_host_task();
++	/*
++	 * The carrier releases the CPU only after this switch has saved the
++	 * idle context.  Publishing an unowned CPU from this fiber would let
++	 * another host thread resume the same fiber before its context exists.
++	 */
++	local_irq_enable();
++	lkl_fiber_suspend(LKL_FIBER_IDLE_PARK);
+ }
+ 
+ int lkl_cpu_init(void)
+diff --git a/arch/lkl/kernel/ext_user/signal.c b/arch/lkl/kernel/ext_user/signal.c
+index 7765ad442..72af7cef0 100644
+--- a/arch/lkl/kernel/ext_user/signal.c
++++ b/arch/lkl/kernel/ext_user/signal.c
+@@ -17,6 +17,7 @@
+ #include <linux/uaccess.h>
+ 
+ #include <asm/ext_user.h>
++#include <asm/host_ops.h>
+ #include <asm/ptrace.h>
+ 
+ #define LKL_X64_USER_CS                 0x33UL
+@@ -509,8 +510,11 @@ int lkl_ext_user_exit_to_user(struct lkl_external_task *task,
+ 		if (!(work & (_TIF_NEED_RESCHED | _TIF_SIGPENDING |
+ 			      _TIF_NOTIFY_SIGNAL | _TIF_NOTIFY_RESUME)))
+ 			break;
+-		if (work & _TIF_NEED_RESCHED)
++		if (work & _TIF_NEED_RESCHED) {
++			lkl_sched_profile_event(
++				LKL_SCHED_PROFILE_EXIT_RESCHEDULE);
+ 			schedule();
++		}
+ 		if (work & (_TIF_SIGPENDING | _TIF_NOTIFY_SIGNAL))
+ 			lkl_ext_user_do_signal(task, regs);
+ 		if (work & _TIF_NOTIFY_RESUME) {
+diff --git a/arch/lkl/kernel/external_tasks.c b/arch/lkl/kernel/external_tasks.c
+index 71f125eb4..7d10c47dc 100644
+--- a/arch/lkl/kernel/external_tasks.c
++++ b/arch/lkl/kernel/external_tasks.c
+@@ -2984,6 +2984,7 @@ int lkl_external_task_bind_diagnostic(
+ 	return external_task_bind(handle, diagnostic, true);
+ }
+ 
++
+ int lkl_external_task_unbind(struct lkl_external_task *handle)
+ {
+ 	struct lkl_task_binding *binding;
+@@ -3013,6 +3014,16 @@ int lkl_external_task_unbind(struct lkl_external_task *handle)
+ 	return ret;
+ }
+ 
++int lkl_sched_profile_snapshot(struct lkl_sched_profile *profile)
++{
++	if (!profile)
++		return -EINVAL;
++	if (!lkl_ops->sched_profile_snapshot ||
++	    lkl_ops->sched_profile_snapshot(profile))
++		return -EOPNOTSUPP;
++	return 0;
++}
++
+ int lkl_external_task_get_identity(struct lkl_external_task *handle,
+ 				   struct lkl_external_task_identity *identity)
+ {
+diff --git a/arch/lkl/kernel/setup.c b/arch/lkl/kernel/setup.c
+index 86899a76e..c50f1b109 100644
+--- a/arch/lkl/kernel/setup.c
++++ b/arch/lkl/kernel/setup.c
+@@ -18,6 +18,7 @@
+ struct lkl_host_operations *lkl_ops;
+ static char cmd_line[COMMAND_LINE_SIZE];
+ static void *init_sem;
++static int init_ret;
+ static int is_running;
+ void (*pm_power_off)(void) = NULL;
+ static unsigned long mem_size = 64 * 1024 * 1024;
+@@ -58,13 +59,19 @@ void __init setup_arch(char **cl)
+ 	bootmem_init(mem_size);
+ }
+ 
+-static void __init lkl_run_kernel(void *arg)
++static void __init lkl_kernel_fiber(void *arg)
+ {
+-	threads_init();
+ 	lkl_cpu_get();
+ 	start_kernel();
+ }
+ 
++static void __init lkl_run_kernel(void *arg)
++{
++	init_ret = threads_init(lkl_kernel_fiber, arg);
++	if (init_ret)
++		lkl_ops->sem_up(init_sem);
++}
++
+ static char *cmd_line_ptr __initdata = boot_command_line;
+ static int cmd_line_len __initdata = COMMAND_LINE_SIZE;
+ 
+@@ -105,6 +112,7 @@ int __init lkl_start_kernel(const char *fmt, ...)
+ 
+ 	memcpy(cmd_line, boot_command_line, COMMAND_LINE_SIZE);
+ 
++	init_ret = 0;
+ 	init_sem = lkl_ops->sem_alloc(0);
+ 	if (!init_sem)
+ 		return -ENOMEM;
+@@ -121,6 +129,8 @@ int __init lkl_start_kernel(const char *fmt, ...)
+ 
+ 	lkl_ops->sem_down(init_sem);
+ 	lkl_ops->sem_free(init_sem);
++	if (init_ret)
++		return init_ret;
+ 	current_thread_info()->tid = lkl_ops->thread_self();
+ 	lkl_cpu_change_owner(current_thread_info()->tid);
+ 
+@@ -174,7 +184,6 @@ long lkl_sys_halt(void)
+ 	/* Shutdown the clockevents source. */
+ 	tick_suspend_local();
+ 	free_mem();
+-	lkl_ops->thread_join(current_thread_info()->tid);
+ 
+ 	return 0;
+ }
+diff --git a/arch/lkl/kernel/syscalls.c b/arch/lkl/kernel/syscalls.c
+index f529a371a..6a9396153 100644
+--- a/arch/lkl/kernel/syscalls.c
++++ b/arch/lkl/kernel/syscalls.c
+@@ -10,7 +10,6 @@
+ #include <linux/mount.h>
+ #include <linux/task_work.h>
+ #include <linux/syscalls.h>
+-#include <linux/kthread.h>
+ #include <linux/platform_device.h>
+ #include <asm/host_ops.h>
+ #include <asm/syscalls.h>
+@@ -85,38 +84,9 @@ long lkl_syscall(long no, long *params)
+ 	return ret;
+ }
+ 
+-static struct task_struct *idle_host_task;
+-
+-/* called from idle, don't failed, don't block */
+-void wakeup_idle_host_task(void)
+-{
+-	if (!need_resched() && idle_host_task)
+-		wake_up_process(idle_host_task);
+-}
+-
+-static int idle_host_task_loop(void *unused)
+-{
+-	struct thread_info *ti = task_thread_info(current);
+-
+-	snprintf(current->comm, sizeof(current->comm), "idle_host_task");
+-	set_thread_flag(TIF_HOST_THREAD);
+-	idle_host_task = current;
+-
+-	for (;;) {
+-		lkl_cpu_put();
+-		lkl_ops->sem_down(ti->sched_sem);
+-		if (idle_host_task == NULL) {
+-			lkl_ops->thread_exit();
+-			return 0;
+-		}
+-		schedule_tail(ti->prev_sched);
+-	}
+-}
+ 
+ int syscalls_init(void)
+ {
+-	int ret;
+-
+ 	snprintf(current->comm, sizeof(current->comm), "host0");
+ 	set_thread_flag(TIF_HOST_THREAD);
+ 
+@@ -126,32 +96,11 @@ int syscalls_init(void)
+ 	 */
+ 	kernel_sigaction(SIGCHLD, SIG_IGN);
+ 
+-	ret = lkl_external_tasks_init(current);
+-	if (ret)
+-		return ret;
+-
+-	/*
+-	 * The scheduler helper is a kernel thread, not an application thread:
+-	 * keep it outside PID 1's thread group and signal-handler state.
+-	 */
+-	if (kernel_thread(idle_host_task_loop, NULL, NULL, SIGCHLD) < 0) {
+-		lkl_external_tasks_cleanup();
+-		return -1;
+-	}
+-
+-	return 0;
++	return lkl_external_tasks_init(current);
+ }
+ 
+ void syscalls_cleanup(void)
+ {
+-	if (idle_host_task) {
+-		struct thread_info *ti = task_thread_info(idle_host_task);
+-
+-		idle_host_task = NULL;
+-		lkl_ops->sem_up(ti->sched_sem);
+-		lkl_ops->thread_join(ti->tid);
+-	}
+-
+ 	lkl_external_tasks_cleanup();
+ }
+ 
+diff --git a/arch/lkl/kernel/threads.c b/arch/lkl/kernel/threads.c
+index 4a2f93adf..4e4ac4a48 100644
+--- a/arch/lkl/kernel/threads.c
++++ b/arch/lkl/kernel/threads.c
+@@ -16,6 +16,7 @@ static int init_ti(struct thread_info *ti)
+ 
+ 	ti->dead = false;
+ 	ti->prev_sched = NULL;
++	ti->fiber = NULL;
+ 	ti->tid = 0;
+ 
+ 	return 0;
+@@ -54,13 +55,15 @@ void setup_thread_stack(struct task_struct *p, struct task_struct *org)
+ 
+ static void kill_thread(struct thread_info *ti)
+ {
+-	if (!test_ti_thread_flag(ti, TIF_HOST_THREAD)) {
++	if (ti->fiber) {
++		lkl_ops->fiber_free(ti->fiber);
++		ti->fiber = NULL;
++	} else if (!test_ti_thread_flag(ti, TIF_HOST_THREAD)) {
+ 		ti->dead = true;
+ 		lkl_ops->sem_up(ti->sched_sem);
+ 		lkl_ops->thread_join(ti->tid);
+ 	}
+ 	lkl_ops->sem_free(ti->sched_sem);
+-
+ }
+ 
+ void arch_free_thread_stack(struct task_struct *tsk)
+@@ -85,6 +88,65 @@ struct thread_info *_current_thread_info = &init_thread_union.thread_info;
+  */
+ static struct task_struct *abs_prev = &init_task;
+ 
++static void switch_fiber(void *from, void *to, struct task_struct *cookie)
++{
++	lkl_cpu_assert_fiber_switch();
++	lkl_ops->fiber_switch(from, to, cookie);
++	kasan_unpoison_stack();
++}
++
++static void switch_fiber_unchecked(void *from, void *to,
++				   struct task_struct *cookie)
++{
++	lkl_ops->fiber_switch(from, to, cookie);
++	kasan_unpoison_stack();
++}
++
++struct task_struct *lkl_run_current_fiber(struct task_struct *home)
++{
++	struct thread_info *ti = current_thread_info();
++
++	BUG_ON(!ti->fiber);
++	switch_fiber(NULL, ti->fiber, home);
++	return lkl_ops->fiber_result();
++}
++
++void lkl_fiber_suspend(struct task_struct *result)
++{
++	struct thread_info *ti = current_thread_info();
++
++	BUG_ON(!ti->fiber);
++	switch_fiber_unchecked(ti->fiber, NULL, result);
++}
++
++void lkl_handle_fiber_result(struct task_struct *selected)
++{
++	struct thread_info *ti;
++	bool remote;
++
++	if (selected == LKL_FIBER_IDLE_SHUTDOWN) {
++		lkl_cpu_cleanup_fiber();
++		return;
++	}
++	if (selected == LKL_FIBER_IDLE_PARK) {
++		lkl_cpu_put_parked();
++		return;
++	}
++	if (!selected)
++		return;
++
++	ti = task_thread_info(selected);
++	BUG_ON(ti->fiber);
++	BUG_ON(!ti->tid);
++	lkl_cpu_assert_fiber_switch();
++	remote = !lkl_ops->thread_equal(ti->tid, lkl_ops->thread_self());
++	lkl_cpu_change_owner(ti->tid);
++	if (remote) {
++		lkl_sched_profile_event(LKL_SCHED_PROFILE_NON_JUMP_SWITCH);
++		lkl_ops->sem_up(ti->sched_sem);
++	}
++}
++
+ struct task_struct *__switch_to(struct task_struct *prev,
+ 				struct task_struct *next)
+ {
+@@ -92,6 +146,7 @@ struct task_struct *__switch_to(struct task_struct *prev,
+ 	struct thread_info *_next = task_thread_info(next);
+ 	unsigned long _prev_flags = _prev->flags;
+ 	struct lkl_jmp_buf _prev_jb;
++	struct task_struct *selected;
+ 	/* Exit cleanup may sleep or reschedule. Preserve continuations until
+ 	 * do_task_dead has completed cleanup and makes its terminal switch. */
+ 	bool ext_user_exit = test_bit(TIF_EXT_USER_EXIT_JB, &_prev_flags) &&
+@@ -100,15 +156,12 @@ struct task_struct *__switch_to(struct task_struct *prev,
+ 		(test_bit(TIF_EXIT_JB, &_prev_flags) &&
+ 		 READ_ONCE(prev->__state) == TASK_DEAD) || ext_user_exit;
+ 
+-	_current_thread_info = task_thread_info(next);
++	_current_thread_info = _next;
+ 	_next->prev_sched = prev;
+ 	abs_prev = prev;
+ 
+-	BUG_ON(!_next->tid);
+-	lkl_cpu_change_owner(_next->tid);
+-
+ 	if (jump) {
+-		/* Atomic. Must be done before wakeup next */
++		/* Atomic. Must be done before waking or entering next. */
+ 		clear_ti_thread_flag(_prev, TIF_SCHED_JB);
+ 		clear_ti_thread_flag(_prev, TIF_EXIT_JB);
+ 		clear_ti_thread_flag(_prev, TIF_EXT_USER_EXIT_JB);
+@@ -116,13 +178,57 @@ struct task_struct *__switch_to(struct task_struct *prev,
+ 			_prev->sched_jb;
+ 	}
+ 
+-	lkl_ops->sem_up(_next->sched_sem);
++	if (_next->fiber) {
++		if (_prev->fiber) {
++			switch_fiber(_prev->fiber, _next->fiber, NULL);
++			return abs_prev;
++		}
++
++		switch_fiber(NULL, _next->fiber, jump ? NULL : prev);
++		selected = lkl_ops->fiber_result();
++		lkl_handle_fiber_result(selected);
++		if (jump)
++			lkl_ops->jmp_buf_longjmp(&_prev_jb, 1);
++		if (selected != prev)
++			lkl_ops->sem_down(_prev->sched_sem);
++		if (_prev->dead) {
++			kasan_unpoison_stack();
++			lkl_ops->thread_exit();
++		}
++		return abs_prev;
++	}
++
++	BUG_ON(!_next->tid);
++	if (_prev->fiber) {
++		if (lkl_ops->fiber_home() == next) {
++			switch_fiber(_prev->fiber, NULL, next);
++			return abs_prev;
++		}
++		/*
++		 * Save the fiber before the carrier publishes the new owner and
++		 * wakes it. Waking first lets the target resume this fiber while
++		 * its context is still being saved on the old carrier.
++		 */
++		switch_fiber_unchecked(_prev->fiber, NULL, next);
++		return abs_prev;
++	}
++
++	lkl_cpu_change_owner(_next->tid);
+ 	if (jump) {
+-		lkl_ops->jmp_buf_longjmp(&_prev_jb, 1);
++		lkl_sched_profile_event(LKL_SCHED_PROFILE_JUMP_SWITCH);
++		if (lkl_ops->sched_profile_event &&
++		    !lkl_ops->thread_equal(_next->tid, lkl_ops->thread_self()))
++			lkl_sched_profile_event(
++				LKL_SCHED_PROFILE_REMOTE_JUMP_SWITCH);
+ 	} else {
+-		lkl_ops->sem_down(_prev->sched_sem);
++		lkl_sched_profile_event(LKL_SCHED_PROFILE_NON_JUMP_SWITCH);
+ 	}
+ 
++	lkl_ops->sem_up(_next->sched_sem);
++	if (jump)
++		lkl_ops->jmp_buf_longjmp(&_prev_jb, 1);
++	lkl_ops->sem_down(_prev->sched_sem);
++
+ 	if (_prev->dead) {
+ 		kasan_unpoison_stack();
+ 		lkl_ops->thread_exit();
+@@ -138,6 +235,8 @@ int host_task_stub(void *unused)
+ 
+ void switch_to_host_task(struct task_struct *task)
+ {
++	struct task_struct *selected;
++
+ 	if (WARN_ON(!test_tsk_thread_flag(task, TIF_HOST_THREAD)))
+ 		return;
+ 
+@@ -150,8 +258,15 @@ void switch_to_host_task(struct task_struct *task)
+ 		wake_up_new_task(task);
+ 	else
+ 		wake_up_process(task);
+-	thread_sched_jb();
+-	lkl_ops->sem_down(task_thread_info(task)->sched_sem);
++	if (current_thread_info()->fiber) {
++		selected = lkl_run_current_fiber(task);
++		lkl_handle_fiber_result(selected);
++		if (selected != task)
++			lkl_ops->sem_down(task_thread_info(task)->sched_sem);
++	} else {
++		thread_sched_jb();
++		lkl_ops->sem_down(task_thread_info(task)->sched_sem);
++	}
+ 	schedule_tail(abs_prev);
+ }
+ 
+@@ -214,16 +321,30 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+  * This is called before the kernel initializes, so no kernel calls (including
+  * printk) can't be made yet.
+  */
+-void threads_init(void)
++int threads_init(void (*fn)(void *), void *arg)
+ {
+ 	int ret;
+ 	struct thread_info *ti = &init_thread_union.thread_info;
+ 
++	if (!lkl_ops->fiber_alloc || !lkl_ops->fiber_free ||
++	    !lkl_ops->fiber_switch || !lkl_ops->fiber_home ||
++	    !lkl_ops->fiber_result)
++		return -EOPNOTSUPP;
+ 	ret = init_ti(ti);
+-	if (ret < 0)
++	if (ret < 0) {
+ 		lkl_printf("lkl: failed to allocate init schedule semaphore\n");
+-
+-	ti->tid = lkl_ops->thread_self();
++		return ret;
++	}
++	ti->fiber = lkl_ops->fiber_alloc(fn, arg, 0);
++	if (!ti->fiber) {
++		lkl_ops->sem_free(ti->sched_sem);
++		ti->sched_sem = NULL;
++		return -ENOMEM;
++	}
++	lkl_ops->fiber_switch(NULL, ti->fiber, NULL);
++	kasan_unpoison_stack();
++	lkl_handle_fiber_result(lkl_ops->fiber_result());
++	return 0;
+ }
+ 
+ void threads_cleanup(void)
+@@ -242,5 +363,8 @@ void threads_cleanup(void)
+ 		kill_thread(ti);
+ 	}
+ 
++	if (init_thread_union.thread_info.fiber)
++		lkl_ops->fiber_free(init_thread_union.thread_info.fiber);
++	init_thread_union.thread_info.fiber = NULL;
+ 	lkl_ops->sem_free(init_thread_union.thread_info.sched_sem);
+ }
+diff --git a/arch/lkl/kernel/time.c b/arch/lkl/kernel/time.c
+index 6e0aec189..1951a9e70 100644
+--- a/arch/lkl/kernel/time.c
++++ b/arch/lkl/kernel/time.c
+@@ -105,6 +105,7 @@ static irqreturn_t timer_irq_handler(int irq, void *dev_id)
+ static int clockevent_next_event(unsigned long ns,
+ 				 struct clock_event_device *evt)
+ {
++	lkl_sched_profile_event(LKL_SCHED_PROFILE_TIMER_REPROGRAM);
+ 	return lkl_ops->timer_set_oneshot(timer, ns);
+ }
+ 
+diff --git a/tools/lkl/include/lkl_external_task.h b/tools/lkl/include/lkl_external_task.h
+index 9f470f1a3..2f5023dd9 100644
+--- a/tools/lkl/include/lkl_external_task.h
++++ b/tools/lkl/include/lkl_external_task.h
+@@ -12,6 +12,31 @@ struct lkl_external_task;
+ #define LKL_EXTERNAL_PROC_PATH_MAX 256
+ #define LKL_HAVE_EXTERNAL_THREAD_GROUPS 1
+ 
++#ifndef LKL_SCHED_PROFILE_DEFINED
++#define LKL_SCHED_PROFILE_DEFINED
++struct lkl_sched_profile {
++	uint64_t non_jump_switches;
++	uint64_t jump_switches;
++	uint64_t remote_jump_switches;
++	uint64_t cpu_sem_waits;
++	uint64_t cpu_sem_posts;
++	uint64_t fairness_passes;
++	uint64_t exit_reschedules;
++	uint64_t idle_entries;
++	uint64_t timer_reprograms;
++	uint64_t timer_wakes;
++	uint64_t timer_callbacks;
++	uint64_t jmp_buf_sets;
++	uint64_t jmp_buf_longjmps;
++};
++#endif
++/*
++ * Process-global monotonic counters. The snapshot is lock-free and may span
++ * concurrent events. Returns -LKL_EOPNOTSUPP unless LKL_SWITCH_PROFILE=1 was
++ * present when the host process started.
++ */
++int lkl_sched_profile_snapshot(struct lkl_sched_profile *profile);
++
+ /*
+  * Canonical, non-executable MAP_SHARED capabilities, not guest addresses.
+  * fd is authoritative in the bound task; -1 creates shared anonymous shmem
+diff --git a/tools/lkl/lib/Build b/tools/lkl/lib/Build
+index b1af186a7..e016eefa8 100644
+--- a/tools/lkl/lib/Build
++++ b/tools/lkl/lib/Build
+@@ -6,6 +6,7 @@ liblkl-y += fs.o
+ liblkl-y += iomem.o
+ liblkl-y += net.o
+ liblkl-y += jmp_buf.o
++liblkl-$(LKL_HOST_CONFIG_POSIX) += fiber.o
+ liblkl-$(LKL_HOST_CONFIG_POSIX) += posix-host.o
+ liblkl-$(LKL_HOST_CONFIG_NT) += nt-host.o
+ liblkl-y += utils.o
+diff --git a/tools/lkl/lib/fiber.c b/tools/lkl/lib/fiber.c
+new file mode 100644
+index 000000000..c0d7df0a5
+--- /dev/null
++++ b/tools/lkl/lib/fiber.c
+@@ -0,0 +1,251 @@
++#include <errno.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include "fiber.h"
++
++#ifndef MAP_ANONYMOUS
++#define MAP_ANONYMOUS MAP_ANON
++#endif
++
++#define LKL_FIBER_STACK_SIZE (64UL * 1024UL)
++#define LKL_FIBER_STACK_PAINT 0xa5
++
++struct lkl_fiber_context {
++	uintptr_t rsp;
++	uintptr_t rbx;
++	uintptr_t rbp;
++	uintptr_t r12;
++	uintptr_t r13;
++	uintptr_t r14;
++	uintptr_t r15;
++};
++
++struct lkl_fiber {
++	struct lkl_fiber_context context;
++	void (*fn)(void *);
++	void *arg;
++	void *mapping;
++	void *stack;
++	size_t mapping_size;
++	size_t stack_size;
++	unsigned int type;
++	int painted;
++};
++
++struct lkl_fiber_carrier {
++	struct lkl_fiber_context context;
++	struct lkl_fiber *current;
++	void *home;
++	void *result;
++};
++
++static _Thread_local struct lkl_fiber_carrier carrier;
++static unsigned long long fibers_live;
++static unsigned long long fibers_created;
++static unsigned long long fiber_switches[2];
++static unsigned long long fiber_host_returns;
++static unsigned long long fiber_max_stack_used;
++static int fiber_profile = -1;
++
++extern void lkl_fiber_swap_asm(struct lkl_fiber_context *from,
++			       struct lkl_fiber_context *to);
++
++__asm__(
++".text\n"
++".globl lkl_fiber_swap_asm\n"
++".hidden lkl_fiber_swap_asm\n"
++".type lkl_fiber_swap_asm,@function\n"
++"lkl_fiber_swap_asm:\n"
++"\tmovq %rsp, 0(%rdi)\n"
++"\tmovq %rbx, 8(%rdi)\n"
++"\tmovq %rbp, 16(%rdi)\n"
++"\tmovq %r12, 24(%rdi)\n"
++"\tmovq %r13, 32(%rdi)\n"
++"\tmovq %r14, 40(%rdi)\n"
++"\tmovq %r15, 48(%rdi)\n"
++"\tmovq 0(%rsi), %rsp\n"
++"\tmovq 8(%rsi), %rbx\n"
++"\tmovq 16(%rsi), %rbp\n"
++"\tmovq 24(%rsi), %r12\n"
++"\tmovq 32(%rsi), %r13\n"
++"\tmovq 40(%rsi), %r14\n"
++"\tmovq 48(%rsi), %r15\n"
++"\tret\n"
++".size lkl_fiber_swap_asm, .-lkl_fiber_swap_asm\n");
++
++static int fiber_profile_enabled(void)
++{
++	const char *value;
++
++	if (fiber_profile >= 0)
++		return fiber_profile;
++	value = getenv("LKL_FIBER_PROFILE");
++	fiber_profile = value && strcmp(value, "1") == 0;
++	return fiber_profile;
++}
++
++static void update_stack_usage(struct lkl_fiber *fiber)
++{
++	unsigned char *p;
++	size_t unused = 0;
++	unsigned long long used;
++	unsigned long long old;
++
++	if (!fiber->painted)
++		return;
++	p = fiber->stack;
++	while (unused < fiber->stack_size &&
++	       p[unused] == LKL_FIBER_STACK_PAINT)
++		unused++;
++	used = fiber->stack_size - unused;
++	old = __atomic_load_n(&fiber_max_stack_used, __ATOMIC_RELAXED);
++	while (used > old &&
++	       !__atomic_compare_exchange_n(&fiber_max_stack_used, &old, used,
++					    0, __ATOMIC_RELAXED,
++					    __ATOMIC_RELAXED))
++		;
++}
++
++static void fiber_report(void)
++{
++	fprintf(stderr,
++		"lkl_fiber_profile created=%llu idle_switches=%llu "
++		"kthread_switches=%llu host_returns=%llu "
++		"max_stack_used=%llu stack_size=%lu\n",
++		__atomic_load_n(&fibers_created, __ATOMIC_RELAXED),
++		__atomic_load_n(&fiber_switches[0], __ATOMIC_RELAXED),
++		__atomic_load_n(&fiber_switches[1], __ATOMIC_RELAXED),
++		__atomic_load_n(&fiber_host_returns, __ATOMIC_RELAXED),
++		__atomic_load_n(&fiber_max_stack_used, __ATOMIC_RELAXED),
++		LKL_FIBER_STACK_SIZE);
++}
++
++static void __attribute__((noreturn)) fiber_bootstrap(void)
++{
++	struct lkl_fiber *fiber = carrier.current;
++
++	if (!fiber || !fiber->fn)
++		abort();
++	fiber->fn(fiber->arg);
++	abort();
++}
++
++void *lkl_fiber_alloc(void (*fn)(void *), void *arg, unsigned int type)
++{
++	struct lkl_fiber *fiber;
++	uintptr_t *sp;
++	long host_page_size;
++	size_t page_size;
++	int flags = MAP_PRIVATE | MAP_ANONYMOUS;
++
++	if (!fn || type > 1) {
++		errno = EINVAL;
++		return NULL;
++	}
++	host_page_size = sysconf(_SC_PAGESIZE);
++	page_size = host_page_size > 0 ? (size_t)host_page_size : 4096;
++	fiber = calloc(1, sizeof(*fiber));
++	if (!fiber)
++		return NULL;
++	fiber->mapping_size = LKL_FIBER_STACK_SIZE + 2 * page_size;
++	fiber->mapping = mmap(NULL, fiber->mapping_size, PROT_NONE, flags, -1, 0);
++	if (fiber->mapping == MAP_FAILED) {
++		free(fiber);
++		return NULL;
++	}
++	fiber->stack = (char *)fiber->mapping + page_size;
++	fiber->stack_size = LKL_FIBER_STACK_SIZE;
++	if (mprotect(fiber->stack, fiber->stack_size, PROT_READ | PROT_WRITE)) {
++		munmap(fiber->mapping, fiber->mapping_size);
++		free(fiber);
++		return NULL;
++	}
++	fiber->painted = fiber_profile_enabled();
++	if (fiber->painted)
++		memset(fiber->stack, LKL_FIBER_STACK_PAINT, fiber->stack_size);
++	fiber->fn = fn;
++	fiber->arg = arg;
++	fiber->type = type;
++	sp = (uintptr_t *)((uintptr_t)fiber->stack + fiber->stack_size);
++	sp = (uintptr_t *)((uintptr_t)sp & ~(uintptr_t)0xf);
++	*--sp = 0;
++	*--sp = (uintptr_t)fiber_bootstrap;
++	fiber->context.rsp = (uintptr_t)sp;
++	__atomic_fetch_add(&fibers_created, 1, __ATOMIC_RELAXED);
++	__atomic_fetch_add(&fibers_live, 1, __ATOMIC_RELAXED);
++	return fiber;
++}
++
++void lkl_fiber_free(void *opaque)
++{
++	struct lkl_fiber *fiber = opaque;
++	unsigned long long live;
++
++	if (!fiber)
++		return;
++	if (carrier.current == fiber)
++		abort();
++	update_stack_usage(fiber);
++	munmap(fiber->mapping, fiber->mapping_size);
++	free(fiber);
++	live = __atomic_sub_fetch(&fibers_live, 1, __ATOMIC_RELAXED);
++	if (!live && fiber_profile_enabled())
++		fiber_report();
++}
++
++void lkl_fiber_switch(void *from_opaque, void *to_opaque, void *cookie)
++{
++	struct lkl_fiber *from = from_opaque;
++	struct lkl_fiber *to = to_opaque;
++	struct lkl_fiber_context *from_context;
++	struct lkl_fiber_context *to_context;
++
++	if (from == to || carrier.current != from || (!from && !to))
++		abort();
++	if (!from) {
++		carrier.home = cookie;
++		carrier.result = NULL;
++		carrier.current = to;
++		from_context = &carrier.context;
++		to_context = &to->context;
++		__atomic_fetch_add(&fiber_switches[to->type], 1,
++				   __ATOMIC_RELAXED);
++	} else if (!to) {
++		carrier.result = cookie;
++		carrier.current = NULL;
++		from_context = &from->context;
++		to_context = &carrier.context;
++		__atomic_fetch_add(&fiber_host_returns, 1, __ATOMIC_RELAXED);
++	} else {
++		carrier.current = to;
++		from_context = &from->context;
++		to_context = &to->context;
++		__atomic_fetch_add(&fiber_switches[to->type], 1,
++				   __ATOMIC_RELAXED);
++	}
++	lkl_fiber_swap_asm(from_context, to_context);
++}
++
++void *lkl_fiber_home(void)
++{
++	return carrier.home;
++}
++
++void *lkl_fiber_result(void)
++{
++	return carrier.result;
++}
++
++void *lkl_fiber_stack(unsigned long *size)
++{
++	if (!carrier.current)
++		return NULL;
++	if (size)
++		*size = carrier.current->stack_size;
++	return carrier.current->stack;
++}
+diff --git a/tools/lkl/lib/fiber.h b/tools/lkl/lib/fiber.h
+new file mode 100644
+index 000000000..45c66d828
+--- /dev/null
++++ b/tools/lkl/lib/fiber.h
+@@ -0,0 +1,13 @@
++#ifndef LKL_FIBER_H
++#define LKL_FIBER_H
++
++#include <stddef.h>
++
++void *lkl_fiber_alloc(void (*fn)(void *), void *arg, unsigned int type);
++void lkl_fiber_free(void *opaque);
++void lkl_fiber_switch(void *from, void *to, void *cookie);
++void *lkl_fiber_home(void);
++void *lkl_fiber_result(void);
++void *lkl_fiber_stack(unsigned long *size);
++
++#endif
+diff --git a/tools/lkl/lib/posix-host.c b/tools/lkl/lib/posix-host.c
+index e5c2e80c1..1bb74f728 100644
+--- a/tools/lkl/lib/posix-host.c
++++ b/tools/lkl/lib/posix-host.c
+@@ -29,6 +29,7 @@
+ #include <lkl_host.h>
+ #include "iomem.h"
+ #include "jmp_buf.h"
++#include "fiber.h"
+ 
+ /* Let's see if the host has semaphore.h */
+ #include <unistd.h>
+@@ -52,6 +53,96 @@ struct lkl_switch_profile {
+ 
+ static _Thread_local struct lkl_switch_profile switch_profile;
+ 
++static struct lkl_sched_profile sched_profile;
++static int sched_profile_enabled;
++
++static void sched_profile_event(enum lkl_sched_profile_reason reason)
++{
++	unsigned long long *counter;
++
++	if (!sched_profile_enabled)
++		return;
++	switch (reason) {
++	case LKL_SCHED_PROFILE_NON_JUMP_SWITCH:
++		counter = &sched_profile.non_jump_switches;
++		break;
++	case LKL_SCHED_PROFILE_JUMP_SWITCH:
++		counter = &sched_profile.jump_switches;
++		break;
++	case LKL_SCHED_PROFILE_REMOTE_JUMP_SWITCH:
++		counter = &sched_profile.remote_jump_switches;
++		break;
++	case LKL_SCHED_PROFILE_CPU_SEM_WAIT:
++		counter = &sched_profile.cpu_sem_waits;
++		break;
++	case LKL_SCHED_PROFILE_CPU_SEM_POST:
++		counter = &sched_profile.cpu_sem_posts;
++		break;
++	case LKL_SCHED_PROFILE_FAIRNESS_PASS:
++		counter = &sched_profile.fairness_passes;
++		break;
++	case LKL_SCHED_PROFILE_EXIT_RESCHEDULE:
++		counter = &sched_profile.exit_reschedules;
++		break;
++	case LKL_SCHED_PROFILE_IDLE_ENTRY:
++		counter = &sched_profile.idle_entries;
++		break;
++	case LKL_SCHED_PROFILE_TIMER_REPROGRAM:
++		counter = &sched_profile.timer_reprograms;
++		break;
++	case LKL_SCHED_PROFILE_TIMER_WAKE:
++		counter = &sched_profile.timer_wakes;
++		break;
++	case LKL_SCHED_PROFILE_TIMER_CALLBACK:
++		counter = &sched_profile.timer_callbacks;
++		break;
++	case LKL_SCHED_PROFILE_JMP_BUF_SET:
++		counter = &sched_profile.jmp_buf_sets;
++		break;
++	case LKL_SCHED_PROFILE_JMP_BUF_LONGJMP:
++		counter = &sched_profile.jmp_buf_longjmps;
++		break;
++	default:
++		return;
++	}
++	__atomic_fetch_add(counter, 1, __ATOMIC_RELAXED);
++}
++
++static int sched_profile_snapshot(struct lkl_sched_profile *profile)
++{
++#define SNAPSHOT(field) \
++	profile->field = __atomic_load_n(&sched_profile.field, __ATOMIC_RELAXED)
++	if (!profile || !sched_profile_enabled)
++		return -1;
++	SNAPSHOT(non_jump_switches);
++	SNAPSHOT(jump_switches);
++	SNAPSHOT(remote_jump_switches);
++	SNAPSHOT(cpu_sem_waits);
++	SNAPSHOT(cpu_sem_posts);
++	SNAPSHOT(fairness_passes);
++	SNAPSHOT(exit_reschedules);
++	SNAPSHOT(idle_entries);
++	SNAPSHOT(timer_reprograms);
++	SNAPSHOT(timer_wakes);
++	SNAPSHOT(timer_callbacks);
++	SNAPSHOT(jmp_buf_sets);
++	SNAPSHOT(jmp_buf_longjmps);
++#undef SNAPSHOT
++	return 0;
++}
++
++static void profiled_jmp_buf_set(struct lkl_jmp_buf *jmpb, void (*f)(void))
++{
++	sched_profile_event(LKL_SCHED_PROFILE_JMP_BUF_SET);
++	jmp_buf_set(jmpb, f);
++}
++
++static void profiled_jmp_buf_longjmp(struct lkl_jmp_buf *jmpb, int val)
++{
++	sched_profile_event(LKL_SCHED_PROFILE_JMP_BUF_LONGJMP);
++	jmp_buf_longjmp(jmpb, val);
++}
++
+ static void switch_profile_start(uintptr_t entry)
+ {
+ 	const char *enabled = getenv("LKL_SWITCH_PROFILE");
+@@ -322,20 +413,23 @@ void *thread_stack(unsigned long *size)
+ {
+ 	pthread_attr_t thread_attr;
+ 	size_t stack_size;
+-	void *thread_stack;
++	void *stack;
+ 
++	stack = lkl_fiber_stack(size);
++	if (stack)
++		return stack;
+ 	if (pthread_getattr_np(pthread_self(), &thread_attr))
+ 		return NULL;
+ 
+-	if (pthread_attr_getstack(&thread_attr, &thread_stack, &stack_size))
+-		thread_stack = NULL;
++	if (pthread_attr_getstack(&thread_attr, &stack, &stack_size))
++		stack = NULL;
+ 
+ 	pthread_attr_destroy(&thread_attr);
+ 
+-	if (size && thread_stack)
++	if (size && stack)
+ 		*size = stack_size;
+ 
+-	return thread_stack;
++	return stack;
+ }
+ 
+ static struct lkl_tls_key *tsd_alloc(void (*destructor)(void *))
+@@ -499,6 +593,7 @@ static void *freebsd_timer_thread(void *arg)
+ 				switch_profile.timer_waits++;
+ 			WARN_PTHREAD(pthread_cond_wait(&timer->cond,
+ 						      &timer->lock));
++			sched_profile_event(LKL_SCHED_PROFILE_TIMER_WAKE);
+ 		}
+ 		if (timer->stop)
+ 			break;
+@@ -509,6 +604,7 @@ static void *freebsd_timer_thread(void *arg)
+ 			switch_profile.timer_waits++;
+ 		err = pthread_cond_timedwait(&timer->cond, &timer->lock,
+ 					     &deadline);
++		sched_profile_event(LKL_SCHED_PROFILE_TIMER_WAKE);
+ 		if (timer->stop)
+ 			continue;
+ 		if (err != ETIMEDOUT || !timer->armed ||
+@@ -519,6 +615,7 @@ static void *freebsd_timer_thread(void *arg)
+ 		timer->callback_running = 1;
+ 		WARN_PTHREAD(pthread_mutex_unlock(&timer->lock));
+ 		timer->fn();
++		sched_profile_event(LKL_SCHED_PROFILE_TIMER_CALLBACK);
+ 		if (switch_profile.enabled)
+ 			switch_profile.timer_callbacks++;
+ 		WARN_PTHREAD(pthread_mutex_lock(&timer->lock));
+@@ -890,6 +987,11 @@ struct lkl_host_operations lkl_host_ops = {
+ 	.thread_self = thread_self,
+ 	.thread_equal = thread_equal,
+ 	.thread_stack = thread_stack,
++	.fiber_alloc = lkl_fiber_alloc,
++	.fiber_free = lkl_fiber_free,
++	.fiber_switch = lkl_fiber_switch,
++	.fiber_home = lkl_fiber_home,
++	.fiber_result = lkl_fiber_result,
+ 	.sem_alloc = sem_alloc,
+ 	.sem_free = sem_free,
+ 	.sem_up = sem_up,
+@@ -922,6 +1024,7 @@ struct lkl_host_operations lkl_host_ops = {
+ 	.mmap = lkl_mmap,
+ 	.munmap = lkl_munmap,
+ 	.host_page_size = posix_host_page_size,
++	.sched_profile_snapshot = sched_profile_snapshot,
+ #ifdef LKL_HOST_CONFIG_MMU
+ 	.shmem_init = shmem_init,
+ 	.shmem_mmap = lkl_shmem_mmap,
+@@ -931,6 +1034,18 @@ struct lkl_host_operations lkl_host_ops = {
+ #endif
+ };
+ 
++static void __attribute__((constructor)) sched_profile_initialize(void)
++{
++	const char *enabled = getenv("LKL_SWITCH_PROFILE");
++
++	sched_profile_enabled = enabled && strcmp(enabled, "1") == 0;
++	if (sched_profile_enabled) {
++		lkl_host_ops.sched_profile_event = sched_profile_event;
++		lkl_host_ops.jmp_buf_set = profiled_jmp_buf_set;
++		lkl_host_ops.jmp_buf_longjmp = profiled_jmp_buf_longjmp;
++	}
++}
++
+ void lkl_change_tls_mode(void)
+ {
+ 	lkl_host_ops.tls_alloc = tls_alloc;

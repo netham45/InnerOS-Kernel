@@ -1,0 +1,15 @@
+diff --git a/arch/lkl/kernel/external_tasks.c b/arch/lkl/kernel/external_tasks.c
+--- a/arch/lkl/kernel/external_tasks.c
++++ b/arch/lkl/kernel/external_tasks.c
+@@ -4647,7 +4647,10 @@ int lkl_external_task_release(struct lkl_external_task *handle)
+ 		ret = -EBUSY;
+ 		goto out;
+ 	}
+-	if (handle->state == LKL_EXT_EXITED &&
++	/* A group signal can exit a sibling without running its external EXIT
++	 * lifecycle. The task's EXIT_DEAD state, not that unused lifecycle, is
++	 * the authority for reclaiming its retained external handle. */
++	if ((handle->state == LKL_EXT_EXITED || handle->state == LKL_EXT_LIVE) &&
+ 	    READ_ONCE(handle->task->exit_state) == EXIT_DEAD)
+ 		handle->state = LKL_EXT_REAPED;
+ 	if (handle->state != LKL_EXT_REAPED) {

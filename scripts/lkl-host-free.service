@@ -1,0 +1,8 @@
+[Unit]
+Description=Publish KVM host disk headroom to LKL slots
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/sbin/lkl-host-free.py
+TimeoutStartSec=20

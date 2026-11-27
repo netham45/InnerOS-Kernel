@@ -1,0 +1,175 @@
+--- a/arch/lkl/Kconfig
++++ b/arch/lkl/Kconfig
+@@ -36,6 +36,14 @@
+ 	  semantics while a host runner projects Linux PTEs into its address
+ 	  space.  Runtime selection remains controlled by the LKL host.
+ 
++config LKL_EXT_USER_QUARTET_SELFTEST
++	bool "External-user quartet compaction test controls"
++	depends on LKL_EXT_USER && COMPACTION && DEBUG_FS
++	default n
++	help
++	  Expose order-specific compaction in debugfs for the Linux-host
++	  quartet proof harness. Never enable this in a console build.
++
+ config LKL_EXT_USER_UACCESS_KUNIT_TEST
+ 	bool "KUnit tests for external-user uaccess"
+ 	depends on LKL_EXT_USER && KUNIT
+--- a/mm/compaction.c
++++ b/mm/compaction.c
+@@ -24,5 +24,9 @@
+ #include <linux/page_owner.h>
+ #include <linux/psi.h>
+ #include <linux/cpuset.h>
++#ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
++#include <linux/debugfs.h>
++#include <linux/uaccess.h>
++#endif
+ #include "internal.h"
+ 
+@@ -2764,7 +2768,69 @@
+ 
+ 	return ret;
+ }
++#ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
++/* Test-only order-specific compaction; unlike an allocator it does not
++ * capture a free page. A deployed kernel never exposes this interface.
++ */
++static ssize_t lkl_quartet_compact_order_write(struct file *file,
++		const char __user *buffer, size_t count, loff_t *position)
++{
++	struct zone *zone;
++	char text[32], name[16];
++	unsigned int order;
+ 
++	if (!count || count >= sizeof(text))
++		return -EINVAL;
++	if (copy_from_user(text, buffer, count))
++		return -EFAULT;
++	text[count] = '\0';
++	if (sscanf(text, "%15s %u", name, &order) != 2 ||
++	    order < 2 || order > 9)
++		return -EINVAL;
++	for_each_populated_zone(zone) {
++		struct compact_control cc = {
++			.order = order,
++			.search_order = order,
++			.zone = zone,
++			.gfp_mask = zone_idx(zone) == ZONE_MOVABLE ?
++				GFP_HIGHUSER_MOVABLE : GFP_KERNEL,
++			.highest_zoneidx = zone_idx(zone),
++			.mode = MIGRATE_SYNC,
++			.direct_compaction = true,
++			.whole_zone = true,
++			.ignore_skip_hint = true,
++			.ignore_block_suitable = true,
++		};
++
++		if (strcmp(zone->name, name))
++			continue;
++		compact_zone(&cc, NULL);
++		return count;
++	}
++	return -ENOENT;
++}
++
++static const struct file_operations lkl_quartet_compact_order_fops = {
++	.write = lkl_quartet_compact_order_write,
++	.llseek = noop_llseek,
++};
++
++static void __init lkl_quartet_selftest_debugfs_init(void)
++{
++	struct dentry *root, *quartet;
++
++	root = debugfs_create_dir("ext_user", NULL);
++	if (IS_ERR(root))
++		return;
++	quartet = debugfs_create_dir("quartet", root);
++	if (IS_ERR(quartet))
++		return;
++	debugfs_create_file("compact_order", 0200, quartet, NULL,
++			    &lkl_quartet_compact_order_fops);
++}
++#endif
++
++
+ static enum compact_result compact_zone_order(struct zone *zone, int order,
+ 		gfp_t gfp_mask, enum compact_priority prio,
+ 		unsigned int alloc_flags, int highest_zoneidx,
+@@ -3375,6 +3441,9 @@
+ 	for_each_node_state(nid, N_MEMORY)
+ 		kcompactd_run(nid);
+ 	register_sysctl_init("vm", vm_compaction);
++#ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
++	lkl_quartet_selftest_debugfs_init();
++#endif
+ 	return 0;
+ }
+ subsys_initcall(kcompactd_init)
+--- a/arch/lkl/scripts/headers_install.py
++++ b/arch/lkl/scripts/headers_install.py
+@@ -181,6 +181,12 @@
+                 w = self.lkl_prefix(w)
+             tmp += w
+         content = tmp
++        # The source syscall declarations guard legacy entries with __NR_*.
++        # LKL may omit these numbers, but Linux-host libc defines its own
++        # __NR_* names. Guard the installed wrappers with LKL's numbers only.
++        if os.path.basename(dst) == "syscall_defs.h":
++            content = re.sub(r"(?<![A-Za-z0-9_])__NR_([A-Za-z0-9_]+)",
++                             r"__lkl__NR_\1", content)
+         for s in self.structs:
+             # XXX: cleaner way?
+             if s == 'TAG':
+--- a/mm/gup.c
++++ b/mm/gup.c
+@@ -1913,9 +1913,7 @@
+ 	 */
+ 	if ((vma->vm_flags & (VM_WRITE | VM_SHARED)) == VM_WRITE
+ #ifdef CONFIG_LKL_EXT_USER
+-	    || (lkl_ext_user_mm_managed(mm) && (vma->vm_flags & VM_WRITE) &&
+-		(!LKL_EXT_USER_DIAG_NO_SHARED_QUARTET ||
+-		 !(vma->vm_flags & VM_SHARED)))
++	    || (lkl_ext_user_mm_managed(mm) && (vma->vm_flags & VM_WRITE))
+ #endif
+ 	   )
+ 		gup_flags |= FOLL_WRITE;
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -5521,9 +5521,7 @@
+ 	/* Pin the remaining file-cache pages, not an anonymous copy. Every
+ 	 * guest-visible shared slot must alias the same underlying file.
+ 	 */
+ 	if (shared) {
+-		if (LKL_EXT_USER_DIAG_NO_SHARED_QUARTET)
+-			return -EINVAL;
+ 		return lkl_ext_user_pin_shared_file_block(mm, base, shared, mapped);
+ 	}
+ 
+@@ -5782,7 +5780,6 @@
+ 	     * private files must still snapshot at map time.
+ 	     */
+-	    (!LKL_EXT_USER_DIAG_NO_RO_DIRECT && file &&
+-	     !(vma->vm_flags & VM_WRITE)) ||
++	    (file && !(vma->vm_flags & VM_WRITE)) ||
+ 	    (file ? (!vma->vm_file || !vma->vm_ops || !vma->vm_ops->fault) :
+ 	     (!vma_is_anonymous(vma) ||
+ 	      (vma->vm_flags & VM_STACK_INCOMPLETE_SETUP) ==
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -1792,14 +1792,6 @@
+ 
+ 	if (!mm || !lkl_ext_user_mm_managed(mm))
+ 		return false;
+-	if (LKL_EXT_USER_DIAG_NO_SHARED_QUARTET && vmf) {
+-		struct vm_area_struct *vma = vmf->vma;
+-		unsigned long size = PAGE_SIZE << LKL_EXT_USER_SHMEM_ORDER;
+-		unsigned long addr = ALIGN_DOWN(vmf->address, size);
+-
+-		if (vma->vm_start > addr || vma->vm_end - addr < size)
+-			return false;
+-	}
+ 	if (vmf && userfaultfd_armed(vmf->vma))
+ 		return false;
+ 	return !xa_find(&mapping->i_pages, &found, last, XA_PRESENT);

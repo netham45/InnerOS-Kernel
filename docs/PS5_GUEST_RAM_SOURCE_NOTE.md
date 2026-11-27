@@ -1,0 +1,56 @@
+# Where multi-GiB guest RAM can come from on the PS5 (research, 2026-11-19)
+
+Owner: Ps5Mem for Main/Ps5Core. Sources: the project's console history (`ps5/history/README-lab-notebook.md`, `docs/history/{NATIVE_OWNERSHIP_DESIGN,FOOTPRINT_DESIGN,MEMORY_ARCHITECTURE_REVIEW,INTEGRATION_16K}.md`),
+Ps5Core's console MEMSURVEY, `docs/PS5_DIRECT_MEMORY_NOTE.md`, and `kernel_1060.bin` (raw offsets, helpers `build/ps5mem/dm/`). **Proven** = read from a log/instruction; **[INFERENCE]** = stated.
+
+## 1. What the old userland supervisor actually had (proven, from the lab notebook)
+
+* Guest RAM was **2 GiB** (`mem=2048M` in every Ubuntu stage command line; "2,147,483,648 guest RAM bytes and overhead 46,678,016 bytes", notebook :3233, :3305, :509). It was a **user-space shared-memory object** (`shm_open(SHM_ANON)` + `ftruncate` + `MAP_SHARED`, `ps5/compat/fd_compat.c:117-159`; N2 mapped two 1 GiB `SHM_ANON` views fine), populated lazily by the guest's own page touches. The guest reported `MemAvailable` 1.37-1.65 GB idle (notebook :22587).
+* The same console let that process tree map **10.7 GB across 48 native processes** at one point (`NATIVE_OWNERSHIP_DESIGN.md` 0.3), and a single process hold 6 x 1 GiB private anonymous virtual size before `ENOMEM` on the 7th (probe N2: "Private anonymous virtual size is charged ... PROT_NONE or untouched RW ... cap about 6-7 GiB"; scope per process vs system-wide **unknown**; `munmap` returns the charge). `sceKernelAvailableFlexibleMemorySize` stayed at **8,555,331,584 bytes (0x1fdf00000 = 7.97 GiB)** in every sample, so it reports the pool size, not a live budget.
+* So at idle, a payload process could get several GiB of ordinary anonymous/shared memory from the kernel. That memory is the **flexible-memory (FMEM) pool**, not DMEM and not (observably) the 123-187 MiB that `vm_page_alloc_contig` gave Ps5Core.
+
+## 2. How the kernel models it (proven strings/offsets, mechanism [INFERENCE])
+
+* Boot prints both pools side by side: `[KERNEL] INFO: DMEM size: %#zx` and `[KERNEL] INFO: FMEM size: %#zx` (strings `0x10f7717`, `0x1033465`, printed from `0xa03996`/`0xa04840`). FMEM has its own ranges (`FMEM: [%#lx, %#lx) %#lx`, `0x1063698`), per-container leak detection (`FMEM leak is detected in cnt %d: page %p obj %p(type: %d, flags: %#x) pidx 0x%jx`, `0xa043f0`, which walks real `vm_page`s: `0xb81470` page lookup, `0x8e5da0`/`0xb85130` unmap/free), `application_flush_fmem`, per-pid sizing (`fmem_size_pid`), and a flexible-mapping syscall path (`_check_flex_mem`, `0x369d80`: validates a 16 KiB-aligned va inside a map entry, calls `0x723e90(map, va, 0x4000, 3, …)`).
+* Memory is accounted by **budgets**: `vmbudget` per `vm_map` entry (`map entry %p: … budget=%d, container=%d`, `0x1070b18`), `budget_resource_use/return` (`0x5ca470`, `0x5ca900`), `game_budget_limit`, budget types named "Flexible memory (system)" and "Flexible memory (systemDDR5)" (`0xa102a0`), `assign_budgets` (`0x59fd00`), `budget_proc_ctor/dtor` (`0x5cc580`). A process's anonymous mmap is charged against the budget of its type (this is the N2 cap).
+* The pages behind FMEM are **ordinary page-array `vm_page`s** (16 KiB descriptors, stride 0x78) in a vm object; the budget/container is accounting layered on top **[INFERENCE]**. Nothing found says FMEM pages come from a different free list than `vm_page_alloc*`: the old supervisor's 2 GiB was demand-faulted by the same `vm_fault -> vm_page_alloc` path.
+
+## 3. Reconciling with Ps5Core's numbers
+
+* NORMAL == SYSTEM class: 123 MiB of 1 MiB runs, then **>= 64 MiB of single 16 KiB pages and stopped at the survey cap**, not at exhaustion (`ps5_adapt_survey`, 256/64 MiB caps). So the pool of single 16 KiB groups may be GiBs; only contiguity beyond 16 KiB is scarce. The core's RAM does not need contiguity beyond 16 KiB: `host_mem.c` already falls back to one 16 KiB block per group (step 2 of its ladder) and maps the groups contiguously in KVA with `pmap_qenter`. **First action: raise the single-page cap in MEMSURVEY (e.g. to 4 GiB, still 16 KiB pages, give-back at the end) and read the allocator's own counters.**
+* The allocator's per-domain counters (BOOT answer Q9, `docs/PS5_FIRST_CORE_RUN.md`): raw `0x33e96a0 + 0x88*d`, +0x80 free pages (units of 16 KiB), +0x74 reserve base, +0x9c class threshold (`0xb82d1d-0xb82d77`). Reading them now that console reads are in use gives the free count directly and says whether the budget (`FMEM size`) or the free list is the limit.
+* DMEM unit 0 (720 MiB, 54 MiB free at idle) is the system/title direct-memory carve-out; at idle the title pool is not registered there (the per-title size is configured at launch: `ext_dmem_size`, `max_ext_dmem_size`, `dmem_resize_segment` `0x407980/0x407d50`, "DMEM size is increased to %#lx for SISR DMEM" `0xa02880`) [INFERENCE]. It is not a guest-RAM source at idle.
+
+## 3b. The page allocator is per domain, and objectless requests can select domain 10 (proven code, hypothesis on size)
+
+`vm_page_alloc` `0xb820f0` and `vm_page_alloc_contig` `0xb82ca0` begin with `domain = 0x4a3230(object, pindex, req)` (`0xb8210b`, `0xb82cc4`): with an object it is the byte at `object+0x150` (type-7 objects: `0x6512e0`); with
+**no object** (every adapter allocation of ours) it is `(domain_valid(10) && (req & 0x10)) ? 10 : 0` (`0x4a324a-0x4a3280`, `bextr edx, req, 0x104`). `domain_valid(d)` = u32 at `0x3579a10 + d*0x8c0 + 0x8b4 == 1` (`0x6359f0`).
+The free counters are indexed by the same domain (`0x33e96a0 + 0x88*d`, +0x80 free, +0x74 reserve base, +0x94, +0x9c class threshold: `0xb8221b-0xb8229e`, `0xb82d1d-0xb82d75`), domain 8 gets special low-memory handling (`0xb8218b`), and each page records its domain at `vm_page+0x6b` (read by `pmap_enter`, `0x7924`).
+`REQ_BLOCK = 0x62` has bit 4 clear, so all BOOT allocations come from **domain 0**, the ~250 MiB Ps5Core measured. Objects created for user flexible memory carry their own domain in `+0x150` [INFERENCE: that is how the old userland got GiBs].
+Test: survey with `req | 0x10` and read the counters of every valid domain; `vm_page_free` routes by the page's own domain, so the existing give-back works.
+
+## 3c. Result of the m3g console survey (artifacts/ps5core-m3g-survey-ring.txt) and what it means
+
+* Valid VM domains at idle: 0, 8, 9. **Domain 0 is all of the OS-visible RAM: about 2.1 GiB** (its struct lists the physical ranges [0x0ae10000,0x5ee20000) 1280 MiB, [0x6482c000,0x7f9d0000) 433 MiB, [0x42d600000,0x441400000) 372 MiB, plus ~60 MiB low ranges; page array at +0x10), free ~249 MiB and rising over time (0x3e3d -> 0x581a pages: the page daemon is evicting). Domains 8 and 9 are the two small DMEM-system areas (64 MiB / 76 MiB at PA 0x44b600000-0x454200000), untouched. Domain 10 is not valid; `req|0x10` therefore changes nothing for domain 0 (the single hit of another domain came from the SYSTEM class falling over to domain 2? byte).
+* So the 8 GiB "flexible memory" of a plain payload is **virtual, swap-backed** (strings `SWAPSSD`, `swap_ssd_shrink_budget` `0x7030a0`, budgets `0x705300`): old userland's 2 GiB guest RAM was pageable user memory in a ~2.1 GiB machine. Pageable memory cannot be the in-kernel guest's RAM (Linux touches it from kernel context without faulting); wired RAM is limited by domain 0: ~250 MiB now, more only as the page daemon evicts other processes' pages (kernel allocators never sleep: grab, let the daemon run, grab again; ceiling < 2.1 GiB minus the OS working set).
+* The 12 GiB direct-memory pool (dev guide `~/ps5_wayland/docs/PS5-DEV-GUIDE.md:136`: foreground app 12 GiB; plain payload "None usable", `sys_budget_set(0)`) sits in the physical hole between domain 0's low ranges and 0x42d600000 [INFERENCE: PA span roughly 0x80000000-0x42d600000 = ~12.8 GiB]; it is registered into the dmem unit only when an app container starts (`0x408320(unit, offset, pa, size)`, called from `0xa02880` with the physical base/size globals `0x3a15fb8` / `0x3a1c0b8`).
+
+## 3d. Consequence and options for guest RAM beyond ~1-2 GiB
+
+1. Stay in domain 0: budget ~250 MiB now; raise it by looping alloc/pause/alloc with the page daemon running (bounded, headroom checked), realistic ceiling under 2 GiB. Fine for P1/P2 (RAM 128-512 MiB) and early guests.
+2. Use the idle DMEM physical span directly **without registering it with any kernel allocator**: kernel access through the DMAP (`DMAP_BASE + pa`), user mapping through `0x8f2d80(pmap, sva, eva, pa, prot, memattr)` (no vm_page needed), 16 KiB groups = `lkl_ram_frame` entries with synthetic descriptors or direct PA mapping in the projector. Needs: (a) the span (read globals `0x3a15fb8`, `0x3a1c0b8`, `0x3a1c0c0`, `0x3a1c208` read-only), (b) proof that the span is CPU-accessible and unowned at idle (the dmem area table of unit 0 shows nothing there; `dmem_no_cpu_access_area` exists), (c) a guard that no app launches while the guest lives. Risky and unproven; the only route to multi-GiB with the current loader.
+3. Run the core inside a foreground app context (hbldr "BigApp", 12 GiB direct pool through the normal dmem allocator): changes the user's loader/launch path; not ours to change.
+4. Pageable process memory (the old way) is not an in-kernel option.
+
+## 4. Candidate paths for guest RAM (ordered)
+
+1. **Plain page allocator, many 16 KiB groups** (already the BOOT path). Feasible size = the free single-page pool at idle (to be measured uncapped). Needs no new kernel facts. Risk: pool exhaustion starves the rest of the OS (the allocator never sleeps; the survey/BOOT headroom checks bound this).
+2. **Same pool, budget-aware.** If the budget (FMEM/system, ~6-8 GiB) is what actually limits kernel-side allocation, nothing changes for `vm_page_alloc_contig` callers (kernel allocations are not charged to a process budget) [INFERENCE]. Verify by allocating past the 8 GiB reading on the console.
+3. **Process-owned memory (the old way, from kernel context).** The 504 dispatch runs in the loader's runtime process: the core could create the RAM as that process's anonymous mapping (kernel `mmap`/`vm_map_find` + `vm_map_wire`), then take the wired `vm_page`s (`vm_page_lookup`/`pmap_extract` + `PHYS_TO_VM_PAGE`) and `pmap_qenter` them into KVA. This charges the process budget (cap ~6-7 GiB, N2) and ties the pages to that vmspace's lifetime (the loader process exiting frees them: keep an extra object/vmspace reference, or run the guest only while the runtime process lives). More mechanism than path 1 for the same pages; only worth it if the budget turns out to be the only way to reach FMEM.
+4. **DMEM claim** (`0x408fd0`, `0x403b10`; map with `0x8f2d80`): not useful at idle (54 MiB free); keep for a title-less system with a different configuration.
+
+## 5. What to measure next (one console run, read-only apart from give-back allocations)
+
+1. MEMSURVEY single-page class NORMAL up to 4 GiB with a time bound; also print the per-domain counters `0x33e96a0 + 0x88*d` (+0x74, +0x80, +0x9c) before and after.
+2. The boot log lines `DMEM size` / `FMEM size` (klog capture, `ps5/loader-patches` 50-klog) if still in the ring: they give the configured FMEM size directly.
+3. Optional: `sysctl`-style readers exist for `vmbudget`/`fmem_size_pid` strings (`0x1070b7d`, `0x10635a6`); not needed if 1 and 2 answer it.

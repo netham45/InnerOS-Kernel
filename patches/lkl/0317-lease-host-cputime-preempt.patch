@@ -1,0 +1,312 @@
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index 879dd16..d668afe 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -66,7 +66,8 @@ LKL_ENTRY_POINTS := lkl_start_kernel lkl_sys_halt lkl_syscall lkl_trigger_irq \
+ 	lkl_cpu_acct_runs_snapshot lkl_cpu_acct_holdhist_snapshot \
+ 	lkl_cpu_acct_phases_snapshot lkl_cpu_acct_ext_runs \
+ 	lkl_cpu_acct_idle_snapshot lkl_cpu_acct_longholds_snapshot \
+-	lkl_cpu_acct_irqs_snapshot \
++	lkl_cpu_acct_irqs_snapshot lkl_cpu_acct_preempt_snapshot \
++	lkl_cpu_acct_cputime_enable \
+ 	lkl_external_task_claim_init \
+ 	lkl_external_task_bind lkl_external_task_bind_diagnostic \
+ 	lkl_external_task_try_bind lkl_external_task_unbind \
+diff --git a/arch/lkl/include/asm/cpu_acct.h b/arch/lkl/include/asm/cpu_acct.h
+index b414449..f9a6f75 100644
+--- a/arch/lkl/include/asm/cpu_acct.h
++++ b/arch/lkl/include/asm/cpu_acct.h
+@@ -288,6 +288,33 @@ struct lkl_cpu_acct_irqs {
+ 	u64 defer_count, defer_tsc, defer_max;
+ };
+ int lkl_cpu_acct_irqs_snapshot(struct lkl_cpu_acct_irqs *out);
++
++/*
++ * Host-thread preemption while holding the lease (patch 0317).  When the
++ * host provides thread_cputime, a hold that begins and ends on the same host
++ * thread is sampled at both ends; wall - CPU time over a long hold is time the
++ * thread was off a core (preempted) or blocked in the host.  Holds that
++ * change host threads are counted but not measured.
++ */
++#define LKL_CPU_ACCT_PREEMPT_HIST 24
++#define LKL_CPU_ACCT_PREEMPT_WORST 8
++struct lkl_cpu_acct_preempt_ev {
++	u64 wall_ns, cpu_ns;
++	u32 kind, key, switches, pad;
++};
++struct lkl_cpu_acct_preempt {
++	u64 version;
++	u64 enabled;			/* host op present and sampling on */
++	u64 sampled_holds, multi_thread_holds;
++	u64 sampled_wall_ns, sampled_cpu_ns;	/* all sampled holds */
++	u64 long_holds, long_wall_ns, long_cpu_ns, long_preempted_ns;
++	/* log2 of preempted microseconds (bucket b: [2^(b-1), 2^b) us) of
++	 * long holds; bucket 0 = under 1 us. */
++	u64 hist[LKL_CPU_ACCT_PREEMPT_HIST];
++	struct lkl_cpu_acct_preempt_ev worst[LKL_CPU_ACCT_PREEMPT_WORST];
++};
++int lkl_cpu_acct_preempt_snapshot(struct lkl_cpu_acct_preempt *out);
++void lkl_cpu_acct_cputime_enable(int on);
+ void lkl_cpu_acct_sirq_add(unsigned int vec, u64 cycles);
+ void lkl_cpu_acct_irq_add(unsigned int irq, u64 cycles);
+ void lkl_cpu_acct_irq_exit_add(u64 cycles);
+diff --git a/arch/lkl/include/asm/vdso.h b/arch/lkl/include/asm/vdso.h
+index dec2d97..33217fa 100644
+--- a/arch/lkl/include/asm/vdso.h
++++ b/arch/lkl/include/asm/vdso.h
+@@ -39,11 +39,16 @@ int __init lkl_vdso_time_init(void);
+ /* Host monotonic ns from the calibrated TSC; false before calibration. */
+ #ifdef CONFIG_LKL_EXT_USER
+ bool lkl_tsc_time_ns(u64 *ns);
++u64 lkl_tsc_cycles_to_ns(u64 cycles);
+ #else
+ static inline bool lkl_tsc_time_ns(u64 *ns)
+ {
+ 	return false;
+ }
++static inline u64 lkl_tsc_cycles_to_ns(u64 cycles)
++{
++	return 0;
++}
+ #endif
+ struct vdso_data *arch_get_vdso_data(void *vvar_page);
+ #endif
+diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/host_ops.h
+index d66fb95..148c7c1 100644
+--- a/arch/lkl/include/uapi/asm/host_ops.h
++++ b/arch/lkl/include/uapi/asm/host_ops.h
+@@ -347,6 +347,13 @@ struct lkl_host_operations {
+ 	void *observability_opaque;
+ 	int (*observability_emit)(void *opaque, const void *record,
+ 				  unsigned int length);
++
++	/*
++	 * Optional: CPU time consumed by the calling host thread, nanoseconds
++	 * (CLOCK_THREAD_CPUTIME_ID).  Used only by the lease accounting to tell
++	 * a long hold that computed from one whose host thread was preempted.
++	 */
++	unsigned long long (*thread_cputime)(void);
+ };
+ 
+ /**
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+index 9213dfb..f23ab0c 100644
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -7,6 +7,7 @@
+ #include <asm/thread_info.h>
+ #include <asm/unistd.h>
+ #include <asm/sched.h>
++#include <asm/vdso.h>
+ #include <asm/syscalls.h>
+ #include <linux/cpu.h>
+ 
+@@ -365,8 +366,40 @@ int lkl_cpu_acct_irqs_snapshot(struct lkl_cpu_acct_irqs *out)
+ }
+ 
+ /* cpu.lock held, cpu.owner still none: the outermost acquire. */
++/*
++ * Host-thread CPU time sampling of holds (patch 0317), see cpu_acct.h.
++ * Defaults on whenever the host provides thread_cputime; the two samples per
++ * hold cost two clock_gettime(CLOCK_THREAD_CPUTIME_ID) system calls under the
++ * lease, so the host can switch it off with lkl_cpu_acct_cputime_enable(0).
++ */
++static struct lkl_cpu_acct_preempt cpu_acct_preempt = { .version = 1 };
++static bool cpu_acct_cputime_off;
++static u64 cpu_acct_hold_cpu0;
++static lkl_thread_t cpu_acct_hold_thread;
++static bool cpu_acct_hold_sampled;
++
++void lkl_cpu_acct_cputime_enable(int on)
++{
++	cpu_acct_cputime_off = !on;
++}
++
++int lkl_cpu_acct_preempt_snapshot(struct lkl_cpu_acct_preempt *out)
++{
++	if (!out)
++		return -EINVAL;
++	cpu_acct_preempt.enabled = lkl_ops->thread_cputime &&
++		!cpu_acct_cputime_off;
++	return lkl_cpu_acct_copy(&cpu_acct_preempt, out, sizeof(*out));
++}
++
+ static void lkl_cpu_acct_hold_begin(unsigned int who)
+ {
++	cpu_acct_hold_sampled = lkl_ops->thread_cputime &&
++		!cpu_acct_cputime_off;
++	if (cpu_acct_hold_sampled) {
++		cpu_acct_hold_thread = lkl_ops->thread_self();
++		cpu_acct_hold_cpu0 = lkl_ops->thread_cputime();
++	}
+ 	cpu.acct_start = lkl_cpu_acct_tsc();
+ 	if (cpu_acct_idle_since) {
+ 		/* Unowned with waiters since the last release. */
+@@ -571,6 +604,48 @@ static void lkl_cpu_acct_long_record(u64 held, unsigned int kind, u64 now)
+ 	(void)covered;
+ }
+ 
++/* A sampled hold ended: wall (cycles) versus the host thread's CPU time. */
++static void lkl_cpu_acct_preempt_hold(u64 held, unsigned int kind)
++{
++	struct lkl_cpu_acct_preempt *pr = &cpu_acct_preempt;
++	u64 cpu1, cpu_ns, wall_ns;
++
++	if (!lkl_ops->thread_equal(cpu_acct_hold_thread, lkl_ops->thread_self())) {
++		pr->multi_thread_holds++;
++		return;
++	}
++	cpu1 = lkl_ops->thread_cputime();
++	cpu_ns = cpu1 > cpu_acct_hold_cpu0 ? cpu1 - cpu_acct_hold_cpu0 : 0;
++	wall_ns = lkl_tsc_cycles_to_ns(held);
++	pr->sampled_holds++;
++	pr->sampled_wall_ns += wall_ns;
++	pr->sampled_cpu_ns += cpu_ns;
++	if (held >= LKL_CPU_ACCT_LONG_HOLD_TSC && wall_ns) {
++		u64 lost = wall_ns > cpu_ns ? wall_ns - cpu_ns : 0;
++		unsigned int bucket = min_t(unsigned int,
++			fls64(lost / 1000), LKL_CPU_ACCT_PREEMPT_HIST - 1);
++		unsigned int w, worst = 0;
++
++		pr->long_holds++;
++		pr->long_wall_ns += wall_ns;
++		pr->long_cpu_ns += cpu_ns;
++		pr->long_preempted_ns += lost;
++		pr->hist[bucket]++;
++		for (w = 1; w < LKL_CPU_ACCT_PREEMPT_WORST; w++)
++			if (pr->worst[w].wall_ns - pr->worst[w].cpu_ns <
++			    pr->worst[worst].wall_ns - pr->worst[worst].cpu_ns)
++				worst = w;
++		if (lost > pr->worst[worst].wall_ns - pr->worst[worst].cpu_ns ||
++		    !pr->worst[worst].wall_ns) {
++			pr->worst[worst].wall_ns = wall_ns;
++			pr->worst[worst].cpu_ns = cpu_ns;
++			pr->worst[worst].kind = kind;
++			pr->worst[worst].key = lkl_cpu_acct_task_key(current);
++			pr->worst[worst].switches = cpu_acct_hold_switches;
++		}
++	}
++}
++
+ /* cpu.lock held, cpu.count already zero: the outermost release. */
+ static void lkl_cpu_acct_hold_end(void)
+ {
+@@ -589,6 +664,10 @@ static void lkl_cpu_acct_hold_end(void)
+ 	cpu_acct_hist.count[kind][bucket]++;
+ 	cpu_acct_hist.tsc[kind][bucket] += held;
+ 	cpu_acct_hold_end_tsc = now;
++	if (cpu_acct_hold_sampled) {
++		lkl_cpu_acct_preempt_hold(held, kind);
++		cpu_acct_hold_sampled = false;
++	}
+ 	lkl_cpu_acct_seg_close(current, now);
+ 	cpu_acct_long.all_count++;
+ 	cpu_acct_long.all_tsc += held;
+diff --git a/arch/lkl/kernel/ext_user/vdso.c b/arch/lkl/kernel/ext_user/vdso.c
+index ef67841..6a98cfd 100644
+--- a/arch/lkl/kernel/ext_user/vdso.c
++++ b/arch/lkl/kernel/ext_user/vdso.c
+@@ -159,6 +159,14 @@ bool lkl_tsc_time_ns(u64 *ns)
+ 	return true;
+ }
+ 
++/* TSC cycles to nanoseconds on the calibrated line; 0 before calibration. */
++u64 lkl_tsc_cycles_to_ns(u64 cycles)
++{
++	if (!READ_ONCE(lkl_fast_ready))
++		return 0;
++	return mul_u64_u32_shr(cycles, lkl_fast_mult, LKL_TSC_SHIFT);
++}
++
+ int __init lkl_vdso_time_init(void)
+ {
+ 	void *address;
+diff --git a/arch/lkl/kernel/time.c b/arch/lkl/kernel/time.c
+index 802dfc0..e1927ea 100644
+--- a/arch/lkl/kernel/time.c
++++ b/arch/lkl/kernel/time.c
+@@ -14,11 +14,14 @@
+ 
+ static unsigned long long boot_time;
+ 
++static u64 lkl_fast_time(void);
++
++/* Busy wait on the TSC line: lkl_ops->time() is a system call on the PS5. */
+ void __ndelay(unsigned long nsecs)
+ {
+-	unsigned long long start = lkl_ops->time();
++	unsigned long long start = lkl_fast_time();
+ 
+-	while (lkl_ops->time() < start + nsecs)
++	while (lkl_fast_time() < start + nsecs)
+ 		cpu_relax();
+ }
+ 
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index 626de32..24b4477 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -526,6 +526,35 @@ struct lkl_cpu_acct_irqs {
+ };
+ int lkl_cpu_acct_irqs_snapshot(struct lkl_cpu_acct_irqs *out);
+ 
++/*
++ * Host-thread preemption while holding the lease (patch 0317).  With the
++ * host's thread_cputime op, a hold that begins and ends on one host thread
++ * is sampled at both ends (two clock_gettime(CLOCK_THREAD_CPUTIME_ID) calls
++ * under the lease): wall minus thread CPU time over a long hold is time the
++ * thread was off a core or blocked in the host.  Holds that change host
++ * threads are only counted.  lkl_cpu_acct_cputime_enable(0) turns sampling off.
++ * hist[b] counts long holds whose lost time has b significant bits in
++ * microseconds (bucket 0 = under 1 us).
++ */
++#define LKL_CPU_ACCT_PREEMPT_DECLARED_BY_KERNEL 1
++#define LKL_CPU_ACCT_PREEMPT_HIST 24
++#define LKL_CPU_ACCT_PREEMPT_WORST 8
++struct lkl_cpu_acct_preempt_ev {
++	uint64_t wall_ns, cpu_ns;
++	uint32_t kind, key, switches, pad;
++};
++struct lkl_cpu_acct_preempt {
++	uint64_t version;	/* 1 */
++	uint64_t enabled;
++	uint64_t sampled_holds, multi_thread_holds;
++	uint64_t sampled_wall_ns, sampled_cpu_ns;
++	uint64_t long_holds, long_wall_ns, long_cpu_ns, long_preempted_ns;
++	uint64_t hist[LKL_CPU_ACCT_PREEMPT_HIST];
++	struct lkl_cpu_acct_preempt_ev worst[LKL_CPU_ACCT_PREEMPT_WORST];
++};
++int lkl_cpu_acct_preempt_snapshot(struct lkl_cpu_acct_preempt *out);
++void lkl_cpu_acct_cputime_enable(int on);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/tools/lkl/lib/posix-host.c b/tools/lkl/lib/posix-host.c
+index d7024fc..feea9df 100644
+--- a/tools/lkl/lib/posix-host.c
++++ b/tools/lkl/lib/posix-host.c
+@@ -555,6 +555,15 @@ static unsigned long long time_ns(void)
+ 	return 1e9*ts.tv_sec + ts.tv_nsec;
+ }
+ 
++static unsigned long long thread_cputime_ns(void)
++{
++	struct timespec ts;
++
++	if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts))
++		return 0;
++	return 1e9*ts.tv_sec + ts.tv_nsec;
++}
++
+ #ifdef __FreeBSD__
+ /*
+  * FreeBSD implements SIGEV_THREAD with a new detached pthread for every
+@@ -1080,6 +1089,7 @@ struct lkl_host_operations lkl_host_ops = {
+ 	.tls_set = tsd_set,
+ 	.tls_get = tsd_get,
+ 	.time = time_ns,
++	.thread_cputime = thread_cputime_ns,
+ 	.timer_alloc = timer_alloc,
+ 	.timer_set_oneshot = timer_set_oneshot,
+ 	.timer_free = timer_free,

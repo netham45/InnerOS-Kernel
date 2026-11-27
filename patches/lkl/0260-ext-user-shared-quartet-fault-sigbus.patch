@@ -1,0 +1,106 @@
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -1210,8 +1210,8 @@ struct lkl_ext_user_block *lkl_ext_user_block_prepare(struct mm_struct *mm,
+ 	mutex_lock(&context->blocks_mutex);
+ 	block = lkl_ext_user_block_find(mm, address);
+ 	if (block && block->shared_file) {
+ 		mutex_unlock(&context->blocks_mutex);
+-		return ERR_PTR(-EINVAL);
++		return ERR_PTR(-EOPNOTSUPP);
+ 	}
+ 	if (!block || fresh) {
+ 		struct lkl_ext_user_block *previous = block;
+@@ -3871,7 +3871,13 @@ static int lkl_ext_user_project_fault_page(struct mm_struct *mm,
+ 	error = lkl_ext_user_populate_block(mm, base, page, &missing);
+ 	if (error)
+ 		goto fail;
+ 	error = lkl_ext_user_rehome_block(mm, base);
++	/* An unrepresentable quartet is a fault in this mapping, not
++	 * corruption of the whole mm. */
++	if (error == -EOPNOTSUPP) {
++		mmap_read_unlock(mm);
++		return error;
++	}
+ 	if (error)
+ 		goto fail;
+ scan:
+@@ -4329,7 +4335,8 @@ static long lkl_ext_user_fault_batch_one(struct lkl_external_task *task,
+ 		if (error)
+ 			break;
+ 	}
+-	if (error == LKL_EXT_USER_PFN_OUTSIDE_RAM &&
++	if ((error == LKL_EXT_USER_PFN_OUTSIDE_RAM ||
++	     error == -EOPNOTSUPP) &&
+ 	    !mm->context.ext_user->failed)
+ 		result = lkl_ext_user_fault_signal(task, SIGBUS, BUS_ADRERR,
+ 			addresses[i], error_codes[i]);
+@@ -4453,7 +4460,8 @@ long lkl_ext_user_page_fault(struct lkl_external_task *task,
+ 	mmap_read_unlock(mm);
+ project:
+ 	error = lkl_ext_user_project_fault_page(mm, address);
+-	if (error == LKL_EXT_USER_PFN_OUTSIDE_RAM &&
++	if ((error == LKL_EXT_USER_PFN_OUTSIDE_RAM ||
++	     error == -EOPNOTSUPP) &&
+ 	    !mm->context.ext_user->failed)
+ 		result = lkl_ext_user_fault_signal(task, SIGBUS, BUS_ADRERR,
+ 			address, signal_error_code);
+diff --git a/mm/memory.c b/mm/memory.c
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -5515,8 +5515,9 @@ static int __lkl_ext_user_rehome_block(struct mm_struct *mm,
+ 	/* Pin the remaining file-cache pages, not an anonymous copy. Every
+ 	 * guest-visible shared slot must alias the same underlying file.
+ 	 */
+ 	if (shared) {
+-		return lkl_ext_user_pin_shared_file_block(mm, base, shared, mapped);
++		error = lkl_ext_user_pin_shared_file_block(mm, base, shared, mapped);
++		return error == -EINVAL ? -EOPNOTSUPP : error;
+ 	}
+ 
+ 	for (i = 0; i < LKL_EXT_USER_ANON_PAGES; i++) {
+@@ -5523,8 +5524,8 @@ static int __lkl_ext_user_rehome_block(struct mm_struct *mm,
+ 		struct vm_area_struct *vma =
+ 			vma_lookup(mm, base + i * PAGE_SIZE);
+ 
+ 		if (vma && (vma->vm_flags & (VM_SHARED | VM_WRITE)) ==
+ 			   (VM_SHARED | VM_WRITE))
+-			return -EINVAL;
++			return -EOPNOTSUPP;
+ 	}
+ 	fresh = block && (shared_cow || noretry);
+@@ -5554,7 +5555,7 @@ static int __lkl_ext_user_rehome_block(struct mm_struct *mm,
+ 		if (!pte_present(entry)) {
+ 			if (slots[i].vma &&
+ 			    (slots[i].vma->vm_flags & (VM_SHARED | VM_WRITE)) ==
+ 					(VM_SHARED | VM_WRITE)) {
+-				error = -EINVAL;
++				error = -EOPNOTSUPP;
+ 				break;
+ 			}
+@@ -5565,8 +5566,8 @@ static int __lkl_ext_user_rehome_block(struct mm_struct *mm,
+ 		if (pte_pfn(entry) == page_to_pfn(slots[i].new_page)) {
+ 			if (slots[i].vma &&
+ 			    (slots[i].vma->vm_flags & (VM_SHARED | VM_WRITE)) ==
+ 					(VM_SHARED | VM_WRITE)) {
+-				error = -EINVAL;
++				error = -EOPNOTSUPP;
+ 				break;
+ 			}
+ 			continue;
+@@ -5577,13 +5578,13 @@ static int __lkl_ext_user_rehome_block(struct mm_struct *mm,
+ 			break;
+ 		}
+ 		if ((slots[i].vma->vm_flags & (VM_SHARED | VM_WRITE)) ==
+ 		    (VM_SHARED | VM_WRITE)) {
+-			error = -EINVAL;
++			error = -EOPNOTSUPP;
+ 			break;
+ 		}
+ 		old = vm_normal_page(slots[i].vma, slot, entry);
+ 		if (!old && !is_zero_pfn(pte_pfn(entry))) {
+-			error = -EINVAL;
++			error = -EOPNOTSUPP;
+ 			break;
+ 		}
+ 		if (old)

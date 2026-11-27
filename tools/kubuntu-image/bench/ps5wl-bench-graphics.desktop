@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=PS5 Wayland benchmark desktop load
+Exec=/usr/local/bin/ps5wl-bench-graphics
+Terminal=false
+X-KDE-autostart-phase=2

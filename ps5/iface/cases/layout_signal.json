@@ -1,0 +1,300 @@
+{
+  "family": "layout_signal",
+  "firmware": "10.60",
+  "cases": [
+    {
+      "id": "kabi.offset.ksiginfo.ksi_addr",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.ksiginfo.ksi_addr",
+        "offset": 40
+      },
+      "execution": "live_object",
+      "invariant": "The native sendsig hook observes real exception-produced ksiginfo, chains the original, and compares the typed field to independent user siginfo/mcontext after the fault sibling has joined and the private hook has drained.",
+      "setup": "ARM: validate loader-stamped private vector, allocate <=256-byte persistent M_TEMP owner, install sendsig observer and publish kernel_state before arming one user fault sibling; TRIGGER: bound real callback and sigaction delivery.",
+      "cleanup": "FINISH after runtime joins the sole fault sibling: compare independent user signal fields, restore original private sendsig slot and drain extension active counter. Owner remains pinned; timeout fail-stops with clone/image/state pinned. A prefetched late observer chains the loader-stamped native stock handler from clone+0x218 (or native stock vector+0x30) when the owner is absent/invalid.",
+      "binding_status": "proven",
+      "runtime_owner": "THREAD",
+      "kernel_callbacks": [
+        "ps5_signal_sendsig"
+      ],
+      "phase": "callback",
+      "callback_rank": 85,
+      "callback_timeout_ms": 12000,
+      "macro": "PS5_CASE_KSIGINFO_KSI_ADDR",
+      "supporting_bindings": [
+        "kabi.offset.ksiginfo.ksi_addr",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.proc.p_sysent",
+        "helpers.M_TEMP",
+        "kimports.copyin",
+        "kimports.copyout",
+        "kimports.pause_sbt",
+        "helpers.malloc",
+        "helpers.private_vector_callback_owner",
+        "helpers.sysentvec.sendsig_callback",
+        "helpers.sysentvec.stock_sendsig_entry",
+        "helpers.sysentvec.stock_677",
+        "helpers.sysentvec.stock_734",
+        "helpers.sysentvec.stock_734_alt",
+        "helpers.private_vector_stock_sendsig_original"
+      ],
+      "witnesses": [
+        "clone_private_vector",
+        "fault_sibling",
+        "callback_reentry"
+      ],
+      "smoke_scope": "One real user #PF and independent signal handler observation; no native fault injection or fabricated ksiginfo."
+    },
+    {
+      "id": "kabi.offset.ksiginfo.ksi_code",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.ksiginfo.ksi_code",
+        "offset": 24
+      },
+      "execution": "live_object",
+      "invariant": "The native sendsig hook observes real exception-produced ksiginfo, chains the original, and compares the typed field to independent user siginfo/mcontext after the fault sibling has joined and the private hook has drained.",
+      "setup": "ARM: validate loader-stamped private vector, allocate <=256-byte persistent M_TEMP owner, install sendsig observer and publish kernel_state before arming one user fault sibling; TRIGGER: bound real callback and sigaction delivery.",
+      "cleanup": "FINISH after runtime joins the sole fault sibling: compare independent user signal fields, restore original private sendsig slot and drain extension active counter. Owner remains pinned; timeout fail-stops with clone/image/state pinned. A prefetched late observer chains the loader-stamped native stock handler from clone+0x218 (or native stock vector+0x30) when the owner is absent/invalid.",
+      "binding_status": "proven",
+      "runtime_owner": "THREAD",
+      "kernel_callbacks": [
+        "ps5_signal_sendsig"
+      ],
+      "phase": "callback",
+      "callback_rank": 85,
+      "callback_timeout_ms": 12000,
+      "macro": "PS5_CASE_KSIGINFO_KSI_CODE",
+      "supporting_bindings": [
+        "kabi.offset.ksiginfo.ksi_code",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.proc.p_sysent",
+        "helpers.M_TEMP",
+        "kimports.copyin",
+        "kimports.copyout",
+        "kimports.pause_sbt",
+        "helpers.malloc",
+        "helpers.private_vector_callback_owner",
+        "helpers.sysentvec.sendsig_callback",
+        "helpers.sysentvec.stock_sendsig_entry",
+        "helpers.sysentvec.stock_677",
+        "helpers.sysentvec.stock_734",
+        "helpers.sysentvec.stock_734_alt",
+        "helpers.private_vector_stock_sendsig_original"
+      ],
+      "witnesses": [
+        "clone_private_vector",
+        "fault_sibling",
+        "callback_reentry"
+      ],
+      "smoke_scope": "One real user #PF and independent signal handler observation; no native fault injection or fabricated ksiginfo."
+    },
+    {
+      "id": "kabi.offset.ksiginfo.ksi_signo",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.ksiginfo.ksi_signo",
+        "offset": 16
+      },
+      "execution": "live_object",
+      "invariant": "The native sendsig hook observes real exception-produced ksiginfo, chains the original, and compares the typed field to independent user siginfo/mcontext after the fault sibling has joined and the private hook has drained.",
+      "setup": "ARM: validate loader-stamped private vector, allocate <=256-byte persistent M_TEMP owner, install sendsig observer and publish kernel_state before arming one user fault sibling; TRIGGER: bound real callback and sigaction delivery.",
+      "cleanup": "FINISH after runtime joins the sole fault sibling: compare independent user signal fields, restore original private sendsig slot and drain extension active counter. Owner remains pinned; timeout fail-stops with clone/image/state pinned. A prefetched late observer chains the loader-stamped native stock handler from clone+0x218 (or native stock vector+0x30) when the owner is absent/invalid.",
+      "binding_status": "proven",
+      "runtime_owner": "THREAD",
+      "kernel_callbacks": [
+        "ps5_signal_sendsig"
+      ],
+      "phase": "callback",
+      "callback_rank": 85,
+      "callback_timeout_ms": 12000,
+      "macro": "PS5_CASE_KSIGINFO_KSI_SIGNO",
+      "supporting_bindings": [
+        "kabi.offset.ksiginfo.ksi_signo",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.proc.p_sysent",
+        "helpers.M_TEMP",
+        "kimports.copyin",
+        "kimports.copyout",
+        "kimports.pause_sbt",
+        "helpers.malloc",
+        "helpers.private_vector_callback_owner",
+        "helpers.sysentvec.sendsig_callback",
+        "helpers.sysentvec.stock_sendsig_entry",
+        "helpers.sysentvec.stock_677",
+        "helpers.sysentvec.stock_734",
+        "helpers.sysentvec.stock_734_alt",
+        "helpers.private_vector_stock_sendsig_original"
+      ],
+      "witnesses": [
+        "clone_private_vector",
+        "fault_sibling",
+        "callback_reentry"
+      ],
+      "smoke_scope": "One real user #PF and independent signal handler observation; no native fault injection or fabricated ksiginfo."
+    },
+    {
+      "id": "kabi.offset.ksiginfo.ksi_trapno",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.ksiginfo.ksi_trapno",
+        "offset": 56
+      },
+      "execution": "live_object",
+      "invariant": "The native sendsig hook observes real exception-produced ksiginfo, chains the original, and compares the typed field to independent user siginfo/mcontext after the fault sibling has joined and the private hook has drained.",
+      "setup": "ARM: validate loader-stamped private vector, allocate <=256-byte persistent M_TEMP owner, install sendsig observer and publish kernel_state before arming one user fault sibling; TRIGGER: bound real callback and sigaction delivery.",
+      "cleanup": "FINISH after runtime joins the sole fault sibling: compare independent user signal fields, restore original private sendsig slot and drain extension active counter. Owner remains pinned; timeout fail-stops with clone/image/state pinned. A prefetched late observer chains the loader-stamped native stock handler from clone+0x218 (or native stock vector+0x30) when the owner is absent/invalid.",
+      "binding_status": "proven",
+      "runtime_owner": "THREAD",
+      "kernel_callbacks": [
+        "ps5_signal_sendsig"
+      ],
+      "phase": "callback",
+      "callback_rank": 85,
+      "callback_timeout_ms": 12000,
+      "macro": "PS5_CASE_KSIGINFO_KSI_TRAPNO",
+      "supporting_bindings": [
+        "kabi.offset.ksiginfo.ksi_trapno",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.proc.p_sysent",
+        "helpers.M_TEMP",
+        "kimports.copyin",
+        "kimports.copyout",
+        "kimports.pause_sbt",
+        "helpers.malloc",
+        "helpers.private_vector_callback_owner",
+        "helpers.sysentvec.sendsig_callback",
+        "helpers.sysentvec.stock_sendsig_entry",
+        "helpers.sysentvec.stock_677",
+        "helpers.sysentvec.stock_734",
+        "helpers.sysentvec.stock_734_alt",
+        "helpers.private_vector_stock_sendsig_original"
+      ],
+      "witnesses": [
+        "clone_private_vector",
+        "fault_sibling",
+        "callback_reentry"
+      ],
+      "smoke_scope": "One real user #PF and independent signal handler observation; no native fault injection or fabricated ksiginfo."
+    },
+    {
+      "id": "kabi.offset.sigaction.sa_flags",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.sigaction.sa_flags",
+        "offset": 8
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Independent native install/query/restore must exercise this member; comparing a mirrored structure offset is not execution.",
+      "setup": "No handler or action is changed until the kernel-pointer prerequisite is proven.",
+      "cleanup": "None; no signal fixture is installed.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "kimports.kern_sigaction is unproven: native kernel-pointer sigaction disposition fixture unavailable.",
+      "prerequisite_ids": [
+        "kimports.kern_sigaction"
+      ]
+    },
+    {
+      "id": "kabi.offset.sigaction.sa_handler",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.sigaction.sa_handler",
+        "offset": 0
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Independent native install/query/restore must exercise this member; comparing a mirrored structure offset is not execution.",
+      "setup": "No handler or action is changed until the kernel-pointer prerequisite is proven.",
+      "cleanup": "None; no signal fixture is installed.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "kimports.kern_sigaction is unproven: native kernel-pointer sigaction disposition fixture unavailable.",
+      "prerequisite_ids": [
+        "kimports.kern_sigaction"
+      ]
+    },
+    {
+      "id": "kabi.offset.sigaction.sa_mask",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.sigaction.sa_mask",
+        "offset": 12
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Independent native install/query/restore must exercise this member; comparing a mirrored structure offset is not execution.",
+      "setup": "No handler or action is changed until the kernel-pointer prerequisite is proven.",
+      "cleanup": "None; no signal fixture is installed.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "kimports.kern_sigaction is unproven: native kernel-pointer sigaction disposition fixture unavailable.",
+      "prerequisite_ids": [
+        "kimports.kern_sigaction"
+      ]
+    },
+    {
+      "id": "kabi.offset.sigacts.ps_flag",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.sigacts.ps_flag",
+        "offset": 3232
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Independent native install/query/restore must exercise this member; comparing a mirrored structure offset is not execution.",
+      "setup": "No handler or action is changed until the kernel-pointer prerequisite is proven.",
+      "cleanup": "None; no signal fixture is installed.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "kimports.kern_sigaction is unproven: native kernel-pointer sigaction disposition fixture unavailable.",
+      "prerequisite_ids": [
+        "kimports.kern_sigaction"
+      ]
+    },
+    {
+      "id": "kabi.offset.sigacts.ps_mtx",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.sigacts.ps_mtx",
+        "offset": 3240
+      },
+      "execution": "live_object",
+      "invariant": "Current getpid-identified process sigacts contains initialized native mutex metadata and valid owner/unowned cookie; not surveyed offset equality.",
+      "setup": "Borrow current process sigacts for this syscall; never change a signal disposition or invoke a handler.",
+      "cleanup": "Read-only; no locks acquired, handlers installed, or owned resources retained.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_SIGACTS_PS_MTX",
+      "supporting_bindings": [
+        "helpers.lock_object.lo_flags",
+        "helpers.lock_object.lo_name",
+        "kabi.offset.mtx.lock_object",
+        "kabi.offset.mtx.mtx_lock",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.proc.p_sigacts",
+        "kabi.offset.thread.td_proc"
+      ]
+    }
+  ],
+  "requires_families": [
+    "layout_proc_thread"
+  ]
+}

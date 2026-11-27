@@ -1,0 +1,41 @@
+diff --git a/mm/madvise.c b/mm/madvise.c
+--- a/mm/madvise.c
++++ b/mm/madvise.c
+@@ -35,4 +35,5 @@
+ #include <asm/tlb.h>
+ #ifdef CONFIG_LKL_EXT_USER
+ #include <asm/ext_user_mm.h>
++#include <linux/ktime.h>
+ #include <linux/sched/signal.h>
+@@ -894,4 +895,6 @@ static long lkl_ext_user_madvise_resident(struct vm_area_struct *vma,
+ 					 unsigned long start, unsigned long end)
+ {
+ 	struct mm_struct *mm = vma->vm_mm;
++	u64 began = ktime_get_ns();
++	u64 rehome_end, prepare_end, zap_end, finished;
+ 	unsigned long block;
+@@ -904,13 +907,24 @@ static long lkl_ext_user_madvise_resident(struct vm_area_struct *vma,
+ 		if (error)
+ 			return error;
+ 	}
++	rehome_end = ktime_get_ns();
+ 	error = lkl_ext_user_prepare_unmap(mm, start, end);
+ 	if (error)
+ 		return error;
++	prepare_end = ktime_get_ns();
+ 	zap_page_range_single(vma, start, end - start, NULL);
++	zap_end = ktime_get_ns();
+ 	error = lkl_ext_user_project_mm_range(mm, start, end);
+ 	if (error)
+ 		goto project_failed;
++	finished = ktime_get_ns();
++	if (finished - began > 50 * NSEC_PER_MSEC)
++		pr_info("ext_user_madvise_latency pid=%d start=%#lx end=%#lx rehome_ns=%llu prepare_ns=%llu zap_ns=%llu project_ns=%llu\n",
++			task_pid_vnr(current), start, end,
++			(unsigned long long)(rehome_end - began),
++			(unsigned long long)(prepare_end - rehome_end),
++			(unsigned long long)(zap_end - prepare_end),
++			(unsigned long long)(finished - zap_end));
+ 	return 0;
+ 
+ project_failed:

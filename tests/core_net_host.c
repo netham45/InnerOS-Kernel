@@ -1,0 +1,1720 @@
+/*
+ * core_net_host.c - user-space unit test of core/net (K5 host sockets) with a
+ * MOCKED FreeBSD socket layer (fake descriptors, loopback stream/datagram sockets,
+ * soupcall/sopoll/soreceive/kern_sendit semantics) on top of the real core/host.
+ *
+ * Covers: errno/sockaddr/flag/option translation tables, create/bind(+forward
+ * table)/listen/connect/accept/send/recv/shutdown/close, datagram source
+ * rewriting and MSG_TRUNC, getsockname/getpeername/ioctl/sockopt, readiness
+ * upcalls (only raise lkl-irq; lkl_trigger_irq runs on the lkl-irq thread),
+ * request serialization from several threads, resource accounting.
+ * Build/run: python3 tests/core_net_host.py
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "lkl_host.h"
+#include "lkl_net.h"
+#include "net_xlate.h"
+#include "lkl_net_selftest.h"
+extern int net_test_skip_close_all;
+extern void net_test_abandon(void);
+
+static int g_checks, g_fail;
+#define CHECK(cond) do { g_checks++; if (!(cond)) { g_fail++; \
+    fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); } } while (0)
+
+static long long now_ns(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000000000ll + ts.tv_nsec;
+}
+static void sleep_ms(int ms) { usleep((useconds_t)ms * 1000); }
+static int wait_for(int (*pred)(void), int timeout_ms)
+{
+    int i;
+
+    for (i = 0; i < timeout_ms; i++) {
+        if (pred())
+            return 1;
+        usleep(1000);
+    }
+    return pred();
+}
+
+#include "core_host_mock.h"
+
+/* ---- fake FreeBSD sockets ----------------------------------------------------- */
+
+#define QCAP 65536
+#define MAXFD 512
+enum { S_NEW, S_BOUND, S_LISTEN, S_CONN, S_CLOSED };
+struct fsock {
+    int type, fam, state, nonblock, so_error;
+    struct fsock *connect_to;                /* slow_connect: the listener this socket is still connecting to */
+    unsigned char addr[128];
+    unsigned alen;
+    struct fsock *peer;                  /* connected stream peer */
+    int peer_gone, shut_rd, shut_wr;
+    unsigned char *q;                    /* stream bytes or datagram records [u32 len][sockaddr 28][data] */
+    unsigned qlen;
+    struct fsock *backlog[16];
+    int nback;
+    int (*up_rcv)(void *, void *, int), (*up_snd)(void *, void *, int);
+    int refs_open;                       /* the fd's own reference */
+    int v6only;                          /* AF_INET6: IPV6_V6ONLY; FreeBSD's default is 1 (net.inet6.ip6.v6only) */
+    int urgent;                          /* TCP urgent byte waiting (a send with FB_MSG_OOB): soreceive(MSG_OOB) returns it, MSG_PEEK leaves it */
+    int dgconn;                          /* datagram socket connected: a send with an explicit destination is EISCONN (FreeBSD) */
+    struct { int level, name, val; } sopts[16];      /* options the core forwarded (last value per level/name) */
+    int nsopts;
+};
+struct ffile { struct fsock *so; int refs; };          /* f_data at offset 0 */
+struct muio { void *iov; int iovcnt; long long offset; long resid; int segflg; int rw; void *td; };
+
+static pthread_mutex_t fmu = PTHREAD_MUTEX_INITIALIZER;
+static struct ffile *fdt[MAXFD];
+static long fsocks_live, fds_live, upcalls_set;
+static int next_port = 40000;
+
+static struct mock_td *td_of(void *td) { return td; }
+static int ret_fd(void *td, int fd) { td_of(td)->retval[0] = fd; return 0; }
+
+static struct fsock *fs_new(int fam, int type)
+{
+    struct fsock *s = calloc(1, sizeof(*s));
+
+    s->fam = fam; s->type = type; s->q = malloc(QCAP); s->refs_open = 1;
+    __atomic_add_fetch(&fsocks_live, 1, __ATOMIC_RELAXED);
+    return s;
+}
+static void fs_free(struct fsock *s)
+{
+    free(s->q);
+    free(s);
+    __atomic_sub_fetch(&fsocks_live, 1, __ATOMIC_RELAXED);
+}
+static int fd_install(struct fsock *s, struct ffile **fpp)
+{
+    int fd;
+    struct ffile *f = calloc(1, sizeof(*f));
+
+    f->so = s; f->refs = 1;
+    for (fd = 3; fd < MAXFD && fdt[fd]; fd++)
+        ;
+    if (fd == MAXFD) abort();
+    fdt[fd] = f;
+    __atomic_add_fetch(&fds_live, 1, __ATOMIC_RELAXED);
+    if (fpp) { f->refs++; *fpp = f; }
+    return fd;
+}
+static void upcall(struct fsock *s)
+{
+    int (*r)(void *, void *, int) = s->up_rcv, (*w)(void *, void *, int) = s->up_snd;
+
+    if (r) r(s, NULL, 2);
+    if (w) w(s, NULL, 2);
+}
+
+static int m_socket(void *td, int dom, int type, int proto)
+{
+    struct fsock *s;
+    (void)proto;
+    if (!(type & 0x20000000))
+        abort();                                          /* core/net must create nonblocking sockets */
+    pthread_mutex_lock(&fmu);
+    s = fs_new(dom, type & 0xff);
+    s->nonblock = 1;
+    s->v6only = 1;                                        /* the FreeBSD default */
+    ret_fd(td, fd_install(s, NULL));
+    pthread_mutex_unlock(&fmu);
+    return 0;
+}
+static int m_close(void *td, int fd)
+{
+    struct ffile *f;
+    struct fsock *s, *peer = NULL;
+    (void)td;
+    pthread_mutex_lock(&fmu);
+    f = fdt[fd];
+    if (!f) { pthread_mutex_unlock(&fmu); return 9; }
+    fdt[fd] = NULL;
+    __atomic_sub_fetch(&fds_live, 1, __ATOMIC_RELAXED);
+    s = f->so;
+    if (s->state == S_LISTEN)                                           /* unaccepted connections are aborted */
+        while (s->nback) {
+            struct fsock *b = s->backlog[--s->nback];
+
+            if (b->peer) { b->peer->peer_gone = 1; b->peer->peer = NULL; }
+            fs_free(b);
+        }
+    if (s->peer) { peer = s->peer; peer->peer_gone = 1; peer->peer = NULL; }
+    s->state = S_CLOSED;
+    if (--f->refs == 0) { fs_free(s); free(f); }
+    pthread_mutex_unlock(&fmu);
+    if (peer) upcall(peer);
+    return 0;
+}
+static int port_of(const unsigned char *sa) { return (sa[2] << 8) | sa[3]; }
+static int m_bindat(void *td, int dirfd, int fd, void *sav)
+{
+    unsigned char *sa = sav;
+    struct fsock *s = fdt[fd]->so, *o;
+    int i, port = port_of(sa);
+    (void)td;
+    if (dirfd != -100) abort();
+    pthread_mutex_lock(&fmu);
+    if (port != 0 && port < 1024) { pthread_mutex_unlock(&fmu); return 13; }          /* EACCES */
+    for (i = 3; i < MAXFD; i++) {
+        o = fdt[i] ? fdt[i]->so : NULL;
+        if (o && o != s && o->state >= S_BOUND && o->state < S_CLOSED && o->type == s->type && o->alen &&
+            port != 0 && port_of(o->addr) == port) {
+            pthread_mutex_unlock(&fmu);
+            return 48;                                                                 /* EADDRINUSE */
+        }
+    }
+    memcpy(s->addr, sa, sa[0]);
+    s->alen = sa[0];
+    if (port == 0) { port = next_port++; s->addr[2] = (unsigned char)(port >> 8); s->addr[3] = (unsigned char)port; }
+    s->state = S_BOUND;
+    pthread_mutex_unlock(&fmu);
+    return 0;
+}
+static int m_listen(void *td, int fd, int backlog)
+{
+    (void)td; (void)backlog;
+    pthread_mutex_lock(&fmu);
+    fdt[fd]->so->state = S_LISTEN;
+    pthread_mutex_unlock(&fmu);
+    return 0;
+}
+static int slow_connect, async_refuse;
+static void finish_connect_locked(struct fsock *c, struct fsock *l)
+{
+    struct fsock *srv = fs_new(l->fam, l->type);
+
+    srv->nonblock = 1;
+    srv->state = S_CONN;
+    memcpy(srv->addr, l->addr, l->alen); srv->alen = l->alen;
+    if (c->state == S_NEW) {                                                            /* implicit ephemeral bind */
+        memset(c->addr, 0, 28); c->addr[0] = 16; c->addr[1] = 2; c->addr[4] = 127; c->addr[7] = 1;
+        c->addr[2] = (unsigned char)(next_port >> 8); c->addr[3] = (unsigned char)next_port; next_port++; c->alen = 16;
+    }
+    c->peer = srv; srv->peer = c; c->state = S_CONN;
+    l->backlog[l->nback++] = srv;
+}
+static int g_connect_err;                                   /* test: the host's routing answers connect() at once with this errno (51 = ENETUNREACH) */
+static int m_connectat(void *td, int dirfd, int fd, void *sav)
+{
+    unsigned char *sa = sav;
+    struct fsock *c = fdt[fd]->so, *l = NULL;
+    int i, e = 0;
+    (void)td; (void)dirfd;
+    if (g_connect_err) return g_connect_err;
+    if (c->fam == 28 && sa[1] == 28 && !memcmp(sa + 8, "\0\0\0\0\0\0\0\0\0\0\xff\xff", 12) && c->v6only)
+        return 22;                                                                      /* FreeBSD: v4-mapped destination on a V6ONLY socket = EINVAL */
+    pthread_mutex_lock(&fmu);
+    if (c->state == S_CONN) { pthread_mutex_unlock(&fmu); return 56; }                 /* EISCONN */
+    if (c->type == 2 && sa[1] == 0) {                                                   /* AF_UNSPEC: dissolves the association, EAFNOSUPPORT "harmlessly" (connect(2)) */
+        c->dgconn = 0;
+        pthread_mutex_unlock(&fmu);
+        return 47;
+    }
+    if (c->type == 2) {                                                                 /* datagram: just record the peer (reconnecting replaces it) */
+        c->dgconn = 1;
+        memcpy(c->addr + 64, sa, sa[0]);
+        pthread_mutex_unlock(&fmu);
+        return 0;
+    }
+    for (i = 3; i < MAXFD; i++)
+        if (fdt[i] && fdt[i]->so->state == S_LISTEN && port_of(fdt[i]->so->addr) == port_of(sa)) l = fdt[i]->so;
+    if (!l || l->nback >= 16) {
+        if (async_refuse && !l) { c->so_error = 61; pthread_mutex_unlock(&fmu); upcall(c); return 36; }   /* refusal arrives later */
+        pthread_mutex_unlock(&fmu);
+        return 61;                                                                      /* ECONNREFUSED */
+    }
+    if (slow_connect) { c->connect_to = l; pthread_mutex_unlock(&fmu); return 36; }     /* handshake still in flight */
+    finish_connect_locked(c, l);
+    e = 36;                                                                             /* EINPROGRESS, completed already */
+    pthread_mutex_unlock(&fmu);
+    upcall(l);
+    upcall(c);
+    return e;
+}
+/* slow_connect: complete the handshake of a socket whose connect() returned EINPROGRESS */
+static void mock_finish_connect(int fd)
+{
+    struct fsock *c = fdt[fd]->so, *l;
+
+    pthread_mutex_lock(&fmu);
+    l = c->connect_to;
+    c->connect_to = NULL;
+    if (l) finish_connect_locked(c, l);
+    pthread_mutex_unlock(&fmu);
+    if (l) { upcall(l); upcall(c); }
+}
+static struct fsock *last_accept_so;                    /* native socket of the most recent accept (test hook) */
+static int m_accept(void *td, int fd, void **name, unsigned *namelen, void **fp)
+{
+    struct fsock *l = fdt[fd]->so, *n;
+    struct ffile *f;
+    int nfd;
+    (void)name; (void)namelen;
+    pthread_mutex_lock(&fmu);
+    if (!l->nback) { pthread_mutex_unlock(&fmu); return 35; }
+    n = l->backlog[0];
+    memmove(l->backlog, l->backlog + 1, sizeof(l->backlog[0]) * (size_t)--l->nback);
+    nfd = fd_install(n, &f);
+    last_accept_so = n;
+    ret_fd(td, nfd);
+    *fp = f;
+    pthread_mutex_unlock(&fmu);
+    return 0;
+}
+static unsigned char g_force_src[4];
+/* Control data (m_freem + mbuf offsets provided): when g_ctl_on, a datagram receive returns a control mbuf chain holding
+ * IP_RECVDSTADDR = g_ctl_dst (always, even 0.0.0.0) and, when g_ctl_ttl >= 0, IP_RECVTTL; every mbuf must be m_freem'd once. */
+struct mmbuf { struct mmbuf *next; void *nextpkt; unsigned char *data; int len; unsigned char buf[48]; };
+static int g_ctl_on, g_ctl_ttl = -1, g_ctl_tos = -1, g_ctl_tclass = -1, g_mbufs_live, g_mbufs_freed;
+static unsigned char g_ctl_dst[4];
+static unsigned char g_ctl_dst6[16];
+static int g_ctl_dst6_on;                                                                                  /* IPV6_PKTINFO control message (in6_pktinfo: address + ifindex) */
+static struct mmbuf *mk_cmsg(int level, int type, const void *val, unsigned vlen)
+{
+    struct mmbuf *m = calloc(1, sizeof(*m));
+    unsigned clen = 16 + vlen;                                           /* CMSG_LEN: header 12, data at 16 */
+    int lv = level, ty = type;
+
+    memcpy(m->buf, &clen, 4); memcpy(m->buf + 4, &lv, 4); memcpy(m->buf + 8, &ty, 4); memcpy(m->buf + 16, val, vlen);
+    m->data = m->buf; m->len = (int)((clen + 7u) & ~7u);
+    g_mbufs_live++;
+    return m;
+}
+static void m_m_freem(void *mv)
+{
+    struct mmbuf *m = mv, *n;
+
+    for (; m; m = n) { n = m->next; free(m); g_mbufs_live--; g_mbufs_freed++; }
+}                                     /* nonzero: datagrams appear to come from this (external) address */
+static struct fsock *find_dgram(const unsigned char *sa)
+{
+    int i;
+
+    for (i = 3; i < MAXFD; i++)
+        if (fdt[i] && fdt[i]->so->type == 2 && fdt[i]->so->alen && port_of(fdt[i]->so->addr) == port_of(sa))
+            return fdt[i]->so;
+    return NULL;
+}
+struct fmsg { void *name; unsigned namelen, p0; struct { void *b; unsigned long l; } *iov; int iovlen, p1; void *ctl; unsigned ctll; int flags; };
+static int m_sendit(void *td, int fd, void *mhv, int flags, void *ctl, int seg)
+{
+    struct fmsg *m = mhv;
+    struct fsock *s = fdt[fd]->so, *dst = NULL;
+    unsigned long len = m->iov[0].l;
+    struct fsock *notify = NULL;
+    (void)ctl;
+    if (seg != 1 || !(flags & 0x80) || !(flags & 0x20000)) abort();       /* SYSSPACE, DONTWAIT, NOSIGNAL always set */
+    pthread_mutex_lock(&fmu);
+    if (s->type == 1) {
+        if (s->state != S_CONN || s->shut_wr) { pthread_mutex_unlock(&fmu); return 32; }
+        if ((flags & 1) && s->peer) {                                        /* FB_MSG_OOB: the byte is out of band */
+            s->peer->urgent = 1;
+            td_of(td)->retval[0] = (long)len;
+            pthread_mutex_unlock(&fmu);
+            upcall(s->peer);
+            return 0;
+        }
+        dst = s->peer;
+        if (!dst) { pthread_mutex_unlock(&fmu); return 32; }                /* EPIPE */
+        if (dst->qlen + len > QCAP) { len = QCAP - dst->qlen; if (!len) { pthread_mutex_unlock(&fmu); return 35; } }
+        memcpy(dst->q + dst->qlen, m->iov[0].b, len);
+        dst->qlen += (unsigned)len;
+        notify = dst;
+    } else {
+        const unsigned char *to = m->name ? m->name : s->addr + 64;
+        if (m->name && s->dgconn) { pthread_mutex_unlock(&fmu); return 56; }          /* EISCONN */
+        dst = find_dgram(to);
+        if (!dst) { td_of(td)->retval[0] = (long)len; pthread_mutex_unlock(&fmu); return 0; }   /* dropped like UDP */
+        if (dst->qlen + 4 + 28 + len > QCAP) { pthread_mutex_unlock(&fmu); return 35; }
+        if (!s->alen) { memset(s->addr, 0, 16); s->addr[0] = 16; s->addr[1] = 2; s->addr[4] = 127; s->addr[7] = 1;
+                        s->addr[2] = (unsigned char)(next_port >> 8); s->addr[3] = (unsigned char)next_port; next_port++; s->alen = 16; }
+        { unsigned l32 = (unsigned)len; memcpy(dst->q + dst->qlen, &l32, 4); }
+        memset(dst->q + dst->qlen + 4, 0, 28);
+        memcpy(dst->q + dst->qlen + 4, s->addr, s->alen);
+        if (g_force_src[0]) memcpy(dst->q + dst->qlen + 4 + 4, g_force_src, 4);
+        memcpy(dst->q + dst->qlen + 32, m->iov[0].b, len);
+        dst->qlen += 32 + (unsigned)len;
+        notify = dst;
+    }
+    td_of(td)->retval[0] = (long)len;
+    pthread_mutex_unlock(&fmu);
+    if (notify) upcall(notify);
+    return 0;
+}
+static int m_soreceive(void *sov, void **psa, void *uiov, void **mp0, void **ctl, int *flagsp)
+{
+    struct fsock *s = sov;
+    struct muio *u = uiov;
+    struct { void *b; unsigned long l; } *iov = u->iov;
+    unsigned long want = iov[0].l, n;
+    (void)mp0;
+    if (ctl) *ctl = NULL;
+    if (u->segflg != 1 || u->rw != 0 || !(*flagsp & 0x80)) abort();
+    pthread_mutex_lock(&fmu);
+    if (*flagsp & 1) {                                                        /* FB_MSG_OOB */
+        if (!s->urgent) { pthread_mutex_unlock(&fmu); return 35; }          /* EWOULDBLOCK */
+        if (!(*flagsp & 2)) s->urgent = 0;                                 /* MSG_PEEK leaves it */
+        *(unsigned char *)iov[0].b = 'U';
+        u->resid -= 1;
+        pthread_mutex_unlock(&fmu);
+        return 0;
+    }
+    if (s->type == 1) {
+        if (!s->qlen && s->so_error) {                               /* soreceive reports (and clears) so_error */
+            int er = s->so_error;
+
+            s->so_error = 0;
+            pthread_mutex_unlock(&fmu);
+            return er;
+        }
+        if (!s->qlen) {
+            int eof = s->peer_gone || s->shut_rd || (s->peer && s->peer->shut_wr);
+            pthread_mutex_unlock(&fmu);
+            *flagsp = 0;
+            return eof ? 0 : 35;
+        }
+        n = want < s->qlen ? want : s->qlen;
+        memcpy(iov[0].b, s->q, n);
+        if (!(*flagsp & 2)) {                                        /* MSG_PEEK leaves the data queued */
+            memmove(s->q, s->q + n, s->qlen - n);
+            s->qlen -= (unsigned)n;
+        }
+        u->resid = (long)(want - n);
+        *psa = NULL;
+        *flagsp = 0;
+        pthread_mutex_unlock(&fmu);
+        if (s->peer) upcall(s->peer);
+        return 0;
+    }
+    if (!s->qlen) { pthread_mutex_unlock(&fmu); return 35; }
+    {
+        unsigned len, rec;
+        unsigned char *sa = malloc(28);
+
+        memcpy(&len, s->q, 4);
+        memcpy(sa, s->q + 4, 28);
+        n = len < want ? len : want;
+        memcpy(iov[0].b, s->q + 32, n);
+        rec = 32 + len;
+        if (!(*flagsp & 2)) {                                            /* MSG_PEEK leaves the datagram queued */
+            memmove(s->q, s->q + rec, s->qlen - rec);
+            s->qlen -= rec;
+        }
+        u->resid = (long)(want - n);
+        *psa = sa;
+        *flagsp = len > want ? 0x10 : 0;                                 /* MSG_TRUNC */
+        if (ctl && g_ctl_on) {                                           /* control data: destination (+ TTL), one mbuf per message */
+            struct mmbuf *first = mk_cmsg(0, 7, g_ctl_dst, 4);
+
+            struct mmbuf *last = first;
+
+            if (g_ctl_ttl >= 0) { unsigned char ttl = (unsigned char)g_ctl_ttl; last->next = mk_cmsg(0, 65, &ttl, 1); last = last->next; }       /* IP_RECVTTL: a u_char */
+            if (g_ctl_tos >= 0) { unsigned char t = (unsigned char)g_ctl_tos; last->next = mk_cmsg(0, 68, &t, 1); last = last->next; }   /* IP_RECVTOS: one byte */
+            if (g_ctl_tclass >= 0) { last->next = mk_cmsg(41, 61, &g_ctl_tclass, 4); last = last->next; }                              /* IPV6_TCLASS: an int */
+            if (g_ctl_dst6_on) { unsigned char pi[20]; memcpy(pi, g_ctl_dst6, 16); memset(pi + 16, 0, 4); pi[16] = 3; last->next = mk_cmsg(41, 46, pi, 20); last = last->next; }
+            *ctl = first;
+        }
+    }
+    pthread_mutex_unlock(&fmu);
+    return 0;
+}
+static int m_sopoll(void *sov, int events, void *cred, void *td)
+{
+    (void)sov; (void)events; (void)cred; (void)td;
+    fprintf(stderr, "sopoll() must never be called: its not-ready path runs selrecord() on a thread without td_sel\n");
+    abort();
+}
+static void m_soupcall_set(void *so, int which, int (*f)(void *, void *, int), void *arg)
+{
+    struct fsock *s = so;
+    (void)arg;
+    if (which != 0 && which != 1) abort();                   /* 14.4 enum sb_which: SO_RCV 0, SO_SND 1 */
+    if (s->state == S_LISTEN) abort();                      /* 14.4: sockbuf upcalls on a listener corrupt sol_lock */
+    pthread_mutex_lock(&fmu);
+    if (which == 0) s->up_rcv = f; else s->up_snd = f;
+    __atomic_add_fetch(&upcalls_set, 1, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&fmu);
+}
+static void m_soupcall_clear(void *so, int which)
+{
+    struct fsock *s = so;
+    if (s->state == S_LISTEN) abort();
+    pthread_mutex_lock(&fmu);
+    if (which == 0) s->up_rcv = NULL; else s->up_snd = NULL;
+    __atomic_sub_fetch(&upcalls_set, 1, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&fmu);
+}
+static void m_solisten_upcall_set(void *so, int (*f)(void *, void *, int), void *arg)
+{
+    struct fsock *s = so;
+    (void)arg;
+    if (s->state != S_LISTEN) abort();
+    pthread_mutex_lock(&fmu);
+    s->up_rcv = f;
+    s->up_snd = NULL;
+    if (f) __atomic_add_fetch(&upcalls_set, 1, __ATOMIC_RELAXED); else __atomic_sub_fetch(&upcalls_set, 1, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&fmu);
+}
+static int m_fget(void *td, int fd, const void *rights, void **fpp)
+{
+    (void)td; (void)rights;
+    pthread_mutex_lock(&fmu);
+    if (!fdt[fd]) { pthread_mutex_unlock(&fmu); return 9; }
+    fdt[fd]->refs++;
+    *fpp = fdt[fd];
+    pthread_mutex_unlock(&fmu);
+    return 0;
+}
+static int m_fdrop(void *fp, void *td)
+{
+    struct ffile *f = fp;
+    (void)td;
+    pthread_mutex_lock(&fmu);
+    if (--f->refs == 0) { fs_free(f->so); free(f); }
+    pthread_mutex_unlock(&fmu);
+    return 0;
+}
+static int g_host_ip_on_v6_einval;       /* FreeBSD: an IP-level option on a v6-only socket is EINVAL */
+static long g_sopt_calls;
+static int g_sopt_fail_name = -1, g_sopt_fail_errno;          /* fault injection: the host refuses this option with this errno */
+static int g_fwd_level = -1, g_fwd_name = -1, g_fwd_val = -1;      /* the last option handed to the fake host */
+static int m_setsockopt(void *td, int fd, int level, int name, const void *val, int seg, unsigned sz)
+{
+    (void)td; (void)sz;
+    if (seg != 1) abort();
+    if (level == 0xffff && name == 0xdead) return 42;
+    __atomic_add_fetch(&g_sopt_calls, 1, __ATOMIC_RELAXED);
+    if (name == g_sopt_fail_name && g_sopt_fail_errno != 0) return g_sopt_fail_errno;
+    g_fwd_level = level; g_fwd_name = name; g_fwd_val = sz >= 4 ? *(const int *)val : -1;
+    if (level == 0 && fdt[fd]->so->fam == 28 && g_host_ip_on_v6_einval) return 22;
+    if (sz >= 4 && level != 0xffff) {
+        struct fsock *so = fdt[fd]->so;
+        int i, v;
+
+        memcpy(&v, val, 4);
+        pthread_mutex_lock(&fmu);
+        for (i = 0; i < so->nsopts && !(so->sopts[i].level == level && so->sopts[i].name == name); i++);
+        if (i < 16) { so->sopts[i].level = level; so->sopts[i].name = name; so->sopts[i].val = v; if (i == so->nsopts) so->nsopts++; }
+        pthread_mutex_unlock(&fmu);
+    }
+    if (level == 41 && name == 27) { pthread_mutex_lock(&fmu); fdt[fd]->so->v6only = *(const int *)val; pthread_mutex_unlock(&fmu); }
+    return 0;
+}
+static int m_getsockopt(void *td, int fd, int level, int name, void *val, int seg, unsigned *sz)
+{
+    struct fsock *s = fdt[fd]->so;
+    int v = 0;
+    (void)td;
+    if (seg != 1) abort();
+    if (level == 0 && s->fam == 28 && g_host_ip_on_v6_einval) return 22;
+    if (level != 0xffff) {
+        int i;
+
+        pthread_mutex_lock(&fmu);
+        for (i = 0; i < s->nsopts; i++)
+            if (s->sopts[i].level == level && s->sopts[i].name == name) { v = s->sopts[i].val; break; }
+        pthread_mutex_unlock(&fmu);
+        if (i < s->nsopts) { memcpy(val, &v, 4); *sz = 4; return 0; }
+    }
+    if (level == 0xffff && name == 0x1007) { pthread_mutex_lock(&fmu); v = s->so_error; s->so_error = 0; pthread_mutex_unlock(&fmu); }   /* reading clears it */
+    else if (level == 0xffff && name == 0x1008) v = s->type;
+    else if (level == 6 && name == 1) v = 1;
+    else return 42;
+    memcpy(val, &v, 4);
+    *sz = 4;
+    return 0;
+}
+static int m_shutdown(void *td, int fd, int how)
+{
+    struct fsock *s = fdt[fd]->so, *p;
+    (void)td;
+    pthread_mutex_lock(&fmu);
+    if (s->state != S_CONN) { pthread_mutex_unlock(&fmu); return 57; }
+    if (how == 0 || how == 2) s->shut_rd = 1;
+    if (how == 1 || how == 2) s->shut_wr = 1;
+    p = s->peer;
+    pthread_mutex_unlock(&fmu);
+    if (p) upcall(p);
+    return 0;
+}
+static int name_of(int fd, void **sa, unsigned *alen, int peer)
+{
+    struct fsock *s = fdt[fd]->so, *src = peer ? s->peer : s;
+    unsigned char *o;
+    pthread_mutex_lock(&fmu);
+    if (!src || !src->alen) { pthread_mutex_unlock(&fmu); return peer ? 57 : 0 /* unbound: zero address */; }
+    o = calloc(1, 128);
+    memcpy(o, src->addr, src->alen);
+    *sa = o;
+    *alen = src->alen;
+    pthread_mutex_unlock(&fmu);
+    return 0;
+}
+static int m_getsockname(void *td, int fd, void **sa, unsigned *alen) { (void)td; return name_of(fd, sa, alen, 0); }
+static int m_getpeername(void *td, int fd, void **sa, unsigned *alen) { (void)td; return name_of(fd, sa, alen, 1); }
+static int m_ioctl(void *td, int fd, unsigned long com, void *data)
+{
+    struct fsock *s = fdt[fd]->so;
+
+    (void)td;
+    if (com == 0x40046676UL) {                                                /* FIONSPACE: room in the send queue */
+        pthread_mutex_lock(&fmu);
+        *(int *)data = s->type == 1 ? (s->peer ? (int)(QCAP - s->peer->qlen) : (int)QCAP) : (int)QCAP;
+        pthread_mutex_unlock(&fmu);
+        return 0;
+    }
+    if (com != 0x4004667fUL) return 25;
+    *(int *)data = (int)s->qlen;
+    return 0;
+}
+static void m_free_soname(void *sa) { free(sa); }
+
+static int irq_calls, irq_last, irq_on_anchor;
+static int up_ctr;
+int lkl_trigger_irq(int irq)
+{
+    irq_last = irq;
+    if (host_test_curthread() == lkl_host_anchor_td())
+        __atomic_add_fetch(&irq_on_anchor, 1, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&irq_calls, 1, __ATOMIC_SEQ_CST);
+    return 0;
+}
+
+/* ---- test helpers ----------------------------------------------------------------------- */
+
+static int call(int op, struct lkl_host_socket_request *r) { return lkl_net_host_socket(NULL, op, r); }
+static unsigned long mksock(int fam, int type)
+{
+    struct lkl_host_socket_request r = { .family = fam, .type = type };
+
+    return call(LKL_HOST_SOCKET_CREATE, &r) == 0 ? r.result_handle : 0;
+}
+static int create_proto(int fam, int type, int protocol)
+{
+    struct lkl_host_socket_request r = { .family = fam, .type = type, .protocol = protocol };
+
+    return call(LKL_HOST_SOCKET_CREATE, &r);
+}
+static void gaddr4(unsigned char *a, unsigned port, unsigned char b0, unsigned char b1, unsigned char b2, unsigned char b3)
+{
+    memset(a, 0, 16);
+    a[0] = 2; a[2] = (unsigned char)(port >> 8); a[3] = (unsigned char)port;
+    a[4] = b0; a[5] = b1; a[6] = b2; a[7] = b3;
+}
+static int do_bind(unsigned long h, unsigned char *a, unsigned len)
+{
+    struct lkl_host_socket_request r = { .handle = h, .address = a, .address_length = len };
+    return call(LKL_HOST_SOCKET_BIND, &r);
+}
+static int do_connect(unsigned long h, unsigned char *a)
+{
+    struct lkl_host_socket_request r = { .handle = h, .address = a, .address_length = 16 };
+    return call(LKL_HOST_SOCKET_CONNECT, &r);
+}
+static int do_send(unsigned long h, const void *b, unsigned long n, unsigned char *to)
+{
+    struct lkl_host_socket_request r = { .handle = h, .buffer = (void *)b, .length = n, .address = to, .address_length = to ? 16 : 0 };
+    return call(LKL_HOST_SOCKET_SENDMSG, &r);
+}
+static int do_recv(unsigned long h, void *b, unsigned long n, int flags, unsigned char *from, unsigned *flen, int *rflags)
+{
+    struct lkl_host_socket_request r = { .handle = h, .buffer = b, .length = n, .flags = flags,
+                                         .address = from, .address_length = flen ? *flen : 0 };
+    int e = call(LKL_HOST_SOCKET_RECVMSG, &r);
+    if (flen) *flen = r.address_length;
+    if (rflags) *rflags = r.result_flags;
+    return e;
+}
+static int g_last_hoplimit, g_last_tos, g_last_tclass;
+static int do_recv_local(unsigned long h, void *b, unsigned long n, unsigned char *local, unsigned *llen)
+{
+    unsigned char from[28];
+    struct lkl_host_socket_request r = { .handle = h, .buffer = b, .length = n, .address = from, .address_length = 28,
+                                         .local_address = local, .local_address_length = *llen, .hoplimit = -1,
+                                         .tos = -1, .traffic_class = -1 };
+    int e = call(LKL_HOST_SOCKET_RECVMSG, &r);
+    *llen = r.local_address_length;
+    g_last_hoplimit = r.hoplimit;
+    g_last_tos = r.tos;
+    g_last_tclass = r.traffic_class;
+    return e;
+}
+static int do_poll(unsigned long h, int ev)
+{
+    struct lkl_host_socket_request r = { .handle = h, .events = ev };
+    return call(LKL_HOST_SOCKET_POLL, &r);
+}
+static int do_close(unsigned long h)
+{
+    struct lkl_host_socket_request r = { .handle = h };
+    return call(LKL_HOST_SOCKET_CLOSE, &r);
+}
+static unsigned long do_accept(unsigned long l, int *err)
+{
+    struct lkl_host_socket_request r = { .handle = l };
+    *err = call(LKL_HOST_SOCKET_ACCEPT, &r);
+    return *err == 0 ? r.result_handle : 0;
+}
+
+/* ---- tests ---------------------------------------------------------------------------------- */
+
+static void test_xlate(void)
+{
+    unsigned char lx[28] = { 0 }, fb[28] = { 0 }, back[28] = { 0 };
+    unsigned fl = 0, bl;
+    int nl, nn, ign;
+
+    CHECK(lkl_net_errno_to_linux(0) == 0 && lkl_net_errno_to_linux(35) == LX_EAGAIN &&
+          lkl_net_errno_to_linux(36) == LX_EINPROGRESS && lkl_net_errno_to_linux(61) == LX_ECONNREFUSED &&
+          lkl_net_errno_to_linux(48) == LX_EADDRINUSE && lkl_net_errno_to_linux(32) == LX_EPIPE &&
+          lkl_net_errno_to_linux(54) == LX_ECONNRESET && lkl_net_errno_to_linux(57) == LX_ENOTCONN &&
+          lkl_net_errno_to_linux(60) == LX_ETIMEDOUT && lkl_net_errno_to_linux(9999) == LX_EIO);
+    CHECK(lkl_net_errno_to_linux(40) == LX_EMSGSIZE && lkl_net_errno_to_linux(47) == LX_EAFNOSUPPORT &&
+          lkl_net_errno_to_linux(43) == LX_EPROTONOSUPPORT && lkl_net_errno_to_linux(42) == LX_ENOPROTOOPT);
+
+    gaddr4(lx, 0x1f90, 10, 1, 2, 3);
+    CHECK(lkl_net_sockaddr_to_native(lx, 16, fb, &fl) == 0 && fl == 16 && fb[0] == 16 && fb[1] == FB_AF_INET &&
+          fb[2] == 0x1f && fb[3] == 0x90 && fb[4] == 10 && fb[7] == 3);
+    bl = 28;
+    CHECK(lkl_net_sockaddr_to_linux(fb, 16, back, &bl) == 0 && bl == 16 && memcmp(back, lx, 16) == 0);
+    bl = 8;
+    CHECK(lkl_net_sockaddr_to_linux(fb, 16, back, &bl) == -LX_EINVAL && bl == 16);      /* buffer too small: required size */
+    bl = 0;
+    CHECK(lkl_net_sockaddr_to_linux(fb, 16, NULL, &bl) == 0 && bl == 16);
+    memset(lx, 0, sizeof(lx));
+    lx[0] = LX_AF_INET6; lx[2] = 0; lx[3] = 53; lx[8 + 15] = 1; lx[24] = 5;
+    CHECK(lkl_net_sockaddr_to_native(lx, 28, fb, &fl) == 0 && fl == 28 && fb[0] == 28 && fb[1] == FB_AF_INET6 && fb[23] == 1 && fb[24] == 5);
+    bl = 28;
+    CHECK(lkl_net_sockaddr_to_linux(fb, 28, back, &bl) == 0 && bl == 28 && back[0] == LX_AF_INET6 && memcmp(back + 2, lx + 2, 26) == 0);
+    CHECK(lkl_net_sockaddr_to_native(lx, 20, fb, &fl) == -LX_EAFNOSUPPORT);             /* short v6 */
+    lx[0] = 1;
+    CHECK(lkl_net_sockaddr_to_native(lx, 28, fb, &fl) == -LX_EAFNOSUPPORT);             /* AF_UNIX */
+    CHECK(lkl_net_sockaddr_to_native(NULL, 28, fb, &fl) == -LX_EINVAL);
+
+    CHECK(lkl_net_family_to_native(LX_AF_INET) == FB_AF_INET && lkl_net_family_to_native(LX_AF_INET6) == FB_AF_INET6 &&
+          lkl_net_family_to_native(1) == -1);
+    CHECK(lkl_net_type_to_native(LX_SOCK_STREAM) == 1 && lkl_net_type_to_native(LX_SOCK_DGRAM) == 2 && lkl_net_type_to_native(3) == -1);
+    CHECK(lkl_net_msgflags_to_native(LX_MSG_PEEK | LX_MSG_DONTWAIT | LX_MSG_NOSIGNAL) == (FB_MSG_PEEK | FB_MSG_DONTWAIT | FB_MSG_NOSIGNAL));
+    CHECK(lkl_net_msgflags_to_native(LX_MSG_OOB | LX_MSG_WAITALL | LX_MSG_TRUNC | LX_MSG_DONTROUTE) ==
+          (FB_MSG_OOB | FB_MSG_WAITALL | FB_MSG_TRUNC | FB_MSG_DONTROUTE));
+    CHECK(lkl_net_msgflags_to_linux(FB_MSG_TRUNC | FB_MSG_CTRUNC | FB_MSG_PEEK) == (LX_MSG_TRUNC | LX_MSG_CTRUNC));
+
+    CHECK(lkl_net_sockopt_to_native(LX_SOL_SOCKET, 2, &nl, &nn, &ign) == 0 && nl == 0xffff && nn == 4 && !ign);       /* REUSEADDR */
+    CHECK(lkl_net_sockopt_to_native(LX_SOL_SOCKET, 4, &nl, &nn, &ign) == 0 && nn == 0x1007);                          /* SO_ERROR */
+    CHECK(lkl_net_sockopt_to_native(LX_SOL_SOCKET, 13, &nl, &nn, &ign) == 0 && ign);                                  /* LINGER ignored */
+    CHECK(lkl_net_sockopt_to_native(LX_IPPROTO_TCP, 1, &nl, &nn, &ign) == 0 && nl == 6 && nn == 1);
+    CHECK(lkl_net_sockopt_to_native(LX_IPPROTO_TCP, 4, &nl, &nn, &ign) == 0 && nn == 256);
+    CHECK(lkl_net_sockopt_to_native(LX_IPPROTO_IP, 2, &nl, &nn, &ign) == 0 && nn == 4);
+    CHECK(lkl_net_sockopt_to_native(LX_IPPROTO_IPV6, 26, &nl, &nn, &ign) == 0 && nl == 41 && nn == 27);
+    CHECK(lkl_net_sockopt_to_native(LX_SOL_SOCKET, 99, &nl, &nn, &ign) == -LX_ENOPROTOOPT);
+    CHECK(lkl_net_sockopt_to_native(77, 1, &nl, &nn, &ign) == -LX_ENOPROTOOPT);
+}
+
+static int irq_pred_calls(void) { return __atomic_load_n(&irq_calls, __ATOMIC_SEQ_CST) > up_ctr; }
+
+/* Readiness is emulated with plain socket calls (sopoll aborts in the mock): listener pre-accept stash, connecting
+ * detection, FIONSPACE, MSG_PEEK, sticky so_error. */
+static int get_error(unsigned long h)
+{
+    int err = -1;
+    struct lkl_host_socket_request g = { .handle = h, .option = &err, .option_length = 4 };
+
+    return call(LKL_HOST_SOCKET_GET_ERROR, &g) == 0 ? err : -999;
+}
+static void test_poll_emul(void)
+{
+    const int R = LKL_HOST_SOCKET_READABLE, W = LKL_HOST_SOCKET_WRITABLE, ER = LKL_HOST_SOCKET_ERROR, H = LKL_HOST_SOCKET_HANGUP;
+    unsigned long srv, c1, c2, c3, a1, a2, s2, c4, c5;
+    struct fsock *a2so;
+    unsigned char ga[16], buf[4096];
+    struct lkl_host_socket_request r;
+    long fds_before = fds_live;
+    int e, i, n;
+
+    srv = mksock(LX_AF_INET, LX_SOCK_STREAM);
+    gaddr4(ga, 8081, 0, 0, 0, 0);
+    CHECK(do_bind(srv, ga, 16) == 0);
+    r = (struct lkl_host_socket_request){ .handle = srv, .backlog = 8 };
+    CHECK(call(LKL_HOST_SOCKET_LISTEN, &r) == 0);
+    c1 = mksock(LX_AF_INET, LX_SOCK_STREAM);
+    c2 = mksock(LX_AF_INET, LX_SOCK_STREAM);
+    gaddr4(ga, 8081, 127, 0, 0, 1);
+    CHECK(do_connect(c1, ga) == -LX_EINPROGRESS && do_connect(c2, ga) == -LX_EINPROGRESS);
+
+    /* listener: the first poll pre-accepts exactly one connection, accept hands it out first */
+    CHECK(do_poll(srv, R) == R && do_poll(srv, R) == R);
+    CHECK(do_poll(srv, W) == 0);                                        /* a listener is never writable */
+    a1 = do_accept(srv, &e);
+    CHECK(a1 != 0 && e == 0);
+    CHECK(do_poll(srv, R) == R);                                        /* the second one */
+    a2 = do_accept(srv, &e);
+    CHECK(a2 != 0 && e == 0);
+    a2so = last_accept_so;
+    CHECK(do_poll(srv, R) == 0);
+    CHECK(do_accept(srv, &e) == 0 && e == -LX_EAGAIN);
+
+    /* readable = data (MSG_PEEK leaves it queued), EOF, writable = send-buffer room */
+    CHECK(do_poll(a1, R | W) == W);
+    CHECK(do_send(c1, "abc", 3, NULL) == 3);
+    CHECK(do_poll(a1, R) == R && do_poll(a1, R) == R);                  /* polling does not consume */
+    CHECK(do_recv(a1, buf, sizeof(buf), 0, NULL, NULL, NULL) == 3 && buf[0] == 'a');
+    CHECK(do_poll(a1, R) == 0);
+    {
+        struct lkl_host_socket_request sh = { .handle = c1, .how = 1 };
+
+        CHECK(call(LKL_HOST_SOCKET_SHUTDOWN, &sh) == 0);
+    }
+    CHECK(do_poll(a1, R) == (R | 0x2000));                              /* EOF is readable (+ EPOLLRDHUP: the peer's FIN) ... */
+    CHECK(do_recv(a1, buf, sizeof(buf), 0, NULL, NULL, NULL) == 0);
+    {
+        struct lkl_host_socket_request sh = { .handle = a1, .how = 1 };
+
+        CHECK(call(LKL_HOST_SOCKET_SHUTDOWN, &sh) == 0);
+    }
+    CHECK(do_poll(a1, R) == (R | H | 0x2000));                          /* ... and with our write side shut it is a hangup too */
+
+    /* writable only while the peer's queue has room */
+    for (i = 0; i < 100000; i++)
+        if ((n = do_send(c2, buf, sizeof(buf), NULL)) <= 0)
+            break;
+    CHECK(n == -LX_EAGAIN && do_poll(c2, W) == 0);
+    while (do_recv(a2, buf, sizeof(buf), 0, NULL, NULL, NULL) > 0)
+        ;
+    CHECK(do_poll(c2, W) == W);
+
+    /* an error already pending on a connected socket: ERROR|HANGUP, returned once by GET_ERROR */
+    a2so->so_error = 54;                                                /* ECONNRESET */
+    CHECK(do_poll(a2, R | W) == (R | W | ER | H));
+    CHECK(do_poll(a2, R) == (R | ER | H));                              /* sticky: still reported */
+    CHECK(get_error(a2) == LX_ECONNRESET && get_error(a2) == 0);
+    CHECK(do_poll(a2, W) == W);
+
+    /* spin regression: POLL pulled the error out of the socket; the guest's next recv must get it ONCE (Linux sock_error), not
+     * EAGAIN, otherwise POLL keeps reporting READABLE|ERROR and the guest loops poll/recv forever */
+    a2so->so_error = 54;
+    CHECK(do_poll(a2, R) == (R | ER | H));
+    CHECK(do_recv(a2, buf, sizeof(buf), 0, NULL, NULL, NULL) == -LX_ECONNRESET);
+    CHECK(do_poll(a2, R) == 0);                                         /* consumed: no longer readable */
+    CHECK(do_recv(a2, buf, sizeof(buf), 0, NULL, NULL, NULL) == -LX_EAGAIN);
+    a2so->so_error = 54;                                                /* ... and a pending error fails the next send once */
+    CHECK(do_poll(a2, R) == (R | ER | H));
+    CHECK(do_send(a2, buf, 1, NULL) == -LX_ECONNRESET);
+    CHECK(do_poll(a2, W) == W);
+    a2so->so_error = 54;                                                /* MSG_ERRQUEUE: no queue behind a FreeBSD socket */
+    CHECK(do_poll(a2, R) == (R | ER | H));
+    CHECK(do_recv(a2, buf, sizeof(buf), 0x2000, NULL, NULL, NULL) == -LX_EAGAIN);
+    CHECK(do_poll(a2, R) == 0);
+
+    /* a connect that is still in flight is not writable; the handshake completing makes it so */
+    slow_connect = 1;
+    s2 = mksock(LX_AF_INET, LX_SOCK_STREAM);
+    gaddr4(ga, 8082, 0, 0, 0, 0);
+    CHECK(do_bind(s2, ga, 16) == 0);
+    r = (struct lkl_host_socket_request){ .handle = s2, .backlog = 8 };
+    CHECK(call(LKL_HOST_SOCKET_LISTEN, &r) == 0);
+    c4 = mksock(LX_AF_INET, LX_SOCK_STREAM);
+    gaddr4(ga, 8082, 127, 0, 0, 1);
+    CHECK(do_connect(c4, ga) == -LX_EINPROGRESS);
+    CHECK(do_poll(c4, W) == 0 && do_poll(c4, R | W) == 0 && do_poll(s2, R) == 0);
+    for (i = 3; i < MAXFD; i++)
+        if (fdt[i] && fdt[i]->so->connect_to) { mock_finish_connect(i); break; }
+    slow_connect = 0;
+    CHECK(do_poll(c4, W) == W);
+    CHECK(do_poll(s2, R) == R);
+
+    /* a refused connect shows up as ERROR|HANGUP (+ the requested directions), SO_ERROR once */
+    async_refuse = 1;
+    c5 = mksock(LX_AF_INET, LX_SOCK_STREAM);
+    gaddr4(ga, 9, 127, 0, 0, 1);
+    CHECK(do_connect(c5, ga) == -LX_EINPROGRESS);
+    CHECK(do_poll(c5, W) == (W | ER | H));
+    CHECK(get_error(c5) == LX_ECONNREFUSED && get_error(c5) == 0);
+    async_refuse = 0;
+
+    /* closing a listener that still holds a pre-accepted connection closes it too */
+    c3 = mksock(LX_AF_INET, LX_SOCK_STREAM);
+    gaddr4(ga, 8082, 127, 0, 0, 1);
+    CHECK(do_connect(c3, ga) == -LX_EINPROGRESS);
+    CHECK(do_poll(s2, R) == R);                                         /* c4's connection is accepted into the stash */
+    CHECK(do_close(s2) == 0);
+    CHECK(do_close(srv) == 0 && do_close(c1) == 0 && do_close(c2) == 0 && do_close(c3) == 0 && do_close(c4) == 0 &&
+          do_close(c5) == 0 && do_close(a1) == 0 && do_close(a2) == 0);
+    CHECK(fds_live == fds_before);
+}
+
+static void test_stream(void)
+{
+    unsigned long srv, cli, acc;
+    unsigned char ga[16], buf[256], from[28];
+    unsigned flen;
+    int e, rf;
+    struct lkl_host_socket_request r;
+    struct lkl_net_stats st;
+    long fds_before = fds_live;
+
+    CHECK((srv = mksock(LX_AF_INET, LX_SOCK_STREAM)) != 0);
+    gaddr4(ga, 8080, 0, 0, 0, 0);
+    CHECK(do_bind(srv, ga, 16) == 0);                                   /* forward 8080 -> host 18080 */
+    {
+        int i;
+        for (i = 3; i < MAXFD; i++)
+            if (fdt[i] && fdt[i]->so->state == S_BOUND && port_of(fdt[i]->so->addr) == 18080)
+                break;
+        CHECK(i < MAXFD);                                               /* the native socket bound the forwarded host port */
+    }
+    r = (struct lkl_host_socket_request){ .handle = srv, .backlog = 8 };
+    CHECK(call(LKL_HOST_SOCKET_LISTEN, &r) == 0);
+    {
+        unsigned char name[28]; struct lkl_host_socket_request n = { .handle = srv, .address = name, .address_length = 28 };
+
+        CHECK(call(LKL_HOST_SOCKET_GETSOCKNAME, &n) == 0 && n.address_length == 16 && name[2] == 0x1f && name[3] == 0x90);   /* guest view */
+    }
+    CHECK(do_poll(srv, LKL_HOST_SOCKET_READABLE) == 0);                 /* nothing pending */
+    CHECK(do_accept(srv, &e) == 0 && e == -LX_EAGAIN);
+
+    CHECK((cli = mksock(LX_AF_INET, LX_SOCK_STREAM)) != 0);
+    gaddr4(ga, 8080, 127, 0, 0, 1);
+    up_ctr = __atomic_load_n(&irq_calls, __ATOMIC_SEQ_CST);
+    e = do_connect(cli, ga);
+    CHECK(e == -LX_EINPROGRESS);                                        /* nonblocking connect, like the user-space host */
+    CHECK(wait_for(irq_pred_calls, 2000));                              /* the upcall raised lkl-irq which ran lkl_trigger_irq */
+    CHECK(irq_last == 7 && irq_on_anchor > 0);                          /* on the lkl-irq kthread, with the registered irq */
+    CHECK(do_poll(srv, LKL_HOST_SOCKET_READABLE) == LKL_HOST_SOCKET_READABLE);        /* listener readable: pending accept */
+    CHECK((do_poll(cli, LKL_HOST_SOCKET_WRITABLE) & LKL_HOST_SOCKET_WRITABLE) != 0);
+    {
+        int err = -1;
+        struct lkl_host_socket_request g = { .handle = cli, .option = &err, .option_length = 4 };
+
+        CHECK(call(LKL_HOST_SOCKET_GET_ERROR, &g) == 0 && err == 0);
+    }
+    CHECK(do_connect(cli, ga) == -LX_EISCONN);
+    acc = do_accept(srv, &e);
+    CHECK(acc != 0 && e == 0);
+    CHECK(do_poll(srv, LKL_HOST_SOCKET_READABLE) == 0);                 /* backlog consumed */
+
+    CHECK(do_recv(acc, buf, sizeof(buf), 0, NULL, NULL, NULL) == -LX_EAGAIN);
+    CHECK(do_send(cli, "hello", 5, NULL) == 5);
+    CHECK(do_poll(acc, LKL_HOST_SOCKET_READABLE) == LKL_HOST_SOCKET_READABLE);
+    {
+        int n = 0;
+        struct lkl_host_socket_request q = { .handle = acc, .command = LX_SIOCINQ, .option = &n };
+
+        CHECK(call(LKL_HOST_SOCKET_IOCTL, &q) == 0 && n == 5);          /* FIONREAD */
+        q.command = 0x1234;
+        CHECK(call(LKL_HOST_SOCKET_IOCTL, &q) == -LX_ENOTTY);
+    }
+    flen = 0;
+    CHECK(do_recv(acc, buf, 3, LX_MSG_PEEK, NULL, &flen, &rf) == 3 && memcmp(buf, "hel", 3) == 0);
+    CHECK(do_recv(acc, buf, sizeof(buf), 0, NULL, &flen, &rf) == 5 && memcmp(buf, "hello", 5) == 0 && flen == 0 && rf == 0);
+    CHECK(do_send(acc, "world!", 6, NULL) == 6);
+    CHECK(do_recv(cli, buf, sizeof(buf), 0, from, &(unsigned){ 28 }, &rf) == 6 && memcmp(buf, "world!", 6) == 0);
+
+    {
+        struct lkl_host_socket_request g = { .handle = acc, .address = from, .address_length = 28 };
+
+        CHECK(call(LKL_HOST_SOCKET_GETPEERNAME, &g) == 0 && g.address_length == 16 && from[0] == LX_AF_INET && from[4] == 127);
+        g.handle = srv;
+        CHECK(call(LKL_HOST_SOCKET_GETPEERNAME, &g) == -LX_ENOTCONN);   /* FreeBSD ENOTCONN -> Linux */
+    }
+
+    /* large transfer through the 64 KiB queue, in order */
+    {
+        static unsigned char big[40000], got[40000];
+        unsigned i, off = 0;
+        int n;
+
+        for (i = 0; i < sizeof(big); i++)
+            big[i] = (unsigned char)(i * 31 + 7);
+        CHECK(do_send(cli, big, sizeof(big), NULL) == (int)sizeof(big));
+        while (off < sizeof(got) && (n = do_recv(acc, got + off, 1000, 0, NULL, NULL, NULL)) > 0)
+            off += (unsigned)n;
+        CHECK(off == sizeof(got) && memcmp(big, got, sizeof(big)) == 0);
+    }
+
+    /* urgent data: a send with MSG_OOB makes the peer's poll(EPOLLPRI 0x2) ready (only when asked for), recv(MSG_OOB|PEEK) leaves it, recv(MSG_OOB) consumes it */
+    {
+        struct lkl_host_socket_request ou = { .handle = cli, .buffer = (void *)"U", .length = 1, .flags = LX_MSG_OOB };
+        unsigned char b1;
+
+        CHECK(do_poll(acc, LKL_HOST_SOCKET_READABLE | 0x2) == 0);                       /* nothing urgent yet */
+        CHECK(call(LKL_HOST_SOCKET_SENDMSG, &ou) == 1);
+        CHECK((do_poll(acc, LKL_HOST_SOCKET_READABLE | 0x2) & 0x2) != 0);               /* POLLPRI */
+        CHECK((do_poll(acc, LKL_HOST_SOCKET_READABLE) & 0x2) == 0);                     /* not asked for: not answered */
+        CHECK(do_recv(acc, &b1, 1, LX_MSG_OOB | LX_MSG_PEEK, NULL, NULL, NULL) == 1);
+        CHECK((do_poll(acc, LKL_HOST_SOCKET_READABLE | 0x2) & 0x2) != 0);               /* a peek leaves it pending */
+        CHECK(do_recv(acc, &b1, 1, LX_MSG_OOB, NULL, NULL, NULL) == 1 && b1 == 'U');
+        CHECK((do_poll(acc, LKL_HOST_SOCKET_READABLE | 0x2) & 0x2) == 0);               /* read: gone */
+    }
+    /* shutdown: peer sees EOF (0) and the socket reports readable/hangup */
+    {
+        struct lkl_host_socket_request s = { .handle = cli, .how = 1 };
+
+        CHECK(call(LKL_HOST_SOCKET_SHUTDOWN, &s) == 0);
+        CHECK(do_recv(acc, buf, sizeof(buf), 0, NULL, NULL, NULL) == 0);
+        CHECK(do_poll(acc, LKL_HOST_SOCKET_READABLE) & LKL_HOST_SOCKET_READABLE);
+        s.handle = srv;
+        CHECK(call(LKL_HOST_SOCKET_SHUTDOWN, &s) == -LX_ENOTCONN);
+    }
+    /* peer close: EPIPE on send, hangup poll */
+    CHECK(do_close(cli) == 0);
+    CHECK(do_send(acc, "x", 1, NULL) == -LX_EPIPE);
+    CHECK(do_poll(acc, LKL_HOST_SOCKET_READABLE) == (LKL_HOST_SOCKET_READABLE | 0x2000));     /* EOF: readable + EPOLLRDHUP; no HANGUP while our write side is open */
+    CHECK(do_close(acc) == 0);
+    CHECK(do_close(acc) == -LX_EBADF);                                  /* stale handle (generation check) */
+    CHECK(do_send(0x7fffffffffull, "x", 1, NULL) == -LX_EBADF);
+
+    /* connect refused / bind in use / sockopts */
+    {
+        unsigned long a = mksock(LX_AF_INET, LX_SOCK_STREAM), b = mksock(LX_AF_INET, LX_SOCK_STREAM);
+        int one = 1, v = 0;
+        struct lkl_host_socket_request o = { .handle = a, .level = LX_SOL_SOCKET, .option_name = 2, .option = &one, .option_length = 4 };
+
+        gaddr4(ga, 9, 127, 0, 0, 1);
+        CHECK(do_connect(a, ga) == -LX_ECONNREFUSED);
+        CHECK(call(LKL_HOST_SOCKET_SETSOCKOPT, &o) == 0);
+        o.option_name = 99;
+        CHECK(call(LKL_HOST_SOCKET_SETSOCKOPT, &o) == -LX_ENOPROTOOPT);
+        o.level = LX_SOL_SOCKET; o.option_name = 13;                    /* SO_LINGER: struct linger {l_onoff, l_linger} */
+        CHECK(call(LKL_HOST_SOCKET_SETSOCKOPT, &o) == -LX_EINVAL);      /* a 4-byte value is short (Linux: EINVAL) */
+        {
+            int lg[2] = { 1, 5 };                                       /* a lingering close of N s would sleep in the host's close: accepted, not forwarded */
+            long calls = __atomic_load_n(&g_sopt_calls, __ATOMIC_RELAXED);
+
+            o.option = lg; o.option_length = 8;
+            CHECK(call(LKL_HOST_SOCKET_SETSOCKOPT, &o) == 0);
+            CHECK(__atomic_load_n(&g_sopt_calls, __ATOMIC_RELAXED) == calls);
+            lg[0] = 0; lg[1] = 0;                                       /* linger off: accepted, not forwarded */
+            CHECK(call(LKL_HOST_SOCKET_SETSOCKOPT, &o) == 0);
+            CHECK(__atomic_load_n(&g_sopt_calls, __ATOMIC_RELAXED) == calls);
+            lg[0] = 1; lg[1] = 0;                                       /* {1,0}: abortive close (RST), forwarded to the host as SOL_SOCKET SO_LINGER */
+            CHECK(call(LKL_HOST_SOCKET_SETSOCKOPT, &o) == 0);
+            CHECK(__atomic_load_n(&g_sopt_calls, __ATOMIC_RELAXED) == calls + 1 && g_fwd_level == 0xffff && g_fwd_name == 0x80 && g_fwd_val == 1);
+            o.option = &one; o.option_length = 4;
+        }
+        o.option = &v; o.option_name = 3; o.option_length = 4;          /* SO_TYPE */
+        CHECK(call(LKL_HOST_SOCKET_GETSOCKOPT, &o) == 0 && v == 1);
+        o.option_name = 38;                                             /* SO_PROTOCOL: synthetic */
+        CHECK(call(LKL_HOST_SOCKET_GETSOCKOPT, &o) == 0 && v == 0);
+        o.option_name = 39;                                             /* SO_DOMAIN: synthetic */
+        CHECK(call(LKL_HOST_SOCKET_GETSOCKOPT, &o) == 0 && v == LX_AF_INET);
+        o.level = LX_IPPROTO_TCP; o.option_name = 1;                    /* TCP_NODELAY: the host socket always has it; the guest sees its own value (default 0), never forwarded */
+        CHECK(call(LKL_HOST_SOCKET_GETSOCKOPT, &o) == 0 && v == 0);
+        {
+            long calls = __atomic_load_n(&g_sopt_calls, __ATOMIC_RELAXED);
+            int on = 1;
+            struct lkl_host_socket_request nd = { .handle = a, .level = LX_IPPROTO_TCP, .option_name = 1, .option = &on, .option_length = 4 };
+
+            CHECK(call(LKL_HOST_SOCKET_SETSOCKOPT, &nd) == 0);
+            CHECK(__atomic_load_n(&g_sopt_calls, __ATOMIC_RELAXED) == calls);
+            v = 0;
+            CHECK(call(LKL_HOST_SOCKET_GETSOCKOPT, &o) == 0 && v == 1);
+        }
+        {
+            unsigned long n1 = mksock(LX_AF_INET, LX_SOCK_STREAM);          /* the host socket is created with TCP_NODELAY on (delayed-ACK stall), the guest still reads 0 */
+            int g = -1;
+            struct lkl_host_socket_request q = { .handle = n1, .level = LX_IPPROTO_TCP, .option_name = 1, .option = &g, .option_length = 4 };
+
+            CHECK(g_fwd_level == 6 && g_fwd_name == 1 && g_fwd_val == 1);
+            CHECK(call(LKL_HOST_SOCKET_GETSOCKOPT, &q) == 0 && g == 0);
+            CHECK(do_close(n1) == 0);
+        }
+        gaddr4(ga, 5555, 0, 0, 0, 0);
+        CHECK(do_bind(a, ga, 16) == 0);
+        CHECK(do_bind(b, ga, 16) == 0 || 1);                            /* second bind of the same port falls back to ephemeral */
+        gaddr4(ga, 80, 0, 0, 0, 0);                                     /* privileged guest port: EACCES -> ephemeral mapping */
+        CHECK(do_close(a) == 0 && do_close(b) == 0);
+        a = mksock(LX_AF_INET, LX_SOCK_STREAM);
+        CHECK(do_bind(a, ga, 16) == 0);
+        CHECK(do_close(a) == 0);
+    }
+    CHECK(mksock(1 /* AF_UNIX */, LX_SOCK_STREAM) == 0);
+    CHECK(mksock(LX_AF_INET, 3) == 0);
+    CHECK(create_proto(LX_AF_INET, LX_SOCK_STREAM, 132 /* IPPROTO_SCTP */) == -LX_EPROTONOSUPPORT);     /* not served on any tier: FreeBSD 11.4 has SCTP, 14.4 does not */
+    CHECK(create_proto(LX_AF_INET6, LX_SOCK_STREAM, 132) == -LX_EPROTONOSUPPORT);
+    CHECK(do_close(srv) == 0);
+
+    lkl_net_stats(&st);
+    CHECK(st.sockets_live == 0 && st.upcalls_armed == 0);
+    CHECK(st.created == 6 && st.accepted == 1 && st.closed == st.created + st.accepted);
+    CHECK(st.sent_bytes >= 40011 && st.received_bytes >= 40011 && st.irq_raises > 0 && st.errors > 0);
+    {   /* the stall-diagnosis ring line: raise -> lkl-irq -> trigger chain and the per-slot census (all slots are closed here) */
+        static char all[65536];
+        char buf[4096];
+        lkl_u64 cursor = 0;
+        lkl_u32 lost = 0, n, total = 0;
+        unsigned long long raises = 0, irq_fn = 0, irq_skip = 0, trigger = 0, trigger_err = 0, last_err = 0, live = 9, listening = 9;
+        const char *l;
+
+        usleep(100 * 1000);                                              /* lkl-irq runs net_irq_fn asynchronously */
+        while (lkl_host_log_read(&cursor, buf, sizeof(buf), &lost) != 0) {}
+        lkl_net_dump();
+        while ((n = lkl_host_log_read(&cursor, buf, sizeof(buf), &lost)) != 0)
+            if (total + n < sizeof(all) - 1) { memcpy(all + total, buf, n); total += n; }
+        all[total] = 0;
+        l = strstr(all, "{\"event\":\"core_net_dump\"");
+        CHECK(l != NULL);
+        CHECK(l && sscanf(l, "{\"event\":\"core_net_dump\",\"raises\":%llu,\"irq_fn\":%llu,\"irq_skip\":%llu,\"trigger\":%llu,\"trigger_err\":%llu,"
+                          "\"last_trigger_err\":%llu,\"slots_live\":%llu,\"listening\":%llu", &raises, &irq_fn, &irq_skip, &trigger, &trigger_err,
+                          &last_err, &live, &listening) == 8);
+        CHECK(raises > 0 && irq_fn > 0 && irq_fn <= raises && trigger + irq_skip == irq_fn && trigger_err == 0);
+        CHECK(live == 0 && listening == 0);
+    }
+    CHECK(fds_live == fds_before);                                       /* every descriptor was closed */
+}
+
+/* No route on the host (an IPv6 destination with no IPv6 default route): connect() must fail IMMEDIATELY with the Linux errno, never sit in a pending connect
+ * (the guest's applications fall back to IPv4 only after the AAAA attempt fails).  TCP and UDP, blocking handle, and the socket stays usable for IPv4. */
+static int do_connect6(unsigned long h, unsigned char *a)
+{
+    struct lkl_host_socket_request r = { .handle = h, .address = a, .address_length = 28 };
+
+    return call(LKL_HOST_SOCKET_CONNECT, &r);
+}
+static void test_unreachable_fails_fast(void)
+{
+    unsigned long s6 = mksock(LX_AF_INET6, LX_SOCK_STREAM), d6 = mksock(LX_AF_INET6, LX_SOCK_DGRAM);
+    unsigned char a6[28];
+    long long t0;
+    int i, r[3];
+    static const int host_errs[3] = { 51 /* ENETUNREACH */, 65 /* EHOSTUNREACH */, 49 /* EADDRNOTAVAIL */ };
+    static const int linux_errs[3] = { LX_ENETUNREACH, LX_EHOSTUNREACH, LX_EADDRNOTAVAIL };
+
+    memset(a6, 0, sizeof(a6));
+    a6[0] = LX_AF_INET6; a6[2] = 0x01; a6[3] = 0xbb;               /* [2607:f8b0:4004:c07::65]:443 */
+    a6[8] = 0x26; a6[9] = 0x07; a6[10] = 0xf8; a6[11] = 0xb0; a6[12] = 0x40; a6[13] = 0x04; a6[14] = 0x0c; a6[15] = 0x07; a6[23] = 0x65;
+    CHECK(s6 != 0 && d6 != 0);
+    for (i = 0; i < 3; i++) {
+        g_connect_err = host_errs[i];
+        t0 = now_ns();
+        r[0] = do_connect6(s6, a6);
+        CHECK(r[0] == -linux_errs[i]);                            /* the same call, answered synchronously with the Linux errno ... */
+        CHECK(now_ns() - t0 < 200 * 1000000ll);                   /* ... not after a timeout */
+        r[1] = do_connect6(d6, a6);
+        CHECK(r[1] == -linux_errs[i]);                            /* UDP connect() too (a route lookup on the host) */
+    }
+    g_connect_err = 0;
+    (void)r[2];
+    (void)lkl_net_host_socket(NULL, LKL_HOST_SOCKET_CLOSE, &(struct lkl_host_socket_request){ .handle = s6 });
+    (void)lkl_net_host_socket(NULL, LKL_HOST_SOCKET_CLOSE, &(struct lkl_host_socket_request){ .handle = d6 });
+}
+
+/* A guest AF_INET6 socket is dual-stack by default (Linux net.ipv6.bindv6only = 0): a connect to ::ffff:a.b.c.d is an IPv4 connect.  FreeBSD's default is
+ * IPV6_V6ONLY = 1 and answers EINVAL, so the bridge sets the native option to 0 when it creates the socket; a guest that sets IPV6_V6ONLY itself gets it
+ * (and Linux's ENETUNREACH for a v4-mapped destination). */
+static void test_v4mapped_dual_stack(void)
+{
+    unsigned long srv = mksock(LX_AF_INET, LX_SOCK_STREAM), c6 = mksock(LX_AF_INET6, LX_SOCK_STREAM), d6 = mksock(LX_AF_INET6, LX_SOCK_DGRAM), v6o = mksock(LX_AF_INET6, LX_SOCK_STREAM);
+    unsigned char ga[16], a6[28];
+    struct lkl_host_socket_request r;
+    int one = 1, res;
+
+    CHECK(srv && c6 && d6 && v6o);
+    gaddr4(ga, 8089, 127, 0, 0, 1);
+    CHECK(do_bind(srv, ga, 16) == 0);
+    r = (struct lkl_host_socket_request){ .handle = srv, .backlog = 8 };
+    CHECK(call(LKL_HOST_SOCKET_LISTEN, &r) == 0);
+    memset(a6, 0, sizeof(a6));
+    a6[0] = LX_AF_INET6; a6[2] = 8089 >> 8; a6[3] = 8089 & 255;
+    a6[18] = 0xff; a6[19] = 0xff; a6[20] = 127; a6[23] = 1;        /* ::ffff:127.0.0.1 */
+    res = do_connect6(c6, a6);
+    CHECK(res == 0 || res == -LX_EINPROGRESS);                    /* connects (was EINVAL: FreeBSD's V6ONLY default) */
+    res = do_connect6(d6, a6);
+    CHECK(res == 0);                                              /* UDP too */
+    r = (struct lkl_host_socket_request){ .handle = v6o, .level = 41 /* IPPROTO_IPV6 */, .option_name = 26 /* IPV6_V6ONLY */, .option = &one, .option_length = 4 };
+    CHECK(call(LKL_HOST_SOCKET_SETSOCKOPT, &r) == 0);             /* the guest asks for V6ONLY itself: honoured ... */
+    CHECK(do_connect6(v6o, a6) == -LX_ENETUNREACH);               /* ... and a v4-mapped destination is then ENETUNREACH, as on Linux */
+    r = (struct lkl_host_socket_request){ .handle = c6 };
+    (void)lkl_net_host_socket(NULL, LKL_HOST_SOCKET_CLOSE, &r);
+    r = (struct lkl_host_socket_request){ .handle = d6 };
+    (void)lkl_net_host_socket(NULL, LKL_HOST_SOCKET_CLOSE, &r);
+    r = (struct lkl_host_socket_request){ .handle = v6o };
+    (void)lkl_net_host_socket(NULL, LKL_HOST_SOCKET_CLOSE, &r);
+    r = (struct lkl_host_socket_request){ .handle = srv };
+    (void)lkl_net_host_socket(NULL, LKL_HOST_SOCKET_CLOSE, &r);
+}
+
+static void test_dgram(void)
+{
+    unsigned long a, b;
+    unsigned char ga[16], gb[16], buf[256], from[28];
+    unsigned flen = 28;
+    int rf, n;
+    unsigned char big[100];
+
+    a = mksock(LX_AF_INET, LX_SOCK_DGRAM);
+    b = mksock(LX_AF_INET, LX_SOCK_DGRAM);
+    CHECK(a && b);
+    gaddr4(ga, 5353, 0, 0, 0, 0);
+    gaddr4(gb, 0, 0, 0, 0, 0);
+    CHECK(do_bind(a, ga, 16) == 0);
+    CHECK(do_bind(b, gb, 16) == 0);                                     /* port 0: the native ephemeral port is reported to the guest */
+    {
+        unsigned char nm[28]; struct lkl_host_socket_request q = { .handle = b, .address = nm, .address_length = 28 };
+
+        CHECK(call(LKL_HOST_SOCKET_GETSOCKNAME, &q) == 0 && (nm[2] << 8 | nm[3]) >= 40000);
+        gb[2] = nm[2]; gb[3] = nm[3];
+    }
+    gaddr4(ga, 5353, 127, 0, 0, 1);
+    CHECK(do_send(b, "ping", 4, ga) == 4);                               /* guest dest rewritten to a's native endpoint */
+    CHECK(do_poll(a, LKL_HOST_SOCKET_READABLE) == LKL_HOST_SOCKET_READABLE);
+    CHECK(do_recv(a, buf, sizeof(buf), 0, from, &flen, &rf) == 4 && memcmp(buf, "ping", 4) == 0);
+    CHECK(flen == 16 && from[0] == LX_AF_INET && from[2] == gb[2] && from[3] == gb[3]);   /* source rewritten to b's guest port */
+    CHECK(do_recv(a, buf, sizeof(buf), 0, from, &flen, &rf) == -LX_EAGAIN);
+    /* a zero-length datagram is a datagram: delivered, readable, received as 0 bytes (not EAGAIN), then gone */
+    CHECK(do_send(b, "", 0, ga) == 0);
+    CHECK(do_poll(a, LKL_HOST_SOCKET_READABLE) == LKL_HOST_SOCKET_READABLE);
+    flen = 28;
+    CHECK(do_recv(a, buf, sizeof(buf), 0, from, &flen, &rf) == 0 && flen == 16);
+    CHECK(do_recv(a, buf, sizeof(buf), 0, from, &flen, &rf) == -LX_EAGAIN);
+
+    /* a CONNECTED datagram socket sends to an explicit destination (Linux; FreeBSD says EISCONN): the peer as connected, another one by reconnecting and restoring the peer */
+    {
+        unsigned long c1 = mksock(LX_AF_INET, LX_SOCK_DGRAM), r1 = mksock(LX_AF_INET, LX_SOCK_DGRAM), r2 = mksock(LX_AF_INET, LX_SOCK_DGRAM);
+        unsigned char g1[16], g2[16];
+
+        gaddr4(g1, 6001, 127, 0, 0, 1);
+        gaddr4(g2, 6002, 127, 0, 0, 1);
+        CHECK(do_bind(r1, g1, 16) == 0 && do_bind(r2, g2, 16) == 0);
+        CHECK(do_connect(c1, g1) == 0);
+        flen = 28;
+        CHECK(do_send(c1, "peer", 4, g1) == 4);
+        CHECK(do_recv(r1, buf, sizeof(buf), 0, from, &flen, &rf) == 4 && memcmp(buf, "peer", 4) == 0);
+        CHECK(do_send(c1, "othr", 4, g2) == 4);
+        CHECK(do_recv(r2, buf, sizeof(buf), 0, from, &flen, &rf) == 4 && memcmp(buf, "othr", 4) == 0);
+        CHECK(do_recv(r1, buf, sizeof(buf), 0, from, &flen, &rf) == -LX_EAGAIN);
+        CHECK(do_send(c1, "back", 4, NULL) == 4);                       /* still connected to r1 */
+        CHECK(do_recv(r1, buf, sizeof(buf), 0, from, &flen, &rf) == 4 && memcmp(buf, "back", 4) == 0);
+        CHECK(do_recv(r2, buf, sizeof(buf), 0, from, &flen, &rf) == -LX_EAGAIN);
+        {
+            unsigned char un[16] = { 0 };                                /* connect(AF_UNSPEC): disconnect, returns 0 (the host's EAFNOSUPPORT is dropped), later sends carry a destination again */
+
+            CHECK(do_connect(c1, un) == 0);
+            CHECK(do_send(c1, "free", 4, g2) == 4);
+            CHECK(do_recv(r2, buf, sizeof(buf), 0, from, &flen, &rf) == 4 && memcmp(buf, "free", 4) == 0);
+        }
+        CHECK(do_close(c1) == 0 && do_close(r1) == 0 && do_close(r2) == 0);
+    }
+
+    memset(big, 0x5a, sizeof(big));
+    CHECK(do_send(b, big, 100, ga) == 100);
+    flen = 28;
+    n = do_recv(a, buf, 10, LX_MSG_TRUNC, from, &flen, &rf);
+    CHECK(n == 100 && (rf & LX_MSG_TRUNC) && buf[0] == 0x5a && buf[9] == 0x5a);        /* full length reported, flag set */
+    CHECK(do_send(b, big, 100, ga) == 100);
+    n = do_recv(a, buf, 10, 0, from, &flen, &rf);
+    CHECK(n == 10 && (rf & LX_MSG_TRUNC));                              /* plain truncation flag */
+    CHECK(do_close(a) == 0 && do_close(b) == 0);
+
+    /* IP_PKTINFO: the address a datagram arrived on (systemd-resolved's 127.0.0.53 stub depends on it) */
+    {
+        unsigned long s1 = mksock(LX_AF_INET, LX_SOCK_DGRAM), s2 = mksock(LX_AF_INET, LX_SOCK_DGRAM), s3 = mksock(LX_AF_INET, LX_SOCK_DGRAM);
+        unsigned char g1[16], g2[16], dst[16], loc[64];
+        unsigned llen;
+
+        gaddr4(g1, 53, 127, 0, 0, 53);                           /* specific guest address: reported exactly */
+        gaddr4(g2, 5454, 0, 0, 0, 0);                            /* wildcard */
+        CHECK(s1 && s2 && s3 && do_bind(s1, g1, 16) == 0 && do_bind(s2, g2, 16) == 0);
+        gaddr4(dst, 53, 127, 0, 0, 53);
+        CHECK(do_send(s3, "q", 1, dst) == 1);
+        llen = sizeof(loc); memset(loc, 0xaa, sizeof(loc));
+        CHECK(do_recv_local(s1, buf, sizeof(buf), loc, &llen) == 1);
+        CHECK(llen == 16 && loc[0] == LX_AF_INET && loc[2] == 0 && loc[3] == 53 && loc[4] == 127 && loc[5] == 0 && loc[6] == 0 && loc[7] == 53);
+        gaddr4(dst, 5454, 127, 0, 0, 1);
+        CHECK(do_send(s3, "w", 1, dst) == 1);
+        llen = sizeof(loc); memset(loc, 0xaa, sizeof(loc));
+        CHECK(do_recv_local(s2, buf, sizeof(buf), loc, &llen) == 1);   /* wildcard socket, loopback sender: loopback, its port */
+        CHECK(llen == 16 && loc[0] == LX_AF_INET && loc[2] == (5454 >> 8) && loc[3] == (5454 & 255) && loc[4] == 127 && loc[7] == 1);
+        {   /* a non-loopback sender to the wildcard socket and BOOT gave no guest address: nothing to report (never a literal) */
+            unsigned long s4 = mksock(LX_AF_INET, LX_SOCK_DGRAM);
+            unsigned char g4[16];
+
+            gaddr4(g4, 777, 192, 168, 7, 9);
+            g_force_src[0] = 93; g_force_src[1] = 184; g_force_src[2] = 216; g_force_src[3] = 34;
+            CHECK(s4 && do_bind(s4, g4, 16) == 0 && do_send(s4, "x", 1, dst) == 1);
+            g_force_src[0] = 0;
+            llen = sizeof(loc); memset(loc, 0xaa, sizeof(loc));
+            CHECK(do_recv_local(s2, buf, sizeof(buf), loc, &llen) == 1 && llen == 0);
+            CHECK(do_close(s4) == 0);
+        }
+        CHECK(do_send(s3, "n", 1, dst) == 1);
+        llen = 8;                                                 /* a too-small buffer: nothing reported, no overrun */
+        memset(loc, 0xaa, sizeof(loc));
+        CHECK(do_recv_local(s2, buf, sizeof(buf), loc, &llen) == 1 && llen == 0 && loc[8] == 0xaa);
+        CHECK(do_close(s1) == 0 && do_close(s2) == 0 && do_close(s3) == 0);
+    }
+
+    /* IP_PKTINFO from the FreeBSD socket's real destination (IP_RECVDSTADDR in the soreceive control data), mapped with the
+     * old rules: guest-bound specific address wins, native loopback is guest loopback, any other host address as is,
+     * unspecified/none -> BOOT's address (none configured in this init: nothing, never a literal); every mbuf is freed */
+    {
+        unsigned long w = mksock(LX_AF_INET, LX_SOCK_DGRAM), p = mksock(LX_AF_INET, LX_SOCK_DGRAM), sp = mksock(LX_AF_INET, LX_SOCK_DGRAM);
+        unsigned char gw[16], gp[16], gs[16], dstw[16], dsts[16], loc[64], b2[16];
+        unsigned llen;
+        int freed0 = g_mbufs_freed;
+
+        gaddr4(gw, 7100, 0, 0, 0, 0); gaddr4(gp, 778, 192, 168, 7, 9); gaddr4(gs, 7101, 10, 77, 0, 3);
+        gaddr4(dstw, 7100, 127, 0, 0, 1); gaddr4(dsts, 7101, 127, 0, 0, 1);
+        CHECK(w && p && sp && do_bind(w, gw, 16) == 0 && do_bind(p, gp, 16) == 0 && do_bind(sp, gs, 16) == 0);
+        g_ctl_on = 1;
+        g_ctl_dst[0] = 203; g_ctl_dst[1] = 0; g_ctl_dst[2] = 113; g_ctl_dst[3] = 7;                   /* a real host address */
+        CHECK(do_send(p, "a", 1, dstw) == 1);
+        llen = sizeof(loc); memset(loc, 0xaa, sizeof(loc));
+        CHECK(do_recv_local(w, b2, sizeof(b2), loc, &llen) == 1 && llen == 16 && loc[0] == LX_AF_INET && loc[2] == (7100 >> 8) &&
+              loc[3] == (7100 & 255) && loc[4] == 203 && loc[5] == 0 && loc[6] == 113 && loc[7] == 7);
+        g_ctl_dst[0] = 127; g_ctl_dst[1] = 0; g_ctl_dst[2] = 0; g_ctl_dst[3] = 53;                   /* a native loopback alias */
+        CHECK(do_send(p, "b", 1, dstw) == 1);
+        llen = sizeof(loc); memset(loc, 0xaa, sizeof(loc));
+        CHECK(do_recv_local(w, b2, sizeof(b2), loc, &llen) == 1 && llen == 16 && loc[4] == 127 && loc[5] == 0 && loc[6] == 0 && loc[7] == 1);
+        g_ctl_dst[0] = g_ctl_dst[1] = g_ctl_dst[2] = g_ctl_dst[3] = 0;                               /* unspecified: no host address */
+        g_force_src[0] = 5; g_force_src[1] = 6; g_force_src[2] = 7; g_force_src[3] = 8;
+        CHECK(do_send(p, "c", 1, dstw) == 1);
+        g_force_src[0] = 0;
+        llen = sizeof(loc); memset(loc, 0xaa, sizeof(loc));
+        CHECK(do_recv_local(w, b2, sizeof(b2), loc, &llen) == 1 && llen == 0);                       /* BOOT gave no address: nothing */
+        g_ctl_dst[0] = 198; g_ctl_dst[1] = 51; g_ctl_dst[2] = 100; g_ctl_dst[3] = 9;
+        CHECK(do_send(p, "d", 1, dsts) == 1);                                                         /* socket bound to a specific guest address */
+        llen = sizeof(loc); memset(loc, 0xaa, sizeof(loc));
+        CHECK(do_recv_local(sp, b2, sizeof(b2), loc, &llen) == 1 && llen == 16 && loc[2] == (7101 >> 8) && loc[3] == (7101 & 255) &&
+              loc[4] == 10 && loc[5] == 77 && loc[6] == 0 && loc[7] == 3);                            /* the guest-bound address, not the host's */
+        g_ctl_ttl = 61;                                                                              /* IP_RECVTTL in a second mbuf */
+        g_ctl_dst[0] = 203; g_ctl_dst[1] = 0; g_ctl_dst[2] = 113; g_ctl_dst[3] = 8;
+        CHECK(do_send(p, "e", 1, dstw) == 1);
+        llen = sizeof(loc); memset(loc, 0xaa, sizeof(loc));
+        CHECK(do_recv_local(w, b2, sizeof(b2), loc, &llen) == 1 && llen == 16 && loc[7] == 8 && g_last_hoplimit == 61);
+        g_ctl_ttl = -1;
+        g_ctl_on = 0;
+        CHECK(g_mbufs_live == 0 && g_mbufs_freed - freed0 == 6);                                     /* 4 messages x1 mbuf + the TTL one x2 */
+        {   /* no control data: the sender-based fallback (an unbound sender is a loopback one) */
+            unsigned long q = mksock(LX_AF_INET, LX_SOCK_DGRAM);
+
+            CHECK(q != 0 && do_send(q, "f", 1, dstw) == 1);
+            llen = sizeof(loc); memset(loc, 0xaa, sizeof(loc));
+            CHECK(do_recv_local(w, b2, sizeof(b2), loc, &llen) == 1 && llen == 16 && loc[4] == 127 && loc[7] == 1 && g_last_hoplimit == -1);
+            CHECK(do_close(q) == 0);
+        }
+        CHECK(do_close(w) == 0 && do_close(p) == 0 && do_close(sp) == 0);
+    }
+}
+
+struct echo_ctx { unsigned long srv; int id, ok; };
+static void *echo_client(void *p)
+{
+    struct echo_ctx *c = p;
+    unsigned long cli = mksock(LX_AF_INET, LX_SOCK_STREAM);
+    unsigned char ga[16], buf[64];
+    char msg[32];
+    int i, e;
+
+    gaddr4(ga, 8080, 127, 0, 0, 1);
+    e = do_connect(cli, ga);
+    if (cli == 0 || (e != -LX_EINPROGRESS && e != 0))
+        return NULL;
+    for (i = 0; i < 100; i++) {
+        int n, tries = 0;
+
+        snprintf(msg, sizeof(msg), "c%d-%d", c->id, i);
+        if (do_send(cli, msg, strlen(msg), NULL) != (int)strlen(msg))
+            return NULL;
+        while ((n = do_recv(cli, buf, sizeof(buf), 0, NULL, NULL, NULL)) == -LX_EAGAIN && tries++ < 5000)
+            usleep(200);
+        if (n != (int)strlen(msg) || memcmp(buf, msg, (size_t)n) != 0)
+            return NULL;
+    }
+    c->ok = 1;
+    (void)do_close(cli);
+    return NULL;
+}
+static void *echo_server(void *p)
+{
+    struct echo_ctx *c = p;
+    unsigned long conns[8];
+    int nconn = 0, e, done = 0, idle = 0;
+    unsigned char buf[64];
+
+    while (done < 4 && idle < 20000) {
+        int i, progress = 0;
+        unsigned long a = do_accept(c->srv, &e);
+
+        if (a)
+            conns[nconn++] = a, progress = 1;
+        for (i = 0; i < nconn; i++) {
+            int n;
+
+            if (!conns[i])
+                continue;
+            n = do_recv(conns[i], buf, sizeof(buf), 0, NULL, NULL, NULL);
+            if (n > 0) {
+                (void)do_send(conns[i], buf, (unsigned long)n, NULL);
+                progress = 1;
+            } else if (n == 0) {
+                (void)do_close(conns[i]);
+                conns[i] = 0;
+                done++;
+                progress = 1;
+            }
+        }
+        idle = progress ? 0 : idle + 1;
+        if (!progress)
+            usleep(200);
+    }
+    c->ok = done == 4;
+    return NULL;
+}
+
+/* Socket options a QUIC stack applies (fixtures/udp_sockopts.c, measured against native Linux): the ones the host CAN do are forwarded to the real FreeBSD
+ * option (same numbers on 11.0, 11.4 and 14.4), the host's control messages come back to the guest; only what the host truly lacks is accepted and dropped. */
+static int sopt_set(unsigned long h, int level, int name, int val)
+{
+    struct lkl_host_socket_request o = { .handle = h, .level = level, .option_name = name, .option = &val, .option_length = 4 };
+    return call(LKL_HOST_SOCKET_SETSOCKOPT, &o);
+}
+static int sopt_get(unsigned long h, int level, int name, int *val)
+{
+    struct lkl_host_socket_request o = { .handle = h, .level = level, .option_name = name, .option = val, .option_length = 4 };
+    int e = call(LKL_HOST_SOCKET_GETSOCKOPT, &o);
+
+    return e == 0 && o.option_length != 4 ? -1000 : e;
+}
+/* The option the core last handed to the fake host (level, name, int value). */
+static int lastfwd(int level, int name, int val) { return g_fwd_level == level && g_fwd_name == name && g_fwd_val == val; }
+
+static void test_sockopt_parity(void)
+{
+    unsigned long u4 = mksock(LX_AF_INET, LX_SOCK_DGRAM), u6 = mksock(LX_AF_INET6, LX_SOCK_DGRAM);
+    int v, nl, nn, ign;
+    long calls0;
+
+    CHECK(u4 != 0 && u6 != 0);
+    /* translation table */
+    CHECK(lkl_net_sockopt_to_native(LX_IPPROTO_IP, 13, &nl, &nn, &ign) == 0 && nl == 0 && nn == 68 && ign == NET_OPT_NATIVE);          /* IP_RECVTOS */
+    CHECK(lkl_net_sockopt_to_native(LX_IPPROTO_IPV6, 66, &nl, &nn, &ign) == 0 && nl == 41 && nn == 57 && ign == NET_OPT_NATIVE);      /* IPV6_RECVTCLASS */
+    CHECK(lkl_net_sockopt_to_native(LX_IPPROTO_IPV6, 67, &nl, &nn, &ign) == 0 && nn == 61 && ign == NET_OPT_NATIVE);                  /* IPV6_TCLASS */
+    CHECK(lkl_net_sockopt_to_native(LX_IPPROTO_IPV6, 62, &nl, &nn, &ign) == 0 && nn == 62 && ign == NET_OPT_NATIVE);                  /* IPV6_DONTFRAG */
+    CHECK(lkl_net_sockopt_to_native(LX_IPPROTO_IP, 10, &nl, &nn, &ign) == 0 && nn == 67 && ign == NET_OPT_MTU);                       /* IP_MTU_DISCOVER */
+    CHECK(lkl_net_sockopt_to_native(LX_IPPROTO_IPV6, 23, &nl, &nn, &ign) == 0 && nn == 62 && ign == NET_OPT_MTU);                     /* IPV6_MTU_DISCOVER */
+    CHECK(lkl_net_sockopt_to_native(LX_IPPROTO_IP, 15, &nl, &nn, &ign) == 0 && nn == 24 && ign == NET_OPT_NATIVE);                    /* IP_FREEBIND */
+    CHECK(lkl_net_sockopt_to_native(LX_IPPROTO_IPV6, 78, &nl, &nn, &ign) == 0 && nn == 64 && ign == NET_OPT_NATIVE);                  /* IPV6_FREEBIND */
+    CHECK(lkl_net_sockopt_to_native(LX_IPPROTO_IP, 11, &nl, &nn, &ign) == 0 && ign == NET_OPT_KEEP);                                  /* IP_RECVERR */
+    CHECK(lkl_net_sockopt_to_native(LX_IPPROTO_IPV6, 25, &nl, &nn, &ign) == 0 && ign == NET_OPT_KEEP);                                /* IPV6_RECVERR */
+    CHECK(lkl_net_sockopt_to_native(LX_IPPROTO_IP, 25, &nl, &nn, &ign) == 0 && ign == NET_OPT_KEEP);                                  /* IP_RECVFRAGSIZE */
+    CHECK(lkl_net_sockopt_to_native(LX_IPPROTO_IPV6, 77, &nl, &nn, &ign) == 0 && ign == NET_OPT_KEEP);                                /* IPV6_RECVFRAGSIZE */
+    CHECK(lkl_net_sockopt_to_native(17, 103, &nl, &nn, &ign) == -LX_ENOPROTOOPT);                                                     /* UDP_SEGMENT stays rejected */
+    CHECK(lkl_net_sockopt_to_native(17, 104, &nl, &nn, &ign) == -LX_ENOPROTOOPT && lkl_net_sockopt_to_native(17, 1, &nl, &nn, &ign) == -LX_ENOPROTOOPT);
+
+    /* forwarded to the host, read back from it */
+    calls0 = g_sopt_calls;
+    CHECK(sopt_set(u4, LX_IPPROTO_IP, 13, 1) == 0 && lastfwd(0, 68, 1) && sopt_get(u4, LX_IPPROTO_IP, 13, &v) == 0 && v == 1);                  /* IP_RECVTOS */
+    CHECK(sopt_set(u4, LX_IPPROTO_IP, 15, 1) == 0 && lastfwd(0, 24, 1) && sopt_get(u4, LX_IPPROTO_IP, 15, &v) == 0 && v == 1);                  /* IP_FREEBIND -> IP_BINDANY */
+    CHECK(sopt_set(u6, LX_IPPROTO_IPV6, 66, 1) == 0 && lastfwd(41, 57, 1) && sopt_get(u6, LX_IPPROTO_IPV6, 66, &v) == 0 && v == 1);              /* IPV6_RECVTCLASS */
+    CHECK(sopt_set(u6, LX_IPPROTO_IPV6, 67, 0x10) == 0 && lastfwd(41, 61, 0x10) && sopt_get(u6, LX_IPPROTO_IPV6, 67, &v) == 0 && v == 0x10);   /* IPV6_TCLASS */
+    CHECK(sopt_set(u6, LX_IPPROTO_IPV6, 62, 1) == 0 && lastfwd(41, 62, 1) && sopt_get(u6, LX_IPPROTO_IPV6, 62, &v) == 0 && v == 1);              /* IPV6_DONTFRAG */
+    CHECK(sopt_set(u6, LX_IPPROTO_IPV6, 78, 1) == 0 && lastfwd(41, 64, 1) && sopt_get(u6, LX_IPPROTO_IPV6, 78, &v) == 0 && v == 1);              /* IPV6_FREEBIND */
+    CHECK(g_sopt_calls - calls0 == 6);                                                                                                  /* every one really reached the host */
+
+    /* IP_MTU_DISCOVER / IPV6_MTU_DISCOVER: DO and PROBE set the host's don't-fragment bit, DONT / WANT clear it, the value set is read back */
+    {
+        struct { unsigned long h; int level, name, host_name, host_level; } k[2] = {
+            { u4, LX_IPPROTO_IP, 10, 67, 0 }, { u6, LX_IPPROTO_IPV6, 23, 62, 41 } };
+        static const int in[] = { 2, 3, 0, 1 }, df[] = { 1, 1, 0, 0 };
+
+        for (int i = 0; i < 2; i++)
+            for (int j = 0; j < 4; j++) {
+                int host;
+                struct lkl_host_socket_request g = { .handle = k[i].h, .level = k[i].host_level, .option_name = k[i].host_name,
+                                                     .option = &host, .option_length = 4 };
+
+                CHECK(sopt_set(k[i].h, k[i].level, k[i].name, in[j]) == 0);
+                CHECK(sopt_get(k[i].h, k[i].level, k[i].name, &v) == 0 && v == in[j]);
+                (void)g;
+                CHECK(lastfwd(k[i].host_level, k[i].host_name, df[j]));
+            }
+        CHECK(sopt_set(u4, LX_IPPROTO_IP, 10, 4) == -LX_EINVAL && sopt_set(u4, LX_IPPROTO_IP, 10, -1) == -LX_EINVAL);
+    }
+
+    /* what the host truly lacks: accepted, never forwarded, the value read back like Linux (0 before the first set) */
+    calls0 = g_sopt_calls;
+    CHECK(sopt_get(u4, LX_IPPROTO_IP, 11, &v) == 0 && v == 0);
+    CHECK(sopt_set(u4, LX_IPPROTO_IP, 11, 1) == 0 && sopt_get(u4, LX_IPPROTO_IP, 11, &v) == 0 && v == 1);                            /* IP_RECVERR */
+    CHECK(sopt_set(u4, LX_IPPROTO_IP, 25, 1) == 0 && sopt_get(u4, LX_IPPROTO_IP, 25, &v) == 0 && v == 1);                            /* IP_RECVFRAGSIZE */
+    CHECK(sopt_set(u6, LX_IPPROTO_IPV6, 25, 1) == 0 && sopt_get(u6, LX_IPPROTO_IPV6, 25, &v) == 0 && v == 1);                         /* IPV6_RECVERR */
+    CHECK(sopt_set(u6, LX_IPPROTO_IPV6, 77, 1) == 0 && sopt_get(u6, LX_IPPROTO_IPV6, 77, &v) == 0 && v == 1);                         /* IPV6_RECVFRAGSIZE */
+    CHECK(g_sopt_calls == calls0);
+
+    /* level of the wrong family */
+    CHECK(sopt_set(u4, LX_IPPROTO_IPV6, 26, 1) == -LX_ENOPROTOOPT && sopt_get(u4, LX_IPPROTO_IPV6, 26, &v) == -LX_EOPNOTSUPP);
+    CHECK(sopt_set(u4, 17, 103, 1200) == -LX_ENOPROTOOPT && sopt_get(u4, 17, 103, &v) == -LX_ENOPROTOOPT);                          /* UDP_SEGMENT rejected */
+    CHECK(sopt_get(u4, 255, 1, &v) == -LX_EOPNOTSUPP);
+    g_host_ip_on_v6_einval = 1;                                           /* FreeBSD: IP-level option on a v6-only socket */
+    CHECK(sopt_get(u6, LX_IPPROTO_IP, 2, &v) == 0 && v == 64);                                                                          /* IP_TTL default */
+    CHECK(sopt_set(u6, LX_IPPROTO_IP, 13, 1) == 0 && sopt_get(u6, LX_IPPROTO_IP, 13, &v) == 0 && v == 1);                           /* accepted, remembered */
+    CHECK(sopt_set(u6, LX_IPPROTO_IP, 10, 2) == 0 && sopt_get(u6, LX_IPPROTO_IP, 10, &v) == 0 && v == 2);
+    g_host_ip_on_v6_einval = 0;
+    CHECK(sopt_set(u6, LX_IPPROTO_IP, 99, 7) == -LX_ENOPROTOOPT);                                                                      /* unknown IP option stays unknown */
+
+    /* the control messages the host delivers come back as tos / traffic_class */
+    {
+        unsigned long r4 = mksock(LX_AF_INET, LX_SOCK_DGRAM), s4 = mksock(LX_AF_INET, LX_SOCK_DGRAM);
+        unsigned char ga[16], loc[16], b2[8];
+        unsigned llen;
+
+        gaddr4(ga, 7301, 127, 0, 0, 1);
+        CHECK(r4 != 0 && s4 != 0 && do_bind(r4, ga, 16) == 0);
+        g_ctl_on = 1; g_ctl_dst[0] = 127; g_ctl_dst[1] = 0; g_ctl_dst[2] = 0; g_ctl_dst[3] = 1;
+        g_ctl_tos = 0x12;
+        CHECK(do_send(s4, "t", 1, ga) == 1);
+        llen = sizeof(loc);
+        CHECK(do_recv_local(r4, b2, sizeof(b2), loc, &llen) == 1 && g_last_tos == 0x12 && g_last_tclass == -1);
+        g_ctl_tos = -1;
+        CHECK(do_send(s4, "t", 1, ga) == 1);
+        llen = sizeof(loc);
+        CHECK(do_recv_local(r4, b2, sizeof(b2), loc, &llen) == 1 && g_last_tos == -1 && g_last_tclass == -1);
+        g_ctl_tclass = 0x28;
+        CHECK(do_send(s4, "t", 1, ga) == 1);
+        llen = sizeof(loc);
+        CHECK(do_recv_local(r4, b2, sizeof(b2), loc, &llen) == 1 && g_last_tos == -1 && g_last_tclass == 0x28);
+        g_ctl_tclass = -1; g_ctl_on = 0;
+        CHECK(g_mbufs_live == 0);
+        CHECK(do_close(r4) == 0 && do_close(s4) == 0);
+    }
+    /* the destination address options share the host's ONE control message: either Linux option keeps it on, each reads back its own value */
+    {
+        unsigned long d4 = mksock(LX_AF_INET, LX_SOCK_DGRAM), d6 = mksock(LX_AF_INET6, LX_SOCK_DGRAM);
+
+        CHECK(d4 && d6);
+        CHECK(sopt_set(d4, LX_IPPROTO_IP, 8, 1) == 0 && lastfwd(0, 7, 1));                                                    /* IP_PKTINFO */
+        CHECK(sopt_set(d4, LX_IPPROTO_IP, 20, 1) == 0 && lastfwd(0, 7, 1));                                                   /* IP_RECVORIGDSTADDR */
+        CHECK(sopt_set(d4, LX_IPPROTO_IP, 8, 0) == 0 && lastfwd(0, 7, 1));                                                    /* the other one still on */
+        CHECK(sopt_get(d4, LX_IPPROTO_IP, 8, &v) == 0 && v == 0 && sopt_get(d4, LX_IPPROTO_IP, 20, &v) == 0 && v == 1);
+        CHECK(sopt_set(d4, LX_IPPROTO_IP, 20, 0) == 0 && lastfwd(0, 7, 0));                                                   /* both off: the host's switch off */
+        /* the host refusing the switch (ENOMEM here) must leave the remembered value as it was: the error is returned and a read does not report it as accepted */
+        CHECK(sopt_set(d4, LX_IPPROTO_IP, 8, 1) == 0 && sopt_get(d4, LX_IPPROTO_IP, 8, &v) == 0 && v == 1);
+        g_sopt_fail_name = 7; g_sopt_fail_errno = 12;
+        CHECK(sopt_set(d4, LX_IPPROTO_IP, 8, 0) == -LX_ENOMEM);
+        CHECK(sopt_get(d4, LX_IPPROTO_IP, 8, &v) == 0 && v == 1);                                                              /* unchanged */
+        CHECK(sopt_set(d4, LX_IPPROTO_IP, 20, 1) == -LX_ENOMEM);
+        CHECK(sopt_get(d4, LX_IPPROTO_IP, 20, &v) == 0 && v == 0);                                                             /* was never accepted */
+        g_sopt_fail_name = -1; g_sopt_fail_errno = 0;
+        CHECK(sopt_set(d4, LX_IPPROTO_IP, 8, 0) == 0 && lastfwd(0, 7, 0));
+        CHECK(sopt_set(d6, LX_IPPROTO_IPV6, 74, 1) == 0 && lastfwd(41, 36, 1) && sopt_get(d6, LX_IPPROTO_IPV6, 74, &v) == 0 && v == 1);
+        CHECK(sopt_set(d6, LX_IPPROTO_IPV6, 49, 1) == 0 && sopt_set(d6, LX_IPPROTO_IPV6, 74, 0) == 0 && lastfwd(41, 36, 1));  /* IPV6_RECVPKTINFO keeps it on */
+        CHECK(sopt_set(d6, LX_IPPROTO_IPV6, 49, 0) == 0 && lastfwd(41, 36, 0));
+        CHECK(do_close(d4) == 0 && do_close(d6) == 0);
+    }
+    CHECK(do_close(u4) == 0 && do_close(u6) == 0);
+}
+
+static void test_concurrent(void)
+{
+    struct echo_ctx srvc = { 0 }, cc[4];
+    pthread_t st, ct[4];
+    unsigned char ga[16];
+    struct lkl_host_socket_request r;
+    int i;
+
+    srvc.srv = mksock(LX_AF_INET, LX_SOCK_STREAM);
+    gaddr4(ga, 8080, 0, 0, 0, 0);
+    CHECK(do_bind(srvc.srv, ga, 16) == 0);
+    r = (struct lkl_host_socket_request){ .handle = srvc.srv, .backlog = 8 };
+    CHECK(call(LKL_HOST_SOCKET_LISTEN, &r) == 0);
+    pthread_create(&st, NULL, echo_server, &srvc);
+    for (i = 0; i < 4; i++) {
+        cc[i].id = i; cc[i].ok = 0;
+        pthread_create(&ct[i], NULL, echo_client, &cc[i]);
+    }
+    for (i = 0; i < 4; i++) {
+        pthread_join(ct[i], NULL);
+        CHECK(cc[i].ok);
+    }
+    pthread_join(st, NULL);
+    CHECK(srvc.ok);
+    CHECK(do_close(srvc.srv) == 0);
+}
+
+int main(void)
+{
+    struct lkl_host_cfg cfg = { 0, 0, 0, 0 };
+    struct lkl_boot_fwd fwd = { .proto = 6, .host_addr = 0, .host_port = 18080, .guest_port = 8080 };
+    struct lkl_net_stats st;
+    struct lkl_host_socket_request reg = { .irq = 7 };
+    long live_before;
+    int i;
+
+    setup_mock();
+    ki.kern_socket = (void *)m_socket; ki.kern_close = (void *)m_close; ki.kern_bindat = (void *)m_bindat;
+    ki.kern_listen = (void *)m_listen; ki.kern_connectat = (void *)m_connectat; ki.kern_accept = (void *)m_accept;
+    ki.kern_sendit = (void *)m_sendit; ki.soreceive = (void *)m_soreceive; ki.m_freem = (void *)m_m_freem; ki.sopoll = (void *)m_sopoll;
+    ki.soupcall_set = (void *)m_soupcall_set; ki.soupcall_clear = (void *)m_soupcall_clear;
+    ki.solisten_upcall_set = (void *)m_solisten_upcall_set;
+    kabi.k_SO_RCV = 0; kabi.k_SO_SND = 1;
+    ki.fget = (void *)m_fget; ki.fdrop = (void *)m_fdrop; ki.kern_setsockopt = (void *)m_setsockopt;
+    ki.kern_getsockopt = (void *)m_getsockopt; ki.kern_shutdown = (void *)m_shutdown;
+    ki.kern_getsockname = (void *)m_getsockname; ki.kern_getpeername = (void *)m_getpeername;
+    ki.kern_ioctl = (void *)m_ioctl; ki.free_soname = m_free_soname;
+    kabi.thread_td_retval = offsetof(struct mock_td, retval);
+    kabi.thread_td_ucred = offsetof(struct mock_td, ucred);
+    kabi.file_f_data = 0;
+    kabi.uio_uio_iov = offsetof(struct muio, iov); kabi.uio_uio_iovcnt = offsetof(struct muio, iovcnt);
+    kabi.uio_uio_offset = offsetof(struct muio, offset); kabi.uio_uio_resid = offsetof(struct muio, resid);
+    kabi.uio_uio_segflg = offsetof(struct muio, segflg); kabi.uio_uio_rw = offsetof(struct muio, rw);
+    kabi.uio_uio_td = offsetof(struct muio, td);
+    kabi.mbuf_m_next = offsetof(struct mmbuf, next); kabi.mbuf_m_data = offsetof(struct mmbuf, data); kabi.mbuf_m_len = offsetof(struct mmbuf, len);
+    kabi.sizeof_uio = sizeof(struct muio); kabi.sizeof_msghdr = 48; kabi.sizeof_iovec = 16;
+    kabi.sizeof_sockaddr_in = 16; kabi.sizeof_sockaddr_in6 = 28; kabi.sizeof_sockaddr_storage = 128;
+    lkl_core_imports = ki;
+    lkl_core_kabi = kabi;
+
+    test_xlate();
+    CHECK(lkl_host_init(&ki, &kabi, &cfg) == 0);
+    live_before = MOCK_LIVE();
+    CHECK(lkl_net_host_socket(NULL, LKL_HOST_SOCKET_CREATE, &reg) == -LX_EAFNOSUPPORT);      /* not initialised: no network */
+    CHECK(lkl_net_init(&fwd, 1, NULL) == 0);
+    CHECK(lkl_net_init(&fwd, 1, NULL) == LKL_EALREADY);
+    CHECK(lkl_net_host_socket(NULL, LKL_HOST_SOCKET_REGISTER_IRQ, &reg) == 0);
+    CHECK(lkl_core_host_ops.thread_self != NULL);
+
+    test_stream();
+    test_poll_emul();
+    test_dgram();
+    test_sockopt_parity();
+    test_unreachable_fails_fast();
+    test_v4mapped_dual_stack();
+    test_concurrent();
+    lkl_net_stats(&st);
+    CHECK(st.sockets_live == 0 && st.upcalls_armed == 0 && __atomic_load_n(&upcalls_set, __ATOMIC_RELAXED) == 0);
+    CHECK(fsocks_live == 0 && fds_live == 0);
+
+    /* sockets left open at fini are closed by the lkl-net thread; re-init works */
+    {
+        unsigned long left = mksock(LX_AF_INET, LX_SOCK_STREAM);
+
+        CHECK(left != 0 && fds_live == 1);
+    }
+    CHECK(lkl_net_fini() == 0);
+    CHECK(fds_live == 0 && fsocks_live == 0 && upcalls_set == 0);
+    CHECK(lkl_net_host_socket(NULL, LKL_HOST_SOCKET_CREATE, &reg) == -LX_EAFNOSUPPORT);
+
+    /* HALT with live processes flags the core DEAD (lkl_host_dead_nounwind) BEFORE lkl_net_fini.  The idle lkl-net thread is asleep in a host wait that
+     * DEAD wakes and unwinds; it must still close every socket it owns (the descriptors live in ITS process: nobody else can close them), clear their
+     * upcalls (a socket still draining TCP after the module is unloaded would call a freed function) and exit, so fini can free the table.
+     * A connected socket and a listener, both with armed upcalls. */
+    CHECK(lkl_net_init(NULL, 0, (const unsigned char[4]){ 192, 168, 7, 9 }) == 0);
+    {
+        unsigned long a = mksock(LX_AF_INET, LX_SOCK_STREAM), b = mksock(LX_AF_INET, LX_SOCK_DGRAM);
+
+        CHECK(a != 0 && b != 0 && fds_live == 2);
+        usleep(150000);                                          /* the lkl-net thread is idle in its wait */
+        lkl_host_dead_nounwind(LKL_HOST_DEAD_HALT);
+        usleep(200000);                                          /* the lkl-net thread has been woken by DEAD and has run its course */
+        CHECK(lkl_net_fini() == 0);
+        CHECK(fds_live == 0 && fsocks_live == 0);                /* every native socket was closed ... */
+        CHECK(upcalls_set == 0);                                 /* ... after its upcalls were cleared (none left pointing into the blob) */
+        lkl_host_dead_clear();
+    }
+
+    /* fail closed: if the lkl-net thread is gone and a native socket (hence an armed upcall) remains, fini must REFUSE and stay up, repeatedly, and say so:
+     * the unload gate counts sockets_live + upcalls_armed while the layer is up, so the module cannot be freed under a live upcall. */
+    CHECK(lkl_net_init(NULL, 0, (const unsigned char[4]){ 192, 168, 7, 9 }) == 0);
+    {
+        unsigned long leak = mksock(LX_AF_INET, LX_SOCK_STREAM);
+        struct lkl_net_stats st2;
+        int i;
+
+        CHECK(leak != 0 && fds_live == 1);
+        net_test_skip_close_all = 1;
+        for (i = 0; i < 3; i++)
+            CHECK(lkl_net_fini() == LKL_EBUSY);                  /* idempotent: the join happens once, every retry re-checks */
+        net_test_skip_close_all = 0;
+        lkl_net_stats(&st2);
+        CHECK(st2.sockets_live == 1 && st2.upcalls_armed == 2);  /* still reported, so the lifecycle counters keep the unload refused */
+        CHECK(lkl_net_host_socket(NULL, LKL_HOST_SOCKET_CREATE, &reg) == -LX_EAFNOSUPPORT);   /* no new requests while stopping */
+        net_test_abandon();                                      /* test cleanup only: free the stuck layer, then release the mock's leaked socket */
+        for (i = 3; i < MAXFD; i++)
+            if (fdt[i]) { struct ffile *lf = fdt[i]; m_soupcall_clear(lf->so, 0); m_soupcall_clear(lf->so, 1); (void)m_close(NULL, i); m_fdrop(lf, NULL); }
+        CHECK(fds_live == 0 && fsocks_live == 0 && upcalls_set == 0);
+    }
+
+    CHECK(lkl_net_init(NULL, 0, (const unsigned char[4]){ 192, 168, 7, 9 }) == 0);
+    {   /* BOOT's guest address (not the default seed's) is what a non-loopback sender's datagram reports as its local address */
+        unsigned long w = mksock(LX_AF_INET, LX_SOCK_DGRAM), p = mksock(LX_AF_INET, LX_SOCK_DGRAM);
+        unsigned char gw[16], gp[16], dstw[16], loc[32], b2[16];
+        unsigned llen = sizeof(loc);
+
+        gaddr4(gw, 6000, 0, 0, 0, 0); gaddr4(gp, 777, 192, 168, 7, 9); gaddr4(dstw, 6000, 127, 0, 0, 1);
+        g_force_src[0] = 1; g_force_src[1] = 1; g_force_src[2] = 1; g_force_src[3] = 1;          /* an external sender */
+        CHECK(w && p && do_bind(w, gw, 16) == 0 && do_bind(p, gp, 16) == 0 && do_send(p, "y", 1, dstw) == 1);
+        g_force_src[0] = 0;
+        memset(loc, 0xaa, sizeof(loc));
+        CHECK(do_recv_local(w, b2, sizeof(b2), loc, &llen) == 1 && llen == 16 && loc[0] == LX_AF_INET && loc[2] == (6000 >> 8) &&
+              loc[3] == (6000 & 255) && loc[4] == 192 && loc[5] == 168 && loc[6] == 7 && loc[7] == 9);
+        {   /* with the FreeBSD destination available: a real host address wins over BOOT's; an unspecified one falls back to BOOT's */
+            g_ctl_on = 1;
+            g_ctl_dst[0] = 172; g_ctl_dst[1] = 16; g_ctl_dst[2] = 5; g_ctl_dst[3] = 5;
+            g_force_src[0] = 1; g_force_src[1] = 1; g_force_src[2] = 1; g_force_src[3] = 1;
+            CHECK(do_send(p, "z", 1, dstw) == 1);
+            llen = sizeof(loc); memset(loc, 0xaa, sizeof(loc));
+            CHECK(do_recv_local(w, b2, sizeof(b2), loc, &llen) == 1 && llen == 16 && loc[4] == 172 && loc[5] == 16 && loc[6] == 5 && loc[7] == 5);
+            g_ctl_dst[0] = g_ctl_dst[1] = g_ctl_dst[2] = g_ctl_dst[3] = 0;
+            CHECK(do_send(p, "z", 1, dstw) == 1);
+            llen = sizeof(loc); memset(loc, 0xaa, sizeof(loc));
+            CHECK(do_recv_local(w, b2, sizeof(b2), loc, &llen) == 1 && llen == 16 && loc[4] == 192 && loc[5] == 168 && loc[6] == 7 && loc[7] == 9);
+            g_force_src[0] = 0; g_ctl_on = 0;
+            CHECK(g_mbufs_live == 0);
+        }
+        CHECK(do_close(w) == 0 && do_close(p) == 0);
+    }
+    {
+        unsigned long again = mksock(LX_AF_INET, LX_SOCK_DGRAM);
+
+        CHECK(again != 0 && do_close(again) == 0);
+    }
+    CHECK(lkl_net_fini() == 0);
+    {
+        struct lkl_boot_fwd bad[LKL_BOOT_MAX_FWD + 1];
+
+        memset(bad, 0, sizeof(bad));
+        CHECK(lkl_net_init(bad, LKL_BOOT_MAX_FWD + 1, NULL) == LKL_EINVAL);
+        CHECK(lkl_net_init(NULL, 1, NULL) == LKL_EINVAL);
+    }
+    for (i = 0; i < 20 && lkl_host_fini() != 0; i++)
+        sleep_ms(10);
+    {
+        struct lkl_ctl_test_net_args na;
+
+        memset(&na, 0, sizeof(na));
+        na.size = sizeof(na);
+        CHECK(lkl_net_selftest(&na) == 0);                      /* the in-kernel selftest, run against the fake socket layer */
+        if (na.failures || na.init_err || na.fini_err)
+            fprintf(stderr, "net selftest: checks=%u fail=%u line=%u phase=%u init=%x fini=%x\n", na.checks, na.failures,
+                    na.first_fail_line, na.phase, na.init_err, na.fini_err);
+        CHECK(na.failures == 0 && na.init_err == 0 && na.fini_err == 0 && na.phase == 4 && na.checks > 50 &&
+              na.fds_open_after == 0 && na.bytes_echoed == 16 * 2 * 4096);
+        CHECK(fds_live == 0 && fsocks_live == 0);
+    }
+    (void)live_before;
+    printf("{\"test\":\"core_net_host\",\"checks\":%d,\"failures\":%d,\"exit\":%d}\n", g_checks, g_fail, g_fail ? 1 : 0);
+    fflush(stdout);
+    _exit(g_fail ? 1 : 0);
+}

@@ -1,0 +1,69 @@
+diff --git a/arch/lkl/include/asm/ext_user_mm.h b/arch/lkl/include/asm/ext_user_mm.h
+--- a/arch/lkl/include/asm/ext_user_mm.h
++++ b/arch/lkl/include/asm/ext_user_mm.h
+@@ -34,7 +34,11 @@
+ int lkl_ext_user_mm_init(struct task_struct *task, struct mm_struct *mm);
+ void lkl_ext_user_mm_destroy(struct mm_struct *mm);
+ bool lkl_ext_user_mm_managed(struct mm_struct *mm);
+ bool lkl_ext_user_mm_native_projected(struct mm_struct *mm);
++#ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
++bool lkl_ext_user_test_native_slot_projected(struct mm_struct *mm,
++					     unsigned long address);
++#endif
+ bool lkl_ext_user_mm_native_attached(struct mm_struct *mm);
+ int lkl_ext_user_flush_mm(struct mm_struct *mm);
+ struct lkl_ext_user_block *lkl_ext_user_block_prepare(struct mm_struct *mm,
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -1623,6 +1623,23 @@
+ 		}
+ 	}
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
++/* Failure injection must target native-committed slots, not cold Linux PTEs. */
++bool lkl_ext_user_test_native_slot_projected(struct mm_struct *mm,
++					     unsigned long address)
++{
++	struct lkl_ext_mm *context = mm->context.ext_user;
++	unsigned long slots;
++
++	if (!context)
++		return false;
++	slots = xa_to_value(xa_load(&context->projected,
++		lkl_ext_user_block_key(address)));
++	return (slots & BIT((address % LKL_EXT_USER_LAYOUT_GRANULE) >>
++		PAGE_SHIFT)) != 0;
++}
++#endif
++
+ int lkl_ext_user_flush_mm(struct mm_struct *mm)
+diff --git a/mm/compaction.c b/mm/compaction.c
+--- a/mm/compaction.c
++++ b/mm/compaction.c
+@@ -916,6 +916,14 @@
+ }
+ 
+ #ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
++static bool lkl_quartet_count_projected_mm(struct folio *folio,
++		struct vm_area_struct *vma, unsigned long address, void *arg)
++{
++	if (!lkl_ext_user_test_native_slot_projected(vma->vm_mm, address))
++		return true;
++	return lkl_quartet_count_mm(folio, vma, address, arg);
++}
++
+ bool lkl_quartet_test_native_projected(struct folio *members[4])
+ {
+ 	struct lkl_quartet_mms mms = {};
+@@ -924,7 +932,7 @@
+ 
+ 	for (i = 0; i < 4; ++i) {
+ 		struct rmap_walk_control rwc = {
+-			.rmap_one = lkl_quartet_count_mm,
++			.rmap_one = lkl_quartet_count_projected_mm,
+ 			.arg = &mms,
+ 			.try_lock = true,
+ 		};

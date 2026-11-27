@@ -1,0 +1,118 @@
+diff --git a/loader_bootstrap1060.inc b/loader_bootstrap1060.inc
+index de6618218f42..7bab688cd083 100644
+--- a/loader_bootstrap1060.inc
++++ b/loader_bootstrap1060.inc
+@@ -10,6 +10,9 @@
+ #include <fcntl.h>
+ #include <stdlib.h>
+ #include <sys/stat.h>
++#ifdef PHASE3_SEGMENT_PERMISSIONS
++#include "loader_segment_perms1060.inc"
++#endif
+ 
+ #define LOADER_PTE_CHANGE_MAX 64U
+ #define LOADER_ALLOC_RETRIES 4U
+@@ -569,8 +572,13 @@ static int loader_journal_allocations(uint64_t pmap,
+     }
+     journal->entries[i].leaf_address = address;
+     journal->entries[i].original = original;
++#ifdef PHASE3_SEGMENT_PERMISSIONS
++    journal->entries[i].final = loader_segment_final_leaf(g_loader_segment_view,
++                                                          i, changed);
++#else
+     journal->entries[i].final = changed &
+         ~(FW1060_PAGE_WRITABLE | FW1060_PAGE_NX | FW1060_PAGE_XOTEXT);
++#endif
+     ++prepared;
+   }
+   journal->checksum = phase3_code_journal_checksum(journal);
+diff --git a/loader_segment_perms1060.inc b/loader_segment_perms1060.inc
+new file mode 100644
+index 000000000000..91f9a48f63bd
+--- /dev/null
++++ b/loader_segment_perms1060.inc
+@@ -0,0 +1,53 @@
++/*
++ * Segment-driven final leaf permissions (PHASE3_SEGMENT_PERMISSIONS, default off).
++ *
++ * Stock behaviour: every page of the code block (router page + whole image) ends
++ * RX; segment W is validated but never applied.  With the knob on, the journal's
++ * per-page `final` value follows the blob's segments:
++ *   router page (index 0)     RX            (unchanged)
++ *   segment X                 RX
++ *   segment W (never X)       RW + NX
++ *   segment R only            R  + NX
++ *   page covered by no segment R + NX      (zero filled by the allocation)
++ * phase3_blob_validate() already guarantees that segments sharing a 4 KiB leaf
++ * have identical permissions (PHASE3_BLOB_LEAF_CONFLICT) and no segment is W+X.
++ * The leaf-table handler, rollback and verify_phase3_permissions() already work
++ * per journal entry, so no other step changes.  XOTEXT is always cleared.
++ *
++ * Pure function of (blob view, page index, permitted-RWX PTE): host-testable.
++ */
++#ifndef LOADER_SEGMENT_PERMS1060_INC
++#define LOADER_SEGMENT_PERMS1060_INC
++
++#include <stdint.h>
++#include "firmware_profile1060.h"
++#include "phase3_module1060.h"
++
++static const phase3_blob_view_t *g_loader_segment_view;
++
++static uint64_t loader_segment_final_leaf(const phase3_blob_view_t *view,
++                                          uint64_t index, uint64_t changed)
++{
++  const uint64_t rx = changed & ~(FW1060_PAGE_WRITABLE | FW1060_PAGE_NX |
++                                  FW1060_PAGE_XOTEXT);
++  uint64_t start, end;
++  if (!view || !index)
++    return rx;
++  /* Code-block page 0 is the router page; the image starts at page 1. */
++  start = (index - 1) * 0x1000ULL;
++  end = start + 0x1000ULL;
++  for (uint32_t i = 0; i < view->header.segment_count; ++i) {
++    const blob_segment_v1 *s = &view->segments[i];
++    uint64_t s_end = s->image_offset + s->memory_size;
++    if (s->image_offset >= end || s_end <= start)
++      continue;
++    if (s->permissions & PHASE3_SEG_X)
++      return rx;
++    if (s->permissions & PHASE3_SEG_W)
++      return rx | FW1060_PAGE_WRITABLE | FW1060_PAGE_NX;
++    return rx | FW1060_PAGE_NX;
++  }
++  return rx | FW1060_PAGE_NX;
++}
++
++#endif
+diff --git a/phase3_runtime1060.c b/phase3_runtime1060.c
+index 0c1dbf59857b..e95bbe3f5f19 100644
+--- a/phase3_runtime1060.c
++++ b/phase3_runtime1060.c
+@@ -105,9 +105,16 @@ static int verify_phase3_permissions(const phase2_router_global_t *g,
+        leaf!=entry.leaf_address)
+       return -1;
+     expected=require_final?entry.final:entry.original;
++#ifdef PHASE3_SEGMENT_PERMISSIONS
++    /* Per-page final permissions follow the blob's segments; only XOTEXT must be clear. */
++    if(!runtime_exec1060_pte_invariant_equal(expected,value)||
++       (require_final&&(value&FW1060_PAGE_XOTEXT)))
++      return -1;
++#else
+     if(!runtime_exec1060_pte_invariant_equal(expected,value)||
+        (require_final&&(value&(FW1060_PAGE_WRITABLE|FW1060_PAGE_NX|FW1060_PAGE_XOTEXT))))
+       return -1;
++#endif
+   }
+   return 0;
+ }
+@@ -592,6 +599,9 @@ int main(void){
+     if(phase3_blob_validate(flat,flat_size,&parsed)){
+       status=15;goto report;
+     }
++#ifdef PHASE3_SEGMENT_PERMISSIONS
++    g_loader_segment_view=&parsed;
++#endif
+     if(loader_prepare_exec_page(cave,&boot)){
+       status=16;goto report;
+     }

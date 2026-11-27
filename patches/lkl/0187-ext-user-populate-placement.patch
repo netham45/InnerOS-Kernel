@@ -1,0 +1,787 @@
+ext_user: populate managed mappings and preserve 16 KiB layout policy
+
+Managed mms have no recoverable native first-touch fault. Keep ordinary Linux
+PTEs, but lock/populate their accessible VMAs before exposing the corresponding
+native mapping. Round non-fixed anonymous extents and brk to one projection
+block. Preserve shared-file offset colouring across mremap; copy owned
+private PTEs into destination quartets before releasing their source owners.
+Reject writable shared placements that cannot share a native page. Guest
+mlock/munlock requests cannot remove the internal residency policy.
+
+This does not change exec, fork, worker or translator paths. Linux's existing
+GUP uses FOLL_FORCE for read-only/execute-only pages; 0188b supplies the
+private file snapshot into the owned physical slot without a second COW.
+
+--- a/arch/lkl/include/asm/ext_user_mm.h
++++ b/arch/lkl/include/asm/ext_user_mm.h
+@@ -21,6 +21,7 @@
+ int lkl_ext_user_mm_init(struct task_struct *task, struct mm_struct *mm);
+ void lkl_ext_user_mm_destroy(struct mm_struct *mm);
+ bool lkl_ext_user_mm_managed(struct mm_struct *mm);
++int lkl_ext_user_lock_current_mm(void);
+ bool lkl_ext_user_pte_update(struct mm_struct *mm, unsigned long address,
+ 			     pte_t *old, pte_t first, unsigned int count);
+ bool lkl_ext_user_pte_clear(struct mm_struct *mm, unsigned long address,
+@@ -46,6 +47,10 @@
+ static inline bool lkl_ext_user_mm_managed(struct mm_struct *mm)
+ {
+ 	return false;
++}
++static inline int lkl_ext_user_lock_current_mm(void)
++{
++	return 0;
+ }
+ static inline bool lkl_ext_user_pte_update(struct mm_struct *mm,
+ 		unsigned long address, pte_t *old, pte_t first,
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -5,6 +5,7 @@
+ #include <linux/mm.h>
+ #include <linux/mmu_notifier.h>
+ #include <linux/pagemap.h>
++#include <linux/resource.h>
+ #include <linux/pgtable.h>
+ #include <linux/sched.h>
+ #include <linux/sched/signal.h>
+@@ -30,3 +31,7 @@
+ #include <asm/vmalloc.h>
+ 
++extern long populate_vma_page_range(struct vm_area_struct *vma,
++				    unsigned long start, unsigned long end,
++				    int *locked);
++
+ #define LKL_EXT_USER_PENDING_PROJECTIONS 128U
+@@ -252,6 +257,11 @@
+ 		return -ENOMEM;
+ 	context->id = lkl_ext_user_new_mm_id();
+ 	mm->context.ext_user = context;
++	/* Internal policy, not the guest's mlockall state. Ordinary mmap and
++	 * brk inherit VM_LOCKED; the exec argument stack is locked on attach.
++	 */
++	mm->def_flags |= VM_LOCKED;
++	mm->def_flags &= ~VM_LOCKONFAULT;
+ 	return 0;
+ }
+ 
+@@ -763,6 +773,94 @@
+ 	return 0;
+ }
+ 
++/* Called before first native projection, with the external task bound as
++ * current. Native faults cannot drive Linux's ordinary stack expansion.
++ */
++static int lkl_ext_user_populate_initial_stack(struct mm_struct *mm)
++{
++	struct vm_area_struct *vma;
++	unsigned long start, end, limit;
++
++	limit = rlimit(RLIMIT_STACK);
++	if (limit == RLIM_INFINITY || limit > ULONG_MAX -
++	    (LKL_EXT_USER_LAYOUT_GRANULE - 1))
++		return -ENOMEM;
++	limit = ALIGN(limit, LKL_EXT_USER_LAYOUT_GRANULE);
++	mmap_read_lock(mm);
++	vma = vma_lookup(mm, mm->start_stack);
++	if (!vma || !(vma->vm_flags & VM_GROWSDOWN)) {
++		mmap_read_unlock(mm);
++		return -EINVAL;
++	}
++	end = vma->vm_end;
++	if (!limit || limit > end) {
++		mmap_read_unlock(mm);
++		return -ENOMEM;
++	}
++	start = end - limit;
++	if (start < vma->vm_start) {
++		/* expand_stack drops the read lock on failure, and returns with
++		 * it held on success. It applies Linux's rlimit and guard checks.
++		 */
++		vma = expand_stack(mm, start);
++		if (!vma)
++			return -ENOMEM;
++	}
++	start = vma->vm_start;
++	mmap_read_unlock(mm);
++	return 0;
++}
++
++/* Existing executable/argument mappings may precede vmspace attachment.
++ * Visit them after attachment, when PTE installation can publish native MAPs.
++ */
++static int lkl_ext_user_populate_managed_mm(struct mm_struct *mm)
++{
++	VMA_ITERATOR(vmi, mm, 0);
++	struct vm_area_struct *vma;
++	long populated;
++
++	mmap_read_lock(mm);
++	for_each_vma(vmi, vma) {
++		unsigned long start = vma->vm_start;
++		unsigned long end = vma->vm_end;
++		unsigned long block;
++		int error;
++
++		if (!vma_is_accessible(vma) ||
++		    (vma->vm_flags & (VM_IO | VM_PFNMAP)))
++			continue;
++		for (block = ALIGN_DOWN(start, LKL_EXT_USER_LAYOUT_GRANULE);
++		     block < end; block += LKL_EXT_USER_LAYOUT_GRANULE) {
++			unsigned long first = max(start, block);
++			unsigned long last = min(end, block +
++						LKL_EXT_USER_LAYOUT_GRANULE);
++
++			error = lkl_ext_user_rehome_block(mm, block);
++			if (error)
++				goto population_error;
++			populated = populate_vma_page_range(vma, first, last,
++							    NULL);
++			if (populated != (last - first) >> PAGE_SHIFT) {
++				error = populated < 0 ? populated : -ENOMEM;
++				goto population_error;
++			}
++			error = lkl_ext_user_rehome_block(mm, block);
++			if (error)
++				goto population_error;
++			error = lkl_ext_user_project_mm_range(mm, first, last);
++			if (error)
++				goto population_error;
++		}
++		continue;
++population_error:
++		mmap_read_unlock(mm);
++		return error;
++	}
++	mmap_read_unlock(mm);
++	return lkl_ext_user_flush_mm(mm);
++}
++
+ int lkl_ext_user_attach_vmspace(struct lkl_external_task *handle, void *opaque)
+ {
+ 	struct mmu_notifier *notifier;
+@@ -799,6 +897,13 @@
+ 		goto out;
+ 	}
+ 	if (!context->vmspace) {
++		/* setup_arg_pages installs the stack without inheriting def_flags.
++		 * Lock existing VMAs and expand the stack before their first native
++		 * projection; never expose a partially populated guest stack.
++		 */
++		error = lkl_ext_user_lock_current_mm();
++		if (error)
++			goto out;
+ 		notifier = mmu_notifier_get(&lkl_ext_user_notifier_ops, current->mm);
+ 		if (IS_ERR(notifier)) {
+ 			error = PTR_ERR(notifier);
+@@ -822,6 +927,13 @@
+ 			goto out;
+ 		}
+ 		context->vmspace = opaque;
++		error = lkl_ext_user_populate_initial_stack(current->mm);
++		if (!error)
++			error = lkl_ext_user_populate_managed_mm(current->mm);
++		if (error) {
++			lkl_ext_user_fail_mm(current->mm, error);
++			goto out;
++		}
+ 	}
+ 	error = 0;
+ out:
+--- a/mm/mmap.c
++++ b/mm/mmap.c
+@@ -111,6 +111,10 @@
+ 	if (IS_ERR_VALUE(mapped_addr))
+ 		return mapped_addr;
+ 
++#ifdef CONFIG_LKL_EXT_USER
++	if (lkl_ext_user_mm_managed(current->mm))
++		return 0;
++#endif
+ 	return mlock_future_ok(current->mm, current->mm->def_flags, len)
+ 		? 0 : -EAGAIN;
+ }
+@@ -159,6 +163,14 @@
+ 
+ 	newbrk = PAGE_ALIGN(brk);
+ 	oldbrk = PAGE_ALIGN(mm->brk);
++#ifdef CONFIG_LKL_EXT_USER
++	if (lkl_ext_user_mm_managed(mm)) {
++		if (newbrk > ULONG_MAX - (LKL_EXT_USER_LAYOUT_GRANULE - 1))
++			goto out;
++		newbrk = ALIGN(newbrk, LKL_EXT_USER_LAYOUT_GRANULE);
++		oldbrk = ALIGN(oldbrk, LKL_EXT_USER_LAYOUT_GRANULE);
++	}
++#endif
+ 	if (oldbrk == newbrk) {
+ 		mm->brk = brk;
+ 		goto success;
+@@ -201,6 +213,20 @@
+ 	if (do_brk_flags(&vmi, brkvma, oldbrk, newbrk - oldbrk, 0) < 0)
+ 		goto out;
+ 
++#ifdef CONFIG_LKL_EXT_USER
++	if (lkl_ext_user_mm_managed(mm)) {
++		long nr = populate_vma_page_range(find_vma(mm, oldbrk),
++						  oldbrk, newbrk, NULL);
++		int error = nr < 0 ? nr : -ENOMEM;
++
++		if (nr == (newbrk - oldbrk) >> PAGE_SHIFT)
++			error = lkl_ext_user_project_mm_range(mm, oldbrk, newbrk);
++		if (error) {
++			do_munmap(mm, oldbrk, newbrk - oldbrk, &uf);
++			goto out;
++		}
++	}
++#endif
+ 	mm->brk = brk;
+ 	if (mm->def_flags & VM_LOCKED)
+ 		populate = true;
+@@ -237,6 +263,10 @@
+ {
+ 	unsigned long locked_pages, limit_pages;
+ 
++#ifdef CONFIG_LKL_EXT_USER
++	if (lkl_ext_user_mm_managed(mm))
++		return true;
++#endif
+ 	if (!(flags & VM_LOCKED) || capable(CAP_IPC_LOCK))
+ 		return true;
+ 
+@@ -315,8 +345,23 @@
+ 	if (!(flags & MAP_FIXED))
+ 		addr = round_hint_to_min(addr);
+ 
++	/* Fixed mappings retain Linux's 4 KiB ABI. Non-fixed anonymous maps
++	 * reserve whole native pages so later mappings cannot fill their tail.
++	 */
++#ifdef CONFIG_LKL_EXT_USER
++	if (lkl_ext_user_mm_managed(mm) && !file &&
++	    !(flags & (MAP_FIXED | MAP_HUGETLB)) &&
++	    len > ULONG_MAX - (LKL_EXT_USER_LAYOUT_GRANULE - 1))
++		return -ENOMEM;
++#endif
+ 	/* Careful about overflows.. */
+ 	len = PAGE_ALIGN(len);
++
++#ifdef CONFIG_LKL_EXT_USER
++	if (lkl_ext_user_mm_managed(mm) && !file &&
++	    !(flags & (MAP_FIXED | MAP_HUGETLB)))
++		len = ALIGN(len, LKL_EXT_USER_LAYOUT_GRANULE);
++#endif
+ 	if (!len)
+ 		return -ENOMEM;
+ 
+@@ -358,13 +403,28 @@
+ 	if (IS_ERR_VALUE(addr))
+ 		return addr;
+ 
++#ifdef CONFIG_LKL_EXT_USER
++	/* A shared write must alias exactly the same four Linux file pages.
++	 * Reject custom file placement and fixed addresses that break colour.
++	 */
++	if (lkl_ext_user_mm_managed(mm) && file &&
++	    (flags & MAP_TYPE) != MAP_PRIVATE && (prot & PROT_WRITE) &&
++	    ((addr ^ (pgoff << PAGE_SHIFT)) &
++	     (LKL_EXT_USER_LAYOUT_GRANULE - 1)))
++		return -EINVAL;
++#endif
++
+ 	if (flags & MAP_FIXED_NOREPLACE) {
+ 		if (find_vma_intersection(mm, addr, addr + len))
+ 			return -EEXIST;
+ 	}
+ 
+ 	if (flags & MAP_LOCKED)
+-		if (!can_do_mlock())
++		if (!can_do_mlock()
++#ifdef CONFIG_LKL_EXT_USER
++		    && !lkl_ext_user_mm_managed(mm)
++#endif
++		   )
+ 			return -EPERM;
+ 
+ 	if (!mlock_future_ok(mm, vm_flags, len))
+@@ -501,6 +561,44 @@
+ 	}
+ 
+ 	addr = mmap_region(file, addr, len, vm_flags, pgoff, uf);
++#ifdef CONFIG_LKL_EXT_USER
++	if (!IS_ERR_VALUE(addr) && lkl_ext_user_mm_managed(mm)) {
++		struct vm_area_struct *vma = find_vma(mm, addr);
++		unsigned long block;
++		int error;
++		long nr;
++
++		if (!vma_is_accessible(vma) ||
++		    (vma->vm_flags & (VM_IO | VM_PFNMAP)))
++			return addr;
++		for (block = ALIGN_DOWN(addr, LKL_EXT_USER_LAYOUT_GRANULE);
++		     block < addr + len; block += LKL_EXT_USER_LAYOUT_GRANULE) {
++			unsigned long first = max(addr, block);
++			unsigned long last = min(addr + len, block +
++						 LKL_EXT_USER_LAYOUT_GRANULE);
++
++			error = lkl_ext_user_rehome_block(mm, block);
++			if (error)
++				goto managed_unmap;
++			nr = populate_vma_page_range(vma, first, last, NULL);
++			if (nr != (last - first) >> PAGE_SHIFT) {
++				error = nr < 0 ? nr : -ENOMEM;
++				goto managed_unmap;
++			}
++			error = lkl_ext_user_rehome_block(mm, block);
++			if (error)
++				goto managed_unmap;
++			error = lkl_ext_user_project_mm_range(mm, first, last);
++			if (error)
++				goto managed_unmap;
++		}
++		return addr;
++managed_unmap:
++		/* Never return a partially resident mapping to a runner. */
++		do_munmap(mm, addr, len, uf);
++		return error;
++	}
++#endif
+ 	if (!IS_ERR_VALUE(addr) &&
+ 	    ((vm_flags & VM_LOCKED) ||
+ 	     (flags & (MAP_POPULATE | MAP_NONBLOCK)) == MAP_POPULATE))
+--- a/mm/mprotect.c
++++ b/mm/mprotect.c
+@@ -36,6 +36,10 @@
+ #include <asm/cacheflush.h>
+ #include <asm/mmu_context.h>
+ #include <asm/tlbflush.h>
++#ifdef CONFIG_LKL_EXT_USER
++#include <asm/ext_user_mm.h>
++#include <linux/sched/signal.h>
++#endif
+ #include <asm/tlb.h>
+ 
+ #include "internal.h"
+@@ -772,6 +776,41 @@
+ 		}
+ 	}
+ 
++#ifdef CONFIG_LKL_EXT_USER
++	/* Reject a shared writable upgrade before changing any VMA or PTE:
++	 * read-only shared slots copied to private quartet owners cannot be
++	 * made writable aliases of the underlying file.
++	 */
++	if (lkl_ext_user_mm_managed(current->mm) && (prot & PROT_WRITE)) {
++		VMA_ITERATOR(preflight, current->mm, start);
++		struct vm_area_struct *probe;
++
++		for_each_vma_range(preflight, probe, end) {
++			unsigned long block, limit;
++
++			if (!(probe->vm_flags & VM_SHARED) ||
++			    (probe->vm_flags & VM_WRITE))
++				continue;
++			if (probe->vm_file &&
++			    ((probe->vm_start ^
++			      (probe->vm_pgoff << PAGE_SHIFT)) &
++			     (LKL_EXT_USER_LAYOUT_GRANULE - 1))) {
++				error = -EINVAL;
++				goto out;
++			}
++			limit = min(end, probe->vm_end);
++			for (block = ALIGN_DOWN(max(start, probe->vm_start),
++						LKL_EXT_USER_LAYOUT_GRANULE);
++			     block < limit;
++			     block += LKL_EXT_USER_LAYOUT_GRANULE) {
++				if (lkl_ext_user_block_exists(current->mm, block)) {
++					error = -EINVAL;
++					goto out;
++				}
++			}
++		}
++	}
++#endif
+ 	prev = vma_prev(&vmi);
+ 	if (start > vma->vm_start)
+ 		prev = vma;
+@@ -848,8 +887,44 @@
+ 	if (!error && tmp < end)
+ 		error = -ENOMEM;
+ 
++#ifdef CONFIG_LKL_EXT_USER
++	if (!error && lkl_ext_user_mm_managed(current->mm) && prot) {
++		unsigned long block;
++
++		for (block = ALIGN_DOWN(start, LKL_EXT_USER_LAYOUT_GRANULE);
++		     block < end; block += LKL_EXT_USER_LAYOUT_GRANULE) {
++			error = lkl_ext_user_rehome_block(current->mm, block);
++			if (error) {
++				force_sig(SIGKILL);
++				break;
++			}
++		}
++	}
++#endif
+ out:
+ 	mmap_write_unlock(current->mm);
++#ifdef CONFIG_LKL_EXT_USER
++	if (!error && lkl_ext_user_mm_managed(current->mm) && prot) {
++		error = __mm_populate(start, end - start, 0);
++		if (!error) {
++			unsigned long block;
++
++			mmap_read_lock(current->mm);
++			for (block = ALIGN_DOWN(start, LKL_EXT_USER_LAYOUT_GRANULE);
++			     block < end; block += LKL_EXT_USER_LAYOUT_GRANULE) {
++				error = lkl_ext_user_rehome_block(current->mm, block);
++				if (error)
++					break;
++			}
++			if (!error)
++				error = lkl_ext_user_project_mm_range(current->mm,
++								    start, end);
++			mmap_read_unlock(current->mm);
++		}
++		if (error)
++			force_sig(SIGKILL);
++	}
++#endif
+ 	return error;
+ }
+ 
+--- a/mm/mremap.c
++++ b/mm/mremap.c
+@@ -29,6 +29,10 @@
+ #include <asm/cacheflush.h>
+ #include <asm/tlb.h>
+ #include <asm/pgalloc.h>
++#ifdef CONFIG_LKL_EXT_USER
++#include <asm/ext_user_mm.h>
++#include <linux/sched/signal.h>
++#endif
+ 
+ #include "internal.h"
+ 
+@@ -871,6 +875,25 @@
+ 	return vma;
+ }
+ 
++#ifdef CONFIG_LKL_EXT_USER
++/* A private move copies the old owner PTEs into destination quartets before
++ * the old quartet pins can be released after native unmap.
++ */
++static int lkl_ext_user_mremap_place(struct mm_struct *mm,
++				    unsigned long address, unsigned long length)
++{
++	unsigned long block;
++	int error;
++
++	for (block = ALIGN_DOWN(address, LKL_EXT_USER_LAYOUT_GRANULE);
++	     block < address + length; block += LKL_EXT_USER_LAYOUT_GRANULE) {
++		error = lkl_ext_user_rehome_block(mm, block);
++		if (error)
++			return error;
++	}
++	return lkl_ext_user_project_mm_range(mm, address, address + length);
++}
++#endif
+ static unsigned long mremap_to(unsigned long addr, unsigned long old_len,
+ 		unsigned long new_addr, unsigned long new_len, bool *locked,
+ 		unsigned long flags, struct vm_userfaultfd_ctx *uf,
+@@ -956,6 +979,14 @@
+ 	if (!(flags & MREMAP_FIXED))
+ 		new_addr = ret;
+ 
++#ifdef CONFIG_LKL_EXT_USER
++	if (lkl_ext_user_mm_managed(mm) && !(flags & MREMAP_FIXED) &&
++	    (vma->vm_flags & (VM_SHARED | VM_WRITE)) ==
++	    (VM_SHARED | VM_WRITE) &&
++	    ((addr | new_addr | min(old_len, new_len)) &
++	     (LKL_EXT_USER_LAYOUT_GRANULE - 1)))
++		return lkl_ext_user_block_reject_shared_move(mm);
++#endif
+ 	ret = move_vma(vma, addr, old_len, new_len, new_addr, locked, flags, uf,
+ 		       uf_unmap);
+ 
+@@ -992,6 +1023,10 @@
+ 	struct vm_area_struct *vma;
+ 	unsigned long ret = -EINVAL;
+ 	bool locked = false;
++#ifdef CONFIG_LKL_EXT_USER
++	bool owner_move = false;
++	bool moved = false;
++#endif
+ 	struct vm_userfaultfd_ctx uf = NULL_VM_UFFD_CTX;
+ 	LIST_HEAD(uf_unmap_early);
+ 	LIST_HEAD(uf_unmap);
+@@ -1045,6 +1080,24 @@
+ 		ret = -EFAULT;
+ 		goto out;
+ 	}
++#ifdef CONFIG_LKL_EXT_USER
++	if (lkl_ext_user_mm_managed(mm) && !vma->vm_file &&
++	    !(flags & MREMAP_FIXED) && new_len > old_len) {
++		if (new_len > ULONG_MAX - (LKL_EXT_USER_LAYOUT_GRANULE - 1)) {
++			ret = -ENOMEM;
++			goto out;
++		}
++		new_len = ALIGN(new_len, LKL_EXT_USER_LAYOUT_GRANULE);
++	}
++	if (lkl_ext_user_mm_managed(mm) && (flags & MREMAP_FIXED) &&
++	    (vma->vm_flags & (VM_SHARED | VM_WRITE)) ==
++	    (VM_SHARED | VM_WRITE) &&
++	    ((addr | new_addr | min(old_len, new_len)) &
++	     (LKL_EXT_USER_LAYOUT_GRANULE - 1))) {
++		ret = lkl_ext_user_block_reject_shared_move(mm);
++		goto out;
++	}
++#endif
+ 
+ 	/* Don't allow remapping vmas when they have already been sealed */
+ 	if (!can_modify_vma(vma)) {
+@@ -1073,9 +1126,26 @@
+ 	}
+ 
+ 	if (flags & (MREMAP_FIXED | MREMAP_DONTUNMAP)) {
++#ifdef CONFIG_LKL_EXT_USER
++		if (lkl_ext_user_mm_managed(mm)) {
++			int state = lkl_ext_user_block_move_begin(mm, addr,
++				addr + old_len,
++				(vma->vm_flags & (VM_SHARED | VM_WRITE)) ==
++				(VM_SHARED | VM_WRITE));
++
++			if (state < 0) {
++				ret = state;
++				goto out;
++			}
++			owner_move = state != 0;
++		}
++#endif
+ 		ret = mremap_to(addr, old_len, new_addr, new_len,
+ 				&locked, flags, &uf, &uf_unmap_early,
+ 				&uf_unmap);
++#ifdef CONFIG_LKL_EXT_USER
++		moved = !IS_ERR_VALUE(ret);
++#endif
+ 		goto out;
+ 	}
+ 
+@@ -1171,20 +1241,90 @@
+ 					vma->vm_pgoff +
+ 					((addr - vma->vm_start) >> PAGE_SHIFT),
+ 					map_flags);
++#ifdef CONFIG_LKL_EXT_USER
++		if (!IS_ERR_VALUE(new_addr) && lkl_ext_user_mm_managed(mm) &&
++		    (vma->vm_flags & (VM_SHARED | VM_WRITE)) ==
++		    (VM_SHARED | VM_WRITE) &&
++		    ((addr | new_addr | old_len) &
++		     (LKL_EXT_USER_LAYOUT_GRANULE - 1))) {
++			ret = lkl_ext_user_block_reject_shared_move(mm);
++			goto out;
++		}
++#endif
+ 		if (IS_ERR_VALUE(new_addr)) {
+ 			ret = new_addr;
+ 			goto out;
+ 		}
+ 
++#ifdef CONFIG_LKL_EXT_USER
++		if (lkl_ext_user_mm_managed(mm)) {
++			int state = lkl_ext_user_block_move_begin(mm, addr,
++				addr + old_len,
++				(vma->vm_flags & (VM_SHARED | VM_WRITE)) ==
++				(VM_SHARED | VM_WRITE));
++
++			if (state < 0) {
++				ret = state;
++				goto out;
++			}
++			owner_move = state != 0;
++		}
++#endif
+ 		ret = move_vma(vma, addr, old_len, new_len, new_addr,
+ 			       &locked, flags, &uf, &uf_unmap);
++#ifdef CONFIG_LKL_EXT_USER
++		moved = !IS_ERR_VALUE(ret);
++#endif
+ 	}
+ out:
++#ifdef CONFIG_LKL_EXT_USER
++	if (lkl_ext_user_mm_managed(mm) && moved) {
++		int error = lkl_ext_user_mremap_place(mm, ret,
++						      min(old_len, new_len));
++
++		if (error) {
++			/* Linux has already moved the VMA; an incomplete native
++			 * remap cannot be returned to the runner as a success.
++			 */
++			force_sig(SIGKILL);
++			ret = error;
++		}
++	}
++	if (owner_move)
++		lkl_ext_user_block_move_end(mm, addr, addr + old_len, moved,
++					     moved && !IS_ERR_VALUE(ret));
++#endif
+ 	if (offset_in_page(ret))
+ 		locked = false;
+ 	mmap_write_unlock(current->mm);
+-	if (locked && new_len > old_len)
+-		mm_populate(new_addr + old_len, new_len - old_len);
++	if (locked && new_len > old_len) {
++#ifdef CONFIG_LKL_EXT_USER
++		if (lkl_ext_user_mm_managed(mm)) {
++			int error = __mm_populate(new_addr + old_len,
++						  new_len - old_len, 0);
++			if (error) {
++				force_sig(SIGKILL);
++				ret = error;
++			}
++		} else
++#endif
++			mm_populate(new_addr + old_len, new_len - old_len);
++	}
++#ifdef CONFIG_LKL_EXT_USER
++	if (!IS_ERR_VALUE(ret) && lkl_ext_user_mm_managed(mm) &&
++	    locked && new_len > old_len) {
++		int error;
++
++		mmap_read_lock(mm);
++		error = lkl_ext_user_mremap_place(mm,
++			new_addr + old_len, new_len - old_len);
++		mmap_read_unlock(mm);
++		if (error) {
++			force_sig(SIGKILL);
++			ret = error;
++		}
++	}
++#endif
+ out_unlocked:
+ 	userfaultfd_unmap_complete(mm, &uf_unmap_early);
+ 	mremap_userfaultfd_complete(&uf, addr, ret, old_len);
+--- a/mm/mlock.c
++++ b/mm/mlock.c
+@@ -25,6 +25,9 @@
+ #include <linux/memcontrol.h>
+ #include <linux/mm_inline.h>
+ #include <linux/secretmem.h>
++#ifdef CONFIG_LKL_EXT_USER
++#include <asm/ext_user_mm.h>
++#endif
+ 
+ #include "internal.h"
+ 
+@@ -617,6 +620,11 @@
+ 
+ 	start = untagged_addr(start);
+ 
++#ifdef CONFIG_LKL_EXT_USER
++	/* Already locked and populated by the managed-mm policy. */
++	if (lkl_ext_user_mm_managed(current->mm))
++		return 0;
++#endif
+ 	if (!can_do_mlock())
+ 		return -EPERM;
+ 
+@@ -680,6 +688,10 @@
+ 
+ 	start = untagged_addr(start);
+ 
++#ifdef CONFIG_LKL_EXT_USER
++	if (lkl_ext_user_mm_managed(current->mm))
++		return 0;
++#endif
+ 	len = PAGE_ALIGN(len + (offset_in_page(start)));
+ 	start &= PAGE_MASK;
+ 
+@@ -734,13 +746,35 @@
+ 		error = mlock_fixup(&vmi, vma, &prev, vma->vm_start, vma->vm_end,
+ 				    newflags);
+ 		/* Ignore errors, but prev needs fixing up. */
+-		if (error)
++		if (error) {
+ 			prev = vma;
++#ifdef CONFIG_LKL_EXT_USER
++			if (lkl_ext_user_mm_managed(current->mm))
++				return error;
++#endif
++		}
+ 		cond_resched();
+ 	}
+ out:
+ 	return 0;
+ }
++
++#ifdef CONFIG_LKL_EXT_USER
++/* The ELF stack is installed after mm_init and does not inherit def_flags.
++ * Use the normal mlock fixup so existing pages move to the unevictable LRU.
++ */
++int lkl_ext_user_lock_current_mm(void)
++{
++	struct mm_struct *mm = current->mm;
++	int error;
++
++	if (mmap_write_lock_killable(mm))
++		return -EINTR;
++	error = apply_mlockall_flags(MCL_CURRENT | MCL_FUTURE);
++	mmap_write_unlock(mm);
++	return error;
++}
++#endif
+ 
+ SYSCALL_DEFINE1(mlockall, int, flags)
+ {
+@@ -751,6 +785,10 @@
+ 	    flags == MCL_ONFAULT)
+ 		return -EINVAL;
+ 
++#ifdef CONFIG_LKL_EXT_USER
++	if (lkl_ext_user_mm_managed(current->mm))
++		return 0;
++#endif
+ 	if (!can_do_mlock())
+ 		return -EPERM;
+ 
+@@ -775,6 +813,10 @@
+ {
+ 	int ret;
+ 
++#ifdef CONFIG_LKL_EXT_USER
++	if (lkl_ext_user_mm_managed(current->mm))
++		return 0;
++#endif
+ 	if (mmap_write_lock_killable(current->mm))
+ 		return -EINTR;
+ 	ret = apply_mlockall_flags(0);
+--- a/ipc/shm.c
++++ b/ipc/shm.c
+@@ -47,6 +47,9 @@
+ #include <linux/rhashtable.h>
+ 
+ #include <linux/uaccess.h>
++#ifdef CONFIG_LKL_EXT_USER
++#include <asm/ext_user_mm.h>
++#endif
+ 
+ #include "util.h"
+ 
+@@ -1527,6 +1530,11 @@
+ 	int f_flags;
+ 	unsigned long populate = 0;
+ 
++#ifdef CONFIG_LKL_EXT_USER
++	if (lkl_ext_user_mm_managed(current->mm))
++		shmlba = max(shmlba, LKL_EXT_USER_LAYOUT_GRANULE);
++#endif
++
+ 	err = -EINVAL;
+ 	if (shmid < 0)
+ 		goto out;
+@@ -1544,6 +1552,11 @@
+ 				if (!addr && (shmflg & SHM_REMAP))
+ 					goto out;
+ 			} else
++#ifdef CONFIG_LKL_EXT_USER
++				if (lkl_ext_user_mm_managed(current->mm) &&
++				    !(shmflg & SHM_RDONLY))
++					goto out;
++#endif
+ #ifndef __ARCH_FORCE_SHMLBA
+ 				if (addr & ~PAGE_MASK)
+ #endif

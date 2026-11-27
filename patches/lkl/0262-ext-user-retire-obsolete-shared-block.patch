@@ -1,0 +1,97 @@
+From: Retire obsolete shared-file native quartets
+Subject: [PATCH] ext-user: rehome only after the last shared VMA leaves a block
+
+A MAP_FIXED replacement can leave an owner-pinned shared-file quartet while
+its last shared VMA has gone away. Copy its remaining private PTEs to a fresh
+anonymous quartet, including native-only ghosts. A read-only MAP_SHARED VMA
+still aliases the file cache even after mprotect(PROT_READ), so do not replace
+a live shared owner. Writable shared slots retain the existing file-cache
+pinning and checks.
+
+diff --git a/arch/lkl/include/asm/ext_user_mm.h b/arch/lkl/include/asm/ext_user_mm.h
+--- a/arch/lkl/include/asm/ext_user_mm.h
++++ b/arch/lkl/include/asm/ext_user_mm.h
+@@ -50,4 +50,5 @@ int lkl_ext_user_block_commit(struct lkl_ext_user_block *block);
+ struct lkl_ext_user_block *lkl_ext_user_block_find(struct mm_struct *mm,
+ 						   unsigned long address);
++bool lkl_ext_user_block_is_shared_file(struct lkl_ext_user_block *block);
+ void lkl_ext_user_block_retire(struct lkl_ext_user_block *block);
+ bool lkl_ext_user_block_exists(struct mm_struct *mm, unsigned long address);
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -923,8 +923,13 @@ struct lkl_ext_user_block *
+ lkl_ext_user_block_find(struct mm_struct *mm, unsigned long address)
+ {
+ 	return xa_load(&mm->context.ext_user->blocks,
+ 		       lkl_ext_user_block_key(address));
+ }
+ 
++bool lkl_ext_user_block_is_shared_file(struct lkl_ext_user_block *block)
++{
++	return block->shared_file;
++}
++
+ bool lkl_ext_user_block_exists(struct mm_struct *mm, unsigned long address)
+ {
+@@ -1209,7 +1209,7 @@ struct lkl_ext_user_block *lkl_ext_user_block_prepare(struct mm_struct *mm,
+ 
+ 	mutex_lock(&context->blocks_mutex);
+ 	block = lkl_ext_user_block_find(mm, address);
+-	if (block && block->shared_file) {
++	if (block && block->shared_file && !fresh) {
+ 		mutex_unlock(&context->blocks_mutex);
+ 		return ERR_PTR(-EOPNOTSUPP);
+ 	}
+diff --git a/mm/memory.c b/mm/memory.c
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -5446,3 +5446,4 @@ static int __lkl_ext_user_rehome_block(struct mm_struct *mm,
+ 	bool aligned = false, need_commit = false, file_write = false;
+-	bool same_slots = true, shared_cow = false, fresh;
++	bool same_slots = true, shared_cow = false, fresh, shared_block;
++	bool obsolete;
+ 	int error = 0;
+@@ -5464,9 +5465,14 @@ static int __lkl_ext_user_rehome_block(struct mm_struct *mm,
+ 	pte = pte_offset_map_lock(mm, pmd, base, &ptl);
+ 	if (!pte)
+ 		return 0;
+ 	block = lkl_ext_user_block_find(mm, base);
++	shared_block = block && lkl_ext_user_block_is_shared_file(block);
++	obsolete = shared_block;
+ 	for (i = 0; i < LKL_EXT_USER_ANON_PAGES; i++) {
+-		struct vm_area_struct *vma;
++		struct vm_area_struct *vma =
++			vma_lookup(mm, base + i * PAGE_SIZE);
+ 		pte_t entry = ptep_get(pte + i);
+ 
++		if (shared_block && vma && (vma->vm_flags & VM_SHARED))
++			obsolete = false;
+ 		if (!pte_present(entry))
+@@ -5476,4 +5482,3 @@ static int __lkl_ext_user_rehome_block(struct mm_struct *mm,
+ 		else if (pte_pfn(entry) != previous_pfn + 1)
+ 			aligned = false;
+-		vma = vma_lookup(mm, base + i * PAGE_SIZE);
+ 		if (block && pte_pfn(entry) !=
+@@ -5507,5 +5512,6 @@ static int __lkl_ext_user_rehome_block(struct mm_struct *mm,
+ 	pte_unmap_unlock(pte, ptl);
+ 	if ((!present && !block) ||
+-	    (present && block && same_slots && !file_write &&
++	    (present && block && same_slots && !obsolete &&
++	     !file_write &&
+ 	     !shared_cow && !noretry) ||
+ 	    (!block && present == LKL_EXT_USER_ANON_PAGES && aligned &&
+@@ -5520,4 +5526,6 @@ static int __lkl_ext_user_rehome_block(struct mm_struct *mm,
+ 		return error == -EINVAL ? -EOPNOTSUPP : error;
+ 	}
++	if (shared_block && !obsolete)
++		return -EOPNOTSUPP;
+ 
+ 	for (i = 0; i < LKL_EXT_USER_ANON_PAGES; i++) {
+@@ -5529,5 +5537,5 @@ static int __lkl_ext_user_rehome_block(struct mm_struct *mm,
+ 			return -EOPNOTSUPP;
+ 	}
+-	fresh = block && (shared_cow || noretry);
++	fresh = block && (obsolete || shared_cow || noretry);
+ 
+ 	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, mm, base,

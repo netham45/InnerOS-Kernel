@@ -1,0 +1,485 @@
+#ifndef _ASM_UAPI_LKL_HOST_OPS_H
+#define _ASM_UAPI_LKL_HOST_OPS_H
+
+/* Defined in {posix,nt}-host.c */
+struct lkl_mutex;
+struct lkl_sem;
+struct lkl_tls_key;
+typedef unsigned long lkl_thread_t;
+struct lkl_cpu_lease_state {
+	lkl_thread_t owner;
+	unsigned int count;
+	unsigned int sleepers;
+	unsigned int handoffs;
+	int owner_pid;
+	char owner_comm[16];
+	unsigned long owner_work_func;
+};
+
+#define LKL_CPU_FATAL_STATE_VERSION	1U
+#define LKL_CPU_FATAL_VALID_THREAD_INFO	(1U << 0)
+#define LKL_CPU_FATAL_VALID_TASK		(1U << 1)
+#define LKL_CPU_FATAL_VALID_EXTERNAL	(1U << 2)
+#define LKL_CPU_FATAL_VALID_SYSCALL	(1U << 3)
+#define LKL_CPU_FATAL_VALID_REGS		(1U << 4)
+#define LKL_CPU_FATAL_VALID_LEASE_MATCH	(1U << 5)
+
+#define LKL_CPU_FATAL_BINDING_MISSING	0U
+#define LKL_CPU_FATAL_BINDING_INVALID	1U
+#define LKL_CPU_FATAL_BINDING_VALID	2U
+
+/*
+ * Lockless diagnostic state captured after a CPU runner dies. Addresses are
+ * diagnostic values only; callers must not dereference them.
+ */
+struct lkl_cpu_fatal_state {
+	struct lkl_cpu_lease_state lease;
+	unsigned int version;
+	unsigned int valid;
+	unsigned long long thread_info;
+	unsigned long long task;
+	unsigned long long reserved_context;
+	unsigned long long ti_flags;
+	unsigned long long ti_tid;
+	int ti_preempt_count;
+	int pid;
+	int tgid;
+	unsigned int task_state;
+	int exit_state;
+	unsigned int external_active;
+	unsigned int external_binding;
+	unsigned int reserved;
+	unsigned long long external_task;
+	unsigned int external_syscall_active;
+	int syscall_number;
+	unsigned long long syscall_arguments[6];
+	unsigned long long regs_ip;
+	unsigned long long regs_sp;
+	unsigned long long regs_ax;
+	unsigned long long regs_orig_ax;
+	char comm[16];
+};
+
+/* Profile-only, bounded by the number of distinct command names. */
+#define LKL_CPU_LEASE_PROFILE_SLOTS 64
+struct lkl_cpu_lease_comm_stat {
+	char comm[16];
+	unsigned long long acquisitions, wait_ns, hold_ns;
+};
+struct lkl_cpu_lease_profile {
+	struct lkl_cpu_lease_comm_stat slots[LKL_CPU_LEASE_PROFILE_SLOTS];
+};
+
+struct lkl_jmp_buf {
+	unsigned long buf[128];
+};
+struct lkl_pci_dev;
+
+enum lkl_pci_irq_type {
+	LKL_PCI_IRQ_MSI = 1,
+	LKL_PCI_IRQ_MSIX = 2,
+};
+
+/**
+ * lkl_dev_pci_ops - PCI host operations
+ *
+ * These operations would be a wrapper of userspace PCI drvier and
+ * must be provided by a host library or by the application.
+ *
+ * @add - add a new PCI device; returns a handler or NULL if fails
+ * @remove - release resources
+ * @init_irq - allocate resources for interrupts
+ * @msi_init - allocate resources for MSI/MSI-X interrupts. @irqs contains
+ *             one LKL IRQ per hardware vector, with non-positive entries left
+ *             unassigned.
+ * @msi_teardown - release MSI/MSI-X interrupt resources
+ * @read - read the PCI Configuration Space
+ * @write - write the PCI Configuration Space
+ * @resource_alloc - map BARx and return the mapped address. x is resource_index
+ *
+ * @map_page - return the DMA address of pages; vaddr might not be page-aligned
+ * @unmap_page - cleanup DMA region if needed
+ *
+ */
+struct lkl_dev_pci_ops {
+	struct lkl_pci_dev *(*add)(const char *name, void *kernel_ram,
+				   unsigned long ram_size);
+	void (*remove)(struct lkl_pci_dev *dev);
+	int (*irq_init)(struct lkl_pci_dev *dev, int irq);
+	int (*msi_init)(struct lkl_pci_dev *dev, int type, int nvec,
+			int *irqs);
+	void (*msi_teardown)(struct lkl_pci_dev *dev, int type);
+	int (*read)(struct lkl_pci_dev *dev, int where, int size, void *val);
+	int (*write)(struct lkl_pci_dev *dev, int where, int size, void *val);
+	void *(*resource_alloc)(struct lkl_pci_dev *dev,
+				unsigned long resource_size,
+				int resource_index);
+	unsigned long long (*map_page)(struct lkl_pci_dev *dev, void *vaddr,
+				       unsigned long size);
+	void (*unmap_page)(struct lkl_pci_dev *dev,
+			   unsigned long long dma_handle, unsigned long size);
+};
+
+enum lkl_prot {
+	LKL_PROT_NONE = 0,
+	LKL_PROT_READ = 1,
+	LKL_PROT_WRITE = 2,
+	LKL_PROT_EXEC = 4,
+};
+
+enum lkl_sched_profile_reason {
+	LKL_SCHED_PROFILE_NON_JUMP_SWITCH,
+	LKL_SCHED_PROFILE_JUMP_SWITCH,
+	LKL_SCHED_PROFILE_REMOTE_JUMP_SWITCH,
+	LKL_SCHED_PROFILE_CPU_SEM_WAIT,
+	LKL_SCHED_PROFILE_CPU_SEM_POST,
+	LKL_SCHED_PROFILE_FAIRNESS_PASS,
+	LKL_SCHED_PROFILE_EXIT_RESCHEDULE,
+	LKL_SCHED_PROFILE_IDLE_ENTRY,
+	LKL_SCHED_PROFILE_TIMER_REPROGRAM,
+	LKL_SCHED_PROFILE_TIMER_WAKE,
+	LKL_SCHED_PROFILE_TIMER_CALLBACK,
+	LKL_SCHED_PROFILE_JMP_BUF_SET,
+	LKL_SCHED_PROFILE_JMP_BUF_LONGJMP,
+};
+
+#ifndef LKL_SCHED_PROFILE_DEFINED
+#define LKL_SCHED_PROFILE_DEFINED
+struct lkl_sched_profile {
+	unsigned long long non_jump_switches;
+	unsigned long long jump_switches;
+	unsigned long long remote_jump_switches;
+	unsigned long long cpu_sem_waits;
+	unsigned long long cpu_sem_posts;
+	unsigned long long fairness_passes;
+	unsigned long long exit_reschedules;
+	unsigned long long idle_entries;
+	unsigned long long timer_reprograms;
+	unsigned long long timer_wakes;
+	unsigned long long timer_callbacks;
+	unsigned long long jmp_buf_sets;
+	unsigned long long jmp_buf_longjmps;
+};
+#endif
+
+enum lkl_host_socket_operation {
+	LKL_HOST_SOCKET_REGISTER_IRQ = 1,
+	LKL_HOST_SOCKET_CREATE,
+	LKL_HOST_SOCKET_CLOSE,
+	LKL_HOST_SOCKET_BIND,
+	LKL_HOST_SOCKET_CONNECT,
+	LKL_HOST_SOCKET_LISTEN,
+	LKL_HOST_SOCKET_ACCEPT,
+	LKL_HOST_SOCKET_GETSOCKNAME,
+	LKL_HOST_SOCKET_GETPEERNAME,
+	LKL_HOST_SOCKET_SENDMSG,
+	LKL_HOST_SOCKET_RECVMSG,
+	LKL_HOST_SOCKET_SHUTDOWN,
+	LKL_HOST_SOCKET_SETSOCKOPT,
+	LKL_HOST_SOCKET_GETSOCKOPT,
+	LKL_HOST_SOCKET_GET_ERROR,
+	LKL_HOST_SOCKET_POLL,
+	LKL_HOST_SOCKET_IOCTL,
+	LKL_HOST_SOCKET_TRACE_COPY,
+};
+
+enum lkl_host_socket_event {
+	LKL_HOST_SOCKET_READABLE = 0x001,
+	LKL_HOST_SOCKET_WRITABLE = 0x004,
+	LKL_HOST_SOCKET_ERROR = 0x008,
+	LKL_HOST_SOCKET_HANGUP = 0x010,
+};
+
+struct lkl_host_socket_request {
+	unsigned long handle;
+	unsigned long result_handle;
+	int family;
+	int type;
+	int protocol;
+	int flags;
+	int result_flags;
+	int events;
+	int backlog;
+	int how;
+	int level;
+	int option_name;
+	unsigned int command;
+	int irq;
+	void *address;
+	unsigned int address_length;
+	void *buffer;
+	unsigned long length;
+	void *option;
+	unsigned int option_length;
+	void *local_address;
+	unsigned int local_address_length;
+	int hoplimit;
+	int tos;		/* IP_RECVTOS: received IP TOS byte, -1 when absent */
+	int traffic_class;	/* IPV6_RECVTCLASS: received traffic class, -1 when absent */
+};
+
+/**
+ * lkl_host_operations - host operations used by the Linux kernel
+ *
+ * These operations must be provided by a host library or by the application
+ * itself.
+ *
+ * @virtio_devices - string containg the list of virtio devices in virtio mmio
+ * command line format. This string is appended to the kernel command line and
+ * is provided here for convenience to be implemented by the host library.
+ *
+ * @print - optional operation that receives console messages
+ *
+ * @panic - called during a kernel panic
+ *
+ * @sem_alloc - allocate a host semaphore an initialize it to count
+ * @sem_free - free a host semaphore
+ * @sem_up - perform an up operation on the semaphore
+ * @sem_down - perform a down operation on the semaphore
+ *
+ * @mutex_alloc - allocate and initialize a host mutex; the recursive parameter
+ * determines if the mutex is recursive or not
+ * @mutex_free - free a host mutex
+ * @mutex_lock - acquire the mutex
+ * @mutex_unlock - release the mutex
+ *
+ * @thread_create - create a new thread and run f(arg) in its context; returns a
+ * thread handle or 0 if the thread could not be created
+ * @thread_detach - on POSIX systems, free up resources held by
+ * pthreads. Noop on Win32.
+ * @thread_exit - terminates the current thread
+ * @thread_join - wait for the given thread to terminate. Returns 0
+ * for success, -1 otherwise
+ * @thread_stack - get the thread stack base and size of the current thread
+ *
+ *
+ * @tls_alloc - allocate a thread local storage key; returns 0 if successful; if
+ * destructor is not NULL it will be called when a thread terminates with its
+ * argument set to the current thread local storage value
+ * @tls_free - frees a thread local storage key; returns 0 if succesful
+ * @tls_set - associate data to the thread local storage key; returns 0 if
+ * successful
+ * @tls_get - return data associated with the thread local storage key or NULL
+ * on error
+ *
+ * @mem_alloc - allocate memory
+ * @mem_free - free memory
+ * @page_alloc - allocate page aligned memory
+ * @page_free - free memory allocated by page_alloc
+ *
+ * @timer_create - allocate a host timer that runs fn() when the timer
+ * fires.
+ * @timer_free - disarms and free the timer
+ * @timer_set_oneshot - arm the timer to fire once, after delta ns.
+ *
+ * @ioremap - searches for an I/O memory region identified by addr and size and
+ * returns a pointer to the start of the address range that can be used by
+ * iomem_access
+ * @iomem_acess - reads or writes to and I/O memory region; addr must be in the
+ * range returned by ioremap
+ *
+ * @jmp_buf_set - runs the give function and setups a jump back point by saving
+ * the context in the jump buffer; jmp_buf_longjmp can be called from the give
+ * function or any callee in that function to return back to the jump back
+ * point
+ *
+ * NOTE: we can't return from jmp_buf_set before calling jmp_buf_longjmp or
+ * otherwise the saved context (stack) is not going to be valid, so we must pass
+ * the function that will eventually call longjmp here
+ *
+ * @jmp_buf_longjmp - perform a jump back to the saved jump buffer
+ *
+ * @memcpy - copy memory
+ * @memset - set memory
+ *
+ * @mmap - map anonymous memory at the given address with the given size and
+ * protection
+ * @munmap - unmap previously mapped memory
+ *
+ * @pci_ops - pointer to PCI host operations
+ */
+/* Scheduling counters of one host thread (see thread_rusage). */
+struct lkl_thread_rusage {
+	unsigned long long nvcsw, nivcsw, minflt, majflt, blocks;
+	unsigned int cpu;	/* CPU the thread ran on at the sample (rdtscp aux) */
+	unsigned int valid;
+};
+
+/* One hosted-alias change: map pages at `va` from the RAM backing at
+ * `pg_off`, or (unmap) drop the mapping. Append-only, replayed in order. */
+
+#define LKL_ALIAS_LOG_MAX 16384UL
+
+struct lkl_host_operations {
+	const char *virtio_devices;
+
+	void (*print)(const char *str, int len);
+	void (*panic)(void);
+
+	struct lkl_sem* (*sem_alloc)(int count);
+	void (*sem_free)(struct lkl_sem *sem);
+	void (*sem_up)(struct lkl_sem *sem);
+	void (*sem_down)(struct lkl_sem *sem);
+
+	struct lkl_mutex *(*mutex_alloc)(int recursive);
+	void (*mutex_free)(struct lkl_mutex *mutex);
+	void (*mutex_lock)(struct lkl_mutex *mutex);
+	void (*mutex_unlock)(struct lkl_mutex *mutex);
+
+	lkl_thread_t (*thread_create)(void (*f)(void *), void *arg);
+	void (*thread_detach)(void);
+	void (*thread_exit)(void);
+	int (*thread_join)(lkl_thread_t tid);
+	lkl_thread_t (*thread_self)(void);
+	int (*thread_equal)(lkl_thread_t a, lkl_thread_t b);
+	void *(*thread_stack)(unsigned long *size);
+
+	struct lkl_tls_key *(*tls_alloc)(void (*destructor)(void *));
+	void (*tls_free)(struct lkl_tls_key *key);
+	int (*tls_set)(struct lkl_tls_key *key, void *data);
+	void *(*tls_get)(struct lkl_tls_key *key);
+
+	void* (*mem_alloc)(unsigned long);
+	void (*mem_free)(void *);
+	void* (*page_alloc)(unsigned long size);
+	void (*page_free)(void *addr, unsigned long size);
+
+	unsigned long long (*time)(void);
+
+	void* (*timer_alloc)(void (*fn)(void));
+	int (*timer_set_oneshot)(void *timer, unsigned long delta);
+	void (*timer_free)(void *timer);
+
+	void* (*ioremap)(long addr, int size);
+	int (*iomem_access)(const volatile void *addr, void *val, int size,
+			    int write);
+
+	void (*jmp_buf_set)(struct lkl_jmp_buf *jmpb, void (*f)(void));
+	void (*jmp_buf_longjmp)(struct lkl_jmp_buf *jmpb, int val);
+
+	void* (*memcpy)(void *dest, const void *src, unsigned long count);
+	void* (*memset)(void *s, int c, unsigned long count);
+	void* (*memmove)(void *dest, const void *src, unsigned long count);
+
+	void* (*mmap)(void *addr, unsigned long size, enum lkl_prot prot);
+	int (*munmap)(void *addr, unsigned long size);
+
+	void (*shmem_init)(unsigned long size);
+	void *(*shmem_mmap)(void *addr, unsigned long pg_off, unsigned long size,
+				enum lkl_prot prot);
+
+	struct lkl_dev_pci_ops *pci_ops;
+
+	/* Optional host lock-order check before every LKL CPU acquisition. */
+	void (*cpu_acquire)(void);
+	/*
+	 * Optional, called on the thread itself right before it sleeps on a lease hand-off semaphore (the lease wait in lkl_cpu_get, the task switch
+	 * wait in __switch_to, the bind wait in thread_bind): the thread is about to wait for a CPU lease that will be handed to it while it is
+	 * asleep, so a host with a priority scheme can arrange its wake priority now, while the thread runs.  No Linux state is touched; the host
+	 * ends whatever it did at the end of the entry (never inside the lease).  NULL = nothing.
+	 */
+	void (*sleep_pri)(int site);	/* site: 1 = the cpu.sem lease wait, 2 = the __switch_to sched_sem wait, 3 = the bind wait (thread_bind) */
+	/* Caller-owned, lock-free host trace; disabled in production kernels. */
+	void (*cpu_lease_trace)(unsigned int operation, lkl_thread_t thread,
+				int pid, const char *comm,
+				unsigned long caller0, unsigned long caller1);
+
+	/* Native VM granule used for hosted aliases; defaults to LKL PAGE_SIZE. */
+	unsigned long (*host_page_size)(void);
+
+	/* Optional, process-global scheduler handoff profiling. */
+	void (*sched_profile_event)(enum lkl_sched_profile_reason reason);
+	int (*sched_profile_snapshot)(struct lkl_sched_profile *profile);
+
+	/* Optional supervisor-owned AF_INET/AF_INET6 socket transport. */
+	void *host_socket_opaque;
+	int (*host_socket)(void *opaque, int operation,
+			   struct lkl_host_socket_request *request);
+
+	/* Optional bounded binary observability transport. */
+	unsigned char observability_run_nonce[16];
+	void *observability_opaque;
+	int (*observability_emit)(void *opaque, const void *record,
+				  unsigned int length);
+
+	/*
+	 * Optional: CPU time consumed by the calling host thread, nanoseconds
+	 * (CLOCK_THREAD_CPUTIME_ID).  Used only by the lease accounting to tell
+	 * a long hold that computed from one whose host thread was preempted.
+	 */
+	unsigned long long (*thread_cputime)(void);
+
+	/*
+	 * Optional (patch 0341): the calling host thread's scheduling counters
+	 * (RUSAGE_THREAD) and the CPU it runs on, for the lease accounting's
+	 * stall classifier.  Returns 0 and fills @out, or -1.
+	 */
+	int (*thread_rusage)(struct lkl_thread_rusage *out);
+
+
+	/*
+	 * Optional: the host's wall clock (CLOCK_REALTIME), nanoseconds since the
+	 * epoch.  When present the guest's persistent clock (boot wall time) is
+	 * taken from it; time() stays the monotonic clock.  Without it the guest
+	 * starts at 1970 + uptime and a guest userspace that validates
+	 * certificates or repository dates (TLS, apt) sees the wrong year.
+	 */
+	unsigned long long (*wall_time)(void);
+
+	/*
+	 * Optional: fill @buf with @len (<= 256) bytes from the host's CSPRNG;
+	 * returns 0, or nonzero if it could not.  Called once from setup_arch()
+	 * to seed the guest's crng (add_bootloader_randomness, which credits the
+	 * entropy): without it the first getrandom() caller before the crng is
+	 * ready runs random.c's try_to_generate_entropy() jitter loop, which on
+	 * this single-CPU kernel holds the CPU lease for seconds.
+	 */
+	int (*random_bytes)(void *buf, unsigned long len);
+
+	/*
+	 * Optional (CONFIG_LKL_EXT_USER_QUARTET kernels only): the start of the
+	 * vmalloc window when the host's RAM mapping is not followed by a window
+	 * the host owns (RAM addressed through a host direct map).  Called once
+	 * from bootmem_init() after RAM is mapped; 0 or no op = RAM end + 8 MiB.
+	 */
+	unsigned long (*vmalloc_base)(unsigned long ram_end);
+};
+
+/**
+ * lkl_init - initializes LKL
+ *
+ * This function needs to be called this before any other LKL function.
+ *
+ * @lkl_ops - pointer to host operations
+ */
+int lkl_init(struct lkl_host_operations *lkl_ops);
+
+/**
+ * lkl_start_kernel - starts the kernel
+ *
+ * @cmd_line - format for command line string that is going to be used to
+ * generate the Linux kernel command line
+ */
+int lkl_start_kernel(const char *cmd_line, ...);
+
+/* Host-owned cpio archive; call before lkl_start_kernel(), retain until it returns. */
+int lkl_set_initrd(const void *data, unsigned long size);
+
+/**
+ * lkl_cleanup - cleanup LKL
+ *
+ * To be called after lkl_sys_shutdown. Once this function is called no more LKL
+ * calls can be made unless @lkl_init is called again.
+ */
+void lkl_cleanup(void);
+
+/**
+ * lkl_is_running - returns 1 if the kernel is currently running
+ */
+int lkl_is_running(void);
+
+/* Shared kernel (docs/SHARED_KERNEL.md): RAM base and the number of logged hosted aliases. */
+int lkl_printf(const char *fmt, ...);
+void lkl_bug(const char *fmt, ...);
+
+#endif

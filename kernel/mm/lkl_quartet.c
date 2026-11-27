@@ -1,0 +1,787 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Linux-side 16 KiB owner allocation and repair for the LKL PS5 projector. */
+#include <linux/gfp.h>
+#include <linux/highmem.h>
+#include <linux/kmsan.h>
+#include <linux/ksm.h>
+#include <linux/memcontrol.h>
+#include <linux/migrate.h>
+#include <linux/mm_inline.h>
+#include <linux/mempolicy.h>
+#include <linux/mm.h>
+#include <linux/mmu_notifier.h>
+#include <linux/oom.h>
+#include <linux/pagemap.h>
+#include <linux/rmap.h>
+#include <linux/swap.h>
+#include <linux/userfaultfd_k.h>
+
+#include <asm/ext_user_mm.h>
+#include <asm/lkl_quartet.h>
+
+#include "internal.h"
+
+static atomic_long_t lkl_quartet_async_eagain;
+static atomic_long_t lkl_quartet_shared_unaligned;
+static atomic_long_t lkl_quartet_shared_mixed;
+static atomic_long_t lkl_quartet_cache_orphans;
+static atomic_long_t lkl_quartet_cache_fallback;
+static atomic_long_t lkl_quartet_recoloured;
+#ifdef CONFIG_LKL_EXT_USER_THP
+static atomic_long_t lkl_quartet_recolour_large_split_ok;
+static atomic_long_t lkl_quartet_recolour_large_split_fail;
+#endif
+/* why the last shared-granule recolour was refused (read out through /proc/lkl_quartet; no printing from the fault path) */
+static atomic_long_t lkl_quartet_refusal[6];	/* why, slot, pfn, folio order, folio index, folio flags */
+
+void lkl_quartet_refusal_get(long out[6])
+{
+	unsigned int i;
+
+	for (i = 0; i < 6; i++)
+		out[i] = atomic_long_read(&lkl_quartet_refusal[i]);
+}
+
+/* A rehome refused while scanning the granule (before any copy or migration): 6 = the vma is PFNMAP/MIXEDMAP/IO/HUGETLB/uffd (flags = vm_flags: a DRM GEM dumb-buffer mapping is VM_MIXEDMAP with special
+ * PTEs, which can neither be copied nor migrated), 7 = a present PTE without a normal page, 8 = DMA-pinned page.  Read out as `recolour_refused why N slot S pfn P ... flags F`. */
+static void lkl_quartet_note_scan(long why, unsigned int slot, unsigned long pfn, unsigned long vm_flags)
+{
+	atomic_long_set(&lkl_quartet_refusal[0], why);
+	atomic_long_set(&lkl_quartet_refusal[1], slot);
+	atomic_long_set(&lkl_quartet_refusal[2], pfn);
+	atomic_long_set(&lkl_quartet_refusal[3], -1L);
+	atomic_long_set(&lkl_quartet_refusal[4], -1L);
+	atomic_long_set(&lkl_quartet_refusal[5], vm_flags);
+}
+
+/* The ERANGE branches of the projection lookup (mm_fault.inc lkl_kernel_lookup_quartet): 9 = a granule mixing hostshm window pages and RAM pages, 10 = a present page that is neither RAM nor a live
+ * window page (pfn outside guest RAM / not pfn_valid), 11 = the granule owner is not 16 KiB-congruent / outside RAM; flags = vm_flags of the slot's vma (0 when unknown). */
+void lkl_quartet_note_lookup(long why, unsigned int slot, unsigned long pfn, unsigned long vm_flags)
+{
+	lkl_quartet_note_scan(why, slot, pfn, vm_flags);
+}
+
+static void lkl_quartet_note_refusal(long why, unsigned int slot, struct folio *folio, struct page *page)
+{
+	atomic_long_set(&lkl_quartet_refusal[0], why);
+	atomic_long_set(&lkl_quartet_refusal[1], slot);
+	atomic_long_set(&lkl_quartet_refusal[2], page ? page_to_pfn(page) : -1L);
+	atomic_long_set(&lkl_quartet_refusal[3], folio ? folio_order(folio) : -1L);
+	atomic_long_set(&lkl_quartet_refusal[4], folio ? (long)folio->index : -1L);
+	atomic_long_set(&lkl_quartet_refusal[5], folio ? (long)folio->flags : 0);
+}
+
+static struct page *lkl_quartet_mark_cache_pages(struct page *pages)
+{
+	unsigned int i;
+
+	if (!pages)
+		return NULL;
+	split_page(pages, LKL_QUARTET_ORDER);
+	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
+		set_page_private(pages + i, 0);
+		SetPageLklQuartet(pages + i);
+	}
+	return pages;
+}
+
+struct page *lkl_quartet_cache_alloc(gfp_t gfp)
+{
+	return lkl_quartet_mark_cache_pages(
+		alloc_pages(gfp, LKL_QUARTET_ORDER));
+}
+
+struct page *lkl_quartet_cache_alloc_mpol(gfp_t gfp,
+	struct mempolicy *mpol, pgoff_t ilx, int nid)
+{
+	return lkl_quartet_mark_cache_pages(alloc_pages_mpol(gfp,
+		LKL_QUARTET_ORDER, mpol, ilx, nid));
+}
+
+void lkl_quartet_cache_remove(struct folio *folio)
+{
+	if (!folio_test_large(folio) && PageLklQuartet(&folio->page)) {
+		ClearPageLklQuartet(&folio->page);
+		atomic_long_inc(&lkl_quartet_cache_orphans);
+	}
+}
+
+void lkl_quartet_count_shared_unaligned(void)
+{
+	atomic_long_inc(&lkl_quartet_shared_unaligned);
+}
+
+void lkl_quartet_count_cache_fallback(void)
+{
+	atomic_long_inc(&lkl_quartet_cache_fallback);
+}
+
+long lkl_quartet_shared_unaligned_count(void)
+{
+	return atomic_long_read(&lkl_quartet_shared_unaligned);
+}
+
+long lkl_quartet_shared_mixed_count(void)
+{
+	return atomic_long_read(&lkl_quartet_shared_mixed);
+}
+
+long lkl_quartet_cache_orphans_count(void)
+{
+	return atomic_long_read(&lkl_quartet_cache_orphans);
+}
+
+long lkl_quartet_recoloured_count(void)
+{
+	return atomic_long_read(&lkl_quartet_recoloured);
+}
+
+#ifdef CONFIG_LKL_EXT_USER_THP
+long lkl_quartet_recolour_large_split_ok_count(void)
+{
+	return atomic_long_read(&lkl_quartet_recolour_large_split_ok);
+}
+
+long lkl_quartet_recolour_large_split_fail_count(void)
+{
+	return atomic_long_read(&lkl_quartet_recolour_large_split_fail);
+}
+#endif
+
+
+long lkl_quartet_cache_fallback_count(void)
+{
+	return atomic_long_read(&lkl_quartet_cache_fallback);
+}
+
+static bool lkl_quartet_vma_eligible(struct vm_area_struct *vma)
+{
+	return vma && !(vma->vm_flags & VM_SHARED) &&
+		vma_is_anonymous(vma) && !userfaultfd_armed(vma);
+}
+
+/*
+ * Populate an entirely empty granule from one buddy owner.  Returning with
+ * handled=false deliberately falls back to the ordinary one-page fault path:
+ * projection-time repair handles allocation failure or a racing neighbour.
+ */
+vm_fault_t lkl_quartet_anon_fault(struct vm_fault *vmf, bool *handled)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	struct mm_struct *mm = vma->vm_mm;
+	unsigned long base = ALIGN_DOWN(vmf->address, LKL_QUARTET_SIZE);
+	struct page *pages, *page[LKL_QUARTET_PAGES] = {};
+	bool install[LKL_QUARTET_PAGES] = {};
+	pte_t *ptep;
+	spinlock_t *ptl;
+	unsigned int i;
+
+	*handled = false;
+	if (!lkl_ext_user_mm_managed(mm) || !lkl_quartet_vma_eligible(vma))
+		return 0;
+
+	ptep = pte_offset_map_lock(mm, vmf->pmd, base, &ptl);
+	if (!ptep)
+		return 0;
+	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
+		if (!pte_none(ptep_get(ptep + i)))
+			break;
+		install[i] = base + i * PAGE_SIZE >= vma->vm_start &&
+			base + i * PAGE_SIZE < vma->vm_end;
+	}
+	pte_unmap_unlock(ptep, ptl);
+	if (i != LKL_QUARTET_PAGES)
+		return 0;
+
+	if (vmf->flags & FAULT_FLAG_VMA_LOCK)
+		return 0;
+	if (anon_vma_prepare(vma)) {
+		*handled = true;
+		return VM_FAULT_OOM;
+	}
+	pages = alloc_pages(GFP_HIGHUSER_MOVABLE | __GFP_ZERO,
+		LKL_QUARTET_ORDER);
+	if (!pages)
+		return 0;
+	split_page(pages, LKL_QUARTET_ORDER);
+	for (i = 0; i < LKL_QUARTET_PAGES; i++)
+		page[i] = pages + i;
+
+	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
+		struct folio *folio;
+
+		if (!install[i])
+			continue;
+		folio = page_folio(page[i]);
+		if (mem_cgroup_charge(folio, mm, GFP_HIGHUSER_MOVABLE))
+			goto release;
+		folio_throttle_swaprate(folio, GFP_HIGHUSER_MOVABLE);
+		__folio_mark_uptodate(folio);
+	}
+
+	ptep = pte_offset_map_lock(mm, vmf->pmd, base, &ptl);
+	if (!ptep)
+		goto release;
+	for (i = 0; i < LKL_QUARTET_PAGES; i++)
+		if (!pte_none(ptep_get(ptep + i)))
+			break;
+	if (i != LKL_QUARTET_PAGES) {
+		pte_unmap_unlock(ptep, ptl);
+		goto release;
+	}
+	if (check_stable_address_space(mm)) {
+		pte_unmap_unlock(ptep, ptl);
+		goto release;
+	}
+
+	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
+		unsigned long address = base + i * PAGE_SIZE;
+		struct folio *folio;
+		pte_t entry;
+
+		if (!install[i])
+			continue;
+		folio = page_folio(page[i]);
+		entry = pte_mkyoung(mk_pte(page[i], vma->vm_page_prot));
+		if (vma->vm_flags & VM_WRITE)
+			entry = pte_mkwrite(pte_mkdirty(entry), vma);
+		add_mm_counter(mm, MM_ANONPAGES, 1);
+		folio_add_new_anon_rmap(folio, vma, address, RMAP_EXCLUSIVE);
+		folio_add_lru_vma(folio, vma);
+		set_pte_at(mm, address, ptep + i, entry);
+		update_mmu_cache(vma, address, ptep + i);
+		page[i] = NULL; /* the installed PTE owns the allocation reference */
+	}
+	pte_unmap_unlock(ptep, ptl);
+	for (i = 0; i < LKL_QUARTET_PAGES; i++)
+		if (page[i])
+			put_page(page[i]);
+	*handled = true;
+	return 0;
+
+release:
+	for (i = 0; i < LKL_QUARTET_PAGES; i++)
+		if (page[i])
+			put_page(page[i]);
+	return 0;
+}
+
+struct lkl_quartet_slot {
+	struct vm_area_struct *vma;
+	struct page *old_page;
+	struct page *new_page;
+	pte_t old_pte;
+	bool present;
+	bool installed;
+	bool shared;	/* slot of a MAP_SHARED vma: its page belongs to the file/object and can only be MIGRATED */
+	bool moved;	/* its page was migrated onto the new owner block: nothing left to copy */
+};
+
+static int lkl_quartet_get_pmd(struct mm_struct *mm, unsigned long base,
+	pmd_t **out)
+{
+	pgd_t *pgd = pgd_offset(mm, base);
+	p4d_t *p4d;
+	pud_t *pud;
+	pmd_t *pmd;
+
+	if (pgd_none(*pgd) || pgd_bad(*pgd))
+		return -ENOENT;
+	p4d = p4d_offset(pgd, base);
+	if (p4d_none(*p4d) || p4d_bad(*p4d))
+		return -ENOENT;
+	pud = pud_offset(p4d, base);
+	if (pud_none(*pud) || pud_bad(*pud) || !pud_present(*pud))
+		return -ENOENT;
+	pmd = pmd_offset(pud, base);
+	if (pmd_none(*pmd) || pmd_bad(*pmd) || !pmd_present(*pmd))
+		return -ENOENT;
+	*out = pmd;
+	return 0;
+}
+
+/*
+ * A SHARED granule cannot be re-homed by copying (the pages belong to the file/object), so its page-cache pages are MIGRATED onto one fresh 16 KiB owner,
+ * each into the slot of its own file colour (folio->index & 3).  This is what a cache page needs when it was not allocated from a quartet owner (an order-2
+ * allocation fallback, or the later pages of a file that was written page by page: lkl_filemap_alloc_quartet cannot take a block whose earlier slots already
+ * exist) and is later mapped MAP_SHARED.  Everything else (rmap, other mappers' PTEs, dirty/writeback state, the page cache entries) is Linux's own migration.
+ */
+struct lkl_quartet_recolour {
+	struct page *block;
+	unsigned int used;
+};
+
+static struct folio *lkl_quartet_recolour_alloc(struct folio *src,
+	unsigned long private)
+{
+	struct lkl_quartet_recolour *rc = (struct lkl_quartet_recolour *)private;
+	unsigned int i = src->index & (LKL_QUARTET_PAGES - 1);
+
+	if (rc->used & BIT(i))
+		return NULL;
+	rc->used |= BIT(i);
+	return page_folio(rc->block + i);
+}
+
+static void lkl_quartet_recolour_put(struct folio *dst, unsigned long private)
+{
+	struct lkl_quartet_recolour *rc = (struct lkl_quartet_recolour *)private;
+
+	rc->used &= ~BIT(&dst->page - rc->block);	/* kept for the retry: the block page is not freed */
+}
+
+/*
+ * The SHARED slots of a granule are migrated onto a fresh aligned owner block (*blockp); the other present slots (private or anonymous: copied by the
+ * caller into the same block) keep their block pages.  A granule may mix both: a MAP_SHARED file mapping ends inside a granule whose other slots belong to
+ * an anonymous neighbour (P3-9: a 2-page file mapping next to an anonymous page).  Moved slots are left with moved = true, present = false.
+ */
+static int lkl_quartet_recolour_shared(struct lkl_quartet_slot *slots,
+	struct page **blockp)
+{
+	struct lkl_quartet_recolour rc = {};
+	LIST_HEAD(list);
+	unsigned int i, succeeded = 0, moved = 0;
+	int error = 0;
+
+	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
+		struct folio *folio;
+
+		if (!slots[i].present || !slots[i].shared)
+			continue;
+		if (!slots[i].old_page) {
+			lkl_quartet_note_refusal(1, i, NULL, NULL);
+			return -EOPNOTSUPP;
+		}
+		folio = page_folio(slots[i].old_page);
+		if (folio_test_anon(folio) || folio_test_large(folio) ||
+		    !folio->mapping ||
+		    (folio->index & (LKL_QUARTET_PAGES - 1)) != i) {
+			lkl_quartet_note_refusal(folio_test_anon(folio) ? 2 :
+				folio_test_large(folio) ? 3 : !folio->mapping ? 4 : 5,
+				i, folio, slots[i].old_page);
+			return -EOPNOTSUPP;
+		}
+		/* The CPU lease is held: a writer needed to unlock this folio
+		 * cannot run while we wait.  Retry on a later native fault.
+		 */
+		if (folio_test_locked(folio) || folio_test_writeback(folio)) {
+			atomic_long_inc(&lkl_quartet_async_eagain);
+			return -EAGAIN;
+		}
+	}
+	rc.block = lkl_quartet_cache_alloc(GFP_HIGHUSER_MOVABLE);
+	if (!rc.block)
+		return -ENOMEM;
+	lru_add_drain();			/* a freshly added cache page may still sit in this CPU's LRU batch: folio_isolate_lru would refuse it */
+
+	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
+		struct folio *folio;
+
+		if (!slots[i].present || !slots[i].shared)
+			continue;
+		folio = page_folio(slots[i].old_page);
+		if (!folio_isolate_lru(folio)) {
+			error = -EAGAIN;
+			break;
+		}
+		list_add_tail(&folio->lru, &list);
+		node_stat_mod_folio(folio, NR_ISOLATED_ANON + folio_is_file_lru(folio),
+				    folio_nr_pages(folio));
+		/* isolation holds its own reference; ours would make every migration attempt see an elevated count */
+		folio_put(folio);
+		slots[i].old_page = NULL;
+		moved |= BIT(i);
+	}
+	if (!error && !list_empty(&list)) {
+		int left = migrate_pages(&list, lkl_quartet_recolour_alloc,
+			lkl_quartet_recolour_put, (unsigned long)&rc, MIGRATE_ASYNC,
+			MR_SYSCALL, &succeeded);
+
+		if (left < 0)
+			error = left == -ENOMEM ? -ENOMEM : -EAGAIN;
+		else if (left)
+			error = -EAGAIN;
+	}
+	if (!list_empty(&list))
+		putback_movable_pages(&list);
+	if (error == -EAGAIN)
+		atomic_long_inc(&lkl_quartet_async_eagain);
+	if (error) {
+		for (i = 0; i < LKL_QUARTET_PAGES; i++) {
+			if (rc.used & BIT(i))
+				continue;
+			ClearPageLklQuartet(rc.block + i);
+			put_page(rc.block + i);
+		}
+		return error;
+	}
+	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
+		if (moved & BIT(i)) {
+			slots[i].moved = true;
+			slots[i].present = false;
+		} else {
+			ClearPageLklQuartet(rc.block + i);	/* an anonymous page of the new owner, not a cache page */
+		}
+	}
+	atomic_long_inc(&lkl_quartet_recoloured);
+	*blockp = rc.block;
+	return 0;
+}
+
+#ifdef CONFIG_LKL_EXT_USER_THP
+/*
+ * A split PMD can still reference one large shmem or file-cache folio from
+ * its PTEs.  If other mappings now occupy the same native granule, split
+ * that folio before migrating its shared base pages into a quartet.
+ * Caller holds mmap_lock for read and quartet_lock, but neither a PTL nor
+ * projection_lock.
+ *
+ * Return 1 to rescan (all scan references were dropped), 0 if no large
+ * shared folio exists, -EAGAIN for a locked/writeback folio or a transient
+ * split race, and -EOPNOTSUPP when a pinned or unsupported folio cannot
+ * split.  The CPU lease is held: never wait for the folio lock.  Keep
+ * exactly one pin while split_folio() unmaps its PTEs.
+ */
+static int lkl_quartet_split_large_shared(struct lkl_quartet_slot *slots)
+{
+	unsigned int i, j;
+	struct folio *folio;
+	int error;
+
+	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
+		if (!slots[i].shared || !slots[i].old_page)
+			continue;
+		folio = page_folio(slots[i].old_page);
+		if (!folio_test_large(folio))
+			continue;
+
+		folio_get(folio);
+		for (j = 0; j < LKL_QUARTET_PAGES; j++) {
+			if (!slots[j].old_page)
+				continue;
+			put_page(slots[j].old_page);
+			slots[j].old_page = NULL;
+		}
+		if (!folio_trylock(folio)) {
+			atomic_long_inc(&lkl_quartet_async_eagain);
+			folio_put(folio);
+			return -EAGAIN;
+		}
+		if (folio_test_writeback(folio)) {
+			atomic_long_inc(&lkl_quartet_async_eagain);
+			folio_unlock(folio);
+			folio_put(folio);
+			return -EAGAIN;
+		}
+		if (!folio_test_large(folio)) {
+			folio_unlock(folio);
+			folio_put(folio);
+			return 1;
+		}
+		error = split_folio(folio);
+		folio_unlock(folio);
+		folio_put(folio);
+		if (error) {
+			atomic_long_inc(&lkl_quartet_recolour_large_split_fail);
+			if (error == -EAGAIN) {
+				atomic_long_inc(&lkl_quartet_async_eagain);
+				return -EAGAIN;
+			}
+			return -EOPNOTSUPP;
+		}
+		atomic_long_inc(&lkl_quartet_recolour_large_split_ok);
+		return 1;
+	}
+	return 0;
+}
+#endif
+
+/* mmap_lock is held for read; projection_lock is not held. */
+int lkl_quartet_rehome(struct mm_struct *mm, unsigned long address)
+{
+	struct lkl_quartet_slot slots[LKL_QUARTET_PAGES] = {};
+	unsigned long base = ALIGN_DOWN(address, LKL_QUARTET_SIZE);
+	struct mmu_notifier_range range;
+	struct page *block = NULL;
+	pmd_t *pmd;
+	pte_t *ptep;
+	spinlock_t *ptl;
+	unsigned long owner = 0;
+	unsigned int i, present = 0;
+	bool direct = true, invalidating = false, shared = false;
+	int error;
+
+	if (!lkl_ext_user_mm_managed(mm))
+		return -EINVAL;
+	lkl_ext_user_quartet_lock(mm);
+#ifdef CONFIG_LKL_EXT_USER_THP
+rescan:
+	;
+#endif
+	error = lkl_quartet_get_pmd(mm, base, &pmd);
+	if (error == -ENOENT) {
+		error = 0;
+		goto out_unlock;
+	}
+	if (error)
+		goto out_unlock;
+#ifdef CONFIG_LKL_EXT_USER_THP
+	{
+		pmd_t entry = pmdp_get_lockless(pmd);
+
+		/* A transient invalid leaf owns its folio but cannot be mapped.
+		 * Never descend any PMD leaf as though it were a PTE table.
+		 */
+		if (pmd_leaf(entry)) {
+			error = (pmd_val(entry) & _PAGE_PRESENT) ? 0 : -EAGAIN;
+			goto out_unlock;
+		}
+	}
+#endif
+	ptep = pte_offset_map_lock(mm, pmd, base, &ptl);
+	if (!ptep) {
+		error = -EAGAIN;
+		goto out_unlock;
+	}
+	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
+		unsigned long slot = base + i * PAGE_SIZE;
+		unsigned long pfn, candidate;
+		pte_t entry = ptep_get(ptep + i);
+		struct vm_area_struct *vma;
+		struct page *page;
+
+		slots[i].old_pte = entry;
+		if (!pte_present(entry))
+			continue;
+		slots[i].present = true;
+		present++;
+		pfn = pte_pfn(entry);
+		candidate = pfn >= i ? pfn - i : ~0UL;
+		if (present == 1)
+			owner = candidate;
+		if ((candidate & (LKL_QUARTET_PAGES - 1)) || candidate != owner)
+			direct = false;
+
+		vma = vma_lookup(mm, slot);
+		if (!vma || (vma->vm_flags & (VM_PFNMAP | VM_MIXEDMAP |
+			VM_IO | VM_HUGETLB)) || userfaultfd_armed(vma)) {
+			lkl_quartet_note_scan(6, i, pfn, vma ? vma->vm_flags : 0);
+			error = -EOPNOTSUPP;
+			goto scan_fail;
+		}
+		slots[i].vma = vma;
+		if (vma->vm_flags & (VM_SHARED | VM_MAYSHARE)) {
+			shared = true;
+			slots[i].shared = true;
+		}
+		page = vm_normal_page(vma, slot, entry);
+		if (!page && !is_zero_pfn(pfn)) {
+			lkl_quartet_note_scan(7, i, pfn, vma->vm_flags);
+			error = -EOPNOTSUPP;
+			goto scan_fail;
+		}
+		if (page && folio_maybe_dma_pinned(page_folio(page))) {
+			lkl_quartet_note_scan(8, i, pfn, vma->vm_flags);
+			error = -EOPNOTSUPP;
+			goto scan_fail;
+		}
+		if (page) {
+			get_page(page);
+			slots[i].old_page = page;
+		}
+	}
+	pte_unmap_unlock(ptep, ptl);
+	if (!present || direct) {
+		error = 0;
+		goto release_sources;
+	}
+#ifdef CONFIG_LKL_EXT_USER_THP
+	if (shared) {
+		error = lkl_quartet_split_large_shared(slots);
+		if (error < 0)
+			goto out_unlock;
+		if (error) {
+			memset(slots, 0, sizeof(slots));
+			owner = 0;
+			present = 0;
+			direct = true;
+			shared = false;
+			goto rescan;
+		}
+	}
+#endif
+	if (shared) {
+		unsigned int rest = 0;
+
+		error = lkl_quartet_recolour_shared(slots, &block);
+		if (error) {
+			if (error == -EOPNOTSUPP)
+				atomic_long_inc(&lkl_quartet_shared_mixed);
+			goto release_sources;
+		}
+		for (i = 0; i < LKL_QUARTET_PAGES; i++)
+			rest += slots[i].present;
+		if (!rest) {			/* only shared slots: moved, the other block pages go back */
+			for (i = 0; i < LKL_QUARTET_PAGES; i++)
+				if (!slots[i].moved)
+					put_page(block + i);
+			goto release_sources;
+		}
+	}
+
+	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
+		if (slots[i].present && anon_vma_prepare(slots[i].vma)) {
+			error = -ENOMEM;
+			goto release_sources;
+		}
+	}
+	if (!block) {
+		block = alloc_pages(GFP_HIGHUSER_MOVABLE, LKL_QUARTET_ORDER);
+		if (!block) {
+			error = -ENOMEM;
+			goto release_sources;
+		}
+		split_page(block, LKL_QUARTET_ORDER);
+	}
+	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
+		struct folio *folio;
+
+		if (slots[i].moved)		/* its page was migrated into the block and is owned by the page cache */
+			continue;
+		slots[i].new_page = block + i;
+		if (!slots[i].present)
+			continue;
+		folio = page_folio(slots[i].new_page);
+		error = mem_cgroup_charge(folio, mm, GFP_HIGHUSER_MOVABLE);
+		if (error) {
+			error = -ENOMEM;
+			goto release_new;
+		}
+		folio_throttle_swaprate(folio, GFP_HIGHUSER_MOVABLE);
+	}
+
+	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, mm, base,
+		base + LKL_QUARTET_SIZE);
+	mmu_notifier_invalidate_range_start(&range);
+	invalidating = true;
+
+	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
+		unsigned long slot = base + i * PAGE_SIZE;
+		struct folio *folio;
+
+		if (!slots[i].present)
+			continue;
+		folio = page_folio(slots[i].new_page);
+		if (slots[i].old_page) {
+			if (copy_mc_user_highpage(slots[i].new_page,
+					slots[i].old_page, slot, slots[i].vma)) {
+				error = -EHWPOISON;
+				goto invalidate_end;
+			}
+			kmsan_copy_page_meta(slots[i].new_page, slots[i].old_page);
+		} else {
+			clear_user_highpage(slots[i].new_page, slot);
+		}
+		__folio_mark_uptodate(folio);
+	}
+
+	error = lkl_quartet_get_pmd(mm, base, &pmd);
+	if (error) {
+		error = -EAGAIN;
+		goto invalidate_end;
+	}
+	ptep = pte_offset_map_lock(mm, pmd, base, &ptl);
+	if (!ptep) {
+		error = -EAGAIN;
+		goto invalidate_end;
+	}
+	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
+		if (slots[i].moved)	/* its PTE was rewritten by the migration itself */
+			continue;
+		if (!pte_same(ptep_get(ptep + i), slots[i].old_pte)) {
+			error = -EAGAIN;
+			goto commit_fail;
+		}
+		if (slots[i].old_page &&
+		    folio_maybe_dma_pinned(page_folio(slots[i].old_page))) {
+			error = -EOPNOTSUPP;
+			goto commit_fail;
+		}
+	}
+
+	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
+		struct vm_area_struct *vma = slots[i].vma;
+		struct page *old = slots[i].old_page;
+		struct page *page = slots[i].new_page;
+		struct folio *folio, *old_folio;
+		unsigned long slot = base + i * PAGE_SIZE;
+		pte_t entry;
+
+		if (!slots[i].present)
+			continue;
+		folio = page_folio(page);
+		flush_cache_page(vma, slot, pte_pfn(slots[i].old_pte));
+		ptep_clear_flush(vma, slot, ptep + i);
+		if (old) {
+			old_folio = page_folio(old);
+			folio_remove_rmap_pte(old_folio, old, vma);
+			if (!folio_test_anon(old_folio)) {
+				dec_mm_counter(mm, mm_counter_file(old_folio));
+				inc_mm_counter(mm, MM_ANONPAGES);
+			}
+		} else {
+			ksm_might_unmap_zero_page(mm, slots[i].old_pte);
+			inc_mm_counter(mm, MM_ANONPAGES);
+		}
+		folio_add_new_anon_rmap(folio, vma, slot, RMAP_EXCLUSIVE);
+		folio_add_lru_vma(folio, vma);
+		entry = mk_pte(page, vma->vm_page_prot);
+		if (pte_young(slots[i].old_pte))
+			entry = pte_mkyoung(entry);
+		if (pte_dirty(slots[i].old_pte))
+			entry = pte_mkdirty(entry);
+		if (pte_write(slots[i].old_pte) ||
+		    ((vma->vm_flags & (VM_WRITE | VM_SHARED)) == VM_WRITE))
+			entry = pte_mkwrite(pte_mkdirty(entry), vma);
+		if (pte_soft_dirty(slots[i].old_pte))
+			entry = pte_mksoft_dirty(entry);
+		if (pte_uffd_wp(slots[i].old_pte))
+			entry = pte_mkuffd_wp(entry);
+		set_pte_at(mm, slot, ptep + i, entry);
+		slots[i].installed = true;
+	}
+	error = 0;
+commit_fail:
+	pte_unmap_unlock(ptep, ptl);
+
+invalidate_end:
+	mmu_notifier_invalidate_range_end(&range);
+	invalidating = false;
+release_new:
+	for (i = 0; i < LKL_QUARTET_PAGES; i++)
+		if (slots[i].new_page && !slots[i].installed)
+			put_page(slots[i].new_page);
+release_sources:
+	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
+		if (!slots[i].old_page)
+			continue;
+		if (slots[i].installed) {
+			free_swap_cache(page_folio(slots[i].old_page));
+			folio_put(page_folio(slots[i].old_page));
+		}
+		folio_put(page_folio(slots[i].old_page));
+	}
+out_unlock:
+	if (invalidating)
+		mmu_notifier_invalidate_range_end(&range);
+	lkl_ext_user_quartet_unlock(mm);
+	return error;
+
+scan_fail:
+	pte_unmap_unlock(ptep, ptl);
+	goto release_sources;
+}
+long lkl_quartet_async_eagain_count(void)
+{
+	return atomic_long_read(&lkl_quartet_async_eagain);
+}

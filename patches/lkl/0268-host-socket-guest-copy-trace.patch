@@ -1,0 +1,55 @@
+From: Trace guest host-socket copies at their LKL iterator boundaries
+Subject: [PATCH] lkl: expose guest host-socket copy-in and copy-out to host diagnostics
+
+The native socket callback receives only the kernel's bounce buffer. Report
+successful guest iterator copies through an optional host operation so a
+bounded host tracer can compare guest and native payload bytes on the same
+socket. Backends that do not implement the trace operation may reject it;
+that does not change the socket syscall result.
+
+--- a/arch/lkl/include/uapi/asm/host_ops.h
++++ b/arch/lkl/include/uapi/asm/host_ops.h
+@@ -137,6 +137,7 @@ enum lkl_host_socket_operation {
+ 	LKL_HOST_SOCKET_GET_ERROR,
+ 	LKL_HOST_SOCKET_POLL,
+ 	LKL_HOST_SOCKET_IOCTL,
++	LKL_HOST_SOCKET_TRACE_COPY,
+ };
+ 
+ enum lkl_host_socket_event {
+--- a/arch/lkl/kernel/host_socket.c
++++ b/arch/lkl/kernel/host_socket.c
+@@ -406,6 +406,12 @@ static int host_sendmsg(struct socket *sock, struct msghdr *message,
+ 	iov_iter_revert(&message->msg_iter, length);
+ 	request.buffer = buffer;
+ 	request.length = length;
++	{
++		struct lkl_host_socket_request copy = request;
++
++		copy.events = 1; /* guest copy-in */
++		(void)host_call(LKL_HOST_SOCKET_TRACE_COPY, &copy);
++	}
+ 	for (;;) {
+ 		result = host_call(LKL_HOST_SOCKET_SENDMSG, &request);
+ 		if (result != -EAGAIN || (message->msg_flags & MSG_DONTWAIT))
+@@ -455,7 +461,20 @@ static int host_recvmsg(struct socket *sock, struct msghdr *message,
+ 	}
+ 	if (result > 0 && copy_to_iter(buffer, min_t(size_t, result, length),
+ 	    &message->msg_iter) != min_t(size_t, result, length))
+ 		result = -EFAULT;
++	if (result >= 0) {
++		struct lkl_host_socket_request copy = {
++			.handle = request.handle,
++			.address = request.address,
++			.address_length = request.address_length,
++			.buffer = buffer,
++			.length = min_t(size_t, result, length),
++			.option_length = result,
++			.events = 2, /* guest copy-out */
++		};
++
++		(void)host_call(LKL_HOST_SOCKET_TRACE_COPY, &copy);
++	}
+ 	if (result >= 0) {
+ 		message->msg_namelen = request.address_length;
+ 		message->msg_flags = request.result_flags;

@@ -1,0 +1,1352 @@
+// SPDX-License-Identifier: GPL-2.0
+#include <linux/atomic.h>
+#include <asm/sigstat.h>
+#include <linux/audit.h>
+#include <linux/errno.h>
+#include <linux/file.h>
+#include <linux/fdtable.h>
+#include <linux/irqflags.h>
+#include <linux/kernel_stat.h>
+#include <linux/kernel.h>
+#include <linux/ptrace.h>
+#include <linux/sched.h>
+#include <linux/sched/signal.h>
+#include <linux/seccomp.h>
+#include <linux/signal.h>
+#include <linux/syscalls.h>
+#include <linux/spinlock.h>
+#include <linux/uaccess.h>
+#include <linux/workqueue.h>
+#include <trace/events/syscalls.h>
+
+#include <asm/cpu.h>
+#include <asm/vcpu.h>
+#include <asm/external_tasks.h>
+#include <asm/ext_user.h>
+#include <asm/ext_user_cpu_held.h>
+#include <asm/ext_user_mm.h>
+#include <asm/host_ops.h>
+#include <asm/processor.h>
+#include <asm/sched.h>
+#include <asm/syscall.h>
+#include <asm/syscalls.h>
+
+#include "layout.h"
+#include "ldt.h"
+#include "xstate.h"
+#include "ia32.h"
+#include "../ident_gate.h"
+#include "../observability_internal.h"
+
+/*
+ * The -EIO diagnostics of this file are counted (and, where the lease is held, recorded for a deferred print), never printed from the entry path:
+ * diag_log.h explains the rules.
+ */
+#define LKL_DIAG_PRINTK(...)	pr_emerg(__VA_ARGS__)
+#include "diag_log.h"
+
+static struct lkl_diag_ring lkl_diag_ring;
+static DEFINE_RAW_SPINLOCK(lkl_diag_lock);
+/* Plain u64, __atomic_* at every access: lkl_ext_diag_count() runs WITHOUT the CPU lease (the -EIO paths) and SNAPSHOT ext-user reads them lease-free; atomic64_t is the generic UP
+ * version (local_irq_save/restore of the one global irqs_enabled flag) and would flip it under the lease holder (check_irqs_on BUG; KPI 'Host-called Linux helpers'). */
+static u64 lkl_diag_count[LKL_DIAG_STAGES];
+static u64 lkl_diag_last_nr[LKL_DIAG_STAGES], lkl_diag_last_result[LKL_DIAG_STAGES];
+
+/* The work item: process context, outside any lease hold. */
+static void lkl_diag_work_fn(struct work_struct *work)
+{
+	static struct lkl_diag_rec rec;	/* a work item never runs concurrently with itself */
+	unsigned long flags;
+
+	for (;;) {
+		int more;
+
+		raw_spin_lock_irqsave(&lkl_diag_lock, flags);
+		more = lkl_diag_ring_pop(&lkl_diag_ring, &rec);
+		raw_spin_unlock_irqrestore(&lkl_diag_lock, flags);
+		if (!more)
+			return;
+		if (!printk_ratelimit()) {
+			raw_spin_lock_irqsave(&lkl_diag_lock, flags);
+			__atomic_store_n(&lkl_diag_ring.suppressed, lkl_diag_ring.suppressed + 1, __ATOMIC_RELAXED);	/* under the ring lock; read lock-free by the snapshot */
+			raw_spin_unlock_irqrestore(&lkl_diag_lock, flags);
+			continue;
+		}
+		lkl_diag_rec_emit(&rec);
+	}
+}
+static DECLARE_WORK(lkl_diag_work, lkl_diag_work_fn);
+
+/* Any context, lease or not: a counter and the last event's syscall number / result.  No Linux state is touched. */
+static void lkl_ext_diag_count(u32 stage, u64 nr, s64 result)
+{
+	__atomic_add_fetch(&lkl_diag_count[stage], 1, __ATOMIC_RELAXED);
+	__atomic_store_n(&lkl_diag_last_nr[stage], nr, __ATOMIC_RELAXED);
+	__atomic_store_n(&lkl_diag_last_result[stage], (u64)result, __ATOMIC_RELAXED);
+}
+
+/* Lease held (task context): the counter plus one record for the deferred printer. */
+static void lkl_ext_diag_record(u32 stage, struct task_struct *task, s64 result, s64 action)
+{
+	struct lkl_diag_rec rec = {
+		.syscall = (unsigned long)task->thread.regs.orig_ax, .result = result, .action = action,
+		.pid = task_pid_vnr(task), .stage = stage,
+	};
+	unsigned long flags;
+	int stored;
+
+	lkl_ext_diag_count(stage, rec.syscall, result);
+	raw_spin_lock_irqsave(&lkl_diag_lock, flags);
+	stored = lkl_diag_ring_push(&lkl_diag_ring, &rec);
+	raw_spin_unlock_irqrestore(&lkl_diag_lock, flags);
+	if (stored)
+		schedule_work(&lkl_diag_work);
+}
+
+/*
+ * SNAPSHOT ext-user (core/entry/snap_kernel.c): out[0..3] = -EIO count per stage, out[4..7] = syscall number of the last event per stage,
+ * out[8..11] = its result, out[12] = records lost (ring full), out[13] = records skipped by printk_ratelimit().
+ */
+int lkl_ext_user_entry_diag_snapshot(u64 *out)
+{
+	u32 i;
+
+	if (!out)
+		return -EINVAL;
+	for (i = 0; i < LKL_DIAG_STAGES; i++) {
+		out[i] = __atomic_load_n(&lkl_diag_count[i], __ATOMIC_RELAXED);
+		out[4 + i] = __atomic_load_n(&lkl_diag_last_nr[i], __ATOMIC_RELAXED);
+		out[8 + i] = __atomic_load_n(&lkl_diag_last_result[i], __ATOMIC_RELAXED);
+	}
+	/* Lease-free: no ring lock (a raw_spin_lock_irqsave flips irqs_enabled).  The two counters are aligned u64 words written under the lock by the lease holder. */
+	out[12] = __atomic_load_n(&lkl_diag_ring.drops, __ATOMIC_RELAXED);
+	out[13] = __atomic_load_n(&lkl_diag_ring.suppressed, __ATOMIC_RELAXED);
+	return 0;
+}
+
+#define LKL_X64_NR_SYSCALLS 463U
+#define LKL_X64_NR_MMAP 9U
+#define LKL_X64_NR_MUNMAP 11U
+#define LKL_X64_NR_MREMAP 25U
+#define LKL_X64_NR_MSYNC 26U
+#define LKL_X64_NR_FSYNC 74U
+#define LKL_X64_NR_FDATASYNC 75U
+#define LKL_X64_NR_RT_SIGRETURN 15U
+#define LKL_X64_NR_EXIT 60U
+#define LKL_X64_NR_ARCH_PRCTL 158U
+#define LKL_X64_NR_SYNC 162U
+#define LKL_X64_NR_EXIT_GROUP 231U
+#define LKL_X64_NR_SYNCFS 306U
+
+#define LKL_X64_ARCH_SET_GS 0x1001
+#define LKL_X64_ARCH_SET_FS 0x1002
+#define LKL_X64_ARCH_GET_FS 0x1003
+#define LKL_X64_ARCH_GET_GS 0x1004
+#define LKL_X64_ARCH_GET_CPUID 0x1011
+#define LKL_X64_ARCH_SET_CPUID 0x1012
+
+#define LKL_X64_XFEATURE_FPSSE 3ULL
+#define LKL_X64_FXSAVE_SIZE 512U
+#define LKL_X64_XSAVE_MIN_SIZE 576U
+#define LKL_X64_XSAVE_HEADER_OFFSET 512U
+#define LKL_X64_MXCSR_OFFSET 24U
+#define LKL_X64_MXCSR_MASK_OFFSET 28U
+#define LKL_X64_FCW_OFFSET 0U
+#define LKL_X64_MXCSR_DEFAULT 0x1f80U
+#define LKL_X64_MXCSR_MASK_DEFAULT 0x0000ffbfU
+#define LKL_X64_FCW_DEFAULT 0x037fU
+
+struct lkl_x64_xsave_header {
+	u64 xstate_bv;
+	u64 xcomp_bv;
+	u64 reserved[6];
+};
+
+typedef long (*lkl_x64_syscall_fn)(unsigned long, unsigned long,
+	unsigned long, unsigned long, unsigned long, unsigned long);
+
+static long lkl_x64_unsupported(unsigned long a0, unsigned long a1,
+	unsigned long a2, unsigned long a3, unsigned long a4, unsigned long a5)
+{
+	return -ENOSYS;
+}
+
+static long lkl_x64_arch_prctl(unsigned long code, unsigned long address,
+	unsigned long a2, unsigned long a3, unsigned long a4, unsigned long a5)
+{
+	struct thread_struct *thread = &current->thread;
+
+	switch (code) {
+	case LKL_X64_ARCH_SET_FS:
+		thread->fs_base = address;
+		thread->fs_sel = 0;	/* Linux: setting the base selects base-driven mode (fsindex = 0) */
+		return 0;
+	case LKL_X64_ARCH_SET_GS:
+		thread->gs_base = address;
+		thread->gs_sel = 0;
+		return 0;
+	case LKL_X64_ARCH_GET_FS:
+		return put_user(thread->fs_base, (u64 __user *)address);
+	case LKL_X64_ARCH_GET_GS:
+		return put_user(thread->gs_base, (u64 __user *)address);
+	case LKL_X64_ARCH_GET_CPUID:
+		return 1;	/* CPUID is never faulting here: arch/x86 get_cpuid_mode() = !TIF_NOCPUID */
+	case LKL_X64_ARCH_SET_CPUID:
+		/* arch/x86 set_cpuid_mode(): -ENODEV when the CPU has no CPUID faulting.  The guest's CPUID executes natively and FreeBSD has no per-thread CPUID faulting
+		 * (MSR_MISC_FEATURES_ENABLES would have to follow every context switch), so this is the CPU-without-the-feature answer. */
+		return -ENODEV;
+	default:
+		return -EINVAL;
+	}
+}
+
+static long lkl_x64_mmap(unsigned long address, unsigned long length,
+	unsigned long prot, unsigned long flags, unsigned long fd,
+	unsigned long offset)
+{
+	if (offset & ~PAGE_MASK)
+		return -EINVAL;
+	return sys_mmap_pgoff(address, length, prot, flags, fd,
+			      offset >> PAGE_SHIFT);
+}
+
+static long lkl_x64_rt_sigreturn(unsigned long a0, unsigned long a1,
+	unsigned long a2, unsigned long a3, unsigned long a4, unsigned long a5)
+{
+	return lkl_ext_user_rt_sigreturn(current->thread.ext_user_task,
+		(struct lkl_ext_user_regs *)&current->thread.regs);
+}
+
+static long lkl_x64_alarm(unsigned long seconds, unsigned long a1,
+	unsigned long a2, unsigned long a3, unsigned long a4, unsigned long a5)
+{
+	(void)a1;
+	(void)a2;
+	(void)a3;
+	(void)a4;
+	(void)a5;
+	return lkl_task_alarm((unsigned int)seconds);
+}
+
+/* Architecture-only x86 calls have no meaningful LKL/FreeBSD operation. */
+#define sys_modify_ldt lkl_x64_modify_ldt
+#define sys_iopl lkl_x64_iopl
+#define sys_ioperm lkl_x64_ioperm
+#define sys_arch_prctl lkl_x64_arch_prctl
+#undef sys_alarm
+#define sys_alarm lkl_x64_alarm
+#undef sys_mmap
+#define sys_mmap lkl_x64_mmap
+#undef sys_rt_sigreturn
+#define sys_rt_sigreturn lkl_x64_rt_sigreturn
+/* The CPUs the guest reports are the host's (asm/vcpu.h), not Linux's one. */
+#define sys_sched_getaffinity lkl_sys_sched_getaffinity
+#define sys_sched_setaffinity lkl_sys_sched_setaffinity
+#define sys_getcpu lkl_sys_getcpu
+
+#define __SYSCALL(nr, symbol) [nr] = (lkl_x64_syscall_fn)(symbol),
+#define __SYSCALL_NORETURN(nr, symbol) __SYSCALL(nr, symbol)
+#define __SYSCALL_WITH_COMPAT(nr, symbol, compat) __SYSCALL(nr, symbol)
+#define __SYSCALL_COMPAT_NORETURN(nr, symbol, compat) __SYSCALL(nr, symbol)
+static lkl_x64_syscall_fn const lkl_x64_sys_call_table[LKL_X64_NR_SYSCALLS] = {
+	[0 ... LKL_X64_NR_SYSCALLS - 1] = lkl_x64_unsupported,
+#include "syscall_table.h"
+};
+#undef __SYSCALL
+#undef __SYSCALL_NORETURN
+#undef __SYSCALL_WITH_COMPAT
+#undef __SYSCALL_COMPAT_NORETURN
+
+static_assert(sizeof(struct pt_regs) == 21 * sizeof(u64));
+static_assert(offsetof(struct pt_regs, orig_ax) == 15 * sizeof(u64));
+static_assert(offsetof(struct lkl_ext_user_regs, orig_rax) ==
+	      offsetof(struct pt_regs, orig_ax));
+static_assert(offsetof(struct lkl_ext_user_regs, rip) ==
+	      offsetof(struct pt_regs, ip));
+static_assert(offsetof(struct lkl_ext_user_regs, rsp) ==
+	      offsetof(struct pt_regs, sp));
+
+static void lkl_ext_regs_to_pt(struct pt_regs *to,
+			       const struct lkl_ext_user_regs *from)
+{
+	memcpy(to, from, sizeof(*to));
+}
+
+static void lkl_ext_regs_from_pt(struct lkl_ext_user_regs *to,
+				 const struct pt_regs *from,
+				 const struct thread_struct *thread)
+{
+	memcpy(to, from, sizeof(*from));
+	to->fs_base = thread->fs_base;
+	to->gs_base = thread->gs_base;
+	lkl_ldt_export(container_of(thread, struct task_struct, thread), to);
+}
+
+static void lkl_ext_init_xstate(struct thread_struct *thread)
+{
+	u16 fcw = LKL_X64_FCW_DEFAULT;
+	u32 mxcsr = LKL_X64_MXCSR_DEFAULT;
+	u32 mask = LKL_X64_MXCSR_MASK_DEFAULT;
+
+	if (thread->xstate.size)
+		return;
+	memset(&thread->xstate, 0, sizeof(thread->xstate));
+	thread->xstate.size = LKL_X64_FXSAVE_SIZE;
+	thread->xstate.xfeatures = LKL_X64_XFEATURE_FPSSE;
+	memcpy(thread->xstate.data + LKL_X64_FCW_OFFSET, &fcw, sizeof(fcw));
+	memcpy(thread->xstate.data + LKL_X64_MXCSR_OFFSET, &mxcsr, sizeof(mxcsr));
+	memcpy(thread->xstate.data + LKL_X64_MXCSR_MASK_OFFSET, &mask,
+	       sizeof(mask));
+}
+
+static int lkl_ext_validate_xstate(const struct lkl_ext_user_xstate *xstate)
+{
+	const struct lkl_x64_xsave_header *header;
+	unsigned int i;
+	{
+		u32 mxcsr, mxcsr_mask;
+
+		memcpy(&mxcsr, xstate->data + LKL_X64_MXCSR_OFFSET,
+		       sizeof(mxcsr));
+		memcpy(&mxcsr_mask, xstate->data + LKL_X64_MXCSR_MASK_OFFSET,
+		       sizeof(mxcsr_mask));
+		if (!mxcsr_mask)
+			mxcsr_mask = LKL_X64_MXCSR_MASK_DEFAULT;
+		if (mxcsr & ~mxcsr_mask)
+			return -EINVAL;
+	}
+
+	if (xstate->reserved ||
+	    (xstate->size != LKL_X64_FXSAVE_SIZE &&
+	     (xstate->size < LKL_X64_XSAVE_MIN_SIZE ||
+	      xstate->size > LKL_EXT_USER_XSAVE_MAX_SIZE)) ||
+	    !xstate->xfeatures ||
+	    (xstate->xfeatures & LKL_X64_XFEATURE_FPSSE) !=
+	     LKL_X64_XFEATURE_FPSSE)
+		return -EINVAL;
+	if (xstate->size == LKL_X64_FXSAVE_SIZE)
+		return xstate->xfeatures == LKL_X64_XFEATURE_FPSSE ? 0 : -EINVAL;
+	header = (const void *)(xstate->data + LKL_X64_XSAVE_HEADER_OFFSET);
+	if (header->xcomp_bv || header->xstate_bv & ~xstate->xfeatures)
+		return -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(header->reserved); i++)
+		if (header->reserved[i])
+			return -EINVAL;
+	return 0;
+}
+
+static int lkl_ext_xstate_result(struct task_struct *task, int ret)
+{
+	/* Positive callback results are not lifecycle actions. */
+	task->thread.xstate_error = ret > 0 ? -EIO : ret;
+	return task->thread.xstate_error;
+}
+
+int lkl_ext_user_pull_xstate(struct task_struct *task)
+{
+	int ret;
+
+	if (!task)
+		return -EINVAL;
+	lkl_ext_init_xstate(&task->thread);
+	if (task->thread.xstate_ops.get) {
+		ret = task->thread.xstate_ops.get(task->thread.xstate_ctx,
+						&task->thread.xstate);
+		if (ret)
+			return lkl_ext_xstate_result(task, ret);
+	}
+	return lkl_ext_xstate_result(task,
+		lkl_ext_validate_xstate(&task->thread.xstate));
+}
+
+int lkl_ext_user_push_xstate(struct task_struct *task)
+{
+	int ret;
+
+	if (!task)
+		return -EINVAL;
+	ret = lkl_ext_validate_xstate(&task->thread.xstate);
+	if (!ret && task->thread.xstate_ops.set)
+		ret = task->thread.xstate_ops.set(task->thread.xstate_ctx,
+						&task->thread.xstate);
+	return lkl_ext_xstate_result(task, ret);
+}
+
+int lkl_ext_user_register_xstate_ops(struct lkl_external_task *handle,
+	const struct lkl_ext_user_xstate_ops *ops, void *ctx)
+{
+	struct task_struct *task;
+	int ret;
+
+	if (!handle || !ops || !ops->get || !ops->set)
+		return -EINVAL;
+	task = lkl_ext_user_task_struct(handle);
+	if (!task)
+		return -EPERM;
+	/* Rebinding an existing endpoint must not restore a stale cached image. */
+	if (task->thread.xstate_ops.get) {
+		ret = lkl_ext_user_pull_xstate(task);
+		if (ret)
+			return ret;
+	}
+	lkl_ext_init_xstate(&task->thread);
+	ret = lkl_ext_validate_xstate(&task->thread.xstate);
+	if (!ret)
+		ret = ops->set(ctx, &task->thread.xstate);
+	if (ret)
+		return lkl_ext_xstate_result(task, ret);
+	task->thread.xstate_ops = *ops;
+	task->thread.xstate_ctx = ctx;
+	ret = lkl_ldt_sync_slow(task);
+	if (ret)
+		return lkl_ext_xstate_result(task, ret);
+	return lkl_ext_xstate_result(task, 0);
+}
+
+int lkl_ext_user_begin_cpu_held(struct lkl_external_task *handle)
+{
+	struct task_struct *task;
+	lkl_ext_user_check_uapi_layouts();
+	task = lkl_ext_user_task_struct(handle);
+	if (!task)
+		return -EPERM;
+	if (task->thread.ext_user_active)
+		return -EBUSY;
+	/*
+	 * A newly-cloned task runs schedule_tail() during this first switch.
+	 * Publish external uaccess before the switch so CHILD_SETTID is copied
+	 * through the child's Linux page tables rather than dereferenced by the
+	 * host process.
+	 */
+	task->thread.ext_user_active = true;
+	lkl_external_ident_note_begin(task);
+	task->thread.ext_user_task = handle;
+	if (!READ_ONCE(task->exit_state))
+		switch_to_host_task(task);
+	lkl_ext_user_uaccess_reset();
+	task->thread.xstate_error = 0;
+	{
+		/* user time the native thread ran since its previous entry, noted by the host */
+		u64 user_ns = lkl_external_task_take_user_ns(handle);
+
+		if (user_ns)
+			lkl_account_native_user_time(task, user_ns);	/* utime + runtime + the thread group's CPUCLOCK_SCHED sample (kernel/time/posix-cpu-timers.c) */
+	}
+	return 0;
+}
+
+int lkl_ext_user_begin(struct lkl_external_task *handle)
+{
+	int ret = lkl_cpu_get();
+
+	if (ret < 0)
+		return ret;
+	lkl_cpu_acct_hint(LKL_CPU_ACCT_HOLD_EXT_OTHER);
+	ret = lkl_ext_user_begin_cpu_held(handle);
+	if (ret)
+		lkl_cpu_put();
+	return ret;
+}
+
+void lkl_ext_user_end_cpu_held(struct lkl_external_task *handle)
+{
+	struct task_struct *task = lkl_ext_user_task_struct(handle);
+	lkl_ext_user_uaccess_reset();
+
+	if (task) {
+		lkl_external_ident_note_end(handle, task);
+		task->thread.ext_user_active = false;
+		task->thread.ext_user_task = NULL;
+		lkl_sched_park(task);	/* back to user code: runnable but needs no Linux context until the next bind */
+	}
+}
+
+void lkl_ext_user_end(struct lkl_external_task *handle)
+{
+	lkl_ext_user_end_cpu_held(handle);
+	lkl_cpu_put();
+}
+
+/*
+ * Sub-step stamps of a syscall lease hold (see lkl_cpu_acct_steps_commit()),
+ * kept in the handle: [0] lease acquired, [1] bind/switch_to_host_task done,
+ * [2] xstate/register import done, [3] syscall body entered, [4] body
+ * returned (zero = no body ran), [5] signal/xstate export and uaccess resets
+ * done; the committer adds [6], the lease release.  [1] also arms the
+ * record by clearing [4], so a hold whose body never returned commits nothing.
+ */
+static __always_inline void lkl_ext_acct_step_begin(u64 *step)
+{
+	if (step) {
+		step[0] = lkl_cpu_acct_acquired_tsc();
+		step[1] = lkl_cpu_acct_tsc();
+		step[4] = 0;
+		/* The bind stage ends here; import runs until the body. */
+		lkl_cpu_acct_stage(current, LKL_CPU_ACCT_KEY_IMPORT, step[1]);
+	}
+}
+
+/*
+ * lkl_ext_user_begin() for the syscall/fault entries: also classifies the
+ * CPU hold (@kind) and stamps the handle with the TSC of the host call's
+ * entry and of the lease acquisition (acquired_tsc shares the hold's own
+ * start reading: no extra rdtsc).  lkl_ext_user_end_acct() adds the release
+ * stamp.  Other begin/end users leave the stamps untouched.
+ */
+int lkl_ext_user_begin_acct(struct lkl_external_task *handle,
+			    enum lkl_cpu_acct_hold_kind kind)
+{
+	struct lkl_ext_acct_stamps *stamps;
+	u64 enter = lkl_cpu_acct_tsc();
+	u64 acquired;
+	int ret;
+
+	/* Lease-free phase marker for the core's endpoint probe (lkl_external_task_phase_set; ps5: ept stuck): 1 = waiting in lkl_cpu_get(), 2 = lease held, binding, 3 = in the body, 4 = done. */
+	lkl_external_task_phase_set(handle, 1, enter);
+	ret = lkl_cpu_get();
+
+	if (ret < 0) {
+		lkl_external_task_phase_set(handle, 4, lkl_cpu_acct_tsc());
+		return ret;
+	}
+	lkl_cpu_acct_hint(kind);
+	acquired = lkl_cpu_acct_acquired_tsc();
+	lkl_external_task_phase_set(handle, 2, acquired);
+	ret = lkl_ext_user_begin_cpu_held(handle);
+	if (ret) {
+		lkl_external_task_phase_set(handle, 4, lkl_cpu_acct_tsc());
+		lkl_cpu_put();
+		return ret;
+	}
+	lkl_external_task_phase_set(handle, 3, lkl_cpu_acct_tsc());
+	if (kind == LKL_CPU_ACCT_HOLD_SYSCALL)
+		lkl_ext_acct_step_begin(lkl_external_task_acct_steps_slot(handle));
+	else if (kind == LKL_CPU_ACCT_HOLD_FAULT)
+		lkl_cpu_acct_stage(current, LKL_CPU_ACCT_KEY_FAULT,
+				   lkl_cpu_acct_tsc());
+	stamps = lkl_external_task_acct_slot(handle);
+	if (stamps) {
+		stamps->enter_tsc = enter;
+		stamps->acquired_tsc = acquired;
+		stamps->released_tsc = 0;
+	}
+	return 0;
+}
+
+void lkl_ext_user_end_acct(struct lkl_external_task *handle)
+{
+	struct lkl_ext_acct_stamps *stamps = lkl_external_task_acct_slot(handle);
+
+	lkl_external_task_phase_set(handle, 4, lkl_cpu_acct_tsc());
+
+	if (stamps)
+		stamps->released_tsc = lkl_cpu_acct_tsc();
+	lkl_ext_user_end(handle);
+}
+
+bool lkl_ext_user_active(void)
+{
+	return current->thread.ext_user_active;
+}
+
+struct lkl_external_task *lkl_ext_user_current_task(void)
+{
+	return lkl_ext_user_active() ? current->thread.ext_user_task : NULL;
+}
+
+int lkl_ext_user_validate_xstate_cpu_held(
+	const struct lkl_ext_user_xstate *xstate)
+{
+	if (!xstate || xstate->size > sizeof(xstate->data))
+		return -EINVAL;
+	return lkl_ext_validate_xstate(xstate);
+}
+
+int lkl_ext_user_set_xstate_task_cpu_held(struct task_struct *task,
+					   const struct lkl_ext_user_xstate *xstate)
+{
+	int ret;
+
+	if (!task || !xstate)
+		return -EINVAL;
+	ret = lkl_ext_validate_xstate(xstate);
+	if (ret)
+		return ret;
+	if (task->thread.xstate_ops.set) {
+		ret = task->thread.xstate_ops.set(task->thread.xstate_ctx, xstate);
+		if (ret)
+			return lkl_ext_xstate_result(task, ret);
+	}
+	task->thread.xstate.size = xstate->size;
+	task->thread.xstate.reserved = xstate->reserved;
+	task->thread.xstate.xfeatures = xstate->xfeatures;
+	memcpy(task->thread.xstate.data, xstate->data, xstate->size);
+	return 0;
+}
+
+int lkl_ext_user_set_xstate(struct lkl_external_task *handle,
+			    const struct lkl_ext_user_xstate *xstate)
+{
+	int ret = lkl_ext_user_begin(handle);
+
+	if (ret)
+		return ret;
+	ret = lkl_ext_user_set_xstate_task_cpu_held(
+		lkl_ext_user_task_struct(handle), xstate);
+	lkl_ext_user_end(handle);
+	return ret;
+}
+
+int lkl_ext_user_get_xstate_task_cpu_held(struct task_struct *task,
+					   struct lkl_ext_user_xstate *xstate)
+{
+	if (!task || !xstate)
+		return -EINVAL;
+	{
+		int ret = lkl_ext_user_pull_xstate(task);
+
+		if (ret)
+			return ret;
+	}
+	xstate->size = task->thread.xstate.size;
+	xstate->reserved = task->thread.xstate.reserved;
+	xstate->xfeatures = task->thread.xstate.xfeatures;
+	memcpy(xstate->data, task->thread.xstate.data, xstate->size);
+	return 0;
+}
+
+int lkl_ext_user_get_xstate(struct lkl_external_task *handle,
+			    struct lkl_ext_user_xstate *xstate)
+{
+	int ret = lkl_ext_user_begin(handle);
+
+	if (ret)
+		return ret;
+	ret = lkl_ext_user_get_xstate_task_cpu_held(
+		lkl_ext_user_task_struct(handle), xstate);
+	lkl_ext_user_end(handle);
+	return ret;
+}
+
+int lkl_ext_user_take_signal_events(struct lkl_external_task *handle,
+				    u64 *deliveries, u64 *returns)
+{
+	struct task_struct *task;
+	int ret;
+
+	if (!handle || !deliveries || !returns)
+		return -EINVAL;
+	ret = lkl_ext_user_begin(handle);
+	if (ret)
+		return ret;
+	task = lkl_ext_user_task_struct(handle);
+	*deliveries = task->thread.ext_user_signal_deliveries;
+	*returns = task->thread.ext_user_signal_returns;
+	task->thread.ext_user_signal_deliveries = 0;
+	task->thread.ext_user_signal_returns = 0;
+	lkl_ext_user_end(handle);
+	return 0;
+}
+
+static long lkl_ext_ptrace_seccomp_audit_enter(struct pt_regs *regs)
+{
+	unsigned long args[6];
+	long nr = regs->orig_ax;
+
+	if (test_thread_flag(TIF_SYSCALL_TRACE) &&
+	    ptrace_report_syscall_entry(regs))
+		return -1;
+	if (test_thread_flag(TIF_SECCOMP) && __secure_computing(NULL) == -1)
+		return -1;
+	nr = syscall_get_nr(current, regs);
+#ifdef CONFIG_HAVE_SYSCALL_TRACEPOINTS
+	if (test_thread_flag(TIF_SYSCALL_TRACEPOINT)) {
+		trace_sys_enter(regs, nr);
+		nr = syscall_get_nr(current, regs);
+	}
+#endif
+	if (unlikely(audit_context())) {
+		syscall_get_arguments(current, regs, args);
+		audit_syscall_entry(nr, args[0], args[1], args[2], args[3]);
+	}
+	return nr;
+}
+
+static void lkl_ext_ptrace_audit_exit(struct pt_regs *regs)
+{
+	audit_syscall_exit(regs);
+#ifdef CONFIG_HAVE_SYSCALL_TRACEPOINTS
+	if (test_thread_flag(TIF_SYSCALL_TRACEPOINT))
+		trace_sys_exit(regs, syscall_get_return_value(current, regs));
+#endif
+	if (test_thread_flag(TIF_SYSCALL_TRACE))
+		ptrace_report_syscall_exit(regs, 0);
+}
+
+/* Per-stage recorder knob (lkl_cpu_prof_configure bit 3). */
+static bool sclat_on;
+
+void lkl_sclat_enable(int on)
+{
+	WRITE_ONCE(sclat_on, !!on);
+}
+
+/* Futex accounting (asm/cpu_acct.h struct lkl_futex_acct): runs under the CPU lease, so the counters need no atomics. */
+static struct lkl_futex_acct futex_acct = { .version = 1 };
+static bool futex_acct_on;
+
+void lkl_futex_acct_enable(int on)
+{
+	WRITE_ONCE(futex_acct_on, !!on);
+}
+
+int lkl_futex_acct_snapshot(struct lkl_futex_acct *out)
+{
+	const u64 *src = (const u64 *)&futex_acct;
+	u64 *dst = (u64 *)out;
+	size_t i;
+
+	BUILD_BUG_ON(sizeof(*out) % sizeof(u64));
+	if (!out)
+		return -EINVAL;
+	for (i = 0; i < sizeof(*out) / sizeof(u64); i++)
+		dst[i] = READ_ONCE(src[i]);
+	return 0;
+}
+
+/* nr -> group (0..4), or -1 when it is no futex call; *op is the futex op word (FUTEX_PRIVATE_FLAG in bit 7) */
+static int lkl_futex_group(unsigned long nr, const struct pt_regs *regs, unsigned long *op)
+{
+	*op = 0;
+	switch (nr) {
+	case 202:				/* futex(uaddr, op, ...) */
+		*op = regs->si;
+		switch (regs->si & 0x7f) {
+		case 1: case 5: case 10:	/* WAKE, WAKE_OP, WAKE_BITSET */
+			return 0;
+		case 0: case 9:			/* WAIT, WAIT_BITSET */
+			return 1;
+		case 3: case 4:			/* REQUEUE, CMP_REQUEUE */
+			return 2;
+		case 6: case 7: case 8: case 11: case 12: case 13:
+			return 3;
+		default:
+			return 4;
+		}
+	case 454:				/* futex_wake */
+		return 0;
+	case 455: case 449:			/* futex_wait, futex_waitv */
+		return 1;
+	case 456:				/* futex_requeue */
+		return 2;
+	}
+	return -1;
+}
+
+static unsigned lkl_futex_class(int group, long r)
+{
+	switch (group) {
+	case 0:
+		return r < 0 ? 2 : r == 0 ? 0 : 1;
+	case 1:
+		if (r == 0)
+			return 0;
+		if (r == -EAGAIN)
+			return 1;
+		if (r == -ETIMEDOUT)
+			return 2;
+		if (r == -EINTR || r == -ERESTARTSYS || r == -ERESTARTNOINTR || r == -ERESTARTNOHAND || r == -ERESTART_RESTARTBLOCK)
+			return 3;
+		return 4;
+	case 2:
+		return r >= 0 ? 0 : r == -EAGAIN ? 1 : 2;
+	case 3:
+		return r >= 0 ? 0 : r == -EAGAIN ? 1 : r == -ETIMEDOUT ? 2 : 3;
+	}
+	return r >= 0 ? 0 : 1;
+}
+
+static void lkl_futex_note(int group, unsigned long op, long r, u64 cycles)
+{
+	struct lkl_futex_acct *a = &futex_acct;
+	struct lkl_futex_issuer *w = NULL;
+	unsigned c = lkl_futex_class(group, r);
+	const bool nb = group == 0 || (group == 1 && c == 1);
+	unsigned i;
+
+	a->n[group][c]++;
+	a->cycles[group][c] += cycles;
+	if (cycles > a->max[group][c])
+		a->max[group][c] = cycles;
+	if (op & 128)
+		a->priv++;
+	else
+		a->shared++;
+	for (i = 0; i < LKL_FUTEX_ISSUERS; i++) {
+		if (a->who[i].comm[0] == '\0') {
+			memcpy(a->who[i].comm, current->comm, sizeof(a->who[i].comm));
+			w = &a->who[i];
+			break;
+		}
+		if (!strncmp(a->who[i].comm, current->comm, sizeof(a->who[i].comm))) {
+			w = &a->who[i];
+			break;
+		}
+	}
+	if (!w) {
+		/* table full (the boot-time short-lived processes fill it): Space-Saving, the entry with the fewest calls is taken over by the newcomer (calls = min + 1: an upper bound),
+		 * so the heavy hitters of the whole run stay and the counters of a taken-over entry restart */
+		struct lkl_futex_issuer *m = &a->who[0];
+
+		for (i = 1; i < LKL_FUTEX_ISSUERS; i++)
+			if (a->who[i].calls < m->calls)
+				m = &a->who[i];
+		a->who_over++;
+		memcpy(m->comm, current->comm, sizeof(m->comm));
+		m->wake0 = m->wait_calls = m->wait_eagain = m->cycles = m->nb_calls = m->nb_cycles = 0;
+		w = m;
+	}
+	w->calls++;
+	w->cycles += cycles;
+	if (group == 0 && c == 0)
+		w->wake0++;
+	if (group == 1) {
+		w->wait_calls++;
+		if (c == 1)
+			w->wait_eagain++;
+	}
+	if (nb) {
+		w->nb_calls++;
+		w->nb_cycles += cycles;
+	}
+}
+
+static long lkl_ext_invoke(struct pt_regs *regs, unsigned long nr)
+{
+	lkl_x64_syscall_fn handler;
+	unsigned long op;
+	int group;
+	u64 t0;
+	long r;
+
+#ifdef CONFIG_COMPAT
+	if (current->thread.ia32_syscall)
+		return lkl_ia32_invoke(regs, nr);
+#endif
+	if (nr >= ARRAY_SIZE(lkl_x64_sys_call_table))
+		return -ENOSYS;
+	handler = lkl_x64_sys_call_table[nr];
+	if (unlikely(READ_ONCE(futex_acct_on)) && (group = lkl_futex_group(nr, regs, &op)) >= 0) {
+		t0 = lkl_cpu_acct_tsc();
+		r = handler(regs->di, regs->si, regs->dx, regs->r10, regs->r8, regs->r9);
+		lkl_futex_note(group, op, r, lkl_cpu_acct_tsc() - t0);
+		return r;
+	}
+	return handler(regs->di, regs->si, regs->dx, regs->r10, regs->r8,
+		       regs->r9);
+}
+
+/*
+ * Identity fast path publisher (external_handles.inc, ident_gate.h): the seven answers of the CURRENT task, from the real syscall
+ * handlers so the fast path can never disagree with the ordinary one in conversion (pid namespace, munged ids).  False = do not
+ * publish (a handler failed or returned something a zero-extended u32 would not reproduce).
+ */
+bool lkl_ext_ident_compute(u32 *v)
+{
+	int i;
+
+	for (i = 0; i < LKL_IDENT_N; i++) {
+		unsigned int nr = lkl_ident_nr(i);
+		long r;
+
+		if (nr >= ARRAY_SIZE(lkl_x64_sys_call_table))
+			return false;
+		r = lkl_x64_sys_call_table[nr](0, 0, 0, 0, 0, 0);
+		if (r < 0 || r > (long)U32_MAX)
+			return false;
+		v[i] = (u32)r;
+	}
+	return true;
+}
+
+long lkl_ext_user_shutdown_requested(void)
+{
+	struct lkl_ext_user_lifecycle *lifecycle = &current->thread.lifecycle;
+
+	if (!lkl_ext_user_active() || !is_global_init(current))
+		return -EPERM;
+	if (current->thread.lifecycle_pending)
+		return -EBUSY;
+
+	/*
+	 * A machine transition never returns to another init thread.  PID 1
+	 * itself cannot call do_exit(), but its siblings must leave through the
+	 * stock group-exit path before the external service releases the mm.
+	 */
+	if (current->signal->nr_threads > 1) {
+		spin_lock_irq(&current->sighand->siglock);
+		current->signal->group_exit_code = 0;
+		current->signal->flags |= SIGNAL_GROUP_EXIT;
+		zap_other_threads(current);
+		spin_unlock_irq(&current->sighand->siglock);
+	}
+	current->exit_code = 0;
+	*lifecycle = (struct lkl_ext_user_lifecycle) {
+		.action = LKL_EXT_USER_EXIT,
+		.exit_code = 0,
+		.pid = task_tgid_nr(current),
+		.tid = task_pid_nr(current),
+	};
+	current->thread.lifecycle_child_task = NULL;
+	current->thread.lifecycle_pending = true;
+	current->thread.lifecycle_taken = false;
+	return 0;
+}
+
+
+long __weak lkl_ext_user_post_syscall(struct lkl_external_task *handle,
+				      struct lkl_ext_user_regs *regs)
+{
+	return LKL_EXT_USER_RESUME;
+}
+
+long __weak lkl_ext_user_post_exit(struct lkl_external_task *handle)
+{
+	struct task_struct *task = lkl_ext_user_task_struct(handle);
+
+	if (!task)
+		return -EPERM;
+	if (lkl_ext_user_task_exited(handle))
+		return -EINVAL;
+	task->thread.lifecycle = (struct lkl_ext_user_lifecycle) {
+		.action = LKL_EXT_USER_EXIT,
+		.flags = task->exit_code & 0x80 ?
+			 LKL_EXT_USER_EXIT_CORE_DUMP : 0,
+		.exit_code = (task->exit_code >> 8) & 0xff,
+		.exit_signal = task->exit_code & 0x7f,
+		.pid = task_tgid_nr(task),
+		.tid = task_pid_nr(task),
+	};
+	task->thread.lifecycle_pending = true;
+	return LKL_EXT_USER_EXIT;
+}
+
+int __weak lkl_ext_user_exit_to_user(struct lkl_external_task *handle,
+				     struct lkl_ext_user_regs *regs)
+{
+	unsigned long work = read_thread_flags();
+
+	if (work & (_TIF_SIGPENDING | _TIF_NOTIFY_SIGNAL |
+		    _TIF_NOTIFY_RESUME))
+		return -EOPNOTSUPP;
+	if (work & _TIF_NEED_RESCHED)
+		schedule();
+	return 0;
+}
+
+long __weak lkl_ext_user_rt_sigreturn(struct lkl_external_task *handle,
+				      struct lkl_ext_user_regs *regs)
+{
+	return -EOPNOTSUPP;
+}
+
+void __weak lkl_ext_user_set_sync_fault(struct lkl_external_task *handle,
+					int signal, int code, u64 address,
+					u32 trap_number, u32 error_code)
+{
+	struct task_struct *task = lkl_ext_user_task_struct(handle);
+
+	if (!task)
+		return;
+	if (trap_number == 14)
+		task->thread.cr2 = address;
+	task->thread.fault = (struct lkl_ext_user_fault_state) {
+		.signal = signal,
+		.code = code,
+		.address = address,
+		.trap_number = trap_number,
+		.error_code = error_code,
+		.pending = true,
+	};
+}
+
+static long lkl_ext_finish_user(struct lkl_external_task *handle,
+				struct task_struct *task,
+				struct lkl_ext_user_regs *regs)
+{
+	long action;
+	int ret;
+
+	if (irqs_disabled())
+		local_irq_enable();
+	if (lkl_external_task_finish_wait_cancel(handle))
+		return -ECANCELED;
+	lkl_ext_regs_from_pt(regs, &task->thread.regs, &task->thread);
+	action = lkl_ext_user_post_syscall(handle, regs);
+	if (action) {
+		if (action == -EIO)
+			lkl_ext_diag_record(LKL_DIAG_STAGE_POST_SYSCALL, task, task->thread.regs.ax, action);
+		return action;
+	}
+	ret = lkl_ext_user_exit_to_user(handle, regs);
+	if (ret) {
+		if (ret == -EIO)
+			lkl_ext_diag_record(LKL_DIAG_STAGE_EXIT_TO_USER, task, task->thread.regs.ax, ret);
+		return ret;
+	}
+	lkl_ext_regs_to_pt(&task->thread.regs, regs);
+	lkl_ext_regs_from_pt(regs, &task->thread.regs, &task->thread);
+	return task->thread.lifecycle_pending ? task->thread.lifecycle.action :
+		LKL_EXT_USER_RESUME;
+}
+
+
+static void lkl_ext_run_guarded(void)
+{
+	struct thread_struct *thread = &current->thread;
+	struct lkl_external_task *handle = thread->ext_user_task;
+	struct lkl_ext_user_regs *regs = thread->ext_user_regs;
+	struct pt_regs *ptregs = &thread->regs;
+	unsigned long nr;
+	unsigned int acct_nr;
+	long action;
+
+	u64 *step = thread->ext_user_is_syscall ?
+		lkl_external_task_acct_steps_slot(handle) : NULL;
+
+	lkl_ext_regs_to_pt(ptregs, regs);
+	thread->fs_base = regs->fs_base;
+	thread->gs_base = regs->gs_base;
+	lkl_ldt_import(current, regs);
+	if (step)
+		step[2] = lkl_cpu_acct_tsc();
+	if (thread->ext_user_segemu) {
+		/* A decoded user #GP (lkl_ext_user_segemu): complete it, or leave everything as the fault found it. */
+		long r = lkl_segemu_apply(ptregs, thread->ext_user_segemu);
+
+		thread->ext_user_segemu = NULL;
+		if (r) {
+			thread->ext_user_action = r;
+			clear_thread_flag(TIF_EXT_USER_EXIT_JB);
+			lkl_ops->jmp_buf_longjmp(&current_thread_info()->ext_user_exit_jb, 1);
+			BUG();
+		}
+	}
+	if (thread->ext_user_is_syscall) {
+		thread->ia32_syscall = !!(regs->rax & LKL_NR_IA32_TAG);
+		nr = thread->ia32_syscall ? (u32)regs->rax : regs->rax;
+		acct_nr = nr < 512 ? (unsigned int)nr : 511U;
+		ptregs->orig_ax = nr;
+		lkl_kobs_syscall_attempt(ptregs->orig_ax);
+		ptregs->ax = -ENOSYS;
+		nr = lkl_ext_ptrace_seccomp_audit_enter(ptregs);
+		if ((long)nr != -1) {
+			if (step) {
+				step[3] = lkl_cpu_acct_tsc();
+				lkl_cpu_acct_stage(current, acct_nr, step[3]);
+			}
+			ptregs->ax = lkl_ext_invoke(ptregs, nr);
+			if (step) {
+				step[4] = lkl_cpu_acct_tsc();
+				lkl_cpu_acct_stage(current,
+					LKL_CPU_ACCT_KEY_EXPORT, step[4]);
+			}
+		} else {
+			lkl_kobs_syscall_rejected();
+		}
+		lkl_ext_ptrace_audit_exit(ptregs);
+	}
+	action = lkl_ext_finish_user(handle, current, regs);
+	thread->ext_user_action = action;
+	clear_thread_flag(TIF_EXT_USER_EXIT_JB);
+	lkl_ops->jmp_buf_longjmp(&current_thread_info()->ext_user_exit_jb, 1);
+	BUG();
+}
+
+static long lkl_ext_run(struct lkl_external_task *handle,
+			struct lkl_ext_user_regs *regs, bool syscall)
+{
+	struct task_struct *task = lkl_ext_user_task_struct(handle);
+	struct thread_info *ti = task_thread_info(task);
+	long ret;
+
+	task->thread.ext_user_regs = regs;
+	task->thread.ext_user_is_syscall = syscall;
+	set_ti_thread_flag(ti, TIF_EXT_USER_EXIT_JB);
+	lkl_ops->jmp_buf_set(&ti->ext_user_exit_jb, lkl_ext_run_guarded);
+	if (READ_ONCE(task->exit_state)) {
+		u64 acct_t0 = lkl_cpu_acct_tsc(), acct_t1;
+
+		/* Terminal scheduling transferred CPU ownership before the jump. */
+		ret = lkl_cpu_get();
+		if (ret < 0)
+			return ret;
+		/* patch 0334: wait to re-take the lease after do_exit, then
+		 * the lifecycle EXIT post-processing. */
+		acct_t1 = lkl_cpu_acct_tsc();
+		lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_EXIT_REACQ,
+				    acct_t1 - acct_t0, 0);
+		ret = lkl_ext_user_post_exit(handle);
+		lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_EXIT_POST,
+				    lkl_cpu_acct_tsc() - acct_t1, 0);
+		return ret;
+	}
+	return task->thread.ext_user_action;
+}
+
+long lkl_ext_user_syscall(struct lkl_external_task *handle,
+			  struct lkl_ext_user_regs *regs)
+{
+	long ret;
+	u64 *step;
+	struct task_struct *held_task = NULL;
+	u64 held0 = 0;
+
+	if (!handle || !regs)
+		return -EINVAL;
+	ret = lkl_ext_user_begin_acct(handle, LKL_CPU_ACCT_HOLD_SYSCALL);
+	if (ret) {
+		if (ret == -EIO)		/* the lease is NOT held: no Linux state may be touched */
+			lkl_ext_diag_count(LKL_DIAG_STAGE_SYSCALL_BEGIN, regs->rax, ret);
+		return ret;
+	}
+	if (unlikely(READ_ONCE(sclat_on))) {
+		held_task = current;
+		held0 = held_task->se.sum_exec_runtime;
+	}
+	ret = lkl_ext_run(handle, regs, true);
+	lkl_sigstat_syscall_exit(current, (long)(regs->orig_rax & 0xffff), (long)regs->rax);
+	step = lkl_external_task_acct_steps_slot(handle);
+	if (step) {
+		step[5] = lkl_cpu_acct_tsc();
+		lkl_cpu_acct_stage(current, LKL_CPU_ACCT_KEY_UNBIND, step[5]);
+		if (unlikely(READ_ONCE(sclat_on)) && step[4])
+			lkl_sclat_save(handle, step, !memcmp(current->comm, "sclat", 6));
+		lkl_cpu_acct_steps_commit(step, step[5]);
+	}
+	lkl_ext_user_end_acct(handle);
+	if (unlikely(held_task)) {
+		/* end_acct parked the task (update_curr): its run-time delta is what this entry itself ran Linux code, sleeps excluded */
+		lkl_sclat_done(handle, held_task->se.sum_exec_runtime - held0);
+	}
+	if (ret == -EIO)		/* the lease is already released */
+		lkl_ext_diag_count(LKL_DIAG_STAGE_SYSCALL_RESULT, regs->rax, ret);
+	return ret;
+}
+
+long lkl_ext_user_resume(struct lkl_external_task *handle,
+			 struct lkl_ext_user_regs *regs)
+{
+	long ret;
+
+	if (!handle || !regs)
+		return -EINVAL;
+	ret = lkl_ext_user_begin_acct(handle, LKL_CPU_ACCT_HOLD_FAULT);
+	if (ret)
+		return ret;
+	ret = lkl_ext_run(handle, regs, false);
+	lkl_ext_user_end_acct(handle);
+	return ret;
+}
+
+/*
+ * The resume that completes a fault entry: same lease hold classification
+ * but it only moves the handle's release stamp, so the fault's enter and
+ * acquired stamps still bracket the whole fault event.
+ */
+static long lkl_ext_user_resume_chained_mode(struct lkl_external_task *handle,
+				struct lkl_ext_user_regs *regs, bool cpu_held)
+{
+	long ret;
+
+	if (!handle || !regs)
+		return -EINVAL;
+	ret = cpu_held ? lkl_ext_user_begin_cpu_held(handle) :
+		lkl_ext_user_begin(handle);
+	if (ret)
+		return ret;
+	lkl_cpu_acct_hint(LKL_CPU_ACCT_HOLD_FAULT);
+	lkl_cpu_acct_stage(current, LKL_CPU_ACCT_KEY_FAULT, lkl_cpu_acct_tsc());
+	ret = lkl_ext_run(handle, regs, false);
+	if (cpu_held)
+		lkl_ext_user_end_cpu_held(handle);
+	else
+		lkl_ext_user_end_acct(handle);
+	return ret;
+}
+
+/*
+ * Completes a fault entry inside the lease hold that served it (the lease and the task binding are already held: no second lkl_cpu_get, no second
+ * switch_to_host_task).  Callers then release with lkl_ext_user_end_{acct,cpu_held}().  (CoreSkeleton, build/fp2/faultlease.patch)
+ */
+long lkl_ext_user_resume_in_hold(struct lkl_external_task *handle, struct lkl_ext_user_regs *regs)
+{
+	if (!handle || !regs)
+		return -EINVAL;
+	lkl_cpu_acct_hint(LKL_CPU_ACCT_HOLD_FAULT);
+	lkl_cpu_acct_stage(current, LKL_CPU_ACCT_KEY_FAULT, lkl_cpu_acct_tsc());
+	return lkl_ext_run(handle, regs, false);
+}
+
+long lkl_ext_user_resume_chained(struct lkl_external_task *handle,
+				 struct lkl_ext_user_regs *regs)
+{
+	return lkl_ext_user_resume_chained_mode(handle, regs, false);
+}
+
+/* docs/KERNEL_LKL_SEGMENT_ABI.md section 11: see struct lkl_ext_user_segemu.  The request must stay valid for the call (the caller's stack). */
+long lkl_ext_user_segemu(struct lkl_external_task *handle, const struct lkl_ext_user_segemu *rq, struct lkl_ext_user_regs *regs)
+{
+	struct task_struct *task;
+	long ret;
+
+	if (!handle || !regs || !rq)
+		return -EINVAL;
+	task = lkl_ext_user_task_struct(handle);
+	ret = lkl_ext_user_begin_acct(handle, LKL_CPU_ACCT_HOLD_FAULT);
+	if (ret)
+		return ret;
+	task->thread.ext_user_segemu = rq;
+	ret = lkl_ext_run(handle, regs, false);
+	task->thread.ext_user_segemu = NULL;
+	lkl_ext_user_end_acct(handle);
+	return ret;
+}
+
+long lkl_ext_user_resume_chained_cpu_held(struct lkl_external_task *handle,
+					  struct lkl_ext_user_regs *regs)
+{
+	return lkl_ext_user_resume_chained_mode(handle, regs, true);
+}
+
+long lkl_ext_user_fault(struct lkl_external_task *handle, int signal, int code,
+			u64 address, u32 trap_number, u32 error_code,
+			struct lkl_ext_user_regs *regs)
+{
+	int ret;
+
+	if (!handle || !regs)
+		return -EINVAL;
+	ret = lkl_ext_user_begin_acct(handle, LKL_CPU_ACCT_HOLD_FAULT);
+	if (ret)
+		return ret;
+	/* As lkl_ext_user_page_fault(): the fault report reads these. */
+	memcpy(&lkl_ext_user_task_struct(handle)->thread.regs, regs,
+	       sizeof(struct pt_regs));
+	lkl_ext_user_set_sync_fault(handle, signal, code, address, trap_number,
+				    error_code);
+	lkl_ext_user_end_acct(handle);
+	return lkl_ext_user_resume_chained(handle, regs);
+}
+
+/*
+ * A stop is one bound-task CPU lease.  In particular the projection flush
+ * must precede returning registers to the native runner.
+ */
+long lkl_ext_user_stop_cpu_held_mode(struct lkl_external_task *handle,
+		       struct lkl_ext_user_regs *regs,
+		       const struct lkl_ext_user_stop_fault *fault,
+		       const struct lkl_ext_user_xstate *xstate_in,
+		       struct lkl_ext_user_xstate *xstate_out,
+		       struct lkl_ext_user_signal_events *signals, bool syscall)
+{
+	struct task_struct *task;
+	u64 *step;
+	long action;
+	int ret;
+
+	/* Kernel endpoints exchange FPU state only at its semantic users. */
+	(void)xstate_in;
+	(void)xstate_out;
+	if (!handle || !regs || !signals)
+		return -EINVAL;
+	ret = lkl_ext_user_begin_cpu_held(handle);
+	if (ret)
+		return ret;
+	task = lkl_ext_user_task_struct(handle);
+	step = fault ? NULL : lkl_external_task_acct_steps_slot(handle);
+	lkl_ext_acct_step_begin(step);
+	if (fault)
+		lkl_cpu_acct_stage(task, LKL_CPU_ACCT_KEY_FAULT,
+				   lkl_cpu_acct_tsc());
+	if (fault) {
+		/* Synchronous fault reporting observes the stopped register image. */
+		memcpy(&task->thread.regs, regs, sizeof(struct pt_regs));
+		lkl_ext_user_set_sync_fault(handle, fault->signal, fault->code,
+					    fault->address, fault->trap_number,
+					    fault->error_code);
+	}
+	action = lkl_ext_run(handle, regs, syscall && !fault);
+	/* A deferred flush must not rerun this stop: traps may already have
+	 * delivered a signal or produced a lifecycle action. */
+	signals->deferred_action = action;
+	if (task->mm && lkl_ext_user_mm_managed(task->mm)) {
+		/* A fault must drop its native worker lease before waiting for
+		 * another mm flusher or for the native projection barrier. */
+		ret = lkl_ext_user_flush_mm(task->mm, false);
+		if (ret && action >= 0)
+			action = ret;
+	}
+	signals->deliveries = task->thread.ext_user_signal_deliveries;
+	signals->returns = task->thread.ext_user_signal_returns;
+	task->thread.ext_user_signal_deliveries = 0;
+	task->thread.ext_user_signal_returns = 0;
+	lkl_ext_user_end_cpu_held(handle);
+	if (step) {
+		step[5] = lkl_cpu_acct_tsc();
+		lkl_cpu_acct_stage(task, LKL_CPU_ACCT_KEY_UNBIND, step[5]);
+	}
+	return action;
+}
+
+long lkl_ext_user_stop_cpu_held(struct lkl_external_task *handle,
+		       struct lkl_ext_user_regs *regs,
+		       const struct lkl_ext_user_stop_fault *fault,
+		       const struct lkl_ext_user_xstate *xstate_in,
+		       struct lkl_ext_user_xstate *xstate_out,
+		       struct lkl_ext_user_signal_events *signals)
+{
+	return lkl_ext_user_stop_cpu_held_mode(handle, regs, fault, xstate_in,
+					     xstate_out, signals, true);
+}
+
+long lkl_ext_user_stop(struct lkl_external_task *handle,
+		       struct lkl_ext_user_regs *regs,
+		       const struct lkl_ext_user_stop_fault *fault,
+		       const struct lkl_ext_user_xstate *xstate_in,
+		       struct lkl_ext_user_xstate *xstate_out,
+		       struct lkl_ext_user_signal_events *signals)
+{
+	struct lkl_ext_acct_stamps *stamps;
+	u64 enter, acquired;
+	long action;
+	int ret;
+
+	if (!handle || !regs || !signals)
+		return -EINVAL;
+	enter = lkl_cpu_acct_tsc();
+	ret = lkl_cpu_get();
+	if (ret < 0)
+		return ret;
+	lkl_cpu_acct_hint(fault ? LKL_CPU_ACCT_HOLD_FAULT :
+			  LKL_CPU_ACCT_HOLD_SYSCALL);
+	acquired = lkl_cpu_acct_acquired_tsc();
+	if (!fault && lkl_cpu_acct_route_nr(regs->rax))
+		lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_RT_LEASE_WAIT,
+					acquired - enter, 0, regs->rax);
+	action = lkl_ext_user_stop_cpu_held(handle, regs, fault, xstate_in,
+					xstate_out, signals);
+	stamps = lkl_external_task_acct_slot(handle);
+	if (stamps) {
+		stamps->enter_tsc = enter;
+		stamps->acquired_tsc = acquired;
+		stamps->released_tsc = lkl_cpu_acct_tsc();
+		if (!fault)
+			lkl_cpu_acct_steps_commit(
+				lkl_external_task_acct_steps_slot(handle),
+				stamps->released_tsc);
+	}
+	lkl_cpu_put();
+	return action;
+}
+

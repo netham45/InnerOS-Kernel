@@ -1,0 +1,16 @@
+--- a/arch/lkl/kernel/ext_user/uaccess.c
++++ b/arch/lkl/kernel/ext_user/uaccess.c
+@@ -40,7 +40,12 @@
+ 
+ bool lkl_ext_user_raw_pointer_forbidden(void)
+ {
+-	if (!lkl_ext_user_mm_managed(current->mm))
++	/* PID 1 may already have a managed mm while host-originated LKL syscalls
++	 * still copy supervisor pointers (wallclock, image setup, shutdown).
++	 * Only an external mailbox fiber can fall out of translated uaccess
++	 * while still executing on behalf of an external-user guest. */
++	if (!current_thread_info()->ext_mailbox ||
++	    !lkl_ext_user_mm_managed(current->mm))
+ 		return false;
+ 	atomic64_inc(&lkl_raw_pointer_rejections);
+ 	return true;

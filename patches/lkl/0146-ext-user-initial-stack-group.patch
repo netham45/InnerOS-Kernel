@@ -1,0 +1,75 @@
+diff --git a/arch/lkl/include/asm/ext_user_mm.h b/arch/lkl/include/asm/ext_user_mm.h
+--- a/arch/lkl/include/asm/ext_user_mm.h
++++ b/arch/lkl/include/asm/ext_user_mm.h
+@@ -15,6 +15,7 @@ struct vm_area_struct;
+  * fixed mappings must retain their page-granular ABI.
+  */
+ #define LKL_EXT_USER_LAYOUT_GRANULE	(16UL * 1024)
++#define LKL_EXT_USER_GROUP_PAGES	4U
+ 
+ #ifdef CONFIG_LKL_EXT_USER
+ int lkl_ext_user_mm_init(struct task_struct *task, struct mm_struct *mm);
+diff --git a/fs/exec.c b/fs/exec.c
+--- a/fs/exec.c
++++ b/fs/exec.c
+@@ -72,10 +72,13 @@
+ #include <linux/uaccess.h>
+ #include <asm/mmu_context.h>
+ #include <asm/tlb.h>
+ 
+ #include <trace/events/task.h>
+ #include "internal.h"
+ 
+ #include <trace/events/sched.h>
++#ifdef CONFIG_LKL_EXT_USER
++#include <asm/ext_user_mm.h>
++#endif
+ 
+ int bprm_creds_from_file(struct linux_binprm *bprm);
+@@ -255,6 +258,7 @@ static int __bprm_mm_init(struct linux_binprm *bprm)
+ 	int err;
+ 	struct vm_area_struct *vma = NULL;
+ 	struct mm_struct *mm = bprm->mm;
++	unsigned long stack_pages = 1;
+ 
+ 	bprm->vma = vma = vm_area_alloc(mm);
+ 	if (!vma)
+@@ -274,15 +278,28 @@ static int __bprm_mm_init(struct linux_binprm *bprm)
+ 	if (err)
+ 		goto err_ksm;
+ 
++	/*
++	 * Argument strings are faulted into this temporary VMA before the ELF
++	 * loader relocates it to the final stack address.  A one-page VMA makes
++	 * that first page ineligible for external-user grouped allocation and
++	 * leaves the initial stack's native projection block MIXED.  Give managed
++	 * mms one complete host block so the ordinary anonymous fault path can
++	 * allocate and install all four contiguous base pages.
++	 */
++#ifdef CONFIG_LKL_EXT_USER
++	if (lkl_ext_user_mm_managed(mm))
++		stack_pages = LKL_EXT_USER_GROUP_PAGES;
++#endif
++
+ 	/*
+ 	 * Place the stack at the largest stack address the architecture
+ 	 * supports. Later, we'll move this to an appropriate place. We don't
+ 	 * use STACK_TOP because that can depend on attributes which aren't
+ 	 * configured yet.
+ 	 */
+ 	BUILD_BUG_ON(VM_STACK_FLAGS & VM_STACK_INCOMPLETE_SETUP);
+ 	vma->vm_end = STACK_TOP_MAX;
+-	vma->vm_start = vma->vm_end - PAGE_SIZE;
++	vma->vm_start = vma->vm_end - stack_pages * PAGE_SIZE;
+ 	vm_flags_init(vma, VM_SOFTDIRTY | VM_STACK_FLAGS | VM_STACK_INCOMPLETE_SETUP);
+ 	vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
+ 
+@@ -290,7 +307,7 @@ static int __bprm_mm_init(struct linux_binprm *bprm)
+ 	if (err)
+ 		goto err;
+ 
+-	mm->stack_vm = mm->total_vm = 1;
++	mm->stack_vm = mm->total_vm = stack_pages;
+ 	mmap_write_unlock(mm);
+ 	bprm->p = vma->vm_end - sizeof(void *);
+ 	return 0;

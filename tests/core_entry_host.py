@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""Host unit test for core/entry (self-relocator, INIT validation, vectors, state machine, RESET).
+
+Builds the real core/entry sources with the host compiler plus tests/core_entry_host.c
+and runs them.  Writes a JSON record with the real exit status.
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(os.environ.get('CORE_ENTRY_ROOT') or Path(__file__).resolve().parents[1])     # CORE_ENTRY_ROOT: a snapshot with one deliberate defect (tests/core_teardown_mutation.py)
+SOURCES = ['entry.S', 'blob_header.c', 'keep.c', 'vec.c', 'ctl.c', 'reset.c', 'boot.c', 'fault.c', 'test_k1.c', 'rootfs.c', 'shutdown.c', 'lease.c', 'snap_kernel.c', 'guard.c']
+VEC_SOURCES = ['vec_regs.c', 'vec_syscall.c', 'vec_build.c', 'vec_dispatch.c', 'vec_trap.c', 'vec_sig.c', 'vec_fast.c', 'vec_trace.c', 'vec_segemu.c']
+
+
+def main():
+    cc = os.environ.get('CORE_CC', 'gcc')
+    out = Path(sys.argv[1]) if len(sys.argv) > 1 else None
+    with tempfile.TemporaryDirectory(prefix='core-entry-host-') as tmp:
+        exe = str(Path(tmp) / 'core_entry_host')
+        cmd = [cc, '-O1', '-g', '-std=gnu11', '-fno-builtin', '-fvisibility=hidden', '-DLKL_CORE_TEST=1',
+               '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-missing-field-initializers',
+               '-I', str(ROOT / 'core/include'), '-I', str(ROOT / 'core/entry'),
+               '-I', str(ROOT / 'core/host'), '-I', str(ROOT / 'core/vec'), '-I', str(ROOT / 'core/mm'), '-I', str(ROOT / 'core/net'), '-I', str(ROOT / 'core/proc'), '-I', str(ROOT / 'core/console'), '-I', str(ROOT / 'core/frame'), '-I', str(ROOT / 'core/bridge'), '-I', str(ROOT / 'core/dev'), '-I', str(ROOT / 'kernel/arch/lkl/include'),
+               *[str(ROOT / 'core/entry' / s) for s in SOURCES],
+               *[str(ROOT / 'core/vec' / s) for s in VEC_SOURCES],
+               str(ROOT / 'core/host/host_ft.c'), str(ROOT / 'core/host/host_mw.c'),
+               str(ROOT / 'tests/core_entry_host.c'), str(ROOT / 'tests/core_entry_k1_host.c'), '-pthread', '-o', exe]
+        build = subprocess.run(cmd, capture_output=True, text=True)
+        record = {'test': 'core_entry_host', 'build_exit': build.returncode, 'build_output': build.stderr}
+        if build.returncode == 0:
+            started = time.time()
+            try:
+                run = subprocess.run([exe], capture_output=True, text=True, timeout=120)
+                record.update(exit=run.returncode, timed_out=False, output=run.stdout + run.stderr)
+            except subprocess.TimeoutExpired as e:
+                record.update(exit=None, timed_out=True, output=(e.stdout or b'').decode(errors='replace'))
+            record['seconds'] = round(time.time() - started, 3)
+        else:
+            record.update(exit=None, timed_out=False)
+    print(record.get('output', record['build_output']), end='')
+    if out:
+        out.write_text(json.dumps(record, indent=2) + '\n')
+    return 0 if record.get('exit') == 0 else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,688 @@
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index 0417e0b..5bdb109 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -63,6 +63,8 @@ LKL_ENTRY_POINTS := lkl_start_kernel lkl_sys_halt lkl_syscall lkl_trigger_irq \
+ 	lkl_ext_user_cpu_acct_snapshot lkl_external_task_acct_stamps \
+ 	lkl_cpu_acct_ext_other_sites lkl_cpu_acct_syscall_steps \
+ 	lkl_cpu_acct_switch_steps lkl_cpu_acct_clock_snapshot \
++	lkl_cpu_acct_runs_snapshot lkl_cpu_acct_holdhist_snapshot \
++	lkl_cpu_acct_phases_snapshot \
+ 	lkl_external_task_claim_init \
+ 	lkl_external_task_bind lkl_external_task_bind_diagnostic \
+ 	lkl_external_task_try_bind lkl_external_task_unbind \
+diff --git a/arch/lkl/include/asm/cpu_acct.h b/arch/lkl/include/asm/cpu_acct.h
+index 17cb455..1569f24 100644
+--- a/arch/lkl/include/asm/cpu_acct.h
++++ b/arch/lkl/include/asm/cpu_acct.h
+@@ -14,6 +14,7 @@
+ 
+ struct lkl_external_task;
+ struct lkl_ext_user_regs;
++struct task_struct;
+ 
+ /*
+  * Hold kinds.  The values and the order are the supervisor's
+@@ -162,6 +163,101 @@ struct lkl_cpu_acct_switch {
+ };
+ int lkl_cpu_acct_switch_steps(struct lkl_cpu_acct_switch *out);
+ 
++/*
++ * True lease occupancy.  While the lease is held, the task that is current
++ * is the one running Linux code; a task that sleeps (even with other tasks
++ * running inside the same hold) is not.  The lease owner's time is therefore
++ * sliced at every task switch and at the outermost release, and each slice
++ * is charged to the key of the task that ran it: the syscall number of an
++ * external-task syscall, or one of the classes below.  run_tsc[key] is the
++ * exclusive on-CPU time (sleeps excluded), segs[key] the number of slices.
++ */
++#define LKL_CPU_ACCT_KEYS 516
++#define LKL_CPU_ACCT_KEY_FAULT 512	/* fault / projection / resume entries */
++#define LKL_CPU_ACCT_KEY_EXTOTHER 513	/* bind/import/export/other entries */
++#define LKL_CPU_ACCT_KEY_KTHREAD 514	/* kernel threads */
++#define LKL_CPU_ACCT_KEY_IDLE 515	/* idle task */
++struct lkl_cpu_acct_runs {
++	u64 version;
++	u64 run_tsc[LKL_CPU_ACCT_KEYS];
++	u64 segs[LKL_CPU_ACCT_KEYS];
++};
++int lkl_cpu_acct_runs_snapshot(struct lkl_cpu_acct_runs *out);
++
++/*
++ * Lease hold duration histogram per hold kind: bucket b counts holds whose
++ * duration in TSC cycles has b significant bits (b = 0 is zero cycles; bucket
++ * b covers [2^(b-1), 2^b)).  max_* describe the longest hold seen: its
++ * cycles, kind, the key of the task that released it, and how many task
++ * switches happened inside it (a hold may chain several tasks).
++ */
++#define LKL_CPU_ACCT_HIST_BUCKETS 48
++struct lkl_cpu_acct_holdhist {
++	u64 version;
++	u64 count[LKL_CPU_ACCT_HOLD_KINDS][LKL_CPU_ACCT_HIST_BUCKETS];
++	u64 tsc[LKL_CPU_ACCT_HOLD_KINDS][LKL_CPU_ACCT_HIST_BUCKETS];
++	u64 max_tsc, max_kind, max_key, max_switches;
++	u64 switches;	/* task switches inside holds, total */
++};
++int lkl_cpu_acct_holdhist_snapshot(struct lkl_cpu_acct_holdhist *out);
++
++/* Key of the task that is running a syscall: set by the syscall entries. */
++#define LKL_CPU_ACCT_SET_KEY(task, key) ((task)->thread.acct_key = (key) + 1)
++
++/*
++ * Sub-step phases of the long lease holders.  wall = cycles from begin to
++ * end, off = of those, cycles the task was switched out (sleeping or waiting
++ * for the lease); wall - off is the time it really ran with the lease.
++ */
++enum lkl_cpu_acct_phase {
++	LKL_CPU_ACCT_PH_EXIT_PRE,	/* do_exit: entry up to exit_mm */
++	LKL_CPU_ACCT_PH_EXIT_MM,	/* exit_mm (mmput -> exit_mmap) */
++	LKL_CPU_ACCT_PH_EXIT_FILES,	/* exit_sem .. exit_thread */
++	LKL_CPU_ACCT_PH_EXIT_NOTIFY,	/* perf/cgroup exit, exit_notify */
++	LKL_CPU_ACCT_PH_MM_NOTIFIER_REL,/* exit_mmap: mmu_notifier_release */
++	LKL_CPU_ACCT_PH_MM_UNMAP,	/* exit_mmap: unmap_vmas */
++	LKL_CPU_ACCT_PH_MM_PGTABLES,	/* exit_mmap: free_pgtables */
++	LKL_CPU_ACCT_PH_MM_VMAS,	/* exit_mmap: remove_vma loop, destroy */
++	LKL_CPU_ACCT_PH_MADV_TOTAL,	/* do_madvise (managed mm) */
++	LKL_CPU_ACCT_PH_MADV_PREP,	/* madvise rehome + prepare_unmap */
++	LKL_CPU_ACCT_PH_MADV_ZAP,	/* madvise zap_page_range_single */
++	LKL_CPU_ACCT_PH_MADV_PROJ,	/* madvise project_mm_range */
++	LKL_CPU_ACCT_PH_OP_PROJECT,	/* host projection ops: project */
++	LKL_CPU_ACCT_PH_OP_INVAL_END,	/* ops: translation_invalidate_end */
++	LKL_CPU_ACCT_PH_OP_RELEASE,	/* ops: release (native vmspace) */
++	LKL_CPU_ACCT_PH_OP_OVERLAP,	/* ops: translation_overlap */
++	LKL_CPU_ACCT_PH_OP_ATTACH,	/* ops: attach */
++	LKL_CPU_ACCT_PH_COUNT
++};
++#define LKL_CPU_ACCT_PH_SLOTS 20
++struct lkl_cpu_acct_phases {
++	u64 version;
++	u64 count[LKL_CPU_ACCT_PH_SLOTS];
++	u64 wall_tsc[LKL_CPU_ACCT_PH_SLOTS];
++	u64 off_tsc[LKL_CPU_ACCT_PH_SLOTS];
++};
++int lkl_cpu_acct_phases_snapshot(struct lkl_cpu_acct_phases *out);
++/* Cumulative off-CPU cycles of the current task (task struct field). */
++u64 lkl_cpu_acct_off_total(void);
++void lkl_cpu_acct_ph_add(unsigned int ph, u64 wall, u64 off);
++/* Charge the lease owner's time slice since the last slice to @prev. */
++void lkl_cpu_acct_seg_switch(struct task_struct *prev, u64 now);
++
++/* End phase @ph at now and start the next one: t/o are the running marks. */
++#define LKL_ACCT_PH_BEGIN(t, o) do { \
++	(t) = lkl_cpu_acct_tsc(); (o) = lkl_cpu_acct_off_total(); } while (0)
++#define LKL_ACCT_PH_LAP(ph, t, o) do { \
++	u64 _now = lkl_cpu_acct_tsc(), _off = lkl_cpu_acct_off_total(); \
++	lkl_cpu_acct_ph_add((ph), _now - (t), _off - (o)); \
++	(t) = _now; (o) = _off; } while (0)
++/* Time one expression (e.g. a host projection op call) as phase @ph. */
++#define LKL_ACCT_OP(ph, expr) ({ \
++	u64 _t = lkl_cpu_acct_tsc(), _o = lkl_cpu_acct_off_total(); \
++	__typeof__(expr) _r = (expr); \
++	lkl_cpu_acct_ph_add((ph), lkl_cpu_acct_tsc() - _t, \
++			    lkl_cpu_acct_off_total() - _o); \
++	_r; })
++
+ /* Time-source call counts, see time.c. */
+ struct lkl_cpu_acct_clock {
+ 	u64 version;
+diff --git a/arch/lkl/include/asm/processor.h b/arch/lkl/include/asm/processor.h
+index 5ff6f80..52e5c1b 100644
+--- a/arch/lkl/include/asm/processor.h
++++ b/arch/lkl/include/asm/processor.h
+@@ -59,6 +59,10 @@ struct thread_struct {
+ 	long ext_user_action;
+ 	struct lkl_ext_user_regs *ext_user_regs;
+ 	bool ext_user_is_syscall;
++	/* Lease accounting (cpu_acct.h): task key + 1 (0 = none) and the
++	 * cycles this task has spent switched out. */
++	u16 acct_key;
++	u64 acct_off_start, acct_off_total;
+ 	struct lkl_external_task *ext_user_task;
+ 	bool ext_user_active;
+ 	bool ext_user_uaccess;
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+index d28e2cc..73f469f 100644
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -169,10 +169,68 @@ static unsigned int lkl_cpu_acct_wait_bucket(unsigned int waiters)
+ 		     LKL_CPU_ACCT_WAIT_BUCKETS - 1);
+ }
+ 
++/*
++ * True occupancy of the lease by the task that ran, see cpu_acct.h.  seg_start
++ * is the start of the current slice (set at hold begin and at every task
++ * switch), written under the lease like everything below.
++ */
++static struct lkl_cpu_acct_runs cpu_acct_runs = { .version = 1 };
++static struct lkl_cpu_acct_holdhist cpu_acct_hist = { .version = 1 };
++static struct lkl_cpu_acct_phases cpu_acct_phases = { .version = 1 };
++static u64 cpu_acct_seg_start;
++static u64 cpu_acct_hold_switches;
++
++static unsigned int lkl_cpu_acct_task_key(struct task_struct *task)
++{
++	u16 key = task->thread.acct_key;
++
++	if (key)
++		return key - 1;
++	if (is_idle_task(task))
++		return LKL_CPU_ACCT_KEY_IDLE;
++	if (task->flags & PF_KTHREAD)
++		return LKL_CPU_ACCT_KEY_KTHREAD;
++	return LKL_CPU_ACCT_KEY_EXTOTHER;
++}
++
++static void lkl_cpu_acct_seg_close(struct task_struct *task, u64 now)
++{
++	unsigned int key = lkl_cpu_acct_task_key(task);
++
++	if (cpu_acct_seg_start && now > cpu_acct_seg_start) {
++		cpu_acct_runs.run_tsc[key] += now - cpu_acct_seg_start;
++		cpu_acct_runs.segs[key]++;
++	}
++	cpu_acct_seg_start = now;
++}
++
++void lkl_cpu_acct_seg_switch(struct task_struct *prev, u64 now)
++{
++	lkl_cpu_acct_seg_close(prev, now);
++	cpu_acct_hold_switches++;
++	cpu_acct_hist.switches++;
++}
++
++u64 lkl_cpu_acct_off_total(void)
++{
++	return current->thread.acct_off_total;
++}
++
++void lkl_cpu_acct_ph_add(unsigned int ph, u64 wall, u64 off)
++{
++	if (ph >= LKL_CPU_ACCT_PH_SLOTS)
++		return;
++	cpu_acct_phases.count[ph]++;
++	cpu_acct_phases.wall_tsc[ph] += wall;
++	cpu_acct_phases.off_tsc[ph] += off;
++}
++
+ /* cpu.lock held, cpu.owner still none: the outermost acquire. */
+ static void lkl_cpu_acct_hold_begin(void)
+ {
+ 	cpu.acct_start = lkl_cpu_acct_tsc();
++	cpu_acct_seg_start = cpu.acct_start;
++	cpu_acct_hold_switches = 0;
+ 	cpu_acct.gets++;
+ 	cpu_acct.waiters_hist[lkl_cpu_acct_wait_bucket(
+ 		cpu.sleepers + cpu.handoffs)]++;
+@@ -237,8 +295,20 @@ static unsigned int lkl_cpu_acct_hold_kind(void)
+ static void lkl_cpu_acct_hold_end(void)
+ {
+ 	unsigned int kind = lkl_cpu_acct_hold_kind();
+-	u64 held = lkl_cpu_acct_tsc() - cpu.acct_start;
+-
++	u64 now = lkl_cpu_acct_tsc();
++	u64 held = now - cpu.acct_start;
++	unsigned int bucket = min_t(unsigned int, fls64(held),
++				    LKL_CPU_ACCT_HIST_BUCKETS - 1);
++
++	if (held > cpu_acct_hist.max_tsc) {
++		cpu_acct_hist.max_tsc = held;
++		cpu_acct_hist.max_kind = kind;
++		cpu_acct_hist.max_key = lkl_cpu_acct_task_key(current);
++		cpu_acct_hist.max_switches = cpu_acct_hold_switches;
++	}
++	cpu_acct_hist.count[kind][bucket]++;
++	cpu_acct_hist.tsc[kind][bucket] += held;
++	lkl_cpu_acct_seg_close(current, now);
+ 	cpu_acct.holds[kind]++;
+ 	cpu_acct.held_tsc[kind] += held;
+ 	if (kind == LKL_CPU_ACCT_HOLD_EXT_OTHER)
+@@ -568,6 +638,39 @@ int lkl_ext_user_cpu_acct_snapshot(struct lkl_cpu_acct_snapshot *out)
+ 	return 0;
+ }
+ 
++static int lkl_cpu_acct_copy(const void *src_, void *dst_, size_t size)
++{
++	const u64 *src = src_;
++	u64 *dst = dst_;
++	size_t i;
++
++	/* Lock-free: a snapshot may span one slice being added. */
++	for (i = 0; i < size / sizeof(u64); i++)
++		dst[i] = READ_ONCE(src[i]);
++	return 0;
++}
++
++int lkl_cpu_acct_runs_snapshot(struct lkl_cpu_acct_runs *out)
++{
++	if (!out)
++		return -EINVAL;
++	return lkl_cpu_acct_copy(&cpu_acct_runs, out, sizeof(*out));
++}
++
++int lkl_cpu_acct_holdhist_snapshot(struct lkl_cpu_acct_holdhist *out)
++{
++	if (!out)
++		return -EINVAL;
++	return lkl_cpu_acct_copy(&cpu_acct_hist, out, sizeof(*out));
++}
++
++int lkl_cpu_acct_phases_snapshot(struct lkl_cpu_acct_phases *out)
++{
++	if (!out)
++		return -EINVAL;
++	return lkl_cpu_acct_copy(&cpu_acct_phases, out, sizeof(*out));
++}
++
+ /*
+  * Copy up to @max EXT_OTHER acquirer sites (unordered; the overflow site, if
+  * any, last) and return how many.  *@base is the address of lkl_cpu_get():
+diff --git a/arch/lkl/kernel/ext_user/entry.c b/arch/lkl/kernel/ext_user/entry.c
+index 8b210f8..b5ca8a7 100644
+--- a/arch/lkl/kernel/ext_user/entry.c
++++ b/arch/lkl/kernel/ext_user/entry.c
+@@ -268,6 +268,7 @@ static void lkl_ext_user_end_cpu_held(struct lkl_external_task *handle)
+ 	if (task) {
+ 		task->thread.ext_user_active = false;
+ 		task->thread.ext_user_task = NULL;
++		task->thread.acct_key = 0;
+ 	}
+ }
+ 
+@@ -320,6 +321,8 @@ int lkl_ext_user_begin_acct(struct lkl_external_task *handle,
+ 	}
+ 	if (kind == LKL_CPU_ACCT_HOLD_SYSCALL)
+ 		lkl_ext_acct_step_begin(lkl_external_task_acct_steps_slot(handle));
++	else if (kind == LKL_CPU_ACCT_HOLD_FAULT)
++		LKL_CPU_ACCT_SET_KEY(current, LKL_CPU_ACCT_KEY_FAULT);
+ 	stamps = lkl_external_task_acct_slot(handle);
+ 	if (stamps) {
+ 		stamps->enter_tsc = enter;
+@@ -664,6 +667,7 @@ static void lkl_ext_run_guarded(void)
+ 		step[2] = lkl_cpu_acct_tsc();
+ 	if (thread->ext_user_is_syscall) {
+ 		nr = regs->rax;
++		LKL_CPU_ACCT_SET_KEY(current, nr < 512 ? (unsigned int)nr : 511U);
+ 		ptregs->orig_ax = nr;
+ 		lkl_kobs_syscall_attempt(ptregs->orig_ax);
+ 		ptregs->ax = -ENOSYS;
+@@ -768,6 +772,7 @@ long lkl_ext_user_resume_chained(struct lkl_external_task *handle,
+ 	if (ret)
+ 		return ret;
+ 	lkl_cpu_acct_hint(LKL_CPU_ACCT_HOLD_FAULT);
++	LKL_CPU_ACCT_SET_KEY(current, LKL_CPU_ACCT_KEY_FAULT);
+ 	ret = lkl_ext_run(handle, regs, false);
+ 	lkl_ext_user_end_acct(handle);
+ 	return ret;
+@@ -820,6 +825,8 @@ long lkl_ext_user_stop_cpu_held(struct lkl_external_task *handle,
+ 	task = lkl_ext_user_task_struct(handle);
+ 	step = fault ? NULL : lkl_external_task_acct_steps_slot(handle);
+ 	lkl_ext_acct_step_begin(step);
++	if (fault)
++		LKL_CPU_ACCT_SET_KEY(task, LKL_CPU_ACCT_KEY_FAULT);
+ 	task->thread.xstate.size = xstate_in->size;
+ 	task->thread.xstate.reserved = xstate_in->reserved;
+ 	task->thread.xstate.xfeatures = xstate_in->xfeatures;
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+index b1d739e..c020564 100644
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -403,7 +403,9 @@ bool lkl_ext_user_mmput_projection(struct mm_struct *mm, bool asynchronous)
+ 	}
+ 	lkl_ext_user_mark_shared_dirty(mm, NULL, 0, ULONG_MAX);
+ 	error = context->vmspace && lkl_ext_user_projection_ops ?
+-		lkl_ext_user_projection_ops->release(context->vmspace, context->id) : 0;
++		LKL_ACCT_OP(LKL_CPU_ACCT_PH_OP_RELEASE,
++			lkl_ext_user_projection_ops->release(context->vmspace,
++							     context->id)) : 0;
+ 	if (WARN_ON_ONCE(error))
+ 		return false; /* Never free pages without native unmapping proof. */
+ 	context->vmspace = NULL;
+@@ -1783,8 +1785,9 @@ int lkl_ext_user_prepare_unmap(struct mm_struct *mm, unsigned long start,
+ 		overlaps_code = true;
+ 	}
+ 	if (overlaps_code) {
+-		int error = lkl_ext_user_projection_ops->translation_overlap(
+-			context->vmspace, context->id, start, end - start);
++		int error = LKL_ACCT_OP(LKL_CPU_ACCT_PH_OP_OVERLAP,
++			lkl_ext_user_projection_ops->translation_overlap(
++			context->vmspace, context->id, start, end - start));
+ 
+ 		if (error)
+ 			return lkl_ext_user_fail_mm(mm, error);
+@@ -1982,7 +1985,9 @@ static int lkl_ext_user_fail_mm_at(struct mm_struct *mm, int error,
+ 	if (vmspace && !context->released && lkl_ext_user_projection_ops &&
+ 	    lkl_ext_user_projection_ops->release) {
+ 		context->released = true;
+-		(void)lkl_ext_user_projection_ops->release(vmspace, context->id);
++		(void)LKL_ACCT_OP(LKL_CPU_ACCT_PH_OP_RELEASE,
++			lkl_ext_user_projection_ops->release(vmspace,
++							     context->id));
+ 	}
+ 	lkl_ext_user_kill_mm(mm);
+ 	return error ? error : -EIO;
+@@ -2001,8 +2006,9 @@ static int lkl_ext_user_project_ops(struct mm_struct *mm,
+ 	u32 index;
+ 	int error;
+ 
+-	error = lkl_ext_user_projection_ops->project(context->vmspace,
+-		ops, count);
++	error = LKL_ACCT_OP(LKL_CPU_ACCT_PH_OP_PROJECT,
++		lkl_ext_user_projection_ops->project(context->vmspace,
++		ops, count));
+ 	if (error)
+ 		return error;
+ 	for (index = 0; index < count; index++) {
+@@ -2822,8 +2828,9 @@ static void lkl_ext_user_invalidate_notifier_end(struct mmu_notifier *mn,
+ 	if (error)
+ 		goto fail;
+ 	if (!lkl_ext_user_range_preserves_frames(range))
+-		error = lkl_ext_user_projection_ops->translation_invalidate_end(
+-			context->vmspace, context->id, start, end - start);
++		error = LKL_ACCT_OP(LKL_CPU_ACCT_PH_OP_INVAL_END,
++			lkl_ext_user_projection_ops->translation_invalidate_end(
++			context->vmspace, context->id, start, end - start));
+ 	if (!error)
+ 		return;
+ fail:
+@@ -2847,7 +2854,9 @@ static void lkl_ext_user_release_notifier(struct mmu_notifier *mn,
+ 	context->vmspace = NULL;
+ 	if (vmspace && !context->released && lkl_ext_user_projection_ops) {
+ 		context->released = true;
+-		error = lkl_ext_user_projection_ops->release(vmspace, context->id);
++		error = LKL_ACCT_OP(LKL_CPU_ACCT_PH_OP_RELEASE,
++			lkl_ext_user_projection_ops->release(vmspace,
++							     context->id));
+ 	}
+ 	if (error)
+ 		context->failed = true;
+@@ -3046,8 +3055,9 @@ int lkl_ext_user_attach_vmspace(struct lkl_external_task *handle, void *opaque)
+ 		INIT_WORK(&context->release_work, lkl_ext_user_release_projection_work);
+ 		context->pinned_mm = current->mm;
+ 		site = "native_attach";
+-		error = lkl_ext_user_projection_ops->attach(opaque, context->id,
+-			task_tgid_vnr(task), task_pid_vnr(task));
++		error = LKL_ACCT_OP(LKL_CPU_ACCT_PH_OP_ATTACH,
++			lkl_ext_user_projection_ops->attach(opaque, context->id,
++			task_tgid_vnr(task), task_pid_vnr(task)));
+ 		if (error) {
+ 			xa_erase(&lkl_ext_user_projection_pins, context->id);
+ 			mmput(current->mm);
+diff --git a/arch/lkl/kernel/threads.c b/arch/lkl/kernel/threads.c
+index d0785c2..8cf1e32 100644
+--- a/arch/lkl/kernel/threads.c
++++ b/arch/lkl/kernel/threads.c
+@@ -180,6 +180,14 @@ struct task_struct *__switch_to(struct task_struct *prev,
+ 
+ 	acct_sw_enter = lkl_cpu_acct_tsc();
+ 	acct_sw_exit = 0;
++	/* Charge the outgoing task's lease slice; track off-CPU time. */
++	lkl_cpu_acct_seg_switch(prev, acct_sw_enter);
++	prev->thread.acct_off_start = acct_sw_enter;
++	if (next->thread.acct_off_start) {
++		next->thread.acct_off_total +=
++			acct_sw_enter - next->thread.acct_off_start;
++		next->thread.acct_off_start = 0;
++	}
+ 	_current_thread_info = _next;
+ 	_next->prev_sched = prev;
+ 	abs_prev = prev;
+@@ -351,6 +359,9 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+ 	struct thread_info *ti = task_thread_info(p);
+ 	struct thread_bootstrap_arg *tba;
+ 
++	p->thread.acct_key = 0;
++	p->thread.acct_off_start = 0;
++	p->thread.acct_off_total = 0;
+ 	/*
+ 	 * Native continuations and host-thread ownership cannot cross clone.
+ 	 * This includes io_uring workers with args->fn, not only external-user
+diff --git a/kernel/exit.c b/kernel/exit.c
+index 8c0a4c6..1134391 100644
+--- a/kernel/exit.c
++++ b/kernel/exit.c
+@@ -961,6 +961,7 @@ void __noreturn do_exit(long code)
+ 	/* Always-on (all builds): TSC cycles of do_exit for managed mms. */
+ 	bool acct = tsk->mm && lkl_ext_user_mm_managed(tsk->mm);
+ 	u64 acct_started = acct ? lkl_cpu_acct_tsc() : 0;
++	u64 acct_pt = acct_started, acct_po = acct ? lkl_cpu_acct_off_total() : 0;
+ #endif
+ 
+ 	WARN_ON(irqs_disabled());
+@@ -1010,8 +1011,16 @@ void __noreturn do_exit(long code)
+ #if defined(CONFIG_LKL_EXT_USER) && LKL_EXT_USER_DIAG_PRINTK
+ 	if (profile)
+ 		before_mm = ktime_get_ns();
++#endif
++#ifdef CONFIG_LKL_EXT_USER
++	if (acct)
++		LKL_ACCT_PH_LAP(LKL_CPU_ACCT_PH_EXIT_PRE, acct_pt, acct_po);
+ #endif
+ 	exit_mm();
++#ifdef CONFIG_LKL_EXT_USER
++	if (acct)
++		LKL_ACCT_PH_LAP(LKL_CPU_ACCT_PH_EXIT_MM, acct_pt, acct_po);
++#endif
+ #if defined(CONFIG_LKL_EXT_USER) && LKL_EXT_USER_DIAG_PRINTK
+ 	if (profile)
+ 		after_mm = ktime_get_ns();
+@@ -1030,6 +1039,10 @@ void __noreturn do_exit(long code)
+ 	exit_task_namespaces(tsk);
+ 	exit_task_work(tsk);
+ 	exit_thread(tsk);
++#ifdef CONFIG_LKL_EXT_USER
++	if (acct)
++		LKL_ACCT_PH_LAP(LKL_CPU_ACCT_PH_EXIT_FILES, acct_pt, acct_po);
++#endif
+ #if defined(CONFIG_LKL_EXT_USER) && LKL_EXT_USER_DIAG_PRINTK
+ 	if (profile)
+ 		after_cleanup = ktime_get_ns();
+@@ -1054,9 +1067,11 @@ void __noreturn do_exit(long code)
+ 	exit_tasks_rcu_start();
+ 	exit_notify(tsk, group_dead);
+ #ifdef CONFIG_LKL_EXT_USER
+-	if (acct)
++	if (acct) {
++		LKL_ACCT_PH_LAP(LKL_CPU_ACCT_PH_EXIT_NOTIFY, acct_pt, acct_po);
+ 		lkl_cpu_acct_life_add(LKL_CPU_ACCT_LIFE_EXIT,
+ 				      lkl_cpu_acct_tsc() - acct_started);
++	}
+ #endif
+ #if defined(CONFIG_LKL_EXT_USER) && LKL_EXT_USER_DIAG_PRINTK
+ 	if (profile) {
+diff --git a/mm/madvise.c b/mm/madvise.c
+index 6c75bc3..a81486c 100644
+--- a/mm/madvise.c
++++ b/mm/madvise.c
+@@ -35,6 +35,7 @@
+ #include <asm/tlb.h>
+ #ifdef CONFIG_LKL_EXT_USER
+ #include <asm/ext_user_mm.h>
++#include <asm/cpu_acct.h>
+ #include <linux/ktime.h>
+ #include <linux/sched/signal.h>
+ #endif
+@@ -900,7 +901,9 @@ static long lkl_ext_user_madvise_resident(struct vm_area_struct *vma,
+ 	u64 rehome_end, prepare_end, zap_end, finished;
+ #endif
+ 	int error;
++	u64 acct_t, acct_o;
+ 
++	LKL_ACCT_PH_BEGIN(acct_t, acct_o);
+ 	error = lkl_ext_user_rehome_range(mm, start, end);
+ 	if (error)
+ 		return error;
+@@ -913,11 +916,14 @@ static long lkl_ext_user_madvise_resident(struct vm_area_struct *vma,
+ #if LKL_EXT_USER_DIAG_PRINTK
+ 	prepare_end = ktime_get_ns();
+ #endif
++	LKL_ACCT_PH_LAP(LKL_CPU_ACCT_PH_MADV_PREP, acct_t, acct_o);
+ 	zap_page_range_single(vma, start, end - start, NULL);
++	LKL_ACCT_PH_LAP(LKL_CPU_ACCT_PH_MADV_ZAP, acct_t, acct_o);
+ #if LKL_EXT_USER_DIAG_PRINTK
+ 	zap_end = ktime_get_ns();
+ #endif
+ 	error = lkl_ext_user_project_mm_range(mm, start, end);
++	LKL_ACCT_PH_LAP(LKL_CPU_ACCT_PH_MADV_PROJ, acct_t, acct_o);
+ 	if (error)
+ 		goto project_failed;
+ #if LKL_EXT_USER_DIAG_PRINTK
+@@ -1477,7 +1483,8 @@ int madvise_set_anon_name(struct mm_struct *mm, unsigned long start,
+  *  -EAGAIN - a kernel resource was temporarily unavailable.
+  *  -EPERM  - memory is sealed.
+  */
+-int do_madvise(struct mm_struct *mm, unsigned long start, size_t len_in, int behavior)
++static int __do_madvise(struct mm_struct *mm, unsigned long start,
++			size_t len_in, int behavior)
+ {
+ 	unsigned long end;
+ 	int error;
+@@ -1540,6 +1547,22 @@ int do_madvise(struct mm_struct *mm, unsigned long start, size_t len_in, int beh
+ 	return error;
+ }
+ 
++int do_madvise(struct mm_struct *mm, unsigned long start, size_t len_in, int behavior)
++{
++#ifdef CONFIG_LKL_EXT_USER
++	if (lkl_ext_user_mm_managed(mm)) {
++		u64 t, o;
++		int ret;
++
++		LKL_ACCT_PH_BEGIN(t, o);
++		ret = __do_madvise(mm, start, len_in, behavior);
++		LKL_ACCT_PH_LAP(LKL_CPU_ACCT_PH_MADV_TOTAL, t, o);
++		return ret;
++	}
++#endif
++	return __do_madvise(mm, start, len_in, behavior);
++}
++
+ SYSCALL_DEFINE3(madvise, unsigned long, start, size_t, len_in, int, behavior)
+ {
+ 	return do_madvise(current->mm, start, len_in, behavior);
+diff --git a/mm/mmap.c b/mm/mmap.c
+index 6b16720..3e00640 100644
+--- a/mm/mmap.c
++++ b/mm/mmap.c
+@@ -2020,10 +2020,16 @@ void exit_mmap(struct mm_struct *mm)
+ 	/* Always-on (all builds): TSC cycles of the teardown, see cpu.c. */
+ 	bool acct = lkl_ext_user_mm_managed(mm);
+ 	u64 acct_started = acct ? lkl_cpu_acct_tsc() : 0;
++	u64 acct_pt = acct_started, acct_po = acct ? lkl_cpu_acct_off_total() : 0;
+ #endif
+ 
+ 	/* mm's last user has gone, and its about to be pulled down */
+ 	mmu_notifier_release(mm);
++#ifdef CONFIG_LKL_EXT_USER
++	if (acct)
++		LKL_ACCT_PH_LAP(LKL_CPU_ACCT_PH_MM_NOTIFIER_REL, acct_pt,
++				acct_po);
++#endif
+ #if defined(CONFIG_LKL_EXT_USER) && LKL_EXT_USER_DIAG_PRINTK
+ 	if (profile)
+ 		released = ktime_get_ns();
+@@ -2051,6 +2057,10 @@ void exit_mmap(struct mm_struct *mm)
+ 	/* Use ULONG_MAX here to ensure all VMAs in the mm are unmapped */
+ 	unmap_vmas(&tlb, &vmi.mas, vma, 0, ULONG_MAX, ULONG_MAX, false);
+ 	mmap_read_unlock(mm);
++#ifdef CONFIG_LKL_EXT_USER
++	if (acct)
++		LKL_ACCT_PH_LAP(LKL_CPU_ACCT_PH_MM_UNMAP, acct_pt, acct_po);
++#endif
+ #if defined(CONFIG_LKL_EXT_USER) && LKL_EXT_USER_DIAG_PRINTK
+ 	if (profile)
+ 		unmapped = ktime_get_ns();
+@@ -2067,6 +2077,10 @@ void exit_mmap(struct mm_struct *mm)
+ 	free_pgtables(&tlb, &vmi.mas, vma, FIRST_USER_ADDRESS,
+ 		      USER_PGTABLES_CEILING, true);
+ 	tlb_finish_mmu(&tlb);
++#ifdef CONFIG_LKL_EXT_USER
++	if (acct)
++		LKL_ACCT_PH_LAP(LKL_CPU_ACCT_PH_MM_PGTABLES, acct_pt, acct_po);
++#endif
+ #if defined(CONFIG_LKL_EXT_USER) && LKL_EXT_USER_DIAG_PRINTK
+ 	if (profile)
+ 		tables_freed = ktime_get_ns();
+@@ -2111,9 +2125,11 @@ destroy:
+ 	}
+ #endif
+ #ifdef CONFIG_LKL_EXT_USER
+-	if (acct)
++	if (acct) {
++		LKL_ACCT_PH_LAP(LKL_CPU_ACCT_PH_MM_VMAS, acct_pt, acct_po);
+ 		lkl_cpu_acct_life_add(LKL_CPU_ACCT_LIFE_MM_TEARDOWN,
+ 				      lkl_cpu_acct_tsc() - acct_started);
++	}
+ #endif
+ }
+ 
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index 8a52426..6e7b30c 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -350,6 +350,66 @@ struct lkl_cpu_acct_clock {
+ };
+ int lkl_cpu_acct_clock_snapshot(struct lkl_cpu_acct_clock *out);
+ 
++/*
++ * True lease occupancy and the long holders (patch 0308).  While the lease
++ * is held, the task that is current runs Linux code; a task that sleeps is
++ * not running, even if other tasks run inside the same lease hold.  The
++ * lease owner's time is sliced at every task switch and at the outermost
++ * release and charged to the running task's key: 0..511 the syscall number
++ * of an external-task syscall (clamped to 511), or LKL_CPU_ACCT_KEY_*.
++ * run_tsc[key] is exclusive on-CPU cycles with the lease held (sleeps
++ * excluded), segs[key] the number of slices.  Bind/import/export time of a
++ * syscall entry is charged to KEY_EXTOTHER.
++ */
++#define LKL_CPU_ACCT_HOLD_PROF_DECLARED_BY_KERNEL 1
++#define LKL_CPU_ACCT_KEYS 516
++#define LKL_CPU_ACCT_KEY_FAULT 512
++#define LKL_CPU_ACCT_KEY_EXTOTHER 513
++#define LKL_CPU_ACCT_KEY_KTHREAD 514
++#define LKL_CPU_ACCT_KEY_IDLE 515
++struct lkl_cpu_acct_runs {
++	uint64_t version;	/* 1 */
++	uint64_t run_tsc[LKL_CPU_ACCT_KEYS];
++	uint64_t segs[LKL_CPU_ACCT_KEYS];
++};
++int lkl_cpu_acct_runs_snapshot(struct lkl_cpu_acct_runs *out);
++
++/*
++ * Hold duration histogram per hold kind (0 syscall, 1 fault, 2 ext_other,
++ * 3 irq, 4 kthread, 5 idle): bucket b counts holds whose cycle count has b
++ * significant bits, i.e. [2^(b-1), 2^b).  max_* describe the longest hold:
++ * cycles, kind, running-task key at release, task switches inside it;
++ * switches = task switches inside all holds.
++ */
++#define LKL_CPU_ACCT_HIST_BUCKETS 48
++struct lkl_cpu_acct_holdhist {
++	uint64_t version;	/* 1 */
++	uint64_t count[6][LKL_CPU_ACCT_HIST_BUCKETS];
++	uint64_t tsc[6][LKL_CPU_ACCT_HIST_BUCKETS];
++	uint64_t max_tsc, max_kind, max_key, max_switches;
++	uint64_t switches;
++};
++int lkl_cpu_acct_holdhist_snapshot(struct lkl_cpu_acct_holdhist *out);
++
++/*
++ * Sub-steps of exit_group/do_exit, exit_mmap, madvise and the host projection
++ * ops (managed mms): count, wall cycles, and of those the cycles the task was
++ * switched out (sleeping/waiting for the lease); wall - off is time it ran
++ * with the lease.  Slots: 0 exit_pre 1 exit_mm 2 exit_files 3 exit_notify
++ * 4 mm_notifier_release 5 mm_unmap 6 mm_pgtables 7 mm_vmas 8 madv_total
++ * 9 madv_prep 10 madv_zap 11 madv_proj 12 op_project 13 op_inval_end
++ * 14 op_release 15 op_overlap 16 op_attach.  Host ops (12..16) are
++ * synchronous host calls made with the lease held.
++ */
++#define LKL_CPU_ACCT_PH_SLOTS 20
++struct lkl_cpu_acct_phases {
++	uint64_t version;	/* 1 */
++	uint64_t count[LKL_CPU_ACCT_PH_SLOTS];
++	uint64_t wall_tsc[LKL_CPU_ACCT_PH_SLOTS];
++	uint64_t off_tsc[LKL_CPU_ACCT_PH_SLOTS];
++};
++int lkl_cpu_acct_phases_snapshot(struct lkl_cpu_acct_phases *out);
++
+ #ifdef __cplusplus
+ }
+ #endif

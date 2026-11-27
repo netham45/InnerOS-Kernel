@@ -1,0 +1,11 @@
+=====PS
+--- pid 2958 bash -c 
+echo "UPTIME $(cut -d" " -f1 /proc/uptime)"
+for f in ff-stderr.log ff-moz.log chrome-stderr.log; do echo "=====FILE $f $(wc -c < /tmp/$f 2>/dev/null) bytes"; tail -
+for u in lklfb-ssh-firefox lklfb-ssh-chrome lklfb-ssh-chrome-waiter; do echo "=====JOURNAL $u"; journalctl -u $u --no-pa
+echo "=====PS"
+for p in $(pgrep -f "firefox|chrome"); do echo "--- pid $p $(tr "\0" " " </proc/$p/cmdline | cut -c1-120)"; ps -L -o tid
+echo "=====DONE" 
+    TID STAT %CPU WCHAN                    COMMAND
+   2958 Ss    3.1 -                        bash
+=====DONE

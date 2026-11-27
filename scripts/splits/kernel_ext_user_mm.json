@@ -1,0 +1,9 @@
+{"source": "kernel/arch/lkl/kernel/ext_user/mm.c",
+ "pieces": [
+  {"file": "kernel/arch/lkl/kernel/ext_user/mm_blocks.inc", "from": "lkl_ext_user_block_key", "title": "block table: lookup, shared-file pinning, block commit/retire/adopt"},
+  {"file": "kernel/arch/lkl/kernel/ext_user/mm_projection.inc", "from": "lkl_ext_user_prepare_unmap", "title": "unmap preparation, projection op queue, flush, PTE protection, migration tickets"},
+  {"file": "kernel/arch/lkl/kernel/ext_user/mm_pte_notifier.inc", "from": "lkl_ext_user_uaccess_generation", "title": "PTE update/clear, TLB flush, MMU notifier, fork batching and fork diff"},
+  {"file": "kernel/arch/lkl/kernel/ext_user/mm_attach.inc", "from": "lkl_ext_user_prepare_initial_stack", "title": "vmspace attach, translation/native/special reservations, flush waits, stack window"},
+  {"file": "kernel/arch/lkl/kernel/ext_user/mm_reconcile.inc", "from": "lkl_ext_user_file_write_mm", "title": "file-write invalidation, block revoke and reconcile, mmap revoke edges"},
+  {"file": "kernel/arch/lkl/kernel/ext_user/mm_fault.inc", "from": "lkl_ext_user_project_mm_range", "title": "projection fault path and page-fault entry points"}
+ ]}

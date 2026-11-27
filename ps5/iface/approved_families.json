@@ -1,0 +1,4 @@
+{
+  "schema_version": 1,
+  "families": ["function_time", "layout_sync", "function_vm", "function_mem", "layout_vm", "function_sync", "function_proc_thread", "layout_proc_thread", "layout_trapframe", "layout_signal", "function_socket", "function_file_vfs", "layout_file_net", "function_misc", "layout_entry", "data_symbols", "layout_constants_sizes", "inline_semantics", "loader_surface", "static_forbidden"]
+}

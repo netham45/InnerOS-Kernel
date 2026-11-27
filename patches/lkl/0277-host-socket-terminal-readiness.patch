@@ -1,0 +1,85 @@
+diff --git a/arch/lkl/kernel/host_socket.c b/arch/lkl/kernel/host_socket.c
+--- a/arch/lkl/kernel/host_socket.c
++++ b/arch/lkl/kernel/host_socket.c
+@@ -80,7 +80,7 @@ static int host_wait(struct socket *sock, int events)
+ 		schedule();
+ 	}
+ 	finish_wait(sk_sleep(sock->sk), &wait);
+-	return result < 0 ? result : 0;
++	return result;
+ }
+ 
+ static irqreturn_t host_socket_interrupt(int irq, void *opaque)
+@@ -195,14 +195,19 @@ static int host_connect(struct socket *sock, struct sockaddr *address,
+ 	int result = host_call(LKL_HOST_SOCKET_CONNECT, &request);
+ 
+ 	if (result == -EINPROGRESS && !(flags & O_NONBLOCK)) {
+-		int error = 0;
++		int error = 0, ready;
++
+ 		request.option = &error;
+ 		request.option_length = sizeof(error);
+-		result = host_wait(sock, LKL_HOST_SOCKET_WRITABLE);
+-		if (!result)
++		ready = host_wait(sock, LKL_HOST_SOCKET_WRITABLE);
++		result = ready < 0 ? ready : 0;
++		if (!result) {
+ 			result = host_call(LKL_HOST_SOCKET_GET_ERROR, &request);
+-		if (!result && error)
+-			result = -error;
++			if (!result)
++				result = error ? -error :
++					(ready & (LKL_HOST_SOCKET_ERROR |
++					LKL_HOST_SOCKET_HANGUP)) ? -ECONNRESET : 0;
++		}
+ 	}
+ 	if (!result)
+ 		sock->state = SS_CONNECTED;
+@@ -232,10 +237,15 @@ static int host_accept(struct socket *sock, struct socket *newsock,
+ 	for (;;) {
+ 		result = host_call(LKL_HOST_SOCKET_ACCEPT, &request);
+ 		if (result != -EAGAIN || (argument->flags & O_NONBLOCK))
+ 			break;
+ 		result = host_wait(sock, LKL_HOST_SOCKET_READABLE);
+-		if (result)
++		if (result < 0)
++			break;
++		if (result & (LKL_HOST_SOCKET_HANGUP | LKL_HOST_SOCKET_ERROR)) {
++			result = result & LKL_HOST_SOCKET_HANGUP ?
++				-EINVAL : -ECONNABORTED;
+ 			break;
++		}
+ 	}
+ 	if (result)
+ 		return result;
+@@ -419,9 +429,14 @@ static int host_sendmsg(struct socket *sock, struct msghdr *message,
+ 		result = host_call(LKL_HOST_SOCKET_SENDMSG, &request);
+ 		if (result != -EAGAIN || (message->msg_flags & MSG_DONTWAIT))
+ 			break;
+ 		result = host_wait(sock, LKL_HOST_SOCKET_WRITABLE);
+-		if (result)
++		if (result < 0)
++			break;
++		if (result & (LKL_HOST_SOCKET_HANGUP | LKL_HOST_SOCKET_ERROR)) {
++			result = result & LKL_HOST_SOCKET_HANGUP ?
++				-EPIPE : -ECONNRESET;
+ 			break;
++		}
+ 	}
+ 	if (result > 0)
+ 		iov_iter_advance(&message->msg_iter, result);
+@@ -460,8 +475,13 @@ static int host_recvmsg(struct socket *sock, struct msghdr *message,
+ 		result = host_call(LKL_HOST_SOCKET_RECVMSG, &request);
+ 		if (result != -EAGAIN || (flags & MSG_DONTWAIT))
+ 			break;
+ 		result = host_wait(sock, LKL_HOST_SOCKET_READABLE);
+-		if (result)
++		if (result < 0)
++			break;
++		if (result & (LKL_HOST_SOCKET_HANGUP | LKL_HOST_SOCKET_ERROR)) {
++			result = result & LKL_HOST_SOCKET_HANGUP ?
++				0 : -ECONNRESET;
+ 			break;
++		}
+ 	}
+ 	if (result > 0) {

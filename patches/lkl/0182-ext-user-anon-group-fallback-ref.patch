@@ -1,0 +1,22 @@
+ext_user: do not drop an unreferenced page in the anon group rebuild
+
+lkl_ext_user_rebuild_anon_group() records old_pages[index] before it
+checks the folio, and its exit path puts every recorded page. A present
+non-anonymous or large folio fell back without a reference but was still
+put. Forget the page before falling back.
+
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -3451,8 +3451,11 @@
+ 		if (!old_pages[index])
+ 			goto fallback_unlock;
+ 		folio = page_folio(old_pages[index]);
+-		if (!folio_test_anon(folio) || folio_nr_pages(folio) != 1)
++		if (!folio_test_anon(folio) || folio_nr_pages(folio) != 1) {
++			/* No reference was taken on this page. */
++			old_pages[index] = NULL;
+ 			goto fallback_unlock;
++		}
+ 		folio_get(folio);
+ 		present++;
+ 	}

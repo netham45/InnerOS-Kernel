@@ -1,0 +1,672 @@
+{
+  "family": "layout_trapframe",
+  "firmware": "10.60",
+  "cases": [
+    {
+      "id": "kabi.offset.trapframe.tf_addr",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.trapframe.tf_addr",
+        "offset": 128
+      },
+      "execution": "live_object",
+      "invariant": "The native sv_trap hook captures typed fields in the live user #PF trapframe, returns nonzero to continue native signal delivery, and compares them to independent user siginfo/mcontext after sibling join and hook drain.",
+      "setup": "ARM: validate loader-stamped private vector, allocate <=256-byte persistent M_TEMP owner, install empty sv_trap observer and publish kernel_state before arming one user fault sibling; TRIGGER: bound real callback and sigaction delivery.",
+      "cleanup": "FINISH after runtime joins the sole fault sibling: compare independent user fault fields, restore private sv_trap slot to NULL and drain extension active counter. Owner remains pinned; timeout fail-stops with clone/image/state pinned.",
+      "binding_status": "proven",
+      "runtime_owner": "THREAD",
+      "kernel_callbacks": [
+        "ps5_trap_user_fault"
+      ],
+      "phase": "callback",
+      "callback_rank": 86,
+      "callback_timeout_ms": 12000,
+      "macro": "PS5_CASE_TRAPFRAME_TF_ADDR",
+      "supporting_bindings": [
+        "kabi.offset.trapframe.tf_addr",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.thread.td_frame",
+        "kabi.offset.proc.p_sysent",
+        "helpers.M_TEMP",
+        "kimports.copyin",
+        "kimports.copyout",
+        "kimports.pause_sbt",
+        "helpers.malloc",
+        "helpers.private_vector_callback_owner",
+        "helpers.sysentvec.user_pagefault_callback",
+        "helpers.sysentvec.stock_677",
+        "helpers.sysentvec.stock_734",
+        "helpers.sysentvec.stock_734_alt"
+      ],
+      "witnesses": [
+        "clone_private_vector",
+        "fault_sibling",
+        "callback_reentry"
+      ],
+      "smoke_scope": "One real user #PF with independent user siginfo/mcontext R11/address/trapno witness, not syscall-frame self-comparison or kernel fault injection."
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_ds",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.trapframe.tf_ds",
+        "offset": 142
+      },
+      "execution": "live_object",
+      "invariant": "Live saved 16-bit DS selector equals the independently captured user register value for this very 504 syscall.",
+      "setup": "Runtime captures user DS/ES/FS/GS with inline movw immediately before 504 into a versioned addendum; kernel copies it with native copyin and validates the invoking trapframe/stack.",
+      "cleanup": "Read-only; no segment or saved frame mutation.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_TRAPFRAME_TF_DS",
+      "supporting_bindings": [
+        "kabi.offset.trapframe.tf_ds",
+        "kimports.copyin",
+        "kabi.offset.pcb.pcb_onfault",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_frame",
+        "kabi.offset.thread.td_kstack",
+        "kabi.offset.thread.td_kstack_pages",
+        "kabi.offset.thread.td_pcb",
+        "kabi.size.trapframe",
+        "loader.PAGE_SIZE"
+      ],
+      "witnesses": [
+        "user_segment_selectors"
+      ]
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_err",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.trapframe.tf_err",
+        "offset": 224
+      },
+      "execution": "live_object",
+      "invariant": "Decoded SYSCALL entry raw0x252ab8 establishes discriminator2 in the live frame.",
+      "setup": "Borrow invoking GS thread and validate saved frame/PCB against the live kernel stack before reading.",
+      "cleanup": "Read-only; no pointer, selector, register or return state is changed.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_TRAPFRAME_TF_ERR",
+      "supporting_bindings": [
+        "helpers.trapframe.syscall_tf_err",
+        "kabi.offset.pcb.pcb_onfault",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_frame",
+        "kabi.offset.thread.td_kstack",
+        "kabi.offset.thread.td_kstack_pages",
+        "kabi.offset.thread.td_pcb",
+        "kabi.size.trapframe",
+        "loader.PAGE_SIZE"
+      ]
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_es",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.trapframe.tf_es",
+        "offset": 140
+      },
+      "execution": "live_object",
+      "invariant": "Live saved 16-bit ES selector equals the independently captured user register value for this very 504 syscall.",
+      "setup": "Runtime captures user DS/ES/FS/GS with inline movw immediately before 504 into a versioned addendum; kernel copies it with native copyin and validates the invoking trapframe/stack.",
+      "cleanup": "Read-only; no segment or saved frame mutation.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_TRAPFRAME_TF_ES",
+      "supporting_bindings": [
+        "kabi.offset.trapframe.tf_es",
+        "kimports.copyin",
+        "kabi.offset.pcb.pcb_onfault",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_frame",
+        "kabi.offset.thread.td_kstack",
+        "kabi.offset.thread.td_kstack_pages",
+        "kabi.offset.thread.td_pcb",
+        "kabi.size.trapframe",
+        "loader.PAGE_SIZE"
+      ],
+      "witnesses": [
+        "user_segment_selectors"
+      ]
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_flags",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.trapframe.tf_flags",
+        "offset": 136
+      },
+      "execution": "live_object",
+      "invariant": "Decoded SYSCALL entry raw0x252b0d establishes saved-segment flag1 in the live 32-bit field.",
+      "setup": "Borrow invoking GS thread and validate saved frame/PCB against the live kernel stack before reading.",
+      "cleanup": "Read-only; no pointer, selector, register or return state is changed.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_TRAPFRAME_TF_FLAGS",
+      "supporting_bindings": [
+        "helpers.trapframe.syscall_tf_flags",
+        "kabi.offset.pcb.pcb_onfault",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_frame",
+        "kabi.offset.thread.td_kstack",
+        "kabi.offset.thread.td_kstack_pages",
+        "kabi.offset.thread.td_pcb",
+        "kabi.size.trapframe",
+        "loader.PAGE_SIZE"
+      ]
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_fs",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.trapframe.tf_fs",
+        "offset": 124
+      },
+      "execution": "live_object",
+      "invariant": "Live saved 16-bit FS selector equals the independently captured user register value for this very 504 syscall.",
+      "setup": "Runtime captures user DS/ES/FS/GS with inline movw immediately before 504 into a versioned addendum; kernel copies it with native copyin and validates the invoking trapframe/stack.",
+      "cleanup": "Read-only; no segment or saved frame mutation.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_TRAPFRAME_TF_FS",
+      "supporting_bindings": [
+        "kabi.offset.trapframe.tf_fs",
+        "kimports.copyin",
+        "kabi.offset.pcb.pcb_onfault",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_frame",
+        "kabi.offset.thread.td_kstack",
+        "kabi.offset.thread.td_kstack_pages",
+        "kabi.offset.thread.td_pcb",
+        "kabi.size.trapframe",
+        "loader.PAGE_SIZE"
+      ],
+      "witnesses": [
+        "user_segment_selectors"
+      ]
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_gs",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.trapframe.tf_gs",
+        "offset": 126
+      },
+      "execution": "live_object",
+      "invariant": "Live saved 16-bit GS selector equals the independently captured user register value for this very 504 syscall.",
+      "setup": "Runtime captures user DS/ES/FS/GS with inline movw immediately before 504 into a versioned addendum; kernel copies it with native copyin and validates the invoking trapframe/stack.",
+      "cleanup": "Read-only; no segment or saved frame mutation.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_TRAPFRAME_TF_GS",
+      "supporting_bindings": [
+        "kabi.offset.trapframe.tf_gs",
+        "kimports.copyin",
+        "kabi.offset.pcb.pcb_onfault",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_frame",
+        "kabi.offset.thread.td_kstack",
+        "kabi.offset.thread.td_kstack_pages",
+        "kabi.offset.thread.td_pcb",
+        "kabi.size.trapframe",
+        "loader.PAGE_SIZE"
+      ],
+      "witnesses": [
+        "user_segment_selectors"
+      ]
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_r11",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.trapframe.tf_r11",
+        "offset": 80
+      },
+      "execution": "live_object",
+      "invariant": "The native sv_trap hook captures typed fields in the live user #PF trapframe, returns nonzero to continue native signal delivery, and compares them to independent user siginfo/mcontext after sibling join and hook drain.",
+      "setup": "ARM: validate loader-stamped private vector, allocate <=256-byte persistent M_TEMP owner, install empty sv_trap observer and publish kernel_state before arming one user fault sibling; TRIGGER: bound real callback and sigaction delivery.",
+      "cleanup": "FINISH after runtime joins the sole fault sibling: compare independent user fault fields, restore private sv_trap slot to NULL and drain extension active counter. Owner remains pinned; timeout fail-stops with clone/image/state pinned.",
+      "binding_status": "proven",
+      "runtime_owner": "THREAD",
+      "kernel_callbacks": [
+        "ps5_trap_user_fault"
+      ],
+      "phase": "callback",
+      "callback_rank": 86,
+      "callback_timeout_ms": 12000,
+      "macro": "PS5_CASE_TRAPFRAME_TF_R11",
+      "supporting_bindings": [
+        "kabi.offset.trapframe.tf_r11",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.thread.td_frame",
+        "kabi.offset.proc.p_sysent",
+        "helpers.M_TEMP",
+        "kimports.copyin",
+        "kimports.copyout",
+        "kimports.pause_sbt",
+        "helpers.malloc",
+        "helpers.private_vector_callback_owner",
+        "helpers.sysentvec.user_pagefault_callback",
+        "helpers.sysentvec.stock_677",
+        "helpers.sysentvec.stock_734",
+        "helpers.sysentvec.stock_734_alt"
+      ],
+      "witnesses": [
+        "clone_private_vector",
+        "fault_sibling",
+        "callback_reentry"
+      ],
+      "smoke_scope": "One real user #PF with independent user siginfo/mcontext R11/address/trapno witness, not syscall-frame self-comparison or kernel fault injection."
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_r12",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.trapframe.tf_r12",
+        "offset": 88
+      },
+      "execution": "live_object",
+      "invariant": "Saved R12 equals independent user R9 token XOR IFACE_WITNESS_R12_XOR.",
+      "setup": "Borrow invoking GS thread and validate saved frame/PCB against the live kernel stack before reading.",
+      "cleanup": "Read-only; no pointer, selector, register or return state is changed.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_TRAPFRAME_TF_R12",
+      "witnesses": [
+        "register_callee_saved"
+      ],
+      "supporting_bindings": [
+        "kabi.offset.pcb.pcb_onfault",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_frame",
+        "kabi.offset.thread.td_kstack",
+        "kabi.offset.thread.td_kstack_pages",
+        "kabi.offset.thread.td_pcb",
+        "kabi.size.trapframe",
+        "loader.PAGE_SIZE"
+      ]
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_r13",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.trapframe.tf_r13",
+        "offset": 96
+      },
+      "execution": "live_object",
+      "invariant": "Saved R13 equals independent user R9 token XOR IFACE_WITNESS_R13_XOR.",
+      "setup": "Borrow invoking GS thread and validate saved frame/PCB against the live kernel stack before reading.",
+      "cleanup": "Read-only; no pointer, selector, register or return state is changed.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_TRAPFRAME_TF_R13",
+      "witnesses": [
+        "register_callee_saved"
+      ],
+      "supporting_bindings": [
+        "kabi.offset.pcb.pcb_onfault",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_frame",
+        "kabi.offset.thread.td_kstack",
+        "kabi.offset.thread.td_kstack_pages",
+        "kabi.offset.thread.td_pcb",
+        "kabi.size.trapframe",
+        "loader.PAGE_SIZE"
+      ]
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_r14",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.trapframe.tf_r14",
+        "offset": 104
+      },
+      "execution": "live_object",
+      "invariant": "Saved R14 equals independent user R9 token XOR IFACE_WITNESS_R14_XOR.",
+      "setup": "Borrow invoking GS thread and validate saved frame/PCB against the live kernel stack before reading.",
+      "cleanup": "Read-only; no pointer, selector, register or return state is changed.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_TRAPFRAME_TF_R14",
+      "witnesses": [
+        "register_callee_saved"
+      ],
+      "supporting_bindings": [
+        "kabi.offset.pcb.pcb_onfault",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_frame",
+        "kabi.offset.thread.td_kstack",
+        "kabi.offset.thread.td_kstack_pages",
+        "kabi.offset.thread.td_pcb",
+        "kabi.size.trapframe",
+        "loader.PAGE_SIZE"
+      ]
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_r15",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.trapframe.tf_r15",
+        "offset": 112
+      },
+      "execution": "live_object",
+      "invariant": "Saved R15 equals independent user R9 token XOR IFACE_WITNESS_R15_XOR.",
+      "setup": "Borrow invoking GS thread and validate saved frame/PCB against the live kernel stack before reading.",
+      "cleanup": "Read-only; no pointer, selector, register or return state is changed.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_TRAPFRAME_TF_R15",
+      "witnesses": [
+        "register_callee_saved"
+      ],
+      "supporting_bindings": [
+        "kabi.offset.pcb.pcb_onfault",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_frame",
+        "kabi.offset.thread.td_kstack",
+        "kabi.offset.thread.td_kstack_pages",
+        "kabi.offset.thread.td_pcb",
+        "kabi.size.trapframe",
+        "loader.PAGE_SIZE"
+      ]
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_rax",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.trapframe.tf_rax",
+        "offset": 48
+      },
+      "execution": "live_object",
+      "invariant": "Saved RAX equals independently initiated direct user syscall504.",
+      "setup": "Borrow invoking GS thread and validate saved frame/PCB against the live kernel stack before reading.",
+      "cleanup": "Read-only; no pointer, selector, register or return state is changed.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_TRAPFRAME_TF_RAX",
+      "supporting_bindings": [
+        "kabi.offset.pcb.pcb_onfault",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_frame",
+        "kabi.offset.thread.td_kstack",
+        "kabi.offset.thread.td_kstack_pages",
+        "kabi.offset.thread.td_pcb",
+        "kabi.size.trapframe",
+        "loader.PAGE_SIZE"
+      ]
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_rbp",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.trapframe.tf_rbp",
+        "offset": 64
+      },
+      "execution": "live_object",
+      "invariant": "Saved RBP equals independent user R9 token XOR IFACE_WITNESS_RBP_XOR.",
+      "setup": "Borrow invoking GS thread and validate saved frame/PCB against the live kernel stack before reading.",
+      "cleanup": "Read-only; no pointer, selector, register or return state is changed.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_TRAPFRAME_TF_RBP",
+      "witnesses": [
+        "register_callee_saved"
+      ],
+      "supporting_bindings": [
+        "kabi.offset.pcb.pcb_onfault",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_frame",
+        "kabi.offset.thread.td_kstack",
+        "kabi.offset.thread.td_kstack_pages",
+        "kabi.offset.thread.td_pcb",
+        "kabi.size.trapframe",
+        "loader.PAGE_SIZE"
+      ]
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_rbx",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.trapframe.tf_rbx",
+        "offset": 56
+      },
+      "execution": "live_object",
+      "invariant": "Saved RBX equals independent user R9 token XOR IFACE_WITNESS_RBX_XOR.",
+      "setup": "Borrow invoking GS thread and validate saved frame/PCB against the live kernel stack before reading.",
+      "cleanup": "Read-only; no pointer, selector, register or return state is changed.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_TRAPFRAME_TF_RBX",
+      "witnesses": [
+        "register_callee_saved"
+      ],
+      "supporting_bindings": [
+        "kabi.offset.pcb.pcb_onfault",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_frame",
+        "kabi.offset.thread.td_kstack",
+        "kabi.offset.thread.td_kstack_pages",
+        "kabi.offset.thread.td_pcb",
+        "kabi.size.trapframe",
+        "loader.PAGE_SIZE"
+      ]
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_rcx",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.trapframe.tf_rcx",
+        "offset": 24
+      },
+      "execution": "live_object",
+      "invariant": "Fast SYSCALL saves actual user R10 DATA-base argument here; compare independent uap[3].",
+      "setup": "Borrow invoking GS thread and validate saved frame/PCB against the live kernel stack before reading.",
+      "cleanup": "Read-only; no pointer, selector, register or return state is changed.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_TRAPFRAME_TF_RCX",
+      "supporting_bindings": [
+        "kabi.offset.pcb.pcb_onfault",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_frame",
+        "kabi.offset.thread.td_kstack",
+        "kabi.offset.thread.td_kstack_pages",
+        "kabi.offset.thread.td_pcb",
+        "kabi.size.trapframe",
+        "loader.PAGE_SIZE"
+      ]
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_rflags",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.trapframe.tf_rflags",
+        "offset": 248
+      },
+      "execution": "live_object",
+      "invariant": "Saved user flags have architectural bit1 and IF, with IOPL/VM/high reserved bits clear.",
+      "setup": "Borrow invoking GS thread and validate saved frame/PCB against the live kernel stack before reading.",
+      "cleanup": "Read-only; no pointer, selector, register or return state is changed.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_TRAPFRAME_TF_RFLAGS",
+      "supporting_bindings": [
+        "kabi.offset.pcb.pcb_onfault",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_frame",
+        "kabi.offset.thread.td_kstack",
+        "kabi.offset.thread.td_kstack_pages",
+        "kabi.offset.thread.td_pcb",
+        "kabi.size.trapframe",
+        "loader.PAGE_SIZE"
+      ]
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_rip",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.trapframe.tf_rip",
+        "offset": 232
+      },
+      "execution": "live_object",
+      "invariant": "Live syscall returns to a canonical nonnull user instruction address.",
+      "setup": "Borrow invoking GS thread and validate saved frame/PCB against the live kernel stack before reading.",
+      "cleanup": "Read-only; no pointer, selector, register or return state is changed.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_TRAPFRAME_TF_RIP",
+      "supporting_bindings": [
+        "kabi.offset.pcb.pcb_onfault",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_frame",
+        "kabi.offset.thread.td_kstack",
+        "kabi.offset.thread.td_kstack_pages",
+        "kabi.offset.thread.td_pcb",
+        "kabi.size.trapframe",
+        "loader.PAGE_SIZE"
+      ]
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_rsp",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.trapframe.tf_rsp",
+        "offset": 256
+      },
+      "execution": "live_object",
+      "invariant": "Saved syscall user stack is canonical, nonnull and ABI-aligned, independently of kernel RSP.",
+      "setup": "Borrow invoking GS thread and validate saved frame/PCB against the live kernel stack before reading.",
+      "cleanup": "Read-only; no pointer, selector, register or return state is changed.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_TRAPFRAME_TF_RSP",
+      "supporting_bindings": [
+        "kabi.offset.pcb.pcb_onfault",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_frame",
+        "kabi.offset.thread.td_kstack",
+        "kabi.offset.thread.td_kstack_pages",
+        "kabi.offset.thread.td_pcb",
+        "kabi.size.trapframe",
+        "loader.PAGE_SIZE"
+      ]
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_ss",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.trapframe.tf_ss",
+        "offset": 264
+      },
+      "execution": "live_object",
+      "invariant": "Independent user-syscall entry protocol saves user data selector0x3b.",
+      "setup": "Borrow invoking GS thread and validate saved frame/PCB against the live kernel stack before reading.",
+      "cleanup": "Read-only; no pointer, selector, register or return state is changed.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_TRAPFRAME_TF_SS",
+      "supporting_bindings": [
+        "kabi.constant.UDATASEL",
+        "kabi.offset.pcb.pcb_onfault",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_frame",
+        "kabi.offset.thread.td_kstack",
+        "kabi.offset.thread.td_kstack_pages",
+        "kabi.offset.thread.td_pcb",
+        "kabi.size.trapframe",
+        "loader.PAGE_SIZE"
+      ]
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_trapno",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.trapframe.tf_trapno",
+        "offset": 120
+      },
+      "execution": "live_object",
+      "invariant": "The native sv_trap hook captures typed fields in the live user #PF trapframe, returns nonzero to continue native signal delivery, and compares them to independent user siginfo/mcontext after sibling join and hook drain.",
+      "setup": "ARM: validate loader-stamped private vector, allocate <=256-byte persistent M_TEMP owner, install empty sv_trap observer and publish kernel_state before arming one user fault sibling; TRIGGER: bound real callback and sigaction delivery.",
+      "cleanup": "FINISH after runtime joins the sole fault sibling: compare independent user fault fields, restore private sv_trap slot to NULL and drain extension active counter. Owner remains pinned; timeout fail-stops with clone/image/state pinned.",
+      "binding_status": "proven",
+      "runtime_owner": "THREAD",
+      "kernel_callbacks": [
+        "ps5_trap_user_fault"
+      ],
+      "phase": "callback",
+      "callback_rank": 86,
+      "callback_timeout_ms": 12000,
+      "macro": "PS5_CASE_TRAPFRAME_TF_TRAPNO",
+      "supporting_bindings": [
+        "kabi.offset.trapframe.tf_trapno",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.thread.td_frame",
+        "kabi.offset.proc.p_sysent",
+        "helpers.M_TEMP",
+        "kimports.copyin",
+        "kimports.copyout",
+        "kimports.pause_sbt",
+        "helpers.malloc",
+        "helpers.private_vector_callback_owner",
+        "helpers.sysentvec.user_pagefault_callback",
+        "helpers.sysentvec.stock_677",
+        "helpers.sysentvec.stock_734",
+        "helpers.sysentvec.stock_734_alt"
+      ],
+      "witnesses": [
+        "clone_private_vector",
+        "fault_sibling",
+        "callback_reentry"
+      ],
+      "smoke_scope": "One real user #PF with independent user siginfo/mcontext R11/address/trapno witness, not syscall-frame self-comparison or kernel fault injection."
+    }
+  ],
+  "requires_families": [
+    "layout_proc_thread",
+    "layout_signal"
+  ]
+}

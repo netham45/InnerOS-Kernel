@@ -1,0 +1,17 @@
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+ARG ARCHIVE_DATE
+ARG LLVM_VERSION
+
+# The digest, snapshot date, package set, and expected LLVM version are locked
+# in env.lock.json and supplied by ps5/env/run.
+RUN printf 'Server = https://archive.archlinux.org/repos/%s/$repo/os/$arch\n' "$ARCHIVE_DATE" > /etc/pacman.d/mirrorlist \
+ && pacman -Syyuu --noconfirm \
+ && pacman -S --needed --noconfirm base-devel bc clang llvm lld meson ninja cmake \
+      python pkgconf git curl unzip e2fsprogs fakeroot \
+ && test "$(clang -dumpversion)" = "$LLVM_VERSION" \
+ && test "$(llvm-config --version)" = "$LLVM_VERSION" \
+ && pacman -Scc --noconfirm \
+ && rm -rf /var/cache/pacman/pkg/*
+
+ENV LKLFB_PS5_BUILD_ENV=1 LLVM_CONFIG=/usr/bin/llvm-config

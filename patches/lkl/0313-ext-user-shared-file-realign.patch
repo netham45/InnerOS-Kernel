@@ -1,0 +1,187 @@
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -1120,6 +1120,42 @@
+ 	return match;
+ }
+ 
++/* Drop the cached run behind a shared-file quartet so the pin can recreate
++ * it as an aligned order-2 run. The stale native block (which pins the old
++ * pages) is revoked first; dirty pages are written back; every mapper of the
++ * range is unmapped by the invalidation, so nothing aliases the old pages. */
++static int lkl_ext_user_realign_file_quartet(struct mm_struct *mm,
++		unsigned long base, struct address_space *mapping, pgoff_t first)
++{
++	struct lkl_ext_mm *context = mm->context.ext_user;
++	struct lkl_ext_user_block *block;
++	loff_t start = (loff_t)first << PAGE_SHIFT;
++	int error;
++
++	error = filemap_write_and_wait_range(mapping, start,
++		start + LKL_EXT_USER_LAYOUT_GRANULE - 1);
++	if (error)
++		return error;
++	mutex_lock(&context->blocks_mutex);
++	block = lkl_ext_user_block_find(mm, base);
++	if (block && block->shared_file) {
++		error = lkl_ext_user_revoke_block(mm, base);
++		if (!error) {
++			xa_erase(&context->blocks, lkl_ext_user_block_key(base));
++			lkl_ext_user_block_free(block);
++		}
++	}
++	mutex_unlock(&context->blocks_mutex);
++	if (error)
++		return error;
++	if (!down_write_trylock(&mapping->invalidate_lock))
++		return -EBUSY;
++	error = invalidate_inode_pages2_range(mapping, first,
++		first + LKL_EXT_USER_ANON_QUARTET_PAGES - 1);
++	up_write(&mapping->invalidate_lock);
++	return error;
++}
++
+ /* A short MAP_SHARED|PROT_WRITE VMA cannot have PTEs for the other 4 KiB
+  * slots. Retain its contiguous page-cache quartet; projection represents
+  * Linux's missing slots as accessible native holes in the same 16 KiB MAP.
+@@ -1138,6 +1174,7 @@
+ 	struct lkl_ext_user_block *block;
+ 	unsigned int i;
+ 	int error = -EINVAL;
++	bool realigned = false;
+ 	const char *branch = "invalid_shared_vma";
+ 
+ 	if (vma->vm_end <= base || vma->vm_start >=
+@@ -1161,6 +1198,8 @@
+ 		}
+ 		first = vma->vm_pgoff - before;
+ 	}
++again:
++	error = -EINVAL;
+ 	for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; i++) {
+ 		struct folio *folio = filemap_get_folio(mapping, first + i);
+ 
+@@ -1174,7 +1213,7 @@
+ 			/* Creating the first missing slot can allocate the entire
+ 			 * aligned order-2 file-cache run, including native ghosts.
+ 			 */
+-			folio = filemap_grab_folio(mapping, first + i);
++			folio = lkl_ext_user_filemap_grab_quartet(mapping, first + i);
+ 			if (IS_ERR(folio)) {
+ 				error = PTR_ERR(folio);
+ 				goto release;
+@@ -1228,11 +1267,11 @@
+ 		if (i == 0 && (page_to_pfn(pages[0]) &
+ 		    (LKL_EXT_USER_ANON_QUARTET_PAGES - 1))) {
+ 			branch = "file_cache_pfn_unaligned";
+-			goto release;
++			goto realign;
+ 		}
+ 		if (i && page_to_pfn(pages[i]) != page_to_pfn(pages[0]) + i) {
+ 			branch = "file_cache_pfn_discontiguous";
+-			goto release;
++			goto realign;
+ 		}
+ 	}
+ 	/* A block already prepared at its first map needs no more filesystem
+@@ -1347,6 +1386,30 @@
+ 		if (pages[i])
+ 			put_page(pages[i]);
+ 	return error;
++
++realign:
++	/* The cached run is not an aligned order-2 quartet (a migration, a
++	 * partial reclaim or readahead left base pages anywhere), so it cannot
++	 * back a native shared block. Drop the stale block and the cached run
++	 * and let the pin recreate it aligned; if that cannot be done the pin
++	 * fails exactly as before. */
++	if (!realigned) {
++		realigned = true;
++		for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; i++)
++			if (pages[i]) {
++				put_page(pages[i]);
++				pages[i] = NULL;
++			}
++		error = lkl_ext_user_realign_file_quartet(mm, base, mapping,
++							  first);
++		if (!error) {
++			mapped = 0;
++			goto again;
++		}
++		branch = "file_cache_realign_failed";
++	}
++	error = -EINVAL;
++	goto release;
+ }
+ 
+ int lkl_ext_user_block_reject_shared_move(struct mm_struct *mm)
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -1891,9 +1891,9 @@
+  * systems continue to see base folios (ext4's read path rejects large
+  * folios), while external-user shared mappings get a contiguous host block.
+  */
+-static struct folio *lkl_ext_user_filemap_group(struct address_space *mapping,
+-						pgoff_t index,
+-						fgf_t fgp_flags, gfp_t gfp)
++static struct folio *__lkl_ext_user_filemap_group(struct address_space *mapping,
++						  pgoff_t index,
++						  fgf_t fgp_flags, gfp_t gfp)
+ {
+ 	pgoff_t first = round_down(index,
+ 				  (pgoff_t)LKL_EXT_USER_FILE_PAGES);
+@@ -1904,8 +1904,7 @@
+ 	unsigned int i;
+ 	int err;
+ 
+-	if (!current->mm || !lkl_ext_user_mm_managed(current->mm) ||
+-	    !S_ISREG(mapping->host->i_mode) ||
++	if (!S_ISREG(mapping->host->i_mode) ||
+ 	    (fgp_flags & FGP_NOWAIT) ||
+ 	    mapping_min_folio_order(mapping) != 0 ||
+ 	    mapping_max_folio_order(mapping) != 0)
+@@ -1946,6 +1945,34 @@
+ 		folio_put(folios[i]);
+ 	return err == -EEXIST ? NULL : ERR_PTR(err);
+ }
++
++static struct folio *lkl_ext_user_filemap_group(struct address_space *mapping,
++						pgoff_t index,
++						fgf_t fgp_flags, gfp_t gfp)
++{
++	if (!current->mm || !lkl_ext_user_mm_managed(current->mm))
++		return NULL;
++	return __lkl_ext_user_filemap_group(mapping, index, fgp_flags, gfp);
++}
++
++/*
++ * Create the page-cache page at @index for an external-user shared mapping:
++ * the aligned order-2 run is allocated whatever the calling context is (a
++ * quartet heal runs on a kernel worker with no mm, where the ordinary
++ * creation path would hand out an unaligned base page the quartet cannot
++ * alias). Returns the folio locked, like filemap_grab_folio().
++ */
++struct folio *lkl_ext_user_filemap_grab_quartet(struct address_space *mapping,
++						pgoff_t index)
++{
++	struct folio *folio = __lkl_ext_user_filemap_group(mapping, index,
++		FGP_LOCK | FGP_CREAT | FGP_STABLE, mapping_gfp_mask(mapping));
++
++	if (folio)
++		return folio;
++	return filemap_grab_folio(mapping, index);
++}
++EXPORT_SYMBOL_GPL(lkl_ext_user_filemap_grab_quartet);
+ #endif
+ struct folio *__filemap_get_folio(struct address_space *mapping, pgoff_t index,
+ 		fgf_t fgp_flags, gfp_t gfp)
+--- a/arch/lkl/include/asm/ext_user_mm.h
++++ b/arch/lkl/include/asm/ext_user_mm.h
+@@ -69,6 +69,8 @@
+ int lkl_ext_user_pin_shared_file_block(struct mm_struct *mm,
+ 		unsigned long address, struct vm_area_struct *vma,
+ 		unsigned int mapped);
++struct folio *lkl_ext_user_filemap_grab_quartet(struct address_space *mapping,
++						pgoff_t index);
+ bool lkl_ext_user_block_range_owned(struct mm_struct *mm,
+ 				    unsigned long start, unsigned long end);
+ int lkl_ext_user_block_reject_shared_move(struct mm_struct *mm);

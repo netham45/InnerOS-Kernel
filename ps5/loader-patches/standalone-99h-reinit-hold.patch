@@ -1,0 +1,48 @@
+diff -r a/loader_reinit1060.inc b/loader_reinit1060.inc
+--- a/loader_reinit1060.inc
++++ b/loader_reinit1060.inc
+@@ -383,6 +383,44 @@
+     return (void)p3phase(client, "reinit-refused", 4, g.state), REINIT_REFUSED;
+   if (phase3_blob_validate(flat, flat_size, &blob))
+     return (void)p3phase(client, "reinit-refused", 5, 0), REINIT_REFUSED;
++#ifdef PHASE3_REINIT_HOLD
++  /*
++   * Hold (PHASE3_REINIT_HOLD, default off; needs REINIT): the module that is already installed on this boot IS the requested blob (same digest), ACTIVE and idle (after
++   * the dead-attachment recovery above when a previous loader died attached): nothing to finalize, rewrite or re-publish, so NOTHING is touched: no FINI, no landing or
++   * leaf write, no temporary route, no all-CPU sync, no bootstrap (no exec page).  The run reports `reinit-hold-*` (read-only: router global, module state, attachment
++   * record, both digests) and returns success; the router is LIVE and idle, i.e. what the foreground app's ml_attach needs.  PHASE3_REINIT_HOLD_ONLY (a recovery tool) refuses
++   * instead of continuing into a re-init when any of this does not hold.
++   */
++  {
++    phase3_module_state_t hm;
++    phase2_attachment_t ha;
++    uint64_t md[4] = {0}, bd[4] = {0};
++    int unreadable = kernel_copyout(g.state_address + PHASE3_MODULE_OFFSET, &hm, sizeof(hm)) ||
++                     kernel_copyout(g.clone_address, &ha, sizeof(ha));
++    if (!unreadable) {
++      memcpy(md, hm.digest, sizeof(md));
++      memcpy(bd, blob.header.digest, sizeof(bd));
++      (void)p3phase(client, "reinit-hold-global", ((uint64_t)g.state << 32) | g.attachment_count, ((uint64_t)g.inflight << 32) | g.quarantined);
++      (void)p3phase(client, "reinit-hold-global-proc", g.attached_proc, g.clone_address);
++      (void)p3phase(client, "reinit-hold-module", ((uint64_t)hm.state << 32) | hm.quarantined, (uint64_t)hm.inflight);
++      (void)p3phase(client, "reinit-hold-module-calls", hm.init_calls, hm.hello_calls);
++      (void)p3phase(client, "reinit-hold-module-proc", hm.attached_proc, hm.image_address);
++      (void)p3phase(client, "reinit-hold-attachment", ((uint64_t)ha.state << 32) | ha.inflight, ha.process_identity);
++      (void)p3phase(client, "reinit-hold-digest-module-01", md[0], md[1]);
++      (void)p3phase(client, "reinit-hold-digest-module-23", md[2], md[3]);
++      (void)p3phase(client, "reinit-hold-digest-blob-01", bd[0], bd[1]);
++      (void)p3phase(client, "reinit-hold-digest-blob-23", bd[2], bd[3]);
++      if (!memcmp(md, bd, sizeof(md)) && g.state == PHASE2_ROUTER_LIVE && !g.attachment_count && !g.inflight && !g.quarantined && !g.attached_proc &&
++          hm.state == PHASE3_MODULE_ACTIVE && !hm.quarantined && !hm.inflight && !hm.attached_proc && ha.state == PHASE2_ATTACHMENT_EMPTY) {
++        (void)p3phase(client, "reinit-hold-same-blob", hm.image_address, hm.init_calls);
++        return REINIT_OK;
++      }
++    }
++#ifdef PHASE3_REINIT_HOLD_ONLY
++    return (void)p3phase(client, "reinit-refused", 10, unreadable ? 1 : 2), REINIT_REFUSED;
++#endif
++  }
++#endif
+   if (resolve_kernel_pmap(&pmap))
+     return (void)p3phase(client, "reinit-refused", 6, 0), REINIT_REFUSED;
+   rp.client = client;

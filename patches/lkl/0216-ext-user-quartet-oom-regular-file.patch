@@ -1,0 +1,97 @@
+diff --git a/mm/filemap.c b/mm/filemap.c
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -1904,12 +1904,13 @@ static struct folio *lkl_ext_user_filemap_group(struct address_space *mapping,
+ 	int err;
+ 
+ 	if (!current->mm || !lkl_ext_user_mm_managed(current->mm) ||
++	    !S_ISREG(mapping->host->i_mode) ||
+ 	    (fgp_flags & FGP_NOWAIT) ||
+ 	    mapping_min_folio_order(mapping) != 0 ||
+ 	    mapping_max_folio_order(mapping) != 0)
+ 		return NULL;
+ 
+ 	pages = alloc_pages(gfp, LKL_EXT_USER_FILE_ORDER);
+ 	if (!pages)
+-		return NULL;
++		return ERR_PTR(-ENOMEM);
+ 	split_page(pages, LKL_EXT_USER_FILE_ORDER);
+@@ -1949,7 +1950,7 @@ rollback:
+ 		folio_put(folios[i]);
+ 	}
+ 	for (; i < LKL_EXT_USER_FILE_PAGES; ++i)
+ 		folio_put(folios[i]);
+-	return NULL;
++	return err == -EEXIST ? NULL : ERR_PTR(err);
+ }
+ #endif
+@@ -2014,6 +2015,8 @@ struct folio *__filemap_get_folio(struct address_space *mapping, pgoff_t index,
+ #ifdef CONFIG_LKL_EXT_USER
+ 		folio = lkl_ext_user_filemap_group(mapping, index,
+ 						   fgp_flags, gfp);
++		if (IS_ERR(folio))
++			return folio;
+ 		if (folio)
+ 			goto created;
+ #endif
+diff --git a/mm/memory.c b/mm/memory.c
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -5077,5 +5077,5 @@ static int lkl_ext_user_alloc_anon_quartet(struct vm_fault *vmf,
+ 	 */
+ 	if (lkl_ext_user_alloc_anon_group(vma, addr, folios))
+-		return 0;
++		return -ENOMEM;
+ 	return LKL_EXT_USER_ANON_PAGES;
+ }
+@@ -5232,7 +5232,9 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
+ 	/* Returns NULL on OOM or ERR_PTR(-EAGAIN) if we must retry the fault */
+ #ifdef CONFIG_LKL_EXT_USER
+ 	quartet_pages = lkl_ext_user_alloc_anon_quartet(vmf, quartet);
++	if (quartet_pages == -ENOMEM)
++		return VM_FAULT_OOM;
+ 	if (quartet_pages < 0)
+ 		return 0;
+ 	if (quartet_pages)
+ 		folio = quartet[0];
+diff --git a/mm/readahead.c b/mm/readahead.c
+--- a/mm/readahead.c
++++ b/mm/readahead.c
+@@ -199,3 +199,3 @@
+-static bool lkl_ext_user_readahead_quartet(struct readahead_control *ractl,
++static int lkl_ext_user_readahead_quartet(struct readahead_control *ractl,
+ 		pgoff_t target, unsigned int count, unsigned long mark,
+ 		pgoff_t first, gfp_t gfp)
+@@ -215,6 +215,6 @@ static int lkl_ext_user_readahead_quartet(struct readahead_control *ractl,
+ 		if (xa_load(&mapping->i_pages, index + i))
+ 			return false;
+ 	pages = alloc_pages(gfp, 2);
+ 	if (!pages)
+-		return false;
++		return -ENOMEM;
+ 	split_page(pages, 2);
+@@ -255,6 +255,6 @@ rollback:
+ 			folio_unlock(folio);
+ 		}
+ 		folio_put(folio);
+ 	}
+-	return false;
++	return error == -EEXIST ? 0 : error;
+ }
+@@ -336,11 +336,14 @@ void page_cache_ra_unbounded(struct readahead_control *ractl,
+ 		{
+ 			unsigned int grouped = min_t(unsigned long,
+ 				4 - ((index + i) & 3), nr_to_read - i);
+
+-			if (lkl_ext_user_readahead_quartet(ractl,
++			int group_status = lkl_ext_user_readahead_quartet(ractl,
+ 					index + i, grouped, mark, index,
+-					gfp_mask)) {
++					gfp_mask);
++			if (group_status < 0)
++				break;
++			if (group_status > 0) {
+ 				i += grouped;
+ 				continue;
+ 			}
+ 		}

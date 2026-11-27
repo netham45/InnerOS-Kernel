@@ -1,0 +1,130 @@
+diff --git a/arch/lkl/include/asm/cpu_acct.h b/arch/lkl/include/asm/cpu_acct.h
+index 67ae4f9..17cb455 100644
+--- a/arch/lkl/include/asm/cpu_acct.h
++++ b/arch/lkl/include/asm/cpu_acct.h
+@@ -150,6 +150,15 @@ struct lkl_cpu_acct_switch {
+ 	u64 wake_tsc[LKL_CPU_ACCT_SWITCH_PATHS];
+ 	u64 sched_tsc[LKL_CPU_ACCT_SWITCH_PATHS];
+ 	u64 tail_tsc[LKL_CPU_ACCT_SWITCH_PATHS];
++	/*
++	 * Jump path only, split of the sched_tsc time: pre = schedule() core up
++	 * to __switch_to (dequeue, pick, context_switch prologue), glue =
++	 * __switch_to's lkl_cpu_change_owner + sem_up, post = longjmp back plus
++	 * the self sem_down.  Counted only for jump binds whose switch ran the
++	 * plain (non-fiber) __switch_to path.
++	 */
++	u64 jump_split_count;
++	u64 jump_pre_tsc, jump_glue_tsc, jump_post_tsc;
+ };
+ int lkl_cpu_acct_switch_steps(struct lkl_cpu_acct_switch *out);
+ 
+diff --git a/arch/lkl/kernel/threads.c b/arch/lkl/kernel/threads.c
+index 09050c9..d0785c2 100644
+--- a/arch/lkl/kernel/threads.c
++++ b/arch/lkl/kernel/threads.c
+@@ -157,6 +157,9 @@ void lkl_handle_fiber_result(struct task_struct *selected)
+ 	}
+ }
+ 
++/* __switch_to's entry / pre-jump stamps of the switch in flight (lease held). */
++static u64 acct_sw_enter, acct_sw_exit;
++
+ struct task_struct *__switch_to(struct task_struct *prev,
+ 				struct task_struct *next)
+ {
+@@ -175,6 +178,8 @@ struct task_struct *__switch_to(struct task_struct *prev,
+ 	if (ext_user_exit)
+ 		lkl_kobs_syscall_nonreturn(prev);
+ 
++	acct_sw_enter = lkl_cpu_acct_tsc();
++	acct_sw_exit = 0;
+ 	_current_thread_info = _next;
+ 	_next->prev_sched = prev;
+ 	abs_prev = prev;
+@@ -235,6 +240,7 @@ struct task_struct *__switch_to(struct task_struct *prev,
+ 	}
+ 
+ 	lkl_ops->sem_up(_next->sched_sem);
++	acct_sw_exit = lkl_cpu_acct_tsc();
+ 	if (jump)
+ 		lkl_ops->jmp_buf_longjmp(&_prev_jb, 1);
+ 	lkl_ops->sem_down(_prev->sched_sem);
+@@ -260,7 +266,7 @@ int lkl_cpu_acct_switch_steps(struct lkl_cpu_acct_switch *out)
+ 	u64 *dst = (u64 *)out;
+ 	size_t i;
+ 
+-	BUILD_BUG_ON(sizeof(*out) != (1 + 4 * LKL_CPU_ACCT_SWITCH_PATHS) *
++	BUILD_BUG_ON(sizeof(*out) != (1 + 4 * LKL_CPU_ACCT_SWITCH_PATHS + 4) *
+ 		     sizeof(u64));
+ 	if (!out)
+ 		return -EINVAL;
+@@ -308,6 +314,13 @@ void switch_to_host_task(struct task_struct *task)
+ 	acct_switch.wake_tsc[path] += woke - start;
+ 	acct_switch.sched_tsc[path] += scheduled - woke;
+ 	acct_switch.tail_tsc[path] += lkl_cpu_acct_tsc() - scheduled;
++	if (path == 1 && acct_sw_exit && acct_sw_enter >= woke &&
++	    acct_sw_exit >= acct_sw_enter && scheduled >= acct_sw_exit) {
++		acct_switch.jump_split_count++;
++		acct_switch.jump_pre_tsc += acct_sw_enter - woke;
++		acct_switch.jump_glue_tsc += acct_sw_exit - acct_sw_enter;
++		acct_switch.jump_post_tsc += scheduled - acct_sw_exit;
++	}
+ }
+ 
+ struct thread_bootstrap_arg {
+diff --git a/arch/lkl/kernel/time.c b/arch/lkl/kernel/time.c
+index 04e2f8e..802dfc0 100644
+--- a/arch/lkl/kernel/time.c
++++ b/arch/lkl/kernel/time.c
+@@ -53,9 +53,15 @@ void read_persistent_clock64(struct timespec64 *ts)
+ static struct lkl_cpu_acct_clock acct_clock = { .version = 1 };
+ 
+ /*
+- * The scheduler reads the clock several times per ttwu/schedule(); on the
+- * PS5 lkl_ops->time() is a real system call, so use the calibrated TSC line
+- * whenever the vDSO calibration succeeded.
++ * The scheduler reads the clock several times per ttwu/schedule() and the
++ * idle/nohz and hrtimer paths read the clocksource through ktime_get(); on
++ * the PS5 lkl_ops->time() is a real system call, so both use the calibrated
++ * TSC line whenever the vDSO calibration succeeded.  That is the same line
++ * the guest vDSO continues (it is rebased algebraically at every timekeeping
++ * update), so kernel and vDSO time stay consistent.  The line is anchored to
++ * the host monotonic clock once, at calibration; it then runs at the
++ * calibrated TSC frequency, so long-term it may drift from the host clock by
++ * the calibration error (the guest has no other time reference).
+  */
+ static u64 lkl_fast_time(void)
+ {
+@@ -95,7 +101,7 @@ int lkl_cpu_acct_clock_snapshot(struct lkl_cpu_acct_clock *out)
+ static u64 clock_read(struct clocksource *cs)
+ {
+ 	acct_clock.clock_read_calls++;
+-	return lkl_ops->time();
++	return lkl_fast_time();
+ }
+ 
+ static struct clocksource clocksource = {
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index a6174a4..8a52426 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -321,12 +321,19 @@ int lkl_cpu_acct_syscall_steps(struct lkl_cpu_acct_steps *out);
+  * Lock-free copy; returns 0.
+  */
+ #define LKL_CPU_ACCT_SWITCH_DECLARED_BY_KERNEL 1
++#define LKL_CPU_ACCT_SWITCH_SPLIT 1
+ struct lkl_cpu_acct_switch {
+ 	uint64_t version;	/* 1 */
+ 	uint64_t count[3];
+ 	uint64_t wake_tsc[3];
+ 	uint64_t sched_tsc[3];
+ 	uint64_t tail_tsc[3];
++	/* Jump path only, split of sched_tsc: schedule() core up to
++	 * __switch_to / __switch_to glue (change_owner + sem_up) / longjmp back
++	 * + sem_down, for the jump_split_count binds that took the plain
++	 * __switch_to path. */
++	uint64_t jump_split_count;
++	uint64_t jump_pre_tsc, jump_glue_tsc, jump_post_tsc;
+ };
+ int lkl_cpu_acct_switch_steps(struct lkl_cpu_acct_switch *out);
+ 

@@ -1,0 +1,103 @@
+{
+  "schema_version": 1,
+  "prepared_on": "2026-11-11",
+  "inputs": {
+    "rootfs.base.ext4": {
+      "path": "/root/klkl/images/rootfs.base.ext4",
+      "bytes": 4294967296,
+      "sha256": "4d43fde7f74e31cddcf1203d850d004d7792cfe603b6de1270eae731712c76c6",
+      "mode": "0444",
+      "owner": "root:root",
+      "source": "/home/netham45/lkl-freebsd/artifacts/images/ubuntu-24.04-20260926-amd64/ubuntu-24.04-20260926-amd64-cloudimg-rootfs.base.ext4",
+      "preparation": "sha256sum source; rsync -aS --chmod=F444 source kvmhost:/root/klkl/images/rootfs.base.ext4; chown root:root; chmod 0444; sha256sum destination"
+    },
+    "scratch.base.ext4": {
+      "path": "/root/klkl/images/scratch.base.ext4",
+      "bytes": 67108864,
+      "sha256": "38798a2d894986bdd16cbf86aef836b3c23b5a06831eba877229abc1d79eb81e",
+      "mode": "0444",
+      "owner": "root:root",
+      "preparation": "truncate -s 64M /root/klkl/images/scratch.base.ext4 && mke2fs -q -t ext4 -F /root/klkl/images/scratch.base.ext4",
+      "toolchain": "mke2fs 1.47.0 (5-Feb-2023); EXT2FS Library 1.47.0"
+    },
+    "hello-linux": {
+      "path": "/root/klkl/images/hello-linux",
+      "bytes": 992,
+      "sha256": "6b05b8a2a10941bf8cbfabfd3738b86aa0f8207f247f6c94c84f01fe238eac8e",
+      "mode": "0555",
+      "owner": "root:root",
+      "source": "/home/netham45/lkl-kernel/fixtures/hello.S",
+      "source_sha256": "7b6ae2eb17eeb5a05ca15e9688696625d4b4739c3eb3d14c1ed5cba447ac52f4",
+      "build_target": "build/boundary-fixtures/hello-linux",
+      "rebuilt": true
+    },
+    "ext_user_mm-linux": {
+      "path": "/root/klkl/images/ext_user_mm-linux",
+      "bytes": 1848,
+      "sha256": "dfae76932ff6e41c0782faa0998aa6b2d3de9f2b768b83f7003130c97277a3a4",
+      "mode": "0555",
+      "owner": "root:root",
+      "source": "/home/netham45/lkl-kernel/fixtures/ext_user_mm.S",
+      "source_sha256": "6fbf087b0e7c332ef79b2454196303be10d9f13e0bc5828df194b42a0890b993",
+      "build_target": "build/boundary-fixtures/ext_user_mm-linux",
+      "rebuilt": true
+    },
+    "systemd_service_proof-linux": {
+      "path": "/root/klkl/images/systemd_service_proof-linux",
+      "bytes": 1528,
+      "sha256": "4c298d0e692ff936cf0c743202e7339686ae16ab129a5adb436b62f6dfe87b5d",
+      "mode": "0555",
+      "owner": "root:root",
+      "source": "/home/netham45/lkl-kernel/fixtures/systemd_service_proof.S",
+      "source_sha256": "ed4b163112b83424ce08e0a80630d32a2ce3d11e08ebebe2902dec9de1da03af",
+      "build_target": "build/boundary-fixtures/systemd_service_proof-linux",
+      "rebuilt": true
+    },
+    "cidata.img": {
+      "path": "/root/klkl/images/cidata.img",
+      "bytes": 2097152,
+      "sha256": "918ad69d4213c22e267bb44e43da7ca960ed9911ec312ff3456bb66209612f3b",
+      "mode": "0444",
+      "owner": "root:root",
+      "source": "/home/netham45/lkl-kernel/scripts/ubuntu-image-seed.py",
+      "source_sha256": "c70c6bf0e7951e9b8e4648137b448ef02cd3fb38af1cd76794c389d8242becee",
+      "source_commit": "d968dd203b70b893f0bfb9595ef366644394c8b6",
+      "sources_lock_sha256": "96be01544779ecdee43cfd8139acf2ad5c96d830a3cd1bc429391c7c6134aedb",
+      "public_key_source": "/home/netham45/lkl-freebsd/vm/id_ed25519.pub",
+      "public_key_sha256": "d43b70f8eccb771dbf7c8ae4c377a54eb9f4cf77d0315a91b9fdd6c84d488507",
+      "source_record": "/home/netham45/lkl-kernel/build/kvm-kmod/seed-d968dd20/output/cidata.img.json",
+      "source_bank_provenance": "/home/netham45/lkl-kernel/build/kvm-kmod/seed-d968dd20/provenance.json",
+      "equivalence_record": "artifacts/kvm-cidata-d968dd20.json",
+      "equivalent_derived_sha256": "8be39db93eabcf945f46785ab8d7a834aa093ad1805a812d1787862eb16a51d5",
+      "previous_sha256": "2de24149ceac3ec950c5aa22a2a2f691c2a5cb11603d43346134074b583ec813",
+      "network_config": {
+        "version": 2,
+        "interface": "eth0",
+        "method": "host-socket-passthrough",
+        "dhcp4": false,
+        "dhcp6": false,
+        "optional": false,
+        "expected_address": "10.0.2.15/24",
+        "expected_gateway": "10.0.2.2",
+        "global_nameserver": "1.1.1.1"
+      },
+      "toolchain": {
+        "python": "python3.11",
+        "makefs": "/usr/sbin/makefs",
+        "makefs_sha256": "95aa1a30c62221f61492152e3e124630609a8bfe8ccb57039465be6f72ef00ca",
+        "freebsd_release": "14.4-RELEASE-p3",
+        "freebsd_version": 1404000
+      },
+      "build_command": "/usr/local/bin/python3.11 scripts/ubuntu-image-seed.py --output output/cidata.img --record output/cidata.img.json --public-key vm/id_ed25519.pub (cwd build/kvm-kmod/seed-d968dd20; owner-run slot3/14m)",
+      "build_exit_status": 0,
+      "preparation": "Fresh pinned FreeBSD makefs from d968dd20; five-file equivalence to derived 8be39db9 verified. Immutable image uploaded; canonical CIDATA and manifest replaced during a no-stage-inputs window acknowledged by all four slot owners; no guest operation."
+    }
+  },
+  "fixture_build": {
+    "workstation": "/home/netham45/lkl-kernel",
+    "toolchain": "Ubuntu clang 18.1.3 (1ubuntu1), x86_64-pc-linux-gnu; Ubuntu LLD 18.1.3",
+    "command": "function clang() { clang-18 \"$@\"; }; function ld.lld() { ld.lld-18 \"$@\"; }; export -f clang ld.lld; make SHELL=/bin/bash build/boundary-fixtures/hello-linux build/boundary-fixtures/ext_user_mm-linux build/boundary-fixtures/systemd_service_proof-linux",
+    "compiler_recipe": "clang --target=x86_64-unknown-linux-gnu -c fixtures/NAME.S -o build/boundary-fixtures/NAME-linux.o",
+    "linker_recipe": "ld.lld -m elf_x86_64 -static --build-id=none -e _start -z noexecstack build/boundary-fixtures/NAME-linux.o -o build/boundary-fixtures/NAME-linux"
+  }
+}

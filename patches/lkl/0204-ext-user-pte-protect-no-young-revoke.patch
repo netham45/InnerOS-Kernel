@@ -1,0 +1,129 @@
+From: Guard-free ext-user native projections
+Subject: [PATCH] ext-user: preserve direct file pages across PTE aging and fork
+
+Accessed/dirty-bit updates must not revoke a native mapping. Compare raw
+R/W/X on the old and new PTE before projecting a real permission change;
+VMA permission filtering alone can spuriously classify an unchanged file PTE
+as a downgrade. Preserve PROTECT operations and flush a full mixed queue
+rather than coalescing permission changes into a destructive UNMAP. A managed
+child keeps the parent's internal VM_LOCKED file-page residency policy.
+
+---
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -106,5 +106,6 @@
+ static atomic64_t lkl_ext_user_next_mm_id = ATOMIC64_INIT(0);
+ static const struct lkl_ext_user_projection_ops *lkl_ext_user_projection_ops;
+ static int lkl_ext_user_block_reconcile(struct mm_struct *mm,
+ 	unsigned long start, unsigned long end);
++static int lkl_ext_user_flush_mm(struct mm_struct *mm);
+ /* A native projection is an mm user until its mappings are proven gone. */
+@@ -896,4 +897,5 @@
+-static void lkl_ext_user_projection_append(struct lkl_ext_mm *context,
++static void lkl_ext_user_projection_append(struct mm_struct *mm,
+ 	struct lkl_ext_user_projection operation)
+ {
++	struct lkl_ext_mm *context = mm->context.ext_user;
+ 	struct lkl_ext_user_projection *last;
+@@ -909,10 +911,8 @@
+-	/* A downgrade is safely implemented as UNMAP; the next native fault lazily
+-	 * installs the authoritative permissions. This also makes overflow
+-	 * coalescing an always-safe over-revocation. */
+-	operation.kind = LKL_EXT_USER_PROJECT_UNMAP;
+-	operation.prot = 0;
+-	operation.flags &=
+-		LKL_EXT_USER_PROJECT_INVALIDATION_OPEN;
+-	operation.reserved = 0;
+-	operation.physical_offset = 0;
++	/* A native fault cannot restore a live block after a permission change. */
++	if (operation.kind == LKL_EXT_USER_PROJECT_UNMAP) {
++		operation.prot = 0;
++		operation.flags &= LKL_EXT_USER_PROJECT_INVALIDATION_OPEN;
++		operation.reserved = 0;
++		operation.physical_offset = 0;
++	}
+ 	operation.mm_id = context->id;
+@@ -929,6 +929,18 @@
+ 	if (context->pending_count == LKL_EXT_USER_PENDING_PROJECTIONS) {
+-		lkl_ext_user_projection_collapse(context, &operation);
+-		atomic_set_release(&context->pending_ops, context->pending_count);
+-		return;
++		bool only_unmaps = operation.kind == LKL_EXT_USER_PROJECT_UNMAP;
++		unsigned int i;
++
++		for (i = 0; only_unmaps && i < context->pending_count; ++i)
++			only_unmaps = context->pending[i].kind ==
++				LKL_EXT_USER_PROJECT_UNMAP;
++		if (only_unmaps) {
++			lkl_ext_user_projection_collapse(context, &operation);
++			atomic_set_release(&context->pending_ops,
++				context->pending_count);
++			return;
++		}
++		/* Never over-revoke a still-readable block to make queue room. */
++		if (lkl_ext_user_flush_mm(mm))
++			return;
+ 	}
+ 	context->pending[context->pending_count++] = operation;
+@@ -1127,13 +1139,19 @@
+-			lkl_ext_user_projection_append(context, operation);
++			lkl_ext_user_projection_append(mm, operation);
+ 		} else if (previous_present && next_present) {
+ 			previous_protection = lkl_ext_user_pte_raw_protection(previous);
+-			next_protection = lkl_ext_user_pte_protection(mm, page, next);
+-			if (previous_protection & ~next_protection) {
++			/* Accessed, dirty and software PTE metadata have no native
++			 * permission effect. A VMA-filtered old/new comparison would
++			 * falsely downgrade an unchanged read-only file page.
++			 */
++			if (previous_protection !=
++			    lkl_ext_user_pte_raw_protection(next)) {
++				next_protection =
++					lkl_ext_user_pte_protection(mm, page, next);
+ 				operation = (struct lkl_ext_user_projection) {
+ 					.kind = LKL_EXT_USER_PROJECT_PROTECT,
+ 					.prot = next_protection,
+ 					.address = page,
+ 					.length = PAGE_SIZE,
+ 				};
+-				lkl_ext_user_projection_append(context, operation);
++				lkl_ext_user_projection_append(mm, operation);
+ 			}
+@@ -1182,4 +1200,4 @@
+ 	}
+ 	if (pte_present(old))
+-		lkl_ext_user_projection_append(mm->context.ext_user, operation);
++		lkl_ext_user_projection_append(mm, operation);
+ 	return true;
+@@ -1258,4 +1276,4 @@
+ 		.length = end - start,
+ 	};
+-	lkl_ext_user_projection_append(context, operation);
++	lkl_ext_user_projection_append(range->mm, operation);
+ 	return lkl_ext_user_flush_mm(range->mm);
+
+diff --git a/kernel/fork.c b/kernel/fork.c
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -87,7 +87,8 @@
+ #include <linux/oom.h>
+ #include <linux/khugepaged.h>
+ #ifdef CONFIG_LKL_EXT_USER
+ #include <asm/ext_user.h>
++#include <asm/ext_user_mm.h>
+ #endif
+ #include <linux/signalfd.h>
+ #include <linux/uprobes.h>
+@@ -734,6 +735,10 @@
+ 			tmp->anon_vma = NULL;
+ 		} else if (anon_vma_fork(tmp, mpnt))
+ 			goto fail_nomem_anon_vma_fork;
+-		vm_flags_clear(tmp, VM_LOCKED_MASK);
++		/* The managed-mm lock is internal residency, not guest mlockall state. */
++#ifdef CONFIG_LKL_EXT_USER
++		if (!lkl_ext_user_mm_managed(oldmm))
++#endif
++			vm_flags_clear(tmp, VM_LOCKED_MASK);
+ 		/*
+ 		 * Copy/update hugetlb private vma information.

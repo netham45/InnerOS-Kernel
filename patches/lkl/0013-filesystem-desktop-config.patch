@@ -1,0 +1,63 @@
+diff --git a/arch/lkl/configs/defconfig b/arch/lkl/configs/defconfig
+index 45332b692..786938f98 100644
+--- a/arch/lkl/configs/defconfig
++++ b/arch/lkl/configs/defconfig
+@@ -8,7 +8,7 @@ CONFIG_EXPERT=y
+ # CONFIG_SIGNALFD is not set
+ # CONFIG_TIMERFD is not set
+ # CONFIG_AIO is not set
+-# CONFIG_ADVISE_SYSCALLS is not set
++CONFIG_ADVISE_SYSCALLS=y
+ CONFIG_KALLSYMS_ALL=y
+ CONFIG_KALLSYMS_USE_DATA_SECTION=y
+ # CONFIG_COMPAT_BRK is not set
+@@ -38,6 +38,7 @@ CONFIG_VIRTIO_NET=y
+ # CONFIG_VT is not set
+ CONFIG_VIRTIO_MMIO=y
+ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
++CONFIG_BLK_DEV_LOOP=y
+ CONFIG_EXT4_FS=y
+ CONFIG_EXT4_FS_POSIX_ACL=y
+ CONFIG_EXT4_FS_SECURITY=y
+@@ -45,9 +46,25 @@ CONFIG_XFS_FS=y
+ CONFIG_XFS_POSIX_ACL=y
+ CONFIG_BTRFS_FS=y
+ CONFIG_BTRFS_FS_POSIX_ACL=y
+-# CONFIG_FILE_LOCKING is not set
+-# CONFIG_DNOTIFY is not set
+-# CONFIG_INOTIFY_USER is not set
++CONFIG_FILE_LOCKING=y
++CONFIG_DNOTIFY=y
++CONFIG_INOTIFY_USER=y
++CONFIG_FHANDLE=y
++CONFIG_EXPORTFS=y
++CONFIG_FUSE_FS=y
++CONFIG_CUSE=y
++CONFIG_SQUASHFS=y
++CONFIG_SQUASHFS_ZLIB=y
++CONFIG_SQUASHFS_FILE_CACHE=y
++CONFIG_SQUASHFS_XATTR=y
++CONFIG_OVERLAY_FS=y
++CONFIG_TMPFS=y
++CONFIG_TMPFS_POSIX_ACL=y
++CONFIG_TMPFS_XATTR=y
++CONFIG_QUOTA=y
++CONFIG_QUOTA_NETLINK_INTERFACE=y
++CONFIG_PRINT_QUOTA_WARNING=y
++CONFIG_QFMT_V2=y
+ CONFIG_VFAT_FS=y
+ CONFIG_NLS_CODEPAGE_437=y
+ CONFIG_NLS_CODEPAGE_737=y
+diff --git a/arch/lkl/include/uapi/asm/syscalls.h b/arch/lkl/include/uapi/asm/syscalls.h
+index 6d6686295..df06d016d 100644
+--- a/arch/lkl/include/uapi/asm/syscalls.h
++++ b/arch/lkl/include/uapi/asm/syscalls.h
+@@ -43,8 +43,6 @@ typedef __s64			s64;
+ #undef __NR_sched_setparam
+ #undef __NR_sched_getparam
+ #undef __NR_sched_setscheduler
+-#undef __NR_name_to_handle_at
+-#undef __NR_open_by_handle_at
+ 
+ /* deprecated system calls */
+ #undef __NR_epoll_create

@@ -1,0 +1,107 @@
+From 6d811b706c4f1c0ceab788366c302d72076a37a1 Mon Sep 17 00:00:00 2001
+From: WaylandBridge VirglHost <waylandbridge@localhost>
+Date: Sat, 21 Nov 2026 00:00:00 +0000
+Subject: [PATCH] Allow surfaceless EGL vrend without GBM
+
+The EGL surfaceless platform needs neither a GBM device nor a DRM render node.
+Keep GBM and its texture-export support conditional, and refuse non-surfaceless
+EGL initialization when GBM was not built.
+
+---
+ meson.build                      |  7 +++++--
+ src/vrend/vrend_winsys.c         | 21 +++++++++++++++++----
+ src/vrend/vrend_winsys_egl.c     |  6 ++++++
+ 3 files changed, 28 insertions(+), 6 deletions(-)
+
+diff --git a/meson.build b/meson.build
+--- a/meson.build
++++ b/meson.build
+@@ -292,10 +292,13 @@ if with_egl
+          have_egl = true
+       else
+          if libdrm_dep.found()
+-            gbm_dep = dependency('gbm', version: '>= ' + _gbm_ver, required: require_egl)
++            gbm_dep = dependency('gbm', version: '>= ' + _gbm_ver,
++                                 required: with_minigbm_allocation)
+          endif
+-         have_egl = gbm_dep.found() and cc.has_header('sys/mman.h', required: require_egl)
+-         conf_data.set('ENABLE_GBM', have_egl)
++         have_egl = cc.has_header('sys/mman.h', required: require_egl)
++         if gbm_dep.found()
++            conf_data.set('ENABLE_GBM', 1)
++         endif
+       endif
+       conf_data.set('HAVE_EPOXY_EGL_H', have_egl)
+    else
+diff --git a/src/vrend/vrend_winsys.c b/src/vrend/vrend_winsys.c
+--- a/src/vrend/vrend_winsys.c
++++ b/src/vrend/vrend_winsys.c
+@@ -76,9 +76,21 @@ int vrend_winsys_init(uint32_t flags, int preferred_fd)
+       }
+ 
+       use_context = CONTEXT_EGL;
+ #else
++#ifdef HAVE_EPOXY_EGL_H
+-      (void)preferred_fd;
+-      virgl_error("EGL is not supported on this platform\n");
+-      return -1;
++      if (preferred_fd >= 0 || !(flags & VIRGL_RENDERER_USE_SURFACELESS)) {
++         virgl_error("GBM-free EGL requires surfaceless mode and no DRM fd\n");
++         return -1;
++      }
++      egl = virgl_egl_init(EGL_DEFAULT_DISPLAY, true,
++                           flags & VIRGL_RENDERER_USE_GLES);
++      if (!egl)
++         return -1;
++      use_context = CONTEXT_EGL;
++#else
++      (void)preferred_fd;
++      virgl_error("EGL is not supported on this platform\n");
++      return -1;
++#endif
+ #endif
+    } else if (flags & VIRGL_RENDERER_USE_GLX) {
+@@ -98,15 +110,17 @@ int vrend_winsys_init(uint32_t flags, int preferred_fd)
+ 
+ void vrend_winsys_cleanup(void)
+ {
+-#ifdef ENABLE_GBM
++#ifdef HAVE_EPOXY_EGL_H
+    if (use_context == CONTEXT_EGL) {
+       virgl_egl_destroy(egl);
+       egl = NULL;
+       use_context = CONTEXT_NONE;
++#ifdef ENABLE_GBM
+       if (gbm) {
+          virgl_gbm_fini(gbm);
+          gbm = NULL;
+       }
++#endif
+    } else if (use_context == CONTEXT_EGL_EXTERNAL) {
+       free(egl);
+       egl = NULL;
+diff --git a/src/vrend/vrend_winsys_egl.c b/src/vrend/vrend_winsys_egl.c
+--- a/src/vrend/vrend_winsys_egl.c
++++ b/src/vrend/vrend_winsys_egl.c
+@@ -324,6 +324,9 @@ struct virgl_egl *virgl_egl_init(EGLNativeDisplayType display_id, bool surfaceless, bool gles)
+ 
+    const char *client_extensions = eglQueryString (NULL, EGL_EXTENSIONS);
+    bool has_egl_base = virgl_egl_has_extension_in_string(client_extensions, "EGL_EXT_platform_base");
++#ifndef ENABLE_GBM
++   bool has_surfaceless = virgl_egl_has_extension_in_string(client_extensions, "EGL_MESA_platform_surfaceless");
++#endif
+ 
+    egl = calloc(1, sizeof(struct virgl_egl));
+    if (!egl)
+@@ -339,6 +339,9 @@
+    if (!gbm && (!surfaceless || !has_egl_base))
+       goto fail;
+    egl->gbm = gbm;
++#else
++   if (surfaceless && (!has_egl_base || !has_surfaceless))
++      goto fail;
+ #endif
+ 
+    egl->different_gpu = false;
+-- 
+2.43.0

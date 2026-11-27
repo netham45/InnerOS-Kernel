@@ -1,0 +1,313 @@
+diff -r a/phase3_runtime1060.c b/phase3_runtime1060.c
+--- a/phase3_runtime1060.c
++++ b/phase3_runtime1060.c
+@@ -149,6 +149,102 @@
+   }
+   return 0;
+ }
++
++#ifdef PHASE3_LOCAL_SYNC
++/*
++ * Local TLB sync instead of the all-CPU visibility handler (PHASE3_LOCAL_SYNC, default off; needs REINIT, SYNC_PMAP and a pinned thread; docs/PS5_FIRST_CORE_RUN.md 'Pin + local flush').
++ * Sony's two all-CPU routines end in an IPI sender that spins WITHOUT a timeout until every CPU answered (wedges #3 and #4).  What the image publish needs is that no CPU holds a stale
++ * RW|NX translation of an image page when the new code first runs.  The loader thread is pinned to ONE CPU for the whole kernel phase (local_sync_pin: cpuset_setaffinity of THIS thread
++ * only), every access of the image pages through their virtual addresses happens on that CPU, so only that CPU can hold such entries; the handler below flushes exactly that CPU: with
++ * interrupts off it checks it runs on the pinned CPU (gs:0x34 = pcpu cpuid, else it does nothing and fails), then writes CR4 twice with PGE flipped and restored (a PGE change invalidates every
++ * TLB entry of the CPU, global and all PCIDs, and the paging-structure caches).  No IPI, no other CPU is waited for, bounded by construction.  The blob layout must not move a page
++ * from NX to X between builds (p3_reinit refuses before touching anything: core/build/blob-ps5.lds fixes the code region), because the OTHER CPUs' old data translations are not flushed.
++ */
++#include <sys/cpuset.h>
++static int g_local_cpu = -1;        /* kernel curcpu of the pinned thread; -1 = not pinned (the handler builder then returns 0: callers treat it as failure) */
++static int g_pin_active;
++static cpuset_t g_pin_saved;
++static size_t g_pin_size;
++static unsigned g_pin_bit;
++
++static size_t build_local_cpu_probe(uint8_t out[TEMP_HANDLER_MAX]){
++  static const uint8_t save[]={0x53,0x48,0x89,0xfb},cpuid[]={0x65,0x8b,0x04,0x25,0x34,0,0,0},store[]={0x48,0x89,0x83},done[]={0x31,0xc0,0x5b,0xc3};
++  uint32_t retval=g_fw1060_profile.thread_retval0_offset;size_t at=0;
++  at=append(out,at,save,sizeof(save));at=append(out,at,cpuid,sizeof(cpuid));
++  at=append(out,at,store,sizeof(store));at=append(out,at,&retval,4);at=append(out,at,done,sizeof(done));return at;
++}
++static size_t build_visibility_handler(uint8_t out[TEMP_HANDLER_MAX],uint64_t kpmap){
++  static const uint8_t save[]={0x53,0x48,0x89,0xfb},cpuid[]={0x65,0x8b,0x04,0x25,0x34,0,0,0},cmp_eax[]={0x3d},jne[]={0x75};
++  static const uint8_t flush[]={0x9c,0xfa,0x0f,0x20,0xe0,0x48,0x89,0xc1,0x48,0x81,0xf1,0x80,0,0,0,0x0f,0x22,0xe1,0x0f,0x22,0xe0,0x9d};
++  static const uint8_t store_zero[]={0x48,0xc7,0x83},zeros[]={0,0,0,0},ok[]={0x31,0xc0,0x5b,0xc3},fail[]={0xb8,1,0,0,0,0x5b,0xc3};
++  uint32_t retval=g_fw1060_profile.thread_retval0_offset,cpu=(uint32_t)g_local_cpu;size_t at=0,branch;
++  (void)kpmap;
++  if(g_local_cpu<0||!g_pin_active)return 0;
++  at=append(out,at,save,sizeof(save));at=append(out,at,cpuid,sizeof(cpuid));
++  at=append(out,at,cmp_eax,sizeof(cmp_eax));at=append(out,at,&cpu,4);
++  at=append(out,at,jne,sizeof(jne));branch=at++;
++  at=append(out,at,flush,sizeof(flush));
++  at=append(out,at,store_zero,sizeof(store_zero));at=append(out,at,&retval,4);at=append(out,at,zeros,sizeof(zeros));
++  at=append(out,at,ok,sizeof(ok));
++  out[branch]=(uint8_t)(at-(branch+1));
++  at=append(out,at,fail,sizeof(fail));return at;
++}
++/* Pin THIS thread (never the process: no cpuset(2)) to one CPU.  Idempotent: a second call while pinned changes nothing (the saved mask stays the one read at the FIRST call).  *bit_out = the
++ * affinity bit chosen.  0 = pinned; nothing else is touched on failure. */
++static int local_sync_pin_begin(unsigned *bit_out){
++  static const size_t sizes[]={sizeof(cpuset_t),16,8};
++  cpuset_t want;unsigned bit=0;int found=0;size_t i;
++  if(g_pin_active){if(bit_out)*bit_out=g_pin_bit;return 0;}
++  g_local_cpu=-1;
++  for(i=0;i<sizeof(sizes)/sizeof(sizes[0])&&!found;++i){
++    memset(&g_pin_saved,0,sizeof(g_pin_saved));
++    if(!cpuset_getaffinity(CPU_LEVEL_WHICH,CPU_WHICH_TID,-1,sizes[i],&g_pin_saved)){g_pin_size=sizes[i];found=1;}
++  }
++  if(!found)return -1;
++  {int cur=get_cpu_core(),pref=cur>=0&&cur<=15?15-cur:-1;      /* Sony numbers the affinity bits in reverse (util.c pin_to_core): try to stay where the thread is */
++    if(pref>=0&&CPU_ISSET((size_t)pref,&g_pin_saved))bit=(unsigned)pref;
++    else{for(int k=(int)(g_pin_size*8)-1;k>=0;--k)if(CPU_ISSET((size_t)k,&g_pin_saved)){bit=(unsigned)k;break;}}
++  }
++  CPU_ZERO(&want);CPU_SET(bit,&want);
++  if(cpuset_setaffinity(CPU_LEVEL_WHICH,CPU_WHICH_TID,-1,g_pin_size,&want))return -2;
++  g_pin_active=1;g_pin_bit=bit;
++  if(bit_out)*bit_out=bit;
++  return 0;
++}
++/* Learn the pinned CPU's kernel cpuid with a probe handler (twice, must agree).  0 = g_local_cpu set. */
++static int local_sync_probe_cpu(int client,uint64_t cave,const runtime_exec1060_page_t *page){
++  unsigned char carry=0;uint64_t a,b=0;uint8_t handler[TEMP_HANDLER_MAX]={0};size_t hs,i;int got=-1;
++  temporary_route_t route={.client=client,.cave=cave};
++  if(!g_pin_active)return -1;
++  hs=build_local_cpu_probe(handler);
++  for(i=0;i<2;++i){
++    if(temporary_route_open(&route,page,handler,hs)){(void)temporary_route_close(&route);return -1;}
++    a=raw_syscall(TEMP_SYSCALL,0,&carry);
++    if(temporary_route_close(&route)||carry)return -1;
++    if(i==0)b=a;else if(a!=b)return -1;
++    got=(int)a;
++  }
++  g_local_cpu=got;
++  return 0;
++}
++static int local_sync_pin(int client,uint64_t cave,const runtime_exec1060_page_t *page){
++  unsigned bit=0;int e=local_sync_pin_begin(&bit);
++  if(e)return (void)p3phase(client,"local-sync-pin-failed",(uint64_t)(-e),bit),-1;
++  if(local_sync_probe_cpu(client,cave,page)){
++    (void)p3phase(client,"local-sync-pin-failed",3,bit);
++    (void)cpuset_setaffinity(CPU_LEVEL_WHICH,CPU_WHICH_TID,-1,g_pin_size,&g_pin_saved);g_pin_active=0;g_local_cpu=-1;
++    return -1;
++  }
++  (void)p3phase(client,"local-sync-pin",bit,(uint64_t)g_local_cpu);
++  return 0;
++}
++static void local_sync_unpin(int client){
++  if(!g_pin_active)return;
++  g_local_cpu=-1;       /* any later handler build fails: no unpinned flush is ever issued */
++  (void)p3phase(client,"local-sync-unpin",(uint64_t)cpuset_setaffinity(CPU_LEVEL_WHICH,CPU_WHICH_TID,-1,g_pin_size,&g_pin_saved),0);
++  g_pin_active=0;
++}
++#else
+ #ifdef PHASE3_SYNC_PMAP
+ static size_t build_visibility_handler(uint8_t out[TEMP_HANDLER_MAX],uint64_t kpmap){
+ #else
+@@ -181,6 +277,7 @@
+   at=append(out,at,call_rax,sizeof(call_rax));at=append(out,at,store_zero,sizeof(store_zero));
+   at=append(out,at,&retval,4);at=append(out,at,done,sizeof(done));return at;
+ }
++#endif
+ static int write_module(uint64_t address,const phase3_module_state_t *m){
+   phase3_module_state_t r;return kernel_copyin(m,address,sizeof(*m))||kernel_copyout(address,&r,sizeof(r))||memcmp(m,&r,sizeof(r));
+ }
+@@ -782,6 +879,9 @@
+     }
+     LOADER_MARK("fresh-exec-page-done",boot.page.address,(uint64_t)(int64_t)boot.exec_pipe_read);
+     page=boot.page;
++#ifdef PHASE3_LOCAL_SYNC
++    if(local_sync_pin(client,cave,&page)){status=18;goto fresh_unpinned_done;}
++#endif
+     LOADER_MARK("fresh-verify-begin",page.address,0);
+     if(!runtime_exec1060_is_post_resume_verified(&page)){
+       LOADER_MARK("fresh-verify-failed",17,1);
+@@ -805,6 +905,10 @@
+         }
+       }
+     }
++#ifdef PHASE3_LOCAL_SYNC
++    local_sync_unpin(client);
++fresh_unpinned_done:;
++#endif
+ #ifdef PHASE3_SESSION_LOOP
+     /* Keep the scratch page (the pipe fd stays open) for the re-inits of this boot: the bootstrap runs ONCE. */
+     if(status==0){g_keep_boot=boot;g_keep_boot_valid=1;}
+@@ -822,6 +926,9 @@
+ #endif
+   }
+ report:
++#ifdef PHASE3_LOCAL_SYNC
++  local_sync_unpin(client);        /* every exit path: a failed step before its own unpin (bootstrap, refusal) never leaves the thread pinned */
++#endif
+ #ifdef PHASE3_SESSION_LOOP
+   g_loop_more=status==0&&g_session.mode!=SESSION_END&&g_keep_boot_valid;
+ #endif
+diff -r a/loader_reinit1060.inc b/loader_reinit1060.inc
+--- a/loader_reinit1060.inc
++++ b/loader_reinit1060.inc
+@@ -299,6 +299,39 @@
+ #endif
+ }
+ 
++#ifdef PHASE3_LOCAL_SYNC
++/*
++ * Layout gate of the local sync (checked BEFORE FINI, nothing touched): a page whose published leaf is NX today (data) and X in the new blob's segment map would carry stale NX
++ * translations on CPUs other than the pinned one, which the local flush cannot reach.  core/build/blob-ps5.lds fixes the code region so this never happens between builds of the
++ * same core; the first re-arm across a layout change needs the old (all-CPU) loader build or a console restart.  Returns the number of such pages (0 = fine).
++ */
++static unsigned rp_nx_to_x_pages(const reinit_prod_t *rp, uint64_t *first)
++{
++#ifdef PHASE3_SEGMENT_PERMISSIONS
++  unsigned n = 0;
++  *first = 0;
++  for (uint64_t i = 0; i < rp->journal_pages; ++i) {
++    phase3_code_page_entry_t entry;
++    uint64_t changed, want;
++    if (kernel_copyout(rp->journal_address + offsetof(phase3_code_journal_t, entries) + i * sizeof(entry), &entry, sizeof(entry)))
++      return ~0u;
++    changed = (entry.original | FW1060_PAGE_WRITABLE) & ~(FW1060_PAGE_NX | FW1060_PAGE_XOTEXT);
++    want = loader_segment_final_leaf(rp->blob, i, changed);
++    if ((entry.final & FW1060_PAGE_NX) && !(want & FW1060_PAGE_NX)) {
++      if (!n)
++        *first = i;
++      ++n;
++    }
++  }
++  return n;
++#else
++  (void)rp;
++  *first = 0;
++  return 0;     /* stock loader: every code page is RX before and after */
++#endif
++}
++#endif
++
+ /* Entry point used by main() instead of p3_resume when a module is already present on this boot. */
+ static int p3_reinit(int client, uint64_t cave, const phase2_locator_t *locator, const uint8_t *flat,
+                      size_t flat_size)
+@@ -480,7 +513,25 @@
+   env.blob = &blob;
+   env.drain_pause_ms = 200;
+   env.drain_tries = 25;                 /* about 5 s after the grace pause */
++#ifdef PHASE3_LOCAL_SYNC
++  {
++    uint64_t first = 0;
++    unsigned bad = rp_nx_to_x_pages(&rp, &first);
++    if (bad) {
++      (void)p3phase(client, "local-sync-layout-refused", bad, first);
++      REINIT_CLOSE_BOOT(boot);
++      return (void)p3phase(client, "reinit-refused", 11, bad), REINIT_REFUSED;
++    }
++    if (local_sync_pin(client, cave, &boot.page)) {
++      REINIT_CLOSE_BOOT(boot);
++      return (void)p3phase(client, "reinit-refused", 12, 0), REINIT_REFUSED;
++    }
++  }
++#endif
+   status = reinit_run(&ops, &env);
++#ifdef PHASE3_LOCAL_SYNC
++  local_sync_unpin(client);
++#endif
+   REINIT_CLOSE_BOOT(boot);
+   (void)p3phase(client, "reinit-status", (uint64_t)status, 0);
+   if (status)
+diff -r a/loader_bootstrap1060.inc b/loader_bootstrap1060.inc
+--- a/loader_bootstrap1060.inc
++++ b/loader_bootstrap1060.inc
+@@ -142,6 +142,11 @@
+  * to the firmware's existing (already executable) all-core sync routines.
+  * This uses only the stock text landing; no generated code is executed yet.
+  */
++#ifdef PHASE3_LOCAL_SYNC
++#define LOADER_SYNC_STEPS 3u
++#else
++#define LOADER_SYNC_STEPS 2u
++#endif
+ static int loader_sync_before_first_exec(uint64_t cave)
+ {
+   uint64_t proc = kernel_get_proc(getpid());
+@@ -152,10 +157,20 @@
+                          g_fw1060_profile.temporary_thunk_offset;
+   const uint64_t landing = KERNEL_ADDRESS_TEXT_BASE +
+                            g_fw1060_profile.temporary_landing_offset;
++#ifdef PHASE3_LOCAL_SYNC
++  /* The stock landing is 32 bytes of int3 in kernel text.  Instead of routing it to Sony's two all-CPU routines (IPI + wbinvd rendezvous, unbounded spin) three tiny local code sequences run
++   * there, each started by the temporary syscall: probe the CPU id, flush THIS CPU's TLB (CR4.PGE flipped and restored: every entry, global and all PCIDs), probe again; the two probes
++   * must agree (the pin held) and become the pinned cpuid.  No other CPU is involved or waited for. */
++  static const uint8_t local_probe[] = {0x65, 0x8b, 0x04, 0x25, 0x34, 0x00, 0x00, 0x00, 0xc3};            /* mov eax, gs:0x34 ; ret */
++  static const uint8_t local_flush[] = {0x0f, 0x20, 0xe0, 0x48, 0x89, 0xc1, 0x48, 0x81, 0xf1, 0x80, 0x00, 0x00, 0x00,
++                                        0x0f, 0x22, 0xe1, 0x0f, 0x22, 0xe0, 0xc3};                         /* mov rax,cr4; mov rcx,rax; xor rcx,0x80; mov cr4,rcx; mov cr4,rax; ret */
++  uint64_t probe_first = 0, probe_last = 0;
++#else
+   const uint64_t sync_targets[2] = {
+     KERNEL_ADDRESS_TEXT_BASE + g_fw1060_profile.all_core_guest_tlb_offset,
+     KERNEL_ADDRESS_TEXT_BASE + g_fw1060_profile.all_core_instruction_offset,
+   };
++#endif
+   const uint64_t sysent_call = clone_table +
+       TEMP_SYSCALL * g_fw1060_profile.sysent_size +
+       g_fw1060_profile.sy_call_offset;
+@@ -197,9 +212,18 @@
+   if (resolve_kernel_pmap(&kernel_pmap_arg) || !kernel_pmap_arg)
+     return -1;
+ #endif
+-  for (unsigned i = 0; i < 2; ++i) {
++#ifdef PHASE3_LOCAL_SYNC
++  if (!g_pin_active)
++    return -1;                     /* the local flush is only valid for the pinned thread */
++#endif
++  for (unsigned i = 0; i < LOADER_SYNC_STEPS; ++i) {
+     memcpy(installed_landing, saved_landing, sizeof(installed_landing));
+-#ifdef PHASE3_BOOTSTRAP_HARDEN
++#ifdef PHASE3_LOCAL_SYNC
++    if (i == 1)
++      memcpy(installed_landing, local_flush, sizeof(local_flush));
++    else
++      memcpy(installed_landing, local_probe, sizeof(local_probe));
++#elif defined(PHASE3_BOOTSTRAP_HARDEN)
+     installed_landing[0] = 0x48;
+     installed_landing[1] = 0xbf;   /* movabs rdi, kernel_pmap */
+     memcpy(installed_landing + 2, &kernel_pmap_arg, sizeof(uint64_t));
+@@ -246,8 +270,24 @@
+       }
+     }
+     /* Return registers are unspecified for the two void kernel routines. */
++#ifdef PHASE3_LOCAL_SYNC
++    {
++      uint64_t r = raw_syscall(TEMP_SYSCALL, 0, &carry);
++      if (i == 0)
++        probe_first = r;             /* the probe returns the cpu id as its (errno) result */
++      else if (i == 2)
++        probe_last = r;
++    }
++#else
+     (void)raw_syscall(TEMP_SYSCALL, 0, &carry);
++#endif
+   }
++#ifdef PHASE3_LOCAL_SYNC
++  if (!failed && probe_first == probe_last && probe_first < 1024)
++    g_local_cpu = (int)probe_first;
++  else
++    failed = 1;
++#endif
+   if (switched) {
+     if (kernel_copyout(proc + g_fw1060_profile.proc_p_sysent_offset,
+                        &observed, sizeof(observed)) ||
+@@ -289,6 +329,16 @@
+   int rollback_failed = 0;
+   memset(boot, 0, sizeof(*boot));
+   boot->exec_pipe_read = -1;
++#ifdef PHASE3_LOCAL_SYNC
++  {
++    /* Pin BEFORE the pipe exists: the page the pipe will use is first touched through its (NX) virtual address by the write below, on this CPU; the local flush after the PTE writes then
++     * covers every CPU that can hold a stale translation of it (docs/PS5_FIRST_CORE_RUN.md 'Pin + local flush'). */
++    unsigned pin_bit = 0;
++    if (local_sync_pin_begin(&pin_bit))
++      return -1;
++    LOADER_MARK("local-sync-boot-pin", pin_bit, 0);
++  }
++#endif
+ 
+   if (resolve_kernel_pmap(&pmap) ||
+       loader_readq(pmap + 0x20, &pml4) ||

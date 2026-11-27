@@ -1,0 +1,525 @@
+/*
+ * mm_proj_target.inc - the PS5 native projector (docs/PS5_PORT_PLAN.md 5, WP-M2/M3).  Included INSIDE core/mm/mm_proj.c (one translation unit with its
+ * statics: struct lkl_vmproj, `st`, shortage_injected(), range_ok(), E_*) when core/target/ps5 is on the include path; one_op() then routes every
+ * operation here because LKL_TARGET_PMAP_GRANULE (16 KiB) exceeds the 4 KiB projection unit.  The FreeBSD targets never see this file.
+ *
+ * The native mapping unit is the 16 KiB granule the Sony pmap maps with one descriptor: four 4 KiB PTEs of one physically contiguous, 16 KiB-aligned owner.
+ * Linux keeps 4 KiB PTEs (the usermode quartet invariant, kernel/mm/lkl_quartet.c): every present Linux PTE of an aligned user granule maps frame
+ * owner + slot, and this file mirrors exactly those slots natively:
+ *
+ *   MAP     address and physical_offset 16 KiB aligned, length 16384.  `reserved` carries the four slot accesses, nibble i = slot i (R 1, W 2, X 4; 0 = hole);
+ *           reserved == 0 means every slot gets `prot`.  The granule is entered with the READ-only 16 KiB descriptor (so an in-between window never exposes
+ *           more than reads of the owner frames) and then each slot is set to its exact access by direct PTE editing (mm_pte.c).  A granule already mapped to
+ *           the same owner is only edited; one mapped to another owner is removed first.
+ *   UNMAP   any 4 KiB range.  Whole granules go through pmap_remove (aligned bounds: an unaligned end overruns on this kernel); a partial granule only turns the
+ *           covered slots into holes, and a granule left without an accessible slot is removed so its page-table accounting and resident count stay exact.
+ *   PROTECT any 4 KiB range: access &= prot per slot (never an upgrade), no READ => hole; a granule left without an accessible slot is removed.
+ *
+ * Sony's pmap_enter has no shortage path (it panics when its preallocated page-table pool is empty), so there is no -EAGAIN here except the test injection.
+ */
+#include "ps5_mm_adapt.h"
+#include "mm_pte.h"
+#include "ps5_ram.h"
+#include "ps5_ptpool.h"
+#include "ps5_adapt.h"
+
+#define MM_PROJ_GRANULE LKL_TARGET_PMAP_GRANULE
+/* The 2 MiB leaf capability is reported to Linux only by a build whose guest kernel has THP projection (LKL_PS5_MAP2M): an older kernel rejects a granule it does not know. */
+#ifdef LKL_PS5_MAP2M
+#define MM_PROJ_ATTACH_GRANULE (MM_PROJ_GRANULE | LKL_MM_GRANULE_F_2M)
+#endif
+
+#define G_BYTES ((lkl_u64)LKL_TARGET_PMAP_GRANULE)
+#define G_MASK  (G_BYTES - 1)
+#define G_SLOTS ((unsigned)(LKL_TARGET_PMAP_GRANULE / PAGE_SZ))
+
+static void granule_remove_all(struct lkl_vmproj *vp);
+
+/* ---- registry of attached vmprojs and the private page-table pool (docs/PS5_PT_CAPACITY_DESIGN.md L0) --------------------------------------------------
+ * While the reserve is installed (ps5_ptres_*, ps5_ptpool.h) each attached pmap's pool-domain byte (pmap+0x280) points at the reserve's domain, so the PT-level pages of the guest's address spaces come
+ * from donated memory instead of Sony's fixed pool.  The registry lets lkl_mm_ptres_quiesce() find every live pmap when the reserve goes away: it points them back at domain 0 and removes all their native
+ * entries (the guest is stopped), which returns every reserve page to the record.  attach/release run under the CPU lease; quiesce does not, so entries carry a busy count: a release waits for it.
+ */
+#define MM_PROJ_TARGET_HOOKS 1
+#define PTX_MAX 4096u
+
+static struct { struct lkl_vmproj *vp; lkl_u32 busy; } ptx_tab[PTX_MAX];
+static unsigned ptx_n;
+static lkl_u32 ptx_sl, ptx_overflow, ptx_word;
+
+static void ptx_lock(void)
+{
+    while (__atomic_exchange_n(&ptx_sl, 1, __ATOMIC_ACQUIRE))
+        ;
+}
+static void ptx_unlock(void)
+{
+    __atomic_store_n(&ptx_sl, 0, __ATOMIC_RELEASE);
+}
+static void ptx_set_domain(char *pmap, unsigned domain)
+{
+    if (pmap != NULL)
+        __atomic_store_n((volatile unsigned char *)(pmap + PS5_PMAP_DOMAIN), (unsigned char)domain, __ATOMIC_RELAXED);
+}
+static int ptx_find(struct lkl_vmproj *vp)
+{
+    unsigned i;
+
+    for (i = 0; i < ptx_n; i++)
+        if (ptx_tab[i].vp == vp)
+            return (int)i;
+    return -1;
+}
+
+static void
+target_vp_attached(struct lkl_vmproj *vp)
+{
+    int registered = 0;
+
+    ptx_lock();
+    if (ptx_find(vp) < 0) {
+        if (ptx_n < PTX_MAX) {
+            ptx_tab[ptx_n].vp = vp;
+            ptx_tab[ptx_n].busy = 0;
+            ptx_n++;
+            registered = 1;
+        } else {
+            ptx_overflow++;
+        }
+    }
+    ptx_unlock();
+    if (registered && ps5_ptres_active())
+        ptx_set_domain(vp->pmap, PS5_PT_EXT_DOMAIN);
+}
+
+static void
+target_vp_pre_release(struct lkl_vmproj *vp)
+{
+    for (;;) {
+        int i;
+
+        ptx_lock();
+        i = ptx_find(vp);
+        if (i < 0) {
+            ptx_unlock();
+            return;
+        }
+        if (ptx_tab[i].busy == 0) {
+            ptx_tab[i] = ptx_tab[--ptx_n];
+            ptx_unlock();
+            return;
+        }
+        ptx_unlock();
+        (void)lkl_host_wait_ms(&ptx_word, 0, 1);
+    }
+}
+
+/* Point every registered pmap back at Sony's pool and remove all their native entries (their reserve pages return to the record).  The caller has stopped the guest.  Returns the number of pmaps visited. */
+int lkl_mm_ptres_quiesce(void);
+int
+lkl_mm_ptres_quiesce(void)
+{
+    unsigned i = 0, visited = 0;
+
+    for (;;) {
+        struct lkl_vmproj *vp;
+        int j;
+
+        ptx_lock();
+        if (i >= ptx_n) {
+            ptx_unlock();
+            break;
+        }
+        vp = ptx_tab[i].vp;
+        ptx_tab[i].busy++;
+        ptx_unlock();
+        OPS->mutex_lock(vp->lock);
+        if (vp->state == ST_ATTACHED && vp->pmap != NULL) {
+            ptx_set_domain(vp->pmap, 0);
+            granule_remove_all(vp);
+            visited++;
+        }
+        OPS->mutex_unlock(vp->lock);
+        ptx_lock();
+        j = ptx_find(vp);
+        if (j >= 0)
+            ptx_tab[j].busy--;
+        ptx_unlock();
+        i++;
+    }
+    return (int)visited;
+}
+
+static int
+granule_range_ok(lkl_u64 address, lkl_u64 length)
+{
+    return (address & (PAGE_SZ - 1)) == 0 && (length & (PAGE_SZ - 1)) == 0 && length != 0 && address + length > address && address + length <= USER_MAX;
+}
+
+/* One granule left without an accessible slot: take it out of the pmap (resident/page-table accounting).  Called with vp->lock held. */
+static void
+granule_drop_if_empty(struct lkl_vmproj *vp, lkl_u64 group, unsigned accessible)
+{
+    if (accessible == 0)
+        (void)ps5_mm_remove(vp->pmap, group, group + G_BYTES);
+}
+
+/* slots [from, to) of the granule at `group`, as a mask */
+static unsigned
+slot_mask(lkl_u64 group, lkl_u64 from, lkl_u64 to)
+{
+    unsigned m = 0, i;
+
+    for (i = 0; i < G_SLOTS; i++) {
+        lkl_u64 s = group + (lkl_u64)i * PAGE_SZ;
+
+        if (s >= from && s + PAGE_SZ <= to)
+            m |= 1u << i;
+    }
+    return m;
+}
+
+/* ---- 2 MiB leaves (docs/PS5_PT_CAPACITY_DESIGN.md L1) ------------------------------------------------------------------------------------------------------
+ * MAP2M installs ONE native leaf through Sony's physical-range mapper (unmanaged, no vm_page, parent PD wire count and 128 resident accounted by Sony) into an ABSENT PDE.  Everything that touches part of a
+ * leaf drops the WHOLE leaf first (pmap_remove of the full 2 MiB range is clean; a partial range or a pmap_enter into a leaf would demote inside Sony, which takes a pool page and panics when the pool is empty):
+ * the native pmap is a cache of Linux's page tables, the next fault re-projects whatever Linux has then (a 2 MiB leaf again, or 16 KiB groups once Linux split the huge page).
+ */
+#define LEAF_BYTES  PS5_WINDOW_BYTES
+#define LEAF_SLOTS  (LEAF_BYTES / PAGE_SZ)
+static lkl_u32 leaf_cnt[4];                 /* [0] leaves installed, [1] refused as ineligible, [2] leaves dropped whole, [3] windows cleared before a leaf */
+void lkl_mm_leaf_counts(lkl_u32 out[4]);
+void
+lkl_mm_leaf_counts(lkl_u32 out[4])
+{
+    unsigned i;
+
+    for (i = 0; i < 4; i++)
+        out[i] = __atomic_load_n(&leaf_cnt[i], __ATOMIC_RELAXED);
+}
+
+/* drop the leaf of the window at `w` (2 MiB aligned) if there is one */
+static void
+drop_leaf_at(struct lkl_vmproj *vp, lkl_u64 w)
+{
+    ps5_u64 e;
+
+    if (ps5_pde_probe(vp->pmap, w, &e) == 0 && (e & PS5_PTE_SEEN) != 0 && (e & PS5_PTE_PS) != 0) {
+        (void)ps5_mm_remove(vp->pmap, w, w + LEAF_BYTES);
+        __atomic_add_fetch(&leaf_cnt[2], 1, __ATOMIC_RELAXED);
+    }
+}
+
+static int
+leaf_map(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
+{
+    const lkl_u64 va = o->address, idx = o->physical_offset / PAGE_SZ;
+    const unsigned prot = o->prot;
+    lkl_u64 pa0;
+    ps5_u32 upper, pt;
+    ps5_u64 e;
+    unsigned i;
+
+    if ((va & (LEAF_BYTES - 1)) != 0 || (o->physical_offset & (LEAF_BYTES - 1)) != 0 || o->length != LEAF_BYTES || o->reserved != 0 || (prot & ~7u) != 0 || (prot & LKL_MM_PROT_READ) == 0 ||
+        va + LEAF_BYTES > USER_MAX)
+        return -E_INVAL;
+    if (lkl_ram_frame == NULL || idx + LEAF_SLOTS > lkl_ram_nframes)
+        return -E_RANGE;
+    pa0 = lkl_ram_frame[idx].pa;
+    if ((pa0 & (LEAF_BYTES - 1)) != 0)
+        goto ineligible;
+    for (i = 0; i < LEAF_SLOTS; i++)                                      /* one physically contiguous, 2 MiB aligned run of DONATED frames (no vm_page): what the mapper can express */
+        if (lkl_ram_frame[idx + i].page != 0 || lkl_ram_frame[idx + i].pa != pa0 + (lkl_u64)i * PAGE_SZ)
+            goto ineligible;
+    if (vp->state == ST_RELEASED) {
+        STAT_ADD(stale_ops, 1);
+        return -E_NODEV;
+    }
+    if (shortage_injected()) {
+        shortage_note();
+        return -E_AGAIN;
+    }
+    if (ps5_pde_probe(vp->pmap, va, &e) == 0 && (e & PS5_PTE_SEEN) != 0) {
+        /* a PT page of 16 KiB groups (or an older leaf) is in the way: clear the whole window (Sony frees its PT page), then the PDE must be absent */
+        (void)ps5_mm_remove(vp->pmap, va, va + LEAF_BYTES);
+        __atomic_add_fetch(&leaf_cnt[3], 1, __ATOMIC_RELAXED);
+        if (ps5_pde_probe(vp->pmap, va, &e) == 0 && (e & PS5_PTE_SEEN) != 0)
+            goto ineligible;
+    }
+    pt = ps5_pt_need_split(vp->pmap, va, LEAF_BYTES, 1, &upper);          /* a leaf needs no PT page: only missing PDP/PD pages (domain 0) */
+    if (ps5_ptpool_allow(pt + upper) != 0) {
+        shortage_note();
+        return -E_AGAIN;
+    }
+    if (ps5_mm_map_pa(vp->pmap, va, LEAF_BYTES, pa0, prot, PS5_MEMATTR_WB) != 0)
+        return -E_NOMEM;
+    if (ps5_pde_probe(vp->pmap, va, &e) != 0 || (e & PS5_PTE_SEEN) == 0 || (e & PS5_PTE_PS) == 0 || (e & PS5_PTE_U) == 0 || (e & 0x000fffffffe00000ull) != pa0 ||
+        ((e & PS5_PTE_RW) != 0) != ((prot & LKL_MM_PROT_WRITE) != 0) || ((e & PS5_PTE_NX) == 0) != ((prot & LKL_MM_PROT_EXEC) != 0)) {
+        (void)ps5_mm_remove(vp->pmap, va, va + LEAF_BYTES);              /* not the entry we asked for: never leave it mapped */
+        goto ineligible;
+    }
+    __atomic_add_fetch(&leaf_cnt[0], 1, __ATOMIC_RELAXED);
+    if (prot & LKL_MM_PROT_WRITE)
+        STAT_ADD(map_rw, 1);
+    else
+        STAT_ADD(map_ro, 1);
+    return 0;
+ineligible:
+    __atomic_add_fetch(&leaf_cnt[1], 1, __ATOMIC_RELAXED);
+    return -LKL_MM_E_LEAF_INELIGIBLE;
+}
+
+/* Why a granule MAP was refused with ERANGE (g24 m3bk: vkcube died with SIGBUS cause -5 after `LKL projection MAP refused: error -34 prot 0x3`): 1 no frame table, 2 a window slot did not resolve (a = lkl_win_pa error,
+ * b = slot, c = physical_offset), 3 beyond RAM but no window (idx + 4 > nframes), 4 the four RAM frames do not share one descriptor (a = slot), 5 the first frame is not 16 KiB aligned (a = pa),
+ * 6 the four frames are not physically consecutive (a = slot, b = pa[slot], c = pa[0]).  Counted; the first 6 and then every power of two are written to the ring. */
+extern int lkl_printf(const char *fmt, ...) __attribute__((visibility("hidden")));
+static lkl_u32 rng_n[8];
+
+static int
+range_refused(unsigned why, const struct lkl_mm_projection *o, lkl_u64 a, lkl_u64 b, lkl_u64 c)
+{
+    const lkl_u32 n = __atomic_add_fetch(&rng_n[why], 1, __ATOMIC_RELAXED);
+
+    if (n <= 6 || (n & (n - 1)) == 0)
+        lkl_printf("ps5: map refused ERANGE why=%u #%u addr=%llx off=%llx prot=%x res=%x a=%llx b=%llx c=%llx\n", why, n, (unsigned long long)o->address, (unsigned long long)o->physical_offset,
+                   (unsigned)o->prot, (unsigned)o->reserved, (unsigned long long)a, (unsigned long long)b, (unsigned long long)c);
+    return -E_RANGE;
+}
+
+static int
+granule_map(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
+{
+    unsigned char acc[G_SLOTS];
+    ps5_u64 pte[G_SLOTS];
+    unsigned i, any_w = 0, accessible = 0, owner_ok = 0, window = 0;
+    lkl_u64 idx, pa4[G_SLOTS];
+    void *page;
+    int e;
+
+    if ((o->address & G_MASK) != 0 || o->length != G_BYTES || (o->physical_offset & G_MASK) != 0 || o->address + o->length > USER_MAX)
+        return -E_INVAL;
+    for (i = 0; i < G_SLOTS; i++) {
+        unsigned n = o->reserved == 0 ? o->prot : (o->reserved >> (4 * i)) & 0xf;
+
+        if ((n & ~7u) != 0 || (n != 0 && (n & LKL_MM_PROT_READ) == 0))
+            return -E_INVAL;                                     /* x86 has no write-only/exec-only mapping */
+        acc[i] = (unsigned char)n;
+        any_w |= n & LKL_MM_PROT_WRITE;
+        if (n)
+            accessible = 1;
+    }
+    if (!accessible)
+        return -E_INVAL;                                         /* an empty MAP is a Linux-side bug: refuse, never map nothing */
+    idx = o->physical_offset / PAGE_SZ;
+    if (lkl_ram_frame == NULL)
+        return range_refused(1, o, 0, 0, 0);
+    if (idx >= lkl_ram_nframes) {
+        /* Beyond guest RAM: a window (a FreeBSD shared-memory object mapped by the core, hostshm).  Linux only emits such an offset for a live window file; the slot's pages are resolved
+         * by PHYSICAL address (lkl_win_pa: the same lookup, checks and lifetime as lkl_win_page, no vm_page needed) and must form one 16 KiB-aligned owner like RAM does. */
+        /* A window slot is exactly as long as its object (4 KiB granular): a blob / object whose size is not a multiple of 16 KiB leaves slots of its last granule outside every window (g24 m3bk/m3bm:
+         * vkcube's small host-visible buffers died with SIGBUS cause -5 after `MAP refused error -34`).  A slot Linux gives no access (a hole: a page that is not mapped, or beyond the object) is
+         * never read or written through the owner, so it needs no resolution: the owner is derived from the slots that DO resolve, which must be physically consecutive and 16 KiB aligned like
+         * RAM, and an accessible slot that does not resolve still refuses the MAP. */
+        unsigned resolved = 0, first = G_SLOTS;
+
+        for (i = 0; i < G_SLOTS; i++) {
+            const int we = lkl_win_pa(lkl_host_ram_base() + o->physical_offset + (lkl_u64)i * PAGE_SZ, acc[i] ? acc[i] : LKL_MM_PROT_READ, &pa4[i]);
+
+            if (we == 0) {
+                resolved |= 1u << i;
+                if (first == G_SLOTS)
+                    first = i;
+            } else if (acc[i] != 0) {
+                return range_refused(2, o, (lkl_u64)(long long)we, i, o->physical_offset);
+            }
+        }
+        if (first == G_SLOTS)
+            return range_refused(2, o, (lkl_u64)-19, 0, o->physical_offset);      /* no slot of the granule resolves at all */
+        {
+            const lkl_u64 base = pa4[first] - (lkl_u64)first * PAGE_SZ;
+
+            for (i = 0; i < G_SLOTS; i++) {
+                if ((resolved & (1u << i)) != 0 && pa4[i] != base + (lkl_u64)i * PAGE_SZ)
+                    return range_refused(6, o, i, pa4[i], base);
+                pa4[i] = base + (lkl_u64)i * PAGE_SZ;                              /* a hole keeps the owner's frame (hole encoding: user access cleared) */
+            }
+        }
+        page = 0;
+        window = 1;
+    } else {
+        if (idx + G_SLOTS > lkl_ram_nframes)
+            return range_refused(3, o, idx, lkl_ram_nframes, 0);     /* shared-memory windows are not 16 KiB owners unless they are a window slot (above) */
+        page = lkl_ram_frame[idx].page;
+        for (i = 1; i < G_SLOTS; i++)
+            if (lkl_ram_frame[idx + i].page != page)
+                return range_refused(4, o, i, idx, 0);               /* the owner invariant: one descriptor for the four frames (a "single" 4 KiB-built group is refused) */
+        for (i = 0; i < G_SLOTS; i++)
+            pa4[i] = lkl_ram_frame[idx + i].pa;
+    }
+    if (page == 0) {                                                 /* donated RAM or a window: no vm_page; the owner invariant is physical (16 KiB-aligned, four consecutive frames) */
+        if ((pa4[0] & (G_BYTES - 1)) != 0)
+            return range_refused(5, o, pa4[0], window, 0);
+        for (i = 1; i < G_SLOTS; i++)
+            if (pa4[i] != pa4[0] + (lkl_u64)i * PAGE_SZ)
+                return range_refused(6, o, i, pa4[i], pa4[0]);
+    }
+    if (vp->state == ST_RELEASED) {
+        STAT_ADD(stale_ops, 1);
+        return -E_NODEV;
+    }
+    if (shortage_injected()) {
+        shortage_note();
+        return -E_AGAIN;
+    }
+    if (ps5_pte_read(vp->pmap, o->address, pte, NULL) == 0) {
+        owner_ok = 1;
+        for (i = 0; i < G_SLOTS; i++)
+            if ((pte[i] & PS5_PTE_FRAME) != pa4[i])
+                owner_ok = 0;
+        if (!owner_ok && ps5_mm_remove(vp->pmap, o->address, o->address + G_BYTES) != 0)
+            return -E_INVAL;
+    } else {
+        drop_leaf_at(vp, o->address & ~(LEAF_BYTES - 1));                /* a 2 MiB leaf over this group (Linux split the huge page): pmap_enter would demote it inside Sony */
+    }
+    if (!owner_ok) {
+        /* Sony's pmap_enter PANICS when its page-table pool is empty: back off before it can.  With the private reserve installed the PT-level pages come from it (the pmap's domain byte), the PDP/PD pages
+         * still from domain 0; when the reserve has no room the pmap is pointed back at domain 0 and the legacy floor guard decides. */
+        ps5_u32 upper, pt = ps5_pt_need_split(vp->pmap, o->address, G_BYTES, 0, &upper), pool0 = pt + upper;
+
+        if (pt != 0 && ps5_ptres_active()) {
+            const int ext = ps5_ptres_room(pt);
+
+            ptx_set_domain(vp->pmap, ext ? PS5_PT_EXT_DOMAIN : 0);
+            if (ext)
+                pool0 = upper;
+        }
+        if (ps5_ptpool_allow(pool0) != 0) {
+            shortage_note();
+            return -E_AGAIN;
+        }
+    }
+    if (!owner_ok) {
+        e = page != 0 ? ps5_mm_enter(vp->pmap, o->address, page, LKL_MM_PROT_READ, 0) :
+            ps5_ram_enter_pa(vp->pmap, o->address, pa4[0], LKL_MM_PROT_READ, 0);
+        if (e != 0)
+            return -E_NOMEM;
+    }
+    e = ps5_pte_set(vp->pmap, o->address, 0xf, acc, NULL);
+    if (e < 0)
+        return -E_NOMEM;                                         /* the granule vanished under us: the vmspace is going away */
+    if (any_w)
+        STAT_ADD(map_rw, 1);
+    else
+        STAT_ADD(map_ro, 1);
+    (void)window;
+    return 0;
+}
+
+static int
+granule_unmap(struct lkl_vmproj *vp, lkl_u64 address, lkl_u64 length)
+{
+    lkl_u64 end = address + length, a = address, group;
+    unsigned accessible;
+
+    if (!granule_range_ok(address, length))
+        return -E_INVAL;
+    if (vp->state == ST_RELEASED) {
+        STAT_ADD(stale_ops, 1);
+        return 0;
+    }
+    {   /* the windows at the two ends of the range that it covers only in part: their leaf (if any) goes whole; windows it covers entirely are removed cleanly by pmap_remove below */
+        const lkl_u64 w0 = address & ~(LEAF_BYTES - 1), w1 = (end - 1) & ~(LEAF_BYTES - 1);
+
+        if (address != w0 || end < w0 + LEAF_BYTES)
+            drop_leaf_at(vp, w0);
+        if (w1 != w0 && end < w1 + LEAF_BYTES)
+            drop_leaf_at(vp, w1);
+    }
+    group = a & ~G_MASK;
+    if (group != a || end < group + G_BYTES) {                   /* a partial head granule (which may also hold the tail) */
+        unsigned mask = slot_mask(group, a, end < group + G_BYTES ? end : group + G_BYTES);
+
+        if (ps5_pte_restrict(vp->pmap, group, mask, 0, &accessible) >= 0)
+            granule_drop_if_empty(vp, group, accessible);
+        a = group + G_BYTES;
+    }
+    if (a < end && (end & G_MASK) != 0) {                        /* a partial tail granule */
+        group = end & ~G_MASK;
+        if (ps5_pte_restrict(vp->pmap, group, slot_mask(group, group, end), 0, &accessible) >= 0)
+            granule_drop_if_empty(vp, group, accessible);
+        end = group;
+    }
+    while (a < end) {                                            /* whole granules, only where a page-table window is present: a never-projected range costs no pmap call at all */
+        lkl_u64 run_end, w = ps5_pde_next_run(vp->pmap, a, end, &run_end), lo, hi;
+
+        if (w == PS5_WINDOW_NONE)
+            break;
+        lo = w > a ? w : a;
+        hi = run_end < end ? run_end : end;
+        (void)ps5_mm_remove(vp->pmap, lo, hi);
+        a = hi;
+        if (run_end >= end)
+            break;
+    }
+    STAT_ADD(unmap_calls, 1);
+    STAT_ADD(unmap_pages, length / PAGE_SZ);
+    return 0;
+}
+
+static int
+granule_protect(struct lkl_vmproj *vp, lkl_u64 address, lkl_u64 length, lkl_u32 prot)
+{
+    lkl_u64 end = address + length, group;
+    unsigned allowed = (prot & LKL_MM_PROT_READ) ? prot : 0;
+
+    if (!granule_range_ok(address, length))
+        return -E_INVAL;
+    if (vp->state == ST_RELEASED) {
+        STAT_ADD(stale_ops, 1);
+        return 0;
+    }
+    __atomic_add_fetch(&leaf_cnt[2], ps5_pde_drop_leaves(vp->pmap, address & ~(LEAF_BYTES - 1), (end + LEAF_BYTES - 1) & ~(LEAF_BYTES - 1)), __ATOMIC_RELAXED);   /* a PROTECT touching a leaf drops it whole */
+    for (group = address & ~G_MASK; group < end;) {              /* only the groups inside present page-table windows: a PROTECT over a mostly-empty range walks nothing there */
+        lkl_u64 run_end, w = ps5_pde_next_run(vp->pmap, group, end, &run_end), g, stop;
+
+        if (w == PS5_WINDOW_NONE)
+            break;
+        g = w > group ? w : group;
+        stop = run_end < end ? run_end : end;
+        for (; g < stop; g += G_BYTES) {
+            unsigned mask = slot_mask(g, address, end), accessible;
+
+            if (mask != 0 && ps5_pte_restrict(vp->pmap, g, mask, allowed, &accessible) >= 0)
+                granule_drop_if_empty(vp, g, accessible);
+        }
+        group = stop;
+    }
+    STAT_ADD(protect_calls, 1);
+    return 0;
+}
+
+static int
+granule_op(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
+{
+    if (o->mm_id != vp->mm_id)
+        return -E_INVAL;
+    if ((o->prot & ~7u) != 0)
+        return -E_INVAL;
+    switch (o->kind) {
+    case LKL_MM_PROJECT_MAP:
+        return granule_map(vp, o);
+    case LKL_MM_PROJECT_MAP2M:
+        return leaf_map(vp, o);
+    case LKL_MM_PROJECT_UNMAP:
+        return granule_unmap(vp, o->address, o->length);
+    case LKL_MM_PROJECT_PROTECT:
+        return granule_protect(vp, o->address, o->length, o->prot);
+    default:
+        return -E_INVAL;
+    }
+}
+
+static void
+granule_remove_all(struct lkl_vmproj *vp)
+{
+    (void)ps5_mm_remove(vp->pmap, 0, USER_MAX);
+}

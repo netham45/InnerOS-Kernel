@@ -1,0 +1,1401 @@
+{
+  "schema_version": 1,
+  "firmware": "10.60",
+  "family": "function_vm",
+  "proof_scope": "Eligible owned-resource smoke fixtures only; zero console executions. Unbound prerequisites remain explicitly blocked, never fabricated passes.",
+  "cases": [
+    {
+      "id": "kimports.PHYS_TO_VM_PAGE",
+      "kind": "function",
+      "native_fixture": "ps5/iface/families/function_vm.h:ps5_vm_page_fixture; native reference kmod/lkl_ifacetest/iface_loader.c:check_pages",
+      "binding": {
+        "id": "kimports.PHYS_TO_VM_PAGE",
+        "address": "0x6346a0",
+        "address_space": "text",
+        "function": "PHYS_TO_VM_PAGE",
+        "prototype": {
+          "return_type": "struct vm_page *",
+          "argument_types": [
+            "uint64_t"
+          ],
+          "variadic": false,
+          "c": "struct vm_page * PHYS_TO_VM_PAGE(uint64_t);"
+        }
+      },
+      "invariant": "Owned page PA round-trips through PHYS_TO_VM_PAGE and independent pmap_kextract for every hardware quarter; real qmap installs four writable PTEs, every pattern byte persists, zeroing clears all bytes after remap, qremove clears every PTE, final wire retires once and stripe ownership matches GS td then relinquishes it.",
+      "setup": "Allocate one NULL-object 16-KiB wired page via proven nonwaiting nine-argument allocator (req 0x260); reserve one full owner-page KVA; zero and qenter the actual descriptor. Validate all resource pointers before dereference. No callbacks.",
+      "cleanup": "qremove both mappings before zero/reuse, release exact KVA once, pair owned page stripe lock/unlock, final unwire with queue 0xff, then free exactly once. If unwire fails, report FAIL without unsafe free of a still-wired page. A failed remover uses the independently bound other remover once; if both fail to invalidate PTEs, report FAIL and retain the owner rather than manufacture a dangling mapping or unsafe free. Likewise a failed final-unwire result never enters page_free.",
+      "execution": "call",
+      "macro": "PS5_CASE_KIMPORTS_PHYS_TO_VM_PAGE",
+      "smoke_scope": "Main-authorized independently asserted owned-resource smoke test, not the native isolated stress/fault-injection fixture.",
+      "supporting_bindings": [
+        "loader.vm_page_alloc_contig",
+        "kimports.PHYS_TO_VM_PAGE",
+        "kimports.kva_alloc",
+        "kimports.kva_free",
+        "kimports.pmap_qenter",
+        "kimports.pmap_qremove",
+        "loader.pmap_zero_page",
+        "loader.vm_page_unwire",
+        "loader.vm_page_free",
+        "loader.vm_page_lock",
+        "loader.vm_page_unlock",
+        "kabi.offset.vm_page.phys_addr",
+        "loader.vm_page_wired",
+        "helpers.vm_page_allocator_zero_flags_field",
+        "helpers.vm_page_lock_stripes",
+        "helpers.pmap_kextract",
+        "helpers.ptslot",
+        "helpers.PTE_FOR_VA",
+        "kimports.pmap_enter",
+        "kimports.pmap_protect",
+        "kimports.pmap_remove",
+        "helpers.kernel_pmap"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "kimports.pmap_enter",
+      "kind": "function",
+      "native_fixture": "ps5/iface/families/function_vm.h:ps5_vm_owned_page_fixture; native reference kmod/lkl_ifacetest/iface_imports_b.c:ib_mapping",
+      "binding": {
+        "id": "kimports.pmap_enter",
+        "address": "0x8e78f0",
+        "address_space": "text",
+        "function": "pmap_enter",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct pmap *",
+            "uint64_t",
+            "struct vm_page *",
+            "vm_prot_t",
+            "unsigned int",
+            "int"
+          ],
+          "variadic": false,
+          "c": "int pmap_enter(struct pmap *, uint64_t, struct vm_page *, vm_prot_t, unsigned int, int);"
+        }
+      },
+      "invariant": "pmap_enter maps all four writable hardware PTEs to the owned PA and independent pmap_kextract agrees; every written byte survives full-owner READ protection with RW cleared; complete removal clears every valid PTE.",
+      "setup": "Allocate one actual 16-KiB wired page and one separately reserved KVA owner. Use the proven direct kernel_pmap object, exact six-argument enter flags (prot3,flags0x203,psind0), live ptslot PTE observation and full 0x4000-byte protection/removal bounds.",
+      "cleanup": "Remove the complete owned mapping, verify all four PTEs invalid, release exact KVA, pair page stripe lock/unlock, retire final wire with queue0xff, and free descriptor once; never pass native va+0x1000 to target range walkers. A failed remover uses the independently bound other remover once; if both fail to invalidate PTEs, report FAIL and retain the owner rather than manufacture a dangling mapping or unsafe free. Likewise a failed final-unwire result never enters page_free.",
+      "execution": "call",
+      "macro": "PS5_CASE_KIMPORTS_PMAP_ENTER",
+      "supporting_bindings": [
+        "loader.vm_page_alloc_contig",
+        "kimports.PHYS_TO_VM_PAGE",
+        "kimports.kva_alloc",
+        "kimports.kva_free",
+        "kimports.pmap_qenter",
+        "kimports.pmap_qremove",
+        "loader.pmap_zero_page",
+        "loader.vm_page_unwire",
+        "loader.vm_page_free",
+        "loader.vm_page_lock",
+        "loader.vm_page_unlock",
+        "kabi.offset.vm_page.phys_addr",
+        "loader.vm_page_wired",
+        "helpers.vm_page_lock_stripes",
+        "helpers.pmap_kextract",
+        "helpers.ptslot",
+        "helpers.PTE_FOR_VA",
+        "kimports.pmap_enter",
+        "kimports.pmap_protect",
+        "kimports.pmap_remove",
+        "helpers.kernel_pmap"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "kimports.pmap_protect",
+      "kind": "function",
+      "native_fixture": "ps5/iface/families/function_vm.h:ps5_vm_owned_page_fixture; native reference kmod/lkl_ifacetest/iface_imports_b.c:ib_mapping",
+      "binding": {
+        "id": "kimports.pmap_protect",
+        "address": "0x8e6930",
+        "address_space": "text",
+        "function": "pmap_protect",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct pmap *",
+            "uint64_t",
+            "uint64_t",
+            "vm_prot_t"
+          ],
+          "variadic": false,
+          "c": "void pmap_protect(struct pmap *, uint64_t, uint64_t, vm_prot_t);"
+        }
+      },
+      "invariant": "pmap_enter maps all four writable hardware PTEs to the owned PA and independent pmap_kextract agrees; every written byte survives full-owner READ protection with RW cleared; complete removal clears every valid PTE.",
+      "setup": "Allocate one actual 16-KiB wired page and one separately reserved KVA owner. Use the proven direct kernel_pmap object, exact six-argument enter flags (prot3,flags0x203,psind0), live ptslot PTE observation and full 0x4000-byte protection/removal bounds.",
+      "cleanup": "Remove the complete owned mapping, verify all four PTEs invalid, release exact KVA, pair page stripe lock/unlock, retire final wire with queue0xff, and free descriptor once; never pass native va+0x1000 to target range walkers. A failed remover uses the independently bound other remover once; if both fail to invalidate PTEs, report FAIL and retain the owner rather than manufacture a dangling mapping or unsafe free. Likewise a failed final-unwire result never enters page_free.",
+      "execution": "call",
+      "macro": "PS5_CASE_KIMPORTS_PMAP_PROTECT",
+      "supporting_bindings": [
+        "loader.vm_page_alloc_contig",
+        "kimports.PHYS_TO_VM_PAGE",
+        "kimports.kva_alloc",
+        "kimports.kva_free",
+        "kimports.pmap_qenter",
+        "kimports.pmap_qremove",
+        "loader.pmap_zero_page",
+        "loader.vm_page_unwire",
+        "loader.vm_page_free",
+        "loader.vm_page_lock",
+        "loader.vm_page_unlock",
+        "kabi.offset.vm_page.phys_addr",
+        "loader.vm_page_wired",
+        "helpers.vm_page_lock_stripes",
+        "helpers.pmap_kextract",
+        "helpers.ptslot",
+        "helpers.PTE_FOR_VA",
+        "kimports.pmap_enter",
+        "kimports.pmap_protect",
+        "kimports.pmap_remove",
+        "helpers.kernel_pmap"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "kimports.pmap_qenter",
+      "kind": "function",
+      "native_fixture": "ps5/iface/families/function_vm.h:ps5_vm_page_fixture; native reference kmod/lkl_ifacetest/iface_loader.c:check_pages",
+      "binding": {
+        "id": "kimports.pmap_qenter",
+        "address": "0x8e3da0",
+        "address_space": "text",
+        "function": "pmap_qenter",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "uint64_t",
+            "struct vm_page **",
+            "int"
+          ],
+          "variadic": false,
+          "c": "void pmap_qenter(uint64_t, struct vm_page **, int);"
+        }
+      },
+      "invariant": "Owned page PA round-trips through PHYS_TO_VM_PAGE and independent pmap_kextract for every hardware quarter; real qmap installs four writable PTEs, every pattern byte persists, zeroing clears all bytes after remap, qremove clears every PTE, final wire retires once and stripe ownership matches GS td then relinquishes it.",
+      "setup": "Allocate one NULL-object 16-KiB wired page via proven nonwaiting nine-argument allocator (req 0x260); reserve one full owner-page KVA; zero and qenter the actual descriptor. Validate all resource pointers before dereference. No callbacks.",
+      "cleanup": "qremove both mappings before zero/reuse, release exact KVA once, pair owned page stripe lock/unlock, final unwire with queue 0xff, then free exactly once. If unwire fails, report FAIL without unsafe free of a still-wired page. A failed remover uses the independently bound other remover once; if both fail to invalidate PTEs, report FAIL and retain the owner rather than manufacture a dangling mapping or unsafe free. Likewise a failed final-unwire result never enters page_free.",
+      "execution": "call",
+      "macro": "PS5_CASE_KIMPORTS_PMAP_QENTER",
+      "smoke_scope": "Main-authorized independently asserted owned-resource smoke test, not the native isolated stress/fault-injection fixture.",
+      "supporting_bindings": [
+        "loader.vm_page_alloc_contig",
+        "kimports.PHYS_TO_VM_PAGE",
+        "kimports.kva_alloc",
+        "kimports.kva_free",
+        "kimports.pmap_qenter",
+        "kimports.pmap_qremove",
+        "loader.pmap_zero_page",
+        "loader.vm_page_unwire",
+        "loader.vm_page_free",
+        "loader.vm_page_lock",
+        "loader.vm_page_unlock",
+        "kabi.offset.vm_page.phys_addr",
+        "loader.vm_page_wired",
+        "helpers.vm_page_lock_stripes",
+        "helpers.pmap_kextract",
+        "helpers.ptslot",
+        "helpers.PTE_FOR_VA",
+        "kimports.pmap_enter",
+        "kimports.pmap_protect",
+        "kimports.pmap_remove",
+        "helpers.kernel_pmap"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "kimports.pmap_qremove",
+      "kind": "function",
+      "native_fixture": "ps5/iface/families/function_vm.h:ps5_vm_page_fixture; native reference kmod/lkl_ifacetest/iface_loader.c:check_pages",
+      "binding": {
+        "id": "kimports.pmap_qremove",
+        "address": "0x8e3ed0",
+        "address_space": "text",
+        "function": "pmap_qremove",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "uint64_t",
+            "int"
+          ],
+          "variadic": false,
+          "c": "void pmap_qremove(uint64_t, int);"
+        }
+      },
+      "invariant": "Owned page PA round-trips through PHYS_TO_VM_PAGE and independent pmap_kextract for every hardware quarter; real qmap installs four writable PTEs, every pattern byte persists, zeroing clears all bytes after remap, qremove clears every PTE, final wire retires once and stripe ownership matches GS td then relinquishes it.",
+      "setup": "Allocate one NULL-object 16-KiB wired page via proven nonwaiting nine-argument allocator (req 0x260); reserve one full owner-page KVA; zero and qenter the actual descriptor. Validate all resource pointers before dereference. No callbacks.",
+      "cleanup": "qremove both mappings before zero/reuse, release exact KVA once, pair owned page stripe lock/unlock, final unwire with queue 0xff, then free exactly once. If unwire fails, report FAIL without unsafe free of a still-wired page. A failed remover uses the independently bound other remover once; if both fail to invalidate PTEs, report FAIL and retain the owner rather than manufacture a dangling mapping or unsafe free. Likewise a failed final-unwire result never enters page_free.",
+      "execution": "call",
+      "macro": "PS5_CASE_KIMPORTS_PMAP_QREMOVE",
+      "smoke_scope": "Main-authorized independently asserted owned-resource smoke test, not the native isolated stress/fault-injection fixture.",
+      "supporting_bindings": [
+        "loader.vm_page_alloc_contig",
+        "kimports.PHYS_TO_VM_PAGE",
+        "kimports.kva_alloc",
+        "kimports.kva_free",
+        "kimports.pmap_qenter",
+        "kimports.pmap_qremove",
+        "loader.pmap_zero_page",
+        "loader.vm_page_unwire",
+        "loader.vm_page_free",
+        "loader.vm_page_lock",
+        "loader.vm_page_unlock",
+        "kabi.offset.vm_page.phys_addr",
+        "loader.vm_page_wired",
+        "helpers.vm_page_lock_stripes",
+        "helpers.pmap_kextract",
+        "helpers.ptslot",
+        "helpers.PTE_FOR_VA",
+        "kimports.pmap_enter",
+        "kimports.pmap_protect",
+        "kimports.pmap_remove",
+        "helpers.kernel_pmap"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "kimports.pmap_remove",
+      "kind": "function",
+      "native_fixture": "ps5/iface/families/function_vm.h:ps5_vm_owned_page_fixture; native reference kmod/lkl_ifacetest/iface_imports_b.c:ib_mapping",
+      "binding": {
+        "id": "kimports.pmap_remove",
+        "address": "0x8e47e0",
+        "address_space": "text",
+        "function": "pmap_remove",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct pmap *",
+            "uint64_t",
+            "uint64_t"
+          ],
+          "variadic": false,
+          "c": "void pmap_remove(struct pmap *, uint64_t, uint64_t);"
+        }
+      },
+      "invariant": "pmap_enter maps all four writable hardware PTEs to the owned PA and independent pmap_kextract agrees; every written byte survives full-owner READ protection with RW cleared; complete removal clears every valid PTE.",
+      "setup": "Allocate one actual 16-KiB wired page and one separately reserved KVA owner. Use the proven direct kernel_pmap object, exact six-argument enter flags (prot3,flags0x203,psind0), live ptslot PTE observation and full 0x4000-byte protection/removal bounds.",
+      "cleanup": "Remove the complete owned mapping, verify all four PTEs invalid, release exact KVA, pair page stripe lock/unlock, retire final wire with queue0xff, and free descriptor once; never pass native va+0x1000 to target range walkers. A failed remover uses the independently bound other remover once; if both fail to invalidate PTEs, report FAIL and retain the owner rather than manufacture a dangling mapping or unsafe free. Likewise a failed final-unwire result never enters page_free.",
+      "execution": "call",
+      "macro": "PS5_CASE_KIMPORTS_PMAP_REMOVE",
+      "supporting_bindings": [
+        "loader.vm_page_alloc_contig",
+        "kimports.PHYS_TO_VM_PAGE",
+        "kimports.kva_alloc",
+        "kimports.kva_free",
+        "kimports.pmap_qenter",
+        "kimports.pmap_qremove",
+        "loader.pmap_zero_page",
+        "loader.vm_page_unwire",
+        "loader.vm_page_free",
+        "loader.vm_page_lock",
+        "loader.vm_page_unlock",
+        "kabi.offset.vm_page.phys_addr",
+        "loader.vm_page_wired",
+        "helpers.vm_page_lock_stripes",
+        "helpers.pmap_kextract",
+        "helpers.ptslot",
+        "helpers.PTE_FOR_VA",
+        "kimports.pmap_enter",
+        "kimports.pmap_protect",
+        "kimports.pmap_remove",
+        "helpers.kernel_pmap"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "kimports.vm_map_insert",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_vm_cases.c:ivc_map_child",
+      "binding": {
+        "id": "kimports.vm_map_insert",
+        "address": "0x317370",
+        "address_space": "text",
+        "function": "vm_map_insert",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct vm_map *",
+            "struct vm_object *",
+            "uint64_t",
+            "uint64_t",
+            "uint64_t",
+            "uint16_t",
+            "uint16_t",
+            "int"
+          ],
+          "variadic": false,
+          "c": "int vm_map_insert(struct vm_map *, struct vm_object *, uint64_t, uint64_t, uint64_t, uint16_t, uint16_t, int);"
+        }
+      },
+      "invariant": "Insert into a privately owned child vmspace and independently inspect map entries, size/count deltas, collision errors, and cleanup.",
+      "setup": "NOT_IMPLEMENTED: helpers.vmspace_alloc and helpers.private_vm_map_init_destroy are unproven: no complete owned blank-map constructor/retirement contract exists for insertion/removal. Never modify runner mappings.",
+      "cleanup": "No allocation, reference, lock, callable invocation, or live-object dereference is performed.",
+      "execution": "NOT_IMPLEMENTED",
+      "reason": "helpers.vmspace_alloc and helpers.private_vm_map_init_destroy are unproven: no complete owned blank-map constructor/retirement contract exists for insertion/removal. Never modify runner mappings.",
+      "prerequisite_ids": [
+        "helpers.vmspace_alloc",
+        "helpers.private_vm_map_init_destroy"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF"
+    },
+    {
+      "id": "kimports.vm_map_remove",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_vm_cases.c:ivc_map_child",
+      "binding": {
+        "id": "kimports.vm_map_remove",
+        "address": "0x31d7f0",
+        "address_space": "text",
+        "function": "vm_map_remove",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct vm_map *",
+            "uint64_t",
+            "uint64_t"
+          ],
+          "variadic": false,
+          "c": "int vm_map_remove(struct vm_map *, uint64_t, uint64_t);"
+        }
+      },
+      "invariant": "Remove selected private-child map entries and independently verify absence, accounting, and unaffected neighbouring entries.",
+      "setup": "NOT_IMPLEMENTED: helpers.vmspace_alloc and helpers.private_vm_map_init_destroy are unproven: no complete owned blank-map constructor/retirement contract exists for insertion/removal. Never modify runner mappings.",
+      "cleanup": "No allocation, reference, lock, callable invocation, or live-object dereference is performed.",
+      "execution": "NOT_IMPLEMENTED",
+      "reason": "helpers.vmspace_alloc and helpers.private_vm_map_init_destroy are unproven: no complete owned blank-map constructor/retirement contract exists for insertion/removal. Never modify runner mappings.",
+      "prerequisite_ids": [
+        "helpers.vmspace_alloc",
+        "helpers.private_vm_map_init_destroy"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF"
+    },
+    {
+      "id": "kimports.vm_map_unlock_",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_b.c:ib_map_lock",
+      "binding": {
+        "id": "kimports.vm_map_unlock_",
+        "address": "0x3134d0",
+        "address_space": "text",
+        "function": "vm_map_unlock_",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct vm_map *",
+            "const char *",
+            "int"
+          ],
+          "variadic": false,
+          "c": "void vm_map_unlock_(struct vm_map *, const char *, int);"
+        }
+      },
+      "invariant": "Initialize a new private empty map, acquire its actual lock, observe ownership, unlock, verify unlocked/unchanged empty map, and destroy locks.",
+      "setup": "NOT_IMPLEMENTED: helpers.vm_map_init and helpers.private_vm_map_init_destroy are unproven: native private empty-map lock setup and teardown cannot yet be constructed. Never unlock a map without an owned acquisition.",
+      "cleanup": "No allocation, reference, lock, callable invocation, or live-object dereference is performed.",
+      "execution": "NOT_IMPLEMENTED",
+      "reason": "helpers.vm_map_init and helpers.private_vm_map_init_destroy are unproven: native private empty-map lock setup and teardown cannot yet be constructed. Never unlock a map without an owned acquisition.",
+      "prerequisite_ids": [
+        "helpers.vm_map_init",
+        "helpers.private_vm_map_init_destroy"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF"
+    },
+    {
+      "id": "kimports.vmspace_acquire_ref",
+      "kind": "function",
+      "native_fixture": "ps5/iface/families/function_vm.h:ps5_vm_reference_fixture; native reference kmod/lkl_ifacetest/iface_imports_b.c:ib_vmref",
+      "binding": {
+        "id": "kimports.vmspace_acquire_ref",
+        "address": "0x3133c0",
+        "address_space": "text",
+        "function": "vmspace_acquire_ref",
+        "prototype": {
+          "return_type": "struct vmspace *",
+          "argument_types": [
+            "struct proc *"
+          ],
+          "variadic": false,
+          "c": "struct vmspace * vmspace_acquire_ref(struct proc *);"
+        }
+      },
+      "invariant": "Invoking proc PID equals independent user getpid; acquired vmspace equals independently read proc.p_vmspace and balanced release preserves the process owner identity.",
+      "setup": "Validate live td/proc/vmspace pointers and getpid identity, then acquire exactly one invoking-process vmspace reference. No map mutation or callbacks.",
+      "cleanup": "Release the successfully acquired expected reference once; never drop the process owner reference after failed acquire.",
+      "execution": "call",
+      "macro": "PS5_CASE_KIMPORTS_VMSPACE_ACQUIRE_REF",
+      "smoke_scope": "Main-authorized independently asserted owned-resource smoke test, not the native isolated stress/fault-injection fixture.",
+      "supporting_bindings": [
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.proc.p_vmspace",
+        "kimports.vmspace_acquire_ref",
+        "kimports.vmspace_free"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "kimports.vmspace_exec",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_vm_cases.c:ivc_exec_child",
+      "binding": {
+        "id": "kimports.vmspace_exec",
+        "address": "0x31f140",
+        "address_space": "text",
+        "function": "vmspace_exec",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct proc *",
+            "uint64_t",
+            "uint64_t"
+          ],
+          "variadic": false,
+          "c": "int vmspace_exec(struct proc *, uint64_t, uint64_t);"
+        }
+      },
+      "invariant": "Replace only an isolated owned child vmspace, observe old/new map/pmap/reference state and injected failure preservation, and reap the child.",
+      "setup": "NOT_IMPLEMENTED: helpers.runtime_owned_process_504 is unproven: no CFI-free owned runtime child enter/exit/reap handshake exists. Never replace the runner vmspace; module-entry process callbacks remain forbidden (O9).",
+      "cleanup": "No allocation, reference, lock, callable invocation, or live-object dereference is performed.",
+      "execution": "NOT_IMPLEMENTED",
+      "reason": "helpers.runtime_owned_process_504 is unproven: no CFI-free owned runtime child enter/exit/reap handshake exists. Never replace the runner vmspace; module-entry process callbacks remain forbidden (O9).",
+      "prerequisite_ids": [
+        "helpers.runtime_owned_process_504"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF"
+    },
+    {
+      "id": "kimports.vmspace_free",
+      "kind": "function",
+      "native_fixture": "ps5/iface/families/function_vm.h:ps5_vm_reference_fixture; native reference kmod/lkl_ifacetest/iface_imports_b.c:ib_vmref",
+      "binding": {
+        "id": "kimports.vmspace_free",
+        "address": "0x313180",
+        "address_space": "text",
+        "function": "vmspace_free",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct vmspace *"
+          ],
+          "variadic": false,
+          "c": "void vmspace_free(struct vmspace *);"
+        }
+      },
+      "invariant": "Invoking proc PID equals independent user getpid; acquired vmspace equals independently read proc.p_vmspace and balanced release preserves the process owner identity.",
+      "setup": "Validate live td/proc/vmspace pointers and getpid identity, then acquire exactly one invoking-process vmspace reference. No map mutation or callbacks.",
+      "cleanup": "Release the successfully acquired expected reference once; never drop the process owner reference after failed acquire.",
+      "execution": "call",
+      "macro": "PS5_CASE_KIMPORTS_VMSPACE_FREE",
+      "smoke_scope": "Main-authorized independently asserted owned-resource smoke test, not the native isolated stress/fault-injection fixture.",
+      "supporting_bindings": [
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.proc.p_vmspace",
+        "kimports.vmspace_acquire_ref",
+        "kimports.vmspace_free"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "loader.PHYS_TO_VM_PAGE",
+      "kind": "loader",
+      "native_fixture": "ps5/iface/families/function_vm.h:ps5_vm_page_fixture; native reference kmod/lkl_ifacetest/iface_loader.c:check_pages",
+      "binding": {
+        "id": "loader.PHYS_TO_VM_PAGE",
+        "address": "0x6346a0",
+        "address_space": "text",
+        "function": "PHYS_TO_VM_PAGE",
+        "prototype": {
+          "return_type": "struct vm_page *",
+          "argument_types": [
+            "uint64_t"
+          ],
+          "variadic": false,
+          "c": "struct vm_page * PHYS_TO_VM_PAGE(uint64_t);"
+        }
+      },
+      "invariant": "Owned page PA round-trips through PHYS_TO_VM_PAGE and independent pmap_kextract for every hardware quarter; real qmap installs four writable PTEs, every pattern byte persists, zeroing clears all bytes after remap, qremove clears every PTE, final wire retires once and stripe ownership matches GS td then relinquishes it.",
+      "setup": "Allocate one NULL-object 16-KiB wired page via proven nonwaiting nine-argument allocator (req 0x260); reserve one full owner-page KVA; zero and qenter the actual descriptor. Validate all resource pointers before dereference. No callbacks.",
+      "cleanup": "qremove both mappings before zero/reuse, release exact KVA once, pair owned page stripe lock/unlock, final unwire with queue 0xff, then free exactly once. If unwire fails, report FAIL without unsafe free of a still-wired page. A failed remover uses the independently bound other remover once; if both fail to invalidate PTEs, report FAIL and retain the owner rather than manufacture a dangling mapping or unsafe free. Likewise a failed final-unwire result never enters page_free.",
+      "execution": "call",
+      "macro": "PS5_CASE_LOADER_PHYS_TO_VM_PAGE",
+      "smoke_scope": "Main-authorized independently asserted owned-resource smoke test, not the native isolated stress/fault-injection fixture.",
+      "supporting_bindings": [
+        "loader.vm_page_alloc_contig",
+        "kimports.PHYS_TO_VM_PAGE",
+        "kimports.kva_alloc",
+        "kimports.kva_free",
+        "kimports.pmap_qenter",
+        "kimports.pmap_qremove",
+        "loader.pmap_zero_page",
+        "loader.vm_page_unwire",
+        "loader.vm_page_free",
+        "loader.vm_page_lock",
+        "loader.vm_page_unlock",
+        "kabi.offset.vm_page.phys_addr",
+        "loader.vm_page_wired",
+        "helpers.vm_page_lock_stripes",
+        "helpers.pmap_kextract",
+        "helpers.ptslot",
+        "helpers.PTE_FOR_VA",
+        "kimports.pmap_enter",
+        "kimports.pmap_protect",
+        "kimports.pmap_remove",
+        "helpers.kernel_pmap"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "loader._vm_map_unlock",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_b.c:ib_map_lock",
+      "binding": {
+        "id": "loader._vm_map_unlock",
+        "address": "0x3134d0",
+        "address_space": "text",
+        "function": "vm_map_unlock_",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct vm_map *",
+            "const char *",
+            "int"
+          ],
+          "variadic": false,
+          "c": "void vm_map_unlock_(struct vm_map *, const char *, int);"
+        }
+      },
+      "invariant": "Run the same private empty-map acquire/observe/unlock/destroy fixture as the native vm_map_unlock_ alias.",
+      "setup": "NOT_IMPLEMENTED: helpers.vm_map_init and helpers.private_vm_map_init_destroy are unproven: native private empty-map lock setup and teardown cannot yet be constructed. Never unlock a map without an owned acquisition.",
+      "cleanup": "No allocation, reference, lock, callable invocation, or live-object dereference is performed.",
+      "execution": "NOT_IMPLEMENTED",
+      "reason": "helpers.vm_map_init and helpers.private_vm_map_init_destroy are unproven: native private empty-map lock setup and teardown cannot yet be constructed. Never unlock a map without an owned acquisition.",
+      "prerequisite_ids": [
+        "helpers.vm_map_init",
+        "helpers.private_vm_map_init_destroy"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF"
+    },
+    {
+      "id": "loader.pmap_enter",
+      "kind": "loader",
+      "native_fixture": "ps5/iface/families/function_vm.h:ps5_vm_owned_page_fixture; native reference kmod/lkl_ifacetest/iface_imports_b.c:ib_mapping",
+      "binding": {
+        "id": "loader.pmap_enter",
+        "address": "0x8e78f0",
+        "address_space": "text",
+        "function": "pmap_enter",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct pmap *",
+            "uint64_t",
+            "struct vm_page *",
+            "vm_prot_t",
+            "unsigned int",
+            "int"
+          ],
+          "variadic": false,
+          "c": "int pmap_enter(struct pmap *, uint64_t, struct vm_page *, vm_prot_t, unsigned int, int);"
+        }
+      },
+      "invariant": "pmap_enter maps all four writable hardware PTEs to the owned PA and independent pmap_kextract agrees; every written byte survives full-owner READ protection with RW cleared; complete removal clears every valid PTE.",
+      "setup": "Allocate one actual 16-KiB wired page and one separately reserved KVA owner. Use the proven direct kernel_pmap object, exact six-argument enter flags (prot3,flags0x203,psind0), live ptslot PTE observation and full 0x4000-byte protection/removal bounds.",
+      "cleanup": "Remove the complete owned mapping, verify all four PTEs invalid, release exact KVA, pair page stripe lock/unlock, retire final wire with queue0xff, and free descriptor once; never pass native va+0x1000 to target range walkers. A failed remover uses the independently bound other remover once; if both fail to invalidate PTEs, report FAIL and retain the owner rather than manufacture a dangling mapping or unsafe free. Likewise a failed final-unwire result never enters page_free.",
+      "execution": "call",
+      "macro": "PS5_CASE_LOADER_PMAP_ENTER",
+      "supporting_bindings": [
+        "loader.vm_page_alloc_contig",
+        "kimports.PHYS_TO_VM_PAGE",
+        "kimports.kva_alloc",
+        "kimports.kva_free",
+        "kimports.pmap_qenter",
+        "kimports.pmap_qremove",
+        "loader.pmap_zero_page",
+        "loader.vm_page_unwire",
+        "loader.vm_page_free",
+        "loader.vm_page_lock",
+        "loader.vm_page_unlock",
+        "kabi.offset.vm_page.phys_addr",
+        "loader.vm_page_wired",
+        "helpers.vm_page_lock_stripes",
+        "helpers.pmap_kextract",
+        "helpers.ptslot",
+        "helpers.PTE_FOR_VA",
+        "kimports.pmap_enter",
+        "kimports.pmap_protect",
+        "kimports.pmap_remove",
+        "helpers.kernel_pmap"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "loader.pmap_protect",
+      "kind": "loader",
+      "native_fixture": "ps5/iface/families/function_vm.h:ps5_vm_owned_page_fixture; native reference kmod/lkl_ifacetest/iface_imports_b.c:ib_mapping",
+      "binding": {
+        "id": "loader.pmap_protect",
+        "address": "0x8e6930",
+        "address_space": "text",
+        "function": "pmap_protect",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct pmap *",
+            "uint64_t",
+            "uint64_t",
+            "vm_prot_t"
+          ],
+          "variadic": false,
+          "c": "void pmap_protect(struct pmap *, uint64_t, uint64_t, vm_prot_t);"
+        }
+      },
+      "invariant": "pmap_enter maps all four writable hardware PTEs to the owned PA and independent pmap_kextract agrees; every written byte survives full-owner READ protection with RW cleared; complete removal clears every valid PTE.",
+      "setup": "Allocate one actual 16-KiB wired page and one separately reserved KVA owner. Use the proven direct kernel_pmap object, exact six-argument enter flags (prot3,flags0x203,psind0), live ptslot PTE observation and full 0x4000-byte protection/removal bounds.",
+      "cleanup": "Remove the complete owned mapping, verify all four PTEs invalid, release exact KVA, pair page stripe lock/unlock, retire final wire with queue0xff, and free descriptor once; never pass native va+0x1000 to target range walkers. A failed remover uses the independently bound other remover once; if both fail to invalidate PTEs, report FAIL and retain the owner rather than manufacture a dangling mapping or unsafe free. Likewise a failed final-unwire result never enters page_free.",
+      "execution": "call",
+      "macro": "PS5_CASE_LOADER_PMAP_PROTECT",
+      "supporting_bindings": [
+        "loader.vm_page_alloc_contig",
+        "kimports.PHYS_TO_VM_PAGE",
+        "kimports.kva_alloc",
+        "kimports.kva_free",
+        "kimports.pmap_qenter",
+        "kimports.pmap_qremove",
+        "loader.pmap_zero_page",
+        "loader.vm_page_unwire",
+        "loader.vm_page_free",
+        "loader.vm_page_lock",
+        "loader.vm_page_unlock",
+        "kabi.offset.vm_page.phys_addr",
+        "loader.vm_page_wired",
+        "helpers.vm_page_lock_stripes",
+        "helpers.pmap_kextract",
+        "helpers.ptslot",
+        "helpers.PTE_FOR_VA",
+        "kimports.pmap_enter",
+        "kimports.pmap_protect",
+        "kimports.pmap_remove",
+        "helpers.kernel_pmap"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "loader.pmap_qenter",
+      "kind": "loader",
+      "native_fixture": "ps5/iface/families/function_vm.h:ps5_vm_page_fixture; native reference kmod/lkl_ifacetest/iface_loader.c:check_pages",
+      "binding": {
+        "id": "loader.pmap_qenter",
+        "address": "0x8e3da0",
+        "address_space": "text",
+        "function": "pmap_qenter",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "uint64_t",
+            "struct vm_page **",
+            "int"
+          ],
+          "variadic": false,
+          "c": "void pmap_qenter(uint64_t, struct vm_page **, int);"
+        }
+      },
+      "invariant": "Owned page PA round-trips through PHYS_TO_VM_PAGE and independent pmap_kextract for every hardware quarter; real qmap installs four writable PTEs, every pattern byte persists, zeroing clears all bytes after remap, qremove clears every PTE, final wire retires once and stripe ownership matches GS td then relinquishes it.",
+      "setup": "Allocate one NULL-object 16-KiB wired page via proven nonwaiting nine-argument allocator (req 0x260); reserve one full owner-page KVA; zero and qenter the actual descriptor. Validate all resource pointers before dereference. No callbacks.",
+      "cleanup": "qremove both mappings before zero/reuse, release exact KVA once, pair owned page stripe lock/unlock, final unwire with queue 0xff, then free exactly once. If unwire fails, report FAIL without unsafe free of a still-wired page. A failed remover uses the independently bound other remover once; if both fail to invalidate PTEs, report FAIL and retain the owner rather than manufacture a dangling mapping or unsafe free. Likewise a failed final-unwire result never enters page_free.",
+      "execution": "call",
+      "macro": "PS5_CASE_LOADER_PMAP_QENTER",
+      "smoke_scope": "Main-authorized independently asserted owned-resource smoke test, not the native isolated stress/fault-injection fixture.",
+      "supporting_bindings": [
+        "loader.vm_page_alloc_contig",
+        "kimports.PHYS_TO_VM_PAGE",
+        "kimports.kva_alloc",
+        "kimports.kva_free",
+        "kimports.pmap_qenter",
+        "kimports.pmap_qremove",
+        "loader.pmap_zero_page",
+        "loader.vm_page_unwire",
+        "loader.vm_page_free",
+        "loader.vm_page_lock",
+        "loader.vm_page_unlock",
+        "kabi.offset.vm_page.phys_addr",
+        "loader.vm_page_wired",
+        "helpers.vm_page_lock_stripes",
+        "helpers.pmap_kextract",
+        "helpers.ptslot",
+        "helpers.PTE_FOR_VA",
+        "kimports.pmap_enter",
+        "kimports.pmap_protect",
+        "kimports.pmap_remove",
+        "helpers.kernel_pmap"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "loader.pmap_qremove",
+      "kind": "loader",
+      "native_fixture": "ps5/iface/families/function_vm.h:ps5_vm_page_fixture; native reference kmod/lkl_ifacetest/iface_loader.c:check_pages",
+      "binding": {
+        "id": "loader.pmap_qremove",
+        "address": "0x8e3ed0",
+        "address_space": "text",
+        "function": "pmap_qremove",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "uint64_t",
+            "int"
+          ],
+          "variadic": false,
+          "c": "void pmap_qremove(uint64_t, int);"
+        }
+      },
+      "invariant": "Owned page PA round-trips through PHYS_TO_VM_PAGE and independent pmap_kextract for every hardware quarter; real qmap installs four writable PTEs, every pattern byte persists, zeroing clears all bytes after remap, qremove clears every PTE, final wire retires once and stripe ownership matches GS td then relinquishes it.",
+      "setup": "Allocate one NULL-object 16-KiB wired page via proven nonwaiting nine-argument allocator (req 0x260); reserve one full owner-page KVA; zero and qenter the actual descriptor. Validate all resource pointers before dereference. No callbacks.",
+      "cleanup": "qremove both mappings before zero/reuse, release exact KVA once, pair owned page stripe lock/unlock, final unwire with queue 0xff, then free exactly once. If unwire fails, report FAIL without unsafe free of a still-wired page. A failed remover uses the independently bound other remover once; if both fail to invalidate PTEs, report FAIL and retain the owner rather than manufacture a dangling mapping or unsafe free. Likewise a failed final-unwire result never enters page_free.",
+      "execution": "call",
+      "macro": "PS5_CASE_LOADER_PMAP_QREMOVE",
+      "smoke_scope": "Main-authorized independently asserted owned-resource smoke test, not the native isolated stress/fault-injection fixture.",
+      "supporting_bindings": [
+        "loader.vm_page_alloc_contig",
+        "kimports.PHYS_TO_VM_PAGE",
+        "kimports.kva_alloc",
+        "kimports.kva_free",
+        "kimports.pmap_qenter",
+        "kimports.pmap_qremove",
+        "loader.pmap_zero_page",
+        "loader.vm_page_unwire",
+        "loader.vm_page_free",
+        "loader.vm_page_lock",
+        "loader.vm_page_unlock",
+        "kabi.offset.vm_page.phys_addr",
+        "loader.vm_page_wired",
+        "helpers.vm_page_lock_stripes",
+        "helpers.pmap_kextract",
+        "helpers.ptslot",
+        "helpers.PTE_FOR_VA",
+        "kimports.pmap_enter",
+        "kimports.pmap_protect",
+        "kimports.pmap_remove",
+        "helpers.kernel_pmap"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "loader.pmap_remove",
+      "kind": "loader",
+      "native_fixture": "ps5/iface/families/function_vm.h:ps5_vm_owned_page_fixture; native reference kmod/lkl_ifacetest/iface_imports_b.c:ib_mapping",
+      "binding": {
+        "id": "loader.pmap_remove",
+        "address": "0x8e47e0",
+        "address_space": "text",
+        "function": "pmap_remove",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct pmap *",
+            "uint64_t",
+            "uint64_t"
+          ],
+          "variadic": false,
+          "c": "void pmap_remove(struct pmap *, uint64_t, uint64_t);"
+        }
+      },
+      "invariant": "pmap_enter maps all four writable hardware PTEs to the owned PA and independent pmap_kextract agrees; every written byte survives full-owner READ protection with RW cleared; complete removal clears every valid PTE.",
+      "setup": "Allocate one actual 16-KiB wired page and one separately reserved KVA owner. Use the proven direct kernel_pmap object, exact six-argument enter flags (prot3,flags0x203,psind0), live ptslot PTE observation and full 0x4000-byte protection/removal bounds.",
+      "cleanup": "Remove the complete owned mapping, verify all four PTEs invalid, release exact KVA, pair page stripe lock/unlock, retire final wire with queue0xff, and free descriptor once; never pass native va+0x1000 to target range walkers. A failed remover uses the independently bound other remover once; if both fail to invalidate PTEs, report FAIL and retain the owner rather than manufacture a dangling mapping or unsafe free. Likewise a failed final-unwire result never enters page_free.",
+      "execution": "call",
+      "macro": "PS5_CASE_LOADER_PMAP_REMOVE",
+      "supporting_bindings": [
+        "loader.vm_page_alloc_contig",
+        "kimports.PHYS_TO_VM_PAGE",
+        "kimports.kva_alloc",
+        "kimports.kva_free",
+        "kimports.pmap_qenter",
+        "kimports.pmap_qremove",
+        "loader.pmap_zero_page",
+        "loader.vm_page_unwire",
+        "loader.vm_page_free",
+        "loader.vm_page_lock",
+        "loader.vm_page_unlock",
+        "kabi.offset.vm_page.phys_addr",
+        "loader.vm_page_wired",
+        "helpers.vm_page_lock_stripes",
+        "helpers.pmap_kextract",
+        "helpers.ptslot",
+        "helpers.PTE_FOR_VA",
+        "kimports.pmap_enter",
+        "kimports.pmap_protect",
+        "kimports.pmap_remove",
+        "helpers.kernel_pmap"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "loader.pmap_zero_page",
+      "kind": "loader",
+      "native_fixture": "ps5/iface/families/function_vm.h:ps5_vm_page_fixture; native reference kmod/lkl_ifacetest/iface_loader.c:check_pages",
+      "binding": {
+        "id": "loader.pmap_zero_page",
+        "address": "0x8ece20",
+        "address_space": "text",
+        "function": "pmap_zero_page",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct vm_page *"
+          ],
+          "variadic": false,
+          "c": "void pmap_zero_page(struct vm_page *);"
+        }
+      },
+      "invariant": "Owned page PA round-trips through PHYS_TO_VM_PAGE and independent pmap_kextract for every hardware quarter; real qmap installs four writable PTEs, every pattern byte persists, zeroing clears all bytes after remap, qremove clears every PTE, final wire retires once and stripe ownership matches GS td then relinquishes it.",
+      "setup": "Allocate one NULL-object 16-KiB wired page via proven nonwaiting nine-argument allocator (req 0x260); reserve one full owner-page KVA; zero and qenter the actual descriptor. Validate all resource pointers before dereference. No callbacks.",
+      "cleanup": "qremove both mappings before zero/reuse, release exact KVA once, pair owned page stripe lock/unlock, final unwire with queue 0xff, then free exactly once. If unwire fails, report FAIL without unsafe free of a still-wired page. A failed remover uses the independently bound other remover once; if both fail to invalidate PTEs, report FAIL and retain the owner rather than manufacture a dangling mapping or unsafe free. Likewise a failed final-unwire result never enters page_free.",
+      "execution": "call",
+      "macro": "PS5_CASE_LOADER_PMAP_ZERO_PAGE",
+      "smoke_scope": "Main-authorized independently asserted owned-resource smoke test, not the native isolated stress/fault-injection fixture.",
+      "supporting_bindings": [
+        "loader.vm_page_alloc_contig",
+        "kimports.PHYS_TO_VM_PAGE",
+        "kimports.kva_alloc",
+        "kimports.kva_free",
+        "kimports.pmap_qenter",
+        "kimports.pmap_qremove",
+        "loader.pmap_zero_page",
+        "loader.vm_page_unwire",
+        "loader.vm_page_free",
+        "loader.vm_page_lock",
+        "loader.vm_page_unlock",
+        "kabi.offset.vm_page.phys_addr",
+        "loader.vm_page_wired",
+        "helpers.vm_page_lock_stripes",
+        "helpers.pmap_kextract",
+        "helpers.ptslot",
+        "helpers.PTE_FOR_VA",
+        "kimports.pmap_enter",
+        "kimports.pmap_protect",
+        "kimports.pmap_remove",
+        "helpers.kernel_pmap"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "loader.uma_zfree",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.uma_zfree",
+        "address": "0x47bd50",
+        "address_space": "text",
+        "function": "uma_zfree_arg",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct uma_zone *",
+            "void *",
+            "void *"
+          ],
+          "variadic": false,
+          "c": "void uma_zfree_arg(struct uma_zone *, void *, void *);"
+        }
+      },
+      "invariant": "Free an item created from the exact same owned UMA zone and observe its native destruction witness.",
+      "setup": "NOT_IMPLEMENTED: helpers.uma_zdestroy is unproven; despite the now-typed eight-argument uma_zcreate, an owned zone with constructed items cannot be retired or have its registered lifecycle callbacks drained.",
+      "cleanup": "No allocation, reference, lock, callable invocation, or live-object dereference is performed.",
+      "execution": "NOT_IMPLEMENTED",
+      "reason": "helpers.uma_zdestroy is unproven: no identified owned-zone destruction ABI, cache/item teardown, and callback-drain contract. Never allocate an unretirable zone.",
+      "prerequisite_ids": [
+        "helpers.uma_zdestroy"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF"
+    },
+    {
+      "id": "loader.vm_map_insert",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_vm_cases.c:ivc_map_child",
+      "binding": {
+        "id": "loader.vm_map_insert",
+        "address": "0x317370",
+        "address_space": "text",
+        "function": "vm_map_insert",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct vm_map *",
+            "struct vm_object *",
+            "uint64_t",
+            "uint64_t",
+            "uint64_t",
+            "uint16_t",
+            "uint16_t",
+            "int"
+          ],
+          "variadic": false,
+          "c": "int vm_map_insert(struct vm_map *, struct vm_object *, uint64_t, uint64_t, uint64_t, uint16_t, uint16_t, int);"
+        }
+      },
+      "invariant": "Insert into a privately owned child vmspace and independently inspect map entries, size/count deltas, collision errors, and cleanup.",
+      "setup": "NOT_IMPLEMENTED: helpers.vmspace_alloc and helpers.private_vm_map_init_destroy are unproven: no complete owned blank-map constructor/retirement contract exists for insertion/removal. Never modify runner mappings.",
+      "cleanup": "No allocation, reference, lock, callable invocation, or live-object dereference is performed.",
+      "execution": "NOT_IMPLEMENTED",
+      "reason": "helpers.vmspace_alloc and helpers.private_vm_map_init_destroy are unproven: no complete owned blank-map constructor/retirement contract exists for insertion/removal. Never modify runner mappings.",
+      "prerequisite_ids": [
+        "helpers.vmspace_alloc",
+        "helpers.private_vm_map_init_destroy"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF"
+    },
+    {
+      "id": "loader.vm_map_remove",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_vm_cases.c:ivc_map_child",
+      "binding": {
+        "id": "loader.vm_map_remove",
+        "address": "0x31d7f0",
+        "address_space": "text",
+        "function": "vm_map_remove",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct vm_map *",
+            "uint64_t",
+            "uint64_t"
+          ],
+          "variadic": false,
+          "c": "int vm_map_remove(struct vm_map *, uint64_t, uint64_t);"
+        }
+      },
+      "invariant": "Remove selected private-child map entries and independently verify absence, accounting, and unaffected neighbouring entries.",
+      "setup": "NOT_IMPLEMENTED: helpers.vmspace_alloc and helpers.private_vm_map_init_destroy are unproven: no complete owned blank-map constructor/retirement contract exists for insertion/removal. Never modify runner mappings.",
+      "cleanup": "No allocation, reference, lock, callable invocation, or live-object dereference is performed.",
+      "execution": "NOT_IMPLEMENTED",
+      "reason": "helpers.vmspace_alloc and helpers.private_vm_map_init_destroy are unproven: no complete owned blank-map constructor/retirement contract exists for insertion/removal. Never modify runner mappings.",
+      "prerequisite_ids": [
+        "helpers.vmspace_alloc",
+        "helpers.private_vm_map_init_destroy"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF"
+    },
+    {
+      "id": "loader.vm_page_alloc_contig",
+      "kind": "loader",
+      "native_fixture": "ps5/iface/families/function_vm.h:ps5_vm_page_fixture; native reference kmod/lkl_ifacetest/iface_loader.c:check_pages",
+      "binding": {
+        "id": "loader.vm_page_alloc_contig",
+        "address": "0xb82ca0",
+        "address_space": "text",
+        "function": "vm_page_alloc_contig",
+        "prototype": {
+          "return_type": "struct vm_page *",
+          "argument_types": [
+            "struct vm_object *",
+            "uint64_t",
+            "int",
+            "unsigned long",
+            "uint64_t",
+            "uint64_t",
+            "unsigned long",
+            "uint64_t",
+            "int8_t"
+          ],
+          "variadic": false,
+          "c": "struct vm_page * vm_page_alloc_contig(struct vm_object *, uint64_t, int, unsigned long, uint64_t, uint64_t, unsigned long, uint64_t, int8_t);"
+        }
+      },
+      "invariant": "Owned page PA round-trips through PHYS_TO_VM_PAGE and independent pmap_kextract for every hardware quarter; real qmap installs four writable PTEs, every pattern byte persists, zeroing clears all bytes after remap, qremove clears every PTE, final wire retires once and stripe ownership matches GS td then relinquishes it.",
+      "setup": "Allocate one NULL-object 16-KiB wired page via proven nonwaiting nine-argument allocator (req 0x260); reserve one full owner-page KVA; zero and qenter the actual descriptor. Validate all resource pointers before dereference. No callbacks.",
+      "cleanup": "qremove both mappings before zero/reuse, release exact KVA once, pair owned page stripe lock/unlock, final unwire with queue 0xff, then free exactly once. If unwire fails, report FAIL without unsafe free of a still-wired page. A failed remover uses the independently bound other remover once; if both fail to invalidate PTEs, report FAIL and retain the owner rather than manufacture a dangling mapping or unsafe free. Likewise a failed final-unwire result never enters page_free.",
+      "execution": "call",
+      "macro": "PS5_CASE_LOADER_VM_PAGE_ALLOC_CONTIG",
+      "smoke_scope": "Main-authorized independently asserted owned-resource smoke test, not the native isolated stress/fault-injection fixture.",
+      "supporting_bindings": [
+        "loader.vm_page_alloc_contig",
+        "kimports.PHYS_TO_VM_PAGE",
+        "kimports.kva_alloc",
+        "kimports.kva_free",
+        "kimports.pmap_qenter",
+        "kimports.pmap_qremove",
+        "loader.pmap_zero_page",
+        "loader.vm_page_unwire",
+        "loader.vm_page_free",
+        "loader.vm_page_lock",
+        "loader.vm_page_unlock",
+        "kabi.offset.vm_page.phys_addr",
+        "loader.vm_page_wired",
+        "helpers.vm_page_lock_stripes",
+        "helpers.pmap_kextract",
+        "helpers.ptslot",
+        "helpers.PTE_FOR_VA",
+        "kimports.pmap_enter",
+        "kimports.pmap_protect",
+        "kimports.pmap_remove",
+        "helpers.kernel_pmap"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "loader.vm_page_alloc_noobj_contig",
+      "kind": "loader",
+      "native_fixture": "ps5/iface/families/function_vm.h:ps5_vm_page_fixture; native reference kmod/lkl_ifacetest/iface_loader.c:check_pages",
+      "binding": {
+        "id": "loader.vm_page_alloc_noobj_contig",
+        "address": "0xb82ca0",
+        "address_space": "text",
+        "function": "vm_page_alloc_contig",
+        "prototype": {
+          "return_type": "struct vm_page *",
+          "argument_types": [
+            "struct vm_object *",
+            "uint64_t",
+            "int",
+            "unsigned long",
+            "uint64_t",
+            "uint64_t",
+            "unsigned long",
+            "uint64_t",
+            "int8_t"
+          ],
+          "variadic": false,
+          "c": "struct vm_page * vm_page_alloc_contig(struct vm_object *, uint64_t, int, unsigned long, uint64_t, uint64_t, unsigned long, uint64_t, int8_t);"
+        }
+      },
+      "invariant": "Owned page PA round-trips through PHYS_TO_VM_PAGE and independent pmap_kextract for every hardware quarter; real qmap installs four writable PTEs, every pattern byte persists, zeroing clears all bytes after remap, qremove clears every PTE, final wire retires once and stripe ownership matches GS td then relinquishes it.",
+      "setup": "Allocate one NULL-object 16-KiB wired page via proven nonwaiting nine-argument allocator (req 0x260); reserve one full owner-page KVA; zero and qenter the actual descriptor. Validate all resource pointers before dereference. No callbacks.",
+      "cleanup": "qremove both mappings before zero/reuse, release exact KVA once, pair owned page stripe lock/unlock, final unwire with queue 0xff, then free exactly once. If unwire fails, report FAIL without unsafe free of a still-wired page. A failed remover uses the independently bound other remover once; if both fail to invalidate PTEs, report FAIL and retain the owner rather than manufacture a dangling mapping or unsafe free. Likewise a failed final-unwire result never enters page_free.",
+      "execution": "call",
+      "macro": "PS5_CASE_LOADER_VM_PAGE_ALLOC_NOOBJ_CONTIG",
+      "smoke_scope": "Main-authorized independently asserted owned-resource smoke test, not the native isolated stress/fault-injection fixture.",
+      "supporting_bindings": [
+        "loader.vm_page_alloc_contig",
+        "kimports.PHYS_TO_VM_PAGE",
+        "kimports.kva_alloc",
+        "kimports.kva_free",
+        "kimports.pmap_qenter",
+        "kimports.pmap_qremove",
+        "loader.pmap_zero_page",
+        "loader.vm_page_unwire",
+        "loader.vm_page_free",
+        "loader.vm_page_lock",
+        "loader.vm_page_unlock",
+        "kabi.offset.vm_page.phys_addr",
+        "loader.vm_page_wired",
+        "helpers.vm_page_lock_stripes",
+        "helpers.pmap_kextract",
+        "helpers.ptslot",
+        "helpers.PTE_FOR_VA",
+        "kimports.pmap_enter",
+        "kimports.pmap_protect",
+        "kimports.pmap_remove",
+        "helpers.kernel_pmap"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "loader.vm_page_free",
+      "kind": "loader",
+      "native_fixture": "ps5/iface/families/function_vm.h:ps5_vm_page_fixture; native reference kmod/lkl_ifacetest/iface_loader.c:check_pages",
+      "binding": {
+        "id": "loader.vm_page_free",
+        "address": "0xb812d0",
+        "address_space": "text",
+        "function": "vm_page_free",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct vm_page *"
+          ],
+          "variadic": false,
+          "c": "void vm_page_free(struct vm_page *);"
+        }
+      },
+      "invariant": "Owned page PA round-trips through PHYS_TO_VM_PAGE and independent pmap_kextract for every hardware quarter; real qmap installs four writable PTEs, every pattern byte persists, zeroing clears all bytes after remap, qremove clears every PTE, final wire retires once and stripe ownership matches GS td then relinquishes it.",
+      "setup": "Allocate one NULL-object 16-KiB wired page via proven nonwaiting nine-argument allocator (req 0x260); reserve one full owner-page KVA; zero and qenter the actual descriptor. Validate all resource pointers before dereference. No callbacks.",
+      "cleanup": "qremove both mappings before zero/reuse, release exact KVA once, pair owned page stripe lock/unlock, final unwire with queue 0xff, then free exactly once. If unwire fails, report FAIL without unsafe free of a still-wired page. A failed remover uses the independently bound other remover once; if both fail to invalidate PTEs, report FAIL and retain the owner rather than manufacture a dangling mapping or unsafe free. Likewise a failed final-unwire result never enters page_free.",
+      "execution": "call",
+      "macro": "PS5_CASE_LOADER_VM_PAGE_FREE",
+      "smoke_scope": "Main-authorized independently asserted owned-resource smoke test, not the native isolated stress/fault-injection fixture.",
+      "supporting_bindings": [
+        "loader.vm_page_alloc_contig",
+        "kimports.PHYS_TO_VM_PAGE",
+        "kimports.kva_alloc",
+        "kimports.kva_free",
+        "kimports.pmap_qenter",
+        "kimports.pmap_qremove",
+        "loader.pmap_zero_page",
+        "loader.vm_page_unwire",
+        "loader.vm_page_free",
+        "loader.vm_page_lock",
+        "loader.vm_page_unlock",
+        "kabi.offset.vm_page.phys_addr",
+        "loader.vm_page_wired",
+        "helpers.vm_page_lock_stripes",
+        "helpers.pmap_kextract",
+        "helpers.ptslot",
+        "helpers.PTE_FOR_VA",
+        "kimports.pmap_enter",
+        "kimports.pmap_protect",
+        "kimports.pmap_remove",
+        "helpers.kernel_pmap"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "loader.vm_page_unwire",
+      "kind": "loader",
+      "native_fixture": "ps5/iface/families/function_vm.h:ps5_vm_page_fixture; native reference kmod/lkl_ifacetest/iface_loader.c:check_pages",
+      "binding": {
+        "id": "loader.vm_page_unwire",
+        "address": "0xb84a30",
+        "address_space": "text",
+        "function": "vm_page_unwire",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct vm_page *",
+            "uint8_t"
+          ],
+          "variadic": false,
+          "c": "int vm_page_unwire(struct vm_page *, uint8_t);"
+        }
+      },
+      "invariant": "Owned page PA round-trips through PHYS_TO_VM_PAGE and independent pmap_kextract for every hardware quarter; real qmap installs four writable PTEs, every pattern byte persists, zeroing clears all bytes after remap, qremove clears every PTE, final wire retires once and stripe ownership matches GS td then relinquishes it.",
+      "setup": "Allocate one NULL-object 16-KiB wired page via proven nonwaiting nine-argument allocator (req 0x260); reserve one full owner-page KVA; zero and qenter the actual descriptor. Validate all resource pointers before dereference. No callbacks.",
+      "cleanup": "qremove both mappings before zero/reuse, release exact KVA once, pair owned page stripe lock/unlock, final unwire with queue 0xff, then free exactly once. If unwire fails, report FAIL without unsafe free of a still-wired page. A failed remover uses the independently bound other remover once; if both fail to invalidate PTEs, report FAIL and retain the owner rather than manufacture a dangling mapping or unsafe free. Likewise a failed final-unwire result never enters page_free.",
+      "execution": "call",
+      "macro": "PS5_CASE_LOADER_VM_PAGE_UNWIRE",
+      "smoke_scope": "Main-authorized independently asserted owned-resource smoke test, not the native isolated stress/fault-injection fixture.",
+      "supporting_bindings": [
+        "loader.vm_page_alloc_contig",
+        "kimports.PHYS_TO_VM_PAGE",
+        "kimports.kva_alloc",
+        "kimports.kva_free",
+        "kimports.pmap_qenter",
+        "kimports.pmap_qremove",
+        "loader.pmap_zero_page",
+        "loader.vm_page_unwire",
+        "loader.vm_page_free",
+        "loader.vm_page_lock",
+        "loader.vm_page_unlock",
+        "kabi.offset.vm_page.phys_addr",
+        "loader.vm_page_wired",
+        "helpers.vm_page_lock_stripes",
+        "helpers.pmap_kextract",
+        "helpers.ptslot",
+        "helpers.PTE_FOR_VA",
+        "kimports.pmap_enter",
+        "kimports.pmap_protect",
+        "kimports.pmap_remove",
+        "helpers.kernel_pmap"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "loader.vm_page_unwire_noq",
+      "kind": "loader",
+      "native_fixture": "ps5/iface/families/function_vm.h:ps5_vm_page_fixture; native reference kmod/lkl_ifacetest/iface_loader.c:check_pages",
+      "binding": {
+        "id": "loader.vm_page_unwire_noq",
+        "address": "0xb84a30",
+        "address_space": "text",
+        "function": "vm_page_unwire",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct vm_page *",
+            "uint8_t"
+          ],
+          "variadic": false,
+          "c": "int vm_page_unwire(struct vm_page *, uint8_t);"
+        }
+      },
+      "invariant": "Owned page PA round-trips through PHYS_TO_VM_PAGE and independent pmap_kextract for every hardware quarter; real qmap installs four writable PTEs, every pattern byte persists, zeroing clears all bytes after remap, qremove clears every PTE, final wire retires once and stripe ownership matches GS td then relinquishes it.",
+      "setup": "Allocate one NULL-object 16-KiB wired page via proven nonwaiting nine-argument allocator (req 0x260); reserve one full owner-page KVA; zero and qenter the actual descriptor. Validate all resource pointers before dereference. No callbacks.",
+      "cleanup": "qremove both mappings before zero/reuse, release exact KVA once, pair owned page stripe lock/unlock, final unwire with queue 0xff, then free exactly once. If unwire fails, report FAIL without unsafe free of a still-wired page. A failed remover uses the independently bound other remover once; if both fail to invalidate PTEs, report FAIL and retain the owner rather than manufacture a dangling mapping or unsafe free. Likewise a failed final-unwire result never enters page_free.",
+      "execution": "call",
+      "macro": "PS5_CASE_LOADER_VM_PAGE_UNWIRE_NOQ",
+      "smoke_scope": "Main-authorized independently asserted owned-resource smoke test, not the native isolated stress/fault-injection fixture.",
+      "supporting_bindings": [
+        "loader.vm_page_alloc_contig",
+        "kimports.PHYS_TO_VM_PAGE",
+        "kimports.kva_alloc",
+        "kimports.kva_free",
+        "kimports.pmap_qenter",
+        "kimports.pmap_qremove",
+        "loader.pmap_zero_page",
+        "loader.vm_page_unwire",
+        "loader.vm_page_free",
+        "loader.vm_page_lock",
+        "loader.vm_page_unlock",
+        "kabi.offset.vm_page.phys_addr",
+        "loader.vm_page_wired",
+        "helpers.vm_page_lock_stripes",
+        "helpers.pmap_kextract",
+        "helpers.ptslot",
+        "helpers.PTE_FOR_VA",
+        "kimports.pmap_enter",
+        "kimports.pmap_protect",
+        "kimports.pmap_remove",
+        "helpers.kernel_pmap"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "loader.vmspace_acquire_ref",
+      "kind": "loader",
+      "native_fixture": "ps5/iface/families/function_vm.h:ps5_vm_reference_fixture; native reference kmod/lkl_ifacetest/iface_imports_b.c:ib_vmref",
+      "binding": {
+        "id": "loader.vmspace_acquire_ref",
+        "address": "0x3133c0",
+        "address_space": "text",
+        "function": "vmspace_acquire_ref",
+        "prototype": {
+          "return_type": "struct vmspace *",
+          "argument_types": [
+            "struct proc *"
+          ],
+          "variadic": false,
+          "c": "struct vmspace * vmspace_acquire_ref(struct proc *);"
+        }
+      },
+      "invariant": "Invoking proc PID equals independent user getpid; acquired vmspace equals independently read proc.p_vmspace and balanced release preserves the process owner identity.",
+      "setup": "Validate live td/proc/vmspace pointers and getpid identity, then acquire exactly one invoking-process vmspace reference. No map mutation or callbacks.",
+      "cleanup": "Release the successfully acquired expected reference once; never drop the process owner reference after failed acquire.",
+      "execution": "call",
+      "macro": "PS5_CASE_LOADER_VMSPACE_ACQUIRE_REF",
+      "smoke_scope": "Main-authorized independently asserted owned-resource smoke test, not the native isolated stress/fault-injection fixture.",
+      "supporting_bindings": [
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.proc.p_vmspace",
+        "kimports.vmspace_acquire_ref",
+        "kimports.vmspace_free"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "loader.vmspace_exec",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_vm_cases.c:ivc_exec_child",
+      "binding": {
+        "id": "loader.vmspace_exec",
+        "address": "0x31f140",
+        "address_space": "text",
+        "function": "vmspace_exec",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct proc *",
+            "uint64_t",
+            "uint64_t"
+          ],
+          "variadic": false,
+          "c": "int vmspace_exec(struct proc *, uint64_t, uint64_t);"
+        }
+      },
+      "invariant": "Replace only an isolated owned child vmspace, observe old/new map/pmap/reference state and injected failure preservation, and reap the child.",
+      "setup": "NOT_IMPLEMENTED: helpers.runtime_owned_process_504 is unproven: no CFI-free owned runtime child enter/exit/reap handshake exists. Never replace the runner vmspace; module-entry process callbacks remain forbidden (O9).",
+      "cleanup": "No allocation, reference, lock, callable invocation, or live-object dereference is performed.",
+      "execution": "NOT_IMPLEMENTED",
+      "reason": "helpers.runtime_owned_process_504 is unproven: no CFI-free owned runtime child enter/exit/reap handshake exists. Never replace the runner vmspace; module-entry process callbacks remain forbidden (O9).",
+      "prerequisite_ids": [
+        "helpers.runtime_owned_process_504"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF"
+    },
+    {
+      "id": "loader.vmspace_free",
+      "kind": "loader",
+      "native_fixture": "ps5/iface/families/function_vm.h:ps5_vm_reference_fixture; native reference kmod/lkl_ifacetest/iface_imports_b.c:ib_vmref",
+      "binding": {
+        "id": "loader.vmspace_free",
+        "address": "0x313180",
+        "address_space": "text",
+        "function": "vmspace_free",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct vmspace *"
+          ],
+          "variadic": false,
+          "c": "void vmspace_free(struct vmspace *);"
+        }
+      },
+      "invariant": "Invoking proc PID equals independent user getpid; acquired vmspace equals independently read proc.p_vmspace and balanced release preserves the process owner identity.",
+      "setup": "Validate live td/proc/vmspace pointers and getpid identity, then acquire exactly one invoking-process vmspace reference. No map mutation or callbacks.",
+      "cleanup": "Release the successfully acquired expected reference once; never drop the process owner reference after failed acquire.",
+      "execution": "call",
+      "macro": "PS5_CASE_LOADER_VMSPACE_FREE",
+      "smoke_scope": "Main-authorized independently asserted owned-resource smoke test, not the native isolated stress/fault-injection fixture.",
+      "supporting_bindings": [
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.proc.p_vmspace",
+        "kimports.vmspace_acquire_ref",
+        "kimports.vmspace_free"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    }
+  ],
+  "requires_families": []
+}

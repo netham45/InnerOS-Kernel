@@ -1,0 +1,75 @@
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+index 8a1697c..3f60aab 100644
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -16,6 +16,7 @@
+ #include <asm/page.h>
+ 
+ #define LKL_EXT_USER_PENDING_PROJECTIONS 128U
++#define LKL_EXT_USER_FAULT_AROUND_PAGES 16U
+ #define LKL_EXT_USER_PFN_OUTSIDE_RAM	(-ERANGE)
+ #define LKL_EXT_USER_TRANSLATION_CLEARANCE	(3ULL << 29)
+ #define LKL_EXT_USER_TRANSLATION_ATTEMPTS	64U
+@@ -771,16 +772,57 @@ static int lkl_ext_user_project_fault_page(struct mm_struct *mm,
+ 	unsigned long address)
+ {
+ 	struct lkl_ext_mm *context = mm->context.ext_user;
+-	struct lkl_ext_user_projection operation;
++	struct lkl_ext_user_projection operations[
++		LKL_EXT_USER_FAULT_AROUND_PAGES];
++	struct vm_area_struct *vma;
++	unsigned long page = address & PAGE_MASK;
++	unsigned long window_size =
++		LKL_EXT_USER_FAULT_AROUND_PAGES * PAGE_SIZE;
++	unsigned long start, end, cursor;
++	u32 count = 0;
+ 	int error;
+ 
+-	error = lkl_ext_user_lookup_projection(mm, address, &operation);
+-	if (error)
+-		return error;
++	vma = vma_lookup(mm, address);
++	if (!vma)
++		return -EFAULT;
++	if (vma->vm_file) {
++		start = page & ~(window_size - 1);
++		if (start < vma->vm_start)
++			start = vma->vm_start;
++		end = min(start + window_size, vma->vm_end);
++		end = min(end, (page & PMD_MASK) + PMD_SIZE);
++	} else {
++		start = page;
++		end = page + PAGE_SIZE;
++	}
++	for (cursor = start; cursor < end; cursor += PAGE_SIZE) {
++		struct lkl_ext_user_projection operation;
++
++		error = lkl_ext_user_lookup_projection(mm, cursor, &operation);
++		if (!error) {
++			struct lkl_ext_user_projection *last =
++				count ? &operations[count - 1] : NULL;
++
++			if (last && last->kind == operation.kind &&
++			    last->prot == operation.prot &&
++			    last->mm_id == operation.mm_id &&
++			    last->address + last->length == operation.address &&
++			    last->physical_offset + last->length ==
++			    operation.physical_offset)
++				last->length += operation.length;
++			else
++				operations[count++] = operation;
++			continue;
++		}
++		if (cursor == page)
++			return error;
++	}
++	if (!count)
++		return -EFAULT;
+ 	error = lkl_ext_user_flush_mm(mm);
+ 	if (!error)
+ 		error = lkl_ext_user_projection_ops->project(context->vmspace,
+-			&operation, 1);
++			operations, count);
+ 	return error ? lkl_ext_user_fail_mm(mm, error) : 0;
+ }
+ 

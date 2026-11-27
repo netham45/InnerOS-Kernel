@@ -1,0 +1,971 @@
+{
+  "requires_families": [
+    "function_socket"
+  ],
+  "schema_version": 1,
+  "firmware": "10.60",
+  "family": "function_file_vfs",
+  "proof_scope": "Host-build-tested family fixtures; console execution has not occurred.",
+  "cases": [
+    {
+      "id": "kimports.fdrop",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:ia_file",
+      "binding": {
+        "id": "kimports.fdrop",
+        "address": "0x749240",
+        "address_space": "text",
+        "function": "fdrop",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct file *",
+            "struct thread *"
+          ],
+          "variadic": false,
+          "c": "int fdrop(struct file *, struct thread *);"
+        }
+      },
+      "invariant": "Target file hold increases reference count and fdrop decrements it exactly once; final owned hold closes cleanly.",
+      "setup": "Open /dev/null, fget its owned fd; _fnoop specifically allocates a private uninstalled file and verifies two-to-one-to-zero drops.",
+      "cleanup": "Close owned descriptor and fdrop every acquired file reference, including uninstalled file.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_FILE_VFS_KIMPORTS_FDROP",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_count",
+        "helpers.file.f_flag",
+        "kabi.offset.thread.td_retval",
+        "kimports.kern_close",
+        "kimports.kern_openat"
+      ]
+    },
+    {
+      "id": "kimports.fget",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:ia_file",
+      "binding": {
+        "id": "kimports.fget",
+        "address": "0x749750",
+        "address_space": "text",
+        "function": "fget",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "int",
+            "struct file **",
+            "int"
+          ],
+          "variadic": false,
+          "c": "int fget(struct thread *, int, struct file **, int);"
+        }
+      },
+      "invariant": "Owned /dev/null descriptor opens, fget holds referenced readable/writable file, empty pathname yields ENOENT or invalid descriptor yields EBADF.",
+      "setup": "Open only /dev/null via proven kernel path; no user-owned data or file creation.",
+      "cleanup": "Close only descriptor opened by the fixture and fdrop every lookup hold.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_FILE_VFS_KIMPORTS_FGET",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_count",
+        "helpers.file.f_flag",
+        "kabi.offset.thread.td_retval",
+        "kimports.kern_close",
+        "kimports.kern_openat"
+      ]
+    },
+    {
+      "id": "kimports.kern_close",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:ia_file",
+      "binding": {
+        "id": "kimports.kern_close",
+        "address": "0x7476a0",
+        "address_space": "text",
+        "function": "kern_close",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "int"
+          ],
+          "variadic": false,
+          "c": "int kern_close(struct thread *, int);"
+        }
+      },
+      "invariant": "Owned /dev/null descriptor opens, fget holds referenced readable/writable file, empty pathname yields ENOENT or invalid descriptor yields EBADF.",
+      "setup": "Open only /dev/null via proven kernel path; no user-owned data or file creation.",
+      "cleanup": "Close only descriptor opened by the fixture and fdrop every lookup hold.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_FILE_VFS_KIMPORTS_KERN_CLOSE",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_count",
+        "helpers.file.f_flag",
+        "kabi.offset.thread.td_retval",
+        "kimports.kern_close",
+        "kimports.kern_openat"
+      ]
+    },
+    {
+      "id": "kimports.kern_fsync",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:ia_file",
+      "binding": {
+        "id": "kimports.kern_fsync",
+        "address": "0x9009c0",
+        "address_space": "text",
+        "function": "kern_fsync",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "int",
+            "bool"
+          ],
+          "variadic": false,
+          "c": "int kern_fsync(struct thread *, int, bool);"
+        }
+      },
+      "invariant": "Owned writable vnode dirty/output counters must change independently of kern_fsync; unavailable until typed prerequisites are proven.",
+      "setup": "No writable vnode is acquired while its safe unlink and dirty/output oracle are unproven.",
+      "cleanup": "No descriptor or vnode is acquired.",
+      "execution": "NOT_IMPLEMENTED",
+      "reason": "helpers.kern_unlinkat, helpers.vnode.v_bufobj, helpers.bufobj.bo_dirty.bv_cnt, helpers.bufobj.bo_numoutput: owned-file creation/cleanup and independent fsync dirty/output fields are unproven",
+      "prerequisite_ids": [
+        "helpers.kern_unlinkat",
+        "helpers.vnode.v_bufobj",
+        "helpers.bufobj.bo_dirty.bv_cnt",
+        "helpers.bufobj.bo_numoutput"
+      ]
+    },
+    {
+      "id": "kimports.kern_ioctl",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:ia_network",
+      "binding": {
+        "id": "kimports.kern_ioctl",
+        "address": "0x514690",
+        "address_space": "text",
+        "function": "kern_ioctl",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "int",
+            "unsigned long",
+            "void *"
+          ],
+          "variadic": false,
+          "c": "int kern_ioctl(struct thread *, int, unsigned long, void *);"
+        }
+      },
+      "invariant": "FIONREAD on private UDP peer equals independently locked receive queue length; invalid fd returns EBADF.",
+      "setup": "Create, bind and connect two owned nonblocking UDP loopback sockets and send exact private datagram. Readiness waits use at most 255 one-millisecond pause_sbt sleeps without holding a socket lock.",
+      "cleanup": "Drain private datagram, drop file holds, close both socket descriptors.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_FILE_VFS_KIMPORTS_KERN_IOCTL",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_flag",
+        "helpers.file.f_type",
+        "helpers.free",
+        "helpers.socket.so_rcv_cc",
+        "helpers.socket.so_rcv_lock",
+        "helpers.soreceive",
+        "helpers.sosend",
+        "kabi.offset.file.f_data",
+        "kabi.offset.thread.td_retval",
+        "kabi.offset.thread.td_ucred",
+        "kimports.kern_bindat",
+        "kimports.kern_close",
+        "kimports.kern_connectat",
+        "kimports.kern_getsockname",
+        "kimports.kern_ioctl",
+        "kimports.kern_socket",
+        "kimports.mtx_lock_flags_",
+        "kimports.mtx_unlock_flags_",
+        "kimports.pause_sbt",
+        "symbol.M_SONAME"
+      ]
+    },
+    {
+      "id": "kimports.kern_openat",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:ia_file",
+      "binding": {
+        "id": "kimports.kern_openat",
+        "address": "0x8fc610",
+        "address_space": "text",
+        "function": "kern_openat_target",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "int",
+            "const char *",
+            "int",
+            "int",
+            "uint32_t",
+            "int"
+          ],
+          "variadic": false,
+          "c": "int kern_openat_target(struct thread *, int, const char *, int, int, uint32_t, int);"
+        }
+      },
+      "invariant": "Owned /dev/null descriptor opens, fget holds referenced readable/writable file, empty pathname yields ENOENT or invalid descriptor yields EBADF.",
+      "setup": "Open only /dev/null via proven kernel path; no user-owned data or file creation.",
+      "cleanup": "Close only descriptor opened by the fixture and fdrop every lookup hold.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_FILE_VFS_KIMPORTS_KERN_OPENAT",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_count",
+        "helpers.file.f_flag",
+        "kabi.offset.thread.td_retval",
+        "kimports.kern_close",
+        "kimports.kern_openat"
+      ]
+    },
+    {
+      "id": "loader.NDFREE",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_vfs_case.c:vfs_owned",
+      "binding": {
+        "id": "loader.NDFREE",
+        "address": "0x619d80",
+        "address_space": "text",
+        "function": "NDFREE",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct nameidata *",
+            "uint32_t"
+          ],
+          "variadic": false,
+          "c": "void NDFREE(struct nameidata *, uint32_t);"
+        }
+      },
+      "invariant": "Target-owned 4 KiB guarded nameidata retains path/thread/empty rights, /dev/null vnode type, zero-byte EOF, and ENOTDIR; guards after proven +0xe7 remain intact.",
+      "setup": "Allocate zeroed 4128-byte private buffer; initialize native rights and nameidata for /dev/null and its impossible child.",
+      "cleanup": "NDFREE every initialized path, unlock with typed VOP_UNLOCK dispatcher, close owned vnode and free the allocation.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_FILE_VFS_LOADER_NDFREE",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.VOP_UNLOCK",
+        "helpers.file.f_count",
+        "helpers.free",
+        "helpers.malloc",
+        "helpers.nameidata.dirfd",
+        "helpers.nameidata.flags",
+        "helpers.nameidata.path",
+        "helpers.nameidata.rights",
+        "helpers.nameidata.segment",
+        "helpers.nameidata.thread",
+        "helpers.vnode.v_op",
+        "helpers.vop_unlock_desc",
+        "inline.struct.nameidata.ni_vp",
+        "inline.struct.vnode.v_type",
+        "kabi.offset.thread.td_ucred",
+        "kimports.cap_rights_init_",
+        "loader.NDFREE",
+        "loader.NDINIT",
+        "loader.vn_close",
+        "loader.vn_open",
+        "loader.vn_rdwr",
+        "symbol.M_SONAME"
+      ]
+    },
+    {
+      "id": "loader.NDFREE_PNBUF",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_vfs_case.c:vfs_owned",
+      "binding": {
+        "id": "loader.NDFREE_PNBUF",
+        "address": "0x619d80",
+        "address_space": "text",
+        "function": "NDFREE",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct nameidata *",
+            "uint32_t"
+          ],
+          "variadic": false,
+          "c": "void NDFREE(struct nameidata *, uint32_t);"
+        }
+      },
+      "invariant": "Target-owned 4 KiB guarded nameidata retains path/thread/empty rights, /dev/null vnode type, zero-byte EOF, and ENOTDIR; guards after proven +0xe7 remain intact.",
+      "setup": "Allocate zeroed 4128-byte private buffer; initialize native rights and nameidata for /dev/null and its impossible child.",
+      "cleanup": "NDFREE every initialized path, unlock with typed VOP_UNLOCK dispatcher, close owned vnode and free the allocation.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_FILE_VFS_LOADER_NDFREE_PNBUF",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.VOP_UNLOCK",
+        "helpers.file.f_count",
+        "helpers.free",
+        "helpers.malloc",
+        "helpers.nameidata.dirfd",
+        "helpers.nameidata.flags",
+        "helpers.nameidata.path",
+        "helpers.nameidata.rights",
+        "helpers.nameidata.segment",
+        "helpers.nameidata.thread",
+        "helpers.vnode.v_op",
+        "helpers.vop_unlock_desc",
+        "inline.struct.nameidata.ni_vp",
+        "inline.struct.vnode.v_type",
+        "kabi.offset.thread.td_ucred",
+        "kimports.cap_rights_init_",
+        "loader.NDFREE",
+        "loader.NDINIT",
+        "loader.vn_close",
+        "loader.vn_open",
+        "loader.vn_rdwr",
+        "symbol.M_SONAME"
+      ]
+    },
+    {
+      "id": "loader.NDINIT",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_vfs_case.c:vfs_owned",
+      "binding": {
+        "id": "loader.NDINIT",
+        "address": "0x619ce0",
+        "address_space": "text",
+        "function": "NDINIT_ALL",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct nameidata *",
+            "uint64_t",
+            "uint64_t",
+            "int",
+            "const char *",
+            "int",
+            "struct vnode *",
+            "struct cap_rights *",
+            "struct thread *"
+          ],
+          "variadic": false,
+          "c": "void NDINIT_ALL(struct nameidata *, uint64_t, uint64_t, int, const char *, int, struct vnode *, struct cap_rights *, struct thread *);"
+        }
+      },
+      "invariant": "Target-owned 4 KiB guarded nameidata retains path/thread/empty rights, /dev/null vnode type, zero-byte EOF, and ENOTDIR; guards after proven +0xe7 remain intact.",
+      "setup": "Allocate zeroed 4128-byte private buffer; initialize native rights and nameidata for /dev/null and its impossible child.",
+      "cleanup": "NDFREE every initialized path, unlock with typed VOP_UNLOCK dispatcher, close owned vnode and free the allocation.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_FILE_VFS_LOADER_NDINIT",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.VOP_UNLOCK",
+        "helpers.file.f_count",
+        "helpers.free",
+        "helpers.malloc",
+        "helpers.nameidata.dirfd",
+        "helpers.nameidata.flags",
+        "helpers.nameidata.path",
+        "helpers.nameidata.rights",
+        "helpers.nameidata.segment",
+        "helpers.nameidata.thread",
+        "helpers.vnode.v_op",
+        "helpers.vop_unlock_desc",
+        "inline.struct.nameidata.ni_vp",
+        "inline.struct.vnode.v_type",
+        "kabi.offset.thread.td_ucred",
+        "kimports.cap_rights_init_",
+        "loader.NDFREE",
+        "loader.NDINIT",
+        "loader.vn_close",
+        "loader.vn_open",
+        "loader.vn_rdwr",
+        "symbol.M_SONAME"
+      ]
+    },
+    {
+      "id": "loader.NDINIT_ALL",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_vfs_case.c:vfs_owned",
+      "binding": {
+        "id": "loader.NDINIT_ALL",
+        "address": "0x619ce0",
+        "address_space": "text",
+        "function": "NDINIT_ALL",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct nameidata *",
+            "uint64_t",
+            "uint64_t",
+            "int",
+            "const char *",
+            "int",
+            "struct vnode *",
+            "struct cap_rights *",
+            "struct thread *"
+          ],
+          "variadic": false,
+          "c": "void NDINIT_ALL(struct nameidata *, uint64_t, uint64_t, int, const char *, int, struct vnode *, struct cap_rights *, struct thread *);"
+        }
+      },
+      "invariant": "Target-owned 4 KiB guarded nameidata retains path/thread/empty rights, /dev/null vnode type, zero-byte EOF, and ENOTDIR; guards after proven +0xe7 remain intact.",
+      "setup": "Allocate zeroed 4128-byte private buffer; initialize native rights and nameidata for /dev/null and its impossible child.",
+      "cleanup": "NDFREE every initialized path, unlock with typed VOP_UNLOCK dispatcher, close owned vnode and free the allocation.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_FILE_VFS_LOADER_NDINIT_ALL",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.VOP_UNLOCK",
+        "helpers.file.f_count",
+        "helpers.free",
+        "helpers.malloc",
+        "helpers.nameidata.dirfd",
+        "helpers.nameidata.flags",
+        "helpers.nameidata.path",
+        "helpers.nameidata.rights",
+        "helpers.nameidata.segment",
+        "helpers.nameidata.thread",
+        "helpers.vnode.v_op",
+        "helpers.vop_unlock_desc",
+        "inline.struct.nameidata.ni_vp",
+        "inline.struct.vnode.v_type",
+        "kabi.offset.thread.td_ucred",
+        "kimports.cap_rights_init_",
+        "loader.NDFREE",
+        "loader.NDINIT",
+        "loader.vn_close",
+        "loader.vn_open",
+        "loader.vn_rdwr",
+        "symbol.M_SONAME"
+      ]
+    },
+    {
+      "id": "loader._fdrop",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader._fdrop",
+        "address": "0x749240",
+        "address_space": "text",
+        "function": "fdrop",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct file *",
+            "struct thread *"
+          ],
+          "variadic": false,
+          "c": "int fdrop(struct file *, struct thread *);"
+        }
+      },
+      "invariant": "Target file hold increases reference count and fdrop decrements it exactly once; final owned hold closes cleanly.",
+      "setup": "Open /dev/null, fget its owned fd; _fnoop specifically allocates a private uninstalled file and verifies two-to-one-to-zero drops.",
+      "cleanup": "Close owned descriptor and fdrop every acquired file reference, including uninstalled file.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_FILE_VFS_LOADER__FDROP",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_count",
+        "helpers.file.f_flag",
+        "kabi.offset.thread.td_retval",
+        "kimports.kern_close",
+        "kimports.kern_openat"
+      ]
+    },
+    {
+      "id": "loader._fnoop",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader._fnoop",
+        "address": "0x749240",
+        "address_space": "text",
+        "function": "fdrop",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct file *",
+            "struct thread *"
+          ],
+          "variadic": false,
+          "c": "int fdrop(struct file *, struct thread *);"
+        }
+      },
+      "invariant": "Target file hold increases reference count and fdrop decrements it exactly once; final owned hold closes cleanly.",
+      "setup": "Open /dev/null, fget its owned fd; _fnoop specifically allocates a private uninstalled file and verifies two-to-one-to-zero drops.",
+      "cleanup": "Close owned descriptor and fdrop every acquired file reference, including uninstalled file.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_FILE_VFS_LOADER__FNOOP",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.falloc_noinstall",
+        "helpers.fdrop",
+        "helpers.file.f_count"
+      ]
+    },
+    {
+      "id": "loader.fdrop",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.fdrop",
+        "address": "0x749240",
+        "address_space": "text",
+        "function": "fdrop",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct file *",
+            "struct thread *"
+          ],
+          "variadic": false,
+          "c": "int fdrop(struct file *, struct thread *);"
+        }
+      },
+      "invariant": "Target file hold increases reference count and fdrop decrements it exactly once; final owned hold closes cleanly.",
+      "setup": "Open /dev/null, fget its owned fd; _fnoop specifically allocates a private uninstalled file and verifies two-to-one-to-zero drops.",
+      "cleanup": "Close owned descriptor and fdrop every acquired file reference, including uninstalled file.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_FILE_VFS_LOADER_FDROP",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_count",
+        "helpers.file.f_flag",
+        "kabi.offset.thread.td_retval",
+        "kimports.kern_close",
+        "kimports.kern_openat"
+      ]
+    },
+    {
+      "id": "loader.fget",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.fget",
+        "address": "0x749750",
+        "address_space": "text",
+        "function": "fget",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "int",
+            "struct file **",
+            "int"
+          ],
+          "variadic": false,
+          "c": "int fget(struct thread *, int, struct file **, int);"
+        }
+      },
+      "invariant": "Owned /dev/null descriptor opens, fget holds referenced readable/writable file, empty pathname yields ENOENT or invalid descriptor yields EBADF.",
+      "setup": "Open only /dev/null via proven kernel path; no user-owned data or file creation.",
+      "cleanup": "Close only descriptor opened by the fixture and fdrop every lookup hold.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_FILE_VFS_LOADER_FGET",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_count",
+        "helpers.file.f_flag",
+        "kabi.offset.thread.td_retval",
+        "kimports.kern_close",
+        "kimports.kern_openat"
+      ]
+    },
+    {
+      "id": "loader.kern_close",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.kern_close",
+        "address": "0x7476a0",
+        "address_space": "text",
+        "function": "kern_close",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "int"
+          ],
+          "variadic": false,
+          "c": "int kern_close(struct thread *, int);"
+        }
+      },
+      "invariant": "Owned /dev/null descriptor opens, fget holds referenced readable/writable file, empty pathname yields ENOENT or invalid descriptor yields EBADF.",
+      "setup": "Open only /dev/null via proven kernel path; no user-owned data or file creation.",
+      "cleanup": "Close only descriptor opened by the fixture and fdrop every lookup hold.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_FILE_VFS_LOADER_KERN_CLOSE",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_count",
+        "helpers.file.f_flag",
+        "kabi.offset.thread.td_retval",
+        "kimports.kern_close",
+        "kimports.kern_openat"
+      ]
+    },
+    {
+      "id": "loader.kern_fsync",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.kern_fsync",
+        "address": "0x9009c0",
+        "address_space": "text",
+        "function": "kern_fsync",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "int",
+            "bool"
+          ],
+          "variadic": false,
+          "c": "int kern_fsync(struct thread *, int, bool);"
+        }
+      },
+      "invariant": "Owned writable vnode dirty/output counters must change independently of kern_fsync; unavailable until typed prerequisites are proven.",
+      "setup": "No writable vnode is acquired while its safe unlink and dirty/output oracle are unproven.",
+      "cleanup": "No descriptor or vnode is acquired.",
+      "execution": "NOT_IMPLEMENTED",
+      "reason": "helpers.kern_unlinkat, helpers.vnode.v_bufobj, helpers.bufobj.bo_dirty.bv_cnt, helpers.bufobj.bo_numoutput: owned-file creation/cleanup and independent fsync dirty/output fields are unproven",
+      "prerequisite_ids": [
+        "helpers.kern_unlinkat",
+        "helpers.vnode.v_bufobj",
+        "helpers.bufobj.bo_dirty.bv_cnt",
+        "helpers.bufobj.bo_numoutput"
+      ]
+    },
+    {
+      "id": "loader.kern_ioctl",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.kern_ioctl",
+        "address": "0x514690",
+        "address_space": "text",
+        "function": "kern_ioctl",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "int",
+            "unsigned long",
+            "void *"
+          ],
+          "variadic": false,
+          "c": "int kern_ioctl(struct thread *, int, unsigned long, void *);"
+        }
+      },
+      "invariant": "FIONREAD on private UDP peer equals independently locked receive queue length; invalid fd returns EBADF.",
+      "setup": "Create, bind and connect two owned nonblocking UDP loopback sockets and send exact private datagram. Readiness waits use at most 255 one-millisecond pause_sbt sleeps without holding a socket lock.",
+      "cleanup": "Drain private datagram, drop file holds, close both socket descriptors.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_FILE_VFS_LOADER_KERN_IOCTL",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_flag",
+        "helpers.file.f_type",
+        "helpers.free",
+        "helpers.socket.so_rcv_cc",
+        "helpers.socket.so_rcv_lock",
+        "helpers.soreceive",
+        "helpers.sosend",
+        "kabi.offset.file.f_data",
+        "kabi.offset.thread.td_retval",
+        "kabi.offset.thread.td_ucred",
+        "kimports.kern_bindat",
+        "kimports.kern_close",
+        "kimports.kern_connectat",
+        "kimports.kern_getsockname",
+        "kimports.kern_ioctl",
+        "kimports.kern_socket",
+        "kimports.mtx_lock_flags_",
+        "kimports.mtx_unlock_flags_",
+        "kimports.pause_sbt",
+        "symbol.M_SONAME"
+      ]
+    },
+    {
+      "id": "loader.kern_openat",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.kern_openat",
+        "address": "0x8fc610",
+        "address_space": "text",
+        "function": "kern_openat_target",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "int",
+            "const char *",
+            "int",
+            "int",
+            "uint32_t",
+            "int"
+          ],
+          "variadic": false,
+          "c": "int kern_openat_target(struct thread *, int, const char *, int, int, uint32_t, int);"
+        }
+      },
+      "invariant": "Owned /dev/null descriptor opens, fget holds referenced readable/writable file, empty pathname yields ENOENT or invalid descriptor yields EBADF.",
+      "setup": "Open only /dev/null via proven kernel path; no user-owned data or file creation.",
+      "cleanup": "Close only descriptor opened by the fixture and fdrop every lookup hold.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_FILE_VFS_LOADER_KERN_OPENAT",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_count",
+        "helpers.file.f_flag",
+        "kabi.offset.thread.td_retval",
+        "kimports.kern_close",
+        "kimports.kern_openat"
+      ]
+    },
+    {
+      "id": "loader.refcount_release",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.refcount_release",
+        "address": "0x749240",
+        "address_space": "text",
+        "function": "fdrop",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct file *",
+            "struct thread *"
+          ],
+          "variadic": false,
+          "c": "int fdrop(struct file *, struct thread *);"
+        }
+      },
+      "invariant": "Target file hold increases reference count and fdrop decrements it exactly once; final owned hold closes cleanly.",
+      "setup": "Open /dev/null, fget its owned fd; _fnoop specifically allocates a private uninstalled file and verifies two-to-one-to-zero drops.",
+      "cleanup": "Close owned descriptor and fdrop every acquired file reference, including uninstalled file.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_FILE_VFS_LOADER_REFCOUNT_RELEASE",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_count",
+        "helpers.file.f_flag",
+        "kabi.offset.thread.td_retval",
+        "kimports.kern_close",
+        "kimports.kern_openat"
+      ]
+    },
+    {
+      "id": "loader.vn_close",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_vfs_case.c:vfs_owned",
+      "binding": {
+        "id": "loader.vn_close",
+        "address": "0x6ca7c0",
+        "address_space": "text",
+        "function": "vn_close",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct vnode *",
+            "int",
+            "struct ucred *",
+            "struct thread *"
+          ],
+          "variadic": false,
+          "c": "int vn_close(struct vnode *, int, struct ucred *, struct thread *);"
+        }
+      },
+      "invariant": "Target-owned 4 KiB guarded nameidata retains path/thread/empty rights, /dev/null vnode type, zero-byte EOF, and ENOTDIR; guards after proven +0xe7 remain intact.",
+      "setup": "Allocate zeroed 4128-byte private buffer; initialize native rights and nameidata for /dev/null and its impossible child.",
+      "cleanup": "NDFREE every initialized path, unlock with typed VOP_UNLOCK dispatcher, close owned vnode and free the allocation.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_FILE_VFS_LOADER_VN_CLOSE",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.VOP_UNLOCK",
+        "helpers.file.f_count",
+        "helpers.free",
+        "helpers.malloc",
+        "helpers.nameidata.dirfd",
+        "helpers.nameidata.flags",
+        "helpers.nameidata.path",
+        "helpers.nameidata.rights",
+        "helpers.nameidata.segment",
+        "helpers.nameidata.thread",
+        "helpers.vnode.v_op",
+        "helpers.vop_unlock_desc",
+        "inline.struct.nameidata.ni_vp",
+        "inline.struct.vnode.v_type",
+        "kabi.offset.thread.td_ucred",
+        "kimports.cap_rights_init_",
+        "loader.NDFREE",
+        "loader.NDINIT",
+        "loader.vn_close",
+        "loader.vn_open",
+        "loader.vn_rdwr",
+        "symbol.M_SONAME"
+      ]
+    },
+    {
+      "id": "loader.vn_open",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_vfs_case.c:vfs_owned",
+      "binding": {
+        "id": "loader.vn_open",
+        "address": "0x6c9cd0",
+        "address_space": "text",
+        "function": "vn_open",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct nameidata *",
+            "int *",
+            "int",
+            "struct file *"
+          ],
+          "variadic": false,
+          "c": "int vn_open(struct nameidata *, int *, int, struct file *);"
+        }
+      },
+      "invariant": "Target-owned 4 KiB guarded nameidata retains path/thread/empty rights, /dev/null vnode type, zero-byte EOF, and ENOTDIR; guards after proven +0xe7 remain intact.",
+      "setup": "Allocate zeroed 4128-byte private buffer; initialize native rights and nameidata for /dev/null and its impossible child.",
+      "cleanup": "NDFREE every initialized path, unlock with typed VOP_UNLOCK dispatcher, close owned vnode and free the allocation.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_FILE_VFS_LOADER_VN_OPEN",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.VOP_UNLOCK",
+        "helpers.file.f_count",
+        "helpers.free",
+        "helpers.malloc",
+        "helpers.nameidata.dirfd",
+        "helpers.nameidata.flags",
+        "helpers.nameidata.path",
+        "helpers.nameidata.rights",
+        "helpers.nameidata.segment",
+        "helpers.nameidata.thread",
+        "helpers.vnode.v_op",
+        "helpers.vop_unlock_desc",
+        "inline.struct.nameidata.ni_vp",
+        "inline.struct.vnode.v_type",
+        "kabi.offset.thread.td_ucred",
+        "kimports.cap_rights_init_",
+        "loader.NDFREE",
+        "loader.NDINIT",
+        "loader.vn_close",
+        "loader.vn_open",
+        "loader.vn_rdwr",
+        "symbol.M_SONAME"
+      ]
+    },
+    {
+      "id": "loader.vn_rdwr",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_vfs_case.c:vfs_owned",
+      "binding": {
+        "id": "loader.vn_rdwr",
+        "address": "0x6ca960",
+        "address_space": "text",
+        "function": "vn_rdwr",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "int",
+            "struct vnode *",
+            "void *",
+            "int",
+            "int64_t",
+            "int",
+            "int",
+            "struct ucred *",
+            "struct ucred *",
+            "ssize_t *",
+            "struct thread *"
+          ],
+          "variadic": false,
+          "c": "int vn_rdwr(int, struct vnode *, void *, int, int64_t, int, int, struct ucred *, struct ucred *, ssize_t *, struct thread *);"
+        }
+      },
+      "invariant": "Target-owned 4 KiB guarded nameidata retains path/thread/empty rights, /dev/null vnode type, zero-byte EOF, and ENOTDIR; guards after proven +0xe7 remain intact.",
+      "setup": "Allocate zeroed 4128-byte private buffer; initialize native rights and nameidata for /dev/null and its impossible child.",
+      "cleanup": "NDFREE every initialized path, unlock with typed VOP_UNLOCK dispatcher, close owned vnode and free the allocation.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_FILE_VFS_LOADER_VN_RDWR",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.VOP_UNLOCK",
+        "helpers.file.f_count",
+        "helpers.free",
+        "helpers.malloc",
+        "helpers.nameidata.dirfd",
+        "helpers.nameidata.flags",
+        "helpers.nameidata.path",
+        "helpers.nameidata.rights",
+        "helpers.nameidata.segment",
+        "helpers.nameidata.thread",
+        "helpers.vnode.v_op",
+        "helpers.vop_unlock_desc",
+        "inline.struct.nameidata.ni_vp",
+        "inline.struct.vnode.v_type",
+        "kabi.offset.thread.td_ucred",
+        "kimports.cap_rights_init_",
+        "loader.NDFREE",
+        "loader.NDINIT",
+        "loader.vn_close",
+        "loader.vn_open",
+        "loader.vn_rdwr",
+        "symbol.M_SONAME"
+      ]
+    }
+  ]
+}

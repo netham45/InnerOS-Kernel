@@ -1,0 +1,93 @@
+diff --git a/loader_klog_capture1060.inc b/loader_klog_capture1060.inc
+new file mode 100644
+index 000000000000..56fe55f62857
+--- /dev/null
++++ b/loader_klog_capture1060.inc
+@@ -0,0 +1,87 @@
++/*
++ * Bounded /dev/klog capture (PHASE3_KLOG_CAPTURE, default off; needs PHASE3_ACK_CHANNEL).
++ *
++ * Before the run ("klog-pre") and after it ("klog-post") the loader reads the console kernel message buffer through
++ * /dev/klog and sends it over the ack channel in acknowledged hex lines
++ *   PHASE3_ACK klog-pre|klog-post off=<16 hex> len=<4 hex> <2*len hex>
++ * followed by the marker klog-pre-done / klog-post-done (a=bytes sent, b=chunks). Never blocks: the device is opened
++ * O_NONBLOCK and every read is additionally bounded by alarm() (SIGALRM without SA_RESTART turns a blocked read into
++ * EINTR), at most PHASE3_KLOG_MAX_BYTES per call, no thread, no polling loop, no writes. Sony's /dev/klog exclusivity
++ * and history semantics are NOT established (KNOWN_FACTS note in ps5/loader-patches/README.md): an open or read
++ * failure is only reported as a marker (klog-*-open-failed / klog-*-read-failed, a=errno).
++ */
++#ifndef LOADER_KLOG_CAPTURE1060_INC
++#define LOADER_KLOG_CAPTURE1060_INC
++
++#include <errno.h>
++#include <fcntl.h>
++#include <signal.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <unistd.h>
++
++#ifndef PHASE3_KLOG_PATH
++#define PHASE3_KLOG_PATH "/dev/klog"
++#endif
++#ifndef PHASE3_KLOG_MAX_BYTES
++#define PHASE3_KLOG_MAX_BYTES 0x10000U
++#endif
++#ifndef PHASE3_KLOG_READ_TIMEOUT_S
++#define PHASE3_KLOG_READ_TIMEOUT_S 1U
++#endif
++
++static void loader_klog_alarm(int signal_number)
++{
++  (void)signal_number;
++}
++
++static void loader_klog_marker(int client, const char *tag, const char *suffix, uint64_t a, uint64_t b)
++{
++  char name[48];
++  if (snprintf(name, sizeof(name), "%s-%s", tag, suffix) > 0)
++    (void)loader_ack(client, name, a, b);
++}
++
++static void loader_klog_capture(int client, const char *tag)
++{
++  uint8_t chunk[0x1000];
++  uint64_t total = 0, chunks = 0;
++  struct sigaction action, previous;
++  int fd = open(PHASE3_KLOG_PATH, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
++  if (fd < 0) {
++    loader_klog_marker(client, tag, "open-failed", (uint64_t)errno, 0);
++    return;
++  }
++  memset(&action, 0, sizeof(action));
++  action.sa_handler = loader_klog_alarm;
++  sigemptyset(&action.sa_mask);
++  action.sa_flags = 0; /* no SA_RESTART: the alarm must interrupt a blocked read */
++  if (sigaction(SIGALRM, &action, &previous)) {
++    loader_klog_marker(client, tag, "alarm-failed", (uint64_t)errno, 0);
++    close(fd);
++    return;
++  }
++  while (total < PHASE3_KLOG_MAX_BYTES) {
++    size_t want = PHASE3_KLOG_MAX_BYTES - total < sizeof(chunk) ? (size_t)(PHASE3_KLOG_MAX_BYTES - total) : sizeof(chunk);
++    ssize_t got;
++    alarm(PHASE3_KLOG_READ_TIMEOUT_S);
++    got = read(fd, chunk, want);
++    alarm(0);
++    if (got < 0) {
++      if (errno != EAGAIN && errno != EINTR)
++        loader_klog_marker(client, tag, "read-failed", (uint64_t)errno, total);
++      break; /* empty buffer (EAGAIN) or the alarm fired: end of what is available now */
++    }
++    if (got == 0)
++      break;
++    if (loader_ack_data(client, tag, total, chunk, (size_t)got))
++      break; /* collector gone */
++    total += (uint64_t)got;
++    ++chunks;
++  }
++  (void)sigaction(SIGALRM, &previous, NULL);
++  close(fd);
++  loader_klog_marker(client, tag, "done", total, chunks);
++}
++
++#endif

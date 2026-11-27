@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+if [[ ${LKLFB_PS5_BUILD_ENV:-} == 1 ]]; then
+    if [[ $# == 0 ]]; then set -- bash; fi
+    exec "$@"
+fi
+command -v podman >/dev/null || {
+    echo 'ps5/env/run requires rootless Podman' >&2
+    exit 1
+}
+
+build_only=0
+if [[ ${1:-} == --build ]]; then
+    build_only=1
+    shift
+fi
+readarray -t config < <(python3 - "$root/ps5/env/env.lock.json" "$root/ps5/env/Containerfile" <<'PY'
+import hashlib
+import json
+import pathlib
+import sys
+
+lock_path = pathlib.Path(sys.argv[1])
+containerfile = pathlib.Path(sys.argv[2])
+lock = json.loads(lock_path.read_text(encoding='utf-8'))
+for key in ('image', 'base_image', 'archive_date', 'llvm_version'):
+    print(lock[key])
+print(hashlib.sha256(lock_path.read_bytes() + containerfile.read_bytes()).hexdigest())
+PY
+)
+[[ ${#config[@]} == 5 ]] || exit 1
+image=${config[0]}
+base_image=${config[1]}
+archive_date=${config[2]}
+llvm_version=${config[3]}
+environment_hash=${config[4]}
+label=$(podman image inspect "$image" --format '{{index .Labels "org.lklfb.ps5.environment"}}' 2>/dev/null || true)
+if [[ $label != "$environment_hash" ]]; then
+    podman build --network=host \
+        --build-arg "BASE_IMAGE=$base_image" \
+        --build-arg "ARCHIVE_DATE=$archive_date" \
+        --build-arg "LLVM_VERSION=$llvm_version" \
+        --label "org.lklfb.ps5.environment=$environment_hash" \
+        --tag "$image" --file "$root/ps5/env/Containerfile" "$root/ps5/env"
+fi
+if (( build_only )) && [[ $# == 0 ]]; then
+    printf 'PS5_BUILD_IMAGE_READY image=%s environment=%s\n' "$image" "$environment_hash"
+    exit 0
+fi
+if [[ $# == 0 ]]; then set -- bash; fi
+mkdir -p "$root/build/ps5/home" "$root/build/ps5/cache" "$root/build/ps5/tmp"
+case "$PWD" in
+    "$root"|"$root"/*) workdir=$PWD ;;
+    *) workdir=$root ;;
+esac
+# The SDK is untracked, so only the main worktree has it. Other worktrees
+# (sub-branches) mount main's copy read-only unless LKLFB_PS5_SDK overrides it.
+sdk=${LKLFB_PS5_SDK:-$root/.sdk}
+if [[ ! -d $sdk/bin ]]; then
+    main_tree=$(git -C "$root" worktree list --porcelain | awk '
+        /^worktree /{tree=substr($0, 10)} /^branch refs\/heads\/main$/{print tree}')
+    sdk=${main_tree:+$main_tree/.sdk}
+fi
+[[ -n $sdk && -d $sdk ]] || {
+    echo "ps5/env/run: no PS5 SDK at $root/.sdk or in the main worktree; set LKLFB_PS5_SDK" >&2
+    exit 1
+}
+args=(
+    run --rm --network=host --userns=keep-id --user "$(id -u):$(id -g)"
+    --volume "$root:$root:rw" --workdir "$workdir"
+    --volume "$sdk:$sdk:ro"
+    --env "HOME=$root/build/ps5/home"
+    --env "XDG_CACHE_HOME=$root/build/ps5/cache"
+    --env "TMPDIR=$root/build/ps5/tmp"
+    --env LKLFB_PS5_BUILD_ENV=1
+    --env LLVM_CONFIG=/usr/bin/llvm-config
+    --env "PS5_PAYLOAD_SDK=$sdk"
+    --env "PS5_BUILD_JOBS=${PS5_BUILD_JOBS:-4}"
+    --env "PS5_LKL_DIAG_NO_RO_DIRECT=${PS5_LKL_DIAG_NO_RO_DIRECT:-0}"
+    --env "PS5_LKL_DIAG_NO_SHARED_QUARTET=${PS5_LKL_DIAG_NO_SHARED_QUARTET:-0}"
+    --env "PS5_DIAG_NO_WORLD_SOURCE=${PS5_DIAG_NO_WORLD_SOURCE:-0}"
+    --env "PS5_DIAG_LIBC_OPERANDS=${PS5_DIAG_LIBC_OPERANDS:-0}"
+)
+if [[ -t 0 && -t 1 ]]; then args+=(-it); fi
+exec podman "${args[@]}" "$image" "$@"

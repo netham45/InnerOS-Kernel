@@ -1,0 +1,118 @@
+From: Real managed-mm OOM timing proof
+Subject: [PATCH] ext-user: expose host-only parked-ticket/release OOM synchronization
+
+Wait at the actual ticket-finish worker and after actual native release, so a
+Linux-host SysRq OOM test can kill the real managed victim during PARK and
+prove that the actual reaper frees anon pages after native mappings are gone.
+All controls and the reclaimed-pages counter are host-test-only.
+
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -155,4 +155,8 @@ static atomic_t lkl_ext_user_pending_releases = ATOMIC_INIT(0);
+ static atomic_t lkl_ext_user_ghost_oom_reported = ATOMIC_INIT(0);
++#ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
++atomic_t lkl_test_hold_finish_mm = ATOMIC_INIT(0);
++atomic_t lkl_test_hold_release_mm = ATOMIC_INIT(0);
++#endif
+ static unsigned long lkl_ext_user_ghost_next_report;
+ static atomic64_t lkl_ext_user_quartet_oracle_ok = ATOMIC64_INIT(0);
+ static atomic64_t lkl_ext_user_quartet_oracle_heal = ATOMIC64_INIT(0);
+@@ -375,6 +379,13 @@ bool lkl_ext_user_mmput_projection(struct mm_struct *mm, bool asynchronous)
+ 		return false; /* Never free pages without native unmapping proof. */
+ 	context->vmspace = NULL;
+ 	context->released = true;
++#ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
++	/* A real OOM reaper may now take mmap_read_lock and unmap the victim. */
++	if (atomic_cmpxchg(&lkl_test_hold_release_mm, (int)context->id,
++			    -(int)context->id) == (int)context->id)
++		while (atomic_read(&lkl_test_hold_release_mm) == -(int)context->id)
++			msleep(1);
++#endif
+ 	xa_erase(&lkl_ext_user_projection_pins, context->id);
+ 	mmput(mm);
+ 	return true;
+@@ -1713,6 +1724,13 @@ static void lkl_ext_user_ticket_finish_work(struct work_struct *work)
+ 	struct lkl_ext_mm *context = entry->context;
+ 	int error = 0;
+ 
++#ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
++	/* The native mirror is already PARKed; hold before mmap_read_lock. */
++	if (atomic_cmpxchg(&lkl_test_hold_finish_mm, (int)context->id,
++			    -(int)context->id) == (int)context->id)
++		while (atomic_read(&lkl_test_hold_finish_mm) == -(int)context->id)
++			msleep(1);
++#endif
+ 	lkl_ext_user_migration_ticket_begin(&ticket);
+ 	list_add_tail(&entry->link, &ticket.entries);
+ 	ticket.reconciling = true;
+--- a/mm/oom_kill.c
++++ b/mm/oom_kill.c
+@@ -511,17 +511,29 @@ static struct task_struct *oom_reaper_list;
+ static struct task_struct *oom_reaper_list;
+ static DEFINE_SPINLOCK(oom_reaper_lock);
+ 
++#ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
++atomic_t lkl_test_oom_reaped_after_release = ATOMIC_INIT(0);
++atomic_t lkl_test_oom_attached_skips = ATOMIC_INIT(0);
++#endif
++
+ static bool __oom_reap_task_mm(struct mm_struct *mm)
+ {
+ 	struct vm_area_struct *vma;
+ 	bool ret = true;
+ 	VMA_ITERATOR(vmi, mm, 0);
++#ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
++	long anon_before = get_mm_counter(mm, MM_ANONPAGES);
++#endif
+ 
+ #ifdef CONFIG_LKL_EXT_USER
+ 	/* Nonblockable invalidation cannot stop native workers. Once their
+ 	 * vmspace has been released, the reaper may free this mm's pages.
+ 	 */
+-	if (lkl_ext_user_mm_native_attached(mm))
+-		return false;
++	if (lkl_ext_user_mm_native_attached(mm)) {
++#ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
++		atomic_inc(&lkl_test_oom_attached_skips);
++#endif
++		return false;
++	}
+ #endif
+ 
+@@ -567,5 +579,10 @@ static bool __oom_reap_task_mm(struct mm_struct *mm)
+ 		}
+ 	}
+ 
++#ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
++	if (ret && anon_before > get_mm_counter(mm, MM_ANONPAGES) &&
++	    lkl_ext_user_mm_managed(mm) && !lkl_ext_user_mm_native_attached(mm))
++		atomic_inc(&lkl_test_oom_reaped_after_release);
++#endif
+ 	return ret;
+ }
+--- a/mm/compaction.c
++++ b/mm/compaction.c
+@@ -3173,5 +3173,9 @@ static const struct file_operations lkl_quartet_zone_probe_fops = {
+ };
+ 
++extern atomic_t lkl_test_hold_finish_mm;
++extern atomic_t lkl_test_hold_release_mm;
++extern atomic_t lkl_test_oom_reaped_after_release;
++extern atomic_t lkl_test_oom_attached_skips;
+ static void __init lkl_quartet_selftest_debugfs_init(void)
+ {
+ 	struct dentry *root, *quartet;
+@@ -3194,5 +3198,13 @@ static void __init lkl_quartet_selftest_debugfs_init(void)
+ 	debugfs_create_atomic_t("zone_normal_low_hits", 0400, quartet,
+ 				&lkl_quartet_normal_low_hits);
++	debugfs_create_atomic_t("hold_finish_mm", 0600, quartet,
++				&lkl_test_hold_finish_mm);
++	debugfs_create_atomic_t("hold_release_mm", 0600, quartet,
++				&lkl_test_hold_release_mm);
++	debugfs_create_atomic_t("oom_reaped_after_release", 0400, quartet,
++				&lkl_test_oom_reaped_after_release);
++	debugfs_create_atomic_t("oom_attached_skips", 0400, quartet,
++				&lkl_test_oom_attached_skips);
+ 	debugfs_create_atomic_t("alloc_fail", 0400, quartet,
+ 				&lkl_quartet_alloc_failures);
+ 	debugfs_create_atomic_t("moved", 0400, quartet, &lkl_quartet_moved);

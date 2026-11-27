@@ -1,0 +1,43 @@
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -1331,7 +1331,7 @@
+ static void __lkl_cpu_put(bool inline_owner, int *service_due)
+ {
+ 	struct task_struct *selected;
+-	bool post = false;
++	bool post = false, wake_waiter;
+ 
+ retry:
+ 	lkl_ops->mutex_lock(cpu.lock);
+@@ -1362,6 +1362,13 @@
+ 		}
+ 	}
+ 
++	/* A sleeping lease waiter has already registered under cpu.lock. Do
++	 * not let any carrier adopt a runnable fiber while the event owner or
++	 * another host thread is waiting: the releasing lease wakes exactly one
++	 * waiter through the existing reserved semaphore handoff below. A waiter
++	 * still between registration and sem_down observes that post normally. */
++	wake_waiter = cpu.count == 1 && cpu.sleepers != 0;
++
+ 	/* Record the fairness debt after this lease's last IRQ batch, before
+ 	 * releasing ownership. The event owner must arm its own service wake;
+ 	 * thread_sched_jb() would park this native management task instead. */
+@@ -1375,7 +1382,7 @@
+ 	 * task is runnable so schedule_idle() can wake the selected task's host
+ 	 * thread.  The host-task branch retains the original fairness pass.
+ 	 */
+-	if (cpu.count == 1 &&
++	if (cpu.count == 1 && !wake_waiter &&
+ 	    ((current_thread_info()->fiber &&
+ 	      nr_running()) ||
+ 	     (!inline_owner &&
+@@ -1415,7 +1422,7 @@
+ 
+ 	lkl_cpu_acct_hold_end();
+ 
+-	if (cpu.spinners &&
++	if (cpu.spinners && !wake_waiter &&
+ 	    (!cpu.sleepers || cpu.spin_grants < LKL_CPU_MAX_SPIN_GRANTS)) {
+ 		/* Direct hand-off: the spinner takes the free CPU. */
+ 		if (cpu.sleepers)

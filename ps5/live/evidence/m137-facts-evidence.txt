@@ -1,0 +1,57 @@
+m137 facts evidence: ELF build/mn/elfs/m137-92e2307f.elf sha256 92e2307fa8986e5346489b2300993f7e21d801bf53bbd73f75dfa9a446f07694, built from 9090ab504e2f6bfadb4793184c953e6f50cf9d30 (clean tree)
+CHANGE: M136 + kheartbeat (1 Hz kernel page counters, supervisor RSS, native memory-op and projection deltas), all native mlock/munlock removed, native_resource_error log, CpuPlacement2 read-only own-CPU-layout inventory
+
+== K1 token hits (git grep at the commit; comments/constants/comparisons only, none sends a signal; tests/mn_cooperative_exit.py fails on any kill( call)
+host/freebsd/control_events.inc:350:         * process-wide SIGKILL has no runner left to publish it, so poll the
+host/freebsd/control_requests.inc:283:            /* Name the native wait before poisoning sends SIGKILL. */
+host/freebsd/ps5profile/test_profile.c:113:    int signal_number = SIGKILL;
+host/freebsd/runner_trampoline_prepare.inc:506:        config->pause_signal == SIGKILL || config->pause_signal == SIGSTOP) {
+host/freebsd/runner_zygote.c:815:            if (signal_number == SIGKILL || signal_number == SIGSTOP)
+host/freebsd/runner_zygote.c:1067:        if (signal_number == SIGKILL || signal_number == SIGSTOP ||
+host/freebsd/worker_diag.inc:182: * the whole console (M26/M27/M51/M55: the last log line is a SIGKILL of a runner
+host/freebsd/worker_diag.inc:248: * SIGKILL/SIGSTOP/SIGCONT (ps5/KNOWN_FACTS.md 1: 5 of 7 PS5 freezes end at the
+host/freebsd/worker_diag.inc:249: * supervisor's SIGKILL of a runner). Instead: close the SDK gate for the vm, open
+host/freebsd/worker_island.inc:1838:        &worker->owner_exit_status, memory_order_relaxed) : SIGKILL;
+host/freebsd/worker_lifecycle.inc:673:         * sends SIGKILL+SIGCONT. Its reply is not proof of native death. */
+host/freebsd/worker_lifecycle.inc:678:            /* No supervisor/zygote SIGKILL: a poisoned runner is already
+src/lkl/worker_process.c:785:    /* Native retirements (SIGKILL, wait for exit, reap) overlap: a serial
+src/lkl/worker_process_containment.inc:130:     * wait on it forever (F181: ModemManager, systemd SIGKILL at 223 s).
+src/lkl/worker_process_containment.inc:131:     * SIGKILL wakes it; the driver then finishes through the dead-endpoint
+src/lkl/worker_process_containment.inc:244: * Kill escalation (F192: journald ignored SIGKILL for 15 minutes and, with
+src/lkl/worker_process_containment.inc:250: * the native image (SIGKILL its native process) so the existing
+src/lkl/worker_process_containment.inc:636:         * (the SIGKILL woke it): its completion notifier re-runs the owner and
+src/lkl/worker_process_containment.inc:783:        int native_status = SIGKILL, native_signal = 0;
+src/lkl/worker_process_containment.inc:862:                /* Quartet population can be interrupted by SIGKILL while
+src/lkl/worker_process_containment.inc:1045:        int native_status = SIGKILL, native_signal = 0;
+src/lkl/worker_process_containment.inc:1357:        int native_status = SIGKILL, native_signal = 0;
+src/lkl/worker_process_fiber.inc:1752:         * kill (native: first error fiber_submit_owner(GET_XSTATE) -16,
+src/lkl/worker_process_reclaim.inc:1444:     * A group SIGKILL can make the Linux task exit before the native
+src/lkl/worker_process_reclaim.inc:1504:             * SIGKILL woke the task's pending job) is consumed by the next
+src/lkl/worker_process_run.inc:1187:                 * Stop its native projection before committing SIGKILL to
+== ELF imports kill/pthread_kill/killpg/sigqueue/thr_kill: 0000000000059c80 T thr_kill
+== ELF strings 'kern.proc': 1
+
+== K2 callers inside the PS5 ELF
+freebsd_native_memory_census defined <- no callers
+freebsd_native_memory_census_failure defined <- ['spawn_external']
+freebsd_native_tree_census defined <- ['freebsd_native_memory_census']
+freebsd_native_thread_census defined <- ['freebsd_native_tree_census']
+freebsd_native_inherited_reservation_diagnostic defined <- ['runner_zygote_preinit']
+census_tree_members defined <- ['freebsd_native_memory_census', 'freebsd_native_tree_census']
+reimage_fd_census defined <- ['guest_worker_reimage']
+freebsd_native_jit_rx_readable defined <- ['control_island_event']
+freebsd_native_jit_rx_exec defined <- ['control_island_event']
+guest_worker_native_ranges defined <- ['ext_bootstrap_root', 'ext_reserve_native', 'fiber_continue_stop_owner']
+guest_worker_projection_state defined <- ['ext_prepare_stopped_state']
+priority_readback ABSENT <- no callers
+single_threaded defined <- ['runner_zygote_preinit']
+runner_zygote_trim_once defined <- ['runner_zygote_trimmed_service']
+sigbase_repair defined <- ['runner_zygote_preinit', 'zygote_prefork_locked']
+sigbase_read_supervisor defined <- ['runner_zygote_preinit']
+sdk_mprotect defined <- ['control_island_event']
+worker_vmmap_sysctl defined <- ['guest_worker_native_ranges']
+runner_zygote_process_state ABSENT <- no callers
+
+== LOAD margins:
+build/mn/elfs/m137-92e2307f.elf: LOAD end 0x9fc001 -> next start 0xa00000: margin 16383 ok
+build/mn/elfs/m137-92e2307f.elf: LOAD end 0xe68001 -> next start 0xe6c000: margin 16383 ok

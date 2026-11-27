@@ -1,0 +1,95 @@
+From: LKL FreeBSD PS5 launch
+Subject: [PATCH] lkl: hand the released CPU to a woken sleeper
+
+lkl_cpu_put() wakes one sleeper but leaves the CPU unowned, so a host
+thread that releases and immediately reacquires it always wins.  With
+per-process external-user drivers servicing events concurrently, a driver
+looping over back-to-back syscalls starved every other driver (a busy
+thread could not take its signal job for >150 ms).  A release that wakes
+a sleeper now reserves the CPU for a woken sleeper; new arrivals queue.
+Single ownership, recursion, IRQ deferral and shutdown are unchanged.
+
+---
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+index e50ef12..1966451 100644
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -43,6 +43,13 @@ struct lkl_cpu {
+ 	bool irqs_pending;
+ 	/* no of threads waiting the CPU */
+ 	unsigned int sleepers;
++	/*
++	 * Releases that woke a sleeper and still reserve the unowned CPU for
++	 * it.  Without the reservation a host thread that releases and
++	 * immediately reacquires the CPU (a driver servicing back-to-back
++	 * external syscalls) wins every race and starves the sleepers.
++	 */
++	unsigned int handoffs;
+ 	/* no of times the current thread got the CPU */
+ 	unsigned int count;
+ 	/* current thread that owns the CPU */
+@@ -53,7 +60,7 @@ struct lkl_cpu {
+ 	struct lkl_sem *shutdown_sem;
+ } cpu;
+ 
+-static int __cpu_try_get_lock(int n)
++static int __cpu_try_get_lock(int n, bool woken)
+ {
+ 	lkl_thread_t self;
+ 
+@@ -70,6 +77,12 @@ static int __cpu_try_get_lock(int n)
+ 	if (cpu.owner && !lkl_ops->thread_equal(cpu.owner, self))
+ 		return 0;
+ 
++	if (!cpu.owner && cpu.handoffs) {
++		if (!woken)
++			return 0;
++		cpu.handoffs--;
++	}
++
+ 	cpu.owner = self;
+ 	cpu.count++;
+ 
+@@ -108,14 +121,14 @@ int lkl_cpu_get(void)
+ 	if (lkl_ops->cpu_acquire)
+ 		lkl_ops->cpu_acquire();
+ 
+-	ret = __cpu_try_get_lock(1);
++	ret = __cpu_try_get_lock(1, false);
+ 
+ 	while (ret == 0) {
+ 		cpu.sleepers++;
+ 		__cpu_try_get_unlock(ret, 0);
+ 		lkl_sched_profile_event(LKL_SCHED_PROFILE_CPU_SEM_WAIT);
+ 		lkl_ops->sem_down(cpu.sem);
+-		ret = __cpu_try_get_lock(0);
++		ret = __cpu_try_get_lock(0, true);
+ 	}
+ 
+ 	__cpu_try_get_unlock(ret, 1);
+@@ -127,7 +140,7 @@ int lkl_cpu_try_get(void)
+ {
+ 	int ret;
+ 
+-	ret = __cpu_try_get_lock(1);
++	ret = __cpu_try_get_lock(1, false);
+ 	__cpu_try_get_unlock(ret, 1);
+ 
+ 	return ret;
+@@ -194,6 +207,7 @@ retry:
+ 
+ 	if (cpu.sleepers) {
+ 		cpu.sleepers--;
++		cpu.handoffs++;
+ 		lkl_sched_profile_event(LKL_SCHED_PROFILE_CPU_SEM_POST);
+ 		lkl_ops->sem_up(cpu.sem);
+ 	}
+@@ -217,7 +231,7 @@ int lkl_cpu_try_run_irq(int irq)
+ {
+ 	int ret;
+ 
+-	ret = __cpu_try_get_lock(1);
++	ret = __cpu_try_get_lock(1, false);
+ 	if (!ret) {
+ 		set_irq_pending(irq);
+ 		cpu.irqs_pending = true;

@@ -1,0 +1,70 @@
+Diagnostics only (generic loader, nothing removed or changed otherwise): LOADER_MARK acks (never change control flow) before/after each step of the fresh bootstrap path (validate, exec page, post-resume verify, mapping contracts, preallocation, install) and around the two kernel_copyout reads of the session-loop getpid diagnostic, so a crash on a freshly restarted console names the last step it reached (R1 crash 2026-11-21: last ack session-mode, nothing after).
+
+--- a/phase3_runtime1060.c
++++ b/phase3_runtime1060.c
+@@ -743,7 +743,13 @@
+     {
+       /* Read-only evidence for the native-function-pointer cases: what sysent[20].sy_call points at and its first bytes. */
+       uint64_t tab=KERNEL_ADDRESS_DATA_BASE+g_fw1060_profile.sysent_offset,fn=0,head=0,head2=0;
+-      if(!kernel_copyout(tab+20*g_fw1060_profile.sysent_size+g_fw1060_profile.sy_call_offset,&fn,8)&&fn){
++      int diag_rc;
++      /* Fresh-path markers (patch 99z, diagnostics only: LOADER_MARK never changes control flow): a crash names the last step it reached. */
++      LOADER_MARK("diag-getpid-read-begin",tab+20*g_fw1060_profile.sysent_size+g_fw1060_profile.sy_call_offset,tab);
++      diag_rc=kernel_copyout(tab+20*g_fw1060_profile.sysent_size+g_fw1060_profile.sy_call_offset,&fn,8);
++      LOADER_MARK("diag-getpid-read-fn",fn,(uint64_t)(int64_t)diag_rc);
++      if(!diag_rc&&fn){
++        LOADER_MARK("diag-getpid-text-read-begin",fn,fn+8);
+         (void)kernel_copyout(fn,&head,8);(void)kernel_copyout(fn+8,&head2,8);
+         (void)p3phase(client,"diag-getpid-sycall",fn,fn-KERNEL_ADDRESS_TEXT_BASE);
+         (void)p3phase(client,"diag-getpid-bytes",head,head2);
+@@ -759,23 +765,45 @@
+     /* Nothing exists yet: create every prerequisite NOW, after resume. */
+     loader_bootstrap_t boot;
+     phase3_blob_view_t parsed;
++    LOADER_MARK("fresh-path-begin",cave,flat_size);
++    LOADER_MARK("fresh-validate-begin",flat_size,0);
+     if(phase3_blob_validate(flat,flat_size,&parsed)){
++      LOADER_MARK("fresh-validate-failed",15,0);
+       status=15;goto report;
+     }
++    LOADER_MARK("fresh-validate-done",parsed.header.image_size,0);
+ #ifdef PHASE3_SEGMENT_PERMISSIONS
+     g_loader_segment_view=&parsed;
+ #endif
++    LOADER_MARK("fresh-exec-page-begin",cave,0);
+     if(loader_prepare_exec_page(cave,&boot)){
++      LOADER_MARK("fresh-exec-page-failed",16,0);
+       status=16;goto report;
+     }
++    LOADER_MARK("fresh-exec-page-done",boot.page.address,(uint64_t)(int64_t)boot.exec_pipe_read);
+     page=boot.page;
+-    if(!runtime_exec1060_is_post_resume_verified(&page)||
+-       validate_mapping_contracts(client,&page)||
+-       loader_prepare_preallocation(client,cave,&boot,
+-                                    parsed.header.image_size,&pre)){
++    LOADER_MARK("fresh-verify-begin",page.address,0);
++    if(!runtime_exec1060_is_post_resume_verified(&page)){
++      LOADER_MARK("fresh-verify-failed",17,1);
+       status=17;
+     }else{
+-      status=p3_install(client,cave,&page,&pre,flat,flat_size);
++      LOADER_MARK("fresh-mapping-contracts-begin",page.address,0);
++      if(validate_mapping_contracts(client,&page)){
++        LOADER_MARK("fresh-mapping-contracts-failed",17,2);
++        status=17;
++      }else{
++        LOADER_MARK("fresh-prealloc-begin",parsed.header.image_size,0);
++        if(loader_prepare_preallocation(client,cave,&boot,
++                                        parsed.header.image_size,&pre)){
++          LOADER_MARK("fresh-prealloc-failed",17,3);
++          status=17;
++        }else{
++          LOADER_MARK("fresh-prealloc-done",pre.journal_address,0);
++          LOADER_MARK("fresh-install-begin",flat_size,0);
++          status=p3_install(client,cave,&page,&pre,flat,flat_size);
++          LOADER_MARK("fresh-install-done",(uint64_t)(int64_t)status,0);
++        }
++      }
+     }
+ #ifdef PHASE3_SESSION_LOOP
+     /* Keep the scratch page (the pipe fd stays open) for the re-inits of this boot: the bootstrap runs ONCE. */

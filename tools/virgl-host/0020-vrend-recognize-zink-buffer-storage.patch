@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000020 Mon Sep 17 00:00:00 2001
+From: WineVenus <winevenus@localhost>
+Date: Sat, 21 Nov 2026 23:20:00 +0000
+Subject: [PATCH] vrend: recognize Mesa Zink when selecting coherent buffer mappings
+
+A Zink host advertises GL_ARB_buffer_storage and implements coherent
+persistent mapping, but its GL_RENDERER begins with "zink Vulkan " and its
+nested Vulkan driver name can spell MESA in uppercase.  The renderer-name
+heuristic misses it, so the host suppresses VIRGL_CAP_ARB_BUFFER_STORAGE
+and the guest cannot expose OpenGL 4.4/4.5 despite host OpenGL 4.6.
+
+Match Zink only when GL_VENDOR is Mesa.  Keep the existing real host GL
+feature and !use_external_blob requirements and the Mesa caching policy;
+this does not advertise a capability absent from the host renderer.
+
+---
+ src/vrend/vrend_renderer.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -12779,7 +12779,12 @@ static void vrend_renderer_fill_caps_v2(int gl_ver, int gles_ver,  union virgl_caps *caps)
+ 
+    if (has_feature(feat_arb_buffer_storage) && !vrend_state.use_external_blob) {
+       const char *vendor = (const char *)glGetString(GL_VENDOR);
++      /* Zink's Vulkan driver name may say MESA rather than Mesa.  Its GL
++       * vendor is Mesa and its GL buffer mappings obey the same coherent
++       * persistent-storage contract as the other Mesa renderers below. */
++      bool mesa_zink = strcmp(vendor, "Mesa") == 0 &&
++                       strncmp(renderer, "zink Vulkan ", sizeof("zink Vulkan ") - 1) == 0;
+       bool is_mesa = ((strstr(renderer, "Mesa") != NULL) || (strstr(renderer, "DRM") != NULL) ||
+-                      (strstr(renderer, "llvmpipe") != NULL));
++                      (strstr(renderer, "llvmpipe") != NULL) || mesa_zink);
+       /*
+        * Intel GPUs (aside from Atom, which doesn't expose GL4.5) are cache-coherent.
+-- 
+2.45.1

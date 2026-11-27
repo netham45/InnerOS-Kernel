@@ -1,0 +1,59 @@
+{
+  "blob_path_on_console": "/data/module-loader/phase3_hello.blob",
+  "cflags_extra": [
+    "-DPHASE3_ACK_CHANNEL",
+    "-DPHASE3_SEGMENT_PERMISSIONS",
+    "-DPHASE3_CORE_MODE"
+  ],
+  "elf": "module_loader.elf",
+  "elf_sha256": "ca54855584ff6a0a7a7f70f0586fcc4717be7fbb37a9e222ab23eb38da010a87",
+  "elf_size": 278160,
+  "knobs": [
+    "PHASE3_ACK_CHANNEL",
+    "PHASE3_CORE_MODE",
+    "PHASE3_SEGMENT_PERMISSIONS"
+  ],
+  "label": "core",
+  "loader_lock_sha256": "125e2806845763606471bd9d8c92187955c9a52edc1a67d976dc66b7f268cd40",
+  "patches": [
+    {
+      "name": "standalone-00-build-knobs.patch",
+      "sha256": "51b72aad9dc9a4e209e589bec45afa9cacc6b086ff3fff21628474dd8ef6106a"
+    },
+    {
+      "name": "standalone-10-ack-channel.patch",
+      "sha256": "6b4ca1450904d20d9e71287e216f0ae74ab37fb2ff6c00a1733b5a5bded99e0e"
+    },
+    {
+      "name": "standalone-30-segment-permissions.patch",
+      "sha256": "12cffdf4ab0b0c0fba4b8afd614801954177507ba9bebc0f04241e4533a16205"
+    },
+    {
+      "name": "standalone-40-core-mode.patch",
+      "sha256": "1429300d944fdcbd0ea5d0250155c17b5f5e90b08a1f21a2ab2de47ff02fd598"
+    }
+  ],
+  "repo_inputs": {},
+  "reproducible": {
+    "identical": true,
+    "second_build_dir": "repro/src (different path, same debug-prefix-map)",
+    "second_build_sha256": "ca54855584ff6a0a7a7f70f0586fcc4717be7fbb37a9e222ab23eb38da010a87"
+  },
+  "sections": {
+    ".data": "aed5982ffd819be46abece1ca7552ce43cf67a2eabdaed2c896368276282e680",
+    ".data.rel.ro": "8d96bd16d36dd8b3e0dc02ac4e333bfb8cf9819e779d23e5f2c88816e72cb772",
+    ".dynstr": "1f105bc269bb45b77587e432c8658f73a0fd259dd20050e56838f0e533b5589a",
+    ".dynsym": "e2c4aafbcaa11ae303ce2559aaddfa9796dd80fec16309209c089e6f2395a1ff",
+    ".rela.dyn": "bd294bc28598be6b0e6d03ee6ed5d35164d3390857e2044ad735ca38941b3d7a",
+    ".rodata": "3bbce278488e12f50bcd40f7f56a531d8c9966c684bb562360a0d92b40f54740",
+    ".text": "a2a202d3bcb783a0593dad86aae5d8b51bfc6c5aad268fc03a6d2f176178f588"
+  },
+  "sha256sums_file_sha256": "cd753d4dbd176a20b216c57c29e2470179d9c701e2c69ba64927df5db84cb038",
+  "source_state": "9630b66f71540cd24bf38c1582edc1bf248841328b1ccff080e890f260e1c1f5",
+  "toolchain": {
+    "compiler": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+    "kind": "sdk-host",
+    "sdk_sha256": "4d06eab777bb135705b5a6816688c9132efb246093fe606ac488ab6cf65ca5b0",
+    "sdk_tag": "v0.44"
+  }
+}

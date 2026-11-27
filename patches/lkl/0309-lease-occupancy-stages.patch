@@ -1,0 +1,430 @@
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index 5bdb109..e8105cf 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -64,7 +64,7 @@ LKL_ENTRY_POINTS := lkl_start_kernel lkl_sys_halt lkl_syscall lkl_trigger_irq \
+ 	lkl_cpu_acct_ext_other_sites lkl_cpu_acct_syscall_steps \
+ 	lkl_cpu_acct_switch_steps lkl_cpu_acct_clock_snapshot \
+ 	lkl_cpu_acct_runs_snapshot lkl_cpu_acct_holdhist_snapshot \
+-	lkl_cpu_acct_phases_snapshot \
++	lkl_cpu_acct_phases_snapshot lkl_cpu_acct_ext_runs \
+ 	lkl_external_task_claim_init \
+ 	lkl_external_task_bind lkl_external_task_bind_diagnostic \
+ 	lkl_external_task_try_bind lkl_external_task_unbind \
+diff --git a/arch/lkl/include/asm/cpu_acct.h b/arch/lkl/include/asm/cpu_acct.h
+index 1569f24..1228591 100644
+--- a/arch/lkl/include/asm/cpu_acct.h
++++ b/arch/lkl/include/asm/cpu_acct.h
+@@ -172,11 +172,16 @@ int lkl_cpu_acct_switch_steps(struct lkl_cpu_acct_switch *out);
+  * external-task syscall, or one of the classes below.  run_tsc[key] is the
+  * exclusive on-CPU time (sleeps excluded), segs[key] the number of slices.
+  */
+-#define LKL_CPU_ACCT_KEYS 516
++#define LKL_CPU_ACCT_KEYS 520
+ #define LKL_CPU_ACCT_KEY_FAULT 512	/* fault / projection / resume entries */
+ #define LKL_CPU_ACCT_KEY_EXTOTHER 513	/* bind/import/export/other entries */
+ #define LKL_CPU_ACCT_KEY_KTHREAD 514	/* kernel threads */
+ #define LKL_CPU_ACCT_KEY_IDLE 515	/* idle task */
++/* Stages of a syscall/fault entry's lease hold, in order (keys, not tasks). */
++#define LKL_CPU_ACCT_KEY_BIND 516	/* lease acquired -> task bound/switched in */
++#define LKL_CPU_ACCT_KEY_IMPORT 517	/* xstate/regs import -> body entered */
++#define LKL_CPU_ACCT_KEY_EXPORT 518	/* body returned -> signals/xstate/flush */
++#define LKL_CPU_ACCT_KEY_UNBIND 519	/* unbind -> lease release */
+ struct lkl_cpu_acct_runs {
+ 	u64 version;
+ 	u64 run_tsc[LKL_CPU_ACCT_KEYS];
+@@ -241,7 +246,25 @@ int lkl_cpu_acct_phases_snapshot(struct lkl_cpu_acct_phases *out);
+ u64 lkl_cpu_acct_off_total(void);
+ void lkl_cpu_acct_ph_add(unsigned int ph, u64 wall, u64 off);
+ /* Charge the lease owner's time slice since the last slice to @prev. */
+-void lkl_cpu_acct_seg_switch(struct task_struct *prev, u64 now);
++void lkl_cpu_acct_seg_switch(struct task_struct *prev, u64 now, int override);
++/*
++ * Close the lease slice at @now charging it to @task's current key, then
++ * switch @task to stage @key: the elapsed stage is accounted exactly even if
++ * the hold never switched tasks.  @now is a TSC reading the caller has.
++ */
++void lkl_cpu_acct_stage(struct task_struct *task, unsigned int key, u64 now);
++/*
++ * Kind of entry that took the current hold: 0 syscall, 1 fault, 2 other or
++ * none declared (see lkl_cpu_acct_hint()).
++ */
++int lkl_cpu_acct_entry_kind(void);
++/*
++ * EXT_OTHER-keyed slices by acquirer site (same layout as the 0303 site
++ * table, holds = slices, held_tsc = on-CPU cycles): who the generic external
++ * entries are that the lease spends time in.  *base = &lkl_cpu_get.
++ */
++int lkl_cpu_acct_ext_runs(struct lkl_cpu_acct_site *out, unsigned int max,
++			  unsigned long *base);
+ 
+ /* End phase @ph at now and start the next one: t/o are the running marks. */
+ #define LKL_ACCT_PH_BEGIN(t, o) do { \
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+index 73f469f..0eaebe9 100644
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -174,6 +174,8 @@ static unsigned int lkl_cpu_acct_wait_bucket(unsigned int waiters)
+  * is the start of the current slice (set at hold begin and at every task
+  * switch), written under the lease like everything below.
+  */
++#define LKL_CPU_ACCT_SITE_SLOTS 128	/* power of two */
++#define LKL_CPU_ACCT_SITE_PROBES 8
+ static struct lkl_cpu_acct_runs cpu_acct_runs = { .version = 1 };
+ static struct lkl_cpu_acct_holdhist cpu_acct_hist = { .version = 1 };
+ static struct lkl_cpu_acct_phases cpu_acct_phases = { .version = 1 };
+@@ -193,24 +195,53 @@ static unsigned int lkl_cpu_acct_task_key(struct task_struct *task)
+ 	return LKL_CPU_ACCT_KEY_EXTOTHER;
+ }
+ 
+-static void lkl_cpu_acct_seg_close(struct task_struct *task, u64 now)
+-{
+-	unsigned int key = lkl_cpu_acct_task_key(task);
++static void lkl_cpu_acct_ext_run_add(u64 cycles);
+ 
++static void lkl_cpu_acct_seg_close_key(unsigned int key, u64 now)
++{
+ 	if (cpu_acct_seg_start && now > cpu_acct_seg_start) {
+-		cpu_acct_runs.run_tsc[key] += now - cpu_acct_seg_start;
++		u64 delta = now - cpu_acct_seg_start;
++
++		cpu_acct_runs.run_tsc[key] += delta;
+ 		cpu_acct_runs.segs[key]++;
++		if (key == LKL_CPU_ACCT_KEY_EXTOTHER)
++			lkl_cpu_acct_ext_run_add(delta);
+ 	}
+ 	cpu_acct_seg_start = now;
+ }
+ 
+-void lkl_cpu_acct_seg_switch(struct task_struct *prev, u64 now)
++static void lkl_cpu_acct_seg_close(struct task_struct *task, u64 now)
++{
++	lkl_cpu_acct_seg_close_key(lkl_cpu_acct_task_key(task), now);
++}
++
++void lkl_cpu_acct_seg_switch(struct task_struct *prev, u64 now, int override)
+ {
+-	lkl_cpu_acct_seg_close(prev, now);
++	if (override >= 0)
++		lkl_cpu_acct_seg_close_key(override, now);
++	else
++		lkl_cpu_acct_seg_close(prev, now);
+ 	cpu_acct_hold_switches++;
+ 	cpu_acct_hist.switches++;
+ }
+ 
++void lkl_cpu_acct_stage(struct task_struct *task, unsigned int key, u64 now)
++{
++	lkl_cpu_acct_seg_close(task, now);
++	task->thread.acct_key = key + 1;
++}
++
++int lkl_cpu_acct_entry_kind(void)
++{
++	unsigned int hint = cpu.acct_hint;
++
++	if (hint == LKL_CPU_ACCT_HOLD_SYSCALL + 1)
++		return 0;
++	if (hint == LKL_CPU_ACCT_HOLD_FAULT + 1)
++		return 1;
++	return 2;
++}
++
+ u64 lkl_cpu_acct_off_total(void)
+ {
+ 	return current->thread.acct_off_total;
+@@ -249,8 +280,6 @@ static void lkl_cpu_acct_hold_begin(void)
+  * pc - &lkl_cpu_get (the base returned by lkl_cpu_acct_ext_other_sites())
+  * against the symbol of lkl_cpu_get.
+  */
+-#define LKL_CPU_ACCT_SITE_SLOTS 128	/* power of two */
+-#define LKL_CPU_ACCT_SITE_PROBES 8
+ static struct lkl_cpu_acct_site cpu_acct_sites[LKL_CPU_ACCT_SITE_SLOTS];
+ static struct lkl_cpu_acct_site cpu_acct_site_overflow;
+ 
+@@ -278,6 +307,35 @@ add:
+ 	site->held_tsc += cycles;
+ }
+ 
++/* EXT_OTHER-keyed slices by the acquirer site of their hold. */
++static struct lkl_cpu_acct_site cpu_acct_ext_runs_tab[LKL_CPU_ACCT_SITE_SLOTS];
++static struct lkl_cpu_acct_site cpu_acct_ext_runs_overflow;
++
++static void lkl_cpu_acct_ext_run_add(u64 cycles)
++{
++	unsigned long pc = cpu.acct_pc, caller = cpu.acct_caller_pc;
++	unsigned int hash = hash_64((u64)pc * 31 + caller, 7);
++	struct lkl_cpu_acct_site *site;
++	unsigned int i;
++
++	for (i = 0; i < LKL_CPU_ACCT_SITE_PROBES; i++) {
++		site = &cpu_acct_ext_runs_tab[(hash + i) &
++					      (LKL_CPU_ACCT_SITE_SLOTS - 1)];
++		if (!site->holds) {
++			site->pc = pc;
++			site->caller_pc = caller;
++			goto add;
++		}
++		if (site->pc == pc && site->caller_pc == caller)
++			goto add;
++	}
++	site = &cpu_acct_ext_runs_overflow;
++	site->pc = site->caller_pc = ~0UL;
++add:
++	site->holds++;
++	site->held_tsc += cycles;
++}
++
+ static unsigned int lkl_cpu_acct_hold_kind(void)
+ {
+ 	if (cpu.acct_hint)
+@@ -309,6 +367,7 @@ static void lkl_cpu_acct_hold_end(void)
+ 	cpu_acct_hist.count[kind][bucket]++;
+ 	cpu_acct_hist.tsc[kind][bucket] += held;
+ 	lkl_cpu_acct_seg_close(current, now);
++	current->thread.acct_key = 0;
+ 	cpu_acct.holds[kind]++;
+ 	cpu_acct.held_tsc[kind] += held;
+ 	if (kind == LKL_CPU_ACCT_HOLD_EXT_OTHER)
+@@ -671,6 +730,36 @@ int lkl_cpu_acct_phases_snapshot(struct lkl_cpu_acct_phases *out)
+ 	return lkl_cpu_acct_copy(&cpu_acct_phases, out, sizeof(*out));
+ }
+ 
++int lkl_cpu_acct_ext_runs(struct lkl_cpu_acct_site *out, unsigned int max,
++			  unsigned long *base)
++{
++	unsigned int i, n = 0;
++
++	if (!out || !base)
++		return -EINVAL;
++	*base = (unsigned long)&lkl_cpu_get;
++	for (i = 0; i < LKL_CPU_ACCT_SITE_SLOTS && n < max; i++) {
++		const struct lkl_cpu_acct_site *site = &cpu_acct_ext_runs_tab[i];
++		u64 slices = READ_ONCE(site->holds);
++
++		if (!slices)
++			continue;
++		out[n].pc = READ_ONCE(site->pc);
++		out[n].caller_pc = READ_ONCE(site->caller_pc);
++		out[n].holds = slices;
++		out[n].held_tsc = READ_ONCE(site->held_tsc);
++		n++;
++	}
++	if (n < max && READ_ONCE(cpu_acct_ext_runs_overflow.holds)) {
++		out[n].pc = ~0UL;
++		out[n].caller_pc = ~0UL;
++		out[n].holds = READ_ONCE(cpu_acct_ext_runs_overflow.holds);
++		out[n].held_tsc = READ_ONCE(cpu_acct_ext_runs_overflow.held_tsc);
++		n++;
++	}
++	return n;
++}
++
+ /*
+  * Copy up to @max EXT_OTHER acquirer sites (unordered; the overflow site, if
+  * any, last) and return how many.  *@base is the address of lkl_cpu_get():
+diff --git a/arch/lkl/kernel/ext_user/entry.c b/arch/lkl/kernel/ext_user/entry.c
+index b5ca8a7..6301586 100644
+--- a/arch/lkl/kernel/ext_user/entry.c
++++ b/arch/lkl/kernel/ext_user/entry.c
+@@ -268,7 +268,6 @@ static void lkl_ext_user_end_cpu_held(struct lkl_external_task *handle)
+ 	if (task) {
+ 		task->thread.ext_user_active = false;
+ 		task->thread.ext_user_task = NULL;
+-		task->thread.acct_key = 0;
+ 	}
+ }
+ 
+@@ -292,6 +291,8 @@ static __always_inline void lkl_ext_acct_step_begin(u64 *step)
+ 		step[0] = lkl_cpu_acct_acquired_tsc();
+ 		step[1] = lkl_cpu_acct_tsc();
+ 		step[4] = 0;
++		/* The bind stage ends here; import runs until the body. */
++		lkl_cpu_acct_stage(current, LKL_CPU_ACCT_KEY_IMPORT, step[1]);
+ 	}
+ }
+ 
+@@ -322,7 +323,8 @@ int lkl_ext_user_begin_acct(struct lkl_external_task *handle,
+ 	if (kind == LKL_CPU_ACCT_HOLD_SYSCALL)
+ 		lkl_ext_acct_step_begin(lkl_external_task_acct_steps_slot(handle));
+ 	else if (kind == LKL_CPU_ACCT_HOLD_FAULT)
+-		LKL_CPU_ACCT_SET_KEY(current, LKL_CPU_ACCT_KEY_FAULT);
++		lkl_cpu_acct_stage(current, LKL_CPU_ACCT_KEY_FAULT,
++				   lkl_cpu_acct_tsc());
+ 	stamps = lkl_external_task_acct_slot(handle);
+ 	if (stamps) {
+ 		stamps->enter_tsc = enter;
+@@ -655,6 +657,7 @@ static void lkl_ext_run_guarded(void)
+ 	struct lkl_ext_user_regs *regs = thread->ext_user_regs;
+ 	struct pt_regs *ptregs = &thread->regs;
+ 	unsigned long nr;
++	unsigned int acct_nr;
+ 	long action;
+ 
+ 	u64 *step = thread->ext_user_is_syscall ?
+@@ -667,18 +670,23 @@ static void lkl_ext_run_guarded(void)
+ 		step[2] = lkl_cpu_acct_tsc();
+ 	if (thread->ext_user_is_syscall) {
+ 		nr = regs->rax;
+-		LKL_CPU_ACCT_SET_KEY(current, nr < 512 ? (unsigned int)nr : 511U);
++		acct_nr = nr < 512 ? (unsigned int)nr : 511U;
+ 		ptregs->orig_ax = nr;
+ 		lkl_kobs_syscall_attempt(ptregs->orig_ax);
+ 		ptregs->ax = -ENOSYS;
+ 		nr = lkl_ext_ptrace_seccomp_audit_enter(ptregs);
+ 		if ((long)nr != -1) {
+ 			lkl_ext_shared_sync_boundary(nr, ptregs);
+-			if (step)
++			if (step) {
+ 				step[3] = lkl_cpu_acct_tsc();
++				lkl_cpu_acct_stage(current, acct_nr, step[3]);
++			}
+ 			ptregs->ax = lkl_ext_invoke(ptregs, nr);
+-			if (step)
++			if (step) {
+ 				step[4] = lkl_cpu_acct_tsc();
++				lkl_cpu_acct_stage(current,
++					LKL_CPU_ACCT_KEY_EXPORT, step[4]);
++			}
+ 		} else {
+ 			lkl_kobs_syscall_rejected();
+ 		}
+@@ -732,6 +740,7 @@ long lkl_ext_user_syscall(struct lkl_external_task *handle,
+ 	step = lkl_external_task_acct_steps_slot(handle);
+ 	if (step) {
+ 		step[5] = lkl_cpu_acct_tsc();
++		lkl_cpu_acct_stage(current, LKL_CPU_ACCT_KEY_UNBIND, step[5]);
+ 		lkl_cpu_acct_steps_commit(step, step[5]);
+ 	}
+ 	lkl_ext_user_end_acct(handle);
+@@ -772,7 +781,7 @@ long lkl_ext_user_resume_chained(struct lkl_external_task *handle,
+ 	if (ret)
+ 		return ret;
+ 	lkl_cpu_acct_hint(LKL_CPU_ACCT_HOLD_FAULT);
+-	LKL_CPU_ACCT_SET_KEY(current, LKL_CPU_ACCT_KEY_FAULT);
++	lkl_cpu_acct_stage(current, LKL_CPU_ACCT_KEY_FAULT, lkl_cpu_acct_tsc());
+ 	ret = lkl_ext_run(handle, regs, false);
+ 	lkl_ext_user_end_acct(handle);
+ 	return ret;
+@@ -826,7 +835,8 @@ long lkl_ext_user_stop_cpu_held(struct lkl_external_task *handle,
+ 	step = fault ? NULL : lkl_external_task_acct_steps_slot(handle);
+ 	lkl_ext_acct_step_begin(step);
+ 	if (fault)
+-		LKL_CPU_ACCT_SET_KEY(task, LKL_CPU_ACCT_KEY_FAULT);
++		lkl_cpu_acct_stage(task, LKL_CPU_ACCT_KEY_FAULT,
++				   lkl_cpu_acct_tsc());
+ 	task->thread.xstate.size = xstate_in->size;
+ 	task->thread.xstate.reserved = xstate_in->reserved;
+ 	task->thread.xstate.xfeatures = xstate_in->xfeatures;
+@@ -853,8 +863,10 @@ long lkl_ext_user_stop_cpu_held(struct lkl_external_task *handle,
+ 	task->thread.ext_user_signal_deliveries = 0;
+ 	task->thread.ext_user_signal_returns = 0;
+ 	lkl_ext_user_end_cpu_held(handle);
+-	if (step)
++	if (step) {
+ 		step[5] = lkl_cpu_acct_tsc();
++		lkl_cpu_acct_stage(task, LKL_CPU_ACCT_KEY_UNBIND, step[5]);
++	}
+ 	return action;
+ }
+ 
+diff --git a/arch/lkl/kernel/threads.c b/arch/lkl/kernel/threads.c
+index 8cf1e32..f4fd527 100644
+--- a/arch/lkl/kernel/threads.c
++++ b/arch/lkl/kernel/threads.c
+@@ -159,6 +159,8 @@ void lkl_handle_fiber_result(struct task_struct *selected)
+ 
+ /* __switch_to's entry / pre-jump stamps of the switch in flight (lease held). */
+ static u64 acct_sw_enter, acct_sw_exit;
++/* A syscall/fault entry is binding its task: its switch slice is bind time. */
++static bool acct_bind;
+ 
+ struct task_struct *__switch_to(struct task_struct *prev,
+ 				struct task_struct *next)
+@@ -181,7 +183,8 @@ struct task_struct *__switch_to(struct task_struct *prev,
+ 	acct_sw_enter = lkl_cpu_acct_tsc();
+ 	acct_sw_exit = 0;
+ 	/* Charge the outgoing task's lease slice; track off-CPU time. */
+-	lkl_cpu_acct_seg_switch(prev, acct_sw_enter);
++	lkl_cpu_acct_seg_switch(prev, acct_sw_enter,
++				acct_bind ? LKL_CPU_ACCT_KEY_BIND : -1);
+ 	prev->thread.acct_off_start = acct_sw_enter;
+ 	if (next->thread.acct_off_start) {
+ 		next->thread.acct_off_total +=
+@@ -289,17 +292,23 @@ void switch_to_host_task(struct task_struct *task)
+ 	struct task_struct *selected;
+ 	u64 woke, scheduled, start;
+ 	unsigned int path;
++	bool entry;
+ 
+ 	if (WARN_ON(!test_tsk_thread_flag(task, TIF_HOST_THREAD)))
+ 		return;
+ 
+ 	task_thread_info(task)->tid = lkl_ops->thread_self();
++	/* Syscall/fault entries: the time up to here is their bind stage. */
++	entry = lkl_cpu_acct_entry_kind() != 2;
+ 
+ 	if (current == task) {
+ 		acct_switch.count[0]++;
++		if (entry)
++			task->thread.acct_key = LKL_CPU_ACCT_KEY_BIND + 1;
+ 		return;
+ 	}
+ 
++	acct_bind = entry;
+ 	start = lkl_cpu_acct_tsc();
+ 	if (READ_ONCE(task->__state) == TASK_NEW)
+ 		wake_up_new_task(task);
+@@ -317,6 +326,9 @@ void switch_to_host_task(struct task_struct *task)
+ 		lkl_ops->sem_down(task_thread_info(task)->sched_sem);
+ 	}
+ 	scheduled = lkl_cpu_acct_tsc();
++	acct_bind = false;
++	if (entry)
++		task->thread.acct_key = LKL_CPU_ACCT_KEY_BIND + 1;
+ 	schedule_tail(abs_prev);
+ 	acct_switch.count[path]++;
+ 	acct_switch.wake_tsc[path] += woke - start;
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index 6e7b30c..ddacc2c 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -362,11 +362,19 @@ int lkl_cpu_acct_clock_snapshot(struct lkl_cpu_acct_clock *out);
+  * syscall entry is charged to KEY_EXTOTHER.
+  */
+ #define LKL_CPU_ACCT_HOLD_PROF_DECLARED_BY_KERNEL 1
+-#define LKL_CPU_ACCT_KEYS 516
++#define LKL_CPU_ACCT_KEYS 520
+ #define LKL_CPU_ACCT_KEY_FAULT 512
+ #define LKL_CPU_ACCT_KEY_EXTOTHER 513
+ #define LKL_CPU_ACCT_KEY_KTHREAD 514
+ #define LKL_CPU_ACCT_KEY_IDLE 515
++/* Stages of a syscall/fault entry's hold: bind (lease acquired -> task bound
++ * and switched in), import (xstate/regs import -> body entered), export (body
++ * returned -> signals/xstate exported, projection flush), unbind (-> lease
++ * release).  Faults use KEY_FAULT for everything after bind. */
++#define LKL_CPU_ACCT_KEY_BIND 516
++#define LKL_CPU_ACCT_KEY_IMPORT 517
++#define LKL_CPU_ACCT_KEY_EXPORT 518
++#define LKL_CPU_ACCT_KEY_UNBIND 519
+ struct lkl_cpu_acct_runs {
+ 	uint64_t version;	/* 1 */
+ 	uint64_t run_tsc[LKL_CPU_ACCT_KEYS];
+@@ -374,6 +382,17 @@ struct lkl_cpu_acct_runs {
+ };
+ int lkl_cpu_acct_runs_snapshot(struct lkl_cpu_acct_runs *out);
+ 
++/*
++ * Slices charged to KEY_EXTOTHER (generic external-task entries: clone, exec,
++ * wait, file/mapping ops, projection maintenance...), by the acquirer site of
++ * the hold (struct lkl_cpu_acct_site as for lkl_cpu_acct_ext_other_sites():
++ * pc/caller_pc relative to *base = &lkl_cpu_get; holds = slices, held_tsc =
++ * on-CPU cycles).  Returns the entry count.
++ */
++#define LKL_CPU_ACCT_EXT_RUNS_DECLARED_BY_KERNEL 1
++int lkl_cpu_acct_ext_runs(struct lkl_cpu_acct_site *out, unsigned int max,
++			  unsigned long *base);
++
+ /*
+  * Hold duration histogram per hold kind (0 syscall, 1 fault, 2 ext_other,
+  * 3 irq, 4 kthread, 5 idle): bucket b counts holds whose cycle count has b

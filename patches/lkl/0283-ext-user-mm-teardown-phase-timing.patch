@@ -1,0 +1,84 @@
+diff --git a/mm/mmap.c b/mm/mmap.c
+--- a/mm/mmap.c
++++ b/mm/mmap.c
+@@ -56,3 +56,5 @@
+ #ifdef CONFIG_LKL_EXT_USER
+ #include <asm/ext_user_mm.h>
++#include <linux/ktime.h>
++#include <linux/ratelimit.h>
+ #endif
+@@ -1986,11 +1988,22 @@ void exit_mmap(struct mm_struct *mm)
+ {
+ 	struct mmu_gather tlb;
+ 	struct vm_area_struct *vma;
+ 	unsigned long nr_accounted = 0;
+ 	VMA_ITERATOR(vmi, mm, 0);
+ 	int count = 0;
++#ifdef CONFIG_LKL_EXT_USER
++	static atomic_t slow_mm_count = ATOMIC_INIT(0);
++	static DEFINE_RATELIMIT_STATE(slow_mm_limit, HZ, 1);
++	bool profile = lkl_ext_user_mm_managed(mm);
++	u64 started = profile ? ktime_get_ns() : 0;
++	u64 released = 0, unmapped = 0, tables_freed = 0;
++#endif
+ 
+ 	/* mm's last user has gone, and its about to be pulled down */
+ 	mmu_notifier_release(mm);
++#ifdef CONFIG_LKL_EXT_USER
++	if (profile)
++		released = ktime_get_ns();
++#endif
+ 
+ 	mmap_read_lock(mm);
+@@ -2000,6 +2013,10 @@ void exit_mmap(struct mm_struct *mm)
+ 	vma = vma_next(&vmi);
+ 	if (!vma || unlikely(xa_is_zero(vma))) {
+ 		/* Can happen if dup_mmap() received an OOM */
++#ifdef CONFIG_LKL_EXT_USER
++		if (profile)
++			unmapped = tables_freed = ktime_get_ns();
++#endif
+ 		mmap_read_unlock(mm);
+ 		mmap_write_lock(mm);
+ 		goto destroy;
+@@ -2011,5 +2028,9 @@ void exit_mmap(struct mm_struct *mm)
+ 	/* update_hiwater_rss(mm) here? but nobody should be looking */
+ 	/* Use ULONG_MAX here to ensure all VMAs in the mm are unmapped */
+ 	unmap_vmas(&tlb, &vmi.mas, vma, 0, ULONG_MAX, ULONG_MAX, false);
+ 	mmap_read_unlock(mm);
++#ifdef CONFIG_LKL_EXT_USER
++	if (profile)
++		unmapped = ktime_get_ns();
++#endif
+ 
+@@ -2023,5 +2044,9 @@ void exit_mmap(struct mm_struct *mm)
+ 	vma_iter_set(&vmi, vma->vm_end);
+ 	free_pgtables(&tlb, &vmi.mas, vma, FIRST_USER_ADDRESS,
+ 		      USER_PGTABLES_CEILING, true);
+ 	tlb_finish_mmu(&tlb);
++#ifdef CONFIG_LKL_EXT_USER
++	if (profile)
++		tables_freed = ktime_get_ns();
++#endif
+ 
+@@ -2046,4 +2071,20 @@ destroy:
+ 	__mt_destroy(&mm->mm_mt);
+ 	mmap_write_unlock(mm);
+ 	vm_unacct_memory(nr_accounted);
++#ifdef CONFIG_LKL_EXT_USER
++	if (profile) {
++		u64 finished = ktime_get_ns();
++
++		if (finished - started > 10 * NSEC_PER_MSEC &&
++		    (atomic_inc_return(&slow_mm_count) <= 64 ||
++		     __ratelimit(&slow_mm_limit)))
++			pr_info("ext_user_mm_teardown_latency pid=%d mm=%px total_ns=%llu release_ns=%llu unmap_ns=%llu pgtables_ns=%llu vmas_ns=%llu\n",
++				task_pid_vnr(current), mm,
++				(unsigned long long)(finished - started),
++				(unsigned long long)(released - started),
++				(unsigned long long)(unmapped - released),
++				(unsigned long long)(tables_freed - unmapped),
++				(unsigned long long)(finished - tables_freed));
++	}
++#endif
+ }

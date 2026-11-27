@@ -1,0 +1,53 @@
+diff --git a/arch/lkl/include/asm/ext_user.h b/arch/lkl/include/asm/ext_user.h
+--- a/arch/lkl/include/asm/ext_user.h
++++ b/arch/lkl/include/asm/ext_user.h
+@@ -70,6 +70,7 @@ enum lkl_ext_user_action {
+ 	LKL_EXT_USER_NEW_THREAD = 3,
+ 	LKL_EXT_USER_FORK_CHILD = 4,
+ 	LKL_EXT_USER_DEFER_REHOME = 5,
++	LKL_EXT_USER_DEFER_PROJECTION = 6,
+ };
+ 
+ /* LKL_EXT_USER_EXIT lifecycle flags. */
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -2045,5 +2045,8 @@ int lkl_ext_user_flush_mm(struct mm_struct *mm)
+ 	error = lkl_ext_user_project_ops(mm, context->pending,
+ 		context->pending_count);
++	/* A stopped fault retries once native maintenance frees the barrier. */
++	if (error == -EAGAIN)
++		return error;
+ 	if (error)
+ 		return lkl_ext_user_fail_mm(mm, error);
+ 	context->pending_count = 0;
+@@ -4568,7 +4571,9 @@ static long lkl_ext_user_fault_batch_common(
+ 	if ((error == LKL_EXT_USER_PFN_OUTSIDE_RAM ||
+ 	     error == -EOPNOTSUPP) &&
+ 	    !mm->context.ext_user->failed)
+ 		result = lkl_ext_user_fault_signal(task, SIGBUS, BUS_ADRERR,
+ 			addresses[i], error_codes[i]);
++	else if (error == -EAGAIN && !mm->context.ext_user->failed)
++		result = LKL_EXT_USER_DEFER_PROJECTION;
+ 	else if (error && !mm->context.ext_user->failed)
+ 		result = lkl_ext_user_fail_mm(mm, error);
+@@ -4751,5 +4756,7 @@ project:
+ 		result = native_retry ? -EFAULT :
+ 			lkl_ext_user_fault_signal(task, SIGSEGV, signal_code,
+ 				address, signal_error_code);
++	else if (error == -EAGAIN && !mm->context.ext_user->failed)
++		result = LKL_EXT_USER_DEFER_PROJECTION;
+ 	else
+ 		result = error ? error : LKL_EXT_USER_RESUME;
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -36,6 +36,7 @@ enum lkl_ext_user_action {
+ 	LKL_EXT_USER_EXEC_IMAGE_READY = 2,
+ 	LKL_EXT_USER_NEW_THREAD = 3,
+ 	LKL_EXT_USER_FORK_CHILD = 4,
+ 	LKL_EXT_USER_DEFER_REHOME = 5,
++	LKL_EXT_USER_DEFER_PROJECTION = 6,
+ };
+
+ /* LKL_EXT_USER_EXIT lifecycle flags. */

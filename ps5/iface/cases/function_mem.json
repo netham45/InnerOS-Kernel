@@ -1,0 +1,903 @@
+{
+  "schema_version": 1,
+  "firmware": "10.60",
+  "family": "function_mem",
+  "proof_scope": "Eligible owned-resource smoke fixtures only; zero console executions. Unbound prerequisites remain explicitly blocked, never fabricated passes.",
+  "cases": [
+    {
+      "id": "kimports.copyin",
+      "kind": "function",
+      "native_fixture": "ps5/iface/families/function_mem.h:ps5_mem_copy_bounds_fixture; native reference kmod/lkl_ifacetest/iface_loader.c:check_copy",
+      "binding": {
+        "id": "kimports.copyin",
+        "address": "0x28e4d0",
+        "address_space": "text",
+        "function": "copyin",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "const void *",
+            "void *",
+            "size_t"
+          ],
+          "variadic": false,
+          "c": "int copyin(const void *, void *, size_t);"
+        }
+      },
+      "invariant": "UINT64_MAX non-user range is rejected by the proven bounds/overflow path with EFAULT; owned kernel bytes and guards remain unchanged.",
+      "setup": "Create guarded automatic kernel buffer and use only static non-user range UINT64_MAX,length=1. This smoke test does not exercise valid user copying, process copy gates, or deliberately faulting low-user mappings.",
+      "cleanup": "Automatic buffer lifetime. Bounds rejection is before user access; no fault injection, scratch mutation, or callback.",
+      "execution": "call",
+      "macro": "PS5_CASE_KIMPORTS_COPYIN",
+      "smoke_scope": "Main-authorized independently asserted owned-resource smoke test, not the native isolated stress/fault-injection fixture.",
+      "supporting_bindings": [
+        "kimports.copyin",
+        "kimports.copyout",
+        "kimports.copyinstr"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "kimports.copyinstr",
+      "kind": "function",
+      "native_fixture": "ps5/iface/families/function_mem.h:ps5_mem_copy_bounds_fixture; native reference kmod/lkl_ifacetest/iface_loader.c:check_copy",
+      "binding": {
+        "id": "kimports.copyinstr",
+        "address": "0x28ea70",
+        "address_space": "text",
+        "function": "copyinstr",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "const void *",
+            "void *",
+            "size_t",
+            "size_t *"
+          ],
+          "variadic": false,
+          "c": "int copyinstr(const void *, void *, size_t, size_t *);"
+        }
+      },
+      "invariant": "UINT64_MAX non-user range is rejected by the proven bounds/overflow path with EFAULT; owned kernel bytes and guards remain unchanged.",
+      "setup": "Create guarded automatic kernel buffer and use only static non-user range UINT64_MAX,length=1. This smoke test does not exercise valid user copying, process copy gates, or deliberately faulting low-user mappings.",
+      "cleanup": "Automatic buffer lifetime. Bounds rejection is before user access; no fault injection, scratch mutation, or callback.",
+      "execution": "call",
+      "macro": "PS5_CASE_KIMPORTS_COPYINSTR",
+      "smoke_scope": "Main-authorized independently asserted owned-resource smoke test, not the native isolated stress/fault-injection fixture.",
+      "supporting_bindings": [
+        "kimports.copyin",
+        "kimports.copyout",
+        "kimports.copyinstr"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "kimports.copyout",
+      "kind": "function",
+      "native_fixture": "ps5/iface/families/function_mem.h:ps5_mem_copy_bounds_fixture; native reference kmod/lkl_ifacetest/iface_loader.c:check_copy",
+      "binding": {
+        "id": "kimports.copyout",
+        "address": "0x28e420",
+        "address_space": "text",
+        "function": "copyout",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "const void *",
+            "void *",
+            "size_t"
+          ],
+          "variadic": false,
+          "c": "int copyout(const void *, void *, size_t);"
+        }
+      },
+      "invariant": "UINT64_MAX non-user range is rejected by the proven bounds/overflow path with EFAULT; owned kernel bytes and guards remain unchanged.",
+      "setup": "Create guarded automatic kernel buffer and use only static non-user range UINT64_MAX,length=1. This smoke test does not exercise valid user copying, process copy gates, or deliberately faulting low-user mappings.",
+      "cleanup": "Automatic buffer lifetime. Bounds rejection is before user access; no fault injection, scratch mutation, or callback.",
+      "execution": "call",
+      "macro": "PS5_CASE_KIMPORTS_COPYOUT",
+      "smoke_scope": "Main-authorized independently asserted owned-resource smoke test, not the native isolated stress/fault-injection fixture.",
+      "supporting_bindings": [
+        "kimports.copyin",
+        "kimports.copyout",
+        "kimports.copyinstr"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "kimports.crfree",
+      "kind": "function",
+      "native_fixture": "ps5/iface/families/function_mem.h:ps5_mem_credential_fixture; native reference kmod/lkl_ifacetest/iface_imports_a.c:ia_credential",
+      "binding": {
+        "id": "kimports.crfree",
+        "address": "0x2f57c0",
+        "address_space": "text",
+        "function": "crfree",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct ucred *"
+          ],
+          "variadic": false,
+          "c": "void crfree(struct ucred *);"
+        }
+      },
+      "invariant": "Hold returns the independently read invoking-thread credential; one balanced release preserves thread credential identity.",
+      "setup": "Validate td and live td_ucred, acquire exactly one reference via proven crhold.",
+      "cleanup": "Call proven crfree on the successfully held credential once; never free the thread owner reference after a failed hold.",
+      "execution": "call",
+      "macro": "PS5_CASE_KIMPORTS_CRFREE",
+      "smoke_scope": "Main-authorized independently asserted owned-resource smoke test, not the native isolated stress/fault-injection fixture.",
+      "supporting_bindings": [
+        "kabi.offset.thread.td_ucred",
+        "kimports.crhold",
+        "kimports.crfree"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "kimports.free",
+      "kind": "function",
+      "native_fixture": "ps5/iface/families/function_mem.h:ps5_mem_malloc_fixture; native reference kmod/lkl_ifacetest/iface_imports_b.c:ib_malloc",
+      "binding": {
+        "id": "kimports.free",
+        "address": "0xc04cf0",
+        "address_space": "text",
+        "function": "free",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "void *",
+            "struct malloc_type *"
+          ],
+          "variadic": false,
+          "c": "void free(void *, struct malloc_type *);"
+        }
+      },
+      "invariant": "A real live target M_TEMP has the proven native type magic and accounting handle; its new 257-byte typed ZERO allocation is initially zero and independently retains every written pattern byte.",
+      "setup": "Resolve proven helpers.M_TEMP address as a real existing type object, never reinitialize or unregister it; allocate one owned 257-byte item with NOWAIT|ZERO.",
+      "cleanup": "Free exactly the returned allocation once with the identical M_TEMP type; leave the borrowed builtin type and its registration untouched.",
+      "execution": "call",
+      "macro": "PS5_CASE_KIMPORTS_FREE",
+      "supporting_bindings": [
+        "helpers.M_TEMP",
+        "kimports.malloc",
+        "kimports.free"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "kimports.kmem_free",
+      "kind": "function",
+      "native_fixture": "ps5/iface/families/function_mem.h:ps5_mem_kmem_fixture; native reference kmod/lkl_ifacetest/iface_imports_a.c:ia_memory",
+      "binding": {
+        "id": "kimports.kmem_free",
+        "address": "0x52b3b0",
+        "address_space": "text",
+        "function": "kmem_free",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct vmem *",
+            "void *",
+            "size_t"
+          ],
+          "variadic": false,
+          "c": "void kmem_free(struct vmem *, void *, size_t);"
+        }
+      },
+      "invariant": "Successful owned 16-KiB allocation is target-page aligned, initially all-zero, and independently retains the per-byte written pattern over its whole extent.",
+      "setup": "Resolve live kernel_arena data pointer; call exact six-argument kmem_malloc(arena,0x4000,0x101,0,UINT64_MAX,6), rejecting NULL before dereference. No callbacks or retries.",
+      "cleanup": "kmem_free with exactly the same arena, returned owner pointer and original 0x4000 byte size, once after all observations.",
+      "execution": "call",
+      "macro": "PS5_CASE_KIMPORTS_KMEM_FREE",
+      "smoke_scope": "Main-authorized independently asserted owned-resource smoke test, not the native isolated stress/fault-injection fixture.",
+      "supporting_bindings": [
+        "kimports.kernel_arena",
+        "kimports.kmem_malloc",
+        "kimports.kmem_free"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "kimports.kmem_malloc",
+      "kind": "function",
+      "native_fixture": "ps5/iface/families/function_mem.h:ps5_mem_kmem_fixture; native reference kmod/lkl_ifacetest/iface_imports_a.c:ia_memory",
+      "binding": {
+        "id": "kimports.kmem_malloc",
+        "address": "0x52a940",
+        "address_space": "text",
+        "function": "kmem_malloc",
+        "prototype": {
+          "return_type": "void *",
+          "argument_types": [
+            "struct vmem *",
+            "size_t",
+            "int",
+            "uint64_t",
+            "uint64_t",
+            "int8_t"
+          ],
+          "variadic": false,
+          "c": "void * kmem_malloc(struct vmem *, size_t, int, uint64_t, uint64_t, int8_t);"
+        }
+      },
+      "invariant": "Successful owned 16-KiB allocation is target-page aligned, initially all-zero, and independently retains the per-byte written pattern over its whole extent.",
+      "setup": "Resolve live kernel_arena data pointer; call exact six-argument kmem_malloc(arena,0x4000,0x101,0,UINT64_MAX,6), rejecting NULL before dereference. No callbacks or retries.",
+      "cleanup": "kmem_free with exactly the same arena, returned owner pointer and original 0x4000 byte size, once after all observations.",
+      "execution": "call",
+      "macro": "PS5_CASE_KIMPORTS_KMEM_MALLOC",
+      "smoke_scope": "Main-authorized independently asserted owned-resource smoke test, not the native isolated stress/fault-injection fixture.",
+      "supporting_bindings": [
+        "kimports.kernel_arena",
+        "kimports.kmem_malloc",
+        "kimports.kmem_free"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "kimports.kva_free",
+      "kind": "function",
+      "native_fixture": "ps5/iface/families/function_vm.h:ps5_vm_page_fixture; native reference kmod/lkl_ifacetest/iface_loader.c:check_pages",
+      "binding": {
+        "id": "kimports.kva_free",
+        "address": "0x52a910",
+        "address_space": "text",
+        "function": "kva_free",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "uint64_t",
+            "uint64_t"
+          ],
+          "variadic": false,
+          "c": "void kva_free(uint64_t, uint64_t);"
+        }
+      },
+      "invariant": "The live owned descriptor PA round-trips through PHYS_TO_VM_PAGE; a 16-KiB KVA mapping retains every pattern byte; zero-page clears every dirtied byte after qremove/remap; the final wire retires once; stripe ownership matches GS current td then relinquishes it.",
+      "setup": "Allocate one NULL-object 16-KiB wired page via proven nonwaiting nine-argument allocator (req 0x260); reserve one full owner-page KVA; zero and qenter the actual descriptor. Validate all resource pointers before dereference. No callbacks.",
+      "cleanup": "qremove both mappings before zero/reuse, release exact KVA once, pair owned page stripe lock/unlock, final unwire with queue 0xff, then free exactly once. If unwire fails, report FAIL without unsafe free of a still-wired page. A failed remover uses the independently bound other remover once; if both fail to invalidate PTEs, report FAIL and retain the owner rather than manufacture a dangling mapping or unsafe free. Likewise a failed final-unwire result never enters page_free.",
+      "execution": "call",
+      "macro": "PS5_CASE_KIMPORTS_KVA_FREE",
+      "smoke_scope": "Main-authorized independently asserted owned-resource smoke test, not the native isolated stress/fault-injection fixture.",
+      "supporting_bindings": [
+        "loader.vm_page_alloc_contig",
+        "kimports.PHYS_TO_VM_PAGE",
+        "kimports.kva_alloc",
+        "kimports.kva_free",
+        "kimports.pmap_qenter",
+        "kimports.pmap_qremove",
+        "loader.pmap_zero_page",
+        "loader.vm_page_unwire",
+        "loader.vm_page_free",
+        "loader.vm_page_lock",
+        "loader.vm_page_unlock",
+        "kabi.offset.vm_page.phys_addr",
+        "loader.vm_page_wired",
+        "helpers.vm_page_lock_stripes",
+        "helpers.pmap_kextract",
+        "helpers.ptslot",
+        "helpers.PTE_FOR_VA",
+        "kimports.pmap_enter",
+        "kimports.pmap_protect",
+        "kimports.pmap_remove",
+        "helpers.kernel_pmap"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "kimports.m_freem",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_b.c:ib_mbuf",
+      "binding": {
+        "id": "kimports.m_freem",
+        "address": "0x4689c0",
+        "address_space": "text",
+        "function": "m_freem",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct mbuf *"
+          ],
+          "variadic": false,
+          "c": "void m_freem(struct mbuf *);"
+        }
+      },
+      "invariant": "Two genuine UMA-zone mbufs with target-initialized external buffers each retain their independent 256-byte pattern and synchronously trigger the matching module release callback exactly once; m_freem(NULL) leaves both witnesses unchanged.",
+      "setup": "Final callback phase only: load the proven ordinary-constructor mbuf UMA zone and reject any unexpected preexisting external owner. With no locks held allocate one zeroed M_TEMP callback owner (compile-proven <=256 bytes) and two independent zeroed M_TEMP external buffers (exactly 256 bytes each) using typed M_WAITOK, then two NOWAIT type-MT_DATA mbufs. Target initializer receives only supported size256; verify return, m_data, ext flag and refcount1 before registering a callback.",
+      "cleanup": "m_freem retires the owned mbuf chain, bounded 256-ms wait checks callbacks and m_freem(NULL) checks witness stability. If no callback was ever published, free all three M_TEMP objects after failed setup/partial init. Once either callback could have been published, deliberately pin all three M_TEMP objects even on PASS/FAIL and after successful wait: no proof excludes a late already-fetched callback. On timeout return CALLBACK_TIMEOUT stage1 with owner, buffer and module pinned; never free a published callback owner.",
+      "execution": "call",
+      "macro": "PS5_CASE_KIMPORTS_M_FREEM",
+      "phase": "callback",
+      "callback_rank": 60,
+      "callback_timeout_ms": 256,
+      "kernel_callbacks": ["ps5_mem_external_release"],
+      "runtime_owner": "SELF",
+      "smoke_scope": "Target-safe owned-zone adapter reproduces native's two callbacks, chain release and NULL free; unlike the native gate fixture, it does not test fixture cancellation, and it uses target-supported 256-byte buffers because the target initializer panics on 16.",
+      "supporting_bindings": ["helpers.uma_zalloc_arg", "helpers.mbuf_zone", "helpers.mbuf_external_init", "helpers.mbuf_next", "helpers.mbuf.m_data", "helpers.mbuf.m_flags", "helpers.mbuf.ext_flag", "helpers.mbuf_ext_refcnt", "helpers.mbuf.ext_supported_size", "helpers.mbuf_ext_type_flags", "helpers.mbuf_ext_free", "helpers.mbuf_ext_arg1", "helpers.mbuf_ext_arg2", "helpers.mbuf.ext_mod_type", "helpers.mbuf.alloc_args_size", "helpers.mbuf.alloc_args_flags", "helpers.mbuf.alloc_args_type", "helpers.mbuf.mt_data", "helpers.mbuf.m_nowait", "helpers.M_TEMP", "helpers.M_WAITOK", "kimports.malloc", "kimports.free", "kimports.pause_sbt", "kimports.m_freem"]
+    },
+    {
+      "id": "kimports.malloc",
+      "kind": "function",
+      "native_fixture": "ps5/iface/families/function_mem.h:ps5_mem_malloc_fixture; native reference kmod/lkl_ifacetest/iface_imports_b.c:ib_malloc",
+      "binding": {
+        "id": "kimports.malloc",
+        "address": "0xc04a50",
+        "address_space": "text",
+        "function": "malloc",
+        "prototype": {
+          "return_type": "void *",
+          "argument_types": [
+            "size_t",
+            "struct malloc_type *",
+            "int"
+          ],
+          "variadic": false,
+          "c": "void * malloc(size_t, struct malloc_type *, int);"
+        }
+      },
+      "invariant": "A real live target M_TEMP has the proven native type magic and accounting handle; its new 257-byte typed ZERO allocation is initially zero and independently retains every written pattern byte.",
+      "setup": "Resolve proven helpers.M_TEMP address as a real existing type object, never reinitialize or unregister it; allocate one owned 257-byte item with NOWAIT|ZERO.",
+      "cleanup": "Free exactly the returned allocation once with the identical M_TEMP type; leave the borrowed builtin type and its registration untouched.",
+      "execution": "call",
+      "macro": "PS5_CASE_KIMPORTS_MALLOC",
+      "supporting_bindings": [
+        "helpers.M_TEMP",
+        "kimports.malloc",
+        "kimports.free"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "loader.arc4rand",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_shared_cases.h:IFACE_SHARED_ARC4RAND; kmod/lkl_ifacetest/iface_loader.c:665-681",
+      "binding": {
+        "id": "loader.arc4rand",
+        "address": "0x995550",
+        "address_space": "text",
+        "function": "arc4rand",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "void *",
+            "unsigned int",
+            "int"
+          ],
+          "variadic": false,
+          "c": "void arc4rand(void *, unsigned int, int);"
+        }
+      },
+      "invariant": "Two independent 64-byte draws differ in more than 32 bytes and preserve both eight-byte guards for both buffers.",
+      "setup": "Create two guarded 80-byte native stack buffers initialized to 0xa5; bind the exact three-argument target arc4rand on independently relocated TEXT.",
+      "cleanup": "Automatic owned buffer lifetime; no persistent resource or lock.",
+      "execution": "call",
+      "macro": "PS5_CASE_LOADER_ARC4RAND",
+      "smoke_scope": "Main-authorized independently asserted owned-resource smoke test, not the native isolated stress/fault-injection fixture.",
+      "supporting_bindings": [],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "loader.bzero",
+      "kind": "loader",
+      "native_fixture": "ps5/iface/families/function_mem.h:ps5_mem_bytes_fixture; native reference kmod/lkl_ifacetest/iface_loader.c:check_memory",
+      "binding": {
+        "id": "loader.bzero",
+        "address": "0x28e240",
+        "address_space": "text",
+        "function": "bzero",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "void *",
+            "size_t"
+          ],
+          "variadic": false,
+          "c": "void bzero(void *, size_t);"
+        }
+      },
+      "invariant": "Every byte of a guarded owned 257-byte buffer becomes 0x5a then zero; both eight-byte guards survive; memset returns the original pointer.",
+      "setup": "Create an automatic 273-byte guarded buffer; bind exact typed arbitrary-byte memset and zero-only bzero separately.",
+      "cleanup": "Automatic stack-buffer lifetime; no persistent object, allocation, or lock.",
+      "execution": "call",
+      "macro": "PS5_CASE_LOADER_BZERO",
+      "smoke_scope": "Main-authorized independently asserted owned-resource smoke test, not the native isolated stress/fault-injection fixture.",
+      "supporting_bindings": [
+        "loader.bzero",
+        "loader.memset"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "loader.copyin",
+      "kind": "loader",
+      "native_fixture": "ps5/iface/families/function_mem.h:ps5_mem_copy_bounds_fixture; native reference kmod/lkl_ifacetest/iface_loader.c:check_copy",
+      "binding": {
+        "id": "loader.copyin",
+        "address": "0x28e4d0",
+        "address_space": "text",
+        "function": "copyin",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "const void *",
+            "void *",
+            "size_t"
+          ],
+          "variadic": false,
+          "c": "int copyin(const void *, void *, size_t);"
+        }
+      },
+      "invariant": "UINT64_MAX non-user range is rejected by the proven bounds/overflow path with EFAULT; owned kernel bytes and guards remain unchanged.",
+      "setup": "Create guarded automatic kernel buffer and use only static non-user range UINT64_MAX,length=1. This smoke test does not exercise valid user copying, process copy gates, or deliberately faulting low-user mappings.",
+      "cleanup": "Automatic buffer lifetime. Bounds rejection is before user access; no fault injection, scratch mutation, or callback.",
+      "execution": "call",
+      "macro": "PS5_CASE_LOADER_COPYIN",
+      "smoke_scope": "Main-authorized independently asserted owned-resource smoke test, not the native isolated stress/fault-injection fixture.",
+      "supporting_bindings": [
+        "kimports.copyin",
+        "kimports.copyout",
+        "kimports.copyinstr"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "loader.copyinstr",
+      "kind": "loader",
+      "native_fixture": "ps5/iface/families/function_mem.h:ps5_mem_copy_bounds_fixture; native reference kmod/lkl_ifacetest/iface_loader.c:check_copy",
+      "binding": {
+        "id": "loader.copyinstr",
+        "address": "0x28ea70",
+        "address_space": "text",
+        "function": "copyinstr",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "const void *",
+            "void *",
+            "size_t",
+            "size_t *"
+          ],
+          "variadic": false,
+          "c": "int copyinstr(const void *, void *, size_t, size_t *);"
+        }
+      },
+      "invariant": "UINT64_MAX non-user range is rejected by the proven bounds/overflow path with EFAULT; owned kernel bytes and guards remain unchanged.",
+      "setup": "Create guarded automatic kernel buffer and use only static non-user range UINT64_MAX,length=1. This smoke test does not exercise valid user copying, process copy gates, or deliberately faulting low-user mappings.",
+      "cleanup": "Automatic buffer lifetime. Bounds rejection is before user access; no fault injection, scratch mutation, or callback.",
+      "execution": "call",
+      "macro": "PS5_CASE_LOADER_COPYINSTR",
+      "smoke_scope": "Main-authorized independently asserted owned-resource smoke test, not the native isolated stress/fault-injection fixture.",
+      "supporting_bindings": [
+        "kimports.copyin",
+        "kimports.copyout",
+        "kimports.copyinstr"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "loader.copyout",
+      "kind": "loader",
+      "native_fixture": "ps5/iface/families/function_mem.h:ps5_mem_copy_bounds_fixture; native reference kmod/lkl_ifacetest/iface_loader.c:check_copy",
+      "binding": {
+        "id": "loader.copyout",
+        "address": "0x28e420",
+        "address_space": "text",
+        "function": "copyout",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "const void *",
+            "void *",
+            "size_t"
+          ],
+          "variadic": false,
+          "c": "int copyout(const void *, void *, size_t);"
+        }
+      },
+      "invariant": "UINT64_MAX non-user range is rejected by the proven bounds/overflow path with EFAULT; owned kernel bytes and guards remain unchanged.",
+      "setup": "Create guarded automatic kernel buffer and use only static non-user range UINT64_MAX,length=1. This smoke test does not exercise valid user copying, process copy gates, or deliberately faulting low-user mappings.",
+      "cleanup": "Automatic buffer lifetime. Bounds rejection is before user access; no fault injection, scratch mutation, or callback.",
+      "execution": "call",
+      "macro": "PS5_CASE_LOADER_COPYOUT",
+      "smoke_scope": "Main-authorized independently asserted owned-resource smoke test, not the native isolated stress/fault-injection fixture.",
+      "supporting_bindings": [
+        "kimports.copyin",
+        "kimports.copyout",
+        "kimports.copyinstr"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "loader.crfree",
+      "kind": "loader",
+      "native_fixture": "ps5/iface/families/function_mem.h:ps5_mem_credential_fixture; native reference kmod/lkl_ifacetest/iface_imports_a.c:ia_credential",
+      "binding": {
+        "id": "loader.crfree",
+        "address": "0x2f57c0",
+        "address_space": "text",
+        "function": "crfree",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct ucred *"
+          ],
+          "variadic": false,
+          "c": "void crfree(struct ucred *);"
+        }
+      },
+      "invariant": "Hold returns the independently read invoking-thread credential; one balanced release preserves thread credential identity.",
+      "setup": "Validate td and live td_ucred, acquire exactly one reference via proven crhold.",
+      "cleanup": "Call proven crfree on the successfully held credential once; never free the thread owner reference after a failed hold.",
+      "execution": "call",
+      "macro": "PS5_CASE_LOADER_CRFREE",
+      "smoke_scope": "Main-authorized independently asserted owned-resource smoke test, not the native isolated stress/fault-injection fixture.",
+      "supporting_bindings": [
+        "kabi.offset.thread.td_ucred",
+        "kimports.crhold",
+        "kimports.crfree"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "loader.free",
+      "kind": "loader",
+      "native_fixture": "ps5/iface/families/function_mem.h:ps5_mem_malloc_fixture; native reference kmod/lkl_ifacetest/iface_imports_b.c:ib_malloc",
+      "binding": {
+        "id": "loader.free",
+        "address": "0xc04cf0",
+        "address_space": "text",
+        "function": "free",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "void *",
+            "struct malloc_type *"
+          ],
+          "variadic": false,
+          "c": "void free(void *, struct malloc_type *);"
+        }
+      },
+      "invariant": "A real live target M_TEMP has the proven native type magic and accounting handle; its new 257-byte typed ZERO allocation is initially zero and independently retains every written pattern byte.",
+      "setup": "Resolve proven helpers.M_TEMP address as a real existing type object, never reinitialize or unregister it; allocate one owned 257-byte item with NOWAIT|ZERO.",
+      "cleanup": "Free exactly the returned allocation once with the identical M_TEMP type; leave the borrowed builtin type and its registration untouched.",
+      "execution": "call",
+      "macro": "PS5_CASE_LOADER_FREE",
+      "supporting_bindings": [
+        "helpers.M_TEMP",
+        "kimports.malloc",
+        "kimports.free"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "loader.kmem_free",
+      "kind": "loader",
+      "native_fixture": "ps5/iface/families/function_mem.h:ps5_mem_kmem_fixture; native reference kmod/lkl_ifacetest/iface_imports_a.c:ia_memory",
+      "binding": {
+        "id": "loader.kmem_free",
+        "address": "0x52b3b0",
+        "address_space": "text",
+        "function": "kmem_free",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct vmem *",
+            "void *",
+            "size_t"
+          ],
+          "variadic": false,
+          "c": "void kmem_free(struct vmem *, void *, size_t);"
+        }
+      },
+      "invariant": "Successful owned 16-KiB allocation is target-page aligned, initially all-zero, and independently retains the per-byte written pattern over its whole extent.",
+      "setup": "Resolve live kernel_arena data pointer; call exact six-argument kmem_malloc(arena,0x4000,0x101,0,UINT64_MAX,6), rejecting NULL before dereference. No callbacks or retries.",
+      "cleanup": "kmem_free with exactly the same arena, returned owner pointer and original 0x4000 byte size, once after all observations.",
+      "execution": "call",
+      "macro": "PS5_CASE_LOADER_KMEM_FREE",
+      "smoke_scope": "Main-authorized independently asserted owned-resource smoke test, not the native isolated stress/fault-injection fixture.",
+      "supporting_bindings": [
+        "kimports.kernel_arena",
+        "kimports.kmem_malloc",
+        "kimports.kmem_free"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "loader.kmem_malloc",
+      "kind": "loader",
+      "native_fixture": "ps5/iface/families/function_mem.h:ps5_mem_kmem_fixture; native reference kmod/lkl_ifacetest/iface_imports_a.c:ia_memory",
+      "binding": {
+        "id": "loader.kmem_malloc",
+        "address": "0x52a940",
+        "address_space": "text",
+        "function": "kmem_malloc",
+        "prototype": {
+          "return_type": "void *",
+          "argument_types": [
+            "struct vmem *",
+            "size_t",
+            "int",
+            "uint64_t",
+            "uint64_t",
+            "int8_t"
+          ],
+          "variadic": false,
+          "c": "void * kmem_malloc(struct vmem *, size_t, int, uint64_t, uint64_t, int8_t);"
+        }
+      },
+      "invariant": "Successful owned 16-KiB allocation is target-page aligned, initially all-zero, and independently retains the per-byte written pattern over its whole extent.",
+      "setup": "Resolve live kernel_arena data pointer; call exact six-argument kmem_malloc(arena,0x4000,0x101,0,UINT64_MAX,6), rejecting NULL before dereference. No callbacks or retries.",
+      "cleanup": "kmem_free with exactly the same arena, returned owner pointer and original 0x4000 byte size, once after all observations.",
+      "execution": "call",
+      "macro": "PS5_CASE_LOADER_KMEM_MALLOC",
+      "smoke_scope": "Main-authorized independently asserted owned-resource smoke test, not the native isolated stress/fault-injection fixture.",
+      "supporting_bindings": [
+        "kimports.kernel_arena",
+        "kimports.kmem_malloc",
+        "kimports.kmem_free"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "loader.kva_free",
+      "kind": "loader",
+      "native_fixture": "ps5/iface/families/function_vm.h:ps5_vm_page_fixture; native reference kmod/lkl_ifacetest/iface_loader.c:check_pages",
+      "binding": {
+        "id": "loader.kva_free",
+        "address": "0x52a910",
+        "address_space": "text",
+        "function": "kva_free",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "uint64_t",
+            "uint64_t"
+          ],
+          "variadic": false,
+          "c": "void kva_free(uint64_t, uint64_t);"
+        }
+      },
+      "invariant": "The live owned descriptor PA round-trips through PHYS_TO_VM_PAGE; a 16-KiB KVA mapping retains every pattern byte; zero-page clears every dirtied byte after qremove/remap; the final wire retires once; stripe ownership matches GS current td then relinquishes it.",
+      "setup": "Allocate one NULL-object 16-KiB wired page via proven nonwaiting nine-argument allocator (req 0x260); reserve one full owner-page KVA; zero and qenter the actual descriptor. Validate all resource pointers before dereference. No callbacks.",
+      "cleanup": "qremove both mappings before zero/reuse, release exact KVA once, pair owned page stripe lock/unlock, final unwire with queue 0xff, then free exactly once. If unwire fails, report FAIL without unsafe free of a still-wired page. A failed remover uses the independently bound other remover once; if both fail to invalidate PTEs, report FAIL and retain the owner rather than manufacture a dangling mapping or unsafe free. Likewise a failed final-unwire result never enters page_free.",
+      "execution": "call",
+      "macro": "PS5_CASE_LOADER_KVA_FREE",
+      "smoke_scope": "Main-authorized independently asserted owned-resource smoke test, not the native isolated stress/fault-injection fixture.",
+      "supporting_bindings": [
+        "loader.vm_page_alloc_contig",
+        "kimports.PHYS_TO_VM_PAGE",
+        "kimports.kva_alloc",
+        "kimports.kva_free",
+        "kimports.pmap_qenter",
+        "kimports.pmap_qremove",
+        "loader.pmap_zero_page",
+        "loader.vm_page_unwire",
+        "loader.vm_page_free",
+        "loader.vm_page_lock",
+        "loader.vm_page_unlock",
+        "kabi.offset.vm_page.phys_addr",
+        "loader.vm_page_wired",
+        "helpers.vm_page_lock_stripes",
+        "helpers.pmap_kextract",
+        "helpers.ptslot",
+        "helpers.PTE_FOR_VA",
+        "kimports.pmap_enter",
+        "kimports.pmap_protect",
+        "kimports.pmap_remove",
+        "helpers.kernel_pmap"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "loader.m_freem",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_b.c:ib_mbuf",
+      "binding": {
+        "id": "loader.m_freem",
+        "address": "0x4689c0",
+        "address_space": "text",
+        "function": "m_freem",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct mbuf *"
+          ],
+          "variadic": false,
+          "c": "void m_freem(struct mbuf *);"
+        }
+      },
+      "invariant": "Two genuine UMA-zone mbufs with target-initialized external buffers each retain their independent 256-byte pattern and synchronously trigger the matching module release callback exactly once; m_freem(NULL) leaves both witnesses unchanged.",
+      "setup": "Final callback phase only: load the proven ordinary-constructor mbuf UMA zone and reject any unexpected preexisting external owner. With no locks held allocate one zeroed M_TEMP callback owner (compile-proven <=256 bytes) and two independent zeroed M_TEMP external buffers (exactly 256 bytes each) using typed M_WAITOK, then two NOWAIT type-MT_DATA mbufs. Target initializer receives only supported size256; verify return, m_data, ext flag and refcount1 before registering a callback.",
+      "cleanup": "m_freem retires the owned mbuf chain, bounded 256-ms wait checks callbacks and m_freem(NULL) checks witness stability. If no callback was ever published, free all three M_TEMP objects after failed setup/partial init. Once either callback could have been published, deliberately pin all three M_TEMP objects even on PASS/FAIL and after successful wait: no proof excludes a late already-fetched callback. On timeout return CALLBACK_TIMEOUT stage1 with owner, buffer and module pinned; never free a published callback owner.",
+      "execution": "call",
+      "macro": "PS5_CASE_LOADER_M_FREEM",
+      "phase": "callback",
+      "callback_rank": 60,
+      "callback_timeout_ms": 256,
+      "kernel_callbacks": ["ps5_mem_external_release"],
+      "runtime_owner": "SELF",
+      "smoke_scope": "Target-safe owned-zone adapter reproduces native's two callbacks, chain release and NULL free; unlike the native gate fixture, it does not test fixture cancellation, and it uses target-supported 256-byte buffers because the target initializer panics on 16.",
+      "supporting_bindings": ["helpers.uma_zalloc_arg", "helpers.mbuf_zone", "helpers.mbuf_external_init", "helpers.mbuf_next", "helpers.mbuf.m_data", "helpers.mbuf.m_flags", "helpers.mbuf.ext_flag", "helpers.mbuf_ext_refcnt", "helpers.mbuf.ext_supported_size", "helpers.mbuf_ext_type_flags", "helpers.mbuf_ext_free", "helpers.mbuf_ext_arg1", "helpers.mbuf_ext_arg2", "helpers.mbuf.ext_mod_type", "helpers.mbuf.alloc_args_size", "helpers.mbuf.alloc_args_flags", "helpers.mbuf.alloc_args_type", "helpers.mbuf.mt_data", "helpers.mbuf.m_nowait", "helpers.M_TEMP", "helpers.M_WAITOK", "kimports.malloc", "kimports.free", "kimports.pause_sbt", "kimports.m_freem"]
+    },
+    {
+      "id": "loader.malloc",
+      "kind": "loader",
+      "native_fixture": "ps5/iface/families/function_mem.h:ps5_mem_malloc_fixture; native reference kmod/lkl_ifacetest/iface_imports_b.c:ib_malloc",
+      "binding": {
+        "id": "loader.malloc",
+        "address": "0xc04a50",
+        "address_space": "text",
+        "function": "malloc",
+        "prototype": {
+          "return_type": "void *",
+          "argument_types": [
+            "size_t",
+            "struct malloc_type *",
+            "int"
+          ],
+          "variadic": false,
+          "c": "void * malloc(size_t, struct malloc_type *, int);"
+        }
+      },
+      "invariant": "A real live target M_TEMP has the proven native type magic and accounting handle; its new 257-byte typed ZERO allocation is initially zero and independently retains every written pattern byte.",
+      "setup": "Resolve proven helpers.M_TEMP address as a real existing type object, never reinitialize or unregister it; allocate one owned 257-byte item with NOWAIT|ZERO.",
+      "cleanup": "Free exactly the returned allocation once with the identical M_TEMP type; leave the borrowed builtin type and its registration untouched.",
+      "execution": "call",
+      "macro": "PS5_CASE_LOADER_MALLOC",
+      "supporting_bindings": [
+        "helpers.M_TEMP",
+        "kimports.malloc",
+        "kimports.free"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "loader.malloc_init",
+      "kind": "loader",
+      "native_fixture": "ps5/iface/families/function_mem.h:ps5_mem_type_lifetime_fixture; native reference kmod/lkl_ifacetest/iface_native_coverage.c:nc_malloc_lifetime",
+      "binding": {
+        "id": "loader.malloc_init",
+        "address": "0xc04fa0",
+        "address_space": "text",
+        "function": "malloc_init",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct malloc_type *"
+          ],
+          "variadic": false,
+          "c": "void malloc_init(struct malloc_type *);"
+        }
+      },
+      "invariant": "Initializing a genuine caller-owned private type creates a live accounting handle capable of a 257-byte ZERO patterned allocation; freeing all allocations and unregistering clears that handle and preserves caller-owned metadata.",
+      "setup": "Create exact firmware 0x20-byte private type with correct magic and stable description. Require td_critnest=0 and td_intr_nesting_level=0 before the ordinary WAITOK registration call. SELF/THREAD 504 context only, no locks held, <=64 KiB per case, no callbacks.",
+      "cleanup": "Always call malloc_uninit after registration, even if the allocation or any assertion fails; release every successful allocation with the same private type first. Automatic metadata lifetime ends only after unregistration.",
+      "execution": "call",
+      "macro": "PS5_CASE_LOADER_MALLOC_INIT",
+      "supporting_bindings": [
+        "loader.malloc_init",
+        "loader.malloc_uninit",
+        "kimports.malloc",
+        "kimports.free",
+        "inline.struct.thread.td_critnest",
+        "inline.struct.thread.td_intr_nesting_level"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "loader.malloc_uninit",
+      "kind": "loader",
+      "native_fixture": "ps5/iface/families/function_mem.h:ps5_mem_type_lifetime_fixture; native reference kmod/lkl_ifacetest/iface_native_coverage.c:nc_malloc_lifetime",
+      "binding": {
+        "id": "loader.malloc_uninit",
+        "address": "0xc05040",
+        "address_space": "text",
+        "function": "malloc_uninit",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct malloc_type *"
+          ],
+          "variadic": false,
+          "c": "void malloc_uninit(struct malloc_type *);"
+        }
+      },
+      "invariant": "Initializing a genuine caller-owned private type creates a live accounting handle capable of a 257-byte ZERO patterned allocation; freeing all allocations and unregistering clears that handle and preserves caller-owned metadata.",
+      "setup": "Create exact firmware 0x20-byte private type with correct magic and stable description. Require td_critnest=0 and td_intr_nesting_level=0 before the ordinary WAITOK registration call. SELF/THREAD 504 context only, no locks held, <=64 KiB per case, no callbacks.",
+      "cleanup": "Always call malloc_uninit after registration, even if the allocation or any assertion fails; release every successful allocation with the same private type first. Automatic metadata lifetime ends only after unregistration.",
+      "execution": "call",
+      "macro": "PS5_CASE_LOADER_MALLOC_UNINIT",
+      "supporting_bindings": [
+        "loader.malloc_init",
+        "loader.malloc_uninit",
+        "kimports.malloc",
+        "kimports.free",
+        "inline.struct.thread.td_critnest",
+        "inline.struct.thread.td_intr_nesting_level"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "loader.memset",
+      "kind": "loader",
+      "native_fixture": "ps5/iface/families/function_mem.h:ps5_mem_bytes_fixture; native reference kmod/lkl_ifacetest/iface_loader.c:check_memory",
+      "binding": {
+        "id": "loader.memset",
+        "address": "0x4c43c0",
+        "address_space": "text",
+        "function": "memset",
+        "prototype": {
+          "return_type": "void *",
+          "argument_types": [
+            "void *",
+            "int",
+            "size_t"
+          ],
+          "variadic": false,
+          "c": "void * memset(void *, int, size_t);"
+        }
+      },
+      "invariant": "Every byte of a guarded owned 257-byte buffer becomes 0x5a then zero; both eight-byte guards survive; memset returns the original pointer.",
+      "setup": "Create an automatic 273-byte guarded buffer; bind exact typed arbitrary-byte memset and zero-only bzero separately.",
+      "cleanup": "Automatic stack-buffer lifetime; no persistent object, allocation, or lock.",
+      "execution": "call",
+      "macro": "PS5_CASE_LOADER_MEMSET",
+      "smoke_scope": "Main-authorized independently asserted owned-resource smoke test, not the native isolated stress/fault-injection fixture.",
+      "supporting_bindings": [
+        "loader.bzero",
+        "loader.memset"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    }
+  ],
+  "requires_families": [
+    "function_vm"
+  ]
+}

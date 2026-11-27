@@ -1,0 +1,176 @@
+diff --git a/include/loader_session1060.h b/include/loader_session1060.h
+index 9ec8da9d59c3..4cc5d97f36b8 100644
+--- a/include/loader_session1060.h
++++ b/include/loader_session1060.h
+@@ -9,7 +9,7 @@
+ #include <stdint.h>
+ #include <string.h>
+ 
+-enum { SESSION_IFACE = 1, SESSION_CORE = 2 };
++enum { SESSION_IFACE = 1, SESSION_CORE = 2, SESSION_END = 3 };
+ 
+ typedef struct {
+   int mode;               /* SESSION_IFACE / SESSION_CORE */
+@@ -46,6 +46,11 @@ static int session_parse(const char *text, size_t length, session_t *out)
+   for (size_t i = 0; i + 1 < length; ++i)
+     if ((unsigned char)text[i] < 0x20 || (unsigned char)text[i] > 0x7e)
+       return -1;
++  if (length == 9 && !memcmp(text, "mode=end\n", 9)) {   /* ends a session loop; no blob is used */
++    s.mode = SESSION_END;
++    *out = s;
++    return 0;
++  }
+   if ((size_t)(end - p) > sizeof(iface_prefix) - 1 && !memcmp(p, iface_prefix, sizeof(iface_prefix) - 1)) {
+     s.mode = SESSION_IFACE;
+     p += sizeof(iface_prefix) - 1;
+diff --git a/loader_reinit1060.inc b/loader_reinit1060.inc
+index 871a3d794248..fd0a6412f9d3 100644
+--- a/loader_reinit1060.inc
++++ b/loader_reinit1060.inc
+@@ -14,6 +14,15 @@
+ #include <time.h>
+ #include "loader_reinit1060.h"
+ 
++#ifdef PHASE3_SESSION_LOOP
++/* The bootstrap's executable scratch page, kept alive across the modules of one boot (set by the install path in main). */
++static loader_bootstrap_t g_keep_boot;
++static int g_keep_boot_valid, g_loop_more;
++#define REINIT_CLOSE_BOOT(b) ((void)0)   /* the process keeps the page; exit closes it */
++#else
++#define REINIT_CLOSE_BOOT(b) do { if ((b).exec_pipe_read >= 0) close((b).exec_pipe_read); } while (0)
++#endif
++
+ typedef struct {
+   int client;
+   uint64_t cave, ga, ma, pmap, journal_address, journal_pages;
+@@ -265,11 +274,23 @@ static int p3_reinit(int client, uint64_t cave, const phase2_locator_t *locator,
+   if (kernel_copyout(rp.ma, &m, sizeof(m)))
+     return (void)p3phase(client, "reinit-refused", 7, 0), REINIT_REFUSED;
+   (void)p3phase(client, "reinit-begin", m.state, g.state);
+-  if (loader_prepare_exec_page(cave, &boot))
+-    return 16;
++#ifdef PHASE3_SESSION_LOOP
++  if (g_keep_boot_valid) {
++    boot = g_keep_boot;     /* NO second bootstrap: no PTE writes, no all-core sync, same scratch page */
++    (void)p3phase(client, "reinit-reuse-bootstrap", boot.page.address, boot.pmap);
++  } else
++#endif
++  {
++    if (loader_prepare_exec_page(cave, &boot))
++      return 16;
++#ifdef PHASE3_SESSION_LOOP
++    g_keep_boot = boot;        /* first run of this process was a re-init: keep ITS bootstrap for the next steps */
++    g_keep_boot_valid = 1;
++#endif
++  }
+   rp.page = &boot.page;
+   if (!runtime_exec1060_is_post_resume_verified(&boot.page) || validate_mapping_contracts(client, &boot.page)) {
+-    if (boot.exec_pipe_read >= 0) close(boot.exec_pipe_read);
++    REINIT_CLOSE_BOOT(boot);
+     return 16;
+   }
+   /* ACTIVE/PREPARED: the install must still be intact (router leaf RX, landings installed). A FINALIZED module
+@@ -282,7 +303,7 @@ static int p3_reinit(int client, uint64_t cave, const phase2_locator_t *locator,
+       why = 100;
+     if (why) {
+       (void)p3phase(client, "reinit-refused", 8, ((uint64_t)why << 32) | m.state);
+-      if (boot.exec_pipe_read >= 0) close(boot.exec_pipe_read);
++      REINIT_CLOSE_BOOT(boot);
+       return REINIT_REFUSED;
+     }
+   }
+@@ -292,8 +313,7 @@ static int p3_reinit(int client, uint64_t cave, const phase2_locator_t *locator,
+   env.drain_pause_ms = 200;
+   env.drain_tries = 25;                 /* about 5 s after the grace pause */
+   status = reinit_run(&ops, &env);
+-  if (boot.exec_pipe_read >= 0)
+-    close(boot.exec_pipe_read);
++  REINIT_CLOSE_BOOT(boot);
+   (void)p3phase(client, "reinit-status", (uint64_t)status, 0);
+   if (status)
+     return status;
+diff --git a/loader_session1060.inc b/loader_session1060.inc
+index 8bbb9dfc39f5..776ae289c288 100644
+--- a/loader_session1060.inc
++++ b/loader_session1060.inc
+@@ -69,7 +69,7 @@ static int session_load(int client, const phase3_blob_view_t *blob)
+     (void)loader_ack(client, "session-config-invalid", (uint64_t)(got < 0 ? 0 : got), 0);
+     return SESSION_STATUS_CONFIG;
+   }
+-  if (memcmp(g_session.digest, blob->header.digest, sizeof(g_session.digest))) {
++  if (g_session.mode != SESSION_END && memcmp(g_session.digest, blob->header.digest, sizeof(g_session.digest))) {
+     (void)loader_ack(client, "session-config-digest-mismatch", 0, 0);
+     return SESSION_STATUS_CONFIG;
+   }
+diff --git a/phase3_runtime1060.c b/phase3_runtime1060.c
+index 295a6d83f145..fabc09d48b97 100644
+--- a/phase3_runtime1060.c
++++ b/phase3_runtime1060.c
+@@ -652,7 +652,12 @@ static int p3_resume(int client,const phase2_locator_t *locator,
+   return 0;
+ }
+ 
++#ifdef PHASE3_SESSION_LOOP
++/* One bootstrap per boot: this process stays alive between modules (see loader_reinit1060.inc / ps5/iface/reinit-bootstrap-analysis.md). */
++static int loader_run_once(void){
++#else
+ int main(void){
++#endif
+   int client=-1,status=1,blob_fd=-1;
+   uint64_t cave;runtime_exec1060_page_t page;phase2_prealloc_record_t pre;phase2_locator_t locator;phase2_router_global_t g;phase3_module_state_t m;char line[640];struct stat blob_stat;uint8_t *flat=MAP_FAILED;size_t flat_size=0;
+   memset(&page,0,sizeof(page));memset(&pre,0,sizeof(pre));memset(&locator,0,sizeof(locator));memset(&g,0,sizeof(g));memset(&m,0,sizeof(m));cave=kdlsym(KERNEL_SYM_DATA_CAVE);
+@@ -685,6 +690,18 @@ int main(void){
+     phase3_blob_view_t session_blob;
+     if(phase3_blob_validate(flat,flat_size,&session_blob)){status=15;goto report;}
+     if(session_load(client,&session_blob)){status=SESSION_STATUS_CONFIG;goto report;}
++#ifdef PHASE3_SESSION_LOOP
++    if(g_session.mode==SESSION_END){status=0;goto report;}   /* `mode=end`: leave the loop, touch nothing */
++    {
++      /* Read-only evidence for the native-function-pointer cases: what sysent[20].sy_call points at and its first bytes. */
++      uint64_t tab=KERNEL_ADDRESS_DATA_BASE+g_fw1060_profile.sysent_offset,fn=0,head=0,head2=0;
++      if(!kernel_copyout(tab+20*g_fw1060_profile.sysent_size+g_fw1060_profile.sy_call_offset,&fn,8)&&fn){
++        (void)kernel_copyout(fn,&head,8);(void)kernel_copyout(fn+8,&head2,8);
++        (void)p3phase(client,"diag-getpid-sycall",fn,fn-KERNEL_ADDRESS_TEXT_BASE);
++        (void)p3phase(client,"diag-getpid-bytes",head,head2);
++      }
++    }
++#endif
+   }
+ #endif
+   if(kernel_copyout(cave+PHASE2_LOCATOR_OFFSET,&locator,sizeof(locator))){
+@@ -712,7 +729,13 @@ int main(void){
+     }else{
+       status=p3_install(client,cave,&page,&pre,flat,flat_size);
+     }
++#ifdef PHASE3_SESSION_LOOP
++    /* Keep the scratch page (the pipe fd stays open) for the re-inits of this boot: the bootstrap runs ONCE. */
++    if(status==0){g_keep_boot=boot;g_keep_boot_valid=1;}
++    else if(boot.exec_pipe_read>=0)close(boot.exec_pipe_read);
++#else
+     if(boot.exec_pipe_read>=0)close(boot.exec_pipe_read);
++#endif
+   }else{
+     /* A retained module is reusable; no pre-resume allocations are required. */
+ #ifdef PHASE3_REINIT
+@@ -723,6 +746,9 @@ int main(void){
+ #endif
+   }
+ report:
++#ifdef PHASE3_SESSION_LOOP
++  g_loop_more=status==0&&g_session.mode!=SESSION_END&&g_keep_boot_valid;
++#endif
+   if(blob_fd>=0)close(blob_fd);
+   if(flat!=MAP_FAILED)munmap(flat,flat_size);
+   if(cave&&!kernel_copyout(cave+PHASE2_LOCATOR_OFFSET,&locator,sizeof(locator))&&!phase2_locator_validate(&locator)){kernel_copyout(locator.global_address,&g,sizeof(g));kernel_copyout(locator.global_address+PHASE3_MODULE_OFFSET,&m,sizeof(m));}
+@@ -735,3 +761,11 @@ report:
+ #endif
+   return status;
+ }
++
++#ifdef PHASE3_SESSION_LOOP
++int main(void){
++  int status;
++  do{g_loop_more=0;status=loader_run_once();}while(g_loop_more);
++  return status;
++}
++#endif

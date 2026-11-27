@@ -1,0 +1,48 @@
+--- a/arch/lkl/kernel/external_tasks.c
++++ b/arch/lkl/kernel/external_tasks.c
+@@ -418,7 +418,7 @@
+ }
+ 
+ static int create_host_task(struct task_struct **task, bool new_process,
+-			    unsigned long sharing)
++			    unsigned long sharing, bool kernel_task)
+ {
+ 	unsigned long flags = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD |
+ 			      SIGCHLD | sharing;
+@@ -427,7 +427,9 @@
+ 	switch_to_host_task(host0);
+ 	if (new_process)
+ 		flags &= ~CLONE_THREAD;
+-	pid = user_mode_thread(host_task_stub, NULL, flags);
++	pid = kernel_task ?
++		kernel_thread(host_task_stub, NULL, "lkl-halt-host", flags) :
++		user_mode_thread(host_task_stub, NULL, flags);
+ 	if (pid < 0)
+ 		return pid;
+ 	*task = find_get_task(pid);
+@@ -516,7 +518,7 @@
+ 		*error = -ENOMEM;
+ 		return NULL;
+ 	}
+-	ret = create_host_task(&task, new_process, CLONE_FS | CLONE_FILES);
++	ret = create_host_task(&task, new_process, CLONE_FS | CLONE_FILES, false);
+ 	if (ret) {
+ 		kfree(binding);
+ 		*error = ret;
+@@ -2839,12 +2841,12 @@
+ 		goto out;
+ 	}
+ 	/*
+-	 * Reserve and initialize the private management endpoint before PID 1
++	 * Reserve and initialize a private kernel management endpoint before PID 1
+ 	 * can acquire an application mm, image root, descriptors or pending
+-	 * signals.  A late clone can fail on those signals or be scheduled
+-	 * before its native host endpoint has been initialized.
++	 * signals.  PF_KTHREAD keeps the endpoint out of userspace shutdown signal
++	 * and wait sweeps; a late clone could inherit PID 1's terminal state.
+ 	 */
+-	ret = create_host_task(&halt_host, true, 0);
++	ret = create_host_task(&halt_host, true, 0, true);
+ 	if (ret) {
+ 		free_handle(handle);
+ 		kfree(binding);

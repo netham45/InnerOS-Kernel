@@ -1,0 +1,79 @@
+From: Refresh obsolete anonymous shared-file quartet owners
+Subject: [PATCH] ext-user: repin MAP_FIXED shared cache across old anonymous owner
+
+A short writable MAP_SHARED file can replace a native anonymous quartet.
+Once every current VMA and PTE in that block aliases the new file cache,
+revoke the old native owner and publish the file-cache quartet. Refuse a
+private or unrelated VMA, including a PTE-less native ghost.
+
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -1036,12 +1036,13 @@
+ 			vma ? (unsigned long)vma->vm_pgoff : 0UL);
+ }
+ 
+-/* A replaced or truncated file cache can leave an owner pointing at old
+- * folios. Replace it only if every current Linux PTE names the new cache
+- * quartet; private COW or another file in the same block must not be lost.
++/* A MAP_FIXED shared file may replace an anonymous owner, and truncation
++ * may replace a shared owner's cache folios. Neither replacement may expose
++ * another VMA's old native ghost or a private COW page through the file.
+  */
+ static bool lkl_ext_user_shared_cache_matches_pte(struct mm_struct *mm,
+-	unsigned long base, struct page **pages, unsigned int mapped)
++	unsigned long base, struct page **pages, unsigned int mapped,
++	struct address_space *mapping, pgoff_t first)
+ {
+ 	pgd_t *pgd = pgd_offset(mm, base);
+ 	p4d_t *p4d;
+@@ -1067,8 +1068,16 @@
+ 	if (!pte)
+ 		return false;
+ 	for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; ++i) {
++		unsigned long address = base + i * PAGE_SIZE;
++		struct vm_area_struct *vma = vma_lookup(mm, address);
+ 		pte_t entry = ptep_get(pte + i);
+ 
++		if (vma && (!(vma->vm_flags & VM_SHARED) || !vma->vm_file ||
++		    vma->vm_file->f_mapping != mapping ||
++		    linear_page_index(vma, address) != first + i)) {
++			match = false;
++			break;
++		}
+ 		if ((mapped & BIT(i)) && !pte_present(entry)) {
+ 			match = false;
+ 			break;
+@@ -1213,10 +1222,13 @@
+ 			}
+ 		}
+ 		branch = "shared_owner_mismatch";
+-		if (!block->shared_file ||
+-		    !lkl_ext_user_shared_cache_matches_pte(mm, base, pages,
+-			    mapped))
++		if (!lkl_ext_user_shared_cache_matches_pte(mm, base, pages,
++		    mapped, mapping, first)) {
++			branch = block->shared_file ?
++				"shared_cache_pte_mismatch" :
++				"anonymous_cache_pte_mismatch";
+ 			goto unlock;
++		}
+ 	}
+ 	mutex_unlock(&context->blocks_mutex);
+ 	/* Commit each writable file page before exposing any native R/W block.
+@@ -1245,10 +1257,13 @@
+ 			}
+ 		}
+ 		branch = "shared_owner_mismatch";
+-		if (!block->shared_file ||
+-		    !lkl_ext_user_shared_cache_matches_pte(mm, base, pages,
+-			    mapped))
++		if (!lkl_ext_user_shared_cache_matches_pte(mm, base, pages,
++		    mapped, mapping, first)) {
++			branch = block->shared_file ?
++				"shared_cache_pte_mismatch" :
++				"anonymous_cache_pte_mismatch";
+ 			goto unlock;
++		}
+ 	}
+ 	{
+ 		struct lkl_ext_user_block *previous = block;

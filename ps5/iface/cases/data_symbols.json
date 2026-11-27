@@ -1,0 +1,511 @@
+{
+  "family": "data_symbols",
+  "firmware": "10.60",
+  "cases": [
+    {
+      "id": "kimports.kernel_arena",
+      "kind": "symbol",
+      "native_fixture": "kmod/lkl_ifacetest/iface_symbol.c:iface_run_symbol",
+      "binding": {
+        "id": "kimports.kernel_arena",
+        "address": "0x1ac2b60",
+        "address_space": "data",
+        "c_type": "struct vmem *"
+      },
+      "invariant": "persistent arena pointer, canonical 13-byte inline kernel arena name and independent DATA literal.",
+      "setup": "Inspect persistent target DATA object with a bounded relocated identity span; no callback or allocation.",
+      "cleanup": "No state mutated; all identity observations are read-only.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_KIMPORTS_KERNEL_ARENA",
+      "supporting_bindings": [
+        "helpers.kernel_arena_identity_oracle",
+        "helpers.vmem.vm_name"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF"
+    },
+    {
+      "id": "kimports.ticks",
+      "kind": "symbol",
+      "native_fixture": "kmod/lkl_ifacetest/iface_symbol.c:iface_run_symbol",
+      "binding": {
+        "id": "kimports.ticks",
+        "address": "0x3c4b1b8",
+        "address_space": "data",
+        "c_type": "int32_t"
+      },
+      "invariant": "Observe independently located live kernel object, bounded clock interval, locked process list, or native initialized selector; never compare survey value against itself.",
+      "setup": "Read real relocated DATA symbol; acquire nonblocking shared allproc lock only for list walks; use bounded nanouptime timeout for ticks.",
+      "cleanup": "Release allproc shared lock before returning; clock tick wait holds no lock; other borrowed scalars unchanged.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_KIMPORTS_TICKS",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.allproc_lock",
+        "helpers.allproc_try_slock",
+        "helpers.lock_object.lo_flags",
+        "helpers.malloc_type.ks_magic",
+        "helpers.sx_sunlock",
+        "helpers.sysctl_oid.first_child",
+        "helpers.sysctl_oid.oid_kind",
+        "inline.struct.proc.p_list",
+        "inline.struct.thread.td_critnest",
+        "kabi.constant.UDATASEL",
+        "kabi.constant.UFSSEL",
+        "kabi.constant.UGSSEL",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.proc.p_sysent",
+        "kabi.offset.thread.td_proc",
+        "kimports.nanouptime",
+        "kimports.pause_sbt",
+        "symbol.allproc",
+        "symbol.allproc_lock",
+        "symbol.hz",
+        "symbol.tick_sbt"
+      ]
+    },
+    {
+      "id": "symbol.M_SONAME",
+      "kind": "symbol",
+      "native_fixture": "kmod/lkl_ifacetest/iface_symbol.c:iface_run_symbol",
+      "binding": {
+        "id": "symbol.M_SONAME",
+        "address": "0x1aaa0a0",
+        "address_space": "data",
+        "c_type": "struct malloc_type"
+      },
+      "invariant": "malloc type canonical soname short description and native object magic distinguish a wrong persistent type.",
+      "setup": "Inspect persistent target DATA object with a bounded relocated identity span; no callback or allocation.",
+      "cleanup": "No state mutated; all identity observations are read-only.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_SYMBOL_M_SONAME",
+      "supporting_bindings": [
+        "helpers.soname_type_identity_oracle",
+        "helpers.malloc_type.ks_shortdesc",
+        "helpers.malloc_type.ks_magic"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF"
+    },
+    {
+      "id": "symbol._udatasel",
+      "kind": "symbol",
+      "native_fixture": "kmod/lkl_ifacetest/iface_symbol.c:87-99 / IFACE_SHARED_SELECTOR",
+      "binding": {
+        "id": "symbol._udatasel",
+        "address": "0x3a1c214",
+        "address_space": "data",
+        "c_type": "int32_t"
+      },
+      "invariant": "Observe independently located live kernel object, bounded clock interval, locked process list, or native initialized selector; never compare survey value against itself.",
+      "setup": "Read real relocated DATA symbol; acquire nonblocking shared allproc lock only for list walks; use bounded nanouptime timeout for ticks.",
+      "cleanup": "Release allproc shared lock before returning; clock tick wait holds no lock; other borrowed scalars unchanged.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_SYMBOL_UDATASEL",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.allproc_lock",
+        "helpers.allproc_try_slock",
+        "helpers.lock_object.lo_flags",
+        "helpers.malloc_type.ks_magic",
+        "helpers.sx_sunlock",
+        "helpers.sysctl_oid.first_child",
+        "helpers.sysctl_oid.oid_kind",
+        "inline.struct.proc.p_list",
+        "inline.struct.thread.td_critnest",
+        "kabi.constant.UDATASEL",
+        "kabi.constant.UFSSEL",
+        "kabi.constant.UGSSEL",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.proc.p_sysent",
+        "kabi.offset.thread.td_proc",
+        "kimports.nanouptime",
+        "kimports.pause_sbt",
+        "symbol.allproc",
+        "symbol.allproc_lock",
+        "symbol.hz",
+        "symbol.tick_sbt"
+      ]
+    },
+    {
+      "id": "symbol._ufssel",
+      "kind": "symbol",
+      "native_fixture": "kmod/lkl_ifacetest/iface_symbol.c:87-99 / IFACE_SHARED_SELECTOR",
+      "binding": {
+        "id": "symbol._ufssel",
+        "address": "0x3a1c218",
+        "address_space": "data",
+        "c_type": "int32_t"
+      },
+      "invariant": "Observe independently located live kernel object, bounded clock interval, locked process list, or native initialized selector; never compare survey value against itself.",
+      "setup": "Read real relocated DATA symbol; acquire nonblocking shared allproc lock only for list walks; use bounded nanouptime timeout for ticks.",
+      "cleanup": "Release allproc shared lock before returning; clock tick wait holds no lock; other borrowed scalars unchanged.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_SYMBOL_UFSSEL",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.allproc_lock",
+        "helpers.allproc_try_slock",
+        "helpers.lock_object.lo_flags",
+        "helpers.malloc_type.ks_magic",
+        "helpers.sx_sunlock",
+        "helpers.sysctl_oid.first_child",
+        "helpers.sysctl_oid.oid_kind",
+        "inline.struct.proc.p_list",
+        "inline.struct.thread.td_critnest",
+        "kabi.constant.UDATASEL",
+        "kabi.constant.UFSSEL",
+        "kabi.constant.UGSSEL",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.proc.p_sysent",
+        "kabi.offset.thread.td_proc",
+        "kimports.nanouptime",
+        "kimports.pause_sbt",
+        "symbol.allproc",
+        "symbol.allproc_lock",
+        "symbol.hz",
+        "symbol.tick_sbt"
+      ]
+    },
+    {
+      "id": "symbol._ugssel",
+      "kind": "symbol",
+      "native_fixture": "kmod/lkl_ifacetest/iface_symbol.c:87-99 / IFACE_SHARED_SELECTOR",
+      "binding": {
+        "id": "symbol._ugssel",
+        "address": "0x3a1c21c",
+        "address_space": "data",
+        "c_type": "int32_t"
+      },
+      "invariant": "Observe independently located live kernel object, bounded clock interval, locked process list, or native initialized selector; never compare survey value against itself.",
+      "setup": "Read real relocated DATA symbol; acquire nonblocking shared allproc lock only for list walks; use bounded nanouptime timeout for ticks.",
+      "cleanup": "Release allproc shared lock before returning; clock tick wait holds no lock; other borrowed scalars unchanged.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_SYMBOL_UGSSEL",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.allproc_lock",
+        "helpers.allproc_try_slock",
+        "helpers.lock_object.lo_flags",
+        "helpers.malloc_type.ks_magic",
+        "helpers.sx_sunlock",
+        "helpers.sysctl_oid.first_child",
+        "helpers.sysctl_oid.oid_kind",
+        "inline.struct.proc.p_list",
+        "inline.struct.thread.td_critnest",
+        "kabi.constant.UDATASEL",
+        "kabi.constant.UFSSEL",
+        "kabi.constant.UGSSEL",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.proc.p_sysent",
+        "kabi.offset.thread.td_proc",
+        "kimports.nanouptime",
+        "kimports.pause_sbt",
+        "symbol.allproc",
+        "symbol.allproc_lock",
+        "symbol.hz",
+        "symbol.tick_sbt"
+      ]
+    },
+    {
+      "id": "symbol.allproc",
+      "kind": "symbol",
+      "native_fixture": "kmod/lkl_ifacetest/iface_symbol.c:iface_run_symbol",
+      "binding": {
+        "id": "symbol.allproc",
+        "address": "0x3425d70",
+        "address_space": "data",
+        "c_type": "struct proclist"
+      },
+      "invariant": "Observe independently located live kernel object, bounded clock interval, locked process list, or native initialized selector; never compare survey value against itself.",
+      "setup": "Read real relocated DATA symbol; acquire nonblocking shared allproc lock only for list walks; use bounded nanouptime timeout for ticks.",
+      "cleanup": "Release allproc shared lock before returning; clock tick wait holds no lock; other borrowed scalars unchanged.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_SYMBOL_ALLPROC",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.allproc_lock",
+        "helpers.allproc_try_slock",
+        "helpers.lock_object.lo_flags",
+        "helpers.malloc_type.ks_magic",
+        "helpers.sx_sunlock",
+        "helpers.sysctl_oid.first_child",
+        "helpers.sysctl_oid.oid_kind",
+        "inline.struct.proc.p_list",
+        "inline.struct.thread.td_critnest",
+        "kabi.constant.UDATASEL",
+        "kabi.constant.UFSSEL",
+        "kabi.constant.UGSSEL",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.proc.p_sysent",
+        "kabi.offset.thread.td_proc",
+        "kimports.nanouptime",
+        "kimports.pause_sbt",
+        "symbol.allproc_lock",
+        "symbol.hz",
+        "symbol.tick_sbt"
+      ]
+    },
+    {
+      "id": "symbol.allproc_lock",
+      "kind": "symbol",
+      "native_fixture": "kmod/lkl_ifacetest/iface_symbol.c:iface_run_symbol",
+      "binding": {
+        "id": "symbol.allproc_lock",
+        "address": "0x3425d50",
+        "address_space": "data",
+        "c_type": "struct sx"
+      },
+      "invariant": "Observe independently located live kernel object, bounded clock interval, locked process list, or native initialized selector; never compare survey value against itself.",
+      "setup": "Read real relocated DATA symbol; acquire nonblocking shared allproc lock only for list walks; use bounded nanouptime timeout for ticks.",
+      "cleanup": "Release allproc shared lock before returning; clock tick wait holds no lock; other borrowed scalars unchanged.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_SYMBOL_ALLPROC_LOCK",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.allproc_lock",
+        "helpers.allproc_try_slock",
+        "helpers.lock_object.lo_flags",
+        "helpers.malloc_type.ks_magic",
+        "helpers.sx_sunlock",
+        "helpers.sysctl_oid.first_child",
+        "helpers.sysctl_oid.oid_kind",
+        "inline.struct.proc.p_list",
+        "inline.struct.thread.td_critnest",
+        "kabi.constant.UDATASEL",
+        "kabi.constant.UFSSEL",
+        "kabi.constant.UGSSEL",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.proc.p_sysent",
+        "kabi.offset.thread.td_proc",
+        "kimports.nanouptime",
+        "kimports.pause_sbt",
+        "symbol.allproc",
+        "symbol.hz",
+        "symbol.tick_sbt"
+      ]
+    },
+    {
+      "id": "symbol.kernel_arena",
+      "kind": "symbol",
+      "native_fixture": "kmod/lkl_ifacetest/iface_symbol.c:iface_run_symbol",
+      "binding": {
+        "id": "symbol.kernel_arena",
+        "address": "0x1ac2b60",
+        "address_space": "data",
+        "c_type": "struct vmem *"
+      },
+      "invariant": "persistent arena pointer, canonical 13-byte inline kernel arena name and independent DATA literal.",
+      "setup": "Inspect persistent target DATA object with a bounded relocated identity span; no callback or allocation.",
+      "cleanup": "No state mutated; all identity observations are read-only.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_SYMBOL_KERNEL_ARENA",
+      "supporting_bindings": [
+        "helpers.kernel_arena_identity_oracle",
+        "helpers.vmem.vm_name"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF"
+    },
+    {
+      "id": "symbol.max_ldt_segment",
+      "kind": "symbol",
+      "native_fixture": "kmod/lkl_ifacetest/iface_symbol.c:103-104 / IFACE_SHARED_LDT",
+      "binding": {
+        "id": "symbol.max_ldt_segment",
+        "address": "0x1aa2018",
+        "address_space": "data",
+        "c_type": "int32_t"
+      },
+      "invariant": "Must compare independent kernel-owned source/type against the selected live binding; a range, non-null or initialized bit is not sufficient.",
+      "setup": "No target resource acquired until an independently typed source with safe ownership and lifecycle is proven.",
+      "cleanup": "No target state changed.",
+      "execution": "NOT_IMPLEMENTED",
+      "prerequisite_ids": [
+        "helpers.kernel_sysctlbyname"
+      ],
+      "reason": "helpers.kernel_sysctlbyname (unproven): no independently qualified kernel-buffer value or target object identity oracle rejects another plausible in-range scalar/initialized object."
+    },
+    {
+      "id": "symbol.namei_zone",
+      "kind": "symbol",
+      "native_fixture": "kmod/lkl_ifacetest/iface_symbol.c:iface_run_symbol",
+      "binding": {
+        "id": "symbol.namei_zone",
+        "address": "0x355d5e0",
+        "address_space": "data",
+        "c_type": "struct uma_zone *"
+      },
+      "invariant": "persistent zone name pointer equals independently bound canonical NAMEI literal before bounded six-byte comparison.",
+      "setup": "Inspect persistent target DATA object with a bounded relocated identity span; no callback or allocation.",
+      "cleanup": "No state mutated; all identity observations are read-only.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_SYMBOL_NAMEI_ZONE",
+      "supporting_bindings": [
+        "helpers.namei_zone_identity_oracle",
+        "helpers.uma_zone.uz_name"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF"
+    },
+    {
+      "id": "symbol.pa_lock",
+      "kind": "symbol",
+      "native_fixture": "kmod/lkl_ifacetest/iface_symbol.c:iface_run_symbol",
+      "binding": {
+        "id": "symbol.pa_lock",
+        "address": "0x3bdc640",
+        "address_space": "data",
+        "c_type": "struct mtx_padalign[256]"
+      },
+      "invariant": "entire bounded 256 by 64 native lock stripe array has canonical vm page name pointers and bytes, rejecting a shifted base.",
+      "setup": "Inspect persistent target DATA object with a bounded relocated identity span; no callback or allocation.",
+      "cleanup": "No state mutated; all identity observations are read-only.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_SYMBOL_PA_LOCK",
+      "supporting_bindings": [
+        "helpers.pa_lock_identity_oracle",
+        "helpers.lock_object.lo_name",
+        "helpers.pa_lock_array_count",
+        "helpers.pa_lock_array_stride"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF"
+    },
+    {
+      "id": "symbol.proc0",
+      "kind": "symbol",
+      "native_fixture": "kmod/lkl_ifacetest/iface_symbol.c:iface_run_symbol",
+      "binding": {
+        "id": "symbol.proc0",
+        "address": "0x3424de8",
+        "address_space": "data",
+        "c_type": "struct proc"
+      },
+      "invariant": "Observe independently located live kernel object, bounded clock interval, locked process list, or native initialized selector; never compare survey value against itself.",
+      "setup": "Read real relocated DATA symbol; acquire nonblocking shared allproc lock only for list walks; use bounded nanouptime timeout for ticks.",
+      "cleanup": "Release allproc shared lock before returning; clock tick wait holds no lock; other borrowed scalars unchanged.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_SYMBOL_PROC0",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.allproc_lock",
+        "helpers.allproc_try_slock",
+        "helpers.lock_object.lo_flags",
+        "helpers.malloc_type.ks_magic",
+        "helpers.sx_sunlock",
+        "helpers.sysctl_oid.first_child",
+        "helpers.sysctl_oid.oid_kind",
+        "inline.struct.proc.p_list",
+        "inline.struct.thread.td_critnest",
+        "kabi.constant.UDATASEL",
+        "kabi.constant.UFSSEL",
+        "kabi.constant.UGSSEL",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.proc.p_sysent",
+        "kabi.offset.thread.td_proc",
+        "kimports.nanouptime",
+        "kimports.pause_sbt",
+        "symbol.allproc",
+        "symbol.allproc_lock",
+        "symbol.hz",
+        "symbol.tick_sbt"
+      ]
+    },
+    {
+      "id": "symbol.proctree_lock",
+      "kind": "symbol",
+      "native_fixture": "kmod/lkl_ifacetest/iface_symbol.c:iface_run_symbol",
+      "binding": {
+        "id": "symbol.proctree_lock",
+        "address": "0x3425d30",
+        "address_space": "data",
+        "c_type": "struct sx"
+      },
+      "invariant": "persistent process-tree lock name pointer equals independently bound proctree initializer before bounded comparison.",
+      "setup": "Inspect persistent target DATA object with a bounded relocated identity span; no callback or allocation.",
+      "cleanup": "No state mutated; all identity observations are read-only.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_SYMBOL_PROCTREE_LOCK",
+      "supporting_bindings": [
+        "helpers.proctree_lock_identity_oracle",
+        "helpers.lock_object.lo_name"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF"
+    },
+    {
+      "id": "symbol.sysctl___kern",
+      "kind": "symbol",
+      "native_fixture": "kmod/lkl_ifacetest/iface_symbol.c:iface_run_symbol",
+      "binding": {
+        "id": "symbol.sysctl___kern",
+        "address": "0x2445960",
+        "address_space": "data",
+        "c_type": "struct sysctl_oid"
+      },
+      "invariant": "registered kern OID canonical name pointer, CTL_KERN number, node kind and nonempty child list.",
+      "setup": "Inspect persistent target DATA object with a bounded relocated identity span; no callback or allocation.",
+      "cleanup": "No state mutated; all identity observations are read-only.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_SYMBOL_SYSCTL___KERN",
+      "supporting_bindings": [
+        "helpers.sysctl_kern_oid_identity_oracle",
+        "helpers.sysctl_oid.oid_name",
+        "helpers.sysctl_oid.oid_number",
+        "helpers.sysctl_oid.oid_kind",
+        "helpers.sysctl_oid.first_child"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF"
+    },
+    {
+      "id": "symbol.ticks",
+      "kind": "symbol",
+      "native_fixture": "kmod/lkl_ifacetest/iface_symbol.c:iface_run_symbol",
+      "binding": {
+        "id": "symbol.ticks",
+        "address": "0x3c4b1b8",
+        "address_space": "data",
+        "c_type": "int32_t"
+      },
+      "invariant": "Observe independently located live kernel object, bounded clock interval, locked process list, or native initialized selector; never compare survey value against itself.",
+      "setup": "Read real relocated DATA symbol; acquire nonblocking shared allproc lock only for list walks; use bounded nanouptime timeout for ticks.",
+      "cleanup": "Release allproc shared lock before returning; clock tick wait holds no lock; other borrowed scalars unchanged.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_SYMBOL_TICKS",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.allproc_lock",
+        "helpers.allproc_try_slock",
+        "helpers.lock_object.lo_flags",
+        "helpers.malloc_type.ks_magic",
+        "helpers.sx_sunlock",
+        "helpers.sysctl_oid.first_child",
+        "helpers.sysctl_oid.oid_kind",
+        "inline.struct.proc.p_list",
+        "inline.struct.thread.td_critnest",
+        "kabi.constant.UDATASEL",
+        "kabi.constant.UFSSEL",
+        "kabi.constant.UGSSEL",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.proc.p_sysent",
+        "kabi.offset.thread.td_proc",
+        "kimports.nanouptime",
+        "kimports.pause_sbt",
+        "symbol.allproc",
+        "symbol.allproc_lock",
+        "symbol.hz",
+        "symbol.tick_sbt"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,126 @@
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -53,7 +53,7 @@ LKL_ENTRY_POINTS := lkl_start_kernel lkl_sys_halt lkl_syscall lkl_trigger_irq \
+ 	lkl_get_free_irq lkl_put_irq lkl_is_running lkl_bug lkl_printf \
+ 	lkl_init lkl_cleanup lkl_external_task_claim_init \
+ 	lkl_external_task_bind lkl_external_task_bind_diagnostic \
+-	lkl_external_task_unbind \
++	lkl_external_task_try_bind lkl_external_task_unbind \
+ 	lkl_external_task_get_identity lkl_external_task_clone \
+ 	lkl_external_task_commit lkl_external_task_rollback \
+ 	lkl_external_task_exit_commit lkl_external_task_wait \
+diff --git a/arch/lkl/include/asm/cpu.h b/arch/lkl/include/asm/cpu.h
+--- a/arch/lkl/include/asm/cpu.h
++++ b/arch/lkl/include/asm/cpu.h
+@@ -2,6 +2,7 @@
+ #define _ASM_LKL_CPU_H
+ 
+ int lkl_cpu_get(void);
++int lkl_cpu_try_get(void);
+ void lkl_cpu_put(void);
+ int lkl_cpu_try_run_irq(int irq);
+ int lkl_cpu_init(void);
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -110,6 +110,16 @@ int lkl_cpu_get(void)
+ 	return ret;
+ }
+ 
++int lkl_cpu_try_get(void)
++{
++	int ret;
++
++	ret = __cpu_try_get_lock(1);
++	__cpu_try_get_unlock(ret, 1);
++
++	return ret;
++}
++
+ void lkl_cpu_put(void)
+ {
+ 	lkl_ops->mutex_lock(cpu.lock);
+diff --git a/arch/lkl/kernel/external_tasks.c b/arch/lkl/kernel/external_tasks.c
+--- a/arch/lkl/kernel/external_tasks.c
++++ b/arch/lkl/kernel/external_tasks.c
+@@ -336,6 +336,23 @@ static int external_cpu_get(void)
+ 	return ret;
+ }
+ 
++static int external_cpu_try_get(void)
++{
++	struct lkl_task_binding *binding;
++	int ret = lkl_cpu_try_get();
++
++	if (ret == 0)
++		return -EAGAIN;
++	if (ret < 0)
++		return ret;
++	binding = current_binding();
++	if (binding && binding->mapping_transaction) {
++		lkl_cpu_put();
++		return -EBUSY;
++	}
++	return ret;
++}
++
+ static struct task_struct *find_get_task(pid_t pid)
+ {
+ 	struct task_struct *task;
+@@ -2355,6 +2372,7 @@ static int external_task_bind(
+ static int external_task_bind(
+ 	struct lkl_external_task *handle,
+-	struct lkl_external_task_bind_diagnostic *diagnostic)
++	struct lkl_external_task_bind_diagnostic *diagnostic,
++	bool wait_for_cpu)
+ {
+ 	struct lkl_task_binding *binding;
+ 	lkl_thread_t caller = lkl_ops->thread_self();
+@@ -2395,7 +2413,7 @@ static int external_task_bind(
+ 		diagnostic->owner_thread = handle->owner;
+ 		diagnostic->task_exit_state = READ_ONCE(handle->task->exit_state);
+ 	}
+-	ret = external_cpu_get();
++	ret = wait_for_cpu ? external_cpu_get() : external_cpu_try_get();
+ 	if (ret < 0) {
+ 		if (diagnostic)
+ 			diagnostic->reason = LKL_EXTERNAL_BIND_CPU;
+@@ -2465,15 +2483,20 @@ static int external_task_bind(
+ int lkl_external_task_bind(struct lkl_external_task *handle)
+ {
+-	return external_task_bind(handle, NULL);
++	return external_task_bind(handle, NULL, true);
+ }
+ 
++int lkl_external_task_try_bind(struct lkl_external_task *handle)
++{
++	return external_task_bind(handle, NULL, false);
++}
++
+ int lkl_external_task_bind_diagnostic(
+ 	struct lkl_external_task *handle,
+ 	struct lkl_external_task_bind_diagnostic *diagnostic)
+ {
+ 	if (!diagnostic)
+ 		return -EINVAL;
+-	return external_task_bind(handle, diagnostic);
++	return external_task_bind(handle, diagnostic, true);
+ }
+ 
+ int lkl_external_task_unbind(struct lkl_external_task *handle)
+diff --git a/tools/lkl/include/lkl_external_task.h b/tools/lkl/include/lkl_external_task.h
+--- a/tools/lkl/include/lkl_external_task.h
++++ b/tools/lkl/include/lkl_external_task.h
+@@ -364,6 +364,11 @@ int lkl_external_task_claim_init(struct lkl_external_task **task_out);
+ 
+ /* Bind/unbind named LKL wrappers to one native caller for this Linux task. */
+ int lkl_external_task_bind(struct lkl_external_task *task);
++/*
++ * Bind only when the LKL CPU lease is immediately available. Returns
++ * -LKL_EAGAIN without changing task ownership when another thread owns it.
++ */
++int lkl_external_task_try_bind(struct lkl_external_task *task);
+ 
+ /*
+  * Opt-in bind diagnostics. This performs the bind once and reports the exact

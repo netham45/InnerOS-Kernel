@@ -1,0 +1,1767 @@
+{
+  "family": "function_misc",
+  "firmware": "10.60",
+  "cases": [
+    {
+      "id": "hook.kimports.callout_reset_sbt_on.fn",
+      "kind": "hook",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "hook.kimports.callout_reset_sbt_on.fn",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "void *"
+          ],
+          "variadic": false,
+          "c": "void callback(void *);"
+        },
+        "value": 3,
+        "value_semantics": "zero_based_callback_argument_index"
+      },
+      "invariant": "Native callout_reset_sbt_on invokes the module callback once on its own bounded timer; a persistent heap completion records the firing, drain confirms inactivity, and a second future arm is cancelled.",
+      "setup": "Allocate zeroed persistent timer/completion outside locks; register one-shot callback in separately ACKed callback phase after standard cases.",
+      "cleanup": "Cancel/drain the timer; its heap callback owner stays pinned even after successful drain because a previously fetched callback may still arrive. A timeout pins the module with CALLBACK_TIMEOUT.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_HOOK_KIMPORTS_CALLOUT_RESET_SBT_ON_FN",
+      "phase": "callback",
+      "callback_rank": 10,
+      "callback_timeout_ms": 100,
+      "kernel_callbacks": [
+        "ps5_time_callout_fire"
+      ],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "kimports.callout_init",
+        "kimports.callout_reset_sbt_on",
+        "kimports.callout_stop_safe",
+        "kimports.nanouptime",
+        "kimports.pause_sbt",
+        "kimports.malloc",
+        "kimports.free",
+        "helpers.M_TEMP",
+        "symbol.tick_sbt",
+        "inline.struct.thread.td_critnest"
+      ]
+    },
+    {
+      "id": "hook.kimports.cpu_fork_kthread_handler.fn",
+      "kind": "hook",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "hook.kimports.cpu_fork_kthread_handler.fn",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "void *"
+          ],
+          "variadic": false,
+          "c": "void callback(void *);"
+        },
+        "value": 1,
+        "value_semantics": "zero_based_callback_argument_index"
+      },
+      "invariant": "The exact native callback-function operand invokes persistent module worker once on a new owned kernel thread/process; independent thread/process identities, terminal exit and reaper eventhandler callbacks confirm completion.",
+      "setup": "Allocate persistent owned worker state; register thread/process destructor observers, construct STOPPED native kernel worker, then schedule in ACKed callback phase.",
+      "cleanup": "Unregister/drain observers; pin successful worker state through session because native destructor is not a proved post-reaper free barrier; pin on timeout and stop later callback IDs.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_HOOK_KIMPORTS_CPU_FORK_KTHREAD_HANDLER_FN",
+      "phase": "callback",
+      "callback_rank": 70,
+      "callback_timeout_ms": 12000,
+      "kernel_callbacks": [
+        "ps5_lifecycle_worker",
+        "ps5_lifecycle_thread_dtor"
+      ],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "kimports.cpu_fork_kthread_handler",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.thread.td_lock",
+        "kabi.offset.mtx.mtx_lock",
+        "kabi.offset.proc.p_threads",
+        "symbol.M_SONAME",
+        "symbol.proc0",
+        "kimports.pause_sbt",
+        "helpers.malloc",
+        "helpers.eventhandler_register",
+        "helpers.eventhandler_find_list",
+        "helpers.eventhandler_deregister",
+        "helpers.thread_dtor_name",
+        "helpers.process_dtor_name",
+        "helpers.kthread_add",
+        "helpers.kthread_exit",
+        "helpers.kproc_create",
+        "helpers.kproc_exit",
+        "helpers.thread_lock_flags_",
+        "helpers.mtx_unlock_spin_flags_",
+        "helpers.sched_add"
+      ]
+    },
+    {
+      "id": "hook.kimports.kproc_create.fn",
+      "kind": "hook",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "hook.kimports.kproc_create.fn",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "void *"
+          ],
+          "variadic": false,
+          "c": "void callback(void *);"
+        },
+        "value": 0,
+        "value_semantics": "zero_based_callback_argument_index"
+      },
+      "invariant": "The exact native callback-function operand invokes persistent module worker once on a new owned kernel thread/process; independent thread/process identities, terminal exit and reaper eventhandler callbacks confirm completion.",
+      "setup": "Allocate persistent owned worker state; register thread/process destructor observers, construct STOPPED native kernel worker, then schedule in ACKed callback phase.",
+      "cleanup": "Unregister/drain observers; pin successful worker state through session because native destructor is not a proved post-reaper free barrier; pin on timeout and stop later callback IDs.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_HOOK_KIMPORTS_KPROC_CREATE_FN",
+      "phase": "callback",
+      "callback_rank": 80,
+      "callback_timeout_ms": 12000,
+      "kernel_callbacks": [
+        "ps5_lifecycle_worker",
+        "ps5_lifecycle_thread_dtor",
+        "ps5_lifecycle_process_dtor"
+      ],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "kimports.kproc_create",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.thread.td_lock",
+        "kabi.offset.mtx.mtx_lock",
+        "kabi.offset.proc.p_threads",
+        "symbol.M_SONAME",
+        "symbol.proc0",
+        "kimports.pause_sbt",
+        "helpers.malloc",
+        "helpers.eventhandler_register",
+        "helpers.eventhandler_find_list",
+        "helpers.eventhandler_deregister",
+        "helpers.thread_dtor_name",
+        "helpers.process_dtor_name",
+        "helpers.kthread_add",
+        "helpers.kthread_exit",
+        "helpers.kproc_create",
+        "helpers.kproc_exit",
+        "helpers.thread_lock_flags_",
+        "helpers.mtx_unlock_spin_flags_",
+        "helpers.sched_add"
+      ]
+    },
+    {
+      "id": "hook.kimports.kproc_kthread_add.fn",
+      "kind": "hook",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "hook.kimports.kproc_kthread_add.fn",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "void *"
+          ],
+          "variadic": false,
+          "c": "void callback(void *);"
+        },
+        "value": 0,
+        "value_semantics": "zero_based_callback_argument_index"
+      },
+      "invariant": "The exact native callback-function operand invokes persistent module worker once on a new owned kernel thread/process; independent thread/process identities, terminal exit and reaper eventhandler callbacks confirm completion.",
+      "setup": "Allocate persistent owned worker state; register thread/process destructor observers, construct STOPPED native kernel worker, then schedule in ACKed callback phase.",
+      "cleanup": "Unregister/drain observers; pin successful worker state through session because native destructor is not a proved post-reaper free barrier; pin on timeout and stop later callback IDs.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_HOOK_KIMPORTS_KPROC_KTHREAD_ADD_FN",
+      "phase": "callback",
+      "callback_rank": 80,
+      "callback_timeout_ms": 12000,
+      "kernel_callbacks": [
+        "ps5_lifecycle_worker",
+        "ps5_lifecycle_thread_dtor",
+        "ps5_lifecycle_process_dtor"
+      ],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "kimports.kproc_kthread_add",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.thread.td_lock",
+        "kabi.offset.mtx.mtx_lock",
+        "kabi.offset.proc.p_threads",
+        "symbol.M_SONAME",
+        "symbol.proc0",
+        "kimports.pause_sbt",
+        "helpers.malloc",
+        "helpers.eventhandler_register",
+        "helpers.eventhandler_find_list",
+        "helpers.eventhandler_deregister",
+        "helpers.thread_dtor_name",
+        "helpers.process_dtor_name",
+        "helpers.kthread_add",
+        "helpers.kthread_exit",
+        "helpers.kproc_create",
+        "helpers.kproc_exit",
+        "helpers.thread_lock_flags_",
+        "helpers.mtx_unlock_spin_flags_",
+        "helpers.sched_add"
+      ]
+    },
+    {
+      "id": "hook.moduledata.evhand",
+      "kind": "hook",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "hook.moduledata.evhand",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct module *",
+            "int",
+            "void *"
+          ],
+          "variadic": false,
+          "c": "int callback(struct module *, int, void *);"
+        },
+        "offset": 8
+      },
+      "invariant": "A real moduledata event handler is invoked only after a reversible native module registration and independently observed load/unload callback.",
+      "setup": "Do not allocate or register an owned moduledata until native rollback and callback drain are proven.",
+      "cleanup": "No registry or process state mutated while rollback prerequisite remains unproven.",
+      "execution": "NOT_IMPLEMENTED",
+      "reason": "helpers.module_register_init_unregister (unproven): native moduledata registration has no proved paired unregister and callback drain ABI; do not leave an owned handler registered after this case.",
+      "prerequisite_ids": [
+        "helpers.module_register_init_unregister"
+      ]
+    },
+    {
+      "id": "hook.sysent.sy_call",
+      "kind": "hook",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "hook.sysent.sy_call",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "void *"
+          ],
+          "variadic": false,
+          "c": "int callback(struct thread *, void *);"
+        },
+        "offset": 8
+      },
+      "invariant": "An ACKed ARM installs a module callback only in the invoking process private clone; the owned 504 trigger enters it once, chains to saved native target, and FINISH confirms restored bytes and drained active handlers while retaining heap owner.",
+      "setup": "Typed copyin validates user-owned clone witness, invoking process PID and clone bounds; allocate persistent owner and preserve original callback before installing.",
+      "cleanup": "Restore the exact cloned slot after the controlled trigger; FINISH waits for zero active handlers and zero in-flight callbacks. Published heap owner remains pinned through success; timeout pins clone/module.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_HOOK_SYSENT_SY_CALL",
+      "phase": "callback",
+      "callback_rank": 85,
+      "callback_timeout_ms": 5000,
+      "kernel_callbacks": [
+        "ps5_misc_clone_syscall"
+      ],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "kimports.copyin",
+        "kimports.copyout",
+        "kimports.malloc",
+        "kimports.free",
+        "kimports.pause_sbt",
+        "helpers.M_TEMP",
+        "helpers.M_WAITOK",
+        "helpers.private_vector_callback_owner",
+        "helpers.private_vector_callback_active",
+        "helpers.private_vector_original_syscall",
+        "helpers.private_vector_original_fetch",
+        "helpers.private_vector_original_set",
+        "helpers.private_vector_original_trap",
+        "helpers.sysentvec.stock_677",
+        "helpers.sysentvec.stock_734",
+        "helpers.sysentvec.stock_734_alt",
+        "helpers.iface_clone_owner_magic_offset",
+        "helpers.iface_clone_owner_magic",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.proc.p_sysent",
+        "kabi.offset.sysentvec.sv_table",
+        "kabi.size.sysent"
+      ],
+      "witnesses": [
+        "clone_private_vector",
+        "callback_reentry"
+      ]
+    },
+    {
+      "id": "hook.sysentvec.sv_fetch_syscall_args",
+      "kind": "hook",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "hook.sysentvec.sv_fetch_syscall_args",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "struct syscall_args *"
+          ],
+          "variadic": false,
+          "c": "int callback(struct thread *, struct syscall_args *);"
+        },
+        "offset": 176
+      },
+      "invariant": "An ACKed ARM installs a module callback only in the invoking process private clone; the owned 504 trigger enters it once, chains to saved native target, and FINISH confirms restored bytes and drained active handlers while retaining heap owner.",
+      "setup": "Typed copyin validates user-owned clone witness, invoking process PID and clone bounds; allocate persistent owner and preserve original callback before installing.",
+      "cleanup": "Restore the exact cloned slot after the controlled trigger; FINISH waits for zero active handlers and zero in-flight callbacks. Published heap owner remains pinned through success; timeout pins clone/module.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_HOOK_SYSENTVEC_SV_FETCH_SYSCALL_ARGS",
+      "phase": "callback",
+      "callback_rank": 86,
+      "callback_timeout_ms": 5000,
+      "kernel_callbacks": [
+        "ps5_misc_clone_fetch"
+      ],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "kimports.copyin",
+        "kimports.copyout",
+        "kimports.malloc",
+        "kimports.free",
+        "kimports.pause_sbt",
+        "helpers.M_TEMP",
+        "helpers.M_WAITOK",
+        "helpers.private_vector_callback_owner",
+        "helpers.private_vector_callback_active",
+        "helpers.private_vector_original_syscall",
+        "helpers.private_vector_original_fetch",
+        "helpers.private_vector_original_set",
+        "helpers.private_vector_original_trap",
+        "helpers.sysentvec.stock_677",
+        "helpers.sysentvec.stock_734",
+        "helpers.sysentvec.stock_734_alt",
+        "helpers.iface_clone_owner_magic_offset",
+        "helpers.iface_clone_owner_magic",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.proc.p_sysent",
+        "kabi.offset.sysentvec.sv_table",
+        "kabi.size.sysent"
+      ],
+      "witnesses": [
+        "clone_private_vector",
+        "callback_reentry"
+      ]
+    },
+    {
+      "id": "hook.sysentvec.sv_set_syscall_retval",
+      "kind": "hook",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "hook.sysentvec.sv_set_syscall_retval",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct thread *",
+            "int"
+          ],
+          "variadic": false,
+          "c": "void callback(struct thread *, int);"
+        },
+        "offset": 168
+      },
+      "invariant": "An ACKed ARM installs a module callback only in the invoking process private clone; the owned 504 trigger enters it once, chains to saved native target, and FINISH confirms restored bytes and drained active handlers while retaining heap owner.",
+      "setup": "Typed copyin validates user-owned clone witness, invoking process PID and clone bounds; allocate persistent owner and preserve original callback before installing.",
+      "cleanup": "Restore the exact cloned slot after the controlled trigger; FINISH waits for zero active handlers and zero in-flight callbacks. Published heap owner remains pinned through success; timeout pins clone/module.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_HOOK_SYSENTVEC_SV_SET_SYSCALL_RETVAL",
+      "phase": "callback",
+      "callback_rank": 87,
+      "callback_timeout_ms": 5000,
+      "kernel_callbacks": [
+        "ps5_misc_clone_set"
+      ],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "kimports.copyin",
+        "kimports.copyout",
+        "kimports.malloc",
+        "kimports.free",
+        "kimports.pause_sbt",
+        "helpers.M_TEMP",
+        "helpers.M_WAITOK",
+        "helpers.private_vector_callback_owner",
+        "helpers.private_vector_callback_active",
+        "helpers.private_vector_original_syscall",
+        "helpers.private_vector_original_fetch",
+        "helpers.private_vector_original_set",
+        "helpers.private_vector_original_trap",
+        "helpers.sysentvec.stock_677",
+        "helpers.sysentvec.stock_734",
+        "helpers.sysentvec.stock_734_alt",
+        "helpers.iface_clone_owner_magic_offset",
+        "helpers.iface_clone_owner_magic",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.proc.p_sysent",
+        "kabi.offset.sysentvec.sv_table",
+        "kabi.size.sysent"
+      ],
+      "witnesses": [
+        "clone_private_vector",
+        "callback_reentry"
+      ]
+    },
+    {
+      "id": "hook.sysentvec.sv_trap",
+      "kind": "hook",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "hook.sysentvec.sv_trap",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *"
+          ],
+          "variadic": false,
+          "c": "int callback(struct thread *);"
+        },
+        "offset": 240
+      },
+      "invariant": "An ACKed ARM installs a module callback only in the invoking process private clone; an owned sibling fault reaches it once, chains to saved native target, and FINISH confirms sibling joined, restored bytes and drained handlers while retaining heap owner.",
+      "setup": "Typed copyin validates user-owned clone witness, invoking process PID and clone bounds; allocate persistent owner and preserve original callback before installing.",
+      "cleanup": "Observe sibling user fault, join it, restore the exact cloned slot at FINISH, then wait for zero active/in-flight handlers. Published heap owner stays pinned; timeout pins clone/module.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_DATA_HOOK_SYSENTVEC_SV_TRAP",
+      "phase": "callback",
+      "callback_rank": 88,
+      "callback_timeout_ms": 5000,
+      "kernel_callbacks": [
+        "ps5_misc_clone_trap"
+      ],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "kimports.copyin",
+        "kimports.copyout",
+        "kimports.malloc",
+        "kimports.free",
+        "kimports.pause_sbt",
+        "helpers.M_TEMP",
+        "helpers.M_WAITOK",
+        "helpers.private_vector_callback_owner",
+        "helpers.private_vector_callback_active",
+        "helpers.private_vector_original_syscall",
+        "helpers.private_vector_original_fetch",
+        "helpers.private_vector_original_set",
+        "helpers.private_vector_original_trap",
+        "helpers.sysentvec.stock_677",
+        "helpers.sysentvec.stock_734",
+        "helpers.sysentvec.stock_734_alt",
+        "helpers.iface_clone_owner_magic_offset",
+        "helpers.iface_clone_owner_magic",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.proc.p_sysent",
+        "kabi.offset.sysentvec.sv_table",
+        "kabi.size.sysent"
+      ],
+      "witnesses": [
+        "clone_private_vector",
+        "fault_sibling",
+        "callback_reentry"
+      ]
+    },
+    {
+      "id": "kimports.cap_rights_init_",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "kimports.cap_rights_init_",
+        "address": "0x3089c0",
+        "address_space": "text",
+        "function": "__cap_rights_init",
+        "prototype": {
+          "return_type": "cap_rights_t *",
+          "argument_types": [
+            "int",
+            "cap_rights_t *"
+          ],
+          "variadic": true,
+          "c": "cap_rights_t * __cap_rights_init(int, cap_rights_t *, ...);"
+        }
+      },
+      "invariant": "Exercise real native bound call on a test-owned resource; check native output, independent user PID/bytes, or stable real identity; no fabricated return.",
+      "setup": "User-origin 504 call; allocate only bounded owned null-device descriptors, loopback endpoints, or KVA as needed; no module callbacks.",
+      "cleanup": "Close both owned file/socket descriptors, drop all holds, release KVA; never sleep while any lock or critical nesting remains.",
+      "execution": "call",
+      "macro": "PS5_CASE_DATA_KIMPORTS_CAP_RIGHTS_INIT",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.file.f_count",
+        "helpers.ucred.cr_ref",
+        "inline.struct.thread.td_critnest",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "kimports.crfree",
+        "kimports.kva_free",
+        "loader.PRIV_DRIVER"
+      ]
+    },
+    {
+      "id": "kimports.crhold",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "kimports.crhold",
+        "address": "0x2f7590",
+        "address_space": "text",
+        "function": "crhold",
+        "prototype": {
+          "return_type": "struct ucred *",
+          "argument_types": [
+            "struct ucred *"
+          ],
+          "variadic": false,
+          "c": "struct ucred * crhold(struct ucred *);"
+        }
+      },
+      "invariant": "Exercise real native bound call on a test-owned resource; check native output, independent user PID/bytes, or stable real identity; no fabricated return.",
+      "setup": "User-origin 504 call; allocate only bounded owned null-device descriptors, loopback endpoints, or KVA as needed; no module callbacks.",
+      "cleanup": "Close both owned file/socket descriptors, drop all holds, release KVA; never sleep while any lock or critical nesting remains.",
+      "execution": "call",
+      "macro": "PS5_CASE_DATA_KIMPORTS_CRHOLD",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.file.f_count",
+        "helpers.ucred.cr_ref",
+        "inline.struct.thread.td_critnest",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "kimports.crfree",
+        "kimports.kva_free",
+        "loader.PRIV_DRIVER"
+      ]
+    },
+    {
+      "id": "kimports.finstall",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "kimports.finstall",
+        "address": "0x748140",
+        "address_space": "text",
+        "function": "finstall",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "struct file *",
+            "int *",
+            "int",
+            "struct filecaps *"
+          ],
+          "variadic": false,
+          "c": "int finstall(struct thread *, struct file *, int *, int, struct filecaps *);"
+        }
+      },
+      "invariant": "Exercise real native bound call on a test-owned resource; check native output, independent user PID/bytes, or stable real identity; no fabricated return.",
+      "setup": "User-origin 504 call; allocate only bounded owned null-device descriptors, loopback endpoints, or KVA as needed; no module callbacks.",
+      "cleanup": "Close both owned file/socket descriptors, drop all holds, release KVA; never sleep while any lock or critical nesting remains.",
+      "execution": "call",
+      "macro": "PS5_CASE_DATA_KIMPORTS_FINSTALL",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.file.f_count",
+        "helpers.ucred.cr_ref",
+        "inline.struct.thread.td_critnest",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "kimports.crfree",
+        "kimports.kva_free",
+        "loader.PRIV_DRIVER"
+      ]
+    },
+    {
+      "id": "kimports.fpugetregs",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "kimports.fpugetregs",
+        "address": "0x74ce40",
+        "address_space": "text",
+        "function": "fpugetregs",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *"
+          ],
+          "variadic": false,
+          "c": "int fpugetregs(struct thread *);"
+        }
+      },
+      "invariant": "Exercise real native bound call on a test-owned resource; check native output, independent user PID/bytes, or stable real identity; no fabricated return.",
+      "setup": "User-origin 504 call; allocate only bounded owned null-device descriptors, loopback endpoints, or KVA as needed; no module callbacks.",
+      "cleanup": "Close both owned file/socket descriptors, drop all holds, release KVA; never sleep while any lock or critical nesting remains.",
+      "execution": "call",
+      "macro": "PS5_CASE_DATA_KIMPORTS_FPUGETREGS",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.file.f_count",
+        "helpers.ucred.cr_ref",
+        "inline.struct.thread.td_critnest",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "kimports.crfree",
+        "kimports.kva_free",
+        "loader.PRIV_DRIVER"
+      ]
+    },
+    {
+      "id": "kimports.fpusetregs",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "kimports.fpusetregs",
+        "address": "0x74d0a0",
+        "address_space": "text",
+        "function": "fpusetregs",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "const void *",
+            "const void *",
+            "size_t"
+          ],
+          "variadic": false,
+          "c": "int fpusetregs(struct thread *, const void *, const void *, size_t);"
+        }
+      },
+      "invariant": "Native ia_fpu requires an owned saved image, independently located user-save area and unchanged-state restoration; no safe image adapter is implemented.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "NOT_IMPLEMENTED",
+      "reason": "helpers.pcb_user_save_area (unproven): Inline PCB+0x1c0 user-image accessor and full enabled XSAVE extent/ownership contract remain unqualified; pcb_save is not a pointer at that offset.",
+      "prerequisite_ids": [
+        "helpers.pcb_user_save_area"
+      ]
+    },
+    {
+      "id": "kimports.kern_getpeername",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "kimports.kern_getpeername",
+        "address": "0x5590a0",
+        "address_space": "text",
+        "function": "kern_getpeername",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "int",
+            "struct sockaddr **",
+            "unsigned int *"
+          ],
+          "variadic": false,
+          "c": "int kern_getpeername(struct thread *, int, struct sockaddr **, unsigned int *);"
+        }
+      },
+      "invariant": "Exercise real native bound call on a test-owned resource; check native output, independent user PID/bytes, or stable real identity; no fabricated return.",
+      "setup": "User-origin 504 call; allocate only bounded owned null-device descriptors, loopback endpoints, or KVA as needed; no module callbacks.",
+      "cleanup": "Close both owned file/socket descriptors, drop all holds, release KVA; never sleep while any lock or critical nesting remains.",
+      "execution": "call",
+      "macro": "PS5_CASE_DATA_KIMPORTS_KERN_GETPEERNAME",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.file.f_count",
+        "helpers.ucred.cr_ref",
+        "inline.struct.thread.td_critnest",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "kimports.crfree",
+        "kimports.kva_free",
+        "loader.PRIV_DRIVER"
+      ]
+    },
+    {
+      "id": "kimports.kern_listen",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "kimports.kern_listen",
+        "address": "0x5566f0",
+        "address_space": "text",
+        "function": "sys_listen",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "struct listen_args *"
+          ],
+          "variadic": false,
+          "c": "int sys_listen(struct thread *, struct listen_args *);"
+        }
+      },
+      "invariant": "Exercise real native bound call on a test-owned resource; check native output, independent user PID/bytes, or stable real identity; no fabricated return.",
+      "setup": "User-origin 504 call; allocate only bounded owned null-device descriptors, loopback endpoints, or KVA as needed; no module callbacks.",
+      "cleanup": "Close both owned file/socket descriptors, drop all holds, release KVA; never sleep while any lock or critical nesting remains.",
+      "execution": "call",
+      "macro": "PS5_CASE_DATA_KIMPORTS_KERN_LISTEN",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.file.f_count",
+        "helpers.ucred.cr_ref",
+        "inline.struct.thread.td_critnest",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "kimports.crfree",
+        "kimports.kva_free",
+        "loader.PRIV_DRIVER"
+      ]
+    },
+    {
+      "id": "kimports.kern_preadv",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "kimports.kern_preadv",
+        "address": "0x513830",
+        "address_space": "text",
+        "function": "kern_preadv",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "int",
+            "struct uio *",
+            "int64_t"
+          ],
+          "variadic": false,
+          "c": "int kern_preadv(struct thread *, int, struct uio *, int64_t);"
+        }
+      },
+      "invariant": "Exercise real native bound call on a test-owned resource; check native output, independent user PID/bytes, or stable real identity; no fabricated return.",
+      "setup": "User-origin 504 call; allocate only bounded owned null-device descriptors, loopback endpoints, or KVA as needed; no module callbacks.",
+      "cleanup": "Close both owned file/socket descriptors, drop all holds, release KVA; never sleep while any lock or critical nesting remains.",
+      "execution": "call",
+      "macro": "PS5_CASE_DATA_KIMPORTS_KERN_PREADV",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.file.f_count",
+        "helpers.ucred.cr_ref",
+        "inline.struct.thread.td_critnest",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "kimports.crfree",
+        "kimports.kva_free",
+        "loader.PRIV_DRIVER"
+      ]
+    },
+    {
+      "id": "kimports.kern_pwritev",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "kimports.kern_pwritev",
+        "address": "0x513e50",
+        "address_space": "text",
+        "function": "kern_pwritev",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "int",
+            "struct uio *",
+            "int64_t"
+          ],
+          "variadic": false,
+          "c": "int kern_pwritev(struct thread *, int, struct uio *, int64_t);"
+        }
+      },
+      "invariant": "Exercise real native bound call on a test-owned resource; check native output, independent user PID/bytes, or stable real identity; no fabricated return.",
+      "setup": "User-origin 504 call; allocate only bounded owned null-device descriptors, loopback endpoints, or KVA as needed; no module callbacks.",
+      "cleanup": "Close both owned file/socket descriptors, drop all holds, release KVA; never sleep while any lock or critical nesting remains.",
+      "execution": "call",
+      "macro": "PS5_CASE_DATA_KIMPORTS_KERN_PWRITEV",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.file.f_count",
+        "helpers.ucred.cr_ref",
+        "inline.struct.thread.td_critnest",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "kimports.crfree",
+        "kimports.kva_free",
+        "loader.PRIV_DRIVER"
+      ]
+    },
+    {
+      "id": "kimports.kern_wait6",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "kimports.kern_wait6",
+        "address": "0xbd90b0",
+        "address_space": "text",
+        "function": "kern_wait6",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "int",
+            "int64_t",
+            "int *",
+            "int",
+            "struct __wrusage *",
+            "struct siginfo *"
+          ],
+          "variadic": false,
+          "c": "int kern_wait6(struct thread *, int, int64_t, int *, int, struct __wrusage *, struct siginfo *);"
+        }
+      },
+      "invariant": "Exercise real native bound call on a test-owned resource; check native output, independent user PID/bytes, or stable real identity; no fabricated return.",
+      "setup": "User-origin 504 call; allocate only bounded owned null-device descriptors, loopback endpoints, or KVA as needed; no module callbacks.",
+      "cleanup": "Close both owned file/socket descriptors, drop all holds, release KVA; never sleep while any lock or critical nesting remains.",
+      "execution": "call",
+      "macro": "PS5_CASE_DATA_KIMPORTS_KERN_WAIT6",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.file.f_count",
+        "helpers.ucred.cr_ref",
+        "inline.struct.thread.td_critnest",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "kimports.crfree",
+        "kimports.kva_free",
+        "loader.PRIV_DRIVER"
+      ]
+    },
+    {
+      "id": "kimports.kern_yield",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "kimports.kern_yield",
+        "address": "0xc02a80",
+        "address_space": "text",
+        "function": "kern_yield",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "int"
+          ],
+          "variadic": false,
+          "c": "void kern_yield(int);"
+        }
+      },
+      "invariant": "Exercise real native bound call on a test-owned resource; check native output, independent user PID/bytes, or stable real identity; no fabricated return.",
+      "setup": "User-origin 504 call; allocate only bounded owned null-device descriptors, loopback endpoints, or KVA as needed; no module callbacks.",
+      "cleanup": "Close both owned file/socket descriptors, drop all holds, release KVA; never sleep while any lock or critical nesting remains.",
+      "execution": "call",
+      "macro": "PS5_CASE_DATA_KIMPORTS_KERN_YIELD",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.file.f_count",
+        "helpers.ucred.cr_ref",
+        "inline.struct.thread.td_critnest",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "kimports.crfree",
+        "kimports.kva_free",
+        "loader.PRIV_DRIVER"
+      ]
+    },
+    {
+      "id": "kimports.kva_alloc",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "kimports.kva_alloc",
+        "address": "0x52a8b0",
+        "address_space": "text",
+        "function": "kva_alloc",
+        "prototype": {
+          "return_type": "uint64_t",
+          "argument_types": [
+            "uint64_t"
+          ],
+          "variadic": false,
+          "c": "uint64_t kva_alloc(uint64_t);"
+        }
+      },
+      "invariant": "Exercise real native bound call on a test-owned resource; check native output, independent user PID/bytes, or stable real identity; no fabricated return.",
+      "setup": "User-origin 504 call; allocate only bounded owned null-device descriptors, loopback endpoints, or KVA as needed; no module callbacks.",
+      "cleanup": "Close both owned file/socket descriptors, drop all holds, release KVA; never sleep while any lock or critical nesting remains.",
+      "execution": "call",
+      "macro": "PS5_CASE_DATA_KIMPORTS_KVA_ALLOC",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.file.f_count",
+        "helpers.ucred.cr_ref",
+        "inline.struct.thread.td_critnest",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "kimports.crfree",
+        "kimports.kva_free",
+        "loader.PRIV_DRIVER"
+      ]
+    },
+    {
+      "id": "kimports.printf",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "kimports.printf",
+        "address": "0x4d7150",
+        "address_space": "text",
+        "function": "printf",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "const char *"
+          ],
+          "variadic": true,
+          "c": "int printf(const char *, ...);"
+        }
+      },
+      "invariant": "Exercise real native bound call on a test-owned resource; check native output, independent user PID/bytes, or stable real identity; no fabricated return.",
+      "setup": "User-origin 504 call; allocate only bounded owned null-device descriptors, loopback endpoints, or KVA as needed; no module callbacks.",
+      "cleanup": "Close both owned file/socket descriptors, drop all holds, release KVA; never sleep while any lock or critical nesting remains.",
+      "execution": "call",
+      "macro": "PS5_CASE_DATA_KIMPORTS_PRINTF",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.file.f_count",
+        "helpers.ucred.cr_ref",
+        "inline.struct.thread.td_critnest",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "kimports.crfree",
+        "kimports.kva_free",
+        "loader.PRIV_DRIVER"
+      ]
+    },
+    {
+      "id": "kimports.tdsignal",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "kimports.tdsignal",
+        "address": "0x5877a0",
+        "address_space": "text",
+        "function": "tdsignal",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct thread *",
+            "int"
+          ],
+          "variadic": false,
+          "c": "void tdsignal(struct thread *, int);"
+        }
+      },
+      "invariant": "The native tdsignal target is a distinct registered user sibling td; that sibling actually consumes one SIGUSR1 via bounded sigtimedwait.",
+      "setup": "Await a user sibling which blocks SIGUSR1, records typed thr_self TID and registers its own 504 thread identity before kernel delivery.",
+      "cleanup": "Sibling restores its full original signal mask and joins after consumption; no self-signal is permitted.",
+      "execution": "NOT_IMPLEMENTED",
+      "reason": "helpers.owned_thread_signal_delivery (unproven): THREAD runtime ownership exists, but no distinct sibling registration plus bounded user sigtimedwait and full-mask restoration witness is implemented.",
+      "prerequisite_ids": [
+        "helpers.owned_thread_signal_delivery"
+      ]
+    },
+    {
+      "id": "kimports.tidhash_add",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "kimports.tidhash_add",
+        "address": "0xb8a7d0",
+        "address_space": "text",
+        "function": "tidhash_add",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct thread *"
+          ],
+          "variadic": false,
+          "c": "void tidhash_add(struct thread *);"
+        }
+      },
+      "invariant": "Native fixture requires a newly allocated, unpublished test-owned thread and hash removal/destruction; never reinsert the live runner.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "NOT_IMPLEMENTED",
+      "reason": "helpers.tidhash_remove (unproven): Exact target TID-hash removal ABI and required hash/process/thread locks are not individually established; do not infer removal from tidhash_add.",
+      "prerequisite_ids": [
+        "helpers.tidhash_remove"
+      ]
+    },
+    {
+      "id": "loader.__cap_rights_init",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.__cap_rights_init",
+        "address": "0x3089c0",
+        "address_space": "text",
+        "function": "__cap_rights_init",
+        "prototype": {
+          "return_type": "cap_rights_t *",
+          "argument_types": [
+            "int",
+            "cap_rights_t *"
+          ],
+          "variadic": true,
+          "c": "cap_rights_t * __cap_rights_init(int, cap_rights_t *, ...);"
+        }
+      },
+      "invariant": "Exercise real native bound call on a test-owned resource; check native output, independent user PID/bytes, or stable real identity; no fabricated return.",
+      "setup": "User-origin 504 call; allocate only bounded owned null-device descriptors, loopback endpoints, or KVA as needed; no module callbacks.",
+      "cleanup": "Close both owned file/socket descriptors, drop all holds, release KVA; never sleep while any lock or critical nesting remains.",
+      "execution": "call",
+      "macro": "PS5_CASE_DATA_LOADER___CAP_RIGHTS_INIT",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.file.f_count",
+        "helpers.ucred.cr_ref",
+        "inline.struct.thread.td_critnest",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "kimports.crfree",
+        "kimports.kva_free",
+        "loader.PRIV_DRIVER"
+      ]
+    },
+    {
+      "id": "loader.bcmp",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:check_memory / IFACE_SHARED_COMPARE",
+      "binding": {
+        "id": "loader.bcmp",
+        "address": "0x28e2d0",
+        "address_space": "text",
+        "function": "bcmp",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "const void *",
+            "const void *",
+            "size_t"
+          ],
+          "variadic": false,
+          "c": "int bcmp(const void *, const void *, size_t);"
+        }
+      },
+      "invariant": "Exercise real native bound call on a test-owned resource; check native output, independent user PID/bytes, or stable real identity; no fabricated return.",
+      "setup": "User-origin 504 call; allocate only bounded owned null-device descriptors, loopback endpoints, or KVA as needed; no module callbacks.",
+      "cleanup": "Close both owned file/socket descriptors, drop all holds, release KVA; never sleep while any lock or critical nesting remains.",
+      "execution": "call",
+      "macro": "PS5_CASE_DATA_LOADER_BCMP",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.file.f_count",
+        "helpers.ucred.cr_ref",
+        "inline.struct.thread.td_critnest",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "kimports.crfree",
+        "kimports.kva_free",
+        "loader.PRIV_DRIVER"
+      ]
+    },
+    {
+      "id": "loader.cap_rights_init",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.cap_rights_init",
+        "address": "0x3089c0",
+        "address_space": "text",
+        "function": "__cap_rights_init",
+        "prototype": {
+          "return_type": "cap_rights_t *",
+          "argument_types": [
+            "int",
+            "cap_rights_t *"
+          ],
+          "variadic": true,
+          "c": "cap_rights_t * __cap_rights_init(int, cap_rights_t *, ...);"
+        }
+      },
+      "invariant": "Exercise real native bound call on a test-owned resource; check native output, independent user PID/bytes, or stable real identity; no fabricated return.",
+      "setup": "User-origin 504 call; allocate only bounded owned null-device descriptors, loopback endpoints, or KVA as needed; no module callbacks.",
+      "cleanup": "Close both owned file/socket descriptors, drop all holds, release KVA; never sleep while any lock or critical nesting remains.",
+      "execution": "call",
+      "macro": "PS5_CASE_DATA_LOADER_CAP_RIGHTS_INIT",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.file.f_count",
+        "helpers.ucred.cr_ref",
+        "inline.struct.thread.td_critnest",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "kimports.crfree",
+        "kimports.kva_free",
+        "loader.PRIV_DRIVER"
+      ]
+    },
+    {
+      "id": "loader.crhold",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.crhold",
+        "address": "0x2f7590",
+        "address_space": "text",
+        "function": "crhold",
+        "prototype": {
+          "return_type": "struct ucred *",
+          "argument_types": [
+            "struct ucred *"
+          ],
+          "variadic": false,
+          "c": "struct ucred * crhold(struct ucred *);"
+        }
+      },
+      "invariant": "Exercise real native bound call on a test-owned resource; check native output, independent user PID/bytes, or stable real identity; no fabricated return.",
+      "setup": "User-origin 504 call; allocate only bounded owned null-device descriptors, loopback endpoints, or KVA as needed; no module callbacks.",
+      "cleanup": "Close both owned file/socket descriptors, drop all holds, release KVA; never sleep while any lock or critical nesting remains.",
+      "execution": "call",
+      "macro": "PS5_CASE_DATA_LOADER_CRHOLD",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.file.f_count",
+        "helpers.ucred.cr_ref",
+        "inline.struct.thread.td_critnest",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "kimports.crfree",
+        "kimports.kva_free",
+        "loader.PRIV_DRIVER"
+      ]
+    },
+    {
+      "id": "loader.finstall",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.finstall",
+        "address": "0x748140",
+        "address_space": "text",
+        "function": "finstall",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "struct file *",
+            "int *",
+            "int",
+            "struct filecaps *"
+          ],
+          "variadic": false,
+          "c": "int finstall(struct thread *, struct file *, int *, int, struct filecaps *);"
+        }
+      },
+      "invariant": "Exercise real native bound call on a test-owned resource; check native output, independent user PID/bytes, or stable real identity; no fabricated return.",
+      "setup": "User-origin 504 call; allocate only bounded owned null-device descriptors, loopback endpoints, or KVA as needed; no module callbacks.",
+      "cleanup": "Close both owned file/socket descriptors, drop all holds, release KVA; never sleep while any lock or critical nesting remains.",
+      "execution": "call",
+      "macro": "PS5_CASE_DATA_LOADER_FINSTALL",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.file.f_count",
+        "helpers.ucred.cr_ref",
+        "inline.struct.thread.td_critnest",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "kimports.crfree",
+        "kimports.kva_free",
+        "loader.PRIV_DRIVER"
+      ]
+    },
+    {
+      "id": "loader.fpugetregs",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.fpugetregs",
+        "address": "0x74ce40",
+        "address_space": "text",
+        "function": "fpugetregs",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *"
+          ],
+          "variadic": false,
+          "c": "int fpugetregs(struct thread *);"
+        }
+      },
+      "invariant": "Exercise real native bound call on a test-owned resource; check native output, independent user PID/bytes, or stable real identity; no fabricated return.",
+      "setup": "User-origin 504 call; allocate only bounded owned null-device descriptors, loopback endpoints, or KVA as needed; no module callbacks.",
+      "cleanup": "Close both owned file/socket descriptors, drop all holds, release KVA; never sleep while any lock or critical nesting remains.",
+      "execution": "call",
+      "macro": "PS5_CASE_DATA_LOADER_FPUGETREGS",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.file.f_count",
+        "helpers.ucred.cr_ref",
+        "inline.struct.thread.td_critnest",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "kimports.crfree",
+        "kimports.kva_free",
+        "loader.PRIV_DRIVER"
+      ]
+    },
+    {
+      "id": "loader.fpusetregs",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.fpusetregs",
+        "address": "0x74d0a0",
+        "address_space": "text",
+        "function": "fpusetregs",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "const void *",
+            "const void *",
+            "size_t"
+          ],
+          "variadic": false,
+          "c": "int fpusetregs(struct thread *, const void *, const void *, size_t);"
+        }
+      },
+      "invariant": "Native ia_fpu requires an owned saved image, independently located user-save area and unchanged-state restoration; no safe image adapter is implemented.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "NOT_IMPLEMENTED",
+      "reason": "helpers.pcb_user_save_area (unproven): Inline PCB+0x1c0 user-image accessor and full enabled XSAVE extent/ownership contract remain unqualified; pcb_save is not a pointer at that offset.",
+      "prerequisite_ids": [
+        "helpers.pcb_user_save_area"
+      ]
+    },
+    {
+      "id": "loader.kern_getpeername",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.kern_getpeername",
+        "address": "0x5590a0",
+        "address_space": "text",
+        "function": "kern_getpeername",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "int",
+            "struct sockaddr **",
+            "unsigned int *"
+          ],
+          "variadic": false,
+          "c": "int kern_getpeername(struct thread *, int, struct sockaddr **, unsigned int *);"
+        }
+      },
+      "invariant": "Exercise real native bound call on a test-owned resource; check native output, independent user PID/bytes, or stable real identity; no fabricated return.",
+      "setup": "User-origin 504 call; allocate only bounded owned null-device descriptors, loopback endpoints, or KVA as needed; no module callbacks.",
+      "cleanup": "Close both owned file/socket descriptors, drop all holds, release KVA; never sleep while any lock or critical nesting remains.",
+      "execution": "call",
+      "macro": "PS5_CASE_DATA_LOADER_KERN_GETPEERNAME",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.file.f_count",
+        "helpers.ucred.cr_ref",
+        "inline.struct.thread.td_critnest",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "kimports.crfree",
+        "kimports.kva_free",
+        "loader.PRIV_DRIVER"
+      ]
+    },
+    {
+      "id": "loader.kern_listen",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.kern_listen",
+        "address": "0x5566f0",
+        "address_space": "text",
+        "function": "sys_listen",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "struct listen_args *"
+          ],
+          "variadic": false,
+          "c": "int sys_listen(struct thread *, struct listen_args *);"
+        }
+      },
+      "invariant": "Exercise real native bound call on a test-owned resource; check native output, independent user PID/bytes, or stable real identity; no fabricated return.",
+      "setup": "User-origin 504 call; allocate only bounded owned null-device descriptors, loopback endpoints, or KVA as needed; no module callbacks.",
+      "cleanup": "Close both owned file/socket descriptors, drop all holds, release KVA; never sleep while any lock or critical nesting remains.",
+      "execution": "call",
+      "macro": "PS5_CASE_DATA_LOADER_KERN_LISTEN",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.file.f_count",
+        "helpers.ucred.cr_ref",
+        "inline.struct.thread.td_critnest",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "kimports.crfree",
+        "kimports.kva_free",
+        "loader.PRIV_DRIVER"
+      ]
+    },
+    {
+      "id": "loader.kern_preadv",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.kern_preadv",
+        "address": "0x513830",
+        "address_space": "text",
+        "function": "kern_preadv",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "int",
+            "struct uio *",
+            "int64_t"
+          ],
+          "variadic": false,
+          "c": "int kern_preadv(struct thread *, int, struct uio *, int64_t);"
+        }
+      },
+      "invariant": "Exercise real native bound call on a test-owned resource; check native output, independent user PID/bytes, or stable real identity; no fabricated return.",
+      "setup": "User-origin 504 call; allocate only bounded owned null-device descriptors, loopback endpoints, or KVA as needed; no module callbacks.",
+      "cleanup": "Close both owned file/socket descriptors, drop all holds, release KVA; never sleep while any lock or critical nesting remains.",
+      "execution": "call",
+      "macro": "PS5_CASE_DATA_LOADER_KERN_PREADV",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.file.f_count",
+        "helpers.ucred.cr_ref",
+        "inline.struct.thread.td_critnest",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "kimports.crfree",
+        "kimports.kva_free",
+        "loader.PRIV_DRIVER"
+      ]
+    },
+    {
+      "id": "loader.kern_pwritev",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.kern_pwritev",
+        "address": "0x513e50",
+        "address_space": "text",
+        "function": "kern_pwritev",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "int",
+            "struct uio *",
+            "int64_t"
+          ],
+          "variadic": false,
+          "c": "int kern_pwritev(struct thread *, int, struct uio *, int64_t);"
+        }
+      },
+      "invariant": "Exercise real native bound call on a test-owned resource; check native output, independent user PID/bytes, or stable real identity; no fabricated return.",
+      "setup": "User-origin 504 call; allocate only bounded owned null-device descriptors, loopback endpoints, or KVA as needed; no module callbacks.",
+      "cleanup": "Close both owned file/socket descriptors, drop all holds, release KVA; never sleep while any lock or critical nesting remains.",
+      "execution": "call",
+      "macro": "PS5_CASE_DATA_LOADER_KERN_PWRITEV",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.file.f_count",
+        "helpers.ucred.cr_ref",
+        "inline.struct.thread.td_critnest",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "kimports.crfree",
+        "kimports.kva_free",
+        "loader.PRIV_DRIVER"
+      ]
+    },
+    {
+      "id": "loader.kern_wait6",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.kern_wait6",
+        "address": "0xbd90b0",
+        "address_space": "text",
+        "function": "kern_wait6",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "int",
+            "int64_t",
+            "int *",
+            "int",
+            "struct __wrusage *",
+            "struct siginfo *"
+          ],
+          "variadic": false,
+          "c": "int kern_wait6(struct thread *, int, int64_t, int *, int, struct __wrusage *, struct siginfo *);"
+        }
+      },
+      "invariant": "Exercise real native bound call on a test-owned resource; check native output, independent user PID/bytes, or stable real identity; no fabricated return.",
+      "setup": "User-origin 504 call; allocate only bounded owned null-device descriptors, loopback endpoints, or KVA as needed; no module callbacks.",
+      "cleanup": "Close both owned file/socket descriptors, drop all holds, release KVA; never sleep while any lock or critical nesting remains.",
+      "execution": "call",
+      "macro": "PS5_CASE_DATA_LOADER_KERN_WAIT6",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.file.f_count",
+        "helpers.ucred.cr_ref",
+        "inline.struct.thread.td_critnest",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "kimports.crfree",
+        "kimports.kva_free",
+        "loader.PRIV_DRIVER"
+      ]
+    },
+    {
+      "id": "loader.kern_yield",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.kern_yield",
+        "address": "0xc02a80",
+        "address_space": "text",
+        "function": "kern_yield",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "int"
+          ],
+          "variadic": false,
+          "c": "void kern_yield(int);"
+        }
+      },
+      "invariant": "Exercise real native bound call on a test-owned resource; check native output, independent user PID/bytes, or stable real identity; no fabricated return.",
+      "setup": "User-origin 504 call; allocate only bounded owned null-device descriptors, loopback endpoints, or KVA as needed; no module callbacks.",
+      "cleanup": "Close both owned file/socket descriptors, drop all holds, release KVA; never sleep while any lock or critical nesting remains.",
+      "execution": "call",
+      "macro": "PS5_CASE_DATA_LOADER_KERN_YIELD",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.file.f_count",
+        "helpers.ucred.cr_ref",
+        "inline.struct.thread.td_critnest",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "kimports.crfree",
+        "kimports.kva_free",
+        "loader.PRIV_DRIVER"
+      ]
+    },
+    {
+      "id": "loader.kva_alloc",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.kva_alloc",
+        "address": "0x52a8b0",
+        "address_space": "text",
+        "function": "kva_alloc",
+        "prototype": {
+          "return_type": "uint64_t",
+          "argument_types": [
+            "uint64_t"
+          ],
+          "variadic": false,
+          "c": "uint64_t kva_alloc(uint64_t);"
+        }
+      },
+      "invariant": "Exercise real native bound call on a test-owned resource; check native output, independent user PID/bytes, or stable real identity; no fabricated return.",
+      "setup": "User-origin 504 call; allocate only bounded owned null-device descriptors, loopback endpoints, or KVA as needed; no module callbacks.",
+      "cleanup": "Close both owned file/socket descriptors, drop all holds, release KVA; never sleep while any lock or critical nesting remains.",
+      "execution": "call",
+      "macro": "PS5_CASE_DATA_LOADER_KVA_ALLOC",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.file.f_count",
+        "helpers.ucred.cr_ref",
+        "inline.struct.thread.td_critnest",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "kimports.crfree",
+        "kimports.kva_free",
+        "loader.PRIV_DRIVER"
+      ]
+    },
+    {
+      "id": "loader.memcmp",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:check_memory / IFACE_SHARED_COMPARE",
+      "binding": {
+        "id": "loader.memcmp",
+        "address": "0x381ed0",
+        "address_space": "text",
+        "function": "memcmp",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "const void *",
+            "const void *",
+            "size_t"
+          ],
+          "variadic": false,
+          "c": "int memcmp(const void *, const void *, size_t);"
+        }
+      },
+      "invariant": "Exercise real native bound call on a test-owned resource; check native output, independent user PID/bytes, or stable real identity; no fabricated return.",
+      "setup": "User-origin 504 call; allocate only bounded owned null-device descriptors, loopback endpoints, or KVA as needed; no module callbacks.",
+      "cleanup": "Close both owned file/socket descriptors, drop all holds, release KVA; never sleep while any lock or critical nesting remains.",
+      "execution": "call",
+      "macro": "PS5_CASE_DATA_LOADER_MEMCMP",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.file.f_count",
+        "helpers.ucred.cr_ref",
+        "inline.struct.thread.td_critnest",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "kimports.crfree",
+        "kimports.kva_free",
+        "loader.PRIV_DRIVER"
+      ]
+    },
+    {
+      "id": "loader.module_register_init",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.module_register_init",
+        "address": "0x5a8e80",
+        "address_space": "text",
+        "function": "module_register_init",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "void *"
+          ],
+          "variadic": false,
+          "c": "void module_register_init(void *);"
+        }
+      },
+      "invariant": "A real moduledata event handler is invoked only after a reversible native module registration and independently observed load/unload callback.",
+      "setup": "Do not allocate or register an owned moduledata until native rollback and callback drain are proven.",
+      "cleanup": "No registry or process state mutated while rollback prerequisite remains unproven.",
+      "execution": "NOT_IMPLEMENTED",
+      "reason": "helpers.module_register_init_unregister (unproven): native moduledata registration has no proved paired unregister and callback drain ABI; do not leave an owned handler registered after this case.",
+      "prerequisite_ids": [
+        "helpers.module_register_init_unregister"
+      ]
+    },
+    {
+      "id": "loader.printf",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.printf",
+        "address": "0x4d7150",
+        "address_space": "text",
+        "function": "printf",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "const char *"
+          ],
+          "variadic": true,
+          "c": "int printf(const char *, ...);"
+        }
+      },
+      "invariant": "Exercise real native bound call on a test-owned resource; check native output, independent user PID/bytes, or stable real identity; no fabricated return.",
+      "setup": "User-origin 504 call; allocate only bounded owned null-device descriptors, loopback endpoints, or KVA as needed; no module callbacks.",
+      "cleanup": "Close both owned file/socket descriptors, drop all holds, release KVA; never sleep while any lock or critical nesting remains.",
+      "execution": "call",
+      "macro": "PS5_CASE_DATA_LOADER_PRINTF",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.file.f_count",
+        "helpers.ucred.cr_ref",
+        "inline.struct.thread.td_critnest",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "kimports.crfree",
+        "kimports.kva_free",
+        "loader.PRIV_DRIVER"
+      ]
+    },
+    {
+      "id": "loader.priv_check",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.priv_check",
+        "address": "0xadc5d0",
+        "address_space": "text",
+        "function": "priv_check",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "int"
+          ],
+          "variadic": false,
+          "c": "int priv_check(struct thread *, int);"
+        }
+      },
+      "invariant": "Exercise real native bound call on a test-owned resource; check native output, independent user PID/bytes, or stable real identity; no fabricated return.",
+      "setup": "User-origin 504 call; allocate only bounded owned null-device descriptors, loopback endpoints, or KVA as needed; no module callbacks.",
+      "cleanup": "Close both owned file/socket descriptors, drop all holds, release KVA; never sleep while any lock or critical nesting remains.",
+      "execution": "call",
+      "macro": "PS5_CASE_DATA_LOADER_PRIV_CHECK",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.file.f_count",
+        "helpers.ucred.cr_ref",
+        "inline.struct.thread.td_critnest",
+        "inline.struct.thread.td_realucred",
+        "inline.struct.thread.td_uretoff",
+        "kimports.crfree",
+        "kimports.kva_free",
+        "loader.PRIV_DRIVER"
+      ]
+    },
+    {
+      "id": "loader.sysctl_handle_int",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.sysctl_handle_int",
+        "address": "0x57d970",
+        "address_space": "text",
+        "function": "sysctl_handle_int",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct sysctl_oid *",
+            "void *",
+            "int",
+            "struct sysctl_req *"
+          ],
+          "variadic": false,
+          "c": "int sysctl_handle_int(struct sysctl_oid *, void *, int, struct sysctl_req *);"
+        }
+      },
+      "invariant": "Call native sysctl_handle_int on a real owned registered sysctl request once complete sysctl_req ABI and handler ownership are proven.",
+      "setup": "Do not issue handler request until complete owned sysctl_req ABI is proven.",
+      "cleanup": "No registration or state mutated while prerequisite remains unproven.",
+      "execution": "NOT_IMPLEMENTED",
+      "reason": "helpers.sysctl_req_layout (unproven): a complete owned native sysctl_req object including callbacks, cursor/oldidx/newidx, locking, and release ABI is not qualified; no unsafe user-copy or forged callback request.",
+      "prerequisite_ids": [
+        "helpers.sysctl_req_layout"
+      ]
+    },
+    {
+      "id": "loader.tdsignal",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.tdsignal",
+        "address": "0x5877a0",
+        "address_space": "text",
+        "function": "tdsignal",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct thread *",
+            "int"
+          ],
+          "variadic": false,
+          "c": "void tdsignal(struct thread *, int);"
+        }
+      },
+      "invariant": "The native tdsignal target is a distinct registered user sibling td; that sibling actually consumes one SIGUSR1 via bounded sigtimedwait.",
+      "setup": "Await a user sibling which blocks SIGUSR1, records typed thr_self TID and registers its own 504 thread identity before kernel delivery.",
+      "cleanup": "Sibling restores its full original signal mask and joins after consumption; no self-signal is permitted.",
+      "execution": "NOT_IMPLEMENTED",
+      "reason": "helpers.owned_thread_signal_delivery (unproven): THREAD runtime ownership exists, but no distinct sibling registration plus bounded user sigtimedwait and full-mask restoration witness is implemented.",
+      "prerequisite_ids": [
+        "helpers.owned_thread_signal_delivery"
+      ]
+    },
+    {
+      "id": "loader.tidhash_add",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.tidhash_add",
+        "address": "0xb8a7d0",
+        "address_space": "text",
+        "function": "tidhash_add",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct thread *"
+          ],
+          "variadic": false,
+          "c": "void tidhash_add(struct thread *);"
+        }
+      },
+      "invariant": "Native fixture requires a newly allocated, unpublished test-owned thread and hash removal/destruction; never reinsert the live runner.",
+      "setup": "None: no kernel resources are acquired for this unexecuted case.",
+      "cleanup": "None: no kernel state is changed.",
+      "execution": "NOT_IMPLEMENTED",
+      "reason": "helpers.tidhash_remove (unproven): Exact target TID-hash removal ABI and required hash/process/thread locks are not individually established; do not infer removal from tidhash_add.",
+      "prerequisite_ids": [
+        "helpers.tidhash_remove"
+      ]
+    }
+  ],
+  "requires_families": [
+    "function_file_vfs",
+    "function_proc_thread",
+    "function_socket",
+    "function_time"
+  ]
+}

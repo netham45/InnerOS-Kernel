@@ -1,0 +1,206 @@
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index e51732b..87c40dc 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -61,6 +61,7 @@ LKL_ENTRY_POINTS := lkl_start_kernel lkl_sys_halt lkl_syscall lkl_trigger_irq \
+ 	lkl_init lkl_cleanup lkl_sched_profile_snapshot lkl_cpu_lease_snapshot \
+ 	lkl_cpu_lease_profile_snapshot \
+ 	lkl_ext_user_cpu_acct_snapshot lkl_external_task_acct_stamps \
++	lkl_cpu_acct_ext_other_sites \
+ 	lkl_external_task_claim_init \
+ 	lkl_external_task_bind lkl_external_task_bind_diagnostic \
+ 	lkl_external_task_try_bind lkl_external_task_unbind \
+diff --git a/arch/lkl/include/asm/cpu_acct.h b/arch/lkl/include/asm/cpu_acct.h
+index f35a8e6..7b05c98 100644
+--- a/arch/lkl/include/asm/cpu_acct.h
++++ b/arch/lkl/include/asm/cpu_acct.h
+@@ -48,6 +48,12 @@ struct lkl_ext_acct_stamps {
+ 	u64 enter_tsc, acquired_tsc, released_tsc;
+ };
+ 
++/* Layout is tools/lkl/include/lkl_ext_user.h's struct lkl_cpu_acct_site. */
++struct lkl_cpu_acct_site {
++	u64 pc, caller_pc;
++	u64 holds, held_tsc;
++};
++
+ /* Lifecycle intervals timed by the exec/exit/mm teardown code. */
+ enum lkl_cpu_acct_life {
+ 	LKL_CPU_ACCT_LIFE_EXEC_REPLACE,	/* begin_new_exec: point of no return */
+@@ -103,4 +109,7 @@ void lkl_ext_user_end_acct(struct lkl_external_task *task);
+ long lkl_ext_user_resume_chained(struct lkl_external_task *task,
+ 				 struct lkl_ext_user_regs *regs);
+ 
++int lkl_cpu_acct_ext_other_sites(struct lkl_cpu_acct_site *out,
++				 unsigned int max, unsigned long *base);
++
+ #endif /* _ASM_LKL_CPU_ACCT_H */
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+index 4381689..b65b999 100644
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -1,4 +1,5 @@
+ #include <linux/kernel.h>
++#include <linux/hash.h>
+ #include <linux/sched/stat.h>
+ #include <linux/workqueue.h>
+ #include <asm/host_ops.h>
+@@ -65,6 +66,8 @@ struct lkl_cpu {
+ 	 */
+ 	u64 acct_start;
+ 	unsigned int acct_hint;
++	/* Return addresses of the lkl_cpu_get() that began the current hold. */
++	unsigned long acct_pc, acct_caller_pc;
+ #if defined(PS5_HOTPATH) && PS5_HOTPATH
+ 	u64 hold_start_ns;
+ 	unsigned int profile_index;
+@@ -175,6 +178,48 @@ static void lkl_cpu_acct_hold_begin(void)
+ 		cpu.sleepers + cpu.handoffs)]++;
+ }
+ 
++/*
++ * Where the EXT_OTHER holds come from.  The outermost lkl_cpu_get() of a hold
++ * records its return address and its caller's (frame pointers are always
++ * built in; level 1 turns a lkl_ext_user_begin()-style wrapper into its
++ * user); when the hold ends classified EXT_OTHER its count and hold cycles
++ * are added to the table slot of that (pc, caller) pair.  The table is
++ * written only under cpu.lock by the releasing owner and read lock-free by
++ * lkl_cpu_acct_ext_other_sites(); open addressing with a short probe, a
++ * separate overflow site (pc == caller_pc == ~0) absorbs the rest.  pc == 0
++ * holds began by lkl_cpu_try_get() / lkl_cpu_try_run_irq().  Resolve with
++ * pc - &lkl_cpu_get (the base returned by lkl_cpu_acct_ext_other_sites())
++ * against the symbol of lkl_cpu_get.
++ */
++#define LKL_CPU_ACCT_SITE_SLOTS 128	/* power of two */
++#define LKL_CPU_ACCT_SITE_PROBES 8
++static struct lkl_cpu_acct_site cpu_acct_sites[LKL_CPU_ACCT_SITE_SLOTS];
++static struct lkl_cpu_acct_site cpu_acct_site_overflow;
++
++static void lkl_cpu_acct_site_add(u64 cycles)
++{
++	unsigned long pc = cpu.acct_pc, caller = cpu.acct_caller_pc;
++	unsigned int hash = hash_64((u64)pc * 31 + caller, 7);
++	struct lkl_cpu_acct_site *site;
++	unsigned int i;
++
++	for (i = 0; i < LKL_CPU_ACCT_SITE_PROBES; i++) {
++		site = &cpu_acct_sites[(hash + i) & (LKL_CPU_ACCT_SITE_SLOTS - 1)];
++		if (!site->holds) {
++			site->pc = pc;
++			site->caller_pc = caller;
++			goto add;
++		}
++		if (site->pc == pc && site->caller_pc == caller)
++			goto add;
++	}
++	site = &cpu_acct_site_overflow;
++	site->pc = site->caller_pc = ~0UL;
++add:
++	site->holds++;
++	site->held_tsc += cycles;
++}
++
+ static unsigned int lkl_cpu_acct_hold_kind(void)
+ {
+ 	if (cpu.acct_hint)
+@@ -192,9 +237,14 @@ static unsigned int lkl_cpu_acct_hold_kind(void)
+ static void lkl_cpu_acct_hold_end(void)
+ {
+ 	unsigned int kind = lkl_cpu_acct_hold_kind();
++	u64 held = lkl_cpu_acct_tsc() - cpu.acct_start;
+ 
+ 	cpu_acct.holds[kind]++;
+-	cpu_acct.held_tsc[kind] += lkl_cpu_acct_tsc() - cpu.acct_start;
++	cpu_acct.held_tsc[kind] += held;
++	if (kind == LKL_CPU_ACCT_HOLD_EXT_OTHER)
++		lkl_cpu_acct_site_add(held);
++	cpu.acct_pc = 0;
++	cpu.acct_caller_pc = 0;
+ 	cpu.acct_hint = 0;
+ }
+ 
+@@ -368,6 +418,10 @@ int lkl_cpu_get(void)
+ 		lease_profile.slots[cpu.profile_index].wait_ns +=
+ 			lkl_ops->time() - started_ns;
+ #endif
++	if (ret > 0 && cpu.count == 1) {
++		cpu.acct_pc = (unsigned long)__builtin_return_address(0);
++		cpu.acct_caller_pc = (unsigned long)__builtin_return_address(1);
++	}
+ 	if (blocked && ret > 0) {
+ 		cpu_acct.waits++;
+ 		cpu_acct.wait_tsc += lkl_cpu_acct_tsc() - wait_start;
+@@ -514,6 +568,42 @@ int lkl_ext_user_cpu_acct_snapshot(struct lkl_cpu_acct_snapshot *out)
+ 	return 0;
+ }
+ 
++/*
++ * Copy up to @max EXT_OTHER acquirer sites (unordered; the overflow site, if
++ * any, last) and return how many.  *@base is the address of lkl_cpu_get():
++ * report pc - base, then resolve it offline as symbol(lkl_cpu_get) + delta.
++ * Lock-free: an entry may span one hold being added.
++ */
++int lkl_cpu_acct_ext_other_sites(struct lkl_cpu_acct_site *out,
++				 unsigned int max, unsigned long *base)
++{
++	unsigned int i, n = 0;
++
++	if (!out || !base)
++		return -EINVAL;
++	*base = (unsigned long)&lkl_cpu_get;
++	for (i = 0; i < LKL_CPU_ACCT_SITE_SLOTS && n < max; i++) {
++		const struct lkl_cpu_acct_site *site = &cpu_acct_sites[i];
++		u64 holds = READ_ONCE(site->holds);
++
++		if (!holds)
++			continue;
++		out[n].pc = READ_ONCE(site->pc);
++		out[n].caller_pc = READ_ONCE(site->caller_pc);
++		out[n].holds = holds;
++		out[n].held_tsc = READ_ONCE(site->held_tsc);
++		n++;
++	}
++	if (n < max && READ_ONCE(cpu_acct_site_overflow.holds)) {
++		out[n].pc = ~0UL;
++		out[n].caller_pc = ~0UL;
++		out[n].holds = READ_ONCE(cpu_acct_site_overflow.holds);
++		out[n].held_tsc = READ_ONCE(cpu_acct_site_overflow.held_tsc);
++		n++;
++	}
++	return n;
++}
++
+ /*
+  * Called by the lease owner right after an entry point takes the lease:
+  * declares the kind of the hold.  Only the outermost entry classifies a
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index cba054f..918c4db 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -269,6 +269,26 @@ struct lkl_ext_acct_stamps {
+ int lkl_external_task_acct_stamps(struct lkl_external_task *task,
+ 				  struct lkl_ext_acct_stamps *out);
+ 
++/*
++ * Who takes the CPU lease for the EXT_OTHER holds (kind 2, and holds no entry
++ * point classified that end in a plain task context): per acquirer, the
++ * number of holds and their held TSC cycles.  The acquirer is the return
++ * address of the hold's outermost lkl_cpu_get() (pc) and that function's own
++ * return address (caller_pc), so wrappers such as lkl_ext_user_begin() are
++ * attributed to their user; pc == 0 marks holds begun by try_get / interrupt
++ * entry, pc == caller_pc == ~0 the overflow of the fixed site table.  Fills
++ * up to max entries (unordered, the overflow entry last) and returns how many
++ * (negative errno on bad arguments).  *base = address of lkl_cpu_get(): the
++ * host reports pc - base and resolves it offline as symbol(lkl_cpu_get) +
++ * delta.  Lock-free; counts are cumulative since boot.
++ */
++struct lkl_cpu_acct_site {
++	uint64_t pc, caller_pc;
++	uint64_t holds, held_tsc;
++};
++int lkl_cpu_acct_ext_other_sites(struct lkl_cpu_acct_site *out,
++				 unsigned int max, unsigned long *base);
++
+ #ifdef __cplusplus
+ }
+ #endif

@@ -1,0 +1,85 @@
+--- a/mm/mprotect.c
++++ b/mm/mprotect.c
+@@ -891,13 +891,44 @@
+ 	mmap_write_unlock(current->mm);
+ #ifdef CONFIG_LKL_EXT_USER
+ 	if (!error && lkl_ext_user_mm_managed(current->mm) && prot) {
+-		error = __mm_populate(start, end - start, 0);
+-		if (!error) {
+-			unsigned long block;
++		unsigned long block, first, run = 0;
+ 
++		/*
++		 * Only blocks that are already native-visible (an owner quartet
++		 * or a projected slot) need their pages populated and rehomed
++		 * to keep the native view consistent with the new protection.
++		 * A cold block has no native mapping at all and is populated by
++		 * the ordinary fault path on first touch: populating the whole
++		 * range here made one mprotect of a huge reserved arena (Go
++		 * snap-seccomp/snapd) allocate and zero every page of it, 2.4 s
++		 * on the CPU lease per call.
++		 */
++		error = lkl_ext_user_flush_mm(current->mm);
++		first = ALIGN_DOWN(start, LKL_EXT_USER_LAYOUT_GRANULE);
++		for (block = first; !error && block < end; ) {
++			bool visible = lkl_ext_user_block_visible(current->mm,
++								  block);
++
++			if (visible && !run)
++				run = block;
++			block += LKL_EXT_USER_LAYOUT_GRANULE;
++			if (run && (!visible || block >= end)) {
++				unsigned long from = max(run, start);
++				unsigned long to = min(visible ? block :
++					block - LKL_EXT_USER_LAYOUT_GRANULE, end);
++
++				if (to > from)
++					error = __mm_populate(from, to - from, 0);
++				run = 0;
++			}
++		}
++		if (!error) {
+ 			mmap_read_lock(current->mm);
+-			for (block = ALIGN_DOWN(start, LKL_EXT_USER_LAYOUT_GRANULE);
+-			     block < end; block += LKL_EXT_USER_LAYOUT_GRANULE) {
++			for (block = first; block < end;
++			     block += LKL_EXT_USER_LAYOUT_GRANULE) {
++				if (!lkl_ext_user_block_visible(current->mm,
++								block))
++					continue;
+ 				error = lkl_ext_user_rehome_block(current->mm, block);
+ 				if (error)
+ 					break;
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -958,6 +958,20 @@
+ 		lkl_ext_user_block_find(mm, address) != NULL;
+ }
+ 
++/* A native-visible 16 KiB block: an owner quartet exists or a slot was ever
++ * projected (the ledger bit survives until its UNMAP). Cold blocks have no
++ * native mapping to keep consistent and are handled by the ordinary fault
++ * path on first touch. Callers flush pending operations first. */
++bool lkl_ext_user_block_visible(struct mm_struct *mm, unsigned long address)
++{
++	struct lkl_ext_mm *context = mm->context.ext_user;
++
++	return lkl_ext_user_mm_managed(mm) &&
++		(lkl_ext_user_block_find(mm, address) != NULL ||
++		 xa_load(&context->projected,
++			 lkl_ext_user_block_key(address)) != NULL);
++}
++
+ struct page *lkl_ext_user_block_slot(struct lkl_ext_user_block *block,
+ 				    unsigned long address)
+ {
+--- a/arch/lkl/include/asm/ext_user_mm.h
++++ b/arch/lkl/include/asm/ext_user_mm.h
+@@ -66,6 +66,7 @@
+ bool lkl_ext_user_block_is_shared_file(struct lkl_ext_user_block *block);
+ void lkl_ext_user_block_retire(struct lkl_ext_user_block *block);
+ bool lkl_ext_user_block_exists(struct mm_struct *mm, unsigned long address);
++bool lkl_ext_user_block_visible(struct mm_struct *mm, unsigned long address);
+ int lkl_ext_user_pin_shared_file_block(struct mm_struct *mm,
+ 		unsigned long address, struct vm_area_struct *vma,
+ 		unsigned int mapped);

@@ -1,0 +1,169 @@
+diff --git a/arch/lkl/include/asm/cpu_acct.h b/arch/lkl/include/asm/cpu_acct.h
+index 81af391..c4e7234 100644
+--- a/arch/lkl/include/asm/cpu_acct.h
++++ b/arch/lkl/include/asm/cpu_acct.h
+@@ -529,8 +529,26 @@ struct lkl_cpu_lease_peek {
+ 	u32 cur_key;
+ 	u32 pad;
+ 	char cur_comm[16];
++	/*
++	 * Host call in flight (patch 0333): the lease holder is inside a host
++	 * operation (projection op, invalidate end, release...) that has not
++	 * returned.  hostop_ph is the LKL_CPU_ACCT_PH_OP_* phase (or 100+n for
++	 * unaccounted sites), 0 = none; hostop_ip the call site (_THIS_IP_,
++	 * resolve with nm -n on liblkl.a); hostop_a/b the first range/count of
++	 * the op when the site notes them; hostop_ms how long it has been in.
++	 */
++	u64 hostop_ph, hostop_ip, hostop_a, hostop_b, hostop_ms;
+ };
+ int lkl_cpu_lease_peek(struct lkl_cpu_lease_peek *out);
++void lkl_cpu_hostop_begin(unsigned int ph, unsigned long ip);
++void lkl_cpu_hostop_end(void);
++void lkl_cpu_hostop_arg(u64 a, u64 b);
++/* Mark @expr (a host call made with the lease held) as in flight. */
++#define LKL_CPU_HOSTOP(id, expr) ({ \
++	lkl_cpu_hostop_begin((id), _THIS_IP_); \
++	__typeof__(expr) _hr = (expr); \
++	lkl_cpu_hostop_end(); \
++	_hr; })
+ bool lkl_cpu_try_get_nowait(void);
+ bool lkl_cpu_kthread_courtesy_due(void);
+ void lkl_cpu_kthread_courtesy_done(u64 slept_tsc, unsigned int waiters);
+@@ -573,8 +591,12 @@ int lkl_cpu_acct_ext_runs(struct lkl_cpu_acct_site *out, unsigned int max,
+ #define LKL_ACCT_OP(ph, expr) ({ \
+ 	u64 _t = lkl_cpu_acct_tsc(), _o = lkl_cpu_acct_off_total(), _c = 0; \
+ 	bool _s = lkl_cpu_acct_op_sample_begin(_t, &_c); \
+-	__typeof__(expr) _r = (expr); \
+-	u64 _w = lkl_cpu_acct_tsc() - _t; \
++	__typeof__(expr) _r; \
++	u64 _w; \
++	lkl_cpu_hostop_begin((ph), _THIS_IP_); \
++	_r = (expr); \
++	lkl_cpu_hostop_end(); \
++	_w = lkl_cpu_acct_tsc() - _t; \
+ 	lkl_cpu_acct_ph_add((ph), _w, lkl_cpu_acct_off_total() - _o); \
+ 	if (_s) \
+ 		lkl_cpu_acct_op_sample_end((ph), _w, _c); \
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+index 49185c8..fb0a3e2 100644
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -1544,6 +1544,38 @@ void lkl_cpu_acct_life_add(enum lkl_cpu_acct_life which, u64 cycles)
+ 	}
+ }
+ 
++/*
++ * Host call in flight (patch 0333).  Written only by the lease holder around
++ * host operations (nested calls keep the outermost), read lock-free by
++ * lkl_cpu_lease_peek(): a wedged holder is then reported as "inside host op X
++ * at call site Y since N ms" instead of an anonymous hold.
++ */
++static struct {
++	u64 start, ip, a, b;
++	unsigned int ph, depth;
++} cpu_hostop;
++
++void lkl_cpu_hostop_arg(u64 a, u64 b)
++{
++	WRITE_ONCE(cpu_hostop.a, a);
++	WRITE_ONCE(cpu_hostop.b, b);
++}
++
++void lkl_cpu_hostop_begin(unsigned int ph, unsigned long ip)
++{
++	if (cpu_hostop.depth++)
++		return;
++	WRITE_ONCE(cpu_hostop.ip, ip);
++	WRITE_ONCE(cpu_hostop.start, lkl_cpu_acct_tsc());
++	WRITE_ONCE(cpu_hostop.ph, ph);
++}
++
++void lkl_cpu_hostop_end(void)
++{
++	if (cpu_hostop.depth && !--cpu_hostop.depth)
++		WRITE_ONCE(cpu_hostop.ph, 0);
++}
++
+ int lkl_cpu_lease_peek(struct lkl_cpu_lease_peek *out)
+ {
+ 	struct thread_info *ti;
+@@ -1571,6 +1603,16 @@ int lkl_cpu_lease_peek(struct lkl_cpu_lease_peek *out)
+ 		out->held_ms = now > start ?
+ 			lkl_tsc_cycles_to_ns(now - start) / 1000000 : 0;
+ 	}
++	out->hostop_ph = READ_ONCE(cpu_hostop.ph);
++	if (out->hostop_ph) {
++		u64 hs = READ_ONCE(cpu_hostop.start), now = lkl_cpu_acct_tsc();
++
++		out->hostop_ip = READ_ONCE(cpu_hostop.ip);
++		out->hostop_a = READ_ONCE(cpu_hostop.a);
++		out->hostop_b = READ_ONCE(cpu_hostop.b);
++		out->hostop_ms = hs && now > hs ?
++			lkl_tsc_cycles_to_ns(now - hs) / 1000000 : 0;
++	}
+ 	ti = READ_ONCE(_current_thread_info);
+ 	task = ti ? READ_ONCE(ti->task) : NULL;
+ 	if (task) {
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+index 80fff99..59b7b45 100644
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -913,8 +913,9 @@ void lkl_ext_user_mm_destroy(struct mm_struct *mm)
+ 	if (WARN_ON_ONCE(context->vmspace && !context->released) &&
+ 	    lkl_ext_user_projection_ops &&
+ 	    lkl_ext_user_projection_ops->release)
+-		(void)lkl_ext_user_projection_ops->release(context->vmspace,
+-			context->id);
++		(void)LKL_CPU_HOSTOP(102,
++			lkl_ext_user_projection_ops->release(context->vmspace,
++			context->id));
+ 	/* Exec/exit removes old VMAs in exit_mmap before destroy_context.
+ 	 * An undrained fixed-size CODE list dies with its mm: native release
+ 	 * has already unmapped the old views.
+@@ -2313,6 +2314,8 @@ static int lkl_ext_user_project_ops(struct mm_struct *mm,
+ 	u32 index;
+ 	int error;
+ 
++	if (count)
++		lkl_cpu_hostop_arg(ops[0].address, count);
+ 	error = LKL_ACCT_OP(LKL_CPU_ACCT_PH_OP_PROJECT,
+ 		lkl_ext_user_projection_ops->project(context->vmspace,
+ 		ops, count));
+@@ -2798,9 +2801,10 @@ static void lkl_ext_user_ticket_finish_work(struct work_struct *work)
+ 		}
+ 		if (!error && READ_ONCE(context->vmspace) &&
+ 		    !context->failed && !context->dying)
+-			error = lkl_ext_user_projection_ops->
++			error = LKL_CPU_HOSTOP(101,
++				lkl_ext_user_projection_ops->
+ 				translation_invalidate_end(context->vmspace,
+-						    context->id, 0, 0);
++						    context->id, 0, 0));
+ 	}
+ 	mmap_read_unlock(entry->mm);
+ 	mutex_unlock(&context->finish_mutex);
+@@ -4646,7 +4650,8 @@ void lkl_ext_user_mmap_revoke_edges(struct mm_struct *mm,
+ 
+ 		context->released = true;
+ 		context->vmspace = NULL;
+-		(void)lkl_ext_user_projection_ops->release(vmspace, context->id);
++		(void)LKL_CPU_HOSTOP(103,
++			lkl_ext_user_projection_ops->release(vmspace, context->id));
+ 	}
+ }
+ 
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index 0433f7d..33cc315 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -631,7 +631,10 @@ struct lkl_cpu_lease_peek {
+ 	uint32_t cur_key;
+ 	uint32_t pad;
+ 	char cur_comm[16];
++	/* Host call in flight (patch 0333): see asm/cpu_acct.h. */
++	uint64_t hostop_ph, hostop_ip, hostop_a, hostop_b, hostop_ms;
+ };
++#define LKL_CPU_LEASE_PEEK_HOSTOP_DECLARED_BY_KERNEL 1
+ int lkl_cpu_lease_peek(struct lkl_cpu_lease_peek *out);
+ #define LKL_EXTERNAL_STUCK_DECLARED_BY_KERNEL 1
+ /*

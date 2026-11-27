@@ -1,0 +1,219 @@
+From: Runner resident executable batch projection
+Subject: [PATCH] ext-user: prefetch resident read-only executable quartets
+
+Project cached file text after ELF vmspace attach and executable file mmap.
+Keep a complete, resident 16 KiB quartet pinned while populating Linux PTEs,
+including when the cache holds its subpages in a larger folio; publish
+multiple quartets through one native projection batch. Skip duplicate native
+projection after an authoritative fetch of an already-mapped quartet.
+
+---
+diff --git a/arch/lkl/include/asm/ext_user_mm.h b/arch/lkl/include/asm/ext_user_mm.h
+--- a/arch/lkl/include/asm/ext_user_mm.h
++++ b/arch/lkl/include/asm/ext_user_mm.h
+@@ -100,6 +100,8 @@
+ 			    const void *from, unsigned long size);
+ int lkl_ext_user_project_mm_range(struct mm_struct *mm,
+ 				  unsigned long start, unsigned long end);
++void lkl_ext_user_prefetch_exec(struct mm_struct *mm,
++				unsigned long start, unsigned long end);
+ void lkl_ext_user_mmap_revoke_edges(struct mm_struct *mm,
+ 	unsigned long start, unsigned long end);
+ int lkl_ext_user_invalidate_file_write(struct address_space *mapping,
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -3033,6 +3033,14 @@
+ 			lkl_ext_user_fail_mm(current->mm, error);
+ 			goto out;
+ 		}
++		/* ELF mappings predate the native vmspace; prefetch once after
++		 * attach, while the external task owns the CPU lease. */
++		lkl_ext_user_prefetch_exec(current->mm, 0, ULONG_MAX);
++		if (context->failed) {
++			site = "prefetch_exec";
++			error = -EIO;
++			goto out;
++		}
+ 	}
+ 	error = 0;
+ out:
+@@ -4240,6 +4248,144 @@
+ 	return error ? lkl_ext_user_fail_mm(mm, error) : 0;
+ }
+ 
++/* Page-cache hits in read-only file text can be projected before the first
++ * translated instruction fetch. Hold the four cache folios while faulting in
++ * their Linux PTEs: reclaim cannot replace a verified resident page with an
++ * I/O miss. An incomplete, busy, or unrepresentable quartet remains lazy.
++ */
++void lkl_ext_user_prefetch_exec(struct mm_struct *mm,
++	unsigned long start, unsigned long end)
++{
++	struct lkl_ext_mm *context = mm->context.ext_user;
++	struct lkl_ext_user_projection *ops = NULL;
++	VMA_ITERATOR(vmi, mm, start);
++	struct vm_area_struct *vma;
++	u32 count = 0;
++	bool unavailable = false;
++	int error = 0;
++
++	if (!context || !context->vmspace || context->failed || context->dying ||
++	    start >= end)
++		return;
++	mmap_read_lock(mm);
++	for_each_vma_range(vmi, vma, end) {
++		struct address_space *mapping;
++		unsigned long base, limit;
++
++		if (!vma->vm_file || !(vma->vm_flags & VM_EXEC) ||
++		    (vma->vm_flags & (VM_WRITE | VM_IO | VM_PFNMAP |
++			VM_UFFD_MISSING | VM_UFFD_WP | VM_UFFD_MINOR)) ||
++		    !S_ISREG(file_inode(vma->vm_file)->i_mode))
++			continue;
++		mapping = vma->vm_file->f_mapping;
++		base = ALIGN(max(start, vma->vm_start),
++			LKL_EXT_USER_LAYOUT_GRANULE);
++		limit = lkl_ext_user_populatable_end(vma,
++			min(end, vma->vm_end));
++		while (base < limit &&
++		       limit - base >= LKL_EXT_USER_LAYOUT_GRANULE) {
++			struct folio *folios[LKL_EXT_USER_ANON_QUARTET_PAGES] = {};
++			struct lkl_ext_user_projection quartet[
++				LKL_EXT_USER_ANON_QUARTET_PAGES];
++			pgoff_t first = vma->vm_pgoff +
++				((base - vma->vm_start) >> PAGE_SHIFT);
++			unsigned int slot;
++			long populated;
++
++			/* Do not duplicate an already-committed native quartet. */
++			if (xa_to_value(xa_load(&context->projected,
++			    lkl_ext_user_block_key(base))) ==
++			    GENMASK(LKL_EXT_USER_ANON_QUARTET_PAGES - 1, 0))
++				goto next;
++			for (slot = 0; slot < LKL_EXT_USER_ANON_QUARTET_PAGES;
++			     ++slot) {
++				struct folio *folio = filemap_get_folio(mapping,
++					first + slot);
++
++				if (IS_ERR(folio))
++					break;
++				folios[slot] = folio;
++				if (!folio_contains(folio, first + slot) ||
++				    folio->mapping != mapping ||
++				    !folio_test_uptodate(folio) ||
++				    folio_test_locked(folio) ||
++				    PageHWPoison(folio_file_page(folio, first + slot)))
++					break;
++			}
++			if (slot != LKL_EXT_USER_ANON_QUARTET_PAGES)
++				goto release;
++			populated = populate_vma_page_range(vma, base,
++				base + LKL_EXT_USER_LAYOUT_GRANULE, NULL);
++			if (populated != LKL_EXT_USER_ANON_QUARTET_PAGES ||
++			    lkl_ext_user_rehome_block(mm, base))
++				goto release;
++			for (slot = 0; slot < LKL_EXT_USER_ANON_QUARTET_PAGES;
++			     ++slot) {
++				error = lkl_ext_user_lookup_projection(mm,
++					base + slot * PAGE_SIZE, &quartet[slot]);
++				if (error || quartet[slot].kind !=
++				    LKL_EXT_USER_PROJECT_MAP ||
++				    !(quartet[slot].prot & LKL_EXT_USER_PROT_EXEC))
++					break;
++			}
++			if (slot != LKL_EXT_USER_ANON_QUARTET_PAGES &&
++			    (error == -EFAULT || error == -EAGAIN))
++				error = 0;
++			if (slot != LKL_EXT_USER_ANON_QUARTET_PAGES ||
++			    (quartet[0].physical_offset &
++			     (LKL_EXT_USER_LAYOUT_GRANULE - 1)))
++				goto release;
++			for (slot = 1; slot < LKL_EXT_USER_ANON_QUARTET_PAGES;
++			     ++slot)
++				if (quartet[slot].physical_offset !=
++				    quartet[0].physical_offset + slot * PAGE_SIZE)
++					break;
++			if (slot != LKL_EXT_USER_ANON_QUARTET_PAGES)
++				goto release;
++			if (!ops) {
++				ops = kmalloc_array(LKL_EXT_USER_PENDING_PROJECTIONS,
++					sizeof(*ops), GFP_KERNEL);
++				if (!ops) {
++					unavailable = true;
++					goto release;
++				}
++				error = lkl_ext_user_flush_mm(mm);
++				if (error)
++					goto release;
++			}
++			if (count > LKL_EXT_USER_PENDING_PROJECTIONS -
++			    LKL_EXT_USER_ANON_QUARTET_PAGES) {
++				error = lkl_ext_user_project_ops(mm, ops, count);
++				if (error)
++					goto release;
++				count = 0;
++			}
++			for (slot = 0; slot < LKL_EXT_USER_ANON_QUARTET_PAGES;
++			     ++slot)
++				ops[count++] = quartet[slot];
++release:
++			for (slot = 0; slot < LKL_EXT_USER_ANON_QUARTET_PAGES;
++			     ++slot)
++				if (folios[slot])
++					folio_put(folios[slot]);
++			if (error || unavailable)
++				goto out;
++next:
++			base += LKL_EXT_USER_LAYOUT_GRANULE;
++		}
++	}
++	if (count)
++		error = lkl_ext_user_project_ops(mm, ops, count);
++out:
++	mmap_read_unlock(mm);
++	kfree(ops);
++	/* Native projection failures cannot leave PTEs ahead of the ledger.
++	 * A competing maintenance barrier is transient: the ordinary fault path
++	 * can retry this still-unprojected text later. */
++	if (error && error != -EAGAIN && error != -EFAULT)
++		(void)lkl_ext_user_fail_mm(mm, error);
++}
++
+ int lkl_ext_user_project_page(struct lkl_external_task *handle, u64 address)
+ {
+ 	struct task_struct *task;
+@@ -4254,6 +4400,18 @@
+ 	if (!task || task != current || !current->mm ||
+ 	    !lkl_ext_user_mm_managed(current->mm))
+ 		error = -EPERM;
++	else if (current->mm->context.ext_user->vmspace &&
++		 !current->mm->context.ext_user->released &&
++		 !current->mm->context.ext_user->failed &&
++		 !current->mm->context.ext_user->dying &&
++		 !atomic_read_acquire(&current->mm->context.ext_user->pending_ops) &&
++		 xa_to_value(xa_load(&current->mm->context.ext_user->projected,
++			lkl_ext_user_block_key(address))) ==
++		 GENMASK(LKL_EXT_USER_ANON_QUARTET_PAGES - 1, 0))
++		/* A prior fault already published the whole native quartet. The
++		 * translator's authoritative Linux fetch still checks the PTE and
++		 * execute permission; no second native projection is necessary. */
++		error = 0;
+ 	else
+ 		error = lkl_ext_user_project_fault_page(current->mm, address);
+ 	if (error == LKL_EXT_USER_PFN_OUTSIDE_RAM &&
+diff --git a/mm/util.c b/mm/util.c
+--- a/mm/util.c
++++ b/mm/util.c
+@@ -615,6 +615,11 @@
+ 		userfaultfd_unmap_complete(mm, &uf);
+ 		if (populate)
+ 			mm_populate(ret, populate);
++#ifdef CONFIG_LKL_EXT_USER
++		if (!IS_ERR_VALUE(ret) && file && (prot & PROT_EXEC) &&
++		    !(prot & PROT_WRITE) && lkl_ext_user_mm_managed(mm))
++			lkl_ext_user_prefetch_exec(mm, ret, ret + len);
++#endif
+ 	}
+ 	return ret;
+ }

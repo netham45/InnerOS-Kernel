@@ -1,0 +1,1399 @@
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index d2597495..d1514011 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -116,7 +116,11 @@ LKL_ENTRY_POINTS += \
+ 	lkl_ext_user_set_xstate lkl_ext_user_get_xstate \
+ 	lkl_ext_user_take_signal_events lkl_ext_user_put_projection \
+ 	lkl_ext_user_flush_projection_releases \
+-	lkl_ext_user_register_projection_ops lkl_ext_user_attach_vmspace \
++	lkl_ext_user_register_projection_ops lkl_ext_user_projection_ready_irq \
++	lkl_ext_user_projection_has_waiters \
++	lkl_ext_user_projection_flush_wait_begin \
++	lkl_ext_user_projection_flush_wait_end \
++	lkl_ext_user_attach_vmspace \
+ 	lkl_ext_user_attach_vmspace_unbound lkl_ext_user_flush_projection \
+ 	lkl_ext_user_projection_pending \
+ 	lkl_ext_user_reserve_translation \
+diff --git a/arch/lkl/include/asm/ext_user.h b/arch/lkl/include/asm/ext_user.h
+index 929404db..c1ff4694 100644
+--- a/arch/lkl/include/asm/ext_user.h
++++ b/arch/lkl/include/asm/ext_user.h
+@@ -3,6 +3,7 @@
+ #define _ASM_LKL_EXT_USER_H
+ 
+ #include <linux/types.h>
++#include <linux/stddef.h>
+ 
+ struct lkl_external_task;
+ struct task_struct;
+@@ -71,6 +72,7 @@ enum lkl_ext_user_action {
+ 	LKL_EXT_USER_FORK_CHILD = 4,
+ 	LKL_EXT_USER_DEFER_REHOME = 5,
+ 	LKL_EXT_USER_DEFER_PROJECTION = 6,
++	LKL_EXT_USER_DEFER_FLUSH_LOCK = 7,
+ };
+ 
+ /* LKL_EXT_USER_EXIT lifecycle flags. */
+@@ -167,12 +169,33 @@ struct lkl_ext_user_projection_ops {
+ 	int (*project)(void *opaque,
+ 		       const struct lkl_ext_user_projection *operations,
+ 		       u32 count);
++	/* Wake a deferred native fault after this mm's Linux queue mutex drains. */
++	void (*flush_ready)(void *opaque, u64 mm_id, u64 generation);
+ 	int (*translation_invalidate_end)(void *opaque, u64 mm_id,
+ 					 u64 address, u64 length);
+ 	int (*translation_overlap)(void *opaque, u64 mm_id, u64 address,
+ 				   u64 length);
+ 	int (*release)(void *opaque, u64 mm_id);
+ };
++/* Both the kernel and host headers assert every callback slot; an appended
++ * callback must update both layouts before either side can compile. */
++#define LKL_PROJECTION_OPS_ABI_ASSERT(member, slot)			\
++	_Static_assert(offsetof(struct lkl_ext_user_projection_ops, member) \
++		       == (slot) * sizeof(void (*)(void)),		\
++		       "projection callback offset: " #member);		\
++	_Static_assert(sizeof(((struct lkl_ext_user_projection_ops *)0)->member) \
++		       == sizeof(void (*)(void)),			\
++		       "projection callback size: " #member)
++LKL_PROJECTION_OPS_ABI_ASSERT(attach, 0);
++LKL_PROJECTION_OPS_ABI_ASSERT(project, 1);
++LKL_PROJECTION_OPS_ABI_ASSERT(flush_ready, 2);
++LKL_PROJECTION_OPS_ABI_ASSERT(translation_invalidate_end, 3);
++LKL_PROJECTION_OPS_ABI_ASSERT(translation_overlap, 4);
++LKL_PROJECTION_OPS_ABI_ASSERT(release, 5);
++_Static_assert(sizeof(struct lkl_ext_user_projection_ops) ==
++	       6 * sizeof(void (*)(void)), "projection callback table size");
++#undef LKL_PROJECTION_OPS_ABI_ASSERT
++
+ 
+ /*
+  * The caller must already own and bind task, exactly as for the existing
+@@ -196,7 +219,21 @@ struct lkl_ext_user_stop_fault {
+ };
+ struct lkl_ext_user_signal_events {
+ 	u64 deliveries, returns;
++	/* Original stop action when flushing defers after lkl_ext_run. */
++	u64 deferred_action;
+ };
++#define LKL_SIGNAL_EVENTS_ABI_ASSERT(member, slot)			\
++	_Static_assert(offsetof(struct lkl_ext_user_signal_events, member) \
++		       == (slot) * sizeof(u64),			\
++		       "signal event offset: " #member);			\
++	_Static_assert(sizeof(((struct lkl_ext_user_signal_events *)0)->member) \
++		       == sizeof(u64), "signal event size: " #member)
++LKL_SIGNAL_EVENTS_ABI_ASSERT(deliveries, 0);
++LKL_SIGNAL_EVENTS_ABI_ASSERT(returns, 1);
++LKL_SIGNAL_EVENTS_ABI_ASSERT(deferred_action, 2);
++_Static_assert(sizeof(struct lkl_ext_user_signal_events) == 3 * sizeof(u64),
++	       "signal event table size");
++#undef LKL_SIGNAL_EVENTS_ABI_ASSERT
+ long lkl_ext_user_stop(struct lkl_external_task *task,
+ 		       struct lkl_ext_user_regs *regs,
+ 		       const struct lkl_ext_user_stop_fault *fault,
+@@ -286,6 +323,13 @@ int lkl_ext_user_vfork_complete(struct lkl_external_task *task);
+  * Linux mm to its one native vmspace. CLONE_VM tasks bind the same opaque. */
+ int lkl_ext_user_register_projection_ops(
+ 	const struct lkl_ext_user_projection_ops *ops);
++/* Host signals this LKL IRQ after a native barrier/island reply drains. */
++int lkl_ext_user_projection_ready_irq(void);
++int lkl_ext_user_projection_has_waiters(void);
++int lkl_ext_user_projection_flush_wait_begin(struct lkl_external_task *,
++					     u64 *mm_id);
++void lkl_ext_user_projection_flush_wait_end(struct lkl_external_task *,
++					   u64 mm_id);
+ int lkl_ext_user_attach_vmspace(struct lkl_external_task *task, void *opaque);
+ int lkl_ext_user_attach_vmspace_unbound(struct lkl_external_task *task,
+ 					void *opaque);
+diff --git a/arch/lkl/include/asm/ext_user_mm.h b/arch/lkl/include/asm/ext_user_mm.h
+index 8de6c6ea..6c6eaa98 100644
+--- a/arch/lkl/include/asm/ext_user_mm.h
++++ b/arch/lkl/include/asm/ext_user_mm.h
+@@ -9,7 +9,9 @@
+ struct address_space;
+ struct file;
+ struct mm_struct;
++struct mmu_gather_batch;
+ struct page;
++struct folio;
+ struct lkl_ext_user_block;
+ struct task_struct;
+ struct lkl_ext_user_migration_ticket;
+@@ -57,7 +59,17 @@ bool lkl_ext_user_test_native_slot_projected(struct mm_struct *mm,
+ 					     unsigned long address);
+ #endif
+ bool lkl_ext_user_mm_native_attached(struct mm_struct *mm);
+-int lkl_ext_user_flush_mm(struct mm_struct *mm);
++int lkl_ext_user_flush_mm(struct mm_struct *mm, bool defer_on_eagain);
++/* May be queried immediately after dropping a PTE lock; never under it. */
++bool lkl_ext_user_projection_near_full(struct mm_struct *mm);
++bool lkl_ext_user_tlb_revoke_ready(struct mm_struct *mm);
++/* A failed native shootdown retains pages until the last projector dies. */
++void lkl_ext_user_defer_gather_batches(struct mm_struct *mm,
++				      struct mmu_gather_batch *batches);
++void lkl_ext_user_free_deferred_gather_batches(
++					struct mmu_gather_batch *batches);
++void lkl_ext_user_hold_failed_cow_folio(struct mm_struct *mm,
++					struct folio *folio);
+ void lkl_ext_user_verify_configure(unsigned int every);
+ void lkl_ext_user_fork_diff_configure(unsigned int every);
+ struct lkl_ext_user_block *lkl_ext_user_block_prepare(struct mm_struct *mm,
+diff --git a/arch/lkl/kernel/ext_user/entry.c b/arch/lkl/kernel/ext_user/entry.c
+index e1fadb9d..2006f69f 100644
+--- a/arch/lkl/kernel/ext_user/entry.c
++++ b/arch/lkl/kernel/ext_user/entry.c
+@@ -859,9 +859,18 @@ long lkl_ext_user_stop_cpu_held(struct lkl_external_task *handle,
+ 					    fault->error_code);
+ 	}
+ 	action = lkl_ext_run(handle, regs, !fault);
++	/* A deferred flush must not rerun this stop: traps may already have
++	 * delivered a signal or produced a lifecycle action. */
++	signals->deferred_action = action;
+ 	if (task->mm && lkl_ext_user_mm_managed(task->mm)) {
+-		ret = lkl_ext_user_flush_mm(task->mm);
+-		if (ret && action >= 0)
++		/* A fault must drop its native worker lease before waiting for
++		 * another mm flusher or for the native projection barrier. */
++		ret = lkl_ext_user_flush_mm(task->mm, fault != NULL);
++		if (ret == -EAGAIN && fault && action >= 0)
++			action = LKL_EXT_USER_DEFER_PROJECTION;
++		else if (ret == -EBUSY && fault && action >= 0)
++			action = LKL_EXT_USER_DEFER_FLUSH_LOCK;
++		else if (ret && action >= 0)
+ 			action = ret;
+ 	}
+ 	xstate_out->size = task->thread.xstate.size;
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+index 32fb75d1..8b6c5731 100644
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -15,6 +15,7 @@
+ #include <linux/mutex.h>
+ #include <linux/printk.h>
+ #include <linux/mm.h>
++#include <linux/interrupt.h>
+ #include <linux/lkl_quartet_perm.h>
+ #include <linux/mmu_notifier.h>
+ #include <linux/pagemap.h>
+@@ -34,14 +34,17 @@
+ #include <linux/security.h>
+ #include <linux/workqueue.h>
+ #include <linux/file.h>
++#include <linux/wait.h>
+ #include <linux/task_work.h>
+ 
+ #include <asm/cpu.h>
++#include <asm/irq.h>
+ #include <asm/ext_user.h>
+ #include <asm/ext_user_mm.h>
+ #include <asm/lkl_quartet.h>
+ #include <asm/thread_info.h>
+ #include <asm/page.h>
++#include <asm/tlb.h>
+ #include <asm/vmalloc.h>
+ 
+ #ifndef LKL_EXT_USER_NATIVE_READY
+@@ -57,7 +60,8 @@
+ 				    unsigned long start, unsigned long end,
+ 				    int *locked);
+ 
+-#define LKL_EXT_USER_PENDING_PROJECTIONS 128U
++#define LKL_EXT_USER_PENDING_PROJECTIONS 1024U
++#define LKL_EXT_USER_PROJECT_CHUNK_OPS 128U
+ #define LKL_EXT_USER_MAX_DEFERRED_TRANSLATIONS 128U
+ #define LKL_EXT_USER_FAULT_AROUND_PAGES 16U
+ #define LKL_EXT_USER_ANON_QUARTET_PAGES 4U
+@@ -68,6 +73,11 @@
+ struct lkl_ext_user_deferred_translation {
+ 	u64 start, end;
+ 	bool host_reported;
++};
++
++struct lkl_ext_user_retained_folio {
++	struct list_head link;
++	struct folio *folio;
+ };
+ 
+ struct lkl_ext_user_ticket_range {
+@@ -116,14 +126,29 @@
+ 	atomic64_t uaccess_generation;
+ 	u64 id;
+ 	void *vmspace;
+-	struct lkl_ext_user_projection pending[LKL_EXT_USER_PENDING_PROJECTIONS];
++	/* Only a sleepable flusher owns pending[] from its first native submit
++	 * through any scheduler wait, retry, and removal of the committed prefix.
++	 * PTE hooks still enqueue under PTL without taking this mutex. */
++	struct mutex flush_lock;
++	/* A host fault that finds this mutex busy waits for its own mm's
++	 * release generation, never for native-barrier readiness. */
++	atomic_t flush_fault_waiters;
++	atomic64_t flush_generation;
++	struct lkl_ext_user_projection *pending;
+ 	u32 pending_count;
++	/* The locked flusher's immutable prefix while it sleeps on a barrier.
++	 * PTL producers may append after it, but may not merge/collapse it. */
++	u32 in_flight_count;
+ 	struct lkl_ext_user_deferred_translation
+ 		deferred[LKL_EXT_USER_MAX_DEFERRED_TRANSLATIONS];
+ 	u32 deferred_count;
+ 	atomic_t metadata_refusal_logged;
+ 	atomic_t code_grant_omission_logged;
+ 	atomic_t pending_ops;
++	bool projection_overflow;
++	bool retain_projection_pin;
++	struct mmu_gather_batch *deferred_batches;
++	struct list_head deferred_cow_folios;
+ 	bool failed;
+ 	bool dying;
+ 	bool released;
+@@ -209,6 +234,11 @@
+ 
+ static atomic64_t lkl_ext_user_next_mm_id = ATOMIC64_INIT(0);
+ static const struct lkl_ext_user_projection_ops *lkl_ext_user_projection_ops;
++static DECLARE_WAIT_QUEUE_HEAD(lkl_ext_user_projection_ready_wait);
++static atomic64_t lkl_ext_user_projection_ready_generation = ATOMIC64_INIT(0);
++static atomic_t lkl_ext_user_projection_waiters = ATOMIC_INIT(0);
++static atomic64_t lkl_ext_user_projection_queue_overflows = ATOMIC64_INIT(0);
++static int lkl_ext_user_projection_ready_irq_number;
+ /* The payload image has one stable native first-fit address for all runners.
+  * Access is serialized by LKL's CPU lease, as are exec and the host setter.
+  */
+@@ -223,7 +253,7 @@
+ static bool lkl_ext_user_ticket_parked(struct mm_struct *mm,
+ 				      unsigned long address);
+ static int lkl_ext_user_revoke_block(struct mm_struct *mm, unsigned long base);
+-int lkl_ext_user_flush_mm(struct mm_struct *mm);
++int lkl_ext_user_flush_mm(struct mm_struct *mm, bool defer_on_eagain);
+ /* A native projection is an mm user until its mappings are proven gone. */
+ static DEFINE_XARRAY(lkl_ext_user_projection_pins);
+ static struct workqueue_struct *lkl_ext_user_release_wq;
+@@ -490,7 +520,7 @@
+ 
+ 	if (!context || atomic_read(&mm->mm_users) != 1 ||
+ 	    xa_load(&lkl_ext_user_projection_pins, context->id) != mm ||
+-	    context->async_last_user)
++	    context->async_last_user || context->retain_projection_pin)
+ 		return false;
+ 	if (asynchronous) {
+ 		/* The stock mmput_async work owns the still-indexed pin. */
+@@ -556,6 +586,18 @@
+ 						release_work);
+ 	struct mm_struct *mm = context->pinned_mm;
+ 
++	/* Host queues this work only after every native endpoint has retired. */
++	lkl_ext_user_free_deferred_gather_batches(context->deferred_batches);
++	context->deferred_batches = NULL;
++	{
++		struct lkl_ext_user_retained_folio *entry, *next;
++
++		list_for_each_entry_safe(entry, next,
++					 &context->deferred_cow_folios, link) {
++			folio_put(entry->folio);
++			kfree(entry);
++		}
++	}
+ 	/* mmput can sleep: a native reaper must never borrow another task here. */
+ 	if (unlikely(atomic_read(&mm->mm_users) < 1 &&
+ 		     atomic_inc_return(&lkl_ext_user_trip_reports) <= 8))
+@@ -917,15 +959,27 @@
+ 	context = kzalloc(sizeof(*context), GFP_KERNEL);
+ 	if (!context)
+ 		return -ENOMEM;
++	/* One PTE page can enqueue 512 distinct changes while holding the PTL.
++	 * Keep two such batches plus margin without a high-order kmalloc. */
++	context->pending = kvcalloc(LKL_EXT_USER_PENDING_PROJECTIONS,
++				   sizeof(*context->pending), GFP_KERNEL);
++	if (!context->pending) {
++		kfree(context);
++		return -ENOMEM;
++	}
+ 	mutex_init(&context->blocks_mutex);
++	mutex_init(&context->flush_lock);
+ 	mutex_init(&context->stack_window_mutex);
+ 	mutex_init(&context->finish_mutex);
+ 	xa_init(&context->blocks);
+ 	xa_init(&context->projected);
+ 	xa_init(&context->projected_phys);
++	INIT_LIST_HEAD(&context->deferred_cow_folios);
+ 	atomic_set(&context->metadata_refusal_logged, 0);
+ 	atomic_set(&context->code_grant_omission_logged, 0);
+ 	atomic_set(&context->pending_ops, 0);
++	atomic_set(&context->flush_fault_waiters, 0);
++	atomic64_set(&context->flush_generation, 0);
+ 	atomic64_set(&context->copy_moves, 0);
+ 	atomic64_set(&context->shared_move_rejects, 0);
+ 	atomic64_set(&context->uaccess_generation, 1);
+@@ -978,6 +1032,7 @@
+ 	xa_destroy(&context->projected);
+ 	xa_destroy(&context->projected_phys);
+ 	mm->context.ext_user = NULL;
++	kvfree(context->pending);
+ 	kfree(context);
+ }
+ 
+@@ -2216,6 +2271,14 @@
+ 	return 0;
+ }
+ 
++static void lkl_ext_user_projection_mark_overflow(struct lkl_ext_mm *context)
++{
++	if (!context->projection_overflow) {
++		context->projection_overflow = true;
++		atomic64_inc(&lkl_ext_user_projection_queue_overflows);
++	}
++}
++
+ /*
+  * The queue is full and every queued op is an UNMAP whose order is
+  * irrelevant. Merge the two nearest unbracketed ranges into their union so
+@@ -2251,7 +2314,12 @@
+ 			}
+ 		}
+ 	}
+-	BUG_ON(left == count);
++	if (left == count) {
++		/* Every queued UNMAP opens an invalidation. No two can be
++		 * collapsed without losing their distinct barrier windows. */
++		lkl_ext_user_projection_mark_overflow(context);
++		return;
++	}
+ 	{
+ 		const struct lkl_ext_user_projection *b =
+ 			right == count ? operation : &pending[right];
+@@ -2284,7 +2352,7 @@
+ 		operation.physical_offset = 0;
+ 	}
+ 	operation.mm_id = context->id;
+-	if (context->pending_count) {
++	if (context->pending_count > context->in_flight_count) {
+ 		last = &context->pending[context->pending_count - 1];
+ 		if (lkl_ext_user_projection_mergeable(last, &operation)) {
+ 			u64 end = max(last->address + last->length,
+@@ -2295,6 +2363,12 @@
+ 		}
+ 	}
+ 	if (context->pending_count == LKL_EXT_USER_PENDING_PROJECTIONS) {
++		/* Collapsing a full queue would rewrite the prefix currently
++		 * submitted by a sleeping flusher. Fail closed instead. */
++		if (context->in_flight_count) {
++			lkl_ext_user_projection_mark_overflow(context);
++			return;
++		}
+ 		bool only_unmaps = operation.kind == LKL_EXT_USER_PROJECT_UNMAP;
+ 		unsigned int i;
+ 
+@@ -2307,9 +2381,11 @@
+ 				context->pending_count);
+ 			return;
+ 		}
+-		/* Never over-revoke a still-readable block to make queue room. */
+-		if (lkl_ext_user_flush_mm(mm))
+-			return;
++		/* A page-table hook may hold the PTL. Never call the host here:
++		 * an unrepresentable mixed queue fails closed at the first
++		 * sleepable boundary, before any old frame can be recycled. */
++		lkl_ext_user_projection_mark_overflow(context);
++		return;
+ 	}
+ 	context->pending[context->pending_count++] = operation;
+ 	atomic_set_release(&context->pending_ops, context->pending_count);
+@@ -2341,6 +2417,9 @@
+ 	if (!context)
+ 		return error ? error : -EIO;
+ 	context->failed = true;
++	if (context->vmspace &&
++	    xa_load(&lkl_ext_user_projection_pins, context->id) == mm)
++		context->retain_projection_pin = true;
+ 	vmspace = context->vmspace;
+ 	context->vmspace = NULL;
+ 	if (vmspace && !context->released && lkl_ext_user_projection_ops &&
+@@ -2440,6 +2519,51 @@
+ 	return 0;
+ }
+ 
++/* An LKL IRQ wakes the original Linux task, unlike an ad-hoc CPU lease
++ * drop/reacquire inside an active mmap or gather call stack. */
++static irqreturn_t lkl_ext_user_projection_ready_interrupt(int irq, void *unused)
++{
++	atomic64_inc(&lkl_ext_user_projection_ready_generation);
++	wake_up_all(&lkl_ext_user_projection_ready_wait);
++	return IRQ_HANDLED;
++}
++
++static int lkl_ext_user_project_ops_wait(struct mm_struct *mm,
++	const struct lkl_ext_user_projection *ops, u32 count,
++	bool defer_on_eagain)
++{
++	struct lkl_ext_mm *context = mm->context.ext_user;
++	int error;
++
++	for (;;) {
++		u64 observed = atomic64_read(
++			&lkl_ext_user_projection_ready_generation);
++
++		error = lkl_ext_user_project_ops(mm, ops, count);
++		if (error != -EAGAIN || defer_on_eagain)
++			return error;
++		/* Register BEFORE rechecking the native gate. If the host
++		 * clears it concurrently, either this recheck commits or the
++		 * host's ordered waiter read triggers the IRQ. A generation
++		 * sampled before the first call also catches IRQ-before-sleep. */
++		__atomic_fetch_add(&lkl_ext_user_projection_waiters.counter,
++				   1, __ATOMIC_SEQ_CST);
++		error = lkl_ext_user_project_ops(mm, ops, count);
++		if (error == -EAGAIN)
++			wait_event_timeout(lkl_ext_user_projection_ready_wait,
++				atomic64_read(
++					&lkl_ext_user_projection_ready_generation) !=
++					observed || READ_ONCE(context->failed),
++				max_t(long, 1, msecs_to_jiffies(100)));
++		__atomic_fetch_sub(&lkl_ext_user_projection_waiters.counter,
++				   1, __ATOMIC_SEQ_CST);
++		if (error != -EAGAIN)
++			return error;
++		if (context->failed || !context->vmspace)
++			return -EIO;
++	}
++}
++
+ #ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
+ /* Failure injection must target native-committed slots, not cold Linux PTEs. */
+ bool lkl_ext_user_test_native_slot_projected(struct mm_struct *mm,
+@@ -2471,26 +2595,149 @@
+ 		xa_load(&context->projected, lkl_ext_user_block_key(address));
+ }
+ 
+-int lkl_ext_user_flush_mm(struct mm_struct *mm)
++void lkl_ext_user_hold_failed_cow_folio(struct mm_struct *mm,
++					struct folio *folio)
+ {
+ 	struct lkl_ext_mm *context = mm->context.ext_user;
++	struct lkl_ext_user_retained_folio *entry;
++
++	if (!context || !context->failed || !context->retain_projection_pin)
++		return;
++	/* The notifier's native commit failed. Protect the old COW PFN from
++	 * reuse even when its final ordinary PTE reference is about to drop. */
++	folio_get(folio);
++	entry = kmalloc(sizeof(*entry), GFP_KERNEL);
++	if (!entry)
++		return; /* OOM safety fallback: leak the extra reference. */
++	entry->folio = folio;
++	list_add(&entry->link, &context->deferred_cow_folios);
++}
++
++bool lkl_ext_user_tlb_revoke_ready(struct mm_struct *mm)
++{
++	struct lkl_ext_mm *context = mm->context.ext_user;
++
++	if (!context || (!context->vmspace && !context->retain_projection_pin))
++		return true;
++	if (context->failed)
++		return false;
++	return lkl_ext_user_flush_mm(mm, false) == 0 && !context->failed;
++}
++
++bool lkl_ext_user_projection_near_full(struct mm_struct *mm)
++{
++	struct lkl_ext_mm *context = mm->context.ext_user;
++
++	return context && context->pending_count >=
++		LKL_EXT_USER_PENDING_PROJECTIONS / 2;
++}
++
++void lkl_ext_user_defer_gather_batches(struct mm_struct *mm,
++				      struct mmu_gather_batch *batches)
++{
++	struct lkl_ext_mm *context = mm->context.ext_user;
++	struct mmu_gather_batch *last;
++
++	if (!batches)
++		return;
++	last = batches;
++	while (last->next)
++		last = last->next;
++	last->next = context->deferred_batches;
++	context->deferred_batches = batches;
++}
++
++static void lkl_ext_user_flush_unlock(struct lkl_ext_mm *context, void *vmspace)
++{
++	u64 generation;
++
++	mutex_unlock(&context->flush_lock);
++	generation = atomic64_inc_return(&context->flush_generation);
++	/* Host fault waiters register without the CPU lease. UP atomic_fetch_add
++	 * uses local_irq_save, so all accesses use host-safe full-order atomics. */
++	if (__atomic_fetch_add(&context->flush_fault_waiters.counter, 0,
++			       __ATOMIC_SEQ_CST) &&
++	    vmspace && lkl_ext_user_projection_ops &&
++	    lkl_ext_user_projection_ops->flush_ready)
++		lkl_ext_user_projection_ops->flush_ready(vmspace, context->id,
++							 generation);
++}
++
++int lkl_ext_user_flush_mm(struct mm_struct *mm, bool defer_on_eagain)
++{
++	struct lkl_ext_mm *context = mm->context.ext_user;
++	u32 committed = 0, count;
++	void *vmspace;
+ 	int error;
+ 
+-	if (!context || !context->pending_count)
++	if (!context)
+ 		return 0;
++	/* The fault owns its native worker lease; do not wait on this mutex
++	 * while another flusher may be waiting for a maintenance owner. */
++	if (defer_on_eagain) {
++		if (!mutex_trylock(&context->flush_lock))
++			return -EBUSY;
++	} else {
++		mutex_lock(&context->flush_lock);
++	}
++	vmspace = context->vmspace;
++	if (!context->pending_count) {
++		error = 0;
++		goto out;
++	}
++	if (context->projection_overflow) {
++		error = lkl_ext_user_fail_mm(mm, -EOVERFLOW);
++		goto out;
++	}
+ 	if (context->failed || context->dying || !context->vmspace ||
+-	    !lkl_ext_user_projection_ops)
+-		return context->failed ? -EIO : context->vmspace ? -ESHUTDOWN : 0;
+-	error = lkl_ext_user_project_ops(mm, context->pending,
+-		context->pending_count);
+-	/* A stopped fault retries once native maintenance frees the barrier. */
+-	if (error == -EAGAIN)
+-		return error;
+-	if (error)
+-		return lkl_ext_user_fail_mm(mm, error);
++	    !lkl_ext_user_projection_ops) {
++		error = context->failed ? -EIO :
++			context->vmspace ? -ESHUTDOWN : 0;
++		goto out;
++	}
++	while (committed < context->pending_count) {
++		if (context->projection_overflow) {
++			error = lkl_ext_user_fail_mm(mm, -EOVERFLOW);
++			goto out;
++		}
++		/* The host converts at most 128 operations on its stack. Split
++		 * only at this sleepable boundary; no host call holds the PTL. */
++		count = min_t(u32, LKL_EXT_USER_PROJECT_CHUNK_OPS,
++			      context->pending_count - committed);
++		context->in_flight_count = committed + count;
++		error = lkl_ext_user_project_ops_wait(mm,
++			context->pending + committed, count, defer_on_eagain);
++		context->in_flight_count = 0;
++		if (context->projection_overflow) {
++			error = lkl_ext_user_fail_mm(mm, -EOVERFLOW);
++			goto out;
++		}
++		if (error == -EAGAIN) {
++			/* Prior chunks must not be replayed: PARK operations
++			 * increment native invalidation depth. */
++			if (committed) {
++				context->pending_count -= committed;
++				memmove(context->pending,
++					context->pending + committed,
++					context->pending_count *
++					sizeof(*context->pending));
++				atomic_set_release(&context->pending_ops,
++						   context->pending_count);
++			}
++			goto out;
++		}
++		if (error) {
++			error = lkl_ext_user_fail_mm(mm, error);
++			goto out;
++		}
++		committed += count;
++	}
+ 	context->pending_count = 0;
+ 	atomic_set_release(&context->pending_ops, 0);
+-	return 0;
++	error = 0;
++out:
++	lkl_ext_user_flush_unlock(context, vmspace);
++	return error;
+ }
+ 
+ static u32 lkl_ext_user_pte_protection_vma(struct vm_area_struct *vma,
+@@ -2778,7 +3025,7 @@
+ 		if (error)
+ 			return error;
+ 	}
+-	error = lkl_ext_user_flush_mm(entry->mm);
++	error = lkl_ext_user_flush_mm(entry->mm, false);
+ 	if (error)
+ 		return error;
+ 	list_for_each_entry(range, &entry->ranges, link) {
+@@ -2969,7 +3216,7 @@
+ 	lkl_ext_user_projection_append(mm, (struct lkl_ext_user_projection) {
+ 		.kind = LKL_EXT_USER_PROJECT_PARK,
+ 	});
+-	error = lkl_ext_user_flush_mm(mm);
++	error = lkl_ext_user_flush_mm(mm, false);
+ 	if (!error)
+ 		entry->parked = true;
+ 	return error;
+@@ -3205,14 +3452,15 @@
+ }
+ 
+ void lkl_ext_user_tlb_flush(struct mm_struct *mm, unsigned long start,
+-	unsigned long end)
+-{
++			    unsigned long end)
++{
++	/* flush_tlb_page/range/mm can run under a PTE spinlock on KL2, whose
++	 * PREEMPT_COUNT is disabled. Their PTE hooks already queued exact
++	 * operations; the sleepable mmu_gather/notifier/fork boundaries commit
++	 * those operations before freeing pages or returning to native code. */
++	(void)mm;
+ 	(void)start;
+ 	(void)end;
+-	if (!lkl_ext_user_mm_managed(mm) ||
+-	    unlikely(lkl_ext_user_mm_tearing_down(mm)))
+-		return;
+-	(void)lkl_ext_user_flush_mm(mm);
+ }
+ 
+ static struct mmu_notifier *
+@@ -3260,9 +3508,10 @@
+  * Linux defers the TLB flush of the whole dup_mmap() to its end, still under
+  * mmap_write_lock; the same invariant is kept here: from begin to end only
+  * the forking task (mmap_lock held for write) runs, the downgrade ops queue
+- * in pending[] (a full queue still self-flushes in projection_append), and
+- * lkl_ext_user_fork_batch_end() reconciles the recorded ranges and flushes
+- * once before the lock is dropped.
++ * in pending[]; existing PTL unlock boundaries flush at half capacity so
++ * another complete 512-PTE page fits without host calls under the lock.
++ * lkl_ext_user_fork_batch_end() reconciles the recorded ranges and commits
++ * before mmap_lock is dropped.
+  */
+ static bool lkl_ext_user_fork_batching(struct lkl_ext_mm *context,
+ 	const struct mmu_notifier_range *range)
+@@ -3352,11 +3356,11 @@
+ 			context->fork_ranges[i].end, false, true,
+ 			READ_ONCE(lkl_ext_user_fork_sparse_reconcile));
+ 	if (!error)
+-		error = lkl_ext_user_flush_mm(oldmm);
++		error = lkl_ext_user_flush_mm(oldmm, false);
+ 	/* ENOMEM during projection is a fork failure, not a reason to kill the
+ 	 * parent. Keep all queued COW downgrades/revocations flushed first. */
+ 	if (error == -ENOMEM || error == -EOPNOTSUPP) {
+-		int flush_error = lkl_ext_user_flush_mm(oldmm);
++		int flush_error = lkl_ext_user_flush_mm(oldmm, false);
+ 
+ 		if (!flush_error)
+ 			return error;
+@@ -3369,7 +3618,7 @@
+ 	 * lkl_ext_user_fork_batch_end() before dup_mmap releases mmap_lock. */
+ 	if (lkl_ext_user_fork_batching(context, range))
+ 		return 0;
+-	error = lkl_ext_user_flush_mm(range->mm);
++	error = lkl_ext_user_flush_mm(range->mm, false);
+ 	if (error || lkl_ext_user_range_preserves_frames(range))
+ 		return error;
+ 	if (range->event == MMU_NOTIFY_CLEAR &&
+@@ -3398,7 +3647,7 @@
+ 		.length = end - start,
+ 	};
+ 	lkl_ext_user_projection_append(range->mm, operation);
+-	return lkl_ext_user_flush_mm(range->mm);
++	return lkl_ext_user_flush_mm(range->mm, false);
+ }
+ 
+ static void lkl_ext_user_invalidate_notifier_end(struct mmu_notifier *mn,
+@@ -3444,7 +3693,7 @@
+ 	if (lkl_ext_user_fork_batching(context, range) &&
+ 	    lkl_ext_user_fork_batch_defer(context, start, end))
+ 		return;
+-	error = lkl_ext_user_flush_mm(range->mm);
++	error = lkl_ext_user_flush_mm(range->mm, false);
+ 	if (error)
+ 		goto fail;
+ 	error = lkl_ext_user_block_reconcile(range->mm, start, end);
+@@ -3629,7 +3878,7 @@
+ int lkl_ext_user_register_projection_ops(
+ 	const struct lkl_ext_user_projection_ops *ops)
+ {
+-	if (!ops || !ops->attach || !ops->project ||
++	if (!ops || !ops->attach || !ops->project || !ops->flush_ready ||
+ 	    !ops->translation_invalidate_end || !ops->translation_overlap ||
+ 	    !ops->release)
+ 		return -EINVAL;
+@@ -3637,6 +3886,41 @@
+ 		return -EBUSY;
+ 	lkl_ext_user_projection_ops = ops;
+ 	return 0;
++}
++
++/* The host calls this without the CPU lease. UP atomic_fetch_add disables
++ * LKL's global IRQ state; an explicit full-order RMW preserves the original
++ * register/recheck handshake without touching that state. */
++int lkl_ext_user_projection_has_waiters(void)
++{
++	return __atomic_fetch_add(&lkl_ext_user_projection_waiters.counter,
++				  0, __ATOMIC_SEQ_CST) != 0;
++}
++
++int lkl_ext_user_projection_ready_irq(void)
++{
++	static const char name[] = "ext_user_projection_ready";
++	int irq, error = lkl_cpu_get();
++
++	if (error < 0)
++		return error;
++	irq = lkl_ext_user_projection_ready_irq_number;
++	if (!irq) {
++		irq = lkl_get_free_irq(name);
++		if (irq < 0)
++			goto out;
++		error = request_irq(irq, lkl_ext_user_projection_ready_interrupt,
++				    0, name, NULL);
++		if (error) {
++			lkl_put_irq(irq, name);
++			irq = error;
++			goto out;
++		}
++		lkl_ext_user_projection_ready_irq_number = irq;
++	}
++out:
++	lkl_cpu_put();
++	return irq;
+ }
+ 
+ /* Reserve the guest stack VMA without populating its pages. Subsequent
+@@ -4249,7 +4533,7 @@
+ 	    !lkl_ext_user_mm_managed(current->mm))
+ 		error = -EPERM;
+ 	else
+-		error = lkl_ext_user_flush_mm(current->mm);
++		error = lkl_ext_user_flush_mm(current->mm, false);
+ 	lkl_ext_user_end_acct(handle);
+ 	return error;
+ }
+@@ -4267,6 +4551,49 @@
+ 	if (!mm || !lkl_ext_user_mm_managed(mm))
+ 		return -EPERM;
+ 	return atomic_read_acquire(&mm->context.ext_user->pending_ops);
++}
++
++/* The host samples its generation before registering. A full-order
++ * registration followed by the lock recheck closes the unlock/wait race. */
++int lkl_ext_user_projection_flush_wait_begin(struct lkl_external_task *handle,
++					     u64 *mm_id)
++{
++	struct task_struct *task = lkl_ext_user_task_struct(handle);
++	struct lkl_ext_mm *context;
++	struct mm_struct *mm;
++
++	if (!task || !mm_id)
++		return -EINVAL;
++	mm = READ_ONCE(task->mm);
++	if (!mm || !lkl_ext_user_mm_managed(mm))
++		return -EPERM;
++	context = mm->context.ext_user;
++	if (context->failed || context->dying || !context->vmspace)
++		return -EIO;
++	*mm_id = context->id;
++	__atomic_fetch_add(&context->flush_fault_waiters.counter,
++			   1, __ATOMIC_SEQ_CST);
++	if (mutex_is_locked(&context->flush_lock))
++		return 1;
++	__atomic_fetch_sub(&context->flush_fault_waiters.counter,
++			   1, __ATOMIC_SEQ_CST);
++	return 0;
++}
++
++void lkl_ext_user_projection_flush_wait_end(struct lkl_external_task *handle,
++					   u64 mm_id)
++{
++	struct task_struct *task = lkl_ext_user_task_struct(handle);
++	struct mm_struct *mm;
++
++	if (!task)
++		return;
++	mm = READ_ONCE(task->mm);
++	if (mm && lkl_ext_user_mm_managed(mm) &&
++	    mm->context.ext_user->id == mm_id)
++		__atomic_fetch_sub(
++			&mm->context.ext_user->flush_fault_waiters.counter,
++			1, __ATOMIC_SEQ_CST);
+ }
+ 
+ /*
+@@ -4548,9 +4875,9 @@
+ 		.length = LKL_EXT_USER_LAYOUT_GRANULE,
+ 		.mm_id = context->id,
+ 	};
+-	int error = lkl_ext_user_flush_mm(mm);
+-
+-	return error ? error : lkl_ext_user_project_ops(mm, &op, 1);
++	int error = lkl_ext_user_flush_mm(mm, false);
++
++	return error ? error : lkl_ext_user_project_ops_wait(mm, &op, 1, false);
+ }
+ 
+ /* An allocation failure after notifier START must not recurse through
+@@ -4717,7 +5044,7 @@
+ 
+ 			lkl_ext_user_projection_append(mm, op);
+ 			/* Do not release the owner pins before native UNMAP finishes. */
+-			error = lkl_ext_user_flush_mm(mm);
++			error = lkl_ext_user_flush_mm(mm, false);
+ 			if (error)
+ 				break;
+ 			/*
+@@ -4808,7 +5135,7 @@
+ 		base += LKL_EXT_USER_LAYOUT_GRANULE;
+ 	}
+ 	if (!error && flush)
+-		error = lkl_ext_user_flush_mm(mm);
++		error = lkl_ext_user_flush_mm(mm, false);
+ 	mutex_unlock(&context->blocks_mutex);
+ 	return error;
+ }
+@@ -4829,8 +5156,9 @@
+ {
+ 	struct lkl_ext_user_projection unmaps[2];
+ 	struct lkl_ext_mm *context;
++	void *vmspace;
+ 	unsigned long first, last;
+-	unsigned int count = 0;
++	unsigned int count = 0, committed = 0;
+ 	int error;
+ 
+ 	if (!lkl_ext_user_mm_managed(mm) || end <= start)
+@@ -4858,20 +5186,38 @@
+ 		};
+ 	if (!count)
+ 		return;
++	mutex_lock(&context->flush_lock);
++	vmspace = context->vmspace;
++	if (!context->vmspace || context->failed)
++		goto unlock;
+ 	/* Preserve ordering with pending PTE notifications, but avoid
+ 	 * flush_mm's fatal-mm path inside an otherwise successful mmap.
+ 	 */
+-	if (context->pending_count) {
+-		error = lkl_ext_user_project_ops(mm, context->pending,
+-						 context->pending_count);
++	if (context->projection_overflow) {
++		error = -EOVERFLOW;
++		goto release;
++	}
++	while (committed < context->pending_count) {
++		u32 batch = min_t(u32, LKL_EXT_USER_PROJECT_CHUNK_OPS,
++				  context->pending_count - committed);
++
++		context->in_flight_count = committed + batch;
++		error = lkl_ext_user_project_ops_wait(mm,
++				context->pending + committed, batch, false);
++		context->in_flight_count = 0;
++		if (context->projection_overflow) {
++			error = -EOVERFLOW;
++			goto release;
++		}
+ 		if (error)
+ 			goto release;
+-		context->pending_count = 0;
+-		atomic_set_release(&context->pending_ops, 0);
+-	}
+-	error = lkl_ext_user_project_ops(mm, unmaps, count);
++		committed += batch;
++	}
++	context->pending_count = 0;
++	atomic_set_release(&context->pending_ops, 0);
++	error = lkl_ext_user_project_ops_wait(mm, unmaps, count, false);
+ 	if (!error)
+-		return;
++		goto unlock;
+ release:
+ 	/* An unsuccessful revoke cannot leave the runner on stale native
+ 	 * backing. Retire the native vmspace without poisoning Linux's mm
+@@ -4888,6 +5234,8 @@
+ 		(void)LKL_CPU_HOSTOP(103,
+ 			lkl_ext_user_projection_ops->release(vmspace, context->id));
+ 	}
++unlock:
++	lkl_ext_user_flush_unlock(context, vmspace);
+ }
+ 
+ int lkl_ext_user_project_mm_range(struct mm_struct *mm,
+@@ -4904,13 +5252,13 @@
+ 	if (end <= start)
+ 		return 0;
+ 	base = ALIGN_DOWN(start, LKL_EXT_USER_LAYOUT_GRANULE);
+-	error = lkl_ext_user_flush_mm(mm);
++	error = lkl_ext_user_flush_mm(mm, false);
+ 	if (error)
+ 		return error;
+ 	/* The native control page accepts 128 operations. Keep this 6 KiB
+ 	 * batch off LKL's 4 KiB kernel stack.
+ 	 */
+-	ops = kmalloc_array(LKL_EXT_USER_PENDING_PROJECTIONS,
++	ops = kmalloc_array(LKL_EXT_USER_PROJECT_CHUNK_OPS,
+ 			    sizeof(*ops), GFP_KERNEL);
+ 	if (!ops) {
+ 		pr_warn("ext_user_project_failure site=ops_kmalloc_array error=%d pid=%d mm=%px start=%#lx end=%#lx locked_vm=%lu rlimit_memlock=%lu cap_ipc_lock=%d\n",
+@@ -4930,9 +5278,9 @@
+ 		/* Never publish part of a quartet before all its PTEs have been
+ 		 * inspected: a later -EAGAIN must revoke, not expose, the page.
+ 		 */
+-		if (count > LKL_EXT_USER_PENDING_PROJECTIONS -
++		if (count > LKL_EXT_USER_PROJECT_CHUNK_OPS -
+ 			    LKL_EXT_USER_ANON_QUARTET_PAGES) {
+-			error = lkl_ext_user_project_ops(mm, ops, count);
++			error = lkl_ext_user_project_ops_wait(mm, ops, count, false);
+ 			if (error) {
+ 				error = lkl_ext_user_fail_mm(mm, error);
+ 				goto out;
+@@ -4997,7 +5345,7 @@
+ 		error = 0;
+ 		goto out;
+ 	}
+-	error = lkl_ext_user_project_ops(mm, ops, count);
++	error = lkl_ext_user_project_ops_wait(mm, ops, count, false);
+ 	if (error)
+ 		error = lkl_ext_user_fail_mm(mm, error);
+ out:
+@@ -5208,7 +5556,7 @@
+ 	lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_PF_AROUND, acct_now - acct_t, 0,
+ 				count);
+ 	acct_t = acct_now;
+-	error = lkl_ext_user_flush_mm(mm);
++	error = lkl_ext_user_flush_mm(mm, true);
+ 	acct_now = lkl_cpu_acct_tsc();
+ 	lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_PF_FLUSH, acct_now - acct_t, 0, 0);
+ 	acct_t = acct_now;
+@@ -5217,14 +5565,14 @@
+ 
+ 		for (i = 0; i < count; i++)
+ 			acct_pages += operations[i].length >> PAGE_SHIFT;
+-		error = lkl_ext_user_project_ops(mm, operations, count);
++		error = lkl_ext_user_project_ops_wait(mm, operations, count, true);
+ 		lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_PF_PROJECT,
+ 					lkl_cpu_acct_tsc() - acct_t, 0,
+ 					acct_pages);
+ 	}
+ fail:
+ 	mmap_read_unlock(mm);
+-	if (error == -EAGAIN || error == -ENOMEM)
++	if (error == -EAGAIN || error == -EBUSY || error == -ENOMEM)
+ 		return error;
+ 	return error ? lkl_ext_user_fail_mm(mm, error) : 0;
+ }
+@@ -5346,19 +5694,20 @@
+ 			if (slot != LKL_EXT_USER_ANON_QUARTET_PAGES)
+ 				goto release;
+ 			if (!ops) {
+-				ops = kmalloc_array(LKL_EXT_USER_PENDING_PROJECTIONS,
++				ops = kmalloc_array(LKL_EXT_USER_PROJECT_CHUNK_OPS,
+ 					sizeof(*ops), GFP_KERNEL);
+ 				if (!ops) {
+ 					unavailable = true;
+ 					goto release;
+ 				}
+-				error = lkl_ext_user_flush_mm(mm);
++				error = lkl_ext_user_flush_mm(mm, false);
+ 				if (error)
+ 					goto release;
+ 			}
+-			if (count > LKL_EXT_USER_PENDING_PROJECTIONS -
++			if (count > LKL_EXT_USER_PROJECT_CHUNK_OPS -
+ 			    LKL_EXT_USER_ANON_QUARTET_PAGES) {
+-				error = lkl_ext_user_project_ops(mm, ops, count);
++				error = lkl_ext_user_project_ops_wait(mm, ops,
++								count, false);
+ 				if (error)
+ 					goto release;
+ 				count = 0;
+@@ -5378,7 +5727,7 @@
+ 		}
+ 	}
+ 	if (count)
+-		error = lkl_ext_user_project_ops(mm, ops, count);
++		error = lkl_ext_user_project_ops_wait(mm, ops, count, false);
+ out:
+ 	mmap_read_unlock(mm);
+ 	kfree(ops);
+@@ -5886,6 +6235,8 @@
+ 			addresses[i], error_codes[i]);
+ 	else if (error == -EAGAIN && !mm->context.ext_user->failed)
+ 		result = LKL_EXT_USER_DEFER_PROJECTION;
++	else if (error == -EBUSY && !mm->context.ext_user->failed)
++		result = LKL_EXT_USER_DEFER_FLUSH_LOCK;
+ 	else if (error && !mm->context.ext_user->failed)
+ 		result = lkl_ext_user_fail_mm(mm, error);
+ 	else
+@@ -6125,6 +6476,8 @@
+ 				address, signal_error_code);
+ 	else if (error == -EAGAIN && !mm->context.ext_user->failed)
+ 		result = LKL_EXT_USER_DEFER_PROJECTION;
++	else if (error == -EBUSY && !mm->context.ext_user->failed)
++		result = LKL_EXT_USER_DEFER_FLUSH_LOCK;
+ 	else
+ 		result = error ? error : LKL_EXT_USER_RESUME;
+ 	goto out_cpu;
+diff --git a/mm/memory.c b/mm/memory.c
+index 9460e01d..f232b711 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -1251,6 +1251,18 @@ copy_pte_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma,
+ 	pte_unmap_unlock(orig_src_pte, src_ptl);
+ 	add_mm_rss_vec(dst_mm, rss);
+ 	pte_unmap_unlock(orig_dst_pte, dst_ptl);
++#ifdef CONFIG_LKL_EXT_USER
++	/* No host call under either fork PTL. The next lock hold may change
++	 * another full 512-PTE page, so drain the mm-owned queue now. */
++	if (lkl_ext_user_projection_near_full(src_mm)) {
++		int flush_error = lkl_ext_user_flush_mm(src_mm, false);
++
++		if (flush_error) {
++			ret = flush_error;
++			goto out;
++		}
++	}
++#endif
+ 	cond_resched();
+ 
+ 	if (ret == -EIO) {
+@@ -1837,6 +1849,10 @@ static unsigned long zap_pte_range(struct mmu_gather *tlb,
+ 	 */
+ 	if (force_flush)
+ 		tlb_flush_mmu(tlb);
++#ifdef CONFIG_LKL_EXT_USER
++	else if (lkl_ext_user_projection_near_full(mm))
++		tlb_flush_mmu(tlb);
++#endif
+ 
+ 	return addr;
+ }
+@@ -3679,6 +3695,8 @@ static vm_fault_t lkl_ext_user_rebuild_anon_group(struct vm_fault *vmf,
+ 	for (index = 0; index < LKL_EXT_USER_ANON_PAGES; ++index) {
+ 		if (old_pages[index]) {
+ 			if (installed) {
++				lkl_ext_user_hold_failed_cow_folio(mm,
++								page_folio(old_pages[index]));
+ 				free_swap_cache(page_folio(old_pages[index]));
+ 				folio_put(page_folio(old_pages[index]));
+ 			}
+@@ -3903,6 +3921,10 @@ static vm_fault_t wp_page_copy(struct vm_fault *vmf)
+ 	}
+ 
+ 	mmu_notifier_invalidate_range_end(&range);
++#ifdef CONFIG_LKL_EXT_USER
++	if (page_copied && old_folio)
++		lkl_ext_user_hold_failed_cow_folio(mm, old_folio);
++#endif
+ 
+ 	if (new_folio)
+ 		folio_put(new_folio);
+diff --git a/mm/mmu_gather.c b/mm/mmu_gather.c
+index 99b3e940..7b4ff31c 100644
+--- a/mm/mmu_gather.c
++++ b/mm/mmu_gather.c
+@@ -12,6 +12,9 @@
+ 
+ #include <asm/pgalloc.h>
+ #include <asm/tlb.h>
++#ifdef CONFIG_LKL_EXT_USER
++#include <asm/ext_user_mm.h>
++#endif
+ 
+ #ifndef CONFIG_MMU_GATHER_NO_GATHER
+ 
+@@ -359,10 +362,75 @@ static inline void tlb_table_init(struct mmu_gather *tlb) { }
+ 
+ #endif /* CONFIG_MMU_GATHER_TABLE_FREE */
+ 
++#if defined(CONFIG_LKL_EXT_USER) && !defined(CONFIG_MMU_GATHER_NO_GATHER)
++/* The native projection can still read these physical pages after Linux
++ * removes their PTEs. Retain the gather's references until the host has
++ * observed NOTE_EXIT for every endpoint of this mm. */
++static bool lkl_ext_user_hold_failed_gather(struct mmu_gather *tlb)
++{
++	struct mmu_gather_batch *first, *saved = NULL;
++	unsigned int nr;
++
++	if (lkl_ext_user_tlb_revoke_ready(tlb->mm))
++		return false;
++	nr = tlb->local.nr;
++	if (nr) {
++		saved = (void *)__get_free_page(GFP_KERNEL);
++		if (saved) {
++			saved->nr = nr;
++			saved->max = MAX_GATHER_BATCH;
++			memcpy(saved->encoded_pages, tlb->local.encoded_pages,
++			       nr * sizeof(*saved->encoded_pages));
++		} else {
++			/* OOM cannot turn a failed shootdown into a use-after-free.
++			 * Retain one extra reference even if tracking memory cannot
++			 * be allocated; only this OOM fallback remains leaked. */
++			for (unsigned int index = 0; index < nr; ++index) {
++				struct encoded_page *entry =
++					tlb->local.encoded_pages[index];
++
++				if (encoded_page_flags(entry) &
++				    ENCODED_PAGE_BIT_NR_PAGES_NEXT)
++					continue;
++				get_page(encoded_page_ptr(entry));
++			}
++			__tlb_batch_free_encoded_pages(&tlb->local);
++		}
++	}
++	/* A force flush may run midway through a long zap. The next gather
++	 * segment must not enqueue the references already moved above. */
++	tlb->local.nr = 0;
++	first = saved ? saved : tlb->local.next;
++	if (saved)
++		saved->next = tlb->local.next;
++	tlb->local.next = NULL;
++	tlb->active = &tlb->local;
++	tlb->batch_count = 0;
++	lkl_ext_user_defer_gather_batches(tlb->mm, first);
++	return true;
++}
++
++void lkl_ext_user_free_deferred_gather_batches(struct mmu_gather_batch *batch)
++{
++	while (batch) {
++		struct mmu_gather_batch *next = batch->next;
++
++		__tlb_batch_free_encoded_pages(batch);
++		free_page((unsigned long)batch);
++		batch = next;
++	}
++}
++#endif
++
+ static void tlb_flush_mmu_free(struct mmu_gather *tlb)
+ {
+ 	tlb_table_flush(tlb);
+ #ifndef CONFIG_MMU_GATHER_NO_GATHER
++#ifdef CONFIG_LKL_EXT_USER
++	if (lkl_ext_user_mm_managed(tlb->mm) &&
++	    lkl_ext_user_hold_failed_gather(tlb))
++		return;
++#endif
+ 	tlb_batch_pages_flush(tlb);
+ #endif
+ }
+diff --git a/mm/mprotect.c b/mm/mprotect.c
+index 4086852a..499406e2 100644
+--- a/mm/mprotect.c
++++ b/mm/mprotect.c
+@@ -293,6 +293,12 @@ static long change_pte_range(struct mmu_gather *tlb,
+ 	} while (pte++, addr += PAGE_SIZE, addr != end);
+ 	arch_leave_lazy_mmu_mode();
+ 	pte_unmap_unlock(pte - 1, ptl);
++#ifdef CONFIG_LKL_EXT_USER
++	/* A single PTL covers at most 512 entries. Commit only after unlock
++	 * so the next PTE page has enough queue capacity. */
++	if (lkl_ext_user_projection_near_full(vma->vm_mm))
++		(void)lkl_ext_user_flush_mm(vma->vm_mm, false);
++#endif
+ 
+ 	return pages;
+ }
+@@ -903,7 +909,7 @@ static int do_mprotect_pkey(unsigned long start, size_t len,
+ 		 * snap-seccomp/snapd) allocate and zero every page of it, 2.4 s
+ 		 * on the CPU lease per call.
+ 		 */
+-		error = lkl_ext_user_flush_mm(current->mm);
++		error = lkl_ext_user_flush_mm(current->mm, false);
+ 		first = ALIGN_DOWN(start, LKL_EXT_USER_LAYOUT_GRANULE);
+ 		for (block = first; !error && block < end; ) {
+ 			bool visible = lkl_ext_user_block_visible(current->mm,
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index b7f46fb7..2ab390fc 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -4,6 +4,7 @@
+ 
+ #include <stdint.h>
+ #include <stdbool.h>
++#include <stddef.h>
+ 
+ #ifdef __cplusplus
+ extern "C" {
+@@ -38,6 +39,7 @@ enum lkl_ext_user_action {
+ 	LKL_EXT_USER_FORK_CHILD = 4,
+ 	LKL_EXT_USER_DEFER_REHOME = 5,
+ 	LKL_EXT_USER_DEFER_PROJECTION = 6,
++	LKL_EXT_USER_DEFER_FLUSH_LOCK = 7,
+ };
+ 
+ /* LKL_EXT_USER_EXIT lifecycle flags. */
+@@ -124,10 +126,35 @@ int lkl_ext_user_stack_window(struct lkl_external_task *, uint64_t rsp,
+ struct lkl_ext_user_projection_ops {
+ 	int (*attach)(void *, uint64_t, int32_t, int32_t);
+ 	int (*project)(void *, const struct lkl_ext_user_projection *, uint32_t);
++	void (*flush_ready)(void *, uint64_t, uint64_t);
+ 	int (*translation_invalidate_end)(void *, uint64_t, uint64_t, uint64_t);
+ 	int (*translation_overlap)(void *, uint64_t, uint64_t, uint64_t);
+ 	int (*release)(void *, uint64_t);
+ };
++/* Mirror the kernel's offset/size checks for every callback slot. */
++#ifdef __cplusplus
++#define LKL_PROJECTION_OPS_STATIC_ASSERT static_assert
++#else
++#define LKL_PROJECTION_OPS_STATIC_ASSERT _Static_assert
++#endif
++#define LKL_PROJECTION_OPS_ABI_ASSERT(member, slot)			\
++	LKL_PROJECTION_OPS_STATIC_ASSERT(offsetof(struct lkl_ext_user_projection_ops, member) \
++		       == (slot) * sizeof(void (*)(void)),		\
++		       "projection callback offset: " #member);		\
++	LKL_PROJECTION_OPS_STATIC_ASSERT(sizeof(((struct lkl_ext_user_projection_ops *)0)->member) \
++		       == sizeof(void (*)(void)),			\
++		       "projection callback size: " #member)
++LKL_PROJECTION_OPS_ABI_ASSERT(attach, 0);
++LKL_PROJECTION_OPS_ABI_ASSERT(project, 1);
++LKL_PROJECTION_OPS_ABI_ASSERT(flush_ready, 2);
++LKL_PROJECTION_OPS_ABI_ASSERT(translation_invalidate_end, 3);
++LKL_PROJECTION_OPS_ABI_ASSERT(translation_overlap, 4);
++LKL_PROJECTION_OPS_ABI_ASSERT(release, 5);
++LKL_PROJECTION_OPS_STATIC_ASSERT(sizeof(struct lkl_ext_user_projection_ops) ==
++	       6 * sizeof(void (*)(void)), "projection callback table size");
++#undef LKL_PROJECTION_OPS_ABI_ASSERT
++#undef LKL_PROJECTION_OPS_STATIC_ASSERT
++
+ 
+ long lkl_ext_user_syscall(struct lkl_external_task *,
+ 			  struct lkl_ext_user_regs *);
+@@ -143,7 +170,26 @@ struct lkl_ext_user_stop_fault {
+ };
+ struct lkl_ext_user_signal_events {
+ 	uint64_t deliveries, returns;
++	uint64_t deferred_action;
+ };
++#ifdef __cplusplus
++#define LKL_SIGNAL_EVENTS_STATIC_ASSERT static_assert
++#else
++#define LKL_SIGNAL_EVENTS_STATIC_ASSERT _Static_assert
++#endif
++#define LKL_SIGNAL_EVENTS_ABI_ASSERT(member, slot)			\
++	LKL_SIGNAL_EVENTS_STATIC_ASSERT(offsetof(struct lkl_ext_user_signal_events, member) \
++		       == (slot) * sizeof(uint64_t),		\
++		       "signal event offset: " #member);			\
++	LKL_SIGNAL_EVENTS_STATIC_ASSERT(sizeof(((struct lkl_ext_user_signal_events *)0)->member) \
++		       == sizeof(uint64_t), "signal event size: " #member)
++LKL_SIGNAL_EVENTS_ABI_ASSERT(deliveries, 0);
++LKL_SIGNAL_EVENTS_ABI_ASSERT(returns, 1);
++LKL_SIGNAL_EVENTS_ABI_ASSERT(deferred_action, 2);
++LKL_SIGNAL_EVENTS_STATIC_ASSERT(sizeof(struct lkl_ext_user_signal_events) ==
++			       3 * sizeof(uint64_t), "signal event table size");
++#undef LKL_SIGNAL_EVENTS_ABI_ASSERT
++#undef LKL_SIGNAL_EVENTS_STATIC_ASSERT
+ long lkl_ext_user_stop(struct lkl_external_task *,
+ 		       struct lkl_ext_user_regs *,
+ 		       const struct lkl_ext_user_stop_fault *,
+@@ -173,6 +219,17 @@ int lkl_ext_user_lifecycle_started(struct lkl_external_task *,
+ int lkl_ext_user_vfork_complete(struct lkl_external_task *);
+ int lkl_ext_user_register_projection_ops(
+ 	const struct lkl_ext_user_projection_ops *);
++/* Register/retrieve the LKL wake IRQ after projection callbacks install. */
++int lkl_ext_user_projection_ready_irq(void);
++/* Lock-free full-order waiter sample; safe from a native projection callback. */
++int lkl_ext_user_projection_has_waiters(void);
++/* Lock-free, fully ordered fault waiter registration; begin returns 1 while
++ * this mm's queue mutex is still held, 0 after it drains, or negative error.
++ * Every positive begin must be paired with end, even after a host wait error. */
++int lkl_ext_user_projection_flush_wait_begin(struct lkl_external_task *,
++					      uint64_t *mm_id);
++void lkl_ext_user_projection_flush_wait_end(struct lkl_external_task *,
++					    uint64_t mm_id);
+ int lkl_ext_user_attach_vmspace(struct lkl_external_task *, void *);
+ int lkl_ext_user_attach_vmspace_unbound(struct lkl_external_task *, void *);
+ int lkl_ext_user_flush_projection(struct lkl_external_task *);
+diff --git a/tools/lkl/tests/ext-user-entry.c b/tools/lkl/tests/ext-user-entry.c
+index f3fe5c64..ab305fe1 100644
+--- a/tools/lkl/tests/ext-user-entry.c
++++ b/tools/lkl/tests/ext-user-entry.c
+@@ -5,6 +5,12 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#if defined(LKL_IRQTRACE) && LKL_IRQTRACE
++#include <pthread.h>
++#include <stdatomic.h>
++#include <lkl/asm/irq.h>
++#endif
++
+ 
+ #include <lkl.h>
+ #include <lkl_ext_user.h>
+@@ -422,6 +428,61 @@
+ 	return finish_child(parent, action, 0);
+ }
+ 
++#if defined(LKL_IRQTRACE) && LKL_IRQTRACE
++/* Build this test with -DLKL_IRQTRACE=1 against the diagnostic kernel.
++ * The notifier deliberately has no LKL CPU lease or external task binding. */
++static atomic_bool offlease_poll_stop;
++
++static void *poll_projection_waiters(void *unused)
++{
++	(void)unused;
++	while (!atomic_load_explicit(&offlease_poll_stop, memory_order_relaxed))
++		(void)lkl_ext_user_projection_has_waiters();
++	return NULL;
++}
++
++static int prove_offlease_waiter_irq(void)
++{
++	struct lkl_external_task_identity identity;
++	struct lkl_external_task *child;
++	struct lkl_ext_user_regs regs;
++	struct lkl_irqtrace_state trace;
++	pthread_t poller;
++	long action;
++	int failed = 0;
++
++	if (lkl_irqtrace_snapshot(&trace) != 0 || trace.site ||
++	    start_child("ext-offlease-irq", &child, &regs, &identity))
++		return -1;
++	atomic_store_explicit(&offlease_poll_stop, false, memory_order_relaxed);
++	if (pthread_create(&poller, NULL, poll_projection_waiters, NULL))
++		return -1;
++	/* The old UP atomic_fetch_add(0) toggles the global IRQ flag from the
++	 * unrelated poller. A traced syscall exit must never observe that flag
++	 * disabled, even with no Linux waiter registered. */
++	for (int i = 0; i < 200000; i++) {
++		action = enter_syscall(child, &regs, X64_NR_GETPID,
++				       0, 0, 0, 0, 0, 0);
++		if (action != LKL_EXT_USER_RESUME || (long)regs.rax != identity.pid) {
++			failed = 1;
++			break;
++		}
++	}
++	atomic_store_explicit(&offlease_poll_stop, true, memory_order_relaxed);
++	if (pthread_join(poller, NULL) ||
++	    lkl_irqtrace_snapshot(&trace) != 0 || trace.site) {
++		lkl_test_logf("ext-user-entry: off-lease waiter IRQ leak site=%u "
++			      "disable_ip=%#llx checkpoint_ip=%#llx\n",
++			      trace.site, trace.disable_ip, trace.checkpoint_ip);
++		failed = 1;
++	}
++	action = enter_syscall(child, &regs, X64_NR_EXIT, 0, 0, 0, 0, 0, 0);
++	return finish_child(child, action, 0) || failed ? -1 : 0;
++}
++#else
++static int prove_offlease_waiter_irq(void) { return 0; }
++#endif
++
+ static int lkl_test_ext_user_entry(void)
+ {
+ 	struct lkl_external_task_identity identity;
+@@ -436,6 +497,7 @@
+ 	    write_file(ENTRY_INPUT_PATH, ENTRY_PAYLOAD,
+ 		       sizeof(ENTRY_PAYLOAD) - 1, 0600) ||
+ 	    prove_unentered_child_exit() || prove_entry_table() ||
++	    prove_offlease_waiter_irq() ||
+ 	    prove_seccomp_filter() || prove_seccomp_strict())
+ 		return TEST_FAILURE;
+ 

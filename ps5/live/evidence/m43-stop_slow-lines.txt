@@ -1,0 +1,1 @@
+[47943824 ms] lklfb-ubuntu-init: RUNTIME {"event":"stop_slow","native_worker":35092,"linux_tid":2193,"control_state":1,"pause_pending":1,"spin_site":0,"spin_pc":3225944064,"pause_sig_rip":0,"pause_sig_count":0,"private_start":8602943488,"threads":[]}

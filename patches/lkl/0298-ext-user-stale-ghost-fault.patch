@@ -1,0 +1,77 @@
+diff --git a/arch/lkl/include/asm/ext_user_mm.h b/arch/lkl/include/asm/ext_user_mm.h
+index 46ef150..45482dc 100644
+--- a/arch/lkl/include/asm/ext_user_mm.h
++++ b/arch/lkl/include/asm/ext_user_mm.h
+@@ -80,6 +80,9 @@ void lkl_ext_user_block_move_end(struct mm_struct *mm,
+ 				 bool moved, bool copied);
+ struct page *lkl_ext_user_block_slot(struct lkl_ext_user_block *block,
+ 				    unsigned long address);
++/* The slot's retained ghost page may still be mapped by another mm (fork). */
++bool lkl_ext_user_block_slot_stale(struct lkl_ext_user_block *block,
++				   unsigned long address);
+ int lkl_ext_user_rehome_block(struct mm_struct *mm, unsigned long address);
+ int lkl_ext_user_rehome_range(struct mm_struct *mm, unsigned long start,
+ 			      unsigned long end);
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+index 21794f5..e573715 100644
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -964,6 +964,14 @@ struct page *lkl_ext_user_block_slot(struct lkl_ext_user_block *block,
+ 	return block->pages[slot];
+ }
+ 
++bool lkl_ext_user_block_slot_stale(struct lkl_ext_user_block *block,
++				   unsigned long address)
++{
++	unsigned int slot = (address - block->address) >> PAGE_SHIFT;
++
++	return READ_ONCE(block->stale_ghosts) & BIT(slot);
++}
++
+ bool lkl_ext_user_block_range_owned(struct mm_struct *mm,
+ 				    unsigned long start, unsigned long end)
+ {
+diff --git a/mm/memory.c b/mm/memory.c
+index fcb6dd6..907ec3c 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -5960,6 +5960,39 @@ static vm_fault_t lkl_ext_user_fault_block(struct vm_fault *vmf,
+ 	}
+ 	if (IS_ERR(block))
+ 		return PTR_ERR(block) == -ENOMEM ? VM_FAULT_OOM : VM_FAULT_SIGBUS;
++	/*
++	 * A ghost zapped while shared (PageAnonExclusive cleared by fork) keeps
++	 * its page as a native ghost, but another mm may still map it. Reusing
++	 * it here would zero the sibling's live data (clear_user_highpage below)
++	 * and add this mm's rmap to a folio of a different anon_vma tree.
++	 * Replace the whole quartet with a fresh one first, as reconcile does.
++	 */
++	if (lkl_ext_user_block_slot_stale(block, addr) ||
++	    (folio_test_anon(page_folio(page)) &&
++	     folio_mapcount(page_folio(page)))) {
++		int error;
++
++		lkl_ext_user_block_abort(block);
++		if (lkl_ext_user_defer_fault_rehome(mm, addr))
++			return VM_FAULT_LKL_REHOME;
++		error = lkl_ext_user_rehome_block_noretry(mm, addr);
++		if (error == -EAGAIN)
++			return VM_FAULT_NOPAGE;
++		if (error)
++			return error == -ENOMEM ? VM_FAULT_OOM : VM_FAULT_SIGBUS;
++		block = lkl_ext_user_block_prepare(mm, addr, &page, false,
++						   false);
++		if (IS_ERR(block))
++			return PTR_ERR(block) == -ENOMEM ? VM_FAULT_OOM :
++							   VM_FAULT_SIGBUS;
++		if (lkl_ext_user_block_slot_stale(block, addr) ||
++		    (folio_test_anon(page_folio(page)) &&
++		     folio_mapcount(page_folio(page)))) {
++			/* The shared page survived the rehome: never touch it. */
++			lkl_ext_user_block_abort(block);
++			return VM_FAULT_SIGBUS;
++		}
++	}
+ 	folio = page_folio(page);
+ 	folio_lock(folio);
+ 	vmf->pte = pte_offset_map_lock(mm, vmf->pmd, addr, &vmf->ptl);

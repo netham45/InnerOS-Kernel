@@ -1,0 +1,313 @@
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index 87c40dc..ba55c8d 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -61,7 +61,7 @@ LKL_ENTRY_POINTS := lkl_start_kernel lkl_sys_halt lkl_syscall lkl_trigger_irq \
+ 	lkl_init lkl_cleanup lkl_sched_profile_snapshot lkl_cpu_lease_snapshot \
+ 	lkl_cpu_lease_profile_snapshot \
+ 	lkl_ext_user_cpu_acct_snapshot lkl_external_task_acct_stamps \
+-	lkl_cpu_acct_ext_other_sites \
++	lkl_cpu_acct_ext_other_sites lkl_cpu_acct_syscall_steps \
+ 	lkl_external_task_claim_init \
+ 	lkl_external_task_bind lkl_external_task_bind_diagnostic \
+ 	lkl_external_task_try_bind lkl_external_task_unbind \
+diff --git a/arch/lkl/include/asm/cpu_acct.h b/arch/lkl/include/asm/cpu_acct.h
+index 7b05c98..83b1df2 100644
+--- a/arch/lkl/include/asm/cpu_acct.h
++++ b/arch/lkl/include/asm/cpu_acct.h
+@@ -112,4 +112,25 @@ long lkl_ext_user_resume_chained(struct lkl_external_task *task,
+ int lkl_cpu_acct_ext_other_sites(struct lkl_cpu_acct_site *out,
+ 				 unsigned int max, unsigned long *base);
+ 
++/*
++ * Sub-step accounting of a syscall lease hold (external-task syscall entries).
++ * Stamps live in the task handle: [0] lease acquired, [1] bind and
++ * switch_to_host_task done, [2] xstate/register import done, [3] syscall body
++ * entered, [4] body returned, [5] signal/xstate export and uaccess resets
++ * done; the committer passes [6], the moment before the lease is released.
++ */
++#define LKL_CPU_ACCT_STEP_STAMPS 6
++#define LKL_CPU_ACCT_STEPS 6
++/* Body shorter than this many TSC cycles = "short" class (class 0). */
++#define LKL_CPU_ACCT_STEP_SHORT_BODY 65536
++struct lkl_cpu_acct_steps {
++	u64 version;
++	u64 count[2];
++	u64 cycles[2][LKL_CPU_ACCT_STEPS];
++};
++u64 *lkl_external_task_acct_steps_slot(struct lkl_external_task *task);
++/* Caller holds the lease; consumes @step (clears [4]).  No-op when no body ran. */
++void lkl_cpu_acct_steps_commit(u64 *step, u64 release);
++int lkl_cpu_acct_syscall_steps(struct lkl_cpu_acct_steps *out);
++
+ #endif /* _ASM_LKL_CPU_ACCT_H */
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+index b65b999..d28e2cc 100644
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -604,6 +604,58 @@ int lkl_cpu_acct_ext_other_sites(struct lkl_cpu_acct_site *out,
+ 	return n;
+ }
+ 
++/*
++ * Where a syscall lease hold goes, step by step (stamps: see cpu_acct.h).
++ * Called by the lease holder just before it releases the lease with the
++ * handle's stamps [0]..[5] and the release time; adds the six intervals
++ * bind (acquired -> bound), import (-> xstate/regs imported), enter (->
++ * body entered), body, export (-> signals/xstate exported, uaccess reset),
++ * release (-> about to release the lease) to the class of the body: short
++ * (< LKL_CPU_ACCT_STEP_SHORT_BODY cycles) or long (blocking/slow syscalls).
++ * A hold whose body never returned (exit, rejected syscall) has stamp [4]
++ * clear and is not counted.  A backwards stamp (a hand-off to another CPU's
++ * TSC) counts as a zero interval.  Plain adds under the lease.
++ */
++static struct lkl_cpu_acct_steps cpu_acct_steps = { .version = 1 };
++
++void lkl_cpu_acct_steps_commit(u64 *step, u64 release)
++{
++	u64 delta[LKL_CPU_ACCT_STEPS];
++	unsigned int i, cls;
++
++	if (!step || !step[4])
++		return;
++	if (step[5]) {
++		for (i = 0; i < LKL_CPU_ACCT_STEPS; i++) {
++			u64 next = i + 1 < LKL_CPU_ACCT_STEPS ? step[i + 1] :
++				release;
++
++			delta[i] = next > step[i] ? next - step[i] : 0;
++		}
++		cls = delta[3] >= LKL_CPU_ACCT_STEP_SHORT_BODY;
++		cpu_acct_steps.count[cls]++;
++		for (i = 0; i < LKL_CPU_ACCT_STEPS; i++)
++			cpu_acct_steps.cycles[cls][i] += delta[i];
++	}
++	step[4] = 0;
++}
++
++int lkl_cpu_acct_syscall_steps(struct lkl_cpu_acct_steps *out)
++{
++	const u64 *src = (const u64 *)&cpu_acct_steps;
++	u64 *dst = (u64 *)out;
++	size_t i;
++
++	BUILD_BUG_ON(sizeof(*out) != (1 + 2 + 2 * LKL_CPU_ACCT_STEPS) *
++		     sizeof(u64));
++	if (!out)
++		return -EINVAL;
++	/* Lock-free: a snapshot may span one hold being committed. */
++	for (i = 0; i < sizeof(*out) / sizeof(u64); i++)
++		dst[i] = READ_ONCE(src[i]);
++	return 0;
++}
++
+ /*
+  * Called by the lease owner right after an entry point takes the lease:
+  * declares the kind of the hold.  Only the outermost entry classifies a
+diff --git a/arch/lkl/kernel/ext_user/entry.c b/arch/lkl/kernel/ext_user/entry.c
+index 96021bf..8b210f8 100644
+--- a/arch/lkl/kernel/ext_user/entry.c
++++ b/arch/lkl/kernel/ext_user/entry.c
+@@ -277,6 +277,23 @@ void lkl_ext_user_end(struct lkl_external_task *handle)
+ 	lkl_cpu_put();
+ }
+ 
++/*
++ * Sub-step stamps of a syscall lease hold (see lkl_cpu_acct_steps_commit()),
++ * kept in the handle: [0] lease acquired, [1] bind/switch_to_host_task done,
++ * [2] xstate/register import done, [3] syscall body entered, [4] body
++ * returned (zero = no body ran), [5] signal/xstate export and uaccess resets
++ * done; the committer adds [6], the lease release.  [1] also arms the
++ * record by clearing [4], so a hold whose body never returned commits nothing.
++ */
++static __always_inline void lkl_ext_acct_step_begin(u64 *step)
++{
++	if (step) {
++		step[0] = lkl_cpu_acct_acquired_tsc();
++		step[1] = lkl_cpu_acct_tsc();
++		step[4] = 0;
++	}
++}
++
+ /*
+  * lkl_ext_user_begin() for the syscall/fault entries: also classifies the
+  * CPU hold (@kind) and stamps the handle with the TSC of the host call's
+@@ -301,6 +318,8 @@ int lkl_ext_user_begin_acct(struct lkl_external_task *handle,
+ 		lkl_cpu_put();
+ 		return ret;
+ 	}
++	if (kind == LKL_CPU_ACCT_HOLD_SYSCALL)
++		lkl_ext_acct_step_begin(lkl_external_task_acct_steps_slot(handle));
+ 	stamps = lkl_external_task_acct_slot(handle);
+ 	if (stamps) {
+ 		stamps->enter_tsc = enter;
+@@ -635,9 +654,14 @@ static void lkl_ext_run_guarded(void)
+ 	unsigned long nr;
+ 	long action;
+ 
++	u64 *step = thread->ext_user_is_syscall ?
++		lkl_external_task_acct_steps_slot(handle) : NULL;
++
+ 	lkl_ext_regs_to_pt(ptregs, regs);
+ 	thread->fs_base = regs->fs_base;
+ 	thread->gs_base = regs->gs_base;
++	if (step)
++		step[2] = lkl_cpu_acct_tsc();
+ 	if (thread->ext_user_is_syscall) {
+ 		nr = regs->rax;
+ 		ptregs->orig_ax = nr;
+@@ -646,7 +670,11 @@ static void lkl_ext_run_guarded(void)
+ 		nr = lkl_ext_ptrace_seccomp_audit_enter(ptregs);
+ 		if ((long)nr != -1) {
+ 			lkl_ext_shared_sync_boundary(nr, ptregs);
++			if (step)
++				step[3] = lkl_cpu_acct_tsc();
+ 			ptregs->ax = lkl_ext_invoke(ptregs, nr);
++			if (step)
++				step[4] = lkl_cpu_acct_tsc();
+ 		} else {
+ 			lkl_kobs_syscall_rejected();
+ 		}
+@@ -684,6 +712,7 @@ long lkl_ext_user_syscall(struct lkl_external_task *handle,
+ 			  struct lkl_ext_user_regs *regs)
+ {
+ 	long ret;
++	u64 *step;
+ 
+ 	if (!handle || !regs)
+ 		return -EINVAL;
+@@ -696,6 +725,11 @@ long lkl_ext_user_syscall(struct lkl_external_task *handle,
+ 		return ret;
+ 	}
+ 	ret = lkl_ext_run(handle, regs, true);
++	step = lkl_external_task_acct_steps_slot(handle);
++	if (step) {
++		step[5] = lkl_cpu_acct_tsc();
++		lkl_cpu_acct_steps_commit(step, step[5]);
++	}
+ 	lkl_ext_user_end_acct(handle);
+ 	if (ret == -EIO)
+ 		pr_emerg("ext_user_diag stage=syscall_result pid=%d return_rax=%llu error=%ld\n",
+@@ -771,6 +805,7 @@ long lkl_ext_user_stop_cpu_held(struct lkl_external_task *handle,
+ 		       struct lkl_ext_user_signal_events *signals)
+ {
+ 	struct task_struct *task;
++	u64 *step;
+ 	long action;
+ 	int ret;
+ 
+@@ -783,6 +818,8 @@ long lkl_ext_user_stop_cpu_held(struct lkl_external_task *handle,
+ 	if (ret)
+ 		return ret;
+ 	task = lkl_ext_user_task_struct(handle);
++	step = fault ? NULL : lkl_external_task_acct_steps_slot(handle);
++	lkl_ext_acct_step_begin(step);
+ 	task->thread.xstate.size = xstate_in->size;
+ 	task->thread.xstate.reserved = xstate_in->reserved;
+ 	task->thread.xstate.xfeatures = xstate_in->xfeatures;
+@@ -809,6 +846,8 @@ long lkl_ext_user_stop_cpu_held(struct lkl_external_task *handle,
+ 	task->thread.ext_user_signal_deliveries = 0;
+ 	task->thread.ext_user_signal_returns = 0;
+ 	lkl_ext_user_end_cpu_held(handle);
++	if (step)
++		step[5] = lkl_cpu_acct_tsc();
+ 	return action;
+ }
+ 
+@@ -840,6 +879,10 @@ long lkl_ext_user_stop(struct lkl_external_task *handle,
+ 		stamps->enter_tsc = enter;
+ 		stamps->acquired_tsc = acquired;
+ 		stamps->released_tsc = lkl_cpu_acct_tsc();
++		if (!fault)
++			lkl_cpu_acct_steps_commit(
++				lkl_external_task_acct_steps_slot(handle),
++				stamps->released_tsc);
+ 	}
+ 	lkl_cpu_put();
+ 	return action;
+diff --git a/arch/lkl/kernel/external_tasks.c b/arch/lkl/kernel/external_tasks.c
+index 9d6f7c1..bb735e1 100644
+--- a/arch/lkl/kernel/external_tasks.c
++++ b/arch/lkl/kernel/external_tasks.c
+@@ -272,6 +272,9 @@ struct lkl_external_task {
+ 	/* Last fused syscall / fault entry's TSC stamps, see
+ 	 * lkl_external_task_acct_stamps(). Written under the CPU lease. */
+ 	struct lkl_ext_acct_stamps acct_stamps;
++	/* TSC step stamps of the last fused/plain syscall hold, see
++	 * lkl_cpu_acct_steps_commit(). Written under the CPU lease. */
++	u64 acct_step[LKL_CPU_ACCT_STEP_STAMPS];
+ 	/* Reused across driver handoffs; no allocation on the stop path. */
+ 	struct lkl_task_binding ext_user_binding;
+ };
+@@ -3152,7 +3155,7 @@ long lkl_ext_user_syscall_fused(struct lkl_external_task *handle,
+ {
+ 	long action;
+ 	int ret;
+-	u64 enter, acquired;
++	u64 enter, acquired, released = 0;
+ 
+ 	if (!handle || !regs || !xstate_in || !xstate_out || !signals ||
+ 	    !projection_pending || !bind_result)
+@@ -3186,10 +3189,14 @@ long lkl_ext_user_syscall_fused(struct lkl_external_task *handle,
+ 	ret = external_task_unbind_cpu_held(handle);
+ 	if (ret && action >= 0)
+ 		action = ret;
++	released = lkl_cpu_acct_tsc();
++	lkl_cpu_acct_steps_commit(handle->acct_step, released);
+ out:
++	if (!released)
++		released = lkl_cpu_acct_tsc();
+ 	handle->acct_stamps.enter_tsc = enter;
+ 	handle->acct_stamps.acquired_tsc = acquired;
+-	handle->acct_stamps.released_tsc = lkl_cpu_acct_tsc();
++	handle->acct_stamps.released_tsc = released;
+ 	lkl_cpu_put();
+ 	return action;
+ }
+@@ -3202,6 +3209,13 @@ struct lkl_ext_acct_stamps *lkl_external_task_acct_slot(
+ 	return &handle->acct_stamps;
+ }
+ 
++u64 *lkl_external_task_acct_steps_slot(struct lkl_external_task *handle)
++{
++	if (!handle || handle->magic != LKL_EXT_MAGIC)
++		return NULL;
++	return handle->acct_step;
++}
++
+ /*
+  * TSC stamps of the last fused syscall or fault/resume entry made through
+  * the handle: entry of the host call, lease held, lease about to be
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index 918c4db..414a899 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -289,6 +289,28 @@ struct lkl_cpu_acct_site {
+ int lkl_cpu_acct_ext_other_sites(struct lkl_cpu_acct_site *out,
+ 				 unsigned int max, unsigned long *base);
+ 
++/*
++ * Where a syscall lease hold goes: cumulative TSC cycles of the six steps of
++ * every external-task syscall hold (fused or plain) whose body ran, split by
++ * body length: class 0 = body shorter than 65536 TSC cycles ("short"
++ * syscalls), class 1 = the rest (blocking or slow).  Steps in order:
++ *   0 bind     lease acquired -> task bound and switched to
++ *   1 import   -> xstate and register image imported
++ *   2 enter    -> syscall body entered (seccomp/audit/hooks)
++ *   3 body     syscall body
++ *   4 export   body returned -> signals/xstate exported, uaccess reset
++ *   5 release  -> unbind etc., just before the lease is released
++ * count[c] holds were measured; cycles[c][s] is their cumulative step time.
++ * Lock-free copy; returns 0.
++ */
++#define LKL_CPU_ACCT_STEPS_DECLARED_BY_KERNEL 1
++struct lkl_cpu_acct_steps {
++	uint64_t version;	/* 1 */
++	uint64_t count[2];
++	uint64_t cycles[2][6];
++};
++int lkl_cpu_acct_syscall_steps(struct lkl_cpu_acct_steps *out);
++
+ #ifdef __cplusplus
+ }
+ #endif

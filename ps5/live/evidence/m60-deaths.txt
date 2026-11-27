@@ -1,0 +1,6 @@
+[4644788 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_contained_death","pid":917,"cause":"native_poison","signal":9,"native_signal":0,"fault_is_cause":false,"prior_fault_rip":688806290784,"prior_fa
+[5181336 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_contained_death","pid":7060,"cause":"guest_endpoint_failure","signal":9,"native_signal":0,"fault_is_cause":false,"prior_fault_rip":1611216432,"
+[5181534 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_contained_death","pid":7106,"cause":"guest_endpoint_failure","signal":9,"native_signal":0,"fault_is_cause":false,"prior_fault_rip":1611776344,"
+[5181644 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_containment_abandoned","pid":7106,"failure":-115,"tasks":1,"last_fail_line":10045}
+[5191000 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_containment_abandoned","pid":7060,"failure":-16,"tasks":4,"last_fail_line":9626}
+[5494218 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_contained_death","pid":9553,"cause":"guest_endpoint_failure","signal":9,"native_signal":0,"fault_is_cause":false,"prior_fault_rip":1645198091,"

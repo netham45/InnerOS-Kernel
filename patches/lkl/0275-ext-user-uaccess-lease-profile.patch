@@ -1,0 +1,120 @@
+diff --git a/arch/lkl/include/asm/ext_user.h b/arch/lkl/include/asm/ext_user.h
+--- a/arch/lkl/include/asm/ext_user.h
++++ b/arch/lkl/include/asm/ext_user.h
+@@ -204,7 +204,8 @@ long lkl_ext_user_stop(struct lkl_external_task *task,
+ 		       struct lkl_ext_user_xstate *xstate_out,
+ 		       struct lkl_ext_user_signal_events *signals);
+ u64 lkl_ext_user_uaccess_generation(struct mm_struct *mm);
+ void lkl_ext_user_uaccess_reset(void);
++int lkl_ext_user_uaccess_profile_snapshot(u64 *bytes, u64 *pages);
+ long lkl_ext_user_strncpy_from_user(char *dst, const char __user *src,
+ 				    long count);
+ long lkl_ext_user_strnlen_user(const char __user *src, long count);
+diff --git a/arch/lkl/kernel/ext_user/uaccess.c b/arch/lkl/kernel/ext_user/uaccess.c
+--- a/arch/lkl/kernel/ext_user/uaccess.c
++++ b/arch/lkl/kernel/ext_user/uaccess.c
+@@ -34,6 +34,36 @@ bool lkl_ext_user_uaccess(void)
+ 	return lkl_ext_user_active() || current->thread.ext_user_uaccess;
+ }
+ 
++/* Only the diagnostic kernel counts user-copy chunks. CPU ownership
++ * serializes increments with the host's lease-boundary snapshot. */
++#if defined(PS5_HOTPATH) && PS5_HOTPATH
++static u64 lkl_uaccess_bytes, lkl_uaccess_pages;
++#endif
++
++static inline void lkl_ext_user_count_copy(unsigned long bytes)
++{
++#if defined(PS5_HOTPATH) && PS5_HOTPATH
++	lkl_uaccess_bytes += bytes;
++	lkl_uaccess_pages++;
++#else
++	(void)bytes;
++#endif
++}
++
++int lkl_ext_user_uaccess_profile_snapshot(u64 *bytes, u64 *pages)
++{
++	if (!bytes || !pages)
++		return -EINVAL;
++#if defined(PS5_HOTPATH) && PS5_HOTPATH
++	*bytes = READ_ONCE(lkl_uaccess_bytes);
++	*pages = READ_ONCE(lkl_uaccess_pages);
++	return 0;
++#else
++	*bytes = *pages = 0;
++	return -EOPNOTSUPP;
++#endif
++}
++
+ static bool lkl_ext_user_range_ok(unsigned long address, unsigned long size)
+ {
+ 	return size <= LKL_EXT_USER_TASK_SIZE &&
+@@ -321,9 +351,11 @@ long lkl_ext_user_strncpy_from_user(char *dst, const char __user *src,
+ 			unsigned long length = end - mapped;
+ 
+ 			memcpy(dst + done, mapped, length + 1);
++			lkl_ext_user_count_copy(length + 1);
+ 			return done + length;
+ 		}
+ 		memcpy(dst + done, mapped, chunk);
++		lkl_ext_user_count_copy(chunk);
+ 		cursor += chunk;
+ 		done += chunk;
+ 	}
+@@ -349,8 +381,11 @@ long lkl_ext_user_strnlen_user(const char __user *src, long count)
+ 		if (!mapped)
+ 			return 0;
+ 		end = memchr(mapped, 0, chunk);
+-		if (end)
++		if (end) {
++			lkl_ext_user_count_copy(end - mapped + 1);
+ 			return done + (end - mapped) + 1;
++		}
++		lkl_ext_user_count_copy(chunk);
+ 		cursor += chunk;
+ 		done += chunk;
+ 	}
+@@ -385,6 +420,7 @@ lkl_ext_user_copy_from_mm(struct mm_struct *mm, void *to,
+ 			memcpy(to, (char *)mapped.address + offset, chunk);
+ 			lkl_ext_user_unmap_page(&mapped, false);
+ 		}
++		lkl_ext_user_count_copy(chunk);
+ 		to = (char *)to + chunk;
+ 		from += chunk;
+ 		left -= chunk;
+@@ -493,6 +529,7 @@ lkl_ext_user_copy_to_mm(struct mm_struct *mm, unsigned long to,
+ 			memcpy((char *)mapped.address + offset, from, chunk);
+ 			lkl_ext_user_unmap_page(&mapped, true);
+ 		}
++		lkl_ext_user_count_copy(chunk);
+ 		from = (const char *)from + chunk;
+ 		to += chunk;
+ 		left -= chunk;
+diff --git a/tools/lkl/include/lkl_external_task.h b/tools/lkl/include/lkl_external_task.h
+--- a/tools/lkl/include/lkl_external_task.h
++++ b/tools/lkl/include/lkl_external_task.h
+@@ -37,6 +37,11 @@ struct lkl_sched_profile {
+  */
+ int lkl_sched_profile_snapshot(struct lkl_sched_profile *profile);
+ 
++/* Monotonic bytes and per-page copy chunks completed by external user
++ * uaccess. Safe to snapshot at CPU-lease boundaries without acquiring the
++ * LKL CPU; returns -LKL_EOPNOTSUPP for non-profile kernel builds. */
++int lkl_ext_user_uaccess_profile_snapshot(uint64_t *bytes, uint64_t *pages);
++
+ /*
+  * Canonical, non-executable MAP_SHARED capabilities, not guest addresses.
+  * fd is authoritative in the bound task; -1 creates shared anonymous shmem
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -117,7 +117,8 @@
+ 	lkl_ext_user_fault_batch \
+ 	lkl_ext_user_fetch_instruction \
+ 	lkl_ext_user_copy_from_task lkl_ext_user_page_backing \
++	lkl_ext_user_uaccess_profile_snapshot \
+ 	lkl_ext_user_page_state lkl_ext_user_vma_snapshot \
+ 	lkl_ext_user_stack_window \
+ 	lkl_ext_user_take_lifecycle lkl_ext_user_lifecycle_started \
+ 	lkl_ext_user_exec \

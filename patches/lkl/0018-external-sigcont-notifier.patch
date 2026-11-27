@@ -1,0 +1,56 @@
+diff --git a/arch/lkl/kernel/external_tasks.c b/arch/lkl/kernel/external_tasks.c
+index 002822d0d..740d5128a 100644
+--- a/arch/lkl/kernel/external_tasks.c
++++ b/arch/lkl/kernel/external_tasks.c
+@@ -237,6 +237,7 @@ struct lkl_external_task {
+ 	u64 clone_flags;
+ 	u64 child_tid_address;
+ 	u64 clear_tid_address;
++	bool signal_stopped;
+ 	struct lkl_external_tid_ops tid_ops;
+ 	u64 tid_cookie;
+ 	bool tid_registered;
+@@ -4435,6 +4436,14 @@ int lkl_external_task_select_signal(struct lkl_external_task *handle,
+ 	BUILD_BUG_ON(offsetof(siginfo_t, si_addr) != 16);
+ 
+ 	spin_lock_irq(&current->sighand->siglock);
++	if (handle->signal_stopped &&
++	    !(current->signal->flags & SIGNAL_STOP_STOPPED)) {
++		handle->signal_stopped = false;
++		external->signo = SIGCONT;
++		external->action = LKL_EXT_SIGNAL_DEFAULT_CONTINUE;
++		ret = 1;
++		goto selected;
++	}
+ 	for (;;) {
+ 		sig = dequeue_signal(&current->blocked, &info, &type);
+ 		if (!sig) {
+@@ -4484,12 +4493,14 @@ int lkl_external_task_select_signal(struct lkl_external_task *handle,
+ 		ret = 1;
+ 		break;
+ 	}
++selected:
+ 	spin_unlock_irq(&current->sighand->siglock);
+ 	if (group_stop) {
+ 		ret = lkl_external_signal_group_stop(sig);
+ 		if (ret)
+ 			goto out;
+ 		ret = 1;
++		handle->signal_stopped = true;
+ 	}
+ 	if (!ret)
+ 		restore_saved_sigmask();
+diff --git a/kernel/signal.c b/kernel/signal.c
+index 331409311..fe3cfe1cf 100644
+--- a/kernel/signal.c
++++ b/kernel/signal.c
+@@ -940,6 +940,9 @@ static bool prepare_signal(int sig, struct task_struct *p, bool force)
+ 			if (likely(!(t->ptrace & PT_SEIZED))) {
+ 				t->jobctl &= ~JOBCTL_STOPPED;
+ 				wake_up_state(t, __TASK_STOPPED);
++#ifdef CONFIG_LKL
++				lkl_external_signal_wake(t);
++#endif
+ 			} else
+ 				ptrace_trap_notify(t);
+ 		}

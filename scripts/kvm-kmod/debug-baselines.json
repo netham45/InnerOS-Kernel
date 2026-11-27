@@ -1,0 +1,40 @@
+{
+  "14m": {
+    "src_sha256": "1b337069331dbf0791dc43129900377da256ba1ec0ef94e0d3f6e6232de84fe2",
+    "source_serial": "/root/klkl/slot1/findings/1794434719039536472-serial.log",
+    "witness_baseline": [
+      [
+        {"name": "callout", "file": "/usr/src/sys/kern/kern_timeout.c", "line": 388},
+        {"name": "sched lock 0", "file": "/usr/src/sys/kern/kern_timeout.c", "line": 390}
+      ],
+      [
+        {"name": "vtnet0-rx0", "file": "/usr/src/sys/dev/virtio/network/if_vtnet.c", "line": 2240},
+        {"name": "in6_multi_sx", "file": "/usr/src/sys/netinet6/in6_mcast.c", "line": 1217}
+      ]
+    ]
+  },
+  "14d": {
+    "src_sha256": "1b337069331dbf0791dc43129900377da256ba1ec0ef94e0d3f6e6232de84fe2",
+    "source_serial": "/root/klkl/images/debug-build-14d-20261111T182753130598Z/serial.log",
+    "witness_baseline": [
+      [
+        {"name": "callout", "file": "/usr/src/sys/kern/kern_timeout.c", "line": 388},
+        {"name": "sched lock 0", "file": "/usr/src/sys/kern/kern_timeout.c", "line": 390}
+      ],
+      [
+        {"name": "vtnet0-rx0", "file": "/usr/src/sys/dev/virtio/network/if_vtnet.c", "line": 2240},
+        {"name": "in6_multi_sx", "file": "/usr/src/sys/netinet6/in6_mcast.c", "line": 1217}
+      ]
+    ]
+  },
+  "11d": {
+    "src_sha256": "3e86b1105d0686a54af4283fbaa9b5570aa9833034150fe3cda1f5bc115d5351",
+    "source_serial": "/root/klkl/images/debug-build-11d-20261111T183611794534Z/serial.log",
+    "witness_baseline": [
+      [
+        {"name": "ufs", "file": "/usr/src/sys/kern/vfs_mount.c", "line": 1329},
+        {"name": "devfs", "file": "/usr/src/sys/kern/vfs_subr.c", "line": 2618}
+      ]
+    ]
+  }
+}

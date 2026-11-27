@@ -1,0 +1,67 @@
+1017.84
+---FOREST
+   7432    7315       00:01 S     2.7 13000      \_ sshd: ubuntu@notty
+   7442    7437       00:00 R    11.4  7032              \_ ps -eo pid,ppid,etime,stat,pcpu,rss,args --forest
+   7445    7437       00:00 S     3.7  2572              \_ cut -c1-170
+   7446    7437       00:00 S     4.0  2576              \_ head -40
+    740       1       13:48 Ss    0.2  4196 /bin/bash /tmp/linux-profile.sh /tmp/linux-profile
+   7264     740       00:15 S     1.9  4196  \_ /bin/bash /tmp/linux-profile.sh /tmp/linux-profile
+    989       1       13:08 Ss    0.2  5856 /usr/bin/xeyes -geometry 400x300+1500+50
+   1608       1       11:26 Ssl   0.7 150972 /usr/bin/google-chrome-stable --class=ps5-20261106T1030457 file:///usr/share/lklfb/hello.html
+   1628    1608       11:23 S     0.0  2636  \_ cat
+   1630    1608       11:23 S     0.0  2636  \_ cat
+   1668    1608       11:12 S     0.2 86360  \_ /opt/google/chrome/chrome --type=zygote --no-zygote-sandbox --crashpad-handler-pid=0 --enable-crash-reporter=, --change-st
+   1672    1608       11:12 S     0.0  2328  \_ /opt/google/chrome/chrome-sandbox /opt/google/chrome/chrome --type=zygote --crashpad-handler-pid=0 --enable-crash-reporter
+   1677    1672       11:10 S     0.2 87860      \_ /opt/google/chrome/chrome --type=zygote --crashpad-handler-pid=0 --enable-crash-reporter=, --change-stack-guard-on-for
+   1704    1677       11:02 S     0.0 87960          \_ /opt/google/chrome/chrome --type=zygote --crashpad-handler-pid=0 --enable-crash-reporter=, --change-stack-guard-on
+   1664       1       11:15 Sl    0.1  4768 /opt/google/chrome/chrome_crashpad_handler --monitor-self --monitor-self-annotation=ptype=crashpad-handler --user-stream-regio
+   1669       1       11:12 Sl    0.1  4976 /opt/google/chrome/chrome_crashpad_handler --no-periodic-tasks --monitor-self-annotation=ptype=crashpad-handler --database=/ho
+   7162       1       00:30 Ss    1.7 17372 /usr/lib/systemd/systemd --user
+   7166    7162       00:29 S     0.0 17084  \_ (sd-pam)
+---THREADS
+    TID STAT %CPU WCHAN                COMMAND
+   1608 Ssl   0.7 -                    chrome
+   1666 Ssl   0.0 -                    sandbox_ipc_thr
+   1706 Ssl   0.0 -                    chrome
+   1707 Ssl   0.0 -                    HangWatcher
+   1709 Dsl   0.0 -                    PerfettoTrace
+   1710 Dsl   0.0 -                    ThreadPoolServi
+   1711 Dsl   0.0 -                    ThreadPoolForeg
+   1712 Dsl   0.0 -                    ThreadPoolForeg
+   1713 Ssl   0.0 -                    ThreadPoolPrese
+   1714 Ssl   0.0 -                    ThreadPoolAudio
+   1715 Ssl   0.0 -                    ThreadPoolForeg
+   1716 Ssl   0.0 -                    D-Bus thread
+   1717 Ssl   0.0 -                    ThreadPoolForeg
+   1719 Ssl   0.0 -                    inotify_reader
+   1720 Ssl   0.0 -                    Chrome_IOThread
+   1721 Dsl   0.0 -                    MemoryInfra
+   1750 Ssl   0.0 -                    ThreadPoolSingl
+   1755 Ssl   0.0 -                    CrShutdownDetec
+   1759 Ssl   0.0 -                    ThreadPoolForeg
+   1760 Ssl   0.0 -                    ThreadPoolForeg
+   1761 Dsl   0.0 -                    ThreadPoolForeg
+   1762 Dsl   0.0 -                    ThreadPoolForeg
+   1765 Ssl   0.0 -                    chrome
+   1767 Ssl   0.0 -                    chrome
+   1770 Ssl   0.0 -                    chrome
+   1772 Dsl   0.0 -                    chrome
+   1774 Ssl   0.0 -                    pool-spawner
+   1775 Ssl   0.0 -                    gmain
+   1794 Ssl   0.0 -                    chrome
+---JOURNAL
+-- No entries --
+---CHROMELOG
+hod: org.freedesktop.DBus.NameHasOwner: object_path= /org/freedesktop/DBus: unknown error type: 
+[1608:1716:1106/112558.338343:ERROR:dbus/bus.cc:406] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")
+[1608:1608:1106/112558.494281:ERROR:dbus/object_proxy.cc:572] Failed to call method: org.freedesktop.DBus.NameHasOwner: object_path= /org/freedesktop/DBus: unknown error type: 
+[1608:1716:1106/112558.522849:ERROR:dbus/bus.cc:406] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")
+[1608:1608:1106/112558.733006:ERROR:dbus/object_proxy.cc:572] Failed to call method: org.freedesktop.DBus.NameHasOwner: object_path= /org/freedesktop/DBus: unknown error type: 
+[1608:1716:1106/112558.736689:ERROR:dbus/bus.cc:406] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")
+[1608:1608:1106/112558.740968:ERROR:dbus/object_proxy.cc:572] Failed to call method: org.freedesktop.DBus.Properties.GetAll: object_path= /org/freedesktop/UPower/devices/DisplayDevice: org.freedesktop.DBus.Error.ServiceU
+[1608:1608:1106/112558.783940:ERROR:dbus/object_proxy.cc:572] Failed to call method: org.freedesktop.DBus.NameHasOwner: object_path= /org/freedesktop/DBus: unknown error type: 
+total 44
+drwx------ 7 ubuntu ubuntu 4096 Nov  6 11:26 .
+drwxr-xr-x 4 ubuntu ubuntu 4096 Nov  6 11:25 ..
+drwx------ 2 ubuntu ubuntu 4096 Nov  6 11:25 BrowserMetrics
+drwx------ 6 ubuntu ubuntu 4096 Nov  6 11:25 Crash Reports

@@ -1,0 +1,66 @@
+From: AcctKernel (spec: ZygoteDeath2)
+Subject: [PATCH] ext-user: lifecycle identities are the global (init_pid_ns) numbers
+
+The host identity contract is global: lkl_external_task_get_identity() returns
+task_tgid_nr()/task_pid_nr(), find_get_task() looks tasks up in init_pid_ns, and
+the host derives and compares identity from lifecycle->pid/tid.  The lifecycle
+records of exec-image-ready, fork/new-thread child and exit used
+task_*_vnr(), i.e. numbers relative to the caller's active pid namespace: for a
+task inside a nested pid namespace (browser sandbox, bwrap, unshare -p) the
+child's lifecycle pid (e.g. 2) differed from its identity pid (e.g. 921) and the
+host failed the fork with -EIO (child_identity), and an ns-init exit would have
+reported pid 1.  Use the cached global ids in all three records.  The clone
+return-value comparison in post_syscall stays task_pid_vnr(child): it is the
+value the parent (guest) sees.
+---
+diff --git a/arch/lkl/kernel/ext_user/process.c b/arch/lkl/kernel/ext_user/process.c
+index 30dff41..a568259 100644
+--- a/arch/lkl/kernel/ext_user/process.c
++++ b/arch/lkl/kernel/ext_user/process.c
+@@ -105,8 +105,8 @@ void start_thread(struct pt_regs *regs, unsigned long entry,
+         lifecycle->flags = current->thread.ext_user_exec_inplace ?
+                 LKL_EXT_USER_EXEC_INPLACE : 0;
+         current->thread.ext_user_exec_inplace = false;
+-        lifecycle->pid = task_tgid_vnr(current);
+-        lifecycle->tid = task_pid_vnr(current);
++        lifecycle->pid = task_tgid_nr(current);
++        lifecycle->tid = task_pid_nr(current);
+         regs_to_external(current, &lifecycle->regs);
+         current->thread.lifecycle_child_task = NULL;
+         current->thread.lifecycle_pending = true;
+@@ -200,8 +200,8 @@ long lkl_ext_user_post_syscall(struct lkl_external_task *handle,
+         }
+         lifecycle->action = flags & CLONE_THREAD ?
+                 LKL_EXT_USER_NEW_THREAD : LKL_EXT_USER_FORK_CHILD;
+-        lifecycle->pid = task_tgid_vnr(child);
+-        lifecycle->tid = task_pid_vnr(child);
++        lifecycle->pid = task_tgid_nr(child);
++        lifecycle->tid = task_pid_nr(child);
+         lifecycle->exit_code = 0;
+         lifecycle->exit_signal = child->exit_signal;
+         lifecycle->tls = child->thread.fs_base;
+@@ -226,14 +226,18 @@ long lkl_ext_user_post_exit(struct lkl_external_task *handle)
+         lifecycle = &task->thread.lifecycle;
+         memset(lifecycle, 0, sizeof(*lifecycle));
+         lifecycle->action = LKL_EXT_USER_EXIT;
+-        lifecycle->pid = task_tgid_vnr(task);
+-        lifecycle->tid = task_pid_vnr(task);
+         /*
+-         * release_task() detaches namespace PID links before an external
+-         * driver's deferred EXIT action can be collected.  The task's cached
+-         * root-namespace IDs remain valid through final task_struct release;
+-         * de_thread() also updates task->pid when it exchanges leader TIDs.
++         * Lifecycle identities are the global (init_pid_ns) numbers, the same
++         * ones lkl_external_task_get_identity() and find_get_task() use, so
++         * the host never compares namespace-relative IDs (a task in a nested
++         * pid namespace, e.g. a browser sandbox, has different vnr IDs).
++         * release_task() detaches the PID links before an external driver's
++         * deferred EXIT action can be collected; the cached IDs read here
++         * remain valid through final task_struct release, and de_thread()
++         * also updates task->pid when it exchanges leader TIDs.
+          */
++        lifecycle->pid = task_tgid_nr(task);
++        lifecycle->tid = task_pid_nr(task);
+         if (lifecycle->pid <= 0)
+                 lifecycle->pid = READ_ONCE(task->tgid);
+         if (lifecycle->tid <= 0)

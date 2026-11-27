@@ -1,0 +1,910 @@
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index dfdea4a..e51732b 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -60,6 +60,7 @@ LKL_ENTRY_POINTS := lkl_start_kernel lkl_sys_halt lkl_syscall lkl_trigger_irq \
+ 	lkl_get_free_irq lkl_put_irq lkl_is_running lkl_bug lkl_printf \
+ 	lkl_init lkl_cleanup lkl_sched_profile_snapshot lkl_cpu_lease_snapshot \
+ 	lkl_cpu_lease_profile_snapshot \
++	lkl_ext_user_cpu_acct_snapshot lkl_external_task_acct_stamps \
+ 	lkl_external_task_claim_init \
+ 	lkl_external_task_bind lkl_external_task_bind_diagnostic \
+ 	lkl_external_task_try_bind lkl_external_task_unbind \
+diff --git a/arch/lkl/include/asm/cpu.h b/arch/lkl/include/asm/cpu.h
+index aa7389b..dc6e60e 100644
+--- a/arch/lkl/include/asm/cpu.h
++++ b/arch/lkl/include/asm/cpu.h
+@@ -1,6 +1,8 @@
+ #ifndef _ASM_LKL_CPU_H
+ #define _ASM_LKL_CPU_H
+ 
++#include <asm/cpu_acct.h>
++
+ int lkl_cpu_get(void);
+ int lkl_cpu_try_get(void);
+ void lkl_cpu_put(void);
+diff --git a/arch/lkl/include/asm/cpu_acct.h b/arch/lkl/include/asm/cpu_acct.h
+new file mode 100644
+index 0000000..f35a8e6
+--- /dev/null
++++ b/arch/lkl/include/asm/cpu_acct.h
+@@ -0,0 +1,106 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_LKL_CPU_ACCT_H
++#define _ASM_LKL_CPU_ACCT_H
++
++#include <linux/types.h>
++
++/*
++ * Always-on CPU-lease and process-lifecycle accounting.  Cumulative TSC
++ * cycle counters taken with a plain rdtsc (no clock call, no new lock, no
++ * logging); compiled into every LKL build and independent of LKL_PERF_LEAN,
++ * PS5_HOTPATH, LKL_EXT_DIAGNOSTIC and the lease trace callback.  Read with
++ * lkl_ext_user_cpu_acct_snapshot() / lkl_external_task_acct_stamps().
++ */
++
++struct lkl_external_task;
++struct lkl_ext_user_regs;
++
++/*
++ * Hold kinds.  The values and the order are the supervisor's
++ * enum lkl_cpu_acct_kind in include/lkl_acct.h.
++ */
++enum lkl_cpu_acct_hold_kind {
++	LKL_CPU_ACCT_HOLD_SYSCALL = 0,	/* external-task syscall entry */
++	LKL_CPU_ACCT_HOLD_FAULT,	/* external-task fault/projection/resume */
++	LKL_CPU_ACCT_HOLD_EXT_OTHER,	/* other external-task entries */
++	LKL_CPU_ACCT_HOLD_IRQ,		/* interrupt/softirq/timer context */
++	LKL_CPU_ACCT_HOLD_KTHREAD,	/* kernel threads and workers */
++	LKL_CPU_ACCT_HOLD_IDLE,		/* idle task */
++	LKL_CPU_ACCT_HOLD_KINDS
++};
++#define LKL_CPU_ACCT_WAIT_BUCKETS 8	/* waiters 0,1,2,3-4,5-8,9-16,17-32,33+ */
++
++/* Layout is tools/lkl/include/lkl_ext_user.h's struct lkl_cpu_acct_snapshot. */
++struct lkl_cpu_acct_snapshot {
++	u64 version;
++	u64 gets, waits, wait_tsc, max_waiters;
++	u64 holds[LKL_CPU_ACCT_HOLD_KINDS];
++	u64 held_tsc[LKL_CPU_ACCT_HOLD_KINDS];
++	u64 waiters_hist[LKL_CPU_ACCT_WAIT_BUCKETS];
++	u64 exec_replace_count, exec_replace_tsc;
++	u64 exec_image_count, exec_image_tsc;
++	u64 exit_count, exit_tsc;
++	u64 mm_teardown_count, mm_teardown_tsc;
++};
++
++/* Layout is tools/lkl/include/lkl_ext_user.h's struct lkl_ext_acct_stamps. */
++struct lkl_ext_acct_stamps {
++	u64 enter_tsc, acquired_tsc, released_tsc;
++};
++
++/* Lifecycle intervals timed by the exec/exit/mm teardown code. */
++enum lkl_cpu_acct_life {
++	LKL_CPU_ACCT_LIFE_EXEC_REPLACE,	/* begin_new_exec: point of no return */
++	LKL_CPU_ACCT_LIFE_EXEC_IMAGE,	/* do_execveat_common (includes replace) */
++	LKL_CPU_ACCT_LIFE_EXIT,		/* do_exit */
++	LKL_CPU_ACCT_LIFE_MM_TEARDOWN	/* exit_mmap */
++};
++
++static __always_inline u64 lkl_cpu_acct_tsc(void)
++{
++#if defined(__x86_64__)
++	u32 low, high;
++
++	asm volatile("rdtsc" : "=a" (low), "=d" (high));
++	return ((u64)high << 32) | low;
++#else
++	return 0;
++#endif
++}
++
++/*
++ * The caller holds the CPU lease and just entered it: declare the kind of
++ * the hold.  Only the outermost entry classifies a hold; a nested entry made
++ * while the hold is open leaves it alone.
++ */
++void lkl_cpu_acct_hint(enum lkl_cpu_acct_hold_kind kind);
++/*
++ * TSC at which the caller's just-completed lkl_cpu_get() acquired the lease
++ * (a fresh reading when that get was nested).  Caller holds the lease.
++ */
++u64 lkl_cpu_acct_acquired_tsc(void);
++/* Add one finished lifecycle interval (caller runs Linux code). */
++void lkl_cpu_acct_life_add(enum lkl_cpu_acct_life which, u64 cycles);
++
++int lkl_ext_user_cpu_acct_snapshot(struct lkl_cpu_acct_snapshot *out);
++int lkl_external_task_acct_stamps(struct lkl_external_task *task,
++				  struct lkl_ext_acct_stamps *out);
++/* Stamp storage inside the handle, or NULL for an invalid handle. */
++struct lkl_ext_acct_stamps *lkl_external_task_acct_slot(
++	struct lkl_external_task *task);
++/*
++ * lkl_ext_user_begin()/lkl_ext_user_end() that also classify the hold and
++ * stamp the handle's enter/acquired/released TSCs (syscall/fault entries).
++ */
++int lkl_ext_user_begin_acct(struct lkl_external_task *task,
++			    enum lkl_cpu_acct_hold_kind kind);
++void lkl_ext_user_end_acct(struct lkl_external_task *task);
++
++/*
++ * lkl_ext_user_resume() that completes a fault entry: same hold kind, but
++ * only extends the handle's release stamp (see lkl_ext_user_page_fault()).
++ */
++long lkl_ext_user_resume_chained(struct lkl_external_task *task,
++				 struct lkl_ext_user_regs *regs);
++
++#endif /* _ASM_LKL_CPU_ACCT_H */
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+index ed6c195..4381689 100644
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -58,6 +58,13 @@ struct lkl_cpu {
+ 	int owner_pid;
+ 	char owner_comm[16];
+ 	unsigned long owner_work_func;
++	/*
++	 * Always-on lease accounting (see lkl_cpu_acct_hold_begin()): TSC of
++	 * the current hold's outermost acquisition, and the hold kind + 1
++	 * declared by the entry point that took it (0 = none declared).
++	 */
++	u64 acct_start;
++	unsigned int acct_hint;
+ #if defined(PS5_HOTPATH) && PS5_HOTPATH
+ 	u64 hold_start_ns;
+ 	unsigned int profile_index;
+@@ -111,6 +118,86 @@ static void lkl_cpu_record_owner_task(void)
+ #define LKL_CPU_TRACE(op, thread) do { } while (0)
+ #endif
+ 
++/*
++ * Always-on CPU-lease accounting.  Unlike the owner trace above it is not
++ * gated by LKL_PERF_LEAN, PS5_HOTPATH, LKL_EXT_DIAGNOSTIC or the
++ * cpu_lease_trace callback: it is a handful of plain adds on state that is
++ * already protected, plus one rdtsc at the start and one at the end of each
++ * hold (about 33 cycles each).
++ *
++ * A hold is one outermost ownership interval of the lease.  It begins when
++ * cpu.owner goes from none to some (__cpu_try_get_lock() acquiring an
++ * unowned CPU for lkl_cpu_get(), lkl_cpu_try_get() or lkl_cpu_try_run_irq())
++ * and ends when the outermost release (__lkl_cpu_put() taking cpu.count to
++ * zero) clears the owner.  Nested gets by the owner and lkl_cpu_change_owner()
++ * hand-offs (the lease passing between host threads or fibers on a task
++ * switch) happen inside one hold and neither split nor start a hold, so one
++ * hold may span several host threads and run several Linux tasks.  gets
++ * counts holds begun; holds[kind] and held_tsc[kind] count holds ended and
++ * their begin-to-release TSC cycles, so a hold in flight is in gets only.
++ *
++ * The kind is decided when the hold ends.  The entry point that took the
++ * lease may declare it (lkl_cpu_acct_hint(): external-task syscall, fault or
++ * other entries, the interrupt path, the boot thread); otherwise the context
++ * of the releasing task decides: interrupt context, the idle task, a kernel
++ * thread, anything else (external-task bookkeeping).
++ *
++ * waiters = cpu.sleepers + cpu.handoffs: host threads that registered to
++ * block for the lease and have not yet re-taken it, i.e. incremented before
++ * blocking and decremented after waking.  It is sampled into waiters_hist at
++ * every hold begin.  A get that had to block adds its blocked time (from just
++ * before sem_down() to acquisition) to wait_tsc and counts one wait; blocked
++ * time between the cpu.lock contention and the decision to sleep is not
++ * included.
++ *
++ * All counters are updated with cpu.lock held (every begin and end path
++ * already holds it); the hint is written by the lease owner and read under
++ * cpu.lock by the releasing owner, hand-offs being ordered by cpu.lock.
++ * lkl_ext_user_cpu_acct_snapshot() reads without any lock.
++ */
++static struct lkl_cpu_acct_snapshot cpu_acct = { .version = 1 };
++
++/* waiters 0,1,2,3-4,5-8,9-16,17-32,33+ */
++static unsigned int lkl_cpu_acct_wait_bucket(unsigned int waiters)
++{
++	if (waiters <= 2)
++		return waiters;
++	return min_t(unsigned int, fls(waiters - 1) + 1,
++		     LKL_CPU_ACCT_WAIT_BUCKETS - 1);
++}
++
++/* cpu.lock held, cpu.owner still none: the outermost acquire. */
++static void lkl_cpu_acct_hold_begin(void)
++{
++	cpu.acct_start = lkl_cpu_acct_tsc();
++	cpu_acct.gets++;
++	cpu_acct.waiters_hist[lkl_cpu_acct_wait_bucket(
++		cpu.sleepers + cpu.handoffs)]++;
++}
++
++static unsigned int lkl_cpu_acct_hold_kind(void)
++{
++	if (cpu.acct_hint)
++		return cpu.acct_hint - 1;
++	if (in_interrupt())
++		return LKL_CPU_ACCT_HOLD_IRQ;
++	if (is_idle_task(current))
++		return LKL_CPU_ACCT_HOLD_IDLE;
++	if (current->flags & PF_KTHREAD)
++		return LKL_CPU_ACCT_HOLD_KTHREAD;
++	return LKL_CPU_ACCT_HOLD_EXT_OTHER;
++}
++
++/* cpu.lock held, cpu.count already zero: the outermost release. */
++static void lkl_cpu_acct_hold_end(void)
++{
++	unsigned int kind = lkl_cpu_acct_hold_kind();
++
++	cpu_acct.holds[kind]++;
++	cpu_acct.held_tsc[kind] += lkl_cpu_acct_tsc() - cpu.acct_start;
++	cpu.acct_hint = 0;
++}
++
+ #if defined(PS5_HOTPATH) && PS5_HOTPATH
+ static struct lkl_cpu_lease_profile lease_profile;
+ 
+@@ -195,6 +282,8 @@ static int __cpu_try_get_lock(int n, bool woken)
+ 		lease_profile.slots[cpu.profile_index].acquisitions++;
+ 	}
+ #endif
++	if (!cpu.owner)
++		lkl_cpu_acct_hold_begin();
+ 	cpu.owner = self;
+ 	cpu.count++;
+ 	LKL_CPU_TRACE(1, self);
+@@ -246,6 +335,8 @@ void lkl_cpu_assert_fiber_switch(void)
+ int lkl_cpu_get(void)
+ {
+ 	int ret;
++	bool blocked = false;
++	u64 wait_start = 0;
+ #if defined(PS5_HOTPATH) && PS5_HOTPATH
+ 	u64 started_ns = lkl_ops->time();
+ #endif
+@@ -256,8 +347,17 @@ int lkl_cpu_get(void)
+ 	ret = __cpu_try_get_lock(1, false);
+ 
+ 	while (ret == 0) {
++		unsigned int waiters;
++
+ 		cpu.sleepers++;
++		waiters = cpu.sleepers + cpu.handoffs;
++		if (waiters > cpu_acct.max_waiters)
++			cpu_acct.max_waiters = waiters;
+ 		__cpu_try_get_unlock(ret, 0);
++		if (!blocked) {
++			blocked = true;
++			wait_start = lkl_cpu_acct_tsc();
++		}
+ 		lkl_sched_profile_event(LKL_SCHED_PROFILE_CPU_SEM_WAIT);
+ 		lkl_ops->sem_down(cpu.sem);
+ 		ret = __cpu_try_get_lock(0, true);
+@@ -268,6 +368,10 @@ int lkl_cpu_get(void)
+ 		lease_profile.slots[cpu.profile_index].wait_ns +=
+ 			lkl_ops->time() - started_ns;
+ #endif
++	if (blocked && ret > 0) {
++		cpu_acct.waits++;
++		cpu_acct.wait_tsc += lkl_cpu_acct_tsc() - wait_start;
++	}
+ 	__cpu_try_get_unlock(ret, 1);
+ 
+ 	return ret;
+@@ -343,6 +447,8 @@ retry:
+ 		return;
+ 	}
+ 
++	lkl_cpu_acct_hold_end();
++
+ 	if (cpu.sleepers) {
+ 		cpu.sleepers--;
+ 		cpu.handoffs++;
+@@ -393,11 +499,76 @@ void lkl_cpu_lease_snapshot(struct lkl_cpu_lease_state *state)
+ 	state->owner_comm[sizeof(state->owner_comm) - 1] = 0;
+ }
+ 
++int lkl_ext_user_cpu_acct_snapshot(struct lkl_cpu_acct_snapshot *out)
++{
++	const u64 *src = (const u64 *)&cpu_acct;
++	u64 *dst = (u64 *)out;
++	size_t i;
++
++	BUILD_BUG_ON(sizeof(*out) != 33 * sizeof(u64));
++	if (!out)
++		return -EINVAL;
++	/* Lock-free: a snapshot may span one hold being begun or ended. */
++	for (i = 0; i < sizeof(*out) / sizeof(u64); i++)
++		dst[i] = READ_ONCE(src[i]);
++	return 0;
++}
++
++/*
++ * Called by the lease owner right after an entry point takes the lease:
++ * declares the kind of the hold.  Only the outermost entry classifies a
++ * hold; a nested entry made while a hold is open leaves it alone.  A later
++ * outermost declaration replaces an earlier one (a generic external-task
++ * entry declares EXT_OTHER, the syscall/fault entry then refines it).
++ */
++void lkl_cpu_acct_hint(enum lkl_cpu_acct_hold_kind kind)
++{
++	if (READ_ONCE(cpu.count) == 1)
++		cpu.acct_hint = kind + 1;
++}
++
++/*
++ * TSC taken when the caller's just-completed outermost get acquired the
++ * lease (shared with the hold's start, saving a rdtsc); a fresh reading if
++ * that get was nested.  Caller holds the lease.
++ */
++u64 lkl_cpu_acct_acquired_tsc(void)
++{
++	if (READ_ONCE(cpu.count) == 1)
++		return cpu.acct_start;
++	return lkl_cpu_acct_tsc();
++}
++
++/* Lifecycle intervals are timed by the thread running the Linux code. */
++void lkl_cpu_acct_life_add(enum lkl_cpu_acct_life which, u64 cycles)
++{
++	switch (which) {
++	case LKL_CPU_ACCT_LIFE_EXEC_REPLACE:
++		cpu_acct.exec_replace_count++;
++		cpu_acct.exec_replace_tsc += cycles;
++		break;
++	case LKL_CPU_ACCT_LIFE_EXEC_IMAGE:
++		cpu_acct.exec_image_count++;
++		cpu_acct.exec_image_tsc += cycles;
++		break;
++	case LKL_CPU_ACCT_LIFE_EXIT:
++		cpu_acct.exit_count++;
++		cpu_acct.exit_tsc += cycles;
++		break;
++	case LKL_CPU_ACCT_LIFE_MM_TEARDOWN:
++		cpu_acct.mm_teardown_count++;
++		cpu_acct.mm_teardown_tsc += cycles;
++		break;
++	}
++}
++
+ int lkl_cpu_try_run_irq(int irq)
+ {
+ 	int ret;
+ 
+ 	ret = __cpu_try_get_lock(1, false);
++	if (ret == 1 && cpu.count == 1)
++		cpu.acct_hint = LKL_CPU_ACCT_HOLD_IRQ + 1;
+ 	if (!ret) {
+ 		set_irq_pending(irq);
+ 		cpu.irqs_pending = true;
+diff --git a/arch/lkl/kernel/ext_user/entry.c b/arch/lkl/kernel/ext_user/entry.c
+index d38924a..96021bf 100644
+--- a/arch/lkl/kernel/ext_user/entry.c
++++ b/arch/lkl/kernel/ext_user/entry.c
+@@ -253,6 +253,7 @@ int lkl_ext_user_begin(struct lkl_external_task *handle)
+ 
+ 	if (ret < 0)
+ 		return ret;
++	lkl_cpu_acct_hint(LKL_CPU_ACCT_HOLD_EXT_OTHER);
+ 	ret = lkl_ext_user_begin_cpu_held(handle);
+ 	if (ret)
+ 		lkl_cpu_put();
+@@ -276,6 +277,48 @@ void lkl_ext_user_end(struct lkl_external_task *handle)
+ 	lkl_cpu_put();
+ }
+ 
++/*
++ * lkl_ext_user_begin() for the syscall/fault entries: also classifies the
++ * CPU hold (@kind) and stamps the handle with the TSC of the host call's
++ * entry and of the lease acquisition (acquired_tsc shares the hold's own
++ * start reading: no extra rdtsc).  lkl_ext_user_end_acct() adds the release
++ * stamp.  Other begin/end users leave the stamps untouched.
++ */
++int lkl_ext_user_begin_acct(struct lkl_external_task *handle,
++			    enum lkl_cpu_acct_hold_kind kind)
++{
++	struct lkl_ext_acct_stamps *stamps;
++	u64 enter = lkl_cpu_acct_tsc();
++	u64 acquired;
++	int ret = lkl_cpu_get();
++
++	if (ret < 0)
++		return ret;
++	lkl_cpu_acct_hint(kind);
++	acquired = lkl_cpu_acct_acquired_tsc();
++	ret = lkl_ext_user_begin_cpu_held(handle);
++	if (ret) {
++		lkl_cpu_put();
++		return ret;
++	}
++	stamps = lkl_external_task_acct_slot(handle);
++	if (stamps) {
++		stamps->enter_tsc = enter;
++		stamps->acquired_tsc = acquired;
++		stamps->released_tsc = 0;
++	}
++	return 0;
++}
++
++void lkl_ext_user_end_acct(struct lkl_external_task *handle)
++{
++	struct lkl_ext_acct_stamps *stamps = lkl_external_task_acct_slot(handle);
++
++	if (stamps)
++		stamps->released_tsc = lkl_cpu_acct_tsc();
++	lkl_ext_user_end(handle);
++}
++
+ bool lkl_ext_user_active(void)
+ {
+ 	return current->thread.ext_user_active;
+@@ -644,7 +687,7 @@ long lkl_ext_user_syscall(struct lkl_external_task *handle,
+ 
+ 	if (!handle || !regs)
+ 		return -EINVAL;
+-	ret = lkl_ext_user_begin(handle);
++	ret = lkl_ext_user_begin_acct(handle, LKL_CPU_ACCT_HOLD_SYSCALL);
+ 	if (ret) {
+ 		if (ret == -EIO)
+ 			pr_emerg("ext_user_diag stage=syscall_begin pid=%d syscall=%llu error=%ld\n",
+@@ -653,7 +696,7 @@ long lkl_ext_user_syscall(struct lkl_external_task *handle,
+ 		return ret;
+ 	}
+ 	ret = lkl_ext_run(handle, regs, true);
+-	lkl_ext_user_end(handle);
++	lkl_ext_user_end_acct(handle);
+ 	if (ret == -EIO)
+ 		pr_emerg("ext_user_diag stage=syscall_result pid=%d return_rax=%llu error=%ld\n",
+ 			task_pid_vnr(current), (unsigned long long)regs->rax, ret);
+@@ -665,13 +708,34 @@ long lkl_ext_user_resume(struct lkl_external_task *handle,
+ {
+ 	long ret;
+ 
++	if (!handle || !regs)
++		return -EINVAL;
++	ret = lkl_ext_user_begin_acct(handle, LKL_CPU_ACCT_HOLD_FAULT);
++	if (ret)
++		return ret;
++	ret = lkl_ext_run(handle, regs, false);
++	lkl_ext_user_end_acct(handle);
++	return ret;
++}
++
++/*
++ * The resume that completes a fault entry: same lease hold classification
++ * but it only moves the handle's release stamp, so the fault's enter and
++ * acquired stamps still bracket the whole fault event.
++ */
++long lkl_ext_user_resume_chained(struct lkl_external_task *handle,
++				 struct lkl_ext_user_regs *regs)
++{
++	long ret;
++
+ 	if (!handle || !regs)
+ 		return -EINVAL;
+ 	ret = lkl_ext_user_begin(handle);
+ 	if (ret)
+ 		return ret;
++	lkl_cpu_acct_hint(LKL_CPU_ACCT_HOLD_FAULT);
+ 	ret = lkl_ext_run(handle, regs, false);
+-	lkl_ext_user_end(handle);
++	lkl_ext_user_end_acct(handle);
+ 	return ret;
+ }
+ 
+@@ -683,7 +747,7 @@ long lkl_ext_user_fault(struct lkl_external_task *handle, int signal, int code,
+ 
+ 	if (!handle || !regs)
+ 		return -EINVAL;
+-	ret = lkl_ext_user_begin(handle);
++	ret = lkl_ext_user_begin_acct(handle, LKL_CPU_ACCT_HOLD_FAULT);
+ 	if (ret)
+ 		return ret;
+ 	/* As lkl_ext_user_page_fault(): the fault report reads these. */
+@@ -691,8 +755,8 @@ long lkl_ext_user_fault(struct lkl_external_task *handle, int signal, int code,
+ 	       sizeof(struct pt_regs));
+ 	lkl_ext_user_set_sync_fault(handle, signal, code, address, trap_number,
+ 				    error_code);
+-	lkl_ext_user_end(handle);
+-	return lkl_ext_user_resume(handle, regs);
++	lkl_ext_user_end_acct(handle);
++	return lkl_ext_user_resume_chained(handle, regs);
+ }
+ 
+ /*
+@@ -755,16 +819,28 @@ long lkl_ext_user_stop(struct lkl_external_task *handle,
+ 		       struct lkl_ext_user_xstate *xstate_out,
+ 		       struct lkl_ext_user_signal_events *signals)
+ {
++	struct lkl_ext_acct_stamps *stamps;
++	u64 enter, acquired;
+ 	long action;
+ 	int ret;
+ 
+ 	if (!handle || !regs || !xstate_in || !xstate_out || !signals)
+ 		return -EINVAL;
++	enter = lkl_cpu_acct_tsc();
+ 	ret = lkl_cpu_get();
+ 	if (ret < 0)
+ 		return ret;
++	lkl_cpu_acct_hint(fault ? LKL_CPU_ACCT_HOLD_FAULT :
++			  LKL_CPU_ACCT_HOLD_SYSCALL);
++	acquired = lkl_cpu_acct_acquired_tsc();
+ 	action = lkl_ext_user_stop_cpu_held(handle, regs, fault, xstate_in,
+ 					xstate_out, signals);
++	stamps = lkl_external_task_acct_slot(handle);
++	if (stamps) {
++		stamps->enter_tsc = enter;
++		stamps->acquired_tsc = acquired;
++		stamps->released_tsc = lkl_cpu_acct_tsc();
++	}
+ 	lkl_cpu_put();
+ 	return action;
+ }
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+index 90302ef..b1d739e 100644
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -3468,7 +3468,7 @@ int lkl_ext_user_flush_projection(struct lkl_external_task *handle)
+ 
+ 	if (!handle)
+ 		return -EINVAL;
+-	error = lkl_ext_user_begin(handle);
++	error = lkl_ext_user_begin_acct(handle, LKL_CPU_ACCT_HOLD_FAULT);
+ 	if (error)
+ 		return error;
+ 	task = lkl_ext_user_task_struct(handle);
+@@ -3477,7 +3477,7 @@ int lkl_ext_user_flush_projection(struct lkl_external_task *handle)
+ 		error = -EPERM;
+ 	else
+ 		error = lkl_ext_user_flush_mm(current->mm);
+-	lkl_ext_user_end(handle);
++	lkl_ext_user_end_acct(handle);
+ 	return error;
+ }
+ 
+@@ -4457,7 +4457,7 @@ int lkl_ext_user_project_page(struct lkl_external_task *handle, u64 address)
+ 
+ 	if (!handle)
+ 		return -EINVAL;
+-	error = lkl_ext_user_begin(handle);
++	error = lkl_ext_user_begin_acct(handle, LKL_CPU_ACCT_HOLD_FAULT);
+ 	if (error)
+ 		return error;
+ 	task = lkl_ext_user_task_struct(handle);
+@@ -4481,7 +4481,7 @@ int lkl_ext_user_project_page(struct lkl_external_task *handle, u64 address)
+ 	if (error == LKL_EXT_USER_PFN_OUTSIDE_RAM &&
+ 	    !current->mm->context.ext_user->failed)
+ 		error = -EFAULT;
+-	lkl_ext_user_end(handle);
++	lkl_ext_user_end_acct(handle);
+ 	return error;
+ }
+ int lkl_ext_user_page_backing(struct lkl_external_task *handle, u64 address,
+@@ -4846,7 +4846,7 @@ static long lkl_ext_user_fault_batch_common(struct lkl_external_task *task,
+ 		    LKL_EXT_USER_PF_WRITE | LKL_EXT_USER_PF_USER |
+ 		    LKL_EXT_USER_PF_RESERVED | LKL_EXT_USER_PF_INSTRUCTION))
+ 			return -EINVAL;
+-	error = lkl_ext_user_begin(task);
++	error = lkl_ext_user_begin_acct(task, LKL_CPU_ACCT_HOLD_FAULT);
+ 	if (error < 0)
+ 		return error;
+ 	linux_task = lkl_ext_user_task_struct(task);
+@@ -4896,9 +4896,9 @@ static long lkl_ext_user_fault_batch_common(struct lkl_external_task *task,
+ 	else
+ 		result = error ? error : LKL_EXT_USER_RESUME;
+ out_cpu:
+-	lkl_ext_user_end(task);
++	lkl_ext_user_end_acct(task);
+ 	if (result == LKL_EXT_USER_RESUME)
+-		return lkl_ext_user_resume(task, regs);
++		return lkl_ext_user_resume_chained(task, regs);
+ 	return result;
+ }
+ 
+@@ -4983,7 +4983,7 @@ static long lkl_ext_user_page_fault_common(struct lkl_external_task *task,
+ 	    LKL_EXT_USER_PF_RESERVED | LKL_EXT_USER_PF_INSTRUCTION))
+ 		return -EINVAL;
+ 	fault_entry = lkl_fault_tsc();
+-	error = lkl_ext_user_begin(task);
++	error = lkl_ext_user_begin_acct(task, LKL_CPU_ACCT_HOLD_FAULT);
+ 	if (error < 0)
+ 		return error;
+ 	fault_lease = lkl_fault_tsc();
+@@ -5149,9 +5149,9 @@ out_cpu:
+ 		pr_emerg("ext_user_native_fault pid=%d address=%#llx error=%#x stage=%s fault=%#x project_error=%d\n",
+ 			task_pid_vnr(current), (unsigned long long)address,
+ 			error_code, fault_stage, fault, error);
+-	lkl_ext_user_end(task);
++	lkl_ext_user_end_acct(task);
+ 	if (result == LKL_EXT_USER_RESUME && !native_retry)
+-		return lkl_ext_user_resume(task, regs);
++		return lkl_ext_user_resume_chained(task, regs);
+ 	return result;
+ }
+ 
+diff --git a/arch/lkl/kernel/external_tasks.c b/arch/lkl/kernel/external_tasks.c
+index 62533b8..9d6f7c1 100644
+--- a/arch/lkl/kernel/external_tasks.c
++++ b/arch/lkl/kernel/external_tasks.c
+@@ -269,6 +269,9 @@ struct lkl_external_task {
+ 	struct lkl_external_mapping_transaction *mapping_storage;
+ 	struct lkl_external_proc_snapshot *proc_snapshot;
+ 	struct list_head list;
++	/* Last fused syscall / fault entry's TSC stamps, see
++	 * lkl_external_task_acct_stamps(). Written under the CPU lease. */
++	struct lkl_ext_acct_stamps acct_stamps;
+ 	/* Reused across driver handoffs; no allocation on the stop path. */
+ 	struct lkl_task_binding ext_user_binding;
+ };
+@@ -390,6 +393,7 @@ static int external_cpu_get(void)
+ 		lkl_cpu_put();
+ 		return -EBUSY;
+ 	}
++	lkl_cpu_acct_hint(LKL_CPU_ACCT_HOLD_EXT_OTHER);
+ 	return ret;
+ }
+ 
+@@ -3148,6 +3152,7 @@ long lkl_ext_user_syscall_fused(struct lkl_external_task *handle,
+ {
+ 	long action;
+ 	int ret;
++	u64 enter, acquired;
+ 
+ 	if (!handle || !regs || !xstate_in || !xstate_out || !signals ||
+ 	    !projection_pending || !bind_result)
+@@ -3157,9 +3162,12 @@ long lkl_ext_user_syscall_fused(struct lkl_external_task *handle,
+ 	ret = validate_handle(handle);
+ 	if (ret)
+ 		return ret;
++	enter = lkl_cpu_acct_tsc();
+ 	ret = external_cpu_get();
+ 	if (ret < 0)
+ 		return ret;
++	lkl_cpu_acct_hint(LKL_CPU_ACCT_HOLD_SYSCALL);
++	acquired = lkl_cpu_acct_acquired_tsc();
+ 	ret = external_task_bind_cpu_held(handle, NULL);
+ 	if (ret) {
+ 		*bind_result = ret;
+@@ -3179,10 +3187,36 @@ long lkl_ext_user_syscall_fused(struct lkl_external_task *handle,
+ 	if (ret && action >= 0)
+ 		action = ret;
+ out:
++	handle->acct_stamps.enter_tsc = enter;
++	handle->acct_stamps.acquired_tsc = acquired;
++	handle->acct_stamps.released_tsc = lkl_cpu_acct_tsc();
+ 	lkl_cpu_put();
+ 	return action;
+ }
+ 
++struct lkl_ext_acct_stamps *lkl_external_task_acct_slot(
++	struct lkl_external_task *handle)
++{
++	if (!handle || handle->magic != LKL_EXT_MAGIC)
++		return NULL;
++	return &handle->acct_stamps;
++}
++
++/*
++ * TSC stamps of the last fused syscall or fault/resume entry made through
++ * the handle: entry of the host call, lease held, lease about to be
++ * released.  The caller reads them after that entry returned; nothing else
++ * writes them in between.
++ */
++int lkl_external_task_acct_stamps(struct lkl_external_task *handle,
++				  struct lkl_ext_acct_stamps *out)
++{
++	if (!out || !handle || handle->magic != LKL_EXT_MAGIC)
++		return -EINVAL;
++	*out = handle->acct_stamps;
++	return 0;
++}
++
+ int lkl_sched_profile_snapshot(struct lkl_sched_profile *profile)
+ {
+ 	if (!profile)
+diff --git a/arch/lkl/kernel/setup.c b/arch/lkl/kernel/setup.c
+index c50f1b1..6bc8a5a 100644
+--- a/arch/lkl/kernel/setup.c
++++ b/arch/lkl/kernel/setup.c
+@@ -62,6 +62,8 @@ void __init setup_arch(char **cl)
+ static void __init lkl_kernel_fiber(void *arg)
+ {
+ 	lkl_cpu_get();
++	/* The boot hold runs the kernel's own init, not an external task. */
++	lkl_cpu_acct_hint(LKL_CPU_ACCT_HOLD_KTHREAD);
+ 	start_kernel();
+ }
+ 
+diff --git a/fs/exec.c b/fs/exec.c
+index de1abd4..df9397a 100644
+--- a/fs/exec.c
++++ b/fs/exec.c
+@@ -74,6 +74,7 @@
+ #include <asm/tlb.h>
+ #ifdef CONFIG_LKL_EXT_USER
+ #include <asm/ext_user.h>
++#include <asm/cpu_acct.h>
+ #include <linux/ktime.h>
+ #include <linux/ratelimit.h>
+ #endif
+@@ -1262,6 +1263,11 @@ int begin_new_exec(struct linux_binprm * bprm)
+ 	u64 started = profile ? ktime_get_ns() : 0;
+ 	u64 before_prepare = 0, after_prepare = 0, after_replace = 0;
+ #endif
++#ifdef CONFIG_LKL_EXT_USER
++	/* Always-on (all builds): TSC cycles of the replace, see cpu.c. */
++	bool acct = me->mm && lkl_ext_user_mm_managed(me->mm);
++	u64 acct_started = acct ? lkl_cpu_acct_tsc() : 0;
++#endif
+ 
+ 	/* Once we are committed compute the creds */
+ 	retval = bprm_creds_from_file(bprm);
+@@ -1344,6 +1350,11 @@ int begin_new_exec(struct linux_binprm * bprm)
+ 				(unsigned long long)(after_replace - after_prepare));
+ 	}
+ #endif
++#ifdef CONFIG_LKL_EXT_USER
++	if (acct)
++		lkl_cpu_acct_life_add(LKL_CPU_ACCT_LIFE_EXEC_REPLACE,
++				      lkl_cpu_acct_tsc() - acct_started);
++#endif
+ 
+ 	bprm->mm = NULL;
+ 
+@@ -1950,6 +1961,13 @@ static int do_execveat_common(int fd, struct filename *filename,
+ 	u64 started = profile ? ktime_get_ns() : 0;
+ 	u64 args_done = 0, image_done = 0;
+ #endif
++#ifdef CONFIG_LKL_EXT_USER
++	/* Always-on (all builds): argument copy + image load, includes the
++	 * replace timed in begin_new_exec(). */
++	bool acct = current->mm && lkl_ext_user_mm_managed(current->mm);
++	u64 acct_started = acct ? lkl_cpu_acct_tsc() : 0;
++	bool acct_executed = false;
++#endif
+ 
+ 	if (IS_ERR(filename))
+ 		return PTR_ERR(filename);
+@@ -2028,6 +2046,9 @@ static int do_execveat_common(int fd, struct filename *filename,
+ 	if (profile)
+ 		image_done = ktime_get_ns();
+ #endif
++#ifdef CONFIG_LKL_EXT_USER
++	acct_executed = true;
++#endif
+ out_free:
+ 	free_bprm(bprm);
+ 
+@@ -2045,6 +2066,11 @@ out_ret:
+ 				(unsigned long long)(image_done - args_done),
+ 				(unsigned long long)(finished - image_done));
+ 	}
++#endif
++#ifdef CONFIG_LKL_EXT_USER
++	if (acct && acct_executed)
++		lkl_cpu_acct_life_add(LKL_CPU_ACCT_LIFE_EXEC_IMAGE,
++				      lkl_cpu_acct_tsc() - acct_started);
+ #endif
+ 	return retval;
+ }
+diff --git a/kernel/exit.c b/kernel/exit.c
+index b861fb6..8c0a4c6 100644
+--- a/kernel/exit.c
++++ b/kernel/exit.c
+@@ -76,6 +76,7 @@
+ #include <linux/uaccess.h>
+ #ifdef CONFIG_LKL_EXT_USER
+ #include <asm/ext_user_mm.h>
++#include <asm/cpu_acct.h>
+ #include <linux/ktime.h>
+ #include <linux/ratelimit.h>
+ #endif
+@@ -956,6 +957,11 @@ void __noreturn do_exit(long code)
+ 	u64 started = profile ? ktime_get_ns() : 0;
+ 	u64 before_mm = 0, after_mm = 0, after_cleanup = 0;
+ #endif
++#ifdef CONFIG_LKL_EXT_USER
++	/* Always-on (all builds): TSC cycles of do_exit for managed mms. */
++	bool acct = tsk->mm && lkl_ext_user_mm_managed(tsk->mm);
++	u64 acct_started = acct ? lkl_cpu_acct_tsc() : 0;
++#endif
+ 
+ 	WARN_ON(irqs_disabled());
+ 
+@@ -1047,6 +1053,11 @@ void __noreturn do_exit(long code)
+ 
+ 	exit_tasks_rcu_start();
+ 	exit_notify(tsk, group_dead);
++#ifdef CONFIG_LKL_EXT_USER
++	if (acct)
++		lkl_cpu_acct_life_add(LKL_CPU_ACCT_LIFE_EXIT,
++				      lkl_cpu_acct_tsc() - acct_started);
++#endif
+ #if defined(CONFIG_LKL_EXT_USER) && LKL_EXT_USER_DIAG_PRINTK
+ 	if (profile) {
+ 		u64 finished = ktime_get_ns();
+diff --git a/mm/mmap.c b/mm/mmap.c
+index 9a5cbb0..6b16720 100644
+--- a/mm/mmap.c
++++ b/mm/mmap.c
+@@ -55,6 +55,7 @@
+ #include <asm/mmu_context.h>
+ #ifdef CONFIG_LKL_EXT_USER
+ #include <asm/ext_user_mm.h>
++#include <asm/cpu_acct.h>
+ #include <linux/ktime.h>
+ #include <linux/ratelimit.h>
+ #endif
+@@ -2015,6 +2016,11 @@ void exit_mmap(struct mm_struct *mm)
+ 	u64 started = profile ? ktime_get_ns() : 0;
+ 	u64 released = 0, unmapped = 0, tables_freed = 0;
+ #endif
++#ifdef CONFIG_LKL_EXT_USER
++	/* Always-on (all builds): TSC cycles of the teardown, see cpu.c. */
++	bool acct = lkl_ext_user_mm_managed(mm);
++	u64 acct_started = acct ? lkl_cpu_acct_tsc() : 0;
++#endif
+ 
+ 	/* mm's last user has gone, and its about to be pulled down */
+ 	mmu_notifier_release(mm);
+@@ -2104,6 +2110,11 @@ destroy:
+ 				(unsigned long long)(finished - tables_freed));
+ 	}
+ #endif
++#ifdef CONFIG_LKL_EXT_USER
++	if (acct)
++		lkl_cpu_acct_life_add(LKL_CPU_ACCT_LIFE_MM_TEARDOWN,
++				      lkl_cpu_acct_tsc() - acct_started);
++#endif
+ }
+ 
+ /* Insert vm structure into process list sorted by address
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index 7a2cfb2..cba054f 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -228,6 +228,47 @@ int lkl_ext_user_page_backing(struct lkl_external_task *, uint64_t,
+ int lkl_ext_user_page_state(struct lkl_external_task *, uint64_t,
+ 			    struct lkl_ext_user_page_state *);
+ 
++/*
++ * Always-on kernel CPU-lease and lifecycle accounting: cumulative TSC cycles
++ * (plain rdtsc, the same invariant TSC as the caller's), no locks, in every
++ * build.  A hold is one outermost CPU-lease ownership interval (a hand-off
++ * between host threads inside it does not split it).  holds[]/held_tsc[] are
++ * indexed by kind: 0 external-task syscall, 1 fault/projection/resume,
++ * 2 other external-task entry, 3 interrupt, 4 kernel thread, 5 idle task.
++ * waiters_hist[] counts the waiters (host threads blocked for the lease) seen
++ * at each hold start: 0, 1, 2, 3-4, 5-8, 9-16, 17-32, 33+.  The exec/exit
++ * pairs are counts and cycles of managed mms: exec_replace is begin_new_exec
++ * through the mm swap, exec_image the whole execve (includes exec_replace),
++ * exit is do_exit, mm_teardown exit_mmap (included in exit and in
++ * exec_replace when it tears down the old mm).
++ */
++#define LKL_CPU_ACCT_KINDS_DECLARED_BY_KERNEL 1
++struct lkl_cpu_acct_snapshot {
++	uint64_t version;	/* 1 */
++	uint64_t gets, waits, wait_tsc, max_waiters;
++	uint64_t holds[6], held_tsc[6];
++	uint64_t waiters_hist[8];
++	uint64_t exec_replace_count, exec_replace_tsc;
++	uint64_t exec_image_count, exec_image_tsc;
++	uint64_t exit_count, exit_tsc;
++	uint64_t mm_teardown_count, mm_teardown_tsc;
++};
++/* Lock-free copy of the counters; returns 0. */
++int lkl_ext_user_cpu_acct_snapshot(struct lkl_cpu_acct_snapshot *out);
++
++/*
++ * TSC stamps of the last fused syscall / fault / resume entry made through a
++ * task handle: host call entry (before taking the CPU lease), lease held,
++ * lease about to be released.  A fault entry's stamps span its trailing
++ * resume.  Read them on the thread that made the entry, right after it
++ * returned.  Returns 0, or -LKL_EINVAL for a bad handle.
++ */
++struct lkl_ext_acct_stamps {
++	uint64_t enter_tsc, acquired_tsc, released_tsc;
++};
++int lkl_external_task_acct_stamps(struct lkl_external_task *task,
++				  struct lkl_ext_acct_stamps *out);
++
+ #ifdef __cplusplus
+ }
+ #endif

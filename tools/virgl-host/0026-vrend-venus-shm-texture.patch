@@ -1,0 +1,254 @@
+From: WaylandBridge.VenusImport <waylandbridge@local>
+Subject: [PATCH] vrend: materialize Venus SHM images as source textures
+
+---
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -29,3 +29,7 @@
+ #include <stdatomic.h>
+ #include <stdio.h>
++#ifndef WIN32
++#include <sys/mman.h>
++#include <sys/stat.h>
++#endif
+ #include <errno.h>
+@@ -94,6 +98,11 @@
+ #define VREND_CAPSET_VIRGL2_MAX_VERSION 2
+ 
+ static const uint32_t fake_occlusion_query_samples_passed_default = 1024;
++/* Limit mapped Venus image snapshots independently of the virgl staging
++ * backing quota; mapped bytes stay charged until the final resource ref. */
++static size_t venus_import_bytes;
++#define VENUS_IMPORT_LIMIT (256u << 20)
++#define VENUS_IMAGE_LIMIT (64u << 20)
+ 
+ const struct vrend_if_cbs *vrend_clicbs;
+ 
+@@ -3671,6 +3680,44 @@
+    }
+ }
+ 
++/* A Venus HOST3D blob is shared CPU memory, not a dma-buf.  The writer's
++ * present fence is waited by the guest before its virgl command uses this
++ * resource.  Compare the whole layout (including row padding) at each
++ * source-use boundary; only changed frames cross the CPU->GPU bus. */
++static int vrend_venus_refresh(struct vrend_resource *gr)
++{
++   const char *src;
++   GLint old_tex, old_unpack, old_align, old_pbo;
++   GLenum format, type;
++
++   if (!gr->venus_shm)
++      return 0;
++   src = (const char *)gr->venus_shm + gr->venus_offset;
++   if (gr->venus_valid && !memcmp(gr->venus_shadow, src, gr->venus_span))
++      return 0;
++   format = tex_conv_table[gr->base.format].glformat;
++   type = tex_conv_table[gr->base.format].gltype;
++   glGetIntegerv(GL_TEXTURE_BINDING_2D, &old_tex);
++   glGetIntegerv(GL_UNPACK_ROW_LENGTH, &old_unpack);
++   glGetIntegerv(GL_UNPACK_ALIGNMENT, &old_align);
++   glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &old_pbo);
++   glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
++   glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
++   glPixelStorei(GL_UNPACK_ROW_LENGTH, gr->venus_stride / 4);
++   glBindTexture(GL_TEXTURE_2D, gr->gl_id);
++   glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
++                   gr->base.width0, gr->base.height0, format, type, src);
++   glBindTexture(GL_TEXTURE_2D, old_tex);
++   glPixelStorei(GL_UNPACK_ROW_LENGTH, old_unpack);
++   glPixelStorei(GL_UNPACK_ALIGNMENT, old_align);
++   glBindBuffer(GL_PIXEL_UNPACK_BUFFER, old_pbo);
++   if (glGetError() != GL_NO_ERROR)
++      return EINVAL;
++   memcpy(gr->venus_shadow, src, gr->venus_span);
++   gr->venus_valid = true;
++   return 0;
++}
++
+ void vrend_set_single_sampler_view(struct vrend_context *ctx,
+                                    uint32_t shader_type,
+                                    uint32_t index,
+@@ -5941,6 +5988,14 @@
+    if (ctx->ctx_switch_pending)
+       vrend_finish_context_switch(ctx);
+ 
++   /* A sampler view can stay bound across submits; refreshing only at
++    * SET_SAMPLER_VIEWS would miss a later Venus present. */
++   for (unsigned type = 0; type < PIPE_SHADER_TYPES; type++)
++      for (unsigned i = 0; i < PIPE_MAX_SHADER_SAMPLER_VIEWS; i++) {
++         struct vrend_sampler_view *view = sub_ctx->views[type].views[i];
++         if (view && view->texture && vrend_venus_refresh(view->texture))
++            return EINVAL;
++      }
+    vrend_update_frontface_state(sub_ctx);
+    if (ctx->sub->stencil_state_dirty)
+       vrend_update_stencil_state(sub_ctx);
+@@ -8743,7 +8798,8 @@
+ 
+    if (!image_oes) {
+       vrend_resource_d3d_init(gr, format);
+-      vrend_resource_gbm_init(gr, format);
++      if (!gr->venus_shm)
++         vrend_resource_gbm_init(gr, format);
+       if (gr->gbm_bo && !has_bit(gr->storage_bits, VREND_STORAGE_EGL_IMAGE))
+          return 0;
+ 
+@@ -8983,6 +9039,13 @@
+    } else if (has_bit(res->storage_bits, VREND_STORAGE_HOST_SYSTEM_MEMORY)) {
+       free(res->ptr);
+    }
++   if (res->venus_shm) {
++#ifndef WIN32
++      munmap(res->venus_shm, res->venus_offset + res->venus_span);
++#endif
++      venus_import_bytes -= res->venus_span;
++   }
++   free(res->venus_shadow);
+ 
+    if (res->rbo_id) {
+       glDeleteRenderbuffers(1, &res->rbo_id);
+@@ -10013,6 +10076,8 @@
+                                             const struct iovec *iov, int num_iovs,
+                                             const struct vrend_transfer_info *info)
+ {
++   if (vrend_venus_refresh(res))
++      return EINVAL;
+    if ((is_only_bit(res->storage_bits, VREND_STORAGE_GUEST_MEMORY) ||
+        has_bit(res->storage_bits, VREND_STORAGE_HOST_SYSTEM_MEMORY)) && res->iov) {
+       return vrend_copy_iovec(res->iov, res->num_iovs, info->box->x,
+@@ -10779,6 +10844,10 @@
+       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_RESOURCE_OUT_OF_RANGE, dst_handle);
+       return;
+    }
++   if (vrend_venus_refresh(src_res)) {
++      vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, src_handle);
++      return;
++   }
+ 
+    VREND_DEBUG(dbg_copy_resource, ctx, "COPY_REGION: From %s ms:%d [%d, %d, %d]+[%d, %d, %d] lvl:%d "
+                                    "To %s ms:%d [%d, %d, %d]\n",
+@@ -11302,6 +11371,10 @@
+ 
+    if (ctx->in_error)
+       return;
++   if (vrend_venus_refresh(src_res)) {
++      vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, src_handle);
++      return;
++   }
+ 
+    if (unlikely(info->src.format >= VIRGL_FORMAT_MAX ||
+                 tex_conv_table[info->src.format].format == VIRGL_FORMAT_NONE)) {
+@@ -13436,6 +13509,77 @@
+    return NULL;
+ }
+ 
++/* Resource type is supplied by guest Mesa after it has attached a Venus
++ * HOST3D SHM blob.  Do not try EGL/GBM dma-buf import on a POSIX SHM fd. */
++static int
++vrend_venus_set_type(struct virgl_resource *res,
++                     const struct vrend_renderer_resource_set_type_args *args,
++                     const struct vrend_renderer_resource_create_args *create_args,
++                     struct vrend_resource **out)
++{
++#ifndef WIN32
++   struct vrend_resource *gr;
++   struct stat st;
++   uint64_t stride, span, mapped;
++   int ret;
++
++   if (args->width == 0 || args->height == 0 ||
++       args->width > 8192 || args->height > 8192 ||
++       args->plane_count != 1 ||
++       (args->modifier != 0 && args->modifier != DRM_FORMAT_MOD_INVALID &&
++        args->modifier != UINT64_MAX) ||
++       (args->format != VIRGL_FORMAT_B8G8R8X8_UNORM &&
++        args->format != VIRGL_FORMAT_B8G8R8A8_UNORM &&
++        args->format != VIRGL_FORMAT_R8G8B8X8_UNORM &&
++        args->format != VIRGL_FORMAT_R8G8B8A8_UNORM))
++      return EINVAL;
++
++   stride = args->plane_strides[0];
++   if (stride < (uint64_t)args->width * 4 || stride % 4 ||
++       args->plane_offsets[0] % 4)
++      return EINVAL;
++   span = (uint64_t)(args->height - 1) * stride + (uint64_t)args->width * 4;
++   mapped = (uint64_t)args->plane_offsets[0] + span;
++   if (span > VENUS_IMAGE_LIMIT || mapped > res->map_size ||
++       span > VENUS_IMPORT_LIMIT - venus_import_bytes ||
++       res->fd < 0 || fstat(res->fd, &st) || st.st_size < 0 ||
++       mapped > (uint64_t)st.st_size)
++      return EINVAL;
++
++   gr = vrend_resource_create(create_args);
++   if (!gr)
++      return ENOMEM;
++   gr->venus_shadow = malloc((size_t)span);
++   if (!gr->venus_shadow) {
++      vrend_renderer_resource_destroy(gr);
++      return ENOMEM;
++   }
++   gr->venus_shm = mmap(NULL, (size_t)mapped, PROT_READ, MAP_SHARED, res->fd, 0);
++   if (gr->venus_shm == MAP_FAILED) {
++      gr->venus_shm = NULL;
++      vrend_renderer_resource_destroy(gr);
++      return ENOMEM;
++   }
++   gr->venus_span = (size_t)span;
++   gr->venus_offset = args->plane_offsets[0];
++   gr->venus_stride = (uint32_t)stride;
++   venus_import_bytes += gr->venus_span;
++   ret = vrend_resource_alloc_texture(gr, args->format, NULL);
++   if (ret) {
++      vrend_renderer_resource_destroy(gr);
++      return ret;
++   }
++   *out = gr;
++   return 0;
++#else
++   (void)res;
++   (void)args;
++   (void)create_args;
++   (void)out;
++   return EINVAL;
++#endif
++}
++
+ int
+ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
+                                       uint32_t res_id,
+@@ -13484,6 +13628,14 @@
+       };
+       struct vrend_resource *gr;
+ 
++      if (res->fd_type == VIRGL_RESOURCE_FD_SHM) {
++         int ret = vrend_venus_set_type(res, args, &create_args, &gr);
++         if (ret)
++            return ret;
++         res->pipe_resource = &gr->base;
++         vrend_ctx_resource_insert(ctx->res_hash, res->res_id, gr);
++         return 0;
++      }
+       if (res->fd_type != VIRGL_RESOURCE_FD_DMABUF)
+          return EINVAL;
+ 
+diff --git a/src/vrend/vrend_renderer.h b/src/vrend/vrend_renderer.h
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -117,6 +117,15 @@
+    uint32_t blob_id;
+    struct list_head head;
+    bool is_imported;
++   /* Venus HOST3D SHM imported as a normal GL texture (never a dma-buf).
++    * The shadow is compared at source use, so unchanged frames need no
++    * GPU upload.  Only the SHM-to-GL direction is supported. */
++   void *venus_shm;
++   void *venus_shadow;
++   size_t venus_span;
++   size_t venus_offset;
++   uint32_t venus_stride;
++   bool venus_valid;
+ };
+ 
+ #define VIRGL_TEXTURE_NEED_SWIZZLE        (1 << 0)

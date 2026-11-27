@@ -1,0 +1,14 @@
+/artifacts/
+/vm/
+/build/*
+!/build/mn.mk
+/.sdk/
+/.cache/
+/vendor/lkl
+/vendor/freebsd-src/
+/vendor/capstone/
+/vendor/zydis/
+/vendor/e2fsprogs/
+__pycache__/
+*.pyc
+*.core

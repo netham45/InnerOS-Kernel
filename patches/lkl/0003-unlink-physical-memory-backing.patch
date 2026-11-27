@@ -1,0 +1,24 @@
+From: LKL FreeBSD prototype
+Subject: [PATCH] lkl: unlink owned physical-memory backing after creation
+
+The descriptor keeps MMU physical memory alive. Do not retain a named POSIX
+shared-memory object after the supervisor exits, and do not reuse another
+object with the same process-derived name.
+
+diff --git a/tools/lkl/lib/posix-host.c b/tools/lkl/lib/posix-host.c
+--- a/tools/lkl/lib/posix-host.c
++++ b/tools/lkl/lib/posix-host.c
+@@ -529,8 +529,12 @@ static void shmem_init(unsigned long size)
+ 	char lkl_shmem_id[NAME_MAX];
+ 
+ 	snprintf(lkl_shmem_id, sizeof(lkl_shmem_id), "/lkl_phys_mem_%d", getpid());
+-	shared_mem_fd = shm_open(lkl_shmem_id, O_RDWR | O_CREAT, rwx);
++	shared_mem_fd = shm_open(lkl_shmem_id, O_RDWR | O_CREAT | O_EXCL, rwx);
+ 	assert(shared_mem_fd >= 0);
++	if (shm_unlink(lkl_shmem_id) != 0) {
++		perror("unlink LKL physical memory backing");
++		abort();
++	}
+ 	shared_mem_size = size;
+ 	assert(ftruncate(shared_mem_fd, shared_mem_size) == 0);
+ }

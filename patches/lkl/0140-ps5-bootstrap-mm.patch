@@ -1,0 +1,27 @@
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -15,6 +15,7 @@
+ #include <asm/ext_user.h>
+ #include <asm/ext_user_mm.h>
+ #include <asm/page.h>
++#include <asm/vmalloc.h>
+ 
+ #define LKL_EXT_USER_PENDING_PROJECTIONS 128U
+ #define LKL_EXT_USER_FAULT_AROUND_PAGES 16U
+@@ -83,8 +84,14 @@
+ 	struct lkl_ext_mm *context;
+ 
+ 	mm->context.ext_user = NULL;
++	/*
++	 * Large-granule hosts cannot alias the temporary bootstrap argument
++	 * stack one guest page at a time. GUP copies through the direct map, so
++	 * classify these mms as page-table-only even before worker activation.
++	 * Preserve legacy flat mmap semantics on PAGE_SIZE-granule hosts.
++	 */
+ 	if ((!task || !task->thread.ext_user_active) &&
+-	    !lkl_ext_user_active())
++	    !lkl_ext_user_active() && lkl_host_page_size() == PAGE_SIZE)
+ 		return 0;
+ 	context = kzalloc(sizeof(*context), GFP_KERNEL);
+ 	if (!context)

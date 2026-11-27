@@ -1,0 +1,178 @@
+diff --git a/kernel/exit.c b/kernel/exit.c
+--- a/kernel/exit.c
++++ b/kernel/exit.c
+@@ -75,3 +75,8 @@
+ #include <linux/user_events.h>
+ #include <linux/uaccess.h>
++#ifdef CONFIG_LKL_EXT_USER
++#include <asm/ext_user_mm.h>
++#include <linux/ktime.h>
++#include <linux/ratelimit.h>
++#endif
+ 
+@@ -893,5 +898,12 @@ void __noreturn do_exit(long code)
+ {
+ 	struct task_struct *tsk = current;
+ 	int group_dead;
++#ifdef CONFIG_LKL_EXT_USER
++	static atomic_t slow_exit_count = ATOMIC_INIT(0);
++	static DEFINE_RATELIMIT_STATE(slow_exit_limit, HZ, 1);
++	bool profile = tsk->mm && lkl_ext_user_mm_managed(tsk->mm);
++	u64 started = profile ? ktime_get_ns() : 0;
++	u64 before_mm = 0, after_mm = 0, after_cleanup = 0;
++#endif
+ 
+ 	WARN_ON(irqs_disabled());
+@@ -938,5 +950,13 @@ void __noreturn do_exit(long code)
+ 	tsk->exit_code = code;
+ 	taskstats_exit(tsk, group_dead);
+ 
++#ifdef CONFIG_LKL_EXT_USER
++	if (profile)
++		before_mm = ktime_get_ns();
++#endif
+ 	exit_mm();
++#ifdef CONFIG_LKL_EXT_USER
++	if (profile)
++		after_mm = ktime_get_ns();
++#endif
+ 
+@@ -954,3 +974,7 @@ void __noreturn do_exit(long code)
+ 	exit_task_work(tsk);
+ 	exit_thread(tsk);
++#ifdef CONFIG_LKL_EXT_USER
++	if (profile)
++		after_cleanup = ktime_get_ns();
++#endif
+ 
+@@ -973,3 +997,19 @@ void __noreturn do_exit(long code)
+ 	exit_tasks_rcu_start();
+ 	exit_notify(tsk, group_dead);
++#ifdef CONFIG_LKL_EXT_USER
++	if (profile) {
++		u64 finished = ktime_get_ns();
++
++		if (finished - started > 10 * NSEC_PER_MSEC &&
++		    (atomic_inc_return(&slow_exit_count) <= 64 ||
++		     __ratelimit(&slow_exit_limit)))
++			pr_info("ext_user_exit_latency pid=%d total_ns=%llu setup_ns=%llu mm_ns=%llu files_thread_ns=%llu notify_ns=%llu\n",
++				task_pid_vnr(tsk),
++				(unsigned long long)(finished - started),
++				(unsigned long long)(before_mm - started),
++				(unsigned long long)(after_mm - before_mm),
++				(unsigned long long)(after_cleanup - after_mm),
++				(unsigned long long)(finished - after_cleanup));
++	}
++#endif
+ 	proc_exit_connector(tsk);
+diff --git a/fs/exec.c b/fs/exec.c
+--- a/fs/exec.c
++++ b/fs/exec.c
+@@ -74,4 +74,6 @@
+ #include <asm/tlb.h>
+ #ifdef CONFIG_LKL_EXT_USER
+ #include <asm/ext_user.h>
++#include <linux/ktime.h>
++#include <linux/ratelimit.h>
+ #endif
+@@ -84,4 +86,16 @@
+ #include <asm/ext_user_mm.h>
+ #endif
+ 
++#ifdef CONFIG_LKL_EXT_USER
++static bool lkl_ext_user_exec_diag_due(u64 elapsed)
++{
++	static atomic_t slow_exec_count = ATOMIC_INIT(0);
++	static DEFINE_RATELIMIT_STATE(slow_exec_limit, HZ, 1);
++
++	return elapsed > 10 * NSEC_PER_MSEC &&
++		(atomic_inc_return(&slow_exec_count) <= 64 ||
++		 __ratelimit(&slow_exec_limit));
++}
++#endif
++
+ int bprm_creds_from_file(struct linux_binprm *bprm);
+@@ -1243,4 +1257,9 @@ int begin_new_exec(struct linux_binprm * bprm)
+ {
+ 	struct task_struct *me = current;
+ 	int retval;
++#ifdef CONFIG_LKL_EXT_USER
++	bool profile = me->mm && lkl_ext_user_mm_managed(me->mm);
++	u64 started = profile ? ktime_get_ns() : 0;
++	u64 before_prepare = 0, after_prepare = 0, after_replace = 0;
++#endif
+ 
+@@ -1297,13 +1316,29 @@ int begin_new_exec(struct linux_binprm * bprm)
+ 	 * Release all of the old mmap stuff
+ 	 */
+ 	acct_arg_size(bprm, 0);
+ #ifdef CONFIG_LKL_EXT_USER
++	if (profile)
++		before_prepare = ktime_get_ns();
+ 	retval = lkl_ext_user_prepare_exec(bprm);
+ 	if (retval)
+ 		goto out;
++	if (profile)
++		after_prepare = ktime_get_ns();
+ #endif
+ 	retval = exec_mmap(bprm->mm);
+ 	if (retval)
+ 		goto out;
++#ifdef CONFIG_LKL_EXT_USER
++	if (profile) {
++		after_replace = ktime_get_ns();
++		if (lkl_ext_user_exec_diag_due(after_replace - started))
++			pr_info("ext_user_exec_replace_latency pid=%d total_ns=%llu setup_ns=%llu prepare_ns=%llu replace_mm_ns=%llu\n",
++				task_pid_vnr(me),
++				(unsigned long long)(after_replace - started),
++				(unsigned long long)(before_prepare - started),
++				(unsigned long long)(after_prepare - before_prepare),
++				(unsigned long long)(after_replace - after_prepare));
++	}
++#endif
+ 
+ 	bprm->mm = NULL;
+@@ -1906,4 +1941,9 @@ static int do_execveat_common(int fd, struct filename *filename,
+ {
+ 	struct linux_binprm *bprm;
+ 	int retval;
++#ifdef CONFIG_LKL_EXT_USER
++	bool profile = current->mm && lkl_ext_user_mm_managed(current->mm);
++	u64 started = profile ? ktime_get_ns() : 0;
++	u64 args_done = 0, image_done = 0;
++#endif
+ 
+@@ -1975,5 +2015,13 @@ static int do_execveat_common(int fd, struct filename *filename,
+ 		bprm->argc = 1;
+ 	}
+ 
++#ifdef CONFIG_LKL_EXT_USER
++	if (profile)
++		args_done = ktime_get_ns();
++#endif
+ 	retval = bprm_execve(bprm);
++#ifdef CONFIG_LKL_EXT_USER
++	if (profile)
++		image_done = ktime_get_ns();
++#endif
+ out_free:
+@@ -1980,6 +2028,19 @@ out_free:
+ 	free_bprm(bprm);
+ 
+ out_ret:
+ 	putname(filename);
++#ifdef CONFIG_LKL_EXT_USER
++	if (profile && args_done && image_done) {
++		u64 finished = ktime_get_ns();
++
++		if (lkl_ext_user_exec_diag_due(finished - started))
++			pr_info("ext_user_exec_image_latency pid=%d result=%d total_ns=%llu args_ns=%llu image_ns=%llu cleanup_ns=%llu\n",
++				task_pid_vnr(current), retval,
++				(unsigned long long)(finished - started),
++				(unsigned long long)(args_done - started),
++				(unsigned long long)(image_done - args_done),
++				(unsigned long long)(finished - image_done));
++	}
++#endif
+ 	return retval;
+ }

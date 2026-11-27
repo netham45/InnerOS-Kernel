@@ -1,0 +1,240 @@
+#include <linux/clocksource.h>
+#include <linux/clockchips.h>
+#include <linux/jiffies.h>
+#include <linux/ktime.h>
+#include <linux/atomic.h>
+#include <linux/module.h>
+#include <linux/init.h>
+#include <linux/interrupt.h>
+#include <linux/irq.h>
+#include <linux/sched/clock.h>
+#include <linux/delay.h>
+#include <asm/host_ops.h>
+#include <asm/cpu_acct.h>
+#include <asm/vdso.h>
+#include <asm/cpu_acct.h>
+
+
+static unsigned long long boot_time;
+
+static u64 lkl_fast_time(void);
+
+/* Busy wait on the TSC line: lkl_ops->time() is a system call on the PS5. */
+void __ndelay(unsigned long nsecs)
+{
+	unsigned long long start = lkl_fast_time();
+
+	while (lkl_fast_time() < start + nsecs)
+		cpu_relax();
+}
+
+void __udelay(unsigned long usecs)
+{
+	__ndelay(usecs * NSEC_PER_USEC);
+}
+
+void __const_udelay(unsigned long xloops)
+{
+	__udelay(xloops / 0x10c7ul);
+}
+
+void calibrate_delay(void)
+{
+}
+
+/* Host clock (the clocksource's own line) at which this boot's guest CLOCK_MONOTONIC / CLOCK_MONOTONIC_RAW read 0.  Every BOOT starts the guest's CLOCK_MONOTONIC, CLOCK_MONOTONIC_RAW,
+ * CLOCK_BOOTTIME and /proc/uptime at zero (stock systemd OnBootSec= timers, `uptime` and journal timestamps are keyed on that); a host that stamps events in its own CLOCK_MONOTONIC (the
+ * Wayland compositor's wp_presentation_feedback) subtracts this value to express them on the guest's clock.  0 until the first lkl_guest_clock_origin_ns() call after kernel_init; BSS, so a RESET/BOOT starts it
+ * from 0 again and time_init() clears it explicitly. */
+static u64 clock_origin_ns;
+
+u64 lkl_guest_clock_origin_ns(void)
+{
+	u64 o = READ_ONCE(clock_origin_ns), h0, mono, h1;
+
+	if (o || system_state < SYSTEM_RUNNING)	/* the lkl clocksource is the timekeeper's only after clocksource_done_booting(); kernel_init sets RUNNING after every initcall */
+		return o;
+	h0 = lkl_fast_time();
+	mono = ktime_get_ns();
+	h1 = lkl_fast_time();
+	o = h0 + (h1 - h0) / 2 - mono;	/* the two readings bracket one ktime_get_ns(): their midpoint minus it */
+	/* Callers are host threads WITHOUT the CPU lease (the core's SNAPSHOT / ctl path: the compositor polls it while Linux runs).  Neither the generic UP cmpxchg() (local_irq_save/restore of the one
+	 * global irqs_enabled flag) nor pr_info() (printk's locks, irq save) may run here: the first call after kernel_init flipped the flag under the lease holder and the guest died with
+	 * `BUG: failure at fs/buffer.c:1312/check_irqs_on()` in whatever task held the lease (hwgl2 R4g, lkl-bracc; docs/KERNEL_LKL_KPI.md "Host-called Linux helpers and the CPU lease").  Compiler atomics only, no print:
+	 * the value is in the SNAPSHOT (guest_clock_origin_ns). */
+	__atomic_compare_exchange_n(&clock_origin_ns, &(u64){ 0 }, o, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+	return __atomic_load_n(&clock_origin_ns, __ATOMIC_SEQ_CST);
+}
+
+void read_persistent_clock64(struct timespec64 *ts)
+{
+	*ts = ns_to_timespec64(lkl_ops->wall_time ? lkl_ops->wall_time() :
+			       lkl_ops->time());
+}
+
+/*
+ * Scheduler clock - returns current time in nanosec units.
+ *
+ */
+/*
+ * Call counts of the two time sources that cost a host clock_gettime() when
+ * TSC time is unavailable, see lkl_cpu_acct_clock_snapshot().  Racy plain
+ * adds: approximate.
+ */
+static struct lkl_cpu_acct_clock acct_clock = { .version = 1 };
+
+/*
+ * The scheduler reads the clock several times per ttwu/schedule() and the
+ * idle/nohz and hrtimer paths read the clocksource through ktime_get(); on
+ * the PS5 lkl_ops->time() is a real system call, so both use the calibrated
+ * TSC line whenever the vDSO calibration succeeded.  That is the same line
+ * the guest vDSO continues (it is rebased algebraically at every timekeeping
+ * update), so kernel and vDSO time stay consistent.  The line is anchored to
+ * the host monotonic clock once, at calibration; it then runs at the
+ * calibrated TSC frequency, so long-term it may drift from the host clock by
+ * the calibration error (the guest has no other time reference).
+ */
+static u64 lkl_fast_time(void)
+{
+	u64 ns;
+
+	if (likely(lkl_tsc_time_ns(&ns))) {
+		if (!acct_clock.tsc_mode)
+			acct_clock.tsc_mode = 1;
+		return ns;
+	}
+	return lkl_ops->time();
+}
+
+unsigned long long sched_clock(void)
+{
+	acct_clock.sched_clock_calls++;
+	if (!boot_time)
+		return 0;
+
+	return lkl_fast_time() - boot_time;
+}
+
+int lkl_cpu_acct_clock_snapshot(struct lkl_cpu_acct_clock *out)
+{
+	const u64 *src = (const u64 *)&acct_clock;
+	u64 *dst = (u64 *)out;
+	size_t i;
+
+	BUILD_BUG_ON(sizeof(*out) != 4 * sizeof(u64));
+	if (!out)
+		return -EINVAL;
+	for (i = 0; i < sizeof(*out) / sizeof(u64); i++)
+		dst[i] = READ_ONCE(src[i]);
+	return 0;
+}
+
+static u64 clock_read(struct clocksource *cs)
+{
+	acct_clock.clock_read_calls++;
+	return lkl_fast_time();
+}
+
+static struct clocksource clocksource = {
+	.name	= "lkl",
+	.rating = 499,
+	.read	= clock_read,
+	.flags	= CLOCK_SOURCE_IS_CONTINUOUS,
+	.mask	= CLOCKSOURCE_MASK(64),
+};
+
+static void *timer;
+
+static int timer_irq;
+
+static void timer_fn(void)
+{
+	lkl_trigger_irq(timer_irq);
+}
+
+static int clockevent_set_state_shutdown(struct clock_event_device *evt)
+{
+	u64 t0 = lkl_cpu_acct_tsc();
+
+	if (timer) {
+		lkl_ops->timer_free(timer);
+		timer = NULL;
+	}
+
+	lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_TIMER_SHUTDOWN,
+			    lkl_cpu_acct_tsc() - t0, 0);
+	return 0;
+}
+
+static int clockevent_set_state_oneshot(struct clock_event_device *evt)
+{
+	timer = lkl_ops->timer_alloc(timer_fn);
+	if (!timer)
+		return -ENOMEM;
+
+	return 0;
+}
+
+static irqreturn_t timer_irq_handler(int irq, void *dev_id)
+{
+	struct clock_event_device *dev = (struct clock_event_device *)dev_id;
+
+	dev->event_handler(dev);
+
+	return IRQ_HANDLED;
+}
+
+static int clockevent_next_event(unsigned long ns,
+				 struct clock_event_device *evt)
+{
+	u64 t0 = lkl_cpu_acct_tsc();
+	int ret;
+
+	lkl_sched_profile_event(LKL_SCHED_PROFILE_TIMER_REPROGRAM);
+	ret = lkl_ops->timer_set_oneshot(timer, ns);
+	lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_TIMER_SET,
+				lkl_cpu_acct_tsc() - t0, 0, ns >> 10);
+	return ret;
+}
+
+static struct clock_event_device clockevent = {
+	.name			= "lkl",
+	.features		= CLOCK_EVT_FEAT_ONESHOT,
+	.set_state_oneshot	= clockevent_set_state_oneshot,
+	.set_next_event		= clockevent_next_event,
+	.set_state_shutdown	= clockevent_set_state_shutdown,
+};
+
+void __init time_init(void)
+{
+	int ret;
+	unsigned long timer_irq_flags = IRQF_NOBALANCING | IRQF_TIMER;
+
+	if (!lkl_ops->timer_alloc || !lkl_ops->timer_free ||
+	    !lkl_ops->timer_set_oneshot || !lkl_ops->time) {
+		pr_err("lkl: no time or timer support provided by host\n");
+		return;
+	}
+	ret = lkl_vdso_time_init();
+	if (!ret)
+		clocksource.vdso_clock_mode = VDSO_CLOCKMODE_LKL_TSC;
+	else
+		pr_warn("lkl: external vDSO clock unavailable: %d\n", ret);
+
+
+	timer_irq = lkl_get_free_irq("timer");
+	ret = request_irq(timer_irq, timer_irq_handler, timer_irq_flags,
+			  "timer", &clockevent);
+	if (ret)
+		pr_err("lkl: failed to request timer irq %u\n", timer_irq);
+
+	ret = clocksource_register_khz(&clocksource, 1000000);
+	if (ret)
+		pr_err("lkl: unable to register clocksource\n");
+
+	clockevents_config_and_register(&clockevent, NSEC_PER_SEC, 1, ULONG_MAX);
+
+	WRITE_ONCE(clock_origin_ns, 0);
+	boot_time = lkl_ops->time();
+	pr_info("lkl: time and timers initialized (irq%d)\n", timer_irq);
+}

@@ -1,0 +1,48 @@
+diff --git a/src/vrend/vrend_formats.c b/src/vrend/vrend_formats.c
+--- a/src/vrend/vrend_formats.c
++++ b/src/vrend/vrend_formats.c
+@@ -677,7 +677,10 @@ bool vrend_check_framebuffer_mixed_color_attachements(void)
+ {
+    GLuint tex_id[2];
+    GLuint fb_id;
++   GLint previous_draw_fbo, previous_read_fbo;
+    bool retval = false;
+ 
++   glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previous_draw_fbo);
++   glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previous_read_fbo);
+    glGenTextures(2, tex_id);
+    glGenFramebuffers(1, &fb_id);
+@@ -696,6 +699,8 @@ bool vrend_check_framebuffer_mixed_color_attachements(void)
+ 
+    retval = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+ 
++   glBindFramebuffer(GL_DRAW_FRAMEBUFFER, previous_draw_fbo);
++   glBindFramebuffer(GL_READ_FRAMEBUFFER, previous_read_fbo);
+    glDeleteFramebuffers(1, &fb_id);
+    glDeleteTextures(2, tex_id);
+ 
+@@ -706,6 +711,7 @@ unsigned vrend_renderer_query_multisample_caps(unsigned max_samples, struct v
+ {
+    GLuint tex;
+    GLuint fbo;
+    GLenum status;
++   GLint previous_draw_fbo, previous_read_fbo;
+ 
+    unsigned max_samples_confirmed = 1;
+@@ -715,5 +721,7 @@ unsigned vrend_renderer_query_multisample_caps(unsigned max_samples, struct v
+ 
+    assert(glGetError() == GL_NO_ERROR &&
+           "Stale error state detected, please check for failures in initialization");
++   glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previous_draw_fbo);
++   glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previous_read_fbo);
+ 
+    glGenFramebuffers( 1, &fbo );
+@@ -753,6 +761,7 @@ unsigned vrend_renderer_query_multisample_caps(unsigned max_samples, struct v
+                }
+             }
+          }
+-         glBindFramebuffer(GL_FRAMEBUFFER, 0);
++         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, previous_draw_fbo);
++         glBindFramebuffer(GL_READ_FRAMEBUFFER, previous_read_fbo);
+       }
+       glDeleteTextures(1, &tex);

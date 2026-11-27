@@ -1,0 +1,331 @@
+diff --git a/mm/page-writeback.c b/mm/page-writeback.c
+--- a/mm/page-writeback.c
++++ b/mm/page-writeback.c
+@@ -3167,15 +3167,5 @@ void __folio_start_writeback(struct folio *folio, bool keep_write)
+ 	 * accessible, it is too late to recover here.
+ 	 */
+ 	VM_BUG_ON_FOLIO(access_ret != 0, folio);
+-
+-#ifdef CONFIG_LKL_EXT_USER
+-	/* A native writer cannot take the PTE write fault normally used to
+-	 * re-dirty a shared file after folio_mkclean(). Queue another pass
+-	 * once this writeout has started, while the folio remains locked.
+-	 */
+-	if (mapping && folio_mapped(folio) &&
+-	    lkl_ext_user_folio_writable_shared(folio))
+-		folio_mark_dirty(folio);
+-#endif
+ }
+ EXPORT_SYMBOL(__folio_start_writeback);
+diff --git a/arch/lkl/include/asm/ext_user_mm.h b/arch/lkl/include/asm/ext_user_mm.h
+--- a/arch/lkl/include/asm/ext_user_mm.h
++++ b/arch/lkl/include/asm/ext_user_mm.h
+@@ -6,6 +6,7 @@
+ #include <linux/types.h>
+ 
+ struct address_space;
++struct file;
+ struct mm_struct;
+ struct page;
+ struct lkl_ext_user_block;
+@@ -56,5 +57,7 @@ bool lkl_ext_user_pte_clear(struct mm_struct *mm, unsigned long address,
+ 			    pte_t old);
+ void lkl_ext_user_tlb_flush(struct mm_struct *mm, unsigned long start,
+ 			    unsigned long end);
++void lkl_ext_user_mark_shared_dirty(struct mm_struct *mm, struct file *file,
++				    unsigned long start, unsigned long end);
+ int lkl_ext_user_prepare_unmap(struct mm_struct *mm, unsigned long start,
+ 			       unsigned long end);
+diff --git a/arch/lkl/kernel/ext_user/entry.c b/arch/lkl/kernel/ext_user/entry.c
+--- a/arch/lkl/kernel/ext_user/entry.c
++++ b/arch/lkl/kernel/ext_user/entry.c
+@@ -1,5 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0
+ #include <linux/audit.h>
+ #include <linux/errno.h>
++#include <linux/file.h>
++#include <linux/fdtable.h>
+ #include <linux/irqflags.h>
+ #include <linux/kernel.h>
+@@ -15,4 +17,5 @@
+ #include <asm/external_tasks.h>
+ #include <asm/ext_user.h>
++#include <asm/ext_user_mm.h>
+ #include <asm/host_ops.h>
+ #include <asm/processor.h>
+@@ -25,4 +28,9 @@
+ #define LKL_X64_NR_SYSCALLS 463U
+ #define LKL_X64_NR_MMAP 9U
++#define LKL_X64_NR_MUNMAP 11U
++#define LKL_X64_NR_MREMAP 25U
++#define LKL_X64_NR_MSYNC 26U
++#define LKL_X64_NR_FSYNC 74U
++#define LKL_X64_NR_FDATASYNC 75U
+ #define LKL_X64_NR_RT_SIGRETURN 15U
+ #define LKL_X64_NR_EXIT 60U
+@@ -28,4 +36,6 @@
+ #define LKL_X64_NR_ARCH_PRCTL 158U
++#define LKL_X64_NR_SYNC 162U
+ #define LKL_X64_NR_EXIT_GROUP 231U
++#define LKL_X64_NR_SYNCFS 306U
+ 
+ #define LKL_X64_ARCH_SET_GS 0x1001
+@@ -490,6 +500,42 @@ static long lkl_ext_finish_user(struct lkl_external_task *handle,
+ 		LKL_EXT_USER_RESUME;
+ }
+ 
++/* Native MAP_SHARED writes cannot raise Linux PTE dirty faults. Account for
++ * them at explicit durability and unmap boundaries, never in writeback. */
++static void lkl_ext_shared_sync_boundary(unsigned long nr,
++					struct pt_regs *regs)
++{
++	struct fd fd;
++	unsigned long end;
++
++	switch (nr) {
++	case LKL_X64_NR_FSYNC:
++	case LKL_X64_NR_FDATASYNC:
++	case LKL_X64_NR_SYNCFS:
++		fd = fdget(regs->di);
++		if (fd_file(fd)) {
++			lkl_ext_user_mark_shared_dirty(NULL, fd_file(fd), 0, ULONG_MAX);
++			fdput(fd);
++		}
++		break;
++	case LKL_X64_NR_MSYNC:
++	case LKL_X64_NR_MUNMAP:
++	case LKL_X64_NR_MREMAP:
++		end = regs->si && regs->di <= ULONG_MAX - (regs->si - 1) ?
++			regs->di + regs->si - 1 : ULONG_MAX;
++		lkl_ext_user_mark_shared_dirty(current->mm, NULL,
++			regs->di, end);
++		break;
++	case LKL_X64_NR_SYNC:
++		lkl_ext_user_mark_shared_dirty(NULL, NULL, 0, ULONG_MAX);
++		break;
++	case LKL_X64_NR_EXIT:
++	case LKL_X64_NR_EXIT_GROUP:
++		lkl_ext_user_mark_shared_dirty(current->mm, NULL, 0, ULONG_MAX);
++		break;
++	}
++}
++
+ static void lkl_ext_run_guarded(void)
+ {
+ 	struct thread_struct *thread = &current->thread;
+@@ -504,6 +550,8 @@ static void lkl_ext_run_guarded(void)
+ 		ptregs->ax = -ENOSYS;
+ 		nr = lkl_ext_ptrace_seccomp_audit_enter(ptregs);
+-		if ((long)nr != -1)
++		if ((long)nr != -1) {
++			lkl_ext_shared_sync_boundary(nr, ptregs);
+ 			ptregs->ax = lkl_ext_invoke(ptregs, nr);
++		}
+ 		lkl_ext_ptrace_audit_exit(ptregs);
+ 	}
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -5,4 +5,5 @@
+ #include <linux/highmem.h>
+ #include <linux/dcache.h>
++#include <linux/jiffies.h>
+ #include <linux/mutex.h>
+ #include <linux/printk.h>
+@@ -111,7 +112,128 @@ static int lkl_ext_user_flush_mm(struct mm_struct *mm);
+ static DEFINE_XARRAY(lkl_ext_user_projection_pins);
+ static struct workqueue_struct *lkl_ext_user_release_wq;
+ static atomic_t lkl_ext_user_pending_releases = ATOMIC_INIT(0);
+ #define LKL_EXT_USER_MAX_PENDING_RELEASES 32
++
++static unsigned long lkl_ext_dirty_mm_cursor;
++static unsigned long lkl_ext_dirty_block_cursor;
++static void lkl_ext_user_dirty_workfn(struct work_struct *work);
++static DECLARE_DELAYED_WORK(lkl_ext_user_dirty_work, lkl_ext_user_dirty_workfn);
++
++/* All native quartet pages, including accessible 4 KiB holes, share their
++ * file's page cache. A clean page with a native writer must be explicitly
++ * dirtied; doing so from __folio_start_writeback loops in the flusher. */
++static bool lkl_ext_user_dirty_mm(struct mm_struct *mm, struct file *file,
++	unsigned long first, unsigned long last, unsigned int *budget,
++	bool periodic, unsigned long *next)
++{
++	struct lkl_ext_mm *context = mm->context.ext_user;
++	struct lkl_ext_user_block *block;
++	unsigned long index;
++	bool exhausted = false;
++
++	if (!context || context->failed || context->dying || !context->vmspace)
++		return false;
++	mmap_read_lock(mm);
++	mutex_lock(&context->blocks_mutex);
++	xa_for_each_range(&context->blocks, index, block, first, last) {
++		struct page *pages[LKL_EXT_USER_ANON_QUARTET_PAGES] = {};
++		unsigned int i;
++
++		if (!block->shared_file || !block->mapped)
++			continue;
++		for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; i++) {
++			struct page *page = block->pages[i];
++
++			if (!page || (file &&
++			    folio_mapping(page_folio(page)) != file->f_mapping))
++				continue;
++			get_page(page);
++			pages[i] = page;
++		}
++		mutex_unlock(&context->blocks_mutex);
++		for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; i++) {
++			struct folio *folio;
++
++			if (!pages[i])
++				continue;
++			folio = page_folio(pages[i]);
++			if (!periodic || folio_trylock(folio)) {
++				if (!periodic)
++					folio_lock(folio);
++				if (folio_mapping(folio) &&
++				    !folio_test_dirty(folio) &&
++				    !folio_test_writeback(folio))
++					folio_mark_dirty(folio);
++				folio_unlock(folio);
++			}
++			put_page(pages[i]);
++		}
++		mutex_lock(&context->blocks_mutex);
++		if (periodic && --*budget == 0) {
++			*next = index + 1;
++			exhausted = true;
++			break;
++		}
++	}
++	mutex_unlock(&context->blocks_mutex);
++	mmap_read_unlock(mm);
++	return exhausted;
++}
++
++void lkl_ext_user_mark_shared_dirty(struct mm_struct *mm, struct file *file,
++				    unsigned long start, unsigned long end)
++{
++	unsigned long id, first, last, next = 0;
++	unsigned int budget = 0;
++	struct mm_struct *member;
++
++	if (end < start)
++		return;
++	first = start / LKL_EXT_USER_LAYOUT_GRANULE;
++	last = end / LKL_EXT_USER_LAYOUT_GRANULE;
++	if (mm) {
++		(void)lkl_ext_user_dirty_mm(mm, file, first, last,
++			&budget, false, &next);
++		return;
++	}
++	xa_for_each(&lkl_ext_user_projection_pins, id, member) {
++		if (!mmget_not_zero(member))
++			continue;
++		(void)lkl_ext_user_dirty_mm(member, file, first, last,
++			&budget, false, &next);
++		mmput(member);
++	}
++}
++
++static void lkl_ext_user_dirty_workfn(struct work_struct *work)
++{
++	struct mm_struct *mm;
++	unsigned long id, next = 0;
++	unsigned int budget = 1024;
++
++	(void)work;
++	xa_for_each_start(&lkl_ext_user_projection_pins, id, mm,
++		lkl_ext_dirty_mm_cursor) {
++		bool exhausted;
++		unsigned long first = id == lkl_ext_dirty_mm_cursor ?
++			lkl_ext_dirty_block_cursor : 0;
++
++		if (!mmget_not_zero(mm))
++			continue;
++		exhausted = lkl_ext_user_dirty_mm(mm, NULL, first, ULONG_MAX,
++			&budget, true, &next);
++		mmput(mm);
++		if (exhausted) {
++			lkl_ext_dirty_mm_cursor = id;
++			lkl_ext_dirty_block_cursor = next;
++			goto reschedule;
++		}
++	}
++	lkl_ext_dirty_mm_cursor = 0;
++	lkl_ext_dirty_block_cursor = 0;
++reschedule:
++	schedule_delayed_work(&lkl_ext_user_dirty_work, 5 * HZ);
++}
+ 
+ /*
+  * The projection pin must not postpone Linux VMA/file teardown past zombie
+@@ -135,4 +247,5 @@ bool lkl_ext_user_mmput_projection(struct mm_struct *mm, bool asynchronous)
+ 		return true;
+ 	}
++	lkl_ext_user_mark_shared_dirty(mm, NULL, 0, ULONG_MAX);
+ 	error = context->vmspace && lkl_ext_user_projection_ops ?
+ 		lkl_ext_user_projection_ops->release(context->vmspace, context->id) : 0;
+@@ -474,6 +587,8 @@ int lkl_ext_user_pin_shared_file_block(struct mm_struct *mm,
+ unlock:
+ 	mutex_unlock(&context->blocks_mutex);
+ release:
++	if (!error)
++		schedule_delayed_work(&lkl_ext_user_dirty_work, 5 * HZ);
+ 	for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; i++)
+ 		if (pages[i])
+ 			put_page(pages[i]);
+diff --git a/mm/rmap.c b/mm/rmap.c
+--- a/mm/rmap.c
++++ b/mm/rmap.c
+@@ -1131,38 +1131,5 @@ int folio_mkclean(struct folio *folio)
+ }
+ EXPORT_SYMBOL_GPL(folio_mkclean);
+ 
+-#ifdef CONFIG_LKL_EXT_USER
+-static bool lkl_ext_user_writable_shared_one(struct folio *folio,
+-		struct vm_area_struct *vma, unsigned long address, void *arg)
+-{
+-	DEFINE_FOLIO_VMA_WALK(pvmw, folio, vma, address, PVMW_SYNC);
+-	bool *mapped = arg;
+-
+-	if (!lkl_ext_user_mm_managed(vma->vm_mm) ||
+-	    (vma->vm_flags & (VM_SHARED | VM_WRITE)) !=
+-			(VM_SHARED | VM_WRITE))
+-		return true;
+-	if (page_vma_mapped_walk(&pvmw)) {
+-		*mapped = true;
+-		page_vma_mapped_walk_done(&pvmw);
+-		return false;
+-	}
+-	return true;
+-}
+-
+-bool lkl_ext_user_folio_writable_shared(struct folio *folio)
+-{
+-	bool mapped = false;
+-	struct rmap_walk_control rwc = {
+-		.arg = &mapped,
+-		.rmap_one = lkl_ext_user_writable_shared_one,
+-	};
+-
+-	if (folio_mapped(folio) && folio_mapping(folio))
+-		rmap_walk(folio, &rwc);
+-	return mapped;
+-}
+-#endif
+-
+ /**
+  * pfn_mkclean_range - Cleans the PTEs (including PMDs) mapped with range of
+diff --git a/include/linux/rmap.h b/include/linux/rmap.h
+--- a/include/linux/rmap.h
++++ b/include/linux/rmap.h
+@@ -743,7 +743,4 @@ unsigned long page_address_in_vma(struct page *, struct vm_area_struct *);
+ int folio_mkclean(struct folio *);
+-#ifdef CONFIG_LKL_EXT_USER
+-bool lkl_ext_user_folio_writable_shared(struct folio *folio);
+-#endif
+ 
+ int pfn_mkclean_range(unsigned long pfn, unsigned long nr_pages, pgoff_t pgoff,
+ 		      struct vm_area_struct *vma);

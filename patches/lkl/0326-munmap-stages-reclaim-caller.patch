@@ -1,0 +1,235 @@
+diff --git a/arch/lkl/include/asm/cpu_acct.h b/arch/lkl/include/asm/cpu_acct.h
+index 69cba38..ec1a5c0 100644
+--- a/arch/lkl/include/asm/cpu_acct.h
++++ b/arch/lkl/include/asm/cpu_acct.h
+@@ -271,9 +271,30 @@ enum lkl_cpu_acct_phase {
+ 					 * (wall: slept; aux: waiters) */
+ 	LKL_CPU_ACCT_PH_CLONE_QALLOC,	/* fork: anonymous quartet allocation
+ 					 * (aux: 0) */
++	/* patch 0326: munmap / VMA-removal stages of managed mms (also run for
++	 * MAP_FIXED replacement and exec through vms_*) */
++	LKL_CPU_ACCT_PH_MUNMAP_TOTAL,	/* __vm_munmap incl. lock wait (aux: host
++					 * project calls made inside) */
++	LKL_CPU_ACCT_PH_MUNMAP_LOCK,	/* mmap_write_lock_killable wait */
++	LKL_CPU_ACCT_PH_MUNMAP_GATHER,	/* vms_gather_munmap_vmas: prepare_unmap
++					 * (host), split, detach */
++	LKL_CPU_ACCT_PH_MUNMAP_ZAP,	/* unmap_vmas incl. notifier START
++					 * (aux: pages) */
++	LKL_CPU_ACCT_PH_MUNMAP_PGTABLES, /* free_pgtables */
++	LKL_CPU_ACCT_PH_MUNMAP_TLBFINISH, /* tlb_finish_mmu: notifier END,
++					 * flush, block_reconcile */
++	LKL_CPU_ACCT_PH_MUNMAP_REMOVE,	/* remove_vma loop (aux: vmas) */
++	LKL_CPU_ACCT_PH_MUNMAP_HOSTOPS,	/* host project ops made inside one
++					 * munmap (wall: their time, aux: calls) */
++	/* direct reclaim by caller class (patch 0326); aux = the caller's
++	 * accounting key (syscall number, 512 fault, 514 kthread) */
++	LKL_CPU_ACCT_PH_RECLAIM_SYSCALL,
++	LKL_CPU_ACCT_PH_RECLAIM_FAULT,
++	LKL_CPU_ACCT_PH_RECLAIM_KTHREAD,
++	LKL_CPU_ACCT_PH_RECLAIM_OTHER,
+ 	LKL_CPU_ACCT_PH_COUNT
+ };
+-#define LKL_CPU_ACCT_PH_SLOTS 48
++#define LKL_CPU_ACCT_PH_SLOTS 64
+ struct lkl_cpu_acct_phases {
+ 	u64 version;
+ 	u64 count[LKL_CPU_ACCT_PH_SLOTS];
+@@ -459,6 +480,7 @@ void lkl_cpu_acct_ph_add(unsigned int ph, u64 wall, u64 off);
+ void lkl_cpu_acct_ph_add_aux(unsigned int ph, u64 wall, u64 off, u64 aux);
+ /* Current cumulative count and wall cycles of a phase (for deltas). */
+ void lkl_cpu_acct_ph_get(unsigned int ph, u64 *count, u64 *wall);
++void lkl_cpu_acct_ph_add_caller(unsigned int ph_base, u64 wall);
+ /* PTEs installed by set_ptes() in managed mms, cumulative (plain adds). */
+ extern u64 lkl_cpu_acct_pte_total;
+ /*
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+index ea427b1..d54484b 100644
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -399,6 +399,17 @@ void lkl_cpu_acct_ph_add_aux(unsigned int ph, u64 wall, u64 off, u64 aux)
+ 	}
+ }
+ 
++/* Direct reclaim and similar: file under the class of the running task. */
++void lkl_cpu_acct_ph_add_caller(unsigned int ph_base, u64 wall)
++{
++	unsigned int key = lkl_cpu_acct_task_key(current);
++	unsigned int cls = key < LKL_CPU_ACCT_KEY_FAULT ? 0 :
++		key == LKL_CPU_ACCT_KEY_FAULT ? 1 :
++		key == LKL_CPU_ACCT_KEY_KTHREAD ? 2 : 3;
++
++	lkl_cpu_acct_ph_add_aux(ph_base + cls, wall, 0, key);
++}
++
+ void lkl_cpu_acct_ph_get(unsigned int ph, u64 *count, u64 *wall)
+ {
+ 	*count = ph < LKL_CPU_ACCT_PH_SLOTS ? cpu_acct_phases.count[ph] : 0;
+diff --git a/mm/mmap.c b/mm/mmap.c
+index 24f23e1..05132d8 100644
+--- a/mm/mmap.c
++++ b/mm/mmap.c
+@@ -1736,15 +1736,34 @@ static int __vm_munmap(unsigned long start, size_t len, bool unlock)
+ 	struct mm_struct *mm = current->mm;
+ 	LIST_HEAD(uf);
+ 	VMA_ITERATOR(vmi, mm, start);
++	bool acct = lkl_ext_user_mm_managed(mm);
++	u64 acct_t = 0, acct_o = 0, acct_lock, c0 = 0, w0 = 0, c1, w1;
+ 
++	if (acct) {
++		LKL_ACCT_PH_BEGIN(acct_t, acct_o);
++		lkl_cpu_acct_ph_get(LKL_CPU_ACCT_PH_OP_PROJECT, &c0, &w0);
++	}
++	acct_lock = acct_t;
+ 	if (mmap_write_lock_killable(mm))
+ 		return -EINTR;
++	if (acct)
++		lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_MUNMAP_LOCK,
++				    lkl_cpu_acct_tsc() - acct_lock, 0);
+ 
+ 	ret = do_vmi_munmap(&vmi, mm, start, len, &uf, unlock);
+ 	if (ret || !unlock)
+ 		mmap_write_unlock(mm);
+ 
+ 	userfaultfd_unmap_complete(mm, &uf);
++	if (acct) {
++		lkl_cpu_acct_ph_get(LKL_CPU_ACCT_PH_OP_PROJECT, &c1, &w1);
++		lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_MUNMAP_TOTAL,
++			lkl_cpu_acct_tsc() - acct_t,
++			lkl_cpu_acct_off_total() - acct_o, c1 - c0);
++		if (c1 != c0)
++			lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_MUNMAP_HOSTOPS,
++				w1 - w0, 0, c1 - c0);
++	}
+ 	return ret;
+ }
+ 
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index 7a73f12..87d8d7c 100644
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -4219,6 +4219,8 @@ check_retry_cpuset(int cpuset_mems_cookie, struct alloc_context *ac)
+ 							 __VA_ARGS__); \
+ 	lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_ALLOC_RECLAIM, \
+ 		lkl_cpu_acct_tsc() - _t0, 0, (order)); \
++	lkl_cpu_acct_ph_add_caller(LKL_CPU_ACCT_PH_RECLAIM_SYSCALL, \
++		lkl_cpu_acct_tsc() - _t0); \
+ 	_p; })
+ #endif
+ 
+diff --git a/mm/vma.c b/mm/vma.c
+index 930a951..51be453 100644
+--- a/mm/vma.c
++++ b/mm/vma.c
+@@ -8,6 +8,7 @@
+ #include "vma.h"
+ #ifdef CONFIG_LKL_EXT_USER
+ #include <asm/ext_user_mm.h>
++#include <asm/cpu_acct.h>
+ #endif
+ 
+ static inline bool is_mergeable_vma(struct vma_merge_struct *vmg, bool merge_next)
+@@ -1083,26 +1084,45 @@ static inline void vms_clear_ptes(struct vma_munmap_struct *vms,
+ 		    struct ma_state *mas_detach, bool mm_wr_locked)
+ {
+ 	struct mmu_gather tlb;
++	bool acct;
++	u64 acct_t = 0, acct_o = 0;
+ 
+ 	if (!vms->clear_ptes) /* Nothing to do */
+ 		return;
+ 
++	acct = lkl_ext_user_mm_managed(vms->vma->vm_mm);
+ 	/*
+ 	 * We can free page tables without write-locking mmap_lock because VMAs
+ 	 * were isolated before we downgraded mmap_lock.
+ 	 */
++
+ 	mas_set(mas_detach, 1);
+ 	lru_add_drain();
+ 	tlb_gather_mmu(&tlb, vms->vma->vm_mm);
+ 	update_hiwater_rss(vms->vma->vm_mm);
++	if (acct)
++		LKL_ACCT_PH_BEGIN(acct_t, acct_o);
+ 	unmap_vmas(&tlb, mas_detach, vms->vma, vms->start, vms->end,
+ 		   vms->vma_count, mm_wr_locked);
++	if (acct) {
++		u64 _now = lkl_cpu_acct_tsc();
++
++		lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_MUNMAP_ZAP, _now - acct_t,
++					lkl_cpu_acct_off_total() - acct_o,
++					vms->nr_pages);
++		acct_t = _now;
++		acct_o = lkl_cpu_acct_off_total();
++	}
+ 
+ 	mas_set(mas_detach, 1);
+ 	/* start and end may be different if there is no prev or next vma. */
+ 	free_pgtables(&tlb, mas_detach, vms->vma, vms->unmap_start,
+ 		      vms->unmap_end, mm_wr_locked);
++	if (acct)
++		LKL_ACCT_PH_LAP(LKL_CPU_ACCT_PH_MUNMAP_PGTABLES, acct_t, acct_o);
+ 	tlb_finish_mmu(&tlb);
++	if (acct)
++		LKL_ACCT_PH_LAP(LKL_CPU_ACCT_PH_MUNMAP_TLBFINISH, acct_t, acct_o);
+ 	vms->clear_ptes = false;
+ }
+ 
+@@ -1158,9 +1178,20 @@ void vms_complete_munmap_vmas(struct vma_munmap_struct *vms,
+ 	mm->data_vm -= vms->data_vm;
+ 
+ 	/* Remove and clean up vmas */
+-	mas_set(mas_detach, 0);
+-	mas_for_each(mas_detach, vma, ULONG_MAX)
+-		remove_vma(vma, /* unreachable = */ false);
++	{
++		bool acct = lkl_ext_user_mm_managed(mm);
++		u64 acct_t = acct ? lkl_cpu_acct_tsc() : 0;
++		u64 acct_o = acct ? lkl_cpu_acct_off_total() : 0;
++
++		mas_set(mas_detach, 0);
++		mas_for_each(mas_detach, vma, ULONG_MAX)
++			remove_vma(vma, /* unreachable = */ false);
++		if (acct)
++			lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_MUNMAP_REMOVE,
++				lkl_cpu_acct_tsc() - acct_t,
++				lkl_cpu_acct_off_total() - acct_o,
++				vms->vma_count);
++	}
+ 
+ 	vm_unacct_memory(vms->nr_accounted);
+ 	validate_mm(mm);
+@@ -1186,8 +1217,15 @@ int vms_gather_munmap_vmas(struct vma_munmap_struct *vms,
+ 	struct vm_area_struct *next = NULL;
+ 	int error;
+ #ifdef CONFIG_LKL_EXT_USER
++	bool acct = lkl_ext_user_mm_managed(vms->vma->vm_mm);
++	u64 acct_t = 0, acct_o = 0;
++
++	if (acct)
++		LKL_ACCT_PH_BEGIN(acct_t, acct_o);
+ 	error = lkl_ext_user_prepare_unmap(vms->vma->vm_mm, vms->start,
+ 					   vms->end);
++	if (acct)
++		LKL_ACCT_PH_LAP(LKL_CPU_ACCT_PH_MUNMAP_GATHER, acct_t, acct_o);
+ 	if (error)
+ 		return error;
+ #endif
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index d98ab61..df912c8 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -436,10 +436,13 @@ int lkl_cpu_acct_holdhist_snapshot(struct lkl_cpu_acct_holdhist *out);
+  * 40 kthread_courtesy (kernel thread slept at cond_resched so blocked lease
+  * waiters could enter; wall = slept, aux = waiters; 0322)
+  * 41 clone_qalloc (fork: anonymous quartet allocation)
++ * 42 munmap_total 43 munmap_lock 44 munmap_gather 45 munmap_zap
++ * 46 munmap_pgtables 47 munmap_tlbfinish 48 munmap_remove 49 munmap_hostops
++ * 50-53 reclaim_syscall/fault/kthread/other (aux = caller key; 0326)
+  * (0314/0318: native page-fault, clone and page-cache fault stages).  Host ops (12..16) are
+  * synchronous host calls made with the lease held.
+  */
+-#define LKL_CPU_ACCT_PH_SLOTS 48
++#define LKL_CPU_ACCT_PH_SLOTS 64
+ struct lkl_cpu_acct_phases {
+ 	uint64_t version;	/* 1 */
+ 	uint64_t count[LKL_CPU_ACCT_PH_SLOTS];

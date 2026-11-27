@@ -1,0 +1,44 @@
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -4390,9 +4390,15 @@
+  * their Linux PTEs: reclaim cannot replace a verified resident page with an
+  * I/O miss. An incomplete, busy, or unrepresentable quartet remains lazy.
+  */
++/* Quartets one prefetch call may project: a huge executable mapping (a
++ * 50 MB browser/library text segment) must not be projected in one call under
++ * the CPU lease; the rest stays lazy and fault-around fills it on demand. */
++#define LKL_EXT_USER_PREFETCH_QUARTETS 128U
++
+ void lkl_ext_user_prefetch_exec(struct mm_struct *mm,
+ 	unsigned long start, unsigned long end)
+ {
++	unsigned int budget = LKL_EXT_USER_PREFETCH_QUARTETS;
+ 	struct lkl_ext_mm *context = mm->context.ext_user;
+ 	struct lkl_ext_user_projection *ops = NULL;
+ 	VMA_ITERATOR(vmi, mm, start);
+@@ -4409,6 +4415,8 @@
+ 		struct address_space *mapping;
+ 		unsigned long base, limit;
+ 
++		if (!budget)
++			break;
+ 		if (!vma->vm_file || !(vma->vm_flags & VM_EXEC) ||
+ 		    (vma->vm_flags & (VM_WRITE | VM_IO | VM_PFNMAP |
+ 			VM_UFFD_MISSING | VM_UFFD_WP | VM_UFFD_MINOR)) ||
+@@ -4419,7 +4427,7 @@
+ 			LKL_EXT_USER_LAYOUT_GRANULE);
+ 		limit = lkl_ext_user_populatable_end(vma,
+ 			min(end, vma->vm_end));
+-		while (base < limit &&
++		while (base < limit && budget &&
+ 		       limit - base >= LKL_EXT_USER_LAYOUT_GRANULE) {
+ 			struct folio *folios[LKL_EXT_USER_ANON_QUARTET_PAGES] = {};
+ 			struct lkl_ext_user_projection quartet[
+@@ -4434,6 +4442,7 @@
+ 			    lkl_ext_user_block_key(base))) ==
+ 			    GENMASK(LKL_EXT_USER_ANON_QUARTET_PAGES - 1, 0))
+ 				goto next;
++			--budget;
+ 			for (slot = 0; slot < LKL_EXT_USER_ANON_QUARTET_PAGES;
+ 			     ++slot) {
+ 				struct folio *folio = filemap_get_folio(mapping,

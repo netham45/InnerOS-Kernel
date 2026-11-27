@@ -1,0 +1,18 @@
+diff --git a/arch/lkl/kernel/ext_user/signal.c b/arch/lkl/kernel/ext_user/signal.c
+--- a/arch/lkl/kernel/ext_user/signal.c
++++ b/arch/lkl/kernel/ext_user/signal.c
+@@ -478,6 +478,14 @@ static void lkl_ext_user_do_signal(struct lkl_external_task *task,
+ 		return;
+ 	}
+ 	memcpy(regs, ptregs, sizeof(*ptregs));
++	/* PID 1's fatal handler forks and freezes before userspace can report
++	 * the originating signal. Capture the actual dequeued Linux siginfo,
++	 * including signals raised without a native guest fault event.
++	 */
++	if (task_pid_nr(current) == 1)
++		pr_emerg("ext_user_pid1_signal signo=%d code=%d addr=%px rip=%px rsp=%px\n",
++			 ksig.sig, ksig.info.si_code, ksig.info.si_addr,
++			 (void *)regs->rip, (void *)regs->rsp);
+ 	if (current->thread.fault.pending &&
+ 	    current->thread.fault.signal == ksig.sig)
+ 		current->thread.fault.pending = false;

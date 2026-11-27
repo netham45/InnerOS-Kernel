@@ -1,0 +1,766 @@
+diff --git a/arch/lkl/include/asm/ext_user_mm.h b/arch/lkl/include/asm/ext_user_mm.h
+--- a/arch/lkl/include/asm/ext_user_mm.h
++++ b/arch/lkl/include/asm/ext_user_mm.h
+@@ -44,7 +44,8 @@
+ struct lkl_ext_user_block *lkl_ext_user_block_prepare(struct mm_struct *mm,
+ 		unsigned long address, struct page **page, bool fresh,
+ 		bool noretry);
+-void lkl_ext_user_block_copy_ghosts(struct lkl_ext_user_block *block);
++void lkl_ext_user_block_copy_ghosts(struct mm_struct *mm,
++				    struct lkl_ext_user_block *block);
+ int lkl_ext_user_block_commit(struct lkl_ext_user_block *block);
+ struct lkl_ext_user_block *lkl_ext_user_block_find(struct mm_struct *mm,
+ 						   unsigned long address);
+@@ -92,6 +93,8 @@
+ 			    const void *from, unsigned long size);
+ int lkl_ext_user_project_mm_range(struct mm_struct *mm,
+ 				  unsigned long start, unsigned long end);
++void lkl_ext_user_mmap_revoke_edges(struct mm_struct *mm,
++	unsigned long start, unsigned long end);
+ int lkl_ext_user_invalidate_file_write(struct address_space *mapping,
+ 				       loff_t offset, size_t length);
+ void lkl_ext_user_ghost_census_oom(void);
+diff --git a/arch/lkl/kernel/ext_user/entry.c b/arch/lkl/kernel/ext_user/entry.c
+--- a/arch/lkl/kernel/ext_user/entry.c
++++ b/arch/lkl/kernel/ext_user/entry.c
+@@ -490,18 +490,36 @@
+ 	 */
+ 	if (task->mm && lkl_ext_user_mm_managed(task->mm)) {
+ 		ret = lkl_ext_user_drain_translation_releases(task->mm);
+-		if (ret)
++		if (ret) {
++			if (ret == -EIO)
++				pr_emerg("ext_user_diag stage=finish_drain pid=%d syscall=%lu syscall_result=%ld error=%d\n",
++					task_pid_vnr(task),
++					(unsigned long)task->thread.regs.orig_ax,
++					(long)task->thread.regs.ax, ret);
+ 			return ret;
++		}
+ 	}
+ 	if (lkl_external_task_finish_wait_cancel(handle))
+ 		return -ECANCELED;
+ 	lkl_ext_regs_from_pt(regs, &task->thread.regs, &task->thread);
+ 	action = lkl_ext_user_post_syscall(handle, regs);
+-	if (action)
++	if (action) {
++		if (action == -EIO)
++			pr_emerg("ext_user_diag stage=finish_post_syscall pid=%d syscall=%lu syscall_result=%ld action=%ld\n",
++				task_pid_vnr(task),
++				(unsigned long)task->thread.regs.orig_ax,
++				(long)task->thread.regs.ax, action);
+ 		return action;
++	}
+ 	ret = lkl_ext_user_exit_to_user(handle, regs);
+-	if (ret)
+-		return ret;
++	if (ret) {
++		if (ret == -EIO)
++			pr_emerg("ext_user_diag stage=finish_exit_to_user pid=%d syscall=%lu syscall_result=%ld error=%d\n",
++				task_pid_vnr(task),
++				(unsigned long)task->thread.regs.orig_ax,
++				(long)task->thread.regs.ax, ret);
++		return ret;
++	}
+ 	lkl_ext_regs_to_pt(&task->thread.regs, regs);
+ 	lkl_ext_regs_from_pt(regs, &task->thread.regs, &task->thread);
+ 	return task->thread.lifecycle_pending ? task->thread.lifecycle.action :
+@@ -603,10 +621,18 @@
+ 	if (!handle || !regs)
+ 		return -EINVAL;
+ 	ret = lkl_ext_user_begin(handle);
+-	if (ret)
+-		return ret;
++	if (ret) {
++		if (ret == -EIO)
++			pr_emerg("ext_user_diag stage=syscall_begin pid=%d syscall=%llu error=%ld\n",
++				task_pid_vnr(current),
++				(unsigned long long)regs->rax, ret);
++		return ret;
++	}
+ 	ret = lkl_ext_run(handle, regs, true);
+ 	lkl_ext_user_end(handle);
++	if (ret == -EIO)
++		pr_emerg("ext_user_diag stage=syscall_result pid=%d return_rax=%llu error=%ld\n",
++			task_pid_vnr(current), (unsigned long long)regs->rax, ret);
+ 	return ret;
+ }
+ 
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -126,6 +126,7 @@
+ 	spinlock_t state_lock;
+ 	unsigned int mapped;
+ 	unsigned int pinned;
++	unsigned int stale_ghosts;
+ 	unsigned int moving;
+ 	bool shared_file;
+ 	bool published;
+@@ -156,6 +157,8 @@
+ static bool lkl_ext_user_first_exec;
+ static int lkl_ext_user_block_reconcile(struct mm_struct *mm,
+ 	unsigned long start, unsigned long end);
++static int lkl_ext_user_populate_block(struct mm_struct *mm,
++	unsigned long base, unsigned long fault_page, u32 *missing);
+ static int lkl_ext_user_lookup_projection(struct mm_struct *mm,
+ 	unsigned long address, struct lkl_ext_user_projection *operation);
+ static bool lkl_ext_user_ticket_parked(struct mm_struct *mm,
+@@ -680,6 +683,26 @@
+ 		vma_is_special_mapping(vma, &lkl_ext_user_native_mapping);
+ }
+ 
++/* A file VMA may extend past EOF; those slots cannot acquire Linux PTEs. */
++static unsigned long lkl_ext_user_populatable_end(
++	const struct vm_area_struct *vma, unsigned long end)
++{
++	loff_t bytes;
++	u64 pages, available;
++
++	if (!vma_is_accessible(vma) || (vma->vm_flags & (VM_IO | VM_PFNMAP)) ||
++	    lkl_ext_user_unprojected_special_vma(vma))
++		return vma->vm_start;
++	if (!vma->vm_file || !S_ISREG(file_inode(vma->vm_file)->i_mode))
++		return end;
++	bytes = i_size_read(file_inode(vma->vm_file));
++	pages = bytes > 0 ? ((u64)bytes + PAGE_SIZE - 1) >> PAGE_SHIFT : 0;
++	available = pages > vma->vm_pgoff ?
++		min_t(u64, pages - vma->vm_pgoff, vma_pages(vma)) : 0;
++	return min_t(unsigned long, end,
++		vma->vm_start + available * PAGE_SIZE);
++}
++
+ static void lkl_ext_user_log_metadata_refusal(struct mm_struct *mm,
+ 					      unsigned long start,
+ 					      unsigned long end)
+@@ -1246,15 +1269,27 @@
+ 	return error;
+ }
+ 
+-void lkl_ext_user_block_copy_ghosts(struct lkl_ext_user_block *block)
++void lkl_ext_user_block_copy_ghosts(struct mm_struct *mm,
++				    struct lkl_ext_user_block *block)
+ {
+ 	unsigned int i;
+ 
+ 	if (!block->previous)
+ 		return;
+-	for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; i++)
+-		if (block->previous->pinned & BIT(i))
+-			copy_highpage(block->pages[i], block->previous->pages[i]);
++	for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; i++) {
++		unsigned long address = block->address + i * PAGE_SIZE;
++
++		if (!(block->previous->pinned & BIT(i)))
++			continue;
++		/* A VMA now occupies this former ghost. The fresh quartet
++		 * was zero-allocated; copying native-only ghost bytes would
++		 * expose stale data through the new VMA.
++		 */
++		if (block->previous->stale_ghosts & BIT(i) ||
++		    vma_lookup(mm, address))
++			continue;
++		copy_highpage(block->pages[i], block->previous->pages[i]);
++	}
+ }
+ 
+ /* The notifier revoked the old native mapping before its owner is freed. */
+@@ -1274,6 +1309,7 @@
+ 
+ 	spin_lock(&block->state_lock);
+ 	block->mapped |= BIT(bit);
++	block->stale_ghosts &= ~BIT(bit);
+ 	if (block->pinned & BIT(bit)) {
+ 		block->pinned &= ~BIT(bit);
+ 		release = block->pages[bit];
+@@ -1289,6 +1325,7 @@
+ {
+ 	struct lkl_ext_user_block *block;
+ 	unsigned int slot;
++	bool new_ghost = false;
+ 
+ 	if (!lkl_ext_user_mm_managed(mm))
+ 		return;
+@@ -1305,9 +1342,21 @@
+ 		 */
+ 		get_page(page);
+ 		block->pinned |= BIT(slot);
++		/* Fork may still map this page in another mm. Do not zero
++		 * shared storage; force a fresh quartet on reconcile instead.
++		 */
++		if (PageAnon(page) && PageAnonExclusive(page))
++			new_ghost = true;
++		else
++			block->stale_ghosts |= BIT(slot);
+ 	}
+ 	block->mapped &= ~BIT(slot);
+ 	spin_unlock(&block->state_lock);
++	/* This slot no longer has a Linux PTE: do not leak the unmapped
++	 * VMA's old contents through the surviving native owner quartet.
++	 */
++	if (new_ghost)
++		clear_highpage(page);
+ }
+ 
+ void lkl_ext_user_block_unlock(struct lkl_ext_user_block *block)
+@@ -1681,6 +1730,14 @@
+ 	struct lkl_ext_mm *context = mm->context.ext_user;
+ 	void *vmspace;
+ 
++	if (!context || !context->failed)
++		pr_emerg("ext_user_diag stage=fail_mm pid=%d mm_id=%llu caller=%pS error=%d vmspace=%d pending=%u deferred=%u\n",
++			task_pid_vnr(current),
++			context ? (unsigned long long)context->id : 0ULL,
++			(void *)_RET_IP_, error,
++			context && context->vmspace != NULL,
++			context ? context->pending_count : 0,
++			context ? context->deferred_count : 0);
+ 	if (!context)
+ 		return error ? error : -EIO;
+ 	context->failed = true;
+@@ -1858,18 +1915,18 @@
+ 		unsigned int slot = (address - ALIGN_DOWN(address,
+ 			LKL_EXT_USER_LAYOUT_GRANULE)) >> PAGE_SHIFT;
+ 
+-		if (!block || !READ_ONCE(block->mapped)) {
+-			struct vm_area_struct *vma = vma_lookup(mm, address);
+-
+-			/* Owner ghosts belong to a guest quartet while a partial
+-			 * CODE overwrite retires its grant. Ownerless special
+-			 * holes must not emit a native RESERVE.
+-			 */
+-			if (vma && lkl_ext_user_unprojected_special_vma(vma))
+-				return -EFAULT;
+-		}
+-
+-		if (block && READ_ONCE(block->mapped)) {
++		struct vm_area_struct *vma = vma_lookup(mm, address);
++
++		if (vma && lkl_ext_user_unprojected_special_vma(vma))
++			return -EFAULT;
++		/* A populatable slot must acquire a Linux PTE before native
++		 * projection. An UNMAP inside this owner would reserve the
++		 * entire native page, including its already-present slots.
++		 */
++		if (vma && address < lkl_ext_user_populatable_end(vma,
++							  address + PAGE_SIZE))
++			return -EAGAIN;
++		if (block) {
+ 			*op = (struct lkl_ext_user_projection) {
+ 				.kind = LKL_EXT_USER_PROJECT_MAP,
+ 				.address = address, .length = PAGE_SIZE,
+@@ -2439,9 +2496,19 @@
+ 	    current_thread_info()->ext_migration_ticket &&
+ 	    !current_thread_info()->ext_migration_ticket->reconciling)
+ 		return lkl_ext_user_migration_park(range->mm, start, end);
+-	/* rmap migration may call us without mmap_lock. The native projection
+-	 * must be revoked before PTE mutation; conservatively retire code too.
++	/* rmap migration may call us without mmap_lock. Revoke the complete
++	 * native quartet before PTE mutation, retiring executable content too.
++	 * A subpage UNMAP must also clear neighboring projected-slot ledger bits
++	 * before the host translation barrier is closed.
+ 	 */
++	if (lkl_ext_user_block_exists(range->mm,
++				    ALIGN_DOWN(start,
++					       LKL_EXT_USER_LAYOUT_GRANULE)))
++		start = ALIGN_DOWN(start, LKL_EXT_USER_LAYOUT_GRANULE);
++	if (lkl_ext_user_block_exists(range->mm,
++				    ALIGN_DOWN(end - 1,
++					       LKL_EXT_USER_LAYOUT_GRANULE)))
++		end = ALIGN(end, LKL_EXT_USER_LAYOUT_GRANULE);
+ 	operation = (struct lkl_ext_user_projection) {
+ 		.kind = LKL_EXT_USER_PROJECT_UNMAP,
+ 		.flags = LKL_EXT_USER_PROJECT_INVALIDATION_OPEN |
+@@ -2482,13 +2549,21 @@
+ 	    lkl_ext_user_ticket_parked(range->mm, start))
+ 		return;
+ 	error = lkl_ext_user_flush_mm(range->mm);
+-	if (!error)
+-		error = lkl_ext_user_block_reconcile(range->mm, start, end);
+-	if (!error && !lkl_ext_user_range_preserves_frames(range))
++	if (error)
++		goto fail;
++	error = lkl_ext_user_block_reconcile(range->mm, start, end);
++	if (error)
++		goto fail;
++	if (!lkl_ext_user_range_preserves_frames(range))
+ 		error = lkl_ext_user_projection_ops->translation_invalidate_end(
+ 			context->vmspace, context->id, start, end - start);
+-	if (error)
+-		(void)lkl_ext_user_fail_mm(range->mm, error);
++	if (!error)
++		return;
++fail:
++	pr_emerg("ext_user_diag stage=notifier_end pid=%d mm_id=%llu event=%u start=%#lx end=%#lx error=%d failed=%d\n",
++		task_pid_vnr(current), (unsigned long long)context->id,
++		(unsigned int)range->event, start, end, error, context->failed);
++	(void)lkl_ext_user_fail_mm(range->mm, error);
+ }
+ 
+ static void lkl_ext_user_release_notifier(struct mmu_notifier *mn,
+@@ -3017,6 +3092,11 @@
+ 	 * surviving special VMA; its fixed-size queue dies with the mm.
+ 	 */
+ 	if (context->dying || context->failed) {
++		if (context->failed)
++			pr_emerg("ext_user_diag stage=drain_failed pid=%d mm_id=%llu deferred=%u dying=%d\n",
++				task_pid_vnr(current),
++				(unsigned long long)context->id,
++				context->deferred_count, context->dying);
+ 		context->deferred_count = 0;
+ 		return context->failed ? -EIO : 0;
+ 	}
+@@ -3028,6 +3108,12 @@
+ 			&lkl_ext_user_translation_mapping, false);
+ 
+ 		if (error) {
++			pr_emerg("ext_user_diag stage=drain_release pid=%d mm_id=%llu index=%u start=%#llx end=%#llx error=%d failed=%d\n",
++				task_pid_vnr(current),
++				(unsigned long long)context->id, i,
++				(unsigned long long)range->start,
++				(unsigned long long)range->end,
++				error, context->failed);
+ 			context->deferred_count = 0;
+ 			return lkl_ext_user_fail_mm(mm, error);
+ 		}
+@@ -3160,8 +3246,13 @@
+ 	int error;
+ 
+ retry:
+-	if (!context || !context->vmspace || context->failed || context->dying)
++	if (!context || !context->vmspace || context->failed || context->dying) {
++		if (context && context->failed)
++			pr_emerg("ext_user_diag stage=lookup_failed pid=%d mm_id=%llu address=%#lx\n",
++				task_pid_vnr(current),
++				(unsigned long long)context->id, address);
+ 		return context && context->failed ? -EIO : -ENODEV;
++	}
+ 	pgd = pgd_offset(mm, address);
+ 	if (pgd_none(*pgd) || pgd_bad(*pgd))
+ 		goto no_pte;
+@@ -3345,12 +3436,75 @@
+ 	return false;
+ }
+ 
++/* A transiently absent Linux PTE can be repopulated only by a later native
++ * fault, after the notifier's PTE mutation/mmap write lock has completed.
++ * Retain quartet owner pins while revoking the entire native page.
++ */
++static int lkl_ext_user_revoke_block(struct mm_struct *mm, unsigned long base)
++{
++	struct lkl_ext_mm *context = mm->context.ext_user;
++	struct lkl_ext_user_projection op = {
++		.kind = LKL_EXT_USER_PROJECT_UNMAP,
++		.flags = LKL_EXT_USER_PROJECT_EXEC_CONTENT,
++		.address = base,
++		.length = LKL_EXT_USER_LAYOUT_GRANULE,
++		.mm_id = context->id,
++	};
++	int error = lkl_ext_user_flush_mm(mm);
++
++	return error ? error : lkl_ext_user_project_ops(mm, &op, 1);
++}
++
++
+ static int lkl_ext_user_block_reconcile(struct mm_struct *mm,
+ 	unsigned long start, unsigned long end)
+ {
+ 	struct lkl_ext_mm *context = mm->context.ext_user;
+ 	unsigned long base = ALIGN_DOWN(start, LKL_EXT_USER_LAYOUT_GRANULE);
+ 	int error = 0;
++	unsigned long cursor;
++
++	/* Rehome changed Linux PTEs before publishing the native quartet.
++	 * The copier takes blocks_mutex itself and invalidates through this
++	 * notifier, so never invoke it while holding that mutex.
++	 */
++	for (cursor = base; cursor < end;) {
++		struct lkl_ext_user_block *block =
++			lkl_ext_user_block_find(mm, cursor);
++
++		if (block && READ_ONCE(block->mapped)) {
++			bool deferred;
++
++			error = READ_ONCE(block->stale_ghosts) ?
++				lkl_ext_user_rehome_block_noretry(mm, cursor) :
++				lkl_ext_user_rehome_block(mm, cursor);
++			deferred = error == -EAGAIN;
++			if (deferred)
++				error = lkl_ext_user_revoke_block(mm, cursor);
++			if (error) {
++				pr_emerg("ext_user_diag stage=reconcile_rehome pid=%d mm_id=%llu address=%#lx error=%d stale=%d\n",
++					task_pid_vnr(current),
++					(unsigned long long)context->id, cursor,
++					error, READ_ONCE(block->stale_ghosts));
++				return error;
++			}
++			block = lkl_ext_user_block_find(mm, cursor);
++			/* A shared file owner cannot be copied into a private
++			 * quartet. Refuse stale ghosts rather than changing the
++			 * page-cache contents visible to another mm.
++			 */
++			if (block && READ_ONCE(block->stale_ghosts) &&
++			    !deferred) {
++				pr_emerg("ext_user_diag stage=reconcile_stale pid=%d mm_id=%llu address=%#lx\n",
++					task_pid_vnr(current),
++					(unsigned long long)context->id, cursor);
++				return -EFAULT;
++			}
++		}
++		if (cursor > ULONG_MAX - LKL_EXT_USER_LAYOUT_GRANULE)
++			break;
++		cursor += LKL_EXT_USER_LAYOUT_GRANULE;
++	}
+ 
+ 	mutex_lock(&context->blocks_mutex);
+ 	while (base < end) {
+@@ -3386,11 +3540,16 @@
+ 			}
+ 			goto next;
+ 		}
++		/* A failed rehome has already revoked this owner's projection.
++		 * Never republish a ghost from stale backing in this callback.
++		 */
++		if (block && READ_ONCE(block->stale_ghosts))
++			goto next;
+ 		/* A cold Linux PTE is not a reason to create a native mapping.
+ 		 * Keep migration/protection reconcile scoped to committed slots.
+ 		 */
+-		if (!xa_load(&context->projected,
+-			       lkl_ext_user_block_key(base)))
++		if (!block && !xa_load(&context->projected,
++				       lkl_ext_user_block_key(base)))
+ 			goto next;
+ 		/* Preserve the previous per-slot lookup, but publish the entire
+ 		 * range in projection batches rather than one host call per block.
+@@ -3404,13 +3563,33 @@
+ 				error = 0;
+ 				continue;
+ 			}
+-			if (error)
++			if (error == -EAGAIN) {
++				/* A zapped PTE inside an existing VMA is expected
++				 * while a notifier runs. Revoke the whole native
++				 * page; never publish a partial owner UNMAP or
++				 * poison the mm for this temporary absence.
++				 */
++				error = lkl_ext_user_revoke_block(mm, base);
++				if (error)
++					break;
++				goto next;
++			}
++			if (error) {
++				pr_emerg("ext_user_diag stage=reconcile_lookup pid=%d mm_id=%llu address=%#lx error=%d owner=%d mapped=%d\n",
++					task_pid_vnr(current),
++					(unsigned long long)context->id,
++					base + i * PAGE_SIZE, error, block != NULL,
++					block && READ_ONCE(block->mapped));
+ 				break;
++			}
+ 			if (op.kind == LKL_EXT_USER_PROJECT_MAP && changed &&
+ 			    (changed->preserved & BIT(i)))
+ 				op.flags |= LKL_EXT_USER_PROJECT_CONTENT_PRESERVED;
+ 			lkl_ext_user_projection_append(mm, op);
+ 			if (context->failed) {
++				pr_emerg("ext_user_diag stage=reconcile_failed pid=%d mm_id=%llu address=%#lx slot=%u\n",
++					task_pid_vnr(current),
++					(unsigned long long)context->id, base, i);
+ 				error = -EIO;
+ 				break;
+ 			}
+@@ -3426,6 +3605,76 @@
+ 		error = lkl_ext_user_flush_mm(mm);
+ 	mutex_unlock(&context->blocks_mutex);
+ 	return error;
++}
++
++/* A new VMA can occupy an owner ghost without causing a native fault.
++ * Revoke the two edge quartets as complete native pages; the next native
++ * fault fills every accessible VMA slot after mmap_write_lock is released.
++ * Never fault in pages or rehome from mmap_region's write-locked context.
++ */
++void lkl_ext_user_mmap_revoke_edges(struct mm_struct *mm,
++	unsigned long start, unsigned long end)
++{
++	struct lkl_ext_user_projection unmaps[2];
++	struct lkl_ext_mm *context;
++	unsigned long first, last;
++	unsigned int count = 0;
++	int error;
++
++	if (!lkl_ext_user_mm_managed(mm) || end <= start)
++		return;
++	context = mm->context.ext_user;
++	if (!context->vmspace || context->failed)
++		return;
++	first = ALIGN_DOWN(start, LKL_EXT_USER_LAYOUT_GRANULE);
++	last = ALIGN_DOWN(end - 1, LKL_EXT_USER_LAYOUT_GRANULE);
++	if (lkl_ext_user_block_exists(mm, first))
++		unmaps[count++] = (struct lkl_ext_user_projection) {
++			.kind = LKL_EXT_USER_PROJECT_UNMAP,
++			.flags = LKL_EXT_USER_PROJECT_EXEC_CONTENT,
++			.address = first,
++			.length = LKL_EXT_USER_LAYOUT_GRANULE,
++			.mm_id = context->id,
++		};
++	if (last != first && lkl_ext_user_block_exists(mm, last))
++		unmaps[count++] = (struct lkl_ext_user_projection) {
++			.kind = LKL_EXT_USER_PROJECT_UNMAP,
++			.flags = LKL_EXT_USER_PROJECT_EXEC_CONTENT,
++			.address = last,
++			.length = LKL_EXT_USER_LAYOUT_GRANULE,
++			.mm_id = context->id,
++		};
++	if (!count)
++		return;
++	/* Preserve ordering with pending PTE notifications, but avoid
++	 * flush_mm's fatal-mm path inside an otherwise successful mmap.
++	 */
++	if (context->pending_count) {
++		error = lkl_ext_user_project_ops(mm, context->pending,
++						 context->pending_count);
++		if (error)
++			goto release;
++		context->pending_count = 0;
++		atomic_set_release(&context->pending_ops, 0);
++	}
++	error = lkl_ext_user_project_ops(mm, unmaps, count);
++	if (!error)
++		return;
++release:
++	/* An unsuccessful revoke cannot leave the runner on stale native
++	 * backing. Retire the native vmspace without poisoning Linux's mm
++	 * or changing the successful mmap syscall's return value.
++	 */
++	pr_warn("ext_user_mmap_revoke_failed mm_id=%llu start=%#lx end=%#lx error=%d\n",
++		(unsigned long long)context->id, start, end, error);
++	if (!context->released && lkl_ext_user_projection_ops &&
++	    lkl_ext_user_projection_ops->release) {
++		void *vmspace = context->vmspace;
++
++		context->released = true;
++		context->vmspace = NULL;
++		(void)lkl_ext_user_projection_ops->release(vmspace, context->id);
++	}
+ }
+ 
+ int lkl_ext_user_project_mm_range(struct mm_struct *mm,
+@@ -3458,10 +3707,25 @@
+ 		return -ENOMEM;
+ 	}
+ 	while (base < end) {
+-		/* Executable file writes cannot make a cold VMA native-resident. */
+-		if (!xa_load(&context->projected,
+-			       lkl_ext_user_block_key(base)))
++		/* Cold non-owner slots stay lazy; an owner quartet must remain
++		 * synchronized even if no per-slot projected bit survives.
++		 */
++		if (!lkl_ext_user_block_exists(mm, base) &&
++		    !xa_load(&context->projected,
++			     lkl_ext_user_block_key(base)))
+ 			goto next;
++		/* Never publish part of a quartet before all its PTEs have been
++		 * inspected: a later -EAGAIN must revoke, not expose, the page.
++		 */
++		if (count > LKL_EXT_USER_PENDING_PROJECTIONS -
++			    LKL_EXT_USER_ANON_QUARTET_PAGES) {
++			error = lkl_ext_user_project_ops(mm, ops, count);
++			if (error) {
++				error = lkl_ext_user_fail_mm(mm, error);
++				goto out;
++			}
++			count = 0;
++		}
+ 		for (slot = 0; slot < LKL_EXT_USER_ANON_QUARTET_PAGES; ++slot) {
+ 			unsigned long address = base + slot * PAGE_SIZE;
+ 			struct lkl_ext_user_projection op;
+@@ -3470,6 +3734,31 @@
+ 			error = lkl_ext_user_lookup_projection(mm, address, &op);
+ 			if (error == -EFAULT)
+ 				continue;
++			if (error == -EAGAIN) {
++				/* Drop all provisional operations for this native
++				 * page, including the tail of a merged operation
++				 * that started in a preceding page.
++				 */
++				while (count) {
++					last = &ops[count - 1];
++					if (last->address >= base) {
++						count--;
++						continue;
++					}
++					if (last->address + last->length > base)
++						last->length = base - last->address;
++					break;
++				}
++				op = (struct lkl_ext_user_projection) {
++					.kind = LKL_EXT_USER_PROJECT_UNMAP,
++					.flags = LKL_EXT_USER_PROJECT_EXEC_CONTENT,
++					.address = base,
++					.length = LKL_EXT_USER_LAYOUT_GRANULE,
++					.mm_id = context->id,
++				};
++				ops[count++] = op;
++				goto next;
++			}
+ 			if (error)
+ 				goto out;
+ 			last = count ? &ops[count - 1] : NULL;
+@@ -3484,14 +3773,6 @@
+ 				last->length += op.length;
+ 				continue;
+ 			}
+-			if (count == LKL_EXT_USER_PENDING_PROJECTIONS) {
+-				error = lkl_ext_user_project_ops(mm, ops, count);
+-				if (error) {
+-					error = lkl_ext_user_fail_mm(mm, error);
+-					goto out;
+-				}
+-				count = 0;
+-			}
+ 			ops[count++] = op;
+ 		}
+ next:
+@@ -3513,6 +3794,44 @@
+ 
+ static bool lkl_ext_user_fault_pte_present(struct mm_struct *mm,
+ 	unsigned long address);
++
++/* Populate every accessible VMA touching an owned native page, never just
++ * the VMA of the Linux fault that happened to enter it first.
++ * Caller holds mmap_read_lock; no mmap write-locked population is allowed.
++ */
++static int lkl_ext_user_populate_block(struct mm_struct *mm,
++	unsigned long base, unsigned long fault_page, u32 *missing)
++{
++	VMA_ITERATOR(vmi, mm, base);
++	struct vm_area_struct *vma;
++
++	for_each_vma_range(vmi, vma, base + LKL_EXT_USER_LAYOUT_GRANULE) {
++		unsigned long start = max(base, vma->vm_start);
++		unsigned long end = min(base + LKL_EXT_USER_LAYOUT_GRANULE,
++				       vma->vm_end);
++		unsigned long cursor;
++		long populated;
++
++		end = lkl_ext_user_populatable_end(vma, end);
++		if (start >= end)
++			continue;
++		if (missing)
++			for (cursor = start; cursor < end; cursor += PAGE_SIZE)
++				if (cursor != fault_page &&
++				    !lkl_ext_user_fault_pte_present(mm, cursor))
++					*missing |= BIT((cursor - base) >> PAGE_SHIFT);
++		populated = populate_vma_page_range(vma, start, end, NULL);
++		if (populated != (end - start) >> PAGE_SHIFT) {
++			pr_emerg("ext_user_diag stage=populate_failure pid=%d mm_id=%llu base=%#lx vma=%#lx-%#lx start=%#lx end=%#lx populated=%ld flags=%#lx\n",
++				task_pid_vnr(current),
++				(unsigned long long)mm->context.ext_user->id,
++				base, vma->vm_start, vma->vm_end, start, end,
++				populated, (unsigned long)vma->vm_flags);
++			return populated < 0 ? (int)populated : -ENOMEM;
++		}
++	}
++	return 0;
++}
+ 
+ /* Only the accessed 16 KiB block can become a native DIRECT mapping. Fill
+  * its valid 4 KiB neighbors after Linux has successfully faulted the accessed
+@@ -3528,9 +3847,8 @@
+ 	struct vm_area_struct *vma;
+ 	unsigned long page = address & PAGE_MASK;
+ 	unsigned long base = ALIGN_DOWN(page, LKL_EXT_USER_LAYOUT_GRANULE);
+-	unsigned long start, end, cursor;
++	unsigned long cursor;
+ 	u32 missing = 0, count = 0;
+-	long populated;
+ 	int error;
+ 
+ 	mmap_read_lock(mm);
+@@ -3539,34 +3857,16 @@
+ 		mmap_read_unlock(mm);
+ 		return -EFAULT;
+ 	}
+-	start = max(base, vma->vm_start);
+-	end = min(base + LKL_EXT_USER_LAYOUT_GRANULE, vma->vm_end);
+ 	if (!vma_is_accessible(vma) ||
+ 	    (vma->vm_flags & (VM_IO | VM_PFNMAP)))
+ 		goto scan;
+-	if (vma->vm_file && S_ISREG(file_inode(vma->vm_file)->i_mode)) {
+-		loff_t bytes = i_size_read(file_inode(vma->vm_file));
+-		u64 pages = bytes > 0 ? ((u64)bytes + PAGE_SIZE - 1) >>
+-			PAGE_SHIFT : 0;
+-		u64 available = pages > vma->vm_pgoff ?
+-			min_t(u64, pages - vma->vm_pgoff, vma_pages(vma)) : 0;
+-
+-		end = min_t(unsigned long, end,
+-			vma->vm_start + available * PAGE_SIZE);
+-	}
+-	if (start >= end || page < start || page >= end) {
++	if (page >= lkl_ext_user_populatable_end(vma, page + PAGE_SIZE)) {
+ 		mmap_read_unlock(mm);
+ 		return -EFAULT;
+ 	}
+-	for (cursor = start; cursor < end; cursor += PAGE_SIZE)
+-		if (cursor != page &&
+-		    !lkl_ext_user_fault_pte_present(mm, cursor))
+-			missing |= BIT((cursor - base) >> PAGE_SHIFT);
+-	populated = populate_vma_page_range(vma, start, end, NULL);
+-	if (populated != (end - start) >> PAGE_SHIFT) {
+-		error = populated < 0 ? (int)populated : -ENOMEM;
++	error = lkl_ext_user_populate_block(mm, base, page, &missing);
++	if (error)
+ 		goto fail;
+-	}
+ 	error = lkl_ext_user_rehome_block(mm, base);
+ 	if (error)
+ 		goto fail;
+@@ -3595,10 +3895,14 @@
+ 				operations[count++] = operation;
+ 			continue;
+ 		}
++		if (error == -EFAULT && cursor != page &&
++		    !lkl_ext_user_block_exists(mm, base))
++			continue;
+ 		if (cursor == page) {
+ 			mmap_read_unlock(mm);
+ 			return error;
+ 		}
++		goto fail;
+ 	}
+ 	if (!count) {
+ 		mmap_read_unlock(mm);
+@@ -3609,6 +3913,8 @@
+ 		error = lkl_ext_user_project_ops(mm, operations, count);
+ fail:
+ 	mmap_read_unlock(mm);
++	if (error == -EAGAIN)
++		return error;
+ 	return error ? lkl_ext_user_fail_mm(mm, error) : 0;
+ }
+ 
+diff --git a/mm/memory.c b/mm/memory.c
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -5539,7 +5539,7 @@
+ 		goto invalidate_end;
+ 	}
+ 	/* A native-accessible PTE-less ghost has no source PTE to copy below. */
+-	lkl_ext_user_block_copy_ghosts(block);
++	lkl_ext_user_block_copy_ghosts(mm, block);
+ 	pte = pte_offset_map_lock(mm, pmd, base, &ptl);
+ 	if (!pte) {
+ 		error = -EAGAIN;
+diff --git a/mm/mmap.c b/mm/mmap.c
+--- a/mm/mmap.c
++++ b/mm/mmap.c
+@@ -1691,6 +1691,10 @@
+ 	/* Clear our write mapping regardless of error. */
+ 	if (writable_file_mapping)
+ 		mapping_unmap_writable(file->f_mapping);
++#ifdef CONFIG_LKL_EXT_USER
++	if (!IS_ERR_VALUE(ret) && lkl_ext_user_mm_managed(current->mm))
++		lkl_ext_user_mmap_revoke_edges(current->mm, ret, ret + len);
++#endif
+ 
+ 	validate_mm(current->mm);
+ 	return ret;

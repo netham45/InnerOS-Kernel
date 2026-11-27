@@ -1,0 +1,258 @@
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index 0230b6258..d3d9a7f93 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -78,6 +78,8 @@ LKL_ENTRY_POINTS := lkl_start_kernel lkl_sys_halt lkl_syscall lkl_trigger_irq \
+ 	lkl_external_mapping_begin lkl_external_mapping_end \
+ 	lkl_external_task_futex lkl_external_task_exec \
+ 	lkl_external_task_clone_tid lkl_external_task_set_tid_address \
++	lkl_external_task_set_robust_list lkl_external_task_get_robust_list \
++	lkl_external_task_exit_prepare lkl_external_task_exit_group \
+ 	lkl_external_task_wait4 lkl_external_task_waitid \
+ 	lkl_external_task_alarm lkl_external_task_vfork_wait \
+ 	lkl_external_task_vfork_cancel lkl_external_task_exec_detach \
+diff --git a/arch/lkl/include/asm/external_tasks.h b/arch/lkl/include/asm/external_tasks.h
+index 57e3144c5..45876f855 100644
+--- a/arch/lkl/include/asm/external_tasks.h
++++ b/arch/lkl/include/asm/external_tasks.h
+@@ -34,6 +34,12 @@ int lkl_external_task_set_tid_address(struct lkl_external_task *task,
+ 				      u64 address,
+ 				      const struct lkl_external_tid_ops *ops,
+ 				      u64 cookie);
++int lkl_external_task_set_robust_list(struct lkl_external_task *task,
++				      u64 head, u64 length);
++int lkl_external_task_get_robust_list(struct lkl_external_task *task,
++				      int pid, u64 *head, u64 *length);
++int lkl_external_task_exit_prepare(struct lkl_external_task *task);
++int lkl_external_task_exit_group(struct lkl_external_task *task, int status);
+ int lkl_external_task_wait4(struct lkl_external_task *parent, int pid,
+ 			    int options, struct lkl_external_wait_result *result);
+ int lkl_external_task_waitid(struct lkl_external_task *parent, int which,
+diff --git a/arch/lkl/kernel/external_tasks.c b/arch/lkl/kernel/external_tasks.c
+index feb753d07..c3390b0dd 100644
+--- a/arch/lkl/kernel/external_tasks.c
++++ b/arch/lkl/kernel/external_tasks.c
+@@ -246,6 +246,8 @@ struct lkl_external_task {
+ 	s32 syscall_number;
+ 	u64 syscall_arguments[6];
+ 	s64 syscall_result;
++	u64 robust_list;
++	u64 robust_list_length;
+ 	struct lkl_external_mapping_transaction *mapping_storage;
+ 	struct lkl_external_proc_snapshot *proc_snapshot;
+ 	struct list_head list;
+@@ -3178,7 +3180,9 @@ int lkl_external_task_clone_tid(struct lkl_external_task *handle,
+ 	binding = current_binding();
+ 	if (!binding || !binding->external ||
+ 	    require_bound(binding->external) ||
+-	    handle->task->real_parent != binding->task) {
++	    ((handle->clone_flags & CLONE_THREAD) ?
++	     !same_thread_group(handle->task, binding->task) :
++	     handle->task->real_parent != binding->task)) {
+ 		ret = -EPERM;
+ 		goto out;
+ 	}
+@@ -3232,6 +3236,126 @@ int lkl_external_task_set_tid_address(struct lkl_external_task *handle,
+ 	return ret;
+ }
+ 
++int lkl_external_task_set_robust_list(struct lkl_external_task *handle,
++				      u64 head, u64 length)
++{
++	int ret = validate_handle(handle);
++
++	if (ret)
++		return ret;
++	ret = external_cpu_get();
++	if (ret < 0)
++		return ret;
++	ret = require_bound(handle);
++	if (!ret && handle->state != LKL_EXT_LIVE &&
++	    handle->state != LKL_EXT_INIT)
++		ret = -ESRCH;
++	if (!ret && length != sizeof(struct robust_list_head))
++		ret = -EINVAL;
++	if (!ret) {
++		switch_to_host_task(handle->task);
++		handle->robust_list = head;
++		handle->robust_list_length = length;
++	}
++	lkl_cpu_put();
++	return ret;
++}
++
++int lkl_external_task_get_robust_list(struct lkl_external_task *handle,
++				      int pid, u64 *head, u64 *length)
++{
++	struct lkl_external_task *target = NULL, *candidate;
++	int ret = validate_handle(handle);
++
++	if (ret || !head || !length || pid < 0)
++		return ret ? ret : -EINVAL;
++	ret = external_cpu_get();
++	if (ret < 0)
++		return ret;
++	ret = require_bound(handle);
++	if (ret)
++		goto out;
++	switch_to_host_task(handle->task);
++	if (!pid)
++		target = handle;
++	else
++		list_for_each_entry(candidate, &external_tasks, list)
++			if (candidate->state == LKL_EXT_LIVE &&
++			    task_pid_vnr(candidate->task) == pid) {
++				target = candidate;
++				break;
++			}
++	if (!target) {
++		ret = -ESRCH;
++		goto out;
++	}
++	if (!same_thread_group(handle->task, target->task)) {
++		ret = -EPERM;
++		goto out;
++	}
++	*head = target->robust_list;
++	*length = target->robust_list_length;
++	ret = 0;
++out:
++	lkl_cpu_put();
++	return ret;
++}
++
++int lkl_external_task_exit_prepare(struct lkl_external_task *handle)
++{
++	int ret = validate_handle(handle);
++
++	if (ret)
++		return ret;
++	ret = external_cpu_get();
++	if (ret < 0)
++		return ret;
++	ret = require_bound(handle);
++	if (!ret && handle->state != LKL_EXT_LIVE &&
++	    handle->state != LKL_EXT_INIT)
++		ret = -ESRCH;
++	if (!ret) {
++		switch_to_host_task(handle->task);
++		external_clear_tid(handle);
++		handle->robust_list = 0;
++		handle->robust_list_length = 0;
++	}
++	lkl_cpu_put();
++	return ret;
++}
++
++int lkl_external_task_exit_group(struct lkl_external_task *handle, int status)
++{
++	struct signal_struct *signal;
++	struct sighand_struct *sighand;
++	int ret = validate_handle(handle);
++
++	if (ret)
++		return ret;
++	ret = external_cpu_get();
++	if (ret < 0)
++		return ret;
++	ret = require_bound(handle);
++	if (!ret && handle->state != LKL_EXT_LIVE &&
++	    handle->state != LKL_EXT_INIT)
++		ret = -ESRCH;
++	if (ret)
++		goto out;
++	switch_to_host_task(handle->task);
++	signal = current->signal;
++	sighand = current->sighand;
++	spin_lock_irq(&sighand->siglock);
++	if (!(signal->flags & SIGNAL_GROUP_EXIT) && !signal->group_exec_task) {
++		signal->group_exit_code = status;
++		signal->flags = SIGNAL_GROUP_EXIT;
++		zap_other_threads(current);
++	}
++	spin_unlock_irq(&sighand->siglock);
++out:
++	lkl_cpu_put();
++	return ret;
++}
++
+ static void external_proc_snapshot_free(
+ 	struct lkl_external_proc_snapshot *snapshot)
+ {
+@@ -3542,6 +3666,8 @@ int lkl_external_task_exec(struct lkl_external_task *handle, u64 executable_id,
+ 	handle->child_tid_address = 0;
+ 	memset(&handle->tid_ops, 0, sizeof(handle->tid_ops));
+ 	handle->tid_cookie = 0;
++	handle->robust_list = 0;
++	handle->robust_list_length = 0;
+ 	futex_exec_release(current);
+ 	rseq_execve(current);
+ 	user_events_execve(current);
+@@ -3776,9 +3902,9 @@ static int exit_commit_locked(struct lkl_external_task *handle, int status,
+ 	if (handle->state != LKL_EXT_LIVE &&
+ 	    !(allow_prepared && handle->state == LKL_EXT_PREPARED))
+ 		return -EINVAL;
+-	handle->state = LKL_EXT_EXITING;
+ 	switch_to_host_task(handle->task);
+ 	external_clear_tid(handle);
++	handle->state = LKL_EXT_EXITING;
+ 	/* Shared CLEARTID copies need the exiting task's bound lease context
+ 	 * until their aliases and pins are gone. Consume it before do_exit. */
+ 	if (exit_binding) {
+@@ -3795,6 +3921,8 @@ static int exit_commit_locked(struct lkl_external_task *handle, int status,
+ 		external_file_put(handle->executable);
+ 		handle->executable = NULL;
+ 	}
++	if (current->signal->flags & SIGNAL_GROUP_EXIT)
++		status = current->signal->group_exit_code;
+ 	current->exit_code = status;
+ 	ti = current_thread_info();
+ 	set_ti_thread_flag(ti, TIF_EXIT_JB);
+diff --git a/tools/lkl/include/lkl_external_task.h b/tools/lkl/include/lkl_external_task.h
+index aedcd0bdf..b2c789e93 100644
+--- a/tools/lkl/include/lkl_external_task.h
++++ b/tools/lkl/include/lkl_external_task.h
+@@ -10,6 +10,7 @@ extern "C" {
+ 
+ struct lkl_external_task;
+ #define LKL_EXTERNAL_PROC_PATH_MAX 256
++#define LKL_HAVE_EXTERNAL_THREAD_GROUPS 1
+ 
+ /*
+  * Canonical, non-executable MAP_SHARED capabilities, not guest addresses.
+@@ -534,6 +535,35 @@ int lkl_external_task_set_tid_address(
+ 	const struct lkl_external_tid_ops *ops,
+ 	uint64_t cookie);
+ 
++/*
++ * Per-thread robust-futex list metadata. set accepts exactly the Linux x86-64
++ * robust_list_head size and stores the guest address without dereferencing it.
++ * get supports the bound thread (pid zero) or another live thread in the same
++ * Linux thread group; other tasks fail EPERM and absent TIDs fail ESRCH.
++ */
++int lkl_external_task_set_robust_list(
++	struct lkl_external_task *task,
++	uint64_t head,
++	uint64_t length);
++int lkl_external_task_get_robust_list(
++	struct lkl_external_task *task,
++	int pid,
++	uint64_t *head,
++	uint64_t *length);
++/*
++ * Bound live task, while its stopped native memory is accessible. Performs
++ * clear-TID zero/wake exactly once and retires robust-list metadata before the
++ * native worker exits. exit_commit remains mandatory for Linux do_exit.
++ */
++int lkl_external_task_exit_prepare(struct lkl_external_task *task);
++/*
++ * Bound live task. Installs SIGNAL_GROUP_EXIT and wakes every sibling through
++ * zap_other_threads. The supervisor drives notified workers to exit_commit.
++ */
++int lkl_external_task_exit_group(
++	struct lkl_external_task *task,
++	int wait_status);
++
+ struct lkl_external_exec_result {
+ 	uint32_t uid;
+ 	uint32_t euid;

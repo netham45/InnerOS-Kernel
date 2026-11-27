@@ -1,0 +1,71 @@
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -3361,6 +3361,13 @@ static int lkl_ext_user_migration_park(struct mm_struct *mm,
+ 		return lkl_ext_user_fail_mm(mm, error);
+ 	if (entry->parked)
+ 		return 0;
++	/* PARK is emitted outside PTL: drain queued PTE changes before it
++	 * consumes the last slot, keeping the invalidation bracket intact. */
++	if (lkl_ext_user_projection_near_full(mm)) {
++		error = lkl_ext_user_flush_mm(mm, false);
++		if (error)
++			return error;
++	}
+ 	/* A zero-length PARK is a barrier only: do not revoke the old PFN. */
+ 	lkl_ext_user_projection_append(mm, (struct lkl_ext_user_projection) {
+ 		.kind = LKL_EXT_USER_PROJECT_PARK,
+@@ -3734,11 +3741,17 @@ int lkl_ext_user_fork_batch_end(struct mm_struct *oldmm)
+ 	if (context->releasing_translation || !context->vmspace ||
+ 	    context->failed || context->dying)
+ 		return 0;
+-	for (i = 0; !error && i < n; i++)
+-		error = lkl_ext_user_block_reconcile_nf(oldmm,
+-			context->fork_ranges[i].start,
+-			context->fork_ranges[i].end, false, true,
+-			READ_ONCE(lkl_ext_user_fork_sparse_reconcile));
++	for (i = 0; !error && i < n; i++) {
++		/* PTL hooks drained at page-table boundaries; reconciliation
++		 * itself can append far more than one queue of native MAPs. */
++		if (lkl_ext_user_projection_near_full(oldmm))
++			error = lkl_ext_user_flush_mm(oldmm, false);
++		if (!error)
++			error = lkl_ext_user_block_reconcile_nf(oldmm,
++				context->fork_ranges[i].start,
++				context->fork_ranges[i].end, false, true,
++				READ_ONCE(lkl_ext_user_fork_sparse_reconcile));
++	}
+ 	if (!error)
+ 		error = lkl_ext_user_flush_mm(oldmm, false);
+ 	/* ENOMEM during projection is a fork failure, not a reason to kill the
+@@ -5205,6 +5218,14 @@ static int lkl_ext_user_block_reconcile_nf(struct mm_struct *mm,
+ 	for (cursor = base; cursor < end;) {
+ 		struct lkl_ext_user_block *block;
+ 
++		/* Rehome and fork revocation may enqueue PTE changes. Drain only
++		 * here, outside their PTL, leaving room for a complete PTE page. */
++		if (lkl_ext_user_projection_near_full(mm)) {
++			error = lkl_ext_user_flush_mm(mm, false);
++			if (error)
++				return error;
++		}
++
+ 		if (sparse && !(fork && context->pending_count)) {
+ 			if (!lkl_ext_user_reconcile_next(context, &cursor, end,
+ 							fork, &block))
+@@ -5282,6 +5303,15 @@ static int lkl_ext_user_block_reconcile_nf(struct mm_struct *mm,
+ 		struct lkl_ext_user_ticket_range *changed;
+ 		unsigned int i;
+ 
++		/* The second pass can publish four slots per quartet for an
++		 * entire fork VMA. This is sleepable even with blocks_mutex:
++		 * the owner-unmap branch below already flushes under this lock. */
++		if (lkl_ext_user_projection_near_full(mm)) {
++			error = lkl_ext_user_flush_mm(mm, false);
++			if (error)
++				break;
++		}
++
+ 		if (sparse) {
+ 			if (!lkl_ext_user_reconcile_next(context, &base, end,
+ 							true, &block))

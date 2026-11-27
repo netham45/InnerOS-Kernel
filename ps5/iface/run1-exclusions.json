@@ -1,0 +1,128 @@
+{
+  "schema_version": 1,
+  "purpose": "First-run catalog rules (the base 55-case set) and the class patterns used to order widening batches (tools/lkl-ifacetest/ps5_run1_catalog.py --allow ...). Nothing is banned: every class runs, in small batches, lowest risk first; only callback-phase and E27 need their own runtime.",
+  "rules": [
+    {
+      "category": "callback_phase",
+      "match": {
+        "phase": "callback"
+      },
+      "reason": "The whole callback phase arms kernel hooks (callout, sched_add, kproc/kthread creation, sv_trap/sv_sendsig/sy_call vector hooks) that call back into the module; it needs a private vector clone, THREAD-owner pthreads (thr_new), +FAULT siblings (mmap PROT_NONE page + a real user #PF/SIGSEGV), +REENTER, and kproc_create/kthread_add (fork class, KNOWN_FACTS #0)."
+    },
+    {
+      "category": "user_exception_e27",
+      "match": {
+        "kind": "user_exception"
+      },
+      "reason": "E27 deliberately raises #UD, #BP, #DE and int 0x80 and expects SIGILL/SIGTRAP/SIGFPE/SIGSEGV delivery from the stock user vector: a fault-injection case. Not memory/fork/shm/JIT, but excluded conservatively until Main/the user clear it."
+    },
+    {
+      "category": "memory_mapping",
+      "match": {
+        "families": [
+          "function_vm",
+          "layout_vm"
+        ]
+      },
+      "reason": "pmap_enter/protect/remove/qenter/qremove, vm_page_alloc*/free/unwire, PHYS_TO_VM_PAGE, vmspace_acquire_ref/free and the vm_map/vm_pmap layout reads map, protect or traverse VM state: the memory-probe class of KNOWN_FACTS #0."
+    },
+    {
+      "category": "memory_mapping",
+      "match": {
+        "ids": [
+          "kimports.kmem_malloc",
+          "kimports.kmem_free",
+          "loader.kmem_malloc",
+          "loader.kmem_free",
+          "kimports.kva_alloc",
+          "loader.kva_alloc",
+          "kimports.kva_free",
+          "loader.kva_free",
+          "kimports.kernel_arena",
+          "symbol.kernel_arena",
+          "kabi.offset.proc.p_vmspace"
+        ]
+      },
+      "reason": "kmem_malloc/kmem_free and kva_alloc/kva_free map and unmap kernel virtual memory (the kva_free fixture also zero-qenters a 16 KiB wired page); kernel_arena is the KVA allocator object; p_vmspace is checked with vmspace_acquire_ref. All map or traverse VM state."
+    },
+    {
+      "category": "user_copy_gate",
+      "match": {
+        "ids": [
+          "kimports.copyin",
+          "kimports.copyinstr",
+          "kimports.copyout",
+          "loader.copyin",
+          "loader.copyinstr",
+          "loader.copyout"
+        ]
+      },
+      "reason": "The fixtures pass a deliberately invalid non-user range (UINT64_MAX) to the user-copy bounds path. The fixture states it does not fault, but it is a fault-adjacent probe of the user memory gate; excluded conservatively. The witness support that reads the user witness struct with copyin is not a case and stays."
+    },
+    {
+      "category": "process_enumeration",
+      "match": {
+        "ids": [
+          "symbol.allproc",
+          "symbol.allproc_lock",
+          "symbol.proctree_lock",
+          "loader.FOREACH_PROC_IN_SYSTEM",
+          "loader.LIST_EMPTY",
+          "loader.LIST_FIRST",
+          "loader.LIST_NEXT",
+          "kimports.kern_wait6",
+          "loader.kern_wait6"
+        ]
+      },
+      "reason": "Walks the global allproc list under its shared lock (data_symbols.h:65-118, loader_surface.h:110-125), takes proctree_lock, or calls kern_wait6 on the process tree: kernel process enumeration, KNOWN_FACTS #3 and #46 (unlocked proc-list walks near console freezes)."
+    }
+  ],
+  "binding_classes": [
+    {
+      "category": "bindings_memory_mapping",
+      "pattern": "kva_|pmap_|vm_page|vmspace|vm_map|vm_object|kmem|PHYS_TO_VM_PAGE|malloc|(^|\\.)free$|uma_|M_TEMP|M_SONAME|kernel_pmap|ptslot|PTE_FOR_VA|zero_page|kernel_arena",
+      "reason": "A bound function or object of the memory-mapping / allocator class: the case calls it, or its fixture family bundle names it as a supporting binding."
+    },
+    {
+      "category": "bindings_process_enumeration",
+      "pattern": "allproc|proctree|p_list|p_children|p_sibling|p_pptr|wait6|pfind|zpfind|FOREACH|kproc|kthread",
+      "reason": "Process-chain walks and proc locks (allproc / proctree lists) are run in a later widening batch."
+    },
+    {
+      "category": "bindings_user_copy",
+      "pattern": "copyin|copyout|copyinstr|fubyte|subyte",
+      "reason": "Kernel user-copy routines need a user-address fault policy; run in a later widening batch."
+    },
+    {
+      "category": "bindings_vfs_fd",
+      "pattern": "kern_(openat|close|ioctl)|vn_|NDINIT|NDFREE|namei|VOP_|vnode|fget|fdrop|falloc|\\.file\\.|nameidata|vop_",
+      "reason": "Kernel VFS / file-descriptor operations (vnode locks, namei, devfs): case 129 (nameidata.ni_vp, vn_open of /dev/null) wedged the console on 2026-11-19 (RUNS.tsv session1-iface). Batched later until each is proven separately."
+    },
+    {
+      "category": "bindings_network",
+      "pattern": "socket|sosend|soreceive|sopoll|sogetopt|sosetopt|kern_(bindat|connectat|accept|listen|sendit|recvit|shutdown|getsockname|getsockopt|setsockopt)",
+      "reason": "Socket creation and I/O in the kernel; run in a later widening batch."
+    },
+    {
+      "category": "bindings_locking_sleep",
+      "pattern": "mtx_|sx_|spinlock|critical_|sched_pin|sched_unpin|__mtx|lock_object|rw_|cv_|pause|sleep|mutex",
+      "reason": "Kernel lock acquisition, spinlocks, critical sections and sleeps: a wrong prototype or lock state hangs the whole console; none is proven on 10.60."
+    },
+    {
+      "category": "bindings_fork_exec_signal",
+      "pattern": "fork|exec|thr_|sigaction|kern_sig|psignal|signal",
+      "reason": "fork / exec / thread / signal machinery runs in a later widening batch."
+    },
+    {
+      "category": "bindings_shm_jit",
+      "pattern": "shm|mmap|jit|mprotect|munmap",
+      "reason": "shm / JIT / mmap are batched later."
+    },
+    {
+      "category": "bindings_credential_refcount",
+      "pattern": "crhold|crfree|crcopy|cr_ref|ucred",
+      "reason": "Credential reference counting mutates the live thread's credential object (a wrong prototype or count corrupts it and panics later); excluded from run 1."
+    }
+  ],
+  "binding_classes_note": "Judged on EVERY binding a case can reach: its own typed binding, ALL its supporting_bindings (the fixture family's bundle, deliberately conservative) and every interface in its static call plan (tools/lkl-ifacetest/iface_callplan.py). A pattern is searched in each binding id."
+}

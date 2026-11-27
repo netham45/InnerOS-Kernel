@@ -1,0 +1,124 @@
+diff -r a/include/loader_reinit1060.h b/include/loader_reinit1060.h
+--- a/include/loader_reinit1060.h
++++ b/include/loader_reinit1060.h
+@@ -88,9 +88,18 @@
+  * journal's own checksum is not recomputed: it is read only by the install-time preallocation check.
+  */
+ typedef uint64_t (*reinit_final_leaf_fn)(const phase3_blob_view_t *blob, uint64_t index, uint64_t changed);
++#ifdef PHASE3_LAYOUT_PAD
++/* Pad rule (PHASE3_LAYOUT_PAD): a page that is NX (data) in the installed layout and X in the new segment map but whose bytes in the new blob are all zero is code-region PADDING (the fixed
++ * code region of core/build/blob-ps5.lds): nothing ever fetches from it, so it keeps its published NX leaf instead of flipping to X, and no CPU's stale translation of it can matter. */
++typedef int (*reinit_page_zero_fn)(const phase3_blob_view_t *blob, uint64_t index);
++#endif
+ 
+ static int reinit_retarget_journal(const reinit_ops_t *o, uint64_t entries_address, uint64_t pages,
+-                                   const phase3_blob_view_t *blob, reinit_final_leaf_fn final_leaf)
++                                   const phase3_blob_view_t *blob, reinit_final_leaf_fn final_leaf
++#ifdef PHASE3_LAYOUT_PAD
++                                   , reinit_page_zero_fn pad_zero
++#endif
++                                   )
+ {
+   for (uint64_t i = 0; i < pages; ++i) {
+     phase3_code_page_entry_t entry;
+@@ -100,6 +109,10 @@
+       return -1;
+     changed = (entry.original | FW1060_PAGE_WRITABLE) & ~(FW1060_PAGE_NX | FW1060_PAGE_XOTEXT);
+     want = final_leaf(blob, i, changed);
++#ifdef PHASE3_LAYOUT_PAD
++    if (pad_zero && (entry.final & FW1060_PAGE_NX) && !(want & FW1060_PAGE_NX) && pad_zero(blob, i))
++      want = entry.final;                 /* zero padding stays NX */
++#endif
+     if (want != entry.final) {
+       entry.final = want;
+       if (reinit_put(o, at, &entry, sizeof(entry)))
+diff -r a/loader_reinit1060.inc b/loader_reinit1060.inc
+--- a/loader_reinit1060.inc
++++ b/loader_reinit1060.inc
+@@ -292,7 +292,11 @@
+ #ifdef PHASE3_SEGMENT_PERMISSIONS
+   reinit_ops_t ops = {(void *)rp, rp_read, rp_write, NULL, NULL, NULL, NULL, NULL};
+   return reinit_retarget_journal(&ops, rp->journal_address + offsetof(phase3_code_journal_t, entries),
+-                                 rp->journal_pages, rp->blob, loader_segment_final_leaf);
++                                 rp->journal_pages, rp->blob, loader_segment_final_leaf
++#ifdef PHASE3_LAYOUT_PAD
++                                 , loader_segment_page_is_zero
++#endif
++                                 );
+ #else
+   (void)rp;
+   return 0;   /* stock loader: every code page ends RX whatever the segments say */
+@@ -300,6 +304,10 @@
+ }
+ 
+ #ifdef PHASE3_LOCAL_SYNC
++#ifdef PHASE3_LAYOUT_PAD
++static unsigned g_pad_kept;          /* pages of the new blob that stay NX under the pad rule (journal index of the first in g_pad_first) */
++static uint64_t g_pad_first;
++#endif
+ /*
+  * Layout gate of the local sync (checked BEFORE FINI, nothing touched): a page whose published leaf is NX today (data) and X in the new blob's segment map would carry stale NX
+  * translations on CPUs other than the pinned one, which the local flush cannot reach.  core/build/blob-ps5.lds fixes the code region so this never happens between builds of the
+@@ -318,6 +326,14 @@
+     changed = (entry.original | FW1060_PAGE_WRITABLE) & ~(FW1060_PAGE_NX | FW1060_PAGE_XOTEXT);
+     want = loader_segment_final_leaf(rp->blob, i, changed);
+     if ((entry.final & FW1060_PAGE_NX) && !(want & FW1060_PAGE_NX)) {
++#ifdef PHASE3_LAYOUT_PAD
++      if (loader_segment_page_is_zero(rp->blob, i)) {     /* padding: kept NX by rp_retarget_journal, never fetched from */
++        ++g_pad_kept;
++        if (!g_pad_first)
++          g_pad_first = i;
++        continue;
++      }
++#endif
+       if (!n)
+         *first = i;
+       ++n;
+@@ -517,6 +533,9 @@
+   {
+     uint64_t first = 0;
+     unsigned bad = rp_nx_to_x_pages(&rp, &first);
++#ifdef PHASE3_LAYOUT_PAD
++    (void)p3phase(client, "layout-pad-nx", g_pad_kept, g_pad_first);   /* a = zero padding pages kept NX (not granted X), b = journal index of the first */
++#endif
+     if (bad) {
+       (void)p3phase(client, "local-sync-layout-refused", bad, first);
+       REINIT_CLOSE_BOOT(boot);
+diff -r a/loader_segment_perms1060.inc b/loader_segment_perms1060.inc
+--- a/loader_segment_perms1060.inc
++++ b/loader_segment_perms1060.inc
+@@ -25,6 +25,34 @@
+ 
+ static const phase3_blob_view_t *g_loader_segment_view;
+ 
++#ifdef PHASE3_LAYOUT_PAD
++/* 1 when every byte of image page `index` (journal index: image page + 1) is zero in the blob: the file bytes of the segments that cover it, memory beyond a segment's file bytes (bss) being zero by
++ * definition; a page covered by no segment is zero (the allocation is zero filled). */
++static int loader_segment_page_is_zero(const phase3_blob_view_t *view, uint64_t index)
++{
++  uint64_t start, end;
++  if (!view || !index || !view->bytes)
++    return 0;
++  start = (index - 1) * 0x1000ULL;
++  end = start + 0x1000ULL;
++  for (uint32_t i = 0; i < view->header.segment_count; ++i) {
++    const blob_segment_v1 *s = &view->segments[i];
++    uint64_t lo = s->image_offset > start ? s->image_offset : start;
++    uint64_t hi = s->image_offset + s->memory_size < end ? s->image_offset + s->memory_size : end;
++    uint64_t fhi;
++    if (hi <= lo)
++      continue;
++    fhi = s->image_offset + s->file_size < hi ? s->image_offset + s->file_size : hi;
++    for (uint64_t at = lo; at < fhi; ++at) {
++      const uint64_t fo = s->file_offset + (at - s->image_offset);
++      if (fo >= view->size || view->bytes[fo])
++        return 0;
++    }
++  }
++  return 1;
++}
++#endif
++
+ static uint64_t loader_segment_final_leaf(const phase3_blob_view_t *view,
+                                           uint64_t index, uint64_t changed)
+ {

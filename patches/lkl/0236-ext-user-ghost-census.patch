@@ -1,0 +1,124 @@
+From: Native-projection ghost residency census
+Subject: [PATCH] ext-user: report pinned quartet ghost slots on OOM and periodically
+
+Sample published blocks under their existing mutex. Report totals and the five
+mms with the most pinned but unmapped slots, at the first OOM and every 30
+seconds while native projections are active. Try-lock avoids blocking the OOM
+path if allocation holds that mm's block mutex; report skipped mms explicitly
+rather than pretending an incomplete total is complete. No hot-path allocations.
+
+--- a/arch/lkl/include/asm/ext_user_mm.h
++++ b/arch/lkl/include/asm/ext_user_mm.h
+@@ -79,4 +79,5 @@ void lkl_ext_user_migration_restore(struct mm_struct *mm,
+ 				    unsigned long start, unsigned long end);
++void lkl_ext_user_ghost_census_oom(void);
+ #else
+ static inline int lkl_ext_user_mm_init(struct task_struct *task,
+ 				      struct mm_struct *mm)
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -131,5 +131,7 @@ static atomic_t lkl_ext_user_pending_releases = ATOMIC_INIT(0);
+ #define LKL_EXT_USER_MAX_PENDING_RELEASES 32
+ 
++static atomic_t lkl_ext_user_ghost_oom_reported = ATOMIC_INIT(0);
++static unsigned long lkl_ext_user_ghost_next_report;
+ static unsigned long lkl_ext_dirty_mm_cursor;
+ static unsigned long lkl_ext_dirty_block_cursor;
+ static void lkl_ext_user_dirty_workfn(struct work_struct *work);
+@@ -224,6 +226,68 @@ void lkl_ext_user_mark_shared_dirty(struct mm_struct *mm, struct file *file,
+ 	}
+ }
+ 
++struct lkl_ext_user_ghost_record {
++	unsigned long id, blocks, mapped, ghost;
++};
++
++static void lkl_ext_user_ghost_census(const char *reason)
++{
++	struct lkl_ext_user_ghost_record top[5] = {};
++	struct mm_struct *mm;
++	unsigned long id, blocks = 0, mapped = 0, skipped = 0;
++	unsigned int i;
++
++	xa_for_each(&lkl_ext_user_projection_pins, id, mm) {
++		struct lkl_ext_user_ghost_record record = { .id = id };
++		struct lkl_ext_user_block *block;
++		struct lkl_ext_mm *context;
++		unsigned long index;
++
++		if (!mmget_not_zero(mm))
++			continue;
++		context = mm->context.ext_user;
++		if (!mutex_trylock(&context->blocks_mutex)) {
++			skipped++;
++			mmput(mm);
++			continue;
++		}
++		xa_for_each(&context->blocks, index, block) {
++			record.blocks++;
++			record.mapped += hweight32(READ_ONCE(block->mapped) & 15);
++		}
++		mutex_unlock(&context->blocks_mutex);
++		mmput(mm);
++		if (!record.blocks)
++			continue;
++		record.ghost = 4 * record.blocks - record.mapped;
++		blocks += record.blocks;
++		mapped += record.mapped;
++		for (i = 0; i < ARRAY_SIZE(top); i++) {
++			unsigned int j;
++
++			if (record.ghost <= top[i].ghost && top[i].blocks)
++				continue;
++			for (j = ARRAY_SIZE(top) - 1; j > i; j--)
++				top[j] = top[j - 1];
++			top[i] = record;
++			break;
++		}
++	}
++	pr_info("lkl_ext_ghost reason=%s blocks=%lu mapped=%lu ghost=%lu ghost_bytes=%llu skipped_mms=%lu\n",
++		reason, blocks, mapped, 4 * blocks - mapped,
++		(unsigned long long)(4 * blocks - mapped) * PAGE_SIZE, skipped);
++	for (i = 0; i < ARRAY_SIZE(top) && top[i].blocks; i++)
++		pr_info("lkl_ext_ghost_mm reason=%s rank=%u mm_id=%lu blocks=%lu mapped=%lu ghost=%lu ghost_bytes=%llu\n",
++			reason, i + 1, top[i].id, top[i].blocks, top[i].mapped,
++			top[i].ghost, (unsigned long long)top[i].ghost * PAGE_SIZE);
++}
++
++void lkl_ext_user_ghost_census_oom(void)
++{
++	if (atomic_cmpxchg(&lkl_ext_user_ghost_oom_reported, 0, 1) == 0)
++		lkl_ext_user_ghost_census("oom_first");
++}
++
+ static void lkl_ext_user_dirty_workfn(struct work_struct *work)
+ {
+ 	struct mm_struct *mm;
+@@ -229,6 +293,12 @@ static void lkl_ext_user_dirty_workfn(struct work_struct *work)
+ 	unsigned long id, next = 0;
+ 	unsigned int budget = 1024;
+ 
++	if (!lkl_ext_user_ghost_next_report)
++		lkl_ext_user_ghost_next_report = jiffies + 30 * HZ;
++	if (time_after_eq(jiffies, lkl_ext_user_ghost_next_report)) {
++		lkl_ext_user_ghost_next_report = jiffies + 30 * HZ;
++		lkl_ext_user_ghost_census("periodic");
++	}
+ 	(void)work;
+ 	xa_for_each_start(&lkl_ext_user_projection_pins, id, mm,
+ 		lkl_ext_dirty_mm_cursor) {
+--- a/mm/oom_kill.c
++++ b/mm/oom_kill.c
+@@ -1014,7 +1027,12 @@ static void oom_kill_process(struct oom_control *oc, const char *message)
+ 	struct task_struct *victim = oc->chosen;
+ 	struct mem_cgroup *oom_group;
+ 	static DEFINE_RATELIMIT_STATE(oom_rs, DEFAULT_RATELIMIT_INTERVAL,
+ 					      DEFAULT_RATELIMIT_BURST);
+ 
++#ifdef CONFIG_LKL_EXT_USER
++	/* Report the first OOM even when the standard OOM dump is rate-limited. */
++	lkl_ext_user_ghost_census_oom();
++#endif
++
+ 	/*
+ 	 * If the task is already exiting, don't alarm the sysadmin or kill

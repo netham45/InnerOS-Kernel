@@ -1,0 +1,100 @@
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -101,7 +101,8 @@ LKL_ENTRY_POINTS += \
+ 	lkl_ext_user_take_signal_events lkl_ext_user_put_projection \
+ 	lkl_ext_user_flush_projection_releases \
+ 	lkl_ext_user_register_projection_ops lkl_ext_user_attach_vmspace \
+ 	lkl_ext_user_attach_vmspace_unbound lkl_ext_user_flush_projection \
++	lkl_ext_user_projection_pending \
+ 	lkl_ext_user_reserve_translation \
+ 	lkl_ext_user_release_translation lkl_ext_user_reserve_native \
+ 	lkl_ext_user_release_native lkl_ext_user_project_page \
+diff --git a/arch/lkl/include/asm/ext_user.h b/arch/lkl/include/asm/ext_user.h
+--- a/arch/lkl/include/asm/ext_user.h
++++ b/arch/lkl/include/asm/ext_user.h
+@@ -219,7 +219,8 @@ int lkl_ext_user_register_projection_ops(
+ int lkl_ext_user_attach_vmspace(struct lkl_external_task *task, void *opaque);
+ int lkl_ext_user_attach_vmspace_unbound(struct lkl_external_task *task,
+ 					void *opaque);
+ int lkl_ext_user_flush_projection(struct lkl_external_task *task);
++int lkl_ext_user_projection_pending(struct lkl_external_task *task);
+ int lkl_ext_user_reserve_translation(struct lkl_external_task *task,
+ 				     u64 guest_address, u64 length,
+ 				     u64 *address);
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -65,7 +65,8 @@ struct lkl_ext_mm {
+ 	u64 id;
+ 	void *vmspace;
+ 	struct lkl_ext_user_projection pending[LKL_EXT_USER_PENDING_PROJECTIONS];
+ 	u32 pending_count;
++	atomic_t pending_ops;
+ 	bool failed;
+ 	bool dying;
+ 	bool released;
+@@ -296,6 +297,7 @@ int lkl_ext_user_mm_init(struct task_struct *task, struct mm_struct *mm)
+ 	mutex_init(&context->blocks_mutex);
+ 	mutex_init(&context->stack_window_mutex);
+ 	xa_init(&context->blocks);
++	atomic_set(&context->pending_ops, 0);
+ 	atomic64_set(&context->copy_moves, 0);
+ 	atomic64_set(&context->shared_move_rejects, 0);
+ 	context->id = lkl_ext_user_new_mm_id();
+@@ -817,9 +819,11 @@ static void lkl_ext_user_projection_append(struct lkl_ext_mm *context,
+ 	}
+ 	if (context->pending_count == LKL_EXT_USER_PENDING_PROJECTIONS) {
+ 		lkl_ext_user_projection_collapse(context, &operation);
++		atomic_set_release(&context->pending_ops, context->pending_count);
+ 		return;
+ 	}
+ 	context->pending[context->pending_count++] = operation;
++	atomic_set_release(&context->pending_ops, context->pending_count);
+ }
+ 
+ static void lkl_ext_user_kill_mm(struct mm_struct *mm)
+@@ -866,7 +870,8 @@ static int lkl_ext_user_flush_mm(struct mm_struct *mm)
+ 		context->pending, context->pending_count);
+ 	if (error)
+ 		return lkl_ext_user_fail_mm(mm, error);
+ 	context->pending_count = 0;
++	atomic_set_release(&context->pending_ops, 0);
+ 	return 0;
+ }
+ 
+@@ -1662,6 +1667,22 @@ int lkl_ext_user_flush_projection(struct lkl_external_task *handle)
+ 	lkl_ext_user_end(handle);
+ 	return error;
+ }
++
++/* A bound task keeps its mm alive. This read does not acquire the LKL CPU
++ * lease or the projection queue lock on the empty-queue resume path. */
++int lkl_ext_user_projection_pending(struct lkl_external_task *handle)
++{
++	struct task_struct *task = lkl_ext_user_task_struct(handle);
++	struct mm_struct *mm;
++
++	if (!task)
++		return -EPERM;
++	mm = READ_ONCE(task->mm);
++	if (!mm || !lkl_ext_user_mm_managed(mm))
++		return -EPERM;
++	return atomic_read_acquire(&mm->context.ext_user->pending_ops);
++}
++
+ /*
+  * Only stopped native user threads call this: native faults are fatal, so the
+  * next resume must not precede Linux PTE population and native projection.
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -137,6 +137,8 @@ int lkl_ext_user_register_projection_ops(
+ 	const struct lkl_ext_user_projection_ops *);
+ int lkl_ext_user_attach_vmspace(struct lkl_external_task *, void *);
+ int lkl_ext_user_attach_vmspace_unbound(struct lkl_external_task *, void *);
+ int lkl_ext_user_flush_projection(struct lkl_external_task *);
++/* Lock-free pending-op count for the caller's bound, live mm; negative on error. */
++int lkl_ext_user_projection_pending(struct lkl_external_task *);
+ int lkl_ext_user_reserve_translation(struct lkl_external_task *, uint64_t,
+ 				     uint64_t, uint64_t *);

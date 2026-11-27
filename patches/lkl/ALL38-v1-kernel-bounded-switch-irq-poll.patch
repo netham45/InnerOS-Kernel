@@ -1,0 +1,50 @@
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -1895,11 +1895,13 @@
+ }
+ 
+ /* A fiber can pass the lease through arbitrarily many fiber-to-fiber task
+- * switches without returning to the host carrier's outermost put. After the
+- * scheduler has released its runqueue lock, return that runnable fiber to
+- * its carrier when a host thread has waited beyond this switch/time budget.
+- * The carrier's existing put then reserves and posts one CPU semaphore
+- * sleeper. The runqueue lock has been released before the host handoff. */
++ * switches without returning to the host carrier's outermost put. At the
++ * unlocked post-switch safe point, service one bounded inline IRQ batch even
++ * when no host lease sleeper is waiting. A pending IRQ otherwise waits until
++ * an unrelated lease release despite the Linux task continuing to switch.
++ * Afterward, return the runnable fiber to its carrier only when a host thread
++ * has waited beyond the switch/time budget. The carrier's put reserves and
++ * posts one CPU semaphore sleeper. */
+ #define LKL_CPU_FIBER_FAIR_SWITCHES 8U
+ #define LKL_CPU_FIBER_FAIR_TSC 2000000ULL
+ 
+@@ -1907,9 +1909,25 @@
+ {
+ 	struct thread_info *ti = current_thread_info();
+ 
+-	if (!ti->fiber || !READ_ONCE(cpu.sleepers) ||
+-	    READ_ONCE(cpu.count) != 1 ||
++	if (!ti->fiber || READ_ONCE(cpu.count) != 1 ||
+ 	    !lkl_ops->thread_equal(READ_ONCE(cpu.owner), lkl_ops->thread_self()))
++		return;
++
++	if (unlikely(READ_ONCE(cpu.irqs_pending)) &&
++	    lkl_cpu_inline_irq_enabled() && !irqs_disabled() &&
++	    !in_interrupt()) {
++		lkl_ops->mutex_lock(cpu.lock);
++		if (cpu.irqs_pending) {
++			cpu.irqs_pending = false;
++			lkl_cpu_acct_irq_defer_add(lkl_cpu_acct_tsc() -
++						   cpu.irq_pend_tsc);
++			lkl_ops->mutex_unlock(cpu.lock);
++			(void)run_irqs_bounded(LKL_INLINE_IRQ_BUDGET);
++		} else {
++			lkl_ops->mutex_unlock(cpu.lock);
++		}
++	}
++	if (!READ_ONCE(cpu.sleepers))
+ 		return;
+ 	if (READ_ONCE(cpu_acct_hold_switches) < LKL_CPU_FIBER_FAIR_SWITCHES &&
+ 	    lkl_cpu_acct_tsc() - READ_ONCE(cpu.acct_start) <

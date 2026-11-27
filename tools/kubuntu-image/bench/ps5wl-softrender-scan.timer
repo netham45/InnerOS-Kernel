@@ -1,0 +1,11 @@
+[Unit]
+Description=Sample every guest process using LLVM software graphics once per minute
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=60s
+AccuracySec=1s
+Unit=ps5wl-softrender-scan.service
+
+[Install]
+WantedBy=timers.target

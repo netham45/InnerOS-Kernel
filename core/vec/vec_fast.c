@@ -1,0 +1,492 @@
+/*
+ * vec_fast.c - raw syscall fast table (see vec_fast.h).
+ *
+ * Sequence of one attempt, every step a refusal point that leaves the trapframe, the registers and user memory untouched (the
+ * ordinary Linux entry then runs and decides: EFAULT, policy, signals, everything):
+ *
+ *   1. alive/inflight gate      Linux is up (BOOT reached RUNNING, HALT/RESET quiesce not started); inflight++ so the kernel
+ *                               structures read below cannot be freed under us (lkl_vec_fast_quiesce waits for inflight == 0)
+ *   2. native gates             not DEAD, the ktask is quiet: no kick, not killed, not in an entry, no BSD signal pending, not dying
+ *   3. one entry frame          (lkl_host_entry_run on the kernel stack: a core fault becomes DEAD, not a panic)
+ *        bind                   Linux-side admission + the vvar pointers (lkl_external_task_fast_bind, lease-free)
+ *        compute                the vDSO algorithm over the vvar data (vec_fast_calc.h), into local buffers
+ *        recheck                Linux-side admission again: THE LINEARIZATION POINT of the syscall
+ *   4. native gates again       a kick published during the compute refuses here, before anything is written
+ *   5. inflight--, copyout      plain kernel context: copyout() clears pcb_onfault on exit, so it must not run inside the frame
+ *                               (that would lose the frame's fault catcher); a fault refuses (counted separately)
+ *   6. commit                   rax = result; the caller writes the registers back through lkl_vec_regs_to_tf (same return
+ *                               boundary as every other syscall); vec_note_user_time keeps the native user-time accounting
+ *
+ * A policy change, signal or kick that lands after the recheck is ordered after the syscall, exactly as if it had arrived while the
+ * guest was already back in user mode: the kick is a BSD signal delivered at the AST on the way out of this syscall.
+ */
+#include "vec_internal.h"
+#include "vec_fast.h"
+#include "vec_fast_calc.h"
+#include "lkl_host.h"
+
+/* The kernel entry points (kernel/arch/lkl/kernel/external_handles.inc), lease-free, callable on the endpoint thread. */
+int lkl_external_task_fast_bind(void *task, struct lkl_fast_bind *out);       /* 0 = admitted */
+int lkl_external_task_fast_recheck(void *task);                              /* 0 = still admitted */
+int lkl_external_task_fast_ident(void *task, u32 nr, u64 *ret);               /* LKL_FAST_IDENT_*: 0 = *ret is the answer */
+void lkl_external_ident_enable(int on);                                       /* the Linux-side gate/publisher knob */
+int lkl_external_task_fast_futex_wake(void *task, unsigned long uaddr, u64 *ret);   /* LKL_FAST_FUTEX_*: 0 = *ret (0) is the answer */
+void lkl_external_futex_fast_enable(int on);                                  /* the Linux-side knob */
+/* Mirror of LKL_FAST_FUTEX_* in kernel/arch/lkl/include/asm/ext_user.h. */
+#define FFX_OK       0
+#define FFX_POLICY   1
+#define FFX_ACCT     4
+#define FFX_NONEMPTY 5
+#define FFX_ARGS     6
+/* Mirror of LKL_FAST_IDENT_* in kernel/arch/lkl/include/asm/ext_user.h (the kernel side owns the meaning; a new class must be added to both). */
+#define FI_OK     0
+#define FI_POLICY 1
+#define FI_BUSY   2
+#define FI_STALE  3
+#define FI_ACCT   4
+
+#define FA_TIME  1u             /* the time table is on (LKL_BOOT_F_FASTCALL) */
+#define FA_IDENT 2u             /* the identity table is on (LKL_BOOT_F_FASTIDENT) */
+#define FA_FUTEX 4u             /* the private futex-wake table is on (LKL_BOOT_F_FASTFUTEX) */
+static u32 fast_alive;          /* FA_* mask; 0 = no attempt is admitted */
+static u32 fast_inflight;
+static struct lkl_vec_fast_stats fst;
+static struct lkl_vec_fastfutex_stats ffx;
+
+#define FST(f) __atomic_add_fetch(&fst.f, 1, __ATOMIC_RELAXED)
+
+void
+lkl_vec_fast_enable(void)
+{
+    __atomic_or_fetch(&fast_alive, FA_TIME, __ATOMIC_SEQ_CST);
+}
+
+void
+lkl_vec_fastident_enable(void)
+{
+    lkl_external_ident_enable(1);               /* the Linux side starts opening gate intervals and publishing before any attempt is admitted */
+    __atomic_or_fetch(&fast_alive, FA_IDENT, __ATOMIC_SEQ_CST);
+}
+
+void
+lkl_vec_fastfutex_enable(void)
+{
+    lkl_external_futex_fast_enable(1);
+    __atomic_or_fetch(&fast_alive, FA_FUTEX, __ATOMIC_SEQ_CST);
+}
+
+int
+lkl_vec_fastfutex_enabled(void)
+{
+    return (__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_FUTEX) != 0;
+}
+
+int
+lkl_vec_fast_enabled(void)
+{
+    return (__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_TIME) != 0;
+}
+
+int
+lkl_vec_fastident_enabled(void)
+{
+    return (__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_IDENT) != 0;
+}
+
+void
+lkl_vec_fast_quiesce(void)
+{
+    __atomic_store_n(&fast_alive, 0, __ATOMIC_SEQ_CST);
+    /* An attempt is microseconds long; sleep in 1 ms steps (never spin) until the last one has left. */
+    while (__atomic_load_n(&fast_inflight, __ATOMIC_SEQ_CST) != 0)
+        (void)VI->pause_sbt("lklfast", 4294967ll /* 1 ms */, 0, 0);
+    lkl_external_ident_enable(0);               /* after the drain: no reader is left that could see the knob change */
+    lkl_external_futex_fast_enable(0);
+}
+
+void
+lkl_vec_fast_stats_get(struct lkl_vec_fast_stats *out)
+{
+    const u64 *src = (const u64 *)&fst;
+    u64 *dst = (u64 *)out;
+    unsigned i;
+
+    for (i = 0; i < sizeof(*out) / sizeof(u64); i++)
+        dst[i] = __atomic_load_n(&src[i], __ATOMIC_RELAXED);
+}
+
+void
+lkl_vec_fastfutex_stats_get(struct lkl_vec_fastfutex_stats *out)
+{
+    const u64 *src = (const u64 *)&ffx;
+    u64 *dst = (u64 *)out;
+    unsigned i;
+
+    for (i = 0; i < sizeof(*out) / sizeof(u64); i++)
+        dst[i] = __atomic_load_n(&src[i], __ATOMIC_RELAXED);
+}
+
+/* The ktask is quiet: nothing is pending that the ordinary entry would have to look at first. */
+static inline int
+fast_quiet(void *td, struct lkl_ktask *kt)
+{
+    return !lkl_host_is_dead() &&
+           !__atomic_load_n(&kt->killed, __ATOMIC_SEQ_CST) &&
+           !__atomic_load_n(&kt->kick_pending, __ATOMIC_SEQ_CST) &&
+           !__atomic_load_n(&kt->in_entry, __ATOMIC_SEQ_CST) &&
+           !vec_dying(td) && !vec_single_exit(td) && !vec_other_pending(td);
+}
+
+struct fast_out {
+    u64 uptr;                   /* user destination, 0 = nothing to write */
+    u32 len;
+    u8 buf[16];
+};
+
+struct fast_ctx {
+    void *task;
+    u32 nr;
+    u64 a0, a1;
+    u32 cpu;                    /* getcpu: the caller's virtual CPU (read natively, before the kernel frame) */
+    int why;                    /* 0 = answered; otherwise the refusal class */
+    lkl_s64 ret;
+    struct fast_out out[2];
+};
+#define WHY_OK       0
+#define WHY_POLICY   1          /* Linux-side admission refused (bind or recheck) */
+#define WHY_COMPUTE  2          /* the vDSO algorithm refuses (odd/changed seq, mode, unsupported clock, overflow) */
+#define WHY_ARGS     3          /* NULL output of a call that needs one: Linux decides */
+
+static void
+put64(u8 *p, lkl_u64 v)
+{
+    unsigned i;
+
+    for (i = 0; i < 8; i++)
+        p[i] = (u8)(v >> (8 * i));
+}
+
+static void
+put32(u8 *p, lkl_u32 v)
+{
+    unsigned i;
+
+    for (i = 0; i < 4; i++)
+        p[i] = (u8)(v >> (8 * i));
+}
+
+static void
+fast_frame(void *arg)
+{
+    struct fast_ctx *c = arg;
+    struct lkl_fast_bind b;
+    struct fast_ts ts;
+    lkl_s64 sec = 0, usec = 0;
+    lkl_s32 minw = 0, dst = 0;
+    lkl_u64 res = 0;
+
+    c->why = WHY_POLICY;
+    if (lkl_external_task_fast_bind(c->task, &b) != 0)
+        return;
+    c->why = WHY_COMPUTE;
+    c->ret = 0;
+    switch (c->nr) {
+    case LKL_NR_CLOCK_GETTIME:
+        if (c->a1 == 0) { c->why = WHY_ARGS; return; }
+        if (fast_clock_gettime(b.vd, b.real, (lkl_s32)c->a0, &ts) != 0)
+            return;
+        c->out[0].uptr = c->a1; c->out[0].len = 16;
+        put64(c->out[0].buf, (lkl_u64)ts.sec); put64(c->out[0].buf + 8, (lkl_u64)ts.nsec);
+        break;
+    case LKL_NR_CLOCK_GETRES:
+        if (fast_clock_getres(b.vd, b.real, b.low_res_nsec, (lkl_s32)c->a0, &res) != 0)
+            return;
+        if (c->a1 != 0) {                       /* a NULL result pointer is valid: only the clock id is checked */
+            c->out[0].uptr = c->a1; c->out[0].len = 16;
+            put64(c->out[0].buf, 0); put64(c->out[0].buf + 8, res);
+        }
+        break;
+    case LKL_NR_GETTIMEOFDAY:
+        if (c->a0 == 0 && c->a1 == 0)
+            break;                              /* nothing to do: returns 0 */
+        if (fast_gettimeofday(b.vd, b.real, c->a0 != 0, c->a1 != 0, &sec, &usec, &minw, &dst) != 0)
+            return;
+        if (c->a0 != 0) {
+            c->out[0].uptr = c->a0; c->out[0].len = 16;
+            put64(c->out[0].buf, (lkl_u64)sec); put64(c->out[0].buf + 8, (lkl_u64)usec);
+        }
+        if (c->a1 != 0) {
+            c->out[1].uptr = c->a1; c->out[1].len = 8;
+            put32(c->out[1].buf, (lkl_u32)minw); put32(c->out[1].buf + 4, (lkl_u32)dst);
+        }
+        break;
+    case LKL_NR_TIME:
+        c->ret = fast_time(b.vd, b.real);
+        if (c->a0 != 0) {
+            c->out[0].uptr = c->a0; c->out[0].len = 8;
+            put64(c->out[0].buf, (lkl_u64)c->ret);
+        }
+        break;
+    case LKL_NR_GETCPU:
+        if (c->a0 != 0) { c->out[0].uptr = c->a0; c->out[0].len = 4; put32(c->out[0].buf, c->cpu); }
+        if (c->a1 != 0) { c->out[1].uptr = c->a1; c->out[1].len = 4; put32(c->out[1].buf, b.vd[0].node); }
+        break;
+    default:
+        return;
+    }
+    /* The linearization point: admission once more, after the clock was read and before anything is written. */
+    c->why = WHY_POLICY;
+    if (lkl_external_task_fast_recheck(c->task) != 0)
+        return;
+    c->why = WHY_OK;
+}
+
+static int
+call_index(u32 nr)
+{
+    switch (nr) {
+    case LKL_NR_GETTIMEOFDAY: return 0;
+    case LKL_NR_TIME: return 1;
+    case LKL_NR_CLOCK_GETTIME: return 2;
+    case LKL_NR_CLOCK_GETRES: return 3;
+    case LKL_NR_GETCPU: return 4;
+    default: return -1;
+    }
+}
+
+/* ---- the identity table (kernel side: ident_gate.h; proof: docs/KERNEL_LKL_KPI.md "Identity fast path") ---- */
+static int
+ident_index(u32 nr)
+{
+    switch (nr) {
+    case LKL_NR_GETPID: return 0;
+    case LKL_NR_GETTID: return 1;
+    case LKL_NR_GETPPID: return 2;
+    case LKL_NR_GETUID: return 3;
+    case LKL_NR_GETEUID: return 4;
+    case LKL_NR_GETGID: return 5;
+    case LKL_NR_GETEGID: return 6;
+    default: return -1;
+    }
+}
+
+struct ident_ctx {
+    void *task;
+    u32 nr;
+    int rc;                     /* FI_* */
+    u64 ret;
+};
+
+static void
+ident_frame(void *arg)
+{
+    struct ident_ctx *c = arg;
+
+    c->rc = lkl_external_task_fast_ident(c->task, c->nr, &c->ret);
+}
+
+/*
+ * One identity attempt.  Every refusal leaves the trapframe and the registers untouched and the ordinary Linux entry answers.  The
+ * kernel call does the whole Linux-side work (admission, snapshot read, the gate recheck that linearizes the syscall, admission
+ * again); what is left here is the native half: the ktask must be quiet before and after (a kick published during the attempt
+ * refuses), and a hit may not skip charging user time (a due tick refuses: the ordinary entry notes and charges it).  There is no
+ * copyout and no user memory involved, so nothing between the kernel's recheck and the register write can fault.
+ */
+static int
+fast_ident(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int ii)
+{
+    struct lkl_host_entry e;
+    struct ident_ctx c;
+    int r;
+
+    if (ii < 0 || !(__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_IDENT))
+        return VF_NORMAL;
+    if (regs->orig_rax >> 32)                   /* a 64-bit number that only truncates to ours */
+        return VF_NORMAL;
+    if (kt == NULL || kt->handle == NULL)
+        return VF_NORMAL;
+    __atomic_add_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
+    if (!(__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_IDENT) || !fast_quiet(td, kt)) {  /* Dekker with quiesce, as above */
+        __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
+        FST(ident_refused);
+        return VF_NORMAL;
+    }
+    if (vec_user_time_due(td, kt)) {
+        __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
+        FST(ident_refused);
+        FST(ident_acct);
+        return VF_NORMAL;
+    }
+    c.task = kt->handle;
+    c.nr = (u32)regs->orig_rax;
+    c.rc = FI_POLICY;
+    c.ret = 0;
+    r = lkl_host_entry_run(&e, ident_frame, &c);
+    __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);    /* the kernel structures are not touched again */
+    if (r != LKL_HOST_ENTRY_NORMAL) {
+        FST(ident_refused);
+        return r == LKL_HOST_ENTRY_DEAD ? VF_DEAD : VF_NORMAL;
+    }
+    if (c.rc != FI_OK) {
+        FST(ident_refused);
+        switch (c.rc) {
+        case FI_BUSY: FST(ident_busy); break;
+        case FI_STALE: FST(ident_stale); break;
+        case FI_ACCT: FST(ident_acct); break;
+        default: FST(ident_policy); break;
+        }
+        return VF_NORMAL;
+    }
+    if (!fast_quiet(td, kt)) {                  /* a kick / signal / kill arrived during the attempt: the ordinary entry sees it first */
+        FST(ident_refused);
+        return VF_NORMAL;
+    }
+    regs->rax = c.ret;
+    __atomic_add_fetch(&fst.ident_per_call[ii], 1, __ATOMIC_RELAXED);
+    return VF_DONE;
+}
+
+/* ---- the private futex-wake table (kernel side: external_handles.inc lkl_external_task_fast_futex_wake; design and proof: docs/PS5_FUTEX_WAKE_FAST.md) ---- */
+struct futex_ctx {
+    void *task;
+    unsigned long uaddr;
+    int rc;                     /* FFX_* */
+    u64 ret;
+};
+
+static void
+futex_frame(void *arg)
+{
+    struct futex_ctx *c = arg;
+
+    c->rc = lkl_external_task_fast_futex_wake(c->task, c->uaddr, &c->ret);
+}
+
+#define FFXS(f) __atomic_add_fetch(&ffx.f, 1, __ATOMIC_RELAXED)
+
+/*
+ * futex(uaddr, op, val, ...) with op exactly FUTEX_WAKE_PRIVATE (0x81) or FUTEX_WAKE_BITSET_PRIVATE (0x8a, val3 != 0; the ordinary entry answers -EINVAL for 0): when the futex's hash
+ * bucket has no waiter the answer is 0 and nothing else happens in the kernel.  Everything else (shared futexes, other ops, FUTEX_CLOCK_REALTIME, REQUEUE, WAKE_OP, PI, a bucket with a
+ * waiter, any policy) is the ordinary entry's.  No user memory is touched; the structure of the attempt is the identity path's (inflight / quiet / entry frame / quiet again).
+ */
+static int
+fast_futex(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs)
+{
+    struct lkl_host_entry e;
+    struct futex_ctx c;
+    int r;
+
+    if (!(__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_FUTEX))
+        return VF_NORMAL;
+    if (regs->orig_rax >> 32 || kt == NULL || kt->handle == NULL || kt->ia32_process)
+        return VF_NORMAL;
+    if (!(regs->rsi == 0x81 || (regs->rsi == 0x8a && (regs->r9 & 0xffffffffu) != 0)))
+        return VF_NORMAL;
+    FFXS(attempts);
+    __atomic_add_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
+    if (!(__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_FUTEX) || !fast_quiet(td, kt)) {     /* Dekker with quiesce, as above */
+        __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
+        FFXS(refused);
+        return VF_NORMAL;
+    }
+    if (vec_user_time_due(td, kt)) {
+        __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
+        FFXS(refused);
+        FFXS(acct);
+        return VF_NORMAL;
+    }
+    c.task = kt->handle;
+    c.uaddr = (unsigned long)regs->rdi;
+    c.rc = FFX_POLICY;
+    c.ret = 0;
+    r = lkl_host_entry_run(&e, futex_frame, &c);
+    __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);    /* the kernel structures are not touched again */
+    if (r != LKL_HOST_ENTRY_NORMAL) {
+        FFXS(refused);
+        return r == LKL_HOST_ENTRY_DEAD ? VF_DEAD : VF_NORMAL;
+    }
+    if (c.rc != FFX_OK) {
+        FFXS(refused);
+        switch (c.rc) {
+        case FFX_NONEMPTY: FFXS(nonempty); break;
+        case FFX_ACCT: FFXS(acct); break;
+        case FFX_ARGS: FFXS(args); break;
+        default: FFXS(policy); break;
+        }
+        return VF_NORMAL;
+    }
+    if (!fast_quiet(td, kt)) {                  /* a kick / signal / kill arrived during the attempt: the ordinary entry sees it first */
+        FFXS(refused);
+        return VF_NORMAL;
+    }
+    regs->rax = c.ret;
+    FFXS(hits);
+    if (regs->rsi == 0x8a)
+        FFXS(bitset_hits);
+    return VF_DONE;
+}
+
+int
+vec_fast_try(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs)
+{
+    struct lkl_host_entry e;
+    struct fast_ctx c;
+    int idx = call_index((u32)regs->orig_rax), i, r;
+
+    if (idx < 0) {
+        if ((u32)regs->orig_rax == LKL_NR_FUTEX)
+            return fast_futex(td, kt, regs);
+        return fast_ident(td, kt, regs, ident_index((u32)regs->orig_rax));
+    }
+    if (!(__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_TIME))
+        return VF_NORMAL;
+    if (regs->orig_rax >> 32)                   /* a 64-bit number that only truncates to ours */
+        return VF_NORMAL;
+    if (kt == NULL || kt->handle == NULL)
+        return VF_NORMAL;
+    __atomic_add_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
+    if (!(__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_TIME) || !fast_quiet(td, kt)) {   /* Dekker with quiesce: alive is re-read after inflight */
+        __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
+        FST(refused);
+        return VF_NORMAL;
+    }
+    c.task = kt->handle;
+    c.nr = (u32)regs->orig_rax;
+    c.a0 = regs->rdi;
+    c.a1 = regs->rsi;
+    c.cpu = c.nr == LKL_NR_GETCPU ? lkl_vec_host_vcpu(td) : 0;
+    c.why = WHY_COMPUTE;
+    c.ret = 0;
+    for (i = 0; i < 2; i++) {
+        c.out[i].uptr = 0;
+        c.out[i].len = 0;
+    }
+    r = lkl_host_entry_run(&e, fast_frame, &c);
+    __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);    /* the kernel structures are not touched again */
+    if (r != LKL_HOST_ENTRY_NORMAL) {
+        FST(refused);
+        return r == LKL_HOST_ENTRY_DEAD ? VF_DEAD : VF_NORMAL;
+    }
+    if (c.why != WHY_OK) {
+        FST(refused);
+        if (c.why == WHY_POLICY)
+            FST(refused_policy);
+        return VF_NORMAL;
+    }
+    if (!fast_quiet(td, kt)) {                  /* a kick / signal / kill arrived during the compute: the ordinary entry sees it first */
+        FST(refused);
+        return VF_NORMAL;
+    }
+    for (i = 0; i < 2; i++) {
+        if (c.out[i].len != 0 && VI->copyout(c.out[i].buf, (void *)(unsigned long)c.out[i].uptr, c.out[i].len) != 0) {
+            FST(refused);
+            FST(refused_fault);
+            return VF_NORMAL;
+        }
+    }
+    vec_note_user_time(td, kt);
+    regs->rax = (u64)c.ret;
+    FST(hits);
+    __atomic_add_fetch(&fst.per_call[idx], 1, __ATOMIC_RELAXED);
+    return VF_DONE;
+}

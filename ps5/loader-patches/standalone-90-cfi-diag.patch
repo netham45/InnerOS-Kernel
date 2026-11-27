@@ -1,0 +1,29 @@
+diff -r s10base/phase3_runtime1060.c s10/phase3_runtime1060.c
+--- a/phase3_runtime1060.c	2026-11-19 10:57:22.421470139 -0700
++++ b/phase3_runtime1060.c	2026-11-19 10:58:54.524262338 -0700
+@@ -527,7 +527,24 @@
+   g.code_leaf_address=pre->code_leaf_address;g.code_leaf_original=pre->code_leaf_original;g.code_leaf_final=pre->code_leaf_prepared&~FW1060_PAGE_WRITABLE&~FW1060_PAGE_NX&~FW1060_PAGE_XOTEXT;g.data_leaf_address=pre->data_leaf_address;g.data_leaf_value=pre->data_leaf_value;
+   memcpy(g.clone_leaf_address,pre->clone_leaf_address,sizeof(g.clone_leaf_address));memcpy(g.clone_leaf_value,pre->clone_leaf_value,sizeof(g.clone_leaf_value));g.owner_magic=PHASE2_OWNER_MAGIC;g.state=PHASE2_ROUTER_INSTALLING;
+   for(unsigned i=0;i<FW1060_CFI_PAIR_COUNT;++i){const fw1060_cfi_pair_t *pair=&g_fw1060_profile.cfi_pairs[i];g.cfi[i].thunk=KERNEL_ADDRESS_TEXT_BASE+pair->thunk_offset;g.cfi[i].landing=KERNEL_ADDRESS_TEXT_BASE+pair->landing_offset;
+-    if(kernel_copyout(g.cfi[i].thunk,g.cfi[i].saved_thunk,sizeof(g.cfi[i].saved_thunk))||kernel_copyout(g.cfi[i].landing,g.cfi[i].saved_landing,sizeof(g.cfi[i].saved_landing))||fw1060_verify_cfi_pair(pair,g.cfi[i].saved_thunk,g.cfi[i].saved_landing))return 41;g.cfi[i].owned=1;}
++    if(!kernel_copyout(g.cfi[i].thunk,g.cfi[i].saved_thunk,sizeof(g.cfi[i].saved_thunk))&&!kernel_copyout(g.cfi[i].landing,g.cfi[i].saved_landing,sizeof(g.cfi[i].saved_landing))&&
++       !memcmp(g.cfi[i].saved_thunk,pair->thunk_bytes,pair->thunk_size)&&
++       g.cfi[i].saved_landing[0]==0x48&&g.cfi[i].saved_landing[1]==0xb8&&g.cfi[i].saved_landing[10]==0xff&&g.cfi[i].saved_landing[11]==0xe0&&
++       !memcmp(g.cfi[i].saved_landing+12,pair->landing_bytes+12,FW1060_LANDING_BYTES-12)){
++      /* Stale landing stub of an install that never published its thunk (thunk is stock, so nothing jumps there):
++         restore the stock padding, read it back, and let the normal verification below decide. */
++      (void)p3phase(client,"cfi-landing-heal",i,g.cfi[i].landing);
++      if(!kernel_copyin(pair->landing_bytes,g.cfi[i].landing,FW1060_LANDING_BYTES))
++        (void)kernel_copyout(g.cfi[i].landing,g.cfi[i].saved_landing,sizeof(g.cfi[i].saved_landing));}
++    if(kernel_copyout(g.cfi[i].thunk,g.cfi[i].saved_thunk,sizeof(g.cfi[i].saved_thunk))||kernel_copyout(g.cfi[i].landing,g.cfi[i].saved_landing,sizeof(g.cfi[i].saved_landing))||fw1060_verify_cfi_pair(pair,g.cfi[i].saved_thunk,g.cfi[i].saved_landing)){
++      uint64_t seen_thunk,seen_landing,want_thunk,want_landing;
++      memcpy(&seen_thunk,g.cfi[i].saved_thunk,8);memcpy(&seen_landing,g.cfi[i].saved_landing,8);
++      memcpy(&want_thunk,pair->thunk_bytes,8);memcpy(&want_landing,pair->landing_bytes,8);
++      (void)p3phase(client,"cfi-refused-pair",i,g.cfi[i].thunk);
++      (void)p3phase(client,"cfi-refused-thunk",seen_thunk,want_thunk);
++      (void)p3phase(client,"cfi-refused-landing",seen_landing,want_landing);
++      return 41;}
++    g.cfi[i].owned=1;}
+   init_size=phase3_build_init_router(code+PHASE3_INIT_ROUTER_OFFSET,0x200,ma,g.cfi[2].thunk,PHASE2_TD_PROC_OFFSET,g_fw1060_profile.thread_retval0_offset);
+ #ifdef PHASE3_REINIT
+   hello_size=phase3_build_hello_router_v2(code+PHASE3_HELLO_ROUTER_OFFSET,0x200,ma,g.cfi[3].thunk,PHASE2_TD_PROC_OFFSET);

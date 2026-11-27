@@ -1,0 +1,325 @@
+diff --git a/arch/lkl/Kconfig b/arch/lkl/Kconfig
+index 7b11b4d40..fdd69c2a5 100644
+--- a/arch/lkl/Kconfig
++++ b/arch/lkl/Kconfig
+@@ -1,6 +1,7 @@
+ config LKL
+ 	def_bool y
+-	depends on !SMP && !COREDUMP && !SECCOMP && !UPROBES && !COMPAT && !USER_RETURN_NOTIFIER
++	depends on !SMP && !COREDUMP && !UPROBES && !COMPAT && !USER_RETURN_NOTIFIER
++	select HAVE_ARCH_SECCOMP_FILTER
+ 	select ARCH_THREAD_STACK_ALLOCATOR
+ 	select GENERIC_ATOMIC64
+ 	select GENERIC_HWEIGHT
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index eec9447f3..9f077625a 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -56,6 +56,7 @@ LKL_ENTRY_POINTS := lkl_start_kernel lkl_sys_halt lkl_syscall lkl_trigger_irq \
+ 	lkl_external_task_bind lkl_external_task_bind_diagnostic \
+ 	lkl_external_task_try_bind lkl_external_task_unbind \
+ 	lkl_external_task_get_identity lkl_external_task_clone \
++	lkl_external_task_seccomp \
+ 	lkl_external_task_commit lkl_external_task_rollback \
+ 	lkl_external_task_exit_commit lkl_external_task_wait \
+ 	lkl_external_task_release lkl_external_task_set_signal_notifier \
+diff --git a/arch/lkl/include/asm/external_tasks.h b/arch/lkl/include/asm/external_tasks.h
+index 2d865a804..15f9ac196 100644
+--- a/arch/lkl/include/asm/external_tasks.h
++++ b/arch/lkl/include/asm/external_tasks.h
+@@ -39,4 +39,12 @@ int lkl_external_task_waitid(struct lkl_external_task *parent, int which,
+ 			     int id, int options,
+ 			     struct lkl_external_wait_result *result);
+ 
++/* Architecture seccomp register hooks for a serialized external syscall. */
++long lkl_external_syscall_get_nr(void);
++long lkl_external_syscall_get_result(void);
++void lkl_external_syscall_set_result(long error, long value);
++void lkl_external_syscall_get_arguments(unsigned long arguments[6]);
++int lkl_external_task_seccomp(s32 number, const u64 arguments[6],
++			      u64 instruction_pointer, s64 *result_out);
++
+ #endif
+diff --git a/arch/lkl/include/asm/syscall.h b/arch/lkl/include/asm/syscall.h
+index a1ae40026..9639a8def 100644
+--- a/arch/lkl/include/asm/syscall.h
++++ b/arch/lkl/include/asm/syscall.h
+@@ -2,12 +2,65 @@
+ #ifndef _ASM_LKL_SYSCALL_H
+ #define _ASM_LKL_SYSCALL_H
+ 
+-static inline int
+-syscall_get_arch(struct task_struct *task)
++#include <linux/audit.h>
++#include <asm/external_tasks.h>
++
++struct pt_regs;
++
++static inline int syscall_get_nr(struct task_struct *task, struct pt_regs *regs)
++{
++	(void)task;
++	(void)regs;
++	return (int)lkl_external_syscall_get_nr();
++}
++
++static inline void syscall_rollback(struct task_struct *task,
++				    struct pt_regs *regs)
++{
++	(void)task;
++	(void)regs;
++}
++
++static inline long syscall_get_error(struct task_struct *task,
++				     struct pt_regs *regs)
++{
++	long result = lkl_external_syscall_get_result();
++
++	(void)task;
++	(void)regs;
++	return result < 0 && result >= -4095 ? result : 0;
++}
++
++static inline long syscall_get_return_value(struct task_struct *task,
++					    struct pt_regs *regs)
++{
++	(void)task;
++	(void)regs;
++	return lkl_external_syscall_get_result();
++}
++
++static inline void syscall_set_return_value(struct task_struct *task,
++					    struct pt_regs *regs,
++					    int error, long value)
+ {
+-	return 0;
++	(void)task;
++	(void)regs;
++	lkl_external_syscall_set_result(error, value);
+ }
+ 
+-#include <asm-generic/syscall.h>
++static inline void syscall_get_arguments(struct task_struct *task,
++					 struct pt_regs *regs,
++					 unsigned long *arguments)
++{
++	(void)task;
++	(void)regs;
++	lkl_external_syscall_get_arguments(arguments);
++}
++
++static inline int syscall_get_arch(struct task_struct *task)
++{
++	(void)task;
++	return AUDIT_ARCH_X86_64;
++}
+ 
+ #endif /* _ASM_LKL_SYSCALL_H */
+diff --git a/arch/lkl/include/asm/thread_info.h b/arch/lkl/include/asm/thread_info.h
+index 76fb9b345..86e5ce43e 100644
+--- a/arch/lkl/include/asm/thread_info.h
++++ b/arch/lkl/include/asm/thread_info.h
+@@ -69,6 +69,8 @@ void threads_cleanup(void);
+ #define TIF_HOST_THREAD			8
+ #define TIF_NOTIFY_SIGNAL		9
+ #define TIF_EXIT_JB			10
++#define TIF_SECCOMP			11
++#define _TIF_SECCOMP			(1UL << TIF_SECCOMP)
+ 
+ #define __HAVE_THREAD_FUNCTIONS
+ 
+diff --git a/arch/lkl/kernel/external_tasks.c b/arch/lkl/kernel/external_tasks.c
+index 9c0d3c7aa..103f6d242 100644
+--- a/arch/lkl/kernel/external_tasks.c
++++ b/arch/lkl/kernel/external_tasks.c
+@@ -28,6 +28,7 @@
+ #include <linux/rseq.h>
+ #include <linux/security.h>
+ #include <linux/sched/mm.h>
++#include <linux/seccomp.h>
+ #include <linux/sched/signal.h>
+ #include <linux/sched/task.h>
+ #include <linux/signal.h>
+@@ -41,6 +42,7 @@
+ #include <linux/user_events.h>
+ #include <linux/wait.h>
+ #include <linux/xarray.h>
++#include <uapi/linux/audit.h>
+ #include <uapi/linux/sched.h>
+ #include <uapi/linux/wait.h>
+ #include <asm/cpu.h>
+@@ -75,8 +77,9 @@ struct lkl_external_console {
+ #define LKL_EXT_CLONE_TID (CLONE_PARENT_SETTID | CLONE_CHILD_SETTID | \
+ 	CLONE_CHILD_CLEARTID)
+ #define LKL_EXT_CLONE_ALLOWED (CLONE_VM | CLONE_FS | CLONE_FILES | \
+-	CLONE_SIGHAND | CLONE_THREAD | CLONE_NEWNS | CLONE_SYSVSEM | \
+-	LKL_EXT_CLONE_TID | CLONE_VFORK | CLONE_CLEAR_SIGHAND)
++	CLONE_SIGHAND | CLONE_THREAD | CLONE_NEWNS | CLONE_NEWUTS | \
++	CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET | \
++	CLONE_SYSVSEM | LKL_EXT_CLONE_TID | CLONE_VFORK | CLONE_CLEAR_SIGHAND)
+ 
+ enum lkl_external_task_state {
+ 	LKL_EXT_PREPARED,
+@@ -239,6 +242,10 @@ struct lkl_external_task {
+ 	bool tid_registered;
+ 	struct lkl_external_vfork *vfork_parent, *vfork_child;
+ 	bool exec_detach_pending;
++	bool syscall_active;
++	s32 syscall_number;
++	u64 syscall_arguments[6];
++	s64 syscall_result;
+ 	struct lkl_external_mapping_transaction *mapping_storage;
+ 	struct list_head list;
+ };
+@@ -2728,6 +2735,106 @@ int lkl_external_task_get_identity(struct lkl_external_task *handle,
+ 	return 0;
+ }
+ 
++static struct lkl_external_task *active_syscall(void)
++{
++	struct lkl_task_binding *binding = current_binding();
++
++	if (!binding || !binding->external || !binding->external->syscall_active)
++		return NULL;
++	return binding->external;
++}
++
++long lkl_external_syscall_get_nr(void)
++{
++	struct lkl_external_task *handle = active_syscall();
++
++	if (!handle)
++		return -1;
++	/* Strict mode's fixed allow-list is compiled with LKL's asm-generic
++	 * numbers. Filters still receive the original x86-64 number through the
++	 * explicit seccomp_data passed below. */
++	if (current->seccomp.mode == SECCOMP_MODE_STRICT) {
++		switch (handle->syscall_number) {
++		case 0: return __NR_read;
++		case 1: return __NR_write;
++		case 15: return __NR_rt_sigreturn;
++		case 60: return __NR_exit;
++		}
++	}
++	return handle->syscall_number;
++}
++
++long lkl_external_syscall_get_result(void)
++{
++	struct lkl_external_task *handle = active_syscall();
++
++	return handle ? handle->syscall_result : -ENOSYS;
++}
++
++void lkl_external_syscall_set_result(long error, long value)
++{
++	struct lkl_external_task *handle = active_syscall();
++
++	if (handle)
++		handle->syscall_result = error ? error : value;
++}
++
++void lkl_external_syscall_get_arguments(unsigned long arguments[6])
++{
++	struct lkl_external_task *handle = active_syscall();
++	unsigned int index;
++
++	if (!handle) {
++		memset(arguments, 0, sizeof(unsigned long) * 6);
++		return;
++	}
++	for (index = 0; index < 6; index++)
++		arguments[index] = handle->syscall_arguments[index];
++}
++
++int lkl_external_task_seccomp(s32 number, const u64 arguments[6],
++			      u64 instruction_pointer, s64 *result_out)
++{
++	struct lkl_task_binding *binding;
++	struct lkl_external_task *handle;
++	struct seccomp_data data = {};
++	int ret;
++
++	if (!arguments || !result_out)
++		return -EINVAL;
++	ret = external_cpu_get();
++	if (ret < 0)
++		return ret;
++	binding = current_binding();
++	handle = binding ? binding->external : NULL;
++	ret = handle ? require_bound(handle) : -EPERM;
++	if (ret)
++		goto out;
++	switch_to_host_task(handle->task);
++	if (current->seccomp.mode == SECCOMP_MODE_DISABLED) {
++		ret = 0;
++		goto out;
++	}
++	handle->syscall_active = true;
++	handle->syscall_number = number;
++	memcpy(handle->syscall_arguments, arguments,
++	       sizeof(handle->syscall_arguments));
++	handle->syscall_result = -ENOSYS;
++	data.nr = number;
++	data.arch = AUDIT_ARCH_X86_64;
++	data.instruction_pointer = instruction_pointer;
++	memcpy(data.args, arguments, sizeof(data.args));
++	ret = __secure_computing(&data);
++	if (ret) {
++		*result_out = handle->syscall_result;
++		ret = 1;
++	}
++	handle->syscall_active = false;
++out:
++	lkl_cpu_put();
++	return ret;
++}
++
+ #ifdef CONFIG_FUTEX
+ static int external_futex_wake(const union futex_key *key, int count, u32 bitset)
+ {
+diff --git a/tools/lkl/include/lkl_external_task.h b/tools/lkl/include/lkl_external_task.h
+index 8d8bd8c08..42884d17b 100644
+--- a/tools/lkl/include/lkl_external_task.h
++++ b/tools/lkl/include/lkl_external_task.h
+@@ -310,6 +310,11 @@ int64_t lkl_external_task_alarm(unsigned int seconds);
+ #define LKL_EXTERNAL_CLONE_THREAD   UINT64_C(0x00010000)
+ #define LKL_EXTERNAL_CLONE_NEWNS    UINT64_C(0x00020000)
+ #define LKL_EXTERNAL_CLONE_SYSVSEM  UINT64_C(0x00040000)
++#define LKL_EXTERNAL_CLONE_NEWUTS   UINT64_C(0x04000000)
++#define LKL_EXTERNAL_CLONE_NEWIPC   UINT64_C(0x08000000)
++#define LKL_EXTERNAL_CLONE_NEWUSER  UINT64_C(0x10000000)
++#define LKL_EXTERNAL_CLONE_NEWPID   UINT64_C(0x20000000)
++#define LKL_EXTERNAL_CLONE_NEWNET   UINT64_C(0x40000000)
+ #define LKL_EXTERNAL_CLONE_PARENT_SETTID UINT64_C(0x00100000)
+ #define LKL_EXTERNAL_CLONE_CHILD_CLEARTID UINT64_C(0x00200000)
+ #define LKL_EXTERNAL_CLONE_CHILD_SETTID UINT64_C(0x01000000)
+@@ -434,6 +439,17 @@ int lkl_external_task_get_identity(
+ 	struct lkl_external_task *task,
+ 	struct lkl_external_task_identity *identity_out);
+ 
++/* Evaluate the bound task's seccomp policy exactly once at the external x86-64
++ * syscall boundary.  Zero allows supervisor dispatch; one suppresses dispatch
++ * and stores the filter-selected Linux result in result_out.  Negative values
++ * are adapter errors. KILL/TRAP enqueue the normal Linux signals, LOG allows,
++ * and TSYNC operates on the real LKL thread group. */
++int lkl_external_task_seccomp(
++	int32_t x86_number,
++	const uint64_t x86_arguments[6],
++	uint64_t instruction_pointer,
++	int64_t *result_out);
++
+ /*
+  * Clone from the currently bound actual Linux parent. A zero flag set creates
+  * an independent process (including independent files, fs and sighand) and
+@@ -446,8 +462,9 @@ int lkl_external_task_get_identity(
+  * do not resume its native worker until vfork_wait completes.
+  * CLEAR_SIGHAND uses Linux's sighand copy (caught handlers reset, ignored
+  * dispositions preserved). NEWNS copies the real Linux mount namespace/fs;
+- * NEWNS|FS is EINVAL. TLS, pidfd, other namespaces and parent-changing flags
+- * are unsupported.
++ * NEWNS|FS and NEWUSER|FS are EINVAL. NEWUTS, NEWIPC, NEWPID, NEWNET and
++ * NEWUSER use copy_process's real nsproxy/credential semantics. TLS, pidfd and
++ * parent-changing flags are unsupported.
+  */
+ int lkl_external_task_clone(
+ 	struct lkl_external_task *parent,

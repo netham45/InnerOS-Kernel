@@ -1,0 +1,24 @@
+lkl: map hosted kernel aliases read-write, not RWX
+
+mmap_pages_for_ptes() maps init_mm/vmalloc pages at their kernel virtual
+address through lkl_ops->shmem_mmap(). It asked for RWX, which Prospero
+refuses with EPERM (Ubuntu hit BUG_ON(res != va) at mmu_mem.c:90 for a
+0x4000 alias). Nothing executes through these aliases: the build has no
+modules, BPF JIT, kprobes or ftrace trampolines, and external-user pages are
+projected into their worker, never aliased here.
+
+--- a/arch/lkl/mm/mmu_mem.c
++++ b/arch/lkl/mm/mmu_mem.c
+@@ -69,6 +69,10 @@
+ void mmap_pages_for_ptes(unsigned long va, unsigned int nr, pte_t pte)
+ {
+-	/* Hosted kernel aliases remain RWX; user projections never use this path. */
+-	enum lkl_prot prot = LKL_PROT_READ | LKL_PROT_WRITE | LKL_PROT_EXEC;
++	/*
++	 * Hosted kernel aliases (init_mm/vmalloc data) are never executed: this
++	 * build has no modules, BPF JIT, kprobes or ftrace trampolines, and user
++	 * projections never use this path.  Prospero refuses RWX here.
++	 */
++	enum lkl_prot prot = LKL_PROT_READ | LKL_PROT_WRITE;
+ 	unsigned long pa = pte.pte & PAGE_MASK;
+ 	unsigned long pg_off = pa - (ARCH_PFN_OFFSET << PAGE_SHIFT);

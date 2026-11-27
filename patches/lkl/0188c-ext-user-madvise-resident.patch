@@ -1,0 +1,99 @@
+ext_user: repopulate managed MADV_DONTNEED and MADV_FREE ranges
+
+Managed mappings are internally mlocked, but this must not make guest
+MADV_DONTNEED or MADV_FREE return EINVAL. Preserve partial native quartets
+before zap and immediately refault each accessible 4 KiB slot. Anonymous
+faults clear retained slots in place; private-file faults restore the current
+file bytes into their owned slots. Shared mappings refault from their backing
+without zeroing coherent shared pages. Project each completed native block
+before returning to the guest. A failed post-zap refill is fatal to the mm.
+
+--- a/mm/madvise.c
++++ b/mm/madvise.c
+@@ -35,2 +35,6 @@
+ #include <asm/tlb.h>
++#ifdef CONFIG_LKL_EXT_USER
++#include <asm/ext_user_mm.h>
++#include <linux/sched/signal.h>
++#endif
+ 
+@@ -855,7 +859,11 @@
+ 	if (!is_vm_hugetlb_page(vma)) {
+ 		unsigned int forbidden = VM_PFNMAP;
+ 
+-		if (behavior != MADV_DONTNEED_LOCKED)
++		if (behavior != MADV_DONTNEED_LOCKED
++#ifdef CONFIG_LKL_EXT_USER
++		    && !lkl_ext_user_mm_managed(vma->vm_mm)
++#endif
++		   )
+ 			forbidden |= VM_LOCKED;
+ 
+ 		return !(vma->vm_flags & forbidden);
+@@ -880,1 +888,53 @@
++#ifdef CONFIG_LKL_EXT_USER
++/* The guest cannot run with an empty 4 KiB slot inside a live native page.
++ * The zap releases PTE/rmap accounting. A partially retained owner keeps
++ * the native quartet pinned until the visible slot has refaulted.
++ */
++static long lkl_ext_user_madvise_resident(struct vm_area_struct *vma,
++					 unsigned long start, unsigned long end)
++{
++	struct mm_struct *mm = vma->vm_mm;
++	unsigned long block;
++	int error;
++
++	for (block = ALIGN_DOWN(start, LKL_EXT_USER_LAYOUT_GRANULE);
++	     block < end; block += LKL_EXT_USER_LAYOUT_GRANULE) {
++		error = lkl_ext_user_rehome_block(mm, block);
++		if (error)
++			return error;
++	}
++	error = lkl_ext_user_prepare_unmap(mm, start, end);
++	if (error)
++		return error;
++	zap_page_range_single(vma, start, end - start, NULL);
++	for (block = ALIGN_DOWN(start, LKL_EXT_USER_LAYOUT_GRANULE);
++	     block < end; block += LKL_EXT_USER_LAYOUT_GRANULE) {
++		unsigned long first = max(start, block);
++		unsigned long last = min(end, block +
++					 LKL_EXT_USER_LAYOUT_GRANULE);
++		long populated;
++
++		if (vma_is_accessible(vma)) {
++			populated = populate_vma_page_range(vma, first, last,
++						    NULL);
++			if (populated != (last - first) >> PAGE_SHIFT) {
++				error = populated < 0 ? populated : -ENOMEM;
++				goto refill_failed;
++			}
++			error = lkl_ext_user_rehome_block(mm, block);
++			if (error)
++				goto refill_failed;
++		}
++		error = lkl_ext_user_project_mm_range(mm, first, last);
++		if (error)
++			goto refill_failed;
++	}
++	return 0;
++
++refill_failed:
++	force_sig(SIGKILL);
++	return error;
++}
++#endif
++
+ static long madvise_dontneed_free(struct vm_area_struct *vma,
+@@ -923,5 +983,12 @@
+ 		VM_WARN_ON(start >= end);
+ 	}
+ 
++#ifdef CONFIG_LKL_EXT_USER
++	if (lkl_ext_user_mm_managed(mm) && !is_vm_hugetlb_page(vma)) {
++		if (behavior == MADV_FREE && !vma_is_anonymous(vma))
++			return -EINVAL;
++		return lkl_ext_user_madvise_resident(vma, start, end);
++	}
++#endif
+ 	if (behavior == MADV_DONTNEED || behavior == MADV_DONTNEED_LOCKED)
+ 		return madvise_dontneed_single_vma(vma, start, end);

@@ -1,0 +1,27 @@
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+index 21794f5..c62a091 100644
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -3007,8 +3007,22 @@ int lkl_ext_user_attach_vmspace(struct lkl_external_task *handle, void *opaque)
+ 		goto out;
+ 	}
+ 	if (!context->vmspace) {
++		sigset_t all_signals, saved_signals;
++
+ 		site = "notifier_get";
++		/*
++		 * mm_take_all_locks() fails with -EINTR for any pending signal,
++		 * not only fatal ones; an exec interrupted by e.g. SIGCHLD or
++		 * SIGTERM (snapd) would fail with exec_reimage -EINVAL. Nothing
++		 * is delivered while the task owns the CPU lease here, so hold
++		 * the signal mask for the registration only; the pending signal
++		 * is delivered normally on return to user mode. SIGKILL cannot
++		 * be blocked and still aborts a dying task.
++		 */
++		sigfillset(&all_signals);
++		sigprocmask(SIG_BLOCK, &all_signals, &saved_signals);
+ 		notifier = mmu_notifier_get(&lkl_ext_user_notifier_ops, current->mm);
++		sigprocmask(SIG_SETMASK, &saved_signals, NULL);
+ 		if (IS_ERR(notifier)) {
+ 			error = PTR_ERR(notifier);
+ 			goto out;

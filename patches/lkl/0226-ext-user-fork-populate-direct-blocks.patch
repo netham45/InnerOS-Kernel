@@ -1,0 +1,54 @@
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -1809,35 +1809,6 @@
+ 	mmap_read_unlock(mm);
+ 	return lkl_ext_user_flush_mm(mm);
+ }
+ 
+-/* dup_mmap has already copied every present PTE, including file text.
+- * Project those PTEs without faulting or rehoming the fork child.
+- */
+-static int lkl_ext_user_project_fork_mm(struct mm_struct *mm)
+-{
+-	VMA_ITERATOR(vmi, mm, 0);
+-	struct lkl_ext_mm *context = mm->context.ext_user;
+-	struct vm_area_struct *vma;
+-	int error = 0;
+-
+-	mmap_read_lock(mm);
+-	for_each_vma(vmi, vma) {
+-		unsigned long start = vma->vm_start;
+-
+-		if (!vma_is_accessible(vma) ||
+-		    (vma->vm_flags & (VM_IO | VM_PFNMAP)))
+-			continue;
+-		if ((vma->vm_flags & VM_GROWSDOWN) &&
+-		    vma->vm_end == context->stack_end &&
+-		    start <= mm->start_stack && mm->start_stack < vma->vm_end)
+-			start = max(start, context->populated_floor);
+-		error = lkl_ext_user_project_mm_range(mm, start, vma->vm_end);
+-		if (error)
+-			break;
+-	}
+-	mmap_read_unlock(mm);
+-	return error;
+-}
+-
+ int lkl_ext_user_attach_vmspace(struct lkl_external_task *handle, void *opaque)
+ {
+@@ -1907,11 +1878,7 @@
+ 		context->vmspace = opaque;
+-		if (context->fork_child)
+-			error = lkl_ext_user_project_fork_mm(current->mm);
+-		else {
+-			error = lkl_ext_user_populate_initial_stack(current->mm);
+-			if (!error)
+-				error = lkl_ext_user_populate_managed_mm(current->mm);
+-		}
++		error = lkl_ext_user_populate_initial_stack(current->mm);
++		if (!error)
++			error = lkl_ext_user_populate_managed_mm(current->mm);
+ 		if (error) {
+ 			lkl_ext_user_fail_mm(current->mm, error);
+ 			goto out;

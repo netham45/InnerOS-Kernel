@@ -1,0 +1,20 @@
+--- a/arch/lkl/kernel/external_tasks.c
++++ b/arch/lkl/kernel/external_tasks.c
+@@ -5819,11 +5819,15 @@
+ 	ret = external_cpu_get();
+ 	if (ret < 0)
+ 		return ret;
+-	if (!lkl_cpu_inline_irq_enabled() || !lkl_ext_task_fibers ||
+-	    !current_binding() || current_binding()->task != halt_host) {
++	if (!lkl_ext_task_fibers || !current_binding() ||
++	    current_binding()->task != halt_host) {
+ 		lkl_cpu_put();
+ 		return -EPERM;
+ 	}
++	/* An invalidation can require a CPU-held fence before the first
++	 * external mailbox admission. Only the management owner may turn on
++	 * bounded inline IRQ service; later inline submits keep it active. */
++	lkl_cpu_inline_irq_activate();
+ 	switch_to_host_task(halt_host);
+ 	lkl_cpu_assert_fiber_switch();
+ 	yield();

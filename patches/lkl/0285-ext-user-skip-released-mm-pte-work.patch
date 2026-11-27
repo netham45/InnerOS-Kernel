@@ -1,0 +1,57 @@
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -829,6 +829,16 @@ void lkl_ext_user_mm_destroy(struct mm_struct *mm)
+ 	kfree(context);
+ }
+ 
++/* Only the mmu_notifier release callback marks the mm dying. Pre-attach
++ * exec mm's have no vmspace yet, and failed mm's can be released before
++ * Linux tears down their PTEs: neither is a terminal PTE zap. Once dying,
++ * the native vmspace is revoked, and mm_destroy frees owner ghost pins.
++ */
++static bool lkl_ext_user_mm_tearing_down(struct mm_struct *mm)
++{
++	return READ_ONCE(mm->context.ext_user->dying);
++}
++
+ bool lkl_ext_user_mm_managed(struct mm_struct *mm)
+ {
+ 	return mm && mm != &init_mm && mm->context.ext_user;
+@@ -1537,6 +1547,7 @@ void lkl_ext_user_block_zapped(struct mm_struct *mm,
+ 	unsigned int slot;
+ 	bool new_ghost = false;
+ 
+-	if (!lkl_ext_user_mm_managed(mm))
++	if (!lkl_ext_user_mm_managed(mm) ||
++	    unlikely(lkl_ext_user_mm_tearing_down(mm)))
+ 		return;
+ 	block = lkl_ext_user_block_find(mm, address);
+@@ -2535,4 +2546,10 @@ bool lkl_ext_user_pte_update(struct mm_struct *mm, unsigned long address,
+ 	if (!lkl_ext_user_mm_managed(mm))
+ 		return false;
+ 	context = mm->context.ext_user;
++	/* Returning false here would make __set_ptes install a legacy LKL
++	 * supervisor alias of the dying guest mm's PTEs. The native view is
++	 * already gone; Linux must still install and clear its own PTEs.
++	 */
++	if (unlikely(lkl_ext_user_mm_tearing_down(mm)))
++		return true;
+ 	atomic64_inc(&context->uaccess_generation);
+@@ -2634,4 +2651,6 @@ bool lkl_ext_user_pte_clear(struct mm_struct *mm, unsigned long address,
+ 
+ 	if (!lkl_ext_user_mm_managed(mm))
+ 		return false;
++	if (unlikely(lkl_ext_user_mm_tearing_down(mm)))
++		return true;
+ 	atomic64_inc(&mm->context.ext_user->uaccess_generation);
+@@ -2660,5 +2679,7 @@ void lkl_ext_user_tlb_flush(struct mm_struct *mm, unsigned long start,
+ 	(void)start;
+ 	(void)end;
+-	if (lkl_ext_user_mm_managed(mm))
+-		(void)lkl_ext_user_flush_mm(mm);
++	if (!lkl_ext_user_mm_managed(mm) ||
++	    unlikely(lkl_ext_user_mm_tearing_down(mm)))
++		return;
++	(void)lkl_ext_user_flush_mm(mm);
+ }

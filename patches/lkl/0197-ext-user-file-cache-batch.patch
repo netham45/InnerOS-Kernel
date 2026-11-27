@@ -1,0 +1,213 @@
+From: Guard-free page-cache and map-time projection
+Subject: [PATCH] ext-user: keep file quartets direct and batch eager projection
+
+Read-only private file mappings can use aligned contiguous page-cache pages
+without anonymous copies. Keep writable private mappings copied before a
+runner sees them, and synchronously copy direct file blocks on mprotect
+write upgrades. Allocate ext4's ordinary base folios in contiguous quartets
+also for readahead, and project the full populated VMA in one batched pass.
+Avoid invalidating already congruent owner blocks on the second rehome.
+
+---
+diff --git a/mm/memory.c b/mm/memory.c
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -5441,5 +5441,5 @@ int lkl_ext_user_rehome_block(struct mm_struct *mm, unsigned long address)
+ 	pmd_t *pmd;
+ 	pte_t *pte;
+ 	unsigned int present = 0, i;
+-	bool aligned = false, need_commit = false;
++	bool aligned = false, need_commit = false, file_write = false;
+ 	int error = 0;
+@@ -5462,6 +5462,7 @@ int lkl_ext_user_rehome_block(struct mm_struct *mm, unsigned long address)
+ 	if (!pte)
+ 		return 0;
+ 	for (i = 0; i < LKL_EXT_USER_ANON_PAGES; i++) {
++		struct vm_area_struct *vma;
+ 		pte_t entry = ptep_get(pte + i);
+ 
+ 		if (!pte_present(entry))
+@@ -5471,10 +5472,18 @@ int lkl_ext_user_rehome_block(struct mm_struct *mm, unsigned long address)
+ 		else if (pte_pfn(entry) != previous_pfn + 1)
+ 			aligned = false;
++		vma = vma_lookup(mm, base + i * PAGE_SIZE);
++		if (vma && vma->vm_file && !(vma->vm_flags & VM_SHARED) &&
++		    (vma->vm_flags & VM_WRITE)) {
++			struct page *page = vm_normal_page(vma,
++				base + i * PAGE_SIZE, entry);
++
++			if (page && !PageAnon(page))
++				file_write = true;
++		}
+ 		previous_pfn = pte_pfn(entry);
+ 		present++;
+ 	}
+ 	pte_unmap_unlock(pte, ptl);
+ 	if ((!present && !lkl_ext_user_block_exists(mm, base)) ||
+-	    (present == LKL_EXT_USER_ANON_PAGES && aligned &&
+-	     !lkl_ext_user_block_exists(mm, base)))
++	    (present == LKL_EXT_USER_ANON_PAGES && aligned && !file_write))
+ 		return 0;
+@@ -5653,5 +5666,13 @@ int lkl_ext_user_rehome_block(struct mm_struct *mm, unsigned long address)
+ 			entry = pte_mkyoung(entry);
+ 		if (pte_dirty(slots[i].old))
+ 			entry = pte_mkdirty(entry);
+-		if (pte_write(slots[i].old))
++		/* A private file page first made writable by mprotect must be
++		 * COW-broken now: native guest writes cannot fault back into Linux.
++		 */
++		if (old && !PageAnon(old) && vma->vm_file &&
++		    !(vma->vm_flags & VM_SHARED) && (vma->vm_flags & VM_WRITE))
++			entry = pte_mkdirty(entry);
++		if (pte_write(slots[i].old) ||
++		    (old && !PageAnon(old) && vma->vm_file &&
++		     !(vma->vm_flags & VM_SHARED) && (vma->vm_flags & VM_WRITE)))
+ 			entry = maybe_mkwrite(entry, vma);
+@@ -5717,5 +5734,11 @@ static vm_fault_t lkl_ext_user_fault_block(struct vm_fault *vmf,
+ 	if (!lkl_ext_user_anon_quartets(mm) ||
+ 	    (vma->vm_flags & (VM_SHARED | VM_MAYSHARE)) ||
+ 	    userfaultfd_armed(vma) ||
++	    /* Text and rodata keep their file-backed PTEs. File readahead
++	     * allocates contiguous cache quartets; fragmented PTEs are
++	     * synchronously rehomed before native projection. Writable
++	     * private files must still snapshot at map time.
++	     */
++	    (file && !(vma->vm_flags & VM_WRITE)) ||
+ 	    (file ? (!vma->vm_file || !vma->vm_ops || !vma->vm_ops->fault) :
+ 	     (!vma_is_anonymous(vma) ||
+diff --git a/mm/mmap.c b/mm/mmap.c
+--- a/mm/mmap.c
++++ b/mm/mmap.c
+@@ -610,9 +610,9 @@ unsigned long do_mmap(struct file *file, unsigned long addr,
+ 			error = lkl_ext_user_rehome_block(mm, block);
+ 			if (error)
+ 				goto managed_unmap;
+-			error = lkl_ext_user_project_mm_range(mm, first, last);
+-			if (error)
+-				goto managed_unmap;
+ 		}
++		error = lkl_ext_user_project_mm_range(mm, addr, populated_end);
++		if (error)
++			goto managed_unmap;
+ 		return addr;
+ managed_unmap:
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -1273,9 +1273,6 @@ static int lkl_ext_user_populate_vma_range(struct mm_struct *mm,
+ 		error = lkl_ext_user_rehome_block(mm, block);
+ 		if (error)
+ 			return error;
+-		error = lkl_ext_user_project_mm_range(mm, first, last);
+-		if (error)
+-			return error;
+ 	}
+-	return 0;
++	return lkl_ext_user_project_mm_range(mm, start, end);
+ }
+diff --git a/mm/readahead.c b/mm/readahead.c
+--- a/mm/readahead.c
++++ b/mm/readahead.c
+@@ -128,4 +128,7 @@
+ #include <linux/fadvise.h>
+ #include <linux/sched/mm.h>
++#ifdef CONFIG_LKL_EXT_USER
++#include <asm/ext_user_mm.h>
++#endif
+ 
+ #include "internal.h"
+@@ -183,10 +186,74 @@ static void read_pages(struct readahead_control *rac)
+ 	blk_finish_plug(&plug);
+ 	if (unlikely(rac->_workingset))
+ 		psi_memstall_leave(&rac->_pflags);
+ 	rac->_workingset = false;
+ 
+ 	BUG_ON(readahead_count(rac));
+ }
++
++#ifdef CONFIG_LKL_EXT_USER
++/* ext4 reads and writes ordinary order-0 folios. Allocate four from one
++ * order-2 run, then insert all four together before submitting readahead.
++ * Never create a partially owned native page when another cache slot exists.
++ */
++static bool lkl_ext_user_readahead_quartet(struct readahead_control *ractl,
++		pgoff_t target, unsigned int count, unsigned long mark,
++		pgoff_t first, gfp_t gfp)
++{
++	struct address_space *mapping = ractl->mapping;
++	pgoff_t index = round_down(target, (pgoff_t)4);
++	struct page *pages;
++	unsigned int i, inserted = 0;
++	int error;
++
++	if (!current->mm || !lkl_ext_user_mm_managed(current->mm) ||
++	    !S_ISREG(mapping->host->i_mode) ||
++	    mapping_min_folio_order(mapping) ||
++	    mapping_max_folio_order(mapping))
++		return false;
++	for (i = 0; i < 4; i++)
++		if (xa_load(&mapping->i_pages, index + i))
++			return false;
++	pages = alloc_pages(gfp, 2);
++	if (!pages)
++		return false;
++	split_page(pages, 2);
++	for (i = 0; i < 4; i++) {
++		struct folio *folio = page_folio(pages + i);
++
++		error = filemap_add_folio(mapping, folio, index + i, gfp);
++		if (error)
++			goto rollback;
++		inserted++;
++	}
++	for (i = 0; i < 4; i++) {
++		struct folio *folio = page_folio(pages + i);
++
++		if (index + i < target || index + i >= target + count) {
++			folio_unlock(folio);
++			folio_put(folio);
++			continue;
++		}
++		if (index + i - first == mark)
++			folio_set_readahead(folio);
++		ractl->_workingset |= folio_test_workingset(folio);
++	}
++	ractl->_nr_pages += count;
++	return true;
++
++rollback:
++	for (i = 0; i < 4; i++) {
++		struct folio *folio = page_folio(pages + i);
++
++		if (i < inserted) {
++			filemap_remove_folio(folio);
++			folio_unlock(folio);
++		}
++		folio_put(folio);
++	}
++	return false;
++}
++#endif
+ 
+ /**
+  * page_cache_ra_unbounded - Start unchecked readahead.
+@@ -259,5 +340,19 @@ void page_cache_ra_unbounded(struct readahead_control *ractl,
+ 			continue;
+ 		}
+ 
++#ifdef CONFIG_LKL_EXT_USER
++		{
++			unsigned int grouped = min_t(unsigned long,
++				4 - ((index + i) & 3), nr_to_read - i);
++
++			if (lkl_ext_user_readahead_quartet(ractl,
++					index + i, grouped, mark, index,
++					gfp_mask)) {
++				i += grouped;
++				continue;
++			}
++		}
++#endif
++
+ 		folio = filemap_alloc_folio(gfp_mask,
+ 					    mapping_min_folio_order(mapping));

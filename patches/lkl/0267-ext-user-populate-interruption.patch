@@ -1,0 +1,31 @@
+From: Preserve external-user mm on interrupted quartet population
+Subject: [PATCH] ext-user: defer interrupted page population without failing mm
+
+A pending Linux signal can interrupt get_user_pages while populating a
+quartet. No native projection has been published yet, so return EINTR to
+the external-task owner instead of destroying the entire mm and killing its
+guest threads. The owner can retry the stopped instruction after the signal
+is processed.
+
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -4031,6 +4031,8 @@ static int lkl_ext_user_populate_block(struct mm_struct *mm,
+ 					*missing |= BIT((cursor - base) >> PAGE_SHIFT);
+ 		populated = populate_vma_page_range(vma, start, end, NULL);
+ 		if (populated != (end - start) >> PAGE_SHIFT) {
++			if (populated == -EINTR)
++				return -EINTR;
+ 			pr_emerg("ext_user_diag stage=populate_failure pid=%d mm_id=%llu base=%#lx vma=%#lx-%#lx start=%#lx end=%#lx populated=%ld flags=%#lx\n",
+ 				task_pid_vnr(current),
+ 				(unsigned long long)mm->context.ext_user->id,
+@@ -4074,6 +4076,10 @@ static int lkl_ext_user_project_fault_page(struct mm_struct *mm,
+ 		return -EFAULT;
+ 	}
+ 	error = lkl_ext_user_populate_block(mm, base, page, &missing);
++	if (error == -EINTR) {
++		mmap_read_unlock(mm);
++		return error;
++	}
+ 	if (error)
+ 		goto fail;
+ 	error = lkl_ext_user_rehome_block(mm, base);

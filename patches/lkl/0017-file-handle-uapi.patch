@@ -1,0 +1,13 @@
+diff --git a/arch/lkl/include/uapi/asm/syscalls.h b/arch/lkl/include/uapi/asm/syscalls.h
+index df06d016d..15c8728fe 100644
+--- a/arch/lkl/include/uapi/asm/syscalls.h
++++ b/arch/lkl/include/uapi/asm/syscalls.h
+@@ -31,6 +31,8 @@ typedef __s32			s32;
+ typedef __u64			u64;
+ typedef __s64			s64;
+ 
++struct file_handle;
++
+ #define __user
+ 
+ #include <asm/unistd.h>

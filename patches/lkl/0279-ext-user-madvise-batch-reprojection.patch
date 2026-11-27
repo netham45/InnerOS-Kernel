@@ -1,0 +1,23 @@
+diff --git a/mm/madvise.c b/mm/madvise.c
+--- a/mm/madvise.c
++++ b/mm/madvise.c
+@@ -906,16 +906,10 @@ static long lkl_ext_user_madvise_resident(struct vm_area_struct *vma,
+ 	error = lkl_ext_user_prepare_unmap(mm, start, end);
+ 	if (error)
+ 		return error;
+ 	zap_page_range_single(vma, start, end - start, NULL);
+-	for (block = ALIGN_DOWN(start, LKL_EXT_USER_LAYOUT_GRANULE);
+-	     block < end; block += LKL_EXT_USER_LAYOUT_GRANULE) {
+-		unsigned long first = max(start, block);
+-		unsigned long last = min(end, block +
+-					 LKL_EXT_USER_LAYOUT_GRANULE);
+-		error = lkl_ext_user_project_mm_range(mm, first, last);
+-		if (error)
+-			goto project_failed;
+-	}
++	error = lkl_ext_user_project_mm_range(mm, start, end);
++	if (error)
++		goto project_failed;
+ 	return 0;
+ 
+ project_failed:

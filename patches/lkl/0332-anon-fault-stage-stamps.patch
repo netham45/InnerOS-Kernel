@@ -1,0 +1,157 @@
+diff --git a/arch/lkl/include/asm/cpu_acct.h b/arch/lkl/include/asm/cpu_acct.h
+index a316806..81af391 100644
+--- a/arch/lkl/include/asm/cpu_acct.h
++++ b/arch/lkl/include/asm/cpu_acct.h
+@@ -300,6 +300,15 @@ enum lkl_cpu_acct_phase {
+ 					 * run until a task is selected */
+ 	LKL_CPU_ACCT_PH_BIND_FIBER_HANDLE, /* ... lkl_handle_fiber_result
+ 					 * (change_owner + wake) */
++	/* anonymous quartet fault stages of a managed mm (patch P3) */
++	LKL_CPU_ACCT_PH_ANON_PREP,	/* vmf_anon_prepare (anon_vma) */
++	LKL_CPU_ACCT_PH_ANON_BLOCK,	/* lkl_ext_user_fault_block + rebuild_anon_group
++					 * (aux 1: handled there) */
++	LKL_CPU_ACCT_PH_ANON_ALLOC,	/* lkl_quartet_alloc, every caller (aux 1:
++					 * zeroed = fault/rebuild, 0: fork copy) */
++	LKL_CPU_ACCT_PH_ANON_CHARGE,	/* 4x mem_cgroup_charge + swaprate throttle */
++	LKL_CPU_ACCT_PH_ANON_COMMIT,	/* pte lock .. rmap/lru/set_ptes/mmu_cache */
++	LKL_CPU_ACCT_PH_ANON_TOTAL,	/* do_anonymous_page, whole (managed mm) */
+ 	LKL_CPU_ACCT_PH_COUNT
+ };
+ #define LKL_CPU_ACCT_PH_SLOTS 64
+diff --git a/mm/memory.c b/mm/memory.c
+index ab0c8bf..74ff2b7 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -3457,8 +3457,13 @@ static int lkl_ext_user_alloc_anon_group(struct vm_area_struct *vma,
+ 	struct page *pages;
+ 	unsigned int index;
+ 
++	u64 acct_t0 = lkl_cpu_acct_tsc(), acct_t1;
++
+ 	pages = lkl_quartet_alloc(GFP_HIGHUSER_MOVABLE |
+ 				  (zero ? __GFP_ZERO : 0));
++	acct_t1 = lkl_cpu_acct_tsc();
++	lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_ANON_ALLOC, acct_t1 - acct_t0, 0,
++				zero);
+ 	if (!pages)
+ 		return -ENOMEM;
+ 	for (index = 0; index < LKL_EXT_USER_ANON_PAGES; ++index)
+@@ -3468,6 +3473,8 @@ static int lkl_ext_user_alloc_anon_group(struct vm_area_struct *vma,
+ 			goto release;
+ 		folio_throttle_swaprate(folios[index], GFP_KERNEL);
+ 	}
++	lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_ANON_CHARGE,
++			    lkl_cpu_acct_tsc() - acct_t1, 0);
+ 	return 0;
+ 
+ release:
+@@ -5206,7 +5213,7 @@ static struct folio *alloc_anon_folio(struct vm_fault *vmf)
+  * but allow concurrent faults), and pte mapped but not yet locked.
+  * We return with mmap_lock still held, but pte unmapped and unlocked.
+  */
+-static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
++static vm_fault_t __do_anonymous_page(struct vm_fault *vmf)
+ {
+ 	struct vm_area_struct *vma = vmf->vma;
+ 	unsigned long addr = vmf->address;
+@@ -5217,6 +5224,8 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
+ 	int quartet_pages = 0;
+ 	int quartet_index;
+ 	bool grouped_handled;
++	u64 acct_t = 0, commit_t0 = 0;
++	const bool acct = lkl_ext_user_anon_quartets(vma->vm_mm);
+ #endif
+ 	int nr_pages = 1;
+ 	pte_t entry;
+@@ -5261,14 +5270,31 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
+ 	}
+ 
+ 	/* Allocate our own private page. */
++#ifdef CONFIG_LKL_EXT_USER
++	if (acct)
++		acct_t = lkl_cpu_acct_tsc();
++#endif
+ 	ret = vmf_anon_prepare(vmf);
+ 	if (ret)
+ 		return ret;
+ #ifdef CONFIG_LKL_EXT_USER
++	if (acct) {
++		u64 now = lkl_cpu_acct_tsc();
++
++		lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_ANON_PREP, now - acct_t, 0);
++		acct_t = now;
++	}
+ 	ret = lkl_ext_user_fault_block(vmf, false, &grouped_handled);
+-	if (grouped_handled)
++	if (grouped_handled) {
++		if (acct)
++			lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_ANON_BLOCK,
++				lkl_cpu_acct_tsc() - acct_t, 0, 1);
+ 		return ret;
++	}
+ 	ret = lkl_ext_user_rebuild_anon_group(vmf, false, &grouped_handled);
++	if (acct)
++		lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_ANON_BLOCK,
++			lkl_cpu_acct_tsc() - acct_t, 0, grouped_handled);
+ 	if (grouped_handled)
+ 		return ret;
+ #endif
+@@ -5316,6 +5342,10 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
+ 	if (vma->vm_flags & VM_WRITE)
+ 		entry = pte_mkwrite(pte_mkdirty(entry), vma);
+ 
++#ifdef CONFIG_LKL_EXT_USER
++	if (quartet_pages)
++		commit_t0 = lkl_cpu_acct_tsc();
++#endif
+ 	vmf->pte = pte_offset_map_lock(vma->vm_mm, vmf->pmd, addr, &vmf->ptl);
+ 	if (!vmf->pte)
+ 		goto release;
+@@ -5373,6 +5403,11 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
+ 
+ 	/* No need to invalidate - it was non-present before */
+ 	update_mmu_cache_range(vmf, vma, addr, vmf->pte, nr_pages);
++#ifdef CONFIG_LKL_EXT_USER
++	if (commit_t0)
++		lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_ANON_COMMIT,
++				    lkl_cpu_acct_tsc() - commit_t0, 0);
++#endif
+ unlock:
+ 	if (vmf->pte)
+ 		pte_unmap_unlock(vmf->pte, vmf->ptl);
+@@ -5391,6 +5426,22 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
+ 	return VM_FAULT_OOM;
+ }
+ 
++/* Patch P3: whole anonymous fault of a managed mm, as one phase. */
++static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
++{
++#ifdef CONFIG_LKL_EXT_USER
++	if (lkl_ext_user_anon_quartets(vmf->vma->vm_mm)) {
++		u64 t0 = lkl_cpu_acct_tsc();
++		vm_fault_t ret = __do_anonymous_page(vmf);
++
++		lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_ANON_TOTAL,
++				    lkl_cpu_acct_tsc() - t0, 0);
++		return ret;
++	}
++#endif
++	return __do_anonymous_page(vmf);
++}
++
+ /*
+  * The mmap_lock must have been held on entry, and may have been
+  * released depending on flags and vma->vm_ops->fault() return value.
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index 39c6d44..0433f7d 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -441,6 +441,8 @@ int lkl_cpu_acct_holdhist_snapshot(struct lkl_cpu_acct_holdhist *out);
+  * 50-53 reclaim_syscall/fault/kthread/other (aux = caller key; 0326)
+  * 54 timer_set 55 timer_shutdown (clockevent host timer calls)
+  * 56 bind_fiber_run 57 bind_fiber_handle (bind from the idle fiber; 0329)
++ * 58 anon_prep 59 anon_block 60 anon_alloc 61 anon_charge 62 anon_commit
++ * 63 anon_total (anonymous quartet fault stages of a managed mm; P3)
+  * (0314/0318: native page-fault, clone and page-cache fault stages).  Host ops (12..16) are
+  * synchronous host calls made with the lease held.
+  */

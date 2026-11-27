@@ -1,0 +1,267 @@
+diff --git a/arch/lkl/include/asm/external_tasks.h b/arch/lkl/include/asm/external_tasks.h
+index 56fa4a5..5f0d123 100644
+--- a/arch/lkl/include/asm/external_tasks.h
++++ b/arch/lkl/include/asm/external_tasks.h
+@@ -34,11 +34,17 @@ struct lkl_external_stuck_task {
+ 	u32 task_flags, signal_flags, exit_state;
+ 	s32 nr_threads, live, mm_users, sibling_of;
+ 	u64 sig_pending, sig_shared_pending, sig_blocked, host_tid;
++	/* Patch 0338: do_exit step (1..20, kernel/exit.c; 0 = not exiting) and
++	 * the three innermost return addresses of the schedule() the task last
++	 * entered, relative to the struct's sleep_base (0 = unknown). */
++	u32 exit_stage, pad3;
++	u64 sleep_pc[3];
+ };
+ struct lkl_external_stuck {
+ 	u64 version;
+ 	u64 scanned, count;
+ 	u64 lockfree;	/* 1: lease busy, list walked without it */
++	u64 sleep_base;	/* address of lkl_cpu_get: sleep_pc values are relative to it */
+ 	struct lkl_external_stuck_task tasks[LKL_EXTERNAL_STUCK_MAX];
+ };
+ 
+diff --git a/arch/lkl/include/asm/processor.h b/arch/lkl/include/asm/processor.h
+index 52e5c1b..08e0df6 100644
+--- a/arch/lkl/include/asm/processor.h
++++ b/arch/lkl/include/asm/processor.h
+@@ -63,6 +63,12 @@ struct thread_struct {
+ 	 * cycles this task has spent switched out. */
+ 	u16 acct_key;
+ 	u64 acct_off_start, acct_off_total;
++	/* Patch 0338: do_exit step being executed (1..20, see kernel/exit.c;
++	 * 0 = not exiting) and the three innermost return addresses of the
++	 * last schedule() the task entered (caller chain of its sleep), for
++	 * the stuck-task snapshot.  Plain stores by the task itself. */
++	u8 exit_stage;
++	unsigned long sleep_pc[3];
+ 	struct lkl_external_task *ext_user_task;
+ 	bool ext_user_active;
+ 	bool ext_user_uaccess;
+diff --git a/arch/lkl/kernel/external_tasks.c b/arch/lkl/kernel/external_tasks.c
+index 80998fb..be64244 100644
+--- a/arch/lkl/kernel/external_tasks.c
++++ b/arch/lkl/kernel/external_tasks.c
+@@ -4760,6 +4760,12 @@ static void lkl_external_stuck_fill_task(struct lkl_external_stuck_task *e,
+ 	e->sig_blocked = t->blocked.sig[0];
+ 	e->host_tid = (u64)task_thread_info(t)->tid;
+ 	e->sibling_of = sibling_of;
++	e->exit_stage = READ_ONCE(t->thread.exit_stage);
++	for (unsigned int i = 0; i < 3; i++) {
++		unsigned long pc = READ_ONCE(t->thread.sleep_pc[i]);
++
++		e->sleep_pc[i] = pc ? pc - (unsigned long)&lkl_cpu_get : 0;
++	}
+ }
+ 
+ int lkl_external_stuck_snapshot(struct lkl_external_stuck *out,
+@@ -4781,6 +4787,7 @@ int lkl_external_stuck_snapshot(struct lkl_external_stuck *out,
+ 	memset(out, 0, sizeof(*out));
+ 	out->version = 1;
+ 	out->lockfree = !locked;
++	out->sleep_base = (u64)(unsigned long)&lkl_cpu_get;
+ 	list_for_each_entry(handle, &external_tasks, list) {
+ 		struct task_struct *t = handle->task;
+ 
+diff --git a/kernel/exit.c b/kernel/exit.c
+index 01110b3..00a19aa 100644
+--- a/kernel/exit.c
++++ b/kernel/exit.c
+@@ -946,6 +946,13 @@ static void synchronize_group_exit(struct task_struct *tsk, long code)
+ 	spin_unlock_irq(&sighand->siglock);
+ }
+ 
++#ifdef CONFIG_LKL
++/* Patch 0338: which do_exit step this task is in (stuck-task snapshot). */
++#define lkl_exit_stage(n) (current->thread.exit_stage = (n))
++#else
++#define lkl_exit_stage(n) do { } while (0)
++#endif
++
+ void __noreturn do_exit(long code)
+ {
+ 	struct task_struct *tsk = current;
+@@ -967,6 +974,7 @@ void __noreturn do_exit(long code)
+ 
+ 	WARN_ON(irqs_disabled());
+ 
++	lkl_exit_stage(1);
+ 	synchronize_group_exit(tsk, code);
+ 
+ 	WARN_ON(tsk->plug);
+@@ -978,6 +986,7 @@ void __noreturn do_exit(long code)
+ 	ptrace_event(PTRACE_EVENT_EXIT, code);
+ 	user_events_exit(tsk);
+ 
++	lkl_exit_stage(2);
+ 	io_uring_files_cancel();
+ 	exit_signals(tsk);  /* sets PF_EXITING */
+ 
+@@ -996,6 +1005,7 @@ void __noreturn do_exit(long code)
+ 
+ #ifdef CONFIG_POSIX_TIMERS
+ 		hrtimer_cancel(&tsk->signal->real_timer);
++		lkl_exit_stage(3);
+ 		exit_itimers(tsk);
+ #endif
+ 		if (tsk->mm)
+@@ -1017,6 +1027,7 @@ void __noreturn do_exit(long code)
+ 	if (acct)
+ 		LKL_ACCT_PH_LAP(LKL_CPU_ACCT_PH_EXIT_PRE, acct_pt, acct_po);
+ #endif
++	lkl_exit_stage(4);
+ 	exit_mm();
+ #ifdef CONFIG_LKL_EXT_USER
+ 	if (acct)
+@@ -1027,18 +1038,27 @@ void __noreturn do_exit(long code)
+ 		after_mm = ktime_get_ns();
+ #endif
+ 
++	lkl_exit_stage(5);
+ 	if (group_dead)
+ 		acct_process();
+ 	trace_sched_process_exit(tsk);
+ 
++	lkl_exit_stage(6);
+ 	exit_sem(tsk);
++	lkl_exit_stage(7);
+ 	exit_shm(tsk);
++	lkl_exit_stage(8);
+ 	exit_files(tsk);
++	lkl_exit_stage(9);
+ 	exit_fs(tsk);
++	lkl_exit_stage(10);
+ 	if (group_dead)
+ 		disassociate_ctty(1);
++	lkl_exit_stage(11);
+ 	exit_task_namespaces(tsk);
++	lkl_exit_stage(12);
+ 	exit_task_work(tsk);
++	lkl_exit_stage(13);
+ 	exit_thread(tsk);
+ #ifdef CONFIG_LKL_EXT_USER
+ 	if (acct)
+@@ -1055,9 +1075,11 @@ void __noreturn do_exit(long code)
+ 	 *
+ 	 * because of cgroup mode, must be called before cgroup_exit()
+ 	 */
++	lkl_exit_stage(14);
+ 	perf_event_exit_task(tsk);
+ 
+ 	sched_autogroup_exit_task(tsk);
++	lkl_exit_stage(15);
+ 	cgroup_exit(tsk);
+ 
+ 	/*
+@@ -1066,6 +1088,7 @@ void __noreturn do_exit(long code)
+ 	flush_ptrace_hw_breakpoint(tsk);
+ 
+ 	exit_tasks_rcu_start();
++	lkl_exit_stage(16);
+ 	exit_notify(tsk, group_dead);
+ #ifdef CONFIG_LKL_EXT_USER
+ 	if (acct) {
+@@ -1091,6 +1114,7 @@ void __noreturn do_exit(long code)
+ 				(unsigned long long)(finished - after_cleanup));
+ 	}
+ #endif
++	lkl_exit_stage(17);
+ 	proc_exit_connector(tsk);
+ 	mpol_put_task_policy(tsk);
+ #ifdef CONFIG_FUTEX
+@@ -1102,6 +1126,7 @@ void __noreturn do_exit(long code)
+ 	 */
+ 	debug_check_no_locks_held();
+ 
++	lkl_exit_stage(18);
+ 	if (tsk->io_context)
+ 		exit_io_context(tsk);
+ 
+@@ -1117,6 +1142,7 @@ void __noreturn do_exit(long code)
+ 	preempt_disable();
+ 	if (tsk->nr_dirtied)
+ 		__this_cpu_add(dirty_throttle_leaks, tsk->nr_dirtied);
++	lkl_exit_stage(19);
+ 	exit_rcu();
+ 	exit_tasks_rcu_finish();
+ 
+@@ -1127,6 +1153,7 @@ void __noreturn do_exit(long code)
+ 		lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_EXIT_TAIL,
+ 				    lkl_cpu_acct_tsc() - acct_tail0, 0);
+ #endif
++	lkl_exit_stage(20);
+ 	do_task_dead();
+ }
+ 
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index 2b49e2e..595dba5 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -6776,10 +6776,44 @@ static __always_inline void __schedule_loop(int sched_mode)
+ 	} while (need_resched());
+ }
+ 
++#ifdef CONFIG_LKL
++/*
++ * Patch 0338: remember the three innermost return addresses of the schedule()
++ * this task is entering, so a task found asleep can be asked where.  The frame
++ * chain is walked only while the next frame is a plausible neighbour on the
++ * same stack (a few hundred bytes up); anything else ends the walk.
++ */
++struct lkl_sched_frame {
++	struct lkl_sched_frame *next;
++	unsigned long ret;
++};
++
++static __always_inline void lkl_note_sleep_site(struct task_struct *tsk)
++{
++	struct lkl_sched_frame *frame = __builtin_frame_address(0), *up;
++	unsigned int level;
++
++	tsk->thread.sleep_pc[0] = frame->ret;
++	tsk->thread.sleep_pc[1] = tsk->thread.sleep_pc[2] = 0;
++	for (level = 1; level < 3; level++) {
++		up = frame->next;
++		if (up <= frame || (unsigned long)up - (unsigned long)frame > 2048 ||
++		    ((unsigned long)up & 7))
++			return;
++		tsk->thread.sleep_pc[level] = up->ret;
++		frame = up;
++	}
++}
++#endif
++
+ asmlinkage __visible void __sched schedule(void)
+ {
+ 	struct task_struct *tsk = current;
+ 
++#ifdef CONFIG_LKL
++	lkl_note_sleep_site(tsk);
++#endif
++
+ #ifdef CONFIG_RT_MUTEXES
+ 	lockdep_assert(!tsk->sched_rt_mutex);
+ #endif
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index 9db4661..aac577f 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -685,12 +685,19 @@ struct lkl_external_stuck_task {
+ 	uint32_t task_flags, signal_flags, exit_state;
+ 	int32_t nr_threads, live, mm_users, sibling_of;
+ 	uint64_t sig_pending, sig_shared_pending, sig_blocked, host_tid;
++	/* Patch 0338: do_exit step (1..20, kernel/exit.c; 0 = not exiting) and
++	 * the three innermost return addresses of the schedule() the task last
++	 * entered, relative to the struct's sleep_base (0 = unknown). */
++	uint32_t exit_stage, pad3;
++	uint64_t sleep_pc[3];
+ };
++#define LKL_STUCK_SLEEP_DECLARED_BY_KERNEL 1
+ #define LKL_STUCK_EXT_DECLARED_BY_KERNEL 1
+ struct lkl_external_stuck {
+ 	uint64_t version;
+ 	uint64_t scanned, count;
+ 	uint64_t lockfree;	/* 1: lease busy, list walked without it */
++	uint64_t sleep_base;	/* address of lkl_cpu_get: sleep_pc values are relative to it */
+ 	struct lkl_external_stuck_task tasks[LKL_EXTERNAL_STUCK_MAX];
+ };
+ int lkl_external_stuck_snapshot(struct lkl_external_stuck *out,

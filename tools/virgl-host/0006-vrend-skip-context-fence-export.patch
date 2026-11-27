@@ -1,0 +1,31 @@
+From: WaylandBridge.VirglHost <waylandbridge@local>
+Subject: [PATCH] vrend: do not export ctx0 EGL fence for context timeline fences
+
+Apply after 0005-vtest-backing-mirror.patch (same fix applies directly to
+pinned virglrenderer 1.2.0). Only ctx0 implicit fences use this export API.
+Exporting every context timeline fence as a signaled ctx0 EGL fence can
+block inside eglDupNativeFenceFD on Zink/lavapipe while holding the fence
+mutex, preventing vrend-sync from retiring the context fence.
+
+---
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -11324,9 +11324,11 @@
+ #ifdef HAVE_EPOXY_EGL_H
+-   int fence_fd = -1;
+-   if (vrend_renderer_export_ctx0_fence(fence_id, &fence_fd) == 0 &&
+-       virgl_fence_set_fd(fence_id, fence_fd))
+-      virgl_error("failed to export fence sync object\n");
+-   if (fence_fd != -1)
+-      close(fence_fd);
++   if (ctx == vrend_state.ctx0) {
++      int fence_fd = -1;
++      if (vrend_renderer_export_ctx0_fence(fence_id, &fence_fd) == 0 &&
++          virgl_fence_set_fd(fence_id, fence_fd))
++         virgl_error("failed to export fence sync object\n");
++      if (fence_fd != -1)
++         close(fence_fd);
++   }
+ #endif
+    return 0;

@@ -1,0 +1,503 @@
+diff --git a/arch/lkl/Kconfig b/arch/lkl/Kconfig
+index beee8ac..91bba97 100644
+--- a/arch/lkl/Kconfig
++++ b/arch/lkl/Kconfig
+@@ -23,6 +23,7 @@ config LKL_EXT_USER
+ 	bool "External x86-64 user mode"
+ 	depends on MMU && 64BIT
+ 	select HAVE_ARCH_SECCOMP_FILTER
++	select HAVE_ARCH_TRACEHOOK
+ 	select MMU_NOTIFIER
+ 	select HAVE_SPARSE_SYSCALL_NR
+ 	select HAVE_GENERIC_VDSO
+diff --git a/arch/lkl/include/asm/ptrace.h b/arch/lkl/include/asm/ptrace.h
+index 420271e..e7bafb3 100644
+--- a/arch/lkl/include/asm/ptrace.h
++++ b/arch/lkl/include/asm/ptrace.h
+@@ -46,15 +46,13 @@ static inline int user_mode(const struct pt_regs *regs)
+ #define regs_return_value(regs) ((regs)->ax)
+ #define regs_set_return_value(regs, value) ((regs)->ax = (value))
+ 
+-static inline long arch_ptrace(struct task_struct *child,
+-			       long request, unsigned long addr,
+-			       unsigned long data)
+-{
+-	return -EINVAL;
+-}
+-
+-static inline void ptrace_disable(struct task_struct *child)
+-{
+-}
++/* x86 request numbers that uapi/linux/ptrace.h leaves to the architecture. */
++#ifndef PTRACE_GETREGS
++#define PTRACE_GETREGS		12
++#define PTRACE_SETREGS		13
++#define PTRACE_GETFPREGS	14
++#define PTRACE_SETFPREGS	15
++#define PTRACE_ARCH_PRCTL	30
++#endif
+ 
+ #endif /* _ASM_LKL_PTRACE_H */
+diff --git a/arch/lkl/include/asm/syscall.h b/arch/lkl/include/asm/syscall.h
+index bdbf414..d10f348 100644
+--- a/arch/lkl/include/asm/syscall.h
++++ b/arch/lkl/include/asm/syscall.h
+@@ -70,6 +70,20 @@ static inline void syscall_get_arguments(struct task_struct *task,
+ 	args[5] = regs->r9;
+ }
+ 
++static inline void syscall_set_arguments(struct task_struct *task,
++				 struct pt_regs *regs,
++				 const unsigned long *args)
++{
++	if (!lkl_regs_are_external_user(task, regs))
++		return;
++	regs->di = args[0];
++	regs->si = args[1];
++	regs->dx = args[2];
++	regs->r10 = args[3];
++	regs->r8 = args[4];
++	regs->r9 = args[5];
++}
++
+ static inline int syscall_get_arch(struct task_struct *task)
+ {
+ 	(void)task;
+diff --git a/new/arch/lkl/include/asm/user.h b/arch/lkl/include/asm/user.h
+new file mode 100644
+index 0000000..94b56ac
+--- /dev/null
++++ b/arch/lkl/include/asm/user.h
+@@ -0,0 +1,47 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_LKL_USER_H
++#define _ASM_LKL_USER_H
++
++#include <linux/types.h>
++
++/* x86-64 user ABI register image (PTRACE_GETREGS, NT_PRSTATUS). */
++struct user_regs_struct {
++	unsigned long r15;
++	unsigned long r14;
++	unsigned long r13;
++	unsigned long r12;
++	unsigned long bp;
++	unsigned long bx;
++	unsigned long r11;
++	unsigned long r10;
++	unsigned long r9;
++	unsigned long r8;
++	unsigned long ax;
++	unsigned long cx;
++	unsigned long dx;
++	unsigned long si;
++	unsigned long di;
++	unsigned long orig_ax;
++	unsigned long ip;
++	unsigned long cs;
++	unsigned long flags;
++	unsigned long sp;
++	unsigned long ss;
++	unsigned long fs_base;
++	unsigned long gs_base;
++	unsigned long ds;
++	unsigned long es;
++	unsigned long fs;
++	unsigned long gs;
++};
++
++/* FXSAVE image: the first 512 bytes of the XSAVE area (PTRACE_GETFPREGS). */
++struct user_i387_struct {
++	unsigned char bytes[512];
++};
++
++/* struct user offset of u_debugreg[8] on x86-64 (PTRACE_PEEKUSR/POKEUSR). */
++#define LKL_USER_DEBUGREG_OFFSET	848
++#define LKL_USER_DEBUGREG_BYTES		(8 * sizeof(unsigned long))
++
++#endif /* _ASM_LKL_USER_H */
+diff --git a/arch/lkl/kernel/ext_user/Makefile b/arch/lkl/kernel/ext_user/Makefile
+index 7f08980..7fb30af 100644
+--- a/arch/lkl/kernel/ext_user/Makefile
++++ b/arch/lkl/kernel/ext_user/Makefile
+@@ -3,6 +3,7 @@ obj-y += uaccess.o
+ obj-y += mm.o
+ obj-y += entry.o
+ obj-y += process.o
++obj-y += ptrace.o
+ obj-y += signal.o
+ obj-y += vdso.o
+ obj-y += vdso-image-64.o
+diff --git a/new/arch/lkl/kernel/ext_user/ptrace.c b/arch/lkl/kernel/ext_user/ptrace.c
+new file mode 100644
+index 0000000..fca6cfd
+--- /dev/null
++++ b/arch/lkl/kernel/ext_user/ptrace.c
+@@ -0,0 +1,367 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * ptrace for external x86-64 user tasks.
++ *
++ * Linux owns the task.  While a tracee is stopped (syscall entry/exit, signal
++ * delivery, PTRACE_EVENT_*), it sleeps in TASK_TRACED inside the ext_user
++ * call that is running it, and its guest register image is task->thread.regs
++ * (plus thread.fs_base/gs_base and the XSAVE image in thread.xstate).  Every
++ * register edit made here reaches the native runner through the ordinary
++ * copy-out points of that call.
++ */
++#include <linux/elf.h>
++#include <linux/errno.h>
++#include <linux/ptrace.h>
++#include <linux/regset.h>
++#include <linux/sched.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++#include <asm/ext_user.h>
++#include <asm/processor.h>
++#include <asm/ptrace.h>
++#include <asm/thread_info.h>
++#include <asm/user.h>
++
++#define LKL_PT_FLAGS_USER_MASK \
++	(0x00000001UL | 0x00000004UL | 0x00000010UL | 0x00000040UL | \
++	 0x00000080UL | 0x00000400UL | 0x00000800UL | 0x00004000UL | \
++	 0x00040000UL | 0x00200000UL)	/* CF PF AF ZF SF DF OF NT AC ID */
++#define LKL_PT_FLAGS_FIXED	0x00000202UL	/* reserved bit 1 and IF */
++
++#define LKL_PT_ARCH_SET_GS	0x1001
++#define LKL_PT_ARCH_SET_FS	0x1002
++#define LKL_PT_ARCH_GET_FS	0x1003
++#define LKL_PT_ARCH_GET_GS	0x1004
++
++#define LKL_XSAVE_LEGACY_BYTES	512
++#define LKL_XSAVE_HEADER_BYTES	64
++
++enum lkl_regset {
++	LKL_REGSET_GENERAL,
++	LKL_REGSET_FP,
++	LKL_REGSET_XSTATE,
++};
++
++static bool lkl_pt_canonical(unsigned long address)
++{
++	return (unsigned long)((long)(address << 16) >> 16) == address;
++}
++
++static void lkl_pt_get_user_regs(struct task_struct *task,
++				 struct user_regs_struct *out)
++{
++	const struct pt_regs *regs = task_pt_regs(task);
++
++	memset(out, 0, sizeof(*out));
++	memcpy(out, regs, sizeof(*regs));
++	out->fs_base = task->thread.fs_base;
++	out->gs_base = task->thread.gs_base;
++}
++
++/*
++ * Selectors are fixed by the runner (cs/ss) or have no storage (ds/es/fs/gs);
++ * writes to them are accepted and ignored, as for any 64-bit task.
++ */
++static int lkl_pt_set_user_regs(struct task_struct *task,
++				const struct user_regs_struct *in)
++{
++	struct pt_regs *regs = task_pt_regs(task);
++	struct pt_regs updated = *regs;
++
++	if (!lkl_pt_canonical(in->ip) || !lkl_pt_canonical(in->fs_base) ||
++	    !lkl_pt_canonical(in->gs_base))
++		return -EIO;
++	memcpy(&updated, in, offsetof(struct pt_regs, cs));
++	updated.ip = in->ip;
++	updated.sp = in->sp;
++	updated.flags = (regs->flags & ~LKL_PT_FLAGS_USER_MASK) |
++		(in->flags & LKL_PT_FLAGS_USER_MASK) | LKL_PT_FLAGS_FIXED;
++	*regs = updated;
++	task->thread.fs_base = in->fs_base;
++	task->thread.gs_base = in->gs_base;
++	return 0;
++}
++
++static int lkl_genregs_get(struct task_struct *target,
++			   const struct user_regset *regset,
++			   struct membuf to)
++{
++	struct user_regs_struct regs;
++
++	lkl_pt_get_user_regs(target, &regs);
++	return membuf_write(&to, &regs, sizeof(regs));
++}
++
++static int lkl_genregs_set(struct task_struct *target,
++			   const struct user_regset *regset,
++			   unsigned int pos, unsigned int count,
++			   const void *kbuf, const void __user *ubuf)
++{
++	struct user_regs_struct regs;
++	int ret;
++
++	lkl_pt_get_user_regs(target, &regs);
++	ret = user_regset_copyin(&pos, &count, &kbuf, &ubuf, &regs, 0, -1);
++	if (ret)
++		return ret;
++	return lkl_pt_set_user_regs(target, &regs);
++}
++
++/*
++ * The XSAVE image is the native runner's last saved state; components in
++ * their init state may leave the legacy region stale, so report them as the
++ * architectural init values (FCW 0x37f, zero registers, MXCSR 0x1f80).
++ */
++static void lkl_fxsave_normalize(const struct lkl_ext_user_xstate *xstate,
++				 unsigned char *legacy)
++{
++	u64 xstate_bv = ~0ULL;
++
++	if (xstate->size >= LKL_XSAVE_LEGACY_BYTES + LKL_XSAVE_HEADER_BYTES)
++		memcpy(&xstate_bv, &xstate->data[LKL_XSAVE_LEGACY_BYTES],
++		       sizeof(xstate_bv));
++	memcpy(legacy, xstate->data, LKL_XSAVE_LEGACY_BYTES);
++	if (!(xstate_bv & 1)) {
++		memset(legacy, 0, 160);
++		legacy[0] = 0x7f;
++		legacy[1] = 0x03;
++	}
++	if (!(xstate_bv & 2)) {
++		memset(legacy + 160, 0, 256);
++		if (!(xstate_bv & 4)) {
++			legacy[24] = 0x80;
++			legacy[25] = 0x1f;
++			legacy[26] = 0;
++			legacy[27] = 0;
++		}
++	}
++}
++
++static int lkl_fpregs_get(struct task_struct *target,
++			  const struct user_regset *regset,
++			  struct membuf to)
++{
++	const struct lkl_ext_user_xstate *xstate = &target->thread.xstate;
++	unsigned char legacy[LKL_XSAVE_LEGACY_BYTES];
++
++	if (xstate->size < LKL_XSAVE_LEGACY_BYTES)
++		return membuf_zero(&to, sizeof(legacy));
++	lkl_fxsave_normalize(xstate, legacy);
++	return membuf_write(&to, legacy, sizeof(legacy));
++}
++
++static int lkl_fpregs_set(struct task_struct *target,
++			  const struct user_regset *regset,
++			  unsigned int pos, unsigned int count,
++			  const void *kbuf, const void __user *ubuf)
++{
++	struct lkl_ext_user_xstate *xstate = &target->thread.xstate;
++	unsigned char legacy[LKL_XSAVE_LEGACY_BYTES];
++	u64 xstate_bv;
++	int ret;
++
++	if (xstate->size < LKL_XSAVE_LEGACY_BYTES + LKL_XSAVE_HEADER_BYTES)
++		return -ENODEV;
++	lkl_fxsave_normalize(xstate, legacy);
++	ret = user_regset_copyin(&pos, &count, &kbuf, &ubuf, legacy, 0, -1);
++	if (ret)
++		return ret;
++	/* A reserved MXCSR bit would fault XRSTOR in the runner. */
++	{
++		u32 mxcsr, mask;
++
++		memcpy(&mxcsr, &legacy[24], sizeof(mxcsr));
++		memcpy(&mask, &legacy[28], sizeof(mask));
++		if (!mask)
++			mask = 0xffbf;
++		if (mxcsr & ~mask)
++			return -EINVAL;
++	}
++	memcpy(xstate->data, legacy, sizeof(legacy));
++	memcpy(&xstate_bv, &xstate->data[LKL_XSAVE_LEGACY_BYTES],
++	       sizeof(xstate_bv));
++	xstate_bv |= 3;
++	memcpy(&xstate->data[LKL_XSAVE_LEGACY_BYTES], &xstate_bv,
++	       sizeof(xstate_bv));
++	return 0;
++}
++
++static int lkl_xstate_get(struct task_struct *target,
++			  const struct user_regset *regset,
++			  struct membuf to)
++{
++	const struct lkl_ext_user_xstate *xstate = &target->thread.xstate;
++
++	if (xstate->size == 0)
++		return -ENODEV;
++	return membuf_write(&to, xstate->data, xstate->size);
++}
++
++/* Only the register payload is writable; the XSAVE header stays as the
++ * runner produced it so the next XRSTOR cannot fault. */
++static int lkl_xstate_set(struct task_struct *target,
++			  const struct user_regset *regset,
++			  unsigned int pos, unsigned int count,
++			  const void *kbuf, const void __user *ubuf)
++{
++	struct lkl_ext_user_xstate *xstate = &target->thread.xstate;
++	unsigned char *image;
++	int ret;
++
++	if (xstate->size < LKL_XSAVE_LEGACY_BYTES + LKL_XSAVE_HEADER_BYTES)
++		return -ENODEV;
++	if (pos != 0 || count != xstate->size)
++		return -EINVAL;
++	image = kmemdup(xstate->data, xstate->size, GFP_KERNEL);
++	if (!image)
++		return -ENOMEM;
++	ret = user_regset_copyin(&pos, &count, &kbuf, &ubuf, image, 0, -1);
++	if (!ret) {
++		memcpy(xstate->data, image, LKL_XSAVE_LEGACY_BYTES);
++		memcpy(&xstate->data[LKL_XSAVE_LEGACY_BYTES +
++				     LKL_XSAVE_HEADER_BYTES],
++		       image + LKL_XSAVE_LEGACY_BYTES + LKL_XSAVE_HEADER_BYTES,
++		       xstate->size - LKL_XSAVE_LEGACY_BYTES -
++		       LKL_XSAVE_HEADER_BYTES);
++	}
++	kfree(image);
++	return ret;
++}
++
++static const struct user_regset lkl_regsets[] = {
++	[LKL_REGSET_GENERAL] = {
++		.core_note_type = NT_PRSTATUS,
++		.n = sizeof(struct user_regs_struct) / sizeof(long),
++		.size = sizeof(long),
++		.align = sizeof(long),
++		.regset_get = lkl_genregs_get,
++		.set = lkl_genregs_set,
++	},
++	[LKL_REGSET_FP] = {
++		.core_note_type = NT_PRFPREG,
++		.n = sizeof(struct user_i387_struct) / sizeof(long),
++		.size = sizeof(long),
++		.align = sizeof(long),
++		.regset_get = lkl_fpregs_get,
++		.set = lkl_fpregs_set,
++	},
++	[LKL_REGSET_XSTATE] = {
++		.core_note_type = NT_X86_XSTATE,
++		.n = LKL_EXT_USER_XSAVE_MAX_SIZE,
++		.size = 1,
++		.align = 64,
++		.regset_get = lkl_xstate_get,
++		.set = lkl_xstate_set,
++	},
++};
++
++static const struct user_regset_view lkl_user_view = {
++	.name = "x86_64",
++	.regsets = lkl_regsets,
++	.n = ARRAY_SIZE(lkl_regsets),
++	.e_machine = EM_X86_64,
++};
++
++const struct user_regset_view *task_user_regset_view(struct task_struct *task)
++{
++	return &lkl_user_view;
++}
++
++void ptrace_disable(struct task_struct *child)
++{
++	clear_tsk_thread_flag(child, TIF_SYSCALL_TRACE);
++}
++
++static long lkl_ptrace_peek_user(struct task_struct *child,
++				 unsigned long addr, unsigned long __user *datap)
++{
++	unsigned long value = 0;
++
++	if (addr & (sizeof(long) - 1))
++		return -EIO;
++	if (addr < sizeof(struct user_regs_struct)) {
++		struct user_regs_struct regs;
++
++		lkl_pt_get_user_regs(child, &regs);
++		value = ((unsigned long *)&regs)[addr / sizeof(long)];
++	} else if (addr < LKL_USER_DEBUGREG_OFFSET ||
++		   addr >= LKL_USER_DEBUGREG_OFFSET +
++		   LKL_USER_DEBUGREG_BYTES) {
++		return -EIO;
++	}
++	return put_user(value, datap);
++}
++
++static long lkl_ptrace_poke_user(struct task_struct *child,
++				 unsigned long addr, unsigned long data)
++{
++	struct user_regs_struct regs;
++
++	if (addr & (sizeof(long) - 1))
++		return -EIO;
++	if (addr >= LKL_USER_DEBUGREG_OFFSET &&
++	    addr < LKL_USER_DEBUGREG_OFFSET + LKL_USER_DEBUGREG_BYTES)
++		return 0;	/* no debug registers: accepted and ignored */
++	if (addr >= sizeof(struct user_regs_struct))
++		return -EIO;
++	lkl_pt_get_user_regs(child, &regs);
++	((unsigned long *)&regs)[addr / sizeof(long)] = data;
++	return lkl_pt_set_user_regs(child, &regs);
++}
++
++static long lkl_ptrace_arch_prctl(struct task_struct *child, long code,
++				  unsigned long data)
++{
++	switch (code) {
++	case LKL_PT_ARCH_SET_FS:
++	case LKL_PT_ARCH_SET_GS:
++		if (!lkl_pt_canonical(data))
++			return -EPERM;
++		if (code == LKL_PT_ARCH_SET_FS)
++			child->thread.fs_base = data;
++		else
++			child->thread.gs_base = data;
++		return 0;
++	case LKL_PT_ARCH_GET_FS:
++		return put_user(child->thread.fs_base, (unsigned long __user *)data);
++	case LKL_PT_ARCH_GET_GS:
++		return put_user(child->thread.gs_base, (unsigned long __user *)data);
++	default:
++		return -EINVAL;
++	}
++}
++
++long arch_ptrace(struct task_struct *child, long request, unsigned long addr,
++		 unsigned long data)
++{
++	unsigned long __user *datap = (unsigned long __user *)data;
++
++	switch (request) {
++	case PTRACE_PEEKUSR:
++		return lkl_ptrace_peek_user(child, addr, datap);
++	case PTRACE_POKEUSR:
++		return lkl_ptrace_poke_user(child, addr, data);
++	case PTRACE_GETREGS:
++		return copy_regset_to_user(child, &lkl_user_view,
++			LKL_REGSET_GENERAL, 0, sizeof(struct user_regs_struct),
++			datap);
++	case PTRACE_SETREGS:
++		return copy_regset_from_user(child, &lkl_user_view,
++			LKL_REGSET_GENERAL, 0, sizeof(struct user_regs_struct),
++			datap);
++	case PTRACE_GETFPREGS:
++		return copy_regset_to_user(child, &lkl_user_view,
++			LKL_REGSET_FP, 0, sizeof(struct user_i387_struct),
++			datap);
++	case PTRACE_SETFPREGS:
++		return copy_regset_from_user(child, &lkl_user_view,
++			LKL_REGSET_FP, 0, sizeof(struct user_i387_struct),
++			datap);
++	case PTRACE_ARCH_PRCTL:
++		return lkl_ptrace_arch_prctl(child, addr, data);
++	default:
++		/* Single-step, block-step and SYSEMU are unsupported: the
++		 * generic code returns -EIO for them. */
++		return ptrace_request(child, request, addr, data);
++	}
++}

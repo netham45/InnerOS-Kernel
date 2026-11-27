@@ -1,0 +1,123 @@
+{
+ "schema": 1,
+ "purpose": "Reviewed input->frozen-suite-task mapping used by scripts/gate-select.py (user rule: run only the tests whose inputs a commit changed). Unmatched paths select ALL tasks (fail-safe). The strict guard, tests/bsd_iface_inventory_host.py, tests/ps5_bindings_host.py and tests/core_kabi_pin_host.py always run; blob-input commits also run the pristine make core-blobs.",
+ "always_checks": [
+  "tools/bsd-iface-inventory.py --check",
+  "tests/bsd_iface_inventory_host.py",
+  "tests/ps5_bindings_host.py",
+  "tests/core_kabi_pin_host.py"
+ ],
+ "blob_inputs": [
+  "core/**",
+  "kernel/**",
+  "config/**",
+  "include/**",
+  "kmod/**",
+  "tools/lklctl/**",
+  "src/**",
+  "host/**",
+  "patches/**",
+  "sources.lock.json",
+  "Makefile"
+ ],
+ "groups": {
+  "DRIVER": [
+   "test_setup_transport",
+   "core_b9_host",
+   "core_k5_driver_host",
+   "core_k6_driver_host",
+   "guest_checks_host",
+   "core_interactive_host",
+   "kernel_config_required_host",
+   "slot_owner_guard_host",
+   "native_console_completion_host",
+   "native_console_sessions_host",
+   "probe_console_websocket_host",
+   "nightly_matrix_host",
+   "core_smoke_host",
+   "pid1_acceptance_host",
+   "retained_probe_consumers_host",
+   "console_fail_fast_host",
+   "test_cpu_model",
+   "test_core_matrix",
+   "test_core_matrix_k6",
+   "test_matrix_resume",
+   "test_k6_parallel",
+   "test_core_stage_mode",
+   "test_shutdown",
+   "test_shutdown_transport",
+   "test_capture_output",
+   "test_fragment_memory",
+   "test_vm_key",
+   "test_debug_findings",
+   "test_k6_probes",
+   "wake-pass-model-selftest",
+   "test-analyze-boot-budget",
+   "test-owned-process",
+   "test-profile-budget",
+   "test-rootfs-isolation",
+   "lease-model-selftest",
+   "freeze_staged_source_host",
+   "run_core_host_suite_host",
+   "k5_ssh_key_host",
+   "hostops_watch_host",
+   "core_prepared_host",
+   "regen_bsd_inventory_host",
+   "core_lklctl_syntax_host",
+   "outer_wl_host",
+   "gate_select_host"
+  ]
+ },
+ "rules": [
+  {
+   "name": "code",
+   "match": [
+    "core/**",
+    "kernel/**",
+    "config/**",
+    "include/**",
+    "kmod/**",
+    "tools/**",
+    "src/**",
+    "host/**",
+    "patches/**",
+    "vendor/**",
+    "sources.lock.json",
+    "Makefile",
+    "tests/run_core_host_suite.py",
+    "tests/core_host_suite.json",
+    "tests/core_host_mock.h",
+    "scripts/freeze-staged-source.py",
+    "scripts/regen-bsd-inventory.py",
+    "scripts/gate-select.py",
+    "tests/gate_task_inputs.json"
+   ],
+   "tasks": "ALL"
+  },
+  {
+   "name": "docs-evidence",
+   "match": [
+    "docs/**",
+    "artifacts/**",
+    "*.md",
+    "ps5/**",
+    "LAUNCH_ORDER.md",
+    "AGENTS.md",
+    "REPO_RULES.md",
+    "README.md",
+    "tools/lkl-ifacetest/**"
+   ],
+   "tasks": "NONE",
+   "note": "tools/lkl-ifacetest and ps5/** are covered by the ps5_* unittest discovery run, not by the frozen suite; tools/** is matched by the code rule first for everything else"
+  },
+  {
+   "name": "driver-scripts",
+   "match": [
+    "scripts/**",
+    "fixtures/**"
+   ],
+   "tasks": "DRIVER"
+  }
+ ],
+ "stem_rule": "a path tests/<stem>.<ext> selects the suite tasks whose command runs tests/<prefix>.py for the longest prefix of <stem> that names a test script; tests/ps5_* are covered by the ps5 unittest discovery; a tests/ path that matches no task selects ALL"
+}

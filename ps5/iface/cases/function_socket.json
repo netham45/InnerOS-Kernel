@@ -1,0 +1,1268 @@
+{
+  "schema_version": 1,
+  "firmware": "10.60",
+  "family": "function_socket",
+  "proof_scope": "Host-build-tested family fixtures; console execution has not occurred.",
+  "cases": [
+    {
+      "id": "kimports.kern_accept",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:ia_network",
+      "binding": {
+        "id": "kimports.kern_accept",
+        "address": "0x5567c0",
+        "address_space": "text",
+        "function": "kern_accept",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "int",
+            "struct sockaddr **",
+            "unsigned int *",
+            "int",
+            "struct file **"
+          ],
+          "variadic": false,
+          "c": "int kern_accept(struct thread *, int, struct sockaddr **, unsigned int *, int, struct file **);"
+        }
+      },
+      "invariant": "Owned nonblocking socketpair/loopback: round-trip exact private payload, queue occupancy, independent option readback, native descriptor errno, and bounded accept/shutdown or field state as selected by case.",
+      "setup": "Create and bind nonblocking private loopback sockets (TCP listener/client for accept); kernel buffers and options are test-owned, never user pointers. Readiness waits use at most 255 one-millisecond pause_sbt sleeps without holding a socket lock.",
+      "cleanup": "Free allocated socket addresses/received mbufs, drop every file hold, close listener/client/accepted or UDP socket descriptors.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_SOCKET_KIMPORTS_KERN_ACCEPT",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_flag",
+        "helpers.file.f_type",
+        "helpers.free",
+        "helpers.sosetopt",
+        "kabi.offset.file.f_data",
+        "kabi.offset.thread.td_retval",
+        "kimports.kern_accept",
+        "kimports.kern_bindat",
+        "kimports.kern_close",
+        "kimports.kern_connectat",
+        "kimports.kern_getsockname",
+        "kimports.kern_listen",
+        "kimports.kern_socket",
+        "kimports.pause_sbt",
+        "symbol.M_SONAME"
+      ]
+    },
+    {
+      "id": "kimports.kern_bindat",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:ia_network",
+      "binding": {
+        "id": "kimports.kern_bindat",
+        "address": "0x556500",
+        "address_space": "text",
+        "function": "kern_bindat",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "int",
+            "int",
+            "struct sockaddr *"
+          ],
+          "variadic": false,
+          "c": "int kern_bindat(struct thread *, int, int, struct sockaddr *);"
+        }
+      },
+      "invariant": "Owned nonblocking socketpair/loopback: round-trip exact private payload, queue occupancy, independent option readback, native descriptor errno, and bounded accept/shutdown or field state as selected by case.",
+      "setup": "Create and bind nonblocking private loopback sockets (TCP listener/client for accept); kernel buffers and options are test-owned, never user pointers.",
+      "cleanup": "Free allocated socket addresses/received mbufs, drop every file hold, close listener/client/accepted or UDP socket descriptors.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_SOCKET_KIMPORTS_KERN_BINDAT",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_flag",
+        "helpers.file.f_type",
+        "helpers.free",
+        "kabi.offset.file.f_data",
+        "kabi.offset.thread.td_retval",
+        "kimports.kern_bindat",
+        "kimports.kern_close",
+        "kimports.kern_getsockname",
+        "kimports.kern_socket",
+        "symbol.M_SONAME"
+      ]
+    },
+    {
+      "id": "kimports.kern_connectat",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:ia_network",
+      "binding": {
+        "id": "kimports.kern_connectat",
+        "address": "0x557240",
+        "address_space": "text",
+        "function": "kern_connectat",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "int",
+            "int",
+            "struct sockaddr *"
+          ],
+          "variadic": false,
+          "c": "int kern_connectat(struct thread *, int, int, struct sockaddr *);"
+        }
+      },
+      "invariant": "Owned nonblocking socketpair/loopback: round-trip exact private payload, queue occupancy, independent option readback, native descriptor errno, and bounded accept/shutdown or field state as selected by case.",
+      "setup": "Create and bind nonblocking private loopback sockets (TCP listener/client for accept); kernel buffers and options are test-owned, never user pointers.",
+      "cleanup": "Free allocated socket addresses/received mbufs, drop every file hold, close listener/client/accepted or UDP socket descriptors.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_SOCKET_KIMPORTS_KERN_CONNECTAT",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_flag",
+        "helpers.file.f_type",
+        "helpers.free",
+        "helpers.soreceive",
+        "helpers.sosend",
+        "kabi.offset.file.f_data",
+        "kabi.offset.thread.td_retval",
+        "kimports.kern_bindat",
+        "kimports.kern_close",
+        "kimports.kern_connectat",
+        "kimports.kern_getsockname",
+        "kimports.kern_socket",
+        "kimports.mtx_lock_flags_",
+        "kimports.mtx_unlock_flags_",
+        "symbol.M_SONAME"
+      ]
+    },
+    {
+      "id": "kimports.kern_getsockname",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:ia_network",
+      "binding": {
+        "id": "kimports.kern_getsockname",
+        "address": "0x558da0",
+        "address_space": "text",
+        "function": "kern_getsockname",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "int",
+            "struct sockaddr **",
+            "unsigned int *"
+          ],
+          "variadic": false,
+          "c": "int kern_getsockname(struct thread *, int, struct sockaddr **, unsigned int *);"
+        }
+      },
+      "invariant": "Owned nonblocking socketpair/loopback: round-trip exact private payload, queue occupancy, independent option readback, native descriptor errno, and bounded accept/shutdown or field state as selected by case.",
+      "setup": "Create and bind nonblocking private loopback sockets (TCP listener/client for accept); kernel buffers and options are test-owned, never user pointers.",
+      "cleanup": "Free allocated socket addresses/received mbufs, drop every file hold, close listener/client/accepted or UDP socket descriptors.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_SOCKET_KIMPORTS_KERN_GETSOCKNAME",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_flag",
+        "helpers.file.f_type",
+        "helpers.free",
+        "kabi.offset.file.f_data",
+        "kabi.offset.thread.td_retval",
+        "kimports.kern_bindat",
+        "kimports.kern_close",
+        "kimports.kern_getsockname",
+        "kimports.kern_socket",
+        "symbol.M_SONAME"
+      ]
+    },
+    {
+      "id": "kimports.kern_getsockopt",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:ia_network",
+      "binding": {
+        "id": "kimports.kern_getsockopt",
+        "address": "0x558c10",
+        "address_space": "text",
+        "function": "sys_getsockopt",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "struct getsockopt_args *"
+          ],
+          "variadic": false,
+          "c": "int sys_getsockopt(struct thread *, struct getsockopt_args *);"
+        }
+      },
+      "invariant": "Target syscall wrapper rejects invalid descriptor or unsupported flags without accessing user memory; corresponding SYSSPACE socket adapter transfers private payload or round-trips SO_REUSEADDR.",
+      "setup": "Create and bind nonblocking private loopback sockets (TCP listener/client for accept); kernel buffers and options are test-owned, never user pointers.",
+      "cleanup": "Free allocated socket addresses/received mbufs, drop every file hold, close listener/client/accepted or UDP socket descriptors.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_SOCKET_KIMPORTS_KERN_GETSOCKOPT",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_flag",
+        "helpers.file.f_type",
+        "helpers.free",
+        "helpers.sogetopt",
+        "helpers.sosetopt",
+        "kabi.offset.file.f_data",
+        "kabi.offset.thread.td_retval",
+        "kimports.kern_bindat",
+        "kimports.kern_close",
+        "kimports.kern_getsockname",
+        "kimports.kern_getsockopt",
+        "kimports.kern_socket",
+        "symbol.M_SONAME"
+      ]
+    },
+    {
+      "id": "kimports.kern_recvit",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:ia_network",
+      "binding": {
+        "id": "kimports.kern_recvit",
+        "address": "0x5581f0",
+        "address_space": "text",
+        "function": "kern_recvit",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "int",
+            "struct msghdr *"
+          ],
+          "variadic": false,
+          "c": "int kern_recvit(struct thread *, int, struct msghdr *);"
+        }
+      },
+      "invariant": "Target syscall wrapper rejects invalid descriptor or unsupported flags without accessing user memory; corresponding SYSSPACE socket adapter transfers private payload or round-trips SO_REUSEADDR.",
+      "setup": "Create and bind nonblocking private loopback sockets (TCP listener/client for accept); kernel buffers and options are test-owned, never user pointers. Readiness waits use at most 255 one-millisecond pause_sbt sleeps without holding a socket lock.",
+      "cleanup": "Free allocated socket addresses/received mbufs, drop every file hold, close listener/client/accepted or UDP socket descriptors.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_SOCKET_KIMPORTS_KERN_RECVIT",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_flag",
+        "helpers.file.f_type",
+        "helpers.free",
+        "helpers.socket.so_rcv_cc",
+        "helpers.socket.so_rcv_lock",
+        "helpers.soreceive",
+        "helpers.sosend",
+        "kabi.offset.file.f_data",
+        "kabi.offset.thread.td_retval",
+        "kimports.kern_bindat",
+        "kimports.kern_close",
+        "kimports.kern_connectat",
+        "kimports.kern_getsockname",
+        "kimports.kern_recvit",
+        "kimports.kern_socket",
+        "kimports.mtx_lock_flags_",
+        "kimports.mtx_unlock_flags_",
+        "kimports.pause_sbt",
+        "symbol.M_SONAME"
+      ]
+    },
+    {
+      "id": "kimports.kern_sendit",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:ia_network",
+      "binding": {
+        "id": "kimports.kern_sendit",
+        "address": "0x557b00",
+        "address_space": "text",
+        "function": "kern_sendit",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "int",
+            "struct msghdr *",
+            "int"
+          ],
+          "variadic": false,
+          "c": "int kern_sendit(struct thread *, int, struct msghdr *, int);"
+        }
+      },
+      "invariant": "Target syscall wrapper rejects invalid descriptor or unsupported flags without accessing user memory; corresponding SYSSPACE socket adapter transfers private payload or round-trips SO_REUSEADDR.",
+      "setup": "Create and bind nonblocking private loopback sockets (TCP listener/client for accept); kernel buffers and options are test-owned, never user pointers. Readiness waits use at most 255 one-millisecond pause_sbt sleeps without holding a socket lock.",
+      "cleanup": "Free allocated socket addresses/received mbufs, drop every file hold, close listener/client/accepted or UDP socket descriptors.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_SOCKET_KIMPORTS_KERN_SENDIT",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_flag",
+        "helpers.file.f_type",
+        "helpers.free",
+        "helpers.socket.so_rcv_cc",
+        "helpers.socket.so_rcv_lock",
+        "helpers.soreceive",
+        "helpers.sosend",
+        "kabi.offset.file.f_data",
+        "kabi.offset.thread.td_retval",
+        "kimports.kern_bindat",
+        "kimports.kern_close",
+        "kimports.kern_connectat",
+        "kimports.kern_getsockname",
+        "kimports.kern_sendit",
+        "kimports.kern_socket",
+        "kimports.mtx_lock_flags_",
+        "kimports.mtx_unlock_flags_",
+        "kimports.pause_sbt",
+        "symbol.M_SONAME"
+      ]
+    },
+    {
+      "id": "kimports.kern_setsockopt",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:ia_network",
+      "binding": {
+        "id": "kimports.kern_setsockopt",
+        "address": "0x558b00",
+        "address_space": "text",
+        "function": "sys_setsockopt",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "struct setsockopt_args *"
+          ],
+          "variadic": false,
+          "c": "int sys_setsockopt(struct thread *, struct setsockopt_args *);"
+        }
+      },
+      "invariant": "Target syscall wrapper rejects invalid descriptor or unsupported flags without accessing user memory; corresponding SYSSPACE socket adapter transfers private payload or round-trips SO_REUSEADDR.",
+      "setup": "Create and bind nonblocking private loopback sockets (TCP listener/client for accept); kernel buffers and options are test-owned, never user pointers.",
+      "cleanup": "Free allocated socket addresses/received mbufs, drop every file hold, close listener/client/accepted or UDP socket descriptors.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_SOCKET_KIMPORTS_KERN_SETSOCKOPT",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_flag",
+        "helpers.file.f_type",
+        "helpers.free",
+        "helpers.sogetopt",
+        "helpers.sosetopt",
+        "kabi.offset.file.f_data",
+        "kabi.offset.thread.td_retval",
+        "kimports.kern_bindat",
+        "kimports.kern_close",
+        "kimports.kern_getsockname",
+        "kimports.kern_setsockopt",
+        "kimports.kern_socket",
+        "symbol.M_SONAME"
+      ]
+    },
+    {
+      "id": "kimports.kern_shutdown",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:ia_network",
+      "binding": {
+        "id": "kimports.kern_shutdown",
+        "address": "0x558a30",
+        "address_space": "text",
+        "function": "sys_shutdown",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "struct shutdown_args *"
+          ],
+          "variadic": false,
+          "c": "int sys_shutdown(struct thread *, struct shutdown_args *);"
+        }
+      },
+      "invariant": "Owned nonblocking socketpair/loopback: round-trip exact private payload, queue occupancy, independent option readback, native descriptor errno, and bounded accept/shutdown or field state as selected by case.",
+      "setup": "Create and bind nonblocking private loopback sockets (TCP listener/client for accept); kernel buffers and options are test-owned, never user pointers. Readiness waits use at most 255 one-millisecond pause_sbt sleeps without holding a socket lock.",
+      "cleanup": "Free allocated socket addresses/received mbufs, drop every file hold, close listener/client/accepted or UDP socket descriptors.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_SOCKET_KIMPORTS_KERN_SHUTDOWN",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_flag",
+        "helpers.file.f_type",
+        "helpers.free",
+        "helpers.socket.rcv_shutdown_mask",
+        "helpers.socket.snd_shutdown_mask",
+        "helpers.socket.so_rcv_cc",
+        "helpers.socket.so_rcv_lock",
+        "helpers.socket.so_rcv_state",
+        "helpers.socket.so_snd_lock",
+        "helpers.socket.so_snd_state",
+        "helpers.soreceive",
+        "helpers.sosend",
+        "kabi.offset.file.f_data",
+        "kabi.offset.thread.td_retval",
+        "kimports.kern_bindat",
+        "kimports.kern_close",
+        "kimports.kern_connectat",
+        "kimports.kern_getsockname",
+        "kimports.kern_shutdown",
+        "kimports.kern_socket",
+        "kimports.mtx_lock_flags_",
+        "kimports.mtx_unlock_flags_",
+        "kimports.pause_sbt",
+        "symbol.M_SONAME"
+      ]
+    },
+    {
+      "id": "kimports.kern_socket",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:ia_network",
+      "binding": {
+        "id": "kimports.kern_socket",
+        "address": "0x5557f0",
+        "address_space": "text",
+        "function": "sys_socket",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "struct socket_args *"
+          ],
+          "variadic": false,
+          "c": "int sys_socket(struct thread *, struct socket_args *);"
+        }
+      },
+      "invariant": "Owned nonblocking socketpair/loopback: round-trip exact private payload, queue occupancy, independent option readback, native descriptor errno, and bounded accept/shutdown or field state as selected by case.",
+      "setup": "Create and bind nonblocking private loopback sockets (TCP listener/client for accept); kernel buffers and options are test-owned, never user pointers.",
+      "cleanup": "Free allocated socket addresses/received mbufs, drop every file hold, close listener/client/accepted or UDP socket descriptors.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_SOCKET_KIMPORTS_KERN_SOCKET",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_flag",
+        "helpers.file.f_type",
+        "kabi.offset.thread.td_retval",
+        "kimports.kern_close",
+        "kimports.kern_socket"
+      ]
+    },
+    {
+      "id": "kimports.sopoll",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:ia_network",
+      "binding": {
+        "id": "kimports.sopoll",
+        "address": "0x534390",
+        "address_space": "text",
+        "function": "sopoll",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct socket *",
+            "int",
+            "struct ucred *",
+            "struct thread *"
+          ],
+          "variadic": false,
+          "c": "int sopoll(struct socket *, int, struct ucred *, struct thread *);"
+        }
+      },
+      "invariant": "Owned nonblocking socketpair/loopback: round-trip exact private payload, queue occupancy, independent option readback, native descriptor errno, and bounded accept/shutdown or field state as selected by case.",
+      "setup": "Create and bind nonblocking private loopback sockets (TCP listener/client for accept); kernel buffers and options are test-owned, never user pointers. Readiness waits use at most 255 one-millisecond pause_sbt sleeps without holding a socket lock.",
+      "cleanup": "Free allocated socket addresses/received mbufs, drop every file hold, close listener/client/accepted or UDP socket descriptors.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_SOCKET_KIMPORTS_SOPOLL",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_flag",
+        "helpers.file.f_type",
+        "helpers.free",
+        "helpers.socket.so_rcv_cc",
+        "helpers.socket.so_rcv_lock",
+        "helpers.soreceive",
+        "helpers.sosend",
+        "kabi.offset.file.f_data",
+        "kabi.offset.thread.td_retval",
+        "kabi.offset.thread.td_ucred",
+        "kimports.kern_bindat",
+        "kimports.kern_close",
+        "kimports.kern_connectat",
+        "kimports.kern_getsockname",
+        "kimports.kern_socket",
+        "kimports.mtx_lock_flags_",
+        "kimports.mtx_unlock_flags_",
+        "kimports.pause_sbt",
+        "kimports.sopoll",
+        "symbol.M_SONAME"
+      ]
+    },
+    {
+      "id": "kimports.soreceive",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:ia_network",
+      "binding": {
+        "id": "kimports.soreceive",
+        "address": "0x532430",
+        "address_space": "text",
+        "function": "soreceive",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct socket *",
+            "struct sockaddr **",
+            "struct uio *",
+            "struct mbuf **",
+            "struct mbuf **",
+            "int *"
+          ],
+          "variadic": false,
+          "c": "int soreceive(struct socket *, struct sockaddr **, struct uio *, struct mbuf **, struct mbuf **, int *);"
+        }
+      },
+      "invariant": "Owned nonblocking socketpair/loopback: round-trip exact private payload, queue occupancy, independent option readback, native descriptor errno, and bounded accept/shutdown or field state as selected by case.",
+      "setup": "Create and bind nonblocking private loopback sockets (TCP listener/client for accept); kernel buffers and options are test-owned, never user pointers. Readiness waits use at most 255 one-millisecond pause_sbt sleeps without holding a socket lock.",
+      "cleanup": "Free allocated socket addresses/received mbufs, drop every file hold, close listener/client/accepted or UDP socket descriptors.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_SOCKET_KIMPORTS_SORECEIVE",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_flag",
+        "helpers.file.f_type",
+        "helpers.free",
+        "helpers.socket.so_rcv_cc",
+        "helpers.socket.so_rcv_lock",
+        "helpers.soreceive",
+        "helpers.sosend",
+        "kabi.offset.file.f_data",
+        "kabi.offset.thread.td_retval",
+        "kimports.kern_bindat",
+        "kimports.kern_close",
+        "kimports.kern_connectat",
+        "kimports.kern_getsockname",
+        "kimports.kern_socket",
+        "kimports.mtx_lock_flags_",
+        "kimports.mtx_unlock_flags_",
+        "kimports.pause_sbt",
+        "symbol.M_SONAME"
+      ]
+    },
+    {
+      "id": "kimports.soupcall_clear",
+      "kind": "function",
+      "native_fixture": "kmod/lkl_ifacetest/iface_imports_a.c:ia_network",
+      "binding": {
+        "id": "kimports.soupcall_clear",
+        "address": "0x534cc0",
+        "address_space": "text",
+        "function": "soupcall_clear",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct socket *",
+            "int"
+          ],
+          "variadic": false,
+          "c": "void soupcall_clear(struct socket *, int);"
+        }
+      },
+      "invariant": "A test-created UDP receiver invokes ps5_io_upcall once under its receive lock with the owned socket and M_NOWAIT=1; direct soupcall_clear under that lock zeros the callback, argument and SB_UPCALL bit before successful retirement.",
+      "setup": "Final callback phase after durable BEGIN: allocate persistent M_TEMP callback state before acquiring locks, bind two nonblocking owned loopback datagram sockets, hold the receiver, install the zero-allocation callback and SB_UPCALL bit last under its receive lock, then send one private datagram. Bound callback wait to 256 ms outside locks.",
+      "cleanup": "Acquire the receiver lock and directly clear the callback before returning, verify one invocation and empty callback slots, unlock, drop the file hold and close both descriptors. Deliberately never free the <=256-byte M_TEMP callback owner, including success; keep the module pinned for late entrants.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_SOCKET_KIMPORTS_SOUPCALL_CLEAR",
+      "phase": "callback",
+      "callback_rank": 50,
+      "callback_timeout_ms": 256,
+      "kernel_callbacks": ["ps5_io_upcall"],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.M_TEMP",
+        "helpers.M_WAITOK",
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_flag",
+        "helpers.file.f_type",
+        "helpers.free",
+        "helpers.socket.so_rcv_lock",
+        "helpers.socket.so_rcv_upcall_argument_field",
+        "helpers.socket.so_rcv_upcall_function_field",
+        "helpers.socket.so_rcv_upcall_state_field",
+        "helpers.socket.upcall_mask",
+        "helpers.sosend",
+        "kabi.offset.file.f_data",
+        "kabi.offset.thread.td_retval",
+        "kimports.free",
+        "kimports.kern_bindat",
+        "kimports.kern_close",
+        "kimports.kern_connectat",
+        "kimports.kern_getsockname",
+        "kimports.kern_socket",
+        "kimports.malloc",
+        "kimports.mtx_lock_flags_",
+        "kimports.mtx_unlock_flags_",
+        "kimports.pause_sbt",
+        "symbol.M_SONAME"
+      ]
+    },
+    {
+      "id": "loader.kern_accept",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.kern_accept",
+        "address": "0x5567c0",
+        "address_space": "text",
+        "function": "kern_accept",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "int",
+            "struct sockaddr **",
+            "unsigned int *",
+            "int",
+            "struct file **"
+          ],
+          "variadic": false,
+          "c": "int kern_accept(struct thread *, int, struct sockaddr **, unsigned int *, int, struct file **);"
+        }
+      },
+      "invariant": "Owned nonblocking socketpair/loopback: round-trip exact private payload, queue occupancy, independent option readback, native descriptor errno, and bounded accept/shutdown or field state as selected by case.",
+      "setup": "Create and bind nonblocking private loopback sockets (TCP listener/client for accept); kernel buffers and options are test-owned, never user pointers. Readiness waits use at most 255 one-millisecond pause_sbt sleeps without holding a socket lock.",
+      "cleanup": "Free allocated socket addresses/received mbufs, drop every file hold, close listener/client/accepted or UDP socket descriptors.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_SOCKET_LOADER_KERN_ACCEPT",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_flag",
+        "helpers.file.f_type",
+        "helpers.free",
+        "helpers.sosetopt",
+        "kabi.offset.file.f_data",
+        "kabi.offset.thread.td_retval",
+        "kimports.kern_accept",
+        "kimports.kern_bindat",
+        "kimports.kern_close",
+        "kimports.kern_connectat",
+        "kimports.kern_getsockname",
+        "kimports.kern_listen",
+        "kimports.kern_socket",
+        "kimports.pause_sbt",
+        "symbol.M_SONAME"
+      ]
+    },
+    {
+      "id": "loader.kern_bindat",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.kern_bindat",
+        "address": "0x556500",
+        "address_space": "text",
+        "function": "kern_bindat",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "int",
+            "int",
+            "struct sockaddr *"
+          ],
+          "variadic": false,
+          "c": "int kern_bindat(struct thread *, int, int, struct sockaddr *);"
+        }
+      },
+      "invariant": "Owned nonblocking socketpair/loopback: round-trip exact private payload, queue occupancy, independent option readback, native descriptor errno, and bounded accept/shutdown or field state as selected by case.",
+      "setup": "Create and bind nonblocking private loopback sockets (TCP listener/client for accept); kernel buffers and options are test-owned, never user pointers.",
+      "cleanup": "Free allocated socket addresses/received mbufs, drop every file hold, close listener/client/accepted or UDP socket descriptors.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_SOCKET_LOADER_KERN_BINDAT",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_flag",
+        "helpers.file.f_type",
+        "helpers.free",
+        "kabi.offset.file.f_data",
+        "kabi.offset.thread.td_retval",
+        "kimports.kern_bindat",
+        "kimports.kern_close",
+        "kimports.kern_getsockname",
+        "kimports.kern_socket",
+        "symbol.M_SONAME"
+      ]
+    },
+    {
+      "id": "loader.kern_connectat",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.kern_connectat",
+        "address": "0x557240",
+        "address_space": "text",
+        "function": "kern_connectat",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "int",
+            "int",
+            "struct sockaddr *"
+          ],
+          "variadic": false,
+          "c": "int kern_connectat(struct thread *, int, int, struct sockaddr *);"
+        }
+      },
+      "invariant": "Owned nonblocking socketpair/loopback: round-trip exact private payload, queue occupancy, independent option readback, native descriptor errno, and bounded accept/shutdown or field state as selected by case.",
+      "setup": "Create and bind nonblocking private loopback sockets (TCP listener/client for accept); kernel buffers and options are test-owned, never user pointers.",
+      "cleanup": "Free allocated socket addresses/received mbufs, drop every file hold, close listener/client/accepted or UDP socket descriptors.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_SOCKET_LOADER_KERN_CONNECTAT",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_flag",
+        "helpers.file.f_type",
+        "helpers.free",
+        "helpers.soreceive",
+        "helpers.sosend",
+        "kabi.offset.file.f_data",
+        "kabi.offset.thread.td_retval",
+        "kimports.kern_bindat",
+        "kimports.kern_close",
+        "kimports.kern_connectat",
+        "kimports.kern_getsockname",
+        "kimports.kern_socket",
+        "kimports.mtx_lock_flags_",
+        "kimports.mtx_unlock_flags_",
+        "symbol.M_SONAME"
+      ]
+    },
+    {
+      "id": "loader.kern_getsockname",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.kern_getsockname",
+        "address": "0x558da0",
+        "address_space": "text",
+        "function": "kern_getsockname",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "int",
+            "struct sockaddr **",
+            "unsigned int *"
+          ],
+          "variadic": false,
+          "c": "int kern_getsockname(struct thread *, int, struct sockaddr **, unsigned int *);"
+        }
+      },
+      "invariant": "Owned nonblocking socketpair/loopback: round-trip exact private payload, queue occupancy, independent option readback, native descriptor errno, and bounded accept/shutdown or field state as selected by case.",
+      "setup": "Create and bind nonblocking private loopback sockets (TCP listener/client for accept); kernel buffers and options are test-owned, never user pointers.",
+      "cleanup": "Free allocated socket addresses/received mbufs, drop every file hold, close listener/client/accepted or UDP socket descriptors.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_SOCKET_LOADER_KERN_GETSOCKNAME",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_flag",
+        "helpers.file.f_type",
+        "helpers.free",
+        "kabi.offset.file.f_data",
+        "kabi.offset.thread.td_retval",
+        "kimports.kern_bindat",
+        "kimports.kern_close",
+        "kimports.kern_getsockname",
+        "kimports.kern_socket",
+        "symbol.M_SONAME"
+      ]
+    },
+    {
+      "id": "loader.kern_getsockopt",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.kern_getsockopt",
+        "address": "0x558c10",
+        "address_space": "text",
+        "function": "sys_getsockopt",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "struct getsockopt_args *"
+          ],
+          "variadic": false,
+          "c": "int sys_getsockopt(struct thread *, struct getsockopt_args *);"
+        }
+      },
+      "invariant": "Target syscall wrapper rejects invalid descriptor or unsupported flags without accessing user memory; corresponding SYSSPACE socket adapter transfers private payload or round-trips SO_REUSEADDR.",
+      "setup": "Create and bind nonblocking private loopback sockets (TCP listener/client for accept); kernel buffers and options are test-owned, never user pointers.",
+      "cleanup": "Free allocated socket addresses/received mbufs, drop every file hold, close listener/client/accepted or UDP socket descriptors.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_SOCKET_LOADER_KERN_GETSOCKOPT",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_flag",
+        "helpers.file.f_type",
+        "helpers.free",
+        "helpers.sogetopt",
+        "helpers.sosetopt",
+        "kabi.offset.file.f_data",
+        "kabi.offset.thread.td_retval",
+        "kimports.kern_bindat",
+        "kimports.kern_close",
+        "kimports.kern_getsockname",
+        "kimports.kern_getsockopt",
+        "kimports.kern_socket",
+        "symbol.M_SONAME"
+      ]
+    },
+    {
+      "id": "loader.kern_recvit",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.kern_recvit",
+        "address": "0x5581f0",
+        "address_space": "text",
+        "function": "kern_recvit",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "int",
+            "struct msghdr *"
+          ],
+          "variadic": false,
+          "c": "int kern_recvit(struct thread *, int, struct msghdr *);"
+        }
+      },
+      "invariant": "Target syscall wrapper rejects invalid descriptor or unsupported flags without accessing user memory; corresponding SYSSPACE socket adapter transfers private payload or round-trips SO_REUSEADDR.",
+      "setup": "Create and bind nonblocking private loopback sockets (TCP listener/client for accept); kernel buffers and options are test-owned, never user pointers. Readiness waits use at most 255 one-millisecond pause_sbt sleeps without holding a socket lock.",
+      "cleanup": "Free allocated socket addresses/received mbufs, drop every file hold, close listener/client/accepted or UDP socket descriptors.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_SOCKET_LOADER_KERN_RECVIT",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_flag",
+        "helpers.file.f_type",
+        "helpers.free",
+        "helpers.socket.so_rcv_cc",
+        "helpers.socket.so_rcv_lock",
+        "helpers.soreceive",
+        "helpers.sosend",
+        "kabi.offset.file.f_data",
+        "kabi.offset.thread.td_retval",
+        "kimports.kern_bindat",
+        "kimports.kern_close",
+        "kimports.kern_connectat",
+        "kimports.kern_getsockname",
+        "kimports.kern_recvit",
+        "kimports.kern_socket",
+        "kimports.mtx_lock_flags_",
+        "kimports.mtx_unlock_flags_",
+        "kimports.pause_sbt",
+        "symbol.M_SONAME"
+      ]
+    },
+    {
+      "id": "loader.kern_sendit",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.kern_sendit",
+        "address": "0x557b00",
+        "address_space": "text",
+        "function": "kern_sendit",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "int",
+            "struct msghdr *",
+            "int"
+          ],
+          "variadic": false,
+          "c": "int kern_sendit(struct thread *, int, struct msghdr *, int);"
+        }
+      },
+      "invariant": "Target syscall wrapper rejects invalid descriptor or unsupported flags without accessing user memory; corresponding SYSSPACE socket adapter transfers private payload or round-trips SO_REUSEADDR.",
+      "setup": "Create and bind nonblocking private loopback sockets (TCP listener/client for accept); kernel buffers and options are test-owned, never user pointers. Readiness waits use at most 255 one-millisecond pause_sbt sleeps without holding a socket lock.",
+      "cleanup": "Free allocated socket addresses/received mbufs, drop every file hold, close listener/client/accepted or UDP socket descriptors.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_SOCKET_LOADER_KERN_SENDIT",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_flag",
+        "helpers.file.f_type",
+        "helpers.free",
+        "helpers.socket.so_rcv_cc",
+        "helpers.socket.so_rcv_lock",
+        "helpers.soreceive",
+        "helpers.sosend",
+        "kabi.offset.file.f_data",
+        "kabi.offset.thread.td_retval",
+        "kimports.kern_bindat",
+        "kimports.kern_close",
+        "kimports.kern_connectat",
+        "kimports.kern_getsockname",
+        "kimports.kern_sendit",
+        "kimports.kern_socket",
+        "kimports.mtx_lock_flags_",
+        "kimports.mtx_unlock_flags_",
+        "kimports.pause_sbt",
+        "symbol.M_SONAME"
+      ]
+    },
+    {
+      "id": "loader.kern_setsockopt",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.kern_setsockopt",
+        "address": "0x558b00",
+        "address_space": "text",
+        "function": "sys_setsockopt",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "struct setsockopt_args *"
+          ],
+          "variadic": false,
+          "c": "int sys_setsockopt(struct thread *, struct setsockopt_args *);"
+        }
+      },
+      "invariant": "Target syscall wrapper rejects invalid descriptor or unsupported flags without accessing user memory; corresponding SYSSPACE socket adapter transfers private payload or round-trips SO_REUSEADDR.",
+      "setup": "Create and bind nonblocking private loopback sockets (TCP listener/client for accept); kernel buffers and options are test-owned, never user pointers.",
+      "cleanup": "Free allocated socket addresses/received mbufs, drop every file hold, close listener/client/accepted or UDP socket descriptors.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_SOCKET_LOADER_KERN_SETSOCKOPT",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_flag",
+        "helpers.file.f_type",
+        "helpers.free",
+        "helpers.sogetopt",
+        "helpers.sosetopt",
+        "kabi.offset.file.f_data",
+        "kabi.offset.thread.td_retval",
+        "kimports.kern_bindat",
+        "kimports.kern_close",
+        "kimports.kern_getsockname",
+        "kimports.kern_setsockopt",
+        "kimports.kern_socket",
+        "symbol.M_SONAME"
+      ]
+    },
+    {
+      "id": "loader.kern_shutdown",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.kern_shutdown",
+        "address": "0x558a30",
+        "address_space": "text",
+        "function": "sys_shutdown",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "struct shutdown_args *"
+          ],
+          "variadic": false,
+          "c": "int sys_shutdown(struct thread *, struct shutdown_args *);"
+        }
+      },
+      "invariant": "Owned nonblocking socketpair/loopback: round-trip exact private payload, queue occupancy, independent option readback, native descriptor errno, and bounded accept/shutdown or field state as selected by case.",
+      "setup": "Create and bind nonblocking private loopback sockets (TCP listener/client for accept); kernel buffers and options are test-owned, never user pointers. Readiness waits use at most 255 one-millisecond pause_sbt sleeps without holding a socket lock.",
+      "cleanup": "Free allocated socket addresses/received mbufs, drop every file hold, close listener/client/accepted or UDP socket descriptors.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_SOCKET_LOADER_KERN_SHUTDOWN",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_flag",
+        "helpers.file.f_type",
+        "helpers.free",
+        "helpers.socket.rcv_shutdown_mask",
+        "helpers.socket.snd_shutdown_mask",
+        "helpers.socket.so_rcv_cc",
+        "helpers.socket.so_rcv_lock",
+        "helpers.socket.so_rcv_state",
+        "helpers.socket.so_snd_lock",
+        "helpers.socket.so_snd_state",
+        "helpers.soreceive",
+        "helpers.sosend",
+        "kabi.offset.file.f_data",
+        "kabi.offset.thread.td_retval",
+        "kimports.kern_bindat",
+        "kimports.kern_close",
+        "kimports.kern_connectat",
+        "kimports.kern_getsockname",
+        "kimports.kern_shutdown",
+        "kimports.kern_socket",
+        "kimports.mtx_lock_flags_",
+        "kimports.mtx_unlock_flags_",
+        "kimports.pause_sbt",
+        "symbol.M_SONAME"
+      ]
+    },
+    {
+      "id": "loader.kern_socket",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.kern_socket",
+        "address": "0x5557f0",
+        "address_space": "text",
+        "function": "sys_socket",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct thread *",
+            "struct socket_args *"
+          ],
+          "variadic": false,
+          "c": "int sys_socket(struct thread *, struct socket_args *);"
+        }
+      },
+      "invariant": "Owned nonblocking socketpair/loopback: round-trip exact private payload, queue occupancy, independent option readback, native descriptor errno, and bounded accept/shutdown or field state as selected by case.",
+      "setup": "Create and bind nonblocking private loopback sockets (TCP listener/client for accept); kernel buffers and options are test-owned, never user pointers.",
+      "cleanup": "Free allocated socket addresses/received mbufs, drop every file hold, close listener/client/accepted or UDP socket descriptors.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_SOCKET_LOADER_KERN_SOCKET",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_flag",
+        "helpers.file.f_type",
+        "kabi.offset.thread.td_retval",
+        "kimports.kern_close",
+        "kimports.kern_socket"
+      ]
+    },
+    {
+      "id": "loader.sopoll",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.sopoll",
+        "address": "0x534390",
+        "address_space": "text",
+        "function": "sopoll",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct socket *",
+            "int",
+            "struct ucred *",
+            "struct thread *"
+          ],
+          "variadic": false,
+          "c": "int sopoll(struct socket *, int, struct ucred *, struct thread *);"
+        }
+      },
+      "invariant": "Owned nonblocking socketpair/loopback: round-trip exact private payload, queue occupancy, independent option readback, native descriptor errno, and bounded accept/shutdown or field state as selected by case.",
+      "setup": "Create and bind nonblocking private loopback sockets (TCP listener/client for accept); kernel buffers and options are test-owned, never user pointers. Readiness waits use at most 255 one-millisecond pause_sbt sleeps without holding a socket lock.",
+      "cleanup": "Free allocated socket addresses/received mbufs, drop every file hold, close listener/client/accepted or UDP socket descriptors.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_SOCKET_LOADER_SOPOLL",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_flag",
+        "helpers.file.f_type",
+        "helpers.free",
+        "helpers.socket.so_rcv_cc",
+        "helpers.socket.so_rcv_lock",
+        "helpers.soreceive",
+        "helpers.sosend",
+        "kabi.offset.file.f_data",
+        "kabi.offset.thread.td_retval",
+        "kabi.offset.thread.td_ucred",
+        "kimports.kern_bindat",
+        "kimports.kern_close",
+        "kimports.kern_connectat",
+        "kimports.kern_getsockname",
+        "kimports.kern_socket",
+        "kimports.mtx_lock_flags_",
+        "kimports.mtx_unlock_flags_",
+        "kimports.pause_sbt",
+        "kimports.sopoll",
+        "symbol.M_SONAME"
+      ]
+    },
+    {
+      "id": "loader.soreceive",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.soreceive",
+        "address": "0x532430",
+        "address_space": "text",
+        "function": "soreceive",
+        "prototype": {
+          "return_type": "int",
+          "argument_types": [
+            "struct socket *",
+            "struct sockaddr **",
+            "struct uio *",
+            "struct mbuf **",
+            "struct mbuf **",
+            "int *"
+          ],
+          "variadic": false,
+          "c": "int soreceive(struct socket *, struct sockaddr **, struct uio *, struct mbuf **, struct mbuf **, int *);"
+        }
+      },
+      "invariant": "Owned nonblocking socketpair/loopback: round-trip exact private payload, queue occupancy, independent option readback, native descriptor errno, and bounded accept/shutdown or field state as selected by case.",
+      "setup": "Create and bind nonblocking private loopback sockets (TCP listener/client for accept); kernel buffers and options are test-owned, never user pointers. Readiness waits use at most 255 one-millisecond pause_sbt sleeps without holding a socket lock.",
+      "cleanup": "Free allocated socket addresses/received mbufs, drop every file hold, close listener/client/accepted or UDP socket descriptors.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_SOCKET_LOADER_SORECEIVE",
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_flag",
+        "helpers.file.f_type",
+        "helpers.free",
+        "helpers.socket.so_rcv_cc",
+        "helpers.socket.so_rcv_lock",
+        "helpers.soreceive",
+        "helpers.sosend",
+        "kabi.offset.file.f_data",
+        "kabi.offset.thread.td_retval",
+        "kimports.kern_bindat",
+        "kimports.kern_close",
+        "kimports.kern_connectat",
+        "kimports.kern_getsockname",
+        "kimports.kern_socket",
+        "kimports.mtx_lock_flags_",
+        "kimports.mtx_unlock_flags_",
+        "kimports.pause_sbt",
+        "symbol.M_SONAME"
+      ]
+    },
+    {
+      "id": "loader.soupcall_clear",
+      "kind": "loader",
+      "native_fixture": "kmod/lkl_ifacetest/iface_loader.c:iface_run_loader",
+      "binding": {
+        "id": "loader.soupcall_clear",
+        "address": "0x534cc0",
+        "address_space": "text",
+        "function": "soupcall_clear",
+        "prototype": {
+          "return_type": "void",
+          "argument_types": [
+            "struct socket *",
+            "int"
+          ],
+          "variadic": false,
+          "c": "void soupcall_clear(struct socket *, int);"
+        }
+      },
+      "invariant": "A test-created UDP receiver invokes ps5_io_upcall once under its receive lock with the owned socket and M_NOWAIT=1; direct soupcall_clear under that lock zeros the callback, argument and SB_UPCALL bit before successful retirement.",
+      "setup": "Final callback phase after durable BEGIN: allocate persistent M_TEMP callback state before acquiring locks, bind two nonblocking owned loopback datagram sockets, hold the receiver, install the zero-allocation callback and SB_UPCALL bit last under its receive lock, then send one private datagram. Bound callback wait to 256 ms outside locks.",
+      "cleanup": "Acquire the receiver lock and directly clear the callback before returning, verify one invocation and empty callback slots, unlock, drop the file hold and close both descriptors. Deliberately never free the <=256-byte M_TEMP callback owner, including success; keep the module pinned for late entrants.",
+      "execution": "call",
+      "macro": "PS5_CASE_FUNCTION_SOCKET_LOADER_SOUPCALL_CLEAR",
+      "phase": "callback",
+      "callback_rank": 50,
+      "callback_timeout_ms": 256,
+      "kernel_callbacks": ["ps5_io_upcall"],
+      "runtime_owner": "SELF",
+      "supporting_bindings": [
+        "helpers.M_TEMP",
+        "helpers.M_WAITOK",
+        "helpers.fdrop",
+        "helpers.fget",
+        "helpers.file.f_flag",
+        "helpers.file.f_type",
+        "helpers.free",
+        "helpers.socket.so_rcv_lock",
+        "helpers.socket.so_rcv_upcall_argument_field",
+        "helpers.socket.so_rcv_upcall_function_field",
+        "helpers.socket.so_rcv_upcall_state_field",
+        "helpers.socket.upcall_mask",
+        "helpers.sosend",
+        "kabi.offset.file.f_data",
+        "kabi.offset.thread.td_retval",
+        "kimports.free",
+        "kimports.kern_bindat",
+        "kimports.kern_close",
+        "kimports.kern_connectat",
+        "kimports.kern_getsockname",
+        "kimports.kern_socket",
+        "kimports.malloc",
+        "kimports.mtx_lock_flags_",
+        "kimports.mtx_unlock_flags_",
+        "kimports.pause_sbt",
+        "symbol.M_SONAME"
+      ]
+    }
+  ]
+}

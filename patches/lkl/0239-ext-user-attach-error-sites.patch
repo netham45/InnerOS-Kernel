@@ -1,0 +1,228 @@
+ext_user: identify vmspace attach and managed population failures
+
+Log only failed attachment stages and their errno. For managed VMA faults,
+record the VMA and memlock state so fork-child ENOMEM can be attributed to
+stack growth, page population, quartet rehome, or projection allocation.
+No success path, allocation policy, or Linux task result changes.
+
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
+ #include <linux/atomic.h>
++#include <linux/capability.h>
+ #include <linux/errno.h>
+ #include <linux/fs.h>
+ #include <linux/highmem.h>
+@@ -1887,6 +1888,18 @@
+ 	return 0;
+ }
+ 
++static int lkl_ext_user_population_error(struct mm_struct *mm,
++	struct vm_area_struct *vma, unsigned long start, unsigned long end,
++	const char *site, int error)
++{
++	pr_warn("ext_user_populate_failure site=%s error=%d pid=%d mm=%px vma_start=%#lx vma_end=%#lx vm_flags=%#lx start=%#lx end=%#lx locked_vm=%lu rlimit_memlock=%lu cap_ipc_lock=%d\n",
++		site, error, task_pid_vnr(current), mm,
++		vma->vm_start, vma->vm_end, (unsigned long)vma->vm_flags,
++		start, end, mm->locked_vm, rlimit(RLIMIT_MEMLOCK),
++		capable(CAP_IPC_LOCK));
++	return error;
++}
++
+ /* Called before first native projection, with the external task bound as
+  * current. Native faults cannot drive Linux's ordinary stack expansion.
+  */
+@@ -1894,7 +1907,7 @@
+ {
+ 	struct lkl_ext_mm *context = mm->context.ext_user;
+ 	struct vm_area_struct *vma;
+-	unsigned long start, end, limit, original_start;
++	unsigned long start, end, limit, original_start, original_flags;
+ 
+ 	limit = rlimit(RLIMIT_STACK);
+ 	if (limit == RLIM_INFINITY || limit > ULONG_MAX -
+@@ -1903,13 +1916,23 @@
+ 	limit = ALIGN(limit, LKL_EXT_USER_LAYOUT_GRANULE);
+ 	mmap_read_lock(mm);
+ 	vma = vma_lookup(mm, mm->start_stack);
++	/* Log VMA facts while the read lock still protects the lookup. */
+ 	if (!vma || !(vma->vm_flags & VM_GROWSDOWN)) {
++		pr_warn("ext_user_stack_failure site=stack_vma error=%d pid=%d mm=%px vma_start=%#lx vma_end=%#lx vm_flags=%#lx\n",
++			-EINVAL, task_pid_vnr(current), mm,
++			vma ? vma->vm_start : 0UL,
++			vma ? vma->vm_end : 0UL,
++			vma ? (unsigned long)vma->vm_flags : 0UL);
+ 		mmap_read_unlock(mm);
+ 		return -EINVAL;
+ 	}
+ 	end = vma->vm_end;
+ 	original_start = vma->vm_start;
++	original_flags = (unsigned long)vma->vm_flags;
+ 	if (!limit || limit > end) {
++		pr_warn("ext_user_stack_failure site=stack_limit error=%d pid=%d mm=%px vma_start=%#lx vma_end=%#lx vm_flags=%#lx requested_limit=%#lx\n",
++			-ENOMEM, task_pid_vnr(current), mm, original_start, end,
++			original_flags, limit);
+ 		mmap_read_unlock(mm);
+ 		return -ENOMEM;
+ 	}
+@@ -1919,8 +1942,12 @@
+ 		 * it held on success. It applies Linux's rlimit and guard checks.
+ 		 */
+ 		vma = expand_stack(mm, start);
+-		if (!vma)
++		if (!vma) {
++			pr_warn("ext_user_stack_failure site=expand_stack error=%d pid=%d mm=%px vma_start=%#lx vma_end=%#lx vm_flags=%#lx requested_start=%#lx\n",
++				-ENOMEM, task_pid_vnr(current), mm,
++				original_start, end, original_flags, start);
+ 			return -ENOMEM;
++		}
+ 	}
+ 	if (context->stack_end != end) {
+ 		/* A fork retains its parent's window; exec gets a new mm and
+@@ -1950,14 +1977,22 @@
+ 
+ 	populated = populate_vma_page_range(vma, start, end, NULL);
+ 	if (populated != (end - start) >> PAGE_SHIFT)
+-		return populated < 0 ? populated : -ENOMEM;
++		return lkl_ext_user_population_error(mm, vma, start, end,
++			"populate_vma_page_range",
++			populated < 0 ? (int)populated : -ENOMEM);
+ 	for (block = ALIGN_DOWN(start, LKL_EXT_USER_LAYOUT_GRANULE);
+ 	     block < end; block += LKL_EXT_USER_LAYOUT_GRANULE) {
+ 		error = lkl_ext_user_rehome_block(mm, block);
+ 		if (error)
+-			return error;
++			return lkl_ext_user_population_error(mm, vma, block,
++				block + LKL_EXT_USER_LAYOUT_GRANULE,
++				"rehome_block", error);
+ 	}
+-	return lkl_ext_user_project_mm_range(mm, start, end);
++	error = lkl_ext_user_project_mm_range(mm, start, end);
++	if (error)
++		return lkl_ext_user_population_error(mm, vma, start, end,
++			"project_mm_range", error);
++	return 0;
+ }
+ 
+ /* i_mmap_rwsem -> mmap_lock is inverted against mmap's lock order. Snapshot
+@@ -2080,18 +2115,33 @@
+ 	return lkl_ext_user_flush_mm(mm);
+ }
+ 
++static void lkl_ext_user_attach_failure(const char *site, int error,
++	struct mm_struct *mm)
++{
++	pr_warn("ext_user_attach_failure site=%s error=%d pid=%d mm=%px locked_vm=%lu rlimit_memlock=%lu cap_ipc_lock=%d\n",
++		site, error, task_pid_vnr(current), mm,
++		mm ? mm->locked_vm : 0UL, rlimit(RLIMIT_MEMLOCK),
++		capable(CAP_IPC_LOCK));
++}
++
+ int lkl_ext_user_attach_vmspace(struct lkl_external_task *handle, void *opaque)
+ {
+ 	struct mmu_notifier *notifier;
+ 	struct task_struct *task;
+ 	struct lkl_ext_mm *context;
++	const char *site = "task_or_mm";
+ 	int error;
+ 
+-	if (!handle || !opaque || !lkl_ext_user_projection_ops)
++	if (!handle || !opaque || !lkl_ext_user_projection_ops) {
++		lkl_ext_user_attach_failure("invalid_arguments", -EINVAL,
++			current->mm);
+ 		return -EINVAL;
++	}
+ 	error = lkl_ext_user_begin(handle);
+-	if (error)
++	if (error) {
++		lkl_ext_user_attach_failure("begin", error, current->mm);
+ 		return error;
++	}
+ 	task = lkl_ext_user_task_struct(handle);
+ 	if (!task || task != current || !current->mm ||
+ 	    !lkl_ext_user_mm_managed(current->mm)) {
+@@ -2102,16 +2152,19 @@
+ 		lkl_ext_user_release_wq = alloc_workqueue("lkl_projection_release",
+ 						WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
+ 		if (!lkl_ext_user_release_wq) {
++			site = "release_workqueue";
+ 			error = -ENOMEM;
+ 			goto out;
+ 		}
+ 	}
+ 	context = current->mm->context.ext_user;
+ 	if (context->failed || context->dying) {
++		site = "context_failed";
+ 		error = -EIO;
+ 		goto out;
+ 	}
+ 	if (context->vmspace && context->vmspace != opaque) {
++		site = "vmspace_busy";
+ 		error = -EBUSY;
+ 		goto out;
+ 	}
+@@ -2120,14 +2173,17 @@
+ 		 * Lock existing VMAs and expand the stack before projecting its
+ 		 * committed top window into native memory.
+ 		 */
++		site = "lock_current_mm";
+ 		error = lkl_ext_user_lock_current_mm();
+ 		if (error)
+ 			goto out;
++		site = "notifier_get";
+ 		notifier = mmu_notifier_get(&lkl_ext_user_notifier_ops, current->mm);
+ 		if (IS_ERR(notifier)) {
+ 			error = PTR_ERR(notifier);
+ 			goto out;
+ 		}
++		site = "projection_pin";
+ 		error = xa_insert(&lkl_ext_user_projection_pins, context->id,
+ 				  current->mm, GFP_KERNEL);
+ 		if (error) {
+@@ -2137,6 +2193,7 @@
+ 		mmget(current->mm);
+ 		INIT_WORK(&context->release_work, lkl_ext_user_release_projection_work);
+ 		context->pinned_mm = current->mm;
++		site = "native_attach";
+ 		error = lkl_ext_user_projection_ops->attach(opaque, context->id,
+ 			task_tgid_vnr(task), task_pid_vnr(task));
+ 		if (error) {
+@@ -2146,9 +2203,12 @@
+ 			goto out;
+ 		}
+ 		context->vmspace = opaque;
++		site = "initial_stack";
+ 		error = lkl_ext_user_populate_initial_stack(current->mm);
+-		if (!error)
++		if (!error) {
++			site = "managed_mm";
+ 			error = lkl_ext_user_populate_managed_mm(current->mm);
++		}
+ 		if (error) {
+ 			lkl_ext_user_fail_mm(current->mm, error);
+ 			goto out;
+@@ -2156,6 +2216,8 @@
+ 	}
+ 	error = 0;
+ out:
++	if (error)
++		lkl_ext_user_attach_failure(site, error, current->mm);
+ 	lkl_ext_user_end(handle);
+ 	return error;
+ }
+@@ -2792,8 +2854,13 @@
+ 	 */
+ 	ops = kmalloc_array(LKL_EXT_USER_PENDING_PROJECTIONS,
+ 			    sizeof(*ops), GFP_KERNEL);
+-	if (!ops)
++	if (!ops) {
++		pr_warn("ext_user_project_failure site=ops_kmalloc_array error=%d pid=%d mm=%px start=%#lx end=%#lx locked_vm=%lu rlimit_memlock=%lu cap_ipc_lock=%d\n",
++			-ENOMEM, task_pid_vnr(current), mm, start, end,
++			mm->locked_vm, rlimit(RLIMIT_MEMLOCK),
++			capable(CAP_IPC_LOCK));
+ 		return -ENOMEM;
++	}
+ 	while (base < end) {
+ 		for (slot = 0; slot < LKL_EXT_USER_ANON_QUARTET_PAGES; ++slot) {
+ 			unsigned long address = base + slot * PAGE_SIZE;

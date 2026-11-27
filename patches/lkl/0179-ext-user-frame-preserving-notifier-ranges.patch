@@ -1,0 +1,161 @@
+From: LKL FreeBSD PS5 launch
+Subject: [PATCH] lkl: frame-preserving notifier ranges need no revocation
+
+copy_page_range() opens an MMU_NOTIFY_PROTECTION_PAGE range over every COW
+VMA with an anon_vma, and lkl_ext_user_invalidate_notifier() sent it as one
+INVALIDATION_OPEN UNMAP for the whole VMA: the supervisor stopped every
+member, revoked the whole native range and retired every translation in it,
+so each fork() by systemd discarded all of PID1's code and its native
+projection.
+
+PROTECTION_PAGE (fork COW, mkclean), PROTECTION_VMA (mprotect, NUMA hinting,
+uffd write-protect) and SOFT_DIRTY ranges never change a PTE's frame. Every
+PTE that loses a permission reaches set_pte_at()/ptep_modify_prot_commit()
+or pte_clear() and is queued as its own exact op; an upgrade needs no
+revocation. These ranges now only flush the pending queue at start and end:
+no INVALIDATION_OPEN op and no translation_invalidate_end bracket.
+
+Queue overflow no longer folds all 128 pending ops into one [min,max) UNMAP
+(the same over-revocation the supervisor's deferred ranges once had): the
+two nearest unbracketed ranges are merged into their union and the incoming
+op takes the freed slot. An INVALIDATION_OPEN op is never merged.
+
+---
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -322,28 +322,69 @@
+ 	return right->address <= left_end && left->address <= right_end;
+ }
+ 
++static u64 lkl_ext_user_projection_gap(
++	const struct lkl_ext_user_projection *left,
++	const struct lkl_ext_user_projection *right)
++{
++	u64 left_end = left->address + left->length;
++	u64 right_end = right->address + right->length;
++
++	if (right->address >= left_end)
++		return right->address - left_end;
++	if (left->address >= right_end)
++		return left->address - right_end;
++	return 0;
++}
++
++/*
++ * The queue is full and every queued op is an UNMAP whose order is
++ * irrelevant. Merge the two nearest unbracketed ranges into their union so
++ * the over-revocation is the smallest gap, never one span over the whole
++ * queue. An INVALIDATION_OPEN op is one half of a start/end bracket and is
++ * never merged. The incoming op takes the freed slot.
++ */
+ static void lkl_ext_user_projection_collapse(struct lkl_ext_mm *context,
+ 	const struct lkl_ext_user_projection *operation)
+ {
+-	u64 start = operation->address;
+-	u64 end = operation->address + operation->length;
+-	u32 index;
++	struct lkl_ext_user_projection *pending = context->pending;
++	u32 count = context->pending_count;
++	u32 left = count, right = count, index, other;
++	u64 best = U64_MAX, start, end;
++
++	for (index = 0; index <= count; ++index) {
++		const struct lkl_ext_user_projection *a =
++			index == count ? operation : &pending[index];
++
++		if (a->flags & LKL_EXT_USER_PROJECT_INVALIDATION_OPEN)
++			continue;
++		for (other = 0; other < index; ++other) {
++			u64 gap;
++
++			if (pending[other].flags &
++			    LKL_EXT_USER_PROJECT_INVALIDATION_OPEN)
++				continue;
++			gap = lkl_ext_user_projection_gap(&pending[other], a);
++			if (gap < best) {
++				best = gap;
++				left = other;
++				right = index;
++			}
++		}
++	}
++	BUG_ON(left == count);
++	{
++		const struct lkl_ext_user_projection *b =
++			right == count ? operation : &pending[right];
+ 
+-	for (index = 0; index < context->pending_count; ++index) {
+-		const struct lkl_ext_user_projection *pending =
+-			&context->pending[index];
+-		if (pending->address < start)
+-			start = pending->address;
+-		if (pending->address + pending->length > end)
+-			end = pending->address + pending->length;
++		start = min(pending[left].address, b->address);
++		end = max(pending[left].address + pending[left].length,
++			b->address + b->length);
+ 	}
+-	context->pending[0] = (struct lkl_ext_user_projection) {
+-		.kind = LKL_EXT_USER_PROJECT_UNMAP,
+-		.address = start,
+-		.length = end - start,
+-		.mm_id = context->id,
+-	};
+-	context->pending_count = 1;
++	pending[left].address = start;
++	pending[left].length = end - start;
++	if (right == count)
++		return;
++	pending[right] = *operation;
+ }
+ 
+ static void lkl_ext_user_projection_append(struct lkl_ext_mm *context,
+@@ -604,6 +645,23 @@
+ 	kfree(container_of(notifier, struct lkl_ext_user_notifier, notifier));
+ }
+ 
++/*
++ * PROTECTION_PAGE (fork COW, mkclean), PROTECTION_VMA (mprotect) and
++ * SOFT_DIRTY ranges never change a PTE's frame: every PTE that loses a
++ * permission reaches set_pte_at()/ptep_modify_prot_commit() or pte_clear()
++ * and is queued as its own exact op, and an upgrade needs no revocation. The
++ * range itself therefore neither stops nor revokes the secondary mapping, and
++ * no translation of unchanged code is retired; the queued per-PTE ops are
++ * flushed at range start and end as for any other range.
++ */
++static bool lkl_ext_user_range_preserves_frames(
++	const struct mmu_notifier_range *range)
++{
++	return range->event == MMU_NOTIFY_PROTECTION_PAGE ||
++		range->event == MMU_NOTIFY_PROTECTION_VMA ||
++		range->event == MMU_NOTIFY_SOFT_DIRTY;
++}
++
+ static int lkl_ext_user_invalidate_notifier(struct mmu_notifier *mn,
+ 	const struct mmu_notifier_range *range)
+ {
+@@ -624,7 +682,7 @@
+ 	if (end <= start)
+ 		return -EINVAL;
+ 	error = lkl_ext_user_flush_mm(range->mm);
+-	if (error)
++	if (error || lkl_ext_user_range_preserves_frames(range))
+ 		return error;
+ 	operation = (struct lkl_ext_user_projection) {
+ 		.kind = LKL_EXT_USER_PROJECT_UNMAP,
+@@ -653,7 +711,7 @@
+ 	if (end <= start)
+ 		return;
+ 	error = lkl_ext_user_flush_mm(range->mm);
+-	if (!error)
++	if (!error && !lkl_ext_user_range_preserves_frames(range))
+ 		error = lkl_ext_user_projection_ops->translation_invalidate_end(
+ 			context->vmspace, context->id, start, end - start);
+ 	if (error)
+@@ -1545,3 +1603,5 @@
+ 	lkl_ext_user_end(task);
+ 	if (result == LKL_EXT_USER_RESUME)
+ 		return lkl_ext_user_resume(task, regs);
++	return result;
++}

@@ -1,0 +1,186 @@
+[41255890 ms] lklfb-ubuntu-init: RUNTIME [  213.468479] sshd[572]: Connection reset by 192.168.3.206 port 64830 [preauth]
+[41256178 ms] lklfb-ubuntu-init: RUNTIME {"event":"worker_resume_failed","native_worker":24512,"result":-11,"phase":3,"vm_failed":false,"control_state":3,"control_poison":0,"event_kind":9,"event_sequence":16043,"claimed_sequence":16043,"linux_pid":508,"linux_tid":508,"barrier_active":true,"invalidation_depth":0,"island_replies":0,"revoke_parked":false,"failures":1,"barrier_thread":36522410016,"barrier_phase":102,"bar
+[41256179 ms] lklfb-ubuntu-init: RUNTIME {"event":"linux_process_ext_user_resume_failed","stage":"resume","pid":508,"tid":508,"result":-11,"worker_event":4}
+[41257982 ms] lklfb-ubuntu-init: RUNTIME [  215.559772] ext_user_fork_diff child_mm=660 parent_mm=659 parent_threads=1 age_ms=373 present=132 equal=83 differ=45 parent_absent=4 sampled_quartets=33 sampled_differ=19 est_quartets=33 est_differ_quartets=19 probes=684
+[41258002 ms] lklfb-ubuntu-init: RUNTIME [  215.580169] sshd[574]: Connection reset by 192.168.3.206 port 64828 [preauth]
+[41259584 ms] lklfb-ubuntu-init: RUNTIME {"event":"worker_resume_failed","native_worker":24512,"result":-11,"phase":3,"vm_failed":false,"control_state":3,"control_poison":0,"event_kind":9,"event_sequence":23,"claimed_sequence":23,"linux_pid":508,"linux_tid":577,"barrier_active":true,"invalidation_depth":0,"island_replies":0,"revoke_parked":false,"failures":1,"barrier_thread":36522410016,"barrier_phase":102,"barrier_a
+[41259585 ms] lklfb-ubuntu-init: RUNTIME {"event":"linux_process_ext_user_resume_failed","stage":"resume","pid":508,"tid":577,"result":-11,"worker_event":4}
+[41260028 ms] lklfb-ubuntu-init: RUNTIME [  217.606117] sshd[576]: Connection reset by 192.168.3.206 port 64876 [preauth]
+[41260457 ms] lklfb-ubuntu-init: RUNTIME {"event":"stop_slow","native_worker":24512,"linux_tid":579,"control_state":1,"pause_pending":1,"threads":[]}
+NATIVE_SIGNAL event=attempt site=worker_native_kill target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=runner_zygote_send_signal target=24512 signal=9 self=24089
+[41270457 ms] lklfb-ubuntu-init: RUNTIME {"event":"shared_revoke_stop_wait_failed","native_worker":24512,"result":-110,"phase":1,"requested_pause":true,"control_state":1,"pause_pending":1}
+[41270458 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_projection_park_blocked","wait":"native_stop","linux_tid":579,"native_worker":24512,"control_state":1,"elapsed_ms":10054,"result":-110}
+[41270458 ms] lklfb-ubuntu-init: RUNTIME {"event":"external_user_projection_failed","stage":"park","result":-110,"mm_id":602,"operation":0,"count":1,"revocation":true,"kind":2,"permissions":0,"address":280870912,"length":16384,"physical_offset":0}
+[41270459 ms] lklfb-ubuntu-init: RUNTIME {"event":"worker_vm_failed","cause":"worker_vm_project_owned:14297","native_worker":24512,"linux_pid":508,"linux_tid":508,"worker_instance":"202068000","supervisor_thread":36522707008,"native_errno":60,"phase":1,"live":true,"worker_event":10,"event_sequence":16756,"claimed_sequence":16755,"pending_event":false,"pending_event_kind":4294967295,"pending_event_sequence":0,"resume_
+[41270459 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_sigkill_origin","site":"native_kill","native_worker":24512,"guest_pid":508,"reason":"translation_group_failure","zygote_root":false}
+[41270574 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_note_exit_match","ident":24512,"status":9,"worker":2022fc000,"endpoint":2022f4000,"linux_pid":508,"linux_tid":579,"native_worker":24512}
+[41270575 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_projection_abort_snapshot","native_pid":24512,"projection_page":8624521216,"projection_lwp":101766,"present":true,"last_kind":1,"last_address":415514624,"last_length":16384,"last_started":1,"last_finished":1,"last_result":415514624,"barrier_generation":0,"conflict_address":0,"conflict_length":0}
+[41270575 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_owner_island_preflight_snapshot","native_pid":24512,"owner_linux_pid":508,"owner_linux_tid":508,"owner_page":8624521216,"present":true,"stage":2,"address":1870151680,"length":507904,"last_syscall_result":1878540288,"completed_stage":5,"completed_address":1878540288,"completed_length":507904,"completed_result":1878540288}
+[41270576 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_endpoint_abort_snapshot","native_pid":24512,"signal":9,"linux_pid":508,"linux_tid":579,"member_page":8626667520,"owner_page":8624521216,"slot":31,"lwp":101416,"event_sequence":22,"event_kind":1,"event_published_ns":0,"event_reply_published_ns":0,"reply_event_sequence":22,"island_guest_pc":0,"island_length":0,"island_kind":0,"control_state":1,"control_poison":0
+[41270577 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_endpoint_abort_snapshot","native_pid":24512,"signal":9,"linux_pid":508,"linux_tid":577,"member_page":8631533568,"owner_page":8624521216,"slot":30,"lwp":102012,"event_sequence":25,"event_kind":1,"event_published_ns":0,"event_reply_published_ns":0,"reply_event_sequence":24,"island_guest_pc":0,"island_length":0,"island_kind":0,"control_state":3,"control_poison":0
+NATIVE_SIGNAL event=attempt site=worker_native_kill target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=runner_zygote_send_signal target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=worker_native_kill target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=runner_zygote_send_signal target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=worker_native_kill target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=runner_zygote_send_signal target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=worker_native_kill target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=runner_zygote_send_signal target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=worker_native_kill target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=runner_zygote_send_signal target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=worker_native_kill target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=runner_zygote_send_signal target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=worker_native_kill target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=runner_zygote_send_signal target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=worker_native_kill target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=runner_zygote_send_signal target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=worker_native_kill target=24512 signal=9 self=24089
+[41270578 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_endpoint_abort_snapshot","native_pid":24512,"signal":9,"linux_pid":508,"linux_tid":566,"member_page":8635072512,"owner_page":8624521216,"slot":29,"lwp":101508,"event_sequence":822,"event_kind":1,"event_published_ns":0,"event_reply_published_ns":0,"reply_event_sequence":821,"island_guest_pc":0,"island_length":0,"island_kind":0,"control_state":3,"control_poison"
+[41270578 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_endpoint_abort_snapshot","native_pid":24512,"signal":9,"linux_pid":508,"linux_tid":561,"member_page":8634744832,"owner_page":8624521216,"slot":28,"lwp":102359,"event_sequence":85,"event_kind":1,"event_published_ns":0,"event_reply_published_ns":0,"reply_event_sequence":84,"island_guest_pc":0,"island_length":0,"island_kind":0,"control_state":3,"control_poison":0
+[41270580 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_endpoint_abort_snapshot","native_pid":24512,"signal":9,"linux_pid":508,"linux_tid":558,"member_page":8630484992,"owner_page":8624521216,"slot":27,"lwp":101886,"event_sequence":84,"event_kind":1,"event_published_ns":0,"event_reply_published_ns":0,"reply_event_sequence":83,"island_guest_pc":0,"island_length":0,"island_kind":0,"control_state":3,"control_poison":0
+[41270581 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_endpoint_abort_snapshot","native_pid":24512,"signal":9,"linux_pid":508,"linux_tid":551,"member_page":8631517184,"owner_page":8624521216,"slot":26,"lwp":101791,"event_sequence":88,"event_kind":1,"event_published_ns":0,"event_reply_published_ns":0,"reply_event_sequence":87,"island_guest_pc":0,"island_length":0,"island_kind":0,"control_state":3,"control_poison":0
+[41270582 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_endpoint_abort_snapshot","native_pid":24512,"signal":9,"linux_pid":508,"linux_tid":550,"member_page":8623276032,"owner_page":8624521216,"slot":25,"lwp":101382,"event_sequence":230,"event_kind":1,"event_published_ns":0,"event_reply_published_ns":0,"reply_event_sequence":229,"island_guest_pc":0,"island_length":0,"island_kind":0,"control_state":3,"control_poison"
+[41270582 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_endpoint_abort_snapshot","native_pid":24512,"signal":9,"linux_pid":508,"linux_tid":547,"member_page":8628371456,"owner_page":8624521216,"slot":24,"lwp":101863,"event_sequence":151,"event_kind":1,"event_published_ns":0,"event_reply_published_ns":0,"reply_event_sequence":150,"island_guest_pc":0,"island_length":0,"island_kind":0,"control_state":3,"control_poison"
+[41270583 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_endpoint_abort_snapshot","native_pid":24512,"signal":9,"linux_pid":508,"linux_tid":546,"member_page":8628338688,"owner_page":8624521216,"slot":23,"lwp":101790,"event_sequence":73,"event_kind":1,"event_published_ns":0,"event_reply_published_ns":0,"reply_event_sequence":72,"island_guest_pc":0,"island_length":0,"island_kind":0,"control_state":3,"control_poison":0
+[41270583 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_sigkill_origin","site":"native_kill","native_worker":24512,"guest_pid":508,"reason":"translation_group_failure","zygote_root":false}
+[41270584 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_endpoint_abort_snapshot","native_pid":24512,"signal":9,"linux_pid":508,"linux_tid":542,"member_page":8633171968,"owner_page":8624521216,"slot":21,"lwp":101250,"event_sequence":94,"event_kind":1,"event_published_ns":0,"event_reply_published_ns":0,"reply_event_sequence":93,"island_guest_pc":0,"island_length":0,"island_kind":0,"control_state":3,"control_poison":0
+[41270584 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_sigkill_origin","site":"native_kill","native_worker":24512,"guest_pid":508,"reason":"translation_group_failure","zygote_root":false}
+[41270585 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_endpoint_abort_snapshot","native_pid":24512,"signal":9,"linux_pid":508,"linux_tid":540,"member_page":8632123392,"owner_page":8624521216,"slot":19,"lwp":102272,"event_sequence":309,"event_kind":1,"event_published_ns":0,"event_reply_published_ns":0,"reply_event_sequence":308,"island_guest_pc":0,"island_length":0,"island_kind":0,"control_state":3,"control_poison"
+[41270585 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_sigkill_origin","site":"native_kill","native_worker":24512,"guest_pid":508,"reason":"translation_group_failure","zygote_root":false}
+[41270586 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_endpoint_abort_snapshot","native_pid":24512,"signal":9,"linux_pid":508,"linux_tid":534,"member_page":8622866432,"owner_page":8624521216,"slot":16,"lwp":100915,"event_sequence":24,"event_kind":1,"event_published_ns":0,"event_reply_published_ns":0,"reply_event_sequence":23,"island_guest_pc":0,"island_length":0,"island_kind":0,"control_state":3,"control_poison":0
+[41270586 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_sigkill_origin","site":"native_kill","native_worker":24512,"guest_pid":508,"reason":"translation_group_failure","zygote_root":false}
+[41270587 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_endpoint_abort_snapshot","native_pid":24512,"signal":9,"linux_pid":508,"linux_tid":530,"member_page":8624373760,"owner_page":8624521216,"slot":14,"lwp":102267,"event_sequence":24,"event_kind":1,"event_published_ns":0,"event_reply_published_ns":0,"reply_event_sequence":23,"island_guest_pc":0,"island_length":0,"island_kind":0,"control_state":3,"control_poison":0
+[41270587 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_sigkill_origin","site":"native_kill","native_worker":24512,"guest_pid":508,"reason":"translation_group_failure","zygote_root":false}
+NATIVE_SIGNAL event=attempt site=runner_zygote_send_signal target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=worker_native_kill target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=runner_zygote_send_signal target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=worker_native_kill target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=runner_zygote_send_signal target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=worker_native_kill target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=runner_zygote_send_signal target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=worker_native_kill target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=runner_zygote_send_signal target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=worker_native_kill target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=runner_zygote_send_signal target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=worker_native_kill target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=runner_zygote_send_signal target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=worker_native_kill target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=runner_zygote_send_signal target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=worker_native_kill target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=runner_zygote_send_signal target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=worker_native_kill target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=runner_zygote_send_signal target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=worker_native_kill target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=runner_zygote_send_signal target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=worker_native_kill target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=runner_zygote_send_signal target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=worker_native_kill target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=runner_zygote_send_signal target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=worker_native_kill target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=runner_zygote_send_signal target=24512 signal=9 self=24089
+NATIVE_SIGNAL event=attempt site=worker_native_kill target=24512 signal=9 self=24089
+[41270589 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_endpoint_abort_snapshot","native_pid":24512,"signal":9,"linux_pid":508,"linux_tid":526,"member_page":8628797440,"owner_page":8624521216,"slot":13,"lwp":102265,"event_sequence":68,"event_kind":11,"event_published_ns":0,"event_reply_published_ns":0,"reply_event_sequence":67,"island_guest_pc":0,"island_length":0,"island_kind":0,"control_state":3,"control_poison":
+[41270589 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_sigkill_origin","site":"native_kill","native_worker":24512,"guest_pid":508,"reason":"translation_group_failure","zygote_root":false}
+[41270590 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_endpoint_abort_snapshot","native_pid":24512,"signal":9,"linux_pid":508,"linux_tid":525,"member_page":8626962432,"owner_page":8624521216,"slot":12,"lwp":101836,"event_sequence":46,"event_kind":1,"event_published_ns":0,"event_reply_published_ns":0,"reply_event_sequence":45,"island_guest_pc":0,"island_length":0,"island_kind":0,"control_state":3,"control_poison":0
+[41270590 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_sigkill_origin","site":"native_kill","native_worker":24512,"guest_pid":508,"reason":"translation_group_failure","zygote_root":false}
+[41270591 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_endpoint_abort_snapshot","native_pid":24512,"signal":9,"linux_pid":508,"linux_tid":524,"member_page":8626372608,"owner_page":8624521216,"slot":11,"lwp":102259,"event_sequence":112,"event_kind":1,"event_published_ns":0,"event_reply_published_ns":0,"reply_event_sequence":110,"island_guest_pc":0,"island_length":0,"island_kind":0,"control_state":3,"control_poison"
+[41270591 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_sigkill_origin","site":"native_kill","native_worker":24512,"guest_pid":508,"reason":"translation_group_failure","zygote_root":false}
+[41270592 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_endpoint_abort_snapshot","native_pid":24512,"signal":9,"linux_pid":508,"linux_tid":523,"member_page":8624881664,"owner_page":8624521216,"slot":10,"lwp":102253,"event_sequence":99,"event_kind":1,"event_published_ns":0,"event_reply_published_ns":0,"reply_event_sequence":98,"island_guest_pc":0,"island_length":0,"island_kind":0,"control_state":3,"control_poison":0
+[41270592 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_sigkill_origin","site":"native_kill","native_worker":24512,"guest_pid":508,"reason":"translation_group_failure","zygote_root":false}
+[41270593 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_endpoint_abort_snapshot","native_pid":24512,"signal":9,"linux_pid":508,"linux_tid":522,"member_page":8624799744,"owner_page":8624521216,"slot":9,"lwp":102252,"event_sequence":62,"event_kind":1,"event_published_ns":0,"event_reply_published_ns":0,"reply_event_sequence":61,"island_guest_pc":0,"island_length":0,"island_kind":0,"control_state":3,"control_poison":0,
+[41270593 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_sigkill_origin","site":"native_kill","native_worker":24512,"guest_pid":508,"reason":"translation_group_failure","zygote_root":false}
+[41270594 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_endpoint_abort_snapshot","native_pid":24512,"signal":9,"linux_pid":508,"linux_tid":520,"member_page":8624390144,"owner_page":8624521216,"slot":8,"lwp":102231,"event_sequence":92,"event_kind":1,"event_published_ns":0,"event_reply_published_ns":0,"reply_event_sequence":91,"island_guest_pc":0,"island_length":0,"island_kind":0,"control_state":3,"control_poison":0,
+[41270594 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_sigkill_origin","site":"native_kill","native_worker":24512,"guest_pid":508,"reason":"translation_group_failure","zygote_root":false}
+[41270595 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_endpoint_abort_snapshot","native_pid":24512,"signal":9,"linux_pid":519,"linux_tid":519,"member_page":8621342720,"owner_page":8624521216,"slot":7,"lwp":101826,"event_sequence":10,"event_kind":1,"event_published_ns":0,"event_reply_published_ns":0,"reply_event_sequence":9,"island_guest_pc":0,"island_length":0,"island_kind":0,"control_state":3,"control_poison":0,"
+[41270595 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_sigkill_origin","site":"native_kill","native_worker":24512,"guest_pid":508,"reason":"translation_group_failure","zygote_root":false}
+[41270597 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_endpoint_abort_snapshot","native_pid":24512,"signal":9,"linux_pid":508,"linux_tid":518,"member_page":8618737664,"owner_page":8624521216,"slot":6,"lwp":101817,"event_sequence":27,"event_kind":1,"event_published_ns":0,"event_reply_published_ns":0,"reply_event_sequence":26,"island_guest_pc":0,"island_length":0,"island_kind":0,"control_state":3,"control_poison":0,
+[41270597 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_sigkill_origin","site":"native_kill","native_worker":24512,"guest_pid":508,"reason":"translation_group_failure","zygote_root":false}
+[41270598 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_endpoint_abort_snapshot","native_pid":24512,"signal":9,"linux_pid":508,"linux_tid":514,"member_page":8622800896,"owner_page":8624521216,"slot":5,"lwp":102212,"event_sequence":8,"event_kind":1,"event_published_ns":0,"event_reply_published_ns":0,"reply_event_sequence":7,"island_guest_pc":0,"island_length":0,"island_kind":0,"control_state":3,"control_poison":0,"n
+[41270598 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_sigkill_origin","site":"native_kill","native_worker":24512,"guest_pid":508,"reason":"translation_group_failure","zygote_root":false}
+[41270599 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_endpoint_abort_snapshot","native_pid":24512,"signal":9,"linux_pid":508,"linux_tid":513,"member_page":8621752320,"owner_page":8624521216,"slot":4,"lwp":102208,"event_sequence":49,"event_kind":1,"event_published_ns":0,"event_reply_published_ns":0,"reply_event_sequence":48,"island_guest_pc":0,"island_length":0,"island_kind":0,"control_state":3,"control_poison":0,
+[41270599 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_sigkill_origin","site":"native_kill","native_worker":24512,"guest_pid":508,"reason":"translation_group_failure","zygote_root":false}
+[41270600 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_endpoint_abort_snapshot","native_pid":24512,"signal":9,"linux_pid":508,"linux_tid":512,"member_page":8619786240,"owner_page":8624521216,"slot":3,"lwp":102206,"event_sequence":9,"event_kind":1,"event_published_ns":0,"event_reply_published_ns":0,"reply_event_sequence":8,"island_guest_pc":0,"island_length":0,"island_kind":0,"control_state":3,"control_poison":0,"n
+[41270600 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_sigkill_origin","site":"native_kill","native_worker":24512,"guest_pid":508,"reason":"translation_group_failure","zygote_root":false}
+[41270601 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_endpoint_abort_snapshot","native_pid":24512,"signal":9,"linux_pid":508,"linux_tid":508,"member_page":8624521216,"owner_page":8624521216,"slot":0,"lwp":102036,"event_sequence":16756,"event_kind":10,"event_published_ns":0,"event_reply_published_ns":0,"reply_event_sequence":16754,"island_guest_pc":1870151680,"island_length":1,"island_kind":12,"control_state":2,"c
+[41270601 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_sigkill_origin","site":"native_kill","native_worker":24512,"guest_pid":508,"reason":"translation_group_failure","zygote_root":false}
+[41270601 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_note_exit_match","ident":24512,"status":9,"worker":202c68000,"endpoint":202af0000,"linux_pid":508,"linux_tid":577,"native_worker":24512}
+[41270601 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_sigkill_origin","site":"native_kill","native_worker":24512,"guest_pid":508,"reason":"translation_group_failure","zygote_root":false}
+[41270601 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_note_exit_match","ident":24512,"status":9,"worker":202b7c000,"endpoint":202a1c000,"linux_pid":508,"linux_tid":566,"native_worker":24512}
+[41270602 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_sigkill_origin","site":"native_kill","native_worker":24512,"guest_pid":508,"reason":"translation_group_failure","zygote_root":false}
+[41270602 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_note_exit_match","ident":24512,"status":9,"worker":202c44000,"endpoint":202c3c000,"linux_pid":508,"linux_tid":561,"native_worker":24512}
+[41270602 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_sigkill_origin","site":"native_kill","native_worker":24512,"guest_pid":508,"reason":"translation_group_failure","zygote_root":false}
+[41270602 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_note_exit_match","ident":24512,"status":9,"worker":202930000,"endpoint":202794000,"linux_pid":508,"linux_tid":558,"native_worker":24512}
+[41270602 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_sigkill_origin","site":"native_kill","native_worker":24512,"guest_pid":508,"reason":"translation_group_failure","zygote_root":false}
+[41270603 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_note_exit_match","ident":24512,"status":9,"worker":2029cc000,"endpoint":2026f0000,"linux_pid":508,"linux_tid":551,"native_worker":24512}
+[41270603 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_sigkill_origin","site":"native_kill","native_worker":24512,"guest_pid":508,"reason":"translation_group_failure","zygote_root":false}
+[41270603 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_note_exit_match","ident":24512,"status":9,"worker":202448000,"endpoint":20225c000,"linux_pid":508,"linux_tid":550,"native_worker":24512}
+[41270603 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_sigkill_origin","site":"native_kill","native_worker":24512,"guest_pid":508,"reason":"translation_group_failure","zygote_root":true}
+[41270603 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_note_exit_match","ident":24512,"status":9,"worker":2026e4000,"endpoint":2021b4000,"linux_pid":508,"linux_tid":547,"native_worker":24512}
+[41270604 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_note_exit_match","ident":24512,"status":9,"worker":202494000,"endpoint":202184000,"linux_pid":508,"linux_tid":546,"native_worker":24512}
+[41270604 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_note_exit_match","ident":24512,"status":9,"worker":202168000,"endpoint":20208c000,"linux_pid":508,"linux_tid":543,"native_worker":24512}
+[41270604 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_note_exit_match","ident":24512,"status":9,"worker":202ae4000,"endpoint":2029e4000,"linux_pid":508,"linux_tid":542,"native_worker":24512}
+[41270604 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_note_exit_match","ident":24512,"status":9,"worker":202ad8000,"endpoint":2028d0000,"linux_pid":508,"linux_tid":541,"native_worker":24512}
+[41270604 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_note_exit_match","ident":24512,"status":9,"worker":202a24000,"endpoint":2026fc000,"linux_pid":508,"linux_tid":540,"native_worker":24512}
+[41270606 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_note_exit_match","ident":24512,"status":9,"worker":202504000,"endpoint":2024ac000,"linux_pid":508,"linux_tid":539,"native_worker":24512}
+[41270606 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_note_exit_match","ident":24512,"status":9,"worker":2028c40[  228.178200] ext_user_diag stage=fail_mm pid=526 mm_id=602 site=lkl_ext_user_flush_mm:2936 error=-110 vmspace=1 pending=1 deferred=0
+[41270606 ms] lklfb-ubuntu-init: RUNTIME 00,"endpoint":20230c000,"linux_pid":508,"linux_tid":536,"native_worker":24512}
+[41270606 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_note_exit_match","ident":24512,"status":9,"worker":2020cc000,"endpoint":201ea0000,"linux_pid":508,"linux_tid":534,"native_worker":24[  228.178476] lkl_ext_user_invalidate_notifier+0x0/0x20 callback failed with -110 in blockable context.
+[41270606 ms] lklfb-ubuntu-init: RUNTIME 512}
+[41270606 ms] lklfb-ubuntu-init: RUNTIME [  228.178504] ------------[ cut here ]------------
+[41270607 ms] lklfb-ubuntu-init: RUNTIME {"event":[  228.178516] WARNING: CPU: 0 PID: 526 at mm/mmu_notifier.c:487 __mmu_notifier_invalidate_range_start.cold+0x90/0x96
+[41270607 ms] lklfb-ubuntu-init: RUNTIME "native_not[  228.178537] CPU: 0 UID: 0 PID: 526 Comm: IPDL Background Not tainted 6.12.0 #1
+[41270607 ms] lklfb-ubuntu-init: RUNTIME e_exi[  228.178545]  Call Trace:
+[41270607 ms] lklfb-ubuntu-init: RUNTIME t_matc[  228.178548]  #00 [<0x0000000200f4fa9d>] dump_stack_lvl+0x3c/0x51
+[41270607 ms] lklfb-ubuntu-init: RUNTIME h","[  228.178555]  #01 [<0x0000000200f4fac2>] dump_stack+0x10/0x12
+[41270607 ms] lklfb-ubuntu-init: RUNTIME ident[  228.178560]  #02 [<0x0000000200f1a002>] __warn.cold+0x3c/0xba
+[41270607 ms] lklfb-ubuntu-init: RUNTIME ":24[  228.178566]  #03 [<0x0000000200f1a13c>] warn_slowpath_fmt+0xbc/0xcc
+[41270607 ms] lklfb-ubuntu-init: RUNTIME 512,"[  228.178570]  #04 [<0x0000000200f1f836>] __mmu_notifier_invalidate_range_start.cold+0x90/0x96
+[41270607 ms] lklfb-ubuntu-init: RUNTIME status":9,[  228.178576]  #05 [<0x000000020079fc1b>] __lkl_ext_user_rehome_block+0x19cb/0x1d60
+[41270607 ms] lklfb-ubuntu-init: RUNTIME "wor[  228.178592]  #06 [<0x00000002007a3a1b>] lkl_ext_user_rehome_block+0xb/0x10
+[41270608 ms] lklfb-ubuntu-init: RUNTIME ker":[  228.178596]  #07 [<0x000000020068bca9>] trace_event_fields_neigh_update+0x89/0x300
+[41270608 ms] lklfb-ubuntu-init: RUNTIME 20205[  228.178603]  #08 [<0x000000020068d133>] trace_event_fields_tcp_hash_event+0x1d3/0x280
+[41270608 ms] lklfb-ubuntu-init: RUNTIME 4000,"e[  228.178609]  #09 [<0x0000000200692a82>] lkl_ext_user_page_fault_cpu_held+0x12/0x20
+[41270608 ms] lklfb-ubuntu-init: RUNTIME ndpoint":[  228.178616]  #10 [<0x00000002006776cc>] trace_event_fields_btrfs_locking_events+0x4c/0xe0
+[41270608 ms] lklfb-ubuntu-init: RUNTIME 201bf0[  228.178627]  #11 [<0x000000020067920d>] symbols.69+0x2d/0x40
+[41270608 ms] lklfb-ubuntu-init: RUNTIME 000,[  228.178634]  #12 [<0x0000000200644631>] 0x200644631
+[41270608 ms] lklfb-ubuntu-init: RUNTIME "li[  228.178638]  #13 [<0x0000000000000000>] 0x0
+[41270608 ms] lklfb-ubuntu-init: RUNTIME nux[  228.178642] ---[ end trace 0000000000000000 ]---
+[41270608 ms] lklfb-ubuntu-init: RUNTIME _pid[  228.178647] ------------[ cut here ]------------
+[41270608 ms] lklfb-ubuntu-init: RUNTIME ":508,[  228.178650] WARNING: CPU: 0 PID: 526 at mm/mmu_notifier.c:495 __mmu_notifier_invalidate_range_start.cold+0x66/0x96
+[41270609 ms] lklfb-ubuntu-init: RUNTIME "linux_tid":531,"native_worker":2[  228.178659] CPU: 0 UID: 0 PID: 526 Comm: IPDL Background Tainted: G        W          6.12.0 #1
+[41270609 ms] lklfb-ubuntu-init: RUNTIME 4512[  228.178697] Tainted: [W]=WARN
+[41270609 ms] lklfb-ubuntu-init: RUNTIME }
+[41270609 ms] lklfb-ubuntu-init: RUNTIME [  228.178700]  Call Trace:
+[41270609 ms] lklfb-ubuntu-init: RUNTIME [  228.178703]  #00 [<0x0000000200f4fa9d>] dump_stack_lvl+0x3c/0x51
+[41270609 ms] lklfb-ubuntu-init: RUNTIME {"e[  228.178708]  #01 [<0x0000000200f4fac2>] dump_stack+0x10/0x12
+[41270609 ms] lklfb-ubuntu-init: RUNTIME vent[  228.178712]  #02 [<0x0000000200f1a002>] __warn.cold+0x3c/0xba
+[41270609 ms] lklfb-ubuntu-init: RUNTIME ":"n[  228.178717]  #03 [<0x0000000200f1a13c>] warn_slowpath_fmt+0xbc/0xcc
+[41270609 ms] lklfb-ubuntu-init: RUNTIME ative[  228.178721]  #04 [<0x0000000200f1f80c>] __mmu_notifier_invalidate_range_start.cold+0x66/0x96
+[41270609 ms] lklfb-ubuntu-init: RUNTIME _note_[  228.178727]  #05 [<0x000000020079fc1b>] __lkl_ext_user_rehome_block+0x19cb/0x1d60
+[41270609 ms] lklfb-ubuntu-init: RUNTIME exit_[  228.178746]  #06 [<0x00000002007a3a1b>] lkl_ext_user_rehome_block+0xb/0x10
+[41270611 ms] lklfb-ubuntu-init: RUNTIME ma[  228.178754]  #07 [<0x000000020068bca9>] trace_event_fields_neigh_update+0x89/0x300
+[41270611 ms] lklfb-ubuntu-init: RUNTIME tch",[  228.178759]  #08 [<0x000000020068d133>] trace_event_fields_tcp_hash_event+0x1d3/0x280
+[41270611 ms] lklfb-ubuntu-init: RUNTIME "iden[  228.178764]  #09 [<0x0000000200692a82>] lkl_ext_user_page_fault_cpu_held+0x12/0x20
+[41270611 ms] lklfb-ubuntu-init: RUNTIME t":2[  228.178770]  #10 [<0x00000002006776cc>] trace_event_fields_btrfs_locking_events+0x4c/0xe0
+[41270611 ms] lklfb-ubuntu-init: RUNTIME 4512[  228.178775]  #11 [<0x000000020067920d>] symbols.69+0x2d/0x40
+[41270611 ms] lklfb-ubuntu-init: RUNTIME ,"s[  228.178780]  #12 [<0x0000000200644631>] 0x200644631
+[41270611 ms] lklfb-ubuntu-init: RUNTIME tat[  228.178784]  #13 [<0x0000000000000000>] 0x0
+[41270611 ms] lklfb-ubuntu-init: RUNTIME u[  228.178791] ---[ end trace 0000000000000000 ]---
+[41270611 ms] lklfb-ubuntu-init: RUNTIME s":9,"worker":2026a0000,"endpoint":20224c000,"linux_pid":508,"linux_tid":53[  228.178877] ext_user_diag stage=lookup_failed pid=526 mm_id=602 address=0x10bdc000
+[41270611 ms] lklfb-ubuntu-init: RUNTIME 0,"native_worker":24512}
+[41270612 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_note_exit_match","ident":24512,"status":9,"worker":2028b8000,"endpoint":202704000,"linux_pid":508,"linux_tid":526,"native_worker":24512}
+[41270612 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_note_exit_match","ident":24512,"status":9,"worker":202894000,"endpoint":202454000,"linux_pid":508,"linux_tid":525,"native_worker":24512}
+[41270612 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_note_exit_match","ident":24512,"status":9,"worker":202888000,"endpoint":2023c4000,"linux_pid":508,"linux_tid":524,"native_worker":24512}
+[41270612 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_note_exit_match","ident":24512,"status":9,"worker":202864000,"endpoint":20232c000,"linux_pid":508,"linux_tid":523,"native_worker":24512}
+[41270612 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_note_exit_match","ident":24512,"status":9,"worker":2026b0000,"endpoint":2022a8000,"linux_pid":508,"linux_tid":522,"native_worker":24512}
+[41270613 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_note_exit_match","ident":24512,"status":9,"worker":2024f8000,"endpoint":202174000,"linux_pid":508,"linux_tid":520,"native_worker":24512}
+[41270613 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_note_exit_match","ident":24512,"status":9,"worker":201ddc000,"endpoint":201bbc000,"linux_pid":508,"linux_tid":518,"native_worker":24512}
+[41270613 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_note_exit_match","ident":24512,"status":9,"worker":20243c000,"endpoint":20217c000,"linux_pid":508,"linux_tid":514,"native_worker":24512}
+[41270613 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_note_exit_match","ident":24512,"status":9,"worker":202148000,"endpoint":202094000,"linux_pid":508,"linux_tid":513,"native_worker":24512}
+[41270613 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_note_exit_match","ident":24512,"status":9,"worker":2020bc000,"endpoint":202060000,"linux_pid":508,"linux_tid":512,"native_worker":24512}
+[41270614 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_note_exit_match","ident":24512,"status":9,"worker":201bf8000,"endpoint":201b90000,"linux_pid":508,"linux_tid":509,"native_worker":24512}
+[41270614 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_note_exit_match","ident":24512,"status":9,"worker":202068000,"endpoint":201e64000,"linux_pid":508,"linux_tid":508,"native_worker":24512}
+[41270614 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_contained_death","pid":508,"cause":"native_exit","signal":9,"last_native_fault_rip":1862812812,"last_native_fault_rsp":1030746619904,"last_native_fault_rbp":0,"last_native_fault_lwp":101416}
+[41270621 ms] lklfb-ubuntu-init: RUNTIME {"event":"native_containment_abandoned","pid":508,"failure":-16,"tasks":2}
+[41270622 ms] lklfb-ubuntu-init: RUNTIME {"event":"linux_process_contained_error","pid":508,"native_worker":24512,"result":-16,"stage":"native_containment","busy":false,"running":false,"last_linux_number":202,"worker_event":0,"worker_fault":0,"linux_fault_valid":false,"error_code_valid":false,"linux_signal":0,"trap_number":0,"fault_address":0}

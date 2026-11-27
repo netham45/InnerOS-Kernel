@@ -1,0 +1,15 @@
+<!doctype html><html><head><meta charset="utf-8"><title>PS5 benchmark desktop</title><style>
+body { margin: 0; background:#121824; color:#eee; font:20px sans-serif; }
+header { padding: 24px; background:#30415f; }
+canvas { width:95vw; height:75vh; display:block; margin:auto; }
+</style></head><body><header>Autonomous Plasma / Firefox graphics workload</header>
+<canvas id="view" width="1280" height="720"></canvas><script>
+const canvas=document.getElementById('view'), ctx=canvas.getContext('2d'); let t=0;
+function frame(){t++; ctx.fillStyle='#111827'; ctx.fillRect(0,0,1280,720);
+ for(let y=0;y<18;y++) for(let x=0;x<32;x++) {
+  const k=(x*9+y*13+t)%255; ctx.fillStyle=`rgb(${k},${(k*3)%255},${255-k})`;
+  ctx.fillRect(x*40+Math.sin((x+y+t)/24)*7,y*40,31,31);
+ }
+ requestAnimationFrame(frame);
+} requestAnimationFrame(frame);
+</script></body></html>

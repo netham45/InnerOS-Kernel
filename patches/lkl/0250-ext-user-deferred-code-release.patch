@@ -1,0 +1,549 @@
+From: Deferred whole-island CODE ownership
+Subject: [PATCH] ext-user: defer whole CODE grant release until after mmap unlock
+
+Guest fixed mmap and munmap may split a translation special VMA. Native
+translation invalidation unmaps every CODE island JIT view and releases its
+claim before Linux removes the surviving CODE special VMAs. Doing that Linux
+release in the overlap callback would deadlock on mmap_write_lock. Keep a
+bounded per-mm fixed-size list; the host reports every retired CODE grant
+under that lock. Drain residual CODE after the guest syscall unlocks and
+before returning to native user code. LKL pre-enqueues the touched original
+VMA; host confirmation is deduplicated and its omission warned once per mm.
+
+Mark METADATA with a separate special mapping; refuse guest fixed mmap, munmap
+and mremap destinations with ENOMEM before mutation. Reject CODE/METADATA
+mremap sources before move_vma, preserving explicit metadata release.
+
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -106,6 +106,7 @@
+ 	lkl_ext_user_attach_vmspace_unbound lkl_ext_user_flush_projection \
+ 	lkl_ext_user_projection_pending \
+ 	lkl_ext_user_reserve_translation \
++	lkl_ext_user_defer_translation_release \
+ 	lkl_ext_user_release_translation lkl_ext_user_reserve_native \
+ 	lkl_ext_user_release_native lkl_ext_user_project_page \
+ 	lkl_ext_user_page_fault lkl_ext_user_fault_batch \
+--- a/arch/lkl/include/asm/ext_user_mm.h
++++ b/arch/lkl/include/asm/ext_user_mm.h
+@@ -81,6 +81,9 @@
+ int lkl_ext_user_prepare_unmap(struct mm_struct *mm, unsigned long start,
+ 			       unsigned long end);
+ bool lkl_ext_user_translation_vma(const struct vm_area_struct *vma);
++int lkl_ext_user_reject_special_mremap(struct mm_struct *mm,
++				       const struct vm_area_struct *vma);
++int lkl_ext_user_drain_translation_releases(struct mm_struct *mm);
+ int lkl_ext_user_write_task(struct task_struct *task, unsigned long address,
+ 			    const void *from, unsigned long size);
+ int lkl_ext_user_project_mm_range(struct mm_struct *mm,
+@@ -139,6 +142,15 @@
+ {
+ 	return false;
+ }
++static inline int lkl_ext_user_reject_special_mremap(
++	struct mm_struct *mm, const struct vm_area_struct *vma)
++{
++	return 0;
++}
++static inline int lkl_ext_user_drain_translation_releases(struct mm_struct *mm)
++{
++	return 0;
++}
+ static inline int lkl_ext_user_write_task(struct task_struct *task,
+ 					  unsigned long address,
+ 					  const void *from,
+--- a/arch/lkl/kernel/ext_user/entry.c
++++ b/arch/lkl/kernel/ext_user/entry.c
+@@ -484,6 +484,15 @@
+ 
+ 	if (irqs_disabled())
+ 		local_irq_enable();
++	/* A native overlap drops whole CODE grants under the mmap lock. Linux
++	 * releases their residual special VMAs only now, after the syscall
++	 * unlocked the mm and before the guest can resume.
++	 */
++	if (task->mm && lkl_ext_user_mm_managed(task->mm)) {
++		ret = lkl_ext_user_drain_translation_releases(task->mm);
++		if (ret)
++			return ret;
++	}
+ 	if (lkl_external_task_finish_wait_cancel(handle))
+ 		return -ECANCELED;
+ 	lkl_ext_regs_from_pt(regs, &task->thread.regs, &task->thread);
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -44,6 +44,7 @@
+ 				    int *locked);
+ 
+ #define LKL_EXT_USER_PENDING_PROJECTIONS 128U
++#define LKL_EXT_USER_MAX_DEFERRED_TRANSLATIONS 128U
+ #define LKL_EXT_USER_FAULT_AROUND_PAGES 16U
+ #define LKL_EXT_USER_ANON_QUARTET_PAGES 4U
+ #define LKL_EXT_USER_UNLIMITED_STACK_WINDOW (8UL << 20)
+@@ -60,6 +61,10 @@
+ #define LKL_EXT_USER_ADDRESS_MAX		(0x000000f000000000ULL - 1)
+ 
+ struct lkl_ext_mm;
++struct lkl_ext_user_deferred_translation {
++	u64 start, end;
++	bool host_reported;
++};
+ 
+ struct lkl_ext_user_ticket_range {
+ 	struct list_head link;
+@@ -95,6 +100,11 @@
+ 	void *vmspace;
+ 	struct lkl_ext_user_projection pending[LKL_EXT_USER_PENDING_PROJECTIONS];
+ 	u32 pending_count;
++	struct lkl_ext_user_deferred_translation
++		deferred[LKL_EXT_USER_MAX_DEFERRED_TRANSLATIONS];
++	u32 deferred_count;
++	atomic_t metadata_refusal_logged;
++	atomic_t code_grant_omission_logged;
+ 	atomic_t pending_ops;
+ 	bool failed;
+ 	bool dying;
+@@ -507,6 +517,11 @@
+ 	.fault = lkl_ext_user_translation_fault,
+ };
+ 
++static const struct vm_special_mapping lkl_ext_user_metadata_mapping = {
++	.name = "[lkl-metadata]",
++	.fault = lkl_ext_user_translation_fault,
++};
++
+ static const struct vm_special_mapping lkl_ext_user_native_mapping = {
+ 	.name = "[lkl-native]",
+ 	.fault = lkl_ext_user_translation_fault,
+@@ -515,6 +530,49 @@
+ bool lkl_ext_user_translation_vma(const struct vm_area_struct *vma)
+ {
+ 	return vma_is_special_mapping(vma, &lkl_ext_user_translation_mapping);
++}
++
++static bool lkl_ext_user_metadata_vma(const struct vm_area_struct *vma)
++{
++	return vma_is_special_mapping(vma, &lkl_ext_user_metadata_mapping);
++}
++
++static void lkl_ext_user_log_metadata_refusal(struct mm_struct *mm,
++					      unsigned long start,
++					      unsigned long end)
++{
++	struct lkl_ext_mm *context = mm->context.ext_user;
++
++	if (atomic_cmpxchg(&context->metadata_refusal_logged, 0, 1) == 0)
++		pr_info("ext_user metadata_unmap_refused mm_id=%llu range=%#lx-%#lx kind=metadata caller=%s pid=%d\n",
++			(unsigned long long)context->id, start, end,
++			current->comm, task_pid_nr(current));
++}
++
++static void lkl_ext_user_log_code_grant_omission(struct mm_struct *mm,
++						unsigned long start,
++						unsigned long end)
++{
++	struct lkl_ext_mm *context = mm->context.ext_user;
++
++	if (atomic_cmpxchg(&context->code_grant_omission_logged, 0, 1) == 0)
++		pr_warn("ext_user code_grant_omitted mm_id=%llu range=%#lx-%#lx kind=code caller=%s pid=%d\n",
++			(unsigned long long)context->id, start, end,
++			current->comm, task_pid_nr(current));
++}
++
++
++int lkl_ext_user_reject_special_mremap(struct mm_struct *mm,
++				       const struct vm_area_struct *vma)
++{
++	if (!lkl_ext_user_mm_managed(mm))
++		return 0;
++	if (lkl_ext_user_metadata_vma(vma)) {
++		lkl_ext_user_log_metadata_refusal(mm, vma->vm_start,
++						 vma->vm_end);
++		return -EFAULT;
++	}
++	return lkl_ext_user_translation_vma(vma) ? -EFAULT : 0;
+ }
+ 
+ static u64 lkl_ext_user_new_mm_id(void)
+@@ -546,6 +604,8 @@
+ 	mutex_init(&context->blocks_mutex);
+ 	mutex_init(&context->stack_window_mutex);
+ 	xa_init(&context->blocks);
++	atomic_set(&context->metadata_refusal_logged, 0);
++	atomic_set(&context->code_grant_omission_logged, 0);
+ 	atomic_set(&context->pending_ops, 0);
+ 	atomic64_set(&context->copy_moves, 0);
+ 	atomic64_set(&context->shared_move_rejects, 0);
+@@ -585,6 +645,10 @@
+ 	    lkl_ext_user_projection_ops->release)
+ 		(void)lkl_ext_user_projection_ops->release(context->vmspace,
+ 			context->id);
++	/* Exec/exit removes old VMAs in exit_mmap before destroy_context.
++	 * An undrained fixed-size CODE list dies with its mm: native release
++	 * has already unmapped the old views.
++	 */
+ 	xa_for_each(&context->blocks, index, block)
+ 		lkl_ext_user_block_free(block);
+ 	xa_destroy(&context->blocks);
+@@ -612,6 +676,75 @@
+ 		READ_ONCE(mm->context.ext_user->vmspace) != NULL;
+ }
+ 
++/* A guest overwrite first saves the original Linux CODE bounds. The host
++ * invalidates the whole translator and reports every CODE grant through the
++ * public API. Exact dedup marks host confirmation of the touched original
++ * VMA; the callback cannot take a second CPU lease or mmap_lock.
++ */
++static struct lkl_ext_user_deferred_translation *
++lkl_ext_user_deferred_find(struct lkl_ext_mm *context, u64 start, u64 end)
++{
++	unsigned int i;
++
++	for (i = 0; i < context->deferred_count; i++)
++		if (context->deferred[i].start == start &&
++		    context->deferred[i].end == end)
++			return &context->deferred[i];
++	return NULL;
++}
++
++static int lkl_ext_user_deferred_queue(struct lkl_ext_mm *context,
++				      u64 address, u64 length, bool host_reported)
++{
++	struct lkl_ext_user_deferred_translation *range;
++
++	if (!length || address < PAGE_SIZE || (address & ~PAGE_MASK) ||
++	    (length & ~PAGE_MASK) || address > LKL_EXT_USER_ADDRESS_MAX ||
++	    length - 1 > LKL_EXT_USER_ADDRESS_MAX - address)
++		return -EINVAL;
++	range = lkl_ext_user_deferred_find(context, address, address + length);
++	if (range) {
++		range->host_reported = host_reported;
++		return 0;
++	}
++	if (context->deferred_count == LKL_EXT_USER_MAX_DEFERRED_TRANSLATIONS)
++		return -ENOSPC;
++	context->deferred[context->deferred_count++] =
++		(struct lkl_ext_user_deferred_translation) {
++			.start = address, .end = address + length,
++			.host_reported = host_reported,
++		};
++	return 0;
++}
++
++int lkl_ext_user_defer_translation_release(u64 mm_id, u64 address, u64 length)
++{
++	struct mm_struct *mm = current->mm;
++	struct lkl_ext_mm *context;
++
++	if (!lkl_ext_user_mm_managed(mm))
++		return -EPERM;
++	context = mm->context.ext_user;
++	if (context->id != mm_id || context->dying || context->failed)
++		return -EPERM;
++	return lkl_ext_user_deferred_queue(context, address, length, true);
++}
++
++static const struct lkl_ext_user_deferred_translation *
++lkl_ext_user_pending_translation_overlap(struct lkl_ext_mm *context,
++					  u64 start, u64 end)
++{
++	unsigned int i;
++
++	for (i = 0; i < context->deferred_count; i++) {
++		const struct lkl_ext_user_deferred_translation *range =
++			&context->deferred[i];
++
++		if (start < range->end && range->start < end)
++			return range;
++	}
++	return NULL;
++}
+ 
+ static unsigned long lkl_ext_user_block_key(unsigned long address)
+ {
+@@ -1166,10 +1299,25 @@
+ {
+ 	struct lkl_ext_mm *context;
+ 	struct vm_area_struct *vma;
++	bool overlaps_code = false;
+ 	VMA_ITERATOR(vmi, mm, start);
+ 
+ 	if (!lkl_ext_user_mm_managed(mm) || end <= start)
+ 		return 0;
++	context = mm->context.ext_user;
++	/* Reject HEAP before owner-pin adoption or VMA splitting mutates an mm.
++	 * Explicit release and mm teardown are not guest unmap operations.
++	 */
++	if (!context->releasing_translation && !context->dying &&
++	    !context->failed && context->vmspace) {
++		for_each_vma_range(vmi, vma, end) {
++			if (!lkl_ext_user_metadata_vma(vma))
++				continue;
++			lkl_ext_user_log_metadata_refusal(mm, start, end);
++			return -ENOMEM;
++		}
++		vma_iter_set(&vmi, start);
++	}
+ 	/* Only edge blocks need retaining: fully removed quartets can return to
+ 	 * Linux. Existing xarray owners already pin their physical pages.
+ 	 */
+@@ -1187,7 +1335,9 @@
+ 		if (error)
+ 			return error;
+ 	}
+-	context = mm->context.ext_user;
++	/* Native overlap tears down the whole translator; preserve the full
++	 * original CODE bounds before Linux splits the intersecting VMA.
++	 */
+ 	if (context->releasing_translation || context->dying ||
+ 	    context->failed || !context->vmspace ||
+ 	    !lkl_ext_user_projection_ops ||
+@@ -1198,9 +1348,34 @@
+ 
+ 		if (!lkl_ext_user_translation_vma(vma))
+ 			continue;
+-		error = lkl_ext_user_projection_ops->translation_overlap(
++		error = lkl_ext_user_deferred_queue(context,
++			vma->vm_start, vma->vm_end - vma->vm_start, false);
++		if (error)
++			return lkl_ext_user_fail_mm(mm, error);
++		overlaps_code = true;
++	}
++	if (overlaps_code) {
++		int error = lkl_ext_user_projection_ops->translation_overlap(
+ 			context->vmspace, context->id, start, end - start);
+-		return error ? lkl_ext_user_fail_mm(mm, error) : 0;
++
++		if (error)
++			return lkl_ext_user_fail_mm(mm, error);
++		/* The intersecting VMA is always queued even when a host fails
++		 * to report its grant. Log that contract violation once/mm.
++		 */
++		vma_iter_set(&vmi, start);
++		for_each_vma_range(vmi, vma, end) {
++			struct lkl_ext_user_deferred_translation *range;
++
++			if (!lkl_ext_user_translation_vma(vma))
++				continue;
++			range = lkl_ext_user_deferred_find(context, vma->vm_start,
++							  vma->vm_end);
++			if (range && !range->host_reported)
++				lkl_ext_user_log_code_grant_omission(mm,
++					vma->vm_start, vma->vm_end);
++		}
++		return 0;
+ 	}
+ 	return 0;
+ }
+@@ -2503,9 +2678,30 @@
+ 				    PAGE_SIZE) - 1,
+ 	};
+ 
+-	if (low >= high || high - low < length)
+-		return -ENOMEM;
+-	return vm_unmapped_area(&info);
++	for (;;) {
++		const struct lkl_ext_user_deferred_translation *pending;
++		unsigned long candidate;
++
++		if (info.low_limit >= info.high_limit ||
++		    info.high_limit - info.low_limit < length)
++			return -ENOMEM;
++		candidate = vm_unmapped_area(&info);
++		if (IS_ERR_VALUE(candidate))
++			return candidate;
++		pending = lkl_ext_user_pending_translation_overlap(
++			current->mm->context.ext_user, candidate, candidate + length);
++		if (!pending)
++			return candidate;
++		/* A pending CODE grant is not available even if the guest
++		 * replaced its VMA before the deferred drain has run.
++		 */
++		if (topdown)
++			info.high_limit = min_t(u64, info.high_limit,
++						pending->start);
++		else
++			info.low_limit = max_t(u64, info.low_limit,
++					      pending->end);
++	}
+ }
+ 
+ /*
+@@ -2606,7 +2802,8 @@
+ 		 * CLONE_VM already shares the existing VMAs. */
+ 		vma = _install_special_mapping(mm, *address, length,
+ 			VM_DONTEXPAND | VM_DONTDUMP,
+-			&lkl_ext_user_translation_mapping);
++			metadata ? &lkl_ext_user_metadata_mapping :
++				   &lkl_ext_user_translation_mapping);
+ 		error = IS_ERR(vma) ? PTR_ERR(vma) : 0;
+ 	}
+ 	mmap_write_unlock(mm);
+@@ -2644,6 +2841,11 @@
+ 	error = mmap_write_lock_killable(mm);
+ 	if (error)
+ 		goto out;
++	if (lkl_ext_user_pending_translation_overlap(mm->context.ext_user,
++						    address, address + length)) {
++		error = -EBUSY;
++		goto unlock;
++	}
+ 	vma = find_vma_intersection(mm, address, address + length);
+ 	if (vma && vma->vm_start == address &&
+ 	    vma->vm_end == address + length &&
+@@ -2665,12 +2867,47 @@
+ 	return error;
+ }
+ 
++static int lkl_ext_user_release_special_mm(struct mm_struct *mm, u64 address,
++	u64 length, const struct vm_special_mapping *mapping,
++	bool include_metadata)
++{
++	struct lkl_ext_mm *context = mm->context.ext_user;
++	u64 cursor = address, end = address + length;
++
++	while (cursor < end) {
++		struct vm_area_struct *vma;
++		unsigned long unmap_start = 0, unmap_end = 0;
++		int error;
++
++		mmap_read_lock(mm);
++		vma = find_vma(mm, cursor);
++		while (vma && vma->vm_start < end) {
++			if (vma_is_special_mapping(vma, mapping) ||
++			    (include_metadata && lkl_ext_user_metadata_vma(vma))) {
++				unmap_start = max_t(unsigned long, vma->vm_start,
++					cursor);
++				unmap_end = min_t(unsigned long, vma->vm_end, end);
++				break;
++			}
++			cursor = max_t(u64, cursor, vma->vm_end);
++			vma = find_vma(mm, cursor);
++		}
++		mmap_read_unlock(mm);
++		if (!unmap_end)
++			break;
++		context->releasing_translation = true;
++		error = vm_munmap(unmap_start, unmap_end - unmap_start);
++		context->releasing_translation = false;
++		if (error)
++			return error;
++		cursor = unmap_end;
++	}
++	return 0;
++}
++
+ static int lkl_ext_user_release_special(struct lkl_external_task *handle,
+ 	u64 address, u64 length, const struct vm_special_mapping *mapping)
+ {
+-	struct lkl_ext_mm *context;
+-	struct mm_struct *mm;
+-	u64 cursor, end;
+ 	int error;
+ 
+ 	if (!handle || !length || (address & ~PAGE_MASK) ||
+@@ -2686,41 +2923,46 @@
+ 		error = -EPERM;
+ 		goto out;
+ 	}
+-	mm = current->mm;
+-	context = mm->context.ext_user;
+-	cursor = address;
+-	end = address + length;
+-	error = 0;
+-	while (cursor < end) {
+-		struct vm_area_struct *vma;
+-		unsigned long unmap_start = 0, unmap_end = 0;
+-
+-		mmap_read_lock(mm);
+-		vma = find_vma(mm, cursor);
+-		while (vma && vma->vm_start < end) {
+-			if (vma_is_special_mapping(vma, mapping)) {
+-				unmap_start = max_t(unsigned long, vma->vm_start,
+-					cursor);
+-				unmap_end = min_t(unsigned long, vma->vm_end,
+-					end);
+-				break;
+-			}
+-			cursor = max_t(u64, cursor, vma->vm_end);
+-			vma = find_vma(mm, cursor);
+-		}
+-		mmap_read_unlock(mm);
+-		if (!unmap_end)
+-			break;
+-		context->releasing_translation = true;
+-		error = vm_munmap(unmap_start, unmap_end - unmap_start);
+-		context->releasing_translation = false;
+-		if (error)
+-			break;
+-		cursor = unmap_end;
+-	}
++	error = lkl_ext_user_release_special_mm(current->mm, address, length,
++		mapping, mapping == &lkl_ext_user_translation_mapping);
+ out:
+ 	lkl_ext_user_end(handle);
+ 	return error;
++}
++
++int lkl_ext_user_drain_translation_releases(struct mm_struct *mm)
++{
++	struct lkl_ext_mm *context;
++	unsigned int i;
++
++	if (!lkl_ext_user_mm_managed(mm))
++		return 0;
++	context = mm->context.ext_user;
++	if (!context->deferred_count)
++		return 0;
++	if (current->mm != mm)
++		return lkl_ext_user_fail_mm(mm, -EPERM);
++	/* An exec/exit mm has no future users. exit_mmap removes every
++	 * surviving special VMA; its fixed-size queue dies with the mm.
++	 */
++	if (context->dying || context->failed) {
++		context->deferred_count = 0;
++		return context->failed ? -EIO : 0;
++	}
++	for (i = 0; i < context->deferred_count; i++) {
++		const struct lkl_ext_user_deferred_translation *range =
++			&context->deferred[i];
++		int error = lkl_ext_user_release_special_mm(mm, range->start,
++			range->end - range->start,
++			&lkl_ext_user_translation_mapping, false);
++
++		if (error) {
++			context->deferred_count = 0;
++			return lkl_ext_user_fail_mm(mm, error);
++		}
++	}
++	context->deferred_count = 0;
++	return 0;
+ }
+ 
+ int lkl_ext_user_release_native(struct lkl_external_task *handle,
+--- a/mm/mremap.c
++++ b/mm/mremap.c
+@@ -1081,6 +1081,9 @@
+ 		goto out;
+ 	}
+ #ifdef CONFIG_LKL_EXT_USER
++	ret = lkl_ext_user_reject_special_mremap(mm, vma);
++	if (ret)
++		goto out;
+ 	if (lkl_ext_user_mm_managed(mm) && !vma->vm_file &&
+ 	    !(flags & MREMAP_FIXED) && new_len > old_len) {
+ 		if (new_len > ULONG_MAX - (LKL_EXT_USER_LAYOUT_GRANULE - 1)) {
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -169,6 +169,11 @@
+  */
+ int lkl_ext_user_reserve_translation(struct lkl_external_task *, uint64_t,
+ 				     uint64_t, uint64_t *, bool metadata);
++/* Native translation-overlap callback only: current guest task is bound and
++ * holds mmap_lock. Do not call other LKL APIs, allocate, or reacquire it.
++ */
++int lkl_ext_user_defer_translation_release(uint64_t mm_id, uint64_t address,
++					    uint64_t length);
+ int lkl_ext_user_release_translation(struct lkl_external_task *, uint64_t,
+ 				     uint64_t);
+ int lkl_ext_user_reserve_native(struct lkl_external_task *, uint64_t,

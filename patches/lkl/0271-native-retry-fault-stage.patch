@@ -1,0 +1,61 @@
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -4593,10 +4593,11 @@ static long lkl_ext_user_page_fault_common(struct lkl_external_task *task,
+ 	struct task_struct *linux_task;
+ 	struct mm_struct *mm;
+ 	struct vm_area_struct *vma;
+-	vm_fault_t fault;
++	vm_fault_t fault = 0;
+ 	long result;
+ 	int signal_code = SEGV_MAPERR;
+ 	u32 signal_error_code = error_code & ~LKL_EXT_USER_PF_PRESENT;
+ 	int error;
++	const char *fault_stage = "pre_fault";
+ 
+ 	if (!task || !regs || error_code & ~(LKL_EXT_USER_PF_PRESENT |
+@@ -4625,4 +4626,5 @@ static long lkl_ext_user_page_fault_common(struct lkl_external_task *task,
+ 	}
+ 	if (error_code & LKL_EXT_USER_PF_RESERVED) {
++		fault_stage = "reserved";
+ 		result = native_retry ? -EFAULT :
+ 			lkl_ext_user_fault_signal(task, SIGSEGV, SEGV_ACCERR,
+@@ -4662,7 +4664,8 @@ retry:
+ 	if (fault & VM_FAULT_COMPLETED)
+ 		goto project;
+ 	if (fault & VM_FAULT_RETRY) {
+ 		if (fatal_signal_pending(current)) {
++			fault_stage = "fatal_signal_pending";
+ 			result = native_retry ? -EFAULT : LKL_EXT_USER_RESUME;
+ 			goto out_cpu;
+ 		}
+@@ -4672,5 +4675,7 @@ retry:
+ 	if (fault & VM_FAULT_ERROR) {
++		fault_stage = "fault_error";
+ 		mmap_read_unlock(mm);
+ 		if (fault & VM_FAULT_OOM) {
++			fault_stage = "fault_oom";
+ 			pagefault_out_of_memory();
+ 			result = native_retry ? -EFAULT : LKL_EXT_USER_RESUME;
+@@ -4688,5 +4693,6 @@ retry:
+ 		goto out_cpu;
+ 	}
+ 	mmap_read_unlock(mm);
+ project:
++	fault_stage = "project_fault_page";
+ 	error = lkl_ext_user_project_fault_page(mm, address);
+@@ -4706,9 +4712,14 @@ project:
+ bad_area:
+ 	mmap_read_unlock(mm);
+ bad_area_unlocked:
++	fault_stage = "bad_area";
+ 	result = native_retry ? -EFAULT :
+ 		lkl_ext_user_fault_signal(task, SIGSEGV, signal_code, address,
+ 			signal_error_code);
+ out_cpu:
++	if (native_retry && result == -EFAULT)
++		pr_emerg("ext_user_native_fault pid=%d address=%#llx error=%#x stage=%s fault=%#x project_error=%d\n",
++			task_pid_vnr(current), (unsigned long long)address,
++			error_code, fault_stage, fault, error);
+ 	lkl_ext_user_end(task);
+ 	if (result == LKL_EXT_USER_RESUME && !native_retry)

@@ -1,0 +1,1032 @@
+From: Quartet migration ticket
+Subject: [PATCH] ext-user: park native projections for complete migration batches
+
+Replace per-PTE native migration holds with an mm-scoped ticket, defer
+reconciliation to an ordered worker after all migration PTEs restore, and
+retain native mappings unchanged while every affected mm is parked.
+
+--- a/arch/lkl/include/asm/ext_user.h
++++ b/arch/lkl/include/asm/ext_user.h
+@@ -108,10 +108,12 @@
+ #define LKL_EXT_USER_PROJECT_SHARED		(1U << 3)
+ #define LKL_EXT_USER_PROJECT_COW		(1U << 4)
+ #define LKL_EXT_USER_PROJECT_FILE_MISALIGNED	(1U << 5)
+ #define LKL_EXT_USER_PROJECT_EXEC_CONTENT	(1U << 6)
++#define LKL_EXT_USER_PROJECT_CONTENT_PRESERVED	(1U << 7)
+ 
+ enum lkl_ext_user_projection_kind {
+ 	LKL_EXT_USER_PROJECT_MAP = 1,
+ 	LKL_EXT_USER_PROJECT_UNMAP = 2,
+ 	LKL_EXT_USER_PROJECT_PROTECT = 3,
++	LKL_EXT_USER_PROJECT_PARK = 4,
+ };
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -72,10 +72,12 @@
+ #define LKL_EXT_USER_PROJECT_SHARED (1U << 3)
+ #define LKL_EXT_USER_PROJECT_COW (1U << 4)
+ #define LKL_EXT_USER_PROJECT_FILE_MISALIGNED (1U << 5)
+ #define LKL_EXT_USER_PROJECT_EXEC_CONTENT (1U << 6)
++#define LKL_EXT_USER_PROJECT_CONTENT_PRESERVED (1U << 7)
+ 
+ enum lkl_ext_user_projection_kind {
+ 	LKL_EXT_USER_PROJECT_MAP = 1,
+ 	LKL_EXT_USER_PROJECT_UNMAP = 2,
+ 	LKL_EXT_USER_PROJECT_PROTECT = 3,
++	LKL_EXT_USER_PROJECT_PARK = 4,
+ };
+--- a/arch/lkl/include/asm/ext_user_mm.h
++++ b/arch/lkl/include/asm/ext_user_mm.h
+@@ -3,6 +3,7 @@
+ #define _ASM_LKL_EXT_USER_MM_H
+ 
+ #include <linux/errno.h>
++#include <linux/list.h>
+ #include <linux/types.h>
+ 
+ struct address_space;
+@@ -11,6 +12,7 @@ struct mm_struct;
+ struct page;
+ struct lkl_ext_user_block;
+ struct task_struct;
++struct lkl_ext_user_migration_ticket;
+ struct vm_area_struct;
+ 
+ /*
+@@ -21,14 +23,23 @@ struct vm_area_struct;
+ #define LKL_EXT_USER_LAYOUT_GRANULE	(16UL * 1024)
+ #define LKL_EXT_USER_GROUP_PAGES	4U
+ 
++struct lkl_ext_user_migration_ticket {
++	struct list_head entries;
++	struct lkl_ext_user_migration_ticket *previous;
++	bool reconciling;
++};
++
+ #ifdef CONFIG_LKL_EXT_USER
+ int lkl_ext_user_mm_init(struct task_struct *task, struct mm_struct *mm);
+ void lkl_ext_user_mm_destroy(struct mm_struct *mm);
+ bool lkl_ext_user_mm_managed(struct mm_struct *mm);
++bool lkl_ext_user_mm_native_projected(struct mm_struct *mm);
+ int lkl_ext_user_lock_current_mm(void);
+ int lkl_ext_user_flush_mm(struct mm_struct *mm);
+ struct lkl_ext_user_block *lkl_ext_user_block_prepare(struct mm_struct *mm,
+-		unsigned long address, struct page **page, bool fresh);
++		unsigned long address, struct page **page, bool fresh,
++		bool noretry);
++void lkl_ext_user_block_copy_ghosts(struct lkl_ext_user_block *block);
+ int lkl_ext_user_block_commit(struct lkl_ext_user_block *block);
+ struct lkl_ext_user_block *lkl_ext_user_block_find(struct mm_struct *mm,
+ 						   unsigned long address);
+@@ -49,6 +60,8 @@ void lkl_ext_user_block_move_end(struct mm_struct *mm,
+ struct page *lkl_ext_user_block_slot(struct lkl_ext_user_block *block,
+ 				    unsigned long address);
+ int lkl_ext_user_rehome_block(struct mm_struct *mm, unsigned long address);
++int lkl_ext_user_rehome_block_noretry(struct mm_struct *mm,
++				     unsigned long address);
+ void lkl_ext_user_block_installed(struct lkl_ext_user_block *block,
+ 		unsigned long address);
+ void lkl_ext_user_block_unlock(struct lkl_ext_user_block *block);
+@@ -74,9 +87,13 @@ int lkl_ext_user_populate_file_growth(struct address_space *mapping,
+ 				     loff_t old_size, loff_t new_size);
+ int lkl_ext_user_invalidate_file_write(struct address_space *mapping,
+ 				       loff_t offset, size_t length);
+-void lkl_ext_user_migration_restore(struct mm_struct *mm,
+-				    unsigned long start, unsigned long end);
+ void lkl_ext_user_ghost_census_oom(void);
++void lkl_ext_user_migration_ticket_begin(
++	struct lkl_ext_user_migration_ticket *ticket);
++void lkl_ext_user_migration_ticket_done(
++	struct lkl_ext_user_migration_ticket *ticket);
++void lkl_ext_user_migration_restored(struct mm_struct *mm,
++				    unsigned long start, unsigned long end);
+ #else
+ static inline int lkl_ext_user_mm_init(struct task_struct *task,
+ 				      struct mm_struct *mm)
+@@ -143,7 +160,15 @@ static inline int lkl_ext_user_invalidate_file_write(
+ {
+ 	return 0;
+ }
+-static inline void lkl_ext_user_migration_restore(struct mm_struct *mm,
++static inline void lkl_ext_user_migration_ticket_begin(
++	struct lkl_ext_user_migration_ticket *ticket)
++{
++}
++static inline void lkl_ext_user_migration_ticket_done(
++	struct lkl_ext_user_migration_ticket *ticket)
++{
++}
++static inline void lkl_ext_user_migration_restored(struct mm_struct *mm,
+ 					   unsigned long start,
+ 					   unsigned long end)
+ {
+--- a/arch/lkl/include/asm/thread_info.h
++++ b/arch/lkl/include/asm/thread_info.h
+@@ -38,6 +38,7 @@ struct thread_info {
+ 	lkl_thread_t tid;
+ 	struct task_struct *prev_sched;
+ 	unsigned long stackend;
++	struct lkl_ext_user_migration_ticket *ext_migration_ticket;
+ };
+ 
+ #define INIT_THREAD_INFO(tsk)				\
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -7,6 +7,7 @@
+ #include <linux/dcache.h>
+ #include <linux/jiffies.h>
+ #include <linux/list.h>
++#include <linux/migrate.h>
+ #include <linux/mutex.h>
+ #include <linux/printk.h>
+ #include <linux/mm.h>
+@@ -33,6 +34,7 @@
+ #include <asm/ext_user.h>
+ #include <asm/ext_user_mm.h>
+ #include <asm/lkl_quartet.h>
++#include <asm/thread_info.h>
+ #include <asm/page.h>
+ #include <asm/vmalloc.h>
+ 
+@@ -55,19 +57,29 @@ extern long populate_vma_page_range(struct vm_area_struct *vma,
+ #define LKL_EXT_USER_TRANSLATION_REACH		(7ULL << 28)
+ #define LKL_EXT_USER_ADDRESS_MAX		(0x000000f000000000ULL - 1)
+ 
+-struct lkl_ext_user_migration_hold {
++struct lkl_ext_mm;
++
++struct lkl_ext_user_ticket_range {
+ 	struct list_head link;
+-	unsigned long start, end;
++	unsigned long base;
++	unsigned int preserved;
+ };
+ 
++struct lkl_ext_user_ticket_mm {
++	struct list_head link;
++	struct list_head ranges;
++	struct lkl_ext_mm *context;
++	struct mm_struct *mm;
++	bool parked;
++	struct work_struct finish_work;
++};
++
++
+ struct lkl_ext_mm {
+ 	/* Protects the xarray and slot-fault/adoption initialization. PTE clear
+ 	 * never takes this mutex: that path may already hold a page-table lock.
+ 	 */
+ 	struct mutex blocks_mutex;
+-	/* Migration restore publishes MAPs only after dropping the PTE lock. */
+-	struct mutex migration_mutex;
+-	struct list_head migration_holds;
+ 	/* Independent of blocks_mutex: rehome may itself acquire that mutex. */
+ 	struct mutex stack_window_mutex;
+ 	unsigned long stack_original_start;
+@@ -99,6 +111,7 @@ struct lkl_ext_user_block {
+ 	unsigned long address;
+ 	spinlock_t state_lock;
+ 	unsigned int mapped;
++	unsigned int pinned;
+ 	unsigned int moving;
+ 	bool shared_file;
+ 	bool published;
+@@ -107,9 +120,9 @@ struct lkl_ext_user_block {
+ static void lkl_ext_user_block_free(struct lkl_ext_user_block *block)
+ {
+ 	unsigned int i;
+-
+ 	for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; ++i)
+-		put_page(block->pages[i]);
++		if (block->pinned & BIT(i))
++			put_page(block->pages[i]);
+ 	kfree(block);
+ }
+ 
+@@ -124,10 +137,16 @@ static atomic64_t lkl_ext_user_next_mm_id = ATOMIC64_INIT(0);
+ static const struct lkl_ext_user_projection_ops *lkl_ext_user_projection_ops;
+ static int lkl_ext_user_block_reconcile(struct mm_struct *mm,
+ 	unsigned long start, unsigned long end);
++static int lkl_ext_user_lookup_projection(struct mm_struct *mm,
++	unsigned long address, struct lkl_ext_user_projection *operation);
++static bool lkl_ext_user_ticket_parked(struct mm_struct *mm,
++				      unsigned long address);
+ int lkl_ext_user_flush_mm(struct mm_struct *mm);
+ /* A native projection is an mm user until its mappings are proven gone. */
+ static DEFINE_XARRAY(lkl_ext_user_projection_pins);
+ static struct workqueue_struct *lkl_ext_user_release_wq;
++static struct workqueue_struct *lkl_ext_user_quartet_wq;
++static void lkl_ext_user_ticket_finish_work(struct work_struct *work);
+ static atomic_t lkl_ext_user_pending_releases = ATOMIC_INIT(0);
+ #define LKL_EXT_USER_MAX_PENDING_RELEASES 32
+ 
+@@ -508,8 +527,6 @@ int lkl_ext_user_mm_init(struct task_struct *task, struct mm_struct *mm)
+ 	if (!context)
+ 		return -ENOMEM;
+ 	mutex_init(&context->blocks_mutex);
+-	mutex_init(&context->migration_mutex);
+-	INIT_LIST_HEAD(&context->migration_holds);
+ 	mutex_init(&context->stack_window_mutex);
+ 	xa_init(&context->blocks);
+ 	atomic_set(&context->pending_ops, 0);
+@@ -540,7 +557,6 @@ void lkl_ext_user_mm_destroy(struct mm_struct *mm)
+ {
+ 	struct lkl_ext_mm *context = mm->context.ext_user;
+ 	struct lkl_ext_user_block *block;
+-	struct lkl_ext_user_migration_hold *hold, *next;
+ 	unsigned long index;
+ 
+ 	if (!context)
+@@ -552,10 +568,6 @@ void lkl_ext_user_mm_destroy(struct mm_struct *mm)
+ 	    lkl_ext_user_projection_ops->release)
+ 		(void)lkl_ext_user_projection_ops->release(context->vmspace,
+ 			context->id);
+-	list_for_each_entry_safe(hold, next, &context->migration_holds, link) {
+-		list_del(&hold->link);
+-		kfree(hold);
+-	}
+ 	xa_for_each(&context->blocks, index, block)
+ 		lkl_ext_user_block_free(block);
+ 	xa_destroy(&context->blocks);
+@@ -567,6 +579,17 @@ bool lkl_ext_user_mm_managed(struct mm_struct *mm)
+ {
+ 	return mm && mm != &init_mm && mm->context.ext_user;
+ }
++bool lkl_ext_user_mm_native_projected(struct mm_struct *mm)
++{
++	struct lkl_ext_mm *context;
++
++	if (!lkl_ext_user_mm_managed(mm))
++		return false;
++	context = mm->context.ext_user;
++	return READ_ONCE(context->vmspace) &&
++		!READ_ONCE(context->dying) && !READ_ONCE(context->failed);
++}
++
+ 
+ static unsigned long lkl_ext_user_block_key(unsigned long address)
+ {
+@@ -741,6 +764,7 @@ int lkl_ext_user_pin_shared_file_block(struct mm_struct *mm,
+ 	block->address = base;
+ 	block->mapped = mapped;
+ 	block->shared_file = true;
++	block->pinned = GENMASK(LKL_EXT_USER_ANON_QUARTET_PAGES - 1, 0);
+ 	block->published = true;
+ 	spin_lock_init(&block->state_lock);
+ 	for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; i++) {
+@@ -749,6 +773,15 @@ int lkl_ext_user_pin_shared_file_block(struct mm_struct *mm,
+ 	}
+ 	error = xa_insert(&context->blocks, lkl_ext_user_block_key(base),
+ 			  block, GFP_KERNEL);
++	if (!error) {
++		/* Present PTEs, unlike native-only ghost slots, own their page. */
++		for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; i++) {
++			if (!(mapped & BIT(i)))
++				continue;
++			block->pinned &= ~BIT(i);
++			put_page(block->pages[i]);
++		}
++	}
+ 	if (error)
+ 		lkl_ext_user_block_free(block);
+ unlock:
+@@ -838,12 +871,12 @@ void lkl_ext_user_block_move_end(struct mm_struct *mm,
+ }
+ 
+ 
+-/* An owner reference on each split base page survives PTE zaps. Rehome
+- * prepares every source page before publishing this owner in the xarray.
+- * Caller holds mmap_lock and gets blocks_mutex until unlock or abort.
++/* Rehome prepares each source page before publishing the block owner.
++ * A present PTE owns its slot; only an uninstalled or ghost slot keeps
++ * the initial owner reference after publication.
+  */
+ struct lkl_ext_user_block *lkl_ext_user_block_prepare(struct mm_struct *mm,
+-	unsigned long address, struct page **page, bool fresh)
++	unsigned long address, struct page **page, bool fresh, bool noretry)
+ {
+ 	struct lkl_ext_mm *context = mm->context.ext_user;
+ 	unsigned long base = ALIGN_DOWN(address, LKL_EXT_USER_LAYOUT_GRANULE);
+@@ -863,7 +896,8 @@ struct lkl_ext_user_block *lkl_ext_user_block_prepare(struct mm_struct *mm,
+ 		block = kzalloc(sizeof(*block), GFP_KERNEL);
+ 		if (!block)
+ 			goto nomem;
+-		pages = lkl_quartet_alloc(GFP_HIGHUSER_MOVABLE | __GFP_ZERO);
++		pages = lkl_quartet_alloc(GFP_HIGHUSER_MOVABLE | __GFP_ZERO |
++			(noretry ? __GFP_NORETRY : 0));
+ 		if (!pages) {
+ 			kfree(block);
+ 			goto nomem;
+@@ -872,6 +906,7 @@ struct lkl_ext_user_block *lkl_ext_user_block_prepare(struct mm_struct *mm,
+ 			block->pages[i] = nth_page(pages, i);
+ 		block->owner = context;
+ 		block->address = base;
++		block->pinned = GENMASK(LKL_EXT_USER_ANON_QUARTET_PAGES - 1, 0);
+ 		spin_lock_init(&block->state_lock);
+ 		block->previous = previous;
+ 	}
+@@ -914,6 +949,17 @@ int lkl_ext_user_block_commit(struct lkl_ext_user_block *block)
+ 	return error;
+ }
+ 
++void lkl_ext_user_block_copy_ghosts(struct lkl_ext_user_block *block)
++{
++	unsigned int i;
++
++	if (!block->previous)
++		return;
++	for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; i++)
++		if (block->previous->pinned & BIT(i))
++			copy_highpage(block->pages[i], block->previous->pages[i]);
++}
++
+ /* The notifier revoked the old native mapping before its owner is freed. */
+ void lkl_ext_user_block_retire(struct lkl_ext_user_block *block)
+ {
+@@ -927,11 +973,18 @@ void lkl_ext_user_block_installed(struct lkl_ext_user_block *block,
+ 	unsigned long address)
+ {
+ 	unsigned int bit = (address - block->address) >> PAGE_SHIFT;
++	struct page *release = NULL;
+ 
+ 	spin_lock(&block->state_lock);
+ 	block->mapped |= BIT(bit);
++	if (block->pinned & BIT(bit)) {
++		block->pinned &= ~BIT(bit);
++		release = block->pages[bit];
++	}
+ 	block->transient = false;
+ 	spin_unlock(&block->state_lock);
++	if (release)
++		put_page(release);
+ }
+ 
+ void lkl_ext_user_block_zapped(struct mm_struct *mm,
+@@ -946,9 +999,16 @@ void lkl_ext_user_block_zapped(struct mm_struct *mm,
+ 	if (!block)
+ 		return;
+ 	slot = (address - block->address) >> PAGE_SHIFT;
+-	if (page != block->pages[slot])
+-		return;
+ 	spin_lock(&block->state_lock);
++	if (page == block->pages[slot] &&
++	    !(block->pinned & BIT(slot)) &&
++	    !lkl_ext_user_ticket_parked(mm, address)) {
++		/* The PTE's reference has not been dropped yet. Keep the
++		 * page while its native ghost slot remains accessible.
++		 */
++		get_page(page);
++		block->pinned |= BIT(slot);
++	}
+ 	block->mapped &= ~BIT(slot);
+ 	spin_unlock(&block->state_lock);
+ }
+@@ -1051,6 +1111,7 @@ static int lkl_ext_user_block_adopt(struct mm_struct *mm, unsigned long addr)
+ 	block->owner = context;
+ 	block->address = addr;
+ 	block->mapped = GENMASK(LKL_EXT_USER_ANON_QUARTET_PAGES - 1, 0);
++	block->pinned = GENMASK(LKL_EXT_USER_ANON_QUARTET_PAGES - 1, 0);
+ 	block->published = true;
+ 	spin_lock_init(&block->state_lock);
+ 	for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; ++i) {
+@@ -1061,9 +1122,12 @@ static int lkl_ext_user_block_adopt(struct mm_struct *mm, unsigned long addr)
+ 	error = xa_insert(&context->blocks, lkl_ext_user_block_key(addr),
+ 			  block, GFP_KERNEL);
+ 	if (error) {
++		lkl_ext_user_block_free(block);
++	} else {
++		/* Adoption saw all four present PTEs under the page-table lock. */
++		block->pinned = 0;
+ 		for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; ++i)
+ 			put_page(block->pages[i]);
+-		kfree(block);
+ 	}
+ 	mutex_unlock(&context->blocks_mutex);
+ 	return error;
+@@ -1125,6 +1189,10 @@ static bool lkl_ext_user_projection_mergeable(
+ {
+ 	u64 left_end, right_end;
+ 
++	/* A zero-length PARK represents one depth increment, not a range. */
++	if (left->kind == LKL_EXT_USER_PROJECT_PARK ||
++	    right->kind == LKL_EXT_USER_PROJECT_PARK)
++		return false;
+ 	if (left->kind != right->kind || left->prot != right->prot ||
+ 	    left->flags != right->flags ||
+ 	    left->reserved != right->reserved ||
+@@ -1372,6 +1440,8 @@ static int lkl_ext_user_projection_for_pte(struct mm_struct *mm,
+ 	unsigned long physical;
+ 	u32 protection;
+ 
++	if (is_swap_pte(pte) && is_migration_entry(pte_to_swp_entry(pte)))
++		return -EBUSY;
+ 	if (!pte_present(pte)) {
+ 		struct lkl_ext_user_block *block =
+ 			lkl_ext_user_block_find(mm, address);
+@@ -1415,6 +1485,222 @@ static int lkl_ext_user_projection_for_pte(struct mm_struct *mm,
+ 	return 0;
+ }
+ 
++/* All operations under a migration ticket run in the migrating LKL task.
++ * A notifier can visit several mapping mms, but each is parked just once.
++ */
++static struct lkl_ext_user_ticket_mm *
++lkl_ext_user_ticket_mm(struct mm_struct *mm)
++{
++	struct lkl_ext_user_migration_ticket *ticket =
++		current_thread_info()->ext_migration_ticket;
++	struct lkl_ext_user_ticket_mm *entry;
++
++	if (!ticket)
++		return NULL;
++	list_for_each_entry(entry, &ticket->entries, link)
++		if (entry->mm == mm)
++			return entry;
++	return NULL;
++}
++
++static struct lkl_ext_user_ticket_range *
++lkl_ext_user_ticket_range(struct lkl_ext_user_ticket_mm *entry,
++			  unsigned long base)
++{
++	struct lkl_ext_user_ticket_range *range;
++
++	list_for_each_entry(range, &entry->ranges, link)
++		if (range->base == base)
++			return range;
++	return NULL;
++}
++
++static int lkl_ext_user_ticket_record(struct lkl_ext_user_ticket_mm *entry,
++				     unsigned long start, unsigned long end,
++				     bool restored)
++{
++	unsigned long base = ALIGN_DOWN(start, LKL_EXT_USER_LAYOUT_GRANULE);
++
++	for (; base < end; base += LKL_EXT_USER_LAYOUT_GRANULE) {
++		struct lkl_ext_user_ticket_range *range, *before;
++		unsigned long first, last;
++
++		range = lkl_ext_user_ticket_range(entry, base);
++		if (!range) {
++			range = kzalloc(sizeof(*range), GFP_ATOMIC);
++			if (!range)
++				return -ENOMEM;
++			range->base = base;
++			list_for_each_entry(before, &entry->ranges, link)
++				if (before->base > base)
++					break;
++			list_add_tail(&range->link, &before->link);
++		}
++		if (!restored)
++			continue;
++		first = max(start, base);
++		last = min(end, base + LKL_EXT_USER_LAYOUT_GRANULE);
++		for (; first < last; first += PAGE_SIZE)
++			range->preserved |= BIT((first - base) >> PAGE_SHIFT);
++	}
++	return 0;
++}
++
++static bool lkl_ext_user_ticket_parked(struct mm_struct *mm,
++				      unsigned long address)
++{
++	struct lkl_ext_user_ticket_mm *entry = lkl_ext_user_ticket_mm(mm);
++
++	return entry && entry->parked &&
++		lkl_ext_user_ticket_range(entry,
++			ALIGN_DOWN(address, LKL_EXT_USER_LAYOUT_GRANULE));
++}
++
++void lkl_ext_user_migration_ticket_begin(
++	struct lkl_ext_user_migration_ticket *ticket)
++{
++	struct thread_info *thread = current_thread_info();
++
++	INIT_LIST_HEAD(&ticket->entries);
++	ticket->reconciling = false;
++	ticket->previous = thread->ext_migration_ticket;
++	thread->ext_migration_ticket = ticket;
++}
++
++void lkl_ext_user_migration_restored(struct mm_struct *mm,
++				    unsigned long start, unsigned long end)
++{
++	struct lkl_ext_user_ticket_mm *entry;
++
++	if (!lkl_ext_user_mm_managed(mm) || end <= start)
++		return;
++	entry = lkl_ext_user_ticket_mm(mm);
++	if (entry && lkl_ext_user_ticket_record(entry, start, end, true))
++		(void)lkl_ext_user_fail_mm(mm, -ENOMEM);
++}
++
++/* Direct compaction may run under the migrating task's mmap_write_lock.
++ * Reconcile and resume on an ordered worker: only that worker takes
++ * mmap_read_lock. Native runners remain parked until reconciliation ends.
++ */
++static int lkl_ext_user_ticket_reconcile(struct lkl_ext_user_ticket_mm *entry)
++{
++	struct lkl_ext_user_ticket_range *range;
++	int error;
++
++	list_for_each_entry(range, &entry->ranges, link) {
++		error = lkl_ext_user_block_reconcile(entry->mm, range->base,
++				range->base + LKL_EXT_USER_LAYOUT_GRANULE);
++		if (error)
++			return error;
++	}
++	return lkl_ext_user_flush_mm(entry->mm);
++}
++
++static void lkl_ext_user_ticket_finish_work(struct work_struct *work)
++{
++	struct lkl_ext_user_ticket_mm *entry = container_of(work,
++			struct lkl_ext_user_ticket_mm, finish_work);
++	struct lkl_ext_user_migration_ticket ticket;
++	struct lkl_ext_user_ticket_range *range, *next;
++	struct lkl_ext_mm *context = entry->context;
++	int error = 0;
++
++	lkl_ext_user_migration_ticket_begin(&ticket);
++	list_add_tail(&entry->link, &ticket.entries);
++	ticket.reconciling = true;
++	mmap_read_lock(entry->mm);
++	if (READ_ONCE(context->vmspace) &&
++	    !context->failed && !context->dying && !context->released) {
++		error = lkl_ext_user_ticket_reconcile(entry);
++		if (!error && READ_ONCE(context->vmspace) &&
++		    !context->failed && !context->dying)
++			error = lkl_ext_user_projection_ops->
++				translation_invalidate_end(context->vmspace,
++						    context->id, 0, 0);
++	}
++	mmap_read_unlock(entry->mm);
++	if (error) {
++		pr_err("lkl_ext_user quartet reconcile failed mm_id=%llu errno=%d; releasing native mm\n",
++		       (unsigned long long)context->id, error);
++		(void)lkl_ext_user_fail_mm(entry->mm, error);
++	}
++	list_del(&entry->link);
++	current_thread_info()->ext_migration_ticket = ticket.previous;
++	list_for_each_entry_safe(range, next, &entry->ranges, link) {
++		list_del(&range->link);
++		kfree(range);
++	}
++	mmdrop(entry->mm);
++	kfree(entry);
++}
++
++void lkl_ext_user_migration_ticket_done(
++	struct lkl_ext_user_migration_ticket *ticket)
++{
++	struct lkl_ext_user_ticket_mm *entry, *next;
++
++	list_for_each_entry_safe(entry, next, &ticket->entries, link) {
++		struct lkl_ext_user_ticket_range *range, *next_range;
++
++		list_del_init(&entry->link);
++		if (entry->parked && READ_ONCE(entry->context->vmspace) &&
++		    !entry->context->failed && !entry->context->dying &&
++		    !entry->context->released) {
++			INIT_WORK(&entry->finish_work,
++				  lkl_ext_user_ticket_finish_work);
++			if (queue_work(lkl_ext_user_quartet_wq,
++				       &entry->finish_work))
++				continue;
++			(void)lkl_ext_user_fail_mm(entry->mm, -ENOMEM);
++		}
++		list_for_each_entry_safe(range, next_range,
++					 &entry->ranges, link) {
++			list_del(&range->link);
++			kfree(range);
++		}
++		mmdrop(entry->mm);
++		kfree(entry);
++	}
++	current_thread_info()->ext_migration_ticket = ticket->previous;
++}
++
++static int lkl_ext_user_migration_park(struct mm_struct *mm,
++				      unsigned long start, unsigned long end)
++{
++	struct lkl_ext_user_migration_ticket *ticket =
++		current_thread_info()->ext_migration_ticket;
++	struct lkl_ext_user_ticket_mm *entry;
++	int error;
++
++	if (!ticket)
++		return -EINVAL;
++	entry = lkl_ext_user_ticket_mm(mm);
++	if (!entry) {
++		entry = kzalloc(sizeof(*entry), GFP_ATOMIC);
++		if (!entry)
++			return lkl_ext_user_fail_mm(mm, -ENOMEM);
++		entry->context = mm->context.ext_user;
++		entry->mm = mm;
++		INIT_LIST_HEAD(&entry->ranges);
++		mmgrab(mm);
++		list_add_tail(&entry->link, &ticket->entries);
++	}
++	error = lkl_ext_user_ticket_record(entry, start, end, false);
++	if (error)
++		return lkl_ext_user_fail_mm(mm, error);
++	if (entry->parked)
++		return 0;
++	/* A zero-length PARK is a barrier only: do not revoke the old PFN. */
++	lkl_ext_user_projection_append(mm, (struct lkl_ext_user_projection) {
++		.kind = LKL_EXT_USER_PROJECT_PARK,
++	});
++	error = lkl_ext_user_flush_mm(mm);
++	if (!error)
++		entry->parked = true;
++	return error;
++}
++
+ u64 lkl_ext_user_uaccess_generation(struct mm_struct *mm)
+ {
+ 	return lkl_ext_user_mm_managed(mm) ?
+@@ -1461,7 +1747,10 @@ bool lkl_ext_user_pte_update(struct mm_struct *mm, unsigned long address,
+ 				.address = page,
+ 				.length = PAGE_SIZE,
+ 			};
+-			lkl_ext_user_projection_append(mm, operation);
++			if (!(lkl_ext_user_ticket_parked(mm, page) &&
++			      is_swap_pte(next) &&
++			      is_migration_entry(pte_to_swp_entry(next))))
++				lkl_ext_user_projection_append(mm, operation);
+ 		} else if (previous_present && next_present) {
+ 			previous_protection = lkl_ext_user_pte_raw_protection(previous);
+ 			/* Accessed, dirty and software PTE metadata have no native
+@@ -1498,6 +1787,10 @@ bool lkl_ext_user_pte_update(struct mm_struct *mm, unsigned long address,
+ 
+ 			if (block) {
+ 				spin_lock(&block->state_lock);
++				if (lkl_ext_user_ticket_parked(mm, page) &&
++				    !(block->pinned & BIT(slot)))
++					block->pages[slot] =
++						pfn_to_page(pte_pfn(next));
+ 				block->mapped |= BIT(slot);
+ 				spin_unlock(&block->state_lock);
+ 			}
+@@ -1533,7 +1826,8 @@ bool lkl_ext_user_pte_clear(struct mm_struct *mm, unsigned long address,
+ 			spin_unlock(&block->state_lock);
+ 		}
+ 	}
+-	if (pte_present(old))
++	if (pte_present(old) &&
++	    !lkl_ext_user_ticket_parked(mm, address))
+ 		lkl_ext_user_projection_append(mm, operation);
+ 	return true;
+ }
+@@ -1578,84 +1872,6 @@ static bool lkl_ext_user_range_preserves_frames(
+ 		range->event == MMU_NOTIFY_SOFT_DIRTY;
+ }
+ 
+-/* The notifier may run without mmap_lock, but migration owns the folio and
+- * its PTE. The rmap callback has dropped its page-table lock by range-end. */
+-static bool lkl_ext_user_has_migration_pte(struct mm_struct *mm,
+-					   unsigned long start,
+-					   unsigned long end)
+-{
+-	unsigned long address;
+-
+-	for (address = start; address < end; address += PAGE_SIZE) {
+-		pgd_t *pgd = pgd_offset(mm, address);
+-		p4d_t *p4d;
+-		pud_t *pud;
+-		pmd_t *pmd;
+-		pte_t *ptep, pte;
+-		spinlock_t *ptl;
+-		bool migration;
+-
+-		if (pgd_none(*pgd) || pgd_bad(*pgd))
+-			continue;
+-		p4d = p4d_offset(pgd, address);
+-		if (p4d_none(*p4d) || p4d_bad(*p4d))
+-			continue;
+-		pud = pud_offset(p4d, address);
+-		if (pud_none(*pud) || pud_bad(*pud) || !pud_present(*pud))
+-			continue;
+-		pmd = pmd_offset(pud, address);
+-		if (pmd_none(*pmd) || pmd_bad(*pmd) || !pmd_present(*pmd))
+-			continue;
+-		ptep = pte_offset_map_lock(mm, pmd, address, &ptl);
+-		if (!ptep)
+-			continue;
+-		pte = ptep_get(ptep);
+-		migration = is_swap_pte(pte) &&
+-			is_migration_entry(pte_to_swp_entry(pte));
+-		pte_unmap_unlock(ptep, ptl);
+-		if (migration)
+-			return true;
+-	}
+-	return false;
+-}
+-
+-/* Called from remove_migration_pte after page_vma_mapped_walk releases the
+- * PTE lock. Reconcile every slot in each completed range, so a failed
+- * migration's restored old PFN is treated exactly like a successful new PFN.
+- */
+-void lkl_ext_user_migration_restore(struct mm_struct *mm,
+-				    unsigned long start, unsigned long end)
+-{
+-	struct lkl_ext_mm *context;
+-	struct lkl_ext_user_migration_hold *hold, *next;
+-	int error = 0;
+-
+-	if (!lkl_ext_user_mm_managed(mm) || end <= start)
+-		return;
+-	context = mm->context.ext_user;
+-	if (!context->vmspace || context->failed || context->dying)
+-		return;
+-	mutex_lock(&context->migration_mutex);
+-	list_for_each_entry_safe(hold, next, &context->migration_holds, link) {
+-		if (end <= hold->start || start >= hold->end ||
+-		    lkl_ext_user_has_migration_pte(mm, hold->start, hold->end))
+-			continue;
+-		/* Native MAP must complete before translation_invalidate_end lets
+-		 * the owner dispatch resume any worker of this mm. */
+-		error = lkl_ext_user_block_reconcile(mm, hold->start, hold->end);
+-		if (!error)
+-			error = lkl_ext_user_projection_ops->translation_invalidate_end(
+-				context->vmspace, context->id, hold->start,
+-				hold->end - hold->start);
+-		list_del(&hold->link);
+-		kfree(hold);
+-		if (error)
+-			break;
+-	}
+-	mutex_unlock(&context->migration_mutex);
+-	if (error)
+-		(void)lkl_ext_user_fail_mm(mm, error);
+-}
+ 
+ static int lkl_ext_user_invalidate_notifier(struct mmu_notifier *mn,
+ 	const struct mmu_notifier_range *range)
+@@ -1690,6 +1901,9 @@ static int lkl_ext_user_invalidate_notifier(struct mmu_notifier *mn,
+ 	error = lkl_ext_user_flush_mm(range->mm);
+ 	if (error || lkl_ext_user_range_preserves_frames(range))
+ 		return error;
++	if (range->event == MMU_NOTIFY_CLEAR &&
++	    current_thread_info()->ext_migration_ticket)
++		return lkl_ext_user_migration_park(range->mm, start, end);
+ 	/* rmap migration may call us without mmap_lock. The native projection
+ 	 * must be revoked before PTE mutation; conservatively retire code too.
+ 	 */
+@@ -1726,30 +1940,18 @@ static void lkl_ext_user_invalidate_notifier_end(struct mmu_notifier *mn,
+ 	end = PAGE_ALIGN(range->end);
+ 	if (end <= start)
+ 		return;
++	/* Migration's park is closed only after all PTEs have been restored.
++	 * A zapped entry need not be found again to release the barrier.
++	 */
++	if (range->event == MMU_NOTIFY_CLEAR &&
++	    lkl_ext_user_ticket_parked(range->mm, start))
++		return;
+ 	error = lkl_ext_user_flush_mm(range->mm);
+-	if (!error && !lkl_ext_user_range_preserves_frames(range)) {
+-		if (range->event == MMU_NOTIFY_CLEAR &&
+-		    lkl_ext_user_has_migration_pte(range->mm, start, end)) {
+-			struct lkl_ext_user_migration_hold *hold;
+-
+-			hold = kmalloc(sizeof(*hold), GFP_ATOMIC);
+-			if (!hold) {
+-				error = -ENOMEM;
+-			} else {
+-				hold->start = start;
+-				hold->end = end;
+-				mutex_lock(&context->migration_mutex);
+-				list_add_tail(&hold->link,
+-					      &context->migration_holds);
+-				mutex_unlock(&context->migration_mutex);
+-			}
+-		} else {
+-			error = lkl_ext_user_projection_ops->translation_invalidate_end(
+-				context->vmspace, context->id, start, end - start);
+-		}
+-	}
+ 	if (!error)
+ 		error = lkl_ext_user_block_reconcile(range->mm, start, end);
++	if (!error && !lkl_ext_user_range_preserves_frames(range))
++		error = lkl_ext_user_projection_ops->translation_invalidate_end(
++			context->vmspace, context->id, start, end - start);
+ 	if (error)
+ 		(void)lkl_ext_user_fail_mm(range->mm, error);
+ }
+@@ -2068,6 +2270,18 @@ int lkl_ext_user_attach_vmspace(struct lkl_external_task *handle, void *opaque)
+ 			goto out;
+ 		}
+ 	}
++	/* Registration may run before boot in the host, with current == idle.
++	 * Workqueues must be allocated from a bound, scheduled Linux task.
++	 */
++	if (!lkl_ext_user_quartet_wq) {
++		lkl_ext_user_quartet_wq =
++			alloc_ordered_workqueue("lkl_ext_quartet", WQ_MEM_RECLAIM);
++		if (!lkl_ext_user_quartet_wq) {
++			site = "quartet_workqueue";
++			error = -ENOMEM;
++			goto out;
++		}
++	}
+ 	context = current->mm->context.ext_user;
+ 	if (context->failed || context->dying) {
+ 		site = "context_failed";
+@@ -2484,6 +2698,7 @@ static int lkl_ext_user_lookup_projection(struct mm_struct *mm,
+ 	unsigned long address, struct lkl_ext_user_projection *operation)
+ {
+ 	struct lkl_ext_mm *context = mm->context.ext_user;
++	struct lkl_ext_user_block *block;
+ 	spinlock_t *ptl;
+ 	pgd_t *pgd;
+ 	p4d_t *p4d;
+@@ -2493,41 +2708,43 @@ static int lkl_ext_user_lookup_projection(struct mm_struct *mm,
+ 	pte_t pte;
+ 	int error;
+ 
++retry:
+ 	if (!context || !context->vmspace || context->failed || context->dying)
+ 		return context && context->failed ? -EIO : -ENODEV;
+-	/* Ghosts have no PTE. The owner pin keeps the frame alive while a
+-	 * neighboring Linux-visible slot still belongs to this quartet.
+-	 */
+-	if (lkl_ext_user_block_find(mm, address)) {
+-		struct lkl_ext_user_block *block =
+-			lkl_ext_user_block_find(mm, address);
+-		unsigned int slot = (address & (LKL_EXT_USER_LAYOUT_GRANULE - 1)) >>
+-			PAGE_SHIFT;
+-
+-		if (READ_ONCE(block->mapped) && !(READ_ONCE(block->mapped) & BIT(slot)))
+-			return lkl_ext_user_projection_for_pte(mm, address,
+-				__pte(0), operation);
+-	}
+ 	pgd = pgd_offset(mm, address);
+ 	if (pgd_none(*pgd) || pgd_bad(*pgd))
+-		return -EFAULT;
++		goto no_pte;
+ 	p4d = p4d_offset(pgd, address);
+ 	if (p4d_none(*p4d) || p4d_bad(*p4d))
+-		return -EFAULT;
++		goto no_pte;
+ 	pud = pud_offset(p4d, address);
+ 	if (pud_none(*pud) || pud_bad(*pud) || !pud_present(*pud))
+-		return -EFAULT;
++		goto no_pte;
+ 	pmd = pmd_offset(pud, address);
+ 	if (pmd_none(*pmd) || pmd_bad(*pmd) || !pmd_present(*pmd))
+-		return -EFAULT;
++		goto no_pte;
+ 	ptep = pte_offset_map_lock(mm, pmd, address, &ptl);
+ 	if (!ptep)
+-		return -EFAULT;
++		goto no_pte;
+ 	pte = ptep_get(ptep);
++	if (is_swap_pte(pte) && is_migration_entry(pte_to_swp_entry(pte))) {
++		swp_entry_t entry = pte_to_swp_entry(pte);
++
++		pte_unmap(ptep);
++		migration_entry_wait_on_locked(entry, ptl);
++		goto retry;
++	}
+ 	error = lkl_ext_user_projection_for_pte(mm, address & PAGE_MASK, pte,
+ 		operation);
+ 	pte_unmap_unlock(ptep, ptl);
+ 	return error;
++no_pte:
++	/* A pinned owner slot can be a guest-accessible hole with no PTE. */
++	block = lkl_ext_user_block_find(mm, address);
++	if (block && READ_ONCE(block->mapped))
++		return lkl_ext_user_projection_for_pte(mm,
++			address & PAGE_MASK, __pte(0), operation);
++	return -EFAULT;
+ }
+ 
+ static int lkl_ext_user_file_write_mm(struct mm_struct *mm,
+@@ -2688,6 +2905,14 @@ static int lkl_ext_user_block_reconcile(struct mm_struct *mm,
+ 	while (base < end) {
+ 		struct lkl_ext_user_block *block =
+ 			lkl_ext_user_block_find(mm, base);
++		struct lkl_ext_user_migration_ticket *ticket =
++			current_thread_info()->ext_migration_ticket;
++		struct lkl_ext_user_ticket_mm *ticket_mm =
++			ticket && ticket->reconciling ?
++			lkl_ext_user_ticket_mm(mm) : NULL;
++		struct lkl_ext_user_ticket_range *changed =
++			ticket_mm ? lkl_ext_user_ticket_range(ticket_mm, base) :
++			NULL;
+ 		unsigned int i;
+ 
+ 		if (block && !READ_ONCE(block->mapped) &&
+@@ -2724,6 +2949,9 @@ static int lkl_ext_user_block_reconcile(struct mm_struct *mm,
+ 			}
+ 			if (error)
+ 				break;
++			if (op.kind == LKL_EXT_USER_PROJECT_MAP && changed &&
++			    (changed->preserved & BIT(i)))
++				op.flags |= LKL_EXT_USER_PROJECT_CONTENT_PRESERVED;
+ 			lkl_ext_user_projection_append(mm, op);
+ 			if (context->failed) {
+ 				error = -EIO;
+--- a/mm/migrate.c
++++ b/mm/migrate.c
+@@ -349,9 +349,9 @@ static bool remove_migration_pte(struct folio *folio,
+ 		update_mmu_cache(vma, pvmw.address, pvmw.pte);
+ 	}
+ #ifdef CONFIG_LKL
+-	/* The PTE walk dropped its lock; only now can native MAP block. */
+-	lkl_ext_user_migration_restore(vma->vm_mm, addr,
+-				       addr + folio_size(folio));
++	/* The PTE walk dropped its lock; record the restored slot for done. */
++	lkl_ext_user_migration_restored(vma->vm_mm, addr,
++					addr + folio_size(folio));
+ #endif
+ 
+ 	return true;
+@@ -1965,57 +1965,6 @@ static int migrate_pages_batch(struct list_head *from,
+ 	return rc;
+ }
+ 
+-static int migrate_pages_sync(struct list_head *from, new_folio_t get_new_folio,
+-		free_folio_t put_new_folio, unsigned long private,
+-		enum migrate_mode mode, int reason,
+-		struct list_head *ret_folios, struct list_head *split_folios,
+-		struct migrate_pages_stats *stats)
+-{
+-	int rc, nr_failed = 0;
+-	LIST_HEAD(folios);
+-	struct migrate_pages_stats astats;
+-
+-	memset(&astats, 0, sizeof(astats));
+-	/* Try to migrate in batch with MIGRATE_ASYNC mode firstly */
+-	rc = migrate_pages_batch(from, get_new_folio, put_new_folio, private, MIGRATE_ASYNC,
+-				 reason, &folios, split_folios, &astats,
+-				 NR_MAX_MIGRATE_ASYNC_RETRY);
+-	stats->nr_succeeded += astats.nr_succeeded;
+-	stats->nr_thp_succeeded += astats.nr_thp_succeeded;
+-	stats->nr_thp_split += astats.nr_thp_split;
+-	stats->nr_split += astats.nr_split;
+-	if (rc < 0) {
+-		stats->nr_failed_pages += astats.nr_failed_pages;
+-		stats->nr_thp_failed += astats.nr_thp_failed;
+-		list_splice_tail(&folios, ret_folios);
+-		return rc;
+-	}
+-	stats->nr_thp_failed += astats.nr_thp_split;
+-	/*
+-	 * Do not count rc, as pages will be retried below.
+-	 * Count nr_split only, since it includes nr_thp_split.
+-	 */
+-	nr_failed += astats.nr_split;
+-	/*
+-	 * Fall back to migrate all failed folios one by one synchronously. All
+-	 * failed folios except split THPs will be retried, so their failure
+-	 * isn't counted
+-	 */
+-	list_splice_tail_init(&folios, from);
+-	while (!list_empty(from)) {
+-		list_move(from->next, &folios);
+-		rc = migrate_pages_batch(&folios, get_new_folio, put_new_folio,
+-					 private, mode, reason, ret_folios,
+-					 split_folios, stats, NR_MAX_MIGRATE_SYNC_RETRY);
+-		list_splice_tail_init(&folios, ret_folios);
+-		if (rc < 0)
+-			return rc;
+-		nr_failed += rc;
+-	}
+-
+-	return nr_failed;
+-}
+-
+ /*
+  * migrate_pages - migrate the folios specified in a list, to the free folios
+  *		   supplied as the target for the page migration
+@@ -2053,11 +2002,16 @@ int migrate_pages(struct list_head *from, new_folio_t get_new_folio,
+ 	LIST_HEAD(ret_folios);
+ 	LIST_HEAD(split_folios);
+ 	struct migrate_pages_stats stats;
++#ifdef CONFIG_LKL
++	struct lkl_ext_user_migration_ticket ext_ticket;
++#endif
+ 
+ 	trace_mm_migrate_pages_start(mode, reason);
+ 
+ 	memset(&stats, 0, sizeof(stats));
+-
++#ifdef CONFIG_LKL
++	lkl_ext_user_migration_ticket_begin(&ext_ticket);
++#endif
+ 	rc_gather = migrate_hugetlbs(from, get_new_folio, put_new_folio, private,
+ 				     mode, reason, &stats, &ret_folios);
+ 	if (rc_gather < 0)
+@@ -2136,6 +2090,10 @@ int migrate_pages(struct list_head *from, new_folio_t get_new_folio,
+ 	if (ret_succeeded)
+ 		*ret_succeeded = stats.nr_succeeded;
+ 
++#ifdef CONFIG_LKL
++	lkl_ext_user_migration_ticket_done(&ext_ticket);
++#endif
++
+ 	return rc_gather;
+ }
+ 

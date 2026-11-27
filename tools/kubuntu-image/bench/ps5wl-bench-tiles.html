@@ -1,0 +1,10 @@
+<!doctype html><html><head><meta charset="utf-8"><title>PS5 benchmark moving tiles</title><style>
+body { margin:0; background:#151c30; color:#fff; font:24px sans-serif; }
+#tiles { display:grid; grid-template-columns:repeat(12, 1fr); gap:8px; margin:20px; }
+.tile { height:110px; background:linear-gradient(45deg,#134e5e,#71b280); animation: turn 2s ease-in-out infinite alternate; }
+@keyframes turn { to { transform:scale(.65) rotate(20deg); filter:hue-rotate(120deg); } }
+</style></head><body><p>Continuous compositing stress: <span id="ticks"></span></p><div id="tiles"></div><script>
+const tiles=document.getElementById('tiles'); for(let i=0;i<144;i++) {
+ const node=document.createElement('div'); node.className='tile'; node.style.animationDelay=`${i*11%79/17}s`; tiles.appendChild(node);
+} let n=0; setInterval(()=>document.getElementById('ticks').textContent=String(++n),100);
+</script></body></html>

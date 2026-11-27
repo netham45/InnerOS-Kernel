@@ -1,0 +1,8 @@
+=====FILE ff-stderr.log 577 bytes
+[Parent 903, Main Thread] WARNING: Failed to create DBus proxy for org.a11y.Bus: Failed to execute child process “dbus-launch” (No such file or directory)
+: 'glib warning', file checkouts/gecko/toolkit/xre/nsSigHandlers.cpp:237
+
+** (ps5-20261106T1123485:903): WARNING **: 12:17:26.832: Failed to create DBus proxy for org.a11y.Bus: Failed to execute child process “dbus-launch” (No such file or directory)
+
+[Parent 903, IPC I/O Parent] WARNING: process 1784 exited with status 1: file checkouts/gecko/ipc/chromium/src/chrome/common/process_watcher_posix_sigchld.cc:155
+bash: line 3: /tmp/ff-moz.log: No such file or directory

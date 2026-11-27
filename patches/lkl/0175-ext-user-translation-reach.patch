@@ -1,0 +1,159 @@
+From: LKL FreeBSD PS5 launch
+Subject: [PATCH] lkl: keep translation reservations within translator reach
+
+The translation reservation searched upward from 1.5 GiB above the
+requesting guest address in fixed steps and returned whatever free slot it
+met, though the translator only uses an island whose code lies within
+0x70000000 of that address. Low code got at most eight usable slots and
+was then handed islands it could not reach.
+
+Search the mm's free gaps with vm_unmapped_area() inside the reach window
+instead: the nearest range at least the clearance away, above or below the
+guest address, then inside the clearance, farthest from the code first.
+Every byte of a returned reservation lies within reach.
+
+---
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -29,8 +29,15 @@
+ #define LKL_EXT_USER_FAULT_AROUND_PAGES 16U
+ #define LKL_EXT_USER_ANON_QUARTET_PAGES 4U
+ #define LKL_EXT_USER_PFN_OUTSIDE_RAM	(-ERANGE)
++/*
++ * Translated islands prefer this distance from the code that requests them,
++ * leaving the neighboring ELF, loader and heap room to grow. They must stay
++ * within the translator's signed-relative reach of that code: every byte of
++ * a reservation lies at most LKL_EXT_USER_TRANSLATION_REACH from the
++ * requested guest address (host/freebsd/translation_worker.c ISLAND_REACH).
++ */
+ #define LKL_EXT_USER_TRANSLATION_CLEARANCE	(3ULL << 29)
+-#define LKL_EXT_USER_TRANSLATION_ATTEMPTS	64U
++#define LKL_EXT_USER_TRANSLATION_REACH		(7ULL << 28)
+ #define LKL_EXT_USER_ADDRESS_MAX		(0x000000f000000000ULL - 1)
+ 
+ struct lkl_ext_mm {
+@@ -764,12 +771,73 @@
+ 	return error;
+ }
+ 
++static unsigned long lkl_ext_user_translation_gap(u64 length, u64 low,
++	u64 high, bool topdown)
++{
++	struct vm_unmapped_area_info info = {
++		.flags = topdown ? VM_UNMAPPED_AREA_TOPDOWN : 0,
++		.length = length,
++		.low_limit = low,
++		.high_limit = high,
++		/* Native islands are mapped at host-page granularity. */
++		.align_mask = max_t(unsigned long, lkl_host_page_size(),
++				    PAGE_SIZE) - 1,
++	};
++
++	if (low >= high || high - low < length)
++		return -ENOMEM;
++	return vm_unmapped_area(&info);
++}
++
++/*
++ * Choose a free range for a translation reservation within reach of
++ * @guest_address. The nearest range at least the clearance away is preferred,
++ * above or below. Only when that part of the reach window is full does the
++ * search enter the clearance, farthest from the requesting code first.
++ */
++static int lkl_ext_user_translation_area(u64 guest_address, u64 length,
++	u64 *address)
++{
++	const u64 clearance = LKL_EXT_USER_TRANSLATION_CLEARANCE;
++	const u64 reach = LKL_EXT_USER_TRANSLATION_REACH;
++	u64 anchor = guest_address & ~(length - 1);
++	u64 low = guest_address > reach + PAGE_SIZE ?
++		guest_address - reach : PAGE_SIZE;
++	u64 high = min(guest_address + reach, LKL_EXT_USER_ADDRESS_MAX + 1);
++	unsigned long above = -ENOMEM, below = -ENOMEM;
++
++	if (anchor + clearance < high)
++		above = lkl_ext_user_translation_gap(length,
++			anchor + clearance, high, false);
++	if (guest_address > low + clearance)
++		below = lkl_ext_user_translation_gap(length, low,
++			guest_address - clearance, true);
++	if (!IS_ERR_VALUE(above) && (IS_ERR_VALUE(below) ||
++	    above - guest_address <= guest_address - (below + length))) {
++		*address = above;
++		return 0;
++	}
++	if (!IS_ERR_VALUE(below)) {
++		*address = below;
++		return 0;
++	}
++	above = lkl_ext_user_translation_gap(length, guest_address,
++		min(anchor + clearance, high), true);
++	if (IS_ERR_VALUE(above))
++		above = lkl_ext_user_translation_gap(length,
++			max(guest_address - min(guest_address, clearance), low),
++			guest_address, false);
++	if (IS_ERR_VALUE(above))
++		return -ENOMEM;
++	*address = above;
++	return 0;
++}
++
+ int lkl_ext_user_reserve_translation(struct lkl_external_task *handle,
+ 	u64 guest_address, u64 length, u64 *address)
+ {
+ 	struct vm_area_struct *vma;
+ 	struct mm_struct *mm;
+-	u64 anchor;
+ 	int error;
+ 
+ 	if (!handle || !address || length < PAGE_SIZE ||
+@@ -790,42 +858,17 @@
+ 		error = -ENODEV;
+ 		goto out;
+ 	}
+-	anchor = guest_address & ~(length - 1);
+ 	error = mmap_write_lock_killable(mm);
+ 	if (error)
+ 		goto out;
+-	error = -ENOMEM;
+-	for (u32 attempt = 1; attempt <= LKL_EXT_USER_TRANSLATION_ATTEMPTS;
+-	     ++attempt) {
+-		u64 distance = LKL_EXT_USER_TRANSLATION_CLEARANCE +
+-			length * ((attempt - 1) / 2);
+-		u64 candidate;
+-
+-		if (attempt & 1) {
+-			if (anchor > LKL_EXT_USER_ADDRESS_MAX - distance ||
+-			    length - 1 > LKL_EXT_USER_ADDRESS_MAX -
+-			    (anchor + distance))
+-				continue;
+-			candidate = anchor + distance;
+-		} else {
+-			if (anchor < distance + PAGE_SIZE)
+-				continue;
+-			candidate = anchor - distance;
+-		}
+-		if (find_vma_intersection(mm, candidate, candidate + length))
+-			continue;
+-		/* Translation state is per native endpoint. A fork child must find
+-		 * fresh island addresses; CLONE_VM does not copy VMAs. */
+-		vma = _install_special_mapping(mm, candidate, length,
++	error = lkl_ext_user_translation_area(guest_address, length, address);
++	if (!error) {
++		/* Translation state is per native endpoint. A fork child must
++		 * find fresh island addresses; CLONE_VM does not copy VMAs. */
++		vma = _install_special_mapping(mm, *address, length,
+ 			VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP,
+ 			&lkl_ext_user_translation_mapping);
+-		if (IS_ERR(vma)) {
+-			error = PTR_ERR(vma);
+-			break;
+-		}
+-		*address = candidate;
+-		error = 0;
+-		break;
++		error = IS_ERR(vma) ? PTR_ERR(vma) : 0;
+ 	}
+ 	mmap_write_unlock(mm);
+ out:

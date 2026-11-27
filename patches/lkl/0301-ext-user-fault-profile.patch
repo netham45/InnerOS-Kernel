@@ -1,0 +1,169 @@
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index b41dd1e..dfdea4a 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -123,6 +123,7 @@ LKL_ENTRY_POINTS += \
+ 	lkl_ext_user_fetch_instruction \
+ 	lkl_ext_user_copy_from_task lkl_ext_user_page_backing \
+ 	lkl_ext_user_uaccess_profile_snapshot \
++	lkl_ext_user_fault_profile_snapshot \
+ 	lkl_ext_user_page_state lkl_ext_user_vma_snapshot \
+ 	lkl_ext_user_stack_window \
+ 	lkl_ext_user_take_lifecycle lkl_ext_user_lifecycle_started \
+diff --git a/arch/lkl/include/asm/ext_user.h b/arch/lkl/include/asm/ext_user.h
+index 8ab82f6..834aebc 100644
+--- a/arch/lkl/include/asm/ext_user.h
++++ b/arch/lkl/include/asm/ext_user.h
+@@ -219,6 +219,25 @@ long lkl_ext_user_syscall_fused(struct lkl_external_task *task,
+ u64 lkl_ext_user_uaccess_generation(struct mm_struct *mm);
+ void lkl_ext_user_uaccess_reset(void);
+ int lkl_ext_user_uaccess_profile_snapshot(u64 *bytes, u64 *pages);
++
++/* Cumulative native page-fault service accounting, TSC cycles. Counters are
++ * updated with the CPU lease held (wait is added right after acquisition), so
++ * a snapshot taken without the lease may span one in-flight fault. */
++struct lkl_ext_user_fault_profile {
++	u64 calls;		/* lkl_ext_user_page_fault{,_retry} entries */
++	u64 wait_cycles;	/* entry -> CPU lease held (queueing) */
++	u64 lease_cycles;	/* lease held, whole fault */
++	u64 mm_fault_cycles;	/* handle_mm_fault total */
++	u64 major_calls;	/* handle_mm_fault returned VM_FAULT_MAJOR */
++	u64 major_cycles;	/*   cycles of those handle_mm_fault calls */
++	u64 file_calls;		/* file-backed vma (any fault) */
++	u64 write_calls;	/* write faults */
++	u64 retries;		/* VM_FAULT_RETRY loops */
++	u64 project_calls;	/* project_fault_page invocations */
++	u64 project_cycles;	/* project_fault_page total (native apply) */
++	u64 max_lease_cycles;
++};
++int lkl_ext_user_fault_profile_snapshot(struct lkl_ext_user_fault_profile *out);
+ long lkl_ext_user_strncpy_from_user(char *dst, const char __user *src,
+ 				    long count);
+ long lkl_ext_user_strnlen_user(const char __user *src, long count);
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+index 6097d98..90302ef 100644
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -4944,6 +4944,24 @@ out:
+ 	return error;
+ }
+ 
++static struct lkl_ext_user_fault_profile lkl_fault_profile;
++
++static __always_inline u64 lkl_fault_tsc(void)
++{
++	u32 low, high;
++
++	asm volatile("rdtsc" : "=a" (low), "=d" (high));
++	return ((u64)high << 32) | low;
++}
++
++int lkl_ext_user_fault_profile_snapshot(struct lkl_ext_user_fault_profile *out)
++{
++	if (!out)
++		return -EINVAL;
++	*out = lkl_fault_profile;
++	return 0;
++}
++
+ static long lkl_ext_user_page_fault_common(struct lkl_external_task *task,
+ 	u64 address, u32 error_code, struct lkl_ext_user_regs *regs,
+ 	bool native_retry)
+@@ -4957,15 +4975,22 @@ static long lkl_ext_user_page_fault_common(struct lkl_external_task *task,
+ 	int signal_code = SEGV_MAPERR;
+ 	u32 signal_error_code = error_code & ~LKL_EXT_USER_PF_PRESENT;
+ 	int error;
++	u64 fault_entry, fault_lease = 0;
+ 	const char *fault_stage = "pre_fault";
+ 
+ 	if (!task || !regs || error_code & ~(LKL_EXT_USER_PF_PRESENT |
+ 	    LKL_EXT_USER_PF_WRITE | LKL_EXT_USER_PF_USER |
+ 	    LKL_EXT_USER_PF_RESERVED | LKL_EXT_USER_PF_INSTRUCTION))
+ 		return -EINVAL;
++	fault_entry = lkl_fault_tsc();
+ 	error = lkl_ext_user_begin(task);
+ 	if (error < 0)
+ 		return error;
++	fault_lease = lkl_fault_tsc();
++	lkl_fault_profile.calls++;
++	lkl_fault_profile.wait_cycles += fault_lease - fault_entry;
++	if (error_code & LKL_EXT_USER_PF_WRITE)
++		lkl_fault_profile.write_calls++;
+ 	linux_task = lkl_ext_user_task_struct(task);
+ 	if (!linux_task || linux_task != current || !current->mm) {
+ 		result = -EPERM;
+@@ -5020,7 +5045,24 @@ retry:
+ 	    !(vma->vm_flags & (VM_READ | VM_EXEC)))
+ 		goto bad_area;
+ 	mm->context.ext_user->fault_rehome_deferrable = true;
+-	fault = handle_mm_fault(vma, address & PAGE_MASK, fault_flags, NULL);
++	{
++		/* mmap_lock may be dropped on return: read vma before. */
++		bool file_backed = vma->vm_file != NULL;
++		u64 mm_start = lkl_fault_tsc(), mm_cycles;
++
++		fault = handle_mm_fault(vma, address & PAGE_MASK, fault_flags,
++					NULL);
++		mm_cycles = lkl_fault_tsc() - mm_start;
++		lkl_fault_profile.mm_fault_cycles += mm_cycles;
++		if (file_backed)
++			lkl_fault_profile.file_calls++;
++		if (fault & VM_FAULT_MAJOR) {
++			lkl_fault_profile.major_calls++;
++			lkl_fault_profile.major_cycles += mm_cycles;
++		}
++		if (fault & VM_FAULT_RETRY)
++			lkl_fault_profile.retries++;
++	}
+ 	mm->context.ext_user->fault_rehome_deferrable = false;
+ 	if (fault & VM_FAULT_LKL_REHOME) {
+ 		mmap_read_unlock(mm);
+@@ -5061,7 +5103,14 @@ retry:
+ 	mmap_read_unlock(mm);
+ project:
+ 	fault_stage = "project_fault_page";
+-	error = lkl_ext_user_project_fault_page(mm, address);
++	{
++		u64 project_start = lkl_fault_tsc();
++
++		error = lkl_ext_user_project_fault_page(mm, address);
++		lkl_fault_profile.project_calls++;
++		lkl_fault_profile.project_cycles +=
++			lkl_fault_tsc() - project_start;
++	}
+ 	if ((error == LKL_EXT_USER_PFN_OUTSIDE_RAM ||
+ 	     error == -EOPNOTSUPP) &&
+ 	    !mm->context.ext_user->failed)
+@@ -5085,6 +5134,13 @@ bad_area_unlocked:
+ 		lkl_ext_user_fault_signal(task, SIGSEGV, signal_code, address,
+ 			signal_error_code);
+ out_cpu:
++	{
++		u64 lease_cycles = lkl_fault_tsc() - fault_lease;
++
++		lkl_fault_profile.lease_cycles += lease_cycles;
++		if (lease_cycles > lkl_fault_profile.max_lease_cycles)
++			lkl_fault_profile.max_lease_cycles = lease_cycles;
++	}
+ 	if (mm && mm->context.ext_user) {
+ 		mm->context.ext_user->fault_rehome_deferrable = false;
+ 		mm->context.ext_user->fault_rehome_authorized = false;
+diff --git a/tools/lkl/include/lkl_external_task.h b/tools/lkl/include/lkl_external_task.h
+index 7b2d23a..2fa0907 100644
+--- a/tools/lkl/include/lkl_external_task.h
++++ b/tools/lkl/include/lkl_external_task.h
+@@ -42,6 +42,14 @@ int lkl_sched_profile_snapshot(struct lkl_sched_profile *profile);
+  * LKL CPU; returns -LKL_EOPNOTSUPP for non-profile kernel builds. */
+ int lkl_ext_user_uaccess_profile_snapshot(uint64_t *bytes, uint64_t *pages);
+ 
++/* Native page-fault service accounting in TSC cycles (see the kernel struct). */
++struct lkl_ext_user_fault_profile {
++	uint64_t calls, wait_cycles, lease_cycles, mm_fault_cycles;
++	uint64_t major_calls, major_cycles, file_calls, write_calls, retries;
++	uint64_t project_calls, project_cycles, max_lease_cycles;
++};
++int lkl_ext_user_fault_profile_snapshot(struct lkl_ext_user_fault_profile *out);
++
+ /*
+  * Canonical, non-executable MAP_SHARED capabilities, not guest addresses.
+  * fd is authoritative in the bound task; -1 creates shared anonymous shmem

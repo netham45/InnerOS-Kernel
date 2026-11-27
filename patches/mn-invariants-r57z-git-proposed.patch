@@ -1,0 +1,288 @@
+diff --git a/baseline/host/freebsd/worker.c b/updated/host/freebsd/worker.c
+index e75b749b..90ca6fc9 100644
+--- a/baseline/host/freebsd/worker.c
++++ b/updated/host/freebsd/worker.c
+@@ -696,6 +696,12 @@ struct worker_vm {
+     uint64_t shared_pin_stops, shared_pin_pages, shared_revocations;
+     _Atomic uint64_t shared_generation;
+     atomic_bool containment_needed;
++#if PS5_MN_INVARIANTS
++    atomic_uint mn_invariant_state; /* 0=none, 1=writing, 2=ready, 3=logged */
++    unsigned mn_invariant_id;
++    uint64_t mn_invariant_mm, mn_invariant_generation;
++    const char *mn_invariant_stage;
++#endif
+     _Atomic uint64_t resident_generation;
+     int backing_fd;
+     /* Root control prefix and backing survive the root LWP until VM teardown. */
+@@ -6016,8 +6022,18 @@ release_worker(struct guest_worker *worker)
+      * a claim; the census check still protects its live member mappings. */
+     pthread_mutex_lock(&census_workers_lock);
+     if (atomic_load_explicit(&worker->barrier_member_pins,
+-        memory_order_acquire) != 0)
++        memory_order_acquire) != 0) {
++#if PS5_MN_INVARIANTS
++        /* Keep the pinned member alive; only its mm is contained. */
++        guest_worker_mn_invariant_violation(worker, 4,
++            worker->resume_generation, "release_pinned_member");
++        pthread_mutex_unlock(&census_workers_lock);
++        guest_worker_mn_invariant_emit(worker);
++        return;
++#else
+         worker_invariant_abort(worker, "destroy_pinned_vm_member");
++#endif
++    }
+     struct guest_worker **member = &worker->vm->members;
+     while (*member != NULL && *member != worker)
+         member = &(*member)->vm_next;
+@@ -6398,6 +6414,9 @@ spawn_worker(const char *runner, const char *elf,
+     atomic_init(&worker->vm->native_abort_snapshot_pid, 0);
+     atomic_init(&worker->vm->native_exit_requested, false);
+     atomic_init(&worker->vm->native_exit_requested_code, 0);
++#if PS5_MN_INVARIANTS
++    atomic_init(&worker->vm->mn_invariant_state, 0);
++#endif
+ #ifdef __PROSPERO__
+     atomic_init(&worker->vm->jit_validation_state, 0);
+ #endif
+@@ -6898,6 +6917,9 @@ spawn_external(const char *runner, FILE *trace, struct guest_worker **out,
+     atomic_init(&worker->vm->native_abort_snapshot_pid, 0);
+     atomic_init(&worker->vm->native_exit_requested, false);
+     atomic_init(&worker->vm->native_exit_requested_code, 0);
++#if PS5_MN_INVARIANTS
++    atomic_init(&worker->vm->mn_invariant_state, 0);
++#endif
+ #ifdef __PROSPERO__
+     atomic_init(&worker->vm->jit_validation_state, 0);
+ #endif
+@@ -9776,14 +9798,22 @@ worker_vm_island_reply_begin(struct guest_worker *worker, uint64_t kind,
+ }
+ 
+ static int
+-worker_vm_island_reply_end(struct worker_vm *vm)
++worker_vm_island_reply_end(struct guest_worker *worker)
+ {
++    struct worker_vm *vm = worker->vm;
+     bool last_reply;
+ 
+     if (pthread_mutex_lock(&vm->projection_scratch_lock) != 0)
+         return (-GUEST_EIO);
+     if (vm->island_replies_inflight == 0) {
++#if PS5_MN_INVARIANTS
++        guest_worker_mn_invariant_violation(worker, 3,
++            vm->maintenance.generation, "island_double_reply");
++#endif
+         pthread_mutex_unlock(&vm->projection_scratch_lock);
++#if PS5_MN_INVARIANTS
++        guest_worker_mn_invariant_emit(worker);
++#endif
+         return (-GUEST_EIO);
+     }
+     vm->island_replies_inflight--;
+@@ -9907,6 +9937,11 @@ control_maintenance_event(struct guest_worker *worker, uint64_t kind,
+                     break;
+                 }
+                 if (worker_vm_barrier_eligible_locked(vm)) {
++#if PS5_MN_INVARIANTS
++                    if (vm->maintenance.owner != NULL)
++                        guest_worker_mn_invariant_violation(worker, 1,
++                            generation, "second_maintenance_owner");
++#endif
+                     granted = worker_maintenance_grant(&vm->maintenance,
+                         worker, generation);
+                     if (granted) {
+@@ -9929,6 +9964,9 @@ control_maintenance_event(struct guest_worker *worker, uint64_t kind,
+                             (uintptr_t)pthread_self(), memory_order_release);
+                     }
+                     pthread_mutex_unlock(&vm->projection_scratch_lock);
++#if PS5_MN_INVARIANTS
++                    guest_worker_mn_invariant_emit(worker);
++#endif
+                     result = granted ? 0 : -GUEST_EIO;
+                     break;
+                 }
+@@ -10429,7 +10467,7 @@ worker_lkl_island_reply_locked(struct guest_worker *worker,
+ #endif
+     if (admitted != 0 || !worker->live ||
+         worker->resume_generation != generation) {
+-        if (admitted == 0 && worker_vm_island_reply_end(vm) != 0)
++        if (admitted == 0 && worker_vm_island_reply_end(worker) != 0)
+             worker_invariant_abort(worker, "island_reply_gate_undo_failed");
+         if (worker->lkl_handoff_enabled && worker->live &&
+             worker->resume_generation == generation &&
+@@ -10447,7 +10485,7 @@ worker_lkl_island_reply_locked(struct guest_worker *worker,
+     }
+     if (worker->lkl_handoff_enabled && result != 0 &&
+         kind != RUNNER_ISLAND_RELEASE) {
+-        if (worker_vm_island_reply_end(vm) != 0)
++        if (worker_vm_island_reply_end(worker) != 0)
+             worker_invariant_abort(worker, "island_reply_gate_rollback_failed");
+         return (worker_lkl_island_rollback_locked(worker,
+             address, length, result, true, false));
+@@ -10459,7 +10497,7 @@ worker_lkl_island_reply_locked(struct guest_worker *worker,
+     int replied = freebsd_control_island_reply(&worker->control, address,
+         result, grant_generation, WORKER_BOOT_TIMEOUT_MS);
+     if (replied == 0) {
+-        if (worker_vm_island_reply_end(vm) != 0)
++        if (worker_vm_island_reply_end(worker) != 0)
+             worker_invariant_abort(worker, "island_reply_gate_release_failed");
+     } else {
+         /* A failed transport call may still have queued a late reply. Keep
+@@ -12889,6 +12927,16 @@ worker_set_cpu_state(struct guest_worker *worker, uint64_t lwp_id,
+     current_fxsave = old_state.fxsave;
+     current_fxsave.reserved0 = 0;
+     memset(current_fxsave.reserved1, 0, sizeof(current_fxsave.reserved1));
++#if PS5_MN_INVARIANTS
++    if (worker->external_user &&
++        atomic_load_explicit(&worker->vm->projection_invalidation_depth,
++        memory_order_acquire) != 0) {
++        guest_worker_mn_invariant_violation(worker, 5,
++            worker->resume_generation, "redirect_validate");
++        guest_worker_mn_invariant_emit(worker);
++        return (-GUEST_EIO);
++    }
++#endif
+     if (!worker_valid_cpu_state(worker, state, &current_fxsave) ||
+         (entry_lwp != NULL && preserve_entry &&
+         state->rip != entry_lwp->instruction_pc))
+@@ -12920,6 +12968,16 @@ worker_set_cpu_state(struct guest_worker *worker, uint64_t lwp_id,
+             return (result);
+         }
+     }
++#if PS5_MN_INVARIANTS
++    if (worker->external_user &&
++        atomic_load_explicit(&worker->vm->projection_invalidation_depth,
++        memory_order_acquire) != 0) {
++        guest_worker_mn_invariant_violation(worker, 5,
++            worker->resume_generation, "redirect_publish");
++        guest_worker_mn_invariant_emit(worker);
++        return (-GUEST_EIO);
++    }
++#endif
+     result = freebsd_control_set_cpu_state(&worker->control, state);
+     if (result != 0) {
+         if (worker->trace != NULL) {
+@@ -13850,6 +13908,17 @@ guest_worker_reply_lkl_handoff(struct guest_worker *worker,
+         worker_resume_unlock(worker);
+         return (-GUEST_ESTALE);
+     }
++#endif
++#if PS5_MN_INVARIANTS
++    if (!worker->lkl_handoff_deferred_release &&
++        !worker->lkl_handoff_shutdown_release &&
++        request->resume_generation != worker->resume_generation) {
++        guest_worker_mn_invariant_violation(worker, 2,
++            request->resume_generation, "stale_handoff_apply");
++        worker_resume_unlock(worker);
++        guest_worker_mn_invariant_emit(worker);
++        return (-GUEST_ESTALE);
++    }
+ #endif
+     worker->lkl_handoff_pending = false;
+     worker->lkl_handoff_taken = false;
+@@ -17090,6 +17159,55 @@ guest_worker_mincore(struct guest_worker *worker, uint64_t address,
+     return (result < 0 ? (int)result : 0);
+ }
+ 
++#if PS5_MN_INVARIANTS
++void
++guest_worker_mn_invariant_violation(struct guest_worker *worker,
++    unsigned id, uint64_t generation, const char *stage)
++{
++    struct worker_vm *vm;
++    unsigned expected = 0;
++
++    if (worker == NULL || worker->vm == NULL)
++        return;
++    vm = worker->vm;
++    if (atomic_compare_exchange_strong_explicit(&vm->mn_invariant_state,
++        &expected, 1, memory_order_acq_rel, memory_order_acquire)) {
++        vm->mn_invariant_id = id;
++        vm->mn_invariant_mm = vm->bound_mm;
++        vm->mn_invariant_generation = generation;
++        vm->mn_invariant_stage = stage;
++        atomic_store_explicit(&vm->mn_invariant_state, 2,
++            memory_order_release);
++    }
++    vm->failed = true;
++    atomic_store_explicit(&vm->containment_needed, true,
++        memory_order_release);
++}
++
++void
++guest_worker_mn_invariant_emit(struct guest_worker *worker)
++{
++    struct worker_vm *vm;
++    unsigned expected = 2;
++
++    if (worker == NULL || worker->vm == NULL || worker->trace == NULL)
++        return;
++    vm = worker->vm;
++    if (!atomic_compare_exchange_strong_explicit(&vm->mn_invariant_state,
++        &expected, 3, memory_order_acq_rel, memory_order_acquire))
++        return;
++    flockfile(worker->trace);
++    fprintf(worker->trace,
++        "{\"event\":\"mn_invariant_violation\",\"id\":%u,"
++        "\"mm\":%" PRIu64 ",\"gen\":%" PRIu64
++        ",\"stage\":\"%s\"}\n",
++        vm->mn_invariant_id, vm->mn_invariant_mm,
++        vm->mn_invariant_generation, vm->mn_invariant_stage);
++    (void)fflush(worker->trace);
++    funlockfile(worker->trace);
++}
++#endif
++
+ static void
+ worker_vm_mark_failed_at(struct guest_worker *worker, const char *stage,
+     unsigned line)
+diff --git a/baseline/include/guest_worker.h b/updated/include/guest_worker.h
+index ac24a651..a59682e4 100644
+--- a/baseline/include/guest_worker.h
++++ b/updated/include/guest_worker.h
+@@ -14,6 +14,10 @@
+ #define PS5_R57O_HOST_POISON_ORIGIN 0
+ #endif
+ 
++#ifndef PS5_MN_INVARIANTS
++#define PS5_MN_INVARIANTS 0
++#endif
++
+ #include <stddef.h>
+ #include <stdbool.h>
+ #include <stdint.h>
+@@ -609,6 +613,14 @@ int guest_worker_resume_syscall_fast(struct guest_worker *worker,
+ int guest_worker_pause(struct guest_worker *worker);
+ int guest_worker_resume(struct guest_worker *worker);
+ 
++#if PS5_MN_INVARIANTS
++/* Record a broken obligation per native mm without I/O, even under a host
++ * projection/census lock. Emit only after releasing host and LKL locks. */
++void guest_worker_mn_invariant_violation(struct guest_worker *worker,
++    unsigned id, uint64_t generation, const char *stage);
++void guest_worker_mn_invariant_emit(struct guest_worker *worker);
++#endif
++
+ /* CPU state is available for the LWP named by the current ENTRY, PAUSED, or
+  * FAULT event.  At ENTRY, RIP is the logical syscall instruction address,
+  * never the hardware RIP after its INT3.  Setting ENTRY state preserves the
+diff --git a/baseline/src/lkl/worker_process.c b/updated/src/lkl/worker_process.c
+index 469af27e..829531a8 100644
+--- a/baseline/src/lkl/worker_process.c
++++ b/updated/src/lkl/worker_process.c
+@@ -15798,6 +15798,15 @@ lkl_worker_process_run(const char *runner, const char *root_exec_path,
+                 int failure = status;
+                 bool contained = false;
+ 
++#if PS5_MN_INVARIANTS
++                if (status == -LKL_EBUSY && runtime.inline_fibers &&
++                    process->worker != NULL) {
++                    guest_worker_mn_invariant_violation(process->worker, 6,
++                        atomic_load_explicit(&process->fiber_job.generation,
++                        memory_order_acquire), runtime_stage);
++                    guest_worker_mn_invariant_emit(process->worker);
++                }
++#endif
+ #if PS5_M11_ADMISSION_STATE
+                 if (status == -LKL_EBUSY && runtime.inline_fibers &&
+                     process->fiber_job.admission_collision.origin != 0) {

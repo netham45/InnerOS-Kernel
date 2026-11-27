@@ -1,0 +1,26 @@
+{
+  "3af9040365d603b0e1ff3153fcaa5e5be8e0ad9dc1f901e3f772f5d5f3a64931": {
+    "blobs": [
+      "62b29a2cf1db2a9b80a1c5bc7b76cd6f98d28a2b89dbc12b4cf98eb5f878a327"
+    ],
+    "session": true,
+    "source_state": "8d588636fd99d6333c266a082cb47168393fcdd3d4c45f25a172e50e6a1c1127",
+    "note": "user go: session loop, 55-case blob"
+  },
+  "ea7fcb7719b459082c6559224473a445ec5b1d0261af4503e5108b043535bf54": {
+    "blobs": [
+      "0a6546861aad89e87ffbe555dcc24b6ac052db46e845f2b06de25bff887223f2"
+    ],
+    "session": true,
+    "source_state": "1cc2ff6695a8d79bff9599f8b1ff8c85713d612fb0a9408e4e9ddcfa289d303d",
+    "note": "core19 (PHASE3_LOCAL_SYNC + PHASE3_REINIT_HOLD) first install on hwgl13e; Main delegated the edit to Ps5Core"
+  },
+  "b3beac1821e62457f703cb23622339ab5eaf612abd1c441d059e2311ed566636": {
+    "blobs": [
+      "45b0930d3a7fdd50bd39026deabce442bccd34969cc2098fefe6594ec007b920"
+    ],
+    "session": true,
+    "source_state": "589ffab6067a35e7fb0d0e493a56512fd57ac614d33ed7a22f4b179b23fe9b1b",
+    "note": "core20 (core19 + PHASE3_LAYOUT_PAD): re-arm installed hwgl12 -> hwgl13g on a live boot; Main ordered"
+  }
+}

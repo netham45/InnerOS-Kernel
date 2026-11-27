@@ -1,0 +1,972 @@
+/* All FreeBSD headers and version-specific KPI adaptations stay here. */
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/proc.h>
+#include <sys/kernel.h>
+#include <sys/lock.h>
+#include <sys/mutex.h>
+#include <sys/sx.h>
+#include <sys/callout.h>
+#include <sys/signalvar.h>
+#include <sys/ucred.h>
+#include <sys/sysent.h>
+#include <sys/syscallsubr.h>
+#include <sys/kthread.h>
+#include <sys/sched.h>
+#include <sys/pcpu.h>
+#include <sys/smp.h>
+#include <sys/uio.h>
+#include <sys/malloc.h>
+#include <sys/capsicum.h>
+#include <sys/file.h>
+#include <sys/filedesc.h>
+#include <sys/socket.h>
+#include <sys/socketvar.h>
+#include <sys/mbuf.h>
+#include <sys/mman.h>
+#include <sys/event.h>
+#include <netinet/in.h>
+#include <vm/vm.h>
+#include <vm/pmap.h>
+#include <vm/vm_page.h>
+#include <vm/vm_map.h>
+#include <vm/vm_extern.h>
+#include <vm/vm_kern.h>
+#include <vm/vm_pageout.h>
+#include <sys/vmmeter.h>
+#if __FreeBSD_version >= 1400000
+#include <vm/vm_pagequeue.h>
+#endif
+#include <machine/pcb.h>
+#include <machine/frame.h>
+#include <machine/trap.h>
+#include <machine/md_var.h>
+#include <machine/sysarch.h>
+#include <machine/fpu.h>
+#include "lkl_loader.h"
+#include "lkl_pagealloc.h"
+#include "lkl_compat110.h"	/* stock FreeBSD 11.0 adapters, selected at compile time (nothing on 11.4 / 14.4) */
+
+/*
+ * Test-only native observer/failure seam (kmod/lkl_ifacetest). Defined solely
+ * when the interface-test module builds this file; lkl_loader.ko never does,
+ * and then every NF_* use below compiles to nothing, leaving the original
+ * control flow and table contents unchanged.
+ */
+#ifdef LKL_IFACETEST_NATIVE
+#include <vm/vm_param.h>
+#include "../lkl_ifacetest/iface_native_fault.h"
+#define NF_ENTER(site, cancel) \
+	iface_native_fault_enter(IFACE_NSITE_##site, (cancel))
+#define NF_DONE(site, result, pages) \
+	iface_native_fault_done(IFACE_NSITE_##site, (long)(result), (pages))
+#else
+#define NF_ENTER(site, cancel) 0
+#define NF_DONE(site, result, pages) ((void)0)
+#endif
+
+/* 11.4 kernel heap mappings use VM_PROT_ALL; M_EXEC was added later. */
+#ifndef M_EXEC
+#define M_EXEC 0
+#endif
+
+struct page_try {
+	lki_ulong npages, alignment;
+	int flags;
+};
+
+/* One NOWAIT attempt at the requested run (never blocks: see lkl_pagealloc.h). */
+static void *
+page_try_alloc(void *arg)
+{
+	struct page_try *t = arg;
+	vm_page_t first;
+
+	if (NF_ENTER(PAGE_ALLOC, ENOMEM) != 0)
+		return (NULL);
+#if __FreeBSD_version >= 1400000
+	first = vm_page_alloc_noobj_contig(t->flags, t->npages, 0,
+	    ~(vm_paddr_t)0, t->alignment, 0, VM_MEMATTR_DEFAULT);
+#else
+	first = vm_page_alloc_contig(NULL, 0, t->flags, t->npages, 0,
+	    ~(vm_paddr_t)0, t->alignment, 0, VM_MEMATTR_DEFAULT);
+#endif
+	NF_DONE(PAGE_ALLOC, first, first != NULL ? t->npages : 0);
+	return (first);
+}
+
+/* 0: a run was reclaimed (retry at once); nonzero: none could be. */
+static int
+page_try_reclaim(void *arg)
+{
+	struct page_try *t = arg;
+	int failed = 1;
+
+	if (NF_ENTER(PAGE_RECLAIM, 0) == 0) {
+#if __FreeBSD_version >= 1400000
+		failed = vm_page_reclaim_contig(t->flags, t->npages, 0,
+		    ~(vm_paddr_t)0, t->alignment, 0) != 0;
+#else
+		failed = !vm_page_reclaim_contig(t->flags, t->npages, 0,
+		    ~(vm_paddr_t)0, t->alignment, 0);
+#endif
+		NF_DONE(PAGE_RECLAIM, !failed, 0);
+	}
+	return (failed);
+}
+
+/*
+ * One bounded pause for the page daemon: a timed sleep of about 10 ms, never vm_wait()/VM_WAIT, which sleep with no timeout and no cancellation
+ * until free pages recover.  The daemon is woken explicitly first: a failed NOWAIT allocation does not wake it (14.4 vm_domain_alloc_fail only
+ * counts a deficit; the daemon wakes only when a successful allocation crosses its threshold), so without this a drained free list would be
+ * waited on while the daemon sleeps.  Nonzero aborts: a test may cancel here, before the sleep.  The ladder bounds the number of pauses
+ * (lkl_pagealloc.h).
+ */
+static int
+page_try_wait(void *arg)
+{
+#if __FreeBSD_version >= 1400000
+	u_int domain;
+#endif
+
+	(void)arg;
+	if (NF_ENTER(PAGE_WAIT, EINTR) != 0)
+		return (1);
+#if __FreeBSD_version >= 1400000
+	for (domain = 0; domain < (u_int)vm_ndomains; domain++)
+		pagedaemon_wakeup(domain);
+#else
+	pagedaemon_wakeup();
+#endif
+	pause("lklpg", MAX(1, hz / 100));
+	NF_DONE(PAGE_WAIT, 0, 0);
+	return (0);
+}
+
+#ifndef LKL_IFACETEST_NATIVE
+/* Free page count: the ladder's progress signal (is the page daemon freeing pages while it waits). */
+static unsigned long
+page_try_progress(void *arg)
+{
+	(void)arg;
+#if __FreeBSD_version >= 1400000
+	return (vm_free_count());
+#else
+	return (vm_cnt.v_free_count);
+#endif
+}
+#endif
+
+static void *
+native_page_block_alloc(lki_ulong npages, lki_ulong alignment)
+{
+	vm_page_t first, m;
+	u_long n;
+	struct page_try t;
+
+	if (npages == 0 || alignment < PAGE_SIZE || !powerof2(alignment))
+		return (NULL);
+	/*
+	 * Neither tier may use a blocking allocation: 14.4's WAITOK noobj_contig never returns NULL when the free count is healthy but fragmented
+	 * (endless retry), and 11's allocator neither waits nor reclaims.  Both run the bounded NOWAIT -> reclaim -> wait ladder, which matches
+	 * kmem_alloc_contig(M_WAITOK).  Keep the requested physical extent and alignment; the caller owns the smaller-run fallback.
+	 */
+	t.npages = npages;
+	t.alignment = alignment;
+	t.flags = VM_ALLOC_WIRED | VM_ALLOC_ZERO;
+#if __FreeBSD_version >= 1400000
+	t.flags |= VM_ALLOC_NOWAIT;
+#else
+	t.flags |= VM_ALLOC_NOOBJ | VM_ALLOC_NOBUSY | VM_ALLOC_NOWAIT;
+#endif
+#ifdef LKL_IFACETEST_NATIVE
+	/* The fixtures count exact attempts (quick retries only); the patience phase is exercised by the host model and the page-cache VM proof. */
+	first = lkl_page_ladder(&t, page_try_alloc, page_try_reclaim, page_try_wait, NULL);
+#else
+	/*
+	 * Patience only for a single page: it is the last rung of the caller's fallback (host_mem.c ram_single_group), so a failure there fails BOOT.  A larger run
+	 * has a smaller-run fallback and must fail fast, not spend a second waiting for contiguity the page daemon cannot create.
+	 */
+	first = lkl_page_ladder(&t, page_try_alloc, page_try_reclaim, page_try_wait, npages == 1 ? page_try_progress : NULL);
+#endif
+	if (first == NULL)
+		return (NULL);
+	for (n = 0; n < npages; n++) {
+		m = PHYS_TO_VM_PAGE(VM_PAGE_TO_PHYS(first) + n * PAGE_SIZE);
+		if ((m->flags & PG_ZERO) == 0)
+			pmap_zero_page(m);
+	}
+	return (first);
+}
+
+#ifdef LKL_IFACETEST_NATIVE
+/* Wire state observed at the release boundary, before the page is unwired. */
+static u_long
+native_page_wired(vm_page_t m)
+{
+#if __FreeBSD_version >= 1400000
+	return (vm_page_wired(m) ? 1 : 0);
+#else
+	return (m->wire_count > 0 ? 1 : 0);
+#endif
+}
+#endif
+
+static void
+native_page_block_free(void *block, lki_ulong npages)
+{
+	vm_page_t first = block, m;
+	vm_paddr_t pa = VM_PAGE_TO_PHYS(first);
+	u_long n;
+#ifdef LKL_IFACETEST_NATIVE
+	u_long wired = 0;
+#endif
+
+	/* A test may defer the release; the extent then stays owned. */
+	if (NF_ENTER(PAGE_FREE, 0) != 0)
+		return;
+	for (n = 0; n < npages; n++) {
+		m = PHYS_TO_VM_PAGE(pa + n * PAGE_SIZE);
+#ifdef LKL_IFACETEST_NATIVE
+		wired += native_page_wired(m);
+#endif
+#if __FreeBSD_version >= 1400000
+		(void)vm_page_unwire_noq(m);
+#else
+		vm_page_lock(m);
+		vm_page_unwire(m, PQ_NONE);
+		vm_page_unlock(m);
+#endif
+		vm_page_free(m);
+	}
+	NF_DONE(PAGE_FREE, wired, npages);
+}
+
+
+static void native_critical_enter(void) { critical_enter(); }
+static void native_critical_exit(void) { critical_exit(); }
+
+/* May the calling thread be abandoned from the middle of Linux code (core DEAD unwind of a lease holder)?  See lkl_kimports.h thread_unwind_safe. */
+static int
+native_thread_unwind_safe(void)
+{
+	struct thread *td = curthread;
+
+	return (td->td_critnest == 0 && td->td_md.md_spinlock_count == 0 && td->td_pinned == 0 &&
+	    td->td_intr_nesting_level == 0);
+}
+
+/*
+ * Overwrite entries [start, start+num) of td's process LDT (see lkl_kimports.h ldt_set).  amd64_set_ldt() has the same signature on 11.4 and 14.4,
+ * takes the descriptors from KERNEL memory (the sysarch wrapper copied them in) and edits them in place (a system-null entry gets its present bit
+ * cleared), so the caller's array is copied first.  An explicit start (never LDT_AUTO_ALLOC) accepts any num.
+ */
+static int
+native_ldt_set(void *tdp, lkl_u32 start, lkl_u32 num, const lkl_u64 *descs)
+{
+	struct thread *td = tdp;
+	struct i386_ldt_args args;
+	struct user_segment_descriptor *copy;
+	lkl_u32 i;
+	int error;
+
+	if (num == 0 || num > 8192 || start > 8192)
+		return (EINVAL);
+	copy = malloc(num * sizeof(*copy), M_LKL, M_WAITOK);
+	for (i = 0; i < num; i++)
+		((lkl_u64 *)copy)[i] = descs[i];
+	args.start = start;
+	args.descs = NULL;
+	args.num = num;
+	error = amd64_set_ldt(td, &args, copy);
+	free(copy, M_LKL);
+	return (error);
+}
+
+/* sys/amd64/amd64/sys_machdep.c (both tiers): the native LDT size, a read-only boot tunable. */
+extern int max_ldt_segment;
+
+/* The C handler of the `int $0x80` stub (amd64 ia32 compat, GENERIC on both tiers); only its address is used (lkl_kimports.h ia32_syscall). */
+void ia32_syscall(struct trapframe *frame);
+
+/* sys/amd64/amd64/sys_machdep.c: the i386 TLS-base GDT updates (lkl_kimports.h update_gdt_fsbase / update_gdt_gsbase), global text on 14.4, 11.4 and 11.0.  Weak: a
+ * kernel without them leaves the (optional) imports NULL, the i386 TLS base is then reported unavailable, and the module still loads. */
+extern void update_gdt_fsbase(struct thread *td, u_int base) __attribute__((weak));   /* u_int == the native uint32_t */
+extern void update_gdt_gsbase(struct thread *td, u_int base) __attribute__((weak));
+
+/* FreeBSD 14 no longer takes an arena in kmem_malloc/kmem_free. */
+static lkl_u64
+native_kmem_malloc(void *arena, lkl_u64 size, int flags)
+{
+#if __FreeBSD_version >= 1400000
+	(void)arena;
+	return ((uintptr_t)kmem_malloc(size, flags));
+#else
+	return (kmem_malloc(arena, size, flags));
+#endif
+}
+
+static void
+native_kmem_free(void *arena, lkl_u64 addr, lkl_u64 size)
+{
+#if __FreeBSD_version >= 1400000
+	(void)arena;
+	kmem_free((void *)(uintptr_t)addr, size);
+#else
+	kmem_free(arena, addr, size);
+#endif
+}
+
+static void *native_phys_to_page(lkl_u64 pa) { return (PHYS_TO_VM_PAGE(pa)); }
+
+/* 14's plain malloc rejects M_EXEC and small UMA objects remain NX. */
+void *
+lkl_native_malloc(size_t size, struct malloc_type *type, int flags)
+{
+#if __FreeBSD_version >= 1400000
+	if ((flags & M_EXEC) != 0)
+		return (malloc_exec(size, type, flags));
+#endif
+	return (malloc(size, type, flags));
+}
+
+/* copyin/copyout are IFUNCs on 14; their addresses are not data relocations. */
+static int native_copyin(const void *u, void *k, lki_ulong n)
+{
+	return (copyin(u, k, n));
+}
+static int native_copyout(const void *k, void *u, lki_ulong n)
+{
+	return (copyout(k, u, n));
+}
+
+static int
+native_copyinstr(const void *u, void *k, lki_ulong n, lki_ulong *done)
+{
+	return (copyinstr(u, k, n, done));
+}
+
+static int
+native_fdrop(void *file, void *td)
+{
+	return (fdrop((struct file *)file, (struct thread *)td));
+}
+
+static int
+native_fget(void *td, int fd, const void *rights, void **file)
+{
+	cap_rights_t empty;
+
+	if (rights == NULL) {
+		cap_rights_init(&empty);
+		rights = &empty;
+	}
+#if __FreeBSD_version >= 1400000
+	return (fget(td, fd, rights, (struct file **)file));
+#else
+	/* 11's rights-checking API predates the const qualifier. */
+	return (fget(td, fd, __DECONST(cap_rights_t *, rights), (struct file **)file));
+#endif
+}
+
+/*
+ * lkl_kimports.h shm_file_info: the size and write access of a DTYPE_SHM file, the two facts the shared-memory window needs.  `struct file` and `struct shmfd`
+ * (sys/file.h, sys/mman.h) differ between the tiers, so the offsets stay here and no KABI field exists for them.  Nothing is written on EINVAL.  shm_size is
+ * an aligned 64-bit load without the object lock, as in the native shm_map readers: a concurrent ftruncate yields the old or the new size.
+ */
+static int
+native_shm_file_info(void *file, lkl_u64 *size, lkl_u32 *flags)
+{
+	struct file *fp = file;
+
+	if (fp->f_type != DTYPE_SHM)
+		return (EINVAL);
+	*size = (lkl_u64)((struct shmfd *)fp->f_data)->shm_size;
+	*flags = (fp->f_flag & FWRITE) != 0 ? 1u : 0u;
+	return (0);
+}
+
+/*
+ * shm_create (memfd objects): an anonymous read-write DTYPE_SHM object in td's process, its descriptor in *fdp.  SHM_ANON admits only O_RDWR (and
+ * O_CLOEXEC).  The descriptor number is in td_retval[0] after the call on every tier; no td layout enters the KABI.
+ */
+static int
+native_shm_create(void *tdp, int *fdp)
+{
+	struct thread *td = tdp;
+	int error;
+
+#if __FreeBSD_version >= 1300000
+	error = kern_shm_open2(td, SHM_ANON, O_RDWR, 0600, 0, NULL, NULL);
+#else
+	error = kern_shm_open(td, SHM_ANON, O_RDWR, 0600, NULL);
+#endif
+	if (error == 0)
+		*fdp = td->td_retval[0];
+	return (error);
+}
+
+/*
+ * kq_op (lkl_kimports.h): the GPU doorbell's kqueue, behind one thunk so that no struct kevent / kevent_copyops / kern_kevent difference reaches the core.  Every operation
+ * is a kern_kevent / kern_kqueue call on the CALLING thread (td must be curthread: the kernel sleeps and takes the descriptor table of curthread).  Kernel-space
+ * change and event lists go through the kevent_copyops callbacks, the per-call state lives on the caller's stack, so several threads may ADD / DEL / WAKE the same
+ * kqueue while one sits in WAIT.  Returns >= 0 (descriptor, 0, or the number of events) or a NEGATED FreeBSD errno; ERESTART is reported as EINTR (the core retries).
+ */
+struct kq_state {
+	struct kevent *changes;		/* kernel-space changes still to hand to kern_kevent */
+	int nchanges;
+	struct lkl_kq_event *ready;	/* kernel-space event records filled by k_copyout */
+	int nready, stored;
+};
+
+static int
+kq_copyin(void *arg, struct kevent *kevp, int count)
+{
+	struct kq_state *s = arg;
+	int n;
+
+	if (count > s->nchanges)
+		return (EINVAL);
+	for (n = 0; n < count; n++)
+		kevp[n] = s->changes[n];
+	s->changes += count;
+	s->nchanges -= count;
+	return (0);
+}
+
+static int
+kq_copyout(void *arg, struct kevent *kevp, int count)
+{
+	struct kq_state *s = arg;
+	int n;
+
+	for (n = 0; n < count; n++) {
+		if (kevp[n].filter == EVFILT_USER)
+			continue;	/* the wake-up: consumed, counts for nothing */
+		if (s->stored >= s->nready)
+			continue;	/* cannot happen: kern_kevent was asked for nready events */
+		s->ready[s->stored].udata = kevp[n].udata;
+		s->ready[s->stored].data = (lkl_s64)kevp[n].data;
+		s->ready[s->stored].flags = ((kevp[n].flags & EV_EOF) != 0 ? LKL_KQ_EV_EOF : 0) | ((kevp[n].flags & EV_ERROR) != 0 ? LKL_KQ_EV_ERROR : 0);
+		s->ready[s->stored].pad = 0;
+		s->stored++;
+	}
+	return (0);
+}
+
+static int
+kq_run(struct thread *td, int kqfd, struct kevent *changes, int nchanges, struct lkl_kq_event *ready, int nready, const struct timespec *tsp)
+{
+	struct kq_state state = { .changes = changes, .nchanges = nchanges, .ready = ready, .nready = nready, .stored = 0 };
+	struct kevent_copyops ops = { .arg = &state, .k_copyout = kq_copyout, .k_copyin = kq_copyin };
+	int error;
+
+#if __FreeBSD_version >= 1200000
+	ops.kevent_size = sizeof(struct kevent);
+#endif
+	error = kern_kevent(td, kqfd, nchanges, nready, &ops, tsp);
+	if (error == ERESTART)
+		error = EINTR;
+	if (error != 0)
+		return (-error);
+	return (state.stored);
+}
+
+static int
+kq_change(struct thread *td, int kqfd, uintptr_t ident, short filter, u_short flags, u_int fflags, void *udata)
+{
+	struct kevent kev;
+	int error;
+
+	memset(&kev, 0, sizeof(kev));
+	kev.ident = ident;
+	kev.filter = filter;
+	kev.flags = flags;
+	kev.fflags = fflags;
+	kev.udata = udata;
+	/* No room for events: a failed registration is returned as the errno instead of an EV_ERROR record. */
+	error = kq_run(td, kqfd, &kev, 1, NULL, 0, NULL);
+	return (error);
+}
+
+static int
+native_kq_op(void *tdp, int op, int kqfd, int fd, void *udata, struct lkl_kq_event *ready, int nready, int timeout_ms)
+{
+	struct thread *td = tdp;
+	struct timespec ts;
+	int error, kq;
+
+	if (td != curthread)
+		return (-EINVAL);
+	switch (op) {
+	case LKL_KQ_CREATE:
+		error = kern_kqueue(td, 0, NULL);
+		if (error != 0)
+			return (-error);
+		kq = (int)td->td_retval[0];
+		error = kq_change(td, kq, LKL_KQ_WAKE_IDENT, EVFILT_USER, EV_ADD | EV_CLEAR, 0, NULL);
+		if (error != 0) {
+			(void)kern_close(td, kq);
+			return (error);
+		}
+		return (kq);
+	case LKL_KQ_ADD_READ_ONESHOT:
+		return (kq_change(td, kqfd, (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_ONESHOT, 0, udata));
+	case LKL_KQ_DEL:
+		error = kq_change(td, kqfd, (uintptr_t)fd, EVFILT_READ, EV_DELETE, 0, NULL);
+		return (error == -ENOENT ? 0 : error);
+	case LKL_KQ_WAIT:
+		if (ready == NULL || nready <= 0)
+			return (-EINVAL);
+		if (timeout_ms >= 0) {
+			ts.tv_sec = timeout_ms / 1000;
+			ts.tv_nsec = (long)(timeout_ms % 1000) * 1000000L;
+		}
+		return (kq_run(td, kqfd, NULL, 0, ready, nready, timeout_ms >= 0 ? &ts : NULL));
+	case LKL_KQ_WAKE:
+		error = kq_change(td, kqfd, LKL_KQ_WAKE_IDENT, EVFILT_USER, 0, NOTE_TRIGGER, NULL);
+		return (error);
+	default:
+		return (-EINVAL);
+	}
+}
+
+static void
+native_free_soname(void *address)
+{
+	free(address, M_SONAME);
+}
+
+/*
+ * soupcall_set, soupcall_clear and solisten_upcall_set are KPI calls whose CALLER holds the socket-buffer (listener: so_lock) mutex; INVARIANTS kernels assert it (14.4
+ * SOCK_BUF_LOCK_ASSERT / SOLISTEN_LOCK_ASSERT, 11.x SOCKBUF_LOCK_ASSERT: the 14m MEMGUARD kernel panicked "mutex so_rcv not owned" in the first Ubuntu boot with a network
+ * device).  The core never holds a native socket lock (its upcall runs under the buffer lock but only raises an irq), so these thunks take it around the native call.
+ */
+static void
+native_soupcall_set(void *socket, int which, int (*callback)(void *, void *, int), void *arg)
+{
+	struct socket *so = socket;
+
+#if __FreeBSD_version >= 1400000
+	if (which == SO_RCV)
+		SOCK_RECVBUF_LOCK(so);
+	else
+		SOCK_SENDBUF_LOCK(so);
+	soupcall_set(so, (sb_which)which, (int (*)(struct socket *, void *, int))callback, arg);
+	if (which == SO_RCV)
+		SOCK_RECVBUF_UNLOCK(so);
+	else
+		SOCK_SENDBUF_UNLOCK(so);
+#else
+	struct sockbuf *sb = which == SO_RCV ? &so->so_rcv : &so->so_snd;
+
+	SOCKBUF_LOCK(sb);
+	soupcall_set(so, which, (int (*)(struct socket *, void *, int))callback, arg);
+	SOCKBUF_UNLOCK(sb);
+#endif
+}
+
+static void
+native_soupcall_clear(void *socket, int which)
+{
+	struct socket *so = socket;
+
+#if __FreeBSD_version >= 1400000
+	if (which == SO_RCV)
+		SOCK_RECVBUF_LOCK(so);
+	else
+		SOCK_SENDBUF_LOCK(so);
+	soupcall_clear(so, (sb_which)which);
+	if (which == SO_RCV)
+		SOCK_RECVBUF_UNLOCK(so);
+	else
+		SOCK_SENDBUF_UNLOCK(so);
+#else
+	struct sockbuf *sb = which == SO_RCV ? &so->so_rcv : &so->so_snd;
+
+	SOCKBUF_LOCK(sb);
+	soupcall_clear(so, which);
+	SOCKBUF_UNLOCK(sb);
+#endif
+}
+
+static void
+native_solisten_upcall_set(void *socket,
+    int (*callback)(void *, void *, int), void *arg)
+{
+	struct socket *so = socket;
+
+#if __FreeBSD_version >= 1400000
+	SOLISTEN_LOCK(so);
+	solisten_upcall_set(so, (int (*)(struct socket *, void *, int))callback, arg);
+	SOLISTEN_UNLOCK(so);
+#else
+	SOCKBUF_LOCK(&so->so_rcv);
+	if (callback != NULL)
+		soupcall_set(so, SO_RCV,
+		    (int (*)(struct socket *, void *, int))callback, arg);
+	else
+		soupcall_clear(so, SO_RCV);
+	SOCKBUF_UNLOCK(&so->so_rcv);
+#endif
+}
+
+/* The caller owns a stopped fork child and holds no native locks. */
+static int
+native_endpoint_cred_set(void *process, void *thread, void *credential)
+{
+	struct proc *p = process;
+	struct thread *td = thread;
+	struct ucred *newcred = credential, *oldcred;
+#if __FreeBSD_version < 1400000
+	struct ucred *oldthreadcred;
+#endif
+
+	PROC_LOCK(p);
+#if __FreeBSD_version >= 1400000
+	oldcred = p->p_ucred;
+	proc_set_cred(p, crhold(newcred));
+	crcowfree(td);
+	td->td_realucred = crcowget(p->p_ucred);
+	td->td_ucred = td->td_realucred;
+#else
+	oldcred = proc_set_cred(p, crhold(newcred));
+	oldthreadcred = td->td_ucred;
+	td->td_ucred = crhold(p->p_ucred);
+#endif
+	PROC_UNLOCK(p);
+#if __FreeBSD_version < 1400000
+	crfree(oldthreadcred);
+#endif
+	crfree(oldcred);
+	return (0);
+}
+
+#ifdef LKL_IFACETEST_NATIVE
+/*
+ * Failure-boundary wrappers: same signature and same real KPI as the
+ * production binding. An injected or cancelled entry withholds the KPI call
+ * and returns the ordinary error of its contract; native success is never
+ * synthesized. The raw thread_alloc/kern_thr_alloc wrappers are independent:
+ * kern_thr_alloc's internal thread_alloc does not pass through the former.
+ */
+static int
+native_vmspace_exec(struct proc *p, vm_offset_t minuser, vm_offset_t maxuser)
+{
+	int error;
+
+	error = NF_ENTER(VMSPACE_EXEC, EINTR);
+	if (error != 0)
+		return (error);
+	error = vmspace_exec(p, minuser, maxuser);
+	NF_DONE(VMSPACE_EXEC, error, 0);
+	return (error);
+}
+
+static int
+native_vm_map_insert(vm_map_t map, vm_object_t object, vm_ooffset_t offset,
+    vm_offset_t start, vm_offset_t end, vm_prot_t prot, vm_prot_t max, int cow)
+{
+	int result;
+
+	result = NF_ENTER(VM_MAP_INSERT, KERN_FAILURE);
+	if (result != 0)
+		return (result);
+	result = vm_map_insert(map, object, offset, start, end, prot, max, cow);
+	NF_DONE(VM_MAP_INSERT, result, 0);
+	return (result);
+}
+
+static int
+native_vm_map_remove(vm_map_t map, vm_offset_t start, vm_offset_t end)
+{
+	int result;
+
+	/* Releasing never honours cancellation: only a plan entry defers it. */
+	result = NF_ENTER(VM_MAP_REMOVE, 0);
+	if (result != 0)
+		return (result);
+	result = vm_map_remove(map, start, end);
+	NF_DONE(VM_MAP_REMOVE, result, 0);
+	return (result);
+}
+
+static int
+native_fork1(struct thread *td, struct fork_req *request)
+{
+	int error;
+
+	error = NF_ENTER(FORK1, EINTR);
+	if (error != 0)
+		return (error);
+	error = fork1(td, request);
+	NF_DONE(FORK1, error, 0);
+	return (error);
+}
+
+static struct thread *
+native_thread_alloc(int pages)
+{
+	struct thread *td;
+
+	if (NF_ENTER(THREAD_ALLOC, EINTR) != 0)
+		return (NULL);
+	td = thread_alloc(pages);
+	NF_DONE(THREAD_ALLOC, td, 0);
+	return (td);
+}
+
+static int
+native_kern_thr_alloc(struct proc *p, int pages, struct thread **newtd)
+{
+	int error;
+
+	error = NF_ENTER(KERN_THR_ALLOC, EINTR);
+	if (error != 0)
+		return (error);
+	error = kern_thr_alloc(p, pages, newtd);
+	NF_DONE(KERN_THR_ALLOC, error, 0);
+	return (error);
+}
+
+#define NATIVE_VMSPACE_EXEC native_vmspace_exec
+#define NATIVE_VM_MAP_INSERT native_vm_map_insert
+#define NATIVE_VM_MAP_REMOVE native_vm_map_remove
+#define NATIVE_FORK1 native_fork1
+#define NATIVE_THREAD_ALLOC native_thread_alloc
+#define NATIVE_KERN_THR_ALLOC native_kern_thr_alloc
+#else
+#define NATIVE_VMSPACE_EXEC vmspace_exec
+#define NATIVE_VM_MAP_INSERT vm_map_insert
+#define NATIVE_VM_MAP_REMOVE vm_map_remove
+#define NATIVE_FORK1 fork1
+#define NATIVE_THREAD_ALLOC thread_alloc
+#define NATIVE_KERN_THR_ALLOC kern_thr_alloc
+#endif
+
+/* Only offsets explicitly present in a blob's schema are emitted. */
+enum native_optional_offsets {
+	native_optional_sysentvec_sv_onexit = LKL_KABI_ABSENT,
+	native_optional_sysentvec_sv_ontdexit = LKL_KABI_ABSENT,
+	native_optional_sysentvec_sv_onexec = LKL_KABI_ABSENT,
+	native_optional_sysentvec_sv_thread_detach =
+	    __offsetof(struct sysentvec, sv_thread_detach),
+	native_optional_thread_td_rb_list = __offsetof(struct thread, td_rb_list),
+	native_optional_thread_td_rbp_list = __offsetof(struct thread, td_rbp_list),
+	native_optional_thread_td_rb_inact = __offsetof(struct thread, td_rb_inact),
+	native_optional_thread_td_uticks = __offsetof(struct thread, td_uticks),
+	native_optional_proc_p_handler = LKL_KABI_ABSENT,
+	native_optional_mbuf_m_next = __offsetof(struct mbuf, m_next),
+	native_optional_mbuf_m_data = __offsetof(struct mbuf, m_data),
+	native_optional_mbuf_m_len = __offsetof(struct mbuf, m_len),
+	native_optional_thread_td_sa = LKL_OFF(thread, td_sa),
+	native_optional_fork_req_fr_flags2 = LKL_OFF(fork_req, fr_flags2),
+#if __FreeBSD_version >= 1400000
+	native_optional_syscall_args_narg = LKL_KABI_ABSENT,
+	native_optional_syscall_args_original_code =
+	    __offsetof(struct syscall_args, original_code),
+#else
+	native_optional_syscall_args_narg = __offsetof(struct syscall_args, narg),
+	native_optional_syscall_args_original_code = LKL_KABI_ABSENT,
+#endif
+};
+
+void
+lkl_native_tables(struct lkl_kimports *i, struct lkl_kabi *k)
+{
+	bzero(i, sizeof(*i));
+	bzero(k, sizeof(*k));
+	i->magic = LKL_KIMPORTS_MAGIC;
+	i->version = LKL_KIMPORTS_VERSION;
+	i->size = sizeof(*i);
+	i->target_major = __FreeBSD_version / 100000;
+	/* Opaque object pointers in the wire ABI have native pointer ABI. */
+#define BIND(field, symbol) i->field = (__typeof__(i->field))(symbol)
+	i->copyin = native_copyin;
+	i->copyout = native_copyout;
+	i->m_lkl = M_LKL;
+	BIND(malloc, lkl_native_malloc);
+	BIND(free, free);
+	BIND(_sleep, _sleep);
+	BIND(wakeup, wakeup);
+	BIND(wakeup_one, wakeup_one);
+	BIND(pause_sbt, pause_sbt);
+	BIND(mtx_init, _mtx_init);
+	BIND(mtx_destroy_, _mtx_destroy);
+	BIND(mtx_lock_flags_, __mtx_lock_flags);
+	BIND(mtx_unlock_flags_, __mtx_unlock_flags);
+	BIND(sx_init_flags, sx_init_flags);
+	BIND(sx_destroy, sx_destroy);
+	BIND(sx_xlock_, _sx_xlock);
+	BIND(sx_xunlock_, _sx_xunlock);
+	BIND(sx_slock_, _sx_slock);
+	BIND(sx_sunlock_, _sx_sunlock);
+	i->critical_enter = native_critical_enter;
+	i->critical_exit = native_critical_exit;
+	i->thread_unwind_safe = native_thread_unwind_safe;
+	i->ldt_set = native_ldt_set;
+	BIND(ia32_syscall, ia32_syscall);
+	BIND(arc4rand, arc4rand);
+	BIND(cpuset_setthread, cpuset_setthread);
+	BIND(smp_rendezvous, smp_rendezvous);
+	if (update_gdt_fsbase != NULL)
+		BIND(update_gdt_fsbase, update_gdt_fsbase);
+	if (update_gdt_gsbase != NULL)
+		BIND(update_gdt_gsbase, update_gdt_gsbase);
+	BIND(kern_yield, kern_yield);
+	/* K1 preparation: symbols with compatible signatures, plus two thunks. */
+	i->page_block_alloc = native_page_block_alloc;
+	i->page_block_free = native_page_block_free;
+	i->PHYS_TO_VM_PAGE = native_phys_to_page;
+	BIND(kva_alloc, kva_alloc);
+	BIND(kva_free, kva_free);
+	BIND(pmap_qenter, pmap_qenter);
+	BIND(pmap_qremove, pmap_qremove);
+	i->kmem_malloc = native_kmem_malloc;
+	i->kmem_free = native_kmem_free;
+	BIND(kernel_arena, &kernel_arena);
+	BIND(callout_init, callout_init);
+	BIND(callout_reset_sbt_on, callout_reset_sbt_on);
+	BIND(callout_stop_safe, _callout_stop_safe);
+	BIND(kern_clock_gettime, kern_clock_gettime);
+	BIND(nanotime, nanotime);
+	BIND(nanouptime, nanouptime);
+	i->ticks = &ticks;
+	i->hz = &hz;
+	i->mp_ncpus = &mp_ncpus;
+	BIND(kproc_create, kproc_create);
+	BIND(kproc_kthread_add, kproc_kthread_add);
+	BIND(kthread_exit, kthread_exit);
+	BIND(kproc_exit, kproc_exit);
+	/* BOOT's vnode-backed disk worker uses kernel-space uios, not user I/O. */
+	BIND(kern_openat, kern_openat);
+	BIND(kern_close, kern_close);
+	BIND(kern_preadv, kern_preadv);
+	BIND(kern_pwritev, kern_pwritev);
+	BIND(kern_fsync, kern_fsync);
+	i->fget = native_fget;
+	BIND(finstall, finstall);
+	BIND(cap_rights_init_, __cap_rights_init);
+	i->fdrop = native_fdrop;
+	BIND(kern_socket, kern_socket);
+	BIND(kern_bindat, kern_bindat);
+	BIND(kern_connectat, kern_connectat);
+	BIND(kern_listen, kern_listen);
+	BIND(kern_accept, kern_accept);
+	BIND(kern_sendit, kern_sendit);
+	BIND(kern_recvit, kern_recvit);
+	BIND(kern_setsockopt, kern_setsockopt);
+	BIND(kern_getsockopt, kern_getsockopt);
+	BIND(kern_shutdown, kern_shutdown);
+	BIND(kern_getsockname, kern_getsockname);
+	BIND(kern_getpeername, kern_getpeername);
+	i->free_soname = native_free_soname;
+	BIND(kern_ioctl, kern_ioctl);
+	BIND(sopoll, sopoll);
+	BIND(soreceive, soreceive);
+	BIND(m_freem, m_freem);
+	/* Shared-memory window imports (lkl_kimports.h, all OPTIONAL): uipc_shm.c shm_map/shm_unmap, pmap_kextract and m_get2 are global text with one signature on 14.4, 11.4 and 11.0. */
+	BIND(shm_map, shm_map);
+	BIND(shm_unmap, shm_unmap);
+	BIND(pmap_kextract, pmap_kextract);
+	BIND(m_get2, m_get2);
+	i->shm_file_info = native_shm_file_info;
+	i->shm_create = native_shm_create;
+	BIND(kern_ftruncate, kern_ftruncate);
+	i->kq_op = native_kq_op;
+	/* Relay imports (lkl_kimports.h v5, all OPTIONAL): uipc_syscalls.c kern_socketpair and sys_generic.c kern_writev / kern_readv are global text with one signature on 14.4, 11.4 and 11.0. */
+	BIND(kern_socketpair, kern_socketpair);
+	BIND(kern_writev, kern_writev);
+	BIND(kern_readv, kern_readv);
+	i->soupcall_set = native_soupcall_set;
+	i->soupcall_clear = native_soupcall_clear;
+	i->solisten_upcall_set = native_solisten_upcall_set;
+	i->endpoint_cred_set = native_endpoint_cred_set;
+	/* K2/K3/K4 imports (endpoint processes, threads, vector entry, projection): real symbols, identical on both tiers. */
+	i->copyinstr = native_copyinstr;
+	BIND(pmap_enter, pmap_enter);
+	BIND(pmap_remove, pmap_remove);
+	BIND(pmap_protect, pmap_protect);
+	BIND(vmspace_exec, NATIVE_VMSPACE_EXEC);
+	BIND(vm_map_insert, NATIVE_VM_MAP_INSERT);
+	BIND(vm_map_remove, NATIVE_VM_MAP_REMOVE);
+	BIND(vm_map_lock_, _vm_map_lock);
+	BIND(vm_map_unlock_, _vm_map_unlock);
+	BIND(vmspace_acquire_ref, vmspace_acquire_ref);
+	BIND(vmspace_free, vmspace_free);
+	BIND(fork1, NATIVE_FORK1);
+	BIND(thread_lock_flags_, thread_lock_flags_);
+	BIND(mtx_unlock_spin_flags_, __mtx_unlock_spin_flags);
+	BIND(kern_thr_alloc, NATIVE_KERN_THR_ALLOC);
+	BIND(thread_cow_get, thread_cow_get);
+	BIND(thread_cow_free, thread_cow_free);
+	BIND(thread_free, thread_free);
+	BIND(sched_fork_thread, sched_fork_thread);
+	BIND(kern_thr_exit, kern_thr_exit);
+	BIND(thread_single, thread_single);
+	BIND(cpu_fork_kthread_handler, cpu_fork_kthread_handler);
+	BIND(thread_alloc, NATIVE_THREAD_ALLOC);
+	BIND(cpu_copy_thread, cpu_copy_thread);
+	BIND(thread_link, thread_link);
+	BIND(tidhash_add, tidhash_add);
+	BIND(sched_add, sched_add);
+	BIND(thread_exit, thread_exit);
+	BIND(exit1, exit1);
+	BIND(kern_wait6, kern_wait6);
+	BIND(crhold, crhold);
+	BIND(crfree, crfree);
+	BIND(tdsignal, tdsignal);
+	BIND(kern_sigaction, kern_sigaction);
+	BIND(fpugetregs, fpugetregs);
+	BIND(fpusetregs, fpusetregs);
+#if LKL_CORE_TEST
+	BIND(printf, printf);
+#endif
+#undef BIND
+	k->magic = LKL_KABI_MAGIC;
+	k->version = LKL_KABI_VERSION;
+	k->size = sizeof(*k);
+	k->target_major = __FreeBSD_version / 100000;
+#if LKL_STOCK_11_0
+	k->capabilities = LKL_KABI_CAP_STACK_SYSCALL_ARGS;
+#else
+	k->capabilities = 0;
+#endif
+#define X(s, f) k->s##_##f = LKL_OFF(s, f);
+	LKL_KABI_OFFSETS(X)
+#undef X
+#define X(s, f) k->s##_##f = native_optional_##s##_##f;
+	LKL_KABI_OPTIONAL_OFFSETS(X)
+#undef X
+#define X(s) k->sizeof_##s = sizeof(struct s);
+	LKL_KABI_SIZES(X)
+#undef X
+#define LKL_KICK_SIG SIGRTMAX
+#define UTICK_NS (stathz > 0 ? 1000000000u / (u_int)stathz : \
+    hz > 0 ? 1000000000u / (u_int)hz : 0)
+#define SYSENT_NARG_SIZE sizeof(((struct sysent *)0)->sy_narg)
+#define SYSENT_FLAGS_SIZE sizeof(((struct sysent *)0)->sy_flags)
+#define UFSSEL _ufssel
+#define UGSSEL _ugssel
+#define UCODESEL _ucodesel
+#define UDATASEL _udatasel
+#define LDT_MAX max_ldt_segment
+#if __FreeBSD_version < 1400000
+#define SRQ_HOLDTD 0
+#endif
+#define X(c) k->k_##c = (c);
+	LKL_KABI_CONSTS(X)
+#undef X
+#undef LKL_KICK_SIG
+#undef UTICK_NS
+#undef SYSENT_NARG_SIZE
+#undef SYSENT_FLAGS_SIZE
+#undef UFSSEL
+#undef UGSSEL
+#undef UCODESEL
+#undef UDATASEL
+#undef LDT_MAX
+#if __FreeBSD_version < 1400000
+#undef SRQ_HOLDTD
+#endif
+}

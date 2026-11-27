@@ -1,0 +1,327 @@
+diff --git a/mm/memory.c b/mm/memory.c
+index bdf77a3ec..1d5a8ef89 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -87,6 +87,9 @@
+ #include <linux/uaccess.h>
+ #include <asm/tlb.h>
+ #include <asm/tlbflush.h>
++#ifdef CONFIG_LKL_EXT_USER
++#include <asm/ext_user_mm.h>
++#endif
+ 
+ #include "pgalloc-track.h"
+ #include "internal.h"
+@@ -4650,6 +4653,70 @@ static bool pte_range_none(pte_t *pte, int nr_pages)
+ 	return true;
+ }
+ 
++static bool lkl_ext_user_anon_quartets(struct mm_struct *mm)
++{
++#ifdef CONFIG_LKL_EXT_USER
++	return lkl_ext_user_mm_managed(mm);
++#else
++	return false;
++#endif
++}
++
++#ifdef CONFIG_LKL_EXT_USER
++#define LKL_EXT_USER_ANON_ORDER 2
++#define LKL_EXT_USER_ANON_PAGES (1U << LKL_EXT_USER_ANON_ORDER)
++
++static int lkl_ext_user_alloc_anon_quartet(struct vm_fault *vmf,
++					   struct folio **folios)
++{
++	struct vm_area_struct *vma = vmf->vma;
++	unsigned long size = PAGE_SIZE << LKL_EXT_USER_ANON_ORDER;
++	unsigned long addr = ALIGN_DOWN(vmf->address, size);
++	struct page *pages;
++	pte_t *pte;
++	unsigned int index;
++
++	if (!lkl_ext_user_anon_quartets(vma->vm_mm) ||
++	    unlikely(userfaultfd_armed(vma)) ||
++	    vma->vm_start > addr || vma->vm_end - addr < size)
++		return 0;
++	pte = pte_offset_map(vmf->pmd, addr & PMD_MASK);
++	if (!pte)
++		return -EAGAIN;
++	if (!pte_range_none(pte + pte_index(addr),
++			    LKL_EXT_USER_ANON_PAGES)) {
++		pte_unmap(pte);
++		return 0;
++	}
++	pte_unmap(pte);
++
++	/*
++	 * Keep the order-2 buddy allocation physically contiguous, but expose
++	 * four ordinary base-page folios to the VM. LKL does not enable THP,
++	 * whose split machinery is required for a mapped compound folio.
++	 */
++	pages = alloc_pages(GFP_HIGHUSER_MOVABLE, LKL_EXT_USER_ANON_ORDER);
++	if (!pages)
++		return 0;
++	split_page(pages, LKL_EXT_USER_ANON_ORDER);
++	for (index = 0; index < LKL_EXT_USER_ANON_PAGES; ++index)
++		folios[index] = page_folio(pages + index);
++	for (index = 0; index < LKL_EXT_USER_ANON_PAGES; ++index) {
++		if (mem_cgroup_charge(folios[index], vma->vm_mm, GFP_KERNEL))
++			goto release;
++		folio_throttle_swaprate(folios[index], GFP_KERNEL);
++		clear_user_highpage(&folios[index]->page,
++				    addr + index * PAGE_SIZE);
++	}
++	return LKL_EXT_USER_ANON_PAGES;
++
++release:
++	for (index = 0; index < LKL_EXT_USER_ANON_PAGES; ++index)
++		folio_put(folios[index]);
++	return 0;
++}
++#endif
++
+ static struct folio *alloc_anon_folio(struct vm_fault *vmf)
+ {
+ 	struct vm_area_struct *vma = vmf->vma;
+@@ -4738,6 +4805,11 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
+ 	unsigned long addr = vmf->address;
+ 	struct folio *folio;
+ 	vm_fault_t ret = 0;
++#ifdef CONFIG_LKL_EXT_USER
++	struct folio *quartet[LKL_EXT_USER_ANON_PAGES] = {};
++	int quartet_pages = 0;
++	int quartet_index;
++#endif
+ 	int nr_pages = 1;
+ 	pte_t entry;
+ 
+@@ -4752,9 +4824,13 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
+ 	if (pte_alloc(vma->vm_mm, vmf->pmd))
+ 		return VM_FAULT_OOM;
+ 
+-	/* Use the zero-page for reads */
++	/*
++	 * External-user mappings need real aligned quartets even on a read
++	 * fault; a shared zero PTE would leave the host block partly present.
++	 */
+ 	if (!(vmf->flags & FAULT_FLAG_WRITE) &&
+-			!mm_forbids_zeropage(vma->vm_mm)) {
++	    !lkl_ext_user_anon_quartets(vma->vm_mm) &&
++	    !mm_forbids_zeropage(vma->vm_mm)) {
+ 		entry = pte_mkspecial(pfn_pte(my_zero_pfn(vmf->address),
+ 						vma->vm_page_prot));
+ 		vmf->pte = pte_offset_map_lock(vma->vm_mm, vmf->pmd,
+@@ -4781,13 +4857,26 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
+ 	if (ret)
+ 		return ret;
+ 	/* Returns NULL on OOM or ERR_PTR(-EAGAIN) if we must retry the fault */
+-	folio = alloc_anon_folio(vmf);
++#ifdef CONFIG_LKL_EXT_USER
++	quartet_pages = lkl_ext_user_alloc_anon_quartet(vmf, quartet);
++	if (quartet_pages < 0)
++		return 0;
++	if (quartet_pages)
++		folio = quartet[0];
++	else
++#endif
++		folio = alloc_anon_folio(vmf);
+ 	if (IS_ERR(folio))
+ 		return 0;
+ 	if (!folio)
+ 		goto oom;
+ 
+-	nr_pages = folio_nr_pages(folio);
++#ifdef CONFIG_LKL_EXT_USER
++	if (quartet_pages)
++		nr_pages = quartet_pages;
++	else
++#endif
++		nr_pages = folio_nr_pages(folio);
+ 	addr = ALIGN_DOWN(vmf->address, nr_pages * PAGE_SIZE);
+ 
+ 	/*
+@@ -4795,7 +4884,14 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
+ 	 * preceding stores to the page contents become visible before
+ 	 * the set_pte_at() write.
+ 	 */
+-	__folio_mark_uptodate(folio);
++#ifdef CONFIG_LKL_EXT_USER
++	if (quartet_pages) {
++		for (quartet_index = 0; quartet_index < quartet_pages;
++		     ++quartet_index)
++			__folio_mark_uptodate(quartet[quartet_index]);
++	} else
++#endif
++		__folio_mark_uptodate(folio);
+ 
+ 	entry = mk_pte(&folio->page, vma->vm_page_prot);
+ 	entry = pte_sw_mkyoung(entry);
+@@ -4820,15 +4916,38 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
+ 	/* Deliver the page fault to userland, check inside PT lock */
+ 	if (userfaultfd_missing(vma)) {
+ 		pte_unmap_unlock(vmf->pte, vmf->ptl);
+-		folio_put(folio);
++#ifdef CONFIG_LKL_EXT_USER
++		if (quartet_pages) {
++			for (quartet_index = 0; quartet_index < quartet_pages;
++			     ++quartet_index)
++				folio_put(quartet[quartet_index]);
++		} else
++#endif
++			folio_put(folio);
+ 		return handle_userfault(vmf, VM_UFFD_MISSING);
+ 	}
+ 
+-	folio_ref_add(folio, nr_pages - 1);
+-	add_mm_counter(vma->vm_mm, MM_ANONPAGES, nr_pages);
+-	count_mthp_stat(folio_order(folio), MTHP_STAT_ANON_FAULT_ALLOC);
+-	folio_add_new_anon_rmap(folio, vma, addr, RMAP_EXCLUSIVE);
+-	folio_add_lru_vma(folio, vma);
++#ifdef CONFIG_LKL_EXT_USER
++	if (quartet_pages) {
++		add_mm_counter(vma->vm_mm, MM_ANONPAGES, quartet_pages);
++		for (quartet_index = 0; quartet_index < quartet_pages;
++		     ++quartet_index) {
++			unsigned long page_addr =
++				addr + quartet_index * PAGE_SIZE;
++
++			folio_add_new_anon_rmap(quartet[quartet_index], vma,
++					       page_addr, RMAP_EXCLUSIVE);
++			folio_add_lru_vma(quartet[quartet_index], vma);
++		}
++	} else
++#endif
++	{
++		folio_ref_add(folio, nr_pages - 1);
++		add_mm_counter(vma->vm_mm, MM_ANONPAGES, nr_pages);
++		count_mthp_stat(folio_order(folio), MTHP_STAT_ANON_FAULT_ALLOC);
++		folio_add_new_anon_rmap(folio, vma, addr, RMAP_EXCLUSIVE);
++		folio_add_lru_vma(folio, vma);
++	}
+ setpte:
+ 	if (vmf_orig_pte_uffd_wp(vmf))
+ 		entry = pte_mkuffd_wp(entry);
+@@ -4841,7 +4960,14 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
+ 		pte_unmap_unlock(vmf->pte, vmf->ptl);
+ 	return ret;
+ release:
+-	folio_put(folio);
++#ifdef CONFIG_LKL_EXT_USER
++	if (quartet_pages) {
++		for (quartet_index = 0; quartet_index < quartet_pages;
++		     ++quartet_index)
++			folio_put(quartet[quartet_index]);
++	} else
++#endif
++		folio_put(folio);
+ 	goto unlock;
+ oom:
+ 	return VM_FAULT_OOM;
+diff --git a/arch/lkl/include/asm/ext_user.h b/arch/lkl/include/asm/ext_user.h
+--- a/arch/lkl/include/asm/ext_user.h
++++ b/arch/lkl/include/asm/ext_user.h
+@@ -94,6 +94,10 @@
+ #define LKL_EXT_USER_PROT_EXEC		(1U << 2)
+ 
+ #define LKL_EXT_USER_PROJECT_FILE_WORLD_READABLE	(1U << 0)
++#define LKL_EXT_USER_PROJECT_FILE		(1U << 2)
++#define LKL_EXT_USER_PROJECT_SHARED		(1U << 3)
++#define LKL_EXT_USER_PROJECT_COW		(1U << 4)
++#define LKL_EXT_USER_PROJECT_FILE_MISALIGNED	(1U << 5)
+ 
+ enum lkl_ext_user_projection_kind {
+ 	LKL_EXT_USER_PROJECT_MAP = 1,
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -4,6 +4,7 @@
+ #include <linux/fs.h>
+ #include <linux/mm.h>
+ #include <linux/mmu_notifier.h>
++#include <linux/pagemap.h>
+ #include <linux/pgtable.h>
+ #include <linux/sched.h>
+ #include <linux/sched/signal.h>
+@@ -19,6 +20,7 @@
+ 
+ #define LKL_EXT_USER_PENDING_PROJECTIONS 128U
+ #define LKL_EXT_USER_FAULT_AROUND_PAGES 16U
++#define LKL_EXT_USER_ANON_QUARTET_PAGES 4U
+ #define LKL_EXT_USER_PFN_OUTSIDE_RAM	(-ERANGE)
+ #define LKL_EXT_USER_TRANSLATION_CLEARANCE	(3ULL << 29)
+ #define LKL_EXT_USER_TRANSLATION_ATTEMPTS	64U
+@@ -290,17 +292,28 @@ static u32 lkl_ext_user_projection_flags(struct mm_struct *mm,
+-	unsigned long address, u32 protection)
++	unsigned long address, u32 protection, pte_t pte)
+ {
+ 	struct vm_area_struct *vma;
+ 	struct inode *inode;
++	struct page *page;
++	u32 flags = 0;
+ 
+-	if (!(protection & LKL_EXT_USER_PROT_EXEC))
+-		return 0;
+ 	vma = vma_lookup(mm, address);
+ 	if (!vma || !vma->vm_file)
+ 		return 0;
++	flags |= LKL_EXT_USER_PROJECT_FILE;
++	if (vma->vm_flags & VM_SHARED)
++		flags |= LKL_EXT_USER_PROJECT_SHARED;
++	if ((linear_page_index(vma, address) - (address >> PAGE_SHIFT)) &
++	    (LKL_EXT_USER_ANON_QUARTET_PAGES - 1))
++		flags |= LKL_EXT_USER_PROJECT_FILE_MISALIGNED;
++	page = vm_normal_page(vma, address, pte);
++	if (page && PageAnon(page))
++		flags |= LKL_EXT_USER_PROJECT_COW;
++	if (!(protection & LKL_EXT_USER_PROT_EXEC))
++		return flags;
+ 	inode = file_inode(vma->vm_file);
+-	if (!S_ISREG(inode->i_mode) || !(inode->i_mode & S_IROTH))
+-		return 0;
+-	return LKL_EXT_USER_PROJECT_FILE_WORLD_READABLE;
++	if (S_ISREG(inode->i_mode) && (inode->i_mode & S_IROTH))
++		flags |= LKL_EXT_USER_PROJECT_FILE_WORLD_READABLE;
++	return flags;
+ }
+ 
+ static u32 lkl_ext_user_pte_raw_protection(pte_t pte)
+@@ -343,8 +356,8 @@ static int lkl_ext_user_projection_for_pte(struct mm_struct *mm,
+ 	*op = (struct lkl_ext_user_projection) {
+ 		.kind = LKL_EXT_USER_PROJECT_MAP,
+ 		.prot = protection,
+ 		.flags = lkl_ext_user_projection_flags(mm, address,
+-			protection),
++			protection, pte),
+ 		.address = address,
+ 		.length = PAGE_SIZE,
+ 		.physical_offset = physical - memory_start,
+@@ -825,8 +838,13 @@ static int lkl_ext_user_project_fault_page(struct mm_struct *mm,
+ 		end = min(start + window_size, vma->vm_end);
+ 		end = min(end, (page & PMD_MASK) + PMD_SIZE);
+ 	} else {
+-		start = page;
+-		end = page + PAGE_SIZE;
++		unsigned long quartet_size =
++			LKL_EXT_USER_ANON_QUARTET_PAGES * PAGE_SIZE;
++		unsigned long quartet_start = page & ~(quartet_size - 1);
++
++		start = max(quartet_start, vma->vm_start);
++		end = min(quartet_start + quartet_size, vma->vm_end);
++		end = min(end, (page & PMD_MASK) + PMD_SIZE);
+ 	}
+ 	for (cursor = start; cursor < end; cursor += PAGE_SIZE) {
+ 		struct lkl_ext_user_projection operation;
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -62,6 +62,10 @@
+ #define LKL_EXT_USER_PROT_WRITE (1U << 1)
+ #define LKL_EXT_USER_PROT_EXEC (1U << 2)
+ #define LKL_EXT_USER_PROJECT_FILE_WORLD_READABLE (1U << 0)
++#define LKL_EXT_USER_PROJECT_FILE (1U << 2)
++#define LKL_EXT_USER_PROJECT_SHARED (1U << 3)
++#define LKL_EXT_USER_PROJECT_COW (1U << 4)
++#define LKL_EXT_USER_PROJECT_FILE_MISALIGNED (1U << 5)
+ 
+ enum lkl_ext_user_projection_kind {
+ 	LKL_EXT_USER_PROJECT_MAP = 1,

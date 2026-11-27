@@ -1,0 +1,100 @@
+diff --git a/mm/rmap.c b/mm/rmap.c
+--- a/mm/rmap.c
++++ b/mm/rmap.c
+@@ -76,4 +76,7 @@
+ #include <linux/mm_inline.h>
+ #include <linux/oom.h>
+ 
++#ifdef CONFIG_LKL_EXT_USER
++#include <asm/ext_user_mm.h>
++#endif
+ #include <asm/tlbflush.h>
+@@ -1027,6 +1030,17 @@ static int page_vma_mkclean_one(struct page_vma_mapped_walk *pvmw)
+ 	mmu_notifier_invalidate_range_start(&range);
+ 
+ 	while (page_vma_mapped_walk(pvmw)) {
+ 		int ret = 0;
++
++		/* Native writable shared PTEs cannot fault back to Linux after
++		 * writeback. Preserve their write permission and keep the folio
++		 * dirty for subsequent writeback instead.
++		 */
++#ifdef CONFIG_LKL_EXT_USER
++		if (lkl_ext_user_mm_managed(vma->vm_mm) &&
++		    (vma->vm_flags & (VM_SHARED | VM_WRITE)) ==
++				(VM_SHARED | VM_WRITE))
++			continue;
++#endif
+ 
+ 		address = pvmw->address;
+@@ -1117,6 +1131,39 @@ int folio_mkclean(struct folio *folio)
+ }
+ EXPORT_SYMBOL_GPL(folio_mkclean);
+ 
++#ifdef CONFIG_LKL_EXT_USER
++static bool lkl_ext_user_writable_shared_one(struct folio *folio,
++		struct vm_area_struct *vma, unsigned long address, void *arg)
++{
++	DEFINE_FOLIO_VMA_WALK(pvmw, folio, vma, address, PVMW_SYNC);
++	bool *mapped = arg;
++
++	if (!lkl_ext_user_mm_managed(vma->vm_mm) ||
++	    (vma->vm_flags & (VM_SHARED | VM_WRITE)) !=
++			(VM_SHARED | VM_WRITE))
++		return true;
++	if (page_vma_mapped_walk(&pvmw)) {
++		*mapped = true;
++		page_vma_mapped_walk_done(&pvmw);
++		return false;
++	}
++	return true;
++}
++
++bool lkl_ext_user_folio_writable_shared(struct folio *folio)
++{
++	bool mapped = false;
++	struct rmap_walk_control rwc = {
++		.arg = &mapped,
++		.rmap_one = lkl_ext_user_writable_shared_one,
++	};
++
++	if (folio_mapped(folio) && folio_mapping(folio))
++		rmap_walk(folio, &rwc);
++	return mapped;
++}
++#endif
++
+ /**
+  * pfn_mkclean_range - Cleans the PTEs (including PMDs) mapped with range of
+  *                     [@pfn, @pfn + @nr_pages) at the specific offset (@pgoff)
+diff --git a/include/linux/rmap.h b/include/linux/rmap.h
+--- a/include/linux/rmap.h
++++ b/include/linux/rmap.h
+@@ -741,6 +741,9 @@ unsigned long page_address_in_vma(struct page *, struct vm_area_struct *);
+  * returns the number of cleaned PTEs.
+  */
+ int folio_mkclean(struct folio *);
++#ifdef CONFIG_LKL_EXT_USER
++bool lkl_ext_user_folio_writable_shared(struct folio *folio);
++#endif
+ 
+ int pfn_mkclean_range(unsigned long pfn, unsigned long nr_pages, pgoff_t pgoff,
+ 		      struct vm_area_struct *vma);
+diff --git a/mm/page-writeback.c b/mm/page-writeback.c
+--- a/mm/page-writeback.c
++++ b/mm/page-writeback.c
+@@ -3167,4 +3167,14 @@ void __folio_start_writeback(struct folio *folio, bool keep_write)
+ 	 */
+ 	VM_BUG_ON_FOLIO(access_ret != 0, folio);
++
++#ifdef CONFIG_LKL_EXT_USER
++	/* A native writer cannot take the PTE write fault normally used to
++	 * re-dirty a shared file after folio_mkclean(). Queue another pass
++	 * once this writeout has started, while the folio remains locked.
++	 */
++	if (mapping && folio_mapped(folio) &&
++	    lkl_ext_user_folio_writable_shared(folio))
++		folio_mark_dirty(folio);
++#endif
+ }
+ EXPORT_SYMBOL(__folio_start_writeback);

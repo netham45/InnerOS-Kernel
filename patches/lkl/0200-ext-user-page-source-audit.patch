@@ -1,0 +1,159 @@
+From: Guard-free fork child page-source audit
+Subject: [PATCH] ext-user: report actual present PTE source to stopped child auditor
+
+The projected quartet can include native-backed ghosts with no Linux PTE.
+Report the actual PTE and its anonymous, direct page-cache, or shared-file
+backing without changing map behavior, so a large fork child can be compared
+against its native projection at every stopped syscall.
+
+---
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -2147,9 +2147,18 @@
+ int lkl_ext_user_page_state(struct lkl_external_task *handle, u64 address,
+ 	struct lkl_ext_user_page_state *state)
+ {
+-	struct lkl_ext_user_projection operation;
++	struct lkl_ext_user_projection operation = {};
+ 	struct task_struct *task;
+ 	struct vm_area_struct *vma;
++	struct mm_struct *mm;
++	spinlock_t *ptl;
++	pgd_t *pgd;
++	p4d_t *p4d;
++	pud_t *pud;
++	pmd_t *pmd;
++	pte_t *ptep, pte;
++	struct page *page;
++	struct lkl_ext_user_block *block;
+ 	int error;
+ 
+ 	if (!handle || !state || address > ULONG_MAX)
+@@ -2159,13 +2168,14 @@
+ 	if (error)
+ 		return error;
+ 	task = lkl_ext_user_task_struct(handle);
+-	if (!task || task != current || !current->mm ||
+-	    !lkl_ext_user_mm_managed(current->mm)) {
++	mm = current->mm;
++	if (!task || task != current || !mm ||
++	    !lkl_ext_user_mm_managed(mm)) {
+ 		error = -EPERM;
+ 		goto out;
+ 	}
+-	mmap_read_lock(current->mm);
+-	vma = vma_lookup(current->mm, (unsigned long)address);
++	mmap_read_lock(mm);
++	vma = vma_lookup(mm, (unsigned long)address);
+ 	if (vma) {
+ 		state->vma_start = vma->vm_start;
+ 		state->vma_end = vma->vm_end;
+@@ -2176,17 +2186,61 @@
+ 		if (vma->vm_flags & VM_EXEC)
+ 			state->vma_prot |= LKL_EXT_USER_PROT_EXEC;
+ 	}
+-	error = lkl_ext_user_lookup_projection(current->mm,
+-		(unsigned long)address, &operation);
++	error = lkl_ext_user_lookup_projection(mm, (unsigned long)address,
++		&operation);
+ 	if (!error && operation.kind == LKL_EXT_USER_PROJECT_MAP) {
+-		state->pte_present = 1;
+ 		state->pte_prot = operation.prot;
+ 		state->physical_offset = operation.physical_offset +
+ 			offset_in_page(address);
+ 	} else if (error == -EFAULT) {
+ 		error = 0;
+ 	}
+-	mmap_read_unlock(current->mm);
++	if (error || !vma)
++		goto unlock;
++
++	/* lookup_projection also returns native-backed ghosts. Classify only
++	 * an actual Linux PTE as present; do not mislabel a page-cache quartet
++	 * ghost as a copied anonymous page in the fork-child stop audit.
++	 */
++	pgd = pgd_offset(mm, address);
++	if (pgd_none(*pgd) || pgd_bad(*pgd))
++		goto unlock;
++	p4d = p4d_offset(pgd, address);
++	if (p4d_none(*p4d) || p4d_bad(*p4d))
++		goto unlock;
++	pud = pud_offset(p4d, address);
++	if (pud_none(*pud) || pud_bad(*pud) || !pud_present(*pud))
++		goto unlock;
++	pmd = pmd_offset(pud, address);
++	if (pmd_none(*pmd) || pmd_bad(*pmd) || !pmd_present(*pmd))
++		goto unlock;
++	ptep = pte_offset_map_lock(mm, pmd, address, &ptl);
++	if (!ptep)
++		goto unlock;
++	pte = ptep_get(ptep);
++	if (pte_present(pte)) {
++		struct lkl_ext_user_projection actual = {};
++
++		error = lkl_ext_user_projection_for_pte(mm,
++			address & PAGE_MASK, pte, &actual);
++		if (!error && actual.kind == LKL_EXT_USER_PROJECT_MAP) {
++			state->pte_present = 1;
++			state->pte_prot = actual.prot;
++			state->physical_offset = actual.physical_offset +
++				offset_in_page(address);
++		}
++		block = lkl_ext_user_block_find(mm, address);
++		page = vm_normal_page(vma, address & PAGE_MASK, pte);
++		if (block && block->shared_file)
++			state->pte_source = LKL_EXT_USER_PAGE_SOURCE_SHARED;
++		else if (page && PageAnon(page))
++			state->pte_source = LKL_EXT_USER_PAGE_SOURCE_ANON;
++		else if (page)
++			state->pte_source = LKL_EXT_USER_PAGE_SOURCE_CACHE;
++	}
++	pte_unmap_unlock(ptep, ptl);
++unlock:
++	mmap_read_unlock(mm);
+ out:
+ 	lkl_ext_user_end(handle);
+ 	return error;
+diff --git a/arch/lkl/include/asm/ext_user.h b/arch/lkl/include/asm/ext_user.h
+--- a/arch/lkl/include/asm/ext_user.h
++++ b/arch/lkl/include/asm/ext_user.h
+@@ -128,11 +128,16 @@
+ 	u64 mm_id;
+ };
+ 
++/* Diagnostic PTE source: a ghost has a projected frame but no Linux PTE. */
++#define LKL_EXT_USER_PAGE_SOURCE_GHOST 0
++#define LKL_EXT_USER_PAGE_SOURCE_ANON 1
++#define LKL_EXT_USER_PAGE_SOURCE_CACHE 2
++#define LKL_EXT_USER_PAGE_SOURCE_SHARED 3
+ struct lkl_ext_user_page_state {
+ 	u64 vma_start, vma_end;
+ 	u64 physical_offset;
+ 	u32 vma_prot, pte_prot;
+-	u32 pte_present, reserved;
++	u32 pte_present, pte_source;
+ };
+ /* Diagnostic snapshot of the bound task's complete Linux VMA table. */
+ struct lkl_ext_user_vma_state {
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -83,11 +83,16 @@
+ 	uint64_t address, length, physical_offset, mm_id;
+ };
+ 
++/* Diagnostic PTE source: a ghost has a projected frame but no Linux PTE. */
++#define LKL_EXT_USER_PAGE_SOURCE_GHOST 0
++#define LKL_EXT_USER_PAGE_SOURCE_ANON 1
++#define LKL_EXT_USER_PAGE_SOURCE_CACHE 2
++#define LKL_EXT_USER_PAGE_SOURCE_SHARED 3
+ struct lkl_ext_user_page_state {
+ 	uint64_t vma_start, vma_end;
+ 	uint64_t physical_offset;
+ 	uint32_t vma_prot, pte_prot;
+-	uint32_t pte_present, reserved;
++	uint32_t pte_present, pte_source;
+ };
+ /* Diagnostic snapshot of the bound task's complete Linux VMA table. A NULL
+  * records pointer with zero capacity returns the required record count. */

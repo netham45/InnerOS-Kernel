@@ -1,0 +1,639 @@
+/* Minimal vtest virgl/vrend stand-in: global handles, per-connection refs, block
+ * layout query, and socket-backed transfers.  Only the test's RGBA and R8
+ * formats are emulated; real format geometry comes from the renderer. */
+#define SRV_VIRGL_MAX 1024
+struct srv_virgl_res {
+    u32 id, width, height, depth, bpp, refs, flags;
+    u64 backing_bytes;
+    u8 *pixels;
+    u64 pix_bytes;                           /* the mapping's size (pixels come from mmap(MAP_NORESERVE), see srv_pix_alloc) */
+    u8 *staging;
+    struct { u64 off; u32 len; } *runs;      /* ATTACH_RUNS: frame offsets into the test guest RAM (the iov IS the guest pages) */
+    u32 runs_total, runs_have;
+};
+static struct srv_virgl_res srv_virgl_res[SRV_VIRGL_MAX];
+
+/* The mock renderer's pixels are LAZY zero pages (mmap MAP_NORESERVE), not a committed calloc(): the create-limits test makes a 1 GiB resource whose pixels it never touches, and a real 1 GiB calloc under TSAN /
+ * a loaded gate returned NULL (ENOMEM) and failed the test for a reason outside the code under test.  A failure is still reported as the server's ENOMEM. */
+static u8 *srv_pix_alloc(struct srv_virgl_res *r, u64 bytes)
+{
+    void *p = mmap(NULL, (size_t)bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+
+    if (p == MAP_FAILED)
+        return NULL;
+    r->pix_bytes = bytes;
+    return p;
+}
+
+static void srv_pix_free(struct srv_virgl_res *r)
+{
+    if (r->pixels != NULL)
+        munmap(r->pixels, (size_t)r->pix_bytes);
+    r->pixels = NULL;
+    r->pix_bytes = 0;
+}
+static int srv_virgl_fail_rearm;
+static int srv_virgl_fail_backing;
+static u64 srv_virgl_backing_bytes;
+
+static struct srv_virgl_res *srv_virgl_find_locked(u32 id)
+{
+    int i;
+
+    for (i = 0; i < SRV_VIRGL_MAX; i++)
+        if (srv_virgl_res[i].id == id)
+            return &srv_virgl_res[i];
+    return NULL;
+}
+
+static void srv_virgl_unref_locked(u32 id)
+{
+    struct srv_virgl_res *r = srv_virgl_find_locked(id);
+
+    if (r && r->refs && --r->refs == 0) {
+        srv_virgl_backing_bytes -= r->backing_bytes;
+        free(r->staging);
+        free(r->runs);
+        srv_pix_free(r);
+        memset(r, 0, sizeof(*r));
+    }
+}
+
+static void srv_virgl_fini(void)
+{
+    int i;
+
+    for (i = 0; i < SRV_VIRGL_MAX; i++) {
+        srv_pix_free(&srv_virgl_res[i]);
+        free(srv_virgl_res[i].staging);
+        free(srv_virgl_res[i].runs);
+        memset(&srv_virgl_res[i], 0, sizeof(srv_virgl_res[i]));
+    }
+    srv_virgl_backing_bytes = 0;
+}
+
+static int srv_virgl_ref_locked(struct srv_conn *c, struct srv_virgl_res *r)
+{
+    int i;
+
+    for (i = 0; i < SRV_MAXRES; i++)
+        if (c->res[i].used && c->res[i].id == r->id)
+            return EEXIST;
+    for (i = 0; i < SRV_MAXRES; i++)
+        if (!c->res[i].used) {
+            c->res[i].used = 1;
+            c->res[i].id = r->id;
+            c->res[i].fd = -1;
+            r->refs++;
+            return 0;
+        }
+    return ENOMEM;
+}
+
+static int srv_virgl_has_ref(struct srv_conn *c, u32 id)
+{
+    int i;
+
+    for (i = 0; i < SRV_MAXRES; i++)
+        if (c->res[i].used && c->res[i].id == id && c->res[i].fd == -1)
+            return 1;
+    return 0;
+}
+
+/* A stand-in draw is decoded on SUBMIT_CMD2, but reaches a shared texture
+ * only when the writer's sync signals.  An anchor GET before that signal
+ * observes the old pixels; the test can detect a missing cross-socket fence. */
+static void srv_virgl_finish_draw_locked(struct srv_conn *c)
+{
+    struct srv_virgl_res *r = srv_virgl_find_locked(c->draw_id);
+    u32 x, y;
+
+    if (r == NULL || r->bpp != 4)
+        return;
+    for (y = 0; y < r->height; y++)
+        for (x = 0; x < r->width; x++) {
+            u8 *p = r->pixels + ((u64)(r->flags & 1u ? r->height - 1 - y : y) * r->width + x) * 4u;
+
+            p[0] = (u8)c->draw_color ^ (u8)y;
+            p[1] = (u8)(c->draw_color >> 8) ^ (u8)x;
+            p[2] = (u8)(c->draw_color >> 16);
+            p[3] = (u8)(c->draw_color >> 24);
+        }
+    c->draw_id = 0;
+}
+
+/* Input matches the 0x103 10-word request.  The output is [errno, bytes,
+ * row_bytes, block_rows, effective_stride, effective_layer_stride]. */
+static void srv_virgl_layout_locked(struct srv_conn *c, const u32 *p, u32 l[6])
+{
+    struct srv_virgl_res *r = srv_virgl_find_locked(p[0]);
+    u64 row, stride, layer, size;
+
+    memset(l, 0, 24);
+    l[0] = EINVAL;
+    if (!r || !srv_virgl_has_ref(c, p[0]) || p[1] != 0 ||
+        !p[5] || !p[6] || !p[7] || p[2] >= r->width || p[5] > r->width - p[2] ||
+        p[3] >= r->height || p[6] > r->height - p[3] ||
+        p[4] >= r->depth || p[7] > r->depth - p[4])
+        return;
+    row = (u64)p[5] * r->bpp;
+    stride = p[8] ? p[8] : (u64)r->width * r->bpp;
+    layer = p[9] ? p[9] : stride * r->height;
+    size = (u64)(p[7] - 1) * layer + (u64)(p[6] - 1) * stride + row;
+    if (stride < row || layer < (u64)(p[6] - 1) * stride + row ||
+        size > UINT32_MAX || size > (1u << 30))
+        return;
+    l[0] = 0;
+    l[1] = (u32)size;
+    l[2] = (u32)row;
+    l[3] = p[6];
+    l[4] = (u32)stride;
+    l[5] = (u32)layer;
+}
+
+/* Does the resource have a complete backing, staged or in place? */
+static int srv_back_live(const struct srv_virgl_res *r)
+{
+    return r->staging != NULL || (r->runs != NULL && r->runs_have == r->runs_total);
+}
+
+/* Copy n bytes between `buf` and the backing at byte offset `off` (to_backing: buf -> backing).  In place this walks the runs of the test guest RAM; 0 = out of range. */
+static int srv_back_xfer(const struct srv_virgl_res *r, u64 off, u8 *buf, u32 n, int to_backing)
+{
+    u64 pos = 0;
+    u32 i;
+
+    if (r->staging != NULL) {
+        if (off > r->backing_bytes || n > r->backing_bytes - off)
+            return 0;
+        if (to_backing)
+            memcpy(r->staging + off, buf, n);
+        else
+            memcpy(buf, r->staging + off, n);
+        return 1;
+    }
+    for (i = 0; i < r->runs_have && n != 0; i++) {
+        if (off < pos + r->runs[i].len) {
+            u32 take = (u32)(pos + r->runs[i].len - off);
+            u8 *at = (u8 *)lkl_host_ram_base() + r->runs[i].off + (off - pos);
+
+            if (take > n)
+                take = n;
+            if (to_backing)
+                memcpy(at, buf, take);
+            else
+                memcpy(buf, at, take);
+            buf += take;
+            off += take;
+            n -= take;
+        }
+        pos += r->runs[i].len;
+    }
+    return n == 0;
+}
+
+/* Tiny vrend command-stream TRANSFER3D and COPY_TRANSFER3D: unlike public
+ * GET/PUT, these transfer through the renderer's persistent backing iov. */
+static int srv_virgl_stream_locked(struct srv_conn *c, const u32 *words, u32 count)
+{
+    u32 pos = 0;
+
+    while (pos < count) {
+        u32 h = words[pos++], n = h >> 16;
+        const u32 *v;
+        u32 req[10], layout[6], z, y, opcode = h & 255u, offset, direction;
+        struct srv_virgl_res *r, *stage;
+
+        if (n > count - pos)
+            return 0;
+        v = words + pos;
+        pos += n;
+        if (opcode != 43u && opcode != 45u)
+            continue;
+        if ((opcode == 43u ? (n != 13 || (v[12] != 1 && v[12] != 2)) :
+                             (n != 14 || (v[13] & ~3u) != 0)) ||
+            (h & 0xff00u) != 0)
+            return 0;
+        direction = opcode == 43u ? v[12] : ((v[13] & 2u) ? 2u : 1u);
+        offset = opcode == 43u ? v[11] : v[12];
+        req[0] = v[0]; req[1] = v[1];
+        req[2] = v[5]; req[3] = v[6]; req[4] = v[7];
+        req[5] = v[8]; req[6] = v[9]; req[7] = v[10];
+        req[8] = v[3]; req[9] = v[4];
+        srv_virgl_layout_locked(c, req, layout);
+        r = srv_virgl_find_locked(v[0]);
+        stage = srv_virgl_find_locked(opcode == 43u ? v[0] : v[11]);
+        if (layout[0] != 0 || r == NULL || stage == NULL ||
+            !srv_virgl_has_ref(c, stage->id) || !srv_back_live(stage) ||
+            offset > stage->backing_bytes ||
+            layout[1] > stage->backing_bytes - offset)
+            return 0;
+        for (z = 0; z < v[10]; z++)
+            for (y = 0; y < layout[3]; y++) {
+                u8 *pix = r->pixels +
+                    (((u64)(v[7] + z) * r->height + v[6] + y) * r->width + v[5]) * r->bpp;
+                u64 at = offset + (u64)z * layout[5] + (u64)y * layout[4];
+
+                if (!srv_back_xfer(stage, at, pix, layout[2], direction != 1))
+                    return 0;
+            }
+        __atomic_add_fetch(&S.stream_exec, 1, __ATOMIC_SEQ_CST);        /* one transfer opcode executed */
+    }
+    return 1;
+}
+
+/* Returns 0 only for an invalid command (server closes the connection). */
+static int srv_virgl_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
+{
+    u32 status = 0, i;
+
+    if (!S.virgl_mode || !c->ctx_inited || c->capset_id == 4)
+        return 0;
+    if (cmd == 0x102) {                     /* CREATE_GLOBAL, on the device anchor */
+        struct srv_virgl_res *r = NULL;
+        u64 bytes;
+        u32 bpp;
+
+        if (n != 11 || !p[0] || p[0] >= 0x80000000u || !p[4] || !p[5] || !p[6])
+            return 0;
+        bpp = p[1] == 0 ? 1 :
+              (p[2] == 1 || p[2] == 2 || p[2] == 3 || p[2] == 4 ||
+               p[2] == 67 || p[2] == 68 || p[2] == 121 || p[2] == 134 ? 4 :
+               p[2] == 64 ? 1 : 0);
+        bytes = (u64)p[4] * p[5] * p[6] * bpp;
+        pthread_mutex_lock(&S.mu);
+        if (srv_virgl_find_locked(p[0]))
+            status = EEXIST;
+        else if (!bpp || bytes > (1u << 30) || !bytes)
+            status = EINVAL;
+        else {
+            for (i = 0; i < SRV_VIRGL_MAX; i++)
+                if (!srv_virgl_res[i].id) {
+                    r = &srv_virgl_res[i];
+                    break;
+                }
+            if (!r)
+                status = ENOMEM;
+            else {
+                r->pixels = srv_pix_alloc(r, bytes);
+                if (!r->pixels)
+                    status = ENOMEM;
+                else {
+                    r->id = p[0];
+                    r->width = p[4];
+                    r->height = p[5];
+                    r->depth = p[6];
+                    r->bpp = bpp;
+                    r->flags = p[10];
+                    status = (u32)srv_virgl_ref_locked(c, r);
+                    if (status) {
+                        srv_pix_free(r);
+                        memset(r, 0, sizeof(*r));
+                    }
+                }
+            }
+        }
+        pthread_mutex_unlock(&S.mu);
+        if (__atomic_exchange_n(&srv_virgl_fail_rearm, 0, __ATOMIC_SEQ_CST))
+            __atomic_store_n(&kq_fail_add, EIO, __ATOMIC_SEQ_CST);
+        srv_reply(c, cmd, &status, 1);
+        return 1;
+    }
+    if (cmd == 0x101) {                     /* ATTACH_GLOBAL, shared with a ctx */
+        struct srv_virgl_res *r;
+
+        if (n != 1)
+            return 0;
+        pthread_mutex_lock(&S.mu);
+        r = srv_virgl_find_locked(p[0]);
+        status = r ? (u32)srv_virgl_ref_locked(c, r) : ENOENT;
+        pthread_mutex_unlock(&S.mu);
+        srv_reply(c, cmd, &status, 1);
+        return 1;
+    }
+    if (cmd == 0x10B) {                     /* SCANOUT_EXPORT [global id] -> [errno, N, handle lo, hi, w2..] */
+        struct srv_virgl_res *r;
+        u32 reply[2 + 8] = { 0, 8, 0, 0 };
+        u32 st = 0;
+
+        if (!__atomic_load_n(&S.scanout_support, __ATOMIC_RELAXED) || n != 1)
+            return 0;
+        pthread_mutex_lock(&S.mu);
+        r = srv_virgl_find_locked(p[0]);
+        if (!r || !srv_virgl_has_ref(c, p[0]))
+            st = ENOENT;
+        else if (__atomic_load_n(&S.scanout_status, __ATOMIC_RELAXED)) {
+            st = (u32)__atomic_exchange_n(&S.scanout_status, 0, __ATOMIC_SEQ_CST);
+        } else {
+            reply[2] = 0x5c0000u + p[0];                /* handle lo: unique per resource id; hi = generation 1 */
+            reply[3] = 1;
+            reply[4] = r->width; reply[5] = r->height; reply[6] = 0x34325258; reply[7] = 0; reply[8] = 0; reply[9] = 0xd0d0;
+            __atomic_add_fetch(&S.scanout_live, 1, __ATOMIC_SEQ_CST);
+        }
+        pthread_mutex_unlock(&S.mu);
+        if (st != 0) {
+            reply[0] = st;
+            srv_reply(c, cmd, reply, 1);
+        } else {
+            srv_reply(c, cmd, reply, 10);
+        }
+        return 1;
+    }
+    if (cmd == 0x10E) {                     /* SCANOUT_DUMB_BEGIN [w, h, stride, fmt, total] -> [errno, handle lo, hi] */
+        u32 reply[3] = { 0, 0, 0 };
+
+        if (__atomic_load_n(&S.scanout_support, __ATOMIC_RELAXED) < 2 || n != 5)
+            return 0;
+        if (__atomic_load_n(&S.scanout_status, __ATOMIC_RELAXED)) {
+            reply[0] = (u32)__atomic_exchange_n(&S.scanout_status, 0, __ATOMIC_SEQ_CST);
+            srv_reply(c, cmd, reply, 1);
+            return 1;
+        }
+        if (!p[0] || !p[1] || p[2] < p[0] * 4u || !p[4] || p[4] > 32768u) {
+            reply[0] = EINVAL;
+            srv_reply(c, cmd, reply, 1);
+            return 1;
+        }
+        pthread_mutex_lock(&S.mu);
+        S.scanout_dumb_total = p[4];
+        S.scanout_dumb_have = 0;
+        S.scanout_dumb_w = p[0]; S.scanout_dumb_h = p[1]; S.scanout_dumb_stride = p[2]; S.scanout_dumb_fmt = p[3];
+        pthread_mutex_unlock(&S.mu);
+        reply[1] = 0x5d0001u;
+        reply[2] = 1;
+        srv_reply(c, cmd, reply, 3);
+        return 1;
+    }
+    if (cmd == 0x10F) {                     /* SCANOUT_DUMB_RUNS [handle lo, hi, start, n] + n x (off lo, off hi, len) */
+        u32 reply[2 + 8] = { 0 }, k, i, st = 0, last = 0;
+
+        if (__atomic_load_n(&S.scanout_support, __ATOMIC_RELAXED) < 2 || n < 4)
+            return 0;
+        k = p[3];
+        if (p[0] != 0x5d0001u || p[1] != 1 || !k || n != 4u + 3u * k)
+            st = EINVAL;
+        pthread_mutex_lock(&S.mu);
+        if (st == 0 && p[2] != (u32)S.scanout_dumb_have)
+            st = EINVAL;
+        for (i = 0; st == 0 && i < k; i++) {
+            u64 off = p[4 + 3 * i] | ((u64)p[5 + 3 * i] << 32);
+            u32 len = p[6 + 3 * i];
+
+            if (!len || off > lkl_host_ram_size() || len > lkl_host_ram_size() - off)
+                st = EINVAL;
+        }
+        if (st == 0) {
+            S.scanout_dumb_have += k;
+            last = S.scanout_dumb_have == S.scanout_dumb_total;
+            if (last) {
+                __atomic_add_fetch(&S.scanout_live, 1, __ATOMIC_SEQ_CST);
+                reply[0] = 0; reply[1] = 8; reply[2] = 0x5d0001u; reply[3] = 1;
+                reply[4] = S.scanout_dumb_w; reply[5] = S.scanout_dumb_h; reply[6] = S.scanout_dumb_stride; reply[7] = S.scanout_dumb_fmt; reply[8] = 0; reply[9] = 0xd1d1;
+            }
+        }
+        pthread_mutex_unlock(&S.mu);
+        if (st != 0) {
+            reply[0] = st;
+            srv_reply(c, cmd, reply, 1);
+        } else if (last) {
+            srv_reply(c, cmd, reply, 10);
+        } else {
+            reply[0] = 0;
+            srv_reply(c, cmd, reply, 1);
+        }
+        return 1;
+    }
+    if (cmd == 0x10C) {                     /* SCANOUT_RELEASE [handle lo, hi] -> [errno] */
+        u32 st = 0;
+
+        if (!__atomic_load_n(&S.scanout_support, __ATOMIC_RELAXED) || n != 2)
+            return 0;
+        if (((p[0] & 0xffff0000u) != 0x5c0000u && p[0] != 0x5d0001u) || p[1] != 1 || __atomic_load_n(&S.scanout_live, __ATOMIC_RELAXED) <= 0)
+            st = ENOENT;
+        else
+            __atomic_sub_fetch(&S.scanout_live, 1, __ATOMIC_SEQ_CST);
+        srv_reply(c, cmd, &st, 1);
+        return 1;
+    }
+    if (cmd == 0x10A) {                     /* ATTACH_RUNS: [id, total, start, n] + n x (off lo, off hi, len) */
+        struct srv_virgl_res *r;
+        u32 total, start, k, forced;
+
+        if (!__atomic_load_n(&S.runs_support, __ATOMIC_RELAXED) || n < 4)
+            return 0;
+        total = p[1]; start = p[2]; k = p[3];
+        if (!total || total > 32768u || !k || k > 128u || n != 4u + 3u * k)
+            return 0;
+        pthread_mutex_lock(&S.mu);
+        r = srv_virgl_find_locked(p[0]);
+        forced = __atomic_load_n(&S.runs_status, __ATOMIC_RELAXED) != 0 && __atomic_load_n(&S.runs_status_at, __ATOMIC_RELAXED) == start;
+        if (!r || !srv_virgl_has_ref(c, p[0]))
+            status = ENOENT;
+        else if (start == 0 && (r->backing_bytes != 0 || r->staging != NULL || r->runs != NULL))
+            status = EEXIST;
+        else {
+            if (start == 0) {
+                r->runs = calloc(total, sizeof(*r->runs));
+                if (r->runs == NULL)
+                    status = ENOMEM;
+                else
+                    r->runs_total = total, r->runs_have = 0;
+            }
+            if (status != 0) {
+                /* keep the status */
+            } else if (r->runs == NULL || start != r->runs_have || total != r->runs_total || k > total - start) {
+                status = EINVAL;
+            } else if (forced) {
+                status = (u32)__atomic_load_n(&S.runs_status, __ATOMIC_RELAXED);
+            } else {
+                for (i = 0; i < k && status == 0; i++) {
+                    u64 off = p[4 + 3 * i] | ((u64)p[5 + 3 * i] << 32);
+                    u32 len = p[6 + 3 * i];
+
+                    if (!len || off > lkl_host_ram_size() || len > lkl_host_ram_size() - off) {
+                        status = EINVAL;
+                    } else {
+                        r->runs[start + i].off = off;
+                        r->runs[start + i].len = len;
+                        r->backing_bytes += len;
+                        srv_virgl_backing_bytes += len;
+                        r->runs_have = start + i + 1u;
+                    }
+                }
+            }
+        }
+        if (status != 0 && r != NULL && r->runs != NULL) {      /* a failing chunk leaves no backing */
+            srv_virgl_backing_bytes -= r->backing_bytes;
+            free(r->runs);
+            r->runs = NULL;
+            r->runs_total = r->runs_have = 0;
+            r->backing_bytes = 0;
+        }
+        pthread_mutex_unlock(&S.mu);
+        srv_reply(c, cmd, &status, 1);
+        return 1;
+    }
+    if (cmd == 0x104 || cmd == 0x105) { /* renderer-owned staging backing */
+        struct srv_virgl_res *r;
+        u64 bytes = 0;
+
+        if (n != (cmd == 0x104 ? 3u : 1u))
+            return 0;
+        if (cmd == 0x104)
+            bytes = ((u64)p[2] << 32) | p[1];
+        pthread_mutex_lock(&S.mu);
+        r = srv_virgl_find_locked(p[0]);
+        if (!r || !srv_virgl_has_ref(c, p[0]))
+            status = ENOENT;
+        else if (cmd == 0x104) {
+            if (!bytes || bytes > (1u << 30))
+                status = EINVAL;
+            else if (r->backing_bytes != 0 || r->runs != NULL)
+                status = EEXIST;
+            else if (__atomic_exchange_n(&srv_virgl_fail_backing, 0, __ATOMIC_SEQ_CST))
+                status = ENOMEM;
+            else if (srv_virgl_backing_bytes > (4ull << 30) ||
+                     bytes > (4ull << 30) - srv_virgl_backing_bytes)
+                status = ENOMEM;
+            else {
+                r->staging = calloc(1, (size_t)bytes);
+                if (r->staging != NULL) {
+                    r->backing_bytes = bytes;
+                    srv_virgl_backing_bytes += bytes;
+                } else
+                    status = ENOMEM;
+            }
+        } else if (r->backing_bytes != 0) {
+            srv_virgl_backing_bytes -= r->backing_bytes;
+            r->backing_bytes = 0;
+            free(r->staging);
+            r->staging = NULL;
+            free(r->runs);
+            r->runs = NULL;
+            r->runs_total = r->runs_have = 0;
+        }
+        pthread_mutex_unlock(&S.mu);
+        srv_reply(c, cmd, &status, 1);
+        return 1;
+    }
+    if (cmd == 0x106 || cmd == 0x107) { /* socket byte mirror of the staging iov */
+        struct srv_virgl_res *r;
+        u64 off;
+        u8 *data = NULL;
+        u32 count, reply[3];
+
+        if (n < 4)
+            return 0;
+        count = p[3];
+        if (!count || count > (64u << 20) ||
+            n != 4u + (cmd == 0x106 ? (count + 3u) / 4u : 0u))
+            return 0;
+        off = p[1] | ((u64)p[2] << 32);
+        data = malloc(count);
+        if (data == NULL)
+            return 0;
+        if (cmd == 0x106 && srv_recv_all(c->fd, data, count) != 0) {
+            free(data);
+            return 0;
+        }
+        pthread_mutex_lock(&S.mu);
+        r = srv_virgl_find_locked(p[0]);
+        if (!r || !srv_virgl_has_ref(c, p[0]) || !r->staging ||
+            off > r->backing_bytes || count > r->backing_bytes - off)
+            status = EINVAL;
+        else if (cmd == 0x106)
+            memcpy(r->staging + off, data, count);
+        else
+            memcpy(data, r->staging + off, count);
+        pthread_mutex_unlock(&S.mu);
+        if (cmd == 0x106 || status != 0) {
+            srv_reply(c, cmd, &status, 1);
+        } else {
+            reply[0] = 1u + (count + 3u) / 4u;
+            reply[1] = cmd;
+            reply[2] = status;
+            srv_send_all(c->fd, reply, sizeof(reply));
+            srv_send_all(c->fd, data, count);
+        }
+        free(data);
+        return 1;
+    }
+    if (cmd == 0x108) { /* release pages after a signaled TO_HOST sync */
+        struct srv_virgl_res *r;
+        u64 off;
+
+        if (n != 4)
+            return 0;
+        off = p[1] | ((u64)p[2] << 32);
+        pthread_mutex_lock(&S.mu);
+        r = srv_virgl_find_locked(p[0]);
+        if (!r || !srv_virgl_has_ref(c, p[0]) || !r->staging ||
+            !p[3] || off > r->backing_bytes ||
+            p[3] > r->backing_bytes - off)
+            status = EINVAL;
+        pthread_mutex_unlock(&S.mu);
+        srv_reply(c, cmd, &status, 1);
+        return 1;
+    }
+    if (cmd == 0x103) {                     /* TRANSFER_LAYOUT */
+        u32 l[6];
+
+        if (n != 10)
+            return 0;
+        pthread_mutex_lock(&S.mu);
+        srv_virgl_layout_locked(c, p, l);
+        pthread_mutex_unlock(&S.mu);
+        srv_reply(c, cmd, l, 6);
+        return 1;
+    }
+    if (cmd == 4 || cmd == 5) {             /* vtest GET/PUT with socket data */
+        struct srv_virgl_res *r;
+        u32 request[10] = {p[0], p[1], p[4], p[5], p[6], p[7], p[8], p[9], p[2], p[3]};
+        u32 l[6], z, y;
+        u8 *data;
+
+        if (n != 11u + (cmd == 5 ? (p[10] + 3u) / 4u : 0u) || p[10] > (64u << 20))
+            return 0;
+        pthread_mutex_lock(&S.mu);
+        srv_virgl_layout_locked(c, request, l);
+        r = srv_virgl_find_locked(p[0]);
+        pthread_mutex_unlock(&S.mu);
+        if (l[0] || !r || l[1] != p[10])
+            return 0;
+        data = calloc(1, p[10]);
+        if (!data)
+            return 0;
+        if (cmd == 5 && srv_recv_all(c->fd, data, p[10]) != 0) {
+            free(data);
+            return 0;
+        }
+        pthread_mutex_lock(&S.mu);
+        r = srv_virgl_find_locked(p[0]);
+        if (!r) {
+            pthread_mutex_unlock(&S.mu);
+            free(data);
+            return 0;
+        }
+        for (z = 0; z < p[9]; z++)
+            for (y = 0; y < l[3]; y++) {
+                u8 *src = r->pixels + (((u64)(p[6] + z) * r->height + p[5] + y) * r->width + p[4]) * r->bpp;
+                u8 *line = data + (u64)z * l[5] + (u64)y * l[4];
+
+                if (cmd == 5)
+                    memcpy(src, line, l[2]);
+                else
+                    memcpy(line, src, l[2]);
+            }
+        pthread_mutex_unlock(&S.mu);
+        if (cmd == 4 && __atomic_load_n(&S.rb_delay_ms, __ATOMIC_ACQUIRE) != 0) {
+            __atomic_add_fetch(&S.rb_active, 1, __ATOMIC_RELEASE);
+            usleep((useconds_t)__atomic_load_n(&S.rb_delay_ms, __ATOMIC_ACQUIRE) * 1000u);
+            __atomic_sub_fetch(&S.rb_active, 1, __ATOMIC_RELEASE);
+        }
+        if (cmd == 4)
+            status = (u32)srv_send_all(c->fd, data, p[10]);
+        free(data);
+        return status == 0;
+    }
+    return 0;
+}

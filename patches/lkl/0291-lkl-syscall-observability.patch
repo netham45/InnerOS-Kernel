@@ -1,0 +1,862 @@
+diff --git a/arch/lkl/Kconfig b/arch/lkl/Kconfig
+index 3934447ce..beee8ac85 100644
+--- a/arch/lkl/Kconfig
++++ b/arch/lkl/Kconfig
+@@ -38,7 +38,8 @@ config LKL_EXT_USER
+ 
+ config LKL_OBSERVABILITY
+ 	bool "Bounded LKL kernel observability"
+-	depends on LKL
++	depends on LKL_EXT_USER
++	select HAVE_SYSCALL_TRACEPOINTS
+ 	default n
+ 	help
+ 	  Build the diagnostic-only, kernel-owned aggregate snapshot exporter.
+diff --git a/arch/lkl/include/asm/processor.h b/arch/lkl/include/asm/processor.h
+index f5ff58490..5ff6f80b0 100644
+--- a/arch/lkl/include/asm/processor.h
++++ b/arch/lkl/include/asm/processor.h
+@@ -65,6 +65,13 @@ struct thread_struct {
+ 	bool lifecycle_pending;
+ 	bool lifecycle_taken;
+ 	bool ext_user_exec_inplace;
++#ifdef CONFIG_LKL_OBSERVABILITY
++	u64 kobs_syscall_start_ns;
++	s64 kobs_syscall_nr;
++	s16 kobs_syscall_row;
++	bool kobs_syscall_active;
++	bool kobs_syscall_rejected;
++#endif
+ };
+ 
+ #define INIT_THREAD { }
+diff --git a/arch/lkl/include/asm/thread_info.h b/arch/lkl/include/asm/thread_info.h
+index b41dbf2f6..d4c1f476a 100644
+--- a/arch/lkl/include/asm/thread_info.h
++++ b/arch/lkl/include/asm/thread_info.h
+@@ -80,6 +80,7 @@ void lkl_handle_fiber_result(struct task_struct *selected);
+ #define TIF_EXIT_JB			10
+ #define TIF_SECCOMP			11
+ #define TIF_EXT_USER_EXIT_JB		12
++#define TIF_SYSCALL_TRACEPOINT		13
+ 
+ #define _TIF_SYSCALL_TRACE		(1UL << TIF_SYSCALL_TRACE)
+ #define _TIF_NOTIFY_RESUME		(1UL << TIF_NOTIFY_RESUME)
+@@ -88,6 +89,7 @@ void lkl_handle_fiber_result(struct task_struct *selected);
+ #define _TIF_RESTORE_SIGMASK		(1UL << TIF_RESTORE_SIGMASK)
+ #define _TIF_NOTIFY_SIGNAL		(1UL << TIF_NOTIFY_SIGNAL)
+ #define _TIF_SECCOMP			(1UL << TIF_SECCOMP)
++#define _TIF_SYSCALL_TRACEPOINT		(1UL << TIF_SYSCALL_TRACEPOINT)
+ 
+ #define __HAVE_THREAD_FUNCTIONS
+ 
+diff --git a/arch/lkl/kernel/Makefile b/arch/lkl/kernel/Makefile
+index b358519cf..2a881f5e4 100644
+--- a/arch/lkl/kernel/Makefile
++++ b/arch/lkl/kernel/Makefile
+@@ -6,5 +6,5 @@ KASAN_SANITIZE_stacktrace.o := n
+ 
+ obj-y = setup.o threads.o irq.o time.o syscalls.o external_tasks.o misc.o \
+ 	console.o syscalls_32.o cpu.o init.o stacktrace.o host_socket.o
+-obj-$(CONFIG_LKL_OBSERVABILITY) += observability.o
++obj-$(CONFIG_LKL_OBSERVABILITY) += observability.o observability_syscalls.o
+ obj-$(CONFIG_LKL_EXT_USER) += ext_user/
+diff --git a/arch/lkl/kernel/ext_user/entry.c b/arch/lkl/kernel/ext_user/entry.c
+index d31aa38c5..d38924ace 100644
+--- a/arch/lkl/kernel/ext_user/entry.c
++++ b/arch/lkl/kernel/ext_user/entry.c
+@@ -12,6 +12,7 @@
+ #include <linux/signal.h>
+ #include <linux/syscalls.h>
+ #include <linux/uaccess.h>
++#include <trace/events/syscalls.h>
+ 
+ #include <asm/cpu.h>
+ #include <asm/external_tasks.h>
+@@ -24,6 +25,7 @@
+ #include <asm/syscalls.h>
+ 
+ #include "layout.h"
++#include "../observability_internal.h"
+ 
+ #define LKL_X64_NR_SYSCALLS 463U
+ #define LKL_X64_NR_MMAP 9U
+@@ -358,6 +360,12 @@ static long lkl_ext_ptrace_seccomp_audit_enter(struct pt_regs *regs)
+ 	if (test_thread_flag(TIF_SECCOMP) && __secure_computing(NULL) == -1)
+ 		return -1;
+ 	nr = syscall_get_nr(current, regs);
++#ifdef CONFIG_HAVE_SYSCALL_TRACEPOINTS
++	if (test_thread_flag(TIF_SYSCALL_TRACEPOINT)) {
++		trace_sys_enter(regs, nr);
++		nr = syscall_get_nr(current, regs);
++	}
++#endif
+ 	if (unlikely(audit_context())) {
+ 		syscall_get_arguments(current, regs, args);
+ 		audit_syscall_entry(nr, args[0], args[1], args[2], args[3]);
+@@ -368,6 +376,10 @@ static long lkl_ext_ptrace_seccomp_audit_enter(struct pt_regs *regs)
+ static void lkl_ext_ptrace_audit_exit(struct pt_regs *regs)
+ {
+ 	audit_syscall_exit(regs);
++#ifdef CONFIG_HAVE_SYSCALL_TRACEPOINTS
++	if (test_thread_flag(TIF_SYSCALL_TRACEPOINT))
++		trace_sys_exit(regs, syscall_get_return_value(current, regs));
++#endif
+ 	if (test_thread_flag(TIF_SYSCALL_TRACE))
+ 		ptrace_report_syscall_exit(regs, 0);
+ }
+@@ -586,11 +598,14 @@ static void lkl_ext_run_guarded(void)
+ 	if (thread->ext_user_is_syscall) {
+ 		nr = regs->rax;
+ 		ptregs->orig_ax = nr;
++		lkl_kobs_syscall_attempt(ptregs->orig_ax);
+ 		ptregs->ax = -ENOSYS;
+ 		nr = lkl_ext_ptrace_seccomp_audit_enter(ptregs);
+ 		if ((long)nr != -1) {
+ 			lkl_ext_shared_sync_boundary(nr, ptregs);
+ 			ptregs->ax = lkl_ext_invoke(ptregs, nr);
++		} else {
++			lkl_kobs_syscall_rejected();
+ 		}
+ 		lkl_ext_ptrace_audit_exit(ptregs);
+ 	}
+diff --git a/arch/lkl/kernel/observability.c b/arch/lkl/kernel/observability.c
+index 02978ad46..e9002dd32 100644
+--- a/arch/lkl/kernel/observability.c
++++ b/arch/lkl/kernel/observability.c
+@@ -1,22 +1,26 @@
+ // SPDX-License-Identifier: GPL-2.0
+ #include <linux/types.h>
+ #include <asm/byteorder.h>
++#include <linux/crc32.h>
+ #include <linux/errno.h>
+ #include <linux/init.h>
+ #include <linux/jump_label.h>
++#include <linux/trace_events.h>
+ #include <linux/ktime.h>
+ #include <linux/string.h>
+ #include <linux/workqueue.h>
+ 
+ #include <asm/cpu.h>
+ #include <asm/host_ops.h>
++#include "observability_internal.h"
+ 
+ #define LKL_KOBS_MAGIC 0x53424f4bU
+ #define LKL_KOBS_SCHEMA 1
+-#define LKL_KOBS_REVISION 1
++#define LKL_KOBS_REVISION 3
+ #define LKL_KOBS_KIND_OBSERVER_READY 1
+ #define LKL_KOBS_KIND_HEALTH 2
+ #define LKL_KOBS_KIND_HOST_FINAL 3
++#define LKL_KOBS_KIND_SYSCALLS 4
+ #define LKL_KOBS_HEALTH_INTERVAL (30 * HZ)
+ 
+ struct lkl_kobs_header_v1 {
+@@ -44,41 +48,58 @@ struct lkl_kobs_health_v1 {
+ 	__le32 reserved;
+ } __packed;
+ 
++struct lkl_kobs_syscall_v1 {
++	char comm[16];
++	__le64 nr;
++	__le32 scope;
++	__le32 active;
++	__le64 attempted;
++	__le64 entered;
++	__le64 completed;
++	__le64 succeeded;
++	__le64 failed;
++	__le64 interrupted;
++	__le64 service_ns;
++	__le64 maximum_ns;
++	__le64 bins[LKL_KOBS_SYSCALL_BINS];
++	__le64 row_overflow;
++	__le64 unmatched;
++	__le64 aggregation_ns;
++	__le64 aggregation_calls;
++} __packed;
++
+ struct lkl_kobs_record_v1 {
+ 	struct lkl_kobs_header_v1 header;
+-	struct lkl_kobs_health_v1 payload;
++	u8 payload[sizeof(struct lkl_kobs_syscall_v1)];
+ } __packed;
++static_assert(sizeof(struct lkl_kobs_header_v1) == 64);
++static_assert(sizeof(struct lkl_kobs_health_v1) == 48);
++static_assert(sizeof(struct lkl_kobs_syscall_v1) == 288);
+ 
+-static DEFINE_STATIC_KEY_FALSE(lkl_observe_key);
++DEFINE_STATIC_KEY_FALSE(lkl_observe_key);
+ static struct delayed_work lkl_kobs_health_work;
+ static bool lkl_kobs_requested;
++static bool lkl_kobs_tracefs_requested;
+ static u8 lkl_kobs_nonce[16];
+ static u64 lkl_kobs_sequence;
+ static u64 lkl_kobs_snapshot;
+ static u64 lkl_kobs_emitted;
++static bool lkl_kobs_final_emitted;
+ static u64 lkl_kobs_emit_failures;
+ static u64 lkl_kobs_exporter_ns;
+ static u64 lkl_kobs_exporter_max_ns;
+ 
+ static u32 lkl_kobs_crc32c(const void *data, size_t length)
+ {
+-	const u8 *bytes = data;
+-	u32 crc = ~0U;
+-	size_t index;
+-	int bit;
+-
+-	for (index = 0; index < length; index++) {
+-		crc ^= bytes[index];
+-		for (bit = 0; bit < 8; bit++)
+-			crc = (crc >> 1) ^ (0x82f63b78U &
+-				-(s32)(crc & 1));
+-	}
+-	return ~crc;
++	return __crc32c_le(~0U, data, length) ^ ~0U;
+ }
+ 
+-static int lkl_kobs_emit(u16 kind)
++static int lkl_kobs_emit_record(u16 kind, u64 snapshot, u16 part, u16 parts,
++				u64 kernel_time_ns, const void *payload,
++				size_t payload_length)
+ {
+ 	struct lkl_kobs_record_v1 record;
++	size_t length = sizeof(record.header) + payload_length;
+ 	u64 start_ns, elapsed_ns;
+ 	int ret;
+ 
+@@ -86,33 +107,29 @@ static int lkl_kobs_emit(u16 kind)
+ 		return -EOPNOTSUPP;
+ 	if (!lkl_ops->observability_emit)
+ 		return -ENOSYS;
++	if (payload_length > sizeof(record.payload))
++		return -E2BIG;
+ 
+ 	memset(&record, 0, sizeof(record));
+ 	record.header.magic = cpu_to_le32(LKL_KOBS_MAGIC);
+ 	record.header.schema = cpu_to_le16(LKL_KOBS_SCHEMA);
+ 	record.header.kind = cpu_to_le16(kind);
+-	record.header.length = cpu_to_le32(sizeof(record));
++	record.header.length = cpu_to_le32(length);
+ 	memcpy(record.header.run_nonce, lkl_kobs_nonce,
+ 	       sizeof(record.header.run_nonce));
+ 	record.header.sequence = cpu_to_le64(++lkl_kobs_sequence);
+-	record.header.snapshot_id = cpu_to_le64(++lkl_kobs_snapshot);
+-	record.header.part = cpu_to_le16(1);
+-	record.header.parts = cpu_to_le16(1);
+-	record.header.kernel_time_ns = cpu_to_le64(ktime_get_ns());
++	record.header.snapshot_id = cpu_to_le64(snapshot);
++	record.header.part = cpu_to_le16(part);
++	record.header.parts = cpu_to_le16(parts);
++	record.header.kernel_time_ns = cpu_to_le64(kernel_time_ns);
+ 	record.header.schema_revision = cpu_to_le32(LKL_KOBS_REVISION);
+-	record.payload.produced_records = cpu_to_le64(lkl_kobs_sequence);
+-	record.payload.emitted_records = cpu_to_le64(lkl_kobs_emitted + 1);
+-	record.payload.emit_failures = cpu_to_le64(lkl_kobs_emit_failures);
+-	record.payload.exporter_held_ns = cpu_to_le64(lkl_kobs_exporter_ns);
+-	record.payload.exporter_max_held_ns =
+-		cpu_to_le64(lkl_kobs_exporter_max_ns);
+-	record.payload.milestone = cpu_to_le32(kind);
++	memcpy(record.payload, payload, payload_length);
+ 	record.header.payload_crc32c = cpu_to_le32(lkl_kobs_crc32c(
+-		&record.payload, sizeof(record.payload)));
++		record.payload, payload_length));
+ 
+ 	start_ns = lkl_ops->time();
+ 	ret = lkl_ops->observability_emit(lkl_ops->observability_opaque,
+-		&record, sizeof(record));
++		&record, length);
+ 	elapsed_ns = lkl_ops->time() - start_ns;
+ 	lkl_kobs_exporter_ns += elapsed_ns;
+ 	if (elapsed_ns > lkl_kobs_exporter_max_ns)
+@@ -124,10 +141,80 @@ static int lkl_kobs_emit(u16 kind)
+ 	return ret;
+ }
+ 
++static void lkl_kobs_fill_syscall(struct lkl_kobs_syscall_v1 *payload,
++				  const struct lkl_kobs_syscall_export *source)
++{
++	unsigned int index;
++
++	memset(payload, 0, sizeof(*payload));
++	memcpy(payload->comm, source->comm, sizeof(payload->comm));
++	payload->nr = cpu_to_le64(source->nr);
++	payload->scope = cpu_to_le32(source->scope);
++	payload->active = cpu_to_le32(lkl_kobs_syscall_active());
++	payload->attempted = cpu_to_le64(source->metric.attempted);
++	payload->entered = cpu_to_le64(source->metric.entered);
++	payload->completed = cpu_to_le64(source->metric.completed);
++	payload->succeeded = cpu_to_le64(source->metric.succeeded);
++	payload->failed = cpu_to_le64(source->metric.failed);
++	payload->interrupted = cpu_to_le64(source->metric.interrupted);
++	payload->service_ns = cpu_to_le64(source->metric.service_ns);
++	payload->maximum_ns = cpu_to_le64(source->metric.maximum_ns);
++	for (index = 0; index < LKL_KOBS_SYSCALL_BINS; index++)
++		payload->bins[index] = cpu_to_le64(source->metric.bins[index]);
++	payload->row_overflow = cpu_to_le64(lkl_kobs_syscall_row_overflow());
++	payload->unmatched = cpu_to_le64(lkl_kobs_syscall_unmatched());
++	payload->aggregation_ns = cpu_to_le64(lkl_kobs_syscall_aggregation_ns());
++	payload->aggregation_calls =
++		cpu_to_le64(lkl_kobs_syscall_aggregation_calls());
++}
++
++static int lkl_kobs_emit_snapshot(u16 milestone)
++{
++	struct lkl_kobs_health_v1 health;
++	struct lkl_kobs_syscall_export source;
++	struct lkl_kobs_syscall_v1 payload;
++	u16 rows = milestone == LKL_KOBS_KIND_HEALTH ||
++		milestone == LKL_KOBS_KIND_HOST_FINAL ?
++		lkl_kobs_syscall_export_count() : 0;
++	u16 parts = rows + 1;
++	u64 snapshot = ++lkl_kobs_snapshot;
++	u64 now = ktime_get_ns();
++	int first_error = 0;
++	int ret;
++	u16 index;
++
++	memset(&health, 0, sizeof(health));
++	health.produced_records = cpu_to_le64(lkl_kobs_sequence + 1);
++	health.emitted_records = cpu_to_le64(lkl_kobs_emitted + 1);
++	health.emit_failures = cpu_to_le64(lkl_kobs_emit_failures);
++	health.exporter_held_ns = cpu_to_le64(lkl_kobs_exporter_ns);
++	health.exporter_max_held_ns = cpu_to_le64(lkl_kobs_exporter_max_ns);
++	health.milestone = cpu_to_le32(milestone);
++	ret = lkl_kobs_emit_record(milestone, snapshot, 1, parts, now,
++		&health, sizeof(health));
++	if (ret)
++		first_error = ret;
++
++	for (index = 0; index < rows; index++) {
++		ret = lkl_kobs_syscall_export(index, &source);
++		if (ret) {
++			if (!first_error)
++				first_error = ret;
++			continue;
++		}
++		lkl_kobs_fill_syscall(&payload, &source);
++		ret = lkl_kobs_emit_record(LKL_KOBS_KIND_SYSCALLS, snapshot,
++			index + 2, parts, now, &payload, sizeof(payload));
++		if (ret && !first_error)
++			first_error = ret;
++	}
++	return first_error;
++}
++
+ static void lkl_kobs_health_worker(struct work_struct *work)
+ {
+ 	(void)work;
+-	lkl_kobs_emit(LKL_KOBS_KIND_HEALTH);
++	lkl_kobs_emit_snapshot(LKL_KOBS_KIND_HEALTH);
+ 	schedule_delayed_work(&lkl_kobs_health_work,
+ 		LKL_KOBS_HEALTH_INTERVAL);
+ }
+@@ -140,15 +227,41 @@ static int __init lkl_kobs_param(char *value)
+ }
+ early_param("lkl_observe", lkl_kobs_param);
+ 
++static int __init lkl_kobs_tracefs_param(char *value)
++{
++	if (value && (!strcmp(value, "on") || !strcmp(value, "1")))
++		lkl_kobs_tracefs_requested = true;
++	return 0;
++}
++early_param("lkl_observe_tracefs", lkl_kobs_tracefs_param);
++
+ static int __init lkl_kobs_init(void)
+ {
++	int ret;
++
+ 	if (!lkl_kobs_requested)
+ 		return 0;
+ 	static_branch_enable(&lkl_observe_key);
+ 	memcpy(lkl_kobs_nonce, lkl_ops->observability_run_nonce,
+ 	       sizeof(lkl_kobs_nonce));
+ 	INIT_DELAYED_WORK(&lkl_kobs_health_work, lkl_kobs_health_worker);
+-	lkl_kobs_emit(LKL_KOBS_KIND_OBSERVER_READY);
++	ret = lkl_kobs_syscalls_init();
++	if (ret) {
++		static_branch_disable(&lkl_observe_key);
++		return ret;
++	}
++	if (lkl_kobs_tracefs_requested) {
++		ret = trace_set_clr_event("raw_syscalls", "sys_enter", 1);
++		if (!ret)
++			ret = trace_set_clr_event("raw_syscalls", "sys_exit", 1);
++		if (ret) {
++			trace_set_clr_event("raw_syscalls", "sys_enter", 0);
++			lkl_kobs_syscalls_exit();
++			static_branch_disable(&lkl_observe_key);
++			return ret;
++		}
++	}
++	lkl_kobs_emit_snapshot(LKL_KOBS_KIND_OBSERVER_READY);
+ 	schedule_delayed_work(&lkl_kobs_health_work,
+ 		LKL_KOBS_HEALTH_INTERVAL);
+ 	return 0;
+@@ -163,11 +276,16 @@ int lkl_observability_snapshot(unsigned int kind)
+ 		return -EOPNOTSUPP;
+ 	if (kind != LKL_KOBS_KIND_HOST_FINAL)
+ 		return -EINVAL;
+-	ret = lkl_cpu_get();
+-	if (ret < 0)
+-		return ret;
++	ret = lkl_cpu_try_get();
++	if (ret <= 0)
++		return ret == 0 ? -EAGAIN : ret;
++	if (lkl_kobs_final_emitted) {
++		lkl_cpu_put();
++		return 0;
++	}
+ 	cancel_delayed_work(&lkl_kobs_health_work);
+-	ret = lkl_kobs_emit(kind);
++	lkl_kobs_final_emitted = true;
++	ret = lkl_kobs_emit_snapshot(kind);
+ 	lkl_cpu_put();
+ 	return ret;
+ }
+diff --git a/arch/lkl/kernel/observability_internal.h b/arch/lkl/kernel/observability_internal.h
+new file mode 100644
+index 000000000..3f5d562d1
+--- /dev/null
++++ b/arch/lkl/kernel/observability_internal.h
+@@ -0,0 +1,58 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LKL_OBSERVABILITY_INTERNAL_H
++#define _LKL_OBSERVABILITY_INTERNAL_H
++
++#include <linux/jump_label.h>
++#include <linux/types.h>
++
++struct task_struct;
++
++#define LKL_KOBS_SYSCALL_BINS 20
++#define LKL_KOBS_SYSCALL_NR 463
++#define LKL_KOBS_SYSCALL_ROWS 128
++#define LKL_KOBS_SYSCALL_TOP 32
++
++struct lkl_kobs_syscall_metric {
++	u64 attempted;
++	u64 entered;
++	u64 completed;
++	u64 succeeded;
++	u64 failed;
++	u64 interrupted;
++	u64 service_ns;
++	u64 maximum_ns;
++	u64 bins[LKL_KOBS_SYSCALL_BINS];
++};
++
++struct lkl_kobs_syscall_export {
++	char comm[16];
++	s64 nr;
++	u32 scope;
++	struct lkl_kobs_syscall_metric metric;
++};
++
++#ifdef CONFIG_LKL_OBSERVABILITY
++extern struct static_key_false lkl_observe_key;
++static inline bool lkl_kobs_active(void)
++{
++	return static_branch_unlikely(&lkl_observe_key);
++}
++int lkl_kobs_syscalls_init(void);
++void lkl_kobs_syscalls_exit(void);
++void lkl_kobs_syscall_attempt(long nr);
++void lkl_kobs_syscall_rejected(void);
++void lkl_kobs_syscall_nonreturn(struct task_struct *task);
++u16 lkl_kobs_syscall_export_count(void);
++int lkl_kobs_syscall_export(u16 index, struct lkl_kobs_syscall_export *value);
++u64 lkl_kobs_syscall_row_overflow(void);
++u64 lkl_kobs_syscall_unmatched(void);
++u32 lkl_kobs_syscall_active(void);
++u64 lkl_kobs_syscall_aggregation_ns(void);
++u64 lkl_kobs_syscall_aggregation_calls(void);
++#else
++static inline void lkl_kobs_syscall_attempt(long nr) { }
++static inline void lkl_kobs_syscall_rejected(void) { }
++static inline void lkl_kobs_syscall_nonreturn(struct task_struct *task) { }
++#endif
++
++#endif
+diff --git a/arch/lkl/kernel/observability_syscalls.c b/arch/lkl/kernel/observability_syscalls.c
+new file mode 100644
+index 000000000..f91561d89
+--- /dev/null
++++ b/arch/lkl/kernel/observability_syscalls.c
+@@ -0,0 +1,338 @@
++// SPDX-License-Identifier: GPL-2.0
++#include <linux/bitops.h>
++#include <linux/errno.h>
++#include <linux/ktime.h>
++#include <linux/sched.h>
++#include <linux/string.h>
++#define CREATE_TRACE_POINTS
++#include <trace/events/syscalls.h>
++
++#include "observability_internal.h"
++
++struct lkl_kobs_syscall_row {
++	char comm[TASK_COMM_LEN];
++	s64 nr;
++	bool used;
++	struct lkl_kobs_syscall_metric metric;
++};
++static_assert(TASK_COMM_LEN ==
++	      sizeof(((struct lkl_kobs_syscall_export *)0)->comm));
++
++static struct lkl_kobs_syscall_metric syscall_metrics[LKL_KOBS_SYSCALL_NR];
++#define LKL_KOBS_SYSCALL_ROW_INDEX 256
++static struct lkl_kobs_syscall_metric invalid_metric;
++static struct lkl_kobs_syscall_row syscall_rows[LKL_KOBS_SYSCALL_ROWS];
++static u16 syscall_row_index[LKL_KOBS_SYSCALL_ROW_INDEX];
++static u16 syscall_row_count;
++static u16 export_map[LKL_KOBS_SYSCALL_NR + LKL_KOBS_SYSCALL_TOP + 1];
++static u16 export_count;
++static u64 row_overflow;
++static u64 unmatched;
++static u64 active;
++static u64 aggregation_ns;
++static u64 aggregation_calls;
++
++static bool metric_used(const struct lkl_kobs_syscall_metric *metric)
++{
++	return metric->attempted || metric->entered || metric->completed;
++}
++
++static u32 row_hash(const char comm[TASK_COMM_LEN], s64 nr)
++{
++	u32 hash = (u32)nr * 2654435761U;
++	unsigned int index;
++
++	for (index = 0; index < TASK_COMM_LEN; index++)
++		hash = (hash ^ (u8)comm[index]) * 16777619U;
++	return hash;
++}
++
++static int find_row(s64 nr)
++{
++	const char *comm = current->comm;
++	u32 first = row_hash(comm, nr) % LKL_KOBS_SYSCALL_ROW_INDEX;
++	u32 probe;
++
++	for (probe = 0; probe < LKL_KOBS_SYSCALL_ROW_INDEX; probe++) {
++		u32 slot = (first + probe) % LKL_KOBS_SYSCALL_ROW_INDEX;
++		u16 stored = syscall_row_index[slot];
++		struct lkl_kobs_syscall_row *row;
++
++		if (!stored) {
++			u16 index;
++
++			if (syscall_row_count == LKL_KOBS_SYSCALL_ROWS) {
++				row_overflow++;
++				return -1;
++			}
++			index = syscall_row_count++;
++			syscall_row_index[slot] = index + 1;
++			row = &syscall_rows[index];
++			row->used = true;
++			row->nr = nr;
++			memcpy(row->comm, comm, TASK_COMM_LEN);
++			return index;
++		}
++		row = &syscall_rows[stored - 1];
++		if (row->nr == nr && !memcmp(row->comm, comm, TASK_COMM_LEN))
++			return stored - 1;
++	}
++	row_overflow++;
++	return -1;
++}
++
++static struct lkl_kobs_syscall_metric *number_metric(s64 nr)
++{
++	if (nr >= 0 && nr < LKL_KOBS_SYSCALL_NR)
++		return &syscall_metrics[nr];
++	return &invalid_metric;
++}
++
++static u64 account_aggregation(u64 started)
++{
++	u64 finished = ktime_get_ns();
++
++	aggregation_calls++;
++	aggregation_ns += finished - started;
++	return finished;
++}
++
++void lkl_kobs_syscall_attempt(long nr)
++{
++	struct lkl_kobs_syscall_metric *metric;
++	u64 started;
++	int row;
++
++	if (!lkl_kobs_active())
++		return;
++	started = ktime_get_ns();
++	row = find_row(nr);
++
++	metric = number_metric(nr);
++	metric->attempted++;
++	if (row >= 0)
++		syscall_rows[row].metric.attempted++;
++	current->thread.kobs_syscall_nr = nr;
++	current->thread.kobs_syscall_row = row;
++	current->thread.kobs_syscall_rejected = false;
++	(void)account_aggregation(started);
++}
++
++void lkl_kobs_syscall_rejected(void)
++{
++	if (lkl_kobs_active())
++		current->thread.kobs_syscall_rejected = true;
++}
++
++static unsigned int duration_bin(u64 duration_ns)
++{
++	u64 microseconds;
++
++	if (duration_ns < 1000)
++		return 0;
++	microseconds = duration_ns / 1000;
++	return min_t(unsigned int, fls64(microseconds),
++		LKL_KOBS_SYSCALL_BINS - 1);
++}
++
++static void complete_metric(struct lkl_kobs_syscall_metric *metric, long ret,
++			    u64 duration_ns)
++{
++	unsigned int bin = duration_bin(duration_ns);
++
++	metric->completed++;
++	metric->service_ns += duration_ns;
++	if (duration_ns > metric->maximum_ns)
++		metric->maximum_ns = duration_ns;
++	metric->bins[bin]++;
++	if (ret == -EINTR || ret == -ERESTARTSYS || ret == -ERESTARTNOINTR ||
++	    ret == -ERESTARTNOHAND || ret == -ERESTART_RESTARTBLOCK)
++		metric->interrupted++;
++	else if (ret < 0)
++		metric->failed++;
++	else
++		metric->succeeded++;
++}
++
++static void syscall_enter_probe(void *ignore, struct pt_regs *regs, long nr)
++{
++	struct lkl_kobs_syscall_metric *metric;
++	u64 started = ktime_get_ns();
++	int row = current->thread.kobs_syscall_row;
++
++	(void)ignore;
++	(void)regs;
++	if (current->thread.kobs_syscall_active) {
++		unmatched++;
++		active--;
++	}
++	if (current->thread.kobs_syscall_nr != nr)
++		row = find_row(nr);
++	metric = number_metric(nr);
++	metric->entered++;
++	if (row >= 0)
++		syscall_rows[row].metric.entered++;
++	current->thread.kobs_syscall_nr = nr;
++	current->thread.kobs_syscall_row = row;
++	current->thread.kobs_syscall_active = true;
++	active++;
++	current->thread.kobs_syscall_start_ns = account_aggregation(started);
++}
++
++static void syscall_exit_probe(void *ignore, struct pt_regs *regs, long ret)
++{
++	struct lkl_kobs_syscall_metric *metric;
++	u64 now = ktime_get_ns();
++	u64 duration;
++	s64 nr;
++	int row;
++
++	(void)ignore;
++	(void)regs;
++	if (!current->thread.kobs_syscall_active) {
++		if (current->thread.kobs_syscall_rejected) {
++			current->thread.kobs_syscall_rejected = false;
++			(void)account_aggregation(now);
++			return;
++		}
++		unmatched++;
++		(void)account_aggregation(now);
++		return;
++	}
++	nr = current->thread.kobs_syscall_nr;
++	row = current->thread.kobs_syscall_row;
++	duration = now - current->thread.kobs_syscall_start_ns;
++	metric = number_metric(nr);
++	complete_metric(metric, ret, duration);
++	if (row >= 0)
++		complete_metric(&syscall_rows[row].metric, ret, duration);
++	current->thread.kobs_syscall_active = false;
++	active--;
++	(void)account_aggregation(now);
++}
++
++void lkl_kobs_syscall_nonreturn(struct task_struct *task)
++{
++	struct lkl_kobs_syscall_metric *metric;
++	u64 now;
++	u64 duration;
++	s64 nr;
++	int row;
++
++	if (!lkl_kobs_active() || !task->thread.kobs_syscall_active)
++		return;
++	now = ktime_get_ns();
++	nr = task->thread.kobs_syscall_nr;
++	row = task->thread.kobs_syscall_row;
++	duration = now - task->thread.kobs_syscall_start_ns;
++	metric = number_metric(nr);
++	complete_metric(metric, 0, duration);
++	if (row >= 0)
++		complete_metric(&syscall_rows[row].metric, 0, duration);
++	task->thread.kobs_syscall_active = false;
++	active--;
++	(void)account_aggregation(now);
++}
++
++int lkl_kobs_syscalls_init(void)
++{
++	int ret;
++
++	ret = register_trace_sys_enter(syscall_enter_probe, NULL);
++	if (ret)
++		return ret;
++	ret = register_trace_sys_exit(syscall_exit_probe, NULL);
++	if (ret)
++		unregister_trace_sys_enter(syscall_enter_probe, NULL);
++	return ret;
++}
++
++void lkl_kobs_syscalls_exit(void)
++{
++	unregister_trace_sys_exit(syscall_exit_probe, NULL);
++	unregister_trace_sys_enter(syscall_enter_probe, NULL);
++}
++
++u16 lkl_kobs_syscall_export_count(void)
++{
++	u16 count = 0;
++	u16 index;
++	unsigned int selected;
++	bool chosen[LKL_KOBS_SYSCALL_ROWS] = { };
++
++	for (index = 0; index < LKL_KOBS_SYSCALL_NR; index++)
++		if (metric_used(&syscall_metrics[index]))
++			export_map[count++] = index;
++	if (metric_used(&invalid_metric))
++		export_map[count++] = 0x7fff;
++	for (selected = 0; selected < LKL_KOBS_SYSCALL_TOP; selected++) {
++		u64 best_total = 0;
++		int best = -1;
++
++		for (index = 0; index < LKL_KOBS_SYSCALL_ROWS; index++) {
++			if (!chosen[index] && syscall_rows[index].used &&
++			    (best < 0 || syscall_rows[index].metric.service_ns >
++			     best_total)) {
++				best = index;
++				best_total = syscall_rows[index].metric.service_ns;
++			}
++		}
++		if (best < 0)
++			break;
++		chosen[best] = true;
++		export_map[count++] = 0x8000 | best;
++	}
++	export_count = count;
++	return count;
++}
++
++int lkl_kobs_syscall_export(u16 index, struct lkl_kobs_syscall_export *value)
++{
++	u16 entry;
++
++	if (!value || index >= export_count)
++		return -EINVAL;
++	entry = export_map[index];
++	memset(value, 0, sizeof(*value));
++	if (entry & 0x8000) {
++		struct lkl_kobs_syscall_row *row =
++			&syscall_rows[entry & 0x7fff];
++
++		memcpy(value->comm, row->comm, sizeof(value->comm));
++		value->scope = 1;
++		value->nr = row->nr;
++		value->metric = row->metric;
++	} else if (entry == 0x7fff) {
++		value->nr = -1;
++		value->metric = invalid_metric;
++	} else {
++		value->nr = entry;
++		value->metric = syscall_metrics[entry];
++	}
++	return 0;
++}
++
++u64 lkl_kobs_syscall_row_overflow(void)
++{
++	return row_overflow;
++}
++
++u64 lkl_kobs_syscall_unmatched(void)
++{
++	return unmatched;
++}
++
++u32 lkl_kobs_syscall_active(void)
++{
++	return min_t(u64, active, U32_MAX);
++}
++
++u64 lkl_kobs_syscall_aggregation_ns(void)
++{
++	return aggregation_ns;
++}
++
++u64 lkl_kobs_syscall_aggregation_calls(void)
++{
++	return aggregation_calls;
++}
+diff --git a/arch/lkl/kernel/threads.c b/arch/lkl/kernel/threads.c
+index 2b6f678a2..34356b3ef 100644
+--- a/arch/lkl/kernel/threads.c
++++ b/arch/lkl/kernel/threads.c
+@@ -9,6 +9,8 @@
+ #include <asm/sched.h>
+ #include <asm/switch_to.h>
+ 
++#include "observability_internal.h"
++
+ static int init_ti(struct thread_info *ti)
+ {
+ 	ti->sched_sem = lkl_ops->sem_alloc(0);
+@@ -170,6 +172,8 @@ struct task_struct *__switch_to(struct task_struct *prev,
+ 	bool jump = test_bit(TIF_SCHED_JB, &_prev_flags) ||
+ 		(test_bit(TIF_EXIT_JB, &_prev_flags) &&
+ 		 READ_ONCE(prev->__state) == TASK_DEAD) || ext_user_exit;
++	if (ext_user_exit)
++		lkl_kobs_syscall_nonreturn(prev);
+ 
+ 	_current_thread_info = _next;
+ 	_next->prev_sched = prev;
+@@ -313,6 +317,13 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+ 	clear_ti_thread_flag(ti, TIF_SCHED_JB);
+ 	clear_ti_thread_flag(ti, TIF_EXIT_JB);
+ 	clear_ti_thread_flag(ti, TIF_EXT_USER_EXIT_JB);
++#ifdef CONFIG_LKL_OBSERVABILITY
++	p->thread.kobs_syscall_start_ns = 0;
++	p->thread.kobs_syscall_nr = 0;
++	p->thread.kobs_syscall_row = -1;
++	p->thread.kobs_syscall_active = false;
++	p->thread.kobs_syscall_rejected = false;
++#endif
+ #ifdef CONFIG_LKL_EXT_USER
+ 	p->thread.ext_user_active = false;
+ 	p->thread.ext_user_task = NULL;

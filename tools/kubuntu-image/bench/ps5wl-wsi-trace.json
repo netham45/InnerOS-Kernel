@@ -1,0 +1,11 @@
+{
+  "file_format_version": "1.2.0",
+  "layer": {
+    "name": "VK_LAYER_PS5WL_wsi_trace",
+    "type": "GLOBAL",
+    "library_path": "/opt/ps5wl-benchmark/libps5wl-wsi-trace.so",
+    "api_version": "1.3.0",
+    "implementation_version": 1,
+    "description": "Benchmark-only WSI API ordering; never enable in stock root"
+  }
+}

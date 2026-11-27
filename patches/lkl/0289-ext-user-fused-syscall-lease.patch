@@ -1,0 +1,318 @@
+diff --git a/arch/lkl/kernel/ext_user/entry.c b/arch/lkl/kernel/ext_user/entry.c
+--- a/arch/lkl/kernel/ext_user/entry.c
++++ b/arch/lkl/kernel/ext_user/entry.c
+@@ -221,23 +221,15 @@
+ 	return 0;
+ }
+ 
+-int lkl_ext_user_begin(struct lkl_external_task *handle)
++static int lkl_ext_user_begin_cpu_held(struct lkl_external_task *handle)
+ {
+ 	struct task_struct *task;
+-	int ret = lkl_cpu_get();
+-
+-	if (ret < 0)
+-		return ret;
+ 	lkl_ext_user_check_uapi_layouts();
+ 	task = lkl_ext_user_task_struct(handle);
+-	if (!task) {
+-		lkl_cpu_put();
++	if (!task)
+ 		return -EPERM;
+-	}
+-	if (task->thread.ext_user_active) {
+-		lkl_cpu_put();
++	if (task->thread.ext_user_active)
+ 		return -EBUSY;
+-	}
+ 	/*
+ 	 * A newly-cloned task runs schedule_tail() during this first switch.
+ 	 * Publish external uaccess before the switch so CHILD_SETTID is copied
+@@ -253,7 +245,19 @@
+ 	return 0;
+ }
+ 
+-void lkl_ext_user_end(struct lkl_external_task *handle)
++int lkl_ext_user_begin(struct lkl_external_task *handle)
++{
++	int ret = lkl_cpu_get();
++
++	if (ret < 0)
++		return ret;
++	ret = lkl_ext_user_begin_cpu_held(handle);
++	if (ret)
++		lkl_cpu_put();
++	return ret;
++}
++
++static void lkl_ext_user_end_cpu_held(struct lkl_external_task *handle)
+ {
+ 	struct task_struct *task = lkl_ext_user_task_struct(handle);
+ 	lkl_ext_user_uaccess_reset();
+@@ -262,6 +266,11 @@
+ 		task->thread.ext_user_active = false;
+ 		task->thread.ext_user_task = NULL;
+ 	}
++}
++
++void lkl_ext_user_end(struct lkl_external_task *handle)
++{
++	lkl_ext_user_end_cpu_held(handle);
+ 	lkl_cpu_put();
+ }
+ 
+@@ -675,7 +684,7 @@
+  * A stop is one bound-task CPU lease.  In particular the projection flush
+  * must precede returning registers to the native runner.
+  */
+-long lkl_ext_user_stop(struct lkl_external_task *handle,
++long lkl_ext_user_stop_cpu_held(struct lkl_external_task *handle,
+ 		       struct lkl_ext_user_regs *regs,
+ 		       const struct lkl_ext_user_stop_fault *fault,
+ 		       const struct lkl_ext_user_xstate *xstate_in,
+@@ -691,7 +700,7 @@
+ 	ret = lkl_ext_validate_xstate(xstate_in);
+ 	if (ret)
+ 		return ret;
+-	ret = lkl_ext_user_begin(handle);
++	ret = lkl_ext_user_begin_cpu_held(handle);
+ 	if (ret)
+ 		return ret;
+ 	task = lkl_ext_user_task_struct(handle);
+@@ -720,6 +729,28 @@
+ 	signals->returns = task->thread.ext_user_signal_returns;
+ 	task->thread.ext_user_signal_deliveries = 0;
+ 	task->thread.ext_user_signal_returns = 0;
+-	lkl_ext_user_end(handle);
++	lkl_ext_user_end_cpu_held(handle);
++	return action;
++}
++
++long lkl_ext_user_stop(struct lkl_external_task *handle,
++		       struct lkl_ext_user_regs *regs,
++		       const struct lkl_ext_user_stop_fault *fault,
++		       const struct lkl_ext_user_xstate *xstate_in,
++		       struct lkl_ext_user_xstate *xstate_out,
++		       struct lkl_ext_user_signal_events *signals)
++{
++	long action;
++	int ret;
++
++	if (!handle || !regs || !xstate_in || !xstate_out || !signals)
++		return -EINVAL;
++	ret = lkl_cpu_get();
++	if (ret < 0)
++		return ret;
++	action = lkl_ext_user_stop_cpu_held(handle, regs, fault, xstate_in,
++					xstate_out, signals);
++	lkl_cpu_put();
+ 	return action;
+ }
++
+diff --git a/arch/lkl/kernel/external_tasks.c b/arch/lkl/kernel/external_tasks.c
+--- a/arch/lkl/kernel/external_tasks.c
++++ b/arch/lkl/kernel/external_tasks.c
+@@ -2932,10 +2932,9 @@
+ 	return ret;
+ }
+ 
+-static int external_task_bind(
++static int external_task_bind_cpu_held(
+ 	struct lkl_external_task *handle,
+-	struct lkl_external_task_bind_diagnostic *diagnostic,
+-	bool wait_for_cpu)
++	struct lkl_external_task_bind_diagnostic *diagnostic)
+ {
+ 	struct lkl_task_binding *binding;
+ 	lkl_thread_t caller = lkl_ops->thread_self();
+@@ -2983,12 +2982,6 @@
+ 		diagnostic->owner_thread = handle->owner;
+ 		diagnostic->task_exit_state = READ_ONCE(handle->task->exit_state);
+ 	}
+-	ret = wait_for_cpu ? external_cpu_get() : external_cpu_try_get();
+-	if (ret < 0) {
+-		if (diagnostic)
+-			diagnostic->reason = LKL_EXTERNAL_BIND_CPU;
+-		return ret;
+-	}
+ 	binding = current_binding();
+ 	if (diagnostic && binding)
+ 		diagnostic->caller_bound_handle = (unsigned long)binding->external;
+@@ -3060,6 +3053,27 @@
+ 		diagnostic->owner_thread = handle->owner;
+ 		diagnostic->task_exit_state = READ_ONCE(handle->task->exit_state);
+ 	}
++	return ret;
++}
++
++static int external_task_bind(
++	struct lkl_external_task *handle,
++	struct lkl_external_task_bind_diagnostic *diagnostic,
++	bool wait_for_cpu)
++{
++	int ret = wait_for_cpu ? external_cpu_get() : external_cpu_try_get();
++
++	if (ret < 0) {
++		if (diagnostic)
++			*diagnostic = (struct lkl_external_task_bind_diagnostic) {
++				.handle = (unsigned long)handle,
++				.caller_thread = lkl_ops->thread_self(),
++				.state = -1,
++				.reason = LKL_EXTERNAL_BIND_CPU,
++			};
++		return ret;
++	}
++	ret = external_task_bind_cpu_held(handle, diagnostic);
+ 	lkl_cpu_put();
+ 	return ret;
+ }
+@@ -3084,16 +3098,13 @@
+ }
+ 
+ 
+-int lkl_external_task_unbind(struct lkl_external_task *handle)
++static int external_task_unbind_cpu_held(struct lkl_external_task *handle)
+ {
+ 	struct lkl_task_binding *binding;
+ 	int ret = validate_handle(handle);
+ 
+ 	if (ret)
+ 		return ret;
+-	ret = external_cpu_get();
+-	if (ret < 0)
+-		return ret;
+ 	binding = current_binding();
+ 	if (!binding || binding->external != handle ||
+ 	    handle->owner != lkl_ops->thread_self()) {
+@@ -3110,10 +3121,68 @@
+ 		kfree(binding);
+ 	ret = 0;
+ out:
++	return ret;
++}
++
++int lkl_external_task_unbind(struct lkl_external_task *handle)
++{
++	int ret = validate_handle(handle);
++
++	if (ret)
++		return ret;
++	ret = external_cpu_get();
++	if (ret < 0)
++		return ret;
++	ret = external_task_unbind_cpu_held(handle);
+ 	lkl_cpu_put();
+ 	return ret;
+ }
+ 
++/* No nested CPU holds: a blocking guest syscall may yield this sole lease. */
++long lkl_ext_user_syscall_fused(struct lkl_external_task *handle,
++			       struct lkl_ext_user_regs *regs,
++			       const struct lkl_ext_user_xstate *xstate_in,
++			       struct lkl_ext_user_xstate *xstate_out,
++			       struct lkl_ext_user_signal_events *signals,
++			       int *projection_pending, int *bind_result)
++{
++	long action;
++	int ret;
++
++	if (!handle || !regs || !xstate_in || !xstate_out || !signals ||
++	    !projection_pending || !bind_result)
++		return -EINVAL;
++	*projection_pending = 0;
++	*bind_result = 0;
++	ret = validate_handle(handle);
++	if (ret)
++		return ret;
++	ret = external_cpu_get();
++	if (ret < 0)
++		return ret;
++	ret = external_task_bind_cpu_held(handle, NULL);
++	if (ret) {
++		*bind_result = ret;
++		action = ret;
++		goto out;
++	}
++	action = lkl_ext_user_stop_cpu_held(handle, regs, NULL, xstate_in,
++					     xstate_out, signals);
++	if (action == LKL_EXT_USER_RESUME) {
++		ret = lkl_ext_user_projection_pending(handle);
++		if (ret < 0)
++			action = ret;
++		else
++			*projection_pending = ret;
++	}
++	ret = external_task_unbind_cpu_held(handle);
++	if (ret && action >= 0)
++		action = ret;
++out:
++	lkl_cpu_put();
++	return action;
++}
++
+ int lkl_sched_profile_snapshot(struct lkl_sched_profile *profile)
+ {
+ 	if (!profile)
+diff --git a/arch/lkl/include/asm/ext_user.h b/arch/lkl/include/asm/ext_user.h
+--- a/arch/lkl/include/asm/ext_user.h
++++ b/arch/lkl/include/asm/ext_user.h
+@@ -203,6 +203,19 @@
+ 		       const struct lkl_ext_user_xstate *xstate_in,
+ 		       struct lkl_ext_user_xstate *xstate_out,
+ 		       struct lkl_ext_user_signal_events *signals);
++/* Caller owns exactly one CPU lease and the external task is bound. */
++long lkl_ext_user_stop_cpu_held(struct lkl_external_task *task,
++		       struct lkl_ext_user_regs *regs,
++		       const struct lkl_ext_user_stop_fault *fault,
++		       const struct lkl_ext_user_xstate *xstate_in,
++		       struct lkl_ext_user_xstate *xstate_out,
++		       struct lkl_ext_user_signal_events *signals);
++long lkl_ext_user_syscall_fused(struct lkl_external_task *task,
++		       struct lkl_ext_user_regs *regs,
++		       const struct lkl_ext_user_xstate *xstate_in,
++		       struct lkl_ext_user_xstate *xstate_out,
++		       struct lkl_ext_user_signal_events *signals,
++		       int *projection_pending, int *bind_result);
+ u64 lkl_ext_user_uaccess_generation(struct mm_struct *mm);
+ void lkl_ext_user_uaccess_reset(void);
+ int lkl_ext_user_uaccess_profile_snapshot(u64 *bytes, u64 *pages);
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -150,6 +150,13 @@
+ 		       const struct lkl_ext_user_xstate *,
+ 		       struct lkl_ext_user_xstate *,
+ 		       struct lkl_ext_user_signal_events *);
++/* Bind, run an ordinary syscall stop, and unbind under one CPU lease. */
++long lkl_ext_user_syscall_fused(struct lkl_external_task *,
++		       struct lkl_ext_user_regs *,
++		       const struct lkl_ext_user_xstate *,
++		       struct lkl_ext_user_xstate *,
++		       struct lkl_ext_user_signal_events *,
++		       int *projection_pending, int *bind_result);
+ long lkl_ext_user_exec(struct lkl_external_task *, const char *,
+ 		       const char *const [], const char *const []);
+ int lkl_ext_user_set_xstate(struct lkl_external_task *,
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -103,6 +103,7 @@
+ ifeq ($(CONFIG_LKL_EXT_USER),y)
+ LKL_ENTRY_POINTS += \
+ 	lkl_ext_user_syscall lkl_ext_user_resume lkl_ext_user_fault \
++	lkl_ext_user_syscall_fused \
+ 	lkl_ext_user_stop \
+ 	lkl_ext_user_set_xstate lkl_ext_user_get_xstate \
+ 	lkl_ext_user_take_signal_events lkl_ext_user_put_projection \
+diff --git a/arch/lkl/kernel/ext_user/process.c b/arch/lkl/kernel/ext_user/process.c
+--- a/arch/lkl/kernel/ext_user/process.c
++++ b/arch/lkl/kernel/ext_user/process.c
+@@ -253,7 +253,7 @@ int lkl_ext_user_take_lifecycle(struct lkl_external_task *handle,
+         ret = lkl_cpu_get();
+         if (ret < 0)
+                 return ret;
+-        task = lkl_ext_user_task_struct(handle);
++        task = lkl_ext_user_task_struct_unbound(handle);
+         if (!task || !task->thread.lifecycle_pending ||
+             task->thread.lifecycle_taken) {
+                 ret = !task ? -EPERM : -EAGAIN;

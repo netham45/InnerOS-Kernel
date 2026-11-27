@@ -1,0 +1,13 @@
+diff --git a/tools/lkl/lib/virtio.c b/tools/lkl/lib/virtio.c
+--- a/tools/lkl/lib/virtio.c
++++ b/tools/lkl/lib/virtio.c
+@@ -148,7 +148,9 @@ void virtio_req_complete(struct virtio_req *req, uint32_t len)
+ 		uint16_t head = async ? _req->head :
+ 			le16toh(q->avail->ring[avail_idx & (q->num - 1)]);
+ 		virtio_add_used(q, used_idx++, head, used_len);
++		if (!async)
++			avail_idx++;
+ 
+ 		len -= used_len;
+ 		if (!len)
+ 			break;

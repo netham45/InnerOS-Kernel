@@ -1,0 +1,66 @@
+From: LKL FreeBSD PS5 launch
+Subject: [PATCH] lkl: expose nonblocking CPU lease state to host watchdog
+
+The host event owner and several process drivers can all stall waiting on the
+single LKL CPU lease. Let the independent watchdog inspect the lease owner,
+recursion count, sleepers and fair-handoff reservations without acquiring the
+CPU or its mutex. READ_ONCE samples are diagnostic only and may reflect an
+intermediate transition; sustained snapshots identify the stuck state.
+
+---
+diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/host_ops.h
+--- a/arch/lkl/include/uapi/asm/host_ops.h
++++ b/arch/lkl/include/uapi/asm/host_ops.h
+@@ -7,6 +7,13 @@
+ struct lkl_fiber;
+ struct lkl_tls_key;
+ typedef unsigned long lkl_thread_t;
++struct lkl_cpu_lease_state {
++	lkl_thread_t owner;
++	unsigned int count;
++	unsigned int sleepers;
++	unsigned int handoffs;
++};
++
+ struct lkl_jmp_buf {
+ 	unsigned long buf[128];
+ };
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -231,3 +231,14 @@
++void lkl_cpu_lease_snapshot(struct lkl_cpu_lease_state *state)
++{
++	if (!state)
++		return;
++	/* No CPU or mutex acquisition: the watchdog must never join the stall. */
++	state->owner = READ_ONCE(cpu.owner);
++	state->count = READ_ONCE(cpu.count);
++	state->sleepers = READ_ONCE(cpu.sleepers);
++	state->handoffs = READ_ONCE(cpu.handoffs);
++}
++
+ int lkl_cpu_try_run_irq(int irq)
+ {
+ 	int ret;
+diff --git a/tools/lkl/include/lkl_host.h b/tools/lkl/include/lkl_host.h
+--- a/tools/lkl/include/lkl_host.h
++++ b/tools/lkl/include/lkl_host.h
+@@ -9,6 +9,7 @@
+ 
+ extern struct lkl_host_operations lkl_host_ops;
+ extern void lkl_change_tls_mode(void);
++void lkl_cpu_lease_snapshot(struct lkl_cpu_lease_state *state);
+ 
+ /**
+  * lkl_printf - print a message via the host print operation
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -59,5 +59,5 @@ LDFLAGS_vmlinux += -r
+ LKL_ENTRY_POINTS := lkl_start_kernel lkl_sys_halt lkl_syscall lkl_trigger_irq \
+ 	lkl_get_free_irq lkl_put_irq lkl_is_running lkl_bug lkl_printf \
+-	lkl_init lkl_cleanup lkl_sched_profile_snapshot \
++	lkl_init lkl_cleanup lkl_sched_profile_snapshot lkl_cpu_lease_snapshot \
+ 	lkl_external_task_claim_init \
+ 	lkl_external_task_bind lkl_external_task_bind_diagnostic \

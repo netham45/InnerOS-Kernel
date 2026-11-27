@@ -1,0 +1,38 @@
+diff --git a/arch/lkl/include/asm/external_tasks.h b/arch/lkl/include/asm/external_tasks.h
+--- a/arch/lkl/include/asm/external_tasks.h
++++ b/arch/lkl/include/asm/external_tasks.h
+@@ -55,7 +55,8 @@
+ 	s32 pid, tgid, ppid, syscall_number;
+ 	u32 state, exit_state, handle_state, flags;
+ 	u32 notify_count, notify_missing, reserved[2];
+-	u64 pending_signals, shared_signals, sleep_pc[3];
++	u64 pending_signals, shared_signals;
++	s64 sleep_pc[3];
+ 	char comm[16];
+ };
+ struct lkl_external_guest_census {
+diff --git a/arch/lkl/kernel/external_tasks.c b/arch/lkl/kernel/external_tasks.c
+--- a/arch/lkl/kernel/external_tasks.c
++++ b/arch/lkl/kernel/external_tasks.c
+@@ -5052,7 +5052,7 @@
+ 			unsigned long pc = READ_ONCE(task->thread.sleep_pc[i]);
+ 
+ 			entry->sleep_pc[i] = pc ?
+-				pc - (unsigned long)&lkl_cpu_get : 0;
++				(s64)pc - (s64)(unsigned long)&lkl_cpu_get : 0;
+ 		}
+ 	}
+ 	rcu_read_unlock();
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -802,7 +802,8 @@
+ 	int32_t pid, tgid, ppid, syscall_number;
+ 	uint32_t state, exit_state, handle_state, flags;
+ 	uint32_t notify_count, notify_missing, reserved[2];
+-	uint64_t pending_signals, shared_signals, sleep_pc[3];
++	uint64_t pending_signals, shared_signals;
++	int64_t sleep_pc[3];
+ 	char comm[16];
+ };
+ struct lkl_external_guest_census {

@@ -1,0 +1,200 @@
+--- a/tools/lkl/tests/ext-user-entry.c
++++ b/tools/lkl/tests/ext-user-entry.c
+@@ -18,6 +18,7 @@
+ #define X64_NR_WRITE             1
+ #define X64_NR_CLOSE             3
+ #define X64_NR_GETPID            39
++#define X64_NR_CLONE             56
+ #define X64_NR_EXIT              60
+ #define X64_NR_UNAME             63
+ #define X64_NR_PRCTL             157
+@@ -372,6 +373,55 @@
+ 	return finish_child(child, action, LKL_SIGKILL);
+ }
+ 
++/*
++ * A native endpoint can disappear before its first external-user entry. Its
++ * Linux task must then exit through exit_commit's continuation, not the
++ * parent's syscall guard (which was active when clone copied thread flags).
++ */
++static int prove_unentered_child_exit(void)
++{
++	struct lkl_external_task_identity identity;
++	struct lkl_external_task *parent, *child;
++	struct lkl_ext_user_lifecycle lifecycle;
++	struct lkl_ext_user_regs regs;
++	int wait_status;
++	long action;
++
++	if (start_child("ext-unentered-parent", &parent, &regs, &identity))
++		return -1;
++	for (int round = 0; round < 16; round++) {
++		action = enter_syscall(parent, &regs, X64_NR_CLONE,
++				       LKL_SIGCHLD, 0, 0, 0, 0, 0);
++		if (expect_long("clone action", action, LKL_EXT_USER_FORK_CHILD) ||
++		    expect_long("take clone lifecycle",
++				lkl_ext_user_take_lifecycle(parent, &lifecycle), 0))
++			return -1;
++		child = lifecycle.child;
++		if (!child ||
++		    expect_long("ack clone lifecycle",
++				lkl_ext_user_lifecycle_started(parent,
++					LKL_EXT_USER_FORK_CHILD), 0) ||
++		    expect_long("unbind clone parent",
++				lkl_external_task_unbind(parent), 0) ||
++		    expect_long("bind unentered child",
++				lkl_external_task_bind(child), 0) ||
++		    expect_long("exit unentered child",
++				lkl_external_task_exit_commit(child, LKL_SIGKILL), 0) ||
++		    expect_long("rebind clone parent",
++				lkl_external_task_bind(parent), 0) ||
++		    expect_long("wait unentered child",
++				lkl_external_task_wait(parent, child, 0, &wait_status),
++				lifecycle.pid) ||
++		    expect_long("unentered child signal", wait_status, LKL_SIGKILL) ||
++		    expect_long("release unentered child",
++				lkl_external_task_release(child), 0))
++			return -1;
++	}
++	lkl_test_logf("ext-user-entry: 16 children exited before first entry\n");
++	action = enter_syscall(parent, &regs, X64_NR_EXIT, 0, 0, 0, 0, 0, 0);
++	return finish_child(parent, action, 0);
++}
++
+ static int lkl_test_ext_user_entry(void)
+ {
+ 	struct lkl_external_task_identity identity;
+@@ -385,7 +435,8 @@
+ 	    identity.pid != 1 || build_entry_image() ||
+ 	    write_file(ENTRY_INPUT_PATH, ENTRY_PAYLOAD,
+ 		       sizeof(ENTRY_PAYLOAD) - 1, 0600) ||
+-	    prove_entry_table() || prove_seccomp_filter() || prove_seccomp_strict())
++	    prove_unentered_child_exit() || prove_entry_table() ||
++	    prove_seccomp_filter() || prove_seccomp_strict())
+ 		return TEST_FAILURE;
+ 
+ 	lkl_test_logf("ext-user-entry: getpid/uname/openat/read/write, "
+--- a/arch/lkl/include/asm/processor.h
++++ b/arch/lkl/include/asm/processor.h
+@@ -60,6 +60,7 @@ struct thread_struct {
+ 	bool ext_user_is_syscall;
+ 	struct lkl_external_task *ext_user_task;
+ 	bool ext_user_active;
++	bool ext_user_uaccess;
+ 	bool lifecycle_pending;
+ 	bool lifecycle_taken;
+ 	bool ext_user_exec_inplace;
+--- a/arch/lkl/kernel/threads.c
++++ b/arch/lkl/kernel/threads.c
+@@ -3,6 +3,7 @@
+ #include <linux/sched/task.h>
+ #include <linux/sched/signal.h>
+ #include <asm/host_ops.h>
++#include <asm/ext_user_mm.h>
+ #include <asm/ext_user.h>
+ #include <asm/cpu.h>
+ #include <asm/sched.h>
+--- a/arch/lkl/kernel/threads.c
++++ b/arch/lkl/kernel/threads.c
+@@ -183,6 +183,19 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+ 	struct thread_info *ti = task_thread_info(p);
+ 	struct thread_bootstrap_arg *tba;
+ 
++	/*
++	 * Native continuations and host-thread ownership cannot cross clone.
++	 * This includes io_uring workers with args->fn, not only external-user
++	 * children. They start on a fresh native thread and native stack.
++	 */
++	clear_ti_thread_flag(ti, TIF_HOST_THREAD);
++	clear_ti_thread_flag(ti, TIF_SCHED_JB);
++	clear_ti_thread_flag(ti, TIF_EXIT_JB);
++	clear_ti_thread_flag(ti, TIF_EXT_USER_EXIT_JB);
+ #ifdef CONFIG_LKL_EXT_USER
++	p->thread.ext_user_active = false;
++	p->thread.ext_user_task = NULL;
++	p->thread.ext_user_uaccess =
++		args->io_thread && lkl_ext_user_mm_managed(p->mm);
+ 	if (!args->fn && lkl_ext_user_active())
+ 		return lkl_ext_user_copy_thread(p, args);
+--- a/arch/lkl/include/asm/ext_user.h
++++ b/arch/lkl/include/asm/ext_user.h
+@@ -159,4 +159,8 @@ long lkl_ext_user_exec(struct lkl_external_task *task, const char *path,
+ 
+ /* True only while an external-user entry is executing on the current task. */
+ bool lkl_ext_user_active(void);
++/*
++ * True while current's user pointers require external-mm translation.
++ */
++bool lkl_ext_user_uaccess(void);
+ long lkl_ext_user_shutdown_requested(void);
+--- a/arch/lkl/include/asm/uaccess.h
++++ b/arch/lkl/include/asm/uaccess.h
+@@ -20,7 +20,7 @@ lkl_ext_user_access_ok(const void __user *ptr, unsigned long size)
+ 	unsigned long address = (unsigned long)ptr;
+ 
+ 	/* Preserve flat LKL's historical wrapping-range rejection. */
+-	if (!lkl_ext_user_active())
++	if (!lkl_ext_user_uaccess())
+ 		return address <= ~0UL - size;
+ 
+ 	return size <= LKL_EXT_USER_TASK_SIZE &&
+--- a/arch/lkl/kernel/ext_user/uaccess.c
++++ b/arch/lkl/kernel/ext_user/uaccess.c
+@@ -24,6 +24,16 @@ struct lkl_ext_user_page {
+ 	bool atomic;
+ };
+ 
++/*
++ * External entry state is deliberately not inherited by native io_uring
++ * workers. Only Linux's explicit io_thread clone marker binds their managed
++ * mm for uaccess; host syscall service stubs also have fn but use host pointers.
++ */
++bool lkl_ext_user_uaccess(void)
++{
++	return lkl_ext_user_active() || current->thread.ext_user_uaccess;
++}
++
+ static bool lkl_ext_user_range_ok(unsigned long address, unsigned long size)
+ {
+ 	return size <= LKL_EXT_USER_TASK_SIZE &&
+@@ -345,6 +356,6 @@ unsigned long raw_copy_from_user(void *to, const void __user *from,
+ 				 unsigned long n)
+ {
+-	if (!lkl_ext_user_active()) {
++	if (!lkl_ext_user_uaccess()) {
+ 		memcpy(to, (const void __force *)from, n);
+ 		return 0;
+ 	}
+@@ -357,6 +368,6 @@ unsigned long raw_copy_to_user(void __user *to, const void *from,
+ 			       unsigned long n)
+ {
+-	if (!lkl_ext_user_active()) {
++	if (!lkl_ext_user_uaccess()) {
+ 		memcpy((void __force *)to, from, n);
+ 		return 0;
+ 	}
+@@ -393,7 +404,7 @@ static unsigned long lkl_ext_user_clear_mm(struct mm_struct *mm,
+ 
+ unsigned long __clear_user(void __user *to, unsigned long n)
+ {
+-	if (!lkl_ext_user_active()) {
++	if (!lkl_ext_user_uaccess()) {
+ 		memset((void __force *)to, 0, n);
+ 		return 0;
+ 	}
+@@ -506,6 +517,6 @@ int arch_futex_atomic_op_inuser(int op, u32 oparg, int *oval,
+ 				u32 __user *uaddr)
+ {
+-	if (lkl_ext_user_active())
++	if (lkl_ext_user_uaccess())
+ 		return lkl_futex_atomic_op_mm(current->mm, op, oparg, oval,
+ 					   uaddr);
+ 	if (!IS_ALIGNED((unsigned long)uaddr, sizeof(*uaddr)))
+@@ -519,6 +530,6 @@ int futex_atomic_cmpxchg_inatomic(u32 *uval, u32 __user *uaddr,
+ 				  u32 oldval, u32 newval)
+ {
+-	if (lkl_ext_user_active())
++	if (lkl_ext_user_uaccess())
+ 		return lkl_futex_cmpxchg_mm(current->mm, uval, uaddr,
+ 					     oldval, newval);
+ 	if (!IS_ALIGNED((unsigned long)uaddr, sizeof(*uaddr)))

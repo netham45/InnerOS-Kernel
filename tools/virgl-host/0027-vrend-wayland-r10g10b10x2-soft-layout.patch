@@ -1,0 +1,167 @@
+From: WaylandBridge.VenusImport <waylandbridge@local>
+Subject: [PATCH] vrend: accept 32-bit Wayland WSI images; contain unsupported modifiers
+
+---
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -3680,23 +3680,14 @@
+    }
+ }
+ 
+-/* A Venus HOST3D blob is shared CPU memory, not a dma-buf.  The writer's
+- * present fence is waited by the guest before its virgl command uses this
+- * resource.  Compare the whole layout (including row padding) at each
+- * source-use boundary; only changed frames cross the CPU->GPU bus. */
+-static int vrend_venus_refresh(struct vrend_resource *gr)
+-{
+-   const char *src;
++/* Both live SHM refreshes and the unsupported-modifier error image need
++ * the same GL upload and restored pixel/texture state. */
++static int vrend_venus_upload(struct vrend_resource *gr, const void *src)
++{
+    GLint old_tex, old_unpack, old_align, old_pbo;
+-   GLenum format, type;
+-
+-   if (!gr->venus_shm)
+-      return 0;
+-   src = (const char *)gr->venus_shm + gr->venus_offset;
+-   if (gr->venus_valid && !memcmp(gr->venus_shadow, src, gr->venus_span))
+-      return 0;
+-   format = tex_conv_table[gr->base.format].glformat;
+-   type = tex_conv_table[gr->base.format].gltype;
++   GLenum format = tex_conv_table[gr->base.format].glformat;
++   GLenum type = tex_conv_table[gr->base.format].gltype;
++
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &old_tex);
+    glGetIntegerv(GL_UNPACK_ROW_LENGTH, &old_unpack);
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &old_align);
+@@ -3705,14 +3696,30 @@
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, gr->venus_stride / 4);
+    glBindTexture(GL_TEXTURE_2D, gr->gl_id);
+-   glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
+-                   gr->base.width0, gr->base.height0, format, type, src);
++   glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, gr->base.width0,
++                   gr->base.height0, format, type, src);
+    glBindTexture(GL_TEXTURE_2D, old_tex);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, old_unpack);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, old_align);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, old_pbo);
+-   if (glGetError() != GL_NO_ERROR)
+-      return EINVAL;
++   return glGetError() == GL_NO_ERROR ? 0 : EINVAL;
++}
++
++/* The guest waits the writer's present fence before submitting source uses.
++ * A bound sampler view survives across submits, so compare on every DRAW. */
++static int vrend_venus_refresh(struct vrend_resource *gr)
++{
++   const char *src;
++   int ret;
++
++   if (!gr->venus_shm)
++      return 0;
++   src = (const char *)gr->venus_shm + gr->venus_offset;
++   if (gr->venus_valid && !memcmp(gr->venus_shadow, src, gr->venus_span))
++      return 0;
++   ret = vrend_venus_upload(gr, src);
++   if (ret)
++      return ret;
+    memcpy(gr->venus_shadow, src, gr->venus_span);
+    gr->venus_valid = true;
+    return 0;
+@@ -8798,7 +8805,7 @@
+ 
+    if (!image_oes) {
+       vrend_resource_d3d_init(gr, format);
+-      if (!gr->venus_shm)
++      if (!gr->venus_shadow)
+          vrend_resource_gbm_init(gr, format);
+       if (gr->gbm_bo && !has_bit(gr->storage_bits, VREND_STORAGE_EGL_IMAGE))
+          return 0;
+@@ -9043,8 +9050,9 @@
+ #ifndef WIN32
+       munmap(res->venus_shm, res->venus_offset + res->venus_span);
+ #endif
++   }
++   if (res->venus_span)
+       venus_import_bytes -= res->venus_span;
+-   }
+    free(res->venus_shadow);
+ 
+    if (res->rbo_id) {
+@@ -13521,18 +13529,23 @@
+    struct vrend_resource *gr;
+    struct stat st;
+    uint64_t stride, span, mapped;
++   bool unsupported_modifier;
+    int ret;
+ 
+    if (args->width == 0 || args->height == 0 ||
+        args->width > 8192 || args->height > 8192 ||
+        args->plane_count != 1 ||
+-       (args->modifier != 0 && args->modifier != DRM_FORMAT_MOD_INVALID &&
+-        args->modifier != UINT64_MAX) ||
+-       (args->format != VIRGL_FORMAT_B8G8R8X8_UNORM &&
+-        args->format != VIRGL_FORMAT_B8G8R8A8_UNORM &&
+-        args->format != VIRGL_FORMAT_R8G8B8X8_UNORM &&
+-        args->format != VIRGL_FORMAT_R8G8B8A8_UNORM))
++       args->format >= VIRGL_FORMAT_MAX ||
++       !util_format_is_plain(args->format) ||
++       util_format_is_depth_or_stencil(args->format) ||
++       util_format_get_blocksizebits(args->format) != 32 ||
++       !tex_conv_table[args->format].internalformat ||
++       !tex_conv_table[args->format].glformat ||
++       !tex_conv_table[args->format].gltype)
+       return EINVAL;
++   unsupported_modifier = args->modifier != 0 &&
++                          args->modifier != DRM_FORMAT_MOD_INVALID &&
++                          args->modifier != UINT64_MAX;
+ 
+    stride = args->plane_strides[0];
+    if (stride < (uint64_t)args->width * 4 || stride % 4 ||
+@@ -13549,16 +13562,19 @@
+    gr = vrend_resource_create(create_args);
+    if (!gr)
+       return ENOMEM;
+-   gr->venus_shadow = malloc((size_t)span);
++   gr->venus_shadow = unsupported_modifier ? calloc(1, (size_t)span) :
++                                             malloc((size_t)span);
+    if (!gr->venus_shadow) {
+       vrend_renderer_resource_destroy(gr);
+       return ENOMEM;
+    }
+-   gr->venus_shm = mmap(NULL, (size_t)mapped, PROT_READ, MAP_SHARED, res->fd, 0);
+-   if (gr->venus_shm == MAP_FAILED) {
+-      gr->venus_shm = NULL;
+-      vrend_renderer_resource_destroy(gr);
+-      return ENOMEM;
++   if (!unsupported_modifier) {
++      gr->venus_shm = mmap(NULL, (size_t)mapped, PROT_READ, MAP_SHARED, res->fd, 0);
++      if (gr->venus_shm == MAP_FAILED) {
++         gr->venus_shm = NULL;
++         vrend_renderer_resource_destroy(gr);
++         return ENOMEM;
++      }
+    }
+    gr->venus_span = (size_t)span;
+    gr->venus_offset = args->plane_offsets[0];
+@@ -13568,6 +13584,17 @@
+    if (ret) {
+       vrend_renderer_resource_destroy(gr);
+       return ret;
++   }
++   if (unsupported_modifier) {
++      /* A non-linear modifier cannot describe this linear SHM byte layout.
++       * Supply an explicitly cleared texture rather than importing garbage
++       * or killing the compositor's entire rendering context.  Charge the
++       * snapshot quota and never refresh it from the invalid source. */
++      ret = vrend_venus_upload(gr, gr->venus_shadow);
++      if (ret) {
++         vrend_renderer_resource_destroy(gr);
++         return ret;
++      }
+    }
+    *out = gr;
+    return 0;

@@ -1,0 +1,266 @@
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index c83a156..179e1cb 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -66,7 +66,7 @@ LKL_ENTRY_POINTS := lkl_start_kernel lkl_sys_halt lkl_syscall lkl_trigger_irq \
+ 	lkl_cpu_acct_runs_snapshot lkl_cpu_acct_holdhist_snapshot \
+ 	lkl_cpu_acct_phases_snapshot lkl_cpu_acct_ext_runs \
+ 	lkl_cpu_acct_idle_snapshot lkl_cpu_acct_longholds_snapshot \
+-	lkl_cpu_acct_irqs_snapshot lkl_cpu_acct_preempt_snapshot lkl_cpu_spin_configure \
++	lkl_cpu_acct_irqs_snapshot lkl_cpu_acct_preempt_snapshot lkl_cpu_acct_slices_snapshot lkl_cpu_spin_configure \
+ 	lkl_cpu_acct_cputime_enable \
+ 	lkl_external_task_claim_init \
+ 	lkl_external_task_bind lkl_external_task_bind_diagnostic \
+diff --git a/arch/lkl/include/asm/cpu_acct.h b/arch/lkl/include/asm/cpu_acct.h
+index ef8c56f..69cba38 100644
+--- a/arch/lkl/include/asm/cpu_acct.h
++++ b/arch/lkl/include/asm/cpu_acct.h
+@@ -346,6 +346,44 @@ struct lkl_cpu_acct_preempt {
+ };
+ int lkl_cpu_acct_preempt_snapshot(struct lkl_cpu_acct_preempt *out);
+ void lkl_cpu_acct_cputime_enable(int on);
++
++/*
++ * Per-slice CPU time (patch 0325).  The hold-level comparison of wall time
++ * against the CPU time of the thread that STARTED the hold counts another
++ * thread's run as "lost" when a hold chains A -> B -> A.  Here each lease slice
++ * (one Linux task running on the lease, see struct lkl_cpu_acct_runs) is timed
++ * against the CPU time of the host thread that actually ran it, sampled where
++ * that thread resumed (lkl_cpu_acct_slice_resume(), after every cross-thread
++ * hand-off) and where the slice closed:
++ *   gap  = slice end of the previous task -> this thread running again: the
++ *          hand-off latency (semaphore wake + scheduling) with the lease held
++ *          and nobody running;
++ *   run  = resumed -> slice closed, of which cpu = thread CPU time and
++ *          lost = run - cpu: the running task's thread was descheduled or
++ *          blocked in the host.
++ * Per slice key (syscall number or LKL_CPU_ACCT_KEY_*).  Slices whose thread
++ * could not be matched are counted in unmeasured (wall cycles in
++ * unmeasured_tsc).  Costs one thread-CPU-time system call per slice close and
++ * one per resume; off with lkl_cpu_acct_cputime_enable(0).
++ */
++#define LKL_CPU_ACCT_SLICE_HIST 24
++struct lkl_cpu_acct_slices {
++	u64 version;
++	u64 enabled;
++	u64 slices[LKL_CPU_ACCT_KEYS];
++	u64 gap_tsc[LKL_CPU_ACCT_KEYS];
++	u64 run_tsc[LKL_CPU_ACCT_KEYS];
++	u64 cpu_ns[LKL_CPU_ACCT_KEYS];
++	u64 lost_ns[LKL_CPU_ACCT_KEYS];
++	u64 max_lost_ns[LKL_CPU_ACCT_KEYS];
++	u64 unmeasured[LKL_CPU_ACCT_KEYS];
++	u64 unmeasured_tsc[LKL_CPU_ACCT_KEYS];
++	/* log2 microseconds (bucket b: [2^(b-1), 2^b) us, 0 = under 1 us) */
++	u64 gap_hist[LKL_CPU_ACCT_SLICE_HIST];
++	u64 lost_hist[LKL_CPU_ACCT_SLICE_HIST];
++};
++int lkl_cpu_acct_slices_snapshot(struct lkl_cpu_acct_slices *out);
++void lkl_cpu_acct_slice_resume(void);
+ void lkl_cpu_acct_sirq_add(unsigned int vec, u64 cycles);
+ void lkl_cpu_acct_irq_add(unsigned int irq, u64 cycles);
+ void lkl_cpu_acct_irq_exit_add(u64 cycles);
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+index 20e8799..ea427b1 100644
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -237,12 +237,97 @@ static struct lkl_cpu_acct_slice cpu_acct_slice_log[LKL_CPU_ACCT_SLICE_LOG];
+ static unsigned int cpu_acct_slice_n, cpu_acct_slice_dropped;
+ static struct lkl_cpu_acct_longholds cpu_acct_long = { .version = 1 };
+ 
++/*
++ * Per-slice CPU time (patch 0325): the host thread that is running the
++ * current slice, its CPU time and the TSC when it resumed.  Written under the
++ * lease.  See struct lkl_cpu_acct_slices.
++ */
++static bool cpu_acct_hold_sampled;	/* defined with the preempt accounting */
++static bool cpu_acct_cputime_off;
++static int lkl_cpu_acct_copy(const void *src_, void *dst_, size_t size);
++static struct lkl_cpu_acct_slices cpu_acct_slices = { .version = 1 };
++static lkl_thread_t cpu_acct_sl_thread;
++static u64 cpu_acct_sl_cpu0, cpu_acct_sl_run0;
++static bool cpu_acct_sl_valid;
++
++static unsigned int lkl_cpu_acct_slice_bucket(u64 ns)
++{
++	return min_t(unsigned int, fls64(ns / 1000), LKL_CPU_ACCT_SLICE_HIST - 1);
++}
++
++/* A host thread resumed after a hand-off and now runs the lease. */
++void lkl_cpu_acct_slice_resume(void)
++{
++	if (!cpu_acct_hold_sampled)
++		return;
++	cpu_acct_sl_thread = lkl_ops->thread_self();
++	cpu_acct_sl_cpu0 = lkl_ops->thread_cputime();
++	cpu_acct_sl_run0 = lkl_cpu_acct_tsc();
++	cpu_acct_sl_valid = true;
++}
++
++static void lkl_cpu_acct_slice_close(unsigned int key, u64 now,
++				     u64 prev_close)
++{
++	struct lkl_cpu_acct_slices *sl = &cpu_acct_slices;
++	u64 cpu1;
++
++	if (!cpu_acct_hold_sampled)
++		return;
++	cpu1 = lkl_ops->thread_cputime();
++	if (cpu_acct_sl_valid &&
++	    lkl_ops->thread_equal(cpu_acct_sl_thread, lkl_ops->thread_self()) &&
++	    cpu_acct_sl_run0 >= prev_close && now >= cpu_acct_sl_run0) {
++		u64 run = now - cpu_acct_sl_run0;
++		u64 gap = cpu_acct_sl_run0 - prev_close;
++		u64 run_ns = lkl_tsc_cycles_to_ns(run);
++		u64 cpu_ns = cpu1 > cpu_acct_sl_cpu0 ?
++			cpu1 - cpu_acct_sl_cpu0 : 0;
++		u64 lost = run_ns > cpu_ns ? run_ns - cpu_ns : 0;
++
++		sl->slices[key]++;
++		sl->gap_tsc[key] += gap;
++		sl->run_tsc[key] += run;
++		sl->cpu_ns[key] += cpu_ns;
++		sl->lost_ns[key] += lost;
++		if (lost > sl->max_lost_ns[key])
++			sl->max_lost_ns[key] = lost;
++		sl->gap_hist[lkl_cpu_acct_slice_bucket(
++			lkl_tsc_cycles_to_ns(gap))]++;
++		sl->lost_hist[lkl_cpu_acct_slice_bucket(lost)]++;
++	} else {
++		sl->unmeasured[key]++;
++		sl->unmeasured_tsc[key] += now - prev_close;
++	}
++	/*
++	 * Provisionally the next slice starts on this same thread (fiber to
++	 * fiber, or a task that runs here); a cross-thread hand-off overwrites
++	 * this in lkl_cpu_acct_slice_resume(), and a mismatch is counted as
++	 * unmeasured at the next close.
++	 */
++	cpu_acct_sl_thread = lkl_ops->thread_self();
++	cpu_acct_sl_cpu0 = cpu1;
++	cpu_acct_sl_run0 = now;
++	cpu_acct_sl_valid = true;
++}
++
++int lkl_cpu_acct_slices_snapshot(struct lkl_cpu_acct_slices *out)
++{
++	if (!out)
++		return -EINVAL;
++	cpu_acct_slices.enabled = lkl_ops->thread_cputime &&
++		!cpu_acct_cputime_off;
++	return lkl_cpu_acct_copy(&cpu_acct_slices, out, sizeof(*out));
++}
++
+ static void lkl_cpu_acct_seg_close_key(struct task_struct *task,
+ 				       unsigned int key, u64 now)
+ {
+ 	if (cpu_acct_seg_start && now > cpu_acct_seg_start) {
+ 		u64 delta = now - cpu_acct_seg_start;
+ 
++		lkl_cpu_acct_slice_close(key, now, cpu_acct_seg_start);
++
+ 		cpu_acct_runs.run_tsc[key] += delta;
+ 		cpu_acct_runs.segs[key]++;
+ 		if (key == LKL_CPU_ACCT_KEY_EXTOTHER)
+@@ -442,6 +527,11 @@ static void lkl_cpu_acct_hold_begin(unsigned int who)
+ 		cpu_acct_hold_cpu0 = lkl_ops->thread_cputime();
+ 	}
+ 	cpu.acct_start = lkl_cpu_acct_tsc();
++	/* The first slice of the hold runs on the acquiring thread. */
++	cpu_acct_sl_thread = cpu_acct_hold_thread;
++	cpu_acct_sl_cpu0 = cpu_acct_hold_cpu0;
++	cpu_acct_sl_run0 = cpu.acct_start;
++	cpu_acct_sl_valid = cpu_acct_hold_sampled;
+ 	if (cpu_acct_idle_since) {
+ 		/* Unowned with waiters since the last release. */
+ 		u64 idle = cpu.acct_start - cpu_acct_idle_since;
+diff --git a/arch/lkl/kernel/threads.c b/arch/lkl/kernel/threads.c
+index f4fd527..1fea4a6 100644
+--- a/arch/lkl/kernel/threads.c
++++ b/arch/lkl/kernel/threads.c
+@@ -207,6 +207,7 @@ struct task_struct *__switch_to(struct task_struct *prev,
+ 	if (_next->fiber) {
+ 		if (_prev->fiber) {
+ 			switch_fiber(_prev->fiber, _next->fiber, NULL);
++			lkl_cpu_acct_slice_resume();
+ 			return abs_prev;
+ 		}
+ 
+@@ -217,6 +218,7 @@ struct task_struct *__switch_to(struct task_struct *prev,
+ 			lkl_ops->jmp_buf_longjmp(&_prev_jb, 1);
+ 		if (selected != prev)
+ 			lkl_ops->sem_down(_prev->sched_sem);
++		lkl_cpu_acct_slice_resume();
+ 		if (_prev->dead) {
+ 			kasan_unpoison_stack();
+ 			lkl_ops->thread_exit();
+@@ -228,6 +230,7 @@ struct task_struct *__switch_to(struct task_struct *prev,
+ 	if (_prev->fiber) {
+ 		if (lkl_ops->fiber_home() == next) {
+ 			switch_fiber(_prev->fiber, NULL, next);
++			lkl_cpu_acct_slice_resume();
+ 			return abs_prev;
+ 		}
+ 		/*
+@@ -236,6 +239,7 @@ struct task_struct *__switch_to(struct task_struct *prev,
+ 		 * its context is still being saved on the old carrier.
+ 		 */
+ 		switch_fiber_unchecked(_prev->fiber, NULL, next);
++		lkl_cpu_acct_slice_resume();
+ 		return abs_prev;
+ 	}
+ 
+@@ -255,6 +259,7 @@ struct task_struct *__switch_to(struct task_struct *prev,
+ 	if (jump)
+ 		lkl_ops->jmp_buf_longjmp(&_prev_jb, 1);
+ 	lkl_ops->sem_down(_prev->sched_sem);
++	lkl_cpu_acct_slice_resume();
+ 
+ 	if (_prev->dead) {
+ 		kasan_unpoison_stack();
+@@ -325,6 +330,7 @@ void switch_to_host_task(struct task_struct *task)
+ 		thread_sched_jb();
+ 		lkl_ops->sem_down(task_thread_info(task)->sched_sem);
+ 	}
++	lkl_cpu_acct_slice_resume();
+ 	scheduled = lkl_cpu_acct_tsc();
+ 	acct_bind = false;
+ 	if (entry)
+@@ -357,6 +363,7 @@ static void thread_bootstrap(void *_tba)
+ 	void *arg = tba->arg;
+ 
+ 	lkl_ops->sem_down(ti->sched_sem);
++	lkl_cpu_acct_slice_resume();
+ 	kfree(tba);
+ 	if (ti->prev_sched)
+ 		schedule_tail(ti->prev_sched);
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index 56c305c..d98ab61 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -582,6 +582,25 @@ struct lkl_cpu_acct_preempt {
+ 	uint64_t op_max_lost_ns[LKL_CPU_ACCT_PREEMPT_OPS];
+ };
+ int lkl_cpu_acct_preempt_snapshot(struct lkl_cpu_acct_preempt *out);
++
++/* Per-slice CPU time (patch 0325); see asm/cpu_acct.h in the kernel tree. */
++#define LKL_CPU_ACCT_SLICES_DECLARED_BY_KERNEL 1
++#define LKL_CPU_ACCT_SLICE_HIST 24
++struct lkl_cpu_acct_slices {
++	uint64_t version;
++	uint64_t enabled;
++	uint64_t slices[LKL_CPU_ACCT_KEYS];
++	uint64_t gap_tsc[LKL_CPU_ACCT_KEYS];
++	uint64_t run_tsc[LKL_CPU_ACCT_KEYS];
++	uint64_t cpu_ns[LKL_CPU_ACCT_KEYS];
++	uint64_t lost_ns[LKL_CPU_ACCT_KEYS];
++	uint64_t max_lost_ns[LKL_CPU_ACCT_KEYS];
++	uint64_t unmeasured[LKL_CPU_ACCT_KEYS];
++	uint64_t unmeasured_tsc[LKL_CPU_ACCT_KEYS];
++	uint64_t gap_hist[LKL_CPU_ACCT_SLICE_HIST];
++	uint64_t lost_hist[LKL_CPU_ACCT_SLICE_HIST];
++};
++int lkl_cpu_acct_slices_snapshot(struct lkl_cpu_acct_slices *out);
+ void lkl_cpu_acct_cputime_enable(int on);
+ 
+ /*

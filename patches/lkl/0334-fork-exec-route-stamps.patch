@@ -1,0 +1,532 @@
+diff --git a/arch/lkl/include/asm/cpu_acct.h b/arch/lkl/include/asm/cpu_acct.h
+index c4e7234..f764c95 100644
+--- a/arch/lkl/include/asm/cpu_acct.h
++++ b/arch/lkl/include/asm/cpu_acct.h
+@@ -309,9 +309,47 @@ enum lkl_cpu_acct_phase {
+ 	LKL_CPU_ACCT_PH_ANON_CHARGE,	/* 4x mem_cgroup_charge + swaprate throttle */
+ 	LKL_CPU_ACCT_PH_ANON_COMMIT,	/* pte lock .. rmap/lru/set_ptes/mmu_cache */
+ 	LKL_CPU_ACCT_PH_ANON_TOTAL,	/* do_anonymous_page, whole (managed mm) */
++	/*
++	 * Fork/exec/exit route stamps (patch 0334); names match
++	 * local://fork-exec-route.md.  wall = TSC cycles, off = of those the
++	 * task was switched out; aux as noted.
++	 */
++	LKL_CPU_ACCT_PH_RT_LEASE_WAIT,	/* route syscall: lease wait (aux: nr) */
++	LKL_CPU_ACCT_PH_CLONE_PRE,	/* __copy_process start -> copy_mm */
++	LKL_CPU_ACCT_PH_CLONE_COPYMM,	/* copy_mm (dup_mm incl.) */
++	LKL_CPU_ACCT_PH_CLONE_MMINIT,	/* dup_mm: mm_init + ext mm_init */
++	LKL_CPU_ACCT_PH_CLONE_MMLOCK,	/* dup_mmap: mmap_write_lock(oldmm) */
++	LKL_CPU_ACCT_PH_CLONE_BATCHEND,	/* dup_mmap: fork_batch_end (reconcile
++					 * + host flush) */
++	LKL_CPU_ACCT_PH_CLONE_COPYTHREAD, /* copy_thread */
++	LKL_CPU_ACCT_PH_CLONE_KTAIL,	/* kernel_clone: copy_process returned
++					 * -> child deferred (pid, vfork) */
++	LKL_CPU_ACCT_PH_CLONE_ADOPT,	/* post_syscall: adopt_task (child
++					 * handle + lifecycle publish) */
++	LKL_CPU_ACCT_PH_CHILD_BIND,	/* first bind of the TASK_NEW child:
++					 * wake_up_new_task .. first schedule */
++	LKL_CPU_ACCT_PH_EXEC_BPRM,	/* alloc_bprm (open + bprm_mm_init) */
++	LKL_CPU_ACCT_PH_EXEC_MMINIT,	/* bprm_mm_init (new mm + temp stack) */
++	LKL_CPU_ACCT_PH_EXEC_STRINGS,	/* count/copy_strings argv+envp */
++	LKL_CPU_ACCT_PH_EXEC_BINPRM,	/* bprm_execve (handler search, ELF
++					 * load incl. begin_new_exec) */
++	LKL_CPU_ACCT_PH_EXEC_ELFHDR,	/* load_elf_binary entry -> before
++					 * begin_new_exec (header/interp reads) */
++	LKL_CPU_ACCT_PH_EXEC_DETHREAD,	/* begin_new_exec: de_thread */
++	LKL_CPU_ACCT_PH_EXEC_MMAP,	/* exec_mmap incl. old mm mmput
++					 * (aux: 1 old mm freed here) */
++	LKL_CPU_ACCT_PH_EXEC_ARGPAGES,	/* setup_arg_pages */
++	LKL_CPU_ACCT_PH_EXEC_ELFLOAD,	/* ELF segment mapping loop */
++	LKL_CPU_ACCT_PH_EXEC_INTERP,	/* load_elf_interp */
++	LKL_CPU_ACCT_PH_EXEC_TABLES,	/* create_elf_tables */
++	LKL_CPU_ACCT_PH_EXEC_FINISH,	/* finalize_exec + START_THREAD */
++	LKL_CPU_ACCT_PH_EXIT_TAIL,	/* do_exit after exit_notify -> dead */
++	LKL_CPU_ACCT_PH_EXIT_REACQ,	/* exiting task: lease re-acquire wait */
++	LKL_CPU_ACCT_PH_EXIT_POST,	/* lkl_ext_user_post_exit */
++	LKL_CPU_ACCT_PH_REAP_RELEASE,	/* wait_task_zombie: release_task */
+ 	LKL_CPU_ACCT_PH_COUNT
+ };
+-#define LKL_CPU_ACCT_PH_SLOTS 64
++#define LKL_CPU_ACCT_PH_SLOTS 96
+ struct lkl_cpu_acct_phases {
+ 	u64 version;
+ 	u64 count[LKL_CPU_ACCT_PH_SLOTS];
+@@ -601,6 +639,23 @@ int lkl_cpu_acct_ext_runs(struct lkl_cpu_acct_site *out, unsigned int max,
+ 	if (_s) \
+ 		lkl_cpu_acct_op_sample_end((ph), _w, _c); \
+ 	_r; })
++/* Syscalls of the fork/exec/exit route (0334): fork vfork clone execve exit
++ * exit_group execveat clone3. */
++static __always_inline bool lkl_cpu_acct_route_nr(u64 nr)
++{
++	return nr == 56 || nr == 57 || nr == 58 || nr == 59 || nr == 60 ||
++	       nr == 231 || nr == 322 || nr == 435;
++}
++/* Time one expression as phase @ph when @on (wall and switched-out cycles). */
++#define LKL_ACCT_STEP_IF(on, ph, expr) ({ \
++	bool _on = (on); \
++	u64 _t = _on ? lkl_cpu_acct_tsc() : 0; \
++	u64 _o = _on ? lkl_cpu_acct_off_total() : 0; \
++	__typeof__(expr) _r = (expr); \
++	if (_on) \
++		lkl_cpu_acct_ph_add((ph), lkl_cpu_acct_tsc() - _t, \
++				    lkl_cpu_acct_off_total() - _o); \
++	_r; })
+ bool lkl_cpu_acct_op_sample_begin(u64 now, u64 *cputime_ns);
+ void lkl_cpu_acct_op_sample_end(unsigned int ph, u64 wall_cycles, u64 cpu0_ns);
+ 
+diff --git a/arch/lkl/kernel/ext_user/entry.c b/arch/lkl/kernel/ext_user/entry.c
+index 6301586..e1fadb9 100644
+--- a/arch/lkl/kernel/ext_user/entry.c
++++ b/arch/lkl/kernel/ext_user/entry.c
+@@ -711,11 +711,21 @@ static long lkl_ext_run(struct lkl_external_task *handle,
+ 	set_ti_thread_flag(ti, TIF_EXT_USER_EXIT_JB);
+ 	lkl_ops->jmp_buf_set(&ti->ext_user_exit_jb, lkl_ext_run_guarded);
+ 	if (READ_ONCE(task->exit_state)) {
++		u64 acct_t0 = lkl_cpu_acct_tsc(), acct_t1;
++
+ 		/* Terminal scheduling transferred CPU ownership before the jump. */
+ 		ret = lkl_cpu_get();
+ 		if (ret < 0)
+ 			return ret;
+-		return lkl_ext_user_post_exit(handle);
++		/* patch 0334: wait to re-take the lease after do_exit, then
++		 * the lifecycle EXIT post-processing. */
++		acct_t1 = lkl_cpu_acct_tsc();
++		lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_EXIT_REACQ,
++				    acct_t1 - acct_t0, 0);
++		ret = lkl_ext_user_post_exit(handle);
++		lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_EXIT_POST,
++				    lkl_cpu_acct_tsc() - acct_t1, 0);
++		return ret;
+ 	}
+ 	return task->thread.ext_user_action;
+ }
+@@ -891,6 +901,9 @@ long lkl_ext_user_stop(struct lkl_external_task *handle,
+ 	lkl_cpu_acct_hint(fault ? LKL_CPU_ACCT_HOLD_FAULT :
+ 			  LKL_CPU_ACCT_HOLD_SYSCALL);
+ 	acquired = lkl_cpu_acct_acquired_tsc();
++	if (!fault && lkl_cpu_acct_route_nr(regs->rax))
++		lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_RT_LEASE_WAIT,
++					acquired - enter, 0, regs->rax);
+ 	action = lkl_ext_user_stop_cpu_held(handle, regs, fault, xstate_in,
+ 					xstate_out, signals);
+ 	stamps = lkl_external_task_acct_slot(handle);
+diff --git a/arch/lkl/kernel/ext_user/process.c b/arch/lkl/kernel/ext_user/process.c
+index 75ba5d3..30dff41 100644
+--- a/arch/lkl/kernel/ext_user/process.c
++++ b/arch/lkl/kernel/ext_user/process.c
+@@ -184,7 +184,14 @@ long lkl_ext_user_post_syscall(struct lkl_external_task *handle,
+                 memset(lifecycle, 0, sizeof(*lifecycle));
+                 return -EIO;
+         }
+-        ret = lkl_ext_user_adopt_task(handle, child, flags, &child_handle);
++        {
++                u64 acct_t0 = lkl_cpu_acct_tsc();
++
++                ret = lkl_ext_user_adopt_task(handle, child, flags,
++                                              &child_handle);
++                lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_CLONE_ADOPT,
++                                    lkl_cpu_acct_tsc() - acct_t0, 0);
++        }
+         if (ret) {
+                 current->thread.lifecycle_child_task = NULL;
+                 abort_unpublished_child(child);
+diff --git a/arch/lkl/kernel/external_tasks.c b/arch/lkl/kernel/external_tasks.c
+index bdd3a6c..29102cf 100644
+--- a/arch/lkl/kernel/external_tasks.c
++++ b/arch/lkl/kernel/external_tasks.c
+@@ -3175,6 +3175,9 @@ long lkl_ext_user_syscall_fused(struct lkl_external_task *handle,
+ 		return ret;
+ 	lkl_cpu_acct_hint(LKL_CPU_ACCT_HOLD_SYSCALL);
+ 	acquired = lkl_cpu_acct_acquired_tsc();
++	if (lkl_cpu_acct_route_nr(regs->rax))
++		lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_RT_LEASE_WAIT,
++					acquired - enter, 0, regs->rax);
+ 	ret = external_task_bind_cpu_held(handle, NULL);
+ 	if (ret) {
+ 		*bind_result = ret;
+diff --git a/arch/lkl/kernel/threads.c b/arch/lkl/kernel/threads.c
+index ab9878f..9db7c94 100644
+--- a/arch/lkl/kernel/threads.c
++++ b/arch/lkl/kernel/threads.c
+@@ -296,6 +296,7 @@ void switch_to_host_task(struct task_struct *task)
+ {
+ 	struct task_struct *selected;
+ 	u64 woke, scheduled, start;
++	bool fresh_child;
+ 	unsigned int path;
+ 	bool entry;
+ 
+@@ -315,7 +316,8 @@ void switch_to_host_task(struct task_struct *task)
+ 
+ 	acct_bind = entry;
+ 	start = lkl_cpu_acct_tsc();
+-	if (READ_ONCE(task->__state) == TASK_NEW)
++	fresh_child = READ_ONCE(task->__state) == TASK_NEW;
++	if (fresh_child)
+ 		wake_up_new_task(task);
+ 	else
+ 		wake_up_process(task);
+@@ -339,6 +341,11 @@ void switch_to_host_task(struct task_struct *task)
+ 	}
+ 	lkl_cpu_acct_slice_resume();
+ 	scheduled = lkl_cpu_acct_tsc();
++	/* First bind of a deferred fork/clone child: wake_up_new_task through
++	 * its first schedule (patch 0334). */
++	if (fresh_child)
++		lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_CHILD_BIND,
++				    scheduled - start, 0);
+ 	acct_bind = false;
+ 	if (entry)
+ 		task->thread.acct_key = LKL_CPU_ACCT_KEY_BIND + 1;
+diff --git a/fs/binfmt_elf.c b/fs/binfmt_elf.c
+index 82109fc..150da72 100644
+--- a/fs/binfmt_elf.c
++++ b/fs/binfmt_elf.c
+@@ -51,6 +51,7 @@
+ #include <asm/page.h>
+ #ifdef CONFIG_LKL_EXT_USER
+ #include <asm/ext_user_mm.h>
++#include <asm/cpu_acct.h>
+ #endif
+ 
+ 
+@@ -903,6 +904,17 @@ static int load_elf_binary(struct linux_binprm *bprm)
+ 	struct arch_elf_state arch_state = INIT_ARCH_ELF_STATE;
+ 	struct mm_struct *mm;
+ 	struct pt_regs *regs;
++#ifdef CONFIG_LKL_EXT_USER
++	/* Fork/exec route laps (patch 0334): one phase per load stage. */
++	bool acct_on = current->mm && lkl_ext_user_mm_managed(current->mm);
++	u64 acct_t = acct_on ? lkl_cpu_acct_tsc() : 0;
++	u64 acct_o = acct_on ? lkl_cpu_acct_off_total() : 0;
++#define ELF_ACCT_LAP(ph) do { if (acct_on) LKL_ACCT_PH_LAP((ph), acct_t, acct_o); } while (0)
++#define ELF_ACCT_MARK() do { if (acct_on) LKL_ACCT_PH_BEGIN(acct_t, acct_o); } while (0)
++#else
++#define ELF_ACCT_LAP(ph) do { } while (0)
++#define ELF_ACCT_MARK() do { } while (0)
++#endif
+ 
+ 	retval = -ENOEXEC;
+ 	/* First of all, some simple consistency checks */
+@@ -1085,10 +1097,12 @@ out_free_interp:
+ 	if (retval)
+ 		goto out_free_dentry;
+ 
++	ELF_ACCT_LAP(LKL_CPU_ACCT_PH_EXEC_ELFHDR);
+ 	/* Flush all traces of the currently running executable */
+ 	retval = begin_new_exec(bprm);
+ 	if (retval)
+ 		goto out_free_dentry;
++	ELF_ACCT_MARK();
+ 
+ 	/* Do this immediately, since STACK_TOP as used in setup_arg_pages
+ 	   may depend on the personality.  */
+@@ -1108,6 +1122,7 @@ out_free_interp:
+ 				 executable_stack);
+ 	if (retval < 0)
+ 		goto out_free_dentry;
++	ELF_ACCT_LAP(LKL_CPU_ACCT_PH_EXEC_ARGPAGES);
+ 
+ 	elf_brk = 0;
+ 
+@@ -1325,6 +1340,7 @@ out_free_interp:
+ 	current->mm->start_brk = current->mm->brk =
+ 		elf_layout_align_brk(elf_brk);
+ 
++	ELF_ACCT_LAP(LKL_CPU_ACCT_PH_EXEC_ELFLOAD);
+ 	if (interpreter) {
+ 		elf_entry = load_elf_interp(interp_elf_ex,
+ 					    interpreter,
+@@ -1367,10 +1383,12 @@ out_free_interp:
+ 		goto out;
+ #endif /* ARCH_HAS_SETUP_ADDITIONAL_PAGES */
+ 
++	ELF_ACCT_LAP(LKL_CPU_ACCT_PH_EXEC_INTERP);
+ 	retval = create_elf_tables(bprm, elf_ex, interp_load_addr,
+ 				   e_entry, phdr_addr);
+ 	if (retval < 0)
+ 		goto out;
++	ELF_ACCT_LAP(LKL_CPU_ACCT_PH_EXEC_TABLES);
+ 
+ 	mm = current->mm;
+ 	mm->end_code = end_code;
+@@ -1433,6 +1451,7 @@ out_free_interp:
+ 
+ 	finalize_exec(bprm);
+ 	START_THREAD(elf_ex, regs, elf_entry, bprm->p);
++	ELF_ACCT_LAP(LKL_CPU_ACCT_PH_EXEC_FINISH);
+ 	retval = 0;
+ out:
+ 	return retval;
+diff --git a/fs/exec.c b/fs/exec.c
+index df9397a..3b23a30 100644
+--- a/fs/exec.c
++++ b/fs/exec.c
+@@ -87,6 +87,13 @@
+ #include <asm/ext_user_mm.h>
+ #endif
+ 
++/* Fork/exec route stamps (patch 0334): time @expr as @ph when @on. */
++#ifdef CONFIG_LKL_EXT_USER
++#define LKL_EXEC_STEP(on, ph, expr) LKL_ACCT_STEP_IF((on), (ph), (expr))
++#else
++#define LKL_EXEC_STEP(on, ph, expr) (expr)
++#endif
++
+ #if defined(CONFIG_LKL_EXT_USER) && LKL_EXT_USER_DIAG_PRINTK
+ static bool lkl_ext_user_exec_diag_due(u64 elapsed)
+ {
+@@ -1290,7 +1297,8 @@ int begin_new_exec(struct linux_binprm * bprm)
+ 	/*
+ 	 * Make this the only thread in the thread group.
+ 	 */
+-	retval = de_thread(me);
++	retval = LKL_EXEC_STEP(acct, LKL_CPU_ACCT_PH_EXEC_DETHREAD,
++			       de_thread(me));
+ 	if (retval)
+ 		goto out;
+ 
+@@ -1335,7 +1343,8 @@ int begin_new_exec(struct linux_binprm * bprm)
+ 		after_prepare = ktime_get_ns();
+ #endif
+ #endif
+-	retval = exec_mmap(bprm->mm);
++	retval = LKL_EXEC_STEP(acct, LKL_CPU_ACCT_PH_EXEC_MMAP,
++			       exec_mmap(bprm->mm));
+ 	if (retval)
+ 		goto out;
+ #if defined(CONFIG_LKL_EXT_USER) && LKL_EXT_USER_DIAG_PRINTK
+@@ -1620,7 +1629,8 @@ static struct linux_binprm *alloc_bprm(int fd, struct filename *filename, int fl
+ 	}
+ 	bprm->interp = bprm->filename;
+ 
+-	retval = bprm_mm_init(bprm);
++	retval = LKL_EXEC_STEP(lkl_ext_user_mm_managed(current->mm),
++			       LKL_CPU_ACCT_PH_EXEC_MMINIT, bprm_mm_init(bprm));
+ 	if (!retval)
+ 		return bprm;
+ 
+@@ -1967,6 +1977,7 @@ static int do_execveat_common(int fd, struct filename *filename,
+ 	bool acct = current->mm && lkl_ext_user_mm_managed(current->mm);
+ 	u64 acct_started = acct ? lkl_cpu_acct_tsc() : 0;
+ 	bool acct_executed = false;
++	u64 acct_args0 = 0;
+ #endif
+ 
+ 	if (IS_ERR(filename))
+@@ -1988,11 +1999,15 @@ static int do_execveat_common(int fd, struct filename *filename,
+ 	 * further execve() calls fail. */
+ 	current->flags &= ~PF_NPROC_EXCEEDED;
+ 
+-	bprm = alloc_bprm(fd, filename, flags);
++	bprm = LKL_EXEC_STEP(acct, LKL_CPU_ACCT_PH_EXEC_BPRM,
++			     alloc_bprm(fd, filename, flags));
+ 	if (IS_ERR(bprm)) {
+ 		retval = PTR_ERR(bprm);
+ 		goto out_ret;
+ 	}
++#ifdef CONFIG_LKL_EXT_USER
++	acct_args0 = acct ? lkl_cpu_acct_tsc() : 0;
++#endif
+ 
+ 	retval = count(argv, MAX_ARG_STRINGS);
+ 	if (retval == 0)
+@@ -2041,7 +2056,13 @@ static int do_execveat_common(int fd, struct filename *filename,
+ 	if (profile)
+ 		args_done = ktime_get_ns();
+ #endif
+-	retval = bprm_execve(bprm);
++#ifdef CONFIG_LKL_EXT_USER
++	if (acct)
++		lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_EXEC_STRINGS,
++				    lkl_cpu_acct_tsc() - acct_args0, 0);
++#endif
++	retval = LKL_EXEC_STEP(acct, LKL_CPU_ACCT_PH_EXEC_BINPRM,
++			       bprm_execve(bprm));
+ #if defined(CONFIG_LKL_EXT_USER) && LKL_EXT_USER_DIAG_PRINTK
+ 	if (profile)
+ 		image_done = ktime_get_ns();
+diff --git a/kernel/exit.c b/kernel/exit.c
+index 1134391..01110b3 100644
+--- a/kernel/exit.c
++++ b/kernel/exit.c
+@@ -962,6 +962,7 @@ void __noreturn do_exit(long code)
+ 	bool acct = tsk->mm && lkl_ext_user_mm_managed(tsk->mm);
+ 	u64 acct_started = acct ? lkl_cpu_acct_tsc() : 0;
+ 	u64 acct_pt = acct_started, acct_po = acct ? lkl_cpu_acct_off_total() : 0;
++	u64 acct_tail0 = 0;
+ #endif
+ 
+ 	WARN_ON(irqs_disabled());
+@@ -1071,6 +1072,7 @@ void __noreturn do_exit(long code)
+ 		LKL_ACCT_PH_LAP(LKL_CPU_ACCT_PH_EXIT_NOTIFY, acct_pt, acct_po);
+ 		lkl_cpu_acct_life_add(LKL_CPU_ACCT_LIFE_EXIT,
+ 				      lkl_cpu_acct_tsc() - acct_started);
++		acct_tail0 = lkl_cpu_acct_tsc();
+ 	}
+ #endif
+ #if defined(CONFIG_LKL_EXT_USER) && LKL_EXT_USER_DIAG_PRINTK
+@@ -1119,6 +1121,12 @@ void __noreturn do_exit(long code)
+ 	exit_tasks_rcu_finish();
+ 
+ 	lockdep_free_task(tsk);
++#ifdef CONFIG_LKL_EXT_USER
++	/* patch 0334: do_exit's own tail after exit_notify. */
++	if (acct)
++		lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_EXIT_TAIL,
++				    lkl_cpu_acct_tsc() - acct_tail0, 0);
++#endif
+ 	do_task_dead();
+ }
+ 
+@@ -1379,7 +1387,17 @@ static int wait_task_zombie(struct wait_opts *wo, struct task_struct *p)
+ 		write_unlock_irq(&tasklist_lock);
+ 	}
+ 	if (state == EXIT_DEAD)
++	{
++#ifdef CONFIG_LKL_EXT_USER
++		u64 acct_t0 = lkl_cpu_acct_tsc();
++
++		release_task(p);
++		lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_REAP_RELEASE,
++				    lkl_cpu_acct_tsc() - acct_t0, 0);
++#else
+ 		release_task(p);
++#endif
++	}
+ 
+ out_info:
+ 	infop = wo->wo_info;
+diff --git a/kernel/fork.c b/kernel/fork.c
+index 43208d6..ee5eadb 100644
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -708,7 +708,8 @@ static __latent_entropy int __dup_mmap(struct mm_struct *mm,
+ 	VMA_ITERATOR(vmi, mm, 0);
+ 
+ 	uprobe_start_dup_mmap();
+-	if (mmap_write_lock_killable(oldmm)) {
++	if (LKL_ACCT_CLONE_STEP(oldmm, LKL_CPU_ACCT_PH_CLONE_MMLOCK, false,
++				mmap_write_lock_killable(oldmm))) {
+ 		retval = -EINTR;
+ 		goto fail_uprobe_end;
+ 	}
+@@ -856,7 +857,15 @@ loop_out:
+ out:
+ #ifdef CONFIG_LKL_EXT_USER
+ 	/* One host flush of the parent's COW downgrade, still under the lock. */
+-	lkl_ext_user_fork_batch_end(oldmm);
++	{
++		bool acct_rt = lkl_ext_user_mm_managed(oldmm);
++		u64 acct_t0 = acct_rt ? lkl_cpu_acct_tsc() : 0;
++
++		lkl_ext_user_fork_batch_end(oldmm);
++		if (acct_rt)
++			lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_CLONE_BATCHEND,
++					    lkl_cpu_acct_tsc() - acct_t0, 0);
++	}
+ #endif
+ 	mmap_write_unlock(mm);
+ 	flush_tlb_mm(oldmm);
+@@ -1783,7 +1792,8 @@ static struct mm_struct *dup_mm(struct task_struct *tsk,
+ 
+ 	memcpy(mm, oldmm, sizeof(*mm));
+ 
+-	if (!mm_init(mm, tsk, mm->user_ns))
++	if (!LKL_ACCT_CLONE_STEP(oldmm, LKL_CPU_ACCT_PH_CLONE_MMINIT, false,
++				 mm_init(mm, tsk, mm->user_ns)))
+ 		goto fail_nomem;
+ 
+ 	err = dup_mmap(mm, oldmm);
+@@ -2266,6 +2276,9 @@ static __latent_entropy struct task_struct *__copy_process(
+ 	struct file *pidfile = NULL;
+ 	const u64 clone_flags = args->flags;
+ 	struct nsproxy *nsp = current->nsproxy;
++#ifdef CONFIG_LKL_EXT_USER
++	u64 acct_rt0 = lkl_cpu_acct_tsc();
++#endif
+ 
+ 	/*
+ 	 * Don't allow sharing the root directory with processes in a different
+@@ -2510,7 +2523,13 @@ static __latent_entropy struct task_struct *__copy_process(
+ 	retval = copy_signal(clone_flags, p);
+ 	if (retval)
+ 		goto bad_fork_cleanup_sighand;
+-	retval = copy_mm(clone_flags, p);
++#ifdef CONFIG_LKL_EXT_USER
++	if (lkl_ext_user_mm_managed(current->mm))
++		lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_CLONE_PRE,
++				    lkl_cpu_acct_tsc() - acct_rt0, 0);
++#endif
++	retval = LKL_ACCT_CLONE_STEP(current->mm, LKL_CPU_ACCT_PH_CLONE_COPYMM,
++				     false, copy_mm(clone_flags, p));
+ 	if (retval)
+ 		goto bad_fork_cleanup_signal;
+ 	retval = copy_namespaces(clone_flags, p);
+@@ -2519,7 +2538,9 @@ static __latent_entropy struct task_struct *__copy_process(
+ 	retval = copy_io(clone_flags, p);
+ 	if (retval)
+ 		goto bad_fork_cleanup_namespaces;
+-	retval = copy_thread(p, args);
++	retval = LKL_ACCT_CLONE_STEP(current->mm,
++				     LKL_CPU_ACCT_PH_CLONE_COPYTHREAD, false,
++				     copy_thread(p, args));
+ 	if (retval)
+ 		goto bad_fork_cleanup_io;
+ 
+@@ -2889,6 +2910,7 @@ pid_t kernel_clone(struct kernel_clone_args *args)
+ 	struct completion *vfork_done;
+ 	bool defer_vfork = false;
+ 	bool defer_child_start = false;
++	u64 acct_kt0 = 0;
+ #endif
+ 	struct pid *pid;
+ 	struct task_struct *p;
+@@ -2929,6 +2951,9 @@ pid_t kernel_clone(struct kernel_clone_args *args)
+ 
+ 	p = copy_process(NULL, trace, NUMA_NO_NODE, args);
+ 	add_latent_entropy();
++#ifdef CONFIG_LKL_EXT_USER
++	acct_kt0 = lkl_cpu_acct_tsc();
++#endif
+ 
+ 	if (IS_ERR(p))
+ 		return PTR_ERR(p);
+@@ -2974,6 +2999,12 @@ pid_t kernel_clone(struct kernel_clone_args *args)
+ 	if (!defer_child_start)
+ #endif
+ 		wake_up_new_task(p);
++#ifdef CONFIG_LKL_EXT_USER
++	/* copy_process return -> child ready/deferred (pid, vfork setup). */
++	if (lkl_ext_user_mm_managed(current->mm))
++		lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_CLONE_KTAIL,
++				    lkl_cpu_acct_tsc() - acct_kt0, 0);
++#endif
+ 
+ 	/* forking complete and child started to run, tell ptracer */
+ 	if (unlikely(trace))
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index 33cc315..8b038c3 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -443,10 +443,17 @@ int lkl_cpu_acct_holdhist_snapshot(struct lkl_cpu_acct_holdhist *out);
+  * 56 bind_fiber_run 57 bind_fiber_handle (bind from the idle fiber; 0329)
+  * 58 anon_prep 59 anon_block 60 anon_alloc 61 anon_charge 62 anon_commit
+  * 63 anon_total (anonymous quartet fault stages of a managed mm; P3)
++ * 64 rt_lease_wait (aux: syscall nr) 65 clone_pre 66 clone_copymm
++ * 67 clone_mminit 68 clone_mmlock 69 clone_batchend 70 clone_copythread
++ * 71 clone_ktail 72 clone_adopt 73 child_bind 74 exec_bprm 75 exec_mminit
++ * 76 exec_strings 77 exec_binprm 78 exec_elfhdr 79 exec_dethread
++ * 80 exec_mmap 81 exec_argpages 82 exec_elfload 83 exec_interp
++ * 84 exec_tables 85 exec_finish 86 exit_tail 87 exit_reacq 88 exit_post
++ * 89 reap_release (fork/exec/exit route stamps; 0334)
+  * (0314/0318: native page-fault, clone and page-cache fault stages).  Host ops (12..16) are
+  * synchronous host calls made with the lease held.
+  */
+-#define LKL_CPU_ACCT_PH_SLOTS 64
++#define LKL_CPU_ACCT_PH_SLOTS 96
+ struct lkl_cpu_acct_phases {
+ 	uint64_t version;	/* 1 */
+ 	uint64_t count[LKL_CPU_ACCT_PH_SLOTS];

@@ -1,0 +1,18 @@
+== tid 1109 Timer
+-1 0x188eb3f8 0x5e0a7f
+== tid 1191 JS Watchdog
+-1 0x1eea3b40 0x58ce51
+== tid 1243 TaskCon~ller #0
+-1 0x233fdb20 0x108074df
+== tid 1060 firefox-bin
+202 0x18907130 0x80 0x2 0x0 0x0 0x2 0xefffc54808 0x58d050
+39
+      4 /dev/null
+      3 anon_inode:[eventfd]
+      3 (deleted)
+      2 socket:[4891]
+      2 pipe:[5061]
+      2 pipe:[4990]
+      2 pipe:[4988]
+      2 pipe:[4986]
+1031.24

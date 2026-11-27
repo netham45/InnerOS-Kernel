@@ -1,0 +1,82 @@
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -164,3 +164,5 @@ static bool lkl_ext_user_dirty_mm(struct mm_struct *mm, struct file *file,
+ 				if (folio_mapping(folio) &&
++				    folio_pos(folio) <
++				    i_size_read(folio_mapping(folio)->host) &&
+ 				    !folio_test_dirty(folio) &&
+ 				    !folio_test_writeback(folio))
+@@ -510,6 +512,40 @@ bool lkl_ext_user_block_overlaps(struct mm_struct *mm, unsigned long start,
+ 		       XA_PRESENT) != NULL;
+ }
+ 
++/* Native MAP_SHARED writers cannot take Linux's later write-protect fault.
++ * Run the filesystem's ordinary page_mkwrite before the native quartet can
++ * be published, including file-backed slots which are native-accessible
++ * holes in a shorter 4 KiB Linux VMA. In particular, ext4 must attach its
++ * buffer heads and reserve journal space before the dirty scanner sees them.
++ */
++static int lkl_ext_user_prepare_shared_write(struct vm_area_struct *vma,
++					     struct page *page, unsigned long address)
++{
++	struct address_space *mapping = vma->vm_file->f_mapping;
++	struct vm_fault vmf = {
++		.vma = vma,
++		.address = address,
++		.page = page,
++		.flags = FAULT_FLAG_WRITE | FAULT_FLAG_MKWRITE,
++	};
++	vm_fault_t fault;
++
++	/* A hole past EOF remains accessible for native layout but is not a
++	 * writable file page. Linux would SIGBUS on a write fault there. */
++	if (folio_pos(page_folio(page)) >= i_size_read(mapping->host) ||
++	    !vma->vm_ops || !vma->vm_ops->page_mkwrite)
++		return 0;
++	fault = vma->vm_ops->page_mkwrite(&vmf);
++	if (fault & VM_FAULT_LOCKED)
++		folio_unlock(page_folio(page));
++	if (fault & (VM_FAULT_ERROR | VM_FAULT_NOPAGE)) {
++		int error = vm_fault_to_errno(fault, 0);
++
++		return error ? error : -EFAULT;
++	}
++	return (fault & VM_FAULT_RETRY) ? -EAGAIN : 0;
++}
++
+ /* A short MAP_SHARED|PROT_WRITE VMA cannot have PTEs for the other 4 KiB
+  * slots. Retain its contiguous page-cache quartet; projection represents
+  * Linux's missing slots as accessible native holes in the same 16 KiB MAP.
+@@ -561,5 +597,31 @@ int lkl_ext_user_pin_shared_file_block(struct mm_struct *mm,
+ 		if (i && page_to_pfn(pages[i]) != page_to_pfn(pages[0]) + i)
+ 			goto release;
+ 	}
++	/* A block already prepared at its first map needs no more filesystem
++	 * transactions merely because another PTE in it was faulted. */
++	mutex_lock(&context->blocks_mutex);
++	block = lkl_ext_user_block_find(mm, base);
++	if (block) {
++		if (block->shared_file) {
++			for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; i++)
++				if (block->pages[i] != pages[i])
++					break;
++			if (i == LKL_EXT_USER_ANON_QUARTET_PAGES) {
++				block->mapped |= mapped;
++				error = 0;
++			}
++		}
++		goto unlock;
++	}
++	mutex_unlock(&context->blocks_mutex);
++	/* Commit each writable file page before exposing any native R/W block.
++	 * Do not hold blocks_mutex across filesystem page_mkwrite or IO. */
++	for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; i++) {
++		error = lkl_ext_user_prepare_shared_write(vma, pages[i],
++			base + i * PAGE_SIZE);
++		if (error)
++			goto release;
++	}
++	error = -EINVAL;
+ 	mutex_lock(&context->blocks_mutex);
+ 	block = lkl_ext_user_block_find(mm, base);

@@ -1,0 +1,639 @@
+--- a/arch/lkl/include/asm/cpu.h
++++ b/arch/lkl/include/asm/cpu.h
+@@ -10,10 +10,15 @@
+ void lkl_cpu_cleanup_fiber(void);
+ int lkl_cpu_try_run_irq(int irq);
+ int lkl_cpu_init(void);
++void lkl_cpu_abort_init(void);
+ void lkl_cpu_shutdown(void);
+ void lkl_cpu_wait_shutdown(void);
+ void lkl_cpu_change_owner(lkl_thread_t owner);
+ void lkl_cpu_assert_fiber_switch(void);
+ void lkl_cpu_set_irqs_pending(void);
++int lkl_cpu_post_irq(int irq);
++extern bool lkl_kthread_fibers;
++int lkl_configure_kthread_fibers(const char *cmdline);
++void lkl_init_fiber_handoff(void);
+ 
+ #endif /* _ASM_LKL_CPU_H */
+--- a/arch/lkl/include/asm/thread_info.h
++++ b/arch/lkl/include/asm/thread_info.h
+@@ -64,6 +64,7 @@
+ struct task_struct *lkl_run_current_fiber(struct task_struct *home);
+ #define LKL_FIBER_IDLE_PARK ((struct task_struct *)(~0UL))
+ #define LKL_FIBER_IDLE_SHUTDOWN ((struct task_struct *)(~1UL))
++#define LKL_FIBER_INIT_HANDOFF ((struct task_struct *)(~2UL))
+ void lkl_fiber_suspend(struct task_struct *result);
+ void lkl_handle_fiber_result(struct task_struct *selected);
+ 
+--- a/arch/lkl/include/uapi/asm/host_ops.h
++++ b/arch/lkl/include/uapi/asm/host_ops.h
+@@ -368,6 +368,10 @@
+ 	 * stall classifier.  Returns 0 and fills @out, or -1.
+ 	 */
+ 	int (*thread_rusage)(struct lkl_thread_rusage *out);
++
++	/* Optional; required only by the default-off generic task-fiber mode. */
++	int (*fiber_configure)(int enabled);
++	void *(*fiber_current)(void);
+ };
+ 
+ /**
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -93,6 +93,10 @@
+ 	struct lkl_sem *sem;
+ 	/* semaphore used for shutdown */
+ 	struct lkl_sem *shutdown_sem;
++	/* One post-only IRQ carrier, independent of all device producer threads. */
++	struct lkl_sem *irq_pump_sem;
++	lkl_thread_t irq_pump_tid;
++	bool irq_pump_armed;
+ } cpu;
+ 
+ /*
+@@ -1791,14 +1795,69 @@
+ 	return ret;
+ }
+ 
++int lkl_cpu_post_irq(int irq)
++{
++	bool wake = false;
++	int ret = 0;
++
++	/* Cover cpu.lock and the wake publication with the existing lifetime gate. */
++	if (__sync_fetch_and_add(&cpu.shutdown_gate, 1) >= MAX_THREADS) {
++		__sync_fetch_and_sub(&cpu.shutdown_gate, 1);
++		return -ESHUTDOWN;
++	}
++	lkl_ops->mutex_lock(cpu.lock);
++	if (cpu.shutdown_gate >= MAX_THREADS) {
++		ret = -ESHUTDOWN;
++	} else {
++		set_irq_pending(irq);
++		if (!cpu.irqs_pending)
++			cpu.irq_pend_tsc = lkl_cpu_acct_tsc();
++		cpu.irqs_pending = true;
++		if (!cpu.irq_pump_armed) {
++			cpu.irq_pump_armed = true;
++			wake = true;
++		}
++	}
++	lkl_ops->mutex_unlock(cpu.lock);
++	if (wake)
++		lkl_ops->sem_up(cpu.irq_pump_sem);
++	__sync_fetch_and_sub(&cpu.shutdown_gate, 1);
++	return ret;
++}
++
++static void irq_pump(void *unused)
++{
++	for (;;) {
++		lkl_ops->sem_down(cpu.irq_pump_sem);
++		if (READ_ONCE(cpu.shutdown_gate) >= MAX_THREADS)
++			break;
++		if (lkl_cpu_get() < 0)
++			break;
++		lkl_ops->mutex_lock(cpu.lock);
++		/* A new publication may now reserve the next wake while we drain. */
++		cpu.irq_pump_armed = false;
++		lkl_ops->mutex_unlock(cpu.lock);
++		/* Existing put handles pending IRQs and runnable Linux continuations. */
++		lkl_cpu_put();
++	}
++}
++
+ void lkl_cpu_shutdown(void)
+ {
+ 	__sync_fetch_and_add(&cpu.shutdown_gate, MAX_THREADS);
++	if (lkl_kthread_fibers)
++		lkl_ops->sem_up(cpu.irq_pump_sem);
+ }
+ 
+ void lkl_cpu_wait_shutdown(void)
+ {
+ 	lkl_ops->sem_down(cpu.shutdown_sem);
++	if (cpu.irq_pump_tid) {
++		lkl_ops->thread_join(cpu.irq_pump_tid);
++		cpu.irq_pump_tid = 0;
++		lkl_ops->sem_free(cpu.irq_pump_sem);
++		cpu.irq_pump_sem = NULL;
++	}
+ 	lkl_ops->sem_free(cpu.shutdown_sem);
+ }
+ 
+@@ -1817,6 +1876,19 @@
+ 		lkl_ops->mutex_free(cpu.lock);
+ }
+ 
++/* Boot failed before any Linux continuation could acquire the CPU. */
++void lkl_cpu_abort_init(void)
++{
++	if (cpu.irq_pump_tid) {
++		lkl_cpu_shutdown();
++		lkl_ops->thread_join(cpu.irq_pump_tid);
++		cpu.irq_pump_tid = 0;
++		lkl_ops->sem_free(cpu.irq_pump_sem);
++		cpu.irq_pump_sem = NULL;
++	}
++	lkl_cpu_cleanup(false);
++}
++
+ void lkl_cpu_cleanup_fiber(void)
+ {
+ 	lkl_ops->mutex_lock(cpu.lock);
+@@ -1854,6 +1926,20 @@
+ 		lkl_cpu_cleanup(false);
+ 		return -ENOMEM;
+ 	}
++	if (lkl_kthread_fibers) {
++		cpu.irq_pump_sem = lkl_ops->sem_alloc(0);
++		if (!cpu.irq_pump_sem) {
++			lkl_cpu_cleanup(false);
++			return -ENOMEM;
++		}
++		cpu.irq_pump_tid = lkl_ops->thread_create(irq_pump, NULL);
++		if (!cpu.irq_pump_tid) {
++			lkl_ops->sem_free(cpu.irq_pump_sem);
++			cpu.irq_pump_sem = NULL;
++			lkl_cpu_cleanup(false);
++			return -ENOMEM;
++		}
++	}
+ 
+ 	return 0;
+ }
+--- a/arch/lkl/kernel/external_tasks.c
++++ b/arch/lkl/kernel/external_tasks.c
+@@ -382,6 +382,9 @@
+ 
+ static struct lkl_task_binding *current_binding(void)
+ {
++	/* The carrier's native caller binding is not this kernel continuation. */
++	if (lkl_kthread_fibers && lkl_ops->fiber_current())
++		return NULL;
+ 	if (!task_key || !lkl_ops->tls_get)
+ 		return NULL;
+ 	return lkl_ops->tls_get(task_key);
+--- a/arch/lkl/kernel/irq.c
++++ b/arch/lkl/kernel/irq.c
+@@ -84,6 +84,8 @@
+ 
+ 	if (!irq || irq > NR_IRQS)
+ 		return -EINVAL;
++	if (lkl_kthread_fibers)
++		return lkl_cpu_post_irq(irq);
+ 
+ 	ret = lkl_cpu_try_run_irq(irq);
+ 	if (ret <= 0)
+--- a/arch/lkl/kernel/setup.c
++++ b/arch/lkl/kernel/setup.c
+@@ -18,6 +18,7 @@
+ struct lkl_host_operations *lkl_ops;
+ static char cmd_line[COMMAND_LINE_SIZE];
+ static void *init_sem;
++static struct lkl_sem *init_handoff_sem;
+ static int init_ret;
+ static int is_running;
+ void (*pm_power_off)(void) = NULL;
+@@ -74,6 +75,20 @@
+ 		lkl_ops->sem_up(init_sem);
+ }
+ 
++void lkl_init_fiber_handoff(void)
++{
++	struct thread_info *host = current_thread_info();
++	void *fiber = host->fiber;
++
++	/* This carrier may be bootstrap or the IRQ pump. Its fiber is saved. */
++	host->fiber = NULL;
++	lkl_ops->fiber_free(fiber);
++	lkl_ops->sem_up(init_sem);
++	/* Match the old native init exit: the caller takes this lease over. */
++	lkl_ops->sem_down(init_handoff_sem);
++	lkl_ops->sem_up(init_sem);
++}
++
+ static char *cmd_line_ptr __initdata = boot_command_line;
+ static int cmd_line_len __initdata = COMMAND_LINE_SIZE;
+ 
+@@ -101,6 +116,7 @@
+ int __init lkl_start_kernel(const char *fmt, ...)
+ {
+ 	int ret;
++	lkl_thread_t boot_tid;
+ 	va_list ap;
+ 
+ 	cmd_line_append("%s ", CONFIG_BUILTIN_CMDLINE);
+@@ -113,6 +129,10 @@
+ 		cmd_line_append("%s", lkl_ops->virtio_devices);
+ 
+ 	memcpy(cmd_line, boot_command_line, COMMAND_LINE_SIZE);
++
++	ret = lkl_configure_kthread_fibers(cmd_line);
++	if (ret)
++		return ret;
+ 
+ 	init_ret = 0;
+ 	init_sem = lkl_ops->sem_alloc(0);
+@@ -122,27 +142,59 @@
+ 	ret = lkl_cpu_init();
+ 	if (ret)
+ 		goto out_free_init_sem;
+-
+-	ret = lkl_ops->thread_create(lkl_run_kernel, NULL);
+-	if (!ret) {
++	if (lkl_kthread_fibers) {
++		init_handoff_sem = lkl_ops->sem_alloc(0);
++		if (!init_handoff_sem) {
++			ret = -ENOMEM;
++			lkl_cpu_abort_init();
++			goto out_free_init_sem;
++		}
++	}
++
++	boot_tid = lkl_ops->thread_create(lkl_run_kernel, NULL);
++	if (!boot_tid) {
+ 		ret = -ENOMEM;
++		if (lkl_kthread_fibers)
++			lkl_cpu_abort_init();
+ 		goto out_free_init_sem;
+ 	}
+ 
+ 	lkl_ops->sem_down(init_sem);
+-	lkl_ops->sem_free(init_sem);
+-	if (init_ret)
+-		return init_ret;
++	if (init_ret) {
++		if (lkl_kthread_fibers)
++			lkl_cpu_abort_init();
++		ret = init_ret;
++		goto out_join_boot;
++	}
+ 	current_thread_info()->tid = lkl_ops->thread_self();
+ 	lkl_cpu_change_owner(current_thread_info()->tid);
+ 
+ 	lkl_cpu_put();
++	if (lkl_kthread_fibers) {
++		lkl_ops->sem_up(init_handoff_sem);
++		lkl_ops->sem_down(init_sem);
++		lkl_ops->sem_free(init_handoff_sem);
++		init_handoff_sem = NULL;
++	}
+ 	is_running = 1;
+ 
+-	return 0;
++	ret = 0;
++out_join_boot:
++	if (lkl_kthread_fibers)
++		lkl_ops->thread_join(boot_tid);
++	lkl_ops->sem_free(init_sem);
++	if (init_handoff_sem) {
++		lkl_ops->sem_free(init_handoff_sem);
++		init_handoff_sem = NULL;
++	}
++	return ret;
+ 
+ out_free_init_sem:
+ 	lkl_ops->sem_free(init_sem);
++	if (init_handoff_sem) {
++		lkl_ops->sem_free(init_handoff_sem);
++		init_handoff_sem = NULL;
++	}
+ 
+ 	return ret;
+ }
+@@ -215,6 +267,12 @@
+ 	init_pid_ns.child_reaper = 0;
+ 
+ 	syscalls_init();
++
++	if (lkl_kthread_fibers) {
++		/* Publish init_sem only after this fiber has left its active stack. */
++		lkl_fiber_suspend(LKL_FIBER_INIT_HANDOFF);
++		BUG();
++	}
+ 
+ 	lkl_ops->sem_up(init_sem);
+ 	lkl_ops->thread_exit();
+--- a/arch/lkl/kernel/threads.c
++++ b/arch/lkl/kernel/threads.c
+@@ -11,6 +11,39 @@
+ 
+ #include "observability_internal.h"
+ 
++bool lkl_kthread_fibers;
++
++/* Called before either the bootstrap carrier or a device can enter LKL. */
++int lkl_configure_kthread_fibers(const char *cmdline)
++{
++	const char *p = cmdline;
++	bool enabled = false;
++
++	while (*p) {
++		const char *end;
++
++		while (*p == ' ' || *p == '\t')
++			p++;
++		end = p;
++		while (*end && *end != ' ' && *end != '\t')
++			end++;
++		if (end - p == sizeof("lkl_kthread_fibers=1") - 1 &&
++		    !memcmp(p, "lkl_kthread_fibers=", sizeof("lkl_kthread_fibers=") - 1))
++			enabled = end[-1] == '1';
++		p = end;
++	}
++	if (enabled && (!lkl_ops->fiber_configure || !lkl_ops->fiber_current))
++		return -EOPNOTSUPP;
++	if (lkl_ops->fiber_configure) {
++		int ret = lkl_ops->fiber_configure(enabled);
++
++		if (ret)
++			return ret;
++	}
++	lkl_kthread_fibers = enabled;
++	return 0;
++}
++
+ static int init_ti(struct thread_info *ti)
+ {
+ 	ti->sched_sem = lkl_ops->sem_alloc(0);
+@@ -62,7 +95,7 @@
+ 	if (ti->fiber) {
+ 		lkl_ops->fiber_free(ti->fiber);
+ 		ti->fiber = NULL;
+-	} else if (!test_ti_thread_flag(ti, TIF_HOST_THREAD)) {
++	} else if (ti->tid && !test_ti_thread_flag(ti, TIF_HOST_THREAD)) {
+ 		ti->dead = true;
+ 		lkl_ops->sem_up(ti->sched_sem);
+ 		lkl_ops->thread_join(ti->tid);
+@@ -128,6 +161,10 @@
+ 	struct thread_info *ti;
+ 	bool wake;
+ 
++	if (selected == LKL_FIBER_INIT_HANDOFF) {
++		lkl_init_fiber_handoff();
++		return;
++	}
+ 	if (selected == LKL_FIBER_IDLE_SHUTDOWN) {
+ 		lkl_cpu_cleanup_fiber();
+ 		return;
+@@ -386,6 +423,21 @@
+ 	do_exit(0);
+ }
+ 
++static void kernel_fiber_bootstrap(void *opaque)
++{
++	struct thread_bootstrap_arg *tba = opaque;
++	struct thread_info *ti = tba->ti;
++	int (*f)(void *) = tba->f;
++	void *arg = tba->arg;
++
++	/* Unlike a native bootstrap, selection has already scheduled this task. */
++	lkl_cpu_acct_slice_resume();
++	kfree(tba);
++	schedule_tail(ti->prev_sched);
++	f(arg);
++	do_exit(0);
++}
++
+ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+ {
+ 	unsigned long esp = (unsigned long)args->fn;
+@@ -398,7 +450,7 @@
+ 	/*
+ 	 * Native continuations and host-thread ownership cannot cross clone.
+ 	 * This includes io_uring workers with args->fn, not only external-user
+-	 * children. They start on a fresh native thread and native stack.
++	 * children. Each gets a fresh native stack or guarded fiber stack.
+ 	 */
+ 	clear_ti_thread_flag(ti, TIF_HOST_THREAD);
+ 	clear_ti_thread_flag(ti, TIF_SCHED_JB);
+@@ -433,6 +485,15 @@
+ 	tba->arg = (void *)args->fn_arg;
+ 	tba->ti = ti;
+ 
++	if (lkl_kthread_fibers) {
++		ti->fiber = lkl_ops->fiber_alloc(kernel_fiber_bootstrap, tba, 1);
++		if (!ti->fiber) {
++			kfree(tba);
++			return -ENOMEM;
++		}
++		return 0;
++	}
++
+ 	ti->tid = lkl_ops->thread_create(thread_bootstrap, tba);
+ 	if (!ti->tid) {
+ 		kfree(tba);
+--- a/tools/lkl/include/lkl_host.h
++++ b/tools/lkl/include/lkl_host.h
+@@ -14,6 +14,16 @@
+ int lkl_cpu_lease_profile_snapshot(struct lkl_cpu_lease_profile *profile);
+ #define LKL_OBSERVABILITY_SNAPSHOT_HOST_FINAL 3U
+ int lkl_observability_snapshot(unsigned int kind);
++
++/*
++ * Register logical host callback state before lkl_start_kernel. Hooks may copy
++ * state and close/rebase bounded lock-free accounting: no allocation, locking
++ * or entry into LKL. Initialize any clocks before registering. State starts
++ * zeroed for each kernel continuation and is restored on every switch.
++ * Native pthread identity and fiber carrier bookkeeping must not be registered.
++ */
++int lkl_fiber_context_register(unsigned long size,
++			      void (*save)(void *), void (*restore)(const void *));
+ 
+ /**
+  * lkl_printf - print a message via the host print operation
+--- a/tools/lkl/lib/fiber.c
++++ b/tools/lkl/lib/fiber.c
+@@ -7,6 +7,7 @@
+ #include <unistd.h>
+ 
+ #include "fiber.h"
++#include <lkl_host.h>
+ 
+ #ifndef MAP_ANONYMOUS
+ #define MAP_ANONYMOUS MAP_ANON
+@@ -14,6 +15,89 @@
+ 
+ #define LKL_FIBER_STACK_SIZE (64UL * 1024UL)
+ #define LKL_FIBER_STACK_PAINT 0xa5
++#define LKL_FIBER_HOST_CONTEXT_BYTES 8192U
++#define LKL_FIBER_HOST_CONTEXT_SLOTS 8U
++
++struct lkl_fiber_x87_environment {
++	unsigned short control, control_pad;
++	unsigned short status, status_pad;
++	unsigned short tag, tag_pad;
++	unsigned char instruction_and_operand[16];
++};
++_Static_assert(sizeof(struct lkl_fiber_x87_environment) == 28,
++	       "x86-64 fnstenv operand size");
++
++struct lkl_fiber_host_context {
++	int saved_errno;
++	unsigned int mxcsr;
++	struct lkl_fiber_x87_environment x87;
++	_Alignas(16) unsigned char state[];
++};
++
++struct lkl_fiber_context_hook {
++	size_t offset, size;
++	void (*save)(void *);
++	void (*restore)(const void *);
++};
++
++static struct lkl_fiber_context_hook context_hooks[LKL_FIBER_HOST_CONTEXT_SLOTS];
++static unsigned int context_hook_count;
++static size_t context_bytes;
++static int context_configured;
++static int context_enabled;
++
++int lkl_fiber_context_register(unsigned long size, void (*save)(void *),
++			      void (*restore)(const void *))
++{
++	size_t offset = (context_bytes + 15U) & ~(size_t)15U;
++	struct lkl_fiber_context_hook *hook;
++
++	if (context_configured || !size || !save || !restore)
++		return -EINVAL;
++	if (context_hook_count == LKL_FIBER_HOST_CONTEXT_SLOTS ||
++	    size > LKL_FIBER_HOST_CONTEXT_BYTES - offset)
++		return -ENOSPC;
++	hook = &context_hooks[context_hook_count++];
++	hook->offset = offset;
++	hook->size = size;
++	hook->save = save;
++	hook->restore = restore;
++	context_bytes = offset + size;
++	return 0;
++}
++
++int lkl_fiber_configure(int enabled)
++{
++	if (context_configured)
++		return -EBUSY;
++	context_enabled = !!enabled;
++	context_configured = 1;
++	return 0;
++}
++
++static void context_save(struct lkl_fiber_host_context *context)
++{
++	unsigned int i;
++
++	context->saved_errno = errno;
++	__asm__ volatile("stmxcsr %0" : "=m"(context->mxcsr));
++	__asm__ volatile("fnstenv %0" : "=m"(context->x87));
++	/* FNSTENV masks exceptions; do not expose that side effect to hooks. */
++	__asm__ volatile("fldenv %0" : : "m"(context->x87));
++	for (i = 0; i < context_hook_count; i++)
++		context_hooks[i].save(context->state + context_hooks[i].offset);
++}
++
++static void context_restore(const struct lkl_fiber_host_context *context)
++{
++	unsigned int i;
++
++	for (i = 0; i < context_hook_count; i++)
++		context_hooks[i].restore(context->state + context_hooks[i].offset);
++	__asm__ volatile("ldmxcsr %0" : : "m"(context->mxcsr));
++	__asm__ volatile("fldenv %0" : : "m"(context->x87));
++	errno = context->saved_errno;
++}
+ 
+ struct lkl_fiber_context {
+ 	uintptr_t rsp;
+@@ -35,6 +119,8 @@
+ 	size_t stack_size;
+ 	unsigned int type;
+ 	int painted;
++	struct lkl_fiber_host_context *host_context;
++	_Alignas(16) unsigned char host_storage[];
+ };
+ 
+ struct lkl_fiber_carrier {
+@@ -42,6 +128,7 @@
+ 	struct lkl_fiber *current;
+ 	void *home;
+ 	void *result;
++	struct lkl_fiber_host_context *host_context;
+ };
+ 
+ static _Thread_local struct lkl_fiber_carrier carrier;
+@@ -149,9 +236,17 @@
+ 	}
+ 	host_page_size = sysconf(_SC_PAGESIZE);
+ 	page_size = host_page_size > 0 ? (size_t)host_page_size : 4096;
+-	fiber = calloc(1, sizeof(*fiber));
++	fiber = calloc(1, sizeof(*fiber) + (context_enabled ?
++		sizeof(struct lkl_fiber_host_context) + context_bytes : 0));
+ 	if (!fiber)
+ 		return NULL;
++	if (context_enabled) {
++		fiber->host_context = (void *)fiber->host_storage;
++		/* A new continuation gets the host ABI control defaults, no caller TLS. */
++		fiber->host_context->mxcsr = 0x1f80;
++		fiber->host_context->x87.control = 0x037f;
++		fiber->host_context->x87.tag = 0xffff;
++	}
+ 	fiber->mapping_size = LKL_FIBER_STACK_SIZE + 2 * page_size;
+ 	fiber->mapping = mmap(NULL, fiber->mapping_size, PROT_NONE, flags, -1, 0);
+ 	if (fiber->mapping == MAP_FAILED) {
+@@ -204,9 +299,23 @@
+ 	struct lkl_fiber *to = to_opaque;
+ 	struct lkl_fiber_context *from_context;
+ 	struct lkl_fiber_context *to_context;
++	_Alignas(16) unsigned char native_context[
++		context_enabled && !from ?
++		sizeof(struct lkl_fiber_host_context) + context_bytes : 1];
+ 
+ 	if (from == to || carrier.current != from || (!from && !to))
+ 		abort();
++	if (context_enabled) {
++		if (!from)
++			carrier.host_context = (void *)native_context;
++		struct lkl_fiber_host_context *out =
++			from ? from->host_context : carrier.host_context;
++		const struct lkl_fiber_host_context *in =
++			to ? to->host_context : carrier.host_context;
++
++		context_save(out);
++		context_restore(in);
++	}
+ 	if (!from) {
+ 		carrier.home = cookie;
+ 		carrier.result = NULL;
+@@ -241,6 +350,11 @@
+ 	return carrier.result;
+ }
+ 
++void *lkl_fiber_current(void)
++{
++	return carrier.current;
++}
++
+ void *lkl_fiber_stack(unsigned long *size)
+ {
+ 	if (!carrier.current)
+--- a/tools/lkl/lib/fiber.h
++++ b/tools/lkl/lib/fiber.h
+@@ -9,5 +9,7 @@
+ void *lkl_fiber_home(void);
+ void *lkl_fiber_result(void);
+ void *lkl_fiber_stack(unsigned long *size);
++int lkl_fiber_configure(int enabled);
++void *lkl_fiber_current(void);
+ 
+ #endif
+--- a/tools/lkl/lib/posix-host.c
++++ b/tools/lkl/lib/posix-host.c
+@@ -1108,6 +1108,8 @@
+ 	.fiber_switch = lkl_fiber_switch,
+ 	.fiber_home = lkl_fiber_home,
+ 	.fiber_result = lkl_fiber_result,
++	.fiber_configure = lkl_fiber_configure,
++	.fiber_current = lkl_fiber_current,
+ 	.sem_alloc = sem_alloc,
+ 	.sem_free = sem_free,
+ 	.sem_up = sem_up,

@@ -1,0 +1,80 @@
+{
+  "blob_path_on_console": "/data/module-loader/phase3_hello.blob",
+  "cflags_extra": [
+    "-DPHASE3_ACK_CHANNEL",
+    "-DPHASE3_SEGMENT_PERMISSIONS",
+    "-DPHASE3_CORE_MODE",
+    "-DPHASE3_REINIT",
+    "-DPHASE3_SESSION_MODE",
+    "-pthread",
+    "-I$ROOT/ps5"
+  ],
+  "elf": "module_loader.elf",
+  "elf_sha256": "5221aa11cd3c2b74f8bd3512096aeb234eb1484d408f04d649ea72ab4ef9ccc6",
+  "elf_size": 354288,
+  "knobs": [
+    "PHASE3_ACK_CHANNEL",
+    "PHASE3_CORE_MODE",
+    "PHASE3_REINIT",
+    "PHASE3_SEGMENT_PERMISSIONS",
+    "PHASE3_SESSION_MODE"
+  ],
+  "label": "session",
+  "loader_lock_sha256": "125e2806845763606471bd9d8c92187955c9a52edc1a67d976dc66b7f268cd40",
+  "patches": [
+    {
+      "name": "standalone-00-build-knobs.patch",
+      "sha256": "51b72aad9dc9a4e209e589bec45afa9cacc6b086ff3fff21628474dd8ef6106a"
+    },
+    {
+      "name": "standalone-10-ack-channel.patch",
+      "sha256": "6b4ca1450904d20d9e71287e216f0ae74ab37fb2ff6c00a1733b5a5bded99e0e"
+    },
+    {
+      "name": "standalone-30-segment-permissions.patch",
+      "sha256": "12cffdf4ab0b0c0fba4b8afd614801954177507ba9bebc0f04241e4533a16205"
+    },
+    {
+      "name": "standalone-40-core-mode.patch",
+      "sha256": "1429300d944fdcbd0ea5d0250155c17b5f5e90b08a1f21a2ab2de47ff02fd598"
+    },
+    {
+      "name": "standalone-60-reinit.patch",
+      "sha256": "3aea29c60bcb9b3f7c0b17a4e3cb276115360ac22c7eaab959a7abb8bbaabca5"
+    },
+    {
+      "name": "standalone-70-session-mode.patch",
+      "sha256": "81f914d7df1761c4c1068d5ba8f67eb37bdc09d5146fcfdf97d0a4f6e1457715"
+    }
+  ],
+  "repo_inputs": {
+    "ps5/iface/runtime/callback_wait.h": "76b363fd8105ae75050e4d395472f887c1c5e324cfbbceb1903646b9fdea5622",
+    "ps5/iface/runtime/clone_extension.h": "bd72bc73e0e7046c1a8c684672c12c2eef1c68c1da7df59d6bf465d2e14ce067",
+    "ps5/iface/runtime_register_witness.h": "375707583a53d9830de77ca0ce841c9bfc1b53b0e7bf4c8ceedccdd5ad209533",
+    "ps5/iface/runtime_witness.h": "d2609bcd03f1f6e5b212c7030c071cddc5c2ec6a59e3189eee938a3c2a1a78d1",
+    "ps5/iface/runtime_witness_user.h": "3df3d3e373e91127a71b659d80b71eb70945145d3910f37fe211cb038dfc92c2",
+    "ps5/iface_runtime_mode.h": "50a590ed0901b265112b44a95a9f0294a2f7fd5136d027017796d0503bba7ffb"
+  },
+  "reproducible": {
+    "identical": true,
+    "second_build_dir": "repro/src (different path, same debug-prefix-map)",
+    "second_build_sha256": "5221aa11cd3c2b74f8bd3512096aeb234eb1484d408f04d649ea72ab4ef9ccc6"
+  },
+  "sections": {
+    ".data": "639e787eb1f7399020cf0527569f0af67e541d15fc5c7c4f73076266d1b19686",
+    ".data.rel.ro": "6c8bc10bede095b65cde091487e619417888c4f4ad4b5467c320d9c17459b911",
+    ".dynstr": "c902f165e973c91d57786833ea87f8aefe4dc27a08a990737de426c77755f2f5",
+    ".dynsym": "cbf90e97a0719c1bc9711f76c726809fdcfabd3a0db00bcbeaeaceda595ed020",
+    ".rela.dyn": "70bf31d49e8e5976cb2f023b26047f373a822aca48e5532ef58ca77c95ab9a0f",
+    ".rodata": "8b9e82e22b149e2df92500aa8f51e8b102639085f2fd6e558635b30ba06be4f4",
+    ".text": "86c435f56fbbe0b93305a28bf3441a3d76334c8b7b8e0ab88e32e879898ddcc0"
+  },
+  "sha256sums_file_sha256": "cd753d4dbd176a20b216c57c29e2470179d9c701e2c69ba64927df5db84cb038",
+  "source_state": "8df2df89efe6a8f596fd417617b5b27a49d42d0b9fb0da158ac7a3a3b5a9c8f1",
+  "toolchain": {
+    "compiler": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+    "kind": "sdk-host",
+    "sdk_sha256": "4d06eab777bb135705b5a6816688c9132efb246093fe606ac488ab6cf65ca5b0",
+    "sdk_tag": "v0.44"
+  }
+}

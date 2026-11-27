@@ -1,0 +1,4 @@
+Types: deb
+URIs: file:/opt/ps5wl-benchmark/repo
+Suites: ./
+Trusted: yes

@@ -1,0 +1,86 @@
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -547,6 +547,15 @@
+ 	return vma_is_special_mapping(vma, &lkl_ext_user_foreign_arena_mapping);
+ }
+ 
++static bool lkl_ext_user_unprojected_special_vma(
++	const struct vm_area_struct *vma)
++{
++	return lkl_ext_user_translation_vma(vma) ||
++		lkl_ext_user_metadata_vma(vma) ||
++		lkl_ext_user_foreign_arena_vma(vma) ||
++		vma_is_special_mapping(vma, &lkl_ext_user_native_mapping);
++}
++
+ static void lkl_ext_user_log_metadata_refusal(struct mm_struct *mm,
+ 					      unsigned long start,
+ 					      unsigned long end)
+@@ -1658,6 +1667,17 @@
+ 			lkl_ext_user_block_find(mm, address);
+ 		unsigned int slot = (address - ALIGN_DOWN(address,
+ 			LKL_EXT_USER_LAYOUT_GRANULE)) >> PAGE_SHIFT;
++
++		if (!block || !READ_ONCE(block->mapped)) {
++			struct vm_area_struct *vma = vma_lookup(mm, address);
++
++			/* Owner ghosts belong to a guest quartet while a partial
++			 * CODE overwrite retires its grant. Ownerless special
++			 * holes must not emit a native RESERVE.
++			 */
++			if (vma && lkl_ext_user_unprojected_special_vma(vma))
++				return -EFAULT;
++		}
+ 
+ 		if (block && READ_ONCE(block->mapped)) {
+ 			*op = (struct lkl_ext_user_projection) {
+@@ -2687,9 +2707,9 @@
+ 		.length = length,
+ 		.low_limit = low,
+ 		.high_limit = high,
+-		/* Native islands are mapped at host-page granularity. */
++		/* A special grant cannot straddle a native 16 KiB block. */
+ 		.align_mask = max_t(unsigned long, lkl_host_page_size(),
+-				    PAGE_SIZE) - 1,
++				    LKL_EXT_USER_LAYOUT_GRANULE) - 1,
+ 	};
+ 
+ 	for (;;) {
+@@ -2769,7 +2789,7 @@
+ 	struct mm_struct *mm;
+ 	int error;
+ 
+-	if (!handle || !address || length < PAGE_SIZE ||
++	if (!handle || !address || length < LKL_EXT_USER_LAYOUT_GRANULE ||
+ 	    !is_power_of_2(length) || (length & ~PAGE_MASK) ||
+ 	    (!metadata && guest_address > LKL_EXT_USER_ADDRESS_MAX))
+ 		return -EINVAL;
+@@ -2811,6 +2831,11 @@
+ 							address);
+ 	}
+ 	if (!error) {
++		if (WARN_ON_ONCE(*address &
++		    (LKL_EXT_USER_LAYOUT_GRANULE - 1))) {
++			error = -EINVAL;
++			goto unlock;
++		}
+ 		/* A native fork retains the caller's translator and heap. Preserve
+ 		 * their special reservations in the child's independent Linux mm;
+ 		 * CLONE_VM already shares the existing VMAs. */
+@@ -2820,6 +2845,7 @@
+ 				   &lkl_ext_user_translation_mapping);
+ 		error = IS_ERR(vma) ? PTR_ERR(vma) : 0;
+ 	}
++unlock:
+ 	mmap_write_unlock(mm);
+ out:
+ 	lkl_ext_user_end(handle);
+@@ -2891,6 +2917,8 @@
+ int lkl_ext_user_reserve_foreign_arena(struct lkl_external_task *handle,
+ 	u64 address, u64 length)
+ {
++	if ((address | length) & (LKL_EXT_USER_LAYOUT_GRANULE - 1))
++		return -EINVAL;
+ 	return lkl_ext_user_reserve_special(handle, address, length,
+ 		&lkl_ext_user_foreign_arena_mapping);
+ }

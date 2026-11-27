@@ -1,0 +1,807 @@
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index 9f077625a..e0ed1d486 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -80,7 +80,8 @@ LKL_ENTRY_POINTS := lkl_start_kernel lkl_sys_halt lkl_syscall lkl_trigger_irq \
+ 	lkl_external_task_clone_tid lkl_external_task_set_tid_address \
+ 	lkl_external_task_wait4 lkl_external_task_waitid \
+ 	lkl_external_task_alarm lkl_external_task_vfork_wait \
+-	lkl_external_task_vfork_cancel lkl_external_task_exec_detach
++	lkl_external_task_vfork_cancel lkl_external_task_exec_detach \
++	lkl_external_task_set_proc_image lkl_external_proc_set_cpuinfo
+ 
+ ifeq ($(CONFIG_OUTPUT_FORMAT),elf32-i386)
+ LKL_ENTRY_POINTS += \
+diff --git a/arch/lkl/include/asm/external_tasks.h b/arch/lkl/include/asm/external_tasks.h
+index 15f9ac196..57e3144c5 100644
+--- a/arch/lkl/include/asm/external_tasks.h
++++ b/arch/lkl/include/asm/external_tasks.h
+@@ -3,6 +3,7 @@
+ #define _ASM_LKL_EXTERNAL_TASKS_H
+ 
+ #include <linux/types.h>
++#include <linux/refcount.h>
+ 
+ struct task_struct;
+ struct file;
+@@ -39,6 +40,44 @@ int lkl_external_task_waitid(struct lkl_external_task *parent, int which,
+ 			     int id, int options,
+ 			     struct lkl_external_wait_result *result);
+ 
++#define LKL_EXTERNAL_PROC_PATH_MAX 256
++struct lkl_external_proc_map {
++	u64 start, end, offset, resident, device, inode;
++	u32 permissions, shared, file_backed, reserved;
++	char name[LKL_EXTERNAL_PROC_PATH_MAX];
++};
++
++struct lkl_external_proc_image {
++	const struct lkl_external_proc_map *maps;
++	u32 map_count, reserved;
++	u64 page_size, total_bytes, resident_bytes, shared_bytes;
++	u64 executable_bytes, data_bytes, stack_pointer, stack_bytes;
++	u64 start_code, end_code, start_data, end_data, brk;
++	const void *cmdline;
++	size_t cmdline_size;
++	const void *environment;
++	size_t environment_size;
++	const void *auxv;
++	size_t auxv_size;
++};
++
++struct lkl_external_proc_snapshot {
++	refcount_t references;
++	u32 map_count;
++	u64 page_size, total_bytes, resident_bytes, shared_bytes;
++	u64 executable_bytes, data_bytes, stack_pointer, stack_bytes;
++	u64 start_code, end_code, start_data, end_data, brk;
++	struct lkl_external_proc_map *maps;
++	void *cmdline, *environment, *auxv;
++	size_t cmdline_size, environment_size, auxv_size;
++};
++
++struct lkl_external_proc_snapshot *
++lkl_external_proc_snapshot_get(struct task_struct *task);
++void lkl_external_proc_snapshot_put(struct lkl_external_proc_snapshot *snapshot);
++bool lkl_external_proc_task(struct task_struct *task);
++const char *lkl_external_proc_cpuinfo(size_t *size);
++
+ /* Architecture seccomp register hooks for a serialized external syscall. */
+ long lkl_external_syscall_get_nr(void);
+ long lkl_external_syscall_get_result(void);
+diff --git a/arch/lkl/kernel/external_tasks.c b/arch/lkl/kernel/external_tasks.c
+index 103f6d242..0d5e21b07 100644
+--- a/arch/lkl/kernel/external_tasks.c
++++ b/arch/lkl/kernel/external_tasks.c
+@@ -247,6 +247,7 @@ struct lkl_external_task {
+ 	u64 syscall_arguments[6];
+ 	s64 syscall_result;
+ 	struct lkl_external_mapping_transaction *mapping_storage;
++	struct lkl_external_proc_snapshot *proc_snapshot;
+ 	struct list_head list;
+ };
+ 
+@@ -345,6 +346,8 @@ struct lkl_external_mapping_transaction {
+ static DEFINE_XARRAY_ALLOC(external_mappings);
+ static u32 external_mapping_next_id = 1;
+ static unsigned long external_mapping_next_cookie = 1;
++static char *external_proc_cpuinfo;
++static size_t external_proc_cpuinfo_size;
+ static LIST_HEAD(external_mapping_notifiers);
+ static lkl_external_mapping_revoke_cb external_mapping_revoke_handler;
+ static void *external_mapping_revoke_opaque;
+@@ -466,6 +469,9 @@ void lkl_external_tasks_cleanup(void)
+ 	WARN_ON(!xa_empty(&external_file_refs));
+ 	WARN_ON(!xa_empty(&external_mappings));
+ 	WARN_ON(!list_empty(&external_mapping_notifiers));
++	kfree(external_proc_cpuinfo);
++	external_proc_cpuinfo = NULL;
++	external_proc_cpuinfo_size = 0;
+ 	if (lkl_ops->tls_free && task_key)
+ 		lkl_ops->tls_free(task_key);
+ 	task_key = NULL;
+@@ -2505,6 +2511,7 @@ int lkl_external_task_exec_detach(struct lkl_external_task *handle)
+ static void free_handle(struct lkl_external_task *handle)
+ {
+ 	list_del(&handle->list);
++	lkl_external_proc_snapshot_put(handle->proc_snapshot);
+ 	external_vfork_release(handle);
+ 	external_vfork_put(handle->vfork_child);
+ 	if (handle->executable) {
+@@ -3086,6 +3093,187 @@ int lkl_external_task_set_tid_address(struct lkl_external_task *handle,
+ 	return ret;
+ }
+ 
++static void external_proc_snapshot_free(
++	struct lkl_external_proc_snapshot *snapshot)
++{
++	if (!snapshot)
++		return;
++	kfree(snapshot->auxv);
++	kfree(snapshot->environment);
++	kfree(snapshot->cmdline);
++	kfree(snapshot->maps);
++	kfree(snapshot);
++}
++
++void lkl_external_proc_snapshot_put(
++	struct lkl_external_proc_snapshot *snapshot)
++{
++	if (snapshot && refcount_dec_and_test(&snapshot->references))
++		external_proc_snapshot_free(snapshot);
++}
++
++struct lkl_external_proc_snapshot *
++lkl_external_proc_snapshot_get(struct task_struct *task)
++{
++	struct lkl_external_task *handle;
++
++	list_for_each_entry(handle, &external_tasks, list) {
++		if (handle->task != task || !handle->proc_snapshot)
++			continue;
++		refcount_inc(&handle->proc_snapshot->references);
++		return handle->proc_snapshot;
++	}
++	return NULL;
++}
++
++bool lkl_external_proc_task(struct task_struct *task)
++{
++	struct lkl_external_task *handle;
++
++	list_for_each_entry(handle, &external_tasks, list)
++		if (handle->task == task)
++			return true;
++	return false;
++}
++
++static int external_proc_copy(void **destination, const void *source,
++			      size_t size)
++{
++	if (!size) {
++		*destination = NULL;
++		return 0;
++	}
++	if (!source || size > 8 * 1024 * 1024)
++		return -EINVAL;
++	*destination = kmemdup(source, size, GFP_KERNEL);
++	return *destination ? 0 : -ENOMEM;
++}
++
++int lkl_external_task_set_proc_image(struct lkl_external_task *handle,
++				     const struct lkl_external_proc_image *image)
++{
++	struct lkl_external_proc_snapshot *snapshot, *old;
++	size_t maps_size;
++	int ret = validate_handle(handle);
++
++	if (ret || !image)
++		return ret ? ret : -EINVAL;
++	if (!image->page_size || !is_power_of_2(image->page_size) ||
++	    image->reserved || image->map_count > 65536 ||
++	    check_mul_overflow((size_t)image->map_count,
++			       sizeof(*image->maps), &maps_size) ||
++	    (maps_size && !image->maps) ||
++	    image->auxv_size % (2 * sizeof(u64)) ||
++	    image->resident_bytes > image->total_bytes ||
++	    image->shared_bytes > image->resident_bytes ||
++	    image->executable_bytes > image->total_bytes ||
++	    image->data_bytes > image->total_bytes ||
++	    image->stack_bytes > image->total_bytes ||
++	    image->start_code > image->end_code ||
++	    image->start_data > image->end_data)
++		return -EINVAL;
++	ret = external_cpu_get();
++	if (ret < 0)
++		return ret;
++	snapshot = kzalloc(sizeof(*snapshot), GFP_KERNEL);
++	if (!snapshot) {
++		ret = -ENOMEM;
++		goto out;
++	}
++	refcount_set(&snapshot->references, 1);
++	if (maps_size) {
++		snapshot->maps = kmemdup(image->maps, maps_size, GFP_KERNEL);
++		if (!snapshot->maps) {
++			ret = -ENOMEM;
++			goto fail;
++		}
++	}
++	ret = external_proc_copy(&snapshot->cmdline, image->cmdline,
++				 image->cmdline_size);
++	if (ret)
++		goto fail;
++	ret = external_proc_copy(&snapshot->environment, image->environment,
++				 image->environment_size);
++	if (ret)
++		goto fail;
++	ret = external_proc_copy(&snapshot->auxv, image->auxv, image->auxv_size);
++	if (ret)
++		goto fail;
++	snapshot->map_count = image->map_count;
++	snapshot->page_size = image->page_size;
++	snapshot->total_bytes = image->total_bytes;
++	snapshot->resident_bytes = image->resident_bytes;
++	snapshot->shared_bytes = image->shared_bytes;
++	snapshot->executable_bytes = image->executable_bytes;
++	snapshot->data_bytes = image->data_bytes;
++	snapshot->stack_pointer = image->stack_pointer;
++	snapshot->stack_bytes = image->stack_bytes;
++	snapshot->start_code = image->start_code;
++	snapshot->end_code = image->end_code;
++	snapshot->start_data = image->start_data;
++	snapshot->end_data = image->end_data;
++	snapshot->brk = image->brk;
++	snapshot->cmdline_size = image->cmdline_size;
++	snapshot->environment_size = image->environment_size;
++	snapshot->auxv_size = image->auxv_size;
++	for (u32 i = 0; i < snapshot->map_count; i++) {
++		struct lkl_external_proc_map *map = &snapshot->maps[i];
++		if (map->start >= map->end ||
++		    map->resident > map->end - map->start ||
++		    (map->permissions & ~7U) || (map->shared & ~1U) ||
++		    (map->file_backed & ~1U) || map->reserved ||
++		    (i && snapshot->maps[i - 1].end > map->start) ||
++		    !memchr(map->name, '\0', sizeof(map->name))) {
++			ret = -EINVAL;
++			goto fail;
++		}
++	}
++	if (handle->state != LKL_EXT_LIVE && handle->state != LKL_EXT_INIT) {
++		ret = -ESRCH;
++		goto fail;
++	}
++	old = handle->proc_snapshot;
++	handle->proc_snapshot = snapshot;
++	lkl_external_proc_snapshot_put(old);
++	lkl_cpu_put();
++	return 0;
++fail:
++	lkl_external_proc_snapshot_put(snapshot);
++out:
++	lkl_cpu_put();
++	return ret;
++}
++
++int lkl_external_proc_set_cpuinfo(const char *text, size_t size)
++{
++	char *copy, *old;
++	int ret;
++
++	if (!text || !size || size > 1024 * 1024)
++		return -EINVAL;
++	ret = external_cpu_get();
++	if (ret < 0)
++		return ret;
++	copy = kmemdup_nul(text, size, GFP_KERNEL);
++	if (!copy) {
++		lkl_cpu_put();
++		return -ENOMEM;
++	}
++	old = external_proc_cpuinfo;
++	external_proc_cpuinfo = copy;
++	external_proc_cpuinfo_size = size;
++	kfree(old);
++	lkl_cpu_put();
++	return 0;
++}
++
++const char *lkl_external_proc_cpuinfo(size_t *size)
++{
++	if (size)
++		*size = external_proc_cpuinfo_size;
++	return external_proc_cpuinfo;
++}
++
+ /* Called only inside LKL; the returned reference belongs to the caller. */
+ bool lkl_external_task_exe_file(struct task_struct *task, struct file **file)
+ {
+diff --git a/fs/proc/array.c b/fs/proc/array.c
+index 34a47fb0c..d92cea47f 100644
+--- a/fs/proc/array.c
++++ b/fs/proc/array.c
+@@ -94,6 +94,7 @@
+ #include <linux/mmu_context.h>
+ 
+ #include <asm/processor.h>
++#include <asm/external_tasks.h>
+ #include "internal.h"
+ 
+ void proc_task_name(struct seq_file *m, struct task_struct *p, bool escape)
+@@ -440,6 +441,7 @@ int proc_pid_status(struct seq_file *m, struct pid_namespace *ns,
+ 			struct pid *pid, struct task_struct *task)
+ {
+ 	struct mm_struct *mm = get_task_mm(task);
++	struct lkl_external_proc_snapshot *external;
+ 
+ 	seq_puts(m, "Name:\t");
+ 	proc_task_name(m, task, true);
+@@ -447,7 +449,31 @@ int proc_pid_status(struct seq_file *m, struct pid_namespace *ns,
+ 
+ 	task_state(m, ns, pid, task);
+ 
+-	if (mm) {
++	external = lkl_external_proc_snapshot_get(task);
++	if (external) {
++#define PROC_KB(label, value) seq_printf(m, label "\t%8llu kB\n", \
++		(unsigned long long)((value) >> 10))
++		PROC_KB("VmPeak:", external->total_bytes);
++		PROC_KB("VmSize:", external->total_bytes);
++		PROC_KB("VmLck:", 0);
++		PROC_KB("VmPin:", 0);
++		PROC_KB("VmHWM:", external->resident_bytes);
++		PROC_KB("VmRSS:", external->resident_bytes);
++		PROC_KB("RssAnon:", external->resident_bytes - external->shared_bytes);
++		PROC_KB("RssFile:", external->shared_bytes);
++		PROC_KB("RssShmem:", 0);
++		PROC_KB("VmData:", external->data_bytes);
++		PROC_KB("VmStk:", external->stack_bytes);
++		PROC_KB("VmExe:", external->executable_bytes);
++		PROC_KB("VmLib:", 0);
++		PROC_KB("VmPTE:", 0);
++		PROC_KB("VmSwap:", 0);
++#undef PROC_KB
++		task_core_dumping(m, task);
++		lkl_external_proc_snapshot_put(external);
++		if (mm)
++			mmput(mm);
++	} else if (mm) {
+ 		task_mem(m, mm);
+ 		task_core_dumping(m, task);
+ 		task_thp_status(m, mm);
+@@ -476,6 +502,7 @@ static int do_task_stat(struct seq_file *m, struct pid_namespace *ns,
+ 	int num_threads = 0;
+ 	int permitted;
+ 	struct mm_struct *mm;
++	struct lkl_external_proc_snapshot *external;
+ 	unsigned long long start_time;
+ 	unsigned long cmin_flt, cmaj_flt, min_flt, maj_flt;
+ 	u64 cutime, cstime, cgtime, utime, stime, gtime;
+@@ -489,7 +516,10 @@ static int do_task_stat(struct seq_file *m, struct pid_namespace *ns,
+ 	vsize = eip = esp = 0;
+ 	permitted = ptrace_may_access(task, PTRACE_MODE_READ_FSCREDS | PTRACE_MODE_NOAUDIT);
+ 	mm = get_task_mm(task);
+-	if (mm) {
++	external = lkl_external_proc_snapshot_get(task);
++	if (external) {
++		vsize = external->total_bytes;
++	} else if (mm) {
+ 		vsize = task_vsize(mm);
+ 		/*
+ 		 * esp and eip are intentionally zeroed out.  There is no
+@@ -611,11 +641,19 @@ static int do_task_stat(struct seq_file *m, struct pid_namespace *ns,
+ 	seq_put_decimal_ull(m, " ", 0);
+ 	seq_put_decimal_ull(m, " ", start_time);
+ 	seq_put_decimal_ull(m, " ", vsize);
+-	seq_put_decimal_ull(m, " ", mm ? get_mm_rss(mm) : 0);
++	seq_put_decimal_ull(m, " ", external ?
++		external->resident_bytes / external->page_size :
++		(mm ? get_mm_rss(mm) : 0));
+ 	seq_put_decimal_ull(m, " ", rsslim);
+-	seq_put_decimal_ull(m, " ", mm ? (permitted ? mm->start_code : 1) : 0);
+-	seq_put_decimal_ull(m, " ", mm ? (permitted ? mm->end_code : 1) : 0);
+-	seq_put_decimal_ull(m, " ", (permitted && mm) ? mm->start_stack : 0);
++	seq_put_decimal_ull(m, " ", external ?
++		(permitted ? external->start_code : 1) :
++		(mm ? (permitted ? mm->start_code : 1) : 0));
++	seq_put_decimal_ull(m, " ", external ?
++		(permitted ? external->end_code : 1) :
++		(mm ? (permitted ? mm->end_code : 1) : 0));
++	seq_put_decimal_ull(m, " ", external ?
++		(permitted ? external->stack_pointer : 0) :
++		((permitted && mm) ? mm->start_stack : 0));
+ 	seq_put_decimal_ull(m, " ", esp);
+ 	seq_put_decimal_ull(m, " ", eip);
+ 	/* The signal information here is obsolete.
+@@ -646,7 +684,12 @@ static int do_task_stat(struct seq_file *m, struct pid_namespace *ns,
+ 	seq_put_decimal_ull(m, " ", nsec_to_clock_t(gtime));
+ 	seq_put_decimal_ll(m, " ", nsec_to_clock_t(cgtime));
+ 
+-	if (mm && permitted) {
++	if (external && permitted) {
++		seq_printf(m, " %llu %llu %llu 0 0 0 0",
++			(unsigned long long)external->start_data,
++			(unsigned long long)external->end_data,
++			(unsigned long long)external->brk);
++	} else if (mm && permitted) {
+ 		seq_put_decimal_ull(m, " ", mm->start_data);
+ 		seq_put_decimal_ull(m, " ", mm->end_data);
+ 		seq_put_decimal_ull(m, " ", mm->start_brk);
+@@ -665,6 +708,8 @@ static int do_task_stat(struct seq_file *m, struct pid_namespace *ns,
+ 	seq_putc(m, '\n');
+ 	if (mm)
+ 		mmput(mm);
++	if (external)
++		lkl_external_proc_snapshot_put(external);
+ 	return 0;
+ }
+ 
+@@ -684,7 +729,21 @@ int proc_pid_statm(struct seq_file *m, struct pid_namespace *ns,
+ 			struct pid *pid, struct task_struct *task)
+ {
+ 	struct mm_struct *mm = get_task_mm(task);
+-
++	struct lkl_external_proc_snapshot *external =
++		lkl_external_proc_snapshot_get(task);
++
++	if (external) {
++		seq_printf(m, "%llu %llu %llu %llu 0 %llu 0\n",
++			(unsigned long long)(external->total_bytes / external->page_size),
++			(unsigned long long)(external->resident_bytes / external->page_size),
++			(unsigned long long)(external->shared_bytes / external->page_size),
++			(unsigned long long)(external->executable_bytes / external->page_size),
++			(unsigned long long)(external->data_bytes / external->page_size));
++		lkl_external_proc_snapshot_put(external);
++		if (mm)
++			mmput(mm);
++		return 0;
++	}
+ 	if (mm) {
+ 		unsigned long size;
+ 		unsigned long resident = 0;
+diff --git a/fs/proc/base.c b/fs/proc/base.c
+index b31283d81..88c2a3b22 100644
+--- a/fs/proc/base.c
++++ b/fs/proc/base.c
+@@ -100,6 +100,7 @@
+ #include <linux/ksm.h>
+ #include <uapi/linux/lsm.h>
+ #include <trace/events/oom.h>
++#include <asm/external_tasks.h>
+ #include "internal.h"
+ #include "fd.h"
+ 
+@@ -395,6 +396,7 @@ static ssize_t proc_pid_cmdline_read(struct file *file, char __user *buf,
+ 				     size_t count, loff_t *pos)
+ {
+ 	struct task_struct *tsk;
++	struct lkl_external_proc_snapshot *snapshot;
+ 	ssize_t ret;
+ 
+ 	BUG_ON(*pos < 0);
+@@ -402,6 +404,14 @@ static ssize_t proc_pid_cmdline_read(struct file *file, char __user *buf,
+ 	tsk = get_proc_task(file_inode(file));
+ 	if (!tsk)
+ 		return -ESRCH;
++	snapshot = lkl_external_proc_snapshot_get(tsk);
++	if (snapshot) {
++		ret = simple_read_from_buffer(buf, count, pos, snapshot->cmdline,
++				      snapshot->cmdline_size);
++		lkl_external_proc_snapshot_put(snapshot);
++		put_task_struct(tsk);
++		return ret;
++	}
+ 	ret = get_task_cmdline(tsk, buf, count, pos);
+ 	put_task_struct(tsk);
+ 	if (ret > 0)
+@@ -999,12 +1009,25 @@ static int environ_open(struct inode *inode, struct file *file)
+ static ssize_t environ_read(struct file *file, char __user *buf,
+ 			size_t count, loff_t *ppos)
+ {
++	struct task_struct *task = get_proc_task(file_inode(file));
++	struct lkl_external_proc_snapshot *snapshot;
+ 	char *page;
+ 	unsigned long src = *ppos;
+ 	int ret = 0;
+ 	struct mm_struct *mm = file->private_data;
+ 	unsigned long env_start, env_end;
+ 
++	if (!task)
++		return -ESRCH;
++	snapshot = lkl_external_proc_snapshot_get(task);
++	put_task_struct(task);
++	if (snapshot) {
++		ret = simple_read_from_buffer(buf, count, ppos,
++			snapshot->environment, snapshot->environment_size);
++		lkl_external_proc_snapshot_put(snapshot);
++		return ret;
++	}
++
+ 	/* Ensure the process spawned far enough to have an environment. */
+ 	if (!mm || !mm->env_end)
+ 		return 0;
+@@ -1074,8 +1097,22 @@ static int auxv_open(struct inode *inode, struct file *file)
+ static ssize_t auxv_read(struct file *file, char __user *buf,
+ 			size_t count, loff_t *ppos)
+ {
++	struct task_struct *task = get_proc_task(file_inode(file));
++	struct lkl_external_proc_snapshot *snapshot;
+ 	struct mm_struct *mm = file->private_data;
+ 	unsigned int nwords = 0;
++	ssize_t ret;
++
++	if (!task)
++		return -ESRCH;
++	snapshot = lkl_external_proc_snapshot_get(task);
++	put_task_struct(task);
++	if (snapshot) {
++		ret = simple_read_from_buffer(buf, count, ppos, snapshot->auxv,
++				      snapshot->auxv_size);
++		lkl_external_proc_snapshot_put(snapshot);
++		return ret;
++	}
+ 
+ 	if (!mm)
+ 		return 0;
+diff --git a/fs/proc/cpuinfo.c b/fs/proc/cpuinfo.c
+index f38bda5b8..3e0ec0f2d 100644
+--- a/fs/proc/cpuinfo.c
++++ b/fs/proc/cpuinfo.c
+@@ -4,12 +4,54 @@
+ #include <linux/init.h>
+ #include <linux/proc_fs.h>
+ #include <linux/seq_file.h>
++#include <asm/external_tasks.h>
+ 
+ extern const struct seq_operations cpuinfo_op;
+ 
++static void *external_cpuinfo_start(struct seq_file *m, loff_t *pos)
++{
++	size_t size;
++	(void)m;
++	return *pos == 0 && lkl_external_proc_cpuinfo(&size) && size ? (void *)1 : NULL;
++}
++
++static void *external_cpuinfo_next(struct seq_file *m, void *v, loff_t *pos)
++{
++	(void)m;
++	(void)v;
++	++*pos;
++	return NULL;
++}
++
++static void external_cpuinfo_stop(struct seq_file *m, void *v)
++{
++	(void)m;
++	(void)v;
++}
++
++static int external_cpuinfo_show(struct seq_file *m, void *v)
++{
++	size_t size;
++	const char *text = lkl_external_proc_cpuinfo(&size);
++	(void)v;
++	if (text)
++		seq_write(m, text, size);
++	return 0;
++}
++
++static const struct seq_operations external_cpuinfo_op = {
++	.start = external_cpuinfo_start,
++	.next = external_cpuinfo_next,
++	.stop = external_cpuinfo_stop,
++	.show = external_cpuinfo_show,
++};
++
++
+ static int cpuinfo_open(struct inode *inode, struct file *file)
+ {
+-	return seq_open(file, &cpuinfo_op);
++	size_t size;
++	return seq_open(file, lkl_external_proc_cpuinfo(&size) && size ?
++		&external_cpuinfo_op : &cpuinfo_op);
+ }
+ 
+ static const struct proc_ops cpuinfo_proc_ops = {
+diff --git a/fs/proc/internal.h b/fs/proc/internal.h
+index 87e4d6282..b4c54ba81 100644
+--- a/fs/proc/internal.h
++++ b/fs/proc/internal.h
+@@ -317,10 +317,12 @@ extern void proc_self_init(void);
+  * task_[no]mmu.c
+  */
+ struct mem_size_stats;
++struct lkl_external_proc_snapshot;
+ struct proc_maps_private {
+ 	struct inode *inode;
+ 	struct task_struct *task;
+ 	struct mm_struct *mm;
++	struct lkl_external_proc_snapshot *external;
+ 	struct vma_iterator iter;
+ #ifdef CONFIG_NUMA
+ 	struct mempolicy *task_mempolicy;
+diff --git a/fs/proc/task_mmu.c b/fs/proc/task_mmu.c
+index 7eb010de3..032f78c32 100644
+--- a/fs/proc/task_mmu.c
++++ b/fs/proc/task_mmu.c
+@@ -25,6 +25,7 @@
+ #include <linux/buildid.h>
+ 
+ #include <asm/elf.h>
++#include <asm/external_tasks.h>
+ #include <asm/tlb.h>
+ #include <asm/tlbflush.h>
+ #include "internal.h"
+@@ -364,6 +365,100 @@ static int show_map(struct seq_file *m, void *v)
+ 	return 0;
+ }
+ 
++
++static void *external_m_start(struct seq_file *m, loff_t *pos)
++{
++	struct proc_maps_private *priv = m->private;
++
++	priv->task = get_proc_task(priv->inode);
++	if (!priv->task)
++		return ERR_PTR(-ESRCH);
++	priv->external = lkl_external_proc_snapshot_get(priv->task);
++	if (!priv->external || *pos >= priv->external->map_count)
++		return NULL;
++	return &priv->external->maps[*pos];
++}
++
++static void *external_m_next(struct seq_file *m, void *v, loff_t *pos)
++{
++	struct proc_maps_private *priv = m->private;
++	(void)v;
++	++*pos;
++	return *pos < priv->external->map_count ?
++		&priv->external->maps[*pos] : NULL;
++}
++
++static void external_m_stop(struct seq_file *m, void *v)
++{
++	struct proc_maps_private *priv = m->private;
++	(void)v;
++	lkl_external_proc_snapshot_put(priv->external);
++	priv->external = NULL;
++	if (priv->task)
++		put_task_struct(priv->task);
++	priv->task = NULL;
++}
++
++static void external_show_map(struct seq_file *m,
++			      const struct lkl_external_proc_map *map)
++{
++	seq_printf(m, "%08llx-%08llx %c%c%c%c %08llx %02x:%02x %-10llu",
++		(unsigned long long)map->start, (unsigned long long)map->end,
++		map->permissions & 1 ? 'r' : '-', map->permissions & 2 ? 'w' : '-',
++		map->permissions & 4 ? 'x' : '-', map->shared ? 's' : 'p',
++		(unsigned long long)map->offset, MAJOR((dev_t)map->device),
++		MINOR((dev_t)map->device), (unsigned long long)map->inode);
++	if (map->name[0])
++		seq_printf(m, " %s", map->name);
++	seq_putc(m, '\n');
++}
++
++static int external_show_maps(struct seq_file *m, void *v)
++{
++	external_show_map(m, v);
++	return 0;
++}
++
++static int external_show_smaps(struct seq_file *m, void *v)
++{
++	const struct lkl_external_proc_map *map = v;
++	u64 size = map->end - map->start;
++	external_show_map(m, map);
++	seq_printf(m,
++		"Size:           %8llu kB\nKernelPageSize: %8lu kB\n"
++		"MMUPageSize:    %8lu kB\nRss:            %8llu kB\n"
++		"Pss:            %8llu kB\nShared_Clean:   %8llu kB\n"
++		"Shared_Dirty:          0 kB\nPrivate_Clean:  %8llu kB\n"
++		"Private_Dirty:         0 kB\nReferenced:     %8llu kB\n"
++		"Anonymous:      %8llu kB\nLazyFree:              0 kB\n"
++		"AnonHugePages:         0 kB\nShmemPmdMapped:        0 kB\n"
++		"FilePmdMapped:         0 kB\nShared_Hugetlb:        0 kB\n"
++		"Private_Hugetlb:       0 kB\nSwap:                  0 kB\n"
++		"SwapPss:               0 kB\nLocked:                 0 kB\n"
++		"THPeligible:           0\nVmFlags: %s%s%s%s\n",
++		(unsigned long long)(size >> 10), PAGE_SIZE >> 10, PAGE_SIZE >> 10,
++		(unsigned long long)(map->resident >> 10),
++		(unsigned long long)(map->resident >> 10),
++		(unsigned long long)(map->shared ? map->resident >> 10 : 0),
++		(unsigned long long)(!map->shared && map->file_backed ?
++			map->resident >> 10 : 0),
++		(unsigned long long)(map->resident >> 10),
++		(unsigned long long)(map->file_backed ? 0 : map->resident >> 10),
++		map->permissions & 1 ? "rd " : "", map->permissions & 2 ? "wr " : "",
++		map->permissions & 4 ? "ex " : "", map->shared ? "sh" : "mr mw me");
++	return 0;
++}
++
++static const struct seq_operations external_pid_maps_op = {
++	.start = external_m_start, .next = external_m_next,
++	.stop = external_m_stop, .show = external_show_maps,
++};
++
++static const struct seq_operations external_pid_smaps_op = {
++	.start = external_m_start, .next = external_m_next,
++	.stop = external_m_stop, .show = external_show_smaps,
++};
++
+ static const struct seq_operations proc_pid_maps_op = {
+ 	.start	= m_start,
+ 	.next	= m_next,
+@@ -373,6 +468,13 @@ static const struct seq_operations proc_pid_maps_op = {
+ 
+ static int pid_maps_open(struct inode *inode, struct file *file)
+ {
++	struct task_struct *task = get_proc_task(inode);
++	bool external = task && lkl_external_proc_task(task);
++	if (task)
++		put_task_struct(task);
++	if (external)
++		return proc_maps_open(inode, file, &external_pid_maps_op,
++				      sizeof(struct proc_maps_private));
+ 	return do_maps_open(inode, file, &proc_pid_maps_op);
+ }
+ 
+@@ -1294,6 +1396,13 @@ static const struct seq_operations proc_pid_smaps_op = {
+ 
+ static int pid_smaps_open(struct inode *inode, struct file *file)
+ {
++	struct task_struct *task = get_proc_task(inode);
++	bool external = task && lkl_external_proc_task(task);
++	if (task)
++		put_task_struct(task);
++	if (external)
++		return proc_maps_open(inode, file, &external_pid_smaps_op,
++				      sizeof(struct proc_maps_private));
+ 	return do_maps_open(inode, file, &proc_pid_smaps_op);
+ }
+ 
+diff --git a/tools/lkl/include/lkl_external_task.h b/tools/lkl/include/lkl_external_task.h
+index 42884d17b..a2f3092f8 100644
+--- a/tools/lkl/include/lkl_external_task.h
++++ b/tools/lkl/include/lkl_external_task.h
+@@ -9,6 +9,7 @@ extern "C" {
+ #endif
+ 
+ struct lkl_external_task;
++#define LKL_EXTERNAL_PROC_PATH_MAX 256
+ 
+ /*
+  * Canonical, non-executable MAP_SHARED capabilities, not guest addresses.
+@@ -655,6 +656,51 @@ int lkl_external_task_signal_complete(
+ 	const struct lkl_external_sigaltstack *restored_stack,
+ 	uint64_t current_stack_pointer);
+ 
++struct lkl_external_proc_map {
++	uint64_t start;
++	uint64_t end;
++	uint64_t offset;
++	uint64_t resident;
++	uint64_t device;
++	uint64_t inode;
++	uint32_t permissions;
++	uint32_t shared;
++	uint32_t file_backed;
++	uint32_t reserved;
++	char name[LKL_EXTERNAL_PROC_PATH_MAX];
++};
++
++struct lkl_external_proc_image {
++	const struct lkl_external_proc_map *maps;
++	uint32_t map_count;
++	uint32_t reserved;
++	uint64_t page_size;
++	uint64_t total_bytes;
++	uint64_t resident_bytes;
++	uint64_t shared_bytes;
++	uint64_t executable_bytes;
++	uint64_t data_bytes;
++	uint64_t stack_pointer;
++	uint64_t stack_bytes;
++	uint64_t start_code;
++	uint64_t end_code;
++	uint64_t start_data;
++	uint64_t end_data;
++	uint64_t brk;
++	const void *cmdline;
++	size_t cmdline_size;
++	const void *environment;
++	size_t environment_size;
++	const void *auxv;
++	size_t auxv_size;
++};
++
++/* Input pointers are copied; they are supervisor pointers, not guest addresses. */
++int lkl_external_task_set_proc_image(
++	struct lkl_external_task *task,
++	const struct lkl_external_proc_image *image);
++int lkl_external_proc_set_cpuinfo(const char *text, size_t size);
++
+ /* Validate that PID 1 is the sole remaining handle before lkl_sys_halt(). */
+ int lkl_external_task_prepare_halt(struct lkl_external_task *init_task);
+ 

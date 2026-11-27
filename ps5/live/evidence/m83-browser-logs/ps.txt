@@ -1,0 +1,64 @@
+=====PS
+--- pid 1449 /usr/bin/google-chrome-stable --class=ps5-20261106T1054561 file:///usr/share/lklfb/hello.html 
+    TID STAT %CPU WCHAN                    COMMAND
+   1449 Ssl   4.2 -                        chrome
+   1487 Ssl   0.0 -                        sandbox_ipc_thr
+   1520 Ssl   0.0 -                        chrome
+   1521 Ssl   0.0 -                        HangWatcher
+   1523 Ssl   1.5 -                        PerfettoTrace
+   1524 Ssl   0.0 -                        ThreadPoolServi
+   1526 Ssl   0.1 -                        ThreadPoolForeg
+   1527 Ssl   0.0 -                        ThreadPoolPrese
+   1528 Ssl   0.0 -                        ThreadPoolAudio
+   1529 Dsl   0.0 -                        D-Bus thread
+   1530 Ssl   0.0 -                        ThreadPoolForeg
+   1532 Ssl   0.0 -                        inotify_reader
+   1535 Dsl   0.0 -                        Chrome_IOThread
+   1536 Dsl   0.0 -                        MemoryInfra
+   1564 Ssl   0.0 -                        ThreadPoolSingl
+   1565 Ssl   0.0 -                        CrShutdownDetec
+   1571 Ssl   0.0 -                        ThreadPoolForeg
+   1572 Ssl   0.0 -                        ThreadPoolForeg
+   1573 Ssl   0.0 -                        ThreadPoolForeg
+   1574 Ssl   0.0 -                        ThreadPoolForeg
+   1579 Ssl   0.5 -                        ThreadPoolSingl
+   1581 Ssl   0.0 -                        CompositorTileW
+   1583 Ssl   0.0 -                        VideoCaptureThr
+   1584 Dsl   0.0 -                        chrome
+   1588 Ssl   0.0 -                        pool-spawner
+   1589 Ssl   0.0 -                        gmain
+   1614 Ssl   0.0 -                        ThreadPoolSingl
+--- pid 1484 /opt/google/chrome/chrome_crashpad_handler --monitor-self --monitor-self-annotation=ptype=crashpad-handler --user-stream
+    TID STAT %CPU WCHAN                    COMMAND
+   1484 Sl    0.4 -                        chrome_crashpad
+   1491 Sl    0.0 -                        chrome_crashpad
+   1492 Sl    0.0 -                        chrome_crashpad
+--- pid 1488 /opt/google/chrome/chrome_crashpad_handler --no-periodic-tasks --monitor-self-annotation=ptype=crashpad-handler --databa
+    TID STAT %CPU WCHAN                    COMMAND
+   1488 Sl    0.7 -                        chrome_crashpad
+   1494 Sl    0.0 -                        chrome_crashpad
+--- pid 1493 /opt/google/chrome/chrome --type=zygote --no-zygote-sandbox --crashpad-handler-pid=0 --enable-crash-reporter=, --change-
+    TID STAT %CPU WCHAN                    COMMAND
+   1493 S     1.2 -                        chrome
+--- pid 1495 /opt/google/chrome/chrome --type=zygote --crashpad-handler-pid=0 --enable-crash-reporter=, --change-stack-guard-on-fork=
+    TID STAT %CPU WCHAN                    COMMAND
+   1495 S     1.1 -                        chrome
+--- pid 1518 /opt/google/chrome/chrome --type=zygote --crashpad-handler-pid=0 --enable-crash-reporter=, --change-stack-guard-on-fork=
+    TID STAT %CPU WCHAN                    COMMAND
+   1518 S     0.0 -                        chrome
+--- pid 1580 
+    TID STAT %CPU WCHAN                    COMMAND
+   1580 Z     0.3 -                        chrome
+--- pid 1616 
+    TID STAT %CPU WCHAN                    COMMAND
+   1616 Z     1.3 -                        chrome
+--- pid 2397 bash -c 
+echo "UPTIME $(cut -d" " -f1 /proc/uptime)"
+for f in ff-stderr.log ff-moz.log chrome-stderr.log; do echo "=====FILE $f $(wc -c < /tmp/$f 2>/dev/null) bytes"; tail -
+for u in lklfb-ssh-firefox lklfb-ssh-chrome lklfb-ssh-chrome-waiter; do echo "=====JOURNAL $u"; journalctl -u $u --no-pa
+echo "=====PS"
+for p in $(pgrep -f "firefox|chrome"); do echo "--- pid $p $(tr "\0" " " </proc/$p/cmdline | cut -c1-120)"; ps -L -o tid
+echo "=====DONE" 
+    TID STAT %CPU WCHAN                    COMMAND
+   2397 Ss    2.2 -                        bash
+=====DONE

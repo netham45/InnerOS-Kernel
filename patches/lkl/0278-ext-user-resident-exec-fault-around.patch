@@ -1,0 +1,85 @@
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -4051,6 +4051,62 @@ static int lkl_ext_user_populate_block(struct mm_struct *mm,
+ 	return 0;
+ }
+ 
++/* Linux filemap faults install already-cached PTEs in a 64 KiB window. Map
++ * only complete, physically contiguous executable file quartets from those
++ * PTEs; missing or fragmented neighbors retain the normal fault path.
++ * Never populate an adjacent VMA or trigger further Linux file faults.
++ * Caller holds mmap_read_lock and leaves the accessed quartet in ops first.
++ */
++static void lkl_ext_user_project_fault_around(struct mm_struct *mm,
++	const struct vm_area_struct *vma, unsigned long base,
++	struct lkl_ext_user_projection *ops, u32 *count)
++{
++	struct lkl_ext_mm *context = mm->context.ext_user;
++	unsigned long window, block;
++
++	if (!vma->vm_file || !(vma->vm_flags & VM_EXEC) ||
++	    (vma->vm_flags & (VM_WRITE | VM_IO | VM_PFNMAP)))
++		return;
++	window = ALIGN_DOWN(base, 4 * LKL_EXT_USER_LAYOUT_GRANULE);
++	for (block = window; block < window + 4 * LKL_EXT_USER_LAYOUT_GRANULE;
++	     block += LKL_EXT_USER_LAYOUT_GRANULE) {
++		unsigned long physical = 0;
++		u32 first = *count, slot;
++
++		if (block == base || block < vma->vm_start ||
++		    block + LKL_EXT_USER_LAYOUT_GRANULE > vma->vm_end ||
++		    lkl_ext_user_populatable_end(vma,
++			block + LKL_EXT_USER_LAYOUT_GRANULE) <
++			block + LKL_EXT_USER_LAYOUT_GRANULE ||
++		    xa_to_value(xa_load(&context->projected,
++			lkl_ext_user_block_key(block))) ==
++			GENMASK(LKL_EXT_USER_ANON_QUARTET_PAGES - 1, 0))
++			continue;
++		for (slot = 0; slot < LKL_EXT_USER_ANON_QUARTET_PAGES;
++		     ++slot) {
++			unsigned long address = block + slot * PAGE_SIZE;
++			struct lkl_ext_user_projection op;
++
++			if (!lkl_ext_user_fault_pte_present(mm, address) ||
++			    lkl_ext_user_lookup_projection(mm, address, &op) ||
++			    op.kind != LKL_EXT_USER_PROJECT_MAP ||
++			    !(op.prot & LKL_EXT_USER_PROT_EXEC))
++				break;
++			if (!slot) {
++				if (op.physical_offset &
++				    (LKL_EXT_USER_LAYOUT_GRANULE - 1))
++					break;
++				physical = op.physical_offset;
++			}
++			if (op.physical_offset != physical + slot * PAGE_SIZE)
++				break;
++			ops[(*count)++] = op;
++		}
++		if (slot != LKL_EXT_USER_ANON_QUARTET_PAGES)
++			*count = first;
++	}
++}
++
+-/* Only the accessed 16 KiB block can become a native DIRECT mapping. Fill
++/* Fill the accessed 16 KiB native block before any optional fault-around. Fill
+  * its valid 4 KiB neighbors after Linux has successfully faulted the accessed
+  * page, and project the whole block including existing owner-pinned ghosts.
+@@ -4060,8 +4116,8 @@ static int lkl_ext_user_project_fault_page(struct mm_struct *mm,
+ 	unsigned long address)
+ {
+ 	struct lkl_ext_mm *context = mm->context.ext_user;
+ 	struct lkl_ext_user_projection operations[
+-		LKL_EXT_USER_ANON_QUARTET_PAGES];
++		4 * LKL_EXT_USER_ANON_QUARTET_PAGES];
+ 	struct vm_area_struct *vma;
+ 	unsigned long page = address & PAGE_MASK;
+ 	unsigned long base = ALIGN_DOWN(page, LKL_EXT_USER_LAYOUT_GRANULE);
+@@ -4136,6 +4192,7 @@ scan:
+ 		mmap_read_unlock(mm);
+ 		return -EFAULT;
+ 	}
++	lkl_ext_user_project_fault_around(mm, vma, base, operations, &count);
+ 	error = lkl_ext_user_flush_mm(mm);
+ 	if (!error)
+ 		error = lkl_ext_user_project_ops(mm, operations, count);

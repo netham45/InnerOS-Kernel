@@ -1,0 +1,201 @@
+From: LKL FreeBSD prototype
+Subject: [PATCH] lkl: unmount block device after mount relocation
+
+Systemd moves the root mount to /run/shutdown/mounts/<id> while finalizing
+filesystems. The LKL block-device helper retained only the original
+/mnt/<dev> pathname, so its final path-based umount targeted the wrong mount
+and returned EBUSY even after the remaining task references were released.
+
+Add an LKL-private umount_dev syscall that finds the sole mount backed by the
+requested device in the caller's mount namespace. It takes a normal mount
+reference and calls the unchanged can_umount/do_umount path, preserving all
+ordinary busy-reference checks and flags. Reject an ambiguous device with
+multiple mounts rather than choosing one. If init already unmounted the
+filesystem, report that distinct state only after verifying that the device
+has no live superblock in any namespace. In that already-unmounted case, do
+not remove the stale original paths because another mount may now own them.
+Use it in lkl_umount_blkdev while retaining the existing bounded EBUSY retry.
+---
+ arch/lkl/include/asm/unistd.h      |  1 +
+ arch/lkl/include/uapi/asm/unistd.h |  1 +
+ arch/lkl/kernel/syscalls.c         |  9 +++++++
+ fs/namespace.c                     | 53 ++++++++++++++++++++++++++++++++
+ include/linux/mount.h              |  1 +
+ tools/lkl/lib/fs.c                 | 24 +++++++++++++++-
+ 6 files changed, 89 insertions(+), 1 deletion(-)
+
+diff --git a/arch/lkl/include/uapi/asm/unistd.h b/arch/lkl/include/uapi/asm/unistd.h
+index 6290c97..fff1ec2 100644
+--- a/arch/lkl/include/uapi/asm/unistd.h
++++ b/arch/lkl/include/uapi/asm/unistd.h
+@@ -16,3 +16,4 @@
+ 
+ #define __NR_virtio_mmio_device_add		(__NR_arch_specific_syscall + 0)
+ #define __NR_new_thread_group_leader	(__NR_arch_specific_syscall + 1)
++#define __NR_umount_dev			(__NR_arch_specific_syscall + 2)
+diff --git a/arch/lkl/include/asm/unistd.h b/arch/lkl/include/asm/unistd.h
+index b9ebb56..92446bb 100644
+--- a/arch/lkl/include/asm/unistd.h
++++ b/arch/lkl/include/asm/unistd.h
+@@ -14,6 +14,7 @@
+ 
+ __SYSCALL(__NR_virtio_mmio_device_add, sys_virtio_mmio_device_add)
+ __SYSCALL(__NR_new_thread_group_leader, sys_new_thread_group_leader)
++__SYSCALL(__NR_umount_dev, sys_umount_dev)
+ 
+ #define __SC_ASCII(t, a) #t "," #a
+ 
+diff --git a/arch/lkl/kernel/syscalls.c b/arch/lkl/kernel/syscalls.c
+index f529a37..2855ffc 100644
+--- a/arch/lkl/kernel/syscalls.c
++++ b/arch/lkl/kernel/syscalls.c
+@@ -6,6 +6,8 @@
+ #include <linux/slab.h>
+ #include <linux/types.h>
+ #include <linux/net.h>
++#include <linux/kdev_t.h>
++#include <linux/mount.h>
+ #include <linux/task_work.h>
+ #include <linux/syscalls.h>
+ #include <linux/kthread.h>
+@@ -22,6 +24,8 @@ static asmlinkage long sys_virtio_mmio_device_add(long base, long size,
+ 
+ static asmlinkage long sys_new_thread_group_leader(void);
+ 
++static asmlinkage long sys_umount_dev(unsigned int dev, int flags);
++
+ typedef long (*syscall_handler_t)(long arg1, ...);
+ 
+ #undef __SYSCALL
+@@ -155,6 +159,11 @@ void syscalls_cleanup(void)
+ 	lkl_external_tasks_cleanup();
+ }
+ 
++SYSCALL_DEFINE2(umount_dev, unsigned int, dev, int, flags)
++{
++	return path_umount_dev(new_decode_dev(dev), flags);
++}
++
+ SYSCALL_DEFINE3(virtio_mmio_device_add, long, base, long, size, unsigned int,
+ 		irq)
+ {
+diff --git a/fs/namespace.c b/fs/namespace.c
+index d26f5e6..0f68fb1 100644
+--- a/fs/namespace.c
++++ b/fs/namespace.c
+@@ -2002,6 +2002,59 @@ static int can_umount(const struct path *path, int flags)
+ 	return 0;
+ }
+ 
++/*
++ * Unmount the sole mount backed by @dev in the caller's mount namespace.
++ * Unlike the path syscall, this remains valid when init moves its root mount
++ * during shutdown.  Multiple matches are ambiguous and must stay mounted.
++ */
++int path_umount_dev(dev_t dev, int flags)
++{
++	struct mnt_namespace *ns = current->nsproxy->mnt_ns;
++	struct mount *target = NULL;
++	struct rb_node *node;
++	struct path path;
++	int ret = 0;
++
++	if (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW))
++		return -EINVAL;
++
++	down_read(&namespace_sem);
++	for (node = rb_first(&ns->mounts); node; node = rb_next(node)) {
++		struct mount *mnt = node_to_mount(node);
++
++		if (mnt->mnt.mnt_sb->s_dev != dev)
++			continue;
++		if (target) {
++			ret = -EBUSY;
++			break;
++		}
++		mntget(&mnt->mnt);
++		target = mnt;
++	}
++	up_read(&namespace_sem);
++	if (ret) {
++		mntput(&target->mnt);
++		return ret;
++	}
++	if (!target) {
++		struct super_block *sb = user_get_super(dev, false);
++
++		if (sb) {
++			drop_super(sb);
++			return -EBUSY;
++		}
++		return -ENOENT;
++	}
++
++	path.mnt = &target->mnt;
++	path.dentry = target->mnt.mnt_root;
++	ret = can_umount(&path, flags);
++	if (!ret)
++		ret = do_umount(target, flags);
++	mntput(&target->mnt);
++	return ret;
++}
++
+ // caller is responsible for flags being sane
+ int path_umount(struct path *path, int flags)
+ {
+diff --git a/include/linux/mount.h b/include/linux/mount.h
+index c34c18b..5391ec1 100644
+--- a/include/linux/mount.h
++++ b/include/linux/mount.h
+@@ -114,6 +114,7 @@ extern struct vfsmount *kern_mount(struct file_system_type *);
+ extern void kern_unmount(struct vfsmount *mnt);
+ extern int may_umount_tree(struct vfsmount *);
+ extern int may_umount(struct vfsmount *);
++extern int path_umount_dev(dev_t dev, int flags);
+ extern long do_mount(const char *, const char __user *,
+ 		     const char *, unsigned long, void *);
+ extern struct vfsmount *collect_mounts(const struct path *);
+diff --git a/tools/lkl/lib/fs.c b/tools/lkl/lib/fs.c
+index 8bd8092..e9af0f0 100644
+--- a/tools/lkl/lib/fs.c
++++ b/tools/lkl/lib/fs.c
+@@ -292,6 +292,27 @@ long lkl_umount_timeout(char *path, int flags, long timeout_ms)
+ 	return err;
+ }
+ 
++static long lkl_umount_dev_timeout(unsigned int dev, int flags,
++				  long timeout_ms)
++{
++	long incr = 10000000; /* 10 ms */
++	struct __lkl__kernel_timespec ts = {
++		.tv_sec = 0,
++		.tv_nsec = incr,
++	};
++	long err;
++
++	do {
++		err = lkl_sys_umount_dev(dev, flags);
++		if (err == -LKL_EBUSY) {
++			lkl_sys_nanosleep(&ts, NULL);
++			timeout_ms -= incr / 1000000;
++		}
++	} while (err == -LKL_EBUSY && timeout_ms > 0);
++
++	return err;
++}
++
+ long lkl_umount_blkdev(unsigned int dev, int flags, long timeout_ms)
+ {
+ 	char dev_str[] = { "/dev/xxxxxxxx" };
+@@ -301,6 +322,8 @@ long lkl_umount_blkdev(unsigned int dev, int flags, long timeout_ms)
+ 	snprintf(dev_str, sizeof(dev_str), "/dev/%08x", dev);
+ 	snprintf(mnt_str, sizeof(mnt_str), "/mnt/%08x", dev);
+ 
+-	err = lkl_umount_timeout(mnt_str, flags, timeout_ms);
++	err = lkl_umount_dev_timeout(dev, flags, timeout_ms);
++	if (err == -LKL_ENOENT)
++		return 0;
+ 	if (err)
+ 		return err;
+-- 
+2.48.1

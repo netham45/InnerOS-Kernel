@@ -1,0 +1,278 @@
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -67,7 +67,7 @@
+ 	lkl_cpu_acct_runs_snapshot lkl_cpu_acct_holdhist_snapshot \
+ 	lkl_cpu_acct_phases_snapshot lkl_cpu_acct_ext_runs \
+ 	lkl_cpu_acct_idle_snapshot lkl_cpu_acct_longholds_snapshot \
+-	lkl_cpu_acct_irqs_snapshot lkl_cpu_acct_preempt_snapshot lkl_cpu_acct_slices_snapshot lkl_cpu_acct_stalls_snapshot lkl_cpu_acct_stall_enable lkl_external_stuck_snapshot lkl_external_guest_census_snapshot lkl_cpu_lease_peek lkl_cpu_spin_configure \
++	lkl_cpu_acct_irqs_snapshot lkl_cpu_acct_mn_snapshot lkl_external_task_mn_exec_signal_tsc lkl_cpu_acct_preempt_snapshot lkl_cpu_acct_slices_snapshot lkl_cpu_acct_stalls_snapshot lkl_cpu_acct_stall_enable lkl_external_stuck_snapshot lkl_external_guest_census_snapshot lkl_cpu_lease_peek lkl_cpu_spin_configure \
+ 	lkl_cpu_acct_cputime_enable \
+ 	lkl_external_task_claim_init \
+ 	lkl_external_task_bind lkl_external_task_bind_diagnostic \
+diff --git a/arch/lkl/include/asm/cpu_acct.h b/arch/lkl/include/asm/cpu_acct.h
+--- a/arch/lkl/include/asm/cpu_acct.h
++++ b/arch/lkl/include/asm/cpu_acct.h
+@@ -408,6 +408,20 @@
+ };
+ int lkl_cpu_acct_irqs_snapshot(struct lkl_cpu_acct_irqs *out);
+ 
++/* ALL37: opt-in memory-only stages; class 0..5 is the current CPU hold kind,
++ * class 6 is a reserved/unclassified lease at the first pending IRQ post. */
++#define LKL_CPU_ACCT_MN_IRQ_OWNERS 7
++struct lkl_cpu_acct_mn {
++	u64 version;
++	u64 exec_wait_count, exec_wait_tsc, exec_wait_max;
++	u64 exec_siblings_total, exec_siblings_max;
++	u64 irq_count[LKL_CPU_ACCT_MN_IRQ_OWNERS];
++	u64 irq_tsc[LKL_CPU_ACCT_MN_IRQ_OWNERS];
++	u64 irq_max[LKL_CPU_ACCT_MN_IRQ_OWNERS];
++};
++int lkl_cpu_acct_mn_snapshot(struct lkl_cpu_acct_mn *out);
++void lkl_cpu_acct_mn_exec_wait(unsigned int siblings, u64 cycles);
++
+ /*
+  * Host-thread preemption while holding the lease (patch 0317).  When the
+  * host provides thread_cputime, a hold that begins and ends on the same host
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -59,6 +59,9 @@
+ 	bool irqs_pending;
+ 	/* TSC at which the oldest still undelivered deferred IRQ was posted. */
+ 	u64 irq_pend_tsc;
++#if defined(PS5_MN_LATENCY_STAGES) && PS5_MN_LATENCY_STAGES
++	unsigned int irq_pend_owner;
++#endif
+ 	/* no of threads waiting the CPU */
+ 	unsigned int sleepers;
+ 	/*
+@@ -111,6 +114,22 @@
+ 	lkl_thread_t irq_pump_tid;
+ 	bool irq_pump_armed;
+ } cpu;
++
++#if defined(PS5_MN_LATENCY_STAGES) && PS5_MN_LATENCY_STAGES
++static struct lkl_cpu_acct_mn cpu_acct_mn = { .version = 1 };
++
++/* Called under cpu.lock only for the oldest pending IRQ in a batch. */
++static __always_inline void lkl_cpu_mn_irq_pending(void)
++{
++	unsigned int kind = cpu.acct_hint;
++
++	cpu.irq_pend_owner = cpu.count && kind &&
++		kind <= LKL_CPU_ACCT_HOLD_KINDS ?
++		kind - 1 : LKL_CPU_ACCT_HOLD_KINDS;
++}
++#else
++static __always_inline void lkl_cpu_mn_irq_pending(void) {}
++#endif
+ /* Set only after explicit inline admission. Default-off native and async
+  * fiber boots retain their existing IRQ and scheduler release behavior. */
+ static bool inline_irq_active;
+@@ -131,8 +150,10 @@
+ 
+ 	lkl_ops->mutex_lock(cpu.lock);
+ 	if (cpu.shutdown_gate < MAX_THREADS) {
+-		if (!cpu.irqs_pending)
++		if (!cpu.irqs_pending) {
+ 			cpu.irq_pend_tsc = lkl_cpu_acct_tsc();
++			lkl_cpu_mn_irq_pending();
++		}
+ 		cpu.irqs_pending = true;
+ 		if (!cpu.irq_pump_armed) {
+ 			cpu.irq_pump_armed = true;
+@@ -581,6 +602,14 @@
+ 	cpu_acct_irqs.defer_tsc += cycles;
+ 	if (cycles > cpu_acct_irqs.defer_max)
+ 		cpu_acct_irqs.defer_max = cycles;
++#if defined(PS5_MN_LATENCY_STAGES) && PS5_MN_LATENCY_STAGES
++	unsigned int kind = cpu.irq_pend_owner;
++
++	cpu_acct_mn.irq_count[kind]++;
++	cpu_acct_mn.irq_tsc[kind] += cycles;
++	if (cycles > cpu_acct_mn.irq_max[kind])
++		cpu_acct_mn.irq_max[kind] = cycles;
++#endif
+ }
+ 
+ void lkl_cpu_acct_irq_exit_add(u64 cycles)
+@@ -596,6 +625,30 @@
+ 	if (!out)
+ 		return -EINVAL;
+ 	return lkl_cpu_acct_copy(&cpu_acct_irqs, out, sizeof(*out));
++}
++
++int lkl_cpu_acct_mn_snapshot(struct lkl_cpu_acct_mn *out)
++{
++	if (!out)
++		return -EINVAL;
++#if defined(PS5_MN_LATENCY_STAGES) && PS5_MN_LATENCY_STAGES
++	return lkl_cpu_acct_copy(&cpu_acct_mn, out, sizeof(*out));
++#else
++	return -EOPNOTSUPP;
++#endif
++}
++
++void lkl_cpu_acct_mn_exec_wait(unsigned int siblings, u64 cycles)
++{
++#if defined(PS5_MN_LATENCY_STAGES) && PS5_MN_LATENCY_STAGES
++	cpu_acct_mn.exec_wait_count++;
++	cpu_acct_mn.exec_wait_tsc += cycles;
++	if (cycles > cpu_acct_mn.exec_wait_max)
++		cpu_acct_mn.exec_wait_max = cycles;
++	cpu_acct_mn.exec_siblings_total += siblings;
++	if (siblings > cpu_acct_mn.exec_siblings_max)
++		cpu_acct_mn.exec_siblings_max = siblings;
++#endif
+ }
+ 
+ /* cpu.lock held, cpu.owner still none: the outermost acquire. */
+@@ -1936,8 +1989,10 @@
+ 		cpu.acct_hint = LKL_CPU_ACCT_HOLD_IRQ + 1;
+ 	if (!ret) {
+ 		set_irq_pending(irq);
+-		if (!cpu.irqs_pending)
++		if (!cpu.irqs_pending) {
+ 			cpu.irq_pend_tsc = lkl_cpu_acct_tsc();
++			lkl_cpu_mn_irq_pending();
++		}
+ 		cpu.irqs_pending = true;
+ 	}
+ 	__cpu_try_get_unlock(ret, 1);
+@@ -1960,8 +2015,10 @@
+ 		ret = -ESHUTDOWN;
+ 	} else {
+ 		set_irq_pending(irq);
+-		if (!cpu.irqs_pending)
++		if (!cpu.irqs_pending) {
+ 			cpu.irq_pend_tsc = lkl_cpu_acct_tsc();
++			lkl_cpu_mn_irq_pending();
++		}
+ 		cpu.irqs_pending = true;
+ 		if (!cpu.irq_pump_armed) {
+ 			cpu.irq_pump_armed = true;
+diff --git a/arch/lkl/kernel/external_tasks.c b/arch/lkl/kernel/external_tasks.c
+--- a/arch/lkl/kernel/external_tasks.c
++++ b/arch/lkl/kernel/external_tasks.c
+@@ -269,6 +269,9 @@
+ 	bool exec_detach_pending;
+ 	/* Patch 0330: signal-wake notifier calls (kick of the native runner). */
+ 	u64 notify_tsc;
++#if defined(PS5_MN_LATENCY_STAGES) && PS5_MN_LATENCY_STAGES
++	u64 mn_exec_signal_tsc;
++#endif
+ 	u32 notify_count, notify_missing;
+ 	bool syscall_active;
+ 	s32 syscall_number;
+@@ -5074,6 +5077,15 @@
+ 		notifier = READ_ONCE(handle->notifier);
+ 		opaque = handle->notifier_opaque;
+ 		handle->notify_tsc = lkl_cpu_acct_tsc();
++#if defined(PS5_MN_LATENCY_STAGES) && PS5_MN_LATENCY_STAGES
++		/* The execing task set group_exec_task before zap_other_threads.
++		 * Refresh for every notifier so unrelated future signals cannot
++		 * reuse this sibling's old exec stamp. */
++		WRITE_ONCE(handle->mn_exec_signal_tsc,
++			   READ_ONCE(task->signal->group_exec_task) &&
++			   READ_ONCE(task->signal->group_exec_task) != task ?
++			   handle->notify_tsc : 0);
++#endif
+ 		if (notifier) {
+ 			handle->notify_count++;
+ 			notifier(opaque);
+@@ -5082,6 +5094,17 @@
+ 		}
+ 		return;
+ 	}
++}
++
++/* Called only from the synchronous signal notifier on its own task handle.
++ * No lease acquisition: the callback is already running in Linux. */
++u64 lkl_external_task_mn_exec_signal_tsc(struct lkl_external_task *handle)
++{
++#if defined(PS5_MN_LATENCY_STAGES) && PS5_MN_LATENCY_STAGES
++	return handle ? READ_ONCE(handle->mn_exec_signal_tsc) : 0;
++#else
++	return 0;
++#endif
+ }
+ 
+ static int external_queue_signal_locked(struct lkl_external_task *handle,
+diff --git a/fs/exec.c b/fs/exec.c
+--- a/fs/exec.c
++++ b/fs/exec.c
+@@ -1065,6 +1065,10 @@
+ 	struct signal_struct *sig = tsk->signal;
+ 	struct sighand_struct *oldsighand = tsk->sighand;
+ 	spinlock_t *lock = &oldsighand->siglock;
++#if defined(PS5_MN_LATENCY_STAGES) && PS5_MN_LATENCY_STAGES
++	u64 mn_started = 0;
++	unsigned int mn_siblings = 0;
++#endif
+ 
+ 	if (thread_group_empty(tsk))
+ 		goto no_thread_group;
+@@ -1082,8 +1086,14 @@
+ 		return -EAGAIN;
+ 	}
+ 
++#if defined(PS5_MN_LATENCY_STAGES) && PS5_MN_LATENCY_STAGES
++	mn_started = lkl_cpu_acct_tsc();
++#endif
+ 	sig->group_exec_task = tsk;
+ 	sig->notify_count = zap_other_threads(tsk);
++#if defined(PS5_MN_LATENCY_STAGES) && PS5_MN_LATENCY_STAGES
++	mn_siblings = sig->notify_count;
++#endif
+ 	if (!thread_group_leader(tsk))
+ 		sig->notify_count--;
+ 
+@@ -1179,6 +1189,10 @@
+ 	sig->group_exec_task = NULL;
+ 	sig->notify_count = 0;
+ 
++#if defined(PS5_MN_LATENCY_STAGES) && PS5_MN_LATENCY_STAGES
++	lkl_cpu_acct_mn_exec_wait(mn_siblings,
++				 lkl_cpu_acct_tsc() - mn_started);
++#endif
+ no_thread_group:
+ 	/* we have changed execution domain */
+ 	tsk->exit_signal = SIGCHLD;
+@@ -1187,6 +1201,11 @@
+ 	return 0;
+ 
+ killed:
++#if defined(PS5_MN_LATENCY_STAGES) && PS5_MN_LATENCY_STAGES
++	if (mn_started)
++		lkl_cpu_acct_mn_exec_wait(mn_siblings,
++					 lkl_cpu_acct_tsc() - mn_started);
++#endif
+ 	/* protects against exit_notify() and __exit_signal() */
+ 	read_lock(&tasklist_lock);
+ 	sig->group_exec_task = NULL;
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -630,6 +630,21 @@
+ };
+ int lkl_cpu_acct_irqs_snapshot(struct lkl_cpu_acct_irqs *out);
+ 
++#define LKL_CPU_ACCT_MN_DECLARED_BY_KERNEL 1
++/* ALL37 opt-in stage snapshot; all TSC fields use raw cycles. */
++#define LKL_CPU_ACCT_MN_IRQ_OWNERS 7
++struct lkl_cpu_acct_mn {
++	uint64_t version;
++	uint64_t exec_wait_count, exec_wait_tsc, exec_wait_max;
++	uint64_t exec_siblings_total, exec_siblings_max;
++	uint64_t irq_count[LKL_CPU_ACCT_MN_IRQ_OWNERS];
++	uint64_t irq_tsc[LKL_CPU_ACCT_MN_IRQ_OWNERS];
++	uint64_t irq_max[LKL_CPU_ACCT_MN_IRQ_OWNERS];
++};
++int lkl_cpu_acct_mn_snapshot(struct lkl_cpu_acct_mn *out);
++uint64_t lkl_external_task_mn_exec_signal_tsc(
++	struct lkl_external_task *handle);
++
+ /*
+  * Host-thread preemption while holding the lease (patch 0317).  With the
+  * host's thread_cputime op, a hold that begins and ends on one host thread

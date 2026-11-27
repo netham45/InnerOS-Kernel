@@ -1,0 +1,1147 @@
+From: Quartet-atomic Linux migration
+Subject: [PATCH] mm: isolate and migrate native quartets as indivisible folio groups
+
+Group every intact 16 KiB projection before compaction or long-term pin,
+allocate an aligned destination run, commit all four folios together, and
+charge distinct mapped mms against the bounded native remap budget.
+
+--- a/arch/lkl/include/asm/lkl_quartet.h
++++ b/arch/lkl/include/asm/lkl_quartet.h
+@@ -7,6 +7,32 @@
+ #include <linux/page-flags.h>
+ 
+ #define PG_lkl_quartet PG_arch_1
++#ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
++extern atomic_t lkl_quartet_alloc_failures;
++extern atomic_t lkl_quartet_moved;
++extern atomic_t lkl_quartet_pinned_skip;
++extern atomic_t lkl_quartet_isolated;
++extern atomic_t lkl_quartet_fail_destination;
++extern atomic_t lkl_quartet_failed_source_pfn;
++bool lkl_quartet_test_native_projected(struct folio *members[4]);
++extern atomic_t lkl_quartet_fail_freeze;
++extern atomic_t lkl_quartet_pin_member;
++extern atomic_t lkl_quartet_pin_injected;
++extern atomic_t lkl_quartet_freeze_injected;
++#endif
++struct compact_control;
++int lkl_compaction_alloc_quartet(struct compact_control *cc,
++				struct folio *dst[4]);
++void lkl_compaction_free_quartet(struct compact_control *cc,
++				struct folio *dst[4]);
++#ifdef CONFIG_COMPACTION
++bool lkl_quartet_budget_charge(struct folio *members[4], bool wait);
++#else
++static inline bool lkl_quartet_budget_charge(struct folio *members[4], bool wait)
++{
++	return true;
++}
++#endif
+ 
+ static inline bool PageLklQuartet(const struct page *page)
+ {
+@@ -35,13 +61,25 @@ static inline struct page *lkl_quartet_split(struct page *pages)
+ 
+ static inline struct page *lkl_quartet_alloc(gfp_t gfp)
+ {
+-	return lkl_quartet_split(alloc_pages(gfp, 2));
++	struct page *page = alloc_pages(gfp, 2);
++
++#ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
++	if (!page)
++		atomic_inc(&lkl_quartet_alloc_failures);
++#endif
++	return lkl_quartet_split(page);
+ }
+ 
+ static inline struct page *lkl_quartet_alloc_mpol(gfp_t gfp,
+ 		struct mempolicy *mpol, pgoff_t ilx, int nid)
+ {
+-	return lkl_quartet_split(alloc_pages_mpol(gfp, 2, mpol, ilx, nid));
++	struct page *page = alloc_pages_mpol(gfp, 2, mpol, ilx, nid);
++
++#ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
++	if (!page)
++		atomic_inc(&lkl_quartet_alloc_failures);
++#endif
++	return lkl_quartet_split(page);
+ }
+ 
+ /* A freed member loses the marker before reallocation. Isolation must
+--- a/mm/compaction.c
++++ b/mm/compaction.c
+@@ -24,10 +24,18 @@
+ #include <linux/page_owner.h>
+ #include <linux/psi.h>
+ #include <linux/cpuset.h>
++#ifdef CONFIG_LKL_EXT_USER
++#include <asm/ext_user_mm.h>
++#include <linux/buffer_head.h>
++#include <linux/delay.h>
++#include <linux/rmap.h>
++#include <linux/timekeeping.h>
++#include <asm/lkl_quartet.h>
+ #ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
+ #include <linux/debugfs.h>
+ #include <linux/uaccess.h>
+ #endif
++#endif
+ #include "internal.h"
+ 
+ #ifdef CONFIG_COMPACTION
+@@ -851,6 +859,257 @@ static bool skip_isolation_on_order(int order, int target_order)
+ 	return order >= pageblock_order;
+ }
+ 
++#ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
++atomic_t lkl_quartet_alloc_failures = ATOMIC_INIT(0);
++atomic_t lkl_quartet_moved = ATOMIC_INIT(0);
++atomic_t lkl_quartet_pinned_skip = ATOMIC_INIT(0);
++atomic_t lkl_quartet_isolated = ATOMIC_INIT(0);
++atomic_t lkl_quartet_order2_isolated = ATOMIC_INIT(0);
++atomic_t lkl_quartet_budget_lock_skip = ATOMIC_INIT(0);
++atomic_t lkl_quartet_budget_rmap_skip = ATOMIC_INIT(0);
++atomic_t lkl_quartet_budget_exhausted = ATOMIC_INIT(0);
++atomic_t lkl_quartet_budget_charged = ATOMIC_INIT(0);
++atomic_t lkl_quartet_fail_destination = ATOMIC_INIT(0);
++atomic_t lkl_quartet_failed_source_pfn = ATOMIC_INIT(0);
++atomic_t lkl_quartet_fail_freeze = ATOMIC_INIT(0);
++atomic_t lkl_quartet_pin_member = ATOMIC_INIT(0);
++atomic_t lkl_quartet_pin_injected = ATOMIC_INIT(0);
++atomic_t lkl_quartet_freeze_injected = ATOMIC_INIT(0);
++#endif
++
++#ifdef CONFIG_LKL_EXT_USER
++#define LKL_QUARTET_BUDGET_WINDOW_NS (100ULL * NSEC_PER_MSEC)
++#define LKL_QUARTET_MAX_MMS 64
++static int sysctl_lkl_quartet_move_budget __read_mostly = 64;
++static DEFINE_SPINLOCK(lkl_quartet_budget_lock);
++static u64 lkl_quartet_budget_window;
++static unsigned int lkl_quartet_budget_tokens = 64;
++
++struct lkl_quartet_mms {
++	struct mm_struct *seen[LKL_QUARTET_MAX_MMS];
++	unsigned int count;
++	bool overflow;
++};
++
++static bool lkl_quartet_count_mm(struct folio *folio,
++		struct vm_area_struct *vma, unsigned long address, void *arg)
++{
++	struct lkl_quartet_mms *mms = arg;
++	DEFINE_FOLIO_VMA_WALK(pvmw, folio, vma, address, 0);
++	unsigned int n;
++
++	if (!lkl_ext_user_mm_native_projected(vma->vm_mm))
++		return true;
++	if (!page_vma_mapped_walk(&pvmw))
++		return true;
++	page_vma_mapped_walk_done(&pvmw);
++	for (n = 0; n < mms->count; n++)
++		if (mms->seen[n] == vma->vm_mm)
++			return true;
++	if (mms->count == ARRAY_SIZE(mms->seen)) {
++		mms->overflow = true;
++		return false;
++	}
++	mmgrab(vma->vm_mm);
++	mms->seen[mms->count++] = vma->vm_mm;
++	return true;
++}
++
++#ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
++bool lkl_quartet_test_native_projected(struct folio *members[4])
++{
++	struct lkl_quartet_mms mms = {};
++	bool projected;
++	unsigned int i;
++
++	for (i = 0; i < 4; ++i) {
++		struct rmap_walk_control rwc = {
++			.rmap_one = lkl_quartet_count_mm,
++			.arg = &mms,
++			.try_lock = true,
++		};
++
++		if (folio_mapcount(members[i]))
++			rmap_walk(members[i], &rwc);
++	}
++	projected = mms.count && !mms.overflow;
++	for (i = 0; i < mms.count; ++i)
++		mmdrop(mms.seen[i]);
++	return projected;
++}
++#endif
++
++/*
++ * A member's mapcount is not its native remap cost: all four members
++ * usually belong to the same mm, and shared file pages can belong to many.
++ * Hold a reference on each distinct mm until every rmap walk has completed.
++ */
++bool lkl_quartet_budget_charge(struct folio *members[4], bool wait)
++{
++	struct lkl_quartet_mms mms = {};
++	unsigned long irqflags;
++	unsigned int n, i, locked = 0, cost;
++	int limit;
++	bool charged = false;
++
++	if (!folio_mapcount(members[0]) && !folio_mapcount(members[1]) &&
++	    !folio_mapcount(members[2]) && !folio_mapcount(members[3]))
++		return true;
++	for (locked = 0; locked < 4; locked++)
++		if (!folio_trylock(members[locked])) {
++#ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
++			atomic_inc(&lkl_quartet_budget_lock_skip);
++#endif
++			goto out_unlock;
++		}
++	for (i = 0; i < 4; i++) {
++		struct rmap_walk_control rwc = {
++			.rmap_one = lkl_quartet_count_mm,
++			.arg = &mms,
++			.try_lock = true,
++		};
++
++		if (!folio_mapcount(members[i]))
++			continue;
++		rmap_walk(members[i], &rwc);
++		if (rwc.contended || mms.overflow) {
++#ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
++			atomic_inc(&lkl_quartet_budget_rmap_skip);
++#endif
++			goto out_unlock;
++		}
++	}
++	cost = mms.count;
++	for (i = 0; i < 4; i++)
++		folio_unlock(members[i]);
++	for (n = 0; n < mms.count; n++)
++		mmdrop(mms.seen[n]);
++	if (!cost)
++		return true;
++
++	for (;;) {
++		u64 now = ktime_get_ns(), windows;
++
++		spin_lock_irqsave(&lkl_quartet_budget_lock, irqflags);
++		limit = READ_ONCE(sysctl_lkl_quartet_move_budget);
++		if (!lkl_quartet_budget_window)
++			lkl_quartet_budget_window = now;
++		windows = (now - lkl_quartet_budget_window) /
++			LKL_QUARTET_BUDGET_WINDOW_NS;
++		if (windows) {
++			lkl_quartet_budget_window += windows *
++				LKL_QUARTET_BUDGET_WINDOW_NS;
++			lkl_quartet_budget_tokens = limit;
++		}
++		lkl_quartet_budget_tokens = min_t(unsigned int,
++				lkl_quartet_budget_tokens, limit);
++		if (cost <= lkl_quartet_budget_tokens) {
++			lkl_quartet_budget_tokens -= cost;
++			charged = true;
++		}
++		spin_unlock_irqrestore(&lkl_quartet_budget_lock, irqflags);
++#ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
++		if (charged)
++			atomic_inc(&lkl_quartet_budget_charged);
++		else if (!wait)
++			atomic_inc(&lkl_quartet_budget_exhausted);
++#endif
++		if (charged || !wait || cost > limit || fatal_signal_pending(current))
++			return charged;
++		msleep(10);
++	}
++
++out_unlock:
++	while (locked)
++		folio_unlock(members[--locked]);
++	for (n = 0; n < mms.count; n++)
++		mmdrop(mms.seen[n]);
++	return false;
++}
++/*
++ * Isolate the four base folios as one list transaction.  Keep the list
++ * private until every member passes: migration must never see a partial run.
++ */
++static bool lkl_compact_isolate_quartet(struct compact_control *cc,
++		unsigned long base, isolate_mode_t mode)
++{
++	LIST_HEAD(members);
++	struct folio *folio;
++	unsigned int i;
++
++	for (i = 0; i < 4; i++) {
++		struct address_space *mapping;
++
++		folio = folio_get_nontail_page(pfn_to_page(base + i));
++
++		if (!folio)
++			goto rollback;
++		if (!PageLklQuartet(&folio->page) || folio_order(folio) ||
++		    !folio_test_lru(folio) ||
++		    (!(mode & ISOLATE_UNEVICTABLE) &&
++		     folio_test_unevictable(folio)) ||
++		    ((mode & ISOLATE_ASYNC_MIGRATE) &&
++		     (folio_test_dirty(folio) || folio_test_writeback(folio))))
++			goto fail_member;
++		mapping = folio_mapping(folio);
++		if ((!mapping &&
++		     folio_ref_count(folio) - 1 > folio_mapcount(folio)) ||
++		    (mapping && folio_ref_count(folio) - 1 >
++		     folio_mapcount(folio) + 1 + folio_test_private(folio))) {
++#ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
++			atomic_inc(&lkl_quartet_pinned_skip);
++#endif
++			goto fail_member;
++		}
++		if ((!(cc->gfp_mask & __GFP_FS) && mapping) ||
++		    (mapping && mapping->a_ops->migrate_folio !=
++				migrate_folio &&
++		     mapping->a_ops->migrate_folio !=
++				filemap_migrate_folio &&
++		     mapping->a_ops->migrate_folio != buffer_migrate_folio &&
++		     mapping->a_ops->migrate_folio !=
++				buffer_migrate_folio_norefs) ||
++		    (mapping && (mapping->a_ops->migrate_folio ==
++					buffer_migrate_folio ||
++				 mapping->a_ops->migrate_folio ==
++					buffer_migrate_folio_norefs) &&
++		     folio_test_private(folio)))
++			goto fail_member;
++		if (!folio_isolate_lru(folio))
++			goto fail_member;
++		/* folio_isolate_lru owns a new reference for putback/migration. */
++		folio_put(folio);
++		node_stat_mod_folio(folio,
++				NR_ISOLATED_ANON + folio_is_file_lru(folio), 1);
++		list_add_tail(&folio->lru, &members);
++	}
++	{
++		struct folio *quartet[4];
++		unsigned int n = 0;
++
++		list_for_each_entry(folio, &members, lru)
++			quartet[n++] = folio;
++		if (WARN_ON_ONCE(n != 4) ||
++		    !lkl_quartet_budget_charge(quartet, false))
++			goto rollback;
++	}
++	list_splice_tail(&members, &cc->migratepages);
++#ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
++	atomic_inc(&lkl_quartet_isolated);
++	if (cc->order <= 2 && cc->order >= 0)
++		atomic_inc(&lkl_quartet_order2_isolated);
++#endif
++	cc->nr_migratepages += 4;
++	return true;
++
++fail_member:
++	folio_put(folio);
++rollback:
++	putback_movable_pages(&members);
++	return false;
++}
++#endif
++
+ /**
+  * isolate_migratepages_block() - isolate all migrate-able pages within
+  *				  a single pageblock
+@@ -1036,6 +1295,31 @@ isolate_migratepages_block(struct compact_control *cc, unsigned long low_pfn,
+ 			 */
+ 		}
+ 
++#ifdef CONFIG_LKL_EXT_USER
++		/*
++		 * The hint can race with reuse; the isolate helper revalidates
++		 * each member under a reference before publishing any of them.
++		 */
++		if (PageLklQuartet(page) && lkl_quartet_intact(page)) {
++			unsigned long base = low_pfn & ~3UL;
++
++			if (locked) {
++				unlock_page_lruvec_irqrestore(locked, flags);
++				locked = NULL;
++			}
++			if (skip_isolation_on_order(2, cc->order) ||
++			    base + 4 > end_pfn ||
++			    !lkl_compact_isolate_quartet(cc, base, mode)) {
++				low_pfn = base + 3;
++				goto isolate_fail;
++			}
++			low_pfn = base + 3;
++			nr_scanned += 3;
++			nr_isolated += 4;
++			continue;
++		}
++#endif
++
+ 		/*
+ 		 * Skip if free. We read page order here without zone lock
+ 		 * which is generally unsafe, but the race window is small and
+@@ -1828,6 +2112,61 @@ static void isolate_freepages(struct compact_control *cc)
+ 	cc->free_pfn = isolate_start_pfn;
+ }
+ 
++#ifdef CONFIG_LKL_EXT_USER
++int lkl_compaction_alloc_quartet(struct compact_control *cc,
++				struct folio *dst[4])
++{
++	struct page *page;
++	unsigned int order, i;
++	bool isolated = false;
++	unsigned long size;
++
++again:
++	for (order = 2; order < NR_PAGE_ORDERS; order++)
++		if (!list_empty(&cc->freepages[order]))
++			break;
++	if (order == NR_PAGE_ORDERS) {
++		if (isolated)
++			return -ENOMEM;
++		isolate_freepages(cc);
++		isolated = true;
++		goto again;
++	}
++	page = list_first_entry(&cc->freepages[order], struct page, lru);
++	list_del(&page->lru);
++	size = 1UL << order;
++	while (order > 2) {
++		order--;
++		size >>= 1;
++		list_add(&page[size].lru, &cc->freepages[order]);
++		set_page_private(&page[size], order);
++	}
++	post_alloc_hook(page, 2, __GFP_MOVABLE);
++	lkl_quartet_split(page);
++	for (i = 0; i < 4; i++)
++		dst[i] = page_folio(page + i);
++	cc->nr_freepages -= 4;
++	cc->nr_migratepages -= 4;
++	return 0;
++}
++
++void lkl_compaction_free_quartet(struct compact_control *cc,
++				struct folio *dst[4])
++{
++	unsigned int i;
++	struct page *head = &dst[0]->page;
++
++	for (i = 0; i < 4; i++) {
++		VM_BUG_ON_PAGE(&dst[i]->page != head + i, &dst[i]->page);
++		VM_BUG_ON_PAGE(!folio_put_testzero(dst[i]), &dst[i]->page);
++		free_pages_prepare(&dst[i]->page, 0);
++	}
++	list_add(&head->lru, &cc->freepages[2]);
++	cc->nr_freepages += 4;
++	cc->nr_migratepages += 4;
++}
++#endif
++
+ /*
+  * This is a migrate-callback that "allocates" freepages by taking pages
+  * from the isolated freelists in the block we are migrating to.
+@@ -2744,8 +3083,8 @@ compact_zone(struct compact_control *cc, struct capture_control *capc)
+ 	return ret;
+ }
+ #ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
+-/* Test-only order-specific compaction; unlike an allocator it does not
+- * capture a free page. A deployed kernel never exposes this interface.
++/* Only a selftest build can command order-specific compaction. Unlike the
++ * allocation path this does not capture (and thus consume) a free page.
+  */
+ static ssize_t lkl_quartet_compact_order_write(struct file *file,
+ 		const char __user *buffer, size_t count, loff_t *position)
+@@ -2853,6 +3192,35 @@ static void __init lkl_quartet_selftest_debugfs_init(void)
+ 				&lkl_quartet_zone_order2_movable);
+ 	debugfs_create_atomic_t("zone_normal_low_hits", 0400, quartet,
+ 				&lkl_quartet_normal_low_hits);
++	debugfs_create_atomic_t("alloc_fail", 0400, quartet,
++				&lkl_quartet_alloc_failures);
++	debugfs_create_atomic_t("moved", 0400, quartet, &lkl_quartet_moved);
++	debugfs_create_atomic_t("pinned_skip", 0400, quartet,
++				&lkl_quartet_pinned_skip);
++	debugfs_create_atomic_t("isolated", 0400, quartet,
++				&lkl_quartet_isolated);
++	debugfs_create_atomic_t("order2_isolated", 0400, quartet,
++				&lkl_quartet_order2_isolated);
++	debugfs_create_atomic_t("budget_lock_skip", 0400, quartet,
++				&lkl_quartet_budget_lock_skip);
++	debugfs_create_atomic_t("budget_rmap_skip", 0400, quartet,
++				&lkl_quartet_budget_rmap_skip);
++	debugfs_create_atomic_t("budget_exhausted", 0400, quartet,
++				&lkl_quartet_budget_exhausted);
++	debugfs_create_atomic_t("budget_charged", 0400, quartet,
++				&lkl_quartet_budget_charged);
++	debugfs_create_atomic_t("fail_destination", 0600, quartet,
++				&lkl_quartet_fail_destination);
++	debugfs_create_atomic_t("failed_source_pfn", 0600, quartet,
++				&lkl_quartet_failed_source_pfn);
++	debugfs_create_atomic_t("fail_freeze", 0600, quartet,
++				&lkl_quartet_fail_freeze);
++	debugfs_create_atomic_t("pin_member", 0600, quartet,
++				&lkl_quartet_pin_member);
++	debugfs_create_atomic_t("pin_injected", 0400, quartet,
++				&lkl_quartet_pin_injected);
++	debugfs_create_atomic_t("freeze_injected", 0400, quartet,
++				&lkl_quartet_freeze_injected);
+ }
+ #endif
+ 
+@@ -3449,6 +3817,16 @@ static struct ctl_table vm_compaction[] = {
+ 		.extra1		= SYSCTL_ZERO,
+ 		.extra2		= SYSCTL_ONE,
+ 	},
++#ifdef CONFIG_LKL_EXT_USER
++	{
++		.procname	= "lkl_quartet_move_budget",
++		.data		= &sysctl_lkl_quartet_move_budget,
++		.maxlen		= sizeof(sysctl_lkl_quartet_move_budget),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++	},
++#endif
+ };
+ 
+ static int __init kcompactd_init(void)
+--- a/mm/migrate.c
++++ b/mm/migrate.c
+@@ -48,6 +48,9 @@
+ #include <asm/tlbflush.h>
+ #ifdef CONFIG_LKL
+ #include <asm/ext_user_mm.h>
++#ifdef CONFIG_LKL_EXT_USER
++#include <asm/lkl_quartet.h>
++#endif
+ #endif
+ 
+ #include <trace/events/migrate.h>
+@@ -1217,6 +1220,13 @@ static int migrate_folio_unmap(new_folio_t get_new_folio,
+ 	bool locked = false;
+ 	bool dst_locked = false;
+ 
++#ifdef CONFIG_LKL_EXT_USER
++	/* An intact quartet must use the four-page transaction above. */
++	if (PageLklQuartet(&src->page) &&
++	    lkl_quartet_intact(&src->page))
++		return -EBUSY;
++#endif
++
+ 	if (folio_ref_count(src) == 1) {
+ 		/* Folio was freed from under us. So we are done. */
+ 		folio_clear_active(src);
+@@ -1965,6 +1975,462 @@ static int migrate_pages_batch(struct list_head *from,
+ 	return rc;
+ }
+ 
++#ifdef CONFIG_LKL_EXT_USER
++static bool lkl_migrate_quartet_members(struct folio *src[4],
++				       struct list_head *from)
++{
++	struct list_head *cursor = &src[0]->lru;
++	unsigned long base = folio_pfn(src[0]);
++	unsigned int i;
++
++	if ((base & 3) || !PageLklQuartet(&src[0]->page) ||
++	    !lkl_quartet_intact(&src[0]->page))
++		return false;
++	for (i = 1; i < 4; i++) {
++		cursor = cursor->next;
++		if (cursor == from)
++			return false;
++		src[i] = list_entry(cursor, struct folio, lru);
++		if (folio_order(src[i]) ||
++		    folio_pfn(src[i]) != base + i ||
++		    !PageLklQuartet(&src[i]->page))
++			return false;
++	}
++	return true;
++}
++
++static int lkl_migrate_quartet_alloc(struct folio *src[4],
++				   struct folio *dst[4],
++				   new_folio_t get_new_folio, unsigned long private,
++				   enum migrate_reason reason)
++{
++	struct page *run;
++	unsigned int i;
++#ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
++	if (atomic_read(&lkl_quartet_fail_destination)) {
++		if (lkl_quartet_test_native_projected(src))
++			atomic_cmpxchg(&lkl_quartet_failed_source_pfn, 0,
++				       folio_pfn(src[0]));
++		return -ENOMEM;
++	}
++#endif
++
++	if (reason == MR_COMPACTION)
++		return lkl_compaction_alloc_quartet(
++			(struct compact_control *)private, dst);
++	if (get_new_folio != alloc_migration_target)
++		return -EOPNOTSUPP;
++	/* The longterm-pin target mask is not __GFP_MOVABLE, so the run
++	 * comes from ZONE_NORMAL and cannot be compacted away afterwards.
++	 */
++	run = lkl_quartet_alloc(
++		((struct migration_target_control *)private)->gfp_mask |
++		__GFP_NORETRY);
++	if (!run)
++		return -ENOMEM;
++	for (i = 0; i < 4; i++)
++		dst[i] = page_folio(run + i);
++	return 0;
++}
++
++static void lkl_migrate_quartet_free(struct folio *dst[4],
++				    unsigned long private,
++				    enum migrate_reason reason)
++{
++	unsigned int i;
++
++	if (reason == MR_COMPACTION) {
++		lkl_compaction_free_quartet((struct compact_control *)private,
++					    dst);
++		return;
++	}
++	for (i = 0; i < 4; i++)
++		folio_put(dst[i]);
++}
++/* Freeze all four page-cache references under one xarray lock. No mapping
++ * changes until every source refcount is frozen, so C3 can always roll back.
++ */
++static int lkl_migrate_quartet_mapping(struct folio *src[4],
++				      struct folio *dst[4],
++				      struct address_space *mapping,
++				      const int expected[4])
++{
++	XA_STATE(xas, &mapping->i_pages, 0);
++	unsigned int i;
++
++	if (!mapping) {
++		for (i = 0; i < 4; i++) {
++			dst[i]->index = src[i]->index;
++			dst[i]->mapping = src[i]->mapping;
++			if (folio_test_swapbacked(src[i]))
++				__folio_set_swapbacked(dst[i]);
++		}
++		return 0;
++	}
++
++	xas_lock_irq(&xas);
++	for (i = 0; i < 4; i++) {
++#ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
++		if (i == 2 && atomic_read(&lkl_quartet_fail_freeze)) {
++			atomic_inc(&lkl_quartet_freeze_injected);
++			while (i--)
++				folio_ref_unfreeze(src[i], expected[i]);
++			xas_unlock_irq(&xas);
++			return -EAGAIN;
++		}
++#endif
++		if (!folio_ref_freeze(src[i], expected[i])) {
++			while (i--)
++				folio_ref_unfreeze(src[i], expected[i]);
++			xas_unlock_irq(&xas);
++			return -EAGAIN;
++		}
++	}
++	for (i = 0; i < 4; i++) {
++		dst[i]->index = src[i]->index;
++		dst[i]->mapping = src[i]->mapping;
++		folio_ref_add(dst[i], 1);
++		if (folio_test_swapbacked(src[i]))
++			__folio_set_swapbacked(dst[i]);
++		if (folio_test_swapcache(src[i])) {
++			folio_set_swapcache(dst[i]);
++			dst[i]->private = src[i]->private;
++		}
++		if (folio_test_dirty(src[i])) {
++			folio_clear_dirty(src[i]);
++			folio_set_dirty(dst[i]);
++		}
++		xas_set(&xas, folio_index(src[i]));
++		xas_store(&xas, dst[i]);
++		folio_ref_unfreeze(src[i], expected[i] - 1);
++	}
++	xas_unlock(&xas);
++	/* Match __folio_migrate_mapping's zone accounting while IRQs stay off. */
++	for (i = 0; i < 4; i++) {
++		struct zone *oldzone = folio_zone(src[i]);
++		struct zone *newzone = folio_zone(dst[i]);
++		struct mem_cgroup *memcg;
++		struct lruvec *old_lruvec, *new_lruvec;
++
++		if (oldzone == newzone)
++			continue;
++		memcg = folio_memcg(src[i]);
++		old_lruvec = mem_cgroup_lruvec(memcg, oldzone->zone_pgdat);
++		new_lruvec = mem_cgroup_lruvec(memcg, newzone->zone_pgdat);
++		__mod_lruvec_state(old_lruvec, NR_FILE_PAGES, -1);
++		__mod_lruvec_state(new_lruvec, NR_FILE_PAGES, 1);
++		if (folio_test_swapbacked(src[i]) &&
++		    !folio_test_swapcache(src[i])) {
++			__mod_lruvec_state(old_lruvec, NR_SHMEM, -1);
++			__mod_lruvec_state(new_lruvec, NR_SHMEM, 1);
++		}
++#ifdef CONFIG_SWAP
++		if (folio_test_swapcache(src[i])) {
++			__mod_lruvec_state(old_lruvec, NR_SWAPCACHE, -1);
++			__mod_lruvec_state(new_lruvec, NR_SWAPCACHE, 1);
++		}
++#endif
++		if (folio_test_dirty(dst[i]) && mapping_can_writeback(mapping)) {
++			__mod_lruvec_state(old_lruvec, NR_FILE_DIRTY, -1);
++			__mod_zone_page_state(oldzone, NR_ZONE_WRITE_PENDING, -1);
++			__mod_lruvec_state(new_lruvec, NR_FILE_DIRTY, 1);
++			__mod_zone_page_state(newzone, NR_ZONE_WRITE_PENDING, 1);
++		}
++	}
++	local_irq_enable();
++	return 0;
++}
++
++static int lkl_migrate_quartet(struct folio *src[4],
++			       new_folio_t get_new_folio, unsigned long private,
++			       enum migrate_mode mode, enum migrate_reason reason)
++{
++	struct folio *dst[4] = {};
++	struct anon_vma *anon_vma[4] = {};
++	struct address_space *mapping;
++	bool was_mapped[4] = {};
++	bool allocated = false;
++	unsigned int i, locked, dst_locked = 0, pass, writeback_retry = 0;
++	int expected[4], error = -EAGAIN;
++
++#ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
++	struct folio *injected_pin = NULL;
++	bool injected_native = false;
++#endif
++retry_locks:
++
++	/* Never sleep while holding another member's page lock. */
++	for (pass = 0; pass < NR_MAX_MIGRATE_SYNC_RETRY; pass++) {
++		for (locked = 0; locked < 4; locked++)
++			if (!folio_trylock(src[locked]))
++				break;
++		if (locked == 4)
++			break;
++		while (locked)
++			folio_unlock(src[--locked]);
++		if (mode != MIGRATE_SYNC || current->flags & PF_MEMALLOC)
++			return -EAGAIN;
++		cond_resched();
++	}
++	if (pass == NR_MAX_MIGRATE_SYNC_RETRY)
++		return -EAGAIN;
++
++	mapping = folio_mapping(src[0]);
++	for (i = 0; i < 4; i++) {
++		struct address_space *member_mapping = folio_mapping(src[i]);
++
++		if (!PageLklQuartet(&src[i]->page) ||
++		    folio_order(src[i]) || member_mapping != mapping ||
++		    (member_mapping && mapping_inaccessible(member_mapping)) ||
++		    (mapping && folio_index(src[i]) !=
++		     folio_index(src[0]) + i) ||
++		    (member_mapping &&
++		     member_mapping->a_ops->migrate_folio != migrate_folio &&
++		     member_mapping->a_ops->migrate_folio !=
++				filemap_migrate_folio &&
++		     member_mapping->a_ops->migrate_folio !=
++				buffer_migrate_folio &&
++		     member_mapping->a_ops->migrate_folio !=
++				buffer_migrate_folio_norefs) ||
++		    (member_mapping && folio_test_private(src[i]) &&
++		     member_mapping->a_ops->migrate_folio !=
++				filemap_migrate_folio &&
++		     member_mapping->a_ops->migrate_folio != migrate_folio)) {
++			error = -EBUSY;
++			goto unlock_sources;
++		}
++		if (folio_test_writeback(src[i])) {
++			error = -EAGAIN;
++			if (mode == MIGRATE_SYNC &&
++			    !(current->flags & PF_MEMALLOC) &&
++			    writeback_retry++ < NR_MAX_MIGRATE_SYNC_RETRY) {
++				unsigned int member;
++
++				for (member = 0; member < 4; member++)
++					folio_unlock(src[member]);
++				folio_wait_writeback(src[i]);
++				goto retry_locks;
++			}
++			goto unlock_sources;
++		}
++	}
++#ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
++	if (atomic_read(&lkl_quartet_pin_member) ||
++	    atomic_read(&lkl_quartet_fail_freeze))
++		injected_native = lkl_quartet_test_native_projected(src);
++	/* Rollback fault gates must not allow unrelated groups to commit
++	 * while the fixture verifies every native mm's PTEs and mirrors.
++	 */
++	if (((atomic_read(&lkl_quartet_pin_member) ||
++	      atomic_read(&lkl_quartet_fail_freeze)) && !injected_native) ||
++	    (atomic_read(&lkl_quartet_fail_freeze) && !mapping))
++		goto unlock_sources;
++#endif
++	error = lkl_migrate_quartet_alloc(src, dst, get_new_folio,
++					  private, reason);
++	if (error)
++		goto unlock_sources;
++	allocated = true;
++	for (dst_locked = 0; dst_locked < 4; dst_locked++) {
++		if (!folio_trylock(dst[dst_locked])) {
++			error = -EAGAIN;
++			goto rollback;
++		}
++	}
++	for (i = 0; i < 4; i++) {
++		if (folio_test_anon(src[i]) && !folio_test_ksm(src[i])) {
++			anon_vma[i] = folio_get_anon_vma(src[i]);
++			if (folio_mapped(src[i]) && !anon_vma[i]) {
++				error = -EAGAIN;
++				goto rollback;
++			}
++		}
++		if (!folio_mapped(src[i]))
++			continue;
++		try_to_migrate(src[i], mode == MIGRATE_ASYNC ?
++			       TTU_BATCH_FLUSH : 0);
++		was_mapped[i] = true;
++	}
++	try_to_unmap_flush();
++#ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
++	{
++		int member = atomic_read(&lkl_quartet_pin_member);
++
++		if (member >= 1 && member <= 4) {
++			injected_pin = src[member - 1];
++			folio_get(injected_pin);
++			atomic_inc(&lkl_quartet_pin_injected);
++			if (injected_native)
++				atomic_cmpxchg(&lkl_quartet_failed_source_pfn, 0,
++					       folio_pfn(src[0]));
++		}
++	}
++#endif
++	for (i = 0; i < 4; i++) {
++		if (folio_mapped(src[i])) {
++			error = -EAGAIN;
++			goto rollback;
++		}
++		expected[i] = folio_expected_refs(mapping, src[i]);
++		if (folio_ref_count(src[i]) != expected[i]) {
++			error = -EAGAIN;
++			goto rollback;
++		}
++	}
++	for (i = 0; i < 4; i++) {
++		error = folio_mc_copy(dst[i], src[i]);
++		if (error)
++			goto rollback;
++	}
++#ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
++	if (mapping && injected_native &&
++	    atomic_read(&lkl_quartet_fail_freeze))
++		atomic_cmpxchg(&lkl_quartet_failed_source_pfn, 0,
++			       folio_pfn(src[0]));
++#endif
++	error = lkl_migrate_quartet_mapping(src, dst, mapping, expected);
++	if (error)
++		goto rollback;
++
++	/* No failure is possible after all four cache references commit. */
++	for (i = 0; i < 4; i++) {
++		if (folio_test_private(src[i]))
++			folio_attach_private(dst[i],
++					    folio_detach_private(src[i]));
++		folio_migrate_flags(dst[i], src[i]);
++		SetPageLklQuartet(&dst[i]->page);
++		if (!folio_mapping_flags(src[i]))
++			src[i]->mapping = NULL;
++		flush_dcache_folio(dst[i]);
++		folio_add_lru(dst[i]);
++	}
++	for (i = 0; i < 4; i++) {
++		if (was_mapped[i])
++			remove_migration_ptes(src[i], dst[i], 0);
++		set_page_owner_migrate_reason(&dst[i]->page, reason);
++		folio_unlock(dst[i]);
++		folio_put(dst[i]);
++		list_del(&src[i]->lru);
++		if (anon_vma[i])
++			put_anon_vma(anon_vma[i]);
++		folio_unlock(src[i]);
++		migrate_folio_done(src[i], reason);
++	}
++#ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
++	atomic_inc(&lkl_quartet_moved);
++#endif
++	return 0;
++
++rollback:
++	for (i = 0; i < 4; i++)
++		if (was_mapped[i])
++			remove_migration_ptes(src[i], src[i], 0);
++#ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
++	if (injected_pin)
++		folio_put(injected_pin);
++#endif
++	while (dst_locked)
++		folio_unlock(dst[--dst_locked]);
++	if (allocated)
++		lkl_migrate_quartet_free(dst, private, reason);
++	for (i = 0; i < 4; i++)
++		if (anon_vma[i])
++			put_anon_vma(anon_vma[i]);
++unlock_sources:
++	for (i = 0; i < 4; i++)
++		folio_unlock(src[i]);
++	return error;
++}
++
++static int lkl_migrate_quartets_from_list(struct list_head *from,
++					 new_folio_t get_new_folio,
++					 unsigned long private,
++					 enum migrate_mode mode,
++					 enum migrate_reason reason,
++					 struct list_head *failed,
++					 struct migrate_pages_stats *stats)
++{
++	struct list_head *node = from->next;
++	int failures = 0;
++
++	while (node != from) {
++		struct folio *src[4] = { list_entry(node, struct folio, lru) };
++		struct list_head *next = node->next;
++		unsigned int i;
++
++		if (lkl_migrate_quartet_members(src, from)) {
++			int error;
++
++			next = src[3]->lru.next;
++			error = lkl_migrate_quartet(src, get_new_folio, private,
++						    mode, reason);
++			if (!error) {
++				stats->nr_succeeded += 4;
++			} else {
++				for (i = 0; i < 4; i++)
++					list_move_tail(&src[i]->lru, failed);
++				stats->nr_failed_pages += 4;
++				failures++;
++			}
++		}
++		node = next;
++	}
++	return failures;
++}
++
++#endif
++
++static int migrate_pages_sync(struct list_head *from, new_folio_t get_new_folio,
++		free_folio_t put_new_folio, unsigned long private,
++		enum migrate_mode mode, int reason,
++		struct list_head *ret_folios, struct list_head *split_folios,
++		struct migrate_pages_stats *stats)
++{
++	int rc, nr_failed = 0;
++	LIST_HEAD(folios);
++	struct migrate_pages_stats astats;
++
++	memset(&astats, 0, sizeof(astats));
++	/* Try to migrate in batch with MIGRATE_ASYNC mode firstly */
++	rc = migrate_pages_batch(from, get_new_folio, put_new_folio, private, MIGRATE_ASYNC,
++				 reason, &folios, split_folios, &astats,
++				 NR_MAX_MIGRATE_ASYNC_RETRY);
++	stats->nr_succeeded += astats.nr_succeeded;
++	stats->nr_thp_succeeded += astats.nr_thp_succeeded;
++	stats->nr_thp_split += astats.nr_thp_split;
++	stats->nr_split += astats.nr_split;
++	if (rc < 0) {
++		stats->nr_failed_pages += astats.nr_failed_pages;
++		stats->nr_thp_failed += astats.nr_thp_failed;
++		list_splice_tail(&folios, ret_folios);
++		return rc;
++	}
++	stats->nr_thp_failed += astats.nr_thp_split;
++	/*
++	 * Do not count rc, as pages will be retried below.
++	 * Count nr_split only, since it includes nr_thp_split.
++	 */
++	nr_failed += astats.nr_split;
++	/*
++	 * Fall back to migrate all failed folios one by one synchronously. All
++	 * failed folios except split THPs will be retried, so their failure
++	 * isn't counted
++	 */
++	list_splice_tail_init(&folios, from);
++	while (!list_empty(from)) {
++		list_move(from->next, &folios);
++		rc = migrate_pages_batch(&folios, get_new_folio, put_new_folio,
++					 private, mode, reason, ret_folios,
++					 split_folios, stats, NR_MAX_MIGRATE_SYNC_RETRY);
++		list_splice_tail_init(&folios, ret_folios);
++		if (rc < 0)
++			return rc;
++		nr_failed += rc;
++	}
++
++	return nr_failed;
++}
++
+ /*
+  * migrate_pages - migrate the folios specified in a list, to the free folios
+  *		   supplied as the target for the page migration
+@@ -2012,10 +2478,20 @@ int migrate_pages(struct list_head *from, new_folio_t get_new_folio,
+ #ifdef CONFIG_LKL
+ 	lkl_ext_user_migration_ticket_begin(&ext_ticket);
+ #endif
+-	rc_gather = migrate_hugetlbs(from, get_new_folio, put_new_folio, private,
++#ifdef CONFIG_LKL_EXT_USER
++	rc_gather = lkl_migrate_quartets_from_list(from, get_new_folio,
++			private, mode, reason, &ret_folios, &stats);
++#else
++	rc_gather = 0;
++#endif
++
++	rc = migrate_hugetlbs(from, get_new_folio, put_new_folio, private,
+ 				     mode, reason, &stats, &ret_folios);
+-	if (rc_gather < 0)
++	if (rc < 0) {
++		rc_gather = rc;
+ 		goto out;
++	}
++	rc_gather += rc;
+ 
+ again:
+ 	nr_pages = 0;
+--- a/mm/gup.c
++++ b/mm/gup.c
+@@ -26,6 +26,7 @@
+ #include <asm/tlbflush.h>
+ #ifdef CONFIG_LKL_EXT_USER
+ #include <asm/ext_user_mm.h>
++#include <asm/lkl_quartet.h>
+ #endif
+ 
+ #include "internal.h"
+@@ -2312,16 +2313,78 @@ static void pofs_clear_entry(struct pages_or_folios *pofs, long i)
+ 
+ static void pofs_unpin(struct pages_or_folios *pofs)
+ {
+-	if (pofs->has_folios)
+-		unpin_folios(pofs->folios, pofs->nr_entries);
+-	else
+-		unpin_user_pages(pofs->pages, pofs->nr_entries);
++	long start = 0, end;
++
++	/* Migration may have already unpinned and cleared some entries. */
++	while (start < pofs->nr_entries) {
++		while (start < pofs->nr_entries && !pofs->entries[start])
++			start++;
++		end = start;
++		while (end < pofs->nr_entries && pofs->entries[end])
++			end++;
++		if (end > start) {
++			if (pofs->has_folios)
++				unpin_folios(pofs->folios + start, end - start);
++			else
++				unpin_user_pages(pofs->pages + start, end - start);
++		}
++		start = end;
++	}
++}
++
++#ifdef CONFIG_LKL_EXT_USER
++static int lkl_gup_isolate_quartet(struct folio *member,
++				   struct list_head *migrate)
++{
++	LIST_HEAD(isolated);
++	struct folio *folio;
++	unsigned long base = folio_pfn(member) & ~3UL;
++	unsigned int i;
++
++	/* Another entry in this same FOLL_PIN batch already collected it. */
++	list_for_each_entry(folio, migrate, lru)
++		if (folio_pfn(folio) == base)
++			return 0;
++	for (i = 0; i < 4; i++) {
++		folio = folio_get_nontail_page(pfn_to_page(base + i));
++		if (!folio)
++			goto rollback;
++		if (!PageLklQuartet(&folio->page) ||
++		    folio_order(folio) || !folio_test_lru(folio) ||
++		    !folio_isolate_lru(folio)) {
++			folio_put(folio);
++			goto rollback;
++		}
++		folio_put(folio);
++		list_add_tail(&folio->lru, &isolated);
++		node_stat_mod_folio(folio,
++				    NR_ISOLATED_ANON + folio_is_file_lru(folio),
++				    1);
++	}
++	{
++		struct folio *members[4];
++		unsigned int n = 0;
++
++		list_for_each_entry(folio, &isolated, lru)
++			members[n++] = folio;
++		if (WARN_ON_ONCE(n != 4) ||
++		    !lkl_quartet_budget_charge(members, true))
++			goto rollback;
++	}
++	list_splice_tail(&isolated, migrate);
++	return 0;
++
++rollback:
++	putback_movable_pages(&isolated);
++	return -EAGAIN;
+ }
++#endif
+ 
+ /*
+- * Returns the number of collected folios. Return value is always >= 0.
++ * Returns the number of collected folios or -EAGAIN if siblings could not
++ * all be isolated.  A partially isolated quartet is always put back.
+  */
+-static unsigned long collect_longterm_unpinnable_folios(
++static long collect_longterm_unpinnable_folios(
+ 		struct list_head *movable_folio_list,
+ 		struct pages_or_folios *pofs)
+ {
+@@ -2354,6 +2417,15 @@ static unsigned long collect_longterm_unpinnable_folios(
+ 			drain_allow = false;
+ 		}
+ 
++#ifdef CONFIG_LKL_EXT_USER
++		if (PageLklQuartet(&folio->page) &&
++		    lkl_quartet_intact(&folio->page)) {
++			if (lkl_gup_isolate_quartet(folio, movable_folio_list))
++				return -ENOMEM;
++			continue;
++		}
++#endif
++
+ 		if (!folio_isolate_lru(folio))
+ 			continue;
+ 
+@@ -2440,10 +2512,15 @@ static long
+ check_and_migrate_movable_pages_or_folios(struct pages_or_folios *pofs)
+ {
+ 	LIST_HEAD(movable_folio_list);
+-	unsigned long collected;
++	long collected;
+ 
+ 	collected = collect_longterm_unpinnable_folios(&movable_folio_list,
+ 						       pofs);
++	if (collected < 0) {
++		pofs_unpin(pofs);
++		putback_movable_pages(&movable_folio_list);
++		return collected;
++	}
+ 	if (!collected)
+ 		return 0;
+ 

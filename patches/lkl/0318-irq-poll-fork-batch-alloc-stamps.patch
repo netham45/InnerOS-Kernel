@@ -1,0 +1,559 @@
+diff --git a/arch/lkl/include/asm/cpu_acct.h b/arch/lkl/include/asm/cpu_acct.h
+index f9a6f75..2b36b77 100644
+--- a/arch/lkl/include/asm/cpu_acct.h
++++ b/arch/lkl/include/asm/cpu_acct.h
+@@ -250,9 +250,18 @@ enum lkl_cpu_acct_phase {
+ 	/* page-cache fault of a managed mm */
+ 	LKL_CPU_ACCT_PH_FILEMAP_FAULT,	/* filemap_fault (aux: 1 = major) */
+ 	LKL_CPU_ACCT_PH_FILEMAP_RA,	/* do_{sync,async}_mmap_readahead */
++	/* more fork detail (patch 0318) */
++	LKL_CPU_ACCT_PH_CLONE_NOTIF_START, /* copy_page_range mmu_notifier start */
++	LKL_CPU_ACCT_PH_CLONE_NOTIF_END,   /* copy_page_range mmu_notifier end */
++	LKL_CPU_ACCT_PH_CLONE_HOSTOP,	/* host project ops made during dup_mmap
++					 * (aux: host calls; wall: their time) */
++	/* page allocator slow path (aux: order) */
++	LKL_CPU_ACCT_PH_ALLOC_SLOW,	/* __alloc_pages_slowpath, whole */
++	LKL_CPU_ACCT_PH_ALLOC_COMPACT,	/* direct compaction */
++	LKL_CPU_ACCT_PH_ALLOC_RECLAIM,	/* direct reclaim */
+ 	LKL_CPU_ACCT_PH_COUNT
+ };
+-#define LKL_CPU_ACCT_PH_SLOTS 32
++#define LKL_CPU_ACCT_PH_SLOTS 40
+ struct lkl_cpu_acct_phases {
+ 	u64 version;
+ 	u64 count[LKL_CPU_ACCT_PH_SLOTS];
+@@ -262,6 +271,7 @@ struct lkl_cpu_acct_phases {
+ 	 * touched/projected, ops, ...; phase specific, 0 when not recorded). */
+ 	u64 max_tsc[LKL_CPU_ACCT_PH_SLOTS];
+ 	u64 max_aux[LKL_CPU_ACCT_PH_SLOTS];
++	u64 aux_sum[LKL_CPU_ACCT_PH_SLOTS];	/* total aux over all instances */
+ };
+ int lkl_cpu_acct_phases_snapshot(struct lkl_cpu_acct_phases *out);
+ 
+@@ -388,6 +398,18 @@ int lkl_cpu_acct_longholds_snapshot(struct lkl_cpu_acct_longholds *out);
+ u64 lkl_cpu_acct_off_total(void);
+ void lkl_cpu_acct_ph_add(unsigned int ph, u64 wall, u64 off);
+ void lkl_cpu_acct_ph_add_aux(unsigned int ph, u64 wall, u64 off, u64 aux);
++/* Current cumulative count and wall cycles of a phase (for deltas). */
++void lkl_cpu_acct_ph_get(unsigned int ph, u64 *count, u64 *wall);
++/* PTEs installed by set_ptes() in managed mms, cumulative (plain adds). */
++extern u64 lkl_cpu_acct_pte_total;
++/*
++ * Deliver IRQs that arrived while the lease was busy (patch 0318).  Called by
++ * the lease owner at points where a real interrupt could have fired (the
++ * start of cond_resched(), after host projection calls): bounds the latency
++ * of deferred interrupts, including the timer tick that drives preemption,
++ * by the distance to the next such point instead of the end of the hold.
++ */
++void lkl_cpu_poll_irqs(void);
+ /* Charge the lease owner's time slice since the last slice to @prev. */
+ void lkl_cpu_acct_seg_switch(struct task_struct *prev, u64 now, int override);
+ /*
+diff --git a/arch/lkl/include/asm/ext_user_mm.h b/arch/lkl/include/asm/ext_user_mm.h
+index 753f7d9..9c15893 100644
+--- a/arch/lkl/include/asm/ext_user_mm.h
++++ b/arch/lkl/include/asm/ext_user_mm.h
+@@ -48,6 +48,9 @@ struct lkl_ext_user_migration_ticket {
+ int lkl_ext_user_mm_init(struct task_struct *task, struct mm_struct *mm);
+ void lkl_ext_user_mm_destroy(struct mm_struct *mm);
+ bool lkl_ext_user_mm_managed(struct mm_struct *mm);
++/* dup_mmap() of a managed mm: batch the parent's COW downgrade (mm.c). */
++void lkl_ext_user_fork_batch_begin(struct mm_struct *oldmm);
++void lkl_ext_user_fork_batch_end(struct mm_struct *oldmm);
+ bool lkl_ext_user_mm_native_projected(struct mm_struct *mm);
+ #ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
+ bool lkl_ext_user_test_native_slot_projected(struct mm_struct *mm,
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+index f23ab0c..3348aa0 100644
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -307,18 +307,26 @@ void lkl_cpu_acct_ph_add_aux(unsigned int ph, u64 wall, u64 off, u64 aux)
+ 	cpu_acct_phases.count[ph]++;
+ 	cpu_acct_phases.wall_tsc[ph] += wall;
+ 	cpu_acct_phases.off_tsc[ph] += off;
++	cpu_acct_phases.aux_sum[ph] += aux;
+ 	if (wall > cpu_acct_phases.max_tsc[ph]) {
+ 		cpu_acct_phases.max_tsc[ph] = wall;
+ 		cpu_acct_phases.max_aux[ph] = aux;
+ 	}
+ }
+ 
++void lkl_cpu_acct_ph_get(unsigned int ph, u64 *count, u64 *wall)
++{
++	*count = ph < LKL_CPU_ACCT_PH_SLOTS ? cpu_acct_phases.count[ph] : 0;
++	*wall = ph < LKL_CPU_ACCT_PH_SLOTS ? cpu_acct_phases.wall_tsc[ph] : 0;
++}
++
+ void lkl_cpu_acct_ph_add(unsigned int ph, u64 wall, u64 off)
+ {
+ 	lkl_cpu_acct_ph_add_aux(ph, wall, off, 0);
+ }
+ 
+ static struct lkl_cpu_acct_irqs cpu_acct_irqs = { .version = 1 };
++u64 lkl_cpu_acct_pte_total;
+ 
+ void lkl_cpu_acct_sirq_add(unsigned int vec, u64 cycles)
+ {
+@@ -1361,6 +1369,22 @@ void lkl_cpu_acct_life_add(enum lkl_cpu_acct_life which, u64 cycles)
+ 	}
+ }
+ 
++void lkl_cpu_poll_irqs(void)
++{
++	if (likely(!READ_ONCE(cpu.irqs_pending)) || irqs_disabled() ||
++	    in_interrupt())
++		return;
++	lkl_ops->mutex_lock(cpu.lock);
++	if (!cpu.irqs_pending) {
++		lkl_ops->mutex_unlock(cpu.lock);
++		return;
++	}
++	cpu.irqs_pending = false;
++	lkl_cpu_acct_irq_defer_add(lkl_cpu_acct_tsc() - cpu.irq_pend_tsc);
++	lkl_ops->mutex_unlock(cpu.lock);
++	run_irqs();
++}
++
+ int lkl_cpu_try_run_irq(int irq)
+ {
+ 	int ret;
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+index bca24b3..0ec945d 100644
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -82,6 +82,9 @@ struct lkl_ext_user_ticket_mm {
+ };
+ 
+ 
++/* Deferred parent ranges one fork batch can hold (more fall back to per-VMA). */
++#define LKL_EXT_USER_FORK_RANGES 64
++
+ struct lkl_ext_mm {
+ 	/* Protects the xarray and slot-fault/adoption initialization. PTE clear
+ 	 * never takes this mutex: that path may already hold a page-table lock.
+@@ -120,6 +123,15 @@ struct lkl_ext_mm {
+ 	bool fault_rehome_deferrable;
+ 	bool fault_rehome_authorized;
+ 	unsigned long fault_rehome_address;
++	/*
++	 * fork(): dup_mmap() batches the parent's copy-on-write downgrade (see
++	 * lkl_ext_user_fork_batch_begin()).  fork_batch_task is the forking
++	 * task while a batch is open; fork_ranges[] the parent ranges whose
++	 * PROTECTION_PAGE invalidation end was deferred to the batch end.
++	 */
++	struct task_struct *fork_batch_task;
++	u32 fork_nranges;
++	struct { unsigned long start, end; } fork_ranges[LKL_EXT_USER_FORK_RANGES];
+ };
+ 
+ struct lkl_ext_user_block {
+@@ -2072,6 +2084,9 @@ static int lkl_ext_user_project_ops(struct mm_struct *mm,
+ 	error = LKL_ACCT_OP(LKL_CPU_ACCT_PH_OP_PROJECT,
+ 		lkl_ext_user_projection_ops->project(context->vmspace,
+ 		ops, count));
++	/* The host call can take 100s of us with the lease held: let the IRQs
++	 * that arrived meanwhile run, as hardware would have. */
++	lkl_cpu_poll_irqs();
+ 	if (error)
+ 		return error;
+ 	for (index = 0; index < count; index++) {
+@@ -2636,6 +2651,7 @@ bool lkl_ext_user_pte_update(struct mm_struct *mm, unsigned long address,
+ 	if (unlikely(lkl_ext_user_mm_tearing_down(mm)))
+ 		return true;
+ 	atomic64_inc(&context->uaccess_generation);
++	lkl_cpu_acct_pte_total += count;
+ 	for (unsigned int index = 0; index < count; ++index) {
+ 		pte_t previous = ptep_get(old + index);
+ 		struct lkl_ext_user_projection operation;
+@@ -2643,9 +2659,16 @@ bool lkl_ext_user_pte_update(struct mm_struct *mm, unsigned long address,
+ 		bool previous_present = pte_present(previous);
+ 		bool next_present = pte_present(next);
+ 		u32 previous_protection, next_protection;
+-		struct vm_area_struct *vma = vma_lookup(mm, page);
+-		bool executable = (vma && (vma->vm_flags & VM_EXEC)) ||
+-			(previous_present && pte_exec(previous));
++		struct vm_area_struct *vma;
++		bool executable = false;
++
++		/* Only an unmap or protection change needs the VMA: a first
++		 * install (fork copies, faults) skips the maple tree walk. */
++		if (previous_present) {
++			vma = vma_lookup(mm, page);
++			executable = (vma && (vma->vm_flags & VM_EXEC)) ||
++				pte_exec(previous);
++		}
+ 
+ 		if (previous_present && (!next_present ||
+ 		    pte_pfn(previous) != pte_pfn(next))) {
+@@ -2804,6 +2827,89 @@ static bool lkl_ext_user_range_preserves_frames(
+ }
+ 
+ 
++/*
++ * fork batching.  copy_page_range() write-protects every COW VMA of the
++ * parent inside an MMU_NOTIFY_PROTECTION_PAGE start/end pair.  Per VMA the
++ * end callback flushed the pending downgrade and reconciled all blocks of the
++ * VMA: one host projection call (0.3-1.4 ms) per VMA, 100+ per fork.  Native
++ * Linux defers the TLB flush of the whole dup_mmap() to its end, still under
++ * mmap_write_lock; the same invariant is kept here: from begin to end only
++ * the forking task (mmap_lock held for write) runs, the downgrade ops queue
++ * in pending[] (a full queue still self-flushes in projection_append), and
++ * lkl_ext_user_fork_batch_end() reconciles the recorded ranges and flushes
++ * once before the lock is dropped.
++ */
++static bool lkl_ext_user_fork_batching(struct lkl_ext_mm *context,
++	const struct mmu_notifier_range *range)
++{
++	return READ_ONCE(context->fork_batch_task) == current &&
++		range->event == MMU_NOTIFY_PROTECTION_PAGE;
++}
++
++/* Record a deferred end; false if the table is full (caller runs it now). */
++static bool lkl_ext_user_fork_batch_defer(struct lkl_ext_mm *context,
++	unsigned long start, unsigned long end)
++{
++	u32 n = context->fork_nranges;
++
++	if (n && context->fork_ranges[n - 1].end == start) {
++		context->fork_ranges[n - 1].end = end;
++		return true;
++	}
++	if (n == LKL_EXT_USER_FORK_RANGES)
++		return false;
++	context->fork_ranges[n].start = start;
++	context->fork_ranges[n].end = end;
++	context->fork_nranges = n + 1;
++	return true;
++}
++
++void lkl_ext_user_fork_batch_begin(struct mm_struct *oldmm)
++{
++	struct lkl_ext_mm *context;
++
++	if (!lkl_ext_user_mm_managed(oldmm))
++		return;
++	context = oldmm->context.ext_user;
++	context->fork_nranges = 0;
++	WRITE_ONCE(context->fork_batch_task, current);
++}
++
++static int lkl_ext_user_block_reconcile_nf(struct mm_struct *mm,
++	unsigned long start, unsigned long end, bool flush);
++
++/* Close the batch: reconcile the deferred ranges, then ONE flush. */
++void lkl_ext_user_fork_batch_end(struct mm_struct *oldmm)
++{
++	struct lkl_ext_mm *context;
++	u32 i, n;
++	int error = 0;
++
++	if (!lkl_ext_user_mm_managed(oldmm))
++		return;
++	context = oldmm->context.ext_user;
++	if (READ_ONCE(context->fork_batch_task) != current)
++		return;
++	WRITE_ONCE(context->fork_batch_task, NULL);
++	n = context->fork_nranges;
++	context->fork_nranges = 0;
++	if (context->releasing_translation || !context->vmspace ||
++	    context->failed || context->dying)
++		return;
++	for (i = 0; !error && i < n; i++)
++		error = lkl_ext_user_block_reconcile_nf(oldmm,
++			context->fork_ranges[i].start,
++			context->fork_ranges[i].end, false);
++	if (!error)
++		error = lkl_ext_user_flush_mm(oldmm);
++	if (error) {
++		pr_emerg("ext_user_diag stage=fork_batch_end pid=%d mm_id=%llu ranges=%u error=%d failed=%d\n",
++			task_pid_vnr(current), (unsigned long long)context->id,
++			n, error, context->failed);
++		(void)lkl_ext_user_fail_mm(oldmm, error);
++	}
++}
++
+ static int lkl_ext_user_invalidate_notifier(struct mmu_notifier *mn,
+ 	const struct mmu_notifier_range *range)
+ {
+@@ -2824,6 +2930,10 @@ static int lkl_ext_user_invalidate_notifier(struct mmu_notifier *mn,
+ 	end = PAGE_ALIGN(range->end);
+ 	if (end <= start)
+ 		return -EINVAL;
++	/* fork's COW downgrade: the ops stay pending and are flushed once by
++	 * lkl_ext_user_fork_batch_end() before dup_mmap releases mmap_lock. */
++	if (lkl_ext_user_fork_batching(context, range))
++		return 0;
+ 	error = lkl_ext_user_flush_mm(range->mm);
+ 	if (error || lkl_ext_user_range_preserves_frames(range))
+ 		return error;
+@@ -2896,6 +3006,9 @@ static void lkl_ext_user_invalidate_notifier_end(struct mmu_notifier *mn,
+ 	    !current_thread_info()->ext_migration_ticket->reconciling &&
+ 	    lkl_ext_user_ticket_parked(range->mm, start))
+ 		return;
++	if (lkl_ext_user_fork_batching(context, range) &&
++	    lkl_ext_user_fork_batch_defer(context, start, end))
++		return;
+ 	error = lkl_ext_user_flush_mm(range->mm);
+ 	if (error)
+ 		goto fail;
+@@ -3866,8 +3979,8 @@ static int lkl_ext_user_revoke_block(struct mm_struct *mm, unsigned long base)
+ }
+ 
+ 
+-static int lkl_ext_user_block_reconcile(struct mm_struct *mm,
+-	unsigned long start, unsigned long end)
++static int lkl_ext_user_block_reconcile_nf(struct mm_struct *mm,
++	unsigned long start, unsigned long end, bool flush)
+ {
+ 	struct lkl_ext_mm *context = mm->context.ext_user;
+ 	unsigned long base = ALIGN_DOWN(start, LKL_EXT_USER_LAYOUT_GRANULE);
+@@ -4011,12 +4124,18 @@ static int lkl_ext_user_block_reconcile(struct mm_struct *mm,
+ 			break;
+ 		base += LKL_EXT_USER_LAYOUT_GRANULE;
+ 	}
+-	if (!error)
++	if (!error && flush)
+ 		error = lkl_ext_user_flush_mm(mm);
+ 	mutex_unlock(&context->blocks_mutex);
+ 	return error;
+ }
+ 
++static int lkl_ext_user_block_reconcile(struct mm_struct *mm,
++	unsigned long start, unsigned long end)
++{
++	return lkl_ext_user_block_reconcile_nf(mm, start, end, true);
++}
++
+ /* A new VMA can occupy an owner ghost without causing a native fault.
+  * Revoke the two edge quartets as complete native pages; the next native
+  * fault fills every accessible VMA slot after mmap_write_lock is released.
+diff --git a/kernel/fork.c b/kernel/fork.c
+index d967201..43208d6 100644
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -658,10 +658,11 @@ static void dup_mm_exe_file(struct mm_struct *mm, struct mm_struct *oldmm)
+ #define LKL_ACCT_CLONE_STEP(mm, ph, aux, expr) ({ \
+ 	bool _acct = lkl_ext_user_mm_managed(mm); \
+ 	u64 _t0 = _acct ? lkl_cpu_acct_tsc() : 0; \
++	u64 _p0 = lkl_cpu_acct_pte_total; \
+ 	__typeof__(expr) _r = (expr); \
+ 	if (_acct) \
+ 		lkl_cpu_acct_ph_add_aux((ph), lkl_cpu_acct_tsc() - _t0, 0, \
+-					(aux)); \
++					(aux) ? lkl_cpu_acct_pte_total - _p0 : 0); \
+ 	_r; })
+ #else
+ #define LKL_ACCT_CLONE_STEP(mm, ph, aux, expr) (expr)
+@@ -676,10 +677,21 @@ static __latent_entropy int dup_mmap(struct mm_struct *mm,
+ #ifdef CONFIG_LKL_EXT_USER
+ 	if (lkl_ext_user_mm_managed(oldmm)) {
+ 		u64 t0 = lkl_cpu_acct_tsc();
+-		int ret = __dup_mmap(mm, oldmm);
+-
++		u64 p0 = lkl_cpu_acct_pte_total;
++		u64 h0, hw0, h1, hw1;
++		int ret;
++
++		lkl_cpu_acct_ph_get(LKL_CPU_ACCT_PH_OP_PROJECT, &h0, &hw0);
++		ret = __dup_mmap(mm, oldmm);
++		lkl_cpu_acct_ph_get(LKL_CPU_ACCT_PH_OP_PROJECT, &h1, &hw1);
++		/* Host projection calls made while duplicating (the parent's
++		 * COW write-protect is projected per VMA): calls and time. */
++		lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_CLONE_HOSTOP,
++					hw1 - hw0, 0, h1 - h0);
++		/* aux = PTEs installed in the child while duplicating. */
+ 		lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_CLONE_DUPMM,
+-			lkl_cpu_acct_tsc() - t0, 0, oldmm->map_count);
++			lkl_cpu_acct_tsc() - t0, 0,
++			lkl_cpu_acct_pte_total - p0);
+ 		return ret;
+ 	}
+ #endif
+@@ -706,6 +718,9 @@ static __latent_entropy int __dup_mmap(struct mm_struct *mm,
+ 	 * Not linked in yet - no deadlock potential:
+ 	 */
+ 	mmap_write_lock_nested(mm, SINGLE_DEPTH_NESTING);
++#ifdef CONFIG_LKL_EXT_USER
++	lkl_ext_user_fork_batch_begin(oldmm);
++#endif
+ 
+ 	/* No ordering required: file already has been exposed. */
+ 	dup_mm_exe_file(mm, oldmm);
+@@ -839,6 +854,10 @@ static __latent_entropy int __dup_mmap(struct mm_struct *mm,
+ 		mas_store(&vmi.mas, XA_ZERO_ENTRY);
+ 	}
+ out:
++#ifdef CONFIG_LKL_EXT_USER
++	/* One host flush of the parent's COW downgrade, still under the lock. */
++	lkl_ext_user_fork_batch_end(oldmm);
++#endif
+ 	mmap_write_unlock(mm);
+ 	flush_tlb_mm(oldmm);
+ 	mmap_write_unlock(oldmm);
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index a1c353a..d672332 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -78,6 +78,9 @@
+ #include <asm/irq_regs.h>
+ #include <asm/switch_to.h>
+ #include <asm/tlb.h>
++#ifdef CONFIG_LKL
++#include <asm/cpu_acct.h>
++#endif
+ 
+ #define CREATE_TRACE_POINTS
+ #include <linux/sched/rseq_api.h>
+@@ -7213,6 +7216,10 @@ void rt_mutex_setprio(struct task_struct *p, struct task_struct *pi_task)
+ #if !defined(CONFIG_PREEMPTION) || defined(CONFIG_PREEMPT_DYNAMIC)
+ int __sched __cond_resched(void)
+ {
++#ifdef CONFIG_LKL
++	/* A deferred tick must be able to raise need_resched in a long loop. */
++	lkl_cpu_poll_irqs();
++#endif
+ 	if (should_resched(0)) {
+ 		preempt_schedule_common();
+ 		return 1;
+diff --git a/mm/memory.c b/mm/memory.c
+index 907ec3c..cbaccb4 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -90,6 +90,7 @@
+ #include <asm/tlbflush.h>
+ #ifdef CONFIG_LKL_EXT_USER
+ #include <asm/ext_user_mm.h>
++#include <asm/cpu_acct.h>
+ #include <asm/lkl_quartet.h>
+ #endif
+ 
+@@ -1433,6 +1434,20 @@ vma_needs_copy(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma)
+ 	return false;
+ }
+ 
++#ifdef CONFIG_LKL_EXT_USER
++/* Time a fork-time mmu notifier call of a managed mm (patch 0318). */
++#define LKL_ACCT_FORK_NOTIFIER(mm, ph, bytes, expr) do { \
++	bool _acct = lkl_ext_user_mm_managed(mm); \
++	u64 _t0 = _acct ? lkl_cpu_acct_tsc() : 0; \
++	expr; \
++	if (_acct) \
++		lkl_cpu_acct_ph_add_aux((ph), lkl_cpu_acct_tsc() - _t0, 0, \
++					(bytes) >> PAGE_SHIFT); \
++} while (0)
++#else
++#define LKL_ACCT_FORK_NOTIFIER(mm, ph, bytes, expr) expr
++#endif
++
+ int
+ copy_page_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma)
+ {
+@@ -1473,7 +1488,9 @@ copy_page_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma)
+ 	if (is_cow) {
+ 		mmu_notifier_range_init(&range, MMU_NOTIFY_PROTECTION_PAGE,
+ 					0, src_mm, addr, end);
+-		mmu_notifier_invalidate_range_start(&range);
++		LKL_ACCT_FORK_NOTIFIER(src_mm,
++			LKL_CPU_ACCT_PH_CLONE_NOTIF_START, end - addr,
++			mmu_notifier_invalidate_range_start(&range));
+ 		/*
+ 		 * Disabling preemption is not needed for the write side, as
+ 		 * the read side doesn't spin, but goes to the mmap_lock.
+@@ -1502,7 +1519,9 @@ copy_page_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma)
+ 
+ 	if (is_cow) {
+ 		raw_write_seqcount_end(&src_mm->write_protect_seq);
+-		mmu_notifier_invalidate_range_end(&range);
++		LKL_ACCT_FORK_NOTIFIER(src_mm,
++			LKL_CPU_ACCT_PH_CLONE_NOTIF_END, end - addr,
++			mmu_notifier_invalidate_range_end(&range));
+ 	}
+ 	return ret;
+ }
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index 536e992..7a73f12 100644
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -56,6 +56,9 @@
+ #include <linux/cacheinfo.h>
+ #include <linux/pgalloc_tag.h>
+ #include <asm/div64.h>
++#ifdef CONFIG_LKL
++#include <asm/cpu_acct.h>
++#endif
+ #include "internal.h"
+ #include "shuffle.h"
+ #include "page_reporting.h"
+@@ -4201,6 +4204,24 @@ check_retry_cpuset(int cpuset_mems_cookie, struct alloc_context *ac)
+ 	return false;
+ }
+ 
++#ifdef CONFIG_LKL
++/* Time the slow path's compaction and reclaim (patch 0318); aux = order. */
++#define __alloc_pages_direct_compact(gfp, order, ...) ({ \
++	u64 _t0 = lkl_cpu_acct_tsc(); \
++	struct page *_p = (__alloc_pages_direct_compact)((gfp), (order), \
++							 __VA_ARGS__); \
++	lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_ALLOC_COMPACT, \
++		lkl_cpu_acct_tsc() - _t0, 0, (order)); \
++	_p; })
++#define __alloc_pages_direct_reclaim(gfp, order, ...) ({ \
++	u64 _t0 = lkl_cpu_acct_tsc(); \
++	struct page *_p = (__alloc_pages_direct_reclaim)((gfp), (order), \
++							 __VA_ARGS__); \
++	lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_ALLOC_RECLAIM, \
++		lkl_cpu_acct_tsc() - _t0, 0, (order)); \
++	_p; })
++#endif
++
+ static inline struct page *
+ __alloc_pages_slowpath(gfp_t gfp_mask, unsigned int order,
+ 						struct alloc_context *ac)
+@@ -4781,7 +4802,17 @@ struct page *__alloc_pages_noprof(gfp_t gfp, unsigned int order,
+ 	 */
+ 	ac.nodemask = nodemask;
+ 
++#ifdef CONFIG_LKL
++	{
++		u64 acct_t0 = lkl_cpu_acct_tsc();
++
++		page = __alloc_pages_slowpath(alloc_gfp, order, &ac);
++		lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_ALLOC_SLOW,
++			lkl_cpu_acct_tsc() - acct_t0, 0, order);
++	}
++#else
+ 	page = __alloc_pages_slowpath(alloc_gfp, order, &ac);
++#endif
+ 
+ out:
+ 	if (memcg_kmem_online() && (gfp & __GFP_ACCOUNT) && page &&
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index 24b4477..e15dd3c 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -421,10 +421,12 @@ int lkl_cpu_acct_holdhist_snapshot(struct lkl_cpu_acct_holdhist *out);
+  * 19 pf_populate 20 pf_rehome 21 pf_lookup 22 pf_around 23 pf_flush
+  * 24 pf_project 25 prefetch_exec 26 clone_total 27 clone_dupmm
+  * 28 clone_copypte 29 clone_anonfork 30 filemap_fault 31 filemap_ra
+- * (0314: native page-fault, clone and page-cache fault stages).  Host ops (12..16) are
++ * 32 clone_notif_start 33 clone_notif_end 34 clone_hostop
++ * 35 alloc_slow 36 alloc_compact 37 alloc_reclaim (aux: order)
++ * (0314/0318: native page-fault, clone and page-cache fault stages).  Host ops (12..16) are
+  * synchronous host calls made with the lease held.
+  */
+-#define LKL_CPU_ACCT_PH_SLOTS 32
++#define LKL_CPU_ACCT_PH_SLOTS 40
+ struct lkl_cpu_acct_phases {
+ 	uint64_t version;	/* 1 */
+ 	uint64_t count[LKL_CPU_ACCT_PH_SLOTS];
+@@ -434,6 +436,10 @@ struct lkl_cpu_acct_phases {
+ 	 * ops...; phase specific, 0 when not recorded). */
+ 	uint64_t max_tsc[LKL_CPU_ACCT_PH_SLOTS];
+ 	uint64_t max_aux[LKL_CPU_ACCT_PH_SLOTS];
++	/* Sum of aux over all instances (clone_dupmm/clone_copypte: PTEs
++	 * installed in the child). */
++#define LKL_CPU_ACCT_AUXSUM_DECLARED_BY_KERNEL 1
++	uint64_t aux_sum[LKL_CPU_ACCT_PH_SLOTS];
+ };
+ int lkl_cpu_acct_phases_snapshot(struct lkl_cpu_acct_phases *out);
+ 

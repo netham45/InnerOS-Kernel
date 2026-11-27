@@ -1,0 +1,932 @@
+{
+  "family": "layout_proc_thread",
+  "firmware": "10.60",
+  "cases": [
+    {
+      "id": "kabi.offset.fork_req.fr_flags",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.fork_req.fr_flags",
+        "offset": 0
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Owned fork child and parent independently observe fr_flags request semantics and child PID/process lifetime; cannot inspect a fabricated fork_req.",
+      "setup": "Create a runtime-owned fork child only after inherited private p_sysent vector identity/publication and lifetime are proven.",
+      "cleanup": "Reap only the owned child after its last syscall and the private vector are both retired; no child is created while this gate is unproven.",
+      "binding_status": "proven",
+      "runtime_owner": "CHILD",
+      "kernel_callbacks": [],
+      "reason": "private-vector fork lifetime unproven"
+    },
+    {
+      "id": "kabi.offset.fork_req.fr_pages",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.fork_req.fr_pages",
+        "offset": 4
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Owned fork child and parent independently observe fr_pages request semantics and child PID/process lifetime; cannot inspect a fabricated fork_req.",
+      "setup": "Create a runtime-owned fork child only after inherited private p_sysent vector identity/publication and lifetime are proven.",
+      "cleanup": "Reap only the owned child after its last syscall and the private vector are both retired; no child is created while this gate is unproven.",
+      "binding_status": "proven",
+      "runtime_owner": "CHILD",
+      "kernel_callbacks": [],
+      "reason": "private-vector fork lifetime unproven"
+    },
+    {
+      "id": "kabi.offset.fork_req.fr_pidp",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.fork_req.fr_pidp",
+        "offset": 8
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Owned fork child and parent independently observe fr_pidp request semantics and child PID/process lifetime; cannot inspect a fabricated fork_req.",
+      "setup": "Create a runtime-owned fork child only after inherited private p_sysent vector identity/publication and lifetime are proven.",
+      "cleanup": "Reap only the owned child after its last syscall and the private vector are both retired; no child is created while this gate is unproven.",
+      "binding_status": "proven",
+      "runtime_owner": "CHILD",
+      "kernel_callbacks": [],
+      "reason": "private-vector fork lifetime unproven"
+    },
+    {
+      "id": "kabi.offset.fork_req.fr_procp",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.fork_req.fr_procp",
+        "offset": 16
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Owned fork child and parent independently observe fr_procp request semantics and child PID/process lifetime; cannot inspect a fabricated fork_req.",
+      "setup": "Create a runtime-owned fork child only after inherited private p_sysent vector identity/publication and lifetime are proven.",
+      "cleanup": "Reap only the owned child after its last syscall and the private vector are both retired; no child is created while this gate is unproven.",
+      "binding_status": "proven",
+      "runtime_owner": "CHILD",
+      "kernel_callbacks": [],
+      "reason": "private-vector fork lifetime unproven"
+    },
+    {
+      "id": "kabi.offset.pcb.pcb_flags",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.pcb.pcb_flags",
+        "offset": 256
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "PCB flags agree with independent FPU state, not an assumed zero mask.",
+      "setup": "Obtain a target-native independent FPU ownership/initialization observation for the invoking thread.",
+      "cleanup": "Do not modify FPU registers from guessed layouts.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "runtime witness prerequisite: pcb_fpu_state_query",
+      "witness_prerequisite": {
+        "name": "pcb_fpu_state_query",
+        "setup": "Obtain a target-native independent FPU ownership/initialization observation for the invoking thread.",
+        "expected": "PCB flags agree with independent FPU state, not an assumed zero mask.",
+        "cleanup": "Do not modify FPU registers from guessed layouts."
+      }
+    },
+    {
+      "id": "kabi.offset.pcb.pcb_fsbase",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.pcb.pcb_fsbase",
+        "offset": 64
+      },
+      "execution": "live_object",
+      "invariant": "The live syscall thread PCB fsbase field equals the actual independent user sysarch(165,0x80) query returned immediately before syscall504.",
+      "setup": "Runtime obtains this caller user fsbase with the typed sysarch getter into a checked extra witness, then 504 copies it and verifies the live invoking thread PCB/stack before the field read.",
+      "cleanup": "Read-only; no user TLS base or PCB mutation.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_PCB_PCB_FSBASE",
+      "supporting_bindings": [
+        "kabi.offset.pcb.pcb_fsbase",
+        "helpers.runtime_fsbase_get",
+        "kimports.copyin",
+        "helpers.pcpu.pc_curpcb",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_frame",
+        "kabi.offset.thread.td_kstack",
+        "kabi.offset.thread.td_kstack_pages",
+        "kabi.offset.thread.td_pcb",
+        "kabi.size.trapframe",
+        "loader.PAGE_SIZE"
+      ],
+      "witnesses": [
+        "user_fsbase_get"
+      ]
+    },
+    {
+      "id": "kabi.offset.pcb.pcb_gsbase",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.pcb.pcb_gsbase",
+        "offset": 72
+      },
+      "execution": "live_object",
+      "invariant": "The live syscall thread PCB gsbase field equals the actual independent user sysarch(165,0x82) query returned immediately before syscall504.",
+      "setup": "Runtime obtains this caller user gsbase with the typed sysarch getter into a checked extra witness, then 504 copies it and verifies the live invoking thread PCB/stack before the field read.",
+      "cleanup": "Read-only; no user TLS base or PCB mutation.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_PCB_PCB_GSBASE",
+      "supporting_bindings": [
+        "kabi.offset.pcb.pcb_gsbase",
+        "helpers.runtime_gsbase_get",
+        "kimports.copyin",
+        "helpers.pcpu.pc_curpcb",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_frame",
+        "kabi.offset.thread.td_kstack",
+        "kabi.offset.thread.td_kstack_pages",
+        "kabi.offset.thread.td_pcb",
+        "kabi.size.trapframe",
+        "loader.PAGE_SIZE"
+      ],
+      "witnesses": [
+        "user_gsbase_get"
+      ]
+    },
+    {
+      "id": "kabi.offset.pcb.pcb_onfault",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.pcb.pcb_onfault",
+        "offset": 264
+      },
+      "execution": "live_object",
+      "invariant": "Stack-contained PCB agrees with independent PCPU PCB; read-only syscall has no active copy recovery scope.",
+      "setup": "Borrow GS-identified invoking thread; proc reads additionally verify independent user getpid. Never allocate or mutate a process/thread.",
+      "cleanup": "No borrowed object is freed. Balance critical_enter/exit or proc mutex if used; release every vmspace_acquire_ref reference.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_PCB_PCB_ONFAULT",
+      "supporting_bindings": [
+        "helpers.pcpu.pc_curpcb",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_frame",
+        "kabi.offset.thread.td_kstack",
+        "kabi.offset.thread.td_kstack_pages",
+        "kabi.offset.thread.td_pcb",
+        "kabi.size.trapframe",
+        "loader.PAGE_SIZE"
+      ]
+    },
+    {
+      "id": "kabi.offset.pcpu.pc_cpuid",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_layout_live_semantics; IFACE_SHARED_CPU_ID",
+      "binding": {
+        "id": "kabi.offset.pcpu.pc_cpuid",
+        "offset": 52
+      },
+      "execution": "live_object",
+      "invariant": "Balanced critical_enter/exit: GS CPU ID equals independent td_oncpu and GS thread identity.",
+      "setup": "Borrow GS-identified invoking thread; proc reads additionally verify independent user getpid. Never allocate or mutate a process/thread.",
+      "cleanup": "No borrowed object is freed. Balance critical_enter/exit or proc mutex if used; release every vmspace_acquire_ref reference.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_PCPU_PC_CPUID",
+      "supporting_bindings": [
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_oncpu",
+        "kimports.critical_enter",
+        "kimports.critical_exit"
+      ]
+    },
+    {
+      "id": "kabi.offset.proc.p_comm",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.proc.p_comm",
+        "offset": 1500
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "The NUL-terminated live p_comm bytes equal the independently queried current-process name, not an unrelated printable string.",
+      "setup": "Prove a target user API that queries the current process command name independently of p_comm, capture its exact bytes and target 31-byte truncation before syscall504, and carry them in a versioned copyin witness.",
+      "cleanup": "Read-only user query; preserve process identity through the syscall and do not change process title.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "runtime witness prerequisite: runtime_process_name",
+      "witness_prerequisite": {
+        "name": "runtime_process_name",
+        "setup": "Prove a target user API that queries the current process command name independently of p_comm, capture its exact bytes and target 31-byte truncation before syscall504, and carry them in a versioned copyin witness.",
+        "expected": "The NUL-terminated live p_comm bytes equal the independently queried current-process name, not an unrelated printable string.",
+        "cleanup": "Read-only user query; preserve process identity through the syscall and do not change process title."
+      }
+    },
+    {
+      "id": "kabi.offset.proc.p_flag",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.proc.p_flag",
+        "offset": 176
+      },
+      "execution": "live_object",
+      "invariant": "Independent user-mode syscall origin excludes P_SYSTEM and P_KPROC.",
+      "setup": "Borrow GS-identified invoking thread; proc reads additionally verify independent user getpid. Never allocate or mutate a process/thread.",
+      "cleanup": "No borrowed object is freed. Balance critical_enter/exit or proc mutex if used; release every vmspace_acquire_ref reference.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_PROC_P_FLAG",
+      "supporting_bindings": [
+        "helpers.kproc.p_flag_required_mask",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.thread.td_proc"
+      ]
+    },
+    {
+      "id": "kabi.offset.proc.p_mtx",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.proc.p_mtx",
+        "offset": 304
+      },
+      "execution": "live_object",
+      "invariant": "Current process mutex has initialized native lock metadata and valid unowned/owner state.",
+      "setup": "Borrow GS-identified invoking thread; proc reads additionally verify independent user getpid. Never allocate or mutate a process/thread.",
+      "cleanup": "No borrowed object is freed. Balance critical_enter/exit or proc mutex if used; release every vmspace_acquire_ref reference.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_PROC_P_MTX",
+      "supporting_bindings": [
+        "helpers.lock_object.lo_flags",
+        "helpers.lock_object.lo_name",
+        "kabi.offset.mtx.lock_object",
+        "kabi.offset.mtx.mtx_lock",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.thread.td_proc"
+      ]
+    },
+    {
+      "id": "kabi.offset.proc.p_numthreads",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.proc.p_numthreads",
+        "offset": 2880
+      },
+      "execution": "live_object",
+      "invariant": "Under the real proc mutex, independently walked thread list length equals the live count.",
+      "setup": "Borrow GS-identified invoking thread; proc reads additionally verify independent user getpid. Never allocate or mutate a process/thread.",
+      "cleanup": "No borrowed object is freed. Balance critical_enter/exit or proc mutex if used; release every vmspace_acquire_ref reference.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_PROC_P_NUMTHREADS",
+      "supporting_bindings": [
+        "helpers.thread.td_plist_next",
+        "helpers.thread.td_plist_prev",
+        "kabi.offset.mtx.mtx_lock",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.proc.p_mtx",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.proc.p_threads",
+        "kabi.offset.thread.td_proc",
+        "kimports.mtx_lock_flags_",
+        "kimports.mtx_unlock_flags_"
+      ]
+    },
+    {
+      "id": "kabi.offset.proc.p_sigacts",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.proc.p_sigacts",
+        "offset": 168
+      },
+      "execution": "live_object",
+      "invariant": "Current process sigacts points to a live initialized signal-actions mutex.",
+      "setup": "Borrow GS-identified invoking thread; proc reads additionally verify independent user getpid. Never allocate or mutate a process/thread.",
+      "cleanup": "No borrowed object is freed. Balance critical_enter/exit or proc mutex if used; release every vmspace_acquire_ref reference.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_PROC_P_SIGACTS",
+      "supporting_bindings": [
+        "helpers.lock_object.lo_flags",
+        "helpers.lock_object.lo_name",
+        "kabi.offset.mtx.lock_object",
+        "kabi.offset.mtx.mtx_lock",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.sigacts.ps_mtx",
+        "kabi.offset.thread.td_proc"
+      ]
+    },
+    {
+      "id": "kabi.offset.proc.p_siglist",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.proc.p_siglist",
+        "offset": 440
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Process queue contains independently queried process-directed signal.",
+      "setup": "Use a separately owned process with every thread blocking the test signal; queue one process-directed signal and query pending state.",
+      "cleanup": "Consume test signal, restore masks, reap exact process; private-vector fork lifetime is unproven.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "runtime witness prerequisite: process_pending_signal_query_restore",
+      "witness_prerequisite": {
+        "name": "process_pending_signal_query_restore",
+        "setup": "Use a separately owned process with every thread blocking the test signal; queue one process-directed signal and query pending state.",
+        "expected": "Process queue contains independently queried process-directed signal.",
+        "cleanup": "Consume test signal, restore masks, reap exact process; private-vector fork lifetime is unproven."
+      }
+    },
+    {
+      "id": "kabi.offset.proc.p_sysent",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.proc.p_sysent",
+        "offset": 2560
+      },
+      "execution": "live_object",
+      "invariant": "Actual live proc.p_sysent field equals the independently recorded loader-owned private vector cv installed for this user runtime process.",
+      "setup": "Runtime records its actual p3_attach_and_run private vector cv in versioned user addendum; 504 copies it with proven native copyin and reads live proc under matching PID.",
+      "cleanup": "Read-only; private vector remains pinned by runtime through the 504 syscall.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_PROC_P_SYSENT",
+      "supporting_bindings": [
+        "kabi.offset.proc.p_sysent",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.proc.p_pid",
+        "kimports.copyin"
+      ],
+      "witnesses": [
+        "private_vector_identity"
+      ]
+    },
+    {
+      "id": "kabi.offset.proc.p_threads",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.proc.p_threads",
+        "offset": 16
+      },
+      "execution": "live_object",
+      "invariant": "Under the real proc mutex, bounded TAILQ links/backlinks/count include the invoking thread.",
+      "setup": "Borrow GS-identified invoking thread; proc reads additionally verify independent user getpid. Never allocate or mutate a process/thread.",
+      "cleanup": "No borrowed object is freed. Balance critical_enter/exit or proc mutex if used; release every vmspace_acquire_ref reference.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_PROC_P_THREADS",
+      "supporting_bindings": [
+        "helpers.thread.td_plist_next",
+        "helpers.thread.td_plist_prev",
+        "kabi.offset.mtx.mtx_lock",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.proc.p_mtx",
+        "kabi.offset.proc.p_numthreads",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.thread.td_proc",
+        "kimports.mtx_lock_flags_",
+        "kimports.mtx_unlock_flags_"
+      ]
+    },
+    {
+      "id": "kabi.offset.proc.p_ucred",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.proc.p_ucred",
+        "offset": 64
+      },
+      "execution": "live_object",
+      "invariant": "Live syscall thread and getpid-identified process independently point to the same nonnull credential.",
+      "setup": "Borrow GS-identified invoking thread; proc reads additionally verify independent user getpid. Never allocate or mutate a process/thread.",
+      "cleanup": "No borrowed object is freed. Balance critical_enter/exit or proc mutex if used; release every vmspace_acquire_ref reference.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_PROC_P_UCRED",
+      "supporting_bindings": [
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.thread.td_ucred"
+      ]
+    },
+    {
+      "id": "kabi.offset.proc.p_vmspace",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.proc.p_vmspace",
+        "offset": 512
+      },
+      "execution": "live_object",
+      "invariant": "Independent vmspace_acquire_ref returns the object at this field; release that owned reference.",
+      "setup": "Borrow GS-identified invoking thread; proc reads additionally verify independent user getpid. Never allocate or mutate a process/thread.",
+      "cleanup": "No borrowed object is freed. Balance critical_enter/exit or proc mutex if used; release every vmspace_acquire_ref reference.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_PROC_P_VMSPACE",
+      "supporting_bindings": [
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.thread.td_proc",
+        "kimports.vmspace_acquire_ref",
+        "kimports.vmspace_free"
+      ]
+    },
+    {
+      "id": "kabi.offset.thread.td_endcopy",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.thread.td_endcopy",
+        "offset": 1016
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Compare real fork-child td_endcopy zero/copy-range effects with an independently captured parent/child observation, not two reads of the surveyed address.",
+      "setup": "Enter syscall504 from an owned fork child after private p_sysent vector inheritance/publication is proven; do not install a kernel-to-module callback.",
+      "cleanup": "Reap only the owned child after its last syscall and the private vector are both retired; no child is created while this gate is unproven.",
+      "binding_status": "proven",
+      "runtime_owner": "CHILD",
+      "kernel_callbacks": [],
+      "reason": "private-vector fork lifetime unproven"
+    },
+    {
+      "id": "kabi.offset.thread.td_endzero",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.thread.td_endzero",
+        "offset": 944
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Compare real fork-child td_endzero zero/copy-range effects with an independently captured parent/child observation, not two reads of the surveyed address.",
+      "setup": "Enter syscall504 from an owned fork child after private p_sysent vector inheritance/publication is proven; do not install a kernel-to-module callback.",
+      "cleanup": "Reap only the owned child after its last syscall and the private vector are both retired; no child is created while this gate is unproven.",
+      "binding_status": "proven",
+      "runtime_owner": "CHILD",
+      "kernel_callbacks": [],
+      "reason": "private-vector fork lifetime unproven"
+    },
+    {
+      "id": "kabi.offset.thread.td_kstack",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_lifecycle.c:lifecycle_copy_prepare (stack containment predicate only; no cpu_copy_thread call)",
+      "binding": {
+        "id": "kabi.offset.thread.td_kstack",
+        "offset": 1136
+      },
+      "execution": "live_object",
+      "invariant": "Actual live RSP, saved syscall frame and aligned PCB belong to this bounded stack allocation.",
+      "setup": "Borrow GS-identified invoking thread; proc reads additionally verify independent user getpid. Never allocate or mutate a process/thread.",
+      "cleanup": "No borrowed object is freed. Balance critical_enter/exit or proc mutex if used; release every vmspace_acquire_ref reference.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_THREAD_TD_KSTACK",
+      "supporting_bindings": [
+        "kabi.offset.pcb.pcb_onfault",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_frame",
+        "kabi.offset.thread.td_kstack_pages",
+        "kabi.offset.thread.td_pcb",
+        "kabi.size.trapframe",
+        "loader.PAGE_SIZE"
+      ]
+    },
+    {
+      "id": "kabi.offset.thread.td_kstack_pages",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_lifecycle.c:lifecycle_copy_prepare (stack containment predicate only; no cpu_copy_thread call)",
+      "binding": {
+        "id": "kabi.offset.thread.td_kstack_pages",
+        "offset": 1144
+      },
+      "execution": "live_object",
+      "invariant": "Actual live RSP/frame/PCB fit the extent implied by independent stack base and this page count.",
+      "setup": "Borrow GS-identified invoking thread; proc reads additionally verify independent user getpid. Never allocate or mutate a process/thread.",
+      "cleanup": "No borrowed object is freed. Balance critical_enter/exit or proc mutex if used; release every vmspace_acquire_ref reference.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_THREAD_TD_KSTACK_PAGES",
+      "supporting_bindings": [
+        "kabi.offset.pcb.pcb_onfault",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_frame",
+        "kabi.offset.thread.td_kstack",
+        "kabi.offset.thread.td_pcb",
+        "kabi.size.trapframe",
+        "loader.PAGE_SIZE"
+      ]
+    },
+    {
+      "id": "kabi.offset.thread.td_lock",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.thread.td_lock",
+        "offset": 0
+      },
+      "execution": "live_object",
+      "invariant": "Current thread lock points to initialized native mutex metadata and valid owner/unowned state.",
+      "setup": "Borrow GS-identified invoking thread; proc reads additionally verify independent user getpid. Never allocate or mutate a process/thread.",
+      "cleanup": "No borrowed object is freed. Balance critical_enter/exit or proc mutex if used; release every vmspace_acquire_ref reference.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_THREAD_TD_LOCK",
+      "supporting_bindings": [
+        "helpers.lock_object.lo_flags",
+        "helpers.lock_object.lo_name",
+        "kabi.offset.mtx.lock_object",
+        "kabi.offset.mtx.mtx_lock",
+        "kabi.offset.pcpu.pc_curthread"
+      ]
+    },
+    {
+      "id": "kabi.offset.thread.td_name",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.thread.td_name",
+        "offset": 660
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "The live td_name exactly matches the independently queried name of the same invoking user thread.",
+      "setup": "Prove target user thread-name set/query ABI, save the invoking thread name, install a distinct at-most-31-byte name, query it independently, and carry exact bytes in a versioned copyin witness before syscall504.",
+      "cleanup": "Restore the exact original name on success and every error before releasing the user-owned thread.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "runtime witness prerequisite: runtime_thread_name",
+      "witness_prerequisite": {
+        "name": "runtime_thread_name",
+        "setup": "Prove target user thread-name set/query ABI, save the invoking thread name, install a distinct at-most-31-byte name, query it independently, and carry exact bytes in a versioned copyin witness before syscall504.",
+        "expected": "The live td_name exactly matches the independently queried name of the same invoking user thread.",
+        "cleanup": "Restore the exact original name on success and every error before releasing the user-owned thread."
+      }
+    },
+    {
+      "id": "kabi.offset.thread.td_oncpu",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_layout_live_semantics; IFACE_SHARED_CPU_ID",
+      "binding": {
+        "id": "kabi.offset.thread.td_oncpu",
+        "offset": 1316
+      },
+      "execution": "live_object",
+      "invariant": "Balanced critical_enter/exit: this CPU ID equals independent GS CPU ID and thread identity.",
+      "setup": "Borrow GS-identified invoking thread; proc reads additionally verify independent user getpid. Never allocate or mutate a process/thread.",
+      "cleanup": "No borrowed object is freed. Balance critical_enter/exit or proc mutex if used; release every vmspace_acquire_ref reference.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_THREAD_TD_ONCPU",
+      "supporting_bindings": [
+        "kabi.offset.pcpu.pc_cpuid",
+        "kabi.offset.pcpu.pc_curthread",
+        "kimports.critical_enter",
+        "kimports.critical_exit"
+      ]
+    },
+    {
+      "id": "kabi.offset.thread.td_pcb",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_lifecycle.c:lifecycle_copy_prepare (stack containment predicate only; no cpu_copy_thread call)",
+      "binding": {
+        "id": "kabi.offset.thread.td_pcb",
+        "offset": 1016
+      },
+      "execution": "live_object",
+      "invariant": "Current-thread stack contains the aligned PCB and saved syscall frame in constructor order.",
+      "setup": "Borrow GS-identified invoking thread; proc reads additionally verify independent user getpid. Never allocate or mutate a process/thread.",
+      "cleanup": "No borrowed object is freed. Balance critical_enter/exit or proc mutex if used; release every vmspace_acquire_ref reference.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_THREAD_TD_PCB",
+      "supporting_bindings": [
+        "kabi.offset.pcb.pcb_onfault",
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.thread.td_frame",
+        "kabi.offset.thread.td_kstack",
+        "kabi.offset.thread.td_kstack_pages",
+        "kabi.size.trapframe",
+        "loader.PAGE_SIZE"
+      ]
+    },
+    {
+      "id": "kabi.offset.thread.td_pflags",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.thread.td_pflags",
+        "offset": 236
+      },
+      "execution": "live_object",
+      "invariant": "Independent user-mode syscall origin excludes the constructor-set TDP_KTHREAD bit.",
+      "setup": "Borrow GS-identified invoking thread; proc reads additionally verify independent user getpid. Never allocate or mutate a process/thread.",
+      "cleanup": "No borrowed object is freed. Balance critical_enter/exit or proc mutex if used; release every vmspace_acquire_ref reference.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_THREAD_TD_PFLAGS",
+      "supporting_bindings": [
+        "helpers.thread.td_pflags_kthread_mask",
+        "kabi.offset.pcpu.pc_curthread"
+      ]
+    },
+    {
+      "id": "kabi.offset.thread.td_rb_inact",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.thread.td_rb_inact",
+        "offset": 1000
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Live td_rb_list/td_rbp_list/td_rb_inact equal distinct independent user registrations.",
+      "setup": "Prove a query for all existing registrations; save them. Syscall454 opcode27 with size24 and user struct {uintptr normal,private,inactive;} installs distinct owned empty lists. Existing raw0x3c4c40 is SET ONLY, not the missing query.",
+      "cleanup": "Restore exact prior registrations before freeing lists; do not run until query/restore is proven.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "runtime witness prerequisite: umtx_robust_list_set_query_restore",
+      "witness_prerequisite": {
+        "name": "umtx_robust_list_set_query_restore",
+        "setup": "Prove a query for all existing registrations; save them. Syscall454 opcode27 with size24 and user struct {uintptr normal,private,inactive;} installs distinct owned empty lists. Existing raw0x3c4c40 is SET ONLY, not the missing query.",
+        "expected": "Live td_rb_list/td_rbp_list/td_rb_inact equal distinct independent user registrations.",
+        "cleanup": "Restore exact prior registrations before freeing lists; do not run until query/restore is proven."
+      }
+    },
+    {
+      "id": "kabi.offset.thread.td_rb_list",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.thread.td_rb_list",
+        "offset": 984
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Live td_rb_list/td_rbp_list/td_rb_inact equal distinct independent user registrations.",
+      "setup": "Prove a query for all existing registrations; save them. Syscall454 opcode27 with size24 and user struct {uintptr normal,private,inactive;} installs distinct owned empty lists. Existing raw0x3c4c40 is SET ONLY, not the missing query.",
+      "cleanup": "Restore exact prior registrations before freeing lists; do not run until query/restore is proven.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "runtime witness prerequisite: umtx_robust_list_set_query_restore",
+      "witness_prerequisite": {
+        "name": "umtx_robust_list_set_query_restore",
+        "setup": "Prove a query for all existing registrations; save them. Syscall454 opcode27 with size24 and user struct {uintptr normal,private,inactive;} installs distinct owned empty lists. Existing raw0x3c4c40 is SET ONLY, not the missing query.",
+        "expected": "Live td_rb_list/td_rbp_list/td_rb_inact equal distinct independent user registrations.",
+        "cleanup": "Restore exact prior registrations before freeing lists; do not run until query/restore is proven."
+      }
+    },
+    {
+      "id": "kabi.offset.thread.td_rbp_list",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.thread.td_rbp_list",
+        "offset": 992
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Live td_rb_list/td_rbp_list/td_rb_inact equal distinct independent user registrations.",
+      "setup": "Prove a query for all existing registrations; save them. Syscall454 opcode27 with size24 and user struct {uintptr normal,private,inactive;} installs distinct owned empty lists. Existing raw0x3c4c40 is SET ONLY, not the missing query.",
+      "cleanup": "Restore exact prior registrations before freeing lists; do not run until query/restore is proven.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "runtime witness prerequisite: umtx_robust_list_set_query_restore",
+      "witness_prerequisite": {
+        "name": "umtx_robust_list_set_query_restore",
+        "setup": "Prove a query for all existing registrations; save them. Syscall454 opcode27 with size24 and user struct {uintptr normal,private,inactive;} installs distinct owned empty lists. Existing raw0x3c4c40 is SET ONLY, not the missing query.",
+        "expected": "Live td_rb_list/td_rbp_list/td_rb_inact equal distinct independent user registrations.",
+        "cleanup": "Restore exact prior registrations before freeing lists; do not run until query/restore is proven."
+      }
+    },
+    {
+      "id": "kabi.offset.thread.td_retval",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.thread.td_retval",
+        "offset": 1032
+      },
+      "execution": "live_object",
+      "invariant": "Native fetch initializes retval0=0 and retval1 to independent user RDX catalog index.",
+      "setup": "Borrow GS-identified invoking thread; proc reads additionally verify independent user getpid. Never allocate or mutate a process/thread.",
+      "cleanup": "No borrowed object is freed. Balance critical_enter/exit or proc mutex if used; release every vmspace_acquire_ref reference.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_THREAD_TD_RETVAL",
+      "supporting_bindings": [
+        "kabi.offset.pcpu.pc_curthread"
+      ]
+    },
+    {
+      "id": "kabi.offset.thread.td_siglist",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.thread.td_siglist",
+        "offset": 160
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Thread pending bitset contains independently queried blocked SIGUSR1.",
+      "setup": "Save mask, block SIGUSR1, target this same thread with one SIGUSR1, query pending signals before syscall504.",
+      "cleanup": "Consume only the test signal with bounded native wait; restore mask. Prove user ABIs first.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "runtime witness prerequisite: thread_pending_signal_query_restore",
+      "witness_prerequisite": {
+        "name": "thread_pending_signal_query_restore",
+        "setup": "Save mask, block SIGUSR1, target this same thread with one SIGUSR1, query pending signals before syscall504.",
+        "expected": "Thread pending bitset contains independently queried blocked SIGUSR1.",
+        "cleanup": "Consume only the test signal with bounded native wait; restore mask. Prove user ABIs first."
+      }
+    },
+    {
+      "id": "kabi.offset.thread.td_sigmask",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.thread.td_sigmask",
+        "offset": 944
+      },
+      "execution": "live_object",
+      "invariant": "The complete live 128-bit td_sigmask equals the independently queried user signal mask after blocking SIGUSR1.",
+      "setup": "Runtime saves the calling thread's full sigset_t, blocks SIGUSR1, independently queries sigprocmask, and passes the checked versioned witness via target copyin.",
+      "cleanup": "Runtime restores the complete original mask after syscall504 on both success and failure; no signal is queued.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_THREAD_TD_SIGMASK",
+      "witnesses": [
+        "sigprocmask_set_query_restore"
+      ],
+      "supporting_bindings": [
+        "kabi.offset.pcpu.pc_curthread",
+        "kimports.copyin"
+      ]
+    },
+    {
+      "id": "kabi.offset.thread.td_startcopy",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.thread.td_startcopy",
+        "offset": 944
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Compare real fork-child td_startcopy zero/copy-range effects with an independently captured parent/child observation, not two reads of the surveyed address.",
+      "setup": "Enter syscall504 from an owned fork child after private p_sysent vector inheritance/publication is proven; do not install a kernel-to-module callback.",
+      "cleanup": "Reap only the owned child after its last syscall and the private vector are both retired; no child is created while this gate is unproven.",
+      "binding_status": "proven",
+      "runtime_owner": "CHILD",
+      "kernel_callbacks": [],
+      "reason": "private-vector fork lifetime unproven"
+    },
+    {
+      "id": "kabi.offset.thread.td_startzero",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.thread.td_startzero",
+        "offset": 228
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Compare real fork-child td_startzero zero/copy-range effects with an independently captured parent/child observation, not two reads of the surveyed address.",
+      "setup": "Enter syscall504 from an owned fork child after private p_sysent vector inheritance/publication is proven; do not install a kernel-to-module callback.",
+      "cleanup": "Reap only the owned child after its last syscall and the private vector are both retired; no child is created while this gate is unproven.",
+      "binding_status": "proven",
+      "runtime_owner": "CHILD",
+      "kernel_callbacks": [],
+      "reason": "private-vector fork lifetime unproven"
+    },
+    {
+      "id": "kabi.offset.thread.td_state",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.thread.td_state",
+        "offset": 1024
+      },
+      "execution": "live_object",
+      "invariant": "Actual execution on current GS thread requires running state4 (scheduler raw0x6bd151).",
+      "setup": "Borrow GS-identified invoking thread; proc reads additionally verify independent user getpid. Never allocate or mutate a process/thread.",
+      "cleanup": "No borrowed object is freed. Balance critical_enter/exit or proc mutex if used; release every vmspace_acquire_ref reference.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_THREAD_TD_STATE",
+      "supporting_bindings": [
+        "helpers.thread.running_state",
+        "kabi.offset.pcpu.pc_curthread"
+      ]
+    },
+    {
+      "id": "kabi.offset.thread.td_tid",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.thread.td_tid",
+        "offset": 156
+      },
+      "execution": "live_object",
+      "invariant": "The invoking thread's live td_tid equals the independently queried positive user thr_self syscall432 TID.",
+      "setup": "Runtime queries thr_self immediately before syscall504 and passes a versioned, index-checked TID witness; kernel copies it with target copyin.",
+      "cleanup": "Read-only; runtime keeps the invoking thread alive through the result.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_THREAD_TD_TID",
+      "witnesses": [
+        "thr_self_tid"
+      ],
+      "supporting_bindings": [
+        "helpers.runtime_thr_self_tid",
+        "kabi.offset.pcpu.pc_curthread",
+        "kimports.copyin"
+      ]
+    },
+    {
+      "id": "kabi.offset.thread.td_ucred",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.thread.td_ucred",
+        "offset": 320
+      },
+      "execution": "live_object",
+      "invariant": "Live syscall thread and getpid-identified process independently share a nonnull credential.",
+      "setup": "Borrow GS-identified invoking thread; proc reads additionally verify independent user getpid. Never allocate or mutate a process/thread.",
+      "cleanup": "No borrowed object is freed. Balance critical_enter/exit or proc mutex if used; release every vmspace_acquire_ref reference.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "macro": "PS5_CASE_THREAD_TD_UCRED",
+      "supporting_bindings": [
+        "kabi.offset.pcpu.pc_curthread",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.proc.p_ucred",
+        "kabi.offset.thread.td_proc"
+      ]
+    },
+    {
+      "id": "kabi.offset.thread.td_uticks",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.thread.td_uticks",
+        "offset": 588
+      },
+      "execution": "NOT_IMPLEMENTED",
+      "invariant": "Live td_uticks agrees with independent accounting interval and proven tick-frequency rounding.",
+      "setup": "Query native per-thread user CPU accounting before/after bounded user computation, then enter syscall504.",
+      "cleanup": "No accounting mutation; release user fixture resources.",
+      "binding_status": "proven",
+      "runtime_owner": "SELF",
+      "kernel_callbacks": [],
+      "reason": "runtime witness prerequisite: thread_user_ticks_accounting",
+      "witness_prerequisite": {
+        "name": "thread_user_ticks_accounting",
+        "setup": "Query native per-thread user CPU accounting before/after bounded user computation, then enter syscall504.",
+        "expected": "Live td_uticks agrees with independent accounting interval and proven tick-frequency rounding.",
+        "cleanup": "No accounting mutation; release user fixture resources."
+      }
+    }
+  ]
+}

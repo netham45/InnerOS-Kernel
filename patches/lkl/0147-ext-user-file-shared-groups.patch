@@ -1,0 +1,690 @@
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+index 2d23759..444596f 100644
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -1153,12 +1153,25 @@ static long lkl_ext_user_fault_batch_common(struct lkl_external_task *task,
+ 		if (result != 0)
+ 			goto out_cpu;
+ 	}
+-	error = lkl_ext_user_flush_mm(mm);
+-	if (!error)
+-		error = lkl_ext_user_projection_ops->project(
+-			mm->context.ext_user->vmspace, operations, count);
+-	result = error ? lkl_ext_user_fail_mm(mm, error) :
+-		LKL_EXT_USER_RESUME;
++	/*
++	 * A file or shmem fault may publish adjacent PTEs as one native block.
++	 * Rescan each fault window instead of projecting only the requested
++	 * addresses captured above.
++	 */
++	error = 0;
++	for (i = 0; i < count; ++i) {
++		error = lkl_ext_user_project_fault_page(mm, addresses[i]);
++		if (error)
++			break;
++	}
++	if (error == LKL_EXT_USER_PFN_OUTSIDE_RAM &&
++	    !mm->context.ext_user->failed)
++		result = lkl_ext_user_fault_signal(task, SIGBUS, BUS_ADRERR,
++			addresses[i], error_codes[i]);
++	else if (error && !mm->context.ext_user->failed)
++		result = lkl_ext_user_fail_mm(mm, error);
++	else
++		result = error ? error : LKL_EXT_USER_RESUME;
+ out_cpu:
+ 	lkl_ext_user_end(task);
+ 	if (result == LKL_EXT_USER_RESUME)
+diff --git a/mm/filemap.c b/mm/filemap.c
+index 56fa431..c82bada 100644
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -60,6 +60,9 @@
+ #include <linux/buffer_head.h> /* for try_to_free_buffers */
+ 
+ #include <asm/mman.h>
++#ifdef CONFIG_LKL_EXT_USER
++#include <asm/ext_user_mm.h>
++#endif
+ 
+ #include "swap.h"
+ 
+@@ -1878,6 +1881,71 @@ out:
+  *
+  * Return: The found folio or an ERR_PTR() otherwise.
+  */
++#ifdef CONFIG_LKL_EXT_USER
++#define LKL_EXT_USER_FILE_ORDER	2
++#define LKL_EXT_USER_FILE_PAGES	(1U << LKL_EXT_USER_FILE_ORDER)
++
++/*
++ * Insert four ordinary page-cache folios from one order-2 allocation.  File
++ * systems continue to see base folios (ext4's read path rejects large
++ * folios), while external-user shared mappings get a contiguous host block.
++ */
++static struct folio *lkl_ext_user_filemap_group(struct address_space *mapping,
++						pgoff_t index,
++						fgf_t fgp_flags, gfp_t gfp)
++{
++	pgoff_t first = round_down(index,
++				  (pgoff_t)LKL_EXT_USER_FILE_PAGES);
++	struct folio *folios[LKL_EXT_USER_FILE_PAGES];
++	struct page *pages;
++	unsigned int inserted = 0;
++	unsigned int target = index - first;
++	unsigned int i;
++	int err;
++
++	if (!current->mm || !lkl_ext_user_mm_managed(current->mm) ||
++	    (fgp_flags & FGP_NOWAIT) ||
++	    mapping_min_folio_order(mapping) != 0 ||
++	    mapping_max_folio_order(mapping) != 0)
++		return NULL;
++
++	pages = alloc_pages(gfp, LKL_EXT_USER_FILE_ORDER);
++	if (!pages)
++		return NULL;
++	split_page(pages, LKL_EXT_USER_FILE_ORDER);
++	for (i = 0; i < LKL_EXT_USER_FILE_PAGES; ++i)
++		folios[i] = page_folio(pages + i);
++
++	for (i = 0; i < LKL_EXT_USER_FILE_PAGES; ++i) {
++		if (fgp_flags & FGP_ACCESSED)
++			__folio_set_referenced(folios[i]);
++		err = filemap_add_folio(mapping, folios[i], first + i, gfp);
++		if (err)
++			goto rollback;
++		inserted++;
++	}
++	for (i = 0; i < LKL_EXT_USER_FILE_PAGES; ++i) {
++		if (i == target) {
++			if (fgp_flags & FGP_FOR_MMAP)
++				folio_unlock(folios[i]);
++			continue;
++		}
++		folio_unlock(folios[i]);
++		folio_put(folios[i]);
++	}
++	return folios[target];
++
++rollback:
++	for (i = 0; i < inserted; ++i) {
++		filemap_remove_folio(folios[i]);
++		folio_unlock(folios[i]);
++		folio_put(folios[i]);
++	}
++	for (; i < LKL_EXT_USER_FILE_PAGES; ++i)
++		folio_put(folios[i]);
++	return NULL;
++}
++#endif
+ struct folio *__filemap_get_folio(struct address_space *mapping, pgoff_t index,
+ 		fgf_t fgp_flags, gfp_t gfp)
+ {
+@@ -1936,6 +2004,12 @@ no_page:
+ 		}
+ 		if (WARN_ON_ONCE(!(fgp_flags & (FGP_LOCK | FGP_FOR_MMAP))))
+ 			fgp_flags |= FGP_LOCK;
++#ifdef CONFIG_LKL_EXT_USER
++		folio = lkl_ext_user_filemap_group(mapping, index,
++						   fgp_flags, gfp);
++		if (folio)
++			goto created;
++#endif
+ 
+ 		if (order > mapping_max_folio_order(mapping))
+ 			order = mapping_max_folio_order(mapping);
+@@ -1974,6 +2048,7 @@ no_page:
+ 		 */
+ 		if (folio && (fgp_flags & FGP_FOR_MMAP))
+ 			folio_unlock(folio);
++created:
+ 	}
+ 
+ 	if (!folio)
+diff --git a/mm/memory.c b/mm/memory.c
+index 6b0e2b5..c26f573 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -5254,6 +5254,149 @@ static vm_fault_t __do_fault(struct vm_fault *vmf)
+ 
+ 	return ret;
+ }
++#ifdef CONFIG_LKL_EXT_USER
++/*
++ * A private file PTE would expose the page-cache allocation, whose adjacent
++ * base pages have no physical-contiguity guarantee.  Snapshot a complete
++ * external-user host block into one anonymous order-2 allocation instead.
++ * The four split base folios retain normal 4 KiB COW and reclaim semantics.
++ */
++static vm_fault_t lkl_ext_user_private_file_group(struct vm_fault *vmf,
++						  bool *handled)
++{
++	struct vm_area_struct *vma = vmf->vma;
++	struct mm_struct *mm = vma->vm_mm;
++	unsigned long size = PAGE_SIZE << LKL_EXT_USER_ANON_ORDER;
++	unsigned long addr = ALIGN_DOWN(vmf->address, size);
++	pgoff_t first_index;
++	struct folio *folios[LKL_EXT_USER_ANON_PAGES] = {};
++	vm_fault_t ret = 0;
++	pte_t entry;
++	vm_fault_t stable;
++	unsigned int index;
++
++	*handled = false;
++	if (!lkl_ext_user_anon_quartets(mm) || !vma->vm_file ||
++	    (vma->vm_flags & (VM_SHARED | VM_MAYSHARE)) ||
++	    userfaultfd_armed(vma) || vma->vm_start > addr ||
++	    vma->vm_end - addr < size)
++		return 0;
++
++	first_index = vma->vm_pgoff + ((addr - vma->vm_start) >> PAGE_SHIFT);
++	if ((loff_t)(first_index + LKL_EXT_USER_ANON_PAGES - 1) <<
++	    PAGE_SHIFT >= i_size_read(file_inode(vma->vm_file)))
++		return 0;
++	if (vmf->flags & FAULT_FLAG_VMA_LOCK) {
++		*handled = true;
++		return VM_FAULT_RETRY;
++	}
++	ret = vmf_can_call_fault(vmf);
++	if (!ret)
++		ret = vmf_anon_prepare(vmf);
++	if (ret) {
++		*handled = true;
++		return ret;
++	}
++	if (lkl_ext_user_alloc_anon_group(vma, addr, folios))
++		return 0;
++	*handled = true;
++
++	for (index = 0; index < LKL_EXT_USER_ANON_PAGES; ++index) {
++		unsigned long page_addr = addr + index * PAGE_SIZE;
++		struct vm_fault source = {
++			.vma = vma,
++			.gfp_mask = vmf->gfp_mask,
++			.pgoff = first_index + index,
++			.address = page_addr,
++			.real_address = page_addr,
++			.flags = vmf->flags,
++			.pmd = vmf->pmd,
++			.pud = vmf->pud,
++			.orig_pte = vmf->orig_pte,
++			.prealloc_pte = vmf->prealloc_pte,
++		};
++		struct folio *source_folio;
++		vm_fault_t source_ret;
++
++		source_ret = __do_fault(&source);
++		vmf->prealloc_pte = source.prealloc_pte;
++		ret |= source_ret;
++		if (unlikely(source_ret & (VM_FAULT_ERROR | VM_FAULT_NOPAGE |
++					   VM_FAULT_RETRY | VM_FAULT_DONE_COW)))
++			goto release;
++		source_folio = page_folio(source.page);
++		if (copy_mc_user_highpage(&folios[index]->page, source.page,
++					  page_addr, vma)) {
++			folio_unlock(source_folio);
++			folio_put(source_folio);
++			ret = VM_FAULT_HWPOISON;
++			goto release;
++		}
++		kmsan_copy_page_meta(&folios[index]->page, source.page);
++		folio_unlock(source_folio);
++		folio_put(source_folio);
++		__folio_mark_uptodate(folios[index]);
++	}
++
++	if (pmd_none(*vmf->pmd)) {
++		if (vmf->prealloc_pte)
++			pmd_install(mm, vmf->pmd, &vmf->prealloc_pte);
++		else if (unlikely(pte_alloc(mm, vmf->pmd))) {
++			ret = VM_FAULT_OOM;
++			goto release;
++		}
++	}
++	vmf->pte = pte_offset_map_lock(mm, vmf->pmd, addr, &vmf->ptl);
++	if (!vmf->pte) {
++		ret = VM_FAULT_NOPAGE;
++		goto release;
++	}
++	if (!pte_range_none(vmf->pte, LKL_EXT_USER_ANON_PAGES)) {
++		if (pte_none(ptep_get(vmf->pte +
++				((vmf->address - addr) >> PAGE_SHIFT)))) {
++			/* Let the ordinary fault fill a hole beside existing PTEs. */
++			*handled = false;
++			ret = 0;
++		} else {
++			update_mmu_tlb_range(vma, addr, vmf->pte,
++					     LKL_EXT_USER_ANON_PAGES);
++			ret = VM_FAULT_NOPAGE;
++		}
++		goto unlock_release;
++	}
++	stable = check_stable_address_space(mm);
++	if (stable) {
++		ret = stable;
++		goto unlock_release;
++	}
++
++	entry = pte_sw_mkyoung(mk_pte(&folios[0]->page, vma->vm_page_prot));
++	if (vma->vm_flags & VM_WRITE)
++		entry = pte_mkwrite(pte_mkdirty(entry), vma);
++	add_mm_counter(mm, MM_ANONPAGES, LKL_EXT_USER_ANON_PAGES);
++	for (index = 0; index < LKL_EXT_USER_ANON_PAGES; ++index) {
++		unsigned long page_addr = addr + index * PAGE_SIZE;
++
++		folio_add_new_anon_rmap(folios[index], vma, page_addr,
++				       RMAP_EXCLUSIVE);
++		folio_add_lru_vma(folios[index], vma);
++	}
++	set_ptes(mm, addr, vmf->pte, entry, LKL_EXT_USER_ANON_PAGES);
++	update_mmu_cache_range(vmf, vma, addr, vmf->pte,
++			       LKL_EXT_USER_ANON_PAGES);
++	pte_unmap_unlock(vmf->pte, vmf->ptl);
++	vmf->pte = NULL;
++	return ret;
++
++unlock_release:
++	pte_unmap_unlock(vmf->pte, vmf->ptl);
++	vmf->pte = NULL;
++release:
++	for (index = 0; index < LKL_EXT_USER_ANON_PAGES; ++index)
++		folio_put(folios[index]);
++	return ret;
++}
++#endif
+ 
+ #ifdef CONFIG_TRANSPARENT_HUGEPAGE
+ static void deposit_prealloc_pte(struct vm_fault *vmf)
+@@ -5400,6 +5536,130 @@ static bool vmf_pte_changed(struct vm_fault *vmf)
+ 	return !pte_none(ptep_get(vmf->pte));
+ }
+ 
++#ifdef CONFIG_LKL_EXT_USER
++/*
++ * Managed shmem keeps each Linux page as a base folio, but allocates four
++ * adjacent folios together.  A fault must publish that complete physical run
++ * under one PTE lock; mapping only the faulting folio would leave a MIXED
++ * native block even though the page cache already contains the whole group.
++ */
++static vm_fault_t lkl_ext_user_finish_shmem_group(struct vm_fault *vmf,
++						  struct folio *fault_folio,
++						  bool *handled)
++{
++	struct vm_area_struct *vma = vmf->vma;
++	struct address_space *mapping;
++	struct folio *folios[LKL_EXT_USER_ANON_PAGES] = {};
++	bool group_locked = false;
++	unsigned long size = PAGE_SIZE << LKL_EXT_USER_ANON_ORDER;
++	unsigned long addr = ALIGN_DOWN(vmf->address, size);
++	pgoff_t first;
++	unsigned int target;
++	pte_t *pte;
++	unsigned int i;
++	vm_fault_t ret = 0;
++
++	*handled = false;
++	if (!lkl_ext_user_anon_quartets(vma->vm_mm) ||
++	    !vma_is_shmem(vma) || !vma->vm_file ||
++	    folio_nr_pages(fault_folio) != 1 ||
++	    userfaultfd_armed(vma) || vma->vm_start > addr ||
++	    vma->vm_end - addr < size ||
++	    pte_index(addr) + LKL_EXT_USER_ANON_PAGES > PTRS_PER_PTE)
++		return 0;
++
++	mapping = vma->vm_file->f_mapping;
++	first = vma->vm_pgoff + ((addr - vma->vm_start) >> PAGE_SHIFT);
++	target = (vmf->address - addr) >> PAGE_SHIFT;
++	for (i = 0; i < LKL_EXT_USER_ANON_PAGES; ++i) {
++		folios[i] = filemap_get_folio(mapping, first + i);
++		if (IS_ERR(folios[i])) {
++			folios[i] = NULL;
++			goto release;
++		}
++	}
++	if (folios[target] != fault_folio)
++		goto release;
++
++	/*
++	 * The fault folio may be any slot in the group.  Drop its lock, then
++	 * reacquire every folio in index order so concurrent faults cannot
++	 * deadlock while each holds a different target slot.
++	 */
++	folio_unlock(fault_folio);
++	for (i = 0; i < LKL_EXT_USER_ANON_PAGES; ++i)
++		folio_lock(folios[i]);
++	group_locked = true;
++	for (i = 0; i < LKL_EXT_USER_ANON_PAGES; ++i) {
++		if (folio_nr_pages(folios[i]) != 1 ||
++		    folios[i]->mapping != mapping ||
++		    folios[i]->index != first + i ||
++		    !folio_test_uptodate(folios[i]) ||
++		    PageHWPoison(&folios[i]->page))
++			goto retry;
++	}
++	if (page_to_pfn(&folios[0]->page) &
++	    (LKL_EXT_USER_ANON_PAGES - 1))
++		goto release;
++	for (i = 1; i < LKL_EXT_USER_ANON_PAGES; ++i) {
++		if (page_to_pfn(&folios[i]->page) !=
++		    page_to_pfn(&folios[0]->page) + i)
++			goto release;
++	}
++
++	pte = pte_offset_map_lock(vma->vm_mm, vmf->pmd, addr, &vmf->ptl);
++	if (!pte)
++		goto release;
++	vmf->pte = pte;
++	*handled = true;
++	if (!pte_range_none(pte, LKL_EXT_USER_ANON_PAGES)) {
++		if (pte_none(ptep_get(pte + target))) {
++			/* Keep the fault folio locked for ordinary finish_fault(). */
++			*handled = false;
++			ret = 0;
++		} else {
++			update_mmu_tlb_range(vma, addr, pte,
++					     LKL_EXT_USER_ANON_PAGES);
++			ret = VM_FAULT_NOPAGE;
++		}
++		goto unlock;
++	}
++
++	if (vmf->flags & FAULT_FLAG_WRITE) {
++		for (i = 0; i < LKL_EXT_USER_ANON_PAGES; ++i)
++			folio_mark_dirty(folios[i]);
++	}
++	for (i = 0; i < LKL_EXT_USER_ANON_PAGES; ++i) {
++		vmf->pte = pte + i;
++		set_pte_range(vmf, folios[i], &folios[i]->page, 1,
++			      addr + i * PAGE_SIZE);
++	}
++	add_mm_counter(vma->vm_mm, mm_counter_file(folios[0]),
++		       LKL_EXT_USER_ANON_PAGES);
++	vmf->pte = pte;
++
++unlock:
++	pte_unmap_unlock(pte, vmf->ptl);
++	vmf->pte = NULL;
++	if (!*handled)
++		goto release;
++retry:
++	if (group_locked && !*handled) {
++		*handled = true;
++		ret = VM_FAULT_NOPAGE;
++	}
++release:
++	for (i = 0; i < LKL_EXT_USER_ANON_PAGES; ++i) {
++		if (group_locked && i != target)
++			folio_unlock(folios[i]);
++		if (folios[i] && (ret || !*handled || i == target))
++			folio_put(folios[i]);
++	}
++	return ret;
++}
++#endif
++
++
+ /**
+  * finish_fault - finish page fault once we have prepared the page to fault
+  *
+@@ -5423,8 +5675,12 @@ vm_fault_t finish_fault(struct vm_fault *vmf)
+ 	vm_fault_t ret;
+ 	bool is_cow = (vmf->flags & FAULT_FLAG_WRITE) &&
+ 		      !(vma->vm_flags & VM_SHARED);
++	bool map_full_folio = vma_is_anon_shmem(vma);
+ 	int type, nr_pages;
+ 	unsigned long addr = vmf->address;
++#ifdef CONFIG_LKL_EXT_USER
++	bool handled;
++#endif
+ 
+ 	/* Did we COW the page? */
+ 	if (is_cow)
+@@ -5457,13 +5713,26 @@ vm_fault_t finish_fault(struct vm_fault *vmf)
+ 
+ 	folio = page_folio(page);
+ 	nr_pages = folio_nr_pages(folio);
++#ifdef CONFIG_LKL_EXT_USER
++	if (!is_cow && folio_nr_pages(folio) == 1) {
++		ret = lkl_ext_user_finish_shmem_group(vmf, folio, &handled);
++		if (handled)
++			return ret;
++	}
++#endif
++
+ 
++#ifdef CONFIG_LKL_EXT_USER
++	if (lkl_ext_user_anon_quartets(vma->vm_mm) && vma_is_shmem(vma) &&
++	    folio_nr_pages(folio) == LKL_EXT_USER_ANON_PAGES)
++		map_full_folio = true;
++#endif
+ 	/*
+ 	 * Using per-page fault to maintain the uffd semantics, and same
+ 	 * approach also applies to non-anonymous-shmem faults to avoid
+ 	 * inflating the RSS of the process.
+ 	 */
+-	if (!vma_is_anon_shmem(vma) || unlikely(userfaultfd_armed(vma))) {
++	if (!map_full_folio || unlikely(userfaultfd_armed(vma))) {
+ 		nr_pages = 1;
+ 	} else if (nr_pages > 1) {
+ 		pgoff_t idx = folio_page_idx(folio, page);
+@@ -5625,6 +5894,13 @@ static vm_fault_t do_read_fault(struct vm_fault *vmf)
+ {
+ 	vm_fault_t ret = 0;
+ 	struct folio *folio;
++#ifdef CONFIG_LKL_EXT_USER
++	bool handled;
++
++	ret = lkl_ext_user_private_file_group(vmf, &handled);
++	if (handled)
++		return ret;
++#endif
+ 
+ 	/*
+ 	 * Let's call ->map_pages() first and use ->fault() as fallback
+@@ -5658,6 +5934,13 @@ static vm_fault_t do_cow_fault(struct vm_fault *vmf)
+ 	struct vm_area_struct *vma = vmf->vma;
+ 	struct folio *folio;
+ 	vm_fault_t ret;
++#ifdef CONFIG_LKL_EXT_USER
++	bool handled;
++
++	ret = lkl_ext_user_private_file_group(vmf, &handled);
++	if (handled)
++		return ret;
++#endif
+ 
+ 	ret = vmf_can_call_fault(vmf);
+ 	if (!ret)
+diff --git a/mm/shmem.c b/mm/shmem.c
+index 568bb29..200e7b2 100644
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -82,6 +82,9 @@ static struct vfsmount *shm_mnt __ro_after_init;
+ #include <linux/rcupdate_wait.h>
+ 
+ #include <linux/uaccess.h>
++#ifdef CONFIG_LKL_EXT_USER
++#include <asm/ext_user_mm.h>
++#endif
+ 
+ #include "internal.h"
+ 
+@@ -1772,6 +1775,121 @@ static struct folio *shmem_alloc_folio(gfp_t gfp, int order,
+ 	return folio;
+ }
+ 
++#ifdef CONFIG_LKL_EXT_USER
++#define LKL_EXT_USER_SHMEM_ORDER	2
++#define LKL_EXT_USER_SHMEM_PAGES	(1U << LKL_EXT_USER_SHMEM_ORDER)
++
++static bool lkl_ext_user_shmem_group(struct vm_fault *vmf,
++				     struct mm_struct *fault_mm,
++				     struct address_space *mapping,
++				     pgoff_t index)
++{
++	struct mm_struct *mm = fault_mm ? fault_mm : current->mm;
++	pgoff_t first = round_down(index,
++				  (pgoff_t)LKL_EXT_USER_SHMEM_PAGES);
++	pgoff_t last = first + LKL_EXT_USER_SHMEM_PAGES - 1;
++	pgoff_t found = first;
++
++	if (!mm || !lkl_ext_user_mm_managed(mm))
++		return false;
++	if (vmf) {
++		struct vm_area_struct *vma = vmf->vma;
++		unsigned long size = PAGE_SIZE << LKL_EXT_USER_SHMEM_ORDER;
++		unsigned long addr = ALIGN_DOWN(vmf->address, size);
++
++		if (userfaultfd_armed(vma) || vma->vm_start > addr ||
++		    vma->vm_end - addr < size)
++			return false;
++	}
++	return !xa_find(&mapping->i_pages, &found, last, XA_PRESENT);
++}
++
++/*
++ * Shmem must retain base folios: callers which punch, swap, or truncate a
++ * single 4 KiB page must not depend on large-folio splitting.  Allocate the
++ * four folios from one order-2 run, initialize and charge every folio before
++ * publishing any of them, then keep the non-target folios solely through
++ * their page-cache references.
++ */
++static struct folio *lkl_ext_user_shmem_alloc_group(gfp_t gfp,
++						    struct inode *inode,
++						    pgoff_t index,
++						    struct mm_struct *fault_mm)
++{
++	struct address_space *mapping = inode->i_mapping;
++	struct shmem_inode_info *info = SHMEM_I(inode);
++	pgoff_t first = round_down(index,
++				  (pgoff_t)LKL_EXT_USER_SHMEM_PAGES);
++	struct folio *folios[LKL_EXT_USER_SHMEM_PAGES];
++	struct mempolicy *mpol;
++	struct page *pages;
++	pgoff_t ilx;
++	unsigned int inserted = 0;
++	unsigned int target = index - first;
++	unsigned int i;
++	int error;
++
++	mpol = shmem_get_pgoff_policy(info, first,
++				     LKL_EXT_USER_SHMEM_ORDER, &ilx);
++	pages = alloc_pages_mpol(gfp, LKL_EXT_USER_SHMEM_ORDER, mpol, ilx,
++				numa_node_id());
++	mpol_cond_put(mpol);
++	if (!pages)
++		return ERR_PTR(-ENOMEM);
++	split_page(pages, LKL_EXT_USER_SHMEM_ORDER);
++
++	for (i = 0; i < LKL_EXT_USER_SHMEM_PAGES; ++i) {
++		folios[i] = page_folio(pages + i);
++		__folio_set_locked(folios[i]);
++		__folio_set_swapbacked(folios[i]);
++	}
++	for (i = 0; i < LKL_EXT_USER_SHMEM_PAGES; ++i) {
++		error = mem_cgroup_charge(folios[i], fault_mm,
++					 gfp & GFP_RECLAIM_MASK);
++		if (error)
++			goto release;
++		clear_highpage(&folios[i]->page);
++		flush_dcache_folio(folios[i]);
++		folio_mark_uptodate(folios[i]);
++	}
++
++	error = shmem_inode_acct_blocks(inode, LKL_EXT_USER_SHMEM_PAGES);
++	if (error)
++		goto release;
++	for (i = 0; i < LKL_EXT_USER_SHMEM_PAGES; ++i) {
++		error = shmem_add_to_page_cache(folios[i], mapping, first + i,
++						NULL, gfp & GFP_RECLAIM_MASK);
++		if (error)
++			goto rollback;
++		inserted++;
++	}
++
++	shmem_recalc_inode(inode, LKL_EXT_USER_SHMEM_PAGES, 0);
++	for (i = 0; i < LKL_EXT_USER_SHMEM_PAGES; ++i) {
++		folio_add_lru(folios[i]);
++		if (i == target)
++			continue;
++		folio_unlock(folios[i]);
++		folio_put(folios[i]);
++	}
++	return folios[target];
++
++rollback:
++	while (inserted > 0)
++		filemap_remove_folio(folios[--inserted]);
++	shmem_inode_unacct_blocks(inode, LKL_EXT_USER_SHMEM_PAGES);
++release:
++	for (i = 0; i < LKL_EXT_USER_SHMEM_PAGES; ++i) {
++		folio_unlock(folios[i]);
++		folio_put(folios[i]);
++	}
++	if (xa_find(&mapping->i_pages, &first,
++		    first + LKL_EXT_USER_SHMEM_PAGES - 1, XA_PRESENT))
++		error = -EEXIST;
++	return ERR_PTR(error);
++}
++
++#endif
+ static struct folio *shmem_alloc_and_add_folio(struct vm_fault *vmf,
+ 		gfp_t gfp, struct inode *inode, pgoff_t index,
+ 		struct mm_struct *fault_mm, unsigned long orders)
+@@ -1783,6 +1901,12 @@ static struct folio *shmem_alloc_and_add_folio(struct vm_fault *vmf,
+ 	long pages;
+ 	int error, order;
+ 
++#ifdef CONFIG_LKL_EXT_USER
++	if (orders == BIT(LKL_EXT_USER_SHMEM_ORDER) &&
++	    lkl_ext_user_shmem_group(vmf, fault_mm, mapping, index))
++		return lkl_ext_user_shmem_alloc_group(gfp, inode, index,
++						      fault_mm);
++#endif
+ 	if (!IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE))
+ 		orders = 0;
+ 
+@@ -1798,8 +1922,10 @@ static struct folio *shmem_alloc_and_add_folio(struct vm_fault *vmf,
+ 			if (folio)
+ 				goto allocated;
+ 
++#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+ 			if (pages == HPAGE_PMD_NR)
+ 				count_vm_event(THP_FILE_FALLBACK);
++#endif
+ 			count_mthp_stat(order, MTHP_STAT_SHMEM_FALLBACK);
+ 			order = next_order(&suitable_orders, order);
+ 		}
+@@ -1821,10 +1947,12 @@ allocated:
+ 				index + pages - 1, XA_PRESENT)) {
+ 			error = -EEXIST;
+ 		} else if (pages > 1) {
++#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+ 			if (pages == HPAGE_PMD_NR) {
+ 				count_vm_event(THP_FILE_FALLBACK);
+ 				count_vm_event(THP_FILE_FALLBACK_CHARGE);
+ 			}
++#endif
+ 			count_mthp_stat(folio_order(folio), MTHP_STAT_SHMEM_FALLBACK);
+ 			count_mthp_stat(folio_order(folio), MTHP_STAT_SHMEM_FALLBACK_CHARGE);
+ 		}
+@@ -2310,10 +2438,18 @@ repeat:
+ 
+ 	/* Find hugepage orders that are allowed for anonymous shmem and tmpfs. */
+ 	orders = shmem_allowable_huge_orders(inode, vma, index, write_end, false);
++#ifdef CONFIG_LKL_EXT_USER
++	if (lkl_ext_user_shmem_group(vmf, fault_mm, inode->i_mapping, index))
++		orders = BIT(LKL_EXT_USER_SHMEM_ORDER);
++#endif
+ 	if (orders > 0) {
+ 		gfp_t huge_gfp;
+ 
+-		huge_gfp = vma_thp_gfp_mask(vma);
++#ifdef CONFIG_TRANSPARENT_HUGEPAGE
++		huge_gfp = vma ? vma_thp_gfp_mask(vma) : gfp;
++#else
++		huge_gfp = gfp;
++#endif
+ 		huge_gfp = limit_gfp_mask(huge_gfp, gfp);
+ 		folio = shmem_alloc_and_add_folio(vmf, huge_gfp,
+ 				inode, index, fault_mm, orders);

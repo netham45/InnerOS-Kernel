@@ -1,0 +1,179 @@
+diff --git a/arch/lkl/kernel/external_tasks.c b/arch/lkl/kernel/external_tasks.c
+--- a/arch/lkl/kernel/external_tasks.c
++++ b/arch/lkl/kernel/external_tasks.c
+@@ -6138,6 +6138,12 @@
+ 		request->address, &completion->transaction.instruction);
+ 	if (error)
+ 		goto out;
++	/* The child has no native projection yet. Populate its RIP block before
++	 * the host validates and redirects its stopped runner image. */
++	error = lkl_ext_user_project_page_mm_cpu_held(child_task->mm,
++		request->address);
++	if (error)
++		goto out;
+ 	error = lkl_ext_user_set_xstate_task_cpu_held(child_task,
+ 		&request->xstate);
+ 	if (!error) {
+@@ -6498,7 +6504,14 @@
+ 	struct thread_info *ti;
+ 	struct lkl_ext_task_mailbox *mailbox;
+ 
+-	if (!IS_ENABLED(CONFIG_LKL_EXT_USER) || !lkl_ext_task_fibers || !prev)
++	if (!IS_ENABLED(CONFIG_LKL_EXT_USER) || !lkl_ext_task_fibers)
++		return;
++	/* Every mailbox fiber, including the initial task and an idle fatal-exit
++	 * child, must translate user pointers through its managed Linux mm. */
++	if (current_thread_info()->ext_mailbox)
++		current->thread.ext_user_uaccess =
++			lkl_ext_user_mm_managed(current->mm);
++	if (!prev)
+ 		return;
+ 	ti = task_thread_info(prev);
+ 	mailbox = ti->ext_mailbox;
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -6415,6 +6415,20 @@
+ 	mmap_read_unlock(mm);
+ }
+ 
++int lkl_ext_user_project_page_mm_cpu_held(struct mm_struct *mm, u64 address)
++{
++	int error;
++
++	if (!lkl_ext_user_mm_managed(mm) ||
++	    !READ_ONCE(mm->context.ext_user->vmspace))
++		return -EINVAL;
++	error = lkl_ext_user_project_fault_page(mm, address);
++	if (error == LKL_EXT_USER_PFN_OUTSIDE_RAM &&
++	    !mm->context.ext_user->failed)
++		return -EFAULT;
++	return error;
++}
++
+ static int lkl_ext_user_project_page_bound(struct lkl_external_task *handle,
+ 					    u64 address)
+ {
+diff --git a/arch/lkl/include/asm/ext_user.h b/arch/lkl/include/asm/ext_user.h
+--- a/arch/lkl/include/asm/ext_user.h
++++ b/arch/lkl/include/asm/ext_user.h
+@@ -264,6 +264,9 @@
+ u64 lkl_ext_user_uaccess_generation(struct mm_struct *mm);
+ void lkl_ext_user_uaccess_reset(void);
+ int lkl_ext_user_uaccess_profile_snapshot(u64 *bytes, u64 *pages);
++/* Return true and count any attempt to use a raw pointer under a managed mm. */
++bool lkl_ext_user_raw_pointer_forbidden(void);
++u64 lkl_ext_user_uaccess_guard_rejections(void);
+ 
+ /* Cumulative native page-fault service accounting, TSC cycles. Counters are
+  * updated with the CPU lease held (wait is added right after acquisition), so
+@@ -369,6 +372,8 @@
+ 				u64 address, u64 length);
+ /* Project an already-present PTE without advancing task execution state. */
+ int lkl_ext_user_project_page(struct lkl_external_task *task, u64 address);
++/* Child PREPARED image: parent fiber owns the CPU and child mm is attached. */
++int lkl_ext_user_project_page_mm_cpu_held(struct mm_struct *mm, u64 address);
+ long lkl_ext_user_page_fault(struct lkl_external_task *task, u64 address,
+ 			     u32 error_code, struct lkl_ext_user_regs *regs);
+ long lkl_ext_user_page_fault_retry(struct lkl_external_task *task, u64 address,
+diff --git a/arch/lkl/include/asm/uaccess.h b/arch/lkl/include/asm/uaccess.h
+--- a/arch/lkl/include/asm/uaccess.h
++++ b/arch/lkl/include/asm/uaccess.h
+@@ -20,8 +20,11 @@
+ 	unsigned long address = (unsigned long)ptr;
+ 
+ 	/* Preserve flat LKL's historical wrapping-range rejection. */
+-	if (!lkl_ext_user_uaccess())
++	if (!lkl_ext_user_uaccess()) {
++		if (lkl_ext_user_raw_pointer_forbidden())
++			return 0;
+ 		return address <= ~0UL - size;
++	}
+ 
+ 	return size <= LKL_EXT_USER_TASK_SIZE &&
+ 	       address <= LKL_EXT_USER_TASK_SIZE - size;
+diff --git a/arch/lkl/kernel/ext_user/uaccess.c b/arch/lkl/kernel/ext_user/uaccess.c
+--- a/arch/lkl/kernel/ext_user/uaccess.c
++++ b/arch/lkl/kernel/ext_user/uaccess.c
+@@ -33,6 +33,22 @@
+ bool lkl_ext_user_uaccess(void)
+ {
+ 	return lkl_ext_user_active() || current->thread.ext_user_uaccess;
++}
++
++/* No printk in mm/fork/fault paths: the host periodically logs this count. */
++static atomic64_t lkl_raw_pointer_rejections = ATOMIC64_INIT(0);
++
++bool lkl_ext_user_raw_pointer_forbidden(void)
++{
++	if (!lkl_ext_user_mm_managed(current->mm))
++		return false;
++	atomic64_inc(&lkl_raw_pointer_rejections);
++	return true;
++}
++
++u64 lkl_ext_user_uaccess_guard_rejections(void)
++{
++	return atomic64_read(&lkl_raw_pointer_rejections);
+ }
+ 
+ /* Only the diagnostic kernel counts user-copy chunks. CPU ownership
+@@ -599,6 +615,8 @@
+ 				 unsigned long n)
+ {
+ 	if (!lkl_ext_user_uaccess()) {
++		if (lkl_ext_user_raw_pointer_forbidden())
++			return n;
+ 		memcpy(to, (const void __force *)from, n);
+ 		return 0;
+ 	}
+@@ -611,6 +629,8 @@
+ 			       unsigned long n)
+ {
+ 	if (!lkl_ext_user_uaccess()) {
++		if (lkl_ext_user_raw_pointer_forbidden())
++			return n;
+ 		memcpy((void __force *)to, from, n);
+ 		return 0;
+ 	}
+@@ -656,6 +676,8 @@
+ unsigned long __clear_user(void __user *to, unsigned long n)
+ {
+ 	if (!lkl_ext_user_uaccess()) {
++		if (lkl_ext_user_raw_pointer_forbidden())
++			return n;
+ 		memset((void __force *)to, 0, n);
+ 		return 0;
+ 	}
+@@ -771,7 +793,8 @@
+ 	if (lkl_ext_user_uaccess())
+ 		return lkl_futex_atomic_op_mm(current->mm, op, oparg, oval,
+ 					   uaddr);
+-	if (!IS_ALIGNED((unsigned long)uaddr, sizeof(*uaddr)))
++	if (lkl_ext_user_raw_pointer_forbidden() ||
++	    !IS_ALIGNED((unsigned long)uaddr, sizeof(*uaddr)))
+ 		return -EFAULT;
+ 	return lkl_futex_atomic_word(op, oparg, oval,
+ 				     (u32 __force *)uaddr);
+@@ -784,7 +807,8 @@
+ 	if (lkl_ext_user_uaccess())
+ 		return lkl_futex_cmpxchg_mm(current->mm, uval, uaddr,
+ 					     oldval, newval);
+-	if (!IS_ALIGNED((unsigned long)uaddr, sizeof(*uaddr)))
++	if (lkl_ext_user_raw_pointer_forbidden() ||
++	    !IS_ALIGNED((unsigned long)uaddr, sizeof(*uaddr)))
+ 		return -EFAULT;
+ 	*uval = lkl_phys_cmpxchg((u32 __force *)uaddr, oldval, newval);
+ 	return 0;
+diff --git a/tools/lkl/include/lkl_external_task.h b/tools/lkl/include/lkl_external_task.h
+--- a/tools/lkl/include/lkl_external_task.h
++++ b/tools/lkl/include/lkl_external_task.h
+@@ -41,6 +41,8 @@
+  * uaccess. Safe to snapshot at CPU-lease boundaries without acquiring the
+  * LKL CPU; returns -LKL_EOPNOTSUPP for non-profile kernel builds. */
+ int lkl_ext_user_uaccess_profile_snapshot(uint64_t *bytes, uint64_t *pages);
++/* Count raw-pointer uaccess attempts rejected under a managed Linux mm. */
++uint64_t lkl_ext_user_uaccess_guard_rejections(void);
+ 
+ /* Native page-fault service accounting in TSC cycles (see the kernel struct). */
+ struct lkl_ext_user_fault_profile {

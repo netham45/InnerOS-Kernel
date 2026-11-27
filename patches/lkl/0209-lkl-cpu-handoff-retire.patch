@@ -1,0 +1,35 @@
+From: LKL FreeBSD PS5 launch
+Subject: [PATCH] lkl: retire CPU reservations when awakened waiters lose race
+
+The fair CPU handoff reserves a released CPU for a semaphore recipient.
+Another previously awakened waiter may acquire the CPU before that recipient
+runs. The late recipient then finds a nonzero owner and requeues without
+consuming its reservation. Repeated contention strands surplus reservations;
+once the CPU is unowned and everyone is asleep, new callers cannot acquire
+it and no owner remains to wake them. Consume a posted reservation as soon
+as its recipient wakes, including when it must requeue behind another owner.
+
+---
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -75,13 +75,14 @@ static int __cpu_try_get_lock(int n, bool woken)
+ 	self = lkl_ops->thread_self();
+ 
++	/* The semaphore recipient must not leave an orphaned reservation. */
++	if (woken && cpu.handoffs)
++		cpu.handoffs--;
++
+ 	if (cpu.owner && !lkl_ops->thread_equal(cpu.owner, self))
+ 		return 0;
+ 
+-	if (!cpu.owner && cpu.handoffs) {
+-		if (!woken)
+-			return 0;
+-		cpu.handoffs--;
+-	}
++	if (!cpu.owner && cpu.handoffs && !woken)
++		return 0;
+ 
+ 	cpu.owner = self;
+ 	cpu.count++;

@@ -1,0 +1,26 @@
+/* ps5_shim_stubs.c - stubs for the core code the PS5 staged bring-up must never reach (tests/ps5_shim_host.c).
+ * Deliberately declared without the core headers: every stub counts its call, the harness asserts the count stayed zero.
+ * lkl_core_boot / lkl_core_halt / lkl_core_halt_boot / lkl_core_teardown / lkl_host_leavers_gone are scripted fakes in tests/ps5_shim_host.c (stage 3 and FINI). */
+int ps5_stub_called;
+#define STUB(name) int name(void) { ps5_stub_called++; return 0; }
+STUB(lkl_core_bridge) STUB(lkl_core_console) STUB(lkl_core_frame_read)
+STUB(lkl_core_log_read) STUB(lkl_core_reset_image) STUB(lkl_core_snapshot) STUB(lkl_core_spawn)
+STUB(lkl_core_wait) STUB(lkl_dispatch) STUB(lkl_fetch_syscall_args) STUB(lkl_fetch_syscall_args_stack)
+STUB(lkl_set_syscall_retval) STUB(lkl_sv_sendsig) STUB(lkl_sv_thread_detach) STUB(lkl_sv_trap)
+/* Ps5Mem's projector test (ps5_mm_projtest, stage flag MEMPROJ) links against the booted core's projector and RAM frame table; the staged harness never runs it. */
+STUB(lkl_mm_vmproj_create) STUB(lkl_mm_vmproj_destroy) STUB(lkl_mm_vmproj_resident)
+char lkl_mm_ops[1024];
+void *lkl_ram_frame;
+unsigned long lkl_ram_nframes;
+
+/* Link fixes for the staged harness (the pieces of the core the staged flows reference but never run): the policy module (ps5_pri.c is tested by tests/ps5_pri_*_host.py), the in-place export probe the
+ * tables install, the window pool probe of ctl.c and the target memory primitives host_str.c forwards to.  None bumps ps5_stub_called: the staged code legitimately references them. */
+int (*lkl_host_ram_exports_live)(void);
+unsigned lkl_win_pool_busy(unsigned long long pool, unsigned long long off, unsigned long long len) { (void)pool; (void)off; (void)len; return 0; }
+void *lkl_target_mem_cpy(void *d, const void *s, unsigned long n) { unsigned char *dd = d; const unsigned char *ss = s; while (n--) *dd++ = *ss++; return d; }
+void *lkl_target_mem_move(void *d, const void *s, unsigned long n) { unsigned char *dd = d; const unsigned char *ss = s; if (dd < ss) while (n--) *dd++ = *ss++; else { dd += n; ss += n; while (n--) *--dd = *--ss; } return d; }
+void *lkl_target_mem_set(void *d, int c, unsigned long n) { unsigned char *dd = d; while (n--) *dd++ = (unsigned char)c; return d; }
+void ps5_pri_bind(unsigned long long text_base, const void *imp) { (void)text_base; (void)imp; }
+int ps5_pri_exit_dump_calls;
+extern int lkl_printf(const char *fmt, ...);
+void ps5_pri_exit_dump(void) { ps5_pri_exit_dump_calls++; lkl_printf("ps5: pri exit stub\n"); }

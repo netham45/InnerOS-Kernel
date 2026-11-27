@@ -1,0 +1,72 @@
+## uptime 615.53 69.72 load 6.76 4.99 2.56 2/122 1909 pid=33
+## top -b -H -n2 -d5 (2nd iteration, 25 lines)
+top - 16:54:31 up 10 min,  2 users,  load average: 6.86, 5.08, 2.61
+Threads: 125 total,   2 running, 123 sleeping,   0 stopped,   0 zombie
+%Cpu(s):  0.0 us, 93.8 sy,  0.0 ni,  6.2 id,  0.0 wa,  0.0 hi,  0.0 si,  0.0 st 
+MiB Mem :   2013.0 total,    812.2 free,    667.8 used,    637.4 buff/cache     
+MiB Swap:      0.0 total,      0.0 free,      0.0 used.   1345.1 avail Mem 
+
+    PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+     33 root      20   0       0      0      0 R  73.4   0.0   6:56.89 host1
+   1845 root      20   0  873204   4188   3712 S   1.9   0.2   0:00.20 bash
+    766 root      20   0  618320   5928   5100 S   0.6   0.3   0:01.57 xeyes
+     10 root      20   0       0      0      0 S   0.4   0.0   0:01.25 ksoftirqd/0
+   1911 root      20   0  603300   8252   5712 R   0.4   0.4   0:00.09 top
+    174 systemd+  20   0  699384  13756  12448 S   0.2   0.7   0:00.29 systemd-timesyn
+    249 systemd+  20   0  639024  17592  15160 S   0.2   0.9   0:00.48 systemd-resolve
+    481 root      20   0  603964  10208   8888 S   0.2   0.5   0:00.29 sshd
+   1113 root      20   0       0      0      0 I   0.2   0.0   0:00.19 kworker/0:4-events
+   1882 ubuntu    20   0  905856  13016  10684 S   0.2   0.6   0:00.04 sshd
+   1982 root      20   0  597000   2564   2336 S   0.2   0.1   0:00.01 sleep
+      1 root      20   0  666528  15680   9360 S   0.0   0.8   0:05.10 systemd
+      2 root      20   0       0      0      0 S   0.0   0.0   0:00.00 kthreadd
+      3 root      20   0       0      0      0 S   0.0   0.0   0:00.00 pool_workqueue_release
+      4 root       0 -20       0      0      0 I   0.0   0.0   0:00.00 kworker/R-slub_flushwq
+      5 root       0 -20       0      0      0 I   0.0   0.0   0:00.00 kworker/R-netns
+      8 root      20   0       0      0      0 I   0.0   0.0   0:00.14 kworker/u4:0-events_unbound
+      9 root       0 -20       0      0      0 I   0.0   0.0   0:00.00 kworker/R-mm_percpu_wq
+## 30 samples of /proc/33/task/*/{stack,wchan,stat-state}
+1 tid=33 wchan=0 stack=[] state=R
+2 tid=33 wchan=0 stack=[] state=R
+3 tid=33 wchan=0 stack=[] state=R
+4 tid=33 wchan=0 stack=[] state=R
+5 tid=33 wchan=0 stack=[] state=R
+6 tid=33 wchan=0 stack=[] state=R
+7 tid=33 wchan=0 stack=[] state=R
+8 tid=33 wchan=0 stack=[] state=R
+9 tid=33 wchan=0 stack=[] state=R
+10 tid=33 wchan=0 stack=[] state=R
+11 tid=33 wchan=0 stack=[] state=R
+12 tid=33 wchan=0 stack=[] state=R
+13 tid=33 wchan=0 stack=[] state=R
+14 tid=33 wchan=0 stack=[] state=R
+15 tid=33 wchan=0 stack=[] state=R
+16 tid=33 wchan=0 stack=[] state=R
+17 tid=33 wchan=0 stack=[] state=R
+18 tid=33 wchan=0 stack=[] state=R
+19 tid=33 wchan=0 stack=[] state=R
+20 tid=33 wchan=0 stack=[] state=R
+21 tid=33 wchan=0 stack=[] state=R
+22 tid=33 wchan=0 stack=[] state=R
+23 tid=33 wchan=0 stack=[] state=R
+24 tid=33 wchan=0 stack=[] state=R
+25 tid=33 wchan=0 stack=[] state=R
+26 tid=33 wchan=0 stack=[] state=R
+27 tid=33 wchan=0 stack=[] state=R
+28 tid=33 wchan=0 stack=[] state=R
+29 tid=33 wchan=0 stack=[] state=R
+30 tid=33 wchan=0 stack=[] state=R
+## utime/stime deltas over 10 s
+tid=33 dutime=0 dstime=829
+## /proc/stat delta (cpu line: user nice sys idle iowait irq softirq steal)
+0 0 -55868 49869 7088 68 0 0 
+## /proc/interrupts diff
+## /proc/softirqs diff
+3c3
+<        TIMER:       9012
+---
+>        TIMER:       9182
+11c11
+<          RCU:     138722
+---
+>          RCU:     143502

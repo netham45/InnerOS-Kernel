@@ -1,0 +1,210 @@
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index 0f3e794b6..861464020 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -102,7 +102,8 @@ LKL_ENTRY_POINTS += \
+ 	lkl_ext_user_reserve_translation \
+ 	lkl_ext_user_release_translation lkl_ext_user_reserve_native \
+ 	lkl_ext_user_release_native lkl_ext_user_project_page \
+-	lkl_ext_user_page_fault lkl_ext_user_fetch_instruction \
++	lkl_ext_user_page_fault lkl_ext_user_fault_batch \
++	lkl_ext_user_fetch_instruction \
+ 	lkl_ext_user_copy_from_task lkl_ext_user_page_backing \
+ 	lkl_ext_user_page_state \
+ 	lkl_ext_user_take_lifecycle lkl_ext_user_lifecycle_started \
+diff --git a/arch/lkl/include/asm/ext_user.h b/arch/lkl/include/asm/ext_user.h
+index b7eee8172..015c3b4ac 100644
+--- a/arch/lkl/include/asm/ext_user.h
++++ b/arch/lkl/include/asm/ext_user.h
+@@ -199,6 +199,10 @@ int lkl_ext_user_release_native(struct lkl_external_task *task,
+ int lkl_ext_user_project_page(struct lkl_external_task *task, u64 address);
+ long lkl_ext_user_page_fault(struct lkl_external_task *task, u64 address,
+ 			     u32 error_code, struct lkl_ext_user_regs *regs);
++long lkl_ext_user_fault_batch(struct lkl_external_task *task,
++			      const u64 *addresses, u32 count,
++			      const u32 *error_codes,
++			      struct lkl_ext_user_regs *regs);
+ int lkl_ext_user_fetch_instruction(struct lkl_external_task *task,
+ 				   u64 address, void *to, u64 size,
+ 				   u64 *copied);
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+index 8a1697c24..e6a506c35 100644
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -925,6 +925,162 @@ static long lkl_ext_user_fault_signal(struct lkl_external_task *task,
+ 	return LKL_EXT_USER_RESUME;
+ }
+ 
++static long lkl_ext_user_fault_one(struct lkl_external_task *task,
++	struct mm_struct *mm, u64 address, u32 error_code, bool fault_present,
++	struct lkl_ext_user_projection *operation)
++{
++	unsigned int fault_flags = FAULT_FLAG_DEFAULT | FAULT_FLAG_USER;
++	struct vm_area_struct *vma;
++	vm_fault_t fault;
++	int signal_code = SEGV_MAPERR;
++	u32 signal_error_code = error_code & ~LKL_EXT_USER_PF_PRESENT;
++	int error;
++
++	if (error_code & LKL_EXT_USER_PF_RESERVED)
++		return lkl_ext_user_fault_signal(task, SIGSEGV, SEGV_ACCERR,
++			address, error_code);
++	if (error_code & LKL_EXT_USER_PF_WRITE)
++		fault_flags |= FAULT_FLAG_WRITE;
++	if (error_code & LKL_EXT_USER_PF_INSTRUCTION)
++		fault_flags |= FAULT_FLAG_INSTRUCTION;
++retry:
++	mmap_read_lock(mm);
++	vma = find_vma(mm, address);
++	if (!vma)
++		goto bad_area;
++	if (vma->vm_start > address) {
++		if (!(vma->vm_flags & VM_GROWSDOWN))
++			goto bad_area;
++		vma = expand_stack(mm, address);
++		if (!vma)
++			goto bad_area_unlocked;
++	}
++	if (lkl_ext_user_fault_pte_present(mm, address))
++		signal_error_code |= LKL_EXT_USER_PF_PRESENT;
++	signal_code = SEGV_ACCERR;
++	if ((error_code & LKL_EXT_USER_PF_WRITE) && !(vma->vm_flags & VM_WRITE))
++		goto bad_area;
++	if ((error_code & LKL_EXT_USER_PF_INSTRUCTION) &&
++	    !(vma->vm_flags & VM_EXEC))
++		goto bad_area;
++	if (!(error_code & (LKL_EXT_USER_PF_WRITE |
++	    LKL_EXT_USER_PF_INSTRUCTION)) &&
++	    !(vma->vm_flags & (VM_READ | VM_EXEC)))
++		goto bad_area;
++	/*
++	 * An inherited present PTE already has the authoritative permissions.
++	 * In particular, do not turn a read-only fork COW PTE writable merely
++	 * because its VMA is writable. The first native write must return
++	 * through the normal Linux COW fault.
++	 */
++	if ((signal_error_code & LKL_EXT_USER_PF_PRESENT) && !fault_present) {
++		mmap_read_unlock(mm);
++		goto project;
++	}
++	fault = handle_mm_fault(vma, address & PAGE_MASK, fault_flags, NULL);
++	if (fault & VM_FAULT_COMPLETED)
++		goto project;
++	if (fault & VM_FAULT_RETRY) {
++		if (fatal_signal_pending(current))
++			return LKL_EXT_USER_RESUME;
++		fault_flags |= FAULT_FLAG_TRIED;
++		goto retry;
++	}
++	if (fault & VM_FAULT_ERROR) {
++		mmap_read_unlock(mm);
++		if (fault & VM_FAULT_OOM) {
++			pagefault_out_of_memory();
++			return LKL_EXT_USER_RESUME;
++		}
++		if (fault & (VM_FAULT_SIGBUS | VM_FAULT_HWPOISON |
++		    VM_FAULT_HWPOISON_LARGE))
++			return lkl_ext_user_fault_signal(task, SIGBUS, BUS_ADRERR,
++				address, signal_error_code);
++		return lkl_ext_user_fault_signal(task, SIGSEGV, signal_code,
++			address, signal_error_code);
++	}
++	mmap_read_unlock(mm);
++project:
++	error = lkl_ext_user_lookup_projection(mm, address, operation);
++	if (error == LKL_EXT_USER_PFN_OUTSIDE_RAM &&
++	    !mm->context.ext_user->failed)
++		return lkl_ext_user_fault_signal(task, SIGBUS, BUS_ADRERR,
++			address, signal_error_code);
++	return error;
++bad_area:
++	mmap_read_unlock(mm);
++bad_area_unlocked:
++	return lkl_ext_user_fault_signal(task, SIGSEGV, signal_code, address,
++		signal_error_code);
++}
++
++static long lkl_ext_user_fault_batch_common(struct lkl_external_task *task,
++	const u64 *addresses, u32 count, const u32 *error_codes,
++	struct lkl_ext_user_regs *regs, bool fault_present)
++{
++	struct lkl_ext_user_projection operations[8];
++	struct task_struct *linux_task;
++	struct mm_struct *mm;
++	long result;
++	int error;
++	u32 i;
++
++	if (!task || !addresses || !error_codes || !regs ||
++	    count == 0 || count > ARRAY_SIZE(operations))
++		return -EINVAL;
++	for (i = 0; i < count; ++i)
++		if (error_codes[i] & ~(LKL_EXT_USER_PF_PRESENT |
++		    LKL_EXT_USER_PF_WRITE | LKL_EXT_USER_PF_USER |
++		    LKL_EXT_USER_PF_RESERVED | LKL_EXT_USER_PF_INSTRUCTION))
++			return -EINVAL;
++	error = lkl_ext_user_begin(task);
++	if (error < 0)
++		return error;
++	linux_task = lkl_ext_user_task_struct(task);
++	if (!linux_task || linux_task != current || !current->mm) {
++		result = -EPERM;
++		goto out_cpu;
++	}
++	memcpy(&linux_task->thread.regs, regs, sizeof(linux_task->thread.regs));
++	linux_task->thread.fs_base = regs->fs_base;
++	linux_task->thread.gs_base = regs->gs_base;
++	mm = current->mm;
++	if (!lkl_ext_user_mm_managed(mm) || !mm->context.ext_user->vmspace) {
++		result = -ENODEV;
++		goto out_cpu;
++	}
++	if (mm->context.ext_user->failed) {
++		result = -EIO;
++		goto out_cpu;
++	}
++	for (i = 0; i < count; ++i) {
++		linux_task->thread.cr2 = addresses[i];
++		result = lkl_ext_user_fault_one(task, mm, addresses[i],
++			error_codes[i], fault_present, &operations[i]);
++		if (result != 0)
++			goto out_cpu;
++	}
++	error = lkl_ext_user_flush_mm(mm);
++	if (!error)
++		error = lkl_ext_user_projection_ops->project(
++			mm->context.ext_user->vmspace, operations, count);
++	result = error ? lkl_ext_user_fail_mm(mm, error) :
++		LKL_EXT_USER_RESUME;
++out_cpu:
++	lkl_ext_user_end(task);
++	if (result == LKL_EXT_USER_RESUME)
++		return lkl_ext_user_resume(task, regs);
++	return result;
++}
++
++long lkl_ext_user_fault_batch(struct lkl_external_task *task,
++	const u64 *addresses, u32 count, const u32 *error_codes,
++	struct lkl_ext_user_regs *regs)
++{
++	return lkl_ext_user_fault_batch_common(task, addresses, count,
++		error_codes, regs, false);
++}
++
+ long lkl_ext_user_page_fault(struct lkl_external_task *task, u64 address,
+ 	u32 error_code, struct lkl_ext_user_regs *regs)
+ {
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index 7049d97f7..e1f91754e 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -122,6 +122,9 @@ int lkl_ext_user_release_native(struct lkl_external_task *, uint64_t,
+ int lkl_ext_user_project_page(struct lkl_external_task *, uint64_t);
+ long lkl_ext_user_page_fault(struct lkl_external_task *, uint64_t, uint32_t,
+ 			     struct lkl_ext_user_regs *);
++long lkl_ext_user_fault_batch(struct lkl_external_task *, const uint64_t *,
++			      uint32_t, const uint32_t *,
++			      struct lkl_ext_user_regs *);
+ int lkl_ext_user_fetch_instruction(struct lkl_external_task *, uint64_t,
+ 				   void *, uint64_t, uint64_t *);
+ int lkl_ext_user_copy_from_task(struct lkl_external_task *, uint64_t,

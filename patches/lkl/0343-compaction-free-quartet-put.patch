@@ -1,0 +1,33 @@
+From: AcctKernel
+Subject: [PATCH] mm/compaction: drop the destination quartet references in every build
+
+lkl_compaction_free_quartet() decremented each destination page inside
+VM_BUG_ON_PAGE(!folio_put_testzero(...)).  Without CONFIG_DEBUG_VM the macro
+does not evaluate its argument, so the four pages stayed at refcount 1 while
+being put on cc->freepages[2] and freed to the buddy allocator.  Hoist the
+reference drop out of the macro so lean/plain/diag builds behave like the
+debug-tested one.
+---
+diff --git a/mm/compaction.c b/mm/compaction.c
+index 051e03f..c8c758a 100644
+--- a/mm/compaction.c
++++ b/mm/compaction.c
+@@ -2165,8 +2165,17 @@ void lkl_compaction_free_quartet(struct compact_control *cc,
+ 	struct page *head = &dst[0]->page;
+ 
+ 	for (i = 0; i < 4; i++) {
++		bool last_ref;
++
+ 		VM_BUG_ON_PAGE(&dst[i]->page != head + i, &dst[i]->page);
+-		VM_BUG_ON_PAGE(!folio_put_testzero(dst[i]), &dst[i]->page);
++		/*
++		 * The reference drop must run in every build: VM_BUG_ON_PAGE()
++		 * does not evaluate its argument without CONFIG_DEBUG_VM, which
++		 * left all four destination pages at refcount 1 on the free
++		 * list.
++		 */
++		last_ref = folio_put_testzero(dst[i]);
++		VM_BUG_ON_PAGE(!last_ref, &dst[i]->page);
+ 		free_pages_prepare(&dst[i]->page, 0);
+ 	}
+ 	list_add(&head->lru, &cc->freepages[2]);

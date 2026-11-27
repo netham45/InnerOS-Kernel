@@ -1,0 +1,60 @@
+diff --git a/mm/mmap.c b/mm/mmap.c
+index f42b3e4..9a5cbb0 100644
+--- a/mm/mmap.c
++++ b/mm/mmap.c
+@@ -459,9 +459,25 @@ unsigned long do_mmap(struct file *file, unsigned long addr,
+ 				return -EACCES;
+ 
+ 			vm_flags |= VM_SHARED | VM_MAYSHARE;
+-			if (!(file->f_mode & FMODE_WRITE))
++			if (!(file->f_mode & FMODE_WRITE)) {
+ 				vm_flags &= ~(VM_MAYWRITE | VM_SHARED);
+-			else if (is_readonly_sealed(seals, vm_flags))
++#ifdef CONFIG_LKL_EXT_USER
++				/*
++				 * A shared mapping of a file that cannot be
++				 * written is observably a private read-only
++				 * mapping: it can never dirty the file. ext_user
++				 * rehomes partial or misaligned quartet slots of
++				 * non-writable mappings into private anonymous
++				 * snapshots, and anon folios may only live in
++				 * copy-on-write VMAs (fork's write_protect_seq,
++				 * anon_vma rmap). Make it a real private mapping.
++				 */
++				if (lkl_ext_user_mm_managed(mm)) {
++					vm_flags &= ~VM_MAYSHARE;
++					vm_flags |= VM_MAYWRITE;
++				}
++#endif
++			} else if (is_readonly_sealed(seals, vm_flags))
+ 				vm_flags &= ~VM_MAYWRITE;
+ 			fallthrough;
+ 		case MAP_PRIVATE:
+diff --git a/mm/rmap.c b/mm/rmap.c
+index 736063e..449d338 100644
+--- a/mm/rmap.c
++++ b/mm/rmap.c
+@@ -1289,10 +1289,19 @@ static void __page_check_anon_rmap(struct folio *folio, struct page *page,
+ 	 * are initially only visible via the pagetables, and the pte is locked
+ 	 * over the call to folio_add_new_anon_rmap.
+ 	 */
+-	VM_BUG_ON_FOLIO(folio_anon_vma(folio)->root != vma->anon_vma->root,
+-			folio);
+-	VM_BUG_ON_PAGE(page_to_pgoff(page) != linear_page_index(vma, address),
+-		       page);
++	/*
++	 * LKL: report the offending vma instead of panicking the runtime; both
++	 * checks are DEBUG_VM-only. An anon folio mapped into a vma of another
++	 * anon_vma tree means ext_user installed it outside fault/COW/fork.
++	 */
++	VM_WARN_ONCE(folio_anon_vma(folio)->root != vma->anon_vma->root,
++		"anon rmap tree mismatch: vma %#lx-%#lx flags %#lx file=%d ops=%ps address %#lx index %lu\n",
++		vma->vm_start, vma->vm_end, (unsigned long)vma->vm_flags,
++		!!vma->vm_file, vma->vm_ops, address, folio->index);
++	VM_WARN_ONCE(page_to_pgoff(page) != linear_page_index(vma, address),
++		"anon rmap index mismatch: vma %#lx-%#lx flags %#lx pgoff %lu linear %lu\n",
++		vma->vm_start, vma->vm_end, (unsigned long)vma->vm_flags,
++		page_to_pgoff(page), linear_page_index(vma, address));
+ }
+ 
+ static void __folio_mod_stat(struct folio *folio, int nr, int nr_pmdmapped)

@@ -1,0 +1,35 @@
+ext_user: bound unlimited-stack native reservations to the default window
+
+An inherited RLIMIT_STACK of infinity rejected fork-child vmspace attach
+before its stack VMA could be checked. Reserve the ordinary 8 MiB
+grows-down window instead; expand_stack still enforces Linux VMA and
+guard-gap collisions. Emit one informational clamp line per attach.
+
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -43,6 +43,7 @@
+ #define LKL_EXT_USER_PENDING_PROJECTIONS 128U
+ #define LKL_EXT_USER_FAULT_AROUND_PAGES 16U
+ #define LKL_EXT_USER_ANON_QUARTET_PAGES 4U
++#define LKL_EXT_USER_UNLIMITED_STACK_WINDOW (8UL << 20)
+ #define LKL_EXT_USER_PFN_OUTSIDE_RAM	(-ERANGE)
+ /*
+  * Translated islands prefer this distance from the code that requests them,
+@@ -1910,8 +1911,15 @@
+ 	unsigned long start, end, limit, original_start, original_flags;
+ 
+ 	limit = rlimit(RLIMIT_STACK);
+-	if (limit == RLIM_INFINITY || limit > ULONG_MAX -
+-	    (LKL_EXT_USER_LAYOUT_GRANULE - 1))
++	if (limit == RLIM_INFINITY) {
++		/* Native faults cannot grow a stack: reserve the ordinary 8 MiB
++		 * window and let expand_stack check neighboring VMAs and guards.
++		 */
++		limit = LKL_EXT_USER_UNLIMITED_STACK_WINDOW;
++		pr_info("ext_user_stack_limit_clamped pid=%d mm=%px requested=unlimited reserved_window_bytes=%lu\n",
++			task_pid_vnr(current), mm, limit);
++	}
++	if (limit > ULONG_MAX - (LKL_EXT_USER_LAYOUT_GRANULE - 1))
+ 		return -ENOMEM;
+ 	limit = ALIGN(limit, LKL_EXT_USER_LAYOUT_GRANULE);
+ 	mmap_read_lock(mm);

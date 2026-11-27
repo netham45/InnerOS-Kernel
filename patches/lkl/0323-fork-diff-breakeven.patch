@@ -1,0 +1,219 @@
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: GPL-2.0
++#include <linux/pagewalk.h>
+ #include <linux/atomic.h>
+ #include <linux/backing-dev.h>
+ #include <linux/shmem_fs.h>
+@@ -129,6 +130,11 @@
+ 	struct work_struct release_work;
+ 	struct mm_struct *pinned_mm;
+ 	bool fork_child;
++	/* Fork-diff measurement (off by default): the parent mm of a forked
++	 * child (grabbed, not mmget), when it forked, and its thread count. */
++	struct mm_struct *fork_parent;
++	u64 fork_ns;
++	u32 fork_threads;
+ 	bool async_last_user;
+ 	/* The driver authorizes exactly one fault after parking this vmspace. */
+ 	bool fault_rehome_deferrable;
+@@ -831,6 +837,14 @@
+ 	return id;
+ }
+ 
++static unsigned int lkl_ext_user_fork_diff_every;
++static atomic_t lkl_ext_user_fork_diff_calls = ATOMIC_INIT(0);
++
++void lkl_ext_user_fork_diff_configure(unsigned int every)
++{
++	WRITE_ONCE(lkl_ext_user_fork_diff_every, every);
++}
++
+ int lkl_ext_user_mm_init(struct task_struct *task, struct mm_struct *mm)
+ {
+ 	struct lkl_ext_mm *context;
+@@ -870,6 +884,12 @@
+ 		context->stack_end = READ_ONCE(parent->stack_end);
+ 		context->populated_floor = READ_ONCE(parent->populated_floor);
+ 		context->fork_child = true;
++		if (READ_ONCE(lkl_ext_user_fork_diff_every)) {
++			mmgrab(current->mm);
++			context->fork_parent = current->mm;
++			context->fork_ns = ktime_get_ns();
++			context->fork_threads = get_nr_threads(current);
++		}
+ 	}
+ 	mm->context.ext_user = context;
+ 	return 0;
+@@ -883,6 +903,8 @@
+ 
+ 	if (!context)
+ 		return;
++	if (context->fork_parent)
++		mmdrop(context->fork_parent);
+ 	/* release() runs before exit_mmap. Reaching destruction still attached
+ 	 * would permit host mappings to outlive their authoritative page tables. */
+ 	if (WARN_ON_ONCE(context->vmspace && !context->released) &&
+@@ -3220,6 +3242,114 @@
+ 	(void)lkl_ext_user_fail_mm(range->mm, error);
+ }
+ 
++/* Break-even measurement for a lazy-COW fork: when a forked child's mm is
++ * released (exec or exit), compare the pages it holds with the parent's
++ * current pages at the same addresses. Native writes bypass the Linux PTEs, so
++ * content is the only witness: a differing quartet is one that either side
++ * wrote since the fork (each would cost a COW fault + rehome under lazy COW);
++ * an equal one would have stayed shared. Bounded (2048 probes), sampled,
++ * trylock only. */
++static struct page *lkl_ext_user_diag_get_page(struct vm_area_struct *vma,
++					       unsigned long addr)
++{
++	struct folio_walk fw;
++	struct folio *folio = folio_walk_start(&fw, vma, addr, 0);
++	struct page *page;
++
++	if (!folio)
++		return NULL;
++	page = fw.page;
++	get_page(page);
++	folio_walk_end(&fw, vma);
++	return page;
++}
++
++static void lkl_ext_user_fork_diff_report(struct mm_struct *child,
++					  struct lkl_ext_mm *context)
++{
++	struct mm_struct *parent = context->fork_parent;
++	struct vm_area_struct *vma;
++	unsigned int probes = 0, present = 0, equal = 0, differ = 0, absent = 0;
++	unsigned int differ_quartets = 0, quartets = 0;
++	unsigned int last_quartet_differs = 0;
++	unsigned long last_quartet = ULONG_MAX;
++	VMA_ITERATOR(vmi, child, 0);
++
++	if (!parent || !mmget_not_zero(parent))
++		return;
++	if (!mmap_read_trylock(child))
++		goto out_parent;
++	if (!mmap_read_trylock(parent))
++		goto out_child;
++	for_each_vma(vmi, vma) {
++		unsigned long addr;
++
++		if (!(vma->vm_flags & VM_WRITE) || (vma->vm_flags & VM_SHARED) ||
++		    !vma->anon_vma)
++			continue;
++		for (addr = vma->vm_start; addr < vma->vm_end &&
++		     probes < 2048; addr += PAGE_SIZE) {
++			struct vm_area_struct *pvma;
++			struct page *cp, *pp;
++			unsigned long quartet = addr >> (PAGE_SHIFT + 2);
++
++			probes++;
++			cp = lkl_ext_user_diag_get_page(vma, addr);
++			if (!cp)
++				continue;
++			present++;
++			if (quartet != last_quartet) {
++				if (last_quartet != ULONG_MAX && last_quartet_differs)
++					differ_quartets++;
++				last_quartet = quartet;
++				last_quartet_differs = 0;
++				quartets++;
++			}
++			pvma = vma_lookup(parent, addr);
++			pp = pvma && pvma->anon_vma ?
++				lkl_ext_user_diag_get_page(pvma, addr) : NULL;
++			if (!pp) {
++				absent++;
++				last_quartet_differs = 1;
++				put_page(cp);
++				continue;
++			}
++			{
++				void *a = kmap_local_page(cp);
++				void *b = kmap_local_page(pp);
++
++				if (memcmp(a, b, PAGE_SIZE)) {
++					differ++;
++					last_quartet_differs = 1;
++				} else {
++					equal++;
++				}
++				kunmap_local(b);
++				kunmap_local(a);
++			}
++			put_page(pp);
++			put_page(cp);
++		}
++		if (probes >= 2048)
++			break;
++	}
++	if (last_quartet != ULONG_MAX && last_quartet_differs)
++		differ_quartets++;
++	mmap_read_unlock(parent);
++	pr_info("ext_user_fork_diff child_mm=%llu parent_mm=%llu parent_threads=%u age_ms=%llu present=%u equal=%u differ=%u parent_absent=%u quartets=%u differ_quartets=%u probes=%u\n",
++		(unsigned long long)context->id,
++		parent->context.ext_user ?
++			(unsigned long long)parent->context.ext_user->id : 0ULL,
++		context->fork_threads,
++		(unsigned long long)((ktime_get_ns() - context->fork_ns) /
++			NSEC_PER_MSEC),
++		present, equal, differ, absent, quartets, differ_quartets, probes);
++out_child:
++	mmap_read_unlock(child);
++out_parent:
++	mmput_async(parent);
++}
++
+ static void lkl_ext_user_release_notifier(struct mmu_notifier *mn,
+ 	struct mm_struct *mm)
+ {
+@@ -3229,6 +3359,11 @@
+ 	void *vmspace;
+ 	int error = 0;
+ 
++	if (context->fork_parent &&
++	    READ_ONCE(lkl_ext_user_fork_diff_every) &&
++	    atomic_inc_return(&lkl_ext_user_fork_diff_calls) %
++		    READ_ONCE(lkl_ext_user_fork_diff_every) == 0)
++		lkl_ext_user_fork_diff_report(mm, context);
+ 	context->dying = true;
+ 	vmspace = context->vmspace;
+ 	context->vmspace = NULL;
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -124,7 +124,7 @@
+ 	lkl_ext_user_release_translation lkl_ext_user_reserve_native \
+ 	lkl_ext_user_release_native lkl_ext_user_reserve_foreign_arena \
+ 	lkl_ext_user_set_foreign_arena_layout \
+-	lkl_ext_user_project_page lkl_ext_user_verify_configure \
++	lkl_ext_user_project_page lkl_ext_user_verify_configure lkl_ext_user_fork_diff_configure \
+ 	lkl_ext_user_page_fault lkl_ext_user_page_fault_retry \
+ 	lkl_ext_user_authorize_rehome \
+ 	lkl_ext_user_fault_batch \
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -213,6 +213,11 @@
+ /* Diagnostic: every Nth fault projection, verify a bounded sample of the
+  * native-projected pages against the current Linux PTEs (0 = off). */
+ void lkl_ext_user_verify_configure(unsigned int every);
++/* Diagnostic (0 = off): at every Nth forked child's exec/exit, compare its
++ * early-copied anonymous pages with the parent's current pages and log how
++ * many quartets differ (the lazy-COW break-even measurement). */
++#define LKL_FORK_DIFF_CONFIGURE_DECLARED_BY_KERNEL 1
++void lkl_ext_user_fork_diff_configure(unsigned int every);
+ long lkl_ext_user_page_fault(struct lkl_external_task *, uint64_t, uint32_t,
+ 			     struct lkl_ext_user_regs *);
+ long lkl_ext_user_page_fault_retry(struct lkl_external_task *, uint64_t,
+--- a/arch/lkl/include/asm/ext_user_mm.h
++++ b/arch/lkl/include/asm/ext_user_mm.h
+@@ -59,6 +59,7 @@
+ bool lkl_ext_user_mm_native_attached(struct mm_struct *mm);
+ int lkl_ext_user_flush_mm(struct mm_struct *mm);
+ void lkl_ext_user_verify_configure(unsigned int every);
++void lkl_ext_user_fork_diff_configure(unsigned int every);
+ struct lkl_ext_user_block *lkl_ext_user_block_prepare(struct mm_struct *mm,
+ 		unsigned long address, struct page **page, bool fresh,
+ 		bool noretry);

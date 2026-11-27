@@ -1,0 +1,331 @@
+diff --git a/arch/lkl/include/asm/cpu_acct.h b/arch/lkl/include/asm/cpu_acct.h
+index 2b36b77..e1b9d53 100644
+--- a/arch/lkl/include/asm/cpu_acct.h
++++ b/arch/lkl/include/asm/cpu_acct.h
+@@ -259,6 +259,12 @@ enum lkl_cpu_acct_phase {
+ 	LKL_CPU_ACCT_PH_ALLOC_SLOW,	/* __alloc_pages_slowpath, whole */
+ 	LKL_CPU_ACCT_PH_ALLOC_COMPACT,	/* direct compaction */
+ 	LKL_CPU_ACCT_PH_ALLOC_RECLAIM,	/* direct reclaim */
++	/* page-lifetime tripwires (patch 0320): count = hits, aux_sum = sum of
++	 * the offending pfns, longest's aux = the last pfn */
++	LKL_CPU_ACCT_PH_TRIP_BLOCKFREE,	/* block_free of a pinned page with
++					 * page_count 0 (put skipped) */
++	LKL_CPU_ACCT_PH_TRIP_PTEREF0,	/* PTE installed for a page with
++					 * page_count 0 */
+ 	LKL_CPU_ACCT_PH_COUNT
+ };
+ #define LKL_CPU_ACCT_PH_SLOTS 40
+@@ -308,6 +314,7 @@ int lkl_cpu_acct_irqs_snapshot(struct lkl_cpu_acct_irqs *out);
+  */
+ #define LKL_CPU_ACCT_PREEMPT_HIST 24
+ #define LKL_CPU_ACCT_PREEMPT_WORST 8
++#define LKL_CPU_ACCT_PREEMPT_OPS 40
+ struct lkl_cpu_acct_preempt_ev {
+ 	u64 wall_ns, cpu_ns;
+ 	u32 kind, key, switches, pad;
+@@ -322,6 +329,14 @@ struct lkl_cpu_acct_preempt {
+ 	 * long holds; bucket 0 = under 1 us. */
+ 	u64 hist[LKL_CPU_ACCT_PREEMPT_HIST];
+ 	struct lkl_cpu_acct_preempt_ev worst[LKL_CPU_ACCT_PREEMPT_WORST];
++	/* Host calls (LKL_ACCT_OP phases) made late in a hold, with the host
++	 * thread CPU time sampled around them (patch 0320): per phase calls,
++	 * wall ns, ns the thread was off a core inside the call, and the
++	 * longest such gap. */
++	u64 op_calls[LKL_CPU_ACCT_PREEMPT_OPS];
++	u64 op_wall_ns[LKL_CPU_ACCT_PREEMPT_OPS];
++	u64 op_lost_ns[LKL_CPU_ACCT_PREEMPT_OPS];
++	u64 op_max_lost_ns[LKL_CPU_ACCT_PREEMPT_OPS];
+ };
+ int lkl_cpu_acct_preempt_snapshot(struct lkl_cpu_acct_preempt *out);
+ void lkl_cpu_acct_cputime_enable(int on);
+@@ -438,13 +453,24 @@ int lkl_cpu_acct_ext_runs(struct lkl_cpu_acct_site *out, unsigned int max,
+ 	u64 _now = lkl_cpu_acct_tsc(), _off = lkl_cpu_acct_off_total(); \
+ 	lkl_cpu_acct_ph_add((ph), _now - (t), _off - (o)); \
+ 	(t) = _now; (o) = _off; } while (0)
+-/* Time one expression (e.g. a host projection op call) as phase @ph. */
++/*
++ * Time one expression (e.g. a host projection op call) as phase @ph.  Once the
++ * current lease hold has lasted LKL_CPU_ACCT_OP_SAMPLE_TSC the call is also
++ * bracketed with the host thread's CPU time, so the time the holder spent off
++ * a core INSIDE this host call is attributed to the call (patch 0320).
++ */
++#define LKL_CPU_ACCT_OP_SAMPLE_TSC (1ULL << 23)
+ #define LKL_ACCT_OP(ph, expr) ({ \
+-	u64 _t = lkl_cpu_acct_tsc(), _o = lkl_cpu_acct_off_total(); \
++	u64 _t = lkl_cpu_acct_tsc(), _o = lkl_cpu_acct_off_total(), _c = 0; \
++	bool _s = lkl_cpu_acct_op_sample_begin(_t, &_c); \
+ 	__typeof__(expr) _r = (expr); \
+-	lkl_cpu_acct_ph_add((ph), lkl_cpu_acct_tsc() - _t, \
+-			    lkl_cpu_acct_off_total() - _o); \
++	u64 _w = lkl_cpu_acct_tsc() - _t; \
++	lkl_cpu_acct_ph_add((ph), _w, lkl_cpu_acct_off_total() - _o); \
++	if (_s) \
++		lkl_cpu_acct_op_sample_end((ph), _w, _c); \
+ 	_r; })
++bool lkl_cpu_acct_op_sample_begin(u64 now, u64 *cputime_ns);
++void lkl_cpu_acct_op_sample_end(unsigned int ph, u64 wall_cycles, u64 cpu0_ns);
+ 
+ /* Time-source call counts, see time.c. */
+ struct lkl_cpu_acct_clock {
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+index 3348aa0..e93f5be 100644
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -400,6 +400,39 @@ int lkl_cpu_acct_preempt_snapshot(struct lkl_cpu_acct_preempt *out)
+ 	return lkl_cpu_acct_copy(&cpu_acct_preempt, out, sizeof(*out));
+ }
+ 
++/*
++ * Per host-call attribution of off-core time (patch 0320).  Only calls made
++ * after the hold has run for LKL_CPU_ACCT_OP_SAMPLE_TSC cycles are sampled,
++ * and only while the hold is still on its first host thread, so the cost (two
++ * thread-CPU-time calls) is paid by the holds that are already slow.
++ */
++bool lkl_cpu_acct_op_sample_begin(u64 now, u64 *cputime_ns)
++{
++	if (!cpu_acct_hold_sampled || now - cpu.acct_start <
++	    LKL_CPU_ACCT_OP_SAMPLE_TSC ||
++	    !lkl_ops->thread_equal(cpu_acct_hold_thread, lkl_ops->thread_self()))
++		return false;
++	*cputime_ns = lkl_ops->thread_cputime();
++	return true;
++}
++
++void lkl_cpu_acct_op_sample_end(unsigned int ph, u64 wall_cycles, u64 cpu0_ns)
++{
++	struct lkl_cpu_acct_preempt *pr = &cpu_acct_preempt;
++	u64 cpu1 = lkl_ops->thread_cputime();
++	u64 cpu_ns = cpu1 > cpu0_ns ? cpu1 - cpu0_ns : 0;
++	u64 wall_ns = lkl_tsc_cycles_to_ns(wall_cycles);
++	u64 lost = wall_ns > cpu_ns ? wall_ns - cpu_ns : 0;
++
++	if (ph >= LKL_CPU_ACCT_PREEMPT_OPS)
++		return;
++	pr->op_calls[ph]++;
++	pr->op_wall_ns[ph] += wall_ns;
++	pr->op_lost_ns[ph] += lost;
++	if (lost > pr->op_max_lost_ns[ph])
++		pr->op_max_lost_ns[ph] = lost;
++}
++
+ static void lkl_cpu_acct_hold_begin(unsigned int who)
+ {
+ 	cpu_acct_hold_sampled = lkl_ops->thread_cputime &&
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+index b0675c2..02d8acc 100644
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -1,5 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0
+ #include <linux/atomic.h>
++#include <linux/backing-dev.h>
++#include <linux/shmem_fs.h>
+ #include <linux/capability.h>
+ #include <linux/errno.h>
+ #include <linux/fs.h>
+@@ -148,12 +150,32 @@ struct lkl_ext_user_block {
+ 	bool published;
+ 	bool transient;
+ };
++static atomic_t lkl_ext_user_trip_reports = ATOMIC_INIT(0);
++
+ static void lkl_ext_user_block_free(struct lkl_ext_user_block *block)
+ {
+ 	unsigned int i;
+-	for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; ++i)
+-		if (block->pinned & BIT(i))
+-			put_page(block->pages[i]);
++	for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; ++i) {
++		if (!(block->pinned & BIT(i)))
++			continue;
++		/*
++		 * Tripwire (patch 0320): a block's pin must keep the page
++		 * alive.  A zero count means the page was freed under the
++		 * pin; putting it again would underflow a recycled page.
++		 */
++		if (unlikely(page_count(block->pages[i]) == 0)) {
++			lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_TRIP_BLOCKFREE,
++				0, 0, page_to_pfn(block->pages[i]));
++			if (atomic_inc_return(&lkl_ext_user_trip_reports) <= 8)
++				pr_emerg("ext_user_diag stage=trip_block_free pid=%d address=%#lx slot=%u pfn=%#lx mapped=%#x pinned=%#x shared=%d\n",
++					task_pid_vnr(current), block->address, i,
++					page_to_pfn(block->pages[i]),
++					block->mapped, block->pinned,
++					block->shared_file);
++			continue;
++		}
++		put_page(block->pages[i]);
++	}
+ 	kfree(block);
+ }
+ 
+@@ -267,6 +289,28 @@ static bool lkl_ext_user_dirty_mm(struct mm_struct *mm, struct file *file,
+ 	return exhausted;
+ }
+ 
++/* Like lkl_ext_user_mark_shared_dirty(NULL, ...) but never visits @skip: the
++ * caller already holds its mmap_lock (recursive read locking could deadlock
++ * with a queued writer). */
++static void lkl_ext_user_mark_shared_dirty_skip(struct mm_struct *skip,
++	struct file *file, unsigned long start, unsigned long end)
++{
++	unsigned long id, first = start / LKL_EXT_USER_LAYOUT_GRANULE,
++		last = end / LKL_EXT_USER_LAYOUT_GRANULE, next = 0;
++	unsigned int budget = 0;
++	struct mm_struct *member;
++
++	if (end < start)
++		return;
++	xa_for_each(&lkl_ext_user_projection_pins, id, member) {
++		if (member == skip || !mmget_not_zero(member))
++			continue;
++		(void)lkl_ext_user_dirty_mm(member, file, first, last,
++			&budget, false, &next);
++		mmput(member);
++	}
++}
++
+ void lkl_ext_user_mark_shared_dirty(struct mm_struct *mm, struct file *file,
+ 				    unsigned long start, unsigned long end)
+ {
+@@ -1150,14 +1194,54 @@ static bool lkl_ext_user_shared_cache_matches_pte(struct mm_struct *mm,
+  * it as an aligned order-2 run. The stale native block (which pins the old
+  * pages) is revoked first; dirty pages are written back; every mapper of the
+  * range is unmapped by the invalidation, so nothing aliases the old pages. */
++static void lkl_ext_user_mark_shared_dirty_skip(struct mm_struct *skip,
++	struct file *file, unsigned long start, unsigned long end);
++
+ static int lkl_ext_user_realign_file_quartet(struct mm_struct *mm,
+-		unsigned long base, struct address_space *mapping, pgoff_t first)
++		unsigned long base, struct address_space *mapping, pgoff_t first,
++		struct file *file)
+ {
+ 	struct lkl_ext_mm *context = mm->context.ext_user;
+ 	struct lkl_ext_user_block *block;
+ 	loff_t start = (loff_t)first << PAGE_SHIFT;
+ 	int error;
++	unsigned int i;
+ 
++	/*
++	 * invalidate_inode_pages2_range() DISCARDS the cached pages.  Only a
++	 * mapping with a backing store can recreate them: on tmpfs/shmem (or
++	 * anything that cannot write back) the discard would silently zero
++	 * data a native writer produced, so never realign those.
++	 */
++	if (!mapping_can_writeback(mapping) || shmem_mapping(mapping))
++		return -EOPNOTSUPP;
++	/*
++	 * Native stores through a shared mapping raise no Linux dirty fault:
++	 * a page written natively can look clean here and would be dropped by
++	 * the invalidation below.  Dirty this block's own pages first so the
++	 * write-back sees them (other mms' native writers are covered by the
++	 * periodic/boundary dirty accounting; invalidation of a page one of
++	 * their blocks pins fails with -EBUSY instead of dropping it).
++	 */
++	mutex_lock(&context->blocks_mutex);
++	block = lkl_ext_user_block_find(mm, base);
++	if (block && block->shared_file) {
++		for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; i++) {
++			struct folio *folio = page_folio(block->pages[i]);
++
++			if (folio->mapping == mapping &&
++			    !folio_test_dirty(folio) &&
++			    folio_pos(folio) < i_size_read(mapping->host)) {
++				folio_lock(folio);
++				if (folio->mapping == mapping)
++					folio_mark_dirty(folio);
++				folio_unlock(folio);
++			}
++		}
++	}
++	mutex_unlock(&context->blocks_mutex);
++	/* Other mms' native writers: dirty their blocks of this file too. */
++	lkl_ext_user_mark_shared_dirty_skip(mm, file, 0, ULONG_MAX);
+ 	error = filemap_write_and_wait_range(mapping, start,
+ 		start + LKL_EXT_USER_LAYOUT_GRANULE - 1);
+ 	if (error)
+@@ -1427,7 +1511,7 @@ int lkl_ext_user_pin_shared_file_block(struct mm_struct *mm,
+ 				pages[i] = NULL;
+ 			}
+ 		error = lkl_ext_user_realign_file_quartet(mm, base, mapping,
+-							  first);
++							  first, vma->vm_file);
+ 		if (!error) {
+ 			mapped = 0;
+ 			goto again;
+@@ -2743,6 +2827,18 @@ bool lkl_ext_user_pte_update(struct mm_struct *mm, unsigned long address,
+ 			unsigned int slot = (page - ALIGN_DOWN(page,
+ 				LKL_EXT_USER_LAYOUT_GRANULE)) >> PAGE_SHIFT;
+ 
++			/* Tripwire (patch 0320): a PTE must hold a reference. */
++			if (unlikely(pfn_valid(pte_pfn(next)) &&
++				     !is_zero_pfn(pte_pfn(next)) &&
++				     page_count(pfn_to_page(pte_pfn(next))) == 0)) {
++				lkl_cpu_acct_ph_add_aux(
++					LKL_CPU_ACCT_PH_TRIP_PTEREF0, 0, 0,
++					pte_pfn(next));
++				if (atomic_inc_return(&lkl_ext_user_trip_reports) <= 8)
++					pr_emerg("ext_user_diag stage=trip_pte_ref0 pid=%d address=%#lx pfn=%#lx\n",
++						task_pid_vnr(current), page,
++						pte_pfn(next));
++			}
+ 			if (block) {
+ 				spin_lock(&block->state_lock);
+ 				if (lkl_ext_user_ticket_parked(mm, page) &&
+@@ -4070,7 +4166,18 @@ static int lkl_ext_user_block_reconcile_nf(struct mm_struct *mm,
+ 			error = lkl_ext_user_flush_mm(mm);
+ 			if (error)
+ 				break;
+-			if (!block->moving) {
++			/*
++			 * Never free the block from inside a reconciling heal
++			 * (patch 0320): the outer rehome still compares and
++			 * re-publishes against it, and at the end of its own
++			 * inner CLEAR the PTEs are momentarily absent, which
++			 * looks exactly like an unmapped block.  The native
++			 * view is already unmapped above; a later reconcile
++			 * outside the heal frees it.
++			 */
++			if (!block->moving &&
++			    !(current_thread_info()->ext_migration_ticket &&
++			      current_thread_info()->ext_migration_ticket->reconciling)) {
+ 				xa_erase(&context->blocks,
+ 					 lkl_ext_user_block_key(base));
+ 				lkl_ext_user_block_free(block);
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index e15dd3c..9099b2e 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -423,6 +423,8 @@ int lkl_cpu_acct_holdhist_snapshot(struct lkl_cpu_acct_holdhist *out);
+  * 28 clone_copypte 29 clone_anonfork 30 filemap_fault 31 filemap_ra
+  * 32 clone_notif_start 33 clone_notif_end 34 clone_hostop
+  * 35 alloc_slow 36 alloc_compact 37 alloc_reclaim (aux: order)
++ * 38 trip_blockfree 39 trip_pteref0 (page-lifetime tripwires: count = hits,
++ * aux = pfn; 0320)
+  * (0314/0318: native page-fault, clone and page-cache fault stages).  Host ops (12..16) are
+  * synchronous host calls made with the lease held.
+  */
+@@ -545,6 +547,7 @@ int lkl_cpu_acct_irqs_snapshot(struct lkl_cpu_acct_irqs *out);
+ #define LKL_CPU_ACCT_PREEMPT_DECLARED_BY_KERNEL 1
+ #define LKL_CPU_ACCT_PREEMPT_HIST 24
+ #define LKL_CPU_ACCT_PREEMPT_WORST 8
++#define LKL_CPU_ACCT_PREEMPT_OPS 40
+ struct lkl_cpu_acct_preempt_ev {
+ 	uint64_t wall_ns, cpu_ns;
+ 	uint32_t kind, key, switches, pad;
+@@ -557,6 +560,15 @@ struct lkl_cpu_acct_preempt {
+ 	uint64_t long_holds, long_wall_ns, long_cpu_ns, long_preempted_ns;
+ 	uint64_t hist[LKL_CPU_ACCT_PREEMPT_HIST];
+ 	struct lkl_cpu_acct_preempt_ev worst[LKL_CPU_ACCT_PREEMPT_WORST];
++	/* Host calls (phases of lkl_cpu_acct_phases: 12 op_project, 13
++	 * op_inval_end, 14 op_release, 15 op_overlap, 16 op_attach) made after
++	 * a hold has run 2^23 cycles: calls, wall ns, ns the host thread was
++	 * off a core inside the call, longest gap (patch 0320). */
++#define LKL_CPU_ACCT_PREEMPT_OPS_DECLARED_BY_KERNEL 1
++	uint64_t op_calls[LKL_CPU_ACCT_PREEMPT_OPS];
++	uint64_t op_wall_ns[LKL_CPU_ACCT_PREEMPT_OPS];
++	uint64_t op_lost_ns[LKL_CPU_ACCT_PREEMPT_OPS];
++	uint64_t op_max_lost_ns[LKL_CPU_ACCT_PREEMPT_OPS];
+ };
+ int lkl_cpu_acct_preempt_snapshot(struct lkl_cpu_acct_preempt *out);
+ void lkl_cpu_acct_cputime_enable(int on);

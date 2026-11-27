@@ -1,0 +1,136 @@
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -109,7 +109,8 @@
+ 	lkl_ext_user_reserve_translation \
+ 	lkl_ext_user_defer_translation_release \
+ 	lkl_ext_user_release_translation lkl_ext_user_reserve_native \
+-	lkl_ext_user_release_native lkl_ext_user_project_page \
++	lkl_ext_user_release_native lkl_ext_user_reserve_foreign_arena \
++	lkl_ext_user_project_page \
+ 	lkl_ext_user_page_fault lkl_ext_user_fault_batch \
+ 	lkl_ext_user_fetch_instruction \
+ 	lkl_ext_user_copy_from_task lkl_ext_user_page_backing \
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -527,6 +527,11 @@
+ 	.fault = lkl_ext_user_translation_fault,
+ };
+ 
++static const struct vm_special_mapping lkl_ext_user_foreign_arena_mapping = {
++	.name = "[lkl-foreign]",
++	.fault = lkl_ext_user_translation_fault,
++};
++
+ bool lkl_ext_user_translation_vma(const struct vm_area_struct *vma)
+ {
+ 	return vma_is_special_mapping(vma, &lkl_ext_user_translation_mapping);
+@@ -535,6 +540,11 @@
+ static bool lkl_ext_user_metadata_vma(const struct vm_area_struct *vma)
+ {
+ 	return vma_is_special_mapping(vma, &lkl_ext_user_metadata_mapping);
++}
++
++static bool lkl_ext_user_foreign_arena_vma(const struct vm_area_struct *vma)
++{
++	return vma_is_special_mapping(vma, &lkl_ext_user_foreign_arena_mapping);
+ }
+ 
+ static void lkl_ext_user_log_metadata_refusal(struct mm_struct *mm,
+@@ -572,6 +582,8 @@
+ 						 vma->vm_end);
+ 		return -EFAULT;
+ 	}
++	if (lkl_ext_user_foreign_arena_vma(vma))
++		return -EFAULT;
+ 	return lkl_ext_user_translation_vma(vma) ? -EFAULT : 0;
+ }
+ 
+@@ -1305,16 +1317,18 @@
+ 	if (!lkl_ext_user_mm_managed(mm) || end <= start)
+ 		return 0;
+ 	context = mm->context.ext_user;
+-	/* Reject HEAP before owner-pin adoption or VMA splitting mutates an mm.
+-	 * Explicit release and mm teardown are not guest unmap operations.
++	/* Reject the HEAP and Linux-only foreign arena before owner-pin adoption
++	 * or VMA splitting mutates an mm. Explicit teardown is unaffected.
+ 	 */
+ 	if (!context->releasing_translation && !context->dying &&
+ 	    !context->failed && context->vmspace) {
+ 		for_each_vma_range(vmi, vma, end) {
+-			if (!lkl_ext_user_metadata_vma(vma))
+-				continue;
+-			lkl_ext_user_log_metadata_refusal(mm, start, end);
+-			return -ENOMEM;
++			if (lkl_ext_user_foreign_arena_vma(vma))
++				return -ENOMEM;
++			if (lkl_ext_user_metadata_vma(vma)) {
++				lkl_ext_user_log_metadata_refusal(mm, start, end);
++				return -ENOMEM;
++			}
+ 		}
+ 		vma_iter_set(&vmi, start);
+ 	}
+@@ -2812,8 +2826,8 @@
+ 	return error;
+ }
+ 
+-int lkl_ext_user_reserve_native(struct lkl_external_task *handle,
+-	u64 address, u64 length)
++static int lkl_ext_user_reserve_special(struct lkl_external_task *handle,
++	u64 address, u64 length, const struct vm_special_mapping *mapping)
+ {
+ 	struct vm_area_struct *vma;
+ 	struct mm_struct *mm;
+@@ -2849,7 +2863,7 @@
+ 	vma = find_vma_intersection(mm, address, address + length);
+ 	if (vma && vma->vm_start == address &&
+ 	    vma->vm_end == address + length &&
+-	    vma_is_special_mapping(vma, &lkl_ext_user_native_mapping)) {
++	    vma_is_special_mapping(vma, mapping)) {
+ 		error = 0;
+ 		goto unlock;
+ 	}
+@@ -2858,13 +2872,27 @@
+ 		goto unlock;
+ 	}
+ 	vma = _install_special_mapping(mm, address, length,
+-		VM_DONTEXPAND | VM_DONTDUMP, &lkl_ext_user_native_mapping);
++		VM_DONTEXPAND | VM_DONTDUMP, mapping);
+ 	error = IS_ERR(vma) ? PTR_ERR(vma) : 0;
+ unlock:
+ 	mmap_write_unlock(mm);
+ out:
+ 	lkl_ext_user_end(handle);
+ 	return error;
++}
++
++int lkl_ext_user_reserve_native(struct lkl_external_task *handle,
++	u64 address, u64 length)
++{
++	return lkl_ext_user_reserve_special(handle, address, length,
++		&lkl_ext_user_native_mapping);
++}
++
++int lkl_ext_user_reserve_foreign_arena(struct lkl_external_task *handle,
++	u64 address, u64 length)
++{
++	return lkl_ext_user_reserve_special(handle, address, length,
++		&lkl_ext_user_foreign_arena_mapping);
+ }
+ 
+ static int lkl_ext_user_release_special_mm(struct mm_struct *mm, u64 address,
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -178,6 +178,12 @@
+ 				     uint64_t);
+ int lkl_ext_user_reserve_native(struct lkl_external_task *, uint64_t,
+ 				uint64_t);
++/* Linux-only reservation above the runner image. Exact repetitions succeed;
++ * conflicting/partial mappings fail. It survives fork and CLONE_VM and
++ * cannot be replaced by guest mmap or munmap.
++ */
++int lkl_ext_user_reserve_foreign_arena(struct lkl_external_task *, uint64_t,
++				      uint64_t);
+ int lkl_ext_user_release_native(struct lkl_external_task *, uint64_t,
+ 				uint64_t);
+ /* Project an already-present PTE without advancing task execution state. */

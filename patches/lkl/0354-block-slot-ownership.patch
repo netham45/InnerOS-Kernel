@@ -1,0 +1,125 @@
+From: AcctKernel
+Subject: [PATCH] ext-user: never reuse a block slot page the block does not own
+
+A published anonymous block holds a reference on block->pages[slot] only while
+the slot is pinned (uninstalled / ghost) or its PTE maps that very page.  When
+the PTE of an installed slot is replaced by another page behind the block's
+back (COW, rebuild_anon_group, migration without a parked ticket) the old page
+is freed but pages[slot] keeps pointing at it with the pin gone.  rehome
+(`!fresh` block), the anonymous fault path and the ghost projection then used
+that dangling page: get_page() on a free page, a PTE on a page that is also in
+the allocator, and a whole quartet freed twice later (J2/J3 catches: appstreamcli,
+count=2 mapcount=0 on pages stamped free, double frees of consecutive pfns).
+
+ - rehome_block: a present PTE whose pfn differs from the block page of an
+   unpinned slot forces the existing `fresh` path (new quartet, previous block
+   retired; only its pinned slots are put).
+ - fault_block: an unpinned slot is treated like a stale ghost and goes through
+   rehome_block_noretry before the page is touched.
+ - projection_for_pte: a PTE-less block slot is mapped natively only when
+   pinned; otherwise the native page is released (UNMAP).
+New helper lkl_ext_user_block_slot_owned().
+---
+diff --git a/arch/lkl/include/asm/ext_user_mm.h b/arch/lkl/include/asm/ext_user_mm.h
+index e5f00db..d2d7be5 100644
+--- a/arch/lkl/include/asm/ext_user_mm.h
++++ b/arch/lkl/include/asm/ext_user_mm.h
+@@ -92,6 +92,11 @@ struct page *lkl_ext_user_block_slot(struct lkl_ext_user_block *block,
+ /* The slot's retained ghost page may still be mapped by another mm (fork). */
+ bool lkl_ext_user_block_slot_stale(struct lkl_ext_user_block *block,
+ 				   unsigned long address);
++/* True while the block itself owns a reference on the page of the slot at
++ * @address (pinned: uninstalled or ghost slot).  A slot that is neither pinned
++ * nor mapped has a dangling pages[] entry (patch 0354). */
++bool lkl_ext_user_block_slot_owned(struct lkl_ext_user_block *block,
++				   unsigned long address);
+ int lkl_ext_user_rehome_block(struct mm_struct *mm, unsigned long address);
+ int lkl_ext_user_rehome_range(struct mm_struct *mm, unsigned long start,
+ 			      unsigned long end);
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+index 2ac9385..742df26 100644
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -1147,6 +1147,14 @@ struct page *lkl_ext_user_block_slot(struct lkl_ext_user_block *block,
+ 	return block->pages[slot];
+ }
+ 
++bool lkl_ext_user_block_slot_owned(struct lkl_ext_user_block *block,
++				   unsigned long address)
++{
++	unsigned int slot = (address - block->address) >> PAGE_SHIFT;
++
++	return READ_ONCE(block->pinned) & BIT(slot);
++}
++
+ bool lkl_ext_user_block_slot_stale(struct lkl_ext_user_block *block,
+ 				   unsigned long address)
+ {
+@@ -2588,7 +2596,10 @@ static int lkl_ext_user_projection_for_pte(struct mm_struct *mm,
+ 		if (vma && address < lkl_ext_user_populatable_end(vma,
+ 							  address + PAGE_SIZE))
+ 			return -EAGAIN;
+-		if (block) {
++		/* Only an owned (pinned) slot may expose its page natively:
++		 * pages[slot] of a slot that is neither pinned nor mapped
++		 * dangles (patch 0354). */
++		if (block && (READ_ONCE(block->pinned) & BIT(slot))) {
+ 			*op = (struct lkl_ext_user_projection) {
+ 				.kind = LKL_EXT_USER_PROJECT_MAP,
+ 				.address = address, .length = PAGE_SIZE,
+diff --git a/mm/memory.c b/mm/memory.c
+index 41d0996..658fc25 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -5564,7 +5564,7 @@ static int __lkl_ext_user_rehome_block(struct mm_struct *mm,
+ 	struct vm_area_struct *shared = NULL;
+ 	bool aligned = false, need_commit = false, file_write = false;
+ 	bool same_slots = true, shared_cow = false, fresh, shared_block;
+-	bool obsolete;
++	bool obsolete, stale_slot = false;
+ 	int error = 0;
+ 
+ 	if (!lkl_ext_user_anon_quartets(mm))
+@@ -5602,8 +5602,16 @@ static int __lkl_ext_user_rehome_block(struct mm_struct *mm,
+ 			aligned = false;
+ 		if (block && pte_pfn(entry) !=
+ 		    page_to_pfn(lkl_ext_user_block_slot(block,
+-						       base + i * PAGE_SIZE)))
++						       base + i * PAGE_SIZE))) {
+ 			same_slots = false;
++			/* This PTE would be moved onto the block's page of the
++			 * slot, which holds no reference unless the slot is
++			 * pinned (its PTE was replaced behind the block): the
++			 * page may already be free.  Replace the quartet. */
++			if (!lkl_ext_user_block_slot_owned(block,
++						base + i * PAGE_SIZE))
++				stale_slot = true;
++		}
+ 		if (vma && (vma->vm_flags & (VM_WRITE | VM_SHARED)) == VM_WRITE) {
+ 			struct page *page = vm_normal_page(vma,
+ 				base + i * PAGE_SIZE, entry);
+@@ -5663,7 +5671,7 @@ static int __lkl_ext_user_rehome_block(struct mm_struct *mm,
+ 			return -EOPNOTSUPP;
+ 		}
+ 	}
+-	fresh = block && (obsolete || shared_cow || noretry);
++	fresh = block && (obsolete || shared_cow || noretry || stale_slot);
+ 
+ 	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, mm, base,
+ 				base + LKL_EXT_USER_LAYOUT_GRANULE);
+@@ -6062,6 +6070,7 @@ static vm_fault_t lkl_ext_user_fault_block(struct vm_fault *vmf,
+ 	 * Replace the whole quartet with a fresh one first, as reconcile does.
+ 	 */
+ 	if (lkl_ext_user_block_slot_stale(block, addr) ||
++	    !lkl_ext_user_block_slot_owned(block, addr) ||
+ 	    (folio_test_anon(page_folio(page)) &&
+ 	     folio_mapcount(page_folio(page)))) {
+ 		int error;
+@@ -6080,6 +6089,7 @@ static vm_fault_t lkl_ext_user_fault_block(struct vm_fault *vmf,
+ 			return PTR_ERR(block) == -ENOMEM ? VM_FAULT_OOM :
+ 							   VM_FAULT_SIGBUS;
+ 		if (lkl_ext_user_block_slot_stale(block, addr) ||
++		    !lkl_ext_user_block_slot_owned(block, addr) ||
+ 		    (folio_test_anon(page_folio(page)) &&
+ 		     folio_mapcount(page_folio(page)))) {
+ 			/* The shared page survived the rehome: never touch it. */

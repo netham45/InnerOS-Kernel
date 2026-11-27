@@ -1,0 +1,73 @@
+diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/host_ops.h
+--- a/arch/lkl/include/uapi/asm/host_ops.h
++++ b/arch/lkl/include/uapi/asm/host_ops.h
+@@ -313,6 +313,10 @@
+ 
+ 	/* Optional host lock-order check before every LKL CPU acquisition. */
+ 	void (*cpu_acquire)(void);
++	/* Caller-owned, lock-free host trace; disabled in production kernels. */
++	void (*cpu_lease_trace)(unsigned int operation, lkl_thread_t thread,
++				int pid, const char *comm,
++				unsigned long caller0, unsigned long caller1);
+ 
+ 	/* Native VM granule used for hosted aliases; defaults to LKL PAGE_SIZE. */
+ 	unsigned long (*host_page_size)(void);
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -79,6 +79,19 @@
+ }
+ #endif
+ 
++/* A diagnostic callback never waits for CPU ownership. */
++#if defined(LKL_EXT_DIAGNOSTIC) && LKL_EXT_DIAGNOSTIC
++#define LKL_CPU_TRACE(op, thread) do { \
++	if (lkl_ops->cpu_lease_trace) \
++		lkl_ops->cpu_lease_trace(op, thread, cpu.owner_pid, \
++			cpu.owner_comm, \
++			(unsigned long)__builtin_return_address(0), \
++			(unsigned long)__builtin_return_address(1)); \
++} while (0)
++#else
++#define LKL_CPU_TRACE(op, thread) do { } while (0)
++#endif
++
+ static int __cpu_try_get_lock(int n, bool woken)
+ {
+ 	lkl_thread_t self;
+@@ -109,6 +122,7 @@
+ #endif
+ 	cpu.owner = self;
+ 	cpu.count++;
++	LKL_CPU_TRACE(1, self);
+ 
+ 	return 1;
+ }
+@@ -126,9 +140,11 @@
+ 	if (cpu.count > 1)
+ 		lkl_bug("bad count while changing owner\n");
+ #if defined(LKL_EXT_DIAGNOSTIC) && LKL_EXT_DIAGNOSTIC
++	LKL_CPU_TRACE(2, cpu.owner);
+ 	lkl_cpu_record_owner_task();
+ #endif
+ 	cpu.owner = owner;
++	LKL_CPU_TRACE(3, owner);
+ 	lkl_ops->mutex_unlock(cpu.lock);
+ }
+ void lkl_cpu_assert_fiber_switch(void)
+@@ -228,6 +244,7 @@
+ 	}
+ 
+ 	if (--cpu.count > 0) {
++		LKL_CPU_TRACE(4, cpu.owner);
+ 		lkl_ops->mutex_unlock(cpu.lock);
+ 		return;
+ 	}
+@@ -239,6 +256,7 @@
+ 		lkl_ops->sem_up(cpu.sem);
+ 	}
+ 
++	LKL_CPU_TRACE(2, cpu.owner);
+ #if defined(LKL_EXT_DIAGNOSTIC) && LKL_EXT_DIAGNOSTIC
+ 	cpu.owner_pid = 0;
+ 	cpu.owner_comm[0] = 0;

@@ -1,0 +1,45 @@
+# Packages of the graphics stress image (Ubuntu 24.04 "noble", the canonical rootfs.base.ext4 plus these).  One name per line; scripts/gfx/build-rootfs.sh installs them with
+# --no-install-recommends.  Stock Ubuntu packages only.
+# --- headless X, tools used by the workloads
+xvfb
+x11-utils
+x11-xserver-utils
+xauth
+dbus
+dbus-x11
+imagemagick
+xdotool
+psmisc
+procps
+# --- software GL / Vulkan (Mesa llvmpipe, lavapipe)
+libgl1-mesa-dri
+mesa-utils
+mesa-vulkan-drivers
+vulkan-tools
+glmark2-x11
+# --- KDE Plasma 5.27 X11 session (and kwin_wayland for the Wayland bonus)
+plasma-desktop
+plasma-workspace
+kwin-x11
+kwin-wayland
+breeze
+qtwayland5
+kde-spectacle
+fonts-noto-core
+libqt5quick5
+qml-module-qtquick-controls2
+qml-module-qtquick-layouts
+qml-module-qtquick-window2
+# --- stage 2 (natvm.sh extra): KDE apps driven by xdotool, mpv, SuperTuxKart, Flatpak/bubblewrap
+konsole
+dolphin
+kate
+systemsettings
+mpv
+supertuxkart
+flatpak
+bubblewrap
+xdg-desktop-portal
+wget
+ca-certificates
+strace

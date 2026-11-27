@@ -1,0 +1,9 @@
+xwayland=/usr/bin/Xwayland
+have_terminate_delay=true
+have_listenfd=true
+have_no_touch_pointer_emulation=true
+have_force_xrandr_emulation=false
+
+Name: xwayland
+Description: the guest's Xwayland (stand-in .pc: wlroots only needs the path and feature flags)
+Version: 23.2.6

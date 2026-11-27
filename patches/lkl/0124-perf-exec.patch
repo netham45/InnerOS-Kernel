@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000124 Mon Sep 17 00:00:00 2001
+From: Nathan Ladwig <netham45@gmail.com>
+Date: Sun, 18 Oct 2026 23:59:00 +0000
+Subject: [PATCH] lkl: qualify shared translated images by file mode
+
+Carry a single trusted property from the authoritative Linux VMA to the
+supervisor: whether an executable PTE is backed by a regular file readable by
+other users.  The supervisor uses it only to decide whether translated code may
+enter its cross-process image cache.  Anonymous, non-executable, and private
+file mappings remain unqualified.
+---
+ arch/lkl/include/asm/ext_user.h  |  4 ++++
+ arch/lkl/kernel/ext_user/mm.c    | 28 +++++++++++++++++++++++++++-
+ tools/lkl/include/lkl_ext_user.h |  2 ++
+ 3 files changed, 33 insertions(+), 1 deletion(-)
+
+diff --git a/arch/lkl/include/asm/ext_user.h b/arch/lkl/include/asm/ext_user.h
+index 620184956..9f5b678f1 100644
+--- a/arch/lkl/include/asm/ext_user.h
++++ b/arch/lkl/include/asm/ext_user.h
+@@ -93,6 +93,8 @@ struct lkl_ext_user_lifecycle {
+ #define LKL_EXT_USER_PROT_WRITE		(1U << 1)
+ #define LKL_EXT_USER_PROT_EXEC		(1U << 2)
+ 
++#define LKL_EXT_USER_PROJECT_FILE_WORLD_READABLE	(1U << 0)
++
+ enum lkl_ext_user_projection_kind {
+ 	LKL_EXT_USER_PROJECT_MAP = 1,
+ 	LKL_EXT_USER_PROJECT_UNMAP = 2,
+@@ -104,6 +106,8 @@ enum lkl_ext_user_projection_kind {
+ struct lkl_ext_user_projection {
+ 	u32 kind;
+ 	u32 prot;
++	u32 flags;
++	u32 reserved;
+ 	u64 address;
+ 	u64 length;
+ 	u64 physical_offset;
+
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+index 4e6cccbfb..e7f64a0bc 100644
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0
+ #include <linux/atomic.h>
+ #include <linux/errno.h>
++#include <linux/fs.h>
+ #include <linux/mm.h>
+ #include <linux/mmu_notifier.h>
+ #include <linux/pgtable.h>
+@@ -148,6 +149,8 @@ static bool lkl_ext_user_projection_mergeable(
+ 	u64 left_end, right_end;
+ 
+ 	if (left->kind != right->kind || left->prot != right->prot ||
++	    left->flags != right->flags ||
++	    left->reserved != right->reserved ||
+ 	    left->mm_id != right->mm_id ||
+ 	    left->address > U64_MAX - left->length ||
+ 	    right->address > U64_MAX - right->length)
+@@ -191,6 +194,8 @@ static void lkl_ext_user_projection_append(struct lkl_ext_mm *context,
+ 	 * coalescing an always-safe over-revocation. */
+ 	operation.kind = LKL_EXT_USER_PROJECT_UNMAP;
+ 	operation.prot = 0;
++	operation.flags = 0;
++	operation.reserved = 0;
+ 	operation.physical_offset = 0;
+ 	operation.mm_id = context->id;
+ 	if (context->pending_count) {
+@@ -273,6 +274,23 @@ static u32 lkl_ext_user_pte_protection(struct mm_struct *mm,
+ 	return protection;
+ }
+ 
++static u32 lkl_ext_user_projection_flags(struct mm_struct *mm,
++	unsigned long address, u32 protection)
++{
++	struct vm_area_struct *vma;
++	struct inode *inode;
++
++	if (!(protection & LKL_EXT_USER_PROT_EXEC))
++		return 0;
++	vma = vma_lookup(mm, address);
++	if (!vma || !vma->vm_file)
++		return 0;
++	inode = file_inode(vma->vm_file);
++	if (!S_ISREG(inode->i_mode) || !(inode->i_mode & S_IROTH))
++		return 0;
++	return LKL_EXT_USER_PROJECT_FILE_WORLD_READABLE;
++}
++
+ static u32 lkl_ext_user_pte_raw_protection(pte_t pte)
+ {
+ 	u32 protection = 0;
+@@ -293,6 +310,7 @@ static int lkl_ext_user_projection_for_pte(struct mm_struct *mm,
+ {
+ 	struct lkl_ext_mm *context = mm->context.ext_user;
+ 	unsigned long physical;
++	u32 protection;
+ 
+ 	if (!pte_present(pte)) {
+ 		*op = (struct lkl_ext_user_projection) {
+@@ -307,9 +325,12 @@ static int lkl_ext_user_projection_for_pte(struct mm_struct *mm,
+ 	if (physical < memory_start || physical >= memory_end ||
+ 	    physical > memory_end - PAGE_SIZE)
+ 		return LKL_EXT_USER_PFN_OUTSIDE_RAM;
++	protection = lkl_ext_user_pte_protection(mm, address, pte);
+ 	*op = (struct lkl_ext_user_projection) {
+ 		.kind = LKL_EXT_USER_PROJECT_MAP,
+-		.prot = lkl_ext_user_pte_protection(mm, address, pte),
++		.prot = protection,
++		.flags = lkl_ext_user_projection_flags(mm, address,
++			protection),
+ 		.address = address,
+ 		.length = PAGE_SIZE,
+ 		.physical_offset = physical - memory_start,
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index 7229421e8..81138462f 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -62,13 +62,15 @@ struct lkl_ext_user_lifecycle {
+ #define LKL_EXT_USER_PROT_READ (1U << 0)
+ #define LKL_EXT_USER_PROT_WRITE (1U << 1)
+ #define LKL_EXT_USER_PROT_EXEC (1U << 2)
++#define LKL_EXT_USER_PROJECT_FILE_WORLD_READABLE (1U << 0)
+ 
+ enum lkl_ext_user_projection_kind {
+ 	LKL_EXT_USER_PROJECT_MAP = 1,
+ 	LKL_EXT_USER_PROJECT_UNMAP = 2,
+ 	LKL_EXT_USER_PROJECT_PROTECT = 3,
+ };
+ struct lkl_ext_user_projection {
+ 	uint32_t kind, prot;
++	uint32_t flags, reserved;
+ 	uint64_t address, length, physical_offset, mm_id;
+ };
+-- 
+2.51.0

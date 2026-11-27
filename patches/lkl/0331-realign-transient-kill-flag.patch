@@ -1,0 +1,47 @@
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -1627,6 +1627,20 @@
+ 			goto again;
+ 		}
+ 		branch = "file_cache_realign_failed";
++		/* F192: a journald journal mapping failed its realign and the
++		 * access became a fatal native fault (then an unkillable
++		 * journald wedged /dev/log for the whole guest).  Busy / lock
++		 * contention / interrupted / out-of-memory are transient (an
++		 * invalidate_lock reader, a page under writeback or pinned by
++		 * another mm's block): ask the host to retry the fault.  Say
++		 * which errno it was either way. */
++		pr_warn_ratelimited("lkl_ext_user_quartet realign_error=%d address=%lx first=%lu file=%pD\n",
++			error, base, (unsigned long)first, vma->vm_file);
++		if (error == -EBUSY || error == -EAGAIN || error == -EINTR ||
++		    error == -ENOMEM) {
++			error = -EAGAIN;
++			goto release;
++		}
+ 	}
+ 	error = -EINVAL;
+ 	goto release;
+--- a/arch/lkl/kernel/external_tasks.c
++++ b/arch/lkl/kernel/external_tasks.c
+@@ -4804,7 +4804,8 @@
+ 			(handle->exec_detach_pending ? 4 : 0) |
+ 			(handle->wait_cancel_pending ? 8 : 0) |
+ 			(handle->syscall_active ? 16 : 0) | (pending ? 32 : 0) |
+-			(t->thread.ext_user_is_syscall ? 64 : 0);
++			(t->thread.ext_user_is_syscall ? 64 : 0) |
++			(fatal_signal_pending(t) ? 128 : 0);
+ 		e->syscall_number = handle->syscall_number;
+ 		e->off_ms = off_ms;
+ 		{
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -647,7 +647,8 @@
+ 	uint32_t handle_state;	/* enum lkl_external_task_state */
+ 	uint32_t flags;		/* 1 ext_user_active, 2 notifier set, 4 exec_detach_pending,
+ 				 * 8 wait_cancel_pending, 16 syscall_active, 32 sigpending,
+-				 * 64 ext_user_is_syscall */
++				 * 64 ext_user_is_syscall, 128 fatal signal pending
++				 * (SIGKILL queued / group exit; patch 0331) */
+ 	int32_t syscall_number;
+ 	uint32_t pad;
+ 	uint64_t off_ms;	/* time since last switched out (0 = running) */

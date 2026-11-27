@@ -1,0 +1,151 @@
+{
+  "blob_path_on_console": "/data/module-loader/phase3_hello.blob",
+  "cflags_extra": [
+    "-DPHASE3_ACK_CHANNEL",
+    "-DPHASE3_BOOTSTRAP_HARDEN",
+    "-DPHASE3_CORE_MODE",
+    "-DPHASE3_IFACE_CALLBACKS",
+    "-DPHASE3_REINIT",
+    "-DPHASE3_SEGMENT_PERMISSIONS",
+    "-DPHASE3_SESSION_LOOP",
+    "-DLOADER_ACK_ACCEPT_MS=43200000",
+    "-DPHASE3_SESSION_MODE",
+    "-pthread",
+    "-I$ROOT/ps5",
+    "-DPHASE3_SYNC_PMAP",
+    "-DPHASE3_TEMP_TRACE",
+    "-DPHASE3_REINIT_HOLD",
+    "-DPHASE3_REINIT_HOLD_ONLY"
+  ],
+  "elf": "module_loader.elf",
+  "elf_sha256": "6cf69a221166e34573ae40f95bd30e6ef8cdc7112fa52be0599f4d13e91e2b5b",
+  "elf_size": 357656,
+  "knobs": [
+    "PHASE3_ACK_CHANNEL",
+    "PHASE3_BOOTSTRAP_HARDEN",
+    "PHASE3_CORE_MODE",
+    "PHASE3_IFACE_CALLBACKS",
+    "PHASE3_REINIT",
+    "PHASE3_REINIT_HOLD",
+    "PHASE3_REINIT_HOLD_ONLY",
+    "PHASE3_SEGMENT_PERMISSIONS",
+    "PHASE3_SESSION_LOOP",
+    "PHASE3_SESSION_MODE",
+    "PHASE3_SYNC_PMAP",
+    "PHASE3_TEMP_TRACE"
+  ],
+  "label": "core18h",
+  "loader_lock_sha256": "125e2806845763606471bd9d8c92187955c9a52edc1a67d976dc66b7f268cd40",
+  "patches": [
+    {
+      "name": "standalone-00-build-knobs.patch",
+      "sha256": "51b72aad9dc9a4e209e589bec45afa9cacc6b086ff3fff21628474dd8ef6106a"
+    },
+    {
+      "name": "standalone-10-ack-channel.patch",
+      "sha256": "6b4ca1450904d20d9e71287e216f0ae74ab37fb2ff6c00a1733b5a5bded99e0e"
+    },
+    {
+      "name": "standalone-30-segment-permissions.patch",
+      "sha256": "12cffdf4ab0b0c0fba4b8afd614801954177507ba9bebc0f04241e4533a16205"
+    },
+    {
+      "name": "standalone-40-core-mode.patch",
+      "sha256": "1429300d944fdcbd0ea5d0250155c17b5f5e90b08a1f21a2ab2de47ff02fd598"
+    },
+    {
+      "name": "standalone-60-reinit.patch",
+      "sha256": "3aea29c60bcb9b3f7c0b17a4e3cb276115360ac22c7eaab959a7abb8bbaabca5"
+    },
+    {
+      "name": "standalone-70-session-mode.patch",
+      "sha256": "81f914d7df1761c4c1068d5ba8f67eb37bdc09d5146fcfdf97d0a4f6e1457715"
+    },
+    {
+      "name": "standalone-80-session-loop.patch",
+      "sha256": "7c670cb2bc3af4b90b39f4810fd3c41827e271443a1735f65e977ef1a4bbba04"
+    },
+    {
+      "name": "standalone-89-ml-lib.patch",
+      "sha256": "c39f80bdc1e8398026975b8b84add3d87dcb90a6b6689eb86a3fc41af0bb6375"
+    },
+    {
+      "name": "standalone-90-cfi-diag.patch",
+      "sha256": "f8b2961e5925e8c05844cb20d9a898405193944de78bc1831f3e3f16464229c4"
+    },
+    {
+      "name": "standalone-92-sync-pmap-arg.patch",
+      "sha256": "8cc2111afea73e9909a332972edab25b8eb717a7b10a330b92d706d3973d448e"
+    },
+    {
+      "name": "standalone-93-bootstrap-harden.patch",
+      "sha256": "a7f204f1c196303caf04adf565a2d51c5f3e07637194516a281b917d1d9f7bcb"
+    },
+    {
+      "name": "standalone-94-prev-ring.patch",
+      "sha256": "ee1c9c681e510e9a81ab815f84b76f6ad879d8e6aed851f962c164dbb68a13c0"
+    },
+    {
+      "name": "standalone-95-unquarantine.patch",
+      "sha256": "32d8067824ff25c377eebc0d81b6eb169b41079173c17a304910362f2602e18b"
+    },
+    {
+      "name": "standalone-96-dead-attachment.patch",
+      "sha256": "d8e037f36dcd9cd15260751d570a3c0795c3183ac2b6e10982283c0a1cf3f38b"
+    },
+    {
+      "name": "standalone-97-sync-before-marker.patch",
+      "sha256": "6367b0ec7c1b71cbae546f7895c566578ca88a6a76e50e37507a83eee9913969"
+    },
+    {
+      "name": "standalone-98-core-stage3.patch",
+      "sha256": "598e894a19d5a6db7af5dccba1dd4b785d509718912a18d6dd4517ae49ffee16"
+    },
+    {
+      "name": "standalone-99-session-syscall.patch",
+      "sha256": "8971899437586822577b6557043abbfaa7205bd8903d9753034e1d68583c9ad0"
+    },
+    {
+      "name": "standalone-99h-reinit-hold.patch",
+      "sha256": "81b9ee83aaf90e9ecf69d9d803430cae69bbfa8aeb8eb953573a74d860530ee7"
+    },
+    {
+      "name": "standalone-99y-temp-route-trace.patch",
+      "sha256": "542f3fb4146642646556fdd7b95dfd08014d6a8ac2c75cd76b9b2fed27e4f1cf"
+    },
+    {
+      "name": "standalone-99z-fresh-path-acks.patch",
+      "sha256": "faeb7f25d7820eec74bac899d4b262c126ad18de8f17446a9996add523b7b89d"
+    }
+  ],
+  "repo_inputs": {
+    "ps5/iface/runtime/callback_wait.h": "76b363fd8105ae75050e4d395472f887c1c5e324cfbbceb1903646b9fdea5622",
+    "ps5/iface/runtime/clone_extension.h": "bd72bc73e0e7046c1a8c684672c12c2eef1c68c1da7df59d6bf465d2e14ce067",
+    "ps5/iface/runtime_register_witness.h": "375707583a53d9830de77ca0ce841c9bfc1b53b0e7bf4c8ceedccdd5ad209533",
+    "ps5/iface/runtime_witness.h": "d2609bcd03f1f6e5b212c7030c071cddc5c2ec6a59e3189eee938a3c2a1a78d1",
+    "ps5/iface/runtime_witness_user.h": "3df3d3e373e91127a71b659d80b71eb70945145d3910f37fe211cb038dfc92c2",
+    "ps5/iface_runtime_mode.h": "a710308e10d84a9d2f63351014b8c2bb3fe6604ce0f43f07f93694fc3edcfa6a"
+  },
+  "reproducible": {
+    "identical": true,
+    "second_build_dir": "repro/src (different path, same debug-prefix-map)",
+    "second_build_sha256": "6cf69a221166e34573ae40f95bd30e6ef8cdc7112fa52be0599f4d13e91e2b5b"
+  },
+  "sections": {
+    ".data": "639e787eb1f7399020cf0527569f0af67e541d15fc5c7c4f73076266d1b19686",
+    ".data.rel.ro": "6c8bc10bede095b65cde091487e619417888c4f4ad4b5467c320d9c17459b911",
+    ".dynstr": "e0b1aaa7364805961b870d6ea1cb0c82fea9e21361d5d0f73450791ba20714e9",
+    ".dynsym": "63d640b668dd0248d49c2f3a66c656f4462161aed482e0178031f3dbd1539feb",
+    ".rela.dyn": "b914e9776ea4c9b0996b42cdfd129ce248444959c74ccd94ddbf809220bd1cf7",
+    ".rodata": "850b7ff5d388cc5549c172abcb3c0e6c631a813ecd5db679f5bab59ffd26b223",
+    ".text": "c4713578d739cd5f0494fcdc7550cfdd627afb6acdc5dd946bcffc596d098208"
+  },
+  "sha256sums_file_sha256": "cd753d4dbd176a20b216c57c29e2470179d9c701e2c69ba64927df5db84cb038",
+  "source_state": "26896340640589a12c4dbb11f159d938b53b6f4f7656773a021303d050e1ecc1",
+  "toolchain": {
+    "compiler": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+    "kind": "sdk-host",
+    "sdk_sha256": "4d06eab777bb135705b5a6816688c9132efb246093fe606ac488ab6cf65ca5b0",
+    "sdk_tag": "v0.44"
+  }
+}

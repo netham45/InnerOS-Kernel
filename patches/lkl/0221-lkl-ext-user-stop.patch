@@ -1,0 +1,341 @@
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -59,6 +59,7 @@
+ LKL_ENTRY_POINTS := lkl_start_kernel lkl_sys_halt lkl_syscall lkl_trigger_irq \
+ 	lkl_get_free_irq lkl_put_irq lkl_is_running lkl_bug lkl_printf \
+ 	lkl_init lkl_cleanup lkl_sched_profile_snapshot lkl_cpu_lease_snapshot \
++	lkl_cpu_lease_profile_snapshot \
+ 	lkl_external_task_claim_init \
+ 	lkl_external_task_bind lkl_external_task_bind_diagnostic \
+ 	lkl_external_task_try_bind lkl_external_task_unbind \
+@@ -97,6 +98,7 @@
+ ifeq ($(CONFIG_LKL_EXT_USER),y)
+ LKL_ENTRY_POINTS += \
+ 	lkl_ext_user_syscall lkl_ext_user_resume lkl_ext_user_fault \
++	lkl_ext_user_stop \
+ 	lkl_ext_user_set_xstate lkl_ext_user_get_xstate \
+ 	lkl_ext_user_take_signal_events lkl_ext_user_put_projection \
+ 	lkl_ext_user_flush_projection_releases \
+diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/host_ops.h
+--- a/arch/lkl/include/uapi/asm/host_ops.h
++++ b/arch/lkl/include/uapi/asm/host_ops.h
+@@ -14,6 +14,16 @@
+ 	unsigned int handoffs;
+ 	int owner_pid;
+ 	char owner_comm[16];
++};
++
++/* Profile-only, bounded by the number of distinct command names. */
++#define LKL_CPU_LEASE_PROFILE_SLOTS 64
++struct lkl_cpu_lease_comm_stat {
++	char comm[16];
++	unsigned long long acquisitions, wait_ns, hold_ns;
++};
++struct lkl_cpu_lease_profile {
++	struct lkl_cpu_lease_comm_stat slots[LKL_CPU_LEASE_PROFILE_SLOTS];
+ };
+ 
+ struct lkl_jmp_buf {
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -7,6 +7,9 @@
+ #include <asm/sched.h>
+ #include <asm/syscalls.h>
+ #include <linux/cpu.h>
++#if defined(PS5_HOTPATH) && PS5_HOTPATH
++#include <linux/timekeeping.h>
++#endif
+ 
+ /*
+  * This structure is used to get access to the "LKL CPU" that allows us to run
+@@ -56,6 +59,10 @@
+ 	lkl_thread_t owner;
+ 	int owner_pid;
+ 	char owner_comm[16];
++#if defined(PS5_HOTPATH) && PS5_HOTPATH
++	u64 hold_start_ns;
++	unsigned int profile_index;
++#endif
+ 	/* semaphore for threads waiting the CPU */
+ 	struct lkl_sem *sem;
+ 	/* semaphore used for shutdown */
+@@ -92,6 +99,50 @@
+ #define LKL_CPU_TRACE(op, thread) do { } while (0)
+ #endif
+ 
++#if defined(PS5_HOTPATH) && PS5_HOTPATH
++static struct lkl_cpu_lease_profile lease_profile;
++
++static unsigned int lkl_cpu_profile_slot(void)
++{
++	struct thread_info *ti = current_thread_info();
++	const char *comm = ti && ti->task ? ti->task->comm : "host";
++	unsigned int i;
++
++	for (i = 0; i < LKL_CPU_LEASE_PROFILE_SLOTS - 1; i++) {
++		struct lkl_cpu_lease_comm_stat *slot = &lease_profile.slots[i];
++
++		if (!slot->comm[0]) {
++			strscpy(slot->comm, comm, sizeof(slot->comm));
++			return i;
++		}
++		if (!strncmp(slot->comm, comm, sizeof(slot->comm)))
++			return i;
++	}
++	strscpy(lease_profile.slots[i].comm, "<other>",
++		sizeof(lease_profile.slots[i].comm));
++	return i;
++}
++
++int lkl_cpu_lease_profile_snapshot(struct lkl_cpu_lease_profile *profile)
++{
++	int ret;
++
++	if (!profile)
++		return -EINVAL;
++	ret = lkl_cpu_get();
++	if (ret < 0)
++		return ret;
++	*profile = lease_profile;
++	lkl_cpu_put();
++	return 0;
++}
++#else
++int lkl_cpu_lease_profile_snapshot(struct lkl_cpu_lease_profile *profile)
++{
++	return -EOPNOTSUPP;
++}
++#endif
++
+ static int __cpu_try_get_lock(int n, bool woken)
+ {
+ 	lkl_thread_t self;
+@@ -119,6 +170,13 @@
+ #if defined(LKL_EXT_DIAGNOSTIC) && LKL_EXT_DIAGNOSTIC
+ 	if (!cpu.owner)
+ 		lkl_cpu_record_owner_task();
++#endif
++#if defined(PS5_HOTPATH) && PS5_HOTPATH
++	if (!cpu.owner) {
++		cpu.profile_index = lkl_cpu_profile_slot();
++		cpu.hold_start_ns = ktime_get_ns();
++		lease_profile.slots[cpu.profile_index].acquisitions++;
++	}
+ #endif
+ 	cpu.owner = self;
+ 	cpu.count++;
+@@ -143,6 +201,12 @@
+ 	LKL_CPU_TRACE(2, cpu.owner);
+ 	lkl_cpu_record_owner_task();
+ #endif
++#if defined(PS5_HOTPATH) && PS5_HOTPATH
++	lease_profile.slots[cpu.profile_index].hold_ns +=
++		ktime_get_ns() - cpu.hold_start_ns;
++	cpu.profile_index = lkl_cpu_profile_slot();
++	cpu.hold_start_ns = ktime_get_ns();
++#endif
+ 	cpu.owner = owner;
+ 	LKL_CPU_TRACE(3, owner);
+ 	lkl_ops->mutex_unlock(cpu.lock);
+@@ -160,6 +224,9 @@
+ int lkl_cpu_get(void)
+ {
+ 	int ret;
++#if defined(PS5_HOTPATH) && PS5_HOTPATH
++	u64 started_ns = ktime_get_ns();
++#endif
+ 
+ 	if (lkl_ops->cpu_acquire)
+ 		lkl_ops->cpu_acquire();
+@@ -174,6 +241,11 @@
+ 		ret = __cpu_try_get_lock(0, true);
+ 	}
+ 
++#if defined(PS5_HOTPATH) && PS5_HOTPATH
++	if (ret >= 0 && cpu.count == 1)
++		lease_profile.slots[cpu.profile_index].wait_ns +=
++			ktime_get_ns() - started_ns;
++#endif
+ 	__cpu_try_get_unlock(ret, 1);
+ 
+ 	return ret;
+@@ -256,6 +328,10 @@
+ 		lkl_ops->sem_up(cpu.sem);
+ 	}
+ 
++#if defined(PS5_HOTPATH) && PS5_HOTPATH
++	lease_profile.slots[cpu.profile_index].hold_ns +=
++		ktime_get_ns() - cpu.hold_start_ns;
++#endif
+ 	LKL_CPU_TRACE(2, cpu.owner);
+ #if defined(LKL_EXT_DIAGNOSTIC) && LKL_EXT_DIAGNOSTIC
+ 	cpu.owner_pid = 0;
+diff --git a/arch/lkl/kernel/external_tasks.c b/arch/lkl/kernel/external_tasks.c
+--- a/arch/lkl/kernel/external_tasks.c
++++ b/arch/lkl/kernel/external_tasks.c
+@@ -227,6 +227,14 @@
+ 	bool cancelled;
+ };
+ 
++struct lkl_task_binding {
++	struct task_struct *task;
++	struct lkl_external_task *external;
++	struct lkl_external_mapping_transaction *mapping_transaction;
++	bool tid_copy;
++	bool legacy;
++};
++
+ struct lkl_external_task {
+ 	u32 magic;
+ 	enum lkl_external_task_state state;
+@@ -261,15 +269,10 @@
+ 	struct lkl_external_mapping_transaction *mapping_storage;
+ 	struct lkl_external_proc_snapshot *proc_snapshot;
+ 	struct list_head list;
++	/* Reused across driver handoffs; no allocation on the stop path. */
++	struct lkl_task_binding ext_user_binding;
+ };
+ 
+-struct lkl_task_binding {
+-	struct task_struct *task;
+-	struct lkl_external_task *external;
+-	struct lkl_external_mapping_transaction *mapping_transaction;
+-	bool tid_copy;
+-	bool legacy;
+-};
+ 
+ static struct task_struct *host0;
+ static struct task_struct *halt_host;
+@@ -456,9 +459,12 @@
+ 	if (lkl_cpu_get() < 0)
+ 		return;
+ 	if (binding->external) {
+-		if (binding->external->owner == lkl_ops->thread_self())
+-			binding->external->owner = 0;
+-		kfree(binding);
++		struct lkl_external_task *handle = binding->external;
++
++		if (handle->owner == lkl_ops->thread_self())
++			handle->owner = 0;
++		if (binding != &handle->ext_user_binding)
++			kfree(binding);
+ 		lkl_cpu_put();
+ 		return;
+ 	}
+@@ -2950,12 +2956,17 @@
+ 			diagnostic->reason = LKL_EXTERNAL_BIND_TASK_EXITED;
+ 		goto out;
+ 	}
+-	binding = kzalloc(sizeof(*binding), GFP_KERNEL);
+-	if (!binding) {
+-		ret = -ENOMEM;
+-		if (diagnostic)
+-			diagnostic->reason = LKL_EXTERNAL_BIND_ALLOC;
+-		goto out;
++	if (handle->ext_user) {
++		binding = &handle->ext_user_binding;
++		memset(binding, 0, sizeof(*binding));
++	} else {
++		binding = kzalloc(sizeof(*binding), GFP_KERNEL);
++		if (!binding) {
++			ret = -ENOMEM;
++			if (diagnostic)
++				diagnostic->reason = LKL_EXTERNAL_BIND_ALLOC;
++			goto out;
++		}
+ 	}
+ 	handle->owner = caller;
+ 	binding->task = handle->task;
+@@ -3027,7 +3038,8 @@
+ 	}
+ 	lkl_ops->tls_set(task_key, NULL);
+ 	handle->owner = 0;
+-	kfree(binding);
++	if (binding != &handle->ext_user_binding)
++		kfree(binding);
+ 	ret = 0;
+ out:
+ 	lkl_cpu_put();
+@@ -4120,7 +4132,8 @@
+ 	if (exit_binding) {
+ 		lkl_ops->tls_set(task_key, NULL);
+ 		handle->owner = 0;
+-		kfree(exit_binding);
++		if (exit_binding != &handle->ext_user_binding)
++			kfree(exit_binding);
+ 	}
+ 	if (refcount_dec_and_test(&handle->futex_domain->references))
+ 		kfree(handle->futex_domain);
+diff --git a/arch/lkl/kernel/ext_user/entry.c b/arch/lkl/kernel/ext_user/entry.c
+--- a/arch/lkl/kernel/ext_user/entry.c
++++ b/arch/lkl/kernel/ext_user/entry.c
+@@ -633,3 +633,56 @@
+ 	lkl_ext_user_end(handle);
+ 	return lkl_ext_user_resume(handle, regs);
+ }
++
++/*
++ * A stop is one bound-task CPU lease.  In particular the projection flush
++ * must precede returning registers to the native runner.
++ */
++long lkl_ext_user_stop(struct lkl_external_task *handle,
++		       struct lkl_ext_user_regs *regs,
++		       const struct lkl_ext_user_stop_fault *fault,
++		       const struct lkl_ext_user_xstate *xstate_in,
++		       struct lkl_ext_user_xstate *xstate_out,
++		       struct lkl_ext_user_signal_events *signals)
++{
++	struct task_struct *task;
++	long action;
++	int ret;
++
++	if (!handle || !regs || !xstate_in || !xstate_out || !signals)
++		return -EINVAL;
++	ret = lkl_ext_validate_xstate(xstate_in);
++	if (ret)
++		return ret;
++	ret = lkl_ext_user_begin(handle);
++	if (ret)
++		return ret;
++	task = lkl_ext_user_task_struct(handle);
++	task->thread.xstate.size = xstate_in->size;
++	task->thread.xstate.reserved = xstate_in->reserved;
++	task->thread.xstate.xfeatures = xstate_in->xfeatures;
++	memcpy(task->thread.xstate.data, xstate_in->data, xstate_in->size);
++	if (fault) {
++		/* Synchronous fault reporting observes the stopped register image. */
++		memcpy(&task->thread.regs, regs, sizeof(struct pt_regs));
++		lkl_ext_user_set_sync_fault(handle, fault->signal, fault->code,
++					    fault->address, fault->trap_number,
++					    fault->error_code);
++	}
++	action = lkl_ext_run(handle, regs, !fault);
++	if (task->mm && lkl_ext_user_mm_managed(task->mm)) {
++		ret = lkl_ext_user_flush_mm(task->mm);
++		if (ret && action >= 0)
++			action = ret;
++	}
++	xstate_out->size = task->thread.xstate.size;
++	xstate_out->reserved = task->thread.xstate.reserved;
++	xstate_out->xfeatures = task->thread.xstate.xfeatures;
++	memcpy(xstate_out->data, task->thread.xstate.data, xstate_out->size);
++	signals->deliveries = task->thread.ext_user_signal_deliveries;
++	signals->returns = task->thread.ext_user_signal_returns;
++	task->thread.ext_user_signal_deliveries = 0;
++	task->thread.ext_user_signal_returns = 0;
++	lkl_ext_user_end(handle);
++	return action;
++}
+diff --git a/tools/lkl/include/lkl_host.h b/tools/lkl/include/lkl_host.h
+--- a/tools/lkl/include/lkl_host.h
++++ b/tools/lkl/include/lkl_host.h
+@@ -11,6 +11,7 @@
+ extern struct lkl_host_operations lkl_host_ops;
+ extern void lkl_change_tls_mode(void);
+ void lkl_cpu_lease_snapshot(struct lkl_cpu_lease_state *state);
++int lkl_cpu_lease_profile_snapshot(struct lkl_cpu_lease_profile *profile);
+ 
+ /**
+  * lkl_printf - print a message via the host print operation

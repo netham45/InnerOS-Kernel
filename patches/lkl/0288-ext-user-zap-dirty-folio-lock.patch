@@ -1,0 +1,24 @@
+diff --git a/mm/memory.c b/mm/memory.c
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -1576,7 +1576,20 @@ static __always_inline void zap_present_folio_ptes(struct mmu_gather *tlb,
+ 	if (!folio_test_anon(folio)) {
+ 		ptent = get_and_clear_full_ptes(mm, addr, pte, nr, tlb->fullmm);
+ 		if (pte_dirty(ptent)) {
++#ifdef CONFIG_LKL_EXT_USER
++			/* A native MAP_SHARED writer may leave a dirty PTE after
++			 * writeback has cleaned its file folio. ext4_dirty_folio
++			 * expects a clean folio to be locked when it dirties its
++			 * buffers. Never wait for that lock under the PTE lock:
++			 * the holder may need this PTE to finish its own fault.
++			 */
++			if (lkl_ext_user_mm_managed(mm) &&
++			    folio_trylock(folio)) {
++				folio_mark_dirty(folio);
++				folio_unlock(folio);
++			} else
++#endif
+ 			folio_mark_dirty(folio);
+ 			if (tlb_delay_rmap(tlb)) {
+ 				delay_rmap = true;
+ 				*force_flush = true;

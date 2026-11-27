@@ -1,0 +1,51 @@
+diff -r s20base/loader_bootstrap1060.inc s20/loader_bootstrap1060.inc
+--- a/loader_bootstrap1060.inc	2026-11-20 00:25:50.471636202 -0700
++++ b/loader_bootstrap1060.inc	2026-11-20 00:25:50.515636202 -0700
+@@ -187,13 +187,34 @@
+                     sizeof(clone_table)))
+     return -1;
+ 
++#ifdef PHASE3_BOOTSTRAP_HARDEN
++  /* The first target is the kernel's pmap invalidation routine (pmap_invalidate_all(pmap_t), disassembled at text+0x8e2ef0: it compares its
++   * first argument with kernel_pmap and reads pm_type/pm_active/pm_gen of it). The stock landing leaves rdi as the sy_call's `td`, so the routine
++   * treated the thread as a pmap and took the IPI mask from td+0x40 (td_lockq.tqe_next, stale after the thread struct was reused): a non-NULL stale
++   * value is a garbage CPU mask for smp_masked_invltlb, which waits for CPUs that never answer. Pass the real kernel_pmap in rdi (the second
++   * target, wbinvd on all CPUs, takes no argument). */
++  uint64_t kernel_pmap_arg = 0;
++  if (resolve_kernel_pmap(&kernel_pmap_arg) || !kernel_pmap_arg)
++    return -1;
++#endif
+   for (unsigned i = 0; i < 2; ++i) {
+     memcpy(installed_landing, saved_landing, sizeof(installed_landing));
++#ifdef PHASE3_BOOTSTRAP_HARDEN
+     installed_landing[0] = 0x48;
++    installed_landing[1] = 0xbf;   /* movabs rdi, kernel_pmap */
++    memcpy(installed_landing + 2, &kernel_pmap_arg, sizeof(uint64_t));
++    installed_landing[10] = 0x48;
++    installed_landing[11] = 0xb8;  /* movabs rax, target */
++    memcpy(installed_landing + 12, &sync_targets[i], sizeof(uint64_t));
++    installed_landing[20] = 0xff;
++    installed_landing[21] = 0xe0;  /* jmp rax */
++#else
++    installed_landing[0] = 0x48;
+     installed_landing[1] = 0xb8;   /* movabs rax, target */
+     memcpy(installed_landing + 2, &sync_targets[i], sizeof(uint64_t));
+     installed_landing[10] = 0xff;
+     installed_landing[11] = 0xe0; /* jmp rax */
++#endif
+     if (kernel_copyin(installed_landing, landing, sizeof(installed_landing))) {
+       failed = 1;
+       break;
+@@ -314,6 +335,12 @@
+   /* A live kernel R/W primitive plus defeated hypervisor is required here. */
+   for (size_t i = 0; i < count; ++i) {
+     written = i + 1;
++#ifdef PHASE3_BOOTSTRAP_HARDEN
++    /* Entries a previous loader process of this boot already changed (shared upper levels, the kernel-text pages) are in the requested state:
++     * writing them again changes nothing, so leave them alone (fewer stores in the window before the all-core sync). */
++    if (changes[i].original == changes[i].requested)
++      continue;
++#endif
+     if (loader_writeq(changes[i].address, changes[i].requested))
+       goto rollback;
+   }

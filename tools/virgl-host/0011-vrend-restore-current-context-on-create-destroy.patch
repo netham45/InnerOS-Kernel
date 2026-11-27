@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000011 Mon Sep 17 00:00:00 2001
+From: WaylandBridge <waylandbridge@localhost>
+Date: Sat, 21 Nov 2026 23:20:00 +0000
+Subject: [PATCH] vrend: restore current GL context after creating or destroying another
+
+vrend_create_context() makes the new sub-context current during initialization,
+but vrend_state.current_hw_ctx still names the previously current context.
+The next command from that previous context is then skipped by
+vrend_hw_switch_context(), leaving its VAO bound in another GL context.
+VAOs are not shared between GL contexts. vrend_destroy_context() likewise
+makes the destroyed context current and must restore the previous GL context
+instead of relying on a cached-state switch that may return early.
+
+---
+ src/vrend/vrend_renderer.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -8064,7 +8064,7 @@ void vrend_destroy_context(struct vrend_context *ctx)
+    FREE(ctx);
+ 
+    if (!switch_0 && cur)
+-      vrend_hw_switch_context(cur, true);
++      vrend_clicbs->make_current(cur->sub->gl_context);
+ }
+ 
+ struct vrend_context *vrend_create_context(int id, uint32_t nlen, const char *debug_name)
+@@ -8132,7 +8132,12 @@ struct vrend_context *vrend_create_context(int id, uint32_t nlen, const char *debug_name)
+ 
+ #ifdef ENABLE_TRACING
+    grctx->active_markers = _mesa_hash_table_create(NULL, _mesa_hash_string, _mesa_key_string_equal);
+ #endif
++
++   /* Creating a sub-context changed the current EGL context without changing
++    * vrend_state.current_hw_ctx. Restore its actual GL context before return. */
++   if (vrend_state.current_hw_ctx)
++      vrend_clicbs->make_current(vrend_state.current_hw_ctx->sub->gl_context);
+ 
+    return grctx;
+ }
+-- 
+2.45.1

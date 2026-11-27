@@ -1,0 +1,155 @@
+From: WaylandBridge.VirglHost <waylandbridge@local>
+Subject: [PATCH] vtest: mirror guest virgl staging bytes across sockets
+
+Apply after 0004-vtest-backing-and-transfer-errors.patch. Device-side
+code serializes PUSH before TRANSFER3D TO_HOST and PULL after its FROM_HOST
+fence; neither command directly maps guest RAM. Cap each operation to 64MiB.
+
+---
+diff --git a/vtest/vtest_protocol.h b/vtest/vtest_protocol.h
+--- a/vtest/vtest_protocol.h
++++ b/vtest/vtest_protocol.h
+@@ -101,4 +101,6 @@
+ #define VCMD_RESOURCE_TRANSFER_LAYOUT 0x103 /* ten words; response has six payload words */
+ #define VCMD_RESOURCE_ATTACH_BACKING 0x104 /* [res_id, bytes_lo, bytes_hi] -> positive_errno */
+ #define VCMD_RESOURCE_DETACH_BACKING 0x105 /* [res_id] -> positive_errno */
++#define VCMD_RESOURCE_STAGING_PUSH 0x106 /* [res_id, offset_lo, offset_hi, bytes], then bytes raw -> errno */
++#define VCMD_RESOURCE_STAGING_PULL 0x107 /* [res_id, offset_lo, offset_hi, bytes] -> errno then bytes raw */
+ /* test-only parity with ps5-wayland's gpud S1 (docs/PS5_WAYLAND_VENUS_PULSE_PLAN.md 3.11): [res_id, size_lo, size_hi, 0] then ONE data byte with ONE SCM_RIGHTS fd -> reply [errno] */
+diff --git a/vtest/vtest.h b/vtest/vtest.h
+--- a/vtest/vtest.h
++++ b/vtest/vtest.h
+@@ -66,4 +66,6 @@
+ int vtest_resource_transfer_layout(uint32_t length_dw);
+ int vtest_resource_attach_backing(uint32_t length_dw);
+ int vtest_resource_detach_backing(uint32_t length_dw);
++int vtest_resource_staging_push(uint32_t length_dw);
++int vtest_resource_staging_pull(uint32_t length_dw);
+ int vtest_resource_unref(uint32_t length_dw);
+diff --git a/vtest/vtest_server.c b/vtest/vtest_server.c
+--- a/vtest/vtest_server.c
++++ b/vtest/vtest_server.c
+@@ -735,4 +735,6 @@
+    HANDLER(RESOURCE_TRANSFER_LAYOUT,     resource_transfer_layout, true   ),
+    HANDLER(RESOURCE_ATTACH_BACKING,      resource_attach_backing,  true   ),
+    HANDLER(RESOURCE_DETACH_BACKING,      resource_detach_backing,  true   ),
++   HANDLER(RESOURCE_STAGING_PUSH,        resource_staging_push,    true   ),
++   HANDLER(RESOURCE_STAGING_PULL,        resource_staging_pull,    true   ),
+    /* S1 (test-only parity with gpud) */
+diff --git a/vtest/vtest_renderer.c b/vtest/vtest_renderer.c
+--- a/vtest/vtest_renderer.c
++++ b/vtest/vtest_renderer.c
+@@ -272,3 +272,4 @@
+ #define VTEST_GLOBAL_BACKING_LIMIT (256u * 1024u * 1024u)
++#define VTEST_STAGING_TRANSFER_LIMIT (64u * 1024u * 1024u)
+ static size_t private_backing_bytes;
+ static bool trace_virgl_resources;
+@@ -1732,5 +1733,80 @@
+    return vtest_global_reply(ctx, VCMD_RESOURCE_DETACH_BACKING, status);
+ }
+ 
++/* Exactly 'bytes' follow the four header words, with no socket padding.
++ * Reject malformed oversized frames rather than reading unbounded data. */
++int vtest_resource_staging_push(uint32_t length_dw)
++{
++   struct vtest_context *ctx = vtest_get_current_context();
++   uint32_t req[4];
++   struct vtest_resource *res;
++   uint64_t offset;
++   uint32_t remaining;
++   int status = 0;
++
++   if (length_dw < 4 || ctx->input->read(ctx->input, req, sizeof(req)) != sizeof(req))
++      return -1;
++   if (req[3] > VTEST_STAGING_TRANSFER_LIMIT ||
++       (uint64_t)(length_dw - 4) * 4 < req[3] ||
++       (uint64_t)(length_dw - 4) * 4 >= (uint64_t)req[3] + 4)
++      return -EINVAL;
++
++   offset = (uint64_t)req[1] | (uint64_t)req[2] << 32;
++   res = util_hash_table_get(ctx->resource_table, intptr_to_pointer(req[0]));
++   if (!res || !res->global_virgl || !res->private_backing)
++      status = ENOENT;
++   else if (offset > res->iov.iov_len || req[3] > res->iov.iov_len - offset)
++      status = EINVAL;
++
++   remaining = req[3];
++   if (!status) {
++      if (remaining && ctx->input->read(ctx->input,
++                                        (char *)res->iov.iov_base + (size_t)offset,
++                                        remaining) != remaining)
++         return -1;
++   } else {
++      char discard[4096];
++      while (remaining) {
++         uint32_t chunk = remaining > sizeof(discard) ? sizeof(discard) : remaining;
++         if (ctx->input->read(ctx->input, discard, chunk) != chunk)
++            return -1;
++         remaining -= chunk;
++      }
++   }
++   return vtest_global_reply(ctx, VCMD_RESOURCE_STAGING_PUSH, status);
++}
++
++int vtest_resource_staging_pull(uint32_t length_dw)
++{
++   struct vtest_context *ctx = vtest_get_current_context();
++   uint32_t req[4];
++   struct vtest_resource *res;
++   uint64_t offset;
++   uint32_t reply[3];
++   int status = 0;
++
++   if (length_dw != 4 || ctx->input->read(ctx->input, req, sizeof(req)) != sizeof(req))
++      return -1;
++   offset = (uint64_t)req[1] | (uint64_t)req[2] << 32;
++   res = util_hash_table_get(ctx->resource_table, intptr_to_pointer(req[0]));
++   if (!res || !res->global_virgl || !res->private_backing)
++      status = ENOENT;
++   else if (req[3] > VTEST_STAGING_TRANSFER_LIMIT ||
++            offset > res->iov.iov_len || req[3] > res->iov.iov_len - offset)
++      status = EINVAL;
++
++   reply[0] = 1 + (status ? 0 : (req[3] + 3) / 4);
++   reply[1] = VCMD_RESOURCE_STAGING_PULL;
++   reply[2] = status;
++   if (vtest_block_write(ctx->out_fd, reply, sizeof(reply)) != sizeof(reply))
++      return -1;
++   if (!status && req[3] &&
++       vtest_block_write(ctx->out_fd,
++                         (char *)res->iov.iov_base + (size_t)offset,
++                         req[3]) != req[3])
++      return -1;
++   return 0;
++}
++
+ /* Match vrend_transfer_size and check_iov_bounds in vrend_renderer.c: the
+  * caller transports only touched block rows, never overwrites padding. */
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -417,4 +417,5 @@
+ static struct global_renderer_state vrend_state;
+ static bool trace_virgl_resources;
++static unsigned trace_transfer_budget;
+ 
+ static inline bool has_feature(enum features_id feature_id)
+@@ -7573,4 +7574,5 @@
+    vrend_clicbs = cbs;
+    trace_virgl_resources = getenv("VTEST_TRACE_VIRGL_RESOURCES") != NULL;
++   trace_transfer_budget = 32;
+ 
+    /* Give some defaults to be able to run the tests */
+@@ -10012,6 +10014,12 @@
+       }
+    }
+ 
++   if (trace_virgl_resources && trace_transfer_budget) {
++      trace_transfer_budget--;
++      fprintf(stderr, "vrend TRANSFER3D ctx=%d id=%u backing=%zu direction=%d\n",
++              ctx->ctx_id, dst_handle, res->iov ? res->iov->iov_len : 0, transfer_mode);
++   }
++
+    return vrend_renderer_transfer_internal(ctx, res, info,
+                                            transfer_mode);
+ }

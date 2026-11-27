@@ -1,0 +1,83 @@
+From: AcctKernel
+Subject: [PATCH] ext-user: the projection pin has exactly one owner at mmput
+
+lkl_ext_user_mmput_projection() runs when the last non-projection user drops
+the mm.  It first marks shared blocks dirty (mutex, mmap_lock and folio_lock
+waits: it sleeps, so the lease is free) and calls the native release, and only
+then erases the pin and drops its reference.  The host's
+lkl_ext_user_put_projection() (retirement reaper) can run in that window: it
+erases the pin and queues release_work, whose mmput drops the pin's reference
+too.  Both then dropped the single pin reference: mm_users underflowed (-1 was
+seen on a packagekitd stuck in do_exit) and a dead mm was put again.
+
+The last-user path now claims the release (async_last_user, which also makes the host back off with -EAGAIN and a second last-user path return) before it sleeps, and only drops the reference
+when its xa_erase() actually removed the pin, and reports trip_pin_lost when
+the host took it.  The release worker reports trip_pin_underflow if it ever
+finds the mm already dead.
+---
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+index e6c71f3..e311c3e 100644
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -475,13 +475,24 @@ bool lkl_ext_user_mmput_projection(struct mm_struct *mm, bool asynchronous)
+ 		context->async_last_user = true;
+ 		return true;
+ 	}
++	/*
++	 * Claim the last-user release before anything sleeps: the dirty pass
++	 * below lets other tasks run, and a second last-user path (another
++	 * temporary mm reference dropping to 1, e.g. the dirty worker) or the
++	 * host's put_projection() (-EAGAIN while this flag is set) must not
++	 * release and drop the same pin.
++	 */
++	context->async_last_user = true;
+ 	lkl_ext_user_mark_shared_dirty(mm, NULL, 0, ULONG_MAX);
+ 	error = context->vmspace && lkl_ext_user_projection_ops ?
+ 		LKL_ACCT_OP(LKL_CPU_ACCT_PH_OP_RELEASE,
+ 			lkl_ext_user_projection_ops->release(context->vmspace,
+ 							     context->id)) : 0;
+-	if (WARN_ON_ONCE(error))
+-		return false; /* Never free pages without native unmapping proof. */
++	if (WARN_ON_ONCE(error)) {
++		/* Never free pages without native unmapping proof. */
++		context->async_last_user = false;
++		return false;
++	}
+ 	context->vmspace = NULL;
+ 	context->released = true;
+ #ifdef CONFIG_LKL_EXT_USER_QUARTET_SELFTEST
+@@ -491,7 +502,21 @@ bool lkl_ext_user_mmput_projection(struct mm_struct *mm, bool asynchronous)
+ 		while (atomic_read(&lkl_test_hold_release_mm) == -(int)context->id)
+ 			msleep(1);
+ #endif
+-	xa_erase(&lkl_ext_user_projection_pins, context->id);
++	/*
++	 * The dirty pass and the native release above can sleep, and the host's
++	 * lkl_ext_user_put_projection() may take this pin meanwhile and queue
++	 * its own mmput().  Whoever erases the pin owns its single reference:
++	 * dropping it here as well underflows mm_users (a second mmput of a
++	 * dead mm).
++	 */
++	if (xa_erase(&lkl_ext_user_projection_pins, context->id) != mm) {
++		if (atomic_inc_return(&lkl_ext_user_trip_reports) <= 8)
++			pr_emerg("ext_user_diag stage=trip_pin_lost pid=%d mm_id=%llu mm_users=%d\n",
++				task_pid_vnr(current),
++				(unsigned long long)context->id,
++				atomic_read(&mm->mm_users));
++		return true;
++	}
+ 	mmput(mm);
+ 	return true;
+ }
+@@ -510,6 +535,11 @@ static void lkl_ext_user_release_projection_work(struct work_struct *work)
+ 	struct mm_struct *mm = context->pinned_mm;
+ 
+ 	/* mmput can sleep: a native reaper must never borrow another task here. */
++	if (unlikely(atomic_read(&mm->mm_users) < 1 &&
++		     atomic_inc_return(&lkl_ext_user_trip_reports) <= 8))
++		pr_emerg("ext_user_diag stage=trip_pin_underflow mm_id=%llu mm_users=%d\n",
++			(unsigned long long)context->id,
++			atomic_read(&mm->mm_users));
+ 	mmput(mm);
+ 	atomic_dec(&lkl_ext_user_pending_releases);
+ }

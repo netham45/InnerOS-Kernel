@@ -1,0 +1,145 @@
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index fe5e08d71afa..5b6c816de02f 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -67,7 +67,7 @@
+ 	lkl_cpu_acct_runs_snapshot lkl_cpu_acct_holdhist_snapshot \
+ 	lkl_cpu_acct_phases_snapshot lkl_cpu_acct_ext_runs \
+ 	lkl_cpu_acct_idle_snapshot lkl_cpu_acct_longholds_snapshot \
+-	lkl_cpu_acct_irqs_snapshot lkl_cpu_acct_preempt_snapshot lkl_cpu_acct_slices_snapshot lkl_cpu_acct_stalls_snapshot lkl_cpu_acct_stall_enable lkl_external_stuck_snapshot lkl_cpu_lease_peek lkl_cpu_spin_configure \
++	lkl_cpu_acct_irqs_snapshot lkl_cpu_acct_preempt_snapshot lkl_cpu_acct_slices_snapshot lkl_cpu_acct_stalls_snapshot lkl_cpu_acct_stall_enable lkl_external_stuck_snapshot lkl_external_guest_census_snapshot lkl_cpu_lease_peek lkl_cpu_spin_configure \
+ 	lkl_cpu_acct_cputime_enable \
+ 	lkl_external_task_claim_init \
+ 	lkl_external_task_bind lkl_external_task_bind_diagnostic \
+diff --git a/arch/lkl/include/asm/external_tasks.h b/arch/lkl/include/asm/external_tasks.h
+index 5f0d12323282..7050caaad108 100644
+--- a/arch/lkl/include/asm/external_tasks.h
++++ b/arch/lkl/include/asm/external_tasks.h
+@@ -48,6 +48,21 @@
+ 	struct lkl_external_stuck_task tasks[LKL_EXTERNAL_STUCK_MAX];
+ };
+ 
++/* Bounded, CPU-held census of every retained external Linux guest task,
++ * including runnable, sleeping, and zombie children of wait4 callers. */
++#define LKL_EXTERNAL_GUEST_CENSUS_MAX 64
++struct lkl_external_guest_task {
++	s32 pid, tgid, ppid, syscall_number;
++	u32 state, exit_state, handle_state, flags;
++	u32 notify_count, notify_missing, reserved[2];
++	u64 pending_signals, shared_signals, sleep_pc[3];
++	char comm[16];
++};
++struct lkl_external_guest_census {
++	u64 version, scanned, count, overflow, sleep_base;
++	struct lkl_external_guest_task tasks[LKL_EXTERNAL_GUEST_CENSUS_MAX];
++};
++
+ struct task_struct;
+ struct file;
+ struct lkl_external_task;
+@@ -58,6 +73,7 @@
+ int lkl_external_tasks_init(struct task_struct *host0);
+ int lkl_external_stuck_snapshot(struct lkl_external_stuck *out,
+ 				unsigned int min_off_ms);
++int lkl_external_guest_census_snapshot(struct lkl_external_guest_census *out);
+ void lkl_external_tasks_cleanup(void);
+ struct task_struct *lkl_external_syscall_task(bool new_process, int *error);
+ void lkl_external_signal_wake(struct task_struct *task);
+diff --git a/arch/lkl/kernel/external_tasks.c b/arch/lkl/kernel/external_tasks.c
+index 5f6d904a60bb..93b1165c0d03 100644
+--- a/arch/lkl/kernel/external_tasks.c
++++ b/arch/lkl/kernel/external_tasks.c
+@@ -4999,6 +4999,67 @@
+ 	return 0;
+ }
+ 
++int lkl_external_guest_census_snapshot(struct lkl_external_guest_census *out)
++{
++	struct lkl_external_task *handle;
++	unsigned int guard = 0;
++
++	if (!out)
++		return -EINVAL;
++	/* The owner never blocks on another Linux CPU holder while reporting.
++	 * Unlike the emergency stuck snapshot, task-list reads must not be racy. */
++	if (!lkl_cpu_try_get_nowait())
++		return -EAGAIN;
++	memset(out, 0, sizeof(*out));
++	out->version = 1;
++	out->sleep_base = (u64)(unsigned long)&lkl_cpu_get;
++	rcu_read_lock();
++	list_for_each_entry(handle, &external_tasks, list) {
++		struct lkl_external_guest_task *entry;
++		struct task_struct *task = handle->task;
++		struct signal_struct *signal;
++		unsigned int i;
++
++		if (++guard > 65536 || handle->magic != LKL_EXT_MAGIC)
++			break;
++		if (!task)
++			continue;
++		out->scanned++;
++		if (out->count >= LKL_EXTERNAL_GUEST_CENSUS_MAX) {
++			out->overflow++;
++			continue;
++		}
++		entry = &out->tasks[out->count++];
++		entry->pid = task_pid_nr(task);
++		entry->tgid = task_tgid_nr(task);
++		entry->ppid = task_ppid_nr(task);
++		entry->syscall_number = handle->syscall_number;
++		entry->state = READ_ONCE(task->__state);
++		entry->exit_state = READ_ONCE(task->exit_state);
++		entry->handle_state = handle->state;
++		entry->flags = (task_thread_info(task)->fiber ? 1 : 0) |
++			(task_thread_info(task)->ext_mailbox ? 2 : 0) |
++			(handle->syscall_active ? 4 : 0) |
++			(task->thread.ext_user_active ? 8 : 0);
++		entry->notify_count = handle->notify_count;
++		entry->notify_missing = handle->notify_missing;
++		entry->pending_signals = task->pending.signal.sig[0];
++		signal = READ_ONCE(task->signal);
++		entry->shared_signals = signal ?
++			signal->shared_pending.signal.sig[0] : 0;
++		memcpy(entry->comm, task->comm, sizeof(entry->comm));
++		for (i = 0; i < ARRAY_SIZE(entry->sleep_pc); ++i) {
++			unsigned long pc = READ_ONCE(task->thread.sleep_pc[i]);
++
++			entry->sleep_pc[i] = pc ?
++				pc - (unsigned long)&lkl_cpu_get : 0;
++		}
++	}
++	rcu_read_unlock();
++	lkl_cpu_put();
++	return 0;
++}
++
+ void lkl_external_signal_wake(struct task_struct *task)
+ {
+ 	struct lkl_external_task *handle;
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index 2883d0335760..4eb4a925b8c2 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -795,6 +795,21 @@
+ };
+ int lkl_external_stuck_snapshot(struct lkl_external_stuck *out,
+ 				unsigned int min_off_ms);
++/* Bounded, CPU-held census of every retained external Linux guest task,
++ * including runnable, sleeping, and zombie children of wait4 callers. */
++#define LKL_EXTERNAL_GUEST_CENSUS_MAX 64
++struct lkl_external_guest_task {
++	int32_t pid, tgid, ppid, syscall_number;
++	uint32_t state, exit_state, handle_state, flags;
++	uint32_t notify_count, notify_missing, reserved[2];
++	uint64_t pending_signals, shared_signals, sleep_pc[3];
++	char comm[16];
++};
++struct lkl_external_guest_census {
++	uint64_t version, scanned, count, overflow, sleep_base;
++	struct lkl_external_guest_task tasks[LKL_EXTERNAL_GUEST_CENSUS_MAX];
++};
++int lkl_external_guest_census_snapshot(struct lkl_external_guest_census *out);
+ 
+ /*
+  * Lease spinners (patch 0321): at most max_spinners threads spin on the lease

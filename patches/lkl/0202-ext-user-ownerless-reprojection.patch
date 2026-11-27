@@ -1,0 +1,48 @@
+From: Guard-free ext-user native projection
+Subject: [PATCH] ext-user: reproject ownerless file blocks after invalidation
+
+A direct read-only file quartet needs no retained anonymous block owner. An
+MMU notifier can nevertheless revoke its native mapping while leaving its
+Linux PTEs present. Restore the surviving PTE projections at notifier end,
+just as for owned quartets, before any native guest instruction can resume.
+
+---
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -1913,6 +1913,33 @@ static int lkl_ext_user_block_reconcile(struct mm_struct *mm,
+ 		unsigned int i;
+ 
+-		if (!block)
+-			goto next;
++		if (!block) {
++			unsigned int count = 0;
++
++			/* Notifier revocation also unmaps ownerless file quartets.
++			 * Restore every still-present PTE before native execution.
++			 */
++			for (i = 0; i < LKL_EXT_USER_ANON_QUARTET_PAGES; ++i) {
++				struct lkl_ext_user_projection op;
++
++				error = lkl_ext_user_lookup_projection(mm,
++					base + i * PAGE_SIZE, &op);
++				if (error == -EFAULT) {
++					error = 0;
++					continue;
++				}
++				if (error)
++					break;
++				ops[count++] = op;
++			}
++			if (error)
++				break;
++			if (count) {
++				error = lkl_ext_user_projection_ops->project(
++					context->vmspace, ops, count);
++				if (error)
++					break;
++			}
++			goto next;
++		}
+ 		if (!READ_ONCE(block->mapped)) {
+ 			if (context->vmspace) {

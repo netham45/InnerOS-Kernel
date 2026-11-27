@@ -1,0 +1,40 @@
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -524,7 +524,10 @@
+ 	current->thread.ext_user_exec_inplace = same;
+ 	return 0;
+ }
+-static int lkl_ext_user_fail_mm(struct mm_struct *mm, int error);
++static int lkl_ext_user_fail_mm_at(struct mm_struct *mm, int error,
++	const char *site, unsigned int line);
++#define lkl_ext_user_fail_mm(mm, error) \
++	lkl_ext_user_fail_mm_at((mm), (error), __func__, __LINE__)
+ 
+ static vm_fault_t lkl_ext_user_translation_fault(
+ 	const struct vm_special_mapping *mapping, struct vm_area_struct *vma,
+@@ -1724,20 +1727,21 @@
+ 		if (READ_ONCE(task->mm) == mm)
+ 			send_sig(SIGKILL, task, 1);
+ }
+ 
+-static int lkl_ext_user_fail_mm(struct mm_struct *mm, int error)
++static int lkl_ext_user_fail_mm_at(struct mm_struct *mm, int error,
++	const char *site, unsigned int line)
+ {
+ 	struct lkl_ext_mm *context = mm->context.ext_user;
+ 	void *vmspace;
+ 
+ 	if (!context || !context->failed)
+-		pr_emerg("ext_user_diag stage=fail_mm pid=%d mm_id=%llu caller=%pS error=%d vmspace=%d pending=%u deferred=%u\n",
++		pr_emerg("ext_user_diag stage=fail_mm pid=%d mm_id=%llu site=%s:%u error=%d vmspace=%d pending=%u deferred=%u\n",
+ 			task_pid_vnr(current),
+ 			context ? (unsigned long long)context->id : 0ULL,
+-			(void *)_RET_IP_, error,
++			site, line, error,
+ 			context && context->vmspace != NULL,
+ 			context ? context->pending_count : 0,
+ 			context ? context->deferred_count : 0);
+ 	if (!context)
+ 		return error ? error : -EIO;
+ 	context->failed = true;

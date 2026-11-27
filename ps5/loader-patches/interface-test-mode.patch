@@ -1,0 +1,68 @@
+diff --git a/phase3_runtime1060.c b/phase3_runtime1060.c
+--- a/phase3_runtime1060.c
++++ b/phase3_runtime1060.c
+@@ -20,6 +20,9 @@
+ 
+ #include "phase3_module1060.h"
+ #include "util.h"
++#ifdef PHASE3_IFACE_MODE
++#include "iface_runtime_mode.h"
++#endif
+ 
+ 
+ #define PHASE3_MODULE_OFFSET 0x600ULL
+@@ -322,4 +325,25 @@
+   if(phase2_attach_begin(g,&a,proc,ov,ot,cv,ct)||copy_kernel_region(ct,ot,g_fw1060_profile.syscall_count*g_fw1060_profile.sysent_size)||
+      copy_kernel_region(cv,ov,g_fw1060_profile.sysentvec_size)||kernel_copyin(&ct,cv+g_fw1060_profile.sysentvec_table_offset,8)||
+      verify_p3_clone(ov,ot,cv,ct,0,0,0,0)||write_attachment(g->clone_address,&a)||phase2_attach_commit(g,&a)||write_attachment(g->clone_address,&a))goto out;
++#ifdef PHASE3_IFACE_MODE
++  committed=1; /* phase2_attach_commit already succeeded; unwind on failure */
++  /* This 64-byte writable extension is ours, not part of native sysentvec.
++   * It precedes publication of proc->p_sysent and remains with the clone. */
++  {
++    struct iface_clone_extension_v1 extension = {
++      .magic = IFACE_CLONE_EXTENSION_MAGIC, .owner = 0
++    };
++    if(kernel_copyout(ov+IFACE_CLONE_NATIVE_SENDSIG_FIELD_OFFSET,
++        &extension.sendsig_original,sizeof(extension.sendsig_original))||
++       !extension.sendsig_original||
++       (extension.sendsig_original>>48)!=0xffff)goto out;
++    struct iface_clone_extension_v1 observed_extension;
++    if(g_fw1060_profile.sysentvec_size != IFACE_CLONE_NATIVE_VECTOR_BYTES ||
++       IFACE_CLONE_EXTENSION_OFFSET + sizeof(extension) >
++           ATTACH_TABLE_OFFSET - ATTACH_VECTOR_OFFSET ||
++       kernel_copyin(&extension,cv+IFACE_CLONE_EXTENSION_OFFSET,sizeof(extension))||
++       kernel_copyout(cv+IFACE_CLONE_EXTENSION_OFFSET,&observed_extension,sizeof(extension))||
++       memcmp(&extension,&observed_extension,sizeof(extension)))goto out;
++  }
++#endif
+   committed=1;g->calls=calls_before;if(write_global(ga,g))goto out;
+@@ -353,5 +377,20 @@
+   m->state=PHASE3_MODULE_ACTIVE;if(write_module(ma,m)||p3phase(client,"ACTIVE-commit",m->generation,m->state))goto out;
+   result=raw_syscall(PHASE3_INIT_SYSCALL,PHASE3_OPERATION_INIT,&carry);if(p3phase(client,"post-one-shot-init",result,carry)||!carry||result!=PHASE3_ENOSYS)goto out;
++#ifdef PHASE3_IFACE_MODE
++  {
++    int iface_result=iface_run(client,m,ma,cv,ct,
++      g_fw1060_profile.sysentvec_size+sizeof(struct iface_clone_extension_v1),
++      (uint64_t)g_fw1060_profile.syscall_count*g_fw1060_profile.sysent_size);
++    if(iface_result==1){
++      /* RESULT and terminal ledger were acknowledged. Never detach, release
++       * the clone, unload the image, or free late-callback state. */
++      m->quarantined=1;g->quarantined=1;g->state=PHASE2_ROUTER_QUARANTINED;
++      write_module(ma,m);write_global(ga,g);
++      return -1;
++    }
++    if(iface_result)goto out;
++  }
++#else
+   if(p3phase(client,"hello-identity",m->generation,g->generation)||
+      p3phase(client,"hello-call-before",((uint64_t)PHASE3_HELLO_SYSCALL<<32)|PHASE3_OPERATION_HELLO,(uint64_t)getpid()))goto out;
+   result=raw_syscall(PHASE3_HELLO_SYSCALL,PHASE3_OPERATION_HELLO,&carry);
+@@ -363,6 +402,7 @@
+      m->init_calls!=1||m->inflight)goto out;
+   notifyf("Phase 3 PIC blob says hello!\nvalue=0x%llx pid=%d",(unsigned long long)result,getpid());
+   if(p3phase(client,"notification-displayed",result,getpid()))goto out;
++#endif
+   result=raw_syscall(SYS_getpid,0,&carry);if(carry||result!=(uint64_t)getpid()||p3phase(client,"preserved-stock-getpid",result,carry))goto out;
+   status=0;
+ out:

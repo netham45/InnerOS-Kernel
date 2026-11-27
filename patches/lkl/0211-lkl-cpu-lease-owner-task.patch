@@ -1,0 +1,97 @@
+diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/host_ops.h
+--- a/arch/lkl/include/uapi/asm/host_ops.h
++++ b/arch/lkl/include/uapi/asm/host_ops.h
+@@ -12,6 +12,8 @@ struct lkl_cpu_lease_state {
+ 	unsigned int count;
+ 	unsigned int sleepers;
+ 	unsigned int handoffs;
++	int owner_pid;
++	char owner_comm[16];
+ };
+ 
+ struct lkl_jmp_buf {
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -54,12 +54,31 @@ struct lkl_cpu {
+ 	unsigned int count;
+ 	/* current thread that owns the CPU */
+ 	lkl_thread_t owner;
++	int owner_pid;
++	char owner_comm[16];
+ 	/* semaphore for threads waiting the CPU */
+ 	struct lkl_sem *sem;
+ 	/* semaphore used for shutdown */
+ 	struct lkl_sem *shutdown_sem;
+ } cpu;
+ 
++#if defined(LKL_EXT_DIAGNOSTIC) && LKL_EXT_DIAGNOSTIC
++static void lkl_cpu_record_owner_task(void)
++{
++	struct thread_info *ti = current_thread_info();
++	size_t i;
++
++	if (!ti || !ti->task) {
++		cpu.owner_pid = 0;
++		cpu.owner_comm[0] = 0;
++		return;
++	}
++	cpu.owner_pid = READ_ONCE(ti->task->pid);
++	for (i = 0; i < sizeof(cpu.owner_comm); i++)
++		WRITE_ONCE(cpu.owner_comm[i], READ_ONCE(ti->task->comm[i]));
++}
++#endif
++
+ static int __cpu_try_get_lock(int n, bool woken)
+ {
+ 	lkl_thread_t self;
+@@ -84,6 +106,10 @@ static int __cpu_try_get_lock(int n, bool woken)
+ 	if (!cpu.owner && cpu.handoffs && !woken)
+ 		return 0;
+ 
++#if defined(LKL_EXT_DIAGNOSTIC) && LKL_EXT_DIAGNOSTIC
++	if (!cpu.owner)
++		lkl_cpu_record_owner_task();
++#endif
+ 	cpu.owner = self;
+ 	cpu.count++;
+ 
+@@ -102,6 +126,9 @@ void lkl_cpu_change_owner(lkl_thread_t owner)
+ 	lkl_ops->mutex_lock(cpu.lock);
+ 	if (cpu.count > 1)
+ 		lkl_bug("bad count while changing owner\n");
++#if defined(LKL_EXT_DIAGNOSTIC) && LKL_EXT_DIAGNOSTIC
++	lkl_cpu_record_owner_task();
++#endif
+ 	cpu.owner = owner;
+ 	lkl_ops->mutex_unlock(cpu.lock);
+ }
+@@ -213,6 +240,10 @@ static void __lkl_cpu_put(void)
+ 		lkl_ops->sem_up(cpu.sem);
+ 	}
+ 
++#if defined(LKL_EXT_DIAGNOSTIC) && LKL_EXT_DIAGNOSTIC
++	cpu.owner_pid = 0;
++	cpu.owner_comm[0] = 0;
++#endif
+ 	cpu.owner = 0;
+ 
+ 	lkl_ops->mutex_unlock(cpu.lock);
+@@ -232,11 +263,17 @@ void lkl_cpu_lease_snapshot(struct lkl_cpu_lease_state *state)
+ {
++	size_t i;
++
+ 	if (!state)
+ 		return;
+ 	/* No CPU or mutex acquisition: the watchdog must never join the stall. */
+ 	state->owner = READ_ONCE(cpu.owner);
+ 	state->count = READ_ONCE(cpu.count);
+ 	state->sleepers = READ_ONCE(cpu.sleepers);
+ 	state->handoffs = READ_ONCE(cpu.handoffs);
++	state->owner_pid = READ_ONCE(cpu.owner_pid);
++	for (i = 0; i < sizeof(state->owner_comm); i++)
++		state->owner_comm[i] = READ_ONCE(cpu.owner_comm[i]);
++	state->owner_comm[sizeof(state->owner_comm) - 1] = 0;
+ }
+ 
+ int lkl_cpu_try_run_irq(int irq)

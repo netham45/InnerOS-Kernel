@@ -1,0 +1,125 @@
+{
+  "schema_version": 1,
+  "firmware": "10.60",
+  "family": "layout_vm",
+  "proof_scope": "Eligible owned-resource smoke fixtures only; zero console executions. Unbound prerequisites remain explicitly blocked, never fabricated passes.",
+  "cases": [
+    {
+      "id": "kabi.offset.pmap.pm_stats",
+      "kind": "kabi_offset",
+      "native_fixture": "kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.pmap.pm_stats",
+        "offset": 80
+      },
+      "invariant": "Observe live pmap resident/wired counts against independently created and retired private mappings.",
+      "setup": "NOT_IMPLEMENTED: helpers.vmspace_alloc is unproven: an independently owned private pmap is required to compare resident/wired count changes against exactly created mappings, without unrelated kernel-pmap concurrency. Survey-value equality is not an invariant.",
+      "cleanup": "No allocation, reference, lock, callable invocation, or live-object dereference is performed.",
+      "execution": "NOT_IMPLEMENTED",
+      "reason": "helpers.vmspace_alloc is unproven: an independently owned private pmap is required to compare resident/wired count changes against exactly created mappings, without unrelated kernel-pmap concurrency. Survey-value equality is not an invariant.",
+      "prerequisite_ids": [
+        "helpers.vmspace_alloc"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF"
+    },
+    {
+      "id": "kabi.offset.vm_page.phys_addr",
+      "kind": "kabi_offset",
+      "native_fixture": "ps5/iface/families/function_vm.h:ps5_vm_page_fixture; native reference kmod/lkl_ifacetest/iface_loader.c:check_pages",
+      "binding": {
+        "id": "kabi.offset.vm_page.phys_addr",
+        "offset": 48
+      },
+      "invariant": "Owned page PA round-trips through PHYS_TO_VM_PAGE and independent pmap_kextract for every hardware quarter; real qmap installs four writable PTEs, every pattern byte persists, zeroing clears all bytes after remap, qremove clears every PTE, final wire retires once and stripe ownership matches GS td then relinquishes it.",
+      "setup": "Allocate one NULL-object 16-KiB wired page via proven nonwaiting nine-argument allocator (req 0x260); reserve one full owner-page KVA; zero and qenter the actual descriptor. Validate all resource pointers before dereference. No callbacks.",
+      "cleanup": "qremove both mappings before zero/reuse, release exact KVA once, pair owned page stripe lock/unlock, final unwire with queue 0xff, then free exactly once. If unwire fails, report FAIL without unsafe free of a still-wired page. A failed remover uses the independently bound other remover once; if both fail to invalidate PTEs, report FAIL and retain the owner rather than manufacture a dangling mapping or unsafe free. Likewise a failed final-unwire result never enters page_free.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_KABI_OFFSET_VM_PAGE_PHYS_ADDR",
+      "smoke_scope": "Main-authorized independently asserted owned-resource smoke test, not the native isolated stress/fault-injection fixture.",
+      "supporting_bindings": [
+        "loader.vm_page_alloc_contig",
+        "kimports.PHYS_TO_VM_PAGE",
+        "kimports.kva_alloc",
+        "kimports.kva_free",
+        "kimports.pmap_qenter",
+        "kimports.pmap_qremove",
+        "loader.pmap_zero_page",
+        "loader.vm_page_unwire",
+        "loader.vm_page_free",
+        "loader.vm_page_lock",
+        "loader.vm_page_unlock",
+        "kabi.offset.vm_page.phys_addr",
+        "loader.vm_page_wired",
+        "helpers.vm_page_lock_stripes",
+        "helpers.pmap_kextract",
+        "helpers.ptslot",
+        "helpers.PTE_FOR_VA",
+        "kimports.pmap_enter",
+        "kimports.pmap_protect",
+        "kimports.pmap_remove",
+        "helpers.kernel_pmap"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "kabi.offset.vmspace.vm_map",
+      "kind": "kabi_offset",
+      "native_fixture": "ps5/iface/families/layout_vm.h:ps5_vm_vmspace_layout; native reference kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.vmspace.vm_map",
+        "offset": 0
+      },
+      "invariant": "Independent user getpid identifies the current process; in an acquired live vmspace reference, the map stored pmap pointer equals the embedded pmap address. One side uses the case field offset, the other uses the separately proven map.pmap back-pointer field.",
+      "setup": "Validate td/proc/vmspace and PID; acquire exactly one current-process vmspace reference before reading the independently typed map.pmap pointer.",
+      "cleanup": "Release the successful expected vmspace reference exactly once; no runner map mutation or lock, no callbacks.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_KABI_OFFSET_VMSPACE_VM_MAP",
+      "supporting_bindings": [
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.proc.p_vmspace",
+        "kimports.vmspace_acquire_ref",
+        "kimports.vmspace_free",
+        "kabi.offset.vmspace.vm_map",
+        "kabi.offset.vmspace.vm_pmap",
+        "helpers.vm_map.pmap"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    },
+    {
+      "id": "kabi.offset.vmspace.vm_pmap",
+      "kind": "kabi_offset",
+      "native_fixture": "ps5/iface/families/layout_vm.h:ps5_vm_vmspace_layout; native reference kmod/lkl_ifacetest/iface_layout.c:iface_run_layout_case",
+      "binding": {
+        "id": "kabi.offset.vmspace.vm_pmap",
+        "offset": 744
+      },
+      "invariant": "Independent user getpid identifies the current process; in an acquired live vmspace reference, the map stored pmap pointer equals the embedded pmap address. One side uses the case field offset, the other uses the separately proven map.pmap back-pointer field.",
+      "setup": "Validate td/proc/vmspace and PID; acquire exactly one current-process vmspace reference before reading the independently typed map.pmap pointer.",
+      "cleanup": "Release the successful expected vmspace reference exactly once; no runner map mutation or lock, no callbacks.",
+      "execution": "live_object",
+      "macro": "PS5_CASE_KABI_OFFSET_VMSPACE_VM_PMAP",
+      "supporting_bindings": [
+        "kabi.offset.thread.td_proc",
+        "kabi.offset.proc.p_pid",
+        "kabi.offset.proc.p_vmspace",
+        "kimports.vmspace_acquire_ref",
+        "kimports.vmspace_free",
+        "kabi.offset.vmspace.vm_map",
+        "kabi.offset.vmspace.vm_pmap",
+        "helpers.vm_map.pmap"
+      ],
+      "kernel_callbacks": [],
+      "runtime_owner": "SELF",
+      "allocation_policy": "At most 64 KiB requested owned resources; no locks or critical section across sleeping allocations; ordinary small M_WAITOK registration only in SELF/THREAD 504 syscall context."
+    }
+  ],
+  "requires_families": [
+    "function_vm"
+  ]
+}

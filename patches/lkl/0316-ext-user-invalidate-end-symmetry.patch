@@ -1,0 +1,23 @@
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -2880,8 +2880,20 @@
+ 		return;
+ 	/* Migration's park is closed only after all PTEs have been restored.
+ 	 * A zapped entry need not be found again to release the barrier.
++	 *
++	 * Skip the end only for an event whose START parked: a migration-flagged
++	 * CLEAR on a ticket that is not reconciling (mirror of the start
++	 * callback). Any other CLEAR that merely lands in a parked range, such as
++	 * the rehome the quartet heal worker runs while reconciling, opened its
++	 * own window at start and must close it here; skipping it leaked one
++	 * window per heal and left invalidation_depth stuck on every vm that maps
++	 * the migrated page (F187: depth 1-5 on a dozen vms, every resume
++	 * deferred until PID 1 died).
+ 	 */
+ 	if (range->event == MMU_NOTIFY_CLEAR &&
++	    (range->flags & LKL_EXT_USER_MIGRATION_INVALIDATION) &&
++	    current_thread_info()->ext_migration_ticket &&
++	    !current_thread_info()->ext_migration_ticket->reconciling &&
+ 	    lkl_ext_user_ticket_parked(range->mm, start))
+ 		return;
+ 	error = lkl_ext_user_flush_mm(range->mm);

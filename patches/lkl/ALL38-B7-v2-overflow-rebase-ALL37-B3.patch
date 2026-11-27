@@ -1,0 +1,83 @@
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -120,6 +120,13 @@
+ 
+ /* Deferred parent ranges one fork batch can hold (more fall back to per-VMA). */
+ #define LKL_EXT_USER_FORK_RANGES 64
++#ifndef PS5_MN_FORK_BATCH_OVERFLOW_DIAG
++#define PS5_MN_FORK_BATCH_OVERFLOW_DIAG 0
++#endif
++#if PS5_MN_FORK_BATCH_OVERFLOW_DIAG
++static atomic64_t lkl_ext_user_fork_batch_overflows = ATOMIC64_INIT(0);
++#endif
++
+ 
+ struct lkl_ext_mm {
+ 	/* Protects the xarray and slot-fault/adoption initialization. PTE clear
+@@ -3717,8 +3724,12 @@
+ 		context->fork_ranges[n - 1].end = end;
+ 		return true;
+ 	}
+-	if (n == LKL_EXT_USER_FORK_RANGES)
++	if (n == LKL_EXT_USER_FORK_RANGES) {
++#if PS5_MN_FORK_BATCH_OVERFLOW_DIAG
++		atomic64_inc(&lkl_ext_user_fork_batch_overflows);
++#endif
+ 		return false;
++	}
+ 	context->fork_ranges[n].start = start;
+ 	context->fork_ranges[n].end = end;
+ 	context->fork_nranges = n + 1;
+@@ -3815,6 +3826,7 @@
+ 	struct lkl_ext_mm *context = notifier->context;
+ 	unsigned long start, end;
+ 	int error;
++	bool batched;
+ 	struct lkl_ext_user_projection operation;
+ 
+ 	if (context->releasing_translation || !context->vmspace ||
+@@ -3830,7 +3842,8 @@
+ 	/* A single native-thread fork batches the downgrade until batch end.
+ 	 * A shared mm takes the ordinary synchronous UNMAP/INVALIDATION_OPEN
+ 	 * barrier below before Linux write-protects any shared COW PTE. */
+-	if (lkl_ext_user_fork_batching(context, range))
++	batched = lkl_ext_user_fork_batching(context, range);
++	if (batched)
+ 		return 0;
+ 	error = lkl_ext_user_flush_mm(range->mm, false);
+ 	if (error || lkl_ext_user_range_preserves_frames(range))
+@@ -3871,6 +3884,7 @@
+ 		struct lkl_ext_user_notifier, notifier);
+ 	struct lkl_ext_mm *context = notifier->context;
+ 	unsigned long start, end;
++	bool batched;
+ 	int error;
+ 
+ 	if (context->releasing_translation || !context->vmspace ||
+@@ -3886,6 +3900,7 @@
+ 	end = PAGE_ALIGN(range->end);
+ 	if (end <= start)
+ 		return;
++	batched = lkl_ext_user_fork_batching(context, range);
+ 	/* Migration's park is closed only after all PTEs have been restored.
+ 	 * A zapped entry need not be found again to release the barrier.
+ 	 *
+@@ -3904,8 +3919,7 @@
+ 	    !current_thread_info()->ext_migration_ticket->reconciling &&
+ 	    lkl_ext_user_ticket_parked(range->mm, start))
+ 		return;
+-	if (lkl_ext_user_fork_batching(context, range) &&
+-	    lkl_ext_user_fork_batch_defer(context, start, end))
++	if (batched && lkl_ext_user_fork_batch_defer(context, start, end))
+ 		return;
+ 	error = lkl_ext_user_flush_mm(range->mm, false);
+ 	if (error)
+@@ -3913,7 +3927,7 @@
+ 	error = lkl_ext_user_block_reconcile(range->mm, start, end);
+ 	if (error)
+ 		goto fail;
+-	if (!lkl_ext_user_range_preserves_frames(range))
++	if (!batched && !lkl_ext_user_range_preserves_frames(range))
+ 		error = LKL_ACCT_OP(LKL_CPU_ACCT_PH_OP_INVAL_END,
+ 			lkl_ext_user_projection_ops->translation_invalidate_end(
+ 			context->vmspace, context->id, start, end - start));

@@ -1,0 +1,122 @@
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index 9a795dfeb..eec9447f3 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -67,7 +67,8 @@ LKL_ENTRY_POINTS := lkl_start_kernel lkl_sys_halt lkl_syscall lkl_trigger_irq \
+ 	lkl_external_file_retain lkl_external_file_pread \
+ 	lkl_external_file_read lkl_external_file_pread_fd \
+ 	lkl_external_file_release lkl_external_file_chdir \
+-	lkl_external_mapping_create lkl_external_mapping_retain \
++	lkl_external_mapping_create lkl_external_mapping_create_sysv_shm \
++	lkl_external_mapping_retain \
+ 	lkl_external_mapping_split \
+ 	lkl_external_mapping_clone lkl_external_mapping_protect \
+ 	lkl_external_mapping_sync lkl_external_mapping_close \
+diff --git a/arch/lkl/kernel/external_tasks.c b/arch/lkl/kernel/external_tasks.c
+index 9106a9289..9c0d3c7aa 100644
+--- a/arch/lkl/kernel/external_tasks.c
++++ b/arch/lkl/kernel/external_tasks.c
+@@ -31,6 +31,8 @@
+ #include <linux/sched/signal.h>
+ #include <linux/sched/task.h>
+ #include <linux/signal.h>
++#include <linux/shm.h>
++#include <uapi/linux/shm.h>
+ #include <linux/slab.h>
+ #include <linux/stat.h>
+ #include <linux/syscall_user_dispatch.h>
+@@ -1381,6 +1383,73 @@ int lkl_external_mapping_create(int fd, u64 length, u32 prot, u64 offset,
+ 	return ret;
+ }
+ 
++int lkl_external_mapping_create_sysv_shm(int shmid, u32 prot, u64 *id,
++					 u64 *length)
++{
++	struct lkl_mapping *map = NULL;
++	struct vm_area_struct *vma;
++	unsigned long address = 0;
++	u32 allocated;
++	int shmflg, ret = external_mapping_prot(prot);
++
++	if (ret)
++		return ret;
++	if (!id || !length || (prot != PROT_READ &&
++	    prot != (PROT_READ | PROT_WRITE)))
++		return -EINVAL;
++	*id = 0;
++	*length = 0;
++	ret = external_file_enter();
++	if (ret)
++		return ret;
++	map = kzalloc(sizeof(*map), GFP_KERNEL);
++	if (!map) {
++		ret = -ENOMEM;
++		goto out;
++	}
++	shmflg = prot == PROT_READ ? SHM_RDONLY : 0;
++	ret = do_shmat(shmid, NULL, shmflg, &address, PAGE_SIZE);
++	if (ret)
++		goto free;
++	mmap_read_lock(current->mm);
++	vma = vma_lookup(current->mm, address);
++	if (!vma || vma->vm_start != address || !vma->vm_file ||
++	    !(vma->vm_flags & VM_MAYSHARE) ||
++	    vma->vm_flags & (VM_EXEC | VM_IO | VM_PFNMAP | VM_MIXEDMAP |
++			    VM_HUGETLB)) {
++		mmap_read_unlock(current->mm);
++		ret = -EOPNOTSUPP;
++		goto detach;
++	}
++	map->file = get_file(vma->vm_file);
++	map->length = vma->vm_end - vma->vm_start;
++	mmap_read_unlock(current->mm);
++	map->mm = current->mm;
++	mmget(map->mm);
++	map->address = address;
++	map->offset = 0;
++	map->references = 1;
++	ret = xa_alloc_cyclic(&external_mappings, &allocated, map,
++			      XA_LIMIT(1, U32_MAX), &external_mapping_next_id,
++			      GFP_KERNEL);
++	if (ret < 0) {
++		mmput(map->mm);
++		external_file_put(map->file);
++		goto detach;
++	}
++	*id = allocated;
++	*length = map->length;
++	external_file_leave();
++	return 0;
++detach:
++	ksys_shmdt((char __user *)address);
++free:
++	kfree(map);
++out:
++	external_file_leave();
++	return ret;
++}
++
+ int lkl_external_mapping_split(u64 id, u64 offset, u64 *right_id)
+ {
+ 	struct lkl_mapping *map, *right;
+diff --git a/tools/lkl/include/lkl_external_task.h b/tools/lkl/include/lkl_external_task.h
+index 99fbe1a4a..8d8bd8c08 100644
+--- a/tools/lkl/include/lkl_external_task.h
++++ b/tools/lkl/include/lkl_external_task.h
+@@ -42,6 +42,16 @@ struct lkl_external_mapping_page {
+ };
+ int lkl_external_mapping_create(int fd, uint64_t length, uint32_t prot,
+ 			       uint64_t offset, uint64_t *id_out);
++/*
++ * Attach one System V shared-memory segment in the bound Linux task and
++ * return a canonical shared mapping capability over its complete rounded
++ * length. prot is READ or READ|WRITE; execute attachments are unsupported.
++ * The capability owns the kernel attachment and keeps it alive after
++ * IPC_RMID until its last mapping reference is closed.
++ */
++int lkl_external_mapping_create_sysv_shm(int shmid, uint32_t prot,
++					 uint64_t *id_out,
++					 uint64_t *length_out);
+ int lkl_external_mapping_retain(uint64_t id);
+ int lkl_external_mapping_clone(uint64_t id, uint64_t *id_out);
+ /*

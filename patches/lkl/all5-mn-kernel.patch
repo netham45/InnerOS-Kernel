@@ -1,0 +1,3704 @@
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -111,6 +111,9 @@
+ 
+ ifeq ($(CONFIG_LKL_EXT_USER),y)
+ LKL_ENTRY_POINTS += \
++	lkl_ext_task_fiber_enable lkl_ext_task_submit lkl_ext_task_poll \
++	lkl_ext_task_submit_inline lkl_ext_task_service_inline \
++	lkl_ext_task_fiber_set_completion_notifier \
+ 	lkl_ext_user_syscall lkl_ext_user_resume lkl_ext_user_fault \
+ 	lkl_ext_user_syscall_fused \
+ 	lkl_ext_user_stop \
+--- a/arch/lkl/include/asm/cpu.h
++++ b/arch/lkl/include/asm/cpu.h
+@@ -6,6 +6,7 @@
+ int lkl_cpu_get(void);
+ int lkl_cpu_try_get(void);
+ void lkl_cpu_put(void);
++void lkl_cpu_put_inline(int *service_due);
+ void lkl_cpu_put_parked(void);
+ void lkl_cpu_cleanup_fiber(void);
+ int lkl_cpu_try_run_irq(int irq);
+@@ -16,6 +17,11 @@
+ void lkl_cpu_change_owner(lkl_thread_t owner);
+ void lkl_cpu_assert_fiber_switch(void);
+ void lkl_cpu_set_irqs_pending(void);
++#define LKL_INLINE_IRQ_BUDGET 64U
++bool lkl_cpu_inline_irq_enabled(void);
++void lkl_cpu_inline_irq_activate(void);
++void lkl_cpu_inline_irq_rearm(void);
++bool run_irqs_bounded(unsigned int budget);
+ int lkl_cpu_post_irq(int irq);
+ extern bool lkl_kthread_fibers;
+ int lkl_configure_kthread_fibers(const char *cmdline);
+--- /dev/null
++++ b/arch/lkl/include/asm/ext_task_fibers.h
+@@ -0,0 +1,159 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_LKL_EXT_TASK_FIBERS_H
++#define _ASM_LKL_EXT_TASK_FIBERS_H
++
++#include <asm/ext_user.h>
++
++/* One accepted operation owns these copied inputs until poll consumes it.
++ * The caller retains its handle through poll; no guest buffers are staged. */
++enum lkl_ext_task_operation {
++	LKL_EXT_TASK_SYSCALL = 1,
++	LKL_EXT_TASK_RESUME,
++	LKL_EXT_TASK_FAULT,
++	LKL_EXT_TASK_EXEC,
++	LKL_EXT_TASK_ACK,
++	LKL_EXT_TASK_PREPARE_HALT,
++	LKL_EXT_TASK_FETCH,
++	LKL_EXT_TASK_PROJECT_PAGE,
++	LKL_EXT_TASK_FAULT_RETRY,
++	LKL_EXT_TASK_PRECOMMIT_CHILD_IMAGE,
++	LKL_EXT_TASK_ATTACH_VMSPACE,
++	LKL_EXT_TASK_RESERVE_NATIVE,
++	LKL_EXT_TASK_RELEASE_NATIVE,
++	LKL_EXT_TASK_STACK_WINDOW,
++	LKL_EXT_TASK_SET_XSTATE,
++	LKL_EXT_TASK_GET_XSTATE,
++	LKL_EXT_TASK_RESERVE_TRANSLATION,
++	LKL_EXT_TASK_FLUSH_PROJECTION,
++	LKL_EXT_TASK_RELEASE_TRANSLATION,
++	LKL_EXT_TASK_VFORK_COMPLETE,
++	LKL_EXT_TASK_CANCEL_PREPARED,
++	LKL_EXT_TASK_REAP_PREPARED,
++	LKL_EXT_TASK_EXIT_NATIVE,
++	LKL_EXT_TASK_GROUP_EXIT_NATIVE,
++	LKL_EXT_TASK_QUEUE_SIGNAL,
++	LKL_EXT_TASK_COPY_FROM_TASK,
++	LKL_EXT_TASK_PAGE_FAULT,
++	LKL_EXT_TASK_AUTHORIZE_REHOME,
++	LKL_EXT_TASK_RESERVE_PREPARED_RANGE,
++	LKL_EXT_TASK_SEAL_PREPARED_IMAGE,
++	LKL_EXT_TASK_RESERVE_FOREIGN,
++	LKL_EXT_TASK_REAP_CHILD,
++	LKL_EXT_TASK_RELEASE_MM,
++	LKL_EXT_TASK_FLUSH_RELEASES,
++};
++#define LKL_EXT_TASK_FETCH_CAPACITY 8192U
++#define LKL_EXT_TASK_COPY_CAPACITY (456U + LKL_EXT_USER_XSAVE_MAX_SIZE + 4U)
++#define LKL_EXT_TASK_TRANSLATION_METADATA 1U
++#define LKL_EXT_TASK_PREPARED_RANGE_FOREIGN 1U
++struct lkl_ext_task_signal_info {
++	s32 signo, error, code;
++	u32 pid, uid;
++	s32 status, value;
++	u64 address;
++};
++struct lkl_ext_task_request {
++	u64 generation;
++	u32 operation, action;
++	struct lkl_ext_user_regs regs;
++	struct lkl_ext_user_stop_fault fault;
++	u64 address;
++	u32 fetch_capacity;
++	u64 length, mm_id, grant_generation, image_generation, stack_pointer;
++	struct lkl_external_task *child;
++	void *vmspace;
++	u32 flags;
++	s32 terminal_wait_status;
++	struct lkl_ext_task_signal_info signal_info;
++	char path[256];
++	struct lkl_ext_user_xstate xstate;
++};
++struct lkl_ext_task_completion {
++	u64 generation;
++	s64 action;
++	struct lkl_ext_user_regs regs;
++	struct lkl_ext_user_signal_events signals;
++	s32 projection_pending;
++	struct lkl_ext_user_lifecycle lifecycle;
++	struct {
++		u64 mm_id, address, length, grant_generation;
++		u64 populated_floor, image_generation;
++		u8 instruction;
++	} transaction;
++	/* FETCH and COPY_FROM_TASK reuse the xstate payload storage. */
++	union {
++		struct lkl_ext_user_xstate xstate;
++		struct {
++			u64 copied;
++			u8 bytes[LKL_EXT_TASK_COPY_CAPACITY];
++		} fetch;
++	};
++};
++
++extern bool lkl_ext_task_fibers;
++int lkl_ext_task_fiber_enable(struct lkl_external_task *handle);
++int lkl_ext_task_fiber_set_completion_notifier(
++	struct lkl_external_task *handle, void (*notifier)(void *), void *opaque);
++int lkl_ext_task_submit(struct lkl_external_task *handle,
++			const struct lkl_ext_task_request *request);
++int lkl_ext_task_submit_inline(struct lkl_external_task *handle,
++			       const struct lkl_ext_task_request *request,
++			       struct lkl_ext_task_completion *completion,
++			       int *service_due);
++int lkl_ext_task_service_inline(int *service_due);
++int lkl_ext_task_poll(struct lkl_external_task *handle,
++		      struct lkl_ext_task_completion *completion);
++
++/* Architecture hooks, always called with the CPU lease, never host TLS. */
++struct thread_info;
++int lkl_ext_task_fiber_prepare(struct task_struct *task);
++void lkl_ext_task_fiber_stack_free(struct thread_info *ti);
++void lkl_ext_task_fiber_switched(struct task_struct *prev);
++int lkl_ext_user_lifecycle_started_cpu_held(struct lkl_external_task *,
++					 enum lkl_ext_user_action);
++int lkl_external_task_prepare_halt_cpu_held(struct lkl_external_task *);
++int lkl_external_task_commit_cpu_held(struct lkl_external_task *);
++int lkl_ext_user_begin_cpu_held(struct lkl_external_task *);
++void lkl_ext_user_end_cpu_held(struct lkl_external_task *);
++long lkl_ext_user_exec_cpu_held(struct lkl_external_task *, const char *,
++                              const char *const [], const char *const []);
++long lkl_ext_user_stop_cpu_held_mode(struct lkl_external_task *,
++		struct lkl_ext_user_regs *, const struct lkl_ext_user_stop_fault *,
++		const struct lkl_ext_user_xstate *, struct lkl_ext_user_xstate *,
++		struct lkl_ext_user_signal_events *, bool);
++int lkl_ext_user_fetch_instruction_cpu_held(struct lkl_external_task *,
++					    u64 address, void *to, u64 size,
++					    u64 *copied);
++int lkl_ext_user_fetch_instruction_mm_cpu_held(struct mm_struct *,
++						u64 address, u8 *instruction);
++int lkl_ext_user_copy_from_task_cpu_held(struct lkl_external_task *,
++					 u64 address, void *to, u64 size,
++					 u64 *copied);
++int lkl_ext_user_attach_vmspace_task_cpu_held(struct task_struct *, void *,
++					      bool prepared);
++int lkl_ext_user_reserve_native_mm_cpu_held(struct mm_struct *, u64, u64);
++int lkl_ext_user_reserve_foreign_arena_mm_cpu_held(struct mm_struct *,
++						  u64, u64);
++int lkl_ext_user_release_native_cpu_held(struct lkl_external_task *,
++					  u64, u64);
++int lkl_ext_user_stack_window_mm_cpu_held(struct mm_struct *, u64, u64 *);
++int lkl_ext_user_validate_xstate_cpu_held(
++	const struct lkl_ext_user_xstate *);
++int lkl_ext_user_set_xstate_task_cpu_held(struct task_struct *,
++					   const struct lkl_ext_user_xstate *);
++int lkl_ext_user_get_xstate_task_cpu_held(struct task_struct *,
++					   struct lkl_ext_user_xstate *);
++int lkl_ext_user_project_page_cpu_held(struct lkl_external_task *, u64);
++long lkl_ext_user_page_fault_retry_cpu_held(struct lkl_external_task *,
++	u64, u32, struct lkl_ext_user_regs *);
++long lkl_ext_user_page_fault_cpu_held(struct lkl_external_task *,
++	u64, u32, struct lkl_ext_user_regs *);
++int lkl_ext_user_reserve_translation_grant_cpu_held(
++	struct lkl_external_task *, u64, u64, u64, u64 *, u64 *, bool);
++int lkl_ext_user_release_translation_grant_cpu_held(
++	struct lkl_external_task *, u64, u64, u64, u64);
++int lkl_ext_user_flush_projection_cpu_held(struct lkl_external_task *);
++u64 lkl_ext_user_mm_identity_cpu_held(struct mm_struct *);
++int lkl_ext_user_vfork_complete_cpu_held(struct lkl_external_task *);
++bool lkl_ext_user_projection_registered(void);
++#endif
+--- a/arch/lkl/include/asm/ext_user.h
++++ b/arch/lkl/include/asm/ext_user.h
+@@ -311,6 +311,8 @@
+ 			    struct lkl_ext_user_xstate *xstate);
+ int lkl_ext_user_take_signal_events(struct lkl_external_task *task,
+ 				    u64 *deliveries, u64 *returns);
++int lkl_ext_user_take_lifecycle_cpu_held(struct lkl_external_task *task,
++					struct lkl_ext_user_lifecycle *lifecycle);
+ int lkl_ext_user_take_lifecycle(struct lkl_external_task *task,
+ 				struct lkl_ext_user_lifecycle *lifecycle);
+ int lkl_ext_user_lifecycle_started(struct lkl_external_task *task,
+@@ -352,6 +354,7 @@
+ 					void *opaque);
+ int lkl_ext_user_flush_projection(struct lkl_external_task *task);
+ int lkl_ext_user_projection_pending(struct lkl_external_task *task);
++int lkl_ext_user_projection_pending_cpu_held(struct lkl_external_task *task);
+ /* Metadata uses guest_address as an exclusive high bound; code islands use
+  * the requesting guest PC to preserve the relative branch reach.
+  */
+@@ -372,6 +375,8 @@
+ 				   u32 error_code, struct lkl_ext_user_regs *regs);
+ /* Authorize one fault after the native vmspace is parked outside LKL. */
+ int lkl_ext_user_authorize_rehome(struct lkl_external_task *task, u64 address);
++int lkl_ext_user_authorize_rehome_cpu_held(struct lkl_external_task *task,
++					   u64 address);
+ long lkl_ext_user_fault_batch(struct lkl_external_task *task,
+ 			      const u64 *addresses, u32 count,
+ 			      const u32 *error_codes,
+--- a/arch/lkl/include/asm/ext_user_mm.h
++++ b/arch/lkl/include/asm/ext_user_mm.h
+@@ -13,6 +13,7 @@
+ struct page;
+ struct folio;
+ struct lkl_ext_user_block;
++struct lkl_external_task;
+ struct task_struct;
+ struct lkl_ext_user_migration_ticket;
+ struct vm_area_struct;
+@@ -60,6 +61,10 @@
+ #endif
+ bool lkl_ext_user_mm_native_attached(struct mm_struct *mm);
+ int lkl_ext_user_flush_mm(struct mm_struct *mm, bool defer_on_eagain);
++/* Owner fiber flushes asynchronous projection put work after native retire,
++ * without recursively acquiring the shared LKL CPU lease. */
++int lkl_ext_user_flush_projection_releases_cpu_held(
++					struct lkl_external_task *handle);
+ /* May be queried immediately after dropping a PTE lock; never under it. */
+ bool lkl_ext_user_projection_near_full(struct mm_struct *mm);
+ bool lkl_ext_user_tlb_revoke_ready(struct mm_struct *mm);
+--- a/arch/lkl/include/asm/thread_info.h
++++ b/arch/lkl/include/asm/thread_info.h
+@@ -39,6 +39,7 @@
+ 	struct task_struct *prev_sched;
+ 	unsigned long stackend;
+ 	struct lkl_ext_user_migration_ticket *ext_migration_ticket;
++	struct lkl_ext_task_mailbox *ext_mailbox;
+ };
+ 
+ #define INIT_THREAD_INFO(tsk)				\
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -111,6 +111,38 @@
+ 	lkl_thread_t irq_pump_tid;
+ 	bool irq_pump_armed;
+ } cpu;
++/* Set only after explicit inline admission. Default-off native and async
++ * fiber boots retain their existing IRQ and scheduler release behavior. */
++static bool inline_irq_active;
++
++bool lkl_cpu_inline_irq_enabled(void)
++{
++	return READ_ONCE(inline_irq_active);
++}
++
++void lkl_cpu_inline_irq_activate(void)
++{
++	WRITE_ONCE(inline_irq_active, true);
++}
++
++void lkl_cpu_inline_irq_rearm(void)
++{
++	bool wake = false;
++
++	lkl_ops->mutex_lock(cpu.lock);
++	if (cpu.shutdown_gate < MAX_THREADS) {
++		if (!cpu.irqs_pending)
++			cpu.irq_pend_tsc = lkl_cpu_acct_tsc();
++		cpu.irqs_pending = true;
++		if (!cpu.irq_pump_armed) {
++			cpu.irq_pump_armed = true;
++			wake = true;
++		}
++	}
++	lkl_ops->mutex_unlock(cpu.lock);
++	if (wake)
++		lkl_ops->sem_up(cpu.irq_pump_sem);
++}
+ 
+ /*
+  * Owner attribution for the lease trace costs a task/comm copy per acquire
+@@ -1284,7 +1316,7 @@
+ 	return ret;
+ }
+ 
+-static void __lkl_cpu_put(void)
++static void __lkl_cpu_put(bool inline_owner, int *service_due)
+ {
+ 	struct task_struct *selected;
+ 	bool post = false;
+@@ -1296,15 +1328,36 @@
+ 	    !lkl_ops->thread_equal(cpu.owner, lkl_ops->thread_self()))
+ 		lkl_bug("%s: unbalanced put\n", __func__);
+ 
+-	while (cpu.irqs_pending && !irqs_disabled()) {
+-		cpu.irqs_pending = false;
+-		lkl_cpu_acct_irq_defer_add(lkl_cpu_acct_tsc() -
+-					   cpu.irq_pend_tsc);
+-		lkl_ops->mutex_unlock(cpu.lock);
+-		run_irqs();
+-		lkl_ops->mutex_lock(cpu.lock);
++	/* One batch per lease release. If producers refill the bitmap, the
++	 * budgeted drain arms the shared pump before ownership is released. */
++	if (lkl_cpu_inline_irq_enabled()) {
++		if (cpu.irqs_pending && !irqs_disabled()) {
++			cpu.irqs_pending = false;
++			lkl_cpu_acct_irq_defer_add(lkl_cpu_acct_tsc() -
++						   cpu.irq_pend_tsc);
++			lkl_ops->mutex_unlock(cpu.lock);
++			(void)run_irqs_bounded(LKL_INLINE_IRQ_BUDGET);
++			lkl_ops->mutex_lock(cpu.lock);
++		}
++	} else {
++		while (cpu.irqs_pending && !irqs_disabled()) {
++			cpu.irqs_pending = false;
++			lkl_cpu_acct_irq_defer_add(lkl_cpu_acct_tsc() -
++						   cpu.irq_pend_tsc);
++			lkl_ops->mutex_unlock(cpu.lock);
++			run_irqs();
++			lkl_ops->mutex_lock(cpu.lock);
++		}
+ 	}
+ 
++	/* Record the fairness debt after this lease's last IRQ batch, before
++	 * releasing ownership. The event owner must arm its own service wake;
++	 * thread_sched_jb() would park this native management task instead. */
++	if (inline_owner && service_due && cpu.count == 1 &&
++	    test_ti_thread_flag(current_thread_info(), TIF_HOST_THREAD) &&
++	    !single_task_running())
++		*service_due = 1;
++
+ 	/*
+ 	 * Idle is not counted in nr_running.  Resume its fiber whenever another
+ 	 * task is runnable so schedule_idle() can wake the selected task's host
+@@ -1313,7 +1366,8 @@
+ 	if (cpu.count == 1 &&
+ 	    ((current_thread_info()->fiber &&
+ 	      nr_running()) ||
+-	     (test_ti_thread_flag(current_thread_info(), TIF_HOST_THREAD) &&
++	     (!inline_owner &&
++	      test_ti_thread_flag(current_thread_info(), TIF_HOST_THREAD) &&
+ 	      !single_task_running()))) {
+ 		if (test_ti_thread_flag(current_thread_info(),
+ 					TIF_HOST_THREAD)) {
+@@ -1397,12 +1451,19 @@
+ 
+ void lkl_cpu_put(void)
+ {
+-	__lkl_cpu_put();
++	__lkl_cpu_put(false, NULL);
+ }
+ 
+ void lkl_cpu_put_parked(void)
+ {
+-	__lkl_cpu_put();
++	__lkl_cpu_put(false, NULL);
++}
++
++/* Keep the owner runnable instead of parking its management task in
++ * thread_sched_jb(); report any remaining Linux work before lease release. */
++void lkl_cpu_put_inline(int *service_due)
++{
++	__lkl_cpu_put(true, service_due);
+ }
+ 
+ void lkl_cpu_lease_snapshot(struct lkl_cpu_lease_state *state)
+--- a/arch/lkl/kernel/ext_user/entry.c
++++ b/arch/lkl/kernel/ext_user/entry.c
+@@ -17,6 +17,7 @@
+ #include <asm/cpu.h>
+ #include <asm/external_tasks.h>
+ #include <asm/ext_user.h>
++#include <asm/ext_task_fibers.h>
+ #include <asm/ext_user_mm.h>
+ #include <asm/host_ops.h>
+ #include <asm/processor.h>
+@@ -223,7 +224,7 @@
+ 	return 0;
+ }
+ 
+-static int lkl_ext_user_begin_cpu_held(struct lkl_external_task *handle)
++int lkl_ext_user_begin_cpu_held(struct lkl_external_task *handle)
+ {
+ 	struct task_struct *task;
+ 	lkl_ext_user_check_uapi_layouts();
+@@ -240,7 +241,7 @@
+ 	 */
+ 	task->thread.ext_user_active = true;
+ 	task->thread.ext_user_task = handle;
+-	if (!READ_ONCE(task->exit_state))
++	if (!READ_ONCE(task->exit_state) && !current_thread_info()->ext_mailbox)
+ 		switch_to_host_task(task);
+ 	lkl_ext_user_uaccess_reset();
+ 	lkl_ext_init_xstate(&task->thread);
+@@ -260,7 +261,7 @@
+ 	return ret;
+ }
+ 
+-static void lkl_ext_user_end_cpu_held(struct lkl_external_task *handle)
++void lkl_ext_user_end_cpu_held(struct lkl_external_task *handle)
+ {
+ 	struct task_struct *task = lkl_ext_user_task_struct(handle);
+ 	lkl_ext_user_uaccess_reset();
+@@ -353,49 +354,69 @@
+ 	return lkl_ext_user_active() ? current->thread.ext_user_task : NULL;
+ }
+ 
+-int lkl_ext_user_set_xstate(struct lkl_external_task *handle,
+-			    const struct lkl_ext_user_xstate *xstate)
++int lkl_ext_user_validate_xstate_cpu_held(
++	const struct lkl_ext_user_xstate *xstate)
++{
++	if (!xstate || xstate->size > sizeof(xstate->data))
++		return -EINVAL;
++	return lkl_ext_validate_xstate(xstate);
++}
++
++int lkl_ext_user_set_xstate_task_cpu_held(struct task_struct *task,
++					   const struct lkl_ext_user_xstate *xstate)
+ {
+-	struct task_struct *task;
+ 	int ret;
+ 
+-	if (!xstate)
++	if (!task || !xstate)
+ 		return -EINVAL;
+ 	ret = lkl_ext_validate_xstate(xstate);
+ 	if (ret)
+ 		return ret;
+-	ret = lkl_ext_user_begin(handle);
+-	if (ret)
+-		return ret;
+-	task = lkl_ext_user_task_struct(handle);
+ 	task->thread.xstate.size = xstate->size;
+ 	task->thread.xstate.reserved = xstate->reserved;
+ 	task->thread.xstate.xfeatures = xstate->xfeatures;
+ 	memcpy(task->thread.xstate.data, xstate->data, xstate->size);
+-	lkl_ext_user_end(handle);
+ 	return 0;
+ }
+ 
+-int lkl_ext_user_get_xstate(struct lkl_external_task *handle,
+-			    struct lkl_ext_user_xstate *xstate)
++int lkl_ext_user_set_xstate(struct lkl_external_task *handle,
++			    const struct lkl_ext_user_xstate *xstate)
+ {
+-	struct task_struct *task;
+-	int ret;
++	int ret = lkl_ext_user_begin(handle);
+ 
+-	if (!xstate)
+-		return -EINVAL;
+-	ret = lkl_ext_user_begin(handle);
+ 	if (ret)
+ 		return ret;
+-	task = lkl_ext_user_task_struct(handle);
++	ret = lkl_ext_user_set_xstate_task_cpu_held(
++		lkl_ext_user_task_struct(handle), xstate);
++	lkl_ext_user_end(handle);
++	return ret;
++}
++
++int lkl_ext_user_get_xstate_task_cpu_held(struct task_struct *task,
++					   struct lkl_ext_user_xstate *xstate)
++{
++	if (!task || !xstate)
++		return -EINVAL;
+ 	xstate->size = task->thread.xstate.size;
+ 	xstate->reserved = task->thread.xstate.reserved;
+ 	xstate->xfeatures = task->thread.xstate.xfeatures;
+ 	memcpy(xstate->data, task->thread.xstate.data, xstate->size);
+-	lkl_ext_user_end(handle);
+ 	return 0;
+ }
+ 
++int lkl_ext_user_get_xstate(struct lkl_external_task *handle,
++			    struct lkl_ext_user_xstate *xstate)
++{
++	int ret = lkl_ext_user_begin(handle);
++
++	if (ret)
++		return ret;
++	ret = lkl_ext_user_get_xstate_task_cpu_held(
++		lkl_ext_user_task_struct(handle), xstate);
++	lkl_ext_user_end(handle);
++	return ret;
++}
++
+ int lkl_ext_user_take_signal_events(struct lkl_external_task *handle,
+ 				    u64 *deliveries, u64 *returns)
+ {
+@@ -710,6 +731,8 @@
+ 	task->thread.ext_user_is_syscall = syscall;
+ 	set_ti_thread_flag(ti, TIF_EXT_USER_EXIT_JB);
+ 	lkl_ops->jmp_buf_set(&ti->ext_user_exit_jb, lkl_ext_run_guarded);
++	/* A terminal external fiber is completed by its successor, never here. */
++	BUG_ON(ti->ext_mailbox && READ_ONCE(task->exit_state));
+ 	if (READ_ONCE(task->exit_state)) {
+ 		u64 acct_t0 = lkl_cpu_acct_tsc(), acct_t1;
+ 
+@@ -821,12 +844,12 @@
+  * A stop is one bound-task CPU lease.  In particular the projection flush
+  * must precede returning registers to the native runner.
+  */
+-long lkl_ext_user_stop_cpu_held(struct lkl_external_task *handle,
++long lkl_ext_user_stop_cpu_held_mode(struct lkl_external_task *handle,
+ 		       struct lkl_ext_user_regs *regs,
+ 		       const struct lkl_ext_user_stop_fault *fault,
+ 		       const struct lkl_ext_user_xstate *xstate_in,
+ 		       struct lkl_ext_user_xstate *xstate_out,
+-		       struct lkl_ext_user_signal_events *signals)
++		       struct lkl_ext_user_signal_events *signals, bool syscall)
+ {
+ 	struct task_struct *task;
+ 	u64 *step;
+@@ -858,7 +881,7 @@
+ 					    fault->address, fault->trap_number,
+ 					    fault->error_code);
+ 	}
+-	action = lkl_ext_run(handle, regs, !fault);
++	action = lkl_ext_run(handle, regs, syscall && !fault);
+ 	/* A deferred flush must not rerun this stop: traps may already have
+ 	 * delivered a signal or produced a lifecycle action. */
+ 	signals->deferred_action = action;
+@@ -889,6 +912,17 @@
+ 	return action;
+ }
+ 
++long lkl_ext_user_stop_cpu_held(struct lkl_external_task *handle,
++		       struct lkl_ext_user_regs *regs,
++		       const struct lkl_ext_user_stop_fault *fault,
++		       const struct lkl_ext_user_xstate *xstate_in,
++		       struct lkl_ext_user_xstate *xstate_out,
++		       struct lkl_ext_user_signal_events *signals)
++{
++	return lkl_ext_user_stop_cpu_held_mode(handle, regs, fault, xstate_in,
++					     xstate_out, signals, true);
++}
++
+ long lkl_ext_user_stop(struct lkl_external_task *handle,
+ 		       struct lkl_ext_user_regs *regs,
+ 		       const struct lkl_ext_user_stop_fault *fault,
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -41,6 +41,7 @@
+ #include <asm/cpu.h>
+ #include <asm/irq.h>
+ #include <asm/ext_user.h>
++#include <asm/ext_task_fibers.h>
+ #include <asm/ext_user_mm.h>
+ #include <asm/lkl_quartet.h>
+ #include <asm/thread_info.h>
+@@ -145,6 +146,8 @@
+ 	atomic64_t shared_move_rejects;
+ 	atomic64_t uaccess_generation;
+ 	u64 id;
++	/* Scoped grants belong to the mm, not the reserving CLONE_VM thread. */
++	struct list_head translation_grants;
+ 	void *vmspace;
+ 	/* Only a sleepable flusher owns pending[] from its first native submit
+ 	 * through any scheduler wait, retry, and removal of the committed prefix.
+@@ -201,6 +204,12 @@
+ 	struct { unsigned long start, end; } fork_ranges[LKL_EXT_USER_FORK_RANGES];
+ };
+ 
++struct lkl_ext_user_translation_grant {
++	struct list_head link;
++	u64 generation, address, length;
++	bool metadata;
++};
++
+ struct lkl_ext_user_block {
+ 	struct lkl_ext_mm *owner;
+ 	struct lkl_ext_user_block *previous;
+@@ -669,19 +678,36 @@
+ 	atomic_dec(&lkl_ext_user_pending_releases);
+ }
+ 
++static void ext_user_flush_releases_cpu_held(void)
++{
++	if (lkl_ext_user_release_wq)
++		flush_workqueue(lkl_ext_user_release_wq);
++	task_work_run();
++	flush_delayed_fput();
++}
++
+ int lkl_ext_user_flush_projection_releases(struct lkl_external_task *handle)
+ {
+ 	int error = lkl_ext_user_begin(handle);
+ 
+ 	if (error)
+ 		return error;
+-	if (lkl_ext_user_release_wq)
+-		flush_workqueue(lkl_ext_user_release_wq);
+-	task_work_run();
+-	flush_delayed_fput();
++	ext_user_flush_releases_cpu_held();
+ 	lkl_ext_user_end(handle);
+ 	return 0;
+ }
++int lkl_ext_user_flush_projection_releases_cpu_held(
++					struct lkl_external_task *handle)
++{
++	int error = lkl_ext_user_begin_cpu_held(handle);
++
++	if (error)
++		return error;
++	ext_user_flush_releases_cpu_held();
++	lkl_ext_user_end_cpu_held(handle);
++	return 0;
++}
++
+ 
+ int lkl_ext_user_put_projection(u64 id)
+ {
+@@ -1040,6 +1066,7 @@
+ 	xa_init(&context->projected);
+ 	xa_init(&context->projected_phys);
+ 	INIT_LIST_HEAD(&context->deferred_cow_folios);
++	INIT_LIST_HEAD(&context->translation_grants);
+ 	atomic_set(&context->metadata_refusal_logged, 0);
+ 	atomic_set(&context->code_grant_omission_logged, 0);
+ 	atomic_set(&context->pending_ops, 0);
+@@ -1073,6 +1100,7 @@
+ {
+ 	struct lkl_ext_mm *context = mm->context.ext_user;
+ 	struct lkl_ext_user_block *block;
++	struct lkl_ext_user_translation_grant *grant, *next;
+ 	unsigned long index;
+ 
+ 	if (!context)
+@@ -1096,6 +1124,10 @@
+ 	xa_destroy(&context->blocks);
+ 	xa_destroy(&context->projected);
+ 	xa_destroy(&context->projected_phys);
++	list_for_each_entry_safe(grant, next, &context->translation_grants, link) {
++		list_del(&grant->link);
++		kfree(grant);
++	}
+ 	mm->context.ext_user = NULL;
+ 	kvfree(context->pending);
+ 	kfree(context);
+@@ -4066,6 +4098,10 @@
+ 	return 0;
+ }
+ 
++bool lkl_ext_user_projection_registered(void)
++{
++	return READ_ONCE(lkl_ext_user_projection_ops) != NULL;
++}
+ /* The host calls this without the CPU lease. UP atomic_fetch_add disables
+  * LKL's global IRQ state; an explicit full-order RMW preserves the original
+  * register/recheck handshake without touching that state. */
+@@ -4224,32 +4260,24 @@
+ 	return notifier;
+ }
+ 
+-int lkl_ext_user_attach_vmspace(struct lkl_external_task *handle, void *opaque)
++
++int lkl_ext_user_attach_vmspace_task_cpu_held(struct task_struct *task,
++					      void *opaque, bool prepared)
+ {
+ 	struct mmu_notifier *notifier;
+-	struct task_struct *task;
+ 	struct lkl_ext_mm *context;
++	struct mm_struct *mm;
+ 	u64 acct_t0;
+ 	const char *site = "task_or_mm";
+ 	int error;
+ 
+-	if (!handle || !opaque || !lkl_ext_user_projection_ops) {
++	if (!task || !opaque || !lkl_ext_user_projection_ops) {
+ 		lkl_ext_user_attach_failure("invalid_arguments", -EINVAL,
+-			current->mm);
++			task ? task->mm : NULL);
+ 		return -EINVAL;
+ 	}
+-	acct_t0 = lkl_cpu_acct_tsc();
+-	error = lkl_ext_user_begin(handle);
+-	if (!error)
+-		lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_ATT_BEGIN,
+-				    lkl_cpu_acct_tsc() - acct_t0, 0);
+-	if (error) {
+-		lkl_ext_user_attach_failure("begin", error, current->mm);
+-		return error;
+-	}
+-	task = lkl_ext_user_task_struct(handle);
+-	if (!task || task != current || !current->mm ||
+-	    !lkl_ext_user_mm_managed(current->mm)) {
++	mm = task->mm;
++	if (!mm || !lkl_ext_user_mm_managed(mm)) {
+ 		error = -EPERM;
+ 		goto out;
+ 	}
+@@ -4274,7 +4302,7 @@
+ 			goto out;
+ 		}
+ 	}
+-	context = current->mm->context.ext_user;
++	context = mm->context.ext_user;
+ 	if (context->failed || context->dying) {
+ 		site = "context_failed";
+ 		error = -EIO;
+@@ -4301,7 +4329,7 @@
+ 		sigfillset(&all_signals);
+ 		sigprocmask(SIG_BLOCK, &all_signals, &saved_signals);
+ 		acct_t0 = lkl_cpu_acct_tsc();
+-		notifier = lkl_ext_user_notifier_get(current->mm);
++		notifier = lkl_ext_user_notifier_get(mm);
+ 		lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_ATT_NOTIFIER,
+ 				    lkl_cpu_acct_tsc() - acct_t0, 0);
+ 		sigprocmask(SIG_SETMASK, &saved_signals, NULL);
+@@ -4311,47 +4339,68 @@
+ 		}
+ 		site = "projection_pin";
+ 		error = xa_insert(&lkl_ext_user_projection_pins, context->id,
+-				  current->mm, GFP_KERNEL);
++				  mm, GFP_KERNEL);
+ 		if (error) {
+ 			mmu_notifier_put(notifier);
+ 			goto out;
+ 		}
+-		mmget(current->mm);
++		mmget(mm);
+ 		INIT_WORK(&context->release_work, lkl_ext_user_release_projection_work);
+-		context->pinned_mm = current->mm;
++		context->pinned_mm = mm;
+ 		site = "native_attach";
+ 		error = LKL_ACCT_OP(LKL_CPU_ACCT_PH_OP_ATTACH,
+ 			lkl_ext_user_projection_ops->attach(opaque, context->id,
+ 			task_tgid_vnr(task), task_pid_vnr(task)));
+ 		if (error) {
+ 			xa_erase(&lkl_ext_user_projection_pins, context->id);
+-			mmput(current->mm);
++			mmput(mm);
+ 			mmu_notifier_put(notifier);
+ 			goto out;
+ 		}
+ 		context->vmspace = opaque;
+ 		site = "prepare_initial_stack";
+ 		acct_t0 = lkl_cpu_acct_tsc();
+-		error = lkl_ext_user_prepare_initial_stack(current->mm);
++		error = lkl_ext_user_prepare_initial_stack(mm);
+ 		lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_ATT_STACK,
+ 				    lkl_cpu_acct_tsc() - acct_t0, 0);
+ 		if (error) {
+-			lkl_ext_user_fail_mm(current->mm, error);
++			lkl_ext_user_fail_mm(mm, error);
+ 			goto out;
+ 		}
+-		/* ELF mappings predate the native vmspace; prefetch once after
+-		 * attach, while the external task owns the CPU lease. */
+-		lkl_ext_user_prefetch_exec(current->mm, 0, ULONG_MAX);
+-		if (context->failed) {
+-			site = "prefetch_exec";
+-			error = -EIO;
+-			goto out;
++		/* A prepared child has not reached its native image yet. The
++		 * owner projects its copied image outside this CPU lease. */
++		if (!prepared) {
++			lkl_ext_user_prefetch_exec(mm, 0, ULONG_MAX);
++			if (context->failed) {
++				site = "prefetch_exec";
++				error = -EIO;
++				goto out;
++			}
+ 		}
+ 	}
+ 	error = 0;
+ out:
+ 	if (error)
+-		lkl_ext_user_attach_failure(site, error, current->mm);
++		lkl_ext_user_attach_failure(site, error, mm);
++	return error;
++}
++
++int lkl_ext_user_attach_vmspace(struct lkl_external_task *handle, void *opaque)
++{
++	struct task_struct *task;
++	u64 acct_t0 = lkl_cpu_acct_tsc();
++	int error = lkl_ext_user_begin(handle);
++
++	if (error) {
++		lkl_ext_user_attach_failure("begin", error, NULL);
++		return error;
++	}
++	lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_ATT_BEGIN,
++			    lkl_cpu_acct_tsc() - acct_t0, 0);
++	task = lkl_ext_user_task_struct(handle);
++	error = task == current ?
++		lkl_ext_user_attach_vmspace_task_cpu_held(task, opaque, false) :
++		-EPERM;
+ 	lkl_ext_user_end(handle);
+ 	return error;
+ }
+@@ -4439,7 +4488,7 @@
+ 	return 0;
+ }
+ 
+-int lkl_ext_user_reserve_translation(struct lkl_external_task *handle,
++int lkl_ext_user_reserve_translation_cpu_held(struct lkl_external_task *handle,
+ 	u64 guest_address, u64 length, u64 *address, bool metadata)
+ {
+ 	struct vm_area_struct *vma;
+@@ -4450,23 +4499,16 @@
+ 	    !is_power_of_2(length) || (length & ~PAGE_MASK) ||
+ 	    (!metadata && guest_address > LKL_EXT_USER_ADDRESS_MAX))
+ 		return -EINVAL;
+-	error = lkl_ext_user_begin(handle);
+-	if (error)
+-		return error;
+ 	if (lkl_ext_user_task_struct(handle) != current || !current->mm ||
+-	    !lkl_ext_user_mm_managed(current->mm)) {
+-		error = -EPERM;
+-		goto out;
+-	}
++	    !lkl_ext_user_mm_managed(current->mm))
++		return -EPERM;
+ 	mm = current->mm;
+ 	if (!mm->context.ext_user->vmspace ||
+-	    mm->context.ext_user->failed || mm->context.ext_user->dying) {
+-		error = -ENODEV;
+-		goto out;
+-	}
++	    mm->context.ext_user->failed || mm->context.ext_user->dying)
++		return -ENODEV;
+ 	error = mmap_write_lock_killable(mm);
+ 	if (error)
+-		goto out;
++		return error;
+ 	if (metadata) {
+ 		/* Metadata has no relative-branch reach constraint. The caller
+ 		 * can retry beneath a refused native placement by passing its
+@@ -4504,40 +4546,53 @@
+ 	}
+ unlock:
+ 	mmap_write_unlock(mm);
+-out:
++	return error;
++}
++
++int lkl_ext_user_reserve_translation(struct lkl_external_task *handle,
++	u64 guest_address, u64 length, u64 *address, bool metadata)
++{
++	int error;
++
++	if (!handle)
++		return -EINVAL;
++	error = lkl_ext_user_begin(handle);
++	if (error)
++		return error;
++	error = lkl_ext_user_reserve_translation_cpu_held(handle, guest_address,
++							 length, address, metadata);
+ 	lkl_ext_user_end(handle);
+ 	return error;
+ }
+ 
+-static int lkl_ext_user_reserve_special(struct lkl_external_task *handle,
+-	u64 address, u64 length, const struct vm_special_mapping *mapping)
++struct lkl_ext_native_gap {
++	struct list_head link;
++	u64 start, length;
++};
++
++static int lkl_ext_user_reserve_special_mm(struct mm_struct *mm,
++	u64 address, u64 length, const struct vm_special_mapping *mapping,
++	bool transactional)
+ {
++	struct lkl_ext_native_gap *gap, *next_gap;
++	LIST_HEAD(added);
+ 	struct vm_area_struct *vma;
+-	struct mm_struct *mm;
+ 	int error;
++	bool rollback_failed = false;
+ 
+-	if (!handle || !length || (address & ~PAGE_MASK) ||
++	if (!mm || !length || (address & ~PAGE_MASK) ||
+ 	    (length & ~PAGE_MASK) ||
+ 	    address > LKL_EXT_USER_ADDRESS_MAX ||
+ 	    length - 1 > LKL_EXT_USER_ADDRESS_MAX - address)
+ 		return -EINVAL;
+-	error = lkl_ext_user_begin(handle);
+-	if (error)
+-		return error;
+-	if (lkl_ext_user_task_struct(handle) != current || !current->mm ||
+-	    !lkl_ext_user_mm_managed(current->mm)) {
+-		error = -EPERM;
+-		goto out;
+-	}
+-	mm = current->mm;
++	if (!lkl_ext_user_mm_managed(mm))
++		return -EPERM;
+ 	if (!mm->context.ext_user->vmspace ||
+-	    mm->context.ext_user->failed || mm->context.ext_user->dying) {
+-		error = -ENODEV;
+-		goto out;
+-	}
++	    mm->context.ext_user->failed || mm->context.ext_user->dying)
++		return -ENODEV;
+ 	error = mmap_write_lock_killable(mm);
+ 	if (error)
+-		goto out;
++		return error;
+ 	if (lkl_ext_user_pending_translation_overlap(mm->context.ext_user,
+ 						    address, address + length)) {
+ 		error = -EBUSY;
+@@ -4568,12 +4623,25 @@
+ 				}
+ 				next = vma->vm_start;
+ 			}
++			if (transactional) {
++				gap = kmalloc(sizeof(*gap), GFP_KERNEL);
++				if (!gap) {
++					error = -ENOMEM;
++					goto unlock;
++				}
++				gap->start = cursor;
++				gap->length = next - cursor;
++			}
+ 			vma = _install_special_mapping(mm, cursor, next - cursor,
+ 				VM_DONTEXPAND | VM_DONTDUMP, mapping);
+ 			if (IS_ERR(vma)) {
+ 				error = PTR_ERR(vma);
++				if (transactional)
++					kfree(gap);
+ 				goto unlock;
+ 			}
++			if (transactional)
++				list_add_tail(&gap->link, &added);
+ 			cursor = next;
+ 		}
+ 		error = 0;
+@@ -4594,12 +4662,49 @@
+ 		VM_DONTEXPAND | VM_DONTDUMP, mapping);
+ 	error = IS_ERR(vma) ? PTR_ERR(vma) : 0;
+ unlock:
++	list_for_each_entry_safe(gap, next_gap, &added, link) {
++		if (error) {
++			int rollback = do_munmap(mm, gap->start, gap->length,
++						 NULL);
++
++			if (rollback)
++				rollback_failed = true;
++		}
++		list_del(&gap->link);
++		kfree(gap);
++	}
+ 	mmap_write_unlock(mm);
+-out:
++	if (rollback_failed)
++		return lkl_ext_user_fail_mm(mm, -EIO);
++	return error;
++}
++
++static int lkl_ext_user_reserve_special(struct lkl_external_task *handle,
++	u64 address, u64 length, const struct vm_special_mapping *mapping)
++{
++	int error;
++
++	if (!handle)
++		return -EINVAL;
++	error = lkl_ext_user_begin(handle);
++	if (error)
++		return error;
++	if (lkl_ext_user_task_struct(handle) != current)
++		error = -EPERM;
++	else
++		error = lkl_ext_user_reserve_special_mm(current->mm, address,
++							length, mapping, false);
+ 	lkl_ext_user_end(handle);
+ 	return error;
+ }
+ 
++int lkl_ext_user_reserve_native_mm_cpu_held(struct mm_struct *mm, u64 address,
++					     u64 length)
++{
++	return lkl_ext_user_reserve_special_mm(mm, address, length,
++					      &lkl_ext_user_native_mapping, true);
++}
++
+ int lkl_ext_user_reserve_native(struct lkl_external_task *handle,
+ 	u64 address, u64 length)
+ {
+@@ -4607,6 +4712,16 @@
+ 		&lkl_ext_user_native_mapping);
+ }
+ 
++int lkl_ext_user_reserve_foreign_arena_mm_cpu_held(struct mm_struct *mm,
++	u64 address, u64 length)
++{
++	if ((address | length) & (LKL_EXT_USER_LAYOUT_GRANULE - 1))
++		return -EINVAL;
++	return lkl_ext_user_reserve_special_mm(mm, address, length,
++					      &lkl_ext_user_foreign_arena_mapping,
++					      true);
++}
++
+ int lkl_ext_user_reserve_foreign_arena(struct lkl_external_task *handle,
+ 	u64 address, u64 length)
+ {
+@@ -4645,7 +4760,16 @@
+ 		if (!unmap_end)
+ 			break;
+ 		context->releasing_translation = true;
+-		error = vm_munmap(unmap_start, unmap_end - unmap_start);
++		if (mm == current->mm)
++			error = vm_munmap(unmap_start, unmap_end - unmap_start);
++		else {
++			error = mmap_write_lock_killable(mm);
++			if (!error) {
++				error = do_munmap(mm, unmap_start,
++						 unmap_end - unmap_start, NULL);
++				mmap_write_unlock(mm);
++			}
++		}
+ 		context->releasing_translation = false;
+ 		if (error)
+ 			return error;
+@@ -4654,27 +4778,34 @@
+ 	return 0;
+ }
+ 
+-static int lkl_ext_user_release_special(struct lkl_external_task *handle,
+-	u64 address, u64 length, const struct vm_special_mapping *mapping)
++static int lkl_ext_user_release_special_cpu_held(
++	struct lkl_external_task *handle, u64 address, u64 length,
++	const struct vm_special_mapping *mapping)
+ {
+-	int error;
+-
+ 	if (!handle || !length || (address & ~PAGE_MASK) ||
+ 	    (length & ~PAGE_MASK) ||
+ 	    address > LKL_EXT_USER_ADDRESS_MAX ||
+ 	    length - 1 > LKL_EXT_USER_ADDRESS_MAX - address)
+ 		return -EINVAL;
++	if (lkl_ext_user_task_struct(handle) != current || !current->mm ||
++	    !lkl_ext_user_mm_managed(current->mm))
++		return -EPERM;
++	return lkl_ext_user_release_special_mm(current->mm, address, length,
++		mapping, mapping == &lkl_ext_user_translation_mapping);
++}
++
++static int lkl_ext_user_release_special(struct lkl_external_task *handle,
++	u64 address, u64 length, const struct vm_special_mapping *mapping)
++{
++	int error;
++
++	if (!handle)
++		return -EINVAL;
+ 	error = lkl_ext_user_begin(handle);
+ 	if (error)
+ 		return error;
+-	if (lkl_ext_user_task_struct(handle) != current || !current->mm ||
+-	    !lkl_ext_user_mm_managed(current->mm)) {
+-		error = -EPERM;
+-		goto out;
+-	}
+-	error = lkl_ext_user_release_special_mm(current->mm, address, length,
+-		mapping, mapping == &lkl_ext_user_translation_mapping);
+-out:
++	error = lkl_ext_user_release_special_cpu_held(handle, address, length,
++						      mapping);
+ 	lkl_ext_user_end(handle);
+ 	return error;
+ }
+@@ -4731,6 +4862,13 @@
+ 	return lkl_ext_user_release_special(handle, address, length,
+ 		&lkl_ext_user_native_mapping);
+ }
++int lkl_ext_user_release_native_cpu_held(struct lkl_external_task *handle,
++					 u64 address, u64 length)
++{
++	return lkl_ext_user_release_special_cpu_held(handle, address, length,
++						     &lkl_ext_user_native_mapping);
++}
++
+ 
+ int lkl_ext_user_release_translation(struct lkl_external_task *handle,
+ 	u64 address, u64 length)
+@@ -4739,6 +4877,108 @@
+ 		&lkl_ext_user_translation_mapping);
+ }
+ 
++
++int lkl_ext_user_flush_projection_cpu_held(
++	struct lkl_external_task *handle)
++{
++	int error;
++
++	if (lkl_ext_user_task_struct(handle) != current || !current->mm ||
++	    !lkl_ext_user_mm_managed(current->mm))
++		return -EPERM;
++	error = lkl_ext_user_drain_translation_releases(current->mm);
++	return error ? error : lkl_ext_user_flush_mm(current->mm, false);
++}
++
++u64 lkl_ext_user_mm_identity_cpu_held(struct mm_struct *mm)
++{
++	return mm && lkl_ext_user_mm_managed(mm) ?
++		mm->context.ext_user->id : 0;
++}
++
++
++int lkl_ext_user_reserve_translation_grant_cpu_held(
++	struct lkl_external_task *handle, u64 guest_address, u64 length,
++	u64 generation, u64 *address, u64 *mm_id, bool metadata)
++{
++	struct lkl_ext_user_translation_grant *grant;
++	struct mm_struct *mm;
++	int error, rollback;
++
++	if (lkl_ext_user_task_struct(handle) != current || !current->mm ||
++	    !lkl_ext_user_mm_managed(current->mm) || !address || !mm_id)
++		return -EPERM;
++	mm = current->mm;
++	/* Allocate tracking before publishing any special VMA. */
++	grant = kzalloc(sizeof(*grant), GFP_KERNEL);
++	if (!grant)
++		return -ENOMEM;
++	/* Release old deferred UNMAPs before searching for the next grant. */
++	error = lkl_ext_user_drain_translation_releases(mm);
++	if (error)
++		goto free_grant;
++	error = lkl_ext_user_reserve_translation_cpu_held(handle, guest_address,
++							  length, address, metadata);
++	if (error)
++		goto free_grant;
++	/* A new grant is not visible until every older projection is flushed. */
++	error = lkl_ext_user_drain_translation_releases(mm);
++	if (!error)
++		error = lkl_ext_user_flush_mm(mm, false);
++	if (error) {
++		rollback = lkl_ext_user_release_special_mm(mm, *address, length,
++			metadata ? &lkl_ext_user_metadata_mapping :
++				&lkl_ext_user_translation_mapping, false);
++		if (rollback)
++			error = lkl_ext_user_fail_mm(mm, -EIO);
++		goto free_grant;
++	}
++	*mm_id = mm->context.ext_user->id;
++	grant->generation = generation;
++	grant->address = *address;
++	grant->length = length;
++	grant->metadata = metadata;
++	list_add_tail(&grant->link, &mm->context.ext_user->translation_grants);
++	return 0;
++
++free_grant:
++	kfree(grant);
++	return error;
++}
++
++int lkl_ext_user_release_translation_grant_cpu_held(
++	struct lkl_external_task *handle, u64 mm_id, u64 generation, u64 address,
++	u64 length)
++{
++	struct lkl_ext_user_translation_grant *grant;
++	struct lkl_ext_mm *context;
++	int error;
++
++	if (lkl_ext_user_task_struct(handle) != current || !current->mm ||
++	    !lkl_ext_user_mm_managed(current->mm))
++		return -EPERM;
++	context = current->mm->context.ext_user;
++	if (context->id != mm_id)
++		return -ESTALE;
++	list_for_each_entry(grant, &context->translation_grants, link) {
++		if (grant->generation != generation ||
++		    grant->address != address || grant->length != length)
++			continue;
++		error = lkl_ext_user_release_special_cpu_held(handle, address,
++			length, grant->metadata ?
++				&lkl_ext_user_metadata_mapping :
++				&lkl_ext_user_translation_mapping);
++		if (!error)
++			error = lkl_ext_user_flush_projection_cpu_held(handle);
++		if (!error) {
++			list_del(&grant->link);
++			kfree(grant);
++		}
++		return error;
++	}
++	return -ESTALE;
++}
++
+ int lkl_ext_user_flush_projection(struct lkl_external_task *handle)
+ {
+ 	struct task_struct *task;
+@@ -4759,11 +4999,10 @@
+ 	return error;
+ }
+ 
+-/* A bound task keeps its mm alive. This read does not acquire the LKL CPU
+- * lease or the projection queue lock on the empty-queue resume path. */
+-int lkl_ext_user_projection_pending(struct lkl_external_task *handle)
++/* A live task keeps its mm alive. The bound host path reads this without a
++ * lease; the fiber path reads it on the task's existing CPU-held return. */
++static int lkl_ext_user_projection_pending_task(struct task_struct *task)
+ {
+-	struct task_struct *task = lkl_ext_user_task_struct(handle);
+ 	struct mm_struct *mm;
+ 
+ 	if (!task)
+@@ -4774,6 +5013,20 @@
+ 	return atomic_read_acquire(&mm->context.ext_user->pending_ops);
+ }
+ 
++int lkl_ext_user_projection_pending(struct lkl_external_task *handle)
++{
++	return lkl_ext_user_projection_pending_task(
++		lkl_ext_user_task_struct(handle));
++}
++
++int lkl_ext_user_projection_pending_cpu_held(struct lkl_external_task *handle)
++{
++	struct task_struct *task = lkl_ext_user_task_struct_unbound(handle);
++
++	return task == current ? lkl_ext_user_projection_pending_task(task) :
++		-EPERM;
++}
++
+ /* The host samples its generation before registering. A full-order
+  * registration followed by the lock recheck closes the unlock/wait race. */
+ int lkl_ext_user_projection_flush_wait_begin(struct lkl_external_task *handle,
+@@ -4818,30 +5071,19 @@
+ }
+ 
+ /*
+- * Only stopped native user threads call this: native faults are fatal, so the
+- * next resume must not precede Linux PTE population and native projection.
+- * A failed partial expansion leaves the old published floor intact.
++ * A stopped child's stack belongs to its own mm, not to the parent fiber
++ * preparing its native image. Its VMA and published floor share this lock.
+  */
+-int lkl_ext_user_stack_window(struct lkl_external_task *handle, u64 rsp,
+-			      u64 *populated_floor)
++int lkl_ext_user_stack_window_mm_cpu_held(struct mm_struct *mm, u64 rsp,
++					  u64 *populated_floor)
+ {
+ 	struct lkl_ext_mm *context;
+ 	struct vm_area_struct *vma;
+-	struct mm_struct *mm;
+ 	unsigned long floor, target;
+-	int error;
++	int error = 0;
+ 
+-	if (!handle || !populated_floor)
++	if (!mm || !populated_floor || !lkl_ext_user_mm_managed(mm))
+ 		return -EINVAL;
+-	error = lkl_ext_user_begin(handle);
+-	if (error)
+-		return error;
+-	if (lkl_ext_user_task_struct(handle) != current || !current->mm ||
+-	    !lkl_ext_user_mm_managed(current->mm)) {
+-		error = -EPERM;
+-		goto out;
+-	}
+-	mm = current->mm;
+ 	context = mm->context.ext_user;
+ 	mutex_lock(&context->stack_window_mutex);
+ 	floor = READ_ONCE(context->populated_floor);
+@@ -4871,7 +5113,25 @@
+ 	mmap_read_unlock(mm);
+ unlock:
+ 	mutex_unlock(&context->stack_window_mutex);
+-out:
++	return error;
++}
++
++int lkl_ext_user_stack_window(struct lkl_external_task *handle, u64 rsp,
++			      u64 *populated_floor)
++{
++	int error;
++
++	if (!handle || !populated_floor)
++		return -EINVAL;
++	error = lkl_ext_user_begin(handle);
++	if (error)
++		return error;
++	if (lkl_ext_user_task_struct(handle) != current || !current->mm ||
++	    !lkl_ext_user_mm_managed(current->mm))
++		error = -EPERM;
++	else
++		error = lkl_ext_user_stack_window_mm_cpu_held(current->mm, rsp,
++							     populated_floor);
+ 	lkl_ext_user_end(handle);
+ 	return error;
+ }
+@@ -6155,17 +6415,11 @@
+ 	mmap_read_unlock(mm);
+ }
+ 
+-int lkl_ext_user_project_page(struct lkl_external_task *handle, u64 address)
++static int lkl_ext_user_project_page_bound(struct lkl_external_task *handle,
++					    u64 address)
+ {
+-	struct task_struct *task;
++	struct task_struct *task = lkl_ext_user_task_struct(handle);
+ 	int error;
+-
+-	if (!handle)
+-		return -EINVAL;
+-	error = lkl_ext_user_begin_acct(handle, LKL_CPU_ACCT_HOLD_FAULT);
+-	if (error)
+-		return error;
+-	task = lkl_ext_user_task_struct(handle);
+ 	if (!task || task != current || !current->mm ||
+ 	    !lkl_ext_user_mm_managed(current->mm))
+ 		error = -EPERM;
+@@ -6191,6 +6445,31 @@
+ 	    atomic_inc_return(&lkl_ext_user_verify_calls) %
+ 	    READ_ONCE(lkl_ext_user_verify_every) == 0)
+ 		lkl_ext_user_verify_projection(current->mm);
++	return error;
++}
++
++int lkl_ext_user_project_page_cpu_held(struct lkl_external_task *handle,
++				       u64 address)
++{
++	int error = lkl_ext_user_begin_cpu_held(handle);
++
++	if (error)
++		return error;
++	error = lkl_ext_user_project_page_bound(handle, address);
++	lkl_ext_user_end_cpu_held(handle);
++	return error;
++}
++
++int lkl_ext_user_project_page(struct lkl_external_task *handle, u64 address)
++{
++	int error;
++
++	if (!handle)
++		return -EINVAL;
++	error = lkl_ext_user_begin_acct(handle, LKL_CPU_ACCT_HOLD_FAULT);
++	if (error)
++		return error;
++	error = lkl_ext_user_project_page_bound(handle, address);
+ 	lkl_ext_user_end_acct(handle);
+ 	return error;
+ }
+@@ -6656,26 +6935,29 @@
+ 		 context->fault_rehome_address != address);
+ }
+ 
+-int lkl_ext_user_authorize_rehome(struct lkl_external_task *task, u64 address)
++int lkl_ext_user_authorize_rehome_cpu_held(struct lkl_external_task *task,
++	u64 address)
+ {
+ 	struct lkl_ext_mm *context;
+-	int error = lkl_ext_user_begin(task);
+ 
+-	if (error)
+-		return error;
+-	if (lkl_ext_user_task_struct(task) != current || !current->mm ||
+-	    !lkl_ext_user_mm_managed(current->mm)) {
+-		error = -EPERM;
+-		goto out;
+-	}
++	if (lkl_ext_user_task_struct_unbound(task) != current || !current->mm ||
++	    !lkl_ext_user_mm_managed(current->mm))
++		return -EPERM;
+ 	context = current->mm->context.ext_user;
+-	if (!context->vmspace || context->failed) {
+-		error = -ENODEV;
+-		goto out;
+-	}
++	if (!context->vmspace || context->failed)
++		return -ENODEV;
+ 	context->fault_rehome_address = address & PAGE_MASK;
+ 	context->fault_rehome_authorized = true;
+-out:
++	return 0;
++}
++
++int lkl_ext_user_authorize_rehome(struct lkl_external_task *task, u64 address)
++{
++	int error = lkl_ext_user_begin(task);
++
++	if (error)
++		return error;
++	error = lkl_ext_user_authorize_rehome_cpu_held(task, address);
+ 	lkl_ext_user_end(task);
+ 	return error;
+ }
+@@ -6718,7 +7000,7 @@
+ 
+ static long lkl_ext_user_page_fault_common(struct lkl_external_task *task,
+ 	u64 address, u32 error_code, struct lkl_ext_user_regs *regs,
+-	bool native_retry)
++	bool native_retry, bool cpu_held)
+ {
+ 	unsigned int fault_flags = FAULT_FLAG_DEFAULT | FAULT_FLAG_USER;
+ 	struct task_struct *linux_task;
+@@ -6740,7 +7022,8 @@
+ 	    LKL_EXT_USER_PF_RESERVED | LKL_EXT_USER_PF_INSTRUCTION))
+ 		return -EINVAL;
+ 	fault_entry = lkl_fault_tsc();
+-	error = lkl_ext_user_begin_acct(task, LKL_CPU_ACCT_HOLD_FAULT);
++	error = cpu_held ? lkl_ext_user_begin_cpu_held(task) :
++		lkl_ext_user_begin_acct(task, LKL_CPU_ACCT_HOLD_FAULT);
+ 	if (error < 0)
+ 		return error;
+ 	fault_lease = lkl_fault_tsc();
+@@ -6941,7 +7224,10 @@
+ 		pr_emerg("ext_user_native_fault pid=%d address=%#llx error=%#x stage=%s fault=%#x project_error=%d\n",
+ 			task_pid_vnr(current), (unsigned long long)address,
+ 			error_code, fault_stage, fault, error);
+-	lkl_ext_user_end_acct(task);
++	if (cpu_held)
++		lkl_ext_user_end_cpu_held(task);
++	else
++		lkl_ext_user_end_acct(task);
+ 	if (result == LKL_EXT_USER_RESUME && !native_retry)
+ 		return lkl_ext_user_resume_chained(task, regs);
+ 	return result;
+@@ -6951,7 +7237,7 @@
+ 	u32 error_code, struct lkl_ext_user_regs *regs)
+ {
+ 	return lkl_ext_user_page_fault_common(task, address, error_code, regs,
+-		false);
++		false, false);
+ }
+ 
+ /* The tracer retries the native instruction only if its registers remain
+@@ -6960,5 +7246,19 @@
+ 	u32 error_code, struct lkl_ext_user_regs *regs)
+ {
+ 	return lkl_ext_user_page_fault_common(task, address, error_code, regs,
+-		true);
++		true, false);
++}
++
++long lkl_ext_user_page_fault_retry_cpu_held(struct lkl_external_task *task,
++	u64 address, u32 error_code, struct lkl_ext_user_regs *regs)
++{
++	return lkl_ext_user_page_fault_common(task, address, error_code, regs,
++		true, true);
++}
++
++long lkl_ext_user_page_fault_cpu_held(struct lkl_external_task *task,
++	u64 address, u32 error_code, struct lkl_ext_user_regs *regs)
++{
++	return lkl_ext_user_page_fault_common(task, address, error_code, regs,
++		false, true);
+ }
+--- a/arch/lkl/kernel/ext_user/process.c
++++ b/arch/lkl/kernel/ext_user/process.c
+@@ -18,6 +18,7 @@
+ 
+ #include <asm/cpu.h>
+ #include <asm/ext_user.h>
++#include <asm/ext_task_fibers.h>
+ #include <asm/thread_info.h>
+ 
+ #define LKL_X64_USER_CS                 0x33UL
+@@ -117,6 +118,7 @@
+                              const struct kernel_clone_args *args)
+ {
+         struct pt_regs *childregs;
++        int ret;
+ 
+         if (!task || !args || !lkl_ext_user_active())
+                 return -EINVAL;
+@@ -142,7 +144,13 @@
+         task->thread.lifecycle_taken = false;
+         task->thread.ext_user_signal_deliveries = 0;
+         task->thread.ext_user_signal_returns = 0;
+-        set_tsk_thread_flag(task, TIF_HOST_THREAD);
++        if (lkl_ext_task_fibers) {
++                ret = lkl_ext_task_fiber_prepare(task);
++                if (ret)
++                        return ret;
++        } else {
++                set_tsk_thread_flag(task, TIF_HOST_THREAD);
++        }
+ 
+         current->thread.lifecycle.flags = args->flags;
+         current->thread.lifecycle.tls = task->thread.fs_base;
+@@ -220,7 +228,10 @@
+ 
+         if (!handle)
+                 return -EINVAL;
+-        task = lkl_ext_user_task_struct(handle);
++        task = lkl_ext_user_task_struct_unbound(handle);
++        if (task && !(task_thread_info(task)->ext_mailbox &&
++                      READ_ONCE(task->__state) == TASK_DEAD))
++                task = lkl_ext_user_task_struct(handle);
+         if (!task)
+                 return -EPERM;
+         lifecycle = &task->thread.lifecycle;
+@@ -253,33 +264,40 @@
+         return ret ? ret : LKL_EXT_USER_EXIT;
+ }
+ 
++int lkl_ext_user_take_lifecycle_cpu_held(struct lkl_external_task *handle,
++                                         struct lkl_ext_user_lifecycle *lifecycle)
++{
++        struct task_struct *task;
++
++        if (!handle || !lifecycle)
++                return -EINVAL;
++        task = lkl_ext_user_task_struct_unbound(handle);
++        if (!task || !task->thread.lifecycle_pending ||
++            task->thread.lifecycle_taken)
++                return !task ? -EPERM : -EAGAIN;
++        *lifecycle = task->thread.lifecycle;
++        task->thread.lifecycle_taken = true;
++        return 0;
++}
++
+ int lkl_ext_user_take_lifecycle(struct lkl_external_task *handle,
+                                 struct lkl_ext_user_lifecycle *lifecycle)
+ {
+-        struct task_struct *task;
+         int ret;
+ 
+         if (!handle || !lifecycle)
+                 return -EINVAL;
+         ret = lkl_cpu_get();
++
+         if (ret < 0)
+                 return ret;
+-        task = lkl_ext_user_task_struct_unbound(handle);
+-        if (!task || !task->thread.lifecycle_pending ||
+-            task->thread.lifecycle_taken) {
+-                ret = !task ? -EPERM : -EAGAIN;
+-                goto out;
+-        }
+-        *lifecycle = task->thread.lifecycle;
+-        task->thread.lifecycle_taken = true;
+-        ret = 0;
+-out:
++        ret = lkl_ext_user_take_lifecycle_cpu_held(handle, lifecycle);
+         lkl_cpu_put();
+         return ret;
+ }
+ 
+-int lkl_ext_user_lifecycle_started(struct lkl_external_task *handle,
+-                                   enum lkl_ext_user_action action)
++int lkl_ext_user_lifecycle_started_cpu_held(struct lkl_external_task *handle,
++                                           enum lkl_ext_user_action action)
+ {
+         struct lkl_external_task *child = NULL;
+         struct task_struct *task;
+@@ -288,9 +306,6 @@
+         if (!handle || action <= LKL_EXT_USER_RESUME ||
+             action > LKL_EXT_USER_FORK_CHILD)
+                 return -EINVAL;
+-        ret = lkl_cpu_get();
+-        if (ret < 0)
+-                return ret;
+         task = lkl_ext_user_task_struct_unbound(handle);
+         if (!task || !task->thread.lifecycle_pending ||
+             !task->thread.lifecycle_taken ||
+@@ -301,16 +316,12 @@
+         if (action == LKL_EXT_USER_NEW_THREAD ||
+             action == LKL_EXT_USER_FORK_CHILD)
+                 child = task->thread.lifecycle.child;
+-        lkl_cpu_put();
+ 
+         if (child) {
+-                ret = lkl_external_task_commit(child);
++                ret = lkl_external_task_commit_cpu_held(child);
+                 if (ret)
+                         return ret;
+         }
+-        ret = lkl_cpu_get();
+-        if (ret < 0)
+-                return ret;
+         task = lkl_ext_user_task_struct_unbound(handle);
+         if (!task || !task->thread.lifecycle_pending ||
+             task->thread.lifecycle.action != action ||
+@@ -324,19 +335,30 @@
+         task->thread.lifecycle_taken = false;
+         ret = 0;
+ out:
++        return ret;
++}
++
++int lkl_ext_user_lifecycle_started(struct lkl_external_task *handle,
++                                   enum lkl_ext_user_action action)
++{
++        int ret = lkl_cpu_get();
++
++        if (ret < 0)
++                return ret;
++        ret = lkl_ext_user_lifecycle_started_cpu_held(handle, action);
+         lkl_cpu_put();
+         return ret;
+ }
+ 
+-long lkl_ext_user_exec(struct lkl_external_task *handle, const char *path,
+-                       const char *const argv[], const char *const envp[])
++long lkl_ext_user_exec_cpu_held(struct lkl_external_task *handle, const char *path,
++                              const char *const argv[], const char *const envp[])
+ {
+         struct task_struct *task;
+         int ret;
+ 
+         if (!handle || !path || !argv || !envp)
+                 return -EINVAL;
+-        ret = lkl_ext_user_begin(handle);
++        ret = lkl_ext_user_begin_cpu_held(handle);
+         if (ret)
+                 return ret;
+         task = lkl_ext_user_task_struct(handle);
+@@ -354,6 +376,18 @@
+             task->thread.lifecycle.action == LKL_EXT_USER_EXEC_IMAGE_READY)
+                 ret = LKL_EXT_USER_EXEC_IMAGE_READY;
+ out:
+-        lkl_ext_user_end(handle);
++        lkl_ext_user_end_cpu_held(handle);
++        return ret;
++}
++
++long lkl_ext_user_exec(struct lkl_external_task *handle, const char *path,
++                     const char *const argv[], const char *const envp[])
++{
++        long ret = lkl_cpu_get();
++
++        if (ret < 0)
++                return ret;
++        ret = lkl_ext_user_exec_cpu_held(handle, path, argv, envp);
++        lkl_cpu_put();
+         return ret;
+ }
+--- a/arch/lkl/kernel/ext_user/uaccess.c
++++ b/arch/lkl/kernel/ext_user/uaccess.c
+@@ -15,6 +15,7 @@
+ #include <linux/uaccess.h>
+ 
+ #include <asm/ext_user.h>
++#include <asm/ext_task_fibers.h>
+ #include <asm/futex.h>
+ 
+ struct lkl_ext_user_page {
+@@ -431,7 +432,7 @@
+ static int
+ lkl_ext_user_copy_from_task_mm(struct lkl_external_task *handle, u64 address,
+ 			       void *to, u64 size, u64 *copied,
+-			       bool require_execute)
++			       bool require_execute, bool cpu_held)
+ {
+ 	struct task_struct *task;
+ 	unsigned long cursor, left;
+@@ -447,7 +448,8 @@
+ 				   (unsigned long)size))
+ 		return -EFAULT;
+ 
+-	error = lkl_ext_user_begin(handle);
++	error = cpu_held ? lkl_ext_user_begin_cpu_held(handle) :
++			   lkl_ext_user_begin(handle);
+ 	if (error)
+ 		return error;
+ 	task = lkl_ext_user_task_struct(handle);
+@@ -475,7 +477,10 @@
+ 	*copied = size - left;
+ 	error = *copied ? 0 : -EFAULT;
+ out:
+-	lkl_ext_user_end(handle);
++	if (cpu_held)
++		lkl_ext_user_end_cpu_held(handle);
++	else
++		lkl_ext_user_end(handle);
+ 	return error;
+ }
+ 
+@@ -483,7 +488,7 @@
+ 				void *to, u64 size, u64 *copied)
+ {
+ 	return lkl_ext_user_copy_from_task_mm(handle, address, to, size, copied,
+-					      false);
++					      false, false);
+ }
+ 
+ /*
+@@ -497,9 +502,46 @@
+ 				   u64 *copied)
+ {
+ 	return lkl_ext_user_copy_from_task_mm(handle, address, to, size, copied,
+-					      true);
++					      true, false);
++}
++
++/* The mailbox fiber already holds the LKL CPU; no nested lease or host TLS. */
++int lkl_ext_user_fetch_instruction_cpu_held(
++	struct lkl_external_task *handle, u64 address, void *to, u64 size,
++	u64 *copied)
++{
++	return lkl_ext_user_copy_from_task_mm(handle, address, to, size, copied,
++					      true, true);
+ }
+ 
++/* PREPARED children cannot execute their own mailbox before the parent's
++ * ACK. Fault and read their executable RIP using the explicit child mm while
++ * the parent owns the CPU lease; the page fault also updates its projection. */
++int lkl_ext_user_fetch_instruction_mm_cpu_held(struct mm_struct *mm,
++						u64 address, u8 *instruction)
++{
++	struct lkl_ext_user_page mapped;
++
++	if (!instruction || address > ULONG_MAX ||
++	    lkl_ext_user_map_page(mm, (unsigned long)address, false, true,
++				  true, false, &mapped))
++		return -EFAULT;
++	*instruction = *((u8 *)mapped.address + offset_in_page(address));
++	lkl_ext_user_unmap_page(&mapped, false);
++	return 0;
++}
++
++/* Signal frames and exec metadata come from the authoritative Linux mm,
++ * not the native address projection. */
++int lkl_ext_user_copy_from_task_cpu_held(struct lkl_external_task *handle,
++					u64 address, void *to, u64 size,
++					u64 *copied)
++{
++	return lkl_ext_user_copy_from_task_mm(handle, address, to, size, copied,
++					      false, true);
++}
++
++
+ static unsigned long
+ lkl_ext_user_copy_to_mm(struct mm_struct *mm, unsigned long to,
+ 			const void *from, unsigned long n)
+--- a/arch/lkl/kernel/external_tasks.c
++++ b/arch/lkl/kernel/external_tasks.c
+@@ -49,6 +49,10 @@
+ #include <asm/cpu.h>
+ #include <asm/external_tasks.h>
+ #include <asm/ext_user.h>
++#include <asm/ext_task_fibers.h>
++#include <asm/irq.h>
++#include <linux/interrupt.h>
++#include <linux/llist.h>
+ #include <asm/ext_user_mm.h>
+ #include <asm/host_ops.h>
+ #include <asm/sched.h>
+@@ -244,6 +248,8 @@
+ 	lkl_thread_t owner;
+ 	lkl_external_signal_notifier notifier;
+ 	void *notifier_opaque;
++	lkl_external_signal_notifier fiber_completion_notifier;
++	void *fiber_completion_opaque;
+ 	struct lkl_external_futex_domain *futex_domain;
+ 	struct file *executable;
+ 	u64 clone_flags;
+@@ -281,6 +287,7 @@
+ 	u64 acct_step[LKL_CPU_ACCT_STEP_STAMPS];
+ 	/* Reused across driver handoffs; no allocation on the stop path. */
+ 	struct lkl_task_binding ext_user_binding;
++	struct lkl_ext_task_mailbox *fiber_mailbox;
+ };
+ 
+ 
+@@ -291,6 +298,37 @@
+ static bool external_mode;
+ static int host_task_id;
+ 
++enum ext_mailbox_state {
++	/* Zeroed child mailboxes cannot accept work until commit disarms SETTID. */
++	EXT_MAILBOX_PREPARED,
++	EXT_MAILBOX_IDLE, EXT_MAILBOX_WRITING, EXT_MAILBOX_QUEUED,
++	EXT_MAILBOX_RUNNING, EXT_MAILBOX_DONE, EXT_MAILBOX_READING,
++	EXT_MAILBOX_TERMINAL,
++};
++
++struct lkl_ext_task_mailbox {
++	struct lkl_external_task *handle;
++	struct llist_node ingress;
++	int state;
++	bool terminal;
++	/* Set only while the event owner holds the sole CPU lease. Blocking
++	 * requests revert to the ordinary remote completion notifier. */
++	bool inline_inflight;
++	/* An idle member may receive group SIGKILL while its previous DONE is
++	 * still owned by the host. Its EXIT must follow that completion. */
++	bool fatal_group_deferred;
++	u64 generation;
++	u64 image_generation;
++	u64 prepared_image_generation;
++	struct lkl_ext_task_request request;
++	struct lkl_ext_task_completion completion;
++};
++static LLIST_HEAD(ext_fiber_ingress);
++static int ext_fiber_irq;
++static bool ext_fiber_admission;
++static void ext_fiber_cleanup(void);
++static void ext_fiber_bootstrap(void *opaque);
++
+ struct lkl_external_file_ref {
+ 	unsigned int references;
+ 	struct file *file;
+@@ -382,9 +420,14 @@
+ 
+ static struct lkl_task_binding *current_binding(void)
+ {
+-	/* The carrier's native caller binding is not this kernel continuation. */
+-	if (lkl_kthread_fibers && lkl_ops->fiber_current())
+-		return NULL;
++	/* Native TLS belongs to the suspended caller, never to a carried task. */
++	if (lkl_kthread_fibers && lkl_ops->fiber_current()) {
++		struct lkl_ext_task_mailbox *mailbox =
++			current_thread_info()->ext_mailbox;
++
++		return mailbox && mailbox->handle ?
++			&mailbox->handle->ext_user_binding : NULL;
++	}
+ 	if (!task_key || !lkl_ops->tls_get)
+ 		return NULL;
+ 	return lkl_ops->tls_get(task_key);
+@@ -503,6 +546,7 @@
+ 
+ void lkl_external_tasks_cleanup(void)
+ {
++	ext_fiber_cleanup();
+ 	WARN_ON(!xa_empty(&external_file_refs));
+ 	WARN_ON(!xa_empty(&external_mappings));
+ 	WARN_ON(!list_empty(&external_mapping_notifiers));
+@@ -2544,7 +2588,9 @@
+ 	struct lkl_task_binding *binding = current_binding();
+ 
+ 	if (!binding || binding->external != handle ||
+-	    handle->owner != lkl_ops->thread_self())
++	    (handle->fiber_mailbox ?
++	     (current != handle->task || !lkl_ops->fiber_current()) :
++	     handle->owner != lkl_ops->thread_self()))
+ 		return -EPERM;
+ 	if (binding->mapping_transaction)
+ 		return -EBUSY;
+@@ -2681,6 +2727,28 @@
+ 	return &parent->ext_user_vfork_done;
+ }
+ 
++int lkl_ext_user_vfork_complete_cpu_held(struct lkl_external_task *handle)
++{
++	int ret = validate_handle(handle);
++
++	if (ret)
++		return ret;
++	if (handle->fiber_mailbox) {
++		if (handle->task != current)
++			return -EPERM;
++	} else {
++		ret = require_bound(handle);
++		if (ret)
++			return ret;
++	}
++	if (!handle->ext_user_vfork_pending)
++		return -EINVAL;
++	if (!completion_done(&handle->ext_user_vfork_done))
++		return -EAGAIN;
++	handle->ext_user_vfork_pending = false;
++	return 0;
++}
++
+ int lkl_ext_user_vfork_complete(struct lkl_external_task *handle)
+ {
+ 	int ret;
+@@ -2690,23 +2758,7 @@
+ 	ret = lkl_cpu_get();
+ 	if (ret < 0)
+ 		return ret;
+-	ret = validate_handle(handle);
+-	if (ret)
+-		goto out;
+-	ret = require_bound(handle);
+-	if (ret)
+-		goto out;
+-	if (!handle->ext_user_vfork_pending) {
+-		ret = -EINVAL;
+-		goto out;
+-	}
+-	if (!completion_done(&handle->ext_user_vfork_done)) {
+-		ret = -EAGAIN;
+-		goto out;
+-	}
+-	handle->ext_user_vfork_pending = false;
+-	ret = 0;
+-out:
++	ret = lkl_ext_user_vfork_complete_cpu_held(handle);
+ 	lkl_cpu_put();
+ 	return ret;
+ }
+@@ -2759,6 +2811,12 @@
+ 		child->tid_registered = true;
+ 	}
+ 	child->ext_user = true;
++	if (task_thread_info(task)->ext_mailbox) {
++		child->fiber_mailbox = task_thread_info(task)->ext_mailbox;
++		child->fiber_mailbox->handle = child;
++		child->ext_user_binding.task = task;
++		child->ext_user_binding.external = child;
++	}
+ 	*child_out = child;
+ 	return 0;
+ }
+@@ -2769,9 +2827,12 @@
+ 
+ 	if (ret)
+ 		return ret;
+-	ret = require_bound(handle);
+-	if (ret)
+-		return ret;
++	if (!handle->fiber_mailbox ||
++	    READ_ONCE(handle->task->__state) != TASK_DEAD) {
++		ret = require_bound(handle);
++		if (ret)
++			return ret;
++	}
+ 	if (handle->state != LKL_EXT_LIVE && handle->state != LKL_EXT_INIT &&
+ 	    handle->state != LKL_EXT_EXITING)
+ 		return -EINVAL;
+@@ -2883,6 +2944,7 @@
+ 	    refcount_dec_and_test(&handle->futex_domain->references))
+ 		kfree(handle->futex_domain);
+ 	kfree(handle->mapping_storage);
++	kfree(handle->fiber_mailbox);
+ 	handle->magic = 0;
+ 	kfree(handle);
+ }
+@@ -2996,6 +3058,11 @@
+ 		diagnostic->owner_thread = handle->owner;
+ 		diagnostic->task_exit_state = READ_ONCE(handle->task->exit_state);
+ 	}
++	if (handle->fiber_mailbox) {
++		if (diagnostic)
++			diagnostic->reason = LKL_EXTERNAL_BIND_HANDLE_OWNED;
++		return -EOPNOTSUPP;
++	}
+ 	binding = current_binding();
+ 	if (diagnostic && binding)
+ 		diagnostic->caller_bound_handle = (unsigned long)binding->external;
+@@ -4260,19 +4327,22 @@
+ 	return ret;
+ }
+ 
+-int lkl_external_task_commit(struct lkl_external_task *handle)
++int lkl_external_task_commit_cpu_held(struct lkl_external_task *handle)
+ {
+ 	int ret = validate_handle(handle);
+ 
+ 	if (ret)
+ 		return ret;
+-	ret = external_cpu_get();
+-	if (ret < 0)
+-		return ret;
+ 	if (handle->state != LKL_EXT_PREPARED ||
+ 	    ((handle->clone_flags & LKL_EXT_CLONE_TID) &&
+ 	     !handle->tid_registered))
+ 		ret = -EINVAL;
++	else if (handle->fiber_mailbox &&
++		 lkl_ext_user_projection_registered() &&
++		 (!handle->fiber_mailbox->image_generation ||
++		  __atomic_load_n(&handle->fiber_mailbox->state,
++				  __ATOMIC_ACQUIRE) != EXT_MAILBOX_PREPARED))
++		ret = -EAGAIN;
+ 	else {
+ 		if (handle->clone_flags & CLONE_CHILD_SETTID) {
+ 			ret = external_write_tid(handle, &handle->tid_ops,
+@@ -4284,9 +4354,23 @@
+ 		} else {
+ 			ret = 0;
+ 		}
+-		if (!ret)
++		if (!ret) {
+ 			handle->state = LKL_EXT_LIVE;
++			if (handle->fiber_mailbox)
++				__atomic_store_n(&handle->fiber_mailbox->state,
++						 EXT_MAILBOX_IDLE, __ATOMIC_RELEASE);
++		}
+ 	}
++	return ret;
++}
++
++int lkl_external_task_commit(struct lkl_external_task *handle)
++{
++	int ret = external_cpu_get();
++
++	if (ret < 0)
++		return ret;
++	ret = lkl_external_task_commit_cpu_held(handle);
+ 	lkl_cpu_put();
+ 	return ret;
+ }
+@@ -4311,6 +4395,10 @@
+ 	int ret;
+ 	bool ext_user;
+ 
++	/* Native exit escape frames cannot own a task-fiber continuation. Its
++	 * real exit must run through a syscall submitted to that task's mailbox. */
++	if (handle->fiber_mailbox)
++		return -EOPNOTSUPP;
+ 	if (handle->owner && !exit_binding)
+ 		return -EBUSY;
+ 	if (handle->state != LKL_EXT_LIVE &&
+@@ -4528,9 +4616,9 @@
+ 	result->rusage[17] = usage->ru_nivcsw;
+ }
+ 
+-int lkl_external_task_waitid(struct lkl_external_task *parent,
+-			     int which, int id, int options,
+-			     struct lkl_external_wait_result *result)
++static int external_waitid_cpu_held(struct lkl_external_task *parent,
++				    int which, int id, int options,
++				    struct lkl_external_wait_result *result)
+ {
+ 	struct wait_opts wait = {};
+ 	struct waitid_info info = {};
+@@ -4541,17 +4629,17 @@
+ 	if (ret || !result)
+ 		return ret ? ret : -EINVAL;
+ 	memset(result, 0, sizeof(*result));
+-	ret = external_cpu_get();
+-	if (ret < 0)
+-		return ret;
+ 	ret = require_bound(parent);
+ 	if (ret)
+-		goto out;
+-	switch_to_host_task(parent->task);
++		return ret;
++	/* A fiber owns current already. switch_to_host_task requires a native
++	 * HOST_THREAD and must not be called on its fiber continuation. */
++	if (!parent->fiber_mailbox || current != parent->task)
++		switch_to_host_task(parent->task);
+ 	ret = kernel_waitid_prepare(&wait, which, id, &info,
+ 				    options | WNOHANG, &usage);
+ 	if (ret)
+-		goto out;
++		return ret;
+ 	/* Real Linux selection, including reparented children and process groups. */
+ 	ret = __do_wait(&wait);
+ 	put_pid(wait.wo_pid);
+@@ -4565,7 +4653,21 @@
+ 			}
+ 		}
+ 	}
+-out:
++	return ret;
++}
++
++int lkl_external_task_waitid(struct lkl_external_task *parent,
++			     int which, int id, int options,
++			     struct lkl_external_wait_result *result)
++{
++	int ret = validate_handle(parent);
++
++	if (ret || !result)
++		return ret ? ret : -EINVAL;
++	ret = external_cpu_get();
++	if (ret < 0)
++		return ret;
++	ret = external_waitid_cpu_held(parent, which, id, options, result);
+ 	lkl_cpu_put();
+ 	return ret;
+ }
+@@ -4700,6 +4802,12 @@
+ 	ret = external_cpu_get();
+ 	if (ret < 0)
+ 		return ret;
++	if (handle->fiber_mailbox &&
++	    __atomic_load_n(&handle->fiber_mailbox->state, __ATOMIC_ACQUIRE) !=
++			EXT_MAILBOX_TERMINAL) {
++		ret = -EBUSY;
++		goto out;
++	}
+ 	if (handle->owner || handle->state == LKL_EXT_INIT ||
+ 	    handle->state == LKL_EXT_HALTING) {
+ 		ret = -EBUSY;
+@@ -4915,19 +5023,13 @@
+ 	}
+ }
+ 
+-int lkl_external_task_queue_signal(struct lkl_external_task *handle,
+-				   const struct lkl_external_siginfo *external)
++static int external_queue_signal_locked(struct lkl_external_task *handle,
++					const struct lkl_external_siginfo *external)
+ {
+ 	kernel_siginfo_t info;
+-	int ret = validate_handle(handle);
+ 
+-	if (ret || !external)
+-		return ret ? ret : -EINVAL;
+ 	if (external->signo <= 0 || external->signo > _NSIG)
+ 		return -EINVAL;
+-	ret = external_cpu_get();
+-	if (ret < 0)
+-		return ret;
+ 	clear_siginfo(&info);
+ 	info.si_signo = external->signo;
+ 	info.si_errno = external->error;
+@@ -4944,8 +5046,23 @@
+ 		info.si_uid = external->uid;
+ 		info.si_int = external->value;
+ 	}
+-	ret = do_send_sig_info(external->signo, &info, handle->task,
+-			       PIDTYPE_PID);
++	return do_send_sig_info(external->signo, &info, handle->task,
++				PIDTYPE_PID);
++}
++
++int lkl_external_task_queue_signal(struct lkl_external_task *handle,
++				   const struct lkl_external_siginfo *external)
++{
++	int ret = validate_handle(handle);
++
++	if (ret || !external)
++		return ret ? ret : -EINVAL;
++	if (external->signo <= 0 || external->signo > _NSIG)
++		return -EINVAL;
++	ret = external_cpu_get();
++	if (ret < 0)
++		return ret;
++	ret = external_queue_signal_locked(handle, external);
+ 	lkl_cpu_put();
+ 	return ret;
+ }
+@@ -5207,24 +5324,19 @@
+ 	return ret;
+ }
+ 
+-int lkl_external_task_release_mm(struct lkl_external_task *handle)
++static int external_release_mm_cpu_held(struct lkl_external_task *handle)
+ {
+ 	struct lkl_external_task *cursor;
+ 	int ret = validate_handle(handle);
+ 
+ 	if (ret)
+ 		return ret;
+-	ret = external_cpu_get();
+-	if (ret < 0)
+-		return ret;
+ 	ret = require_bound(handle);
+ 	if (ret)
+-		goto out;
++		return ret;
+ 	if (handle->state != LKL_EXT_INIT &&
+-	    handle->state != LKL_EXT_HALTING) {
+-		ret = -EINVAL;
+-		goto out;
+-	}
++	    handle->state != LKL_EXT_HALTING)
++		return -EINVAL;
+ 	/*
+ 	 * The sole-handle check below makes every remaining mapping and file
+ 	 * reference belong to this task's mm.  exit_mmap() must release those
+@@ -5232,12 +5344,11 @@
+ 	 * executable prevent its own mm release.
+ 	 */
+ 	list_for_each_entry(cursor, &external_tasks, list) {
+-		if (cursor != handle) {
+-			ret = -EBUSY;
+-			goto out;
+-		}
++		if (cursor != handle)
++			return -EBUSY;
+ 	}
+-	switch_to_host_task(handle->task);
++	if (!handle->fiber_mailbox || current != handle->task)
++		switch_to_host_task(handle->task);
+ 	if (handle->task->mm) {
+ 		handle->task->thread.ext_user_task = handle;
+ 		handle->task->thread.ext_user_active = true;
+@@ -5252,13 +5363,24 @@
+ 	 */
+ 	task_work_run();
+ 	flush_delayed_fput();
+-	ret = 0;
+-out:
++	return 0;
++}
++
++int lkl_external_task_release_mm(struct lkl_external_task *handle)
++{
++	int ret = validate_handle(handle);
++
++	if (ret)
++		return ret;
++	ret = external_cpu_get();
++	if (ret < 0)
++		return ret;
++	ret = external_release_mm_cpu_held(handle);
+ 	lkl_cpu_put();
+ 	return ret;
+ }
+ 
+-int lkl_external_task_prepare_halt(struct lkl_external_task *handle)
++int lkl_external_task_prepare_halt_cpu_held(struct lkl_external_task *handle)
+ {
+ 	struct lkl_external_task *cursor;
+ 	struct lkl_task_binding *binding;
+@@ -5266,9 +5388,6 @@
+ 
+ 	if (ret)
+ 		return ret;
+-	ret = external_cpu_get();
+-	if (ret < 0)
+-		return ret;
+ 	ret = require_bound(handle);
+ 	if (ret)
+ 		goto out;
+@@ -5277,7 +5396,8 @@
+ 		goto out;
+ 	}
+ 	if (handle->executable) {
+-		switch_to_host_task(handle->task);
++		if (current != handle->task)
++			switch_to_host_task(handle->task);
+ 		allow_write_access(handle->executable);
+ 		external_file_put(handle->executable);
+ 		handle->executable = NULL;
+@@ -5298,7 +5418,8 @@
+ 	handle->notifier = NULL;
+ 	kfree(handle->mapping_storage);
+ 	handle->mapping_storage = NULL;
+-	switch_to_host_task(handle->task);
++	if (current != handle->task)
++		switch_to_host_task(handle->task);
+ 	/*
+ 	 * Linux init cannot pass through do_exit(), so it otherwise retains its
+ 	 * final executable VMAs and file-backed mappings until lkl_sys_halt().
+@@ -5323,14 +5444,1111 @@
+ 	exit_fs(handle->task);
+ 	task_work_run();
+ 	flush_delayed_fput();
+-	binding = current_binding();
+-	binding->task = halt_host;
+-	binding->external = NULL;
+-	binding->legacy = true;
++	if (!handle->fiber_mailbox) {
++		binding = current_binding();
++		binding->task = halt_host;
++		binding->external = NULL;
++		binding->legacy = true;
++		handle->owner = 0;
++		switch_to_host_task(halt_host);
++	} else {
++		__atomic_store_n(&ext_fiber_admission, false, __ATOMIC_RELEASE);
++	}
++	ret = 0;
++out:
++	return ret;
++}
++
++int lkl_external_task_prepare_halt(struct lkl_external_task *handle)
++{
++	int ret = external_cpu_get();
++
++	if (ret < 0)
++		return ret;
++	ret = lkl_external_task_prepare_halt_cpu_held(handle);
++	lkl_cpu_put();
++	return ret;
++}
++
++/*
++ * Experimental external-task continuations. Ingress is an MPSC list of handles
++ * with exactly one accepted request each. Only the IRQ consumer changes Linux
++ * runqueue state; host submit/poll never borrow a carrier's CPU lease or TLS.
++ */
++static irqreturn_t ext_fiber_interrupt(int irq, void *unused)
++{
++	struct llist_node *node = __atomic_exchange_n(&ext_fiber_ingress.first,
++						      NULL, __ATOMIC_ACQUIRE);
++
++	while (node) {
++		struct lkl_ext_task_mailbox *mailbox =
++			llist_entry(node, struct lkl_ext_task_mailbox, ingress);
++		struct task_struct *task = mailbox->handle->task;
++
++		node = node->next;
++		BUG_ON(__atomic_load_n(&mailbox->state, __ATOMIC_ACQUIRE) !=
++		       EXT_MAILBOX_QUEUED);
++		BUG_ON(mailbox->handle->state != LKL_EXT_LIVE &&
++		       mailbox->handle->state != LKL_EXT_INIT &&
++		       !(mailbox->handle->state == LKL_EXT_PREPARED &&
++			 mailbox->request.operation ==
++				 LKL_EXT_TASK_CANCEL_PREPARED));
++		if (READ_ONCE(task->__state) == TASK_NEW) {
++			if (mailbox->request.operation ==
++			    LKL_EXT_TASK_CANCEL_PREPARED) {
++				/* No guest TID store may precede publication. */
++				task->set_child_tid = NULL;
++				task->clear_child_tid = NULL;
++			} else {
++				BUG_ON(task->set_child_tid);
++			}
++			wake_up_new_task(task);
++		} else {
++			wake_up_process(task);
++		}
++	}
++	return IRQ_HANDLED;
++}
++
++int lkl_ext_task_fiber_prepare(struct task_struct *task)
++{
++	struct thread_info *ti = task_thread_info(task);
++	struct lkl_ext_task_mailbox *mailbox;
++
++	if (!IS_ENABLED(CONFIG_LKL_EXT_USER) || !lkl_ext_task_fibers)
++		return -EOPNOTSUPP;
++	mailbox = kzalloc(sizeof(*mailbox), GFP_KERNEL);
++	if (!mailbox)
++		return -ENOMEM;
++	ti->fiber = lkl_ops->fiber_alloc(ext_fiber_bootstrap, mailbox, 1);
++	if (!ti->fiber) {
++		kfree(mailbox);
++		return -ENOMEM;
++	}
++	ti->ext_mailbox = mailbox;
++	clear_ti_thread_flag(ti, TIF_HOST_THREAD);
++	return 0;
++}
++
++void lkl_ext_task_fiber_stack_free(struct thread_info *ti)
++{
++	struct lkl_ext_task_mailbox *mailbox = ti->ext_mailbox;
++
++	if (!mailbox)
++		return;
++	ti->ext_mailbox = NULL;
++	/* Failed copy_thread has not published a handle. Adopted mailboxes live
++	 * until handle release, independently of finish_task_switch's stack put. */
++	if (!mailbox->handle)
++		kfree(mailbox);
++}
++
++/* Separate from signal notification: a fiber can complete without a signal.
++ * The setter and completion publication serialize on the LKL CPU lease.
++ * Clear before freeing the host reactor's opaque process. */
++int lkl_ext_task_fiber_set_completion_notifier(
++	struct lkl_external_task *handle,
++	void (*notifier)(void *), void *opaque)
++{
++	int ret = validate_handle(handle);
++
++	if (ret)
++		return ret;
++	ret = external_cpu_get();
++	if (ret < 0)
++		return ret;
++	if (!handle->fiber_mailbox) {
++		ret = -EOPNOTSUPP;
++		goto out;
++	}
++	if (notifier) {
++		handle->fiber_completion_opaque = opaque;
++		WRITE_ONCE(handle->fiber_completion_notifier, notifier);
++	} else {
++		WRITE_ONCE(handle->fiber_completion_notifier, NULL);
++		handle->fiber_completion_opaque = NULL;
++	}
++	ret = 0;
++out:
++	lkl_cpu_put();
++	return ret;
++}
++
++static void ext_fiber_notify_completion(struct lkl_external_task *handle)
++{
++	lkl_external_signal_notifier notifier =
++		READ_ONCE(handle->fiber_completion_notifier);
++	/* The submitting owner is already driving this fiber on the same
++	 * pthread; a host semaphore round-trip would wake itself. */
++	if (handle->fiber_mailbox->inline_inflight)
++		return;
++
++	if (notifier)
++		notifier(handle->fiber_completion_opaque);
++}
++
++int lkl_ext_task_fiber_enable(struct lkl_external_task *handle)
++{
++	struct lkl_task_binding *old_binding, *management;
++	struct thread_info *ti;
++	int ret;
++
++	if (!IS_ENABLED(CONFIG_LKL_EXT_USER) || !lkl_ext_task_fibers)
++		return -EOPNOTSUPP;
++	ret = external_cpu_get();
++	if (ret < 0)
++		return ret;
++	ret = validate_handle(handle);
++	if (ret)
++		goto out;
++	ret = require_bound(handle);
++	if (ret)
++		goto out;
++	if (handle->state != LKL_EXT_INIT || handle->task != host0 ||
++	    handle->fiber_mailbox) {
++		ret = -EINVAL;
++		goto out;
++	}
++	management = kzalloc(sizeof(*management), GFP_KERNEL);
++	if (!management) {
++		ret = -ENOMEM;
++		goto out;
++	}
++	/* Allocate while the old native root is still recoverable, but do not
++	 * replace its continuation until switch_to_host_task has unwound it. */
++	ret = lkl_ext_task_fiber_prepare(handle->task);
++	if (ret) {
++		kfree(management);
++		goto out;
++	}
++	ti = task_thread_info(handle->task);
++	{
++		void *fiber = ti->fiber;
++
++		ti->fiber = NULL;
++		set_ti_thread_flag(ti, TIF_HOST_THREAD);
++		if (!ext_fiber_irq) {
++			ext_fiber_irq = lkl_get_free_irq("external-task-fibers");
++			ret = ext_fiber_irq < 0 ? ext_fiber_irq :
++				request_irq(ext_fiber_irq, ext_fiber_interrupt, 0,
++					    "external-task-fibers", NULL);
++			if (ret) {
++				if (ext_fiber_irq >= 0)
++					lkl_put_irq(ext_fiber_irq, "external-task-fibers");
++				ext_fiber_irq = 0;
++				ti->fiber = fiber;
++				lkl_ext_task_fiber_stack_free(ti);
++				lkl_ops->fiber_free(fiber);
++				ti->fiber = NULL;
++				kfree(management);
++				goto out;
++			}
++		}
++		old_binding = current_binding();
++		switch_to_host_task(halt_host);
++		ti->fiber = fiber;
++	}
++	ti->tid = 0;
++	clear_ti_thread_flag(ti, TIF_HOST_THREAD);
++	clear_ti_thread_flag(ti, TIF_SCHED_JB);
++	clear_ti_thread_flag(ti, TIF_EXIT_JB);
++	clear_ti_thread_flag(ti, TIF_EXT_USER_EXIT_JB);
++	handle->fiber_mailbox = ti->ext_mailbox;
++	handle->fiber_mailbox->handle = handle;
++	handle->ext_user_binding.task = handle->task;
++	handle->ext_user_binding.external = handle;
+ 	handle->owner = 0;
+-	switch_to_host_task(halt_host);
++	management->task = halt_host;
++	management->legacy = true;
++	lkl_ops->tls_set(task_key, management);
++	if (old_binding != &handle->ext_user_binding)
++		kfree(old_binding);
++	handle->ext_user = true;
++	__atomic_store_n(&handle->fiber_mailbox->state, EXT_MAILBOX_IDLE,
++			 __ATOMIC_RELEASE);
++	__atomic_store_n(&ext_fiber_admission, true, __ATOMIC_RELEASE);
+ 	ret = 0;
+ out:
+ 	lkl_cpu_put();
+ 	return ret;
+ }
++
++static int ext_fiber_enqueue(struct lkl_external_task *handle,
++			    const struct lkl_ext_task_request *request,
++			    bool post_irq)
++{
++	struct lkl_ext_task_mailbox *mailbox;
++	struct llist_node *first;
++	int state = request && request->operation ==
++		LKL_EXT_TASK_CANCEL_PREPARED ?
++			EXT_MAILBOX_PREPARED : EXT_MAILBOX_IDLE;
++
++	if (!handle || !request || handle->magic != LKL_EXT_MAGIC ||
++	    !(mailbox = handle->fiber_mailbox))
++		return -EINVAL;
++	if (!__atomic_load_n(&ext_fiber_admission, __ATOMIC_ACQUIRE))
++		return -ESHUTDOWN;
++	if (request->operation < LKL_EXT_TASK_SYSCALL ||
++	    request->operation > LKL_EXT_TASK_FLUSH_RELEASES ||
++	    (request->operation == LKL_EXT_TASK_CANCEL_PREPARED &&
++	     handle->state != LKL_EXT_PREPARED) ||
++	    (request->operation == LKL_EXT_TASK_EXEC &&
++	     !memchr(request->path, 0, sizeof(request->path))) ||
++	    (request->operation == LKL_EXT_TASK_FETCH &&
++	     request->fetch_capacity > LKL_EXT_TASK_FETCH_CAPACITY) ||
++	    (request->operation == LKL_EXT_TASK_COPY_FROM_TASK &&
++	     request->fetch_capacity > LKL_EXT_TASK_COPY_CAPACITY) ||
++	    (request->operation == LKL_EXT_TASK_RESERVE_TRANSLATION &&
++	     request->flags & ~LKL_EXT_TASK_TRANSLATION_METADATA) ||
++	    (request->operation == LKL_EXT_TASK_RESERVE_PREPARED_RANGE &&
++	     (!request->length ||
++	      request->flags & ~LKL_EXT_TASK_PREPARED_RANGE_FOREIGN)) ||
++	    ((request->operation <= LKL_EXT_TASK_FAULT ||
++	      request->operation == LKL_EXT_TASK_SEAL_PREPARED_IMAGE ||
++	      request->operation == LKL_EXT_TASK_SET_XSTATE) &&
++	     request->xstate.size > sizeof(request->xstate.data)))
++		return -EINVAL;
++	/* LKL's asm-generic cmpxchg and llist helpers manipulate Linux IRQ
++	 * state. Host producers must use real atomics, never those helpers. */
++	if (!__atomic_compare_exchange_n(&mailbox->state, &state,
++			EXT_MAILBOX_WRITING, false, __ATOMIC_ACQUIRE,
++			__ATOMIC_RELAXED))
++		return state == EXT_MAILBOX_PREPARED ? -EAGAIN : -EBUSY;
++	if (!request->generation || request->generation <= mailbox->generation) {
++		__atomic_store_n(&mailbox->state,
++			request->operation == LKL_EXT_TASK_CANCEL_PREPARED ?
++				EXT_MAILBOX_PREPARED : EXT_MAILBOX_IDLE,
++			__ATOMIC_RELEASE);
++		return -ESTALE;
++	}
++	mailbox->generation = request->generation;
++	memcpy(&mailbox->request, request,
++	       offsetof(struct lkl_ext_task_request, xstate.data));
++	if (request->operation <= LKL_EXT_TASK_FAULT ||
++	    request->operation == LKL_EXT_TASK_SEAL_PREPARED_IMAGE ||
++	    request->operation == LKL_EXT_TASK_SET_XSTATE)
++		memcpy(mailbox->request.xstate.data, request->xstate.data,
++		       request->xstate.size);
++	__atomic_store_n(&mailbox->state, EXT_MAILBOX_QUEUED, __ATOMIC_RELEASE);
++	first = __atomic_load_n(&ext_fiber_ingress.first, __ATOMIC_RELAXED);
++	do {
++		mailbox->ingress.next = first;
++	} while (!__atomic_compare_exchange_n(&ext_fiber_ingress.first, &first,
++			&mailbox->ingress, false, __ATOMIC_RELEASE,
++			__ATOMIC_RELAXED));
++	/* Root halt is legal only after every child handle is released and the
++	 * root's previous request is consumed. No other request can be admitted
++	 * during that terminal operation. Forced shutdown with outstanding work
++	 * is a caller lifetime violation, as for the synchronous external API. */
++	if (post_irq)
++		BUG_ON(lkl_trigger_irq(ext_fiber_irq));
++	return 0;
++}
++
++int lkl_ext_task_submit(struct lkl_external_task *handle,
++			const struct lkl_ext_task_request *request)
++{
++	return ext_fiber_enqueue(handle, request, true);
++}
++
++/* Offline-only opt-in prototype: drive one Linux scheduler selection on the
++ * event owner's native stack. Re-selection leaves the mailbox queued and
++ * reports scheduler debt instead of spinning while holding the CPU lease. */
++int lkl_ext_task_submit_inline(struct lkl_external_task *handle,
++			       const struct lkl_ext_task_request *request,
++			       struct lkl_ext_task_completion *completion,
++			       int *service_due)
++{
++	struct lkl_ext_task_mailbox *mailbox;
++	int state, ret;
++	bool drove_scheduler = false;
++
++	if (!handle || !completion || !service_due || !handle->fiber_mailbox)
++		return -EINVAL;
++	*service_due = 0;
++	ret = external_cpu_get();
++	if (ret < 0)
++		return ret;
++	mailbox = handle->fiber_mailbox;
++	if (!lkl_ext_task_fibers || !current_binding() ||
++	    current_binding()->task != halt_host || mailbox->inline_inflight) {
++		ret = -EPERM;
++		goto out;
++	}
++	switch_to_host_task(halt_host);
++	lkl_cpu_assert_fiber_switch();
++	mailbox->inline_inflight = true;
++	ret = ext_fiber_enqueue(handle, request, false);
++	if (ret)
++		goto out_clear;
++	/* Activate bounded IRQ handling only for an explicit owner-inline
++	 * admission. A reselected owner cannot retry here while holding the
++	 * sole CPU lease; its caller must service queued Linux work later. */
++	lkl_cpu_inline_irq_activate();
++	ext_fiber_interrupt(ext_fiber_irq, NULL);
++	yield();
++	drove_scheduler = true;
++	state = __atomic_load_n(&mailbox->state, __ATOMIC_ACQUIRE);
++	if (state == EXT_MAILBOX_QUEUED)
++		*service_due = 1;
++	mailbox->inline_inflight = false;
++	if (state == EXT_MAILBOX_DONE)
++		ret = lkl_ext_task_poll(handle, completion);
++	else if (state == EXT_MAILBOX_RUNNING || state == EXT_MAILBOX_QUEUED)
++		ret = -EINPROGRESS;
++	else
++		ret = -EIO;
++	goto out;
++out_clear:
++	mailbox->inline_inflight = false;
++out:
++	if (drove_scheduler)
++		lkl_cpu_put_inline(service_due);
++	else
++		lkl_cpu_put();
++	return ret;
++}
++
++int lkl_ext_task_service_inline(int *service_due)
++{
++	int ret;
++
++	if (!service_due)
++		return -EINVAL;
++	*service_due = 0;
++	ret = external_cpu_get();
++	if (ret < 0)
++		return ret;
++	if (!lkl_cpu_inline_irq_enabled() || !lkl_ext_task_fibers ||
++	    !current_binding() || current_binding()->task != halt_host) {
++		lkl_cpu_put();
++		return -EPERM;
++	}
++	switch_to_host_task(halt_host);
++	lkl_cpu_assert_fiber_switch();
++	yield();
++	lkl_cpu_put_inline(service_due);
++	return 0;
++}
++
++int lkl_ext_task_poll(struct lkl_external_task *handle,
++		      struct lkl_ext_task_completion *completion)
++{
++	struct lkl_ext_task_mailbox *mailbox;
++	int state = EXT_MAILBOX_DONE;
++
++	if (!handle || !completion || handle->magic != LKL_EXT_MAGIC ||
++	    !(mailbox = handle->fiber_mailbox))
++		return -EINVAL;
++	if (!__atomic_compare_exchange_n(&mailbox->state, &state,
++			EXT_MAILBOX_READING, false, __ATOMIC_ACQUIRE,
++			__ATOMIC_RELAXED))
++		return state == EXT_MAILBOX_TERMINAL ? -ESRCH : -EAGAIN;
++	if (mailbox->request.operation == LKL_EXT_TASK_FETCH ||
++	    mailbox->request.operation == LKL_EXT_TASK_COPY_FROM_TASK)
++		memcpy(completion, &mailbox->completion,
++		       offsetof(struct lkl_ext_task_completion, fetch.bytes) +
++		       mailbox->completion.fetch.copied);
++	else
++		memcpy(completion, &mailbox->completion,
++		       offsetof(struct lkl_ext_task_completion, xstate.data) +
++		       mailbox->completion.xstate.size);
++	__atomic_store_n(&mailbox->state, mailbox->terminal ?
++			EXT_MAILBOX_TERMINAL : EXT_MAILBOX_IDLE, __ATOMIC_RELEASE);
++	if (!mailbox->terminal &&
++	    __atomic_load_n(&mailbox->fatal_group_deferred, __ATOMIC_ACQUIRE)) {
++		int idle = EXT_MAILBOX_IDLE;
++
++		/* A fatal Linux group signal can arrive while DONE is being
++		 * consumed. If the fiber claimed IDLE first, it owns the EXIT;
++		 * otherwise publish one synthetic request using its last accepted
++		 * generation. The Linux group exit code is authoritative. */
++		if (__atomic_compare_exchange_n(&mailbox->state, &idle,
++				EXT_MAILBOX_WRITING, false, __ATOMIC_ACQ_REL,
++				__ATOMIC_ACQUIRE)) {
++			struct llist_node *first;
++
++			mailbox->request.operation = LKL_EXT_TASK_EXIT_NATIVE;
++			mailbox->request.terminal_wait_status = 0;
++			mailbox->request.generation = mailbox->generation;
++			__atomic_store_n(&mailbox->state, EXT_MAILBOX_QUEUED,
++					 __ATOMIC_RELEASE);
++			first = __atomic_load_n(&ext_fiber_ingress.first,
++						__ATOMIC_RELAXED);
++			do {
++				mailbox->ingress.next = first;
++			} while (!__atomic_compare_exchange_n(
++				&ext_fiber_ingress.first, &first,
++				&mailbox->ingress, false, __ATOMIC_RELEASE,
++				__ATOMIC_RELAXED));
++			BUG_ON(lkl_trigger_irq(ext_fiber_irq));
++		}
++	}
++	return 0;
++}
++
++static long ext_fiber_translation(struct lkl_ext_task_mailbox *mailbox)
++{
++	struct lkl_ext_task_request *request = &mailbox->request;
++	struct lkl_ext_task_completion *completion = &mailbox->completion;
++	struct lkl_external_task *handle = mailbox->handle;
++	int error;
++
++	error = lkl_ext_user_begin_cpu_held(handle);
++	if (error)
++		return error;
++	switch (request->operation) {
++	case LKL_EXT_TASK_RESERVE_TRANSLATION:
++		error = lkl_ext_user_reserve_translation_grant_cpu_held(handle,
++			request->address, request->length, request->generation,
++			&completion->transaction.address,
++			&completion->transaction.mm_id,
++			request->flags & LKL_EXT_TASK_TRANSLATION_METADATA);
++		if (!error) {
++			completion->transaction.length = request->length;
++			completion->transaction.grant_generation =
++				request->generation;
++		}
++		break;
++	case LKL_EXT_TASK_FLUSH_PROJECTION:
++		error = lkl_ext_user_flush_projection_cpu_held(handle);
++		break;
++	case LKL_EXT_TASK_RELEASE_TRANSLATION:
++		error = lkl_ext_user_release_translation_grant_cpu_held(handle,
++			request->mm_id, request->grant_generation,
++			request->address, request->length);
++		break;
++	default:
++		error = -EINVAL;
++		break;
++	}
++	lkl_ext_user_end_cpu_held(handle);
++	return error;
++}
++
++static long ext_fiber_current_image(struct lkl_ext_task_mailbox *mailbox)
++{
++	struct lkl_ext_task_request *request = &mailbox->request;
++	struct lkl_ext_task_completion *completion = &mailbox->completion;
++	struct lkl_external_task *handle = mailbox->handle;
++	int error = lkl_ext_user_begin_cpu_held(handle);
++
++	if (error)
++		return error;
++	switch (request->operation) {
++	case LKL_EXT_TASK_ATTACH_VMSPACE:
++		error = lkl_ext_user_attach_vmspace_task_cpu_held(current,
++			request->vmspace, false);
++		break;
++	case LKL_EXT_TASK_RESERVE_NATIVE:
++		error = lkl_ext_user_reserve_native_mm_cpu_held(current->mm,
++			request->address, request->length);
++		break;
++	case LKL_EXT_TASK_RESERVE_FOREIGN:
++		error = lkl_ext_user_reserve_foreign_arena_mm_cpu_held(current->mm,
++			request->address, request->length);
++		break;
++	case LKL_EXT_TASK_RELEASE_NATIVE:
++		error = lkl_ext_user_release_native_cpu_held(handle,
++			request->address, request->length);
++		break;
++	case LKL_EXT_TASK_STACK_WINDOW:
++		error = lkl_ext_user_stack_window_mm_cpu_held(current->mm,
++			request->stack_pointer,
++			&completion->transaction.populated_floor);
++		break;
++	case LKL_EXT_TASK_SET_XSTATE:
++		error = lkl_ext_user_set_xstate_task_cpu_held(current,
++			&request->xstate);
++		break;
++	case LKL_EXT_TASK_GET_XSTATE:
++		error = lkl_ext_user_get_xstate_task_cpu_held(current,
++			&completion->xstate);
++		break;
++	default:
++		error = -EINVAL;
++		break;
++	}
++	lkl_ext_user_end_cpu_held(handle);
++	return error;
++}
++
++static long ext_fiber_precommit_child(struct lkl_ext_task_mailbox *mailbox)
++{
++	struct lkl_ext_task_request *request = &mailbox->request;
++	struct lkl_ext_task_completion *completion = &mailbox->completion;
++	struct lkl_external_task *parent = mailbox->handle;
++	struct lkl_external_task *child = request->child;
++	struct task_struct *child_task;
++	int error;
++
++	if (!request->vmspace || !request->image_generation || !child ||
++	    request->length)
++		return -EINVAL;
++	error = lkl_ext_user_begin_cpu_held(parent);
++	if (error)
++		return error;
++	/* The host took precisely this parent's one fork/thread lifecycle.
++	 * A PREPARED handle is not runnable and has no CHILD_SETTID publication.
++	 * Native stopped-image attestation belongs to the event owner; the
++	 * mailbox checks its monotonic image generation, never a host pointer. */
++	if (parent->task != current || !current->thread.lifecycle_pending ||
++	    !current->thread.lifecycle_taken ||
++	    (request->action != LKL_EXT_USER_FORK_CHILD &&
++	     request->action != LKL_EXT_USER_NEW_THREAD) ||
++	    current->thread.lifecycle.action != request->action ||
++	    current->thread.lifecycle.child != child ||
++	    current->thread.lifecycle.regs.rip != request->address ||
++	    validate_handle(child) || child->parent != current ||
++	    child->state != LKL_EXT_PREPARED || !child->fiber_mailbox ||
++	    __atomic_load_n(&child->fiber_mailbox->state, __ATOMIC_ACQUIRE) !=
++		EXT_MAILBOX_PREPARED) {
++		error = -ESTALE;
++		goto out;
++	}
++	if (request->image_generation <= child->fiber_mailbox->image_generation ||
++	    child->fiber_mailbox->prepared_image_generation) {
++		error = -ESTALE;
++		goto out;
++	}
++	child_task = child->task;
++	if (!child_task->mm) {
++		error = -EINVAL;
++		goto out;
++	}
++	completion->transaction.mm_id =
++		lkl_ext_user_mm_identity_cpu_held(child_task->mm);
++	completion->transaction.image_generation = request->image_generation;
++	if (!completion->transaction.mm_id) {
++		error = -ENODEV;
++		goto out;
++	}
++	/* The complete native census and RIP attestation follow attachment. */
++	error = lkl_ext_user_attach_vmspace_task_cpu_held(child_task,
++		request->vmspace, true);
++	if (error)
++		goto out;
++	error = lkl_ext_user_stack_window_mm_cpu_held(child_task->mm,
++		request->stack_pointer,
++		&completion->transaction.populated_floor);
++	if (error)
++		goto out;
++	child->fiber_mailbox->prepared_image_generation =
++		request->image_generation;
++out:
++	lkl_ext_user_end_cpu_held(parent);
++	return error;
++}
++
++/* The native worker may have arbitrarily many mappings. Reserve each range
++ * under the parent's taken fork while the child is still PREPARED; ACK is
++ * only legal after the owner has sent every native and foreign range. */
++static long ext_fiber_reserve_prepared_range(
++	struct lkl_ext_task_mailbox *mailbox)
++{
++	const struct lkl_ext_task_request *request = &mailbox->request;
++	struct lkl_external_task *parent = mailbox->handle;
++	struct lkl_external_task *child = request->child;
++	struct task_struct *child_task;
++	int error;
++
++	if (!child || !request->image_generation)
++		return -EINVAL;
++	error = lkl_ext_user_begin_cpu_held(parent);
++	if (error)
++		return error;
++	if (parent->task != current || !current->thread.lifecycle_pending ||
++	    !current->thread.lifecycle_taken ||
++	    current->thread.lifecycle.child != child ||
++	    (current->thread.lifecycle.action != LKL_EXT_USER_NEW_THREAD &&
++	     current->thread.lifecycle.action != LKL_EXT_USER_FORK_CHILD) ||
++	    validate_handle(child) || child->parent != current ||
++	    child->state != LKL_EXT_PREPARED || !child->fiber_mailbox ||
++	    __atomic_load_n(&child->fiber_mailbox->state, __ATOMIC_ACQUIRE) !=
++		EXT_MAILBOX_PREPARED ||
++	    child->fiber_mailbox->prepared_image_generation !=
++		request->image_generation ||
++	    child->fiber_mailbox->image_generation) {
++		error = -ESTALE;
++		goto out;
++	}
++	child_task = child->task;
++	if (!child_task->mm) {
++		error = -EINVAL;
++		goto out;
++	}
++	error = request->flags & LKL_EXT_TASK_PREPARED_RANGE_FOREIGN ?
++		lkl_ext_user_reserve_foreign_arena_mm_cpu_held(child_task->mm,
++			request->address, request->length) :
++		lkl_ext_user_reserve_native_mm_cpu_held(child_task->mm,
++			request->address, request->length);
++out:
++	lkl_ext_user_end_cpu_held(parent);
++	return error;
++}
++
++/* Only after all native ranges have been installed may the owner's child
++ * image pass its executable RIP and XSTATE checks. The native image must
++ * still be stopped when its generation is sealed. */
++static long ext_fiber_seal_prepared_image(
++	struct lkl_ext_task_mailbox *mailbox)
++{
++	const struct lkl_ext_task_request *request = &mailbox->request;
++	struct lkl_ext_task_completion *completion = &mailbox->completion;
++	struct lkl_external_task *parent = mailbox->handle;
++	struct lkl_external_task *child = request->child;
++	struct task_struct *child_task;
++	int error;
++
++	if (!child || !request->image_generation || request->length)
++		return -EINVAL;
++	error = lkl_ext_user_begin_cpu_held(parent);
++	if (error)
++		return error;
++	if (parent->task != current || !current->thread.lifecycle_pending ||
++	    !current->thread.lifecycle_taken ||
++	    current->thread.lifecycle.child != child ||
++	    current->thread.lifecycle.action != request->action ||
++	    (request->action != LKL_EXT_USER_NEW_THREAD &&
++	     request->action != LKL_EXT_USER_FORK_CHILD) ||
++	    current->thread.lifecycle.regs.rip != request->address ||
++	    validate_handle(child) || child->parent != current ||
++	    child->state != LKL_EXT_PREPARED || !child->fiber_mailbox ||
++	    __atomic_load_n(&child->fiber_mailbox->state, __ATOMIC_ACQUIRE) !=
++		EXT_MAILBOX_PREPARED ||
++	    child->fiber_mailbox->prepared_image_generation !=
++		request->image_generation ||
++	    child->fiber_mailbox->image_generation) {
++		error = -ESTALE;
++		goto out;
++	}
++	child_task = child->task;
++	if (!child_task->mm) {
++		error = -EINVAL;
++		goto out;
++	}
++	error = lkl_ext_user_validate_xstate_cpu_held(&request->xstate);
++	if (error)
++		goto out;
++	error = lkl_ext_user_fetch_instruction_mm_cpu_held(child_task->mm,
++		request->address, &completion->transaction.instruction);
++	if (error)
++		goto out;
++	error = lkl_ext_user_set_xstate_task_cpu_held(child_task,
++		&request->xstate);
++	if (!error) {
++		child->fiber_mailbox->image_generation = request->image_generation;
++		completion->transaction.mm_id =
++			lkl_ext_user_mm_identity_cpu_held(child_task->mm);
++		completion->transaction.image_generation = request->image_generation;
++	}
++out:
++	lkl_ext_user_end_cpu_held(parent);
++	return error;
++}
++
++static void ext_fiber_cancel_prepared(struct lkl_external_task *child)
++{
++	struct task_struct *parent = child->parent;
++
++	BUG_ON(child->state != LKL_EXT_PREPARED || child->task != current);
++	/* The child was never published: neither its TID store nor its EXIT
++	 * lifecycle is guest-visible. Clear the parent's taken fork before the
++	 * child handle can be reaped; never ACK an aborted lifecycle. */
++	if (parent && parent->thread.lifecycle_pending &&
++	    parent->thread.lifecycle.child == child) {
++		parent->thread.lifecycle_child_task = NULL;
++		memset(&parent->thread.lifecycle, 0,
++		       sizeof(parent->thread.lifecycle));
++		parent->thread.lifecycle_pending = false;
++		parent->thread.lifecycle_taken = false;
++	}
++	current->set_child_tid = NULL;
++	current->clear_child_tid = NULL;
++	if (current->exit_signal != -1)
++		current->exit_signal = 0;
++	child->state = LKL_EXT_EXITING;
++	external_vfork_release(child);
++	if (child->futex_domain &&
++	    refcount_dec_and_test(&child->futex_domain->references))
++		kfree(child->futex_domain);
++	child->futex_domain = NULL;
++	if (child->executable) {
++		allow_write_access(child->executable);
++		external_file_put(child->executable);
++		child->executable = NULL;
++	}
++	do_exit(0);
++}
++
++static long ext_fiber_reap_prepared(struct lkl_external_task *parent,
++				   struct lkl_external_task *child)
++{
++	int status, ret;
++
++	if (validate_handle(child) || !child->fiber_mailbox ||
++	    parent->task != current || child->parent != current ||
++	    child->state != LKL_EXT_EXITED ||
++	    __atomic_load_n(&child->fiber_mailbox->state,
++			    __ATOMIC_ACQUIRE) != EXT_MAILBOX_TERMINAL)
++		return -EAGAIN;
++	if (READ_ONCE(child->task->exit_state) != EXIT_DEAD &&
++	    child->task->exit_signal != -1) {
++		ret = kernel_wait4(task_pid_vnr(child->task), &status,
++				   __WALL | WNOHANG, NULL);
++		if (ret <= 0)
++			return ret ? ret : -EAGAIN;
++	}
++	if (READ_ONCE(child->task->exit_state) != EXIT_DEAD)
++		return -EAGAIN;
++	child->state = LKL_EXT_REAPED;
++	free_handle(child);
++	return 0;
++}
++
++/* Native control must stop and retire the endpoint before submitting its
++ * observed status. The fiber exits through the normal Linux path; its
++ * scheduler successor publishes the unique EXIT lifecycle. */
++static void ext_fiber_exit_native(struct lkl_external_task *handle, int status,
++				 bool group_exit)
++{
++	BUG_ON(handle->task != current);
++	external_clear_tid(handle);
++	handle->state = LKL_EXT_EXITING;
++	external_vfork_release(handle);
++	if (handle->executable) {
++		allow_write_access(handle->executable);
++		external_file_put(handle->executable);
++		handle->executable = NULL;
++	}
++	if (current->signal->flags & SIGNAL_GROUP_EXIT)
++		status = current->signal->group_exit_code;
++	current->exit_code = status;
++	if (group_exit)
++		do_group_exit(status);
++	do_exit(status);
++}
++
++static long ext_fiber_execute(struct lkl_ext_task_mailbox *mailbox)
++{
++	struct lkl_ext_task_request *request = &mailbox->request;
++	struct lkl_ext_task_completion *completion = &mailbox->completion;
++	struct lkl_external_task *handle = mailbox->handle;
++	const char *argv[] = { request->path, NULL };
++	const char *envp[] = { NULL };
++	long ret;
++
++	memset(completion, 0,
++	       offsetof(struct lkl_ext_task_completion, xstate.data));
++	completion->generation = request->generation;
++	completion->regs = request->regs;
++	switch (request->operation) {
++	case LKL_EXT_TASK_SYSCALL:
++	case LKL_EXT_TASK_RESUME:
++	case LKL_EXT_TASK_FAULT:
++		return lkl_ext_user_stop_cpu_held_mode(handle, &completion->regs,
++			request->operation == LKL_EXT_TASK_FAULT ?
++				&request->fault : NULL,
++			&request->xstate, &completion->xstate,
++			&completion->signals,
++			request->operation == LKL_EXT_TASK_SYSCALL);
++	case LKL_EXT_TASK_EXEC:
++		ret = lkl_ext_user_exec_cpu_held(handle, request->path, argv, envp);
++		if (ret == LKL_EXT_USER_EXEC_IMAGE_READY) {
++			completion->regs = current->thread.lifecycle.regs;
++			completion->xstate.size = current->thread.xstate.size;
++			completion->xstate.reserved = current->thread.xstate.reserved;
++			completion->xstate.xfeatures = current->thread.xstate.xfeatures;
++			memcpy(completion->xstate.data, current->thread.xstate.data,
++			       completion->xstate.size);
++		}
++		return ret;
++	case LKL_EXT_TASK_PRECOMMIT_CHILD_IMAGE:
++		return ext_fiber_precommit_child(mailbox);
++	case LKL_EXT_TASK_RESERVE_PREPARED_RANGE:
++		return ext_fiber_reserve_prepared_range(mailbox);
++	case LKL_EXT_TASK_SEAL_PREPARED_IMAGE:
++		return ext_fiber_seal_prepared_image(mailbox);
++	case LKL_EXT_TASK_ACK:
++		if (request->action == LKL_EXT_USER_NEW_THREAD ||
++		    request->action == LKL_EXT_USER_FORK_CHILD) {
++			if (!request->image_generation ||
++			    validate_handle(request->child) ||
++			    !request->child->fiber_mailbox ||
++			    request->child->fiber_mailbox->image_generation !=
++				request->image_generation)
++				return -ESTALE;
++		}
++		return lkl_ext_user_lifecycle_started_cpu_held(handle,
++							      request->action);
++	case LKL_EXT_TASK_PREPARE_HALT:
++		ret = lkl_external_task_prepare_halt_cpu_held(handle);
++		if (!ret)
++			mailbox->terminal = true;
++		return ret;
++	case LKL_EXT_TASK_REAP_CHILD: {
++		struct lkl_external_wait_result waited;
++
++		if (handle->state != LKL_EXT_INIT)
++			return -EINVAL;
++		ret = external_waitid_cpu_held(handle, P_ALL, 0,
++					       WEXITED | WNOHANG, &waited);
++		if (ret < 0)
++			return ret;
++		completion->transaction.address = ret;
++		return 0;
++	}
++	case LKL_EXT_TASK_RELEASE_MM:
++		return external_release_mm_cpu_held(handle);
++	case LKL_EXT_TASK_FLUSH_RELEASES:
++		return lkl_ext_user_flush_projection_releases_cpu_held(handle);
++	case LKL_EXT_TASK_FETCH:
++		ret = lkl_ext_user_fetch_instruction_cpu_held(handle,
++			request->address, completion->fetch.bytes,
++			request->fetch_capacity, &completion->fetch.copied);
++		BUG_ON(completion->fetch.copied > request->fetch_capacity);
++		return ret;
++	case LKL_EXT_TASK_COPY_FROM_TASK:
++		ret = lkl_ext_user_copy_from_task_cpu_held(handle,
++			request->address, completion->fetch.bytes,
++			request->fetch_capacity, &completion->fetch.copied);
++		BUG_ON(completion->fetch.copied > request->fetch_capacity);
++		return ret;
++	case LKL_EXT_TASK_PROJECT_PAGE:
++		return lkl_ext_user_project_page_cpu_held(handle, request->address);
++	case LKL_EXT_TASK_FAULT_RETRY:
++		return lkl_ext_user_page_fault_retry_cpu_held(handle,
++			request->address, request->fault.error_code,
++			&completion->regs);
++	case LKL_EXT_TASK_PAGE_FAULT:
++		ret = lkl_ext_user_page_fault_cpu_held(handle,
++			request->address, request->fault.error_code,
++			&completion->regs);
++		completion->signals.deliveries =
++			current->thread.ext_user_signal_deliveries;
++		completion->signals.returns =
++			current->thread.ext_user_signal_returns;
++		current->thread.ext_user_signal_deliveries = 0;
++		current->thread.ext_user_signal_returns = 0;
++		return ret;
++	case LKL_EXT_TASK_AUTHORIZE_REHOME:
++		return lkl_ext_user_authorize_rehome_cpu_held(handle,
++							     request->address);
++	case LKL_EXT_TASK_ATTACH_VMSPACE:
++	case LKL_EXT_TASK_RESERVE_NATIVE:
++	case LKL_EXT_TASK_RESERVE_FOREIGN:
++	case LKL_EXT_TASK_RELEASE_NATIVE:
++	case LKL_EXT_TASK_STACK_WINDOW:
++	case LKL_EXT_TASK_SET_XSTATE:
++	case LKL_EXT_TASK_GET_XSTATE:
++		return ext_fiber_current_image(mailbox);
++	case LKL_EXT_TASK_RESERVE_TRANSLATION:
++	case LKL_EXT_TASK_FLUSH_PROJECTION:
++	case LKL_EXT_TASK_RELEASE_TRANSLATION:
++		return ext_fiber_translation(mailbox);
++	case LKL_EXT_TASK_VFORK_COMPLETE:
++		return lkl_ext_user_vfork_complete_cpu_held(handle);
++	case LKL_EXT_TASK_CANCEL_PREPARED:
++		ext_fiber_cancel_prepared(handle);
++		BUG();
++	case LKL_EXT_TASK_REAP_PREPARED:
++		return ext_fiber_reap_prepared(handle, request->child);
++	case LKL_EXT_TASK_EXIT_NATIVE:
++	case LKL_EXT_TASK_GROUP_EXIT_NATIVE:
++		if (handle->state != LKL_EXT_LIVE)
++			return -EINVAL;
++		ext_fiber_exit_native(handle, request->terminal_wait_status,
++			request->operation == LKL_EXT_TASK_GROUP_EXIT_NATIVE);
++		BUG();
++	case LKL_EXT_TASK_QUEUE_SIGNAL: {
++		struct lkl_external_siginfo info;
++
++		BUILD_BUG_ON(sizeof(info) != sizeof(request->signal_info));
++		memcpy(&info, &request->signal_info, sizeof(info));
++		ret = lkl_ext_user_begin_cpu_held(handle);
++		if (ret)
++			return ret;
++		ret = external_queue_signal_locked(handle, &info);
++		lkl_ext_user_end_cpu_held(handle);
++		return ret;
++	}
++	}
++	BUG();
++}
++
++static void ext_fiber_bootstrap(void *opaque)
++{
++	struct lkl_ext_task_mailbox *mailbox = opaque;
++
++	lkl_cpu_assert_fiber_switch();
++	if (!mailbox->handle) {
++		/* copy_thread succeeded but adoption failed. No handle or native
++		 * endpoint was published, so do not perform the deferred TID store.
++		 * Teardown still uses the child's managed mm, just as an io worker
++		 * with external uaccess does, without inventing an external owner. */
++		BUG_ON(!fatal_signal_pending(current));
++		current->set_child_tid = NULL;
++		current->clear_child_tid = NULL;
++		current->thread.ext_user_uaccess =
++			lkl_ext_user_mm_managed(current->mm);
++		lkl_ext_task_fiber_switched(current_thread_info()->prev_sched);
++		schedule_tail(current_thread_info()->prev_sched);
++		do_exit(SIGKILL);
++	}
++	BUG_ON(mailbox->handle->task != current);
++	lkl_ext_task_fiber_switched(current_thread_info()->prev_sched);
++	schedule_tail(current_thread_info()->prev_sched);
++	for (;;) {
++		/* Set state before publishing completion. A racing IRQ wake either
++		 * prevents schedule from sleeping or wakes the saved continuation. */
++		set_current_state(TASK_KILLABLE);
++		if (fatal_signal_pending(current) &&
++		    current->signal->flags & SIGNAL_GROUP_EXIT &&
++		    mailbox->handle->state == LKL_EXT_LIVE) {
++			int idle = EXT_MAILBOX_IDLE;
++
++			/* A group member can be idle without an owner request.
++			 * Claim its terminal event before host admission can
++			 * take this mailbox; the successor publishes EXIT. */
++			if (__atomic_compare_exchange_n(&mailbox->state, &idle,
++					EXT_MAILBOX_RUNNING, false,
++					__ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++				__set_current_state(TASK_RUNNING);
++				memset(&mailbox->completion, 0,
++				       offsetof(struct lkl_ext_task_completion,
++						xstate.data));
++				mailbox->completion.generation =
++					mailbox->generation;
++				ext_fiber_exit_native(mailbox->handle,
++					current->signal->group_exit_code, false);
++				BUG();
++			}
++			/* Preserve an unconsumed DONE. The host poll below will
++			 * requeue this member only after returning its old result. */
++			__atomic_store_n(&mailbox->fatal_group_deferred, true,
++					 __ATOMIC_RELEASE);
++		}
++		if (__atomic_load_n(&mailbox->state, __ATOMIC_ACQUIRE) ==
++		    EXT_MAILBOX_QUEUED) {
++			__set_current_state(TASK_RUNNING);
++			__atomic_store_n(&mailbox->state, EXT_MAILBOX_RUNNING,
++					 __ATOMIC_RELEASE);
++			mailbox->completion.action = ext_fiber_execute(mailbox);
++			if (mailbox->completion.action >=
++					LKL_EXT_USER_EXEC_IMAGE_READY &&
++			    mailbox->completion.action <=
++					LKL_EXT_USER_FORK_CHILD) {
++				int captured = lkl_ext_user_take_lifecycle_cpu_held(
++					mailbox->handle,
++					&mailbox->completion.lifecycle);
++
++				if (captured)
++					mailbox->completion.action = captured;
++			}
++			if ((mailbox->request.operation == LKL_EXT_TASK_SYSCALL ||
++			     mailbox->request.operation == LKL_EXT_TASK_RESUME ||
++			     mailbox->request.operation == LKL_EXT_TASK_FAULT ||
++			     mailbox->request.operation == LKL_EXT_TASK_PAGE_FAULT) &&
++			    (mailbox->completion.action == LKL_EXT_USER_RESUME ||
++			     mailbox->completion.action == LKL_EXT_USER_NEW_THREAD ||
++			     mailbox->completion.action == LKL_EXT_USER_FORK_CHILD)) {
++				int pending =
++					lkl_ext_user_projection_pending_cpu_held(
++						mailbox->handle);
++
++				if (pending < 0)
++					mailbox->completion.action = pending;
++				else
++					mailbox->completion.projection_pending =
++						pending;
++			}
++			set_current_state(mailbox->terminal ?
++				TASK_UNINTERRUPTIBLE : TASK_KILLABLE);
++			if (mailbox->terminal) {
++				/* PID1 cannot die. The successor publishes terminal
++				 * completion after this permanent park. */
++				schedule();
++				BUG();
++			}
++			__atomic_store_n(&mailbox->state, EXT_MAILBOX_DONE,
++					 __ATOMIC_RELEASE);
++			ext_fiber_notify_completion(mailbox->handle);
++		}
++		if (__atomic_load_n(&mailbox->fatal_group_deferred,
++				    __ATOMIC_ACQUIRE)) {
++			set_current_state(TASK_UNINTERRUPTIBLE);
++			/* A racing host poll may already have made IDLE visible;
++			 * it checks the deferred bit *after* releasing DONE. */
++			if (__atomic_load_n(&mailbox->state, __ATOMIC_ACQUIRE) ==
++			    EXT_MAILBOX_IDLE) {
++				__set_current_state(TASK_RUNNING);
++				continue;
++			}
++		}
++		schedule();
++	}
++}
++
++void lkl_ext_task_fiber_switched(struct task_struct *prev)
++{
++	struct thread_info *ti;
++	struct lkl_ext_task_mailbox *mailbox;
++
++	if (!IS_ENABLED(CONFIG_LKL_EXT_USER) || !lkl_ext_task_fibers || !prev)
++		return;
++	ti = task_thread_info(prev);
++	mailbox = ti->ext_mailbox;
++	if (!mailbox)
++		return;
++	if (READ_ONCE(prev->__state) == TASK_DEAD) {
++		BUG_ON(current == prev || !ti->fiber);
++		if (mailbox->handle) {
++			mailbox->completion.action =
++				lkl_ext_user_post_exit(mailbox->handle);
++			if (mailbox->completion.action == LKL_EXT_USER_EXIT) {
++				int captured = lkl_ext_user_take_lifecycle_cpu_held(
++					mailbox->handle,
++					&mailbox->completion.lifecycle);
++
++				if (captured)
++					mailbox->completion.action = captured;
++			}
++			mailbox->terminal = true;
++		}
++		lkl_ops->fiber_free(ti->fiber);
++		ti->fiber = NULL;
++		ti->ext_mailbox = NULL;
++		if (!mailbox->handle) {
++			kfree(mailbox);
++			return;
++		}
++	} else if (!(mailbox->terminal &&
++		     mailbox->handle->state == LKL_EXT_HALTING)) {
++		return;
++	}
++	BUG_ON(__atomic_load_n(&mailbox->state, __ATOMIC_ACQUIRE) !=
++	       EXT_MAILBOX_RUNNING);
++	__atomic_store_n(&mailbox->state, EXT_MAILBOX_DONE, __ATOMIC_RELEASE);
++	ext_fiber_notify_completion(mailbox->handle);
++}
++
++static void ext_fiber_cleanup(void)
++{
++	struct lkl_external_task *handle, *next;
++
++	if (!ext_fiber_irq)
++		return;
++	__atomic_store_n(&ext_fiber_admission, false, __ATOMIC_RELEASE);
++	BUG_ON(__atomic_load_n(&ext_fiber_ingress.first, __ATOMIC_ACQUIRE));
++	free_irq(ext_fiber_irq, NULL);
++	lkl_put_irq(ext_fiber_irq, "external-task-fibers");
++	ext_fiber_irq = 0;
++	list_for_each_entry_safe(handle, next, &external_tasks, list) {
++		BUG_ON(!handle->fiber_mailbox || handle->state != LKL_EXT_HALTING ||
++		       __atomic_load_n(&handle->fiber_mailbox->state,
++				       __ATOMIC_ACQUIRE) !=
++				EXT_MAILBOX_TERMINAL);
++		task_thread_info(handle->task)->ext_mailbox = NULL;
++		free_handle(handle);
++	}
++}
+--- a/arch/lkl/kernel/irq.c
++++ b/arch/lkl/kernel/irq.c
+@@ -24,6 +24,9 @@
+  */
+ static unsigned long irq_status[NR_IRQS/IRQ_STATUS_BITS];
+ static unsigned long irq_index_status;
++/* Only the LKL CPU owner drains this bitmap. Nested IRQ restores must leave
++ * the current batch in charge of all pending bits and its single budget. */
++static bool inline_irq_draining;
+ 
+ static inline unsigned long test_and_clear_irq_index_status(void)
+ {
+@@ -131,11 +134,53 @@
+ 	for_each_bit(test_and_clear_irq_status(i), deliver_irq, i);
+ }
+ 
++bool run_irqs_bounded(unsigned int budget)
++{
++	unsigned long indices;
++
++	if (inline_irq_draining)
++		return false;
++	inline_irq_draining = true;
++	while (budget && (indices = test_and_clear_irq_index_status())) {
++		while (indices && budget) {
++			int index = __ffs(indices);
++			unsigned long status = test_and_clear_irq_status(index);
++
++			indices &= indices - 1;
++			while (status && budget) {
++				int bit = __ffs(status);
++
++				status &= status - 1;
++				budget--;
++				run_irq(index * IRQ_STATUS_BITS + bit);
++			}
++			if (status) {
++				/* Restore unconsumed bits before their summary bit.
++				 * A concurrent publisher only ORs more bits. */
++				__sync_fetch_and_or(&irq_status[index], status);
++				__sync_fetch_and_or(&irq_index_status, BIT(index));
++			}
++		}
++		if (indices)
++			__sync_fetch_and_or(&irq_index_status, indices);
++	}
++	inline_irq_draining = false;
++	if (!READ_ONCE(irq_index_status))
++		return false;
++	/* Re-arm the pump under cpu.lock before this owner drops its lease. */
++	lkl_cpu_inline_irq_rearm();
++	return true;
++}
++
+ void run_irqs(void)
+ {
+ 	unsigned long pending;
+ 
+-	/* Drain IRQs published while earlier pending IRQs are being handled. */
++	if (unlikely(lkl_cpu_inline_irq_enabled())) {
++		(void)run_irqs_bounded(LKL_INLINE_IRQ_BUDGET);
++		return;
++	}
++	/* Preserve the untouched default-off IRQ release behavior. */
+ 	while ((pending = test_and_clear_irq_index_status()))
+ 		for_each_bit(pending, check_irq_status, 0);
+ }
+@@ -150,7 +195,6 @@
+ 	int i;
+ 	int ret = -EBUSY;
+ 
+-	/* 0 is not a valid IRQ */
+ 	for (i = 1; i < NR_IRQS; i++) {
+ 		if (!irqs[i].user) {
+ 			irqs[i].user = user;
+--- a/arch/lkl/kernel/threads.c
++++ b/arch/lkl/kernel/threads.c
+@@ -5,6 +5,7 @@
+ #include <asm/host_ops.h>
+ #include <asm/ext_user_mm.h>
+ #include <asm/ext_user.h>
++#include <asm/ext_task_fibers.h>
+ #include <asm/cpu.h>
+ #include <asm/sched.h>
+ #include <asm/switch_to.h>
+@@ -12,12 +13,14 @@
+ #include "observability_internal.h"
+ 
+ bool lkl_kthread_fibers;
++bool lkl_ext_task_fibers;
+ 
+ /* Called before either the bootstrap carrier or a device can enter LKL. */
+ int lkl_configure_kthread_fibers(const char *cmdline)
+ {
+ 	const char *p = cmdline;
+ 	bool enabled = false;
++	bool external_enabled = false;
+ 
+ 	while (*p) {
+ 		const char *end;
+@@ -30,8 +33,19 @@
+ 		if (end - p == sizeof("lkl_kthread_fibers=1") - 1 &&
+ 		    !memcmp(p, "lkl_kthread_fibers=", sizeof("lkl_kthread_fibers=") - 1))
+ 			enabled = end[-1] == '1';
++		if (end - p == sizeof("lkl_ext_task_fibers=1") - 1 &&
++		    !memcmp(p, "lkl_ext_task_fibers=", sizeof("lkl_ext_task_fibers=") - 1))
++			external_enabled = end[-1] == '1';
+ 		p = end;
+ 	}
++	if (external_enabled && !enabled)
++		return -EINVAL;
++	if (external_enabled && !IS_ENABLED(CONFIG_LKL_EXT_USER))
++		return -EOPNOTSUPP;
++	/* A native user fiber must never accept a child before projection
++	 * callbacks exist. Reject before configuring the host fiber runtime. */
++	if (external_enabled && !lkl_ext_user_projection_registered())
++		return -ENODEV;
+ 	if (enabled && (!lkl_ops->fiber_configure || !lkl_ops->fiber_current))
+ 		return -EOPNOTSUPP;
+ 	if (lkl_ops->fiber_configure) {
+@@ -41,6 +55,7 @@
+ 			return ret;
+ 	}
+ 	lkl_kthread_fibers = enabled;
++	lkl_ext_task_fibers = external_enabled;
+ 	return 0;
+ }
+ 
+@@ -55,6 +70,7 @@
+ 	ti->fiber = NULL;
+ 	ti->tid = 0;
+ 	ti->ext_migration_ticket = NULL;
++	ti->ext_mailbox = NULL;
+ 
+ 	return 0;
+ }
+@@ -92,6 +108,7 @@
+ 
+ static void kill_thread(struct thread_info *ti)
+ {
++	lkl_ext_task_fiber_stack_free(ti);
+ 	if (ti->fiber) {
+ 		lkl_ops->fiber_free(ti->fiber);
+ 		ti->fiber = NULL;
+@@ -216,6 +233,15 @@
+ 		 READ_ONCE(prev->__state) == TASK_DEAD) || ext_user_exit;
+ 	if (ext_user_exit)
+ 		lkl_kobs_syscall_nonreturn(prev);
++	/* A terminal external fiber never returns to an entry escape frame.
++	 * Its successor publishes EXIT only after the outgoing stack is saved. */
++	if (_prev->ext_mailbox && READ_ONCE(prev->__state) == TASK_DEAD) {
++		ext_user_exit = false;
++		jump = false;
++		clear_ti_thread_flag(_prev, TIF_EXT_USER_EXIT_JB);
++		clear_ti_thread_flag(_prev, TIF_EXIT_JB);
++		clear_ti_thread_flag(_prev, TIF_SCHED_JB);
++	}
+ 
+ 	acct_sw_enter = lkl_cpu_acct_tsc();
+ 	acct_sw_exit = 0;
+@@ -245,6 +271,7 @@
+ 		if (_prev->fiber) {
+ 			switch_fiber(_prev->fiber, _next->fiber, NULL);
+ 			lkl_cpu_acct_slice_resume();
++			lkl_ext_task_fiber_switched(abs_prev);
+ 			return abs_prev;
+ 		}
+ 
+@@ -256,6 +283,7 @@
+ 		if (selected != prev)
+ 			lkl_ops->sem_down(_prev->sched_sem);
+ 		lkl_cpu_acct_slice_resume();
++		lkl_ext_task_fiber_switched(abs_prev);
+ 		if (_prev->dead) {
+ 			kasan_unpoison_stack();
+ 			lkl_ops->thread_exit();
+@@ -268,6 +296,7 @@
+ 		if (lkl_ops->fiber_home() == next) {
+ 			switch_fiber(_prev->fiber, NULL, next);
+ 			lkl_cpu_acct_slice_resume();
++			lkl_ext_task_fiber_switched(abs_prev);
+ 			return abs_prev;
+ 		}
+ 		/*
+@@ -277,6 +306,7 @@
+ 		 */
+ 		switch_fiber_unchecked(_prev->fiber, NULL, next);
+ 		lkl_cpu_acct_slice_resume();
++		lkl_ext_task_fiber_switched(abs_prev);
+ 		return abs_prev;
+ 	}
+ 
+@@ -297,6 +327,7 @@
+ 		lkl_ops->jmp_buf_longjmp(&_prev_jb, 1);
+ 	lkl_ops->sem_down(_prev->sched_sem);
+ 	lkl_cpu_acct_slice_resume();
++	lkl_ext_task_fiber_switched(abs_prev);
+ 
+ 	if (_prev->dead) {
+ 		kasan_unpoison_stack();
+@@ -386,6 +417,7 @@
+ 	acct_bind = false;
+ 	if (entry)
+ 		task->thread.acct_key = LKL_CPU_ACCT_KEY_BIND + 1;
++	lkl_ext_task_fiber_switched(abs_prev);
+ 	schedule_tail(abs_prev);
+ 	acct_switch.count[path]++;
+ 	acct_switch.wake_tsc[path] += woke - start;
+@@ -416,6 +448,7 @@
+ 	lkl_ops->sem_down(ti->sched_sem);
+ 	lkl_cpu_acct_slice_resume();
+ 	kfree(tba);
++	lkl_ext_task_fiber_switched(abs_prev);
+ 	if (ti->prev_sched)
+ 		schedule_tail(ti->prev_sched);
+ 
+@@ -433,6 +466,7 @@
+ 	/* Unlike a native bootstrap, selection has already scheduled this task. */
+ 	lkl_cpu_acct_slice_resume();
+ 	kfree(tba);
++	lkl_ext_task_fiber_switched(ti->prev_sched);
+ 	schedule_tail(ti->prev_sched);
+ 	f(arg);
+ 	do_exit(0);
+--- /dev/null
++++ b/tools/lkl/include/lkl_ext_task_fibers.h
+@@ -0,0 +1,124 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++#ifndef _LKL_EXT_TASK_FIBERS_H
++#define _LKL_EXT_TASK_FIBERS_H
++#include <lkl_ext_user.h>
++
++/* Default-off experimental asynchronous entry. Requires lkl_kthread_fibers=1.
++ * Enable only after the native initializer has finished with the task. Current
++ * implementation qualifies kernel entry offline, not runner transport cutover.
++ * The handle remains owned by the caller until all accepted work is polled.
++ * submit never executes a Linux task. poll returns -EAGAIN until completion;
++ * one submission/poller per handle, monotonically increasing generations.
++ * A prepared child rejects submit with -EAGAIN until successful lifecycle commit
++ * finishes the authoritative CHILD_SETTID store. Native bind/exit-commit escape
++ * APIs cannot own a migrated task; use typed EXIT_NATIVE/GROUP_EXIT_NATIVE
++ * after its native endpoint is stopped and retired, or its real exit syscall. */
++enum lkl_ext_task_operation {
++	LKL_EXT_TASK_SYSCALL = 1,
++	LKL_EXT_TASK_RESUME,
++	LKL_EXT_TASK_FAULT,
++	LKL_EXT_TASK_EXEC,
++	LKL_EXT_TASK_ACK,
++	LKL_EXT_TASK_PREPARE_HALT,
++	LKL_EXT_TASK_FETCH,
++	LKL_EXT_TASK_PROJECT_PAGE,
++	LKL_EXT_TASK_FAULT_RETRY,
++	LKL_EXT_TASK_PRECOMMIT_CHILD_IMAGE,
++	LKL_EXT_TASK_ATTACH_VMSPACE,
++	LKL_EXT_TASK_RESERVE_NATIVE,
++	LKL_EXT_TASK_RELEASE_NATIVE,
++	LKL_EXT_TASK_STACK_WINDOW,
++	LKL_EXT_TASK_SET_XSTATE,
++	LKL_EXT_TASK_GET_XSTATE,
++	LKL_EXT_TASK_RESERVE_TRANSLATION,
++	LKL_EXT_TASK_FLUSH_PROJECTION,
++	LKL_EXT_TASK_RELEASE_TRANSLATION,
++	LKL_EXT_TASK_VFORK_COMPLETE,
++	LKL_EXT_TASK_CANCEL_PREPARED,
++	LKL_EXT_TASK_REAP_PREPARED,
++	LKL_EXT_TASK_EXIT_NATIVE,
++	LKL_EXT_TASK_GROUP_EXIT_NATIVE,
++	LKL_EXT_TASK_QUEUE_SIGNAL,
++	LKL_EXT_TASK_COPY_FROM_TASK,
++	LKL_EXT_TASK_PAGE_FAULT,
++	LKL_EXT_TASK_AUTHORIZE_REHOME,
++	LKL_EXT_TASK_RESERVE_PREPARED_RANGE,
++	LKL_EXT_TASK_SEAL_PREPARED_IMAGE,
++	LKL_EXT_TASK_RESERVE_FOREIGN,
++	LKL_EXT_TASK_REAP_CHILD,
++	LKL_EXT_TASK_RELEASE_MM,
++	LKL_EXT_TASK_FLUSH_RELEASES,
++};
++#define LKL_EXT_TASK_FETCH_CAPACITY 8192U
++#define LKL_EXT_TASK_COPY_CAPACITY (456U + LKL_EXT_USER_XSAVE_MAX_SIZE + 4U)
++#define LKL_EXT_TASK_TRANSLATION_METADATA 1U
++#define LKL_EXT_TASK_PREPARED_RANGE_FOREIGN 1U
++/* Matches the established lkl_external_siginfo ABI, without depending on
++ * the native-only host task header in Linux's internal build. */
++struct lkl_ext_task_signal_info {
++	int32_t signo, error, code;
++	uint32_t pid, uid;
++	int32_t status, value;
++	uint64_t address;
++};
++struct lkl_ext_task_request {
++	uint64_t generation;
++	uint32_t operation, action;
++	struct lkl_ext_user_regs regs;
++	struct lkl_ext_user_stop_fault fault;
++	uint64_t address;
++	uint32_t fetch_capacity;
++	uint64_t length, mm_id, grant_generation, image_generation, stack_pointer;
++	struct lkl_external_task *child;
++	void *vmspace;
++	uint32_t flags;
++	int32_t terminal_wait_status;
++	struct lkl_ext_task_signal_info signal_info;
++	char path[256];
++	struct lkl_ext_user_xstate xstate;
++};
++struct lkl_ext_task_completion {
++	uint64_t generation;
++	int64_t action;
++	struct lkl_ext_user_regs regs;
++	struct lkl_ext_user_signal_events signals;
++	int32_t projection_pending;
++	struct lkl_ext_user_lifecycle lifecycle;
++	struct {
++		uint64_t mm_id, address, length, grant_generation;
++		uint64_t populated_floor, image_generation;
++		uint8_t instruction;
++	} transaction;
++	/* FETCH and COPY_FROM_TASK reuse the xstate payload's otherwise unused
++	 * storage. The decoder consumes only bytes[0..copied). */
++	union {
++		struct lkl_ext_user_xstate xstate;
++		struct {
++			uint64_t copied;
++			uint8_t bytes[LKL_EXT_TASK_COPY_CAPACITY];
++		} fetch;
++	};
++};
++int lkl_ext_task_fiber_enable(struct lkl_external_task *);
++/* Notifies after DONE publication, including terminal exit. The callback
++ * must only enqueue a host wake; it runs while LKL owns the CPU lease.
++ * Clear before releasing the callback's opaque object. */
++int lkl_ext_task_fiber_set_completion_notifier(struct lkl_external_task *,
++					      void (*notifier)(void *),
++					      void *opaque);
++int lkl_ext_task_submit(struct lkl_external_task *,
++			const struct lkl_ext_task_request *);
++/* Offline-only owner-inline dispatch. DONE supplies a completion; a blocked
++ * or still-queued task returns -EINPROGRESS with its mailbox retained. The
++ * service_due output is set under the lease before release when Linux runnable
++ * work requires an owner wake; it never implies a completed mailbox. */
++int lkl_ext_task_submit_inline(struct lkl_external_task *,
++			       const struct lkl_ext_task_request *,
++			       struct lkl_ext_task_completion *, int *service_due);
++/* Service one scheduler opportunity from the same native event owner.
++ * The caller arms a later native timer when service_due remains set; it must
++ * not loop or spin on a reselected management task. */
++int lkl_ext_task_service_inline(int *service_due);
++int lkl_ext_task_poll(struct lkl_external_task *,
++		      struct lkl_ext_task_completion *);
++#endif

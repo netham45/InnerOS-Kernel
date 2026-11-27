@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000230 Mon Sep 17 00:00:00 2001
+From: Nathan Ladwig <netham45@gmail.com>
+Date: Tue, 27 Oct 2026 00:00:00 +0000
+Subject: [PATCH] lkl: revoke executable projections without walking notifier VMAs
+
+File rmap migration and truncate call MMU notifiers without mmap_lock.
+find_vma() in the range-start notifier therefore violates its locking
+contract (and may traverse a concurrently changing maple tree). Do not
+acquire mmap_lock here either: unmap and mprotect already own it for write.
+
+The notifier range is sufficient to synchronously revoke the projection.
+Mark its contents potentially executable: the host's mm-scoped projection
+barrier retires any translations covering the interval before the native
+mapping is revoked. This deliberately over-invalidates translations for
+non-executable ranges rather than looking up a VMA without a lock. Ordinary
+per-PTE downgrades still use their exact executable flag and the same
+synchronous barrier.
+---
+ arch/lkl/kernel/ext_user/mm.c | 15 +++++----------
+ 1 file changed, 5 insertions(+), 10 deletions(-)
+
+diff --git a/arch/lkl/kernel/ext_user/mm.c b/arch/lkl/kernel/ext_user/mm.c
+--- a/arch/lkl/kernel/ext_user/mm.c
++++ b/arch/lkl/kernel/ext_user/mm.c
+@@ -1497,19 +1497,6 @@ static bool lkl_ext_user_range_preserves_frames(
+ 		range->event == MMU_NOTIFY_SOFT_DIRTY;
+ }
+ 
+-static bool lkl_ext_user_range_executable(struct mm_struct *mm,
+-					  unsigned long start, unsigned long end)
+-{
+-	struct vm_area_struct *vma;
+-
+-	while (start < end && (vma = find_vma(mm, start))) {
+-		if (vma->vm_start < end && (vma->vm_flags & VM_EXEC))
+-			return true;
+-		start = vma->vm_end;
+-	}
+-	return false;
+-}
+-
+ static int lkl_ext_user_invalidate_notifier(struct mmu_notifier *mn,
+ 	const struct mmu_notifier_range *range)
+ {
+@@ -1533,11 +1520,13 @@ static int lkl_ext_user_invalidate_notifier(struct mmu_notifier *mn,
+ 	error = lkl_ext_user_flush_mm(range->mm);
+ 	if (error || lkl_ext_user_range_preserves_frames(range))
+ 		return error;
++	/* rmap migration may call us without mmap_lock. The native projection
++	 * must be revoked before PTE mutation; conservatively retire code too.
++	 */
+ 	operation = (struct lkl_ext_user_projection) {
+ 		.kind = LKL_EXT_USER_PROJECT_UNMAP,
+ 		.flags = LKL_EXT_USER_PROJECT_INVALIDATION_OPEN |
+-			(lkl_ext_user_range_executable(range->mm, start, end) ?
+-			 LKL_EXT_USER_PROJECT_EXEC_CONTENT : 0),
++			LKL_EXT_USER_PROJECT_EXEC_CONTENT,
+ 		.address = start,
+ 		.length = end - start,
+ 	};
+-- 
+2.51.0

@@ -1,0 +1,129 @@
+diff --git a/arch/lkl/include/asm/cpu_acct.h b/arch/lkl/include/asm/cpu_acct.h
+index 560e2be..03af220 100644
+--- a/arch/lkl/include/asm/cpu_acct.h
++++ b/arch/lkl/include/asm/cpu_acct.h
+@@ -351,9 +351,16 @@ enum lkl_cpu_acct_phase {
+ 	LKL_CPU_ACCT_PH_ATT_BEGIN,	/* attach_vmspace: lease acquire wait */
+ 	LKL_CPU_ACCT_PH_ATT_NOTIFIER,	/* mmu_notifier_get (mm_take_all_locks) */
+ 	LKL_CPU_ACCT_PH_ATT_STACK,	/* lkl_ext_user_prepare_initial_stack */
++	/* inside lkl_ext_user_fault_block, anonymous (patch 0337) */
++	LKL_CPU_ACCT_PH_FB_PREP,	/* anon_prepare + pte_alloc */
++	LKL_CPU_ACCT_PH_FB_BLOCK,	/* lkl_ext_user_block_prepare incl. rehome/stale
++					 * retries (aux 1: a rehome/stale path ran) */
++	LKL_CPU_ACCT_PH_FB_CLEAR,	/* folio_lock + pte lock + clear_user_highpage */
++	LKL_CPU_ACCT_PH_FB_CHARGE,	/* memcg charge + throttle */
++	LKL_CPU_ACCT_PH_FB_COMMIT,	/* pte lock .. block_commit/rmap/lru/set_ptes */
+ 	LKL_CPU_ACCT_PH_COUNT
+ };
+-#define LKL_CPU_ACCT_PH_SLOTS 96
++#define LKL_CPU_ACCT_PH_SLOTS 104
+ struct lkl_cpu_acct_phases {
+ 	u64 version;
+ 	u64 count[LKL_CPU_ACCT_PH_SLOTS];
+diff --git a/mm/memory.c b/mm/memory.c
+index 74ff2b7..41d0996 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -5988,6 +5988,8 @@ static vm_fault_t lkl_ext_user_fault_block(struct vm_fault *vmf,
+ 	vm_fault_t ret = 0;
+ 	bool first, installed = false;
+ 	pte_t entry;
++	u64 acct_t = 0;
++	bool acct_rehome = false;
+ 
+ 	*handled = false;
+ 	if (!lkl_ext_user_anon_quartets(mm) ||
+@@ -6012,16 +6014,25 @@ static vm_fault_t lkl_ext_user_fault_block(struct vm_fault *vmf,
+ 		if (ret)
+ 			return ret;
+ 	}
++	if (!file)
++		acct_t = lkl_cpu_acct_tsc();
+ 	ret = vmf_anon_prepare(vmf);
+ 	if (ret)
+ 		return ret;
+ 	if (pte_alloc(mm, vmf->pmd))
+ 		return VM_FAULT_OOM;
++	if (acct_t) {
++		u64 now = lkl_cpu_acct_tsc();
++
++		lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_FB_PREP, now - acct_t, 0);
++		acct_t = now;
++	}
+ 
+ 	block = lkl_ext_user_block_prepare(mm, addr, &page, false, false);
+ 	if (IS_ERR(block) && PTR_ERR(block) == -EOPNOTSUPP) {
+ 		int error;
+ 
++		acct_rehome = true;
+ 		/* A notifier may have to wait for another native task to park.
+ 		 * Return to the driver first so PARK runs without the CPU lease.
+ 		 */
+@@ -6076,6 +6087,13 @@ static vm_fault_t lkl_ext_user_fault_block(struct vm_fault *vmf,
+ 			return VM_FAULT_SIGBUS;
+ 		}
+ 	}
++	if (acct_t) {
++		u64 now = lkl_cpu_acct_tsc();
++
++		lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_FB_BLOCK, now - acct_t, 0,
++					acct_rehome);
++		acct_t = now;
++	}
+ 	folio = page_folio(page);
+ 	folio_lock(folio);
+ 	vmf->pte = pte_offset_map_lock(mm, vmf->pmd, addr, &vmf->ptl);
+@@ -6095,6 +6113,12 @@ static vm_fault_t lkl_ext_user_fault_block(struct vm_fault *vmf,
+ 	 * frame previously belonged to a different (now unmapped) file/VMA.
+ 	 */
+ 	clear_user_highpage(page, addr);
++	if (acct_t) {
++		u64 now = lkl_cpu_acct_tsc();
++
++		lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_FB_CLEAR, now - acct_t, 0);
++		acct_t = now;
++	}
+ 	if (file) {
+ 		struct vm_fault source = *vmf;
+ 		struct folio *source_folio;
+@@ -6141,6 +6165,12 @@ static vm_fault_t lkl_ext_user_fault_block(struct vm_fault *vmf,
+ 		}
+ 		folio_throttle_swaprate(folio, GFP_KERNEL);
+ 	}
++	if (acct_t) {
++		u64 now = lkl_cpu_acct_tsc();
++
++		lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_FB_CHARGE, now - acct_t, 0);
++		acct_t = now;
++	}
+ 	__folio_mark_uptodate(folio);
+ 	{
+ 		vm_fault_t stable = check_stable_address_space(mm);
+@@ -6201,6 +6231,9 @@ unlock_page:
+ 		lkl_ext_user_block_unlock(block);
+ 	else
+ 		lkl_ext_user_block_abort(block);
++	if (acct_t)
++		lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_FB_COMMIT,
++				    lkl_cpu_acct_tsc() - acct_t, 0);
+ 	return ret;
+ }
+ #endif
+diff --git a/tools/lkl/include/lkl_ext_user.h b/tools/lkl/include/lkl_ext_user.h
+index ba28a57..9db4661 100644
+--- a/tools/lkl/include/lkl_ext_user.h
++++ b/tools/lkl/include/lkl_ext_user.h
+@@ -451,10 +451,12 @@ int lkl_cpu_acct_holdhist_snapshot(struct lkl_cpu_acct_holdhist *out);
+  * 84 exec_tables 85 exec_finish 86 exit_tail 87 exit_reacq 88 exit_post
+  * 89 reap_release (fork/exec/exit route stamps; 0334)
+  * 90 att_begin 91 att_notifier 92 att_stack (attach_vmspace; 0336)
++ * 93 fb_prep 94 fb_block 95 fb_clear 96 fb_charge 97 fb_commit (stages inside
++ * lkl_ext_user_fault_block for anonymous memory; 0337)
+  * (0314/0318: native page-fault, clone and page-cache fault stages).  Host ops (12..16) are
+  * synchronous host calls made with the lease held.
+  */
+-#define LKL_CPU_ACCT_PH_SLOTS 96
++#define LKL_CPU_ACCT_PH_SLOTS 104
+ struct lkl_cpu_acct_phases {
+ 	uint64_t version;	/* 1 */
+ 	uint64_t count[LKL_CPU_ACCT_PH_SLOTS];
