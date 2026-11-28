@@ -1,10 +1,5 @@
-/*
- * dev_net.c - virtio-net "discard" device (K1).  The I/O layer of LKL's
- * packet netdev (src/lkl/netdev.c: bounded RX slot queue + transmit callback)
- * is replaced by nothing: every transmitted frame is completed and dropped,
- * and the RX queue never delivers (its buffers stay with the device).  The
- * real host-socket backend (K5) will replace the two queue handlers.
- */
+/* Virtio-net link with a virtual router for DHCP, gateway ARP and ICMP.
+ * Guest stream/datagram sockets use the separate host-socket bridge. */
 #include "dev_internal.h"
 #include "dev_net_nic.h"
 #include "lkl_ft.h"
@@ -26,8 +21,7 @@ struct dev_net {
     struct dev_vdev dev;
     u8 config[NET_CONFIG_LEN];
     struct dev_net *next_net;
-    /* the NAT variant (lkl_dev_net_add_nat): RX buffers the guest posted (held until a reply frame exists) and the replies waiting for a buffer */
-    int nat;
+    /* Guest RX buffers held until a reply frame is available. */
     void *lock;                         /* lkl_host_hlock: held list, FIFO, flags */
     struct dev_vreq *held_head, *held_tail;
     u8 fifo[NET_RX_FIFO][LKL_NIC_MAX_FRAME];
@@ -45,36 +39,6 @@ net_check_features(struct dev_vdev *dev)
 {
     return (dev->driver_features & ~dev->device_features) == 0 ? 0 : -LKL_EINVAL;
 }
-
-static int
-net_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
-{
-    lkl_u64 ft0 = lkl_ft_tsc();
-
-    (void)dev;
-    if (q == NET_QUEUE_RX)
-        return -1;                      /* nothing to deliver: keep the buffer */
-    if (req->total_len > NET_HDR_LEN) {
-        DEV_ATOMIC_ADD(&dev_stats.net_tx_packets, 1);
-        DEV_ATOMIC_ADD(&dev_stats.net_tx_bytes, req->total_len - NET_HDR_LEN);
-    }
-    dev_virtio_req_complete(req, 0);
-    LKL_FT_END("net.tx", ft0);
-    return 0;
-}
-
-static const struct dev_vdev_ops net_vdev_ops = {
-    .check_features = net_check_features,
-    .enqueue = net_enqueue,
-};
-
-static void
-net_release(struct dev_vdev *dev)
-{
-    dev_free(dev);                      /* dev is the first member of struct dev_net */
-}
-
-/* ---- the NAT variant: a virtual router answering ARP / DHCP / ICMP (core/dev/dev_net_nic.c), RX buffers held like virtio-input's ---------------------------------- */
 
 /* One reply frame (no virtio_net_hdr) into a held RX buffer chain: the 12-byte header (num_buffers 1) then the frame, scattered over the writable descriptors. */
 static int
@@ -310,8 +274,7 @@ static const struct dev_vdev_ops net_nat_ops = {
     .reset = net_nat_reset,
 };
 
-/* The guest NIC of a target whose guests get their network from host sockets (LKL_TARGET_NET_NAT): a virtio-net device with a virtual router behind it
- * (DHCP lease of `guest_ipv4`, default 10.0.2.15; gateway 10.0.2.2; resolvers 1.1.1.1 / 8.8.8.8).  `guest_ipv4` may be NULL. */
+/* `guest_ipv4` may be NULL to lease the default address. */
 int
 lkl_dev_net_add_nat(const lkl_u8 *guest_ipv4, int *id_out)
 {
@@ -328,7 +291,6 @@ lkl_dev_net_add_nat(const lkl_u8 *guest_ipv4, int *id_out)
         dev_free(n);
         return LKL_ENOMEM;
     }
-    n->nat = 1;
     lkl_nic_cfg_default(&n->cfg, guest_ipv4);
     n->dev.device_id = DEV_VIRTIO_ID_NET;
     n->dev.device_features = 1ull << VIRTIO_NET_F_MAC;
@@ -352,39 +314,6 @@ lkl_dev_net_add_nat(const lkl_u8 *guest_ipv4, int *id_out)
 #if LKL_TARGET_NET_ICMP
     lkl_net_icmp_sink(net_icmp_sink, n);
 #endif
-    return 0;
-}
-
-int
-lkl_dev_net_add_discard(int *id_out)
-{
-    struct dev_net *n;
-    int err;
-
-    if (dev_ki == NULL)
-        return LKL_EINVAL;
-    n = dev_alloc(sizeof(*n));
-    if (n == NULL)
-        return LKL_ENOMEM;
-    n->dev.device_id = DEV_VIRTIO_ID_NET;
-    n->dev.device_features = 1ull << VIRTIO_NET_F_MAC;
-    n->dev.config_data = n->config;
-    n->dev.config_len = NET_CONFIG_LEN;
-    n->dev.ops = &net_vdev_ops;
-    n->dev.async = 0;
-    n->dev.release = net_release;
-    n->config[0] = 0x02;                /* locally administered, unicast */
-    n->config[1] = 0x4c; n->config[2] = 0x4b; n->config[3] = 0x4c;  /* "LKL" */
-    n->config[4] = 0x00; n->config[5] = 0x01;
-    err = dev_virtio_setup(&n->dev, 2, 128);
-    if (err != 0) {
-        dev_free(n);
-        return err;
-    }
-    n->next_net = net_list;
-    net_list = n;
-    if (id_out != NULL)
-        *id_out = (int)n->dev.mmio_id;
     return 0;
 }
 

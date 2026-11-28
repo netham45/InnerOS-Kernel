@@ -103,8 +103,9 @@ static const char *env_str(const char *name, const char *def)
 }
 
 #define RECIPE_CMDLINE_MAX 766
+/* tty0 backs /dev/console; ttyLKL0 still forwards printk to the core ring. */
 static const char base_cmdline[] =
-    "loglevel=7 printk.devkmsg=on vkms.disable=1 snd_aloop.enable=0 console=tty0 console=ttyLKL0";
+    "loglevel=7 printk.devkmsg=on vkms.disable=1 snd_aloop.enable=0 console=ttyLKL0 console=tty0";
 
 struct session_config {
     struct {

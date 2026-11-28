@@ -68,7 +68,6 @@
 #define LKL_TARGET_GPU_CURSOR_LANE 1                 /* a cursorq request is served before the queued control jobs (it depends on none of them), at most 16 in a row (docs/PS5_GPU_LANES.md) */
 #define LKL_TARGET_GPU_COALESCE 8                    /* up to this many consecutive queued SUBMIT_3D streams of one virgl context go out as ONE SUBMIT_CMD2 (docs/PS5_GPU_COALESCE.md): the gpud submit path costs ~1.3 ms per submit, a frame has 20-40; 0/1 = one submit per stream */
 #define LKL_TARGET_GPU_ASYNC_STATUS 1                /* a virgl submit does not block the gpu worker in the ordered SUBMIT_STATUS reply (docs/PS5_GPU_ASYNC_STATUS.md); the FreeBSD tier keeps the blocking wait */
-#define LKL_TARGET_NET_NAT 1                       /* the guest NIC answers DHCP/ARP/ICMP (core/dev/dev_net_nic.c) so stock NetworkManager/systemd-networkd configure it; FreeBSD guests are configured statically (the discard NIC) */
 #define LKL_TARGET_STATS_PERIOD_NS 15000000000ull    /* a counters-only `ps5: stats` ring line every 15 s from the guest's tick programming (host_timer.c; the m3ay slowness analysis had no time series) */
 /* -DLKL_GPU_TIMELINE=1 (default off, PS5 only): per-frame scanout timeline ring lines for 300-frame windows (core/target/ps5/ps5_gtl.c, docs/PS5_FIRST_CORE_RUN.md) */
 #ifndef LKL_GPU_TIMELINE
@@ -131,7 +130,6 @@
 #define LKL_TARGET_GUEST_POINTER 0
 #endif
 #define LKL_TARGET_STATS_PERIOD_NS 0ull
-#define LKL_TARGET_NET_NAT 0
 #ifndef LKL_TARGET_BLK_WB_BYTES
 #define LKL_TARGET_BLK_WB_BYTES 0u                  /* write-through (the FreeBSD tiers' behaviour is unchanged) */
 #endif
@@ -225,7 +223,7 @@
 #endif
 #define LKL_TARGET_GPU_PIPE (LKL_GPU_PIPE != 0)
 
-/* -DLKL_TARGET_NET_ICMP=1 (default OFF, any target with LKL_TARGET_NET_NAT): the guest NIC's virtual router forwards an ICMP echo request to a host beyond the gateway through ONE host raw ICMP socket
+/* -DLKL_TARGET_NET_ICMP=1 (default OFF): the guest NIC's virtual router forwards an ICMP echo request to a host beyond the gateway through ONE host raw ICMP socket
  * (kern_socket(AF_INET, SOCK_RAW, IPPROTO_ICMP), core/net/net_icmp.inc) and hands the matching echo reply back through the RX queue; without it only the gateway answers a ping (dev_net_nic.c).  If the
  * host refuses the raw socket (PS5: unknown) the proxy fails soft: a counter and the errno, no retry, the guest sees the same timeout as without the knob.  Counters: the `ps5: stats: net-icmp` lines. */
 #ifndef LKL_TARGET_NET_ICMP

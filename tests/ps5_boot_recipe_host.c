@@ -70,7 +70,7 @@ static void test_session_config(const char *dir, const char *img)
     FILE *f;
     uint64_t ram_bytes;
     static const char compat_cmdline[] =
-        "loglevel=7 printk.devkmsg=on vkms.disable=1 snd_aloop.enable=0 console=tty0 console=ttyLKL0";
+        "loglevel=7 printk.devkmsg=on vkms.disable=1 snd_aloop.enable=0 console=ttyLKL0 console=tty0";
 
     snprintf(cfg, sizeof(cfg), "%s/session.cfg", dir);
     snprintf(pulse, sizeof(pulse), "%s/pulse", dir);
@@ -220,7 +220,7 @@ int main(void)
     assert(!strcmp(boot_seen.root_opts, "subvol=root,compress=zstd:1"));
     assert(!strcmp(init_seen, "/sbin/init") &&
            !strcmp(cmdline_seen, "loglevel=7 printk.devkmsg=on vkms.disable=1 "
-                                 "snd_aloop.enable=0 console=tty0 console=ttyLKL0"));
+                                 "snd_aloop.enable=0 console=ttyLKL0 console=tty0"));
     assert(boot_seen.netdev == 1 && boot_seen.netdev_ipv4[0] == 10 &&
            boot_seen.netdev_ipv4[1] == 0 && boot_seen.netdev_ipv4[2] == 2 &&
            boot_seen.netdev_ipv4[3] == 15 && boot_seen.nfwd == 0);

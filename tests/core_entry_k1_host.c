@@ -412,7 +412,7 @@ void lkl_mm_stats(struct lkl_mm_stats *o) { memset(o, 0, sizeof(*o)); o->vmproj_
 static int m_net_init_err, m_net_fini_busy;
 static unsigned m_net_live, m_net_nfwd;
 static int m_dnet_err;
-int lkl_dev_net_add_discard(int *id) { (void)id; T("dnet"); return m_dnet_err; }
+int lkl_dev_net_add_nat(const lkl_u8 *ip, int *id) { (void)ip; (void)id; T("dnet"); return m_dnet_err; }
 int lkl_dev_gpu_add(const struct lkl_gpu_cfg *cfg, int *id) { (void)cfg; (void)id; T("dgpu"); return 0; }
 /* core/bridge window: BOOT raises its wired-byte budget to an explicit gpu region after lkl_dev_gpu_add (not a traced event; no K1 scenario sets a region) */
 static lkl_u64 m_win_budget;

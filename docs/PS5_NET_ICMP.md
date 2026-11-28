@@ -59,6 +59,6 @@ Reading: `state=2 errno=1` = the PS5 refused the raw socket (EPERM), the proxy c
 * `python3 tests/core_net_host.py [--icmp 0|1] [--tsan]` - the lkl-net side against a mock FreeBSD socket layer: round trip, matching, expiry, table full, ring full, socket refused (no storm, recovery), send error,
   teardown with the socket open and under DEAD, sink withdrawal while running; `--icmp 0` asserts the knob-off build carries no proxy symbols.
 * `python3 tests/core_net_icmp_mutants.py` - 32 failing mutants, each killed by a named check.
-* `python3 scripts/core-icmp.py on|off --blob BLOB --slot N --tier 11|14` - FreeBSD slot VM (blob built with `LKL_TARGET_NET_NAT=1`, and `LKL_TARGET_NET_ICMP=1` for `on`): a Linux fixture
+* `python3 scripts/core-icmp.py on|off --blob BLOB --slot N --tier 11|14` - FreeBSD slot VM (blob built with `LKL_TARGET_NET_ICMP=1` for `on`): a Linux fixture
   (`fixtures/icmp_proxy_probe.c`) pings a lo0 alias of the VM through the proxy (`on`: 3 echoes + a 1472-byte one answered, counters `req=4 sent=4 rep=4 ttl=1`) and times out without it (`off`: gateway answered, target not).
   A host of the guest's own /24 never produces an echo frame (the router answers ARP for the gateway only), so `drop_dst` stays 0 there; it counts a guest that routes such an address to the gateway.

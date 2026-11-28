@@ -1,5 +1,5 @@
 /*
- * dev_net_nic.h - the "virtual router" of the guest's virtio-net device (core/dev/dev_net.c, LKL_TARGET_NET_NAT).
+ * dev_net_nic.h - the virtual router of the guest's virtio-net device (core/dev/dev_net.c).
  *
  * The guest's sockets never use the NIC (every AF_INET/AF_INET6 stream and datagram socket is a host socket, core/net/net_sock.c), so the NIC only has to look like a
  * configured link to stock network management: NetworkManager / systemd-networkd / dhclient must obtain an address, a default route and DNS servers by DHCP, find the

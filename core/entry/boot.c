@@ -1151,9 +1151,8 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
             goto early_teardown;
     }
     if (bargs.netdev == 1) {
-        /* The guest needs a link to configure (netplan/networkd bring up eth0 from the seed): a virtio-net device that only
-         * carries the link (frames are dropped).  TCP/UDP/DNS leave the guest through the host-socket bridge, not the NIC. */
-        e = LKL_TARGET_NET_NAT ? lkl_dev_net_add_nat(bargs.netdev_ipv4, (int *)0) : lkl_dev_net_add_discard((int *)0);
+        /* Give stock network managers a DHCP lease. TCP/UDP/DNS leave the guest through the host-socket bridge, not the NIC. */
+        e = lkl_dev_net_add_nat(bargs.netdev_ipv4, (int *)0);
         if (e)
             goto early_teardown;
         *step = 9;                      /* lkl_net_init */

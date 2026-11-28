@@ -56,10 +56,7 @@ void lkl_dev_fini(void);
  * the virtio-mmio index (cmdline order). */
 int  lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, int *id_out);
 
-/* A virtio-net device whose TX path discards every frame (completing it) and
- * whose RX queue never delivers.  Counters in lkl_dev_stats. */
-int  lkl_dev_net_add_discard(int *id_out);
-/* The NAT variant (LKL_TARGET_NET_NAT, core/dev/dev_net_nic.c): a virtio-net device with a virtual router that answers ARP for the gateway, DHCP (lease of `guest_ipv4`, NULL or
+/* Virtio-net with a virtual router (core/dev/dev_net_nic.c) that answers ARP for the gateway, DHCP (lease of `guest_ipv4`, NULL or
  * 0.0.0.0 = 10.0.2.15; router 10.0.2.2; DNS 1.1.1.1 / 8.8.8.8) and ICMP echo to the gateway through the RX queue.  Guest sockets use host sockets (core/net/net_sock.c); the NIC
  * only has to make stock network management configure a link. */
 int  lkl_dev_net_add_nat(const lkl_u8 *guest_ipv4, int *id_out);

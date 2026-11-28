@@ -34,6 +34,14 @@ Never commit the key. Guests contain `/usr/src/sys`
 from their exact release, plus the base compiler and rsync. Python is not
 required inside the guest.
 
+For a direct ext4 root, pass `lklctl boot --root-disk 0 --root-fstype ext4
+--disk-rw root.img --disk-rw swap.img --disk-swap` (plus the usual init and
+RAM options). `--disk-swap` flags the preceding disk for initialization as
+swap before PID 1; preallocate it and expect its existing contents to be
+overwritten. No fstab entry is needed. After extending the root image file,
+put `--disk-grow` immediately after `--disk-rw root.img` to grow the mounted
+filesystem at BOOT.
+
 `up` creates a fresh overlay, boots and waits for SSH. An already running
 matching tier, CPU model and forward set is left running. A stopped overlay
 must be explicitly `reset` before another `up`; `down` preserves it for
@@ -649,6 +657,12 @@ python3 scripts/kvm-kmod.py up --slot 6 --tier 14 --forward 2362:2223
 python3 scripts/core-k5.py network-package --slot 6 --tier 14 \
   --blob build/k5/core/lkl-core.bin --output artifacts/core-k5-network-14.jsonl
 ```
+
+With `--netdev`, FreeBSD-target builds expose the same DHCP/ARP virtual
+router as PS5: the default lease is `10.0.2.15`, the gateway is `10.0.2.2`,
+and the DHCP DNS servers are `1.1.1.1` and `8.8.8.8`. Stock installer guests
+can bring their link online without a cloud-init network seed; TCP and UDP
+still use the FreeBSD host-socket bridge.
 
 Each `NETWORK_PACKAGE_STATUS` record starts on its own line, including after
 partial command output; wget uses non-verbose output rather than a progress

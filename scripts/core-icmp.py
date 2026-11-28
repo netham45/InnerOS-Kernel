@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """VM-tier gate of the guest ICMP echo proxy (LKL_TARGET_NET_ICMP; core/net/net_icmp.inc, core/dev/dev_net.c): a root process in the guest pings a host beyond the NAT NIC's router.
 
-    core-icmp.py on  --blob BLOB [--slot N] [--tier 11|14]    blob built with LKL_TARGET_NET_NAT=1 LKL_TARGET_NET_ICMP=1: every echo to the target is answered
+    core-icmp.py on  --blob BLOB [--slot N] [--tier 11|14]    blob built with LKL_TARGET_NET_ICMP=1: every echo to the target is answered
     core-icmp.py off --blob BLOB [--slot N] [--tier 11|14]    the same blob with the knob off (the behaviour before the proxy): the gateway answers, the target times out
 
 The slot VM gets an address on its lo0 (10.99.0.1: not in the guest's 10.0.2.0/24, answered by the FreeBSD stack itself); the guest is booted with the NAT NIC (`boot --netdev`) and the Linux
