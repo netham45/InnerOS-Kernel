@@ -204,6 +204,17 @@ Why callbacks still run within one tick and no grace period can stall:
 - Effects on others: memory freed by `call_rcu`/`kfree_rcu` is returned up to 10 ms later under continuous load (bounded); a task blocked in `rcu_barrier`/`synchronize_rcu_expedited-like` waits at most one tick instead of one ksoftirqd round trip; nothing waits on the batching itself.
 - Not covered by a host test (kernel code; the VM gate is KvmOps'); the console evidence to bank: `ps5: sirq` RCU n/ms, ksoftirqd/0 voluntary switches/s in the idle census, `bind mid kthread`, and the `rcu` stall warnings (none expected: any `rcu_sched detected stall` in the guest console is a regression).
 
+Later NOHZ fix (kernel-lkl): the existing `arch_cpu_idle()` wake is after
+`tick_nohz_idle_stop_tick()`, so it cannot prevent a pending-mask warning when
+TINY_RCU raises RCU_SOFTIRQ during the final task-to-idle schedule. The
+LKL-only scheduler path now drains pending softirqs after releasing the
+runqueue lock and before returning to the idle loop; this applies regardless
+of the `LKL_RCU_NOWAKE` setting. The `#200` warning denotes RCU (vector 9),
+not block I/O (vector 4). VM check (FreeBSD 14.4, stock Kubuntu, no swap):
+NOHZ errors in 1 of 4 boots without the change, 0 of 4 with it, and none in
+a swap+grow boot (`artifacts/inneros-v1-nohz-resumed-slot6-20261128T065317584718497Z/`).
+Console validation is pending.
+
 ## 10. Findings that change how the census and the D state are read (hwgl8c/8f, R4o)
 
 - **External tasks run their user code in state D.**  `ps5: bind wake n= state:` (hwgl8c): 16,207,285 of 16,207,379 entries found the entering task at `__state == 2` (TASK_UNINTERRUPTIBLE); the 94 others were RUNNING (parked).  hwgl8f's `ps ... | awk '$2 ~ /D/'` lists exactly the core's ext tasks (idle_host_task, host1, lkl-launcher, lkl-umh) plus whatever task executes user code at that instant.  A guest task in D with `/proc/<pid>/syscall == -1`, an empty `wchan` and no kernel frames is RUNNING USER CODE, not waiting in the kernel.

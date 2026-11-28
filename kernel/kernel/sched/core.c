@@ -6839,6 +6839,18 @@ picked:
 		__balance_callbacks(rq);
 		raw_spin_rq_unlock_irq(rq);
 	}
+#ifdef CONFIG_LKL
+	/*
+	 * Tiny RCU may raise RCU_SOFTIRQ from rcu_note_context_switch() above.
+	 * On LKL the last runnable task can switch straight to idle without an
+	 * intervening irq_exit()/local_bh_enable() to run that softirq.  Drain
+	 * pending work after dropping the rq lock and before returning to the
+	 * idle loop: tick_nohz_idle_stop_tick() must never see stale work.
+	 * arch_cpu_idle() is too late (NOHZ checks before calling it).
+	 */
+	if (unlikely(is_idle_task(current) && local_softirq_pending()))
+		do_softirq();
+#endif
 }
 
 void __noreturn do_task_dead(void)
