@@ -9,7 +9,7 @@ WORK = ROOT / 'build/ps5core-p3/mxcsr-probe-host'
 SOURCE = ROOT / 'fixtures/diag/mxcsr_probe.c'
 FLAGS = ['nice', '-n', '19', 'gcc', '-std=gnu11', '-O1', '-static', '-pthread',
          '-mgeneral-regs-only', '-fno-pie', '-no-pie', '-Wall', '-Wextra', '-Werror',
-         '-Wl,--build-id=none']
+         '-Wl,--build-id=none,-e,mxp_start']
 
 
 def trial(label, source, case_c=False):
@@ -41,6 +41,20 @@ def main():
     assert len([line for line in lines if 'after_sigreturn' in line]) == 12, baseline.stdout
     assert len([line for line in lines if 'fork_child' in line]) == 2, baseline.stdout
     print('HOST PASS: 2 cases, 12 signal deliveries, complete value/event log')
+
+    # Startup code may use XMM0 before main. Exercise that case deterministically
+    # while still requiring every field of the original entry image to match.
+    clobber = trial('crt_xmm0', source + '''
+__attribute__((constructor)) static void crt_xmm0(void)
+{
+    __asm__ volatile("pcmpeqb %%xmm0, %%xmm0" ::: "memory");
+}
+''')
+    assert clobber.returncode == 0, clobber.stdout + clobber.stderr
+    for n, case in ((1, 'A'), (101, 'B')):
+        assert (f'MXP: {n} {case}_start mxcsr=0x00001f80 fcw=0x037f '
+                f'xmm0={"0" * 32} case={case} process_start_snapshot') in clobber.stdout
+    print('HOST PASS: startup XMM0 writes do not change the ELF-entry snapshot')
 
     # Mutate only one comparison in each event class, never the guest state
     # writer. A/B observations continue and every mutant reports its precise

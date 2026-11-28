@@ -1,5 +1,6 @@
 /* Guest-visible x86-64 FPU state at syscall, scheduling and signal boundaries. */
 #define _GNU_SOURCE
+#include <stddef.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -18,6 +19,25 @@
 #endif
 
 struct state { unsigned mxcsr; unsigned short fcw; unsigned char xmm[16]; };
+
+/* Snapshot the ELF entry state before the CRT/libc can use caller-saved XMM
+ * registers, then give its _start the original stack and register values. */
+static volatile struct state process_entry __attribute__((used));
+_Static_assert(offsetof(struct state, mxcsr) == 0 &&
+               offsetof(struct state, fcw) == 4 &&
+               offsetof(struct state, xmm) == 6, "ELF entry snapshot layout");
+__asm__(".pushsection .text\n"
+        ".globl mxp_start\n"
+        ".type mxp_start,@function\n"
+        "mxp_start:\n"
+        "endbr64\n"
+        "stmxcsr process_entry(%rip)\n"
+        "fnstcw process_entry+4(%rip)\n"
+        "movdqu %xmm0, process_entry+6(%rip)\n"
+        "jmp _start\n"
+        ".size mxp_start, .-mxp_start\n"
+        ".popsection");
+
 static const unsigned char pattern[16] = {
     0x02, 0x13, 0x24, 0x35, 0x46, 0x57, 0x68, 0x79,
     0x8a, 0x9b, 0xac, 0xbd, 0xce, 0xdf, 0xe0, 0xf1
@@ -364,7 +384,7 @@ after_c_tgkill:
 
 int main(void)
 {
-    struct state start = snapshot();
+    struct state start = process_entry;
     run_case(0, start);
     /* Both cases report the same actual process-entry snapshot; B is a separate
      * SA_ONSTACK experiment, not a claim that the process has restarted. */

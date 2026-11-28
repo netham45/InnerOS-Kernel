@@ -3,6 +3,7 @@
 against mocked FreeBSD imports, a guest virtio driver and an in-process fake PulseAudio server.
 
 Writes build/core-snd-host/result.json with the real exit status, timed_out and the program's JSON summary line.
+Failed runs also write complete stdout and stderr to build/core-snd-host/failure.log.
 Usage: tests/core_snd_host.py [--repeat N] [--tsan] [--asan] [--trace] [--timeout S] [--only NAME]
 """
 import argparse, json, os, subprocess, sys, time
@@ -58,6 +59,8 @@ def main():
             runs.append({"exit": rc, "timed_out": timed_out, "seconds": round(time.time() - t0, 2),
                          "stdout": out.strip().splitlines()[-1:], "stderr_tail": err.strip().splitlines()[-12:]})
             if rc != 0:
+                with open(os.path.join(OUT, "failure.log"), "w") as f:
+                    f.write(f"--- stdout ---\n{out}\n--- stderr ---\n{err}")
                 break
     rec = {"test": "core_snd_host", "build_exit": b.returncode, "build_stderr": b.stderr[-4000:], "runs": runs,
            "ok": b.returncode == 0 and bool(runs) and all(r["exit"] == 0 and not r["timed_out"] for r in runs)}

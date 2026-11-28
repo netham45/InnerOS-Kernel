@@ -39,6 +39,15 @@ jobs:
         env:
           LKL_KERNEL_SRC: ${{ runner.temp }}/lkl-upstream
         run: python3 ps5/release/test-core-ci.py
+      - name: Upload sound host test failure details
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: inneros-sound-host-test-failure
+          path: |
+            build/core-snd-host/result.json
+            build/core-snd-host/failure.log
+          if-no-files-found: ignore
       - name: Restore the pinned build image archive
         id: image-cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0

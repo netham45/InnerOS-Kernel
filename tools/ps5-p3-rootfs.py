@@ -291,7 +291,7 @@ def stage_battery_diag(stage, out, cc, threads=False, mxcsr=False, case_c=False)
         dest = stage / 'bat/bin' / name
         need(['nice', '-n', '19', cc, '-std=gnu11', '-O1', '-static', '-pthread',
               '-mgeneral-regs-only', '-fno-pie', '-no-pie', '-Wall', '-Wextra',
-              '-Wl,--build-id=none', *(['-DMXP_CASE_C=1'] if case_c else []),
+              '-Wl,--build-id=none,-e,mxp_start', *(['-DMXP_CASE_C=1'] if case_c else []),
               str(ROOT / 'fixtures/diag/mxcsr_probe.c'), '-o', str(dest)], 'compile ' + name)
         need(['strip', '--strip-all', str(dest)], 'strip ' + name)
         dest.chmod(0o755)
