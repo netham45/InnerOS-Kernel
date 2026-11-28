@@ -45,7 +45,6 @@ static void usage(void)
         "       lklctl gpu stats | gpu display off | gpu display on [WxH]\n"
         "       lklctl input keyboard|tablet TYPE CODE VALUE [TYPE CODE VALUE]...\n"
         "       lklctl snd stats\n"
-        "       lklctl balloon config [--enable] [--contig] [--floor-mib N] [--reserve-mib N] [--idle-ms N] [--dust-pct N] [--stats-age-ms N] | query | get MIB [--timeout-ms N] [--no-raise] | put OFF:LEN[,OFF:LEN...] | gpud [--mib N] [--hold-ms N] [--cycles N] [--poll-ms N] [--timeout-ms N] [--rest-ms N]  (docs/PS5_GPU_BALLOON.md; gpud = a stand-in controller: needs a test blob for its pattern checks)\n"
         "       lklctl bridge add --dir DIR --name SOCKNAME --guest PATH [--mode OCTAL] [--uid N] [--gid N] [--max-conn N] [--no-memfd-shm] | remove --id N | stats\n"
         "       lklctl logs [--follow] [--tail] [--poll-us 100..1000000] [--output FILE] (tail starts at current ring head; default reads from zero and polls at 100ms)\n"
         "       lklctl trace [--from SEQ]        (JSONL of the syscall/process trace ring; BOOT needs --trace)\n"
@@ -1495,211 +1494,6 @@ static int bridge_cmd(int argc, char **argv)
     return 0;
 }
 
-
-/* ---- balloon: the controller side of LKL_CTL_BALLOON (docs/PS5_GPU_BALLOON.md) ---------------------------------------------------------------------------------------------- */
-static int balloon_call(struct lkl_ctl_balloon_args *a, unsigned cmd, const char *name)
-{
-    int r;
-
-    a->size = sizeof(*a);
-    a->cmd = cmd;
-    r = (int)syscall(ctl_number, LKL_CTL_BALLOON, a);
-    if (r == -1) {
-        int e = errno;
-        printf("{\"operation\":\"balloon\",\"action\":\"%s\",\"errno\":%d,\"error\":\"%s\",\"epoch\":%u,\"bytes\":%llu,\"nruns\":%u}\n", name, e, strerror(e), a->epoch, (unsigned long long)a->bytes, a->nruns);
-        errno = e;
-        return -1;
-    }
-    return 0;
-}
-
-static void balloon_print(const char *action, const struct lkl_ctl_balloon_args *a, int runs)
-{
-    unsigned i;
-
-    printf("{\"operation\":\"balloon\",\"action\":\"%s\",\"epoch\":%u,\"state\":%u,\"ram\":%llu,\"balloon\":%llu,\"idle\":%llu,\"lent\":%llu,\"dust\":%llu,\"target\":%llu,\"actual\":%llu,\"reclaim\":%llu,"
-           "\"guest_total\":%llu,\"guest_free\":%llu,\"guest_avail\":%llu,\"stats_age_ms\":%u,\"revoke_windows\":%u,\"pending_deflates\":%u,\"floor\":%llu,\"stat\":[",
-        action, a->epoch, a->state, (unsigned long long)a->ram_bytes, (unsigned long long)a->balloon_bytes, (unsigned long long)a->idle_bytes, (unsigned long long)a->lent_bytes,
-        (unsigned long long)a->dust_bytes, (unsigned long long)a->target_bytes, (unsigned long long)a->actual_bytes, (unsigned long long)a->reclaim_bytes,
-        (unsigned long long)a->guest_total_bytes, (unsigned long long)a->guest_free_bytes, (unsigned long long)a->guest_avail_bytes, a->stats_age_ms, a->revoke_windows, a->pending_deflates,
-        (unsigned long long)a->floor_bytes);
-    for (i = 0; i < LKL_BALLOON_ST_COUNT; i++) printf("%s%llu", i ? "," : "", (unsigned long long)a->stat[i]);
-    printf("]");
-    if (runs) {
-        printf(",\"bytes\":%llu,\"runs\":[", (unsigned long long)a->bytes);
-        for (i = 0; i < a->nruns; i++) printf("%s{\"off\":%llu,\"len\":%llu,\"pa\":%llu}", i ? "," : "", (unsigned long long)a->run[i].off, (unsigned long long)a->run[i].len, (unsigned long long)a->run[i].pa);
-        printf("]");
-    }
-    printf("}\n");
-}
-
-static int balloon_touch(unsigned cmd, unsigned long long off, unsigned long long len, unsigned long long seed, struct lkl_ctl_test_balloon_args *t)
-{
-    memset(t, 0, sizeof(*t));
-    t->size = sizeof(*t);
-    t->cmd = cmd;
-    t->off = off;
-    t->len = len;
-    t->seed = seed;
-    return (int)syscall(ctl_number, LKL_CTL_TEST_BALLOON, t);
-}
-
-/* A stand-in for gpud: take memory, write a pattern into every lent window (test op), poll like gpud's trim timer, give the windows back when the core asks (reclaim / revoke) or after --hold-ms, verifying
- * the pattern first.  Every mismatch means the guest wrote into a page it had lent: exit status 1. */
-static int balloon_gpud(int argc, char **argv)
-{
-    unsigned long long mib = 256, hold_ms = 3000, poll_ms = 250, timeout_ms = 20000, rest_ms = 500, cycles = 3, seed = 1;
-    unsigned long long mismatches = 0, gets = 0, puts = 0, forced = 0, held_runs = 0, max_lent = 0, touch_err = 0, partial = 0, refused = 0;
-    unsigned epoch = 0;
-    int i, ec = 0;
-    static struct lkl_balloon_run held[LKL_BALLOON_MAX_RUNS * 8];
-
-    for (i = 0; i < argc; i++) {
-        if (!strcmp(argv[i], "--mib") && i + 1 < argc) mib = number(argv[++i]);
-        else if (!strcmp(argv[i], "--hold-ms") && i + 1 < argc) hold_ms = number(argv[++i]);
-        else if (!strcmp(argv[i], "--poll-ms") && i + 1 < argc) poll_ms = number(argv[++i]);
-        else if (!strcmp(argv[i], "--timeout-ms") && i + 1 < argc) timeout_ms = number(argv[++i]);
-        else if (!strcmp(argv[i], "--rest-ms") && i + 1 < argc) rest_ms = number(argv[++i]);
-        else if (!strcmp(argv[i], "--cycles") && i + 1 < argc) cycles = number(argv[++i]);
-        else usage();
-    }
-    for (unsigned long long cycle = 0; cycle < cycles; cycle++) {
-        struct lkl_ctl_balloon_args a;
-        unsigned long long waited = 0, bytes = 0;
-        unsigned nheld = 0, k;
-        int r;
-
-        memset(&a, 0, sizeof(a));
-        a.epoch = epoch;
-        a.bytes = mib << 20;
-        a.timeout_ms = (unsigned)timeout_ms;
-        r = balloon_call(&a, LKL_BALLOON_GET, "gpud-get");
-        if (a.epoch) epoch = a.epoch;
-        if (r == -1) {
-            if (errno == EAGAIN || errno == ENOMEM) { refused++; usleep((useconds_t)(rest_ms * 1000)); continue; }
-            return 1;
-        }
-        gets++;
-        if (a.bytes < (mib << 20)) partial++;
-        bytes = a.bytes;
-        for (k = 0; k < a.nruns && nheld < sizeof(held) / sizeof(held[0]); k++) held[nheld++] = a.run[k];
-        for (k = 0; k < nheld; k++) {
-            struct lkl_ctl_test_balloon_args t;
-            if (balloon_touch(LKL_TEST_BALLOON_FILL, held[k].off, held[k].len, seed + cycle, &t) != 0) { touch_err++; if (errno == ENOSYS || errno == EINVAL) break; }
-        }
-        held_runs += nheld;
-        if (bytes > max_lent) max_lent = bytes;
-        balloon_print("gpud-granted", &a, 1);
-        /* hold: poll like the trim timer; give everything back on reclaim / revoke, or when the hold is over */
-        for (;;) {
-            struct lkl_ctl_balloon_args q;
-            int give = 0;
-
-            memset(&q, 0, sizeof(q));
-            q.epoch = epoch;
-            if (balloon_call(&q, LKL_BALLOON_QUERY, "gpud-query") == -1) {
-                if (errno == ENOENT) { printf("{\"operation\":\"balloon\",\"action\":\"gpud-epoch-changed\"}\n"); nheld = 0; break; }
-                return 1;
-            }
-            if (q.reclaim_bytes != 0 || q.revoke_windows != 0) { give = 1; forced++; }
-            if (waited >= hold_ms) give = 1;
-            if (give) break;
-            usleep((useconds_t)(poll_ms * 1000));
-            waited += poll_ms;
-        }
-        for (k = 0; k < nheld; k++) {
-            struct lkl_ctl_test_balloon_args t;
-            if (balloon_touch(LKL_TEST_BALLOON_CHECK, held[k].off, held[k].len, seed + cycle, &t) == 0 && t.out_mismatch != 0) {
-                mismatches += t.out_mismatch;
-                printf("{\"operation\":\"balloon\",\"action\":\"gpud-MISMATCH\",\"off\":%llu,\"first\":%llu,\"qwords\":%llu}\n", (unsigned long long)held[k].off, (unsigned long long)t.out_first, (unsigned long long)t.out_mismatch);
-            }
-        }
-        if (nheld) {
-            struct lkl_ctl_balloon_args pu;
-            unsigned done = 0;
-
-            while (done < nheld) {
-                unsigned n = nheld - done > LKL_BALLOON_MAX_RUNS ? LKL_BALLOON_MAX_RUNS : nheld - done;
-                memset(&pu, 0, sizeof(pu));
-                pu.epoch = epoch;
-                pu.nruns = n;
-                memcpy(pu.run, &held[done], n * sizeof(held[0]));
-                if (balloon_call(&pu, LKL_BALLOON_PUT, "gpud-put") == -1) return 1;
-                puts++;
-                done += n;
-            }
-            balloon_print("gpud-returned", &pu, 0);
-        }
-        usleep((useconds_t)(rest_ms * 1000));
-    }
-    if (mismatches || touch_err) ec = 1;
-    printf("{\"operation\":\"balloon\",\"action\":\"gpud-summary\",\"gets\":%llu,\"puts\":%llu,\"partial\":%llu,\"refused\":%llu,\"forced_returns\":%llu,\"max_lent\":%llu,\"runs\":%llu,\"mismatches\":%llu,\"touch_errors\":%llu}\n",
-        gets, puts, partial, refused, forced, max_lent, held_runs, mismatches, touch_err);
-    return ec;
-}
-
-static int balloon_cmd(int argc, char **argv)
-{
-    struct lkl_ctl_balloon_args a;
-    int i;
-
-    memset(&a, 0, sizeof(a));
-    if (argc < 1) usage();
-    if (!strcmp(argv[0], "config")) {
-        for (i = 1; i < argc; i++) {
-            if (!strcmp(argv[i], "--enable")) { a.cfg_mask |= LKL_BALLOON_C_ENABLE; a.cfg_enable |= 1u; }
-            else if (!strcmp(argv[i], "--contig")) { a.cfg_mask |= LKL_BALLOON_C_ENABLE | LKL_BALLOON_C_CONTIG; a.cfg_enable |= 3u; }
-            else if (!strcmp(argv[i], "--floor-mib") && i + 1 < argc) { a.cfg_mask |= LKL_BALLOON_C_FLOOR; a.floor_bytes = number(argv[++i]) << 20; }
-            else if (!strcmp(argv[i], "--reserve-mib") && i + 1 < argc) { a.cfg_mask |= LKL_BALLOON_C_RESERVE; a.reserve_bytes = number(argv[++i]) << 20; }
-            else if (!strcmp(argv[i], "--idle-ms") && i + 1 < argc) { a.cfg_mask |= LKL_BALLOON_C_IDLE; a.idle_ms = (unsigned)number(argv[++i]); }
-            else if (!strcmp(argv[i], "--dust-pct") && i + 1 < argc) { a.cfg_mask |= LKL_BALLOON_C_DUST; a.dust_max_pct = (unsigned)number(argv[++i]); }
-            else if (!strcmp(argv[i], "--stats-age-ms") && i + 1 < argc) { a.cfg_mask |= LKL_BALLOON_C_STATS; a.stats_max_age_ms = (unsigned)number(argv[++i]); }
-            else usage();
-        }
-        if (balloon_call(&a, LKL_BALLOON_CONFIG, "config")) return 1;
-        printf("{\"operation\":\"balloon\",\"action\":\"config\",\"epoch\":%u,\"enable\":%u,\"contig\":%u,\"floor\":%llu,\"reserve\":%llu,\"idle_ms\":%u,\"dust_pct\":%u,\"stats_age_ms\":%u}\n",
-            a.epoch, a.cfg_enable & 1u, (a.cfg_enable >> 1) & 1u, (unsigned long long)a.floor_bytes, (unsigned long long)a.reserve_bytes, a.idle_ms, a.dust_max_pct, a.stats_max_age_ms);
-        return 0;
-    }
-    if (!strcmp(argv[0], "query")) {
-        if (argc != 1) usage();
-        if (balloon_call(&a, LKL_BALLOON_QUERY, "query")) return 1;
-        balloon_print("query", &a, 1);
-        return 0;
-    }
-    if (!strcmp(argv[0], "get")) {
-        if (argc < 2) usage();
-        a.bytes = number(argv[1]) << 20;
-        a.timeout_ms = 5000;
-        for (i = 2; i < argc; i++) {
-            if (!strcmp(argv[i], "--timeout-ms") && i + 1 < argc) a.timeout_ms = (unsigned)number(argv[++i]);
-            else if (!strcmp(argv[i], "--no-raise")) a.flags |= LKL_BALLOON_F_NO_RAISE;
-            else usage();
-        }
-        if (balloon_call(&a, LKL_BALLOON_GET, "get")) return 1;
-        balloon_print("get", &a, 1);
-        return 0;
-    }
-    if (!strcmp(argv[0], "put")) {
-        char *p, *save;
-        if (argc != 2) usage();
-        for (p = strtok_r(argv[1], ",", &save); p != NULL && a.nruns < LKL_BALLOON_MAX_RUNS; p = strtok_r(NULL, ",", &save)) {
-            char *colon = strchr(p, ':');
-            if (!colon) usage();
-            *colon = 0;
-            a.run[a.nruns].off = number(p);
-            a.run[a.nruns].len = number(colon + 1);
-            a.nruns++;
-        }
-        if (balloon_call(&a, LKL_BALLOON_PUT, "put")) return 1;
-        balloon_print("put", &a, 0);
-        return 0;
-    }
-    if (!strcmp(argv[0], "gpud")) return balloon_gpud(argc - 1, argv + 1);
-    usage();
-    return 2;
-}
-
 static FILE *profile_output;
 
 static int command_main(int argc, char **argv)
@@ -1712,7 +1506,7 @@ static int command_main(int argc, char **argv)
         strcmp(command,"halt") && strcmp(command,"reset") && strcmp(command,"logs") &&
         strcmp(command,"snapshot") && strcmp(command,"test-vfs") && strcmp(command,"test-fault") &&
         strcmp(command,"test-stack") && strcmp(command,"test-lease") && strcmp(command,"test-procfail") && strcmp(command,"test-unproject") && strcmp(command,"test-prof") && strcmp(command,"test-hostops") && strcmp(command,"test-net") && strcmp(command,"test-mm") &&
-        strcmp(command,"spawn") && strcmp(command,"wait") && strcmp(command,"console") && strcmp(command,"bridge") && strcmp(command,"gpu") && strcmp(command,"input") && strcmp(command,"snd") && strcmp(command,"balloon") && strcmp(command,"rfb") && strcmp(command,"trace")) usage();
+        strcmp(command,"spawn") && strcmp(command,"wait") && strcmp(command,"console") && strcmp(command,"bridge") && strcmp(command,"gpu") && strcmp(command,"input") && strcmp(command,"snd") && strcmp(command,"rfb") && strcmp(command,"trace")) usage();
     if (attach()) return 1;
     if (lkl_config_status() != 0) {
         fprintf(stderr, "invalid controller configuration\n");
@@ -1739,7 +1533,6 @@ static int command_main(int argc, char **argv)
     if (!strcmp(command, "gpu")) return gpu_cmd(argc - 2, argv + 2);
     if (!strcmp(command, "input")) return input_cmd(argc - 2, argv + 2);
     if (!strcmp(command, "snd")) return snd_cmd(argc - 2, argv + 2);
-    if (!strcmp(command, "balloon")) return balloon_cmd(argc - 2, argv + 2);
     if (!strcmp(command, "rfb")) return lklctl_rfb(ctl_number, argc - 2, argv + 2);
     if (!strcmp(command, "logs")) return logs(argc - 2, argv + 2);
     if (!strcmp(command, "snapshot")) return snapshot(argc - 2, argv + 2);

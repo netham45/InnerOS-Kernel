@@ -145,7 +145,6 @@ void lkl_core_halt_body_bound(lkl_u32 ms) LKL_HIDDEN;
 int lkl_target_ram_ctl(void *td, struct lkl_ctl_ram_args *a) LKL_HIDDEN;   /* LKL_CTL_RAM on a LKL_TARGET_RAM_DONATION target (core/target/ps5/ps5_ram.c); never referenced elsewhere */
 int lkl_target_rammap_ctl(void *td, struct lkl_ctl_rammap_args *a) LKL_HIDDEN;   /* LKL_CTL_RAMMAP (core/target/ps5/ps5_ram.c); never referenced elsewhere */
 int lkl_target_dmempool_ctl(void *td, struct lkl_ctl_dmempool_args *a) LKL_HIDDEN;   /* LKL_CTL_DMEMPOOL on a LKL_TARGET_DMEM_POOL target (core/target/ps5/ps5_ram.c); never referenced elsewhere */
-int lkl_target_balloon_caller_ok(void *td) LKL_HIDDEN;   /* LKL_CTL_BALLOON GET/PUT on a LKL_TARGET_BALLOON_CONTROLLER_ONLY target (core/target/ps5/ps5_ram.c): is the caller the bound controller process? */
 int lkl_core_prepare(void *td, void *arg, unsigned cf) LKL_HIDDEN;      /* LKL_CTL_PREPARE (boot.c) */    /* the Linux halt body's bound for the next HALT; 0 = default (boot.c) */
 int lkl_core_halt_boot(lkl_u32 timeout_ms) LKL_HIDDEN;      /* HALT while a BOOT is in progress: DEAD + drain (boot.c) */
 /* DEAD/HALTED drain: join LKL threads, free devices+RAM, fini the host layer.

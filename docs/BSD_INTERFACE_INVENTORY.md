@@ -25,7 +25,7 @@ KIMPORTS version 5; KABI version 11.
 
 `kimports.hz`, `kimports.kernel_arena`, `kimports.m_lkl`, `kimports.mp_ncpus`, `kimports.ticks`.
 
-Source files hashed: 492; ELF evidence: not_supplied.
+Source files hashed: 493; ELF evidence: not_supplied.
 
 Extractor coverage: lexical C plus header-resolved names and bounded macro expansion; preprocessing: local #define/#undef lifetime; union of unknown configuration branches; excludes lint, C++ and standalone branches; not a per-build preprocessor trace.
 
@@ -55,14 +55,14 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/bridge/window.c:804` reader in lkl_win_obj_create: `KI->PHYS_TO_VM_PAGE == NULL || KI->finstall == NULL)`
   - `core/bridge/window.c:1090` reader in lkl_win_page: `if (KI->PHYS_TO_VM_PAGE == NULL) {`
   - `core/bridge/window.c:1100` caller in lkl_win_page: `*page = KI->PHYS_TO_VM_PAGE(KI->pmap_kextract(kva));`
-  - `core/host/host.c:150` reader in imports_ok: `ki->nanotime && ki->nanouptime && ki->page_block_alloc && ki->page_block_free && ki->PHYS_TO_VM_PAGE &&`
+  - `core/host/host.c:151` reader in imports_ok: `ki->nanotime && ki->nanouptime && ki->page_block_alloc && ki->page_block_free && ki->PHYS_TO_VM_PAGE &&`
   - `core/host/host_mem.c:345` caller in ram_alloc: `lki_ptr blk = k == 0 ? m : HK(PHYS_TO_VM_PAGE)(pa + (u64)k * BLOCK_SZ);`
   - `core/host/host_mem.c:351` caller in ram_alloc: `f->page = (k == 0 && i == 0) ? m : (i == 0 ? blk : HK(PHYS_TO_VM_PAGE)(f->pa));`
   - `core/host/host_mem.c:580` caller in host_group_alloc: `pg[i] = HK(PHYS_TO_VM_PAGE)(pa + (u64)i * PAGE_SZ);`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
   - `kmod/lkl_loader/lkl_tables.c:820` provider in lkl_native_tables: `i->PHYS_TO_VM_PAGE = native_phys_to_page;`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/bridge/window.c:806: lkl_host_hlock_lock(W.lock);`; `core/bridge/window.c:1098: /* The slot cannot be retired under us: Linux removes every mapping (a projection UNMAP, serialised with this MAP by the projection lock) before it`; `core/host/host.c:147: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:148: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
+  - Nearby source evidence: `core/bridge/window.c:806: lkl_host_hlock_lock(W.lock);`; `core/bridge/window.c:1098: /* The slot cannot be retired under us: Linux removes every mapping (a projection UNMAP, serialised with this MAP by the projection lock) before it`; `core/host/host.c:148: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:149: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `lki_ptr (*PHYS_TO_VM_PAGE)(lkl_u64 pa);`.
   - Nearby error-handling evidence: `core/bridge/window.c:283: return LKL_EINVAL;`; `core/bridge/window.c:284: if (KI->shm_map == NULL || KI->shm_unmap == NULL || KI->pmap_kextract == NULL || KI->shm_file_info == NULL || KI->PHYS_TO_VM_PAGE == NULL)`; `core/bridge/window.c:285: return W_ENOSYS;`; `core/bridge/window.c:286: e = KI->fget(td, kfd, NULL, &fp);`; `core/bridge/window.c:802: return LKL_EINVAL;`; `core/bridge/window.c:803: if (KI->shm_create == NULL || KI->kern_ftruncate == NULL || KI->shm_map == NULL || KI->shm_unmap == NULL || KI->pmap_kextract == NULL ||`; `core/bridge/window.c:804: KI->PHYS_TO_VM_PAGE == NULL || KI->finstall == NULL)`; `core/bridge/window.c:805: return W_ENOSYS;`; `core/bridge/window.c:1090: if (KI->PHYS_TO_VM_PAGE == NULL) {`; `core/bridge/window.c:1093: return -P_ENODEV;`; `core/bridge/window.c:1097: return res;`; `core/bridge/window.c:1101: if (*page == NULL) {`; `core/bridge/window.c:1103: return -P_ENODEV;`; `core/host/host_mem.c:582: return 0;`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
 
@@ -78,18 +78,18 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - PS5 table checker: required address / bounds; PS5 dump not supplied; untested.
 - Context: LKL host callback / worker, native endpoint / reaper, native loader (not the portable blob).
 - Source call/access/provider sites:
-  - `core/host/host.c:146` reader in imports_ok: `return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`
+  - `core/host/host.c:147` reader in imports_ok: `return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`
   - `core/host/host_wait.c:140` caller in wb_sleep: `err = HK(_sleep)(chan, b->mtx, lkl_vec_sleep_priority(), "lklwait", sbt, 0, 0);`
   - `core/host/host_wait.c:498` caller in wait_ms_intr: `err = HK(_sleep)(word, b->mtx, (int)host_kabi->k_PCATCH, "lklwait", sbt, 0, 0);`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/proc/proc_core.c:1371` reader in imports_complete: `k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`
+  - `core/proc/proc_core.c:1373` reader in imports_complete: `k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`
   - `core/proc/proc_spawn.c:542` caller in lkl_proc_wait: `err = VI->_sleep(&proc_g.exit_gen, (u8 *)proc_g.wait_mtx + VK->mtx_lock_object, (int)VK->k_PCATCH, "lklwait", 0, 0, 0);`
   - `kmod/lkl_loader/lkl_tables.c:790` provider in lkl_native_tables: `BIND(_sleep, _sleep)`
   - `kmod/lkl_loader/lkl_tables.c:790` provider in lkl_native_tables: `BIND(_sleep, _sleep);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/host/host.c:147: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:148: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`; `core/host/host_wait.c:139: /* lock_object is the first member of struct mtx on 11.4 and 14.4. */`; `core/proc/proc_core.c:1371: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1372: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`; `core/proc/proc_spawn.c:539: VI->mtx_lock_flags_(wm, 0, "lkl", 0);`; `core/proc/proc_spawn.c:542: err = VI->_sleep(&proc_g.exit_gen, (u8 *)proc_g.wait_mtx + VK->mtx_lock_object, (int)VK->k_PCATCH, "lklwait", 0, 0, 0);`; `core/proc/proc_spawn.c:543: VI->mtx_unlock_flags_(wm, 0, "lkl", 0);`
+  - Nearby source evidence: `core/host/host.c:148: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:149: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`; `core/host/host_wait.c:139: /* lock_object is the first member of struct mtx on 11.4 and 14.4. */`; `core/proc/proc_core.c:1373: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1374: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`; `core/proc/proc_spawn.c:539: VI->mtx_lock_flags_(wm, 0, "lkl", 0);`; `core/proc/proc_spawn.c:542: err = VI->_sleep(&proc_g.exit_gen, (u8 *)proc_g.wait_mtx + VK->mtx_lock_object, (int)VK->k_PCATCH, "lklwait", 0, 0, 0);`; `core/proc/proc_spawn.c:543: VI->mtx_unlock_flags_(wm, 0, "lkl", 0);`
 - Return/error contract: `msleep`/`tsleep`/`sx_sleep` are macros over `_sleep`; `ident` is `void *` (11) / `const void *` (14): ABI-identical.; declared return/signature `int (*_sleep)(const void *chan, lki_ptr lock_object, int priority, const char *wmesg, lki_sbt sbt, lki_sbt pr, int flags);`.
-  - Nearby error-handling evidence: `core/host/host.c:146: return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`; `core/host/host_wait.c:140: err = HK(_sleep)(chan, b->mtx, lkl_vec_sleep_priority(), "lklwait", sbt, 0, 0);`; `core/host/host_wait.c:142: if (err == 35) /* EWOULDBLOCK == EAGAIN on 11.4 and 14.4: the timeout expired */`; `core/host/host_wait.c:143: return WB_EXPIRED;`; `core/host/host_wait.c:498: err = HK(_sleep)(word, b->mtx, (int)host_kabi->k_PCATCH, "lklwait", sbt, 0, 0);`; `core/host/host_wait.c:501: if (err == 4 || err == -1) /* EINTR / ERESTART: a signal is pending for this thread */`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_spawn.c:540: err = 0;`; `core/proc/proc_spawn.c:542: err = VI->_sleep(&proc_g.exit_gen, (u8 *)proc_g.wait_mtx + VK->mtx_lock_object, (int)VK->k_PCATCH, "lklwait", 0, 0, 0);`; `core/proc/proc_spawn.c:544: if (err == P_EINTR || err == P_ERESTART) {`
+  - Nearby error-handling evidence: `core/host/host.c:147: return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`; `core/host/host_wait.c:140: err = HK(_sleep)(chan, b->mtx, lkl_vec_sleep_priority(), "lklwait", sbt, 0, 0);`; `core/host/host_wait.c:142: if (err == 35) /* EWOULDBLOCK == EAGAIN on 11.4 and 14.4: the timeout expired */`; `core/host/host_wait.c:143: return WB_EXPIRED;`; `core/host/host_wait.c:498: err = HK(_sleep)(word, b->mtx, (int)host_kabi->k_PCATCH, "lklwait", sbt, 0, 0);`; `core/host/host_wait.c:501: if (err == 4 || err == -1) /* EINTR / ERESTART: a signal is pending for this thread */`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_spawn.c:540: err = 0;`; `core/proc/proc_spawn.c:542: err = VI->_sleep(&proc_g.exit_gen, (u8 *)proc_g.wait_mtx + VK->mtx_lock_object, (int)VK->k_PCATCH, "lklwait", 0, 0, 0);`; `core/proc/proc_spawn.c:544: if (err == P_EINTR || err == P_ERESTART) {`
 
 ### `kimports.arc4rand`
 
@@ -123,15 +123,15 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - PS5 table checker: required address / bounds; PS5 dump not supplied; untested.
 - Context: LKL host callback / worker, native loader (not the portable blob).
 - Source call/access/provider sites:
-  - `core/host/host.c:149` reader in imports_ok: `ki->callout_init && ki->callout_reset_sbt_on && ki->callout_stop_safe &&`
+  - `core/host/host.c:150` reader in imports_ok: `ki->callout_init && ki->callout_reset_sbt_on && ki->callout_stop_safe &&`
   - `core/host/host_timer.c:333` caller in host_op_timer_alloc: `HK(callout_init)(TIMER_CO(t), 1);`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
   - `kmod/lkl_loader/lkl_tables.c:828` provider in lkl_native_tables: `BIND(callout_init, callout_init)`
   - `kmod/lkl_loader/lkl_tables.c:828` provider in lkl_native_tables: `BIND(callout_init, callout_init);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/host/host.c:147: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:148: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
+  - Nearby source evidence: `core/host/host.c:148: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:149: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
 - Return/error contract: Returns void on both tiers (see kimports).; declared return/signature `void (*callout_init)(lki_ptr c, int mpsafe);`.
-  - Nearby error-handling evidence: `core/host/host.c:146: return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`; `core/host/host_timer.c:330: if (t == NULL)`; `core/host/host_timer.c:331: return NULL;`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
+  - Nearby error-handling evidence: `core/host/host.c:147: return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`; `core/host/host_timer.c:330: if (t == NULL)`; `core/host/host_timer.c:331: return NULL;`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
 
 ### `kimports.callout_reset_sbt_on`
 
@@ -144,15 +144,15 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - PS5 table checker: required address / bounds; PS5 dump not supplied; untested.
 - Context: LKL host callback / worker, native loader (not the portable blob).
 - Source call/access/provider sites:
-  - `core/host/host.c:149` reader in imports_ok: `ki->callout_init && ki->callout_reset_sbt_on && ki->callout_stop_safe &&`
+  - `core/host/host.c:150` reader in imports_ok: `ki->callout_init && ki->callout_reset_sbt_on && ki->callout_stop_safe &&`
   - `core/host/host_timer.c:404` caller in host_op_timer_set_oneshot: `(void)HK(callout_reset_sbt_on)(TIMER_CO(t), (lki_sbt)sbt, 0, timer_callout_cb, t, -1, 0);`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
   - `kmod/lkl_loader/lkl_tables.c:829` provider in lkl_native_tables: `BIND(callout_reset_sbt_on, callout_reset_sbt_on)`
   - `kmod/lkl_loader/lkl_tables.c:829` provider in lkl_native_tables: `BIND(callout_reset_sbt_on, callout_reset_sbt_on);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/host/host.c:147: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:148: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
+  - Nearby source evidence: `core/host/host.c:148: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:149: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
 - Return/error contract: `callout_func_t` = `void (void *)`.; declared return/signature `int (*callout_reset_sbt_on)(lki_ptr c, lki_sbt sbt, lki_sbt prec, void (*fn)(void *), void *arg, int cpu, int flags);`.
-  - Nearby error-handling evidence: `core/host/host.c:146: return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`; `core/host/host_timer.c:405: return 0;`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
+  - Nearby error-handling evidence: `core/host/host.c:147: return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`; `core/host/host_timer.c:405: return 0;`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
 
 ### `kimports.callout_stop_safe`
 
@@ -166,16 +166,16 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - PS5 table checker: required address / bounds; PS5 dump not supplied; untested.
 - Context: LKL host callback / worker, native loader (not the portable blob).
 - Source call/access/provider sites:
-  - `core/host/host.c:149` reader in imports_ok: `ki->callout_init && ki->callout_reset_sbt_on && ki->callout_stop_safe &&`
+  - `core/host/host.c:150` reader in imports_ok: `ki->callout_init && ki->callout_reset_sbt_on && ki->callout_stop_safe &&`
   - `core/host/host_timer.c:358` caller in timer_cancel: `(void)HK(callout_stop_safe)(TIMER_CO(t), 0, NULL);`
   - `core/host/host_timer.c:412` caller in timer_destroy: `(void)HK(callout_stop_safe)(TIMER_CO(t), 1 /* CS_DRAIN */, NULL);`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
   - `kmod/lkl_loader/lkl_tables.c:830` provider in lkl_native_tables: `BIND(callout_stop_safe, _callout_stop_safe)`
   - `kmod/lkl_loader/lkl_tables.c:830` provider in lkl_native_tables: `BIND(callout_stop_safe, _callout_stop_safe);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/host/host.c:147: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:148: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
+  - Nearby source evidence: `core/host/host.c:148: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:149: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
 - Return/error contract: `callout_stop`/`callout_drain` are macros over it.; declared return/signature `int (*callout_stop_safe)(lki_ptr c, int flags, void (*drain)(void *));`.
-  - Nearby error-handling evidence: `core/host/host.c:146: return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`; `core/host/host_timer.c:358: (void)HK(callout_stop_safe)(TIMER_CO(t), 0, NULL);`; `core/host/host_timer.c:412: (void)HK(callout_stop_safe)(TIMER_CO(t), 1 /* CS_DRAIN */, NULL);`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
+  - Nearby error-handling evidence: `core/host/host.c:147: return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`; `core/host/host_timer.c:358: (void)HK(callout_stop_safe)(TIMER_CO(t), 0, NULL);`; `core/host/host_timer.c:412: (void)HK(callout_stop_safe)(TIMER_CO(t), 1 /* CS_DRAIN */, NULL);`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
 
 ### `kimports.cap_rights_init_`
 
@@ -215,22 +215,22 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/console/console.c:431` caller in ctl_copyin: `return KI->copyin(src, dst, n) != 0 ? E_FAULT : 0;`
   - `core/entry/boot.c:75` caller in c_in_buf: `return lki->copyin(src, dst, n);`
   - `core/entry/boot.c:114` caller in c_in_str: `e = lki->copyin(src + n, dst + n, chunk);`
-  - `core/entry/ctl.c:48` reader in c_in: `fn = lkl_ld32(&lkl_keep.init_state) == 2 ? lki->copyin`
+  - `core/entry/ctl.c:47` reader in c_in: `fn = lkl_ld32(&lkl_keep.init_state) == 2 ? lki->copyin`
   - `core/entry/lkl_keep.h:113` caller in lkl_caller_in: `return lki->copyin(src, dst, n);`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
   - `core/mm/mm_selftest.c:216` caller in window_gone: `if (KI->copyin((void *)(unsigned long)(s->base + (lkl_u64)i * PG), T.buf, 8) == 0)`
   - `core/mm/mm_selftest.c:333` caller in cmd_verify: `CHECK(KI->copyin((void *)(unsigned long)va, T.buf, 8) == 14);`
   - `core/mm/mm_selftest.c:338` caller in cmd_verify: `e = KI->copyin((void *)(unsigned long)va, T.buf, PG);`
-  - `core/proc/proc_core.c:1372` reader in imports_complete: `k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`
+  - `core/proc/proc_core.c:1374` reader in imports_complete: `k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`
   - `core/proc/proc_spawn.c:40` caller in copy_in: `return VI->copyin(src, dst, n);`
   - `core/vec/vec_segemu.c:44` caller in vec_segemu_try: `if (VI->copyin((const void *)(unsigned long)rip, buf, first) != 0)`
   - `core/vec/vec_segemu.c:50` caller in vec_segemu_try: `VI->copyin((const void *)(unsigned long)(rip + first), buf + first, VEC_INSN_MAX - first) != 0)`
   - `core/vec/vec_segemu.c:124` caller in vec_int80_trap_try: `if (VI->copyin((const void *)(unsigned long)rip, b, 2) != 0)`
   - `kmod/lkl_loader/lkl_tables.c:785` provider in lkl_native_tables: `i->copyin = native_copyin;`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1371: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1372: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`
+  - Nearby source evidence: `core/proc/proc_core.c:1373: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1374: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`
 - Return/error contract: 14.4: copyin is a DEFINE_IFUNC (SMAP/ERMS variants); native loader should pass a wrapper calling copyin(), not `&copyin`.; declared return/signature `int (*copyin)(const void *udaddr, void *kaddr, lki_ulong len);`.
-  - Nearby error-handling evidence: `core/console/console.c:429: return 0;`; `core/console/console.c:431: return KI->copyin(src, dst, n) != 0 ? E_FAULT : 0;`; `core/entry/boot.c:73: return 0;`; `core/entry/boot.c:75: return lki->copyin(src, dst, n);`; `core/entry/boot.c:116: return e;`; `core/entry/ctl.c:46: return 0;`; `core/entry/ctl.c:51: return LKL_ENXIO;`; `core/entry/lkl_keep.h:111: return cf == LKL_CALL_KERNEL ? LKL_EINVAL : LKL_EFAULT;`; `core/entry/lkl_keep.h:112: if (cf == LKL_CALL_KERNEL) { lkl_copy(dst, src, n); return 0; }`; `core/entry/lkl_keep.h:113: return lki->copyin(src, dst, n);`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/mm/mm_selftest.c:217: return 0; /* still readable: a native entry survived */`; `core/mm/mm_selftest.c:218: return 1;`; `core/mm/mm_selftest.c:335: return 0;`; `core/proc/proc_spawn.c:40: return VI->copyin(src, dst, n);`; `core/proc/proc_spawn.c:43: return 0;`; `core/vec/vec_segemu.c:45: return 0;`; `core/vec/vec_segemu.c:51: return 0;`; `core/vec/vec_segemu.c:121: return 0;`; `core/vec/vec_segemu.c:123: return 0;`; `core/vec/vec_segemu.c:125: return 0;`; `core/vec/vec_segemu.c:127: return 0;`
+  - Nearby error-handling evidence: `core/console/console.c:429: return 0;`; `core/console/console.c:431: return KI->copyin(src, dst, n) != 0 ? E_FAULT : 0;`; `core/entry/boot.c:73: return 0;`; `core/entry/boot.c:75: return lki->copyin(src, dst, n);`; `core/entry/boot.c:116: return e;`; `core/entry/ctl.c:45: return 0;`; `core/entry/ctl.c:50: return LKL_ENXIO;`; `core/entry/lkl_keep.h:111: return cf == LKL_CALL_KERNEL ? LKL_EINVAL : LKL_EFAULT;`; `core/entry/lkl_keep.h:112: if (cf == LKL_CALL_KERNEL) { lkl_copy(dst, src, n); return 0; }`; `core/entry/lkl_keep.h:113: return lki->copyin(src, dst, n);`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/mm/mm_selftest.c:217: return 0; /* still readable: a native entry survived */`; `core/mm/mm_selftest.c:218: return 1;`; `core/mm/mm_selftest.c:335: return 0;`; `core/proc/proc_spawn.c:40: return VI->copyin(src, dst, n);`; `core/proc/proc_spawn.c:43: return 0;`; `core/vec/vec_segemu.c:45: return 0;`; `core/vec/vec_segemu.c:51: return 0;`; `core/vec/vec_segemu.c:121: return 0;`; `core/vec/vec_segemu.c:123: return 0;`; `core/vec/vec_segemu.c:125: return 0;`; `core/vec/vec_segemu.c:127: return 0;`
 
 ### `kimports.copyinstr`
 
@@ -244,11 +244,11 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: native endpoint / reaper, native loader (not the portable blob).
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/proc/proc_core.c:1372` reader in imports_complete: `k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`
+  - `core/proc/proc_core.c:1374` reader in imports_complete: `k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`
   - `core/proc/proc_spawn.c:101` caller in path_import: `err = VI->copyinstr(src, p, SPAWN_PATH_MAX, &done);`
   - `kmod/lkl_loader/lkl_tables.c:886` provider in lkl_native_tables: `i->copyinstr = native_copyinstr;`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1371: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1372: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`
+  - Nearby source evidence: `core/proc/proc_core.c:1373: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1374: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`
 - Return/error contract: 14.4: DEFINE_IFUNC like copyin: pass a wrapper. Used by SPAWN to import the path.; declared return/signature `int (*copyinstr)(const void *udaddr, void *kaddr, lki_ulong len, lki_ulong *done);`.
   - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_spawn.c:98: return LKL_EINVAL;`; `core/proc/proc_spawn.c:101: err = VI->copyinstr(src, p, SPAWN_PATH_MAX, &done);`; `core/proc/proc_spawn.c:102: if (err != 0) {`; `core/proc/proc_spawn.c:104: return err == 63 /* ENAMETOOLONG */ ? LKL_EINVAL : err;`
 
@@ -265,7 +265,7 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Source call/access/provider sites:
   - `core/console/console.c:441` caller in ctl_copyout: `return KI->copyout(src, dst, n) != 0 ? E_FAULT : 0;`
   - `core/entry/boot.c:86` caller in c_out_buf: `return lki->copyout(src, dst, n);`
-  - `core/entry/ctl.c:65` caller in c_out: `return lki->copyout(ksrc, dst, n);`
+  - `core/entry/ctl.c:64` caller in c_out: `return lki->copyout(ksrc, dst, n);`
   - `core/entry/lkl_keep.h:120` caller in lkl_caller_out: `return lki->copyout(src, dst, n);`
   - `core/frame/frame.c:259` caller in put_out: `return KI->copyout(src, dst, n) != 0 ? LKL_EFAULT : 0;`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
@@ -277,7 +277,7 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
   - Nearby source evidence: `core/frame/frame.c:262: /* Bound: lease CHUNK_BYTES at a time, copy through the bounce buffer, hash, copy out. */`
 - Return/error contract: as copyin.; declared return/signature `int (*copyout)(const void *kaddr, void *udaddr, lki_ulong len);`.
-  - Nearby error-handling evidence: `core/console/console.c:439: return 0;`; `core/console/console.c:441: return KI->copyout(src, dst, n) != 0 ? E_FAULT : 0;`; `core/entry/boot.c:84: return 0;`; `core/entry/boot.c:86: return lki->copyout(src, dst, n);`; `core/entry/ctl.c:64: return LKL_ENXIO;`; `core/entry/ctl.c:65: return lki->copyout(ksrc, dst, n);`; `core/entry/lkl_keep.h:118: return cf == LKL_CALL_KERNEL ? LKL_EINVAL : LKL_EFAULT;`; `core/entry/lkl_keep.h:119: if (cf == LKL_CALL_KERNEL) { lkl_copy(dst, src, n); return 0; }`; `core/entry/lkl_keep.h:120: return lki->copyout(src, dst, n);`; `core/frame/frame.c:257: return 0;`; `core/frame/frame.c:259: return KI->copyout(src, dst, n) != 0 ? LKL_EFAULT : 0;`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/mm/mm_selftest.c:335: return 0;`; `core/mm/mm_selftest.c:356: CHECK(e == 14); /* read-only PTE: the store fails with EFAULT ... */`; `core/vec/vec_fast.c:478: return VF_NORMAL;`; `core/vec/vec_fast.c:484: return VF_NORMAL;`
+  - Nearby error-handling evidence: `core/console/console.c:439: return 0;`; `core/console/console.c:441: return KI->copyout(src, dst, n) != 0 ? E_FAULT : 0;`; `core/entry/boot.c:84: return 0;`; `core/entry/boot.c:86: return lki->copyout(src, dst, n);`; `core/entry/ctl.c:63: return LKL_ENXIO;`; `core/entry/ctl.c:64: return lki->copyout(ksrc, dst, n);`; `core/entry/lkl_keep.h:118: return cf == LKL_CALL_KERNEL ? LKL_EINVAL : LKL_EFAULT;`; `core/entry/lkl_keep.h:119: if (cf == LKL_CALL_KERNEL) { lkl_copy(dst, src, n); return 0; }`; `core/entry/lkl_keep.h:120: return lki->copyout(src, dst, n);`; `core/frame/frame.c:257: return 0;`; `core/frame/frame.c:259: return KI->copyout(src, dst, n) != 0 ? LKL_EFAULT : 0;`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/mm/mm_selftest.c:335: return 0;`; `core/mm/mm_selftest.c:356: CHECK(e == 14); /* read-only PTE: the store fails with EFAULT ... */`; `core/vec/vec_fast.c:478: return VF_NORMAL;`; `core/vec/vec_fast.c:484: return VF_NORMAL;`
 
 ### `kimports.cpu_copy_thread`
 
@@ -291,12 +291,12 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: native endpoint / reaper, native loader (not the portable blob).
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/proc/proc_core.c:1370` reader in imports_complete: `k->thread_free && k->sched_fork_thread && k->kern_thr_exit && k->thread_single && k->cpu_copy_thread &&`
+  - `core/proc/proc_core.c:1372` reader in imports_complete: `k->thread_free && k->sched_fork_thread && k->kern_thr_exit && k->thread_single && k->cpu_copy_thread &&`
   - `core/proc/proc_thread.c:66` caller in bsd_thread_create: `VI->cpu_copy_thread(newtd, td);`
   - `kmod/lkl_loader/lkl_tables.c:909` provider in lkl_native_tables: `BIND(cpu_copy_thread, cpu_copy_thread)`
   - `kmod/lkl_loader/lkl_tables.c:909` provider in lkl_native_tables: `BIND(cpu_copy_thread, cpu_copy_thread);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1371: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1372: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`
+  - Nearby source evidence: `core/proc/proc_core.c:1373: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1374: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `void (*cpu_copy_thread)(lki_ptr td, lki_ptr td0);`.
   - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
 
@@ -313,14 +313,14 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
   - `core/proc/proc_core.c:743` caller in do_fork: `VI->cpu_fork_kthread_handler(td2, (void (*)(void *))(void *)lkl_endpoint_start, ep);`
-  - `core/proc/proc_core.c:1365` reader in imports_complete: `return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
+  - `core/proc/proc_core.c:1367` reader in imports_complete: `return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
   - `core/proc/proc_thread.c:68` caller in bsd_thread_create: `VI->cpu_fork_kthread_handler(newtd, (void (*)(void *))(void *)lkl_thread_start, ep);`
   - `kmod/lkl_loader/lkl_tables.c:907` provider in lkl_native_tables: `BIND(cpu_fork_kthread_handler, cpu_fork_kthread_handler)`
   - `kmod/lkl_loader/lkl_tables.c:907` provider in lkl_native_tables: `BIND(cpu_fork_kthread_handler, cpu_fork_kthread_handler);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
+  - Nearby source evidence: `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
 - Return/error contract: Exists on 11.4 (vm_machdep.c:276) under the plan name.; declared return/signature `void (*cpu_fork_kthread_handler)(lki_ptr td, void (*fn)(void *), void *arg);`.
-  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
+  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
 
 ### `kimports.cpuset_setthread`
 
@@ -334,16 +334,16 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - PS5 table checker: optional address / bounds; PS5 dump not supplied; untested.
 - Context: LKL host callback / worker, native endpoint / reaper, native loader (not the portable blob).
 - Source call/access/provider sites:
-  - `core/host/host.c:203` reader in lkl_host_init: `if (ki->cpuset_setthread == NULL)`
+  - `core/host/host.c:204` reader in lkl_host_init: `if (ki->cpuset_setthread == NULL)`
   - `core/host/host_thread.c:324` caller in pin_self: `return host_ki->cpuset_setthread(*(int *)(td + host_kabi->thread_td_tid), mask);`
   - `core/proc/proc_xstate.c:188` reader in cpu_set_affinity: `if (VI->cpuset_setthread == NULL || proc_g.vcpus <= 1 || td == NULL)`
   - `core/proc/proc_xstate.c:193` caller in cpu_set_affinity: `i = (unsigned)VI->cpuset_setthread(FLD32(td, VK->thread_td_tid), buf);`
   - `kmod/lkl_loader/lkl_tables.c:810` provider in lkl_native_tables: `BIND(cpuset_setthread, cpuset_setthread)`
   - `kmod/lkl_loader/lkl_tables.c:810` provider in lkl_native_tables: `BIND(cpuset_setthread, cpuset_setthread);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/host/host.c:200: kabi->vm_page_phys_addr == LKL_KABI_ABSENT || kabi->mtx_mtx_lock == LKL_KABI_ABSENT)`
+  - Nearby source evidence: `core/host/host.c:201: kabi->vm_page_phys_addr == LKL_KABI_ABSENT || kabi->mtx_mtx_lock == LKL_KABI_ABSENT)`
 - Return/error contract: /* OPTIONAL (v4, took reserved[0]; an older loader and the PS5 leave it NULL: BOOT with LKL_BOOT_F_ONE_HOST_CPU then fails ENOTSUP and nothing else uses it): * FreeBSD `int cpuset_setthread(lwpid_t id, cpuset_t *mask)` (kern_cpuset.c), both tiers (11.4: `id_t id`; same ABI): restrict thread `id` (a td_tid) to the * CPUs of *mask. The core calls it once per LKL kthread, on the thread itself at its start, when the BOOT asked for one host CPU; the mask buffer is * 256 bytes, zero but the one CPU bit (the kernel reads its own sizeof(cpuset_t) <= 256). Endpoint processes and threads inherit from their creating * thread (sched_fork_thread), so they need no call of their own. May sleep (takes the thread lock and cpuset locks). Touches only LKL's own kthreads. */; declared return/signature `int (*cpuset_setthread)(int id, void *mask);`.
-  - Nearby error-handling evidence: `core/host/host.c:201: return LKL_EINVAL;`; `core/host/host.c:202: if (cfg != NULL && cfg->one_cpu_plus1 != 0) {`; `core/host/host.c:203: if (ki->cpuset_setthread == NULL)`; `core/host/host.c:204: return LKL_ENOTSUP; /* an older loader, the PS5: no such import */`; `core/host/host.c:205: if (ki->mp_ncpus == NULL || cfg->one_cpu_plus1 - 1 >= (u32)*ki->mp_ncpus)`; `core/host/host.c:206: return LKL_EINVAL; /* not a CPU of this machine */`; `core/host/host_thread.c:324: return host_ki->cpuset_setthread(*(int *)(td + host_kabi->thread_td_tid), mask);`; `core/proc/proc_xstate.c:188: if (VI->cpuset_setthread == NULL || proc_g.vcpus <= 1 || td == NULL)`; `core/proc/proc_xstate.c:189: return -lkl_dev_errno_bsd_to_linux(LKL_ENOSYS); /* Linux -ENOSYS (38), not FreeBSD's 78: recorded by the guest, not enforced */`; `core/proc/proc_xstate.c:194: return i == 0 ? 0 : -lkl_dev_errno_bsd_to_linux((int)i);`; `kmod/lkl_loader/lkl_tables.c:812: if (update_gdt_fsbase != NULL)`
+  - Nearby error-handling evidence: `core/host/host.c:202: return LKL_EINVAL;`; `core/host/host.c:203: if (cfg != NULL && cfg->one_cpu_plus1 != 0) {`; `core/host/host.c:204: if (ki->cpuset_setthread == NULL)`; `core/host/host.c:205: return LKL_ENOTSUP; /* an older loader, the PS5: no such import */`; `core/host/host.c:206: if (ki->mp_ncpus == NULL || cfg->one_cpu_plus1 - 1 >= (u32)*ki->mp_ncpus)`; `core/host/host.c:207: return LKL_EINVAL; /* not a CPU of this machine */`; `core/host/host_thread.c:324: return host_ki->cpuset_setthread(*(int *)(td + host_kabi->thread_td_tid), mask);`; `core/proc/proc_xstate.c:188: if (VI->cpuset_setthread == NULL || proc_g.vcpus <= 1 || td == NULL)`; `core/proc/proc_xstate.c:189: return -lkl_dev_errno_bsd_to_linux(LKL_ENOSYS); /* Linux -ENOSYS (38), not FreeBSD's 78: recorded by the guest, not enforced */`; `core/proc/proc_xstate.c:194: return i == 0 ? 0 : -lkl_dev_errno_bsd_to_linux((int)i);`; `kmod/lkl_loader/lkl_tables.c:812: if (update_gdt_fsbase != NULL)`
 
 ### `kimports.crfree`
 
@@ -358,15 +358,15 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: native endpoint / reaper, native loader (not the portable blob).
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/proc/proc_core.c:1369` reader in imports_complete: `k->crfree && k->endpoint_cred_set && k->kern_thr_alloc && k->thread_cow_get && k->thread_cow_free &&`
-  - `core/proc/proc_core.c:1495` caller in lkl_proc_init: `VI->crfree(proc_g.cred);`
-  - `core/proc/proc_core.c:1681` caller in lkl_proc_fini: `VI->crfree(proc_g.cred);`
+  - `core/proc/proc_core.c:1371` reader in imports_complete: `k->crfree && k->endpoint_cred_set && k->kern_thr_alloc && k->thread_cow_get && k->thread_cow_free &&`
+  - `core/proc/proc_core.c:1497` caller in lkl_proc_init: `VI->crfree(proc_g.cred);`
+  - `core/proc/proc_core.c:1683` caller in lkl_proc_fini: `VI->crfree(proc_g.cred);`
   - `kmod/lkl_loader/lkl_tables.c:917` provider in lkl_native_tables: `BIND(crfree, crfree)`
   - `kmod/lkl_loader/lkl_tables.c:917` provider in lkl_native_tables: `BIND(crfree, crfree);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1371: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1372: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`; `core/proc/proc_core.c:1498: proc_mtx_free(proc_g.lock);`; `core/proc/proc_core.c:1684: proc_mtx_free(proc_g.lock);`
+  - Nearby source evidence: `core/proc/proc_core.c:1373: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1374: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`; `core/proc/proc_core.c:1500: proc_mtx_free(proc_g.lock);`; `core/proc/proc_core.c:1686: proc_mtx_free(proc_g.lock);`
 - Return/error contract: /* returns its argument (both tiers) */; declared return/signature `void (*crfree)(lki_ptr cred);`.
-  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:1493: proc_g.wait_mtx = NULL;`; `core/proc/proc_core.c:1494: if (proc_g.cred != NULL) {`; `core/proc/proc_core.c:1496: proc_g.cred = NULL;`; `core/proc/proc_core.c:1679: proc_g.wait_mtx = NULL;`; `core/proc/proc_core.c:1680: if (proc_g.cred != NULL) {`; `core/proc/proc_core.c:1682: proc_g.cred = NULL;`
+  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:1495: proc_g.wait_mtx = NULL;`; `core/proc/proc_core.c:1496: if (proc_g.cred != NULL) {`; `core/proc/proc_core.c:1498: proc_g.cred = NULL;`; `core/proc/proc_core.c:1681: proc_g.wait_mtx = NULL;`; `core/proc/proc_core.c:1682: if (proc_g.cred != NULL) {`; `core/proc/proc_core.c:1684: proc_g.cred = NULL;`
 
 ### `kimports.crhold`
 
@@ -381,14 +381,14 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: native endpoint / reaper, native loader (not the portable blob).
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/proc/proc_core.c:1368` reader in imports_complete: `k->pmap_protect && k->kern_sigaction && k->tdsignal && k->fpugetregs && k->fpusetregs && k->crhold &&`
-  - `core/proc/proc_core.c:1442` caller in lkl_proc_init: `proc_g.cred = VI->crhold(FLDPTR(cfg->boot_td, VK->thread_td_ucred));`
+  - `core/proc/proc_core.c:1370` reader in imports_complete: `k->pmap_protect && k->kern_sigaction && k->tdsignal && k->fpugetregs && k->fpusetregs && k->crhold &&`
+  - `core/proc/proc_core.c:1444` caller in lkl_proc_init: `proc_g.cred = VI->crhold(FLDPTR(cfg->boot_td, VK->thread_td_ucred));`
   - `kmod/lkl_loader/lkl_tables.c:916` provider in lkl_native_tables: `BIND(crhold, crhold)`
   - `kmod/lkl_loader/lkl_tables.c:916` provider in lkl_native_tables: `BIND(crhold, crhold);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_core.c:1371: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`
+  - Nearby source evidence: `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_core.c:1373: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`
 - Return/error contract: Returns its argument on both tiers (the import is declared as returning the cred). Used to capture the BOOT credentials.; declared return/signature `lki_ptr (*crhold)(lki_ptr cred);`.
-  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_core.c:1441: if (cfg->boot_td != NULL)`
+  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_core.c:1443: if (cfg->boot_td != NULL)`
 
 ### `kimports.critical_enter`
 
@@ -443,10 +443,10 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
   - `core/proc/proc_core.c:718` caller in do_fork: `(void)VI->endpoint_cred_set(p2, td2, proc_g.cred);`
-  - `core/proc/proc_core.c:1369` reader in imports_complete: `k->crfree && k->endpoint_cred_set && k->kern_thr_alloc && k->thread_cow_get && k->thread_cow_free &&`
+  - `core/proc/proc_core.c:1371` reader in imports_complete: `k->crfree && k->endpoint_cred_set && k->kern_thr_alloc && k->thread_cow_get && k->thread_cow_free &&`
   - `kmod/lkl_loader/lkl_tables.c:884` provider in lkl_native_tables: `i->endpoint_cred_set = native_endpoint_cred_set;`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1371: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1372: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`
+  - Nearby source evidence: `core/proc/proc_core.c:1373: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1374: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`
 - Return/error contract: Not a BSD symbol. Loader thunk over `proc_set_cred`: **11.4 returns the old ucred** (`kern_prot.c:1972`), **14.4 returns void** and maintains `cr_users` (`kern_prot.c:2774`); thread side: 11.4 `td_ucred = crhold(p_ucred)`, 14.4 `crcowfree(td); td_realucred = crcowget(p_ucred); td_ucred = td_realucred` (as `create_init`). Runs on a STOPPED fork child, no locks held by the caller.; declared return/signature `int (*endpoint_cred_set)(lki_ptr p, lki_ptr td, lki_ptr cred);`.
   - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:715: if (lkl_host_born_hook != NULL)`; `core/proc/proc_core.c:717: if (proc_g.cred != NULL)`
 
@@ -462,7 +462,7 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: FreeBSD syscall, trap or signal vector, native endpoint / reaper, native loader (not the portable blob).
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/proc/proc_core.c:1366` reader in imports_complete: `k->exit1 && k->kern_wait6 && k->vmspace_exec && k->vm_map_insert && k->vm_map_lock_ && k->vm_map_unlock_ &&`
+  - `core/proc/proc_core.c:1368` reader in imports_complete: `k->exit1 && k->kern_wait6 && k->vmspace_exec && k->vm_map_insert && k->vm_map_lock_ && k->vm_map_unlock_ &&`
   - `core/proc/proc_exit.c:81` caller in endpoint_exit: `VI->exit1(td, code, 0);`
   - `core/proc/proc_start.c:469` caller in lkl_endpoint_start: `VI->exit1(td, 0, 0); /* zombie for the reaper; ep freed there */`
   - `core/vec/vec_dispatch.c:412` caller in leave_dead: `VI->exit1(td, 0, LKL_VEC_SIGKILL); /* does not return */`
@@ -471,9 +471,9 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `kmod/lkl_loader/lkl_tables.c:914` provider in lkl_native_tables: `BIND(exit1, exit1)`
   - `kmod/lkl_loader/lkl_tables.c:914` provider in lkl_native_tables: `BIND(exit1, exit1);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
+  - Nearby source evidence: `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `void (*exit1)(lki_ptr td, int rval, int signo);`.
-  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_exit.c:78: * Linux has released its projection. Every other thread leaves here and never returns. */`; `core/vec/vec_dispatch.c:411: FLDPTR(td, VK->thread_td_emuldata) = NULL; /* the struct thread is recycled: leave no pointer into the endpoint behind */`; `core/vec/vec_dispatch.c:412: VI->exit1(td, 0, LKL_VEC_SIGKILL); /* does not return */`; `core/vec/vec_dispatch.c:758: return vec_kill_resume(td, kt);`; `core/vec/vec_dispatch.c:760: return 1;`; `core/vec/vec_dispatch.c:791: return 0;`; `core/vec/vec_dispatch.c:794: return 1;`
+  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_exit.c:78: * Linux has released its projection. Every other thread leaves here and never returns. */`; `core/vec/vec_dispatch.c:411: FLDPTR(td, VK->thread_td_emuldata) = NULL; /* the struct thread is recycled: leave no pointer into the endpoint behind */`; `core/vec/vec_dispatch.c:412: VI->exit1(td, 0, LKL_VEC_SIGKILL); /* does not return */`; `core/vec/vec_dispatch.c:758: return vec_kill_resume(td, kt);`; `core/vec/vec_dispatch.c:760: return 1;`; `core/vec/vec_dispatch.c:791: return 0;`; `core/vec/vec_dispatch.c:794: return 1;`
 
 ### `kimports.fdrop`
 
@@ -517,16 +517,16 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/dev/dev_snd.c:1684` reader in lkl_dev_snd_add: `ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL || ki->nanouptime == NULL)`
   - `core/dev/dev_snd_pa.c:406` caller in spa_close: `(void)DK(fdrop)(p->fp, td);`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/net/net_sock.c:274` caller in detach_close: `KI->fdrop(s->pend[s->npend].fp, td);`
-  - `core/net/net_sock.c:282` caller in detach_close: `KI->fdrop(s->fp, td);`
-  - `core/net/net_sock.c:698` caller in op_accept: `KI->fdrop(fp, td);`
-  - `core/net/net_sock.c:712` caller in op_accept: `KI->fdrop(fp, td);`
-  - `core/net/net_sock.c:1596` reader in lkl_net_init: `!KI->kern_ioctl || !KI->soreceive || !KI->fget || !KI->fdrop || !KI->soupcall_set ||`
+  - `core/net/net_sock.c:282` caller in detach_close: `KI->fdrop(s->pend[s->npend].fp, td);`
+  - `core/net/net_sock.c:290` caller in detach_close: `KI->fdrop(s->fp, td);`
+  - `core/net/net_sock.c:706` caller in op_accept: `KI->fdrop(fp, td);`
+  - `core/net/net_sock.c:720` caller in op_accept: `KI->fdrop(fp, td);`
+  - `core/net/net_sock.c:1628` reader in lkl_net_init: `!KI->kern_ioctl || !KI->soreceive || !KI->fget || !KI->fdrop || !KI->soupcall_set ||`
   - `kmod/lkl_loader/lkl_tables.c:850` provider in lkl_native_tables: `i->fdrop = native_fdrop;`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
   - Nearby source evidence: `core/bridge/window.c:609: lkl_host_hlock_unlock(W.lock);`; `core/bridge/window.c:764: lkl_host_hlock_unlock(W.lock);`; `core/bridge/window.c:969: lkl_host_hlock_unlock(W.lock);`; `core/bridge/window.c:1010: lkl_host_hlock_lock(W.lock);`; `core/bridge/window.c:1012: lkl_host_hlock_unlock(W.lock);`; `core/bridge/window.c:1016: lkl_host_hlock_lock(W.lock);`; `core/dev/dev_gpu.c:557: lkl_host_hlock_lock(gx.lock);`; `core/dev/dev_gpu.c:3566: if (g->lock != NULL)`; `core/dev/dev_gpu.c:3567: lkl_host_hlock_free(g->lock);`; `core/dev/dev_gpu.c:3568: if (gx.lock != NULL) {`; `core/dev/dev_snd.c:1624: if (d->lock != NULL)`; `core/dev/dev_snd.c:1625: lkl_host_hlock_free(d->lock);`
 - Return/error contract: `fdrop` is a macro (11.4 file.h:279, 14.4 file.h:316: `refcount_release` + `_fdrop`). Loader supplies a function wrapper; cites are for `_fdrop`.; declared return/signature `int (*fdrop)(lki_ptr fp, lki_ptr td);`.
-  - Nearby error-handling evidence: `core/bridge/bridge.c:310: if (rl->fp != NULL)`; `core/bridge/bridge.c:313: rl->fp = rl->so = NULL;`; `core/bridge/bridge.c:1497: c.req = NULL;`; `core/bridge/window.c:372: return 0;`; `core/bridge/window.c:376: return e;`; `core/bridge/window.c:610: if (dropfp != NULL)`; `core/bridge/window.c:612: return cur;`; `core/bridge/window.c:765: if (fp != NULL)`; `core/bridge/window.c:767: if (dropfp != NULL)`; `core/bridge/window.c:770: return 0;`; `core/bridge/window.c:970: if (fp != NULL)`; `core/bridge/window.c:972: return 0;`; `core/dev/dev_blk_file.c:171: if (error != 0)`; `core/dev/dev_blk_file.c:172: return error; /* fp stays ours: release() drops it */`; `core/dev/dev_blk_file.c:175: c->fp = NULL;`; `core/dev/dev_blk_file.c:176: return 0;`; `core/dev/dev_blk_file.c:198: if (c->fp != NULL)`; `core/dev/dev_blk_file.c:216: return LKL_EINVAL;`; `core/dev/dev_blk_file.c:217: if (ki->kern_preadv == NULL || ki->kern_pwritev == NULL || ki->kern_fsync == NULL ||`; `core/dev/dev_blk_file.c:218: ki->kern_close == NULL || ki->fget == NULL || ki->finstall == NULL || ki->fdrop == NULL ||`; `core/dev/dev_blk_file.c:219: ki->cap_rights_init_ == NULL)`; `core/dev/dev_blk_file.c:220: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:552: e = DK(fget)(td, kfd_src, NULL, &fp);`; `core/dev/dev_gpu.c:554: e = DK(finstall)(td, fp, kfd, 0, NULL);`; `core/dev/dev_gpu.c:2372: e = DK(fget)(td, fd, NULL, &fp);`; `core/dev/dev_gpu.c:3263: return;`; `core/dev/dev_gpu.c:3267: g->dir_fp = NULL;`; `core/dev/dev_gpu.c:3268: if (g->wl_dir_fp != NULL) {`; `core/dev/dev_gpu.c:3269: e = DK(finstall)(td, g->wl_dir_fp, &g->wl_dir_fd, 0, NULL);`; `core/dev/dev_gpu.c:3273: return;`; `core/dev/dev_gpu.c:3277: g->wl_dir_fp = NULL;`; `core/dev/dev_gpu.c:3279: e = DK(kq_op)(td, LKL_KQ_CREATE, -1, -1, NULL, NULL, 0, 0); /* returns the kqueue descriptor */`; `core/dev/dev_gpu.c:3562: if (g->dir_fp != NULL)`; `core/dev/dev_gpu.c:3564: if (g->wl_dir_fp != NULL)`; `core/dev/dev_gpu.c:3566: if (g->lock != NULL)`; `core/dev/dev_gpu.c:3568: if (gx.lock != NULL) {`; `core/dev/dev_gpu.c:3647: return LKL_EBUSY;`; `core/dev/dev_gpu.c:3648: if (ki->kq_op == NULL || ki->shm_map == NULL || ki->shm_unmap == NULL || ki->pmap_kextract == NULL || ki->shm_file_info == NULL ||`; `core/dev/dev_gpu.c:3649: ki->m_freem == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL ||`; `core/dev/dev_gpu.c:3650: ki->kern_setsockopt == NULL || ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL)`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_gpu_scanout.c:1317: if (sc->blob_map != NULL)`; `core/dev/dev_gpu_scanout.c:1319: if (sc->blob_fp != NULL)`; `core/dev/dev_gpu_scanout.c:1321: sc->blob_map = NULL;`; `core/dev/dev_gpu_scanout.c:1322: sc->blob_fp = NULL;`; `core/dev/dev_gpu_scanout.c:1677: if (fp != NULL)`; `core/dev/dev_gpu_scanout.c:1681: return;`; `core/dev/dev_gpu_scanout.c:1690: return;`; `core/dev/dev_gpu_vtest.c:415: if (c->fp != NULL) {`; `core/dev/dev_gpu_vtest.c:417: c->fp = NULL;`; `core/dev/dev_gpu_vtest.c:419: c->so = NULL;`; `core/dev/dev_gpu_wl.c:434: if (p->map != NULL)`; `core/dev/dev_gpu_wl.c:436: if (p->fp != NULL)`; `core/dev/dev_snd.c:1320: return;`; `core/dev/dev_snd.c:1324: d->dir_fp = NULL;`; `core/dev/dev_snd.c:1325: e = DK(kq_op)(td, LKL_KQ_CREATE, -1, -1, NULL, NULL, 0, 0); /* returns the kqueue descriptor */`; `core/dev/dev_snd.c:1622: if (d->dir_fp != NULL)`; `core/dev/dev_snd.c:1624: if (d->lock != NULL)`; `core/dev/dev_snd.c:1681: if (snd_dev0 != NULL)`; `core/dev/dev_snd.c:1682: return LKL_EBUSY;`; `core/dev/dev_snd.c:1683: if (ki->kq_op == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL || ki->kern_setsockopt == NULL ||`; `core/dev/dev_snd.c:1684: ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL || ki->nanouptime == NULL)`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd_pa.c:405: if (p->fp != NULL)`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:284: s->fp = s->so = NULL;`; `core/net/net_sock.c:285: return e;`; `core/net/net_sock.c:696: if (s == NULL) {`; `core/net/net_sock.c:699: return -LX_EMFILE;`; `core/net/net_sock.c:713: return nerr(e);`; `core/net/net_sock.c:1598: return LKL_ENOSYS;`
+  - Nearby error-handling evidence: `core/bridge/bridge.c:310: if (rl->fp != NULL)`; `core/bridge/bridge.c:313: rl->fp = rl->so = NULL;`; `core/bridge/bridge.c:1497: c.req = NULL;`; `core/bridge/window.c:372: return 0;`; `core/bridge/window.c:376: return e;`; `core/bridge/window.c:610: if (dropfp != NULL)`; `core/bridge/window.c:612: return cur;`; `core/bridge/window.c:765: if (fp != NULL)`; `core/bridge/window.c:767: if (dropfp != NULL)`; `core/bridge/window.c:770: return 0;`; `core/bridge/window.c:970: if (fp != NULL)`; `core/bridge/window.c:972: return 0;`; `core/dev/dev_blk_file.c:171: if (error != 0)`; `core/dev/dev_blk_file.c:172: return error; /* fp stays ours: release() drops it */`; `core/dev/dev_blk_file.c:175: c->fp = NULL;`; `core/dev/dev_blk_file.c:176: return 0;`; `core/dev/dev_blk_file.c:198: if (c->fp != NULL)`; `core/dev/dev_blk_file.c:216: return LKL_EINVAL;`; `core/dev/dev_blk_file.c:217: if (ki->kern_preadv == NULL || ki->kern_pwritev == NULL || ki->kern_fsync == NULL ||`; `core/dev/dev_blk_file.c:218: ki->kern_close == NULL || ki->fget == NULL || ki->finstall == NULL || ki->fdrop == NULL ||`; `core/dev/dev_blk_file.c:219: ki->cap_rights_init_ == NULL)`; `core/dev/dev_blk_file.c:220: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:552: e = DK(fget)(td, kfd_src, NULL, &fp);`; `core/dev/dev_gpu.c:554: e = DK(finstall)(td, fp, kfd, 0, NULL);`; `core/dev/dev_gpu.c:2372: e = DK(fget)(td, fd, NULL, &fp);`; `core/dev/dev_gpu.c:3263: return;`; `core/dev/dev_gpu.c:3267: g->dir_fp = NULL;`; `core/dev/dev_gpu.c:3268: if (g->wl_dir_fp != NULL) {`; `core/dev/dev_gpu.c:3269: e = DK(finstall)(td, g->wl_dir_fp, &g->wl_dir_fd, 0, NULL);`; `core/dev/dev_gpu.c:3273: return;`; `core/dev/dev_gpu.c:3277: g->wl_dir_fp = NULL;`; `core/dev/dev_gpu.c:3279: e = DK(kq_op)(td, LKL_KQ_CREATE, -1, -1, NULL, NULL, 0, 0); /* returns the kqueue descriptor */`; `core/dev/dev_gpu.c:3562: if (g->dir_fp != NULL)`; `core/dev/dev_gpu.c:3564: if (g->wl_dir_fp != NULL)`; `core/dev/dev_gpu.c:3566: if (g->lock != NULL)`; `core/dev/dev_gpu.c:3568: if (gx.lock != NULL) {`; `core/dev/dev_gpu.c:3647: return LKL_EBUSY;`; `core/dev/dev_gpu.c:3648: if (ki->kq_op == NULL || ki->shm_map == NULL || ki->shm_unmap == NULL || ki->pmap_kextract == NULL || ki->shm_file_info == NULL ||`; `core/dev/dev_gpu.c:3649: ki->m_freem == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL ||`; `core/dev/dev_gpu.c:3650: ki->kern_setsockopt == NULL || ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL)`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_gpu_scanout.c:1317: if (sc->blob_map != NULL)`; `core/dev/dev_gpu_scanout.c:1319: if (sc->blob_fp != NULL)`; `core/dev/dev_gpu_scanout.c:1321: sc->blob_map = NULL;`; `core/dev/dev_gpu_scanout.c:1322: sc->blob_fp = NULL;`; `core/dev/dev_gpu_scanout.c:1677: if (fp != NULL)`; `core/dev/dev_gpu_scanout.c:1681: return;`; `core/dev/dev_gpu_scanout.c:1690: return;`; `core/dev/dev_gpu_vtest.c:415: if (c->fp != NULL) {`; `core/dev/dev_gpu_vtest.c:417: c->fp = NULL;`; `core/dev/dev_gpu_vtest.c:419: c->so = NULL;`; `core/dev/dev_gpu_wl.c:434: if (p->map != NULL)`; `core/dev/dev_gpu_wl.c:436: if (p->fp != NULL)`; `core/dev/dev_snd.c:1320: return;`; `core/dev/dev_snd.c:1324: d->dir_fp = NULL;`; `core/dev/dev_snd.c:1325: e = DK(kq_op)(td, LKL_KQ_CREATE, -1, -1, NULL, NULL, 0, 0); /* returns the kqueue descriptor */`; `core/dev/dev_snd.c:1622: if (d->dir_fp != NULL)`; `core/dev/dev_snd.c:1624: if (d->lock != NULL)`; `core/dev/dev_snd.c:1681: if (snd_dev0 != NULL)`; `core/dev/dev_snd.c:1682: return LKL_EBUSY;`; `core/dev/dev_snd.c:1683: if (ki->kq_op == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL || ki->kern_setsockopt == NULL ||`; `core/dev/dev_snd.c:1684: ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL || ki->nanouptime == NULL)`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd_pa.c:405: if (p->fp != NULL)`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:292: s->fp = s->so = NULL;`; `core/net/net_sock.c:293: return e;`; `core/net/net_sock.c:704: if (s == NULL) {`; `core/net/net_sock.c:707: return -LX_EMFILE;`; `core/net/net_sock.c:721: return nerr(e);`; `core/net/net_sock.c:1630: return LKL_ENOSYS;`
 
 ### `kimports.fget`
 
@@ -560,12 +560,12 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/dev/dev_snd.c:1719` caller in lkl_dev_snd_add: `err = ki->fget(dev_curthread(), cfg->dirfd, rights, &d->dir_fp);`
   - `core/dev/dev_snd_pa.c:447` caller in spa_connect: `e = DK(fget)(td, fd, NULL, &p->fp);`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/net/net_sock.c:249` caller in attach: `e = KI->fget(td, fd, NULL, &fp);`
-  - `core/net/net_sock.c:1596` reader in lkl_net_init: `!KI->kern_ioctl || !KI->soreceive || !KI->fget || !KI->fdrop || !KI->soupcall_set ||`
+  - `core/net/net_sock.c:257` caller in attach: `e = KI->fget(td, fd, NULL, &fp);`
+  - `core/net/net_sock.c:1628` reader in lkl_net_init: `!KI->kern_ioctl || !KI->soreceive || !KI->fget || !KI->fdrop || !KI->soupcall_set ||`
   - `kmod/lkl_loader/lkl_tables.c:847` provider in lkl_native_tables: `i->fget = native_fget;`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: `cap_rights_t *` (11) vs `const cap_rights_t *` (14). The import accepts NULL rights: the loader wrapper then passes `&cap_no_rights` (14.4) / a zero-initialised `cap_rights_t` (11.4).; declared return/signature `int (*fget)(lki_ptr td, int fd, const void *cap_rights, lki_ptr *fpp);`.
-  - Nearby error-handling evidence: `core/bridge/bridge.c:462: e = KI->fget(td, fd, NULL, &fp);`; `core/bridge/bridge.c:854: e = KI->fget(td, rsv[0], NULL, &fp);`; `core/bridge/bridge.c:1491: return e;`; `core/bridge/bridge.c:1492: c.fp = NULL;`; `core/bridge/bridge.c:1493: e = KI->fget(td, a->dirfd, NULL, &c.fp);`; `core/bridge/bridge.c:1495: return e;`; `core/bridge/window.c:283: return LKL_EINVAL;`; `core/bridge/window.c:284: if (KI->shm_map == NULL || KI->shm_unmap == NULL || KI->pmap_kextract == NULL || KI->shm_file_info == NULL || KI->PHYS_TO_VM_PAGE == NULL)`; `core/bridge/window.c:285: return W_ENOSYS;`; `core/bridge/window.c:286: e = KI->fget(td, kfd, NULL, &fp);`; `core/bridge/window.c:288: return e;`; `core/bridge/window.c:815: e = KI->fget(td, fd, NULL, &fp);`; `core/bridge/window.c:818: fp = NULL;`; `core/dev/dev_blk_file.c:216: return LKL_EINVAL;`; `core/dev/dev_blk_file.c:217: if (ki->kern_preadv == NULL || ki->kern_pwritev == NULL || ki->kern_fsync == NULL ||`; `core/dev/dev_blk_file.c:218: ki->kern_close == NULL || ki->fget == NULL || ki->finstall == NULL || ki->fdrop == NULL ||`; `core/dev/dev_blk_file.c:219: ki->cap_rights_init_ == NULL)`; `core/dev/dev_blk_file.c:220: return LKL_ENOSYS;`; `core/dev/dev_blk_file.c:233: error = ki->fget(boot_td, disk->fd, rights, &c->fp);`; `core/dev/dev_blk_file.c:234: if (error != 0) {`; `core/dev/dev_blk_file.c:235: c->fp = NULL;`; `core/dev/dev_gpu.c:550: return GB_ENOENT;`; `core/dev/dev_gpu.c:552: e = DK(fget)(td, kfd_src, NULL, &fp);`; `core/dev/dev_gpu.c:554: e = DK(finstall)(td, fp, kfd, 0, NULL);`; `core/dev/dev_gpu.c:2372: e = DK(fget)(td, fd, NULL, &fp);`; `core/dev/dev_gpu.c:3647: return LKL_EBUSY;`; `core/dev/dev_gpu.c:3648: if (ki->kq_op == NULL || ki->shm_map == NULL || ki->shm_unmap == NULL || ki->pmap_kextract == NULL || ki->shm_file_info == NULL ||`; `core/dev/dev_gpu.c:3649: ki->m_freem == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL ||`; `core/dev/dev_gpu.c:3650: ki->kern_setsockopt == NULL || ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL)`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3725: err = ki->fget(dev_curthread(), cfg->dirfd, rights, &g->dir_fp);`; `core/dev/dev_gpu.c:3726: if (err != 0) {`; `core/dev/dev_gpu.c:3727: g->dir_fp = NULL;`; `core/dev/dev_gpu.c:3732: err = LKL_ENOSYS;`; `core/dev/dev_gpu.c:3735: err = ki->fget(dev_curthread(), cfg->wl_dirfd, rights, &g->wl_dir_fp);`; `core/dev/dev_gpu.c:3736: if (err != 0) {`; `core/dev/dev_gpu.c:3737: g->wl_dir_fp = NULL;`; `core/dev/dev_gpu_scanout.c:1666: return;`; `core/dev/dev_gpu_scanout.c:1668: e = DK(fget)(td, r->fd, NULL, &fp);`; `core/dev/dev_gpu_vtest.c:471: e = DK(fget)(td, fd, NULL, &c->fp);`; `core/dev/dev_gpu_vtest.c:473: c->fp = NULL;`; `core/dev/dev_gpu_wl.c:464: e = DK(fget)(td, fd, NULL, &p->fp);`; `core/dev/dev_gpu_wl.c:466: p->fp = NULL;`; `core/dev/dev_snd.c:1681: if (snd_dev0 != NULL)`; `core/dev/dev_snd.c:1682: return LKL_EBUSY;`; `core/dev/dev_snd.c:1683: if (ki->kq_op == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL || ki->kern_setsockopt == NULL ||`; `core/dev/dev_snd.c:1684: ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL || ki->nanouptime == NULL)`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd.c:1719: err = ki->fget(dev_curthread(), cfg->dirfd, rights, &d->dir_fp);`; `core/dev/dev_snd.c:1720: if (err != 0) {`; `core/dev/dev_snd.c:1721: d->dir_fp = NULL;`; `core/dev/dev_snd_pa.c:447: e = DK(fget)(td, fd, NULL, &p->fp);`; `core/dev/dev_snd_pa.c:449: p->fp = NULL;`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:248: if (fp == NULL) {`; `core/net/net_sock.c:249: e = KI->fget(td, fd, NULL, &fp);`; `core/net/net_sock.c:251: return e;`; `core/net/net_sock.c:1598: return LKL_ENOSYS;`
+  - Nearby error-handling evidence: `core/bridge/bridge.c:462: e = KI->fget(td, fd, NULL, &fp);`; `core/bridge/bridge.c:854: e = KI->fget(td, rsv[0], NULL, &fp);`; `core/bridge/bridge.c:1491: return e;`; `core/bridge/bridge.c:1492: c.fp = NULL;`; `core/bridge/bridge.c:1493: e = KI->fget(td, a->dirfd, NULL, &c.fp);`; `core/bridge/bridge.c:1495: return e;`; `core/bridge/window.c:283: return LKL_EINVAL;`; `core/bridge/window.c:284: if (KI->shm_map == NULL || KI->shm_unmap == NULL || KI->pmap_kextract == NULL || KI->shm_file_info == NULL || KI->PHYS_TO_VM_PAGE == NULL)`; `core/bridge/window.c:285: return W_ENOSYS;`; `core/bridge/window.c:286: e = KI->fget(td, kfd, NULL, &fp);`; `core/bridge/window.c:288: return e;`; `core/bridge/window.c:815: e = KI->fget(td, fd, NULL, &fp);`; `core/bridge/window.c:818: fp = NULL;`; `core/dev/dev_blk_file.c:216: return LKL_EINVAL;`; `core/dev/dev_blk_file.c:217: if (ki->kern_preadv == NULL || ki->kern_pwritev == NULL || ki->kern_fsync == NULL ||`; `core/dev/dev_blk_file.c:218: ki->kern_close == NULL || ki->fget == NULL || ki->finstall == NULL || ki->fdrop == NULL ||`; `core/dev/dev_blk_file.c:219: ki->cap_rights_init_ == NULL)`; `core/dev/dev_blk_file.c:220: return LKL_ENOSYS;`; `core/dev/dev_blk_file.c:233: error = ki->fget(boot_td, disk->fd, rights, &c->fp);`; `core/dev/dev_blk_file.c:234: if (error != 0) {`; `core/dev/dev_blk_file.c:235: c->fp = NULL;`; `core/dev/dev_gpu.c:550: return GB_ENOENT;`; `core/dev/dev_gpu.c:552: e = DK(fget)(td, kfd_src, NULL, &fp);`; `core/dev/dev_gpu.c:554: e = DK(finstall)(td, fp, kfd, 0, NULL);`; `core/dev/dev_gpu.c:2372: e = DK(fget)(td, fd, NULL, &fp);`; `core/dev/dev_gpu.c:3647: return LKL_EBUSY;`; `core/dev/dev_gpu.c:3648: if (ki->kq_op == NULL || ki->shm_map == NULL || ki->shm_unmap == NULL || ki->pmap_kextract == NULL || ki->shm_file_info == NULL ||`; `core/dev/dev_gpu.c:3649: ki->m_freem == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL ||`; `core/dev/dev_gpu.c:3650: ki->kern_setsockopt == NULL || ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL)`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3725: err = ki->fget(dev_curthread(), cfg->dirfd, rights, &g->dir_fp);`; `core/dev/dev_gpu.c:3726: if (err != 0) {`; `core/dev/dev_gpu.c:3727: g->dir_fp = NULL;`; `core/dev/dev_gpu.c:3732: err = LKL_ENOSYS;`; `core/dev/dev_gpu.c:3735: err = ki->fget(dev_curthread(), cfg->wl_dirfd, rights, &g->wl_dir_fp);`; `core/dev/dev_gpu.c:3736: if (err != 0) {`; `core/dev/dev_gpu.c:3737: g->wl_dir_fp = NULL;`; `core/dev/dev_gpu_scanout.c:1666: return;`; `core/dev/dev_gpu_scanout.c:1668: e = DK(fget)(td, r->fd, NULL, &fp);`; `core/dev/dev_gpu_vtest.c:471: e = DK(fget)(td, fd, NULL, &c->fp);`; `core/dev/dev_gpu_vtest.c:473: c->fp = NULL;`; `core/dev/dev_gpu_wl.c:464: e = DK(fget)(td, fd, NULL, &p->fp);`; `core/dev/dev_gpu_wl.c:466: p->fp = NULL;`; `core/dev/dev_snd.c:1681: if (snd_dev0 != NULL)`; `core/dev/dev_snd.c:1682: return LKL_EBUSY;`; `core/dev/dev_snd.c:1683: if (ki->kq_op == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL || ki->kern_setsockopt == NULL ||`; `core/dev/dev_snd.c:1684: ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL || ki->nanouptime == NULL)`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd.c:1719: err = ki->fget(dev_curthread(), cfg->dirfd, rights, &d->dir_fp);`; `core/dev/dev_snd.c:1720: if (err != 0) {`; `core/dev/dev_snd.c:1721: d->dir_fp = NULL;`; `core/dev/dev_snd_pa.c:447: e = DK(fget)(td, fd, NULL, &p->fp);`; `core/dev/dev_snd_pa.c:449: p->fp = NULL;`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:256: if (fp == NULL) {`; `core/net/net_sock.c:257: e = KI->fget(td, fd, NULL, &fp);`; `core/net/net_sock.c:259: return e;`; `core/net/net_sock.c:1630: return LKL_ENOSYS;`
 
 ### `kimports.finstall`
 
@@ -617,13 +617,13 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
   - `core/proc/proc_core.c:705` caller in do_fork: `err = PROC_INJECT(PI_FORK1) ? LKL_ENOMEM : VI->fork1(td, frbuf);`
-  - `core/proc/proc_core.c:1365` reader in imports_complete: `return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
+  - `core/proc/proc_core.c:1367` reader in imports_complete: `return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
   - `kmod/lkl_loader/lkl_tables.c:897` provider in lkl_native_tables: `BIND(fork1, NATIVE_FORK1)`
   - `kmod/lkl_loader/lkl_tables.c:897` provider in lkl_native_tables: `BIND(fork1, NATIVE_FORK1);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `kmod/lkl_loader/lkl_tables.c:899: BIND(mtx_unlock_spin_flags_, __mtx_unlock_spin_flags);`
+  - Nearby source evidence: `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `kmod/lkl_loader/lkl_tables.c:899: BIND(mtx_unlock_spin_flags_, __mtx_unlock_spin_flags);`
 - Return/error contract: **11.4 already has `fork1(td, struct fork_req *)`** (proc.h:978); layouts of `fork_req` identical on both tiers (14.4 adds FR2_SHARE_PATHS/FR2_KPROC flag values). Plan 2.0 listed the older 11.0-style int-arg form; that form does not exist in 11.4.; declared return/signature `int (*fork1)(lki_ptr td, lki_ptr fork_req);`.
-  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:705: err = PROC_INJECT(PI_FORK1) ? LKL_ENOMEM : VI->fork1(td, frbuf);`; `core/proc/proc_core.c:706: proc_step_fork1(ft0, err != 0 || p2 == NULL);`; `core/proc/proc_core.c:708: if (err != 0 || p2 == NULL) {`; `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
+  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:705: err = PROC_INJECT(PI_FORK1) ? LKL_ENOMEM : VI->fork1(td, frbuf);`; `core/proc/proc_core.c:706: proc_step_fork1(ft0, err != 0 || p2 == NULL);`; `core/proc/proc_core.c:708: if (err != 0 || p2 == NULL) {`; `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
 
 ### `kimports.fpugetregs`
 
@@ -637,14 +637,14 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: native endpoint / reaper, native loader (not the portable blob).
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/proc/proc_core.c:1368` reader in imports_complete: `k->pmap_protect && k->kern_sigaction && k->tdsignal && k->fpugetregs && k->fpusetregs && k->crhold &&`
+  - `core/proc/proc_core.c:1370` reader in imports_complete: `k->pmap_protect && k->kern_sigaction && k->tdsignal && k->fpugetregs && k->fpusetregs && k->crhold &&`
   - `core/proc/proc_xstate.c:64` caller in xstate_get: `err = VI->fpugetregs(td);`
   - `kmod/lkl_loader/lkl_tables.c:920` provider in lkl_native_tables: `BIND(fpugetregs, fpugetregs)`
   - `kmod/lkl_loader/lkl_tables.c:920` provider in lkl_native_tables: `BIND(fpugetregs, fpugetregs);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_core.c:1371: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`
+  - Nearby source evidence: `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_core.c:1373: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `int (*fpugetregs)(lki_ptr td);`.
-  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_xstate.c:63: return -LKL_EINVAL;`; `core/proc/proc_xstate.c:64: err = VI->fpugetregs(td);`; `core/proc/proc_xstate.c:65: if (err != 0 && (unsigned)(err - 0x20000) > 2) /* FreeBSD returns 0x2000x (_MC_FPOWNED_*); an adapter that refuses (PS5: its premise check) answers an errno, and the save area is then stale */`; `core/proc/proc_xstate.c:66: return -LKL_EINVAL;`
+  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_xstate.c:63: return -LKL_EINVAL;`; `core/proc/proc_xstate.c:64: err = VI->fpugetregs(td);`; `core/proc/proc_xstate.c:65: if (err != 0 && (unsigned)(err - 0x20000) > 2) /* FreeBSD returns 0x2000x (_MC_FPOWNED_*); an adapter that refuses (PS5: its premise check) answers an errno, and the save area is then stale */`; `core/proc/proc_xstate.c:66: return -LKL_EINVAL;`
 
 ### `kimports.fpusetregs`
 
@@ -658,15 +658,15 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: native endpoint / reaper, native loader (not the portable blob).
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/proc/proc_core.c:1368` reader in imports_complete: `k->pmap_protect && k->kern_sigaction && k->tdsignal && k->fpugetregs && k->fpusetregs && k->crhold &&`
+  - `core/proc/proc_core.c:1370` reader in imports_complete: `k->pmap_protect && k->kern_sigaction && k->tdsignal && k->fpugetregs && k->fpusetregs && k->crhold &&`
   - `core/proc/proc_xstate.c:98` caller in xstate_set: `err = VI->fpusetregs(td, (void *)in->data, (char *)zero_header, sizeof(zero_header));`
   - `core/proc/proc_xstate.c:100` caller in xstate_set: `err = VI->fpusetregs(td, (void *)in->data, (char *)in->data + 512, in->size - 512);`
   - `kmod/lkl_loader/lkl_tables.c:921` provider in lkl_native_tables: `BIND(fpusetregs, fpusetregs)`
   - `kmod/lkl_loader/lkl_tables.c:921` provider in lkl_native_tables: `BIND(fpusetregs, fpusetregs);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_core.c:1371: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`
+  - Nearby source evidence: `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_core.c:1373: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `int (*fpusetregs)(lki_ptr td, void *addr, char *xfpustate, lki_ulong xfpustate_size);`.
-  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_xstate.c:98: err = VI->fpusetregs(td, (void *)in->data, (char *)zero_header, sizeof(zero_header));`; `core/proc/proc_xstate.c:100: err = VI->fpusetregs(td, (void *)in->data, (char *)in->data + 512, in->size - 512);`; `core/proc/proc_xstate.c:102: return err == 0 ? 0 : -lkl_dev_errno_bsd_to_linux(err);`
+  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_xstate.c:98: err = VI->fpusetregs(td, (void *)in->data, (char *)zero_header, sizeof(zero_header));`; `core/proc/proc_xstate.c:100: err = VI->fpusetregs(td, (void *)in->data, (char *)in->data + 512, in->size - 512);`; `core/proc/proc_xstate.c:102: return err == 0 ? 0 : -lkl_dev_errno_bsd_to_linux(err);`
 
 ### `kimports.free`
 
@@ -680,16 +680,16 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: LKL host callback / worker, control syscall / core state machine, native loader (not the portable blob).
 - Source call/access/provider sites:
   - `core/entry/boot.c:203` caller in lkl_core_guarded: `lki->free(stk, lki->m_lkl);`
-  - `core/host/host.c:112` caller in host_alloc_audit_report: `HK(free)(tab, HK(m_lkl));`
-  - `core/host/host.c:139` caller in host_kfree: `HK(free)(p, HK(m_lkl));`
-  - `core/host/host.c:146` reader in imports_ok: `return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`
+  - `core/host/host.c:113` caller in host_alloc_audit_report: `HK(free)(tab, HK(m_lkl));`
+  - `core/host/host.c:140` caller in host_kfree: `HK(free)(p, HK(m_lkl));`
+  - `core/host/host.c:147` reader in imports_ok: `return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
   - `kmod/lkl_loader/lkl_tables.c:789` provider in lkl_native_tables: `BIND(free, free)`
   - `kmod/lkl_loader/lkl_tables.c:789` provider in lkl_native_tables: `BIND(free, free);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/host/host.c:147: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:148: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
+  - Nearby source evidence: `core/host/host.c:148: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:149: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `void (*free)(void *addr, lki_ptr malloc_type);`.
-  - Nearby error-handling evidence: `core/entry/boot.c:205: return g.rc;`; `core/host/host.c:111: audit_tab = NULL;`; `core/host/host.c:137: if (tab != NULL)`; `core/host/host.c:146: return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
+  - Nearby error-handling evidence: `core/entry/boot.c:205: return g.rc;`; `core/host/host.c:112: audit_tab = NULL;`; `core/host/host.c:138: if (tab != NULL)`; `core/host/host.c:147: return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
 
 ### `kimports.free_soname`
 
@@ -704,18 +704,18 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: native loader (not the portable blob), socket / upcall.
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/net/net_sock.c:518` caller in save_native_name: `KI->free_soname(sa);`
-  - `core/net/net_sock.c:743` caller in op_name: `KI->free_soname(sa);`
-  - `core/net/net_sock.c:1029` caller in op_recv: `KI->free_soname(psa);`
-  - `core/net/net_sock.c:1047` caller in op_recv: `KI->free_soname(psa);`
-  - `core/net/net_sock.c:1098` caller in peek_readable: `KI->free_soname(psa);`
-  - `core/net/net_sock.c:1131` caller in urgent_pending: `KI->free_soname(psa);`
-  - `core/net/net_sock.c:1169` caller in op_poll: `KI->free_soname(sa);`
-  - `core/net/net_sock.c:1595` reader in lkl_net_init: `!KI->kern_close || !KI->kern_getsockname || !KI->kern_getpeername || !KI->free_soname ||`
+  - `core/net/net_sock.c:526` caller in save_native_name: `KI->free_soname(sa);`
+  - `core/net/net_sock.c:751` caller in op_name: `KI->free_soname(sa);`
+  - `core/net/net_sock.c:1037` caller in op_recv: `KI->free_soname(psa);`
+  - `core/net/net_sock.c:1055` caller in op_recv: `KI->free_soname(psa);`
+  - `core/net/net_sock.c:1111` caller in peek_readable: `KI->free_soname(psa);`
+  - `core/net/net_sock.c:1148` caller in urgent_pending: `KI->free_soname(psa);`
+  - `core/net/net_sock.c:1186` caller in op_poll: `KI->free_soname(sa);`
+  - `core/net/net_sock.c:1627` reader in lkl_net_init: `!KI->kern_close || !KI->kern_getsockname || !KI->kern_getpeername || !KI->free_soname ||`
   - `kmod/lkl_loader/lkl_tables.c:863` provider in lkl_native_tables: `i->free_soname = native_free_soname;`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: Not a BSD symbol: thunk over `free(sa, M_SONAME)`.; declared return/signature `void (*free_soname)(void *sa);`.
-  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:519: return 0;`; `core/net/net_sock.c:744: return e;`; `core/net/net_sock.c:1028: if (psa != NULL)`; `core/net/net_sock.c:1030: return -err;`; `core/net/net_sock.c:1044: if (r->local_address != NULL)`; `core/net/net_sock.c:1046: if (psa != NULL)`; `core/net/net_sock.c:1096: e = KI->soreceive(s->so, &psa, uiob, NULL, NULL, &flags);`; `core/net/net_sock.c:1097: if (psa != NULL)`; `core/net/net_sock.c:1100: return 0;`; `core/net/net_sock.c:1129: e = KI->soreceive(s->so, &psa, uiob, NULL, NULL, &flags);`; `core/net/net_sock.c:1130: if (psa != NULL)`; `core/net/net_sock.c:1132: return e == 0;`; `core/net/net_sock.c:1168: return 0; /* still connecting */`; `core/net/net_sock.c:1598: return LKL_ENOSYS;`
+  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:527: return 0;`; `core/net/net_sock.c:752: return e;`; `core/net/net_sock.c:1036: if (psa != NULL)`; `core/net/net_sock.c:1038: return -err;`; `core/net/net_sock.c:1052: if (r->local_address != NULL)`; `core/net/net_sock.c:1054: if (psa != NULL)`; `core/net/net_sock.c:1109: e = KI->soreceive(s->so, &psa, uiob, NULL, NULL, &flags);`; `core/net/net_sock.c:1110: if (psa != NULL)`; `core/net/net_sock.c:1113: return 0;`; `core/net/net_sock.c:1146: e = KI->soreceive(s->so, &psa, uiob, NULL, NULL, &flags);`; `core/net/net_sock.c:1147: if (psa != NULL)`; `core/net/net_sock.c:1149: return e == 0;`; `core/net/net_sock.c:1185: return 0; /* still connecting */`; `core/net/net_sock.c:1630: return LKL_ENOSYS;`
 
 ### `kimports.hz`
 
@@ -768,13 +768,13 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: native loader (not the portable blob), socket / upcall.
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/net/net_sock.c:671` caller in accept_native: `e = KI->kern_accept(td, l->fd, NULL, NULL, fp);`
-  - `core/net/net_sock.c:1593` reader in lkl_net_init: `!KI->kern_socket || !KI->kern_bindat || !KI->kern_connectat || !KI->kern_listen || !KI->kern_accept ||`
+  - `core/net/net_sock.c:679` caller in accept_native: `e = KI->kern_accept(td, l->fd, NULL, NULL, fp);`
+  - `core/net/net_sock.c:1625` reader in lkl_net_init: `!KI->kern_socket || !KI->kern_bindat || !KI->kern_connectat || !KI->kern_listen || !KI->kern_accept ||`
   - `kmod/lkl_loader/lkl_tables.c:855` provider in lkl_native_tables: `BIND(kern_accept, kern_accept)`
   - `kmod/lkl_loader/lkl_tables.c:855` provider in lkl_native_tables: `BIND(kern_accept, kern_accept);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `int (*kern_accept)(lki_ptr td, int s, void **name, unsigned int *namelen, lki_ptr *fp);`.
-  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:670: *fp = NULL;`; `core/net/net_sock.c:671: e = KI->kern_accept(td, l->fd, NULL, NULL, fp);`; `core/net/net_sock.c:674: return e;`; `core/net/net_sock.c:1590: return LKL_EINVAL;`
+  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:678: *fp = NULL;`; `core/net/net_sock.c:679: e = KI->kern_accept(td, l->fd, NULL, NULL, fp);`; `core/net/net_sock.c:682: return e;`; `core/net/net_sock.c:1622: return LKL_EINVAL;`
 
 ### `kimports.kern_bindat`
 
@@ -788,15 +788,15 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: native loader (not the portable blob), socket / upcall.
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/net/net_sock.c:577` caller in op_bind: `e = KI->kern_bindat(td, FB_AT_FDCWD, s->fd, nat);`
-  - `core/net/net_sock.c:581` caller in op_bind: `e = KI->kern_bindat(td, FB_AT_FDCWD, s->fd, nat);`
-  - `core/net/net_sock.c:584` caller in op_bind: `e = KI->kern_bindat(td, FB_AT_FDCWD, s->fd, nat);`
-  - `core/net/net_sock.c:1593` reader in lkl_net_init: `!KI->kern_socket || !KI->kern_bindat || !KI->kern_connectat || !KI->kern_listen || !KI->kern_accept ||`
+  - `core/net/net_sock.c:585` caller in op_bind: `e = KI->kern_bindat(td, FB_AT_FDCWD, s->fd, nat);`
+  - `core/net/net_sock.c:589` caller in op_bind: `e = KI->kern_bindat(td, FB_AT_FDCWD, s->fd, nat);`
+  - `core/net/net_sock.c:592` caller in op_bind: `e = KI->kern_bindat(td, FB_AT_FDCWD, s->fd, nat);`
+  - `core/net/net_sock.c:1625` reader in lkl_net_init: `!KI->kern_socket || !KI->kern_bindat || !KI->kern_connectat || !KI->kern_listen || !KI->kern_accept ||`
   - `kmod/lkl_loader/lkl_tables.c:852` provider in lkl_native_tables: `BIND(kern_bindat, kern_bindat)`
   - `kmod/lkl_loader/lkl_tables.c:852` provider in lkl_native_tables: `BIND(kern_bindat, kern_bindat);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `int (*kern_bindat)(lki_ptr td, int dirfd, int fd, void *sockaddr);`.
-  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:579: return nerr(e);`; `core/net/net_sock.c:587: return nerr(e);`; `core/net/net_sock.c:1590: return LKL_EINVAL;`
+  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:587: return nerr(e);`; `core/net/net_sock.c:595: return nerr(e);`; `core/net/net_sock.c:1622: return LKL_EINVAL;`
 
 ### `kimports.kern_clock_gettime`
 
@@ -861,18 +861,18 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/dev/dev_snd.c:1684` reader in lkl_dev_snd_add: `ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL || ki->nanouptime == NULL)`
   - `core/dev/dev_snd_pa.c:402` caller in spa_close: `(void)DK(kern_close)(td, p->fd);`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/net/net_sock.c:273` caller in detach_close: `(void)KI->kern_close(td, s->pend[s->npend].fd);`
-  - `core/net/net_sock.c:281` caller in detach_close: `e = KI->kern_close(td, s->fd);`
-  - `core/net/net_sock.c:480` caller in op_create: `(void)KI->kern_close(td, fd);`
-  - `core/net/net_sock.c:486` caller in op_create: `(void)KI->kern_close(td, fd);`
-  - `core/net/net_sock.c:697` caller in op_accept: `(void)KI->kern_close(td, fd);`
-  - `core/net/net_sock.c:711` caller in op_accept: `(void)KI->kern_close(td, fd);`
-  - `core/net/net_sock.c:1595` reader in lkl_net_init: `!KI->kern_close || !KI->kern_getsockname || !KI->kern_getpeername || !KI->free_soname ||`
+  - `core/net/net_sock.c:281` caller in detach_close: `(void)KI->kern_close(td, s->pend[s->npend].fd);`
+  - `core/net/net_sock.c:289` caller in detach_close: `e = KI->kern_close(td, s->fd);`
+  - `core/net/net_sock.c:488` caller in op_create: `(void)KI->kern_close(td, fd);`
+  - `core/net/net_sock.c:494` caller in op_create: `(void)KI->kern_close(td, fd);`
+  - `core/net/net_sock.c:705` caller in op_accept: `(void)KI->kern_close(td, fd);`
+  - `core/net/net_sock.c:719` caller in op_accept: `(void)KI->kern_close(td, fd);`
+  - `core/net/net_sock.c:1627` reader in lkl_net_init: `!KI->kern_close || !KI->kern_getsockname || !KI->kern_getpeername || !KI->free_soname ||`
   - `kmod/lkl_loader/lkl_tables.c:843` provider in lkl_native_tables: `BIND(kern_close, kern_close)`
   - `kmod/lkl_loader/lkl_tables.c:843` provider in lkl_native_tables: `BIND(kern_close, kern_close);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `int (*kern_close)(lki_ptr td, int fd);`.
-  - Nearby error-handling evidence: `core/bridge/bridge.c:310: if (rl->fp != NULL)`; `core/bridge/bridge.c:462: e = KI->fget(td, fd, NULL, &fp);`; `core/bridge/bridge.c:466: return nerr(e);`; `core/bridge/bridge.c:654: if (rls[nfd] == NULL)`; `core/bridge/bridge.c:668: if (rls[nfd] == NULL)`; `core/bridge/bridge.c:671: return -LX_ENOMEM; /* the guest closes the relays it opened */`; `core/bridge/bridge.c:679: if (rls[i] == NULL) {`; `core/bridge/bridge.c:735: return -LX_ECONNRESET;`; `core/bridge/bridge.c:854: e = KI->fget(td, rsv[0], NULL, &fp);`; `core/bridge/bridge.c:858: return nerr(e);`; `core/bridge/window.c:815: e = KI->fget(td, fd, NULL, &fp);`; `core/bridge/window.c:818: fp = NULL;`; `core/bridge/window.c:866: e = KI->finstall(td, fp, &fd, 0, NULL);`; `core/bridge/window.c:872: return e == W_ENOMEM || e == W_EFBIG || e == W_EINVAL ? e : W_EIO;`; `core/dev/dev_blk_file.c:216: return LKL_EINVAL;`; `core/dev/dev_blk_file.c:217: if (ki->kern_preadv == NULL || ki->kern_pwritev == NULL || ki->kern_fsync == NULL ||`; `core/dev/dev_blk_file.c:218: ki->kern_close == NULL || ki->fget == NULL || ki->finstall == NULL || ki->fdrop == NULL ||`; `core/dev/dev_blk_file.c:219: ki->cap_rights_init_ == NULL)`; `core/dev/dev_blk_file.c:220: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3647: return LKL_EBUSY;`; `core/dev/dev_gpu.c:3648: if (ki->kq_op == NULL || ki->shm_map == NULL || ki->shm_unmap == NULL || ki->pmap_kextract == NULL || ki->shm_file_info == NULL ||`; `core/dev/dev_gpu.c:3649: ki->m_freem == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL ||`; `core/dev/dev_gpu.c:3650: ki->kern_setsockopt == NULL || ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL)`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_gpu_vtest.c:94: return;`; `core/dev/dev_gpu_wl.c:436: if (p->fp != NULL)`; `core/dev/dev_snd.c:1681: if (snd_dev0 != NULL)`; `core/dev/dev_snd.c:1682: return LKL_EBUSY;`; `core/dev/dev_snd.c:1683: if (ki->kq_op == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL || ki->kern_setsockopt == NULL ||`; `core/dev/dev_snd.c:1684: ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL || ki->nanouptime == NULL)`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd_pa.c:405: if (p->fp != NULL)`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:284: s->fp = s->so = NULL;`; `core/net/net_sock.c:479: if (s == NULL) {`; `core/net/net_sock.c:481: return -LX_EMFILE;`; `core/net/net_sock.c:483: e = attach(s, fd, NULL);`; `core/net/net_sock.c:487: return nerr(e);`; `core/net/net_sock.c:694: return nerr(e);`; `core/net/net_sock.c:696: if (s == NULL) {`; `core/net/net_sock.c:699: return -LX_EMFILE;`; `core/net/net_sock.c:713: return nerr(e);`; `core/net/net_sock.c:1598: return LKL_ENOSYS;`
+  - Nearby error-handling evidence: `core/bridge/bridge.c:310: if (rl->fp != NULL)`; `core/bridge/bridge.c:462: e = KI->fget(td, fd, NULL, &fp);`; `core/bridge/bridge.c:466: return nerr(e);`; `core/bridge/bridge.c:654: if (rls[nfd] == NULL)`; `core/bridge/bridge.c:668: if (rls[nfd] == NULL)`; `core/bridge/bridge.c:671: return -LX_ENOMEM; /* the guest closes the relays it opened */`; `core/bridge/bridge.c:679: if (rls[i] == NULL) {`; `core/bridge/bridge.c:735: return -LX_ECONNRESET;`; `core/bridge/bridge.c:854: e = KI->fget(td, rsv[0], NULL, &fp);`; `core/bridge/bridge.c:858: return nerr(e);`; `core/bridge/window.c:815: e = KI->fget(td, fd, NULL, &fp);`; `core/bridge/window.c:818: fp = NULL;`; `core/bridge/window.c:866: e = KI->finstall(td, fp, &fd, 0, NULL);`; `core/bridge/window.c:872: return e == W_ENOMEM || e == W_EFBIG || e == W_EINVAL ? e : W_EIO;`; `core/dev/dev_blk_file.c:216: return LKL_EINVAL;`; `core/dev/dev_blk_file.c:217: if (ki->kern_preadv == NULL || ki->kern_pwritev == NULL || ki->kern_fsync == NULL ||`; `core/dev/dev_blk_file.c:218: ki->kern_close == NULL || ki->fget == NULL || ki->finstall == NULL || ki->fdrop == NULL ||`; `core/dev/dev_blk_file.c:219: ki->cap_rights_init_ == NULL)`; `core/dev/dev_blk_file.c:220: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3647: return LKL_EBUSY;`; `core/dev/dev_gpu.c:3648: if (ki->kq_op == NULL || ki->shm_map == NULL || ki->shm_unmap == NULL || ki->pmap_kextract == NULL || ki->shm_file_info == NULL ||`; `core/dev/dev_gpu.c:3649: ki->m_freem == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL ||`; `core/dev/dev_gpu.c:3650: ki->kern_setsockopt == NULL || ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL)`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_gpu_vtest.c:94: return;`; `core/dev/dev_gpu_wl.c:436: if (p->fp != NULL)`; `core/dev/dev_snd.c:1681: if (snd_dev0 != NULL)`; `core/dev/dev_snd.c:1682: return LKL_EBUSY;`; `core/dev/dev_snd.c:1683: if (ki->kq_op == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL || ki->kern_setsockopt == NULL ||`; `core/dev/dev_snd.c:1684: ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL || ki->nanouptime == NULL)`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd_pa.c:405: if (p->fp != NULL)`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:292: s->fp = s->so = NULL;`; `core/net/net_sock.c:487: if (s == NULL) {`; `core/net/net_sock.c:489: return -LX_EMFILE;`; `core/net/net_sock.c:491: e = attach(s, fd, NULL);`; `core/net/net_sock.c:495: return nerr(e);`; `core/net/net_sock.c:702: return nerr(e);`; `core/net/net_sock.c:704: if (s == NULL) {`; `core/net/net_sock.c:707: return -LX_EMFILE;`; `core/net/net_sock.c:721: return nerr(e);`; `core/net/net_sock.c:1630: return LKL_ENOSYS;`
 
 ### `kimports.kern_connectat`
 
@@ -892,16 +892,16 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/dev/dev_snd.c:1683` reader in lkl_dev_snd_add: `if (ki->kq_op == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL || ki->kern_setsockopt == NULL ||`
   - `core/dev/dev_snd_pa.c:445` caller in spa_connect: `e = DK(kern_connectat)(td, d->dir_fd, fd, &sa);`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/net/net_sock.c:642` caller in op_connect: `(void)KI->kern_connectat(cur_td(), FB_AT_FDCWD, s->fd, nat);`
-  - `core/net/net_sock.c:651` caller in op_connect: `e = KI->kern_connectat(cur_td(), FB_AT_FDCWD, s->fd, nat);`
-  - `core/net/net_sock.c:794` caller in op_send: `int rv, e2 = KI->kern_connectat(td, FB_AT_FDCWD, s->fd, nat);`
-  - `core/net/net_sock.c:802` caller in op_send: `(void)KI->kern_connectat(td, FB_AT_FDCWD, s->fd, s->peer_nat);`
-  - `core/net/net_sock.c:1593` reader in lkl_net_init: `!KI->kern_socket || !KI->kern_bindat || !KI->kern_connectat || !KI->kern_listen || !KI->kern_accept ||`
+  - `core/net/net_sock.c:650` caller in op_connect: `(void)KI->kern_connectat(cur_td(), FB_AT_FDCWD, s->fd, nat);`
+  - `core/net/net_sock.c:659` caller in op_connect: `e = KI->kern_connectat(cur_td(), FB_AT_FDCWD, s->fd, nat);`
+  - `core/net/net_sock.c:802` caller in op_send: `int rv, e2 = KI->kern_connectat(td, FB_AT_FDCWD, s->fd, nat);`
+  - `core/net/net_sock.c:810` caller in op_send: `(void)KI->kern_connectat(td, FB_AT_FDCWD, s->fd, s->peer_nat);`
+  - `core/net/net_sock.c:1625` reader in lkl_net_init: `!KI->kern_socket || !KI->kern_bindat || !KI->kern_connectat || !KI->kern_listen || !KI->kern_accept ||`
   - `kmod/lkl_loader/lkl_tables.c:853` provider in lkl_native_tables: `BIND(kern_connectat, kern_connectat)`
   - `kmod/lkl_loader/lkl_tables.c:853` provider in lkl_native_tables: `BIND(kern_connectat, kern_connectat);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `int (*kern_connectat)(lki_ptr td, int dirfd, int fd, void *sockaddr);`.
-  - Nearby error-handling evidence: `core/bridge/bridge.c:462: e = KI->fget(td, fd, NULL, &fp);`; `core/dev/dev_gpu.c:3646: if (gpu_dev0 != NULL)`; `core/dev/dev_gpu.c:3647: return LKL_EBUSY;`; `core/dev/dev_gpu.c:3648: if (ki->kq_op == NULL || ki->shm_map == NULL || ki->shm_unmap == NULL || ki->pmap_kextract == NULL || ki->shm_file_info == NULL ||`; `core/dev/dev_gpu.c:3649: ki->m_freem == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL ||`; `core/dev/dev_gpu.c:3650: ki->kern_setsockopt == NULL || ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL)`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_gpu_vtest.c:471: e = DK(fget)(td, fd, NULL, &c->fp);`; `core/dev/dev_snd.c:1680: return LKL_EINVAL;`; `core/dev/dev_snd.c:1681: if (snd_dev0 != NULL)`; `core/dev/dev_snd.c:1682: return LKL_EBUSY;`; `core/dev/dev_snd.c:1683: if (ki->kq_op == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL || ki->kern_setsockopt == NULL ||`; `core/dev/dev_snd.c:1684: ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL || ki->nanouptime == NULL)`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd_pa.c:447: e = DK(fget)(td, fd, NULL, &p->fp);`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:644: return 0;`; `core/net/net_sock.c:649: return e;`; `core/net/net_sock.c:791: mh.name = NULL;`; `core/net/net_sock.c:797: return nerr(e2);`; `core/net/net_sock.c:800: e = KI->kern_sendit(td, s->fd, &mh, lkl_net_msgflags_to_native(r->flags) | FB_MSG_DONTWAIT | FB_MSG_NOSIGNAL, NULL, UIOSEG_SYS);`; `core/net/net_sock.c:804: return nerr(e);`; `core/net/net_sock.c:1590: return LKL_EINVAL;`
+  - Nearby error-handling evidence: `core/bridge/bridge.c:462: e = KI->fget(td, fd, NULL, &fp);`; `core/dev/dev_gpu.c:3646: if (gpu_dev0 != NULL)`; `core/dev/dev_gpu.c:3647: return LKL_EBUSY;`; `core/dev/dev_gpu.c:3648: if (ki->kq_op == NULL || ki->shm_map == NULL || ki->shm_unmap == NULL || ki->pmap_kextract == NULL || ki->shm_file_info == NULL ||`; `core/dev/dev_gpu.c:3649: ki->m_freem == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL ||`; `core/dev/dev_gpu.c:3650: ki->kern_setsockopt == NULL || ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL)`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_gpu_vtest.c:471: e = DK(fget)(td, fd, NULL, &c->fp);`; `core/dev/dev_snd.c:1680: return LKL_EINVAL;`; `core/dev/dev_snd.c:1681: if (snd_dev0 != NULL)`; `core/dev/dev_snd.c:1682: return LKL_EBUSY;`; `core/dev/dev_snd.c:1683: if (ki->kq_op == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL || ki->kern_setsockopt == NULL ||`; `core/dev/dev_snd.c:1684: ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL || ki->nanouptime == NULL)`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd_pa.c:447: e = DK(fget)(td, fd, NULL, &p->fp);`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:652: return 0;`; `core/net/net_sock.c:657: return e;`; `core/net/net_sock.c:799: mh.name = NULL;`; `core/net/net_sock.c:805: return nerr(e2);`; `core/net/net_sock.c:808: e = KI->kern_sendit(td, s->fd, &mh, lkl_net_msgflags_to_native(r->flags) | FB_MSG_DONTWAIT | FB_MSG_NOSIGNAL, NULL, UIOSEG_SYS);`; `core/net/net_sock.c:812: return nerr(e);`; `core/net/net_sock.c:1622: return LKL_EINVAL;`
 
 ### `kimports.kern_fsync`
 
@@ -961,14 +961,14 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: native loader (not the portable blob), socket / upcall.
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/net/net_sock.c:734` caller in op_name: `e = peer ? KI->kern_getpeername(td, s->fd, &sa, &len) : KI->kern_getsockname(td, s->fd, &sa, &len);`
-  - `core/net/net_sock.c:1167` caller in op_poll: `if (KI->kern_getpeername(td, s->fd, &sa, &len) != 0)`
-  - `core/net/net_sock.c:1595` reader in lkl_net_init: `!KI->kern_close || !KI->kern_getsockname || !KI->kern_getpeername || !KI->free_soname ||`
+  - `core/net/net_sock.c:742` caller in op_name: `e = peer ? KI->kern_getpeername(td, s->fd, &sa, &len) : KI->kern_getsockname(td, s->fd, &sa, &len);`
+  - `core/net/net_sock.c:1184` caller in op_poll: `if (KI->kern_getpeername(td, s->fd, &sa, &len) != 0)`
+  - `core/net/net_sock.c:1627` reader in lkl_net_init: `!KI->kern_close || !KI->kern_getsockname || !KI->kern_getpeername || !KI->free_soname ||`
   - `kmod/lkl_loader/lkl_tables.c:862` provider in lkl_native_tables: `BIND(kern_getpeername, kern_getpeername)`
   - `kmod/lkl_loader/lkl_tables.c:862` provider in lkl_native_tables: `BIND(kern_getpeername, kern_getpeername);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: as kern_getsockname.; declared return/signature `int (*kern_getpeername)(lki_ptr td, int fd, lki_ptr *sa, unsigned int *alen);`.
-  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:732: return 0;`; `core/net/net_sock.c:736: return nerr(e);`; `core/net/net_sock.c:1164: void *sa = NULL;`; `core/net/net_sock.c:1168: return 0; /* still connecting */`; `core/net/net_sock.c:1598: return LKL_ENOSYS;`
+  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:740: return 0;`; `core/net/net_sock.c:744: return nerr(e);`; `core/net/net_sock.c:1181: void *sa = NULL;`; `core/net/net_sock.c:1185: return 0; /* still connecting */`; `core/net/net_sock.c:1630: return LKL_ENOSYS;`
 
 ### `kimports.kern_getsockname`
 
@@ -983,14 +983,14 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: native loader (not the portable blob), socket / upcall.
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/net/net_sock.c:510` caller in save_native_name: `int e = KI->kern_getsockname(td, s->fd, &sa, &len);`
-  - `core/net/net_sock.c:734` caller in op_name: `e = peer ? KI->kern_getpeername(td, s->fd, &sa, &len) : KI->kern_getsockname(td, s->fd, &sa, &len);`
-  - `core/net/net_sock.c:1595` reader in lkl_net_init: `!KI->kern_close || !KI->kern_getsockname || !KI->kern_getpeername || !KI->free_soname ||`
+  - `core/net/net_sock.c:518` caller in save_native_name: `int e = KI->kern_getsockname(td, s->fd, &sa, &len);`
+  - `core/net/net_sock.c:742` caller in op_name: `e = peer ? KI->kern_getpeername(td, s->fd, &sa, &len) : KI->kern_getsockname(td, s->fd, &sa, &len);`
+  - `core/net/net_sock.c:1627` reader in lkl_net_init: `!KI->kern_close || !KI->kern_getsockname || !KI->kern_getpeername || !KI->free_soname ||`
   - `kmod/lkl_loader/lkl_tables.c:861` provider in lkl_native_tables: `BIND(kern_getsockname, kern_getsockname)`
   - `kmod/lkl_loader/lkl_tables.c:861` provider in lkl_native_tables: `BIND(kern_getsockname, kern_getsockname);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: `*sa` is `malloc(M_SONAME)`; release with `free_soname`.; declared return/signature `int (*kern_getsockname)(lki_ptr td, int fd, lki_ptr *sa, unsigned int *alen);`.
-  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:508: void *sa = NULL;`; `core/net/net_sock.c:513: return e;`; `core/net/net_sock.c:732: return 0;`; `core/net/net_sock.c:736: return nerr(e);`; `core/net/net_sock.c:1598: return LKL_ENOSYS;`
+  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:516: void *sa = NULL;`; `core/net/net_sock.c:521: return e;`; `core/net/net_sock.c:740: return 0;`; `core/net/net_sock.c:744: return nerr(e);`; `core/net/net_sock.c:1630: return LKL_ENOSYS;`
 
 ### `kimports.kern_getsockopt`
 
@@ -1006,14 +1006,14 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/bridge/bridge.c:575` reader in relay_adopt: `if (KI->kern_writev == NULL || KI->kern_pwritev == NULL || KI->kern_ioctl == NULL || KI->kern_getsockopt == NULL || KB->thread_td_siglist == LKL_KABI_ABSENT)`
   - `core/bridge/bridge.c:577` caller in relay_adopt: `if (KI->kern_getsockopt(td, fd, FB_SOL_SOCKET, FB_SO_TYPE, &v, UIOSEG_SYS, &vlen) == 0)`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/net/net_sock.c:1071` caller in read_so_error: `if (s->sticky_err == 0 && KI->kern_getsockopt(cur_td(), s->fd, FB_SOL_SOCKET, FB_SO_ERROR, &v, UIOSEG_SYS, &len) == 0 &&`
-  - `core/net/net_sock.c:1356` caller in op_getopt: `e = KI->kern_getsockopt(cur_td(), s->fd, nl, nn, r->option, UIOSEG_SYS, &len);`
-  - `core/net/net_sock.c:1594` reader in lkl_net_init: `!KI->kern_sendit || !KI->kern_setsockopt || !KI->kern_getsockopt || !KI->kern_shutdown ||`
+  - `core/net/net_sock.c:1079` caller in read_so_error: `if (s->sticky_err == 0 && KI->kern_getsockopt(cur_td(), s->fd, FB_SOL_SOCKET, FB_SO_ERROR, &v, UIOSEG_SYS, &len) == 0 &&`
+  - `core/net/net_sock.c:1375` caller in op_getopt: `e = KI->kern_getsockopt(cur_td(), s->fd, nl, nn, r->option, UIOSEG_SYS, &len);`
+  - `core/net/net_sock.c:1626` reader in lkl_net_init: `!KI->kern_sendit || !KI->kern_setsockopt || !KI->kern_getsockopt || !KI->kern_shutdown ||`
   - `kmod/lkl_loader/lkl_tables.c:859` provider in lkl_native_tables: `BIND(kern_getsockopt, kern_getsockopt)`
   - `kmod/lkl_loader/lkl_tables.c:859` provider in lkl_native_tables: `BIND(kern_getsockopt, kern_getsockopt);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: as kern_sendit.; declared return/signature `int (*kern_getsockopt)(lki_ptr td, int s, int level, int name, void *val, int valseg, unsigned int *valsize);`.
-  - Nearby error-handling evidence: `core/bridge/bridge.c:575: if (KI->kern_writev == NULL || KI->kern_pwritev == NULL || KI->kern_ioctl == NULL || KI->kern_getsockopt == NULL || KB->thread_td_siglist == LKL_KABI_ABSENT)`; `core/bridge/bridge.c:576: return 0;`; `core/bridge/bridge.c:578: return 0; /* a socket: not a relay (and no zero-byte write that could send an empty datagram) */`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:1074: return s->sticky_err;`; `core/net/net_sock.c:1354: return 0;`; `core/net/net_sock.c:1359: if (r->option == NULL || r->option_length < sizeof(v))`
+  - Nearby error-handling evidence: `core/bridge/bridge.c:575: if (KI->kern_writev == NULL || KI->kern_pwritev == NULL || KI->kern_ioctl == NULL || KI->kern_getsockopt == NULL || KB->thread_td_siglist == LKL_KABI_ABSENT)`; `core/bridge/bridge.c:576: return 0;`; `core/bridge/bridge.c:578: return 0; /* a socket: not a relay (and no zero-byte write that could send an empty datagram) */`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:1082: return s->sticky_err;`; `core/net/net_sock.c:1373: return 0;`; `core/net/net_sock.c:1378: if (r->option == NULL || r->option_length < sizeof(v))`
 
 ### `kimports.kern_ioctl`
 
@@ -1032,14 +1032,14 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/bridge/bridge.c:834` reader in op_relay_open: `if (KI->kern_socketpair == NULL || KI->kern_writev == NULL || KI->kern_ioctl == NULL || KI->kern_setsockopt == NULL)`
   - `core/bridge/bridge.c:852` caller in op_relay_open: `e = KI->kern_ioctl(td, rsv[1], FB_FIONBIO, &blocking);`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/net/net_sock.c:1172` caller in op_poll: `if ((events & LKL_HOST_SOCKET_WRITABLE) && KI->kern_ioctl(td, s->fd, FB_FIONSPACE, &n) == 0 && n > 0)`
-  - `core/net/net_sock.c:1385` caller in op_ioctl: `e = KI->kern_ioctl(cur_td(), s->fd, FB_FIONREAD, &n);`
-  - `core/net/net_sock.c:1596` reader in lkl_net_init: `!KI->kern_ioctl || !KI->soreceive || !KI->fget || !KI->fdrop || !KI->soupcall_set ||`
+  - `core/net/net_sock.c:1189` caller in op_poll: `if ((events & LKL_HOST_SOCKET_WRITABLE) && KI->kern_ioctl(td, s->fd, FB_FIONSPACE, &n) == 0 && n > 0)`
+  - `core/net/net_sock.c:1404` caller in op_ioctl: `e = KI->kern_ioctl(cur_td(), s->fd, FB_FIONREAD, &n);`
+  - `core/net/net_sock.c:1628` reader in lkl_net_init: `!KI->kern_ioctl || !KI->soreceive || !KI->fget || !KI->fdrop || !KI->soupcall_set ||`
   - `kmod/lkl_loader/lkl_tables.c:864` provider in lkl_native_tables: `BIND(kern_ioctl, kern_ioctl)`
   - `kmod/lkl_loader/lkl_tables.c:864` provider in lkl_native_tables: `BIND(kern_ioctl, kern_ioctl);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: Kernel-space `data` (FIONREAD).; declared return/signature `int (*kern_ioctl)(lki_ptr td, int fd, unsigned long com, void *data);`.
-  - Nearby error-handling evidence: `core/bridge/bridge.c:575: if (KI->kern_writev == NULL || KI->kern_pwritev == NULL || KI->kern_ioctl == NULL || KI->kern_getsockopt == NULL || KB->thread_td_siglist == LKL_KABI_ABSENT)`; `core/bridge/bridge.c:576: return 0;`; `core/bridge/bridge.c:578: return 0; /* a socket: not a relay (and no zero-byte write that could send an empty datagram) */`; `core/bridge/bridge.c:589: if (rl == NULL)`; `core/bridge/bridge.c:590: return 0;`; `core/bridge/bridge.c:592: return 0; /* the record stays blank (state 0) */`; `core/bridge/bridge.c:831: return -LX_ECONNRESET;`; `core/bridge/bridge.c:833: return -LX_EINVAL;`; `core/bridge/bridge.c:834: if (KI->kern_socketpair == NULL || KI->kern_writev == NULL || KI->kern_ioctl == NULL || KI->kern_setsockopt == NULL)`; `core/bridge/bridge.c:835: return -LX_ENOSYS;`; `core/bridge/bridge.c:837: if (rl == NULL)`; `core/bridge/bridge.c:854: e = KI->fget(td, rsv[0], NULL, &fp);`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:1384: return -LX_ENOTTY;`; `core/net/net_sock.c:1387: return nerr(e);`; `core/net/net_sock.c:1598: return LKL_ENOSYS;`
+  - Nearby error-handling evidence: `core/bridge/bridge.c:575: if (KI->kern_writev == NULL || KI->kern_pwritev == NULL || KI->kern_ioctl == NULL || KI->kern_getsockopt == NULL || KB->thread_td_siglist == LKL_KABI_ABSENT)`; `core/bridge/bridge.c:576: return 0;`; `core/bridge/bridge.c:578: return 0; /* a socket: not a relay (and no zero-byte write that could send an empty datagram) */`; `core/bridge/bridge.c:589: if (rl == NULL)`; `core/bridge/bridge.c:590: return 0;`; `core/bridge/bridge.c:592: return 0; /* the record stays blank (state 0) */`; `core/bridge/bridge.c:831: return -LX_ECONNRESET;`; `core/bridge/bridge.c:833: return -LX_EINVAL;`; `core/bridge/bridge.c:834: if (KI->kern_socketpair == NULL || KI->kern_writev == NULL || KI->kern_ioctl == NULL || KI->kern_setsockopt == NULL)`; `core/bridge/bridge.c:835: return -LX_ENOSYS;`; `core/bridge/bridge.c:837: if (rl == NULL)`; `core/bridge/bridge.c:854: e = KI->fget(td, rsv[0], NULL, &fp);`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:1403: return -LX_ENOTTY;`; `core/net/net_sock.c:1406: return nerr(e);`; `core/net/net_sock.c:1630: return LKL_ENOSYS;`
 
 ### `kimports.kern_listen`
 
@@ -1053,14 +1053,14 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: native loader (not the portable blob), socket / upcall.
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/net/net_sock.c:612` caller in op_listen: `return nerr(KI->kern_listen(td, s->fd, r->backlog));`
-  - `core/net/net_sock.c:616` caller in op_listen: `e = KI->kern_listen(td, s->fd, r->backlog);`
-  - `core/net/net_sock.c:1593` reader in lkl_net_init: `!KI->kern_socket || !KI->kern_bindat || !KI->kern_connectat || !KI->kern_listen || !KI->kern_accept ||`
+  - `core/net/net_sock.c:620` caller in op_listen: `return nerr(KI->kern_listen(td, s->fd, r->backlog));`
+  - `core/net/net_sock.c:624` caller in op_listen: `e = KI->kern_listen(td, s->fd, r->backlog);`
+  - `core/net/net_sock.c:1625` reader in lkl_net_init: `!KI->kern_socket || !KI->kern_bindat || !KI->kern_connectat || !KI->kern_listen || !KI->kern_accept ||`
   - `kmod/lkl_loader/lkl_tables.c:854` provider in lkl_native_tables: `BIND(kern_listen, kern_listen)`
   - `kmod/lkl_loader/lkl_tables.c:854` provider in lkl_native_tables: `BIND(kern_listen, kern_listen);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `int (*kern_listen)(lki_ptr td, int s, int backlog);`.
-  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:612: return nerr(KI->kern_listen(td, s->fd, r->backlog));`; `core/net/net_sock.c:1590: return LKL_EINVAL;`
+  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:620: return nerr(KI->kern_listen(td, s->fd, r->backlog));`; `core/net/net_sock.c:1622: return LKL_EINVAL;`
 
 ### `kimports.kern_openat`
 
@@ -1179,14 +1179,14 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/dev/dev_snd.c:1683` reader in lkl_dev_snd_add: `if (ki->kq_op == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL || ki->kern_setsockopt == NULL ||`
   - `core/dev/dev_snd_pa.c:478` caller in spa_send: `e = DK(kern_sendit)(td, p->fd, &mh, SB_MSG_NOSIGNAL, NULL, (int)KB->k_UIO_SYSSPACE);`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/net/net_sock.c:800` caller in op_send: `e = KI->kern_sendit(td, s->fd, &mh, lkl_net_msgflags_to_native(r->flags) | FB_MSG_DONTWAIT | FB_MSG_NOSIGNAL, NULL, UIOSEG_SYS);`
-  - `core/net/net_sock.c:810` caller in op_send: `e = KI->kern_sendit(td, s->fd, &mh, lkl_net_msgflags_to_native(r->flags) | FB_MSG_DONTWAIT | FB_MSG_NOSIGNAL,`
-  - `core/net/net_sock.c:1594` reader in lkl_net_init: `!KI->kern_sendit || !KI->kern_setsockopt || !KI->kern_getsockopt || !KI->kern_shutdown ||`
+  - `core/net/net_sock.c:808` caller in op_send: `e = KI->kern_sendit(td, s->fd, &mh, lkl_net_msgflags_to_native(r->flags) | FB_MSG_DONTWAIT | FB_MSG_NOSIGNAL, NULL, UIOSEG_SYS);`
+  - `core/net/net_sock.c:818` caller in op_send: `e = KI->kern_sendit(td, s->fd, &mh, lkl_net_msgflags_to_native(r->flags) | FB_MSG_DONTWAIT | FB_MSG_NOSIGNAL,`
+  - `core/net/net_sock.c:1626` reader in lkl_net_init: `!KI->kern_sendit || !KI->kern_setsockopt || !KI->kern_getsockopt || !KI->kern_shutdown ||`
   - `kmod/lkl_loader/lkl_tables.c:856` provider in lkl_native_tables: `BIND(kern_sendit, kern_sendit)`
   - `kmod/lkl_loader/lkl_tables.c:856` provider in lkl_native_tables: `BIND(kern_sendit, kern_sendit);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: K&R-style definition on 11.4: types from the prototype in sys/syscallsubr.h.; declared return/signature `int (*kern_sendit)(lki_ptr td, int s, void *msghdr, int flags, lki_ptr control, int segflg);`.
-  - Nearby error-handling evidence: `core/bridge/bridge.c:679: if (rls[i] == NULL) {`; `core/dev/dev_gpu.c:3646: if (gpu_dev0 != NULL)`; `core/dev/dev_gpu.c:3647: return LKL_EBUSY;`; `core/dev/dev_gpu.c:3648: if (ki->kq_op == NULL || ki->shm_map == NULL || ki->shm_unmap == NULL || ki->pmap_kextract == NULL || ki->shm_file_info == NULL ||`; `core/dev/dev_gpu.c:3649: ki->m_freem == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL ||`; `core/dev/dev_gpu.c:3650: ki->kern_setsockopt == NULL || ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL)`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_gpu_vtest.c:225: e = DK(kern_sendit)(td, c->fd, &mh, GB_MSG_NOSIGNAL, NULL, (int)KB->k_UIO_SYSSPACE);`; `core/dev/dev_gpu_wl.c:372: if (control == NULL)`; `core/dev/dev_gpu_wl.c:373: return GB_ENOMEM;`; `core/dev/dev_snd.c:1680: return LKL_EINVAL;`; `core/dev/dev_snd.c:1681: if (snd_dev0 != NULL)`; `core/dev/dev_snd.c:1682: return LKL_EBUSY;`; `core/dev/dev_snd.c:1683: if (ki->kq_op == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL || ki->kern_setsockopt == NULL ||`; `core/dev/dev_snd.c:1684: ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL || ki->nanouptime == NULL)`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd_pa.c:478: e = DK(kern_sendit)(td, p->fd, &mh, SB_MSG_NOSIGNAL, NULL, (int)KB->k_UIO_SYSSPACE);`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:797: return nerr(e2);`; `core/net/net_sock.c:798: mh.name = NULL;`; `core/net/net_sock.c:800: e = KI->kern_sendit(td, s->fd, &mh, lkl_net_msgflags_to_native(r->flags) | FB_MSG_DONTWAIT | FB_MSG_NOSIGNAL, NULL, UIOSEG_SYS);`; `core/net/net_sock.c:813: return nerr(e); /* net_exec counts every negative result once */`
+  - Nearby error-handling evidence: `core/bridge/bridge.c:679: if (rls[i] == NULL) {`; `core/dev/dev_gpu.c:3646: if (gpu_dev0 != NULL)`; `core/dev/dev_gpu.c:3647: return LKL_EBUSY;`; `core/dev/dev_gpu.c:3648: if (ki->kq_op == NULL || ki->shm_map == NULL || ki->shm_unmap == NULL || ki->pmap_kextract == NULL || ki->shm_file_info == NULL ||`; `core/dev/dev_gpu.c:3649: ki->m_freem == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL ||`; `core/dev/dev_gpu.c:3650: ki->kern_setsockopt == NULL || ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL)`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_gpu_vtest.c:225: e = DK(kern_sendit)(td, c->fd, &mh, GB_MSG_NOSIGNAL, NULL, (int)KB->k_UIO_SYSSPACE);`; `core/dev/dev_gpu_wl.c:372: if (control == NULL)`; `core/dev/dev_gpu_wl.c:373: return GB_ENOMEM;`; `core/dev/dev_snd.c:1680: return LKL_EINVAL;`; `core/dev/dev_snd.c:1681: if (snd_dev0 != NULL)`; `core/dev/dev_snd.c:1682: return LKL_EBUSY;`; `core/dev/dev_snd.c:1683: if (ki->kq_op == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL || ki->kern_setsockopt == NULL ||`; `core/dev/dev_snd.c:1684: ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL || ki->nanouptime == NULL)`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd_pa.c:478: e = DK(kern_sendit)(td, p->fd, &mh, SB_MSG_NOSIGNAL, NULL, (int)KB->k_UIO_SYSSPACE);`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:805: return nerr(e2);`; `core/net/net_sock.c:806: mh.name = NULL;`; `core/net/net_sock.c:808: e = KI->kern_sendit(td, s->fd, &mh, lkl_net_msgflags_to_native(r->flags) | FB_MSG_DONTWAIT | FB_MSG_NOSIGNAL, NULL, UIOSEG_SYS);`; `core/net/net_sock.c:821: return nerr(e); /* net_exec counts every negative result once */`
 
 ### `kimports.kern_setsockopt`
 
@@ -1217,19 +1217,19 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/dev/dev_snd_pa.c:443` caller in spa_connect: `(void)DK(kern_setsockopt)(td, fd, SB_SOL_SOCKET, SB_SO_SNDBUF, &v, (int)KB->k_UIO_SYSSPACE, sizeof(v));`
   - `core/dev/dev_snd_pa.c:444` caller in spa_connect: `(void)DK(kern_setsockopt)(td, fd, SB_SOL_SOCKET, SB_SO_RCVBUF, &v, (int)KB->k_UIO_SYSSPACE, sizeof(v));`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/net/net_sock.c:445` caller in tcp_nodelay_on: `(void)KI->kern_setsockopt(cur_td(), fd, FB_IPPROTO_TCP, FB_TCP_NODELAY, &one, UIOSEG_SYS, sizeof(one));`
-  - `core/net/net_sock.c:475` caller in op_create: `(void)KI->kern_setsockopt(td, fd, FB_IPPROTO_IPV6, FB_IPV6_V6ONLY, &off, UIOSEG_SYS, sizeof(off));`
-  - `core/net/net_sock.c:576` caller in op_bind: `(void)KI->kern_setsockopt(td, s->fd, FB_SOL_SOCKET, FB_SO_REUSEADDR, &one, UIOSEG_SYS, sizeof(one));`
-  - `core/net/net_sock.c:1248` caller in op_setopt: `return nerr(KI->kern_setsockopt(cur_td(), s->fd, FB_SOL_SOCKET, FB_SO_LINGER, lg, UIOSEG_SYS, sizeof(lg)));`
-  - `core/net/net_sock.c:1266` caller in op_setopt: `e = KI->kern_setsockopt(cur_td(), s->fd, nl, nn, &nv, UIOSEG_SYS, sizeof(nv));`
-  - `core/net/net_sock.c:1281` caller in op_setopt: `e = KI->kern_setsockopt(cur_td(), s->fd, nl, nn, &nv, UIOSEG_SYS, sizeof(nv));`
-  - `core/net/net_sock.c:1288` caller in op_setopt: `e = KI->kern_setsockopt(cur_td(), s->fd, nl, nn, r->option, UIOSEG_SYS, r->option_length);`
-  - `core/net/net_sock.c:1594` reader in lkl_net_init: `!KI->kern_sendit || !KI->kern_setsockopt || !KI->kern_getsockopt || !KI->kern_shutdown ||`
+  - `core/net/net_sock.c:453` caller in tcp_nodelay_on: `(void)KI->kern_setsockopt(cur_td(), fd, FB_IPPROTO_TCP, FB_TCP_NODELAY, &one, UIOSEG_SYS, sizeof(one));`
+  - `core/net/net_sock.c:483` caller in op_create: `(void)KI->kern_setsockopt(td, fd, FB_IPPROTO_IPV6, FB_IPV6_V6ONLY, &off, UIOSEG_SYS, sizeof(off));`
+  - `core/net/net_sock.c:584` caller in op_bind: `(void)KI->kern_setsockopt(td, s->fd, FB_SOL_SOCKET, FB_SO_REUSEADDR, &one, UIOSEG_SYS, sizeof(one));`
+  - `core/net/net_sock.c:1267` caller in op_setopt: `return nerr(KI->kern_setsockopt(cur_td(), s->fd, FB_SOL_SOCKET, FB_SO_LINGER, lg, UIOSEG_SYS, sizeof(lg)));`
+  - `core/net/net_sock.c:1285` caller in op_setopt: `e = KI->kern_setsockopt(cur_td(), s->fd, nl, nn, &nv, UIOSEG_SYS, sizeof(nv));`
+  - `core/net/net_sock.c:1300` caller in op_setopt: `e = KI->kern_setsockopt(cur_td(), s->fd, nl, nn, &nv, UIOSEG_SYS, sizeof(nv));`
+  - `core/net/net_sock.c:1307` caller in op_setopt: `e = KI->kern_setsockopt(cur_td(), s->fd, nl, nn, r->option, UIOSEG_SYS, r->option_length);`
+  - `core/net/net_sock.c:1626` reader in lkl_net_init: `!KI->kern_sendit || !KI->kern_setsockopt || !KI->kern_getsockopt || !KI->kern_shutdown ||`
   - `kmod/lkl_loader/lkl_tables.c:858` provider in lkl_native_tables: `BIND(kern_setsockopt, kern_setsockopt)`
   - `kmod/lkl_loader/lkl_tables.c:858` provider in lkl_native_tables: `BIND(kern_setsockopt, kern_setsockopt);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: as kern_sendit.; declared return/signature `int (*kern_setsockopt)(lki_ptr td, int s, int level, int name, const void *val, int valseg, unsigned int valsize);`.
-  - Nearby error-handling evidence: `core/bridge/bridge.c:462: e = KI->fget(td, fd, NULL, &fp);`; `core/bridge/bridge.c:831: return -LX_ECONNRESET;`; `core/bridge/bridge.c:833: return -LX_EINVAL;`; `core/bridge/bridge.c:834: if (KI->kern_socketpair == NULL || KI->kern_writev == NULL || KI->kern_ioctl == NULL || KI->kern_setsockopt == NULL)`; `core/bridge/bridge.c:835: return -LX_ENOSYS;`; `core/bridge/bridge.c:837: if (rl == NULL)`; `core/dev/dev_gpu.c:3647: return LKL_EBUSY;`; `core/dev/dev_gpu.c:3648: if (ki->kq_op == NULL || ki->shm_map == NULL || ki->shm_unmap == NULL || ki->pmap_kextract == NULL || ki->shm_file_info == NULL ||`; `core/dev/dev_gpu.c:3649: ki->m_freem == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL ||`; `core/dev/dev_gpu.c:3650: ki->kern_setsockopt == NULL || ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL)`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_gpu_vtest.c:471: e = DK(fget)(td, fd, NULL, &c->fp);`; `core/dev/dev_snd.c:1680: return LKL_EINVAL;`; `core/dev/dev_snd.c:1681: if (snd_dev0 != NULL)`; `core/dev/dev_snd.c:1682: return LKL_EBUSY;`; `core/dev/dev_snd.c:1683: if (ki->kq_op == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL || ki->kern_setsockopt == NULL ||`; `core/dev/dev_snd.c:1684: ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL || ki->nanouptime == NULL)`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd_pa.c:447: e = DK(fget)(td, fd, NULL, &p->fp);`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:573: if (fwd != NULL) {`; `core/net/net_sock.c:579: return nerr(e);`; `core/net/net_sock.c:1245: return -LX_EINVAL;`; `core/net/net_sock.c:1248: return nerr(KI->kern_setsockopt(cur_td(), s->fd, FB_SOL_SOCKET, FB_SO_LINGER, lg, UIOSEG_SYS, sizeof(lg)));`; `core/net/net_sock.c:1249: return 0;`; `core/net/net_sock.c:1269: return 0;`; `core/net/net_sock.c:1279: return -LX_EINVAL;`; `core/net/net_sock.c:1283: return nerr(e);`; `core/net/net_sock.c:1286: return 0;`; `core/net/net_sock.c:1290: if (r->option != NULL && r->option_length >= sizeof(v))`
+  - Nearby error-handling evidence: `core/bridge/bridge.c:462: e = KI->fget(td, fd, NULL, &fp);`; `core/bridge/bridge.c:831: return -LX_ECONNRESET;`; `core/bridge/bridge.c:833: return -LX_EINVAL;`; `core/bridge/bridge.c:834: if (KI->kern_socketpair == NULL || KI->kern_writev == NULL || KI->kern_ioctl == NULL || KI->kern_setsockopt == NULL)`; `core/bridge/bridge.c:835: return -LX_ENOSYS;`; `core/bridge/bridge.c:837: if (rl == NULL)`; `core/dev/dev_gpu.c:3647: return LKL_EBUSY;`; `core/dev/dev_gpu.c:3648: if (ki->kq_op == NULL || ki->shm_map == NULL || ki->shm_unmap == NULL || ki->pmap_kextract == NULL || ki->shm_file_info == NULL ||`; `core/dev/dev_gpu.c:3649: ki->m_freem == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL ||`; `core/dev/dev_gpu.c:3650: ki->kern_setsockopt == NULL || ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL)`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_gpu_vtest.c:471: e = DK(fget)(td, fd, NULL, &c->fp);`; `core/dev/dev_snd.c:1680: return LKL_EINVAL;`; `core/dev/dev_snd.c:1681: if (snd_dev0 != NULL)`; `core/dev/dev_snd.c:1682: return LKL_EBUSY;`; `core/dev/dev_snd.c:1683: if (ki->kq_op == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL || ki->kern_setsockopt == NULL ||`; `core/dev/dev_snd.c:1684: ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL || ki->nanouptime == NULL)`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd_pa.c:447: e = DK(fget)(td, fd, NULL, &p->fp);`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:581: if (fwd != NULL) {`; `core/net/net_sock.c:587: return nerr(e);`; `core/net/net_sock.c:1264: return -LX_EINVAL;`; `core/net/net_sock.c:1267: return nerr(KI->kern_setsockopt(cur_td(), s->fd, FB_SOL_SOCKET, FB_SO_LINGER, lg, UIOSEG_SYS, sizeof(lg)));`; `core/net/net_sock.c:1268: return 0;`; `core/net/net_sock.c:1288: return 0;`; `core/net/net_sock.c:1298: return -LX_EINVAL;`; `core/net/net_sock.c:1302: return nerr(e);`; `core/net/net_sock.c:1305: return 0;`; `core/net/net_sock.c:1309: if (r->option != NULL && r->option_length >= sizeof(v))`
 
 ### `kimports.kern_shutdown`
 
@@ -1247,8 +1247,8 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/dev/dev_gpu_vtest.c:816` caller in vt_close_wait: `if (c->fd < 0 || DK(kern_shutdown) == NULL || DK(kern_shutdown)(dev_curthread(), c->fd, 1 /* SHUT_WR */) != 0)`
   - `core/dev/dev_gpu_vtest.c:816` reader in vt_close_wait: `if (c->fd < 0 || DK(kern_shutdown) == NULL || DK(kern_shutdown)(dev_curthread(), c->fd, 1 /* SHUT_WR */) != 0)`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/net/net_sock.c:1416` caller in net_exec: `res = nerr(KI->kern_shutdown(cur_td(), s->fd, r->how));`
-  - `core/net/net_sock.c:1594` reader in lkl_net_init: `!KI->kern_sendit || !KI->kern_setsockopt || !KI->kern_getsockopt || !KI->kern_shutdown ||`
+  - `core/net/net_sock.c:1435` caller in net_exec: `res = nerr(KI->kern_shutdown(cur_td(), s->fd, r->how));`
+  - `core/net/net_sock.c:1626` reader in lkl_net_init: `!KI->kern_sendit || !KI->kern_setsockopt || !KI->kern_getsockopt || !KI->kern_shutdown ||`
   - `kmod/lkl_loader/lkl_tables.c:860` provider in lkl_native_tables: `BIND(kern_shutdown, kern_shutdown)`
   - `kmod/lkl_loader/lkl_tables.c:860` provider in lkl_native_tables: `BIND(kern_shutdown, kern_shutdown);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
@@ -1267,14 +1267,14 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: native endpoint / reaper, native loader (not the portable blob).
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/proc/proc_core.c:1368` reader in imports_complete: `k->pmap_protect && k->kern_sigaction && k->tdsignal && k->fpugetregs && k->fpusetregs && k->crhold &&`
+  - `core/proc/proc_core.c:1370` reader in imports_complete: `k->pmap_protect && k->kern_sigaction && k->tdsignal && k->fpugetregs && k->fpusetregs && k->crhold &&`
   - `core/proc/proc_start.c:254` caller in catch_all_signals: `err = VI->kern_sigaction(td, sig, act, NULL, 0);`
   - `kmod/lkl_loader/lkl_tables.c:919` provider in lkl_native_tables: `BIND(kern_sigaction, kern_sigaction)`
   - `kmod/lkl_loader/lkl_tables.c:919` provider in lkl_native_tables: `BIND(kern_sigaction, kern_sigaction);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_core.c:1371: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`
+  - Nearby source evidence: `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_core.c:1373: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `int (*kern_sigaction)(lki_ptr td, int sig, const void *act, void *oact, int flags);`.
-  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_start.c:254: err = VI->kern_sigaction(td, sig, act, NULL, 0);`; `core/proc/proc_start.c:255: if (err != 0)`; `core/proc/proc_start.c:256: return err;`
+  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_start.c:254: err = VI->kern_sigaction(td, sig, act, NULL, 0);`; `core/proc/proc_start.c:255: if (err != 0)`; `core/proc/proc_start.c:256: return err;`
 
 ### `kimports.kern_socket`
 
@@ -1295,13 +1295,13 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/dev/dev_snd.c:1683` reader in lkl_dev_snd_add: `if (ki->kq_op == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL || ki->kern_setsockopt == NULL ||`
   - `core/dev/dev_snd_pa.c:429` caller in spa_connect: `e = DK(kern_socket)(td, SB_AF_UNIX, SB_SOCK_STREAM, 0);`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/net/net_sock.c:461` caller in op_create: `e = KI->kern_socket(td, fam, type | FB_SOCK_NONBLOCK, r->protocol);`
-  - `core/net/net_sock.c:1593` reader in lkl_net_init: `!KI->kern_socket || !KI->kern_bindat || !KI->kern_connectat || !KI->kern_listen || !KI->kern_accept ||`
+  - `core/net/net_sock.c:469` caller in op_create: `e = KI->kern_socket(td, fam, type | FB_SOCK_NONBLOCK, r->protocol);`
+  - `core/net/net_sock.c:1625` reader in lkl_net_init: `!KI->kern_socket || !KI->kern_bindat || !KI->kern_connectat || !KI->kern_listen || !KI->kern_accept ||`
   - `kmod/lkl_loader/lkl_tables.c:851` provider in lkl_native_tables: `BIND(kern_socket, kern_socket)`
   - `kmod/lkl_loader/lkl_tables.c:851` provider in lkl_native_tables: `BIND(kern_socket, kern_socket);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: /* ---- Sockets, syscall level [K6] --------------------------------------- */; declared return/signature `int (*kern_socket)(lki_ptr td, int domain, int type, int protocol);`.
-  - Nearby error-handling evidence: `core/bridge/bridge.c:454: return nerr(e);`; `core/dev/dev_gpu.c:3646: if (gpu_dev0 != NULL)`; `core/dev/dev_gpu.c:3647: return LKL_EBUSY;`; `core/dev/dev_gpu.c:3648: if (ki->kq_op == NULL || ki->shm_map == NULL || ki->shm_unmap == NULL || ki->pmap_kextract == NULL || ki->shm_file_info == NULL ||`; `core/dev/dev_gpu.c:3649: ki->m_freem == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL ||`; `core/dev/dev_gpu.c:3650: ki->kern_setsockopt == NULL || ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL)`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_gpu_vtest.c:453: return e;`; `core/dev/dev_snd.c:1680: return LKL_EINVAL;`; `core/dev/dev_snd.c:1681: if (snd_dev0 != NULL)`; `core/dev/dev_snd.c:1682: return LKL_EBUSY;`; `core/dev/dev_snd.c:1683: if (ki->kq_op == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL || ki->kern_setsockopt == NULL ||`; `core/dev/dev_snd.c:1684: ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL || ki->nanouptime == NULL)`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd_pa.c:431: return e;`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:460: return -LX_EPROTONOSUPPORT;`; `core/net/net_sock.c:463: return nerr(e);`; `core/net/net_sock.c:1590: return LKL_EINVAL;`
+  - Nearby error-handling evidence: `core/bridge/bridge.c:454: return nerr(e);`; `core/dev/dev_gpu.c:3646: if (gpu_dev0 != NULL)`; `core/dev/dev_gpu.c:3647: return LKL_EBUSY;`; `core/dev/dev_gpu.c:3648: if (ki->kq_op == NULL || ki->shm_map == NULL || ki->shm_unmap == NULL || ki->pmap_kextract == NULL || ki->shm_file_info == NULL ||`; `core/dev/dev_gpu.c:3649: ki->m_freem == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL ||`; `core/dev/dev_gpu.c:3650: ki->kern_setsockopt == NULL || ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL)`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_gpu_vtest.c:453: return e;`; `core/dev/dev_snd.c:1680: return LKL_EINVAL;`; `core/dev/dev_snd.c:1681: if (snd_dev0 != NULL)`; `core/dev/dev_snd.c:1682: return LKL_EBUSY;`; `core/dev/dev_snd.c:1683: if (ki->kq_op == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL || ki->kern_setsockopt == NULL ||`; `core/dev/dev_snd.c:1684: ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL || ki->nanouptime == NULL)`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd_pa.c:431: return e;`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:468: return -LX_EPROTONOSUPPORT;`; `core/net/net_sock.c:471: return nerr(e);`; `core/net/net_sock.c:1622: return LKL_EINVAL;`
 
 ### `kimports.kern_socketpair`
 
@@ -1336,12 +1336,12 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: native endpoint / reaper, native loader (not the portable blob).
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/proc/proc_core.c:1369` reader in imports_complete: `k->crfree && k->endpoint_cred_set && k->kern_thr_alloc && k->thread_cow_get && k->thread_cow_free &&`
+  - `core/proc/proc_core.c:1371` reader in imports_complete: `k->crfree && k->endpoint_cred_set && k->kern_thr_alloc && k->thread_cow_get && k->thread_cow_free &&`
   - `core/proc/proc_thread.c:49` caller in bsd_thread_create: `err = VI->kern_thr_alloc(p, 0, &newtd);`
   - `kmod/lkl_loader/lkl_tables.c:900` provider in lkl_native_tables: `BIND(kern_thr_alloc, NATIVE_KERN_THR_ALLOC)`
   - `kmod/lkl_loader/lkl_tables.c:900` provider in lkl_native_tables: `BIND(kern_thr_alloc, NATIVE_KERN_THR_ALLOC);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1371: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1372: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`; `kmod/lkl_loader/lkl_tables.c:899: BIND(mtx_unlock_spin_flags_, __mtx_unlock_spin_flags);`
+  - Nearby source evidence: `core/proc/proc_core.c:1373: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1374: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`; `kmod/lkl_loader/lkl_tables.c:899: BIND(mtx_unlock_spin_flags_, __mtx_unlock_spin_flags);`
 - Return/error contract: `syscallsubr.h:279` / `:367`. Allocates the thread (+kstack, `thread_alloc`) and `thread_zombie` reuse; `pages` = 0.; declared return/signature `int (*kern_thr_alloc)(lki_ptr proc, int pages, lki_ptr *newtd);`.
   - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_thread.c:47: return LKL_ENOMEM;`; `core/proc/proc_thread.c:49: err = VI->kern_thr_alloc(p, 0, &newtd);`; `core/proc/proc_thread.c:50: if (err != 0) {`; `core/proc/proc_thread.c:52: return err;`
 
@@ -1358,15 +1358,15 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: native endpoint / reaper, native loader (not the portable blob).
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/proc/proc_core.c:1370` reader in imports_complete: `k->thread_free && k->sched_fork_thread && k->kern_thr_exit && k->thread_single && k->cpu_copy_thread &&`
+  - `core/proc/proc_core.c:1372` reader in imports_complete: `k->thread_free && k->sched_fork_thread && k->kern_thr_exit && k->thread_single && k->cpu_copy_thread &&`
   - `core/proc/proc_exit.c:79` caller in endpoint_exit: `(void)VI->kern_thr_exit(td);`
-  - `core/proc/proc_thread.c:207` caller in lkl_thread_start: `(void)VI->kern_thr_exit(td); /* not the last thread: does not return */`
+  - `core/proc/proc_thread.c:209` caller in lkl_thread_start: `(void)VI->kern_thr_exit(td); /* not the last thread: does not return */`
   - `kmod/lkl_loader/lkl_tables.c:905` provider in lkl_native_tables: `BIND(kern_thr_exit, kern_thr_exit)`
   - `kmod/lkl_loader/lkl_tables.c:905` provider in lkl_native_tables: `BIND(kern_thr_exit, kern_thr_exit);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1371: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1372: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`
+  - Nearby source evidence: `core/proc/proc_core.c:1373: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1374: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`
 - Return/error contract: Returns 0 only for the LAST thread (the caller then runs `exit1`); for every other thread it does not return (`thread_exit`). `kern_thr.c` / `kern_thread.c`, both tiers.; declared return/signature `int (*kern_thr_exit)(lki_ptr td);`.
-  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_exit.c:77: /* kern_thr_exit returns only for the LAST thread (0): it ends the process; the vmproj is destroyed by the reaper once`; `core/proc/proc_exit.c:78: * Linux has released its projection. Every other thread leaves here and never returns. */`; `core/proc/proc_thread.c:207: (void)VI->kern_thr_exit(td); /* not the last thread: does not return */`
+  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_exit.c:77: /* kern_thr_exit returns only for the LAST thread (0): it ends the process; the vmproj is destroyed by the reaper once`; `core/proc/proc_exit.c:78: * Linux has released its projection. Every other thread leaves here and never returns. */`; `core/proc/proc_thread.c:209: (void)VI->kern_thr_exit(td); /* not the last thread: does not return */`
 
 ### `kimports.kern_wait6`
 
@@ -1380,15 +1380,15 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: native endpoint / reaper, native loader (not the portable blob).
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/proc/proc_core.c:1259` caller in reap_main: `err = VI->kern_wait6(td, P_WALL_IDTYPE, 0, &status, P_WEXITED | P_WNOWAIT, NULL, NULL);`
-  - `core/proc/proc_core.c:1276` caller in reap_main: `err = VI->kern_wait6(td, P_PID_IDTYPE, pid, &status, P_WEXITED, NULL, NULL); /* now free the zombie */`
-  - `core/proc/proc_core.c:1366` reader in imports_complete: `k->exit1 && k->kern_wait6 && k->vmspace_exec && k->vm_map_insert && k->vm_map_lock_ && k->vm_map_unlock_ &&`
+  - `core/proc/proc_core.c:1261` caller in reap_main: `err = VI->kern_wait6(td, P_WALL_IDTYPE, 0, &status, P_WEXITED | P_WNOWAIT, NULL, NULL);`
+  - `core/proc/proc_core.c:1278` caller in reap_main: `err = VI->kern_wait6(td, P_PID_IDTYPE, pid, &status, P_WEXITED, NULL, NULL); /* now free the zombie */`
+  - `core/proc/proc_core.c:1368` reader in imports_complete: `k->exit1 && k->kern_wait6 && k->vmspace_exec && k->vm_map_insert && k->vm_map_lock_ && k->vm_map_unlock_ &&`
   - `kmod/lkl_loader/lkl_tables.c:915` provider in lkl_native_tables: `BIND(kern_wait6, kern_wait6)`
   - `kmod/lkl_loader/lkl_tables.c:915` provider in lkl_native_tables: `BIND(kern_wait6, kern_wait6);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
+  - Nearby source evidence: `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `int (*kern_wait6)(lki_ptr td, int idtype, lkl_s64 id, int *status, int options, void *wrusage, void *siginfo);`.
-  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:1259: err = VI->kern_wait6(td, P_WALL_IDTYPE, 0, &status, P_WEXITED | P_WNOWAIT, NULL, NULL);`; `core/proc/proc_core.c:1260: if (err == P_EINTR || err == P_ERESTART) {`; `core/proc/proc_core.c:1276: err = VI->kern_wait6(td, P_PID_IDTYPE, pid, &status, P_WEXITED, NULL, NULL); /* now free the zombie */`; `core/proc/proc_core.c:1277: if (pr != NULL)`; `core/proc/proc_core.c:1279: if (err != 0 && pr == NULL && !lkl_host_is_dead())`; `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
+  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:1261: err = VI->kern_wait6(td, P_WALL_IDTYPE, 0, &status, P_WEXITED | P_WNOWAIT, NULL, NULL);`; `core/proc/proc_core.c:1262: if (err == P_EINTR || err == P_ERESTART) {`; `core/proc/proc_core.c:1278: err = VI->kern_wait6(td, P_PID_IDTYPE, pid, &status, P_WEXITED, NULL, NULL); /* now free the zombie */`; `core/proc/proc_core.c:1279: if (pr != NULL)`; `core/proc/proc_core.c:1281: if (err != 0 && pr == NULL && !lkl_host_is_dead())`; `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
 
 ### `kimports.kern_writev`
 
@@ -1532,15 +1532,15 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - PS5 table checker: required address / bounds; PS5 dump not supplied; untested.
 - Context: LKL host callback / worker, native loader (not the portable blob).
 - Source call/access/provider sites:
-  - `core/host/host.c:148` reader in imports_ok: `ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
-  - `core/host/host_thread.c:435` caller in host_thread_create_named: `err = HK(kproc_kthread_add)(kthread_main, l, &g_kproc, &td, 0, (int)pages, "lkl", "%s", name);`
+  - `core/host/host.c:149` reader in imports_ok: `ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
+  - `core/host/host_thread.c:437` caller in host_thread_create_named: `err = HK(kproc_kthread_add)(kthread_main, l, &g_kproc, &td, 0, (int)pages, "lkl", "%s", name);`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
   - `kmod/lkl_loader/lkl_tables.c:838` provider in lkl_native_tables: `BIND(kproc_kthread_add, kproc_kthread_add)`
   - `kmod/lkl_loader/lkl_tables.c:838` provider in lkl_native_tables: `BIND(kproc_kthread_add, kproc_kthread_add);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/host/host.c:147: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:148: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
+  - Nearby source evidence: `core/host/host.c:148: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:149: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
 - Return/error contract: varargs.; declared return/signature `int (*kproc_kthread_add)(void (*fn)(void *), void *arg, lki_ptr *procptr, lki_ptr *tdptr, int flags, int pages, const char *procname, const char *fmt, ...);`.
-  - Nearby error-handling evidence: `core/host/host.c:146: return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`; `core/host/host_thread.c:435: err = HK(kproc_kthread_add)(kthread_main, l, &g_kproc, &td, 0, (int)pages, "lkl", "%s", name);`; `core/host/host_thread.c:436: if (err != 12 /* ENOMEM */ || tries >= 500)`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
+  - Nearby error-handling evidence: `core/host/host.c:147: return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`; `core/host/host_thread.c:437: err = HK(kproc_kthread_add)(kthread_main, l, &g_kproc, &td, 0, (int)pages, "lkl", "%s", name);`; `core/host/host_thread.c:438: if (err != 12 /* ENOMEM */ || tries >= 500)`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
 
 ### `kimports.kq_op`
 
@@ -1582,15 +1582,15 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - PS5 table checker: required address / bounds; PS5 dump not supplied; untested.
 - Context: LKL host callback / worker, native loader (not the portable blob).
 - Source call/access/provider sites:
-  - `core/host/host.c:148` reader in imports_ok: `ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
+  - `core/host/host.c:149` reader in imports_ok: `ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
   - `core/host/host_thread.c:336` reader in kthread_main: `void (*kexit)(void) = HK(kthread_exit);`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
   - `kmod/lkl_loader/lkl_tables.c:839` provider in lkl_native_tables: `BIND(kthread_exit, kthread_exit)`
   - `kmod/lkl_loader/lkl_tables.c:839` provider in lkl_native_tables: `BIND(kthread_exit, kthread_exit);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/host/host.c:147: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:148: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
+  - Nearby source evidence: `core/host/host.c:148: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:149: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `void (*kthread_exit)(void);`.
-  - Nearby error-handling evidence: `core/host/host.c:146: return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
+  - Nearby error-handling evidence: `core/host/host.c:147: return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
 
 ### `kimports.kva_alloc`
 
@@ -1603,7 +1603,7 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - PS5 table checker: required address / bounds; PS5 dump not supplied; untested.
 - Context: LKL host callback / worker, native loader (not the portable blob).
 - Source call/access/provider sites:
-  - `core/host/host.c:151` reader in imports_ok: `ki->kva_alloc && ki->kva_free && ki->pmap_qenter && ki->pmap_qremove;`
+  - `core/host/host.c:152` reader in imports_ok: `ki->kva_alloc && ki->kva_free && ki->pmap_qenter && ki->pmap_qremove;`
   - `core/host/host_mem.c:374` caller in ram_alloc: `resv_raw = HK(kva_alloc)(resv_size + DONATED_KVA_ALIGN);`
   - `core/host/host_mem.c:386` caller in ram_alloc: `resv_base = HK(kva_alloc)(resv_size);`
   - `core/host/host_stack.c:133` caller in stack_create: `p->kva = HK(kva_alloc)(npages * PAGE_SZ + GUARD_SZ);`
@@ -1611,7 +1611,7 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `kmod/lkl_loader/lkl_tables.c:821` provider in lkl_native_tables: `BIND(kva_alloc, kva_alloc)`
   - `kmod/lkl_loader/lkl_tables.c:821` provider in lkl_native_tables: `BIND(kva_alloc, kva_alloc);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/host/host.c:148: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
+  - Nearby source evidence: `core/host/host.c:149: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `lkl_u64 (*kva_alloc)(lkl_u64 size);`.
   - Nearby error-handling evidence: `core/host/host_mem.c:384: return 0;`; `core/host/host_stack.c:130: return NULL;`; `core/host/host_stack.c:136: return NULL;`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
 
@@ -1626,7 +1626,7 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - PS5 table checker: required address / bounds; PS5 dump not supplied; untested.
 - Context: LKL host callback / worker, native loader (not the portable blob).
 - Source call/access/provider sites:
-  - `core/host/host.c:151` reader in imports_ok: `ki->kva_alloc && ki->kva_free && ki->pmap_qenter && ki->pmap_qremove;`
+  - `core/host/host.c:152` reader in imports_ok: `ki->kva_alloc && ki->kva_free && ki->pmap_qenter && ki->pmap_qremove;`
   - `core/host/host_mem.c:545` caller in lkl_host_mem_release: `HK(kva_free)(resv_raw, resv_size + DONATED_KVA_ALIGN);`
   - `core/host/host_mem.c:551` caller in lkl_host_mem_release: `HK(kva_free)(resv_base, resv_size);`
   - `core/host/host_stack.c:103` caller in stack_destroy: `HK(kva_free)(p->kva, p->npages * PAGE_SZ + GUARD_SZ);`
@@ -1636,7 +1636,7 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `kmod/lkl_loader/lkl_tables.c:822` provider in lkl_native_tables: `BIND(kva_free, kva_free)`
   - `kmod/lkl_loader/lkl_tables.c:822` provider in lkl_native_tables: `BIND(kva_free, kva_free);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/host/host.c:148: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
+  - Nearby source evidence: `core/host/host.c:149: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `void (*kva_free)(lkl_u64 addr, lkl_u64 size);`.
   - Nearby error-handling evidence: `core/host/host_mem.c:552: if (map_bits != NULL) {`; `core/host/host_mem.c:554: map_bits = NULL;`; `core/host/host_stack.c:101: if (p->page[i * BLOCK_PG] != NULL)`; `core/host/host_stack.c:136: return NULL;`; `core/host/host_stack.c:139: HK(kva_free)(p->kva, npages * PAGE_SZ + GUARD_SZ); /* the page-table pool is near its floor: no new thread stack (ENOMEM), never a panic */`; `core/host/host_stack.c:141: return NULL;`; `core/host/host_stack.c:153: return NULL;`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
 
@@ -1677,13 +1677,13 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/bridge/bridge.c:1411` reader in ensure_up: `!KI->finstall || !KI->soreceive || !KI->soupcall_set || !KI->soupcall_clear || !KI->m_freem ||`
   - `core/dev/dev_gpu.c:3649` reader in lkl_dev_gpu_add: `ki->m_freem == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL ||`
   - `core/dev/dev_gpu_vtest.c:140` caller in vt_collect: `DK(m_freem)(control);`
-  - `core/net/net_sock.c:833` reader in ctl_available: `return KI->m_freem != NULL && KB->mbuf_m_next != LKL_KABI_ABSENT && KB->mbuf_m_data != LKL_KABI_ABSENT &&`
-  - `core/net/net_sock.c:882` caller in ctl_parse_free: `KI->m_freem(control);`
+  - `core/net/net_sock.c:841` reader in ctl_available: `return KI->m_freem != NULL && KB->mbuf_m_next != LKL_KABI_ABSENT && KB->mbuf_m_data != LKL_KABI_ABSENT &&`
+  - `core/net/net_sock.c:890` caller in ctl_parse_free: `KI->m_freem(control);`
   - `kmod/lkl_loader/lkl_tables.c:867` provider in lkl_native_tables: `BIND(m_freem, m_freem)`
   - `kmod/lkl_loader/lkl_tables.c:867` provider in lkl_native_tables: `BIND(m_freem, m_freem);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: /* OPTIONAL (v4): `void m_freem(struct mbuf *)`, both tiers. With the kabi mbuf_m_next/m_data/m_len it lets core/net take the * ancillary data soreceive returns (IP_RECVDSTADDR = the real destination address, IP_RECVTTL/IPV6_HOPLIMIT) and free the * control mbuf chain. NULL (or any of the three mbuf offsets ABSENT): receive asks for no control data and the guest's * IP_PKTINFO address falls back to the guest binding / BOOT's address. */; declared return/signature `void (*m_freem)(lki_ptr m);`.
-  - Nearby error-handling evidence: `core/bridge/bridge.c:277: if (control != NULL)`; `core/bridge/bridge.c:279: return nfd;`; `core/dev/dev_gpu.c:3646: if (gpu_dev0 != NULL)`; `core/dev/dev_gpu.c:3647: return LKL_EBUSY;`; `core/dev/dev_gpu.c:3648: if (ki->kq_op == NULL || ki->shm_map == NULL || ki->shm_unmap == NULL || ki->pmap_kextract == NULL || ki->shm_file_info == NULL ||`; `core/dev/dev_gpu.c:3649: ki->m_freem == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL ||`; `core/dev/dev_gpu.c:3650: ki->kern_setsockopt == NULL || ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL)`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/net/net_sock.c:833: return KI->m_freem != NULL && KB->mbuf_m_next != LKL_KABI_ABSENT && KB->mbuf_m_data != LKL_KABI_ABSENT &&`; `core/net/net_sock.c:881: if (control != NULL)`
+  - Nearby error-handling evidence: `core/bridge/bridge.c:277: if (control != NULL)`; `core/bridge/bridge.c:279: return nfd;`; `core/dev/dev_gpu.c:3646: if (gpu_dev0 != NULL)`; `core/dev/dev_gpu.c:3647: return LKL_EBUSY;`; `core/dev/dev_gpu.c:3648: if (ki->kq_op == NULL || ki->shm_map == NULL || ki->shm_unmap == NULL || ki->pmap_kextract == NULL || ki->shm_file_info == NULL ||`; `core/dev/dev_gpu.c:3649: ki->m_freem == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL ||`; `core/dev/dev_gpu.c:3650: ki->kern_setsockopt == NULL || ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL)`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/net/net_sock.c:841: return KI->m_freem != NULL && KB->mbuf_m_next != LKL_KABI_ABSENT && KB->mbuf_m_data != LKL_KABI_ABSENT &&`; `core/net/net_sock.c:889: if (control != NULL)`
 
 ### `kimports.m_get2`
 
@@ -1725,17 +1725,17 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Source call/access/provider sites:
   - `core/entry/boot.c:185` reader in lkl_core_guarded: `stk = lki->malloc(CALL_STACK_BYTES, lki->m_lkl, LKL_M_WAITOK);`
   - `core/entry/boot.c:203` reader in lkl_core_guarded: `lki->free(stk, lki->m_lkl);`
-  - `core/host/host.c:85` reader in host_alloc_audit_init: `audit_tab = HK(malloc)(AUDIT_SLOTS * sizeof(struct audit_rec), HK(m_lkl), HOST_M_WAITOK | HOST_M_ZERO);`
-  - `core/host/host.c:112` reader in host_alloc_audit_report: `HK(free)(tab, HK(m_lkl));`
-  - `core/host/host.c:123` reader in host_kmalloc_at: `p = HK(malloc)(size, HK(m_lkl), HOST_M_WAITOK | (zero ? HOST_M_ZERO : 0));`
-  - `core/host/host.c:139` reader in host_kfree: `HK(free)(p, HK(m_lkl));`
-  - `core/host/host.c:146` reader in imports_ok: `return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`
+  - `core/host/host.c:86` reader in host_alloc_audit_init: `audit_tab = HK(malloc)(AUDIT_SLOTS * sizeof(struct audit_rec), HK(m_lkl), HOST_M_WAITOK | HOST_M_ZERO);`
+  - `core/host/host.c:113` reader in host_alloc_audit_report: `HK(free)(tab, HK(m_lkl));`
+  - `core/host/host.c:124` reader in host_kmalloc_at: `p = HK(malloc)(size, HK(m_lkl), HOST_M_WAITOK | (zero ? HOST_M_ZERO : 0));`
+  - `core/host/host.c:140` reader in host_kfree: `HK(free)(p, HK(m_lkl));`
+  - `core/host/host.c:147` reader in imports_ok: `return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
   - `kmod/lkl_loader/lkl_tables.c:787` provider in lkl_native_tables: `i->m_lkl = M_LKL;`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/host/host.c:147: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:148: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
+  - Nearby source evidence: `core/host/host.c:148: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:149: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
 - Return/error contract: /* ---- Memory [K0] -------------------------------------------------- * m_lkl is the loader-owned `struct malloc_type *` (M_LKL), so vmstat -m * shows the core's allocations; M_EXEC etc. come from kabi consts. */; declared return/signature `lki_ptr m_lkl;`.
-  - Nearby error-handling evidence: `core/entry/boot.c:187: return LKL_ENOMEM;`; `core/entry/boot.c:205: return g.rc;`; `core/host/host.c:82: audit_tab = NULL;`; `core/host/host.c:84: return 0;`; `core/host/host.c:86: return audit_tab != NULL;`; `core/host/host.c:111: audit_tab = NULL;`; `core/host/host.c:121: if (host_ki == NULL)`; `core/host/host.c:122: return NULL;`; `core/host/host.c:125: if (p != NULL && tab != NULL)`; `core/host/host.c:137: if (tab != NULL)`; `core/host/host.c:146: return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
+  - Nearby error-handling evidence: `core/entry/boot.c:187: return LKL_ENOMEM;`; `core/entry/boot.c:205: return g.rc;`; `core/host/host.c:83: audit_tab = NULL;`; `core/host/host.c:85: return 0;`; `core/host/host.c:87: return audit_tab != NULL;`; `core/host/host.c:112: audit_tab = NULL;`; `core/host/host.c:122: if (host_ki == NULL)`; `core/host/host.c:123: return NULL;`; `core/host/host.c:126: if (p != NULL && tab != NULL)`; `core/host/host.c:138: if (tab != NULL)`; `core/host/host.c:147: return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
 
 ### `kimports.malloc`
 
@@ -1749,16 +1749,16 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: LKL host callback / worker, control syscall / core state machine, native loader (not the portable blob).
 - Source call/access/provider sites:
   - `core/entry/boot.c:185` caller in lkl_core_guarded: `stk = lki->malloc(CALL_STACK_BYTES, lki->m_lkl, LKL_M_WAITOK);`
-  - `core/host/host.c:85` caller in host_alloc_audit_init: `audit_tab = HK(malloc)(AUDIT_SLOTS * sizeof(struct audit_rec), HK(m_lkl), HOST_M_WAITOK | HOST_M_ZERO);`
-  - `core/host/host.c:123` caller in host_kmalloc_at: `p = HK(malloc)(size, HK(m_lkl), HOST_M_WAITOK | (zero ? HOST_M_ZERO : 0));`
-  - `core/host/host.c:146` reader in imports_ok: `return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`
+  - `core/host/host.c:86` caller in host_alloc_audit_init: `audit_tab = HK(malloc)(AUDIT_SLOTS * sizeof(struct audit_rec), HK(m_lkl), HOST_M_WAITOK | HOST_M_ZERO);`
+  - `core/host/host.c:124` caller in host_kmalloc_at: `p = HK(malloc)(size, HK(m_lkl), HOST_M_WAITOK | (zero ? HOST_M_ZERO : 0));`
+  - `core/host/host.c:147` reader in imports_ok: `return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
   - `kmod/lkl_loader/lkl_tables.c:788` provider in lkl_native_tables: `BIND(malloc, lkl_native_malloc)`
   - `kmod/lkl_loader/lkl_tables.c:788` provider in lkl_native_tables: `BIND(malloc, lkl_native_malloc);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/host/host.c:147: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:148: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
+  - Nearby source evidence: `core/host/host.c:148: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:149: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
 - Return/error contract: **14.4 loader adapter `lkl_native_malloc`:** with `M_EXEC` it must call `malloc_exec(size, type, flags)` (plain `malloc` asserts `flags & M_EXEC == 0`; small UMA-backed allocations ignore the flag and are NX, VmTiers probe on 14.4: `malloc(16, M_TEMP, M_EXEC)` call faults), otherwise `malloc`; 11.4: plain `malloc` (`M_EXEC` = 0, heap executable; probe returns normally). Both the blob placement and the imported `malloc` use the adapter. `m_lkl` = loader `DEFINE/MALLOC_DEFINE`d `struct malloc_type *`. 14.4 `malloc` is also a macro (malloc.h:227) wrapping the real function `(malloc)`.; declared return/signature `void *(*malloc)(lki_ulong size, lki_ptr malloc_type, int flags);`.
-  - Nearby error-handling evidence: `core/entry/boot.c:187: return LKL_ENOMEM;`; `core/host/host.c:82: audit_tab = NULL;`; `core/host/host.c:84: return 0;`; `core/host/host.c:86: return audit_tab != NULL;`; `core/host/host.c:121: if (host_ki == NULL)`; `core/host/host.c:122: return NULL;`; `core/host/host.c:125: if (p != NULL && tab != NULL)`; `core/host/host.c:146: return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
+  - Nearby error-handling evidence: `core/entry/boot.c:187: return LKL_ENOMEM;`; `core/host/host.c:83: audit_tab = NULL;`; `core/host/host.c:85: return 0;`; `core/host/host.c:87: return audit_tab != NULL;`; `core/host/host.c:122: if (host_ki == NULL)`; `core/host/host.c:123: return NULL;`; `core/host/host.c:126: if (p != NULL && tab != NULL)`; `core/host/host.c:147: return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
 
 ### `kimports.mp_ncpus`
 
@@ -1773,12 +1773,12 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: LKL host callback / worker, control syscall / core state machine, native loader (not the portable blob).
 - Source call/access/provider sites:
   - `core/entry/boot.c:944` reader in boot_impl: `boot_vcpus = (bargs.flags & LKL_BOOT_F_ONE_HOST_CPU) ? 1 : (lki->mp_ncpus != NULL && *lki->mp_ncpus > 1 ? (lkl_u32)*lki->mp_ncpus : 1);`
-  - `core/host/host.c:205` reader in lkl_host_init: `if (ki->mp_ncpus == NULL || cfg->one_cpu_plus1 - 1 >= (u32)*ki->mp_ncpus)`
+  - `core/host/host.c:206` reader in lkl_host_init: `if (ki->mp_ncpus == NULL || cfg->one_cpu_plus1 - 1 >= (u32)*ki->mp_ncpus)`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
   - `kmod/lkl_loader/lkl_tables.c:836` provider in lkl_native_tables: `i->mp_ncpus = &mp_ncpus;`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: Data import.; declared return/signature `int *mp_ncpus;`.
-  - Nearby error-handling evidence: `core/entry/boot.c:944: boot_vcpus = (bargs.flags & LKL_BOOT_F_ONE_HOST_CPU) ? 1 : (lki->mp_ncpus != NULL && *lki->mp_ncpus > 1 ? (lkl_u32)*lki->mp_ncpus : 1);`; `core/host/host.c:202: if (cfg != NULL && cfg->one_cpu_plus1 != 0) {`; `core/host/host.c:203: if (ki->cpuset_setthread == NULL)`; `core/host/host.c:204: return LKL_ENOTSUP; /* an older loader, the PS5: no such import */`; `core/host/host.c:205: if (ki->mp_ncpus == NULL || cfg->one_cpu_plus1 - 1 >= (u32)*ki->mp_ncpus)`; `core/host/host.c:206: return LKL_EINVAL; /* not a CPU of this machine */`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
+  - Nearby error-handling evidence: `core/entry/boot.c:944: boot_vcpus = (bargs.flags & LKL_BOOT_F_ONE_HOST_CPU) ? 1 : (lki->mp_ncpus != NULL && *lki->mp_ncpus > 1 ? (lkl_u32)*lki->mp_ncpus : 1);`; `core/host/host.c:203: if (cfg != NULL && cfg->one_cpu_plus1 != 0) {`; `core/host/host.c:204: if (ki->cpuset_setthread == NULL)`; `core/host/host.c:205: return LKL_ENOTSUP; /* an older loader, the PS5: no such import */`; `core/host/host.c:206: if (ki->mp_ncpus == NULL || cfg->one_cpu_plus1 - 1 >= (u32)*ki->mp_ncpus)`; `core/host/host.c:207: return LKL_EINVAL; /* not a CPU of this machine */`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
 
 ### `kimports.mtx_destroy_`
 
@@ -1792,18 +1792,18 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - PS5 table checker: required address / bounds; PS5 dump not supplied; untested.
 - Context: LKL host callback / worker, native endpoint / reaper, native loader (not the portable blob).
 - Source call/access/provider sites:
-  - `core/host/host.c:147` reader in imports_ok: `ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`
+  - `core/host/host.c:148` reader in imports_ok: `ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`
   - `core/host/host_wait.c:75` caller in host_wait_fini: `HK(mtx_destroy_)(wb_lockword(&wb_tab[i]));`
   - `core/host/host_wait.c:249` caller in lkl_host_hlock_free: `HK(mtx_destroy_)((char *)l + host_kabi->mtx_mtx_lock);`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
   - `core/proc/proc_core.c:66` caller in proc_mtx_free: `VI->mtx_destroy_((u8 *)m + VK->mtx_mtx_lock);`
-  - `core/proc/proc_core.c:1371` reader in imports_complete: `k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`
+  - `core/proc/proc_core.c:1373` reader in imports_complete: `k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`
   - `kmod/lkl_loader/lkl_tables.c:795` provider in lkl_native_tables: `BIND(mtx_destroy_, _mtx_destroy)`
   - `kmod/lkl_loader/lkl_tables.c:795` provider in lkl_native_tables: `BIND(mtx_destroy_, _mtx_destroy);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/host/host.c:147: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:148: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`; `core/host/host_wait.c:75: HK(mtx_destroy_)(wb_lockword(&wb_tab[i]));`; `core/host/host_wait.c:249: HK(mtx_destroy_)((char *)l + host_kabi->mtx_mtx_lock);`; `core/proc/proc_core.c:66: VI->mtx_destroy_((u8 *)m + VK->mtx_mtx_lock);`; `core/proc/proc_core.c:1371: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1372: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`; `kmod/lkl_loader/lkl_tables.c:794: BIND(mtx_init, _mtx_init);`; `kmod/lkl_loader/lkl_tables.c:795: BIND(mtx_destroy_, _mtx_destroy);`; `kmod/lkl_loader/lkl_tables.c:796: BIND(mtx_lock_flags_, __mtx_lock_flags);`; `kmod/lkl_loader/lkl_tables.c:797: BIND(mtx_unlock_flags_, __mtx_unlock_flags);`
+  - Nearby source evidence: `core/host/host.c:148: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:149: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`; `core/host/host_wait.c:75: HK(mtx_destroy_)(wb_lockword(&wb_tab[i]));`; `core/host/host_wait.c:249: HK(mtx_destroy_)((char *)l + host_kabi->mtx_mtx_lock);`; `core/proc/proc_core.c:66: VI->mtx_destroy_((u8 *)m + VK->mtx_mtx_lock);`; `core/proc/proc_core.c:1373: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1374: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`; `kmod/lkl_loader/lkl_tables.c:794: BIND(mtx_init, _mtx_init);`; `kmod/lkl_loader/lkl_tables.c:795: BIND(mtx_destroy_, _mtx_destroy);`; `kmod/lkl_loader/lkl_tables.c:796: BIND(mtx_lock_flags_, __mtx_lock_flags);`; `kmod/lkl_loader/lkl_tables.c:797: BIND(mtx_unlock_flags_, __mtx_unlock_flags);`
 - Return/error contract: Lock-word pointer; macro at 11.4 mutex.h:166 / 14.4 mutex.h:170.; declared return/signature `void (*mtx_destroy_)(lki_ptr lock_word);`.
-  - Nearby error-handling evidence: `core/host/host.c:146: return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`; `core/host/host_wait.c:72: return;`; `core/host/host_wait.c:73: H_STORE(&wb_mem, NULL); /* wakes after this point find no layer and return */`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:64: if (m == NULL)`; `core/proc/proc_core.c:65: return;`
+  - Nearby error-handling evidence: `core/host/host.c:147: return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`; `core/host/host_wait.c:72: return;`; `core/host/host_wait.c:73: H_STORE(&wb_mem, NULL); /* wakes after this point find no layer and return */`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:64: if (m == NULL)`; `core/proc/proc_core.c:65: return;`
 
 ### `kimports.mtx_init`
 
@@ -1816,18 +1816,18 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - PS5 table checker: required address / bounds; PS5 dump not supplied; untested.
 - Context: LKL host callback / worker, native endpoint / reaper, native loader (not the portable blob).
 - Source call/access/provider sites:
-  - `core/host/host.c:147` reader in imports_ok: `ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`
+  - `core/host/host.c:148` reader in imports_ok: `ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`
   - `core/host/host_wait.c:58` caller in host_wait_init: `HK(mtx_init)(wb_lockword(&wb_tab[i]), "lklwait", "lklwait", 0); /* MTX_DEF; lock-word pointer */`
   - `core/host/host_wait.c:225` caller in lkl_host_hlock_alloc: `HK(mtx_init)(l + host_kabi->mtx_mtx_lock, "lklhlock", "lklhlock", 0);`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
   - `core/proc/proc_core.c:57` caller in proc_mtx_alloc: `VI->mtx_init(m + VK->mtx_mtx_lock, name, NULL, 0 /* MTX_DEF */);`
-  - `core/proc/proc_core.c:1371` reader in imports_complete: `k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`
+  - `core/proc/proc_core.c:1373` reader in imports_complete: `k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`
   - `kmod/lkl_loader/lkl_tables.c:794` provider in lkl_native_tables: `BIND(mtx_init, _mtx_init)`
   - `kmod/lkl_loader/lkl_tables.c:794` provider in lkl_native_tables: `BIND(mtx_init, _mtx_init);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/host/host.c:147: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:148: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`; `core/host/host_wait.c:58: HK(mtx_init)(wb_lockword(&wb_tab[i]), "lklwait", "lklwait", 0); /* MTX_DEF; lock-word pointer */`; `core/host/host_wait.c:225: HK(mtx_init)(l + host_kabi->mtx_mtx_lock, "lklhlock", "lklhlock", 0);`; `core/proc/proc_core.c:57: VI->mtx_init(m + VK->mtx_mtx_lock, name, NULL, 0 /* MTX_DEF */);`; `core/proc/proc_core.c:1371: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1372: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`; `kmod/lkl_loader/lkl_tables.c:794: BIND(mtx_init, _mtx_init);`; `kmod/lkl_loader/lkl_tables.c:795: BIND(mtx_destroy_, _mtx_destroy);`; `kmod/lkl_loader/lkl_tables.c:796: BIND(mtx_lock_flags_, __mtx_lock_flags);`; `kmod/lkl_loader/lkl_tables.c:797: BIND(mtx_unlock_flags_, __mtx_unlock_flags);`
+  - Nearby source evidence: `core/host/host.c:148: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:149: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`; `core/host/host_wait.c:58: HK(mtx_init)(wb_lockword(&wb_tab[i]), "lklwait", "lklwait", 0); /* MTX_DEF; lock-word pointer */`; `core/host/host_wait.c:225: HK(mtx_init)(l + host_kabi->mtx_mtx_lock, "lklhlock", "lklhlock", 0);`; `core/proc/proc_core.c:57: VI->mtx_init(m + VK->mtx_mtx_lock, name, NULL, 0 /* MTX_DEF */);`; `core/proc/proc_core.c:1373: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1374: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`; `kmod/lkl_loader/lkl_tables.c:794: BIND(mtx_init, _mtx_init);`; `kmod/lkl_loader/lkl_tables.c:795: BIND(mtx_destroy_, _mtx_destroy);`; `kmod/lkl_loader/lkl_tables.c:796: BIND(mtx_lock_flags_, __mtx_lock_flags);`; `kmod/lkl_loader/lkl_tables.c:797: BIND(mtx_unlock_flags_, __mtx_unlock_flags);`
 - Return/error contract: `mtx_init(m,..)` is a macro: `_mtx_init(&(m)->mtx_lock, ...)` (11.4 mutex.h:164, 14.4 mutex.h:168). Import takes the LOCK-WORD pointer = `(char*)m + kabi.mtx_mtx_lock`.; declared return/signature `void (*mtx_init)(lki_ptr lock_word, const char *name, const char *type, int opts);`.
-  - Nearby error-handling evidence: `core/host/host.c:146: return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`; `core/host/host_wait.c:55: return LKL_ENOMEM;`; `core/host/host_wait.c:224: if (l != NULL) {`; `core/host/host_wait.c:227: void *none = NULL;`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:54: return NULL;`; `core/proc/proc_core.c:57: VI->mtx_init(m + VK->mtx_mtx_lock, name, NULL, 0 /* MTX_DEF */);`; `core/proc/proc_core.c:58: return m;`
+  - Nearby error-handling evidence: `core/host/host.c:147: return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`; `core/host/host_wait.c:55: return LKL_ENOMEM;`; `core/host/host_wait.c:224: if (l != NULL) {`; `core/host/host_wait.c:227: void *none = NULL;`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:54: return NULL;`; `core/proc/proc_core.c:57: VI->mtx_init(m + VK->mtx_mtx_lock, name, NULL, 0 /* MTX_DEF */);`; `core/proc/proc_core.c:58: return m;`
 
 ### `kimports.mtx_lock_flags_`
 
@@ -1843,7 +1843,7 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Source call/access/provider sites:
   - `core/entry/vec.c:96` caller in lkl_vec_attach: `lki->mtx_lock_flags_(lw, 0, "lkl", 0);`
   - `core/entry/vec.c:123` caller in lkl_vec_detach: `lki->mtx_lock_flags_(lw, 0, "lkl", 0);`
-  - `core/host/host.c:147` reader in imports_ok: `ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`
+  - `core/host/host.c:148` reader in imports_ok: `ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`
   - `core/host/host_wait.c:90` caller in host_wb_lock: `HK(mtx_lock_flags_)(wb_lockword(b), 0, "lkl-wait", 0);`
   - `core/host/host_wait.c:281` caller in lkl_host_hlock_lock: `HK(mtx_lock_flags_)((char *)l + host_kabi->mtx_mtx_lock, 0, "lkl-hlock", 0);`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
@@ -1851,8 +1851,8 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/proc/proc_core.c:125` caller in proc_plock: `VI->mtx_lock_flags_(vec_proc_lock(proc), 0, "lkl", 0);`
   - `core/proc/proc_core.c:141` caller in proc_bump_exit_gen: `VI->mtx_lock_flags_((u8 *)proc_g.wait_mtx + VK->mtx_mtx_lock, 0, "lkl", 0);`
   - `core/proc/proc_core.c:684` caller in do_fork: `VI->mtx_lock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`
-  - `core/proc/proc_core.c:1372` reader in imports_complete: `k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`
-  - `core/proc/proc_core.c:1447` caller in lkl_proc_init: `VI->mtx_lock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`
+  - `core/proc/proc_core.c:1374` reader in imports_complete: `k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`
+  - `core/proc/proc_core.c:1449` caller in lkl_proc_init: `VI->mtx_lock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`
   - `core/proc/proc_spawn.c:500` caller in lkl_proc_wait: `VI->mtx_lock_flags_(wm, 0, "lkl", 0);`
   - `core/proc/proc_spawn.c:539` caller in lkl_proc_wait: `VI->mtx_lock_flags_(wm, 0, "lkl", 0);`
   - `core/vec/vec_dispatch.c:422` caller in vec_send_kick: `VI->mtx_lock_flags_(vec_proc_lock(proc), 0, "lkl", 0);`
@@ -1861,9 +1861,9 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `kmod/lkl_loader/lkl_tables.c:796` provider in lkl_native_tables: `BIND(mtx_lock_flags_, __mtx_lock_flags)`
   - `kmod/lkl_loader/lkl_tables.c:796` provider in lkl_native_tables: `BIND(mtx_lock_flags_, __mtx_lock_flags);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/entry/vec.c:94: lw = proc + kab->proc_p_mtx + kab->mtx_mtx_lock;`; `core/entry/vec.c:96: lki->mtx_lock_flags_(lw, 0, "lkl", 0);`; `core/entry/vec.c:121: lw = proc + kab->proc_p_mtx + kab->mtx_mtx_lock;`; `core/entry/vec.c:123: lki->mtx_lock_flags_(lw, 0, "lkl", 0);`; `core/host/host.c:147: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:148: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`; `core/host/host_wait.c:90: HK(mtx_lock_flags_)(wb_lockword(b), 0, "lkl-wait", 0);`; `core/host/host_wait.c:281: HK(mtx_lock_flags_)((char *)l + host_kabi->mtx_mtx_lock, 0, "lkl-hlock", 0);`; `core/proc/proc_core.c:73: VI->mtx_lock_flags_((u8 *)proc_g.lock + VK->mtx_mtx_lock, 0, "lkl", 0);`; `core/proc/proc_core.c:125: VI->mtx_lock_flags_(vec_proc_lock(proc), 0, "lkl", 0);`; `core/proc/proc_core.c:141: VI->mtx_lock_flags_((u8 *)proc_g.wait_mtx + VK->mtx_mtx_lock, 0, "lkl", 0);`; `core/proc/proc_core.c:143: VI->mtx_unlock_flags_((u8 *)proc_g.wait_mtx + VK->mtx_mtx_lock, 0, "lkl", 0);`; `core/proc/proc_core.c:684: VI->mtx_lock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `core/proc/proc_core.c:687: VI->mtx_unlock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `core/proc/proc_core.c:1371: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1372: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`; `core/proc/proc_core.c:1447: VI->mtx_lock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `core/proc/proc_core.c:1449: VI->mtx_unlock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `core/proc/proc_spawn.c:500: VI->mtx_lock_flags_(wm, 0, "lkl", 0);`; `core/proc/proc_spawn.c:502: VI->mtx_unlock_flags_(wm, 0, "lkl", 0);`; `core/proc/proc_spawn.c:539: VI->mtx_lock_flags_(wm, 0, "lkl", 0);`; `core/proc/proc_spawn.c:542: err = VI->_sleep(&proc_g.exit_gen, (u8 *)proc_g.wait_mtx + VK->mtx_lock_object, (int)VK->k_PCATCH, "lklwait", 0, 0, 0);`; `core/vec/vec_dispatch.c:421: * (under the Linux CPU lease the kick runs under) before the thread is torn down. */`; `core/vec/vec_dispatch.c:422: VI->mtx_lock_flags_(vec_proc_lock(proc), 0, "lkl", 0);`; `core/vec/vec_sig.c:135: VI->mtx_lock_flags_(vec_proc_lock(proc), 0, "lkl", 0);`; `core/vec/vec_sig.c:136: VI->mtx_lock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `kmod/lkl_loader/lkl_tables.c:794: BIND(mtx_init, _mtx_init);`; `kmod/lkl_loader/lkl_tables.c:795: BIND(mtx_destroy_, _mtx_destroy);`; `kmod/lkl_loader/lkl_tables.c:796: BIND(mtx_lock_flags_, __mtx_lock_flags);`; `kmod/lkl_loader/lkl_tables.c:797: BIND(mtx_unlock_flags_, __mtx_unlock_flags);`
+  - Nearby source evidence: `core/entry/vec.c:94: lw = proc + kab->proc_p_mtx + kab->mtx_mtx_lock;`; `core/entry/vec.c:96: lki->mtx_lock_flags_(lw, 0, "lkl", 0);`; `core/entry/vec.c:121: lw = proc + kab->proc_p_mtx + kab->mtx_mtx_lock;`; `core/entry/vec.c:123: lki->mtx_lock_flags_(lw, 0, "lkl", 0);`; `core/host/host.c:148: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:149: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`; `core/host/host_wait.c:90: HK(mtx_lock_flags_)(wb_lockword(b), 0, "lkl-wait", 0);`; `core/host/host_wait.c:281: HK(mtx_lock_flags_)((char *)l + host_kabi->mtx_mtx_lock, 0, "lkl-hlock", 0);`; `core/proc/proc_core.c:73: VI->mtx_lock_flags_((u8 *)proc_g.lock + VK->mtx_mtx_lock, 0, "lkl", 0);`; `core/proc/proc_core.c:125: VI->mtx_lock_flags_(vec_proc_lock(proc), 0, "lkl", 0);`; `core/proc/proc_core.c:141: VI->mtx_lock_flags_((u8 *)proc_g.wait_mtx + VK->mtx_mtx_lock, 0, "lkl", 0);`; `core/proc/proc_core.c:143: VI->mtx_unlock_flags_((u8 *)proc_g.wait_mtx + VK->mtx_mtx_lock, 0, "lkl", 0);`; `core/proc/proc_core.c:684: VI->mtx_lock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `core/proc/proc_core.c:687: VI->mtx_unlock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `core/proc/proc_core.c:1373: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1374: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`; `core/proc/proc_core.c:1449: VI->mtx_lock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `core/proc/proc_core.c:1451: VI->mtx_unlock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `core/proc/proc_spawn.c:500: VI->mtx_lock_flags_(wm, 0, "lkl", 0);`; `core/proc/proc_spawn.c:502: VI->mtx_unlock_flags_(wm, 0, "lkl", 0);`; `core/proc/proc_spawn.c:539: VI->mtx_lock_flags_(wm, 0, "lkl", 0);`; `core/proc/proc_spawn.c:542: err = VI->_sleep(&proc_g.exit_gen, (u8 *)proc_g.wait_mtx + VK->mtx_lock_object, (int)VK->k_PCATCH, "lklwait", 0, 0, 0);`; `core/vec/vec_dispatch.c:421: * (under the Linux CPU lease the kick runs under) before the thread is torn down. */`; `core/vec/vec_dispatch.c:422: VI->mtx_lock_flags_(vec_proc_lock(proc), 0, "lkl", 0);`; `core/vec/vec_sig.c:135: VI->mtx_lock_flags_(vec_proc_lock(proc), 0, "lkl", 0);`; `core/vec/vec_sig.c:136: VI->mtx_lock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `kmod/lkl_loader/lkl_tables.c:794: BIND(mtx_init, _mtx_init);`; `kmod/lkl_loader/lkl_tables.c:795: BIND(mtx_destroy_, _mtx_destroy);`; `kmod/lkl_loader/lkl_tables.c:796: BIND(mtx_lock_flags_, __mtx_lock_flags);`; `kmod/lkl_loader/lkl_tables.c:797: BIND(mtx_unlock_flags_, __mtx_unlock_flags);`
 - Return/error contract: `_mtx_lock_flags` is a macro over `__mtx_lock_flags(&(m)->mtx_lock,..)` (11.4 mutex.h:190, 14.4 mutex.h:194). Lock-word pointer.; declared return/signature `void (*mtx_lock_flags_)(lki_ptr lock_word, int opts, const char *file, int line);`.
-  - Nearby error-handling evidence: `core/entry/vec.c:93: return LKL_REJECT(2);`; `core/entry/vec.c:120: return LKL_REJECT(2);`; `core/host/host.c:146: return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:139: if (proc_g.wait_mtx == NULL)`; `core/proc/proc_core.c:140: return;`; `core/proc/proc_spawn.c:499: return LKL_ENXIO;`; `core/proc/proc_spawn.c:537: return 0;`; `core/proc/proc_spawn.c:540: err = 0;`; `core/proc/proc_spawn.c:542: err = VI->_sleep(&proc_g.exit_gen, (u8 *)proc_g.wait_mtx + VK->mtx_lock_object, (int)VK->k_PCATCH, "lklwait", 0, 0, 0);`; `core/vec/vec_sig.c:132: return; /* the thread left: exit1 never returns in the kernel */`
+  - Nearby error-handling evidence: `core/entry/vec.c:93: return LKL_REJECT(2);`; `core/entry/vec.c:120: return LKL_REJECT(2);`; `core/host/host.c:147: return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:139: if (proc_g.wait_mtx == NULL)`; `core/proc/proc_core.c:140: return;`; `core/proc/proc_spawn.c:499: return LKL_ENXIO;`; `core/proc/proc_spawn.c:537: return 0;`; `core/proc/proc_spawn.c:540: err = 0;`; `core/proc/proc_spawn.c:542: err = VI->_sleep(&proc_g.exit_gen, (u8 *)proc_g.wait_mtx + VK->mtx_lock_object, (int)VK->k_PCATCH, "lklwait", 0, 0, 0);`; `core/vec/vec_sig.c:132: return; /* the thread left: exit1 never returns in the kernel */`
 
 ### `kimports.mtx_unlock_flags_`
 
@@ -1879,7 +1879,7 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Source call/access/provider sites:
   - `core/entry/vec.c:104` caller in lkl_vec_attach: `lki->mtx_unlock_flags_(lw, 0, "lkl", 0);`
   - `core/entry/vec.c:131` caller in lkl_vec_detach: `lki->mtx_unlock_flags_(lw, 0, "lkl", 0);`
-  - `core/host/host.c:148` reader in imports_ok: `ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
+  - `core/host/host.c:149` reader in imports_ok: `ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
   - `core/host/host_wait.c:96` caller in host_wb_unlock: `HK(mtx_unlock_flags_)(wb_lockword(b), 0, "lkl-wait", 0);`
   - `core/host/host_wait.c:274` caller in host_hlocks_release_owned: `HK(mtx_unlock_flags_)(l + host_kabi->mtx_mtx_lock, 0, "lkl-hlock", 0);`
   - `core/host/host_wait.c:287` caller in lkl_host_hlock_unlock: `HK(mtx_unlock_flags_)((char *)l + host_kabi->mtx_mtx_lock, 0, "lkl-hlock", 0);`
@@ -1888,8 +1888,8 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/proc/proc_core.c:131` caller in proc_punlock: `VI->mtx_unlock_flags_(vec_proc_lock(proc), 0, "lkl", 0);`
   - `core/proc/proc_core.c:143` caller in proc_bump_exit_gen: `VI->mtx_unlock_flags_((u8 *)proc_g.wait_mtx + VK->mtx_mtx_lock, 0, "lkl", 0);`
   - `core/proc/proc_core.c:687` caller in do_fork: `VI->mtx_unlock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`
-  - `core/proc/proc_core.c:1372` reader in imports_complete: `k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`
-  - `core/proc/proc_core.c:1449` caller in lkl_proc_init: `VI->mtx_unlock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`
+  - `core/proc/proc_core.c:1374` reader in imports_complete: `k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`
+  - `core/proc/proc_core.c:1451` caller in lkl_proc_init: `VI->mtx_unlock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`
   - `core/proc/proc_spawn.c:502` caller in lkl_proc_wait: `VI->mtx_unlock_flags_(wm, 0, "lkl", 0);`
   - `core/proc/proc_spawn.c:543` caller in lkl_proc_wait: `VI->mtx_unlock_flags_(wm, 0, "lkl", 0);`
   - `core/vec/vec_dispatch.c:427` caller in vec_send_kick: `VI->mtx_unlock_flags_(vec_proc_lock(proc), 0, "lkl", 0);`
@@ -1898,9 +1898,9 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `kmod/lkl_loader/lkl_tables.c:797` provider in lkl_native_tables: `BIND(mtx_unlock_flags_, __mtx_unlock_flags)`
   - `kmod/lkl_loader/lkl_tables.c:797` provider in lkl_native_tables: `BIND(mtx_unlock_flags_, __mtx_unlock_flags);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/entry/vec.c:104: lki->mtx_unlock_flags_(lw, 0, "lkl", 0);`; `core/entry/vec.c:131: lki->mtx_unlock_flags_(lw, 0, "lkl", 0);`; `core/host/host.c:147: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:148: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`; `core/host/host_wait.c:96: HK(mtx_unlock_flags_)(wb_lockword(b), 0, "lkl-wait", 0);`; `core/host/host_wait.c:272: w = *(volatile unsigned long *)(l + host_kabi->mtx_mtx_lock);`; `core/host/host_wait.c:273: if ((w & ~7ul) == (unsigned long)td) /* MTX_RECURSED|MTX_CONTESTED|MTX_DESTROYED are the low bits of the lock word */`; `core/host/host_wait.c:274: HK(mtx_unlock_flags_)(l + host_kabi->mtx_mtx_lock, 0, "lkl-hlock", 0);`; `core/host/host_wait.c:287: HK(mtx_unlock_flags_)((char *)l + host_kabi->mtx_mtx_lock, 0, "lkl-hlock", 0);`; `core/proc/proc_core.c:79: VI->mtx_unlock_flags_((u8 *)proc_g.lock + VK->mtx_mtx_lock, 0, "lkl", 0);`; `core/proc/proc_core.c:82: /* Profiler (ps5_prof.c, `ps5: ept`): a lock-protected, lock-free-per-field look at every live endpoint thread. The run state is one plain load of the BSD thread (the thread may exit`; `core/proc/proc_core.c:131: VI->mtx_unlock_flags_(vec_proc_lock(proc), 0, "lkl", 0);`; `core/proc/proc_core.c:141: VI->mtx_lock_flags_((u8 *)proc_g.wait_mtx + VK->mtx_mtx_lock, 0, "lkl", 0);`; `core/proc/proc_core.c:143: VI->mtx_unlock_flags_((u8 *)proc_g.wait_mtx + VK->mtx_mtx_lock, 0, "lkl", 0);`; `core/proc/proc_core.c:684: VI->mtx_lock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `core/proc/proc_core.c:687: VI->mtx_unlock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `core/proc/proc_core.c:1371: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1372: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`; `core/proc/proc_core.c:1447: VI->mtx_lock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `core/proc/proc_core.c:1449: VI->mtx_unlock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `core/proc/proc_spawn.c:500: VI->mtx_lock_flags_(wm, 0, "lkl", 0);`; `core/proc/proc_spawn.c:502: VI->mtx_unlock_flags_(wm, 0, "lkl", 0);`; `core/proc/proc_spawn.c:542: err = VI->_sleep(&proc_g.exit_gen, (u8 *)proc_g.wait_mtx + VK->mtx_lock_object, (int)VK->k_PCATCH, "lklwait", 0, 0, 0);`; `core/proc/proc_spawn.c:543: VI->mtx_unlock_flags_(wm, 0, "lkl", 0);`; `core/vec/vec_dispatch.c:427: VI->mtx_unlock_flags_(vec_proc_lock(proc), 0, "lkl", 0);`; `core/vec/vec_sig.c:104: VI->mtx_unlock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `core/vec/vec_sig.c:105: VI->mtx_unlock_flags_(vec_proc_lock(proc), 0, "lkl", 0);`; `kmod/lkl_loader/lkl_tables.c:794: BIND(mtx_init, _mtx_init);`; `kmod/lkl_loader/lkl_tables.c:795: BIND(mtx_destroy_, _mtx_destroy);`; `kmod/lkl_loader/lkl_tables.c:796: BIND(mtx_lock_flags_, __mtx_lock_flags);`; `kmod/lkl_loader/lkl_tables.c:797: BIND(mtx_unlock_flags_, __mtx_unlock_flags);`; `kmod/lkl_loader/lkl_tables.c:800: BIND(sx_xlock_, _sx_xlock);`
+  - Nearby source evidence: `core/entry/vec.c:104: lki->mtx_unlock_flags_(lw, 0, "lkl", 0);`; `core/entry/vec.c:131: lki->mtx_unlock_flags_(lw, 0, "lkl", 0);`; `core/host/host.c:148: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:149: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`; `core/host/host_wait.c:96: HK(mtx_unlock_flags_)(wb_lockword(b), 0, "lkl-wait", 0);`; `core/host/host_wait.c:272: w = *(volatile unsigned long *)(l + host_kabi->mtx_mtx_lock);`; `core/host/host_wait.c:273: if ((w & ~7ul) == (unsigned long)td) /* MTX_RECURSED|MTX_CONTESTED|MTX_DESTROYED are the low bits of the lock word */`; `core/host/host_wait.c:274: HK(mtx_unlock_flags_)(l + host_kabi->mtx_mtx_lock, 0, "lkl-hlock", 0);`; `core/host/host_wait.c:287: HK(mtx_unlock_flags_)((char *)l + host_kabi->mtx_mtx_lock, 0, "lkl-hlock", 0);`; `core/proc/proc_core.c:79: VI->mtx_unlock_flags_((u8 *)proc_g.lock + VK->mtx_mtx_lock, 0, "lkl", 0);`; `core/proc/proc_core.c:82: /* Profiler (ps5_prof.c, `ps5: ept`): a lock-protected, lock-free-per-field look at every live endpoint thread. The run state is one plain load of the BSD thread (the thread may exit`; `core/proc/proc_core.c:131: VI->mtx_unlock_flags_(vec_proc_lock(proc), 0, "lkl", 0);`; `core/proc/proc_core.c:141: VI->mtx_lock_flags_((u8 *)proc_g.wait_mtx + VK->mtx_mtx_lock, 0, "lkl", 0);`; `core/proc/proc_core.c:143: VI->mtx_unlock_flags_((u8 *)proc_g.wait_mtx + VK->mtx_mtx_lock, 0, "lkl", 0);`; `core/proc/proc_core.c:684: VI->mtx_lock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `core/proc/proc_core.c:687: VI->mtx_unlock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `core/proc/proc_core.c:1373: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1374: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`; `core/proc/proc_core.c:1449: VI->mtx_lock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `core/proc/proc_core.c:1451: VI->mtx_unlock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `core/proc/proc_spawn.c:500: VI->mtx_lock_flags_(wm, 0, "lkl", 0);`; `core/proc/proc_spawn.c:502: VI->mtx_unlock_flags_(wm, 0, "lkl", 0);`; `core/proc/proc_spawn.c:542: err = VI->_sleep(&proc_g.exit_gen, (u8 *)proc_g.wait_mtx + VK->mtx_lock_object, (int)VK->k_PCATCH, "lklwait", 0, 0, 0);`; `core/proc/proc_spawn.c:543: VI->mtx_unlock_flags_(wm, 0, "lkl", 0);`; `core/vec/vec_dispatch.c:427: VI->mtx_unlock_flags_(vec_proc_lock(proc), 0, "lkl", 0);`; `core/vec/vec_sig.c:104: VI->mtx_unlock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `core/vec/vec_sig.c:105: VI->mtx_unlock_flags_(vec_proc_lock(proc), 0, "lkl", 0);`; `kmod/lkl_loader/lkl_tables.c:794: BIND(mtx_init, _mtx_init);`; `kmod/lkl_loader/lkl_tables.c:795: BIND(mtx_destroy_, _mtx_destroy);`; `kmod/lkl_loader/lkl_tables.c:796: BIND(mtx_lock_flags_, __mtx_lock_flags);`; `kmod/lkl_loader/lkl_tables.c:797: BIND(mtx_unlock_flags_, __mtx_unlock_flags);`; `kmod/lkl_loader/lkl_tables.c:800: BIND(sx_xlock_, _sx_xlock);`
 - Return/error contract: as above (11.4 mutex.h:192, 14.4 mutex.h:196).; declared return/signature `void (*mtx_unlock_flags_)(lki_ptr lock_word, int opts, const char *file, int line);`.
-  - Nearby error-handling evidence: `core/entry/vec.c:105: return e;`; `core/entry/vec.c:132: return e;`; `core/host/host.c:146: return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:140: return;`; `core/proc/proc_spawn.c:499: return LKL_ENXIO;`; `core/proc/proc_spawn.c:540: err = 0;`; `core/proc/proc_spawn.c:542: err = VI->_sleep(&proc_g.exit_gen, (u8 *)proc_g.wait_mtx + VK->mtx_lock_object, (int)VK->k_PCATCH, "lklwait", 0, 0, 0);`; `core/proc/proc_spawn.c:544: if (err == P_EINTR || err == P_ERESTART) {`; `core/proc/proc_spawn.c:546: return LKL_EINTR;`; `core/vec/vec_sig.c:107: if (vec_ops != NULL && vec_ops->forward_signal != NULL)`
+  - Nearby error-handling evidence: `core/entry/vec.c:105: return e;`; `core/entry/vec.c:132: return e;`; `core/host/host.c:147: return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:140: return;`; `core/proc/proc_spawn.c:499: return LKL_ENXIO;`; `core/proc/proc_spawn.c:540: err = 0;`; `core/proc/proc_spawn.c:542: err = VI->_sleep(&proc_g.exit_gen, (u8 *)proc_g.wait_mtx + VK->mtx_lock_object, (int)VK->k_PCATCH, "lklwait", 0, 0, 0);`; `core/proc/proc_spawn.c:544: if (err == P_EINTR || err == P_ERESTART) {`; `core/proc/proc_spawn.c:546: return LKL_EINTR;`; `core/vec/vec_sig.c:107: if (vec_ops != NULL && vec_ops->forward_signal != NULL)`
 
 ### `kimports.mtx_unlock_spin_flags_`
 
@@ -1914,16 +1914,16 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: native endpoint / reaper, native loader (not the portable blob).
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/proc/proc_core.c:779` caller in do_fork: `VI->mtx_unlock_spin_flags_(proc_td_lockword(td2), 0, "lkl", 0);`
-  - `core/proc/proc_core.c:1365` reader in imports_complete: `return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
+  - `core/proc/proc_core.c:781` caller in do_fork: `VI->mtx_unlock_spin_flags_(proc_td_lockword(td2), 0, "lkl", 0);`
+  - `core/proc/proc_core.c:1367` reader in imports_complete: `return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
   - `core/proc/proc_thread.c:90` caller in bsd_thread_create: `VI->mtx_unlock_spin_flags_(proc_td_lockword(td), 0, "lkl", 0);`
-  - `core/proc/proc_thread.c:105` caller in bsd_thread_create: `VI->mtx_unlock_spin_flags_(proc_td_lockword(newtd), 0, "lkl", 0);`
+  - `core/proc/proc_thread.c:107` caller in bsd_thread_create: `VI->mtx_unlock_spin_flags_(proc_td_lockword(newtd), 0, "lkl", 0);`
   - `kmod/lkl_loader/lkl_tables.c:899` provider in lkl_native_tables: `BIND(mtx_unlock_spin_flags_, __mtx_unlock_spin_flags)`
   - `kmod/lkl_loader/lkl_tables.c:899` provider in lkl_native_tables: `BIND(mtx_unlock_spin_flags_, __mtx_unlock_spin_flags);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:779: VI->mtx_unlock_spin_flags_(proc_td_lockword(td2), 0, "lkl", 0);`; `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_thread.c:90: VI->mtx_unlock_spin_flags_(proc_td_lockword(td), 0, "lkl", 0);`; `core/proc/proc_thread.c:105: VI->mtx_unlock_spin_flags_(proc_td_lockword(newtd), 0, "lkl", 0);`; `kmod/lkl_loader/lkl_tables.c:899: BIND(mtx_unlock_spin_flags_, __mtx_unlock_spin_flags);`
+  - Nearby source evidence: `core/proc/proc_core.c:781: VI->mtx_unlock_spin_flags_(proc_td_lockword(td2), 0, "lkl", 0);`; `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_thread.c:90: VI->mtx_unlock_spin_flags_(proc_td_lockword(td), 0, "lkl", 0);`; `core/proc/proc_thread.c:107: VI->mtx_unlock_spin_flags_(proc_td_lockword(newtd), 0, "lkl", 0);`; `kmod/lkl_loader/lkl_tables.c:899: BIND(mtx_unlock_spin_flags_, __mtx_unlock_spin_flags);`
 - Return/error contract: Lock-word pointer of `*td->td_lock` (+ kabi `mtx_mtx_lock`).; declared return/signature `void (*mtx_unlock_spin_flags_)(lki_ptr lock_word, int opts, const char *file, int line);`.
-  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_thread.c:93: if (lkl_host_born_hook != NULL)`; `core/proc/proc_thread.c:106: return 0;`
+  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_thread.c:93: if (lkl_host_born_hook != NULL)`; `core/proc/proc_thread.c:108: return 0;`
 
 ### `kimports.nanotime`
 
@@ -1936,13 +1936,13 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - PS5 table checker: required address / bounds; PS5 dump not supplied; untested.
 - Context: LKL host callback / worker, native loader (not the portable blob).
 - Source call/access/provider sites:
-  - `core/host/host.c:150` reader in imports_ok: `ki->nanotime && ki->nanouptime && ki->page_block_alloc && ki->page_block_free && ki->PHYS_TO_VM_PAGE &&`
+  - `core/host/host.c:151` reader in imports_ok: `ki->nanotime && ki->nanouptime && ki->page_block_alloc && ki->page_block_free && ki->PHYS_TO_VM_PAGE &&`
   - `core/host/host_timer.c:496` caller in host_op_wall_time: `HK(nanotime)(&ts);`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
   - `kmod/lkl_loader/lkl_tables.c:832` provider in lkl_native_tables: `BIND(nanotime, nanotime)`
   - `kmod/lkl_loader/lkl_tables.c:832` provider in lkl_native_tables: `BIND(nanotime, nanotime);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/host/host.c:147: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:148: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
+  - Nearby source evidence: `core/host/host.c:148: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:149: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `void (*nanotime)(void *timespec);`.
   - Nearby error-handling evidence: `core/host/host_timer.c:497: return (unsigned long long)ts.tv_sec * NSEC_PER_SEC + (unsigned long long)ts.tv_nsec;`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
 
@@ -1957,22 +1957,21 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - PS5 table checker: required address / bounds; PS5 dump not supplied; untested.
 - Context: LKL host callback / worker, device / fd transport, native loader (not the portable blob).
 - Source call/access/provider sites:
-  - `core/dev/dev_balloon.c:104` caller in bl_now_ms: `DK(nanouptime)(&ts);`
   - `core/dev/dev_gpu_scanout.c:47` caller in gpu_now_ns: `DK(nanouptime)(&ts);`
   - `core/dev/dev_gpu_scanout.c:56` caller in gpu_now_ms: `DK(nanouptime)(&ts);`
   - `core/dev/dev_gpu_scanout.c:66` caller in gpu_now_us: `DK(nanouptime)(&ts);`
   - `core/dev/dev_gpu_vtest.c:43` caller in vt_now_ms: `DK(nanouptime)(&ts);`
   - `core/dev/dev_snd.c:1684` reader in lkl_dev_snd_add: `ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL || ki->nanouptime == NULL)`
   - `core/dev/dev_snd_pa.c:111` caller in snd_now_ms: `DK(nanouptime)(&ts);`
-  - `core/host/host.c:150` reader in imports_ok: `ki->nanotime && ki->nanouptime && ki->page_block_alloc && ki->page_block_free && ki->PHYS_TO_VM_PAGE &&`
+  - `core/host/host.c:151` reader in imports_ok: `ki->nanotime && ki->nanouptime && ki->page_block_alloc && ki->page_block_free && ki->PHYS_TO_VM_PAGE &&`
   - `core/host/host_timer.c:486` caller in host_op_time: `HK(nanouptime)(&ts);`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
   - `kmod/lkl_loader/lkl_tables.c:833` provider in lkl_native_tables: `BIND(nanouptime, nanouptime)`
   - `kmod/lkl_loader/lkl_tables.c:833` provider in lkl_native_tables: `BIND(nanouptime, nanouptime);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/host/host.c:147: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:148: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
+  - Nearby source evidence: `core/host/host.c:148: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:149: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
 - Return/error contract: `sbinuptime` is an inline (11.4 time.h:459, 14.4 time.h:545) and is NOT imported; use `nanouptime`.; declared return/signature `void (*nanouptime)(void *timespec);`.
-  - Nearby error-handling evidence: `core/dev/dev_balloon.c:105: return (u64)ts.sec * 1000u + (u64)ts.nsec / 1000000u;`; `core/dev/dev_gpu_scanout.c:48: return (u64)ts.sec * 1000000000u + (u64)ts.nsec;`; `core/dev/dev_gpu_scanout.c:57: return (u64)ts.sec * 1000u + (u64)ts.nsec / 1000000u;`; `core/dev/dev_gpu_scanout.c:67: return (u64)ts.sec * 1000000u + (u64)ts.nsec / 1000u;`; `core/dev/dev_gpu_vtest.c:44: return (u64)ts.sec * 1000u + (u64)ts.nsec / 1000000u;`; `core/dev/dev_snd.c:1681: if (snd_dev0 != NULL)`; `core/dev/dev_snd.c:1682: return LKL_EBUSY;`; `core/dev/dev_snd.c:1683: if (ki->kq_op == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL || ki->kern_setsockopt == NULL ||`; `core/dev/dev_snd.c:1684: ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL || ki->nanouptime == NULL)`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd_pa.c:112: return (u64)ts.sec * 1000u + (u64)ts.nsec / 1000000u;`; `core/host/host_timer.c:487: return (unsigned long long)ts.tv_sec * NSEC_PER_SEC + (unsigned long long)ts.tv_nsec;`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
+  - Nearby error-handling evidence: `core/dev/dev_gpu_scanout.c:48: return (u64)ts.sec * 1000000000u + (u64)ts.nsec;`; `core/dev/dev_gpu_scanout.c:57: return (u64)ts.sec * 1000u + (u64)ts.nsec / 1000000u;`; `core/dev/dev_gpu_scanout.c:67: return (u64)ts.sec * 1000000u + (u64)ts.nsec / 1000u;`; `core/dev/dev_gpu_vtest.c:44: return (u64)ts.sec * 1000u + (u64)ts.nsec / 1000000u;`; `core/dev/dev_snd.c:1681: if (snd_dev0 != NULL)`; `core/dev/dev_snd.c:1682: return LKL_EBUSY;`; `core/dev/dev_snd.c:1683: if (ki->kq_op == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL || ki->kern_setsockopt == NULL ||`; `core/dev/dev_snd.c:1684: ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL || ki->nanouptime == NULL)`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd_pa.c:112: return (u64)ts.sec * 1000u + (u64)ts.nsec / 1000000u;`; `core/host/host_timer.c:487: return (unsigned long long)ts.tv_sec * NSEC_PER_SEC + (unsigned long long)ts.tv_nsec;`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
 
 ### `kimports.page_block_alloc`
 
@@ -1986,7 +1985,7 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - PS5 table checker: required address / bounds; PS5 dump not supplied; untested.
 - Context: LKL host callback / worker, native loader (not the portable blob).
 - Source call/access/provider sites:
-  - `core/host/host.c:150` reader in imports_ok: `ki->nanotime && ki->nanouptime && ki->page_block_alloc && ki->page_block_free && ki->PHYS_TO_VM_PAGE &&`
+  - `core/host/host.c:151` reader in imports_ok: `ki->nanotime && ki->nanouptime && ki->page_block_alloc && ki->page_block_free && ki->PHYS_TO_VM_PAGE &&`
   - `core/host/host_mem.c:149` caller in ram_single_group: `pg[k] = HK(page_block_alloc)(1, PAGE_SZ);`
   - `core/host/host_mem.c:189` caller in ram_headroom_probe: `lki_ptr m = HK(page_block_alloc)(take * (BLOCK_SZ / PAGE_SZ), BLOCK_SZ);`
   - `core/host/host_mem.c:315` caller in ram_alloc: `m = HK(page_block_alloc)(CHUNK_BLOCKS * (BLOCK_SZ / PAGE_SZ), BLOCK_SZ);`
@@ -1996,7 +1995,7 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
   - `kmod/lkl_loader/lkl_tables.c:818` provider in lkl_native_tables: `i->page_block_alloc = native_page_block_alloc;`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/host/host.c:147: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:148: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
+  - Nearby source evidence: `core/host/host.c:148: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:149: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
 - Return/error contract: Not a BSD symbol. Loader thunk over `vm_page_alloc_contig(NULL, 0, VM_ALLOC_NOOBJ|WIRED|ZERO..., npages, 0, ~0, align, 0, VM_MEMATTR_DEFAULT)`; req flags differ 11.4 vs 14.4 (NOOBJ gone in 14). Free: 11.4 `vm_page_unwire(m,0)`+`vm_page_free`; 14.4 `vm_page_unwire_noq`+`vm_page_free`. Cites are for `vm_page_alloc_contig`.; declared return/signature `lki_ptr (*page_block_alloc)(lki_ulong npages, lki_ulong align_bytes);`.
   - Nearby error-handling evidence: `core/host/host_mem.c:151: if (pg[k] == NULL) {`; `core/host/host_mem.c:186: return -1;`; `core/host/host_mem.c:191: if (m == NULL) {`; `core/host/host_mem.c:318: if (m != NULL)`; `core/host/host_mem.c:323: if (m == NULL && !H_LOAD(&block_failed)) {`; `core/host/host_mem.c:328: if (m == NULL)`; `core/host/host_mem.c:575: if (m != NULL) {`; `core/host/host_mem.c:587: if (pg[i] == NULL) {`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
 
@@ -2011,7 +2010,7 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - PS5 table checker: required address / bounds; PS5 dump not supplied; untested.
 - Context: LKL host callback / worker, native loader (not the portable blob).
 - Source call/access/provider sites:
-  - `core/host/host.c:150` reader in imports_ok: `ki->nanotime && ki->nanouptime && ki->page_block_alloc && ki->page_block_free && ki->PHYS_TO_VM_PAGE &&`
+  - `core/host/host.c:151` reader in imports_ok: `ki->nanotime && ki->nanouptime && ki->page_block_alloc && ki->page_block_free && ki->PHYS_TO_VM_PAGE &&`
   - `core/host/host_mem.c:153` caller in ram_single_group: `HK(page_block_free)(pg[k], 1);`
   - `core/host/host_mem.c:208` caller in ram_headroom_probe: `HK(page_block_free)(ent[i].p, ent[i].blocks * (BLOCK_SZ / PAGE_SZ));`
   - `core/host/host_mem.c:530` caller in lkl_host_mem_release: `HK(page_block_free)(lkl_ram_frame[i + k].page, 1);`
@@ -2022,7 +2021,7 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
   - `kmod/lkl_loader/lkl_tables.c:819` provider in lkl_native_tables: `i->page_block_free = native_page_block_free;`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/host/host.c:147: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:148: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
+  - Nearby source evidence: `core/host/host.c:148: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:149: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `void (*page_block_free)(lki_ptr first_m, lki_ulong npages);`.
   - Nearby error-handling evidence: `core/host/host_mem.c:151: if (pg[k] == NULL) {`; `core/host/host_mem.c:154: return -1;`; `core/host/host_mem.c:529: if (lkl_ram_frame[i + k].page != NULL)`; `core/host/host_mem.c:531: } else if (lkl_ram_frame[i].page != NULL) {`; `core/host/host_mem.c:587: if (pg[i] == NULL) {`; `core/host/host_mem.c:590: return -1; /* (a host that refuses single pages keeps trying blocks: no sticky flag) */`; `core/host/host_mem.c:605: return;`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
 
@@ -2042,25 +2041,25 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/entry/boot.c:438` caller in lkl_core_teardown: `lki->pause_sbt("lklbridge", SBT_10MS, 0, 0);`
   - `core/entry/boot.c:459` caller in lkl_core_teardown: `lki->pause_sbt("lklhalt", SBT_10MS, 0, 0);`
   - `core/entry/boot.c:481` caller in lkl_core_teardown: `lki->pause_sbt("lklquiesce", SBT_10MS, 0, 0);`
-  - `core/host/host.c:147` reader in imports_ok: `ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`
+  - `core/host/host.c:148` reader in imports_ok: `ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`
   - `core/host/host_selftest.c:34` caller in ms_sleep: `(void)HK(pause_sbt)("lkltest", HOST_SBT_1MS_T, 0, 0);`
   - `core/host/host_thread.c:113` reader in leave_reset: `g_leave_pause = host_ki->pause_sbt;`
-  - `core/host/host_thread.c:438` caller in host_thread_create_named: `(void)HK(pause_sbt)("lklthr", 42949673ll /* 10 ms */, 0, 0);`
-  - `core/host/host_thread.c:613` caller in host_thread_init: `(void)HK(pause_sbt)("lklinit", HOST_SBT_1MS, 0, 0);`
-  - `core/host/host_thread.c:633` caller in host_thread_fini: `(void)HK(pause_sbt)("lklfini", HOST_SBT_1MS, 0, 0);`
-  - `core/host/host_thread.c:641` caller in host_thread_fini: `(void)HK(pause_sbt)("lklfini", HOST_SBT_1MS, 0, 0);`
+  - `core/host/host_thread.c:440` caller in host_thread_create_named: `(void)HK(pause_sbt)("lklthr", 42949673ll /* 10 ms */, 0, 0);`
+  - `core/host/host_thread.c:615` caller in host_thread_init: `(void)HK(pause_sbt)("lklinit", HOST_SBT_1MS, 0, 0);`
+  - `core/host/host_thread.c:635` caller in host_thread_fini: `(void)HK(pause_sbt)("lklfini", HOST_SBT_1MS, 0, 0);`
+  - `core/host/host_thread.c:643` caller in host_thread_fini: `(void)HK(pause_sbt)("lklfini", HOST_SBT_1MS, 0, 0);`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
   - `core/mm/mm_selftest.c:92` caller in ms: `(void)KI->pause_sbt("lklmm", 4294967ll, 0, 0);`
   - `core/net/net_selftest.c:28` caller in ms: `(void)KI->pause_sbt("lklnet", SBT_1MS, 0, 0);`
-  - `core/proc/proc_core.c:1269` caller in reap_main: `VI->pause_sbt("lklreap", PROC_SBT_10MS, 0, 0);`
+  - `core/proc/proc_core.c:1271` caller in reap_main: `VI->pause_sbt("lklreap", PROC_SBT_10MS, 0, 0);`
   - `core/proc/proc_start.c:439` caller in lkl_endpoint_start: `VI->pause_sbt("lklslow", 10 * PROC_SBT_10MS * 3, 0, 0);`
   - `core/vec/vec_fast.c:102` caller in lkl_vec_fast_quiesce: `(void)VI->pause_sbt("lklfast", 4294967ll /* 1 ms */, 0, 0);`
   - `kmod/lkl_loader/lkl_tables.c:793` provider in lkl_native_tables: `BIND(pause_sbt, pause_sbt)`
   - `kmod/lkl_loader/lkl_tables.c:793` provider in lkl_native_tables: `BIND(pause_sbt, pause_sbt);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/host/host.c:147: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:148: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`; `kmod/lkl_loader/lkl_tables.c:794: BIND(mtx_init, _mtx_init);`; `kmod/lkl_loader/lkl_tables.c:795: BIND(mtx_destroy_, _mtx_destroy);`; `kmod/lkl_loader/lkl_tables.c:796: BIND(mtx_lock_flags_, __mtx_lock_flags);`
+  - Nearby source evidence: `core/host/host.c:148: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:149: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`; `kmod/lkl_loader/lkl_tables.c:794: BIND(mtx_init, _mtx_init);`; `kmod/lkl_loader/lkl_tables.c:795: BIND(mtx_destroy_, _mtx_destroy);`; `kmod/lkl_loader/lkl_tables.c:796: BIND(mtx_lock_flags_, __mtx_lock_flags);`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `int (*pause_sbt)(const char *wmesg, lki_sbt sbt, lki_sbt pr, int flags);`.
-  - Nearby error-handling evidence: `core/entry/boot.c:411: return LKL_EBUSY;`; `core/entry/boot.c:428: return LKL_EBUSY;`; `core/entry/boot.c:436: return LKL_EBUSY;`; `core/entry/boot.c:457: return LKL_EBUSY;`; `core/entry/boot.c:478: TEARDOWN_BUSY("rammap-quiesce", lkl_host_ram_exports_live != NULL ? (lkl_u32)lkl_host_ram_exports_live() : 0, 0); /* a = windows the app still holds */`; `core/entry/boot.c:479: return LKL_EBUSY;`; `core/host/host.c:146: return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`; `core/host/host_thread.c:435: err = HK(kproc_kthread_add)(kthread_main, l, &g_kproc, &td, 0, (int)pages, "lkl", "%s", name);`; `core/host/host_thread.c:436: if (err != 12 /* ENOMEM */ || tries >= 500)`; `core/host/host_thread.c:440: if (err != 0) {`; `core/host/host_thread.c:610: * back as soon as this returns, so wait for the thread to be gone (the bound of a thread's first run again; one that still has not started after`; `core/host/host_thread.c:615: return LKL_EBUSY; /* it has not even started: the host layer stays up for it (lkl_host_init pins it; the next init/fini releases it) */`; `core/host/host_thread.c:616: return LKL_ENOMEM;`; `core/host/host_thread.c:631: * (nkthread drops after the join returns): give those transients a moment. */`; `core/host/host_thread.c:635: return LKL_EBUSY;`; `core/host/host_thread.c:643: g_anchor_td = NULL;`; `core/host/host_thread.c:644: g_kproc = NULL;`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:1267: if (err == P_ECHILD && reap_reconcile() != 0)`
+  - Nearby error-handling evidence: `core/entry/boot.c:411: return LKL_EBUSY;`; `core/entry/boot.c:428: return LKL_EBUSY;`; `core/entry/boot.c:436: return LKL_EBUSY;`; `core/entry/boot.c:457: return LKL_EBUSY;`; `core/entry/boot.c:478: TEARDOWN_BUSY("rammap-quiesce", lkl_host_ram_exports_live != NULL ? (lkl_u32)lkl_host_ram_exports_live() : 0, 0); /* a = windows the app still holds */`; `core/entry/boot.c:479: return LKL_EBUSY;`; `core/host/host.c:147: return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`; `core/host/host_thread.c:437: err = HK(kproc_kthread_add)(kthread_main, l, &g_kproc, &td, 0, (int)pages, "lkl", "%s", name);`; `core/host/host_thread.c:438: if (err != 12 /* ENOMEM */ || tries >= 500)`; `core/host/host_thread.c:442: if (err != 0) {`; `core/host/host_thread.c:612: * back as soon as this returns, so wait for the thread to be gone (the bound of a thread's first run again; one that still has not started after`; `core/host/host_thread.c:617: return LKL_EBUSY; /* it has not even started: the host layer stays up for it (lkl_host_init pins it; the next init/fini releases it) */`; `core/host/host_thread.c:618: return LKL_ENOMEM;`; `core/host/host_thread.c:633: * (nkthread drops after the join returns): give those transients a moment. */`; `core/host/host_thread.c:637: return LKL_EBUSY;`; `core/host/host_thread.c:645: g_anchor_td = NULL;`; `core/host/host_thread.c:646: g_kproc = NULL;`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:1269: if (err == P_ECHILD && reap_reconcile() != 0)`
 
 ### `kimports.pmap_enter`
 
@@ -2076,14 +2075,14 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
   - `core/mm/mm_proj.c:376` caller in one_op: `e = shortage_injected() ? KERN_RESOURCE_SHORTAGE : KI->pmap_enter(vp->pmap, o->address, page, (lkl_u8)prot, prot | PMAP_ENTER_NOSLEEP, 0);`
-  - `core/proc/proc_core.c:1367` reader in imports_complete: `k->vm_map_remove && k->vmspace_acquire_ref && k->vmspace_free && k->pmap_enter && k->pmap_remove &&`
+  - `core/proc/proc_core.c:1369` reader in imports_complete: `k->vm_map_remove && k->vmspace_acquire_ref && k->vmspace_free && k->pmap_enter && k->pmap_remove &&`
   - `kmod/lkl_loader/lkl_loader.c:287` reader in bootstrap: `case 6: test_imports.pmap_enter = NULL; break;`
   - `kmod/lkl_loader/lkl_tables.c:887` provider in lkl_native_tables: `BIND(pmap_enter, pmap_enter)`
   - `kmod/lkl_loader/lkl_tables.c:887` provider in lkl_native_tables: `BIND(pmap_enter, pmap_enter);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/mm/mm_proj.c:375: /* flags = the access type (== prot) | NOSLEEP: never sleep for a page under the lease; no WIRED: evictable only by us */`; `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
+  - Nearby source evidence: `core/mm/mm_proj.c:375: /* flags = the access type (== prot) | NOSLEEP: never sleep for a page under the lease; no WIRED: evictable only by us */`; `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
 - Return/error contract: /* ---- Pmap / VM maps [K3] -------------------------------------------- */; declared return/signature `int (*pmap_enter)(lki_ptr pmap, lkl_u64 va, lki_ptr m, lkl_u8 prot, lkl_u32 flags, lkl_u8 psind);`.
-  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/mm/mm_proj.c:373: return -E_RANGE;`; `core/mm/mm_proj.c:379: return -E_AGAIN;`; `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `kmod/lkl_loader/lkl_loader.c:287: case 6: test_imports.pmap_enter = NULL; break;`; `kmod/lkl_loader/lkl_loader.c:288: default: error = EINVAL; goto out;`
+  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/mm/mm_proj.c:373: return -E_RANGE;`; `core/mm/mm_proj.c:379: return -E_AGAIN;`; `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `kmod/lkl_loader/lkl_loader.c:287: case 6: test_imports.pmap_enter = NULL; break;`; `kmod/lkl_loader/lkl_loader.c:288: default: error = EINVAL; goto out;`
 
 ### `kimports.pmap_kextract`
 
@@ -2123,13 +2122,13 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
   - `core/mm/mm_proj.c:412` caller in one_op: `KI->pmap_protect(vp->pmap, o->address, end, (lkl_u8)prot);`
-  - `core/proc/proc_core.c:1368` reader in imports_complete: `k->pmap_protect && k->kern_sigaction && k->tdsignal && k->fpugetregs && k->fpusetregs && k->crhold &&`
+  - `core/proc/proc_core.c:1370` reader in imports_complete: `k->pmap_protect && k->kern_sigaction && k->tdsignal && k->fpugetregs && k->fpusetregs && k->crhold &&`
   - `kmod/lkl_loader/lkl_tables.c:889` provider in lkl_native_tables: `BIND(pmap_protect, pmap_protect)`
   - `kmod/lkl_loader/lkl_tables.c:889` provider in lkl_native_tables: `BIND(pmap_protect, pmap_protect);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_core.c:1371: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`
+  - Nearby source evidence: `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_core.c:1373: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `void (*pmap_protect)(lki_ptr pmap, lkl_u64 sva, lkl_u64 eva, lkl_u8 prot);`.
-  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/mm/mm_proj.c:414: return 0;`; `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
+  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/mm/mm_proj.c:414: return 0;`; `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
 
 ### `kimports.pmap_qenter`
 
@@ -2142,14 +2141,14 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - PS5 table checker: required address / bounds; PS5 dump not supplied; untested.
 - Context: LKL host callback / worker, native loader (not the portable blob).
 - Source call/access/provider sites:
-  - `core/host/host.c:151` reader in imports_ok: `ki->kva_alloc && ki->kva_free && ki->pmap_qenter && ki->pmap_qremove;`
+  - `core/host/host.c:152` reader in imports_ok: `ki->kva_alloc && ki->kva_free && ki->pmap_qenter && ki->pmap_qremove;`
   - `core/host/host_mem.c:85` caller in qenter_frames: `HK(pmap_qenter)(va, ma, (int)k);`
   - `core/host/host_stack.c:156` caller in stack_create: `HK(pmap_qenter)(p->kva + GUARD_SZ + (u64)i * BLOCK_PG * PAGE_SZ, &p->page[i * BLOCK_PG], BLOCK_PG);`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
   - `kmod/lkl_loader/lkl_tables.c:823` provider in lkl_native_tables: `BIND(pmap_qenter, pmap_qenter)`
   - `kmod/lkl_loader/lkl_tables.c:823` provider in lkl_native_tables: `BIND(pmap_qenter, pmap_qenter);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/host/host.c:148: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
+  - Nearby source evidence: `core/host/host.c:149: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `void (*pmap_qenter)(lkl_u64 sva, lki_ptr *ma, int count);`.
   - Nearby error-handling evidence: `core/host/host_stack.c:153: return NULL;`; `core/host/host_stack.c:158: return p;`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
 
@@ -2164,7 +2163,7 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - PS5 table checker: required address / bounds; PS5 dump not supplied; untested.
 - Context: LKL host callback / worker, native loader (not the portable blob).
 - Source call/access/provider sites:
-  - `core/host/host.c:151` reader in imports_ok: `ki->kva_alloc && ki->kva_free && ki->pmap_qenter && ki->pmap_qremove;`
+  - `core/host/host.c:152` reader in imports_ok: `ki->kva_alloc && ki->kva_free && ki->pmap_qenter && ki->pmap_qremove;`
   - `core/host/host_mem.c:99` caller in qremove_range: `HK(pmap_qremove)(va, (int)n);`
   - `core/host/host_mem.c:518` caller in lkl_host_mem_release: `HK(pmap_qremove)(resv_base + run_start * PAGE_SZ, (int)run_len);`
   - `core/host/host_stack.c:99` caller in stack_destroy: `HK(pmap_qremove)(p->kva + GUARD_SZ, (int)p->npages);`
@@ -2173,7 +2172,7 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `kmod/lkl_loader/lkl_tables.c:824` provider in lkl_native_tables: `BIND(pmap_qremove, pmap_qremove)`
   - `kmod/lkl_loader/lkl_tables.c:824` provider in lkl_native_tables: `BIND(pmap_qremove, pmap_qremove);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/host/host.c:148: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
+  - Nearby source evidence: `core/host/host.c:149: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `void (*pmap_qremove)(lkl_u64 sva, int count);`.
   - Nearby error-handling evidence: `core/host/host_stack.c:101: if (p->page[i * BLOCK_PG] != NULL)`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
 
@@ -2192,13 +2191,13 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/mm/mm_proj.c:397` caller in one_op: `KI->pmap_remove(vp->pmap, o->address, end);`
   - `core/mm/mm_proj.c:410` caller in one_op: `KI->pmap_remove(vp->pmap, o->address, end); /* nothing readable remains */`
   - `core/mm/mm_proj.c:497` caller in mm_release: `KI->pmap_remove(vp->pmap, 0, USER_MAX);`
-  - `core/proc/proc_core.c:1367` reader in imports_complete: `k->vm_map_remove && k->vmspace_acquire_ref && k->vmspace_free && k->pmap_enter && k->pmap_remove &&`
+  - `core/proc/proc_core.c:1369` reader in imports_complete: `k->vm_map_remove && k->vmspace_acquire_ref && k->vmspace_free && k->pmap_enter && k->pmap_remove &&`
   - `kmod/lkl_loader/lkl_tables.c:888` provider in lkl_native_tables: `BIND(pmap_remove, pmap_remove)`
   - `kmod/lkl_loader/lkl_tables.c:888` provider in lkl_native_tables: `BIND(pmap_remove, pmap_remove);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
+  - Nearby source evidence: `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `void (*pmap_remove)(lki_ptr pmap, lkl_u64 sva, lkl_u64 eva);`.
-  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/mm/mm_proj.c:394: return 0;`; `core/mm/mm_proj.c:400: return 0;`; `core/mm/mm_proj.c:499: vp->vmspace = NULL;`; `core/mm/mm_proj.c:500: vp->pmap = NULL;`; `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
+  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/mm/mm_proj.c:394: return 0;`; `core/mm/mm_proj.c:400: return 0;`; `core/mm/mm_proj.c:499: vp->vmspace = NULL;`; `core/mm/mm_proj.c:500: vp->pmap = NULL;`; `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
 
 ### `kimports.printf`
 
@@ -2229,15 +2228,15 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: native endpoint / reaper, native loader (not the portable blob).
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/proc/proc_core.c:770` caller in do_fork: `VI->sched_add(td2, P_SRQ_BORING | (int)VK->k_SRQ_HOLDTD);`
-  - `core/proc/proc_core.c:1365` reader in imports_complete: `return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
-  - `core/proc/proc_thread.c:99` caller in bsd_thread_create: `VI->sched_add(newtd, P_SRQ_BORING | (int)k->k_SRQ_HOLDTD);`
+  - `core/proc/proc_core.c:772` caller in do_fork: `VI->sched_add(td2, P_SRQ_BORING | (int)VK->k_SRQ_HOLDTD);`
+  - `core/proc/proc_core.c:1367` reader in imports_complete: `return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
+  - `core/proc/proc_thread.c:101` caller in bsd_thread_create: `VI->sched_add(newtd, P_SRQ_BORING | (int)k->k_SRQ_HOLDTD);`
   - `kmod/lkl_loader/lkl_tables.c:912` provider in lkl_native_tables: `BIND(sched_add, sched_add)`
   - `kmod/lkl_loader/lkl_tables.c:912` provider in lkl_native_tables: `BIND(sched_add, sched_add);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
+  - Nearby source evidence: `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
 - Return/error contract: ULE and 4BSD both cited by the first hit. **Lock semantics differ:** 14.4 `sched_add` unlocks the thread lock unless `SRQ_HOLDTD` is passed (`sched_ule.c`), 11.4 leaves it held. Core code always calls `sched_add(td, SRQ_BORING | k_SRQ_HOLDTD)` (`SRQ_HOLDTD` = 0 on 11.4) and `thread_unlock`s itself.; declared return/signature `void (*sched_add)(lki_ptr td, int flags);`.
-  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
+  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
 
 ### `kimports.sched_fork_thread`
 
@@ -2251,12 +2250,12 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: native endpoint / reaper, native loader (not the portable blob).
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/proc/proc_core.c:1370` reader in imports_complete: `k->thread_free && k->sched_fork_thread && k->kern_thr_exit && k->thread_single && k->cpu_copy_thread &&`
+  - `core/proc/proc_core.c:1372` reader in imports_complete: `k->thread_free && k->sched_fork_thread && k->kern_thr_exit && k->thread_single && k->cpu_copy_thread &&`
   - `core/proc/proc_thread.c:89` caller in bsd_thread_create: `VI->sched_fork_thread(td, newtd); /* let the scheduler know about it */`
   - `kmod/lkl_loader/lkl_tables.c:904` provider in lkl_native_tables: `BIND(sched_fork_thread, sched_fork_thread)`
   - `kmod/lkl_loader/lkl_tables.c:904` provider in lkl_native_tables: `BIND(sched_fork_thread, sched_fork_thread);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1371: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1372: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`; `core/proc/proc_thread.c:90: VI->mtx_unlock_spin_flags_(proc_td_lockword(td), 0, "lkl", 0);`
+  - Nearby source evidence: `core/proc/proc_core.c:1373: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1374: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`; `core/proc/proc_thread.c:90: VI->mtx_unlock_spin_flags_(proc_td_lockword(td), 0, "lkl", 0);`
 - Return/error contract: Called with `thread_lock(td)` held (the parent thread) as `thread_create` does.; declared return/signature `void (*sched_fork_thread)(lki_ptr td, lki_ptr child);`.
   - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
 
@@ -2396,13 +2395,13 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: native loader (not the portable blob), socket / upcall.
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/net/net_sock.c:269` caller in detach_close: `KI->solisten_upcall_set(s->so, NULL, NULL); /* never soupcall_clear on a listener */`
-  - `core/net/net_sock.c:623` caller in op_listen: `KI->solisten_upcall_set(s->so, net_upcall, NULL);`
-  - `core/net/net_sock.c:1597` reader in lkl_net_init: `!KI->soupcall_clear || !KI->solisten_upcall_set)`
+  - `core/net/net_sock.c:277` caller in detach_close: `KI->solisten_upcall_set(s->so, NULL, NULL); /* never soupcall_clear on a listener */`
+  - `core/net/net_sock.c:631` caller in op_listen: `KI->solisten_upcall_set(s->so, net_upcall, NULL);`
+  - `core/net/net_sock.c:1629` reader in lkl_net_init: `!KI->soupcall_clear || !KI->solisten_upcall_set)`
   - `kmod/lkl_loader/lkl_tables.c:883` provider in lkl_native_tables: `i->solisten_upcall_set = native_solisten_upcall_set;`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: 14.4: `solisten_upcall_set(so, func, arg)` (`uipc_socket.c`): a LISTENING socket's `so_rcv`/`so_snd` are a union with the `solisten` fields, so `soupcall_set/clear` on a listener corrupts `sol_lock` (panic seen by HostOps). 11.4 has no such function: thunk = `func ? soupcall_set(so, SO_RCV, func, arg) : soupcall_clear(so, SO_RCV)`. Clear upcalls BEFORE `kern_listen`.; declared return/signature `void (*solisten_upcall_set)(lki_ptr so, int (*func)(lki_ptr so, void *arg, int waitflag), void *arg);`.
-  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:269: KI->solisten_upcall_set(s->so, NULL, NULL); /* never soupcall_clear on a listener */`; `core/net/net_sock.c:621: return nerr(e);`; `core/net/net_sock.c:623: KI->solisten_upcall_set(s->so, net_upcall, NULL);`; `core/net/net_sock.c:626: return 0;`; `core/net/net_sock.c:1598: return LKL_ENOSYS;`; `core/net/net_sock.c:1600: if (guest_ipv4 != NULL)`
+  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:277: KI->solisten_upcall_set(s->so, NULL, NULL); /* never soupcall_clear on a listener */`; `core/net/net_sock.c:629: return nerr(e);`; `core/net/net_sock.c:631: KI->solisten_upcall_set(s->so, net_upcall, NULL);`; `core/net/net_sock.c:634: return 0;`; `core/net/net_sock.c:1630: return LKL_ENOSYS;`; `core/net/net_sock.c:1632: if (guest_ipv4 != NULL)`
 
 ### `kimports.sopoll`
 
@@ -2442,15 +2441,15 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/dev/dev_snd.c:1683` reader in lkl_dev_snd_add: `if (ki->kq_op == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL || ki->kern_setsockopt == NULL ||`
   - `core/dev/dev_snd_pa.c:524` caller in spa_recv_some: `e = DK(soreceive)(p->so, NULL, uiob, NULL, NULL, &flags);`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/net/net_sock.c:1007` caller in op_recv: `e = KI->soreceive(s->so, &psa, uiob, NULL, ctl_available() ? &control : NULL, &flags);`
-  - `core/net/net_sock.c:1096` caller in peek_readable: `e = KI->soreceive(s->so, &psa, uiob, NULL, NULL, &flags);`
-  - `core/net/net_sock.c:1129` caller in urgent_pending: `e = KI->soreceive(s->so, &psa, uiob, NULL, NULL, &flags);`
-  - `core/net/net_sock.c:1596` reader in lkl_net_init: `!KI->kern_ioctl || !KI->soreceive || !KI->fget || !KI->fdrop || !KI->soupcall_set ||`
+  - `core/net/net_sock.c:1015` caller in op_recv: `e = KI->soreceive(s->so, &psa, uiob, NULL, ctl_available() ? &control : NULL, &flags);`
+  - `core/net/net_sock.c:1109` caller in peek_readable: `e = KI->soreceive(s->so, &psa, uiob, NULL, NULL, &flags);`
+  - `core/net/net_sock.c:1146` caller in urgent_pending: `e = KI->soreceive(s->so, &psa, uiob, NULL, NULL, &flags);`
+  - `core/net/net_sock.c:1628` reader in lkl_net_init: `!KI->kern_ioctl || !KI->soreceive || !KI->fget || !KI->fdrop || !KI->soupcall_set ||`
   - `kmod/lkl_loader/lkl_tables.c:866` provider in lkl_native_tables: `BIND(soreceive, soreceive)`
   - `kmod/lkl_loader/lkl_tables.c:866` provider in lkl_native_tables: `BIND(soreceive, soreceive);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: `kern_recvit` forces `UIO_USERSPACE`, so receive goes through `soreceive` on `fp->f_data` (kabi `file_f_data`).; declared return/signature `int (*soreceive)(lki_ptr so, lki_ptr *psa, lki_ptr uio, lki_ptr *mp0, lki_ptr *controlp, int *flagsp);`.
-  - Nearby error-handling evidence: `core/bridge/bridge.c:725: e = KI->soreceive(c->so, NULL, uiob, NULL, &control, &flags);`; `core/bridge/bridge.c:726: if (control != NULL)`; `core/bridge/bridge.c:894: e = KI->soreceive(rl->so, NULL, uiob, NULL, NULL, &flags);`; `core/bridge/bridge.c:896: return -LX_EAGAIN;`; `core/dev/dev_gpu.c:3646: if (gpu_dev0 != NULL)`; `core/dev/dev_gpu.c:3647: return LKL_EBUSY;`; `core/dev/dev_gpu.c:3648: if (ki->kq_op == NULL || ki->shm_map == NULL || ki->shm_unmap == NULL || ki->pmap_kextract == NULL || ki->shm_file_info == NULL ||`; `core/dev/dev_gpu.c:3649: ki->m_freem == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL ||`; `core/dev/dev_gpu.c:3650: ki->kern_setsockopt == NULL || ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL)`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_gpu_vtest.c:296: e = DK(soreceive)(c->so, NULL, uiob, NULL, &control, &flags);`; `core/dev/dev_snd.c:1680: return LKL_EINVAL;`; `core/dev/dev_snd.c:1681: if (snd_dev0 != NULL)`; `core/dev/dev_snd.c:1682: return LKL_EBUSY;`; `core/dev/dev_snd.c:1683: if (ki->kq_op == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL || ki->kern_setsockopt == NULL ||`; `core/dev/dev_snd.c:1684: ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL || ki->nanouptime == NULL)`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd_pa.c:524: e = DK(soreceive)(p->so, NULL, uiob, NULL, NULL, &flags);`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:1007: e = KI->soreceive(s->so, &psa, uiob, NULL, ctl_available() ? &control : NULL, &flags);`; `core/net/net_sock.c:1008: if (control != NULL) /* the control mbufs are ours whatever the result */`; `core/net/net_sock.c:1096: e = KI->soreceive(s->so, &psa, uiob, NULL, NULL, &flags);`; `core/net/net_sock.c:1097: if (psa != NULL)`; `core/net/net_sock.c:1129: e = KI->soreceive(s->so, &psa, uiob, NULL, NULL, &flags);`; `core/net/net_sock.c:1130: if (psa != NULL)`; `core/net/net_sock.c:1132: return e == 0;`; `core/net/net_sock.c:1598: return LKL_ENOSYS;`
+  - Nearby error-handling evidence: `core/bridge/bridge.c:725: e = KI->soreceive(c->so, NULL, uiob, NULL, &control, &flags);`; `core/bridge/bridge.c:726: if (control != NULL)`; `core/bridge/bridge.c:894: e = KI->soreceive(rl->so, NULL, uiob, NULL, NULL, &flags);`; `core/bridge/bridge.c:896: return -LX_EAGAIN;`; `core/dev/dev_gpu.c:3646: if (gpu_dev0 != NULL)`; `core/dev/dev_gpu.c:3647: return LKL_EBUSY;`; `core/dev/dev_gpu.c:3648: if (ki->kq_op == NULL || ki->shm_map == NULL || ki->shm_unmap == NULL || ki->pmap_kextract == NULL || ki->shm_file_info == NULL ||`; `core/dev/dev_gpu.c:3649: ki->m_freem == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL ||`; `core/dev/dev_gpu.c:3650: ki->kern_setsockopt == NULL || ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL)`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_gpu_vtest.c:296: e = DK(soreceive)(c->so, NULL, uiob, NULL, &control, &flags);`; `core/dev/dev_snd.c:1680: return LKL_EINVAL;`; `core/dev/dev_snd.c:1681: if (snd_dev0 != NULL)`; `core/dev/dev_snd.c:1682: return LKL_EBUSY;`; `core/dev/dev_snd.c:1683: if (ki->kq_op == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL || ki->kern_setsockopt == NULL ||`; `core/dev/dev_snd.c:1684: ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL || ki->nanouptime == NULL)`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd_pa.c:524: e = DK(soreceive)(p->so, NULL, uiob, NULL, NULL, &flags);`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:1015: e = KI->soreceive(s->so, &psa, uiob, NULL, ctl_available() ? &control : NULL, &flags);`; `core/net/net_sock.c:1016: if (control != NULL) /* the control mbufs are ours whatever the result */`; `core/net/net_sock.c:1109: e = KI->soreceive(s->so, &psa, uiob, NULL, NULL, &flags);`; `core/net/net_sock.c:1110: if (psa != NULL)`; `core/net/net_sock.c:1146: e = KI->soreceive(s->so, &psa, uiob, NULL, NULL, &flags);`; `core/net/net_sock.c:1147: if (psa != NULL)`; `core/net/net_sock.c:1149: return e == 0;`; `core/net/net_sock.c:1630: return LKL_ENOSYS;`
 
 ### `kimports.soupcall_clear`
 
@@ -2468,15 +2467,15 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/bridge/bridge.c:393` caller in conn_release: `KI->soupcall_clear(c->so, SB_SND);`
   - `core/bridge/bridge.c:1411` reader in ensure_up: `!KI->finstall || !KI->soreceive || !KI->soupcall_set || !KI->soupcall_clear || !KI->m_freem ||`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/net/net_sock.c:277` caller in detach_close: `KI->soupcall_clear(s->so, SB_RCV);`
-  - `core/net/net_sock.c:278` caller in detach_close: `KI->soupcall_clear(s->so, SB_SND);`
-  - `core/net/net_sock.c:613` caller in op_listen: `KI->soupcall_clear(s->so, SB_RCV);`
-  - `core/net/net_sock.c:614` caller in op_listen: `KI->soupcall_clear(s->so, SB_SND);`
-  - `core/net/net_sock.c:1597` reader in lkl_net_init: `!KI->soupcall_clear || !KI->solisten_upcall_set)`
+  - `core/net/net_sock.c:285` caller in detach_close: `KI->soupcall_clear(s->so, SB_RCV);`
+  - `core/net/net_sock.c:286` caller in detach_close: `KI->soupcall_clear(s->so, SB_SND);`
+  - `core/net/net_sock.c:621` caller in op_listen: `KI->soupcall_clear(s->so, SB_RCV);`
+  - `core/net/net_sock.c:622` caller in op_listen: `KI->soupcall_clear(s->so, SB_SND);`
+  - `core/net/net_sock.c:1629` reader in lkl_net_init: `!KI->soupcall_clear || !KI->solisten_upcall_set)`
   - `kmod/lkl_loader/lkl_tables.c:882` provider in lkl_native_tables: `i->soupcall_clear = native_soupcall_clear;`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `void (*soupcall_clear)(lki_ptr so, int which);`.
-  - Nearby error-handling evidence: `core/bridge/bridge.c:302: if (rl->so != NULL) {`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:612: return nerr(KI->kern_listen(td, s->fd, r->backlog));`; `core/net/net_sock.c:1598: return LKL_ENOSYS;`; `core/net/net_sock.c:1600: if (guest_ipv4 != NULL)`
+  - Nearby error-handling evidence: `core/bridge/bridge.c:302: if (rl->so != NULL) {`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:620: return nerr(KI->kern_listen(td, s->fd, r->backlog));`; `core/net/net_sock.c:1630: return LKL_ENOSYS;`; `core/net/net_sock.c:1632: if (guest_ipv4 != NULL)`
 
 ### `kimports.soupcall_set`
 
@@ -2494,15 +2493,15 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/bridge/bridge.c:866` caller in op_relay_open: `KI->soupcall_set(rl->so, SB_RCV, br_upcall, NULL); /* data, EOF and reset wake the guest relay thread like a connection's */`
   - `core/bridge/bridge.c:1411` reader in ensure_up: `!KI->finstall || !KI->soreceive || !KI->soupcall_set || !KI->soupcall_clear || !KI->m_freem ||`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/net/net_sock.c:256` caller in attach: `KI->soupcall_set(s->so, SB_RCV, net_upcall, NULL);`
-  - `core/net/net_sock.c:257` caller in attach: `KI->soupcall_set(s->so, SB_SND, net_upcall, NULL);`
-  - `core/net/net_sock.c:618` caller in op_listen: `KI->soupcall_set(s->so, SB_RCV, net_upcall, NULL);`
-  - `core/net/net_sock.c:619` caller in op_listen: `KI->soupcall_set(s->so, SB_SND, net_upcall, NULL);`
-  - `core/net/net_sock.c:1596` reader in lkl_net_init: `!KI->kern_ioctl || !KI->soreceive || !KI->fget || !KI->fdrop || !KI->soupcall_set ||`
+  - `core/net/net_sock.c:264` caller in attach: `KI->soupcall_set(s->so, SB_RCV, net_upcall, NULL);`
+  - `core/net/net_sock.c:265` caller in attach: `KI->soupcall_set(s->so, SB_SND, net_upcall, NULL);`
+  - `core/net/net_sock.c:626` caller in op_listen: `KI->soupcall_set(s->so, SB_RCV, net_upcall, NULL);`
+  - `core/net/net_sock.c:627` caller in op_listen: `KI->soupcall_set(s->so, SB_SND, net_upcall, NULL);`
+  - `core/net/net_sock.c:1628` reader in lkl_net_init: `!KI->kern_ioctl || !KI->soreceive || !KI->fget || !KI->fdrop || !KI->soupcall_set ||`
   - `kmod/lkl_loader/lkl_tables.c:881` provider in lkl_native_tables: `i->soupcall_set = native_soupcall_set;`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: 14.4 `sb_which` enum / 11.4 `int which`: values `SO_RCV`=1, `SO_SND`=2 on both (socketvar.h:334-335 in 11.4).; declared return/signature `void (*soupcall_set)(lki_ptr so, int which, int (*func)(lki_ptr so, void *arg, int waitflag), void *arg);`.
-  - Nearby error-handling evidence: `core/bridge/bridge.c:479: KI->soupcall_set(c->so, SB_RCV, br_upcall, NULL);`; `core/bridge/bridge.c:480: KI->soupcall_set(c->so, SB_SND, br_upcall, NULL);`; `core/bridge/bridge.c:863: if (fp != NULL) {`; `core/bridge/bridge.c:866: KI->soupcall_set(rl->so, SB_RCV, br_upcall, NULL); /* data, EOF and reset wake the guest relay thread like a connection's */`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:256: KI->soupcall_set(s->so, SB_RCV, net_upcall, NULL);`; `core/net/net_sock.c:259: return 0;`; `core/net/net_sock.c:257: KI->soupcall_set(s->so, SB_SND, net_upcall, NULL);`; `core/net/net_sock.c:618: KI->soupcall_set(s->so, SB_RCV, net_upcall, NULL);`; `core/net/net_sock.c:621: return nerr(e);`; `core/net/net_sock.c:619: KI->soupcall_set(s->so, SB_SND, net_upcall, NULL);`; `core/net/net_sock.c:1598: return LKL_ENOSYS;`
+  - Nearby error-handling evidence: `core/bridge/bridge.c:479: KI->soupcall_set(c->so, SB_RCV, br_upcall, NULL);`; `core/bridge/bridge.c:480: KI->soupcall_set(c->so, SB_SND, br_upcall, NULL);`; `core/bridge/bridge.c:863: if (fp != NULL) {`; `core/bridge/bridge.c:866: KI->soupcall_set(rl->so, SB_RCV, br_upcall, NULL); /* data, EOF and reset wake the guest relay thread like a connection's */`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/net/net_sock.c:264: KI->soupcall_set(s->so, SB_RCV, net_upcall, NULL);`; `core/net/net_sock.c:267: return 0;`; `core/net/net_sock.c:265: KI->soupcall_set(s->so, SB_SND, net_upcall, NULL);`; `core/net/net_sock.c:626: KI->soupcall_set(s->so, SB_RCV, net_upcall, NULL);`; `core/net/net_sock.c:629: return nerr(e);`; `core/net/net_sock.c:627: KI->soupcall_set(s->so, SB_SND, net_upcall, NULL);`; `core/net/net_sock.c:1630: return LKL_ENOSYS;`
 
 ### `kimports.sx_destroy`
 
@@ -2636,15 +2635,15 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: FreeBSD syscall, trap or signal vector, native endpoint / reaper, native loader (not the portable blob).
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/proc/proc_core.c:1321` caller in proc_dead_sweep: `VI->tdsignal(td, 9); /* SIGKILL: sigexit -> exit1 kills the siblings, wakes sleepers */`
-  - `core/proc/proc_core.c:1368` reader in imports_complete: `k->pmap_protect && k->kern_sigaction && k->tdsignal && k->fpugetregs && k->fpusetregs && k->crhold &&`
+  - `core/proc/proc_core.c:1323` caller in proc_dead_sweep: `VI->tdsignal(td, 9); /* SIGKILL: sigexit -> exit1 kills the siblings, wakes sleepers */`
+  - `core/proc/proc_core.c:1370` reader in imports_complete: `k->pmap_protect && k->kern_sigaction && k->tdsignal && k->fpugetregs && k->fpusetregs && k->crhold &&`
   - `core/vec/vec_dispatch.c:426` caller in vec_send_kick: `VI->tdsignal(td, (int)VK->k_LKL_KICK_SIG);`
   - `kmod/lkl_loader/lkl_tables.c:918` provider in lkl_native_tables: `BIND(tdsignal, tdsignal)`
   - `kmod/lkl_loader/lkl_tables.c:918` provider in lkl_native_tables: `BIND(tdsignal, tdsignal);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_core.c:1371: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/vec/vec_dispatch.c:427: VI->mtx_unlock_flags_(vec_proc_lock(proc), 0, "lkl", 0);`
+  - Nearby source evidence: `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_core.c:1373: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/vec/vec_dispatch.c:427: VI->mtx_unlock_flags_(vec_proc_lock(proc), 0, "lkl", 0);`
 - Return/error contract: /* ---- Signals / FPU [K4] ----------------------------------------------- */; declared return/signature `void (*tdsignal)(lki_ptr td, int sig);`.
-  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:1318: if (td != NULL) {`; `core/proc/proc_core.c:1319: if (lkl_host_pri_hook != NULL)`; `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
+  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:1320: if (td != NULL) {`; `core/proc/proc_core.c:1321: if (lkl_host_pri_hook != NULL)`; `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
 
 ### `kimports.thread_alloc`
 
@@ -2676,11 +2675,11 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: native endpoint / reaper, native loader (not the portable blob).
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/proc/proc_core.c:1369` reader in imports_complete: `k->crfree && k->endpoint_cred_set && k->kern_thr_alloc && k->thread_cow_get && k->thread_cow_free &&`
+  - `core/proc/proc_core.c:1371` reader in imports_complete: `k->crfree && k->endpoint_cred_set && k->kern_thr_alloc && k->thread_cow_get && k->thread_cow_free &&`
   - `kmod/lkl_loader/lkl_tables.c:902` provider in lkl_native_tables: `BIND(thread_cow_free, thread_cow_free)`
   - `kmod/lkl_loader/lkl_tables.c:902` provider in lkl_native_tables: `BIND(thread_cow_free, thread_cow_free);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1371: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1372: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`; `kmod/lkl_loader/lkl_tables.c:899: BIND(mtx_unlock_spin_flags_, __mtx_unlock_spin_flags);`
+  - Nearby source evidence: `core/proc/proc_core.c:1373: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1374: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`; `kmod/lkl_loader/lkl_tables.c:899: BIND(mtx_unlock_spin_flags_, __mtx_unlock_spin_flags);`
 - Return/error contract: Failure cleanup of `thread_cow_get`.; declared return/signature `void (*thread_cow_free)(lki_ptr td);`.
   - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
 
@@ -2696,12 +2695,12 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: native endpoint / reaper, native loader (not the portable blob).
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/proc/proc_core.c:1369` reader in imports_complete: `k->crfree && k->endpoint_cred_set && k->kern_thr_alloc && k->thread_cow_get && k->thread_cow_free &&`
+  - `core/proc/proc_core.c:1371` reader in imports_complete: `k->crfree && k->endpoint_cred_set && k->kern_thr_alloc && k->thread_cow_get && k->thread_cow_free &&`
   - `core/proc/proc_thread.c:65` caller in bsd_thread_create: `VI->thread_cow_get(newtd, td);`
   - `kmod/lkl_loader/lkl_tables.c:901` provider in lkl_native_tables: `BIND(thread_cow_get, thread_cow_get)`
   - `kmod/lkl_loader/lkl_tables.c:901` provider in lkl_native_tables: `BIND(thread_cow_get, thread_cow_get);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1371: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1372: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`; `kmod/lkl_loader/lkl_tables.c:899: BIND(mtx_unlock_spin_flags_, __mtx_unlock_spin_flags);`
+  - Nearby source evidence: `core/proc/proc_core.c:1373: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1374: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`; `kmod/lkl_loader/lkl_tables.c:899: BIND(mtx_unlock_spin_flags_, __mtx_unlock_spin_flags);`
 - Return/error contract: Copies the credential reference into the new thread (14.4 `td_realucred` COW, 11.4 `crhold(td_ucred)`).; declared return/signature `void (*thread_cow_get)(lki_ptr newtd, lki_ptr td);`.
   - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
 
@@ -2737,11 +2736,11 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: native endpoint / reaper, native loader (not the portable blob).
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/proc/proc_core.c:1370` reader in imports_complete: `k->thread_free && k->sched_fork_thread && k->kern_thr_exit && k->thread_single && k->cpu_copy_thread &&`
+  - `core/proc/proc_core.c:1372` reader in imports_complete: `k->thread_free && k->sched_fork_thread && k->kern_thr_exit && k->thread_single && k->cpu_copy_thread &&`
   - `kmod/lkl_loader/lkl_tables.c:903` provider in lkl_native_tables: `BIND(thread_free, thread_free)`
   - `kmod/lkl_loader/lkl_tables.c:903` provider in lkl_native_tables: `BIND(thread_free, thread_free);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1371: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1372: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`
+  - Nearby source evidence: `core/proc/proc_core.c:1373: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1374: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`
 - Return/error contract: Failure cleanup of `kern_thr_alloc`.; declared return/signature `void (*thread_free)(lki_ptr td);`.
   - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
 
@@ -2757,12 +2756,12 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: native endpoint / reaper, native loader (not the portable blob).
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/proc/proc_core.c:1371` reader in imports_complete: `k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`
+  - `core/proc/proc_core.c:1373` reader in imports_complete: `k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`
   - `core/proc/proc_thread.c:79` caller in bsd_thread_create: `VI->thread_link(newtd, p);`
   - `kmod/lkl_loader/lkl_tables.c:910` provider in lkl_native_tables: `BIND(thread_link, thread_link)`
   - `kmod/lkl_loader/lkl_tables.c:910` provider in lkl_native_tables: `BIND(thread_link, thread_link);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1371: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1372: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`
+  - Nearby source evidence: `core/proc/proc_core.c:1373: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1374: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `void (*thread_link)(lki_ptr td, lki_ptr p);`.
   - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
 
@@ -2779,16 +2778,16 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: native endpoint / reaper, native loader (not the portable blob).
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/proc/proc_core.c:766` caller in do_fork: `VI->thread_lock_flags_(td2, 0, "lkl", 0);`
-  - `core/proc/proc_core.c:1365` reader in imports_complete: `return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
+  - `core/proc/proc_core.c:768` caller in do_fork: `VI->thread_lock_flags_(td2, 0, "lkl", 0);`
+  - `core/proc/proc_core.c:1367` reader in imports_complete: `return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
   - `core/proc/proc_thread.c:88` caller in bsd_thread_create: `VI->thread_lock_flags_(td, 0, "lkl", 0);`
-  - `core/proc/proc_thread.c:96` caller in bsd_thread_create: `VI->thread_lock_flags_(newtd, 0, "lkl", 0);`
+  - `core/proc/proc_thread.c:98` caller in bsd_thread_create: `VI->thread_lock_flags_(newtd, 0, "lkl", 0);`
   - `kmod/lkl_loader/lkl_tables.c:898` provider in lkl_native_tables: `BIND(thread_lock_flags_, thread_lock_flags_)`
   - `kmod/lkl_loader/lkl_tables.c:898` provider in lkl_native_tables: `BIND(thread_lock_flags_, thread_lock_flags_);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_thread.c:90: VI->mtx_unlock_spin_flags_(proc_td_lockword(td), 0, "lkl", 0);`; `kmod/lkl_loader/lkl_tables.c:899: BIND(mtx_unlock_spin_flags_, __mtx_unlock_spin_flags);`
+  - Nearby source evidence: `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_thread.c:90: VI->mtx_unlock_spin_flags_(proc_td_lockword(td), 0, "lkl", 0);`; `kmod/lkl_loader/lkl_tables.c:899: BIND(mtx_unlock_spin_flags_, __mtx_unlock_spin_flags);`
 - Return/error contract: `thread_lock(td)` is a macro; the real function is identical on both tiers. `thread_unlock(td)` = `mtx_unlock_spin(td->td_lock)`, see next row.; declared return/signature `void (*thread_lock_flags_)(lki_ptr td, int opts, const char *file, int line);`.
-  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:764: if (lkl_host_born_hook != NULL)`; `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_thread.c:93: if (lkl_host_born_hook != NULL)`
+  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:766: if (lkl_host_cpu_hook != NULL)`; `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_thread.c:95: if (lkl_host_cpu_hook != NULL)`
 
 ### `kimports.thread_single`
 
@@ -2803,12 +2802,12 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: native endpoint / reaper, native loader (not the portable blob).
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/proc/proc_core.c:1370` reader in imports_complete: `k->thread_free && k->sched_fork_thread && k->kern_thr_exit && k->thread_single && k->cpu_copy_thread &&`
+  - `core/proc/proc_core.c:1372` reader in imports_complete: `k->thread_free && k->sched_fork_thread && k->kern_thr_exit && k->thread_single && k->cpu_copy_thread &&`
   - `core/proc/proc_exec.c:22` caller in retire_siblings: `r = VI->thread_single(proc, P_SINGLE_EXIT_MODE);`
   - `kmod/lkl_loader/lkl_tables.c:906` provider in lkl_native_tables: `BIND(thread_single, thread_single)`
   - `kmod/lkl_loader/lkl_tables.c:906` provider in lkl_native_tables: `BIND(thread_single, thread_single);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1371: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1372: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`
+  - Nearby source evidence: `core/proc/proc_core.c:1373: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1374: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`
 - Return/error contract: Exec in place calls `thread_single(p, SINGLE_EXIT)` (`SINGLE_EXIT` = 1 on both tiers, `proc.h:796` / `:938`) with the proc lock held; it sleeps with it dropped, is woken by `thread_exit` of the last sibling (`P_SHOULDSTOP == P_STOPPED_SINGLE`, `p_numthreads == p_suspcount`) and waits for `p_exitthreads` to drain (siblings off the CPU). Returns 1 if another thread is already single-threading.; declared return/signature `int (*thread_single)(lki_ptr p, int mode);`.
   - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_exec.c:24: return r != 0 ? LKL_EBUSY : 0;`
 
@@ -2861,14 +2860,14 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: native endpoint / reaper, native loader (not the portable blob).
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/proc/proc_core.c:1371` reader in imports_complete: `k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`
+  - `core/proc/proc_core.c:1373` reader in imports_complete: `k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`
   - `core/proc/proc_thread.c:92` caller in bsd_thread_create: `VI->tidhash_add(newtd);`
   - `kmod/lkl_loader/lkl_tables.c:911` provider in lkl_native_tables: `BIND(tidhash_add, tidhash_add)`
   - `kmod/lkl_loader/lkl_tables.c:911` provider in lkl_native_tables: `BIND(tidhash_add, tidhash_add);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1371: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1372: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`; `core/proc/proc_thread.c:90: VI->mtx_unlock_spin_flags_(proc_td_lockword(td), 0, "lkl", 0);`
+  - Nearby source evidence: `core/proc/proc_core.c:1373: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1374: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`; `core/proc/proc_thread.c:90: VI->mtx_unlock_spin_flags_(proc_td_lockword(td), 0, "lkl", 0);`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `void (*tidhash_add)(lki_ptr td);`.
-  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_thread.c:93: if (lkl_host_born_hook != NULL)`
+  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_thread.c:93: if (lkl_host_born_hook != NULL)`; `core/proc/proc_thread.c:95: if (lkl_host_cpu_hook != NULL)`
 
 ### `kimports.update_gdt_fsbase`
 
@@ -2924,14 +2923,14 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
   - `core/mm/mm_selftest.c:180` caller in cmd_setup: `e = KI->vm_map_insert(map, NULL, 0, base, base + LKL_TEST_MM_PAGES * PG, 0 /* VM_PROT_NONE */, 0 /* max NONE */, 0);`
-  - `core/proc/proc_core.c:1366` reader in imports_complete: `k->exit1 && k->kern_wait6 && k->vmspace_exec && k->vm_map_insert && k->vm_map_lock_ && k->vm_map_unlock_ &&`
+  - `core/proc/proc_core.c:1368` reader in imports_complete: `k->exit1 && k->kern_wait6 && k->vmspace_exec && k->vm_map_insert && k->vm_map_lock_ && k->vm_map_unlock_ &&`
   - `core/proc/proc_start.c:294` caller in proc_new_vmspace: `err = VI->vm_map_insert(map, NULL, 0, ph_start, end, 0 /* VM_PROT_NONE */, 0 /* max VM_PROT_NONE */, 0 /* NOT MAP_NOFAULT */);`
   - `kmod/lkl_loader/lkl_tables.c:891` provider in lkl_native_tables: `BIND(vm_map_insert, NATIVE_VM_MAP_INSERT)`
   - `kmod/lkl_loader/lkl_tables.c:891` provider in lkl_native_tables: `BIND(vm_map_insert, NATIVE_VM_MAP_INSERT);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
+  - Nearby source evidence: `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `int (*vm_map_insert)(lki_ptr map, lki_ptr object, lkl_u64 offset, lkl_u64 start, lkl_u64 end, lkl_u8 prot, lkl_u8 max, int cow);`.
-  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/mm/mm_selftest.c:180: e = KI->vm_map_insert(map, NULL, 0, base, base + LKL_TEST_MM_PAGES * PG, 0 /* VM_PROT_NONE */, 0 /* max NONE */, 0);`; `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_start.c:294: err = VI->vm_map_insert(map, NULL, 0, ph_start, end, 0 /* VM_PROT_NONE */, 0 /* max VM_PROT_NONE */, 0 /* NOT MAP_NOFAULT */);`; `core/proc/proc_start.c:296: if (err != 0) {`
+  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/mm/mm_selftest.c:180: e = KI->vm_map_insert(map, NULL, 0, base, base + LKL_TEST_MM_PAGES * PG, 0 /* VM_PROT_NONE */, 0 /* max NONE */, 0);`; `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_start.c:294: err = VI->vm_map_insert(map, NULL, 0, ph_start, end, 0 /* VM_PROT_NONE */, 0 /* max VM_PROT_NONE */, 0 /* NOT MAP_NOFAULT */);`; `core/proc/proc_start.c:296: if (err != 0) {`
 
 ### `kimports.vm_map_lock_`
 
@@ -2947,14 +2946,14 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
   - `core/mm/mm_selftest.c:179` caller in cmd_setup: `KI->vm_map_lock_(map, "lkl", 0);`
-  - `core/proc/proc_core.c:1366` reader in imports_complete: `k->exit1 && k->kern_wait6 && k->vmspace_exec && k->vm_map_insert && k->vm_map_lock_ && k->vm_map_unlock_ &&`
+  - `core/proc/proc_core.c:1368` reader in imports_complete: `k->exit1 && k->kern_wait6 && k->vmspace_exec && k->vm_map_insert && k->vm_map_lock_ && k->vm_map_unlock_ &&`
   - `core/proc/proc_start.c:293` caller in proc_new_vmspace: `VI->vm_map_lock_(map, "lkl", 0);`
   - `kmod/lkl_loader/lkl_tables.c:893` provider in lkl_native_tables: `BIND(vm_map_lock_, _vm_map_lock)`
   - `kmod/lkl_loader/lkl_tables.c:893` provider in lkl_native_tables: `BIND(vm_map_lock_, _vm_map_lock);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
+  - Nearby source evidence: `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
 - Return/error contract: `vm_map_lock(map)` macro; `vm_map_insert` requires the map locked.; declared return/signature `void (*vm_map_lock_)(lki_ptr map, const char *file, int line);`.
-  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/mm/mm_selftest.c:180: e = KI->vm_map_insert(map, NULL, 0, base, base + LKL_TEST_MM_PAGES * PG, 0 /* VM_PROT_NONE */, 0 /* max NONE */, 0);`; `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_start.c:294: err = VI->vm_map_insert(map, NULL, 0, ph_start, end, 0 /* VM_PROT_NONE */, 0 /* max VM_PROT_NONE */, 0 /* NOT MAP_NOFAULT */);`; `core/proc/proc_start.c:296: if (err != 0) {`
+  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/mm/mm_selftest.c:180: e = KI->vm_map_insert(map, NULL, 0, base, base + LKL_TEST_MM_PAGES * PG, 0 /* VM_PROT_NONE */, 0 /* max NONE */, 0);`; `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_start.c:294: err = VI->vm_map_insert(map, NULL, 0, ph_start, end, 0 /* VM_PROT_NONE */, 0 /* max VM_PROT_NONE */, 0 /* NOT MAP_NOFAULT */);`; `core/proc/proc_start.c:296: if (err != 0) {`
 
 ### `kimports.vm_map_remove`
 
@@ -2971,13 +2970,13 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/mm/mm_selftest.c:184` caller in cmd_setup: `(void)KI->vm_map_remove(map, base, base + LKL_TEST_MM_PAGES * PG);`
   - `core/mm/mm_selftest.c:190` caller in cmd_setup: `(void)KI->vm_map_remove(map, base, base + LKL_TEST_MM_PAGES * PG);`
   - `core/mm/mm_selftest.c:252` caller in cmd_cleanup: `CHECK(KI->vm_map_remove(map, s->base, s->base + LKL_TEST_MM_PAGES * PG) == 0);`
-  - `core/proc/proc_core.c:1367` reader in imports_complete: `k->vm_map_remove && k->vmspace_acquire_ref && k->vmspace_free && k->pmap_enter && k->pmap_remove &&`
+  - `core/proc/proc_core.c:1369` reader in imports_complete: `k->vm_map_remove && k->vmspace_acquire_ref && k->vmspace_free && k->pmap_enter && k->pmap_remove &&`
   - `kmod/lkl_loader/lkl_tables.c:892` provider in lkl_native_tables: `BIND(vm_map_remove, NATIVE_VM_MAP_REMOVE)`
   - `kmod/lkl_loader/lkl_tables.c:892` provider in lkl_native_tables: `BIND(vm_map_remove, NATIVE_VM_MAP_REMOVE);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
+  - Nearby source evidence: `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `int (*vm_map_remove)(lki_ptr map, lkl_u64 start, lkl_u64 end);`.
-  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/mm/mm_selftest.c:185: return LKL_EINVAL;`; `core/mm/mm_selftest.c:188: CHECK(s->vp != NULL);`; `core/mm/mm_selftest.c:189: if (s->vp == NULL) {`; `core/mm/mm_selftest.c:191: return LKL_ENOMEM;`; `core/mm/mm_selftest.c:255: return 0;`; `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
+  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/mm/mm_selftest.c:185: return LKL_EINVAL;`; `core/mm/mm_selftest.c:188: CHECK(s->vp != NULL);`; `core/mm/mm_selftest.c:189: if (s->vp == NULL) {`; `core/mm/mm_selftest.c:191: return LKL_ENOMEM;`; `core/mm/mm_selftest.c:255: return 0;`; `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
 
 ### `kimports.vm_map_unlock_`
 
@@ -2992,14 +2991,14 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
   - `core/mm/mm_selftest.c:181` caller in cmd_setup: `KI->vm_map_unlock_(map, "lkl", 0);`
-  - `core/proc/proc_core.c:1366` reader in imports_complete: `k->exit1 && k->kern_wait6 && k->vmspace_exec && k->vm_map_insert && k->vm_map_lock_ && k->vm_map_unlock_ &&`
+  - `core/proc/proc_core.c:1368` reader in imports_complete: `k->exit1 && k->kern_wait6 && k->vmspace_exec && k->vm_map_insert && k->vm_map_lock_ && k->vm_map_unlock_ &&`
   - `core/proc/proc_start.c:295` caller in proc_new_vmspace: `VI->vm_map_unlock_(map, "lkl", 0);`
   - `kmod/lkl_loader/lkl_tables.c:894` provider in lkl_native_tables: `BIND(vm_map_unlock_, _vm_map_unlock)`
   - `kmod/lkl_loader/lkl_tables.c:894` provider in lkl_native_tables: `BIND(vm_map_unlock_, _vm_map_unlock);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
+  - Nearby source evidence: `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `void (*vm_map_unlock_)(lki_ptr map, const char *file, int line);`.
-  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/mm/mm_selftest.c:180: e = KI->vm_map_insert(map, NULL, 0, base, base + LKL_TEST_MM_PAGES * PG, 0 /* VM_PROT_NONE */, 0 /* max NONE */, 0);`; `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_start.c:294: err = VI->vm_map_insert(map, NULL, 0, ph_start, end, 0 /* VM_PROT_NONE */, 0 /* max VM_PROT_NONE */, 0 /* NOT MAP_NOFAULT */);`; `core/proc/proc_start.c:296: if (err != 0) {`; `core/proc/proc_start.c:298: return LKL_EINVAL;`
+  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/mm/mm_selftest.c:180: e = KI->vm_map_insert(map, NULL, 0, base, base + LKL_TEST_MM_PAGES * PG, 0 /* VM_PROT_NONE */, 0 /* max NONE */, 0);`; `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_start.c:294: err = VI->vm_map_insert(map, NULL, 0, ph_start, end, 0 /* VM_PROT_NONE */, 0 /* max VM_PROT_NONE */, 0 /* NOT MAP_NOFAULT */);`; `core/proc/proc_start.c:296: if (err != 0) {`; `core/proc/proc_start.c:298: return LKL_EINVAL;`
 
 ### `kimports.vmspace_acquire_ref`
 
@@ -3014,13 +3013,13 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
   - `core/mm/mm_proj.c:301` caller in mm_attach: `vm = KI->vmspace_acquire_ref(vp->proc);`
-  - `core/proc/proc_core.c:1367` reader in imports_complete: `k->vm_map_remove && k->vmspace_acquire_ref && k->vmspace_free && k->pmap_enter && k->pmap_remove &&`
+  - `core/proc/proc_core.c:1369` reader in imports_complete: `k->vm_map_remove && k->vmspace_acquire_ref && k->vmspace_free && k->pmap_enter && k->pmap_remove &&`
   - `kmod/lkl_loader/lkl_tables.c:895` provider in lkl_native_tables: `BIND(vmspace_acquire_ref, vmspace_acquire_ref)`
   - `kmod/lkl_loader/lkl_tables.c:895` provider in lkl_native_tables: `BIND(vmspace_acquire_ref, vmspace_acquire_ref);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
+  - Nearby source evidence: `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `lki_ptr (*vmspace_acquire_ref)(lki_ptr proc);`.
-  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/mm/mm_proj.c:299: err = -E_SHUTDOWN;`; `core/mm/mm_proj.c:302: if (vm == NULL) {`; `core/mm/mm_proj.c:303: err = -E_SRCH;`; `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
+  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/mm/mm_proj.c:299: err = -E_SHUTDOWN;`; `core/mm/mm_proj.c:302: if (vm == NULL) {`; `core/mm/mm_proj.c:303: err = -E_SRCH;`; `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
 
 ### `kimports.vmspace_exec`
 
@@ -3034,14 +3033,14 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: native endpoint / reaper, native loader (not the portable blob).
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
-  - `core/proc/proc_core.c:1366` reader in imports_complete: `k->exit1 && k->kern_wait6 && k->vmspace_exec && k->vm_map_insert && k->vm_map_lock_ && k->vm_map_unlock_ &&`
+  - `core/proc/proc_core.c:1368` reader in imports_complete: `k->exit1 && k->kern_wait6 && k->vmspace_exec && k->vm_map_insert && k->vm_map_lock_ && k->vm_map_unlock_ &&`
   - `core/proc/proc_start.c:280` caller in proc_new_vmspace: `err = VI->vmspace_exec(proc, minuser, maxuser);`
   - `kmod/lkl_loader/lkl_tables.c:890` provider in lkl_native_tables: `BIND(vmspace_exec, NATIVE_VMSPACE_EXEC)`
   - `kmod/lkl_loader/lkl_tables.c:890` provider in lkl_native_tables: `BIND(vmspace_exec, NATIVE_VMSPACE_EXEC);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
+  - Nearby source evidence: `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `int (*vmspace_exec)(lki_ptr proc, lkl_u64 minuser, lkl_u64 maxuser);`.
-  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_start.c:280: err = VI->vmspace_exec(proc, minuser, maxuser);`; `core/proc/proc_start.c:281: if (err != 0) {`; `core/proc/proc_start.c:283: return err;`
+  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `core/proc/proc_start.c:280: err = VI->vmspace_exec(proc, minuser, maxuser);`; `core/proc/proc_start.c:281: if (err != 0) {`; `core/proc/proc_start.c:283: return err;`
 
 ### `kimports.vmspace_free`
 
@@ -3056,14 +3055,14 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Source call/access/provider sites:
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
   - `core/mm/mm_proj.c:498` caller in mm_release: `KI->vmspace_free(vp->vmspace);`
-  - `core/proc/proc_core.c:1367` reader in imports_complete: `k->vm_map_remove && k->vmspace_acquire_ref && k->vmspace_free && k->pmap_enter && k->pmap_remove &&`
+  - `core/proc/proc_core.c:1369` reader in imports_complete: `k->vm_map_remove && k->vmspace_acquire_ref && k->vmspace_free && k->pmap_enter && k->pmap_remove &&`
   - `core/proc/proc_start.c:290` caller in proc_new_vmspace: `VI->vmspace_free(oldvm);`
   - `kmod/lkl_loader/lkl_tables.c:896` provider in lkl_native_tables: `BIND(vmspace_free, vmspace_free)`
   - `kmod/lkl_loader/lkl_tables.c:896` provider in lkl_native_tables: `BIND(vmspace_free, vmspace_free);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `kmod/lkl_loader/lkl_tables.c:899: BIND(mtx_unlock_spin_flags_, __mtx_unlock_spin_flags);`
+  - Nearby source evidence: `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`; `kmod/lkl_loader/lkl_tables.c:899: BIND(mtx_unlock_spin_flags_, __mtx_unlock_spin_flags);`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `void (*vmspace_free)(lki_ptr vmspace);`.
-  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/mm/mm_proj.c:499: vp->vmspace = NULL;`; `core/mm/mm_proj.c:500: vp->pmap = NULL;`; `core/proc/proc_core.c:1365: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
+  - Nearby error-handling evidence: `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`; `core/mm/mm_proj.c:499: vp->vmspace = NULL;`; `core/mm/mm_proj.c:500: vp->pmap = NULL;`; `core/proc/proc_core.c:1367: return k->fork1 && k->cpu_fork_kthread_handler && k->thread_lock_flags_ && k->mtx_unlock_spin_flags_ && k->sched_add &&`
 
 ### `kimports.wakeup`
 
@@ -3076,19 +3075,19 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - PS5 table checker: required address / bounds; PS5 dump not supplied; untested.
 - Context: LKL host callback / worker, native endpoint / reaper, native loader (not the portable blob).
 - Source call/access/provider sites:
-  - `core/host/host.c:146` reader in imports_ok: `return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`
+  - `core/host/host.c:147` reader in imports_ok: `return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`
   - `core/host/host_wait.c:175` caller in host_wb_wakeup_chan: `HK(wakeup)(chan);`
   - `core/host/host_wait.c:202` caller in host_wake_all: `HK(wakeup)(chan);`
   - `core/host/host_wait.c:441` caller in wake_rec: `HK(wakeup)(r->wchan != NULL ? r->wchan : chan);`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
   - `core/proc/proc_core.c:144` caller in proc_bump_exit_gen: `VI->wakeup(&proc_g.exit_gen);`
-  - `core/proc/proc_core.c:1371` reader in imports_complete: `k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`
+  - `core/proc/proc_core.c:1373` reader in imports_complete: `k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`
   - `kmod/lkl_loader/lkl_tables.c:791` provider in lkl_native_tables: `BIND(wakeup, wakeup)`
   - `kmod/lkl_loader/lkl_tables.c:791` provider in lkl_native_tables: `BIND(wakeup, wakeup);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/host/host.c:147: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:148: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`; `core/proc/proc_core.c:141: VI->mtx_lock_flags_((u8 *)proc_g.wait_mtx + VK->mtx_mtx_lock, 0, "lkl", 0);`; `core/proc/proc_core.c:143: VI->mtx_unlock_flags_((u8 *)proc_g.wait_mtx + VK->mtx_mtx_lock, 0, "lkl", 0);`; `core/proc/proc_core.c:1371: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1372: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`; `kmod/lkl_loader/lkl_tables.c:794: BIND(mtx_init, _mtx_init);`
+  - Nearby source evidence: `core/host/host.c:148: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:149: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`; `core/proc/proc_core.c:141: VI->mtx_lock_flags_((u8 *)proc_g.wait_mtx + VK->mtx_mtx_lock, 0, "lkl", 0);`; `core/proc/proc_core.c:143: VI->mtx_unlock_flags_((u8 *)proc_g.wait_mtx + VK->mtx_mtx_lock, 0, "lkl", 0);`; `core/proc/proc_core.c:1373: k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&`; `core/proc/proc_core.c:1374: k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;`; `kmod/lkl_loader/lkl_tables.c:794: BIND(mtx_init, _mtx_init);`
 - Return/error contract: as `_sleep` (const-ness only).; declared return/signature `void (*wakeup)(const void *chan);`.
-  - Nearby error-handling evidence: `core/host/host.c:146: return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`; `core/host/host_wait.c:441: HK(wakeup)(r->wchan != NULL ? r->wchan : chan);`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
+  - Nearby error-handling evidence: `core/host/host.c:147: return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`; `core/host/host_wait.c:441: HK(wakeup)(r->wchan != NULL ? r->wchan : chan);`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
 
 ### `kimports.wakeup_one`
 
@@ -3101,15 +3100,15 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - PS5 table checker: required address / bounds; PS5 dump not supplied; untested.
 - Context: LKL host callback / worker, native loader (not the portable blob).
 - Source call/access/provider sites:
-  - `core/host/host.c:146` reader in imports_ok: `return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`
+  - `core/host/host.c:147` reader in imports_ok: `return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`
   - `core/host/host_wait.c:188` caller in host_wake_one: `HK(wakeup_one)(chan);`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
   - `kmod/lkl_loader/lkl_tables.c:792` provider in lkl_native_tables: `BIND(wakeup_one, wakeup_one)`
   - `kmod/lkl_loader/lkl_tables.c:792` provider in lkl_native_tables: `BIND(wakeup_one, wakeup_one);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/host/host.c:147: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:148: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`; `kmod/lkl_loader/lkl_tables.c:794: BIND(mtx_init, _mtx_init);`; `kmod/lkl_loader/lkl_tables.c:795: BIND(mtx_destroy_, _mtx_destroy);`
+  - Nearby source evidence: `core/host/host.c:148: ki->pause_sbt && ki->mtx_init && ki->mtx_destroy_ && ki->mtx_lock_flags_ &&`; `core/host/host.c:149: ki->mtx_unlock_flags_ && ki->kproc_kthread_add && ki->kthread_exit &&`; `kmod/lkl_loader/lkl_tables.c:794: BIND(mtx_init, _mtx_init);`; `kmod/lkl_loader/lkl_tables.c:795: BIND(mtx_destroy_, _mtx_destroy);`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `void (*wakeup_one)(const void *chan);`.
-  - Nearby error-handling evidence: `core/host/host.c:146: return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
+  - Nearby error-handling evidence: `core/host/host.c:147: return ki->m_lkl && ki->malloc && ki->free && ki->_sleep && ki->wakeup && ki->wakeup_one &&`; `core/include/lkl_kimports.h:426: #define LKI_CHECK_(f) if (k->f == 0) return #f;`; `core/include/lkl_kimports.h:429: return 0;`
 
 ## KABI field offsets
 
@@ -3139,8 +3138,8 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/entry/keep.c:75` reader in lkl_tables_validate: `LKL_KABI_OFFSETS(X)`
   - `core/entry/keep.c:75` reader in lkl_tables_validate: `LKL_KABI_OFFSETS(X)`
   - `core/include/lkl_kabi.h:159` reader: `LKL_KABI_OFFSETS(LKL_KABI_DECL_OFF)`
-  - `core/net/net_sock.c:255` reader in attach: `s->so = *(void **)((char *)fp + KB->file_f_data);`
-  - `core/net/net_sock.c:255` reader in attach: `s->so = *(void **)((char *)fp + KB->file_f_data);`
+  - `core/net/net_sock.c:263` reader in attach: `s->so = *(void **)((char *)fp + KB->file_f_data);`
+  - `core/net/net_sock.c:263` reader in attach: `s->so = *(void **)((char *)fp + KB->file_f_data);`
   - `kmod/lkl_loader/lkl_tables.c:384` reader in native_shm_file_info: `*size = (lkl_u64)((struct shmfd *)fp->f_data)->shm_size;`
   - `kmod/lkl_loader/lkl_tables.c:384` reader in native_shm_file_info: `*size = (lkl_u64)((struct shmfd *)fp->f_data)->shm_size;`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
@@ -3373,15 +3372,15 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/entry/keep.c:82` reader in lkl_tables_validate: `LKL_KABI_OPTIONAL_OFFSETS(X)`
   - `core/entry/keep.c:82` reader in lkl_tables_validate: `LKL_KABI_OPTIONAL_OFFSETS(X)`
   - `core/include/lkl_kabi.h:160` reader: `LKL_KABI_OPTIONAL_OFFSETS(LKL_KABI_DECL_OFF)`
-  - `core/net/net_sock.c:833` reader in ctl_available: `return KI->m_freem != NULL && KB->mbuf_m_next != LKL_KABI_ABSENT && KB->mbuf_m_data != LKL_KABI_ABSENT &&`
-  - `core/net/net_sock.c:833` reader in ctl_available: `return KI->m_freem != NULL && KB->mbuf_m_next != LKL_KABI_ABSENT && KB->mbuf_m_data != LKL_KABI_ABSENT &&`
-  - `core/net/net_sock.c:849` reader in ctl_parse_free: `const lkl_u8 *d = *(const lkl_u8 *const *)((const lkl_u8 *)m + KB->mbuf_m_data);`
-  - `core/net/net_sock.c:849` reader in ctl_parse_free: `const lkl_u8 *d = *(const lkl_u8 *const *)((const lkl_u8 *)m + KB->mbuf_m_data);`
+  - `core/net/net_sock.c:841` reader in ctl_available: `return KI->m_freem != NULL && KB->mbuf_m_next != LKL_KABI_ABSENT && KB->mbuf_m_data != LKL_KABI_ABSENT &&`
+  - `core/net/net_sock.c:841` reader in ctl_available: `return KI->m_freem != NULL && KB->mbuf_m_next != LKL_KABI_ABSENT && KB->mbuf_m_data != LKL_KABI_ABSENT &&`
+  - `core/net/net_sock.c:857` reader in ctl_parse_free: `const lkl_u8 *d = *(const lkl_u8 *const *)((const lkl_u8 *)m + KB->mbuf_m_data);`
+  - `core/net/net_sock.c:857` reader in ctl_parse_free: `const lkl_u8 *d = *(const lkl_u8 *const *)((const lkl_u8 *)m + KB->mbuf_m_data);`
   - `kmod/lkl_loader/lkl_tables.c:939` provider in lkl_native_tables: `LKL_KABI_OPTIONAL_OFFSETS(X)`
   - `kmod/lkl_loader/lkl_tables.c:939` provider in lkl_native_tables: `LKL_KABI_OPTIONAL_OFFSETS(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: /* walk the control mbuf chain soreceive returns (IP_RECVDSTADDR/TTL); ABSENT (or no m_freem import) = no ancillary data */; declared return/signature `X(mbuf, m_data)`.
-  - Nearby error-handling evidence: `core/bridge/bridge.c:245: for (m = control; m != NULL; m = next) {`; `core/bridge/bridge.c:500: if (m == NULL)`; `core/bridge/bridge.c:501: return NULL;`; `core/bridge/bridge.c:1415: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3656: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3657: err = lkl_win_init();`; `core/dev/dev_gpu.c:3658: if (err != 0)`; `core/dev/dev_gpu_vtest.c:106: for (m = control; m != NULL; m = next) {`; `core/dev/dev_gpu_vtest.c:915: if (m == NULL)`; `core/dev/dev_gpu_vtest.c:916: return GB_ENOMEM;`; `core/dev/dev_gpu_wl.c:339: if (m == NULL)`; `core/dev/dev_gpu_wl.c:340: return NULL;`; `core/entry/keep.c:81: #define X(s, f) if (kb->s##_##f != LKL_KABI_ABSENT && kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:85: if (kb->capabilities & ~LKL_KABI_CAP_ALL) { lkl_keep.init_why_str = "kabi.capabilities"; return LKL_REJECT(1); }`; `core/net/net_sock.c:833: return KI->m_freem != NULL && KB->mbuf_m_next != LKL_KABI_ABSENT && KB->mbuf_m_data != LKL_KABI_ABSENT &&`; `core/net/net_sock.c:848: for (m = control; m != NULL; m = next) {`
+  - Nearby error-handling evidence: `core/bridge/bridge.c:245: for (m = control; m != NULL; m = next) {`; `core/bridge/bridge.c:500: if (m == NULL)`; `core/bridge/bridge.c:501: return NULL;`; `core/bridge/bridge.c:1415: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3656: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3657: err = lkl_win_init();`; `core/dev/dev_gpu.c:3658: if (err != 0)`; `core/dev/dev_gpu_vtest.c:106: for (m = control; m != NULL; m = next) {`; `core/dev/dev_gpu_vtest.c:915: if (m == NULL)`; `core/dev/dev_gpu_vtest.c:916: return GB_ENOMEM;`; `core/dev/dev_gpu_wl.c:339: if (m == NULL)`; `core/dev/dev_gpu_wl.c:340: return NULL;`; `core/entry/keep.c:81: #define X(s, f) if (kb->s##_##f != LKL_KABI_ABSENT && kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:85: if (kb->capabilities & ~LKL_KABI_CAP_ALL) { lkl_keep.init_why_str = "kabi.capabilities"; return LKL_REJECT(1); }`; `core/net/net_sock.c:841: return KI->m_freem != NULL && KB->mbuf_m_next != LKL_KABI_ABSENT && KB->mbuf_m_data != LKL_KABI_ABSENT &&`; `core/net/net_sock.c:856: for (m = control; m != NULL; m = next) {`
 
 ### `kabi.offset.mbuf.m_len`
 
@@ -3412,15 +3411,15 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/entry/keep.c:82` reader in lkl_tables_validate: `LKL_KABI_OPTIONAL_OFFSETS(X)`
   - `core/entry/keep.c:82` reader in lkl_tables_validate: `LKL_KABI_OPTIONAL_OFFSETS(X)`
   - `core/include/lkl_kabi.h:160` reader: `LKL_KABI_OPTIONAL_OFFSETS(LKL_KABI_DECL_OFF)`
-  - `core/net/net_sock.c:834` reader in ctl_available: `KB->mbuf_m_len != LKL_KABI_ABSENT;`
-  - `core/net/net_sock.c:834` reader in ctl_available: `KB->mbuf_m_len != LKL_KABI_ABSENT;`
-  - `core/net/net_sock.c:850` reader in ctl_parse_free: `long len = *(const int *)((const lkl_u8 *)m + KB->mbuf_m_len);`
-  - `core/net/net_sock.c:850` reader in ctl_parse_free: `long len = *(const int *)((const lkl_u8 *)m + KB->mbuf_m_len);`
+  - `core/net/net_sock.c:842` reader in ctl_available: `KB->mbuf_m_len != LKL_KABI_ABSENT;`
+  - `core/net/net_sock.c:842` reader in ctl_available: `KB->mbuf_m_len != LKL_KABI_ABSENT;`
+  - `core/net/net_sock.c:858` reader in ctl_parse_free: `long len = *(const int *)((const lkl_u8 *)m + KB->mbuf_m_len);`
+  - `core/net/net_sock.c:858` reader in ctl_parse_free: `long len = *(const int *)((const lkl_u8 *)m + KB->mbuf_m_len);`
   - `kmod/lkl_loader/lkl_tables.c:939` provider in lkl_native_tables: `LKL_KABI_OPTIONAL_OFFSETS(X)`
   - `kmod/lkl_loader/lkl_tables.c:939` provider in lkl_native_tables: `LKL_KABI_OPTIONAL_OFFSETS(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: /* walk the control mbuf chain soreceive returns (IP_RECVDSTADDR/TTL); ABSENT (or no m_freem import) = no ancillary data */; declared return/signature `X(mbuf, m_len)`.
-  - Nearby error-handling evidence: `core/bridge/bridge.c:245: for (m = control; m != NULL; m = next) {`; `core/bridge/bridge.c:509: return m;`; `core/bridge/bridge.c:1415: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3656: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3657: err = lkl_win_init();`; `core/dev/dev_gpu.c:3658: if (err != 0)`; `core/dev/dev_gpu_vtest.c:106: for (m = control; m != NULL; m = next) {`; `core/dev/dev_gpu_wl.c:348: return m;`; `core/entry/keep.c:81: #define X(s, f) if (kb->s##_##f != LKL_KABI_ABSENT && kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:85: if (kb->capabilities & ~LKL_KABI_CAP_ALL) { lkl_keep.init_why_str = "kabi.capabilities"; return LKL_REJECT(1); }`; `core/net/net_sock.c:833: return KI->m_freem != NULL && KB->mbuf_m_next != LKL_KABI_ABSENT && KB->mbuf_m_data != LKL_KABI_ABSENT &&`; `core/net/net_sock.c:848: for (m = control; m != NULL; m = next) {`
+  - Nearby error-handling evidence: `core/bridge/bridge.c:245: for (m = control; m != NULL; m = next) {`; `core/bridge/bridge.c:509: return m;`; `core/bridge/bridge.c:1415: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3656: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3657: err = lkl_win_init();`; `core/dev/dev_gpu.c:3658: if (err != 0)`; `core/dev/dev_gpu_vtest.c:106: for (m = control; m != NULL; m = next) {`; `core/dev/dev_gpu_wl.c:348: return m;`; `core/entry/keep.c:81: #define X(s, f) if (kb->s##_##f != LKL_KABI_ABSENT && kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:85: if (kb->capabilities & ~LKL_KABI_CAP_ALL) { lkl_keep.init_why_str = "kabi.capabilities"; return LKL_REJECT(1); }`; `core/net/net_sock.c:841: return KI->m_freem != NULL && KB->mbuf_m_next != LKL_KABI_ABSENT && KB->mbuf_m_data != LKL_KABI_ABSENT &&`; `core/net/net_sock.c:856: for (m = control; m != NULL; m = next) {`
 
 ### `kabi.offset.mbuf.m_next`
 
@@ -3445,15 +3444,15 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/entry/keep.c:82` reader in lkl_tables_validate: `LKL_KABI_OPTIONAL_OFFSETS(X)`
   - `core/entry/keep.c:82` reader in lkl_tables_validate: `LKL_KABI_OPTIONAL_OFFSETS(X)`
   - `core/include/lkl_kabi.h:160` reader: `LKL_KABI_OPTIONAL_OFFSETS(LKL_KABI_DECL_OFF)`
-  - `core/net/net_sock.c:833` reader in ctl_available: `return KI->m_freem != NULL && KB->mbuf_m_next != LKL_KABI_ABSENT && KB->mbuf_m_data != LKL_KABI_ABSENT &&`
-  - `core/net/net_sock.c:833` reader in ctl_available: `return KI->m_freem != NULL && KB->mbuf_m_next != LKL_KABI_ABSENT && KB->mbuf_m_data != LKL_KABI_ABSENT &&`
-  - `core/net/net_sock.c:853` reader in ctl_parse_free: `next = *(void *const *)((const lkl_u8 *)m + KB->mbuf_m_next);`
-  - `core/net/net_sock.c:853` reader in ctl_parse_free: `next = *(void *const *)((const lkl_u8 *)m + KB->mbuf_m_next);`
+  - `core/net/net_sock.c:841` reader in ctl_available: `return KI->m_freem != NULL && KB->mbuf_m_next != LKL_KABI_ABSENT && KB->mbuf_m_data != LKL_KABI_ABSENT &&`
+  - `core/net/net_sock.c:841` reader in ctl_available: `return KI->m_freem != NULL && KB->mbuf_m_next != LKL_KABI_ABSENT && KB->mbuf_m_data != LKL_KABI_ABSENT &&`
+  - `core/net/net_sock.c:861` reader in ctl_parse_free: `next = *(void *const *)((const lkl_u8 *)m + KB->mbuf_m_next);`
+  - `core/net/net_sock.c:861` reader in ctl_parse_free: `next = *(void *const *)((const lkl_u8 *)m + KB->mbuf_m_next);`
   - `kmod/lkl_loader/lkl_tables.c:939` provider in lkl_native_tables: `LKL_KABI_OPTIONAL_OFFSETS(X)`
   - `kmod/lkl_loader/lkl_tables.c:939` provider in lkl_native_tables: `LKL_KABI_OPTIONAL_OFFSETS(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: /* walk the control mbuf chain soreceive returns (IP_RECVDSTADDR/TTL); ABSENT (or no m_freem import) = no ancillary data */; declared return/signature `X(mbuf, m_next)`.
-  - Nearby error-handling evidence: `core/bridge/bridge.c:251: while (d != NULL && off + 12 <= len) {`; `core/bridge/bridge.c:1415: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3656: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3657: err = lkl_win_init();`; `core/dev/dev_gpu_vtest.c:112: while (d != NULL && off + 12 <= len) {`; `core/entry/keep.c:81: #define X(s, f) if (kb->s##_##f != LKL_KABI_ABSENT && kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:85: if (kb->capabilities & ~LKL_KABI_CAP_ALL) { lkl_keep.init_why_str = "kabi.capabilities"; return LKL_REJECT(1); }`; `core/net/net_sock.c:833: return KI->m_freem != NULL && KB->mbuf_m_next != LKL_KABI_ABSENT && KB->mbuf_m_data != LKL_KABI_ABSENT &&`; `core/net/net_sock.c:854: while (d != NULL && off + 12 <= len) {`
+  - Nearby error-handling evidence: `core/bridge/bridge.c:251: while (d != NULL && off + 12 <= len) {`; `core/bridge/bridge.c:1415: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3656: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3657: err = lkl_win_init();`; `core/dev/dev_gpu_vtest.c:112: while (d != NULL && off + 12 <= len) {`; `core/entry/keep.c:81: #define X(s, f) if (kb->s##_##f != LKL_KABI_ABSENT && kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:85: if (kb->capabilities & ~LKL_KABI_CAP_ALL) { lkl_keep.init_why_str = "kabi.capabilities"; return LKL_REJECT(1); }`; `core/net/net_sock.c:841: return KI->m_freem != NULL && KB->mbuf_m_next != LKL_KABI_ABSENT && KB->mbuf_m_data != LKL_KABI_ABSENT &&`; `core/net/net_sock.c:862: while (d != NULL && off + 12 <= len) {`
 
 ### `kabi.offset.mtx.lock_object`
 
@@ -3495,8 +3494,8 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/entry/vec.c:94` reader in lkl_vec_attach: `lw = proc + kab->proc_p_mtx + kab->mtx_mtx_lock;`
   - `core/entry/vec.c:121` reader in lkl_vec_detach: `lw = proc + kab->proc_p_mtx + kab->mtx_mtx_lock;`
   - `core/entry/vec.c:121` reader in lkl_vec_detach: `lw = proc + kab->proc_p_mtx + kab->mtx_mtx_lock;`
-  - `core/host/host.c:200` reader in lkl_host_init: `kabi->vm_page_phys_addr == LKL_KABI_ABSENT || kabi->mtx_mtx_lock == LKL_KABI_ABSENT)`
-  - `core/host/host.c:200` reader in lkl_host_init: `kabi->vm_page_phys_addr == LKL_KABI_ABSENT || kabi->mtx_mtx_lock == LKL_KABI_ABSENT)`
+  - `core/host/host.c:201` reader in lkl_host_init: `kabi->vm_page_phys_addr == LKL_KABI_ABSENT || kabi->mtx_mtx_lock == LKL_KABI_ABSENT)`
+  - `core/host/host.c:201` reader in lkl_host_init: `kabi->vm_page_phys_addr == LKL_KABI_ABSENT || kabi->mtx_mtx_lock == LKL_KABI_ABSENT)`
   - `core/host/host_wait.c:43` reader in wb_lockword: `return b->mtx + host_kabi->mtx_mtx_lock;`
   - `core/host/host_wait.c:43` reader in wb_lockword: `return b->mtx + host_kabi->mtx_mtx_lock;`
   - `core/host/host_wait.c:225` reader in lkl_host_hlock_alloc: `HK(mtx_init)(l + host_kabi->mtx_mtx_lock, "lklhlock", "lklhlock", 0);`
@@ -3535,9 +3534,9 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/entry/vec.c:94: lw = proc + kab->proc_p_mtx + kab->mtx_mtx_lock;`; `core/entry/vec.c:96: lki->mtx_lock_flags_(lw, 0, "lkl", 0);`; `core/entry/vec.c:121: lw = proc + kab->proc_p_mtx + kab->mtx_mtx_lock;`; `core/entry/vec.c:123: lki->mtx_lock_flags_(lw, 0, "lkl", 0);`; `core/host/host.c:200: kabi->vm_page_phys_addr == LKL_KABI_ABSENT || kabi->mtx_mtx_lock == LKL_KABI_ABSENT)`; `core/host/host_wait.c:43: return b->mtx + host_kabi->mtx_mtx_lock;`; `core/host/host_wait.c:225: HK(mtx_init)(l + host_kabi->mtx_mtx_lock, "lklhlock", "lklhlock", 0);`; `core/host/host_wait.c:249: HK(mtx_destroy_)((char *)l + host_kabi->mtx_mtx_lock);`; `core/host/host_wait.c:272: w = *(volatile unsigned long *)(l + host_kabi->mtx_mtx_lock);`; `core/host/host_wait.c:273: if ((w & ~7ul) == (unsigned long)td) /* MTX_RECURSED|MTX_CONTESTED|MTX_DESTROYED are the low bits of the lock word */`; `core/host/host_wait.c:274: HK(mtx_unlock_flags_)(l + host_kabi->mtx_mtx_lock, 0, "lkl-hlock", 0);`; `core/host/host_wait.c:281: HK(mtx_lock_flags_)((char *)l + host_kabi->mtx_mtx_lock, 0, "lkl-hlock", 0);`; `core/host/host_wait.c:287: HK(mtx_unlock_flags_)((char *)l + host_kabi->mtx_mtx_lock, 0, "lkl-hlock", 0);`; `core/proc/proc_core.c:57: VI->mtx_init(m + VK->mtx_mtx_lock, name, NULL, 0 /* MTX_DEF */);`; `core/proc/proc_core.c:66: VI->mtx_destroy_((u8 *)m + VK->mtx_mtx_lock);`; `core/proc/proc_core.c:73: VI->mtx_lock_flags_((u8 *)proc_g.lock + VK->mtx_mtx_lock, 0, "lkl", 0);`; `core/proc/proc_core.c:79: VI->mtx_unlock_flags_((u8 *)proc_g.lock + VK->mtx_mtx_lock, 0, "lkl", 0);`; `core/proc/proc_core.c:82: /* Profiler (ps5_prof.c, `ps5: ept`): a lock-protected, lock-free-per-field look at every live endpoint thread. The run state is one plain load of the BSD thread (the thread may exit`; `core/proc/proc_core.c:141: VI->mtx_lock_flags_((u8 *)proc_g.wait_mtx + VK->mtx_mtx_lock, 0, "lkl", 0);`; `core/proc/proc_core.c:143: VI->mtx_unlock_flags_((u8 *)proc_g.wait_mtx + VK->mtx_mtx_lock, 0, "lkl", 0);`; `core/proc/proc_internal.h:266: return (u8 *)FLDPTR(td, VK->thread_td_lock) + VK->mtx_mtx_lock;`; `core/proc/proc_spawn.c:496: wm = (u8 *)proc_g.wait_mtx + VK->mtx_mtx_lock;`; `core/vec/vec_internal.h:166: /* Mutex words of the proc / sigacts locks (the imports take lock-word pointers). */`; `core/vec/vec_internal.h:167: static inline void *vec_proc_lock(void *proc) { return (u8 *)proc + VK->proc_p_mtx + VK->mtx_mtx_lock; }`; `core/vec/vec_internal.h:168: static inline void *vec_ps_lock(void *ps) { return (u8 *)ps + VK->sigacts_ps_mtx + VK->mtx_mtx_lock; }`
+  - Nearby source evidence: `core/entry/vec.c:94: lw = proc + kab->proc_p_mtx + kab->mtx_mtx_lock;`; `core/entry/vec.c:96: lki->mtx_lock_flags_(lw, 0, "lkl", 0);`; `core/entry/vec.c:121: lw = proc + kab->proc_p_mtx + kab->mtx_mtx_lock;`; `core/entry/vec.c:123: lki->mtx_lock_flags_(lw, 0, "lkl", 0);`; `core/host/host.c:201: kabi->vm_page_phys_addr == LKL_KABI_ABSENT || kabi->mtx_mtx_lock == LKL_KABI_ABSENT)`; `core/host/host_wait.c:43: return b->mtx + host_kabi->mtx_mtx_lock;`; `core/host/host_wait.c:225: HK(mtx_init)(l + host_kabi->mtx_mtx_lock, "lklhlock", "lklhlock", 0);`; `core/host/host_wait.c:249: HK(mtx_destroy_)((char *)l + host_kabi->mtx_mtx_lock);`; `core/host/host_wait.c:272: w = *(volatile unsigned long *)(l + host_kabi->mtx_mtx_lock);`; `core/host/host_wait.c:273: if ((w & ~7ul) == (unsigned long)td) /* MTX_RECURSED|MTX_CONTESTED|MTX_DESTROYED are the low bits of the lock word */`; `core/host/host_wait.c:274: HK(mtx_unlock_flags_)(l + host_kabi->mtx_mtx_lock, 0, "lkl-hlock", 0);`; `core/host/host_wait.c:281: HK(mtx_lock_flags_)((char *)l + host_kabi->mtx_mtx_lock, 0, "lkl-hlock", 0);`; `core/host/host_wait.c:287: HK(mtx_unlock_flags_)((char *)l + host_kabi->mtx_mtx_lock, 0, "lkl-hlock", 0);`; `core/proc/proc_core.c:57: VI->mtx_init(m + VK->mtx_mtx_lock, name, NULL, 0 /* MTX_DEF */);`; `core/proc/proc_core.c:66: VI->mtx_destroy_((u8 *)m + VK->mtx_mtx_lock);`; `core/proc/proc_core.c:73: VI->mtx_lock_flags_((u8 *)proc_g.lock + VK->mtx_mtx_lock, 0, "lkl", 0);`; `core/proc/proc_core.c:79: VI->mtx_unlock_flags_((u8 *)proc_g.lock + VK->mtx_mtx_lock, 0, "lkl", 0);`; `core/proc/proc_core.c:82: /* Profiler (ps5_prof.c, `ps5: ept`): a lock-protected, lock-free-per-field look at every live endpoint thread. The run state is one plain load of the BSD thread (the thread may exit`; `core/proc/proc_core.c:141: VI->mtx_lock_flags_((u8 *)proc_g.wait_mtx + VK->mtx_mtx_lock, 0, "lkl", 0);`; `core/proc/proc_core.c:143: VI->mtx_unlock_flags_((u8 *)proc_g.wait_mtx + VK->mtx_mtx_lock, 0, "lkl", 0);`; `core/proc/proc_internal.h:266: return (u8 *)FLDPTR(td, VK->thread_td_lock) + VK->mtx_mtx_lock;`; `core/proc/proc_spawn.c:496: wm = (u8 *)proc_g.wait_mtx + VK->mtx_mtx_lock;`; `core/vec/vec_internal.h:166: /* Mutex words of the proc / sigacts locks (the imports take lock-word pointers). */`; `core/vec/vec_internal.h:167: static inline void *vec_proc_lock(void *proc) { return (u8 *)proc + VK->proc_p_mtx + VK->mtx_mtx_lock; }`; `core/vec/vec_internal.h:168: static inline void *vec_ps_lock(void *ps) { return (u8 *)ps + VK->sigacts_ps_mtx + VK->mtx_mtx_lock; }`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `X(mtx, mtx_lock)`.
-  - Nearby error-handling evidence: `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/entry/vec.c:93: return LKL_REJECT(2);`; `core/entry/vec.c:120: return LKL_REJECT(2);`; `core/host/host.c:201: return LKL_EINVAL;`; `core/host/host.c:202: if (cfg != NULL && cfg->one_cpu_plus1 != 0) {`; `core/host/host.c:203: if (ki->cpuset_setthread == NULL)`; `core/host/host_wait.c:43: return b->mtx + host_kabi->mtx_mtx_lock;`; `core/host/host_wait.c:224: if (l != NULL) {`; `core/host/host_wait.c:227: void *none = NULL;`; `core/host/host_wait.c:270: if (l == NULL)`; `core/proc/proc_core.c:54: return NULL;`; `core/proc/proc_core.c:57: VI->mtx_init(m + VK->mtx_mtx_lock, name, NULL, 0 /* MTX_DEF */);`; `core/proc/proc_core.c:58: return m;`; `core/proc/proc_core.c:64: if (m == NULL)`; `core/proc/proc_core.c:65: return;`; `core/proc/proc_core.c:139: if (proc_g.wait_mtx == NULL)`; `core/proc/proc_core.c:140: return;`; `core/proc/proc_internal.h:266: return (u8 *)FLDPTR(td, VK->thread_td_lock) + VK->mtx_mtx_lock;`; `core/proc/proc_spawn.c:494: if (!proc_g.ready || proc_g.launcher == NULL)`; `core/proc/proc_spawn.c:495: return LKL_ENXIO;`; `core/proc/proc_spawn.c:499: return LKL_ENXIO;`; `core/vec/vec_internal.h:167: static inline void *vec_proc_lock(void *proc) { return (u8 *)proc + VK->proc_p_mtx + VK->mtx_mtx_lock; }`; `core/vec/vec_internal.h:168: static inline void *vec_ps_lock(void *ps) { return (u8 *)ps + VK->sigacts_ps_mtx + VK->mtx_mtx_lock; }`
+  - Nearby error-handling evidence: `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/entry/vec.c:93: return LKL_REJECT(2);`; `core/entry/vec.c:120: return LKL_REJECT(2);`; `core/host/host.c:202: return LKL_EINVAL;`; `core/host/host.c:203: if (cfg != NULL && cfg->one_cpu_plus1 != 0) {`; `core/host/host.c:204: if (ki->cpuset_setthread == NULL)`; `core/host/host_wait.c:43: return b->mtx + host_kabi->mtx_mtx_lock;`; `core/host/host_wait.c:224: if (l != NULL) {`; `core/host/host_wait.c:227: void *none = NULL;`; `core/host/host_wait.c:270: if (l == NULL)`; `core/proc/proc_core.c:54: return NULL;`; `core/proc/proc_core.c:57: VI->mtx_init(m + VK->mtx_mtx_lock, name, NULL, 0 /* MTX_DEF */);`; `core/proc/proc_core.c:58: return m;`; `core/proc/proc_core.c:64: if (m == NULL)`; `core/proc/proc_core.c:65: return;`; `core/proc/proc_core.c:139: if (proc_g.wait_mtx == NULL)`; `core/proc/proc_core.c:140: return;`; `core/proc/proc_internal.h:266: return (u8 *)FLDPTR(td, VK->thread_td_lock) + VK->mtx_mtx_lock;`; `core/proc/proc_spawn.c:494: if (!proc_g.ready || proc_g.launcher == NULL)`; `core/proc/proc_spawn.c:495: return LKL_ENXIO;`; `core/proc/proc_spawn.c:499: return LKL_ENXIO;`; `core/vec/vec_internal.h:167: static inline void *vec_proc_lock(void *proc) { return (u8 *)proc + VK->proc_p_mtx + VK->mtx_mtx_lock; }`; `core/vec/vec_internal.h:168: static inline void *vec_ps_lock(void *ps) { return (u8 *)ps + VK->sigacts_ps_mtx + VK->mtx_mtx_lock; }`
 
 ### `kabi.offset.pcb.pcb_flags`
 
@@ -3702,8 +3701,8 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/dev/dev_env.c:115` reader in lkl_dev_init: `dev_pc_curthread_off = kabi->pcpu_pc_curthread;`
   - `core/entry/keep.c:75` reader in lkl_tables_validate: `LKL_KABI_OFFSETS(X)`
   - `core/entry/keep.c:75` reader in lkl_tables_validate: `LKL_KABI_OFFSETS(X)`
-  - `core/host/host.c:215` reader in lkl_host_init: `host_pc_curthread_off = kabi->pcpu_pc_curthread;`
-  - `core/host/host.c:215` reader in lkl_host_init: `host_pc_curthread_off = kabi->pcpu_pc_curthread;`
+  - `core/host/host.c:216` reader in lkl_host_init: `host_pc_curthread_off = kabi->pcpu_pc_curthread;`
+  - `core/host/host.c:216` reader in lkl_host_init: `host_pc_curthread_off = kabi->pcpu_pc_curthread;`
   - `core/include/lkl_kabi.h:159` reader: `LKL_KABI_OFFSETS(LKL_KABI_DECL_OFF)`
   - `core/vec/vec_internal.h:57` reader in vec_curthread: `__asm__ volatile("movq %%gs:(%1), %0" : "=r"(td) : "r"((unsigned long)VK->pcpu_pc_curthread));`
   - `core/vec/vec_internal.h:57` reader in vec_curthread: `__asm__ volatile("movq %%gs:(%1), %0" : "=r"(td) : "r"((unsigned long)VK->pcpu_pc_curthread));`
@@ -3711,7 +3710,7 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `X(pcpu, pc_curthread)`.
-  - Nearby error-handling evidence: `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/host/host.c:212: host_cfg.task_stack_pages = cfg != NULL ? cfg->task_stack_pages : 0;`; `core/host/host.c:213: host_cfg.one_cpu_plus1 = cfg != NULL ? cfg->one_cpu_plus1 : 0;`; `core/vec/vec_internal.h:58: return td;`
+  - Nearby error-handling evidence: `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/host/host.c:213: host_cfg.task_stack_pages = cfg != NULL ? cfg->task_stack_pages : 0;`; `core/host/host.c:214: host_cfg.one_cpu_plus1 = cfg != NULL ? cfg->one_cpu_plus1 : 0;`; `core/vec/vec_internal.h:58: return td;`
 
 ### `kabi.offset.pmap.pm_stats`
 
@@ -3762,13 +3761,13 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/proc/proc_start.c:384` reader in ep_start: `u8 *comm = (u8 *)proc + VK->proc_p_comm;`
   - `core/proc/proc_thread.c:81` reader in bsd_thread_create: `const u8 *comm = (const u8 *)p + k->proc_p_comm;`
   - `core/proc/proc_thread.c:81` reader in bsd_thread_create: `const u8 *comm = (const u8 *)p + k->proc_p_comm;`
-  - `core/proc/proc_thread.c:216` reader in proc_new_thread: `const u8 *comm = (const u8 *)TD_PROC(td) + VK->proc_p_comm;`
-  - `core/proc/proc_thread.c:216` reader in proc_new_thread: `const u8 *comm = (const u8 *)TD_PROC(td) + VK->proc_p_comm;`
+  - `core/proc/proc_thread.c:218` reader in proc_new_thread: `const u8 *comm = (const u8 *)TD_PROC(td) + VK->proc_p_comm;`
+  - `core/proc/proc_thread.c:218` reader in proc_new_thread: `const u8 *comm = (const u8 *)TD_PROC(td) + VK->proc_p_comm;`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `X(proc, p_comm)`.
-  - Nearby error-handling evidence: `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/proc/proc_fork.c:16: int pid = 0, err, r;`; `core/proc/proc_thread.c:218: int r, err, registered = 0;`
+  - Nearby error-handling evidence: `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/proc/proc_fork.c:16: int pid = 0, err, r;`; `core/proc/proc_thread.c:220: int r, err, registered = 0;`
 
 ### `kabi.offset.proc.p_emuldata`
 
@@ -3806,8 +3805,8 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/entry/keep.c:75` reader in lkl_tables_validate: `LKL_KABI_OFFSETS(X)`
   - `core/entry/keep.c:75` reader in lkl_tables_validate: `LKL_KABI_OFFSETS(X)`
   - `core/include/lkl_kabi.h:159` reader: `LKL_KABI_OFFSETS(LKL_KABI_DECL_OFF)`
-  - `core/proc/proc_core.c:1311` reader in proc_dead_sweep: `if ((FLD32(pr->proc, VK->proc_p_flag) & VEC_BSD_P_WEXIT) == 0) {`
-  - `core/proc/proc_core.c:1311` reader in proc_dead_sweep: `if ((FLD32(pr->proc, VK->proc_p_flag) & VEC_BSD_P_WEXIT) == 0) {`
+  - `core/proc/proc_core.c:1313` reader in proc_dead_sweep: `if ((FLD32(pr->proc, VK->proc_p_flag) & VEC_BSD_P_WEXIT) == 0) {`
+  - `core/proc/proc_core.c:1313` reader in proc_dead_sweep: `if ((FLD32(pr->proc, VK->proc_p_flag) & VEC_BSD_P_WEXIT) == 0) {`
   - `core/proc/proc_thread.c:78` writer in bsd_thread_create: `FLD32(p, k->proc_p_flag) |= k->k_P_HADTHREADS;`
   - `core/proc/proc_thread.c:78` writer in bsd_thread_create: `FLD32(p, k->proc_p_flag) |= k->k_P_HADTHREADS;`
   - `core/vec/vec_dispatch.c:425` reader in vec_send_kick: `if ((FLD32(proc, VK->proc_p_flag) & VEC_BSD_P_WEXIT) == 0)`
@@ -3819,7 +3818,7 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1309: /* pr (and so the process) stays valid under g.lock: the reaper unlinks it under the lock before the zombie is freed. */`; `core/proc/proc_core.c:1312: /* The signalled thread comes from the PROCESS's own thread list, read under the process lock the signal needs: it is a live thread of exactly this process. The endpoint's`; `core/proc/proc_core.c:1314: * and may have reused for another process's thread; the PS5 adapter refuses such a call ("tdsignal refused: proc lock not held by curthread", K glmark2 teardown, 9 times)`; `core/vec/vec_dispatch.c:422: VI->mtx_lock_flags_(vec_proc_lock(proc), 0, "lkl", 0);`; `core/vec/vec_dispatch.c:427: VI->mtx_unlock_flags_(vec_proc_lock(proc), 0, "lkl", 0);`
+  - Nearby source evidence: `core/proc/proc_core.c:1311: /* pr (and so the process) stays valid under g.lock: the reaper unlinks it under the lock before the zombie is freed. */`; `core/proc/proc_core.c:1314: /* The signalled thread comes from the PROCESS's own thread list, read under the process lock the signal needs: it is a live thread of exactly this process. The endpoint's`; `core/proc/proc_core.c:1316: * and may have reused for another process's thread; the PS5 adapter refuses such a call ("tdsignal refused: proc lock not held by curthread", K glmark2 teardown, 9 times)`; `core/vec/vec_dispatch.c:422: VI->mtx_lock_flags_(vec_proc_lock(proc), 0, "lkl", 0);`; `core/vec/vec_dispatch.c:427: VI->mtx_unlock_flags_(vec_proc_lock(proc), 0, "lkl", 0);`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `X(proc, p_flag)`.
   - Nearby error-handling evidence: `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/vec/vec_internal.h:190: return (FLD32(TD_PROC(td), VK->proc_p_flag) &`; `core/vec/vec_internal.h:196: return vec_kill_pending(td) || (FLD32(TD_PROC(td), VK->proc_p_flag) & VEC_BSD_P_SINGLE_EXIT) != 0;`
 
@@ -3931,14 +3930,14 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/include/lkl_kabi.h:159` reader: `LKL_KABI_OFFSETS(LKL_KABI_DECL_OFF)`
   - `core/proc/proc_core.c:681` reader in do_fork: `void *ps = FLDPTR(kproc, VK->proc_p_sigacts);`
   - `core/proc/proc_core.c:681` reader in do_fork: `void *ps = FLDPTR(kproc, VK->proc_p_sigacts);`
-  - `core/proc/proc_core.c:1446` reader in lkl_proc_init: `ps = FLDPTR(kproc, VK->proc_p_sigacts);`
-  - `core/proc/proc_core.c:1446` reader in lkl_proc_init: `ps = FLDPTR(kproc, VK->proc_p_sigacts);`
+  - `core/proc/proc_core.c:1448` reader in lkl_proc_init: `ps = FLDPTR(kproc, VK->proc_p_sigacts);`
+  - `core/proc/proc_core.c:1448` reader in lkl_proc_init: `ps = FLDPTR(kproc, VK->proc_p_sigacts);`
   - `core/vec/vec_sig.c:46` reader in lkl_sv_sendsig: `void *ps = FLDPTR(proc, VK->proc_p_sigacts);`
   - `core/vec/vec_sig.c:46` reader in lkl_sv_sendsig: `void *ps = FLDPTR(proc, VK->proc_p_sigacts);`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:679: * again under the lock right before every fork, and a recurrence is logged (once per BOOT: PST). */`; `core/proc/proc_core.c:684: VI->mtx_lock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `core/proc/proc_core.c:1447: VI->mtx_lock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `core/proc/proc_core.c:1449: VI->mtx_unlock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`
+  - Nearby source evidence: `core/proc/proc_core.c:679: * again under the lock right before every fork, and a recurrence is logged (once per BOOT: PST). */`; `core/proc/proc_core.c:684: VI->mtx_lock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `core/proc/proc_core.c:1449: VI->mtx_lock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `core/proc/proc_core.c:1451: VI->mtx_unlock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `X(proc, p_sigacts)`.
   - Nearby error-handling evidence: `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`
 
@@ -4023,16 +4022,16 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/include/lkl_kabi.h:159` reader: `LKL_KABI_OFFSETS(LKL_KABI_DECL_OFF)`
   - `core/proc/proc_core.c:714` reader in do_fork: `td2 = FLDPTR(p2, VK->proc_p_threads); /* TAILQ_FIRST(&p->p_threads) */`
   - `core/proc/proc_core.c:714` reader in do_fork: `td2 = FLDPTR(p2, VK->proc_p_threads); /* TAILQ_FIRST(&p->p_threads) */`
-  - `core/proc/proc_core.c:1316` reader in proc_dead_sweep: `void *td = FLDPTR(pr->proc, VK->proc_p_threads); /* TAILQ_FIRST(&p->p_threads) */`
-  - `core/proc/proc_core.c:1316` reader in proc_dead_sweep: `void *td = FLDPTR(pr->proc, VK->proc_p_threads); /* TAILQ_FIRST(&p->p_threads) */`
-  - `core/proc/proc_core.c:1385` reader in lkl_proc_init: `if (VK->sizeof_fork_req == 0 || VK->proc_p_threads == LKL_KABI_ABSENT)`
-  - `core/proc/proc_core.c:1385` reader in lkl_proc_init: `if (VK->sizeof_fork_req == 0 || VK->proc_p_threads == LKL_KABI_ABSENT)`
+  - `core/proc/proc_core.c:1318` reader in proc_dead_sweep: `void *td = FLDPTR(pr->proc, VK->proc_p_threads); /* TAILQ_FIRST(&p->p_threads) */`
+  - `core/proc/proc_core.c:1318` reader in proc_dead_sweep: `void *td = FLDPTR(pr->proc, VK->proc_p_threads); /* TAILQ_FIRST(&p->p_threads) */`
+  - `core/proc/proc_core.c:1387` reader in lkl_proc_init: `if (VK->sizeof_fork_req == 0 || VK->proc_p_threads == LKL_KABI_ABSENT)`
+  - `core/proc/proc_core.c:1387` reader in lkl_proc_init: `if (VK->sizeof_fork_req == 0 || VK->proc_p_threads == LKL_KABI_ABSENT)`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:1314: * and may have reused for another process's thread; the PS5 adapter refuses such a call ("tdsignal refused: proc lock not held by curthread", K glmark2 teardown, 9 times)`
+  - Nearby source evidence: `core/proc/proc_core.c:1316: * and may have reused for another process's thread; the PS5 adapter refuses such a call ("tdsignal refused: proc lock not held by curthread", K glmark2 teardown, 9 times)`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `X(proc, p_threads)`.
-  - Nearby error-handling evidence: `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/proc/proc_core.c:715: if (lkl_host_born_hook != NULL)`; `core/proc/proc_core.c:717: if (proc_g.cred != NULL)`; `core/proc/proc_core.c:1318: if (td != NULL) {`; `core/proc/proc_core.c:1319: if (lkl_host_pri_hook != NULL)`; `core/proc/proc_core.c:1382: return LKL_EINVAL;`; `core/proc/proc_core.c:1384: return LKL_EALREADY;`; `core/proc/proc_core.c:1386: return LKL_EINVAL;`; `core/proc/proc_core.c:1388: return LKL_ENOSYS; /* the loader did not bind the K2 imports (see KPI doc section 1) */`
+  - Nearby error-handling evidence: `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/proc/proc_core.c:715: if (lkl_host_born_hook != NULL)`; `core/proc/proc_core.c:717: if (proc_g.cred != NULL)`; `core/proc/proc_core.c:1320: if (td != NULL) {`; `core/proc/proc_core.c:1321: if (lkl_host_pri_hook != NULL)`; `core/proc/proc_core.c:1384: return LKL_EINVAL;`; `core/proc/proc_core.c:1386: return LKL_EALREADY;`; `core/proc/proc_core.c:1388: return LKL_EINVAL;`; `core/proc/proc_core.c:1390: return LKL_ENOSYS; /* the loader did not bind the K2 imports (see KPI doc section 1) */`
 
 ### `kabi.offset.proc.p_ucred`
 
@@ -4168,12 +4167,12 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/proc/proc_core.c:685` reader in do_fork: `f = FLD32(ps, VK->sigacts_ps_flag);`
   - `core/proc/proc_core.c:686` writer in do_fork: `FLD32(ps, VK->sigacts_ps_flag) = f & ~(VK->k_PS_NOCLDWAIT | VEC_BSD_PS_CLDSIGIGN);`
   - `core/proc/proc_core.c:686` writer in do_fork: `FLD32(ps, VK->sigacts_ps_flag) = f & ~(VK->k_PS_NOCLDWAIT | VEC_BSD_PS_CLDSIGIGN);`
-  - `core/proc/proc_core.c:1448` writer in lkl_proc_init: `FLD32(ps, VK->sigacts_ps_flag) &= ~(VK->k_PS_NOCLDWAIT | VEC_BSD_PS_CLDSIGIGN); /* 10.60 exit1 (raw 0xbd8a6d) reparents on either bit: console 2026-11-20, a child of the kproc was reparented to init and lingered */`
-  - `core/proc/proc_core.c:1448` writer in lkl_proc_init: `FLD32(ps, VK->sigacts_ps_flag) &= ~(VK->k_PS_NOCLDWAIT | VEC_BSD_PS_CLDSIGIGN); /* 10.60 exit1 (raw 0xbd8a6d) reparents on either bit: console 2026-11-20, a child of the kproc was reparented to init and lingered */`
+  - `core/proc/proc_core.c:1450` writer in lkl_proc_init: `FLD32(ps, VK->sigacts_ps_flag) &= ~(VK->k_PS_NOCLDWAIT | VEC_BSD_PS_CLDSIGIGN); /* 10.60 exit1 (raw 0xbd8a6d) reparents on either bit: console 2026-11-20, a child of the kproc was reparented to init and lingered */`
+  - `core/proc/proc_core.c:1450` writer in lkl_proc_init: `FLD32(ps, VK->sigacts_ps_flag) &= ~(VK->k_PS_NOCLDWAIT | VEC_BSD_PS_CLDSIGIGN); /* 10.60 exit1 (raw 0xbd8a6d) reparents on either bit: console 2026-11-20, a child of the kproc was reparented to init and lingered */`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:684: VI->mtx_lock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `core/proc/proc_core.c:687: VI->mtx_unlock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `core/proc/proc_core.c:1447: VI->mtx_lock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `core/proc/proc_core.c:1449: VI->mtx_unlock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`
+  - Nearby source evidence: `core/proc/proc_core.c:684: VI->mtx_lock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `core/proc/proc_core.c:687: VI->mtx_unlock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `core/proc/proc_core.c:1449: VI->mtx_lock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `core/proc/proc_core.c:1451: VI->mtx_unlock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `X(sigacts, ps_flag)`.
   - Nearby error-handling evidence: `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`
 
@@ -4753,16 +4752,16 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/include/lkl_kabi.h:159` reader: `LKL_KABI_OFFSETS(LKL_KABI_DECL_OFF)`
   - `core/proc/proc_core.c:723` writer in do_fork: `FLDPTR(td2, VK->thread_td_emuldata) = &ep->kt;`
   - `core/proc/proc_core.c:723` writer in do_fork: `FLDPTR(td2, VK->thread_td_emuldata) = &ep->kt;`
-  - `core/proc/proc_core.c:1080` writer in proc_thread_detach: `FLDPTR(td, VK->thread_td_emuldata) = NULL;`
-  - `core/proc/proc_core.c:1080` writer in proc_thread_detach: `FLDPTR(td, VK->thread_td_emuldata) = NULL;`
+  - `core/proc/proc_core.c:1082` writer in proc_thread_detach: `FLDPTR(td, VK->thread_td_emuldata) = NULL;`
+  - `core/proc/proc_core.c:1082` writer in proc_thread_detach: `FLDPTR(td, VK->thread_td_emuldata) = NULL;`
   - `core/proc/proc_exit.c:73` writer in endpoint_exit: `FLDPTR(td, VK->thread_td_emuldata) = NULL;`
   - `core/proc/proc_exit.c:73` writer in endpoint_exit: `FLDPTR(td, VK->thread_td_emuldata) = NULL;`
   - `core/proc/proc_start.c:462` writer in lkl_endpoint_start: `FLDPTR(td, VK->thread_td_emuldata) = NULL;`
   - `core/proc/proc_start.c:462` writer in lkl_endpoint_start: `FLDPTR(td, VK->thread_td_emuldata) = NULL;`
   - `core/proc/proc_thread.c:69` writer in bsd_thread_create: `FLDPTR(newtd, k->thread_td_emuldata) = &ep->kt;`
   - `core/proc/proc_thread.c:69` writer in bsd_thread_create: `FLDPTR(newtd, k->thread_td_emuldata) = &ep->kt;`
-  - `core/proc/proc_thread.c:196` writer in lkl_thread_start: `FLDPTR(td, VK->thread_td_emuldata) = NULL;`
-  - `core/proc/proc_thread.c:196` writer in lkl_thread_start: `FLDPTR(td, VK->thread_td_emuldata) = NULL;`
+  - `core/proc/proc_thread.c:198` writer in lkl_thread_start: `FLDPTR(td, VK->thread_td_emuldata) = NULL;`
+  - `core/proc/proc_thread.c:198` writer in lkl_thread_start: `FLDPTR(td, VK->thread_td_emuldata) = NULL;`
   - `core/vec/vec_dispatch.c:376` reader in vec_ktask_of: `kt = (struct lkl_ktask *)FLDPTR(td, VK->thread_td_emuldata);`
   - `core/vec/vec_dispatch.c:376` reader in vec_ktask_of: `kt = (struct lkl_ktask *)FLDPTR(td, VK->thread_td_emuldata);`
   - `core/vec/vec_dispatch.c:411` writer in leave_dead: `FLDPTR(td, VK->thread_td_emuldata) = NULL; /* the struct thread is recycled: leave no pointer into the endpoint behind */`
@@ -4771,7 +4770,7 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `X(thread, td_emuldata)`.
-  - Nearby error-handling evidence: `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/proc/proc_core.c:1080: FLDPTR(td, VK->thread_td_emuldata) = NULL;`; `core/proc/proc_core.c:1081: ep->kt.handle = NULL; /* ep->handle stays for the adopter; the vec layer sees no task */`; `core/proc/proc_exit.c:73: FLDPTR(td, VK->thread_td_emuldata) = NULL;`; `core/proc/proc_exit.c:74: ep->kt.handle = NULL;`; `core/proc/proc_start.c:462: FLDPTR(td, VK->thread_td_emuldata) = NULL;`; `core/proc/proc_start.c:464: ep->error = err;`; `core/proc/proc_thread.c:196: FLDPTR(td, VK->thread_td_emuldata) = NULL;`; `core/proc/proc_thread.c:198: ep->error = err;`; `core/vec/vec_dispatch.c:374: if (td == NULL)`; `core/vec/vec_dispatch.c:375: return NULL;`; `core/vec/vec_dispatch.c:377: if (kt == NULL || kt == KT_TOMB || !kt_registered(kt))`; `core/vec/vec_dispatch.c:378: return NULL; /* stale / foreign pointer: never dereferenced */`; `core/vec/vec_dispatch.c:379: return kt->td == td ? kt : NULL;`; `core/vec/vec_dispatch.c:411: FLDPTR(td, VK->thread_td_emuldata) = NULL; /* the struct thread is recycled: leave no pointer into the endpoint behind */`; `core/vec/vec_dispatch.c:412: VI->exit1(td, 0, LKL_VEC_SIGKILL); /* does not return */`
+  - Nearby error-handling evidence: `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/proc/proc_core.c:1082: FLDPTR(td, VK->thread_td_emuldata) = NULL;`; `core/proc/proc_core.c:1083: ep->kt.handle = NULL; /* ep->handle stays for the adopter; the vec layer sees no task */`; `core/proc/proc_exit.c:73: FLDPTR(td, VK->thread_td_emuldata) = NULL;`; `core/proc/proc_exit.c:74: ep->kt.handle = NULL;`; `core/proc/proc_start.c:462: FLDPTR(td, VK->thread_td_emuldata) = NULL;`; `core/proc/proc_start.c:464: ep->error = err;`; `core/proc/proc_thread.c:198: FLDPTR(td, VK->thread_td_emuldata) = NULL;`; `core/proc/proc_thread.c:200: ep->error = err;`; `core/vec/vec_dispatch.c:374: if (td == NULL)`; `core/vec/vec_dispatch.c:375: return NULL;`; `core/vec/vec_dispatch.c:377: if (kt == NULL || kt == KT_TOMB || !kt_registered(kt))`; `core/vec/vec_dispatch.c:378: return NULL; /* stale / foreign pointer: never dereferenced */`; `core/vec/vec_dispatch.c:379: return kt->td == td ? kt : NULL;`; `core/vec/vec_dispatch.c:411: FLDPTR(td, VK->thread_td_emuldata) = NULL; /* the struct thread is recycled: leave no pointer into the endpoint behind */`; `core/vec/vec_dispatch.c:412: VI->exit1(td, 0, LKL_VEC_SIGKILL); /* does not return */`
 
 ### `kabi.offset.thread.td_endcopy`
 
@@ -4862,21 +4861,21 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Source call/access/provider sites:
   - `core/entry/keep.c:75` reader in lkl_tables_validate: `LKL_KABI_OFFSETS(X)`
   - `core/entry/keep.c:75` reader in lkl_tables_validate: `LKL_KABI_OFFSETS(X)`
-  - `core/host/host.c:198` reader in lkl_host_init: `kabi->thread_td_kstack == LKL_KABI_ABSENT ||`
-  - `core/host/host.c:198` reader in lkl_host_init: `kabi->thread_td_kstack == LKL_KABI_ABSENT ||`
+  - `core/host/host.c:199` reader in lkl_host_init: `kabi->thread_td_kstack == LKL_KABI_ABSENT ||`
+  - `core/host/host.c:199` reader in lkl_host_init: `kabi->thread_td_kstack == LKL_KABI_ABSENT ||`
   - `core/host/host_thread.c:182` reader in stack_paint_self: `unsigned long base = *(u64 *)(td + host_kabi->thread_td_kstack);`
   - `core/host/host_thread.c:182` reader in stack_paint_self: `unsigned long base = *(u64 *)(td + host_kabi->thread_td_kstack);`
   - `core/host/host_thread.c:281` reader in lkl_host_thread_stack_scan: `kstack = H_LOAD((volatile unsigned long *)((char *)td + host_kabi->thread_td_kstack));`
   - `core/host/host_thread.c:281` reader in lkl_host_thread_stack_scan: `kstack = H_LOAD((volatile unsigned long *)((char *)td + host_kabi->thread_td_kstack));`
-  - `core/host/host_thread.c:585` reader in host_op_thread_stack: `kstack = *(u64 *)(td + host_kabi->thread_td_kstack);`
-  - `core/host/host_thread.c:585` reader in host_op_thread_stack: `kstack = *(u64 *)(td + host_kabi->thread_td_kstack);`
+  - `core/host/host_thread.c:587` reader in host_op_thread_stack: `kstack = *(u64 *)(td + host_kabi->thread_td_kstack);`
+  - `core/host/host_thread.c:587` reader in host_op_thread_stack: `kstack = *(u64 *)(td + host_kabi->thread_td_kstack);`
   - `core/include/lkl_kabi.h:159` reader: `LKL_KABI_OFFSETS(LKL_KABI_DECL_OFF)`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/host/host.c:200: kabi->vm_page_phys_addr == LKL_KABI_ABSENT || kabi->mtx_mtx_lock == LKL_KABI_ABSENT)`
+  - Nearby source evidence: `core/host/host.c:201: kabi->vm_page_phys_addr == LKL_KABI_ABSENT || kabi->mtx_mtx_lock == LKL_KABI_ABSENT)`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `X(thread, td_kstack)`.
-  - Nearby error-handling evidence: `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/host/host.c:196: return LKL_ENOSYS;`; `core/host/host.c:201: return LKL_EINVAL;`; `core/host/host_thread.c:279: return 0;`; `core/host/host_thread.c:284: return 0;`; `core/host/host_thread.c:582: return (void *)r->stack_base;`; `core/host/host_thread.c:588: return NULL;`
+  - Nearby error-handling evidence: `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/host/host.c:197: return LKL_ENOSYS;`; `core/host/host.c:202: return LKL_EINVAL;`; `core/host/host_thread.c:279: return 0;`; `core/host/host_thread.c:284: return 0;`; `core/host/host_thread.c:584: return (void *)r->stack_base;`; `core/host/host_thread.c:590: return NULL;`
 
 ### `kabi.offset.thread.td_kstack_pages`
 
@@ -4891,21 +4890,21 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Source call/access/provider sites:
   - `core/entry/keep.c:75` reader in lkl_tables_validate: `LKL_KABI_OFFSETS(X)`
   - `core/entry/keep.c:75` reader in lkl_tables_validate: `LKL_KABI_OFFSETS(X)`
-  - `core/host/host.c:199` reader in lkl_host_init: `kabi->thread_td_kstack_pages == LKL_KABI_ABSENT ||`
-  - `core/host/host.c:199` reader in lkl_host_init: `kabi->thread_td_kstack_pages == LKL_KABI_ABSENT ||`
+  - `core/host/host.c:200` reader in lkl_host_init: `kabi->thread_td_kstack_pages == LKL_KABI_ABSENT ||`
+  - `core/host/host.c:200` reader in lkl_host_init: `kabi->thread_td_kstack_pages == LKL_KABI_ABSENT ||`
   - `core/host/host_thread.c:183` reader in stack_paint_self: `int pages = *(int *)(td + host_kabi->thread_td_kstack_pages);`
   - `core/host/host_thread.c:183` reader in stack_paint_self: `int pages = *(int *)(td + host_kabi->thread_td_kstack_pages);`
   - `core/host/host_thread.c:282` reader in lkl_host_thread_stack_scan: `pages = H_LOAD((volatile u32 *)((char *)td + host_kabi->thread_td_kstack_pages));`
   - `core/host/host_thread.c:282` reader in lkl_host_thread_stack_scan: `pages = H_LOAD((volatile u32 *)((char *)td + host_kabi->thread_td_kstack_pages));`
-  - `core/host/host_thread.c:586` reader in host_op_thread_stack: `pages = *(int *)(td + host_kabi->thread_td_kstack_pages);`
-  - `core/host/host_thread.c:586` reader in host_op_thread_stack: `pages = *(int *)(td + host_kabi->thread_td_kstack_pages);`
+  - `core/host/host_thread.c:588` reader in host_op_thread_stack: `pages = *(int *)(td + host_kabi->thread_td_kstack_pages);`
+  - `core/host/host_thread.c:588` reader in host_op_thread_stack: `pages = *(int *)(td + host_kabi->thread_td_kstack_pages);`
   - `core/include/lkl_kabi.h:159` reader: `LKL_KABI_OFFSETS(LKL_KABI_DECL_OFF)`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/host/host.c:200: kabi->vm_page_phys_addr == LKL_KABI_ABSENT || kabi->mtx_mtx_lock == LKL_KABI_ABSENT)`
+  - Nearby source evidence: `core/host/host.c:201: kabi->vm_page_phys_addr == LKL_KABI_ABSENT || kabi->mtx_mtx_lock == LKL_KABI_ABSENT)`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `X(thread, td_kstack_pages)`.
-  - Nearby error-handling evidence: `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/host/host.c:196: return LKL_ENOSYS;`; `core/host/host.c:201: return LKL_EINVAL;`; `core/host/host.c:202: if (cfg != NULL && cfg->one_cpu_plus1 != 0) {`; `core/host/host_thread.c:279: return 0;`; `core/host/host_thread.c:284: return 0;`; `core/host/host_thread.c:588: return NULL;`; `core/host/host_thread.c:589: if (size != NULL)`
+  - Nearby error-handling evidence: `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/host/host.c:197: return LKL_ENOSYS;`; `core/host/host.c:202: return LKL_EINVAL;`; `core/host/host.c:203: if (cfg != NULL && cfg->one_cpu_plus1 != 0) {`; `core/host/host_thread.c:279: return 0;`; `core/host/host_thread.c:284: return 0;`; `core/host/host_thread.c:590: return NULL;`; `core/host/host_thread.c:591: if (size != NULL)`
 
 ### `kabi.offset.thread.td_lock`
 
@@ -5068,8 +5067,8 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/proc/proc_thread.c:36` reader in bsd_thread_create: `void *p = TD_PROC(td);`
   - `core/proc/proc_thread.c:58` writer in bsd_thread_create: `FLDPTR(newtd, k->thread_td_proc) = p;`
   - `core/proc/proc_thread.c:58` writer in bsd_thread_create: `FLDPTR(newtd, k->thread_td_proc) = p;`
-  - `core/proc/proc_thread.c:144` reader in thread_body: `void *proc = TD_PROC(r->td);`
-  - `core/proc/proc_thread.c:216` reader in proc_new_thread: `const u8 *comm = (const u8 *)TD_PROC(td) + VK->proc_p_comm;`
+  - `core/proc/proc_thread.c:146` reader in thread_body: `void *proc = TD_PROC(r->td);`
+  - `core/proc/proc_thread.c:218` reader in proc_new_thread: `const u8 *comm = (const u8 *)TD_PROC(td) + VK->proc_p_comm;`
   - `core/vec/vec_dispatch.c:418` reader in vec_send_kick: `void *proc = TD_PROC(td);`
   - `core/vec/vec_internal.h:180` reader in vec_pending_word: `return FLD32(td, VK->thread_td_siglist + 4 * w) | FLD32(TD_PROC(td), VK->proc_p_siglist + 4 * w);`
   - `core/vec/vec_internal.h:190` reader in vec_single_exit: `return (FLD32(TD_PROC(td), VK->proc_p_flag) &`
@@ -5081,7 +5080,7 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
   - Nearby source evidence: `core/entry/vec.c:94: lw = proc + kab->proc_p_mtx + kab->mtx_mtx_lock;`; `core/entry/vec.c:121: lw = proc + kab->proc_p_mtx + kab->mtx_mtx_lock;`; `core/vec/vec_dispatch.c:421: * (under the Linux CPU lease the kick runs under) before the thread is torn down. */`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `X(thread, td_proc)`.
-  - Nearby error-handling evidence: `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/entry/keep.c:103: return LKL_REJECT(1);`; `core/entry/keep.c:105: return LKL_REJECT(1);`; `core/entry/keep.c:107: return LKL_REJECT(1);`; `core/entry/keep.c:108: return 0;`; `core/entry/vec.c:41: return LKL_REJECT(2);`; `core/entry/vec.c:44: return LKL_REJECT(2);`; `core/entry/vec.c:90: return LKL_REJECT(2);`; `core/entry/vec.c:93: return LKL_REJECT(2);`; `core/entry/vec.c:117: return LKL_REJECT(2);`; `core/entry/vec.c:120: return LKL_REJECT(2);`; `core/mm/mm_selftest.c:79: return *(void **)((char *)td + KB->thread_td_proc);`; `core/proc/proc_core.c:665: if (kproc == NULL || TD_PROC(td) != kproc) {`; `core/proc/proc_exec.c:69: struct lkl_vmproj *vp = NULL, *oldvp;`; `core/proc/proc_fork.c:16: int pid = 0, err, r;`; `core/proc/proc_thread.c:37: void *newtd = NULL;`; `core/proc/proc_thread.c:56: if (lkl_host_born_hook != NULL)`; `core/proc/proc_thread.c:218: int r, err, registered = 0;`; `core/vec/vec_internal.h:180: return FLD32(td, VK->thread_td_siglist + 4 * w) | FLD32(TD_PROC(td), VK->proc_p_siglist + 4 * w);`; `core/vec/vec_internal.h:190: return (FLD32(TD_PROC(td), VK->proc_p_flag) &`; `core/vec/vec_internal.h:196: return vec_kill_pending(td) || (FLD32(TD_PROC(td), VK->proc_p_flag) & VEC_BSD_P_SINGLE_EXIT) != 0;`
+  - Nearby error-handling evidence: `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/entry/keep.c:103: return LKL_REJECT(1);`; `core/entry/keep.c:105: return LKL_REJECT(1);`; `core/entry/keep.c:107: return LKL_REJECT(1);`; `core/entry/keep.c:108: return 0;`; `core/entry/vec.c:41: return LKL_REJECT(2);`; `core/entry/vec.c:44: return LKL_REJECT(2);`; `core/entry/vec.c:90: return LKL_REJECT(2);`; `core/entry/vec.c:93: return LKL_REJECT(2);`; `core/entry/vec.c:117: return LKL_REJECT(2);`; `core/entry/vec.c:120: return LKL_REJECT(2);`; `core/mm/mm_selftest.c:79: return *(void **)((char *)td + KB->thread_td_proc);`; `core/proc/proc_core.c:665: if (kproc == NULL || TD_PROC(td) != kproc) {`; `core/proc/proc_exec.c:69: struct lkl_vmproj *vp = NULL, *oldvp;`; `core/proc/proc_fork.c:16: int pid = 0, err, r;`; `core/proc/proc_thread.c:37: void *newtd = NULL;`; `core/proc/proc_thread.c:56: if (lkl_host_born_hook != NULL)`; `core/proc/proc_thread.c:220: int r, err, registered = 0;`; `core/vec/vec_internal.h:180: return FLD32(td, VK->thread_td_siglist + 4 * w) | FLD32(TD_PROC(td), VK->proc_p_siglist + 4 * w);`; `core/vec/vec_internal.h:190: return (FLD32(TD_PROC(td), VK->proc_p_flag) &`; `core/vec/vec_internal.h:196: return vec_kill_pending(td) || (FLD32(TD_PROC(td), VK->proc_p_flag) & VEC_BSD_P_SINGLE_EXIT) != 0;`
 
 ### `kabi.offset.thread.td_rb_inact`
 
@@ -5184,10 +5183,10 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/entry/keep.c:75` reader in lkl_tables_validate: `LKL_KABI_OFFSETS(X)`
   - `core/entry/keep.c:75` reader in lkl_tables_validate: `LKL_KABI_OFFSETS(X)`
   - `core/include/lkl_kabi.h:159` reader: `LKL_KABI_OFFSETS(LKL_KABI_DECL_OFF)`
-  - `core/net/net_sock.c:138` reader in td_rv0: `return *(volatile long *)((char *)td + KB->thread_td_retval);`
-  - `core/net/net_sock.c:138` reader in td_rv0: `return *(volatile long *)((char *)td + KB->thread_td_retval);`
-  - `core/proc/proc_core.c:1273` reader in reap_main: `pid = (int)FLD64(td, VK->thread_td_retval);`
-  - `core/proc/proc_core.c:1273` reader in reap_main: `pid = (int)FLD64(td, VK->thread_td_retval);`
+  - `core/net/net_sock.c:146` reader in td_rv0: `return *(volatile long *)((char *)td + KB->thread_td_retval);`
+  - `core/net/net_sock.c:146` reader in td_rv0: `return *(volatile long *)((char *)td + KB->thread_td_retval);`
+  - `core/proc/proc_core.c:1275` reader in reap_main: `pid = (int)FLD64(td, VK->thread_td_retval);`
+  - `core/proc/proc_core.c:1275` reader in reap_main: `pid = (int)FLD64(td, VK->thread_td_retval);`
   - `core/vec/vec_syscall.c:46` reader in vec_fetch_syscall_args: `u64 *retval = (u64 *)((u8 *)td + VK->thread_td_retval);`
   - `core/vec/vec_syscall.c:46` reader in vec_fetch_syscall_args: `u64 *retval = (u64 *)((u8 *)td + VK->thread_td_retval);`
   - `kmod/lkl_loader/lkl_loader.c:277` writer in bootstrap: `td->td_retval[0] = state.state;`
@@ -5199,7 +5198,7 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
   - Nearby source evidence: `kmod/lkl_loader/lkl_loader.c:307: sx_xunlock(&loader_lock);`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `X(thread, td_retval)`.
-  - Nearby error-handling evidence: `core/bridge/bridge.c:178: return *(volatile long *)((char *)td + KB->thread_td_retval);`; `core/dev/dev_gpu.c:3649: ki->m_freem == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL ||`; `core/dev/dev_gpu.c:3650: ki->kern_setsockopt == NULL || ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL)`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_gpu_vtest.c:50: return *(volatile long *)((char *)td + KB->thread_td_retval);`; `core/dev/dev_gpu_wl.c:185: return *(volatile long *)((char *)td + KB->thread_td_retval);`; `core/dev/dev_snd.c:1683: if (ki->kq_op == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL || ki->kern_setsockopt == NULL ||`; `core/dev/dev_snd.c:1684: ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL || ki->nanouptime == NULL)`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd.c:1689: return LKL_ENOSYS;`; `core/dev/dev_snd_pa.c:118: return *(volatile long *)((char *)td + KB->thread_td_retval);`; `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/net/net_sock.c:138: return *(volatile long *)((char *)td + KB->thread_td_retval);`; `core/proc/proc_core.c:1276: err = VI->kern_wait6(td, P_PID_IDTYPE, pid, &status, P_WEXITED, NULL, NULL); /* now free the zombie */`; `kmod/lkl_loader/lkl_loader.c:275: error = blob_ctl(td, LKL_CTL_STATE, &state, LKL_CALL_KERNEL);`; `kmod/lkl_loader/lkl_loader.c:276: if (error == 0)`; `kmod/lkl_loader/lkl_loader.c:303: error = blob_ctl(td, LKL_CTL_ATTACH, &attach, LKL_CALL_KERNEL);`; `kmod/lkl_loader/lkl_loader.c:304: if (error == 0)`; `kmod/lkl_loader/lkl_loader.c:308: return (error);`; `kmod/lkl_loader/lkl_tables.c:402: error = kern_shm_open(td, SHM_ANON, O_RDWR, 0600, NULL);`; `kmod/lkl_loader/lkl_tables.c:404: if (error == 0)`; `kmod/lkl_loader/lkl_tables.c:406: return (error);`; `kmod/lkl_loader/lkl_tables.c:503: error = kern_kqueue(td, 0, NULL);`; `kmod/lkl_loader/lkl_tables.c:504: if (error != 0)`; `kmod/lkl_loader/lkl_tables.c:505: return (-error);`; `kmod/lkl_loader/lkl_tables.c:507: error = kq_change(td, kq, LKL_KQ_WAKE_IDENT, EVFILT_USER, EV_ADD | EV_CLEAR, 0, NULL);`; `kmod/lkl_loader/lkl_tables.c:508: if (error != 0) {`
+  - Nearby error-handling evidence: `core/bridge/bridge.c:178: return *(volatile long *)((char *)td + KB->thread_td_retval);`; `core/dev/dev_gpu.c:3649: ki->m_freem == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL ||`; `core/dev/dev_gpu.c:3650: ki->kern_setsockopt == NULL || ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL)`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_gpu_vtest.c:50: return *(volatile long *)((char *)td + KB->thread_td_retval);`; `core/dev/dev_gpu_wl.c:185: return *(volatile long *)((char *)td + KB->thread_td_retval);`; `core/dev/dev_snd.c:1683: if (ki->kq_op == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL || ki->kern_setsockopt == NULL ||`; `core/dev/dev_snd.c:1684: ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL || ki->nanouptime == NULL)`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd.c:1689: return LKL_ENOSYS;`; `core/dev/dev_snd_pa.c:118: return *(volatile long *)((char *)td + KB->thread_td_retval);`; `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/net/net_sock.c:146: return *(volatile long *)((char *)td + KB->thread_td_retval);`; `core/proc/proc_core.c:1278: err = VI->kern_wait6(td, P_PID_IDTYPE, pid, &status, P_WEXITED, NULL, NULL); /* now free the zombie */`; `kmod/lkl_loader/lkl_loader.c:275: error = blob_ctl(td, LKL_CTL_STATE, &state, LKL_CALL_KERNEL);`; `kmod/lkl_loader/lkl_loader.c:276: if (error == 0)`; `kmod/lkl_loader/lkl_loader.c:303: error = blob_ctl(td, LKL_CTL_ATTACH, &attach, LKL_CALL_KERNEL);`; `kmod/lkl_loader/lkl_loader.c:304: if (error == 0)`; `kmod/lkl_loader/lkl_loader.c:308: return (error);`; `kmod/lkl_loader/lkl_tables.c:402: error = kern_shm_open(td, SHM_ANON, O_RDWR, 0600, NULL);`; `kmod/lkl_loader/lkl_tables.c:404: if (error == 0)`; `kmod/lkl_loader/lkl_tables.c:406: return (error);`; `kmod/lkl_loader/lkl_tables.c:503: error = kern_kqueue(td, 0, NULL);`; `kmod/lkl_loader/lkl_tables.c:504: if (error != 0)`; `kmod/lkl_loader/lkl_tables.c:505: return (-error);`; `kmod/lkl_loader/lkl_tables.c:507: error = kq_change(td, kq, LKL_KQ_WAKE_IDENT, EVFILT_USER, EV_ADD | EV_CLEAR, 0, NULL);`; `kmod/lkl_loader/lkl_tables.c:508: if (error != 0) {`
 
 ### `kabi.offset.thread.td_sa`
 
@@ -5270,13 +5269,13 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/include/lkl_kabi.h:159` reader: `LKL_KABI_OFFSETS(LKL_KABI_DECL_OFF)`
   - `core/proc/proc_start.c:382` reader in ep_start: `FLD32(td, VK->thread_td_sigmask + i) = 0; /* sigset_t = 4 x u32 */`
   - `core/proc/proc_start.c:382` reader in ep_start: `FLD32(td, VK->thread_td_sigmask + i) = 0; /* sigset_t = 4 x u32 */`
-  - `core/proc/proc_thread.c:157` reader in thread_body: `FLD32(r->td, VK->thread_td_sigmask + i) = 0;`
-  - `core/proc/proc_thread.c:157` reader in thread_body: `FLD32(r->td, VK->thread_td_sigmask + i) = 0;`
+  - `core/proc/proc_thread.c:159` reader in thread_body: `FLD32(r->td, VK->thread_td_sigmask + i) = 0;`
+  - `core/proc/proc_thread.c:159` reader in thread_body: `FLD32(r->td, VK->thread_td_sigmask + i) = 0;`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `X(thread, td_sigmask)`.
-  - Nearby error-handling evidence: `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/proc/proc_thread.c:159: r->err = proc_frame_init(r->ep, r->td); /* before the commit: see ep_start */`; `core/proc/proc_thread.c:160: if (r->err != 0) {`
+  - Nearby error-handling evidence: `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/proc/proc_thread.c:161: r->err = proc_frame_init(r->ep, r->td); /* before the commit: see ep_start */`; `core/proc/proc_thread.c:162: if (r->err != 0) {`
 
 ### `kabi.offset.thread.td_startcopy`
 
@@ -5347,22 +5346,22 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/host/host_thread.c:278` reader in lkl_host_thread_stack_scan: `if (H_LOAD((volatile u32 *)((char *)td + host_kabi->thread_td_state)) == 4u)`
   - `core/host/host_thread.c:278` reader in lkl_host_thread_stack_scan: `if (H_LOAD((volatile u32 *)((char *)td + host_kabi->thread_td_state)) == 4u)`
   - `core/include/lkl_kabi.h:159` reader: `LKL_KABI_OFFSETS(LKL_KABI_DECL_OFF)`
-  - `core/proc/proc_core.c:767` reader in do_fork: `if (FLD32(td2, VK->thread_td_state) == 0) {`
-  - `core/proc/proc_core.c:767` reader in do_fork: `if (FLD32(td2, VK->thread_td_state) == 0) {`
-  - `core/proc/proc_core.c:769` writer in do_fork: `FLD32(td2, VK->thread_td_state) = VK->k_TDS_CAN_RUN;`
-  - `core/proc/proc_core.c:769` writer in do_fork: `FLD32(td2, VK->thread_td_state) = VK->k_TDS_CAN_RUN;`
-  - `core/proc/proc_core.c:775` reader in do_fork: `line[n++] = (char)('0' + (FLD32(td2, VK->thread_td_state) % 10));`
-  - `core/proc/proc_core.c:775` reader in do_fork: `line[n++] = (char)('0' + (FLD32(td2, VK->thread_td_state) % 10));`
-  - `core/proc/proc_thread.c:97` reader in bsd_thread_create: `if (FLD32(newtd, k->thread_td_state) == 0) { /* the one start site: still the TDS_INACTIVE thread we linked; anything else was started by someone else and a second sched_add would corrupt the run queue */`
-  - `core/proc/proc_thread.c:97` reader in bsd_thread_create: `if (FLD32(newtd, k->thread_td_state) == 0) { /* the one start site: still the TDS_INACTIVE thread we linked; anything else was started by someone else and a second sched_add would corrupt the run queue */`
-  - `core/proc/proc_thread.c:98` writer in bsd_thread_create: `FLD32(newtd, k->thread_td_state) = k->k_TDS_CAN_RUN;`
-  - `core/proc/proc_thread.c:98` writer in bsd_thread_create: `FLD32(newtd, k->thread_td_state) = k->k_TDS_CAN_RUN;`
+  - `core/proc/proc_core.c:769` reader in do_fork: `if (FLD32(td2, VK->thread_td_state) == 0) {`
+  - `core/proc/proc_core.c:769` reader in do_fork: `if (FLD32(td2, VK->thread_td_state) == 0) {`
+  - `core/proc/proc_core.c:771` writer in do_fork: `FLD32(td2, VK->thread_td_state) = VK->k_TDS_CAN_RUN;`
+  - `core/proc/proc_core.c:771` writer in do_fork: `FLD32(td2, VK->thread_td_state) = VK->k_TDS_CAN_RUN;`
+  - `core/proc/proc_core.c:777` reader in do_fork: `line[n++] = (char)('0' + (FLD32(td2, VK->thread_td_state) % 10));`
+  - `core/proc/proc_core.c:777` reader in do_fork: `line[n++] = (char)('0' + (FLD32(td2, VK->thread_td_state) % 10));`
+  - `core/proc/proc_thread.c:99` reader in bsd_thread_create: `if (FLD32(newtd, k->thread_td_state) == 0) { /* the one start site: still the TDS_INACTIVE thread we linked; anything else was started by someone else and a second sched_add would corrupt the run queue */`
+  - `core/proc/proc_thread.c:99` reader in bsd_thread_create: `if (FLD32(newtd, k->thread_td_state) == 0) { /* the one start site: still the TDS_INACTIVE thread we linked; anything else was started by someone else and a second sched_add would corrupt the run queue */`
+  - `core/proc/proc_thread.c:100` writer in bsd_thread_create: `FLD32(newtd, k->thread_td_state) = k->k_TDS_CAN_RUN;`
+  - `core/proc/proc_thread.c:100` writer in bsd_thread_create: `FLD32(newtd, k->thread_td_state) = k->k_TDS_CAN_RUN;`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
   - Nearby source evidence: `core/host/host_thread.c:264: /* The saved kernel stack of a thread that is NOT running (the profiler's view of a blocked or preempted lease holder): up to `max` words of the first 4 KiB above the saved`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `X(thread, td_state)`.
-  - Nearby error-handling evidence: `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/host/host_thread.c:259: if (td == NULL || host_kabi == NULL || ((unsigned long)td & 7ul) != 0)`; `core/host/host_thread.c:260: return -1;`; `core/host/host_thread.c:261: return (int)H_LOAD((volatile u32 *)((char *)td + host_kabi->thread_td_state));`; `core/host/host_thread.c:276: if (td == NULL || host_kabi == NULL || ((unsigned long)td & 7ul) != 0 || max == 0 || lo >= hi || out == NULL)`; `core/host/host_thread.c:277: return 0;`; `core/host/host_thread.c:279: return 0;`; `core/proc/proc_core.c:764: if (lkl_host_born_hook != NULL)`
+  - Nearby error-handling evidence: `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/host/host_thread.c:259: if (td == NULL || host_kabi == NULL || ((unsigned long)td & 7ul) != 0)`; `core/host/host_thread.c:260: return -1;`; `core/host/host_thread.c:261: return (int)H_LOAD((volatile u32 *)((char *)td + host_kabi->thread_td_state));`; `core/host/host_thread.c:276: if (td == NULL || host_kabi == NULL || ((unsigned long)td & 7ul) != 0 || max == 0 || lo >= hi || out == NULL)`; `core/host/host_thread.c:277: return 0;`; `core/host/host_thread.c:279: return 0;`; `core/proc/proc_core.c:766: if (lkl_host_cpu_hook != NULL)`
 
 ### `kabi.offset.thread.td_tid`
 
@@ -5384,15 +5383,15 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/include/lkl_kabi.h:159` reader: `LKL_KABI_OFFSETS(LKL_KABI_DECL_OFF)`
   - `core/proc/proc_start.c:422` reader in lkl_endpoint_start: `ep->bsd_tid = FLD32(td, VK->thread_td_tid);`
   - `core/proc/proc_start.c:422` reader in lkl_endpoint_start: `ep->bsd_tid = FLD32(td, VK->thread_td_tid);`
-  - `core/proc/proc_thread.c:177` reader in lkl_thread_start: `ep->bsd_tid = FLD32(td, VK->thread_td_tid);`
-  - `core/proc/proc_thread.c:177` reader in lkl_thread_start: `ep->bsd_tid = FLD32(td, VK->thread_td_tid);`
+  - `core/proc/proc_thread.c:179` reader in lkl_thread_start: `ep->bsd_tid = FLD32(td, VK->thread_td_tid);`
+  - `core/proc/proc_thread.c:179` reader in lkl_thread_start: `ep->bsd_tid = FLD32(td, VK->thread_td_tid);`
   - `core/proc/proc_xstate.c:193` reader in cpu_set_affinity: `i = (unsigned)VI->cpuset_setthread(FLD32(td, VK->thread_td_tid), buf);`
   - `core/proc/proc_xstate.c:193` reader in cpu_set_affinity: `i = (unsigned)VI->cpuset_setthread(FLD32(td, VK->thread_td_tid), buf);`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `X(thread, td_tid)`.
-  - Nearby error-handling evidence: `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/host/host_thread.c:324: return host_ki->cpuset_setthread(*(int *)(td + host_kabi->thread_td_tid), mask);`; `core/proc/proc_thread.c:178: run.ep = ep; run.td = td; run.bound = 0; run.err = 0;`; `core/proc/proc_thread.c:180: run.err = LKL_ENXIO; /* DEAD: fail the start without touching Linux again */`; `core/proc/proc_xstate.c:194: return i == 0 ? 0 : -lkl_dev_errno_bsd_to_linux((int)i);`
+  - Nearby error-handling evidence: `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/host/host_thread.c:324: return host_ki->cpuset_setthread(*(int *)(td + host_kabi->thread_td_tid), mask);`; `core/proc/proc_thread.c:180: run.ep = ep; run.td = td; run.bound = 0; run.err = 0;`; `core/proc/proc_thread.c:182: run.err = LKL_ENXIO; /* DEAD: fail the start without touching Linux again */`; `core/proc/proc_xstate.c:194: return i == 0 ? 0 : -lkl_dev_errno_bsd_to_linux((int)i);`
 
 ### `kabi.offset.thread.td_ucred`
 
@@ -5408,8 +5407,8 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/entry/keep.c:75` reader in lkl_tables_validate: `LKL_KABI_OFFSETS(X)`
   - `core/entry/keep.c:75` reader in lkl_tables_validate: `LKL_KABI_OFFSETS(X)`
   - `core/include/lkl_kabi.h:159` reader: `LKL_KABI_OFFSETS(LKL_KABI_DECL_OFF)`
-  - `core/proc/proc_core.c:1442` reader in lkl_proc_init: `proc_g.cred = VI->crhold(FLDPTR(cfg->boot_td, VK->thread_td_ucred));`
-  - `core/proc/proc_core.c:1442` reader in lkl_proc_init: `proc_g.cred = VI->crhold(FLDPTR(cfg->boot_td, VK->thread_td_ucred));`
+  - `core/proc/proc_core.c:1444` reader in lkl_proc_init: `proc_g.cred = VI->crhold(FLDPTR(cfg->boot_td, VK->thread_td_ucred));`
+  - `core/proc/proc_core.c:1444` reader in lkl_proc_init: `proc_g.cred = VI->crhold(FLDPTR(cfg->boot_td, VK->thread_td_ucred));`
   - `kmod/lkl_loader/lkl_loader.c:187` reader in read_image: `error = VOP_GETATTR(vp, &va, td->td_ucred);`
   - `kmod/lkl_loader/lkl_loader.c:187` reader in read_image: `error = VOP_GETATTR(vp, &va, td->td_ucred);`
   - `kmod/lkl_loader/lkl_loader.c:194` reader in read_image: `UIO_SYSSPACE, IO_NODELOCKED, td->td_ucred, NOCRED, &resid, td);`
@@ -5428,7 +5427,7 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `X(thread, td_ucred)`.
-  - Nearby error-handling evidence: `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/proc/proc_core.c:1441: if (cfg->boot_td != NULL)`; `kmod/lkl_loader/lkl_loader.c:187: error = VOP_GETATTR(vp, &va, td->td_ucred);`; `kmod/lkl_loader/lkl_loader.c:188: if (error == 0 && (vp->v_type != VREG ||`; `kmod/lkl_loader/lkl_loader.c:191: error = EINVAL;`; `kmod/lkl_loader/lkl_loader.c:192: if (error == 0) {`; `kmod/lkl_loader/lkl_loader.c:193: error = vn_rdwr(UIO_READ, vp, &header, sizeof(header), 0,`; `kmod/lkl_loader/lkl_loader.c:195: if (error == 0 && resid != 0)`; `kmod/lkl_loader/lkl_loader.c:196: error = EINVAL;`; `kmod/lkl_loader/lkl_loader.c:197: if (error == 0)`; `kmod/lkl_loader/lkl_loader.c:209: error = vn_rdwr(UIO_READ, vp, new_image, (int)header.image_size, 0,`; `kmod/lkl_loader/lkl_loader.c:211: if (error == 0 && (resid != 0 ||`; `kmod/lkl_loader/lkl_loader.c:213: error = EINVAL;`; `kmod/lkl_loader/lkl_loader.c:226: if (error != 0) {`; `kmod/lkl_loader/lkl_loader.c:227: if (new_allocation != NULL)`
+  - Nearby error-handling evidence: `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/proc/proc_core.c:1443: if (cfg->boot_td != NULL)`; `kmod/lkl_loader/lkl_loader.c:187: error = VOP_GETATTR(vp, &va, td->td_ucred);`; `kmod/lkl_loader/lkl_loader.c:188: if (error == 0 && (vp->v_type != VREG ||`; `kmod/lkl_loader/lkl_loader.c:191: error = EINVAL;`; `kmod/lkl_loader/lkl_loader.c:192: if (error == 0) {`; `kmod/lkl_loader/lkl_loader.c:193: error = vn_rdwr(UIO_READ, vp, &header, sizeof(header), 0,`; `kmod/lkl_loader/lkl_loader.c:195: if (error == 0 && resid != 0)`; `kmod/lkl_loader/lkl_loader.c:196: error = EINVAL;`; `kmod/lkl_loader/lkl_loader.c:197: if (error == 0)`; `kmod/lkl_loader/lkl_loader.c:209: error = vn_rdwr(UIO_READ, vp, new_image, (int)header.image_size, 0,`; `kmod/lkl_loader/lkl_loader.c:211: if (error == 0 && (resid != 0 ||`; `kmod/lkl_loader/lkl_loader.c:213: error = EINVAL;`; `kmod/lkl_loader/lkl_loader.c:226: if (error != 0) {`; `kmod/lkl_loader/lkl_loader.c:227: if (new_allocation != NULL)`
 
 ### `kabi.offset.thread.td_uticks`
 
@@ -6180,17 +6179,17 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/entry/keep.c:75` reader in lkl_tables_validate: `LKL_KABI_OFFSETS(X)`
   - `core/entry/keep.c:75` reader in lkl_tables_validate: `LKL_KABI_OFFSETS(X)`
   - `core/include/lkl_kabi.h:159` reader: `LKL_KABI_OFFSETS(LKL_KABI_DECL_OFF)`
-  - `core/net/net_sock.c:989` writer in op_recv: `*(void **)(uiob + KB->uio_uio_iov) = &iov;`
-  - `core/net/net_sock.c:989` writer in op_recv: `*(void **)(uiob + KB->uio_uio_iov) = &iov;`
-  - `core/net/net_sock.c:1089` writer in peek_readable: `*(void **)(uiob + KB->uio_uio_iov) = &iov;`
-  - `core/net/net_sock.c:1089` writer in peek_readable: `*(void **)(uiob + KB->uio_uio_iov) = &iov;`
-  - `core/net/net_sock.c:1122` writer in urgent_pending: `*(void **)(uiob + KB->uio_uio_iov) = &iov;`
-  - `core/net/net_sock.c:1122` writer in urgent_pending: `*(void **)(uiob + KB->uio_uio_iov) = &iov;`
+  - `core/net/net_sock.c:997` writer in op_recv: `*(void **)(uiob + KB->uio_uio_iov) = &iov;`
+  - `core/net/net_sock.c:997` writer in op_recv: `*(void **)(uiob + KB->uio_uio_iov) = &iov;`
+  - `core/net/net_sock.c:1102` writer in peek_readable: `*(void **)(uiob + KB->uio_uio_iov) = &iov;`
+  - `core/net/net_sock.c:1102` writer in peek_readable: `*(void **)(uiob + KB->uio_uio_iov) = &iov;`
+  - `core/net/net_sock.c:1139` writer in urgent_pending: `*(void **)(uiob + KB->uio_uio_iov) = &iov;`
+  - `core/net/net_sock.c:1139` writer in urgent_pending: `*(void **)(uiob + KB->uio_uio_iov) = &iov;`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `X(uio, uio_iov)`.
-  - Nearby error-handling evidence: `core/bridge/bridge.c:716: return -LX_ECONNRESET;`; `core/dev/dev_blk_file.c:218: ki->kern_close == NULL || ki->fget == NULL || ki->finstall == NULL || ki->fdrop == NULL ||`; `core/dev/dev_blk_file.c:219: ki->cap_rights_init_ == NULL)`; `core/dev/dev_blk_file.c:220: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3650: ki->kern_setsockopt == NULL || ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL)`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3656: return LKL_ENOSYS;`; `core/dev/dev_snd.c:1684: ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL || ki->nanouptime == NULL)`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd.c:1689: return LKL_ENOSYS;`; `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/net/net_sock.c:1086: void *psa = NULL;`; `core/net/net_sock.c:1119: void *psa = NULL;`
+  - Nearby error-handling evidence: `core/bridge/bridge.c:716: return -LX_ECONNRESET;`; `core/dev/dev_blk_file.c:218: ki->kern_close == NULL || ki->fget == NULL || ki->finstall == NULL || ki->fdrop == NULL ||`; `core/dev/dev_blk_file.c:219: ki->cap_rights_init_ == NULL)`; `core/dev/dev_blk_file.c:220: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3650: ki->kern_setsockopt == NULL || ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL)`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3656: return LKL_ENOSYS;`; `core/dev/dev_snd.c:1684: ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL || ki->nanouptime == NULL)`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd.c:1689: return LKL_ENOSYS;`; `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/net/net_sock.c:1099: void *psa = NULL;`; `core/net/net_sock.c:1136: void *psa = NULL;`
 
 ### `kabi.offset.uio.uio_iovcnt`
 
@@ -6224,12 +6223,12 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/entry/keep.c:75` reader in lkl_tables_validate: `LKL_KABI_OFFSETS(X)`
   - `core/entry/keep.c:75` reader in lkl_tables_validate: `LKL_KABI_OFFSETS(X)`
   - `core/include/lkl_kabi.h:159` reader: `LKL_KABI_OFFSETS(LKL_KABI_DECL_OFF)`
-  - `core/net/net_sock.c:990` writer in op_recv: `*(int *)(uiob + KB->uio_uio_iovcnt) = 1;`
-  - `core/net/net_sock.c:990` writer in op_recv: `*(int *)(uiob + KB->uio_uio_iovcnt) = 1;`
-  - `core/net/net_sock.c:1090` writer in peek_readable: `*(int *)(uiob + KB->uio_uio_iovcnt) = 1;`
-  - `core/net/net_sock.c:1090` writer in peek_readable: `*(int *)(uiob + KB->uio_uio_iovcnt) = 1;`
-  - `core/net/net_sock.c:1123` writer in urgent_pending: `*(int *)(uiob + KB->uio_uio_iovcnt) = 1;`
-  - `core/net/net_sock.c:1123` writer in urgent_pending: `*(int *)(uiob + KB->uio_uio_iovcnt) = 1;`
+  - `core/net/net_sock.c:998` writer in op_recv: `*(int *)(uiob + KB->uio_uio_iovcnt) = 1;`
+  - `core/net/net_sock.c:998` writer in op_recv: `*(int *)(uiob + KB->uio_uio_iovcnt) = 1;`
+  - `core/net/net_sock.c:1103` writer in peek_readable: `*(int *)(uiob + KB->uio_uio_iovcnt) = 1;`
+  - `core/net/net_sock.c:1103` writer in peek_readable: `*(int *)(uiob + KB->uio_uio_iovcnt) = 1;`
+  - `core/net/net_sock.c:1140` writer in urgent_pending: `*(int *)(uiob + KB->uio_uio_iovcnt) = 1;`
+  - `core/net/net_sock.c:1140` writer in urgent_pending: `*(int *)(uiob + KB->uio_uio_iovcnt) = 1;`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
@@ -6268,12 +6267,12 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/entry/keep.c:75` reader in lkl_tables_validate: `LKL_KABI_OFFSETS(X)`
   - `core/entry/keep.c:75` reader in lkl_tables_validate: `LKL_KABI_OFFSETS(X)`
   - `core/include/lkl_kabi.h:159` reader: `LKL_KABI_OFFSETS(LKL_KABI_DECL_OFF)`
-  - `core/net/net_sock.c:991` writer in op_recv: `*(long long *)(uiob + KB->uio_uio_offset) = 0;`
-  - `core/net/net_sock.c:991` writer in op_recv: `*(long long *)(uiob + KB->uio_uio_offset) = 0;`
-  - `core/net/net_sock.c:1091` writer in peek_readable: `*(long long *)(uiob + KB->uio_uio_offset) = 0;`
-  - `core/net/net_sock.c:1091` writer in peek_readable: `*(long long *)(uiob + KB->uio_uio_offset) = 0;`
-  - `core/net/net_sock.c:1124` writer in urgent_pending: `*(long long *)(uiob + KB->uio_uio_offset) = 0;`
-  - `core/net/net_sock.c:1124` writer in urgent_pending: `*(long long *)(uiob + KB->uio_uio_offset) = 0;`
+  - `core/net/net_sock.c:999` writer in op_recv: `*(long long *)(uiob + KB->uio_uio_offset) = 0;`
+  - `core/net/net_sock.c:999` writer in op_recv: `*(long long *)(uiob + KB->uio_uio_offset) = 0;`
+  - `core/net/net_sock.c:1104` writer in peek_readable: `*(long long *)(uiob + KB->uio_uio_offset) = 0;`
+  - `core/net/net_sock.c:1104` writer in peek_readable: `*(long long *)(uiob + KB->uio_uio_offset) = 0;`
+  - `core/net/net_sock.c:1141` writer in urgent_pending: `*(long long *)(uiob + KB->uio_uio_offset) = 0;`
+  - `core/net/net_sock.c:1141` writer in urgent_pending: `*(long long *)(uiob + KB->uio_uio_offset) = 0;`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
@@ -6328,21 +6327,21 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/entry/keep.c:75` reader in lkl_tables_validate: `LKL_KABI_OFFSETS(X)`
   - `core/entry/keep.c:75` reader in lkl_tables_validate: `LKL_KABI_OFFSETS(X)`
   - `core/include/lkl_kabi.h:159` reader: `LKL_KABI_OFFSETS(LKL_KABI_DECL_OFF)`
-  - `core/net/net_sock.c:992` writer in op_recv: `*(long *)(uiob + KB->uio_uio_resid) = (long)cap;`
-  - `core/net/net_sock.c:992` writer in op_recv: `*(long *)(uiob + KB->uio_uio_resid) = (long)cap;`
-  - `core/net/net_sock.c:1020` reader in op_recv: `resid = *(long *)(uiob + KB->uio_uio_resid);`
-  - `core/net/net_sock.c:1020` reader in op_recv: `resid = *(long *)(uiob + KB->uio_uio_resid);`
-  - `core/net/net_sock.c:1092` writer in peek_readable: `*(long *)(uiob + KB->uio_uio_resid) = 1;`
-  - `core/net/net_sock.c:1092` writer in peek_readable: `*(long *)(uiob + KB->uio_uio_resid) = 1;`
-  - `core/net/net_sock.c:1105` reader in peek_readable: `*eof = *(long *)(uiob + KB->uio_uio_resid) == 1 && s->type == LX_SOCK_STREAM;`
-  - `core/net/net_sock.c:1105` reader in peek_readable: `*eof = *(long *)(uiob + KB->uio_uio_resid) == 1 && s->type == LX_SOCK_STREAM;`
-  - `core/net/net_sock.c:1125` writer in urgent_pending: `*(long *)(uiob + KB->uio_uio_resid) = 1;`
-  - `core/net/net_sock.c:1125` writer in urgent_pending: `*(long *)(uiob + KB->uio_uio_resid) = 1;`
+  - `core/net/net_sock.c:1000` writer in op_recv: `*(long *)(uiob + KB->uio_uio_resid) = (long)cap;`
+  - `core/net/net_sock.c:1000` writer in op_recv: `*(long *)(uiob + KB->uio_uio_resid) = (long)cap;`
+  - `core/net/net_sock.c:1028` reader in op_recv: `resid = *(long *)(uiob + KB->uio_uio_resid);`
+  - `core/net/net_sock.c:1028` reader in op_recv: `resid = *(long *)(uiob + KB->uio_uio_resid);`
+  - `core/net/net_sock.c:1105` writer in peek_readable: `*(long *)(uiob + KB->uio_uio_resid) = 1;`
+  - `core/net/net_sock.c:1105` writer in peek_readable: `*(long *)(uiob + KB->uio_uio_resid) = 1;`
+  - `core/net/net_sock.c:1122` reader in peek_readable: `*eof = *(long *)(uiob + KB->uio_uio_resid) == 1 && s->type == LX_SOCK_STREAM;`
+  - `core/net/net_sock.c:1122` reader in peek_readable: `*eof = *(long *)(uiob + KB->uio_uio_resid) == 1 && s->type == LX_SOCK_STREAM;`
+  - `core/net/net_sock.c:1142` writer in urgent_pending: `*(long *)(uiob + KB->uio_uio_resid) = 1;`
+  - `core/net/net_sock.c:1142` writer in urgent_pending: `*(long *)(uiob + KB->uio_uio_resid) = 1;`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `X(uio, uio_resid)`.
-  - Nearby error-handling evidence: `core/bridge/bridge.c:531: return e == 0 && *(long *)(uiob + KB->uio_uio_resid) == 1;`; `core/bridge/bridge.c:725: e = KI->soreceive(c->so, NULL, uiob, NULL, &control, &flags);`; `core/bridge/bridge.c:726: if (control != NULL)`; `core/bridge/bridge.c:896: return -LX_EAGAIN;`; `core/bridge/bridge.c:898: return nerr(e);`; `core/bridge/bridge.c:901: return (int)got;`; `core/bridge/bridge.c:932: return nerr(e);`; `core/bridge/bridge.c:935: return -LX_EAGAIN;`; `core/dev/dev_blk_file.c:84: return DEV_B_EINVAL; /* the kernel broke the uio contract */`; `core/dev/dev_blk_file.c:219: ki->cap_rights_init_ == NULL)`; `core/dev/dev_blk_file.c:220: return LKL_ENOSYS;`; `core/dev/dev_blk_file.c:225: return LKL_EINVAL;`; `core/dev/dev_gpu.c:3650: ki->kern_setsockopt == NULL || ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL)`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3656: return LKL_ENOSYS;`; `core/dev/dev_gpu_vtest.c:305: return e;`; `core/dev/dev_snd.c:1684: ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL || ki->nanouptime == NULL)`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd.c:1689: return LKL_ENOSYS;`; `core/dev/dev_snd_pa.c:529: return e;`; `core/dev/dev_snd_pa.c:532: return SB_EPROTO;`; `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/net/net_sock.c:1019: return nerr(e);`; `core/net/net_sock.c:1103: return 1;`; `core/net/net_sock.c:1106: return 1;`
+  - Nearby error-handling evidence: `core/bridge/bridge.c:531: return e == 0 && *(long *)(uiob + KB->uio_uio_resid) == 1;`; `core/bridge/bridge.c:725: e = KI->soreceive(c->so, NULL, uiob, NULL, &control, &flags);`; `core/bridge/bridge.c:726: if (control != NULL)`; `core/bridge/bridge.c:896: return -LX_EAGAIN;`; `core/bridge/bridge.c:898: return nerr(e);`; `core/bridge/bridge.c:901: return (int)got;`; `core/bridge/bridge.c:932: return nerr(e);`; `core/bridge/bridge.c:935: return -LX_EAGAIN;`; `core/dev/dev_blk_file.c:84: return DEV_B_EINVAL; /* the kernel broke the uio contract */`; `core/dev/dev_blk_file.c:219: ki->cap_rights_init_ == NULL)`; `core/dev/dev_blk_file.c:220: return LKL_ENOSYS;`; `core/dev/dev_blk_file.c:225: return LKL_EINVAL;`; `core/dev/dev_gpu.c:3650: ki->kern_setsockopt == NULL || ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL)`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3656: return LKL_ENOSYS;`; `core/dev/dev_gpu_vtest.c:305: return e;`; `core/dev/dev_snd.c:1684: ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL || ki->nanouptime == NULL)`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd.c:1689: return LKL_ENOSYS;`; `core/dev/dev_snd_pa.c:529: return e;`; `core/dev/dev_snd_pa.c:532: return SB_EPROTO;`; `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/net/net_sock.c:1027: return nerr(e);`; `core/net/net_sock.c:1120: return 1;`; `core/net/net_sock.c:1123: return 1;`
 
 ### `kabi.offset.uio.uio_rw`
 
@@ -6372,17 +6371,17 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/entry/keep.c:75` reader in lkl_tables_validate: `LKL_KABI_OFFSETS(X)`
   - `core/entry/keep.c:75` reader in lkl_tables_validate: `LKL_KABI_OFFSETS(X)`
   - `core/include/lkl_kabi.h:159` reader: `LKL_KABI_OFFSETS(LKL_KABI_DECL_OFF)`
-  - `core/net/net_sock.c:994` writer in op_recv: `*(int *)(uiob + KB->uio_uio_rw) = UIO_RD;`
-  - `core/net/net_sock.c:994` writer in op_recv: `*(int *)(uiob + KB->uio_uio_rw) = UIO_RD;`
-  - `core/net/net_sock.c:1094` writer in peek_readable: `*(int *)(uiob + KB->uio_uio_rw) = UIO_RD;`
-  - `core/net/net_sock.c:1094` writer in peek_readable: `*(int *)(uiob + KB->uio_uio_rw) = UIO_RD;`
-  - `core/net/net_sock.c:1127` writer in urgent_pending: `*(int *)(uiob + KB->uio_uio_rw) = UIO_RD;`
-  - `core/net/net_sock.c:1127` writer in urgent_pending: `*(int *)(uiob + KB->uio_uio_rw) = UIO_RD;`
+  - `core/net/net_sock.c:1002` writer in op_recv: `*(int *)(uiob + KB->uio_uio_rw) = UIO_RD;`
+  - `core/net/net_sock.c:1002` writer in op_recv: `*(int *)(uiob + KB->uio_uio_rw) = UIO_RD;`
+  - `core/net/net_sock.c:1107` writer in peek_readable: `*(int *)(uiob + KB->uio_uio_rw) = UIO_RD;`
+  - `core/net/net_sock.c:1107` writer in peek_readable: `*(int *)(uiob + KB->uio_uio_rw) = UIO_RD;`
+  - `core/net/net_sock.c:1144` writer in urgent_pending: `*(int *)(uiob + KB->uio_uio_rw) = UIO_RD;`
+  - `core/net/net_sock.c:1144` writer in urgent_pending: `*(int *)(uiob + KB->uio_uio_rw) = UIO_RD;`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `X(uio, uio_rw)`.
-  - Nearby error-handling evidence: `core/bridge/bridge.c:531: return e == 0 && *(long *)(uiob + KB->uio_uio_resid) == 1;`; `core/bridge/bridge.c:725: e = KI->soreceive(c->so, NULL, uiob, NULL, &control, &flags);`; `core/bridge/bridge.c:726: if (control != NULL)`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3656: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3657: err = lkl_win_init();`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd.c:1689: return LKL_ENOSYS;`; `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/net/net_sock.c:1096: e = KI->soreceive(s->so, &psa, uiob, NULL, NULL, &flags);`; `core/net/net_sock.c:1097: if (psa != NULL)`; `core/net/net_sock.c:1129: e = KI->soreceive(s->so, &psa, uiob, NULL, NULL, &flags);`; `core/net/net_sock.c:1130: if (psa != NULL)`
+  - Nearby error-handling evidence: `core/bridge/bridge.c:531: return e == 0 && *(long *)(uiob + KB->uio_uio_resid) == 1;`; `core/bridge/bridge.c:725: e = KI->soreceive(c->so, NULL, uiob, NULL, &control, &flags);`; `core/bridge/bridge.c:726: if (control != NULL)`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3656: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3657: err = lkl_win_init();`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd.c:1689: return LKL_ENOSYS;`; `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/net/net_sock.c:1109: e = KI->soreceive(s->so, &psa, uiob, NULL, NULL, &flags);`; `core/net/net_sock.c:1110: if (psa != NULL)`; `core/net/net_sock.c:1146: e = KI->soreceive(s->so, &psa, uiob, NULL, NULL, &flags);`; `core/net/net_sock.c:1147: if (psa != NULL)`
 
 ### `kabi.offset.uio.uio_segflg`
 
@@ -6416,17 +6415,17 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/entry/keep.c:75` reader in lkl_tables_validate: `LKL_KABI_OFFSETS(X)`
   - `core/entry/keep.c:75` reader in lkl_tables_validate: `LKL_KABI_OFFSETS(X)`
   - `core/include/lkl_kabi.h:159` reader: `LKL_KABI_OFFSETS(LKL_KABI_DECL_OFF)`
-  - `core/net/net_sock.c:993` writer in op_recv: `*(int *)(uiob + KB->uio_uio_segflg) = UIOSEG_SYS;`
-  - `core/net/net_sock.c:993` writer in op_recv: `*(int *)(uiob + KB->uio_uio_segflg) = UIOSEG_SYS;`
-  - `core/net/net_sock.c:1093` writer in peek_readable: `*(int *)(uiob + KB->uio_uio_segflg) = UIOSEG_SYS;`
-  - `core/net/net_sock.c:1093` writer in peek_readable: `*(int *)(uiob + KB->uio_uio_segflg) = UIOSEG_SYS;`
-  - `core/net/net_sock.c:1126` writer in urgent_pending: `*(int *)(uiob + KB->uio_uio_segflg) = UIOSEG_SYS;`
-  - `core/net/net_sock.c:1126` writer in urgent_pending: `*(int *)(uiob + KB->uio_uio_segflg) = UIOSEG_SYS;`
+  - `core/net/net_sock.c:1001` writer in op_recv: `*(int *)(uiob + KB->uio_uio_segflg) = UIOSEG_SYS;`
+  - `core/net/net_sock.c:1001` writer in op_recv: `*(int *)(uiob + KB->uio_uio_segflg) = UIOSEG_SYS;`
+  - `core/net/net_sock.c:1106` writer in peek_readable: `*(int *)(uiob + KB->uio_uio_segflg) = UIOSEG_SYS;`
+  - `core/net/net_sock.c:1106` writer in peek_readable: `*(int *)(uiob + KB->uio_uio_segflg) = UIOSEG_SYS;`
+  - `core/net/net_sock.c:1143` writer in urgent_pending: `*(int *)(uiob + KB->uio_uio_segflg) = UIOSEG_SYS;`
+  - `core/net/net_sock.c:1143` writer in urgent_pending: `*(int *)(uiob + KB->uio_uio_segflg) = UIOSEG_SYS;`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `X(uio, uio_segflg)`.
-  - Nearby error-handling evidence: `core/bridge/bridge.c:725: e = KI->soreceive(c->so, NULL, uiob, NULL, &control, &flags);`; `core/dev/dev_blk_file.c:220: return LKL_ENOSYS;`; `core/dev/dev_blk_file.c:225: return LKL_EINVAL;`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3656: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3657: err = lkl_win_init();`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd.c:1689: return LKL_ENOSYS;`; `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/net/net_sock.c:1096: e = KI->soreceive(s->so, &psa, uiob, NULL, NULL, &flags);`; `core/net/net_sock.c:1129: e = KI->soreceive(s->so, &psa, uiob, NULL, NULL, &flags);`
+  - Nearby error-handling evidence: `core/bridge/bridge.c:725: e = KI->soreceive(c->so, NULL, uiob, NULL, &control, &flags);`; `core/dev/dev_blk_file.c:220: return LKL_ENOSYS;`; `core/dev/dev_blk_file.c:225: return LKL_EINVAL;`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3656: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3657: err = lkl_win_init();`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd.c:1689: return LKL_ENOSYS;`; `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/net/net_sock.c:1109: e = KI->soreceive(s->so, &psa, uiob, NULL, NULL, &flags);`; `core/net/net_sock.c:1146: e = KI->soreceive(s->so, &psa, uiob, NULL, NULL, &flags);`
 
 ### `kabi.offset.uio.uio_td`
 
@@ -6460,17 +6459,17 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/entry/keep.c:75` reader in lkl_tables_validate: `LKL_KABI_OFFSETS(X)`
   - `core/entry/keep.c:75` reader in lkl_tables_validate: `LKL_KABI_OFFSETS(X)`
   - `core/include/lkl_kabi.h:159` reader: `LKL_KABI_OFFSETS(LKL_KABI_DECL_OFF)`
-  - `core/net/net_sock.c:995` writer in op_recv: `*(void **)(uiob + KB->uio_uio_td) = td;`
-  - `core/net/net_sock.c:995` writer in op_recv: `*(void **)(uiob + KB->uio_uio_td) = td;`
-  - `core/net/net_sock.c:1095` writer in peek_readable: `*(void **)(uiob + KB->uio_uio_td) = td;`
-  - `core/net/net_sock.c:1095` writer in peek_readable: `*(void **)(uiob + KB->uio_uio_td) = td;`
-  - `core/net/net_sock.c:1128` writer in urgent_pending: `*(void **)(uiob + KB->uio_uio_td) = td;`
-  - `core/net/net_sock.c:1128` writer in urgent_pending: `*(void **)(uiob + KB->uio_uio_td) = td;`
+  - `core/net/net_sock.c:1003` writer in op_recv: `*(void **)(uiob + KB->uio_uio_td) = td;`
+  - `core/net/net_sock.c:1003` writer in op_recv: `*(void **)(uiob + KB->uio_uio_td) = td;`
+  - `core/net/net_sock.c:1108` writer in peek_readable: `*(void **)(uiob + KB->uio_uio_td) = td;`
+  - `core/net/net_sock.c:1108` writer in peek_readable: `*(void **)(uiob + KB->uio_uio_td) = td;`
+  - `core/net/net_sock.c:1145` writer in urgent_pending: `*(void **)(uiob + KB->uio_uio_td) = td;`
+  - `core/net/net_sock.c:1145` writer in urgent_pending: `*(void **)(uiob + KB->uio_uio_td) = td;`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `X(uio, uio_td)`.
-  - Nearby error-handling evidence: `core/bridge/bridge.c:531: return e == 0 && *(long *)(uiob + KB->uio_uio_resid) == 1;`; `core/bridge/bridge.c:725: e = KI->soreceive(c->so, NULL, uiob, NULL, &control, &flags);`; `core/bridge/bridge.c:726: if (control != NULL)`; `core/dev/dev_blk_file.c:220: return LKL_ENOSYS;`; `core/dev/dev_blk_file.c:225: return LKL_EINVAL;`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3656: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3657: err = lkl_win_init();`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd.c:1689: return LKL_ENOSYS;`; `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/net/net_sock.c:1096: e = KI->soreceive(s->so, &psa, uiob, NULL, NULL, &flags);`; `core/net/net_sock.c:1097: if (psa != NULL)`; `core/net/net_sock.c:1129: e = KI->soreceive(s->so, &psa, uiob, NULL, NULL, &flags);`; `core/net/net_sock.c:1130: if (psa != NULL)`
+  - Nearby error-handling evidence: `core/bridge/bridge.c:531: return e == 0 && *(long *)(uiob + KB->uio_uio_resid) == 1;`; `core/bridge/bridge.c:725: e = KI->soreceive(c->so, NULL, uiob, NULL, &control, &flags);`; `core/bridge/bridge.c:726: if (control != NULL)`; `core/dev/dev_blk_file.c:220: return LKL_ENOSYS;`; `core/dev/dev_blk_file.c:225: return LKL_EINVAL;`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3656: return LKL_ENOSYS;`; `core/dev/dev_gpu.c:3657: err = lkl_win_init();`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd.c:1689: return LKL_ENOSYS;`; `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/net/net_sock.c:1109: e = KI->soreceive(s->so, &psa, uiob, NULL, NULL, &flags);`; `core/net/net_sock.c:1110: if (psa != NULL)`; `core/net/net_sock.c:1146: e = KI->soreceive(s->so, &psa, uiob, NULL, NULL, &flags);`; `core/net/net_sock.c:1147: if (psa != NULL)`
 
 ### `kabi.offset.vm_page.phys_addr`
 
@@ -6485,8 +6484,8 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Source call/access/provider sites:
   - `core/entry/keep.c:75` reader in lkl_tables_validate: `LKL_KABI_OFFSETS(X)`
   - `core/entry/keep.c:75` reader in lkl_tables_validate: `LKL_KABI_OFFSETS(X)`
-  - `core/host/host.c:200` reader in lkl_host_init: `kabi->vm_page_phys_addr == LKL_KABI_ABSENT || kabi->mtx_mtx_lock == LKL_KABI_ABSENT)`
-  - `core/host/host.c:200` reader in lkl_host_init: `kabi->vm_page_phys_addr == LKL_KABI_ABSENT || kabi->mtx_mtx_lock == LKL_KABI_ABSENT)`
+  - `core/host/host.c:201` reader in lkl_host_init: `kabi->vm_page_phys_addr == LKL_KABI_ABSENT || kabi->mtx_mtx_lock == LKL_KABI_ABSENT)`
+  - `core/host/host.c:201` reader in lkl_host_init: `kabi->vm_page_phys_addr == LKL_KABI_ABSENT || kabi->mtx_mtx_lock == LKL_KABI_ABSENT)`
   - `core/host/host_mem.c:161` reader in ram_single_group: `f->pa = *(u64 *)((char *)pg[k] + host_kabi->vm_page_phys_addr);`
   - `core/host/host_mem.c:161` reader in ram_single_group: `f->pa = *(u64 *)((char *)pg[k] + host_kabi->vm_page_phys_addr);`
   - `core/host/host_mem.c:343` reader in ram_alloc: `pa = *(u64 *)((char *)m + host_kabi->vm_page_phys_addr);`
@@ -6501,9 +6500,9 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
   - `kmod/lkl_loader/lkl_tables.c:936` provider in lkl_native_tables: `LKL_KABI_OFFSETS(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/host/host.c:200: kabi->vm_page_phys_addr == LKL_KABI_ABSENT || kabi->mtx_mtx_lock == LKL_KABI_ABSENT)`
+  - Nearby source evidence: `core/host/host.c:201: kabi->vm_page_phys_addr == LKL_KABI_ABSENT || kabi->mtx_mtx_lock == LKL_KABI_ABSENT)`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `X(vm_page, phys_addr)`.
-  - Nearby error-handling evidence: `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/host/host.c:201: return LKL_EINVAL;`; `core/host/host.c:202: if (cfg != NULL && cfg->one_cpu_plus1 != 0) {`; `core/host/host.c:203: if (ki->cpuset_setthread == NULL)`; `core/host/host_mem.c:575: if (m != NULL) {`; `kmod/lkl_loader/lkl_tables.c:192: if (first == NULL)`; `kmod/lkl_loader/lkl_tables.c:193: return (NULL);`
+  - Nearby error-handling evidence: `core/entry/keep.c:74: #define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/host/host.c:202: return LKL_EINVAL;`; `core/host/host.c:203: if (cfg != NULL && cfg->one_cpu_plus1 != 0) {`; `core/host/host.c:204: if (ki->cpuset_setthread == NULL)`; `core/host/host_mem.c:575: if (m != NULL) {`; `kmod/lkl_loader/lkl_tables.c:192: if (first == NULL)`; `kmod/lkl_loader/lkl_tables.c:193: return (NULL);`
 
 ### `kabi.offset.vmspace.vm_map`
 
@@ -6569,17 +6568,17 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Source call/access/provider sites:
   - `core/entry/keep.c:78` reader in lkl_tables_validate: `LKL_KABI_SIZES(X)`
   - `core/entry/keep.c:78` reader in lkl_tables_validate: `LKL_KABI_SIZES(X)`
-  - `core/host/host.c:197` reader in lkl_host_init: `if (kabi->sizeof_mtx == 0 || kabi->sizeof_callout == 0 ||`
-  - `core/host/host.c:197` reader in lkl_host_init: `if (kabi->sizeof_mtx == 0 || kabi->sizeof_callout == 0 ||`
+  - `core/host/host.c:198` reader in lkl_host_init: `if (kabi->sizeof_mtx == 0 || kabi->sizeof_callout == 0 ||`
+  - `core/host/host.c:198` reader in lkl_host_init: `if (kabi->sizeof_mtx == 0 || kabi->sizeof_callout == 0 ||`
   - `core/host/host_timer.c:329` reader in host_op_timer_alloc: `t = host_kmalloc(TIMER_HDR + host_kabi->sizeof_callout, 1);`
   - `core/host/host_timer.c:329` reader in host_op_timer_alloc: `t = host_kmalloc(TIMER_HDR + host_kabi->sizeof_callout, 1);`
   - `core/include/lkl_kabi.h:161` reader: `LKL_KABI_SIZES(LKL_KABI_DECL_SIZE)`
   - `kmod/lkl_loader/lkl_tables.c:942` provider in lkl_native_tables: `LKL_KABI_SIZES(X)`
   - `kmod/lkl_loader/lkl_tables.c:942` provider in lkl_native_tables: `LKL_KABI_SIZES(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/host/host.c:200: kabi->vm_page_phys_addr == LKL_KABI_ABSENT || kabi->mtx_mtx_lock == LKL_KABI_ABSENT)`
+  - Nearby source evidence: `core/host/host.c:201: kabi->vm_page_phys_addr == LKL_KABI_ABSENT || kabi->mtx_mtx_lock == LKL_KABI_ABSENT)`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `X(callout)`.
-  - Nearby error-handling evidence: `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/entry/keep.c:81: #define X(s, f) if (kb->s##_##f != LKL_KABI_ABSENT && kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/host/host.c:194: return err;`; `core/host/host.c:196: return LKL_ENOSYS;`; `core/host/host_timer.c:330: if (t == NULL)`; `core/host/host_timer.c:331: return NULL;`
+  - Nearby error-handling evidence: `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/entry/keep.c:81: #define X(s, f) if (kb->s##_##f != LKL_KABI_ABSENT && kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/host/host.c:195: return err;`; `core/host/host.c:197: return LKL_ENOSYS;`; `core/host/host_timer.c:330: if (t == NULL)`; `core/host/host_timer.c:331: return NULL;`
 
 ### `kabi.size.fork_req`
 
@@ -6597,13 +6596,13 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/proc/proc_core.c:671` reader in do_fork: `if (VK->sizeof_fork_req == 0 || VK->sizeof_fork_req > sizeof(frbuf)) {`
   - `core/proc/proc_core.c:671` reader in do_fork: `if (VK->sizeof_fork_req == 0 || VK->sizeof_fork_req > sizeof(frbuf)) {`
   - `core/proc/proc_core.c:671` reader in do_fork: `if (VK->sizeof_fork_req == 0 || VK->sizeof_fork_req > sizeof(frbuf)) {`
-  - `core/proc/proc_core.c:1385` reader in lkl_proc_init: `if (VK->sizeof_fork_req == 0 || VK->proc_p_threads == LKL_KABI_ABSENT)`
-  - `core/proc/proc_core.c:1385` reader in lkl_proc_init: `if (VK->sizeof_fork_req == 0 || VK->proc_p_threads == LKL_KABI_ABSENT)`
+  - `core/proc/proc_core.c:1387` reader in lkl_proc_init: `if (VK->sizeof_fork_req == 0 || VK->proc_p_threads == LKL_KABI_ABSENT)`
+  - `core/proc/proc_core.c:1387` reader in lkl_proc_init: `if (VK->sizeof_fork_req == 0 || VK->proc_p_threads == LKL_KABI_ABSENT)`
   - `kmod/lkl_loader/lkl_tables.c:942` provider in lkl_native_tables: `LKL_KABI_SIZES(X)`
   - `kmod/lkl_loader/lkl_tables.c:942` provider in lkl_native_tables: `LKL_KABI_SIZES(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `X(fork_req)`.
-  - Nearby error-handling evidence: `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/entry/keep.c:81: #define X(s, f) if (kb->s##_##f != LKL_KABI_ABSENT && kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/proc/proc_core.c:669: return;`; `core/proc/proc_core.c:674: return;`; `core/proc/proc_core.c:1382: return LKL_EINVAL;`; `core/proc/proc_core.c:1384: return LKL_EALREADY;`; `core/proc/proc_core.c:1386: return LKL_EINVAL;`; `core/proc/proc_core.c:1388: return LKL_ENOSYS; /* the loader did not bind the K2 imports (see KPI doc section 1) */`
+  - Nearby error-handling evidence: `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/entry/keep.c:81: #define X(s, f) if (kb->s##_##f != LKL_KABI_ABSENT && kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/proc/proc_core.c:669: return;`; `core/proc/proc_core.c:674: return;`; `core/proc/proc_core.c:1384: return LKL_EINVAL;`; `core/proc/proc_core.c:1386: return LKL_EALREADY;`; `core/proc/proc_core.c:1388: return LKL_EINVAL;`; `core/proc/proc_core.c:1390: return LKL_ENOSYS; /* the loader did not bind the K2 imports (see KPI doc section 1) */`
 
 ### `kabi.size.iovec`
 
@@ -6624,13 +6623,13 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/entry/keep.c:78` reader in lkl_tables_validate: `LKL_KABI_SIZES(X)`
   - `core/entry/keep.c:78` reader in lkl_tables_validate: `LKL_KABI_SIZES(X)`
   - `core/include/lkl_kabi.h:161` reader: `LKL_KABI_SIZES(LKL_KABI_DECL_SIZE)`
-  - `core/net/net_sock.c:1591` reader in lkl_net_init: `if (KB->sizeof_msghdr != 48 || KB->sizeof_iovec != 16 || KB->sizeof_sockaddr_in != 16 ||`
-  - `core/net/net_sock.c:1591` reader in lkl_net_init: `if (KB->sizeof_msghdr != 48 || KB->sizeof_iovec != 16 || KB->sizeof_sockaddr_in != 16 ||`
+  - `core/net/net_sock.c:1623` reader in lkl_net_init: `if (KB->sizeof_msghdr != 48 || KB->sizeof_iovec != 16 || KB->sizeof_sockaddr_in != 16 ||`
+  - `core/net/net_sock.c:1623` reader in lkl_net_init: `if (KB->sizeof_msghdr != 48 || KB->sizeof_iovec != 16 || KB->sizeof_sockaddr_in != 16 ||`
   - `kmod/lkl_loader/lkl_tables.c:942` provider in lkl_native_tables: `LKL_KABI_SIZES(X)`
   - `kmod/lkl_loader/lkl_tables.c:942` provider in lkl_native_tables: `LKL_KABI_SIZES(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `X(iovec)`.
-  - Nearby error-handling evidence: `core/dev/dev_gpu.c:3649: ki->m_freem == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL ||`; `core/dev/dev_gpu.c:3650: ki->kern_setsockopt == NULL || ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL)`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_snd.c:1683: if (ki->kq_op == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL || ki->kern_setsockopt == NULL ||`; `core/dev/dev_snd.c:1684: ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL || ki->nanouptime == NULL)`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd.c:1689: return LKL_ENOSYS;`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/entry/keep.c:81: #define X(s, f) if (kb->s##_##f != LKL_KABI_ABSENT && kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/net/net_sock.c:1588: return LKL_EALREADY;`; `core/net/net_sock.c:1589: if (nfwd > LKL_BOOT_MAX_FWD || (nfwd != 0 && fwd == NULL))`; `core/net/net_sock.c:1590: return LKL_EINVAL;`
+  - Nearby error-handling evidence: `core/dev/dev_gpu.c:3649: ki->m_freem == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL ||`; `core/dev/dev_gpu.c:3650: ki->kern_setsockopt == NULL || ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL)`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_snd.c:1683: if (ki->kq_op == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL || ki->kern_setsockopt == NULL ||`; `core/dev/dev_snd.c:1684: ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL || ki->nanouptime == NULL)`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd.c:1689: return LKL_ENOSYS;`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/entry/keep.c:81: #define X(s, f) if (kb->s##_##f != LKL_KABI_ABSENT && kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/net/net_sock.c:1620: return LKL_EALREADY;`; `core/net/net_sock.c:1621: if (nfwd > LKL_BOOT_MAX_FWD || (nfwd != 0 && fwd == NULL))`; `core/net/net_sock.c:1622: return LKL_EINVAL;`
 
 ### `kabi.size.msghdr`
 
@@ -6651,13 +6650,13 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/entry/keep.c:78` reader in lkl_tables_validate: `LKL_KABI_SIZES(X)`
   - `core/entry/keep.c:78` reader in lkl_tables_validate: `LKL_KABI_SIZES(X)`
   - `core/include/lkl_kabi.h:161` reader: `LKL_KABI_SIZES(LKL_KABI_DECL_SIZE)`
-  - `core/net/net_sock.c:1591` reader in lkl_net_init: `if (KB->sizeof_msghdr != 48 || KB->sizeof_iovec != 16 || KB->sizeof_sockaddr_in != 16 ||`
-  - `core/net/net_sock.c:1591` reader in lkl_net_init: `if (KB->sizeof_msghdr != 48 || KB->sizeof_iovec != 16 || KB->sizeof_sockaddr_in != 16 ||`
+  - `core/net/net_sock.c:1623` reader in lkl_net_init: `if (KB->sizeof_msghdr != 48 || KB->sizeof_iovec != 16 || KB->sizeof_sockaddr_in != 16 ||`
+  - `core/net/net_sock.c:1623` reader in lkl_net_init: `if (KB->sizeof_msghdr != 48 || KB->sizeof_iovec != 16 || KB->sizeof_sockaddr_in != 16 ||`
   - `kmod/lkl_loader/lkl_tables.c:942` provider in lkl_native_tables: `LKL_KABI_SIZES(X)`
   - `kmod/lkl_loader/lkl_tables.c:942` provider in lkl_native_tables: `LKL_KABI_SIZES(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `X(msghdr)`.
-  - Nearby error-handling evidence: `core/dev/dev_gpu.c:3649: ki->m_freem == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL ||`; `core/dev/dev_gpu.c:3650: ki->kern_setsockopt == NULL || ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL)`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_snd.c:1683: if (ki->kq_op == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL || ki->kern_setsockopt == NULL ||`; `core/dev/dev_snd.c:1684: ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL || ki->nanouptime == NULL)`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd.c:1689: return LKL_ENOSYS;`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/entry/keep.c:81: #define X(s, f) if (kb->s##_##f != LKL_KABI_ABSENT && kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/net/net_sock.c:1588: return LKL_EALREADY;`; `core/net/net_sock.c:1589: if (nfwd > LKL_BOOT_MAX_FWD || (nfwd != 0 && fwd == NULL))`; `core/net/net_sock.c:1590: return LKL_EINVAL;`
+  - Nearby error-handling evidence: `core/dev/dev_gpu.c:3649: ki->m_freem == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL ||`; `core/dev/dev_gpu.c:3650: ki->kern_setsockopt == NULL || ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL)`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_snd.c:1683: if (ki->kq_op == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL || ki->kern_setsockopt == NULL ||`; `core/dev/dev_snd.c:1684: ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL || ki->nanouptime == NULL)`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd.c:1689: return LKL_ENOSYS;`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/entry/keep.c:81: #define X(s, f) if (kb->s##_##f != LKL_KABI_ABSENT && kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/net/net_sock.c:1620: return LKL_EALREADY;`; `core/net/net_sock.c:1621: if (nfwd > LKL_BOOT_MAX_FWD || (nfwd != 0 && fwd == NULL))`; `core/net/net_sock.c:1622: return LKL_EINVAL;`
 
 ### `kabi.size.mtx`
 
@@ -6671,8 +6670,8 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Source call/access/provider sites:
   - `core/entry/keep.c:78` reader in lkl_tables_validate: `LKL_KABI_SIZES(X)`
   - `core/entry/keep.c:78` reader in lkl_tables_validate: `LKL_KABI_SIZES(X)`
-  - `core/host/host.c:197` reader in lkl_host_init: `if (kabi->sizeof_mtx == 0 || kabi->sizeof_callout == 0 ||`
-  - `core/host/host.c:197` reader in lkl_host_init: `if (kabi->sizeof_mtx == 0 || kabi->sizeof_callout == 0 ||`
+  - `core/host/host.c:198` reader in lkl_host_init: `if (kabi->sizeof_mtx == 0 || kabi->sizeof_callout == 0 ||`
+  - `core/host/host.c:198` reader in lkl_host_init: `if (kabi->sizeof_mtx == 0 || kabi->sizeof_callout == 0 ||`
   - `core/host/host_wait.c:52` reader in host_wait_init: `wb_stride = (host_kabi->sizeof_mtx + 63ul) & ~63ul;`
   - `core/host/host_wait.c:52` reader in host_wait_init: `wb_stride = (host_kabi->sizeof_mtx + 63ul) & ~63ul;`
   - `core/host/host_wait.c:222` reader in lkl_host_hlock_alloc: `l = host_kmalloc(host_kabi->sizeof_mtx, 1);`
@@ -6685,9 +6684,9 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `kmod/lkl_loader/lkl_tables.c:942` provider in lkl_native_tables: `LKL_KABI_SIZES(X)`
   - `kmod/lkl_loader/lkl_tables.c:942` provider in lkl_native_tables: `LKL_KABI_SIZES(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/host/host.c:200: kabi->vm_page_phys_addr == LKL_KABI_ABSENT || kabi->mtx_mtx_lock == LKL_KABI_ABSENT)`; `core/host/host_wait.c:225: HK(mtx_init)(l + host_kabi->mtx_mtx_lock, "lklhlock", "lklhlock", 0);`; `core/proc/proc_core.c:57: VI->mtx_init(m + VK->mtx_mtx_lock, name, NULL, 0 /* MTX_DEF */);`
+  - Nearby source evidence: `core/host/host.c:201: kabi->vm_page_phys_addr == LKL_KABI_ABSENT || kabi->mtx_mtx_lock == LKL_KABI_ABSENT)`; `core/host/host_wait.c:225: HK(mtx_init)(l + host_kabi->mtx_mtx_lock, "lklhlock", "lklhlock", 0);`; `core/proc/proc_core.c:57: VI->mtx_init(m + VK->mtx_mtx_lock, name, NULL, 0 /* MTX_DEF */);`
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `X(mtx)`.
-  - Nearby error-handling evidence: `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/entry/keep.c:81: #define X(s, f) if (kb->s##_##f != LKL_KABI_ABSENT && kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/host/host.c:194: return err;`; `core/host/host.c:196: return LKL_ENOSYS;`; `core/host/host_wait.c:54: if (mem == NULL)`; `core/host/host_wait.c:55: return LKL_ENOMEM;`; `core/host/host_wait.c:221: return NULL;`; `core/host/host_wait.c:224: if (l != NULL) {`; `core/proc/proc_core.c:53: if (m == NULL)`; `core/proc/proc_core.c:54: return NULL;`; `core/proc/proc_core.c:58: return m;`
+  - Nearby error-handling evidence: `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/entry/keep.c:81: #define X(s, f) if (kb->s##_##f != LKL_KABI_ABSENT && kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/host/host.c:195: return err;`; `core/host/host.c:197: return LKL_ENOSYS;`; `core/host/host_wait.c:54: if (mem == NULL)`; `core/host/host_wait.c:55: return LKL_ENOMEM;`; `core/host/host_wait.c:221: return NULL;`; `core/host/host_wait.c:224: if (l != NULL) {`; `core/proc/proc_core.c:53: if (m == NULL)`; `core/proc/proc_core.c:54: return NULL;`; `core/proc/proc_core.c:58: return m;`
 
 ### `kabi.size.sigaction`
 
@@ -6724,13 +6723,13 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/entry/keep.c:78` reader in lkl_tables_validate: `LKL_KABI_SIZES(X)`
   - `core/entry/keep.c:78` reader in lkl_tables_validate: `LKL_KABI_SIZES(X)`
   - `core/include/lkl_kabi.h:161` reader: `LKL_KABI_SIZES(LKL_KABI_DECL_SIZE)`
-  - `core/net/net_sock.c:1591` reader in lkl_net_init: `if (KB->sizeof_msghdr != 48 || KB->sizeof_iovec != 16 || KB->sizeof_sockaddr_in != 16 ||`
-  - `core/net/net_sock.c:1591` reader in lkl_net_init: `if (KB->sizeof_msghdr != 48 || KB->sizeof_iovec != 16 || KB->sizeof_sockaddr_in != 16 ||`
+  - `core/net/net_sock.c:1623` reader in lkl_net_init: `if (KB->sizeof_msghdr != 48 || KB->sizeof_iovec != 16 || KB->sizeof_sockaddr_in != 16 ||`
+  - `core/net/net_sock.c:1623` reader in lkl_net_init: `if (KB->sizeof_msghdr != 48 || KB->sizeof_iovec != 16 || KB->sizeof_sockaddr_in != 16 ||`
   - `kmod/lkl_loader/lkl_tables.c:942` provider in lkl_native_tables: `LKL_KABI_SIZES(X)`
   - `kmod/lkl_loader/lkl_tables.c:942` provider in lkl_native_tables: `LKL_KABI_SIZES(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `X(sockaddr_in)`.
-  - Nearby error-handling evidence: `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/entry/keep.c:81: #define X(s, f) if (kb->s##_##f != LKL_KABI_ABSENT && kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/net/net_sock.c:1588: return LKL_EALREADY;`; `core/net/net_sock.c:1589: if (nfwd > LKL_BOOT_MAX_FWD || (nfwd != 0 && fwd == NULL))`; `core/net/net_sock.c:1590: return LKL_EINVAL;`
+  - Nearby error-handling evidence: `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/entry/keep.c:81: #define X(s, f) if (kb->s##_##f != LKL_KABI_ABSENT && kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/net/net_sock.c:1620: return LKL_EALREADY;`; `core/net/net_sock.c:1621: if (nfwd > LKL_BOOT_MAX_FWD || (nfwd != 0 && fwd == NULL))`; `core/net/net_sock.c:1622: return LKL_EINVAL;`
 
 ### `kabi.size.sockaddr_in6`
 
@@ -6745,13 +6744,13 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/entry/keep.c:78` reader in lkl_tables_validate: `LKL_KABI_SIZES(X)`
   - `core/entry/keep.c:78` reader in lkl_tables_validate: `LKL_KABI_SIZES(X)`
   - `core/include/lkl_kabi.h:161` reader: `LKL_KABI_SIZES(LKL_KABI_DECL_SIZE)`
-  - `core/net/net_sock.c:1592` reader in lkl_net_init: `KB->sizeof_sockaddr_in6 != 28 || KB->sizeof_sockaddr_storage != 128 || KB->sizeof_uio > 160 ||`
-  - `core/net/net_sock.c:1592` reader in lkl_net_init: `KB->sizeof_sockaddr_in6 != 28 || KB->sizeof_sockaddr_storage != 128 || KB->sizeof_uio > 160 ||`
+  - `core/net/net_sock.c:1624` reader in lkl_net_init: `KB->sizeof_sockaddr_in6 != 28 || KB->sizeof_sockaddr_storage != 128 || KB->sizeof_uio > 160 ||`
+  - `core/net/net_sock.c:1624` reader in lkl_net_init: `KB->sizeof_sockaddr_in6 != 28 || KB->sizeof_sockaddr_storage != 128 || KB->sizeof_uio > 160 ||`
   - `kmod/lkl_loader/lkl_tables.c:942` provider in lkl_native_tables: `LKL_KABI_SIZES(X)`
   - `kmod/lkl_loader/lkl_tables.c:942` provider in lkl_native_tables: `LKL_KABI_SIZES(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `X(sockaddr_in6)`.
-  - Nearby error-handling evidence: `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/entry/keep.c:81: #define X(s, f) if (kb->s##_##f != LKL_KABI_ABSENT && kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/net/net_sock.c:1589: if (nfwd > LKL_BOOT_MAX_FWD || (nfwd != 0 && fwd == NULL))`; `core/net/net_sock.c:1590: return LKL_EINVAL;`
+  - Nearby error-handling evidence: `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/entry/keep.c:81: #define X(s, f) if (kb->s##_##f != LKL_KABI_ABSENT && kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/net/net_sock.c:1621: if (nfwd > LKL_BOOT_MAX_FWD || (nfwd != 0 && fwd == NULL))`; `core/net/net_sock.c:1622: return LKL_EINVAL;`
 
 ### `kabi.size.sockaddr_storage`
 
@@ -6766,13 +6765,13 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/entry/keep.c:78` reader in lkl_tables_validate: `LKL_KABI_SIZES(X)`
   - `core/entry/keep.c:78` reader in lkl_tables_validate: `LKL_KABI_SIZES(X)`
   - `core/include/lkl_kabi.h:161` reader: `LKL_KABI_SIZES(LKL_KABI_DECL_SIZE)`
-  - `core/net/net_sock.c:1592` reader in lkl_net_init: `KB->sizeof_sockaddr_in6 != 28 || KB->sizeof_sockaddr_storage != 128 || KB->sizeof_uio > 160 ||`
-  - `core/net/net_sock.c:1592` reader in lkl_net_init: `KB->sizeof_sockaddr_in6 != 28 || KB->sizeof_sockaddr_storage != 128 || KB->sizeof_uio > 160 ||`
+  - `core/net/net_sock.c:1624` reader in lkl_net_init: `KB->sizeof_sockaddr_in6 != 28 || KB->sizeof_sockaddr_storage != 128 || KB->sizeof_uio > 160 ||`
+  - `core/net/net_sock.c:1624` reader in lkl_net_init: `KB->sizeof_sockaddr_in6 != 28 || KB->sizeof_sockaddr_storage != 128 || KB->sizeof_uio > 160 ||`
   - `kmod/lkl_loader/lkl_tables.c:942` provider in lkl_native_tables: `LKL_KABI_SIZES(X)`
   - `kmod/lkl_loader/lkl_tables.c:942` provider in lkl_native_tables: `LKL_KABI_SIZES(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `X(sockaddr_storage)`.
-  - Nearby error-handling evidence: `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/entry/keep.c:81: #define X(s, f) if (kb->s##_##f != LKL_KABI_ABSENT && kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/net/net_sock.c:1589: if (nfwd > LKL_BOOT_MAX_FWD || (nfwd != 0 && fwd == NULL))`; `core/net/net_sock.c:1590: return LKL_EINVAL;`
+  - Nearby error-handling evidence: `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/entry/keep.c:81: #define X(s, f) if (kb->s##_##f != LKL_KABI_ABSENT && kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/net/net_sock.c:1621: if (nfwd > LKL_BOOT_MAX_FWD || (nfwd != 0 && fwd == NULL))`; `core/net/net_sock.c:1622: return LKL_EINVAL;`
 
 ### `kabi.size.sx`
 
@@ -6915,13 +6914,13 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/entry/keep.c:78` reader in lkl_tables_validate: `LKL_KABI_SIZES(X)`
   - `core/entry/keep.c:78` reader in lkl_tables_validate: `LKL_KABI_SIZES(X)`
   - `core/include/lkl_kabi.h:161` reader: `LKL_KABI_SIZES(LKL_KABI_DECL_SIZE)`
-  - `core/net/net_sock.c:1592` reader in lkl_net_init: `KB->sizeof_sockaddr_in6 != 28 || KB->sizeof_sockaddr_storage != 128 || KB->sizeof_uio > 160 ||`
-  - `core/net/net_sock.c:1592` reader in lkl_net_init: `KB->sizeof_sockaddr_in6 != 28 || KB->sizeof_sockaddr_storage != 128 || KB->sizeof_uio > 160 ||`
+  - `core/net/net_sock.c:1624` reader in lkl_net_init: `KB->sizeof_sockaddr_in6 != 28 || KB->sizeof_sockaddr_storage != 128 || KB->sizeof_uio > 160 ||`
+  - `core/net/net_sock.c:1624` reader in lkl_net_init: `KB->sizeof_sockaddr_in6 != 28 || KB->sizeof_sockaddr_storage != 128 || KB->sizeof_uio > 160 ||`
   - `kmod/lkl_loader/lkl_tables.c:942` provider in lkl_native_tables: `LKL_KABI_SIZES(X)`
   - `kmod/lkl_loader/lkl_tables.c:942` provider in lkl_native_tables: `LKL_KABI_SIZES(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `X(uio)`.
-  - Nearby error-handling evidence: `core/dev/dev_blk_file.c:225: return LKL_EINVAL;`; `core/dev/dev_blk_file.c:227: if (c == NULL)`; `core/dev/dev_gpu.c:3649: ki->m_freem == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL ||`; `core/dev/dev_gpu.c:3650: ki->kern_setsockopt == NULL || ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL)`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_snd.c:1683: if (ki->kq_op == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL || ki->kern_setsockopt == NULL ||`; `core/dev/dev_snd.c:1684: ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL || ki->nanouptime == NULL)`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd.c:1689: return LKL_ENOSYS;`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/entry/keep.c:81: #define X(s, f) if (kb->s##_##f != LKL_KABI_ABSENT && kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/net/net_sock.c:1589: if (nfwd > LKL_BOOT_MAX_FWD || (nfwd != 0 && fwd == NULL))`; `core/net/net_sock.c:1590: return LKL_EINVAL;`
+  - Nearby error-handling evidence: `core/dev/dev_blk_file.c:225: return LKL_EINVAL;`; `core/dev/dev_blk_file.c:227: if (c == NULL)`; `core/dev/dev_gpu.c:3649: ki->m_freem == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL ||`; `core/dev/dev_gpu.c:3650: ki->kern_setsockopt == NULL || ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL)`; `core/dev/dev_gpu.c:3651: return LKL_ENOSYS;`; `core/dev/dev_snd.c:1683: if (ki->kq_op == NULL || ki->kern_socket == NULL || ki->kern_connectat == NULL || ki->kern_sendit == NULL || ki->soreceive == NULL || ki->kern_setsockopt == NULL ||`; `core/dev/dev_snd.c:1684: ki->kern_close == NULL || ki->fget == NULL || ki->fdrop == NULL || ki->finstall == NULL || ki->nanouptime == NULL)`; `core/dev/dev_snd.c:1685: return LKL_ENOSYS;`; `core/dev/dev_snd.c:1689: return LKL_ENOSYS;`; `core/entry/keep.c:77: #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }`; `core/entry/keep.c:81: #define X(s, f) if (kb->s##_##f != LKL_KABI_ABSENT && kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }`; `core/net/net_sock.c:1621: if (nfwd > LKL_BOOT_MAX_FWD || (nfwd != 0 && fwd == NULL))`; `core/net/net_sock.c:1622: return LKL_EINVAL;`
 
 ### `kabi.size.vm_page`
 
@@ -7090,12 +7089,12 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/proc/proc_core.c:686` reader in do_fork: `FLD32(ps, VK->sigacts_ps_flag) = f & ~(VK->k_PS_NOCLDWAIT | VEC_BSD_PS_CLDSIGIGN);`
   - `core/proc/proc_core.c:688` reader in do_fork: `if ((f & (VK->k_PS_NOCLDWAIT | VEC_BSD_PS_CLDSIGIGN)) != 0 && !proc_g.nocld_logged) {`
   - `core/proc/proc_core.c:688` reader in do_fork: `if ((f & (VK->k_PS_NOCLDWAIT | VEC_BSD_PS_CLDSIGIGN)) != 0 && !proc_g.nocld_logged) {`
-  - `core/proc/proc_core.c:1448` reader in lkl_proc_init: `FLD32(ps, VK->sigacts_ps_flag) &= ~(VK->k_PS_NOCLDWAIT | VEC_BSD_PS_CLDSIGIGN); /* 10.60 exit1 (raw 0xbd8a6d) reparents on either bit: console 2026-11-20, a child of the kproc was reparented to init and lingered */`
-  - `core/proc/proc_core.c:1448` reader in lkl_proc_init: `FLD32(ps, VK->sigacts_ps_flag) &= ~(VK->k_PS_NOCLDWAIT | VEC_BSD_PS_CLDSIGIGN); /* 10.60 exit1 (raw 0xbd8a6d) reparents on either bit: console 2026-11-20, a child of the kproc was reparented to init and lingered */`
+  - `core/proc/proc_core.c:1450` reader in lkl_proc_init: `FLD32(ps, VK->sigacts_ps_flag) &= ~(VK->k_PS_NOCLDWAIT | VEC_BSD_PS_CLDSIGIGN); /* 10.60 exit1 (raw 0xbd8a6d) reparents on either bit: console 2026-11-20, a child of the kproc was reparented to init and lingered */`
+  - `core/proc/proc_core.c:1450` reader in lkl_proc_init: `FLD32(ps, VK->sigacts_ps_flag) &= ~(VK->k_PS_NOCLDWAIT | VEC_BSD_PS_CLDSIGIGN); /* 10.60 exit1 (raw 0xbd8a6d) reparents on either bit: console 2026-11-20, a child of the kproc was reparented to init and lingered */`
   - `kmod/lkl_loader/lkl_tables.c:958` provider in lkl_native_tables: `LKL_KABI_CONSTS(X)`
   - `kmod/lkl_loader/lkl_tables.c:958` provider in lkl_native_tables: `LKL_KABI_CONSTS(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
-  - Nearby source evidence: `core/proc/proc_core.c:684: VI->mtx_lock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `core/proc/proc_core.c:687: VI->mtx_unlock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `core/proc/proc_core.c:1447: VI->mtx_lock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `core/proc/proc_core.c:1449: VI->mtx_unlock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`
+  - Nearby source evidence: `core/proc/proc_core.c:684: VI->mtx_lock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `core/proc/proc_core.c:687: VI->mtx_unlock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `core/proc/proc_core.c:1449: VI->mtx_lock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`; `core/proc/proc_core.c:1451: VI->mtx_unlock_flags_(vec_ps_lock(ps), 0, "lkl", 0);`
 - Return/error contract: /* sigacts.ps_flag: children leave no zombies (0x1) */; declared return/signature `X(PS_NOCLDWAIT)`.
 
 ### `kabi.constant.P_HADTHREADS`
@@ -7152,15 +7151,15 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/bridge/bridge.c:479` reader in op_open: `KI->soupcall_set(c->so, SB_RCV, br_upcall, NULL);`
   - `core/bridge/bridge.c:866` reader in op_relay_open: `KI->soupcall_set(rl->so, SB_RCV, br_upcall, NULL); /* data, EOF and reset wake the guest relay thread like a connection's */`
   - `core/include/lkl_kabi.h:162` reader: `LKL_KABI_CONSTS(LKL_KABI_DECL_CONST)`
-  - `core/net/net_sock.c:256` reader in attach: `KI->soupcall_set(s->so, SB_RCV, net_upcall, NULL);`
-  - `core/net/net_sock.c:277` reader in detach_close: `KI->soupcall_clear(s->so, SB_RCV);`
-  - `core/net/net_sock.c:613` reader in op_listen: `KI->soupcall_clear(s->so, SB_RCV);`
-  - `core/net/net_sock.c:618` reader in op_listen: `KI->soupcall_set(s->so, SB_RCV, net_upcall, NULL);`
+  - `core/net/net_sock.c:264` reader in attach: `KI->soupcall_set(s->so, SB_RCV, net_upcall, NULL);`
+  - `core/net/net_sock.c:285` reader in detach_close: `KI->soupcall_clear(s->so, SB_RCV);`
+  - `core/net/net_sock.c:621` reader in op_listen: `KI->soupcall_clear(s->so, SB_RCV);`
+  - `core/net/net_sock.c:626` reader in op_listen: `KI->soupcall_set(s->so, SB_RCV, net_upcall, NULL);`
   - `kmod/lkl_loader/lkl_tables.c:958` provider in lkl_native_tables: `LKL_KABI_CONSTS(X)`
   - `kmod/lkl_loader/lkl_tables.c:958` provider in lkl_native_tables: `LKL_KABI_CONSTS(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: /* soupcall_set/clear `which`: 11.4 #define SO_RCV 1 / SO_SND 2 (socketvar.h:334), 14.4 enum sb_which { SO_RCV, SO_SND } = 0/1 (sockbuf.h:177) */; declared return/signature `X(SO_RCV)`.
-  - Nearby error-handling evidence: `core/bridge/bridge.c:302: if (rl->so != NULL) {`; `core/bridge/bridge.c:479: KI->soupcall_set(c->so, SB_RCV, br_upcall, NULL);`; `core/bridge/bridge.c:863: if (fp != NULL) {`; `core/bridge/bridge.c:866: KI->soupcall_set(rl->so, SB_RCV, br_upcall, NULL); /* data, EOF and reset wake the guest relay thread like a connection's */`; `core/net/net_sock.c:256: KI->soupcall_set(s->so, SB_RCV, net_upcall, NULL);`; `core/net/net_sock.c:259: return 0;`; `core/net/net_sock.c:612: return nerr(KI->kern_listen(td, s->fd, r->backlog));`; `core/net/net_sock.c:618: KI->soupcall_set(s->so, SB_RCV, net_upcall, NULL);`; `core/net/net_sock.c:621: return nerr(e);`
+  - Nearby error-handling evidence: `core/bridge/bridge.c:302: if (rl->so != NULL) {`; `core/bridge/bridge.c:479: KI->soupcall_set(c->so, SB_RCV, br_upcall, NULL);`; `core/bridge/bridge.c:863: if (fp != NULL) {`; `core/bridge/bridge.c:866: KI->soupcall_set(rl->so, SB_RCV, br_upcall, NULL); /* data, EOF and reset wake the guest relay thread like a connection's */`; `core/net/net_sock.c:264: KI->soupcall_set(s->so, SB_RCV, net_upcall, NULL);`; `core/net/net_sock.c:267: return 0;`; `core/net/net_sock.c:620: return nerr(KI->kern_listen(td, s->fd, r->backlog));`; `core/net/net_sock.c:626: KI->soupcall_set(s->so, SB_RCV, net_upcall, NULL);`; `core/net/net_sock.c:629: return nerr(e);`
 
 ### `kabi.constant.SO_SND`
 
@@ -7175,15 +7174,15 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/bridge/bridge.c:393` reader in conn_release: `KI->soupcall_clear(c->so, SB_SND);`
   - `core/bridge/bridge.c:480` reader in op_open: `KI->soupcall_set(c->so, SB_SND, br_upcall, NULL);`
   - `core/include/lkl_kabi.h:162` reader: `LKL_KABI_CONSTS(LKL_KABI_DECL_CONST)`
-  - `core/net/net_sock.c:257` reader in attach: `KI->soupcall_set(s->so, SB_SND, net_upcall, NULL);`
-  - `core/net/net_sock.c:278` reader in detach_close: `KI->soupcall_clear(s->so, SB_SND);`
-  - `core/net/net_sock.c:614` reader in op_listen: `KI->soupcall_clear(s->so, SB_SND);`
-  - `core/net/net_sock.c:619` reader in op_listen: `KI->soupcall_set(s->so, SB_SND, net_upcall, NULL);`
+  - `core/net/net_sock.c:265` reader in attach: `KI->soupcall_set(s->so, SB_SND, net_upcall, NULL);`
+  - `core/net/net_sock.c:286` reader in detach_close: `KI->soupcall_clear(s->so, SB_SND);`
+  - `core/net/net_sock.c:622` reader in op_listen: `KI->soupcall_clear(s->so, SB_SND);`
+  - `core/net/net_sock.c:627` reader in op_listen: `KI->soupcall_set(s->so, SB_SND, net_upcall, NULL);`
   - `kmod/lkl_loader/lkl_tables.c:958` provider in lkl_native_tables: `LKL_KABI_CONSTS(X)`
   - `kmod/lkl_loader/lkl_tables.c:958` provider in lkl_native_tables: `LKL_KABI_CONSTS(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `X(SO_SND)`.
-  - Nearby error-handling evidence: `core/bridge/bridge.c:480: KI->soupcall_set(c->so, SB_SND, br_upcall, NULL);`; `core/net/net_sock.c:257: KI->soupcall_set(s->so, SB_SND, net_upcall, NULL);`; `core/net/net_sock.c:259: return 0;`; `core/net/net_sock.c:612: return nerr(KI->kern_listen(td, s->fd, r->backlog));`; `core/net/net_sock.c:619: KI->soupcall_set(s->so, SB_SND, net_upcall, NULL);`; `core/net/net_sock.c:621: return nerr(e);`
+  - Nearby error-handling evidence: `core/bridge/bridge.c:480: KI->soupcall_set(c->so, SB_SND, br_upcall, NULL);`; `core/net/net_sock.c:265: KI->soupcall_set(s->so, SB_SND, net_upcall, NULL);`; `core/net/net_sock.c:267: return 0;`; `core/net/net_sock.c:620: return nerr(KI->kern_listen(td, s->fd, r->backlog));`; `core/net/net_sock.c:627: KI->soupcall_set(s->so, SB_SND, net_upcall, NULL);`; `core/net/net_sock.c:629: return nerr(e);`
 
 ### `kabi.constant.SRQ_HOLDTD`
 
@@ -7197,10 +7196,10 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: native endpoint / reaper, native loader (not the portable blob).
 - Source call/access/provider sites:
   - `core/include/lkl_kabi.h:162` reader: `LKL_KABI_CONSTS(LKL_KABI_DECL_CONST)`
-  - `core/proc/proc_core.c:770` reader in do_fork: `VI->sched_add(td2, P_SRQ_BORING | (int)VK->k_SRQ_HOLDTD);`
-  - `core/proc/proc_core.c:770` reader in do_fork: `VI->sched_add(td2, P_SRQ_BORING | (int)VK->k_SRQ_HOLDTD);`
-  - `core/proc/proc_thread.c:99` reader in bsd_thread_create: `VI->sched_add(newtd, P_SRQ_BORING | (int)k->k_SRQ_HOLDTD);`
-  - `core/proc/proc_thread.c:99` reader in bsd_thread_create: `VI->sched_add(newtd, P_SRQ_BORING | (int)k->k_SRQ_HOLDTD);`
+  - `core/proc/proc_core.c:772` reader in do_fork: `VI->sched_add(td2, P_SRQ_BORING | (int)VK->k_SRQ_HOLDTD);`
+  - `core/proc/proc_core.c:772` reader in do_fork: `VI->sched_add(td2, P_SRQ_BORING | (int)VK->k_SRQ_HOLDTD);`
+  - `core/proc/proc_thread.c:101` reader in bsd_thread_create: `VI->sched_add(newtd, P_SRQ_BORING | (int)k->k_SRQ_HOLDTD);`
+  - `core/proc/proc_thread.c:101` reader in bsd_thread_create: `VI->sched_add(newtd, P_SRQ_BORING | (int)k->k_SRQ_HOLDTD);`
   - `kmod/lkl_loader/lkl_tables.c:958` provider in lkl_native_tables: `LKL_KABI_CONSTS(X)`
   - `kmod/lkl_loader/lkl_tables.c:958` provider in lkl_native_tables: `LKL_KABI_CONSTS(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
@@ -7306,10 +7305,10 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: native endpoint / reaper, native loader (not the portable blob).
 - Source call/access/provider sites:
   - `core/include/lkl_kabi.h:162` reader: `LKL_KABI_CONSTS(LKL_KABI_DECL_CONST)`
-  - `core/proc/proc_core.c:769` reader in do_fork: `FLD32(td2, VK->thread_td_state) = VK->k_TDS_CAN_RUN;`
-  - `core/proc/proc_core.c:769` reader in do_fork: `FLD32(td2, VK->thread_td_state) = VK->k_TDS_CAN_RUN;`
-  - `core/proc/proc_thread.c:98` reader in bsd_thread_create: `FLD32(newtd, k->thread_td_state) = k->k_TDS_CAN_RUN;`
-  - `core/proc/proc_thread.c:98` reader in bsd_thread_create: `FLD32(newtd, k->thread_td_state) = k->k_TDS_CAN_RUN;`
+  - `core/proc/proc_core.c:771` reader in do_fork: `FLD32(td2, VK->thread_td_state) = VK->k_TDS_CAN_RUN;`
+  - `core/proc/proc_core.c:771` reader in do_fork: `FLD32(td2, VK->thread_td_state) = VK->k_TDS_CAN_RUN;`
+  - `core/proc/proc_thread.c:100` reader in bsd_thread_create: `FLD32(newtd, k->thread_td_state) = k->k_TDS_CAN_RUN;`
+  - `core/proc/proc_thread.c:100` reader in bsd_thread_create: `FLD32(newtd, k->thread_td_state) = k->k_TDS_CAN_RUN;`
   - `kmod/lkl_loader/lkl_tables.c:958` provider in lkl_native_tables: `LKL_KABI_CONSTS(X)`
   - `kmod/lkl_loader/lkl_tables.c:958` provider in lkl_native_tables: `LKL_KABI_CONSTS(X)`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
@@ -8483,17 +8482,17 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 
 ### `inline.core.entry.test_k1.c.assembly.5bc7efcc5760`
 
-- Declaration: `core/entry/test_k1.c:276` — `__asm__ volatile("movabsq $0x8000000000000000, %%rax\n\tmovq (%%rax), %%rax" ::: "rax", "memory")`.
+- Declaration: `core/entry/test_k1.c:275` — `__asm__ volatile("movabsq $0x8000000000000000, %%rax\n\tmovq (%%rax), %%rax" ::: "rax", "memory")`.
 - Short test name: `inline.entry.test_k1.fault_body`.
 - Native 11.4: not established by native source evidence for this tier
 - Native 14.4: not established by native source evidence for this tier
 - PS5 table checker: not checked by ps5-table-check.py; requires source review / native validation; no PS5 run.
 - Context: control syscall / core state machine.
 - Source call/access/provider sites:
-  - `core/entry/test_k1.c:276` reader in fault_body: `__asm__ volatile("movabsq $0x8000000000000000, %%rax\n\tmovq (%%rax), %%rax" ::: "rax", "memory")`
+  - `core/entry/test_k1.c:275` reader in fault_body: `__asm__ volatile("movabsq $0x8000000000000000, %%rax\n\tmovq (%%rax), %%rax" ::: "rax", "memory")`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `__asm__ volatile("movabsq $0x8000000000000000, %%rax\n\tmovq (%%rax), %%rax" ::: "rax", "memory")`.
-  - Nearby error-handling evidence: `core/entry/test_k1.c:279: return 0;`
+  - Nearby error-handling evidence: `core/entry/test_k1.c:278: return 0;`
 
 ### `inline.core.frame.frame_uapi.h.layout_assert.05d99ebe195c`
 
@@ -8699,20 +8698,20 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 
 ### `inline.core.include.lkl_core_abi.h.layout_assert.71f18ff0202b`
 
-- Declaration: `core/include/lkl_core_abi.h:805` — `_Static_assert(sizeof(struct lkl_trace_event) == 128, "lkl_trace_event layout")`.
+- Declaration: `core/include/lkl_core_abi.h:728` — `_Static_assert(sizeof(struct lkl_trace_event) == 128, "lkl_trace_event layout")`.
 - Short test name: `inline.include.lkl_core_abi.layout.lkl_trace_event`.
 - Native 11.4: not established by native source evidence for this tier
 - Native 14.4: not established by native source evidence for this tier
 - PS5 table checker: not checked by ps5-table-check.py; requires source review / native validation; no PS5 run.
 - Context: no classified core/loader call site; inspect sites.
 - Source call/access/provider sites:
-  - `core/include/lkl_core_abi.h:805` reader: `_Static_assert(sizeof(struct lkl_trace_event) == 128, "lkl_trace_event layout")`
+  - `core/include/lkl_core_abi.h:728` reader: `_Static_assert(sizeof(struct lkl_trace_event) == 128, "lkl_trace_event layout")`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `_Static_assert(sizeof(struct lkl_trace_event) == 128, "lkl_trace_event layout")`.
 
 ### `inline.core.include.lkl_core_abi.h.layout_assert.93562a4e2e4c`
 
-- Declaration: `core/include/lkl_core_abi.h:1017` — `_Static_assert(sizeof(struct lkl_snap_task) == 168, "lkl_snap_task layout")`.
+- Declaration: `core/include/lkl_core_abi.h:940` — `_Static_assert(sizeof(struct lkl_snap_task) == 168, "lkl_snap_task layout")`.
 - Short test name: `inline.include.lkl_core_abi.layout.lkl_snap_task`.
 - Source contract: /* struct lkl_snap_task.utime_ns/stime_ns exist */
 - Native 11.4: not established by native source evidence for this tier
@@ -8720,7 +8719,7 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - PS5 table checker: not checked by ps5-table-check.py; requires source review / native validation; no PS5 run.
 - Context: no classified core/loader call site; inspect sites.
 - Source call/access/provider sites:
-  - `core/include/lkl_core_abi.h:1017` reader: `_Static_assert(sizeof(struct lkl_snap_task) == 168, "lkl_snap_task layout")`
+  - `core/include/lkl_core_abi.h:940` reader: `_Static_assert(sizeof(struct lkl_snap_task) == 168, "lkl_snap_task layout")`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: /* struct lkl_snap_task.utime_ns/stime_ns exist */; declared return/signature `_Static_assert(sizeof(struct lkl_snap_task) == 168, "lkl_snap_task layout")`.
 
@@ -8752,17 +8751,17 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 
 ### `inline.core.include.lkl_core_abi.h.layout_assert.add497dbd4ae`
 
-- Declaration: `core/include/lkl_core_abi.h:1116` — `_Static_assert(sizeof(struct lkl_snap_census_task) == 192, "lkl_snap_census_task layout")`.
+- Declaration: `core/include/lkl_core_abi.h:1039` — `_Static_assert(sizeof(struct lkl_snap_census_task) == 192, "lkl_snap_census_task layout")`.
 - Short test name: `inline.include.lkl_core_abi.layout.lkl_snap_census_task`.
 - Native 11.4: not established by native source evidence for this tier
 - Native 14.4: not established by native source evidence for this tier
 - PS5 table checker: not checked by ps5-table-check.py; requires source review / native validation; no PS5 run.
 - Context: no classified core/loader call site; inspect sites.
 - Source call/access/provider sites:
-  - `core/include/lkl_core_abi.h:1116` reader: `_Static_assert(sizeof(struct lkl_snap_census_task) == 192, "lkl_snap_census_task layout")`
+  - `core/include/lkl_core_abi.h:1039` reader: `_Static_assert(sizeof(struct lkl_snap_census_task) == 192, "lkl_snap_census_task layout")`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `_Static_assert(sizeof(struct lkl_snap_census_task) == 192, "lkl_snap_census_task layout")`.
-  - Nearby error-handling evidence: `core/include/lkl_core_abi.h:1113: lkl_s64 sleep_pc[12]; /* the 12 innermost return addresses of its last schedule(), relative to sleep_base */`
+  - Nearby error-handling evidence: `core/include/lkl_core_abi.h:1036: lkl_s64 sleep_pc[12]; /* the 12 innermost return addresses of its last schedule(), relative to sleep_base */`
 
 ### `inline.core.include.lkl_core_abi.h.layout_assert.be57c418721c`
 
@@ -8792,14 +8791,14 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 
 ### `inline.core.include.lkl_core_abi.h.layout_assert.e3045edd50fe`
 
-- Declaration: `core/include/lkl_core_abi.h:726` — `_Static_assert(sizeof(struct lkl_ctl_console_args) == 48, "lkl_ctl_console_args layout")`.
+- Declaration: `core/include/lkl_core_abi.h:649` — `_Static_assert(sizeof(struct lkl_ctl_console_args) == 48, "lkl_ctl_console_args layout")`.
 - Short test name: `inline.include.lkl_core_abi.layout.lkl_ctl_console_args`.
 - Native 11.4: not established by native source evidence for this tier
 - Native 14.4: not established by native source evidence for this tier
 - PS5 table checker: not checked by ps5-table-check.py; requires source review / native validation; no PS5 run.
 - Context: no classified core/loader call site; inspect sites.
 - Source call/access/provider sites:
-  - `core/include/lkl_core_abi.h:726` reader: `_Static_assert(sizeof(struct lkl_ctl_console_args) == 48, "lkl_ctl_console_args layout")`
+  - `core/include/lkl_core_abi.h:649` reader: `_Static_assert(sizeof(struct lkl_ctl_console_args) == 48, "lkl_ctl_console_args layout")`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `_Static_assert(sizeof(struct lkl_ctl_console_args) == 48, "lkl_ctl_console_args layout")`.
 
@@ -8898,14 +8897,14 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 
 ### `inline.core.net.net_sock.c.layout_assert.c4285c8d11c0`
 
-- Declaration: `core/net/net_sock.c:757` — `_Static_assert(sizeof(struct fb_msghdr) == 48 && sizeof(struct fb_iovec) == 16, "amd64 msghdr/iovec")`.
+- Declaration: `core/net/net_sock.c:765` — `_Static_assert(sizeof(struct fb_msghdr) == 48 && sizeof(struct fb_iovec) == 16, "amd64 msghdr/iovec")`.
 - Short test name: `inline.net.net_sock.layout.fb_msghdr`.
 - Native 11.4: not established by native source evidence for this tier
 - Native 14.4: not established by native source evidence for this tier
 - PS5 table checker: not checked by ps5-table-check.py; requires source review / native validation; no PS5 run.
 - Context: socket / upcall.
 - Source call/access/provider sites:
-  - `core/net/net_sock.c:757` reader: `_Static_assert(sizeof(struct fb_msghdr) == 48 && sizeof(struct fb_iovec) == 16, "amd64 msghdr/iovec")`
+  - `core/net/net_sock.c:765` reader: `_Static_assert(sizeof(struct fb_msghdr) == 48 && sizeof(struct fb_iovec) == 16, "amd64 msghdr/iovec")`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `_Static_assert(sizeof(struct fb_msghdr) == 48 && sizeof(struct fb_iovec) == 16, "amd64 msghdr/iovec")`.
 
@@ -16042,11 +16041,11 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - PS5 table checker: not checked by ps5-table-check.py; requires source review / native validation; no PS5 run.
 - Context: LKL host callback / worker, native loader (not the portable blob).
 - Source call/access/provider sites:
-  - `core/host/host_thread.c:435` provider in host_thread_create_named: `err = HK(kproc_kthread_add)(kthread_main, l, &g_kproc, &td, 0, (int)pages, "lkl", "%s", name);`
+  - `core/host/host_thread.c:437` provider in host_thread_create_named: `err = HK(kproc_kthread_add)(kthread_main, l, &g_kproc, &td, 0, (int)pages, "lkl", "%s", name);`
   - `kmod/lkl_loader/lkl_tables.c:838` provider in lkl_native_tables: `BIND(kproc_kthread_add, kproc_kthread_add);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `void ( * fn ) ( void * )`.
-  - Nearby error-handling evidence: `core/host/host_thread.c:435: err = HK(kproc_kthread_add)(kthread_main, l, &g_kproc, &td, 0, (int)pages, "lkl", "%s", name);`; `core/host/host_thread.c:436: if (err != 12 /* ENOMEM */ || tries >= 500)`
+  - Nearby error-handling evidence: `core/host/host_thread.c:437: err = HK(kproc_kthread_add)(kthread_main, l, &g_kproc, &td, 0, (int)pages, "lkl", "%s", name);`; `core/host/host_thread.c:438: if (err != 12 /* ENOMEM */ || tries >= 500)`
 
 ### `hook.kimports.smp_rendezvous.action`
 
@@ -16091,10 +16090,10 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - PS5 table checker: not checked by ps5-table-check.py; requires source review / native validation; no PS5 run.
 - Context: socket / upcall.
 - Source call/access/provider sites:
-  - `core/net/net_sock.c:623` provider in op_listen: `KI->solisten_upcall_set(s->so, net_upcall, NULL);`
+  - `core/net/net_sock.c:631` provider in op_listen: `KI->solisten_upcall_set(s->so, net_upcall, NULL);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: /* THUNK both tiers (K5): arm/clear the upcall of a LISTENING socket. 14.4: solisten_upcall_set(so, func, arg) (a * listener's so_rcv/so_snd are a union with the solisten fields, soupcall_set/clear would corrupt sol_lock); * 11.4: soupcall_set(so, SO_RCV, func, arg) / soupcall_clear(so, SO_RCV) when func is NULL. */; declared return/signature `int ( * func ) ( lki_ptr so , void * arg , int waitflag )`.
-  - Nearby error-handling evidence: `core/net/net_sock.c:621: return nerr(e);`; `core/net/net_sock.c:623: KI->solisten_upcall_set(s->so, net_upcall, NULL);`; `core/net/net_sock.c:626: return 0;`
+  - Nearby error-handling evidence: `core/net/net_sock.c:629: return nerr(e);`; `core/net/net_sock.c:631: KI->solisten_upcall_set(s->so, net_upcall, NULL);`; `core/net/net_sock.c:634: return 0;`
 
 ### `hook.kimports.soupcall_set.func`
 
@@ -16109,13 +16108,13 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/bridge/bridge.c:479` provider in op_open: `KI->soupcall_set(c->so, SB_RCV, br_upcall, NULL);`
   - `core/bridge/bridge.c:480` provider in op_open: `KI->soupcall_set(c->so, SB_SND, br_upcall, NULL);`
   - `core/bridge/bridge.c:866` provider in op_relay_open: `KI->soupcall_set(rl->so, SB_RCV, br_upcall, NULL); /* data, EOF and reset wake the guest relay thread like a connection's */`
-  - `core/net/net_sock.c:256` provider in attach: `KI->soupcall_set(s->so, SB_RCV, net_upcall, NULL);`
-  - `core/net/net_sock.c:257` provider in attach: `KI->soupcall_set(s->so, SB_SND, net_upcall, NULL);`
-  - `core/net/net_sock.c:618` provider in op_listen: `KI->soupcall_set(s->so, SB_RCV, net_upcall, NULL);`
-  - `core/net/net_sock.c:619` provider in op_listen: `KI->soupcall_set(s->so, SB_SND, net_upcall, NULL);`
+  - `core/net/net_sock.c:264` provider in attach: `KI->soupcall_set(s->so, SB_RCV, net_upcall, NULL);`
+  - `core/net/net_sock.c:265` provider in attach: `KI->soupcall_set(s->so, SB_SND, net_upcall, NULL);`
+  - `core/net/net_sock.c:626` provider in op_listen: `KI->soupcall_set(s->so, SB_RCV, net_upcall, NULL);`
+  - `core/net/net_sock.c:627` provider in op_listen: `KI->soupcall_set(s->so, SB_SND, net_upcall, NULL);`
 - Lock and CPU lease: Linux kernel atomics/locks require the single CPU lease; documented lease-free helpers may use compiler atomics only (docs/KERNEL_LKL_KPI.md §Host-called Linux helpers and the CPU lease). A BSD call has no presumed lease or lock state without cited site evidence.
 - Return/error contract: No per-call errno/NULL contract stated in source; inspect the cited call sites.; declared return/signature `int ( * func ) ( lki_ptr so , void * arg , int waitflag )`.
-  - Nearby error-handling evidence: `core/bridge/bridge.c:479: KI->soupcall_set(c->so, SB_RCV, br_upcall, NULL);`; `core/bridge/bridge.c:480: KI->soupcall_set(c->so, SB_SND, br_upcall, NULL);`; `core/bridge/bridge.c:863: if (fp != NULL) {`; `core/bridge/bridge.c:866: KI->soupcall_set(rl->so, SB_RCV, br_upcall, NULL); /* data, EOF and reset wake the guest relay thread like a connection's */`; `core/net/net_sock.c:256: KI->soupcall_set(s->so, SB_RCV, net_upcall, NULL);`; `core/net/net_sock.c:259: return 0;`; `core/net/net_sock.c:257: KI->soupcall_set(s->so, SB_SND, net_upcall, NULL);`; `core/net/net_sock.c:618: KI->soupcall_set(s->so, SB_RCV, net_upcall, NULL);`; `core/net/net_sock.c:621: return nerr(e);`; `core/net/net_sock.c:619: KI->soupcall_set(s->so, SB_SND, net_upcall, NULL);`
+  - Nearby error-handling evidence: `core/bridge/bridge.c:479: KI->soupcall_set(c->so, SB_RCV, br_upcall, NULL);`; `core/bridge/bridge.c:480: KI->soupcall_set(c->so, SB_SND, br_upcall, NULL);`; `core/bridge/bridge.c:863: if (fp != NULL) {`; `core/bridge/bridge.c:866: KI->soupcall_set(rl->so, SB_RCV, br_upcall, NULL); /* data, EOF and reset wake the guest relay thread like a connection's */`; `core/net/net_sock.c:264: KI->soupcall_set(s->so, SB_RCV, net_upcall, NULL);`; `core/net/net_sock.c:267: return 0;`; `core/net/net_sock.c:265: KI->soupcall_set(s->so, SB_SND, net_upcall, NULL);`; `core/net/net_sock.c:626: KI->soupcall_set(s->so, SB_RCV, net_upcall, NULL);`; `core/net/net_sock.c:629: return nerr(e);`; `core/net/net_sock.c:627: KI->soupcall_set(s->so, SB_SND, net_upcall, NULL);`
 
 ### `hook.moduledata.evhand`
 

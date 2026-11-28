@@ -211,8 +211,6 @@ int lkl_get_free_irq(const char *u) { (void)u; g_irq_numbers_used++; return g_ir
 void lkl_put_irq(int i, const char *u) { (void)i; (void)u; g_irq_numbers_used--; }
 int lkl_is_running(void) { return g_running; }
 int lkl_host_is_dead(void) { return atomic_load(&g_dead); }
-/* the balloon device (dev_balloon.c): a timed wait on a word (the host layer's lkl_host_wait_ms: 0 = the word changed, 1 = DEAD, 2 = timed out), and the frame table (absent unless a test installs one) */
-struct lkl_ram_frame *lkl_ram_frame; unsigned long lkl_ram_nframes;
 int (*lkl_host_ram_exports_live)(void);   /* the gpu device's in-place hold hook (core/host/host.c in the blob and the other host tests): no RAMMAP windows here */
 /* lkl_host_wait_ms_teardown / lkl_host_wake: one bucket (mutex+cond) for every word; DEAD does not interrupt it (teardown waits are DEAD-agnostic). */
 static pthread_mutex_t g_wb_m = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_wb_c = PTHREAD_COND_INITIALIZER;
@@ -227,22 +225,6 @@ int lkl_host_wait_ms_teardown(lkl_u32 *word, lkl_u32 val, lkl_u32 timeout_ms)
     pthread_mutex_lock(&g_wb_m);
     while (__atomic_load_n(word, __ATOMIC_SEQ_CST) == val)
         if (pthread_cond_timedwait(&g_wb_c, &g_wb_m, &ts) != 0) { r = 2; break; }
-    pthread_mutex_unlock(&g_wb_m);
-    return r;
-}
-int lkl_host_wait_ms(lkl_u32 *word, lkl_u32 val, lkl_u32 timeout_ms)
-{
-    struct timespec ts;
-    int r = 0;
-
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += timeout_ms / 1000; ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
-    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-    pthread_mutex_lock(&g_wb_m);
-    while (__atomic_load_n(word, __ATOMIC_SEQ_CST) == val) {
-        if (atomic_load(&g_dead)) { r = 1; break; }
-        if (pthread_cond_timedwait(&g_wb_c, &g_wb_m, &ts) != 0) { r = 2; break; }
-    }
     pthread_mutex_unlock(&g_wb_m);
     return r;
 }
@@ -262,7 +244,7 @@ int lkl_win_import_fd_at(int kfd, lkl_u64 wbase, lkl_u64 wlen, void *out) { (voi
 int lkl_win_release(lkl_u64 id) { (void)id; return 0; }
 
 /* LKL RAM window: guest buffers and rings live here. */
-#define ARENA_BYTES (64u << 20)                      /* 32 windows of 2 MiB for the balloon tests (dev_balloon_host.inc) */
+#define ARENA_BYTES (4u << 20)
 static unsigned char *g_arena; static unsigned long g_arena_off;
 unsigned long lkl_host_ram_base(void) { return (unsigned long)g_arena; }
 unsigned long lkl_host_ram_size(void) { return ARENA_BYTES; }
@@ -398,7 +380,6 @@ static int mock_finstall(void *td, void *fp, int *fd, int flags, void *fcaps)
 static int mock_fdrop(void *fp, void *td) { (void)td; atomic_fetch_add(&g_fdrop_count, 1); ((struct mock_file *)fp)->refs--; return 0; }
 
 static struct lkl_kimports g_ki; static struct lkl_kabi g_kabi;
-static void mock_nanouptime(void *ts) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); ((long long *)ts)[0] = t.tv_sec; ((long long *)ts)[1] = t.tv_nsec; }
 static void fill_tables(void)
 {
     memset(&g_ki, 0, sizeof(g_ki)); memset(&g_kabi, 0, sizeof(g_kabi));
@@ -407,7 +388,6 @@ static void fill_tables(void)
     g_ki.kern_fsync = (void *)mock_kern_fsync; g_ki.kern_close = (void *)mock_kern_close;
     g_ki.fget = (void *)mock_fget; g_ki.finstall = (void *)mock_finstall; g_ki.fdrop = (void *)mock_fdrop;
     g_ki.cap_rights_init_ = (void *)mock_cap_rights_init;
-    g_ki.nanouptime = (void *)mock_nanouptime;
     g_kabi.magic = LKL_KABI_MAGIC; g_kabi.version = LKL_KABI_VERSION; g_kabi.size = sizeof(g_kabi);
     g_kabi.uio_uio_iov = offsetof(struct mock_uio, uio_iov);
     g_kabi.uio_uio_iovcnt = offsetof(struct mock_uio, uio_iovcnt);
@@ -428,7 +408,7 @@ struct vused { uint16_t flags, idx; struct vused_elem ring[]; };
 
 struct drv {
     uintptr_t base; int irq; int size;
-    struct { struct vdesc *desc; struct vavail *avail; struct vused *used; uint16_t num, next_desc, avail_idx; } q[3];
+    struct { struct vdesc *desc; struct vavail *avail; struct vused *used; uint16_t num, next_desc, avail_idx; } q[2];
     uint32_t id;
 };
 
@@ -1303,13 +1283,11 @@ static void t_add_failures(void)
 }
 
 #include "dev_vpci_host.inc"                                  /* the virtio-PCI transport (dev_vpci.c) tests */
-#include "dev_balloon_host.inc"                               /* the virtio-balloon device (dev_balloon.c) + LKL_CTL_BALLOON tests */
 
-int main(int argc, char **argv)
+int main(void)
 {
-    (void)argc; (void)argv;
     int fd = mkstemp(g_path); assert(fd >= 0); close(fd);
-    g_arena = aligned_alloc(2u << 20, ARENA_BYTES);
+    g_arena = aligned_alloc(4096, ARENA_BYTES);
     for (int i = 0; i < 4; i++) g_files[i].real_fd = -1;
     fill_tables();
     g_ops.mem_alloc = mock_mem_alloc; g_ops.mem_free = mock_mem_free;
@@ -1330,8 +1308,6 @@ int main(int argc, char **argv)
     t_wb_ring_full();
     t_wb_drain_on_shutdown(0);
     t_wb_drain_on_shutdown(1);
-#elif defined(BALLOON_ONLY)
-    balloon_tests(argc > 1 ? argv[1] : NULL);
 #else
     t_negotiate_and_config();
     t_dead_before_fini();
@@ -1352,7 +1328,6 @@ int main(int argc, char **argv)
     t_vpci_no_region();
     t_vpci_dataflow();
     t_vpci_coexist();
-    balloon_tests(NULL);
 
 #endif
 

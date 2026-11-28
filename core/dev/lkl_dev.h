@@ -158,22 +158,6 @@ struct lkl_snd_cfg {
 int  lkl_dev_snd_add(const struct lkl_snd_cfg *cfg, int *id_out);
 void lkl_dev_snd_stats(struct lkl_snd_stats *out);
 
-/* ---- virtio-balloon (dev_balloon.c; docs/PS5_GPU_BALLOON.md): the guest lends 2 MiB windows of its RAM to the controller.  BOOT only (like every device): lkl_dev_balloon_add(ram_bytes) once, when
- * LKL_CTL_BALLOON CONFIG enabled it (lkl_dev_balloon_enabled()).  Returns 0 or a FreeBSD errno (EINVAL, EBUSY exists already / the kernel runs, ENOMEM).  lkl_dev_balloon_ctl serves
- * LKL_CTL_BALLOON (any command, any state; ENXIO without a device); it may sleep (GET waits for the guest). */
-int  lkl_dev_balloon_add(lkl_u64 ram_bytes);
-int  lkl_dev_balloon_enabled(void);
-int  lkl_dev_balloon_ctl(struct lkl_ctl_balloon_args *a);
-/* Targets with LKL_TARGET_DMEM_POOL (core/target/ps5/ps5_ram.c): the balloon registers `pin` / `unpin` (guest RAM byte offsets, 4 KiB multiples) at BOOT and clears them at HALT; a pool export over donated RAM pins the lent
- * windows it maps (refused unless every covering window is lent) and PUT of a pinned window is EBUSY until the pool is released. */
-void lkl_target_balloon_bind(int (*pin)(lkl_u64 off, lkl_u64 len), void (*unpin)(lkl_u64 off, lkl_u64 len));
-int  lkl_dev_balloon_pin(lkl_u64 off, lkl_u64 len);      /* what the pool export calls (host tests too): 0, ENOENT (a covering window is not lent), EINVAL, ENXIO */
-void lkl_dev_balloon_unpin(lkl_u64 off, lkl_u64 len);
-#if LKL_CORE_TEST
-struct lkl_ctl_test_balloon_args;
-int  lkl_dev_balloon_test(struct lkl_ctl_test_balloon_args *a);   /* LKL_CTL_TEST_BALLOON (lkl_core_test_abi.h): fill / check / hash lent windows */
-#endif
-
 /* Host operations (ioremap/iomem_access of lkl_host_operations). */
 void *lkl_dev_ioremap(long addr, int size);
 int   lkl_dev_iomem_access(const volatile void *addr, void *val, int size, int write);

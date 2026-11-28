@@ -1115,12 +1115,6 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
         if (e)
             goto early_teardown;
     }
-    if (LKL_TARGET_BALLOON && lkl_dev_balloon_enabled()) {      /* LKL_CTL_BALLOON CONFIG enabled the balloon (docs/PS5_GPU_BALLOON.md) */
-        *step = 16;                     /* virtio-balloon */
-        e = lkl_dev_balloon_add(bargs.ram_bytes);
-        if (e)
-            goto early_teardown;
-    }
     if (bargs.netdev == 1) {
         /* The guest needs a link to configure (netplan/networkd bring up eth0 from the seed): a virtio-net device that only
          * carries the link (frames are dropped).  TCP/UDP/DNS leave the guest through the host-socket bridge, not the NIC. */

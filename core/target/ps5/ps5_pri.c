@@ -114,6 +114,8 @@ extern struct lkl_ktask *vec_ktask_of(void *td);      /* core/vec/vec_dispatch.c
 
 extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
 
+#include "ps5_cpu.inc"                          /* LKL_TARGET_GAME_CORES_ONLY (default off): cpu_bind_text / cpu_dump */
+
 static const struct lkl_kimports *ki;
 static void (*sched_prio_fn)(void *td, unsigned prio);
 static void (*sched_lend_fn)(void *td, unsigned prio);
@@ -578,6 +580,7 @@ born_dump(void)
 void
 ps5_pri_bind(unsigned long long text_base, const struct lkl_kimports *imp)
 {
+    cpu_bind_text(text_base);
 #if LKL_PRI_BORN || LKL_PRI_GUEST != 0
     lkl_host_born_hook = born_hook;
 #endif
@@ -734,6 +737,7 @@ static unsigned dump_calls;
 void
 ps5_pri_exit_dump(void)
 {
+    cpu_dump();
     lkl_printf("ps5: pri exit cfg elev=%d clamp=%d state=%s guest=%d rescue=%d ceiling=%d rr=%d haltboost=%d\n", (int)LKL_PRI_ELEVATE, (int)LKL_PRI_CLAMP, state, (int)LKL_PRI_GUEST, (int)LKL_PRI_RESCUE,
                (int)LKL_PRI_CEILING, (int)LKL_PRI_GUEST_RR, (int)LKL_PRI_HALT_BOOST);
 #if LKL_PRI_HALT_BOOST != 0
@@ -759,6 +763,7 @@ ps5_pri_dump(void)
 {
     unsigned i;
 
+    cpu_dump();
     lkl_printf("ps5: pri cfg elev=%d clamp=%d state=%s guest=%d rescue=%d ceiling=%d rr=%d haltboost=%d\n", (int)LKL_PRI_ELEVATE, (int)LKL_PRI_CLAMP, state, (int)LKL_PRI_GUEST, (int)LKL_PRI_RESCUE, (int)LKL_PRI_CEILING, (int)LKL_PRI_GUEST_RR, (int)LKL_PRI_HALT_BOOST);
 #if LKL_PRI_BORN
     born_dump();

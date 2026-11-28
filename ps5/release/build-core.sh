@@ -1,0 +1,18 @@
+#!/bin/sh
+# Build the release PS5 core blob from this tree with ps5/release/core.env.
+# usage: [LKL_SOURCE=/path/to/lkl/linux] [CORE_JOBS=N] ps5/release/build-core.sh OUT_NAME   -> build/OUT_NAME/lkl-core-ps5.blob
+# LKL_SOURCE must be github.com/lkl/linux checked out at the commit in kernel/.upstream (default: ~/lkl-freebsd/vendor/lkl).
+set -eu
+[ $# -eq 1 ] || { echo "usage: $0 OUT_NAME" >&2; exit 2; }
+root=$(cd -- "$(dirname -- "$0")/../.." && pwd)
+cd "$root"
+. ps5/release/core.env
+src=${LKL_SOURCE:-$HOME/lkl-freebsd/vendor/lkl}
+want=$(cat kernel/.upstream)
+have=$(git -C "$src" rev-parse HEAD)
+[ "$have" = "$want" ] || { echo "LKL source $src is at $have, kernel/.upstream wants $want" >&2; exit 2; }
+exec make core-blob PRIVATE= CORE_LKL_SOURCE="$src" CORE_JOBS="${CORE_JOBS:-8}" CORE_CC=gcc CORE_LD=ld CORE_OBJCOPY=objcopy \
+  CORE_OBJDUMP=objdump CORE_CONTAINER_IMAGE="${CORE_CONTAINER_IMAGE:-localhost/lklfb-ps5-build:latest}" \
+  LKL_CORE_TEST="$LKL_CORE_TEST" CORE_CONTAINERS="$CORE_CONTAINERS" LKL_TARGET="$LKL_TARGET" PS5_CORE_STAGES="$PS5_CORE_STAGES" \
+  KCFLAGS="$KCFLAGS" CORE_KERNEL_CACHE="${CORE_KERNEL_CACHE:-$HOME/.cache/lkl-core/kernel-v1}" CORE_KERNEL_CACHE_GB="${CORE_KERNEL_CACHE_GB:-12}" \
+  CORE_BUILD="build/$1" PS5_EXTRA_CFLAGS="$PS5_EXTRA_CFLAGS"

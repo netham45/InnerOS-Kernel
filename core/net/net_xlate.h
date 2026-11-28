@@ -91,6 +91,7 @@
 #define FB_FIONREAD 0x4004667fUL
 #define FB_FIONSPACE 0x40046676UL
 #define FB_EWOULDBLOCK 35
+#define FB_ENOTCONN 57
 #define FB_AT_FDCWD (-100)
 
 /* native errno -> Linux errno (positive); unknown -> EIO.  0 -> 0. */

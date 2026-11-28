@@ -142,8 +142,6 @@ _Static_assert(sizeof(struct lkl_sys_ctl_args) == 16, "sysent arg slots");
 #define LKL_ENOMEM     12
 #define LKL_EFAULT     14
 #define LKL_EBUSY      16
-#define LKL_ENOENT     2
-#define LKL_EAGAIN     35
 #define LKL_EINVAL     22
 #define LKL_ENXIO      6
 #define LKL_EALREADY   37
@@ -174,8 +172,7 @@ enum lkl_ctl_op {
     LKL_CTL_RAM        = 17,    /* struct lkl_ctl_ram_args: donate / return / query guest RAM that comes from physical memory the caller (the foreground app) owns (LKL_TARGET_RAM_DONATION targets; ENOSYS elsewhere) */
     LKL_CTL_RAMMAP     = 18,    /* struct lkl_ctl_rammap_args: map guest RAM frames into the CALLER's own address space (zero-copy export to the foreground app); LKL_TARGET_RAM_DONATION targets, ENOSYS elsewhere */
     LKL_CTL_DMEMPOOL   = 19,    /* struct lkl_ctl_dmempool_args: export a range of the CALLER's direct memory as a physical-run POOL the guest's host-visible blobs may be backed by (LKL_TARGET_DMEM_POOL targets, ENOSYS elsewhere) */
-    LKL_CTL_BALLOON    = 20,    /* struct lkl_ctl_balloon_args: GPU memory borrowed from guest RAM through a virtio balloon (docs/PS5_GPU_BALLOON.md); ENOSYS on a blob built without LKL_TARGET_BALLOON */
-    LKL_CTL_OP_MAX     = 21,
+    LKL_CTL_OP_MAX     = 20,
     /* 0x1000.. reserved for test-only ops; present only when the blob has
      * LKL_BLOB_F_CORE_TEST (built with LKL_CORE_TEST=1, default 0). */
     LKL_CTL_TEST_BASE  = 0x1000
@@ -376,80 +373,6 @@ struct lkl_ctl_dmempool_args {
     lkl_u32 nruns;                  /* out: runs of the pool just exported */
     lkl_u32 why;                    /* out: reason code of the most recent refusal (target-defined, PS5_RAM_WHY_*) */
     lkl_u64 why_va;                 /* out: where */
-};
-
-
-/* --- BALLOON (LKL_CTL_BALLOON; docs/PS5_GPU_BALLOON.md) -----------------------------------------------------------------------------------------------------
- * The guest's stock virtio-balloon driver lends 2 MiB WINDOWS of guest RAM to the controller (gpud): GET asks the guest to inflate and returns the windows as runs, PUT gives them back
- * (the caller has unmapped them), QUERY reports the counters and what the core wants back.  The core never hands a lent window back to the guest (a deflate request that names one is not
- * acknowledged until PUT) and never frees it to the host: the guest's RAM stays the owner's direct memory.  Every reply carries `epoch`; it changes at BOOT and at HALT/RESET, and a call
- * that carries an epoch (nonzero) that is not the current one fails ENOENT with nothing changed: the caller then drops its mappings WITHOUT PUT.  Calls other than CONFIG / QUERY need the
- * bound controller process on LKL_TARGET_RAM_DONATION targets (EPERM otherwise).  Errors: ENXIO (no balloon device / no running driver), EAGAIN (GET: floor or stale statistics refused, or
- * NO_RAISE found nothing idle: nothing granted), ENOMEM (GET: the guest cannot supply: dust cap / no progress, nothing granted), ENOENT (stale epoch / PUT of a window that is not lent), EINVAL.
- * GET waits (host wait, no spin) up to timeout_ms for the guest's inflation; it returns what it has at the deadline (partial grant: errno 0, bytes < wanted). */
-#define LKL_BALLOON_GET        1u
-#define LKL_BALLOON_PUT        2u
-#define LKL_BALLOON_QUERY      3u
-#define LKL_BALLOON_CONFIG     4u
-#define LKL_BALLOON_F_NO_RAISE 0x1u    /* GET: take idle ballooned windows only: never raise the guest's target, never wait */
-#define LKL_BALLOON_WINDOW     (2ull << 20)
-#define LKL_BALLOON_MAX_RUNS   64u
-/* CONFIG: the fields named in cfg_mask are applied (any time); `enable` takes effect at the next BOOT (EBUSY while a guest runs): BOOT adds the device iff enabled.  Defaults: floor 2 GiB,
- * reserve 64 MiB, idle_ms 2000, dust_max_pct 25, stats_max_age_ms 2000, contig off. */
-#define LKL_BALLOON_C_FLOOR    0x01u
-#define LKL_BALLOON_C_RESERVE  0x02u
-#define LKL_BALLOON_C_IDLE     0x04u
-#define LKL_BALLOON_C_DUST     0x08u
-#define LKL_BALLOON_C_STATS    0x10u
-#define LKL_BALLOON_C_ENABLE   0x20u
-#define LKL_BALLOON_C_CONTIG   0x40u   /* cfg_enable bit 1 of the value: windows must be physically consecutive to be lent */
-#define LKL_BALLOON_S_DEVICE   0x1u    /* state: the device exists */
-#define LKL_BALLOON_S_READY    0x2u    /* the guest driver is up (DRIVER_OK) */
-#define LKL_BALLOON_S_STATS    0x4u    /* a statistics snapshot is held */
-#define LKL_BALLOON_S_PRESSURE 0x8u    /* guest availability is below the floor */
-enum {
-    LKL_BALLOON_ST_GETS, LKL_BALLOON_ST_PUTS, LKL_BALLOON_ST_GRANTED_BYTES, LKL_BALLOON_ST_RETURNED_BYTES,
-    LKL_BALLOON_ST_INFLATE_BUFS, LKL_BALLOON_ST_DEFLATE_BUFS, LKL_BALLOON_ST_BAD_INFLATE, LKL_BALLOON_ST_BAD_DEFLATE,
-    LKL_BALLOON_ST_BAD_PFN, LKL_BALLOON_ST_FLOOR_REFUSED, LKL_BALLOON_ST_DEFLATE_WAIT_MS_MAX, LKL_BALLOON_ST_RESET_LENT,
-    LKL_BALLOON_ST_UNLENDABLE, LKL_BALLOON_ST_STATS_BUFS, LKL_BALLOON_ST_TARGET_RAISES, LKL_BALLOON_ST_TARGET_LOWERS,
-    LKL_BALLOON_ST_COUNT
-};
-struct lkl_balloon_run {
-    lkl_u64 off;                    /* guest RAM byte offset (guest physical address - lkl_host_ram_base()), a multiple of 2 MiB; runs are sorted ascending, never overlap, and are physically consecutive when `pa` is known */
-    lkl_u64 len;                    /* multiple of 2 MiB */
-    lkl_u64 pa;                     /* physical address of the first byte (targets with donated RAM; an assertion value for the caller, never an authority), 0 otherwise */
-};
-struct lkl_ctl_balloon_args {
-    lkl_u32 size;
-    lkl_u32 cmd;                    /* LKL_BALLOON_* */
-    lkl_u32 flags;                  /* LKL_BALLOON_F_* (GET) */
-    lkl_u32 timeout_ms;             /* GET: how long to wait for the guest (0 = idle windows only) */
-    lkl_u32 epoch;                  /* in: the caller's epoch (0 = unchecked); out: the current one */
-    lkl_u32 nruns;                  /* GET out: runs granted; PUT in: runs returned; QUERY out: runs a pending deflate waits for (REVOKE: release now) */
-    lkl_u64 bytes;                  /* GET in: bytes wanted (2 MiB multiple); out: bytes granted */
-    lkl_u32 cfg_mask;               /* CONFIG */
-    lkl_u32 cfg_enable;             /* CONFIG: bit 0 = enable, bit 1 = contig */
-    lkl_u64 floor_bytes;            /* CONFIG in; out: current */
-    lkl_u64 reserve_bytes;
-    lkl_u32 idle_ms;
-    lkl_u32 dust_max_pct;
-    lkl_u32 stats_max_age_ms;
-    lkl_u32 state;                  /* out: LKL_BALLOON_S_* */
-    lkl_u32 stats_age_ms;           /* out: age of the held statistics snapshot (0xffffffff = none) */
-    lkl_u32 revoke_windows;         /* out: windows a pending deflate waits for (may exceed the runs reported) */
-    lkl_u32 pending_deflates;       /* out: deflate buffers not yet acknowledged */
-    lkl_u32 pad;
-    lkl_u64 ram_bytes;              /* out (QUERY): guest RAM covered */
-    lkl_u64 balloon_bytes;          /* pages the guest holds in the balloon (all states, dust included) */
-    lkl_u64 idle_bytes;             /* whole windows held by the core, not lent */
-    lkl_u64 lent_bytes;             /* lent windows (incl. those a deflate waits for) */
-    lkl_u64 dust_bytes;             /* ballooned pages of windows that are not whole: never lent */
-    lkl_u64 target_bytes;           /* what the core asked the guest to hold (config num_pages) */
-    lkl_u64 actual_bytes;           /* what the guest reported holding (config actual) */
-    lkl_u64 reclaim_bytes;          /* the core wants this much back (a request, not a promise: idle chunks first) */
-    lkl_u64 guest_total_bytes, guest_free_bytes, guest_avail_bytes;   /* statistics snapshot (0 = unknown) */
-    lkl_u64 stat[LKL_BALLOON_ST_COUNT];
-    struct lkl_balloon_run run[LKL_BALLOON_MAX_RUNS];
 };
 
 /* --- LIFECYCLE -----------------------------------------------------

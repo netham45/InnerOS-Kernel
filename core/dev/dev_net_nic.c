@@ -111,6 +111,69 @@ static lkl_u32 icmp_reply(const struct lkl_nic_cfg *c, const lkl_u8 *f, lkl_u32 
     return off + n;
 }
 
+/* ---- ICMP echo proxy (see dev_net_nic.h) ---- */
+
+/* An address the proxy refuses to send to the host: 0/8, loopback, anything inside the guest's subnet (the guest itself, the gateway answers for itself), multicast and class E (which includes the limited broadcast). */
+static int fwd_refused_dst(const struct lkl_nic_cfg *c, const lkl_u8 *d)
+{
+    lkl_u32 i;
+    int same = 1;
+
+    if (d[0] == 0 || d[0] == 127 || d[0] >= 224)
+        return 1;
+    for (i = 0; i < 4; i++)
+        if ((d[i] & c->mask[i]) != (c->guest_ip[i] & c->mask[i]))
+            same = 0;
+    return same;
+}
+
+int lkl_nic_icmp_classify(const struct lkl_nic_cfg *c, const lkl_u8 *f, lkl_u32 len, struct lkl_nic_echo *e)
+{
+    const lkl_u8 *ip;
+    lkl_u32 ihl, tot, n;
+
+    if (len < ETH_LEN + 20 || rd16(f + 12) != ETH_IP4 || !eq(f, c->gw_mac, 6))
+        return LKL_NIC_ECHO_NONE;
+    ip = f + ETH_LEN;
+    if ((ip[0] >> 4) != 4 || ip[9] != IP_ICMP || eq(ip + 16, c->gw_ip, 4))
+        return LKL_NIC_ECHO_NONE;
+    ihl = (ip[0] & 15) * 4u;
+    tot = rd16(ip + 2);
+    if (ihl < 20 || tot < ihl + 8 || tot > len - ETH_LEN)
+        return LKL_NIC_ECHO_NONE;                       /* malformed: not an echo we can name (the guest's stack does not emit these) */
+    if (ip[ihl] != 8 || ip[ihl + 1] != 0)
+        return LKL_NIC_ECHO_NONE;                       /* not an echo request */
+    if ((rd16(ip + 6) & 0x3fff) != 0)
+        return LKL_NIC_ECHO_REFUSE_FRAG;
+    n = tot - ihl;
+    if (n > LKL_NIC_ICMP_MAX)
+        return LKL_NIC_ECHO_REFUSE_SIZE;
+    if (fwd_refused_dst(c, ip + 16))
+        return LKL_NIC_ECHO_REFUSE_DST;
+    if (ip[8] <= 1)
+        return LKL_NIC_ECHO_REFUSE_TTL;
+    cp(e->dst, ip + 16, 4);
+    e->ttl = ip[8];
+    e->icmp = ip + ihl;
+    e->icmp_len = n;
+    return LKL_NIC_ECHO_FORWARD;
+}
+
+lkl_u32 lkl_nic_icmp_frame(const struct lkl_nic_cfg *c, const lkl_u8 *guest_mac, const lkl_u8 *src_ip, lkl_u8 ttl, const lkl_u8 *icmp, lkl_u32 n, lkl_u8 *out, lkl_u32 cap)
+{
+    lkl_u32 off;
+    lkl_u8 *ip = out + ETH_LEN;
+
+    if (n > LKL_NIC_ICMP_MAX || n < 8 || cap < ETH_LEN + 20 + n)
+        return 0;
+    off = ip_header(out, guest_mac, c->gw_mac, src_ip, c->guest_ip, IP_ICMP, n);
+    ip[8] = ttl;                                        /* the host's remaining TTL: the checksum follows */
+    wr16(ip + 10, 0);
+    wr16(ip + 10, (~csum(ip, 20, 0)) & 0xffff);
+    cp(out + off, icmp, n);
+    return off + n;
+}
+
 /* ---- DHCP ---- */
 
 enum { D_DISCOVER = 1, D_OFFER = 2, D_REQUEST = 3, D_DECLINE = 4, D_ACK = 5, D_NAK = 6, D_RELEASE = 7, D_INFORM = 8 };

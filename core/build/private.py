@@ -103,7 +103,6 @@ def main():
     parser.add_argument('--target', choices=('freebsd', 'ps5'), default='freebsd', help='make LKL_TARGET')
     parser.add_argument('--ps5-stages', choices=('0', '1', '2'), default='0', help='PS5 only: 0 = M1 hello shims, 1 = M2a (through INIT), 2 = M3 (adds BOOT+HALT)')
     parser.add_argument('--quartet-shim', choices=('0', '1'), default='0', help='TEST-ONLY FreeBSD-target blob with the quartet-invariant shim projector over the 4 KiB pmap (make CORE_QUARTET_SHIM=1; builds the quartet kernel)')
-    parser.add_argument('--balloon', choices=('0', '1'), default='0', help='FreeBSD-target test blob with the virtio-balloon device + LKL_CTL_BALLOON (make CORE_BALLOON=1; the PS5 target has it by default; docs/PS5_GPU_BALLOON.md)')
     parser.add_argument('--thp', choices=('0', '1'), default='0', help='opt-in quartet kernel THP + core 2 MiB leaf capability (make CORE_THP=1)')
     parser.add_argument('--source', default='vendor/lkl')
     parser.add_argument('--jobs', default='2')
@@ -155,7 +154,7 @@ def main():
                    'CORE_CONTAINER_IMAGE=' + args.image, 'LKL_CORE_TEST=' + args.core_test,
                    'CORE_CONTAINERS=' + ('1' if args.containers else '0'),
                    'LKL_TARGET=' + args.target, 'PS5_CORE_STAGES=' + args.ps5_stages,
-                   'CORE_QUARTET_SHIM=' + args.quartet_shim, 'CORE_THP=' + args.thp, 'CORE_BALLOON=' + args.balloon]
+                   'CORE_QUARTET_SHIM=' + args.quartet_shim, 'CORE_THP=' + args.thp]
         command.extend(('CORE_KERNEL_BUILD=build/core', 'KCFLAGS=' + args.kcflags,
                         'CORE_KERNEL_CACHE=' + str(args.cache.expanduser().resolve()),
                         'CORE_KERNEL_CACHE_GB=' + args.cache_gb))

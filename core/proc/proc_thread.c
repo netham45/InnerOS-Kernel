@@ -92,6 +92,8 @@ bsd_thread_create(void *td, struct lkl_endpoint *ep)
     VI->tidhash_add(newtd);
     if (lkl_host_born_hook != NULL)
         (void)lkl_host_born_hook(LKL_BORN_THREAD, td, newtd, born);     /* ... and after the scheduler was told */
+    if (lkl_host_cpu_hook != NULL)
+        (void)lkl_host_cpu_hook(LKL_CPU_ROLE_THREAD, newtd, NULL);      /* verify the clone thread took its creator's cpuset (counted; PS5 LKL_TARGET_GAME_CORES_ONLY) */
 
     VI->thread_lock_flags_(newtd, 0, "lkl", 0);
     if (FLD32(newtd, k->thread_td_state) == 0) {            /* the one start site: still the TDS_INACTIVE thread we linked; anything else was started by someone else and a second sched_add would corrupt the run queue */

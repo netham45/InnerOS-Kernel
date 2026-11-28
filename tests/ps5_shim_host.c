@@ -142,8 +142,6 @@ void ps5_epladder_bases(const struct ps5_bases *b) { fake_epladder_text = b->tex
 static ps5_u32 fake_netprobe_result;
 static int fake_netprobe_calls, fake_netprobe_prepared;
 static unsigned long long fake_netprobe_upcall_thunk;
-/* ctl.c's LKL_CTL_BALLOON op calls the device (core/dev/dev_balloon.c, tests/core_balloon_host.py): the shim test links no device layer. */
-int lkl_dev_balloon_ctl(struct lkl_ctl_balloon_args *a) { (void)a; return LKL_ENOSYS; }
 ps5_u32 ps5_netprobe(void *td_) { (void)td_; stub_called++; fake_netprobe_calls++; fake_netprobe_prepared = (int)lkl_keep.prepared; fake_netprobe_upcall_thunk = ps5_cfi_thunk(PS5_ROUTE_UPCALL); return fake_netprobe_result; }
 
 static int fake_prepare_err, fake_prepare_calls;

@@ -10,6 +10,7 @@ struct lkl_host_cfg host_cfg;
 unsigned long host_pc_curthread_off;
 #endif
 int (*lkl_host_pri_hook)(void *td, int role);
+int (*lkl_host_cpu_hook)(int role, void *td, const char *name);
 int (*lkl_host_ram_exports_live)(void);
 unsigned long long (*lkl_host_born_hook)(int path, void *creator_td, void *child_td, unsigned long long cookie);
 static u32 host_up;
@@ -272,6 +273,7 @@ lkl_host_fini(void)
     host_alloc_audit_report();          /* test blobs: one "core: LEAK" log line per M_LKL allocation still outstanding */
     host_up = 0;
     lkl_host_pri_hook = NULL;           /* a target re-installs its policy at the next INIT */
+    lkl_host_cpu_hook = NULL;
     lkl_core_host_ops.sleep_pri = NULL;
     lkl_host_born_hook = NULL;
     lkl_host_ram_exports_live = NULL;

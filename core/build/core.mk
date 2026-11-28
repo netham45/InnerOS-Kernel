@@ -42,11 +42,6 @@ CORE_CFLAGS = $(if $(filter 1,$(CORE_QUARTET_SHIM)),-DLKL_QUARTET_SHIM=1) -O2 -g
 ifeq ($(CORE_THP),1)
 CORE_CFLAGS += -DLKL_PS5_MAP2M=1
 endif
-# Native test blob with the virtio-balloon device + LKL_CTL_BALLOON (docs/PS5_GPU_BALLOON.md; the PS5 target has it by default).  Needs the quartet kernel (CONFIG_VIRTIO_BALLOON lives in config/lkl-ps5.config).
-CORE_BALLOON ?= 0
-ifeq ($(CORE_BALLOON),1)
-CORE_CFLAGS += -DLKL_TARGET_BALLOON=1
-endif
 CORE_SOURCES = core/entry/entry.S core/entry/blob_header.c core/entry/keep.c \
 	core/entry/ctl.c core/entry/vec.c core/entry/reset.c \
 	core/host/host_wait.c core/host/host_sem.c core/host/host_mutex.c \
@@ -57,7 +52,7 @@ CORE_SOURCES += core/host/host_selftest.c
 CORE_SOURCES += core/host/host_ft.c
 CORE_SOURCES += core/host/host_mw.c
 CORE_SOURCES += core/dev/dev_env.c core/dev/dev_errno.c core/dev/dev_iomem.c \
-	core/dev/dev_virtio.c core/dev/dev_vpci.c core/dev/dev_blk.c core/dev/dev_blk_file.c core/dev/dev_net.c core/dev/dev_net_nic.c core/dev/dev_gpu.c core/dev/dev_gpu_scanout.c core/dev/dev_gpu_wl.c core/dev/dev_gpu_vtest.c core/dev/dev_input.c core/dev/dev_balloon.c core/dev/dev_snd.c core/dev/dev_snd_pa.c
+	core/dev/dev_virtio.c core/dev/dev_vpci.c core/dev/dev_blk.c core/dev/dev_blk_file.c core/dev/dev_net.c core/dev/dev_net_nic.c core/dev/dev_gpu.c core/dev/dev_gpu_scanout.c core/dev/dev_gpu_wl.c core/dev/dev_gpu_vtest.c core/dev/dev_input.c core/dev/dev_snd.c core/dev/dev_snd_pa.c
 CORE_SOURCES += core/entry/boot.c core/entry/module_meta.c core/entry/fault.c core/entry/test_k1.c core/entry/rootfs.c
 CORE_SOURCES += core/entry/shutdown.c
 CORE_SOURCES += core/entry/lease.c core/entry/snap_kernel.c core/entry/guard.c
@@ -98,7 +93,7 @@ CORE_BUILDER = python3 core/build/build.py --build '$(CORE_BUILD)' \
 	--kernel-build '$(CORE_KERNEL_BUILD)' --source '$(CORE_LKL_SOURCE)' \
 	--jobs '$(CORE_JOBS)' --cc '$(CORE_CC)' --ld '$(CORE_LD)' \
 	--objcopy '$(CORE_OBJCOPY)' --objdump '$(CORE_OBJDUMP)' \
-	--core-test '$(LKL_CORE_TEST)' --image '$(CORE_CONTAINER_IMAGE)' --kcflags='$(KCFLAGS)' --version='$(CORE_VERSION)' --lkl-target '$(LKL_TARGET)' --quartet '$(CORE_QUARTET)' --quartet-shim '$(CORE_QUARTET_SHIM)' --balloon '$(CORE_BALLOON)' --thp '$(CORE_THP)' --ps5-stages '$(PS5_CORE_STAGES)' --ps5-extra-cflags='$(PS5_EXTRA_CFLAGS)' $(if $(filter 1,$(CORE_CONTAINERS)),--containers) \
+	--core-test '$(LKL_CORE_TEST)' --image '$(CORE_CONTAINER_IMAGE)' --kcflags='$(KCFLAGS)' --version='$(CORE_VERSION)' --lkl-target '$(LKL_TARGET)' --quartet '$(CORE_QUARTET)' --quartet-shim '$(CORE_QUARTET_SHIM)' --thp '$(CORE_THP)' --ps5-stages '$(PS5_CORE_STAGES)' --ps5-extra-cflags='$(PS5_EXTRA_CFLAGS)' $(if $(filter 1,$(CORE_CONTAINERS)),--containers) \
 	--cache '$(CORE_KERNEL_CACHE)' --cache-gb '$(CORE_KERNEL_CACHE_GB)'
 CORE_PRIVATE_BUILDER = python3 core/build/private.py --name '$(PRIVATE)' \
 	--source '$(CORE_LKL_SOURCE)' --jobs '$(CORE_JOBS)' --cc '$(CORE_CC)' \

@@ -83,14 +83,6 @@
       ]
     },
     {
-      "name": "core_balloon_host",
-      "command": [
-        "{python}",
-        "tests/core_balloon_host.py",
-        "--mutants"
-      ]
-    },
-    {
       "name": "core_snd_host",
       "command": [
         "{python}",
@@ -918,6 +910,20 @@
       "command": [
         "{python}",
         "tests/gate_select_host.py"
+      ]
+    },
+    {
+      "name": "ps5_cpu_host",
+      "command": [
+        "{python}",
+        "tests/ps5_cpu_host.py"
+      ]
+    },
+    {
+      "name": "core_cpu_hook_mutation",
+      "command": [
+        "{python}",
+        "tests/core_cpu_hook_mutation.py"
       ]
     }
   ]

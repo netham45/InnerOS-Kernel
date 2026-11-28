@@ -431,11 +431,6 @@ int lkl_dev_input_post(lkl_u32 kind, const struct lkl_input_event *ev, lkl_u32 n
 }
 int lkl_dev_gpu_display(int connected, lkl_u32 w, lkl_u32 h) { (void)connected; (void)w; (void)h; return 0; }
 lkl_u64 lkl_dev_gpu_handshake_refused(void) { return 0; }
-int lkl_dev_balloon_enabled(void) { return 0; }                       /* the virtio-balloon (core/dev/dev_balloon.c) is not part of this harness */
-int lkl_dev_balloon_add(lkl_u64 ram_bytes) { (void)ram_bytes; return LKL_ENOSYS; }
-int lkl_dev_balloon_ctl(struct lkl_ctl_balloon_args *a) { (void)a; return LKL_ENXIO; }
-int lkl_dev_balloon_test(struct lkl_ctl_test_balloon_args *a) { (void)a; return LKL_ENXIO; }
-int lkl_target_balloon_caller_ok(void *td) { (void)td; return 1; }
 void lkl_dev_snd_stats(struct lkl_snd_stats *out) { unsigned char *p = (unsigned char *)out; unsigned i; for (i = 0; i < sizeof(*out); i++) p[i] = 0; }
 void lkl_dev_gpu_wl_cursor_counts(lkl_u64 out[9]) { unsigned i; for (i = 0; i < 9; i++) out[i] = 0; }
 void lkl_dev_gpu_stats(struct lkl_gpu_stats *out) { unsigned char *p = (unsigned char *)out; unsigned i; for (i = 0; i < sizeof(*out); i++) p[i] = 0; }

@@ -262,9 +262,6 @@ void dev_input_fini(void);
 void dev_input_trace_window(void);          /* one ring line per input device that moved since its last line (called by the gpu worker's trace window) */
 #endif
 
-/* ---- balloon (dev_balloon.c) ---------------------------------------------------------- */
-void dev_balloon_fini(void);
-
 /* ---- snd (dev_snd.c) ------------------------------------------------------------------ */
 void dev_snd_fini(void);
 

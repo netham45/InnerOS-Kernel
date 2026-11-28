@@ -202,7 +202,7 @@ def main():
         run(*command, 'olddefconfig')
         required = (ROOT / 'config/required-kernel-options.txt').read_text()
         if args.quartet:
-            required += '\nCONFIG_LKL_EXT_USER_QUARTET=y\nCONFIG_INPUT_JOYDEV=y\nCONFIG_VIRTIO_BALLOON=y\n'      # the PS5 guest's gamepad needs a /dev/input/js* node (Chromium/CEF, Firefox, GLFW enumerate joydev)
+            required += '\nCONFIG_LKL_EXT_USER_QUARTET=y\nCONFIG_INPUT_JOYDEV=y\n'      # the PS5 guest's gamepad needs a /dev/input/js* node (Chromium/CEF, Firefox, GLFW enumerate joydev)
         if args.thp:
             required += '\nCONFIG_LKL_EXT_USER_THP=y\nCONFIG_TRANSPARENT_HUGEPAGE=y\n'
         missing = missing_required((obj / '.config').read_text(), required)

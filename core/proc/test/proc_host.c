@@ -515,6 +515,7 @@ static void *g_dying_td[64]; static _Atomic int g_dying_n;                      
 static int pri_dying_hook(void *td, int role) { if (role == LKL_PRI_ROLE_DYING) { int i = atomic_fetch_add(&g_dying_n, 1); if (i < 64) g_dying_td[i] = td; } return 0; }
 static int pri_leave_hook(void *td, int role) { struct lkl_ktask *kt = ((struct thread *)td)->td_emuldata; if (role == LKL_PRI_ROLE_LEAVE) { atomic_fetch_add(&g_pri_leave_n, 1); if (!kt || !kt->pri_slept) atomic_fetch_add(&g_pri_leave_bad, 1); if (kt) kt->pri_slept = 0; } return 0; }
 unsigned long long (*lkl_host_born_hook)(int path, void *creator_td, void *child_td, unsigned long long cookie);
+int (*lkl_host_cpu_hook)(int role, void *td, const char *name);
 int lkl_external_task_acct_stamps(void *t, void *out) { (void)t; (void)out; return -1; }   /* perf stamps: not available in the mock */
 static _Atomic int c_mm_release;
 static _Atomic int c_parked;
@@ -1444,11 +1445,29 @@ static unsigned long long born_rec(int path, void *creator, void *child, unsigne
     return stage ? 0 : 0xB0B0000ull + (unsigned)path;
 }
 
+/* the CPU placement hook (lkl_host_cpu_hook, PS5 LKL_TARGET_GAME_CORES_ONLY): once per new endpoint thread, with the NEW thread's td and no name, after the scheduler was told (a clone thread:
+ * after tidhash_add) and before the thread can run */
+static _Atomic int g_cpu_n[3], g_cpu_bad, g_cpu_tidhash_at_thread;
+static void *_Atomic g_cpu_td[3];
+static int cpu_rec(int role, void *td, const char *name)
+{
+    if (role < LKL_CPU_ROLE_FORK1 || role > LKL_CPU_ROLE_THREAD || name != NULL)
+        atomic_fetch_add(&g_cpu_bad, 1);
+    else {
+        atomic_fetch_add(&g_cpu_n[role], 1);
+        g_cpu_td[role] = td;
+        if (role == LKL_CPU_ROLE_THREAD)
+            g_cpu_tidhash_at_thread = (int)c_tidhash;
+    }
+    return 0;
+}
+
 static void t_threads(void)
 {
     struct lkl_proc_stats st;
     struct mproc *init;
     lkl_host_born_hook = born_rec;
+    lkl_host_cpu_hook = cpu_rec;
     init = start_init();
     unsigned long long r = 0;
     int base_order = g_order_n;
@@ -1467,6 +1486,10 @@ static void t_threads(void)
     CHECK(g_born_creator[LKL_BORN_THREAD] == (void *)&init->t);                                                    /* a clone thread's creator is the creating guest thread */
     CHECK(th && g_born_child[LKL_BORN_THREAD] == (void *)&th->t);
     lkl_host_born_hook = NULL;
+    CHECK_EQ(g_cpu_n[LKL_CPU_ROLE_FORK1], 1); CHECK_EQ(g_cpu_n[LKL_CPU_ROLE_THREAD], 1); CHECK_EQ(g_cpu_bad, 0);               /* one verify call per new endpoint thread ... */
+    CHECK(g_cpu_td[LKL_CPU_ROLE_FORK1] == (void *)&init->t && th && g_cpu_td[LKL_CPU_ROLE_THREAD] == (void *)&th->t);        /* ... with the NEW thread's td */
+    CHECK_EQ(g_cpu_tidhash_at_thread, 1);                                                                                       /* a clone thread: after tidhash_add, the scheduler already told */
+    lkl_host_cpu_hook = NULL;
     CHECK_EQ(c_thr_alloc, 1); CHECK_EQ(c_copy_thread, 1); CHECK_EQ(c_thread_link, 1); CHECK_EQ(c_sched_fork, 1); CHECK_EQ(c_tidhash, 1);
     CHECK_EQ(init->p.p_numthreads, 2); CHECK(init->p.p_flag & 0x80);
     CHECK(th && th->t.td_proc == &init->p);

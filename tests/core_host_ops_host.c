@@ -712,6 +712,56 @@ static void test_random_bytes(void)
 
 static void one_cpu_body(void *p) { (void)p; }
 
+/* LKL_TARGET_GAME_CORES_ONLY plumbing (lkl_host_cpu_hook, core/host/lkl_host.h): the hook is called once for every LKL kthread, first thing it runs, on the thread itself (the anchor "lkl-irq", every
+ * thread_create "lkl-task"), before the body; default NULL calls nothing; fini clears it (a target re-installs it at the next INIT). */
+static int cpu_hook_n, cpu_hook_irq, cpu_hook_task, cpu_hook_bad, cpu_hook_body_first;
+static void *cpu_hook_tds[8];
+static int cpu_hook_rec(int role, void *td, const char *name)
+{
+    int n = __atomic_fetch_add(&cpu_hook_n, 1, __ATOMIC_SEQ_CST);
+
+    if (role != LKL_CPU_ROLE_KTHREAD || td != lkl_host_curthread() || name == NULL)
+        __atomic_add_fetch(&cpu_hook_bad, 1, __ATOMIC_SEQ_CST);
+    else if (strcmp(name, "lkl-irq") == 0)
+        __atomic_add_fetch(&cpu_hook_irq, 1, __ATOMIC_SEQ_CST);
+    else if (strcmp(name, "lkl-task") == 0)
+        __atomic_add_fetch(&cpu_hook_task, 1, __ATOMIC_SEQ_CST);
+    else
+        __atomic_add_fetch(&cpu_hook_bad, 1, __ATOMIC_SEQ_CST);
+    if (n < 8)
+        cpu_hook_tds[n] = td;
+    return 0;
+}
+static void cpu_hook_body(void *p) { (void)p; if (__atomic_load_n(&cpu_hook_n, __ATOMIC_SEQ_CST) == 0) __atomic_add_fetch(&cpu_hook_body_first, 1, __ATOMIC_SEQ_CST); }
+
+static void test_cpu_hook(void)
+{
+    struct lkl_host_cfg off = { 0, 0, 0, 0 };
+    lkl_thread_t t[3];
+    int i, j;
+
+    cpu_hook_n = cpu_hook_irq = cpu_hook_task = cpu_hook_bad = cpu_hook_body_first = 0;
+    CHECK(lkl_host_cpu_hook == NULL);
+    CHECK(lkl_host_init(&ki, &kabi, &off) == 0);
+    for (i = 0; i < 3; i++) { t[i] = ops->thread_create(cpu_hook_body, NULL); CHECK(t[i] != 0); }
+    for (i = 0; i < 3; i++) CHECK(ops->thread_join(t[i]) == 0);
+    CHECK(cpu_hook_n == 0);                                                                  /* default NULL: nothing is called */
+    CHECK(lkl_host_fini() == 0);
+
+    cpu_hook_body_first = 0;
+    lkl_host_cpu_hook = cpu_hook_rec;
+    CHECK(lkl_host_init(&ki, &kabi, &off) == 0);
+    CHECK(cpu_hook_n == 1 && cpu_hook_irq == 1);                                             /* the anchor, before init returned */
+    for (i = 0; i < 3; i++) { t[i] = ops->thread_create(cpu_hook_body, NULL); CHECK(t[i] != 0); }
+    for (i = 0; i < 3; i++) CHECK(ops->thread_join(t[i]) == 0);
+    CHECK(cpu_hook_n == 4 && cpu_hook_irq == 1 && cpu_hook_task == 3 && cpu_hook_bad == 0);  /* once for each kthread, with its own td and name */
+    CHECK(cpu_hook_body_first == 0);                                                         /* and before any body ran */
+    for (i = 0; i < 4; i++)
+        for (j = 0; j < i; j++) CHECK(cpu_hook_tds[i] != cpu_hook_tds[j]);
+    CHECK(lkl_host_fini() == 0);
+    CHECK(lkl_host_cpu_hook == NULL);                                                        /* a target re-installs at the next INIT */
+}
+
 /* LKL_BOOT_F_ONE_HOST_CPU: with the setting every LKL kthread (the anchor and each thread_create) restricts itself, on itself, to the one CPU before it runs anything; without it the
  * import is never called; a refused / impossible request fails the init and leaves the host down. */
 extern unsigned host_test_create_bound_ms;
@@ -2770,6 +2820,7 @@ int main(void)
     test_cold_surface("after fini");
 
     test_one_host_cpu();
+    test_cpu_hook();
     test_dead_does_not_survive_reinit();
     test_stacks();
     test_stack_abandon();

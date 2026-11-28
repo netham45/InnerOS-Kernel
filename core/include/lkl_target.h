@@ -56,10 +56,6 @@
 #ifndef LKL_TARGET_DMEM_POOL
 #define LKL_TARGET_DMEM_POOL 1
 #endif
-#ifndef LKL_TARGET_BALLOON
-#define LKL_TARGET_BALLOON 1                       /* virtio-balloon + LKL_CTL_BALLOON (core/dev/dev_balloon.c, docs/PS5_GPU_BALLOON.md): the guest lends 2 MiB windows of its donated RAM to the controller (gpud).  The device exists only when CONFIG enabled it before BOOT */
-#endif
-#define LKL_TARGET_BALLOON_CONTROLLER_ONLY 1       /* GET / PUT need the bound controller process (ps5_ram: donor_bound) */
 #define LKL_TARGET_HALT_UNBOOTED_READY 1           /* HALT of a core that never booted (INIT/PREPARE only: an app whose RAM donation or attach failed) is a no-op that leaves it BOOTING+prepared, ready for the next BIND/BOOT without the loader re-preparing it (FreeBSD: HALTED) */
 #ifndef LKL_TARGET_BLK_WB_BYTES
 #define LKL_TARGET_BLK_WB_BYTES (2u << 20)          /* virtio-blk write-back ring (core/dev/dev_blk.c, docs/PS5_BLK_WRITEBACK.md): a small write is answered from the ring, written to the host later and merged; 0 = write-through */
@@ -109,10 +105,6 @@
 #ifndef LKL_TARGET_DMEM_POOL
 #define LKL_TARGET_DMEM_POOL 0
 #endif
-#ifndef LKL_TARGET_BALLOON
-#define LKL_TARGET_BALLOON 0                       /* FreeBSD default: no balloon (blob unchanged); -DLKL_TARGET_BALLOON=1 builds the native test blob (docs/PS5_GPU_BALLOON.md) */
-#endif
-#define LKL_TARGET_BALLOON_CONTROLLER_ONLY 0
 #define LKL_TARGET_PMAP_GRANULE 4096
 #define LKL_TARGET_STACK_GUARD  4096
 #define LKL_TARGET_KSTACK_UNIT  4096
@@ -232,5 +224,30 @@
 #define LKL_GPU_PIPE 0
 #endif
 #define LKL_TARGET_GPU_PIPE (LKL_GPU_PIPE != 0)
+
+/* -DLKL_TARGET_NET_ICMP=1 (default OFF, any target with LKL_TARGET_NET_NAT): the guest NIC's virtual router forwards an ICMP echo request to a host beyond the gateway through ONE host raw ICMP socket
+ * (kern_socket(AF_INET, SOCK_RAW, IPPROTO_ICMP), core/net/net_icmp.inc) and hands the matching echo reply back through the RX queue; without it only the gateway answers a ping (dev_net_nic.c).  If the
+ * host refuses the raw socket (PS5: unknown) the proxy fails soft: a counter and the errno, no retry, the guest sees the same timeout as without the knob.  Counters: the `ps5: stats: net-icmp` lines. */
+#ifndef LKL_TARGET_NET_ICMP
+#define LKL_TARGET_NET_ICMP 0
+#endif
+
+/* -DLKL_TARGET_GAME_CORES_ONLY=1 (default OFF; PS5 only; a TEST ordered by the user 2026-11-25): every thread the core creates (the kproc `lkl` kthreads: lkl-irq, lkl-task = the guest kernel's tasks, the
+ * devices' workers, the bell/net/gpu/bridge threads; and, by inheritance from their creating thread, every native endpoint process/thread) is restricted to the Game cores, i.e. NOT to the System-only
+ * cores.  The partition is the kernel image's own resource table (~/lkl-ps5-launch/docs/PS5_CPU_RESEARCH.md section 2, docs/PS5_AFFINITY_TEST.md, kernel_1060.bin: BIG_APP / MINI_APP / NATIVE_GAME CPU_SET 0x1fff = user CPUs 0..12, SYSTEM 0xea00 =
+ * user CPUs 9,11,13,14,15): the Game cores are user CPUs 0..12, the System-only cores user CPUs 13,14,15.  The kernel's own cpuset masks use the REVERSED 16-bit numbering (internal CPU = 15 - user CPU,
+ * docs/PS5_SCHEDULER_RE.md, ps5/KNOWN_FACTS.md 28; the table lists the same sets as `Internal reverse16` 0xfff8 / 0x0057), so the one constant below is the USER mask and the kernel mask is derived from it.
+ * A thread keeps its current set when the restriction cannot be had (see core/target/ps5/ps5_cpu.c: the request is current & game; fewer than LKL_TARGET_GAME_CORES_MIN CPUs, no cpuset, a refused call:
+ * counted, never retried). */
+#ifndef LKL_TARGET_GAME_CORES_ONLY
+#define LKL_TARGET_GAME_CORES_ONLY 0
+#endif
+#define LKL_TARGET_GAME_CORES_USER_MASK 0x1fffu         /* user-numbered Game CPUs 0..12 (the single constant) */
+#define LKL_TARGET_GAME_CORES_MIN 2u                    /* never narrow a thread to fewer logical CPUs than this (a one-CPU core stalled the M79 boot) */
+#define LKL_CPU_REV16_BIT(x, i) ((((unsigned long long)(x) >> (i)) & 1ull) << (15 - (i)))
+#define LKL_CPU_REV16(x) (LKL_CPU_REV16_BIT(x, 0) | LKL_CPU_REV16_BIT(x, 1) | LKL_CPU_REV16_BIT(x, 2) | LKL_CPU_REV16_BIT(x, 3) | LKL_CPU_REV16_BIT(x, 4) | LKL_CPU_REV16_BIT(x, 5) | \
+                          LKL_CPU_REV16_BIT(x, 6) | LKL_CPU_REV16_BIT(x, 7) | LKL_CPU_REV16_BIT(x, 8) | LKL_CPU_REV16_BIT(x, 9) | LKL_CPU_REV16_BIT(x, 10) | LKL_CPU_REV16_BIT(x, 11) | \
+                          LKL_CPU_REV16_BIT(x, 12) | LKL_CPU_REV16_BIT(x, 13) | LKL_CPU_REV16_BIT(x, 14) | LKL_CPU_REV16_BIT(x, 15))
+#define LKL_TARGET_GAME_CORES_MASK LKL_CPU_REV16(LKL_TARGET_GAME_CORES_USER_MASK)   /* the kernel (internal) mask: 0xfff8 */
 
 #endif /* LKL_TARGET_H */

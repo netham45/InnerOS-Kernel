@@ -605,10 +605,6 @@ int lkl_vec_sleep_priority(void) { return mock_endpoint ? 0x100 /* PCATCH */ : 0
 void lkl_vec_sleep_interrupted(void) { __atomic_add_fetch(&mock_interrupted_calls, 1, __ATOMIC_SEQ_CST); }
 
 
-/* dev_balloon.c registers its pin/unpin with the PS5 pool code (core/target/ps5/ps5_ram.c) at BOOT when LKL_TARGET_DMEM_POOL=1; a host test that links the device without ps5_ram.c gets this no-op
- * (the weak definition yields to ps5_ram.c in the tests that do link it, tests/core_mm_ps5_host.inc). */
-__attribute__((weak)) void lkl_target_balloon_bind(int (*pin)(lkl_u64 off, lkl_u64 len), void (*unpin)(lkl_u64 off, lkl_u64 len)) { (void)pin; (void)unpin; }
-
 #endif
 
 /* The kernel's CPU-quiesce hooks that host_dead.c calls (the kernel lease is not part of these host tests): Linux is never running.

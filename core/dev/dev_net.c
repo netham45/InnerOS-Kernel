@@ -8,6 +8,10 @@
 #include "dev_internal.h"
 #include "dev_net_nic.h"
 #include "lkl_ft.h"
+#include "lkl_target.h"
+#if LKL_TARGET_NET_ICMP
+#include "lkl_net.h"
+#endif
 
 #define VIRTIO_NET_F_MAC   5
 #define NET_CONFIG_LEN     12           /* mac[6], status, max_virtqueue_pairs, mtu */
@@ -26,7 +30,7 @@ struct dev_net {
     int nat;
     void *lock;                         /* lkl_host_hlock: held list, FIFO, flags */
     struct dev_vreq *held_head, *held_tail;
-    u8 fifo[NET_RX_FIFO][LKL_NIC_MAX_REPLY];
+    u8 fifo[NET_RX_FIFO][LKL_NIC_MAX_FRAME];
     u16 fifo_len[NET_RX_FIFO];
     u32 rd, wr;                         /* indices count up */
     int draining, stopping;
@@ -114,7 +118,6 @@ net_drain(struct dev_net *n)
     n->draining = 1;
     for (;;) {
         struct dev_vreq *req;
-        u8 frame[LKL_NIC_MAX_REPLY];
         u32 flen, slot;
 
         if (n->held_head == NULL || n->rd == n->wr || n->stopping) {
@@ -129,11 +132,10 @@ net_drain(struct dev_net *n)
         req->next = NULL;
         slot = n->rd % NET_RX_FIFO;
         flen = n->fifo_len[slot];
-        dev_memcpy(frame, n->fifo[slot], flen);
-        lkl_host_hlock_unlock(n->lock);
+        lkl_host_hlock_unlock(n->lock);                 /* the slot stays ours until rd moves: net_queue_reply only fills slots wr - rd < NET_RX_FIFO, and one drainer runs at a time (draining) */
         {
             lkl_u64 ft0 = lkl_ft_tsc();
-            int ft_ok = net_rx_deliver(n, req, frame, flen);
+            int ft_ok = net_rx_deliver(n, req, n->fifo[slot], flen);
 
             LKL_FT_END("net.rx", ft0);              /* function timers: a reply frame copied into a held guest buffer + used ring + interrupt */
             if (ft_ok) {
@@ -162,6 +164,50 @@ net_queue_reply(struct dev_net *n, const u8 *frame, u32 flen)
     net_drain(n);
 }
 
+#if LKL_TARGET_NET_ICMP
+/* The ICMP proxy's sink (core/net/net_icmp.inc, on the lkl-net thread): a host's echo reply becomes an Ethernet frame built straight into the next RX FIFO slot (no stack copy) and is delivered
+ * like any router reply.  1 = queued, 0 = dropped (FIFO full, shutting down, a message the builder refuses). */
+static int
+net_icmp_sink(void *ctx, const lkl_u8 src[4], lkl_u8 ttl, const lkl_u8 *icmp, lkl_u32 len)
+{
+    struct dev_net *n = ctx;
+    u32 flen;
+
+    lkl_host_hlock_lock(n->lock);
+    if (n->stopping || n->wr - n->rd >= NET_RX_FIFO) {
+        n->reply_drops++;
+        lkl_host_hlock_unlock(n->lock);
+        return 0;
+    }
+    flen = lkl_nic_icmp_frame(&n->cfg, n->config, src, ttl, icmp, len, n->fifo[n->wr % NET_RX_FIFO], LKL_NIC_MAX_FRAME);
+    if (flen == 0) {
+        lkl_host_hlock_unlock(n->lock);
+        return 0;
+    }
+    n->fifo_len[n->wr % NET_RX_FIFO] = (u16)flen;
+    n->wr++;
+    lkl_host_hlock_unlock(n->lock);
+    net_drain(n);
+    return 1;
+}
+
+/* An echo request the router does not answer itself: forward it to the host or count why not. */
+static void
+net_icmp_forward(struct dev_net *n, const u8 *frame, u32 len)
+{
+    struct lkl_nic_echo e;
+
+    switch (lkl_nic_icmp_classify(&n->cfg, frame, len, &e)) {
+    case LKL_NIC_ECHO_FORWARD:     (void)lkl_net_icmp_echo(e.dst, e.icmp, e.icmp_len); break;
+    case LKL_NIC_ECHO_REFUSE_DST:  lkl_net_icmp_refused(LKL_NET_ICMP_REFUSE_DST); break;
+    case LKL_NIC_ECHO_REFUSE_FRAG: lkl_net_icmp_refused(LKL_NET_ICMP_REFUSE_FRAG); break;
+    case LKL_NIC_ECHO_REFUSE_TTL:  lkl_net_icmp_refused(LKL_NET_ICMP_REFUSE_TTL); break;
+    case LKL_NIC_ECHO_REFUSE_SIZE: lkl_net_icmp_refused(LKL_NET_ICMP_REFUSE_SIZE); break;
+    default:                       break;
+    }
+}
+#endif
+
 /* A transmitted chain (virtio_net_hdr + Ethernet frame over the device-readable descriptors) -> the router's reply, if any. */
 static void
 net_nat_tx(struct dev_net *n, struct dev_vreq *req)
@@ -185,6 +231,10 @@ net_nat_tx(struct dev_net *n, struct dev_vreq *req)
     flen = lkl_nic_handle(&n->cfg, buf + NET_HDR_LEN, got - NET_HDR_LEN, reply, sizeof(reply));
     if (flen != 0)
         net_queue_reply(n, reply, flen);
+#if LKL_TARGET_NET_ICMP
+    else
+        net_icmp_forward(n, buf + NET_HDR_LEN, got - NET_HDR_LEN);
+#endif
 }
 
 static int
@@ -235,6 +285,9 @@ net_nat_shutdown(struct dev_vdev *dev)
     n->stopping = 1;
     n->held_head = n->held_tail = NULL;
     lkl_host_hlock_unlock(n->lock);
+#if LKL_TARGET_NET_ICMP
+    lkl_net_icmp_sink((lkl_net_icmp_sink_fn)0, n);     /* waits until the lkl-net thread is out of net_icmp_sink */
+#endif
 }
 
 static void
@@ -242,6 +295,9 @@ net_nat_release(struct dev_vdev *dev)
 {
     struct dev_net *n = (struct dev_net *)dev;
 
+#if LKL_TARGET_NET_ICMP
+    lkl_net_icmp_sink((lkl_net_icmp_sink_fn)0, n);
+#endif
     if (n->lock != NULL)
         lkl_host_hlock_free(n->lock);
     dev_free(n);
@@ -293,6 +349,9 @@ lkl_dev_net_add_nat(const lkl_u8 *guest_ipv4, int *id_out)
     net_list = n;
     if (id_out != NULL)
         *id_out = (int)n->dev.mmio_id;
+#if LKL_TARGET_NET_ICMP
+    lkl_net_icmp_sink(net_icmp_sink, n);
+#endif
     return 0;
 }
 

@@ -15,6 +15,10 @@
 #include "lkl_host.h"
 #include "lkl_ft.h"
 #include "lkl_mw.h"
+#include "lkl_target.h"
+#include "net_icmp.h"
+
+extern int lkl_printf(const char *fmt, ...);     /* the core log ring (host_log.c): the ICMP proxy's periodic counters line */
 
 extern struct lkl_kimports lkl_core_imports __attribute__((visibility("hidden")));
 extern struct lkl_kabi lkl_core_kabi __attribute__((visibility("hidden")));
@@ -93,6 +97,10 @@ static struct {
         int last_trigger_err;
     } dbg;
     lkl_u32 hist[16][128];                       /* failed calls by op and Linux errno (diagnostic, emitted once at fini) */
+#if LKL_TARGET_NET_ICMP
+    struct net_icmp *icmp;                       /* the ICMP echo proxy (net_icmp.inc), NULL when its block could not be allocated */
+    int icmp_src;                                /* its irq source id */
+#endif
 } N;
 
 /* lkl_net_dump readers of N.socks[]: fini frees them only after the readers are gone.  Outside N so zero(&N) can never reset a live pin. */
@@ -1074,9 +1082,14 @@ read_so_error(struct net_sock *s)
     return s->sticky_err;
 }
 
-/* 1: readable (data, EOF or error), 0: nothing yet. */
+/*
+ * 1: readable (data, EOF or error), 0: nothing yet.  *notconn: a stream socket that has not started connecting (FreeBSD's soreceive answers ENOTCONN, not EWOULDBLOCK, for it): that is
+ * no readiness and NOT an error.  Treating it as one parked ENOTCONN in sticky_err, so a socket polled (select / poll / epoll_ctl ADD) before its connect() reported ERROR|HUP at once
+ * and its SO_ERROR read 107 whatever the connect did: Steam's "ConnectFailed('Connection Failed':6b)" (0x6b = 107) on every connection.  Linux's tcp_poll() on an unconnected TCP
+ * socket is POLLOUT|POLLHUP with SO_ERROR 0.
+ */
 static int
-peek_readable(struct net_sock *s, int *eof)
+peek_readable(struct net_sock *s, int *eof, int *notconn)
 {
     void *td = cur_td();
     lkl_u8 uiob[160] __attribute__((aligned(8)));
@@ -1098,6 +1111,10 @@ peek_readable(struct net_sock *s, int *eof)
         KI->free_soname(psa);
     if (e == FB_EWOULDBLOCK)
         return 0;
+    if (e == FB_ENOTCONN && s->type == LX_SOCK_STREAM) {
+        *notconn = 1;
+        return 0;
+    }
     if (e != 0) {
         s->sticky_err = e;                                   /* soreceive consumed so_error: keep it for the guest */
         return 1;
@@ -1136,7 +1153,7 @@ static int
 op_poll(struct net_sock *s, int events)
 {
     void *td = cur_td();
-    int rev = 0, n = 0, eof = 0;
+    int rev = 0, n = 0, eof = 0, notconn = 0;
 
     if (s->listening) {
         if (events & LKL_HOST_SOCKET_READABLE) {
@@ -1171,7 +1188,7 @@ op_poll(struct net_sock *s, int events)
     }
     if ((events & LKL_HOST_SOCKET_WRITABLE) && KI->kern_ioctl(td, s->fd, FB_FIONSPACE, &n) == 0 && n > 0)
         rev |= LKL_HOST_SOCKET_WRITABLE;
-    if ((events & LKL_HOST_SOCKET_READABLE) && peek_readable(s, &eof)) {
+    if ((events & LKL_HOST_SOCKET_READABLE) && peek_readable(s, &eof, &notconn)) {
         rev |= LKL_HOST_SOCKET_READABLE;
         if (s->sticky_err != 0)
             rev |= LKL_HOST_SOCKET_ERROR | (s->type == LX_SOCK_STREAM ? LKL_HOST_SOCKET_HANGUP : 0);
@@ -1180,6 +1197,8 @@ op_poll(struct net_sock *s, int events)
         if (eof)
             rev |= FB_EPOLLRDHUP;                            /* the peer's FIN: Linux's POLLRDHUP (tcp_poll RCV_SHUTDOWN) */
     }
+    if (notconn)
+        rev |= LKL_HOST_SOCKET_HANGUP;                       /* tcp_poll() on TCP_CLOSE: POLLHUP (POLLOUT is the writable test above) */
     if ((events & FB_EPOLLPRI) && s->type == LX_SOCK_STREAM && urgent_pending(s))
         rev |= FB_EPOLLPRI;
     return rev;
@@ -1489,6 +1508,10 @@ net_kick(void)
  */
 #define NET_IDLE_MS 100u
 
+#if LKL_TARGET_NET_ICMP
+#include "net_icmp.inc"
+#endif
+
 /* Function timers (docs/PS5_FN_TIMERS.md): one request executed by the lkl-net thread, by operation. */
 static void
 net_ft_end(int op, lkl_u64 t0)
@@ -1524,6 +1547,9 @@ net_main(void *unused)
         }
         if (lkl_host_is_dead())
             break;
+#if LKL_TARGET_NET_ICMP
+        icmp_pump();                                 /* ICMP echo proxy: pending requests out, replies in, stale entries forgotten */
+#endif
         if (__atomic_load_n(&N.stop, __ATOMIC_ACQUIRE)) {
             lkl_host_hlock_lock(N.qlock);
             c = N.qhead;
@@ -1537,7 +1563,13 @@ net_main(void *unused)
 #ifdef LKL_HOST_TEST
     if (!net_test_skip_close_all)
 #endif
+    {
         close_all();
+#if LKL_TARGET_NET_ICMP
+        if (N.icmp != NULL)
+            icmp_close(N.icmp);                      /* its descriptor lives in this thread's process, like every guest socket */
+#endif
+    }
 }
 
 int
@@ -1613,9 +1645,15 @@ lkl_net_init(const struct lkl_boot_fwd *fwd, lkl_u32 nfwd, const lkl_u8 guest_ip
     N.src = lkl_host_irq_src_alloc(net_irq_fn, NULL, NULL);
     if (N.src < 0)
         goto nomem;
+#if LKL_TARGET_NET_ICMP
+    (void)icmp_init();                               /* fails soft: without its block every echo is a drop_down count */
+#endif
     N.tid = OPS->thread_create(net_main, NULL);
     if (N.tid == 0) {
         lkl_host_irq_src_free(N.src);
+#if LKL_TARGET_NET_ICMP
+        icmp_free();
+#endif
         goto nomem;
     }
     __atomic_store_n(&N.up, 1, __ATOMIC_RELEASE);
@@ -1708,6 +1746,9 @@ lkl_net_fini(void)
         (void)lkl_host_wait_ms_teardown(&net_dump_refs, refs, 10);
     }
     lkl_host_irq_src_free(N.src);
+#if LKL_TARGET_NET_ICMP
+    icmp_free();
+#endif
     lkl_host_hlock_free(N.qlock);
     OPS->mem_free(N.socks);
     OPS->mem_free(N.dbuf);
@@ -1718,7 +1759,9 @@ lkl_net_fini(void)
 void
 lkl_net_stats(struct lkl_net_stats *out)
 {
-    *out = N.st;
+#define LD(f) out->f = __atomic_load_n(&N.st.f, __ATOMIC_RELAXED)      /* the lkl-net thread and the guest's calls update these concurrently */
+    LD(created); LD(accepted); LD(closed); LD(sent_bytes); LD(received_bytes); LD(calls); LD(errors); LD(irq_raises); LD(sockets_live); LD(upcalls_armed);
+#undef LD
 }
 
 static int
@@ -1786,12 +1829,18 @@ lkl_net_dump(void)
     __atomic_sub_fetch(&net_dump_refs, 1, __ATOMIC_SEQ_CST);
     lkl_host_wake(&net_dump_refs);
     lkl_host_log_write(b, n);
+#if LKL_TARGET_NET_ICMP
+    lkl_net_icmp_line();                         /* the ICMP proxy's counters (also written by the periodic stats line on the PS5 target) */
+#endif
 }
 
 #ifdef LKL_HOST_TEST
 void
 net_test_abandon(void)
 {
+#if LKL_TARGET_NET_ICMP
+    icmp_free();
+#endif
     lkl_host_irq_src_free(N.src);
     lkl_host_hlock_free(N.qlock);
     OPS->mem_free(N.socks);

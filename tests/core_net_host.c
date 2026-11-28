@@ -29,6 +29,7 @@
 #include "lkl_net.h"
 #include "net_xlate.h"
 #include "lkl_net_selftest.h"
+#include "lkl_target.h"
 extern int net_test_skip_close_all;
 extern void net_test_abandon(void);
 
@@ -129,10 +130,19 @@ static void upcall(struct fsock *s)
     if (w) w(s, NULL, 2);
 }
 
+/* The proxy's raw ICMP socket (core/net/net_icmp.inc): SOCK_RAW/IPPROTO_ICMP creation can be made to fail (g_raw_err = FreeBSD errno, e.g. 1 EPERM), the packets sent through it are captured (the
+ * destination sockaddr and the ICMP bytes), g_raw_block holds a send inside kern_sendit, g_raw_send_err fails it. */
+static int g_raw_err, g_raw_calls, g_raw_block, g_raw_send_err;
+static struct { unsigned char sa[16]; unsigned len; unsigned char data[1600]; } g_raw_sent[256];
+static int g_raw_nsent;
 static int m_socket(void *td, int dom, int type, int proto)
 {
     struct fsock *s;
-    (void)proto;
+    if ((type & 0xff) == 3) {                             /* the ICMP proxy: nonblocking, AF_INET, IPPROTO_ICMP, nothing else is ever raw */
+        if (dom != 2 || proto != 1) abort();
+        __atomic_add_fetch(&g_raw_calls, 1, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&g_raw_err, __ATOMIC_SEQ_CST)) return __atomic_load_n(&g_raw_err, __ATOMIC_SEQ_CST);
+    }
     if (!(type & 0x20000000))
         abort();                                          /* core/net must create nonblocking sockets */
     pthread_mutex_lock(&fmu);
@@ -343,6 +353,20 @@ static int m_sendit(void *td, int fd, void *mhv, int flags, void *ctl, int seg)
         memcpy(dst->q + dst->qlen, m->iov[0].b, len);
         dst->qlen += (unsigned)len;
         notify = dst;
+    } else if (s->type == 3) {                                                 /* raw ICMP: capture, optionally hold or fail */
+        int k;
+
+        pthread_mutex_unlock(&fmu);
+        while (__atomic_load_n(&g_raw_block, __ATOMIC_SEQ_CST)) usleep(500);
+        if (__atomic_load_n(&g_raw_send_err, __ATOMIC_SEQ_CST)) return __atomic_load_n(&g_raw_send_err, __ATOMIC_SEQ_CST);
+        if (!m->name || m->namelen != 16 || ((unsigned char *)m->name)[0] != 16 || ((unsigned char *)m->name)[1] != 2) abort();
+        k = __atomic_load_n(&g_raw_nsent, __ATOMIC_SEQ_CST) % 256;           /* one sender (the lkl-net thread): fill the slot, then publish it */
+        memcpy(g_raw_sent[k].sa, m->name, 16);
+        g_raw_sent[k].len = (unsigned)len;
+        memcpy(g_raw_sent[k].data, m->iov[0].b, len < sizeof(g_raw_sent[k].data) ? len : sizeof(g_raw_sent[k].data));
+        __atomic_add_fetch(&g_raw_nsent, 1, __ATOMIC_SEQ_CST);
+        td_of(td)->retval[0] = (long)len;
+        return 0;
     } else {
         const unsigned char *to = m->name ? m->name : s->addr + 64;
         if (m->name && s->dgconn) { pthread_mutex_unlock(&fmu); return 56; }          /* EISCONN */
@@ -389,6 +413,10 @@ static int m_soreceive(void *sov, void **psa, void *uiov, void **mp0, void **ctl
             s->so_error = 0;
             pthread_mutex_unlock(&fmu);
             return er;
+        }
+        if (!s->qlen && (s->state == S_NEW || s->state == S_BOUND) && !s->connect_to && !s->peer_gone && !s->peer) {   /* FreeBSD soreceive: a stream socket that never started connecting */
+            pthread_mutex_unlock(&fmu);
+            return 57;                                                                                               /* ENOTCONN (not EWOULDBLOCK) */
         }
         if (!s->qlen) {
             int eof = s->peer_gone || s->shut_rd || (s->peer && s->peer->shut_wr);
@@ -1553,6 +1581,376 @@ static void test_concurrent(void)
     CHECK(do_close(srvc.srv) == 0);
 }
 
+#if LKL_TARGET_NET_ICMP
+/* ---- the ICMP echo proxy (core/net/net_icmp.inc, LKL_TARGET_NET_ICMP) ---------------------------------------------------------------------------------------------------- */
+extern void net_test_icmp_times(unsigned long long lifetime_ns, unsigned long long retry_ns);
+
+static struct { int calls, ok; unsigned char src[4], ttl, icmp[1600]; unsigned len; int delay_ms; } g_sinkrec;
+static int icmp_sink_fn(void *ctx, const unsigned char src[4], unsigned char ttl, const unsigned char *icmp, unsigned len)
+{
+    (void)ctx;
+    int delay = __atomic_load_n(&g_sinkrec.delay_ms, __ATOMIC_SEQ_CST);
+
+    if (delay) usleep((useconds_t)delay * 1000);
+    memcpy(g_sinkrec.src, src, 4);
+    g_sinkrec.ttl = ttl;
+    g_sinkrec.len = len;
+    memcpy(g_sinkrec.icmp, icmp, len < sizeof(g_sinkrec.icmp) ? len : sizeof(g_sinkrec.icmp));
+    __atomic_add_fetch(&g_sinkrec.calls, 1, __ATOMIC_SEQ_CST);
+    return __atomic_load_n(&g_sinkrec.ok, __ATOMIC_SEQ_CST);
+}
+
+#define SINKC __atomic_load_n(&g_sinkrec.calls, __ATOMIC_SEQ_CST)
+#define RAWC __atomic_load_n(&g_raw_calls, __ATOMIC_SEQ_CST)
+#define RAWN __atomic_load_n(&g_raw_nsent, __ATOMIC_SEQ_CST)
+static struct lkl_net_icmp_stats ics(void) { struct lkl_net_icmp_stats s; lkl_net_icmp_stats(&s); return s; }
+#define WAITC(cond) do { for (int w_ = 0; w_ < 3000 && !(cond); w_++) usleep(1000); } while (0)
+
+/* An ICMP message: type, code 0, id, seq and `plen` payload bytes (pattern), checksum filled.  Returns its length. */
+static unsigned icmp_msg(unsigned char *m, int type, unsigned id, unsigned seq, unsigned plen)
+{
+    unsigned i, sum = 0;
+
+    memset(m, 0, 8 + plen);
+    m[0] = (unsigned char)type; m[4] = (unsigned char)(id >> 8); m[5] = (unsigned char)id; m[6] = (unsigned char)(seq >> 8); m[7] = (unsigned char)seq;
+    for (i = 0; i < plen; i++) m[8 + i] = (unsigned char)(i * 7 + 3);
+    for (i = 0; i + 1 < 8 + plen; i += 2) sum += (unsigned)(m[i] << 8 | m[i + 1]);
+    if ((8 + plen) & 1) sum += (unsigned)m[7 + plen] << 8;
+    while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+    sum = ~sum & 0xffff;
+    m[2] = (unsigned char)(sum >> 8); m[3] = (unsigned char)sum;
+    return 8 + plen;
+}
+
+/* What the host's raw socket hands up: IP header + ICMP, from `src`. */
+static unsigned ip_icmp(unsigned char *pkt, const unsigned char *src, unsigned ttl, int type, unsigned id, unsigned seq, unsigned plen)
+{
+    unsigned n = icmp_msg(pkt + 20, type, id, seq, plen);
+
+    memset(pkt, 0, 20);
+    pkt[0] = 0x45; pkt[2] = (unsigned char)((20 + n) >> 8); pkt[3] = (unsigned char)(20 + n); pkt[8] = (unsigned char)ttl; pkt[9] = 1;
+    memcpy(pkt + 12, src, 4); pkt[16] = 10; pkt[17] = 0; pkt[18] = 2; pkt[19] = 15;
+    return 20 + n;
+}
+
+/* The host's raw socket receives `pkt`: queue it on the mock raw socket and run the readiness upcall (the real path: sockbuf upcall -> irq source -> lkl-net thread). */
+static void raw_inject(const unsigned char *pkt, unsigned len)
+{
+    struct fsock *rs = NULL;
+    unsigned l32 = len;
+    int i;
+
+    pthread_mutex_lock(&fmu);
+    for (i = 3; i < MAXFD; i++)
+        if (fdt[i] && fdt[i]->so->type == 3 && fdt[i]->so->state != S_CLOSED) rs = fdt[i]->so;
+    if (rs != NULL && rs->qlen + 32 + len < QCAP) {
+        memcpy(rs->q + rs->qlen, &l32, 4);
+        memset(rs->q + rs->qlen + 4, 0, 28);
+        rs->q[rs->qlen + 4] = 16; rs->q[rs->qlen + 5] = 2;
+        memcpy(rs->q + rs->qlen + 32, pkt, len);
+        rs->qlen += 32 + len;
+    }
+    pthread_mutex_unlock(&fmu);
+    CHECK(rs != NULL);
+    if (rs) upcall(rs);
+}
+
+static void icmp_reset_mock(void)
+{
+    __atomic_store_n(&g_raw_err, 0, __ATOMIC_SEQ_CST); __atomic_store_n(&g_raw_send_err, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_raw_block, 0, __ATOMIC_SEQ_CST);
+    g_raw_calls = 0;
+    g_raw_nsent = 0;
+    memset(&g_sinkrec, 0, sizeof(g_sinkrec));
+    __atomic_store_n(&g_sinkrec.ok, 1, __ATOMIC_SEQ_CST);
+}
+
+static void test_icmp(void)
+{
+    static const unsigned char far[4] = { 8, 8, 4, 4 }, other[4] = { 1, 1, 1, 1 };
+    unsigned char m[1600], pkt[1700];
+    unsigned n, i;
+    struct lkl_net_icmp_stats s;
+    struct lkl_net_stats ns;
+
+    icmp_reset_mock();
+    lkl_net_icmp_sink(icmp_sink_fn, (void *)&g_sinkrec);
+    net_test_icmp_times(400ull * 1000000ull, 300ull * 1000000ull);
+
+    /* the layer down: dropped and counted, never queued */
+    n = icmp_msg(m, 8, 0x1234, 1, 56);
+    CHECK(lkl_net_icmp_echo(far, m, n) == -LX_ENETDOWN);
+    s = ics();
+    CHECK(s.drop_down == 1 && s.req == 0 && RAWC == 0);
+
+    CHECK(lkl_net_init(NULL, 0, NULL) == 0);
+    s = ics();
+    CHECK(s.req == 0 && s.drop_down == 0 && s.sock_state == 0);                  /* counters restart with the layer */
+    CHECK(lkl_net_icmp_echo(far, m, 7) == -LX_EINVAL && lkl_net_icmp_echo(far, m, LKL_NET_ICMP_MAX + 1) == -LX_EINVAL && ics().drop_size == 2);
+    CHECK(RAWC == 0);                                                      /* the raw socket is created by the first request, not at init */
+
+    /* 1. a round trip: request out through the raw socket, the reply back to the sink */
+    CHECK(lkl_net_icmp_echo(far, m, n) == 0);
+    WAITC(ics().sent == 1);
+    s = ics();
+    CHECK(s.req == 1 && s.sent == 1 && s.sock_open == 1 && s.sock_state == 1 && RAWC == 1 && RAWN == 1);
+    CHECK(!memcmp(g_raw_sent[0].sa + 4, far, 4) && g_raw_sent[0].sa[2] == 0 && g_raw_sent[0].len == n && !memcmp(g_raw_sent[0].data, m, n));
+    lkl_net_stats(&ns);
+    CHECK(ns.upcalls_armed == 1 && ns.sockets_live == 0);                         /* the raw socket's upcall counts for the unload gate, it is no guest socket */
+    n = ip_icmp(pkt, far, 55, 0, 0x1234, 1, 56);
+    raw_inject(pkt, n);
+    WAITC(SINKC == 1);
+    CHECK(ics().wake >= 1);                                                        /* the reply arrived by the readiness upcall, not by the 100 ms idle timeout */
+    CHECK(SINKC == 1 && !memcmp(g_sinkrec.src, far, 4) && g_sinkrec.ttl == 55 && g_sinkrec.len == 64 && !memcmp(g_sinkrec.icmp, pkt + 20, 64));
+    s = ics();
+    CHECK(s.rep == 1 && s.rep_drop == 0 && s.unmatched == 0);
+    raw_inject(pkt, n);                                                           /* the same reply again: the entry was consumed */
+    WAITC(ics().unmatched == 1);
+    CHECK(ics().unmatched == 1 && SINKC == 1);
+    /* replies that match nothing, and ICMP that is not an echo reply, never reach the guest */
+    n = icmp_msg(m, 8, 0x1234, 2, 56); CHECK(lkl_net_icmp_echo(far, m, n) == 0);
+    WAITC(ics().sent == 2);
+    n = ip_icmp(pkt, far, 55, 0, 0x1235, 2, 56); raw_inject(pkt, n);              /* other identifier */
+    n = ip_icmp(pkt, far, 55, 0, 0x1234, 3, 56); raw_inject(pkt, n);              /* other sequence */
+    n = ip_icmp(pkt, other, 55, 0, 0x1234, 2, 56); raw_inject(pkt, n);           /* other source */
+    WAITC(ics().unmatched == 4);
+    CHECK(ics().unmatched == 4 && SINKC == 1);
+    n = ip_icmp(pkt, far, 55, 8, 0x1234, 2, 56); raw_inject(pkt, n);              /* somebody else's echo REQUEST arriving at the host */
+    n = ip_icmp(pkt, far, 55, 3, 0x1234, 2, 56); raw_inject(pkt, n);              /* destination unreachable */
+    n = ip_icmp(pkt, far, 55, 0, 0x1234, 2, 56); pkt[0] = 0x43; raw_inject(pkt, n);   /* bad IHL */
+    n = ip_icmp(pkt, far, 55, 0, 0x1234, 2, 56); raw_inject(pkt, 21);             /* truncated */
+    raw_inject(pkt, 5);
+    usleep(80000);
+    CHECK(ics().unmatched == 4 && SINKC == 1 && ics().rep == 1);
+    n = ip_icmp(pkt, far, 55, 0, 0x1234, 2, 56); raw_inject(pkt, n);              /* the real reply still works afterwards */
+    WAITC(SINKC == 2);
+    CHECK(SINKC == 2 && ics().rep == 2);
+    /* the sink refuses (the NIC's RX FIFO is full): counted, not retried */
+    n = icmp_msg(m, 8, 0x77, 5, 20); CHECK(lkl_net_icmp_echo(other, m, n) == 0);
+    WAITC(ics().sent == 3);
+    __atomic_store_n(&g_sinkrec.ok, 0, __ATOMIC_SEQ_CST);
+    n = ip_icmp(pkt, other, 60, 0, 0x77, 5, 20); raw_inject(pkt, n);
+    WAITC(ics().rep_drop == 1);
+    CHECK(ics().rep_drop == 1 && ics().rep == 2 && SINKC == 3);
+    __atomic_store_n(&g_sinkrec.ok, 1, __ATOMIC_SEQ_CST);
+    /* two guest processes ping the same host with the same sequence: the identifier tells them apart */
+    n = icmp_msg(m, 8, 0xa, 1, 8); CHECK(lkl_net_icmp_echo(far, m, n) == 0);
+    n = icmp_msg(m, 8, 0xb, 1, 8); CHECK(lkl_net_icmp_echo(far, m, n) == 0);
+    WAITC(ics().sent == 5);
+    n = ip_icmp(pkt, far, 50, 0, 0xb, 1, 8); raw_inject(pkt, n);
+    n = ip_icmp(pkt, far, 50, 0, 0xa, 1, 8); raw_inject(pkt, n);
+    WAITC(SINKC == 5);
+    CHECK(SINKC == 5 && ics().rep == 4 && g_sinkrec.icmp[5] == 0xa);
+
+    /* 2. an unanswered echo is forgotten after its lifetime (400 ms here), its late reply is then unmatched */
+    n = icmp_msg(m, 8, 0xe0, 1, 8); CHECK(lkl_net_icmp_echo(far, m, n) == 0);
+    WAITC(ics().sent == 6);
+    WAITC(ics().expired == 1);
+    CHECK(ics().expired == 1);
+    n = ip_icmp(pkt, far, 50, 0, 0xe0, 1, 8); raw_inject(pkt, n);
+    WAITC(ics().unmatched == 5);
+    CHECK(ics().unmatched == 5 && SINKC == 5);
+
+    /* 3. the outstanding table is bounded (64): the 65th distinct echo is dropped and counted, a reply frees a slot */
+    net_test_icmp_times(5000ull * 1000000ull, 300ull * 1000000ull);
+    {
+        unsigned long long sent0 = ics().sent;
+
+        for (i = 0; i < 64; i++) {                                                  /* paced: the pending ring (32) is a different bound */
+            n = icmp_msg(m, 8, 0x100, i, 8); CHECK(lkl_net_icmp_echo(far, m, n) == 0);
+            if (i % 16 == 15) WAITC(ics().sent == sent0 + i + 1);
+        }
+        WAITC(ics().sent == sent0 + 64);
+        CHECK(ics().sent == sent0 + 64 && ics().drop_table == 0);
+        n = icmp_msg(m, 8, 0x100, 64, 8); CHECK(lkl_net_icmp_echo(far, m, n) == 0);
+        WAITC(ics().drop_table == 1);
+        CHECK(ics().drop_table == 1 && ics().sent == sent0 + 64);
+        n = icmp_msg(m, 8, 0x100, 3, 8); CHECK(lkl_net_icmp_echo(far, m, n) == 0);   /* a retransmission of an outstanding echo reuses its entry */
+        WAITC(ics().sent == sent0 + 65);
+        CHECK(ics().sent == sent0 + 65 && ics().drop_table == 1);
+        n = ip_icmp(pkt, far, 50, 0, 0x100, 7, 8); raw_inject(pkt, n);
+        WAITC(ics().rep == 5);
+        n = icmp_msg(m, 8, 0x100, 64, 8); CHECK(lkl_net_icmp_echo(far, m, n) == 0);
+        WAITC(ics().sent == sent0 + 66);
+        CHECK(ics().sent == sent0 + 66 && ics().drop_table == 1);
+        /* more replies than one pump pass takes (budget 64) and junk among them: all consumed, none lost */
+        {
+            unsigned long long rep0 = ics().rep, un0 = ics().unmatched;
+
+            for (i = 0; i < 100; i++) { n = ip_icmp(pkt, other, 50, 0, 0x999, i, 8); raw_inject(pkt, n); }
+            for (i = 0; i < 64; i++) { if (i == 7) continue; n = ip_icmp(pkt, far, 50, 0, 0x100, i, 8); raw_inject(pkt, n); }
+            n = ip_icmp(pkt, far, 50, 0, 0x100, 64, 8); raw_inject(pkt, n);
+            WAITC(ics().rep == rep0 + 64);
+            CHECK(ics().rep == rep0 + 64 && ics().unmatched == un0 + 100);
+        }
+    }
+    lkl_net_stats(&ns);
+    CHECK(ns.upcalls_armed == 1);
+    {                                                                              /* the periodic line: exactly these counters, two ring lines under 200 bytes */
+        char buf[1024];
+        unsigned long long cur = 0;
+        unsigned got;
+        struct lkl_net_icmp_stats z = ics();
+
+        for (;;)                                                                   /* skip what the ring holds so far */
+        { got = lkl_host_log_read(&cur, buf, sizeof(buf) - 1, NULL); if (got == 0) break; }
+        lkl_net_icmp_line();
+        got = lkl_host_log_read(&cur, buf, sizeof(buf) - 1, NULL);
+        buf[got] = 0;
+        CHECK(strstr(buf, "ps5: stats: net-icmp req=") != NULL && strstr(buf, " unmatched=") != NULL && strstr(buf, " wake=") != NULL);
+        CHECK(strstr(buf, "ps5: stats: net-icmp-sock state=1 open=1 fail=0 errno=0 send_errno=0\n") != NULL);
+        CHECK(strstr(buf, "ps5: stats: net-icmp-drop ring=0 table=1 nosock=0 send=0 down=0 dst=0 frag=0 ttl=0 size=2\n") != NULL);
+        (void)z;
+    }
+    CHECK(lkl_net_fini() == 0);                                                    /* the raw socket is closed by the lkl-net thread, its upcall cleared */
+    CHECK(__atomic_load_n(&fds_live, __ATOMIC_SEQ_CST) == 0 && __atomic_load_n(&fsocks_live, __ATOMIC_SEQ_CST) == 0 && __atomic_load_n(&upcalls_set, __ATOMIC_SEQ_CST) == 0);
+    CHECK(lkl_net_icmp_echo(far, m, 64) == -LX_ENETDOWN);
+
+    /* 4. the pending ring is bounded (32): with the lkl-net thread held inside the host send, the 33rd request is dropped */
+    icmp_reset_mock();
+    net_test_icmp_times(5000ull * 1000000ull, 300ull * 1000000ull);
+    CHECK(lkl_net_init(NULL, 0, NULL) == 0);
+    __atomic_store_n(&g_raw_block, 1, __ATOMIC_SEQ_CST);
+    n = icmp_msg(m, 8, 0x200, 0, 8);
+    CHECK(lkl_net_icmp_echo(far, m, n) == 0);
+    WAITC(RAWC == 1);
+    usleep(20000);                                                                 /* it is now inside kern_sendit, holding its ring slot */
+    for (i = 1; i < 32; i++) { n = icmp_msg(m, 8, 0x200, i, 8); CHECK(lkl_net_icmp_echo(far, m, n) == 0); }
+    n = icmp_msg(m, 8, 0x200, 32, 8);
+    CHECK(lkl_net_icmp_echo(far, m, n) == -LX_ENOBUFS);
+    CHECK(ics().drop_ring == 1 && ics().req == 32);
+    __atomic_store_n(&g_raw_block, 0, __ATOMIC_SEQ_CST);
+    WAITC(ics().sent == 32);
+    CHECK(ics().sent == 32 && RAWN == 32);
+    for (i = 0; i < 32; i++)                                                       /* in order, intact */
+        CHECK(g_raw_sent[i].data[7] == i && g_raw_sent[i].data[5] == 0 && g_raw_sent[i].data[4] == 2);
+    n = icmp_msg(m, 8, 0x200, 40, 8); CHECK(lkl_net_icmp_echo(far, m, n) == 0);    /* the ring is usable again */
+    WAITC(ics().sent == 33);
+    CHECK(ics().sent == 33);
+
+    /* 5. the host refuses the send: counted with its errno, the entry is not left behind (an identical echo is accepted afterwards) */
+    __atomic_store_n(&g_raw_send_err, 55, __ATOMIC_SEQ_CST);                                                           /* ENOBUFS */
+    n = icmp_msg(m, 8, 0x300, 1, 8); CHECK(lkl_net_icmp_echo(far, m, n) == 0);
+    WAITC(ics().drop_send == 1);
+    CHECK(ics().drop_send == 1 && ics().send_errno == 55 && ics().sent == 33);
+    n = ip_icmp(pkt, far, 50, 0, 0x300, 1, 8); raw_inject(pkt, n);                 /* the echo never left: a reply for it is nobody's */
+    WAITC(ics().unmatched == 1);
+    CHECK(ics().unmatched == 1 && SINKC == 0);
+    n = icmp_msg(m, 8, 0x300, 1, 8);
+    __atomic_store_n(&g_raw_send_err, 0, __ATOMIC_SEQ_CST);
+    CHECK(lkl_net_icmp_echo(far, m, n) == 0);
+    WAITC(ics().sent == 34);
+    CHECK(ics().sent == 34);
+    CHECK(lkl_net_fini() == 0 && __atomic_load_n(&fds_live, __ATOMIC_SEQ_CST) == 0 && __atomic_load_n(&upcalls_set, __ATOMIC_SEQ_CST) == 0);
+
+    /* 6. the host refuses the raw socket (the PS5 question: EPERM): a counter and the errno, no retry storm, the guest's echoes are dropped, one new attempt after the pause */
+    icmp_reset_mock();
+    net_test_icmp_times(5000ull * 1000000ull, 300ull * 1000000ull);
+    CHECK(lkl_net_init(NULL, 0, NULL) == 0);
+    __atomic_store_n(&g_raw_err, 1, __ATOMIC_SEQ_CST);                                                                 /* EPERM */
+    n = icmp_msg(m, 8, 0x400, 1, 56);
+    CHECK(lkl_net_icmp_echo(far, m, n) == 0);                                      /* accepted into the ring: the failure is found by the lkl-net thread */
+    WAITC(ics().sock_fail == 1);
+    s = ics();
+    CHECK(s.sock_fail == 1 && s.sock_errno == 1 && s.sock_state == 2 && s.drop_nosock == 1 && s.sent == 0 && RAWC == 1);
+    for (i = 0; i < 500; i++)                                                      /* a guest pinging in a loop: fail fast, no queueing, no new socket() */
+        CHECK(lkl_net_icmp_echo(far, m, n) == -LX_ENETUNREACH);
+    s = ics();
+    CHECK(RAWC == 1 && s.sock_fail == 1 && s.drop_nosock == 501 && s.req == 1);
+    lkl_net_stats(&ns);
+    CHECK(ns.upcalls_armed == 0 && ns.errors == 0);
+    usleep(350000);                                                                /* the pause is over: ONE more attempt, which fails again and pauses again */
+    CHECK(lkl_net_icmp_echo(far, m, n) == 0);
+    WAITC(ics().sock_fail == 2);
+    CHECK(ics().sock_fail == 2 && RAWC == 2 && lkl_net_icmp_echo(far, m, n) == -LX_ENETUNREACH);
+    __atomic_store_n(&g_raw_err, 0, __ATOMIC_SEQ_CST);
+    usleep(350000);                                                                /* the host allows it now (e.g. a transient ENOBUFS): the proxy recovers on its own */
+    CHECK(lkl_net_icmp_echo(far, m, n) == 0);
+    WAITC(ics().sent == 1);
+    s = ics();
+    CHECK(s.sent == 1 && s.sock_state == 1 && s.sock_open == 1 && RAWC == 3 && s.sock_errno == 1);
+    CHECK(lkl_net_fini() == 0 && __atomic_load_n(&fds_live, __ATOMIC_SEQ_CST) == 0 && __atomic_load_n(&upcalls_set, __ATOMIC_SEQ_CST) == 0);
+
+    /* 7. teardown with the raw socket open and requests in flight: HALT flags the core DEAD before fini; the lkl-net thread still closes the socket and clears its upcall */
+    icmp_reset_mock();
+    CHECK(lkl_net_init(NULL, 0, NULL) == 0);
+    n = icmp_msg(m, 8, 0x500, 1, 8); CHECK(lkl_net_icmp_echo(far, m, n) == 0);
+    WAITC(ics().sent == 1);
+    CHECK(__atomic_load_n(&fds_live, __ATOMIC_SEQ_CST) == 1 && __atomic_load_n(&upcalls_set, __ATOMIC_SEQ_CST) == 1);
+    usleep(150000);
+    lkl_host_dead_nounwind(LKL_HOST_DEAD_HALT);
+    usleep(200000);
+    CHECK(lkl_net_fini() == 0);
+    CHECK(__atomic_load_n(&fds_live, __ATOMIC_SEQ_CST) == 0 && __atomic_load_n(&fsocks_live, __ATOMIC_SEQ_CST) == 0 && __atomic_load_n(&upcalls_set, __ATOMIC_SEQ_CST) == 0);
+    lkl_host_dead_clear();
+
+    /* 8. a sink that is running delays its own withdrawal: the NIC must be able to go away without the lkl-net thread inside it */
+    icmp_reset_mock();
+    CHECK(lkl_net_init(NULL, 0, NULL) == 0);
+    n = icmp_msg(m, 8, 0x600, 1, 8); CHECK(lkl_net_icmp_echo(far, m, n) == 0);
+    WAITC(ics().sent == 1);
+    __atomic_store_n(&g_sinkrec.delay_ms, 300, __ATOMIC_SEQ_CST);
+    n = ip_icmp(pkt, far, 50, 0, 0x600, 1, 8); raw_inject(pkt, n);
+    usleep(80000);                                                                 /* the sink call is in its sleep */
+    {
+        struct timespec t0, t1;
+
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        lkl_net_icmp_sink(NULL, (void *)&g_sinkrec);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        CHECK((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000 >= 150);   /* waited for the running call */
+        CHECK(SINKC == 1);
+    }
+    __atomic_store_n(&g_sinkrec.delay_ms, 0, __ATOMIC_SEQ_CST);
+    n = icmp_msg(m, 8, 0x601, 1, 8); CHECK(lkl_net_icmp_echo(far, m, n) == 0);
+    WAITC(ics().sent == 2);
+    n = ip_icmp(pkt, far, 50, 0, 0x601, 1, 8); raw_inject(pkt, n);                 /* no sink registered: dropped and counted, nothing called */
+    WAITC(ics().rep_drop == 1);
+    CHECK(ics().rep_drop == 1 && SINKC == 1);
+    lkl_net_icmp_sink(icmp_sink_fn, (void *)&g_sinkrec);
+    CHECK(lkl_net_fini() == 0 && __atomic_load_n(&fds_live, __ATOMIC_SEQ_CST) == 0 && __atomic_load_n(&upcalls_set, __ATOMIC_SEQ_CST) == 0);
+    lkl_net_icmp_sink(NULL, (void *)&g_sinkrec);
+    net_test_icmp_times(0, 0);
+}
+#endif
+
+/* A stream socket polled BEFORE connect() (select / poll / epoll_ctl ADD): Linux's tcp_poll() on an unconnected socket is POLLOUT|POLLHUP with SO_ERROR 0.  FreeBSD's soreceive answers
+ * ENOTCONN for it; that used to be parked as the socket's error, so the connect that followed completed with ERROR|HUP and SO_ERROR 107 (Steam: ConnectFailed 'Connection Failed':6b). */
+static void test_poll_before_connect(void)
+{
+    const int R = LKL_HOST_SOCKET_READABLE, W = LKL_HOST_SOCKET_WRITABLE, ER = LKL_HOST_SOCKET_ERROR, H = LKL_HOST_SOCKET_HANGUP;
+    unsigned long srv, c;
+    unsigned char ga[16];
+    struct lkl_host_socket_request r;
+    char buf[8];
+    int e;
+
+    srv = mksock(LX_AF_INET, LX_SOCK_STREAM);
+    gaddr4(ga, 8091, 0, 0, 0, 0);
+    CHECK(do_bind(srv, ga, 16) == 0);
+    r = (struct lkl_host_socket_request){ .handle = srv, .backlog = 8 };
+    CHECK(call(LKL_HOST_SOCKET_LISTEN, &r) == 0);
+    c = mksock(LX_AF_INET, LX_SOCK_STREAM);
+    CHECK(do_poll(c, R | W | ER | H) == (W | H));                      /* fresh socket: writable + hangup, not readable, no error */
+    CHECK(do_poll(c, R) == H);                                          /* only readability asked: hangup alone (epoll registered for EPOLLIN: ev=0x10) */
+    CHECK(do_poll(c, R | W | ER | H) == (W | H));                      /* and again: polling leaves nothing behind */
+    CHECK(get_error(c) == 0);                                           /* SO_ERROR is 0, not ENOTCONN */
+    gaddr4(ga, 8091, 127, 0, 0, 1);
+    CHECK(do_connect(c, ga) == -LX_EINPROGRESS);
+    CHECK(do_poll(c, R | W | ER | H) == W);                             /* connected: plainly writable */
+    CHECK(get_error(c) == 0);
+    CHECK(do_send(c, "x", 1, NULL) == 1);                               /* the first send is not failed with the parked error */
+    CHECK(do_recv(c, buf, sizeof(buf), 0, NULL, NULL, NULL) == -LX_EAGAIN);
+    CHECK(do_close(c) == 0);
+    c = mksock(LX_AF_INET, LX_SOCK_STREAM);                             /* a refused connect still reports its own error */
+    gaddr4(ga, 8092, 127, 0, 0, 1);
+    CHECK(do_poll(c, R | W | ER | H) == (W | H));
+    e = do_connect(c, ga);
+    CHECK(e == -LX_ECONNREFUSED || e == -LX_EINPROGRESS);
+    CHECK(do_close(c) == 0);
+    CHECK(do_close(srv) == 0);
+}
+
 int main(void)
 {
     struct lkl_host_cfg cfg = { 0, 0, 0, 0 };
@@ -1597,6 +1995,7 @@ int main(void)
 
     test_stream();
     test_poll_emul();
+    test_poll_before_connect();
     test_dgram();
     test_sockopt_parity();
     test_unreachable_fails_fast();
@@ -1698,6 +2097,9 @@ int main(void)
         CHECK(lkl_net_init(bad, LKL_BOOT_MAX_FWD + 1, NULL) == LKL_EINVAL);
         CHECK(lkl_net_init(NULL, 1, NULL) == LKL_EINVAL);
     }
+#if LKL_TARGET_NET_ICMP
+    test_icmp();
+#endif
     for (i = 0; i < 20 && lkl_host_fini() != 0; i++)
         sleep_ms(10);
     {

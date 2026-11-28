@@ -1,0 +1,42 @@
+# PS5 affinity test: the core's threads on the Game cores only (LKL_TARGET_GAME_CORES_ONLY)
+
+Owner: SessionOwner (P-LIFE). A user-ordered TEST (2026-11-25), compile-time knob, **default OFF** (`-DLKL_TARGET_GAME_CORES_ONLY=1` in `PS5_EXTRA_CFLAGS`). Nothing here has run on the console.
+
+## 1. Which CPUs are the Game cores (authority)
+
+The kernel image's own resource table (`~/lkl-ps5-launch/docs/PS5_CPU_RESEARCH.md` section 2, kernel_1060.bin, "high confidence" static identification; same text in `docs/PS5_SCHEDULER_RE.md` section 5 for the cpuset layout):
+
+| category | CPU_SET (user numbering) | internal (kernel cpuset) numbering |
+|---|---|---|
+| BIG_APP, MINI_APP, NATIVE_GAME | `0x1fff` = user CPUs 0..12 | `0xfff8` = internal CPUs 3..15 |
+| SYSTEM (what an elfldr payload gets) | `0xea00` = user CPUs 9, 11, 13, 14, 15 | `0x0057` = internal CPUs 0, 1, 2, 4, 6 |
+
+- **Game cores** = user CPUs 0..12 (13 logical CPUs; titles report `sceKernelGetAvailableCpumask() = 0x1fff`).
+- **System-only cores** = user CPUs 13, 14, 15 = internal 0, 1, 2 (`0xe000` / `0x0007`).
+- User CPUs 9 and 11 (internal 6 and 4) are in both the Game and the SYSTEM set.
+- The user-to-internal map is `internal = 15 - user` (ps5/KNOWN_FACTS.md 28; `~/ps5_module_loader/util.c` `pin_to_core`: the raw syscall mask bit is `15 - cpu`). The kernel cpuset objects, and so `cpuset_setthread` (raw 0x847710, docs/ps5_p3/cpu_affinity.md), use the INTERNAL numbering: the one constant in `core/include/lkl_target.h` is the USER mask (`LKL_TARGET_GAME_CORES_USER_MASK 0x1fff`), the kernel mask is derived (`LKL_TARGET_GAME_CORES_MASK`, 0xfff8).
+- Not established: SMT sibling pairs (the usual `(0,1) (2,3) .. (14,15)` user numbering is from public homebrew measurements, PS5LM, not from the image) [INFERENCE]; which CPUs the `lkl` kproc's threads have today (the kproc constructor `0x92ae20` hands them a global mask the image does not show; docs/PS5_SCHEDULER_RE.md open item 1). The test's counters measure it (`cur`, `or`, `and`).
+- **A cpuset that accepts a CPU does not make the thread runnable there** (KNOWN_FACTS 30): Sony's CPU-mode admission predicate (`0x712ee0`) is a second filter. In the captured normal mode a **class 0** thread (special flag clear, override sum <= 0) is refused internal CPUs 4 and 6, class 2 is admitted everywhere, bits 0x30 pass, class 0x40 runs nowhere (docs/PS5_CPU_RESEARCH.md section 6). The policy models this gate (section 3).
+
+## 2. What is restricted
+
+- **Every LKL kthread** (the kproc `lkl`: the anchor `lkl-irq`, every `lkl-task` = the guest kernel's tasks and the device / net / gpu / bell / bridge workers) asks for its own set first thing it runs (`lkl_host_cpu_hook`, called by `core/host/host_thread.c` on the thread itself, before its body): the kernel's `cpuset_setthread(own td_tid, mask)`.
+- **Every native endpoint process / thread** is created from a restricted creator (fork1 from the `lkl-spawn` kthread; a clone thread from the creating thread) and `sched_fork_thread` (0x6d0140) gives the child the creator's cpuset (docs/PS5_SCHEDULER_RE.md section 5). The proc layer calls the hook after the scheduler was told, before the thread can run, and the policy only READS the child's set and counts it (`inside` / `outside`): **no kernel call is made on a thread that is not running** (the reconsideration of an INACTIVE target is unproven). `outside > 0` on the fork1 / thread lines would mean the inheritance did not hold; a follow-up would then apply the mask explicitly.
+- Nothing else: no call names another process or thread (the tid is the caller's own), the loader, compositor and gpud are untouched.
+
+## 3. The request and the fail-soft rules (`core/target/ps5/ps5_cpu.inc`, included by `ps5_pri.c`)
+
+`request = current & game` where `current` is read from the thread's own td (`td+0x60 -> mask`; the saved set at `td+0x608` while `sched_bind` has it bound). The thread therefore only ever asks for a SUBSET of what it has (the kernel refuses bits outside the parent cpuset with EAGAIN). Then, in order: no readable set -> `nomask`; already inside the Game cores -> `inside` (nothing asked); a CPU-mode class the gate model does not cover (0x40, ...) -> `class` (never narrowed blind); fewer than `LKL_TARGET_GAME_CORES_MIN` (2) CPUs left that the gate model admits (`request & eligible`) -> `toofew` (and `gate` when the cpuset alone would have taken it); otherwise ONE call: `0` -> `applied`, else `refused` + the errno. **A refusal keeps the old set, is never retried, and the thread runs on.** With the knob off nothing is bound, counted or printed.
+
+## 4. Counters (memory only; the 15 s dump and the exit dump print them; never from a fork / mm / thread-creation path)
+
+```
+ps5: cpu-game bind text=.. setthread=.. game_mask=fff8 user_mask=1fff min=2 (no text read)     (once, at bind)
+ps5: stats: cpu-game state=armed mask=fff8 user=1fff min=2
+ps5: stats: cpu-game <class> seen= inside= applied= refused= toofew= gate= class= nomask= outside= errno= req= cur= or= and=
+```
+Classes: `kthread-irq` (the anchor), `kthread-task`, `fork1` (endpoint main threads), `thread` (endpoint clone threads); `req` = the last mask asked for, `cur` = the last set read, `or` / `and` = the union / intersection of every set read (what the kproc really hands its threads), `errno` = the last refused call's errno.
+
+## 5. Tests (host)
+
+`tests/ps5_cpu_host.py` (policy; knob on / off; 11 mutants), `tests/core_cpu_hook_mutation.py` (the three call sites; 7 mutants), `tests/core_host_ops_host.c test_cpu_hook` (kthread hook), `core/proc/test/proc_host.c t_threads` (endpoint hooks), `tests/ps5_text_noread_guard.py` (the new file is STRICT). The starvation / killability argument is in `docs/PS5_AFFINITY_ARGUMENT.md`.

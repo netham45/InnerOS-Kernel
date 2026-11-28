@@ -25,8 +25,7 @@ enum lkl_ctl_test_k1_op {
     LKL_CTL_TEST_LEASE = 0x1023,    /* struct lkl_ctl_test_lease_args */
     LKL_CTL_TEST_UNPROJECT = 0x1024, /* struct lkl_ctl_test_unproject_args */
     LKL_CTL_TEST_PROCFAIL = 0x1025, /* struct lkl_ctl_test_procfail_args */
-    LKL_CTL_TEST_PROF = 0x1026,     /* struct lkl_ctl_test_prof_args */
-    LKL_CTL_TEST_BALLOON = 0x1027   /* struct lkl_ctl_test_balloon_args */
+    LKL_CTL_TEST_PROF = 0x1026      /* struct lkl_ctl_test_prof_args */
 };
 
 /* --- PROCFAIL: force the next `count` creations to fail at one step of the native thread / process creation path (test blobs only) ----------------
@@ -119,21 +118,6 @@ struct lkl_ctl_test_stack_args {
     lkl_u64 stack_bytes;            /* kthread stack size */
     lkl_u64 entry_high_water_bytes; /* max depth observed on the per-task LKL stacks (syscall/fault entry stacks) */
     lkl_u64 entry_stack_bytes;      /* usable size of one per-task LKL stack */
-    lkl_u64 reserved[2];
-};
-
-/* LKL_CTL_TEST_BALLOON: the controller's side of a lent window for the native VM tests (a stand-in for gpud's use of the memory): FILL writes a pattern derived from `seed` over [off, off+len) of guest RAM,
- * CHECK reads it back (out_mismatch = qwords that differ, out_first = byte offset of the first), HASH returns a checksum.  Every window of the range must be LENT (EPERM otherwise: a test can only touch what
- * the controller owns, never the guest's memory).  off/len are 8-byte aligned and within whole lent windows. */
-#define LKL_TEST_BALLOON_FILL  1u
-#define LKL_TEST_BALLOON_CHECK 2u
-#define LKL_TEST_BALLOON_HASH  3u
-struct lkl_ctl_test_balloon_args {
-    lkl_u32 size;
-    lkl_u32 cmd;                    /* LKL_TEST_BALLOON_* */
-    lkl_u64 off, len;               /* guest RAM byte offsets (the lkl_balloon_run space) */
-    lkl_u64 seed;
-    lkl_u64 out_mismatch, out_first, out_hash;
     lkl_u64 reserved[2];
 };
 

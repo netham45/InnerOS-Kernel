@@ -3385,24 +3385,6 @@ static int test_bound_no(void *proc) { (void)proc; return 0; }
 static int dpool_bound_flag;
 static int test_dpool_bound(void *proc) { return proc != NULL && dpool_bound_flag; }
 
-static unsigned long long bl_lent_lo, bl_lent_hi, bl_last_pin_off, bl_last_pin_len, bl_last_unpin_off, bl_last_unpin_len;
-static unsigned bl_pins, bl_unpins;
-static int test_bl_pin(unsigned long long off, unsigned long long len)
-{
-    if (off < bl_lent_lo || off + len > bl_lent_hi)
-        return 2;
-    bl_pins++;
-    bl_last_pin_off = off;
-    bl_last_pin_len = len;
-    return 0;
-}
-static void test_bl_unpin(unsigned long long off, unsigned long long len)
-{
-    bl_unpins++;
-    bl_last_unpin_off = off;
-    bl_last_unpin_len = len;
-}
-
 static void test_dmem_pool(void)
 {
     struct mvm *vm = new_vm();
@@ -3459,23 +3441,6 @@ static void test_dmem_pool(void)
     CHECK(ps5_ram_donate(pm, x, 1, 0, NULL) == 0);
     e = ps5_dmem_export(pm, proc, DON_VA + (48ull << 20), 8 * 16384, &h2, &nruns);
     CHECK(e == 17 && h2 == 0);                                                             /* a donated run cannot also be a pool */
-    /* ... unless the guest LENT it (virtio-balloon, docs/PS5_GPU_BALLOON.md): the pool then pins every lent window it maps, all or nothing, and gives the pins back at release */
-    bl_pins = bl_unpins = 0;
-    lkl_target_balloon_bind(test_bl_pin, test_bl_unpin);
-    bl_lent_lo = bl_lent_hi = 0;                                                           /* nothing lent: refused exactly as before, no pin left behind */
-    e = ps5_dmem_export(pm, proc, DON_VA + (48ull << 20), 8 * 16384, &h2, &nruns);
-    CHECK(e == 17 && h2 == 0 && bl_pins == bl_unpins);
-    bl_lent_lo = 0;
-    bl_lent_hi = 8 * 16384;                                                                /* the whole donated run (guest RAM offsets 0 ..) is lent */
-    e = ps5_dmem_export(pm, proc, DON_VA + (48ull << 20), 8 * 16384, &h2, &nruns);
-    CHECK(e == 0 && h2 != 0 && bl_pins == bl_unpins + 1 && bl_last_pin_off == 0 && bl_last_pin_len == 8 * 16384);
-    CHECK(ps5_dmem_release(proc, h2) == 0 && bl_unpins == bl_pins && bl_last_unpin_off == 0 && bl_last_unpin_len == 8 * 16384);
-    bl_lent_hi = 4 * 16384;                                                                /* only the first half is lent: the pool is refused and nothing stays pinned */
-    e = ps5_dmem_export(pm, proc, DON_VA + (48ull << 20), 8 * 16384, &h2, &nruns);
-    CHECK(e == 17 && h2 == 0 && bl_pins == bl_unpins);
-    lkl_target_balloon_bind(0, 0);                                                         /* no balloon: a donated run is never a pool */
-    e = ps5_dmem_export(pm, proc, DON_VA + (48ull << 20), 8 * 16384, &h2, &nruns);
-    CHECK(e == 17 && h2 == 0);
     CHECK(ps5_ram_return() == 0);
 
     /* every walk refusal maps like the donation's and leaves the table as it was */

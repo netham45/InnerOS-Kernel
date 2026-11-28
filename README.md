@@ -59,7 +59,6 @@ lklctl halt ; lklctl reset ; kldunload lkl_loader
 lklctl rfb --port N [--png FILE] [--wav FILE]  # frame/input/audio bridge
 lklctl gpu stats                               # virtio-gpu counters (one JSON line, zeros without a device)
 lklctl snd stats                               # virtio-snd counters (one JSON line, zeros without a device)
-lklctl balloon config [--enable] [--contig] [--floor-mib N] ... | query | get MIB | put OFF:LEN,... | gpud ...   # virtio-balloon (docs/PS5_GPU_BALLOON.md): `config --enable` BEFORE `boot` adds the device (test blob: CORE_BALLOON=1); `gpud` is a stand-in controller for the VM tests
 lklctl bridge add --dir DIR --name SOCK --guest PATH [--mode OCT] [--uid N] [--gid N] [--max-conn N] [--no-memfd-shm] | remove --id N | stats   # FreeBSD-socket bridge
 ```
 

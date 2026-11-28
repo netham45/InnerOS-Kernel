@@ -1742,26 +1742,14 @@ void ps5_ram_exit_cleanup(int halt_errno)
 #define E_PERM  1
 #define E_NOENT 2
 
-struct dp_pin { ps5_u64 off, len; };
-#define DP_MAX_PINS 64u                      /* guest-RAM ranges of lent balloon windows a pool maps (balloon pins), at most */
 struct dpool {
     ps5_u32 live, gen;
     void *proc;                              /* the exporting process (= the bound controller at export time) */
     ps5_u64 bytes;
-    unsigned nruns, nslots, npins;
+    unsigned nruns, nslots;
     struct ps5_ram_run run[LKL_DMEMPOOL_MAX_RUNS];
-    struct dp_pin pin[DP_MAX_PINS];   /* guest RAM byte ranges pinned in the balloon (PUT of those windows is EBUSY while this pool lives) */
 };
 static struct dpool DP[LKL_DMEMPOOL_MAX_POOLS];
-
-/* The virtio-balloon (core/dev/dev_balloon.c) registers these at BOOT: a pool may map donated RAM only where the guest LENT it to the controller, and then the windows are pinned. */
-static int (*bl_pin_fn)(ps5_u64 off, ps5_u64 len);
-static void (*bl_unpin_fn)(ps5_u64 off, ps5_u64 len);
-void lkl_target_balloon_bind(int (*pin)(lkl_u64 off, lkl_u64 len), void (*unpin)(lkl_u64 off, lkl_u64 len))
-{
-    bl_pin_fn = pin;
-    bl_unpin_fn = unpin;
-}
 
 /* lock() held */
 static struct dpool *dpool_by_handle(ps5_u64 h)
@@ -1793,9 +1781,8 @@ static int dpool_overlaps(ps5_u64 pa, ps5_u64 bytes)
 int ps5_dmem_export(void *pmap, void *proc, ps5_u64 va, ps5_u64 len, ps5_u64 *handle, unsigned *nruns)
 {
     static struct collect pc;                /* one walk at a time (S.donating); ~4 KiB kept off the LKL stack */
-    static struct dp_pin ov[DP_MAX_PINS];   /* donated RAM the pool maps, in guest RAM offsets: lent balloon windows or refused */
     struct ps5_ram_extent x;
-    unsigned i, j, why = 0, slot, nov = 0, pinned = 0;
+    unsigned i, j, why = 0, slot;
     ps5_u64 total = 0;
     int e = 0;
 
@@ -1832,25 +1819,9 @@ int ps5_dmem_export(void *pmap, void *proc, ps5_u64 va, ps5_u64 len, ps5_u64 *ha
     for (i = 0; why == 0 && i < pc.n; i++) {
         if (ps5_ram_kernel_owns(pc.run[i].pa, pc.run[i].bytes))
             why = why_set(pc.run[i].pa, PS5_RAM_WHY_KERNEL_RAM);
-        {
-            ps5_u64 base = 0;
-
-            for (j = 0; why == 0 && j < S.n; j++) {
-                const ps5_u64 lo = pc.run[i].pa > S.runs[j].pa ? pc.run[i].pa : S.runs[j].pa;
-                const ps5_u64 hi = pc.run[i].pa + pc.run[i].bytes < S.runs[j].pa + S.runs[j].bytes ? pc.run[i].pa + pc.run[i].bytes : S.runs[j].pa + S.runs[j].bytes;
-
-                if (lo < hi) {                       /* the pool maps donated RAM: only where the guest lent it (checked and pinned below, without the spin lock) */
-                    if (bl_pin_fn == 0 || nov == DP_MAX_PINS)
-                        why = why_set(pc.run[i].pa, PS5_RAM_WHY_OVERLAP);
-                    else {
-                        ov[nov].off = base + (lo - S.runs[j].pa);
-                        ov[nov].len = hi - lo;
-                        nov++;
-                    }
-                }
-                base += S.runs[j].bytes;
-            }
-        }
+        for (j = 0; why == 0 && j < S.n; j++)
+            if (pc.run[i].pa < S.runs[j].pa + S.runs[j].bytes && pc.run[i].pa + pc.run[i].bytes > S.runs[j].pa)
+                why = why_set(pc.run[i].pa, PS5_RAM_WHY_OVERLAP);
         if (why == 0 && dpool_overlaps(pc.run[i].pa, pc.run[i].bytes))
             why = why_set(pc.run[i].pa, PS5_RAM_WHY_OVERLAP);
     }
@@ -1858,19 +1829,6 @@ int ps5_dmem_export(void *pmap, void *proc, ps5_u64 va, ps5_u64 len, ps5_u64 *ha
         ;
     if (why == 0 && slot == LKL_DMEMPOOL_MAX_POOLS)
         why = why_set(0, PS5_RAM_WHY_POOLS_FULL);
-    unlock();
-    if (why == 0)                                        /* pin every lent window the pool maps (all or nothing); the balloon takes its own lock: not under the spin lock */
-        for (; pinned < nov; pinned++)
-            if (bl_pin_fn(ov[pinned].off, ov[pinned].len) != 0) {
-                why = why_set(ov[pinned].off, PS5_RAM_WHY_OVERLAP);
-                break;
-            }
-    if (why != 0)
-        while (pinned != 0 && bl_unpin_fn != 0) {
-            pinned--;
-            bl_unpin_fn(ov[pinned].off, ov[pinned].len);
-        }
-    lock();
     if (why != 0) {
         S.st.refused++;
         e = why == PS5_RAM_WHY_FULL || why == PS5_RAM_WHY_POOLS_FULL ? E_FBIG : why == PS5_RAM_WHY_OVERLAP ? E_EXIST : why == PS5_RAM_WHY_NOT_MAPPED ? E_FAULT :
@@ -1886,9 +1844,6 @@ int ps5_dmem_export(void *pmap, void *proc, ps5_u64 va, ps5_u64 len, ps5_u64 *ha
         d->bytes = pc.bytes;
         d->nruns = pc.n;
         d->nslots = 0;
-        d->npins = nov;
-        for (i = 0; i < nov; i++)
-            d->pin[i] = ov[i];
         for (i = 0; i < pc.n; i++)
             d->run[i] = pc.run[i];
         d->live = 1;
@@ -1908,8 +1863,6 @@ int ps5_dmem_export(void *pmap, void *proc, ps5_u64 va, ps5_u64 len, ps5_u64 *ha
 int ps5_dmem_release(void *proc, ps5_u64 handle)
 {
     struct dpool *d;
-    struct dp_pin pins[DP_MAX_PINS];
-    unsigned npins = 0, i;
     int e = 0;
 
     lock();
@@ -1920,16 +1873,9 @@ int ps5_dmem_release(void *proc, ps5_u64 handle)
         e = E_PERM;
     else if (d->nslots != 0)
         e = E_BUSY;
-    else {
+    else
         d->live = 0;
-        npins = d->npins;
-        for (i = 0; i < npins; i++)
-            pins[i] = d->pin[i];
-        d->npins = 0;
-    }
     unlock();
-    for (i = 0; i < npins && bl_unpin_fn != 0; i++)       /* the windows may go back (PUT) now */
-        bl_unpin_fn(pins[i].off, pins[i].len);
     if (e == 0)
         lkl_printf("ps5: dmem pool %llx released\n", handle);
     return e;
@@ -2040,7 +1986,6 @@ void ps5_dmem_drop_all(void)
             slots += DP[i].nslots;
             DP[i].live = 0;
             DP[i].nslots = 0;
-            DP[i].npins = 0;
         }
     unlock();
     if (pools != 0)
@@ -2086,10 +2031,4 @@ int lkl_target_dmempool_ctl(void *td, struct lkl_ctl_dmempool_args *a)
         ps5_dmem_totals(&a->pool_bytes, &a->npools, &a->nslots);
     }
     return e;
-}
-
-/* LKL_CTL_BALLOON GET / PUT / CONFIG: only the bound controller process may borrow guest RAM (the same rule as a DMEMPOOL export). */
-int lkl_target_balloon_caller_ok(void *td)
-{
-    return donor_bound(*(void *const *)((char *)td + PS5_TD_PROC));
 }

@@ -339,7 +339,6 @@ class Qualification:
             'k5': ('tty_pty_abi', 'socket_abi'),
             'smoke': ('hello', 'ext_user_mm', 'systemd_service_proof', 'linux_signal_frame', 'process_timer_abi', 'tty_pty_abi', 'socket_abi'),
             'quartet': ('systemd_service_proof', 'hello'),
-            'balloon': ('systemd_service_proof', 'hello'),
         }.get(self.stage.lower(), ASM_FIXTURES)
         c_names = {
             'k2': ('kmod_init', 'kmod_endpoint_probe'),
@@ -348,7 +347,6 @@ class Qualification:
             'k5': ('kmod_init', 'k5_setup', 'desktop_guest'),
             'smoke': ('kmod_init', 'kmod_endpoint_probe', 'kmod_threads', 'kmod_fork_provenance', 'reap_exit', 'k5_setup'),
             'quartet': ('kmod_init', 'quartet_probe', 'cow_stress', 'fork_race', 'fault_loop', 'guard_grow', 'file_map', 'futex_mmap_race'),
-            'balloon': ('kmod_init', 'balloon_probe'),
         }.get(self.stage.lower(), C_FIXTURES)
         # Per-run directory: concurrent qualification runs (other slots/agents, other stages) must never share the fixture
         # binaries or fixtures.ext4 (one run's rebuild raced another's sync: every SPAWN then failed ENOENT).  Removed at exit.

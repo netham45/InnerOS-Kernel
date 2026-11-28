@@ -9,7 +9,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ['tests/core_net_nic_host.c', 'core/dev/dev_net_nic.c', 'core/dev/dev_net.c', 'core/host/host_ft.c']
-INC = ['core/include', 'core/host', 'core/dev', 'core/bridge', 'kernel/arch/lkl/include']
+INC = ['core/include', 'core/host', 'core/dev', 'core/bridge', 'core/net', 'kernel/arch/lkl/include']
 
 
 class NetNic(unittest.TestCase):
@@ -23,17 +23,25 @@ class NetNic(unittest.TestCase):
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
             self.assertIn(' 0 failures', done.stdout)
 
+    # LKL_TARGET_NET_ICMP is a default-off knob: the suite runs with it off (the device without the proxy) and on (the proxy hand-off and sink)
     def test_plain(self):
         self.run_build()
 
     def test_sanitized(self):
         self.run_build('-fsanitize=address,undefined', '-fno-sanitize-recover=all')
 
+    def test_plain_icmp(self):
+        self.run_build('-DLKL_TARGET_NET_ICMP=1')
+
+    def test_sanitized_icmp(self):
+        self.run_build('-DLKL_TARGET_NET_ICMP=1', '-fsanitize=address,undefined', '-fno-sanitize-recover=all')
+
     def test_freestanding_compile_of_the_blob_flags(self):
-        for name in ('dev_net_nic.c', 'dev_net.c'):
-            subprocess.run(['gcc', '-std=gnu11', '-O2', '-Wall', '-Wextra', '-Werror', '-ffreestanding', '-fno-builtin', '-fno-stack-protector', '-fPIC', '-mno-red-zone',
-                            '-mno-mmx', '-mno-sse', '-mno-sse2', '-mno-avx', '-msoft-float', '-DLKL_CORE_TEST=0', *sum((['-I', str(ROOT / i)] for i in INC), []),
-                            '-c', str(ROOT / 'core/dev' / name), '-o', '/dev/null'], check=True, cwd=ROOT)
+        for icmp in ('0', '1'):
+            for name in ('dev_net_nic.c', 'dev_net.c'):
+                subprocess.run(['gcc', '-std=gnu11', '-O2', '-Wall', '-Wextra', '-Werror', '-ffreestanding', '-fno-builtin', '-fno-stack-protector', '-fPIC', '-mno-red-zone',
+                                '-mno-mmx', '-mno-sse', '-mno-sse2', '-mno-avx', '-msoft-float', '-DLKL_CORE_TEST=0', '-DLKL_TARGET_NET_ICMP=' + icmp, *sum((['-I', str(ROOT / i)] for i in INC), []),
+                                '-c', str(ROOT / 'core/dev' / name), '-o', '/dev/null'], check=True, cwd=ROOT)
 
 
 if __name__ == '__main__':

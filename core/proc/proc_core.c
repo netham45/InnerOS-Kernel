@@ -763,6 +763,8 @@ do_fork(struct lkl_endpoint *ep)
      * suspension release): adding it again would corrupt the run queue, so it is left alone and the event is logged (state in the line). */
     if (lkl_host_born_hook != NULL)
         (void)lkl_host_born_hook(LKL_BORN_FORK1, td, td2, born);
+    if (lkl_host_cpu_hook != NULL)
+        (void)lkl_host_cpu_hook(LKL_CPU_ROLE_FORK1, td2, NULL);    /* verify the main thread took its creator's cpuset (counted; PS5 LKL_TARGET_GAME_CORES_ONLY) */
     VI->thread_lock_flags_(td2, 0, "lkl", 0);
     if (FLD32(td2, VK->thread_td_state) == 0) {
         __atomic_store_n(&pr->runnable_set, 1, __ATOMIC_RELEASE);

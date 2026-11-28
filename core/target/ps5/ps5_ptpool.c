@@ -234,6 +234,7 @@ static void memset_zero_stats(struct lkl_mm_stats *m)
 extern void lkl_mm_leaf_counts(ps5_u32 out[4]) __attribute__((weak));      /* mm_proj_target.inc: 2 MiB leaf counters (absent where no projector is linked) */
 
 extern void ps5_lease_stats_line(void) __attribute__((weak));       /* ps5_lease_stats.c: the lease-phase lines (absent in host builds that do not link it) */
+extern void lkl_net_icmp_line(void) __attribute__((weak));          /* core/net/net_icmp.inc: the ICMP echo proxy counters (absent unless LKL_TARGET_NET_ICMP; silent until a counter moved) */
 extern void lkl_proc_steps_line(void) __attribute__((weak));        /* core/proc/proc_start.c: LKL_PROC_STEPS counters (writes nothing while the knob is off; absent in host builds without core/proc) */
 
 void lkl_target_stats_line(void)
@@ -266,6 +267,8 @@ void lkl_target_stats_line(void)
         ps5_lease_stats_line();
     if (lkl_proc_steps_line != 0)
         lkl_proc_steps_line();
+    if (lkl_net_icmp_line != 0)
+        lkl_net_icmp_line();
 }
 
 /*

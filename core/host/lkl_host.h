@@ -248,6 +248,15 @@ extern int (*lkl_host_pri_hook)(void *td, int role);
  * Called in any thread context with no spin lock held; it must not sleep, take a sleeping lock or call Linux.  NULL (the default and the FreeBSD tier) = nothing. */
 #define LKL_BORN_FORK1 1
 #define LKL_BORN_THREAD 2
+/* CPU placement policy (PS5 LKL_TARGET_GAME_CORES_ONLY, default off; NULL = none, every tier but the PS5 test): the host layer calls it once for every LKL kthread, first thing it runs on the
+ * thread itself (LKL_CPU_ROLE_KTHREAD, `name` = the kthread's name: "lkl-irq" the anchor, "lkl-task" every other kernel task), and the proc layer once for every new endpoint thread, after the
+ * scheduler was told and just before the thread is made runnable (LKL_CPU_ROLE_FORK1 the main thread of a new process, LKL_CPU_ROLE_THREAD a clone thread; `td` = the NEW thread, name NULL): a
+ * native thread inherits its creator's cpuset (sched_fork_thread), so the endpoint calls only VERIFY and count.  Never fails the thread: the return value is informational.  Called with no lock held,
+ * may sleep (the PS5 policy calls the kernel's cpuset_setthread on a kthread), never calls Linux. */
+#define LKL_CPU_ROLE_KTHREAD 0
+#define LKL_CPU_ROLE_FORK1 1
+#define LKL_CPU_ROLE_THREAD 2
+extern int (*lkl_host_cpu_hook)(int role, void *td, const char *name);
 /* How many RAMMAP windows (guest RAM mapped into an app's address space) are live: the gpu device holds a guest's DETACH/UNREF of an in-place resource after its server connection was lost while any is (fail closed: the
  * guest must not reuse pages a stuck server may still map).  NULL = no such windows (the default and the FreeBSD tier). */
 extern int (*lkl_host_ram_exports_live)(void);

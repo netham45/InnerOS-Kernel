@@ -32,7 +32,7 @@ def bad_uses(src):
     return bad
 
 
-STRICT = ('ps5_pri.c', 'ps5_ad_gdt.c', 'ps5_ad_ldt.c')
+STRICT = ('ps5_pri.c', 'ps5_cpu.inc', 'ps5_ad_gdt.c', 'ps5_ad_ldt.c')
 DEREF = re.compile(r'(?:\*\s*\(\s*(?:const\s+)?(?:volatile\s+)?(?:unsigned\s+)?(?:char|short|int|long|ps5_u\d+|uint\d+_t)[^)]*\*\s*\)\s*\(?\s*(?:text_base|kernel_text|\w+->text)|mem(?:cmp|cpy)\s*\([^;]*(?:text_base|kernel_text|\w+->text)\s*\+)')
 
 
@@ -59,7 +59,7 @@ def selftest():
 def main():
     if '--selftest' in sys.argv:
         selftest()
-    files = sorted(glob.glob(os.path.join(ROOT, 'core/target/ps5/*.c')) + glob.glob(os.path.join(ROOT, 'core/target/ps5/*.h')))
+    files = sorted(glob.glob(os.path.join(ROOT, 'core/target/ps5/*.c')) + glob.glob(os.path.join(ROOT, 'core/target/ps5/*.h')) + glob.glob(os.path.join(ROOT, 'core/target/ps5/*.inc')))
     fails = 0
     checks = 0
     for f in files:

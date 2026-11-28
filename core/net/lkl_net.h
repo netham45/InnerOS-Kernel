@@ -59,4 +59,46 @@ void lkl_net_stats(struct lkl_net_stats *out);
 /* One ring line of bridge counters (irq raise -> lkl-irq -> trigger chain, per-slot flag census) for stall diagnosis; no Linux call. */
 void lkl_net_dump(void);
 
+/*
+ * ICMP echo proxy (LKL_TARGET_NET_ICMP, default off; core/net/net_icmp.inc).  The guest's NIC (core/dev/dev_net.c) hands the ICMP echo requests its virtual router does not answer itself to
+ * lkl_net_icmp_echo(); the lkl-net thread sends them through ONE host raw ICMP socket (kern_socket(AF_INET, SOCK_RAW|SOCK_NONBLOCK, IPPROTO_ICMP), created on the first request) and gives the matching
+ * echo replies to the sink the NIC registered, which puts them into the guest's RX queue.  Fails soft: a refused socket is a counter + the errno, a retry at most every 30 s, and the guest sees the
+ * timeout it saw before the proxy existed.  Memory is bounded (32 requests waiting, 64 outstanding, 10 s lifetime), nothing is allocated per packet, nothing is printed from these paths.
+ */
+#define LKL_NET_ICMP_MAX 1480              /* the largest ICMP message (1500-byte MTU minus the IP header; fragments are not proxied) */
+
+/* The NIC's side: called on the lkl-net thread with a host's echo reply (`icmp`, `len` bytes, from `src`, remaining `ttl`); returns 1 when the reply was queued for the guest, 0 when it was dropped. */
+typedef int (*lkl_net_icmp_sink_fn)(void *ctx, const lkl_u8 src[4], lkl_u8 ttl, const lkl_u8 *icmp, lkl_u32 len);
+
+/* Register (fn != NULL) or withdraw (fn == NULL, waits until no call into the old sink is running) the reply sink.  One sink; the NAT NIC registers itself when the device is created. */
+void lkl_net_icmp_sink(lkl_net_icmp_sink_fn fn, void *ctx);
+
+/* Queue one echo request (the ICMP message, type 8) for `dst`; never blocks, any thread.  0 = queued, negative = dropped (counted by reason). */
+int lkl_net_icmp_echo(const lkl_u8 dst[4], const lkl_u8 *icmp, lkl_u32 len);
+
+/* The NIC refused to forward an echo request (reasons below): counted only. */
+enum { LKL_NET_ICMP_REFUSE_DST = 0, LKL_NET_ICMP_REFUSE_FRAG = 1, LKL_NET_ICMP_REFUSE_TTL = 2, LKL_NET_ICMP_REFUSE_SIZE = 3 };
+void lkl_net_icmp_refused(int reason);
+
+struct lkl_net_icmp_stats {
+    lkl_u64 req;                       /* echo requests accepted into the pending ring */
+    lkl_u64 sent;                      /* ... sent to the host */
+    lkl_u64 rep;                       /* host echo replies handed to the guest */
+    lkl_u64 rep_drop;                  /* ... matched but refused by the sink (RX FIFO full, no sink) */
+    lkl_u64 expired;                   /* outstanding echoes that got no reply within the lifetime */
+    lkl_u64 unmatched;                 /* echo replies from the host that matched no outstanding echo (late, duplicate, someone else's) */
+    lkl_u64 drop_ring, drop_table, drop_nosock, drop_send, drop_down;   /* dropped: pending ring full, outstanding table full, no raw socket, host send failed, net layer down */
+    lkl_u64 drop_dst, drop_frag, drop_ttl, drop_size;                   /* refused by the NIC's classifier */
+    lkl_u64 wake;                      /* the raw socket's readiness upcall reached the lkl-net thread (irq source -> kick) */
+    lkl_u64 sock_open;                 /* raw sockets opened */
+    lkl_u64 sock_fail;                 /* kern_socket failures */
+    lkl_u32 sock_errno;                /* the last kern_socket FreeBSD errno (0 = never failed) */
+    lkl_u32 send_errno;                /* the last host send FreeBSD errno */
+    lkl_u32 sock_state;                /* 0 not tried, 1 open, 2 failed (retry pending) */
+};
+void lkl_net_icmp_stats(struct lkl_net_icmp_stats *out);
+
+/* The periodic `ps5: stats: net-icmp`, `net-icmp-sock` and `net-icmp-drop` ring lines (core/target/ps5 lkl_target_stats_line); nothing while no counter moved. */
+void lkl_net_icmp_line(void);
+
 #endif

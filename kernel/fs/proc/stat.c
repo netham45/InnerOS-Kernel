@@ -133,6 +133,19 @@ static int show_stat(struct seq_file *p, void *v)
 	}
 	sum += arch_irq_stat();
 
+	/*
+	 * LKL: the guest's one real kcpustat has no idle accounting that matches the N CPUs it reports (NO_HZ_IDLE stops the tick while the one CPU is idle, so idle time is not
+	 * ticked, and the lease holder is never "idle" in the statclock sense): the aggregate showed idle ~ 0 and htop drew every virtual CPU at 100 %.  The reported capacity is
+	 * N CPUs x the time since boot; whatever the busy classes (user, nice, system, irq, softirq, steal) and iowait do not use is idle.  Never less than the idle the kernel counted.
+	 */
+	{
+		const u64 capacity = ktime_get_boottime_ns() * lkl_vcpu_count();
+		const u64 used = user + nice + system + irq + softirq + steal + iowait;
+
+		if (capacity > used && capacity - used > idle)
+			idle = capacity - used;
+	}
+
 	seq_put_decimal_ull(p, "cpu  ", nsec_to_clock_t(user));
 	seq_put_decimal_ull(p, " ", nsec_to_clock_t(nice));
 	seq_put_decimal_ull(p, " ", nsec_to_clock_t(system));
