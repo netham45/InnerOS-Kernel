@@ -66,6 +66,22 @@ Output `build/ps5loader-<label>/{module_loader.elf,receipt.json}`. The receipt i
 `SHA256SUMS` digests, patch hashes, knobs, repo-owned headers compiled in, toolchain, section hashes, and `source_state`
 (hash of all of it). `receipts/` holds copies of the receipts of ELFs proposed for the console.
 
+## Frontend session source archive
+
+InnerOS tags built with the standalone loader configured publish `frontend-session-src.tar.gz` alongside `loader.elf`
+and `loader-receipt.json`. `loader.manifest.json` lists the archive and its size. Its layout mirrors the source inputs
+staged by the frontend's `compositor/tools/stage-session.sh`:
+
+- `loader/`: `ml_lib1060.c`, `phase2_router1060.c`, `phase3_module1060.c`, `firmware_profile1060.c`, `kdlsym.c`,
+  `paging.c`, `util.c`, and `include/ml_lib.h`, plus the other C, header, inline and assembly files and `COPYING` at
+  their original relative paths. These are from the patched `src/` used for the `ps5/release/loader.json` build,
+  without generated objects or binaries. Point `LOADER_SRC` at this directory for manual staging.
+- `app/`: `ps5wl_boot_core.c`, `ps5wl_donate.c`, `ps5wl_donate.h`, `ps5wl_rammap.c`, and `ps5wl_rammap.h` copied from
+  `ps5/app/` of the same InnerOS-Kernel snapshot as the core blob.
+
+Extract at the frontend's session-inputs root and supply the matching core ABI headers separately from that tag's core
+ABI release assets. No `src/` wrapper, ABI headers, or prebuilt ELF are part of this archive.
+
 ## Running (never without Main's go)
 
 `ps5/loader_run.py` is the only runner. Default is a dry run (offline gates only). A real run needs an entry for the exact

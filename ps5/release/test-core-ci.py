@@ -47,8 +47,8 @@ def portable_unittests(name, excluded, reason):
     return unittest.TextTestRunner().run(tests).wasSuccessful()
 
 
-def k6_host_test(test):
-    # The fake K6 driver still resolves an SSH identity path before intercepting SSH.
+def with_test_ssh_key(test):
+    # These host test doubles resolve an SSH identity path without using SSH.
     with tempfile.TemporaryDirectory(prefix='inneros-ci-ssh-') as temporary:
         key = str(Path(temporary) / 'key')
         subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', key], check=True)
@@ -77,8 +77,8 @@ def main():
             ok = portable_unittests(name, ARTIFACT_CASES[name], 'requires artifacts/ evidence')
         elif name == 'ps5_loader_deploy_host':
             ok = portable_unittests(name, ('LoaderRunHost',), 'requires module-loader source; run by loader.yml')
-        elif name == 'core_k6_driver_host':
-            ok = k6_host_test(test)
+        elif name in ('core_k6_driver_host', 'retained_probe_consumers_host'):
+            ok = with_test_ssh_key(test)
         else:
             args = ['--core'] if name == 'ps5_freebsd_objdiff_host' else []
             ok = subprocess.run([sys.executable, str(test), *args]).returncode == 0

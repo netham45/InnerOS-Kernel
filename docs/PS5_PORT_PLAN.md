@@ -140,9 +140,11 @@ Work packages and the critical path (§9) are ordered by this sequence.
 | loader | `kmod/lkl_loader/lkl_loader.ko` | **none** (user's standalone `module_loader.elf`) |
 | deployment name | `/boot/modules/lkl-core.bin` | the user's loader reads one fixed path, `/data/module-loader/phase3_hello.blob` (`SL:include/phase3_module1060.h:19-21`, `PHASE3_BLOB_PATH`, overridable at compile time); `ps5/console.py loader-upload` copies the chosen container there over FTP 2121 and verifies it |
 
-Rules (unchanged from revision 1): `core/include/lkl_target.h` is the single `#if` selection point and defines
-`LKL_TARGET_ID`; portable core directories contain no `#if LKL_TARGET_*` and no runtime target test (host policy test);
-per-target constants come from `core/target/<t>/lkl_target_const.h` through the include root; Linux-side code uses Kconfig
+Rules: `core/include/lkl_target.h` is the single target selection point and defines `LKL_TARGET_ID`. Portable core
+directories do not test target identity (`LKL_TARGET_PS5`, `LKL_TARGET_FREEBSD`, `LKL_TARGET_ID`, `__PROSPERO__`,
+`PS5`) in preprocessor conditions or at runtime. They may use feature constants from `lkl_target.h`, including in
+preprocessor conditions when the disabled feature must compile out code or state. Target implementations stay in
+`core/target/<t>/`; Linux-side code uses Kconfig
 whole-file objects; native `#if __FreeBSD_version` stays in `kmod/lkl_loader`; mocks add `MOCK_110` and `MOCK_PS5`. The
 blob header carries a compile-time `target_id` (header `reserved0`, `LKL_CORE_ABI_VERSION` 1→2) and the tables carry
 `target_id` + `target_schema` instead of `target_major`/`target_flags`; INIT and the native loader **validate** equality,

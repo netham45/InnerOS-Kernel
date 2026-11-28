@@ -31,7 +31,10 @@ def main():
         cc.append('-fsanitize=thread')
     if a.asan:
         cc.append('-fsanitize=address')
-    cc += [os.path.join(ROOT, 'tests', 'ps5_host_layer_host.c'), os.path.join(ROOT, 'core', 'target', 'ps5', 'ps5_adapt.c')] + [os.path.join(HOST, s) for s in SRC] + ['-o', exe]
+    target = os.path.join(ROOT, 'core', 'target', 'ps5')
+    cc += [os.path.join(ROOT, 'tests', 'ps5_host_layer_host.c'),
+           os.path.join(target, 'ps5_adapt.c'), os.path.join(target, 'ps5_mem.c')]
+    cc += [os.path.join(HOST, s) for s in SRC] + ['-o', exe]
     b = subprocess.run(cc, capture_output=True, text=True)
     rec = {'test': 'ps5_host_layer_host', 'build_exit': b.returncode, 'build_stderr': b.stderr[-3000:]}
     if b.returncode == 0:

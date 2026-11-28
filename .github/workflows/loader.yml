@@ -29,19 +29,35 @@ jobs:
         env:
           # Set this repository variable once the standalone source is on GitHub.
           LOADER_REPOSITORY: ${{ vars.INNEROS_MODULE_LOADER_REPOSITORY }}
+          LOADER_TOKEN: ${{ secrets.INNEROS_MODULE_LOADER_TOKEN }}
         run: |
           if [[ ! "$LOADER_REPOSITORY" =~ ^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)@([0-9a-f]{40})$ ]]; then
             echo 'Set INNEROS_MODULE_LOADER_REPOSITORY to https://github.com/OWNER/REPO@<full commit SHA>' >&2
             exit 1
           fi
           printf 'repository=%s\ncommit=%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" >> "$GITHUB_OUTPUT"
+          if [[ -n "$LOADER_TOKEN" ]]; then
+            echo 'authenticated=true' >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        if: steps.loader-source.outputs.authenticated == 'true'
         with:
           repository: ${{ steps.loader-source.outputs.repository }}
           ref: ${{ steps.loader-source.outputs.commit }}
-          token: ${{ secrets.INNEROS_MODULE_LOADER_TOKEN || github.token }}
+          token: ${{ secrets.INNEROS_MODULE_LOADER_TOKEN }}
           path: loader-source
           persist-credentials: false
+      - name: Fetch the pinned public module-loader source anonymously
+        if: steps.loader-source.outputs.authenticated != 'true'
+        env:
+          LOADER_REPO: ${{ steps.loader-source.outputs.repository }}
+          LOADER_COMMIT: ${{ steps.loader-source.outputs.commit }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          git init -q loader-source
+          git -C loader-source -c credential.helper= fetch --depth=1 --no-tags \
+            "https://github.com/$LOADER_REPO.git" "$LOADER_COMMIT"
+          git -C loader-source checkout --detach FETCH_HEAD
       - name: Install pinned SDK and host compiler
         run: |
           sudo apt-get update
@@ -64,12 +80,14 @@ jobs:
           LOADER_COMMIT: ${{ steps.loader-source.outputs.commit }}
         run: |
           python3 - <<'PY'
+          import gzip
           import json
           import os
           from pathlib import Path
           import shutil
           import subprocess
           import sys
+          import tarfile
 
           source = Path('loader-source')
           def head(path):
@@ -96,9 +114,32 @@ jobs:
           receipt = json.loads((built / 'receipt.json').read_text())
           receipt['elf'] = elf.name
           receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + '\n')
+
+          # Mirror stage-session.sh's loader/ and app/ trees; ABI comes from the core release.
+          patched = built / 'src'
+          required = ('ml_lib1060.c', 'phase2_router1060.c', 'phase3_module1060.c',
+                      'firmware_profile1060.c', 'kdlsym.c', 'paging.c', 'util.c', 'include/ml_lib.h')
+          for name in required:
+              if not (patched / name).is_file():
+                  raise SystemExit(f'Missing frontend loader input: {patched / name}')
+          inputs = {
+              f'loader/{path.relative_to(patched)}': path for path in patched.rglob('*')
+              if path.is_file() and path.suffix in ('.c', '.h', '.inc', '.S')
+          }
+          inputs['loader/COPYING'] = patched / 'COPYING'
+          app = ('ps5wl_boot_core.c', 'ps5wl_donate.c', 'ps5wl_donate.h', 'ps5wl_rammap.c', 'ps5wl_rammap.h')
+          inputs.update((f'app/{name}', Path('ps5/app') / name) for name in app)
+          archive = output / 'frontend-session-src.tar.gz'
+          with archive.open('wb') as compressed, gzip.GzipFile(filename='', fileobj=compressed, mode='wb', mtime=0) as stream:
+              with tarfile.open(fileobj=stream, mode='w') as tar:
+                  for name, path in sorted(inputs.items()):
+                      member = tarfile.TarInfo(name)
+                      member.size = path.stat().st_size
+                      with path.open('rb') as data:
+                          tar.addfile(member, data)
           manifest = {
               'repo': os.environ['GITHUB_REPOSITORY'], 'commit': head('.'),
-              'files': [{'name': path.name, 'size': path.stat().st_size} for path in (elf, receipt_path)],
+              'files': [{'name': path.name, 'size': path.stat().st_size} for path in (elf, receipt_path, archive)],
               'build_inputs': {
                   'loader_repo': os.environ['LOADER_REPO'], 'loader_commit': checkout,
                   'loader_recipe': recipe, 'toolchain': receipt['toolchain'],

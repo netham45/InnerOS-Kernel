@@ -35,35 +35,40 @@ LITMUS = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdatomic.h>
-static volatile int X, Y, r1, r2;
+static atomic_int X, Y;
+static int r2;
 static atomic_long go;
-static atomic_int fin;
+static atomic_int done;
 static long iters;
 static int use_fence;
 #define FENCE() do { if (use_fence) __sync_synchronize(); } while (0)
-static void *ta(void *a) { (void)a; for (long i = 1; i <= iters; i++) {
-    while (atomic_load_explicit(&go, memory_order_acquire) != i) ;
-    X = 1; FENCE(); r1 = Y;
-    atomic_fetch_add(&fin, 1); }
-  return 0; }
 static void *tb(void *a) { (void)a; for (long i = 1; i <= iters; i++) {
     while (atomic_load_explicit(&go, memory_order_acquire) != i) ;
-    Y = 1; FENCE(); r2 = X;
-    atomic_fetch_add(&fin, 1); }
+    atomic_store_explicit(&Y, 1, memory_order_relaxed);
+    FENCE();
+    r2 = atomic_load_explicit(&X, memory_order_relaxed);
+    atomic_store_explicit(&done, 1, memory_order_release); }
   return 0; }
 int main(int argc, char **argv)
 {
-    pthread_t a, b; long both0 = 0;
+    pthread_t b; long both0 = 0;
     use_fence = argc > 1 && atoi(argv[1]); iters = argc > 2 ? atol(argv[2]) : 1000000;
-    pthread_create(&a, 0, ta, 0); pthread_create(&b, 0, tb, 0);
+    /* The coordinator also runs participant A, so the two participants can
+       share a 2-CPU runner without a third thread busy-spinning. */
+    if (pthread_create(&b, 0, tb, 0) != 0)
+        return 1;
     for (long i = 1; i <= iters; i++) {
-        X = 0; Y = 0; r1 = r2 = -1; atomic_store(&fin, 0);
-        __sync_synchronize();
+        atomic_store_explicit(&X, 0, memory_order_relaxed);
+        atomic_store_explicit(&Y, 0, memory_order_relaxed);
+        atomic_store_explicit(&done, 0, memory_order_relaxed);
         atomic_store_explicit(&go, i, memory_order_release);
-        while (atomic_load(&fin) < 2) ;
+        atomic_store_explicit(&X, 1, memory_order_relaxed);
+        FENCE();
+        int r1 = atomic_load_explicit(&Y, memory_order_relaxed);
+        while (!atomic_load_explicit(&done, memory_order_acquire)) ;
         if (r1 == 0 && r2 == 0) both0++;
     }
-    pthread_join(a, 0); pthread_join(b, 0);
+    pthread_join(b, 0);
     printf("%ld\n", both0);
     return 0;
 }

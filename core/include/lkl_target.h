@@ -3,7 +3,7 @@
  *
  * `LKL_TARGET=freebsd` (default) and `LKL_TARGET=ps5` (-DLKL_TARGET_PS5=1, set by core/build/core.mk) differ only here and
  * in the per-target source directory core/target/<t>/.  Portable core directories (entry, host, dev, net, mm, proc, vec,
- * console, frame, bridge) contain no `#if LKL_TARGET_*` and no runtime target test; they read the constants below.
+ * console, frame, bridge) do not test target identity in the preprocessor or at runtime; they use the feature constants below.
  *
  * Assembler-safe (included by entry.S): plain numeric literals, no suffixes, no C-only syntax.
  *

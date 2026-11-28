@@ -7,6 +7,7 @@
 #include "snap_kernel_internal.h"
 #include "lkl_mm.h"
 #include "lease_internal.h"
+#include "ps5_kmirror.h"
 #include "window.h"
 #include "ps5_ad_shmmap.h"
 

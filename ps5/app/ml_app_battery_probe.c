@@ -26,18 +26,17 @@
 #ifdef BAT_DMAP_GIB          /* N whole 1 GiB-aligned GiB donated with LKL_RAM_F_DMAP (BIND donor): the guest's RAM is the DMAP, switched to write-back; BAT_BOOT_MIB below the donation leaves the slack the core turns into the private page-table reserve (docs/PS5_PT_CAPACITY_DESIGN.md L0) */
 #undef BAT_DONATE_MIB
 #define BAT_DONATE_MIB (BAT_DMAP_GIB * 1024)
-#define BAT_RAM_FLAGS 2u
+#define BAT_RAM_FLAGS LKL_RAM_F_DMAP
 #ifndef BAT_BOOT_MIB
 #define BAT_BOOT_MIB (BAT_DMAP_GIB * 1024 - (BAT_DMAP_GIB * 1024) / 64)
 #endif
 #define BAT_GUEST_MIB BAT_BOOT_MIB
 #else
-#define BAT_RAM_FLAGS 0x4u
+#define BAT_RAM_FLAGS LKL_RAM_F_KLEAVES
 #define BAT_GUEST_MIB (BAT_DONATE_MIB ? BAT_DONATE_MIB : 64)
 #endif
 #if BAT_DONATE_MIB
 #include "ps5wl_donate.h"
-#define BAT_RAM_F_KLEAVES 0x4u
 int32_t sceKernelAllocateDirectMemory(int64_t search_start, int64_t search_end, size_t length, size_t alignment, int memory_type, int64_t *physical_start);
 int32_t sceKernelReleaseDirectMemory(int64_t start, size_t length);
 int32_t sceKernelMapDirectMemory(void **address, size_t length, int protection, int flags, int64_t direct_start, size_t alignment);

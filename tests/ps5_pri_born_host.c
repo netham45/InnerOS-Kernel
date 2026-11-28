@@ -6,7 +6,25 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#ifdef PS5_PRI_BORN_MUTANT
+static void split_born_increment(void);
+#endif
 #include "ps5_pri.c"                           /* the file under test, statics included */
+
+#ifdef PS5_PRI_BORN_MUTANT
+static pthread_barrier_t born_increment_barrier;
+static int synchronize_increment;
+
+static void split_born_increment(void)
+{
+    unsigned long long current = __atomic_load_n(&born_calls, __ATOMIC_RELAXED);
+    /* Model a non-atomic increment without C data-race UB. In the worker
+       phase, force competing calls to load before any stores complete. */
+    if (synchronize_increment)
+        pthread_barrier_wait(&born_increment_barrier);
+    __atomic_store_n(&born_calls, current + 1, __ATOMIC_RELAXED);
+}
+#endif
 
 int (*lkl_host_pri_hook)(void *td, int role);
 unsigned long long (*lkl_host_born_hook)(int path, void *creator_td, void *child_td, unsigned long long cookie);
@@ -85,8 +103,17 @@ int main(void)
     /* concurrent creators: the histogram neither loses nor double counts a creation */
     ring[0] = 0;
     for (i = 0; i < 4; i++) { g_cr[i] = mk(700, 700, 700); g_ch[i] = mk(0, 0, 0); }
+#ifdef PS5_PRI_BORN_MUTANT
+    if (pthread_barrier_init(&born_increment_barrier, NULL, 4) != 0)
+        return 1;
+    synchronize_increment = 1;
+#endif
     for (i = 0; i < 4; i++) pthread_create(&th[i], NULL, worker, (void *)(long)i);
     for (i = 0; i < 4; i++) pthread_join(th[i], NULL);
+#ifdef PS5_PRI_BORN_MUTANT
+    synchronize_increment = 0;
+    pthread_barrier_destroy(&born_increment_barrier);
+#endif
     {
         unsigned long long sum = 0, other = born_other;
 

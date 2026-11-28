@@ -35,14 +35,13 @@ class PriBorn(unittest.TestCase):
         self.assertIn(a, src)
         with tempfile.TemporaryDirectory(dir=ROOT / 'build') as tmp:
             d = Path(tmp)
-            (d / 'ps5_pri.c').write_text(src.replace(a, 'born_calls++;'))      # a racy counter must be caught by the concurrent run
+            (d / 'ps5_pri.c').write_text(src.replace(a, 'split_born_increment();'))
             exe = d / 't'
-            r = subprocess.run(CC + ['-DLKL_PRI_BORN=1', '-I' + str(d)] + INC + [str(ROOT / 'tests/ps5_pri_born_host.c'), '-o', str(exe)], capture_output=True, text=True, cwd=ROOT)
+            r = subprocess.run(CC + ['-DLKL_PRI_BORN=1', '-DPS5_PRI_BORN_MUTANT', '-I' + str(d)] + INC + [str(ROOT / 'tests/ps5_pri_born_host.c'), '-o', str(exe)], capture_output=True, text=True, cwd=ROOT)
             self.assertEqual(r.returncode, 0, r.stderr)
-            fails = 0
-            for _ in range(5):
-                fails += subprocess.run([str(exe)], capture_output=True, text=True).returncode != 0
-            self.assertGreater(fails, 0, 'a non-atomic calls counter went unnoticed')
+            result = subprocess.run([str(exe)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn('born_calls == 6u + 8000u', result.stderr)
 
 
 if __name__ == '__main__':
