@@ -212,7 +212,8 @@ lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, int *id_ou
 
     if (ki == NULL || disk == NULL || boot_td == NULL || disk->fd < 0)
         return LKL_EINVAL;
-    if (disk->size == 0 || (disk->size & 511) != 0 || (disk->flags & ~LKL_BOOT_F_DISK_RO) != 0)
+    if (disk->size == 0 || (disk->size & 511) != 0 ||
+        (disk->flags & ~(LKL_BOOT_F_DISK_RO | LKL_BOOT_F_DISK_SWAP | LKL_BOOT_F_DISK_GROW)) != 0)
         return LKL_EINVAL;
     if (ki->kern_preadv == NULL || ki->kern_pwritev == NULL || ki->kern_fsync == NULL ||
         ki->kern_close == NULL || ki->fget == NULL || ki->finstall == NULL || ki->fdrop == NULL ||
@@ -239,6 +240,7 @@ lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, int *id_ou
     dev_memset(&be, 0, sizeof(be));
     be.capacity = disk->size;
     be.read_only = c->read_only;
+    be.write_through = (disk->flags & LKL_BOOT_F_DISK_SWAP) != 0;
     be.request = file_request;
     be.open = file_open;
     be.close = file_close;

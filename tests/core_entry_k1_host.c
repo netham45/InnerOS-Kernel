@@ -563,6 +563,10 @@ void lkl_bug(const char *fmt, ...) { (void)fmt; T("bug"); m_is_dead = 1; m_dead_
 static unsigned char fsfile[4096]; static long fslen; static long fspos;
 static int sc_calls, sc_umount_root_busy, sc_umount_hard_fail, sc_eperm_all, sc_root_mounted;
 static char sc_log[4096]; static int sc_mount_err = 0, sc_move_err = 0, sc_chroot_err = 0, sc_mkdir_err = 0; static const char *sc_mkdir_err_path = "";
+static unsigned sc_swap_fail;
+static unsigned char sc_swap_header[4096], sc_ext4_super[1024];
+static lkl_u64 sc_device_bytes, sc_resize_target;
+static int sc_resize_err;
 static void sclog(const char *fmt, const char *a, const char *b)
 {
     size_t n = strlen(sc_log);
@@ -589,17 +593,26 @@ long lkl_syscall(long no, long *p)
         if (strcmp(path, "/mnt") == 0 && sc_umount_hard_fail) return -5;
         return 0;
     }
-    case 33: return 0;                         /* mknodat */
+    case 33:
+        return sc_swap_fail == 1 && strcmp((const char *)p[1], "/dev/vdb") == 0 ? -5 : 0;
     case 40: return 0;                         /* mount */
     case 56: {                                 /* openat */
         const char *path = (const char *)p[1];
+        if (strcmp(path, "/dev/vdb") == 0 && p[2] == 2) {
+            sclog("swap-open:%s;", path, NULL);
+            return sc_swap_fail == 2 ? -5 : 6;
+        }
+        if (sc_device_bytes && strcmp(path, "/dev/vda2") == 0 && p[2] == 0) return 7;
+        if (sc_device_bytes && strcmp(path, "/root") == 0 && p[2] == 0 && strstr(sc_log, ">/rootext4:rw;")) return 8;
         if (strstr(path, "/dev")) { memcpy(fsfile, "254:0\n", 6); fslen = 6; fspos = 0; return 3; }
         if (strcmp(path, "/root/etc/os-release") == 0 && !sc_root_mounted) return -2;
         if (strcmp(path, "/root/etc/os-release") == 0) { fslen = (long)snprintf((char *)fsfile, sizeof(fsfile), "NAME=Ubuntu\n"); fspos = 0; return 4; }
         if (strncmp(path, "/scratch/", 9) == 0) { return 5; }
         return -2;
     }
-    case 57: return 0;
+    case 57:
+        if (p[0] == 6) sclog("swap-close;", NULL, NULL);
+        return 0;
     case 63: {
         long n = p[2];
         if (n > fslen - fspos)
@@ -609,7 +622,37 @@ long lkl_syscall(long no, long *p)
         return n;
     }
     case 64: memcpy(fsfile, (void *)p[1], (size_t)p[2]); fslen = p[2]; return p[2];
-    case 81: case 82: return 0;
+    case 67:
+        CHECK_EQ(p[0], 7); CHECK_EQ(p[2], 1024); CHECK_EQ(p[3], 1024);
+        memcpy((void *)p[1], sc_ext4_super, sizeof(sc_ext4_super));
+        return sizeof(sc_ext4_super);
+    case 68:
+        CHECK_EQ(p[0], 6); CHECK_EQ(p[2], 4096); CHECK_EQ(p[3], 0);
+        sclog("swap-write;", NULL, NULL);
+        memcpy(sc_swap_header, (const void *)p[1], sizeof(sc_swap_header));
+        return sc_swap_fail == 3 ? 512 : sizeof(sc_swap_header);
+    case 29:
+        if (p[1] == 0x80081272UL) {
+            CHECK_EQ(p[0], 7);
+            *(lkl_u64 *)p[2] = sc_device_bytes;
+            return 0;
+        }
+        CHECK_EQ(p[0], 8);
+        CHECK_EQ(p[1], 0x40086610UL);
+        sc_resize_target = *(lkl_u64 *)p[2];
+        sclog("resize;", NULL, NULL);
+        return sc_resize_err;
+    case 82:
+        if (p[0] == 6) {
+            sclog("swap-fsync;", NULL, NULL);
+            return sc_swap_fail == 4 ? -5 : 0;
+        }
+        return 0;
+    case 224:
+        CHECK_EQ(p[1], 0);
+        sclog("swapon:%s;", (const char *)p[0], NULL);
+        return sc_swap_fail == 5 ? -5 : 0;
+    case 81: return 0;
     case 62: fspos = p[1]; return 0;
     case 80: { memset((void *)p[1], 0, 160); *(unsigned *)((char *)p[1] + 24) = 0100644; *(unsigned long long *)((char *)p[1] + 48) = (unsigned long long)fslen; return 0; }
     }
@@ -633,6 +676,11 @@ static void mocks_reset(void)
     m_pinit_err = m_pfini_busy = m_pstart_err = m_pstart_dead = 0; m_pstart_path[0] = m_pstart_args[0] = 0; m_task_total = 3; memset(&m_pcfg, 0, sizeof(m_pcfg));
     m_console_up = m_console_init_err = m_frame_up = m_frame_init_err = m_frame_read_err = 0; m_console_ops = 0; m_prep_flags = 0; m_prep_child = NULL; memset(&m_frame_cfg, 0, sizeof(m_frame_cfg));
     sc_log[0] = 0; sc_mount_err = sc_move_err = sc_chroot_err = sc_mkdir_err = 0; sc_mkdir_err_path = ""; sc_umount_root_busy = sc_umount_hard_fail = sc_eperm_all = 0; m_ringcat[0] = 0;
+    sc_swap_fail = 0;
+    memset(sc_swap_header, 0xff, sizeof(sc_swap_header));
+    memset(sc_ext4_super, 0, sizeof(sc_ext4_super));
+    sc_device_bytes = sc_resize_target = 0;
+    sc_resize_err = 0;
     m_mm_reg_err = 0; m_mm_live = 0; m_net_init_err = 0; m_net_fini_busy = 0; m_net_live = 0; memset(&m_net_stats, 0, sizeof(m_net_stats)); m_net_nfwd = 0;
     m_dead_reason = m_nkthread = m_nparked = m_nirq = 0; m_ram_wired = 0; m_ntask_stack = 0; m_stack_abandoned = 0;
     m_cmdline[0] = 0; m_ndisks_added = 0; m_stack_hw = 0; log_entries_left = 0;
@@ -698,7 +746,12 @@ static void test_boot_success(void)
     struct lkl_ctl_state_args s = { .size = sizeof(s) };
     struct lkl_ctl_lifecycle_args lc;
 
+    _Static_assert(sizeof(s) == 40 && offsetof(struct lkl_ctl_state_args, booted) == 24,
+                   "STATE must retain its wire layout");
     k1_fresh(); mocks_reset();
+    s.booted = 2;
+    CHECK_EQ(ctlk(LKL_CTL_STATE, &s), 0);
+    CHECK_EQ(s.booted, 0);
     CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), 0);
     CHECK(strcmp(trace, "hinit,cinit,dinit,dadd,dadd,linit,mm,start,") == 0);
     CHECK(strcmp(m_cmdline, "mem=262144K lkl_vcpus=2 console=ttyLKL0 root=/dev/vda loglevel=7") == 0);
@@ -710,6 +763,7 @@ static void test_boot_success(void)
     CHECK_EQ(ctlk(LKL_CTL_STATE, &s), 0);
     CHECK_EQ(s.state, LKL_STATE_RUNNING);
     CHECK_EQ(s.boot_generation, 1);
+    CHECK_EQ(s.booted, 1);
     CHECK_EQ(m_stale_armed, 1);                                   /* the TASK_NEW stale-entity counter is armed by BOOT (test blobs) */
     CHECK_EQ(lkl_keep.host_up, 1);
     CHECK_EQ(lkl_keep.dev_up, 1);
@@ -1951,6 +2005,64 @@ static void test_proc_and_snapshot(void)
     CHECK_EQ(state_now(), LKL_STATE_DEAD);                       /* BOOT passed LKL start already: drained by RESET */
 }
 
+static void test_swap_and_grow(void)
+{
+    struct lkl_ctl_boot_args b;
+    unsigned char expected[4096] = { [1024] = 1, [1028] = 0x34, [1029] = 0x12 };
+    static const char *steps[] = { "node", "open", "write", "fsync", "swapon" };
+    struct lkl_ctl_halt_args h = { sizeof(h), 0, 50, 0 };
+
+    memcpy(expected + 4086, "SWAPSPACE2", 10);
+    for (unsigned fail = 0; fail <= 5; fail++) {
+        k1_fresh(); mocks_reset(); b = good_boot();
+        b.flags = LKL_BOOT_F_MOUNT_ROOT; /* read-only root; no EARLY_MOUNTS */
+        b.init_path = "/sbin/init";
+        b.disks[1].flags = LKL_BOOT_F_DISK_SWAP;
+        b.disks[1].size = 0x1235ULL * 4096;
+        sc_swap_fail = fail;
+        CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), fail ? LKL_BOOT_ERR_SWAP : 0);
+        if (fail) {
+            char line[96];
+            snprintf(line, sizeof(line), "core: swap /dev/vdb failed step=%s errno=5\n", steps[fail - 1]);
+            CHECK(strstr(m_ringcat, line) != NULL);
+            CHECK_EQ(state_now(), LKL_STATE_DEAD);
+            CHECK(!has("pinit") && !strstr(sc_log, "chroot:"));
+            if (fail >= 3) CHECK(strstr(sc_log, "swap-close;") != NULL);
+        } else {
+            CHECK(memcmp(sc_swap_header, expected, sizeof(expected)) == 0);
+            CHECK(strstr(sc_log, "mount:/dev/vda>/rootext4:ro;") != NULL);
+            CHECK(strstr(sc_log, "swap-open:/dev/vdb;swap-write;swap-fsync;swap-close;swapon:/dev/vdb;chdir:/root;") != NULL);
+            CHECK(has("pstart"));
+            m_nkthread = 1;
+            CHECK_EQ(ctlk(LKL_CTL_HALT, &h), 0);
+        }
+    }
+
+    for (unsigned test = 0; test < 5; test++) {
+        k1_fresh(); mocks_reset(); b = good_boot();
+        b.flags = LKL_BOOT_F_MOUNT_ROOT;
+        b.init_path = "/sbin/init";
+        b.root_part = 2;
+        b.disks[0].flags = test == 0 ? 0 : LKL_BOOT_F_DISK_GROW;
+        sc_ext4_super[0x05] = 0x10; /* 4096 blocks (16 MiB), little-endian */
+        sc_ext4_super[0x18] = 2;    /* 4 KiB block size */
+        sc_ext4_super[0x38] = 0x53;
+        sc_ext4_super[0x39] = 0xef;
+        sc_device_bytes = test == 1 ? 16 << 20 : 32 << 20;
+        if (test == 2) {
+            sc_ext4_super[0x60] = 0x80;
+            sc_ext4_super[0x150] = 1; /* nonzero high count: do not shrink */
+        }
+        sc_resize_err = test == 4 ? -5 : 0;
+        CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), test == 4 ? LKL_EIO : 0);
+        CHECK_EQ(sc_resize_target, test >= 3 ? 8192 : 0);
+        if (test == 3)
+            CHECK(strstr(sc_log, "mount:/dev/vda2>/rootext4:rw;resize;chdir:/root;") != NULL);
+        if (test == 4)
+            CHECK(!has("pinit") && !strstr(sc_log, "chroot:"));
+    }
+}
+
 static void test_rootfs_console_frame(void)
 {
     struct lkl_ctl_boot_args b;
@@ -2273,6 +2385,11 @@ static void test_boot_failures(void)
     CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), LKL_EINVAL);
     CHECK(strcmp(trace, "hinit,cinit,dinit,dfini,cfini,mrel,hfini,") == 0);
     CHECK_EQ(state_now(), LKL_STATE_BOOTING); CHECK_EQ(lkl_keep.booted, 0);
+    {
+        struct lkl_ctl_state_args s = { .size = sizeof(s), .booted = 2 };
+        CHECK_EQ(ctlk(LKL_CTL_STATE, &s), 0);
+        CHECK_EQ(s.booted, 0);
+    }
     CHECK_EQ(lkl_keep.host_up, 0); CHECK_EQ(lkl_keep.dev_up, 0);
 
     /* disk add fails on the second disk */
@@ -2305,6 +2422,11 @@ static void test_boot_failures(void)
     CHECK_EQ(state_now(), LKL_STATE_DEAD);
     CHECK(has("dnu,"));
     CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), LKL_EBUSY);                 /* claim kept until drained */
+    {
+        struct lkl_ctl_state_args s = { .size = sizeof(s) };
+        CHECK_EQ(ctlk(LKL_CTL_STATE, &s), 0);
+        CHECK_EQ(s.booted, 1);
+    }
     /* RESET: drains (anchor only), then restores */
     m_nkthread = 1;
     trace[0] = 0;
@@ -2402,6 +2524,8 @@ static void test_halt_reset(void)
         CHECK_EQ(ctlk(LKL_CTL_HALT, &h), 0);
         CHECK(strcmp(trace, "halt,clean,dnu,dfini,cfini,mrel,hfini,") == 0);
         CHECK_EQ(state_now(), LKL_STATE_HALTED);
+        CHECK_EQ(ctlk(LKL_CTL_STATE, &s), 0);
+        CHECK_EQ(s.booted, 1);
         memset(&lc, 0, sizeof(lc)); lc.size = sizeof(lc);
         CHECK_EQ(ctlk(LKL_CTL_LIFECYCLE, &lc), 0);
         CHECK_EQ(lc.unload_ok, 1);                               /* HALTED and drained */
@@ -2410,6 +2534,7 @@ static void test_halt_reset(void)
         CHECK_EQ(ctlk(LKL_CTL_STATE, &s), 0);
         CHECK_EQ(s.state, LKL_STATE_BOOTING);
         CHECK_EQ(s.boot_generation, 4 + 2 * i);                  /* every BOOT and RESET bumps it */
+        CHECK_EQ(s.booted, 0);
         CHECK_EQ(lkl_keep.init_state, 2);
     }
 
@@ -2753,6 +2878,7 @@ void k1_run(void)
     test_procfail_op();
     test_proc_and_snapshot();
     test_rootfs_console_frame();
+    test_swap_and_grow();
     test_boot_user_cmdline_page_edge();
     test_boot_failures();
     test_halt_reset();

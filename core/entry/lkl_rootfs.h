@@ -22,6 +22,9 @@ struct lkl_rootfs_xmount {              /* LKL_BOOT_XMOUNT_*: a mount by source 
     char options[LKL_BOOT_ROOT_OPTS_MAX];
 };
 struct lkl_rootfs_cfg {
+    lkl_u32 mount_root;
+    lkl_u32 grow_root;
+    lkl_u32 swap_last_page[LKL_BOOT_MAX_DISKS]; /* zero for disks not designated as swap */
     struct lkl_rootfs_mount root;
     lkl_u32 nxmounts;
     struct lkl_rootfs_xmount xmounts[LKL_BOOT_MAX_XMOUNTS];
@@ -32,6 +35,9 @@ struct lkl_rootfs_cfg {
     long error_linux;                   /* out: the failing Linux errno (negative) */
     const char *error_step;             /* out: what failed */
 };
+
+#define LKL_SWAP_PAGE_BYTES 4096u
+int lkl_core_swap_error(lkl_u32 disk, const char *step, unsigned error);
 
 /* Runs on a guarded big stack (lkl_core_guarded body): makes disks[root] the Linux root and mounts the extras.
  * Returns 0 or a FreeBSD errno (LKL_EIO or the Linux errno <= 34 for a failed Linux call). */

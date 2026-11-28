@@ -219,6 +219,7 @@ struct dev_blk_req {
 struct dev_blk_backend {
     u64 capacity;                       /* bytes */
     int read_only;
+    int write_through;                 /* do not acknowledge a write before the host I/O completes */
     /* Run in a worker kthread.  Return a DEV_BLK_STATUS_*. */
     int  (*request)(void *ctx, struct dev_blk_req *req);
     /* Optional.  Called on the adding thread once the device is registered and the

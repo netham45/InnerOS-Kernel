@@ -1,0 +1,57 @@
+diff --git a/loader_reinit1060.inc b/loader_reinit1060.inc
+--- a/loader_reinit1060.inc
++++ b/loader_reinit1060.inc
+@@ -362,5 +362,34 @@
+ }
+ 
++#ifdef PHASE3_REINIT_AUTO
++/* The core header exports the offset of the same keep.booted word returned by
++ * LKL_CTL_STATE. The loader is not attached to the core's syscall vector here,
++ * so read the resident module's status directly; a 504 call would mutate the
++ * hello counter and cannot reach an unattached process. Reject unreadable or
++ * incompatible status rather than guessing whether the old core can be held. */
++static int reinit_core_booted(int client, uint64_t image, uint64_t image_size, uint32_t *booted)
++{
++  uint64_t total = 0, offset = 0;
++  uint32_t value = 0;
++  /* lkl_blob_header: magic at 0, total_size at 40, booted_off at 240.
++   * The ABI seal and the host test pin these offsets. */
++  if (!image || image_size < 304)
++    return -1;
++  {
++    uint64_t magic = 0;
++    if (kernel_copyout(image, &magic, sizeof(magic)) || magic != CORE_HDR_MAGIC ||
++        kernel_copyout(image + 40, &total, sizeof(total)) ||
++        kernel_copyout(image + 240, &offset, sizeof(offset)) ||
++        offset < 304 || offset > total || total - offset < sizeof(value) || (offset & 3) ||
++        kernel_copyout(image + offset, &value, sizeof(value)) || value > 1)
++      return -1;
++  }
++  *booted = value;
++  (void)p3phase(client, "reinit-auto-booted", value, offset);
++  return 0;
++}
++#endif
++
+ /* Entry point used by main() instead of p3_resume when a module is already present on this boot. */
+ static int p3_reinit(int client, uint64_t cave, const phase2_locator_t *locator, const uint8_t *flat,
+                      size_t flat_size)
+@@ -473,8 +502,18 @@
+       (void)p3phase(client, "reinit-hold-digest-blob-23", bd[2], bd[3]);
+       if (!memcmp(md, bd, sizeof(md)) && g.state == PHASE2_ROUTER_LIVE && !g.attachment_count && !g.inflight && !g.quarantined && !g.attached_proc &&
+           hm.state == PHASE3_MODULE_ACTIVE && !hm.quarantined && !hm.inflight && !hm.attached_proc && ha.state == PHASE2_ATTACHMENT_EMPTY) {
++#ifdef PHASE3_REINIT_AUTO
++        uint32_t booted = 0;
++        if (reinit_core_booted(client, hm.image_address, hm.image_size, &booted))
++          return (void)p3phase(client, "reinit-refused", 14, 0), REINIT_REFUSED;
++        if (!booted) {
++#endif
+         (void)p3phase(client, "reinit-hold-same-blob", hm.image_address, hm.init_calls);
+         return REINIT_OK;
++#ifdef PHASE3_REINIT_AUTO
++        }
++        (void)p3phase(client, "reinit-auto-soft", hm.image_address, hm.init_calls);
++#endif
+       }
+     }
+ #ifdef PHASE3_REINIT_HOLD_ONLY

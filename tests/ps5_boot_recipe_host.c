@@ -10,7 +10,7 @@
 static int ops[4], nops, boot_rc, bridge_rc, fds_open_at_boot;
 static struct lkl_ctl_boot_args boot_seen;
 static struct lkl_ctl_bridge_args bridge_seen;
-static char cmdline_seen[256], init_seen[32], boot_img_path_seen[300];
+static char cmdline_seen[767], init_seen[32], boot_img_path_seen[300];
 static const char *expected_gpu_dir, *expected_snd_dir, *expected_wl_dir;
 
 static int same_directory(int fd, const char *path)
@@ -38,7 +38,8 @@ int ps5wl_core_ctl(unsigned op, void *args)
         boot_seen = *(struct lkl_ctl_boot_args *)args;
         strcpy(cmdline_seen, boot_seen.cmdline);
         strcpy(init_seen, boot_seen.init_path);
-        assert(fcntl(boot_seen.disks[0].fd, F_GETFD) >= 0);          /* the descriptors are open during the call */
+        for (unsigned i = 0; i < boot_seen.ndisks; i++)
+            assert(fcntl(boot_seen.disks[i].fd, F_GETFD) >= 0);
         assert(fcntl(boot_seen.gpu_dirfd, F_GETFD) >= 0 && fcntl(boot_seen.snd_dirfd, F_GETFD) >= 0 && fcntl(boot_seen.gpu_wl_dirfd, F_GETFD) >= 0);
         if (expected_gpu_dir) {
             assert(same_directory(boot_seen.gpu_dirfd, expected_gpu_dir));
@@ -61,6 +62,125 @@ int ps5wl_core_ctl(unsigned op, void *args)
     if (expected_wl_dir)
         assert(same_directory(bridge_seen.dirfd, expected_wl_dir));
     return bridge_rc;
+}
+
+static void test_session_config(const char *dir, const char *img)
+{
+    char cfg[300], pulse[300], images[3][300];
+    FILE *f;
+    uint64_t ram_bytes;
+    static const char compat_cmdline[] =
+        "loglevel=7 printk.devkmsg=on vkms.disable=1 snd_aloop.enable=0 console=tty0 console=ttyLKL0";
+
+    snprintf(cfg, sizeof(cfg), "%s/session.cfg", dir);
+    snprintf(pulse, sizeof(pulse), "%s/pulse", dir);
+    assert(mkdir(pulse, 0700) == 0);
+    for (unsigned i = 0; i < 3; i++) {
+        snprintf(images[i], sizeof(images[i]), "%s/disk%u.img", dir, i + 1);
+        int fd = open(images[i], O_CREAT | O_RDWR, 0600);
+        assert(fd >= 0 && ftruncate(fd, (i + 2) * 8192) == 0);
+        close(fd);
+    }
+    assert(unsetenv("PS5WL_SOCK_DIR") == 0);
+    assert(unsetenv("PS5WL_LKL_ROOT_OPTS") == 0);
+    assert(unsetenv("PS5WL_LKL_PART") == 0);
+    assert(unsetenv("PS5WL_LKL_RAM_MIB") == 0);
+
+    /* Independent full wire baseline, ignoring only live FD and string addresses. */
+    assert(setenv("PS5WL_RUNTIME_DIR", dir, 1) == 0);
+    expected_gpu_dir = expected_wl_dir = dir;
+    expected_snd_dir = pulse;
+    nops = 0;
+    assert(ps5wl_session_boot_core(0) == 0 && nops == 2);
+    assert(!strcmp(cmdline_seen, compat_cmdline) && !strcmp(init_seen, "/sbin/init"));
+    struct lkl_ctl_boot_args legacy;
+    memset(&legacy, 0, sizeof(legacy));
+    legacy.size = sizeof(legacy);
+    legacy.flags = 0x653;
+    legacy.ram_bytes = (lkl_u64)PS5WL_BOOT_DEFAULT_RAM_MIB << 20;
+    legacy.cmdline = boot_seen.cmdline;
+    legacy.init_path = boot_seen.init_path;
+    legacy.ndisks = 1;
+    legacy.disks[0].fd = boot_seen.disks[0].fd;
+    legacy.disks[0].size = 51200;
+    legacy.netdev = 1;
+    legacy.netdev_ipv4[0] = 10; legacy.netdev_ipv4[2] = 2; legacy.netdev_ipv4[3] = 15;
+    legacy.gpu_region_mib = 4096;
+    legacy.gpu_scanout_w = 1920; legacy.gpu_scanout_h = 1080; legacy.gpu_scanout_hz = 60;
+    legacy.gpu_dirfd = boot_seen.gpu_dirfd;
+    legacy.gpu_wl_dirfd = boot_seen.gpu_wl_dirfd;
+    legacy.snd_dirfd = boot_seen.snd_dirfd;
+    strcpy(legacy.gpu_name, "ps5wl-gpu-0");
+    strcpy(legacy.gpu_wl_name, "wayland-0");
+    strcpy(legacy.snd_name, "native");
+    assert(memcmp(&legacy, &boot_seen, sizeof(legacy)) == 0);
+    assert(unsetenv("PS5WL_RUNTIME_DIR") == 0);
+    assert(unsetenv("PS5WL_LKL_ROOT_IMG") == 0);
+    assert(setenv("PS5WL_SESSION_CONFIG", cfg, 1) == 0);
+
+    f = fopen(cfg, "w"); assert(f);
+    fprintf(f, "disk.0=%s:ro\ndisk.1=%s:ro\ndisk.2=%s\ndisk.3=%s\nroot.fstype=squashfs\n"
+               "cmdline.extra=inneros.config_raw=/dev/vdb inneros.result_raw=/dev/vdd\n"
+               "sock.dir=%s\ngpu.region_mib=2048\nram.mib=512\nram.boot_slack_mib=32\n",
+            img, images[0], images[1], images[2], dir);
+    assert(fclose(f) == 0);
+    nops = 0;
+    assert(ps5wl_session_boot_core(1024) == 0 && nops == 2);
+    assert(boot_seen.ndisks == 4 && boot_seen.root_disk == 0 && boot_seen.root_part == 0);
+    assert(!strcmp(boot_seen.root_fstype, "squashfs") && boot_seen.gpu_region_mib == 2048);
+    assert(boot_seen.ram_bytes == (512ULL << 20));
+    assert(boot_seen.disks[0].flags == LKL_BOOT_F_DISK_RO && boot_seen.disks[1].flags == LKL_BOOT_F_DISK_RO);
+    assert(boot_seen.disks[2].flags == 0 && boot_seen.disks[3].flags == 0);
+    assert(strstr(cmdline_seen, " inneros.config_raw=/dev/vdb inneros.result_raw=/dev/vdd"));
+    for (unsigned i = 0; i < 4; i++) assert(fcntl(boot_seen.disks[i].fd, F_GETFD) < 0);
+
+    f = fopen(cfg, "w"); assert(f);
+    fprintf(f, "disk.0=%s:swap\ndisk.1=%s:grow\nroot.disk=1\nroot.part=1\n"
+               "root.opts=errors=remount-ro\nsock.dir=%s\nram.boot_slack_mib=64\n",
+            images[0], img, dir);
+    assert(fclose(f) == 0);
+    assert(setenv("PS5WL_LKL_PART", "2", 1) == 0);
+    nops = 0;
+    assert(ps5wl_session_boot_core(1024) == 0 && nops == 2);
+    assert(boot_seen.root_disk == 1 && boot_seen.root_part == 2 && boot_seen.ndisks == 2);
+    assert(boot_seen.disks[0].flags == LKL_BOOT_F_DISK_SWAP && boot_seen.disks[1].flags == LKL_BOOT_F_DISK_GROW);
+    assert(!strcmp(boot_seen.root_opts, "errors=remount-ro") && boot_seen.root_fstype == NULL);
+    assert(boot_seen.ram_bytes == (960ULL << 20));
+    assert(ps5wl_session_guest_ram_bytes(1024, &ram_bytes) == 0 && ram_bytes == boot_seen.ram_bytes);
+    assert(unsetenv("PS5WL_LKL_PART") == 0);
+
+    f = fopen(cfg, "w"); assert(f);
+    fprintf(f, "disk.0=%s\nsock.dir=%s\nnewroot=/newroot\n"
+               "xmount.0=0x401|0|/root/deploy/.ostree.cfs|erofs|/cfsroot-lower|\n"
+               "xmount.1=0x401|0|overlay|overlay|/newroot|lowerdir=/cfsroot-lower::/root/ostree/repo/objects,redirect_dir=on,metacopy=on\n"
+               "xmount.2=0256|0|/root/deploy/etc||/newroot/etc|\n"
+               "xmount.3=0x100|0|/root/var||/newroot/var|\n"
+               "xmount.4=0x100|0|/root||/newroot/sysroot|\ncmdline.extra=ostree=/ostree/boot.0\n",
+            img, dir);
+    assert(fclose(f) == 0);
+    nops = 0;
+    assert(ps5wl_session_boot_core(0) == 0 && nops == 2);
+    assert(!strcmp(boot_seen.newroot, "/newroot") && boot_seen.nxmounts == 5);
+    assert(!strcmp(boot_seen.xmounts[0].fstype, "erofs") && boot_seen.xmounts[0].flags == 0x401);
+    assert(strstr(boot_seen.xmounts[1].options, "redirect_dir=on,metacopy=on"));
+    assert(!strcmp(boot_seen.xmounts[2].source, "/root/deploy/etc") && !boot_seen.xmounts[2].fstype);
+    assert(boot_seen.xmounts[2].flags == LKL_BOOT_XMOUNT_F_BIND);
+    assert(!strcmp(boot_seen.xmounts[3].path, "/newroot/var"));
+    assert(!strcmp(boot_seen.xmounts[4].path, "/newroot/sysroot"));
+
+    for (unsigned excess = 0; excess < 2; excess++) {
+        f = fopen(cfg, "w"); assert(f);
+        fprintf(f, "disk.0=%s\nsock.dir=%s\ncmdline.extra=", img, dir);
+        for (unsigned i = 0; i < 766 - sizeof(compat_cmdline) + excess; i++) assert(fputc('x', f) == 'x');
+        assert(fclose(f) == 0);
+        nops = 0;
+        assert(ps5wl_session_boot_core(0) == (excess ? -E2BIG : 0));
+        assert(excess ? nops == 0 : nops == 2 && strlen(cmdline_seen) == 766);
+    }
+    assert(unsetenv("PS5WL_SESSION_CONFIG") == 0);
+    expected_gpu_dir = expected_snd_dir = expected_wl_dir = NULL;
+    assert(unlink(cfg) == 0 && rmdir(pulse) == 0);
+    for (unsigned i = 0; i < 3; i++) assert(unlink(images[i]) == 0);
 }
 
 int main(void)
@@ -218,6 +338,7 @@ int main(void)
     assert(truncate(img, 512 * 100) == 0);
     setenv("PS5WL_SOCK_DIR", "/nonexistent/dir", 1);
     assert(ps5wl_session_boot_core(0) == -ENOENT && nops == 0);
+    test_session_config(dir, img);
     rmdir(gpu_path);
     rmdir(snd_path);
     rmdir(wl_path);

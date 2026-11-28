@@ -18,6 +18,7 @@
  * chrooting into /root, makes paths from an old mount namespace resolve without that bootstrap prefix after unshare.
  */
 #include "lkl_keep.h"
+#include "lkl_host.h"
 #include <stddef.h>
 #include "lkl_rootfs.h"
 
@@ -25,10 +26,15 @@ extern long lkl_syscall(long no, long *params);
 
 #define NR_mknodat   33
 #define NR_mkdirat   34
+#define NR_ioctl     29
 #define NR_mount     40
 #define NR_openat    56
 #define NR_close     57
 #define NR_read      63
+#define NR_pread64   67
+#define NR_pwrite64  68
+#define NR_fsync     82
+#define NR_swapon    224
 #define NR_chdir     49
 #define NR_chroot    51
 #define AT_FDCWD_    (-100L)
@@ -39,6 +45,9 @@ extern long lkl_syscall(long no, long *params);
 #define MS_PRIVATE_  (1L << 18)
 #define MS_REMOUNT_  32L
 #define S_IFBLK_     0060000L
+#define O_RDWR_      2L
+#define BLKGETSIZE64_       0x80081272UL  /* _IOR(0x12, 114, size_t) */
+#define EXT4_IOC_RESIZE_FS_ 0x40086610UL  /* _IOW('f', 16, __u64) */
 
 static long sys(long no, long a, long b, long c, long d, long e, long f)
 {
@@ -144,6 +153,106 @@ static int make_node(struct lkl_rootfs_cfg *c, lkl_u32 id, lkl_u32 part, char *n
     return 0;
 }
 
+int lkl_core_swap_error(lkl_u32 disk, const char *step, unsigned error)
+{
+    char line[96], node[24];
+    const char *parts[] = { "core: swap ", node, " failed step=", step, " errno=" };
+    unsigned n = 0;
+
+    devnode(node, disk, 0);
+    for (unsigned i = 0; i < sizeof(parts) / sizeof(parts[0]); i++)
+        for (const char *p = parts[i]; *p; p++)
+            line[n++] = *p;
+    n = put_dec(line, n, error);
+    line[n++] = '\n';
+    lkl_host_log_write(line, (int)n);
+    return LKL_BOOT_ERR_SWAP;
+}
+
+static int enable_swap(struct lkl_rootfs_cfg *c)
+{
+    lkl_u8 page[LKL_SWAP_PAGE_BYTES];
+    char node[24];
+
+    for (lkl_u32 i = 0; i < LKL_BOOT_MAX_DISKS; i++) {
+        lkl_u32 last = c->swap_last_page[i];
+        const char *step = "write";
+        long fd, r;
+
+        if (!last)
+            continue;
+        if (make_node(c, i, 0, node))
+            return lkl_core_swap_error(i, "node", (unsigned)-c->error_linux);
+        fd = sys(NR_openat, AT_FDCWD_, (long)node, O_RDWR_, 0, 0, 0);
+        if (fd < 0)
+            return lkl_core_swap_error(i, "open", (unsigned)-fd);
+        lkl_zero(page, sizeof(page));
+        /* Linux swap_header, version 1. On-disk fields are little-endian. */
+        page[1024] = 1;
+        for (unsigned b = 0; b < 4; b++)
+            page[1028 + b] = (lkl_u8)(last >> (8 * b));
+        lkl_copy(page + sizeof(page) - 10, "SWAPSPACE2", 10);
+        r = sys(NR_pwrite64, fd, (long)page, sizeof(page), 0, 0, 0);
+        if (r == sizeof(page)) {
+            step = "fsync";
+            r = sys(NR_fsync, fd, 0, 0, 0, 0, 0);
+        } else if (r >= 0) {
+            r = -5; /* short write */
+        }
+        sys(NR_close, fd, 0, 0, 0, 0, 0);
+        if (r < 0)
+            return lkl_core_swap_error(i, step, (unsigned)-r);
+        r = sys(NR_swapon, (long)node, 0, 0, 0, 0, 0);
+        if (r < 0)
+            return lkl_core_swap_error(i, "swapon", (unsigned)-r);
+    }
+    return 0;
+}
+
+static lkl_u32 read_le32(const lkl_u8 *p)
+{
+    return (lkl_u32)p[0] | ((lkl_u32)p[1] << 8) | ((lkl_u32)p[2] << 16) | ((lkl_u32)p[3] << 24);
+}
+
+static int grow_ext4_root(struct lkl_rootfs_cfg *c, const char *node)
+{
+    lkl_u8 sb[1024];
+    lkl_u64 capacity, current, target;
+    unsigned shift;
+    long r, fd = sys(NR_openat, AT_FDCWD_, (long)node, 0, 0, 0, 0);
+    const char *step = "grow capacity";
+
+    if (fd < 0)
+        return fail(c, "grow open disk", fd);
+    /* Query the mounted device, not the backing disk: the root can be a partition. */
+    r = sys(NR_ioctl, fd, BLKGETSIZE64_, (long)&capacity, 0, 0, 0);
+    if (!r) {
+        step = "grow read ext4 superblock";
+        r = sys(NR_pread64, fd, (long)sb, sizeof(sb), 1024, 0, 0);
+        if (r >= 0 && r != sizeof(sb))
+            r = -5;
+    }
+    sys(NR_close, fd, 0, 0, 0, 0, 0);
+    if (r < 0)
+        return fail(c, step, r);
+    /* statfs(2) subtracts ext4 metadata overhead; use the actual block count. */
+    shift = read_le32(sb + 0x18);
+    if (sb[0x38] != 0x53 || sb[0x39] != 0xef || shift > 6)
+        return fail(c, "grow ext4 geometry", -22);
+    current = read_le32(sb + 4);
+    if (read_le32(sb + 0x60) & 0x80) /* EXT4_FEATURE_INCOMPAT_64BIT */
+        current |= (lkl_u64)read_le32(sb + 0x150) << 32;
+    target = capacity >> (10 + shift);
+    if (target <= current)
+        return 0;
+    fd = sys(NR_openat, AT_FDCWD_, (long)"/root", 0, 0, 0, 0);
+    if (fd < 0)
+        return fail(c, "grow open root", fd);
+    r = sys(NR_ioctl, fd, EXT4_IOC_RESIZE_FS_, (long)&target, 0, 0, 0);
+    sys(NR_close, fd, 0, 0, 0, 0, 0);
+    return r < 0 ? fail(c, "grow resize ext4", r) : 0;
+}
+
 /* mkdir -p base/path (base "" or "/root"); a component that exists is fine. */
 static long mkdir_p(const char *base, const char *path)
 {
@@ -198,6 +307,8 @@ int lkl_core_rootfs_body(void *arg)
     r = sys(NR_mount, (long)"none", (long)"/sysfs", (long)"sysfs", 0, (long)zero_page, 0);
     if (r < 0 && r != -16)              /* EBUSY: already mounted */
         return fail(c, "mount sysfs", r);
+    if (!c->mount_root)
+        return enable_swap(c);
 
     r = make_node(c, c->root.disk, c->root.part, node);
     if (r)
@@ -208,6 +319,8 @@ int lkl_core_rootfs_body(void *arg)
     r = do_mount(node, "/root", c->root.fstype, c->root.flags, c->root.options);
     if (r < 0)
         return fail(c, "mount root", r);
+    if (c->grow_root && (r = grow_ext4_root(c, node)) != 0)
+        return (int)r;
 
     for (i = 0; i < c->nmounts; i++) {
         struct lkl_rootfs_mount *m = &c->mounts[i];
@@ -271,6 +384,9 @@ int lkl_core_rootfs_body(void *arg)
                 return fail(c, "xmount private", r);
         }
     }
+    r = enable_swap(c);
+    if (r)
+        return (int)r;
     r = sys(NR_chdir, (long)(c->newroot[0] ? c->newroot : "/root"), 0, 0, 0, 0, 0);
     if (r < 0)
         return fail(c, "chdir newroot", r);

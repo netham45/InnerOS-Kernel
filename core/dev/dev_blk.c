@@ -736,7 +736,7 @@ dev_blk_add(const struct dev_blk_backend *be, int *id_out)
         b->jobs[i].next = b->available;
         b->available = &b->jobs[i];
     }
-    if (LKL_TARGET_BLK_WB_BYTES != 0 && !be->read_only) {       /* a failed allocation only leaves the cache off */
+    if (LKL_TARGET_BLK_WB_BYTES != 0 && !be->read_only && !be->write_through) {
         b->wb_buf = dev_alloc(LKL_TARGET_BLK_WB_BYTES);
         b->wb_size = b->wb_buf != NULL ? LKL_TARGET_BLK_WB_BYTES : 0;
     }

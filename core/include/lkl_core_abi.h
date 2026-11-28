@@ -95,7 +95,8 @@ struct lkl_blob_header {
     lkl_u64 log_off,     log_size;
 
     lkl_u64 build_id[4];            /* opaque, informational */
-    lkl_u64 reserved[8];            /* zero */
+    lkl_u64 booted_off;             /* offset of lkl_keep.booted (u32), read-only loader status before HOLD */
+    lkl_u64 reserved[7];            /* zero */
 };
 
 _Static_assert(sizeof(struct lkl_blob_header) % 8 == 0, "header is u64 aligned");
@@ -402,7 +403,8 @@ struct lkl_ctl_state_args {
     lkl_u32 state;                  /* out: enum lkl_state */
     lkl_u32 dead_reason;            /* out: nonzero iff DEAD (core-defined code) */
     lkl_u64 boot_generation;        /* out: bumped by every BOOT and RESET */
-    lkl_u64 reserved[2];
+    lkl_u64 booted;                 /* out: 1 while BOOT owns its claim (including after HALT), else 0 */
+    lkl_u64 reserved[1];
 };
 
 /* --- BOOT ---------------------------------------------------------
@@ -410,6 +412,9 @@ struct lkl_ctl_state_args {
 #define LKL_BOOT_MAX_DISKS     8
 #define LKL_BOOT_MAX_FWD       32
 #define LKL_BOOT_F_DISK_RO     0x1u /* per disk */
+#define LKL_BOOT_F_DISK_SWAP   0x2u /* dedicated writable raw device; initialize and enable swap before PID 1 */
+#define LKL_BOOT_F_DISK_GROW   0x4u /* writable ext4 root only: grow the filesystem to the mounted device's capacity */
+#define LKL_BOOT_ERR_SWAP        92 /* FreeBSD EPROTO: mandatory swap initialization failed (see core log for disk, step and original errno) */
 #define LKL_BOOT_MAX_MOUNTS    4
 #define LKL_BOOT_MAX_XMOUNTS   24    /* lkl_ctl_boot_args.xmounts entries (B14: ostree / SteamOS root assembly) */
 /* lkl_ctl_boot_args.flags */
@@ -490,7 +495,7 @@ struct lkl_boot_disk {
                                        finstall'ed into the kproc "lkl" table; the controller's
                                        own descriptor is left untouched and may be closed after
                                        BOOT returns) */
-    lkl_u32 flags;                  /* LKL_BOOT_F_DISK_RO: the guest sees a read-only disk, writes fail */
+    lkl_u32 flags;                  /* LKL_BOOT_F_DISK_* */
     lkl_u64 size;                   /* capacity in bytes, REQUIRED nonzero multiple of 512
                                        (lklctl fstat()s the image; the core has no fstat import) */
 };

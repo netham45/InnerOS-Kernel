@@ -176,6 +176,7 @@ static int op_state(void *arg, unsigned cf)
     a.state = lkl_ld32(&lkl_keep.state);
     a.dead_reason = a.state == LKL_STATE_DEAD ? lkl_ld32(&lkl_keep.dead_reason) : 0;
     a.boot_generation = lkl_keep.boot_generation;
+    a.booted = lkl_ld32(&lkl_keep.booted);
     return c_out(cf, &a, arg, sizeof(a));
 }
 

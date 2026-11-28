@@ -571,10 +571,10 @@ static void fresh_backing(size_t bytes)
     g_files[3].real_fd = g_backing_fd; g_files[3].refs = 1;
 }
 
-static int begin(int read_only, size_t backing_bytes, struct drv *d)
+static int begin(lkl_u32 flags, size_t backing_bytes, struct drv *d)
 {
     int id = -1, err;
-    struct lkl_boot_disk disk = { .fd = 3, .flags = read_only ? LKL_BOOT_F_DISK_RO : 0, .size = (uint64_t)CAP_SECTORS * 512 };
+    struct lkl_boot_disk disk = { .fd = 3, .flags = flags, .size = (uint64_t)CAP_SECTORS * 512 };
     reset_mocks();
     fresh_backing(backing_bytes);
     g_files[3].refs = 1;
@@ -991,6 +991,23 @@ static void t_wb_acks_before_host(void)
     end();
 }
 
+static void t_swap_write_through(void)
+{
+    struct drv d;
+    uint32_t len = 4096;
+    void *data = NULL;
+
+    CHECK_EQ(begin(LKL_BOOT_F_DISK_SWAP, (size_t)CAP_SECTORS * 512, &d), 0);
+    data = arena_alloc(len);
+    memset(data, 0x52, len);
+    CHECK_EQ(blk_do(&d, 1, 700, 1, &data, &len, 0, NULL), 0);
+    CHECK_EQ(g_write_calls, 1);  /* before issuing any FLUSH */
+    uint8_t *got = file_bytes(700 * 512, len);
+    CHECK(memcmp(data, got, len) == 0);
+    free(got);
+    end();
+}
+
 /* Eight adjacent 4 KiB writes become one or two host calls. */
 static void t_wb_coalesce(void)
 {
@@ -1161,7 +1178,7 @@ static void t_concurrent_reads(void)
 static void t_read_only(void)
 {
     struct drv d; int used;
-    CHECK_EQ(begin(1, (size_t)CAP_SECTORS * 512, &d), 0);
+    CHECK_EQ(begin(LKL_BOOT_F_DISK_RO, (size_t)CAP_SECTORS * 512, &d), 0);
     uint64_t f = 0; mmio_w(&d, 0x014, 0); f = mmio_r(&d, 0x010);
     CHECK(f & (1u << 5));                                   /* RO offered */
     uint8_t *buf = arena_alloc(512); void *bb[1] = { buf }; uint32_t bl[1] = { 512 };
@@ -1301,6 +1318,7 @@ int main(void)
 #ifdef WB_TESTS
     t_negotiate_and_config();
     t_wb_acks_before_host();
+    t_swap_write_through();
     t_wb_coalesce();
     t_wb_read_after_write();
     t_wb_flush_barrier();

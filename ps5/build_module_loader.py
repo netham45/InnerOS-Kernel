@@ -51,6 +51,7 @@ PATCH_FILES = {
     '92-sync-pmap-arg': 'standalone-92-sync-pmap-arg.patch',
     '99h-reinit-hold': 'standalone-99h-reinit-hold.patch',          # applies AFTER 99y (same file)
     '99zs-reinit-soft': 'standalone-99zs-reinit-soft.patch',        # sorts after 99y/99z, before 99zz
+    '99zt-reinit-auto': 'standalone-99zt-reinit-auto.patch',    # reads core booted before HOLD; SOFT follows
     '99zzz-layout-pad': 'standalone-99zzz-layout-pad.patch',        # after 99zz (it edits the gate 99zz adds)
     '99zz-local-sync': 'standalone-99zz-local-sync.patch',          # patches apply in sorted-name order: this one LAST (after 92, 96, 99y, 99z: same files and functions)
 }
@@ -99,6 +100,7 @@ KNOBS = {  # knob -> (required patch, extra cflags)
     # SOFT_ONLY refuses a different blob instead of taking the normal re-arm.
     'PHASE3_REINIT_SOFT': ('99zs-reinit-soft', []),
     'PHASE3_REINIT_SOFT_ONLY': ('99zs-reinit-soft', []),
+    'PHASE3_REINIT_AUTO': ('99zt-reinit-auto', []),
 }
 KNOB_NEEDS = {'PHASE3_IFACE_MODE': ['PHASE3_ACK_CHANNEL'], 'PHASE3_IFACE_CALLBACKS': ['PHASE3_IFACE_MODE'],
               'PHASE3_CORE_MODE': ['PHASE3_ACK_CHANNEL'], 'PHASE3_CORE_STAGE': ['PHASE3_CORE_MODE'],
@@ -109,7 +111,8 @@ KNOB_NEEDS = {'PHASE3_IFACE_MODE': ['PHASE3_ACK_CHANNEL'], 'PHASE3_IFACE_CALLBAC
               'PHASE3_REINIT_HOLD': ['PHASE3_REINIT'], 'PHASE3_REINIT_HOLD_ONLY': ['PHASE3_REINIT_HOLD'],
               'PHASE3_LOCAL_SYNC': ['PHASE3_REINIT', 'PHASE3_SYNC_PMAP'],
               'PHASE3_LAYOUT_PAD': ['PHASE3_LOCAL_SYNC', 'PHASE3_SEGMENT_PERMISSIONS'],
-              'PHASE3_REINIT_SOFT': ['PHASE3_REINIT'], 'PHASE3_REINIT_SOFT_ONLY': ['PHASE3_REINIT_SOFT']}
+              'PHASE3_REINIT_SOFT': ['PHASE3_REINIT'], 'PHASE3_REINIT_SOFT_ONLY': ['PHASE3_REINIT_SOFT'],
+              'PHASE3_REINIT_AUTO': ['PHASE3_REINIT_HOLD', 'PHASE3_REINIT_SOFT', 'PHASE3_CORE_MODE']}
 # Repository files an enabled knob compiles in (part of the source state).
 _IFACE_INPUTS = ['ps5/iface_runtime_mode.h', 'ps5/iface/runtime_register_witness.h',
                  'ps5/iface/runtime_witness_user.h', 'ps5/iface/runtime_witness.h',
@@ -242,13 +245,15 @@ def toolchain_id(kind, sdk, pin):
     return {'kind': kind, 'sdk_tag': pin['tag'], 'sdk_sha256': pin['sha256'], 'compiler': version}
 
 
-def compile_elf(src, kind, sdk, knobs, prefix_map):
+def compile_elf(src, kind, sdk, knobs, prefix_map, defines=()):
     # clang applies the LAST matching prefix map: broadest first, the build directory last.
     cflags = ['-fdebug-prefix-map=' + str(ROOT) + '=/lkl', '-fdebug-prefix-map=' + str(sdk) + '=/ps5sdk',
               '-fdebug-prefix-map=' + str(src) + '=/ps5loader/src']
     for knob in knobs:
         cflags.append('-D' + knob)
         cflags.extend(KNOBS[knob.split('=')[0]][1])
+    for name, path in defines:
+        cflags.append('-D' + name + '=\\\"' + path + '\\\"')
     env = dict(os.environ, PS5_PAYLOAD_SDK=str(sdk), LKLFB_PS5_SDK=str(sdk))
     command = ['make', '-C', str(src), 'module_loader.elf', 'EXTRA_CFLAGS=' + ' '.join(cflags)]
     if kind == 'container':
@@ -262,6 +267,14 @@ def compile_elf(src, kind, sdk, knobs, prefix_map):
 
 def build(args):
     knobs = args.enable_knob or []
+    defines = []
+    for value in args.define or []:
+        name, sep, path = value.partition('=')
+        if not sep or name not in ('PHASE3_BLOB_PATH', 'PHASE3_SESSION_PATH') or not path.startswith('/') or '"' in path or '\\' in path or any(c.isspace() for c in path):
+            raise SystemExit(f'invalid loader path define: {value}')
+        if any(previous == name for previous, _ in defines):
+            raise SystemExit(f'duplicate loader path define: {name}')
+        defines.append((name, path))
     for knob in knobs:
         name = knob.split('=')[0]
         if name not in KNOBS:
@@ -311,7 +324,7 @@ def build(args):
         work.mkdir(parents=True, exist_ok=True)
         src, lock = stage_source(args.source, work)
         applied = apply_patches(src, patch_names)
-        elf, cflags = compile_elf(src, args.toolchain, sdk, knobs, None)
+        elf, cflags = compile_elf(src, args.toolchain, sdk, knobs, None, defines)
         final = work / 'module_loader.elf'
         shutil.copy2(elf, final)
         results.append((final, applied, cflags, lock))
@@ -323,15 +336,16 @@ def build(args):
             inputs[rel] = sha256((ROOT / rel).read_bytes())
     toolchain = toolchain_id(args.toolchain, sdk, pin)
     state = {'loader_files': lock['files'], 'patches': applied, 'knobs': sorted(knobs),
-             'repo_inputs': inputs, 'toolchain': toolchain}
+             'defines': dict(defines), 'repo_inputs': inputs, 'toolchain': toolchain}
     receipt = {
         'label': args.label, 'elf': 'module_loader.elf', 'elf_sha256': sha256(data), 'elf_size': len(data),
         'source_state': sha256(json.dumps(state, sort_keys=True).encode()),
         'loader_lock_sha256': sha256(LOCK.read_bytes()), 'sha256sums_file_sha256': lock['sha256sums_file_sha256'],
         'patches': applied, 'knobs': sorted(knobs), 'repo_inputs': inputs,
         'cflags_extra': [flag.replace(str(ROOT), '$ROOT') for flag in cflags[3:]],
+        'defines': dict(defines),
         'toolchain': toolchain, 'sections': sections(final),
-        'blob_path_on_console': '/data/module-loader/phase3_hello.blob',
+        'blob_path_on_console': dict(defines).get('PHASE3_BLOB_PATH', '/data/module-loader/phase3_hello.blob'),
     }
     if args.verify_reproducible:
         second = results[1][0].read_bytes()
@@ -359,6 +373,7 @@ def main(argv=None):
     p.add_argument('--patch', action='append', help='patch to apply (00-build-knobs is always applied): ' +
                    ', '.join(PATCH_FILES))
     p.add_argument('--enable-knob', action='append', help='compile knob (default none): ' + ', '.join(KNOBS))
+    p.add_argument('--define', action='append', help='absolute loader path NAME=/path (PHASE3_BLOB_PATH or PHASE3_SESSION_PATH)')
     p.add_argument('--toolchain', choices=('sdk-host', 'container'), default='sdk-host')
     p.add_argument('--verify-reproducible', action='store_true')
     p.add_argument('--compare-sections', action='append', type=Path, help='ELF whose key sections to compare')

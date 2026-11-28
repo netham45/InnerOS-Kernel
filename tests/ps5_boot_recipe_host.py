@@ -22,9 +22,8 @@ def main():
             print('battery app missing boot/log/cleanup contract: ' + required)
             return 1
     recipe_source = RECIPE_APP.read_text()
-    for required in ('"ps5wl-gpu-0"', '"native"', '"wayland-0"',
-                     'legacy_dir ? legacy_dir : "/system_tmp"',
-                     'legacy_dir ? legacy_dir : "/system_tmp/pulse"'):
+    for required in ('"ps5wl-gpu-0"', '"native"', '"wayland-0"', '"/system_tmp"',
+                     'open_dir(sock_base, "pulse")'):
         if required not in recipe_source:
             print('PS5 boot recipe missing native socket path: ' + required)
             return 1

@@ -579,9 +579,22 @@ static int boot_validate(void)
     } else if (a->initrd_data || a->initrd_size) {
         return LKL_EINVAL;
     }
-    for (i = 0; i < a->ndisks; i++)
-        if (a->disks[i].flags & ~LKL_BOOT_F_DISK_RO)
+    for (i = 0; i < a->ndisks; i++) {
+        const struct lkl_boot_disk *d = &a->disks[i];
+
+        if (d->flags & ~(LKL_BOOT_F_DISK_RO | LKL_BOOT_F_DISK_SWAP | LKL_BOOT_F_DISK_GROW))
             return LKL_EINVAL;
+        if (d->flags & LKL_BOOT_F_DISK_SWAP) {
+            if ((d->flags & LKL_BOOT_F_DISK_GROW) || ((a->flags & LKL_BOOT_F_MOUNT_ROOT) && i == a->root_disk) ||
+                d->size % 512 || d->size / LKL_SWAP_PAGE_BYTES < 2 || d->size / LKL_SWAP_PAGE_BYTES - 1 > 0xffffffffu)
+                return lkl_core_swap_error(i, "node", LKL_EINVAL);
+            if (d->flags & LKL_BOOT_F_DISK_RO)
+                return lkl_core_swap_error(i, "open", 30); /* EROFS, same number on Linux and FreeBSD */
+        }
+        if ((d->flags & LKL_BOOT_F_DISK_GROW) &&
+            (!(a->flags & LKL_BOOT_F_MOUNT_ROOT) || i != a->root_disk || (d->flags & LKL_BOOT_F_DISK_RO)))
+            return LKL_EINVAL;
+    }
     if (a->root_reserved != 0 || a->root_part > 255 || (!(a->flags & LKL_BOOT_F_MOUNT_ROOT) && (a->root_part != 0 || a->root_opts != NULL)))
         return LKL_EINVAL;              /* the root fields only exist with MOUNT_ROOT; a partition is 1..255 */
     if (a->flags & LKL_BOOT_F_MOUNT_ROOT) {
@@ -610,11 +623,20 @@ static int rootfs_import(unsigned cf)
     int e;
 
     lkl_zero(&rootfs_cfg, sizeof(rootfs_cfg));
+    for (i = 0; i < bargs.ndisks; i++)
+        if (bargs.disks[i].flags & LKL_BOOT_F_DISK_SWAP)
+            rootfs_cfg.swap_last_page[i] = (lkl_u32)(bargs.disks[i].size / LKL_SWAP_PAGE_BYTES - 1);
+    rootfs_cfg.mount_root = (bargs.flags & LKL_BOOT_F_MOUNT_ROOT) != 0;
+    if (!rootfs_cfg.mount_root)
+        return 0;
     e = c_in_str(cf, fst, bargs.root_fstype, sizeof(fst));
     if (e)
         return e;
     for (j = 0; fst[j]; j++) rootfs_cfg.root.fstype[j] = fst[j];
     if (!j) { rootfs_cfg.root.fstype[0] = 'e'; rootfs_cfg.root.fstype[1] = 'x'; rootfs_cfg.root.fstype[2] = 't'; rootfs_cfg.root.fstype[3] = '4'; }
+    rootfs_cfg.grow_root = (bargs.disks[bargs.root_disk].flags & LKL_BOOT_F_DISK_GROW) != 0;
+    if (rootfs_cfg.grow_root && !lkl_equal(rootfs_cfg.root.fstype, "ext4", sizeof("ext4")))
+        return LKL_EINVAL;
     rootfs_cfg.root.disk = bargs.root_disk;
     rootfs_cfg.root.part = bargs.root_part;
     e = c_in_str(cf, rootfs_cfg.root.options, bargs.root_opts, sizeof(rootfs_cfg.root.options));
@@ -636,6 +658,8 @@ static int rootfs_import(unsigned cf)
             ((bm[i].flags & LKL_BOOT_MOUNT_F_TMPFS) && (bm[i].flags & LKL_BOOT_MOUNT_PART_MASK)) ||
             (!(bm[i].flags & LKL_BOOT_MOUNT_F_TMPFS) && bm[i].disk >= bargs.ndisks))
             return LKL_EINVAL;
+        if (!(bm[i].flags & LKL_BOOT_MOUNT_F_TMPFS) && (bargs.disks[bm[i].disk].flags & LKL_BOOT_F_DISK_SWAP))
+            return lkl_core_swap_error(bm[i].disk, "node", LKL_EINVAL);
         m->disk = bm[i].disk;
         m->part = (bm[i].flags & LKL_BOOT_MOUNT_PART_MASK) >> LKL_BOOT_MOUNT_PART_SHIFT;
         m->flags = bm[i].flags & ~LKL_BOOT_MOUNT_PART_MASK;
@@ -679,6 +703,8 @@ static int rootfs_import(unsigned cf)
                 ((xm[i].flags & LKL_BOOT_XMOUNT_F_REC) && !(xm[i].flags & LKL_BOOT_XMOUNT_F_BIND)) ||
                 ((xm[i].flags & LKL_BOOT_XMOUNT_F_BIND) && !xm[i].source) || !xm[i].path)
                 return LKL_EINVAL;
+            if ((xm[i].flags & LKL_BOOT_XMOUNT_F_DISK) && (bargs.disks[xm[i].disk].flags & LKL_BOOT_F_DISK_SWAP))
+                return lkl_core_swap_error(xm[i].disk, "node", LKL_EINVAL);
             m->disk = xm[i].disk;
             m->part = part;
             m->flags = xm[i].flags & ~LKL_BOOT_XMOUNT_PART_MASK;
@@ -819,13 +845,13 @@ static int init_body(void *unused)
  * that stays until the thread dies, and a thread with such a binding cannot claim PID 1 (lkl_external_task_claim_init:
  * EBUSY).  The controller thread must therefore stay clean: the mounts run on a short-lived LKL kthread whose exit
  * retires the binding through the normal TLS destructor path. */
-struct root_job { void *td; int rc; };
+struct root_job { void *td; int rc; int run_fs; };
 
 static void root_job_thread(void *arg)
 {
     struct root_job *j = arg;
 
-    if (bargs.flags & LKL_BOOT_F_MOUNT_ROOT)
+    if (j->run_fs)
         j->rc = lkl_core_guarded(j->td, lkl_core_rootfs_body, &rootfs_cfg);
     else
         j->rc = 0;
@@ -833,12 +859,13 @@ static void root_job_thread(void *arg)
         j->rc = lkl_core_guarded(j->td, lkl_module_meta_install, (void *)0);
 }
 
-static int run_root_step(void *td)
+static int run_root_step(void *td, int run_fs)
 {
     struct root_job job;
     lkl_thread_t t;
 
     job.td = td;
+    job.run_fs = run_fs;
     job.rc = LKL_EOWNERDEAD;
     t = lkl_core_host_ops.thread_create(root_job_thread, &job);
     if (!t)
@@ -907,6 +934,7 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
     lkl_u32 i, n;
     int e, id;
     lkl_u32 st;
+    int run_fs = 0;
 
     if (!lkl_cas32(&lkl_keep.booted, 0, 1))
         return LKL_EBUSY;
@@ -929,8 +957,13 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
     }
     if (!e)
         e = c_in_str(cf, ucmd, bargs.cmdline, sizeof(ucmd));
-    if (!e && (bargs.flags & LKL_BOOT_F_MOUNT_ROOT))
-        e = rootfs_import(cf);
+    if (!e) {
+        run_fs = (bargs.flags & LKL_BOOT_F_MOUNT_ROOT) != 0;
+        for (i = 0; !run_fs && i < bargs.ndisks; i++)
+            run_fs = (bargs.disks[i].flags & LKL_BOOT_F_DISK_SWAP) != 0;
+        if (run_fs)
+            e = rootfs_import(cf);
+    }
     if (e)
         goto early_fail;
 
@@ -1031,6 +1064,8 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
     *step = 5;                          /* disks */
     for (i = 0; i < bargs.ndisks; i++) {
         e = lkl_dev_blk_add_file(td, &bargs.disks[i], &id);
+        if (e && (bargs.disks[i].flags & LKL_BOOT_F_DISK_SWAP))
+            e = lkl_core_swap_error(i, "open", (unsigned)e);
         if (e)
             goto early_teardown;
     }
@@ -1185,11 +1220,11 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
     /* /dev/console for PID 1 / systemd: the kernel tty relays through the console rings.  A kernel without a tty
      * (ENXIO) keeps working: only a process that opens /dev/console notices. */
     (void)lkl_console_attach_tty();
-    if ((bargs.flags & LKL_BOOT_F_MOUNT_ROOT) || bargs.init_path != (const char *)0) {
+    if (run_fs || bargs.init_path != (const char *)0) {
         /* Mount the root, then provide this kernel's module metadata on a
          * private tmpfs before the stock initramfs/distro can run modprobe. */
         *step = 11;
-        e = run_root_step(td);
+        e = run_root_step(td, run_fs);
         if (e == LKL_EOWNERDEAD)
             return e;
         if (e) {

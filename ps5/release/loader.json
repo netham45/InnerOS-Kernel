@@ -1,0 +1,22 @@
+{
+  "patches": [
+    "10-ack-channel", "30-segment-permissions", "40-core-mode", "60-reinit",
+    "70-session-mode", "80-session-loop", "89-ml-lib", "90-cfi-diag",
+    "92-sync-pmap-arg", "93-bootstrap-harden", "94-prev-ring", "95-unquarantine",
+    "96-dead-attachment", "97-sync-before-marker", "98-core-stage3",
+    "99-session-syscall", "99h-reinit-hold", "99y-temp-route-trace",
+    "99z-fresh-path-acks", "99zs-reinit-soft", "99zt-reinit-auto",
+    "99zz-local-sync", "99zzz-layout-pad"
+  ],
+  "knobs": [
+    "PHASE3_ACK_CHANNEL", "PHASE3_CORE_MODE", "PHASE3_SESSION_MODE",
+    "PHASE3_SESSION_LOOP", "PHASE3_REINIT", "PHASE3_REINIT_HOLD",
+    "PHASE3_REINIT_SOFT", "PHASE3_REINIT_AUTO", "PHASE3_LOCAL_SYNC",
+    "PHASE3_LAYOUT_PAD", "PHASE3_SEGMENT_PERMISSIONS", "PHASE3_SYNC_PMAP",
+    "PHASE3_BOOTSTRAP_HARDEN"
+  ],
+  "defines": {
+    "PHASE3_BLOB_PATH": "/data/inneros/core/lkl-core-ps5.blob",
+    "PHASE3_SESSION_PATH": "/data/inneros/core/session.cfg"
+  }
+}

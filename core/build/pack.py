@@ -31,7 +31,8 @@ def fields_for(elf, contract, core_test):
                   bss_off=addr('__core_bss_start'), bss_size=span('bss'),
                   data_pristine_off=addr('__core_pristine_start'),
                   reloc_off=addr('__core_reloc_start'), reloc_count=len(list(elf.relocations())),
-                  ctl_entry_off=addr('lkl_ctl_entry'), kctl_entry_off=addr('lkl_blob_ctl'))
+                  ctl_entry_off=addr('lkl_ctl_entry'), kctl_entry_off=addr('lkl_blob_ctl'),
+                  booted_off=addr('lkl_keep') + contract['keep_booted_offset'][0])
     for prefix, sym in (('imports', 'lkl_core_imports'), ('kabi', 'lkl_core_kabi'), ('log', 'lkl_core_log')):
         fields[prefix + '_off'], fields[prefix + '_size'] = syms[sym]
         if prefix in ('imports', 'kabi') and syms[sym][1] != contract['sizeof_' + prefix][0]:

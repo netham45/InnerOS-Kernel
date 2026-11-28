@@ -15,7 +15,11 @@
  *   4. LKL_CTL_BRIDGE ADD of ps5wl's Wayland socket into the guest (/run/lkl-bridge/wayland-0): bridges are added AFTER BOOT returns (the guest FS exists then), exactly like the
  *      desktop scripts (scripts/core-desktop.py).
  *
- * Configuration: the native app's environment and ACTUAL accepted donation, not guest-Linux settings. PS5WL_LKL_ROOT_IMG
+ * Configuration: the native app's environment and ACTUAL accepted donation, not guest-Linux settings.
+ * PS5WL_SESSION_CONFIG optionally names a key=value file. Legacy env
+ * overrides win over file values. disk.N and xmount.N are numbered from 0
+ * without gaps; xmount uses numeric ABI flags and six | separated fields.
+ * PS5WL_LKL_ROOT_IMG
  * defaults to /data/lkl/root.img; PS5WL_LKL_RAM_MIB defaults to 192 without donation or to the accepted donation
  * minus PS5WL_BOOT_RESERVE_MIB when donated (leave backed, aligned RAM for the core's hosted page-table reserve).
  * An explicit native-app PS5WL_LKL_RAM_MIB may request less but cannot consume the reserve; it does not change extents.
@@ -36,6 +40,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -95,6 +100,159 @@ static const char *env_str(const char *name, const char *def)
     const char *v = getenv(name);
 
     return v != NULL && *v != 0 ? v : def;
+}
+
+#define RECIPE_CMDLINE_MAX 766
+static const char base_cmdline[] =
+    "loglevel=7 printk.devkmsg=on vkms.disable=1 snd_aloop.enable=0 console=tty0 console=ttyLKL0";
+
+struct session_config {
+    struct {
+        char *path;
+        unsigned flags;
+    } disk[LKL_BOOT_MAX_DISKS];
+    struct lkl_boot_xmount xmount[LKL_BOOT_MAX_XMOUNTS];
+    const char *opts, *fstype, *newroot, *sock_dir, *cmdline_extra;
+    unsigned ndisks, nxmounts, root_disk, root_part, gpu_mib, ram_mib, slack_mib;
+    int has_ram, has_slack;
+};
+
+/* The app serializes BOOT; pointers into this file buffer live through it. */
+static char config_text[32768];
+static struct session_config config;
+static char cmdline_buf[RECIPE_CMDLINE_MAX + 1];
+
+static char *trim(char *s)
+{
+    while (*s == ' ' || *s == '\t') s++;
+    char *end = s + strlen(s);
+    while (end > s && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r')) *--end = 0;
+    return s;
+}
+
+static int config_uint(const char *v, unsigned max, unsigned *out)
+{
+    char *end;
+    unsigned long n;
+
+    if (*v < '0' || *v > '9') return -EINVAL;
+    errno = 0;
+    n = strtoul(v, &end, v[0] == '0' && (v[1] == 'x' || v[1] == 'X') ? 16 : 10);
+    if (errno == ERANGE || *end || n > max) return -EINVAL;
+    *out = (unsigned)n;
+    return 0;
+}
+
+static int config_disk(struct session_config *c, unsigned n, char *value)
+{
+    char *suffix = strchr(value, ':');
+    unsigned flags = 0;
+
+    if (suffix) *suffix++ = 0;
+    if (!*value || c->disk[n].path) return -EINVAL;
+    while (suffix) {
+        unsigned flag;
+        char *next = strchr(suffix, ':');
+        if (next) *next++ = 0;
+        if (!strcmp(suffix, "ro")) flag = LKL_BOOT_F_DISK_RO;
+        else if (!strcmp(suffix, "swap")) flag = LKL_BOOT_F_DISK_SWAP;
+        else if (!strcmp(suffix, "grow")) flag = LKL_BOOT_F_DISK_GROW;
+        else return -EINVAL;
+        if (flags & flag) return -EINVAL;
+        flags |= flag;
+        suffix = next;
+    }
+    c->disk[n].path = value;
+    c->disk[n].flags = flags;
+    if (n >= c->ndisks) c->ndisks = n + 1;
+    return 0;
+}
+
+static int config_xmount(struct session_config *c, unsigned n, char *value)
+{
+    char *field[6] = { value };
+    unsigned flags, disk;
+    struct lkl_boot_xmount *x = &c->xmount[n];
+
+    for (unsigned i = 1; i < 6; i++) {
+        char *sep = strchr(field[i - 1], '|');
+        if (!sep) return -EINVAL;
+        *sep = 0;
+        field[i] = sep + 1;
+    }
+    if (strchr(field[5], '|') || x->path || field[4][0] != '/' ||
+        config_uint(field[0], UINT_MAX, &flags) || config_uint(field[1], LKL_BOOT_MAX_DISKS - 1, &disk))
+        return -EINVAL;
+    *x = (struct lkl_boot_xmount){
+        .flags = flags, .disk = disk, .source = *field[2] ? field[2] : NULL,
+        .fstype = *field[3] ? field[3] : NULL, .path = field[4],
+        .options = *field[5] ? field[5] : NULL,
+    };
+    if (n >= c->nxmounts) c->nxmounts = n + 1;
+    return 0;
+}
+
+static int config_line(struct session_config *c, char *line)
+{
+    unsigned n;
+    char *key = trim(line);
+    if (!*key || *key == '#') return 0;
+    char *value = strchr(key, '=');
+    if (!value) return -EINVAL;
+    *value++ = 0;
+    key = trim(key);
+    value = trim(value);
+    if (!strncmp(key, "disk.", 5))
+        return config_uint(key + 5, LKL_BOOT_MAX_DISKS - 1, &n) ? -EINVAL : config_disk(c, n, value);
+    if (!strncmp(key, "xmount.", 7))
+        return config_uint(key + 7, LKL_BOOT_MAX_XMOUNTS - 1, &n) ? -EINVAL : config_xmount(c, n, value);
+    if (!strcmp(key, "root.disk")) return config_uint(value, LKL_BOOT_MAX_DISKS - 1, &c->root_disk);
+    if (!strcmp(key, "root.part")) return config_uint(value, 255, &c->root_part);
+    if (!strcmp(key, "gpu.region_mib")) return config_uint(value, UINT_MAX, &c->gpu_mib);
+    if (!strcmp(key, "ram.mib")) {
+        c->has_ram = 1;
+        return config_uint(value, UINT_MAX, &c->ram_mib);
+    }
+    if (!strcmp(key, "ram.boot_slack_mib")) {
+        c->has_slack = 1;
+        if (config_uint(value, UINT_MAX, &c->slack_mib)) return -EINVAL;
+        return c->slack_mib && c->slack_mib < 4 ? -EINVAL : 0;
+    }
+    if (!strcmp(key, "root.fstype")) c->fstype = value;
+    else if (!strcmp(key, "root.opts")) c->opts = value;
+    else if (!strcmp(key, "newroot")) c->newroot = value;
+    else if (!strcmp(key, "sock.dir")) c->sock_dir = value;
+    else if (!strcmp(key, "cmdline.extra")) c->cmdline_extra = value;
+    /* Other keys can be owned by the compositor or manager. */
+    return 0;
+}
+
+static int load_session_config(void)
+{
+    const char *path = env_str("PS5WL_SESSION_CONFIG", NULL);
+
+    memset(&config, 0, sizeof(config));
+    config.gpu_mib = 4096;
+    if (!path) return 0;
+    FILE *f = fopen(path, "r");
+    if (!f) return -errno;
+    size_t got = fread(config_text, 1, sizeof(config_text), f);
+    int e = ferror(f) ? -EIO : got == sizeof(config_text) ? -E2BIG : 0;
+    fclose(f);
+    if (e) return e;
+    if (memchr(config_text, 0, got)) return -EINVAL;
+    config_text[got] = 0;
+    for (char *line = config_text, *next; line; line = next) {
+        next = strchr(line, '\n');
+        if (next) *next++ = 0;
+        if ((e = config_line(&config, line)) != 0) return e;
+    }
+    for (unsigned i = 0; i < config.ndisks; i++)
+        if (!config.disk[i].path) return -EINVAL;
+    for (unsigned i = 0; i < config.nxmounts; i++)
+        if (!config.xmount[i].path) return -EINVAL;
+    if (config.root_disk >= (config.ndisks ? config.ndisks : 1)) return -EINVAL;
+    return 0;
 }
 
 static int open_dir(const char *base, const char *sub)
@@ -341,29 +499,36 @@ int ps5wl_session_virgl_enabled(void)
 /* Single source of truth for both BOOT's guest memory and the pre-BOOT
  * RAMMAP self-test/range guard. A native-app override may make the guest
  * smaller than the donated extent; exposing the remainder would be unsafe. */
-int ps5wl_session_guest_ram_bytes(unsigned donated_mib, uint64_t *ram_bytes)
+static int guest_ram_bytes(unsigned donated_mib, uint64_t *ram_bytes)
 {
     if (!ram_bytes) return -EINVAL;
-    const unsigned reserve_mib =
+    unsigned reserve_mib =
 #if defined(PS5WL_BOOT_RESERVE_MIB)
         PS5WL_BOOT_RESERVE_MIB;
 #else
         0;
 #endif
-    if (donated_mib != 0 && donated_mib <= reserve_mib + 16)
+    if (config.has_slack)
+        reserve_mib = config.slack_mib;
+    if (donated_mib != 0 && (reserve_mib >= donated_mib || donated_mib - reserve_mib <= 16))
         return -ENOMEM;
     unsigned ram_mib = env_uint("PS5WL_LKL_RAM_MIB",
-                               donated_mib ? donated_mib - reserve_mib :
-                               PS5WL_BOOT_DEFAULT_RAM_MIB);
+                               config.has_ram ? config.ram_mib :
+                               donated_mib ? donated_mib - reserve_mib : PS5WL_BOOT_DEFAULT_RAM_MIB);
     if (ram_mib < 16 || (donated_mib != 0 && ram_mib > donated_mib - reserve_mib))
         return -EINVAL;
     *ram_bytes = (uint64_t)ram_mib << 20;
     return 0;
 }
 
-int ps5wl_session_boot_core(unsigned donated_mib)
+int ps5wl_session_guest_ram_bytes(unsigned donated_mib, uint64_t *ram_bytes)
 {
-    const char *img = env_str("PS5WL_LKL_ROOT_IMG", "/data/lkl/root.img");
+    int e = load_session_config();
+    return e ? e : guest_ram_bytes(donated_mib, ram_bytes);
+}
+
+static int open_image(struct lkl_boot_disk *d, const char *img, unsigned flags, int root)
+{
     char underlying[256];
 #ifdef PS5WL_BOOT_RECIPE_TEST
     /* Host fixture puts both mount views in its project-local TMPDIR. */
@@ -374,46 +539,24 @@ int ps5wl_session_boot_core(unsigned donated_mib)
     const char *underlying_prefix = "/user/data/";
 #endif
     int direct_used = 0;
-    const char *legacy_dir = getenv("PS5WL_SOCK_DIR");
-    const char *gpu_base, *snd_base, *wl_base;
-    const char *gpu_name, *snd_name, *wl_name;
-    const char *opts = getenv("PS5WL_LKL_ROOT_OPTS");
-    uint64_t guest_ram_bytes = 0;
-    unsigned ram_mib;
-    int disk = -1, gpu_dir = -1, snd_dir = -1, wl_dir = -1, e;
     struct stat st;
-    /* A direct-memory donor can retain fewer aligned GiB than its compiled
-     * upper bound; use what RAM_DONATE actually accepted, not the target.
-     * Never let the native-app override consume the hosted PT reserve. */
-    e = ps5wl_session_guest_ram_bytes(donated_mib, &guest_ram_bytes);
-    if (e) return e;
-    ram_mib = (unsigned)(guest_ram_bytes >> 20);
-
-    if (legacy_dir != NULL && *legacy_dir == 0)
-        legacy_dir = NULL;
-    gpu_base = env_str("PS5WL_GPU_DIR", legacy_dir ? legacy_dir : "/system_tmp");
-    snd_base = env_str("PS5WL_SND_DIR", legacy_dir ? legacy_dir : "/system_tmp/pulse");
-    wl_base = env_str("PS5WL_WL_DIR", legacy_dir ? legacy_dir : "/system_tmp");
-    gpu_name = env_str("PS5WL_GPU_NAME", legacy_dir ? RECIPE_LEGACY_VTEST_NAME : RECIPE_VTEST_NAME);
-    snd_name = env_str("PS5WL_SND_NAME", legacy_dir ? RECIPE_LEGACY_PULSE_NAME : RECIPE_PULSE_NAME);
-    wl_name = env_str("PS5WL_WL_NAME", RECIPE_WAYLAND_NAME);
-
-    memset(&boot_args, 0, sizeof(boot_args));
-    boot_args.size = sizeof(boot_args);
-    disk = open(img, O_RDWR);
-    if (disk < 0)
+    int disk = open(img, flags & LKL_BOOT_F_DISK_RO ? O_RDONLY : O_RDWR);
+    if (disk < 0 && !(flags & (LKL_BOOT_F_DISK_RO | LKL_BOOT_F_DISK_SWAP | LKL_BOOT_F_DISK_GROW))) {
         disk = open(img, O_RDONLY);
+        flags |= LKL_BOOT_F_DISK_RO;
+    }
     if (disk < 0)
         return -errno;
     if (fstat(disk, &st) != 0) {
-        e = -errno;
-        goto out;
+        int e = -errno;
+        close(disk);
+        return e;
     }
     if (st.st_size <= 0 || (st.st_size & 511) != 0) {
-        e = -EINVAL;
-        goto out;
+        close(disk);
+        return -EINVAL;
     }
-    if (env_uint("PS5WL_LKL_TRY_UNDERLYING", 0) == 1) {
+    if (root && env_uint("PS5WL_LKL_TRY_UNDERLYING", 0) == 1) {
         if (strncmp(img, data_prefix, strlen(data_prefix)) != 0) {
             ps5wl_boot_disk_log("underlying skipped: image is not under /data: %s", img);
         } else {
@@ -467,28 +610,70 @@ int ps5wl_session_boot_core(unsigned donated_mib)
     ps5wl_boot_disk_log("selected path=%s underlying=%d dev=%llu ino=%llu",
         img, direct_used, (unsigned long long)st.st_dev, (unsigned long long)st.st_ino);
     log_disk_metadata(img, disk, &st);
+    *d = (struct lkl_boot_disk){ .fd = disk, .size = (lkl_u64)st.st_size, .flags = flags };
+    return 0;
+}
+
+int ps5wl_session_boot_core(unsigned donated_mib)
+{
+    const char *gpu_name, *snd_name, *wl_name;
+    uint64_t ram_bytes;
+    int gpu_dir = -1, snd_dir = -1, wl_dir = -1, e;
+    unsigned opened = 0;
+
+    if ((e = load_session_config()) != 0 || (e = guest_ram_bytes(donated_mib, &ram_bytes)) != 0)
+        return e;
+
+    const char *legacy_dir = env_str("PS5WL_SOCK_DIR", NULL);
+    const char *sock_base = env_str("PS5WL_RUNTIME_DIR",
+        config.sock_dir && *config.sock_dir ? config.sock_dir : "/system_tmp");
+    const char *gpu_base = env_str("PS5WL_GPU_DIR", legacy_dir ? legacy_dir : sock_base);
+    const char *snd_base = env_str("PS5WL_SND_DIR", legacy_dir);
+    const char *wl_base = env_str("PS5WL_WL_DIR", legacy_dir ? legacy_dir : sock_base);
+    gpu_name = env_str("PS5WL_GPU_NAME", legacy_dir ? RECIPE_LEGACY_VTEST_NAME : RECIPE_VTEST_NAME);
+    snd_name = env_str("PS5WL_SND_NAME", legacy_dir ? RECIPE_LEGACY_PULSE_NAME : RECIPE_PULSE_NAME);
+    wl_name = env_str("PS5WL_WL_NAME", RECIPE_WAYLAND_NAME);
+
+    memset(&boot_args, 0, sizeof(boot_args));
+    boot_args.size = sizeof(boot_args);
+    boot_args.cmdline = base_cmdline;
+    if (config.cmdline_extra && *config.cmdline_extra) {
+        if (strlen(config.cmdline_extra) > RECIPE_CMDLINE_MAX - sizeof(base_cmdline))
+            return -E2BIG;
+        snprintf(cmdline_buf, sizeof(cmdline_buf), "%s %s", base_cmdline, config.cmdline_extra);
+        boot_args.cmdline = cmdline_buf;
+    }
+    boot_args.ndisks = config.ndisks ? config.ndisks : 1;
+    boot_args.root_disk = config.root_disk;
+    for (unsigned i = 0; i < boot_args.ndisks; i++) {
+        const char *img = config.disk[i].path;
+        if (i == boot_args.root_disk)
+            img = env_str("PS5WL_LKL_ROOT_IMG", img ? img : "/data/lkl/root.img");
+        e = open_image(&boot_args.disks[i], img, config.disk[i].flags, i == boot_args.root_disk);
+        if (e) goto out;
+        opened++;
+    }
     if ((gpu_dir = open_dir(gpu_base, "")) < 0 ||
-        (snd_dir = open_dir(snd_base, "")) < 0 ||
+        (snd_dir = snd_base ? open_dir(snd_base, "") : open_dir(sock_base, "pulse")) < 0 ||
         (wl_dir = open_dir(wl_base, "")) < 0) {
         e = gpu_dir < 0 ? gpu_dir : snd_dir < 0 ? snd_dir : wl_dir;
         goto out;
     }
     boot_args.flags = LKL_BOOT_F_MOUNT_ROOT | LKL_BOOT_F_EARLY_MOUNTS | LKL_BOOT_F_PAD_INPUT |
         LKL_BOOT_F_FASTIDENT | LKL_BOOT_F_FASTCALL | LKL_BOOT_F_FASTFUTEX;
-    boot_args.ram_bytes = (lkl_u64)ram_mib << 20;
+    boot_args.ram_bytes = ram_bytes;
     /* The 1 GiB virtio SHM region can fragment under sustained GL/Vulkan
      * buffer churn. This 4 GiB guest-visible range is not a PCI BAR: drm_mm
      * reserves VA only. It raises the core's SHM window ceiling to 4 GiB,
      * but imports wire bytes only on MAP_BLOB, under its PT/window guards;
      * direct-pool slots do not consume SHM wired-byte budget. */
-    boot_args.gpu_region_mib = 4096;
+    boot_args.gpu_region_mib = config.gpu_mib;
     ps5wl_boot_disk_log("guest GPU host-visible SHM region=%u MiB (sparse mapping)",
                         boot_args.gpu_region_mib);
     /* Match FreeBSD --no-oracle's single virtio GPU/sound card. VT_CONSOLE=y
      * mirrors boot printk on VT1; the LAST console keeps /dev/console on LKL.
      * m3bh's PS5 host-socket NIC gives the stock guest a NAT route and DHCP;
      * keep networkd-wait-online enabled so its dependency reflects that NIC. */
-    boot_args.cmdline = "loglevel=7 printk.devkmsg=on vkms.disable=1 snd_aloop.enable=0 console=tty0 console=ttyLKL0";
     boot_args.netdev = 1;
     boot_args.netdev_ipv4[0] = 10;
     boot_args.netdev_ipv4[1] = 0;
@@ -505,11 +690,12 @@ int ps5wl_session_boot_core(unsigned donated_mib)
     ps5wl_boot_disk_log("guest SSH TCP2222 forward=%s",
         boot_args.nfwd ? "enabled by native opt-in" : "disabled (default)");
     boot_args.init_path = "/sbin/init";
-    boot_args.ndisks = 1;
-    boot_args.disks[0].fd = disk;
-    boot_args.disks[0].size = (lkl_u64)st.st_size;
-    boot_args.root_disk = 0;
-    boot_args.root_part = env_uint("PS5WL_LKL_PART", 0);
+    boot_args.root_fstype = config.fstype;
+    boot_args.root_part = env_uint("PS5WL_LKL_PART", config.root_part);
+    boot_args.newroot = config.newroot;
+    boot_args.nxmounts = config.nxmounts;
+    if (config.nxmounts) boot_args.xmounts = config.xmount;
+    const char *opts = env_str("PS5WL_LKL_ROOT_OPTS", config.opts);
     if (opts != NULL && *opts != 0) {
         if (strlen(opts) >= sizeof(root_opts_buf)) {
             e = -ENAMETOOLONG;
@@ -557,6 +743,6 @@ out:
     if (gpu_dir >= 0) close(gpu_dir);
     if (snd_dir >= 0) close(snd_dir);
     if (wl_dir >= 0) close(wl_dir);
-    if (disk >= 0) close(disk);
+    while (opened) close(boot_args.disks[--opened].fd);
     return e;
 }
