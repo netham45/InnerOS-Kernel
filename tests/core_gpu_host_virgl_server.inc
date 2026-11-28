@@ -333,7 +333,8 @@ static int srv_virgl_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
         pthread_mutex_unlock(&S.mu);
         if (st != 0) {
             reply[0] = st;
-            srv_reply(c, cmd, reply, 1);
+            reply[1] = 0;
+            srv_reply(c, cmd, reply, 2);
         } else {
             srv_reply(c, cmd, reply, 10);
         }

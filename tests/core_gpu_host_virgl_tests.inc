@@ -886,10 +886,11 @@ static void test_zc_present(void)
     CHECK(srv_count(-1, 4) == g4);                   /* no TRANSFER_GET: nothing was read back */
     CHECK(gs().sc_crc == crc0);                      /* no pixel was copied into a presenter buffer */
     CHECK(srv_count(-1, 0x10B) == 1);                /* one export for the whole run */
-    /* a refused export fails the bind: no readback fallback, nothing is live at the server */
+    /* gpud's [ENOTSUP, 0] refuses just this bind, not the anchor or its writers. */
     CHECK(virgl_create_flags(211, SF_XRGB, W, H, 0) == VR_OK && c_res(VC_ATTACH, 11, 211) == VR_OK);
-    __atomic_store_n(&S.scanout_status, 12, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.scanout_status, 45, __ATOMIC_SEQ_CST);
     CHECK(sc_set_scanout(0, 211, full) == VR_UNSPEC);
+    CHECK(gs().ctx_lost == 0 && srv_count(-1, 0x10B) == 2);
     CHECK(__atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 1);      /* 210's image stays cached (nothing was exported for 211) */
     /* the presenter refuses the import: the bind fails and the exported image is released again */
     __atomic_store_n(&gpu_test_img_refuse, 1, __ATOMIC_SEQ_CST);

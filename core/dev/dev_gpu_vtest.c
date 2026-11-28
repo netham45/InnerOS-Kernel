@@ -1069,7 +1069,7 @@ vt_scanout_export(struct gpu_dev *g, struct vt_conn *c, u32 id, u32 *desc, u32 *
         return e;
     *status = r[0];
     if (r[0] != 0)
-        return words == 1 ? 0 : GB_EPROTO;
+        return words == 2 && r[1] == 0 ? 0 : GB_EPROTO;
     if (words < 4 || r[1] != words - 2 || r[1] < 2 || r[1] > VT_SCANOUT_DESC_MAX || (r[2] == 0 && r[3] == 0))
         return GB_EPROTO;                               /* a success carries N >= 2 words and a nonzero handle */
     *ndesc = r[1];
