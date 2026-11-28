@@ -1,0 +1,113 @@
+name: InnerOS module loader
+
+on:
+  workflow_call:
+    secrets:
+      INNEROS_MODULE_LOADER_TOKEN:
+        description: Optional read-only token if the module-loader repository is private
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  loader:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      LLVM_CONFIG: /usr/bin/llvm-config-18
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Read the module-loader repository and commit pin
+        id: loader-source
+        env:
+          # Set this repository variable once the standalone source is on GitHub.
+          LOADER_REPOSITORY: ${{ vars.INNEROS_MODULE_LOADER_REPOSITORY }}
+        run: |
+          if [[ ! "$LOADER_REPOSITORY" =~ ^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)@([0-9a-f]{40})$ ]]; then
+            echo 'Set INNEROS_MODULE_LOADER_REPOSITORY to https://github.com/OWNER/REPO@<full commit SHA>' >&2
+            exit 1
+          fi
+          printf 'repository=%s\ncommit=%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ steps.loader-source.outputs.repository }}
+          ref: ${{ steps.loader-source.outputs.commit }}
+          token: ${{ secrets.INNEROS_MODULE_LOADER_TOKEN || github.token }}
+          path: loader-source
+          persist-credentials: false
+      - name: Install pinned SDK and host compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-18 lld-18 llvm-18
+          [[ "$(ld.lld-18 --version)" == 'Ubuntu LLD 18.1.3 '* ]]
+          # The SDK installer itself needs only host tooling; the release uses sdk-host.
+          LKLFB_PS5_BUILD_ENV=1 ps5/install-sdk.sh
+          test "$(.sdk/bin/prospero-clang -dumpversion)" = 18.1.3
+      - name: Run loader source host tests
+        run: |
+          ln -s "$GITHUB_WORKSPACE/loader-source" "$HOME/ps5_module_loader"
+          mkdir -p build
+          for name in auto hold localsync pad soft; do
+            python3 "tests/ps5_loader_${name}_host.py"
+          done
+          python3 tests/ps5_loader_deploy_host.py LoaderRunHost
+      - name: Build twice and stage the loader release files
+        env:
+          LOADER_REPO: ${{ steps.loader-source.outputs.repository }}
+          LOADER_COMMIT: ${{ steps.loader-source.outputs.commit }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import shutil
+          import subprocess
+          import sys
+
+          source = Path('loader-source')
+          def head(path):
+              return subprocess.check_output(['git', '-C', str(path), 'rev-parse', 'HEAD'], text=True).strip()
+
+          checkout = head(source)
+          if checkout != os.environ['LOADER_COMMIT']:
+              raise SystemExit(f'Module-loader checkout {checkout} does not match the configured commit')
+          recipe = json.loads(Path('ps5/release/loader.json').read_text())
+          command = [sys.executable, 'ps5/build_module_loader.py', '--label', 'inneros-ci',
+                     '--source', str(source), '--toolchain', 'sdk-host', '--verify-reproducible']
+          for flag, values in (('--patch', recipe['patches']), ('--enable-knob', recipe['knobs']),
+                               ('--define', [f'{k}={v}' for k, v in recipe['defines'].items()])):
+              for value in values:
+                  command.extend((flag, value))
+          subprocess.run(command, check=True)
+
+          built = Path('build/ps5loader-inneros-ci')
+          output = Path(os.environ['RUNNER_TEMP']) / 'loader-release'
+          output.mkdir()
+          elf = output / 'loader.elf'
+          receipt_path = output / 'loader-receipt.json'
+          shutil.copyfile(built / 'module_loader.elf', elf)
+          receipt = json.loads((built / 'receipt.json').read_text())
+          receipt['elf'] = elf.name
+          receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + '\n')
+          manifest = {
+              'repo': os.environ['GITHUB_REPOSITORY'], 'commit': head('.'),
+              'files': [{'name': path.name, 'size': path.stat().st_size} for path in (elf, receipt_path)],
+              'build_inputs': {
+                  'loader_repo': os.environ['LOADER_REPO'], 'loader_commit': checkout,
+                  'loader_recipe': recipe, 'toolchain': receipt['toolchain'],
+              },
+          }
+          (output / 'loader.manifest.json').write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: inneros-loader
+          path: ${{ runner.temp }}/loader-release/
+          if-no-files-found: error
