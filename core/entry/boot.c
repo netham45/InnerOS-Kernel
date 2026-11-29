@@ -560,7 +560,7 @@ static void warn_console_option(void)
         lkl_host_log_write(msg, (int)sizeof(msg) - 1);
 }
 
-#if LKL_TARGET_ID == 2
+#if LKL_TARGET_FIXED_CPU_SET
 /* The BOOT ABI owns these values (Linux accepts '-' in place of '_'). */
 static int cmdline_has_cpu_override(void)
 {
@@ -618,11 +618,11 @@ static int boot_validate(void)
         return LKL_EINVAL;
     if (a->flags & ~(LKL_BOOT_F_MOUNT_ROOT | LKL_BOOT_F_EARLY_MOUNTS | LKL_BOOT_F_PERF | LKL_BOOT_F_ALLOC_AUDIT | LKL_BOOT_F_FASTCALL |
                     LKL_BOOT_F_TRACE | LKL_BOOT_F_FASTIDENT | LKL_BOOT_F_FASTFUTEX | LKL_BOOT_F_ONE_HOST_CPU | LKL_BOOT_F_INITRD | LKL_BOOT_F_PAD_INPUT |
-                    (LKL_TARGET_ID == 2 ? LKL_BOOT_F_PS5_CPUS_ALL : 0u)))
+                    (LKL_TARGET_FIXED_CPU_SET ? LKL_BOOT_F_PS5_CPUS_ALL : 0u)))
         return LKL_EINVAL;
     if (a->ncpus > LKL_BOOT_MAX_CPUS)
         return LKL_EINVAL;
-#if LKL_TARGET_ID == 2
+#if LKL_TARGET_FIXED_CPU_SET
     if (a->flags & LKL_BOOT_F_ONE_HOST_CPU)
         return LKL_ENOTSUP;
     if (a->ncpus)
@@ -1025,7 +1025,7 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
     }
     if (!e)
         e = c_in_str(cf, ucmd, bargs.cmdline, sizeof(ucmd));
-#if LKL_TARGET_ID == 2
+#if LKL_TARGET_FIXED_CPU_SET
     if (!e && cmdline_has_cpu_override())
         e = LKL_EINVAL;
 #endif
@@ -1044,7 +1044,7 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
     cmdline[n++] = 'm'; cmdline[n++] = 'e'; cmdline[n++] = 'm'; cmdline[n++] = '=';
     n += put_u64(cmdline + n, bargs.ram_bytes / 1024);
     cmdline[n++] = 'K'; cmdline[n++] = ' ';
-#if LKL_TARGET_ID == 2
+#if LKL_TARGET_FIXED_CPU_SET
     boot_vcpus = LKL_TARGET_PS5_CPU_COUNT(bargs.flags & LKL_BOOT_F_PS5_CPUS_ALL);
 #ifdef LKL_SMP
     bargs.ncpus = boot_vcpus;
@@ -1140,7 +1140,7 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
             goto early_fail;
         lkl_st32(&lkl_keep.host_up, 1);
     }
-#if LKL_TARGET_ID == 2
+#if LKL_TARGET_FIXED_CPU_SET
     e = boot_ps5_cpu_policy(!(bargs.flags & LKL_BOOT_F_PS5_CPUS_ALL));
     if (e)
         goto early_teardown;

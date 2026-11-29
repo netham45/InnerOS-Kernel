@@ -235,7 +235,7 @@ void lkl_core_lease_counters(struct lkl_snap_lease *o)
     o->wall_bound_ms = wd.wall_bound_ms;
 }
 
-#if defined(LKL_SMP) && LKL_TARGET_ID == 2
+#if defined(LKL_SMP) && LKL_TARGET_SMP_WATCHDOG_STATS
 lkl_u64 lkl_core_lease_watchdog_trips(void)
 {
     return __atomic_load_n(&wd.trips, __ATOMIC_RELAXED);

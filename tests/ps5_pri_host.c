@@ -7,6 +7,7 @@
 #include "ps5_pri.c"                           /* the file under test, statics included */
 
 int (*lkl_host_pri_hook)(void *td, int role);
+int (*lkl_host_cpu_hook)(int role, void *td, const char *name);
 static int fails;
 #define CHECK(c) do { if (!(c)) { fails++; printf("FAIL line %d: %s\n", __LINE__, #c); } } while (0)
 #define CHECK_EQ(a, b) do { long long x_ = (long long)(a), y_ = (long long)(b); if (x_ != y_) { fails++; printf("FAIL line %d: %s == %lld, want %lld\n", __LINE__, #a, x_, y_); } } while (0)

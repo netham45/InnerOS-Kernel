@@ -52,6 +52,8 @@
 #define LKL_TARGET_TRACK_LEAVERS 1
 #define LKL_TARGET_ENDPOINT_CRED_FROM_BOOT 0
 #define LKL_TARGET_BOOT_NEEDS_PREPARE 1
+#define LKL_TARGET_FIXED_CPU_SET 1                /* BOOT selects a target-defined set rather than a CPU count */
+#define LKL_TARGET_SMP_WATCHDOG_STATS 1           /* expose the watchdog count to the native SMP sampler */
 #define LKL_TARGET_SMP_SPIN_SLEEP 1                /* let even worse-priority lock owners run */
 #if defined(LKL_SMP) && defined(LKL_PRI_RESCUE) && LKL_PRI_RESCUE != 0
 #define LKL_TARGET_SMP_PRI_RESCUE 1                /* out-of-band lends may need cleanup outside the syscall frame */
@@ -104,6 +106,8 @@
 #define LKL_TARGET_BLOB_ALIGN  16384
 #define LKL_TARGET_ENDPOINT_CRED_FROM_BOOT 1
 #define LKL_TARGET_BOOT_NEEDS_PREPARE 0
+#define LKL_TARGET_FIXED_CPU_SET 0
+#define LKL_TARGET_SMP_WATCHDOG_STATS 0
 #define LKL_TARGET_SMP_SPIN_SLEEP 0
 #define LKL_TARGET_RAM_DONATION 0
 #ifndef LKL_TARGET_DMEM_POOL

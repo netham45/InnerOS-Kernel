@@ -7,6 +7,7 @@
 #include "ps5_pri.c"                           /* the file under test, statics included */
 
 int (*lkl_host_pri_hook)(void *td, int role);
+int (*lkl_host_cpu_hook)(int role, void *td, const char *name);
 unsigned long long (*lkl_host_born_hook)(int path, void *creator_td, void *child_td, unsigned long long cookie);
 static char ring[1 << 16];
 static const char *ring_buf_ptr(void) { return ring; }

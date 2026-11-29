@@ -104,7 +104,7 @@ class AcceptanceContract(unittest.TestCase):
             self.assertEqual(result.exception.code, 2)
 
     def drive(self, directory, codes=(0, 0), fingerprints=('same', 'same', 'same'), hashes=('blob', 'blob')):
-        args = argparse.Namespace(run_id='host-test', host='host-unit-only', slot=1, tier='14',
+        args = argparse.Namespace(run_id='host-test', host='host-unit-only', slot=1, tier='14', ncpus=4,
                                   blob=Path('unused-blob'), seed_local=None, runs=2,
                                   no_probes=False, exploratory_test_blob=False, output=directory / 'ledger.jsonl')
         with patch.object(k6, 'source_fingerprint', side_effect=fingerprints), \
@@ -121,6 +121,7 @@ class AcceptanceContract(unittest.TestCase):
             self.assertEqual((status, count), (0, 2))
             self.assertTrue(result['passed'])
             self.assertEqual(result['exit_statuses'], [0, 0])
+            self.assertEqual(result['ncpus'], 4)
 
     def test_failure_or_source_change_stops_consecutive_runs(self):
         for codes, fingerprints, hashes, count in (

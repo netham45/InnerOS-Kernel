@@ -55,8 +55,11 @@ class ThpOptIn(unittest.TestCase):
         help_text = subprocess.run([sys.executable, str(ROOT / 'core/build/kernel.py'), '--help'], capture_output=True, text=True).stdout
         self.assertIn('--thp', help_text)
         pack = (ROOT / 'core/build/pack.py').read_text()
-        self.assertIn("'-DLKL_PS5_MAP2M=1' in args.flags.read_text()", pack)
-        self.assertIn("'CONFIG_LKL_EXT_USER_THP=y' in args.config.read_text()", pack)
+        self.assertIn("flags = args.flags.read_text()", pack)
+        self.assertIn("config = args.config.read_text().splitlines()", pack)
+        self.assertIn("thp_core = '-DLKL_PS5_MAP2M=1' in flags", pack)
+        self.assertIn("thp_kernel = 'CONFIG_LKL_EXT_USER_THP=y' in config", pack)
+        self.assertIn("if thp_core != thp_kernel:", pack)
         self.assertIn('CORE_THP', (ROOT / 'core/build/build.py').read_text())
 
 

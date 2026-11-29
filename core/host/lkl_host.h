@@ -147,7 +147,7 @@ void *lkl_host_curthread(void);
  * BSD parent / fork1 caller for endpoints.  NULL before init / after fini. */
 void *lkl_host_kproc(void);
 void *lkl_host_anchor_td(void);
-#if LKL_TARGET_ID == 2
+#if LKL_TARGET_FIXED_CPU_SET
 void lkl_target_ps5_cpu_policy(int game);
 #endif
 

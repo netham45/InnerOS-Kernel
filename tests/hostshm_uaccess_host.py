@@ -15,17 +15,14 @@ VRAM = (ROOT / 'kernel/drivers/gpu/drm/virtio/virtgpu_vram.c').read_text()
 UA = (ROOT / 'kernel/arch/lkl/kernel/ext_user/uaccess.c').read_text()
 
 
-def function(source, signature):
-    begin = source.index(signature)
-    open_brace = source.index('{', begin)
-    depth = 0
-    for end in range(open_brace, len(source)):
-        if source[end] == '{':
-            depth += 1
-        elif source[end] == '}':
-            depth -= 1
-            if depth == 0:
-                return source[begin:end + 1]
+def function(source, signature, start=0):
+    begin = source.index(signature, start)
+    # Kernel function bodies have unindented delimiters. Counting braces
+    # would also count both branches of unpreprocessed #if statements.
+    open_brace = source.index('\n{\n', begin)
+    end = source.find('\n}\n', open_brace)
+    if end >= 0:
+        return source[begin:end + 2]
     raise ValueError('unclosed function: ' + signature)
 
 
@@ -47,22 +44,27 @@ def main():
     sources.append(function(VRAM, 'bool lkl_virtgpu_blob_vma('))
     sources.append(function(HOST, 'static int hostshm_call('))
     sources.append(function(HOST, 'int lkl_hostshm_window_kaddr('))
-    sources.append(function(UA, 'static bool lkl_ext_user_window_resolve('))
-    sources.append(function(UA, 'static struct page *lkl_ext_user_walk_page('))
+    sources.append(function(UA, '#ifdef CONFIG_LKL_SMP\nstatic bool lkl_ext_user_window_resolve('))
+    walk_src = function(UA, 'static struct page *lkl_ext_user_walk_page(')
+    sources.append(walk_src)
     map_page = function(UA, 'static int __lkl_ext_user_map_page(')
-    cache = function(UA, 'static void *lkl_ext_user_cached_address(')
+    cache_name = 'static void *lkl_ext_user_cached_address('
+    smp_cache = function(UA, cache_name)
+    up_cache = function(UA, cache_name, UA.index(cache_name) + len(smp_cache))
     unmap = function(UA, 'static void lkl_ext_user_unmap_page(')
     # These wiring assertions supplement the extracted executable test: the
     # full kernel map/fault path cannot be linked against host pthread stubs.
     assert 'handle_mm_fault(vma' in map_page
     assert 'lkl_hostshm_user_wait(vma)' in map_page
     assert 'mapped->pin.owner' in map_page and 'mapped->pin.owner' in unmap
-    assert 'if (mapped->pin.owner)' in cache and 'return (char *)mapped->address' in cache
+    for cache in (smp_cache, up_cache):
+        assert 'if (mapped->pin.owner)' in cache and 'return (char *)mapped->address' in cache
     assert 'false, mapped))' in UA, 'futex must continue refusing PFNMAP'
-    assert map_page.count('lkl_ext_user_window_resolve(mapped, write, atomic)') == 2, 'resolve after both PTE walks'
-    assert map_page.index('lkl_ext_user_window_resolve(mapped, write, atomic)') < map_page.index('handle_mm_fault(vma'), 'resolve before any fault-in'
+    for args in ('mapped, write, atomic', 'mm, address, mapped, write, atomic'):
+        resolve = f'lkl_ext_user_window_resolve({args})'
+        assert map_page.count(resolve) == 2, 'resolve after both PTE walks'
+        assert map_page.index(resolve) < map_page.index('handle_mm_fault(vma'), 'resolve before any fault-in'
     assert 'LKL_WINDOW_PIN' in unmap and 'lkl_hostshm_user_unpin(&mapped->pin)' in unmap
-    walk_src = function(UA, 'static struct page *lkl_ext_user_walk_page(')
     assert walk_src.index('lkl_virtgpu_blob_vma(vma)') > walk_src.index('lkl_hostshm_user_pin(') and 'copy && !execute' in walk_src[walk_src.index('lkl_hostshm_user_pin('):]
     with tempfile.TemporaryDirectory() as temp:
         tmp = Path(temp)
