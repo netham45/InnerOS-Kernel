@@ -10,6 +10,7 @@ import tempfile
 from elf import ELF
 from layout import layout
 from publication import check_open, seal
+from kallsyms import rebase as rebase_kallsyms
 
 
 def symbols(elf):
@@ -98,6 +99,8 @@ def main():
     if args.elf.parent.resolve() != args.output.parent.resolve():
         check_open(args.elf.parent)
     elf = ELF(args.elf)
+    if rebase_kallsyms(args.elf, elf):
+        elf = ELF(args.elf)
     relocs = list(elf.relocations())
     if any(kind != 8 or symbol for offset, kind, symbol, addend in relocs):
         raise SystemExit('non-RELATIVE relocation in final ELF')

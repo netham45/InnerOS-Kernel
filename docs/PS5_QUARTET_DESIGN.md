@@ -34,6 +34,15 @@ Sony's `pmap_remove` one-group fast path tests PTE0 & (V|b52|b54), so a V=0 hole
 
 ## 4. Linux side (`CONFIG_LKL_EXT_USER_QUARTET`)
 
+Hosted kernel `vmalloc` aliases obey the same 16 KiB physical-contiguity
+constraint as projected user pages. In SMP builds the generic dynamic per-CPU
+allocator normally maps individual 4 KiB pages, which the PS5 alias mapper
+cannot represent. The LKL PS5 quartet build instead starts with 16 KiB-aligned
+per-CPU units and populates/reclaims whole 16 KiB, order-2 backed granules
+(`kernel/arch/lkl/kernel/smp.c`, `kernel/mm/percpu-vm.c`). The FreeBSD build
+retains 4 KiB units and pages; UP uses the direct-map per-CPU allocator. This
+fix is source-level until the next CI build and console run confirm it.
+
 Phases 1 and 2 are implemented as a default-off clean cutover:
 
 1. **Projection (K1).** `LKL_EXT_USER_PROJECT_GRANULE` is 16 KiB with the option and 4 KiB otherwise; attach accepts exactly that value.  A quartet fault

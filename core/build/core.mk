@@ -182,7 +182,7 @@ $(CORE_BUILD)/lkl-core.elf: $(CORE_OBJECTS) $(CORE_KERNEL_BUILD)/kernel/lkl.o $(
 		-z notext -z noexecstack -T $(CORE_LDS) -Map $(CORE_BUILD)/lkl-core.map \
 		-o $@ $(CORE_OBJECTS) $(CORE_KERNEL_BUILD)/kernel/lkl.o
 
-$(CORE_BUILD)/lkl-core.bin: $(CORE_BUILD)/lkl-core.elf $(CORE_BUILD)/source-inputs.json core/build/pack.py core/build/elf.py core/build/layout.py core/build/bundle.py core/build/provenance.py core/build/includes.py core/build/publication.py $(wildcard core/include/*.h)
+$(CORE_BUILD)/lkl-core.bin: $(CORE_BUILD)/lkl-core.elf $(CORE_BUILD)/source-inputs.json core/build/pack.py core/build/kallsyms.py core/build/elf.py core/build/layout.py core/build/bundle.py core/build/provenance.py core/build/includes.py core/build/publication.py $(wildcard core/include/*.h)
 	CORE_CC=$(CORE_CC) LKL_TARGET=$(LKL_TARGET) python3 core/build/pack.py $< $@ --objcopy $(CORE_OBJCOPY) --ld $(CORE_LD) --core-test $(LKL_CORE_TEST) \
 		--source-input $(CORE_BUILD)/source-inputs.json --config $(CORE_KERNEL_BUILD)/kernel/.config --flags $(CORE_BUILD)/.flags --version='$(CORE_VERSION)' $(CORE_PS5_PACK)
 

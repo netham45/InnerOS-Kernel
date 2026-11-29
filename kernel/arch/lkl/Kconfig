@@ -37,6 +37,7 @@ config LKL_SMP
 	select GENERIC_SMP_IDLE_THREAD
 	select ARCH_USE_QUEUED_RWLOCKS
 	select HAVE_SETUP_PER_CPU_AREA if LKL_EXT_USER_QUARTET
+	select NEED_PER_CPU_EMBED_FIRST_CHUNK if LKL_EXT_USER_QUARTET
 	help
 	  Allow multiple Linux CPUs to run on host threads. The number of
 	  CPUs brought online is set by the lkl_ncpus= boot parameter.
