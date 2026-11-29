@@ -376,15 +376,33 @@ got:
 	}
 	if (blocked && ret > 0) {
 		struct lkl_cpu_account *acct = lkl_cpu_stats(cpu);
+		u64 cycles = lkl_cpu_acct_tsc() - wait_start;
+		unsigned int kind = requested >= 0;
 
 		acct->holds.waits++;
-		acct->holds.wait_tsc += lkl_cpu_acct_tsc() - wait_start;
+		acct->holds.wait_tsc += cycles;
+		acct->wait_kind_n[kind]++;
+		acct->wait_kind_tsc[kind] += cycles;
 	}
 	__cpu_try_get_unlock(ret, 1);
 	if (ret > 0 && cpu->count == 1)
 		lkl_cpu_enter(cpu);
 
 	return ret;
+}
+
+/* Cumulative totals; a moving snapshot may pair a count with an adjacent
+ * cycle update, as do the existing lease snapshots. */
+void lkl_cpu_wait_kind_snapshot(u64 n[2], u64 tsc[2])
+{
+	unsigned int cpu, kind;
+
+	n[0] = n[1] = tsc[0] = tsc[1] = 0;
+	for (cpu = 0; cpu < lkl_ncpus(); cpu++)
+		for (kind = 0; kind < 2; kind++) {
+			n[kind] += READ_ONCE(cpu_accounts[cpu].wait_kind_n[kind]);
+			tsc[kind] += READ_ONCE(cpu_accounts[cpu].wait_kind_tsc[kind]);
+		}
 }
 
 static void lkl_cpu_release_control(void)

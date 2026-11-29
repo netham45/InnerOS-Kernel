@@ -38,6 +38,7 @@
 #include <uapi/linux/fcntl.h>
 #include <asm/host_bridge.h>
 #include <asm/hostshm.h>
+#include <asm/page-mmu.h>
 #include "hostshm_policy.h"
 
 #define HOSTSHM_MAGIC 0x4c4b4c53
@@ -166,6 +167,16 @@ bool lkl_hostshm_pfn_window(unsigned long pfn)
 
 	if (pfn >= (LKL_GPU_REGION_BASE >> PAGE_SHIFT) && pfn < ((LKL_GPU_REGION_BASE + LKL_GPU_REGION_SPAN) >> PAGE_SHIFT))
 		return true;		/* the virtio-gpu host-visible region: the core knows which of it is mapped */
+	/*
+	 * The indexed host windows are outside LKL RAM. Ordinary RAM pages
+	 * dominate native quartet faults; looking each one up in the shared
+	 * RB tree takes hostshm_lock under the PTE lock (once for each present
+	 * granule slot) and serializes independent CPUs. GPU PFNs above retain
+	 * their existing priority over the RAM check.
+	 */
+	if (pfn >= (memory_start >> PAGE_SHIFT) &&
+	    pfn < (memory_end >> PAGE_SHIFT))
+		return false;
 	spin_lock_irqsave(&hostshm_lock, flags);
 	a = area_find(pfn);
 	found = a && !READ_ONCE(a->hs->revoked);

@@ -443,6 +443,7 @@ static int lkl_kernel_lookup_quartet(struct mm_struct *mm,
 		unsigned long slot = base + i * PAGE_SIZE;
 		struct vm_area_struct *vma;
 		unsigned long pfn, physical, candidate;
+		bool slot_window;
 		pte_t pte = ptep_get(ptep + i);
 
 		if (!pte_present(pte))
@@ -463,9 +464,10 @@ static int lkl_kernel_lookup_quartet(struct mm_struct *mm,
 		 * path, and holds no struct page reference.  A granule that mixes
 		 * window and RAM pages cannot be one native owner.
 		 */
+		slot_window = lkl_hostshm_pfn_window(pfn);
 		if (present == 1)
-			window = lkl_hostshm_pfn_window(pfn);
-		if (lkl_hostshm_pfn_window(pfn) != window) {
+			window = slot_window;
+		if (slot_window != window) {
 			lkl_quartet_note_lookup(9, i, pfn, vma->vm_flags);
 			error = -ERANGE;
 			break;

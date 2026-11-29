@@ -109,7 +109,7 @@ ft_op_munmap(void *addr, unsigned long size)
 
 #ifdef LKL_SMP
 #if LKL_TARGET_SMP_SPIN_SLEEP
-static unsigned long long spin_waits, spin_unsafe, spin_max_tsc;
+static unsigned long long spin_waits, spin_unsafe, spin_max_tsc, spin_total_tsc;
 
 void
 lkl_target_spin_wait_stats(unsigned long long *waits, unsigned long long *unsafe,
@@ -118,6 +118,12 @@ lkl_target_spin_wait_stats(unsigned long long *waits, unsigned long long *unsafe
     *waits = __atomic_load_n(&spin_waits, __ATOMIC_RELAXED);
     *unsafe = __atomic_load_n(&spin_unsafe, __ATOMIC_RELAXED);
     *max_tsc = __atomic_load_n(&spin_max_tsc, __ATOMIC_RELAXED);
+}
+
+unsigned long long
+lkl_target_spin_wait_cycles(void)
+{
+    return __atomic_load_n(&spin_total_tsc, __ATOMIC_RELAXED);
 }
 #endif
 
@@ -139,6 +145,7 @@ host_op_thread_yield(void)
     (void)HK(_sleep)(&start, NULL, 0, "lklsmp", 4294967ll, 0, 0);
     elapsed = __builtin_ia32_rdtsc() - start;
     __atomic_add_fetch(&spin_waits, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&spin_total_tsc, elapsed, __ATOMIC_RELAXED);
     max = __atomic_load_n(&spin_max_tsc, __ATOMIC_RELAXED);
     while (elapsed > max && !__atomic_compare_exchange_n(&spin_max_tsc, &max, elapsed, 1,
                                                          __ATOMIC_RELAXED, __ATOMIC_RELAXED))

@@ -40,6 +40,7 @@ static const char *const cc_name[CC_N] = { "kthread-irq", "kthread-task", "fork1
 
 static struct cpu_cls {
     unsigned long long seen, inside, applied, refused, toofew, gate, cls, nomask, outside, last_errno, last_req, last_cur, cur_or, cur_and;
+    unsigned long long eligible_or, eligible_and, eligible_unknown;
 } cpu_c[CC_N];
 
 static int (*cpuset_set_fn)(int tid, void *mask);
@@ -104,6 +105,15 @@ cpu_hook(int role, void *td, const char *name)
     CPU_ST(k->last_cur, cur);
     (void)__atomic_fetch_or(&k->cur_or, cur, __ATOMIC_RELAXED);
     (void)__atomic_fetch_and(&k->cur_and, cur, __ATOMIC_RELAXED);
+    elig = cpu_gate_eligible(td);
+    if (elig) {
+        const unsigned long long effective = cur & elig & LKL_TARGET_GAME_CORES_MASK;
+
+        (void)__atomic_fetch_or(&k->eligible_or, effective, __ATOMIC_RELAXED);
+        (void)__atomic_fetch_and(&k->eligible_and, effective, __ATOMIC_RELAXED);
+    } else {
+        CPU_ADD(k->eligible_unknown);
+    }
     if (role != LKL_CPU_ROLE_KTHREAD) {          /* an endpoint: the set it inherited from its creator, read only */
         if ((cur & ~(unsigned long long)LKL_TARGET_GAME_CORES_MASK) == 0)
             CPU_ADD(k->inside);
@@ -117,7 +127,6 @@ cpu_hook(int role, void *td, const char *name)
         CPU_ADD(k->inside);
         return 0;
     }
-    elig = cpu_gate_eligible(td);
     if (elig == 0) {
         CPU_ADD(k->cls);                         /* a CPU-mode class the gate model does not cover: never narrow it blind */
         return -1;
@@ -152,8 +161,10 @@ cpu_bind_text(unsigned long long text_base)
 {
     unsigned i;
 
-    for (i = 0; i < CC_N; i++)
+    for (i = 0; i < CC_N; i++) {
         cpu_c[i].cur_and = ~0ull;
+        cpu_c[i].eligible_and = ~0ull;
+    }
     /* Bound like every other raw entry: the address is only stored in a function pointer and called, the kernel text is never read (ps5_text_noread_guard.py). */
     cpuset_set_fn = (int (*)(int, void *))(unsigned long)(text_base + PS5_CPUSET_SETTHREAD_RAW);
 #ifdef PS5_PRI_HOST
@@ -186,6 +197,10 @@ cpu_dump(void)
                    LU(__atomic_load_n(&k->nomask, __ATOMIC_RELAXED)), LU(__atomic_load_n(&k->outside, __ATOMIC_RELAXED)),
                    LU(__atomic_load_n(&k->last_errno, __ATOMIC_RELAXED)), LU(__atomic_load_n(&k->last_req, __ATOMIC_RELAXED)), LU(__atomic_load_n(&k->last_cur, __ATOMIC_RELAXED)),
                    LU(__atomic_load_n(&k->cur_or, __ATOMIC_RELAXED)), LU(__atomic_load_n(&k->cur_and, __ATOMIC_RELAXED)));
+        lkl_printf("ps5: stats: cpu-game eligible %s or=%llx and=%llx unknown=%llu (game cpuset & CPU-mode gate model)\n",
+                   cc_name[i], LU(__atomic_load_n(&k->eligible_or, __ATOMIC_RELAXED)),
+                   LU(__atomic_load_n(&k->eligible_and, __ATOMIC_RELAXED)),
+                   LU(__atomic_load_n(&k->eligible_unknown, __ATOMIC_RELAXED)));
     }
 }
 

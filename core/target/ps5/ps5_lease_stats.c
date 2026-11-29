@@ -32,6 +32,8 @@ extern int lkl_cpu_acct_longholds_snapshot(struct k_longholds *out);
 extern void lkl_target_spin_wait_stats(unsigned long long *, unsigned long long *, unsigned long long *);
 extern lkl_u64 lkl_core_lease_watchdog_trips(void);
 extern lkl_u64 lkl_thread_borrowed_schedule_refusals(void);
+extern unsigned long long lkl_target_spin_wait_cycles(void);
+extern void lkl_cpu_wait_kind_snapshot(lkl_u64 n[2], lkl_u64 tsc[2]);
 
 static void lease_token_stats(void)
 {
@@ -41,8 +43,16 @@ static void lease_token_stats(void)
 
     lkl_target_spin_wait_stats(&spin, &unsafe, &max);
     lkl_printf("ps5: lease: native spin waits=%llu unsafe=%llu max_tsc=%llu\n", spin, unsafe, max);
+    lkl_printf("ps5: lease: native spin total_tsc=%llu\n", lkl_target_spin_wait_cycles());
     lkl_printf("ps5: lease: watchdog_trips=%llu borrowed_schedule_refusals=%llu\n",
                LU(lkl_core_lease_watchdog_trips()), LU(lkl_thread_borrowed_schedule_refusals()));
+    {
+        lkl_u64 n[2], tsc[2];
+
+        lkl_cpu_wait_kind_snapshot(n, tsc);
+        lkl_printf("ps5: lease: wait-kind any=%llu/%llu targeted=%llu/%llu (waited gets/cycles)\n",
+                   LU(n[0]), LU(tsc[0]), LU(n[1]), LU(tsc[1]));
+    }
     for (cpu = 0; cpu < ncpus; cpu++) {
         struct k_peek p;
 

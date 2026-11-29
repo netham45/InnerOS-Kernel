@@ -49,6 +49,9 @@ struct lkl_cpu_account {
 	u64 hold_cpu0, sl_cpu0, sl_run0;
 	u64 seg_start, hold_switches, idle_since, hold_end_tsc;
 	unsigned int slice_n, slice_dropped;
+	/* Waited acquisitions by queue: 0 any-token, 1 targeted. Only the
+	 * acquiring token's owner writes; snapshots read without cpu_lock. */
+	u64 wait_kind_n[2], wait_kind_tsc[2];
 	bool hold_sampled, sl_valid;
 	struct {
 		u64 dur, ip, a, b;
