@@ -55,6 +55,7 @@ struct lkl_keep {
     lkl_u32 booted;                 /* a BOOT claimed since INIT/RESET (K1); cleared by RESET */
     lkl_u32 host_up;                /* lkl_host_init() done (K1: between BOOT and teardown) */
     lkl_u32 prepared;               /* host_up was brought up by LKL_CTL_PREPARE (BOOT adopts it); cleared when the host layer is finalised */
+    volatile lkl_u32 guest_init_ready; /* BOOT passed lkl_init; PREPARE's host_up alone cannot call kernel snapshot helpers */
     lkl_u32 dev_up;                 /* lkl_dev_init() done */
     lkl_u32 net_up;                 /* lkl_net_init() done (host socket transport) */
     lkl_u32 proc_up;                /* lkl_proc_init() done (endpoint processes) */

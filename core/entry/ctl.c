@@ -137,6 +137,7 @@ static int init_locked(void *td, void *arg, unsigned cf)
             lkl_zero(&lkl_core_kabi, sizeof(lkl_core_kabi));
             return e;
         }
+        lkl_st32(&lkl_keep.guest_init_ready, 0);  /* a new INIT/soft re-arm must discard the previous guest's readiness */
         lkl_st32(&lkl_keep.state, LKL_STATE_BOOTING);
         lkl_st32(&lkl_keep.init_state, 2);
     }
