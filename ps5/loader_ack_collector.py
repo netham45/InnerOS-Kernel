@@ -44,11 +44,12 @@ def _durable_append(path, data, created):
 class AckCollector(threading.Thread):
     """Connect (bounded retries), acknowledge every marker, stop at PHASE3_RESULT, EOF, error or silence."""
 
-    def __init__(self, host, log_path, *, port=PORT, connect_window=120.0, connect_interval=2.0, silence=120.0):
+    def __init__(self, host, log_path, *, port=PORT, connect_window=120.0, connect_interval=2.0, silence=120.0, follow=False):
         super().__init__(daemon=True, name='loader-ack-collector')
         self.host, self.port = host, port
         self.log_path = Path(log_path)
         self.connect_window, self.connect_interval, self.silence = connect_window, connect_interval, silence
+        self.follow = follow   # keep reading after PHASE3_RESULT (the InnerOS manager keeps forwarding its log)
         self.markers = []
         self.ring_header = None
         self.ring_chunks = []     # (image offset, bytes) in arrival order
@@ -126,7 +127,8 @@ class AckCollector(threading.Thread):
                         continue
                     if not data:
                         self._log('EOF')
-                        self.outcome = 'eof'
+                        if self.outcome != 'result':
+                            self.outcome = 'eof'
                         return
                     pending += data
                     while b'\n' in pending:
@@ -140,6 +142,8 @@ class AckCollector(threading.Thread):
                             if found:
                                 self.loader_status, self.loader_pid = int(found[1]), int(found[2])
                             self.outcome = 'result'
+                            if self.follow:
+                                continue
                             return
                         ring = RING_RE.match(line)
                         if ring:
@@ -197,8 +201,9 @@ if __name__ == '__main__':
     parser.add_argument('--log', required=True, type=Path)
     parser.add_argument('--connect-window', type=float, default=120.0)
     parser.add_argument('--silence', type=float, default=120.0)
+    parser.add_argument('--follow', action='store_true', help='keep reading after PHASE3_RESULT')
     args = parser.parse_args()
-    collector = AckCollector(args.host, args.log, connect_window=args.connect_window, silence=args.silence)
+    collector = AckCollector(args.host, args.log, connect_window=args.connect_window, silence=args.silence, follow=args.follow)
     collector.start()
     collector.join()
     print(json.dumps(collector.summary(), sort_keys=True))
