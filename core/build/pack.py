@@ -13,6 +13,17 @@ from publication import check_open, seal
 from kallsyms import rebase as rebase_kallsyms
 
 
+def check_mm_diag_flags(kernel_flags, core_flags):
+    """Both halves compile asm/host_ops.h; a different diagnostic ABI cannot boot."""
+    def enabled(flags):
+        definitions = [flag for flag in flags.split()
+                       if flag == '-DLKL_MM_DIAG' or flag.startswith('-DLKL_MM_DIAG=')]
+        return bool(definitions) and definitions[-1] not in ('-DLKL_MM_DIAG=0',)
+
+    if enabled(kernel_flags) != enabled(core_flags):
+        raise SystemExit('kernel/blob mismatch: LKL_MM_DIAG must agree in KCFLAGS and PS5_EXTRA_CFLAGS')
+
+
 def symbols(elf):
     return {name: (value, size) for name, info, shndx, value, size in elf.symbols() if shndx}
 
@@ -131,6 +142,8 @@ def main():
     smp_core = any(flag == '-DLKL_SMP' or flag.startswith('-DLKL_SMP=') for flag in flags.split())
     if smp_core != smp_kernel:
         raise SystemExit('kernel/blob mismatch: CONFIG_LKL_SMP and the core -DLKL_SMP define must agree (make CORE_SMP=1)')
+    if is_ps5:
+        check_mm_diag_flags(args.config.with_name('.lkl-kcflags').read_text(), flags)
     # A profiling build (-DLKL_PROF_GROUPS=N, PS5) must really contain the profiler: the sampler group (16) needs core/target/ps5/ps5_prof.c in the link.  boot.c references it strongly, so a
     # missing file already fails the link; this names the cause (the m3bint10 blobs once shipped without it because core.mk lost the source entry).
     import re

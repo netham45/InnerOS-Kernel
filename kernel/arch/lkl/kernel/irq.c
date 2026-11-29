@@ -30,9 +30,18 @@
 /* Core profiling may update a token-local slot only while this thread owns it. */
 int lkl_mm_counter_cpu(void)
 {
-	if (!lkl_cpu_held_by_self())
+#ifdef CONFIG_LKL_SMP
+	struct thread_info *ti;
+
+	if (!lkl_smp_ops.thread_cur_slot || !lkl_cpu_held_by_self())
 		return -1;
-	return raw_smp_processor_id();
+	ti = current_thread_info();
+	if (!ti || READ_ONCE(ti->cpu) >= nr_cpu_ids)
+		return -1;
+	return READ_ONCE(ti->cpu);
+#else
+	return lkl_cpu_held_by_self() ? 0 : -1;
+#endif
 }
 EXPORT_SYMBOL(lkl_mm_counter_cpu);
 
@@ -56,12 +65,30 @@ static struct {
 	struct lkl_nap_site slots[LKL_NAP_SITE_SLOTS];
 	struct lkl_nap_site overflow;
 } ____cacheline_aligned_in_smp lkl_nap_sites[NR_CPUS];
+static struct lkl_nap_site lkl_nap_unowned;
 
 static void lkl_nap_site_record(unsigned int cpu, unsigned long caller, u64 cycles)
 {
 	struct lkl_nap_site *site = NULL;
 	unsigned int i, index = (caller >> 4) & (LKL_NAP_SITE_SLOTS - 1);
 
+	if (unlikely(!lkl_cpu_held_by_self())) {
+		u64 old;
+
+		if (cycles == ~0ULL) {
+			__atomic_fetch_add(&lkl_nap_unowned.unsafe, 1, __ATOMIC_RELAXED);
+			return;
+		}
+		__atomic_fetch_add(&lkl_nap_unowned.naps, 1, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&lkl_nap_unowned.cycles, cycles, __ATOMIC_RELAXED);
+		old = __atomic_load_n(&lkl_nap_unowned.max_cycles, __ATOMIC_RELAXED);
+		while (cycles > old &&
+		       !__atomic_compare_exchange_n(&lkl_nap_unowned.max_cycles,
+						    &old, cycles, false,
+						    __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+			;
+		return;
+	}
 	for (i = 0; i < LKL_NAP_SITE_SLOTS; i++) {
 		struct lkl_nap_site *candidate =
 			&lkl_nap_sites[cpu].slots[(index + i) & (LKL_NAP_SITE_SLOTS - 1)];
@@ -100,6 +127,12 @@ void lkl_cpu_relax_nap_sites(struct seq_file *m)
 				   READ_ONCE(site->naps), READ_ONCE(site->unsafe),
 				   READ_ONCE(site->cycles), READ_ONCE(site->max_cycles));
 		}
+	if (READ_ONCE(lkl_nap_unowned.naps) || READ_ONCE(lkl_nap_unowned.unsafe))
+		seq_printf(m, "nap_site cpu=unowned naps=%llu unsafe=%llu cycles=%llu max_cycles=%llu\n",
+			   READ_ONCE(lkl_nap_unowned.naps),
+			   READ_ONCE(lkl_nap_unowned.unsafe),
+			   READ_ONCE(lkl_nap_unowned.cycles),
+			   READ_ONCE(lkl_nap_unowned.max_cycles));
 }
 #endif
 
@@ -307,6 +340,8 @@ void lkl_cpu_relax_irq(void)
 	if (!ti)
 		return;
 	cpu = READ_ONCE(ti->cpu);
+	if (unlikely(cpu >= nr_cpu_ids))
+		return;
 	state = &irq_cpus[cpu];
 	/*
 	 * Linux CPUs are native FreeBSD threads: an equal-priority lock owner

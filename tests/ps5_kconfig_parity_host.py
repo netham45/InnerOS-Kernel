@@ -3,10 +3,15 @@
 turn the VT / framebuffer-console options off (B18 boot console on the scanout, text VTs with a getty: the first PS5 desktop run showed a hung blank VT1 because the PS5 fragment had
 `# CONFIG_VT_CONSOLE is not set`)."""
 from pathlib import Path
+import os
+import subprocess
+import sys
 import re
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'core/build'))
+from pack import check_mm_diag_flags
 
 
 def parse(path):
@@ -36,6 +41,19 @@ class KconfigParity(unittest.TestCase):
         for option in ('CONFIG_VT', 'CONFIG_VT_CONSOLE', 'CONFIG_FB', 'CONFIG_DRM_FBDEV_EMULATION', 'CONFIG_FRAMEBUFFER_CONSOLE', 'CONFIG_DRM_VIRTIO_GPU'):
             self.assertEqual(merged.get(option), 'y', option)
 
+
+    def test_mm_diag_release_flags_and_pack_mismatch(self):
+        recipe = ROOT / 'ps5/release/core.env'
+        for mode in ('0', '1'):
+            result = subprocess.check_output(
+                ['sh', '-c', f'. \"{recipe}\"; printf \"%s\\n%s\\n\" \"$KCFLAGS\" \"$PS5_EXTRA_CFLAGS\"'],
+                env=dict(os.environ, LKL_MM_DIAG=mode), text=True).splitlines()
+            kernel_on = '-DLKL_MM_DIAG=1' in result[0].split()
+            core_on = '-DLKL_MM_DIAG=1' in result[1].split()
+            self.assertEqual((kernel_on, core_on), (mode == '1', mode == '1'))
+            check_mm_diag_flags(*result)
+            with self.assertRaisesRegex(SystemExit, 'LKL_MM_DIAG'):
+                check_mm_diag_flags(result[0], '-DLKL_MM_DIAG=1' if mode == '0' else '')
 
 if __name__ == '__main__':
     unittest.main()

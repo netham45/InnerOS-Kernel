@@ -235,13 +235,18 @@ def release_model():
 
 
 def profile_model():
-    """Per-token totals sum; max and per-fork range/slot totals do not."""
+    """A dropped token uses the atomic overflow slot, still in every snapshot."""
     cpu = [dict(faults=3, max_cycles=100, forks=2, slots=8),
            dict(faults=5, max_cycles=70, forks=1, slots=12)]
-    assert sum(slot['faults'] for slot in cpu) == 8
-    assert max(slot['max_cycles'] for slot in cpu) == 100
-    assert sum(slot['forks'] for slot in cpu) == 3
-    assert sum(slot['slots'] for slot in cpu) == 20
+    overflow = dict(faults=0, max_cycles=0, forks=0, slots=0)
+    token = 0
+    cpu[token]['faults'] += 1
+    token = None  # end_acct clears thread_cur_slot before release/tail accounting
+    (overflow if token is None else cpu[token])['faults'] += 1
+    assert sum(slot['faults'] for slot in (*cpu, overflow)) == 10
+    assert max(slot['max_cycles'] for slot in (*cpu, overflow)) == 100
+    assert sum(slot['forks'] for slot in (*cpu, overflow)) == 3
+    assert sum(slot['slots'] for slot in (*cpu, overflow)) == 20
     return True
 
 

@@ -182,9 +182,9 @@ static int lkl_kernel_invalidate_start(struct mmu_notifier *notifier,
 	if (!mmu_notifier_range_blockable(range))
 		return -EAGAIN;
 #if defined(LKL_MM_DIAG) && LKL_MM_DIAG
-	lkl_mm_diag[raw_smp_processor_id()].strict_starts++;
+	LKL_DIAG_ADD(strict_starts, 1);
 	if (range->flags & LKL_EXT_USER_FORK_INVALIDATION)
-		lkl_mm_diag[raw_smp_processor_id()].fork_starts++;
+		LKL_DIAG_ADD(fork_starts, 1);
 #endif
 	atomic64_inc(&context->uaccess_generation);
 	mutex_lock(&context->projection_lock);
@@ -199,11 +199,10 @@ static int lkl_kernel_invalidate_start(struct mmu_notifier *notifier,
 #if defined(LKL_MM_DIAG) && LKL_MM_DIAG
 		if (range->flags & LKL_EXT_USER_FORK_INVALIDATION) {
 			struct lkl_kernel_projector *projector;
-			struct lkl_mm_diag_cpu *diag = &lkl_mm_diag[raw_smp_processor_id()];
 
 			list_for_each_entry(projector, &context->projectors, link) {
-				diag->fork_unmap_ops++;
-				diag->fork_unmap_slots += op.length / PAGE_SIZE;
+				LKL_DIAG_ADD(fork_unmap_ops, 1);
+				LKL_DIAG_ADD(fork_unmap_slots, op.length / PAGE_SIZE);
 			}
 		}
 #endif

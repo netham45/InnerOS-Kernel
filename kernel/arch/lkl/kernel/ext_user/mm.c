@@ -140,12 +140,39 @@ static inline u64 lkl_mm_profile_read(const u64 *counter)
 static atomic_long_t lkl_kernel_map2m_capable_attaches;
 #endif
 
+/* The native caller may have released its lease and cleared thread_cur_slot.
+ * Only a holder writes a token-local slot; detached callers use atomic overflow.
+ */
+static unsigned int lkl_mm_stats_slot(void)
+{
+#ifdef CONFIG_LKL_SMP
+	struct thread_info *ti;
+
+	if (!lkl_smp_ops.thread_cur_slot)
+		return NR_CPUS;
+	ti = current_thread_info();
+	if (!ti || !lkl_cpu_held_by_self() || READ_ONCE(ti->cpu) >= nr_cpu_ids)
+		return NR_CPUS;
+	return READ_ONCE(ti->cpu);
+#else
+	return 0;
+#endif
+}
+
 #if defined(LKL_MM_DIAG) && LKL_MM_DIAG
 static struct lkl_mm_diag_cpu {
 	u64 fork_starts, fork_unmap_ops, fork_unmap_slots;
 	u64 fork_protect_ops, fork_protect_slots;
 	u64 projection_only_faults, strict_starts, relaxed_starts, busy_waits;
-} ____cacheline_aligned_in_smp lkl_mm_diag[NR_CPUS];
+} ____cacheline_aligned_in_smp lkl_mm_diag[NR_CPUS + 1];
+#define LKL_DIAG_ADD(field, delta) do {				\
+	unsigned int slot = lkl_mm_stats_slot();			\
+	u64 *counter = &lkl_mm_diag[slot].field;			\
+	if (slot == NR_CPUS)					\
+		__atomic_fetch_add(counter, (delta), __ATOMIC_RELAXED);	\
+	else							\
+		*counter += (delta);				\
+} while (0)
 #endif
 
 #include "mm_projection.inc"

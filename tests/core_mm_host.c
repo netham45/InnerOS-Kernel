@@ -26,6 +26,7 @@
 
 #include "lkl_host.h"
 #include "lkl_mm.h"
+#include "lkl_mm_counter.h"
 
 static int g_checks, g_fail;
 #define CHECK(cond) do { g_checks++; if (!(cond)) { g_fail++; \

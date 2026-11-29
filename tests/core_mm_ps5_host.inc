@@ -2680,9 +2680,13 @@ static void test_ptpool(void)
         mock_counter_cpu = 1;
         ps5_mm_stat_edit(3, 4);
         mock_counter_cpu = -1;
+        CHECK(lkl_mm_counter_slot() == LKL_MM_COUNTER_CPUS);
         ps5_mm_stat_edit(5, 6);
         ps5_mm_stats(&after);
         CHECK(after.pte_edits == before.pte_edits + 10 && after.invalidates == before.invalidates + 11);
+        mock_counter_cpu = LKL_MM_COUNTER_CPUS + 1;
+        CHECK(lkl_mm_counter_slot() == LKL_MM_COUNTER_CPUS);
+        mock_counter_cpu = -1;
     }
     /* the floor: free - need must stay >= PS5_PTPOOL_FLOOR; need 0 never walks */
     pool_setup(2000, PS5_PTPOOL_FLOOR + 5);

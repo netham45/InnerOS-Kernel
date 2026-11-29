@@ -52,7 +52,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/lkl-core
-          key: lkl-core-${{ runner.arch }}-${{ hashFiles('kernel/.upstream', 'kernel/.delete', 'kernel/**', 'config/*', 'ps5/release/core.env', 'ps5/env/Containerfile', 'ps5/env/env.lock.json') }}
+          key: lkl-core-${{ runner.arch }}-${{ hashFiles('kernel/.upstream', 'kernel/.delete', 'kernel/**', 'config/*', 'ps5/release/core.env', 'ps5/env/Containerfile', 'ps5/env/env.lock.json') }}${{ github.ref_name == 'v0.1.16' && '-mm-diag' || '' }}
       - name: Build the release blob in the pinned image
         run: |
           image=$(python3 -c 'import json; print("localhost/" + json.load(open("ps5/env/env.lock.json"))["image"] + ":latest")')
@@ -60,6 +60,10 @@ jobs:
           source="$RUNNER_TEMP/lkl-upstream"
           cache="$HOME/.cache/lkl-core"
           mkdir -p "$cache"
+          extra=()
+          if [[ "$GITHUB_REF_NAME" == v0.1.16 ]]; then
+            extra+=(--env LKL_MM_DIAG=1)
+          fi
           # Invoke the recipe inside the image even when the runner has a complete native toolchain.
           # No SDK is needed for the core, so do not use the SDK-dependent ps5/env/run execution path.
           podman run --rm --userns=keep-id \
@@ -69,6 +73,7 @@ jobs:
             --env "LKL_SOURCE=$source" --env "CORE_KERNEL_CACHE=$cache/kernel-v1" \
             --env "CORE_BUILD_IMAGE_ID=$image_id" --env "CORE_BUILD_IMAGE_NAME=$image" \
             --env GIT_OPTIONAL_LOCKS=0 \
+            "${extra[@]}" \
             "$image_id" ps5/release/build-core.sh inneros-ci
       - name: Validate the built blob and stage its sealed ABI
         run: |
@@ -110,4 +115,10 @@ jobs:
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes -- "$GITHUB_REF_NAME" release/*
+        run: |
+          notes=()
+          if [[ "$GITHUB_REF_NAME" == v0.1.16 ]]; then
+            notes+=(--notes 'LKL_MM_DIAG=1 diagnostics build')
+          fi
+          gh release create --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            "${notes[@]}" -- "$GITHUB_REF_NAME" release/*

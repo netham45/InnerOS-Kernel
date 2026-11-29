@@ -15,21 +15,37 @@ static atomic_long_t lkl_kernel_map_refused;	/* MAP ops the core refused (answer
 static struct lkl_fault_cpu_stats {
 	struct lkl_ext_user_fault_profile profile;
 	u64 pq[6][5];
-} ____cacheline_aligned_in_smp lkl_fault_cpu[NR_CPUS];
-#define LKL_FAULT_ADD(field, delta) \
-	(lkl_fault_cpu[raw_smp_processor_id()].profile.field += (delta))
+} ____cacheline_aligned_in_smp lkl_fault_cpu[NR_CPUS + 1];
+#define LKL_FAULT_ADD(field, delta) do {				\
+	unsigned int slot = lkl_mm_stats_slot();			\
+	u64 *counter = &lkl_fault_cpu[slot].profile.field;		\
+	if (slot == NR_CPUS)					\
+		__atomic_fetch_add(counter, (delta), __ATOMIC_RELAXED);	\
+	else							\
+		*counter += (delta);				\
+} while (0)
 #define LKL_FAULT_READ(field) ({				\
 	u64 sum = 0;					\
 	unsigned int cpu;				\
-	for (cpu = 0; cpu < nr_cpu_ids; cpu++)		\
+	for (cpu = 0; cpu <= NR_CPUS; cpu++)		\
 		sum += READ_ONCE(lkl_fault_cpu[cpu].profile.field); \
 	sum;						\
 })
 static void lkl_kernel_fault_max(u64 cycles)
 {
-	u64 *counter = &lkl_fault_cpu[raw_smp_processor_id()].profile.max_lease_cycles;
+	unsigned int slot = lkl_mm_stats_slot();
+	u64 *counter = &lkl_fault_cpu[slot].profile.max_lease_cycles;
 
-	*counter = max(*counter, cycles);
+	if (slot == NR_CPUS) {
+		u64 old = __atomic_load_n(counter, __ATOMIC_RELAXED);
+
+		while (cycles > old &&
+		       !__atomic_compare_exchange_n(counter, &old, cycles, false,
+						    __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+			;
+	} else {
+		*counter = max(*counter, cycles);
+	}
 }
 #else
 static struct lkl_ext_user_fault_profile lkl_kernel_fault_profile;
@@ -50,7 +66,7 @@ static u64 lkl_pq_read(unsigned int c, unsigned int field)
 	u64 sum = 0;
 	unsigned int cpu;
 
-	for (cpu = 0; cpu < nr_cpu_ids; cpu++)
+	for (cpu = 0; cpu <= NR_CPUS; cpu++)
 		sum += READ_ONCE(lkl_fault_cpu[cpu].pq[c][field]);
 	return sum;
 #else
@@ -818,7 +834,7 @@ static int lkl_quartet_show(struct seq_file *m, void *v)
 		struct lkl_mm_diag_cpu sum = {};
 		unsigned int cpu;
 
-		for (cpu = 0; cpu < nr_cpu_ids; cpu++) {
+		for (cpu = 0; cpu <= NR_CPUS; cpu++) {
 			const struct lkl_mm_diag_cpu *d = &lkl_mm_diag[cpu];
 
 			sum.fork_starts += READ_ONCE(d->fork_starts);
@@ -966,16 +982,27 @@ retry_after_split:
 				if (!error) {
 					struct vm_area_struct *cvma = vma_lookup(mm, address);
 #ifdef CONFIG_LKL_SMP
-					u64 *c = lkl_fault_cpu[raw_smp_processor_id()].pq[cvma ? lkl_kernel_fault_class(cvma) : 5];
+					unsigned int slot = lkl_mm_stats_slot();
+					u64 *c = lkl_fault_cpu[slot].pq[cvma ? lkl_kernel_fault_class(cvma) : 5];
 #else
 					u64 *c = lkl_kernel_pq_cost[cvma ? lkl_kernel_fault_class(cvma) : 5];
 #endif
-
-					c[0]++;
-					c[1] += t_lock1 - t_lock0;
-					c[2] += t_flush - t_lock1;
-					c[3] += t_lookup - t_flush;
-					c[4] += lkl_cpu_acct_tsc() - t_lookup;
+#ifdef CONFIG_LKL_SMP
+					if (slot == NR_CPUS) {
+						__atomic_fetch_add(&c[0], 1, __ATOMIC_RELAXED);
+						__atomic_fetch_add(&c[1], t_lock1 - t_lock0, __ATOMIC_RELAXED);
+						__atomic_fetch_add(&c[2], t_flush - t_lock1, __ATOMIC_RELAXED);
+						__atomic_fetch_add(&c[3], t_lookup - t_flush, __ATOMIC_RELAXED);
+						__atomic_fetch_add(&c[4], lkl_cpu_acct_tsc() - t_lookup, __ATOMIC_RELAXED);
+					} else
+#endif
+					{
+						c[0]++;
+						c[1] += t_lock1 - t_lock0;
+						c[2] += t_flush - t_lock1;
+						c[3] += t_lookup - t_flush;
+						c[4] += lkl_cpu_acct_tsc() - t_lookup;
+					}
 				}
 #ifdef CONFIG_LKL_EXT_USER_THP
 				if (op.kind == LKL_EXT_USER_PROJECT_MAP2M &&
@@ -1304,7 +1331,7 @@ retry:
 		if (!lkl_kernel_lookup(mm, address, !!(flags & FAULT_FLAG_WRITE),
 				       &existing, &pinned, NULL)) {
 			if (existing.prot & required)
-				lkl_mm_diag[raw_smp_processor_id()].projection_only_faults++;
+				LKL_DIAG_ADD(projection_only_faults, 1);
 			if (pinned)
 				put_page(pinned);
 		}
@@ -1406,7 +1433,7 @@ projected:
 	}
 	if (error == -EBUSY) {
 #if defined(LKL_MM_DIAG) && LKL_MM_DIAG
-		lkl_mm_diag[raw_smp_processor_id()].busy_waits++;
+		LKL_DIAG_ADD(busy_waits, 1);
 #endif
 		if (!lkl_kernel_wait_invalidation(mm->context.ext_user))
 			goto retry;
@@ -1671,7 +1698,7 @@ int lkl_ext_user_fault_profile_snapshot(struct lkl_ext_user_fault_profile *out)
 	out->project_calls = LKL_FAULT_READ(project_calls);
 	out->project_cycles = LKL_FAULT_READ(project_cycles);
 	out->max_lease_cycles = 0;
-	for (i = 0; i < nr_cpu_ids; i++)
+	for (i = 0; i <= NR_CPUS; i++)
 		out->max_lease_cycles = max(out->max_lease_cycles,
 			READ_ONCE(lkl_fault_cpu[i].profile.max_lease_cycles));
 	for (i = 0; i < ARRAY_SIZE(out->class_calls); i++) {
