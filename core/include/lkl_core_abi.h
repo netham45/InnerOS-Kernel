@@ -96,7 +96,8 @@ struct lkl_blob_header {
 
     lkl_u64 build_id[4];            /* opaque, informational */
     lkl_u64 booted_off;             /* offset of lkl_keep.booted (u32), read-only loader status before HOLD */
-    lkl_u64 reserved[7];            /* zero */
+    lkl_u64 fini_step_off;          /* offset of lkl_keep.fini_step (u32); poll image_base + offset during FINI, not just the log ring before FINI.  Nonzero means last step entered, not completion; see ps5_stage.c FINI_STEP. */
+    lkl_u64 reserved[6];            /* zero */
 };
 
 _Static_assert(sizeof(struct lkl_blob_header) % 8 == 0, "header is u64 aligned");

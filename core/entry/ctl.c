@@ -10,7 +10,9 @@
  *   - every entry counts itself in keep.inflight; LIFECYCLE reports the others;
  *   - RESET sets reset_active, then requires inflight == 1 (only itself); an
  *     entry that raced it sees reset_active and returns EBUSY;
- *   - INIT serialises on keep.stage_lock (EBUSY for a concurrent INIT).
+ *   - INIT serialises on keep.stage_lock (EBUSY for a concurrent INIT);
+ *   - BOOT/PREPARE and the PS5 FINI dispatcher share keep.boot_fini_gate:
+ *     FINI must not tear down the host while BOOT/PREPARE is still inside ctl.
  */
 #include "lkl_keep.h"
 #include "lkl_host.h"
@@ -531,11 +533,14 @@ ctl_ft_end(unsigned op, lkl_u64 t0)
 static int dispatch(void *td, unsigned op, void *arg, unsigned cf)
 {
     int e;
+    const int boot_gate = LKL_TARGET_BOOT_NEEDS_PREPARE && (op == LKL_CTL_BOOT || op == LKL_CTL_PREPARE);
 
     if (cf > LKL_CALL_KERNEL)
         return LKL_EINVAL;
     __atomic_add_fetch(&lkl_keep.inflight, 1, __ATOMIC_SEQ_CST);
     if (lkl_ld32(&lkl_keep.reset_active))
+        e = LKL_EBUSY;
+    else if (boot_gate && !lkl_cas32(&lkl_keep.boot_fini_gate, 0, 1))
         e = LKL_EBUSY;
     else {
         /* A control thread (the ioctl/syscall of lklctl) must not sleep unboundedly or unkillably on the CPU lease: bounded EBUSY / EINTR. */
@@ -549,6 +554,8 @@ static int dispatch(void *td, unsigned op, void *arg, unsigned cf)
         ctl_ft_end(op, ft0);
         if (mark)
             lkl_core_ctl_mark(0);
+        if (boot_gate)
+            lkl_st32(&lkl_keep.boot_fini_gate, 0);
     }
     __atomic_sub_fetch(&lkl_keep.inflight, 1, __ATOMIC_SEQ_CST);
     return e;

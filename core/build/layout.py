@@ -9,7 +9,7 @@ FIELDS = ('magic version size flags kimports_version kabi_version reserved0 '
           'image_size total_size align text_off text_size data_off data_size '
           'data_pristine_off bss_off bss_size reloc_off reloc_count ctl_entry_off '
           'kctl_entry_off boot_copyin relocated_base imports_off imports_size '
-          'kabi_off kabi_size log_off log_size build_id booted_off').split()
+          'kabi_off kabi_size log_off log_size build_id booted_off fini_step_off').split()
 CONSTANTS = ('LKL_BLOB_MAGIC LKL_CORE_ABI_VERSION LKL_KIMPORTS_VERSION '
              'LKL_KABI_VERSION LKL_BLOB_ALIGN LKL_TARGET_BLOB_ALIGN LKL_BLOB_F_CORE_TEST').split()
 
@@ -35,6 +35,7 @@ def layout(cc=None, include_dir=None):
     code += 'printf("sizeof_imports %zu\\n", sizeof(struct lkl_kimports));\n'
     code += 'printf("sizeof_kabi %zu\\n", sizeof(struct lkl_kabi));\n'
     code += 'printf("keep_booted_offset %zu\\n", offsetof(struct lkl_keep,booted));\n'
+    code += 'printf("keep_fini_step_offset %zu\\n", offsetof(struct lkl_keep,fini_step));\n'
     code += 'printf("header_size %zu\\n", sizeof(struct lkl_blob_header));\nreturn 0; }\n'
     with tempfile.TemporaryDirectory(prefix='lkl-layout-') as tmp:
         exe = str(Path(tmp) / 'layout')

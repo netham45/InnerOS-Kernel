@@ -602,12 +602,29 @@ static void test_init_refusal(void)
 static void test_fini(void)
 {
     struct lkl_ctl_state_args sa;
+    struct lkl_ctl_prepare_args pa = { .size = sizeof(pa) };
+    struct lkl_ctl_boot_args ba = { .size = sizeof(ba) };
 
     core_reset();
     kernel_reset();
     CHECK_EQ(run_stage(2), ST(2, 2, PS5_E_OK));
+    /* BOOT and PREPARE cannot enter while FINI owns the gate.  A BOOT still
+     * inside ctl must likewise make FINI refuse before its HALT/teardown. */
+    lkl_keep.boot_fini_gate = 2;
+    CHECK_EQ(lkl_blob_ctl(td, LKL_CTL_BOOT, &ba, LKL_CALL_KERNEL), LKL_EBUSY);
+    CHECK_EQ(lkl_blob_ctl(td, LKL_CTL_PREPARE, &pa, LKL_CALL_KERNEL), LKL_EBUSY);
+    CHECK_EQ(lkl_keep.boot_fini_gate, 2);
+    lkl_keep.boot_fini_gate = 1;
+    lkl_keep.booted = 1;
     uap[PS5_UAP_OP] = PS5_OP_FINI;
     uap[PS5_UAP_MAGIC] = 0;
+    CHECK_EQ(ps5_dispatch(&ctx, PS5_OP_FINI, td, uap), LKL_EBUSY);
+    CHECK_EQ(lkl_keep.fini_step, 18);
+    CHECK_EQ(lkl_keep.boot_fini_gate, 1);
+    CHECK_EQ(lkl_keep.state, LKL_STATE_BOOTING);
+    CHECK_EQ(ps5_sealed, 0);
+    lkl_keep.boot_fini_gate = 0;
+    lkl_keep.booted = 0;
     /* a live kthread: refused, nothing changes, the module stays enterable */
     lkl_keep.life[LKL_LIFE_KTHREAD] = 1;
     {
@@ -732,13 +749,14 @@ static void test_fini_halt(void)
     CHECK_EQ(ps5_sealed, 1);
     CHECK_EQ(lkl_keep.state, LKL_STATE_SEALED);
 
-    /* a BOOT that never finished: aborted through DEAD + drain by HALT, then sealed */
+    /* A BOOT that has not completed is refused BEFORE FINI's HALT/teardown. */
     fini_start();
     lkl_keep.state = LKL_STATE_BOOTING;
     lkl_keep.booted = 1;
     fake_halt_err = 0;
-    CHECK_EQ(ps5_dispatch(&ctx, PS5_OP_FINI, td, uap), LKL_EBUSY);    /* the fake leaves the state BOOTING with the claim taken: the seal refuses */
-    CHECK_EQ(fake_halt_boot_calls, 1);
+    CHECK_EQ(ps5_dispatch(&ctx, PS5_OP_FINI, td, uap), LKL_EBUSY);
+    CHECK_EQ(fake_halt_boot_calls, 0);
+    CHECK_EQ(lkl_keep.fini_step, 18);
     CHECK_EQ(ps5_sealed, 0);
 
     /* INIT done, BOOT never ran: no HALT at all, only the leaver wait and the seal */

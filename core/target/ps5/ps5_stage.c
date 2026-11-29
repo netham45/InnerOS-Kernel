@@ -784,6 +784,7 @@ int ps5_stage_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, cons
                    lkl_keep.init_why_str ? lkl_keep.init_why_str : "-");
         return finish(td, req, PS5_STAGE_BIND, PS5_E_DETAIL(PS5_E_INIT, e));
     }
+    __atomic_store_n(&lkl_keep.fini_step, 0, __ATOMIC_RELEASE);
     lkl_zero(&st, sizeof(st));
     st.size = sizeof(st);
     lkl_zero(&lc, sizeof(lc));
@@ -980,17 +981,24 @@ static int ps5_halt_finalise(void *td, unsigned timeout_ms)
  * Nothing is left that the kernel can call into the blob: no event handler, sysent hook, socket upcall or callout is ever registered outside the core's
  * counted registrations, and the core attaches no process vector in this flow (stage 2 only copies the runtime process's vector).  The one thread that
  * still runs blob text is this dispatch itself, which the loader's in-flight counters cover. */
-#ifdef LKL_SMP
+/* An observer reads header.fini_step_off + image base as an aligned u32 while
+ * syscall 504 is in flight.  Each value identifies the operation ENTERED, not
+ * one that returned; a stuck call needs no post-FINI ring readout.
+ * 1 dispatch; 2 STATE; 3 census; 4 ptpool; 5 HALT (if needed);
+ * 6 lifecycle precheck; 7 fdnet precheck; 8 exit unbind; 9 detach;
+ * 10 fdnet postcheck; 11 CFI routes; 12 leavers; 13 lifecycle seal;
+ * 14 ptpool end; 15 sealed/log; 16 result; 17 return; 18 BOOT/PREPARE busy.
+ */
+#define FINI_STEP(n) __atomic_store_n(&lkl_keep.fini_step, (n), __ATOMIC_RELEASE)
+
 static int fini_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, const ps5_u64 *uap)
-#else
-int ps5_fini_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, const ps5_u64 *uap)
-#endif
 {
     struct lkl_ctl_lifecycle_args lc;
     struct lkl_ctl_state_args st;
     int e;
 
     (void)op;
+    FINI_STEP(1);
     if (!kptr((ps5_u64)(unsigned long)td) || !kptr((ps5_u64)(unsigned long)ctx) || uap[PS5_UAP_OP] != PS5_OP_FINI)
         return 22;
     if (lkl_ld32(&lkl_keep.reloc_state) == 0) {
@@ -1003,14 +1011,18 @@ int ps5_fini_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, const
         set_result(td, PS5_FINI_RESULT, PS5_STATUS(PS5_CORE_STAGE_MAX, 0, 0, PS5_E_OK));
         return 0;
     }
+    FINI_STEP(2);
     lkl_zero(&st, sizeof(st));
     st.size = sizeof(st);
     e = lkl_blob_ctl(td, LKL_CTL_STATE, &st, LKL_CALL_KERNEL);
     if (e)
         return e;
+    FINI_STEP(3);
     PS5_CENSUS(td, "fini start");
+    FINI_STEP(4);
     ps5_ptpool_sample("fini start");
     if (ps5_halt_needed()) {
+        FINI_STEP(5);
         e = ps5_halt_finalise(td, PS5_FINI_HALT_MS);
         if (e) {
             lkl_printf("ps5: FINI: HALT failed errno %d (state %u): refused, retry allowed\n", e, lkl_ld32(&lkl_keep.state));
@@ -1023,6 +1035,7 @@ int ps5_fini_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, const
         struct lkl_ctl_lifecycle_args pre;
         const lkl_u32 ps = lkl_ld32(&lkl_keep.state);
 
+        FINI_STEP(6);
         lkl_zero(&pre, sizeof(pre));
         pre.size = sizeof(pre);
         e = lkl_blob_ctl(td, LKL_CTL_LIFECYCLE, &pre, LKL_CALL_KERNEL);
@@ -1039,6 +1052,7 @@ int ps5_fini_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, const
          * (BIND/ATTACH/ctl alive, FINI retryable), not a half-finalized one that refuses everything until the console reboots. */
         struct ps5_fdnet_stats pre_fs;
 
+        FINI_STEP(7);
         ps5_ad_fdnet_stats(&pre_fs);
         if (pre_fs.upcall_live != 0) {
             lkl_printf("ps5: FINI refused: %u socket upcall record(s) still armed (no layer holds them; stale_released=%u): nothing changed, the core stays usable\n", pre_fs.upcall_live, pre_fs.upcall_stale_released);
@@ -1047,6 +1061,7 @@ int ps5_fini_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, const
             return LKL_EBUSY;
         }
     }
+    FINI_STEP(8);
     e = ps5_exit_unbind(&ps5_saved_bases, PS5_EXIT_UNBIND_MS);    /* no thread may be in or enter the process_exit handler when the image is overwritten */
     if (e) {
         lkl_printf("ps5: FINI: the process_exit handler did not drain (errno %d): refused, retry allowed\n", e);
@@ -1058,6 +1073,7 @@ int ps5_fini_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, const
 #else
     ps5_fini_partial = 1;               /* from here a refusal leaves the core half-finalized: BIND/BOOT refuse until a FINI seals it */
 #endif
+    FINI_STEP(9);
     ps5_detach_run(td);                 /* the vector of this process points into the image: back to the native one first */
     {   /* no kernel callback may be routed into an image that is about to be overwritten, and none may be left pointing at a route that is gone */
         struct ps5_fdnet_stats fs;
@@ -1065,6 +1081,7 @@ int ps5_fini_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, const
 
         /* A socket buffer that is still armed holds the routed upcall thunk: with the route removed that thunk is the stock one, whose landing is Sony's stripped d_read stub (int3), so its next wake would
          * panic the kernel.  The core clears every upcall before HALT/teardown completes, so this only fires on a core bug: refuse with the routes kept (nothing sealed, FINI may be retried). */
+        FINI_STEP(10);
         ps5_ad_fdnet_stats(&fs);
         if (fs.upcall_live != 0) {
             lkl_printf("ps5: FINI: %u socket upcalls still armed: routes kept\n", fs.upcall_live);
@@ -1072,6 +1089,7 @@ int ps5_fini_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, const
             set_result(td, 0, PS5_STATUS(PS5_CORE_STAGE_MAX, 0, 0, PS5_E_DETAIL(PS5_E_FINI_ROUTES, 0x100u | (fs.upcall_live > 0xffu ? 0xffu : fs.upcall_live))));
             return LKL_EBUSY;
         }
+        FINI_STEP(11);
         left = ps5_cfi_remove_all(&ps5_saved_bases);
 
         if (left) {
@@ -1080,6 +1098,7 @@ int ps5_fini_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, const
             return LKL_EBUSY;
         }
     }
+    FINI_STEP(12);
     e = lkl_host_leavers_gone(PS5_FINI_LEAVE_MS);
     if (e) {
         lkl_printf("ps5: FINI: a core kernel thread has not left the blob text (errno %d): refused, retry allowed\n", e);
@@ -1089,6 +1108,7 @@ int ps5_fini_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, const
     lkl_zero(&lc, sizeof(lc));
     lc.size = sizeof(lc);
     lc.flags = LKL_LC_SEAL;
+    FINI_STEP(13);
     e = lkl_blob_ctl(td, LKL_CTL_LIFECYCLE, &lc, LKL_CALL_KERNEL);
     if (e == LKL_EBUSY) {
         lkl_printf("ps5: FINI refused: state=%u vec_proc=%u kthread=%u callout=%u upcall=%u in_blob=%u wired=%llu\n", lc.state,
@@ -1098,26 +1118,47 @@ int ps5_fini_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, const
     }
     if (e)
         return e;
+    FINI_STEP(14);
     ps5_ptpool_sample("fini end");
+    FINI_STEP(15);
 #ifdef LKL_SMP
     __atomic_store_n(&ps5_sealed, 1, __ATOMIC_RELEASE);
 #else
     ps5_sealed = 1;
 #endif
     lkl_printf("ps5: FINI ok (sealed)\n");
+    FINI_STEP(16);
     set_result(td, PS5_FINI_RESULT, PS5_STATUS(PS5_CORE_STAGE_MAX, 0, 0, PS5_E_OK));
+    FINI_STEP(17);
     return 0;
 }
 
-#ifdef LKL_SMP
 int ps5_fini_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, const ps5_u64 *uap)
 {
-    int e = stage_claim();
+    int e = 0, claimed;
 
+#ifdef LKL_SMP
+    e = stage_claim();
     if (e)
         return e;
+#endif
+    claimed = lkl_cas32(&lkl_keep.boot_fini_gate, 0, 2);
+    if (!claimed || (lkl_ld32(&lkl_keep.state) == LKL_STATE_BOOTING && lkl_ld32(&lkl_keep.booted))) {
+        /* The second test also fails closed on an orphaned BOOT claim whose
+         * issuing control thread is no longer observable through the gate. */
+        if (claimed)
+            lkl_st32(&lkl_keep.boot_fini_gate, 0);
+        FINI_STEP(18);
+        lkl_printf("ps5: FINI refused: BOOT/PREPARE in flight or BOOT claim remains; no teardown or seal attempted\n");
+#ifdef LKL_SMP
+        __atomic_store_n(&stage_busy, 0, __ATOMIC_RELEASE);
+#endif
+        return LKL_EBUSY;
+    }
     e = fini_main(ctx, op, td, uap);
+    lkl_st32(&lkl_keep.boot_fini_gate, 0);
+#ifdef LKL_SMP
     __atomic_store_n(&stage_busy, 0, __ATOMIC_RELEASE);
+#endif
     return e;
 }
-#endif

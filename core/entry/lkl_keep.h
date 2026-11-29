@@ -70,6 +70,8 @@ struct lkl_keep {
     lkl_u64 linux64_vec;            /* &linux64_mem.vec */
     struct lkl_vecmem ctl_mem;
     struct lkl_vecmem linux64_mem;
+    volatile lkl_u32 fini_step;     /* FINI progress outside RESET-cleared BSS; header.fini_step_off publishes its image offset */
+    volatile lkl_u32 boot_fini_gate; /* 0 idle, 1 BOOT/PREPARE, 2 FINI; fail-closed ownership across loader dispatch and ctl */
 };
 
 extern struct lkl_keep lkl_keep LKL_HIDDEN;
