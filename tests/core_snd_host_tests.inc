@@ -42,6 +42,16 @@ static const struct scfg SC_DEFAULT = { 4000, 0, 1 };
 #define WAIT_COND(expr, ms) ({ int _ok = 0; long long _d = now_ns() + (long long)(ms) * 1000000ll; \
     while (now_ns() < _d) { if (expr) { _ok = 1; break; } usleep(300); } if (!_ok && (expr)) _ok = 1; _ok; })
 
+/* Losing or retiring a stream updates streams_live before asynchronous socket
+ * cleanup. Wait for both counters in the same snapshot; only the directory
+ * and kqueue descriptors should remain. */
+static int pa_disconnected(void)
+{
+    struct lkl_snd_stats st = gs();
+
+    return st.streams_live == 0 && st.native_fds == 2;
+}
+
 static int srv_mb_left(void)
 {
     int n;
@@ -484,8 +494,7 @@ static void test_stream_recovery(void)
     CHECK(srv_count(1, PA_CMD_DRAIN) == 0);
     CHECK(WAIT_COND(srv_count(1, PA_CMD_DELETE) == 1 && !srv_conn_alive(1), 2500));
     CHECK(srv_count(1, PA_CMD_DRAIN) == 0);                /* expiry deletes without a drain zombie */
-    st = gs();
-    CHECK(st.streams_live == 0 && st.native_fds == 2);    /* XRUN RELEASE grace expires by timer; no drain zombie */
+    CHECK(WAIT_COND(pa_disconnected(), 2000));             /* XRUN RELEASE grace expires by timer; no drain zombie */
     CHECK(c_prepare() == VS_OK && c_start() == VS_OK);
     CHECK(srv_total_conns() == 3 && srv_count(2, PA_CMD_CREATE) == 1);
     r = tx_post(4096);
@@ -497,8 +506,7 @@ static void test_stream_recovery(void)
     srv_kill_conn(2);                                  /* server loss during XRUN RELEASE grace is silent */
     CHECK(WAIT_STAT(pa_streams_lost, 1, 2000));
     CHECK(!is_done(&e));                               /* losing an idle grace stream must not XRUN the guest */
-    st = gs();
-    CHECK(st.streams_live == 0 && st.native_fds == 2);
+    CHECK(WAIT_COND(pa_disconnected(), 2000));
     CHECK(c_prepare() == VS_OK && c_start() == VS_OK);
     CHECK(srv_total_conns() == 4 && srv_count(3, PA_CMD_CREATE) == 1);
     CHECK(c_stop() == VS_OK && c_release() == VS_OK);
@@ -917,8 +925,7 @@ static void test_lost(void)
         if (k == 2)
             CHECK(c_stop() == VS_OK);
         srv_kill_conn(srv_total_conns() - 1);
-        CHECK(WAIT_COND(gs().streams_live == 0, 3000));
-        CHECK(gs().native_fds == 2);
+        CHECK(WAIT_COND(pa_disconnected(), 3000));
     }
     CHECK(c_release() == VS_OK);
     /* DRAIN and DELETE kill the connection too */
@@ -927,7 +934,7 @@ static void test_lost(void)
     CHECK(tx_wait(&r[0], &s, &lat, 3000) == 0 && s == VS_OK);
     srv_misbehave(MB_DIE, 12, 1, 0);
     CHECK(c_stop() == VS_OK);
-    CHECK(WAIT_COND(gs().streams_live == 0 && gs().native_fds == 2, 3000));
+    CHECK(WAIT_COND(pa_disconnected(), 3000));
     CHECK(c_release() == VS_OK && c_prepare() == VS_OK && c_start() == VS_OK);
     snd_down();
     check_baseline("lost");
