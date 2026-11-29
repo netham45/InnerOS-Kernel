@@ -14,7 +14,9 @@ import build_module_loader as bml  # noqa: E402
 from ps5_loader_hold_pp import preprocess, function_body  # noqa: E402
 
 RELEASE = json.loads((ROOT / 'ps5/release/loader.json').read_text())
-BASE = set(RELEASE['knobs']) - {'PHASE3_REINIT_AUTO'}
+# The release does not HOLD (a held core can be unbooted yet unprepared): every same-blob
+# relaunch takes SOFT. The AUTO decision itself is still checked with HOLD on.
+BASE = (set(RELEASE['knobs']) | {'PHASE3_REINIT_HOLD'}) - {'PHASE3_REINIT_AUTO'}
 
 
 class Auto(unittest.TestCase):
@@ -54,6 +56,8 @@ class Auto(unittest.TestCase):
             'PHASE3_SESSION_PATH': '/data/inneros/core/session.cfg',
         })
         self.assertFalse(any(k.endswith('_ONLY') for k in RELEASE['knobs']))
+        self.assertTrue({'PHASE3_REINIT_SOFT'} <= set(RELEASE['knobs']))
+        self.assertFalse({'PHASE3_REINIT_HOLD', 'PHASE3_REINIT_AUTO'} & set(RELEASE['knobs']))
         self.assertEqual(bml.KNOB_NEEDS['PHASE3_REINIT_AUTO'],
                          ['PHASE3_REINIT_HOLD', 'PHASE3_REINIT_SOFT', 'PHASE3_CORE_MODE'])
 
