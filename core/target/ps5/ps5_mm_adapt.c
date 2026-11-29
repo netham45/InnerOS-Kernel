@@ -4,11 +4,17 @@
 #include "ps5_mm_adapt.h"
 #include "lkl_kimports.h"
 #include "lkl_keep.h"
+#include "lkl_mm_counter.h"
 
 extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
 
 static struct ps5_mm_raw raw;
-static struct ps5_mm_stats stats;
+static struct ps5_mm_counter_slot {
+    struct ps5_mm_stats stats;
+    char pad[64];
+} __attribute__((aligned(64))) mm_counters[LKL_MM_COUNTER_CPUS + 1];
+#define MM_ADD(f, n) do { unsigned slot_ = lkl_mm_counter_slot(); \
+    lkl_mm_counter_add32(&mm_counters[slot_].stats.f, slot_, (n)); } while (0)
 static const volatile ps5_u32 *dmap_pml4_idx;
 static const volatile int *dmap_pdp_idx;
 
@@ -49,34 +55,42 @@ const struct ps5_mm_raw *ps5_mm_raw_get(void)
 
 void ps5_mm_stats(struct ps5_mm_stats *out)
 {
-    PS5_STATS_READ(out, stats);
+    *out = (struct ps5_mm_stats){0};
+    for (unsigned cpu = 0; cpu <= LKL_MM_COUNTER_CPUS; cpu++) {
+        const struct ps5_mm_stats *s = &mm_counters[cpu].stats;
+        out->enters += __atomic_load_n(&s->enters, __ATOMIC_RELAXED);
+        out->removes += __atomic_load_n(&s->removes, __ATOMIC_RELAXED);
+        out->refused += __atomic_load_n(&s->refused, __ATOMIC_RELAXED);
+        out->pte_edits += __atomic_load_n(&s->pte_edits, __ATOMIC_RELAXED);
+        out->invalidates += __atomic_load_n(&s->invalidates, __ATOMIC_RELAXED);
+    }
 }
 
 void ps5_mm_stat_edit(unsigned pte_edits, unsigned invalidates)
 {
-    __atomic_add_fetch(&stats.pte_edits, pte_edits, __ATOMIC_RELAXED);
-    __atomic_add_fetch(&stats.invalidates, invalidates, __ATOMIC_RELAXED);
+    MM_ADD(pte_edits, pte_edits);
+    MM_ADD(invalidates, invalidates);
 }
 
 int ps5_mm_enter(void *pmap, ps5_u64 va, void *descriptor, ps5_u32 prot, ps5_u32 flags)
 {
     if (pmap == 0 || descriptor == 0 || (va & (PS5_GROUP_BYTES - 1)) != 0 || (prot & ~7u) != 0 || (prot & 1u) == 0) {
-        __atomic_add_fetch(&stats.refused, 1, __ATOMIC_RELAXED);
+        MM_ADD(refused, 1);
         lkl_printf("ps5: pmap_enter refused va=%llx prot=%x\n", va, prot);
         return 22;
     }
-    __atomic_add_fetch(&stats.enters, 1, __ATOMIC_RELAXED);
+    MM_ADD(enters, 1);
     return raw.pmap_enter(pmap, va, descriptor, prot, flags, 0) == 0 ? 0 : 12;
 }
 
 int ps5_mm_remove(void *pmap, ps5_u64 sva, ps5_u64 eva)
 {
     if (pmap == 0 || (sva & (PS5_GROUP_BYTES - 1)) != 0 || (eva & (PS5_GROUP_BYTES - 1)) != 0 || eva <= sva) {
-        __atomic_add_fetch(&stats.refused, 1, __ATOMIC_RELAXED);
+        MM_ADD(refused, 1);
         lkl_printf("ps5: pmap_remove refused %llx..%llx\n", sva, eva);
         return 22;
     }
-    __atomic_add_fetch(&stats.removes, 1, __ATOMIC_RELAXED);
+    MM_ADD(removes, 1);
     raw.pmap_remove(pmap, sva, eva);
     return 0;
 }
@@ -85,11 +99,11 @@ int ps5_mm_map_pa(void *pmap, ps5_u64 sva, ps5_u64 bytes, ps5_u64 pa, ps5_u32 pr
 {
     if (pmap == 0 || bytes == 0 || (sva & (PS5_GROUP_BYTES - 1)) != 0 || (pa & (PS5_GROUP_BYTES - 1)) != 0 || (bytes & (PS5_GROUP_BYTES - 1)) != 0 || sva + bytes < sva ||
         (prot & ~7u) != 0 || (prot & 1u) == 0 || memattr >= 8) {
-        __atomic_add_fetch(&stats.refused, 1, __ATOMIC_RELAXED);
+        MM_ADD(refused, 1);
         lkl_printf("ps5: map_pa refused va=%llx bytes=%llx pa=%llx prot=%x attr=%x\n", sva, bytes, pa, prot, memattr);
         return 22;
     }
-    __atomic_add_fetch(&stats.enters, 1, __ATOMIC_RELAXED);
+    MM_ADD(enters, 1);
     raw.pmap_map_pa(pmap, sva, sva + bytes, pa, prot, memattr);
     return 0;
 }

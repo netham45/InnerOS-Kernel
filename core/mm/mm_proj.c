@@ -17,6 +17,7 @@
 #include "lkl_kimports.h"
 #include "lkl_kabi.h"
 #include "lkl_host.h"
+#include "lkl_mm_counter.h"
 #include "window.h"
 #include "lkl_target.h"
 
@@ -112,7 +113,22 @@ struct lkl_vmproj {
 #endif
 };
 
-static struct lkl_mm_stats st;
+static struct mm_counter_slot {
+    struct lkl_mm_stats stats;
+    struct { lkl_u64 n, tsc, max; } optim[3];
+    char pad[64];
+} __attribute__((aligned(64))) counters[LKL_MM_COUNTER_CPUS + 1];
+
+static void stat_change(lkl_u64 *field, lkl_u64 delta, unsigned slot)
+{
+    if (slot == LKL_MM_COUNTER_CPUS)
+        __atomic_fetch_add(field, delta, __ATOMIC_RELAXED);
+    else
+        *field += delta;
+}
+#define STAT_ADD(f, n) do { unsigned slot_ = lkl_mm_counter_slot(); \
+    stat_change(&counters[slot_].stats.f, (n), slot_); } while (0)
+#define STAT_SUB(f, n) STAT_ADD(f, -(lkl_u64)(n))
 
 /* Host memory shortage (plan: docs/PS5_MEMORY_PRESSURE_NOTE.md).  pmap_enter is called with PMAP_ENTER_NOSLEEP (0x100 on 11.0, 11.4 and 14.4, vm/pmap.h): without it a page-table /
  * pv page shortage sleeps in vm_wait WITH THE CPU LEASE HELD (the fault entry is a lease hold), stalling every Linux task behind one host allocation.  With it pmap_enter returns
@@ -146,7 +162,7 @@ shortage_note(void)
     lkl_u64 until = OPS->time() + (lkl_u64)SHORTAGE_WINDOW_MS * 1000000ull;
 
     __atomic_store_n(&shortage_until_ns, until, __ATOMIC_RELEASE);
-    __atomic_add_fetch(&st.map_shortage, 1, __ATOMIC_RELAXED);
+    STAT_ADD(map_shortage, 1);
 }
 
 /* Called by a thread about to enter Linux for a page fault, without the lease: while a MAP found the host short of memory a moment ago, nap here (outside the lease) so the
@@ -163,12 +179,10 @@ lkl_mm_shortage_backoff(void)
             break;
     }
     if (naps)
-        __atomic_add_fetch(&st.map_backoff_naps, naps, __ATOMIC_RELAXED);
+        STAT_ADD(map_backoff_naps, naps);
     return naps;
 }
 
-#define STAT_ADD(f, n) __atomic_add_fetch(&st.f, (n), __ATOMIC_RELAXED)
-#define STAT_SUB(f, n) __atomic_sub_fetch(&st.f, (n), __ATOMIC_RELAXED)
 
 /*
  * The projection granule.  A target whose native mapping granule exceeds 4 KiB (core/target/<t>/mm_proj_target.inc on the include path; docs/PS5_QUARTET_DESIGN.md) supplies
@@ -191,29 +205,25 @@ static void granule_remove_all(struct lkl_vmproj *vp) { (void)vp; }
 #define MM_PROJ_ATTACH_GRANULE MM_PROJ_GRANULE
 #endif
 
-/* per-op timers (see op_timed below): MAP, UNMAP, PROTECT */
-static struct { lkl_u64 n, tsc, max; } optim[3];
-
 void
 lkl_mm_stats(struct lkl_mm_stats *out)
 {
-    out->vmproj_live = __atomic_load_n(&st.vmproj_live, __ATOMIC_RELAXED);
-    out->attached = __atomic_load_n(&st.attached, __ATOMIC_RELAXED);
-    out->attaches = __atomic_load_n(&st.attaches, __ATOMIC_RELAXED);
-    out->releases = __atomic_load_n(&st.releases, __ATOMIC_RELAXED);
-    out->map_ro = __atomic_load_n(&st.map_ro, __ATOMIC_RELAXED);
-    out->map_rw = __atomic_load_n(&st.map_rw, __ATOMIC_RELAXED);
-    out->unmap_calls = __atomic_load_n(&st.unmap_calls, __ATOMIC_RELAXED);
-    out->unmap_pages = __atomic_load_n(&st.unmap_pages, __ATOMIC_RELAXED);
-    out->protect_calls = __atomic_load_n(&st.protect_calls, __ATOMIC_RELAXED);
-    out->stale_ops = __atomic_load_n(&st.stale_ops, __ATOMIC_RELAXED);
-    out->errors = __atomic_load_n(&st.errors, __ATOMIC_RELAXED);
-    out->map_shortage = __atomic_load_n(&st.map_shortage, __ATOMIC_RELAXED);
-    out->map_backoff_naps = __atomic_load_n(&st.map_backoff_naps, __ATOMIC_RELAXED);
-    for (unsigned k = 0; k < 3; k++) {
-        out->op_n[k] = __atomic_load_n(&optim[k].n, __ATOMIC_RELAXED);
-        out->op_tsc[k] = __atomic_load_n(&optim[k].tsc, __ATOMIC_RELAXED);
-        out->op_max[k] = __atomic_load_n(&optim[k].max, __ATOMIC_RELAXED);
+    *out = (struct lkl_mm_stats){0};
+    for (unsigned cpu = 0; cpu <= LKL_MM_COUNTER_CPUS; cpu++) {
+        const struct mm_counter_slot *s = &counters[cpu];
+#define SUM(f) out->f += __atomic_load_n(&s->stats.f, __ATOMIC_RELAXED)
+        SUM(vmproj_live); SUM(attached); SUM(attaches); SUM(releases);
+        SUM(map_ro); SUM(map_rw); SUM(unmap_calls); SUM(unmap_pages);
+        SUM(protect_calls); SUM(stale_ops); SUM(errors);
+        SUM(map_shortage); SUM(map_backoff_naps);
+#undef SUM
+        for (unsigned k = 0; k < 3; k++) {
+            lkl_u64 max = __atomic_load_n(&s->optim[k].max, __ATOMIC_RELAXED);
+            out->op_n[k] += __atomic_load_n(&s->optim[k].n, __ATOMIC_RELAXED);
+            out->op_tsc[k] += __atomic_load_n(&s->optim[k].tsc, __ATOMIC_RELAXED);
+            if (max > out->op_max[k])
+                out->op_max[k] = max;
+        }
     }
 }
 
@@ -435,15 +445,25 @@ op_tsc(void)
 static void
 op_timed(unsigned kind, lkl_u64 cycles)
 {
-    lkl_u64 cur;
+    unsigned slot;
+    struct mm_counter_slot *s;
 
     if (kind > 2)
         return;
-    __atomic_add_fetch(&optim[kind].n, 1, __ATOMIC_RELAXED);
-    __atomic_add_fetch(&optim[kind].tsc, cycles, __ATOMIC_RELAXED);
-    for (cur = __atomic_load_n(&optim[kind].max, __ATOMIC_RELAXED); cycles > cur;)
-        if (__atomic_compare_exchange_n(&optim[kind].max, &cur, cycles, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
-            break;
+    slot = lkl_mm_counter_slot();
+    s = &counters[slot];
+    if (slot == LKL_MM_COUNTER_CPUS) {
+        lkl_u64 cur = __atomic_load_n(&s->optim[kind].max, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&s->optim[kind].n, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&s->optim[kind].tsc, cycles, __ATOMIC_RELAXED);
+        while (cur < cycles && !__atomic_compare_exchange_n(&s->optim[kind].max, &cur, cycles, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            ;
+    } else {
+        s->optim[kind].n++;
+        s->optim[kind].tsc += cycles;
+        if (cycles > s->optim[kind].max)
+            s->optim[kind].max = cycles;
+    }
 }
 
 static int

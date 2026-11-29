@@ -50,6 +50,9 @@ int lkl_cpu_boot_get(int cpu);
 void lkl_cpu_put_for_bind(void);
 /* Top-level re-entry for a task that cannot migrate to an any-token grant. */
 int lkl_cpu_get_for(int cpu);
+/* lkl_cpu_get() that gives an exited endpoint's host thread the control task;
+ * @site is the acquirer the hold is accounted to. */
+int lkl_cpu_get_task(unsigned long site);
 bool lkl_cpu_can_block(void);
 void lkl_cpu_put_blocked(void);
 int lkl_cpu_resume_detached(struct task_struct *p, int pinned_cpu);

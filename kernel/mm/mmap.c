@@ -1971,6 +1971,7 @@ void exit_mmap(struct mm_struct *mm)
 	u64 acct_pt = acct_started, acct_po = acct ? lkl_cpu_acct_off_total() : 0;
 
 	/* mm's last user has gone, and its about to be pulled down */
+	lkl_ext_user_exit_mmap(mm);
 	mmu_notifier_release(mm);
 	if (acct)
 		LKL_ACCT_PH_LAP(LKL_CPU_ACCT_PH_MM_NOTIFIER_REL, acct_pt,

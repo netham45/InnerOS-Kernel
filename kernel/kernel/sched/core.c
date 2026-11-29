@@ -5759,6 +5759,22 @@ bool lkl_sched_rq_busy(int cpu)
 		READ_ONCE(lkl_idle_host_queued[cpu]);
 }
 
+void lkl_sched_load_snapshot(s64 *running, s64 *uninterruptible, u64 *parked)
+{
+	int cpu;
+
+	*running = *uninterruptible = 0;
+	*parked = 0;
+	for_each_possible_cpu(cpu) {
+		struct rq *rq = cpu_rq(cpu);
+
+		*running += READ_ONCE(rq->nr_running);
+		/* Per-CPU values go negative; only the sum is meaningful. */
+		*uninterruptible += (int)READ_ONCE(rq->nr_uninterruptible);
+		*parked += READ_ONCE(lkl_parked_nr[cpu]);
+	}
+}
+
 /*
  * Transfer a parked endpoint's rq association, and (for a real bind)
  * publish its host tid immediately before making it selectable.
@@ -7195,10 +7211,12 @@ static void __sched notrace __schedule(int sched_mode)
 	if (test_tsk_thread_flag(prev, TIF_SCHED_JB) &&
 	    test_tsk_thread_flag(prev, TIF_LKL_PARK_PENDING)) {
 		clear_tsk_thread_flag(prev, TIF_LKL_PARK_PENDING);
+		/* __block_task() counts this flag, which still holds the
+		 * task's previous sleep (or its parent's): park as runnable. */
+		prev->sched_contributes_to_load = false;
 		block_task(rq, prev, DEQUEUE_NOCLOCK | DEQUEUE_SPECIAL);
 		prev->se.exec_start = LKL_PARKED_EXEC_START;
 		lkl_sched_mark_parked(rq, prev);
-		prev->sched_contributes_to_load = false;
 		WRITE_ONCE(prev->__state, TASK_RUNNING);
 		block = true;
 	} else

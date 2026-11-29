@@ -423,16 +423,21 @@ static int lkl_cpu_retry_parked(struct task_struct *p)
 	return lkl_cpu_get_for(cpu);
 }
 
-int lkl_cpu_get(void)
+static __always_inline int lkl_cpu_get_as(unsigned long caller, bool need_task)
 {
-	unsigned long caller = (unsigned long)__builtin_return_address(0);
 	struct task_struct *task = NULL, *control = NULL;
 	int ret;
 
 	if (!lkl_cpu_held_by_self() && !lkl_cpu_stopping()) {
 		task = lkl_host_bound_task();
-		if (!task) {
-			ret = lkl_host_control_lock(false, &control);
+		/*
+		 * After do_exit() an endpoint's host thread only completes its
+		 * handle's exit record, which never sleeps. It borrows the
+		 * token's carrier instead of queueing for the one control task
+		 * behind every attach, detach and reap.
+		 */
+		if (!task && (need_task || !lkl_host_exit_tail())) {
+			ret = lkl_host_control_lock(false, caller, &control);
 			if (ret)
 				return ret;
 			task = control;
@@ -457,6 +462,16 @@ int lkl_cpu_get(void)
 	return ret;
 }
 
+int lkl_cpu_get(void)
+{
+	return lkl_cpu_get_as((unsigned long)__builtin_return_address(0), false);
+}
+
+int lkl_cpu_get_task(unsigned long site)
+{
+	return lkl_cpu_get_as(site, true);
+}
+
 int lkl_cpu_get_for(int nr)
 {
 	int held = lkl_cpu_self();
@@ -475,7 +490,8 @@ int lkl_cpu_try_get(void)
 	struct task_struct *control = NULL;
 
 	if (!lkl_cpu_held_by_self() && !lkl_cpu_stopping()) {
-		ret = lkl_host_control_lock(true, &control);
+		ret = lkl_host_control_lock(true,
+			(unsigned long)__builtin_return_address(0), &control);
 		if (ret)
 			return 0;
 	}

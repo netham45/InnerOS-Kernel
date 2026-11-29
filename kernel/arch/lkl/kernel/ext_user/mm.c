@@ -19,7 +19,7 @@
  *   while it holds PTL.
  * - Every opaque is one vmspace. MAP targets the faulting thread group;
  *   revocation and release visit all vmspaces, including CLONE_VM children.
- * Ordinary notifier release precedes exit_mmap.
+ * Projectors are released at the start of exit_mmap, before notifier release.
  */
 #include <linux/atomic.h>
 #include <linux/dcache.h>
@@ -138,6 +138,14 @@ static inline u64 lkl_mm_profile_read(const u64 *counter)
 }
 #ifdef CONFIG_LKL_EXT_USER_THP
 static atomic_long_t lkl_kernel_map2m_capable_attaches;
+#endif
+
+#if defined(LKL_MM_DIAG) && LKL_MM_DIAG
+static struct lkl_mm_diag_cpu {
+	u64 fork_starts, fork_unmap_ops, fork_unmap_slots;
+	u64 fork_protect_ops, fork_protect_slots;
+	u64 projection_only_faults, strict_starts, relaxed_starts, busy_waits;
+} ____cacheline_aligned_in_smp lkl_mm_diag[NR_CPUS];
 #endif
 
 #include "mm_projection.inc"

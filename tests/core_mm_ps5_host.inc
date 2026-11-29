@@ -2671,12 +2671,29 @@ static void test_ptpool(void)
     CHECK(ps5_pt_need(pm, v2, 2ull << 20, 0) == 0 && ps5_pt_need(pm, v2, 2ull << 20, 1) == 0);
     CHECK(ps5_pt_need(NULL, v, 4096, 0) == 0 && ps5_pt_need(pm, v, 0, 0) == 0);
 
+    {
+        struct ps5_mm_stats before, after;
+
+        ps5_mm_stats(&before);
+        mock_counter_cpu = 0;
+        ps5_mm_stat_edit(2, 1);
+        mock_counter_cpu = 1;
+        ps5_mm_stat_edit(3, 4);
+        mock_counter_cpu = -1;
+        ps5_mm_stat_edit(5, 6);
+        ps5_mm_stats(&after);
+        CHECK(after.pte_edits == before.pte_edits + 10 && after.invalidates == before.invalidates + 11);
+    }
     /* the floor: free - need must stay >= PS5_PTPOOL_FLOOR; need 0 never walks */
     pool_setup(2000, PS5_PTPOOL_FLOOR + 5);
     ps5_ptpool_stats_get(&st0);
+    mock_counter_cpu = 0;
     CHECK(ps5_ptpool_allow(0) == 0);
+    mock_counter_cpu = 1;
+    CHECK(ps5_ptpool_allow(0) == 0);
+    mock_counter_cpu = -1;
     ps5_ptpool_stats_get(&st1);
-    CHECK(st1.walks == st0.walks && st1.checks == st0.checks + 1);
+    CHECK(st1.walks == st0.walks && st1.checks == st0.checks + 2);
     CHECK(ps5_ptpool_allow(5) == 0 && ps5_ptpool_allow(6) == 12);
     ps5_ptpool_stats_get(&st1);
     CHECK(st1.refused == st0.refused + 1 && st1.min_free <= PS5_PTPOOL_FLOOR + 5 && st1.last_free == PS5_PTPOOL_FLOOR + 5);

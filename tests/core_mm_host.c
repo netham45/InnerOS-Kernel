@@ -40,6 +40,9 @@ static long long now_ns(void)
 }
 static void __attribute__((unused)) sleep_ms(int ms) { usleep((useconds_t)ms * 1000); }
 
+static _Thread_local int mock_counter_cpu = -1;
+int lkl_mm_counter_cpu(void) { return mock_counter_cpu; }
+
 #include "core_host_mock.h"
 
 #ifdef MOCK_PS5

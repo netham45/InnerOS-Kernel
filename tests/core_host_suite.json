@@ -627,6 +627,15 @@
       "scope": "SMP native projection revoke and PFN reuse ordering; host model only"
     },
     {
+      "name": "smp-load-model-selftest",
+      "command": [
+        "{python}",
+        "tests/smp_load_model.py",
+        "--selftest"
+      ],
+      "scope": "SMP park, direct block and direct wake load-average accounting; host model and kernel source order"
+    },
+    {
       "name": "core-dev-host",
       "command": [
         "sh",

@@ -64,7 +64,7 @@ struct lkl_cpu_account {
 #if defined(PS5_HOTPATH) && PS5_HOTPATH
 	struct lkl_cpu_lease_profile profile;
 #endif
-};
+} ____cacheline_aligned_in_smp;
 
 static struct lkl_cpu_account cpu_accounts[NR_CPUS];
 

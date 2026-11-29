@@ -27,6 +27,15 @@
  * The producer sets a bit in both the bitmap and the index; the token holder
  * consumes the index first, then the indicated words.
  */
+/* Core profiling may update a token-local slot only while this thread owns it. */
+int lkl_mm_counter_cpu(void)
+{
+	if (!lkl_cpu_held_by_self())
+		return -1;
+	return raw_smp_processor_id();
+}
+EXPORT_SYMBOL(lkl_mm_counter_cpu);
+
 #ifdef CONFIG_LKL_SMP
 struct lkl_irq_cpu {
 	unsigned long status[NR_IRQS / IRQ_STATUS_BITS];
@@ -37,6 +46,63 @@ struct lkl_irq_cpu {
 } ____cacheline_aligned_in_smp;
 
 static struct lkl_irq_cpu irq_cpus[NR_CPUS];
+#if defined(LKL_MM_DIAG) && LKL_MM_DIAG
+#define LKL_NAP_SITE_SLOTS 32
+struct lkl_nap_site {
+	unsigned long caller;
+	u64 naps, unsafe, cycles, max_cycles;
+};
+static struct {
+	struct lkl_nap_site slots[LKL_NAP_SITE_SLOTS];
+	struct lkl_nap_site overflow;
+} ____cacheline_aligned_in_smp lkl_nap_sites[NR_CPUS];
+
+static void lkl_nap_site_record(unsigned int cpu, unsigned long caller, u64 cycles)
+{
+	struct lkl_nap_site *site = NULL;
+	unsigned int i, index = (caller >> 4) & (LKL_NAP_SITE_SLOTS - 1);
+
+	for (i = 0; i < LKL_NAP_SITE_SLOTS; i++) {
+		struct lkl_nap_site *candidate =
+			&lkl_nap_sites[cpu].slots[(index + i) & (LKL_NAP_SITE_SLOTS - 1)];
+
+		if (!candidate->caller || candidate->caller == caller) {
+			site = candidate;
+			break;
+		}
+	}
+	if (!site)
+		site = &lkl_nap_sites[cpu].overflow;
+	if (site != &lkl_nap_sites[cpu].overflow)
+		site->caller = caller;
+	if (cycles == ~0ULL) {
+		site->unsafe++;
+		return;
+	}
+	site->naps++;
+	site->cycles += cycles;
+	site->max_cycles = max(site->max_cycles, cycles);
+}
+
+void lkl_cpu_relax_nap_sites(struct seq_file *m)
+{
+	unsigned int cpu, i;
+
+	for (cpu = 0; cpu < nr_cpu_ids; cpu++)
+		for (i = 0; i <= LKL_NAP_SITE_SLOTS; i++) {
+			const struct lkl_nap_site *site = i == LKL_NAP_SITE_SLOTS ?
+				&lkl_nap_sites[cpu].overflow : &lkl_nap_sites[cpu].slots[i];
+
+			if (!READ_ONCE(site->naps) && !READ_ONCE(site->unsafe))
+				continue;
+			seq_printf(m, "nap_site cpu=%u caller=%pS pc=%px naps=%llu unsafe=%llu cycles=%llu max_cycles=%llu\n",
+				   cpu, (void *)site->caller, (void *)site->caller,
+				   READ_ONCE(site->naps), READ_ONCE(site->unsafe),
+				   READ_ONCE(site->cycles), READ_ONCE(site->max_cycles));
+		}
+}
+#endif
+
 
 static inline struct lkl_irq_cpu *this_irq_cpu(void)
 {
@@ -247,8 +313,16 @@ void lkl_cpu_relax_irq(void)
 	 * need not run while its waiter burns a CPU token. Periodically yield
 	 * the host thread even with Linux IRQs disabled so that owner can run.
 	 */
-	if (!(++state->relax_count & 255))
+	if (!(++state->relax_count & 255)) {
+#if defined(LKL_MM_DIAG) && LKL_MM_DIAG
+		u64 cycles = lkl_smp_ops.thread_yield_timed();
+
+		lkl_nap_site_record(cpu, (unsigned long)__builtin_return_address(0),
+				    cycles);
+#else
 		lkl_smp_ops.thread_yield();
+#endif
+	}
 	if (!READ_ONCE(state->enabled) || READ_ONCE(state->draining) ||
 	    in_interrupt())
 		return;

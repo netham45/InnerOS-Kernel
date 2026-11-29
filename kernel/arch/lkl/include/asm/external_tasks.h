@@ -88,12 +88,19 @@ void lkl_external_tasks_cleanup(void);
 /* Sleepable outer host entry, paired with lkl_host_control_end(). */
 int lkl_host_control_begin(void);
 void lkl_host_control_end(void);
-/* Called by outer token acquisition before taking any token. */
-int lkl_host_control_lock(bool nowait, struct task_struct **task);
+/* Called by outer token acquisition before taking any token; @site is the
+ * acquirer the reservation is accounted to. */
+int lkl_host_control_lock(bool nowait, unsigned long site,
+			  struct task_struct **task);
+unsigned int lkl_host_control_acct_snapshot(u64 totals[5], u64 (*sites)[4],
+					    unsigned int max);
 bool lkl_host_control_owned(void);
 void lkl_host_control_unlock(void);
 bool lkl_host_is_control_task(const struct task_struct *task);
 struct task_struct *lkl_host_bound_task(void);
+/* The caller's bound endpoint ran do_exit(); only its exit record remains.
+ * Counts each exit tail it reports. */
+bool lkl_host_exit_tail(void);
 int lkl_external_syscall_cpu_get(void);
 struct lkl_external_task_identity;
 struct lkl_external_task_ids;

@@ -683,6 +683,20 @@ int lkl_external_task_exec_detach(struct lkl_external_task *handle)
 	return ret;
 }
 
+/* The references a lockless registry reader can still be using. */
+static void free_handle_memory(struct lkl_external_task *handle)
+{
+	if (handle->parent)
+		put_task_struct(handle->parent);
+	put_task_struct(handle->task);
+	if (handle->futex_domain &&
+	    refcount_dec_and_test(&handle->futex_domain->references))
+		kfree(handle->futex_domain);
+	kfree(handle->mapping_storage);
+	handle->magic = 0;
+	kfree(handle);
+}
+
 #ifdef CONFIG_LKL_SMP
 static void unlink_handle_locked(struct lkl_external_task *handle)
 {
@@ -690,12 +704,16 @@ static void unlink_handle_locked(struct lkl_external_task *handle)
 	list_del_rcu(&handle->list);
 }
 
+static void free_handle_rcu(struct rcu_head *rcu)
+{
+	free_handle_memory(container_of(rcu, struct lkl_external_task, rcu));
+}
+
 static void destroy_handle(struct lkl_external_task *handle)
 {
 	/* The notifier uses the address as an opaque key after lookup. */
 	lkl_ops->mutex_lock(external_reap_lock);
 	lkl_ops->mutex_unlock(external_reap_lock);
-	synchronize_rcu();
 #else
 static void free_handle(struct lkl_external_task *handle)
 {
@@ -716,15 +734,16 @@ static void free_handle(struct lkl_external_task *handle)
 		allow_write_access(handle->executable);
 		external_file_put(handle->executable);
 	}
-	if (handle->parent)
-		put_task_struct(handle->parent);
-	put_task_struct(handle->task);
-	if (handle->futex_domain &&
-	    refcount_dec_and_test(&handle->futex_domain->references))
-		kfree(handle->futex_domain);
-	kfree(handle->mapping_storage);
-	handle->magic = 0;
-	kfree(handle);
+#ifdef CONFIG_LKL_SMP
+	/*
+	 * RCU walks of the registry may still read the handle and its task.
+	 * Never sleep a grace period here: a release holds the one control
+	 * task, and every bind, attach and reap would queue behind it.
+	 */
+	call_rcu(&handle->rcu, free_handle_rcu);
+#else
+	free_handle_memory(handle);
+#endif
 }
 
 #ifdef CONFIG_LKL_SMP

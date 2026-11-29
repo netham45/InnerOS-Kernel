@@ -27,10 +27,17 @@ struct vm_area_struct;
 /* Genuine try_to_unmap_one() CLEAR: the rmap walker does not own mmap_lock. */
 #define LKL_EXT_USER_RMAP_CLEAR_INVALIDATION	(1U << 2)
 
+/* A copy_page_range() notification, distinct from other protection changes. */
+#if defined(LKL_MM_DIAG) && LKL_MM_DIAG
+#define LKL_EXT_USER_FORK_INVALIDATION	(1U << 3)
+#else
+#define LKL_EXT_USER_FORK_INVALIDATION	0
+#endif
 #define LKL_EXT_USER_DIAG_PRINTK 0
 
 int lkl_ext_user_mm_init(struct task_struct *task, struct mm_struct *mm);
 void lkl_ext_user_mm_destroy(struct mm_struct *mm);
+void lkl_ext_user_exit_mmap(struct mm_struct *mm);
 int lkl_ext_user_mm_profile_snapshot(u64 *notifiers_live, u64 *init_failures);
 #ifdef LKL_MM_INIT_FAIL_TEST
 bool lkl_ext_user_mm_init_fail_test(void);

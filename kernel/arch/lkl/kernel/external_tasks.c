@@ -300,6 +300,7 @@ struct lkl_external_task {
 #ifdef CONFIG_LKL_SMP
 	struct hlist_node registry_node;
 	u64 registry_generation;
+	struct rcu_head rcu;	/* unlinked: freed after the registry's RCU readers */
 #endif
 	/* Last fused syscall / fault entry's TSC stamps, see
 	 * lkl_external_task_acct_stamps(). Written under the CPU lease. */
@@ -348,6 +349,18 @@ static struct task_struct *control_host;
 static struct lkl_mutex *host0_lock;
 static struct lkl_mutex *control_host_lock;
 static lkl_thread_t control_host_owner;
+/* control_host_lock by acquirer site. Its holder writes; snapshots read racily. */
+#define CONTROL_ACCT_SITES 16
+static struct {
+	u64 locks, contended, wait_tsc, wait_max_tsc;
+	u64 hold_start_tsc;
+	unsigned long hold_pc;
+	struct {
+		unsigned long pc;
+		u64 holds, tsc, max_tsc;
+	} site[CONTROL_ACCT_SITES];
+} control_acct;
+static u64 control_exit_tails;
 #define external_registry_lock_irqsave(flags) spin_lock_irqsave(&external_registry_lock, flags)
 #define external_registry_unlock_irqrestore(flags) spin_unlock_irqrestore(&external_registry_lock, flags)
 #define external_registry_read_lock() rcu_read_lock()
@@ -469,10 +482,9 @@ static struct lkl_task_binding *current_binding(void)
 }
 
 /* Ordinary task operations cannot switch away or wait on the owner's lease. */
-static int external_cpu_get(void)
+static int external_cpu_got(int ret)
 {
 	struct lkl_task_binding *binding;
-	int ret = lkl_cpu_get();
 
 	if (ret < 0)
 		return ret;
@@ -483,6 +495,11 @@ static int external_cpu_get(void)
 	}
 	lkl_cpu_acct_hint(LKL_CPU_ACCT_HOLD_EXT_OTHER);
 	return ret;
+}
+
+static int external_cpu_get(void)
+{
+	return external_cpu_got(lkl_cpu_get());
 }
 
 static int external_cpu_try_get(void)

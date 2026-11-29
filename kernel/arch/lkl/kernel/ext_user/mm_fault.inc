@@ -2,33 +2,61 @@
 /* Direct 4 KiB native fault service; included by mm_kernel.inc. */
 #include "mm_prot.h"
 #include <asm/hostshm.h>
+#if defined(LKL_MM_DIAG) && LKL_MM_DIAG && defined(CONFIG_LKL_SMP)
+void lkl_cpu_relax_nap_sites(struct seq_file *m);
+#endif
 /* A native MAP that finds the host short of memory (the core's pmap_enter is PMAP_ENTER_NOSLEEP, so it never sleeps for a page under the lease) answers -EAGAIN: nothing native-visible was
  * created, the task is resumed and simply faults again after the core's backoff outside the lease.  LKL_MAP_SHORTAGE_RETRIES consecutive refusals (about a minute of 5 ms naps) end in
  * SIGBUS like any MAP that cannot be installed. */
 #define LKL_MAP_SHORTAGE_RETRIES 12000
 static atomic_long_t lkl_kernel_map_shortage;	/* faults resumed for a retry after -EAGAIN (counter) */
 static atomic_long_t lkl_kernel_map_refused;	/* MAP ops the core refused (answered with SIGBUS); a counter for the census/diagnostics */
+#ifdef CONFIG_LKL_SMP
+static struct lkl_fault_cpu_stats {
+	struct lkl_ext_user_fault_profile profile;
+	u64 pq[6][5];
+} ____cacheline_aligned_in_smp lkl_fault_cpu[NR_CPUS];
+#define LKL_FAULT_ADD(field, delta) \
+	(lkl_fault_cpu[raw_smp_processor_id()].profile.field += (delta))
+#define LKL_FAULT_READ(field) ({				\
+	u64 sum = 0;					\
+	unsigned int cpu;				\
+	for (cpu = 0; cpu < nr_cpu_ids; cpu++)		\
+		sum += READ_ONCE(lkl_fault_cpu[cpu].profile.field); \
+	sum;						\
+})
+static void lkl_kernel_fault_max(u64 cycles)
+{
+	u64 *counter = &lkl_fault_cpu[raw_smp_processor_id()].profile.max_lease_cycles;
+
+	*counter = max(*counter, cycles);
+}
+#else
 static struct lkl_ext_user_fault_profile lkl_kernel_fault_profile;
 #define LKL_FAULT_ADD(field, delta) lkl_mm_profile_add(&lkl_kernel_fault_profile.field, delta)
 #define LKL_FAULT_READ(field) lkl_mm_profile_read(&lkl_kernel_fault_profile.field)
-
-#ifdef CONFIG_LKL_SMP
-static void lkl_kernel_fault_max(u64 cycles)
-{
-	u64 *counter = &lkl_kernel_fault_profile.max_lease_cycles;
-	u64 old = lkl_mm_profile_read(counter);
-
-	while (old < cycles &&
-	       !__atomic_compare_exchange_n(counter, &old, cycles, false,
-					    __ATOMIC_RELAXED, __ATOMIC_RELAXED))
-		;
-}
 #endif
 /* Anonymous writable faults whose aligned 2 MiB window lies entirely inside the VMA: what a 2 MiB leaf (L1 / THP) could take */
 static atomic_long_t lkl_kernel_anon_w_2m;
 /* Where the lease time of a successful granule projection goes, by fault class (lkl_kernel_fault_class): [class][0] projections, [1] projection_lock wait, [2] pending-revocation flush, [3] lookup (PTL walk +
  * page references), [4] the core's project() call. TSC cycles. */
+#ifndef CONFIG_LKL_SMP
 static u64 lkl_kernel_pq_cost[6][5];
+#endif
+
+static u64 lkl_pq_read(unsigned int c, unsigned int field)
+{
+#ifdef CONFIG_LKL_SMP
+	u64 sum = 0;
+	unsigned int cpu;
+
+	for (cpu = 0; cpu < nr_cpu_ids; cpu++)
+		sum += READ_ONCE(lkl_fault_cpu[cpu].pq[c][field]);
+	return sum;
+#else
+	return lkl_kernel_pq_cost[c][field];
+#endif
+}
 
 /* The profile class of a faulting VMA (fields class_*[0..5], see struct lkl_ext_user_fault_profile): 0 anon writable, 1 anon read-only, 2 private file exec, 3 private file
  * read-only, 4 private file writable, 5 shared or special (shmem, memfd/hostshm, device).  [6] and [7] stay the fault-around / prefault counters. */
@@ -781,12 +809,38 @@ static int lkl_quartet_show(struct seq_file *m, void *v)
 
 		for (c = 0; c < 6; c++)
 			seq_printf(m, "pq_%s n=%llu lock=%llu flush=%llu lookup=%llu project=%llu\n", cname[c],
-				   lkl_mm_profile_read(&lkl_kernel_pq_cost[c][0]),
-				   lkl_mm_profile_read(&lkl_kernel_pq_cost[c][1]),
-				   lkl_mm_profile_read(&lkl_kernel_pq_cost[c][2]),
-				   lkl_mm_profile_read(&lkl_kernel_pq_cost[c][3]),
-				   lkl_mm_profile_read(&lkl_kernel_pq_cost[c][4]));
+				   lkl_pq_read(c, 0), lkl_pq_read(c, 1),
+				   lkl_pq_read(c, 2), lkl_pq_read(c, 3),
+				   lkl_pq_read(c, 4));
 	}
+#if defined(LKL_MM_DIAG) && LKL_MM_DIAG
+	{
+		struct lkl_mm_diag_cpu sum = {};
+		unsigned int cpu;
+
+		for (cpu = 0; cpu < nr_cpu_ids; cpu++) {
+			const struct lkl_mm_diag_cpu *d = &lkl_mm_diag[cpu];
+
+			sum.fork_starts += READ_ONCE(d->fork_starts);
+			sum.fork_unmap_ops += READ_ONCE(d->fork_unmap_ops);
+			sum.fork_unmap_slots += READ_ONCE(d->fork_unmap_slots);
+			sum.fork_protect_ops += READ_ONCE(d->fork_protect_ops);
+			sum.fork_protect_slots += READ_ONCE(d->fork_protect_slots);
+			sum.projection_only_faults += READ_ONCE(d->projection_only_faults);
+			sum.strict_starts += READ_ONCE(d->strict_starts);
+			sum.relaxed_starts += READ_ONCE(d->relaxed_starts);
+			sum.busy_waits += READ_ONCE(d->busy_waits);
+		}
+		seq_printf(m, "mm_diag fork_ranges=%llu fork_unmap_ops=%llu fork_unmap_slots=%llu fork_protect_ops=%llu fork_protect_slots=%llu projection_only_faults=%llu strict_starts=%llu relaxed_starts=%llu busy_waits=%llu\n",
+			   sum.fork_starts, sum.fork_unmap_ops, sum.fork_unmap_slots,
+			   sum.fork_protect_ops, sum.fork_protect_slots,
+			   sum.projection_only_faults, sum.strict_starts,
+			   sum.relaxed_starts, sum.busy_waits);
+	}
+#endif
+#if defined(LKL_MM_DIAG) && LKL_MM_DIAG && defined(CONFIG_LKL_SMP)
+	lkl_cpu_relax_nap_sites(m);
+#endif
 	seq_printf(m,
 		"rehome_eagain_retries %ld\n"
 		"rehome_eagain_exhausted %ld\n"
@@ -911,13 +965,17 @@ retry_after_split:
 						put_page(pages[i]);
 				if (!error) {
 					struct vm_area_struct *cvma = vma_lookup(mm, address);
+#ifdef CONFIG_LKL_SMP
+					u64 *c = lkl_fault_cpu[raw_smp_processor_id()].pq[cvma ? lkl_kernel_fault_class(cvma) : 5];
+#else
 					u64 *c = lkl_kernel_pq_cost[cvma ? lkl_kernel_fault_class(cvma) : 5];
+#endif
 
-					lkl_mm_profile_add(&c[0], 1);
-					lkl_mm_profile_add(&c[1], t_lock1 - t_lock0);
-					lkl_mm_profile_add(&c[2], t_flush - t_lock1);
-					lkl_mm_profile_add(&c[3], t_lookup - t_flush);
-					lkl_mm_profile_add(&c[4], lkl_cpu_acct_tsc() - t_lookup);
+					c[0]++;
+					c[1] += t_lock1 - t_lock0;
+					c[2] += t_flush - t_lock1;
+					c[3] += t_lookup - t_flush;
+					c[4] += lkl_cpu_acct_tsc() - t_lookup;
 				}
 #ifdef CONFIG_LKL_EXT_USER_THP
 				if (op.kind == LKL_EXT_USER_PROJECT_MAP2M &&
@@ -1235,6 +1293,23 @@ retry:
 		goto bad_area;
 	if (vma->vm_file)
 		LKL_FAULT_ADD(file_calls, 1);
+#if defined(LKL_MM_DIAG) && LKL_MM_DIAG
+	{
+		struct lkl_ext_user_projection existing;
+		struct page *pinned;
+		u32 required = (flags & FAULT_FLAG_WRITE) ? LKL_EXT_USER_PROT_WRITE :
+			(flags & FAULT_FLAG_INSTRUCTION) ? LKL_EXT_USER_PROT_EXEC :
+			LKL_EXT_USER_PROT_READ;
+
+		if (!lkl_kernel_lookup(mm, address, !!(flags & FAULT_FLAG_WRITE),
+				       &existing, &pinned, NULL)) {
+			if (existing.prot & required)
+				lkl_mm_diag[raw_smp_processor_id()].projection_only_faults++;
+			if (pinned)
+				put_page(pinned);
+		}
+	}
+#endif
 	before = lkl_cpu_acct_tsc();
 	fault = handle_mm_fault(vma, address & PAGE_MASK, flags, NULL);
 	before = lkl_cpu_acct_tsc() - before;
@@ -1330,6 +1405,9 @@ projected:
 		goto retry;
 	}
 	if (error == -EBUSY) {
+#if defined(LKL_MM_DIAG) && LKL_MM_DIAG
+		lkl_mm_diag[raw_smp_processor_id()].busy_waits++;
+#endif
 		if (!lkl_kernel_wait_invalidation(mm->context.ext_user))
 			goto retry;
 		/* A fatal signal interrupted the wait; let the common tail deliver it. */
@@ -1592,7 +1670,10 @@ int lkl_ext_user_fault_profile_snapshot(struct lkl_ext_user_fault_profile *out)
 	out->retries = LKL_FAULT_READ(retries);
 	out->project_calls = LKL_FAULT_READ(project_calls);
 	out->project_cycles = LKL_FAULT_READ(project_cycles);
-	out->max_lease_cycles = LKL_FAULT_READ(max_lease_cycles);
+	out->max_lease_cycles = 0;
+	for (i = 0; i < nr_cpu_ids; i++)
+		out->max_lease_cycles = max(out->max_lease_cycles,
+			READ_ONCE(lkl_fault_cpu[i].profile.max_lease_cycles));
 	for (i = 0; i < ARRAY_SIZE(out->class_calls); i++) {
 		out->class_calls[i] = LKL_FAULT_READ(class_calls[i]);
 		out->class_blocks[i] = LKL_FAULT_READ(class_blocks[i]);

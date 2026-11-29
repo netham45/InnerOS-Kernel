@@ -645,6 +645,23 @@ struct task_struct *lkl_host_bound_task(void)
 	return task && !READ_ONCE(task->exit_state) ? task : NULL;
 }
 
+/*
+ * What an exited endpoint's host thread still does to its handle (the EXIT
+ * lifecycle record, notifier and binding teardown) is private to the owner
+ * or under the registry lock, and never sleeps: no task context is needed.
+ */
+bool lkl_host_exit_tail(void)
+{
+	struct lkl_task_binding *binding = current_binding();
+
+	if (!binding || !binding->external || !binding->task ||
+	    !READ_ONCE(binding->task->exit_state))
+		return false;
+	/* lkl_cpu_get() asks once per outer acquisition, which then borrows. */
+	__atomic_fetch_add(&control_exit_tails, 1, __ATOMIC_RELAXED);
+	return true;
+}
+
 bool lkl_host_is_control_task(const struct task_struct *task)
 {
 	return task && task == READ_ONCE(control_host);
@@ -657,28 +674,82 @@ bool lkl_host_control_owned(void)
 	return owner && owner == lkl_ops->thread_self();
 }
 
-int lkl_host_control_lock(bool nowait, struct task_struct **task)
+int lkl_host_control_lock(bool nowait, unsigned long site,
+			  struct task_struct **task)
 {
+	u64 start = 0;
+
 	*task = NULL;
 	if (!smp_load_acquire(&external_mode) || lkl_host_bound_task() ||
 	    lkl_host_control_owned())
 		return 0;
 
-	if (nowait) {
-		if (!lkl_smp_ops.mutex_trylock(control_host_lock))
+	if (!lkl_smp_ops.mutex_trylock(control_host_lock)) {
+		if (nowait)
 			return -EBUSY;
-	} else {
+		start = lkl_cpu_acct_tsc();
 		lkl_ops->mutex_lock(control_host_lock);
 	}
 	WRITE_ONCE(control_host_owner, lkl_ops->thread_self());
+	control_acct.hold_pc = site;
+	control_acct.hold_start_tsc = lkl_cpu_acct_tsc();
+	control_acct.locks++;
+	if (start) {
+		u64 waited = control_acct.hold_start_tsc - start;
+
+		control_acct.contended++;
+		control_acct.wait_tsc += waited;
+		if (waited > control_acct.wait_max_tsc)
+			control_acct.wait_max_tsc = waited;
+	}
 	*task = READ_ONCE(control_host);
 	return 0;
 }
 
 void lkl_host_control_unlock(void)
 {
+	u64 held = lkl_cpu_acct_tsc() - control_acct.hold_start_tsc;
+	unsigned int i;
+
+	/* The last slot collects every site after the table filled. */
+	for (i = 0; i < CONTROL_ACCT_SITES - 1; i++)
+		if (control_acct.site[i].pc == control_acct.hold_pc ||
+		    !control_acct.site[i].pc)
+			break;
+	if (i < CONTROL_ACCT_SITES - 1)
+		control_acct.site[i].pc = control_acct.hold_pc;
+	control_acct.site[i].holds++;
+	control_acct.site[i].tsc += held;
+	if (held > control_acct.site[i].max_tsc)
+		control_acct.site[i].max_tsc = held;
 	WRITE_ONCE(control_host_owner, 0);
 	lkl_ops->mutex_unlock(control_host_lock);
+}
+
+/*
+ * totals: reservations, contended ones, their wait cycles and longest wait,
+ * exit tails that borrowed instead. sites[i]: acquirer pc (0 in the overflow
+ * slot), holds, held cycles, longest hold. Returns the site rows written.
+ */
+unsigned int lkl_host_control_acct_snapshot(u64 totals[5], u64 (*sites)[4],
+					    unsigned int max)
+{
+	unsigned int i;
+
+	totals[0] = READ_ONCE(control_acct.locks);
+	totals[1] = READ_ONCE(control_acct.contended);
+	totals[2] = READ_ONCE(control_acct.wait_tsc);
+	totals[3] = READ_ONCE(control_acct.wait_max_tsc);
+	totals[4] = __atomic_load_n(&control_exit_tails, __ATOMIC_RELAXED);
+	if (max > CONTROL_ACCT_SITES)
+		max = CONTROL_ACCT_SITES;
+	for (i = 0; i < max; i++) {
+		sites[i][0] = READ_ONCE(control_acct.site[i].pc);
+		sites[i][1] = READ_ONCE(control_acct.site[i].holds);
+		sites[i][2] = READ_ONCE(control_acct.site[i].tsc);
+		sites[i][3] = READ_ONCE(control_acct.site[i].max_tsc);
+	}
+	return max;
 }
 
 int lkl_host_control_begin(void)
@@ -688,7 +759,9 @@ int lkl_host_control_begin(void)
 
 	if (!task && !smp_load_acquire(&external_mode))
 		return -ENODEV;
-	ret = external_cpu_get();
+	/* Callers may sleep in Linux, also on an exited endpoint's thread. */
+	ret = external_cpu_got(lkl_cpu_get_task(
+		(unsigned long)__builtin_return_address(0)));
 
 	if (ret < 0)
 		return ret;

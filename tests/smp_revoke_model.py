@@ -212,12 +212,47 @@ def report(notifier, mutation, expected=None, required=()):
     return ok
 
 
+def release_model():
+    """Early put unhashes before the generic walk; callback still pins mm."""
+    for callback_before_walk in (False, True):
+        hashed = True
+        mm_count = 2
+        projectors = 1
+        dying = False
+        # exit_mmap releases endpoints before dropping the subscription.
+        dying = True
+        projectors = 0
+        hashed = False
+        if callback_before_walk:
+            mm_count -= 1
+        assert not hashed and not projectors and dying
+        # No hashed entry means mn_hlist_release never waits for SRCU.
+        assert mm_count >= 1
+        if not callback_before_walk:
+            mm_count -= 1
+        assert mm_count == 1
+    return True
+
+
+def profile_model():
+    """Per-token totals sum; max and per-fork range/slot totals do not."""
+    cpu = [dict(faults=3, max_cycles=100, forks=2, slots=8),
+           dict(faults=5, max_cycles=70, forks=1, slots=12)]
+    assert sum(slot['faults'] for slot in cpu) == 8
+    assert max(slot['max_cycles'] for slot in cpu) == 100
+    assert sum(slot['forks'] for slot in cpu) == 3
+    assert sum(slot['slots'] for slot in cpu) == 20
+    return True
+
+
 def selftest():
     ok = report(False, None, required=('queue-overflow', 'revoke-all',
                                       'queue-during-batch', 'clear-pinned-sample',
                                       'revoke-ready-return-0', 'free-0', 'free-1'))
     ok &= report(True, None, required=('overlap-start', 'end-with-other-open',
                                       'fault-blocked', 'fault-retries', 'free-0', 'free-1'))
+    ok &= release_model()
+    ok &= profile_model()
     for mutation, (notifier, expected) in MUTANTS.items():
         ok &= report(notifier, mutation, expected)
     print('RESULT', 'OK' if ok else 'FAIL')

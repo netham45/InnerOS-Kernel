@@ -6,6 +6,7 @@
 #include "mm_pte.h"
 #include "lkl_keep.h"
 #include "lkl_mm.h"
+#include "lkl_mm_counter.h"
 
 extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
 
@@ -19,6 +20,21 @@ static ps5_u64 text;
 static ps5_u32 X_pages(void);
 static ps5_u32 unreadable_logged;
 static struct ps5_ptpool_stats st = { 0, 0, 0, 0, 0xffffffffu, 0 };
+static struct ptpool_check_slot {
+    ps5_u32 checks, walks, granted_pages;
+    char pad[64];
+} __attribute__((aligned(64))) check_slots[LKL_MM_COUNTER_CPUS + 1];
+#define POOL_ADD(f, n) do { unsigned cpu_ = lkl_mm_counter_slot(); \
+    lkl_mm_counter_add32(&check_slots[cpu_].f, cpu_, (n)); } while (0)
+static void ptpool_totals(struct ps5_ptpool_stats *out)
+{
+    out->checks = out->walks = out->granted_pages = 0;
+    for (unsigned cpu = 0; cpu <= LKL_MM_COUNTER_CPUS; cpu++) {
+        out->checks += __atomic_load_n(&check_slots[cpu].checks, __ATOMIC_RELAXED);
+        out->walks += __atomic_load_n(&check_slots[cpu].walks, __ATOMIC_RELAXED);
+        out->granted_pages += __atomic_load_n(&check_slots[cpu].granted_pages, __ATOMIC_RELAXED);
+    }
+}
 #ifdef LKL_SMP
 static ps5_u32 pool0_pending;
 #endif
@@ -63,7 +79,7 @@ int ps5_ptpool_read(struct ps5_ptpool *out)
     }
     r->mtx_unlock((char *)(unsigned long)pool + PS5_PT_POOL_LOCK, 0, 0, 0);
     out->free = n;
-    __atomic_add_fetch(&st.walks, 1, __ATOMIC_RELAXED);
+    POOL_ADD(walks, 1);
     __atomic_store_n(&st.last_free, n, __ATOMIC_RELAXED);
 #ifdef LKL_SMP
     ps5_u32 old = __atomic_load_n(&st.min_free, __ATOMIC_RELAXED);
@@ -182,7 +198,9 @@ static void note_level(ps5_u32 free)
 
         if (free < levels[i] && (__atomic_load_n(&level_armed, __ATOMIC_RELAXED) & bit)) {
             __atomic_and_fetch(&level_armed, ~bit, __ATOMIC_RELAXED);
-            lkl_printf("ps5: ptpool: free fell to %u (below %u): guard checks=%u refused=%u granted=%u pages\n", free, levels[i], st.checks, st.refused, st.granted_pages);
+            struct ps5_ptpool_stats snap;
+            ps5_ptpool_stats_get(&snap);
+            lkl_printf("ps5: ptpool: free fell to %u (below %u): guard checks=%u refused=%u granted=%u pages\n", free, levels[i], snap.checks, snap.refused, snap.granted_pages);
         } else if (free >= levels[i] + 256) {
             __atomic_or_fetch(&level_armed, bit, __ATOMIC_RELAXED);
         }
@@ -199,19 +217,15 @@ void ps5_ptpool_sample(const char *where)
         return;
     if (ps5_ptpool_read(&p) != 0)
         return;
-#ifdef LKL_SMP
-    const ps5_u32 granted = PS5_STAT_GET(st.granted_pages);
+    {
+        struct ps5_ptpool_stats snap;
 
-    if (ps5_ptres_active())
-        lkl_printf("ps5: ptpool: free=%u at %s (guard granted %u pages), reserve free=%u of %u\n", p.free, where, granted, ps5_ptres_free(), X_pages());
-    else
-        lkl_printf("ps5: ptpool: free=%u at %s (guard granted %u pages)\n", p.free, where, granted);
-#else
-    if (ps5_ptres_active())
-        lkl_printf("ps5: ptpool: free=%u at %s (guard granted %u pages), reserve free=%u of %u\n", p.free, where, st.granted_pages, ps5_ptres_free(), X_pages());
-    else
-        lkl_printf("ps5: ptpool: free=%u at %s (guard granted %u pages)\n", p.free, where, st.granted_pages);
-#endif
+        ps5_ptpool_stats_get(&snap);
+        if (ps5_ptres_active())
+            lkl_printf("ps5: ptpool: free=%u at %s (guard granted %u pages), reserve free=%u of %u\n", p.free, where, snap.granted_pages, ps5_ptres_free(), X_pages());
+        else
+            lkl_printf("ps5: ptpool: free=%u at %s (guard granted %u pages)\n", p.free, where, snap.granted_pages);
+    }
 }
 
 #ifdef LKL_SMP
@@ -222,7 +236,7 @@ int ps5_ptpool_allow(ps5_u32 need)
 {
     struct ps5_ptpool p;
 
-    __atomic_add_fetch(&st.checks, 1, __ATOMIC_RELAXED);
+    POOL_ADD(checks, 1);
     if (need == 0)
         return 0;
     if (ps5_ptpool_read(&p) != 0) {
@@ -249,7 +263,7 @@ int ps5_ptpool_allow(ps5_u32 need)
         note_level(p.free);
         return 12;
     }
-    __atomic_add_fetch(&st.granted_pages, need, __ATOMIC_RELAXED);
+    POOL_ADD(granted_pages, need);
     note_level(p.free);
     return 0;
 }
@@ -306,6 +320,7 @@ int ps5_ptpool_check(void *pmap, ps5_u64 va, ps5_u64 bytes, int leaf)
 void ps5_ptpool_stats_get(struct ps5_ptpool_stats *out)
 {
     PS5_STATS_READ(out, st);
+    ptpool_totals(out);
 }
 
 extern void lkl_mm_stats(struct lkl_mm_stats *out) __attribute__((weak));        /* absent in the staged bring-up image (no projector linked): the mm counters then read 0 */
@@ -333,13 +348,13 @@ void lkl_target_stats_line(void)
     if (lkl_mm_stats != 0)
         lkl_mm_stats(&ms);
     /* lkl_printf formats into a 200 byte buffer (host_log.c): one line longer than 199 characters loses its tail (the m3bm line lost shortage/naps/err), so two lines */
-#ifdef LKL_SMP
-    lkl_printf("ps5: stats: ptpool last_free=%u min_free=%u checks=%u refused=%u granted=%u walks=%u\n",
-               PS5_STAT_GET(st.last_free), PS5_STAT_GET(st.min_free), PS5_STAT_GET(st.checks),
-               PS5_STAT_GET(st.refused), PS5_STAT_GET(st.granted_pages), PS5_STAT_GET(st.walks));
-#else
-    lkl_printf("ps5: stats: ptpool last_free=%u min_free=%u checks=%u refused=%u granted=%u walks=%u\n", st.last_free, st.min_free, st.checks, st.refused, st.granted_pages, st.walks);
-#endif
+    {
+        struct ps5_ptpool_stats p;
+
+        ps5_ptpool_stats_get(&p);
+        lkl_printf("ps5: stats: ptpool last_free=%u min_free=%u checks=%u refused=%u granted=%u walks=%u\n",
+                   p.last_free, p.min_free, p.checks, p.refused, p.granted_pages, p.walks);
+    }
     lkl_printf("ps5: stats: mm attached=%llu live=%llu map_rw=%llu map_ro=%llu unmap=%llu/%llu prot=%llu shortage=%llu naps=%llu err=%llu\n", (unsigned long long)ms.attached,
                (unsigned long long)ms.vmproj_live, (unsigned long long)ms.map_rw, (unsigned long long)ms.map_ro, (unsigned long long)ms.unmap_calls, (unsigned long long)ms.unmap_pages,
                (unsigned long long)ms.protect_calls, (unsigned long long)ms.map_shortage, (unsigned long long)ms.map_backoff_naps, (unsigned long long)ms.errors);

@@ -181,6 +181,11 @@ static int lkl_kernel_invalidate_start(struct mmu_notifier *notifier,
 
 	if (!mmu_notifier_range_blockable(range))
 		return -EAGAIN;
+#if defined(LKL_MM_DIAG) && LKL_MM_DIAG
+	lkl_mm_diag[raw_smp_processor_id()].strict_starts++;
+	if (range->flags & LKL_EXT_USER_FORK_INVALIDATION)
+		lkl_mm_diag[raw_smp_processor_id()].fork_starts++;
+#endif
 	atomic64_inc(&context->uaccess_generation);
 	mutex_lock(&context->projection_lock);
 #ifdef CONFIG_LKL_SMP
@@ -191,6 +196,17 @@ static int lkl_kernel_invalidate_start(struct mmu_notifier *notifier,
 	    op.address < LKL_EXT_USER_TASK_SIZE) {
 		op.length = PAGE_ALIGN(min_t(unsigned long, range->end,
 			LKL_EXT_USER_TASK_SIZE)) - op.address;
+#if defined(LKL_MM_DIAG) && LKL_MM_DIAG
+		if (range->flags & LKL_EXT_USER_FORK_INVALIDATION) {
+			struct lkl_kernel_projector *projector;
+			struct lkl_mm_diag_cpu *diag = &lkl_mm_diag[raw_smp_processor_id()];
+
+			list_for_each_entry(projector, &context->projectors, link) {
+				diag->fork_unmap_ops++;
+				diag->fork_unmap_slots += op.length / PAGE_SIZE;
+			}
+		}
+#endif
 		lkl_kernel_revoke(context, &op, 1);
 		lkl_mm_profile_add(&lkl_kernel_inval_profile.count[3][0], 1);
 		if (range->flags & LKL_EXT_USER_RMAP_CLEAR_INVALIDATION)
@@ -254,10 +270,16 @@ static void lkl_kernel_release_locked(struct lkl_ext_mm *context)
 #endif
 }
 
-static void lkl_kernel_release_notifier(struct mmu_notifier *notifier,
-	struct mm_struct *mm)
+void lkl_ext_user_exit_mmap(struct mm_struct *mm)
 {
 	struct lkl_ext_mm *context = mm->context.ext_user;
+	struct mmu_notifier *notifier;
+
+	if (!context)
+		return;
+	notifier = context->notifier;
+	if (!notifier)
+		return;
 
 	mutex_lock(&context->projection_lock);
 #ifdef CONFIG_LKL_SMP
@@ -273,6 +295,9 @@ static void lkl_kernel_release_notifier(struct mmu_notifier *notifier,
 #ifdef CONFIG_LKL_SMP
 	wake_up_all(&context->invalidate_wait);
 #endif
+	/* Unhash before the generic release walk; the SRCU callback retains
+	 * the subscription and its mm_count reference until readers finish.
+	 */
 	mmu_notifier_put(notifier);
 }
 
@@ -281,5 +306,4 @@ static const struct mmu_notifier_ops lkl_kernel_notifier_ops = {
 	.free_notifier = lkl_kernel_free_notifier,
 	.invalidate_range_start = lkl_kernel_invalidate_start,
 	.invalidate_range_end = lkl_kernel_invalidate_end,
-	.release = lkl_kernel_release_notifier,
 };

@@ -225,15 +225,21 @@ slot_mask(lkl_u64 group, lkl_u64 from, lkl_u64 to)
  */
 #define LEAF_BYTES  PS5_WINDOW_BYTES
 #define LEAF_SLOTS  (LEAF_BYTES / PAGE_SZ)
-static lkl_u32 leaf_cnt[4];                 /* [0] leaves installed, [1] refused as ineligible, [2] leaves dropped whole, [3] windows cleared before a leaf */
+static struct leaf_counter_slot {
+    lkl_u32 n[4];
+    char pad[64];
+} __attribute__((aligned(64))) leaf_cnt[LKL_MM_COUNTER_CPUS + 1];
+#define LEAF_ADD(k, amount) do { unsigned cpu_ = lkl_mm_counter_slot(); \
+    lkl_mm_counter_add32(&leaf_cnt[cpu_].n[k], cpu_, (amount)); } while (0)
 void lkl_mm_leaf_counts(lkl_u32 out[4]);
 void
 lkl_mm_leaf_counts(lkl_u32 out[4])
 {
-    unsigned i;
-
-    for (i = 0; i < 4; i++)
-        out[i] = __atomic_load_n(&leaf_cnt[i], __ATOMIC_RELAXED);
+    for (unsigned k = 0; k < 4; k++) {
+        out[k] = 0;
+        for (unsigned cpu = 0; cpu <= LKL_MM_COUNTER_CPUS; cpu++)
+            out[k] += __atomic_load_n(&leaf_cnt[cpu].n[k], __ATOMIC_RELAXED);
+    }
 }
 
 /* drop the leaf of the window at `w` (2 MiB aligned) if there is one */
@@ -244,7 +250,7 @@ drop_leaf_at(struct lkl_vmproj *vp, lkl_u64 w)
 
     if (ps5_pde_probe(vp->pmap, w, &e) == 0 && (e & PS5_PTE_SEEN) != 0 && (e & PS5_PTE_PS) != 0) {
         (void)ps5_mm_remove(vp->pmap, w, w + LEAF_BYTES);
-        __atomic_add_fetch(&leaf_cnt[2], 1, __ATOMIC_RELAXED);
+        LEAF_ADD(2, 1);
     }
 }
 
@@ -280,7 +286,7 @@ leaf_map(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
     if (ps5_pde_probe(vp->pmap, va, &e) == 0 && (e & PS5_PTE_SEEN) != 0) {
         /* a PT page of 16 KiB groups (or an older leaf) is in the way: clear the whole window (Sony frees its PT page), then the PDE must be absent */
         (void)ps5_mm_remove(vp->pmap, va, va + LEAF_BYTES);
-        __atomic_add_fetch(&leaf_cnt[3], 1, __ATOMIC_RELAXED);
+        LEAF_ADD(3, 1);
         if (ps5_pde_probe(vp->pmap, va, &e) == 0 && (e & PS5_PTE_SEEN) != 0)
             goto ineligible;
     }
@@ -310,14 +316,14 @@ leaf_map(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
         (void)ps5_mm_remove(vp->pmap, va, va + LEAF_BYTES);              /* not the entry we asked for: never leave it mapped */
         goto ineligible;
     }
-    __atomic_add_fetch(&leaf_cnt[0], 1, __ATOMIC_RELAXED);
+    LEAF_ADD(0, 1);
     if (prot & LKL_MM_PROT_WRITE)
         STAT_ADD(map_rw, 1);
     else
         STAT_ADD(map_ro, 1);
     return 0;
 ineligible:
-    __atomic_add_fetch(&leaf_cnt[1], 1, __ATOMIC_RELAXED);
+    LEAF_ADD(1, 1);
     return -LKL_MM_E_LEAF_INELIGIBLE;
 }
 
@@ -554,7 +560,7 @@ granule_protect(struct lkl_vmproj *vp, lkl_u64 address, lkl_u64 length, lkl_u32 
         STAT_ADD(stale_ops, 1);
         return 0;
     }
-    __atomic_add_fetch(&leaf_cnt[2], ps5_pde_drop_leaves(vp->pmap, address & ~(LEAF_BYTES - 1), (end + LEAF_BYTES - 1) & ~(LEAF_BYTES - 1)), __ATOMIC_RELAXED);   /* a PROTECT touching a leaf drops it whole */
+    LEAF_ADD(2, ps5_pde_drop_leaves(vp->pmap, address & ~(LEAF_BYTES - 1), (end + LEAF_BYTES - 1) & ~(LEAF_BYTES - 1)));   /* a PROTECT touching a leaf drops it whole */
     for (group = address & ~G_MASK; group < end;) {              /* only the groups inside present page-table windows: a PROTECT over a mostly-empty range walks nothing there */
         lkl_u64 run_end, w = ps5_pde_next_run(vp->pmap, group, end, &run_end), g, stop;
 

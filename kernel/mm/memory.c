@@ -1420,7 +1420,8 @@ copy_page_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma)
 
 	if (is_cow) {
 		mmu_notifier_range_init(&range, MMU_NOTIFY_PROTECTION_PAGE,
-					0, src_mm, addr, end);
+					LKL_EXT_USER_FORK_INVALIDATION,
+					src_mm, addr, end);
 		LKL_ACCT_FORK_NOTIFIER(src_mm,
 			LKL_CPU_ACCT_PH_CLONE_NOTIF_START, end - addr,
 			mmu_notifier_invalidate_range_start(&range));

@@ -692,7 +692,13 @@ blob and SMP.** Their fixed RX/RW boundaries differ (12 and 13 MiB).
    tokens to do work and overlap under load, zero watchdog trips, and zero
    borrowed-schedule refusals. `ps5: prof` emits a per-token holder summary
    once per window; `ps5: lease: native spin waits` reports count, unsafe
-   context skips, and longest observed elapsed TSC time. End with clean
+   context skips, and longest observed elapsed TSC time.
+   `ps5: lease: control` counts the shared control task's reservations
+   (all, contended, wait cycles, longest wait) and the exit tails that
+   borrowed a token instead, followed by its four largest acquirer sites
+   (relative to `lkl_cpu_get`); `ps5: lease: load` gives the load-average
+   terms (runnable tasks including one idle carrier per CPU,
+   load-contributing sleepers, parked endpoints). End with clean
    HALT/FINI and no live pmaps, native threads, callbacks, or RAM exports.
 
 Sony FIFO has no periodic equal-priority rotation, and putting a waiter at

@@ -14,6 +14,8 @@ Explore three small state spaces rather than multiplying unrelated dimensions:
   can use only CPU0. Put alternates the grant class when both classes contend.
   Unbound control callers reserve the shared task before asking for a token
   (cpu_lease.inc:432-462,724-818, external_files.inc:632-654, syscalls.c:70-91).
+  An exited endpoint's host thread completing its exit record is an ANY
+  caller: it borrows a token without the control task (lkl_cpu_get_as).
   DEAD removes an ungranted host waiter before its cancel callback; a grant
   that won the race returns normally and sees the closed admission flag. The
   callback cancels the lease registrations and retires its original gate ref
@@ -666,6 +668,24 @@ def report(case, mutation=None, expected=None, required=()):
     return ok
 
 
+def nap_site_model():
+    """Distinct wait sites and CPUs retain their own durations and unsafe counts."""
+    slots = {}
+    for cpu, site, duration in ((0, 'spin_lock', 100), (0, 'csd', 300),
+                                (1, 'spin_lock', 200), (0, 'spin_lock', None)):
+        stat = slots.setdefault((cpu, site), [0, 0, 0, 0])
+        if duration is None:
+            stat[3] += 1
+        else:
+            stat[0] += 1
+            stat[1] += duration
+            stat[2] = max(stat[2], duration)
+    assert slots[(0, 'spin_lock')] == [1, 100, 100, 1]
+    assert slots[(0, 'csd')] == [1, 300, 300, 0]
+    assert slots[(1, 'spin_lock')] == [1, 200, 200, 0]
+    return True
+
+
 def main():
     cases = (*LEASE_CASES, 'wake-1', 'wake-2', 'confirm', *LAZY_CASES, 'pinned-retry', *VFORK_CASES)
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -689,6 +709,7 @@ def main():
             ok &= report(case, required=required)
         for mutation, (case, expected) in MUTANTS.items():
             ok &= report(case, mutation, expected)
+        ok &= nap_site_model()
         print('RESULT', 'OK' if ok else 'FAIL')
         return 0 if ok else 1
     if a.mutation:
