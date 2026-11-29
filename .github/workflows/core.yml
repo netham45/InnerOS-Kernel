@@ -35,6 +35,27 @@ jobs:
           git init -q "$source"
           git -C "$source" fetch --depth=1 https://github.com/lkl/linux.git "$(<kernel/.upstream)"
           git -C "$source" checkout --detach FETCH_HEAD
+      - name: Restore the pinned BusyBox test fixture
+        id: busybox-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: build/ps5core-p3/battery-deps/busybox
+          key: ps5-battery-busybox-${{ runner.arch }}-${{ hashFiles('tools/ps5-p3-rootfs.py') }}
+      - name: Prepare the pinned BusyBox test fixture
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from runpy import run_path
+
+          rootfs = run_path('tools/ps5-p3-rootfs.py')
+          rootfs['battery_busybox'](Path('build/ps5core-p3'))
+          PY
+      - name: Save the verified BusyBox test fixture
+        if: steps.busybox-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: build/ps5core-p3/battery-deps/busybox
+          key: ${{ steps.busybox-cache.outputs.cache-primary-key }}
       - name: Run snapshot-compatible host tests
         env:
           LKL_KERNEL_SRC: ${{ runner.temp }}/lkl-upstream
