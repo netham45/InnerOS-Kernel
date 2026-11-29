@@ -129,7 +129,7 @@ endif
 
 ifeq ($(CONFIG_LKL_SMP),y)
 LKL_ENTRY_POINTS += lkl_cpu_dead_release lkl_thread_borrowed_schedule_refusals lkl_register_smp_host_ops
-LKL_ENTRY_POINTS += lkl_cpu_token_acct_snapshot
+LKL_ENTRY_POINTS += lkl_cpu_token_acct_snapshot lkl_cpu_wait_kind_snapshot
 LKL_ENTRY_POINTS += lkl_cpu_acct_bind_snapshot
 endif
 ifneq ($(findstring -DLKL_PS5_TOKEN_SAMPLER=1,$(KCFLAGS)),)

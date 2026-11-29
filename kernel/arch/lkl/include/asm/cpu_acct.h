@@ -51,6 +51,9 @@ struct lkl_cpu_token_acct {
 	u64 rq_switch_count, rq_switch_tsc, rq_switch_max_tsc;
 };
 int lkl_cpu_token_acct_snapshot(unsigned int cpu, struct lkl_cpu_token_acct *out);
+/* Sum of successful waited acquisitions by queue: 0 any-token, 1 targeted.
+ * Counts and TSC cycles are read lock-free across all SMP tokens. */
+void lkl_cpu_wait_kind_snapshot(u64 n[2], u64 tsc[2]);
 #endif
 
 /* Layout is tools/lkl/include/lkl_ext_user.h's struct lkl_ext_acct_stamps. */
