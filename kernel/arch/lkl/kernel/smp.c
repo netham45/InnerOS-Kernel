@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/completion.h>
+#include <linux/cache.h>
 #include <linux/cpu.h>
+#include <linux/export.h>
 #include <linux/irq_work.h>
 #include <linux/kthread.h>
 #include <linux/sched/mm.h>
@@ -12,7 +14,11 @@
 #include <asm/cpu.h>
 #include <asm/mmu_context.h>
 #include <asm/host_ops.h>
+#include <asm/sections.h>
 #ifdef CONFIG_LKL_EXT_USER_QUARTET
+unsigned long __per_cpu_offset[NR_CPUS] __read_mostly;
+EXPORT_SYMBOL(__per_cpu_offset);
+
 /*
  * Dynamic per-CPU areas are backed by 16 KiB native mappings on PS5.  The
  * generic 4 KiB atom makes successive units 100 KiB apart, so no alignment
