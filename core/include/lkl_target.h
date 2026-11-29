@@ -19,9 +19,10 @@
  *   LKL_TARGET_KSTACK_UNIT   bytes of one `pages` unit of a kernel thread's stack (kproc_create/kproc_kthread_add `pages`, td_kstack_pages): 4 KiB on
  *                          FreeBSD, 16 KiB on the PS5 (vm_thread_new 0x560810: kva_alloc((pages << 14) + 0x4000)).
  *   LKL_TARGET_KTHREAD_PAGES `pages` of every LKL kthread: 32 x 4 KiB = 128 KiB on FreeBSD, 8 x 16 KiB = 128 KiB on the PS5 (the PS5 clamps `pages` to 32).
- *   LKL_TARGET_VMALLOC_RESERVE bytes of KVA host_mem reserves behind the RAM for Linux's hosted vmalloc window (Linux's window is 4 GiB; vmalloc grows
- *                          upward from its start, a request beyond the reservation is refused cleanly): FreeBSD the full 4 GiB; PS5 256 MiB (each 2 MiB of new kernel KVA costs a page-table page from the OS-wide pool), because the
- *                          size of the PS5's kernel_arena is not known (docs/PS5_FIRST_CORE_RUN.md Q8) and one failing kva_alloc must not be the first sign.
+ *   LKL_TARGET_VMALLOC_RESERVE bytes of KVA host_mem reserves behind the RAM for Linux's hosted vmalloc window: FreeBSD 4 GiB; PS5 256 MiB.
+ *                          These sizes must match the target's LKL_VMALLOC_WINDOW: percpu areas are allocated from the TOP of Linux's window,
+ *                          so a larger kernel range fails to map immediately even if ordinary bottom-up vmalloc appears to work. PS5 limits
+ *                          the reservation because each 2 MiB of new kernel KVA costs a page-table page from the OS-wide pool.
  *   LKL_TARGET_TRACK_LEAVERS 1 = every LKL kthread records its thread before its final host-count decrement, and the target's finalizer can wait until each recorded
  *                          thread has left the blob's text (core/host/host_thread.c `lkl_host_leavers_gone`).  Needed where nothing outside the blob waits for the kproc to
  *                          vanish before the image is overwritten (PS5 re-init, docs/PS5_PORT_PLAN.md 3.5).  FreeBSD 0: the native loader's unload scan covers it and the

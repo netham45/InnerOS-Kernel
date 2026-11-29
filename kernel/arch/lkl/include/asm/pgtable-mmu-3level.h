@@ -167,12 +167,15 @@ extern unsigned long lkl_vmalloc_start;		/* bootmem.c: memory_end + 8 MiB unless
 // TODO:
 #define PKMAP_BASE (((TASK_SIZE - 2 * PAGE_SIZE) - LAST_PKMAP * PAGE_SIZE) & PMD_MASK)
 /*
- * Hosted kernel aliases (vmalloc, init_mm) are host mappings placed at these fixed addresses in the supervisor (MAP_FIXED_NOREPLACE).
- * An unbounded window (everything up to TASK_SIZE) overlaps whatever else the host process maps (a PS5 supervisor image at
- * 0x200000000, shared-kernel arenas): bound it so the runtime can prove the window disjoint from every other planned range at
- * startup (lkl_va_layout_plan, src/lkl/layout.c).
+ * Hosted kernel aliases (vmalloc, init_mm) must fit in the KVA that the
+ * target's host_mem reserves. PS5 reserves 256 MiB to limit native
+ * page-table consumption; FreeBSD reserves the original 4 GiB.
  */
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+#define LKL_VMALLOC_WINDOW	(256UL << 20)
+#else
 #define LKL_VMALLOC_WINDOW	(4UL << 30)
+#endif
 #define VMALLOC_END	(VMALLOC_START + LKL_VMALLOC_WINDOW)
 #define MODULES_VADDR	VMALLOC_START
 #define MODULES_END	VMALLOC_END

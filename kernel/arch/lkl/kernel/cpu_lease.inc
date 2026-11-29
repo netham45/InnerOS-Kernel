@@ -12,7 +12,15 @@
  * or disabling in the middle of a hold can never unbalance open/close.  lkl_ident_publish_final() is external_handles.inc's.
  */
 #ifdef CONFIG_LKL_SMP
-#define LKL_CPU_PROTOCOL_BUG(...) do { lkl_ops->panic(); unreachable(); } while (0)
+#define LKL_CPU_PROTOCOL_LINE_(n) #n
+#define LKL_CPU_PROTOCOL_LINE(n) LKL_CPU_PROTOCOL_LINE_(n)
+#define LKL_CPU_PROTOCOL_BUG(fmt, ...) do { \
+	static const char reason[] = "lkl: cpu protocol " \
+		LKL_CPU_PROTOCOL_LINE(__LINE__) ": " fmt; \
+	lkl_ops->print(reason, sizeof(reason) - 1); \
+	lkl_ops->panic(); \
+	unreachable(); \
+} while (0)
 #define LKL_CPU_PROTOCOL_BUG_LOCKED(...) do { \
 	lkl_ops->mutex_unlock(cpu_lock); \
 	LKL_CPU_PROTOCOL_BUG(__VA_ARGS__); \

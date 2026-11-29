@@ -10,13 +10,13 @@
  * The same code runs on the PS5, where the 16 KiB unit is the BSD page
  * (page_block_* is then the memory manager's BSD-backed path).
  *
- * KVA.  One kva_alloc() reserves  RAM + 8 MiB + 4 GiB (+1 page):  RAM is
- * mapped contiguously at its base with pmap_qenter, and the rest is exactly
- * Linux's VMALLOC window (VMALLOC_START = (memory_end + 8 MiB) & ~(8 MiB-1),
- * LKL_VMALLOC_WINDOW = 4 GiB).  bootmem_init() uses the pointer returned by
- * shmem_mmap() as memory_start, so CONFIG_LKL_MEMORY_START is only a hint here
- * and is ignored; hosted vmalloc aliases (shmem_mmap/munmap at an address
- * inside the window) are pmap_qenter/qremove of the same frames.
+ * KVA. One kva_alloc() reserves RAM + 8 MiB + the target's vmalloc window
+ * (+1 page). RAM is mapped contiguously at its base with pmap_qenter;
+ * Linux's VMALLOC_START is (memory_end + 8 MiB) & ~(8 MiB-1), or the
+ * host-provided base for donated RAM. LKL_VMALLOC_WINDOW must equal the
+ * target's LKL_TARGET_VMALLOC_RESERVE (4 GiB on FreeBSD, 256 MiB on PS5).
+ * bootmem_init() uses the pointer returned by shmem_mmap() as memory_start.
+ * Hosted vmalloc aliases are pmap_qenter/qremove of those same frames.
  *
  * Ordering.  shmem_init(size) allocates frames (it cannot report failure; a
  * failure makes shmem_mmap return NULL, bootmem BUG_ON()s -> DEAD).
