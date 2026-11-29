@@ -1431,6 +1431,21 @@ static ps5_u64 donated_group_pa(ps5_u64 off)
     return ~0ull;
 }
 
+#ifdef LKL_SMP
+/* The BOOT-concurrent RAMMAP self-test runs while the core is still BOOTING:
+ * GPU initialization waits for its answer before BOOT can become RUNNING.
+ * dev_up is published only after RAM reservation has finished populating the
+ * frame table; booted alone is set too early, before that reservation starts. */
+static int rammap_guest_ready(void)
+{
+    const ps5_u32 state = lkl_ld32(&lkl_keep.state);
+
+    return (state == LKL_STATE_RUNNING ||
+            (state == LKL_STATE_BOOTING && lkl_ld32(&lkl_keep.booted) && lkl_ld32(&lkl_keep.dev_up))) &&
+           lkl_ram_frame != 0 && lkl_ram_nframes != 0;
+}
+#endif
+
 int ps5_ram_export_map(void *pmap, void *vm, ps5_u64 va, const struct ps5_ram_seg *seg, unsigned n, unsigned prot, int donated)
 {
     ps5_u64 total = 0, cur, idx, g;
@@ -1457,7 +1472,7 @@ int ps5_ram_export_map(void *pmap, void *vm, ps5_u64 va, const struct ps5_ram_se
     } else {
         /* HALT closes admission by changing state before revocation.
          * xbusy pins the frame table until any already admitted MAP ends. */
-        if (lkl_ld32(&lkl_keep.state) != LKL_STATE_RUNNING || !lkl_ram_frame || !lkl_ram_nframes) {
+        if (!rammap_guest_ready()) {
             xunlock();
             return LKL_ENXIO;
         }
@@ -1803,7 +1818,7 @@ int lkl_target_rammap_ctl(void *td, struct lkl_ctl_rammap_args *a)
         }
 #ifdef LKL_SMP
         xlock();
-        if (a->cmd == LKL_RAMMAP_QUIESCE_ARM && lkl_ld32(&lkl_keep.state) != LKL_STATE_RUNNING)
+        if (a->cmd == LKL_RAMMAP_QUIESCE_ARM && !rammap_guest_ready())
             e = LKL_ENXIO;
         else
 #endif
@@ -1843,8 +1858,12 @@ int lkl_target_rammap_ctl(void *td, struct lkl_ctl_rammap_args *a)
         break;
     }
     case LKL_RAMMAP_QUERY:
+#ifdef LKL_SMP
+        if (!rammap_guest_ready())
+#else
         if (lkl_ram_frame == 0 || lkl_ram_nframes == 0)
-            e = 6;                                                  /* ENXIO: the guest RAM frame table exists only from inside BOOT (readiness probe for the app's preflight) */
+#endif
+            e = 6;                                                  /* ENXIO until the BOOT reservation is complete; no new maps after teardown starts */
         break;
     default:
         break;

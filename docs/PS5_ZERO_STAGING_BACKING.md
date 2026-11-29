@@ -55,8 +55,8 @@ guest; at most 8 segments per call, all or nothing; 64 live mappings; every 16 K
 * The consumer (WineVenus' gpud) wires this library; the answer valid=1 is given only after the self-test passed on the console.
 
 ## BOOT gate and preflight (RAMMAP exists only from inside BOOT)
-* The guest RAM frame table is created by `lkl_host_ram_reserve` INSIDE the BOOT ctl (BOOT step 12, before the guest kernel starts); before that RAMMAP MAP is ENXIO (6) and **RAMMAP QUERY returns ENXIO until the table exists**
-  (readiness probe: poll QUERY every ~50 ms from a concurrent preflight worker, run the self-test on the first 0). The self-test therefore cannot run before BOOT.
+* The guest RAM frame table is created by `lkl_host_ram_reserve` INSIDE the BOOT ctl (BOOT step 12, before the guest kernel starts); before that RAMMAP MAP is ENXIO (6) and **RAMMAP QUERY returns ENXIO until the reservation is complete** (`dev_up` is published after it, so a partially populated frame table is not advertised).
+  Poll QUERY every ~50 ms from a concurrent preflight worker; run the self-test and arm HALT on the first 0. SMP RAMMAP admits MAP and QUIESCE_ARM in BOOTING once `booted` and `dev_up` are set, as well as in RUNNING; requiring RUNNING here deadlocks the BOOT gate, which waits for the preflight before making the guest RUNNING. HALT/failed-BOOT teardown closes admission before revoking the frame table.
 * **BOOT gate (zero-copy targets, `gpu_staging` = 0):** while BOOT caches the capsets (`capset_fetch`, device setup, RAM reserved, guest kernel not started) and the server offers virgl, the core polls
   `GET_PARAM(0x10A1)` (and `0x10A4` when zero-copy presentation is on) every 100 ms for up to `GPU_VIRGL_GATE_MS` (10 s) on its own connection; if the server never answers valid=1 the BOOT is REFUSED
   (`ps5: gpu virgl: the server did not become ready for zero-copy ... BOOT refused`). So the guest's first virtio-gpu probe can never meet a server that says no later (no silent llvmpipe guest), and the
