@@ -807,8 +807,10 @@ struct lkl_snap_lease_cpu_acct {
     lkl_u64 rq_switch_count, rq_switch_tsc, rq_switch_max_tsc;
 };
 
-/* LKL_SNAP_LEASE: counters only, readable in any state (zeros unless RUNNING).  Hold histogram buckets: bucket b counts
- * holds of b significant bits of TSC cycles ([2^(b-1), 2^b)). */
+/* LKL_SNAP_LEASE: the response size/version and host-side watchdog counters
+ * are available before BOOT and after HALT; kernel fields are zero until
+ * lkl_init has completed (and again after teardown). Hold histogram bucket b
+ * counts holds of b significant bits of TSC cycles ([2^(b-1), 2^b)). */
 struct lkl_snap_lease {
     lkl_u32 size, version;
     lkl_u32 state;                  /* enum lkl_state */

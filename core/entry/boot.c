@@ -66,6 +66,9 @@ static char ucmd[USER_CMDLINE_MAX];
 static char log_chunk[LOG_CHUNK];
 static volatile lkl_u32 log_lock;
 
+/* Host PREPARE precedes lkl_init: host_up alone does not make kernel snapshot
+ * helpers safe. Keep BOOTING diagnostics once the guest host-ops exist. */
+static volatile lkl_u32 guest_init_ready;
 /* ------------------------------------------------------------------ */
 static int c_in_buf(unsigned cf, void *dst, const void *src, lki_ulong n)
 {
@@ -379,6 +382,7 @@ extern void lkl_target_prof_stop(void);
 
 int lkl_core_teardown(lkl_u32 timeout_ms)
 {
+    lkl_st32(&guest_init_ready, 0);
     rootfs_active = 0;
     lkl_core_lease_stop();              /* the watchdog sampler (nothing to stop when the knob was off) */
     if (LKL_TARGET_PROF_SAMPLER)
@@ -1003,6 +1007,7 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
 
     if (!lkl_cas32(&lkl_keep.booted, 0, 1))
         return LKL_EBUSY;
+    lkl_st32(&guest_init_ready, 0);
     st = lkl_ld32(&lkl_keep.state);
     if (st != LKL_STATE_BOOTING) {
         lkl_st32(&lkl_keep.booted, 0);
@@ -1270,6 +1275,7 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
         e = LKL_EINVAL;
         goto early_teardown;
     }
+    lkl_st32(&guest_init_ready, 1);
     *step = 7;                          /* lkl_mm_register */
     e = lkl_mm_register();              /* projection ops live in LKL .data: every BOOT */
     if (e)
@@ -1964,10 +1970,9 @@ int lkl_core_snapshot(void *td, void *arg, unsigned cf)
         lkl_u64 scanned = 0, overflow = 0, base = 0;
         lkl_u32 valid = 0;
 
-        e = 0;
-        /* RUNNING, or BOOTING with the host up: a boot that never ends (attach deadlock at "Run /init") is when the lock owner is wanted.  The kernel
-         * function refuses (empty census) while the lease / scheduler do not exist yet; no other state ever calls into the LKL. */
-        if (st == LKL_STATE_RUNNING || (st == LKL_STATE_BOOTING && lkl_ld32(&lkl_keep.host_up))) {
+        /* During BOOTING, the census is useful for a stuck guest, but PREPARE
+         * has only initialized the host: no kernel helper is safe before lkl_init. */
+        if (st == LKL_STATE_RUNNING || (st == LKL_STATE_BOOTING && lkl_ld32(&guest_init_ready) && lkl_ld32(&lkl_keep.host_up))) {
             e = lkl_core_snap_census_run(td);
             if (!e)
                 tasks = lkl_core_snap_census_tasks(&count, &scanned, &overflow, &base, &valid);
@@ -2020,9 +2025,9 @@ int lkl_core_snapshot(void *td, void *arg, unsigned cf)
             sl->version = 2;
         }
         e = 0;
-        /* Also while BOOTING (host up, LKL starting): a boot that never ends is exactly when the holder's PC is wanted; the
-         * reads are lock-free statics of the kernel image, safe against the running boot. */
-        if (st == LKL_STATE_RUNNING || (st == LKL_STATE_BOOTING && lkl_ld32(&lkl_keep.host_up)))
+        /* A stuck BOOT still exposes the live holder after lkl_init; PREPARE
+         * alone has host_up but no lkl_ops or kernel accounting state. */
+        if (st == LKL_STATE_RUNNING || (st == LKL_STATE_BOOTING && lkl_ld32(&guest_init_ready) && lkl_ld32(&lkl_keep.host_up)))
             e = lkl_core_guarded(td, lkl_core_lease_fill, sl);
         if (!e) {
             sl->state = lkl_ld32(&lkl_keep.state);

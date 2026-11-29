@@ -846,6 +846,17 @@ static void test_prepare(void)
     struct lkl_ctl_boot_args b = good_boot();
     struct lkl_ctl_halt_args h = { sizeof(h), 0, 50, 0 };
     struct lkl_ctl_state_args s = { .size = sizeof(s) };
+    struct lkl_ctl_snapshot_args sn = { .size = sizeof(sn), .kind = LKL_SNAP_LEASE,
+        .reserved = { LKL_SNAPF_LEASE_CPUS, 0 } };
+    lkl_u32 hdr[2] = { 0, 0 };
+#ifdef LKL_SMP
+    struct lkl_snap_lease_with_bind full;
+    struct lkl_snap_lease *lease = &full.lease;
+#else
+    struct lkl_snap_lease storage;
+    struct lkl_snap_lease *lease = &storage;
+#endif
+    struct lkl_snap_census census;
 
     k1_fresh(); mocks_reset();
     CHECK_EQ(ctlk(LKL_CTL_PREPARE, &pa), 0);
@@ -854,6 +865,41 @@ static void test_prepare(void)
     CHECK_EQ(lkl_keep.prepared, 1);
     CHECK_EQ(lkl_keep.booted, 0);                                 /* the claim is BOOT's */
     CHECK_EQ(state_now(), LKL_STATE_BOOTING);
+    /* The frontend probes v3 using only two words after PREPARE. Neither the
+     * lease nor the census may enter Linux before BOOT installs lkl_ops. */
+    sn.buf = hdr; sn.buf_len = sizeof(hdr);
+    m_peek_calls = 0; m_census_calls = 0; m_ctl_budget_seen = ~0u;
+    CHECK_EQ(ctlk(LKL_CTL_SNAPSHOT, &sn), 0);
+    CHECK_EQ(hdr[1], LKL_SNAP_LEASE_VERSION);
+#ifdef LKL_SMP
+    CHECK_EQ(hdr[0], offsetof(struct lkl_snap_lease_with_bind, cpus_ext));
+#else
+    CHECK_EQ(hdr[0], offsetof(struct lkl_snap_lease, cpu_acct));
+#endif
+    CHECK_EQ(sn.out_len, hdr[0]);
+#ifdef LKL_SMP
+    CHECK(sn.out_len > offsetof(struct lkl_snap_lease, cpu_acct));
+#else
+    CHECK_EQ(sn.out_len, offsetof(struct lkl_snap_lease, cpu_acct));
+#endif
+    CHECK_EQ(m_peek_calls, 0); CHECK_EQ(m_ctl_budget_seen, ~0u);
+#ifdef LKL_SMP
+    memset(&full, 0xaa, sizeof(full)); sn.buf_len = sizeof(full);
+#else
+    memset(&storage, 0xaa, sizeof(storage)); sn.buf_len = sizeof(storage);
+#endif
+    sn.buf = lease;
+    CHECK_EQ(ctlk(LKL_CTL_SNAPSHOT, &sn), 0);
+    CHECK_EQ(lease->state, LKL_STATE_BOOTING); CHECK_EQ(lease->owner, 0);
+    CHECK_EQ(lease->holds_total, 0); CHECK_EQ(lease->ncpus, 0);
+#ifdef LKL_SMP
+    CHECK_EQ(full.bind.binds, 0); CHECK_EQ(full.lease.cpu_acct[0].holds, 0);
+#endif
+    CHECK_EQ(m_peek_calls, 0); CHECK_EQ(m_ctl_budget_seen, ~0u);
+    sn.kind = LKL_SNAP_CENSUS; sn.buf = &census; sn.buf_len = sizeof(census);
+    CHECK_EQ(ctlk(LKL_CTL_SNAPSHOT, &sn), 0);
+    CHECK_EQ(census.state, LKL_STATE_BOOTING); CHECK_EQ(census.count, 0);
+    CHECK_EQ(census.valid, 0); CHECK_EQ(m_census_calls, 0);
     CHECK_EQ(ctlk(LKL_CTL_PREPARE, &pa), LKL_EBUSY);              /* once */
     trace[0] = 0;
     CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), 0);                          /* adopts: no second host init */
@@ -891,6 +937,10 @@ static void test_prepare(void)
     CHECK_EQ(ctlk(LKL_CTL_HALT, &h), 0);
     CHECK_EQ(state_now(), LKL_STATE_HALTED);
     CHECK_EQ(lkl_keep.host_up, 0);
+    sn.kind = LKL_SNAP_LEASE; sn.buf = hdr; sn.buf_len = sizeof(hdr);
+    CHECK_EQ(ctlk(LKL_CTL_SNAPSHOT, &sn), 0);
+    CHECK_EQ(hdr[1], LKL_SNAP_LEASE_VERSION); CHECK_EQ(sn.out_len, hdr[0]);
+    CHECK_EQ(m_peek_calls, 0);
     CHECK_EQ(lkl_keep.prepared, 0);
     CHECK_EQ(ctlk(LKL_CTL_STATE, &s), 0);
 
