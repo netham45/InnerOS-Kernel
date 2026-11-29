@@ -3,16 +3,20 @@
  * Synchronous native projection.
  *
  * Lock/lifetime contract:
- * - The CPU lease serializes Linux execution, not native user CPUs.
+ * - Under SMP, the token does not serialize other Linux CPUs.
  * - Notifier START revokes native entries before Linux takes the PTL and
  *   shares, replaces or frees a frame. Shootdown completion is synchronous.
  * - PTE hooks never call the host or allocate. They queue exact downgrades;
  *   notifier END, PTL-unlock queue-pressure and mmu_gather boundaries drain
  *   them before frame reuse. flush_tlb_* itself may run under PTL.
  * - The projection mutex is acquired before sampling a Linux PTE. The PTL
- *   is dropped before any host call. Host callbacks retain the CPU lease
- *   and must not re-enter Linux, so the sampled PTE cannot change between
- *   that unlock and installation. A page reference covers the host call.
+ *   is dropped before any host call. A page reference covers the host call.
+ *   A concurrent PTL-only change is queued and revoked under the same
+ *   projection mutex before frame reuse. No MAP is installed during an
+ *   open blockable invalidation under SMP.
+ * - SMP uaccess holds mmap_lock and the final PTL through each chunk. No
+ *   TLB/PTE hook waits for a copier, and no copier needs projection_lock
+ *   while it holds PTL.
  * - Every opaque is one vmspace. MAP targets the faulting thread group;
  *   revocation and release visit all vmspaces, including CLONE_VM children.
  * Ordinary notifier release precedes exit_mmap.
@@ -31,16 +35,24 @@
 #include <linux/oom.h>
 #include <linux/pagemap.h>
 #include <linux/pgtable.h>
+#include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/swap.h>
 #include <linux/userfaultfd_k.h>
 #include <linux/vmstat.h>
 #include <linux/string.h>
 #include <linux/vmalloc.h>
+#ifdef CONFIG_LKL_SMP
+#include <linux/wait.h>
+#endif
 #include <asm/cpu.h>
 #include <asm/ext_user.h>
 #include <asm/ext_user_mm.h>
+#ifdef CONFIG_LKL_SMP
+#include <asm/external_tasks.h>
+#endif
 #include <asm/page.h>
 #include <asm/tlb.h>
 #ifdef CONFIG_LKL_EXT_USER_QUARTET
@@ -74,7 +86,15 @@ struct lkl_ext_mm {
 	struct list_head all_mms;
 	struct mm_struct *mm;
 	struct mmu_notifier *notifier;
+#ifdef CONFIG_LKL_SMP
+	spinlock_t pending_lock;	/* PTL -> pending_lock; projection_lock -> pending_lock */
+#endif
 	struct lkl_ext_user_projection *pending;
+#ifdef CONFIG_LKL_SMP
+	u32 pending_offset;	/* swap the producer and consumer halves at drain */
+	unsigned int invalidations;	/* under projection_lock */
+	wait_queue_head_t invalidate_wait;
+#endif
 	u32 pending_count;
 	bool revoke_all;
 	bool dying;
@@ -91,9 +111,31 @@ struct lkl_kernel_notifier {
 };
 
 static LIST_HEAD(lkl_kernel_mms);
+#ifdef CONFIG_LKL_SMP
+static DEFINE_SPINLOCK(lkl_kernel_mms_lock);
+#endif
 static atomic64_t lkl_kernel_next_mm_id = ATOMIC64_INIT(0);
 static const struct lkl_ext_user_projection_ops *lkl_kernel_projection_ops;
 static struct lkl_ext_user_inval_profile lkl_kernel_inval_profile;
+
+/* Snapshots are not transactional. Keep ordinary updates on UP. */
+static inline void lkl_mm_profile_add(u64 *counter, u64 delta)
+{
+#ifdef CONFIG_LKL_SMP
+	__atomic_fetch_add(counter, delta, __ATOMIC_RELAXED);
+#else
+	*counter += delta;
+#endif
+}
+
+static inline u64 lkl_mm_profile_read(const u64 *counter)
+{
+#ifdef CONFIG_LKL_SMP
+	return __atomic_load_n(counter, __ATOMIC_RELAXED);
+#else
+	return *counter;
+#endif
+}
 #ifdef CONFIG_LKL_EXT_USER_THP
 static atomic_long_t lkl_kernel_map2m_capable_attaches;
 #endif

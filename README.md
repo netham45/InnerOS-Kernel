@@ -38,6 +38,9 @@ The PS5 launch goes through `ps5/console.py` with the idle-baseline check; see `
 * `make core-blobs PRIVATE=<name> CORE_JOBS=10` (or `make core-blob PRIVATE=<name> LKL_CORE_TEST=1`) builds from a working-tree **copy** into
   `build/<name>/`; use a distinct name per owner, archive blob + bundle SHA, then delete the private tree (`scripts/kvm-kmod/README.md`,
   "Private blob builds").
+* `make core-blob CORE_SMP=1 LKL_CORE_TEST=1` selects the SMP kernel/core pair. Only this link aligns the `.data..percpu`
+  input to a 4 KiB boundary inside the resettable `.data` range; `__per_cpu_end` marks the actual end of the input,
+  not a padded page. The default UP link receives no extra alignment.
 * The native side is built in the guest from the sealed bundle's headers: `make -C kmod/lkl_loader [LKL_CORE_TEST=1]`, `make -C tools/lklctl`
   (the drivers do this). `make lklctl` builds the controller from the working tree.
 

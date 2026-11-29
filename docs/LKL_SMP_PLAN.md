@@ -191,6 +191,7 @@ Binding rules (AGENTS.md):
   2. if `task_cpu(task) != i`, migrates the task (it is TASK_RUNNING and parked on another runqueue: dequeue, `set_task_cpu`, enqueue under both rq locks);
   3. then does today's `wake_up_process` / `thread_sched_jb` / `sem_down` sequence on runqueue `i`.
   - **Open design question:** should a parked task stay queued (today, for `nr_running` and `/proc` state R) or be dequeued while native and re-enqueued at entry? Queued tasks mean cross-rq migration on every entry from another vCPU. Dequeued tasks need care so that load average and `/proc` still say R. Decide in P2 with `tests/pass_model.py` extended.
+  - **Lazy-attach update (`exp-smp`):** established endpoints run off the runqueue. Detached resume and targeted retry both return migration-disabled tasks to their source vCPU, even if their Linux affinity mask changes while detached.
 - **Fairness pass.** It becomes per-vCPU. `lkl_sched_needs_pass` uses `this_rq()`.
 - **Lease courtesy** (`kernel/cpu_irq.inc:118-168`). A long hold now blocks only its own vCPU, so retire courtesy or make it per-vCPU, gated on that vCPU's waiters.
 - **Kernel-thread wakeups.** A woken task enqueued on an idle vCPU's runqueue is started by the direct token grant of §2.4.
@@ -239,7 +240,7 @@ Binding rules (AGENTS.md):
    - A concurrent PTE change queues its revoke under the PTL and drains it under `projection_lock`. That is after the install, so a stale install is removed before `tlb_flush_mmu` → `lkl_ext_user_tlb_revoke_ready` (`kernel/mm/mmu_gather.c:372`) lets the frame be freed.
    - The installed folio is pinned during the install.
    - This argument needs a written proof covering the `revoke_all` overflow, `dying`, the MMU-notifier START path (`mm_pte_notifier.inc` `lkl_kernel_invalidate_start`) and fork write-protect. Add a model test to the existing host suite.
-3. **Lockless atomic uaccess** (`uaccess_fair.h`, `BUILD_BUG_ON` SMP) is deleted and upstream `mmap_read_trylock` semantics come back. Its livelock (`docs/KERNEL_LKL_KPI.md:311`) came from a queued writer that could not run on the one CPU; with K ≥ 2 the writer runs on another vCPU [INFERENCE: re-test with `fixtures/futex_mmap_race.c`].
+3. **Lockless atomic uaccess** (`uaccess_fair.h`, `BUILD_BUG_ON` SMP) is deleted: SMP retains `mmap_read_trylock` and a PTE lock. The assumption that a queued writer always runs on the second CPU was disproved by the `futex_mmap_race` fixture on 14d: one futex worker held CPU 1 for over 77 s while CPU 0 was idle and the other native workers slept in `lklwait`. A failed atomic trylock now marks the task's mm; its next sleepable user access takes a read-lock barrier and schedules only if that barrier stole the lock ahead of a queued writer without switching. This lets the woken writer run on the CPU where the non-preemptible futex retry was spinning; UP's guarded lockless path is unchanged.
 4. **PS5 PT-pool guard.** `ps5_ptpool_allow` is check-then-act against Sony's free list (`core/target/ps5/ps5_ptpool.c`). Two vCPUs could both pass the floor. Serialise guard + `pmap_enter` under one core mutex, or reserve before entering.
 5. **`ptx_lock`** (`mm_proj_target.inc`) is a busy-wait spinlock over table scans. It becomes contended under SMP and must turn into a sleep lock (KNOWN_FACTS 26).
 

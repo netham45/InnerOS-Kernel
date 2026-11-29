@@ -49,7 +49,7 @@ const struct ps5_mm_raw *ps5_mm_raw_get(void)
 
 void ps5_mm_stats(struct ps5_mm_stats *out)
 {
-    *out = stats;
+    PS5_STATS_READ(out, stats);
 }
 
 void ps5_mm_stat_edit(unsigned pte_edits, unsigned invalidates)

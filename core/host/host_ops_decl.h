@@ -11,11 +11,17 @@ struct lkl_sem *host_op_sem_alloc(int count);
 void host_op_sem_free(struct lkl_sem *sem);
 void host_op_sem_up(struct lkl_sem *sem);
 void host_op_sem_down(struct lkl_sem *sem);
+#ifdef LKL_SMP
+void host_op_sem_down_cleanup(struct lkl_sem *sem, void (*cancel)(void));
+#endif
 
-struct lkl_mutex *host_op_mutex_alloc(int recursive);
+struct lkl_mutex *host_op_mutex_alloc(int mode);
 void host_op_mutex_free(struct lkl_mutex *m);
 void host_op_mutex_lock(struct lkl_mutex *m);
 void host_op_mutex_unlock(struct lkl_mutex *m);
+#ifdef LKL_SMP
+int host_op_mutex_trylock(struct lkl_mutex *m);
+#endif
 
 lkl_thread_t host_op_thread_create(void (*f)(void *), void *arg);
 void host_op_thread_detach(void);

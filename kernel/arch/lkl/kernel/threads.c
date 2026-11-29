@@ -1,9 +1,12 @@
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/sched.h>
+#include <linux/cpumask.h>
 #include <linux/kernel_stat.h>
 #include <linux/sched/task.h>
 #include <linux/sched/signal.h>
+#include <linux/spinlock.h>
+#include <linux/smp.h>
 #include <asm/host_ops.h>
 #include <asm/ext_user_mm.h>
 #include <asm/ext_user.h>
@@ -11,6 +14,11 @@
 #include <asm/sched.h>
 #include <asm/switch_to.h>
 
+#ifdef CONFIG_LKL_SMP
+#include <linux/sched/clock.h>
+#include <linux/sched/mm.h>
+#endif
+#line 17
 #include "observability_internal.h"
 
 static int init_ti(struct thread_info *ti)
@@ -20,7 +28,12 @@ static int init_ti(struct thread_info *ti)
 		return -ENOMEM;
 
 	ti->dead = false;
+#ifdef CONFIG_LKL_SMP
+	ti->sched_handoff = false;
+	ti->bootstrap_arg = NULL;
+#else
 	ti->prev_sched = NULL;
+#endif
 	ti->tid = 0;
 
 	return 0;
@@ -63,6 +76,10 @@ static void kill_thread(struct thread_info *ti)
 		ti->dead = true;
 		lkl_ops->sem_up(ti->sched_sem);
 		lkl_ops->thread_join(ti->tid);
+#ifdef CONFIG_LKL_SMP
+		kfree(ti->bootstrap_arg);
+		ti->bootstrap_arg = NULL;
+#endif
 	}
 	lkl_ops->sem_free(ti->sched_sem);
 }
@@ -75,18 +92,234 @@ void arch_free_thread_stack(struct task_struct *tsk)
 	kfree(ti);
 }
 
+#ifndef CONFIG_LKL_SMP
 struct thread_info *_current_thread_info = &init_thread_union.thread_info;
+#endif
 
 /*
  * schedule() expects the return of this function to be the task that we
  * switched away from. Returning prev is not going to work because we are
- * actually going to return the previous taks that was scheduled before the
+ * actually going to return the previous task that was scheduled before the
  * task we are going to wake up, and not the current task, e.g.:
  *
  * swapper -> init: saved prev on swapper stack is swapper
  * init -> ksoftirqd0: saved prev on init stack is init
  * ksoftirqd0 -> swapper: returned prev is swapper
  */
+#ifdef CONFIG_LKL_SMP
+struct lkl_switch_state {
+	struct task_struct *prev;
+	struct task_struct *detached;
+	/* Switch stamps and the syscall/fault bind in flight on this token. */
+	u64 sw_enter, sw_exit;
+	struct task_struct *bind_target;
+	bool bind;
+	bool borrowed;
+	bool wake_idle;
+	u64 window_start;
+} ____cacheline_aligned_in_smp;
+
+static struct lkl_switch_state switch_state[NR_CPUS] = {
+	{ .prev = &init_task },
+};
+
+static u64 borrowed_schedule_refusals;
+
+struct lkl_smp_host_operations lkl_smp_ops;
+
+int lkl_register_smp_host_ops(const struct lkl_smp_host_operations *ops,
+			     unsigned long size)
+{
+	if (lkl_is_running())
+		return -EBUSY;
+	if (!ops || size < sizeof(*ops))
+		return -EINVAL;
+	if (ops->version != LKL_SMP_HOST_OPS_VERSION || !ops->thread_cur_slot ||
+	    !ops->mutex_trylock || !ops->sem_down_cleanup || !ops->thread_yield)
+		return -EOPNOTSUPP;
+
+	lkl_smp_ops = *ops;
+	return 0;
+}
+
+/*
+ * The parked rq current is the scheduling context for an outer token
+ * borrower, until it binds to its own task. Never rewrite the parked task's
+ * native tid here: in particular an idle carrier may also be waiting on it.
+ */
+void lkl_thread_token_enter(int cpu)
+{
+	struct thread_info *ti = task_thread_info(lkl_sched_token_current(cpu));
+
+	switch_state[cpu].borrowed = READ_ONCE(ti->tid) != lkl_cpu_owner(cpu);
+	lkl_thread_set_current(ti);
+}
+
+struct task_struct *lkl_thread_detached_task(int cpu)
+{
+	return READ_ONCE(switch_state[cpu].detached);
+}
+
+/* Only the token owner samples the detached interval, including on its tick. */
+void lkl_thread_charge_detached(struct task_struct *p)
+{
+	u64 now = sched_clock();
+
+	atomic64_add(now - p->thread.detached_since_ns, &p->thread.pending_kernel_ns);
+	p->thread.detached_since_ns = now;
+}
+
+void lkl_thread_clear_detached(int cpu)
+{
+	struct task_struct *p = lkl_thread_detached_task(cpu);
+
+	lkl_thread_charge_detached(p);
+	WRITE_ONCE(switch_state[cpu].detached, NULL);
+}
+
+bool lkl_thread_enter_detached(struct task_struct *p)
+{
+	struct thread_info *ti;
+	int cpu;
+
+	if (!READ_ONCE(p->thread.ext_user_parked))
+		return false;
+	cpu = raw_smp_processor_id();
+	/* A migration-disabled task finishes on its source even if the mask changed. */
+	if ((task_cpu(p) != cpu ||
+	     (!READ_ONCE(p->migration_disabled) && !cpumask_test_cpu(cpu, p->cpus_ptr))) &&
+	    !lkl_sched_migrate_parked(p, cpu))
+		return false;
+
+	ti = task_thread_info(p);
+	WRITE_ONCE(ti->tid, lkl_cpu_owner(cpu));
+	lkl_thread_set_current(ti);
+	WRITE_ONCE(p->on_cpu, 1);
+	p->thread.detached_since_ns = sched_clock();
+	/* Pair CPU snapshot's pre-read barrier with detached publication. */
+	smp_store_mb(switch_state[cpu].detached, p);
+	return true;
+}
+
+void lkl_thread_token_leave(void)
+{
+	struct thread_info *ti = current_thread_info();
+
+	if (ti && lkl_thread_detached_task(ti->cpu) == ti->task) {
+		lkl_thread_clear_detached(ti->cpu);
+		lkl_thread_set_current(NULL);
+		return;
+	}
+	if (ti && READ_ONCE(ti->tid) != lkl_ops->thread_self())
+		lkl_thread_set_current(NULL);
+}
+
+void lkl_thread_wait_blocked(struct task_struct *p, int pinned_cpu)
+{
+	struct lkl_sem *sem = task_thread_info(p)->sched_sem;
+	int kind = lkl_cpu_acct_entry_kind();
+	u16 key = p->thread.acct_key;
+
+	lkl_cpu_put_blocked();
+	lkl_ops->sem_down(sem);
+	if (lkl_cpu_resume_detached(p, pinned_cpu) < 0) {
+		lkl_ops->thread_exit();
+		unreachable();
+	}
+	lkl_cpu_acct_hint(kind);
+	p->thread.acct_key = key;
+}
+
+void lkl_thread_wake_blocked(struct task_struct *p)
+{
+	lkl_ops->sem_up(task_thread_info(p)->sched_sem);
+}
+
+bool lkl_thread_schedule_allowed(struct task_struct *prev)
+{
+	if (likely(!switch_state[task_cpu(prev)].borrowed) ||
+	    test_tsk_thread_flag(prev, TIF_SCHED_JB))
+		return true;
+
+	/* This host has no continuation of prev and cannot wait on its sem. */
+	__atomic_fetch_add(&borrowed_schedule_refusals, 1, __ATOMIC_RELAXED);
+	/* The core arms the lease invariant checks only in test blobs. Trap
+	 * before acquiring the rq lock, without printing or taking a lock.
+	 */
+	if (READ_ONCE(lkl_irq_slow) & LKL_IRQ_SLOW_LEASE_CHECK)
+		__builtin_trap();
+	return false;
+}
+
+u64 lkl_thread_borrowed_schedule_refusals(void)
+{
+	return READ_ONCE(borrowed_schedule_refusals);
+}
+
+static void lkl_thread_schedule_out(void)
+{
+	struct thread_info *ti = current_thread_info();
+
+	preempt_disable();
+	set_ti_thread_flag(ti, TIF_SCHED_JB);
+	/* The scheduler deactivates parked endpoints without setting a sleep
+	 * state, since they remain runnable in native user mode.
+	 */
+	if (!test_ti_thread_flag(ti, TIF_LKL_PARK_PENDING) &&
+	    !READ_ONCE(ti->task->thread.ext_user_parked))
+		set_current_state(TASK_UNINTERRUPTIBLE);
+	preempt_enable_no_resched();
+	schedule();
+}
+
+void lkl_thread_sched_jb(void)
+{
+	struct thread_info *ti = current_thread_info();
+
+	lkl_ops->jmp_buf_set(&ti->sched_jb, lkl_thread_schedule_out);
+	kasan_unpoison_stack();
+}
+
+struct task_struct *lkl_thread_switch_resume(struct thread_info *ti)
+{
+	/* sem_down pairs with __switch_to's publication before sem_up. */
+	if (!ti->sched_handoff)
+		return NULL;
+	ti->sched_handoff = false;
+	return switch_state[ti->cpu].prev;
+}
+
+void lkl_thread_switch_finish(void)
+{
+	struct lkl_switch_state *state = &switch_state[raw_smp_processor_id()];
+	u64 start = state->window_start;
+
+	if (start) {
+		u64 now = lkl_cpu_acct_tsc();
+
+		state->window_start = 0;
+		if (now >= start)
+			lkl_cpu_acct_switch_window(now - start);
+	}
+	/*
+	 * A borrower had to block the idle carrier so pick_next_task could
+	 * not return the same task. Make it runnable again before this CPU
+	 * can end up in the real swapper with no host task to lend the token.
+	 */
+	if (state->wake_idle) {
+		state->wake_idle = false;
+		wake_up_process(state->prev);
+	}
+}
+
+/* The optional global diagnostic histograms have writers on all CPUs. */
+static DEFINE_RAW_SPINLOCK(switch_profile_lock);
+#define switch_profile_lock_irqsave(flags) \
+	raw_spin_lock_irqsave(&switch_profile_lock, flags)
+#define switch_profile_unlock_irqrestore(flags) \
+	raw_spin_unlock_irqrestore(&switch_profile_lock, flags)
+#else
+#line 244
 static struct task_struct *abs_prev = &init_task;
 
 /* __switch_to's entry / pre-jump stamps of the switch in flight (lease held). */
@@ -95,16 +328,152 @@ static u64 acct_sw_enter, acct_sw_exit;
 static bool acct_bind;
 /* The task a bind in flight is binding (lease held); __switch_to classifies the switches to any other task while it is set (bind profiling only). */
 static struct task_struct *bind_target;
+#endif
 
 extern bool lkl_bindprof_on;
 static bool lkl_swtrace_on;
 static void lkl_bind_mid_note(struct task_struct *next);
+#ifdef CONFIG_LKL_SMP
+static void lkl_swtrace_note(const struct lkl_switch_state *state,
+			     struct task_struct *prev, struct task_struct *next,
+			     bool jump);
+#else
 static void lkl_swtrace_note(struct task_struct *prev, struct task_struct *next, bool jump);
+#endif
 static void lkl_bind_wake_note(unsigned int state);
 static void lkl_bind_who_note(struct task_struct *task);
 
 extern void lkl_capture_sleep_stack(struct task_struct *p, unsigned long frame);
 
+#ifdef CONFIG_LKL_SMP
+struct task_struct *__switch_to(struct task_struct *prev,
+				struct task_struct *next)
+{
+	struct thread_info *_prev = task_thread_info(prev);
+	struct thread_info *_next = task_thread_info(next);
+	struct lkl_switch_state *state = &switch_state[task_cpu(prev)];
+	unsigned long _prev_flags = READ_ONCE(_prev->flags);
+	struct lkl_jmp_buf _prev_jb;
+	bool clear_current = false;
+	struct lkl_sem *prev_sem;
+	bool host_thread = test_ti_thread_flag(_prev, TIF_HOST_THREAD);
+	bool idle_carrier = host_thread && lkl_cpu_is_idle_host(prev);
+	/* Exit cleanup may sleep or reschedule. Preserve continuations until
+	 * do_task_dead has completed cleanup and makes its terminal switch. */
+	bool ext_user_exit = test_bit(TIF_EXT_USER_EXIT_JB, &_prev_flags) &&
+		READ_ONCE(prev->__state) == TASK_DEAD;
+	bool jump = test_bit(TIF_SCHED_JB, &_prev_flags) ||
+		(test_bit(TIF_EXIT_JB, &_prev_flags) &&
+		 READ_ONCE(prev->__state) == TASK_DEAD) || ext_user_exit;
+	if (ext_user_exit)
+		lkl_kobs_syscall_nonreturn(prev);
+
+	/* The context records its own stack when it goes to sleep uninterruptibly (/proc/pid/stack, sysrq-w, hung task: arch/lkl/kernel/stacktrace.c; default off). */
+	/* Only a REAL kernel sleep: an external task that is running user code outside the lease (parked) is also in TASK_UNINTERRUPTIBLE, on every syscall/fault exit (g24 hwgl8f: 99.999 % of bind
+	 * wakes find state 2): skipping them keeps the knob's cost to the genuine D sleeps. */
+	if (unlikely(READ_ONCE(lkl_sleep_stack_on) && (READ_ONCE(prev->__state) & TASK_UNINTERRUPTIBLE) && !READ_ONCE(prev->thread.ext_user_parked)))
+		lkl_capture_sleep_stack(prev, (unsigned long)__builtin_frame_address(0));
+
+	if (unlikely(READ_ONCE(lkl_swtrace_on)))
+		lkl_swtrace_note(state, prev, next, jump);
+
+	state->sw_enter = lkl_cpu_acct_tsc();
+	state->sw_exit = 0;
+	if (unlikely(state->bind && state->bind_target &&
+		     next != state->bind_target && READ_ONCE(lkl_bindprof_on)))
+		lkl_bind_mid_note(next);
+	/* Charge the outgoing task's lease slice; track off-CPU time. */
+	lkl_cpu_acct_seg_switch(prev, state->sw_enter,
+				state->bind ? LKL_CPU_ACCT_KEY_BIND : -1);
+	prev->thread.acct_off_start = state->sw_enter;
+	if (next->thread.acct_off_start) {
+		next->thread.acct_off_total +=
+			state->sw_enter - next->thread.acct_off_start;
+		next->thread.acct_off_start = 0;
+	}
+	_next->sched_handoff = true;
+	state->prev = prev;
+
+	if (jump) {
+		/* Keep a live, bound task as the next token-acquire hint. A
+		 * borrowed carrier or dead task must not outlive this jump.
+		 */
+		clear_current = READ_ONCE(prev->__state) == TASK_DEAD ||
+			state->borrowed;
+		state->wake_idle = lkl_cpu_is_idle_host(prev);
+		/* Atomic. Must be done before waking or entering next. */
+		clear_ti_thread_flag(_prev, TIF_SCHED_JB);
+		clear_ti_thread_flag(_prev, TIF_EXIT_JB);
+		clear_ti_thread_flag(_prev, TIF_EXT_USER_EXIT_JB);
+		_prev_jb = ext_user_exit ? _prev->ext_user_exit_jb :
+			_prev->sched_jb;
+	}
+
+	BUG_ON(!_next->tid);
+	lkl_cpu_change_owner(_next->tid);
+	if (jump) {
+		lkl_sched_profile_event(LKL_SCHED_PROFILE_JUMP_SWITCH);
+		if (lkl_ops->sched_profile_event &&
+		    !lkl_ops->thread_equal(_next->tid, lkl_ops->thread_self()))
+			lkl_sched_profile_event(
+				LKL_SCHED_PROFILE_REMOTE_JUMP_SWITCH);
+	} else {
+		lkl_sched_profile_event(LKL_SCHED_PROFILE_NON_JUMP_SWITCH);
+	}
+
+	/* After this point, prev must not be dereferenced until its own host
+	 * thread resumes: clearing on_cpu lets an early wake migrate it.
+	 */
+	prev_sem = _prev->sched_sem;
+	lkl_sched_handoff_release(prev, next);
+	/* The next owner can run before sem_up returns. Do not write its
+	 * switch state after publishing the wakeup.
+	 */
+	state->borrowed = false;
+	state->sw_exit = state->window_start = lkl_cpu_acct_tsc();
+	lkl_ops->sem_up(_next->sched_sem);
+	if (jump) {
+		if (clear_current)
+			lkl_thread_set_current(NULL);
+		lkl_ops->jmp_buf_longjmp(&_prev_jb, 1);
+	}
+	if (lkl_ops->sleep_pri)
+		lkl_ops->sleep_pri(2);	/* after the hand-off: off the next owner's critical path; we wake at the priority we have now */
+	lkl_ops->sem_down(prev_sem);
+	/*
+	 * A counted notification can precede this hand-off, so a live task
+	 * resumes its Linux switch frame only after it owns a CPU token.
+	 * arch_free_thread_stack() instead sets dead and posts prev_sem before
+	 * joining this native thread. A dead task has no Linux continuation:
+	 * exit without the token so an RCU callback joining us while holding
+	 * that token cannot deadlock. The join pins prev_sem until thread_exit.
+	 */
+	for (;;) {
+		if (unlikely(READ_ONCE(_prev->dead))) {
+			kasan_unpoison_stack();
+			lkl_ops->thread_exit();
+			unreachable();
+		}
+		if (lkl_cpu_held_by_self())
+			break;
+		/*
+		 * Shutdown closes CPU admission. A native kernel thread can no
+		 * longer finish this switch; let its cleanup join it instead of
+		 * waiting forever on the (now unreachable) token.
+		 */
+		if (unlikely((!host_thread || idle_carrier) &&
+			     lkl_cpu_stopping())) {
+			kasan_unpoison_stack();
+			lkl_ops->thread_exit();
+			unreachable();
+		}
+		lkl_ops->sem_down(prev_sem);
+	}
+
+	lkl_cpu_acct_slice_resume();
+	return lkl_thread_switch_resume(_prev);
+}
+#else
 struct task_struct *__switch_to(struct task_struct *prev,
 				struct task_struct *next)
 {
@@ -185,23 +554,33 @@ struct task_struct *__switch_to(struct task_struct *prev,
 
 	return abs_prev;
 }
+#endif
 
 int host_task_stub(void *unused)
 {
 	return 0;
 }
 
+#ifdef CONFIG_LKL_SMP
+static struct lkl_cpu_acct_switch acct_switch[NR_CPUS] = { { .version = 1 } };
+#else
 static struct lkl_cpu_acct_switch acct_switch = { .version = 1 };
+#endif
 static struct lkl_bind_why bind_why = { .version = 1 };
+#ifdef CONFIG_LKL_SMP
+extern u64 lkl_bindprof_t[NR_CPUS][2];
+#else
 extern u64 lkl_bindprof_t[2];
-extern bool lkl_bindprof_on;
+#endif
 
+#ifndef CONFIG_LKL_SMP
 extern bool lkl_rcu_nowake;			/* kernel/rcu/tiny.c */
 
 void lkl_rcu_nowake_enable(int on)
 {
 	WRITE_ONCE(lkl_rcu_nowake, on != 0);
 }
+#endif
 
 void lkl_bind_prof_enable(int on)
 {
@@ -274,6 +653,37 @@ void lkl_swtrace_enable(int on)
 	WRITE_ONCE(lkl_swtrace_on, on != 0);
 }
 
+#ifdef CONFIG_LKL_SMP
+/* Only the switches that involve a task named "wakecount". */
+static void lkl_swtrace_note(const struct lkl_switch_state *state,
+			     struct task_struct *prev, struct task_struct *next,
+			     bool jump)
+{
+	struct lkl_swtrace_rec *r;
+	unsigned long flags;
+
+	if (strncmp(prev->comm, "wakecount", 10) && strncmp(next->comm, "wakecount", 10))
+		return;
+	switch_profile_lock_irqsave(flags);
+	r = &swtrace_ring[swtrace_seq % LKL_SWTRACE_RING];
+	r->tsc = lkl_cpu_acct_tsc();
+	memcpy(r->pc, prev->comm, sizeof(r->pc));
+	memcpy(r->nc, next->comm, sizeof(r->nc));
+	r->ppid = task_pid_nr(prev);
+	r->npid = task_pid_nr(next);
+	r->pstate = READ_ONCE(prev->__state);
+	r->nstate = READ_ONCE(next->__state);
+	r->flags = (state->bind ? 1u : 0u) |
+#ifdef CONFIG_LKL_HOST_FREEBSD_KERNEL
+		   (READ_ONCE(prev->thread.ext_user_parked) ? 2u : 0u) |
+		   (READ_ONCE(prev->thread.ext_user_active) ? 32u : 0u) |
+#endif
+		   (jump ? 4u : 0u) | (READ_ONCE(prev->on_rq) ? 8u : 0u) |
+		   (next == state->bind_target ? 16u : 0u);
+	WRITE_ONCE(swtrace_seq, swtrace_seq + 1);
+	switch_profile_unlock_irqrestore(flags);
+}
+#else
 /* The lease is held: one writer.  Only the switches that involve a task named "wakecount" (its fork children keep the name until exec, and exec is a self-exec). */
 static void lkl_swtrace_note(struct task_struct *prev, struct task_struct *next, bool jump)
 {
@@ -297,6 +707,7 @@ static void lkl_swtrace_note(struct task_struct *prev, struct task_struct *next,
 		   (jump ? 4u : 0u) | (READ_ONCE(prev->on_rq) ? 8u : 0u) | (next == bind_target ? 16u : 0u);
 	WRITE_ONCE(swtrace_seq, swtrace_seq + 1);
 }
+#endif
 
 int lkl_swtrace_snapshot(struct lkl_swtrace *out)
 {
@@ -314,6 +725,49 @@ int lkl_swtrace_snapshot(struct lkl_swtrace *out)
 	return 0;
 }
 
+#ifdef CONFIG_LKL_SMP
+static void lkl_bind_mid_note(struct task_struct *next)
+{
+	unsigned long flags;
+	unsigned int i, min = 0;
+
+	switch_profile_lock_irqsave(flags);
+	if (next->flags & PF_KTHREAD)
+		bind_why.mid_kthread++;
+#ifdef CONFIG_LKL_HOST_FREEBSD_KERNEL
+	else if (READ_ONCE(next->thread.ext_user_parked))
+		bind_why.mid_parked++;
+#endif
+	else if (is_idle_task(next) || (next->flags & PF_IDLE))
+		bind_why.mid_idle++;
+	else
+		bind_why.mid_other++;
+	/*
+	 * Space-saving heavy hitters: an existing name counts up; a new
+	 * name replaces the least frequent one and inherits its count + 1.
+	 */
+	for (i = 0; i < LKL_BIND_MID_COMM; i++) {
+		if (!bind_why.mid_comm[i].comm[0]) {
+			memcpy(bind_why.mid_comm[i].comm, next->comm,
+			       sizeof(bind_why.mid_comm[i].comm));
+			bind_why.mid_comm[i].n = 1;
+			goto out;
+		}
+		if (!strncmp(bind_why.mid_comm[i].comm, next->comm,
+			     sizeof(bind_why.mid_comm[i].comm))) {
+			bind_why.mid_comm[i].n++;
+			goto out;
+		}
+		if (bind_why.mid_comm[i].n < bind_why.mid_comm[min].n)
+			min = i;
+	}
+	memcpy(bind_why.mid_comm[min].comm, next->comm,
+	       sizeof(bind_why.mid_comm[min].comm));
+	bind_why.mid_comm[min].n++;
+out:
+	switch_profile_unlock_irqrestore(flags);
+}
+#else
 static void lkl_bind_mid_note(struct task_struct *next)
 {
 	unsigned int i;
@@ -350,10 +804,15 @@ static void lkl_bind_mid_note(struct task_struct *next)
 		bind_why.mid_comm[min].n++;
 	}
 }
+#endif
 
 int lkl_cpu_acct_switch_steps(struct lkl_cpu_acct_switch *out)
 {
+#ifdef CONFIG_LKL_SMP
+	const u64 *src = (const u64 *)&acct_switch[0];
+#else
 	const u64 *src = (const u64 *)&acct_switch;
+#endif
 	u64 *dst = (u64 *)out;
 	size_t i;
 
@@ -361,12 +820,280 @@ int lkl_cpu_acct_switch_steps(struct lkl_cpu_acct_switch *out)
 		     sizeof(u64));
 	if (!out)
 		return -EINVAL;
+#ifdef CONFIG_LKL_SMP
+	dst[0] = 1;
+	for (i = 1; i < sizeof(*out) / sizeof(u64); i++) {
+		u64 sum = 0;
+		int cpu;
+
+		for (cpu = 0; cpu < NR_CPUS; cpu++) {
+			src = (const u64 *)&acct_switch[cpu];
+			sum += READ_ONCE(src[i]);
+		}
+		dst[i] = sum;
+	}
+#else
 	/* Lock-free: a snapshot may span one bind being added. */
 	for (i = 0; i < sizeof(*out) / sizeof(u64); i++)
 		dst[i] = READ_ONCE(src[i]);
+#endif
 	return 0;
 }
 
+#ifdef CONFIG_LKL_SMP
+/* Updated under the same token as acct_switch[].count[1]. */
+static u64 acct_bind_kind[NR_CPUS][LKL_HOST_BIND_KINDS];
+
+void lkl_cpu_acct_bind_snapshot(struct lkl_cpu_bind_acct *out)
+{
+	unsigned int cpu, kind;
+
+	memset(out, 0, sizeof(*out));
+	for_each_possible_cpu(cpu) {
+		out->binds += READ_ONCE(acct_switch[cpu].count[1]);
+		for (kind = 0; kind < LKL_HOST_BIND_KINDS; kind++)
+			out->by_kind[kind] += READ_ONCE(acct_bind_kind[cpu][kind]);
+	}
+	out->native_time_flushes = lkl_native_time_flush_count();
+}
+
+static void lkl_bind_host_task(struct task_struct *task, enum lkl_host_bind_kind kind)
+{
+	struct thread_info *ti = task_thread_info(task);
+	struct task_struct *prev;
+	struct lkl_switch_state *state;
+	struct lkl_cpu_acct_switch *acct;
+	lkl_thread_t tid;
+	u64 woke, scheduled, start, sw_enter, sw_exit;
+	u64 prof_nsw = 0, stamp[2] = {};
+	u64 *prof_stamp;
+	unsigned long flags;
+	int cpu;
+	bool entry, fresh_child, profile;
+	bool attach = kind != LKL_HOST_BIND_OTHER;
+
+	if (WARN_ON(!test_ti_thread_flag(ti, TIF_HOST_THREAD)))
+		return;
+	tid = lkl_ops->thread_self();
+	if (attach) {
+		unsigned long irq_flags;
+
+		cpu = raw_smp_processor_id();
+		local_irq_save(irq_flags);
+		rcu_note_context_switch(false);
+		local_irq_restore(irq_flags);
+		/* exit_mm() leaves a lazy reference that context_switch()
+		 * would overwrite when it lends the carrier's active_mm.
+		 */
+		if (!task->mm && task->active_mm) {
+			struct mm_struct *mm = task->active_mm;
+
+			task->active_mm = NULL;
+			mmdrop_lazy_tlb(mm);
+		}
+		BUG_ON(!lkl_sched_attach_parked(task, tid));
+		preempt_count_set(FORK_PREEMPT_COUNT);
+		lkl_thread_token_enter(cpu);
+	}
+
+retry:
+	cpu = raw_smp_processor_id();
+	prev = current;
+	state = &switch_state[cpu];
+	if (prev != lkl_sched_token_current(cpu)) {
+		/* A management bind may replace an endpoint on this host.
+		 * The scheduler jump belongs to the runqueue's carrier.
+		 */
+		unsigned long irq_flags;
+
+		local_irq_save(irq_flags);
+		rcu_note_context_switch(false);
+		local_irq_restore(irq_flags);
+		smp_store_release(&prev->on_cpu, 0);
+		lkl_thread_clear_detached(cpu);
+		lkl_thread_token_enter(cpu);
+		state->borrowed = true;
+		prev = current;
+	}
+	/* Do not let the scheduler pick the target (same native thread)
+	 * until the outgoing task has installed its jump continuation.
+	 */
+	preempt_disable();
+	prof_stamp = lkl_bindprof_t[cpu];
+	entry = lkl_cpu_acct_entry_kind() != 2;
+	profile = unlikely(READ_ONCE(lkl_bindprof_on));
+	if (profile) {
+		switch_profile_lock_irqsave(flags);
+		bind_why.calls++;
+		if (entry)
+			bind_why.entry_calls++;
+		else
+			bind_why.nonentry_calls++;
+		if (prev == task)
+			bind_why.same++;
+		else if (is_idle_task(prev) || (prev->flags & PF_IDLE))
+			bind_why.from_idle++;
+		else if (prev->flags & PF_KTHREAD)
+			bind_why.from_kthread++;
+#ifdef CONFIG_LKL_HOST_FREEBSD_KERNEL
+		else if (READ_ONCE(prev->thread.ext_user_parked))
+			bind_why.from_parked++;
+#endif
+		else
+			bind_why.from_other++;
+		switch_profile_unlock_irqrestore(flags);
+		prof_stamp[0] = prof_stamp[1] = 0;
+	}
+
+	if (prev == task) {
+		WRITE_ONCE(ti->tid, tid);
+		lkl_sched_unpark_bind(task);
+		state->borrowed = false;
+		acct_switch[cpu].count[0]++;
+		if (entry)
+			task->thread.acct_key = LKL_CPU_ACCT_KEY_BIND + 1;
+		preempt_enable_no_resched();
+		return;
+	}
+
+	state->bind = entry;
+	state->bind_target = profile ? task : NULL;
+	if (profile)
+		prof_nsw = nr_context_switches_cpu(cpu);
+	start = lkl_cpu_acct_tsc();
+	fresh_child = READ_ONCE(task->__state) == TASK_NEW;
+	if (profile) {
+		switch_profile_lock_irqsave(flags);
+		if (fresh_child)
+			bind_why.fresh_child++;
+		else {
+			lkl_bind_wake_note(READ_ONCE(task->__state));
+			lkl_bind_who_note(task);
+		}
+		switch_profile_unlock_irqrestore(flags);
+	}
+	/*
+	 * The scheduler validates placement and installs the host tid before
+	 * enqueueing, for both a fresh child and an existing task.
+	 */
+	if (!attach && !lkl_sched_wake_host(task, tid))
+		goto retry_on_source;
+	woke = lkl_cpu_acct_tsc();
+	preempt_enable_no_resched();
+	lkl_thread_sched_jb();
+	if (lkl_ops->sleep_pri)
+		lkl_ops->sleep_pri(3);
+	lkl_ops->sem_down(ti->sched_sem);
+	/*
+	 * A counted notification may precede this bind's hand-off. Do not
+	 * resume the switch or acquire its rq lock until this native thread
+	 * actually owns the token, as in __switch_to's semaphore wait.
+	 */
+	while (!lkl_cpu_held_by_self())
+		lkl_ops->sem_down(ti->sched_sem);
+	lkl_thread_set_current(ti);
+	prev = lkl_thread_switch_resume(ti);
+	lkl_cpu_acct_slice_resume();
+	scheduled = lkl_cpu_acct_tsc();
+	if (fresh_child)
+		lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_CHILD_BIND,
+				    scheduled - start, 0);
+	state->bind = false;
+	state->bind_target = NULL;
+	if (entry)
+		task->thread.acct_key = LKL_CPU_ACCT_KEY_BIND + 1;
+
+	/* schedule_tail may preempt or migrate: save this token's stamps. */
+	sw_enter = state->sw_enter;
+	sw_exit = state->sw_exit;
+	if (profile) {
+		prof_nsw = nr_context_switches_cpu(cpu) - prof_nsw;
+		stamp[0] = prof_stamp[0];
+		stamp[1] = prof_stamp[1];
+	}
+	if (fresh_child)
+		schedule_tail(prev);
+	else
+		lkl_sched_finish_bind(prev, kind != LKL_HOST_BIND_EXIT);
+	if (profile) {
+		u64 nsw = prof_nsw;
+		unsigned int b = nsw <= 1 ? 0 : nsw == 2 ? 1 :
+				 nsw == 3 ? 2 : nsw < 8 ? 3 : 4;
+		bool valid = stamp[0] >= woke && stamp[1] >= stamp[0] &&
+			     sw_enter >= stamp[1] && sw_exit;
+
+		switch_profile_lock_irqsave(flags);
+		bind_why.nsw_n[b]++;
+		bind_why.nsw_tot[b] += scheduled - woke;
+		if (valid) {
+			bind_why.sched_n++;
+			bind_why.sched_jb_tsc += stamp[0] - woke;
+			bind_why.sched_pick_tsc += stamp[1] - stamp[0];
+			bind_why.sched_sw_tsc += sw_enter - stamp[1];
+			bind_why.nsw_valid[b]++;
+			bind_why.nsw_jb[b] += stamp[0] - woke;
+			bind_why.nsw_pick[b] += stamp[1] - stamp[0];
+			bind_why.nsw_sw[b] += sw_enter - stamp[1];
+		}
+		switch_profile_unlock_irqrestore(flags);
+	}
+	preempt_disable();
+	cpu = raw_smp_processor_id();
+	acct = &acct_switch[cpu];
+	acct->count[1]++;
+	acct_bind_kind[cpu][fresh_child ? LKL_HOST_BIND_FIRST : kind]++;
+	acct->wake_tsc[1] += woke - start;
+	acct->sched_tsc[1] += scheduled - woke;
+	acct->tail_tsc[1] += lkl_cpu_acct_tsc() - scheduled;
+	if (sw_exit && sw_enter >= woke && sw_exit >= sw_enter &&
+	    scheduled >= sw_exit) {
+		acct->jump_split_count++;
+		acct->jump_pre_tsc += sw_enter - woke;
+		acct->jump_glue_tsc += sw_exit - sw_enter;
+		acct->jump_post_tsc += scheduled - sw_exit;
+	}
+	preempt_enable_no_resched();
+	return;
+
+retry_on_source:
+	/* A pinned task, or one still on_cpu during its previous handoff,
+	 * must be reached through its source token. Only an outer bind can
+	 * get here; recursive entries are already on the bound task.
+	 */
+	if (prev != task) {
+		state->bind = false;
+		state->bind_target = NULL;
+	}
+	cpu = task_cpu(task);
+	if (!cpumask_test_cpu(cpu, task->cpus_ptr))
+		cpu = cpumask_any_and(task->cpus_ptr, cpu_online_mask);
+	preempt_enable_no_resched();
+	lkl_cpu_put_for_bind();
+	/* This internal targeted wait is not subject to ctl budgets: a
+	 * recoverable timeout/interruption must not look like a native exit.
+	 */
+	if (lkl_cpu_get_for(cpu) < 0) {
+		/* The host has shut down admission while the bind was waiting. */
+		lkl_ops->thread_exit();
+		unreachable();
+	}
+	goto retry;
+}
+
+void switch_to_host_task(struct task_struct *task)
+{
+	/* lkl_cpu_get() already installed this detached endpoint's identity. */
+	if (current == task && READ_ONCE(task->thread.ext_user_parked))
+		return;
+	lkl_bind_host_task(task, LKL_HOST_BIND_OTHER);
+}
+
+void lkl_thread_attach(enum lkl_host_bind_kind kind)
+{
+	lkl_bind_host_task(current, kind);
+}
+#else
+#line 953
 void switch_to_host_task(struct task_struct *task)
 {
 	u64 woke, scheduled, start;
@@ -475,6 +1202,7 @@ void switch_to_host_task(struct task_struct *task)
 		acct_switch.jump_post_tsc += scheduled - acct_sw_exit;
 	}
 }
+#endif
 
 struct thread_bootstrap_arg {
 	struct thread_info *ti;
@@ -489,11 +1217,30 @@ static void thread_bootstrap(void *_tba)
 	int (*f)(void *) = tba->f;
 	void *arg = tba->arg;
 
+#ifdef CONFIG_LKL_SMP
+	struct task_struct *prev;
+
+	lkl_thread_set_current(ti);
+#endif
 	lkl_ops->sem_down(ti->sched_sem);
+#ifdef CONFIG_LKL_SMP
+	if (ti->dead)
+		lkl_ops->thread_exit();
+#endif
 	lkl_cpu_acct_slice_resume();
+#ifndef CONFIG_LKL_SMP
 	kfree(tba);
+#endif
+#ifdef CONFIG_LKL_SMP
+	ti->bootstrap_arg = NULL;
+	prev = lkl_thread_switch_resume(ti);
+	if (prev)
+		schedule_tail(prev);
+	kfree(tba);
+#else
 	if (ti->prev_sched)
 		schedule_tail(ti->prev_sched);
+#endif
 
 	f(arg);
 	do_exit(0);
@@ -508,6 +1255,17 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
 	p->thread.acct_key = 0;
 	p->thread.acct_off_start = 0;
 	p->thread.acct_off_total = 0;
+#ifdef CONFIG_LKL_SMP
+	p->thread.ext_user_parked = false;
+	p->thread.detached_since_ns = 0;
+	atomic64_set(&p->thread.pending_user_ns, 0);
+	atomic64_set(&p->thread.pending_kernel_ns, 0);
+	p->thread.ext_direct_blocked = false;
+	/* The parent owns its cached page reference and mapping. */
+	memset(&p->thread.ext_user_uaccess_cache, 0,
+	       sizeof(p->thread.ext_user_uaccess_cache));
+#endif
+#line 1120
 	/*
 	 * Native continuations and host-thread ownership cannot cross clone.
 	 * This includes io_uring workers with args->fn, not only external-user
@@ -517,6 +1275,9 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
 	clear_ti_thread_flag(ti, TIF_SCHED_JB);
 	clear_ti_thread_flag(ti, TIF_EXIT_JB);
 	clear_ti_thread_flag(ti, TIF_EXT_USER_EXIT_JB);
+#ifdef CONFIG_LKL_SMP
+	clear_ti_thread_flag(ti, TIF_LKL_PARK_PENDING);
+#endif
 #ifdef CONFIG_LKL_OBSERVABILITY
 	p->thread.kobs_syscall_start_ns = 0;
 	p->thread.kobs_syscall_nr = 0;
@@ -537,6 +1298,11 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
 	if (!args->fn && lkl_ext_user_active())
 		return lkl_ext_user_copy_thread(p, args);
 
+#ifdef CONFIG_LKL_SMP
+	/* __cpu_up starts the native continuation for a secondary idle task. */
+	if (args->idle)
+		return 0;
+#endif
 	if ((int (*)(void *))esp == host_task_stub) {
 		set_ti_thread_flag(ti, TIF_HOST_THREAD);
 		return 0;
@@ -549,11 +1315,17 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
 	tba->f = (int (*)(void *))esp;
 	tba->arg = (void *)args->fn_arg;
 	tba->ti = ti;
+#ifdef CONFIG_LKL_SMP
+	ti->bootstrap_arg = tba;
+#endif
 
 
 
 	ti->tid = lkl_ops->thread_create(thread_bootstrap, tba);
 	if (!ti->tid) {
+#ifdef CONFIG_LKL_SMP
+		ti->bootstrap_arg = NULL;
+#endif
 		kfree(tba);
 		return -ENOMEM;
 	}
@@ -582,6 +1354,9 @@ int threads_init(void (*fn)(void *), void *arg)
 		return ret;
 	}
 	ti->tid = lkl_ops->thread_self();	/* swapper runs on the boot carrier */
+#ifdef CONFIG_LKL_SMP
+	lkl_thread_set_current(ti);
+#endif
 	fn(arg);
 	return 0;
 

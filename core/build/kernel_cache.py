@@ -35,7 +35,7 @@ def overlay_files(overlay):
             for path in sorted(overlay.rglob('*')) if path.is_file()}
 
 
-def identity(root, upstream_commit, base_config, host_mode, kcflags, toolchain, environment, containers=False, quartet=False, thp=False):
+def identity(root, upstream_commit, base_config, host_mode, kcflags, toolchain, environment, containers=False, quartet=False, thp=False, smp=False):
     inputs = dict(format=FORMAT, upstream_commit=upstream_commit,
                 overlay=overlay_files(root / 'kernel'),
                 base_config_sha256=digest(base_config),
@@ -51,6 +51,8 @@ def identity(root, upstream_commit, base_config, host_mode, kcflags, toolchain, 
         inputs['quartet_fragment_sha256'] = file_digest(root / 'config/lkl-ps5.config')
     if thp:                              # opt-in PS5 guest THP (docs/PS5_PT_CAPACITY_DESIGN.md L1; core built with LKL_PS5_MAP2M): absent otherwise, so default keys are unchanged
         inputs['thp_fragment_sha256'] = file_digest(root / 'config/lkl-ps5-thp.config')
+    if smp:
+        inputs['smp_fragment_sha256'] = file_digest(root / 'config/lkl-smp.fragment')
     return inputs
 
 

@@ -663,6 +663,9 @@ struct ltask {
     int kill_flag, exited_ack; struct ltask *leader;
     int committed, rolled_back, detached, is_thread, vfork_child, killed, reg_cpu_ok, kthread, umh_exec; char comm[16]; struct ltask *vchild;
     int handle_released;                                    /* the kernel freed the handle (release_task + lkl_external_task_release) while the core endpoint lives on */
+#ifdef LKL_SMP
+    lkl_u64 generation;
+#endif
     struct ltask *next;
 };
 static struct ltask *g_ltasks; static int g_next_lpid = 1;
@@ -674,9 +677,32 @@ static void (*g_reap_fn)(void *, void *); static void *g_reap_cookie;
 static _Atomic int c_l_exec, c_l_clone, c_l_exit_commit, c_l_wait4, c_l_release, c_l_bind, c_l_unbind, c_l_attach;
 static struct ltask *ltask_new(int ppid)
 { struct ltask *t = arena_calloc(sizeof(*t)); pthread_mutex_lock(&g_l_m); t->pid = g_next_lpid++; t->ppid = ppid; t->next = g_ltasks; g_ltasks = t; pthread_mutex_unlock(&g_l_m); return t; }
+#ifdef LKL_SMP
+static struct ltask *g_recycle_at_ids;
+static _Atomic(struct ltask *) g_recycle_at_signal;
+
+lkl_u64 lkl_external_task_handle_generation(void *handle)
+{
+    struct ltask *t = handle;
+
+    return (lkl_u64)t->pid + t->generation;
+}
+#endif
 static _Atomic int c_qsig, c_blocked, c_pri_catch, c_pri_zero;
 int lkl_external_task_queue_signal(void *task, const struct lkl_vec_siginfo *info)
 { LINUX_CALL(); struct ltask *t = task; atomic_fetch_add(&c_qsig, 1); if (info->signo == 9) t->kill_flag = 1; return 0; }
+#ifdef LKL_SMP
+int lkl_external_task_queue_signal_checked(void *task, lkl_u64 generation,
+                                         const struct lkl_vec_siginfo *info)
+{
+    struct ltask *t = task;
+
+    if (atomic_compare_exchange_strong(&g_recycle_at_signal, &t, NULL))
+        t->generation++;
+    return generation == lkl_external_task_handle_generation(task) ?
+        lkl_external_task_queue_signal(task, info) : -3;
+}
+#endif
 static long mock_exit_now(struct ltask *t, int code)
 {
     t->state = 1; t->status = (code & 0xff) << 8; t->lc_pending = 1; t->lc_taken = 0; t->lc_action = 1;
@@ -720,6 +746,25 @@ int lkl_external_task_get_ids(void *h, struct lkl_et_ids *o)
 { if (mock_stale_handle(h, 1)) return -3; LINUX_CALL(); struct ltask *t = h, *l = t->leader ? t->leader : t; memset(o, 0, sizeof(*o)); o->uid = 1000 + l->pid; o->euid = 2000 + l->pid; o->gid = 3000 + l->pid; o->egid = 4000 + l->pid;
   o->mm_id = t->vp ? t->vp->id : (l->vp ? l->vp->id : 0); o->files_id = 0xF0000 + l->pid; o->fs_id = 0xF8000 + l->pid; o->root_sb_id = 0x5B0000;
   o->utime_ns = 7000000ull + t->pid; o->stime_ns = 900ull + t->pid; return 0; }
+#ifdef LKL_SMP
+int lkl_external_task_get_identity_checked(void *h, lkl_u64 generation, struct lkl_et_identity *id)
+{
+    return generation == lkl_external_task_handle_generation(h) ?
+        lkl_external_task_get_identity(h, id) : -3;
+}
+
+int lkl_external_task_get_ids_checked(void *h, lkl_u64 generation, struct lkl_et_ids *o)
+{
+    struct ltask *t = h;
+
+    if (g_recycle_at_ids == t) {
+        g_recycle_at_ids = NULL;
+        t->generation++;
+    }
+    return generation == lkl_external_task_handle_generation(h) ?
+        lkl_external_task_get_ids(h, o) : -3;
+}
+#endif
 int lkl_external_task_clone(void *p, lkl_u64 fl, int sig, const char *name, void **out)
 { LINUX_CALL(); struct ltask *par = p; atomic_fetch_add(&c_l_clone, 1); CHECK_EQ(fl, 0); CHECK_EQ(sig, 17); if (par->owner != t_td) return -1;
   *out = ltask_new(par->pid); snprintf(((struct ltask *)*out)->comm, 16, "%s", name); return 0; }
@@ -933,6 +978,9 @@ static void world_reset(void)
     c_thr_alloc = c_copy_thread = c_thread_link = c_sched_fork = c_tidhash = c_thr_exit = c_crhold = c_crfree = c_cred_set = c_sleep = c_wakeup = c_pause = 0;
     c_qsig = c_blocked = c_pri_catch = c_pri_zero = 0; c_detach = 0; c_l_abort = c_l_exit_group = c_l_cpu_get = c_l_cpu_put = c_l_vfork_wait = c_l_detach = 0;
     g_fail_thr_alloc = g_sleep_intr_req = 0; g_pid1_calls = 0; c_thread_single = 0; g_fail_thread_single = 0; g_reap_fn = NULL; g_reap_cookie = NULL;
+#ifdef LKL_SMP
+    g_recycle_at_signal = NULL;
+#endif
     c_l_exec = c_l_clone = c_l_exit_commit = c_l_wait4 = c_l_release = c_l_bind = c_l_unbind = c_l_attach = 0;
     memset(g_sig_seen, 0, sizeof(g_sig_seen)); g_sig_bad = 0;
     g_fail_fork1 = g_fail_vmspace_exec = g_fail_sigaction_at = g_fail_bind = 0; g_vec_inc = g_vec_dec = 0;
@@ -1445,7 +1493,7 @@ static unsigned long long born_rec(int path, void *creator, void *child, unsigne
     return stage ? 0 : 0xB0B0000ull + (unsigned)path;
 }
 
-/* the CPU placement hook (lkl_host_cpu_hook, PS5 LKL_TARGET_GAME_CORES_ONLY): once per new endpoint thread, with the NEW thread's td and no name, after the scheduler was told (a clone thread:
+/* The PS5 BOOT affinity hook (lkl_host_cpu_hook): once per new endpoint thread, with the NEW thread's td and no name, after the scheduler was told (a clone thread:
  * after tidhash_add) and before the thread can run */
 static _Atomic int g_cpu_n[3], g_cpu_bad, g_cpu_tidhash_at_thread;
 static void *_Atomic g_cpu_td[3];
@@ -1934,6 +1982,34 @@ static void t_signals(void)
     lkl_proc_stats_get(&st); CHECK_EQ(st.exits_before_linux, 2); CHECK_EQ(st.abandoned_endpoints, 3); CHECK_EQ(st.reaped, 4);
     CHECK_EQ(c_stack_free, fr0 + 2);
 
+#ifdef LKL_SMP
+    /* The worker's endpoint reference must not authorize signaling an address
+     * recycled between queueing the request and sending the signal. */
+    user_cmd(init, 56, 0, &r);
+    struct mproc *c5 = mp_by_lpid_wait((int)r);
+    CHECK(c5 != NULL);
+    if (c5 != NULL) {
+        user_cmd(c5, 39, 0, NULL);
+        struct lkl_ktask *kt = c5->t.td_emuldata;
+        struct ltask *lt = proc_ep_of_kt(kt)->handle;
+        lkl_u64 queued;
+
+        lkl_proc_stats_get(&st);
+        queued = st.sig_kills_queued;
+
+        q0 = c_qsig;
+        g_recycle_at_signal = lt;
+        proc_kill_task(kt);
+        WAIT_UNTIL(g_recycle_at_signal == NULL &&
+                   (lkl_proc_stats_get(&st), st.sig_kills_queued > queued));
+        CHECK(g_recycle_at_signal == NULL);
+        CHECK_EQ(c_qsig, q0);
+        CHECK_EQ(lt->kill_flag, 0);
+        user_cmd(c5, 231, 0, NULL);
+        wait_reaped(1);
+    }
+#endif
+
     user_cmd(init, 231, 0, NULL);
     wait_reaped(0);
     CHECK_EQ(lkl_proc_fini(), 0);
@@ -2007,15 +2083,28 @@ static void t_snapshot(void)
     /* A handle released between the collect phase and the Linux queries (the reap path frees it while the endpoint, held by the snapshot's reference, lives
      * on): the kernel answers -ESRCH; the record keeps the endpoint's own data and nothing reads the stale handle.  Once before the identity query, once between
      * the identity query and the ids query. */
-    for (int phase = 0; phase < 2; phase++) {
+#ifdef LKL_SMP
+    const int stale_phases = 3;
+#else
+    const int stale_phases = 2;
+#endif
+    for (int phase = 0; phase < stale_phases; phase++) {
         struct ltask *bt = NULL;
         for (struct ltask *q = g_ltasks; q; q = q->next) if (q->pid == cpid) bt = q;
         CHECK(bt != NULL);
         if (bt == NULL) break;
         memset(e, 0xee, sizeof(e));
-        if (phase == 0) g_release_at_query = bt; else g_release_at_ids = bt;
+        if (phase == 0) g_release_at_query = bt;
+        if (phase == 1) g_release_at_ids = bt;
+#ifdef LKL_SMP
+        /* Reuse the address for a live generation between the two calls. */
+        if (phase == 2) g_recycle_at_ids = bt;
+#endif
         CHECK_EQ(lkl_proc_snapshot_tasks(e, 8), 3);
         CHECK(g_release_at_query == NULL && g_release_at_ids == NULL);   /* the hook fired */
+#ifdef LKL_SMP
+        CHECK(g_recycle_at_ids == NULL);
+#endif
         struct lkl_snap_task *bb = snap_find(e, 3, cpid), *aa = snap_find(e, 3, 1);
         CHECK(bb != NULL && aa != NULL);
         if (bb && aa) {
@@ -2023,6 +2112,9 @@ static void t_snapshot(void)
             CHECK_EQ(aa->uid, 1001); CHECK_EQ(aa->linux_tgid, 1);      /* the others are untouched */
         }
         bt->handle_released = 0;
+#ifdef LKL_SMP
+        bt->generation = 0;
+#endif
     }
 
     /* resident count follows the projector */
@@ -3230,6 +3322,7 @@ void proc_cpu_register(void);
 static void t_cpu_ops(void)
 {
     struct thread td;
+    unsigned long owner = (unsigned long)&td;
     int (*saved)(int, void *) = lkl_core_imports.cpuset_setthread;
     lkl_u32 saved_vcpus = proc_g.vcpus;
 
@@ -3237,16 +3330,22 @@ static void t_cpu_ops(void)
     g_cpu_ops = NULL;
     proc_cpu_register();
     CHECK(g_cpu_ops != NULL && g_cpu_ops->host_cpu != NULL && g_cpu_ops->set_affinity != NULL);
+#ifdef LKL_SMP
+    CHECK(g_cpu_ops->owner_tid != NULL);
+    owner = g_cpu_ops->owner_tid(owner);
+    CHECK_EQ(owner, 4242);
+    CHECK_EQ(g_cpu_ops->owner_tid(0), 0);
+#endif
     proc_g.vcpus = 4; lkl_core_imports.cpuset_setthread = m_cpuset_setthread; g_cs_calls = 0; g_cs_ret = 0;
-    CHECK_EQ(g_cpu_ops->set_affinity((unsigned long)&td, 0x6), 0);
+    CHECK_EQ(g_cpu_ops->set_affinity(owner, 0x6), 0);
     CHECK_EQ(g_cs_calls, 1); CHECK_EQ(g_cs_tid, 4242); CHECK(g_cs_mask[0] == 0x6); CHECK(g_cs_mask[1] == 0 && g_cs_mask[31] == 0);
     g_cs_ret = 22;                                                   /* FreeBSD EINVAL (no allowed CPU): a Linux errno comes back */
-    CHECK_EQ(g_cpu_ops->set_affinity((unsigned long)&td, 0x80), -22);
+    CHECK_EQ(g_cpu_ops->set_affinity(owner, 0x80), -22);
     g_cs_ret = 0; g_cs_calls = 0;
     proc_g.vcpus = 1;                                                /* --one-host-cpu or a one-CPU host: nothing to confine */
-    CHECK_EQ(g_cpu_ops->set_affinity((unsigned long)&td, 0x1), -38 /* LINUX ENOSYS, not FreeBSD's 78 */); CHECK_EQ(g_cs_calls, 0);
+    CHECK_EQ(g_cpu_ops->set_affinity(owner, 0x1), -38 /* LINUX ENOSYS, not FreeBSD's 78 */); CHECK_EQ(g_cs_calls, 0);
     proc_g.vcpus = 4; lkl_core_imports.cpuset_setthread = NULL;      /* the PS5 / an older loader: recorded by the guest, not enforced */
-    CHECK_EQ(g_cpu_ops->set_affinity((unsigned long)&td, 0x1), -38);
+    CHECK_EQ(g_cpu_ops->set_affinity(owner, 0x1), -38);
     CHECK_EQ(g_cpu_ops->set_affinity(0, 0x1), -38);
     /* errno contract with the Linux kernel: ops return LINUX errnos; an unbound ldt_set is -ENOSYS (38), never FreeBSD's 78 (= Linux EREMCHG) */
     { void *save_ldt = (void *)lkl_core_imports.ldt_set; int e; lkl_core_imports.ldt_set = NULL; CHECK(g_ldt_ops != NULL); g_log_buf[0] = 0; e = g_ldt_ops->apply(&td, 0, 1, NULL); CHECK_EQ(e, -38);

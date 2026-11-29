@@ -34,7 +34,7 @@ const struct ps5_ldt_raw *ps5_ad_ldt_raw_get(void)
 
 void ps5_ad_ldt_stats(struct ps5_ldt_stats *out)
 {
-    *out = stats;
+    PS5_STATS_READ(out, stats);
 }
 
 /* user_segment_descriptor: sd_type:5 = bits 40..44 (type + S), sd_dpl:2 = bits 45..46, sd_p = bit 47.  Same switch as amd64_set_ldt (sys_machdep.c):
@@ -61,15 +61,15 @@ int ps5_ki_ldt_set(void *td, ps5_u32 start, ps5_u32 num, const ps5_u64 *descs)
     ps5_u32 i, n, max;
     int err = 0;
 
-    stats.calls++;
+    PS5_STAT_INC(stats.calls);
     max = (ps5_u32)*raw.max_ldt;
     if (td == 0 || descs == 0 || num == 0 || start >= max || num > max - start) {         /* overflow-safe: start < max here */
-        stats.refused_range++;
+        PS5_STAT_INC(stats.refused_range);
         return PS5_LDT_EINVAL;
     }
     for (i = 0; i < num; i++)
         if ((err = check(descs[i])) != 0) {
-            stats.refused_access++;
+            PS5_STAT_INC(stats.refused_access);
             return err;
         }
     proc = *(void *const volatile *)((const char *)td + PS5_LDT_TD_PROC);
@@ -78,7 +78,7 @@ int ps5_ki_ldt_set(void *td, ps5_u32 start, ps5_u32 num, const ps5_u64 *descs)
     raw.mtx_lock(raw.dt_lock, 0, 0, 0);
     if (raw.alloc(proc, 0) == 0) {                          /* dt_lock is held again on return, also on failure */
         raw.mtx_unlock(raw.dt_lock, 0, 0, 0);
-        stats.alloc_failed++;
+        PS5_STAT_INC(stats.alloc_failed);
         return PS5_LDT_ENOMEM;
     }
     for (i = 0; i < num; i += n) {
@@ -91,7 +91,7 @@ int ps5_ki_ldt_set(void *td, ps5_u32 start, ps5_u32 num, const ps5_u64 *descs)
                 chunk[k] &= ~(1ull << 47);                  /* a system-null entry is stored not-present (amd64_set_ldt edits its copy the same way) */
         }
         err = raw.store(td, (int)(start + i), (int)n, chunk);
-        stats.stores++;
+        PS5_STAT_INC(stats.stores);
         if (err != 0)
             break;
     }

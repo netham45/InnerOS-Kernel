@@ -56,6 +56,13 @@ int  lkl_external_task_claim_init(void **task_out);
 int  lkl_external_task_bind(void *task);
 int  lkl_external_task_unbind(void *task);
 int  lkl_external_task_get_identity(void *task, struct lkl_et_identity *out);
+#ifdef LKL_SMP
+lkl_u64 lkl_external_task_handle_generation(void *task);
+int lkl_external_task_get_identity_checked(void *task, lkl_u64 generation, struct lkl_et_identity *out);
+struct lkl_vec_siginfo;
+int lkl_external_task_queue_signal_checked(void *task, lkl_u64 generation,
+                                         const struct lkl_vec_siginfo *info);
+#endif
 int  lkl_external_task_clone(void *parent, lkl_u64 clone_flags, int exit_signal, const char *name, void **task_out);
 int  lkl_external_task_commit(void *task);
 int  lkl_external_task_rollback(void *task);
@@ -102,6 +109,9 @@ int  lkl_ext_user_register_membarrier_ops(const struct lkl_et_membarrier_ops *op
 struct lkl_et_cpu_ops {
     unsigned int (*host_cpu)(void);
     int (*set_affinity)(unsigned long owner, lkl_u64 mask);
+#ifdef LKL_SMP
+    unsigned long (*owner_tid)(unsigned long owner);
+#endif
 };
 int  lkl_ext_user_register_cpu_ops(const struct lkl_et_cpu_ops *ops);
 
@@ -137,6 +147,9 @@ struct lkl_et_ids {                             /* struct lkl_external_task_ids 
     lkl_u64 utime_ns, stime_ns;                 /* task->utime / task->stime */
 };
 int  lkl_external_task_get_ids(void *task, struct lkl_et_ids *out);
+#ifdef LKL_SMP
+int lkl_external_task_get_ids_checked(void *task, lkl_u64 generation, struct lkl_et_ids *out);
+#endif
 /* Mark the task PF_KTHREAD (the launcher: userspace must see a kernel thread, which systemd never signals or waits for). */
 int  lkl_external_task_set_kthread(void *task);
 /* The executable of the task's current image (d_path of mm->exe_file, no user memory touched): the path length, 0 = none, or -errno.

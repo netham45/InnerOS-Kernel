@@ -20,6 +20,9 @@ static ps5_u64 rdle(const char *p, int n);
 #define FPU_TRACE_MAX 128u
 #define FPU_TRACE_INITIAL 8u
 static unsigned trace_lines;
+#ifdef LKL_SMP
+static unsigned trace_busy;
+#endif
 static unsigned trace_follow;
 static void *trace_td;
 static ps5_u32 image_mxcsr(const void *p);
@@ -82,6 +85,28 @@ static void image_set_mxcsr(void *p, ps5_u32 mxcsr)
  * thread's next calls are followed even if unrelated threads enter meanwhile. */
 static unsigned fpu_trace_claim(void *td, ps5_u32 live, int owned, int mismatch)
 {
+#ifdef LKL_SMP
+    unsigned n, result = 0;
+
+    if (!trace_enabled || __atomic_exchange_n(&trace_busy, 1, __ATOMIC_ACQUIRE))
+        return 0;
+    n = __atomic_load_n(&trace_lines, __ATOMIC_RELAXED);
+    if (n >= FPU_TRACE_MAX)
+        goto out;
+    if (mismatch || (owned && live != 0x1f80 && live != 0x9fc0)) {
+        trace_td = td;
+        trace_follow = 6;
+    } else if (td == trace_td && trace_follow) {
+        trace_follow--;
+    } else if (n >= FPU_TRACE_INITIAL) {
+        goto out;
+    }
+    result = n + 1;
+    __atomic_store_n(&trace_lines, result, __ATOMIC_RELAXED);
+out:
+    __atomic_store_n(&trace_busy, 0, __ATOMIC_RELEASE);
+    return result;
+#else
     unsigned n, remaining;
 
     if (!trace_enabled)
@@ -100,6 +125,7 @@ static unsigned fpu_trace_claim(void *td, ps5_u32 live, int owned, int mismatch)
     }
     n = __atomic_fetch_add(&trace_lines, 1u, __ATOMIC_RELAXED);
     return n < FPU_TRACE_MAX ? n + 1 : 0;
+#endif
 }
 
 void ps5_ad_fpu_bind(const struct ps5_bases *b)
@@ -128,7 +154,7 @@ const struct ps5_ad_fpu_raw *ps5_ad_fpu_raw_get(void)
 
 void ps5_ad_fpu_stats(struct ps5_ad_fpu_stats *out)
 {
-    *out = stats;
+    PS5_STATS_READ(out, stats);
 }
 
 /* S = 0xa505f0(td), accepted only when it is pcb + 0x1c0: Sony's getter fills pcb+0x1c0 (0xa50620), its setter writes 0xa505f0(td), and the core
@@ -170,10 +196,10 @@ int ps5_ki_fpugetregs(void *td)
     unsigned seq;
     int owned, rc, mismatch, initialised;
 
-    stats.get_calls++;
+    PS5_STAT_INC(stats.get_calls);
     s = ps5_ad_fpu_user_save(td);
     if (s == 0) {
-        stats.get_refused++;
+        PS5_STAT_INC(stats.get_refused);
         return PS5_FPU_EINVAL;
     }
     pcb = *(const char *const volatile *)((const char *)td + PS5_FPU_TD_PCB);
@@ -231,20 +257,20 @@ int ps5_ki_fpusetregs(void *td, void *addr, char *xfpustate, unsigned long xfpus
     unsigned i, seq;
     int owned, get_rc, rc;
 
-    stats.set_calls++;
+    PS5_STAT_INC(stats.set_calls);
     if (addr == 0) {
-        stats.set_refused++;
+        PS5_STAT_INC(stats.set_refused);
         lkl_printf("ps5: fpusetregs refused: legacy image NULL\n");
         return PS5_FPU_EINVAL;
     }
     s = ps5_ad_fpu_user_save(td);
     if (s == 0) {
-        stats.set_refused++;
+        PS5_STAT_INC(stats.set_refused);
         return PS5_FPU_EINVAL;
     }
     mask = *raw.mxcsr_mask;
     if (mask == 0) {                    /* fpuinitstate (0x74d5b5-0x74d5c1) never stores 0: the global is not initialised, masking would clear every exception mask */
-        stats.set_refused++;
+        PS5_STAT_INC(stats.set_refused);
         lkl_printf("ps5: fpusetregs refused: cpu_mxcsr_mask is 0\n");
         return PS5_FPU_EINVAL;
     }
@@ -262,7 +288,7 @@ int ps5_ki_fpusetregs(void *td, void *addr, char *xfpustate, unsigned long xfpus
         dst[i] = src[i];
     mx = (ps5_u32)rdle((const char *)dst + PS5_FPU_MXCSR_OFF, 4);
     if ((mx & ~mask) != 0) {
-        stats.set_mxcsr_changed++;
+        PS5_STAT_INC(stats.set_mxcsr_changed);
         dst[PS5_FPU_MXCSR_OFF + 0] = (ps5_u8)(mx & mask);
         dst[PS5_FPU_MXCSR_OFF + 1] = (ps5_u8)((mx & mask) >> 8);
         dst[PS5_FPU_MXCSR_OFF + 2] = (ps5_u8)((mx & mask) >> 16);

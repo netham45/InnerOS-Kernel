@@ -1,0 +1,5 @@
+# Opt-in SMP configuration for the kernel-resident core (CORE_SMP=1).
+CONFIG_LKL_SMP=y
+CONFIG_SMP=y
+CONFIG_NR_CPUS=16
+CONFIG_PREEMPT_NONE=y

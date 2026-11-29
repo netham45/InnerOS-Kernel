@@ -19,6 +19,7 @@
 #include <asm/cpu.h>
 #include <asm/ext_user.h>
 #include <asm/ext_user_cpu_held.h>
+#include <asm/external_tasks.h>
 #include <asm/thread_info.h>
 
 #include "xstate.h"
@@ -415,12 +416,25 @@ out:
 int lkl_ext_user_lifecycle_started(struct lkl_external_task *handle,
                                    enum lkl_ext_user_action action)
 {
+#ifdef CONFIG_LKL_SMP
+        bool commit_child = action == LKL_EXT_USER_NEW_THREAD ||
+                            action == LKL_EXT_USER_FORK_CHILD;
+        int ret = commit_child ? lkl_host_control_begin() : lkl_cpu_get();
+#else
         int ret = lkl_cpu_get();
+#endif
 
         if (ret < 0)
                 return ret;
         ret = lkl_ext_user_lifecycle_started_cpu_held(handle, action);
+#ifdef CONFIG_LKL_SMP
+        if (commit_child)
+                lkl_host_control_end();
+        else
+                lkl_cpu_put();
+#else
         lkl_cpu_put();
+#endif
         return ret;
 }
 

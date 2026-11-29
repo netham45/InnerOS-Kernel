@@ -51,6 +51,8 @@ def main():
     p.add_argument('--slot', type=int, choices=range(1, 7), default=2)
     p.add_argument('--tier', choices=('11', '11.0', '14', '11d', '14d', '14m'), default='14')
     p.add_argument('--host', default='kvmhost')
+    p.add_argument('--smp', type=int, choices=range(1, 9), metavar='N',
+                   help='FreeBSD VM vCPUs, 1..8 (default: 2)')
     p.add_argument('--cycles', type=int, default=20)
     p.add_argument('--blob', type=Path, default=Path('build/core-test/lkl-core.bin'))
     p.add_argument('--production', action='store_true',
@@ -65,6 +67,8 @@ def main():
     p.add_argument('--root-sha256', required=True, help='Expected authenticated canonical raw-image SHA256')
     p.add_argument('--scratch-image', help='Optional existing ext4 image in the guest, copied before use')
     p.add_argument('--ram-mib', type=int, default=256)
+    p.add_argument('--ncpus', type=int, choices=range(1, 9), metavar='N',
+                   help='LKL CPUs, 1..8 (default: leave boot unchanged)')
     p.add_argument('--boot-extra', default='', help='Extra `lklctl boot` options (e.g. "--gpu /tmp none --snd /tmp none": bridge devices present at every boot of the cycles)')
     p.add_argument('--cmdline', default='loglevel=7')
     p.add_argument('--output', type=Path, default=ROOT / 'artifacts/core-k1.jsonl')
@@ -150,6 +154,7 @@ def main():
     with args.output.open('a') as ledger:
         def emit(record):
             record.update(tier=args.tier, slot=args.slot, blob=str(relative), blob_sha256=blob_hash,
+                          ncpus=args.ncpus,
                           blob_kind='production' if args.production else 'test')
             record['root_sha256'] = args.root_sha256
             record['run_kind'] = 'debug' if args.debug else 'qualification'
@@ -201,6 +206,8 @@ def main():
                           timeout=limit + RUN_RECOVERY_BUDGET_SECONDS, required=required, payload=payload)
 
         def control(step, *arguments, limit=120):
+            if arguments[:1] == ('boot',) and args.ncpus is not None:
+                arguments += ('--ncpus', args.ncpus)
             guest, _ = run(step, shlex.join([ctl, *map(str, arguments)]), limit)
             return objects(guest.get('stdout', ''))
 
@@ -263,7 +270,8 @@ def main():
 
 
         try:
-            invoke('vm-up', 'up', '--tier', args.tier, '--timeout', '300')
+            vm_args = ['--smp', args.smp] if args.smp is not None else []
+            invoke('vm-up', 'up', '--tier', args.tier, *vm_args, '--timeout', '300')
             guest_ready = True
             fixtures_rel = None
             if not args.scratch_image:

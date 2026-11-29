@@ -23,7 +23,11 @@ SECTIONS
     . = ALIGN(4096);
     __core_data_start = .;
     .data : {
-        *(.data .data.* .init.data .init.data.* .exit.data)
+        *(.data)
+        /* SMP's static per-CPU chunk must start on a page; UP keeps its original layout. */
+        . = DEFINED(__lkl_smp_blob) ? ALIGN(4096) : .;
+        *(.data..percpu)
+        *(.data.* .init.data .init.data.* .exit.data)
         *(.pci_fixup) *(__param) *(.got .got.*) *(.dynamic)
     }
     __core_data_end = .;

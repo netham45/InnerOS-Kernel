@@ -142,6 +142,9 @@ void host_obj_reclaim(void);
 struct host_rec {
     struct host_rec *next;               /* hash-bucket chain; immutable after link */
     void *td;                            /* owner thread; NULL = free (atomic) */
+#ifdef LKL_SMP
+    void *linux_current;                 /* accessed only by the owner thread */
+#endif
     struct lkl_host_entry *entry;        /* innermost unwind target (owner thread only) */
     const void *waiting;                 /* chan this thread sleeps on (atomic) */
     const void *wchan;                   /* channel the sleep really waits on when it is not `waiting` (sem FIFO: this record's own `granted`); read and written under the wait bucket of `waiting` */
@@ -206,6 +209,9 @@ void host_stack_hw_reset(void);
 
 /* ---- host_tls.c ---------------------------------------------------------------- */
 void host_tls_thread_exit(struct host_rec *r);     /* run destructors */
+#ifdef LKL_SMP
+void **host_op_thread_cur_slot(void);
+#endif
 
 /* ---- host_timer.c (irq sources + timers) --------------------------------------- */
 int  host_irq_init(void);

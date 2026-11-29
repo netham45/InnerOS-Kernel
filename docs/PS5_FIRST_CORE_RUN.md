@@ -666,6 +666,44 @@ State after the g25 core16-fresh run on hwgl12 (artifacts/ps5/20261122T083935696
 
 **Residual assumptions (to confirm on the console):** `kernel_copyin/out` execute on the calling thread's CPU (SDK pipe-based primitive); no other CPU creates an NX translation of an image page between the leaf flips and the first execution (a speculative page walk could, in theory); `cpuset_getaffinity` accepts one of the sizes 32/16/8 (otherwise `local-sync-pin-failed a=1` and the step is refused before any kernel write).
 
+#### SMP release profile: first console qualification
+
+The pinned PS5 release recipe (`ps5/release/build-core.sh`) builds SMP by default.
+Keep the sealed container (`lkl-core-ps5.blob`), manifest, ELF, and full
+SHA-256. **Cold boot before switching either direction between an older UP
+blob and SMP.** Their fixed RX/RW boundaries differ (12 and 13 MiB).
+
+1. On an independently authorized cold console, use the updated release
+   loader with `core:3:mib=64:cpus=game` (also the default when omitted).
+   Require BOOT and HALT success, `unload_ok=1`, and
+   `ps5: boot CPU set=game vcpus=13 tokens=13`.
+2. Re-arm **within SMP** and run `core:3:mib=64:cpus=all`. Require
+   `ps5: boot CPU set=all vcpus=16 tokens=16`. Neither count probes native
+   affinity. In Game mode check the native kthread and fork1/clone mask
+   diagnostics separately; a token count does not prove native eligibility.
+3. Use `core:2:prepare=1`, then the matching stock app with `PS5WL_CPUS=game`
+   (default) or `PS5WL_CPUS=all`. The BOOT flags select the fixed set; there
+   is no PS5 count override. The app omits global-lease FASTIDENT/FASTFUTEX
+   on the SMP core; `boot.lease_watchdog_ms=2500` is optional (default off).
+   With the stock rootfs, exercise syscall throughput with one and >K
+   workers, vfork/kill, and concurrent mmap/fault/exit.
+4. Compare lease-v3 per-token holds/waits, run state, IRQ state, scheduler
+   refusals, and bind reasons with the matching ring. Require multiple
+   tokens to do work and overlap under load, zero watchdog trips, and zero
+   borrowed-schedule refusals. `ps5: prof` emits a per-token holder summary
+   once per window; `ps5: lease: native spin waits` reports count, unsafe
+   context skips, and longest observed elapsed TSC time. End with clean
+   HALT/FINI and no live pmaps, native threads, callbacks, or RAM exports.
+
+Sony FIFO has no periodic equal-priority rotation, and putting a waiter at
+the tail still cannot admit a worse-priority holder
+([scheduler survey](PS5_SCHEDULER_RE.md#3-scheduler-clock-rr-and-fifo)).
+The SMP PS5 backend therefore calls the existing `_sleep` import on a
+private channel for 1 ms at priority zero without `PCATCH`. The timeout
+removes the waiter from the run queue without changing its priority; it is
+not a bound on dispatch latency. It is skipped in native critical, pinned,
+spin-locked or interrupt contexts. FreeBSD keeps `kern_yield(PRI_USER)`.
+
 ### Soft same-blob re-init (`PHASE3_REINIT_SOFT`, core18h2)
 
 g25 core18h hold case A (2026-11-22, `20261122T091131330750Z-loader-g25-hwgl12-core18h-hold-gravitymark-glmark2`): the hold cleared the dead attachment and left the router idle, but the next compositor's BOOT returned -16 (EBUSY) at once. BOOT's first gate is `lkl_cas32(&lkl_keep.booted, 0, 1)` (core/entry/boot.c, `boot_impl`) and `booted` is cleared only by a FAILED boot/prepare, never by a successful BOOT's HALT: after any booted session the claim stays set and BOOT gives EBUSY before it looks at the state (afterwards the state must be BOOTING; HALTED also gives EBUSY, DEAD gives EOWNERDEAD). It was first suspected that the killed compositor's `process_exit` hook never ran (the old ring lines that the new compositor read, `mm attached=84 live=84`, were the dead session's last periodic stats). The old ring0 that core18h2 dumped before re-initialising settles it: the hook DID run for PID103 (`process_exit: the controller process 0xffff976757c08ce8 exited (core state 2): DEAD + bounded HALT`, then `HALT returned errno 0 (state 5)`; `artifacts/ps5/20261122T092252080200Z-loader-g25-hwgl12-core18h2-soft-reinit-gravitymark/decoded-ring-prev.log` lines 1902/1932) and for PID3334 afterwards; those lines were beyond the 256 KiB tail the new compositor's reader saw. So there is no missed exit hook and no owner-liveness check is needed: the core's lifecycle is one-way, after any BOOT the only way back to a bootable core is a new INIT (data from the blob), i.e. FINI + rewriting the writable image data; hold never does that.

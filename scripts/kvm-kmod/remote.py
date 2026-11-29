@@ -329,6 +329,25 @@ def configured_cpu_model(state):
     return "host"
 
 
+DEFAULT_SMP = 2
+
+
+def validate_smp(value):
+    if type(value) is not int or not 1 <= value <= 8:
+        raise ValueError("smp must be an integer between 1 and 8")
+    return value
+
+
+def configured_smp(state):
+    if "smp" in state:
+        return state["smp"]
+    command = state.get("command", [])
+    for option, value in zip(command, command[1:]):
+        if option == "-smp":
+            return int(value)
+    return DEFAULT_SMP
+
+
 DEFAULT_MEM_MIB = 4096
 MAX_MEM_MIB = 16384
 VM_RESERVE_MIB = 4096            # the guests' -m values (this VM included) must sum to <= MemTotal - 4 GiB: room for qemu's own overhead, the page cache and kvmhost itself
@@ -492,9 +511,10 @@ def require_memory(mem_mib):
                            f"not yet faulted in by other klkl VMs - {MEM_HEADROOM_MIB} MiB headroom = {free} MiB{where}")
 
 
-def start(tier, timeout, forwards, cpu_model, mem_mib=DEFAULT_MEM_MIB):
+def start(tier, timeout, forwards, cpu_model, mem_mib=DEFAULT_MEM_MIB, smp=DEFAULT_SMP):
     cpu_model = validate_cpu_model(cpu_model)
     mem_mib = validate_mem_mib(mem_mib)
+    smp = validate_smp(smp)
     if running():
         existing = json.loads(STATE.read_text())
         if existing["tier"] != tier:
@@ -508,9 +528,12 @@ def start(tier, timeout, forwards, cpu_model, mem_mib=DEFAULT_MEM_MIB):
         actual_mem_mib = configured_mem_mib(existing)
         if actual_mem_mib != mem_mib:
             raise RuntimeError(f"slot already running with {actual_mem_mib} MiB, not {mem_mib} MiB; reset it first")
+        actual_smp = configured_smp(existing)
+        if actual_smp != smp:
+            raise RuntimeError(f"slot already running with {actual_smp} vCPUs, not {smp}; reset it first")
         wait_ssh(timeout)
-        if "cpu_model" not in existing:
-            existing["cpu_model"] = actual_cpu_model
+        if "cpu_model" not in existing or "smp" not in existing:
+            existing.update(cpu_model=actual_cpu_model, smp=actual_smp)
             STATE.write_text(json.dumps(existing) + "\n")
         return False
     image = BASE / "images" / f"freebsd-{tier}.qcow2"
@@ -534,7 +557,7 @@ def start(tier, timeout, forwards, cpu_model, mem_mib=DEFAULT_MEM_MIB):
     for host_port, guest_port in forwards:
         network += f",hostfwd=tcp:127.0.0.1:{host_port}-:{guest_port}"
     command = ["qemu-system-x86_64", "-name", f"klkl-slot{SLOT}", "-machine", "pc",
-               "-accel", "kvm", "-cpu", cpu_model, "-m", str(mem_mib), "-smp", "2",
+               "-accel", "kvm", "-cpu", cpu_model, "-m", str(mem_mib), "-smp", str(smp),
                "-drive", f"file={disk},format=qcow2,if=virtio",
                "-netdev", network,
                "-device", "virtio-net-pci,netdev=n0", "-display", "none", "-monitor", "none",
@@ -546,7 +569,7 @@ def start(tier, timeout, forwards, cpu_model, mem_mib=DEFAULT_MEM_MIB):
     result = invoke(command)
     if result.returncode:
         raise RuntimeError(result.stderr)
-    STATE.write_text(json.dumps({"tier": tier, "forwards": forwards, "cpu_model": cpu_model, "mem_mib": mem_mib,
+    STATE.write_text(json.dumps({"tier": tier, "forwards": forwards, "cpu_model": cpu_model, "mem_mib": mem_mib, "smp": smp,
                                 "command": command, "created": stamp,
                                 "qmp_sockets": {"harness": str(DIRECTORY / "qmp.sock"),
                                                 "external": str(DIRECTORY / "qmp-debug.sock")}}) + "\n")
@@ -769,10 +792,12 @@ def main():
         forwards.sort()
         if len({pair[0] for pair in forwards}) != len(forwards):
             raise ValueError("forward host ports must be unique")
-        created = start(REQUEST["tier"], timeout, forwards, REQUEST.get("cpu_model", "host"), REQUEST.get("mem_mib", DEFAULT_MEM_MIB))
+        created = start(REQUEST["tier"], timeout, forwards, REQUEST.get("cpu_model", "host"),
+                        REQUEST.get("mem_mib", DEFAULT_MEM_MIB), REQUEST.get("smp", DEFAULT_SMP))
         state = json.loads(STATE.read_text())
         record = {"command": "up", "tier": REQUEST["tier"], "forwards": forwards,
                   "cpu_model": configured_cpu_model(state), "mem_mib": configured_mem_mib(state),
+                  "smp": configured_smp(state),
                   "qmp_sockets": state.get("qmp_sockets", {"harness": str(DIRECTORY / "qmp.sock"), "external": None}),
                   "exit_status": 0, "timed_out": False}
         if created:

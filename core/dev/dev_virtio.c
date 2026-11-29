@@ -96,6 +96,9 @@ struct dev_vq {
     u16 last_avail_idx;
     u16 last_used_idx_signaled;
     void *used_lock;            /* host mutex: asynchronous (worker) completions */
+#ifdef LKL_SMP
+    void *process_lock;         /* serialize guest kicks on the same split ring */
+#endif
     struct dev_vreq_item *pending;
 };
 
@@ -158,6 +161,9 @@ irq_site(const struct dev_vdev *dev)
 static void
 deliver_irq_bits(struct dev_vdev *dev, u32 bits)
 {
+#ifdef LKL_SMP
+    dev_ops->mutex_lock(dev->irq_lock);
+#endif
     if (__atomic_load_n(&dev->int_status, __ATOMIC_RELAXED) == 0) {    /* the first raise since the guest's last acknowledgement: the clock of the delivery latency */
         lkl_u64 now = lkl_mw_now();
 
@@ -165,6 +171,9 @@ deliver_irq_bits(struct dev_vdev *dev, u32 bits)
         lkl_mw_pend_set(irq_site(dev), now);
     }
     __atomic_fetch_or(&dev->int_status, bits, __ATOMIC_RELEASE);
+#ifdef LKL_SMP
+    dev_ops->mutex_unlock(dev->irq_lock);
+#endif
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     lkl_host_irq_raise(dev->irq_src);
 }
@@ -178,6 +187,28 @@ deliver_irq(struct dev_vdev *dev)
 /* Completion posted -> interrupt handled: the guest's acknowledgement that leaves nothing latched ends the latency of the raise that latched it (lkl_mw.h latency site per device kind).  A
  * completion whose interrupt the lkl-irq thread or the lease deferred, starved or lost shows here as a latency of the order of whatever finally ran the handler; until then the site's pending
  * view (lkl_mw_pend_set) shows the age of the raise nobody has handled. */
+#ifdef LKL_SMP
+u32
+dev_virtio_irq_ack(struct dev_vdev *dev, u32 bits)
+{
+    u32 old;
+    lkl_u64 t0, now;
+    unsigned site;
+    dev_ops->mutex_lock(dev->irq_lock);
+
+    old = __atomic_fetch_and(&dev->int_status, ~bits, __ATOMIC_ACQ_REL);
+    if ((old & bits) != 0 && (old & ~bits) == 0) {
+        t0 = __atomic_exchange_n(&dev->irq_t0, 0, __ATOMIC_RELAXED);
+        site = irq_site(dev);
+        lkl_mw_pend_clear(site);
+        now = lkl_mw_now();
+        if (t0 != 0 && now >= t0)
+            lkl_mw_latency(site, now - t0);
+    }
+    dev_ops->mutex_unlock(dev->irq_lock);
+    return old;
+}
+#else
 void
 dev_virtio_irq_acked(struct dev_vdev *dev, u32 old, u32 cleared)
 {
@@ -194,6 +225,7 @@ dev_virtio_irq_acked(struct dev_vdev *dev, u32 old, u32 cleared)
         return;
     lkl_mw_latency(site, now - t0);
 }
+#endif
 
 void
 dev_virtio_config_changed(struct dev_vdev *dev)
@@ -421,7 +453,16 @@ dev_virtio_process_queue(struct dev_vdev *dev, u32 qidx)
 {
     lkl_u64 ft0 = lkl_ft_tsc();
 
+#ifdef LKL_SMP
+    /* Two Linux CPUs may notify the same queue concurrently.  The avail
+     * cursor, pending request slots, and block write-back reservations must
+     * have exactly one producer; used_lock only serializes completions. */
+    dev_ops->mutex_lock(dev->queue[qidx].process_lock);
+#endif
     process_queue_run(dev, qidx);
+#ifdef LKL_SMP
+    dev_ops->mutex_unlock(dev->queue[qidx].process_lock);
+#endif
     LKL_FT_END("virtio.queue", ft0);
 }
 
@@ -434,7 +475,7 @@ read_device_features(struct dev_vdev *dev)
 }
 
 static int
-virtio_read(void *data, int offset, void *res, int size)
+virtio_read_unlocked(void *data, int offset, void *res, int size)
 {
     struct dev_vdev *dev = data;
     u32 val;
@@ -466,7 +507,11 @@ virtio_read(void *data, int offset, void *res, int size)
         break;
     case MMIO_INTERRUPT_STATUS:  val = __atomic_load_n(&dev->int_status, __ATOMIC_ACQUIRE); break;
     case MMIO_STATUS:            val = dev->status; break;
+#ifdef LKL_SMP
+    case MMIO_CONFIG_GENERATION: val = __atomic_load_n(&dev->config_gen, __ATOMIC_ACQUIRE); break;
+#else
     case MMIO_CONFIG_GENERATION: val = dev->config_gen; break;
+#endif
     case MMIO_SHM_LEN_LOW:
     case MMIO_SHM_LEN_HIGH:
     case MMIO_SHM_BASE_LOW:
@@ -488,6 +533,22 @@ virtio_read(void *data, int offset, void *res, int size)
     return 0;
 }
 
+static int
+virtio_read(void *data, int offset, void *res, int size)
+{
+#ifdef LKL_SMP
+    struct dev_vdev *dev = data;
+    int ret;
+
+    dev_ops->mutex_lock(dev->reg_lock);
+    ret = virtio_read_unlocked(data, offset, res, size);
+    dev_ops->mutex_unlock(dev->reg_lock);
+    return ret;
+#else
+    return virtio_read_unlocked(data, offset, res, size);
+#endif
+}
+
 static void
 write_driver_features(struct dev_vdev *dev, u32 val)
 {
@@ -505,8 +566,23 @@ set_status(struct dev_vdev *dev, u32 val)
          !(dev->driver_features & (1ull << F_RING_EVENT_IDX)) ||
          dev->ops->check_features(dev)))
         val &= ~S_FEATURES_OK;
+#ifdef LKL_SMP
+    if (val == 0) {
+        u32 i;
+
+        for (i = 0; i < dev->nqueues; i++)
+            dev_ops->mutex_lock(dev->queue[i].process_lock);
+        if (dev->ops->reset != NULL)
+            dev->ops->reset(dev);
+        for (i = 0; i < dev->nqueues; i++)
+            dev->queue[i].ready = 0;
+        for (i = dev->nqueues; i != 0; i--)
+            dev_ops->mutex_unlock(dev->queue[i - 1].process_lock);
+    }
+#else
     if (val == 0 && dev->ops->reset != NULL)
         dev->ops->reset(dev);           /* the driver reset the device (the PCI transport reaches the same hook through dev_virtio_reset) */
+#endif
     dev->status = val;
 }
 
@@ -549,17 +625,32 @@ set_high(u64 *v, u32 val)
 }
 
 static int
-virtio_write(void *data, int offset, void *res, int size)
+virtio_write_unlocked(void *data, int offset, void *res, int size)
 {
     struct dev_vdev *dev = data;
     struct dev_vq *q;
     u32 val;
+#ifdef LKL_SMP
+    int i;
+#endif
 
     if (offset >= MMIO_CONFIG) {
         offset -= MMIO_CONFIG;
         if (offset + size >= dev->config_len)
             return -LKL_EINVAL;
+#ifdef LKL_SMP
+        /* virtio-gpu exposes only events_clear as driver-writable.  Its
+         * num_capsets byte is updated by the renderer worker. */
+        if (dev->device_id == DEV_VIRTIO_ID_GPU &&
+            (offset < 4 || offset + size > 8))
+            return -LKL_EINVAL;
+#endif
+#ifdef LKL_SMP
+        for (i = 0; i < size; i++)
+            __atomic_store_n((u8 *)dev->config_data + offset + i, ((u8 *)res)[i], __ATOMIC_RELAXED);
+#else
         dev_memcpy((char *)dev->config_data + offset, res, (unsigned long)size);
+#endif
         if (dev->ops->config_write != NULL)
             dev->ops->config_write(dev, offset, size);
         return 0;
@@ -588,7 +679,11 @@ virtio_write(void *data, int offset, void *res, int size)
         dev->shm_sel = val;
         return 0;
     case MMIO_INTERRUPT_ACK:
+#ifdef LKL_SMP
+        (void)dev_virtio_irq_ack(dev, val);
+#else
         dev_virtio_irq_acked(dev, __atomic_fetch_and(&dev->int_status, ~val, __ATOMIC_ACQ_REL), val);
+#endif
         return 0;
     case MMIO_STATUS:
         set_status(dev, val);
@@ -605,20 +700,63 @@ virtio_write(void *data, int offset, void *res, int size)
     if (dev->queue_sel >= dev->nqueues)
         return -LKL_EINVAL;
     q = &dev->queue[dev->queue_sel];
+#ifdef LKL_SMP
+    dev_ops->mutex_lock(q->process_lock);
+    if (q->ready && offset != MMIO_QUEUE_READY) {
+        dev_ops->mutex_unlock(q->process_lock);
+        return -LKL_EINVAL;          /* never change the shape of a live ring */
+    }
+    if (q->used_lock != NULL)
+        dev_ops->mutex_lock(q->used_lock);
+#endif
     switch (offset) {
-    case MMIO_QUEUE_NUM:        q->num = val; return 0;
+    case MMIO_QUEUE_NUM:        q->num = val; break;
     case MMIO_QUEUE_READY:
+#ifdef LKL_SMP
+        if (val && q->ready)
+            break;
+#endif
         q->ready = val ? (u32)queue_enable(q) : 0;
-        return 0;
-    case MMIO_QUEUE_DESC_LOW:   set_low(&q->desc_addr, val); return 0;
-    case MMIO_QUEUE_DESC_HIGH:  set_high(&q->desc_addr, val); return 0;
-    case MMIO_QUEUE_AVAIL_LOW:  set_low(&q->avail_addr, val); return 0;
-    case MMIO_QUEUE_AVAIL_HIGH: set_high(&q->avail_addr, val); return 0;
-    case MMIO_QUEUE_USED_LOW:   set_low(&q->used_addr, val); return 0;
-    case MMIO_QUEUE_USED_HIGH:  set_high(&q->used_addr, val); return 0;
+        break;
+    case MMIO_QUEUE_DESC_LOW:   set_low(&q->desc_addr, val); break;
+    case MMIO_QUEUE_DESC_HIGH:  set_high(&q->desc_addr, val); break;
+    case MMIO_QUEUE_AVAIL_LOW:  set_low(&q->avail_addr, val); break;
+    case MMIO_QUEUE_AVAIL_HIGH: set_high(&q->avail_addr, val); break;
+    case MMIO_QUEUE_USED_LOW:   set_low(&q->used_addr, val); break;
+    case MMIO_QUEUE_USED_HIGH:  set_high(&q->used_addr, val); break;
     default:
+#ifdef LKL_SMP
+        if (q->used_lock != NULL)
+            dev_ops->mutex_unlock(q->used_lock);
+        dev_ops->mutex_unlock(q->process_lock);
+#endif
         return -1;
     }
+#ifdef LKL_SMP
+    if (q->used_lock != NULL)
+        dev_ops->mutex_unlock(q->used_lock);
+    dev_ops->mutex_unlock(q->process_lock);
+#endif
+    return 0;
+}
+
+static int
+virtio_write(void *data, int offset, void *res, int size)
+{
+#ifdef LKL_SMP
+    struct dev_vdev *dev = data;
+    int ret;
+
+    /* Notifications already serialize on the selected queue. */
+    if (offset == MMIO_QUEUE_NOTIFY)
+        return virtio_write_unlocked(data, offset, res, size);
+    dev_ops->mutex_lock(dev->reg_lock);
+    ret = virtio_write_unlocked(data, offset, res, size);
+    dev_ops->mutex_unlock(dev->reg_lock);
+    return ret;
+#else
+    return virtio_write_unlocked(data, offset, res, size);
+#endif
 }
 
 /* ---- shared register-file helpers (the virtio-PCI transport, dev_vpci.c, reuses the mmio logic above) ----------------------------------- */
@@ -648,6 +786,10 @@ void
 dev_virtio_reset(struct dev_vdev *dev)
 {
     u32 i;
+#ifdef LKL_SMP
+    for (i = 0; i < dev->nqueues; i++)
+        dev_ops->mutex_lock(dev->queue[i].process_lock);
+#endif
 
     if (dev->ops != NULL && dev->ops->reset != NULL)
         dev->ops->reset(dev);
@@ -656,9 +798,21 @@ dev_virtio_reset(struct dev_vdev *dev)
     dev->driver_features_sel = 0;
     dev->device_features_sel = 0;
     dev->shm_sel = 0;
+#ifdef LKL_SMP
+    dev_ops->mutex_lock(dev->irq_lock);
+#endif
     __atomic_store_n(&dev->int_status, 0, __ATOMIC_RELEASE);
+#ifdef LKL_SMP
+    __atomic_store_n(&dev->irq_t0, 0, __ATOMIC_RELAXED);
+    lkl_mw_pend_clear(irq_site(dev));
+    dev_ops->mutex_unlock(dev->irq_lock);
+#endif
     for (i = 0; i < dev->nqueues; i++)
         dev->queue[i].ready = 0;
+#ifdef LKL_SMP
+    for (i = dev->nqueues; i != 0; i--)
+        dev_ops->mutex_unlock(dev->queue[i - 1].process_lock);
+#endif
 }
 
 u64
@@ -679,8 +833,8 @@ dev_virtio_queue_get(struct dev_vdev *dev, u32 qidx, int field)
 
 /* 0, or -LKL_EINVAL: unknown field, queue index out of range, or a geometry write to an enabled queue (the validated rings must not change under the
  * request processor: q->num masks every ring index). */
-int
-dev_virtio_queue_set(struct dev_vdev *dev, u32 qidx, int field, u64 val)
+static int
+queue_set_unlocked(struct dev_vdev *dev, u32 qidx, int field, u64 val)
 {
     struct dev_vq *q;
 
@@ -702,6 +856,27 @@ dev_virtio_queue_set(struct dev_vdev *dev, u32 qidx, int field, u64 val)
     case DEV_VQ_USED:  q->used_addr = val; return 0;
     default:           return -LKL_EINVAL;
     }
+}
+
+int
+dev_virtio_queue_set(struct dev_vdev *dev, u32 qidx, int field, u64 val)
+{
+#ifdef LKL_SMP
+    int ret;
+
+    if (qidx >= dev->nqueues)
+        return -LKL_EINVAL;
+    dev_ops->mutex_lock(dev->queue[qidx].process_lock);
+    if (dev->queue[qidx].used_lock != NULL)
+        dev_ops->mutex_lock(dev->queue[qidx].used_lock);
+    ret = queue_set_unlocked(dev, qidx, field, val);
+    if (dev->queue[qidx].used_lock != NULL)
+        dev_ops->mutex_unlock(dev->queue[qidx].used_lock);
+    dev_ops->mutex_unlock(dev->queue[qidx].process_lock);
+    return ret;
+#else
+    return queue_set_unlocked(dev, qidx, field, val);
+#endif
 }
 
 static const struct dev_iomem_ops virtio_iomem_ops = {
@@ -782,6 +957,10 @@ free_queues(struct dev_vdev *dev)
         dev_free(dev->queue[i].pending);
         if (dev->queue[i].used_lock != NULL)
             dev_ops->mutex_free(dev->queue[i].used_lock);
+#ifdef LKL_SMP
+        if (dev->queue[i].process_lock != NULL)
+            dev_ops->mutex_free(dev->queue[i].process_lock);
+#endif
     }
     dev_free(dev->queue);
     dev->queue = NULL;
@@ -814,6 +993,12 @@ virtio_setup(struct dev_vdev *dev, u32 nqueues, u32 num_max, const char *pci_nam
         if (dev->irq < 0)
             return LKL_EBUSY;
     }
+#ifdef LKL_SMP
+    dev->reg_lock = dev_ops->mutex_alloc(0);
+    dev->irq_lock = dev_ops->mutex_alloc(0);
+    if (dev->reg_lock == NULL || dev->irq_lock == NULL)
+        goto fail;
+#endif
     dev->int_status = 0;
     dev->device_features |= (1ull << F_VERSION_1) | (1ull << F_RING_EVENT_IDX);
     dev->nqueues = nqueues;
@@ -828,6 +1013,11 @@ virtio_setup(struct dev_vdev *dev, u32 nqueues, u32 num_max, const char *pci_nam
         q->pending = dev_alloc(npending * sizeof(*q->pending));
         if (q->pending == NULL)
             goto fail;
+#ifdef LKL_SMP
+        q->process_lock = dev_ops->mutex_alloc(0);
+        if (q->process_lock == NULL)
+            goto fail;
+#endif
         if (dev->async) {
             q->used_lock = dev_ops->mutex_alloc(0);
             if (q->used_lock == NULL)
@@ -865,6 +1055,16 @@ fail:
         dev->base = NULL;
     }
     free_queues(dev);
+#ifdef LKL_SMP
+    if (dev->reg_lock != NULL) {
+        dev_ops->mutex_free(dev->reg_lock);
+        dev->reg_lock = NULL;
+    }
+    if (dev->irq_lock != NULL) {
+        dev_ops->mutex_free(dev->irq_lock);
+        dev->irq_lock = NULL;
+    }
+#endif
     if (pci)
         dev_vpci_detach(dev);
     else
@@ -917,6 +1117,10 @@ dev_virtio_cleanup(struct dev_vdev *dev)
         dev->base = NULL;
     }
     free_queues(dev);
+#ifdef LKL_SMP
+    dev_ops->mutex_free(dev->reg_lock);
+    dev_ops->mutex_free(dev->irq_lock);
+#endif
     if (dev->transport == DEV_VIRTIO_PCI)
         dev_vpci_detach(dev);           /* the irq number belongs to the kernel's PCI layer, not to this device */
     else

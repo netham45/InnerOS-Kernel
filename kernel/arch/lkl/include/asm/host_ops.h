@@ -5,6 +5,9 @@
 #include <uapi/asm/host_ops.h>
 
 extern struct lkl_host_operations *lkl_ops;
+#ifdef CONFIG_LKL_SMP
+extern struct lkl_smp_host_operations lkl_smp_ops;
+#endif
 
 static inline void lkl_sched_profile_event(
 	enum lkl_sched_profile_reason reason)

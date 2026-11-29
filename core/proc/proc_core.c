@@ -381,6 +381,9 @@ proc_ep_new(void *handle, void *owner, int action, const struct lkl_vec_regs *re
     ep->refs = 2;
     ep->magic = LKL_EP_MAGIC;
     ep->handle = handle;
+#ifdef LKL_SMP
+    ep->handle_generation = lkl_external_task_handle_generation(handle);
+#endif
     ep->owner = owner;
     ep->action = action;
     ep->is_thread = is_thread;
@@ -587,7 +590,11 @@ kill_body(void *a)
 {
     struct kill_run *r = a;
 
+#ifdef LKL_SMP
+    (void)lkl_external_task_queue_signal_checked(r->ep->handle, r->ep->handle_generation, r->si);
+#else
     (void)lkl_external_task_queue_signal(r->ep->handle, r->si);
+#endif
 }
 
 static void
@@ -764,7 +771,7 @@ do_fork(struct lkl_endpoint *ep)
     if (lkl_host_born_hook != NULL)
         (void)lkl_host_born_hook(LKL_BORN_FORK1, td, td2, born);
     if (lkl_host_cpu_hook != NULL)
-        (void)lkl_host_cpu_hook(LKL_CPU_ROLE_FORK1, td2, NULL);    /* verify the main thread took its creator's cpuset (counted; PS5 LKL_TARGET_GAME_CORES_ONLY) */
+        (void)lkl_host_cpu_hook(LKL_CPU_ROLE_FORK1, td2, NULL);    /* PS5 Game policy verifies the main thread inherited its creator's cpuset */
     VI->thread_lock_flags_(td2, 0, "lkl", 0);
     if (FLD32(td2, VK->thread_td_state) == 0) {
         __atomic_store_n(&pr->runnable_set, 1, __ATOMIC_RELEASE);
@@ -1910,18 +1917,31 @@ lkl_proc_test_unproject(lkl_s32 linux_tgid)
     struct lkl_eproc *pr;
     struct lkl_endpoint *ep;
     struct lkl_vmproj *vp = NULL;
+#ifdef LKL_SMP
+    lkl_u64 mm_id = 0;
+#endif
 
     proc_lock();
     for (pr = proc_g.live; pr != NULL && vp == NULL; pr = pr->next)
         for (ep = pr->eps; ep != NULL; ep = ep->enext)
             if (ep->kt.linux_tgid == linux_tgid && pr->vp != NULL) {
                 vp = pr->vp;
+#ifdef LKL_SMP
+                if (lkl_mm_vmproj_state(vp) == 1)
+                    mm_id = lkl_mm_vmproj_mm_id(vp);
+#endif
                 break;
             }
     proc_unlock();
+#ifdef LKL_SMP
+    /* Exec may retire the old projector after proc_unlock(). Detach only
+     * uses this pointer as a lookup key, not as a reference. */
+    return mm_id != 0 && lkl_ext_user_detach_vmspace(mm_id, vp) == 0 ? 1 : 0;
+#else
     if (vp == NULL || lkl_mm_vmproj_state(vp) != 1)
         return 0;
     return lkl_ext_user_detach_vmspace(lkl_mm_vmproj_mm_id(vp), vp) == 0 ? 1 : 0;
+#endif
 }
 #endif
 
@@ -1940,6 +1960,10 @@ lkl_proc_snapshot_tasks(struct lkl_snap_task *out, lkl_u32 max)
     /* Collect everything that lives in core/BSD memory under the lock, taking a reference on each endpoint: the reaper
      * frees processes and projectors outside it.  The Linux queries below need the CPU lease, which the reap notifier
      * holds while taking this same lock, so they run unlocked, on the references only. */
+#ifdef LKL_SMP
+    /* The endpoint reference alone doesn't pin its Linux handle. Every
+     * Linux lookup checks the generation captured when it was created. */
+#endif
     proc_lock();
     for (pr = proc_g.live; pr != NULL; pr = pr->next)
         for (ep = pr->eps; ep != NULL; ep = ep->enext) {
@@ -1978,7 +2002,11 @@ lkl_proc_snapshot_tasks(struct lkl_snap_task *out, lkl_u32 max)
             ((u8 *)t)[j] = 0;
         t->linux_pid = s->ep->linux_pid;
         t->linux_tid = s->ep->linux_pid;
+#ifdef LKL_SMP
+        if (lkl_external_task_get_identity_checked(s->ep->handle, s->ep->handle_generation, &id) == 0) {
+#else
         if (lkl_external_task_get_identity(s->ep->handle, &id) == 0) {
+#endif
             t->linux_pid = id.pid;
             t->linux_tid = id.tid;
             t->linux_tgid = id.thread_group_id;
@@ -1986,7 +2014,11 @@ lkl_proc_snapshot_tasks(struct lkl_snap_task *out, lkl_u32 max)
         }
         for (j = 0; j < sizeof(ids); j++)
             ((u8 *)&ids)[j] = 0;
+#ifdef LKL_SMP
+        if (lkl_external_task_get_ids_checked(s->ep->handle, s->ep->handle_generation, &ids) == 0) {
+#else
         if (lkl_external_task_get_ids(s->ep->handle, &ids) == 0) {
+#endif
             t->uid = ids.uid; t->euid = ids.euid; t->gid = ids.gid; t->egid = ids.egid;
             t->mm_id = ids.mm_id; t->files_id = ids.files_id; t->fs_id = ids.fs_id; t->root_sb_id = ids.root_sb_id;
             t->utime_ns = ids.utime_ns; t->stime_ns = ids.stime_ns;

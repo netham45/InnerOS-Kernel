@@ -107,8 +107,8 @@ void ps5_ptpool_bind(ps5_u64 text_base);
 /* 0, or 6 (ENXIO: unbound or no pool struct). */
 int ps5_ptpool_read(struct ps5_ptpool *out);
 
-/* Pages a mapping of [va, va+bytes) in `pmap` would take from the pool: missing PDP/PD/PT pages, counted exactly from the live tree.  leaf != 0: the range is mapped with 2 MiB leaves wherever
- * it covers whole 2 MiB regions (only the partial head/tail regions need PT pages).  Large-page entries already in the tree need nothing.  Read-only, no lock (a stale answer is covered by the floor). */
+/* Count missing PDP/PD/PT pages for [va, va+bytes) in `pmap`. With leaf != 0, whole 2 MiB ranges use large leaves; only partial ranges need PT pages. Existing large entries need nothing.
+ * SMP walks under the native pmap lock; UP is lockless. The floor covers native allocations after the observation. */
 ps5_u32 ps5_pt_need(void *pmap, ps5_u64 va, ps5_u64 bytes, int leaf);
 /* The same count, split by the pool domain it comes from: the return value is the PT-level pages (allocated from the domain in pmap+0x280: the private reserve when the pmap points at it), *upper the PDP + PD pages (always domain 0: the sites
  * 0x8e82ac / 0x8e93dc / 0x8f91dc / 0x8e53ad select the pmap domain only for pindex <= 0x3ffffff, the PD/PDP pindex ranges start at 0x4000000 and take edi = 0). */
@@ -118,6 +118,15 @@ ps5_u32 ps5_pt_need_split(void *pmap, ps5_u64 va, ps5_u64 bytes, int leaf, ps5_u
 int ps5_ptpool_allow(ps5_u32 need);
 /* ps5_pt_need + ps5_ptpool_allow. */
 int ps5_ptpool_check(void *pmap, ps5_u64 va, ps5_u64 bytes, int leaf);
+#ifdef LKL_SMP
+/* Successful claims cover the interval from the free-page observation to
+ * the completion of pmap_enter, without holding a lock across the map. */
+int ps5_ptpool_claim(ps5_u32 need);
+void ps5_ptpool_drop(ps5_u32 need);
+int ps5_ptres_claim(ps5_u32 need);
+void ps5_ptres_drop(ps5_u32 need);
+void ps5_ptres_close(void);
+#endif
 void ps5_ptpool_stats_get(struct ps5_ptpool_stats *out);
 /* A bounded, labelled free-count sample in the ring (no effect when the pool is unreadable). */
 void ps5_ptpool_sample(const char *where);

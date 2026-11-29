@@ -41,11 +41,16 @@ void ps5_pri_read(void *td, struct ps5_pri *o);
 /* The sampler's note of the lease owner it just classified (cls 'R' running, 'Q' runnable, 'B' blocked, 'O' other); single writer: the sampler thread. */
 void ps5_pri_note_owner(void *td, char cls);
 /* The sampler's hook for the holder-rescue policy (LKL_PRI_RESCUE, default off): called with the lease owner of every sample that found one (cls as above, held_ms the age of the hold). */
+#ifdef LKL_SMP
+void ps5_pri_rescue_tick_cpu(unsigned cpu, void *td, char cls, unsigned long long held_ms);
+void *ps5_prof_owner_now_cpu(unsigned cpu);
+#else
 void ps5_pri_rescue_tick(void *td, char cls, unsigned long long held_ms);
-/* The policy counters into the core ring after a controller exit's HALT (ps5_exit.c): the next loader session reads the ring out of the module image (the 9530 forwarder dies with the compositor). */
-void ps5_pri_exit_dump(void);
 /* The lease owner right now (a fresh lock-free peek, NULL when free): ps5_prof.c.  Used by the rescue to confirm the sampled holder is still the holder before it locks its thread. */
 void *ps5_prof_owner_now(void);
+#endif
+/* The policy counters into the core ring after a controller exit's HALT (ps5_exit.c): the next loader session reads the ring out of the module image (the 9530 forwarder dies with the compositor). */
+void ps5_pri_exit_dump(void);
 /* Every 15 s dump: the policy counters and the owner histogram; every 4th call (60 s, and the first) also the thread snapshot. */
 void ps5_pri_dump(void);
 

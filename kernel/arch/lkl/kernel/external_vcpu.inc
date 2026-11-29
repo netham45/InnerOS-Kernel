@@ -27,15 +27,25 @@ int lkl_vcpu_apply_affinity(struct task_struct *p, u64 mask)
 	const struct lkl_ext_user_cpu_ops *ops = __atomic_load_n(&lkl_vcpu_ops, __ATOMIC_ACQUIRE);
 	struct lkl_external_task *handle;
 	lkl_thread_t owner = 0;
+	unsigned long flags;
 
 	if (!ops || !ops->set_affinity)
 		return -ENOSYS;
+#ifdef CONFIG_LKL_SMP
+	if (!ops->owner_tid)
+		return -ENOSYS;
+#endif
+	external_registry_lock_irqsave(flags);
 	list_for_each_entry(handle, &external_tasks, list) {
 		if (handle->task == p) {
 			owner = READ_ONCE(handle->owner);
+#ifdef CONFIG_LKL_SMP
+			owner = ops->owner_tid(owner);
+#endif
 			break;
 		}
 	}
+	external_registry_unlock_irqrestore(flags);
 	if (!owner)
 		return -ENOSYS;
 	return ops->set_affinity(owner, mask);

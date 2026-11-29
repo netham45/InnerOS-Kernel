@@ -23,9 +23,10 @@ spec.loader.exec_module(frontend)
 # Extract functions only: importing remote.py would create real slot state.
 source_path = HERE / "remote.py"
 source = ast.parse(source_path.read_text())
-FUNCTIONS = {"validate_cpu_model", "configured_cpu_model", "validate_mem_mib", "configured_mem_mib", "available_memory_mib",
+FUNCTIONS = {"validate_cpu_model", "configured_cpu_model", "validate_smp", "configured_smp",
+             "validate_mem_mib", "configured_mem_mib", "available_memory_mib",
              "unfaulted_vm_memory_mib", "require_memory", "read_file", "cgroup_memory_mib", "total_memory_mib", "other_vms", "require_vm_budget", "start", "main"}
-CONSTANTS = {"DEFAULT_MEM_MIB", "MAX_MEM_MIB", "MEM_HEADROOM_MIB", "VM_RESERVE_MIB", "BIG_VM_MIB"}
+CONSTANTS = {"DEFAULT_SMP", "DEFAULT_MEM_MIB", "MAX_MEM_MIB", "MEM_HEADROOM_MIB", "VM_RESERVE_MIB", "BIG_VM_MIB"}
 functions = ast.Module(body=[node for node in source.body
                              if (isinstance(node, ast.FunctionDef) and node.name in FUNCTIONS) or
                              (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in CONSTANTS for t in node.targets))],
@@ -105,7 +106,7 @@ class CpuModelTests(unittest.TestCase):
             self.assertEqual(namespace["main"](), 0)
         return json.loads(stdout.getvalue())
 
-    def assert_new_cpu(self, namespace, expected):
+    def assert_new_cpu(self, namespace, expected, smp=2):
         record = self.up(namespace)
         calls = namespace["invoke"].call_args_list
         self.assertEqual(len(calls), 2)
@@ -116,14 +117,16 @@ class CpuModelTests(unittest.TestCase):
         self.assertEqual(command.count("-cpu"), 1)
         self.assertEqual(command[command.index("-cpu") + 1], expected)
         self.assertEqual(command.count(expected), 1)
-        self.assertEqual(command[command.index("-smp") + 1], "2")
+        self.assertEqual(command[command.index("-smp") + 1], str(smp))
         self.assertEqual(command[command.index("-m") + 1], "4096")
         self.assertEqual(command[command.index("-netdev") + 1],
                          "user,id=n0,ipv6=off,hostfwd=tcp:127.0.0.1:2330-:22")
         state = json.loads(namespace["STATE"].read_text())
         self.assertEqual(state["cpu_model"], expected)
+        self.assertEqual(state["smp"], smp)
         self.assertEqual(state["command"], command)
         self.assertEqual(record["cpu_model"], expected)
+        self.assertEqual(record["smp"], smp)
         self.assertEqual(record["forwards"], [])
         self.assertEqual(record["tier"], "14")
         namespace["wait_ssh"].assert_called_once_with(300)
@@ -136,13 +139,64 @@ class CpuModelTests(unittest.TestCase):
             with self.subTest(model=model):
                 self.assert_new_cpu(self.remote({"cpu_model": model}), model)
 
-    # ---- per-run guest RAM (--mem-mib): default 4096, bigger VMs are refused cleanly when kvmhost cannot hold them --------------------------------------------------
     def frontend_request(self, options):
         with mock.patch.object(frontend.sys, "argv", ["kvm-kmod.py", "up", "--slot", "3", "--tier", "14"] + options), \
                 mock.patch.object(frontend.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as ssh:
             self.assertEqual(frontend.main(), 0)
             return json.loads(shlex.split(ssh.call_args.args[0][4])[2])
 
+    def test_frontend_smp_default_and_explicit(self):
+        self.assertEqual(self.frontend_request([])["smp"], 2)
+        for value in (1, 4, 8):
+            self.assertEqual(self.frontend_request(["--smp", str(value)])["smp"], value)
+
+    def test_frontend_rejects_bad_smp_before_transport(self):
+        for value in ("0", "-1", "9", "2.5", "x", ""):
+            with self.subTest(value=value), mock.patch.object(
+                frontend.sys, "argv", ["kvm-kmod.py", "up", "--slot", "3", "--tier", "14", "--smp=" + value]
+            ), mock.patch.object(frontend.subprocess, "run") as ssh, contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as error:
+                    frontend.main()
+                self.assertEqual(error.exception.code, 2)
+                ssh.assert_not_called()
+
+    def test_remote_starts_with_explicit_smp_and_records_it(self):
+        for count in (1, 4, 8):
+            with self.subTest(smp=count):
+                self.assert_new_cpu(self.remote({"smp": count}), "host", smp=count)
+
+    def test_remote_rejects_bad_smp_before_vm_actions(self):
+        for value in (0, -1, 9, "4", 2.5, None, True):
+            with self.subTest(value=value):
+                namespace = self.remote({"smp": value})
+                with self.assertRaisesRegex(ValueError, "smp must be an integer between 1 and 8"):
+                    namespace["main"]()
+                namespace["running"].assert_not_called()
+                namespace["invoke"].assert_not_called()
+                namespace["wait_ssh"].assert_not_called()
+
+    def test_running_smp_mismatch_requires_reset_without_changing_state(self):
+        for fields, request in (({"smp": 4}, {}), ({"smp": 2}, {"smp": 4}),
+                                ({"command": ["qemu-system-x86_64", "-smp", "2"]}, {"smp": 4}),
+                                ({}, {"smp": 4})):
+            with self.subTest(fields=fields, request=request):
+                namespace = self.remote(request, {"tier": "14", **fields})
+                before = namespace["STATE"].read_text()
+                with self.assertRaisesRegex(RuntimeError, "vCPUs.*reset it first"):
+                    namespace["main"]()
+                self.assertEqual(namespace["STATE"].read_text(), before)
+                namespace["wait_ssh"].assert_not_called()
+                namespace["invoke"].assert_not_called()
+
+    def test_matching_running_explicit_smp_is_reused(self):
+        state = {"tier": "14", "smp": 4, "cpu_model": "host"}
+        namespace = self.remote({"smp": 4}, state)
+        self.assertEqual(self.up(namespace)["smp"], 4)
+        self.assertEqual(json.loads(namespace["STATE"].read_text()), state)
+        namespace["invoke"].assert_not_called()
+        namespace["wait_ssh"].assert_called_once_with(300)
+
+    # ---- per-run guest RAM (--mem-mib): default 4096, bigger VMs are refused cleanly when kvmhost cannot hold them --------------------------------------------------
     def test_frontend_mem_default_and_explicit(self):
         self.assertEqual(self.frontend_request([])["mem_mib"], 4096)
         self.assertEqual(self.frontend_request(["--mem-mib", "8192"])["mem_mib"], 8192)
@@ -403,8 +457,9 @@ class CpuModelTests(unittest.TestCase):
                 namespace = self.remote(request, original)
                 record = self.up(namespace)
                 self.assertEqual(record["cpu_model"], expected)
+                self.assertEqual(record["smp"], 2)
                 state = json.loads(namespace["STATE"].read_text())
-                self.assertEqual(state, {**original, "cpu_model": expected})
+                self.assertEqual(state, {**original, "cpu_model": expected, "smp": 2})
                 namespace["invoke"].assert_not_called()
                 namespace["wait_ssh"].assert_called_once_with(300)
 

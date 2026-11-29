@@ -22,8 +22,11 @@
 
 #define OPS (&lkl_core_host_ops)
 
-extern int lkl_cpu_lease_peek(struct k_peek *out);
 extern int lkl_cpu_acct_holdhist_snapshot(struct k_holdhist *out);
+#ifdef LKL_SMP
+extern lkl_u64 lkl_thread_borrowed_schedule_refusals(void);
+extern void lkl_cpu_acct_bind_snapshot(struct lkl_snap_lease_bind_acct *out);
+#endif
 
 #define SAMPLE_MS 10u
 #define RUNSTATE_ON_CPU 4            /* FreeBSD TDS_RUNNING (identical enum on 11.0, 11.4 and 14.4) */
@@ -34,7 +37,11 @@ static struct {
     lkl_u32 flags;                  /* LKL_LEASE_F_ARMED | TRIPPED (atomic) */
     lkl_u64 tid;
     lkl_u64 samples, trips, max_live_held_ms;
+#if LKL_SMP
+    lkl_u64 cpu_ms[LKL_SNAP_LEASE_MAX_CPUS]; /* each current hold's sampled on-CPU time (published for SNAPSHOT) */
+#else
     lkl_u64 cpu_ms;                 /* the current hold's sampled on-CPU time (published for SNAPSHOT) */
+#endif
     lkl_u32 wall_bound_ms;          /* trip on wall age alone beyond this: max(20 x threshold, 30 s) */
 } wd;
 
@@ -53,6 +60,70 @@ static int tripped_by(lkl_u64 held_ms, lkl_u64 prev_ms, lkl_u64 cpu_ms, lkl_u32 
     return 0;
 }
 
+#if LKL_SMP
+static void lease_brief_from_peek(struct lkl_lease_brief *o, const struct k_peek *p)
+{
+    o->owner = p->owner; o->count = p->count; o->handoffs = p->handoffs; o->held_ms = p->held_ms; o->pc = p->pc;
+    o->hold_hint = p->hold_hint; o->hostop_ph = p->hostop_ph; o->hostop_ip = p->hostop_ip; o->pid = p->cur_pid;
+    o->run_state = (lkl_s32)lkl_host_thread_runstate((void *)(unsigned long)p->owner);
+    lkl_copy(o->comm, p->cur_comm, sizeof(o->comm));
+}
+
+static void sampler(void *unused)
+{
+    lkl_u64 prev[LKL_SNAP_LEASE_MAX_CPUS] = { 0 };
+    unsigned int ncpus = lkl_ncpus();
+    struct lkl_mw_w mw = LKL_MW_W(LKL_MW_SITE("lease.sampler"));      /* a periodic tick by design: the stop word moves only for the stop request */
+
+    (void)unused;
+    while (!__atomic_load_n(&wd.stop, __ATOMIC_ACQUIRE)) {
+        int r = lkl_mw_wait_ms(&mw, &wd.stop, 0, SAMPLE_MS);
+
+        if (r != 2)                 /* stop requested, or the core is DEAD */
+            break;
+        for (unsigned int cpu = 0; cpu < ncpus; cpu++) {
+            struct k_peek p;
+            lkl_u64 cpu_ms = 0;
+            int why;
+
+            if (lkl_cpu_lease_peek_cpu(cpu, &p) != 0)
+                continue;
+            __atomic_fetch_add(&wd.samples, 1, __ATOMIC_RELAXED);
+            if (p.owner == 0) {
+                prev[cpu] = 0;
+                __atomic_store_n(&wd.cpu_ms[cpu], 0, __ATOMIC_RELAXED);
+                continue;
+            }
+            if (p.held_ms > __atomic_load_n(&wd.max_live_held_ms, __ATOMIC_RELAXED))
+                __atomic_store_n(&wd.max_live_held_ms, p.held_ms, __ATOMIC_RELAXED);
+            if (p.held_ms >= prev[cpu]) {       /* a younger age starts a new hold */
+                cpu_ms = __atomic_load_n(&wd.cpu_ms[cpu], __ATOMIC_RELAXED);
+                if (prev[cpu] > 0 && lkl_host_thread_runstate((void *)(unsigned long)p.owner) == RUNSTATE_ON_CPU) {
+                    lkl_u64 dt = p.held_ms - prev[cpu];
+
+                    cpu_ms += dt < 2 * SAMPLE_MS ? dt : 2 * SAMPLE_MS;
+                }
+            }
+            __atomic_store_n(&wd.cpu_ms[cpu], cpu_ms, __ATOMIC_RELAXED);
+            why = tripped_by(p.held_ms, prev[cpu], cpu_ms, wd.threshold_ms, wd.wall_bound_ms);
+            if (why) {
+                struct lkl_lease_brief lb = { 0 };
+
+                lease_brief_from_peek(&lb, &p); /* report the sampled holder of the token that tripped */
+                lb.held_cpu_ms = cpu_ms;
+                lb.reason = (lkl_u32)why;
+                lb.wall_bound_ms = wd.wall_bound_ms;
+                lkl_core_emit_lease_trip_event(wd.threshold_ms, &lb);
+                __atomic_fetch_add(&wd.trips, 1, __ATOMIC_RELAXED);
+                __atomic_fetch_or(&wd.flags, LKL_LEASE_F_TRIPPED, __ATOMIC_RELEASE);
+                lkl_core_set_dead(LKL_HOST_DEAD_WATCHDOG);
+                return;
+            }
+            prev[cpu] = p.held_ms;
+        }
+    }
+}
+#else
 static void sampler(void *unused)
 {
     lkl_u64 prev = 0, cpu_ms = 0;
@@ -104,6 +175,7 @@ static void sampler(void *unused)
         prev = p.held_ms;
     }
 }
+#endif
 
 int lkl_core_lease_start(lkl_u32 threshold_ms)
 {
@@ -112,7 +184,12 @@ int lkl_core_lease_start(lkl_u32 threshold_ms)
     wd.stop = 0;
     wd.threshold_ms = threshold_ms;
     wd.wall_bound_ms = threshold_ms > WALL_BOUND_MIN_MS / 20u ? (threshold_ms > 0xffffffffu / 20u ? 0xffffffffu : threshold_ms * 20u) : WALL_BOUND_MIN_MS;
+#if LKL_SMP
+    wd.samples = wd.trips = wd.max_live_held_ms = 0;
+    lkl_zero(wd.cpu_ms, sizeof(wd.cpu_ms));
+#else
     wd.samples = wd.trips = wd.max_live_held_ms = wd.cpu_ms = 0;
+#endif
     __atomic_store_n(&wd.flags, LKL_LEASE_F_ARMED, __ATOMIC_RELEASE);
     wd.tid = OPS->thread_create(sampler, (void *)0);
     if (wd.tid == 0) {
@@ -142,9 +219,109 @@ void lkl_core_lease_counters(struct lkl_snap_lease *o)
     o->samples = __atomic_load_n(&wd.samples, __ATOMIC_RELAXED);
     o->trips = __atomic_load_n(&wd.trips, __ATOMIC_RELAXED);
     o->max_live_held_ms = __atomic_load_n(&wd.max_live_held_ms, __ATOMIC_RELAXED);
+#if LKL_SMP
+    o->held_cpu_ms = __atomic_load_n(&wd.cpu_ms[0], __ATOMIC_RELAXED);
+    for (lkl_u32 cpu = 0; cpu < o->ncpus; cpu++)
+        if (cpu < LKL_SNAP_LEASE_BASE_CPUS)
+            o->cpus[cpu].held_cpu_ms = cpu == 0 ? o->held_cpu_ms : __atomic_load_n(&wd.cpu_ms[cpu], __ATOMIC_RELAXED);
+        else
+            ((struct lkl_snap_lease_with_bind *)o)->cpus_ext[cpu - LKL_SNAP_LEASE_BASE_CPUS].held_cpu_ms =
+                __atomic_load_n(&wd.cpu_ms[cpu], __ATOMIC_RELAXED);
+#else
     o->held_cpu_ms = __atomic_load_n(&wd.cpu_ms, __ATOMIC_RELAXED);
+    if (o->ncpus)
+        o->cpus[0].held_cpu_ms = o->held_cpu_ms;
+#endif
     o->wall_bound_ms = wd.wall_bound_ms;
 }
+
+#if defined(LKL_SMP) && LKL_TARGET_ID == 2
+lkl_u64 lkl_core_lease_watchdog_trips(void)
+{
+    return __atomic_load_n(&wd.trips, __ATOMIC_RELAXED);
+}
+#endif
+
+#if LKL_SMP
+void lkl_core_lease_brief(struct lkl_lease_brief *o)
+{
+    struct k_peek p;
+
+    lkl_zero(o, sizeof(*o));
+    if (lkl_cpu_lease_peek(&p) == 0)
+        lease_brief_from_peek(o, &p);
+}
+
+/* Kernel-side values: lock-free reads of the LKL kernel's statics; run inside a guarded entry. */
+int lkl_core_lease_fill(void *arg)
+{
+    struct lkl_snap_lease *o = arg;
+    static struct k_holdhist hh;    /* too big for the stack of a short frame; the caller serialises (snap_lock) */
+    lkl_u32 k, b, ncpus = 1;
+
+    if (lkl_cpu_acct_holdhist_snapshot(&hh) == 0) {
+        for (k = 0; k < HIST_KINDS; k++)
+            for (b = 0; b < HIST_BUCKETS; b++) {
+                o->kind_holds[k] += hh.count[k][b];
+                o->kind_tsc[k] += hh.tsc[k][b];
+                o->hist_count[b] += hh.count[k][b];
+                o->hist_tsc[b] += hh.tsc[k][b];
+            }
+        for (k = 0; k < HIST_KINDS; k++) {
+            o->holds_total += o->kind_holds[k];
+            o->held_tsc_total += o->kind_tsc[k];
+        }
+        o->max_tsc = hh.max_tsc;
+        o->max_kind = hh.max_kind;
+        o->max_key = hh.max_key;
+        o->max_switches = hh.max_switches;
+    }
+    if (o->version == LKL_SNAP_LEASE_VERSION) {
+        o->ncpus = ncpus = lkl_ncpus();
+        if (o->size < sizeof(struct lkl_snap_lease_with_bind) && ncpus > LKL_SNAP_LEASE_BASE_CPUS)
+            o->ncpus = ncpus = LKL_SNAP_LEASE_BASE_CPUS;
+        o->borrowed_schedule_refusals = lkl_thread_borrowed_schedule_refusals();
+        lkl_cpu_acct_bind_snapshot(&((struct lkl_snap_lease_with_bind *)o)->bind);
+    }
+    for (k = 0; k < ncpus; k++) {
+        struct lkl_snap_lease_with_bind *full = (struct lkl_snap_lease_with_bind *)o;
+        struct lkl_snap_lease_cpu *c = k < LKL_SNAP_LEASE_BASE_CPUS ?
+            &o->cpus[k] : &full->cpus_ext[k - LKL_SNAP_LEASE_BASE_CPUS];
+        struct k_peek p;
+
+        if (o->ncpus) {
+            struct lkl_snap_lease_cpu_acct *acct = k < LKL_SNAP_LEASE_BASE_CPUS ?
+                &o->cpu_acct[k] : &full->cpu_acct_ext[k - LKL_SNAP_LEASE_BASE_CPUS];
+
+            lkl_cpu_token_acct_snapshot(k, acct);
+        }
+        if (lkl_cpu_lease_peek_cpu(k, &p) != 0)
+            continue;
+        c->owner = p.owner; c->held_ms = p.held_ms; c->hold_hint = p.hold_hint;
+        c->pc = p.pc; c->caller_pc = p.caller_pc; c->switches = p.switches;
+        c->cur_pid = p.cur_pid; c->cur_state = p.cur_state; c->cur_key = p.cur_key;
+        lkl_copy(c->cur_comm, p.cur_comm, sizeof(c->cur_comm));
+        c->hostop_ph = p.hostop_ph; c->hostop_ip = p.hostop_ip; c->hostop_ms = p.hostop_ms;
+        c->hostop_a = p.hostop_a; c->hostop_b = p.hostop_b;
+        c->count = p.count; c->handoffs = p.handoffs; c->sleepers = p.sleepers;
+        c->irq_flags = p.irq_flags;
+        c->holder_run_state = (lkl_u32)lkl_host_thread_runstate((void *)(unsigned long)p.owner);
+        if (k != 0)
+            continue;
+        if (c->owner)
+            o->flags |= LKL_LEASE_F_HELD;
+        o->owner = c->owner; o->held_ms = c->held_ms; o->hold_hint = c->hold_hint;
+        o->pc = c->pc; o->caller_pc = c->caller_pc; o->switches = c->switches;
+        o->cur_pid = c->cur_pid; o->cur_state = c->cur_state;
+        lkl_copy(o->cur_comm, c->cur_comm, sizeof(o->cur_comm));
+        o->hostop_ph = c->hostop_ph; o->hostop_ip = c->hostop_ip; o->hostop_ms = c->hostop_ms;
+        o->count = c->count; o->handoffs = c->handoffs; o->sleepers = c->sleepers;
+        o->irq_flags = c->irq_flags; o->host_irq_pending = lkl_host_irq_pending();
+        o->holder_run_state = c->holder_run_state;
+    }
+    return 0;
+}
+#else
 
 void lkl_core_lease_brief(struct lkl_lease_brief *o)
 {
@@ -199,9 +376,25 @@ int lkl_core_lease_fill(void *arg)
         o->count = p.count; o->handoffs = p.handoffs; o->sleepers = p.sleepers;
         o->irq_flags = p.irq_flags; o->host_irq_pending = lkl_host_irq_pending();
         o->holder_run_state = (lkl_u32)lkl_host_thread_runstate((void *)(unsigned long)p.owner);
+        if (o->version == LKL_SNAP_LEASE_VERSION) {
+            struct lkl_snap_lease_cpu *c = &o->cpus[0];
+
+            o->ncpus = 1;
+            c->owner = p.owner; c->held_ms = p.held_ms; c->hold_hint = p.hold_hint;
+            c->pc = p.pc; c->caller_pc = p.caller_pc; c->switches = p.switches;
+            c->cur_pid = p.cur_pid; c->cur_state = p.cur_state; c->cur_key = p.cur_key;
+            lkl_copy(c->cur_comm, p.cur_comm, sizeof(c->cur_comm));
+            c->hostop_ph = p.hostop_ph; c->hostop_ip = p.hostop_ip; c->hostop_ms = p.hostop_ms;
+            c->hostop_a = p.hostop_a; c->hostop_b = p.hostop_b;
+            c->count = p.count; c->handoffs = p.handoffs; c->sleepers = p.sleepers;
+            c->irq_flags = p.irq_flags;
+            c->holder_run_state = o->holder_run_state;
+        }
     }
     return 0;
 }
+
+#endif
 
 /* ---- control-plane lease waits (kernel cpu_lease.inc: lkl_cpu_ctl_arm) -------------------------------------------------------------------------
  * A ctl op that enters Linux and finds the CPU lease busy must neither wait for ever nor be unkillable: the kernel's lkl_cpu_get() asks

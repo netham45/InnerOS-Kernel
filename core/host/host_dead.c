@@ -17,13 +17,19 @@
 
 extern void lkl_cpu_dead_mark(void (*unwind)(void));      /* kernel irq.c: publish DEAD + the unwind callback to the kernel's check points */
 extern void lkl_cpu_dead_clear(void);
+extern _Bool lkl_cpu_held_by_self(void);
+#ifdef LKL_SMP
+extern void lkl_cpu_dead_release(void);  /* close admission and retire the caller's token/control reservation, if any */
+#endif
 
 u32 host_dead_flag;
 static u32 dead_reason;
 static u64 dead_unwinds, dead_unwind_blocked;
 static u32 park_word;
 static u32 nparked;
-static u32 linux_stopped;                /* the lease owner unwound: Linux never runs again until RESET (see dead_wait_linux_quiet) */
+#ifndef LKL_SMP
+static u32 linux_stopped;               /* the sole token holder unwound (see dead_wait_linux_quiet) */
+#endif
 static u32 nentry;                       /* non-kthread entry frames currently open (endpoint / ctl threads inside LKL) */
 static u32 draining;                     /* a lkl_host_entry_drain is waiting: every leaving entry wakes it */
 
@@ -58,7 +64,7 @@ lkl_host_dead_reason(void)
 }
 
 /*
- * The kernel's DEAD check points call this on the lease owner (nothing else runs Linux).  Returns only when the unwind is not allowed here.
+ * The kernel's DEAD check points call this on any token holder. Returns only when the unwind is not allowed here.
  * Never prints and never allocates: it can run anywhere in Linux code, with spinlocks held.
  */
 static void
@@ -68,12 +74,20 @@ dead_owner_unwind(void)
     int (*safe)(void) = host_ki != NULL ? host_ki->thread_unwind_safe : NULL;
 
     if (r == NULL || r->entry == NULL || r->unwind_inhibit != 0 || safe == NULL || !safe()) {
+#ifndef LKL_SMP
         if (H_ADD(&dead_unwind_blocked, 1) == 0)       /* first refusal only: the snapshot counters read zeros once DEAD */
             lkl_host_log_write("lkl: dead unwind refused (no entry frame / lock held / critical section)\n", 73);
+#else
+        H_ADD(&dead_unwind_blocked, 1);
+#endif
         return;
     }
+#ifndef LKL_SMP
     if (H_ADD(&dead_unwinds, 1) == 0)
         lkl_host_log_write("lkl: dead unwind of the lease owner\n", 36);
+#else
+    H_ADD(&dead_unwinds, 1);
+#endif
     host_dead_unwind();
 }
 
@@ -142,7 +156,9 @@ lkl_host_dead_clear(void)
 {
     H_STORE(&dead_reason, 0);
     H_STORE(&host_dead_flag, 0);
+#ifndef LKL_SMP
     H_STORE(&linux_stopped, 0);
+#endif
     lkl_cpu_dead_clear();
 }
 
@@ -162,16 +178,15 @@ host_unwind_to(struct host_rec *r, int val)
 }
 
 /*
- * Unwinding a thread abandons every frame it has inside Linux, and Linux structures still point into them (a task asleep in schedule() keeps its
- * hrtimer_sleeper and wait entries on its own stack).  If a DIFFERENT thread is still running Linux (it holds the CPU lease: a watchdog or
- * core-internal DEAD, a HALT that could not stop it) its next timer/wait-queue walk reads the abandoned stack.  So an unwinding thread first
- * waits - bounded, DEAD-proof sleeps - until Linux has stopped: the lease is free (lkl_cpu_quiesce_try also closes the CPU to new Linux execution),
- * or the lease owner itself unwound.  A thread that IS the lease owner (lkl_bug / a fault inside Linux) never returns to Linux, so it marks
- * Linux stopped at once and nobody waits for it.
+ * Linux structures can point into the stack of a thread unwinding on DEAD. Each SMP token holder stops and abandons its own token,
+ * but nobody may unwind until all tokens are free and admission is closed. If any token cannot stop in time, keep the stack intact.
+ * On UP the dying owner can skip the wait: no other host thread will run Linux while it retains the only token.
  */
-unsigned long lkl_cpu_lease_owner(void);      /* kernel cpu.c: the host thread holding the CPU lease, 0 = nobody (lock-free) */
-int lkl_cpu_quiesce_try(void);                /* kernel cpu_irq.inc: close the CPU to new Linux execution; 0 once none runs */
-void lkl_cpu_quiesce_arm(void (*notify)(void));   /* kernel cpu_irq.inc: the callback run when the lease is freed while quiesced */
+int lkl_cpu_quiesce_try(void);                /* close admission; 0 once every token is free */
+void lkl_cpu_quiesce_arm(void (*notify)(void));
+#ifdef LKL_SMP
+int lkl_cpu_quiesce_confirm(void);            /* verify under the admission lock without unwinding on DEAD */
+#endif
 #ifdef LKL_HOST_TEST
 u32 host_test_dead_quiet_ms = 2000;           /* tests/core_host_ops_host.c shortens the bound */
 #define DEAD_QUIET_MS host_test_dead_quiet_ms
@@ -179,7 +194,7 @@ u32 host_test_dead_quiet_ms = 2000;           /* tests/core_host_ops_host.c shor
 #define DEAD_QUIET_MS 2000u
 #endif
 /*
- * Event-driven wait for Linux to stop (no polling): the kernel calls quiet_notify() when the lease becomes free while the CPU is quiesced; the waiter
+ * Event-driven wait for Linux to stop: the kernel calls quiet_notify() as tokens are freed during quiesce; the waiter
  * re-checks on every wake and otherwise sleeps in 50 ms timed slices that only bound the total wait (teardown-safe: DEAD does not interrupt them).
  * confirm (optional, run in the caller's frame) is the stricter check HALT takes under cpu.lock.  0, or -EBUSY when Linux did not stop in time.
  */
@@ -221,16 +236,30 @@ lkl_host_wait_linux_quiet(lkl_u32 timeout_ms, int (*confirm)(void *), void *carg
     return r == 0 ? 0 : -16;                  /* -EBUSY */
 }
 
-static void
+#ifdef LKL_SMP
+static int
+dead_quiet_confirm(void *unused)
+{
+    (void)unused;
+    return lkl_cpu_quiesce_confirm();
+}
+#endif
+
+static int
 dead_wait_linux_quiet(void)
 {
-    if (lkl_cpu_lease_owner() == (unsigned long)host_curthread()) {
+#ifdef LKL_SMP
+    lkl_cpu_dead_release();             /* a caller between bind and unbind may have only a control reservation */
+    return lkl_host_wait_linux_quiet(DEAD_QUIET_MS, dead_quiet_confirm, NULL, NULL);
+#else
+    if (lkl_cpu_held_by_self()) {
         H_STORE(&linux_stopped, 1);
-        return;
+        return 0;
     }
-    if (H_LOAD(&linux_stopped))
-        return;
-    (void)lkl_host_wait_linux_quiet(DEAD_QUIET_MS, NULL, NULL, NULL);
+    if (!H_LOAD(&linux_stopped))
+        (void)lkl_host_wait_linux_quiet(DEAD_QUIET_MS, NULL, NULL, NULL);
+    return 0;
+#endif
 }
 
 void
@@ -238,13 +267,12 @@ host_dead_unwind(void)
 {
     struct host_rec *r = host_rec_find(host_curthread());
     struct host_wb *b;
+    int quiet = dead_wait_linux_quiet();
 
-    dead_wait_linux_quiet();
-    if (r != NULL && r->entry != NULL)
+    if (quiet == 0 && r != NULL && r->entry != NULL)
         host_unwind_to(r, LKL_HOST_ENTRY_DEAD);
-    /* No unwind target: park for good, counted in stats.nparked (native
-     * unload refuses while any thread is parked in blob code).  Deliberately
-     * not woken by DEAD: record is not published (r == NULL below). */
+    /* No safe unwind target, or a token has not stopped: retain the stack and park for good.
+     * nparked prevents unload. Deliberately not woken by DEAD. */
     if (r != NULL)
         H_OR(&r->flags, HOST_REC_PARKED);            /* named in lkl_host_threads_dump */
     H_ADD(&nparked, 1);

@@ -21,7 +21,7 @@ void ps5_adapt_bind(const struct ps5_raw *r)
 
 void ps5_adapt_stats(struct ps5_adapt_stats *out)
 {
-    *out = stats;
+    PS5_STATS_READ(out, stats);
 }
 
 static void *desc(void *first, ps5_u64 k)
@@ -38,23 +38,23 @@ void *ps5_ki_page_block_alloc(unsigned long npages4k, unsigned long align_bytes)
     void *m;
 
     if (npages4k == 0 || (npages4k & 3) != 0 || (align & (align - 1)) != 0) {
-        stats.alloc_refused++;
+        PS5_STAT_INC(stats.alloc_refused);
         return 0;
     }
     n16 = npages4k / 4;
     m = raw.alloc_contig(0, 0, PS5_REQ_BLOCK, n16, 0, ~0ull, align, 0, PS5_MEMATTR_WB);
     if (m == 0) {
-        stats.alloc_refused++;
+        PS5_STAT_INC(stats.alloc_refused);
         return 0;
     }
     for (k = 0; k < n16; k++) {
         void *d = desc(m, k);
 
         if (*(volatile ps5_u16 *)((char *)d + PS5_DESC_FLAGS) & PS5_DESC_PGZERO) {
-            stats.pages_prezeroed++;
+            PS5_STAT_INC(stats.pages_prezeroed);
         } else {
             raw.page_zero(d);
-            stats.pages_zeroed++;
+            PS5_STAT_INC(stats.pages_zeroed);
         }
     }
     return m;
@@ -66,7 +66,7 @@ void ps5_ki_page_block_free(void *first, unsigned long npages4k)
     ps5_u64 n16, k;
 
     if (first == 0 || npages4k == 0 || (npages4k & 3) != 0) {
-        stats.alloc_refused++;
+        PS5_STAT_INC(stats.alloc_refused);
         lkl_printf("ps5: page_block_free refused first=%p npages=%lu\n", first, npages4k);
         return;
     }
@@ -88,14 +88,14 @@ void ps5_ki_pmap_qenter(unsigned long long va, void **ma, int count4k)
     int total, done = 0, i;
 
     if (count4k <= 0 || (va & (PS5_GROUP - 1)) != 0 || (count4k & 3) != 0) {
-        stats.map_refused++;
+        PS5_STAT_INC(stats.map_refused);
         lkl_printf("ps5: pmap_qenter refused va=%llx count=%d\n", va, count4k);
         return;
     }
     total = count4k / 4;
     for (i = 0; i < total; i++)
         if (ma[4 * i] != ma[4 * i + 1] || ma[4 * i] != ma[4 * i + 2] || ma[4 * i] != ma[4 * i + 3]) {
-            stats.map_refused++;
+            PS5_STAT_INC(stats.map_refused);
             lkl_printf("ps5: pmap_qenter refused: frames of group %d are not one descriptor\n", i);
             return;
         }
@@ -112,7 +112,7 @@ void ps5_ki_pmap_qenter(unsigned long long va, void **ma, int count4k)
 void ps5_ki_pmap_qremove(unsigned long long va, int count4k)
 {
     if (count4k <= 0 || (va & (PS5_GROUP - 1)) != 0 || (count4k & 3) != 0) {
-        stats.map_refused++;
+        PS5_STAT_INC(stats.map_refused);
         lkl_printf("ps5: pmap_qremove refused va=%llx count=%d\n", va, count4k);
         return;
     }

@@ -51,6 +51,8 @@ SCHED_FEAT(CACHE_HOT_BUDDY, true)
  * counted tasks that are asleep: lkl_cpu_put() saw "another runnable task" at nearly every lease release and ran a needless fairness pass (schedule() plus a
  * host thread wake, measured on the wake path), and lkl_sched_needs_pass() could not tell parked from asleep.  One Linux CPU, no load balancing: nothing
  * uses the lag a delayed sleeper keeps.
+ * SMP keeps this disabled pending measurement: the per-rq pass test
+ * likewise assumes that sleeping tasks are not counted in nr_running.
  */
 SCHED_FEAT(DELAY_DEQUEUE, false)
 SCHED_FEAT(DELAY_ZERO, true)

@@ -417,6 +417,7 @@ struct lkl_ctl_state_args {
 #define LKL_BOOT_ERR_SWAP        92 /* FreeBSD EPROTO: mandatory swap initialization failed (see core log for disk, step and original errno) */
 #define LKL_BOOT_MAX_MOUNTS    4
 #define LKL_BOOT_MAX_XMOUNTS   24    /* lkl_ctl_boot_args.xmounts entries (B14: ostree / SteamOS root assembly) */
+#define LKL_BOOT_MAX_CPUS     16u
 /* lkl_ctl_boot_args.flags */
 #define LKL_BOOT_F_MOUNT_ROOT  0x1u /* after the kernel started and before PID 1: make disks[root_disk] the Linux root
                                        (mount at /root, then chdir /root, MS_MOVE '.' onto '/', chroot '.', chdir '/'; see below) and mount the extra mounts */
@@ -448,6 +449,7 @@ struct lkl_ctl_state_args {
 #define LKL_BOOT_F_INITRD      0x100u /* ISO boot only: hand a host-owned copy of initrd_data to Linux's
                                         initramfs unpacker, then start PID 1 from that archive.  No root mount. */
 #define LKL_BOOT_F_PAD_INPUT  0x200u /* default off: register virtio-input touchpad and gamepad for native pad events; keyboard/tablet remain scanout-driven */
+#define LKL_BOOT_F_PS5_CPUS_ALL 0x800u /* PS5: use all 16 logical CPUs instead of the default 13 Game CPUs */
 /* lkl_boot_mount.flags (the low bits are the Linux MS_* values) */
 #define LKL_BOOT_MOUNT_F_RO      0x1u   /* read-only (implied when the disk is read-only) */
 #define LKL_BOOT_MOUNT_F_NOSUID  0x2u
@@ -571,6 +573,8 @@ struct lkl_ctl_boot_args {
     const char *newroot;            /* NUL terminated, at most 127 bytes; NULL = "/root" */
     const void *initrd_data;        /* caller-space address of the ISO's unmodified initramfs bytes */
     lkl_u64 initrd_size;            /* nonzero only with LKL_BOOT_F_INITRD; at most 512 MiB */
+    lkl_u32 ncpus;                  /* FreeBSD: requested Linux CPUs (0 or 1 is the default); PS5: must be zero, count follows the CPU-set flag */
+    lkl_u32 ncpus_pad;
 };
 #define LKL_BOOT_XMOUNTS 1          /* lkl_ctl_boot_args.xmounts/newroot exist */
 #define LKL_BOOT_ROOT_OPTS_MAX 192
@@ -776,16 +780,37 @@ struct lkl_snap_perf {
     lkl_u64 reserved[8];
 };
 
-#define LKL_SNAP_LEASE_VERSION 2u      /* 2: `spinners` removed with the lease spin code (every later field moved 8 bytes down) */
+#define LKL_SNAP_LEASE_VERSION 3u      /* 3: appended the per-token records; the v2 prefix is unchanged */
 #define LKL_LEASE_F_ARMED   0x1u        /* the watchdog knob is on */
 #define LKL_LEASE_F_TRIPPED 0x2u
 #define LKL_LEASE_F_HELD    0x4u        /* the lease is owned right now */
 #define LKL_LEASE_KINDS     6           /* SYSCALL, FAULT, EXT_OTHER, IRQ, KTHREAD, IDLE */
 #define LKL_LEASE_HIST      48
+#define LKL_SNAP_LEASE_BASE_CPUS 8u   /* original v3 wire layout, including trailing counters */
+#define LKL_SNAP_LEASE_MAX_CPUS LKL_BOOT_MAX_CPUS
+
+/* Live state of one logical CPU's token. Only CPU 0 includes the shared FIFO in its sleeper count. */
+struct lkl_snap_lease_cpu {
+    lkl_u64 owner, count, sleepers, handoffs;
+    lkl_u64 held_ms, held_cpu_ms, hold_hint, pc, caller_pc, switches;
+    lkl_u64 hostop_ph, hostop_ip, hostop_a, hostop_b, hostop_ms;
+    lkl_u64 irq_flags;
+    lkl_s32 cur_pid;
+    lkl_u32 cur_state, cur_key, holder_run_state;
+    char cur_comm[16];
+};
+
+/* Cumulative per-token totals, TSC cycles for durations. The rq switch
+ * window runs from sem_up(next) to runqueue unlock (accounting phase 56). */
+struct lkl_snap_lease_cpu_acct {
+    lkl_u64 gets, holds, held_tsc, waits, wait_tsc;
+    lkl_u64 rq_switch_count, rq_switch_tsc, rq_switch_max_tsc;
+};
+
 /* LKL_SNAP_LEASE: counters only, readable in any state (zeros unless RUNNING).  Hold histogram buckets: bucket b counts
  * holds of b significant bits of TSC cycles ([2^(b-1), 2^b)). */
 struct lkl_snap_lease {
-    lkl_u32 size, version;          /* version 1 */
+    lkl_u32 size, version;
     lkl_u32 state;                  /* enum lkl_state */
     lkl_u32 flags;                  /* LKL_LEASE_F_* */
     lkl_u32 threshold_ms, pad;
@@ -793,7 +818,7 @@ struct lkl_snap_lease {
     lkl_u64 holds_total, held_tsc_total, max_tsc, max_kind, max_key, max_switches;   /* completed holds (cpu_acct holdhist, all kinds) */
     lkl_u64 kind_holds[LKL_LEASE_KINDS], kind_tsc[LKL_LEASE_KINDS];
     lkl_u64 hist_count[LKL_LEASE_HIST], hist_tsc[LKL_LEASE_HIST];     /* summed over kinds */
-    lkl_u64 owner, held_ms, hold_hint, pc, caller_pc, switches;        /* current holder (lock-free lkl_cpu_lease_peek) */
+    lkl_u64 owner, held_ms, hold_hint, pc, caller_pc, switches;        /* CPU 0 holder; histogram and watchdog counters above cover all CPUs */
     lkl_s32 cur_pid;
     lkl_u32 cur_state;
     char cur_comm[16];
@@ -804,10 +829,29 @@ struct lkl_snap_lease {
     lkl_u64 held_cpu_ms;            /* armed watchdog: the live hold's sampled ON-CPU time (the trip rule compares this, not held_ms, with the threshold); 0 unarmed or free */
     lkl_u32 holder_run_state;       /* the holder's host td_state now: 4 on a CPU (TDS_RUNNING), 3 runnable not running, 1 asleep in the host, 0xffffffff unknown */
     lkl_u32 wall_bound_ms;          /* armed: a hold older than this trips whatever its holder does (max(20 x threshold, 30 s)) */
+    lkl_u32 ncpus, cpus_pad;        /* zero when the kernel is not sampled; cpus[i] is Linux CPU i */
+    struct lkl_snap_lease_cpu cpus[LKL_SNAP_LEASE_BASE_CPUS];
+    lkl_u64 borrowed_schedule_refusals; /* SMP scheduler calls refused while using a borrowed token; zero on UP */
+    struct lkl_snap_lease_cpu_acct cpu_acct[LKL_SNAP_LEASE_BASE_CPUS]; /* SMP only, indexed like cpus[] */
 };
 #define LKL_SNAP_LEASE_CPU 1        /* struct lkl_snap_lease.held_cpu_ms/holder_run_state/wall_bound_ms exist (were reserved[2]) */
 #define LKL_SNAP_LEASE_IRQ 1        /* struct lkl_snap_lease.irq_flags/host_irq_pending exist (were reserved) */
 #define LKL_SNAP_LEASE_WAITERS 1    /* struct lkl_snap_lease.count/handoffs/sleepers exist (were reserved) */
+#define LKL_SNAP_LEASE_BORROWED_SCHED 1 /* v3 tail includes borrowed_schedule_refusals */
+#define LKL_SNAP_LEASE_CPU_ACCT 1  /* v3 SMP tail includes cpu_acct[] */
+#define LKL_SNAP_LEASE_BIND_ACCT 1 /* optional v3 SMP tail */
+struct lkl_snap_lease_bind_acct {
+    lkl_u64 binds, first, sleep, exit, kernel_work, other;
+    lkl_u64 native_time_flushes;
+};
+
+struct lkl_snap_lease_with_bind {
+    struct lkl_snap_lease lease;
+    struct lkl_snap_lease_bind_acct bind;
+    /* Only with LKL_SNAPF_LEASE_EXT_CPUS. All prior v3 offsets are unchanged. */
+    struct lkl_snap_lease_cpu cpus_ext[LKL_SNAP_LEASE_MAX_CPUS - LKL_SNAP_LEASE_BASE_CPUS];
+    struct lkl_snap_lease_cpu_acct cpu_acct_ext[LKL_SNAP_LEASE_MAX_CPUS - LKL_SNAP_LEASE_BASE_CPUS];
+};
 
 /* LKL_SNAP_CORE.  Every field is a monotonic counter unless noted.  `size`/`version` are filled by the core (size =
  * sizeof this struct as the core built it; a caller that reads fewer bytes ignores the tail). */
@@ -1051,11 +1095,14 @@ struct lkl_snap_census {
     struct lkl_snap_census_task entries[];
 };
 
-/* lkl_ctl_snapshot_args.reserved[0] flags for kind LKL_SNAP_CORE (all other kinds ignore them):
+/* lkl_ctl_snapshot_args.reserved[0] flags for kind LKL_SNAP_CORE:
  * LKL_SNAPF_THREADS: also write the host thread table into the log ring, in any core state (RUNNING included - a stalled core is where it is needed):
  * a `thr-dump begin` line, then one `thr`/`ept` line per host thread (td, name, entry fn, wait channel, entry/noentry, PARKED; blob-relative
  * addresses; channel `none:0` = not asleep in a host wait).  Explicit and free unless asked for (`lklctl snapshot core --threads`). */
 #define LKL_SNAPF_THREADS 0x1u
+/* Kind LKL_SNAP_LEASE: request v3 (per-CPU records). Without it the core returns the v2 prefix. */
+#define LKL_SNAPF_LEASE_CPUS 0x1u
+#define LKL_SNAPF_LEASE_EXT_CPUS 0x2u /* with LEASE_CPUS, append records for CPUs 8..15 */
 struct lkl_ctl_snapshot_args {
     lkl_u32 size;
     lkl_u32 kind;                   /* enum lkl_snapshot_kind */

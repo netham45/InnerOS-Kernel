@@ -23,6 +23,8 @@ static int same_directory(int fd, const char *path)
     return actual.st_dev == expected.st_dev && actual.st_ino == expected.st_ino;
 }
 
+static int report_smp;
+
 #define PS5WL_BOOT_RECIPE_TEST 1
 void ps5wl_boot_disk_log(const char *fmt, ...)
 {
@@ -33,6 +35,17 @@ void ps5wl_boot_disk_log(const char *fmt, ...)
 
 int ps5wl_core_ctl(unsigned op, void *args)
 {
+    if (op == LKL_CTL_SNAPSHOT) {
+        struct lkl_ctl_snapshot_args *snap = args;
+        lkl_u32 *hdr = snap->buf;
+
+        assert(snap->kind == LKL_SNAP_LEASE && snap->reserved[0] == LKL_SNAPF_LEASE_CPUS);
+        snap->out_len = report_smp ? sizeof(struct lkl_snap_lease_with_bind) :
+            __builtin_offsetof(struct lkl_snap_lease, cpu_acct);
+        hdr[0] = snap->out_len;
+        hdr[1] = LKL_SNAP_LEASE_VERSION;
+        return 0;
+    }
     ops[nops++] = (int)op;
     if (op == LKL_CTL_BOOT) {
         boot_seen = *(struct lkl_ctl_boot_args *)args;
@@ -85,6 +98,7 @@ static void test_session_config(const char *dir, const char *img)
     assert(unsetenv("PS5WL_LKL_ROOT_OPTS") == 0);
     assert(unsetenv("PS5WL_LKL_PART") == 0);
     assert(unsetenv("PS5WL_LKL_RAM_MIB") == 0);
+    assert(unsetenv("PS5WL_CPUS") == 0);
 
     /* Independent full wire baseline, ignoring only live FD and string addresses. */
     assert(setenv("PS5WL_RUNTIME_DIR", dir, 1) == 0);
@@ -133,6 +147,26 @@ static void test_session_config(const char *dir, const char *img)
     assert(boot_seen.disks[2].flags == 0 && boot_seen.disks[3].flags == 0);
     assert(strstr(cmdline_seen, " inneros.config_raw=/dev/vdb inneros.result_raw=/dev/vdd"));
     for (unsigned i = 0; i < 4; i++) assert(fcntl(boot_seen.disks[i].fd, F_GETFD) < 0);
+
+    f = fopen(cfg, "a"); assert(f);
+    assert(fputs("boot.lease_watchdog_ms=2500\n", f) >= 0);
+    assert(fclose(f) == 0);
+    nops = 0;
+    assert(setenv("PS5WL_CPUS", "4", 1) == 0);
+    assert(ps5wl_session_boot_core(1024) == -EINVAL && nops == 0);
+    assert(setenv("PS5WL_CPUS", "", 1) == 0);
+    assert(ps5wl_session_boot_core(1024) == -EINVAL && nops == 0);
+    assert(setenv("PS5WL_CPUS", "all", 1) == 0);
+    report_smp = 1;
+    assert(ps5wl_session_boot_core(1024) == 0 && nops == 2);
+    assert(boot_seen.ncpus == 0 && boot_seen.lease_watchdog_ms == 2500);
+    assert(boot_seen.flags & LKL_BOOT_F_PS5_CPUS_ALL);
+    assert(!(boot_seen.flags & (LKL_BOOT_F_FASTIDENT | LKL_BOOT_F_FASTFUTEX)));
+    nops = 0;
+    assert(setenv("PS5WL_CPUS", "game", 1) == 0);
+    assert(ps5wl_session_boot_core(1024) == 0 && nops == 2);
+    assert(boot_seen.ncpus == 0 && !(boot_seen.flags & LKL_BOOT_F_PS5_CPUS_ALL));
+    report_smp = 0;
 
     f = fopen(cfg, "w"); assert(f);
     fprintf(f, "disk.0=%s:swap\ndisk.1=%s:grow\nroot.disk=1\nroot.part=1\n"

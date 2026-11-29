@@ -102,6 +102,14 @@
 #include <asm/cpu.h>
 #endif
 
+#ifdef CONFIG_LKL_SMP
+#define WF_LKL_HOST_BIND	0x100	/* wake only on the caller's token */
+/* A pseudo-idle carrier can be dequeued while another host task borrows it. */
+static bool lkl_idle_host_queued[NR_CPUS];	/* protected by each rq lock */
+static void lkl_sched_mark_parked(struct rq *rq, struct task_struct *p);
+#endif
+#line 110
+
 EXPORT_TRACEPOINT_SYMBOL_GPL(ipi_send_cpu);
 EXPORT_TRACEPOINT_SYMBOL_GPL(ipi_send_cpumask);
 
@@ -123,6 +131,10 @@ EXPORT_TRACEPOINT_SYMBOL_GPL(sched_update_nr_running_tp);
 EXPORT_TRACEPOINT_SYMBOL_GPL(sched_compute_energy_tp);
 
 DEFINE_PER_CPU_SHARED_ALIGNED(struct rq, runqueues);
+#ifdef CONFIG_LKL_SMP
+/* Written under the local rq lock, read by the next host thread on this CPU. */
+static unsigned int lkl_switch_prev_state[NR_CPUS];
+#endif
 
 #ifdef CONFIG_SCHED_DEBUG
 /*
@@ -2043,6 +2055,10 @@ void enqueue_task(struct rq *rq, struct task_struct *p, int flags)
  */
 inline bool dequeue_task(struct rq *rq, struct task_struct *p, int flags)
 {
+#ifdef CONFIG_LKL_SMP
+	if (!(flags & DEQUEUE_SAVE) && lkl_cpu_is_idle_host(p))
+		WRITE_ONCE(lkl_idle_host_queued[cpu_of(rq)], false);
+#endif
 #ifdef CONFIG_LKL_HOST_FREEBSD_KERNEL
 	lkl_sched_unpark(p);		/* leaving the runqueue (sleep, exit, setscheduler...): no longer a parked runnable */
 #endif
@@ -2076,6 +2092,16 @@ void activate_task(struct rq *rq, struct task_struct *p, int flags)
 
 	WRITE_ONCE(p->on_rq, TASK_ON_RQ_QUEUED);
 	ASSERT_EXCLUSIVE_WRITER(p->on_rq);
+#ifdef CONFIG_LKL_SMP
+	if (lkl_cpu_is_idle_host(p))
+		WRITE_ONCE(lkl_idle_host_queued[cpu_of(rq)], true);
+	/*
+	 * The token's sleeping idle host carrier isn't rq->idle.
+	 * Wake it even if the class declines to preempt its current.
+	 */
+	if (cpu_of(rq) != raw_smp_processor_id())
+		lkl_cpu_kick(cpu_of(rq), LKL_CPU_EV_RESCHED);
+#endif
 }
 
 void deactivate_task(struct rq *rq, struct task_struct *p, int flags)
@@ -2107,6 +2133,11 @@ static void block_task(struct rq *rq, struct task_struct *p, int flags)
  */
 inline int task_curr(const struct task_struct *p)
 {
+#ifdef CONFIG_LKL_SMP
+	if (lkl_thread_detached_task(task_cpu(p)) == p)
+		return true;
+#endif
+#line 2134
 	return cpu_curr(task_cpu(p)) == p;
 }
 
@@ -3535,6 +3566,16 @@ int select_task_rq(struct task_struct *p, int cpu, int *wake_flags)
 {
 	lockdep_assert_held(&p->pi_lock);
 
+#ifdef CONFIG_LKL_SMP
+	if (test_tsk_thread_flag(p, TIF_HOST_THREAD)) {
+		int target = *wake_flags & (WF_FORK | WF_LKL_HOST_BIND) ?
+			smp_processor_id() : task_cpu(p);
+
+		if (is_cpu_allowed(p, target))
+			return target;
+	}
+#endif
+
 	if (p->nr_cpus_allowed > 1 && !is_migration_disabled(p)) {
 		cpu = p->sched_class->select_task_rq(p, cpu, *wake_flags);
 		*wake_flags |= WF_RQ_SELECTED;
@@ -3933,6 +3974,9 @@ static bool ttwu_queue_wakelist(struct task_struct *p, int cpu, int wake_flags)
 	if (sched_feat(TTWU_QUEUE) && ttwu_queue_cond(p, cpu)) {
 		sched_clock_cpu(cpu); /* Sync clocks across CPUs */
 		__ttwu_queue_wakelist(p, cpu, wake_flags);
+#ifdef CONFIG_LKL_SMP
+		lkl_cpu_kick(cpu, LKL_CPU_EV_RESCHED);
+#endif
 		return true;
 	}
 
@@ -4132,10 +4176,19 @@ bool ttwu_state_match(struct task_struct *p, unsigned int state, int *success)
  * Return: %true if @p->state changes (an actual wakeup was done),
  *	   %false otherwise.
  */
+#ifdef CONFIG_LKL_SMP
+static int __try_to_wake_up(struct task_struct *p, unsigned int state,
+			    int wake_flags, lkl_thread_t bind_tid)
+#else
 int try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
+#endif
 {
 	guard(preempt)();
 	int cpu, success = 0;
+#ifdef CONFIG_LKL_SMP
+	bool wake_direct = false;
+#endif
+#line 4181
 
 	wake_flags |= WF_TTWU;
 
@@ -4155,6 +4208,10 @@ int try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 		 *  - we're serialized against set_special_state() by virtue of
 		 *    it disabling IRQs (this allows not taking ->pi_lock).
 		 */
+#ifdef CONFIG_LKL_SMP
+		SCHED_WARN_ON(p->thread.ext_direct_blocked);
+#endif
+#line 4200
 		SCHED_WARN_ON(p->se.sched_delayed);
 		if (!ttwu_state_match(p, state, &success))
 			goto out;
@@ -4172,8 +4229,57 @@ int try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 	 */
 	scoped_guard (raw_spinlock_irqsave, &p->pi_lock) {
 		smp_mb__after_spinlock();
+#ifdef CONFIG_LKL_SMP
+		if (bind_tid &&
+		    (!is_cpu_allowed(p, smp_processor_id()) ||
+		     (task_cpu(p) != smp_processor_id() &&
+		      (READ_ONCE(p->on_rq) || READ_ONCE(p->on_cpu)))))
+			break;
+#endif
 		if (!ttwu_state_match(p, state, &success))
 			break;
+#ifdef CONFIG_LKL_SMP
+		/* A detached endpoint still executes on its own host thread.
+		 * Its next schedule() decides whether it needs to attach.
+		 */
+		if (READ_ONCE(p->thread.ext_user_parked)) {
+			ttwu_do_wakeup(p);
+			break;
+		}
+		if (p->thread.ext_direct_blocked) {
+			struct rq_flags rf;
+			struct rq *rq;
+
+			if (WARN_ON(bind_tid)) {
+				success = 0;
+				break;
+			}
+			rq = __task_rq_lock(p, &rf);
+
+			if (p->sched_contributes_to_load)
+				rq->nr_uninterruptible--;
+			if (p->in_iowait) {
+				delayacct_blkio_end(p);
+				atomic_dec(&rq->nr_iowait);
+			}
+#ifdef CONFIG_PSI
+			if (!static_branch_likely(&psi_disabled) && p->psi_flags)
+				psi_task_change(p, p->psi_flags, 0);
+#endif
+			lkl_sched_mark_parked(rq, p);
+			p->thread.ext_direct_blocked = false;
+			trace_sched_waking(p);
+			ttwu_do_wakeup(p);
+			__task_rq_unlock(rq, &rf);
+			wake_direct = true;
+			break;
+		}
+#endif
+#line 4226
+#ifdef CONFIG_LKL_SMP
+		if (bind_tid)
+			WRITE_ONCE(task_thread_info(p)->tid, bind_tid);
+#endif
 
 		trace_sched_waking(p);
 
@@ -4291,9 +4397,27 @@ int try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 out:
 	if (success)
 		ttwu_stat(p, task_cpu(p), wake_flags);
+#ifdef CONFIG_LKL_SMP
+	if (wake_direct)
+		lkl_thread_wake_blocked(p);
+#endif
+#line 4347
 
 	return success;
 }
+
+#ifdef CONFIG_LKL_SMP
+int try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
+{
+	return __try_to_wake_up(p, state, wake_flags, 0);
+}
+
+/* The caller owns the token, but has not yet installed the task's identity. */
+struct task_struct *lkl_sched_token_current(int cpu)
+{
+	return READ_ONCE(cpu_rq(cpu)->curr);
+}
+#endif
 
 static bool __task_needs_rq_lock(struct task_struct *p)
 {
@@ -4314,6 +4438,11 @@ static bool __task_needs_rq_lock(struct task_struct *p)
 	 * See try_to_wake_up() for a longer comment.
 	 */
 	smp_rmb();
+#ifdef CONFIG_LKL_SMP
+	if (lkl_thread_detached_task(task_cpu(p)) == p)
+		return true;
+#endif
+#line 4383
 	if (p->on_rq)
 		return true;
 
@@ -4400,6 +4529,15 @@ struct task_struct *cpu_curr_snapshot(int cpu)
 	rq_lock_irqsave(rq, &rf);
 	smp_mb__after_spinlock(); /* Pairing determined by caller's synchronization design. */
 	t = rcu_dereference(cpu_curr(cpu));
+#ifdef CONFIG_LKL_SMP
+	if (lkl_cpu_is_idle_host(t)) {
+		struct task_struct *detached = lkl_thread_detached_task(cpu);
+
+		if (detached)
+			t = detached;
+	}
+#endif
+#line 4469
 	rq_unlock_irqrestore(rq, &rf);
 	smp_mb(); /* Pairing determined by caller's synchronization design. */
 
@@ -4832,13 +4970,27 @@ void lkl_sched_stale_new_get(u64 *count, int *last_pid)
  * that must be done for every newly created context, then puts the task
  * on the runqueue and wakes it.
  */
+#ifdef CONFIG_LKL_SMP
+static bool __wake_up_new_task(struct task_struct *p, lkl_thread_t bind_tid)
+#else
 void wake_up_new_task(struct task_struct *p)
+#endif
 {
 	struct rq_flags rf;
 	struct rq *rq;
 	int wake_flags = WF_FORK;
 
 	raw_spin_lock_irqsave(&p->pi_lock, rf.flags);
+#ifdef CONFIG_LKL_SMP
+	if (bind_tid) {
+		if (!is_cpu_allowed(p, smp_processor_id()) ||
+		    READ_ONCE(p->__state) != TASK_NEW) {
+			raw_spin_unlock_irqrestore(&p->pi_lock, rf.flags);
+			return false;
+		}
+		WRITE_ONCE(task_thread_info(p)->tid, bind_tid);
+	}
+#endif
 	WRITE_ONCE(p->__state, TASK_RUNNING);
 #ifdef CONFIG_SMP
 	/*
@@ -4890,7 +5042,17 @@ void wake_up_new_task(struct task_struct *p)
 	}
 #endif
 	task_rq_unlock(rq, p, &rf);
+#ifdef CONFIG_LKL_SMP
+	return true;
+#endif
 }
+
+#ifdef CONFIG_LKL_SMP
+void wake_up_new_task(struct task_struct *p)
+{
+	__wake_up_new_task(p, 0);
+}
+#endif
 
 #ifdef CONFIG_PREEMPT_NOTIFIERS
 
@@ -5102,6 +5264,7 @@ static inline void __balance_callbacks(struct rq *rq)
 
 #endif
 
+#ifndef CONFIG_LKL_SMP
 static inline void
 prepare_lock_switch(struct rq *rq, struct task_struct *next, struct rq_flags *rf)
 {
@@ -5118,15 +5281,51 @@ prepare_lock_switch(struct rq *rq, struct task_struct *next, struct rq_flags *rf
 	rq_lockp(rq)->owner = next;
 #endif
 }
+#endif
+
+#ifdef CONFIG_LKL_SMP
+void lkl_sched_handoff_release(struct task_struct *prev,
+			       struct task_struct *next)
+{
+	struct rq *rq = this_rq();
+
+	/*
+	 * A native host thread may not run promptly after sem_up(next). The
+	 * runqueue lock must not span that wake. Snapshot state while holding
+	 * the lock, before an early wake can move prev to another CPU.
+	 */
+	lkl_switch_prev_state[cpu_of(rq)] = READ_ONCE(prev->__state);
+	vtime_task_switch(prev);
+	perf_event_task_sched_in(prev, next);
+	/*
+	 * A dying task's host thread still owns its sched_sem until it has
+	 * published next's wake. Keep on_cpu set until next's finish path;
+	 * only live tasks may be woken and migrate during this window.
+	 */
+	if (lkl_switch_prev_state[cpu_of(rq)] != TASK_DEAD)
+		finish_task(prev);
+
+	/*
+	 * Preserve the two preempt-disable levels expected on the parked
+	 * thread's next schedule_tail()/finish_task_switch(). The new host
+	 * thread separately trades its inherited second level for the rq
+	 * lock it acquires before completing this switch.
+	 */
+	preempt_disable();
+	raw_spin_rq_unlock(rq);
+}
+#endif
+
 
 static inline void finish_lock_switch(struct rq *rq)
 {
 	/*
-	 * If we are tracking spinlock dependencies then we have to
-	 * fix up the runqueue lock - which gets 'carried over' from
-	 * prev into current:
+	 * Ordinary architectures carry the rq lock across switch_to().
+	 * LKL SMP drops it on prev's host thread and reacquires on next's.
 	 */
+#ifndef CONFIG_LKL_SMP
 	spin_acquire(&__rq_lockp(rq)->dep_map, 0, 0, _THIS_IP_);
+#endif
 	__balance_callbacks(rq);
 	raw_spin_rq_unlock_irq(rq);
 }
@@ -5209,7 +5408,11 @@ static struct rq *finish_task_switch(struct task_struct *prev)
 	__releases(rq->lock)
 {
 	struct rq *rq = this_rq();
+#ifdef CONFIG_LKL_SMP
+	struct mm_struct *mm;
+#else
 	struct mm_struct *mm = rq->prev_mm;
+#endif
 	unsigned int prev_state;
 
 	/*
@@ -5227,24 +5430,35 @@ static struct rq *finish_task_switch(struct task_struct *prev)
 		      "corrupted preempt_count: %s/%d/0x%x\n",
 		      current->comm, current->pid, preempt_count()))
 		preempt_count_set(FORK_PREEMPT_COUNT);
+#ifdef CONFIG_LKL_SMP
+	/*
+	 * The outgoing host thread dropped the rq lock before waking us.
+	 * Reacquire it before accessing prev_mm or running balance callbacks.
+	 * IRQs have remained disabled throughout this logical CPU's switch.
+	 */
+	preempt_enable_no_resched();
+	raw_spin_rq_lock(rq);
+	mm = rq->prev_mm;
+#endif
+
 
 	rq->prev_mm = NULL;
 
 	/*
-	 * A task struct has one reference for the use as "current".
-	 * If a task dies, then it sets TASK_DEAD in tsk->state and calls
-	 * schedule one last time. The schedule call will never return, and
-	 * the scheduled task must drop that reference.
-	 *
-	 * We must observe prev->state before clearing prev->on_cpu (in
-	 * finish_task), otherwise a concurrent wakeup can get prev
-	 * running on another CPU and we could rave with its RUNNING -> DEAD
-	 * transition, resulting in a double drop.
+	 * The outgoing thread saved prev's state before allowing an early
+	 * wake. Dying prev keeps on_cpu through the host semaphore wake;
+	 * finish it here before the final task reference can be dropped.
 	 */
+#ifdef CONFIG_LKL_SMP
+	prev_state = lkl_switch_prev_state[cpu_of(rq)];
+	if (prev_state == TASK_DEAD)
+		finish_task(prev);
+#else
 	prev_state = READ_ONCE(prev->__state);
 	vtime_task_switch(prev);
 	perf_event_task_sched_in(prev, current);
 	finish_task(prev);
+#endif
 	tick_nohz_task_switch();
 	finish_lock_switch(rq);
 	finish_arch_post_lock_switch();
@@ -5315,6 +5529,16 @@ asmlinkage __visible void schedule_tail(struct task_struct *prev)
 	calculate_sigpending();
 }
 
+#ifdef CONFIG_LKL_SMP
+void lkl_sched_finish_bind(struct task_struct *prev, bool enable_preempt)
+{
+	finish_task_switch(prev);
+	if (enable_preempt)
+		preempt_enable();
+}
+#endif
+#line 5459
+
 /*
  * context_switch - switch to the new MM and the new thread's register state.
  */
@@ -5372,7 +5596,11 @@ context_switch(struct rq *rq, struct task_struct *prev,
 	/* switch_mm_cid() requires the memory barriers above. */
 	switch_mm_cid(rq, prev, next);
 
+#ifdef CONFIG_LKL_SMP
+	rq_unpin_lock(rq, rf);
+#else
 	prepare_lock_switch(rq, next, rf);
+#endif
 
 	/* Here we just switch the register state and the stack. */
 	switch_to(prev, next, prev);
@@ -5424,11 +5652,21 @@ EXPORT_SYMBOL(single_task_running);
  * every release, so every release did a pass (schedule() + a host thread wake) for nobody.  lkl_sched_needs_pass() is the same test with the parked tasks
  * left out: it is false only when no runnable task other than the current one is a kernel context (a woken sleeper, a kernel thread, a not yet bound child).
  *
+ * UP counts queued parked tasks and the idle host carrier. SMP removes
+ * native endpoints from the rq while they run outside Linux: no host
+ * thread is waiting to receive a scheduler handoff for them. Task state
+ * remains TASK_RUNNING, but Linux load average excludes their native time.
+ */
+#ifdef CONFIG_LKL_SMP
+static unsigned int lkl_parked_nr[NR_CPUS];	/* protected by each rq lock */
+#else
+/*
  * Exactness: ext_user_parked is set only on a task that is on the runqueue and running (lkl_ext_user_end_cpu_held, the idle host loop), cleared when the
  * task binds (switch_to_host_task) and when it leaves the runqueue (dequeue_task); lkl_parked_nr is the number of set flags.  Both change under the CPU
  * lease.  Every error direction counts a task as NOT parked (an extra pass), never as parked.  Model: tests/pass_model.py.
  */
 static unsigned int lkl_parked_nr;
+#endif
 
 /*
  * A parked task that is the runqueue's `curr` is a native thread running USER code: its time is accounted by the core's td_uticks deltas (utime, and
@@ -5439,6 +5677,182 @@ static unsigned int lkl_parked_nr;
  */
 #define LKL_PARKED_EXEC_START	((u64)S64_MAX)
 
+#ifdef CONFIG_LKL_SMP
+static void lkl_sched_thaw_exec(struct rq *rq, struct task_struct *p)
+{
+	if (task_current(rq, p) && p->se.exec_start == LKL_PARKED_EXEC_START) {
+		update_rq_clock(rq);
+		p->se.exec_start = rq_clock_task(rq);
+	}
+}
+
+void lkl_sched_park(struct task_struct *p)
+{
+	struct rq_flags rf;
+	struct rq *rq;
+
+	if (p == current && READ_ONCE(p->thread.ext_user_parked))
+		return;
+
+	rq = task_rq_lock(p, &rf);
+	if (task_on_rq_queued(p) && task_is_running(p)) {
+		if (lkl_cpu_is_idle_host(p))
+			WRITE_ONCE(lkl_idle_host_queued[cpu_of(rq)], true);
+		else
+			/* The terminal host jump, not this call, dequeues it. */
+			set_tsk_thread_flag(p, TIF_LKL_PARK_PENDING);
+	}
+	task_rq_unlock(rq, p, &rf);
+}
+
+static void lkl_sched_mark_parked(struct rq *rq, struct task_struct *p)
+{
+	lockdep_assert_rq_held(rq);
+	WRITE_ONCE(p->thread.ext_user_parked, true);
+	lkl_parked_nr[cpu_of(rq)]++;
+}
+
+/* dequeue_task(): the runqueue lock is held; the task leaves the runqueue, so its exec_start is reset by the next set_next_entity() */
+void lkl_sched_unpark(struct task_struct *p)
+{
+	unsigned int *count = &lkl_parked_nr[cpu_of(task_rq(p))];
+
+	if (!p->thread.ext_user_parked)
+		return;
+	lockdep_assert_rq_held(task_rq(p));
+	WRITE_ONCE(p->thread.ext_user_parked, false);
+	if (!WARN_ON_ONCE(!*count))
+		--*count;
+}
+
+/* switch_to_host_task(): the task binds again (no runqueue lock held) */
+void lkl_sched_unpark_bind(struct task_struct *p)
+{
+	struct rq_flags rf;
+	struct rq *rq;
+	clear_tsk_thread_flag(p, TIF_LKL_PARK_PENDING);
+
+	if (!p->thread.ext_user_parked)
+		return;
+	rq = task_rq_lock(p, &rf);
+	lkl_sched_unpark(p);
+	lkl_sched_thaw_exec(rq, p);
+	task_rq_unlock(rq, p, &rf);
+}
+
+bool lkl_sched_needs_pass(void)
+{
+	struct rq *rq = this_rq();
+	unsigned int idle = READ_ONCE(lkl_idle_host_queued[cpu_of(rq)]);
+	unsigned int self = READ_ONCE(current->on_rq) == TASK_ON_RQ_QUEUED &&
+		!(idle && lkl_cpu_is_idle_host(current));
+
+	/* cpu_put() can hold the token lock, which nests inside rq locks. */
+	return test_tsk_thread_flag(current, TIF_LKL_PARK_PENDING) ||
+		READ_ONCE(rq->nr_running) > idle + self;
+}
+
+/* Neither the token lock nor a token owner pins a remote runqueue. */
+bool lkl_sched_rq_busy(int cpu)
+{
+	return READ_ONCE(cpu_rq(cpu)->nr_running) >
+		READ_ONCE(lkl_idle_host_queued[cpu]);
+}
+
+/*
+ * Transfer a parked endpoint's rq association, and (for a real bind)
+ * publish its host tid immediately before making it selectable.
+ * Lock order: pi_lock then both rq locks in scheduler order.
+ */
+static bool lkl_sched_place_parked(struct task_struct *p, int cpu,
+				 lkl_thread_t tid, bool attach)
+{
+	struct rq *src, *dst = cpu_rq(cpu);
+	struct rq_flags rf;
+	unsigned long flags;
+	bool placed = false;
+
+	raw_spin_lock_irqsave(&p->pi_lock, flags);
+retry:
+	src = task_rq(p);
+	double_rq_lock(src, dst);
+	if (unlikely(src != task_rq(p) || task_on_rq_migrating(p))) {
+		double_rq_unlock(src, dst);
+		while (task_on_rq_migrating(p))
+			cpu_relax();
+		goto retry;
+	}
+	if (!p->thread.ext_user_parked || p->on_rq ||
+	    (!attach && !task_is_running(p)) ||
+	    (src != dst && (task_on_cpu(src, p) || is_migration_disabled(p))) ||
+	    (!attach && !is_cpu_allowed(p, cpu)))
+		goto out;
+
+	lkl_sched_unpark(p);
+	if (attach) {
+		lkl_thread_clear_detached(cpu);
+		lkl_flush_native_time_locked(p);
+	}
+	if (src != dst)
+		set_task_cpu(p, cpu);
+	if (tid) {
+		rq_pin_lock(dst, &rf);
+		WRITE_ONCE(task_thread_info(p)->tid, tid);
+		lkl_sched_thaw_exec(dst, p);
+		activate_task(dst, p, ENQUEUE_WAKEUP | ENQUEUE_MIGRATED);
+		wakeup_preempt(dst, p, 0);
+		rq_unpin_lock(dst, &rf);
+	} else {
+		if (src != dst)
+			sched_mm_cid_migrate_to(dst, p);
+		p->thread.ext_user_parked = true;
+		lkl_parked_nr[cpu]++;
+	}
+	placed = true;
+out:
+	double_rq_unlock(src, dst);
+	raw_spin_unlock_irqrestore(&p->pi_lock, flags);
+	return placed;
+}
+
+bool lkl_sched_migrate_parked(struct task_struct *p, int cpu)
+{
+	return lkl_sched_place_parked(p, cpu, 0, false);
+}
+
+bool lkl_sched_attach_parked(struct task_struct *p, lkl_thread_t tid)
+{
+	return lkl_sched_place_parked(p, smp_processor_id(), tid, true);
+}
+
+bool lkl_sched_wake_host(struct task_struct *p, lkl_thread_t tid)
+{
+	int cpu = smp_processor_id();
+	struct rq_flags rf;
+	struct rq *rq;
+	bool ready;
+
+	if (READ_ONCE(p->__state) == TASK_NEW)
+		return __wake_up_new_task(p, tid);
+
+	if (READ_ONCE(p->thread.ext_user_parked))
+		return lkl_sched_place_parked(p, cpu, tid, false);
+
+	rq = task_rq_lock(p, &rf);
+	ready = cpu_of(rq) == cpu && task_is_running(p) &&
+		task_on_rq_queued(p);
+	if (ready) {
+		clear_tsk_thread_flag(p, TIF_LKL_PARK_PENDING);
+		WRITE_ONCE(task_thread_info(p)->tid, tid);
+	}
+	task_rq_unlock(rq, p, &rf);
+	if (ready)
+		return true;
+	return __try_to_wake_up(p, TASK_NORMAL, WF_LKL_HOST_BIND, tid) &&
+		task_cpu(p) == cpu;
+}
+#else
+#line 5747
 static void lkl_sched_freeze_exec(struct task_struct *p)
 {
 	struct rq_flags rf;
@@ -5499,6 +5913,7 @@ bool lkl_sched_needs_pass(void)
 
 	return others > 0;
 }
+#endif
 #endif
 
 unsigned long long nr_context_switches_cpu(int cpu)
@@ -5581,6 +5996,12 @@ void sched_exec(void)
 	struct migration_arg arg;
 	int dest_cpu;
 
+#ifdef CONFIG_LKL_SMP
+	/* Endpoint placement follows execution tokens, not exec balancing. */
+	if (test_tsk_thread_flag(p, TIF_HOST_THREAD))
+		return;
+#endif
+
 	scoped_guard (raw_spinlock_irqsave, &p->pi_lock) {
 		dest_cpu = p->sched_class->select_task_rq(p, task_cpu(p), WF_EXEC);
 		if (dest_cpu == smp_processor_id())
@@ -5595,6 +6016,7 @@ void sched_exec(void)
 }
 
 #endif
+#line 5904
 
 DEFINE_PER_CPU(struct kernel_stat, kstat);
 DEFINE_PER_CPU(struct kernel_cpustat, kernel_cpustat);
@@ -5629,6 +6051,15 @@ unsigned long long task_sched_runtime(struct task_struct *p)
 	struct rq_flags rf;
 	struct rq *rq;
 	u64 ns;
+
+#ifdef CONFIG_LKL_SMP
+	if (p == current && lkl_thread_detached_task(raw_smp_processor_id()) == p) {
+		lkl_thread_charge_detached(p);
+		lkl_flush_native_time(p);
+		return p->se.sum_exec_runtime;
+	}
+#endif
+#line 5938
 
 #if defined(CONFIG_64BIT) && defined(CONFIG_SMP)
 	/*
@@ -6681,7 +7112,12 @@ pick_next_task(struct rq *rq, struct task_struct *prev, struct rq_flags *rf)
  * WARNING: must be called with preemption disabled!
  */
 /* Bind profiling (core profiler, lkl_cpu_prof_configure bit 3): the stamps of the schedule() a bind runs through, read by switch_to_host_task() right after it. */
+#ifdef CONFIG_LKL_SMP
+u64 lkl_bindprof_t[NR_CPUS][2];
+#define lkl_bindprof_stamp(cpu, i) lkl_bindprof_t[cpu][i]
+#else
 u64 lkl_bindprof_t[2];
+#endif
 bool lkl_bindprof_on;
 
 static void __sched notrace __schedule(int sched_mode)
@@ -6702,8 +7138,15 @@ static void __sched notrace __schedule(int sched_mode)
 	cpu = smp_processor_id();
 	rq = cpu_rq(cpu);
 	prev = rq->curr;
+#ifdef CONFIG_LKL_SMP
+	if (unlikely(!lkl_thread_schedule_allowed(prev)))
+		return;
+	if (unlikely(READ_ONCE(lkl_bindprof_on)))
+		lkl_bindprof_stamp(cpu, 0) = lkl_cpu_acct_tsc();
+#else
 	if (unlikely(READ_ONCE(lkl_bindprof_on)))
 		lkl_bindprof_t[0] = lkl_cpu_acct_tsc();
+#endif
 
 	schedule_debug(prev, preempt);
 
@@ -6748,6 +7191,18 @@ static void __sched notrace __schedule(int sched_mode)
 	 * that we form a control dependency vs deactivate_task() below.
 	 */
 	prev_state = READ_ONCE(prev->__state);
+#ifdef CONFIG_LKL_SMP
+	if (test_tsk_thread_flag(prev, TIF_SCHED_JB) &&
+	    test_tsk_thread_flag(prev, TIF_LKL_PARK_PENDING)) {
+		clear_tsk_thread_flag(prev, TIF_LKL_PARK_PENDING);
+		block_task(rq, prev, DEQUEUE_NOCLOCK | DEQUEUE_SPECIAL);
+		prev->se.exec_start = LKL_PARKED_EXEC_START;
+		lkl_sched_mark_parked(rq, prev);
+		prev->sched_contributes_to_load = false;
+		WRITE_ONCE(prev->__state, TASK_RUNNING);
+		block = true;
+	} else
+#endif
 	if (sched_mode == SM_IDLE) {
 		/* SCX must consult the BPF scheduler to tell if rq is empty */
 		if (!rq->nr_running && !scx_enabled()) {
@@ -6786,8 +7241,13 @@ static void __sched notrace __schedule(int sched_mode)
 	}
 
 	next = pick_next_task(rq, prev, &rf);
+#ifdef CONFIG_LKL_SMP
+	if (unlikely(READ_ONCE(lkl_bindprof_on)))
+		lkl_bindprof_stamp(cpu, 1) = lkl_cpu_acct_tsc();
+#else
 	if (unlikely(READ_ONCE(lkl_bindprof_on)))
 		lkl_bindprof_t[1] = lkl_cpu_acct_tsc();
+#endif
 picked:
 	clear_tsk_need_resched(prev);
 	clear_preempt_need_resched();
@@ -6855,6 +7315,11 @@ picked:
 
 void __noreturn do_task_dead(void)
 {
+#ifdef CONFIG_LKL_SMP
+	if (READ_ONCE(current->thread.ext_user_parked))
+		lkl_thread_attach(LKL_HOST_BIND_EXIT);
+#endif
+#line 7182
 	/* Causes final put_task_struct in finish_task_switch(): */
 	set_special_state(TASK_DEAD);
 
@@ -6958,6 +7423,68 @@ static __always_inline void lkl_note_sleep_site(struct task_struct *tsk)
 	}
 }
 
+#ifdef CONFIG_LKL_SMP
+/* False only when there is no outer token to drop or this is terminal. */
+static bool lkl_try_direct_block(struct task_struct *p)
+{
+	struct rq_flags rf;
+	struct rq *rq;
+	unsigned int state;
+	int pinned_cpu;
+
+	if (!lkl_cpu_can_block())
+		return false;
+
+	/* Run callbacks before the pi_lock state recheck, never after commit. */
+	lkl_cpu_poll_irqs();
+	if (local_softirq_pending())
+		do_softirq();
+
+	local_irq_disable();
+	/* Tree RCU can wake a kthread and take an rq lock. */
+	rcu_note_context_switch(false);
+	raw_spin_lock(&p->pi_lock);
+	state = READ_ONCE(p->__state);
+	if (state == TASK_DEAD || state == TASK_RUNNING ||
+	    signal_pending_state(state, p)) {
+		if (state != TASK_DEAD)
+			WRITE_ONCE(p->__state, TASK_RUNNING);
+		raw_spin_unlock(&p->pi_lock);
+		local_irq_enable();
+		return state != TASK_DEAD;
+	}
+
+	rq = __task_rq_lock(p, &rf);
+	p->sched_contributes_to_load = (state & TASK_UNINTERRUPTIBLE) &&
+		!(state & (TASK_NOLOAD | TASK_FROZEN));
+	lkl_sched_unpark(p);
+	__block_task(rq, p);
+#ifdef CONFIG_PSI
+	if (!static_branch_likely(&psi_disabled)) {
+		int psi = (p->in_memstall ? TSK_MEMSTALL : 0) |
+			  (p->in_iowait ? TSK_IOWAIT : 0);
+
+		if (psi)
+			psi_task_change(p, 0, psi);
+	}
+#endif
+	p->nvcsw++;
+	pinned_cpu = is_migration_disabled(p) ? cpu_of(rq) : -1;
+	p->thread.ext_direct_blocked = true;
+	lkl_thread_clear_detached(cpu_of(rq));
+	lkl_flush_native_time_locked(p);
+	smp_store_release(&p->on_cpu, 0);
+	__task_rq_unlock(rq, &rf);
+	raw_spin_unlock(&p->pi_lock);
+
+	/* Wake only posts the semaphore; it never installs a second token.
+	 * Leave IRQs disabled through the host-only transition to no owner.
+	 */
+	lkl_thread_wait_blocked(p, pinned_cpu);
+	return true;
+}
+#endif
+#line 7285
 asmlinkage __visible void __sched schedule(void)
 {
 	struct task_struct *tsk = current;
@@ -6970,6 +7497,26 @@ asmlinkage __visible void __sched schedule(void)
 
 	if (!task_is_running(tsk))
 		sched_submit_work(tsk);
+#ifdef CONFIG_LKL_SMP
+	if (READ_ONCE(tsk->thread.ext_user_parked)) {
+		if (task_is_running(tsk)) {
+			if (!lkl_sched_needs_pass()) {
+				clear_tsk_need_resched(tsk);
+				clear_preempt_need_resched();
+				lkl_cpu_yield_detached(tsk);
+				return;
+			}
+			lkl_thread_attach(LKL_HOST_BIND_KERNEL_WORK);
+		} else {
+			if (lkl_try_direct_block(tsk)) {
+				sched_update_worker(tsk);
+				return;
+			}
+			lkl_thread_attach(LKL_HOST_BIND_SLEEP);
+		}
+	}
+#endif
+#line 7297
 	__schedule_loop(SM_NONE);
 	sched_update_worker(tsk);
 }
@@ -7403,6 +7950,7 @@ int __sched __cond_resched(void)
 {
 	/* A deferred tick must be able to raise need_resched in a long loop. */
 	lkl_cpu_poll_irqs();
+#ifndef CONFIG_LKL_SMP
 	if (unlikely(lkl_cpu_courtesy_due())) {
 		/* Let blocked guest syscalls take the lease (patch 0322). */
 		u64 t0 = lkl_cpu_acct_tsc();
@@ -7411,6 +7959,18 @@ int __sched __cond_resched(void)
 		lkl_cpu_courtesy_done(lkl_cpu_acct_tsc() - t0, 1);
 		return 1;
 	}
+#endif
+#ifdef CONFIG_LKL_SMP
+	if (READ_ONCE(current->thread.ext_user_parked)) {
+		clear_tsk_need_resched(current);
+		clear_preempt_need_resched();
+		if (!preempt_count() && lkl_sched_needs_pass()) {
+			lkl_thread_attach(LKL_HOST_BIND_KERNEL_WORK);
+			return 1;
+		}
+	}
+#endif
+#line 7740
 	if (should_resched(0)) {
 		preempt_schedule_common();
 		return 1;

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mutation check of the lkl_host_cpu_hook call sites (PS5 LKL_TARGET_GAME_CORES_ONLY plumbing): the kthread start (core/host/host_thread.c, checked by tests/core_host_ops_host.c test_cpu_hook), the
+"""Mutation check of the lkl_host_cpu_hook call sites (PS5 BOOT affinity): the kthread start (core/host/host_thread.c, checked by tests/core_host_ops_host.c test_cpu_hook), the
 fork child (core/proc/proc_core.c) and the clone thread (core/proc/proc_thread.c), checked by core/proc/test/proc_host.c t_threads.  The unmutated tree is the control and must pass; every mutant must make
 its test fail.  Exit 0 only if the controls pass and every mutant dies; writes build/core-cpu-hook-mutation.json."""
 import json, os, shutil, subprocess, sys, tempfile

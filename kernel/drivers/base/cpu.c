@@ -226,7 +226,7 @@ static ssize_t show_cpus_attr(struct device *dev,
 			      struct device_attribute *attr,
 			      char *buf)
 {
-	return lkl_vcpu_print_range(buf); /* LKL: the virtual CPUs, not container_of(attr)->map (a 1-bit UP mask) */
+	return lkl_vcpu_print_range(buf); /* Report host-facing vCPUs, not the logical Linux CPU mask. */
 }
 
 #define _CPU_ATTR(name, map) \

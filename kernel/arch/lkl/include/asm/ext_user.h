@@ -522,6 +522,11 @@ int lkl_ext_user_register_membarrier_ops(const struct lkl_ext_user_membarrier_op
 struct lkl_ext_user_cpu_ops {
 	unsigned int (*host_cpu)(void);
 	int (*set_affinity)(unsigned long owner, u64 mask);
+#ifdef CONFIG_LKL_SMP
+	/* Snapshot the native numeric TID while the recorded owner is pinned.
+	 * set_affinity then takes that TID (not a host pointer) and may sleep. */
+	unsigned long (*owner_tid)(unsigned long owner);
+#endif
 };
 int lkl_ext_user_register_cpu_ops(const struct lkl_ext_user_cpu_ops *ops);
 

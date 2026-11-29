@@ -64,10 +64,19 @@ bits_set(u64 first_page, u64 n, int val)
     u64 i;
 
     for (i = first_page; i < first_page + n; i++) {
+#if defined(LKL_SMP) && LKL_TARGET_RAM_DONATION
+        const unsigned long mask = 1ul << (i % 64);
+
+        if (val)
+            __atomic_fetch_or(&map_bits[i / 64], mask, __ATOMIC_RELAXED);
+        else
+            __atomic_fetch_and(&map_bits[i / 64], ~mask, __ATOMIC_RELAXED);
+#else
         if (val)
             map_bits[i / 64] |= 1ul << (i % 64);
         else
             map_bits[i / 64] &= ~(1ul << (i % 64));
+#endif
     }
 }
 
@@ -473,10 +482,24 @@ host_op_shmem_mmap(void *addr, unsigned long pg_off, unsigned long size, enum lk
             (unsigned long)va, pg_off, size, (unsigned long)ram_size, ram_mapped, (unsigned long)resv_base, (unsigned long)resv_size);
         return NULL;
     }
+#if defined(LKL_SMP) && LKL_TARGET_RAM_DONATION
+    unsigned pc;
+    int err;
+
+    /* Donated aliases reserve their pages in lkl_target_ram_map(). */
+    pc = 0;
+    if (!ram_donated && lkl_target_pt_claim_kva(va, size, 0, &pc) != 0)
+        return NULL;
+    err = map_frames(va, pg_off / PAGE_SZ, size / PAGE_SZ);
+    lkl_target_pt_drop_kva(pc);
+    if (err != 0)
+        return NULL;
+#else
     if (LKL_TARGET_RAM_DONATION && lkl_target_pt_check_kva(va, size, 0) != 0)
         return NULL;                        /* an alias window of RAM: page-table pages from the same pool */
     if (map_frames(va, pg_off / PAGE_SZ, size / PAGE_SZ) != 0)
         return NULL;
+#endif
     return addr;
 }
 

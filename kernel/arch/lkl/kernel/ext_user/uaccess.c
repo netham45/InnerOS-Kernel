@@ -9,6 +9,7 @@
 #include <linux/pagemap.h>
 #include <linux/pgtable.h>
 #include <linux/sched.h>
+#include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
 #include <linux/swap.h>
 #include <asm/cpu.h>
@@ -33,6 +34,11 @@ struct lkl_ext_user_page {
 	bool atomic;
 	bool locked;	/* mmap_lock is read-held by this mapping (an atomic access may map lockless: uaccess_fair.h) */
 	unsigned long switches;	/* lockless window: nvcsw+nivcsw at the start (canary) */
+#ifdef CONFIG_LKL_SMP
+	spinlock_t *ptl;
+	pte_t *ptep;	/* NULL when ptl protects a PMD leaf. */
+	bool cached;	/* The cache owns the page reference. */
+#endif
 };
 
 /*
@@ -84,8 +90,7 @@ u64 lkl_ext_user_uaccess_guard_rejections(void)
 	return __atomic_load_n(&lkl_raw_pointer_rejections, __ATOMIC_RELAXED);
 }
 
-/* Only the diagnostic kernel counts user-copy chunks. CPU ownership
- * serializes increments with the host's lease-boundary snapshot. */
+/* Only the diagnostic kernel counts user-copy chunks. */
 #if defined(PS5_HOTPATH) && PS5_HOTPATH
 static u64 lkl_uaccess_bytes, lkl_uaccess_pages;
 #endif
@@ -93,8 +98,13 @@ static u64 lkl_uaccess_bytes, lkl_uaccess_pages;
 static inline void lkl_ext_user_count_copy(unsigned long bytes)
 {
 #if defined(PS5_HOTPATH) && PS5_HOTPATH
+#ifdef CONFIG_LKL_SMP
+	__atomic_fetch_add(&lkl_uaccess_bytes, bytes, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&lkl_uaccess_pages, 1, __ATOMIC_RELAXED);
+#else
 	lkl_uaccess_bytes += bytes;
 	lkl_uaccess_pages++;
+#endif
 #else
 	(void)bytes;
 #endif
@@ -105,8 +115,13 @@ int lkl_ext_user_uaccess_profile_snapshot(u64 *bytes, u64 *pages)
 	if (!bytes || !pages)
 		return -EINVAL;
 #if defined(PS5_HOTPATH) && PS5_HOTPATH
+#ifdef CONFIG_LKL_SMP
+	*bytes = __atomic_load_n(&lkl_uaccess_bytes, __ATOMIC_RELAXED);
+	*pages = __atomic_load_n(&lkl_uaccess_pages, __ATOMIC_RELAXED);
+#else
 	*bytes = READ_ONCE(lkl_uaccess_bytes);
 	*pages = READ_ONCE(lkl_uaccess_pages);
+#endif
 	return 0;
 #else
 	*bytes = *pages = 0;
@@ -167,6 +182,96 @@ static bool lkl_ext_user_vma_allows(const struct vm_area_struct *vma,
 		       vma->vm_flags & (VM_READ | VM_WRITE | VM_EXEC);	/* x86: any accessible page is readable */
 }
 
+#ifdef CONFIG_LKL_SMP
+static pmd_t *lkl_ext_user_find_pmd(struct mm_struct *mm, unsigned long address)
+{
+	pgd_t *pgd = pgd_offset(mm, address);
+	p4d_t *p4d;
+	pud_t *pud;
+	pmd_t *pmd;
+	pmd_t entry;
+
+	if (pgd_none(*pgd) || pgd_bad(*pgd))
+		return NULL;
+	p4d = p4d_offset(pgd, address);
+	if (p4d_none(*p4d) || p4d_bad(*p4d))
+		return NULL;
+	pud = pud_offset(p4d, address);
+	if (pud_none(*pud) || pud_bad(*pud) || !pud_present(*pud))
+		return NULL;
+	pmd = pmd_offset(pud, address);
+	entry = READ_ONCE(*pmd);
+	return pmd_none(entry) || pmd_bad(entry) || !pmd_present(entry) ?
+		NULL : pmd;
+}
+
+/* SMP keeps the PTL only over the non-sleeping byte access, not over
+ * faulting, host window lookup, or dirty accounting. mmap_read_lock alone
+ * would not exclude reclaim or fault-driven PTE changes. */
+static void lkl_ext_user_walk_unlock(struct lkl_ext_user_page *mapped,
+				    pte_t *ptep, spinlock_t *ptl, bool retain)
+{
+	if (retain) {
+		mapped->ptl = ptl;
+		mapped->ptep = ptep;
+		return;
+	}
+	if (ptep)
+		pte_unmap_unlock(ptep, ptl);
+	else
+		spin_unlock(ptl);
+}
+
+static void lkl_ext_user_unlock_ptl(struct lkl_ext_user_page *mapped)
+{
+	lkl_ext_user_walk_unlock(mapped, mapped->ptep, mapped->ptl, false);
+}
+
+/* Called with mmap_lock read-held. On success, leave PTL held through the
+ * access. A zero generation means a freshly resolved PFN window, not a
+ * cache hit. Recheck the PFN and permissions even with a matching stamp. */
+static bool lkl_ext_user_revalidate(struct mm_struct *mm, unsigned long address,
+				    bool write, unsigned long pfn, u64 generation,
+				    struct lkl_ext_user_page *mapped)
+{
+	pmd_t *pmd = lkl_ext_user_find_pmd(mm, address);
+	spinlock_t *ptl;
+	pte_t *ptep;
+	pte_t pte;
+	bool valid;
+
+	if (!pmd)
+		return false;
+#ifdef CONFIG_LKL_EXT_USER_THP
+	if (pmd_trans_huge(READ_ONCE(*pmd))) {
+		pmd_t entry;
+
+		ptl = pmd_lock(mm, pmd);
+		entry = *pmd;
+		valid = generation && pmd_trans_huge(entry) &&
+			(pmd_val(entry) & _PAGE_PRESENT) &&
+			!(pmd_val(entry) & _PAGE_PMD_INVALID) &&
+			pmd_read(entry) && (!write || pmd_write(entry)) &&
+			pmd_pfn(entry) + ((address & ~PMD_MASK) >> PAGE_SHIFT) == pfn &&
+			lkl_ext_user_uaccess_generation(mm) == generation;
+		lkl_ext_user_walk_unlock(mapped, NULL, ptl, valid);
+		return valid;
+	}
+	if (pmd_leaf(READ_ONCE(*pmd)))
+		return false;
+#endif
+	ptep = pte_offset_map_lock(mm, pmd, address, &ptl);
+	if (!ptep)
+		return false;
+	pte = ptep_get(ptep);
+	valid = pte_present(pte) && pte_read(pte) && (!write || pte_write(pte)) &&
+		pte_pfn(pte) == pfn &&
+		(!generation || lkl_ext_user_uaccess_generation(mm) == generation);
+	lkl_ext_user_walk_unlock(mapped, ptep, ptl, valid);
+	return valid;
+}
+#endif
+
 static struct page *lkl_ext_user_walk_page(struct mm_struct *mm,
 					   struct vm_area_struct *vma,
 					   unsigned long address,
@@ -176,13 +281,21 @@ static struct page *lkl_ext_user_walk_page(struct mm_struct *mm,
 {
 	spinlock_t *ptl;
 	struct page *page = NULL;
+#ifdef CONFIG_LKL_SMP
+	pmd_t *pmd = lkl_ext_user_find_pmd(mm, address);
+#else
 	pgd_t *pgd;
 	p4d_t *p4d;
 	pud_t *pud;
 	pmd_t *pmd;
+#endif
 	pte_t *ptep;
 	pte_t pte;
 
+#ifdef CONFIG_LKL_SMP
+	if (!pmd)
+		return NULL;
+#else
 	pgd = pgd_offset(mm, address);
 	if (pgd_none(*pgd) || pgd_bad(*pgd))
 		return NULL;
@@ -195,9 +308,14 @@ static struct page *lkl_ext_user_walk_page(struct mm_struct *mm,
 	pmd = pmd_offset(pud, address);
 	if (pmd_none(*pmd) || pmd_bad(*pmd) || !pmd_present(*pmd))
 		return NULL;
+#endif
 
 #ifdef CONFIG_LKL_EXT_USER_THP
+#ifdef CONFIG_LKL_SMP
+	if (pmd_trans_huge(READ_ONCE(*pmd))) {
+#else
 	if (pmd_trans_huge(*pmd)) {
+#endif
 		ptl = pmd_lock(mm, pmd);
 		if (pmd_trans_huge(*pmd) &&
 		    (pmd_val(*pmd) & _PAGE_PRESENT) &&
@@ -220,11 +338,19 @@ static struct page *lkl_ext_user_walk_page(struct mm_struct *mm,
 				get_page(page);
 			}
 		}
+#ifdef CONFIG_LKL_SMP
+		lkl_ext_user_walk_unlock(mapped, NULL, ptl, page != NULL);
+#else
 		spin_unlock(ptl);
+#endif
 		return page;
 	}
 	/* A non-THP leaf must never become a PTE-table pointer. */
+#ifdef CONFIG_LKL_SMP
+	if (pmd_leaf(READ_ONCE(*pmd)))
+#else
 	if (pmd_leaf(*pmd))
+#endif
 		return NULL;
 #endif
 
@@ -260,13 +386,26 @@ static struct page *lkl_ext_user_walk_page(struct mm_struct *mm,
 				update_mmu_cache(vma, address, ptep);
 		}
 	}
+#ifdef CONFIG_LKL_SMP
+	lkl_ext_user_walk_unlock(mapped, ptep, ptl,
+				 page || (mapped->pin.owner &&
+					  mapped->pin.owner != LKL_WINDOW_PIN));
+#else
 	pte_unmap_unlock(ptep, ptl);
+#endif
 	return page;
 }
 
 /* After the PTE walk, outside the page-table lock: a blob page gets its kernel address from the core.  False: the access fails with -EFAULT and nothing is held. */
+#ifdef CONFIG_LKL_SMP
+static bool lkl_ext_user_window_resolve(struct mm_struct *mm,
+					unsigned long address,
+					struct lkl_ext_user_page *mapped,
+					bool write, bool atomic)
+#else
 static bool lkl_ext_user_window_resolve(struct lkl_ext_user_page *mapped,
 					bool write, bool atomic)
+#endif
 {
 	if (mapped->pin.owner != LKL_WINDOW_PIN)
 		return true;
@@ -277,15 +416,19 @@ static bool lkl_ext_user_window_resolve(struct lkl_ext_user_page *mapped,
 		mapped->address = NULL;
 		return false;
 	}
+#ifdef CONFIG_LKL_SMP
+	/* The host lookup can sleep. A concurrent zap may have replaced the
+	 * PTE despite mmap_read_lock, so validate again before using its PFN. */
+	if (!lkl_ext_user_revalidate(mm, address, write, mapped->window_pfn,
+				     0, mapped))
+		return false;
+#endif
 	mapped->pin.owner = LKL_WINDOW_PIN;
 	return true;
 }
 
-/*
- * Return a stable kernel mapping while holding mmap_lock.  The page reference
- * protects the physical page and mmap_lock keeps the PTE associated with this
- * user address for the duration of the transfer.
- */
+/* A successful map keeps mmap_lock (except for the UP atomic workaround).
+ * SMP also retains the final PTL until the bytes have been transferred. */
 static int __lkl_ext_user_map_page(struct mm_struct *mm, unsigned long address,
 				 bool write, bool execute, bool fault, bool atomic,
 				 bool copy, struct lkl_ext_user_page *mapped)
@@ -301,6 +444,9 @@ static int __lkl_ext_user_map_page(struct mm_struct *mm, unsigned long address,
 	if (!lkl_ext_user_range_ok(mm, address, 1))
 		return -EFAULT;
 
+#ifdef CONFIG_LKL_SMP
+	mapped->cached = false;
+#endif
 	if (atomic) {
 		if (lkl_ext_user_atomic_lock(mm, &locked, &switches))
 			return -EFAULT;
@@ -329,7 +475,11 @@ retry_pin:
 		blocked = false;
 		goto retry_pin;
 	}
+#ifdef CONFIG_LKL_SMP
+	if (!lkl_ext_user_window_resolve(mm, address, mapped, write, atomic))
+#else
 	if (!lkl_ext_user_window_resolve(mapped, write, atomic))
+#endif
 		goto error;
 	if (!page && !mapped->pin.owner && fault) {
 		if (write)
@@ -365,7 +515,11 @@ retry_fault:
 			blocked = false;
 			goto retry_pin;
 		}
+#ifdef CONFIG_LKL_SMP
+		if (!lkl_ext_user_window_resolve(mm, address, mapped, write, atomic))
+#else
 		if (!lkl_ext_user_window_resolve(mapped, write, atomic))
+#endif
 			goto error;
 	}
 	if (!page && !mapped->pin.owner)
@@ -379,6 +533,9 @@ retry_fault:
 	mapped->locked = locked;
 	mapped->switches = switches;
 	if (!mapped->address) {
+#ifdef CONFIG_LKL_SMP
+		lkl_ext_user_unlock_ptl(mapped);
+#endif
 		if (page)
 			put_page(page);
 		else
@@ -414,8 +571,10 @@ static int lkl_ext_user_map_page(struct mm_struct *mm, unsigned long address,
 	int ret = __lkl_ext_user_map_page(mm, address, write, execute, fault,
 					  atomic, copy, mapped);
 
+#ifndef CONFIG_LKL_SMP
 	if (ret && atomic && mm)
 		lkl_ext_user_note_atomic_miss(&current->thread.ext_user_atomic_miss_mm, mm);
+#endif
 	return ret;
 }
 
@@ -427,6 +586,13 @@ static void lkl_ext_user_atomic_miss_barrier(struct mm_struct *mm)
 static void lkl_ext_user_unmap_page(struct lkl_ext_user_page *mapped,
 				    bool wrote)
 {
+#ifdef CONFIG_LKL_SMP
+	if (!mapped->pin.owner)
+		kunmap_local(mapped->address);
+	lkl_ext_user_unlock_ptl(mapped);
+	if (mapped->cached)
+		goto unlock_mmap;
+#endif
 	if (mapped->pin.owner) {
 		/* Window pages have no struct page and must never enter the cache. */
 		if (mapped->pin.owner == LKL_WINDOW_PIN)
@@ -434,7 +600,9 @@ static void lkl_ext_user_unmap_page(struct lkl_ext_user_page *mapped,
 		else
 			lkl_hostshm_user_unpin(&mapped->pin);
 	} else {
+#ifndef CONFIG_LKL_SMP
 		kunmap_local(mapped->address);
+#endif
 		/*
 		 * Inatomic callers hold futex locks and cannot call filesystem/LRU
 		 * callbacks.  Their writable PTE is already dirty, like native CPUs.
@@ -447,12 +615,89 @@ static void lkl_ext_user_unmap_page(struct lkl_ext_user_page *mapped,
 		}
 		put_page(mapped->page);
 	}
+#ifdef CONFIG_LKL_SMP
+unlock_mmap:
+#endif
 	lkl_ext_user_atomic_unlock(mapped->mm, mapped->locked, mapped->switches);
 }
 
-/* One LKL CPU can execute external uaccess at a time. The entry/exit reset
- * bounds this mapping to one task and one stop; notifier generation detects
- * PTE replacement even while the page reference itself remains valid. */
+#ifdef CONFIG_LKL_SMP
+/* The reference is task-owned across sleeps. Entry/exit resets bound the
+ * cache lifetime while the mm generation invalidates an obsolete mapping. */
+void lkl_ext_user_uaccess_reset(void)
+{
+	struct lkl_uaccess_cache *cache = &current->thread.ext_user_uaccess_cache;
+	struct page *page = cache->page;
+	bool dirty = cache->dirty;
+
+	if (!page)
+		return;
+	memset(cache, 0, sizeof(*cache));
+	if (dirty)
+		set_page_dirty_lock(page);
+	else
+		mark_page_accessed(page);
+	put_page(page);
+}
+
+static void *lkl_ext_user_cached_address(struct mm_struct *mm,
+					unsigned long address, bool write,
+					struct lkl_ext_user_page *mapped)
+{
+	struct lkl_uaccess_cache *cache = &current->thread.ext_user_uaccess_cache;
+	bool enabled = lkl_uaccess_cache_enabled();
+	u64 generation;
+
+	mapped->pin.owner = NULL;
+	mapped->page = NULL;
+	/* A retry loop around a failing access must not outlive a DEAD core. */
+	lkl_cpu_dead_check();
+	lkl_ext_user_atomic_miss_barrier(mm);
+	if (enabled && cache->page && cache->mm == mm &&
+	    cache->mm_id == lkl_ext_user_mm_identity_cpu_held(mm) &&
+	    cache->base == (address & PAGE_MASK) &&
+	    (!write || cache->writable)) {
+		mmap_read_lock(mm);
+		generation = lkl_ext_user_uaccess_generation(mm);
+		if (cache->generation == generation &&
+		    lkl_ext_user_revalidate(mm, address, write,
+					     page_to_pfn(cache->page), generation,
+					     mapped)) {
+			cache->dirty |= write;
+			mapped->mm = mm;
+			mapped->page = cache->page;
+			mapped->address = kmap_local_page(cache->page);
+			mapped->atomic = false;
+			mapped->locked = true;
+			mapped->switches = 0;
+			mapped->cached = true;
+			return (char *)mapped->address + offset_in_page(address);
+		}
+		mmap_read_unlock(mm);
+	}
+	lkl_ext_user_uaccess_reset();
+	if (lkl_ext_user_map_page(mm, address, write, false, true, false,
+				  true, mapped))
+		return NULL;
+	/* Pin lifetime is this one copy chunk; never put a PFN window in the cache. */
+	if (mapped->pin.owner)
+		return (char *)mapped->address + offset_in_page(address);
+	if (!enabled)
+		return (char *)mapped->address + offset_in_page(address);
+	generation = lkl_ext_user_uaccess_generation(mm);
+	cache->mm_id = lkl_ext_user_mm_identity_cpu_held(mm);
+	mapped->cached = true;
+	cache->mm = mm;
+	cache->page = mapped->page;
+	cache->base = address & PAGE_MASK;
+	cache->generation = generation;
+	cache->writable = write;
+	cache->dirty = write;
+	return (char *)mapped->address + offset_in_page(address);
+}
+#else
+/* The UP lease serializes each copy chunk. The task key prevents using
+ * another task's entry if the lease was passed while this task slept. */
 static struct {
 	struct task_struct *task;
 	struct mm_struct *mm;
@@ -491,7 +736,7 @@ static void *lkl_ext_user_cached_address(struct mm_struct *mm,
 
 	mapped->pin.owner = NULL;
 	mapped->page = NULL;
-	lkl_cpu_dead_check();	/* a retry loop around a failing access (futex_wait_setup) must not outlive a DEAD core */
+	lkl_cpu_dead_check();	/* a futex retry loop must not outlive a DEAD core */
 	lkl_ext_user_atomic_miss_barrier(mm);
 	generation = lkl_ext_user_uaccess_generation(mm);
 	if (lkl_uaccess_cache_enabled() && lkl_uaccess_cache.page &&
@@ -507,7 +752,7 @@ retry:
 	if (lkl_ext_user_map_page(mm, address, write, false, true, false,
 				  true, mapped))
 		return NULL;
-	/* Pin lifetime is this one copy chunk; never put a PFN window in the cache. */
+	/* Pin lifetime is this one copy chunk; never cache a PFN window. */
 	if (mapped->pin.owner)
 		return (char *)mapped->address + offset_in_page(address);
 	generation = lkl_ext_user_uaccess_generation(mm);
@@ -532,6 +777,14 @@ retry:
 	mapped->page = NULL;	/* cache now owns this struct page */
 	return (char *)kaddr + offset_in_page(address);
 }
+#endif
+
+#ifdef CONFIG_LKL_SMP
+static void lkl_ext_user_unmap_cached(struct lkl_ext_user_page *mapped, bool wrote)
+{
+	lkl_ext_user_unmap_page(mapped, wrote);
+}
+#endif
 
 /* Returns a mapped contiguous prefix ending at a page boundary. */
 static void *lkl_ext_user_cached_chunk(struct mm_struct *mm,
@@ -574,14 +827,23 @@ long lkl_ext_user_strncpy_from_user(char *dst, const char __user *src,
 			unsigned long length = end - mapped;
 
 			memcpy(dst + done, mapped, length + 1);
+#ifdef CONFIG_LKL_SMP
+			lkl_ext_user_unmap_cached(&page, false);
+			lkl_ext_user_count_copy(length + 1);
+#else
 			lkl_ext_user_count_copy(length + 1);
 			if (page.pin.owner)
 				lkl_ext_user_unmap_page(&page, false);
+#endif
 			return done + length;
 		}
 		memcpy(dst + done, mapped, chunk);
+#ifdef CONFIG_LKL_SMP
+		lkl_ext_user_unmap_cached(&page, false);
+#else
 		if (page.pin.owner)
 			lkl_ext_user_unmap_page(&page, false);
+#endif
 		lkl_ext_user_count_copy(chunk);
 		cursor += chunk;
 		done += chunk;
@@ -612,13 +874,21 @@ long lkl_ext_user_strnlen_user(const char __user *src, long count)
 		if (end) {
 			unsigned long length = end - mapped + 1;
 
+#ifdef CONFIG_LKL_SMP
+			lkl_ext_user_unmap_cached(&page, false);
+#else
 			if (page.pin.owner)
 				lkl_ext_user_unmap_page(&page, false);
+#endif
 			lkl_ext_user_count_copy(length);
 			return done + length;
 		}
+#ifdef CONFIG_LKL_SMP
+		lkl_ext_user_unmap_cached(&page, false);
+#else
 		if (page.pin.owner)
 			lkl_ext_user_unmap_page(&page, false);
+#endif
 		lkl_ext_user_count_copy(chunk);
 		cursor += chunk;
 		done += chunk;
@@ -647,8 +917,12 @@ lkl_ext_user_copy_from_mm(struct mm_struct *mm, void *to,
 			if (!source)
 				break;
 			memcpy(to, source, chunk);
+#ifdef CONFIG_LKL_SMP
+			lkl_ext_user_unmap_cached(&mapped, false);
+#else
 			if (mapped.pin.owner)
 				lkl_ext_user_unmap_page(&mapped, false);
+#endif
 		} else {
 			if (lkl_ext_user_map_page(mm, from, false, false,
 						  !atomic, atomic, true, &mapped))
@@ -755,15 +1029,24 @@ lkl_ext_user_copy_to_mm(struct mm_struct *mm, unsigned long to,
 		unsigned long offset = offset_in_page(to);
 		unsigned long chunk = min(left, PAGE_SIZE - offset);
 
+#ifdef CONFIG_LKL_SMP
+		if (lkl_ext_user_active() && !atomic &&
+		    (!IS_ENABLED(CONFIG_LKL_SMP) || mm == current->mm)) {
+#else
 		if (lkl_ext_user_active() && !atomic) {
+#endif
 			void *destination =
 				lkl_ext_user_cached_address(mm, to, true, &mapped);
 
 			if (!destination)
 				break;
 			memcpy(destination, from, chunk);
+#ifdef CONFIG_LKL_SMP
+			lkl_ext_user_unmap_cached(&mapped, true);
+#else
 			if (mapped.pin.owner)
 				lkl_ext_user_unmap_page(&mapped, true);
+#endif
 		} else {
 			if (lkl_ext_user_map_page(mm, to, true, false, !atomic,
 						  atomic, true, &mapped))
@@ -783,9 +1066,27 @@ int lkl_ext_user_write_task(struct task_struct *task, unsigned long address,
 			    const void *from, unsigned long size)
 {
 	struct mm_struct *mm;
+#ifdef CONFIG_LKL_SMP
+	int ret;
+#endif
 
 	if (!task || (!from && size))
 		return -EFAULT;
+#ifdef CONFIG_LKL_SMP
+	mm = get_task_mm(task);
+	if (!mm)
+		return -EFAULT;
+	if (!lkl_ext_user_range_ok(mm, address, size))
+		ret = -EFAULT;
+	else if (!size)
+		ret = 0;
+	else if (!lkl_ext_user_mm_managed(mm))
+		ret = -EOPNOTSUPP;
+	else
+		ret = lkl_ext_user_copy_to_mm(mm, address, from, size) ? -EFAULT : 0;
+	mmput(mm);
+	return ret;
+#else
 	mm = task->mm;
 	if (!lkl_ext_user_range_ok(mm, address, size))
 		return -EFAULT;
@@ -795,6 +1096,7 @@ int lkl_ext_user_write_task(struct task_struct *task, unsigned long address,
 		return -EOPNOTSUPP;
 	return lkl_ext_user_copy_to_mm(mm, address, from, size) ?
 		-EFAULT : 0;
+#endif
 }
 
 unsigned long raw_copy_from_user(void *to, const void __user *from,
@@ -846,8 +1148,12 @@ static unsigned long lkl_ext_user_clear_mm(struct mm_struct *mm,
 			if (!destination)
 				break;
 			memset(destination, 0, chunk);
+#ifdef CONFIG_LKL_SMP
+			lkl_ext_user_unmap_cached(&mapped, true);
+#else
 			if (mapped.pin.owner)
 				lkl_ext_user_unmap_page(&mapped, true);
+#endif
 		} else {
 			if (lkl_ext_user_map_page(mm, address, true, false,
 						  !atomic, atomic, true, &mapped))

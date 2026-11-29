@@ -44,6 +44,15 @@ struct lkl_cpu_acct_snapshot {
 	u64 mm_teardown_count, mm_teardown_tsc;
 };
 
+#ifdef CONFIG_LKL_SMP
+/* Layout is core/include/lkl_core_abi.h's struct lkl_snap_lease_cpu_acct. */
+struct lkl_cpu_token_acct {
+	u64 gets, holds, held_tsc, waits, wait_tsc;
+	u64 rq_switch_count, rq_switch_tsc, rq_switch_max_tsc;
+};
+int lkl_cpu_token_acct_snapshot(unsigned int cpu, struct lkl_cpu_token_acct *out);
+#endif
+
 /* Layout is tools/lkl/include/lkl_ext_user.h's struct lkl_ext_acct_stamps. */
 struct lkl_ext_acct_stamps {
 	u64 enter_tsc, acquired_tsc, released_tsc;
@@ -87,6 +96,8 @@ void lkl_cpu_acct_hint(enum lkl_cpu_acct_hold_kind kind);
  */
 u64 lkl_cpu_acct_acquired_tsc(void);
 u64 lkl_cpu_acct_handoff_tsc(void);
+/* Called by the incoming thread just after dropping the inherited rq lock. */
+void lkl_cpu_acct_switch_window(u64 tsc);
 /* Add one finished lifecycle interval (caller runs Linux code). */
 void lkl_cpu_acct_life_add(enum lkl_cpu_acct_life which, u64 cycles);
 
@@ -345,9 +356,15 @@ void lkl_wq_acct_enable(int on);
 int lkl_wq_acct_snapshot(struct lkl_wq_acct *out);
 void lkl_cpu_prof_configure(unsigned int flags);
 void lkl_cpu_sample_configure(unsigned long text_lo, unsigned long text_hi);
+#if defined(CONFIG_LKL_SMP) && defined(LKL_PS5_TOKEN_SAMPLER)
+bool lkl_cpu_sample_request_cpu(unsigned int nr, unsigned long owner);
+void lkl_cpu_sample_missed_cpu(unsigned int nr);
+int lkl_cpu_samples_snapshot_cpu(unsigned int nr, u64 seen, struct lkl_cpu_samples *out);
+#else
 bool lkl_cpu_sample_request(void);
 void lkl_cpu_sample_missed(void);
 int lkl_cpu_samples_snapshot(struct lkl_cpu_samples *out);
+#endif
 
 /*
  * Lease hold duration histogram per hold kind: bucket b counts holds whose
@@ -455,7 +472,7 @@ enum lkl_cpu_acct_phase {
 	LKL_CPU_ACCT_PH_TIMER_SET,	/* clockevent set_next_event: host
 					 * timer_set_oneshot (aux: delta ns >> 10) */
 	LKL_CPU_ACCT_PH_TIMER_SHUTDOWN,	/* clockevent shutdown (timer_free) */
-	LKL_CPU_ACCT_PH_RESERVED_56,
+	LKL_CPU_ACCT_PH_RQ_SWITCH_WINDOW, /* sum and max: sem_up(next) -> rq unlock */
 	LKL_CPU_ACCT_PH_RESERVED_57,
 	
 	LKL_CPU_ACCT_PH_ANON_PREP,	/* vmf_anon_prepare (anon_vma) */
@@ -833,6 +850,8 @@ struct lkl_cpu_lease_peek {
 	 */
 	u64 hostop_ph, hostop_ip, hostop_a, hostop_b, hostop_ms;
 };
+/* cpu == -1: representative holder and aggregate queue/count/IRQ fields. */
+int lkl_cpu_lease_peek_cpu(int cpu, struct lkl_cpu_lease_peek *out);
 int lkl_cpu_lease_peek(struct lkl_cpu_lease_peek *out);
 void lkl_cpu_hostop_begin(unsigned int ph, unsigned long ip);
 void lkl_cpu_hostop_end(void);

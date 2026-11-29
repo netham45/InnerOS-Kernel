@@ -610,8 +610,12 @@ void lkl_vec_sleep_interrupted(void) { __atomic_add_fetch(&mock_interrupted_call
 /* The kernel's CPU-quiesce hooks that host_dead.c calls (the kernel lease is not part of these host tests): Linux is never running.
  * tests/core_host_ops_host.c models them itself (HOST_MOCK_OWN_CPU_HOOKS). */
 #ifndef HOST_MOCK_OWN_CPU_HOOKS
-unsigned long lkl_cpu_lease_owner(void) { return 0; }
+_Bool lkl_cpu_held_by_self(void) { return 0; }
 int lkl_cpu_quiesce_try(void) { return 0; }
+#ifdef LKL_SMP
+int lkl_cpu_quiesce_confirm(void) { return 0; }
+void lkl_cpu_dead_release(void) { }
+#endif
 void lkl_cpu_quiesce_arm(void (*notify)(void)) { (void)notify; }
 void lkl_cpu_dead_mark(void (*unwind)(void)) { (void)unwind; }
 void lkl_cpu_dead_clear(void) { }

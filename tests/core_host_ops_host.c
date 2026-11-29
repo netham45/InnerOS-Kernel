@@ -65,6 +65,18 @@ unsigned int host_nkthread(void);               /* core/host/host_thread.c (u32 
 
 static struct lkl_host_operations *ops = &lkl_core_host_ops;
 
+#ifdef LKL_SMP
+/* Kernel side of the host-ops registration boundary in this host-only harness. */
+int lkl_register_smp_host_ops(const struct lkl_smp_host_operations *smp_ops, unsigned long size)
+{
+    if (size != sizeof(*smp_ops) || smp_ops->version != LKL_SMP_HOST_OPS_VERSION ||
+        !smp_ops->thread_cur_slot || !smp_ops->mutex_trylock ||
+        !smp_ops->sem_down_cleanup || !smp_ops->thread_yield)
+        return -EINVAL;
+    return 0;
+}
+#endif
+
 static int ints_eq(void *p) { return __atomic_load_n((int *)p, __ATOMIC_SEQ_CST); }
 static int pred_nkthread_1(void *p)
 {
@@ -712,7 +724,7 @@ static void test_random_bytes(void)
 
 static void one_cpu_body(void *p) { (void)p; }
 
-/* LKL_TARGET_GAME_CORES_ONLY plumbing (lkl_host_cpu_hook, core/host/lkl_host.h): the hook is called once for every LKL kthread, first thing it runs, on the thread itself (the anchor "lkl-irq", every
+/* PS5 BOOT affinity (lkl_host_cpu_hook, core/host/lkl_host.h): the hook is called once for every LKL kthread, first thing it runs, on the thread itself (the anchor "lkl-irq", every
  * thread_create "lkl-task"), before the body; default NULL calls nothing; fini clears it (a target re-installs it at the next INIT). */
 static int cpu_hook_n, cpu_hook_irq, cpu_hook_task, cpu_hook_bad, cpu_hook_body_first;
 static void *cpu_hook_tds[8];
@@ -1555,19 +1567,44 @@ static void test_join_release_race(void)
     lkl_host_dead_clear();
 }
 
-static unsigned long mock_lease_owner, quiet_self;
-static int mock_lease_held;
+static unsigned long mock_lease_owner;
 static long mock_quiesce_calls;
+#ifdef LKL_SMP
+static unsigned long mock_lease_owner2, mock_control_owner;
+static int mock_transition_busy, mock_waiter_queued, mock_confirm_busy;
+static int mock_quiesce_busy;
+#else
+static unsigned long quiet_self;
+static int mock_lease_held;
 static struct lkl_sem *quiet_sem;
+#endif
 
 /* Unwinding abandons the thread's frames inside Linux, which Linux structures still point into (on-stack hrtimer_sleeper): a thread that unwinds
  * on DEAD first waits (bounded) until Linux has stopped - the CPU lease is free - unless it IS the lease owner (it never returns to Linux).
- * The two kernel functions are mocked: the lease owner id and "a thread is inside Linux". */
-unsigned long lkl_cpu_lease_owner(void) { return __atomic_load_n(&mock_lease_owner, __ATOMIC_SEQ_CST); }
+ * The two kernel functions are mocked: whether this thread owns a token and whether any thread is inside Linux. */
+_Bool lkl_cpu_held_by_self(void)
+{
+    unsigned long self = (unsigned long)ops->thread_self();
+
+#ifdef LKL_SMP
+    if (__atomic_load_n(&mock_lease_owner2, __ATOMIC_SEQ_CST) == self)
+        return 1;
+#endif
+    return __atomic_load_n(&mock_lease_owner, __ATOMIC_SEQ_CST) == self;
+}
 int lkl_cpu_quiesce_try(void)
 {
     __atomic_add_fetch(&mock_quiesce_calls, 1, __ATOMIC_SEQ_CST);
+#ifdef LKL_SMP
+    if (__atomic_load_n(&mock_lease_owner, __ATOMIC_SEQ_CST) ||
+        __atomic_load_n(&mock_lease_owner2, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&mock_quiesce_busy, 1, __ATOMIC_SEQ_CST);
+        return -EBUSY;
+    }
+    return 0;
+#else
     return __atomic_load_n(&mock_lease_held, __ATOMIC_SEQ_CST) ? -16 : 0;
+#endif
 }
 extern const struct lkl_kimports *host_ki;
 static void (*mock_dead_cb)(void);                /* the DEAD unwind callback the kernel's check points call (lkl_cpu_dead_mark) */
@@ -1577,6 +1614,133 @@ void lkl_cpu_dead_clear(void) { __atomic_store_n(&mock_dead_cb, (void (*)(void))
 static void (*mock_notify)(void);
 void lkl_cpu_quiesce_arm(void (*notify)(void)) { __atomic_store_n(&mock_notify, notify, __ATOMIC_SEQ_CST); }       /* the kernel calls it when the lease is freed while quiesced */
 extern unsigned host_test_dead_quiet_ms;
+
+#ifdef LKL_SMP
+static void mock_quiet_notify(void)
+{
+    void (*notify)(void) = __atomic_load_n(&mock_notify, __ATOMIC_SEQ_CST);
+
+    if (notify)
+        notify();
+}
+
+void lkl_cpu_dead_release(void)
+{
+    unsigned long self = (unsigned long)ops->thread_self();
+
+    if (__atomic_load_n(&mock_lease_owner, __ATOMIC_SEQ_CST) == self) {
+        __atomic_store_n(&mock_lease_owner, 0, __ATOMIC_SEQ_CST);
+        mock_quiet_notify();
+    } else if (__atomic_load_n(&mock_lease_owner2, __ATOMIC_SEQ_CST) == self) {
+        __atomic_store_n(&mock_lease_owner2, 0, __ATOMIC_SEQ_CST);
+        mock_quiet_notify();
+    }
+    if (__atomic_load_n(&mock_control_owner, __ATOMIC_SEQ_CST) == self)
+        __atomic_store_n(&mock_control_owner, 0, __ATOMIC_SEQ_CST);
+}
+
+/* A lock-free owner scan can report quiet before admission and cancellation
+ * have finished under the transition lock. Confirmation must retry then. */
+int lkl_cpu_quiesce_confirm(void)
+{
+    if (__atomic_load_n(&mock_transition_busy, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&mock_confirm_busy, 1, __ATOMIC_SEQ_CST);
+        return -EBUSY;
+    }
+    if (lkl_cpu_quiesce_try() != 0)
+        return -EBUSY;
+    __atomic_store_n(&mock_waiter_queued, 0, __ATOMIC_SEQ_CST);
+    return 0;
+}
+
+struct quiet_holder {
+    unsigned long *owner;
+    int go, done, result;
+};
+
+static void quiet_holder_body(void *arg)
+{
+    struct quiet_holder *h = arg;
+
+    __atomic_store_n(h->owner, (unsigned long)ops->thread_self(), __ATOMIC_SEQ_CST);
+    while (!__atomic_load_n(&h->go, __ATOMIC_SEQ_CST))
+        usleep(1000);
+    lkl_host_dead(LKL_HOST_DEAD_PANIC);
+}
+
+static void quiet_holder_thread(void *arg)
+{
+    struct quiet_holder *h = arg;
+    struct lkl_host_entry e;
+
+    h->result = lkl_host_entry_run(&e, quiet_holder_body, h);
+    __atomic_store_n(&h->done, 1, __ATOMIC_SEQ_CST);
+}
+
+static int all_entries_ready(void *unused)
+{
+    (void)unused;
+    return __atomic_load_n(&mock_lease_owner, __ATOMIC_SEQ_CST) &&
+           __atomic_load_n(&mock_lease_owner2, __ATOMIC_SEQ_CST) &&
+           __atomic_load_n(&mock_control_owner, __ATOMIC_SEQ_CST);
+}
+
+static int owner_cleared(void *slot)
+{
+    return !__atomic_load_n((unsigned long *)slot, __ATOMIC_SEQ_CST);
+}
+
+static void test_dead_waits_for_linux(void)
+{
+    struct quiet_holder first = { .owner = &mock_lease_owner };
+    struct quiet_holder second = { .owner = &mock_lease_owner2 };
+    struct quiet_holder control = { .owner = &mock_control_owner };
+    lkl_thread_t a, b, c;
+
+    host_test_dead_quiet_ms = 5000;
+    __atomic_store_n(&mock_transition_busy, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&mock_waiter_queued, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&mock_confirm_busy, 0, __ATOMIC_SEQ_CST);
+    a = ops->thread_create(quiet_holder_thread, &first);
+    b = ops->thread_create(quiet_holder_thread, &second);
+    c = ops->thread_create(quiet_holder_thread, &control);
+    CHECK(a && b && c && wait_for(all_entries_ready, NULL, 1000));
+
+    __atomic_store_n(&first.go, 1, __ATOMIC_SEQ_CST);
+    CHECK(wait_for(owner_cleared, &mock_lease_owner, 1000));
+    CHECK(__atomic_load_n(&mock_lease_owner2, __ATOMIC_SEQ_CST) != 0);
+    CHECK(wait_for(ints_eq, &mock_quiesce_busy, 1000));
+    CHECK(!__atomic_load_n(&first.done, __ATOMIC_SEQ_CST));
+    CHECK(!__atomic_load_n(&mock_confirm_busy, __ATOMIC_SEQ_CST));
+
+    __atomic_store_n(&control.go, 1, __ATOMIC_SEQ_CST);
+    CHECK(wait_for(owner_cleared, &mock_control_owner, 1000));
+    CHECK(!__atomic_load_n(&control.done, __ATOMIC_SEQ_CST));
+
+    __atomic_store_n(&second.go, 1, __ATOMIC_SEQ_CST);
+    CHECK(wait_for(ints_eq, &mock_confirm_busy, 1000));
+    CHECK(!__atomic_load_n(&mock_lease_owner2, __ATOMIC_SEQ_CST));
+    CHECK(__atomic_load_n(&mock_waiter_queued, __ATOMIC_SEQ_CST));
+    CHECK(!__atomic_load_n(&first.done, __ATOMIC_SEQ_CST) && !__atomic_load_n(&second.done, __ATOMIC_SEQ_CST));
+
+    __atomic_store_n(&mock_transition_busy, 0, __ATOMIC_SEQ_CST);
+    mock_quiet_notify();
+    if (!wait_for(ints_eq, &first.done, 1000) || !wait_for(ints_eq, &second.done, 1000) ||
+        !wait_for(ints_eq, &control.done, 1000)) {
+        CHECK(0 && "all entries must unwind after confirmed quiescence");
+        exit(1);                         /* do not join a permanently parked thread */
+    }
+    CHECK(!__atomic_load_n(&mock_waiter_queued, __ATOMIC_SEQ_CST));
+    CHECK(a && ops->thread_join(a) == 0);
+    CHECK(b && ops->thread_join(b) == 0);
+    CHECK(c && ops->thread_join(c) == 0);
+    CHECK(first.result == LKL_HOST_ENTRY_DEAD && second.result == LKL_HOST_ENTRY_DEAD &&
+          control.result == LKL_HOST_ENTRY_DEAD);
+    wait_idle();
+    host_test_dead_quiet_ms = 2000;
+    lkl_host_dead_clear();
+}
+#else
 static void quiet_worker(void *p)
 {
     (void)p;
@@ -1646,6 +1810,7 @@ static void test_dead_waits_for_linux(void)
     /* (d) no thread inside Linux: no delay */
     quiet_case(0, 0, 5000, 500, 0);
 }
+#endif
 
 /* DEAD unwinds a lease holder that never sleeps (kernel check point -> core callback): only when it is safe, otherwise refused and counted. */
 static int mock_unsafe_state;                      /* what the loader's thread_unwind_safe() thunk would report: 1 = safe */
@@ -2713,6 +2878,9 @@ int main(void)
     }
     live_before = MOCK_LIVE();
     CHECK(lkl_host_init(&ki, &kabi, &cfg) == 0);
+#ifdef LKL_SMP
+    CHECK(lkl_host_register_smp_ops() == 0);
+#endif
     CHECK(lkl_host_init(&ki, &kabi, &cfg) == LKL_EALREADY);
     CHECK(lkl_host_kproc() != NULL && lkl_host_anchor_td() != NULL);
     lkl_host_stats(&st);

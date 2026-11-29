@@ -21,6 +21,24 @@ static int checks, failures;
 #define CHECK(c) do { checks++; if (!(c)) { failures++; printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
 static int viol;
 #define VIOL_IF(c) do { if (c) { viol++; printf("VIOLATION %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
+#ifdef LKL_SMP
+static unsigned grow_denied, grow_held;
+
+int lkl_target_kva_claim(unsigned long long bytes, unsigned *pages)
+{
+    CHECK(bytes != 0 && grow_held == 0);
+    if (grow_denied)
+        return 12;
+    *pages = grow_held = 8;
+    return 0;
+}
+
+void lkl_target_pt_drop_kva(unsigned pages)
+{
+    CHECK(pages == grow_held && pages != 0);
+    grow_held = 0;
+}
+#endif
 
 typedef unsigned long long u64;
 typedef unsigned int u32;
@@ -575,9 +593,19 @@ static void test_kva_failure(void)
     void *a = NULL;
 
     model_reset();
+#ifdef LKL_SMP
+    grow_denied = 1;
+    CHECK(ps5_ki_shm_map(&fShm, 3 * PGSZ, 0, &a) == 12);
+    CHECK(a == NULL && kva_n == 0 && n_grab == 0 && n_qenter == 0 && grow_held == 0);
+    check_balanced("PT growth denied before kva allocation");
+    grow_denied = 0;
+#endif
     kva_fail = 1;
     CHECK(ps5_ki_shm_map(&fShm, 3 * PGSZ, 0, &a) == 12);
     CHECK(a == NULL && n_grab == 0 && n_qenter == 0 && ring_lines == 1);
+#ifdef LKL_SMP
+    CHECK(grow_held == 0);
+#endif
     check_balanced("kva failure");
     kva_fail = 0;
     CHECK(ps5_ki_shm_map(&fShm, 3 * PGSZ, 0, &a) == 0);                  /* the table slot was given back */

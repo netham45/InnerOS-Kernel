@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Exhaustive SMP projection/reuse model: one mm and one native projector.
+
+Two Linux removers hold distinct PTLs. Each queues an UNMAP, then changes its
+PTE before dropping the PTL (arch/lkl/include/asm/pgtable-mmu-3level.h:367-375,
+arch/lkl/kernel/ext_user/mm_pte_notifier.inc:22-67). The two VAs are not adjacent,
+so they cannot coalesce. Each initially maps a distinct PFN natively. The model
+uses one queue slot per half to reach overflow with just these two removals.
+
+In arch/lkl/kernel/ext_user/mm_projection.inc:131-165,229-260, pending_lock
+serializes append and snapshot; applying the batch uses projection_lock, not
+pending_lock. Keep the snapshot as a reference to a half, not a copy, so an
+incorrect swap can let a producer clobber an in-flight batch. Removers may
+queue while any thread holds projection_lock. The independent flusher and fault
+also drain the queue, so neither remover can assume it sees its own work queued.
+
+In the gather case the remover does a leaf TLB flush, drains via revoke_ready,
+then frees (mm_pte_notifier.inc:123-149, mm_projection.inc:168-203,
+mm/mmu_gather.c:367-373,423-437). In the notifier case START drains, revokes its
+range and acknowledges it; END drains again before closing its window. Reuse
+is after END (mm_pte_notifier.inc:171-225; mm/rmap.c:1677-1705,1794-1811,1961-1979).
+Two overlapping STARTs test that one END does not unblock faults prematurely.
+
+The fault drains, checks the invalidation count, samples/pins under the PTL and
+installs under projection_lock (mm_fault.inc:805-838,912-964,990-997). A remover
+can clear the sampled PTE before installation, but cannot finish the revoke
+before the fault releases projection_lock. Host revokes are synchronous; host
+failure is terminal DEAD, not an alternate path to PFN reuse. No aliases, new
+PTEs, PFN recycling, THP or permission-only changes are modeled.
+"""
+import argparse
+import sys
+from collections import deque
+from typing import NamedTuple
+
+NONE, ALL = -1, 2
+BOTH = 0b11
+NEED_START, REMOVE, ENQUEUED, CLEARED, REVOKE_READY, FREE, DONE = range(7)
+GATHER, START, END, SWEEP, MAP = range(5)
+SNAPSHOT, APPLY, FINISH, INSTALL = range(4)
+FAULT_NEW, FAULT_WAIT, FAULT_DONE = range(3)
+
+
+class State(NamedTuple):
+    producers: tuple
+    ptes: int = BOTH
+    native: int = BOTH
+    freed: int = 0
+    halves: tuple = (NONE, NONE)
+    write_half: int = 0
+    queued: bool = False
+    revoke_all: bool = False
+    invalidations: int = 0
+    # The projection_lock holder runs one of the five operations. Only the
+    # three SNAPSHOT/queue transitions access pending_lock (atomic here).
+    op: int = NONE
+    who: int = NONE
+    phase: int = SNAPSHOT
+    batch: int = NONE
+    sample: int = NONE
+    swept: bool = False
+    fault: int = FAULT_NEW
+
+
+def at(values, index, value):
+    return values[:index] + (value,) + values[index + 1:]
+
+
+def producer(s, i, phase, **changes):
+    return s._replace(producers=at(s.producers, i, phase), **changes)
+
+
+def begin(s, op, who=NONE, **changes):
+    return s._replace(op=op, who=who, phase=SNAPSHOT, **changes)
+
+
+def release(s, **changes):
+    return s._replace(op=NONE, who=NONE, phase=SNAPSHOT, batch=NONE,
+                      sample=NONE, **changes)
+
+
+def steps(s, notifier, mutation):
+    for i, pc in enumerate(s.producers):
+        bit = 1 << i
+        if pc == REMOVE:
+            # This must not acquire projection_lock. The slot is live only
+            # while queued, but an in-flight drain may still reference it.
+            if s.revoke_all:
+                yield 'queue-covered-by-revoke-all', producer(s, i, ENQUEUED), None
+            elif s.queued:
+                yield 'queue-overflow', producer(
+                    s, i, ENQUEUED, queued=False,
+                    revoke_all=mutation != 'drop_on_overflow'), None
+            else:
+                label = 'queue-during-batch' if s.batch in (0, 1) else f'queue-{i}'
+                yield label, producer(s, i, ENQUEUED, queued=True,
+                                      halves=at(s.halves, s.write_half, i)), None
+        elif pc == ENQUEUED:
+            label = 'clear-pinned-sample' if s.sample == i else f'clear-{i}'
+            yield label, producer(s, i, CLEARED, ptes=s.ptes & ~bit), None
+        elif pc == CLEARED:
+            yield f'tlb-flush-{i}', producer(s, i, REVOKE_READY), None
+        elif pc == FREE:
+            yield f'free-{i}', producer(s, i, DONE, freed=s.freed | bit), None
+        elif s.op == NONE:
+            if pc == NEED_START:
+                label = 'overlap-start' if s.invalidations else f'start-{i}'
+                yield label, begin(s, START, i, invalidations=s.invalidations + 1), None
+            elif pc == REVOKE_READY:
+                yield f'revoke-ready-{i}', begin(s, END if notifier else GATHER, i), None
+
+    if s.op == NONE:
+        if not s.swept:
+            yield 'standalone-flush', begin(s, SWEEP, swept=True), None
+        if s.fault == FAULT_NEW or (s.fault == FAULT_WAIT and not s.invalidations):
+            label = 'fault-retries' if s.fault == FAULT_WAIT else 'fault-begins'
+            yield label, begin(s, MAP), None
+        return
+
+    if s.phase == SNAPSHOT:
+        # Atomically steal the batch and reset the producer's count/overflow.
+        batch = ALL if s.revoke_all else s.write_half if s.queued else NONE
+        swap = batch in (0, 1) and mutation != 'no_buffer_swap'
+        yield 'snapshot', s._replace(phase=APPLY, batch=batch,
+                                    write_half=s.write_half ^ swap,
+                                    queued=False, revoke_all=False), None
+    elif s.phase == APPLY:
+        mask = BOTH if s.batch == ALL else 0 if s.batch == NONE else 1 << s.halves[s.batch]
+        label = 'revoke-all' if s.batch == ALL else 'apply-batch'
+        yield label, s._replace(phase=FINISH, batch=NONE, native=s.native & ~mask), None
+    elif s.op == START:
+        # START acknowledges the synchronous range unmap before dropping
+        # projection_lock. The authoritative PTE is still unchanged here.
+        t = producer(s, s.who, REMOVE, native=s.native & ~(1 << s.who))
+        yield f'start-ack-{s.who}', release(t), None
+    elif s.op == END:
+        count = 0 if mutation == 'end_clears_count' else s.invalidations - 1
+        label = 'end-with-other-open' if count else f'end-{s.who}'
+        yield label, release(producer(s, s.who, FREE), invalidations=count), None
+    elif s.op == GATHER:
+        yield f'revoke-ready-return-{s.who}', release(producer(s, s.who, FREE)), None
+    elif s.op == SWEEP:
+        yield 'finish-flush', release(s), None
+    elif s.phase == INSTALL:
+        # Derive open windows independently of the counter being tested.
+        opened = notifier and any(REMOVE <= pc <= REVOKE_READY for pc in s.producers)
+        yield f'map-{s.sample}', release(s, native=s.native | (1 << s.sample),
+                                        fault=FAULT_DONE), 'MAP_DURING_INVALIDATION' if opened else None
+    elif s.invalidations and mutation != 'map_during_invalidation':
+        yield 'fault-blocked', release(s, fault=FAULT_WAIT), None
+    else:
+        for i, pc in enumerate(s.producers):
+            # PTE lookup cannot pass this PTL while queueing and clearing.
+            if pc != ENQUEUED:
+                if s.ptes & (1 << i):
+                    yield f'sample-{i}', s._replace(phase=INSTALL, sample=i), None
+                else:
+                    yield f'fault-miss-{i}', release(s, fault=FAULT_DONE), None
+
+
+def run(notifier, mutation=None):
+    s0 = State(producers=(NEED_START if notifier else REMOVE,) * 2)
+    parent = {s0: (None, 'initial')}
+    todo = deque([s0])
+    covered = set()
+    while todo:
+        s = todo.popleft()
+        advanced = False
+        for label, t, problem in steps(s, notifier, mutation):
+            advanced = True
+            covered.add(label)
+            if t not in parent:
+                parent[t] = (s, label)
+                todo.append(t)
+            if t.native & t.freed:
+                return len(parent), covered, 'NATIVE_PFN_AFTER_FREE', trace(parent, s) + [(label, t)]
+            if problem:
+                return len(parent), covered, problem, trace(parent, s) + [(label, t)]
+        if not advanced and (s.freed != BOTH or s.fault != FAULT_DONE or not s.swept):
+            return len(parent), covered, 'STUCK', trace(parent, s)
+    return len(parent), covered, None, ()
+
+
+def trace(parent, s):
+    path = []
+    while s is not None:
+        prev, label = parent[s]
+        path.append((label, s))
+        s = prev
+    return path[::-1]
+
+
+MUTANTS = {
+    'map_during_invalidation': (True, 'MAP_DURING_INVALIDATION'),
+    'end_clears_count': (True, 'MAP_DURING_INVALIDATION'),
+    'drop_on_overflow': (False, 'NATIVE_PFN_AFTER_FREE'),
+    'no_buffer_swap': (False, 'NATIVE_PFN_AFTER_FREE'),
+}
+
+
+def report(notifier, mutation, expected=None, required=()):
+    n, covered, bad, path = run(notifier, mutation)
+    missing = set(required) - covered
+    ok = bad == expected and not missing
+    print(f"{'ok' if ok else 'FAIL'} {'notifier' if notifier else 'gather'} "
+          f"{mutation or 'clean'}: {n} states, {bad or 'no violations'}")
+    if missing:
+        print('  missing transitions:', ', '.join(sorted(missing)))
+    if path:
+        for label, state in path:
+            print('  ', label, state)
+    return ok
+
+
+def selftest():
+    ok = report(False, None, required=('queue-overflow', 'revoke-all',
+                                      'queue-during-batch', 'clear-pinned-sample',
+                                      'revoke-ready-return-0', 'free-0', 'free-1'))
+    ok &= report(True, None, required=('overlap-start', 'end-with-other-open',
+                                      'fault-blocked', 'fault-retries', 'free-0', 'free-1'))
+    for mutation, (notifier, expected) in MUTANTS.items():
+        ok &= report(notifier, mutation, expected)
+    print('RESULT', 'OK' if ok else 'FAIL')
+    return 0 if ok else 1
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument('--selftest', action='store_true')
+    p.add_argument('--mutation', choices=MUTANTS)
+    a = p.parse_args()
+    if a.selftest:
+        return selftest()
+    if a.mutation:
+        return 0 if report(MUTANTS[a.mutation][0], a.mutation) else 1
+    gather_ok = report(False, None)
+    notifier_ok = report(True, None)
+    return 0 if gather_ok and notifier_ok else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

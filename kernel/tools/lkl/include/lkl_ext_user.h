@@ -432,6 +432,7 @@ void lkl_ext_user_clear_frontiers(unsigned long *out);
 
 
 #define LKL_CPU_ACCT_PH_SLOTS 136
+#define LKL_CPU_ACCT_PH_RQ_SWITCH_WINDOW 56 /* SMP: sem_up(next) to runqueue unlock (count, wall_tsc, max_tsc) */
 struct lkl_cpu_acct_phases {
 	uint64_t version;	/* 1 */
 	uint64_t count[LKL_CPU_ACCT_PH_SLOTS];
@@ -631,8 +632,9 @@ void lkl_cpu_acct_cputime_enable(int on);
  * Lock-free peek at the lease (patch 0330): who holds it, for how long, and
  * where the current hold began (return addresses of the outermost
  * lkl_cpu_get(); symbolize with nm on liblkl.a), plus the task that is
- * current.  Takes neither the lease nor cpu.lock, so it works when the lease
- * is wedged.  Values may be stale or torn.
+ * current. Takes neither a token nor its lock, so it works when a token
+ * is wedged. Values may be stale or torn. The original peek reports a
+ * compatibility view; the indexed peek reports a specific logical CPU.
  */
 struct lkl_cpu_lease_peek {
 	uint64_t version;
@@ -653,6 +655,8 @@ struct lkl_cpu_lease_peek {
 };
 #define LKL_CPU_LEASE_PEEK_HOSTOP_DECLARED_BY_KERNEL 1
 int lkl_cpu_lease_peek(struct lkl_cpu_lease_peek *out);
+int lkl_cpu_lease_peek_cpu(int cpu, struct lkl_cpu_lease_peek *out);
+unsigned long lkl_cpu_lease_owner(void);
 #define LKL_EXTERNAL_STUCK_DECLARED_BY_KERNEL 1
 /*
  * Stuck / traced external tasks (patch 0330): tasks that are ptraced, stopped

@@ -1,8 +1,5 @@
-/* Host test of LKL_TARGET_GAME_CORES_ONLY (core/target/ps5/ps5_cpu.inc, included by ps5_pri.c): the Game-cores restriction of the core's threads.
- * A struct thread is a byte array with the fields the policy reads (td_tid, td_cpuset -> mask, the bound flag and saved set); cpuset_setthread is a mock that records the call and applies the
- * mask like the kernel (bits outside the parent -> EAGAIN 11).  Built with -DLKL_TARGET_GAME_CORES_ONLY=1 (the policy) and without (nothing bound, nothing counted, nothing printed).
- * Checks: the mask constant (user 0x1fff -> kernel 0xfff8, one source), every thread class, current & game, the floor, a refused call (kept old mask, counted, no retry), a bound thread, the
- * endpoint roles only read, the counters reach the dump, and the default build touches nothing. */
+/* Host test of the PS5 BOOT CPU policy. A mock Sony cpuset_setthread records
+ * requests and checks the calling thread, mask, and reserved words. */
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -69,13 +66,13 @@ static int mock_setthread(int tid, void *mask)
 
 int main(void)
 {
-#if LKL_TARGET_GAME_CORES_ONLY
     struct td *t, *u, *v;
     unsigned long long game = LKL_TARGET_GAME_CORES_MASK;
 
     /* one constant: the user mask 0..12, the kernel's reversed numbering derived from it (the resource table's `Internal reverse16` column) */
     CHECK(LKL_TARGET_GAME_CORES_USER_MASK == 0x1fffu);
     CHECK(game == 0xfff8ull);
+    CHECK(LKL_TARGET_PS5_CPU_COUNT(0) == 13u && LKL_TARGET_PS5_CPU_COUNT(1) == 16u);
     CHECK(LKL_CPU_REV16(0xea00u) == 0x0057ull);             /* SYSTEM: user 9,11,13,14,15 = internal 0,1,2,4,6 */
     CHECK((game & 0x0007ull) == 0);                         /* the System-only cores (user 13,14,15 = internal 0,1,2) are not in it */
     CHECK(LKL_TARGET_GAME_CORES_MIN == 2u);
@@ -85,9 +82,13 @@ int main(void)
     cpu_bind_text(0x1000);
     CHECK(lkl_host_cpu_hook == cpu_hook);
     CHECK(strstr(ring, "ps5: cpu-game bind") != NULL && strstr(ring, "game_mask=fff8") != NULL);
+    /* PREPARE starts the anchor before BOOT; all-CPU mode must not alter it. */
+    t = mk(100, PS5_ALL_CPUS); by_tid[0] = t;
+    CHECK(lkl_host_cpu_hook(LKL_CPU_ROLE_KTHREAD, t, "lkl-irq") == 0);
+    CHECK(calls == 0 && mask_of(t) == PS5_ALL_CPUS && cpu_c[CC_IRQ].seen == 0);
+    lkl_target_ps5_cpu_policy(1);
 
     /* a kthread with the root set: narrowed to current & game, with its own tid, tail zeroed */
-    t = mk(100, 0xffff); by_tid[0] = t;
     CHECK(lkl_host_cpu_hook(LKL_CPU_ROLE_KTHREAD, t, "lkl-task") == 0);
     CHECK(calls == 1 && last_tid == 100 && last_req == 0xfff8ull && mask_of(t) == 0xfff8ull);
     CHECK(cpu_c[CC_TASK].applied == 1 && cpu_c[CC_TASK].seen == 1 && cpu_c[CC_IRQ].seen == 0);
@@ -168,7 +169,7 @@ int main(void)
     /* the counters reach the dump, per class */
     ring[0] = 0;
     cpu_dump();
-    CHECK(strstr(ring, "ps5: stats: cpu-game state=armed mask=fff8 user=1fff min=2") != NULL);
+    CHECK(strstr(ring, "ps5: stats: cpu-game state=game mask=fff8 user=1fff min=2") != NULL);
     CHECK(strstr(ring, "cpu-game kthread-task seen=") != NULL && strstr(ring, "refused=1") != NULL && strstr(ring, "errno=11") != NULL && strstr(ring, "toofew=3") != NULL && strstr(ring, "gate=1") != NULL && strstr(ring, "class=1") != NULL);
     CHECK(strstr(ring, "cpu-game kthread-irq seen=1") != NULL && strstr(ring, "cpu-game fork1 seen=1") != NULL && strstr(ring, "cpu-game thread seen=1") != NULL);
     CHECK(strstr(ring, "outside=1") != NULL);
@@ -186,16 +187,12 @@ int main(void)
     }
     ring[0] = 0;
     ps5_pri_dump();                                         /* the 15 s dump carries it */
-    CHECK(strstr(ring, "ps5: stats: cpu-game state=armed") != NULL);
-#else
-    /* default build: nothing bound, nothing counted, nothing printed */
-    cpu_bind_text(0x1000);
-    CHECK(lkl_host_cpu_hook == NULL);
-    cpu_dump();
-    ps5_pri_dump();
-    CHECK(strstr(ring, "cpu-game") == NULL);
-    CHECK(strstr(ring, "ps5: cpu-game") == NULL);
-#endif
+    CHECK(strstr(ring, "ps5: stats: cpu-game state=game") != NULL);
+    /* Game policy may be disabled before a clean new BOOT; all takes no native affinity action. */
+    lkl_target_ps5_cpu_policy(0);
+    const int prev = calls;
+    CHECK(lkl_host_cpu_hook(LKL_CPU_ROLE_KTHREAD, t, "lkl-task") == 0);
+    CHECK(calls == prev && mask_of(t) == PS5_ALL_CPUS);
     if (fails)
         return 1;
     printf("ps5_cpu_host: ok\n");

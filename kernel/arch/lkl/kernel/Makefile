@@ -6,6 +6,7 @@ KASAN_SANITIZE_stacktrace.o := n
 
 obj-y = setup.o threads.o irq.o time.o syscalls.o external_tasks.o misc.o \
 	console.o syscalls_32.o cpu.o init.o stacktrace.o host_socket.o host_socket_proc.o host_socket_diag.o bridge.o hostshm.o vcpu.o vcpu_proc.o sigstat.o
+obj-$(CONFIG_LKL_SMP) += smp.o
 obj-$(CONFIG_FUTEX) += futex_fast.o
 obj-y += wq_acct.o
 obj-$(CONFIG_LKL_OBSERVABILITY) += observability.o observability_syscalls.o

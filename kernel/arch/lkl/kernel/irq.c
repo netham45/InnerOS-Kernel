@@ -1,4 +1,5 @@
 #include <linux/kernel.h>
+#include <linux/cache.h>
 #include <linux/init.h>
 #include <linux/irq.h>
 #include <linux/hardirq.h>
@@ -11,21 +12,63 @@
 #include <asm/host_ops.h>
 #include <asm/cpu.h>
 #include <linux/cpu.h>
+#include <linux/smp.h>
+#ifdef CONFIG_LKL_SMP
+#include <linux/irq_work.h>
+#include <asm/spinlock.h>
+#endif
 
 /*
  * To avoid much overhead we use an indirect approach: the irqs are marked using
  * a bitmap (array of longs) and a summary of the modified bits is kept in a
- * separate "index" long - one bit for each sizeof(long). Thus we can support
- * 4096 irqs on 64bit platforms and 1024 irqs on 32bit platforms.
+ * separate "index" long - one bit for each word in the bitmap. Thus we can
+ * support 4096 irqs on 64-bit platforms and 1024 irqs on 32-bit platforms.
  *
- * Whenever an irq is trigger both the array and the index is updated. To find
- * which irqs were triggered we first search the index and then the
- * corresponding part of the arrary.
+ * The producer sets a bit in both the bitmap and the index; the token holder
+ * consumes the index first, then the indicated words.
  */
+#ifdef CONFIG_LKL_SMP
+struct lkl_irq_cpu {
+	unsigned long status[NR_IRQS / IRQ_STATUS_BITS];
+	unsigned long index;
+	bool enabled;
+	bool draining;
+	unsigned int relax_count;
+} ____cacheline_aligned_in_smp;
+
+static struct lkl_irq_cpu irq_cpus[NR_CPUS];
+
+static inline struct lkl_irq_cpu *this_irq_cpu(void)
+{
+	return &irq_cpus[raw_smp_processor_id()];
+}
+
+void lkl_irq_enable_for_release(int cpu)
+{
+	/* The next token holder runs pending IRQs, not the sleeping task. */
+	WRITE_ONCE(irq_cpus[cpu].enabled, ARCH_IRQ_ENABLED);
+}
+#line 45
+
+static void irq_mark_pending(struct lkl_irq_cpu *state, int irq)
+{
+	int index = irq / IRQ_STATUS_BITS;
+	int bit = irq % IRQ_STATUS_BITS;
+
+	__sync_fetch_and_or(&state->status[index], BIT(bit));
+	__sync_fetch_and_or(&state->index, BIT(index));
+}
+
+/* Host producer: publish the bitmap before announcing its event. */
+void lkl_irq_queue(int cpu, int irq)
+{
+	irq_mark_pending(&irq_cpus[cpu], irq);
+	lkl_cpu_kick(cpu, LKL_CPU_EV_IRQ);
+}
+#else
+#line 62
 static unsigned long irq_status[NR_IRQS/IRQ_STATUS_BITS];
 static unsigned long irq_index_status;
-/* Only the LKL CPU owner drains this bitmap. Nested IRQ restores must leave
- * the current batch in charge of all pending bits and its single budget. */
 
 static inline unsigned long test_and_clear_irq_index_status(void)
 {
@@ -45,24 +88,53 @@ void set_irq_pending(int irq)
 	__sync_fetch_and_or(&irq_status[index], BIT(bit));
 	__sync_fetch_and_or(&irq_index_status, BIT(index));
 }
+#endif
 
 static struct irq_info {
 	const char *user;
 } irqs[NR_IRQS];
 
+#ifdef CONFIG_LKL_SMP
+static arch_spinlock_t irq_slots_lock = __ARCH_SPIN_LOCK_UNLOCKED;
+
+static void lock_irq_slots(void)
+{
+	/* Host callers may have no Linux task. Do not poll IRQs in this lock. */
+	while (!arch_spin_trylock(&irq_slots_lock))
+		asm volatile("pause" ::: "memory");
+}
+
+static void unlock_irq_slots(void)
+{
+	arch_spin_unlock(&irq_slots_lock);
+}
+#else
+static inline void lock_irq_slots(void) { }
+static inline void unlock_irq_slots(void) { }
+#endif
+
+#ifndef CONFIG_LKL_SMP
 static bool irqs_enabled;
+#endif
 
 static struct pt_regs dummy;
 
 static void run_irq(int irq)
 {
 	unsigned long flags;
+#ifdef CONFIG_LKL_SMP
+	struct pt_regs *old_regs;
+#else
 	struct pt_regs *old_regs = set_irq_regs((struct pt_regs *)&dummy);
+#endif
 
 	/* interrupt handlers need to run with interrupts disabled */
 	u64 t0, t1, t2;
 
 	local_irq_save(flags);
+#ifdef CONFIG_LKL_SMP
+	old_regs = set_irq_regs(&dummy);
+#endif
 	irq_enter();
 	t0 = lkl_cpu_acct_tsc();
 	generic_handle_irq(irq);
@@ -84,7 +156,11 @@ int lkl_trigger_irq(int irq)
 {
 	int ret;
 
+#ifdef CONFIG_LKL_SMP
+	if (irq <= 0 || irq >= NR_IRQS)
+#else
 	if (!irq || irq > NR_IRQS)
+#endif
 		return -EINVAL;
 
 	ret = lkl_cpu_try_run_irq(irq);
@@ -96,8 +172,13 @@ int lkl_trigger_irq(int irq)
 	 * IRQ -> softirq -> lkl_trigger_irq) make sure we are actually allowed
 	 * to run irqs at this point
 	 */
+#ifdef CONFIG_LKL_SMP
+	if (!this_irq_cpu()->enabled) {
+		lkl_irq_queue(0, irq);
+#else
 	if (!irqs_enabled) {
 		set_irq_pending(irq);
+#endif
 		lkl_cpu_put();
 		return 0;
 	}
@@ -109,6 +190,103 @@ int lkl_trigger_irq(int irq)
 	return 0;
 }
 
+#ifdef CONFIG_LKL_SMP
+static void drain_device_irqs(struct lkl_irq_cpu *state, unsigned long index)
+{
+	while (index) {
+		unsigned int i = __ffs(index);
+		unsigned long word = __sync_fetch_and_and(&state->status[i], 0);
+
+		index &= index - 1;
+		while (word) {
+			run_irq(i * IRQ_STATUS_BITS + __ffs(word));
+			word &= word - 1;
+		}
+	}
+}
+
+static void run_cpu_events(int cpu, unsigned long events)
+{
+	struct pt_regs *old_regs = set_irq_regs(&dummy);
+
+	irq_enter();
+	if (events & LKL_CPU_EV_RESCHED)
+		scheduler_ipi();
+	/* This kernel implements both call IPIs with the same CSD queue. */
+	if (events & LKL_CPU_EV_CALL)
+		generic_smp_call_function_interrupt();
+	else if (events & LKL_CPU_EV_CALL_SINGLE)
+		generic_smp_call_function_single_interrupt();
+	if (events & LKL_CPU_EV_IRQ_WORK)
+		irq_work_run();
+	if (events & LKL_CPU_EV_TIMER)
+		lkl_clockevent_run(cpu);
+	irq_exit();
+	set_irq_regs(old_regs);
+}
+
+/*
+ * Synchronous cross-CPU calls can wait with IRQs enabled. Service a local
+ * notification while spinning, but don't enter Linux for a host-only caller.
+ */
+void lkl_cpu_relax_irq(void)
+{
+	struct thread_info *ti;
+	struct lkl_irq_cpu *state;
+	unsigned int cpu;
+
+	if (unlikely(!lkl_smp_ops.thread_cur_slot))
+		return;
+	ti = current_thread_info();
+	if (!ti)
+		return;
+	cpu = READ_ONCE(ti->cpu);
+	state = &irq_cpus[cpu];
+	/*
+	 * Linux CPUs are native FreeBSD threads: an equal-priority lock owner
+	 * need not run while its waiter burns a CPU token. Periodically yield
+	 * the host thread even with Linux IRQs disabled so that owner can run.
+	 */
+	if (!(++state->relax_count & 255))
+		lkl_smp_ops.thread_yield();
+	if (!READ_ONCE(state->enabled) || READ_ONCE(state->draining) ||
+	    in_interrupt())
+		return;
+	/* IRQ restore handles wakes deferred while nested in spinlocks. */
+	if (preempt_count() <= PREEMPT_DISABLE_OFFSET)
+		lkl_cpu_flush_idle_wakes(cpu);
+	if (lkl_cpu_events_pending(cpu))
+		lkl_cpu_poll_irqs();
+}
+
+void run_irqs(void)
+{
+	int cpu = raw_smp_processor_id();
+	struct lkl_irq_cpu *state = &irq_cpus[cpu];
+
+	unsigned long events, flags;
+
+	/* IRQ exits and softirqs may restore IRQs while a batch is in flight. */
+	if (state->draining)
+		return;
+	events = lkl_cpu_events_take(cpu);
+	if (!events)
+		return;
+
+	state->draining = true;
+	local_irq_save(flags);
+	do {
+		if (events & LKL_CPU_EV_STOP)
+			lkl_smp_stop_this_cpu();
+		if (events & ~LKL_CPU_EV_IRQ)
+			run_cpu_events(cpu, events);
+		if (events & LKL_CPU_EV_IRQ)
+			drain_device_irqs(state, __sync_fetch_and_and(&state->index, 0));
+	} while ((events = lkl_cpu_events_take(cpu)));
+	local_irq_restore(flags);
+	state->draining = false;
+}
+#else
 static inline void for_each_bit(unsigned long word, void (*f)(int, int), int j)
 {
 	int i = 0;
@@ -131,19 +309,14 @@ static inline void check_irq_status(int i, int unused)
 	for_each_bit(test_and_clear_irq_status(i), deliver_irq, i);
 }
 
-
-
 void run_irqs(void)
 {
 	unsigned long pending;
 
-
-
-
-	/* Preserve the untouched default-off IRQ release behavior. */
 	while ((pending = test_and_clear_irq_index_status()))
 		for_each_bit(pending, check_irq_status, 0);
 }
+#endif
 
 int show_interrupts(struct seq_file *p, void *v)
 {
@@ -155,16 +328,24 @@ int lkl_get_free_irq(const char *user)
 	int i;
 	int ret = -EBUSY;
 
+	lock_irq_slots();
 	for (i = 1; i < NR_IRQS; i++) {
 		if (!irqs[i].user) {
 			irqs[i].user = user;
+#ifndef CONFIG_LKL_SMP
 			if (lkl_is_running())
 				irq_set_chip_and_handler(i, &dummy_irq_chip,
 							 handle_simple_irq);
+#endif
 			ret = i;
 			break;
 		}
 	}
+	unlock_irq_slots();
+#ifdef CONFIG_LKL_SMP
+	if (ret >= 0 && lkl_is_running())
+		irq_set_chip_and_handler(ret, &dummy_irq_chip, handle_simple_irq);
+#endif
 
 	return ret;
 }
@@ -172,10 +353,12 @@ int lkl_get_free_irq(const char *user)
 int lkl_get_free_irq_block(const char *user, int nr_irqs)
 {
 	int i, j;
+	int ret = -EBUSY;
 
 	if (nr_irqs <= 0 || nr_irqs >= NR_IRQS)
 		return -EINVAL;
 
+	lock_irq_slots();
 	for (i = 1; i + nr_irqs <= NR_IRQS; i++) {
 		for (j = 0; j < nr_irqs; j++)
 			if (irqs[i + j].user)
@@ -185,25 +368,41 @@ int lkl_get_free_irq_block(const char *user, int nr_irqs)
 
 		for (j = 0; j < nr_irqs; j++) {
 			irqs[i + j].user = user;
+#ifndef CONFIG_LKL_SMP
 			if (lkl_is_running())
 				irq_set_chip_and_handler(i + j, &dummy_irq_chip,
 							 handle_simple_irq);
+#endif
 		}
 
-		return i;
+		ret = i;
+		break;
 	}
 
-	return -EBUSY;
+	unlock_irq_slots();
+#ifdef CONFIG_LKL_SMP
+	if (ret >= 0 && lkl_is_running())
+		for (j = 0; j < nr_irqs; j++)
+			irq_set_chip_and_handler(ret + j, &dummy_irq_chip,
+						 handle_simple_irq);
+#endif
+	return ret;
 }
 
 void lkl_put_irq(int i, const char *user)
 {
-	if (!irqs[i].user || strcmp(irqs[i].user, user) != 0) {
-		WARN("%s tried to release %s's irq %d", user, irqs[i].user, i);
+	const char *owner;
+
+	lock_irq_slots();
+	owner = irqs[i].user;
+	if (!owner || strcmp(owner, user) != 0) {
+		unlock_irq_slots();
+		WARN("%s tried to release %s's irq %d", user, owner, i);
 		return;
 	}
 
 	irqs[i].user = NULL;
+	unlock_irq_slots();
 }
 
 void lkl_put_irq_block(int irq, int nr_irqs, const char *user)
@@ -216,13 +415,18 @@ void lkl_put_irq_block(int irq, int nr_irqs, const char *user)
 
 unsigned long arch_local_save_flags(void)
 {
+#ifdef CONFIG_LKL_SMP
+	return this_irq_cpu()->enabled;
+#else
 	return irqs_enabled;
+#endif
 }
 
 #ifdef LKL_IRQ_AUDIT
-/* Diagnostic (KCFLAGS=-DLKL_IRQ_AUDIT=1; default off; the PS5 R4g check_irqs_on panic blob turns it on): the last 64 transitions of the single global
- * irqs_enabled flag with the caller, the task and whether the transition was made by the lease-owner host thread (owner 1) or another thread (owner 0). check_irqs_on() panics (1 boot in 8
- * natively) print this ring, which names the path that left interrupts disabled. */
+/*
+ * Diagnostic (KCFLAGS=-DLKL_IRQ_AUDIT=1, default off): last 64 IRQ flag
+ * transitions, including whether the caller held the token.
+ */
 static struct lkl_irq_audit_entry {
 	unsigned long caller, from_to;
 	int pid, count;
@@ -244,12 +448,8 @@ void lkl_irq_audit_dump(void (*emit)(const char *fmt, ...))
 #endif
 
 /*
- * Lease-owner check (native test builds; the core enables it with lkl_irq_lease_check_enable() after BOOT).  LKL is a
- * uniprocessor kernel: the single global irqs_enabled flag, generic atomic64_t (lib/atomic64.c, local_irq_save/restore), the
- * spinlocks and every other "atomic" primitive are only correct while ONE host thread runs Linux code, i.e. holds the CPU
- * lease.  A host thread that calls any of them without the lease flips the global flag under the lease holder (a check_irqs_on()
- * BUG in __find_get_block, found in K6).  Every arch_local_irq_restore() is the common bottom of those primitives, so one
- * comparison of the caller's host thread against cpu.owner catches the whole class.  Counters only, never printed.
+ * Native test builds check token ownership at the bottom of IRQ save/restore
+ * (also used by UP atomic primitives). Record violations without printing.
  */
 /*
  * lkl_irq_slow: ONE word read by every arch_local_irq_restore() (and the other DEAD check points, asm/cpu.h): zero on the fast path.
@@ -264,7 +464,6 @@ static struct {
 	u64 total, concurrent, lease_free;
 	unsigned long caller;
 } lkl_irq_lease_viol;
-unsigned long lkl_cpu_lease_owner(void);
 
 void lkl_irq_lease_check_enable(bool on)
 {
@@ -288,13 +487,16 @@ void lkl_cpu_dead_clear(void)
 	WRITE_ONCE(lkl_dead_unwind_cb, NULL);
 }
 
-/* A DEAD check point (slow path: only reached once DEAD is set).  Only the lease owner can be running Linux; the core callback decides whether
- * its host thread may be unwound right now (entry frame, no host lock / critical section held) and returns only when it may not. */
+/* The core callback may unwind this token holder to its host entry frame. */
 void lkl_cpu_dead_point(void)
 {
 	void (*cb)(void) = READ_ONCE(lkl_dead_unwind_cb);
 
+#ifdef CONFIG_LKL_SMP
+	if (cb && lkl_cpu_held_by_self())
+#else
 	if (cb && lkl_cpu_lease_owner() == (unsigned long)lkl_ops->thread_self())
+#endif
 		cb();
 }
 
@@ -308,10 +510,20 @@ void lkl_irq_lease_check_get(u64 *total, u64 *concurrent, u64 *lease_free, unsig
 
 static noinline void lkl_irq_lease_check_restore(unsigned long caller)
 {
+#ifdef CONFIG_LKL_SMP
+	unsigned long owner = 0;
+	int cpu;
+
+	if (lkl_cpu_held_by_self())
+		return;
+	for (cpu = 0; cpu < lkl_ncpus() && !owner; cpu++)
+		owner = lkl_cpu_owner(cpu);
+#else
 	unsigned long owner = lkl_cpu_lease_owner();
 
 	if (owner == (unsigned long)lkl_ops->thread_self())
 		return;
+#endif
 	__atomic_add_fetch(&lkl_irq_lease_viol.total, 1, __ATOMIC_RELAXED);
 	__atomic_add_fetch(owner ? &lkl_irq_lease_viol.concurrent : &lkl_irq_lease_viol.lease_free, 1, __ATOMIC_RELAXED);
 	WRITE_ONCE(lkl_irq_lease_viol.caller, caller);
@@ -329,8 +541,34 @@ static noinline void lkl_irq_slow_path(unsigned long caller)
 
 void arch_local_irq_restore(unsigned long flags)
 {
+#ifdef CONFIG_LKL_SMP
+	struct lkl_irq_cpu *state;
+
+#endif
 	if (unlikely(READ_ONCE(lkl_irq_slow)))
 		lkl_irq_slow_path((unsigned long)__builtin_return_address(0));
+#ifdef CONFIG_LKL_SMP
+	state = this_irq_cpu();
+#ifdef LKL_IRQ_AUDIT
+	if (flags != state->enabled) {
+		unsigned int i = __atomic_fetch_add(&lkl_irq_audit_next, 1, __ATOMIC_RELAXED);
+		struct lkl_irq_audit_entry *e = &lkl_irq_audit_ring[i % 64];
+
+		e->caller = (unsigned long)__builtin_return_address(0);
+		e->from_to = ((unsigned long)state->enabled << 8) | flags;
+		e->pid = current ? task_pid_nr(current) : -1;
+		e->count = lkl_cpu_held_by_self();
+	}
+#endif
+	if (flags == ARCH_IRQ_ENABLED && state->enabled == ARCH_IRQ_DISABLED &&
+	    !in_interrupt()) {
+		run_irqs();
+		state->enabled = flags;
+		lkl_cpu_flush_idle_wakes(state - irq_cpus);
+		return;
+	}
+	state->enabled = flags;
+#else
 #ifdef LKL_IRQ_AUDIT
 	if (flags != irqs_enabled) {
 		struct lkl_irq_audit_entry *e = &lkl_irq_audit_ring[lkl_irq_audit_next++ % 64];
@@ -338,13 +576,14 @@ void arch_local_irq_restore(unsigned long flags)
 		e->caller = (unsigned long)__builtin_return_address(0);
 		e->from_to = ((unsigned long)irqs_enabled << 8) | flags;
 		e->pid = current ? task_pid_nr(current) : -1;
-		e->count = lkl_cpu_lease_owner() == (unsigned long)lkl_ops->thread_self();	/* 1: the lease owner made the transition, 0: another host thread (the violation) */
+		e->count = lkl_cpu_lease_owner() == (unsigned long)lkl_ops->thread_self();
 	}
 #endif
 	if (flags == ARCH_IRQ_ENABLED && irqs_enabled == ARCH_IRQ_DISABLED &&
 	    !in_interrupt())
 		run_irqs();
 	irqs_enabled = flags;
+#endif
 }
 
 void init_IRQ(void)

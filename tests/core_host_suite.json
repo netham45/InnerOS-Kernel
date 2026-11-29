@@ -609,6 +609,24 @@
       ]
     },
     {
+      "name": "smp-token-model-selftest",
+      "command": [
+        "{python}",
+        "tests/smp_token_model.py",
+        "--selftest"
+      ],
+      "scope": "SMP CPU token, idle wake and quiesce protocol; host model only"
+    },
+    {
+      "name": "smp-revoke-model-selftest",
+      "command": [
+        "{python}",
+        "tests/smp_revoke_model.py",
+        "--selftest"
+      ],
+      "scope": "SMP native projection revoke and PFN reuse ordering; host model only"
+    },
+    {
       "name": "core-dev-host",
       "command": [
         "sh",

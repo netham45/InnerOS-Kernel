@@ -19,6 +19,10 @@
 #include <asm/sched.h>
 #include <asm/external_tasks.h>
 #include <asm/vcpu.h>
+#ifdef CONFIG_LKL_SMP
+#include <linux/rcupdate.h>
+#include <linux/smp.h>
+#endif
 
 /* The CPUs the guest reports are the host's (asm/vcpu.h), not Linux's one. */
 #define sys_sched_getaffinity lkl_sys_sched_getaffinity
@@ -69,7 +73,11 @@ long lkl_syscall(long no, long *params)
 	long ret;
 	int task_error = 0;
 
+#ifdef CONFIG_LKL_SMP
+	ret = lkl_external_syscall_cpu_get();
+#else
 	ret = lkl_cpu_get();
+#endif
 	if (ret < 0)
 		return ret;
 
@@ -87,10 +95,12 @@ long lkl_syscall(long no, long *params)
 	ret = run_syscall(no, params);
 	task->thread.lkl_hostcall = false;
 
+#ifndef CONFIG_LKL_SMP
 	if (no == __NR_reboot) {
 		thread_sched_jb();
 		return ret;
 	}
+#endif
 
 out:
 	lkl_cpu_put();
@@ -99,6 +109,73 @@ out:
 }
 
 
+#ifdef CONFIG_LKL_SMP
+/*
+ * Each CPU keeps a pinned, runnable host task. Unlike the real swapper it
+ * leaves an RCU-watching rq->curr for outside threads borrowing the token.
+ */
+static struct task_struct *idle_host_tasks[NR_CPUS];
+
+void lkl_cpu_wake_idle_host(int cpu)
+{
+	struct task_struct *task = smp_load_acquire(&idle_host_tasks[cpu]);
+
+	if (task)
+		lkl_ops->sem_up(task_thread_info(task)->sched_sem);
+}
+
+static int idle_host_task_loop(void *arg)
+{
+	unsigned int cpu = (unsigned long)arg;
+	struct thread_info *ti = current_thread_info();
+	struct task_struct *task = current;
+
+	set_thread_flag(TIF_HOST_THREAD);
+	smp_store_release(&idle_host_tasks[cpu], task);
+	lkl_cpu_register_idle_host(cpu, task);
+	lkl_sched_park(task);
+
+	/*
+	 * Normal scheduling does not lend the token. It stays owned until
+	 * this carrier returns to rq->curr and arms the idle wait below.
+	 * An outside borrower can republish a free token only while that
+	 * native wait is still armed or already has a counted notification.
+	 */
+	for (;;) {
+		struct task_struct *prev;
+		if (!lkl_cpu_stopping()) {
+			lkl_cpu_poll_irqs();
+			if (lkl_sched_needs_pass() || need_resched()) {
+				schedule();
+				continue;
+			}
+
+			/* Quiescent although this task is not the swapper. */
+			local_irq_disable();
+			rcu_note_context_switch(false);
+			local_irq_enable();
+		}
+		lkl_cpu_idle_release(cpu);
+
+		prev = lkl_thread_switch_resume(ti);
+		if (prev) {
+			lkl_thread_set_current(ti);
+			schedule_tail(prev);
+		}
+	}
+}
+
+struct task_struct *lkl_create_idle_host(unsigned int cpu)
+{
+	struct task_struct *task;
+
+	task = kthread_create_on_cpu(idle_host_task_loop, (void *)(unsigned long)cpu,
+				     cpu, "idle_host/%u");
+	if (!IS_ERR(task))
+		kthread_set_per_cpu(task, cpu);
+	return task;
+}
+#else
 /*
  * When the swapper has
  * nothing to run it wakes this kernel thread, whose host thread releases the
@@ -132,10 +209,15 @@ static int idle_host_task_loop(void *unused)
 		schedule_tail(ti->prev_sched);
 	}
 }
+#endif
 
 int syscalls_init(void)
 {
 	int ret;
+#ifdef CONFIG_LKL_SMP
+	struct task_struct *idle;
+#endif
+
 	snprintf(current->comm, sizeof(current->comm), "host0");
 	set_thread_flag(TIF_HOST_THREAD);
 
@@ -148,16 +230,42 @@ int syscalls_init(void)
 	ret = lkl_external_tasks_init(current);
 	if (ret)
 		return ret;
+#ifdef CONFIG_LKL_SMP
+	idle = lkl_create_idle_host(0);
+	if (IS_ERR(idle))
+		return PTR_ERR(idle);
+	wake_up_process(idle);
+#else
 	/* A kernel thread outside PID 1's thread group and signal state. */
 	if (kernel_thread(idle_host_task_loop, NULL, NULL, SIGCHLD) < 0) {
 		lkl_external_tasks_cleanup();
 		return -1;
 	}
+#endif
 	return 0;
 }
 
 void syscalls_cleanup(void)
 {
+#ifdef CONFIG_LKL_SMP
+	unsigned int cpu;
+
+	for (cpu = 0; cpu < lkl_ncpus(); cpu++) {
+		struct task_struct *task = idle_host_tasks[cpu];
+
+		if (task) {
+			struct thread_info *ti = task_thread_info(task);
+
+			lkl_cpu_register_idle_host(cpu, NULL);
+			WRITE_ONCE(idle_host_tasks[cpu], NULL);
+			WRITE_ONCE(ti->dead, true);
+			lkl_ops->sem_up(ti->sched_sem);
+			lkl_ops->thread_join(ti->tid);
+			ti->tid = 0;
+		}
+	}
+	lkl_smp_cleanup();
+#else
 	if (idle_host_task) {
 		struct thread_info *ti = task_thread_info(idle_host_task);
 
@@ -165,6 +273,7 @@ void syscalls_cleanup(void)
 		lkl_ops->sem_up(ti->sched_sem);
 		lkl_ops->thread_join(ti->tid);
 	}
+#endif
 	lkl_external_tasks_cleanup();
 }
 

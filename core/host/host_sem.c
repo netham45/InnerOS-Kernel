@@ -163,8 +163,13 @@ sem_try_fast(struct lkl_sem *s, u64 *state)
     return 0;
 }
 
+#ifdef LKL_SMP
+static void
+host_sem_down(struct lkl_sem *s, void (*cancel)(void))
+#else
 void
 host_op_sem_down(struct lkl_sem *s)
+#endif
 {
     u64 state = H_LOAD(&s->state);
     struct host_wb *b;
@@ -201,6 +206,12 @@ host_op_sem_down(struct lkl_sem *s)
             H_SUB(&s->state, SEM_WAITER);
             r->wchan = NULL;
             host_wb_leave(b, r);
+#ifdef LKL_SMP
+            /* Callers may retire a higher-level wait only after the
+             * host semaphore no longer holds its bucket lock. */
+            if (cancel != NULL)
+                cancel();
+#endif
             host_dead_unwind();
         }
         lkl_prof(LKL_PROF_DOWN_SLEEP, (u64)(unsigned long)s, 0);
@@ -216,3 +227,17 @@ host_op_sem_down(struct lkl_sem *s)
     host_wb_leave(b, r);
     lkl_prof(LKL_PROF_DOWN_END, (u64)(unsigned long)s, 0);
 }
+
+#ifdef LKL_SMP
+void
+host_op_sem_down(struct lkl_sem *s)
+{
+    host_sem_down(s, NULL);
+}
+
+void
+host_op_sem_down_cleanup(struct lkl_sem *s, void (*cancel)(void))
+{
+    host_sem_down(s, cancel);
+}
+#endif

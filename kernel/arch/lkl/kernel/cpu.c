@@ -14,8 +14,17 @@
 #include <linux/delay.h>
 #include <linux/hrtimer.h>
 #include <linux/wait.h>
+#include <linux/init.h>
+#include <linux/sched/topology.h>
+#include <linux/sched/task.h>
+#ifdef CONFIG_LKL_SMP
+#include <asm/external_tasks.h>
+#include <asm/smp.h>
+#include <asm/vcpu.h>
+#endif
 
 /* Patch 0366: opt-in, lease-keyed kthread courtesy. */
+#ifndef CONFIG_LKL_SMP
 static bool lkl_courtesy_lease __read_mostly;
 static DECLARE_WAIT_QUEUE_HEAD(lkl_courtesy_wait);
 
@@ -24,6 +33,15 @@ static int __init lkl_courtesy_lease_setup(char *str)
 	return !kstrtobool(str, &lkl_courtesy_lease);
 }
 __setup("lkl_courtesy_lease=", lkl_courtesy_lease_setup);
+#endif
+
+#ifdef CONFIG_LKL_SMP
+enum lkl_idle_state {
+	LKL_IDLE_RUNNING,	/* carrier has not made an idle wait wakeable */
+	LKL_IDLE_WAITING,	/* native carrier is committed to its idle wait */
+	LKL_IDLE_NOTIFIED,	/* exclusive claim on one pending/counting post */
+};
+#endif
 
 /*
  * This structure is used to get access to the "LKL CPU" that allows us to run
@@ -34,6 +52,234 @@ __setup("lkl_courtesy_lease=", lkl_courtesy_lease_setup);
  * mutex or semaphore. Instead, we use a mutex and a bunch of status data plus a
  * semaphore.
  */
+#ifdef CONFIG_LKL_SMP
+struct lkl_cpu {
+	/* The UP IRQ bitmap uses this latch; SMP posts directly to events. */
+	bool irqs_pending;
+	unsigned long events;
+	unsigned int id;
+	struct task_struct *idle_host;
+	unsigned int idle_state;
+	unsigned long deferred_idle_wakes;
+	struct lkl_sem *target_sem;
+	unsigned int target_sleepers;
+	bool target_handoff, last_grant_targeted;
+	unsigned int owner_state, owner_key;
+	/* Oldest undelivered IRQ: SMP packs the attribution kind in bits 0..2. */
+	u64 irq_pend_tsc;
+	unsigned int irq_pend_owner;
+	/*
+	 * Releases that woke a sleeper and still reserve the unowned CPU for
+	 * it.  Without the reservation a host thread that releases and
+	 * immediately reacquires the CPU (a driver servicing back-to-back
+	 * external syscalls) wins every race and starves the sleepers.
+	 */
+	unsigned int handoffs;
+	/*
+	 * TSC at which the newest reservation was made, and how many arrivals
+	 * have barged past it since a woken sleeper last took the CPU (see
+	 * LKL_CPU_HANDOFF_EXPIRE_TSC).
+	 */
+	u64 handoff_tsc;
+	unsigned int handoff_barges;
+	/* no of times the current thread got the CPU */
+	unsigned int count;
+	/* current thread that owns the CPU */
+	lkl_thread_t owner;
+	int owner_pid;
+	char owner_comm[16];
+	unsigned long owner_work_func;
+	/*
+	 * Always-on lease accounting (see lkl_cpu_acct_hold_begin()): TSC of
+	 * the current hold's outermost acquisition, and the hold kind + 1
+	 * declared by the entry point that took it (0 = none declared).
+	 */
+	u64 acct_start;
+	unsigned int acct_hint;
+	/* Return addresses of the lkl_cpu_get() that began the current hold. */
+	unsigned long acct_pc, acct_caller_pc;
+#if defined(PS5_HOTPATH) && PS5_HOTPATH
+	u64 hold_start_ns;
+	unsigned int profile_index;
+#endif
+} ____cacheline_aligned_in_smp;
+
+static struct lkl_cpu lkl_cpus[NR_CPUS];
+
+/*
+ * This mutex serializes ownership transitions, not Linux execution. The
+ * shared semaphore counts grants to the host's FIFO of any-token waiters.
+ * Each posted unit has one token reserved for it (cpu->handoffs).
+ */
+static struct lkl_mutex *cpu_lock;
+static struct lkl_sem *cpu_sem, *cpu_shutdown_sem;
+static unsigned int cpu_sleepers;
+static unsigned int cpu_max_waiters;
+
+/*
+ * Keep host primitives alive while accessors run or sleep. Shutdown adds a
+ * sentinel to the reference count to reject new acquirers; actual destruction
+ * waits for pre-existing references (including grants and posts) to drain.
+ */
+#define MAX_THREADS 1000000U
+static unsigned int cpu_shutdown_gate;
+
+static unsigned int lkl_cpu_count __read_mostly = 1;
+
+static int __init lkl_ncpus_setup(char *str)
+{
+	int count;
+
+	if (kstrtoint(str, 0, &count))
+		return -EINVAL;
+	lkl_cpu_count = clamp(count, 1, NR_CPUS);
+	return 0;
+}
+early_param("lkl_ncpus", lkl_ncpus_setup);
+
+void __init lkl_cpu_finalize_count(void)
+{
+	lkl_cpu_count = min(lkl_cpu_count, lkl_vcpu_count());
+	lkl_smp_init_cpu_maps();
+}
+
+unsigned int lkl_ncpus(void)
+{
+	return READ_ONCE(lkl_cpu_count);
+}
+
+static inline bool lkl_cpu_valid(int nr)
+{
+	return (unsigned int)nr < lkl_ncpus();
+}
+
+unsigned long lkl_cpu_owner(int nr)
+{
+	return lkl_cpu_valid(nr) ? (unsigned long)READ_ONCE(lkl_cpus[nr].owner) : 0;
+}
+
+unsigned long lkl_cpu_lease_owner(void)
+{
+	return lkl_cpu_owner(0);
+}
+
+static int lkl_cpu_find(lkl_thread_t self)
+{
+	unsigned int nr;
+
+	for (nr = 0; nr < lkl_ncpus(); nr++) {
+		lkl_thread_t owner = READ_ONCE(lkl_cpus[nr].owner);
+
+		if (owner && lkl_ops->thread_equal(owner, self))
+			return nr;
+	}
+	return -1;
+}
+
+int lkl_cpu_self(void)
+{
+	/* DEAD may be raised by the core before any host ops were installed. */
+	if (!READ_ONCE(lkl_ops))
+		return -1;
+	return lkl_cpu_find(lkl_ops->thread_self());
+}
+
+bool lkl_cpu_held_by_self(void)
+{
+	return lkl_cpu_self() >= 0;
+}
+
+/* Only a holder may access transient accounting; UP uses a constant index. */
+static __always_inline struct lkl_cpu *lkl_cpu_this(void)
+{
+	int nr = lkl_cpu_self();
+
+	return nr >= 0 ? &lkl_cpus[nr] : NULL;
+}
+/*
+ * Owner attribution for the lease trace costs a task/comm copy per acquire
+ * and a callback test per get/put; the lean perf build (-DLKL_PERF_LEAN=1)
+ * compiles it out.  The callback is only ever installed by diagnostic builds.
+ */
+#if defined(LKL_PERF_LEAN) && LKL_PERF_LEAN
+#define LKL_CPU_OWNER_TRACE 0
+#else
+#define LKL_CPU_OWNER_TRACE 1
+#endif
+
+#if LKL_CPU_OWNER_TRACE
+static void lkl_cpu_record_owner_task(struct lkl_cpu *cpu)
+{
+	struct thread_info *ti = current_thread_info();
+	struct work_struct *work;
+	size_t i;
+
+	if (!ti || !ti->task) {
+		cpu->owner_pid = 0;
+		cpu->owner_comm[0] = 0;
+		cpu->owner_work_func = 0;
+		return;
+	}
+	work = current_work();
+	cpu->owner_work_func = work ? (unsigned long)READ_ONCE(work->func) : 0;
+	cpu->owner_pid = READ_ONCE(ti->task->pid);
+	for (i = 0; i < sizeof(cpu->owner_comm); i++)
+		WRITE_ONCE(cpu->owner_comm[i], READ_ONCE(ti->task->comm[i]));
+}
+
+/* A diagnostic callback never waits for CPU ownership. */
+#define LKL_CPU_TRACE(cpu, op, thread) do { \
+	if (lkl_ops->cpu_lease_trace) \
+		lkl_ops->cpu_lease_trace(op, thread, (cpu)->owner_pid, \
+			(cpu)->owner_comm, \
+			(unsigned long)__builtin_return_address(0), \
+			0UL /* never __builtin_return_address(1): the caller may have no frame pointer */); \
+} while (0)
+#else
+#define LKL_CPU_TRACE(cpu, op, thread) do { } while (0)
+#endif
+
+/*
+ * Always-on CPU-lease accounting.  Unlike the owner trace above it is not
+ * gated by LKL_PERF_LEAN, PS5_HOTPATH, LKL_EXT_DIAGNOSTIC or the
+ * cpu_lease_trace callback: it is a handful of plain adds on state that is
+ * already protected, plus one rdtsc at the start and one at the end of each
+ * hold (about 33 cycles each).
+ *
+ * A hold is one outermost ownership interval of the lease.  It begins when
+ * cpu.owner goes from none to some (__cpu_try_get_lock() acquiring an
+ * unowned CPU for lkl_cpu_get(), lkl_cpu_try_get() or lkl_cpu_try_run_irq())
+ * and ends when the outermost release (__lkl_cpu_put() taking cpu.count to
+ * zero) clears the owner.  Nested gets by the owner and lkl_cpu_change_owner()
+ * hand-offs (the lease passing between host threads on a task
+ * switch) happen inside one hold and neither split nor start a hold, so one
+ * hold may span several host threads and run several Linux tasks.  gets
+ * counts holds begun; holds[kind] and held_tsc[kind] count holds ended and
+ * their begin-to-release TSC cycles, so a hold in flight is in gets only.
+ *
+ * The kind is decided when the hold ends.  The entry point that took the
+ * lease may declare it (lkl_cpu_acct_hint(): external-task syscall, fault or
+ * other entries, the interrupt path, the boot thread); otherwise the context
+ * of the releasing task decides: interrupt context, the idle task, a kernel
+ * thread, anything else (external-task bookkeeping).
+ *
+ * Waiters are the ungranted global sleepers plus the reserved token grants.
+ * A get that blocked adds its blocked time to the statistics of the token
+ * it eventually acquired.
+ */
+static unsigned int lkl_cpu_waiters(void)
+{
+	unsigned int nr, count = READ_ONCE(cpu_sleepers);
+
+	for (nr = 0; nr < lkl_ncpus(); nr++) {
+		count += READ_ONCE(lkl_cpus[nr].handoffs);
+		count += READ_ONCE(lkl_cpus[nr].target_sleepers);
+		count += READ_ONCE(lkl_cpus[nr].target_handoff);
+	}
+	return count;
+}
+#else
+
 struct lkl_cpu {
 	/* lock that protects the CPU status data */
 	struct lkl_mutex *lock;
@@ -196,6 +442,41 @@ static void lkl_cpu_record_owner_task(void)
  */
 static struct lkl_cpu_acct_snapshot cpu_acct = { .version = 1 };
 
+/* Lease-owner check support (irq.c): the host thread that holds the CPU lease right now (0 = nobody), read without the lock. */
+unsigned long lkl_cpu_lease_owner(void)
+{
+	return (unsigned long)READ_ONCE(cpu.owner);
+}
+
+unsigned int lkl_ncpus(void)
+{
+	return 1;
+}
+
+unsigned long lkl_cpu_owner(int nr)
+{
+	return nr == 0 ? lkl_cpu_lease_owner() : 0;
+}
+
+int lkl_cpu_self(void)
+{
+	lkl_thread_t self, owner;
+
+	/* DEAD may be raised by the core before any host ops were installed. */
+	if (!READ_ONCE(lkl_ops))
+		return -1;
+	self = lkl_ops->thread_self();
+	owner = READ_ONCE(cpu.owner);
+	return owner && lkl_ops->thread_equal(owner, self) ? 0 : -1;
+}
+
+bool lkl_cpu_held_by_self(void)
+{
+	return lkl_cpu_self() >= 0;
+}
+
+#endif
+
 
 /* ---- lease accounting: stalls, slices, phases, irqs, holds ---- */
 #include "cpu_acct.inc"
@@ -208,9 +489,3 @@ static struct lkl_cpu_acct_snapshot cpu_acct = { .version = 1 };
 
 /* ---- host-op bracketing, lease peek, irq pump, courtesy, shutdown, init ---- */
 #include "cpu_irq.inc"
-
-/* Lease-owner check support (irq.c): the host thread that holds the CPU lease right now (0 = nobody), read without the lock. */
-unsigned long lkl_cpu_lease_owner(void)
-{
-	return (unsigned long)READ_ONCE(cpu.owner);
-}

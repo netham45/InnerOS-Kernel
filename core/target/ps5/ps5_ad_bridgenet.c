@@ -112,7 +112,7 @@ void ps5_ad_bridgenet_install(struct lkl_kimports *imp)
 
 void ps5_ad_bridgenet_stats(struct ps5_bridgenet_stats *out)
 {
-    *out = stats;
+    PS5_STATS_READ(out, stats);
 }
 
 /* The inlined drop of every Sony syscall body that holds a reference (dis 0x5139bf-0x5139d0, 0x513fda-0x513ff0, 0x557771-0x557787): atomic decrement, the
@@ -194,7 +194,7 @@ int ps5_ki_kern_socketpair(void *td, int domain, int type, int protocol, int *rs
     if (rsv == 0)
         return E_FAULT;
     if (domain != AF_UNIX_DOMAIN) {
-        stats.refused++;
+        PS5_STAT_INC(stats.refused);
         lkl_printf("ps5: bridgenet kern_socketpair refused: domain %d (the Sony body hardcodes the AF_UNIX descriptor type)\n", domain);
         return PS5_BRIDGENET_ENOSYS;
     }
@@ -251,7 +251,7 @@ int ps5_ki_kern_socketpair(void *td, int domain, int type, int protocol, int *rs
     }
     rsv[0] = fd1;
     rsv[1] = fd2;
-    stats.socketpairs++;
+    PS5_STAT_INC(stats.socketpairs);
     return 0;
 
 close_file1:

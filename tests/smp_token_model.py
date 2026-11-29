@@ -1,0 +1,700 @@
+#!/usr/bin/env python3
+"""Exhaustive interleaving model of the SMP CPU token protocol (K=2).
+
+Explore three small state spaces rather than multiplying unrelated dimensions:
+
+* Lease: up to four one-shot host callers. The transition lock serializes
+  candidates, owner and reservation updates (cpu_lease.inc:76-113,145-222).
+  Kernel registration and the actual host sem_down are separate, as are free
+  publication and sem_up (cpu_lease.inc:365-417,618-716). FIFO means FIFO grants
+  by host semaphore queue order, not Linux registration order or order in which
+  the granted threads run (core/host/host_sem.c:91-149,166-228). Reserved tokens
+  cannot be barged, and either any-token grant may take either reserved token.
+  The targeted caller starts at the bind retry (threads.c:784-807); its grant
+  can use only CPU0. Put alternates the grant class when both classes contend.
+  Unbound control callers reserve the shared task before asking for a token
+  (cpu_lease.inc:432-462,724-818, external_files.inc:632-654, syscalls.c:70-91).
+  DEAD removes an ungranted host waiter before its cancel callback; a grant
+  that won the race returns normally and sees the closed admission flag. The
+  callback cancels the lease registrations and retires its original gate ref
+  (host_sem.c:201-228, cpu_lease.inc:530-581). The DEAD signal and bulk cancels
+  are abstracted; cancellation posts are grouped, not counted as token grants.
+* Wake: two native idle carriers, a borrower and a host kicker, with one or
+  two event bits published either by the host or the rq-lock-holding borrower.
+  Model the latch (cpu.c:38-43), arm/release/resume (cpu_irq.inc:729-805;
+  syscalls.c:119-165), publication vs. release recheck (cpu_irq.inc:394-463;
+  cpu_lease.inc:592-607,678-716), and the separate counted scheduler post
+  (threads.c:305-349). Deferred posts must follow rq unlock, via irq-enable,
+  cpu_relax or put (irq.c:197-218,462-489; cpu_lease.inc:739-744). A free
+  unreserved token with pending events may transiently be WAITING only if a
+  publisher, deferred flusher or releaser still owes it a wake check.
+* Confirm: two entrants can pass admission before the observer's lock-free
+  owner scan. The observer must trylock and rescan before reporting quiet
+  (cpu_lease.inc:145-214, cpu_irq.inc:556-612). An inconclusive probe may retry.
+* Lazy entry/exit and sleep/wake: one established endpoint and a remote
+  waker. Step 1 serializes attach with the state match under pi_lock.
+  Step 2 marks a direct sleeper off-CPU at commit and can post before its
+  token is free; only the sleeper itself reacquires a token.
+* Pinned retry: a migration-disabled task must resume on its source CPU
+  even if its affinity mask changes while it is detached.
+* Vfork progress: the child's completion makes the parent schedulable on
+  the carrier's rq. Borrowing must respect both runnable work and the
+  release-side reservation for EV_RESCHED, even with an endpoint waiter.
+
+With finite callers/events and no productive cycle (puts, posts and drains
+spend one-shot work), exhaustive terminal-state checks rule out stranded FIFO
+waiters under fair scheduling in this bound. They do not assume that a guest
+which never puts must make progress. The model uses sequentially consistent
+steps, folds the wake predicate/CAS/post into one step and omits recursive
+gets, task selection, IRQ handlers and actual host primitive destruction.
+Kernel paths above are relative to kernel/arch/lkl/kernel unless qualified.
+"""
+import argparse
+import sys
+from collections import deque
+from typing import NamedTuple
+
+NONE = -1
+CPUS = (0, 1)
+ANY, TARGET, CONTROL = range(3)  # TARGET always requests CPU0
+NEW, GET, DOWN, WAIT, READY, HOLD, RELEASING, CANCEL, DONE = range(9)
+
+
+class Lease(NamedTuple):
+    # The holder's token and published owner are independently recorded. A
+    # RELEASING thread instead records the semaphore group it still owes a post.
+    callers: tuple
+    owners: tuple = (NONE, NONE)
+    grants: tuple = (NONE, NONE)
+    last_target: bool = False
+    control: int = NONE
+    gate: int = 0
+    dead: bool = False
+    sleepers: tuple = (0, 0)
+    semq: tuple = ((), ())
+    units: tuple = (0, 0)
+
+
+def at(values, index, value):
+    return values[:index] + (value,) + values[index + 1:]
+
+
+def caller(s, i, phase, slot=NONE, **changes):
+    return s._replace(callers=at(s.callers, i, (phase, slot)), **changes)
+
+
+def finish(s, i, **changes):
+    return caller(s, i, DONE, control=NONE if s.control == i else s.control, **changes)
+
+
+def post(s, group, count, mutation):
+    """Host sem_up/dispatch. Units handed to dequeued records are private."""
+    q = s.semq[group]
+    units = s.units[group] + count
+    bad = None
+    while q and units:
+        index = len(q) - 1 if mutation == 'lifo_grant' else 0
+        if index:
+            bad = 'NON_FIFO_GRANT'
+        s = caller(s, q[index], READY)
+        q = q[:index] + q[index + 1:]
+        units -= 1
+    return s._replace(semq=at(s.semq, group, q), units=at(s.units, group, units)), bad
+
+
+def lease_steps(s, roles, allow_dead, mutation):
+    if allow_dead and not s.dead:
+        yield 'DEAD', s._replace(dead=True), None
+    for i, ((pc, slot), role) in enumerate(zip(s.callers, roles)):
+        group = TARGET if role == TARGET else ANY
+        if pc == NEW:
+            if s.dead:
+                yield 'reject-new', finish(s, i), None
+            elif role != CONTROL or mutation == 'skip_control_reservation':
+                yield 'pin', caller(s, i, GET, gate=s.gate + 1), None
+            elif s.control == NONE:
+                yield 'reserve-control', caller(s, i, GET, control=i, gate=s.gate + 1), None
+        elif pc in (GET, READY):
+            if s.dead:
+                label = 'dead-return-granted' if pc == READY else 'reject-pinned'
+                yield label, finish(s, i, gate=s.gate - 1), None
+                continue
+            candidates = (0,) if group == TARGET else (i % 2, 1 - i % 2)
+            want = group if pc == READY else NONE
+            nr = next((c for c in candidates if s.grants[c] == want and
+                       (s.owners[c] == NONE or mutation == 'ignore_owner')), NONE)
+            if nr != NONE:
+                label = ('take-target-grant' if group == TARGET else 'take-any-grant') if pc == READY else 'take-free'
+                yield label, caller(s, i, HOLD, nr, owners=at(s.owners, nr, i),
+                                    grants=at(s.grants, nr, NONE), gate=s.gate - 1), None
+            elif pc == GET:
+                label = 'register-target' if group == TARGET else 'register-any'
+                yield label, caller(s, i, DOWN,
+                                    sleepers=at(s.sleepers, group, s.sleepers[group] + 1)), None
+        elif pc == DOWN:
+            if s.units[group]:
+                yield 'consume-counted-unit', caller(s, i, READY,
+                                                    units=at(s.units, group, s.units[group] - 1)), None
+            else:
+                yield 'host-enqueue', caller(s, i, WAIT,
+                                             semq=at(s.semq, group, s.semq[group] + (i,))), None
+        elif pc == WAIT and s.dead:
+            # Drop the host semaphore bucket lock before taking cpu_lock.
+            q = tuple(waiter for waiter in s.semq[group] if waiter != i)
+            yield 'dead-host-dequeue', caller(s, i, CANCEL, semq=at(s.semq, group, q)), None
+        elif pc == CANCEL:
+            t = s._replace(grants=(NONE, NONE), sleepers=(0, 0))
+            for g in (ANY, TARGET):
+                t, _ = post(t, g, s.sleepers[g], None)
+            inflight = any(p == RELEASING and sem != NONE for p, sem in s.callers)
+            label = 'cancel-inflight-grant' if inflight else 'dead-cancel'
+            yield label, finish(t, i, gate=t.gate - (mutation != 'skip_gate_retire')), None
+        elif pc == HOLD:
+            any_wait, target_wait = s.sleepers
+            handoff = NONE
+            if not s.dead:
+                if slot == 0 and target_wait and (not any_wait or not s.last_target):
+                    handoff = TARGET
+                elif any_wait:
+                    handoff = ANY
+            sleepers = s.sleepers
+            if handoff != NONE:
+                sleepers = at(sleepers, handoff, sleepers[handoff] - 1)
+            label = 'reserve-target-contended' if handoff == TARGET and any_wait else 'publish-free'
+            yield label, caller(s, i, RELEASING, handoff,
+                                owners=at(s.owners, slot, NONE),
+                                grants=at(s.grants, slot, handoff), sleepers=sleepers,
+                                last_target=(handoff == TARGET if slot == 0 and handoff != NONE
+                                             else s.last_target), gate=s.gate + 1), None
+        elif pc == RELEASING:
+            t, bad = s, None
+            label = 'finish-put'
+            if slot != NONE and not (slot == ANY and mutation == 'drop_fifo_post'):
+                label = 'post-with-fifo-tail' if len(s.semq[slot]) > 1 else 'post-grant'
+                t, bad = post(s, slot, 1, mutation)
+            yield label, finish(t, i, gate=t.gate - 1), bad
+
+
+def lease_check(s, roles, terminal):
+    for nr in CPUS:
+        holders = tuple(i for i, th in enumerate(s.callers) if th == (HOLD, nr))
+        published = (s.owners[nr],) if s.owners[nr] != NONE else ()
+        if holders != published:
+            return 'TOKEN_OWNERSHIP'
+    if any(role == CONTROL and pc not in (NEW, DONE) and s.control != i
+           for i, ((pc, _), role) in enumerate(zip(s.callers, roles))):
+        return 'CONTROL_BEFORE_TOKEN'
+    if s.gate != sum(pc in (GET, DOWN, WAIT, READY, RELEASING, CANCEL) for pc, _ in s.callers):
+        return 'GATE_IMBALANCE'
+    if terminal and any(pc != DONE for pc, _ in s.callers):
+        return 'STARVED_WAITER'
+    if terminal and not s.dead and (any(s.units) or any(s.sleepers) or any(s.semq) or
+                                    s.grants != (NONE, NONE)):
+        return 'STRANDED_GRANT'
+    return None
+
+
+FREE, CARRIER, BORROWER = -1, 0, 1
+RUNNING, WAITING, NOTIFIED = range(3)
+BORROW_NEW, RQ_LOCKED, RQ_UNLOCKED, PUT_CHECKED, BORROW_DONE = range(5)
+
+
+class Lane(NamedTuple):
+    owner: int = CARRIER
+    latch: int = RUNNING
+    events: int = 0
+    drained: bool = False   # carrier has passed its last poll before lending
+    rechecks: int = 0       # bit per releaser, outliving owner publication
+    late_arm: bool = False
+    sem: int = 0
+    sched_post: bool = False
+
+
+class Wake(NamedTuple):
+    remaining: int
+    lanes: tuple = (Lane(), Lane())
+    borrower: int = BORROW_NEW
+    cpu: int = NONE
+    guest_check: int = NONE
+    host_check: int = NONE
+    deferred: int = 0
+
+
+def lane(s, nr, **changes):
+    return s._replace(lanes=at(s.lanes, nr, s.lanes[nr]._replace(**changes)))
+
+
+def maybe_notify(s, nr):
+    c = s.lanes[nr]
+    if c.owner == FREE and c.events and c.latch == WAITING:
+        return lane(s, nr, latch=NOTIFIED, sem=c.sem + 1)
+    return s
+
+
+def publish(s, nr):
+    c = s.lanes[nr]
+    return lane(s, nr, events=c.events | (1 << (s.remaining - 1)))._replace(
+        remaining=s.remaining - 1)
+
+
+def flush(s):
+    t = s._replace(deferred=0)
+    for nr in CPUS:
+        if s.deferred & (1 << nr):
+            t = maybe_notify(t, nr)
+    return t
+
+
+def wake_steps(s, mutation):
+    for nr, c in enumerate(s.lanes):
+        if c.owner == CARRIER and c.latch == RUNNING and not c.drained:
+            yield 'carrier-poll', lane(s, nr, events=0, drained=True), None
+        elif c.owner == CARRIER and c.drained:
+            late = mutation == 'publish_free_before_arm'
+            if c.latch == RUNNING and not late:
+                yield 'arm-idle', lane(s, nr, latch=WAITING), None
+            else:
+                yield 'idle-publish-free', lane(s, nr, owner=FREE, drained=False,
+                                                 rechecks=c.rechecks | (1 << CARRIER),
+                                                 late_arm=late), None
+        if c.late_arm and not c.rechecks & (1 << CARRIER):
+            yield 'arm-after-publish', lane(s, nr, late_arm=False, latch=WAITING), None
+        for releaser in (CARRIER, BORROWER):
+            if c.rechecks & (1 << releaser):
+                t = lane(s, nr, rechecks=c.rechecks & ~(1 << releaser))
+                yield 'release-recheck', maybe_notify(t, nr), None
+        if c.sched_post:
+            yield 'scheduler-post', lane(s, nr, sem=c.sem + 1, sched_post=False), None
+        if c.sem and not c.drained and not c.rechecks & (1 << CARRIER):
+            if c.owner == CARRIER and c.latch != RUNNING:
+                # If a kick claimed the latch, consume both counts, no
+                # matter which post got to sched_sem first.
+                need = 1 + (c.latch == NOTIFIED)
+                if c.sem >= need:
+                    label = 'resume-with-two-posts' if need == 2 else 'resume-scheduled'
+                    yield label, lane(s, nr, latch=RUNNING, sem=c.sem - need), None
+            elif c.owner == FREE:
+                yield 'resume-notified-free', lane(s, nr, owner=CARRIER,
+                                                   latch=RUNNING, sem=c.sem - 1), None
+            elif c.owner == BORROWER:
+                yield 'resume-lost-borrow-race', lane(s, nr, latch=WAITING,
+                                                      sem=c.sem - 1), None
+        if s.host_check == NONE and s.remaining:
+            yield 'host-publish-event', publish(s, nr)._replace(host_check=nr), None
+    if s.host_check != NONE:
+        yield 'host-recheck', maybe_notify(s, s.host_check)._replace(host_check=NONE), None
+    if s.borrower == BORROW_NEW:
+        for nr, c in enumerate(s.lanes):
+            if c.owner == FREE:
+                yield 'borrow', lane(s, nr, owner=BORROWER)._replace(borrower=RQ_LOCKED, cpu=nr), None
+    elif s.borrower == RQ_LOCKED:
+        if s.guest_check != NONE:
+            nr = s.guest_check
+            c = s.lanes[nr]
+            defer = (1 << nr) if c.owner == FREE and c.latch == WAITING else 0
+            label = 'defer-kick' if defer else 'kick-target-not-waiting'
+            yield label, s._replace(deferred=s.deferred | defer, guest_check=NONE), None
+        else:
+            for nr in CPUS:
+                if s.remaining:
+                    yield 'guest-publish-event', publish(s, nr)._replace(guest_check=nr), None
+            yield 'rq-unlock', s._replace(borrower=RQ_UNLOCKED), None
+            if s.deferred and mutation == 'flush_before_rq_unlock':
+                t = flush(s)
+                yield 'early-flush', t, 'POST_UNDER_RQ_LOCK' if t.lanes != s.lanes else None
+    elif s.borrower == RQ_UNLOCKED:
+        t = flush(lane(s, s.cpu, events=0))
+        if s.deferred or s.lanes[s.cpu].events:
+            yield 'irq-enable-flush', t, None
+            yield 'cpu-relax-flush', t, None
+        label = 'put-flush-deferred' if s.deferred else 'put-poll'
+        yield label, t._replace(borrower=PUT_CHECKED), None
+    elif s.borrower == PUT_CHECKED:
+        c = s.lanes[s.cpu]
+        t = lane(s, s.cpu, owner=FREE, rechecks=c.rechecks | (1 << BORROWER))
+        yield 'borrower-publish-free', t._replace(borrower=BORROW_DONE), None
+        if c.latch != RUNNING:
+            t = lane(s, s.cpu, owner=CARRIER, sched_post=True)
+            yield 'scheduler-transfer', t._replace(borrower=BORROW_DONE), None
+
+
+def wake_check(s, terminal):
+    for nr, c in enumerate(s.lanes):
+        owes_check = (c.rechecks or s.host_check == nr or s.guest_check == nr or
+                      s.deferred & (1 << nr) or c.late_arm)
+        if c.owner == FREE and c.events and c.latch != NOTIFIED and not owes_check:
+            return 'LOST_IDLE_WAKE'
+        # The carrier can only have one idle notification per armed wait.
+        sched_counted = (c.owner == CARRIER and c.latch != RUNNING and
+                         not c.drained and not c.sched_post)
+        if c.sem != int(c.latch == NOTIFIED) + int(sched_counted):
+            return 'BAD_IDLE_POST_COUNT'
+    if terminal and (s.remaining or any(c.events for c in s.lanes)):
+        return 'UNDRAINED_EVENT'
+    return None
+
+
+# Normal detached returns drop the token before clearing on_cpu. Direct
+# sleep instead clears in the commit section, which cannot run Linux again
+# until the host has consumed its notification and reacquired a token.
+USER, DETACHED, SLEEP_INTENT, ATTACHED, BLOCKED, RESUMED, RETURNING, RELEASED, LEFT = range(9)
+
+
+class Lazy(NamedTuple):
+    phase: int = USER
+    token: int = NONE
+    on_cpu: bool = False
+    on_rq: bool = False
+    running: bool = True
+    woke: bool = False
+    post: bool = False
+    second_token: bool = False
+    passes: int = 0
+    rcu_reported: bool = False
+
+
+def lazy_steps(s, direct, sleep, mutation):
+    if s.phase == USER:
+        yield 'enter-detached', s._replace(
+            phase=DETACHED, token=0, on_cpu=True, passes=int(mutation == 'eager_entry_pass')), None
+    if s.phase == DETACHED and sleep:
+        yield 'store-sleep-state', s._replace(phase=SLEEP_INTENT, running=False), None
+    if s.phase == DETACHED and not sleep:
+        if mutation == 'attach_without_sleep':
+            yield 'attach-running', s._replace(phase=ATTACHED, on_rq=True, passes=1), None
+        yield 'leave-detached', s._replace(
+            phase=RETURNING, on_cpu=mutation != 'clear_on_cpu_early',
+            passes=s.passes + int(mutation == 'eager_exit_pass')), None
+    if s.phase == SLEEP_INTENT:
+        if direct:
+            if not s.rcu_reported and mutation != 'report_rcu_under_rq_lock':
+                yield 'report-rcu-before-locks', s._replace(rcu_reported=True), None
+            elif s.running:
+                yield 'wake-cancelled-block', s._replace(phase=RESUMED), None
+            elif not s.rcu_reported:
+                # The report can synchronously wake the RCU kthread and try
+                # to take the runqueue lock already held for the block.
+                yield 'report-rcu-under-rq-lock', s, 'DIRECT_RCU_UNDER_LOCK'
+            else:
+                yield 'commit-direct-block', s._replace(
+                    phase=BLOCKED, on_cpu=False), None
+        else:
+            yield 'attach-for-sleep', s._replace(phase=ATTACHED, on_rq=True, passes=s.passes + 1), None
+    if s.phase == ATTACHED:
+        if s.running:
+            yield 'schedule-sees-running', s._replace(phase=RESUMED), None
+        else:
+            yield 'schedule-blocks', s._replace(
+                phase=BLOCKED, token=NONE, on_cpu=False, on_rq=False, passes=s.passes + 1), None
+    if direct and s.phase == BLOCKED and s.token != NONE:
+        yield 'release-direct-block', s._replace(token=NONE), None
+    if not s.running and not s.woke:
+        if s.phase == SLEEP_INTENT:
+            yield 'remote-wake-detached', s._replace(
+                running=True, woke=True, on_rq=mutation == 'enqueue_detached_wake'), None
+        if s.phase == ATTACHED:
+            yield 'remote-wake-attached', s._replace(running=True, woke=True), None
+        if s.phase == BLOCKED and not s.on_cpu:
+            yield 'remote-wake-blocked', s._replace(
+                running=True, woke=True, on_rq=not direct,
+                second_token=mutation == 'wake_hands_token' and s.token != NONE), None
+    if s.phase == BLOCKED and s.running:
+        if direct and not s.post:
+            label = 'post-before-release' if s.token != NONE else 'post-after-release'
+            yield label, s._replace(post=True), None
+        if s.token == NONE and (s.post or (not direct and s.on_rq)):
+            for cpu in CPUS:
+                yield f'resume-on-{cpu}', s._replace(
+                    phase=RESUMED, token=cpu, on_cpu=True, post=False,
+                    passes=s.passes + int(not direct)), None
+    if s.phase == RESUMED:
+        yield 'leave-attached' if s.on_rq else 'leave-detached', s._replace(
+            phase=RETURNING, passes=s.passes + int(s.on_rq), on_rq=False), None
+    if s.phase == RETURNING:
+        yield 'publish-token-free', s._replace(phase=RELEASED, token=NONE), None
+    if s.phase == RELEASED:
+        yield 'clear-after-release', s._replace(phase=LEFT, on_cpu=False), None
+
+
+def lazy_check(s, terminal, direct, sleep):
+    if s.second_token:
+        return 'DIRECT_WAKE_REASSIGNED_TOKEN'
+    if s.token != NONE and not s.on_cpu and not (direct and s.phase == BLOCKED):
+        return 'ON_CPU_CLEARED_WITH_TOKEN'
+    if s.phase in (DETACHED, SLEEP_INTENT) and s.on_rq:
+        return 'DETACHED_WAKE_ENQUEUED'
+    if s.phase == ATTACHED and not sleep:
+        return 'ATTACHED_WITHOUT_SLEEP'
+    if (direct or not sleep) and s.passes:
+        return 'DETACHED_SCHED_PASS'
+    if terminal and (s.phase != LEFT or s.on_cpu or s.on_rq or s.post or s.woke != sleep):
+        return 'STRANDED_ENDPOINT'
+    return None
+
+
+class PinnedRetry(NamedTuple):
+    token: int = NONE
+    entered: bool = False
+
+
+def pinned_retry_steps(s, mutation):
+    # The task is pinned to CPU 0, but its changed mask contains only CPU 1.
+    source, allowed = CPUS
+    if s.entered:
+        return
+    if s.token == NONE:
+        yield 'take-pinned-token', s._replace(token=source), None
+        yield 'borrow-other-token', s._replace(token=allowed), None
+    elif s.token == source and mutation != 'check_pinned_mask':
+        yield 'resume-pinned', s._replace(entered=True), None
+    else:
+        target = allowed if mutation == 'retry_pinned_on_allowed' else source
+        # No other state can change after rejecting the retry's own token.
+        loop = 'PINNED_RESUME_RETRY_LOOP' if target == s.token else None
+        yield 'retry-pinned-token', s._replace(token=target), loop
+
+
+def pinned_retry_check(s, terminal):
+    if terminal and not s.entered:
+        return 'STRANDED_PINNED_TASK'
+    return None
+
+
+class Vfork(NamedTuple):
+    owner: int
+    parent_runnable: bool = True
+    resched: bool = False
+    waiter: bool = False
+    granted: bool = False
+    parent_resumed: bool = False
+
+
+def vfork_steps(s, mutation):
+    if s.parent_runnable and not s.resched:
+        yield 'publish-parent-kick', s._replace(resched=True), None
+    if s.owner == BORROWER and (s.waiter or s.parent_runnable):
+        pending = s.parent_runnable
+        grant = s.waiter and (not pending or mutation == 'grant_before_kernel_work')
+        yield 'release-with-work' if pending else 'release-after-parent', s._replace(
+            owner=FREE, resched=pending or s.resched, granted=grant), (
+                'GRANTED_WITH_KERNEL_WORK' if pending and grant else None)
+    if s.owner == FREE and not s.granted:
+        if s.resched:
+            yield 'carrier-takes-token', s._replace(owner=CARRIER), None
+        if s.parent_runnable and mutation == 'borrow_with_runnable_parent':
+            yield 'borrow-token', s._replace(owner=BORROWER), 'BORROWED_WITH_RUNNABLE_PARENT'
+    if s.owner == CARRIER and s.parent_runnable:
+        yield 'resume-vfork-parent', s._replace(
+            parent_runnable=False, parent_resumed=True, resched=False, owner=FREE,
+            granted=s.waiter), None
+    if s.granted and not (mutation == 'refuse_busy_grant' and s.parent_runnable):
+        yield 'waiter-consumes-grant', s._replace(granted=False, waiter=False, owner=BORROWER), None
+
+
+def vfork_check(s, terminal):
+    if terminal and (not s.parent_resumed or s.waiter or s.granted):
+        return 'STRANDED_VFORK'
+    return None
+
+
+LAZY_CASES = {
+    'lazy-entry': (False, False, ('enter-detached', 'leave-detached', 'clear-after-release')),
+    'lazy-sleep': (False, True, ('remote-wake-detached', 'remote-wake-attached',
+                                'schedule-sees-running', 'schedule-blocks', 'resume-on-1')),
+    'direct-sleep': (True, True, ('report-rcu-before-locks', 'remote-wake-detached',
+                                 'wake-cancelled-block',
+                                 'commit-direct-block', 'release-direct-block',
+                                 'remote-wake-blocked', 'post-before-release',
+                                 'post-after-release', 'resume-on-1')),
+}
+PINNED_COVERAGE = ('take-pinned-token', 'borrow-other-token',
+                   'retry-pinned-token', 'resume-pinned')
+VFORK_CASES = {
+    'vfork-borrow': (Vfork(FREE), ('publish-parent-kick', 'resume-vfork-parent')),
+    'vfork-grant': (Vfork(BORROWER, waiter=True), ('release-with-work', 'resume-vfork-parent',
+                                                 'waiter-consumes-grant')),
+    'vfork-late-enqueue': (Vfork(FREE, waiter=True, granted=True, resched=True),
+                           ('waiter-consumes-grant', 'release-with-work', 'resume-vfork-parent')),
+}
+
+
+ENT_NEW, ADMITTED, OWNED, ENT_DONE = range(4)
+PROBE_NEW, PROBE_SCAN, PROBE_CONFIRM, PROBE_DONE = range(4)
+
+
+class Confirm(NamedTuple):
+    entrants: tuple = (ENT_NEW, ENT_NEW)
+    probe: int = PROBE_NEW
+    attempts: int = 2
+
+
+def confirm_steps(s, mutation):
+    owned = OWNED in s.entrants
+    publishing = ADMITTED in s.entrants  # this entrant holds cpu_lock
+    for cpu, pc in enumerate(s.entrants):
+        if pc == ENT_NEW and not publishing:
+            label = 'admit-before-owner' if s.probe == PROBE_NEW else 'reject-after-close'
+            phase = ADMITTED if s.probe == PROBE_NEW else ENT_DONE
+            yield label, s._replace(entrants=at(s.entrants, cpu, phase)), None
+        elif pc == ADMITTED:
+            yield 'publish-owner', s._replace(entrants=at(s.entrants, cpu, OWNED)), None
+        elif pc == OWNED and not publishing:
+            yield 'release-owner', s._replace(entrants=at(s.entrants, cpu, ENT_DONE)), None
+    if s.probe == PROBE_NEW:
+        yield 'close-admission', s._replace(probe=PROBE_SCAN), None
+    elif s.probe == PROBE_SCAN:
+        if owned:
+            yield 'scan-sees-owner', busy(s), None
+        else:
+            yield 'scan-sees-free', s._replace(probe=PROBE_CONFIRM), None
+    elif s.probe == PROBE_CONFIRM:
+        if publishing and mutation != 'skip_confirm_trylock':
+            yield 'trylock-busy', busy(s), None
+        elif owned:
+            yield 'rescan-sees-owner', busy(s), None
+        else:
+            yield 'confirm-quiet', s._replace(probe=PROBE_DONE), 'FALSE_QUIET' if publishing else None
+
+
+def busy(s):
+    return s._replace(attempts=s.attempts - 1,
+                      probe=PROBE_SCAN if s.attempts > 1 else PROBE_DONE)
+
+
+def confirm_check(s, terminal):
+    if terminal and (s.probe != PROBE_DONE or any(pc != ENT_DONE for pc in s.entrants)):
+        return 'STUCK_CONFIRM'
+    return None
+
+
+def explore(s0, steps, check):
+    parent = {s0: (None, 'initial')}
+    todo = deque([s0])
+    covered = set()
+    while todo:
+        s = todo.popleft()
+        advanced = False
+        for label, t, bad in steps(s):
+            advanced = True
+            covered.add(label)
+            if t not in parent:
+                parent[t] = (s, label)
+                todo.append(t)
+            bad = bad or check(t, False)
+            if bad:
+                return len(parent), covered, bad, trace(parent, s) + [(label, t)]
+        if not advanced:
+            bad = check(s, True)
+            if bad:
+                return len(parent), covered, bad, trace(parent, s)
+    return len(parent), covered, None, ()
+
+
+def trace(parent, s):
+    path = []
+    while s is not None:
+        prev, label = parent[s]
+        path.append((label, s))
+        s = prev
+    return path[::-1]
+
+
+LEASE_CASES = {
+    'fifo': ((ANY, ANY, ANY, ANY), False, ('post-with-fifo-tail', 'take-any-grant', 'consume-counted-unit')),
+    'target': ((ANY, ANY, ANY, TARGET), False, ('reserve-target-contended', 'take-target-grant')),
+    'control': ((ANY, ANY, CONTROL, CONTROL), False, ('reserve-control', 'take-any-grant')),
+    'dead': ((ANY, ANY, CONTROL), True, ('dead-cancel', 'cancel-inflight-grant', 'dead-return-granted')),
+}
+WAKE_COVERAGE = ('arm-idle', 'resume-notified-free', 'resume-lost-borrow-race',
+                 'resume-with-two-posts', 'defer-kick', 'irq-enable-flush',
+                 'cpu-relax-flush', 'put-flush-deferred')
+CONFIRM_COVERAGE = ('trylock-busy', 'rescan-sees-owner', 'confirm-quiet')
+MUTANTS = {
+    'ignore_owner': ('fifo', 'TOKEN_OWNERSHIP'),
+    'lifo_grant': ('fifo', 'NON_FIFO_GRANT'),
+    'drop_fifo_post': ('fifo', 'STARVED_WAITER'),
+    'skip_control_reservation': ('control', 'CONTROL_BEFORE_TOKEN'),
+    'skip_gate_retire': ('dead', 'GATE_IMBALANCE'),
+    'publish_free_before_arm': ('wake-1', 'LOST_IDLE_WAKE'),
+    'flush_before_rq_unlock': ('wake-1', 'POST_UNDER_RQ_LOCK'),
+    'skip_confirm_trylock': ('confirm', 'FALSE_QUIET'),
+    'eager_entry_pass': ('lazy-entry', 'DETACHED_SCHED_PASS'),
+    'eager_exit_pass': ('lazy-entry', 'DETACHED_SCHED_PASS'),
+    'attach_without_sleep': ('lazy-entry', 'ATTACHED_WITHOUT_SLEEP'),
+    'enqueue_detached_wake': ('lazy-sleep', 'DETACHED_WAKE_ENQUEUED'),
+    'clear_on_cpu_early': ('lazy-entry', 'ON_CPU_CLEARED_WITH_TOKEN'),
+    'wake_hands_token': ('direct-sleep', 'DIRECT_WAKE_REASSIGNED_TOKEN'),
+    'report_rcu_under_rq_lock': ('direct-sleep', 'DIRECT_RCU_UNDER_LOCK'),
+    'check_pinned_mask': ('pinned-retry', 'PINNED_RESUME_RETRY_LOOP'),
+    'retry_pinned_on_allowed': ('pinned-retry', 'PINNED_RESUME_RETRY_LOOP'),
+    'borrow_with_runnable_parent': ('vfork-borrow', 'BORROWED_WITH_RUNNABLE_PARENT'),
+    'grant_before_kernel_work': ('vfork-grant', 'GRANTED_WITH_KERNEL_WORK'),
+    'refuse_busy_grant': ('vfork-late-enqueue', 'STRANDED_VFORK'),
+}
+
+
+def run(case, mutation=None):
+    if case in LEASE_CASES:
+        roles, dead, _ = LEASE_CASES[case]
+        return explore(Lease(callers=((NEW, NONE),) * len(roles)),
+                       lambda s: lease_steps(s, roles, dead, mutation),
+                       lambda s, terminal: lease_check(s, roles, terminal))
+    if case in LAZY_CASES:
+        direct, sleep, _ = LAZY_CASES[case]
+        return explore(Lazy(), lambda s: lazy_steps(s, direct, sleep, mutation),
+                       lambda s, terminal: lazy_check(s, terminal, direct, sleep))
+    if case == 'pinned-retry':
+        return explore(PinnedRetry(), lambda s: pinned_retry_steps(s, mutation), pinned_retry_check)
+    if case in VFORK_CASES:
+        initial, _ = VFORK_CASES[case]
+        return explore(initial, lambda s: vfork_steps(s, mutation), vfork_check)
+    if case == 'confirm':
+        return explore(Confirm(), lambda s: confirm_steps(s, mutation), confirm_check)
+    return explore(Wake(remaining=int(case[-1])), lambda s: wake_steps(s, mutation), wake_check)
+
+
+def report(case, mutation=None, expected=None, required=()):
+    n, covered, bad, path = run(case, mutation)
+    missing = set(required) - covered
+    ok = bad == expected and not missing
+    print(f"{'ok' if ok else 'FAIL'} {case} {mutation or 'clean'}: {n} states, {bad or 'no violations'}")
+    if missing:
+        print('  missing transitions:', ', '.join(sorted(missing)))
+    if path:
+        for label, s in path:
+            print('  ', label, s)
+    return ok
+
+
+def main():
+    cases = (*LEASE_CASES, 'wake-1', 'wake-2', 'confirm', *LAZY_CASES, 'pinned-retry', *VFORK_CASES)
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument('--case', choices=cases)
+    p.add_argument('--mutation', choices=MUTANTS)
+    p.add_argument('--selftest', action='store_true')
+    a = p.parse_args()
+    if a.selftest:
+        ok = True
+        for case in cases:
+            if case in LEASE_CASES:
+                required = LEASE_CASES[case][2]
+            elif case in LAZY_CASES:
+                required = LAZY_CASES[case][2]
+            elif case == 'pinned-retry':
+                required = PINNED_COVERAGE
+            elif case in VFORK_CASES:
+                required = VFORK_CASES[case][1]
+            else:
+                required = CONFIRM_COVERAGE if case == 'confirm' else WAKE_COVERAGE
+            ok &= report(case, required=required)
+        for mutation, (case, expected) in MUTANTS.items():
+            ok &= report(case, mutation, expected)
+        print('RESULT', 'OK' if ok else 'FAIL')
+        return 0 if ok else 1
+    if a.mutation:
+        return 0 if report(a.case or MUTANTS[a.mutation][0], a.mutation) else 1
+    return 0 if all([report(case) for case in ((a.case,) if a.case else cases)]) else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

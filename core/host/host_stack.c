@@ -124,18 +124,34 @@ stack_create(void)
     u64 npages = task_pages();
     u32 nblocks = (u32)(npages / BLOCK_PG), i, j;
     struct host_stack_priv *p;
+#if defined(LKL_SMP) && LKL_TARGET_RAM_DONATION
+    unsigned pc;
+#endif
 
     p = host_kmalloc(STACK_PRIV_SIZE(npages, nblocks), 1);
     if (p == NULL)
         return NULL;
     p->npages = npages;
     p->nblocks = nblocks;
+#if defined(LKL_SMP) && LKL_TARGET_RAM_DONATION
+    if (lkl_target_kva_claim(npages * PAGE_SZ + GUARD_SZ, &pc) != 0) {
+        host_kfree(p);
+        return NULL;
+    }
+#endif
     p->kva = HK(kva_alloc)(npages * PAGE_SZ + GUARD_SZ);
+#if defined(LKL_SMP) && LKL_TARGET_RAM_DONATION
+    lkl_target_pt_drop_kva(pc);
+#endif
     if (p->kva == 0) {
         host_kfree(p);
         return NULL;
     }
+#if defined(LKL_SMP) && LKL_TARGET_RAM_DONATION
+    if (lkl_target_pt_claim_kva(p->kva, npages * PAGE_SZ + GUARD_SZ, 0, &pc) != 0) {
+#else
     if (LKL_TARGET_RAM_DONATION && lkl_target_pt_check_kva(p->kva, npages * PAGE_SZ + GUARD_SZ, 0) != 0) {
+#endif
         HK(kva_free)(p->kva, npages * PAGE_SZ + GUARD_SZ);          /* the page-table pool is near its floor: no new thread stack (ENOMEM), never a panic */
         host_kfree(p);
         return NULL;
@@ -144,6 +160,9 @@ stack_create(void)
         int single = 0;
 
         if (host_group_alloc(&p->page[i * BLOCK_PG], &single) != 0) {
+#if defined(LKL_SMP) && LKL_TARGET_RAM_DONATION
+            lkl_target_pt_drop_kva(pc);
+#endif
             if (i != 0)
                 HK(pmap_qremove)(p->kva + GUARD_SZ, (int)(i * BLOCK_PG));
             for (j = 0; j < i; j++)
@@ -155,6 +174,9 @@ stack_create(void)
         STACK_SINGLE(p)[i] = (unsigned char)single;
         HK(pmap_qenter)(p->kva + GUARD_SZ + (u64)i * BLOCK_PG * PAGE_SZ, &p->page[i * BLOCK_PG], BLOCK_PG);
     }
+#if defined(LKL_SMP) && LKL_TARGET_RAM_DONATION
+    lkl_target_pt_drop_kva(pc);
+#endif
     return p;
 }
 

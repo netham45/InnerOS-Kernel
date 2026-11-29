@@ -7,6 +7,9 @@
 #include <asm/types.h>
 #include <asm/processor.h>
 #include <asm/host_ops.h>
+#ifdef CONFIG_LKL_SMP
+#include <linux/compiler.h>
+#endif
 
 #define __HAVE_ARCH_OBJECT_IS_ON_STACK
 static inline int arch_object_is_on_stack(const void *obj)
@@ -30,12 +33,20 @@ struct thread_info {
 	unsigned long flags;
 	unsigned long syscall_work;
 	int preempt_count;
+#ifdef CONFIG_LKL_SMP
+	unsigned int cpu;
+#endif
 	struct lkl_sem *sched_sem;
 	struct lkl_jmp_buf sched_jb;
 	struct lkl_jmp_buf ext_user_exit_jb;
 	bool dead;
 	lkl_thread_t tid;
+#ifdef CONFIG_LKL_SMP
+	bool sched_handoff;
+	void *bootstrap_arg;
+#else
 	struct task_struct *prev_sched;
+#endif
 	unsigned long stackend;
 };
 
@@ -47,11 +58,38 @@ struct thread_info {
 }
 
 /* how to get the thread information struct from C */
+#ifdef CONFIG_LKL_SMP
+static inline struct thread_info *current_thread_info(void)
+{
+	void **slot = lkl_smp_ops.thread_cur_slot();
+
+	return slot ? READ_ONCE(*slot) : NULL;
+}
+
+static inline void lkl_thread_set_current(struct thread_info *ti)
+{
+	WRITE_ONCE(*lkl_smp_ops.thread_cur_slot(), ti);
+}
+
+void lkl_thread_token_enter(int cpu);
+void lkl_thread_token_leave(void);
+bool lkl_thread_schedule_allowed(struct task_struct *prev);
+u64 lkl_thread_borrowed_schedule_refusals(void);
+void lkl_thread_sched_jb(void);
+struct task_struct *lkl_thread_switch_resume(struct thread_info *ti);
+void lkl_thread_switch_finish(void);
+#define finish_arch_post_lock_switch() lkl_thread_switch_finish()
+
+struct task_struct *lkl_sched_token_current(int cpu);
+bool lkl_sched_migrate_parked(struct task_struct *p, int cpu);
+bool lkl_sched_wake_host(struct task_struct *p, lkl_thread_t tid);
+#else
 extern struct thread_info *_current_thread_info;
 static inline struct thread_info *current_thread_info(void)
 {
 	return _current_thread_info;
 }
+#endif
 
 /* thread information allocation */
 unsigned long *arch_alloc_thread_stack_node(struct task_struct *, int node);
@@ -76,6 +114,9 @@ void threads_cleanup(void);
 #define TIF_SYSCALL_TRACEPOINT		13
 #define TIF_SINGLESTEP			14	/* PTRACE_SINGLESTEP: the native context returns to user mode with TF set */
 #define TIF_FORCED_TF			15	/* TF was set by the debugger, not by the tracee (hidden from PTRACE_GETREGS, cleared again by user_disable_single_step) */
+#ifdef CONFIG_LKL_SMP
+#define TIF_LKL_PARK_PENDING		16
+#endif
 
 #define _TIF_SYSCALL_TRACE		(1UL << TIF_SYSCALL_TRACE)
 #define _TIF_NOTIFY_RESUME		(1UL << TIF_NOTIFY_RESUME)

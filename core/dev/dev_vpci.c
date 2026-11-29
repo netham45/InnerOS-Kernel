@@ -315,7 +315,11 @@ common_read(struct dev_vdev *dev, int off, void *res, int size)
     case C_MSIX_CONFIG:  if (size != 2) return -LKL_EINVAL; v = NO_VECTOR; break;
     case C_NUM_QUEUES:   if (size != 2) return -LKL_EINVAL; v = dev->nqueues; break;
     case C_STATUS:       if (size != 1) return -LKL_EINVAL; v = dev->status & 0xffu; break;
+#ifdef LKL_SMP
+    case C_CONFIG_GEN:   if (size != 1) return -LKL_EINVAL; v = __atomic_load_n(&dev->config_gen, __ATOMIC_ACQUIRE) & 0xffu; break;
+#else
     case C_CONFIG_GEN:   if (size != 1) return -LKL_EINVAL; v = dev->config_gen & 0xffu; break;
+#endif
     case C_Q_SEL:        if (size != 2) return -LKL_EINVAL; v = dev->queue_sel & 0xffffu; break;
     case C_Q_SIZE:
         if (size != 2)
@@ -448,7 +452,7 @@ common_write(struct dev_vdev *dev, int off, const void *res, int size)
 /* ---- BAR0 dispatch ---------------------------------------------------------------------------------------------------------------------------- */
 
 static int
-bar0_read(void *data, int offset, void *res, int size)
+bar0_read_unlocked(void *data, int offset, void *res, int size)
 {
     struct dev_vdev *dev = data;
 
@@ -463,10 +467,15 @@ bar0_read(void *data, int offset, void *res, int size)
             return -LKL_EINVAL;
         /* reading the ISR acknowledges it: the interrupt latch (mmio INT_VRING / INT_CONFIG) is cleared atomically with the read */
         {
+#ifdef LKL_SMP
+            u32 old = dev_virtio_irq_ack(dev, ISR_QUEUE | ISR_CONFIG);
+#else
             u32 old = __atomic_fetch_and(&dev->int_status, ~(ISR_QUEUE | ISR_CONFIG), __ATOMIC_ACQ_REL);
 
-            isr = old & (ISR_QUEUE | ISR_CONFIG);
             dev_virtio_irq_acked(dev, old, ISR_QUEUE | ISR_CONFIG);
+#endif
+
+            isr = old & (ISR_QUEUE | ISR_CONFIG);
         }
         store_val(res, 1, isr);
         return 0;
@@ -489,7 +498,7 @@ bar0_read(void *data, int offset, void *res, int size)
 }
 
 static int
-bar0_write(void *data, int offset, void *res, int size)
+bar0_write_unlocked(void *data, int offset, void *res, int size)
 {
     struct dev_vdev *dev = data;
 
@@ -499,10 +508,23 @@ bar0_write(void *data, int offset, void *res, int size)
         return common_write(dev, offset - BAR0_COMMON, res, size);
     if (offset >= BAR0_DEVICE && offset < BAR0_DEVICE + BAR0_SUB_SIZE) {
         int rel = offset - BAR0_DEVICE;
+#ifdef LKL_SMP
+        int i;
+#endif
 
         if (dev->config_len <= 0 || rel + size > dev->config_len)
             return -LKL_EINVAL;
+#ifdef LKL_SMP
+        if (dev->device_id == DEV_VIRTIO_ID_GPU &&
+            (rel < 4 || rel + size > 8))
+            return -LKL_EINVAL;
+#endif
+#ifdef LKL_SMP
+        for (i = 0; i < size; i++)
+            __atomic_store_n((u8 *)dev->config_data + rel + i, ((u8 *)res)[i], __ATOMIC_RELAXED);
+#else
         dev_memcpy((char *)dev->config_data + rel, res, (unsigned long)size);
+#endif
         if (dev->ops->config_write != NULL)
             dev->ops->config_write(dev, rel, size);
         return 0;
@@ -516,6 +538,40 @@ bar0_write(void *data, int offset, void *res, int size)
         return 0;
     }
     return -LKL_EINVAL;                         /* the ISR is read-only; the rest of BAR0 does not exist */
+}
+
+static int
+bar0_read(void *data, int offset, void *res, int size)
+{
+#ifdef LKL_SMP
+    struct dev_vdev *dev = data;
+    int ret;
+
+    dev_ops->mutex_lock(dev->reg_lock);
+    ret = bar0_read_unlocked(data, offset, res, size);
+    dev_ops->mutex_unlock(dev->reg_lock);
+    return ret;
+#else
+    return bar0_read_unlocked(data, offset, res, size);
+#endif
+}
+
+static int
+bar0_write(void *data, int offset, void *res, int size)
+{
+#ifdef LKL_SMP
+    struct dev_vdev *dev = data;
+    int ret;
+
+    if (offset >= BAR0_NOTIFY && offset < BAR0_NOTIFY + BAR0_SUB_SIZE)
+        return bar0_write_unlocked(data, offset, res, size);
+    dev_ops->mutex_lock(dev->reg_lock);
+    ret = bar0_write_unlocked(data, offset, res, size);
+    dev_ops->mutex_unlock(dev->reg_lock);
+    return ret;
+#else
+    return bar0_write_unlocked(data, offset, res, size);
+#endif
 }
 
 const struct dev_iomem_ops dev_vpci_iomem_ops = {
@@ -601,7 +657,18 @@ op_read(struct lkl_pci_dev *p, int where, int size, void *val)
 
     if (dev == NULL || val == NULL)
         return -LKL_EINVAL;
+#ifdef LKL_SMP
+    {
+        int ret;
+
+        dev_ops->mutex_lock(dev->reg_lock);
+        ret = vpci_cfg_read(dev, where, size, val);
+        dev_ops->mutex_unlock(dev->reg_lock);
+        return ret;
+    }
+#else
     return vpci_cfg_read(dev, where, size, val);
+#endif
 }
 
 static int
@@ -611,7 +678,18 @@ op_write(struct lkl_pci_dev *p, int where, int size, void *val)
 
     if (dev == NULL || val == NULL)
         return -LKL_EINVAL;
+#ifdef LKL_SMP
+    {
+        int ret;
+
+        dev_ops->mutex_lock(dev->reg_lock);
+        ret = vpci_cfg_write(dev, where, size, val);
+        dev_ops->mutex_unlock(dev->reg_lock);
+        return ret;
+    }
+#else
     return vpci_cfg_write(dev, where, size, val);
+#endif
 }
 
 static void *

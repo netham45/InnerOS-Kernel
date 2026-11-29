@@ -4,6 +4,7 @@
 Builds the real core/entry sources with the host compiler plus tests/core_entry_host.c
 and runs them.  Writes a JSON record with the real exit status.
 """
+import argparse
 import json
 import os
 import subprocess
@@ -18,11 +19,15 @@ VEC_SOURCES = ['vec_regs.c', 'vec_syscall.c', 'vec_build.c', 'vec_dispatch.c', '
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--smp', action='store_true', help='compile SMP entry and exercise the multi-CPU lease watchdog')
+    parser.add_argument('output', nargs='?', type=Path)
+    args = parser.parse_args()
     cc = os.environ.get('CORE_CC', 'gcc')
-    out = Path(sys.argv[1]) if len(sys.argv) > 1 else None
     with tempfile.TemporaryDirectory(prefix='core-entry-host-') as tmp:
         exe = str(Path(tmp) / 'core_entry_host')
         cmd = [cc, '-O1', '-g', '-std=gnu11', '-fno-builtin', '-fvisibility=hidden', '-DLKL_CORE_TEST=1',
+               *(['-DLKL_SMP=1'] if args.smp else []),
                '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-missing-field-initializers',
                '-I', str(ROOT / 'core/include'), '-I', str(ROOT / 'core/entry'),
                '-I', str(ROOT / 'core/host'), '-I', str(ROOT / 'core/vec'), '-I', str(ROOT / 'core/mm'), '-I', str(ROOT / 'core/net'), '-I', str(ROOT / 'core/proc'), '-I', str(ROOT / 'core/console'), '-I', str(ROOT / 'core/frame'), '-I', str(ROOT / 'core/bridge'), '-I', str(ROOT / 'core/dev'), '-I', str(ROOT / 'kernel/arch/lkl/include'),
@@ -31,7 +36,7 @@ def main():
                str(ROOT / 'core/host/host_ft.c'), str(ROOT / 'core/host/host_mw.c'),
                str(ROOT / 'tests/core_entry_host.c'), str(ROOT / 'tests/core_entry_k1_host.c'), '-pthread', '-o', exe]
         build = subprocess.run(cmd, capture_output=True, text=True)
-        record = {'test': 'core_entry_host', 'build_exit': build.returncode, 'build_output': build.stderr}
+        record = {'test': 'core_entry_host', 'smp': args.smp, 'build_exit': build.returncode, 'build_output': build.stderr}
         if build.returncode == 0:
             started = time.time()
             try:
@@ -43,8 +48,8 @@ def main():
         else:
             record.update(exit=None, timed_out=False)
     print(record.get('output', record['build_output']), end='')
-    if out:
-        out.write_text(json.dumps(record, indent=2) + '\n')
+    if args.output:
+        args.output.write_text(json.dumps(record, indent=2) + '\n')
     return 0 if record.get('exit') == 0 else 1
 
 

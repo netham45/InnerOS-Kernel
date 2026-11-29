@@ -287,7 +287,7 @@ static void kernel_reset(void)
 static unsigned long long retval0(void) { return *(unsigned long long *)(td + PS5_TD_RETVAL0); }
 static unsigned long long retval1(void) { return *(unsigned long long *)(td + PS5_TD_RETVAL1); }
 
-static unsigned long long run_stage(unsigned stage)
+static unsigned long long run_stage(unsigned long long stage)
 {
     uap[PS5_UAP_STAGE] = stage;
     CHECK_EQ(ps5_dispatch(&ctx, PS5_OP_HELLO, td, uap), 0);
@@ -1611,6 +1611,16 @@ static void test_boot_stage(void)
     CHECK(strstr(ring, "BOOT returned errno 0 state=2"));
     CHECK(strstr(ring, "HALT errno 0 state=4 unload_ok=1"));
     CHECK(!strstr(ring, "BOOT needs unadapted import"));
+
+    core_reset();
+    kernel_reset();
+    CHECK_EQ(run_stage(3 | PS5_STAGE_CPUS_ALL), ST(3, 3, PS5_E_OK));
+    CHECK_EQ(fake_boot_flags, LKL_BOOT_F_PS5_CPUS_ALL);
+    core_reset();
+    kernel_reset();
+    CHECK_EQ(run_stage(2 | PS5_STAGE_CPUS_ALL), ST(0, 2, PS5_E_STAGE));
+    CHECK_EQ(run_stage(3 | (1ull << 32)), ST(0, 3, PS5_E_STAGE));
+    CHECK_EQ(fake_boot_calls, 0);
 
     /* stage 4: BOOT, then the process-layer test, then HALT; a failing test HALTs the core first and reports PS5_E_PROCTEST */
     core_reset();

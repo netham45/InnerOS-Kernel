@@ -103,7 +103,7 @@ class Qualification:
             self.any_timeout = True
             self.timeout_events += 1
         row.update(stage=self.stage, tier=self.args.tier, slot=self.args.slot,
-                   blob_sha256=self.blob_sha, timestamp=time.time())
+                   ncpus=getattr(self.args, 'ncpus', None), blob_sha256=self.blob_sha, timestamp=time.time())
         self.ledger.write(json.dumps(row, sort_keys=True) + '\n')
         self.ledger.flush()
         print(json.dumps(row, sort_keys=True), flush=True)
@@ -141,6 +141,8 @@ class Qualification:
         return True
 
     def invoke(self, step, action, *extra, limit=600, required=True):
+        if action == 'up' and getattr(self.args, 'smp', None) is not None:
+            extra += ('--smp', self.args.smp)
         command = [sys.executable, str(HARNESS), action, '--slot', str(self.args.slot), '--host', self.args.host, *map(str, extra)]
         started = time.monotonic()
         try:
@@ -170,6 +172,8 @@ class Qualification:
                            limit=limit + RUN_RECOVERY_BUDGET_SECONDS, required=required)
 
     def control(self, step, *arguments, required=True):
+        if arguments[:1] == ('boot',) and getattr(self.args, 'ncpus', None) is not None:
+            arguments += ('--ncpus', self.args.ncpus)
         row = self.run(step, shlex.join([self.ctl_path, *map(str, arguments)]), required=False)
         parsed = objects(row.get('stdout', ''))
         if required and (row.get('exit_status') != 0 or row.get('timed_out') or row.get('panic_detected')):
@@ -452,10 +456,14 @@ class Qualification:
         parser.add_argument('--slot', type=int, choices=range(1,7), default=1)
         parser.add_argument('--tier', choices=('11','11.0','14','14m','11d','14d'), default='14')
         parser.add_argument('--host', default='kvmhost')
+        parser.add_argument('--smp', type=int, choices=range(1, 9), metavar='N',
+                            help='FreeBSD VM vCPUs, 1..8 (default: 2)')
         parser.add_argument('--blob', type=Path, default=Path('build/core-test/lkl-core.bin'))
         parser.add_argument('--root-image', default='/home/builder/lkl-inputs/rootfs.base.ext4')
         parser.add_argument('--root-sha256', default=ROOT_SHA)
         parser.add_argument('--ram-mib', type=int, default=256)
+        parser.add_argument('--ncpus', type=int, choices=range(1, 9), metavar='N',
+                            help='LKL CPUs, 1..8 (default: leave boot unchanged)')
         parser.add_argument('--cmdline', default='loglevel=7')
         parser.add_argument('--init', default='/mnt/fixtures/kmod_init-linux')
         parser.add_argument('--output', type=Path, default=ROOT / ('artifacts/core-' + self.stage + '.jsonl'))

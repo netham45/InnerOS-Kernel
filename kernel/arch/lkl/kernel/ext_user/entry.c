@@ -428,9 +428,19 @@ int lkl_ext_user_begin_cpu_held(struct lkl_external_task *handle)
 	{
 		/* user time the native thread ran since its previous entry, noted by the host */
 		u64 user_ns = lkl_external_task_take_user_ns(handle);
+#ifdef CONFIG_LKL_SMP
+		if (user_ns)
+			atomic64_add(user_ns, &task->thread.pending_user_ns);
+		if (lkl_cpu_timers_armed(task) ||
+		    atomic64_read(&task->thread.pending_user_ns) +
+		    atomic64_read(&task->thread.pending_kernel_ns) >= NSEC_PER_MSEC)
+			lkl_flush_native_time(task);
+#else
 
 		if (user_ns)
 			lkl_account_native_user_time(task, user_ns);	/* utime + runtime + the thread group's CPUCLOCK_SCHED sample (kernel/time/posix-cpu-timers.c) */
+#endif
+#line 434
 	}
 	return 0;
 }
@@ -691,8 +701,11 @@ void lkl_sclat_enable(int on)
 	WRITE_ONCE(sclat_on, !!on);
 }
 
-/* Futex accounting (asm/cpu_acct.h struct lkl_futex_acct): runs under the CPU lease, so the counters need no atomics. */
+/* Keep one bounded heavy-hitter table, even when issuers migrate. */
 static struct lkl_futex_acct futex_acct = { .version = 1 };
+#ifdef CONFIG_LKL_SMP
+static DEFINE_RAW_SPINLOCK(futex_acct_lock);
+#endif
 static bool futex_acct_on;
 
 void lkl_futex_acct_enable(int on)
@@ -773,6 +786,16 @@ static void lkl_futex_note(int group, unsigned long op, long r, u64 cycles)
 	unsigned c = lkl_futex_class(group, r);
 	const bool nb = group == 0 || (group == 1 && c == 1);
 	unsigned i;
+	const char *comm = current->comm;
+#ifdef CONFIG_LKL_SMP
+	unsigned long flags;
+	char name[TASK_COMM_LEN];
+
+	get_task_comm(name, current);
+	comm = name;
+
+	raw_spin_lock_irqsave(&futex_acct_lock, flags);
+#endif
 
 	a->n[group][c]++;
 	a->cycles[group][c] += cycles;
@@ -784,11 +807,11 @@ static void lkl_futex_note(int group, unsigned long op, long r, u64 cycles)
 		a->shared++;
 	for (i = 0; i < LKL_FUTEX_ISSUERS; i++) {
 		if (a->who[i].comm[0] == '\0') {
-			memcpy(a->who[i].comm, current->comm, sizeof(a->who[i].comm));
+			memcpy(a->who[i].comm, comm, sizeof(a->who[i].comm));
 			w = &a->who[i];
 			break;
 		}
-		if (!strncmp(a->who[i].comm, current->comm, sizeof(a->who[i].comm))) {
+		if (!strncmp(a->who[i].comm, comm, sizeof(a->who[i].comm))) {
 			w = &a->who[i];
 			break;
 		}
@@ -802,7 +825,7 @@ static void lkl_futex_note(int group, unsigned long op, long r, u64 cycles)
 			if (a->who[i].calls < m->calls)
 				m = &a->who[i];
 		a->who_over++;
-		memcpy(m->comm, current->comm, sizeof(m->comm));
+		memcpy(m->comm, comm, sizeof(m->comm));
 		m->wake0 = m->wait_calls = m->wait_eagain = m->cycles = m->nb_calls = m->nb_cycles = 0;
 		w = m;
 	}
@@ -819,6 +842,9 @@ static void lkl_futex_note(int group, unsigned long op, long r, u64 cycles)
 		w->nb_calls++;
 		w->nb_cycles += cycles;
 	}
+#ifdef CONFIG_LKL_SMP
+	raw_spin_unlock_irqrestore(&futex_acct_lock, flags);
+#endif
 }
 
 static long lkl_ext_invoke(struct pt_regs *regs, unsigned long nr)

@@ -32,6 +32,9 @@
 static lkl_u64 led_t0;          /* first tick programming (0: none yet) */
 static lkl_u64 led_next;        /* next due time; LED_DONE after the window */
 static lkl_u32 led_ticks;
+#ifdef LKL_SMP
+static lkl_u32 led_busy;
+#endif
 
 static void ledger_lines(lkl_u64 ms)
 {
@@ -60,7 +63,11 @@ static void ledger_lines(lkl_u64 ms)
     }
 }
 
+#ifdef LKL_SMP
+static void ledger_tick(unsigned long long now)
+#else
 void lkl_target_boot_ledger(unsigned long long now)
+#endif
 {
     lkl_u64 t0 = __atomic_load_n(&led_t0, __ATOMIC_RELAXED), next;
 
@@ -86,5 +93,16 @@ void lkl_target_boot_ledger(unsigned long long now)
     __atomic_add_fetch(&led_ticks, 1, __ATOMIC_RELAXED);
     ledger_lines((now - t0) / 1000000ull);
 }
+
+#ifdef LKL_SMP
+void lkl_target_boot_ledger(unsigned long long now)
+{
+    /* A preempted writer may outlast the period; keep each group intact. */
+    if (__atomic_exchange_n(&led_busy, 1, __ATOMIC_ACQUIRE))
+        return;
+    ledger_tick(now);
+    __atomic_store_n(&led_busy, 0, __ATOMIC_RELEASE);
+}
+#endif
 
 #endif

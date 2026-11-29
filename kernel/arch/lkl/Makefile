@@ -47,14 +47,14 @@ LKL_ENTRY_POINTS := lkl_start_kernel lkl_set_initrd lkl_sys_halt lkl_syscall lkl
 	lkl_cpu_acct_ext_other_sites lkl_cpu_acct_syscall_steps \
 	lkl_cpu_acct_switch_steps lkl_cpu_acct_clock_snapshot \
 	lkl_cpu_acct_runs_snapshot lkl_cpu_acct_holdhist_snapshot \
-	lkl_guest_clock_origin_ns lkl_futex_acct_enable lkl_futex_acct_snapshot lkl_wq_acct_enable lkl_wq_acct_snapshot lkl_sclat_enable lkl_bind_prof_enable lkl_bind_why_snapshot lkl_swtrace_snapshot lkl_external_task_phase lkl_external_task_sclat_get lkl_cpu_prof_configure lkl_cpu_acct_keystat_snapshot lkl_cpu_samples_snapshot lkl_cpu_sample_configure lkl_cpu_sample_request lkl_cpu_sample_missed \
+	lkl_guest_clock_origin_ns lkl_futex_acct_enable lkl_futex_acct_snapshot lkl_wq_acct_enable lkl_wq_acct_snapshot lkl_sclat_enable lkl_bind_prof_enable lkl_bind_why_snapshot lkl_swtrace_snapshot lkl_external_task_phase lkl_external_task_sclat_get lkl_cpu_prof_configure lkl_cpu_acct_keystat_snapshot lkl_cpu_sample_configure \
 	lkl_cpu_acct_phases_snapshot lkl_cpu_acct_ext_runs \
 	lkl_cpu_acct_idle_snapshot lkl_cpu_acct_longholds_snapshot \
-	lkl_cpu_acct_irqs_snapshot lkl_cpu_acct_mn_snapshot lkl_external_task_mn_exec_signal_tsc lkl_cpu_acct_preempt_snapshot lkl_cpu_acct_slices_snapshot lkl_cpu_acct_stalls_snapshot lkl_cpu_acct_stall_enable lkl_external_stuck_snapshot lkl_wake_audit_kernel_snapshot lkl_external_guest_census_snapshot lkl_cpu_lease_peek \
+	lkl_cpu_acct_irqs_snapshot lkl_cpu_acct_mn_snapshot lkl_external_task_mn_exec_signal_tsc lkl_cpu_acct_preempt_snapshot lkl_cpu_acct_slices_snapshot lkl_cpu_acct_stalls_snapshot lkl_cpu_acct_stall_enable lkl_external_stuck_snapshot lkl_wake_audit_kernel_snapshot lkl_external_guest_census_snapshot lkl_cpu_lease_peek lkl_cpu_lease_peek_cpu \
 	lkl_cpu_acct_cputime_enable lkl_ext_user_clear_frontiers \
 	lkl_external_task_claim_init lkl_external_task_note_user_ns \
 	lkl_irq_lease_check_enable lkl_irq_lease_check_get lkl_cpu_dead_mark lkl_cpu_dead_clear arch_local_save_flags arch_local_irq_restore lkl_external_task_set_kthread \
-	lkl_sched_stale_check_enable lkl_sched_stale_new_get lkl_cpu_quiesce_try lkl_cpu_quiesce_confirm lkl_cpu_quiesce_arm lkl_cpu_ctl_arm lkl_cpu_lease_owner \
+	lkl_sched_stale_check_enable lkl_sched_stale_new_get lkl_cpu_quiesce_try lkl_cpu_quiesce_confirm lkl_cpu_quiesce_arm lkl_cpu_ctl_arm lkl_cpu_lease_owner lkl_cpu_held_by_self lkl_ncpus lkl_cpu_owner \
 	lkl_external_task_fast_bind lkl_external_task_fast_recheck lkl_external_task_fast_ident lkl_external_task_fast_futex_wake lkl_external_futex_fast_enable lkl_external_ident_enable lkl_ext_user_register_ldt_ops lkl_ext_user_register_cputime_ops lkl_ext_user_register_membarrier_ops lkl_ext_user_register_cpu_ops lkl_ext_user_segemu lkl_ext_user_ldt_snapshot lkl_ext_user_register_umh_ops lkl_umh_exec lkl_umh_done \
 	lkl_external_task_bind lkl_external_task_bind_diagnostic \
 	lkl_external_task_try_bind lkl_external_task_unbind \
@@ -127,6 +127,23 @@ LKL_ENTRY_POINTS += \
 	__x86.get_pc_thunk.cx __x86.get_pc_thunk.si __x86.get_pc_thunk.di
 endif
 
+ifeq ($(CONFIG_LKL_SMP),y)
+LKL_ENTRY_POINTS += lkl_cpu_dead_release lkl_thread_borrowed_schedule_refusals lkl_register_smp_host_ops
+LKL_ENTRY_POINTS += lkl_cpu_token_acct_snapshot
+LKL_ENTRY_POINTS += lkl_cpu_acct_bind_snapshot
+endif
+ifneq ($(findstring -DLKL_PS5_TOKEN_SAMPLER=1,$(KCFLAGS)),)
+LKL_ENTRY_POINTS += lkl_cpu_sample_request_cpu lkl_cpu_sample_missed_cpu lkl_cpu_samples_snapshot_cpu
+else
+LKL_ENTRY_POINTS += lkl_cpu_sample_request lkl_cpu_sample_missed lkl_cpu_samples_snapshot
+endif
+
+ifeq ($(CONFIG_LKL_SMP),y)
+LKL_ENTRY_POINTS += lkl_external_task_handle_generation \
+	lkl_external_task_get_identity_checked lkl_external_task_get_ids_checked
+LKL_ENTRY_POINTS += lkl_external_task_queue_signal_checked
+endif
+
 core-y += arch/lkl/kernel/
 core-y += arch/lkl/lib/
 core-y += arch/lkl/mm/
@@ -153,9 +170,16 @@ all: lkl.o arch/lkl/include/generated/uapi/asm/syscall_defs.h
 # making it miss real vmlinux content changes). Instead, write to a tmp file
 # and cmp before replacing, so $@'s mtime is preserved on no-op rebuilds and
 # downstream consumers (e.g. tools/lkl/liblkl.a) are not relinked needlessly.
+# The relocatable vmlinux link aligns the per-CPU VMA, not the ELF input
+# section alignment. Keep the template page-aligned when the core relinks it.
+ifeq ($(CONFIG_LKL_SMP),y)
+LKL_OBJCOPY_FLAGS += --set-section-alignment .data..percpu=4096
+endif
+
 quiet_cmd_link_lkl = OBJCOPY $@
       cmd_link_lkl = $(OBJCOPY) $(if $(KEEP_EH_FRAMES),,-R .eh_frame) \
                      -R .syscall_defs \
+                     $(LKL_OBJCOPY_FLAGS) \
                      $(foreach sym,$(LKL_ENTRY_POINTS),-G$(prefix)$(sym)) \
                      --prefix-symbols=$(prefix) $< $@.new && \
                      { if cmp -s $@.new $@; then rm -f $@.new; \

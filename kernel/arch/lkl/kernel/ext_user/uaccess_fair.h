@@ -3,6 +3,12 @@
  * uaccess.c; tests/uaccess_fair_host.c compiles THIS file against an rwsem simulator, so it may use only the names the test stubs: mmap_*lock,
  * atomic_long_read, READ_ONCE/WRITE_ONCE, likely, current->nvcsw/nivcsw, IS_ENABLED, BUILD_BUG_ON, u64).
  *
+ * SMP cannot use the UP lockless walk. A queued mmap writer can still be
+ * starved on SMP if its wake targets the same CPU as a futex retry loop:
+ * the other CPU may be idle, and PREEMPT_NONE does not schedule the holder.
+ * After a failed atomic trylock, the sleeping retry must hand the CPU to a
+ * queued writer if its read-lock barrier did not already switch tasks.
+ *
  * The livelock (slot3 Chrome wedge: futex_wait_setup() spinning 1000+ s with the single LKL CPU lease held):
  *   - Linux's atomic user access (pagefault_disable) used mmap_read_trylock().  rwsem_read_trylock() FAILS whenever ANY waiter is queued
  *     (RWSEM_READ_FAILED_MASK contains RWSEM_FLAG_WAITERS) even if nobody holds the lock;
@@ -30,13 +36,12 @@
 #ifndef LKL_EXT_USER_UACCESS_FAIR_H
 #define LKL_EXT_USER_UACCESS_FAIR_H
 
+#ifndef CONFIG_LKL_SMP
 /* RWSEM_WRITER_LOCKED: bit 0 of rw_semaphore.count (kernel/locking/rwsem.c:117 in the pinned 6.12; the layout has been this since the 5.3 rewrite). */
 #define LKL_RWSEM_WRITER_LOCKED 1UL
 
 /* Set only by a passing lkl_ext_user_rwsem_selftest(); until then (and after a failing one) atomic accesses never run lockless. */
 static bool lkl_ext_user_lockless_ok;
-/* Serialized by the CPU lease (like the other uaccess counters); read by the host snapshot at a lease boundary. */
-static u64 lkl_ext_user_lockless_maps, lkl_ext_user_lockless_violations;
 
 static inline unsigned long lkl_ext_user_switch_count(void)
 {
@@ -47,19 +52,29 @@ static inline bool lkl_ext_user_mmap_write_held(struct mm_struct *mm)
 {
 	return (unsigned long)atomic_long_read(&mm->mmap_lock.count) & LKL_RWSEM_WRITER_LOCKED;
 }
+#endif
+
+/* UP alone can update these counters; they remain zero on SMP. */
+static u64 lkl_ext_user_lockless_maps, lkl_ext_user_lockless_violations;
 
 /* The mmap_lock step of an ATOMIC access: 0 = proceed (*locked tells whether mmap_lock is read-held and must be released with
  * lkl_ext_user_atomic_unlock(); when it is not, *stamp holds the context-switch count at the start of the lockless window), -EFAULT = a writer is
  * inside its critical section (or the lockless branch is not validated). */
 static inline int lkl_ext_user_atomic_lock(struct mm_struct *mm, bool *locked, unsigned long *stamp)
 {
+#ifndef CONFIG_LKL_SMP
 	BUILD_BUG_ON(IS_ENABLED(CONFIG_SMP) || IS_ENABLED(CONFIG_PREEMPT) || IS_ENABLED(CONFIG_PREEMPT_DYNAMIC) ||
 		     IS_ENABLED(CONFIG_PREEMPT_RT) || IS_ENABLED(CONFIG_PER_VMA_LOCK));
+#endif
 
 	if (mmap_read_trylock(mm)) {
 		*locked = true;
 		return 0;
 	}
+#ifdef CONFIG_LKL_SMP
+	WRITE_ONCE(current->thread.ext_user_atomic_miss_mm, mm);
+	return -EFAULT;
+#else
 #ifdef LKL_TEST_NO_LOCKLESS
 	/* Test-only build knob (KCFLAGS=-DLKL_TEST_NO_LOCKLESS=1, private blobs, never in a published build): the v16.0 behaviour (a failed trylock fails the atomic
 	 * access) so the slot3 livelock can be reproduced on a blob that has the DEAD check points. */
@@ -71,6 +86,7 @@ static inline int lkl_ext_user_atomic_lock(struct mm_struct *mm, bool *locked, u
 	*stamp = lkl_ext_user_switch_count();
 	lkl_ext_user_lockless_maps++;
 	return 0;
+#endif
 }
 
 /* The release step, for the unmap and for every error path of a map: closes the lockless window (canary) or drops the read lock. */
@@ -80,14 +96,19 @@ static inline void lkl_ext_user_atomic_unlock(struct mm_struct *mm, bool locked,
 		mmap_read_unlock(mm);
 		return;
 	}
+#ifndef CONFIG_LKL_SMP
 	if (stamp != lkl_ext_user_switch_count())
 		lkl_ext_user_lockless_violations++;
+#endif
 }
 
 /* Boot self-test of the layout (P4).  Run once from the kernel-side init, uncontended, on init_mm (the real wrappers and type).  0 = layout as
  * assumed (enables the lockless branch), -EINVAL = not: BOOT must fail with this code. */
 static inline int lkl_ext_user_rwsem_selftest(struct mm_struct *mm)
 {
+#ifdef CONFIG_LKL_SMP
+	return 0;
+#else
 	unsigned long w, r;
 	bool ok;
 
@@ -108,8 +129,33 @@ static inline int lkl_ext_user_rwsem_selftest(struct mm_struct *mm)
 		return -EINVAL;
 	WRITE_ONCE(lkl_ext_user_lockless_ok, true);
 	return 0;
+#endif
 }
 
+#ifdef CONFIG_LKL_SMP
+/* mmap_read_lock may steal a free lock ahead of a queued writer. Its unlock
+ * wakes that writer; schedule if the read lock did not already switch tasks,
+ * so the writer runs even when it was placed on this non-preemptible CPU.
+ * Test contention while holding the read lock, as rwsem_is_contended()
+ * requires. The mm slot is an identity token, not a retained reference.
+ */
+static inline void lkl_ext_user_atomic_miss_barrier_task(struct mm_struct *mm,
+						 struct mm_struct **slot)
+{
+	unsigned long switches;
+	bool contended;
+
+	if (likely(READ_ONCE(*slot) != mm))
+		return;
+	WRITE_ONCE(*slot, NULL);
+	switches = current->nvcsw + current->nivcsw;
+	mmap_read_lock(mm);
+	contended = rwsem_is_contended(&mm->mmap_lock);
+	mmap_read_unlock(mm);
+	if (contended && switches == current->nvcsw + current->nivcsw)
+		schedule();
+}
+#else
 /* Remember (per task, keyed by the mm the failed access used) that an atomic access failed.  The key is an identity token, never dereferenced:
  * a stale key (freed and reused mm address) costs at most one harmless extra barrier cycle, while a bare flag could run the barrier on an
  * unrelated mm whose lock this task holds (a HANDOFF writer then blocks the read lock for ever on itself). */
@@ -130,5 +176,6 @@ static inline void lkl_ext_user_atomic_miss_barrier_task(struct mm_struct *mm, s
 	mmap_read_lock(mm);
 	mmap_read_unlock(mm);
 }
+#endif
 
 #endif

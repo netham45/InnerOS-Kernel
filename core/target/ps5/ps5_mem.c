@@ -1,6 +1,6 @@
 /*
  * ps5_mem.c - the PS5 target's memcpy / memset / memmove for the guest kernel's host ops (core/host/host_str.c reaches it when LKL_TARGET_MEM_FAST is 1), the scalar-move/rep-string dispatch of
- * ps5_mem.h, and the per-size-class call counters read by the profiler (LKL_TARGET_PROF_MEM: plain increments; the kernel's calls run under the CPU lease, the odd core-thread call may lose a count).
+ * ps5_mem.h, and the per-size-class call counters read by the profiler (LKL_TARGET_PROF_MEM).
  */
 #include "host_internal.h"
 #include "lkl_mem.h"
@@ -14,8 +14,13 @@ mem_note(unsigned op, unsigned long n)
 {
     unsigned b = n <= 8 ? 0 : n <= 16 ? 1 : n <= 32 ? 2 : n <= 64 ? 3 : n <= 128 ? 4 : n <= 256 ? 5 : n <= 512 ? 6 : n <= 1024 ? 7 : n <= 4096 ? 8 : n <= 16384 ? 9 : 10;
 
+#ifdef LKL_SMP
+    __atomic_fetch_add(&mem_stat.calls[op][b], 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&mem_stat.bytes[op], n, __ATOMIC_RELAXED);
+#else
     mem_stat.calls[op][b]++;
     mem_stat.bytes[op] += n;
+#endif
 }
 
 void

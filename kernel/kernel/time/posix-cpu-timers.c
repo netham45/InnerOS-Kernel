@@ -19,6 +19,10 @@
 #include <asm/cpu.h>		/* LKL: lkl_cputime_poll_arm(), lkl_cpu_timers_armed(), lkl_run_posix_cpu_timers_for() */
 
 #include "posix-timers.h"
+#ifdef CONFIG_LKL_SMP
+#include <linux/mmu_context.h>
+#include "../sched/sched.h"
+#endif
 
 static void posix_cpu_timer_rearm(struct k_itimer *timer);
 
@@ -152,9 +156,9 @@ static u64 bump_cpu_timer(struct k_itimer *timer, u64 now)
 /* Check whether all cache entries contain U64_MAX, i.e. eternal expiry time */
 static inline bool expiry_cache_is_inactive(const struct posix_cputimers *pct)
 {
-	return !(~pct->bases[CPUCLOCK_PROF].nextevt |
-		 ~pct->bases[CPUCLOCK_VIRT].nextevt |
-		 ~pct->bases[CPUCLOCK_SCHED].nextevt);
+	return !(~READ_ONCE(pct->bases[CPUCLOCK_PROF].nextevt) |
+		 ~READ_ONCE(pct->bases[CPUCLOCK_VIRT].nextevt) |
+		 ~READ_ONCE(pct->bases[CPUCLOCK_SCHED].nextevt));
 }
 
 static int
@@ -1685,11 +1689,27 @@ void lkl_run_posix_cpu_timers_for(struct task_struct *tsk)
  * (cputimer.cputime_atomic.sum_exec_runtime) that update_curr() feeds through account_group_exec_runtime() for Linux-side runtime: native time never runs through
  * update_curr(), so without this CLOCK_PROCESS_CPUTIME_ID timers (CPUCLOCK_SCHED) of a natively spinning process never expire.  CPU lease held.
  */
+#ifdef CONFIG_LKL_SMP
+static DEFINE_PER_CPU(u64, native_time_flushes);
+
+void lkl_flush_native_time_locked(struct task_struct *tsk)
+#else
 void lkl_account_native_user_time(struct task_struct *tsk, u64 ns)
+#endif
 {
 	struct thread_group_cputimer *cputimer;
+#ifdef CONFIG_LKL_SMP
+	u64 user_ns = atomic64_xchg(&tsk->thread.pending_user_ns, 0);
+	u64 ns = user_ns + atomic64_xchg(&tsk->thread.pending_kernel_ns, 0);
 
+	if (!ns)
+		return;
+	this_cpu_inc(native_time_flushes);
+	if (user_ns)
+		account_user_time(tsk, user_ns);
+#else
 	account_user_time(tsk, ns);
+#endif
 	/*
 	 * times()/getrusage() report utime scaled to the task's runtime (cputime_adjust clamps utime to sum_exec_runtime), and a native task's Linux-side
 	 * runtime is only its syscall time: charge the user time into the runtime as well, or utime saturates near zero.
@@ -1699,3 +1719,24 @@ void lkl_account_native_user_time(struct task_struct *tsk, u64 ns)
 	if (cputimer)
 		atomic64_add(ns, &cputimer->cputime_atomic.sum_exec_runtime);
 }
+
+#ifdef CONFIG_LKL_SMP
+void lkl_flush_native_time(struct task_struct *tsk)
+{
+	struct rq_flags rf;
+	struct rq *rq = task_rq_lock(tsk, &rf);
+
+	lkl_flush_native_time_locked(tsk);
+	task_rq_unlock(rq, tsk, &rf);
+}
+
+u64 lkl_native_time_flush_count(void)
+{
+	u64 total = 0;
+	int cpu;
+
+	for_each_possible_cpu(cpu)
+		total += READ_ONCE(per_cpu(native_time_flushes, cpu));
+	return total;
+}
+#endif

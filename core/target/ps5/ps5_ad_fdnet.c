@@ -205,13 +205,13 @@ void ps5_ad_fdnet_install(struct lkl_kimports *imp)
 
 void ps5_ad_fdnet_stats(struct ps5_fdnet_stats *out)
 {
-    *out = stats;
+    PS5_STATS_READ(out, stats);
 }
 
 #ifdef PS5_HOST_TEST
 void ps5_ad_fdnet_test_set_live(unsigned n)       /* host tests of FINI: pretend `n` records are armed */
 {
-    stats.upcall_live = n;
+    PS5_STAT_SET(stats.upcall_live, n);
 }
 #endif
 
@@ -239,7 +239,7 @@ int ps5_ki_fget(void *td, int fd, const void *cap_rights, void **fpp)
         const ps5_u64 *w = (const ps5_u64 *)cap_rights;
 
         if (w[0] != RIGHTS_EMPTY0 || w[1] != RIGHTS_W1) {
-            stats.refused++;
+            PS5_STAT_INC(stats.refused);
             lkl_printf("ps5: fdnet fget refused: non-empty cap rights %llx %llx\n", w[0], w[1]);
             return PS5_FDNET_ENOSYS;
         }
@@ -272,7 +272,7 @@ int ps5_ki_kern_socket(void *td, int domain, int type, int protocol)
     ps5_u64 args[3];
 
     if (((ps5_u32)type & SOCK_CLOEXEC_BIT) != 0) {
-        stats.refused++;
+        PS5_STAT_INC(stats.refused);
         lkl_printf("ps5: fdnet kern_socket refused: SOCK_CLOEXEC is cleared and not honoured by the Sony body (type %x)\n", type);
         return PS5_FDNET_ENOSYS;
     }
@@ -332,7 +332,7 @@ int ps5_ki_kern_setsockopt(void *td, int s, int level, int name, const void *val
     if ((int)valsize < 0)
         return E_INVAL;                 /* dis 0x558b40-0x558be4 */
     if (valseg != (int)raw.uio_sysspace && valseg != UIO_USER) {
-        stats.refused++;
+        PS5_STAT_INC(stats.refused);
         lkl_printf("ps5: fdnet kern_setsockopt refused: segment %d\n", valseg);
         return PS5_FDNET_ENOSYS;
     }
@@ -362,7 +362,7 @@ int ps5_ki_kern_getsockopt(void *td, int s, int level, int name, void *val, int 
     int e;
 
     if (valseg != (int)raw.uio_sysspace && valseg != UIO_USER) {
-        stats.refused++;
+        PS5_STAT_INC(stats.refused);
         lkl_printf("ps5: fdnet kern_getsockopt refused: segment %d\n", valseg);
         return PS5_FDNET_ENOSYS;
     }
@@ -406,7 +406,7 @@ int ps5_ki_kern_sendit(void *td, int s, void *msghdr, int flags, void *control, 
     int e, err, i, n;
 
     if ((flags & MSG_SONY_BIT) != 0 || (segflg != (int)raw.uio_sysspace && segflg != UIO_USER)) {
-        stats.refused++;
+        PS5_STAT_INC(stats.refused);
         lkl_printf("ps5: fdnet kern_sendit refused: flags %x segflg %d\n", flags, segflg);
         if (control != 0)
             raw.m_freem(control);
@@ -457,7 +457,7 @@ int ps5_ki_kern_sendit(void *td, int s, void *msghdr, int flags, void *control, 
             raw.mtx_lock(proc + PROC_MTX, 0, 0, 0);
             raw.tdsignal(td, SIGPIPE_NO);
             raw.mtx_unlock(proc + PROC_MTX, 0, 0, 0);
-            stats.sigpipe++;
+            PS5_STAT_INC(stats.sigpipe);
         }
     }
     *(volatile ps5_u8 *)((char *)so + SO_FLAGS12) &= 0x7f;              /* dis 0x557f97 (success) and 0x558052 (error): cleared on every path */
@@ -476,7 +476,7 @@ int ps5_ki_kern_recvit(void *td, int s, void *msghdr, int fromseg, void **contro
     (void)msghdr;
     (void)fromseg;
     (void)controlp;
-    stats.refused++;
+    PS5_STAT_INC(stats.refused);
     lkl_printf("ps5: fdnet kern_recvit refused (receive through soreceive)\n");
     return PS5_FDNET_ENOSYS;
 }
@@ -549,7 +549,8 @@ static struct upc_rec *upc_owned(ps5_u64 p, void *so, int which)
 {
     struct upc_rec *r = upc_at(p);
 
-    if (r == 0 || UPC_STATE(__atomic_load_n(&r->gen, __ATOMIC_ACQUIRE)) != UPC_ARMED || __atomic_load_n(&r->so, __ATOMIC_RELAXED) != (ps5_u64)(unsigned long)so || r->which != (ps5_u32)which)
+    if (r == 0 || UPC_STATE(__atomic_load_n(&r->gen, __ATOMIC_ACQUIRE)) != UPC_ARMED ||
+        __atomic_load_n(&r->so, __ATOMIC_RELAXED) != (ps5_u64)(unsigned long)so || PS5_STAT_GET(r->which) != (ps5_u32)which)
         return 0;
     return r;
 }
@@ -575,28 +576,65 @@ static struct upc_rec *upc_claim(void)
 
 static void upc_publish(struct upc_rec *r, void *so, int which, ps5_u64 fn, ps5_u64 arg)
 {
-    r->fn = fn;
-    r->arg = arg;
-    r->which = (ps5_u32)which;
+    PS5_STAT_SET(r->fn, fn);
+    PS5_STAT_SET(r->arg, arg);
+    PS5_STAT_SET(r->which, (ps5_u32)which);
     __atomic_store_n(&r->so, (ps5_u64)(unsigned long)so, __ATOMIC_RELEASE);
     __atomic_add_fetch(&stats.upcall_live, 1u, __ATOMIC_RELAXED);
 }
 
 /* Frees an armed record: exactly one caller wins the armed -> releasing step, clears the fields and only then makes the record free (a claimer never sees a free record with fields still set, and a second
  * release of the same arming finds it releasing or free and does nothing, so it can never free a record that was re-armed in between). */
+#ifdef LKL_SMP
+static int upc_release_gen(struct upc_rec *r, ps5_u32 g)
+{
+#else
 static void upc_release(struct upc_rec *r)
 {
     ps5_u32 g = __atomic_load_n(&r->gen, __ATOMIC_RELAXED);
+#endif
 
     if (UPC_STATE(g) != UPC_ARMED || !__atomic_compare_exchange_n(&r->gen, &g, g + 2u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+#ifdef LKL_SMP
+        return 0;
+#else
         return;
+#endif
     __atomic_store_n(&r->so, 0, __ATOMIC_RELAXED);
-    r->fn = 0;
-    r->arg = 0;
-    r->which = 0;
+    PS5_STAT_SET(r->fn, 0);
+    PS5_STAT_SET(r->arg, 0);
+    PS5_STAT_SET(r->which, 0);
     __atomic_store_n(&r->gen, g + 3u, __ATOMIC_RELEASE);            /* free, next lifetime */
     __atomic_sub_fetch(&stats.upcall_live, 1u, __ATOMIC_RELAXED);
+#ifdef LKL_SMP
+    return 1;
+#endif
 }
+
+#ifdef LKL_SMP
+static void upc_release(struct upc_rec *r)
+{
+    (void)upc_release_gen(r, __atomic_load_n(&r->gen, __ATOMIC_ACQUIRE));
+}
+
+/* An unrelated socket may release and rearm an inspected slot. Take only
+ * the generation whose socket and selector matched. */
+static unsigned upc_release_key(void *so, int which)
+{
+    unsigned n = 0;
+
+    for (unsigned i = 0; i < PS5_FDNET_UPCALL_RECORDS; i++) {
+        struct upc_rec *r = &upc[i];
+        ps5_u32 g = __atomic_load_n(&r->gen, __ATOMIC_ACQUIRE);
+
+        if (UPC_STATE(g) == UPC_ARMED &&
+            __atomic_load_n(&r->so, __ATOMIC_ACQUIRE) == (ps5_u64)(unsigned long)so &&
+            PS5_STAT_GET(r->which) == (ps5_u32)which)
+            n += upc_release_gen(r, g);
+    }
+    return n;
+}
+#endif
 
 /* The kernel destroys a socket by itself when its holder dies (an endpoint process killed: the kernel closes its descriptors; soclose -> sofree -> sbdestroy never calls soupcall_clear, so the sockbuf's callback
  * and argument vanish with the socket and the memory is reused), while the core's layer still closes ITS side later with a soupcall_clear on that address.  That clear finds no record named by the sockbuf and, before
@@ -604,6 +642,12 @@ static void upc_release(struct upc_rec *r)
  * (so, which) when the clear finds the sockbuf empty is stale: released here (slow path only: the table scan runs on a clear that found nothing). */
 static void upc_release_stale(void *so, int which)
 {
+#ifdef LKL_SMP
+    unsigned n = upc_release_key(so, which);
+
+    if (n)
+        __atomic_add_fetch(&stats.upcall_stale_released, n, __ATOMIC_RELAXED);
+#else
     ps5_u32 i;
 
     for (i = 0; i < PS5_FDNET_UPCALL_RECORDS; i++)
@@ -611,6 +655,7 @@ static void upc_release_stale(void *so, int which)
             __atomic_add_fetch(&stats.upcall_stale_released, 1u, __ATOMIC_RELAXED);
             upc_release(&upc[i]);
         }
+#endif
 }
 
 /* FINI refusal diagnostic: the armed records, `max` of them (the socket pointer is only printed, never dereferenced: it may be freed memory). */
@@ -624,7 +669,7 @@ void ps5_ad_fdnet_dump_armed(unsigned max)
 
         if (UPC_STATE(g) == UPC_ARMED) {
             shown++;
-            lkl_printf("ps5: fdnet armed record %u so=%llx which=%u fn=%llx\n", (unsigned)i, (unsigned long long)__atomic_load_n(&upc[i].so, __ATOMIC_RELAXED), (unsigned)upc[i].which, (unsigned long long)upc[i].fn);
+            lkl_printf("ps5: fdnet armed record %u so=%llx which=%u fn=%llx\n", (unsigned)i, (unsigned long long)__atomic_load_n(&upc[i].so, __ATOMIC_RELAXED), (unsigned)PS5_STAT_GET(upc[i].which), (unsigned long long)PS5_STAT_GET(upc[i].fn));
         }
     }
 }
@@ -643,8 +688,8 @@ int ps5_upcall_dispatch(void *so, void *recp, int waitflag)
     g = __atomic_load_n(&r->gen, __ATOMIC_ACQUIRE);
     if (UPC_STATE(g) != UPC_ARMED || __atomic_load_n(&r->so, __ATOMIC_ACQUIRE) != (ps5_u64)(unsigned long)so)
         goto stale;
-    fn = r->fn;
-    arg = r->arg;
+    fn = PS5_STAT_GET(r->fn);
+    arg = PS5_STAT_GET(r->arg);
 #ifdef PS5_HOST_TEST
     if (ps5_upcall_test_hook != 0)
         ps5_upcall_test_hook();         /* the host test changes the record here: what another CPU's release/re-arm would do between the reads and the re-check */
@@ -656,11 +701,15 @@ int ps5_upcall_dispatch(void *so, void *recp, int waitflag)
     ret = ((int (*)(void *, void *, int))(unsigned long)fn)(so, (void *)(unsigned long)arg, waitflag);
     if (ret == 1) {
         /* SU_ISCONNECTED: the wake path now clears the RECEIVE upcall itself (dis 0x924558-0x924565, selector constant 1): that arming is gone from the socket, so its record is released. */
+#ifdef LKL_SMP
+        (void)upc_release_key(so, SO_SEL_RCV);
+#else
         ps5_u32 i;
 
         for (i = 0; i < PS5_FDNET_UPCALL_RECORDS; i++)
             if (__atomic_load_n(&upc[i].so, __ATOMIC_RELAXED) == (ps5_u64)(unsigned long)so && upc[i].which == (ps5_u32)SO_SEL_RCV)
                 upc_release(&upc[i]);
+#endif
     }
     return ret;
 stale:
@@ -679,8 +728,8 @@ void ps5_ki_soupcall_set(void *so, int which, int (*func)(void *so, void *arg, i
 
     thunk = ps5_cfi_thunk(PS5_ROUTE_UPCALL);
     if (!sel_ok(so, which) || func == 0 || thunk == 0 || !ps5_ad_fdnet_upcall_ok(thunk)) {
-        stats.refused++;
-        stats.upcall_refused++;
+        PS5_STAT_INC(stats.refused);
+        PS5_STAT_INC(stats.upcall_refused);
         lkl_printf("ps5: fdnet soupcall_set refused: which %d func %llx (invalid request, or the upcall route is not installed: thunk %llx)\n", which, (ps5_u64)func, thunk);
         return;
     }
@@ -689,8 +738,8 @@ void ps5_ki_soupcall_set(void *so, int which, int (*func)(void *so, void *arg, i
     rec = upc_claim();
     if (rec == 0) {
         raw.mtx_unlock(lock, 0, 0, 0);
-        stats.refused++;
-        stats.upcall_refused++;
+        PS5_STAT_INC(stats.refused);
+        PS5_STAT_INC(stats.upcall_refused);
         __atomic_add_fetch(&stats.upcall_full, 1u, __ATOMIC_RELAXED);
         lkl_printf("ps5: fdnet soupcall_set refused: which %d, all %d upcall records are armed\n", which, (int)PS5_FDNET_UPCALL_RECORDS);
         return;
@@ -716,8 +765,8 @@ void ps5_ki_soupcall_clear(void *so, int which)
     void *lock;
 
     if (!sel_ok(so, which)) {
-        stats.refused++;
-        stats.upcall_refused++;
+        PS5_STAT_INC(stats.refused);
+        PS5_STAT_INC(stats.upcall_refused);
         lkl_printf("ps5: fdnet soupcall_clear refused: which %d\n", which);
         return;
     }

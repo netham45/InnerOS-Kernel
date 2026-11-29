@@ -107,6 +107,9 @@ struct lkl_vmproj {
     lkl_u64 mm_id;
     lkl_s32 pid, tid;
     lkl_u32 state;
+#if defined(LKL_SMP) && LKL_TARGET_RAM_DONATION
+    lkl_u32 ptx_registered;
+#endif
 };
 
 static struct lkl_mm_stats st;
@@ -307,6 +310,9 @@ mm_attach(void *opaque, lkl_u64 mm_id, lkl_s32 pid, lkl_s32 tid, lkl_u64 *granul
             vp->mm_id = mm_id;
             vp->pid = pid;
             vp->tid = tid;
+#if defined(MM_PROJ_TARGET_HOOKS) && defined(LKL_SMP)
+            target_vp_attached(vp);         /* register while the pmap and vp are locked, before publication */
+#endif
             __atomic_store_n(&vp->state, ST_ATTACHED, __ATOMIC_RELEASE);
             STAT_ADD(attaches, 1);
             STAT_ADD(attached, 1);
@@ -317,7 +323,7 @@ mm_attach(void *opaque, lkl_u64 mm_id, lkl_s32 pid, lkl_s32 tid, lkl_u64 *granul
         }
     }
     OPS->mutex_unlock(vp->lock);
-#ifdef MM_PROJ_TARGET_HOOKS
+#if defined(MM_PROJ_TARGET_HOOKS) && !defined(LKL_SMP)
     if (err == 0)
         target_vp_attached(vp);                 /* the PS5: registry + the private page-table pool (mm_proj_target.inc) */
 #endif
@@ -481,7 +487,7 @@ mm_release(void *opaque, lkl_u64 mm_id)
 
     if (vp == NULL)
         return -E_INVAL;
-#ifdef MM_PROJ_TARGET_HOOKS
+#if defined(MM_PROJ_TARGET_HOOKS) && !defined(LKL_SMP)
     target_vp_pre_release(vp);                  /* before the vmproj lock: waits for a reserve quiesce that is working on this vmproj */
 #endif
     OPS->mutex_lock(vp->lock);
@@ -491,6 +497,9 @@ mm_release(void *opaque, lkl_u64 mm_id)
         err = -E_INVAL;
     } else {
         /* Linux frees the frames after the mm release: leave no native entry behind. */
+#if defined(MM_PROJ_TARGET_HOOKS) && defined(LKL_SMP)
+        ptx_set_domain(vp->pmap, 0);
+#endif
         if (MM_PROJ_GRANULE != PAGE_SZ)
             granule_remove_all(vp);
         else
@@ -506,6 +515,13 @@ mm_release(void *opaque, lkl_u64 mm_id)
 #endif
     }
     OPS->mutex_unlock(vp->lock);
+#if defined(MM_PROJ_TARGET_HOOKS) && defined(LKL_SMP)
+    /* Drop membership only after a successful release. A quiescer may
+     * have pinned the vp before we cleared its state; let it observe that
+     * state and finish before the caller can free the vp. */
+    if (!err)
+        target_vp_pre_release(vp);
+#endif
     if (err != 0)
         STAT_ADD(errors, 1);
     return err;

@@ -1,6 +1,6 @@
 /*
- * ps5_cpu.inc - LKL_TARGET_GAME_CORES_ONLY (default OFF, a TEST): the core's own threads run on the Game cores only.  Included by ps5_pri.c (the target's scheduling-policy file: one bind
- * entry, one 15 s dump, the same text-noread guard); nothing here is compiled when the knob is off, and the three entry points below are then empty.
+ * PS5 Game core placement, included by ps5_pri.c. The BOOT caller sets the
+ * policy before starting Linux; PREPARE's anchor starts unrestricted.
  *
  * What is restricted, and how (docs/PS5_AFFINITY_TEST.md; docs/PS5_AFFINITY_ARGUMENT.md: starvation / killability):
  *  - every LKL kthread (the kproc `lkl`: the anchor "lkl-irq" and every "lkl-task" = the guest kernel's tasks, the devices' workers, the bell / net / gpu / bridge threads) asks for its own set
@@ -16,10 +16,11 @@
  * The mask is one constant (core/include/lkl_target.h: LKL_TARGET_GAME_CORES_USER_MASK, the kernel's reversed numbering derived from it).  Counters only (never printed from a fork / mm / thread
  * creation path); the periodic dump prints them.  No call touches another process: cpuset_setthread is called with the thread's OWN tid, from that thread.
  */
-#if LKL_TARGET_GAME_CORES_ONLY
+#define PS5_TD_CPUSET 0x60u                    /* struct thread.td_cpuset; first u64 of the object is its mask */
+#define PS5_ALL_CPUS 0xffffull
+
 
 #define PS5_CPUSET_SETTHREAD_RAW 0x847710ull   /* int cpuset_setthread(int tid, cpuset *mask): `mov edx,-1; jmp 0x847590`; the kernel-resident entry the kproc constructors call */
-#define PS5_TD_CPUSET 0x60u                    /* struct thread.td_cpuset: pointer to the 0x48-byte cpuset object, u64 mask at +0 (docs/PS5_SCHEDULER_RE.md section 5) */
 #define PS5_TD_BOUND 0x600u                    /* u16: bit 0 = sched_bind put an inline singleton at td+0x610 and saved the normal set pointer at td+0x608 */
 #define PS5_TD_SAVED_CPUSET 0x608u
 /* Sony's CPU-mode admission predicate (kernel_1060.bin 0x712ee0, docs/PS5_SCHEDULER_RE.md section 5; docs/PS5_CPU_RESEARCH.md section 6, the captured normal mode): a real extra eligibility filter beyond the
@@ -33,7 +34,6 @@
 #define PS5_CPUMODE_CLASS_PASS 0x30u
 #define PS5_CPUMODE_CLASS_2 2u
 #define PS5_CPUMODE_PAIR_EXCLUDED 0x0050ull    /* internal CPUs 4 and 6: refused to a class 0 thread in the captured mode */
-#define PS5_ALL_CPUS 0xffffull
 
 enum { CC_IRQ, CC_TASK, CC_FORK1, CC_THREAD, CC_N };
 static const char *const cc_name[CC_N] = { "kthread-irq", "kthread-task", "fork1", "thread" };
@@ -43,7 +43,7 @@ static struct cpu_cls {
 } cpu_c[CC_N];
 
 static int (*cpuset_set_fn)(int tid, void *mask);
-static const char *cpu_state = "off";
+static unsigned cpu_game;
 #ifdef PS5_PRI_HOST
 int (*ps5_cpu_set_override)(int tid, void *mask);
 #endif
@@ -93,6 +93,8 @@ cpu_hook(int role, void *td, const char *name)
     unsigned i;
     int rc;
 
+    if (!__atomic_load_n(&cpu_game, __ATOMIC_ACQUIRE))
+        return 0;
     CPU_ADD(k->seen);
     cur = cpu_td_mask(td);
     if (cur == 0) {
@@ -139,6 +141,12 @@ cpu_hook(int role, void *td, const char *name)
     return rc;
 }
 
+void
+lkl_target_ps5_cpu_policy(int game)
+{
+    __atomic_store_n(&cpu_game, game != 0, __ATOMIC_RELEASE);
+}
+
 static void
 cpu_bind_text(unsigned long long text_base)
 {
@@ -154,7 +162,7 @@ cpu_bind_text(unsigned long long text_base)
 #endif
     lkl_printf("ps5: cpu-game bind text=%llx setthread=%llx game_mask=%llx user_mask=%llx min=%u (no text read)\n", LU(text_base), LU(text_base + PS5_CPUSET_SETTHREAD_RAW),
                LU(LKL_TARGET_GAME_CORES_MASK), LU(LKL_TARGET_GAME_CORES_USER_MASK), (unsigned)LKL_TARGET_GAME_CORES_MIN);
-    cpu_state = "armed";
+    lkl_target_ps5_cpu_policy(0);
     lkl_host_cpu_hook = cpu_hook;
 }
 
@@ -163,7 +171,9 @@ cpu_dump(void)
 {
     unsigned i;
 
-    lkl_printf("ps5: stats: cpu-game state=%s mask=%llx user=%llx min=%u\n", cpu_state, LU(LKL_TARGET_GAME_CORES_MASK), LU(LKL_TARGET_GAME_CORES_USER_MASK), (unsigned)LKL_TARGET_GAME_CORES_MIN);
+    lkl_printf("ps5: stats: cpu-game state=%s mask=%llx user=%llx min=%u\n",
+               __atomic_load_n(&cpu_game, __ATOMIC_ACQUIRE) ? "game" : "all",
+               LU(LKL_TARGET_GAME_CORES_MASK), LU(LKL_TARGET_GAME_CORES_USER_MASK), (unsigned)LKL_TARGET_GAME_CORES_MIN);
     for (i = 0; i < CC_N; i++) {
         const struct cpu_cls *k = &cpu_c[i];
         const unsigned long long seen = __atomic_load_n(&k->seen, __ATOMIC_RELAXED);
@@ -179,17 +189,3 @@ cpu_dump(void)
     }
 }
 
-#else  /* LKL_TARGET_GAME_CORES_ONLY == 0: nothing is bound, nothing is counted, nothing is printed */
-
-static void
-cpu_bind_text(unsigned long long text_base)
-{
-    (void)text_base;
-}
-
-static void
-cpu_dump(void)
-{
-}
-
-#endif

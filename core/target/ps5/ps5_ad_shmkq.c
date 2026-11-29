@@ -158,7 +158,7 @@ void ps5_ad_shmkq_install(struct lkl_kimports *imp)
 
 void ps5_ad_shmkq_stats(struct ps5_shmkq_stats *out)
 {
-    *out = stats;
+    PS5_STATS_READ(out, stats);
 }
 
 static void zero(void *p, unsigned n)
@@ -324,7 +324,7 @@ static int kq_wait(void *td, int kqfd, struct lkl_kq_event *ready, int nready, i
     d = raw.kevent_copyout - raw.thunk_lo;
     rot = (d >> 3) | (d << 61);
     if (rot >= (ps5_u64)raw.thunk_n) {
-        stats.refused++;
+        PS5_STAT_INC(stats.refused);
         lkl_printf("ps5: shmkq kq_op wait refused: k_copyout %llx is not a thunk of the table\n", raw.kevent_copyout);
         return -PS5_SHMKQ_ENOSYS;
     }
@@ -348,17 +348,17 @@ static int kq_wait(void *td, int kqfd, struct lkl_kq_event *ready, int nready, i
     if (rc != 0 && rc != E_FAULT)
         return kq_neg(rc);
     if (rc == E_FAULT)
-        stats.harvest_efault++;
+        PS5_STAT_INC(stats.harvest_efault);
     /* The scan collected n events in keva and handed them to kevent_copyout, which failed before copying (the destination lies above the user range); the staging array is
      * untouched by that failure.  Anything that does not fit that picture is refused: the events (if any) are gone and the core is told so. */
     if (n < 0 || n > maxev || (rc == E_FAULT && n == 0)) {
-        stats.refused++;
+        PS5_STAT_INC(stats.refused);
         lkl_printf("ps5: shmkq kq_op wait refused: scan rc %d count %d of %d\n", rc, n, maxev);
         return -PS5_SHMKQ_EIO;
     }
     for (i = 0; i < n; i++) {
         if (keva[i].filter == 0) {
-            stats.refused++;
+            PS5_STAT_INC(stats.refused);
             lkl_printf("ps5: shmkq kq_op wait refused: staging slot %d empty (count %d)\n", i, n);
             return -PS5_SHMKQ_EIO;
         }

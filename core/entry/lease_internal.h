@@ -25,4 +25,11 @@ struct k_peek {
 _Static_assert(sizeof(struct k_holdhist) == 8 + 2 * 8 * HIST_KINDS * HIST_BUCKETS + 5 * 8, "holdhist mirror");
 _Static_assert(sizeof(struct k_peek) == 160, "peek mirror");
 
+int lkl_cpu_lease_peek(struct k_peek *out);
+int lkl_cpu_lease_peek_cpu(int cpu, struct k_peek *out);
+#if LKL_SMP
+unsigned int lkl_ncpus(void);
+int lkl_cpu_token_acct_snapshot(unsigned int cpu, struct lkl_snap_lease_cpu_acct *out);
+#endif
+
 #endif

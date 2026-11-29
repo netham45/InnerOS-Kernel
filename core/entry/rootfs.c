@@ -58,15 +58,6 @@ static long sys(long no, long a, long b, long c, long d, long e, long f)
 
 static char zero_page[4096];
 
-static int fail(struct lkl_rootfs_cfg *c, const char *step, long r)
-{
-    long e = -r;
-
-    c->error_linux = r;
-    c->error_step = step;
-    return (e <= 0 || e == 11 || e > 34) ? LKL_EIO : (int)e;
-}
-
 static long mkdir_(const char *p)
 {
     long r = sys(NR_mkdirat, AT_FDCWD_, (long)p, 0700, 0, 0, 0);
@@ -82,6 +73,36 @@ static unsigned put_dec(char *out, unsigned n, lkl_u32 v)
     do { t[k++] = (char)('0' + v % 10); v /= 10; } while (v);
     while (k) out[n++] = t[--k];
     return n;
+}
+
+static unsigned put_text(char *out, unsigned n, const char *s)
+{
+    while (*s)
+        out[n++] = *s++;
+    return n;
+}
+
+static int fail(const char *step, const char *target, long r)
+{
+    char line[288];                    /* longest target: dir[200] below */
+    long e = -r;
+    unsigned n = put_text(line, 0, "core: rootfs ");
+
+    n = put_text(line, n, step);
+    line[n++] = ' ';
+    n = put_text(line, n, target);
+    n = put_text(line, n, " failed errno=");
+    n = put_dec(line, n, (unsigned)e);
+    line[n++] = '\n';
+    lkl_host_log_write(line, (int)n);
+    return (e <= 0 || e == 11 || e > 34) ? LKL_EIO : (int)e;
+}
+
+static int node_fail(const struct lkl_rootfs_cfg *c, lkl_u32 id, const char *step, const char *node, long r)
+{
+    if (c->swap_last_page[id])
+        return lkl_core_swap_error(id, "node", (unsigned)-r);
+    return fail(step, node, r);
 }
 
 /* /sysfs/devices/virtio-mmio-cmdline/virtio-mmio.N/virtioN/block/vdX[/vdXP]/dev -> userspace dev_t (P = partition number, 0 = the whole disk) */
@@ -141,15 +162,15 @@ static int make_node(struct lkl_rootfs_cfg *c, lkl_u32 id, lkl_u32 part, char *n
     unsigned dev;
     long r = disk_devnum(id, part, &dev);
 
-    if (r < 0)
-        return fail(c, part ? "partition devnum" : "devnum", r);
     devnode(node, id, part);
+    if (r < 0)
+        return node_fail(c, id, part ? "partition devnum" : "devnum", node, r);
     r = mkdir_("/dev");
     if (r < 0)
-        return fail(c, "mkdir /dev", r);
+        return node_fail(c, id, "mkdir /dev for node", node, r);
     r = sys(NR_mknodat, AT_FDCWD_, (long)node, S_IFBLK_ | 0600, (long)dev, 0, 0);
     if (r < 0 && r != -17)
-        return fail(c, "mknod", r);
+        return node_fail(c, id, "mknod", node, r);
     return 0;
 }
 
@@ -161,8 +182,7 @@ int lkl_core_swap_error(lkl_u32 disk, const char *step, unsigned error)
 
     devnode(node, disk, 0);
     for (unsigned i = 0; i < sizeof(parts) / sizeof(parts[0]); i++)
-        for (const char *p = parts[i]; *p; p++)
-            line[n++] = *p;
+        n = put_text(line, n, parts[i]);
     n = put_dec(line, n, error);
     line[n++] = '\n';
     lkl_host_log_write(line, (int)n);
@@ -181,8 +201,9 @@ static int enable_swap(struct lkl_rootfs_cfg *c)
 
         if (!last)
             continue;
-        if (make_node(c, i, 0, node))
-            return lkl_core_swap_error(i, "node", (unsigned)-c->error_linux);
+        r = make_node(c, i, 0, node);
+        if (r)
+            return (int)r;
         fd = sys(NR_openat, AT_FDCWD_, (long)node, O_RDWR_, 0, 0, 0);
         if (fd < 0)
             return lkl_core_swap_error(i, "open", (unsigned)-fd);
@@ -214,7 +235,7 @@ static lkl_u32 read_le32(const lkl_u8 *p)
     return (lkl_u32)p[0] | ((lkl_u32)p[1] << 8) | ((lkl_u32)p[2] << 16) | ((lkl_u32)p[3] << 24);
 }
 
-static int grow_ext4_root(struct lkl_rootfs_cfg *c, const char *node)
+static int grow_ext4_root(const char *node)
 {
     lkl_u8 sb[1024];
     lkl_u64 capacity, current, target;
@@ -223,22 +244,22 @@ static int grow_ext4_root(struct lkl_rootfs_cfg *c, const char *node)
     const char *step = "grow capacity";
 
     if (fd < 0)
-        return fail(c, "grow open disk", fd);
+        return fail("grow open", node, fd);
     /* Query the mounted device, not the backing disk: the root can be a partition. */
     r = sys(NR_ioctl, fd, BLKGETSIZE64_, (long)&capacity, 0, 0, 0);
     if (!r) {
-        step = "grow read ext4 superblock";
+        step = "grow read superblock";
         r = sys(NR_pread64, fd, (long)sb, sizeof(sb), 1024, 0, 0);
         if (r >= 0 && r != sizeof(sb))
             r = -5;
     }
     sys(NR_close, fd, 0, 0, 0, 0, 0);
     if (r < 0)
-        return fail(c, step, r);
+        return fail(step, node, r);
     /* statfs(2) subtracts ext4 metadata overhead; use the actual block count. */
     shift = read_le32(sb + 0x18);
     if (sb[0x38] != 0x53 || sb[0x39] != 0xef || shift > 6)
-        return fail(c, "grow ext4 geometry", -22);
+        return fail("grow ext4 geometry", node, -22);
     current = read_le32(sb + 4);
     if (read_le32(sb + 0x60) & 0x80) /* EXT4_FEATURE_INCOMPAT_64BIT */
         current |= (lkl_u64)read_le32(sb + 0x150) << 32;
@@ -247,10 +268,10 @@ static int grow_ext4_root(struct lkl_rootfs_cfg *c, const char *node)
         return 0;
     fd = sys(NR_openat, AT_FDCWD_, (long)"/root", 0, 0, 0, 0);
     if (fd < 0)
-        return fail(c, "grow open root", fd);
+        return fail("grow open", "/root", fd);
     r = sys(NR_ioctl, fd, EXT4_IOC_RESIZE_FS_, (long)&target, 0, 0, 0);
     sys(NR_close, fd, 0, 0, 0, 0, 0);
-    return r < 0 ? fail(c, "grow resize ext4", r) : 0;
+    return r < 0 ? fail("grow resize ext4", "/root", r) : 0;
 }
 
 /* mkdir -p base/path (base "" or "/root"); a component that exists is fine. */
@@ -282,15 +303,15 @@ static long do_mount(const char *src, const char *dir, const char *fstype, lkl_u
 
 /* The mount point of an API filesystem exists in any sane root, or is creatable (devtmpfs, sysfs); an existing or
  * unwritable directory is not an error, a failing mount is. */
-static int early_mount(struct lkl_rootfs_cfg *c, const char *src, const char *dir, const char *fstype, const char *options)
+static int early_mount(const char *src, const char *dir, const char *fstype, const char *options)
 {
     long r = mkdir_(dir);
 
     if (r < 0 && r != -30 && r != -1 && r != -13)           /* EROFS, EPERM, EACCES: nothing to create there */
-        return fail(c, "mkdir early", r);
+        return fail("mkdir early", dir, r);
     r = do_mount(src, dir, fstype, 0, options);
     if (r < 0)
-        return fail(c, dir, r);
+        return fail("mount early", dir, r);
     return 0;
 }
 
@@ -303,10 +324,10 @@ int lkl_core_rootfs_body(void *arg)
 
     r = mkdir_("/sysfs");
     if (r < 0)
-        return fail(c, "mkdir /sysfs", r);
+        return fail("mkdir", "/sysfs", r);
     r = sys(NR_mount, (long)"none", (long)"/sysfs", (long)"sysfs", 0, (long)zero_page, 0);
     if (r < 0 && r != -16)              /* EBUSY: already mounted */
-        return fail(c, "mount sysfs", r);
+        return fail("mount sysfs", "/sysfs", r);
     if (!c->mount_root)
         return enable_swap(c);
 
@@ -315,11 +336,11 @@ int lkl_core_rootfs_body(void *arg)
         return (int)r;
     r = mkdir_("/root");
     if (r < 0)
-        return fail(c, "mkdir /root", r);
+        return fail("mkdir", "/root", r);
     r = do_mount(node, "/root", c->root.fstype, c->root.flags, c->root.options);
     if (r < 0)
-        return fail(c, "mount root", r);
-    if (c->grow_root && (r = grow_ext4_root(c, node)) != 0)
+        return fail("mount root", "/root", r);
+    if (c->grow_root && (r = grow_ext4_root(node)) != 0)
         return (int)r;
 
     for (i = 0; i < c->nmounts; i++) {
@@ -340,11 +361,11 @@ int lkl_core_rootfs_body(void *arg)
         if (m->flags & LKL_BOOT_MOUNT_F_MKDIR) {
             r = mkdir_p("/root", m->path);
             if (r < 0)
-                return fail(c, "mkdir -p mount point", r);
+                return fail("mkdir -p mount point", dir, r);
         }
         r = do_mount(node, dir, m->fstype, m->flags, m->options);
         if (r < 0)
-            return fail(c, "mount extra", r);
+            return fail("mount extra", dir, r);
     }
     for (i = 0; i < c->nxmounts; i++) {
         struct lkl_rootfs_xmount *x = &c->xmounts[i];
@@ -354,7 +375,7 @@ int lkl_core_rootfs_body(void *arg)
         if (x->flags & LKL_BOOT_XMOUNT_F_MKDIR) {
             r = mkdir_p("", x->path);
             if (r < 0)
-                return fail(c, "xmount mkdir -p", r);
+                return fail("xmount mkdir -p", x->path, r);
         }
         if (x->flags & LKL_BOOT_XMOUNT_F_DISK) {
             r = make_node(c, x->disk, x->part, node);
@@ -366,48 +387,58 @@ int lkl_core_rootfs_body(void *arg)
             /* a bind mount ignores the read-only flag: remount it read-only afterwards */
             r = sys(NR_mount, (long)src, (long)x->path, 0, MS_BIND_ | ((x->flags & LKL_BOOT_XMOUNT_F_REC) ? MS_REC_ : 0), 0, 0);
             if (r < 0)
-                return fail(c, "xmount bind", r);
+                return fail("xmount bind", x->path, r);
             if (mf) {
                 r = sys(NR_mount, 0, (long)x->path, 0, MS_BIND_ | MS_REMOUNT_ | mf, 0, 0);
                 if (r < 0)
-                    return fail(c, "xmount bind remount", r);
+                    return fail("xmount bind remount", x->path, r);
             }
         } else {
             r = sys(NR_mount, (long)src, (long)x->path, (long)(x->fstype[0] ? x->fstype : "none"), mf,
                     (long)(x->options[0] ? x->options : zero_page), 0);
             if (r < 0)
-                return fail(c, "xmount", r);
+                return fail("xmount", x->path, r);
         }
         if (x->flags & LKL_BOOT_XMOUNT_F_PRIVATE) {
             r = sys(NR_mount, 0, (long)x->path, 0, MS_PRIVATE_, 0, 0);
             if (r < 0)
-                return fail(c, "xmount private", r);
+                return fail("xmount private", x->path, r);
         }
     }
     r = enable_swap(c);
     if (r)
         return (int)r;
-    r = sys(NR_chdir, (long)(c->newroot[0] ? c->newroot : "/root"), 0, 0, 0, 0, 0);
+    const char *newroot = c->newroot[0] ? c->newroot : "/root";
+    r = sys(NR_chdir, (long)newroot, 0, 0, 0, 0, 0);
     if (r < 0)
-        return fail(c, "chdir newroot", r);
+        return fail("chdir newroot", newroot, r);
     r = sys(NR_mount, (long)".", (long)"/", 0, MS_MOVE_, 0, 0);
     if (r < 0)
-        return fail(c, "move root mount", r);
+        return fail("move root mount", newroot, r);
     r = sys(NR_chroot, (long)".", 0, 0, 0, 0, 0);
     if (r < 0)
-        return fail(c, "chroot", r);
+        return fail("chroot", newroot, r);
     r = sys(NR_chdir, (long)"/", 0, 0, 0, 0, 0);
     if (r < 0)
-        return fail(c, "chdir /", r);
+        return fail("chdir", "/", r);
     if (c->early) {
         int e;
 
-        if ((e = early_mount(c, "proc", "/proc", "proc", NULL)) != 0 ||
-            (e = early_mount(c, "sysfs", "/sys", "sysfs", NULL)) != 0 ||
-            (e = early_mount(c, "devtmpfs", "/dev", "devtmpfs", NULL)) != 0 ||
-            (e = early_mount(c, "devpts", "/dev/pts", "devpts", "newinstance,ptmxmode=0666,mode=0620")) != 0 ||
-            (e = early_mount(c, "cgroup2", "/sys/fs/cgroup", "cgroup2", NULL)) != 0)
+        if ((e = early_mount("proc", "/proc", "proc", NULL)) != 0 ||
+            (e = early_mount("sysfs", "/sys", "sysfs", NULL)) != 0 ||
+            (e = early_mount("devtmpfs", "/dev", "devtmpfs", NULL)) != 0 ||
+            (e = early_mount("devpts", "/dev/pts", "devpts", "newinstance,ptmxmode=0666,mode=0620")) != 0 ||
+            (e = early_mount("cgroup2", "/sys/fs/cgroup", "cgroup2", NULL)) != 0)
             return e;
     }
+#ifdef LKL_SMP
+    /* CPU topology lives in sysfs even when the caller omits EARLY_MOUNTS. */
+    if (!c->early) {
+        int e = early_mount("sysfs", "/sys", "sysfs", NULL);
+
+        if (e)
+            return e;
+    }
+#endif
     return 0;
 }

@@ -32,8 +32,6 @@ struct lkl_rootfs_cfg {
     lkl_u32 early;                      /* LKL_BOOT_F_EARLY_MOUNTS */
     lkl_u32 nmounts;
     struct lkl_rootfs_mount mounts[LKL_BOOT_MAX_MOUNTS];
-    long error_linux;                   /* out: the failing Linux errno (negative) */
-    const char *error_step;             /* out: what failed */
 };
 
 #define LKL_SWAP_PAGE_BYTES 4096u

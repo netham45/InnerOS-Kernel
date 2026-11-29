@@ -4,6 +4,53 @@
  * not compiled on its own.
  */
 
+#ifdef CONFIG_LKL_SMP
+/*
+ * Index lock: short lookup/reference/busy transitions; never held across
+ * MM, VFS or host calls. Busy pins a map from lookup to operation end.
+ *
+ * Notifier lock: serializes registration/unregistration and list lookup.
+ * MMU callbacks do not acquire it or the index lock.
+ *
+ * Alias mutex: serializes revocation, callbacks, and alias publication.
+ * The alias spinlock covers short list/count transitions and the
+ * nonblocking notifier path. It may nest under the index lock or alias mutex.
+ * Neither the alias mutex nor spinlock is held while acquiring mmap_lock.
+ */
+static DEFINE_SPINLOCK(external_mapping_index_lock);
+static DEFINE_MUTEX(external_notifier_lock);
+static DEFINE_MUTEX(external_alias_lock);
+static DEFINE_SPINLOCK(external_alias_state_lock);
+static unsigned int external_blockable_invalidations;
+static unsigned int external_aliases;
+static bool external_resume_pending;
+#define mapping_index_lock() spin_lock(&external_mapping_index_lock)
+#define mapping_index_unlock() spin_unlock(&external_mapping_index_lock)
+#define mapping_notifier_lock() mutex_lock(&external_notifier_lock)
+#define mapping_notifier_unlock() mutex_unlock(&external_notifier_lock)
+#define mapping_alias_lock() mutex_lock(&external_alias_lock)
+#define mapping_alias_unlock() mutex_unlock(&external_alias_lock)
+#define mapping_alias_state_lock() spin_lock(&external_alias_state_lock)
+#define mapping_alias_state_unlock() spin_unlock(&external_alias_state_lock)
+
+static void external_mapping_set_idle(struct lkl_mapping *map)
+{
+	mapping_index_lock();
+	map->busy = false;
+	mapping_index_unlock();
+}
+
+static bool external_mapping_notifiers_present(void)
+{
+	bool present;
+
+	mapping_notifier_lock();
+	present = !list_empty(&external_mapping_notifiers);
+	mapping_notifier_unlock();
+	return present;
+}
+#endif
+
 static struct lkl_mapping *external_mapping_find(u64 id)
 {
 	if (!id || id > U32_MAX)
@@ -58,8 +105,16 @@ static void external_mapping_revoke_alias(
 	WRITE_ONCE(alias->revoke_pending, true);
 	external_mapping_revoke_handler(external_mapping_revoke_opaque,
 		alias->mapping_id, alias->page_offset, alias->nr_pages);
+#ifdef CONFIG_LKL_SMP
+	mapping_alias_state_lock();
+#endif
 	list_del(&alias->map_node);
 	list_del(&alias->mm_node);
+#ifdef CONFIG_LKL_SMP
+	external_aliases--;
+	external_resume_pending = true;
+	mapping_alias_state_unlock();
+#endif
 	unpin_user_pages_dirty_lock(alias->pages, alias->nr_pages,
 				    alias->access & LKL_MAPPING_WRITE);
 	kfree(alias);
@@ -73,9 +128,18 @@ static void external_mapping_revoke_alias(
  */
 static void external_mapping_resume_aliases(void)
 {
+#ifdef CONFIG_LKL_SMP
+	if (external_blockable_invalidations || !external_resume_pending)
+		return;
+#endif
 	if (external_mapping_revoke_handler)
 		external_mapping_revoke_handler(external_mapping_revoke_opaque,
 			0, 0, 0);
+#ifdef CONFIG_LKL_SMP
+	mapping_alias_state_lock();
+	external_resume_pending = false;
+	mapping_alias_state_unlock();
+#endif
 }
 
 static void external_mapping_revoke_range(struct lkl_mapping *map,
@@ -86,10 +150,27 @@ static void external_mapping_revoke_range(struct lkl_mapping *map,
 	unsigned long end = map->address +
 		PAGE_ALIGN(offset + length);
 
+#ifdef CONFIG_LKL_SMP
+	mapping_alias_lock();
+	external_blockable_invalidations++;
+#endif
 	list_for_each_entry_safe(alias, next, &map->aliases, map_node)
 		if (external_alias_intersects(alias, start, end))
 			external_mapping_revoke_alias(alias);
+#ifdef CONFIG_LKL_SMP
+	mapping_alias_unlock();
+#endif
 }
+
+#ifdef CONFIG_LKL_SMP
+static void external_mapping_finish_revoke(void)
+{
+	mapping_alias_lock();
+	external_blockable_invalidations--;
+	external_mapping_resume_aliases();
+	mapping_alias_unlock();
+}
+#endif
 
 static bool external_mapping_has_alias(struct lkl_mapping *map,
 				       u64 offset, u64 length)
@@ -97,14 +178,66 @@ static bool external_mapping_has_alias(struct lkl_mapping *map,
 	struct lkl_persistent_alias *alias;
 	unsigned long start = map->address + (offset & PAGE_MASK);
 	unsigned long end = map->address + PAGE_ALIGN(offset + length);
+#ifdef CONFIG_LKL_SMP
+	bool found = false;
+
+	mapping_alias_state_lock();
+	list_for_each_entry(alias, &map->aliases, map_node) {
+		if (external_alias_intersects(alias, start, end)) {
+			found = true;
+			break;
+		}
+	}
+	mapping_alias_state_unlock();
+	return found;
+#else
 
 	list_for_each_entry(alias, &map->aliases, map_node)
 		if (external_alias_intersects(alias, start, end))
 			return true;
 	return false;
+#endif
 }
 
 #ifdef CONFIG_MMU_NOTIFIER
+#ifdef CONFIG_LKL_SMP
+/*
+ * The nonblocking path cannot revoke aliases. A separate gate without
+ * an end callback can fail; the MMU core still balances the tracking
+ * notifier's successful start. The tracker is registered last, so it
+ * starts first and blocks alias publication before the gate reads it.
+ */
+static int external_mapping_notifier_nonblock_gate(
+	struct mmu_notifier *notifier, const struct mmu_notifier_range *range)
+{
+	struct lkl_mapping_notifier *mn =
+		container_of(notifier, struct lkl_mapping_notifier, nonblock_gate);
+	struct lkl_persistent_alias *alias;
+	int ret = 0;
+
+	if (!mmu_notifier_range_blockable(range)) {
+		mapping_alias_state_lock();
+		/* Restore of an already revoked alias may still be pending. */
+		if (external_resume_pending) {
+			ret = -EAGAIN;
+		} else {
+			list_for_each_entry(alias, &mn->aliases, mm_node)
+				if (external_alias_intersects(alias, range->start,
+							      range->end)) {
+					ret = -EAGAIN;
+					break;
+				}
+		}
+		mapping_alias_state_unlock();
+	}
+	return ret;
+}
+
+static const struct mmu_notifier_ops external_mapping_gate_ops = {
+	.invalidate_range_start = external_mapping_notifier_nonblock_gate,
+};
+#endif
+
 static int external_mapping_notifier_invalidate(
 	struct mmu_notifier *notifier,
 	const struct mmu_notifier_range *range)
@@ -113,6 +246,25 @@ static int external_mapping_notifier_invalidate(
 		container_of(notifier, struct lkl_mapping_notifier, notifier);
 	struct lkl_persistent_alias *alias, *next;
 
+#ifdef CONFIG_LKL_SMP
+	if (!mmu_notifier_range_blockable(range)) {
+		mapping_alias_state_lock();
+		if (!mapping_notifier->released) {
+			mapping_notifier->nonblockable++;
+			mapping_notifier->invalidate_seq++;
+		}
+		mapping_alias_state_unlock();
+		return 0;
+	}
+	mapping_alias_lock();
+	mapping_alias_state_lock();
+	if (!mapping_notifier->released) {
+		mapping_notifier->blockable++;
+		mapping_notifier->invalidate_seq++;
+		external_blockable_invalidations++;
+	}
+	mapping_alias_state_unlock();
+#else
 	if (!mmu_notifier_range_blockable(range)) {
 		list_for_each_entry(alias, &mapping_notifier->aliases, mm_node)
 			if (external_alias_intersects(alias, range->start,
@@ -120,10 +272,14 @@ static int external_mapping_notifier_invalidate(
 				return -EAGAIN;
 		return 0;
 	}
+#endif
 	list_for_each_entry_safe(alias, next, &mapping_notifier->aliases,
 				 mm_node)
 		if (external_alias_intersects(alias, range->start, range->end))
 			external_mapping_revoke_alias(alias);
+#ifdef CONFIG_LKL_SMP
+	mapping_alias_unlock();
+#endif
 	return 0;
 }
 
@@ -131,9 +287,32 @@ static void external_mapping_notifier_invalidate_end(
 	struct mmu_notifier *notifier,
 	const struct mmu_notifier_range *range)
 {
+#ifdef CONFIG_LKL_SMP
+	struct lkl_mapping_notifier *mn =
+		container_of(notifier, struct lkl_mapping_notifier, notifier);
+
+	if (!mmu_notifier_range_blockable(range)) {
+		mapping_alias_state_lock();
+		if (!mn->released && mn->nonblockable)
+			mn->nonblockable--;
+		mapping_alias_state_unlock();
+		return;
+	}
+	mapping_alias_lock();
+	mapping_alias_state_lock();
+	if (!mn->released && mn->blockable) {
+		mn->blockable--;
+		external_blockable_invalidations--;
+	}
+	mapping_alias_state_unlock();
+#else
 	(void)notifier;
 	(void)range;
+#endif
 	external_mapping_resume_aliases();
+#ifdef CONFIG_LKL_SMP
+	mapping_alias_unlock();
+#endif
 }
 
 static void external_mapping_notifier_release(
@@ -144,11 +323,26 @@ static void external_mapping_notifier_release(
 	struct lkl_persistent_alias *alias, *next;
 	(void)mm;
 
+#ifdef CONFIG_LKL_SMP
+	mapping_alias_lock();
+
+#endif
 	list_for_each_entry_safe(alias, next, &mapping_notifier->aliases,
 				 mm_node)
 		external_mapping_revoke_alias(alias);
+#ifdef CONFIG_LKL_SMP
+	mapping_alias_state_lock();
+	if (!mapping_notifier->released)
+		external_blockable_invalidations -= mapping_notifier->blockable;
+#endif
 	mapping_notifier->released = true;
+#ifdef CONFIG_LKL_SMP
+	mapping_alias_state_unlock();
+#endif
 	external_mapping_resume_aliases();
+#ifdef CONFIG_LKL_SMP
+	mapping_alias_unlock();
+#endif
 }
 
 static const struct mmu_notifier_ops external_mapping_notifier_ops = {
@@ -165,6 +359,44 @@ static int external_mapping_notifier_get(
 	struct lkl_mapping_notifier *mapping_notifier;
 	int ret;
 
+#ifdef CONFIG_LKL_SMP
+	mapping_notifier_lock();
+	mapping_notifier = external_mapping_notifier_find(mm);
+	if (mapping_notifier) {
+		*result = mapping_notifier;
+		mapping_notifier_unlock();
+		return 0;
+	}
+	mapping_notifier = kzalloc(sizeof(*mapping_notifier), GFP_KERNEL);
+	if (!mapping_notifier) {
+		ret = -ENOMEM;
+		goto out_unlock;
+	}
+	mapping_notifier->notifier.ops = &external_mapping_notifier_ops;
+	mapping_notifier->mm = mm;
+	INIT_HLIST_NODE(&mapping_notifier->notifier.hlist);
+	INIT_LIST_HEAD(&mapping_notifier->aliases);
+	INIT_LIST_HEAD(&mapping_notifier->list);
+	mapping_notifier->nonblock_gate.ops = &external_mapping_gate_ops;
+	INIT_HLIST_NODE(&mapping_notifier->nonblock_gate.hlist);
+	ret = mmu_notifier_register(&mapping_notifier->nonblock_gate, mm);
+	if (ret)
+		goto out_free;
+	ret = mmu_notifier_register(&mapping_notifier->notifier, mm);
+	if (ret) {
+		mmu_notifier_unregister(&mapping_notifier->nonblock_gate, mm);
+out_free:
+		kfree(mapping_notifier);
+		goto out_unlock;
+	}
+	list_add(&mapping_notifier->list, &external_mapping_notifiers);
+	*result = mapping_notifier;
+	mapping_notifier_unlock();
+	return 0;
+out_unlock:
+	mapping_notifier_unlock();
+	return ret;
+#else
 	mapping_notifier = external_mapping_notifier_find(mm);
 	if (mapping_notifier) {
 		*result = mapping_notifier;
@@ -186,6 +418,7 @@ static int external_mapping_notifier_get(
 	list_add(&mapping_notifier->list, &external_mapping_notifiers);
 	*result = mapping_notifier;
 	return 0;
+#endif
 #else
 	return -EOPNOTSUPP;
 #endif
@@ -195,15 +428,47 @@ static bool external_mapping_mm_has_maps(struct mm_struct *mm)
 {
 	struct lkl_mapping *map;
 	unsigned long index;
+#ifdef CONFIG_LKL_SMP
+	bool found = false;
+
+	mapping_index_lock();
+	xa_for_each(&external_mappings, index, map) {
+		if (map->mm == mm) {
+			found = true;
+			break;
+		}
+	}
+	mapping_index_unlock();
+	return found;
+#else
 
 	xa_for_each(&external_mappings, index, map)
 		if (map->mm == mm)
 			return true;
 	return false;
+#endif
 }
 
 static void external_mapping_notifier_put_if_unused(struct mm_struct *mm)
 {
+#ifdef CONFIG_LKL_SMP
+	struct lkl_mapping_notifier *mapping_notifier;
+
+	mapping_notifier_lock();
+	mapping_notifier = external_mapping_notifier_find(mm);
+
+	if (!mapping_notifier || external_mapping_mm_has_maps(mm))
+		goto out_unlock;
+	WARN_ON(!list_empty(&mapping_notifier->aliases));
+	list_del(&mapping_notifier->list);
+#ifdef CONFIG_MMU_NOTIFIER
+	mmu_notifier_unregister(&mapping_notifier->nonblock_gate, mm);
+	mmu_notifier_unregister(&mapping_notifier->notifier, mm);
+#endif
+	kfree(mapping_notifier);
+out_unlock:
+	mapping_notifier_unlock();
+#else
 	struct lkl_mapping_notifier *mapping_notifier =
 		external_mapping_notifier_find(mm);
 
@@ -219,25 +484,39 @@ static void external_mapping_notifier_put_if_unused(struct mm_struct *mm)
 #endif
 	}
 	kfree(mapping_notifier);
+#endif
 }
 
 int lkl_external_mapping_set_revoke_handler(
 	lkl_external_mapping_revoke_cb callback, void *opaque)
 {
+#ifndef CONFIG_LKL_SMP
 	struct lkl_mapping_notifier *mapping_notifier;
+#endif
 	int ret = external_file_enter();
 
 	if (ret)
 		return ret;
+#ifdef CONFIG_LKL_SMP
+	mapping_alias_lock();
+	if (external_aliases || external_resume_pending) {
+		ret = -EBUSY;
+		goto out;
+	}
+#else
 	list_for_each_entry(mapping_notifier, &external_mapping_notifiers, list)
 		if (!list_empty(&mapping_notifier->aliases)) {
 			ret = -EBUSY;
 			goto out;
 		}
+#endif
 	external_mapping_revoke_handler = callback;
 	external_mapping_revoke_opaque = opaque;
 	ret = 0;
 out:
+#ifdef CONFIG_LKL_SMP
+	mapping_alias_unlock();
+#endif
 	external_file_leave();
 	return ret;
 }
@@ -378,7 +657,11 @@ int lkl_external_mapping_create_sysv_shm(int shmid, u32 prot, u64 *id,
 {
 	struct lkl_mapping *map = NULL;
 	struct vm_area_struct *vma;
+#ifdef CONFIG_LKL_SMP
+	unsigned long address = 0, map_length;
+#else
 	unsigned long address = 0;
+#endif
 	u32 allocated;
 	int shmflg, ret = external_mapping_prot(prot);
 
@@ -397,6 +680,7 @@ int lkl_external_mapping_create_sysv_shm(int shmid, u32 prot, u64 *id,
 		ret = -ENOMEM;
 		goto out;
 	}
+	INIT_LIST_HEAD(&map->aliases);
 	shmflg = prot == PROT_READ ? SHM_RDONLY : 0;
 	ret = do_shmat(shmid, NULL, shmflg, &address, PAGE_SIZE);
 	if (ret)
@@ -412,7 +696,11 @@ int lkl_external_mapping_create_sysv_shm(int shmid, u32 prot, u64 *id,
 		goto detach;
 	}
 	map->file = get_file(vma->vm_file);
+#ifdef CONFIG_LKL_SMP
+	map_length = map->length = vma->vm_end - vma->vm_start;
+#else
 	map->length = vma->vm_end - vma->vm_start;
+#endif
 	mmap_read_unlock(current->mm);
 	map->mm = current->mm;
 	mmget(map->mm);
@@ -428,7 +716,11 @@ int lkl_external_mapping_create_sysv_shm(int shmid, u32 prot, u64 *id,
 		goto detach;
 	}
 	*id = allocated;
+#ifdef CONFIG_LKL_SMP
+	*length = map_length;
+#else
 	*length = map->length;
+#endif
 	external_file_leave();
 	return 0;
 detach:
@@ -451,6 +743,25 @@ int lkl_external_mapping_split(u64 id, u64 offset, u64 *right_id)
 	ret = external_file_enter();
 	if (ret)
 		return ret;
+#ifdef CONFIG_LKL_SMP
+	mapping_index_lock();
+	map = external_mapping_find(id);
+	if (!map) {
+		ret = -EBADF;
+		goto out_unlock;
+	}
+	if (!offset || offset >= map->length || offset & ~PAGE_MASK) {
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+	if (map->mm != current->mm || map->busy || map->references != 1 ||
+	    external_mapping_has_alias(map, 0, map->length)) {
+		ret = map->mm != current->mm ? -EXDEV : -EBUSY;
+		goto out_unlock;
+	}
+	map->busy = true;
+	mapping_index_unlock();
+#else
 	map = external_mapping_find(id);
 	if (!map) {
 		ret = -EBADF;
@@ -466,15 +777,27 @@ int lkl_external_mapping_split(u64 id, u64 offset, u64 *right_id)
 		goto out;
 	}
 	map->busy = true;
+#endif
 	right = kmalloc(sizeof(*right), GFP_KERNEL);
 	if (!right) {
 		ret = -ENOMEM;
 		goto idle;
 	}
+#ifdef CONFIG_LKL_SMP
+	*right = (struct lkl_mapping) {
+		.mm = map->mm, .file = map->file,
+		.address = map->address + offset,
+		.offset = map->offset + offset,
+		.length = map->length - offset,
+		.references = 1, .busy = true,
+		.drm_pfnmap = map->drm_pfnmap,
+	};
+#else
 	*right = *map;
 	right->address += offset;
 	right->offset += offset;
 	right->length -= offset;
+#endif
 	INIT_LIST_HEAD(&right->aliases);
 	mmget(right->mm);
 	get_file(right->file);
@@ -487,12 +810,28 @@ int lkl_external_mapping_split(u64 id, u64 offset, u64 *right_id)
 		kfree(right);
 		goto idle;
 	}
+#ifdef CONFIG_LKL_SMP
+	mapping_index_lock();
+	map->length = offset;
+	right->busy = false;
+	map->busy = false;
+	mapping_index_unlock();
+	*right_id = allocated;
+	ret = 0;
+	goto out;
+idle:
+	external_mapping_set_idle(map);
+	goto out;
+out_unlock:
+	mapping_index_unlock();
+#else
 	map->length = offset;
 	right->busy = false;
 	*right_id = allocated;
 	ret = 0;
 idle:
 	map->busy = false;
+#endif
 out:
 	external_file_leave();
 	return ret;
@@ -505,6 +844,9 @@ int lkl_external_mapping_retain(u64 id)
 
 	if (ret)
 		return ret;
+#ifdef CONFIG_LKL_SMP
+	mapping_index_lock();
+#endif
 	map = external_mapping_find(id);
 	if (!map)
 		ret = -EBADF;
@@ -514,6 +856,9 @@ int lkl_external_mapping_retain(u64 id)
 		ret = -EOVERFLOW;
 	else
 		map->references++;
+#ifdef CONFIG_LKL_SMP
+	mapping_index_unlock();
+#endif
 	external_file_leave();
 	return ret;
 }
@@ -525,6 +870,9 @@ int lkl_external_mapping_close(u64 id)
 
 	if (ret)
 		return ret;
+#ifdef CONFIG_LKL_SMP
+	mapping_index_lock();
+#endif
 	map = external_mapping_find(id);
 	if (!map)
 		ret = -EBADF;
@@ -536,6 +884,27 @@ int lkl_external_mapping_close(u64 id)
 		map->references--;
 	else {
 		map->busy = true;
+#ifdef CONFIG_LKL_SMP
+		mapping_index_unlock();
+		external_mapping_revoke_range(map, 0, map->length);
+		ret = vm_munmap(map->address, map->length);
+		if (!ret) {
+			mapping_index_lock();
+			xa_erase(&external_mappings, (unsigned long)id);
+			mapping_index_unlock();
+			external_mapping_notifier_put_if_unused(map->mm);
+			mmput(map->mm);
+			external_file_put(map->file);
+			kfree(map);
+		} else {
+			external_mapping_set_idle(map);
+		}
+		external_mapping_finish_revoke();
+		goto out;
+	}
+	mapping_index_unlock();
+out:
+#else
 		external_mapping_revoke_range(map, 0, map->length);
 		ret = vm_munmap(map->address, map->length);
 		if (ret)
@@ -549,6 +918,7 @@ int lkl_external_mapping_close(u64 id)
 		}
 		external_mapping_resume_aliases();
 	}
+#endif
 	external_file_leave();
 	return ret;
 }
@@ -564,6 +934,9 @@ static int external_mapping_change(u64 id, u64 offset, u64 length,
 	ret = external_file_enter();
 	if (ret)
 		return ret;
+#ifdef CONFIG_LKL_SMP
+	mapping_index_lock();
+#endif
 	map = external_mapping_find(id);
 	if (!map)
 		ret = -EBADF;
@@ -576,12 +949,24 @@ static int external_mapping_change(u64 id, u64 offset, u64 length,
 		ret = -EBUSY;
 	else {
 		map->busy = true;
+#ifdef CONFIG_LKL_SMP
+		mapping_index_unlock();
+#endif
 		external_mapping_revoke_range(map, offset, length);
 		ret = protect ? sys_mprotect(map->address + offset, length, prot) :
 			sys_msync(map->address + offset, length, flags);
+#ifdef CONFIG_LKL_SMP
+		external_mapping_set_idle(map);
+		external_mapping_finish_revoke();
+		goto out;
+	}
+	mapping_index_unlock();
+out:
+#else
 		map->busy = false;
 		external_mapping_resume_aliases();
 	}
+#endif
 	external_file_leave();
 	return ret;
 }
@@ -610,6 +995,20 @@ int lkl_external_mapping_clone(u64 id, u64 *new_id)
 	ret = external_file_enter();
 	if (ret)
 		return ret;
+#ifdef CONFIG_LKL_SMP
+	mapping_index_lock();
+	map = external_mapping_find(id);
+	if (!map) {
+		ret = -EBADF;
+		goto out_unlock;
+	}
+	if (map->mm != current->mm || map->busy) {
+		ret = map->busy ? -EBUSY : -EXDEV;
+		goto out_unlock;
+	}
+	map->busy = true;
+	mapping_index_unlock();
+#else
 	map = external_mapping_find(id);
 	if (!map) {
 		ret = -EBADF;
@@ -620,6 +1019,7 @@ int lkl_external_mapping_clone(u64 id, u64 *new_id)
 		goto out;
 	}
 	map->busy = true;
+#endif
 	copy = kzalloc(sizeof(*copy), GFP_KERNEL);
 	if (!copy) {
 		ret = -ENOMEM;
@@ -680,7 +1080,14 @@ unmap:
 free:
 	kfree(copy);
 idle:
+#ifdef CONFIG_LKL_SMP
+	external_mapping_set_idle(map);
+	goto out;
+out_unlock:
+	mapping_index_unlock();
+#else
 	map->busy = false;
+#endif
 out:
 	external_file_leave();
 	return ret;
@@ -971,6 +1378,9 @@ int lkl_external_mapping_pin(
 	unsigned long first, last;
 	u32 i;
 	int ret;
+#ifdef CONFIG_LKL_SMP
+	u64 invalidate_seq;
+#endif
 
 	if (!pages || !page_count || !id || !length || !access ||
 	    access & ~(LKL_MAPPING_READ | LKL_MAPPING_WRITE))
@@ -985,6 +1395,47 @@ int lkl_external_mapping_pin(
 		ret = -EPERM;
 		goto out;
 	}
+#ifdef CONFIG_LKL_SMP
+	mapping_index_lock();
+	map = external_mapping_find(id);
+	if (!map) {
+		ret = -EBADF;
+		goto out_unlock;
+	}
+	fault = (struct lkl_external_mapping_page) {
+		.mapping_id = id,
+		.page_offset = offset & PAGE_MASK,
+		.permissions = access,
+	};
+	if (map->mm != current->mm) {
+		ret = -EXDEV;
+		goto fail_unlock;
+	}
+	if (!external_mapping_range(map, offset, length)) {
+		ret = -EFAULT;
+		goto fail_unlock;
+	}
+	if (map->drm_pfnmap) {
+		ret = -EOPNOTSUPP;
+		goto fail_unlock;
+	}
+	first = offset & PAGE_MASK;
+	last = (offset + length - 1) & PAGE_MASK;
+	if (((last - first) >> PAGE_SHIFT) + 1 > LKL_MAPPING_MAX_PAGES) {
+		ret = -E2BIG;
+		goto fail_unlock;
+	}
+	if (map->busy) {
+		ret = -EBUSY;
+		goto fail_unlock;
+	}
+	if (external_mapping_has_alias(map, offset, length)) {
+		ret = -EBUSY;
+		goto fail_unlock;
+	}
+	map->busy = true;
+	mapping_index_unlock();
+#else
 	map = external_mapping_find(id);
 	if (!map) {
 		ret = -EBADF;
@@ -1026,6 +1477,7 @@ int lkl_external_mapping_pin(
 		goto fail;
 	}
 	map->busy = true;
+#endif
 	ret = external_mapping_notifier_get(map->mm, &mapping_notifier);
 	if (ret)
 		goto idle;
@@ -1043,21 +1495,68 @@ int lkl_external_mapping_pin(
 	alias->nr_pages = ((last - first) >> PAGE_SHIFT) + 1;
 	INIT_LIST_HEAD(&alias->map_node);
 	INIT_LIST_HEAD(&alias->mm_node);
+#ifdef CONFIG_LKL_SMP
+	mapping_alias_lock();
+	if (!external_mapping_revoke_handler) {
+		ret = -ENODEV;
+		mapping_alias_unlock();
+		kfree(alias);
+		goto idle;
+	}
+	mapping_alias_state_lock();
+	invalidate_seq = mapping_notifier->invalidate_seq;
+	mapping_alias_state_unlock();
+	mapping_alias_unlock();
+#endif
 	ret = external_mapping_pin_persistent_pages(alias, pages, &fault); /* no retry loop */
 	if (ret) {
 		kfree(alias);
 		goto idle;
 	}
+#ifdef CONFIG_LKL_SMP
+	mapping_alias_lock();
+	mapping_alias_state_lock();
+	if (mapping_notifier->released || mapping_notifier->blockable ||
+	    mapping_notifier->nonblockable ||
+	    mapping_notifier->invalidate_seq != invalidate_seq ||
+	    !external_mapping_revoke_handler) {
+		mapping_alias_state_unlock();
+		mapping_alias_unlock();
+		unpin_user_pages(alias->pages, alias->nr_pages);
+		kfree(alias);
+		ret = -EAGAIN;
+		goto idle;
+	}
+	external_aliases++;
+#endif
 	list_add_tail(&alias->map_node, &map->aliases);
 	list_add_tail(&alias->mm_node, &mapping_notifier->aliases);
+#ifdef CONFIG_LKL_SMP
+	mapping_alias_state_unlock();
+#endif
 	for (i = 0; i < alias->nr_pages; i++)
 		pages[i].reserved = 0;
 	*page_count = alias->nr_pages;
+#ifdef CONFIG_LKL_SMP
+	mapping_alias_unlock();
+#endif
 idle:
+#ifdef CONFIG_LKL_SMP
+	external_mapping_set_idle(map);
+	goto fail;
+fail_unlock:
+	mapping_index_unlock();
+#else
 	map->busy = false;
+#endif
 fail:
 	if (ret)
 		pages[0] = fault;
+#ifdef CONFIG_LKL_SMP
+	goto out;
+out_unlock:
+	mapping_index_unlock();
+#endif
 out:
 	external_file_leave();
 	return ret;
@@ -1071,6 +1570,9 @@ int lkl_external_mapping_unpin(u64 id, u64 offset, u64 length)
 
 	if (ret)
 		return ret;
+#ifdef CONFIG_LKL_SMP
+	mapping_index_lock();
+#endif
 	map = external_mapping_find(id);
 	if (!map)
 		ret = -EBADF;
@@ -1078,7 +1580,16 @@ int lkl_external_mapping_unpin(u64 id, u64 offset, u64 length)
 		ret = -EXDEV;
 	else if (!external_mapping_range(map, offset, length))
 		ret = -EFAULT;
+#ifdef CONFIG_LKL_SMP
+	else if (map->busy)
+		ret = -EBUSY;
+#endif
 	else {
+#ifdef CONFIG_LKL_SMP
+		map->busy = true;
+		mapping_index_unlock();
+		mapping_alias_lock();
+#endif
 		ret = -ENOENT;
 		list_for_each_entry(alias, &map->aliases, map_node)
 			if (alias->request_offset == offset &&
@@ -1088,7 +1599,16 @@ int lkl_external_mapping_unpin(u64 id, u64 offset, u64 length)
 				external_mapping_resume_aliases();
 				break;
 			}
+#ifdef CONFIG_LKL_SMP
+		mapping_alias_unlock();
+		external_mapping_set_idle(map);
+		goto out;
+#endif
 	}
+#ifdef CONFIG_LKL_SMP
+	mapping_index_unlock();
+out:
+#endif
 	external_file_leave();
 	return ret;
 }
@@ -1246,10 +1766,12 @@ int lkl_external_mapping_begin(
 		ret = -EPERM;
 		goto out;
 	}
+#ifndef CONFIG_LKL_SMP
 	if (!external_mapping_next_cookie) {
 		ret = -EOVERFLOW;
 		goto out;
 	}
+#endif
 	tx = binding->external->mapping_storage;
 	if (!tx) {
 		tx = kzalloc(sizeof(*tx), GFP_KERNEL);
@@ -1259,6 +1781,14 @@ int lkl_external_mapping_begin(
 		}
 		binding->external->mapping_storage = tx;
 	}
+#ifdef CONFIG_LKL_SMP
+	mapping_index_lock();
+	if (!external_mapping_next_cookie) {
+		mapping_index_unlock();
+		ret = -EOVERFLOW;
+		goto out;
+	}
+#endif
 	tx->cookie = external_mapping_next_cookie++;
 	tx->nr_maps = tx->nr_inodes = tx->nr_pages = 0;
 	tx->nr_folios = tx->nr_pins = 0;
@@ -1340,11 +1870,17 @@ int lkl_external_mapping_begin(
 				break;
 		}
 	}
+#ifdef CONFIG_LKL_SMP
+	mapping_index_unlock();
+#endif
 	sort(tx->inodes, tx->nr_inodes, sizeof(tx->inodes[0]),
 	     external_mapping_inode_order, NULL);
 	ret = external_mapping_pin(tx); /* no retry loop */
 	if (ret) {
 		external_mapping_unlock(tx);
+#ifdef CONFIG_LKL_SMP
+		mapping_index_lock();
+#endif
 		goto free;
 	}
 	for (i = 0; i < tx->nr_pages; i++)
@@ -1357,6 +1893,9 @@ free:
 	pages[0] = tx->fault;
 	for (i = 0; i < tx->nr_maps; i++)
 		tx->maps[i]->busy = false;
+#ifdef CONFIG_LKL_SMP
+	mapping_index_unlock();
+#endif
 out:
 	if (cpu_acquired)
 		external_file_leave();
@@ -1395,8 +1934,14 @@ int lkl_external_mapping_end(
 		}
 	}
 	external_mapping_unlock(tx);
+#ifdef CONFIG_LKL_SMP
+	mapping_index_lock();
+#endif
 	for (i = 0; i < tx->nr_maps; i++)
 		tx->maps[i]->busy = false;
+#ifdef CONFIG_LKL_SMP
+	mapping_index_unlock();
+#endif
 	binding->mapping_transaction = NULL;
 out:
 	if (cpu_acquired)

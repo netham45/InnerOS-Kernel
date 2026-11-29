@@ -1272,7 +1272,11 @@ capset_fetch(struct gpu_dev *g)
             for (i = 0; i < 2; i++) {
                 g->virgl_capset_len[i] = vl[i];
             }
+#ifdef LKL_SMP
+            __atomic_store_n(&g->config[12], 3, __ATOMIC_RELEASE);
+#else
             g->config[12] = 3;
+#endif
         }
     }
     return e;

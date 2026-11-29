@@ -51,6 +51,9 @@ ps5_init:
 	.p2align 4
 ps5_dispatch:
 #if PS5_CORE_STAGES
+	/* x86 load-acquire paired with FINI's release. In SMP the C stage/FINI
+	 * wrappers recheck after taking exclusive admission; this is only the
+	 * fast rejection, also covering the plain, nonmutating hello. */
 	cmpl	$0, ps5_sealed(%rip)
 	jne	.Ldisp_sealed
 #endif

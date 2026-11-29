@@ -437,6 +437,26 @@ is **not** addressed. Effort: about 1–2 weeks. b2 carries the nohz risk.
 
 ### 2.c No context switch for external syscalls that do not block
 
+**SMP (`CORE_SMP=1`).** An established endpoint takes a CPU token and installs
+its host-local `current` while the runqueue keeps its idle carrier as `curr`.
+A nonblocking return releases the token without a scheduler pass. First
+entry, terminal exit and runqueue work can still use the Linux scheduler;
+an outermost detached sleep instead posts and waits on the endpoint's own
+counted scheduler semaphore without enqueueing it. It reports the RCU
+quiescent state while still detached and before taking `pi_lock` or the
+runqueue lock: Tree RCU can wake a kernel thread from the report itself.
+The state and pending signal checks share `pi_lock` with the wake: early
+wakes cancel the sleep, and committed sleeps are woken (including fatal
+signals) after dropping that lock. Only the sleeper can reacquire a token.
+
+Fresh borrowers bypass a token with runnable work, and a releasing holder
+does not reserve a busy token for waiting endpoints. Already-reserved
+grants can be honored once without preventing the next release from
+serving the carrier. This prevents new entry traffic from starving a
+woken vfork parent or a runnable kernel thread.
+
+The analysis below describes the unchanged UP path.
+
 Today a non-blocking syscall on the already-current task makes **no** host
 switch and no `schedule()` (`threads.c:146`). When `current` is another
 released task, it makes one `schedule()` plus a jump: no host block, but

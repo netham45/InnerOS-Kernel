@@ -40,6 +40,9 @@ extern void lkl_sched_stale_check_enable(_Bool on);       /* kernel sched/core.c
 extern int lkl_cpu_quiesce_confirm(void);                 /* kernel cpu_irq.inc: strict "Linux stopped" check, needs an entry frame (see core/host host_dead.c) */
 
 extern long lkl_sys_halt(void);
+#if LKL_CORE_TEST
+extern long lkl_test_k1_shutdown_mounts(void);
+#endif
 extern int lkl_set_initrd(const void *data, unsigned long size);
 extern int lkl_module_meta_install(void *unused);
 
@@ -557,6 +560,52 @@ static void warn_console_option(void)
         lkl_host_log_write(msg, (int)sizeof(msg) - 1);
 }
 
+#if LKL_TARGET_ID == 2
+/* The BOOT ABI owns these values (Linux accepts '-' in place of '_'). */
+static int cmdline_has_cpu_override(void)
+{
+    const char *p;
+
+    for (p = ucmd; *p; p++) {
+        if (p[0] == 'l' && p[1] == 'k' && p[2] == 'l' &&
+            (p[3] == '_' || p[3] == '-') && (p[4] == 'n' || p[4] == 'v') &&
+            p[5] == 'c' && p[6] == 'p' && p[7] == 'u' && p[8] == 's' && p[9] == '=')
+            return 1;
+    }
+    return 0;
+}
+
+/* PREPARE starts the IRQ anchor before the app selects the policy. Install
+ * the selection before any other LKL thread is created, and let the anchor
+ * narrow itself on its own native stack. */
+static lkl_u32 anchor_cpu_ready;
+
+static void anchor_apply_cpu_policy(void *arg)
+{
+    (void)arg;
+    (void)lkl_host_cpu_hook(LKL_CPU_ROLE_KTHREAD, lkl_host_curthread(), "lkl-irq");
+    lkl_st32(&anchor_cpu_ready, 1);
+    lkl_host_wake(&anchor_cpu_ready);
+}
+
+static int boot_ps5_cpu_policy(int game)
+{
+    int src, rc;
+
+    lkl_target_ps5_cpu_policy(game);
+    if (!game || !lkl_ld32(&lkl_keep.prepared) || !lkl_host_cpu_hook)
+        return 0;
+    lkl_st32(&anchor_cpu_ready, 0);
+    src = lkl_host_irq_src_alloc(anchor_apply_cpu_policy, NULL, NULL);
+    if (src < 0)
+        return -src;
+    lkl_host_irq_raise(src);
+    rc = lkl_host_wait_ms(&anchor_cpu_ready, 0, 5000);
+    lkl_host_irq_src_free(src);
+    return rc == 0 ? 0 : rc == 1 ? LKL_EOWNERDEAD : LKL_EBUSY;
+}
+#endif
+
 static int boot_validate(void)
 {
     const struct lkl_ctl_boot_args *a = &bargs;
@@ -568,8 +617,24 @@ static int boot_validate(void)
     if (a->ndisks > LKL_BOOT_MAX_DISKS || a->nfwd > LKL_BOOT_MAX_FWD)
         return LKL_EINVAL;
     if (a->flags & ~(LKL_BOOT_F_MOUNT_ROOT | LKL_BOOT_F_EARLY_MOUNTS | LKL_BOOT_F_PERF | LKL_BOOT_F_ALLOC_AUDIT | LKL_BOOT_F_FASTCALL |
-                    LKL_BOOT_F_TRACE | LKL_BOOT_F_FASTIDENT | LKL_BOOT_F_FASTFUTEX | LKL_BOOT_F_ONE_HOST_CPU | LKL_BOOT_F_INITRD | LKL_BOOT_F_PAD_INPUT))
+                    LKL_BOOT_F_TRACE | LKL_BOOT_F_FASTIDENT | LKL_BOOT_F_FASTFUTEX | LKL_BOOT_F_ONE_HOST_CPU | LKL_BOOT_F_INITRD | LKL_BOOT_F_PAD_INPUT |
+                    (LKL_TARGET_ID == 2 ? LKL_BOOT_F_PS5_CPUS_ALL : 0u)))
         return LKL_EINVAL;
+    if (a->ncpus > LKL_BOOT_MAX_CPUS)
+        return LKL_EINVAL;
+#if LKL_TARGET_ID == 2
+    if (a->flags & LKL_BOOT_F_ONE_HOST_CPU)
+        return LKL_ENOTSUP;
+    if (a->ncpus)
+        return LKL_EINVAL;             /* the PS5 CPU set, not a count, selects K */
+#endif
+#ifndef LKL_SMP
+    if (a->ncpus > 1)
+        return LKL_ENOTSUP;
+#else
+    if (a->flags & (LKL_BOOT_F_FASTIDENT | LKL_BOOT_F_FASTFUTEX))
+        return LKL_ENOTSUP;         /* those fast tables rely on a global lease */
+#endif
     if ((a->flags & LKL_BOOT_F_EARLY_MOUNTS) && !(a->flags & LKL_BOOT_F_MOUNT_ROOT))
         return LKL_EINVAL;              /* the API mounts go into the new root */
     if (a->flags & LKL_BOOT_F_INITRD) {
@@ -948,8 +1013,11 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
     e = c_in_buf(cf, &bargs, arg, sizeof(lkl_u32));
     if (!e) {
         lkl_u32 have = *(lkl_u32 *)&bargs;
+        const lki_ulong old_size = __builtin_offsetof(struct lkl_ctl_boot_args, ncpus);
 
-        e = have < sizeof(bargs) ? LKL_EINVAL : c_in_buf(cf, &bargs, arg, sizeof(bargs));
+        bargs.ncpus = bargs.ncpus_pad = 0;
+        e = have < old_size ? LKL_EINVAL :
+            c_in_buf(cf, &bargs, arg, have < sizeof(bargs) ? old_size : sizeof(bargs));
     }
     if (!e) {
         *step = 2;                      /* validate */
@@ -957,6 +1025,10 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
     }
     if (!e)
         e = c_in_str(cf, ucmd, bargs.cmdline, sizeof(ucmd));
+#if LKL_TARGET_ID == 2
+    if (!e && cmdline_has_cpu_override())
+        e = LKL_EINVAL;
+#endif
     if (!e) {
         run_fs = (bargs.flags & LKL_BOOT_F_MOUNT_ROOT) != 0;
         for (i = 0; !run_fs && i < bargs.ndisks; i++)
@@ -972,11 +1044,20 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
     cmdline[n++] = 'm'; cmdline[n++] = 'e'; cmdline[n++] = 'm'; cmdline[n++] = '=';
     n += put_u64(cmdline + n, bargs.ram_bytes / 1024);
     cmdline[n++] = 'K'; cmdline[n++] = ' ';
-    /* The CPUs the guest reports: the host CPUs its native threads may run on (kernel asm/vcpu.h).  One with --one-host-cpu (every LKL thread, hence every endpoint
-     * thread, is confined to that CPU); otherwise mp_ncpus (a loader without the variable cannot reach here: it is a required import), at most 64. */
+#if LKL_TARGET_ID == 2
+    boot_vcpus = LKL_TARGET_PS5_CPU_COUNT(bargs.flags & LKL_BOOT_F_PS5_CPUS_ALL);
+#ifdef LKL_SMP
+    bargs.ncpus = boot_vcpus;
+#endif
+    lkl_printf("ps5: boot CPU set=%s vcpus=%u tokens=%u\n",
+               bargs.flags & LKL_BOOT_F_PS5_CPUS_ALL ? "all" : "game",
+               boot_vcpus, bargs.ncpus ? bargs.ncpus : 1);
+#else
+    /* FreeBSD reports the host's CPU count, or one under --one-host-cpu. */
     boot_vcpus = (bargs.flags & LKL_BOOT_F_ONE_HOST_CPU) ? 1 : (lki->mp_ncpus != NULL && *lki->mp_ncpus > 1 ? (lkl_u32)*lki->mp_ncpus : 1);
     if (boot_vcpus > 64)
         boot_vcpus = 64;
+#endif
     {
         static const char vc[] = "lkl_vcpus=";
         unsigned k;
@@ -986,6 +1067,16 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
         n += put_u64(cmdline + n, boot_vcpus);
         cmdline[n++] = ' ';
     }
+#ifdef LKL_SMP
+    if (bargs.ncpus > 1) {
+        static const char nc[] = "lkl_ncpus=";
+
+        lkl_copy(cmdline + n, nc, sizeof(nc) - 1);
+        n += sizeof(nc) - 1;
+        n += put_u64(cmdline + n, bargs.ncpus);
+        cmdline[n++] = ' ';
+    }
+#endif
     {
         /* With CONFIG_VT_CONSOLE the VT console could become /dev/console: keep the ring as
          * the default when the caller did not select any console. */
@@ -1049,6 +1140,11 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
             goto early_fail;
         lkl_st32(&lkl_keep.host_up, 1);
     }
+#if LKL_TARGET_ID == 2
+    e = boot_ps5_cpu_policy(!(bargs.flags & LKL_BOOT_F_PS5_CPUS_ALL));
+    if (e)
+        goto early_teardown;
+#endif
     *step = 12;                         /* LKL RAM: reserved here so running out of memory is a clean BOOT failure (ENOMEM), not a DEAD half-started kernel */
     e = lkl_host_ram_reserve(bargs.ram_bytes);
     if (e)
@@ -1163,6 +1259,13 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
         lkl_core_host_ops.host_socket = lkl_net_host_socket;
     }
     *step = 6;                          /* lkl_init */
+#ifdef LKL_SMP
+    e = lkl_host_register_smp_ops();
+    if (e < 0) {
+        e = linux_errno_to_bsd(e);
+        goto early_teardown;
+    }
+#endif
     if (lkl_init(&lkl_core_host_ops) < 0) {
         e = LKL_EINVAL;
         goto early_teardown;
@@ -1344,6 +1447,14 @@ static int halt_linux(void *do_halt)
         (void)lkl_core_shutdown_cleanup(&rootfs_cfg);
         rootfs_active = 0;
     }
+#if LKL_CORE_TEST
+    if (do_halt != (void *)0 && !lkl_ld32(&lkl_keep.proc_up)) {
+        /* Bare K1 mounted disks through TEST_VFS, not rootfs_cfg. */
+        r = lkl_test_k1_shutdown_mounts();
+        if (r < 0)
+            return linux_errno_to_bsd(r);
+    }
+#endif
     if (do_halt == (void *)0)
         return 0;                       /* endpoints are alive: see lkl_core_halt */
     r = lkl_sys_halt();
@@ -1885,22 +1996,44 @@ int lkl_core_snapshot(void *td, void *arg, unsigned cf)
     if (a.kind == LKL_SNAP_LEASE) {
         /* Hold histogram + live holder come from the LKL kernel (lock-free reads, in a guarded entry, only while it runs);
          * the knob/sampler counters are the core's own and readable in any state. */
-        static struct lkl_snap_lease sl;
+#if LKL_SMP
+        static struct lkl_snap_lease_with_bind sl_full;
+        struct lkl_snap_lease *sl = &sl_full.lease;
 
-        lkl_zero(&sl, sizeof(sl));
+        lkl_zero(&sl_full, sizeof(sl_full));
+#else
+        static struct lkl_snap_lease sl_up;
+        struct lkl_snap_lease *sl = &sl_up;
+
+        lkl_zero(sl, sizeof(*sl));
+#endif
+        if (a.reserved[0] & LKL_SNAPF_LEASE_CPUS) {
+#if LKL_SMP
+            sl->size = (a.reserved[0] & LKL_SNAPF_LEASE_EXT_CPUS) ?
+                sizeof(sl_full) : __builtin_offsetof(struct lkl_snap_lease_with_bind, cpus_ext);
+#else
+            sl->size = __builtin_offsetof(struct lkl_snap_lease, cpu_acct);
+#endif
+            sl->version = LKL_SNAP_LEASE_VERSION;
+        } else {
+            sl->size = __builtin_offsetof(struct lkl_snap_lease, ncpus);
+            sl->version = 2;
+        }
         e = 0;
         /* Also while BOOTING (host up, LKL starting): a boot that never ends is exactly when the holder's PC is wanted; the
          * reads are lock-free statics of the kernel image, safe against the running boot. */
         if (st == LKL_STATE_RUNNING || (st == LKL_STATE_BOOTING && lkl_ld32(&lkl_keep.host_up)))
-            e = lkl_core_guarded(td, lkl_core_lease_fill, &sl);
+            e = lkl_core_guarded(td, lkl_core_lease_fill, sl);
         if (!e) {
-            sl.size = sizeof(sl);
-            sl.version = LKL_SNAP_LEASE_VERSION;
-            sl.state = lkl_ld32(&lkl_keep.state);
-            lkl_core_lease_counters(&sl);
-            n = a.buf_len < sizeof(sl) ? a.buf_len : (lkl_u32)sizeof(sl);
-            e = c_out_buf(cf, &sl, a.buf, n);
-            a.out_len = sizeof(sl);
+            sl->state = lkl_ld32(&lkl_keep.state);
+            lkl_core_lease_counters(sl);
+            n = a.buf_len < sl->size ? a.buf_len : sl->size;
+#if LKL_SMP
+            e = c_out_buf(cf, &sl_full, a.buf, n);
+#else
+            e = c_out_buf(cf, sl, a.buf, n);
+#endif
+            a.out_len = sl->size;
         }
         lkl_st32(&snap_lock, 0);
         if (e)

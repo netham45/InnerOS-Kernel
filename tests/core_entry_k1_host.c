@@ -68,6 +68,14 @@ static int trace_in_order(const char *names)
 }
 
 struct lkl_host_operations lkl_core_host_ops;
+#ifdef LKL_SMP
+static unsigned m_smp_host_registrations;
+int lkl_host_register_smp_ops(void)
+{
+    m_smp_host_registrations++;
+    return 0;
+}
+#endif
 static int m_thread_ran, m_thread_creates;
 static int m_defer_thread; static void (*m_def_fn)(void *); static void *m_def_arg;
 static lkl_thread_t mock_thread_create(void (*f)(void *), void *arg)
@@ -85,9 +93,23 @@ static int m_runstate = 4;                                                   /* 
 int lkl_host_thread_runstate(void *td) { (void)td; return m_runstate; }
 static unsigned long long m_peek_seq[64]; static int m_peek_n, m_peek_i, m_wait_timeouts, m_wait_calls, m_peek_calls;
 static unsigned m_ctl_budget, m_ctl_budget_seen, m_ctl_arm_calls, m_ctl_armed;
-int lkl_cpu_lease_peek(struct k_peek *o)
+static unsigned int m_ncpus = 1;
+static unsigned long long m_cpu1_age;
+unsigned int lkl_ncpus(void) { return m_ncpus; }
+int lkl_cpu_lease_peek_cpu(int cpu, struct k_peek *o)
 {
+    if (cpu == 1 && m_ncpus == 2) {
+        m_peek_calls++;
+        memset(o, 0, sizeof(*o)); o->version = 1; o->owner = 0x66;
+        m_cpu1_age += 10; o->held_ms = m_cpu1_age;
+        return 0;
+    }
+    if (cpu > 0 && (unsigned)cpu < m_ncpus) {
+        *o = (struct k_peek){ .version = 1, .cur_pid = 100 + cpu };
+        return 0;
+    }
     unsigned long long ms = m_peek_i < m_peek_n ? m_peek_seq[m_peek_i] : 0;
+    CHECK(cpu == 0);
     m_peek_calls++;
     memset(o, 0, sizeof(*o)); o->version = 1;
     if (m_peek_i < m_peek_n) m_peek_i++;
@@ -95,6 +117,22 @@ int lkl_cpu_lease_peek(struct k_peek *o)
     if (ms) { o->owner = 0x55; o->held_ms = ms; o->hold_hint = 1; o->pc = 0x1234; o->cur_pid = 42; strcpy(o->cur_comm, "systemd"); }
     return 0;
 }
+int lkl_cpu_lease_peek(struct k_peek *o) { return lkl_cpu_lease_peek_cpu(0, o); }
+#ifdef LKL_SMP
+lkl_u64 lkl_thread_borrowed_schedule_refusals(void) { return 3; }
+int lkl_cpu_token_acct_snapshot(unsigned int cpu, struct lkl_snap_lease_cpu_acct *out)
+{
+    CHECK(cpu < m_ncpus);
+    *out = (struct lkl_snap_lease_cpu_acct){ .holds = 5 + cpu };
+    return 0;
+}
+void lkl_cpu_acct_bind_snapshot(struct lkl_snap_lease_bind_acct *out)
+{
+    *out = (struct lkl_snap_lease_bind_acct){
+        .binds = 7, .first = 3, .sleep = 2, .exit = 2, .native_time_flushes = 11,
+    };
+}
+#endif
 int lkl_cpu_acct_holdhist_snapshot(struct k_holdhist *o)
 {
     m_ctl_budget_seen = m_ctl_budget;                   /* the Linux-entering step of a lease snapshot: what budget does the thread carry here? */
@@ -524,6 +562,9 @@ int lkl_start_kernel(const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(m_cmdline, sizeof(m_cmdline), fmt, ap);
     va_end(ap);
+#ifdef LKL_SMP
+    CHECK_EQ(m_smp_host_registrations, 1);
+#endif
     T("start");
     if (m_start_ret == 0) m_ram_wired = 1 << 20;
     return m_start_ret;
@@ -578,6 +619,8 @@ long lkl_syscall(long no, long *p)
     sc_calls++;
     if (no == 33) sclog("mknod:%s;", (const char *)p[1], NULL);
     if (no == 40 && strcmp((const char *)p[1], "/root") == 0) sc_root_mounted = 1;
+    if (no == 40 && sc_mount_err && strcmp((const char *)p[1], "/cfs") == 0)
+        return sc_mount_err;
     if (no == 40) { sclog("mount:%s>%s", (const char *)p[0], (const char *)p[1]); sclog("%s%s", (const char *)p[2], p[3] & 1 ? ":ro" : ":rw"); if (p[3] & 2) sclog("S", NULL, NULL); if (p[3] & 4) sclog("D", NULL, NULL); if (p[3] & 8) sclog("X", NULL, NULL); if (p[3] & 8192) sclog("M", NULL, NULL); if (p[3] & 4096) sclog("B", NULL, NULL); if (p[3] & 16384) sclog("R", NULL, NULL); if (p[3] & 32) sclog("m", NULL, NULL); if (p[3] & (1 << 18)) sclog("P", NULL, NULL); if (p[4] && *(const char *)p[4]) sclog("{%s}", (const char *)p[4], NULL); sclog(";", NULL, NULL); if ((p[3] & 8192) && sc_move_err) return sc_move_err; if (sc_mount_err && strstr((const char *)p[1], "/root/mnt")) return sc_mount_err; }
     if (no == 49) sclog("chdir:%s;", (const char *)p[0], NULL);
     if (no == 51) { sclog("chroot:%s;", (const char *)p[0], NULL); if (sc_chroot_err) return sc_chroot_err; }
@@ -686,6 +729,10 @@ static void mocks_reset(void)
     m_cmdline[0] = 0; m_ndisks_added = 0; m_stack_hw = 0; log_entries_left = 0;
     fslen = fspos = 0; sc_calls = 0;
     memset(m_disks, 0, sizeof(m_disks));
+    m_ncpus = 1; m_cpu1_age = 0;
+#ifdef LKL_SMP
+    m_smp_host_registrations = 0;
+#endif
 }
 static struct lkl_ctl_boot_args good_boot(void)
 {
@@ -731,6 +778,10 @@ static void test_boot_validation(void)
     BAD_BOOT(b.nfwd = 1, LKL_EINVAL);                           /* forwards need netdev 1 */
     BAD_BOOT(b.netdev = 2, LKL_EINVAL);
     BAD_BOOT(b.size = 8, LKL_EINVAL);
+    BAD_BOOT(b.ncpus = LKL_BOOT_MAX_CPUS + 1, LKL_EINVAL);
+#ifndef LKL_SMP
+    BAD_BOOT(b.ncpus = 2, LKL_ENOTSUP);
+#endif
 #undef BAD_BOOT
     /* before INIT: ENXIO */
     mocks_reset();
@@ -752,6 +803,8 @@ static void test_boot_success(void)
     s.booted = 2;
     CHECK_EQ(ctlk(LKL_CTL_STATE, &s), 0);
     CHECK_EQ(s.booted, 0);
+    b.size = offsetof(struct lkl_ctl_boot_args, ncpus);    /* a v1 BOOT payload without the optional CPU count */
+    b.ncpus = 2;                                         /* beyond the caller's size and must not be read */
     CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), 0);
     CHECK(strcmp(trace, "hinit,cinit,dinit,dadd,dadd,linit,mm,start,") == 0);
     CHECK(strcmp(m_cmdline, "mem=262144K lkl_vcpus=2 console=ttyLKL0 root=/dev/vda loglevel=7") == 0);
@@ -1343,6 +1396,9 @@ static void test_k6_lease_watchdog(void)
     struct lkl_ctl_halt_args h = { sizeof(h), 0, 50, 0 };
     struct lkl_ctl_reset_args r = { sizeof(r) };
     struct lkl_ctl_snapshot_args sn;
+#ifdef LKL_SMP
+    struct lkl_snap_lease_with_bind sl_full;
+#endif
     struct lkl_snap_lease sl;
     static const unsigned long long trip[] = { 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120 };     /* a holder ON A CPU for 110 ms of this hold: over the 100 ms threshold */
     static const unsigned long long contended[] = { 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170, 180, 190, 200, 210, 220, 230, 240, 250 };
@@ -1351,21 +1407,55 @@ static void test_k6_lease_watchdog(void)
     static const unsigned long long spike[] = { 200, 90, 0, 300 };
     unsigned i;
 
-#define LEASE_SNAP() do { memset(&sn, 0, sizeof(sn)); sn.size = sizeof(sn); sn.kind = LKL_SNAP_LEASE; sn.buf = &sl; sn.buf_len = sizeof(sl); memset(&sl, 0xaa, sizeof(sl)); } while (0)
+#define LEASE_SNAP() do { memset(&sn, 0, sizeof(sn)); sn.size = sizeof(sn); sn.kind = LKL_SNAP_LEASE; sn.buf = &sl; sn.buf_len = sizeof(sl); sn.reserved[0] = LKL_SNAPF_LEASE_CPUS; memset(&sl, 0xaa, sizeof(sl)); } while (0)
     /* knob off (default): no sampler thread at all; the snapshot still reports the kernel's histogram and the live holder */
     k1_fresh(); mocks_reset(); b = good_boot(); m_defer_thread = 1;
     m_peek_n = 1; m_peek_seq[0] = 77; m_peek_i = 0;
     CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), 0);
     CHECK_EQ(m_thread_creates, 0);
+#ifdef LKL_SMP
+    LEASE_SNAP();
+    sn.buf = &sl_full; sn.buf_len = sizeof(sl_full);
+    CHECK_EQ(ctlk(LKL_CTL_SNAPSHOT, &sn), 0);
+    CHECK_EQ(sl_full.bind.binds, 7); CHECK_EQ(sl_full.bind.first, 3);
+    CHECK_EQ(sl_full.bind.sleep, 2); CHECK_EQ(sl_full.bind.exit, 2);
+    CHECK_EQ(sl_full.bind.native_time_flushes, 11);
+    m_ncpus = LKL_BOOT_MAX_CPUS;
+    CHECK_EQ(ctlk(LKL_CTL_SNAPSHOT, &sn), 0);
+    CHECK_EQ(sl_full.lease.ncpus, LKL_SNAP_LEASE_BASE_CPUS);
+    sn.reserved[0] |= LKL_SNAPF_LEASE_EXT_CPUS;
+    CHECK_EQ(ctlk(LKL_CTL_SNAPSHOT, &sn), 0);
+    CHECK_EQ(sl_full.lease.ncpus, LKL_BOOT_MAX_CPUS);
+    CHECK_EQ(sl_full.cpu_acct_ext[7].holds, 20);
+    CHECK_EQ(sl_full.cpus_ext[7].cur_pid, 115);
+    CHECK_EQ(sn.out_len, sizeof(sl_full));
+    m_ncpus = 1;
+    m_peek_i = 0;
+#endif
     LEASE_SNAP(); CHECK_EQ(ctlk(LKL_CTL_SNAPSHOT, &sn), 0);
-    CHECK_EQ(sl.size, sizeof(sl)); CHECK_EQ(sl.version, LKL_SNAP_LEASE_VERSION); CHECK_EQ(sl.state, LKL_STATE_RUNNING);
+#ifdef LKL_SMP
+    CHECK_EQ(sl.size, offsetof(struct lkl_snap_lease_with_bind, cpus_ext));
+    CHECK_EQ(sl.borrowed_schedule_refusals, 3);
+    CHECK_EQ(sl.cpu_acct[0].holds, 5);
+#else
+    CHECK_EQ(sl.size, offsetof(struct lkl_snap_lease, cpu_acct));
+#endif
+    CHECK_EQ(sl.version, LKL_SNAP_LEASE_VERSION); CHECK_EQ(sl.state, LKL_STATE_RUNNING);
     CHECK_EQ(sl.flags, LKL_LEASE_F_HELD); CHECK_EQ(sl.threshold_ms, 0); CHECK_EQ(sl.samples, 0);
     CHECK_EQ(sl.holds_total, 6); CHECK_EQ(sl.held_tsc_total, 903060);
     CHECK_EQ(sl.kind_holds[0], 4); CHECK_EQ(sl.kind_holds[4], 2); CHECK_EQ(sl.kind_tsc[0], 903000);
     CHECK_EQ(sl.hist_count[10], 3); CHECK_EQ(sl.hist_count[20], 1); CHECK_EQ(sl.hist_count[5], 2); CHECK_EQ(sl.hist_tsc[20], 900000);
     CHECK_EQ(sl.max_tsc, 900000); CHECK_EQ(sl.max_key, 7); CHECK_EQ(sl.max_switches, 2);
     CHECK_EQ(sl.owner, 0x55); CHECK_EQ(sl.held_ms, 77); CHECK_EQ(sl.cur_pid, 42); CHECK(strcmp(sl.cur_comm, "systemd") == 0);
+    CHECK_EQ(sl.ncpus, 1); CHECK_EQ(sl.cpus[0].owner, sl.owner);
+    CHECK_EQ(sl.cpus[0].held_ms, sl.held_ms); CHECK_EQ(sl.cpus[0].cur_pid, sl.cur_pid);
+    CHECK(strcmp(sl.cpus[0].cur_comm, sl.cur_comm) == 0);
     CHECK_EQ(sl.irq_flags, 0); CHECK_EQ(sl.host_irq_pending, 0);              /* stall diagnostics: nothing pending */
+    /* An old reader that supplies a large scratch buffer still gets exact v2. */
+    LEASE_SNAP(); sn.reserved[0] = 0; m_peek_i = 0;
+    CHECK_EQ(ctlk(LKL_CTL_SNAPSHOT, &sn), 0);
+    CHECK_EQ(sl.version, 2); CHECK_EQ(sl.size, offsetof(struct lkl_snap_lease, ncpus));
+    CHECK_EQ(sn.out_len, sl.size); CHECK_EQ(sl.ncpus, 0xaaaaaaaau);
     m_peek_irq = 3; m_host_irq_pending = 0x5; m_peek_i = 0;
     LEASE_SNAP(); CHECK_EQ(ctlk(LKL_CTL_SNAPSHOT, &sn), 0);
     CHECK_EQ(sl.irq_flags, 3); CHECK_EQ(sl.host_irq_pending, 5);              /* irqs_pending, irq_pump_armed, host irq slots 0 and 2 */
@@ -1435,6 +1525,22 @@ static void test_k6_lease_watchdog(void)
     LEASE_SNAP(); m_peek_n = 0; CHECK_EQ(ctlk(LKL_CTL_SNAPSHOT, &sn), 0);
     CHECK_EQ(sl.trips, 0); CHECK_EQ(sl.samples, 25); CHECK_EQ(sl.max_live_held_ms, 250); CHECK_EQ(sl.flags & LKL_LEASE_F_TRIPPED, 0);
     m_nkthread = 1; CHECK_EQ(ctlk(LKL_CTL_HALT, &h), 0); CHECK_EQ(ctlk(LKL_CTL_RESET, &r), 0);
+
+#ifdef LKL_SMP
+    /* A busy CPU 1 accumulates time across samples even as CPU 0 stays unowned. */
+    k1_fresh(); mocks_reset(); b = good_boot(); b.lease_watchdog_ms = 100;
+    b.ncpus = 2; m_ncpus = 2; m_defer_thread = 1;
+    m_peek_n = 0; m_wait_timeouts = 2; m_wait_calls = 0; m_runstate = 4;
+    CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), 0);
+    CHECK(strstr(m_cmdline, " lkl_ncpus=2 ") != NULL);
+    m_def_fn(m_def_arg);
+    LEASE_SNAP(); CHECK_EQ(ctlk(LKL_CTL_SNAPSHOT, &sn), 0);
+    CHECK_EQ(sl.ncpus, 2); CHECK_EQ(sl.samples, 4); CHECK_EQ(sl.trips, 0);
+    CHECK_EQ(sl.owner, 0); CHECK_EQ(sl.cpus[0].held_cpu_ms, 0);
+    CHECK_EQ(sl.cpus[1].owner, 0x66); CHECK_EQ(sl.cpus[1].held_cpu_ms, 10);
+    CHECK_EQ(sl.cpu_acct[1].holds, 6);
+    m_nkthread = 1; CHECK_EQ(ctlk(LKL_CTL_HALT, &h), 0); CHECK_EQ(ctlk(LKL_CTL_RESET, &r), 0);
+#endif
 
     /* asleep (or never scheduled) for longer than the wall bound: the deadlock catcher trips (reason 2) with no on-CPU time recorded */
     k1_fresh(); mocks_reset(); b = good_boot(); b.lease_watchdog_ms = 100; m_defer_thread = 1; m_runstate = 1;
@@ -2056,6 +2162,8 @@ static void test_swap_and_grow(void)
         sc_resize_err = test == 4 ? -5 : 0;
         CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), test == 4 ? LKL_EIO : 0);
         CHECK_EQ(sc_resize_target, test >= 3 ? 8192 : 0);
+        if (test == 4)
+            CHECK(strstr(m_ringcat, "core: rootfs grow resize ext4 /root failed errno=5\n") != NULL);
         if (test == 3)
             CHECK(strstr(sc_log, "mount:/dev/vda2>/rootext4:rw;resize;chdir:/root;") != NULL);
         if (test == 4)
@@ -2220,9 +2328,16 @@ static void test_rootfs_console_frame(void)
         }
         /* a failing xmount reports its step and unwinds like a failing extra mount */
         k1_fresh(); mocks_reset(); g = good_boot(); g.disks[0].flags = 0;
+        g.flags = LKL_BOOT_F_MOUNT_ROOT; g.init_path = "/sbin/init"; g.xmounts = &xs[5]; g.nxmounts = 1; g.newroot = "/newroot"; sc_mount_err = -12;
+        CHECK_EQ(ctlk(LKL_CTL_BOOT, &g), LKL_ENOMEM);
+        CHECK_EQ(state_now(), LKL_STATE_DEAD);
+        CHECK(strstr(m_ringcat, "core: rootfs xmount /cfs failed errno=12\n") != NULL);
+        CHECK(!has("pinit") && strstr(sc_log, "chdir:/newroot;") == NULL);
+
+        k1_fresh(); mocks_reset(); g = good_boot(); g.disks[0].flags = 0;
         g.flags = LKL_BOOT_F_MOUNT_ROOT; g.init_path = "/sbin/init"; g.xmounts = xs; g.nxmounts = 1; g.newroot = "/newroot"; sc_move_err = -22;
-        CHECK(ctlk(LKL_CTL_BOOT, &g) != 0);
-        sc_move_err = 0;
+        CHECK_EQ(ctlk(LKL_CTL_BOOT, &g), LKL_EINVAL);
+        CHECK(strstr(m_ringcat, "core: rootfs move root mount /newroot failed errno=22\n") != NULL);
     }
 
     /* console init failure unwinds like any early BOOT failure */

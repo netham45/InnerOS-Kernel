@@ -25,6 +25,7 @@
 #include <sys/times.h>
 #include <sys/wait.h>
 #include <time.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t got, safety;
@@ -145,6 +146,23 @@ static void armed_children(void)
     check("kill_armed", WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL, WIFSIGNALED(st) ? "SIGKILLed while its CPU timer was armed" : "child did not die");
 }
 
+static void thread_clock_monotonic(void)
+{
+    struct timespec previous = { 0 }, now;
+    int advanced = 0;
+    for (int i = 0; i < 4096; i++) {
+        if (syscall(SYS_clock_gettime, CLOCK_THREAD_CPUTIME_ID, &now) ||
+            now.tv_sec < previous.tv_sec ||
+            (now.tv_sec == previous.tv_sec && now.tv_nsec < previous.tv_nsec)) {
+            check("thread_clock", 0, "clock read failed or moved backward");
+            return;
+        }
+        advanced |= i && (now.tv_sec > previous.tv_sec || now.tv_nsec > previous.tv_nsec);
+        previous = now;
+    }
+    check("thread_clock", advanced, "4096 raw CLOCK_THREAD_CPUTIME_ID reads");
+}
+
 int main(void)
 {
     spin_calibrate();
@@ -156,6 +174,7 @@ int main(void)
 
     setvbuf(stdout, NULL, _IONBF, 0);
     signal(SIGALRM, on_safety);
+    thread_clock_monotonic();
     getrusage(RUSAGE_SELF, &ru0); k0 = times(&tm0); c0 = thread_cpu();
     wall = mono();
     spin_wall(0.3);

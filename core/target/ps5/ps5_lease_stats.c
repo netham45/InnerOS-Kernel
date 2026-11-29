@@ -28,6 +28,38 @@ extern void ps5_ad_shmmap_stats(struct ps5_shmmap_stats *out) __attribute__((wea
 
 extern int lkl_cpu_acct_longholds_snapshot(struct k_longholds *out);
 
+#ifdef LKL_SMP
+extern void lkl_target_spin_wait_stats(unsigned long long *, unsigned long long *, unsigned long long *);
+extern lkl_u64 lkl_core_lease_watchdog_trips(void);
+extern lkl_u64 lkl_thread_borrowed_schedule_refusals(void);
+
+static void lease_token_stats(void)
+{
+    struct lkl_snap_lease_cpu_acct acct;
+    unsigned long long spin, unsafe, max;
+    unsigned cpu, ncpus = lkl_ncpus();
+
+    lkl_target_spin_wait_stats(&spin, &unsafe, &max);
+    lkl_printf("ps5: lease: native spin waits=%llu unsafe=%llu max_tsc=%llu\n", spin, unsafe, max);
+    lkl_printf("ps5: lease: watchdog_trips=%llu borrowed_schedule_refusals=%llu\n",
+               LU(lkl_core_lease_watchdog_trips()), LU(lkl_thread_borrowed_schedule_refusals()));
+    for (cpu = 0; cpu < ncpus; cpu++) {
+        struct k_peek p;
+
+        if (!lkl_cpu_token_acct_snapshot(cpu, &acct)) {
+            lkl_printf("ps5: lease: cpu=%u gets=%llu holds=%llu held_tsc=%llu waits=%llu wait_tsc=%llu\n",
+                       cpu, LU(acct.gets), LU(acct.holds), LU(acct.held_tsc), LU(acct.waits), LU(acct.wait_tsc));
+            lkl_printf("ps5: lease: cpu=%u rq_switches=%llu rq_tsc=%llu rq_max_tsc=%llu\n",
+                       cpu, LU(acct.rq_switch_count), LU(acct.rq_switch_tsc), LU(acct.rq_switch_max_tsc));
+        }
+        if (!lkl_cpu_lease_peek_cpu((int)cpu, &p))
+            lkl_printf("ps5: lease: cpu=%u owner=%llx st=%d held_ms=%llu pid=%d handoffs=%llu sleepers=%llu irq=%x\n",
+                       cpu, LU(p.owner), lkl_host_thread_runstate((void *)(unsigned long)p.owner), LU(p.held_ms),
+                       (int)p.cur_pid, LU(p.handoffs), LU(p.sleepers), p.irq_flags);
+    }
+}
+#endif
+
 static void lh_comm(char *out, const char *comm)
 {
     lkl_u32 i;
@@ -58,6 +90,9 @@ void ps5_lease_stats_line(void)
         return;                                         /* a stopped kernel is never entered */
     if (__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE))
         return;
+#ifdef LKL_SMP
+    lease_token_stats();
+#endif
     lkl_zero(&k, sizeof(k));
     if (lkl_ext_user_cpu_acct_snapshot(&k) == 0) {
         lkl_printf("ps5: lease: tsc=%llu gets=%llu waits=%llu wait=%llu maxw=%llu\n", LU(tsc), LU(k.gets), LU(k.waits), LU(k.wait_tsc), LU(k.max_waiters));

@@ -34,13 +34,13 @@ MUTANTS = [
     ('fsbase raw offset', 'h', '#define PS5_GDT_RAW_UPDATE_FSBASE 0x4b8cf0ull', '#define PS5_GDT_RAW_UPDATE_FSBASE 0x4b8c80ull'),
     ('gsbase raw offset', 'h', '#define PS5_GDT_RAW_UPDATE_GSBASE 0x4b8c80ull', '#define PS5_GDT_RAW_UPDATE_GSBASE 0x4b8cf1ull'),
     ('bind swaps fs/gs', 'c', 'raw.update_fsbase = (void (*)(void *, ps5_u32))(b->text + PS5_GDT_RAW_UPDATE_FSBASE);', 'raw.update_fsbase = (void (*)(void *, ps5_u32))(b->text + PS5_GDT_RAW_UPDATE_GSBASE);'),
-    ('fs adapter calls the gs entry', 'c', '    stats.fs_calls++;\n    raw.update_fsbase(td, base);', '    stats.fs_calls++;\n    raw.update_gsbase(td, base);'),
-    ('gs adapter calls the fs entry', 'c', '    stats.gs_calls++;\n    raw.update_gsbase(td, base);', '    stats.gs_calls++;\n    raw.update_fsbase(td, base);'),
+    ('fs adapter calls the gs entry', 'c', '    PS5_STAT_INC(stats.fs_calls);\n    raw.update_fsbase(td, base);', '    PS5_STAT_INC(stats.fs_calls);\n    raw.update_gsbase(td, base);'),
+    ('gs adapter calls the fs entry', 'c', '    PS5_STAT_INC(stats.gs_calls);\n    raw.update_gsbase(td, base);', '    PS5_STAT_INC(stats.gs_calls);\n    raw.update_fsbase(td, base);'),
     ('fs adapter drops the base', 'c', 'raw.update_fsbase(td, base);', 'raw.update_fsbase(td, base >> 1);'),
     ('gs adapter changes the base', 'c', 'raw.update_gsbase(td, base);', 'raw.update_gsbase(td, base + 1);'),
-    ('fs NULL thread not refused', 'c', '    if (td == 0) {\n        stats.refused++;\n        return;\n    }\n    stats.fs_calls++;', '    stats.fs_calls++;'),
-    ('gs NULL thread not refused', 'c', '    if (td == 0) {\n        stats.refused++;\n        return;\n    }\n    stats.gs_calls++;', '    stats.gs_calls++;'),
-    ('refusal not counted', 'c', '        stats.refused++;\n        return;\n    }\n    stats.fs_calls++;', '        return;\n    }\n    stats.fs_calls++;'),
+    ('fs NULL thread not refused', 'c', '    if (td == 0) {\n        PS5_STAT_INC(stats.refused);\n        return;\n    }\n    PS5_STAT_INC(stats.fs_calls);', '    PS5_STAT_INC(stats.fs_calls);'),
+    ('gs NULL thread not refused', 'c', '    if (td == 0) {\n        PS5_STAT_INC(stats.refused);\n        return;\n    }\n    PS5_STAT_INC(stats.gs_calls);', '    PS5_STAT_INC(stats.gs_calls);'),
+    ('refusal not counted', 'c', '        PS5_STAT_INC(stats.refused);\n        return;\n    }\n    PS5_STAT_INC(stats.fs_calls);', '        return;\n    }\n    PS5_STAT_INC(stats.fs_calls);'),
     ('install ignores the fs prologue', 'c', 'if (prologue_ok((const void *)raw.update_fsbase))', 'if (1)'),
     ('install ignores the gs prologue', 'c', 'if (prologue_ok((const void *)raw.update_gsbase))', 'if (1)'),
     ('prologue check one byte short', 'c', 'for (i = 0; i < PS5_GDT_PROLOGUE_LEN; i++)', 'for (i = 0; i < PS5_GDT_PROLOGUE_LEN - 1; i++)'),
@@ -51,7 +51,7 @@ MUTANTS = [
 # production build (PS5_GDT_VERIFY_PROLOGUE=0, text mapped PROT_NONE in the test): each of these must fail it
 PROD_MUTANTS = [
     ('production default reads the text', 'h', '#define PS5_GDT_VERIFY_PROLOGUE 0', '#define PS5_GDT_VERIFY_PROLOGUE 1'),
-    ('production install swaps the slots', 'c', '    stats.prologue_mismatch = 0;\n    *(ps5_u64a *)&imp->update_gdt_fsbase = (ps5_u64)ps5_ki_update_gdt_fsbase;', '    stats.prologue_mismatch = 0;\n    *(ps5_u64a *)&imp->update_gdt_fsbase = (ps5_u64)ps5_ki_update_gdt_gsbase;'),
+    ('production install swaps the slots', 'c', '    PS5_STAT_SET(stats.prologue_mismatch, 0);\n    *(ps5_u64a *)&imp->update_gdt_fsbase = (ps5_u64)ps5_ki_update_gdt_fsbase;', '    PS5_STAT_SET(stats.prologue_mismatch, 0);\n    *(ps5_u64a *)&imp->update_gdt_fsbase = (ps5_u64)ps5_ki_update_gdt_gsbase;'),
     ('production install drops the gs slot', 'c', '    *(ps5_u64a *)&imp->update_gdt_gsbase = (ps5_u64)ps5_ki_update_gdt_gsbase;\n}\n#endif', '}\n#endif'),
 ]
 

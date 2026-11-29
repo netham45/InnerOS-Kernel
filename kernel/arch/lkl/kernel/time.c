@@ -8,12 +8,12 @@
 #include <linux/interrupt.h>
 #include <linux/irq.h>
 #include <linux/sched/clock.h>
+#include <linux/smp.h>
 #include <linux/delay.h>
 #include <asm/host_ops.h>
 #include <asm/cpu_acct.h>
 #include <asm/vdso.h>
-#include <asm/cpu_acct.h>
-
+#include <asm/cpu.h>
 
 static unsigned long long boot_time;
 
@@ -78,10 +78,16 @@ void read_persistent_clock64(struct timespec64 *ts)
  */
 /*
  * Call counts of the two time sources that cost a host clock_gettime() when
- * TSC time is unavailable, see lkl_cpu_acct_clock_snapshot().  Racy plain
- * adds: approximate.
+ * TSC time is unavailable; see lkl_cpu_acct_clock_snapshot(). Host readers
+ * may call the clocksource without holding a token.
  */
 static struct lkl_cpu_acct_clock acct_clock = { .version = 1 };
+
+#ifdef CONFIG_LKL_SMP
+#define clock_count(field) __atomic_fetch_add(&acct_clock.field, 1, __ATOMIC_RELAXED)
+#else
+#define clock_count(field) (acct_clock.field++)
+#endif
 
 /*
  * The scheduler reads the clock several times per ttwu/schedule() and the
@@ -99,8 +105,13 @@ static u64 lkl_fast_time(void)
 	u64 ns;
 
 	if (likely(lkl_tsc_time_ns(&ns))) {
+#ifdef CONFIG_LKL_SMP
+		if (!READ_ONCE(acct_clock.tsc_mode))
+			WRITE_ONCE(acct_clock.tsc_mode, 1);
+#else
 		if (!acct_clock.tsc_mode)
 			acct_clock.tsc_mode = 1;
+#endif
 		return ns;
 	}
 	return lkl_ops->time();
@@ -108,7 +119,7 @@ static u64 lkl_fast_time(void)
 
 unsigned long long sched_clock(void)
 {
-	acct_clock.sched_clock_calls++;
+	clock_count(sched_clock_calls);
 	if (!boot_time)
 		return 0;
 
@@ -131,7 +142,7 @@ int lkl_cpu_acct_clock_snapshot(struct lkl_cpu_acct_clock *out)
 
 static u64 clock_read(struct clocksource *cs)
 {
-	acct_clock.clock_read_calls++;
+	clock_count(clock_read_calls);
 	return lkl_fast_time();
 }
 
@@ -143,8 +154,52 @@ static struct clocksource clocksource = {
 	.mask	= CLOCKSOURCE_MASK(64),
 };
 
-static void *timer;
+#ifdef CONFIG_LKL_SMP
+static struct lkl_clockevent {
+	struct clock_event_device evt;
+	void *timer;
+} clockevents[NR_CPUS];
 
+/*
+ * The host timer API has no callback cookie. Bind the CPU at allocation
+ * through a distinct callback; the host IRQ thread has no Linux CPU.
+ */
+#define LKL_TIMER_CALLBACK(cpu)					\
+static void timer_fn_##cpu(void)					\
+{								\
+	lkl_cpu_kick(cpu, LKL_CPU_EV_TIMER);			\
+}
+LKL_TIMER_CALLBACK(0)
+LKL_TIMER_CALLBACK(1)
+LKL_TIMER_CALLBACK(2)
+LKL_TIMER_CALLBACK(3)
+LKL_TIMER_CALLBACK(4)
+LKL_TIMER_CALLBACK(5)
+LKL_TIMER_CALLBACK(6)
+LKL_TIMER_CALLBACK(7)
+LKL_TIMER_CALLBACK(8)
+LKL_TIMER_CALLBACK(9)
+LKL_TIMER_CALLBACK(10)
+LKL_TIMER_CALLBACK(11)
+LKL_TIMER_CALLBACK(12)
+LKL_TIMER_CALLBACK(13)
+LKL_TIMER_CALLBACK(14)
+LKL_TIMER_CALLBACK(15)
+#undef LKL_TIMER_CALLBACK
+
+static void (*const timer_fns[])(void) = {
+	timer_fn_0, timer_fn_1, timer_fn_2, timer_fn_3,
+	timer_fn_4, timer_fn_5, timer_fn_6, timer_fn_7,
+	timer_fn_8, timer_fn_9, timer_fn_10, timer_fn_11,
+	timer_fn_12, timer_fn_13, timer_fn_14, timer_fn_15,
+};
+
+static void *clockevent_timer(struct clock_event_device *evt)
+{
+	return container_of(evt, struct lkl_clockevent, evt)->timer;
+}
+#else
+static void *timer;
 static int timer_irq;
 
 static void timer_fn(void)
@@ -152,20 +207,32 @@ static void timer_fn(void)
 	lkl_trigger_irq(timer_irq);
 }
 
+static void *clockevent_timer(struct clock_event_device *evt)
+{
+	return timer;
+}
+#endif
+
 static int clockevent_set_state_shutdown(struct clock_event_device *evt)
 {
 	u64 t0 = lkl_cpu_acct_tsc();
+	int ret = 0;
 
+#ifdef CONFIG_LKL_SMP
+	ret = lkl_ops->timer_set_oneshot(clockevent_timer(evt), 0);
+#else
 	if (timer) {
 		lkl_ops->timer_free(timer);
 		timer = NULL;
 	}
+#endif
 
 	lkl_cpu_acct_ph_add(LKL_CPU_ACCT_PH_TIMER_SHUTDOWN,
 			    lkl_cpu_acct_tsc() - t0, 0);
-	return 0;
+	return ret;
 }
 
+#ifndef CONFIG_LKL_SMP
 static int clockevent_set_state_oneshot(struct clock_event_device *evt)
 {
 	timer = lkl_ops->timer_alloc(timer_fn);
@@ -183,6 +250,7 @@ static irqreturn_t timer_irq_handler(int irq, void *dev_id)
 
 	return IRQ_HANDLED;
 }
+#endif
 
 static int clockevent_next_event(unsigned long ns,
 				 struct clock_event_device *evt)
@@ -191,12 +259,59 @@ static int clockevent_next_event(unsigned long ns,
 	int ret;
 
 	lkl_sched_profile_event(LKL_SCHED_PROFILE_TIMER_REPROGRAM);
-	ret = lkl_ops->timer_set_oneshot(timer, ns);
+	ret = lkl_ops->timer_set_oneshot(clockevent_timer(evt), ns);
 	lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_TIMER_SET,
 				lkl_cpu_acct_tsc() - t0, 0, ns >> 10);
 	return ret;
 }
 
+#ifdef CONFIG_LKL_SMP
+int lkl_clockevent_alloc_cpu(unsigned int cpu)
+{
+	BUILD_BUG_ON(NR_CPUS > ARRAY_SIZE(timer_fns));
+	if (!lkl_ops->timer_alloc || !lkl_ops->timer_free ||
+	    !lkl_ops->timer_set_oneshot || !lkl_ops->time)
+		return -ENODEV;
+
+	clockevents[cpu].timer = lkl_ops->timer_alloc(timer_fns[cpu]);
+	return clockevents[cpu].timer ? 0 : -ENOMEM;
+}
+
+void lkl_clockevent_init_cpu(unsigned int cpu)
+{
+	struct clock_event_device *evt = &clockevents[cpu].evt;
+
+	evt->name = "lkl";
+	evt->features = CLOCK_EVT_FEAT_ONESHOT;
+	evt->set_next_event = clockevent_next_event;
+	evt->set_state_shutdown = clockevent_set_state_shutdown;
+	evt->cpumask = cpumask_of(cpu);
+	clockevents_config_and_register(evt, NSEC_PER_SEC, 1, ULONG_MAX);
+}
+
+void lkl_clockevent_run(unsigned int cpu)
+{
+	struct clock_event_device *evt = &clockevents[cpu].evt;
+
+	/*
+	 * A queued expiry can outlive the last CPU token. In particular,
+	 * threads_cleanup() can restore IRQs while emitting a shutdown WARN;
+	 * never re-enter hrtimer_interrupt once the shutdown gate is closed.
+	 */
+	if (!lkl_cpu_stopping() && clockevent_state_oneshot(evt))
+		evt->event_handler(evt);
+}
+
+void lkl_clockevent_free_cpu(unsigned int cpu)
+{
+	struct lkl_clockevent *ce = &clockevents[cpu];
+
+	if (ce->timer) {
+		lkl_ops->timer_free(ce->timer);
+		ce->timer = NULL;
+	}
+}
+#else
 static struct clock_event_device clockevent = {
 	.name			= "lkl",
 	.features		= CLOCK_EVT_FEAT_ONESHOT,
@@ -204,11 +319,14 @@ static struct clock_event_device clockevent = {
 	.set_next_event		= clockevent_next_event,
 	.set_state_shutdown	= clockevent_set_state_shutdown,
 };
+#endif
 
 void __init time_init(void)
 {
 	int ret;
+#ifndef CONFIG_LKL_SMP
 	unsigned long timer_irq_flags = IRQF_NOBALANCING | IRQF_TIMER;
+#endif
 
 	if (!lkl_ops->timer_alloc || !lkl_ops->timer_free ||
 	    !lkl_ops->timer_set_oneshot || !lkl_ops->time) {
@@ -221,20 +339,27 @@ void __init time_init(void)
 	else
 		pr_warn("lkl: external vDSO clock unavailable: %d\n", ret);
 
-
+#ifndef CONFIG_LKL_SMP
 	timer_irq = lkl_get_free_irq("timer");
 	ret = request_irq(timer_irq, timer_irq_handler, timer_irq_flags,
 			  "timer", &clockevent);
 	if (ret)
 		pr_err("lkl: failed to request timer irq %u\n", timer_irq);
+#endif
 
 	ret = clocksource_register_khz(&clocksource, 1000000);
 	if (ret)
 		pr_err("lkl: unable to register clocksource\n");
 
+#ifdef CONFIG_LKL_SMP
+	lkl_clockevent_init_cpu(0);
+#else
 	clockevents_config_and_register(&clockevent, NSEC_PER_SEC, 1, ULONG_MAX);
+#endif
 
 	WRITE_ONCE(clock_origin_ns, 0);
 	boot_time = lkl_ops->time();
+#ifndef CONFIG_LKL_SMP
 	pr_info("lkl: time and timers initialized (irq%d)\n", timer_irq);
+#endif
 }

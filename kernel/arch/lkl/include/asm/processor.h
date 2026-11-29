@@ -7,6 +7,15 @@ struct mm_struct;
 #include <asm/ptrace.h>
 struct task_struct;
 
+#ifdef CONFIG_LKL_SMP
+void lkl_cpu_relax_irq(void);
+
+static inline void cpu_relax(void)
+{
+	lkl_cpu_relax_irq();
+	asm volatile("pause" ::: "memory");
+}
+#else
 static inline void cpu_relax(void)
 {
 	unsigned long flags;
@@ -17,6 +26,7 @@ static inline void cpu_relax(void)
 	local_irq_save(flags);
 	local_irq_restore(flags);
 }
+#endif
 
 #define current_text_addr() ({ __label__ _l; _l: &&_l; })
 
@@ -117,6 +127,21 @@ struct thread_struct {
 	bool ext_user_uaccess;
 	bool lkl_hostcall;	/* inside lkl_syscall(): the host passes kernel/host pointers (kernel/arch/lkl/kernel/ext_user/uaccess_policy.h) */
 	struct mm_struct *ext_user_atomic_miss_mm;	/* identity token (never dereferenced): the mm of this task's last failed atomic user access; its next sleeping access on that mm passes the barrier (uaccess_fair.h) */
+#ifdef CONFIG_LKL_SMP
+	u64 detached_since_ns;
+	atomic64_t pending_user_ns;
+	atomic64_t pending_kernel_ns;
+	bool ext_direct_blocked;	/* protected by pi_lock */
+	struct lkl_uaccess_cache {
+		struct mm_struct *mm;
+		struct page *page;
+		u64 mm_id;
+		unsigned long base;
+		u64 generation;
+		bool writable;
+		bool dirty;
+	} ext_user_uaccess_cache;
+#endif
 	bool lifecycle_pending;
 	bool lifecycle_taken;
 	bool ext_user_exec_inplace;

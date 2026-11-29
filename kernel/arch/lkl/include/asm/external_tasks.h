@@ -84,6 +84,30 @@ int lkl_external_stuck_snapshot(struct lkl_external_stuck *out,
 				unsigned int min_off_ms);
 int lkl_external_guest_census_snapshot(struct lkl_external_guest_census *out);
 void lkl_external_tasks_cleanup(void);
+#ifdef CONFIG_LKL_SMP
+/* Sleepable outer host entry, paired with lkl_host_control_end(). */
+int lkl_host_control_begin(void);
+void lkl_host_control_end(void);
+/* Called by outer token acquisition before taking any token. */
+int lkl_host_control_lock(bool nowait, struct task_struct **task);
+bool lkl_host_control_owned(void);
+void lkl_host_control_unlock(void);
+bool lkl_host_is_control_task(const struct task_struct *task);
+struct task_struct *lkl_host_bound_task(void);
+int lkl_external_syscall_cpu_get(void);
+struct lkl_external_task_identity;
+struct lkl_external_task_ids;
+struct lkl_external_siginfo;
+u64 lkl_external_task_handle_generation(struct lkl_external_task *handle);
+int lkl_external_task_get_identity_checked(struct lkl_external_task *handle,
+					    u64 generation,
+					    struct lkl_external_task_identity *identity);
+int lkl_external_task_get_ids_checked(struct lkl_external_task *handle, u64 generation,
+				      struct lkl_external_task_ids *ids);
+int lkl_external_task_queue_signal_checked(struct lkl_external_task *handle, u64 generation,
+					  const struct lkl_external_siginfo *external);
+struct task_struct *lkl_ext_user_get_prepared_task(struct lkl_external_task *handle);
+#endif
 struct task_struct *lkl_external_syscall_task(bool new_process, int *error);
 void lkl_external_signal_wake(struct task_struct *task);
 int lkl_external_signal_group_stop(int sig);

@@ -1,24 +1,39 @@
-/* Census: who holds this mm's projection_lock and how many tasks wait for it.  Lease-held readers only (all Linux code runs under the one lease, so the
- * wait list cannot change underneath).  The owner word is a task pointer with three flag bits.  -ENOENT: the mm is not managed. */
+/* Census: the caller pins mm; RCU pins the sampled owner task under SMP.
+ * The owner and wait-list samples need not describe the same instant. */
 int lkl_ext_user_mm_projection_lock_info(struct mm_struct *mm, s32 *owner_pid, u32 *owner_state, u32 *waiters, u64 *id)
 {
 	struct lkl_ext_mm *context;
 	struct task_struct *owner;
 	struct list_head *entry;
 	u32 n = 0;
+#ifdef CONFIG_LKL_SMP
+	unsigned long flags;
+#endif
 
 	*owner_pid = 0; *owner_state = 0; *waiters = 0; *id = 0;
 	if (!mm || mm == &init_mm || !(context = mm->context.ext_user))
 		return -ENOENT;
 	*id = context->id;
+#ifdef CONFIG_LKL_SMP
+	rcu_read_lock();
+#endif
 	owner = (struct task_struct *)(atomic_long_read(&context->projection_lock.owner) & ~7UL);
 	if (owner) {
 		*owner_pid = task_pid_nr(owner);
 		*owner_state = READ_ONCE(owner->__state);
 	}
+#ifdef CONFIG_LKL_SMP
+	rcu_read_unlock();
+	/* Diagnostics must not spin behind a stalled mutex slow path. */
+	if (!raw_spin_trylock_irqsave(&context->projection_lock.wait_lock, flags))
+		return 0;
+#endif
 	list_for_each(entry, &context->projection_lock.wait_list)
 		if (++n >= 4096)
 			break;
+#ifdef CONFIG_LKL_SMP
+	raw_spin_unlock_irqrestore(&context->projection_lock.wait_lock, flags);
+#endif
 	*waiters = n;
 	return 0;
 }
@@ -39,16 +54,40 @@ void lkl_ext_user_quartet_unlock(struct mm_struct *mm)
 }
 #endif
 
+#ifdef CONFIG_LKL_SMP
+static bool lkl_kernel_mm_has_projector(struct mm_struct *mm, bool live)
+{
+	struct lkl_ext_mm *context;
+	bool attached;
+
+	if (!lkl_ext_user_mm_managed(mm))
+		return false;
+	context = mm->context.ext_user;
+	spin_lock(&context->pending_lock);
+	attached = !list_empty(&context->projectors) && (!live || !context->dying);
+	spin_unlock(&context->pending_lock);
+	return attached;
+}
+#endif
+
 bool lkl_ext_user_mm_native_attached(struct mm_struct *mm)
 {
+#ifdef CONFIG_LKL_SMP
+	return lkl_kernel_mm_has_projector(mm, false);
+#else
 	return lkl_ext_user_mm_managed(mm) &&
 		!list_empty(&mm->context.ext_user->projectors);
+#endif
 }
 
 bool lkl_ext_user_mm_native_projected(struct mm_struct *mm)
 {
+#ifdef CONFIG_LKL_SMP
+	return lkl_kernel_mm_has_projector(mm, true);
+#else
 	return lkl_ext_user_mm_native_attached(mm) &&
 		!mm->context.ext_user->dying;
+#endif
 }
 
 bool lkl_ext_user_rmap_lazy_native4k(struct mm_struct *mm)
@@ -103,6 +142,37 @@ static void lkl_kernel_revoke(struct lkl_ext_mm *context,
 
 static void lkl_kernel_flush_locked(struct lkl_ext_mm *context)
 {
+#ifdef CONFIG_LKL_SMP
+	const struct lkl_ext_user_projection *pending = NULL;
+	u32 count;
+	bool revoke_all;
+
+	spin_lock(&context->pending_lock);
+	revoke_all = context->revoke_all;
+	count = context->pending_count;
+	if (!revoke_all && count) {
+		pending = context->pending + context->pending_offset;
+		context->pending_offset ^= LKL_KERNEL_PENDING_OPS;
+	}
+	context->pending_count = 0;
+	context->revoke_all = false;
+	spin_unlock(&context->pending_lock);
+
+	if (revoke_all) {
+		struct lkl_ext_user_projection op = {
+			.kind = LKL_EXT_USER_PROJECT_UNMAP,
+			.address = 0,
+			.length = LKL_EXT_USER_TASK_SIZE,
+			.mm_id = context->id,
+		};
+
+		/* Overflow supersedes every operation in the drained batch. */
+		lkl_kernel_revoke(context, &op, 1);
+	} else if (pending) {
+		/* projection_lock pins this half; producers write the other half. */
+		lkl_kernel_revoke(context, pending, count);
+	}
+#else
 	if (context->revoke_all) {
 		struct lkl_ext_user_projection op = {
 			.kind = LKL_EXT_USER_PROJECT_UNMAP,
@@ -118,6 +188,7 @@ static void lkl_kernel_flush_locked(struct lkl_ext_mm *context)
 	}
 	context->pending_count = 0;
 	context->revoke_all = false;
+#endif
 }
 
 int lkl_ext_user_flush_mm(struct mm_struct *mm, bool defer_on_eagain)
@@ -133,11 +204,31 @@ int lkl_ext_user_flush_mm(struct mm_struct *mm, bool defer_on_eagain)
 	return 0;
 }
 
+#ifdef CONFIG_LKL_SMP
+static bool lkl_kernel_projection_pending(struct mm_struct *mm, u32 threshold)
+{
+	struct lkl_ext_mm *context;
+	bool pending;
+
+	if (!lkl_ext_user_mm_managed(mm))
+		return false;
+	context = mm->context.ext_user;
+	spin_lock(&context->pending_lock);
+	pending = context->revoke_all || context->pending_count >= threshold;
+	spin_unlock(&context->pending_lock);
+	return pending;
+}
+#endif
+
 bool lkl_ext_user_projection_near_full(struct mm_struct *mm)
 {
+#ifdef CONFIG_LKL_SMP
+	return lkl_kernel_projection_pending(mm, LKL_KERNEL_PENDING_OPS / 2);
+#else
 	return lkl_ext_user_mm_managed(mm) &&
 		(mm->context.ext_user->revoke_all ||
 		 mm->context.ext_user->pending_count >= LKL_KERNEL_PENDING_OPS / 2);
+#endif
 }
 
 bool lkl_ext_user_tlb_revoke_ready(struct mm_struct *mm)
@@ -174,6 +265,33 @@ static void lkl_kernel_queue(struct mm_struct *mm,
 	struct lkl_ext_user_projection op)
 {
 	struct lkl_ext_mm *context = mm->context.ext_user;
+#ifdef CONFIG_LKL_SMP
+	struct lkl_ext_user_projection *pending;
+	struct lkl_ext_user_projection *last;
+
+	spin_lock(&context->pending_lock);
+	if (context->dying || list_empty(&context->projectors) ||
+	    context->revoke_all)
+		goto unlock;
+	pending = context->pending;
+	pending += context->pending_offset;
+	op.mm_id = context->id;
+	if (context->pending_count) {
+		last = &pending[context->pending_count - 1];
+		if (last->kind == op.kind && last->prot == op.prot &&
+		    last->address + last->length == op.address) {
+			last->length += op.length;
+			goto unlock;
+		}
+	}
+	if (context->pending_count == LKL_KERNEL_PENDING_OPS) {
+		context->revoke_all = true;
+		goto unlock;
+	}
+	pending[context->pending_count++] = op;
+unlock:
+	spin_unlock(&context->pending_lock);
+#else
 	struct lkl_ext_user_projection *last;
 
 	if (context->dying || list_empty(&context->projectors) ||
@@ -193,6 +311,7 @@ static void lkl_kernel_queue(struct mm_struct *mm,
 		return;
 	}
 	context->pending[context->pending_count++] = op;
+#endif
 }
 #include "mm_pte_notifier.inc"
 
@@ -212,6 +331,10 @@ int lkl_ext_user_mm_init(struct task_struct *task, struct mm_struct *mm)
 	if (!context)
 		return -ENOMEM;
 	mutex_init(&context->projection_lock);
+#ifdef CONFIG_LKL_SMP
+	spin_lock_init(&context->pending_lock);
+	init_waitqueue_head(&context->invalidate_wait);
+#endif
 #ifdef CONFIG_LKL_EXT_USER_QUARTET
 	mutex_init(&context->quartet_lock);
 #endif
@@ -238,8 +361,15 @@ int lkl_ext_user_mm_init(struct task_struct *task, struct mm_struct *mm)
 		return error;
 	}
 	context->notifier = notifier;
+#ifdef CONFIG_LKL_SMP
+	mm->context.ext_user = context;
+	spin_lock(&lkl_kernel_mms_lock);
+	list_add_tail(&context->all_mms, &lkl_kernel_mms);
+	spin_unlock(&lkl_kernel_mms_lock);
+#else
 	list_add_tail(&context->all_mms, &lkl_kernel_mms);
 	mm->context.ext_user = context;
+#endif
 	return 0;
 }
 
@@ -280,6 +410,11 @@ void lkl_ext_user_mm_destroy(struct mm_struct *mm)
 	lkl_ldt_mm_free(mm);
 	if (!context)
 		return;
+#ifdef CONFIG_LKL_SMP
+	spin_lock(&lkl_kernel_mms_lock);
+	list_del(&context->all_mms);
+	spin_unlock(&lkl_kernel_mms_lock);
+#endif
 	/* An attached mm must have completed notifier release before teardown. */
 	if (unlikely(!list_empty(&context->projectors)))
 		panic("LKL external mm destroyed before projection release");
@@ -296,7 +431,9 @@ void lkl_ext_user_mm_destroy(struct mm_struct *mm)
 		mmu_notifier_synchronize();
 		mmu_notifier_subscriptions_destroy(mm);
 	}
+#ifndef CONFIG_LKL_SMP
 	list_del(&context->all_mms);
+#endif
 	mm->context.ext_user = NULL;
 	kvfree(context->pending);
 	kfree(context);
@@ -346,15 +483,42 @@ static void lkl_kernel_test_reclaim(struct mm_struct *mm)
 #define LKL_ATTACH_ALLOC_POINT(mm) do { } while (0)
 #endif
 
+#ifdef CONFIG_LKL_SMP
+#define LKL_KERNEL_PENDING_BUFFERS 2U
+#endif
+
 int lkl_ext_user_attach_vmspace_task_cpu_held(struct task_struct *task,
 	void *opaque, bool prepared)
 {
 	struct lkl_kernel_projector *projector, *member;
 	struct lkl_ext_mm *context;
 	struct lkl_ext_user_projection *pending = NULL;
+#ifdef CONFIG_LKL_SMP
+	struct mm_struct *mm;
+#endif
 	u64 granule = 0;
 	int error;
 
+#ifdef CONFIG_LKL_SMP
+	if (!task || !opaque || !lkl_kernel_projection_ops)
+		return -EINVAL;
+	mm = get_task_mm(task);
+	if (!lkl_ext_user_mm_managed(mm)) {
+		error = -EINVAL;
+		goto put_mm;
+	}
+	context = mm->context.ext_user;
+	if (READ_ONCE(context->dying)) {
+		error = -ESHUTDOWN;
+		goto put_mm;
+	}
+	LKL_ATTACH_ALLOC_POINT(mm);
+	projector = kzalloc(sizeof(*projector), GFP_KERNEL);
+	if (!projector) {
+		error = -ENOMEM;
+		goto put_mm;
+	}
+#else
 	if (!task || !opaque || !lkl_kernel_projection_ops ||
 	    !lkl_ext_user_mm_managed(task->mm))
 		return -EINVAL;
@@ -367,6 +531,7 @@ int lkl_ext_user_attach_vmspace_task_cpu_held(struct task_struct *task,
 	projector = kzalloc(sizeof(*projector), GFP_KERNEL);
 	if (!projector)
 		return -ENOMEM;
+#endif
 	projector->opaque = opaque;
 	projector->tgid = task_tgid_nr(task);
 	/*
@@ -378,17 +543,38 @@ int lkl_ext_user_attach_vmspace_task_cpu_held(struct task_struct *task,
 	 * mm maps would queue behind it.  The queue is installed under the lock.
 	 */
 	if (!READ_ONCE(context->pending)) {
+#ifdef CONFIG_LKL_SMP
+		LKL_ATTACH_ALLOC_POINT(mm);
+		pending = kvcalloc(LKL_KERNEL_PENDING_BUFFERS * LKL_KERNEL_PENDING_OPS,
+			sizeof(*pending), GFP_KERNEL);
+#else
 		LKL_ATTACH_ALLOC_POINT(task->mm);
 		pending = kvcalloc(LKL_KERNEL_PENDING_OPS, sizeof(*pending),
 			GFP_KERNEL);
+#endif
 		if (!pending) {
 			kfree(projector);
+#ifdef CONFIG_LKL_SMP
+			error = -ENOMEM;
+			goto put_mm;
+#else
 			return -ENOMEM;
+#endif
 		}
 	}
 	mutex_lock(&context->projection_lock);
+#ifdef CONFIG_LKL_SMP
+	if (context->dying || !context->notifier) {
+		error = -ESHUTDOWN;
+		goto out;
+	}
+#endif
 	if (!context->pending) {
+#ifdef CONFIG_LKL_SMP
+		WRITE_ONCE(context->pending, pending);
+#else
 		context->pending = pending;
+#endif
 		pending = NULL;
 	}
 	list_for_each_entry(member, &context->projectors, link) {
@@ -435,12 +621,23 @@ int lkl_ext_user_attach_vmspace_task_cpu_held(struct task_struct *task,
 		goto out;
 	}
 #endif
+#ifdef CONFIG_LKL_SMP
+	spin_lock(&context->pending_lock);
+#endif
 	list_add_tail(&projector->link, &context->projectors);
+#ifdef CONFIG_LKL_SMP
+	spin_unlock(&context->pending_lock);
+#endif
 	projector = NULL;
 out:
 	mutex_unlock(&context->projection_lock);
 	kvfree(pending);
 	kfree(projector);
+#ifdef CONFIG_LKL_SMP
+put_mm:
+	if (mm)
+		mmput(mm);
+#endif
 	return error;
 }
 
@@ -459,6 +656,28 @@ int lkl_ext_user_attach_vmspace(struct lkl_external_task *handle, void *opaque)
 int lkl_ext_user_attach_vmspace_unbound(struct lkl_external_task *handle,
 	void *opaque)
 {
+#ifdef CONFIG_LKL_SMP
+	struct task_struct *task;
+	int error;
+
+	if (!handle || !opaque)
+		return -EINVAL;
+	error = lkl_host_control_begin();
+	if (error < 0)
+		return error;
+	/* Take a task reference while the PREPARED handle is still in the
+	 * registry; the attach helper then holds the mm across allocation
+	 * and projection. Do not dereference handle after the lookup. */
+	task = lkl_ext_user_get_prepared_task(handle);
+	if (task) {
+		error = lkl_ext_user_attach_vmspace_task_cpu_held(task, opaque, true);
+		put_task_struct(task);
+	} else {
+		error = -ESRCH;
+	}
+	lkl_host_control_end();
+	return error;
+#else
 	int error = lkl_cpu_get();
 
 	if (error < 0)
@@ -467,13 +686,28 @@ int lkl_ext_user_attach_vmspace_unbound(struct lkl_external_task *handle,
 		lkl_ext_user_task_struct_unbound(handle), opaque, true);
 	lkl_cpu_put();
 	return error;
+#endif
 }
 
 int lkl_ext_user_flush_projection_cpu_held(struct lkl_external_task *handle)
 {
 	struct task_struct *task = lkl_ext_user_task_struct(handle);
+#ifdef CONFIG_LKL_SMP
+	struct mm_struct *mm;
+	int error;
+
+	if (!task)
+		return -EPERM;
+	mm = get_task_mm(task);
+	if (!mm)
+		return 0;
+	error = lkl_ext_user_flush_mm(mm, false);
+	mmput(mm);
+	return error;
+#else
 
 	return task ? lkl_ext_user_flush_mm(task->mm, false) : -EPERM;
+#endif
 }
 
 int lkl_ext_user_flush_projection(struct lkl_external_task *handle)
@@ -489,12 +723,23 @@ int lkl_ext_user_flush_projection(struct lkl_external_task *handle)
 
 int lkl_ext_user_task_projection_pending(struct task_struct *task)
 {
+#ifdef CONFIG_LKL_SMP
+	bool pending;
+
+	if (!task)
+		return 0;
+	task_lock(task);
+	pending = lkl_kernel_projection_pending(task->mm, 1);
+	task_unlock(task);
+	return pending;
+#else
 	struct lkl_ext_mm *context;
 
 	if (!task || !lkl_ext_user_mm_managed(task->mm))
 		return 0;
 	context = task->mm->context.ext_user;
 	return context->pending_count || context->revoke_all;
+#endif
 }
 
 int lkl_ext_user_projection_pending_cpu_held(struct lkl_external_task *handle)
@@ -524,18 +769,40 @@ int lkl_ext_user_detach_vmspace(u64 mm_id, void *opaque)
 	struct lkl_ext_mm *context;
 	struct lkl_kernel_projector *projector;
 	struct mm_struct *mm = NULL;
+#ifdef CONFIG_LKL_SMP
+	int error = lkl_host_control_begin();
+#else
 	int error = lkl_cpu_get();
+#endif
 
 	if (error < 0)
 		return error;
+#ifdef CONFIG_LKL_SMP
+	spin_lock(&lkl_kernel_mms_lock);
+	list_for_each_entry(context, &lkl_kernel_mms, all_mms) {
+		if (context->id != mm_id)
+			continue;
+		/* Even after the last mmput, detach must serialize with release. */
+		if (!atomic_inc_not_zero(&context->mm->mm_count))
+			break;
+		mm = context->mm;
+		break;
+	}
+	spin_unlock(&lkl_kernel_mms_lock);
+#else
 	list_for_each_entry(context, &lkl_kernel_mms, all_mms) {
 		if (context->id == mm_id && mmget_not_zero(context->mm)) {
 			mm = context->mm;
 			break;
 		}
 	}
+#endif
 	if (!mm) {
+#ifdef CONFIG_LKL_SMP
+		lkl_host_control_end();
+#else
 		lkl_cpu_put();
+#endif
 		return 0; /* Final notifier release already removed the vmspace. */
 	}
 	mutex_lock(&context->projection_lock);
@@ -545,7 +812,13 @@ int lkl_ext_user_detach_vmspace(u64 mm_id, void *opaque)
 		error = lkl_kernel_projection_ops->release(opaque, context->id);
 		if (unlikely(error))
 			panic("LKL projector detach failed: %d", error);
+#ifdef CONFIG_LKL_SMP
+		spin_lock(&context->pending_lock);
+#endif
 		list_del(&projector->link);
+#ifdef CONFIG_LKL_SMP
+		spin_unlock(&context->pending_lock);
+#endif
 #ifdef CONFIG_LKL_EXT_USER_THP
 		/* An incapable member can leave; reevaluate the surviving set. */
 		context->native_2m_capable = !list_empty(&context->projectors);
@@ -560,8 +833,13 @@ int lkl_ext_user_detach_vmspace(u64 mm_id, void *opaque)
 		break;
 	}
 	mutex_unlock(&context->projection_lock);
+#ifdef CONFIG_LKL_SMP
+	mmdrop(mm);
+	lkl_host_control_end();
+#else
 	mmput(mm);
 	lkl_cpu_put();
+#endif
 	return 0;
 }
 
@@ -574,9 +852,19 @@ int lkl_ext_user_prepare_unmap(struct mm_struct *mm, unsigned long start,
 
 int lkl_ext_user_inval_profile_snapshot(struct lkl_ext_user_inval_profile *out)
 {
+#ifdef CONFIG_LKL_SMP
+	unsigned int i, j;
+#endif
+
 	if (!out)
 		return -EINVAL;
+#ifdef CONFIG_LKL_SMP
+	for (i = 0; i < ARRAY_SIZE(out->count); i++)
+		for (j = 0; j < ARRAY_SIZE(out->count[i]); j++)
+			out->count[i][j] = lkl_mm_profile_read(&lkl_kernel_inval_profile.count[i][j]);
+#else
 	*out = lkl_kernel_inval_profile;
+#endif
 	return 0;
 }
 

@@ -237,8 +237,9 @@ struct lkl_host_socket_request {
  * @sem_up - perform an up operation on the semaphore
  * @sem_down - perform a down operation on the semaphore
  *
- * @mutex_alloc - allocate and initialize a host mutex; the recursive parameter
- * determines if the mutex is recursive or not
+ * @mutex_alloc - allocate a host mutex, mode 0 plain, 1 recursive, or
+ * LKL_MUTEX_NOUNWIND when the host supplies mutex_trylock. The last mode is
+ * non-recursive and mutex_lock must not unwind the caller during host DEAD.
  * @mutex_free - free a host mutex
  * @mutex_lock - acquire the mutex
  * @mutex_unlock - release the mutex
@@ -310,6 +311,8 @@ struct lkl_thread_rusage {
 
 #define LKL_ALIAS_LOG_MAX 16384UL
 
+#define LKL_MUTEX_NOUNWIND 2
+
 struct lkl_host_operations {
 	const char *virtio_devices;
 
@@ -321,7 +324,7 @@ struct lkl_host_operations {
 	void (*sem_up)(struct lkl_sem *sem);
 	void (*sem_down)(struct lkl_sem *sem);
 
-	struct lkl_mutex *(*mutex_alloc)(int recursive);
+	struct lkl_mutex *(*mutex_alloc)(int mode);
 	void (*mutex_free)(struct lkl_mutex *mutex);
 	void (*mutex_lock)(struct lkl_mutex *mutex);
 	void (*mutex_unlock)(struct lkl_mutex *mutex);
@@ -444,6 +447,29 @@ struct lkl_host_operations {
 	 */
 	unsigned long (*vmalloc_base)(unsigned long ram_end);
 };
+
+#define LKL_SMP_HOST_OPS_VERSION 2U
+
+/*
+ * Required extension for SMP builds. The host registers this separately,
+ * before starting LKL, so a legacy base table is never read past its end.
+ */
+struct lkl_smp_host_operations {
+	unsigned int version;
+	/* Per-host-thread Linux current slot, stable until the thread is
+	 * forgotten. NULL means the calling thread is not registered.
+	 */
+	void **(*thread_cur_slot)(void);
+	/* Acquire without blocking or unwinding; nonzero means success. */
+	int (*mutex_trylock)(struct lkl_mutex *mutex);
+	/* Like sem_down; if DEAD unwinds the wait, first call cancel. */
+	void (*sem_down_cleanup)(struct lkl_sem *sem, void (*cancel)(void));
+	/* Voluntarily schedule another native thread while a Linux CPU spins. */
+	void (*thread_yield)(void);
+};
+
+int lkl_register_smp_host_ops(const struct lkl_smp_host_operations *ops,
+			      unsigned long size);
 
 /**
  * lkl_init - initializes LKL

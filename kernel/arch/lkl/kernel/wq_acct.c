@@ -4,9 +4,9 @@
  *
  * Half of the CPU lease's held time runs in kworkers (m3bint8 profile): the stack of a sampled holder stops in process_one_work, the work function itself is not visible.  This
  * accounts every executed work item by its function with the stock workqueue tracepoints (CONFIG_TRACEPOINTS is on; no overlay of workqueue.c): workqueue_execute_start stamps the item
- * (keyed by the work pointer, which is unique while it runs), workqueue_execute_end adds the elapsed TSC to the function's row.  Linux code runs under the CPU lease, so the probes and the
- * table are serialised by it (the reader copies them racily).  `run` = time of items that ran to the end without a context switch of the worker (pure CPU under the lease); `wall` = all
- * items, which also counts the time a blocked item slept (lease released meanwhile) - the difference is the blocking.
+ * (keyed by the work pointer), and workqueue_execute_end adds the elapsed TSC to the function's row.
+ * The UP lease or SMP profiling lock serializes writers; snapshots are approximate. `run` excludes
+ * any work item that switched out of its worker; `wall` includes time spent sleeping.
  */
 #include <linux/kernel.h>
 #include <linux/init.h>
@@ -20,12 +20,24 @@
 
 struct wq_run {
 	const void *work;
+#ifdef CONFIG_LKL_SMP
+	const struct task_struct *worker;
+#endif
 	u64 t0;
 	unsigned long nsw;
 };
 
 static struct lkl_wq_acct wq_tab = { .version = 1 };
 static struct wq_run wq_run[WQ_RUN_SLOTS];
+#ifdef CONFIG_LKL_SMP
+/* In-flight entries follow workers across migration, so keep one table. */
+static DEFINE_RAW_SPINLOCK(wq_acct_lock);
+#define wq_lock(flags) raw_spin_lock_irqsave(&wq_acct_lock, flags)
+#define wq_unlock(flags) raw_spin_unlock_irqrestore(&wq_acct_lock, flags)
+#else
+#define wq_lock(flags) ((void)sizeof(flags))
+#define wq_unlock(flags) ((void)sizeof(flags))
+#endif
 static bool wq_on, wq_registered;
 
 static u64 wq_tsc(void)
@@ -36,15 +48,23 @@ static u64 wq_tsc(void)
 static void wq_start(void *data, struct work_struct *work)
 {
 	unsigned int i = ((unsigned long)work >> 4) & WQ_MASK, n;
+	unsigned long flags;
+
+	wq_lock(flags);
 
 	for (n = 0; n < WQ_RUN_SLOTS; n++, i = (i + 1) & WQ_MASK)
 		if (!wq_run[i].work) {
 			wq_run[i].work = work;
+#ifdef CONFIG_LKL_SMP
+			wq_run[i].worker = current;
+#endif
 			wq_run[i].t0 = wq_tsc();
 			wq_run[i].nsw = current->nvcsw + current->nivcsw;
-			return;
+			goto out;
 		}
 	wq_tab.run_overflow++;
+out:
+	wq_unlock(flags);
 }
 
 static void wq_end(void *data, struct work_struct *work, work_func_t func)
@@ -53,12 +73,21 @@ static void wq_end(void *data, struct work_struct *work, work_func_t func)
 	struct lkl_wq_row *row = NULL;
 	u64 dt;
 	bool switched;
+	unsigned long flags;
 
-	for (n = 0; n < WQ_RUN_SLOTS; n++, i = (i + 1) & WQ_MASK)
-		if (wq_run[i].work == work)
-			break;
+	wq_lock(flags);
+
+	for (n = 0; n < WQ_RUN_SLOTS; n++, i = (i + 1) & WQ_MASK) {
+		if (wq_run[i].work != work)
+			continue;
+#ifdef CONFIG_LKL_SMP
+		if (wq_run[i].worker != current)
+			continue;
+#endif
+		break;
+	}
 	if (n == WQ_RUN_SLOTS)
-		return;
+		goto out;
 	dt = wq_tsc() - wq_run[i].t0;
 	switched = wq_run[i].nsw != current->nvcsw + current->nivcsw;
 	wq_run[i].work = NULL;
@@ -75,7 +104,7 @@ static void wq_end(void *data, struct work_struct *work, work_func_t func)
 	}
 	if (!row) {
 		wq_tab.row_overflow++;
-		return;
+		goto out;
 	}
 	row->n++;
 	row->wall += dt;
@@ -85,6 +114,8 @@ static void wq_end(void *data, struct work_struct *work, work_func_t func)
 		row->n_switched++;
 	else
 		row->run += dt;
+out:
+	wq_unlock(flags);
 }
 
 static int __init lkl_wq_acct_init(void)

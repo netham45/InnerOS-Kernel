@@ -40,6 +40,34 @@ static struct k_peek mock_peek;
 static int mock_runstate = 4, mock_scan_n = 0, req_calls, missed_calls;
 static lkl_u64 mock_scan[SMP_DEPTH];
 int lkl_cpu_lease_peek(struct k_peek *o) { *o = mock_peek; return 0; }
+#ifdef LKL_SMP
+static struct k_peek token_peek[2];
+static struct k_samples token_samples[2];
+static unsigned req_cpu[2], missed_cpu[2];
+static unsigned long req_owner[2];
+static lkl_u64 requested_seen[2];
+
+unsigned lkl_ncpus(void) { return 2; }
+unsigned long lkl_cpu_owner(int cpu) { return token_peek[cpu].owner; }
+int lkl_cpu_lease_peek_cpu(int cpu, struct k_peek *out) { *out = token_peek[cpu]; return 0; }
+int lkl_cpu_samples_snapshot_cpu(unsigned cpu, lkl_u64 seen, struct k_samples *out)
+{
+    requested_seen[cpu] = seen;
+    *out = token_samples[cpu];
+    return 0;
+}
+_Bool lkl_cpu_sample_request_cpu(unsigned cpu, unsigned long owner)
+{
+    req_cpu[cpu]++;
+    req_owner[cpu] = owner;
+    return 1;
+}
+void lkl_cpu_sample_missed_cpu(unsigned cpu) { missed_cpu[cpu]++; }
+void ps5_pri_rescue_tick_cpu(unsigned cpu, void *td, char cls, unsigned long long held_ms)
+{
+    (void)cpu; (void)td; (void)cls; (void)held_ms;
+}
+#endif
 int lkl_host_thread_runstate(void *td) { (void)td; return mock_runstate; }
 unsigned lkl_host_thread_stack_scan(void *td, lkl_u64 lo, lkl_u64 hi, lkl_u64 *out, unsigned max)
 {
@@ -272,10 +300,44 @@ static void peek(lkl_u64 owner, const char *comm, lkl_u32 key, lkl_u64 sleepers,
 int main(void)
 {
     lkl_u32 i;
+#ifndef LKL_SMP
     lkl_u64 pcs[3] = { 0x1000, 0x2000, 0x3000 };
+
+#endif
 
     P.base = 0x100000; P.tsc_khz = 1599000;
     lkl_keep.state = LKL_STATE_RUNNING;
+#ifdef LKL_SMP
+    take_sample(0);                         /* free token never requests a stack */
+    token_peek[0].owner = 0x100;
+    token_peek[1].owner = 0x200;
+    take_sample(1);
+    take_sample(0);
+    CHECK(req_cpu[0] == 1 && req_cpu[1] == 1 &&
+          req_owner[0] == 0x100 && req_owner[1] == 0x200);
+    CHECK(win.samples == 3 && win.free_n == 1 && win.r == 2);
+    CHECK(token_win[0].samples == 2 && token_win[0].free == 1 &&
+          token_win[1].samples == 1 && token_win[1].free == 0);
+    for (i = 0; i < 2; i++) {
+        token_samples[i].version = 1;
+        token_samples[i].wr = i + 1;
+        token_samples[i].missed = 2 * i + 1;
+        drain_holder_samples(i);
+        CHECK(requested_seen[i] == 0 && missed_cpu[i] == 1);
+    }
+    CHECK(win.r_stack == 3 && win.r_nopoll == 4 &&
+          token_win[0].stacks == 1 && token_win[1].stacks == 2);
+    drain_holder_samples(1);
+    CHECK(requested_seen[1] == 2 && win.r_stack == 3 && win.r_nopoll == 4);
+    window_emit();
+    CHECK(strstr(ring, "cpu=0 n=2 free=1 R=1 Q=0 B=0 O=0 stk=1 missed_total=1") != NULL);
+    CHECK(strstr(ring, "cpu=1 n=1 free=0 R=1 Q=0 B=0 O=0 stk=2 missed_total=3") != NULL);
+    window_reset(1);
+    CHECK(token_win[0].samples == 0 && token_win[1].stacks == 0);
+    token_samples[0].missed = 4;
+    drain_holder_samples(0);
+    CHECK(requested_seen[0] == 1 && win.r_stack == 0 && win.r_nopoll == 7);
+#else
     /* classification and folding */
     peek(0, "", 0, 0, 0);
     for (i = 0; i < 10; i++) take_sample();
@@ -312,6 +374,7 @@ int main(void)
     /* a full table drops and counts */
     for (i = 0; i < TAB + 50; i++) { lkl_u64 one = 0x1000 + i; fold_add('B', "x", i, 0, &one, 1); }
     CHECK(win.tab_full == 50);
+#endif
 
     /* the dump: counters of a long uptime, everything at its widest */
     for (int pass = 0; pass < 2; pass++) {

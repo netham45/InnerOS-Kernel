@@ -28,6 +28,14 @@ int main(void)
   /* stage 3 options: raw rdx = stage | mib << 8 | keep << 24 */
   snprintf(line, sizeof(line), "mode=core stage=3 mib=512 keep=1 digest=%s\n", hex);
   assert(!parse(line, &s) && s.stage == 3 && s.arg == (3u | (512u << 8) | (1u << 20)));
+  snprintf(line, sizeof(line), "mode=core stage=3 mib=512 keep=1 cpus=all digest=%s\n", hex);
+  assert(!parse(line, &s) && s.stage == 3 && s.arg == (3ull | (512ull << 8) | (1ull << 20) | (1ull << 36)));
+  snprintf(line, sizeof(line), "mode=core stage=4 cpus=game digest=%s\n", hex);
+  assert(!parse(line, &s) && s.arg == 4u);
+  snprintf(line, sizeof(line), "mode=core stage=2 cpus=all digest=%s\n", hex);
+  assert(parse(line, &s));
+  snprintf(line, sizeof(line), "mode=core stage=3 cpus=13 digest=%s\n", hex);
+  assert(parse(line, &s));
   snprintf(line, sizeof(line), "mode=core stage=2 memsurvey=1 digest=%s\n", hex);
   assert(!parse(line, &s) && s.stage == 2 && s.arg == (2u | (2u << 20)));
   snprintf(line, sizeof(line), "mode=core stage=3 mib=32 keep=1 memsurvey=1 dmemwalk=1 digest=%s\n", hex);

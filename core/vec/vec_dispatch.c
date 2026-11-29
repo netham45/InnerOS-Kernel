@@ -382,7 +382,11 @@ vec_ktask_of(void *td)
 void
 lkl_vec_pri_end(struct lkl_ktask *kt)
 {
+#if LKL_TARGET_SMP_PRI_RESCUE
+    if (kt != NULL && lkl_host_pri_hook != NULL)
+#else
     if (kt != NULL && lkl_host_pri_hook != NULL && __atomic_load_n(&kt->pri_slept, __ATOMIC_RELAXED))
+#endif
         (void)lkl_host_pri_hook(kt->td, LKL_PRI_ROLE_LEAVE);
 }
 

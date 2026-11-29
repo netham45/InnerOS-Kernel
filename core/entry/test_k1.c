@@ -37,6 +37,8 @@
 #define NR_write     64
 #define NR_fsync     82
 #define NR_fstat     80
+#define NR_umount2   39
+#define NR_sync      81
 #define AT_FDCWD_    (-100L)
 #define MS_RDONLY_   1L
 #define O_RDONLY_    0L
@@ -224,6 +226,38 @@ static int vfs_body(void *p)
     return 0;
 }
 
+/* Bare K1 mounts these filesystems itself, outside BOOT's rootfs_cfg.  A
+ * reboot without unmounting may leave committed journal transactions awaiting
+ * replay; e2fsck -fn deliberately skips replay and must see a clean image. */
+long lkl_test_k1_shutdown_mounts(void)
+{
+    long r;
+
+    if (!scratch_mounted && !root_mounted && !sysfs_mounted)
+        return 0;
+    r = S1(NR_sync, 0);
+    if (r < 0)
+        return r;
+    if (scratch_mounted) {
+        r = S2(NR_umount2, "/scratch", 0);
+        if (r < 0)
+            return r;
+        scratch_mounted = 0;
+    }
+    if (root_mounted) {
+        r = S2(NR_umount2, "/root", 0);
+        if (r < 0)
+            return r;
+        root_mounted = 0;
+    }
+    if (sysfs_mounted) {
+        r = S2(NR_umount2, "/sysfs", 0);
+        if (r < 0)
+            return r;
+        sysfs_mounted = 0;
+    }
+    return 0;
+}
 /* With PID 1 up (proc_up), lkl_syscall() from a controller thread has no Linux task bound and returns -EPERM (external mode):
  * run the body under the launcher's binding, as HALT does.  No launcher (PID 1 gone) falls back to the plain path. */
 static int vfs_entry(void *p)
@@ -480,10 +514,14 @@ static int unproject_body(void *p)
 {
     lkl_u32 *a = p;                                 /* in: tgid, out: detached */
 
+#ifndef LKL_SMP
     if (lkl_cpu_get() < 0)
         return LKL_EBUSY;
+#endif
     *a = (lkl_u32)lkl_proc_test_unproject((lkl_s32)*a);
+#ifndef LKL_SMP
     lkl_cpu_put();
+#endif
     return 0;
 }
 

@@ -36,8 +36,16 @@
 #define LU(x) ((unsigned long long)(x))
 
 extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
-extern int lkl_cpu_lease_peek(struct k_peek *out);
 
+#ifdef LKL_SMP
+void *
+ps5_prof_owner_now_cpu(unsigned cpu)
+{
+    extern unsigned long lkl_cpu_owner(int);
+
+    return (void *)lkl_cpu_owner((int)cpu);
+}
+#else
 void *
 ps5_prof_owner_now(void)
 {
@@ -47,6 +55,7 @@ ps5_prof_owner_now(void)
         return (void *)0;
     return (void *)(unsigned long)p.owner;
 }
+#endif
 extern int lkl_cpu_acct_keystat_snapshot(struct k_keystat *out);
 extern int lkl_cpu_acct_runs_snapshot(struct k_runs *out);
 extern int lkl_cpu_acct_idle_snapshot(struct k_idle *out);
@@ -58,12 +67,18 @@ extern int lkl_bind_why_snapshot(struct k_bindwhy *out);
 extern int lkl_swtrace_snapshot(struct k_swtrace *out);
 extern void lkl_proc_ept_probe(struct lkl_ept_probe *out);
 extern int lkl_futex_acct_snapshot(struct k_futex *out);
+#ifdef LKL_SMP
+extern int lkl_cpu_samples_snapshot_cpu(unsigned cpu, lkl_u64 seen, struct k_samples *out);
+extern _Bool lkl_cpu_sample_request_cpu(unsigned cpu, unsigned long owner);
+extern void lkl_cpu_sample_missed_cpu(unsigned cpu);
+#else
 extern int lkl_cpu_samples_snapshot(struct k_samples *out);
+extern _Bool lkl_cpu_sample_request(void);
+extern void lkl_cpu_sample_missed(void);
+#endif
 extern int lkl_cpu_acct_phases_snapshot(struct k_phases *out);
 extern int lkl_ext_user_fault_profile_snapshot(struct k_fault_profile_ext *out);
 extern void lkl_cpu_sample_configure(unsigned long text_lo, unsigned long text_hi);
-extern _Bool lkl_cpu_sample_request(void);
-extern void lkl_cpu_sample_missed(void);
 extern int lkl_cpu_get(void);
 extern char __core_text_start[] LKL_HIDDEN, __core_code_end[] LKL_HIDDEN;        /* blob-ps5.lds: the code range */
 extern void ps5_ft_stats_line(void);       /* ps5_ft_stats.c: the function timers (strong: a build that drops the file must fail to link, not silently print nothing) */
@@ -89,6 +104,11 @@ static struct {
     lkl_u32 window, samples, free_n, r, r_stack, r_nopoll, q, b, o, waiters_sum, tab_full;
     lkl_u64 start_ns;
 } win;
+#ifdef LKL_SMP
+static struct {
+    lkl_u32 samples, free, running, runnable, blocked, other, stacks;
+} token_win[LKL_BOOT_MAX_CPUS];
+#endif
 
 static struct {
     lkl_u32 stop;
@@ -96,7 +116,12 @@ static struct {
     lkl_u64 base;                           /* lkl_cpu_get: the symbolisation base */
     lkl_u64 tsc_khz;                        /* measured between dumps (1599000 until then) */
     lkl_u64 last_ns, last_tsc, last_dump_ns;
+#ifdef LKL_SMP
+    lkl_u64 smp_seen[LKL_BOOT_MAX_CPUS];
+    lkl_u32 smp_missed[LKL_BOOT_MAX_CPUS];
+#else
     lkl_u64 smp_seen;                       /* kernel stack sample ring: entries consumed */
+#endif
     lkl_u32 dumps;
 } P;
 
@@ -166,7 +191,11 @@ static void fold_add(char cls, const char *comm, lkl_u32 key, lkl_u32 ph, const 
 }
 
 /* ---- sampling ---- */
+#ifdef LKL_SMP
+static void take_sample(unsigned cpu)
+#else
 static void take_sample(void)
+#endif
 {
     struct k_peek p;
     int rs;
@@ -176,12 +205,28 @@ static void take_sample(void)
     char comm[16];
     lkl_u32 i;
 
+#ifdef LKL_SMP
+    if (lkl_cpu_lease_peek_cpu((int)cpu, &p) != 0) {
+        ps5_pri_rescue_tick_cpu(cpu, NULL, 'O', 0);
+        return;
+    }
+#else
     if (lkl_cpu_lease_peek(&p) != 0)
         return;
+#endif
     win.samples++;
+#ifdef LKL_SMP
+    token_win[cpu].samples++;
+#endif
     win.waiters_sum += (lkl_u32)(p.sleepers + p.handoffs);
+#ifndef LKL_SMP
     lkl_cpu_sample_missed();                    /* a request from the previous tick that the holder did not take: it ran a whole period without a poll point */
+#endif
     if (p.owner == 0) {
+#ifdef LKL_SMP
+        ps5_pri_rescue_tick_cpu(cpu, NULL, 'O', 0);
+        token_win[cpu].free++;
+#endif
         win.free_n++;
         return;
     }
@@ -189,24 +234,45 @@ static void take_sample(void)
     cls = rs == RUNSTATE_RUNNING ? 'R' : rs == RUNSTATE_INHIB ? 'B' : (rs == 2 || rs == 3) ? 'Q' : 'O';
     if (rs >= 0)
         ps5_pri_note_owner((void *)(unsigned long)p.owner, cls);        /* the owner's td_priority tuple by sample class (ps5_pri.c) */
+#ifdef LKL_SMP
+    ps5_pri_rescue_tick_cpu(cpu, (void *)(unsigned long)p.owner, cls, LU(p.held_ms));
+#else
     ps5_pri_rescue_tick((void *)(unsigned long)p.owner, cls, (unsigned long long)p.held_ms);          /* the holder-rescue policy (LKL_PRI_RESCUE, default off: a no-op) */
+#endif
     for (i = 0; i < 16; i++)
         comm[i] = p.cur_comm[i];
     comm[15] = 0;
     key = p.cur_key;
     if (cls == 'R') {
         win.r++;
+#ifdef LKL_SMP
+        token_win[cpu].running++;
+#endif
         fold_add('R', comm, key, (lkl_u32)p.hostop_ph, (const lkl_u64 *)0, 0);       /* who runs, with or without a stack */
         if (LKL_TARGET_PROF_STACKS)
+#ifdef LKL_SMP
+            (void)lkl_cpu_sample_request_cpu(cpu, (unsigned long)p.owner);
+#else
             (void)lkl_cpu_sample_request();     /* the holder answers at its next poll point; the next tick finds it or counts it missed */
+#endif
         return;
     }
-    if (cls == 'Q')
+    if (cls == 'Q') {
+#ifdef LKL_SMP
+        token_win[cpu].runnable++;
+#endif
         win.q++;
-    else if (cls == 'B')
+    } else if (cls == 'B') {
+#ifdef LKL_SMP
+        token_win[cpu].blocked++;
+#endif
         win.b++;
-    else
+    } else {
+#ifdef LKL_SMP
+        token_win[cpu].other++;
+#endif
         win.o++;
+    }
     n = 0;
     /* A kernel stack of a thread asleep for 10 s or more may be swapped out (unmapped); the hold's age bounds how long the holder's current sleep can have lasted, so only young holds are scanned. */
     if (LKL_TARGET_PROF_STACKS && (cls == 'Q' || cls == 'B') && p.held_ms < 5000)
@@ -215,14 +281,27 @@ static void take_sample(void)
 }
 
 /* Stack samples the holder took itself (class R with a stack, 'r' rows). */
+#ifdef LKL_SMP
+static void drain_holder_samples(unsigned cpu)
+#else
 static void drain_holder_samples(void)
+#endif
 {
     static struct k_samples ks;
     lkl_u64 i, from;
 
+#ifdef LKL_SMP
+    lkl_u64 *seen = &P.smp_seen[cpu];
+
+    lkl_cpu_sample_missed_cpu(cpu);
+    if (lkl_cpu_samples_snapshot_cpu(cpu, *seen, &ks) != 0 || ks.version != 1)
+        return;
+    from = ks.wr > *seen + SMP_RING ? ks.wr - SMP_RING : *seen;
+#else
     if (lkl_cpu_samples_snapshot(&ks) != 0 || ks.version != 1)
         return;
     from = ks.wr > P.smp_seen + SMP_RING ? ks.wr - SMP_RING : P.smp_seen;
+#endif
     for (i = from; i < ks.wr; i++) {
         const struct smp_ent *e = &ks.ring[i % SMP_RING];
         char comm[16];
@@ -230,9 +309,18 @@ static void drain_holder_samples(void)
         copy_comm(comm, e->comm);
         fold_add('r', comm, e->key, 0, e->pc, e->n);
         win.r_stack++;
+#ifdef LKL_SMP
+        token_win[cpu].stacks++;
+#endif
     }
+#ifdef LKL_SMP
+    *seen = ks.wr;
+    win.r_nopoll += (lkl_u32)ks.missed - P.smp_missed[cpu];
+    P.smp_missed[cpu] = (lkl_u32)ks.missed;
+#else
     P.smp_seen = ks.wr;
     win.r_nopoll = (lkl_u32)ks.missed;          /* cumulative since BOOT: the line prints the window's growth */
+#endif
 }
 
 static lkl_s64 rel(lkl_u64 pc)
@@ -263,6 +351,12 @@ static void window_emit(void)
     }
     lkl_printf("ps5: prof w=%u end n=%u free=%u R=%u(stk=%u nopoll=%u) Q=%u B=%u O=%u qavg=%u.%02u drop=%u base=%llx\n", win.window, win.samples, win.free_n, win.r, win.r_stack, win.r_nopoll,
                win.q, win.b, win.o, win.samples ? win.waiters_sum / win.samples : 0, win.samples ? (win.waiters_sum * 100u / win.samples) % 100u : 0, win.tab_full, LU(P.base));
+#ifdef LKL_SMP
+    for (i = 0; i < lkl_ncpus(); i++)
+        lkl_printf("ps5: prof w=%u cpu=%u n=%u free=%u R=%u Q=%u B=%u O=%u stk=%u missed_total=%u\n",
+                   win.window, i, token_win[i].samples, token_win[i].free, token_win[i].running,
+                   token_win[i].runnable, token_win[i].blocked, token_win[i].other, token_win[i].stacks, P.smp_missed[i]);
+#endif
     for (i = 0; i < cnt; i++) {
         const struct fold *f = &tab[order[i]];
 
@@ -280,6 +374,9 @@ static void window_reset(lkl_u64 now)
         tab[i].used = 0;
     win.window = w;
     win.samples = win.free_n = win.r = win.r_stack = win.q = win.b = win.o = win.waiters_sum = win.tab_full = 0;
+#ifdef LKL_SMP
+    lkl_zero(token_win, sizeof(token_win));
+#endif
     win.r_nopoll = miss;                        /* cumulative base; the emitted number is cumulative since BOOT */
     win.start_ns = now;
 }
@@ -464,7 +561,7 @@ static void dump_phases(void)
         }
     }
     for (q = 0; q < 2; q++) {
-        /* id:count/wall_ms(delta)/max_ms: the function-level timers by delta wall time (w) and by longest instance (x); ids are LKL_CPU_ACCT_PH_* */
+        /* id:count/wall_ms(delta)/max_ms: delta wall time (w) or longest instance (x); LKL_CPU_ACCT_PH_* IDs, including rq_switch_window (56). */
         for (j = 0; j < 6; j++) {
             lkl_u32 id = b[q][j];
 
@@ -1020,9 +1117,21 @@ static void sampler(void *unused)
             break;
         if (lkl_ld32(&lkl_keep.state) != LKL_STATE_RUNNING)
             continue;
+#ifdef LKL_SMP
+        {
+            unsigned cpu, ncpus = lkl_ncpus();
+
+            for (cpu = 0; cpu < ncpus; cpu++) {
+                if (LKL_TARGET_PROF_STACKS)
+                    drain_holder_samples(cpu);
+                take_sample(cpu);
+            }
+        }
+#else
         if (LKL_TARGET_PROF_STACKS)
             drain_holder_samples();
         take_sample();
+#endif
         now = OPS->time();
         if (now - P.last_dump_ns >= LKL_TARGET_STATS_PERIOD_NS) {
             lkl_u64 tsc = prof_tsc(), dns = now - P.last_ns;
@@ -1049,9 +1158,17 @@ int lkl_target_prof_start(void)
     P.base = (lkl_u64)(unsigned long)&lkl_cpu_get;
     P.tsc_khz = 1599000ull;
     P.stop = 0;
+#ifdef LKL_SMP
+    lkl_zero(P.smp_seen, sizeof(P.smp_seen));
+    lkl_zero(P.smp_missed, sizeof(P.smp_missed));
+#else
     P.smp_seen = 0;
+#endif
     lkl_zero(tab, sizeof(tab));
     lkl_zero(&win, sizeof(win));
+#ifdef LKL_SMP
+    lkl_zero(token_win, sizeof(token_win));
+#endif
     if (LKL_TARGET_PROF_STACKS)
         lkl_cpu_sample_configure((unsigned long)__core_text_start, (unsigned long)__core_code_end);
     P.tid = OPS->thread_create(sampler, (void *)0);

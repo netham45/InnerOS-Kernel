@@ -10,13 +10,19 @@ INC = ['-Icore/include', '-Icore/dev', '-Icore/host', '-Icore/entry', '-Icore/mm
 
 
 class Prof(unittest.TestCase):
-    def test_prof(self):
+    def run_prof(self, *variant):
         with tempfile.TemporaryDirectory(dir=ROOT / 'build') as tmp:
             exe = Path(tmp) / 't'
-            subprocess.run(['gcc', '-std=gnu11', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unused-function', '-DLKL_TARGET_PS5=1', '-DLKL_PROF_GROUPS=63', '-DLKL_SWTRACE=1', '-DLKL_EPT_PROBE=1', *INC, 'tests/ps5_prof_host.c', '-o', str(exe)], check=True, cwd=ROOT)
+            subprocess.run(['gcc', '-std=gnu11', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unused-function', '-DLKL_TARGET_PS5=1', '-DLKL_PROF_GROUPS=63', '-DLKL_SWTRACE=1', '-DLKL_EPT_PROBE=1', *variant, *INC, 'tests/ps5_prof_host.c', '-o', str(exe)], check=True, cwd=ROOT)
             done = subprocess.run([str(exe)], capture_output=True, text=True)
             self.assertEqual(done.returncode, 0, done.stdout)
             self.assertIn(' 0 failures', done.stdout)
+
+    def test_prof(self):
+        self.run_prof()
+
+    def test_prof_smp(self):
+        self.run_prof('-DLKL_SMP=1')
 
     def test_blob_flags_compile(self):
         subprocess.run(['gcc', '-std=gnu11', '-O2', '-Wall', '-Wextra', '-Werror', '-ffreestanding', '-fno-builtin', '-fno-stack-protector', '-fPIC', '-mno-red-zone', '-mno-mmx', '-mno-sse', '-mno-sse2', '-mno-avx',

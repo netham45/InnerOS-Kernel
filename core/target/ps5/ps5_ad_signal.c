@@ -47,7 +47,7 @@ void ps5_ad_signal_install(struct lkl_kimports *imp)
 
 void ps5_ad_signal_stats(struct ps5_ad_signal_stats *out)
 {
-    *out = stats;
+    PS5_STATS_READ(out, stats);
 }
 
 static void *curthread(void)
@@ -76,23 +76,23 @@ void ps5_ki_tdsignal(void *td, int sig)
     const volatile sig_u64a *lock;
 
     if (td == 0 || sig < 1 || (ps5_u32)sig > PS5_SIG_NSIG) {
-        if (stats.tdsignal_refused++ < SIG_LOG_MAX)
+        if (PS5_STAT_INC(stats.tdsignal_refused) < SIG_LOG_MAX)
             lkl_printf("ps5: tdsignal refused td=%p sig=%d\n", td, sig);
         return;
     }
     p = *(const char *const volatile *)((const char *)td + PS5_TD_PROC);
     if (p == 0) {
-        if (stats.tdsignal_refused++ < SIG_LOG_MAX)
+        if (PS5_STAT_INC(stats.tdsignal_refused) < SIG_LOG_MAX)
             lkl_printf("ps5: tdsignal refused td=%p has no proc\n", td);
         return;
     }
     lock = (const volatile sig_u64a *)(p + PS5_PROC_LOCK_WORD);
     if ((*lock & ~PS5_MTX_FLAGMASK) != (ps5_u64)curthread()) {
-        if (stats.tdsignal_refused++ < SIG_LOG_MAX)
+        if (PS5_STAT_INC(stats.tdsignal_refused) < SIG_LOG_MAX)
             lkl_printf("ps5: tdsignal refused sig=%d: proc lock not held by curthread (word %llx) td=%p proc=%p curthread=%p\n", sig, (unsigned long long)*lock, td, (const void *)p, (void *)curthread());
         return;
     }
-    stats.tdsignal_calls++;
+    PS5_STAT_INC(stats.tdsignal_calls);
     raw.tdsignal(td, sig);
 }
 
@@ -100,7 +100,7 @@ void ps5_ki_tdsignal(void *td, int sig)
 
 static int sigaction_refuse(const char *why, int sig)
 {
-    if (stats.sigaction_refused++ < SIG_LOG_MAX)
+    if (PS5_STAT_INC(stats.sigaction_refused) < SIG_LOG_MAX)
         lkl_printf("ps5: kern_sigaction refused sig=%d: %s\n", sig, why);
     return LKL_ENOSYS;
 }
@@ -145,18 +145,18 @@ int ps5_ki_kern_sigaction(void *td, int sig, const void *act, void *oact, int fl
     uap.act = 0;
     uap.oact = 0;
     if (act == 0 && oact == 0) {
-        stats.sigaction_calls++;
+        PS5_STAT_INC(stats.sigaction_calls);
         return raw.sigaction(td, &uap);
     }
     if (scratch.map == 0 || scratch.unmap == 0)
         return sigaction_refuse("no scratch page supplied by the core", sig);
     err = scratch.map(scratch.ctx, &kva, &uva);
     if (err != 0) {
-        if (stats.sigaction_refused++ < SIG_LOG_MAX)
+        if (PS5_STAT_INC(stats.sigaction_refused) < SIG_LOG_MAX)
             lkl_printf("ps5: kern_sigaction sig=%d: scratch map failed errno %d\n", sig, err);
         return err;
     }
-    stats.scratch_maps++;
+    PS5_STAT_INC(stats.scratch_maps);
     if (!geometry_ok(kva, uva)) {
         scratch.unmap(scratch.ctx);
         return sigaction_refuse("scratch page geometry outside the copyin/copyout contract", sig);
@@ -167,7 +167,7 @@ int ps5_ki_kern_sigaction(void *td, int sig, const void *act, void *oact, int fl
     }
     if (oact != 0)
         uap.oact = uva + PS5_SIG_OFF_OLD;
-    stats.sigaction_calls++;
+    PS5_STAT_INC(stats.sigaction_calls);
     err = raw.sigaction(td, &uap);
     if (err == 0 && oact != 0)
         copy_act((volatile unsigned char *)oact, (const volatile unsigned char *)kva + PS5_SIG_OFF_OLD);

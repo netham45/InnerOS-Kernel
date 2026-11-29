@@ -113,11 +113,11 @@ struct dev_vdev_ops {
     int  (*enqueue)(struct dev_vdev *dev, int q, struct dev_vreq *req);
     void (*shutdown)(struct dev_vdev *dev);   /* before queue teardown; may sleep */
     /* virtio-mmio shared memory region `id` (the SHM_SEL/SHM_LEN/SHM_BASE registers; NULL = the device has none).  0 with the base and the length filled in when the
-     * region exists, nonzero when it does not (the register read then returns len = ~0).  Called on the LKL CPU-lease holder: never sleeps. */
+     * region exists, nonzero when it does not (the register read then returns len = ~0).  Guest register accesses are serialized on SMP; never sleeps. */
     int  (*shm_region)(struct dev_vdev *dev, u32 id, u64 *base, u64 *len);
-    /* Optional: the driver wrote [offset, offset + size) of the device config space (after the bytes were stored).  Runs on the LKL CPU-lease holder: never sleeps. */
+    /* Optional: the driver wrote [offset, offset + size) of the device config space (after the bytes were stored).  Serialized per device on SMP; never sleeps. */
     void (*config_write)(struct dev_vdev *dev, int offset, int size);
-    /* Optional: the driver reset the device (status = 0): requests the device still owns (async devices) are void, their queue is re-initialised.  Lease holder; never sleeps. */
+    /* Optional: the driver reset the device (status = 0): requests the device still owns (async devices) are void, their queue is re-initialised.  Serialized against kicks on SMP; never sleeps. */
     void (*reset)(struct dev_vdev *dev);
 };
 
@@ -147,6 +147,10 @@ struct dev_vdev {
     u32 shm_sel;                /* SHM_SEL register */
     u32 transport;              /* DEV_VIRTIO_MMIO / DEV_VIRTIO_PCI */
     void *pci;                  /* DEV_VIRTIO_PCI: dev_vpci.c state (config space image) */
+#ifdef LKL_SMP
+    void *reg_lock;             /* transport selectors, config writes, queue setup */
+    void *irq_lock;             /* latch and acknowledgement latency bookkeeping */
+#endif
     void (*release)(struct dev_vdev *dev);   /* runs when the irq source is released: frees the container */
     struct dev_vdev *next;      /* registry */
 };
@@ -187,9 +191,12 @@ void dev_virtio_req_complete(struct dev_vreq *req, u32 len);
 /* The device changed its config space: bumps the generation, latches the config-change interrupt (mmio INT_CONFIG / PCI ISR bit 1) and raises the device irq.
  * Any thread; harmless before the kernel bound the irq (the latch stays set and the driver reads the config when it starts). */
 void dev_virtio_config_changed(struct dev_vdev *dev);
-/* The guest acknowledged interrupt bits (mmio INTERRUPT_ACK / PCI ISR read): `old` = int_status before the clear, `cleared` = the bits it cleared.  When that left nothing latched,
- * the time since the raise that latched it is the delivery latency of the device interrupt (missed-wake site "irq.ack.<device>", lkl_mw.h). */
+#ifdef LKL_SMP
+/* Atomically acknowledge interrupt bits and account for the cleared latch. */
+u32 dev_virtio_irq_ack(struct dev_vdev *dev, u32 bits);
+#else
 void dev_virtio_irq_acked(struct dev_vdev *dev, u32 old, u32 cleared);
+#endif
 /* Copies the descriptors of the request's chain (device-readable AND device-writable, in chain order) into iov[]/write[] (write[i] = 1 for a device-writable
  * descriptor), at most `max`; returns the chain length (copy it with max >= req->buf_count for all).  For devices with bufs_lazy whose chains exceed
  * DEV_VIRTIO_REQ_MAX_BUFS; valid until the request completes.  Re-reads the descriptor table (guest RAM). */

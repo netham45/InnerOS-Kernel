@@ -110,8 +110,8 @@ MUTANTS = [
     ('object lock never released', '    raw.rw_wunlock(obj + OBJ_LOCK, 0, 0);', '    (void)obj;'),
     ('pages taken without the object lock', '        obj_lock(obj);\n        for (i = 0; i < k; i++) {', '        for (i = 0; i < k; i++) {'),
     ('qenter under the object lock', '        obj_unlock(obj);\n        if (e != 0) {', '        if (e != 0) {\n            obj_unlock(obj);'),
-    ('statistics: live', '    stats.live++;\n', ''),
-    ('statistics: maps', '    stats.maps++;\n', ''),
+    ('statistics: live', '    PS5_STAT_INC(stats.live);\n', ''),
+    ('statistics: maps', '    PS5_STAT_INC(stats.maps);\n', ''),
     ('install forgets shm_unmap', 'U64(imp->shm_unmap) = (ps5_u64)ps5_ki_shm_unmap;', '(void)imp;'),
     ('install forgets shm_map', 'U64(imp->shm_map) = (ps5_u64)ps5_ki_shm_map;', '(void)imp;'),
     ('install forgets pmap_kextract', 'U64(imp->pmap_kextract) = (ps5_u64)ps5_ki_pmap_kextract;', '(void)imp;'),
@@ -174,14 +174,14 @@ def run(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
 
 
-def build_and_run(tmp, src_text, hdr_text, name):
+def build_and_run(tmp, src_text, hdr_text, name, *flags):
     """Build the test over (possibly mutated) copies of the adapter; returns (build_ok, run_rc, output)."""
     d = tmp / name
     d.mkdir()
     (d / 'ps5_ad_shmmap.c').write_text(src_text)
     (d / 'ps5_ad_shmmap.h').write_text(hdr_text)
     exe = d / 'test'
-    cmd = [CC, '-I' + str(d), *FLAGS, str(d / 'ps5_ad_shmmap.c'), str(TEST), '-o', str(exe)]
+    cmd = [CC, '-I' + str(d), *FLAGS, *flags, str(d / 'ps5_ad_shmmap.c'), str(TEST), '-o', str(exe)]
     b = run(cmd)
     if b.returncode:
         return False, None, b.stderr
@@ -266,6 +266,10 @@ def main():
         print(out.strip())
         if not ok or rc != 0:
             errors.append('baseline failed (build_ok=%s rc=%s)' % (ok, rc))
+        ok, rc, out = build_and_run(tmp, src, hdr, 'smp', '-DLKL_SMP=1')
+        print(out.strip())
+        if not ok or rc != 0:
+            errors.append('SMP baseline failed (build_ok=%s rc=%s)' % (ok, rc))
         errors += check_blob(tmp)
         errors += check_doc()
         ierr, note = check_image()

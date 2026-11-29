@@ -255,17 +255,17 @@ def test_link_scripts():
     removed = [l for l in difflib.ndiff(a, b) if l.startswith('- ')]
     check(not removed, 'blob-ps5.lds removes lines of blob.lds')
     code = [l for l in added if not l.startswith(('/*', '*'))]
-    check(code == ['LKL_PS5_CODE_END = 0xC00000;', '__core_text_used = .;',
+    check(code == ['LKL_PS5_CODE_END = DEFINED(__lkl_smp_blob) ? 0xD00000 : 0xC00000;', '__core_text_used = .;',
                    'ASSERT(__core_text_used <= LKL_PS5_CODE_END, "PS5 core: .text outgrew the fixed code region LKL_PS5_CODE_END (core/build/blob-ps5.lds)")',
                    '. = LKL_PS5_CODE_END;', '__core_code_end = .;'], f'blob-ps5.lds differs from blob.lds by more than the fixed code end: {code}')
 
 
 def test_fixed_code_region(tmp):
-    """The RX/RW boundary is the SAME in every build (a re-arm must never change a page between NX and X for other CPUs) and the link fails when .text outgrows the pad."""
+    """The RX/RW boundary is fixed within each build profile; oversize links fail."""
     import subprocess
     lds = ROOT / 'core/build/blob-ps5.lds'
 
-    def link(text_bytes):
+    def link(text_bytes, smp):
         src = tmp / f'fixed{text_bytes}.S'
         src.write_text(f'.section .lkl_header,"a"\n.globl lkl_blob_header\nlkl_blob_header: .quad 0\n.text\n.globl lkl_ctl_entry\nlkl_ctl_entry: ret\n.skip {text_bytes}\n'
                        '.section .rodata,"a"\n.quad 1\n.data\n.quad 2\n')
@@ -274,17 +274,21 @@ def test_fixed_code_region(tmp):
         a = subprocess.run(['gcc', '-c', str(src), '-o', str(obj)], capture_output=True, text=True)
         if a.returncode:
             return None, a.stderr
-        r = subprocess.run(['ld', '-T', str(lds), '-o', str(elf), str(obj)], capture_output=True, text=True)
+        opts = ['--defsym=__lkl_smp_blob=1'] if smp else []
+        r = subprocess.run(['ld', *opts, '-T', str(lds), '-o', str(elf), str(obj)], capture_output=True, text=True)
         if r.returncode:
             return None, r.stderr
         nm = subprocess.run(['nm', str(elf)], capture_output=True, text=True).stdout
         return {l.split()[2]: int(l.split()[0], 16) for l in nm.splitlines() if len(l.split()) == 3}, ''
 
-    for size in (4096, 10 * 1024 * 1024, 11 * 1024 * 1024 + 700 * 1024):
-        syms, err = link(size)
-        check(syms is not None and syms['__core_code_end'] == 0xC00000, f'code end is not the fixed 12 MiB for a {size} byte text: {err or syms}')
-    syms, err = link(0xC00000)                                  # text start is above 0 (header, keep): this cannot fit
-    check(syms is None and ('outgrew' in err or 'backwards' in err), f'oversized .text did not fail the link: {err[-200:]}')
+    for smp, boundary in ((False, 0xC00000), (True, 0xD00000)):
+        for size in (4096, 10 * 1024 * 1024, boundary - 256 * 1024):
+            syms, err = link(size, smp)
+            check(syms is not None and syms['__core_code_end'] == boundary,
+                  f'code end is not the fixed {boundary:#x} for a {size} byte text: {err or syms}')
+        syms, err = link(boundary, smp)
+        check(syms is None and ('outgrew' in err or 'backwards' in err),
+              f'oversized .text did not fail the link: {err[-200:]}')
 
 
 def main():

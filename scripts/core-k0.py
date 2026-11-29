@@ -24,6 +24,10 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--slot', type=int, default=3, choices=range(1, 7))
     p.add_argument('--tier', choices=('11', '11.0', '11d', '14', '14d', '14m'), default='14')
+    p.add_argument('--smp', type=int, choices=range(1, 9), metavar='N',
+                   help='FreeBSD VM vCPUs, 1..8 (default: 2)')
+    p.add_argument('--ncpus', type=int, choices=range(1, 9), metavar='N',
+                   help='Record the requested LKL CPU count, 1..8 (K0 does not boot Linux)')
     p.add_argument('--cycles', type=int, default=50)
     p.add_argument('--blob', type=Path, required=True,
                    help='Repository-relative real or explicitly labelled stand-in blob')
@@ -93,6 +97,7 @@ def main():
 
         def emit_summary(failure):
             record = dict(kind='summary', tier=args.tier, slot=args.slot,
+                          ncpus=args.ncpus,
                           blob=str(relative_blob), blob_kind=args.blob_kind,
                           blob_sha=blob_sha256, blob_sha256=blob_sha256,
                           qualified=failure is None and args.blob_kind == 'core' and args.cycles >= 50,
@@ -117,6 +122,7 @@ def main():
                 stdout = (e.stdout or b'').decode() if isinstance(e.stdout, bytes) else (e.stdout or '')
                 stderr = (e.stderr or b'').decode() if isinstance(e.stderr, bytes) else (e.stderr or '')
             record = dict(tier=args.tier, slot=args.slot, blob=str(relative_blob),
+                          ncpus=args.ncpus,
                           command=cmd, exit_status=status, timed_out=timed_out,
                           stdout=stdout, stderr=stderr)
             record['blob_kind'] = args.blob_kind
@@ -150,7 +156,8 @@ def main():
                 raise RuntimeError('harness did not supply a guest exit-status record')
             return guest
 
-        invoke('up', '--tier', args.tier)
+        vm_args = ['--smp', args.smp] if args.smp is not None else []
+        invoke('up', '--tier', args.tier, *vm_args)
         # Whole source/support trees keep controller dependencies together.
         paths = ['kmod/lkl_loader', 'tools/lklctl', 'core', str(relative_blob)]
         if bundle is not None:
@@ -203,7 +210,7 @@ def main():
                            line.strip().endswith('error 22')
                            for line in guest.get('serial_log_tail', '').splitlines())
             check = dict(kind='loader-rejection-errno', case=case, tier=args.tier,
-                         slot=args.slot, blob_sha256=blob_sha256,
+                         slot=args.slot, ncpus=args.ncpus, blob_sha256=blob_sha256,
                          exit_status=0 if observed else 1,
                          module_load_errno=22 if observed else None)
             ledger.write(json.dumps(check, sort_keys=True) + '\n')

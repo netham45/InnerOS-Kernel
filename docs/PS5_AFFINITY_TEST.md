@@ -1,6 +1,8 @@
-# PS5 affinity test: the core's threads on the Game cores only (LKL_TARGET_GAME_CORES_ONLY)
+# PS5 BOOT affinity: Game cores or all logical CPUs
 
-Owner: SessionOwner (P-LIFE). A user-ordered TEST (2026-11-25), compile-time knob, **default OFF** (`-DLKL_TARGET_GAME_CORES_ONLY=1` in `PS5_EXTRA_CFLAGS`). Nothing here has run on the console.
+`PS5WL_CPUS=game` (default) selects 13 Game CPUs; `PS5WL_CPUS=all` selects
+16 logical CPUs and does not narrow native affinity. The core derives
+the guest CPU count from the selection, not from a native cpuset.
 
 ## 1. Which CPUs are the Game cores (authority)
 
@@ -20,7 +22,7 @@ The kernel image's own resource table (`~/lkl-ps5-launch/docs/PS5_CPU_RESEARCH.m
 
 ## 2. What is restricted
 
-- **Every LKL kthread** (the kproc `lkl`: the anchor `lkl-irq`, every `lkl-task` = the guest kernel's tasks and the device / net / gpu / bell / bridge workers) asks for its own set first thing it runs (`lkl_host_cpu_hook`, called by `core/host/host_thread.c` on the thread itself, before its body): the kernel's `cpuset_setthread(own td_tid, mask)`.
+- **LKL kthreads** apply the Game policy on their own native thread via `lkl_host_cpu_hook` before their body. PREPARE starts `lkl-irq` before BOOT chooses the policy; in Game mode it applies the same hook on its own thread at BOOT, before any Linux or device kthreads start.
 - **Every native endpoint process / thread** is created from a restricted creator (fork1 from the `lkl-spawn` kthread; a clone thread from the creating thread) and `sched_fork_thread` (0x6d0140) gives the child the creator's cpuset (docs/PS5_SCHEDULER_RE.md section 5). The proc layer calls the hook after the scheduler was told, before the thread can run, and the policy only READS the child's set and counts it (`inside` / `outside`): **no kernel call is made on a thread that is not running** (the reconsideration of an INACTIVE target is unproven). `outside > 0` on the fork1 / thread lines would mean the inheritance did not hold; a follow-up would then apply the mask explicitly.
 - Nothing else: no call names another process or thread (the tid is the caller's own), the loader, compositor and gpud are untouched.
 
@@ -32,11 +34,11 @@ The kernel image's own resource table (`~/lkl-ps5-launch/docs/PS5_CPU_RESEARCH.m
 
 ```
 ps5: cpu-game bind text=.. setthread=.. game_mask=fff8 user_mask=1fff min=2 (no text read)     (once, at bind)
-ps5: stats: cpu-game state=armed mask=fff8 user=1fff min=2
+ps5: stats: cpu-game state=game mask=fff8 user=1fff min=2
 ps5: stats: cpu-game <class> seen= inside= applied= refused= toofew= gate= class= nomask= outside= errno= req= cur= or= and=
 ```
 Classes: `kthread-irq` (the anchor), `kthread-task`, `fork1` (endpoint main threads), `thread` (endpoint clone threads); `req` = the last mask asked for, `cur` = the last set read, `or` / `and` = the union / intersection of every set read (what the kproc really hands its threads), `errno` = the last refused call's errno.
 
 ## 5. Tests (host)
 
-`tests/ps5_cpu_host.py` (policy; knob on / off; 11 mutants), `tests/core_cpu_hook_mutation.py` (the three call sites; 7 mutants), `tests/core_host_ops_host.c test_cpu_hook` (kthread hook), `core/proc/test/proc_host.c t_threads` (endpoint hooks), `tests/ps5_text_noread_guard.py` (the new file is STRICT). The starvation / killability argument is in `docs/PS5_AFFINITY_ARGUMENT.md`.
+`tests/ps5_cpu_host.py` (Game/all and 11 policy mutants), `tests/core_cpu_hook_mutation.py` (three call sites and seven mutants), `tests/core_host_ops_host.c test_cpu_hook` (kthread hook), `core/proc/test/proc_host.c t_threads` (endpoint hooks), and `tests/ps5_text_noread_guard.py`. See `docs/PS5_AFFINITY_ARGUMENT.md` for starvation and killability.

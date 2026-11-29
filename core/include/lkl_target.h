@@ -52,6 +52,10 @@
 #define LKL_TARGET_TRACK_LEAVERS 1
 #define LKL_TARGET_ENDPOINT_CRED_FROM_BOOT 0
 #define LKL_TARGET_BOOT_NEEDS_PREPARE 1
+#define LKL_TARGET_SMP_SPIN_SLEEP 1                /* let even worse-priority lock owners run */
+#if defined(LKL_SMP) && defined(LKL_PRI_RESCUE) && LKL_PRI_RESCUE != 0
+#define LKL_TARGET_SMP_PRI_RESCUE 1                /* out-of-band lends may need cleanup outside the syscall frame */
+#endif
 #define LKL_TARGET_RAM_DONATION 1
 #ifndef LKL_TARGET_DMEM_POOL
 #define LKL_TARGET_DMEM_POOL 1
@@ -100,6 +104,7 @@
 #define LKL_TARGET_BLOB_ALIGN  16384
 #define LKL_TARGET_ENDPOINT_CRED_FROM_BOOT 1
 #define LKL_TARGET_BOOT_NEEDS_PREPARE 0
+#define LKL_TARGET_SMP_SPIN_SLEEP 0
 #define LKL_TARGET_RAM_DONATION 0
 #ifndef LKL_TARGET_DMEM_POOL
 #define LKL_TARGET_DMEM_POOL 0
@@ -230,17 +235,13 @@
 #define LKL_TARGET_NET_ICMP 0
 #endif
 
-/* -DLKL_TARGET_GAME_CORES_ONLY=1 (default OFF; PS5 only; a TEST ordered by the user 2026-11-25): every thread the core creates (the kproc `lkl` kthreads: lkl-irq, lkl-task = the guest kernel's tasks, the
- * devices' workers, the bell/net/gpu/bridge threads; and, by inheritance from their creating thread, every native endpoint process/thread) is restricted to the Game cores, i.e. NOT to the System-only
- * cores.  The partition is the kernel image's own resource table (~/lkl-ps5-launch/docs/PS5_CPU_RESEARCH.md section 2, docs/PS5_AFFINITY_TEST.md, kernel_1060.bin: BIG_APP / MINI_APP / NATIVE_GAME CPU_SET 0x1fff = user CPUs 0..12, SYSTEM 0xea00 =
- * user CPUs 9,11,13,14,15): the Game cores are user CPUs 0..12, the System-only cores user CPUs 13,14,15.  The kernel's own cpuset masks use the REVERSED 16-bit numbering (internal CPU = 15 - user CPU,
- * docs/PS5_SCHEDULER_RE.md, ps5/KNOWN_FACTS.md 28; the table lists the same sets as `Internal reverse16` 0xfff8 / 0x0057), so the one constant below is the USER mask and the kernel mask is derived from it.
- * A thread keeps its current set when the restriction cannot be had (see core/target/ps5/ps5_cpu.c: the request is current & game; fewer than LKL_TARGET_GAME_CORES_MIN CPUs, no cpuset, a refused call:
- * counted, never retried). */
-#ifndef LKL_TARGET_GAME_CORES_ONLY
-#define LKL_TARGET_GAME_CORES_ONLY 0
-#endif
+/* PS5 BOOT selects a fixed CPU set: Game by default, or all logical CPUs.
+ * Sony's resource table names user CPUs 0..12 for Game; native cpuset masks
+ * use reversed 16-bit numbering (docs/PS5_SCHEDULER_RE.md). The Game hook may
+ * narrow kthreads further only by intersecting their existing native affinity. */
 #define LKL_TARGET_GAME_CORES_USER_MASK 0x1fffu         /* user-numbered Game CPUs 0..12 (the single constant) */
+#define LKL_TARGET_PS5_ALL_CPUS 16u
+#define LKL_TARGET_PS5_CPU_COUNT(all) ((all) ? LKL_TARGET_PS5_ALL_CPUS : (unsigned)__builtin_popcount(LKL_TARGET_GAME_CORES_USER_MASK))
 #define LKL_TARGET_GAME_CORES_MIN 2u                    /* never narrow a thread to fewer logical CPUs than this (a one-CPU core stalled the M79 boot) */
 #define LKL_CPU_REV16_BIT(x, i) ((((unsigned long long)(x) >> (i)) & 1ull) << (15 - (i)))
 #define LKL_CPU_REV16(x) (LKL_CPU_REV16_BIT(x, 0) | LKL_CPU_REV16_BIT(x, 1) | LKL_CPU_REV16_BIT(x, 2) | LKL_CPU_REV16_BIT(x, 3) | LKL_CPU_REV16_BIT(x, 4) | LKL_CPU_REV16_BIT(x, 5) | \

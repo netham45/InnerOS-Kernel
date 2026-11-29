@@ -60,6 +60,24 @@ static struct lkl_kabi ps5_kabi;
 static struct ps5_table_stats ps5_stats;
 static struct ps5_bases ps5_saved_bases;        /* kept for FINI, which gets no bases from the loader */
 
+#ifdef LKL_SMP
+/* Only loader dispatch (504), not guest syscalls/projections. Pre-BIND
+ * cannot use host locks or relocated pointers; fail competing calls. */
+static ps5_u32 stage_busy;
+static int stage_claim(void)
+{
+    ps5_u32 zero = 0;
+
+    if (!__atomic_compare_exchange_n(&stage_busy, &zero, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+        return LKL_EBUSY;
+    if (__atomic_load_n(&ps5_sealed, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&stage_busy, 0, __ATOMIC_RELEASE);
+        return LKL_ENXIO;
+    }
+    return 0;
+}
+#endif
+
 static int kptr(ps5_u64 p)
 {
     return PS5_KPTR_OK(p);
@@ -535,7 +553,7 @@ static struct lkl_ctl_boot_args ps5_bargs;          /* .bss, one BOOT per image 
 /* BOOT with no disks, no mounts, no network and the default command line, then HALT: the guest kernel starts, prints to the ring, and is stopped and
  * joined before this call returns.  Conservative choices (recorded in docs/PS5_FIRST_CORE_RUN.md): 64 MiB RAM unless the stage argument says
  * otherwise, never above 2 GiB; no lease watchdog; no ONE_HOST_CPU (it is refused on the PS5); the core's own timeouts bound HALT. */
-static int stage_boot_run(void *td, unsigned req, unsigned ram_mib, unsigned flags)
+static int stage_boot_run(void *td, unsigned req, unsigned ram_mib, unsigned flags, int all_cpus)
 {
     struct lkl_ctl_halt_args ha;
     struct lkl_ctl_state_args st;
@@ -550,7 +568,7 @@ static int stage_boot_run(void *td, unsigned req, unsigned ram_mib, unsigned fla
         ram_mib = PS5_BOOT_RAM_MAX_MIB;
     lkl_zero(&ps5_bargs, sizeof(ps5_bargs));
     ps5_bargs.size = sizeof(ps5_bargs);
-    ps5_bargs.flags = 0;
+    ps5_bargs.flags = all_cpus ? LKL_BOOT_F_PS5_CPUS_ALL : 0;
     ps5_bargs.ram_bytes = (lkl_u64)ram_mib << 20;
     if (!lkl_ld32(&lkl_keep.prepared)) {            /* the PS5 BOOT adopts a host layer that PREPARE created (the BOOT caller must not create the kproc): stage 3/4 prepare in their own context */
         const int pe = ps5_prepare_run(td, &ps5_saved_bases, 0);
@@ -637,7 +655,7 @@ static int stage_boot_run(void *td, unsigned req, unsigned ram_mib, unsigned fla
 
 #if PS5_CORE_STAGE_MAX >= PS5_STAGE_BOOT
 /* RAMTEST: the guest's RAM is donated from this process's own mapping (ps5_ram_selftest.c); whatever stage_boot_run does, the table, the mappings and the pages are given back before this returns. */
-static int stage_boot(void *td, unsigned req, unsigned ram_mib, unsigned flags)
+static int stage_boot(void *td, unsigned req, unsigned ram_mib, unsigned flags, int all_cpus)
 {
     int rc;
 
@@ -649,7 +667,7 @@ static int stage_boot(void *td, unsigned req, unsigned ram_mib, unsigned flags)
         if ((r & 0xff) != PS5_MEMSELF_OK)
             return finish(td, req, PS5_STAGE_INIT, PS5_E_DETAIL(PS5_E_MEMSELF, r & 0xffff));
     }
-    rc = stage_boot_run(td, req, ram_mib, flags);
+    rc = stage_boot_run(td, req, ram_mib, flags, all_cpus);
     if (flags & PS5_STAGE_F_RAMTEST) {
         if (!(flags & PS5_STAGE_F_KEEP))
             ps5_ram_selfdonate_end();               /* after HALT; a KEEP run leaves the guest on the frames: FINI/exit handling returns them */
@@ -658,11 +676,16 @@ static int stage_boot(void *td, unsigned req, unsigned ram_mib, unsigned flags)
 }
 #endif
 
+#ifdef LKL_SMP
+static int stage_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, const ps5_u64 *uap)
+#else
 int ps5_stage_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, const ps5_u64 *uap)
+#endif
 {
     const unsigned req = (unsigned)(uap[PS5_UAP_STAGE] & 0xff);
     const unsigned ram_arg = (unsigned)((uap[PS5_UAP_STAGE] >> 8) & 0xfff);
     const unsigned flag_arg = (unsigned)((uap[PS5_UAP_STAGE] >> PS5_STAGE_FLAG_SHIFT) & PS5_STAGE_FLAG_MASK);
+    const ps5_u64 cpu_bits = uap[PS5_UAP_STAGE] & ~0xffffffffull;
     struct ps5_bases bases;
     ps5_u64 proc, vec, fetch;
     struct lkl_ctl_state_args st;
@@ -677,6 +700,8 @@ int ps5_stage_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, cons
         !ctx->module_base || (ctx->module_base & (LKL_TARGET_BLOB_ALIGN - 1)))
         return finish(td, req, 0, PS5_E_CTX);
     if (req > PS5_CORE_STAGE_MAX)
+        return finish(td, req, 0, PS5_E_STAGE);
+    if (cpu_bits && (cpu_bits != PS5_STAGE_CPUS_ALL || (req != PS5_STAGE_BOOT && req != PS5_STAGE_PROC)))
         return finish(td, req, 0, PS5_E_STAGE);
     bases.text = uap[PS5_UAP_TEXT];
     if (!kptr(bases.text) || !kptr(uap[PS5_UAP_DATA]) || (bases.text & 0xfff) || (uap[PS5_UAP_DATA] & 0xfff) || uap[PS5_UAP_DATA] <= bases.text)
@@ -865,13 +890,26 @@ int ps5_stage_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, cons
 
 #if PS5_CORE_STAGE_MAX >= PS5_STAGE_BOOT
     /* ---- stage 3: BOOT + HALT ---- */
-    return stage_boot(td, req, ram_arg, flag_arg);
+    return stage_boot(td, req, ram_arg, flag_arg, cpu_bits != 0);
 #else
     (void)ram_arg;
     (void)flag_arg;
     return finish(td, req, PS5_STAGE_INIT, PS5_E_OK);
 #endif
 }
+
+#ifdef LKL_SMP
+int ps5_stage_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, const ps5_u64 *uap)
+{
+    int e = stage_claim();
+
+    if (e)
+        return e;
+    e = stage_main(ctx, op, td, uap);
+    __atomic_store_n(&stage_busy, 0, __ATOMIC_RELEASE);
+    return e;
+}
+#endif
 
 /* The states in which something of the core may still run or map memory: a RUNNING or dying core, or a BOOT that got as far as the host layer. */
 int ps5_halt_needed(void)
@@ -885,7 +923,11 @@ int ps5_halt_needed(void)
 /* boot.c BOOT gate (LKL_TARGET_BOOT_NEEDS_PREPARE targets): nonzero = refuse, the core is half-finalized. */
 int lkl_target_boot_blocked(void)
 {
+#ifdef LKL_SMP
+    return __atomic_load_n(&ps5_fini_partial, __ATOMIC_ACQUIRE) && !__atomic_load_n(&ps5_sealed, __ATOMIC_ACQUIRE);
+#else
     return ps5_fini_partial != 0 && ps5_sealed == 0;
+#endif
 }
 
 /* The exit handler's condition: a core that never booted is not stopped when its controller exits (LKL_TARGET_HALT_UNBOOTED_READY: a prepared host layer outlives an app that failed before BOOT, the next
@@ -938,7 +980,11 @@ static int ps5_halt_finalise(void *td, unsigned timeout_ms)
  * Nothing is left that the kernel can call into the blob: no event handler, sysent hook, socket upcall or callout is ever registered outside the core's
  * counted registrations, and the core attaches no process vector in this flow (stage 2 only copies the runtime process's vector).  The one thread that
  * still runs blob text is this dispatch itself, which the loader's in-flight counters cover. */
+#ifdef LKL_SMP
+static int fini_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, const ps5_u64 *uap)
+#else
 int ps5_fini_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, const ps5_u64 *uap)
+#endif
 {
     struct lkl_ctl_lifecycle_args lc;
     struct lkl_ctl_state_args st;
@@ -949,7 +995,11 @@ int ps5_fini_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, const
         return 22;
     if (lkl_ld32(&lkl_keep.reloc_state) == 0) {
         /* The core never ran (ARGS-only run, or a run that stopped before BIND): there is nothing to quiesce. */
+#ifdef LKL_SMP
+        __atomic_store_n(&ps5_sealed, 1, __ATOMIC_RELEASE);
+#else
         ps5_sealed = 1;
+#endif
         set_result(td, PS5_FINI_RESULT, PS5_STATUS(PS5_CORE_STAGE_MAX, 0, 0, PS5_E_OK));
         return 0;
     }
@@ -1003,7 +1053,11 @@ int ps5_fini_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, const
         set_result(td, 0, PS5_STATUS(PS5_CORE_STAGE_MAX, 0, 0, PS5_E_DETAIL(PS5_E_FINI_EXIT, e)));
         return LKL_EBUSY;
     }
+#ifdef LKL_SMP
+    __atomic_store_n(&ps5_fini_partial, 1, __ATOMIC_RELEASE);
+#else
     ps5_fini_partial = 1;               /* from here a refusal leaves the core half-finalized: BIND/BOOT refuse until a FINI seals it */
+#endif
     ps5_detach_run(td);                 /* the vector of this process points into the image: back to the native one first */
     {   /* no kernel callback may be routed into an image that is about to be overwritten, and none may be left pointing at a route that is gone */
         struct ps5_fdnet_stats fs;
@@ -1045,8 +1099,25 @@ int ps5_fini_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, const
     if (e)
         return e;
     ps5_ptpool_sample("fini end");
+#ifdef LKL_SMP
+    __atomic_store_n(&ps5_sealed, 1, __ATOMIC_RELEASE);
+#else
     ps5_sealed = 1;
+#endif
     lkl_printf("ps5: FINI ok (sealed)\n");
     set_result(td, PS5_FINI_RESULT, PS5_STATUS(PS5_CORE_STAGE_MAX, 0, 0, PS5_E_OK));
     return 0;
 }
+
+#ifdef LKL_SMP
+int ps5_fini_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, const ps5_u64 *uap)
+{
+    int e = stage_claim();
+
+    if (e)
+        return e;
+    e = fini_main(ctx, op, td, uap);
+    __atomic_store_n(&stage_busy, 0, __ATOMIC_RELEASE);
+    return e;
+}
+#endif

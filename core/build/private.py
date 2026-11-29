@@ -104,6 +104,7 @@ def main():
     parser.add_argument('--ps5-stages', choices=('0', '1', '2'), default='0', help='PS5 only: 0 = M1 hello shims, 1 = M2a (through INIT), 2 = M3 (adds BOOT+HALT)')
     parser.add_argument('--quartet-shim', choices=('0', '1'), default='0', help='TEST-ONLY FreeBSD-target blob with the quartet-invariant shim projector over the 4 KiB pmap (make CORE_QUARTET_SHIM=1; builds the quartet kernel)')
     parser.add_argument('--thp', choices=('0', '1'), default='0', help='opt-in quartet kernel THP + core 2 MiB leaf capability (make CORE_THP=1)')
+    parser.add_argument('--smp', choices=('0', '1'), default='0', help='SMP kernel and core (make CORE_SMP=1)')
     parser.add_argument('--source', default='vendor/lkl')
     parser.add_argument('--jobs', default='2')
     parser.add_argument('--cc', default='gcc')
@@ -147,6 +148,7 @@ def main():
                               source_root=str(destination), git_head=record['git_head'],
                               snapshot_sha256=record['snapshot_sha256'], changes=len(record['changes']))), flush=True)
         make = 'gmake' if sys.platform.startswith('freebsd') else 'make'
+        smp_suffix = '-smp' if args.smp == '1' else ''
         command = [make, 'core-blobs' if args.both else 'core-blob', 'PRIVATE=',
                    'CORE_LKL_SOURCE=' + str(source), 'CORE_JOBS=' + args.jobs,
                    'CORE_CC=' + args.cc, 'CORE_LD=' + args.ld,
@@ -155,11 +157,11 @@ def main():
                    'CORE_CONTAINERS=' + ('1' if args.containers else '0'),
                    'LKL_TARGET=' + args.target, 'PS5_CORE_STAGES=' + args.ps5_stages,
                    'CORE_QUARTET_SHIM=' + args.quartet_shim, 'CORE_THP=' + args.thp]
-        command.extend(('CORE_KERNEL_BUILD=build/core', 'KCFLAGS=' + args.kcflags,
+        command.extend(('CORE_SMP=' + args.smp, 'CORE_KERNEL_BUILD=build/core' + smp_suffix, 'KCFLAGS=' + args.kcflags,
                         'CORE_KERNEL_CACHE=' + str(args.cache.expanduser().resolve()),
                         'CORE_KERNEL_CACHE_GB=' + args.cache_gb))
         if not args.both:
-            command.append('CORE_BUILD=build/' + ('core-test' if args.core_test == '1' else 'core'))
+            command.append('CORE_BUILD=build/' + ('core-test' if args.core_test == '1' else 'core') + smp_suffix)
         environment = os.environ.copy()
         for variable in ('MAKEFLAGS', 'MFLAGS', 'MAKEOVERRIDES', 'CORE_BUILD', 'CORE_KERNEL_BUILD', 'PRIVATE'):
             environment.pop(variable, None)
@@ -171,7 +173,7 @@ def main():
                 output = base / directory if args.both else base
                 check_open(output)
                 output.mkdir(parents=True, exist_ok=True)
-                built = destination / 'build' / directory
+                built = destination / 'build' / (directory + smp_suffix)
                 subprocess.run(['rsync', '-a', str(built / 'lkl-core.bin'),
                                 str(built / 'lkl-core.elf'), str(output) + '/'], check=True)
                 subprocess.run(['rsync', '-a', '--delete', str(built / 'bundle') + '/',

@@ -48,7 +48,7 @@ void rcu_barrier(void)
 }
 EXPORT_SYMBOL(rcu_barrier);
 
-#ifdef CONFIG_LKL
+#if defined(CONFIG_LKL) && !defined(CONFIG_LKL_SMP)
 /*
  * LKL (profiling bit 32, LKL_TARGET_RCU_NOWAKE, default off): rcu_qs() runs at every context switch that finds new callbacks, from task context under the CPU lease.
  * raise_softirq_irqoff() from there wakes ksoftirqd (should_wake_ksoftirqd), i.e. one extra kernel-thread switch (a full bind round trip) per batch: ~560 RCU softirqs/s in
@@ -67,7 +67,7 @@ void rcu_qs(void)
 	local_irq_save(flags);
 	if (rcu_ctrlblk.donetail != rcu_ctrlblk.curtail) {
 		rcu_ctrlblk.donetail = rcu_ctrlblk.curtail;
-#ifdef CONFIG_LKL
+#if defined(CONFIG_LKL) && !defined(CONFIG_LKL_SMP)
 		if (READ_ONCE(lkl_rcu_nowake))
 			__raise_softirq_irqoff(RCU_SOFTIRQ);
 		else

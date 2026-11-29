@@ -8,10 +8,11 @@
  * leaf -> more access            none (next fault installs new access)
  * table -> leaf                  existing PTE revokes / notifier START
  *
- * The producer holds the PMD PTL and CPU lease, not projection_lock. It
- * enqueues without allocation/host calls; notifier END or gather flushes
- * under projection_lock before old frames become reusable. START already
- * synchronously revokes for rmap, collapse and external invalidations.
+ * The producer holds the PMD PTL, not projection_lock. It enqueues without
+ * allocation or host calls, serialized by pending_lock on SMP and by the
+ * CPU lease on UP. Notifier END or gather flushes under projection_lock
+ * before old frames become reusable. START synchronously revokes for rmap,
+ * collapse and external invalidations.
  * Partial unmap/protect, MADV_DONTNEED/FREE and swap/reclaim pass through
  * these hooks or notifier START; fork WP changes the parent here while the
  * child's mm has no native mapping yet. Exit releases every projector.
@@ -182,13 +183,16 @@ static int lkl_kernel_invalidate_start(struct mmu_notifier *notifier,
 		return -EAGAIN;
 	atomic64_inc(&context->uaccess_generation);
 	mutex_lock(&context->projection_lock);
+#ifdef CONFIG_LKL_SMP
+	WRITE_ONCE(context->invalidations, context->invalidations + 1);
+#endif
 	lkl_kernel_flush_locked(context);
 	if (!context->dying && range->end > range->start &&
 	    op.address < LKL_EXT_USER_TASK_SIZE) {
 		op.length = PAGE_ALIGN(min_t(unsigned long, range->end,
 			LKL_EXT_USER_TASK_SIZE)) - op.address;
 		lkl_kernel_revoke(context, &op, 1);
-		lkl_kernel_inval_profile.count[3][0]++;
+		lkl_mm_profile_add(&lkl_kernel_inval_profile.count[3][0], 1);
 		if (range->flags & LKL_EXT_USER_RMAP_CLEAR_INVALIDATION)
 			((struct mmu_notifier_range *)range)->
 				lkl_ext_user_rmap_acked = true;
@@ -200,9 +204,24 @@ static int lkl_kernel_invalidate_start(struct mmu_notifier *notifier,
 static void lkl_kernel_invalidate_end(struct mmu_notifier *notifier,
 	const struct mmu_notifier_range *range)
 {
+#ifdef CONFIG_LKL_SMP
+	struct lkl_ext_mm *context = range->mm->context.ext_user;
+	bool wake;
+#endif
+
 	if (mmu_notifier_range_blockable(range)) {
+#ifdef CONFIG_LKL_SMP
+		mutex_lock(&context->projection_lock);
+		lkl_kernel_flush_locked(context);
+		WRITE_ONCE(context->invalidations, context->invalidations - 1);
+		wake = !context->invalidations;
+		mutex_unlock(&context->projection_lock);
+		if (wake)
+			wake_up_all(&context->invalidate_wait);
+#else
 		lkl_ext_user_flush_mm(range->mm, false);
-		lkl_kernel_inval_profile.count[8][0]++;
+#endif
+		lkl_mm_profile_add(&lkl_kernel_inval_profile.count[8][0], 1);
 	}
 }
 
@@ -216,11 +235,23 @@ static void lkl_kernel_release_locked(struct lkl_ext_mm *context)
 
 		if (unlikely(error))
 			panic("LKL synchronous projection release failed: %d", error);
+#ifdef CONFIG_LKL_SMP
+		spin_lock(&context->pending_lock);
+#endif
 		list_del(&projector->link);
+#ifdef CONFIG_LKL_SMP
+		spin_unlock(&context->pending_lock);
+#endif
 		kfree(projector);
 	}
+#ifdef CONFIG_LKL_SMP
+	spin_lock(&context->pending_lock);
+#endif
 	context->pending_count = 0;
 	context->revoke_all = false;
+#ifdef CONFIG_LKL_SMP
+	spin_unlock(&context->pending_lock);
+#endif
 }
 
 static void lkl_kernel_release_notifier(struct mmu_notifier *notifier,
@@ -229,10 +260,19 @@ static void lkl_kernel_release_notifier(struct mmu_notifier *notifier,
 	struct lkl_ext_mm *context = mm->context.ext_user;
 
 	mutex_lock(&context->projection_lock);
+#ifdef CONFIG_LKL_SMP
+	spin_lock(&context->pending_lock);
+	WRITE_ONCE(context->dying, true);
+	spin_unlock(&context->pending_lock);
+#else
 	context->dying = true;
+#endif
 	lkl_kernel_release_locked(context);
 	context->notifier = NULL;
 	mutex_unlock(&context->projection_lock);
+#ifdef CONFIG_LKL_SMP
+	wake_up_all(&context->invalidate_wait);
+#endif
 	mmu_notifier_put(notifier);
 }
 

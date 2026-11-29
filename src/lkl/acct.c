@@ -188,7 +188,27 @@ int lkl_acct_snapshot_json(FILE *out, const struct lkl_ctl_snapshot_args *a)
     if (a->kind == LKL_SNAP_LEASE) {
         const struct lkl_snap_lease *s = a->buf;
         unsigned i;
+#ifdef LKL_SNAP_LEASE_MAX_CPUS
+        size_t v2_size = offsetof(struct lkl_snap_lease, ncpus);
+#ifdef LKL_SNAP_LEASE_BORROWED_SCHED
+        size_t v3_cpu_size = offsetof(struct lkl_snap_lease, borrowed_schedule_refusals);
+#else
+        size_t v3_cpu_size = sizeof(*s);
+#endif
+#ifdef LKL_SNAPF_LEASE_EXT_CPUS
+        const struct lkl_snap_lease_with_bind *full = (const void *)s;
+        const unsigned max_cpus = a->out_len >= sizeof(*full) && s->size >= sizeof(*full) ?
+            LKL_SNAP_LEASE_MAX_CPUS : LKL_SNAP_LEASE_BASE_CPUS;
+#else
+        const unsigned max_cpus = LKL_SNAP_LEASE_MAX_CPUS;
+#endif
+
+        if (a->out_len < v2_size || s->size < v2_size || s->size > a->out_len ||
+            (s->version != 2 && (s->version != LKL_SNAP_LEASE_VERSION ||
+             s->size < v3_cpu_size || s->ncpus > max_cpus))) goto malformed;
+#else
         if (a->out_len < sizeof(*s) || s->size < sizeof(*s) || s->size > a->out_len || s->version != LKL_SNAP_LEASE_VERSION) goto malformed;
+#endif
         fprintf(out, "{\"operation\":\"snapshot\",\"kind\":\"lease\",\"version\":%u", s->version);
         SNAP_FIELD(s, state); SNAP_FIELD(s, flags); SNAP_FIELD(s, threshold_ms);
         SNAP_FIELD(s, samples); SNAP_FIELD(s, trips); SNAP_FIELD(s, max_live_held_ms);
@@ -216,7 +236,63 @@ int lkl_acct_snapshot_json(FILE *out, const struct lkl_ctl_snapshot_args *a)
         for (i = 0; i < LKL_LEASE_HIST; i++) fprintf(out, "%s%llu", i ? "," : "", (unsigned long long)s->hist_count[i]);
         fputs("],\"hist_tsc\":[", out);
         for (i = 0; i < LKL_LEASE_HIST; i++) fprintf(out, "%s%llu", i ? "," : "", (unsigned long long)s->hist_tsc[i]);
-        fputs("]}\n", out);
+        fputc(']', out);
+#ifdef LKL_SNAP_LEASE_MAX_CPUS
+        if (s->version == LKL_SNAP_LEASE_VERSION) {
+            SNAP_FIELD(s, ncpus);
+#ifdef LKL_SNAP_LEASE_BORROWED_SCHED
+            if (s->size >= offsetof(struct lkl_snap_lease, borrowed_schedule_refusals) + sizeof(s->borrowed_schedule_refusals))
+                SNAP_FIELD(s, borrowed_schedule_refusals);
+#endif
+#ifdef LKL_SNAP_LEASE_BIND_ACCT
+            if (s->size >= offsetof(struct lkl_snap_lease_with_bind, bind.native_time_flushes)) {
+                const struct lkl_snap_lease_bind_acct *bind =
+                    &((const struct lkl_snap_lease_with_bind *)s)->bind;
+
+                fputs(",\"bind_acct\":{", out);
+                fprintf(out, "\"binds\":%llu", (unsigned long long)bind->binds);
+                SNAP_FIELD(bind, first); SNAP_FIELD(bind, sleep); SNAP_FIELD(bind, exit);
+                SNAP_FIELD(bind, kernel_work); SNAP_FIELD(bind, other);
+                if (s->size >= offsetof(struct lkl_snap_lease_with_bind, bind) + sizeof(*bind))
+                    SNAP_FIELD(bind, native_time_flushes);
+                fputc('}', out);
+            }
+#endif
+            fputs(",\"cpus\":[", out);
+            for (i = 0; i < s->ncpus; i++) {
+                const struct lkl_snap_lease_cpu *c =
+#ifdef LKL_SNAPF_LEASE_EXT_CPUS
+                    i >= LKL_SNAP_LEASE_BASE_CPUS ? &full->cpus_ext[i - LKL_SNAP_LEASE_BASE_CPUS] :
+#endif
+                    &s->cpus[i];
+
+                fprintf(out, "%s{\"cpu\":%u", i ? "," : "", i);
+                SNAP_FIELD(c, owner); SNAP_FIELD(c, count); SNAP_FIELD(c, sleepers); SNAP_FIELD(c, handoffs);
+                SNAP_FIELD(c, held_ms); SNAP_FIELD(c, held_cpu_ms); SNAP_FIELD(c, holder_run_state);
+                SNAP_FIELD(c, hold_hint); SNAP_FIELD(c, pc); SNAP_FIELD(c, caller_pc); SNAP_FIELD(c, switches);
+                SNAP_FIELD(c, hostop_ph); SNAP_FIELD(c, hostop_ip); SNAP_FIELD(c, hostop_ms);
+                SNAP_FIELD(c, hostop_a); SNAP_FIELD(c, hostop_b); SNAP_FIELD(c, irq_flags); SNAP_FIELD(c, cur_key);
+                fprintf(out, ",\"cur_pid\":%d,\"cur_state\":%u,\"cur_comm\":", (int)c->cur_pid, c->cur_state);
+                json_comm(out, c->cur_comm, sizeof(c->cur_comm));
+#ifdef LKL_SNAP_LEASE_CPU_ACCT
+                if (s->size >= sizeof(*s)) {
+                    const struct lkl_snap_lease_cpu_acct *acct =
+#ifdef LKL_SNAPF_LEASE_EXT_CPUS
+                        i >= LKL_SNAP_LEASE_BASE_CPUS ? &full->cpu_acct_ext[i - LKL_SNAP_LEASE_BASE_CPUS] :
+#endif
+                        &s->cpu_acct[i];
+
+                    SNAP_FIELD(acct, gets); SNAP_FIELD(acct, holds); SNAP_FIELD(acct, held_tsc);
+                    SNAP_FIELD(acct, waits); SNAP_FIELD(acct, wait_tsc);
+                    SNAP_FIELD(acct, rq_switch_count); SNAP_FIELD(acct, rq_switch_tsc); SNAP_FIELD(acct, rq_switch_max_tsc);
+                }
+#endif
+                fputc('}', out);
+            }
+            fputc(']', out);
+        }
+#endif
+        fputs("}\n", out);
         return 0;
     }
 #endif

@@ -7,7 +7,7 @@
  *
  *   1. open the root disk image (a GPT/ext4 distribution image), read its size, filesystem and open flags without changing it;
  *   2. open the app's socket directories: the vtest (Venus) server's, PulseAudio's, ps5wl's own Wayland socket's;
- *   3. LKL_CTL_BOOT with MOUNT_ROOT | EARLY_MOUNTS | PAD_INPUT | FASTIDENT | FASTCALL | FASTFUTEX, virtio-gpu over the vtest server
+ *   3. LKL_CTL_BOOT with MOUNT_ROOT | EARLY_MOUNTS | PAD_INPUT | FASTCALL (and FASTIDENT | FASTFUTEX for a UP blob), virtio-gpu over the vtest server
  *      with optional GPU_VIRGL in gpu_flags (not the global BOOT flags), and a KMS scanout of the PS5 screen
  *      (so the virtio-input keyboard/tablet exist: Quit's KEY_POWER needs the keyboard),
  *      virtio-snd over PulseAudio, the scanout shown as a fullscreen window of ps5wl's Wayland socket (gpu_wl_*), the
@@ -34,6 +34,8 @@
  * PS5WL_SCANOUT_W/H default to 1920x1080.
  * PS5WL_SSH_FORWARD=1 (native-app only) explicitly forwards PS5 TCP 2222 to
  * the guest's stock sshd TCP 22; the LAN listener is off by default.
+ * PS5WL_CPUS=game (default) or all selects the fixed PS5 CPU set at BOOT.
+ * Optional session key: boot.lease_watchdog_ms (default 0/off).
  * Returns 0 or -errno (the BOOT/BRIDGE errno, -ENOENT for a missing image/socket directory).
  */
 #include <errno.h>
@@ -115,6 +117,7 @@ struct session_config {
     struct lkl_boot_xmount xmount[LKL_BOOT_MAX_XMOUNTS];
     const char *opts, *fstype, *newroot, *sock_dir, *cmdline_extra;
     unsigned ndisks, nxmounts, root_disk, root_part, gpu_mib, ram_mib, slack_mib;
+    unsigned lease_watchdog_ms;
     int has_ram, has_slack;
 };
 
@@ -210,6 +213,10 @@ static int config_line(struct session_config *c, char *line)
     if (!strcmp(key, "root.disk")) return config_uint(value, LKL_BOOT_MAX_DISKS - 1, &c->root_disk);
     if (!strcmp(key, "root.part")) return config_uint(value, 255, &c->root_part);
     if (!strcmp(key, "gpu.region_mib")) return config_uint(value, UINT_MAX, &c->gpu_mib);
+    if (!strcmp(key, "boot.lease_watchdog_ms")) {
+        if (config_uint(value, 3600000u, &c->lease_watchdog_ms)) return -EINVAL;
+        return c->lease_watchdog_ms && c->lease_watchdog_ms < 50 ? -EINVAL : 0;
+    }
     if (!strcmp(key, "ram.mib")) {
         c->has_ram = 1;
         return config_uint(value, UINT_MAX, &c->ram_mib);
@@ -615,15 +622,42 @@ static int open_image(struct lkl_boot_disk *d, const char *img, unsigned flags, 
     return 0;
 }
 
+/* Both UP and SMP implement lease v3, but only the latter includes counter
+ * records. The request works before BOOT and needs only the response length. */
+static int boot_core_smp(void)
+{
+    lkl_u32 hdr[2];
+    struct lkl_ctl_snapshot_args a = {
+        .size = sizeof(a), .kind = LKL_SNAP_LEASE, .buf = hdr,
+        .buf_len = sizeof(hdr), .reserved = { LKL_SNAPF_LEASE_CPUS, 0 },
+    };
+    int e = ps5wl_core_ctl(LKL_CTL_SNAPSHOT, &a);
+
+    if (e == -ENOTSUP || e == -EINVAL)         /* old UP core without v3 */
+        return 0;
+    if (e)
+        return e;
+    return hdr[1] == LKL_SNAP_LEASE_VERSION &&
+           a.out_len > __builtin_offsetof(struct lkl_snap_lease, cpu_acct);
+}
+
 int ps5wl_session_boot_core(unsigned donated_mib)
 {
     const char *gpu_name, *snd_name, *wl_name;
+    const char *cpus = getenv("PS5WL_CPUS");
     uint64_t ram_bytes;
     int gpu_dir = -1, snd_dir = -1, wl_dir = -1, e;
     unsigned opened = 0;
+    int all_cpus = cpus && !strcmp(cpus, "all");
+
+    if (cpus && !all_cpus && strcmp(cpus, "game"))
+        return -EINVAL;
 
     if ((e = load_session_config()) != 0 || (e = guest_ram_bytes(donated_mib, &ram_bytes)) != 0)
         return e;
+    int smp = boot_core_smp();
+    if (smp < 0)
+        return smp;
 
     const char *legacy_dir = env_str("PS5WL_SOCK_DIR", NULL);
     const char *sock_base = env_str("PS5WL_RUNTIME_DIR",
@@ -661,7 +695,12 @@ int ps5wl_session_boot_core(unsigned donated_mib)
         goto out;
     }
     boot_args.flags = LKL_BOOT_F_MOUNT_ROOT | LKL_BOOT_F_EARLY_MOUNTS | LKL_BOOT_F_PAD_INPUT |
-        LKL_BOOT_F_FASTIDENT | LKL_BOOT_F_FASTCALL | LKL_BOOT_F_FASTFUTEX;
+        LKL_BOOT_F_FASTCALL;
+    if (!smp)
+        boot_args.flags |= LKL_BOOT_F_FASTIDENT | LKL_BOOT_F_FASTFUTEX;
+    if (all_cpus)
+        boot_args.flags |= LKL_BOOT_F_PS5_CPUS_ALL;
+    boot_args.lease_watchdog_ms = config.lease_watchdog_ms;
     boot_args.ram_bytes = ram_bytes;
     /* The 1 GiB virtio SHM region can fragment under sustained GL/Vulkan
      * buffer churn. This 4 GiB guest-visible range is not a PCI BAR: drm_mm

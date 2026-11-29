@@ -2,6 +2,10 @@
 /*
  * Simple CPU accounting cgroup controller
  */
+#ifdef CONFIG_LKL_SMP
+#include <asm/cpu.h>
+#endif
+#line 5
 
 #ifdef CONFIG_VIRT_CPU_ACCOUNTING_NATIVE
  #include <asm/cputime.h>
@@ -478,13 +482,25 @@ void account_process_tick(struct task_struct *p, int user_tick)
 	if (vtime_accounting_enabled_this_cpu())
 		return;
 
+#ifdef CONFIG_LKL_SMP
+	if (lkl_thread_detached_task(raw_smp_processor_id()) == p &&
+	    lkl_cpu_timers_armed(p)) {
+		lkl_thread_charge_detached(p);
+		lkl_flush_native_time(p);
+	}
+#endif
+#line 481
 #ifdef CONFIG_LKL_HOST_FREEBSD_KERNEL
 	/*
 	 * LKL: a parked external task that is still the runqueue's `curr` is a native thread running USER code; Linux executes nothing for it, its user time is
 	 * charged from the host's td_uticks (lkl_account_native_user_time).  Charging the tick to it as system time (user_tick is always 0: run_irq() hands the tick dummy
 	 * registers) made ITIMER_PROF / utime+stime run ~1.6x faster than the CPU time the task used.
 	 */
-	if (!user_tick && p->thread.ext_user_parked && !(p->flags & PF_KTHREAD))
+	if (!user_tick && p->thread.ext_user_parked && !(p->flags & PF_KTHREAD)
+#ifdef CONFIG_LKL_SMP
+	    && !p->thread.ext_user_active
+#endif
+	   )
 		return;
 #endif
 

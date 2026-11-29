@@ -365,7 +365,7 @@ kthread_main(void *larg)
     H_STORE(&r->name, l->name);
     H_STORE(&r->flags, HOST_REC_KTHREAD);
     if (lkl_host_cpu_hook != NULL)
-        (void)lkl_host_cpu_hook(LKL_CPU_ROLE_KTHREAD, host_curthread(), l->name);     /* PS5 LKL_TARGET_GAME_CORES_ONLY: the thread's own CPU set, soft */
+        (void)lkl_host_cpu_hook(LKL_CPU_ROLE_KTHREAD, host_curthread(), l->name);     /* PS5 BOOT affinity: the thread's own CPU set, soft */
     if (lkl_host_pri_hook != NULL)
         lkl_host_pri_hook(host_curthread(), LKL_PRI_ROLE_KTHREAD);
     if (host_cfg.flags & LKL_HOST_CFG_STACK_PAINT)

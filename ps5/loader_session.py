@@ -20,7 +20,7 @@ _SYS = re.compile(rf'\Amode=sys call=(\d{{1,4}}) op=(\d{{1,5}}) buf=(\d{{1,4}})(
 _DRV_ITEM = r'\d{1,4}\.\d{1,5}\.\d{1,4}(?:\.(?:[0-9a-f]{2}){1,32})?'
 _DRV = rf'{_DRV_ITEM}(?:/{_DRV_ITEM}){{0,3}}'
 _END = re.compile(r'\Amode=end\n\Z')
-_CORE = re.compile(rf'\Amode=core stage=(none|[0-6])(?: (?:mib|rung)=(\d{{1,4}}))?(?: keep=([01]))?(?: memsurvey=([01]))?(?: dmemwalk=([01]))?(?: memself=([01]))?(?: memproj=([01]))?(?: linger=([01]))?(?: route=([01]))?(?: attach=([01]))?(?: bind=([01]))?(?: prepare=([01]))?(?: noreap=([01]))?(?: ramtest=([01]))?(?: blkprobe=([01]))?(?: drv=({_DRV}))? digest=({_HEX})\n\Z')
+_CORE = re.compile(rf'\Amode=core stage=(none|[0-6])(?: (?:mib|rung)=(\d{{1,4}}))?(?: keep=([01]))?(?: memsurvey=([01]))?(?: dmemwalk=([01]))?(?: memself=([01]))?(?: memproj=([01]))?(?: linger=([01]))?(?: route=([01]))?(?: attach=([01]))?(?: bind=([01]))?(?: prepare=([01]))?(?: noreap=([01]))?(?: ramtest=([01]))?(?: blkprobe=([01]))?(?: drv=({_DRV}))?(?: cpus=(all|game))? digest=({_HEX})\n\Z')
 
 
 def _drv_checked(text):
@@ -54,14 +54,18 @@ def spec_to_text(spec, digest_hex):
         if not 1 <= int(call) <= 0x39b or int(op) > 0xffff or int(buf) > 4096 or (init and (len(init) % 2 or len(init) // 2 > min(64, int(buf)))):
             raise ValueError(f'bad sys spec {spec!r}: sys:<call 1..923>:<op 0..65535>:<buffer bytes 0..4096>[:<init hex, <= 64 bytes and <= buffer>]')
         return f'mode=sys call={int(call)} op={int(op)} buf={int(buf)}' + (f' init={init}' if init else '') + f' digest={digest_hex}\n'
-    match = re.fullmatch(r'core:(none|[0-6])(?::(?:mib|rung)=(\d{1,4}))?(?::keep=([01]))?(?::memsurvey=([01]))?(?::dmemwalk=([01]))?(?::memself=([01]))?(?::memproj=([01]))?(?::linger=([01]))?(?::route=([01]))?(?::attach=([01]))?(?::bind=([01]))?(?::prepare=([01]))?(?::noreap=([01]))?(?::ramtest=([01]))?(?::blkprobe=([01]))?(?::drv=(' + _DRV + '))?', spec or '')
-    if not match or (match.group(1) == 'none' and any(match.group(i) for i in (2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16))) or (match.group(2) and int(match.group(2)) > 4095):
+    match = re.fullmatch(r'core:(none|[0-6])(?::(?:mib|rung)=(\d{1,4}))?(?::keep=([01]))?(?::memsurvey=([01]))?(?::dmemwalk=([01]))?(?::memself=([01]))?(?::memproj=([01]))?(?::linger=([01]))?(?::route=([01]))?(?::attach=([01]))?(?::bind=([01]))?(?::prepare=([01]))?(?::noreap=([01]))?(?::ramtest=([01]))?(?::blkprobe=([01]))?(?::drv=(' + _DRV + '))?(?::cpus=(all|game))?', spec or '')
+    if not match or (match.group(1) == 'none' and any(match.groups()[1:])) or (match.group(2) and int(match.group(2)) > 4095):
         raise ValueError(f'unknown session spec {spec!r}: use iface, core:0..core:5[:mib=<n>][:keep=<0|1>] or core:none')
     key = 'rung' if 'rung=' in (spec or '') else 'mib'
     if key == 'rung' and match.group(1) != '6':
         raise ValueError(f'rung= is a stage 6 option: {spec!r}')
+    if match.group(17) and match.group(1) not in ('3', '4'):
+        raise ValueError(f'cpus= is a stage 3/4 option: {spec!r}')
     options = (f' {key}={match.group(2)}' if match.group(2) else '') + (f' keep={match.group(3)}' if match.group(3) else '') + \
         (f' memsurvey={match.group(4)}' if match.group(4) else '') + (f' dmemwalk={match.group(5)}' if match.group(5) else '') + (f' memself={match.group(6)}' if match.group(6) else '') + (f' memproj={match.group(7)}' if match.group(7) else '') + (f' linger={match.group(8)}' if match.group(8) else '') + (f' route={match.group(9)}' if match.group(9) else '') + (f' attach={match.group(10)}' if match.group(10) else '') + (f' bind={match.group(11)}' if match.group(11) else '') + (f' prepare={match.group(12)}' if match.group(12) else '') + (f' noreap={match.group(13)}' if match.group(13) else '') + (f' ramtest={match.group(14)}' if match.group(14) else '') + (f' blkprobe={match.group(15)}' if match.group(15) else '') + (f' drv={_drv_text(match.group(16))}' if match.group(16) else '')
+    if match.group(17):
+        options += f' cpus={match.group(17)}'
     return f'mode=core stage={match.group(1)}{options} digest={digest_hex}\n'
 
 
@@ -85,5 +89,7 @@ def parse(text):
     if match:
         if ' rung=' in text and match.group(1) != '6':
             raise ValueError('bad session config')
-        return {'mode': 'core', 'stage': match.group(1), 'mib': match.group(2), 'keep': match.group(3), 'memsurvey': match.group(4), 'dmemwalk': match.group(5), 'memself': match.group(6), 'memproj': match.group(7), 'linger': match.group(8), 'route': match.group(9), 'attach': match.group(10), 'bind': match.group(11), 'prepare': match.group(12), 'noreap': match.group(13), 'ramtest': match.group(14), 'blkprobe': match.group(15), 'drv': _drv_checked(match.group(16)), 'digest': match.group(17)}
+        if match.group(17) and match.group(1) not in ('3', '4'):
+            raise ValueError('bad session config')
+        return {'mode': 'core', 'stage': match.group(1), 'mib': match.group(2), 'keep': match.group(3), 'memsurvey': match.group(4), 'dmemwalk': match.group(5), 'memself': match.group(6), 'memproj': match.group(7), 'linger': match.group(8), 'route': match.group(9), 'attach': match.group(10), 'bind': match.group(11), 'prepare': match.group(12), 'noreap': match.group(13), 'ramtest': match.group(14), 'blkprobe': match.group(15), 'drv': _drv_checked(match.group(16)), 'cpus': match.group(17), 'digest': match.group(18)}
     raise ValueError('bad session config')

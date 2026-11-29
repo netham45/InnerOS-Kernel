@@ -71,6 +71,8 @@ def main() -> int:
             cmd.add_argument("--tier", choices=("14", "11", "11.0", "14d", "11d", "14m"), required=True)
             cmd.add_argument("--cpu-model", type=cpu_model, default="host",
                              help="QEMU CPU model and optional properties (default: host)")
+            cmd.add_argument("--smp", type=int, choices=range(1, 9), default=2, metavar="N",
+                             help="FreeBSD VM vCPUs, 1..8 (default: 2)")
             cmd.add_argument("--mem-mib", type=mem_mib, default=4096,
                              help="guest RAM in MiB, a multiple of 256 in 1024..16384 (default 4096); above the default kvmhost's free RAM is checked first and the run is refused if it does not fit")
             cmd.add_argument("--forward", dest="forwards", action="append",

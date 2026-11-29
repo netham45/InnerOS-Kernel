@@ -1,8 +1,8 @@
 config LKL
 	def_bool y
-	depends on !SMP && (!COREDUMP || LKL_HOST_FREEBSD_KERNEL) && !USER_RETURN_NOTIFIER
+	depends on (!SMP || LKL_SMP) && (!COREDUMP || LKL_HOST_FREEBSD_KERNEL) && !USER_RETURN_NOTIFIER
 	select ARCH_THREAD_STACK_ALLOCATOR
-	select GENERIC_ATOMIC64
+	select GENERIC_ATOMIC64 if !LKL_SMP
 	select GENERIC_HWEIGHT
 	select FLATMEM
 	select HAVE_PAGE_SIZE_4KB
@@ -13,7 +13,7 @@ config LKL
 	select CLOCKSOURCE_VALIDATE_LAST_CYCLE
 	select GENERIC_CPU_DEVICES
 	select NO_HZ_IDLE
-	select NO_PREEMPT
+	select ARCH_NO_PREEMPT
 	select ARCH_WANT_FRAME_POINTERS
 	select GENERIC_STRNCPY_FROM_USER
 	select GENERIC_STRNLEN_USER
@@ -28,6 +28,26 @@ config LKL
 	select GENERIC_VDSO_TIME_NS
 	select GENERIC_TIME_VSYSCALL
 	select ARCH_HAS_VDSO_DATA
+
+config LKL_SMP
+	bool "SMP support for LKL"
+	depends on LKL_HOST_FREEBSD_KERNEL
+	default n
+	select SMP
+	select GENERIC_SMP_IDLE_THREAD
+	select ARCH_USE_QUEUED_RWLOCKS
+	help
+	  Allow multiple Linux CPUs to run on host threads. The number of
+	  CPUs brought online is set by the lkl_ncpus= boot parameter.
+
+config SMP
+	bool
+
+config NR_CPUS
+	int "Maximum number of CPUs"
+	depends on LKL_SMP
+	range 1 16
+	default 16
 
 config LKL_HOST_FREEBSD_KERNEL
 	bool "Kernel-resident FreeBSD host"

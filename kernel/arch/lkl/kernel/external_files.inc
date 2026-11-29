@@ -15,7 +15,11 @@ static int external_file_enter_common(bool completing_mapping, bool *cpu_acquire
 	if (cpu_acquired)
 		*cpu_acquired = !borrowed;
 	if (!borrowed) {
+#ifdef CONFIG_LKL_SMP
+		ret = lkl_external_syscall_cpu_get();
+#else
 		ret = lkl_cpu_get();
+#endif
 		if (ret < 0)
 			return ret;
 	}
@@ -27,7 +31,11 @@ static int external_file_enter_common(bool completing_mapping, bool *cpu_acquire
 		return error;
 	}
 	binding = current_binding();
+#ifdef CONFIG_LKL_SMP
+	if (READ_ONCE(external_mode) &&
+#else
 	if (external_mode &&
+#endif
 	    (!binding || !binding->external ||
 	     (binding->external->state != LKL_EXT_LIVE &&
 	      binding->external->state != LKL_EXT_INIT &&
@@ -51,12 +59,31 @@ static void external_file_leave(void)
 	lkl_cpu_put();
 }
 
+#ifdef CONFIG_LKL_SMP
+#define external_file_index_lock() xa_lock(&external_file_refs)
+#define external_file_index_unlock() xa_unlock(&external_file_refs)
+#endif
+
 static struct lkl_external_file_ref *find_external_file(u64 id)
 {
 	if (!id || id > U32_MAX)
 		return NULL;
 	return xa_load(&external_file_refs, (unsigned long)id);
 }
+
+#ifdef CONFIG_LKL_SMP
+static struct lkl_external_file_ref *external_file_get_ref(u64 id)
+{
+	struct lkl_external_file_ref *ref;
+
+	external_file_index_lock();
+	ref = find_external_file(id);
+	if (ref)
+		refcount_inc(&ref->users);
+	external_file_index_unlock();
+	return ref;
+}
+#endif
 
 static int external_file_info(struct file *file,
 			      struct lkl_external_file_info *info)
@@ -123,6 +150,9 @@ static int install_external_file(struct file *file, bool executable,
 	if (!reference)
 		return -ENOMEM;
 	reference->references = 1;
+#ifdef CONFIG_LKL_SMP
+	refcount_set(&reference->users, 1);
+#endif
 	reference->file = file;
 	reference->executable = executable;
 	ret = xa_alloc_cyclic(&external_file_refs, &allocated, reference,
@@ -149,6 +179,24 @@ static void external_file_put(struct file *file)
 	task_work_run();
 	flush_delayed_fput();
 }
+
+#ifdef CONFIG_LKL_SMP
+static void external_file_destroy_ref(struct lkl_external_file_ref *ref)
+{
+	struct file *file = ref->file;
+
+	if (ref->executable)
+		allow_write_access(file);
+	kfree(ref);
+	external_file_put(file);
+}
+
+static void external_file_put_ref(struct lkl_external_file_ref *ref)
+{
+	if (ref && refcount_dec_and_test(&ref->users))
+		external_file_destroy_ref(ref);
+}
+#endif
 
 /*
  * A blocking read of a console file (stdin ring) sleeps here instead of returning EAGAIN.  The core raises the console irq
@@ -404,6 +452,9 @@ int lkl_external_file_retain(u64 id)
 	ret = external_file_enter();
 	if (ret)
 		return ret;
+#ifdef CONFIG_LKL_SMP
+	external_file_index_lock();
+#endif
 	reference = find_external_file(id);
 	if (!reference)
 		ret = -EBADF;
@@ -413,6 +464,9 @@ int lkl_external_file_retain(u64 id)
 		reference->references++;
 		ret = 0;
 	}
+#ifdef CONFIG_LKL_SMP
+	external_file_index_unlock();
+#endif
 	external_file_leave();
 	return ret;
 }
@@ -429,13 +483,20 @@ s64 lkl_external_file_pread(u64 id, u64 offset, void *buffer, size_t count)
 	ret = external_file_enter();
 	if (ret)
 		return ret;
+#ifdef CONFIG_LKL_SMP
+	reference = external_file_get_ref(id);
+#else
 	reference = find_external_file(id);
+#endif
 	if (!reference) {
 		ret = -EBADF;
 		goto out;
 	}
 	position = offset;
 	ret = kernel_read(reference->file, buffer, count, &position);
+#ifdef CONFIG_LKL_SMP
+	external_file_put_ref(reference);
+#endif
 out:
 	external_file_leave();
 	return ret;
@@ -522,6 +583,25 @@ out:
 static int external_file_release_locked(u64 id)
 {
 	struct lkl_external_file_ref *reference;
+#ifdef CONFIG_LKL_SMP
+	int ret;
+
+	external_file_index_lock();
+	reference = find_external_file(id);
+	if (!reference) {
+		ret = -EBADF;
+		goto unlock;
+	}
+	if (--reference->references == 0) {
+		__xa_erase(&external_file_refs, (unsigned long)id);
+		external_file_index_unlock();
+		external_file_put_ref(reference);
+		return 0;
+	}
+	ret = 0;
+unlock:
+	external_file_index_unlock();
+#else
 	struct file *file = NULL;
 	int ret;
 
@@ -541,6 +621,7 @@ static int external_file_release_locked(u64 id)
 	if (file)
 		external_file_put(file);
 out:
+#endif
 	return ret;
 }
 
@@ -555,14 +636,89 @@ int lkl_external_file_release(u64 id)
 	return ret;
 }
 
+#ifdef CONFIG_LKL_SMP
+struct task_struct *lkl_host_bound_task(void)
+{
+	struct lkl_task_binding *binding = current_binding();
+	struct task_struct *task = binding ? binding->task : NULL;
+
+	return task && !READ_ONCE(task->exit_state) ? task : NULL;
+}
+
+bool lkl_host_is_control_task(const struct task_struct *task)
+{
+	return task && task == READ_ONCE(control_host);
+}
+
+bool lkl_host_control_owned(void)
+{
+	lkl_thread_t owner = READ_ONCE(control_host_owner);
+
+	return owner && owner == lkl_ops->thread_self();
+}
+
+int lkl_host_control_lock(bool nowait, struct task_struct **task)
+{
+	*task = NULL;
+	if (!smp_load_acquire(&external_mode) || lkl_host_bound_task() ||
+	    lkl_host_control_owned())
+		return 0;
+
+	if (nowait) {
+		if (!lkl_smp_ops.mutex_trylock(control_host_lock))
+			return -EBUSY;
+	} else {
+		lkl_ops->mutex_lock(control_host_lock);
+	}
+	WRITE_ONCE(control_host_owner, lkl_ops->thread_self());
+	*task = READ_ONCE(control_host);
+	return 0;
+}
+
+void lkl_host_control_unlock(void)
+{
+	WRITE_ONCE(control_host_owner, 0);
+	lkl_ops->mutex_unlock(control_host_lock);
+}
+
+int lkl_host_control_begin(void)
+{
+	struct task_struct *task = lkl_host_bound_task();
+	int ret;
+
+	if (!task && !smp_load_acquire(&external_mode))
+		return -ENODEV;
+	ret = external_cpu_get();
+
+	if (ret < 0)
+		return ret;
+	/* A nested get does not perform the outer entry's private bind. */
+	if (task && current != task)
+		switch_to_host_task(task);
+	return 0;
+}
+
+void lkl_host_control_end(void)
+{
+	/* Outermost put releases the automatic control reservation, if any. */
+	lkl_cpu_put();
+}
+#endif
+
 /*
  * Release from the native management thread (the halt host, which has no external task binding): the owner's pre-halt hook has to
  * drop the service's pin on the original root before PID 1's PREPARE_HALT, which refuses while any external file reference is held.
  */
 int lkl_external_file_release_halt(u64 id)
 {
+#ifdef CONFIG_LKL_SMP
+	int ret;
+
+	ret = lkl_cpu_get();
+#else
 	int ret = lkl_cpu_get();
 
+#endif
 	if (ret < 0)
 		return ret;
 	if (!current_binding() || current_binding()->task != halt_host) {
@@ -584,7 +740,11 @@ int lkl_external_file_chdir(u64 id)
 	ret = external_file_enter();
 	if (ret)
 		return ret;
+#ifdef CONFIG_LKL_SMP
+	reference = external_file_get_ref(id);
+#else
 	reference = find_external_file(id);
+#endif
 	if (!reference) {
 		ret = -EBADF;
 		goto out;
@@ -598,6 +758,9 @@ int lkl_external_file_chdir(u64 id)
 	if (!ret)
 		set_fs_pwd(current->fs, &file->f_path);
 out:
+#ifdef CONFIG_LKL_SMP
+	external_file_put_ref(reference);
+#endif
 	external_file_leave();
 	return ret;
 }

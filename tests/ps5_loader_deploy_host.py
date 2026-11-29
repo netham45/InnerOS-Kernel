@@ -647,6 +647,7 @@ class SessionHost(unittest.TestCase):
             '-o', str(binary), str(ROOT / 'tests/ps5_loader_session_cli.c'))
         digest = hashlib.sha256(b'x').hexdigest()
         valid = [loader_session.spec_to_text(s, digest) for s in ('iface', 'core:0', 'core:1', 'core:2', 'core:4:mib=64', 'core:5:mib=4095:bind=1:prepare=1', 'core:4:mib=64:noreap=1', 'core:3:mib=64:memproj=1:ramtest=1', 'core:2:blkprobe=1', 'core:6:rung=100', 'core:none', 'core:3:mib=64:memproj=1:linger=1:route=1:attach=1',
+                                                    'core:3:mib=512:keep=1:cpus=all', 'core:4:cpus=game',
                                                     'sys:210:4:32', 'sys:210:4:32:20000000', 'sys:923:65535:4096',
                                                     'core:2:attach=1:drv=210.4.32.20000000/210.12.56.38000000', 'core:2:drv=1.0.0', 'core:3:drv=210.4.4.01020304/20.0.8/210.15.0/923.65535.4096')]
         samples = list(valid)
@@ -659,6 +660,9 @@ class SessionHost(unittest.TestCase):
                     '', '\n', 'mode=hello digest=' + digest + '\n', 'mode=core stage=7 digest=' + digest + '\n',
                     'mode=core stage=-1 digest=' + digest + '\n', 'mode=core stage=1 digest=' + digest.upper() + '\n',
                     'mode=iface digest=' + digest + 'ab\n', 'a' * 300 + '\n']
+        samples += [f'mode=core stage={stage} cpus={cpus} digest={digest}\n'
+                    for stage, cpus in ((2, 'all'), (5, 'game'), (3, '13'), (3, 'ALL'), (4, ''))]
+        samples += [f'mode=core stage=3 ncpus=4 digest={digest}\n']
         for text in samples:
             c = subprocess.run([str(binary)], input=text.encode('latin-1', 'replace'), capture_output=True, check=True)
             c_out = c.stdout.decode().strip()

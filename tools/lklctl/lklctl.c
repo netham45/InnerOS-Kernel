@@ -38,7 +38,8 @@ static volatile sig_atomic_t stopping;
 static void usage(void)
 {
     fprintf(stderr, "usage: lklctl {init|state|status|halt|reset|k0}\n"
-        "       lklctl boot [--iso INSTALLER.iso] [--ram-mib N [--ram-min-mib M]] [--cmdline TEXT] [--init PATH] [--init-arg A]... [--init-env K=V]... [--mount-root [--early-mounts]] [--root-disk N] [--root-part N] [--root-opts DATA] [--root-fstype T] [--mount DISK:FSTYPE:/DIR[:ro,nosuid,nodev,noexec,mkdir,part=N]]... [--xmount \"FLAGS|SOURCE|FSTYPE|/PATH[|OPTIONS]\"]... [--newroot /DIR] [--disk-ro IMAGE] [--disk-rw IMAGE] [--netdev [--net-address A.B.C.D]] [--gpu DIR NAME [--gpu-contexts N] [--gpu-region-mib N] [--gpu-require-server] [--gpu-virgl] [--gpu-scanout WxH[@HZ] [--gpu-scanout-crc] [--gpu-display DIR NAME]]] [--snd DIR NAME [--snd-require-server]] [--no-oracle] [--perf] [--one-host-cpu[=N]] [--trace] [--alloc-audit] [--fastcall] [--fastfutex] [--fastident] [--lease-watchdog-ms N] [--forward tcp|udp:HOSTPORT:GUESTPORT[:ADDR]]...\n"
+        "       lklctl boot [--iso INSTALLER.iso] [--ram-mib N [--ram-min-mib M]] [--ncpus N] [--cmdline TEXT] [--init PATH] [--init-arg A]... [--init-env K=V]... [--mount-root [--early-mounts]] [--root-disk N] [--root-part N] [--root-opts DATA] [--root-fstype T] [--mount DISK:FSTYPE:/DIR[:ro,nosuid,nodev,noexec,mkdir,part=N]]... [--xmount \"FLAGS|SOURCE|FSTYPE|/PATH[|OPTIONS]\"]... [--newroot /DIR] [--disk-ro IMAGE] [--disk-rw IMAGE] [--netdev [--net-address A.B.C.D]] [--gpu DIR NAME [--gpu-contexts N] [--gpu-region-mib N] [--gpu-require-server] [--gpu-virgl] [--gpu-scanout WxH[@HZ] [--gpu-scanout-crc] [--gpu-display DIR NAME]]] [--snd DIR NAME [--snd-require-server]] [--no-oracle] [--perf] [--one-host-cpu[=N]] [--trace] [--alloc-audit] [--fastcall] [--fastfutex] [--fastident] [--lease-watchdog-ms N] [--forward tcp|udp:HOSTPORT:GUESTPORT[:ADDR]]...\n"
+        "       --disk-swap and --disk-grow flag the preceding disk; swap needs a writable dedicated disk, and grow needs a writable ext4 root disk.\n"
         "       lklctl spawn [--console] PATH [ARG ...]\n"
         "       lklctl wait [--nohang] PID\n"
         "       lklctl console {read-out|read-err|write-in TEXT [--hup|--tty]|hup-in|winsize ROWS COLS [XPIXEL YPIXEL]}\n"
@@ -49,7 +50,7 @@ static void usage(void)
         "       lklctl logs [--follow] [--tail] [--poll-us 100..1000000] [--output FILE] (tail starts at current ring head; default reads from zero and polls at 100ms)\n"
         "       lklctl trace [--from SEQ]        (JSONL of the syscall/process trace ring; BOOT needs --trace)\n"
         "       lklctl status                    (read-only lifecycle counters: kthreads, armed callouts/upcalls, threads in the blob, wired memory)\n"
-        "       lklctl snapshot {cpu|irq-timer|ext-user|census|core|tasks|net|lease|perf|build} [--threads] [FILE]\n"
+        "       lklctl snapshot {cpu|irq-timer|ext-user|census|core|tasks|net|lease|perf|build} [--threads|--cpus] [FILE]\n"
         "       lklctl test-vfs {read|write} PATH [DATA]\n"
         "       lklctl test-fault {bug|null|gp}\n"
         "       lklctl test-stack\n"
@@ -257,6 +258,20 @@ static int boot(int argc, char **argv)
 #ifdef LKL_BOOT_F_MOUNT_ROOT
         if (!strcmp(option, "--mount-root")) { a.flags |= LKL_BOOT_F_MOUNT_ROOT; continue; }
 #endif
+#ifdef LKL_BOOT_F_DISK_SWAP
+        if (!strcmp(option, "--disk-swap")) {
+            if (!a.ndisks) usage();
+            a.disks[a.ndisks - 1].flags |= LKL_BOOT_F_DISK_SWAP;
+            continue;
+        }
+#endif
+#ifdef LKL_BOOT_F_DISK_GROW
+        if (!strcmp(option, "--disk-grow")) {
+            if (!a.ndisks) usage();
+            a.disks[a.ndisks - 1].flags |= LKL_BOOT_F_DISK_GROW;
+            continue;
+        }
+#endif
         if (++n >= argc) usage();
         if (!strcmp(option, "--ram-mib")) {
             unsigned long long mb = number(argv[n]);
@@ -268,6 +283,13 @@ static int boot(int argc, char **argv)
             ram_min = mb << 20;
         } else if (!strcmp(option, "--cmdline")) a.cmdline = argv[n];
         else if (!strcmp(option, "--iso")) iso = argv[n];
+#ifdef LKL_BOOT_MAX_CPUS
+        else if (!strcmp(option, "--ncpus")) {
+            unsigned long long ncpus = number(argv[n]);
+            if (ncpus < 1 || ncpus > LKL_BOOT_MAX_CPUS) usage();
+            a.ncpus = (lkl_u32)ncpus;
+        }
+#endif
 #ifdef LKL_BOOT_NETDEV_IPV4
         else if (!strcmp(option, "--net-address")) {         /* the guest's eth0 IPv4 address (IP_PKTINFO of wildcard sockets) */
             unsigned o0, o1, o2, o3; char tail;
@@ -738,14 +760,15 @@ static int snapshot(int argc, char **argv)
 {
     struct lkl_ctl_snapshot_args a = { .size = sizeof(a), .buf_len = 65536 };
     FILE *out = stdout;
-    int status = 1, threads = 0;
-    /* `--threads` (core only): also print the host thread table (wait channel of every thread), read from the log ring. */
-    for (int i = 1; i < argc; i++)
-        if (!strcmp(argv[i], "--threads")) {
-            threads = 1;
-            for (int j = i; j + 1 < argc; j++) argv[j] = argv[j + 1];
-            argc--; i--;
-        }
+    int status = 1, threads = 0, cpus = 0;
+    /* --threads (core only) writes a host thread table; --cpus (lease only) requests the per-token ABI. */
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--threads")) threads = 1;
+        else if (!strcmp(argv[i], "--cpus")) cpus = 1;
+        else continue;
+        for (int j = i; j + 1 < argc; j++) argv[j] = argv[j + 1];
+        argc--; i--;
+    }
     if (argc < 1 || argc > 2) usage();
     if (!strcmp(argv[0], "cpu")) a.kind = LKL_SNAP_CPU_ACCT;
 #ifdef LKL_SNAP_IRQ_TIMER_VERSION
@@ -782,6 +805,18 @@ static int snapshot(int argc, char **argv)
 #else
     if (threads) { fprintf(stderr, "--threads unavailable in this frozen ABI bundle\n"); return 1; }
 #endif
+    if (cpus) {
+#ifdef LKL_SNAPF_LEASE_CPUS
+        if (a.kind != LKL_SNAP_LEASE) usage();
+        a.reserved[0] = LKL_SNAPF_LEASE_CPUS;
+#ifdef LKL_SNAPF_LEASE_EXT_CPUS
+        a.reserved[0] |= LKL_SNAPF_LEASE_EXT_CPUS;
+#endif
+#else
+        fprintf(stderr, "--cpus unavailable in this frozen ABI bundle\n");
+        return 1;
+#endif
+    }
     a.buf = malloc(a.buf_len);
     if (!a.buf) { perror("snapshot malloc"); return 1; }
     for (;;) {
@@ -794,6 +829,16 @@ static int snapshot(int argc, char **argv)
         if (!next) { perror("snapshot realloc"); goto out; }
         a.buf = next; a.buf_len = a.out_len;
     }
+#ifdef LKL_SNAPF_LEASE_CPUS
+    if (cpus) {
+        const struct lkl_snap_lease *lease = a.buf;
+
+        if (a.out_len < offsetof(struct lkl_snap_lease, ncpus) || lease->version != LKL_SNAP_LEASE_VERSION) {
+            fprintf(stderr, "the core does not support snapshot lease --cpus\n");
+            goto out;
+        }
+    }
+#endif
     if (argc == 2 && !(out = fopen(argv[1], "wb"))) { perror(argv[1]); goto out; }
 #ifdef LKL_SNAP_TASK_F_THREAD
     if (a.kind == LKL_SNAP_CORE || a.kind == LKL_SNAP_TASKS

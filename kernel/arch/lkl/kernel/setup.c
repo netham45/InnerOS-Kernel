@@ -17,6 +17,9 @@
 #include <asm/cpu.h>
 #include <linux/screen_info.h>
 #include <linux/initrd.h>
+#ifdef CONFIG_LKL_SMP
+#include <asm/smp.h>
+#endif
 
 #ifdef CONFIG_BLK_DEV_INITRD
 static bool lkl_boot_initrd_present;
@@ -57,6 +60,11 @@ static char cmd_line[COMMAND_LINE_SIZE];
 static void *init_sem;
 static int init_ret;
 static int is_running;
+#ifdef CONFIG_LKL_SMP
+static lkl_thread_t boot_caller_tid;
+static struct thread_info *boot_caller_ti;
+static bool boot_shutdown;
+#endif
 void (*pm_power_off)(void) = NULL;
 static unsigned long mem_size = 64 * 1024 * 1024;
 
@@ -108,13 +116,26 @@ void __init setup_arch(char **cl)
 	*cl = cmd_line;
 	panic_blink = lkl_panic_blink;
 	parse_early_param();
+#ifdef CONFIG_LKL_SMP
+	lkl_cpu_finalize_count();
+#endif
 	bootmem_init(mem_size);
 	lkl_seed_random();
 }
 
 static void __init lkl_kernel_start(void *arg)
 {
+#ifdef CONFIG_LKL_SMP
+	init_ret = lkl_cpu_boot_get(0);
+	if (init_ret) {
+		lkl_ops->sem_free(current_thread_info()->sched_sem);
+		lkl_ops->sem_up(init_sem);
+		lkl_ops->thread_exit();
+		unreachable();
+	}
+#else
 	lkl_cpu_get();
+#endif
 	/* The boot hold runs the kernel's own init, not an external task. */
 	lkl_cpu_acct_hint(LKL_CPU_ACCT_HOLD_KTHREAD);
 	start_kernel();
@@ -153,12 +174,36 @@ static inline __init void cmd_line_append(const char *fmt, ...)
 	va_end(ap);
 }
 
+#ifdef CONFIG_LKL_SMP
+/* All token holders have stopped before we touch their host stacks. */
+static void lkl_smp_teardown(void)
+{
+	unsigned int cpu;
+
+	lkl_cpu_wait_shutdown();
+	/*
+	 * No token holder can program a timer now. Drain host callbacks before
+	 * retiring idle hosts; a previously queued expiry is ignored by
+	 * lkl_clockevent_run() while the shutdown gate is closed.
+	 */
+	for (cpu = 0; cpu < lkl_ncpus(); cpu++)
+		lkl_clockevent_free_cpu(cpu);
+	syscalls_cleanup();
+	threads_cleanup();
+	free_mem();
+}
+#endif
+
 int __init lkl_start_kernel(const char *fmt, ...)
 {
 	int ret;
 	lkl_thread_t boot_tid;
 	va_list ap;
 
+#ifdef CONFIG_LKL_SMP
+	if (!lkl_smp_ops.thread_cur_slot)
+		return -EOPNOTSUPP;
+#endif
 	cmd_line_append("%s ", CONFIG_BUILTIN_CMDLINE);
 
 	va_start(ap, fmt);
@@ -175,30 +220,65 @@ int __init lkl_start_kernel(const char *fmt, ...)
 	if (!init_sem)
 		return -ENOMEM;
 
-	ret = lkl_cpu_init();
+#ifdef CONFIG_LKL_SMP
+	ret = lkl_clockevent_alloc_cpu(0);
 	if (ret)
 		goto out_free_init_sem;
+#endif
+	ret = lkl_cpu_init();
+	if (ret) {
+#ifdef CONFIG_LKL_SMP
+		lkl_clockevent_free_cpu(0);
+#endif
+		goto out_free_init_sem;
+	}
 
 
+#ifdef CONFIG_LKL_SMP
+	boot_caller_tid = lkl_ops->thread_self();
+#endif
 	boot_tid = lkl_ops->thread_create(lkl_run_kernel, NULL);
 	if (!boot_tid) {
 		ret = -ENOMEM;
+#ifdef CONFIG_LKL_SMP
+		lkl_cpu_abort_init();
+		lkl_clockevent_free_cpu(0);
+#endif
 		goto out_free_init_sem;
 	}
 
 	lkl_ops->sem_down(init_sem);
 	if (init_ret) {
 		ret = init_ret;
+#ifdef CONFIG_LKL_SMP
+		if (boot_shutdown) {
+			lkl_thread_set_current(boot_caller_ti);
+			lkl_cpu_put();
+			lkl_smp_teardown();
+		} else {
+			lkl_ops->thread_join(boot_tid);
+			lkl_cpu_abort_init();
+			lkl_clockevent_free_cpu(0);
+		}
+#endif
 		goto out_join_boot;
 	}
+#ifdef CONFIG_LKL_SMP
+	lkl_thread_set_current(boot_caller_ti);
+#else
 	current_thread_info()->tid = lkl_ops->thread_self();
 	lkl_cpu_change_owner(current_thread_info()->tid);
+#endif
 
 	lkl_cpu_put();
 
 	is_running = 1;
 
+#ifdef CONFIG_LKL_SMP
+	ret = lkl_smp_boot_status();
+#else
 	ret = 0;
+#endif
 out_join_boot:
 	lkl_ops->sem_free(init_sem);
 
@@ -267,6 +347,9 @@ long lkl_sys_halt(void)
 
 	is_running = false;
 
+#ifdef CONFIG_LKL_SMP
+	lkl_smp_teardown();
+#else
 	lkl_cpu_wait_shutdown();
 
 	syscalls_cleanup();
@@ -274,6 +357,7 @@ long lkl_sys_halt(void)
 	/* Shutdown the clockevents source. */
 	tick_suspend_local();
 	free_mem();
+#endif
 
 	return 0;
 }
@@ -308,7 +392,26 @@ static int lkl_run_init(struct linux_binprm *bprm)
 
 	init_pid_ns.child_reaper = 0;
 
+#ifdef CONFIG_LKL_SMP
+	ret = syscalls_init();
+	if (ret) {
+		/*
+		 * No CPU0 carrier can return this token. Close admission
+		 * now; give the host caller the boot task's token so it can
+		 * retire the hold and join every actual kernel runner.
+		 */
+		lkl_cpu_shutdown();
+		boot_shutdown = true;
+		init_ret = ret;
+		/* The rendezvous below transfers the token even on this failure. */
+	}
+	/* The outgoing holder transfers the boot task before waking its new carrier. */
+	boot_caller_ti = current_thread_info();
+	WRITE_ONCE(boot_caller_ti->tid, boot_caller_tid);
+	lkl_cpu_change_owner(boot_caller_tid);
+#else
 	syscalls_init();
+#endif
 
 
 

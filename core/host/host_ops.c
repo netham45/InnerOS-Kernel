@@ -107,6 +107,63 @@ ft_op_munmap(void *addr, unsigned long size)
     return r;
 }
 
+#ifdef LKL_SMP
+#if LKL_TARGET_SMP_SPIN_SLEEP
+static unsigned long long spin_waits, spin_unsafe, spin_max_tsc;
+
+void
+lkl_target_spin_wait_stats(unsigned long long *waits, unsigned long long *unsafe,
+                           unsigned long long *max_tsc)
+{
+    *waits = __atomic_load_n(&spin_waits, __ATOMIC_RELAXED);
+    *unsafe = __atomic_load_n(&spin_unsafe, __ATOMIC_RELAXED);
+    *max_tsc = __atomic_load_n(&spin_max_tsc, __ATOMIC_RELAXED);
+}
+#endif
+
+static void
+host_op_thread_yield(void)
+{
+#if LKL_TARGET_SMP_SPIN_SLEEP
+    unsigned long long start, elapsed, max;
+
+    /* Sony FIFO does not time-slice, and even a tail requeue can pick us
+     * again ahead of a worse-priority owner. Sleep on a private channel for
+     * 1 ms at priority zero (no lending, no PCATCH). Linux IRQ state is
+     * virtual, but never sleep with a native spin lock or critical pin. */
+    if (!HK(thread_unwind_safe) || !HK(thread_unwind_safe)()) {
+        __atomic_add_fetch(&spin_unsafe, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    start = __builtin_ia32_rdtsc();
+    (void)HK(_sleep)(&start, NULL, 0, "lklsmp", 4294967ll, 0, 0);
+    elapsed = __builtin_ia32_rdtsc() - start;
+    __atomic_add_fetch(&spin_waits, 1, __ATOMIC_RELAXED);
+    max = __atomic_load_n(&spin_max_tsc, __ATOMIC_RELAXED);
+    while (elapsed > max && !__atomic_compare_exchange_n(&spin_max_tsc, &max, elapsed, 1,
+                                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        ;
+#else
+    /* FreeBSD PRI_USER is -2; yield without leaving the Linux CPU lease. */
+    HK(kern_yield)(-2);
+#endif
+}
+
+int
+lkl_host_register_smp_ops(void)
+{
+    static const struct lkl_smp_host_operations ops = {
+        .version = LKL_SMP_HOST_OPS_VERSION,
+        .thread_cur_slot = host_op_thread_cur_slot,
+        .mutex_trylock = host_op_mutex_trylock,
+        .sem_down_cleanup = host_op_sem_down_cleanup,
+        .thread_yield = host_op_thread_yield,
+    };
+
+    return lkl_register_smp_host_ops(&ops, sizeof(ops));
+}
+#endif
+
 struct lkl_host_operations lkl_core_host_ops = {
 #if LKL_CORE_TEST
     .sched_profile_event = host_op_sched_profile_event,

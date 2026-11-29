@@ -89,7 +89,8 @@ def capture_fixture_crash(q, console):
         with image.open('xb') as output:
             copied = subprocess.run(ssh, stdout=output, stderr=subprocess.PIPE, timeout=300, check=False)
         result = dict(image_copy_exit_status=copied.returncode, image_copy_stderr=copied.stderr.decode(errors='replace'),
-                      image_bytes=image.stat().st_size, dmesg_segfault_lines=lines)
+                      image_bytes=image.stat().st_size, dmesg_segfault_lines=lines,
+                      ncpus=getattr(q.args, 'ncpus', None))
         if copied.returncode == 0:
             extracted = subprocess.run(['debugfs', '-R', f'rdump /crash {directory}', str(image)],
                                        capture_output=True, text=True, timeout=120, check=False)
@@ -323,7 +324,8 @@ def up_args_for(slot):
 
 def main():
     if len(sys.argv) < 2 or sys.argv[1] not in GATES:
-        sys.exit('usage: core-k5.py {%s} [harness options: --slot N --tier 11|11.0|14 --blob ... --output ...]' % '|'.join(GATES))
+        sys.exit('usage: core-k5.py {%s} [harness options: --slot N --smp N --tier 11|11.0|14 '
+                 '--blob ... --ncpus N --output ...]' % '|'.join(GATES))
     gate = sys.argv.pop(1)
     options = sys.argv[1:]
 

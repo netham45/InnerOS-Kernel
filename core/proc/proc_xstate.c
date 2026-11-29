@@ -178,25 +178,39 @@ cpu_host_cpu(void)
     return lkl_vec_host_vcpu(lkl_host_curthread());
 }
 
+static unsigned long
+cpu_owner_tid(unsigned long owner)
+{
+    return owner ? FLD32((void *)owner, VK->thread_td_tid) : 0;
+}
+
 static int
 cpu_set_affinity(unsigned long owner, lkl_u64 mask)
 {
     lkl_u64 buf[32];
     unsigned i;
-    void *td = (void *)owner;
+    unsigned long tid;
 
-    if (VI->cpuset_setthread == NULL || proc_g.vcpus <= 1 || td == NULL)
+    if (VI->cpuset_setthread == NULL || proc_g.vcpus <= 1 || !owner)
         return -lkl_dev_errno_bsd_to_linux(LKL_ENOSYS);  /* Linux -ENOSYS (38), not FreeBSD's 78: recorded by the guest, not enforced */
+#ifdef LKL_SMP
+    tid = owner;
+#else
+    tid = cpu_owner_tid(owner);
+#endif
     for (i = 0; i < 32; i++)
         buf[i] = 0;
     buf[0] = mask;
-    i = (unsigned)VI->cpuset_setthread(FLD32(td, VK->thread_td_tid), buf);
+    i = (unsigned)VI->cpuset_setthread((int)tid, buf);
     return i == 0 ? 0 : -lkl_dev_errno_bsd_to_linux((int)i);
 }
 
 static struct lkl_et_cpu_ops proc_cpu_ops = {
     .host_cpu = cpu_host_cpu,
     .set_affinity = cpu_set_affinity,
+#ifdef LKL_SMP
+    .owner_tid = cpu_owner_tid,
+#endif
 };
 
 void

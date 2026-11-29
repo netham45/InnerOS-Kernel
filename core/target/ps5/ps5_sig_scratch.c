@@ -7,6 +7,9 @@
 #include "ps5_ad_signal.h"
 #include "ps5_mm_adapt.h"
 #include "lkl_keep.h"
+#ifdef LKL_SMP
+#include "ps5_ptpool.h"
+#endif
 
 #define SCRATCH_UVA   0x7fffffff8000ull          /* 16 KiB aligned; +16 KiB = 0x7fffffffc000, below the 0x800000000000 copyin limit */
 #define SCRATCH_PAGES 4u                         /* 4 KiB pages of one Sony group */
@@ -50,7 +53,19 @@ static int sc_map(void *ctx, void **kva, ps5_u64 *uva)
     }
     slot[i].desc = desc;
     slot[i].pmap = (char *)vm + kab->vmspace_vm_pmap;
+#ifdef LKL_SMP
+    /* A new endpoint pmap can be building on each token. Its fixed
+     * scratch VA is used only during that process's native startup. */
+    ps5_u32 need = ps5_pt_need(slot[i].pmap, SCRATCH_UVA, PS5_GROUP_BYTES, 0);
+
+    e = ps5_ptpool_claim(need);
+    if (!e) {
+        e = ps5_mm_enter(slot[i].pmap, SCRATCH_UVA, desc, 3 /* R|W */, 0);
+        ps5_ptpool_drop(need);
+    }
+#else
     e = ps5_mm_enter(slot[i].pmap, SCRATCH_UVA, desc, 3 /* R|W */, 0);
+#endif
     if (e != 0) {
         lki->page_block_free(desc, SCRATCH_PAGES);
         __atomic_store_n(&slot[i].td, (void *)0, __ATOMIC_RELEASE);
@@ -69,7 +84,11 @@ static void sc_unmap(void *ctx)
 
     (void)ctx;
     for (i = 0; i < SLOTS; i++) {
+#ifdef LKL_SMP
+        if (__atomic_load_n(&slot[i].td, __ATOMIC_ACQUIRE) != td)
+#else
         if (slot[i].td != td)
+#endif
             continue;
         (void)ps5_mm_remove(slot[i].pmap, SCRATCH_UVA, SCRATCH_UVA + PS5_GROUP_BYTES);
         lki->page_block_free(slot[i].desc, SCRATCH_PAGES);

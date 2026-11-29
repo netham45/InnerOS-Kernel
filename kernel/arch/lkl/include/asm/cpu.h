@@ -2,6 +2,7 @@
 #define _ASM_LKL_CPU_H
 
 #include <asm/cpu_acct.h>
+#include <uapi/asm/host_ops.h>
 
 struct lkl_cpu_lease_state;
 void lkl_cpu_lease_snapshot(struct lkl_cpu_lease_state *state);
@@ -21,10 +22,78 @@ int lkl_cpu_quiesce_confirm(void);
 void lkl_cpu_quiesce_arm(void (*notify)(void));
 void lkl_cpu_wait_shutdown(void);
 void lkl_cpu_change_owner(lkl_thread_t owner);
-void lkl_cpu_set_irqs_pending(void);
+unsigned int lkl_ncpus(void);
+int lkl_cpu_self(void);
+unsigned long lkl_cpu_owner(int cpu);
+unsigned long lkl_cpu_lease_owner(void);
+bool lkl_cpu_held_by_self(void);
+
+#define LKL_CPU_EV_RESCHED	1UL
+#define LKL_CPU_EV_CALL		2UL
+#define LKL_CPU_EV_CALL_SINGLE	4UL
+#define LKL_CPU_EV_IRQ_WORK	8UL
+#define LKL_CPU_EV_TIMER	16UL
+#define LKL_CPU_EV_IRQ		32UL
+void lkl_cpu_kick(int cpu, unsigned long events);
+bool lkl_cpu_events_pending(int cpu);
+unsigned long lkl_cpu_events_take(int cpu);
 
 /* The fairness pass of lkl_cpu_put() leaves out runnable tasks that are parked in user mode (kernel/sched/core.c). */
 struct task_struct;
+void lkl_cpu_register_idle_host(int cpu, struct task_struct *task);
+#ifdef CONFIG_LKL_SMP
+void lkl_cpu_idle_release(int cpu);
+void lkl_cpu_finalize_count(void);
+void lkl_cpu_flush_idle_wakes(int sender);
+/* CPU bootstrap owns its already-bound task, before this CPU accepts entrants. */
+int lkl_cpu_boot_get(int cpu);
+void lkl_cpu_put_for_bind(void);
+/* Top-level re-entry for a task that cannot migrate to an any-token grant. */
+int lkl_cpu_get_for(int cpu);
+bool lkl_cpu_can_block(void);
+void lkl_cpu_put_blocked(void);
+int lkl_cpu_resume_detached(struct task_struct *p, int pinned_cpu);
+void lkl_cpu_yield_detached(struct task_struct *p);
+void lkl_irq_enable_for_release(int cpu);
+void lkl_thread_wait_blocked(struct task_struct *p, int pinned_cpu);
+void lkl_thread_wake_blocked(struct task_struct *p);
+void lkl_cpu_wake_idle_host(int cpu);
+bool lkl_cpu_is_idle_host(const struct task_struct *task);
+bool lkl_cpu_stopping(void);
+void lkl_cpu_dead_release(void);
+void __noreturn lkl_cpu_stop_local(void);
+bool lkl_sched_migrate_parked(struct task_struct *p, int cpu);
+struct task_struct *lkl_sched_token_current(int cpu);
+bool lkl_sched_wake_host(struct task_struct *p, lkl_thread_t tid);
+bool lkl_sched_rq_busy(int cpu);
+bool lkl_sched_attach_parked(struct task_struct *p, lkl_thread_t tid);
+struct task_struct *lkl_thread_detached_task(int cpu);
+void lkl_thread_charge_detached(struct task_struct *p);
+void lkl_thread_clear_detached(int cpu);
+bool lkl_thread_enter_detached(struct task_struct *p);
+enum lkl_host_bind_kind {
+	LKL_HOST_BIND_FIRST,
+	LKL_HOST_BIND_SLEEP,
+	LKL_HOST_BIND_EXIT,
+	LKL_HOST_BIND_KERNEL_WORK,
+	LKL_HOST_BIND_OTHER,
+	LKL_HOST_BIND_KINDS,
+};
+void lkl_thread_attach(enum lkl_host_bind_kind kind);
+void lkl_sched_finish_bind(struct task_struct *prev, bool enable_preempt);
+struct lkl_cpu_bind_acct {
+	u64 binds;
+	u64 by_kind[LKL_HOST_BIND_KINDS];
+	u64 native_time_flushes;
+};
+void lkl_cpu_acct_bind_snapshot(struct lkl_cpu_bind_acct *out);
+void lkl_flush_native_time(struct task_struct *p);
+void lkl_flush_native_time_locked(struct task_struct *p);
+u64 lkl_native_time_flush_count(void);
+void lkl_sched_handoff_release(struct task_struct *prev,
+			       struct task_struct *next);
+#endif
+
 void lkl_sched_park(struct task_struct *p);
 void lkl_sched_unpark_bind(struct task_struct *p);
 void lkl_sched_unpark(struct task_struct *p);
@@ -34,7 +103,9 @@ bool lkl_sched_needs_pass(void);
 void lkl_cputime_poll_arm(void);
 bool lkl_cpu_timers_armed(struct task_struct *tsk);
 void lkl_run_posix_cpu_timers_for(struct task_struct *tsk);
+#ifndef CONFIG_LKL_SMP
 void lkl_account_native_user_time(struct task_struct *tsk, u64 ns);
+#endif
 
 /* kernel/sched/membarrier.c: one host-wide barrier (an IPI round trip to every host CPU) for the process's natively running threads (external_membarrier.inc). */
 bool lkl_host_membarrier_available(void);

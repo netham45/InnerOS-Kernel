@@ -11,7 +11,8 @@ diff -r s15base/include/loader_session1060.h s15/include/loader_session1060.h
  typedef struct {
    int mode;               /* SESSION_IFACE / SESSION_CORE */
    uint32_t stage;         /* core: requested stage 0..3 (0 for `none`) */
-   uint32_t arg;           /* core: the raw 504 rdx = stage | mib << 8 (0..4095) | flags << 20 (12 bits), flags = keep | memsurvey << 1 | dmemwalk << 2 | memself << 3 | memproj << 4 | linger << 5 | route << 6 | attach << 7 | bind << 8 | prepare << 9 */
+-  uint32_t arg;           /* core: the raw 504 rdx = stage | mib << 8 (0..4095) | flags << 20 (12 bits), flags = keep | memsurvey << 1 | dmemwalk << 2 | memself << 3 | memproj << 4 | linger << 5 | route << 6 | attach << 7 | bind << 8 | prepare << 9 */
++  uint64_t arg;           /* raw 504 rdx: stage | mib << 8 | flags << 20 | all_cpus << 36 */
    int stage_none;         /* core: plain hello, no status word expected */
 +  uint32_t call, buf_len, init_len;   /* sys: syscall number, scratch buffer bytes (zeroed, then init), initial bytes */
 +  uint32_t op;                        /* sys: first syscall argument (rdi); the buffer address is the second (rsi) */
@@ -105,7 +106,7 @@ diff -r s15base/include/loader_session1060.h s15/include/loader_session1060.h
    } else if ((size_t)(end - p) > sizeof(core_prefix) - 1 && !memcmp(p, core_prefix, sizeof(core_prefix) - 1)) {
      s.mode = SESSION_CORE;
      p += sizeof(core_prefix) - 1;
-@@ -132,6 +202,16 @@
+@@ -132,6 +202,24 @@
          noreap |= (uint32_t)(p[10] - '0');
          p += 11;
        }
@@ -119,7 +120,16 @@ diff -r s15base/include/loader_session1060.h s15/include/loader_session1060.h
 +          break;
 +        }
 +      }
-       s.arg = s.stage | (mib << 8) | ((keep | (memsurvey << 1) | (dmemwalk << 2) | (memself << 3) | (memproj << 4) | (linger << 5) | (route << 6) | (attach << 7) | (bind << 8) | (prepare << 9) | (noreap << 10) | (ramtest << 11)) << 20);
++      uint64_t all_cpus = 0;
++      if ((size_t)(end - p) > 6 && !memcmp(p, " cpus=", 6)) {
++        p += 6;
++        if (s.stage != 3 && s.stage != 4) return -1;
++        all_cpus = end - p >= 3 && !memcmp(p, "all", 3);
++        if (!all_cpus && (end - p < 4 || memcmp(p, "game", 4))) return -1;
++        p += all_cpus ? 3 : 4;
++      }
+-      s.arg = s.stage | (mib << 8) | ((keep | (memsurvey << 1) | (dmemwalk << 2) | (memself << 3) | (memproj << 4) | (linger << 5) | (route << 6) | (attach << 7) | (bind << 8) | (prepare << 9) | (noreap << 10) | (ramtest << 11)) << 20);
++      s.arg = s.stage | (mib << 8) | ((keep | (memsurvey << 1) | (dmemwalk << 2) | (memself << 3) | (memproj << 4) | (linger << 5) | (route << 6) | (attach << 7) | (bind << 8) | (prepare << 9) | (noreap << 10) | (ramtest << 11)) << 20) | (all_cpus << 36);
      } else {
        return -1;
 diff -r s15base/loader_session1060.inc s15/loader_session1060.inc

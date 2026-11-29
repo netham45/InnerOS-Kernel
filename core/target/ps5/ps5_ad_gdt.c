@@ -29,27 +29,27 @@ const struct ps5_gdt_raw *ps5_ad_gdt_raw_get(void)
 
 void ps5_ad_gdt_stats(struct ps5_gdt_stats *out)
 {
-    *out = stats;
+    PS5_STATS_READ(out, stats);
 }
 
 /* td == curthread is Sony's own condition (a different thread: no effect, as in FreeBSD); a NULL thread is refused here so the raw entry never compares gs:0 with it. */
 void ps5_ki_update_gdt_fsbase(void *td, ps5_u32 base)
 {
     if (td == 0) {
-        stats.refused++;
+        PS5_STAT_INC(stats.refused);
         return;
     }
-    stats.fs_calls++;
+    PS5_STAT_INC(stats.fs_calls);
     raw.update_fsbase(td, base);
 }
 
 void ps5_ki_update_gdt_gsbase(void *td, ps5_u32 base)
 {
     if (td == 0) {
-        stats.refused++;
+        PS5_STAT_INC(stats.refused);
         return;
     }
-    stats.gs_calls++;
+    PS5_STAT_INC(stats.gs_calls);
     raw.update_gsbase(td, base);
 }
 
@@ -68,21 +68,21 @@ static int prologue_ok(const void *fn)
 
 void ps5_ad_gdt_install(struct lkl_kimports *imp)
 {
-    stats.prologue_mismatch = 0;
+    PS5_STAT_SET(stats.prologue_mismatch, 0);
     if (prologue_ok((const void *)raw.update_fsbase))
         *(ps5_u64a *)&imp->update_gdt_fsbase = (ps5_u64)ps5_ki_update_gdt_fsbase;
     else
-        stats.prologue_mismatch |= 1u;
+        PS5_STAT_OR(stats.prologue_mismatch, 1u);
     if (prologue_ok((const void *)raw.update_gsbase))
         *(ps5_u64a *)&imp->update_gdt_gsbase = (ps5_u64)ps5_ki_update_gdt_gsbase;
     else
-        stats.prologue_mismatch |= 2u;
+        PS5_STAT_OR(stats.prologue_mismatch, 2u);
 }
 #else
 /* Production: Sony text is not read here by choice: a conservative decision, NOT a known requirement (kernel text can be read: ps5/KNOWN_FACTS.md 58; the g0 crash is unexplained, docs/PS5_FIRST_CORE_RUN.md 'g0 re-examined'); the loader already validated the firmware identity. */
 void ps5_ad_gdt_install(struct lkl_kimports *imp)
 {
-    stats.prologue_mismatch = 0;
+    PS5_STAT_SET(stats.prologue_mismatch, 0);
     *(ps5_u64a *)&imp->update_gdt_fsbase = (ps5_u64)ps5_ki_update_gdt_fsbase;
     *(ps5_u64a *)&imp->update_gdt_gsbase = (ps5_u64)ps5_ki_update_gdt_gsbase;
 }

@@ -4,6 +4,158 @@
  * not compiled on its own.
  */
 
+#ifdef CONFIG_LKL_SMP
+void lkl_cpu_hostop_arg(u64 a, u64 b)
+{
+	struct lkl_cpu *cpu = lkl_cpu_this();
+
+	if (cpu) {
+		WRITE_ONCE(lkl_cpu_stats(cpu)->hostop.a, a);
+		WRITE_ONCE(lkl_cpu_stats(cpu)->hostop.b, b);
+	}
+}
+
+void lkl_cpu_hostop_begin(unsigned int ph, unsigned long ip)
+{
+	struct lkl_cpu *cpu = lkl_cpu_this();
+	struct lkl_cpu_account *acct;
+
+	if (!cpu)
+		return;
+	acct = lkl_cpu_stats(cpu);
+	if (acct->hostop.depth++)
+		return;
+	WRITE_ONCE(acct->hostop.ip, ip);
+	WRITE_ONCE(acct->hostop.start, lkl_cpu_acct_tsc());
+	WRITE_ONCE(acct->hostop.ph, ph);
+}
+
+void lkl_cpu_hostop_end(void)
+{
+	struct lkl_cpu *cpu = lkl_cpu_this();
+	struct lkl_cpu_account *acct;
+
+	if (!cpu)
+		return;
+	acct = lkl_cpu_stats(cpu);
+	if (acct->hostop.depth && !--acct->hostop.depth) {
+		u64 dur = READ_ONCE(cpu_prof_k) ?
+			lkl_cpu_acct_tsc() - acct->hostop.start : 0;
+
+		if (dur > acct->slice_host.dur) {
+			acct->slice_host.dur = dur;
+			acct->slice_host.ip = acct->hostop.ip;
+			acct->slice_host.a = acct->hostop.a;
+			acct->slice_host.b = acct->hostop.b;
+			acct->slice_host.ph = acct->hostop.ph;
+		}
+		WRITE_ONCE(acct->hostop.ph, 0);
+	}
+}
+
+static u32 lkl_cpu_peek_irq_flags(int nr)
+{
+	struct lkl_cpu *cpu = &lkl_cpus[nr];
+	u32 softirqs;
+
+	softirqs = cpu_online(nr) ?
+		READ_ONCE(per_cpu(local_softirq_pending_ref, nr)) : 0;
+	return !!READ_ONCE(cpu->events) | ((softirqs & 0xffffu) << 8);
+}
+
+int lkl_cpu_lease_peek_cpu(int nr, struct lkl_cpu_lease_peek *out)
+{
+	struct lkl_cpu *cpu;
+	struct lkl_cpu_account *acct;
+	int which = nr;
+	unsigned int i;
+	u64 start;
+
+	if (!out || (nr != -1 && !lkl_cpu_valid(nr)))
+		return -EINVAL;
+	memset(out, 0, sizeof(*out));
+	out->version = 1;
+	if (nr == -1) {
+		which = 0;
+		for (i = 0; i < lkl_ncpus(); i++) {
+			out->count += READ_ONCE(lkl_cpus[i].count);
+			out->handoffs += READ_ONCE(lkl_cpus[i].handoffs);
+			out->sleepers += READ_ONCE(lkl_cpus[i].target_sleepers);
+			out->handoffs += READ_ONCE(lkl_cpus[i].target_handoff);
+			out->irq_flags |= lkl_cpu_peek_irq_flags(i);
+			if (!lkl_cpu_owner(which) && lkl_cpu_owner(i))
+				which = i;
+		}
+	} else {
+		out->count = READ_ONCE(lkl_cpus[which].count);
+		out->handoffs = READ_ONCE(lkl_cpus[which].handoffs);
+		out->irq_flags = lkl_cpu_peek_irq_flags(which);
+		out->sleepers = READ_ONCE(lkl_cpus[which].target_sleepers);
+		out->handoffs += READ_ONCE(lkl_cpus[which].target_handoff);
+	}
+	cpu = &lkl_cpus[which];
+	acct = lkl_cpu_stats(cpu);
+	out->owner = (u64)READ_ONCE(cpu->owner);
+	if (nr <= 0)
+		out->sleepers += READ_ONCE(cpu_sleepers);
+	out->hold_hint = READ_ONCE(cpu->acct_hint);
+	out->pc = READ_ONCE(cpu->acct_pc);
+	out->caller_pc = READ_ONCE(cpu->acct_caller_pc);
+	out->switches = READ_ONCE(acct->hold_switches);
+	start = READ_ONCE(cpu->acct_start);
+	if (out->owner && start) {
+		u64 now = lkl_cpu_acct_tsc();
+
+		out->held_ms = now > start ?
+			lkl_tsc_cycles_to_ns(now - start) / 1000000 : 0;
+	}
+	out->hostop_ph = READ_ONCE(acct->hostop.ph);
+	if (out->hostop_ph) {
+		u64 hs = READ_ONCE(acct->hostop.start), now = lkl_cpu_acct_tsc();
+
+		out->hostop_ip = READ_ONCE(acct->hostop.ip);
+		out->hostop_a = READ_ONCE(acct->hostop.a);
+		out->hostop_b = READ_ONCE(acct->hostop.b);
+		out->hostop_ms = hs && now > hs ?
+			lkl_tsc_cycles_to_ns(now - hs) / 1000000 : 0;
+	}
+	/* No remote task dereference: TLS bindings and tasks may disappear. */
+	if (out->owner) {
+		out->cur_pid = READ_ONCE(cpu->owner_pid);
+		out->cur_state = READ_ONCE(cpu->owner_state);
+		out->cur_key = READ_ONCE(cpu->owner_key);
+		for (i = 0; i < sizeof(out->cur_comm) - 1; i++)
+			out->cur_comm[i] = READ_ONCE(cpu->owner_comm[i]);
+	}
+	return 0;
+}
+
+int lkl_cpu_lease_peek(struct lkl_cpu_lease_peek *out)
+{
+	return lkl_cpu_lease_peek_cpu(-1, out);
+}
+
+/*
+ * Non-blocking lease acquire (patch 0330): true with the lease held (release
+ * with lkl_cpu_put()), false when it is busy or shut down.  Only the short
+ * cpu.lock mutex is taken.
+ */
+bool lkl_cpu_try_get_nowait(void)
+{
+	return lkl_cpu_try_get() == 1;
+}
+
+/*
+ * True once lkl_cpu_init() has created the lease's primitives (and not yet torn them down): the earliest point at which taking the lease, even without
+ * waiting, is defined.  Core snapshots that run while the kernel is still booting (see lkl_external_guest_census_snapshot()) gate on it.
+ */
+bool lkl_cpu_ready(void)
+{
+	return READ_ONCE(cpu_lock) && READ_ONCE(cpu_sem) &&
+		READ_ONCE(cpu_shutdown_sem);
+}
+#else
+
 void lkl_cpu_hostop_arg(u64 a, u64 b)
 {
 	WRITE_ONCE(cpu_hostop.a, a);
@@ -85,6 +237,14 @@ int lkl_cpu_lease_peek(struct lkl_cpu_lease_peek *out)
 	return 0;
 }
 
+/* UP has just CPU 0; -1 is the aggregate and returns the same view. */
+int lkl_cpu_lease_peek_cpu(int nr, struct lkl_cpu_lease_peek *out)
+{
+	if (nr != 0 && nr != -1)
+		return -EINVAL;
+	return lkl_cpu_lease_peek(out);
+}
+
 /*
  * Non-blocking lease acquire (patch 0330): true with the lease held (release
  * with lkl_cpu_put()), false when it is busy or shut down.  Only the short
@@ -107,10 +267,23 @@ bool lkl_cpu_ready(void)
 	return READ_ONCE(cpu.lock) && READ_ONCE(cpu.sem) && READ_ONCE(cpu.shutdown_sem);
 }
 
+#endif
+
 /* ---- holder stack samples (see struct lkl_cpu_samples) ---- */
+#if defined(CONFIG_LKL_SMP) && defined(LKL_PS5_TOKEN_SAMPLER)
+/* A token's sampler and poller share this slot, never another token's.
+ * States 0=idle, 1=requested, 2=exclusive ring writer/reader. */
+static unsigned long cpu_sample_lo, cpu_sample_hi;
+static struct {
+	u32 req;
+	unsigned long owner;
+	struct lkl_cpu_samples samples;
+} cpu_sample_slots[NR_CPUS] ____cacheline_aligned_in_smp;
+#else
 static struct lkl_cpu_samples cpu_samples = { .version = 1 };
 static unsigned long cpu_sample_lo, cpu_sample_hi;
 static u32 cpu_sample_req;
+#endif
 
 /* Profiling groups of the kernel (core lkl_target.h LKL_TARGET_PROF_KERNEL): bit 0 = keystat / slow ring / host-op duration. */
 void lkl_cpu_prof_configure(unsigned int flags)
@@ -122,7 +295,9 @@ void lkl_cpu_prof_configure(unsigned int flags)
 	lkl_bind_prof_enable(!!(flags & 8));
 	lkl_sleep_stack_enable(!!(flags & 16));	/* LKL_TARGET_SLEEP_STACK (default off): a context records its own bounded stack when it sleeps uninterruptibly (/proc/pid/stack, sysrq-w, hung task; arch/lkl/kernel/stacktrace.c) */
 	lkl_swtrace_enable(!!(flags & 64));	/* LKL_TARGET_SWTRACE (default off): the last context switches of the guest test `wakecount` (kernel/arch/lkl/kernel/threads.c) */
+#ifndef CONFIG_LKL_SMP
 	lkl_rcu_nowake_enable(!!(flags & 32));	/* LKL_TARGET_RCU_NOWAKE (default off): rcu_qs() sets RCU_SOFTIRQ pending without waking ksoftirqd (kernel/rcu/tiny.c) */
+#endif
 }
 
 void lkl_cpu_sample_configure(unsigned long text_lo, unsigned long text_hi)
@@ -131,13 +306,67 @@ void lkl_cpu_sample_configure(unsigned long text_lo, unsigned long text_hi)
 	WRITE_ONCE(cpu_sample_hi, text_hi);
 }
 
+#if defined(CONFIG_LKL_SMP) && defined(LKL_PS5_TOKEN_SAMPLER)
+bool lkl_cpu_sample_request_cpu(unsigned int nr, unsigned long owner)
+{
+	if (!READ_ONCE(cpu_sample_hi) || nr >= lkl_ncpus() || !owner ||
+	    (unsigned long)READ_ONCE(lkl_cpus[nr].owner) != owner ||
+	    READ_ONCE(cpu_sample_slots[nr].req))
+		return false;
+	/* One requester (the profiler). Publish its identity before the flag. */
+	WRITE_ONCE(cpu_sample_slots[nr].owner, owner);
+	if (cmpxchg_release(&cpu_sample_slots[nr].req, 0, 1))
+		return false;
+	WRITE_ONCE(cpu_sample_slots[nr].samples.requested,
+		   READ_ONCE(cpu_sample_slots[nr].samples.requested) + 1);
+	return true;
+}
+
+void lkl_cpu_sample_missed_cpu(unsigned int nr)
+{
+	if (nr < lkl_ncpus() && cmpxchg(&cpu_sample_slots[nr].req, 1, 0) == 1)
+		WRITE_ONCE(cpu_sample_slots[nr].samples.missed,
+			   READ_ONCE(cpu_sample_slots[nr].samples.missed) + 1);
+}
+
+int lkl_cpu_samples_snapshot_cpu(unsigned int nr, u64 seen, struct lkl_cpu_samples *out)
+{
+	struct lkl_cpu_samples *samples;
+	u64 i, wr;
+
+	if (!out || nr >= lkl_ncpus())
+		return -EINVAL;
+	if (cmpxchg_acquire(&cpu_sample_slots[nr].req, 0, 2))
+		return -EAGAIN;
+	samples = &cpu_sample_slots[nr].samples;
+	wr = samples->wr;
+	out->wr = wr;
+	out->requested = samples->requested;
+	out->taken = samples->taken;
+	out->missed = samples->missed;
+	i = wr - min_t(u64, wr, LKL_CPU_SAMPLE_RING);
+	for (i = max(i, seen); i < wr; i++)
+		out->ring[i % LKL_CPU_SAMPLE_RING] = samples->ring[i % LKL_CPU_SAMPLE_RING];
+	smp_store_release(&cpu_sample_slots[nr].req, 0);
+	out->version = 1;
+	return 0;
+}
+#else
 bool lkl_cpu_sample_request(void)
 {
+#ifdef CONFIG_LKL_SMP
+	if (!READ_ONCE(cpu_sample_hi) || !lkl_cpu_any_owned())
+#else
 	if (!READ_ONCE(cpu_sample_hi) || !READ_ONCE(cpu.owner))
+#endif
 		return false;
 	if (__sync_val_compare_and_swap(&cpu_sample_req, 0, 1) != 0)
 		return false;
+#ifdef CONFIG_LKL_SMP
+	__atomic_add_fetch(&cpu_samples.requested, 1, __ATOMIC_RELAXED);
+#else
 	WRITE_ONCE(cpu_samples.requested, READ_ONCE(cpu_samples.requested) + 1);
+#endif
 	return true;
 }
 
@@ -145,7 +374,11 @@ bool lkl_cpu_sample_request(void)
 void lkl_cpu_sample_missed(void)
 {
 	if (__sync_val_compare_and_swap(&cpu_sample_req, 1, 0) == 1)
+#ifdef CONFIG_LKL_SMP
+		__atomic_add_fetch(&cpu_samples.missed, 1, __ATOMIC_RELAXED);
+#else
 		WRITE_ONCE(cpu_samples.missed, READ_ONCE(cpu_samples.missed) + 1);
+#endif
 }
 
 int lkl_cpu_samples_snapshot(struct lkl_cpu_samples *out)
@@ -154,9 +387,14 @@ int lkl_cpu_samples_snapshot(struct lkl_cpu_samples *out)
 		return -EINVAL;
 	return lkl_cpu_acct_copy(&cpu_samples, out, sizeof(*out));
 }
+#endif
 
 /* Called by the lease holder only (poll points); noinline: its own frame is the innermost one the scan sees. */
+#if defined(CONFIG_LKL_SMP) && defined(LKL_PS5_TOKEN_SAMPLER)
+static noinline void lkl_cpu_sample_take(struct lkl_cpu *cpu)
+#else
 static noinline void lkl_cpu_sample_take(void)
+#endif
 {
 	unsigned long sp = (unsigned long)__builtin_frame_address(0);
 	unsigned long end = (sp | 0xfffUL) + 1;	/* the end of the 4 KiB page that holds the poll frame: mapped, never beyond the stack */
@@ -167,12 +405,35 @@ static noinline void lkl_cpu_sample_take(void)
 	unsigned int n = 0, i;
 	u64 idx;
 
+#if defined(CONFIG_LKL_SMP) && defined(LKL_PS5_TOKEN_SAMPLER)
+	unsigned int nr = cpu->id;
+	struct lkl_cpu_samples *samples = &cpu_sample_slots[nr].samples;
+
+	if (!hi || cmpxchg_acquire(&cpu_sample_slots[nr].req, 1, 2) != 1)
+		return;
+	if (READ_ONCE(cpu_sample_slots[nr].owner) != (unsigned long)READ_ONCE(cpu->owner)) {
+		WRITE_ONCE(samples->missed, READ_ONCE(samples->missed) + 1);
+		smp_store_release(&cpu_sample_slots[nr].req, 0);
+		return;
+	}
+#else
+	struct lkl_cpu_samples *samples = &cpu_samples;
+
+#ifdef CONFIG_LKL_SMP
+	if (!hi || !lkl_cpu_held_by_self())
+		return;
+	/* The claimed state keeps competing holders out of the shared ring. */
+	if (__sync_val_compare_and_swap(&cpu_sample_req, 1, 2) != 1)
+		return;
+#else
 	if (!hi || !lkl_ops->thread_equal(READ_ONCE(cpu.owner), lkl_ops->thread_self()))
 		return;
 	if (__sync_val_compare_and_swap(&cpu_sample_req, 1, 0) != 1)
 		return;
-	idx = cpu_samples.wr;
-	s = &cpu_samples.ring[idx % LKL_CPU_SAMPLE_RING];
+#endif
+#endif
+	idx = samples->wr;
+	s = &samples->ring[idx % LKL_CPU_SAMPLE_RING];
 	memset(s, 0, sizeof(*s));
 	s->tsc = lkl_cpu_acct_tsc();
 	for (w = (unsigned long *)ALIGN(sp, sizeof(long)); (unsigned long)(w + 1) <= end && n < LKL_CPU_SAMPLE_DEPTH; w++) {
@@ -189,10 +450,36 @@ static noinline void lkl_cpu_sample_take(void)
 			s->comm[i] = READ_ONCE(task->comm[i]);
 	}
 	smp_wmb();
-	WRITE_ONCE(cpu_samples.wr, idx + 1);
-	WRITE_ONCE(cpu_samples.taken, READ_ONCE(cpu_samples.taken) + 1);
+	WRITE_ONCE(samples->wr, idx + 1);
+	WRITE_ONCE(samples->taken, READ_ONCE(samples->taken) + 1);
+#ifdef CONFIG_LKL_SMP
+#if defined(LKL_PS5_TOKEN_SAMPLER)
+	smp_store_release(&cpu_sample_slots[nr].req, 0);
+#else
+	smp_store_release(&cpu_sample_req, 0);
+#endif
+#endif
 }
 
+#ifdef CONFIG_LKL_SMP
+void lkl_cpu_poll_irqs(void)
+{
+	struct lkl_cpu *cpu;
+
+	lkl_cpu_dead_check();
+	cpu = lkl_cpu_this();
+	if (!cpu)
+		return;
+#if defined(LKL_PS5_TOKEN_SAMPLER)
+	if (unlikely(READ_ONCE(cpu_sample_slots[cpu->id].req) == 1) && !in_interrupt())
+		lkl_cpu_sample_take(cpu);
+#else
+	if (unlikely(READ_ONCE(cpu_sample_req) == 1) && !in_interrupt())
+		lkl_cpu_sample_take();
+#endif
+	lkl_cpu_drain(cpu);
+}
+#else
 void lkl_cpu_poll_irqs(void)
 {
 	lkl_cpu_dead_check();
@@ -211,7 +498,9 @@ void lkl_cpu_poll_irqs(void)
 	lkl_ops->mutex_unlock(cpu.lock);
 	run_irqs();
 }
+#endif
 
+#ifndef CONFIG_LKL_SMP
 /*
  * Lease courtesy (patch 0322, extended to every task in process context in v16.2).  The CPU lease is work-conserving: while
  * any Linux task is runnable the lease is never released, so a guest syscall thread blocked in lkl_cpu_get() waits for every
@@ -270,6 +559,403 @@ void lkl_cpu_courtesy_done(u64 slept_tsc, unsigned int waiters)
 	lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_KTHREAD_COURTESY, slept_tsc, 0,
 				waiters);
 }
+#endif
+
+#ifdef CONFIG_LKL_SMP
+static unsigned int lkl_cpu_irq_owner_kind(struct lkl_cpu *cpu)
+{
+	unsigned int kind = READ_ONCE(cpu->acct_hint);
+
+	return READ_ONCE(cpu->count) && kind && kind <= LKL_CPU_ACCT_HOLD_KINDS ?
+		kind - 1 : LKL_CPU_ACCT_HOLD_KINDS;
+}
+
+bool lkl_cpu_events_pending(int nr)
+{
+	return READ_ONCE(lkl_cpus[nr].events) != 0;
+}
+
+static void lkl_cpu_wake_idle_mask(unsigned long targets)
+{
+	if (__sync_fetch_and_add(&cpu_shutdown_gate, 1) < MAX_THREADS &&
+	    !READ_ONCE(cpu_quiesced)) {
+		while (targets) {
+			int nr = __ffs(targets);
+
+			targets &= targets - 1;
+			lkl_cpu_maybe_wake_idle(&lkl_cpus[nr]);
+		}
+	}
+	__sync_fetch_and_sub(&cpu_shutdown_gate, 1);
+}
+
+/* At IRQ-enable/rq unlock, put, or a poll with IRQs enabled only. */
+void lkl_cpu_flush_idle_wakes(int sender)
+{
+	struct lkl_cpu *cpu = &lkl_cpus[sender];
+	unsigned long targets;
+
+	if (!READ_ONCE(cpu->deferred_idle_wakes) ||
+	    lkl_cpu_self() != sender || in_interrupt())
+		return;
+	targets = xchg(&cpu->deferred_idle_wakes, 0UL);
+	if (targets)
+		lkl_cpu_wake_idle_mask(targets);
+}
+
+void lkl_cpu_kick(int nr, unsigned long events)
+{
+	struct lkl_cpu *cpu;
+	int sender;
+
+	if (!lkl_cpu_valid(nr))
+		return;
+	cpu = &lkl_cpus[nr];
+	/* Approximate age of a deferred IRQ batch; delivery doesn't use it. */
+	if ((events & LKL_CPU_EV_IRQ) && !READ_ONCE(cpu->irq_pend_tsc)) {
+		u64 stamp = lkl_cpu_acct_tsc() & ~7ULL;
+
+		if (stamp)
+			cmpxchg(&cpu->irq_pend_tsc, 0,
+				stamp | lkl_cpu_irq_owner_kind(cpu));
+	}
+	__atomic_fetch_or(&cpu->events, events, __ATOMIC_SEQ_CST);
+	/* The releasing holder also rechecks the bits after clearing owner. */
+	if (READ_ONCE(cpu->owner) ||
+	    READ_ONCE(cpu->idle_state) != LKL_IDLE_WAITING)
+		return;
+	sender = lkl_cpu_self();
+	if (sender >= 0) {
+		/*
+		 * Guest code may hold a runqueue lock. Only publish here;
+		 * the logical sender (or its scheduler successor) posts the
+		 * host semaphore after unlocking. Do not claim the idle latch
+		 * until then; the target can still be released and borrowable.
+		 */
+		__atomic_fetch_or(&lkl_cpus[sender].deferred_idle_wakes,
+				  BIT(nr), __ATOMIC_RELAXED);
+	} else {
+		lkl_cpu_wake_idle_mask(BIT(nr));
+	}
+}
+
+unsigned long lkl_cpu_events_take(int nr)
+{
+	struct lkl_cpu *cpu = &lkl_cpus[nr];
+	unsigned long events = lkl_cpu_events_pending(nr) ?
+		xchg(&cpu->events, 0UL) : 0;
+
+	if (events & LKL_CPU_EV_IRQ) {
+		u64 stamp = xchg(&cpu->irq_pend_tsc, 0);
+		u64 now = lkl_cpu_acct_tsc();
+
+		if (stamp && now >= (stamp & ~7ULL))
+			lkl_cpu_acct_irq_defer(cpu, stamp & 7, now - (stamp & ~7ULL));
+	}
+	return events;
+}
+
+int lkl_cpu_try_run_irq(int irq)
+{
+	struct lkl_cpu *cpu;
+	int ret;
+
+	/* A free CPU0 or a recursive CPU0 entry can deliver directly. */
+	ret = __cpu_try_get_lock(1, false, 0, true, &cpu);
+	if (!ret || ret == -EAGAIN) {
+		__cpu_try_get_unlock(ret, 1);
+		lkl_irq_queue(0, irq);
+		return 0;
+	}
+	if (ret == 1 && cpu->count == 1)
+		cpu->acct_hint = LKL_CPU_ACCT_HOLD_IRQ + 1;
+	__cpu_try_get_unlock(ret, 1);
+	if (ret > 0 && cpu->count == 1)
+		lkl_cpu_enter(cpu);
+
+	return ret;
+}
+
+
+
+
+
+void lkl_cpu_shutdown(void)
+{
+	struct lkl_cpu_cancelled cancelled;
+	bool shutdown;
+
+	lkl_ops->mutex_lock(cpu_lock);
+	/* Keep primitives alive through the notifications below. */
+	__sync_fetch_and_add(&cpu_shutdown_gate, MAX_THREADS + 1);
+	lkl_cpu_cancel_waiters(&cancelled);
+	shutdown = lkl_cpu_finish_shutdown();
+	lkl_ops->mutex_unlock(cpu_lock);
+	lkl_cpu_post_cancelled(&cancelled);
+	if (shutdown)
+		lkl_ops->sem_up(cpu_shutdown_sem);
+	__sync_fetch_and_sub(&cpu_shutdown_gate, 1);
+}
+
+/*
+ * Core HALT with live processes: Linux is not halted (threads_cleanup() would free sched_sems under blocked threads) but it must STOP before the
+ * host threads that carry its tasks are unwound.  A task asleep in schedule() keeps its hrtimer_sleeper / wait entries on its host thread's stack
+ * and they stay linked into Linux structures; if that stack is freed while another thread still runs Linux (a kworker arming a timer) the next
+ * walk reads freed memory (k7rc1 HALT panic: timerqueue_add on a freed kstack node).
+ *
+ * This is NOT lkl_cpu_shutdown(): the shutdown gate also drives LKL's real shutdown (arch_cpu_idle frees the cpu objects and exits the idle thread
+ * while it still holds the lease; woken sleepers leave), which must not happen under live tasks.  Quiescing sets a separate flag that only makes
+ * lease acquisition fail (as after a shutdown: lkl_cpu_get() returns 0, irq entries are refused) and reports whether Linux has stopped.
+ *
+ * lkl_cpu_quiesce_try(): closes admission lock-free and reports observed owners.
+ * lkl_cpu_quiesce_confirm(): serializes with the admission flag check and owner
+ * publication. SMP uses a non-unwinding trylock; -EBUSY also means an overlapping
+ * transition, so a DEAD waiter retries without blocking in the lock.
+ */
+void lkl_cpu_quiesce_arm(void (*notify)(void))
+{
+	WRITE_ONCE(cpu_quiesce_notify, notify);
+}
+
+int lkl_cpu_quiesce_try(void)
+{
+	if (!READ_ONCE(cpu_lock))
+		return 0;	/* lkl_cpu_init() never ran (the host selftest raises DEAD before any BOOT): no Linux ran, and Linux must stay startable for the BOOT that follows */
+	WRITE_ONCE(cpu_quiesced, true);
+	__sync_synchronize();
+	return lkl_cpu_any_owned() ? -EBUSY : 0;
+}
+
+int lkl_cpu_quiesce_confirm(void)
+{
+	struct lkl_cpu_cancelled cancelled;
+	struct lkl_mutex *lock;
+	int ret = lkl_cpu_quiesce_try();
+
+	if (ret || !READ_ONCE(cpu_lock))
+		return ret;
+	if (__sync_fetch_and_add(&cpu_shutdown_gate, 1) >= MAX_THREADS) {
+		ret = smp_load_acquire(&cpu_shutdown_signalled) ? 0 : -EBUSY;
+		__sync_fetch_and_sub(&cpu_shutdown_gate, 1);
+		return ret;
+	}
+	/* Pin the host primitives, then rule out an entrant in its publish window. */
+	lock = READ_ONCE(cpu_lock);
+	if (!lock || !lkl_smp_ops.mutex_trylock(lock)) {
+		ret = -EBUSY;
+		goto out;
+	}
+	ret = lkl_cpu_any_owned() ? -EBUSY : 0;
+	lkl_cpu_cancel_waiters(&cancelled);
+	lkl_ops->mutex_unlock(lock);
+	lkl_cpu_post_cancelled(&cancelled);
+out:
+	__sync_fetch_and_sub(&cpu_shutdown_gate, 1);
+	return ret;
+}
+
+void lkl_cpu_dead_release(void)
+{
+	struct lkl_cpu *cpu = lkl_cpu_this();
+	struct lkl_cpu_cancelled cancelled;
+
+	if (!cpu)
+		goto control;
+	/*
+	 * This lock cannot unwind on contention. Other holders only update
+	 * bounded token metadata; they never wait for a task or call Linux
+	 * scheduling under it, and cancellation wakes run after unlocking.
+	 */
+	lkl_ops->mutex_lock(cpu_lock);
+	WRITE_ONCE(cpu_quiesced, true);
+	__sync_fetch_and_add(&cpu_shutdown_gate, 1);
+	cpu->count = 0;
+	lkl_cpu_cancel_waiters(&cancelled);
+	lkl_cpu_release_locked(cpu);
+	lkl_cpu_post_cancelled(&cancelled);
+	__sync_fetch_and_sub(&cpu_shutdown_gate, 1);
+control:
+	if (lkl_host_control_owned())
+		lkl_cpu_release_control();
+}
+
+void __noreturn lkl_cpu_stop_local(void)
+{
+	struct lkl_cpu *cpu = lkl_cpu_this();
+	unsigned int count;
+
+	if (cpu) {
+		lkl_ops->mutex_lock(cpu_lock);
+		cpu->count = 0;
+		__sync_fetch_and_add(&cpu_shutdown_gate, 1);
+		count = lkl_cpu_cancel_target_waiters(cpu);
+		lkl_cpu_release_locked(cpu);
+		for (; count; count--)
+			lkl_ops->sem_up(cpu->target_sem);
+		__sync_fetch_and_sub(&cpu_shutdown_gate, 1);
+	}
+	lkl_ops->thread_exit();
+	unreachable();
+}
+
+static void lkl_cpu_cleanup(bool shutdown)
+{
+	unsigned int nr;
+
+	while (__sync_fetch_and_add(&cpu_shutdown_gate, 0) > MAX_THREADS)
+		cpu_relax();
+
+	if (shutdown)
+		lkl_ops->sem_up(cpu_shutdown_sem);
+	else if (cpu_shutdown_sem)
+		lkl_ops->sem_free(cpu_shutdown_sem);
+	if (cpu_sem)
+		lkl_ops->sem_free(cpu_sem);
+	for (nr = 0; nr < NR_CPUS; nr++) {
+		if (lkl_cpus[nr].target_sem)
+			lkl_ops->sem_free(lkl_cpus[nr].target_sem);
+		lkl_cpus[nr].target_sem = NULL;
+	}
+	if (cpu_lock)
+		lkl_ops->mutex_free(cpu_lock);
+	WRITE_ONCE(cpu_sem, NULL);
+	WRITE_ONCE(cpu_shutdown_sem, NULL);
+	WRITE_ONCE(cpu_lock, NULL);
+}
+
+void lkl_cpu_wait_shutdown(void)
+{
+	lkl_ops->sem_down(cpu_shutdown_sem);
+	lkl_cpu_cleanup(false);
+}
+
+/* Boot failed before any Linux continuation could acquire the CPU. */
+void lkl_cpu_abort_init(void)
+{
+
+	lkl_cpu_cleanup(false);
+}
+
+
+
+void wakeup_idle_host_task(void);
+
+void lkl_cpu_register_idle_host(int nr, struct task_struct *task)
+{
+	WRITE_ONCE(lkl_cpus[nr].idle_host, task);
+}
+
+bool lkl_cpu_is_idle_host(const struct task_struct *task)
+{
+	int nr = task_cpu(task);
+
+	return lkl_cpu_valid(nr) && task == READ_ONCE(lkl_cpus[nr].idle_host);
+}
+
+void lkl_cpu_idle_release(int nr)
+{
+	struct lkl_cpu *cpu = &lkl_cpus[nr];
+	struct task_struct *idle = READ_ONCE(cpu->idle_host);
+	struct lkl_sem *sem;
+	lkl_thread_t self = lkl_ops->thread_self();
+
+	if (!idle || READ_ONCE(cpu->count) != 1 ||
+	    !lkl_ops->thread_equal(READ_ONCE(cpu->owner), self))
+		LKL_CPU_PROTOCOL_BUG("%s: idle without outermost token\n", __func__);
+	sem = task_thread_info(idle)->sched_sem;
+
+	if (!lkl_cpu_stopping()) {
+		lkl_cpu_drain(cpu);
+		if (!irqs_disabled() && !in_interrupt())
+			lkl_cpu_flush_idle_wakes(nr);
+		if (need_resched() || lkl_sched_needs_pass())
+			return;
+	}
+	lkl_cpu_acct_hold_end(cpu);
+	lkl_thread_token_leave();
+	lkl_ops->mutex_lock(cpu_lock);
+	cpu->count = 0;
+	WRITE_ONCE(cpu->idle_state, LKL_IDLE_WAITING);
+	lkl_cpu_release_locked(cpu);
+
+	for (;;) {
+		bool scheduled;
+		unsigned int gate;
+		lkl_thread_t owner;
+
+		lkl_ops->sem_down(sem);
+		if (!READ_ONCE(cpu->idle_host))
+			break;		/* unregister + wake by syscalls_cleanup() */
+		gate = __sync_fetch_and_add(&cpu_shutdown_gate, 1);
+		/*
+		 * After gate closure an existing scheduler handoff still owns
+		 * this token and must finish dropping its inherited rq lock.
+		 */
+		owner = READ_ONCE(cpu->owner);
+		if (gate >= MAX_THREADS &&
+		    (!owner || !lkl_ops->thread_equal(owner, self))) {
+			__sync_fetch_and_sub(&cpu_shutdown_gate, 1);
+			continue;
+		}
+		lkl_ops->mutex_lock(cpu_lock);
+		scheduled = cpu->owner && lkl_ops->thread_equal(cpu->owner, self);
+		if (scheduled) {
+			/*
+			 * A concurrent idle kick may have left one counted post.
+			 * Consume it at the next idle wait, after dropping the
+			 * token and completing any pending scheduler handoff.
+			 */
+			xchg(&cpu->idle_state, LKL_IDLE_RUNNING);
+		} else if (lkl_cpu_stopping()) {
+			lkl_ops->mutex_unlock(cpu_lock);
+			__sync_fetch_and_sub(&cpu_shutdown_gate, 1);
+			continue;
+		} else if (!cpu->owner && !cpu->handoffs && !cpu->target_handoff) {
+			WRITE_ONCE(cpu->idle_state, LKL_IDLE_RUNNING);
+			lkl_cpu_acquire_locked(cpu, self, false);
+		} else {
+			WRITE_ONCE(cpu->idle_state, LKL_IDLE_WAITING);
+			lkl_ops->mutex_unlock(cpu_lock);
+			__sync_fetch_and_sub(&cpu_shutdown_gate, 1);
+			continue;
+		}
+		lkl_ops->mutex_unlock(cpu_lock);
+		__sync_fetch_and_sub(&cpu_shutdown_gate, 1);
+		if (!scheduled)
+			lkl_cpu_enter(cpu);
+		return;
+	}
+	lkl_ops->thread_exit();
+}
+
+/* SMP releases from the parked idle host outside the swapper's RCU EQS. */
+void arch_cpu_idle(void)
+{
+	lkl_sched_profile_event(LKL_SCHED_PROFILE_IDLE_ENTRY);
+	if (lkl_cpu_stopping())
+		lkl_cpu_stop_local();
+	local_irq_enable();
+}
+
+int lkl_cpu_init(void)
+{
+	unsigned int nr;
+
+	for (nr = 0; nr < NR_CPUS; nr++)
+		lkl_cpus[nr].id = nr;
+	cpu_lock = lkl_ops->mutex_alloc(LKL_MUTEX_NOUNWIND);
+	cpu_sem = lkl_ops->sem_alloc(0);
+	cpu_shutdown_sem = lkl_ops->sem_alloc(0);
+
+	if (!cpu_lock || !cpu_sem || !cpu_shutdown_sem) {
+		lkl_cpu_cleanup(false);
+		return -ENOMEM;
+	}
+
+
+	return 0;
+}
+#else
 
 int lkl_cpu_try_run_irq(int irq)
 {
@@ -290,10 +976,6 @@ int lkl_cpu_try_run_irq(int irq)
 
 	return ret;
 }
-
-
-
-
 
 void lkl_cpu_shutdown(void)
 {
@@ -369,8 +1051,6 @@ void lkl_cpu_abort_init(void)
 	lkl_cpu_cleanup(false);
 }
 
-
-
 void wakeup_idle_host_task(void);
 
 /* Hand the lease to idle_host_task (syscalls.c). */
@@ -416,6 +1096,7 @@ int lkl_cpu_init(void)
 		return -ENOMEM;
 	}
 
-
 	return 0;
 }
+
+#endif

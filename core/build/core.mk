@@ -9,8 +9,8 @@ PS5_EXTRA_CFLAGS ?=
 ifneq ($(filter $(LKL_TARGET),freebsd ps5),$(LKL_TARGET))
 $(error LKL_TARGET must be freebsd or ps5)
 endif
-CORE_BUILD ?= $(if $(strip $(CORE_VERSION)),build/core-$(CORE_VERSION)$(if $(filter 1,$(LKL_CORE_TEST)),-test),$(if $(filter 1,$(LKL_CORE_TEST)),build/core-test,build/core))$(if $(filter ps5,$(LKL_TARGET)),-ps5)
-CORE_KERNEL_BUILD ?= $(if $(strip $(CORE_VERSION)),build/core-kernel-$(CORE_VERSION),build/core)$(if $(filter 1,$(CORE_QUARTET)),-quartet)$(if $(filter 1,$(CORE_THP)),-thp)
+CORE_BUILD ?= $(if $(strip $(CORE_VERSION)),build/core-$(CORE_VERSION)$(if $(filter 1,$(LKL_CORE_TEST)),-test),$(if $(filter 1,$(LKL_CORE_TEST)),build/core-test,build/core))$(if $(filter ps5,$(LKL_TARGET)),-ps5)$(if $(filter 1,$(CORE_SMP)),-smp)
+CORE_KERNEL_BUILD ?= $(if $(strip $(CORE_VERSION)),build/core-kernel-$(CORE_VERSION),build/core)$(if $(filter 1,$(CORE_QUARTET)),-quartet)$(if $(filter 1,$(CORE_THP)),-thp)$(if $(filter 1,$(CORE_SMP)),-smp)
 CORE_CONTAINER_IMAGE ?= localhost/lklfb-ps5-build:latest
 CORE_CC ?= gcc
 CORE_LD ?= ld
@@ -32,6 +32,11 @@ $(error CORE_THP=1 needs the quartet kernel (LKL_TARGET=ps5))
 endif
 endif
 CORE_CONTAINERS ?= 0              # 1: kernel gets config/lkl-containers.fragment (container blob; default off)
+# 1: SMP kernel fragment and core-side multi-token support (default off).
+CORE_SMP ?= 0
+# The PS5 profiler requests and drains stack samples for each CPU;
+# keep FreeBSD's SMP polling path and unused diagnostic ABI unchanged.
+CORE_KCFLAGS = $(KCFLAGS)$(if $(and $(filter ps5,$(LKL_TARGET)),$(filter 1,$(CORE_SMP))), -DLKL_PS5_TOKEN_SAMPLER=1)
 LKL_CORE_TEST ?= 0
 CORE_CFLAGS = $(if $(filter 1,$(CORE_QUARTET_SHIM)),-DLKL_QUARTET_SHIM=1) -O2 -g -std=gnu11 -ffreestanding -fno-builtin \
 	-fno-tree-loop-distribute-patterns -fno-stack-protector -fvisibility=hidden \
@@ -41,6 +46,9 @@ CORE_CFLAGS = $(if $(filter 1,$(CORE_QUARTET_SHIM)),-DLKL_QUARTET_SHIM=1) -O2 -g
 	-Ikernel/arch/lkl/include -I$(CORE_KERNEL_BUILD)/kernel -MMD -MP
 ifeq ($(CORE_THP),1)
 CORE_CFLAGS += -DLKL_PS5_MAP2M=1
+endif
+ifeq ($(CORE_SMP),1)
+CORE_CFLAGS += -DLKL_SMP=1
 endif
 CORE_SOURCES = core/entry/entry.S core/entry/blob_header.c core/entry/keep.c \
 	core/entry/ctl.c core/entry/vec.c core/entry/reset.c \
@@ -94,11 +102,13 @@ CORE_BUILDER = python3 core/build/build.py --build '$(CORE_BUILD)' \
 	--jobs '$(CORE_JOBS)' --cc '$(CORE_CC)' --ld '$(CORE_LD)' \
 	--objcopy '$(CORE_OBJCOPY)' --objdump '$(CORE_OBJDUMP)' \
 	--core-test '$(LKL_CORE_TEST)' --image '$(CORE_CONTAINER_IMAGE)' --kcflags='$(KCFLAGS)' --version='$(CORE_VERSION)' --lkl-target '$(LKL_TARGET)' --quartet '$(CORE_QUARTET)' --quartet-shim '$(CORE_QUARTET_SHIM)' --thp '$(CORE_THP)' --ps5-stages '$(PS5_CORE_STAGES)' --ps5-extra-cflags='$(PS5_EXTRA_CFLAGS)' $(if $(filter 1,$(CORE_CONTAINERS)),--containers) \
+	--smp '$(CORE_SMP)' \
 	--cache '$(CORE_KERNEL_CACHE)' --cache-gb '$(CORE_KERNEL_CACHE_GB)'
 CORE_PRIVATE_BUILDER = python3 core/build/private.py --name '$(PRIVATE)' \
 	--source '$(CORE_LKL_SOURCE)' --jobs '$(CORE_JOBS)' --cc '$(CORE_CC)' \
 	--ld '$(CORE_LD)' --objcopy '$(CORE_OBJCOPY)' --objdump '$(CORE_OBJDUMP)' \
 	--image '$(CORE_CONTAINER_IMAGE)' --kcflags='$(KCFLAGS)' \
+	--smp '$(CORE_SMP)' \
 	--cache '$(CORE_KERNEL_CACHE)' --cache-gb '$(CORE_KERNEL_CACHE_GB)'
 ifneq ($(strip $(PRIVATE)),)
 ifneq ($(strip $(CORE_VERSION)),)
@@ -149,7 +159,7 @@ core-kernel:
 	$(CORE_BUILDER) --target core-kernel-native
 
 core-kernel-native: $(CORE_BUILD)/source-inputs.json
-	python3 core/build/kernel.py --output $(CORE_KERNEL_BUILD) --source $(CORE_LKL_SOURCE) --jobs $(CORE_JOBS) --cc $(CORE_CC) --kcflags='$(KCFLAGS)' $(if $(filter 1,$(CORE_CONTAINERS)),--containers) $(if $(filter 1,$(CORE_QUARTET)),--quartet) $(if $(filter 1,$(CORE_THP)),--thp) --cache '$(CORE_KERNEL_CACHE)' --cache-gb '$(CORE_KERNEL_CACHE_GB)'
+	python3 core/build/kernel.py --output $(CORE_KERNEL_BUILD) --source $(CORE_LKL_SOURCE) --jobs $(CORE_JOBS) --cc $(CORE_CC) --kcflags='$(CORE_KCFLAGS)' $(if $(filter 1,$(CORE_CONTAINERS)),--containers) $(if $(filter 1,$(CORE_QUARTET)),--quartet) $(if $(filter 1,$(CORE_THP)),--thp) $(if $(filter 1,$(CORE_SMP)),--smp) --cache '$(CORE_KERNEL_CACHE)' --cache-gb '$(CORE_KERNEL_CACHE_GB)'
 
 $(CORE_KERNEL_BUILD)/kernel/lkl.o: core-kernel-native
 	@test -s $@
@@ -168,6 +178,7 @@ $(CORE_BUILD)/obj/%.o: %.S
 # partially linked LKL object into CALL. Preserve the original PIC opcodes.
 $(CORE_BUILD)/lkl-core.elf: $(CORE_OBJECTS) $(CORE_KERNEL_BUILD)/kernel/lkl.o $(CORE_LDS)
 	$(CORE_LD) -pie -static --no-dynamic-linker --no-undefined --no-relax -Bsymbolic \
+		$(if $(filter 1,$(CORE_SMP)),--defsym=__lkl_smp_blob=1) \
 		-z notext -z noexecstack -T $(CORE_LDS) -Map $(CORE_BUILD)/lkl-core.map \
 		-o $@ $(CORE_OBJECTS) $(CORE_KERNEL_BUILD)/kernel/lkl.o
 

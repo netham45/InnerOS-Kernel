@@ -53,7 +53,8 @@
  *   3  BOOT   LKL_CTL_BOOT (no disks, no mounts, no network, default command line) then HALT in the same call: the Linux kernel boots to its printk
  *             ring (read by the loader), the core is stopped and joined, nothing is left running.  Present only in PS5_CORE_STAGES=2 builds.
  *             RAM: bits 8..19 of the stage argument = MiB (0 = 64; clamped to 32..2048).  Flags: bits 20..31 (PS5_STAGE_F_*).
- *   The stage argument (rdx) is therefore: stage | MiB << 8 | flags << 20 (flags: 12 bits, PS5_STAGE_FLAG_SHIFT). */
+ *             bit 36 selects all PS5 CPUs for stages 3/4; clear selects Game CPUs. */
+#define PS5_STAGE_CPUS_ALL (1ull << 36)
 #define PS5_STAGE_F_MEMSURVEY   0x2   /* stages >= 2 (after INIT, before BOOT): log how much the page allocator hands out in the NORMAL and SYSTEM classes (ps5_adapt_survey), then give it all back; read-only dump of the four direct-memory units (raw words, area table, root pointer value) and the DMAP index words */
 #define PS5_STAGE_F_DMEMWALK    0x4   /* stages >= 2, with MEMSURVEY: bounded dump of the dmem segment-tree nodes (pointer chasing on a layout that is only partly proven: a wrong guess is a kernel panic, hence its own flag) */
 /* Direct-memory units (docs/PS5_DIRECT_MEMORY_NOTE.md 2): TEXT_BASE-relative image offsets */
@@ -156,6 +157,33 @@ typedef unsigned char       ps5_u8;
 typedef unsigned short      ps5_u16;
 typedef unsigned int        ps5_u32;
 typedef unsigned long long  ps5_u64;
+
+/* Adapter statistics are diagnostics, but writers on different tokens
+ * must not lose updates. UP retains its existing counter codegen. */
+#ifdef LKL_SMP
+typedef ps5_u32 __attribute__((__may_alias__)) ps5_stat_word;
+static inline void ps5_stats_read(void *out, const void *stats, unsigned words)
+{
+    ps5_stat_word *d = out;
+    const ps5_stat_word *s = stats;
+
+    for (unsigned i = 0; i < words; i++)
+        d[i] = __atomic_load_n(s + i, __ATOMIC_RELAXED);
+}
+#define PS5_STATS_READ(out, stats) ps5_stats_read((out), &(stats), sizeof(stats) / sizeof(ps5_u32))
+#define PS5_STAT_INC(v) __atomic_fetch_add(&(v), 1, __ATOMIC_RELAXED)
+#define PS5_STAT_DEC(v) __atomic_fetch_sub(&(v), 1, __ATOMIC_RELAXED)
+#define PS5_STAT_SET(v, x) __atomic_store_n(&(v), (x), __ATOMIC_RELAXED)
+#define PS5_STAT_GET(v) __atomic_load_n(&(v), __ATOMIC_RELAXED)
+#define PS5_STAT_OR(v, x) __atomic_fetch_or(&(v), (x), __ATOMIC_RELAXED)
+#else
+#define PS5_STATS_READ(out, stats) (*(out) = (stats))
+#define PS5_STAT_INC(v) ((v)++)
+#define PS5_STAT_DEC(v) ((v)--)
+#define PS5_STAT_SET(v, x) ((v) = (x))
+#define PS5_STAT_GET(v) (v)
+#define PS5_STAT_OR(v, x) ((v) |= (x))
+#endif
 
 struct ps5_module_ctx {                 /* module_context_v1 */
     ps5_u32 abi_version;

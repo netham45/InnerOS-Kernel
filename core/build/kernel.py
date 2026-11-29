@@ -161,6 +161,7 @@ def main():
     p.add_argument('--containers', action='store_true', help='append config/lkl-containers.fragment (veth/bridge/netfilter/nftables/more cgroup controllers)')
     p.add_argument('--quartet', action='store_true', help='append config/lkl-ps5.config: usermode quartets, 16 KiB projection granule (LKL_TARGET=ps5 and the quartet-shim test blobs)')
     p.add_argument('--thp', action='store_true', help='opt-in: also append config/lkl-ps5-thp.config (guest THP; needs --quartet; the core must be built with LKL_PS5_MAP2M, make CORE_THP=1)')
+    p.add_argument('--smp', action='store_true', help='append config/lkl-smp.fragment (make CORE_SMP=1)')
     p.add_argument('--cache', type=Path, default=Path.home() / '.cache/lkl-core/kernel-v1')
     p.add_argument('--cache-gb', type=float, default=12)
     args = p.parse_args()
@@ -169,7 +170,7 @@ def main():
     pin = (ROOT / 'kernel/.upstream').read_text().strip()
     commit, baseline = upstream_config(args.source, pin)
     toolchain, environment = toolchain_identity(args.cc), build_environment()
-    inputs = identity(ROOT, commit, baseline, args.host_mode, args.kcflags, toolchain, environment, args.containers, args.quartet, args.thp)
+    inputs = identity(ROOT, commit, baseline, args.host_mode, args.kcflags, toolchain, environment, args.containers, args.quartet, args.thp, args.smp)
     fragment = (ROOT / 'config/lkl-systemd.config').read_bytes()
     if digest(fragment) != inputs['config_fragment_sha256']:
         raise ValueError('kernel configuration changed while snapshotting')
@@ -188,6 +189,11 @@ def main():
         if digest(thp) != inputs['thp_fragment_sha256']:
             raise ValueError('THP kernel configuration changed while snapshotting')
         fragment += b'\n' + thp
+    if args.smp:
+        smp = (ROOT / 'config/lkl-smp.fragment').read_bytes()
+        if digest(smp) != inputs['smp_fragment_sha256']:
+            raise ValueError('SMP kernel configuration changed while snapshotting')
+        fragment += b'\n' + smp
 
     def build(entry):
         src = materialize(entry, args.source, commit, ROOT / 'kernel', inputs)
@@ -205,13 +211,15 @@ def main():
             required += '\nCONFIG_LKL_EXT_USER_QUARTET=y\nCONFIG_INPUT_JOYDEV=y\n'      # the PS5 guest's gamepad needs a /dev/input/js* node (Chromium/CEF, Firefox, GLFW enumerate joydev)
         if args.thp:
             required += '\nCONFIG_LKL_EXT_USER_THP=y\nCONFIG_TRANSPARENT_HUGEPAGE=y\n'
+        if args.smp:
+            required += '\nCONFIG_LKL_SMP=y\nCONFIG_SMP=y\nCONFIG_NR_CPUS=16\n'
         missing = missing_required((obj / '.config').read_text(), required)
         if missing:
             raise ValueError('effective kernel config lacks required options (unmet dependency or removed from the fragment): ' + ' '.join(missing))
         run(*command, '-j' + args.jobs, 'all')
         export_builtin_metadata(entry, obj)
         (obj / '.lkl-kcflags').write_text(args.kcflags)
-        if inputs != identity(ROOT, commit, baseline, args.host_mode, args.kcflags, toolchain, environment, args.containers, args.quartet, args.thp):
+        if inputs != identity(ROOT, commit, baseline, args.host_mode, args.kcflags, toolchain, environment, args.containers, args.quartet, args.thp, args.smp):
             raise ValueError('kernel inputs changed during build; cache entry not published')
 
     cache = KernelCache(args.cache, int(args.cache_gb * 1024 ** 3))

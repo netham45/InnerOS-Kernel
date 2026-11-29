@@ -20,6 +20,17 @@
 #define REC_BUCKETS 256u
 
 static struct host_rec *rec_tab[REC_BUCKETS];
+#ifdef LKL_SMP
+/*
+ * Cache the last current-slot lookup in each bucket. This works for endpoints,
+ * kthreads and control threads without depending on td_emuldata (which is
+ * ABI-owned and not valid on arbitrary BSD threads). A hit is curthread,
+ * bucket index, one record-pointer load and a td check: no list walk or lock.
+ * Records stay allocated until host quiescence; a recycled record is usable
+ * only by its current owner.
+ */
+static struct host_rec *cur_slot_cache[REC_BUCKETS];
+#endif
 
 /* tls keys */
 struct lkl_tls_key {
@@ -36,16 +47,40 @@ rec_hash(void *td)
     return (unsigned int)(((u64)(unsigned long)td >> 4) * 0x9E3779B97F4A7C15ull >> 56);
 }
 
-struct host_rec *
-host_rec_find(void *td)
+static inline struct host_rec *
+rec_find_bucket(void *td, unsigned int bucket)
 {
     struct host_rec *r;
 
-    for (r = H_LOAD(&rec_tab[rec_hash(td)]); r != NULL; r = r->next)
+    for (r = H_LOAD(&rec_tab[bucket]); r != NULL; r = r->next)
         if (H_LOAD(&r->td) == td)
             return r;
     return NULL;
 }
+
+struct host_rec *
+host_rec_find(void *td)
+{
+    return rec_find_bucket(td, rec_hash(td));
+}
+
+#ifdef LKL_SMP
+void **
+host_op_thread_cur_slot(void)
+{
+    void *td = host_curthread();
+    unsigned int bucket = rec_hash(td);
+    struct host_rec *r = __atomic_load_n(&cur_slot_cache[bucket], __ATOMIC_ACQUIRE);
+
+    if (r != NULL && __atomic_load_n(&r->td, __ATOMIC_RELAXED) == td)
+        return &r->linux_current;
+    r = rec_find_bucket(td, bucket);
+    if (r == NULL)
+        return NULL;
+    __atomic_store_n(&cur_slot_cache[bucket], r, __ATOMIC_RELEASE);
+    return &r->linux_current;
+}
+#endif
 
 struct host_rec *
 host_rec_acquire(void *td)
@@ -89,6 +124,9 @@ host_rec_release(struct host_rec *r)
     for (i = 0; i < HOST_TLS_KEYS; i++)
         __atomic_store_n(&r->tls[i], (void *)0, __ATOMIC_RELAXED);
     r->entry = NULL;
+#ifdef LKL_SMP
+    r->linux_current = NULL;
+#endif
     r->unwind_inhibit = 0;              /* a record is reused by a later thread (same td, or the first free one): no inhibit/budget of the previous owner */
     H_STORE(&r->ctl_budget_ms, 0);
     r->wchan = NULL;
@@ -117,6 +155,9 @@ host_rec_free_all(void)
     struct host_rec *r, *next;
 
     for (i = 0; i < REC_BUCKETS; i++) {
+#ifdef LKL_SMP
+        cur_slot_cache[i] = NULL;
+#endif
         r = rec_tab[i];
         rec_tab[i] = NULL;
         for (; r != NULL; r = next) {

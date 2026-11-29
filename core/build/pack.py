@@ -108,22 +108,29 @@ def main():
     for key in ('magic', 'version', 'size', 'flags', 'kimports_version', 'kabi_version', 'align'):
         if compiled[key] != fields[key]:
             raise SystemExit(f'ELF compiled with stale {key}; rebuild core objects against current headers')
+    config = args.config.read_text().splitlines()
+    flags = args.flags.read_text()
     # The PS5 projector reports a 16 KiB granule and the FreeBSD one 4 KiB: the kernel must be the matching build (docs/PS5_QUARTET_DESIGN.md).  The test-only quartet shim
     # (-DLKL_QUARTET_SHIM=1 in the flags file) is the one FreeBSD-target blob that needs the quartet kernel.
-    quartet_kernel = 'CONFIG_LKL_EXT_USER_QUARTET=y' in args.config.read_text().splitlines()
-    wants_quartet = contract['LKL_TARGET_BLOB_ALIGN'][0] == 4096 or '-DLKL_QUARTET_SHIM=1' in args.flags.read_text()
+    is_ps5 = contract['LKL_TARGET_BLOB_ALIGN'][0] == 4096
+    quartet_kernel = 'CONFIG_LKL_EXT_USER_QUARTET=y' in config
+    wants_quartet = is_ps5 or '-DLKL_QUARTET_SHIM=1' in flags
     if wants_quartet != quartet_kernel:
         raise SystemExit('kernel/blob mismatch: this blob %s the quartet kernel (CONFIG_LKL_EXT_USER_QUARTET=y) but the kernel build %s it; build the kernel with '
                          'CORE_QUARTET=1 (LKL_TARGET=ps5 implies it)' % ('needs' if wants_quartet else 'must not use', 'lacks' if wants_quartet else 'has'))
     # The 2 MiB leaf capability (-DLKL_PS5_MAP2M=1, make CORE_THP=1) and the guest THP kernel (CONFIG_LKL_EXT_USER_THP=y) go together: an old kernel rejects the core's granule word, a THP kernel needs the leaf.
-    thp_kernel = 'CONFIG_LKL_EXT_USER_THP=y' in args.config.read_text().splitlines()
-    thp_core = '-DLKL_PS5_MAP2M=1' in args.flags.read_text()
+    thp_kernel = 'CONFIG_LKL_EXT_USER_THP=y' in config
+    thp_core = '-DLKL_PS5_MAP2M=1' in flags
     if thp_core != thp_kernel:
         raise SystemExit('kernel/blob mismatch: this blob %s the THP kernel (CONFIG_LKL_EXT_USER_THP=y, make CORE_THP=1) but the kernel build %s it' % ('needs' if thp_core else 'must not use', 'lacks' if thp_core else 'has'))
+    smp_kernel = 'CONFIG_LKL_SMP=y' in config
+    smp_core = any(flag == '-DLKL_SMP' or flag.startswith('-DLKL_SMP=') for flag in flags.split())
+    if smp_core != smp_kernel:
+        raise SystemExit('kernel/blob mismatch: CONFIG_LKL_SMP and the core -DLKL_SMP define must agree (make CORE_SMP=1)')
     # A profiling build (-DLKL_PROF_GROUPS=N, PS5) must really contain the profiler: the sampler group (16) needs core/target/ps5/ps5_prof.c in the link.  boot.c references it strongly, so a
     # missing file already fails the link; this names the cause (the m3bint10 blobs once shipped without it because core.mk lost the source entry).
     import re
-    groups = re.search(r'-DLKL_PROF_GROUPS=(\d+)', args.flags.read_text())
+    groups = re.search(r'-DLKL_PROF_GROUPS=(\d+)', flags)
     if groups and int(groups.group(1)) & 16 and not any(name == 'lkl_target_prof_start' and shndx for name, info, shndx, value, size in elf.symbols()):
         raise SystemExit('profiling blob without the profiler: -DLKL_PROF_GROUPS=%s asks for the sampler but ps5_prof.c is not linked (check CORE_SOURCES in core/build/core.mk)' % groups.group(1))
     from provenance import metadata

@@ -54,6 +54,9 @@ int lkl_host_fini(void);
 
 /* The operations table handed to lkl_init().  Complete after lkl_host_init(). */
 extern struct lkl_host_operations lkl_core_host_ops;
+#ifdef LKL_SMP
+int lkl_host_register_smp_ops(void);
+#endif
 
 /* ---- DEAD state (plan 5, failure containment) ----------------------------- */
 
@@ -144,6 +147,9 @@ void *lkl_host_curthread(void);
  * BSD parent / fork1 caller for endpoints.  NULL before init / after fini. */
 void *lkl_host_kproc(void);
 void *lkl_host_anchor_td(void);
+#if LKL_TARGET_ID == 2
+void lkl_target_ps5_cpu_policy(int game);
+#endif
 
 /* The scheduler state of a host thread (the lease watchdog's question: is the holder on a CPU?).  @td is a holder's thread handle (the lease owner id == its struct thread
  * address).  Returns the FreeBSD td_state (TDS_INACTIVE 0, INHIBITED 1 = asleep, CAN_RUN 2, RUNQ 3 = runnable but not running, RUNNING 4 = on a CPU: the same enum on 11.0, 11.4
@@ -206,6 +212,13 @@ void lkl_target_ram_unmap(unsigned long long kva, unsigned long long bytes);    
 void lkl_target_stats_line(void);                                                                     /* LKL_TARGET_STATS_PERIOD_NS != 0: one counters-only ring line (no lease/locks taken, no kernel memory read) */
 void lkl_target_boot_ledger(unsigned long long now_ns);                                                    /* LKL_TARGET_BOOT_LEDGER: the first 3 s of the guest's tick programming: cumulative-counter ring lines every 50 ms (no lock, no kernel memory read) */
 int  lkl_target_pt_check_kva(unsigned long long kva, unsigned long long bytes, int leaf);                 /* LKL_TARGET_RAM_DONATION: may [kva, kva+bytes) of the kernel pmap be mapped without risking the page-table pool? (leaf: with 2 MiB leaves) 0 ok, -1 refuse */
+#if defined(LKL_SMP) && LKL_TARGET_RAM_DONATION
+/* Claim the potential domain-0 PT growth before native kva_alloc. On
+ * success call lkl_target_pt_drop_kva after kva_alloc returns. */
+int lkl_target_kva_claim(unsigned long long bytes, unsigned *pages);
+int lkl_target_pt_claim_kva(unsigned long long kva, unsigned long long bytes, int leaf, unsigned *pages);
+void lkl_target_pt_drop_kva(unsigned pages);
+#endif
 int  lkl_target_kva_precheck(unsigned long long bytes);                                                 /* LKL_TARGET_RAM_DONATION: called BEFORE kva_alloc(bytes): would growing the kernel KVA by up to `bytes` (the kernel pre-creates a page-table page per 2 MiB of new KVA) drain the page-table pool below its floor? 0 ok, -1 refuse (BOOT fails with ENOMEM, step 7) */
 int  lkl_target_ram_direct(unsigned long bytes, unsigned long long *kva);                                 /* LKL_TARGET_RAM_DONATION: 1 = use the arena, 0 = RAM is the DMAP view at *kva (nothing to map), -1 = the DMAP view was asked for and cannot be honoured */
 int lkl_target_ram_quiesce(void);                                                                      /* 0 = the guest's RAM may be released; EBUSY = an app that holds mappings of it has not quiesced yet (HALT waits, bounded, then returns EBUSY) */
@@ -248,7 +261,7 @@ extern int (*lkl_host_pri_hook)(void *td, int role);
  * Called in any thread context with no spin lock held; it must not sleep, take a sleeping lock or call Linux.  NULL (the default and the FreeBSD tier) = nothing. */
 #define LKL_BORN_FORK1 1
 #define LKL_BORN_THREAD 2
-/* CPU placement policy (PS5 LKL_TARGET_GAME_CORES_ONLY, default off; NULL = none, every tier but the PS5 test): the host layer calls it once for every LKL kthread, first thing it runs on the
+/* CPU placement policy (PS5 Game CPU set; NULL = none): the host layer calls it once for every LKL kthread, first thing it runs on the
  * thread itself (LKL_CPU_ROLE_KTHREAD, `name` = the kthread's name: "lkl-irq" the anchor, "lkl-task" every other kernel task), and the proc layer once for every new endpoint thread, after the
  * scheduler was told and just before the thread is made runnable (LKL_CPU_ROLE_FORK1 the main thread of a new process, LKL_CPU_ROLE_THREAD a clone thread; `td` = the NEW thread, name NULL): a
  * native thread inherits its creator's cpuset (sched_fork_thread), so the endpoint calls only VERIFY and count.  Never fails the thread: the return value is informational.  Called with no lock held,

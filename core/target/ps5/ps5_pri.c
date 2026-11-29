@@ -114,7 +114,7 @@ extern struct lkl_ktask *vec_ktask_of(void *td);      /* core/vec/vec_dispatch.c
 
 extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
 
-#include "ps5_cpu.inc"                          /* LKL_TARGET_GAME_CORES_ONLY (default off): cpu_bind_text / cpu_dump */
+#include "ps5_cpu.inc"                          /* PS5 BOOT affinity: cpu_bind_text / cpu_dump */
 
 static const struct lkl_kimports *ki;
 static void (*sched_prio_fn)(void *td, unsigned prio);
@@ -194,7 +194,19 @@ pri_hook(void *td, int role)
 }
 #elif LKL_PRI_RESCUE != 0 || LKL_PRI_CEILING != 0 || LKL_PRI_HALT_BOOST != 0
 #if LKL_PRI_RESCUE != 0
+#ifdef LKL_SMP
+static void *volatile rescued[LKL_BOOT_MAX_CPUS];
+
+static int rescue_slot(void *td)
+{
+    for (unsigned cpu = 0; cpu < LKL_BOOT_MAX_CPUS; cpu++)
+        if (__atomic_load_n(&rescued[cpu], __ATOMIC_ACQUIRE) == td)
+            return (int)cpu;
+    return -1;
+}
+#else
 static void *volatile rescued;                              /* the holder the sampler lent a priority (it ends the lend at its LEAVE) */
+#endif
 static struct { unsigned long long lent, ended, better, refused, borrowed, running, busy, stale; } rs;
 
 #endif
@@ -216,29 +228,71 @@ ceiling_sleep(int site)
     __atomic_fetch_add(&ce.sleeps, 1, __ATOMIC_RELAXED);
     if (td == NULL)
         return;
+#ifdef LKL_SMP
+    kt = vec_ktask_of(td);
+    if (kt == NULL) {
+        __atomic_fetch_add(&ce.foreign, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    /* The sampler may lend to a different token's holder concurrently.
+     * Inspect and publish the lend under the same native thread lock. */
+    ki->thread_lock_flags_(td, 0, "lkl", 0);
+#endif
+#if defined(LKL_SMP) && LKL_PRI_RESCUE != 0
+    if (rescue_slot(td) >= 0) {
+        __atomic_fetch_add(&ce.borrowed, 1, __ATOMIC_RELAXED);
+        goto unlock;
+    }
+#endif
     ps5_pri_read(td, &p);
+#ifdef LKL_SMP
+    if (__atomic_load_n(&kt->pri_slept, __ATOMIC_RELAXED)) {
+        __atomic_fetch_add(&ce.better, 1, __ATOMIC_RELAXED);
+        goto unlock;
+    }
+#endif
     if ((unsigned)p.flag >> 31) {                           /* sched_lend_prio would cap it at 255: never over-boost */
         __atomic_fetch_add(&ce.refused, 1, __ATOMIC_RELAXED);
+#ifdef LKL_SMP
+        goto unlock;
+#else
         return;
+#endif
     }
     if (p.pri <= (unsigned)LKL_PRI_CEILING) {               /* already as good (a kthread at 68, a thread the rescue lent): nothing to end later */
         __atomic_fetch_add(&ce.better, 1, __ATOMIC_RELAXED);
+#ifdef LKL_SMP
+        goto unlock;
+#else
         return;
+#endif
     }
     if (*(const volatile unsigned *)((const volatile unsigned char *)td + PS5_TD_FLAGS) & 1u) {     /* the kernel lends to it right now: not ours to end */
         __atomic_fetch_add(&ce.borrowed, 1, __ATOMIC_RELAXED);
+#ifdef LKL_SMP
+        goto unlock;
+#else
         return;
+#endif
     }
+#ifndef LKL_SMP
     kt = vec_ktask_of(td);
     if (kt == NULL) {                                       /* not an endpoint thread: no LEAVE would ever end a lend */
         __atomic_fetch_add(&ce.foreign, 1, __ATOMIC_RELAXED);
         return;
     }
     ki->thread_lock_flags_(td, 0, "lkl", 0);
+#endif
     sched_lend_fn(td, (unsigned)LKL_PRI_CEILING);
+#ifndef LKL_SMP
     ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
+#endif
     __atomic_store_n(&kt->pri_slept, (unsigned)(site >= 1 && site <= 3 ? site : 0) | 4u, __ATOMIC_RELEASE);   /* bit 2 = lent; low bits = the sleep site (1 cpu.sem, 2 switch, 3 bind) */
     __atomic_fetch_add(&ce.lent, 1, __ATOMIC_RELAXED);
+#ifdef LKL_SMP
+unlock:
+    ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
+#endif
 }
 
 /* LEAVE (end of the entry) or LEAK (start of the next one): the thread ends its own self-lend. */
@@ -253,9 +307,16 @@ ceiling_end(void *td, int leaked)
         const unsigned site = __atomic_load_n(&kt->pri_slept, __ATOMIC_ACQUIRE) & 3u;
 
         ki->thread_lock_flags_(td, 0, "lkl", 0);
+#ifdef LKL_SMP
+        if (*(const volatile unsigned short *)((const volatile char *)td + PS5_TD_PRIORITY) == LKL_PRI_CEILING)
+            sched_unlend_fn(td, PS5_PRI_UNLEND_NONE);
+        __atomic_store_n(&kt->pri_slept, 0u, __ATOMIC_RELEASE);
+        ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
+#else
         sched_unlend_fn(td, (unsigned)PS5_PRI_UNLEND_NONE);
         ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
         __atomic_store_n(&kt->pri_slept, 0u, __ATOMIC_RELEASE);
+#endif
         __atomic_fetch_add(leaked ? &ce.leaked : &ce.ended, 1, __ATOMIC_RELAXED);
         if (leaked) {
             unsigned long long slot = __atomic_fetch_add(&ce_leak_n, 1, __ATOMIC_RELAXED);
@@ -304,6 +365,9 @@ halt_boost(void *first)
         struct ps5_pri p;
 
         n++;
+#ifdef LKL_SMP
+        ki->thread_lock_flags_(td, 0, "lkl", 0);
+#endif
         ps5_pri_read(td, &p);
         if ((unsigned)p.flag >> 31) {                       /* sched_lend_prio would cap it at 255: never over-boost */
             __atomic_fetch_add(&hb.refused, 1, __ATOMIC_RELAXED);
@@ -312,11 +376,18 @@ halt_boost(void *first)
         } else if (*(const volatile unsigned *)((const volatile unsigned char *)td + PS5_TD_FLAGS) & 1u) {     /* the kernel lends to it already */
             __atomic_fetch_add(&hb.borrowed, 1, __ATOMIC_RELAXED);
         } else {
+#ifndef LKL_SMP
             ki->thread_lock_flags_(td, 0, "lkl", 0);
+#endif
             sched_lend_fn(td, (unsigned)LKL_PRI_HALT_BOOST);
+#ifndef LKL_SMP
             ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
+#endif
             __atomic_fetch_add(&hb.lent, 1, __ATOMIC_RELAXED);
         }
+#ifdef LKL_SMP
+        ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
+#endif
         td = *(void *volatile *)((unsigned char *)td + PS5_TD_PLIST_NEXT);
     }
     __atomic_fetch_add(&hb.threads, n, __ATOMIC_RELAXED);
@@ -346,6 +417,21 @@ pri_hook(void *td, int role)
 #if LKL_PRI_RESCUE != 0
     if (role == LKL_PRI_ROLE_ENTRY)
         return 1;
+#ifdef LKL_SMP
+    if (role == LKL_PRI_ROLE_LEAVE) {
+        int cpu = rescue_slot(td);
+
+        /* A split syscall can go to sleep and resume on another token. */
+        if (cpu >= 0) {
+            ki->thread_lock_flags_(td, 0, "lkl", 0);
+            if (*(const volatile unsigned short *)((const volatile char *)td + PS5_TD_PRIORITY) == LKL_PRI_RESCUE)
+                sched_unlend_fn(td, PS5_PRI_UNLEND_NONE);
+            __atomic_store_n(&rescued[cpu], NULL, __ATOMIC_RELEASE);
+            ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
+            __atomic_fetch_add(&rs.ended, 1, __ATOMIC_RELAXED);
+        }
+    }
+#else
     if (role == LKL_PRI_ROLE_LEAVE && __atomic_load_n(&rescued, __ATOMIC_ACQUIRE) == td) {
         ki->thread_lock_flags_(td, 0, "lkl", 0);
         if (__atomic_load_n(&rescued, __ATOMIC_ACQUIRE) == td) {
@@ -355,6 +441,7 @@ pri_hook(void *td, int role)
         }
         ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
     }
+#endif
 #else
     (void)td;
     (void)role;
@@ -363,6 +450,73 @@ pri_hook(void *td, int role)
 }
 
 #if LKL_PRI_RESCUE != 0
+#ifdef LKL_SMP
+static struct { void *prev; unsigned run; } rq[LKL_BOOT_MAX_CPUS];    /* sampler thread only */
+
+void
+ps5_pri_rescue_tick_cpu(unsigned cpu, void *td, char cls, unsigned long long held_ms)
+{
+    struct ps5_pri p;
+    unsigned st;
+    struct lkl_ktask *kt;
+    unsigned long long *counter;
+    const volatile unsigned char *t = td;
+
+    (void)held_ms;
+    if (cls != 'Q' || td == NULL || sched_lend_fn == NULL) {
+        rq[cpu].prev = NULL;
+        rq[cpu].run = 0;
+        return;
+    }
+    if (td != rq[cpu].prev) {
+        rq[cpu].prev = td;
+        rq[cpu].run = 1;
+        return;
+    }
+    if (++rq[cpu].run < LKL_PRI_RESCUE_TICKS || __atomic_load_n(&rescued[cpu], __ATOMIC_ACQUIRE) == td)
+        return;
+    rq[cpu].run = 0;
+    if (__atomic_load_n(&rescued[cpu], __ATOMIC_ACQUIRE) != NULL) {
+        __atomic_fetch_add(&rs.busy, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    if (vec_ktask_of(td) == NULL || ps5_prof_owner_now_cpu(cpu) != td) {
+        __atomic_fetch_add(&rs.stale, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    st = *(const volatile unsigned *)(t + PS5_TD_STATE);
+    if (st < 2u || st > 3u) {
+        __atomic_fetch_add(&rs.running, 1, __ATOMIC_RELAXED);
+        return;
+    }
+
+    ki->thread_lock_flags_(td, 0, "lkl", 0);
+    st = *(const volatile unsigned *)(t + PS5_TD_STATE);
+    ps5_pri_read(td, &p);
+    if (st != 2u && st != 3u)
+        counter = &rs.running;
+    else if (ps5_prof_owner_now_cpu(cpu) != td)
+        counter = &rs.stale;
+    else if (p.flag < 0)
+        counter = &rs.refused;
+    else if (p.pri <= (unsigned)LKL_PRI_RESCUE)
+        counter = &rs.better;
+    else if (rescue_slot(td) >= 0 ||
+             ((kt = vec_ktask_of(td)) != NULL && __atomic_load_n(&kt->pri_slept, __ATOMIC_RELAXED)))
+        counter = &rs.borrowed;
+    else if (kt == NULL)
+        counter = &rs.stale;
+    else if (*(const volatile unsigned *)(t + PS5_TD_FLAGS) & 1u)
+        counter = &rs.borrowed;
+    else {
+        sched_lend_fn(td, (unsigned)LKL_PRI_RESCUE);
+        __atomic_store_n(&rescued[cpu], td, __ATOMIC_RELEASE);
+        counter = &rs.lent;
+    }
+    ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
+    __atomic_fetch_add(counter, 1, __ATOMIC_RELAXED);
+}
+#else
 static struct { void *prev; unsigned run; } rq;             /* sampler thread only */
 
 void
@@ -430,6 +584,7 @@ ps5_pri_rescue_tick(void *td, char cls, unsigned long long held_ms)
     ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
     rq.run = 0;
 }
+#endif
 #endif
 #else
 static int
@@ -626,6 +781,16 @@ ps5_pri_bind(unsigned long long text_base, const struct lkl_kimports *imp)
 }
 
 #if LKL_PRI_RESCUE == 0
+#ifdef LKL_SMP
+void
+ps5_pri_rescue_tick_cpu(unsigned cpu, void *td, char cls, unsigned long long held_ms)
+{
+    (void)cpu;
+    (void)td;
+    (void)cls;
+    (void)held_ms;
+}
+#else
 void
 ps5_pri_rescue_tick(void *td, char cls, unsigned long long held_ms)
 {
@@ -633,6 +798,7 @@ ps5_pri_rescue_tick(void *td, char cls, unsigned long long held_ms)
     (void)cls;
     (void)held_ms;
 }
+#endif
 #endif
 
 /* ---- the lease owner at the sampler's ticks ---- */

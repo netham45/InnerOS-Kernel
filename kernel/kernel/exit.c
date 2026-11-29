@@ -75,6 +75,10 @@
 #include <asm/ext_user_mm.h>
 #include <asm/ext_user.h>
 #include <asm/cpu_acct.h>
+#ifdef CONFIG_LKL_SMP
+#include <asm/cpu.h>
+#endif
+#line 78
 #include <linux/ktime.h>
 #include <linux/ratelimit.h>
 
@@ -931,6 +935,12 @@ void __noreturn do_exit(long code)
 
 	lkl_exit_stage(2);
 	io_uring_files_cancel();
+#ifdef CONFIG_LKL_SMP
+	if (lkl_thread_detached_task(raw_smp_processor_id()) == tsk)
+		lkl_thread_charge_detached(tsk);
+	lkl_flush_native_time(tsk);
+#endif
+#line 934
 	exit_signals(tsk);  /* sets PF_EXITING */
 
 	seccomp_filter_release(tsk);
@@ -969,6 +979,9 @@ void __noreturn do_exit(long code)
 	if (acct)
 		LKL_ACCT_PH_LAP(LKL_CPU_ACCT_PH_EXIT_PRE, acct_pt, acct_po);
 	lkl_exit_stage(4);
+#ifdef CONFIG_LKL_SMP
+	lkl_ext_user_uaccess_reset();
+#endif
 	exit_mm();
 	if (acct)
 		LKL_ACCT_PH_LAP(LKL_CPU_ACCT_PH_EXIT_MM, acct_pt, acct_po);

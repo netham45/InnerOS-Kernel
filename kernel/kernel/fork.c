@@ -162,8 +162,17 @@ static int max_threads;		/* tunable limit on nr_threads */
 #define LKL_THREAD_GROUP_CAP_DEFAULT	450
 static int lkl_thread_cap __read_mostly = LKL_THREAD_CAP_AUTO;
 static int lkl_thread_group_cap __read_mostly = LKL_THREAD_GROUP_CAP_DEFAULT;
+#ifdef CONFIG_LKL_SMP
+/* Peak writers hold tasklist_lock; the host snapshot reads them locklessly. */
+#endif
 static unsigned int lkl_thread_cap_peak, lkl_thread_group_peak;
+#ifdef CONFIG_LKL_SMP
+static atomic64_t lkl_thread_cap_refused[3];	/* global user, kthread, group user */
+#define lkl_thread_refused_read(i) atomic64_read(&lkl_thread_cap_refused[i])
+#define lkl_thread_refused_inc(i) atomic64_inc(&lkl_thread_cap_refused[i])
+#else
 static u64 lkl_thread_cap_refused[3];	/* user (global), kthread, user (thread group); lease-serialized */
+#endif
 static atomic_t lkl_thread_cap_reserved = ATOMIC_INIT(0);
 
 /* Periodic observation only: no lease, host operation or tasklist lock. */
@@ -174,9 +183,15 @@ int lkl_thread_cap_snapshot(u64 out[6])
 	out[0] = READ_ONCE(nr_threads);
 	out[1] = READ_ONCE(lkl_thread_cap_peak);
 	out[2] = (u64)(unsigned int)READ_ONCE(lkl_thread_cap);	/* the configured global cap; (unsigned)-1 = derived from RAM */
+#ifdef CONFIG_LKL_SMP
+	out[3] = lkl_thread_refused_read(0);
+	out[4] = lkl_thread_refused_read(1);
+	out[5] = (u64)READ_ONCE(lkl_thread_group_peak) | ((u64)lkl_thread_refused_read(2) << 32);
+#else
 	out[3] = READ_ONCE(lkl_thread_cap_refused[0]);
 	out[4] = READ_ONCE(lkl_thread_cap_refused[1]);
 	out[5] = (u64)READ_ONCE(lkl_thread_group_peak) | (READ_ONCE(lkl_thread_cap_refused[2]) << 32);	/* low: largest thread group seen; high: clones refused by the group cap */
+#endif
 	return 0;
 }
 
@@ -220,12 +235,20 @@ static bool lkl_thread_cap_reserve(struct task_struct *p, u64 clone_flags)
 	if (!(p->flags & PF_KTHREAD)) {
 		if (cap && reserved > cap) {
 			atomic_dec(&lkl_thread_cap_reserved);
+#ifdef CONFIG_LKL_SMP
+			lkl_thread_refused_inc(0);
+#else
 			lkl_thread_cap_refused[0]++;
+#endif
 			return false;
 		}
 		if ((clone_flags & CLONE_THREAD) && gcap && READ_ONCE(current->signal->nr_threads) >= gcap) {
 			atomic_dec(&lkl_thread_cap_reserved);
+#ifdef CONFIG_LKL_SMP
+			lkl_thread_refused_inc(2);
+#else
 			lkl_thread_cap_refused[2]++;
+#endif
 			return false;
 		}
 	}
@@ -753,6 +776,18 @@ static void dup_mm_exe_file(struct mm_struct *mm, struct mm_struct *oldmm)
 
 #ifdef CONFIG_MMU
 /* Time one fork step of a managed mm (patch 0314); the value of expr is kept. */
+#ifdef CONFIG_LKL_SMP
+#define lkl_clone_pte_count() 0ULL
+#define LKL_ACCT_CLONE_STEP(mm, ph, aux, expr) ({ \
+	bool _acct = lkl_ext_user_mm_managed(mm); \
+	u64 _t0 = _acct ? lkl_cpu_acct_tsc() : 0; \
+	u64 _p0 = lkl_clone_pte_count(); \
+	__typeof__(expr) _r = (expr); \
+	if (_acct) \
+		lkl_cpu_acct_ph_add_aux((ph), lkl_cpu_acct_tsc() - _t0, 0, \
+					(aux) ? lkl_clone_pte_count() - _p0 : 0); \
+	_r; })
+#else
 #define LKL_ACCT_CLONE_STEP(mm, ph, aux, expr) ({ \
 	bool _acct = lkl_ext_user_mm_managed(mm); \
 	u64 _t0 = _acct ? lkl_cpu_acct_tsc() : 0; \
@@ -762,6 +797,7 @@ static void dup_mm_exe_file(struct mm_struct *mm, struct mm_struct *oldmm)
 		lkl_cpu_acct_ph_add_aux((ph), lkl_cpu_acct_tsc() - _t0, 0, \
 					(aux) ? lkl_cpu_acct_pte_total - _p0 : 0); \
 	_r; })
+#endif
 
 static __latent_entropy int __dup_mmap(struct mm_struct *mm,
 					struct mm_struct *oldmm);
@@ -771,12 +807,32 @@ static __latent_entropy int dup_mmap(struct mm_struct *mm,
 {
 	if (lkl_ext_user_mm_managed(oldmm)) {
 		u64 t0 = lkl_cpu_acct_tsc();
+#ifdef CONFIG_LKL_SMP
+		u64 p0 = lkl_clone_pte_count();
+#else
 		u64 p0 = lkl_cpu_acct_pte_total;
+#endif
 		u64 h0, hw0, h1, hw1;
 		int ret;
+#ifdef CONFIG_LKL_SMP
+		int cpu = raw_smp_processor_id();
+#endif
 
 		lkl_cpu_acct_ph_get(LKL_CPU_ACCT_PH_OP_PROJECT, &h0, &hw0);
 		ret = __dup_mmap(mm, oldmm);
+#ifdef CONFIG_LKL_SMP
+		/* The phase counters are local to the token. */
+		if (raw_smp_processor_id() == cpu)
+		{
+			lkl_cpu_acct_ph_get(LKL_CPU_ACCT_PH_OP_PROJECT, &h1, &hw1);
+			lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_CLONE_HOSTOP,
+						hw1 - hw0, 0, h1 - h0);
+		}
+		/* UP measures PTE installs while duplicating the managed mm. */
+		lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_CLONE_DUPMM,
+					lkl_cpu_acct_tsc() - t0, 0,
+					lkl_clone_pte_count() - p0);
+#else
 		lkl_cpu_acct_ph_get(LKL_CPU_ACCT_PH_OP_PROJECT, &h1, &hw1);
 		/* Host projection calls made while duplicating (the parent's
 		 * COW write-protect is projected per VMA): calls and time. */
@@ -786,6 +842,7 @@ static __latent_entropy int dup_mmap(struct mm_struct *mm,
 		lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_CLONE_DUPMM,
 			lkl_cpu_acct_tsc() - t0, 0,
 			lkl_cpu_acct_pte_total - p0);
+#endif
 		return ret;
 	}
 	return __dup_mmap(mm, oldmm);
@@ -2783,6 +2840,22 @@ static __latent_entropy struct task_struct *__copy_process(
 		goto bad_fork_core_free;
 	}
 
+#ifdef CONFIG_LKL_SMP
+	/*
+	 * Early admission is only a fast rejection. Hold tasklist_lock
+	 * and siglock across the check and nr_threads increment, so only
+	 * one concurrent clone can take the last slot.
+	 */
+	if ((clone_flags & CLONE_THREAD) && !(p->flags & PF_KTHREAD)) {
+		int gcap = READ_ONCE(lkl_thread_group_cap);
+
+		if (gcap && current->signal->nr_threads >= gcap) {
+			lkl_thread_refused_inc(2);
+			retval = -EAGAIN;
+			goto bad_fork_core_free;
+		}
+	}
+#endif
 
 	/* No more failure paths after this point. */
 
@@ -2824,7 +2897,11 @@ static __latent_entropy struct task_struct *__copy_process(
 		} else {
 			current->signal->nr_threads++;
 			if ((unsigned int)current->signal->nr_threads > lkl_thread_group_peak)
+#ifdef CONFIG_LKL_SMP
+				WRITE_ONCE(lkl_thread_group_peak, current->signal->nr_threads);
+#else
 				lkl_thread_group_peak = current->signal->nr_threads;
+#endif
 			current->signal->quick_threads++;
 			atomic_inc(&current->signal->live);
 			refcount_inc(&current->signal->sigcnt);
@@ -2835,7 +2912,11 @@ static __latent_entropy struct task_struct *__copy_process(
 		attach_pid(p, PIDTYPE_PID);
 		nr_threads++;
 		if ((unsigned int)nr_threads > lkl_thread_cap_peak)
+#ifdef CONFIG_LKL_SMP
+			WRITE_ONCE(lkl_thread_cap_peak, nr_threads);
+#else
 			lkl_thread_cap_peak = nr_threads;
+#endif
 	}
 	total_forks++;
 	hlist_del_init(&delayed.node);

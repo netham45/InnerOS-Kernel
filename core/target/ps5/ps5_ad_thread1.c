@@ -42,7 +42,7 @@ const struct ps5_thread1_raw *ps5_ad_thread1_raw_get(void)
 
 void ps5_ad_thread1_stats(struct ps5_thread1_stats *out)
 {
-    *out = stats;
+    PS5_STATS_READ(out, stats);
 }
 
 /* The slot of every adapter is stored with the exact kimports field type in view: a signature drift is a compile error here, not a kernel panic. */
@@ -103,12 +103,12 @@ void ps5_ki_thread_free(void *td)
     void *p;
 
     if (td == 0 || (p = td_proc(td)) == 0) {
-        stats.free_refused++;
+        PS5_STAT_INC(stats.free_refused);
         lkl_printf("ps5: thread_free refused td=%p (no td_proc)\n", td);
         return;
     }
     if (!(*(volatile ps5_u32 *)((char *)td + PS5_TH1_TD_PFLAGS) & PS5_TH1_TDP_KTHREAD) && special_charge_proc(p)) {
-        stats.free_refused++;
+        PS5_STAT_INC(stats.free_refused);
         lkl_printf("ps5: thread_free refused td=%p: its process is of the special charge type\n", td);
         return;
     }
@@ -127,13 +127,13 @@ int ps5_ki_kern_thr_alloc(void *p, int pages, void **newtd)
     void *cur, *curp, *td;
 
     if (newtd == 0) {
-        stats.kern_refused++;
+        PS5_STAT_INC(stats.kern_refused);
         lkl_printf("ps5: kern_thr_alloc refused: no result pointer\n");
         return LKL_EINVAL;
     }
     *newtd = 0;
     if (p == 0) {
-        stats.kern_refused++;
+        PS5_STAT_INC(stats.kern_refused);
         lkl_printf("ps5: kern_thr_alloc refused: no process\n");
         return LKL_EINVAL;
     }
@@ -142,26 +142,26 @@ int ps5_ki_kern_thr_alloc(void *p, int pages, void **newtd)
     cur = curthread();
     curp = cur != 0 ? td_proc(cur) : 0;
     if (curp == 0 || *(volatile ps5_u32 *)((char *)curp + PS5_TH1_PROC_UIDCHARGE) != *(volatile ps5_u32 *)((char *)p + PS5_TH1_PROC_UIDCHARGE)) {
-        stats.kern_refused++;
+        PS5_STAT_INC(stats.kern_refused);
         lkl_printf("ps5: kern_thr_alloc refused: creator and target process are charged to different uids\n");
         return LKL_EINVAL;
     }
     if (special_charge_proc(curp) || special_charge_proc(p)) {
-        stats.kern_refused++;
+        PS5_STAT_INC(stats.kern_refused);
         lkl_printf("ps5: kern_thr_alloc refused: a process of the special charge type\n");
         return LKL_EINVAL;
     }
     if (*(volatile int *)((char *)p + PS5_TH1_PROC_NUMTHREADS) >= *raw.max_threads_per_proc) {     /* 0x477afe-0x477b0b, 0x477bee-0x477bf4 */
-        stats.kern_proclim++;
+        PS5_STAT_INC(stats.kern_proclim);
         return PS5_TH1_EPROCLIM;
     }
     td = raw.thread_alloc_charged(pages);
     if (td == (void *)-1) {                                 /* 0x477b18-0x477b1c, 0x477bff: EPERM */
-        stats.kern_charge_refused++;
+        PS5_STAT_INC(stats.kern_charge_refused);
         return LKL_EPERM;
     }
     if (td == 0) {                                          /* 0x477b2b-0x477b2e: ENOMEM */
-        stats.kern_nomem++;
+        PS5_STAT_INC(stats.kern_nomem);
         return LKL_ENOMEM;
     }
     /* A charged thread must be uncharged by thread_free: TDP_KTHREAD (stale in the recycled zone item, never cleared by thread_ctor) would skip that.
@@ -169,7 +169,7 @@ int ps5_ki_kern_thr_alloc(void *p, int pages, void **newtd)
      * matters for the charge is cleared here so the guarantee does not depend on the caller doing the same zeroing before any failure path. */
     *(volatile ps5_u32 *)((char *)td + PS5_TH1_TD_PFLAGS) &= ~PS5_TH1_TDP_KTHREAD;
     *newtd = td;
-    stats.kern_alloc_ok++;
+    PS5_STAT_INC(stats.kern_alloc_ok);
     return 0;
 }
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Build and run tests/core_host_ops_host.c (core/host/ against mocked kernel imports).
 
-Writes build/core-host-ops/result.json with the real exit status, timed_out and
-the program's JSON summary line.  Usage: tests/core_host_ops_host.py [--repeat N] [--tsan] [--asan]
+Writes build/core-host-ops/result[-ps5|-smp].json with the real exit status, timed_out and
+the program's JSON summary line. Usage: tests/core_host_ops_host.py [--repeat N] [--tsan] [--asan] [--smp]
 """
 import argparse, json, os, subprocess, sys, time
 
@@ -18,14 +18,20 @@ def main():
     ap.add_argument("--repeat", type=int, default=1)
     ap.add_argument("--tsan", action="store_true")
     ap.add_argument("--asan", action="store_true")
+    ap.add_argument("--smp", action="store_true", help="compile SMP host operations and exercise two-holder DEAD quiescence")
     ap.add_argument("--target", choices=("freebsd", "ps5"), default="freebsd", help="compile the host layer for this lkl_target.h target (granule-checking mock pmap)")
     ap.add_argument("--timeout", type=int, default=150)
     a = ap.parse_args()
+    if a.smp and a.target != "freebsd":
+        ap.error("--smp needs the freebsd target")
     os.makedirs(OUT, exist_ok=True)
-    exe = os.path.join(OUT, "core_host_ops_host" + ("_tsan" if a.tsan else "") + ("_asan" if a.asan else "") + ("_ps5" if a.target == "ps5" else ""))
+    variant = "-smp" if a.smp else "-ps5" if a.target == "ps5" else ""
+    exe = os.path.join(OUT, "core_host_ops_host" + ("_tsan" if a.tsan else "") + ("_asan" if a.asan else "") + variant.replace("-", "_"))
     cc = ["gcc", "-O1", "-g", "-pthread", "-Wall", "-Wextra", "-DLKL_HOST_TEST", "-DLKL_CORE_TEST=1", "-std=gnu11",
           "-I" + HOST, "-I" + os.path.join(ROOT, "core", "include"),
           "-I" + os.path.join(ROOT, "kernel", "arch", "lkl", "include")]
+    if a.smp:
+        cc.append("-DLKL_SMP=1")
     if a.target == "ps5":
         cc += ["-DLKL_TARGET_PS5=1", "-DLKL_PROF_GROUPS=12"]       # 12 = FT + MW: the PS5 default (0) compiles the missed-wake counters out, which this file asserts on (the FreeBSD tier's default is 12)
     if a.tsan:
@@ -52,7 +58,7 @@ def main():
                          "stdout": out.strip().splitlines()[-1:] , "stderr_tail": err.strip().splitlines()[-5:]})
     rec = {"test": "core_host_ops_host", "build_exit": b.returncode, "build_stderr": b.stderr[-2000:], "runs": runs,
            "ok": b.returncode == 0 and bool(runs) and all(r["exit"] == 0 and not r["timed_out"] for r in runs)}
-    with open(os.path.join(OUT, "result.json" if a.target == "freebsd" else "result-ps5.json"), "w") as f:
+    with open(os.path.join(OUT, "result" + variant + ".json"), "w") as f:
         json.dump(rec, f, indent=1)
     print(json.dumps(rec))
     return 0 if rec["ok"] else 1

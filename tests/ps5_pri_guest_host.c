@@ -22,9 +22,17 @@ int lkl_printf(const char *fmt, ...)
 }
 void lkl_host_threads_each(void (*fn)(void *, const char *, int, void *), void *arg) { (void)fn; (void)arg; }
 struct lkl_host_operations lkl_core_host_ops;
+#ifdef SMP_RESCUE_TEST
+static void *owners[LKL_BOOT_MAX_CPUS];
+static void *g_cur;
+void *ps5_prof_owner_now_cpu(unsigned cpu) { return owners[cpu]; }
+#else
 static void *g_cur, *g_owner;
+#endif
 void *lkl_host_curthread(void) { return g_cur; }
+#ifndef SMP_RESCUE_TEST
 void *ps5_prof_owner_now(void) { return g_owner; }
+#endif
 static struct lkl_ktask g_kt[32];
 static void *g_ktd[32];
 struct lkl_ktask *vec_ktask_of(void *td)
@@ -64,9 +72,11 @@ static struct td *mk(unsigned pri, unsigned base, unsigned user, int flag, unsig
     }
     return t;
 }
+#ifndef SMP_RESCUE_TEST
 static void (*real_tick)(void *, char, unsigned long long) = ps5_pri_rescue_tick;
 static void tickf(void *td, char c, unsigned long long ms) { g_owner = td; real_tick(td, c, ms); }
 #define ps5_pri_rescue_tick(...) tickf(__VA_ARGS__)
+#endif
 static unsigned short us(struct td *t, unsigned off) { return *(unsigned short *)(t->b + off); }
 static int fails;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
@@ -92,6 +102,39 @@ int main(void)
     ps5_pri_sched_override = m_nop; ps5_pri_user_override = m_nop; ps5_pri_lend_override = m_lend; ps5_pri_unlend_override = m_unlend;
     lock_a = calloc(1, 0x40);
     ps5_pri_bind(0x1000, &ki);
+#ifdef SMP_RESCUE_TEST
+    {
+        struct td *a = mk(740, 740, 740, 0, 0, 3), *b = mk(750, 750, 750, 0, 0, 3);
+
+        *(void **)a = *(void **)b = lock_a;
+        owners[0] = a;
+        owners[1] = b;
+        for (unsigned j = 0; j < LKL_PRI_RESCUE_TICKS; j++) {
+            ps5_pri_rescue_tick_cpu(0, a, 'Q', 10);
+            ps5_pri_rescue_tick_cpu(1, b, 'Q', 10);
+        }
+        CHECK(lend_n == 2 && rescue_slot(a) == 0 && rescue_slot(b) == 1);
+        g_cur = a;
+        lkl_core_host_ops.sleep_pri(1);
+        CHECK(lend_n == 2 && !vec_ktask_of(a)->pri_slept);
+        /* The holder changed CPU before leave; it still ends only its lend. */
+        owners[0] = NULL;
+        owners[1] = a;
+        lkl_host_pri_hook(a, LKL_PRI_ROLE_LEAVE);
+        CHECK(unlent_n == 1 && rescue_slot(a) == -1 && rescue_slot(b) == 1);
+        lkl_host_pri_hook(b, LKL_PRI_ROLE_LEAVE);
+        CHECK(unlent_n == 2 && rescue_slot(b) == -1);
+
+        owners[0] = a;
+        owners[1] = b;
+        ps5_pri_rescue_tick_cpu(0, NULL, 'O', 0);
+        race_td = a;
+        race_state = 4;
+        for (unsigned j = 0; j < LKL_PRI_RESCUE_TICKS; j++)
+            ps5_pri_rescue_tick_cpu(0, a, 'Q', 10);
+        CHECK(lend_n == 2 && rs.running == 1);
+    }
+#endif
 #ifdef GUEST_TEST
     {
         struct td *cr = mk(68, 68, 700, 0, 0, 0), *ch;

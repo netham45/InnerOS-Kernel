@@ -74,6 +74,25 @@ static int ptx_find(struct lkl_vmproj *vp)
 static void
 target_vp_attached(struct lkl_vmproj *vp)
 {
+#ifdef LKL_SMP
+    unsigned slot;
+
+    /* Only attach creates membership, while holding vp->lock. Stable
+     * indices let quiesce walk even when a preceding vmproj is released. */
+    ptx_lock();
+    for (slot = 0; slot < ptx_n && ptx_tab[slot].vp; slot++)
+        ;
+    if (slot < PTX_MAX) {
+        ptx_tab[slot].vp = vp;
+        ptx_tab[slot].busy = 0;
+        vp->ptx_registered = 1;
+        if (slot == ptx_n)
+            ptx_n++;
+    } else {
+        ptx_overflow++;
+    }
+    ptx_unlock();
+#else
     int registered = 0;
 
     ptx_lock();
@@ -90,6 +109,7 @@ target_vp_attached(struct lkl_vmproj *vp)
     ptx_unlock();
     if (registered && ps5_ptres_active())
         ptx_set_domain(vp->pmap, PS5_PT_EXT_DOMAIN);
+#endif
 }
 
 static void
@@ -105,7 +125,13 @@ target_vp_pre_release(struct lkl_vmproj *vp)
             return;
         }
         if (ptx_tab[i].busy == 0) {
+#ifdef LKL_SMP
+            ptx_tab[i].vp = NULL;
+            while (ptx_n && !ptx_tab[ptx_n - 1].vp)
+                ptx_n--;
+#else
             ptx_tab[i] = ptx_tab[--ptx_n];
+#endif
             ptx_unlock();
             return;
         }
@@ -123,7 +149,9 @@ lkl_mm_ptres_quiesce(void)
 
     for (;;) {
         struct lkl_vmproj *vp;
+#ifndef LKL_SMP
         int j;
+#endif
 
         ptx_lock();
         if (i >= ptx_n) {
@@ -131,6 +159,13 @@ lkl_mm_ptres_quiesce(void)
             break;
         }
         vp = ptx_tab[i].vp;
+#ifdef LKL_SMP
+        if (!vp) {
+            ptx_unlock();
+            i++;
+            continue;
+        }
+#endif
         ptx_tab[i].busy++;
         ptx_unlock();
         OPS->mutex_lock(vp->lock);
@@ -141,9 +176,13 @@ lkl_mm_ptres_quiesce(void)
         }
         OPS->mutex_unlock(vp->lock);
         ptx_lock();
+#ifdef LKL_SMP
+        ptx_tab[i].busy--;            /* release cannot remove an entry during a pin */
+#else
         j = ptx_find(vp);
         if (j >= 0)
             ptx_tab[j].busy--;
+#endif
         ptx_unlock();
         i++;
     }
@@ -246,12 +285,26 @@ leaf_map(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
             goto ineligible;
     }
     pt = ps5_pt_need_split(vp->pmap, va, LEAF_BYTES, 1, &upper);          /* a leaf needs no PT page: only missing PDP/PD pages (domain 0) */
+#ifdef LKL_SMP
+    if (ps5_ptpool_claim(pt + upper) != 0) {
+#else
     if (ps5_ptpool_allow(pt + upper) != 0) {
+#endif
         shortage_note();
         return -E_AGAIN;
     }
+#ifdef LKL_SMP
+    {
+        int err = ps5_mm_map_pa(vp->pmap, va, LEAF_BYTES, pa0, prot, PS5_MEMATTR_WB);
+
+        ps5_ptpool_drop(pt + upper);
+        if (err)
+            return -E_NOMEM;
+    }
+#else
     if (ps5_mm_map_pa(vp->pmap, va, LEAF_BYTES, pa0, prot, PS5_MEMATTR_WB) != 0)
         return -E_NOMEM;
+#endif
     if (ps5_pde_probe(vp->pmap, va, &e) != 0 || (e & PS5_PTE_SEEN) == 0 || (e & PS5_PTE_PS) == 0 || (e & PS5_PTE_U) == 0 || (e & 0x000fffffffe00000ull) != pa0 ||
         ((e & PS5_PTE_RW) != 0) != ((prot & LKL_MM_PROT_WRITE) != 0) || ((e & PS5_PTE_NX) == 0) != ((prot & LKL_MM_PROT_EXEC) != 0)) {
         (void)ps5_mm_remove(vp->pmap, va, va + LEAF_BYTES);              /* not the entry we asked for: never leave it mapped */
@@ -384,6 +437,29 @@ granule_map(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
         /* Sony's pmap_enter PANICS when its page-table pool is empty: back off before it can.  With the private reserve installed the PT-level pages come from it (the pmap's domain byte), the PDP/PD pages
          * still from domain 0; when the reserve has no room the pmap is pointed back at domain 0 and the legacy floor guard decides. */
         ps5_u32 upper, pt = ps5_pt_need_split(vp->pmap, o->address, G_BYTES, 0, &upper), pool0 = pt + upper;
+#ifdef LKL_SMP
+        ps5_u32 private_pt = 0;
+
+        if (pt && vp->ptx_registered && ps5_ptres_claim(pt)) {
+            private_pt = pt;
+            pool0 = upper;
+        }
+        if (ps5_ptpool_claim(pool0)) {
+            ps5_ptres_drop(private_pt);
+            shortage_note();
+            return -E_AGAIN;
+        }
+        if (private_pt)
+            ptx_set_domain(vp->pmap, PS5_PT_EXT_DOMAIN);
+        e = page != 0 ? ps5_mm_enter(vp->pmap, o->address, page, LKL_MM_PROT_READ, 0) :
+            ps5_ram_enter_pa(vp->pmap, o->address, pa4[0], LKL_MM_PROT_READ, 0);
+        if (private_pt)
+            ptx_set_domain(vp->pmap, 0);
+        ps5_ptpool_drop(pool0);
+        ps5_ptres_drop(private_pt);
+        if (e != 0)
+            return -E_NOMEM;
+#else
 
         if (pt != 0 && ps5_ptres_active()) {
             const int ext = ps5_ptres_room(pt);
@@ -402,6 +478,7 @@ granule_map(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
             ps5_ram_enter_pa(vp->pmap, o->address, pa4[0], LKL_MM_PROT_READ, 0);
         if (e != 0)
             return -E_NOMEM;
+#endif
     }
     e = ps5_pte_set(vp->pmap, o->address, 0xf, acc, NULL);
     if (e < 0)

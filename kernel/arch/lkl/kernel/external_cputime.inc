@@ -22,7 +22,14 @@
 static const struct lkl_ext_user_cputime_ops *lkl_cputime_ops;
 static struct hrtimer lkl_cputime_timer;
 static bool lkl_cputime_timer_inited;
+#ifdef CONFIG_LKL_SMP
+static bool lkl_cputime_timer_on;
+/* Also covers rearm requests that race an in-progress scan. */
+static DEFINE_RAW_SPINLOCK(lkl_cputime_lock);
+static bool lkl_cputime_rearm;
+#else
 static bool lkl_cputime_timer_on;	/* under the CPU lease */
+#endif
 #define LKL_CPUTIME_POLL_NS	(NSEC_PER_SEC / HZ)
 
 int lkl_ext_user_register_cputime_ops(const struct lkl_ext_user_cputime_ops *ops)
@@ -37,6 +44,53 @@ static enum hrtimer_restart lkl_cputime_poll(struct hrtimer *timer)
 	const struct lkl_ext_user_cputime_ops *ops = __atomic_load_n(&lkl_cputime_ops, __ATOMIC_ACQUIRE);
 	struct lkl_external_task *handle;
 	bool armed = false;
+#ifdef CONFIG_LKL_SMP
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&lkl_cputime_lock, flags);
+	lkl_cputime_rearm = false;
+	raw_spin_unlock_irqrestore(&lkl_cputime_lock, flags);
+
+	external_registry_read_lock();
+	for_each_external_handle(handle) {
+		struct task_struct *task = handle->task;
+		lkl_thread_t owner;
+		bool native;
+		u64 ns;
+
+		if (!task || READ_ONCE(task->exit_state) || !lkl_cpu_timers_armed(task))
+			continue;
+		armed = true;
+		if (!ops || !ops->sample_user_time)
+			continue;
+		external_registry_lock_irqsave(flags);
+		owner = READ_ONCE(handle->owner);
+		ns = 0;
+		native = owner && !READ_ONCE(task->thread.ext_user_active);
+		native &= READ_ONCE(task->thread.ext_user_parked);
+		if (native) {
+			ops->sample_user_time(owner, handle);
+			ns = lkl_external_task_take_user_ns(handle);
+		}
+		external_registry_unlock_irqrestore(flags);
+		if (!native)
+			continue;
+		if (ns)
+			atomic64_add(ns, &task->thread.pending_user_ns);
+		lkl_flush_native_time(task);
+		lkl_run_posix_cpu_timers_for(task);
+	}
+	external_registry_read_unlock();
+	raw_spin_lock_irqsave(&lkl_cputime_lock, flags);
+	armed |= lkl_cputime_rearm;
+	if (!armed) {
+		lkl_cputime_timer_on = false;
+		raw_spin_unlock_irqrestore(&lkl_cputime_lock, flags);
+		return HRTIMER_NORESTART;
+	}
+	hrtimer_forward_now(timer, ns_to_ktime(LKL_CPUTIME_POLL_NS));
+	raw_spin_unlock_irqrestore(&lkl_cputime_lock, flags);
+#else
 
 	list_for_each_entry(handle, &external_tasks, list) {
 		struct task_struct *task = handle->task;
@@ -60,13 +114,24 @@ static enum hrtimer_restart lkl_cputime_poll(struct hrtimer *timer)
 		return HRTIMER_NORESTART;
 	}
 	hrtimer_forward_now(timer, ns_to_ktime(LKL_CPUTIME_POLL_NS));
+#endif
 	return HRTIMER_RESTART;
 }
 
 void lkl_cputime_poll_arm(void)
 {
+#ifdef CONFIG_LKL_SMP
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&lkl_cputime_lock, flags);
+	if (lkl_cputime_timer_on) {
+		lkl_cputime_rearm = true;
+		goto unlock;
+	}
+#else
 	if (lkl_cputime_timer_on)
 		return;
+#endif
 	if (!lkl_cputime_timer_inited) {
 		hrtimer_init(&lkl_cputime_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 		lkl_cputime_timer.function = lkl_cputime_poll;
@@ -74,4 +139,8 @@ void lkl_cputime_poll_arm(void)
 	}
 	lkl_cputime_timer_on = true;
 	hrtimer_start(&lkl_cputime_timer, ns_to_ktime(LKL_CPUTIME_POLL_NS), HRTIMER_MODE_REL);
+#ifdef CONFIG_LKL_SMP
+unlock:
+	raw_spin_unlock_irqrestore(&lkl_cputime_lock, flags);
+#endif
 }

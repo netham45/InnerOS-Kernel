@@ -67,7 +67,7 @@ def kernel_cmdline(extra=''):
     return text
 
 
-def boot_command(ctl, work_image, seed_image, memory_mib, ssh_port, vnc_port=None, bind='0.0.0.0', *, trace=False, lease_watchdog_ms=0):
+def boot_command(ctl, work_image, seed_image, memory_mib, ssh_port, vnc_port=None, bind='0.0.0.0', *, trace=False, lease_watchdog_ms=0, ncpus=None):
     """Boot PID 1 with a private root disk and a read-only NoCloud seed."""
     if not MIN_MEMORY_MIB <= memory_mib <= MAX_MEMORY_MIB:
         raise ValueError(f'memory must be {MIN_MEMORY_MIB}..{MAX_MEMORY_MIB} MiB (the {SLOT_VM_RAM_MIB} MiB slot VM minus {HOST_HEADROOM_MIB} MiB for FreeBSD)')
@@ -87,6 +87,8 @@ def boot_command(ctl, work_image, seed_image, memory_mib, ssh_port, vnc_port=Non
     if lease_watchdog_ms:
         args += ['--lease-watchdog-ms', str(lease_watchdog_ms)]
     args += shlex.split(os.environ.get('K6_BOOT_EXTRA', ''))      # exploratory runs only, e.g. K6_BOOT_EXTRA=--fastcall (opt-in raw syscall fast path)
+    if ncpus is not None:
+        args += ['--ncpus', str(ncpus)]
     return shlex.join(args)
 
 
@@ -121,7 +123,8 @@ def guest_script(args, names, seed_source):
     stall_min = getattr(args, 'stall_min_syscalls', DEFAULT_STALL_MIN_SYSCALLS)
     w = names
     boot = boot_command(ctl, w['work'], w['seed'], args.memory_mib, args.runtime_port, args.vnc_port, args.bind,
-                        trace=getattr(args, 'trace', False), lease_watchdog_ms=1500 if getattr(args, 'blob_test', False) else 0)
+                        trace=getattr(args, 'trace', False), lease_watchdog_ms=1500 if getattr(args, 'blob_test', False) else 0,
+                        ncpus=getattr(args, 'ncpus', None))
     q = shlex.quote
     trace_start = ''
     if getattr(args, 'trace', False):
@@ -402,7 +405,10 @@ def plan(args):
     sync = ['sync', kmod_src, *([f'{tree}/tools/lklctl']
                                          if tree else ['tools/lklctl']), blob, bundle] + ([str(args.seed_local)] if args.seed_local else [])
     forward = ['--forward', host_forward(args.slot, args.runtime_port)] if getattr(args, 'probes', False) else []
-    steps = [('up', ['up', '--tier', args.tier, '--timeout', '300', *forward]),
+    up = ['up', '--tier', args.tier, '--timeout', '300', *forward]
+    if getattr(args, 'smp', None) is not None:
+        up += ['--smp', str(args.smp)]
+    steps = [('up', up),
              ('stage-inputs', ['stage-inputs', '--timeout', '600']),      # the authenticated image + seed (a reset slot has none)
              ('sync', sync),
              ('install-frozen-abi', ['run', '--setup-transport', '--timeout', '120', '--', install_abi]),
@@ -599,9 +605,10 @@ def execute(args, names, steps):
     guest_stdout = ''
     results = {}
     probe_result = None
+    ncpus = getattr(args, 'ncpus', None)
     with args.output.open('a') as ledger:
         def emit(row):
-            ledger.write(json.dumps(row, sort_keys=True, default=str) + '\n')
+            ledger.write(json.dumps({**row, 'ncpus': ncpus}, sort_keys=True, default=str) + '\n')
             ledger.flush()
 
         stopped = False
@@ -660,11 +667,10 @@ def execute(args, names, steps):
                                  timeout_seconds=outer,
                                  guest_timeout_seconds=int(argv_[argv_.index('--timeout') + 1]) if '--timeout' in argv_ else None,
                                  ok=(ok(status) and timed_out is False and guest_ok))
-            ledger.write(json.dumps(dict(kind='command', step=name, command=command, started=started, ended=time.time(),
-                                         blob_sha256=getattr(args, 'blob_sha256', None), stdout=out, stderr=err, guest=guest,
-                                         **results[name]), sort_keys=True) + '\n')
-            ledger.flush()
-            print(json.dumps(dict(step=name, **results[name])), flush=True)
+            emit(dict(kind='command', step=name, command=command, started=started, ended=time.time(),
+                      blob_sha256=getattr(args, 'blob_sha256', None), stdout=out, stderr=err, guest=guest,
+                      **results[name]))
+            print(json.dumps(dict(step=name, ncpus=ncpus, **results[name])), flush=True)
             if name == 'run-pid1' and guest:
                 guest_stdout = guest.get('stdout', '')
             if not results[name]['ok'] and name not in ('run-pid1', 'post-cleanup'):
@@ -677,7 +683,7 @@ def execute(args, names, steps):
         commands_passed = len(results) == len(steps) and all(v['ok'] for v in results.values())
         probes_run = probe_result is not None
         probes_passed = probes_run and probe_result.get('passed') is True
-        summary = dict(kind='summary', run_id=args.run_id, tier=args.tier, slot=args.slot, ring_log=str(local_log),
+        summary = dict(kind='summary', run_id=args.run_id, tier=args.tier, slot=args.slot, ncpus=ncpus, ring_log=str(local_log),
                        blob_sha256=getattr(args, 'blob_sha256', None), steps=results,
                        evidence=evidence, probes=probe_result,
                        evidence_passed=bool(evidence.get('passed')), commands_passed=commands_passed,
@@ -730,7 +736,8 @@ def run_consecutive(args, *, acceptance=False):
     passed = (error is None and stable and len(codes) == args.runs and all(ok(code) for code in codes)
               and args.runs >= (2 if acceptance else 1) and not args.no_probes and not args.exploratory_test_blob)
     summary = dict(schema=2, kind='ubuntu_pid1_acceptance_summary', backend='core', run_id=base_id,
-                   tier=args.tier, slot=args.slot, required_consecutive_runs=args.runs, completed_runs=len(codes),
+                   tier=args.tier, slot=args.slot, ncpus=args.ncpus,
+                   required_consecutive_runs=args.runs, completed_runs=len(codes),
                    consecutive_passes=sum(ok(code) for code in codes), exit_statuses=codes, blob_sha256=blob_hashes,
                    expected_source_image_sha256=IMAGE_SHA256, source_fingerprint_before=before,
                    source_fingerprint_after=after, source_stable=stable, error=error, passed=passed)
@@ -751,6 +758,8 @@ def main(argv=None, *, acceptance=False):
     p.add_argument('--slot', type=int, choices=range(1, 7), default=4, required=acceptance)
     p.add_argument('--tier', choices=('11', '11.0', '14', '11d', '14d'), default='14')
     p.add_argument('--host', default='kvmhost')
+    p.add_argument('--smp', type=int, choices=range(1, 9), metavar='N',
+                   help='FreeBSD VM vCPUs, 1..8 (default: 2)')
     p.add_argument('--blob', type=Path, default=Path('build/core/lkl-core.bin'), help='production blob (LKL_CORE_TEST=0)')
     p.add_argument('--seed-guest', default='/home/builder/lkl-inputs/cidata.img',
                    help='NoCloud seed already in the guest (stage-inputs); copied privately per run')
@@ -758,6 +767,8 @@ def main(argv=None, *, acceptance=False):
                    help='alternative: a seed made on the workstation (repo-relative), synced into the guest')
     p.add_argument('--run-id', default=f'core-k6-{time.time_ns()}')
     p.add_argument('--memory-mib', type=int, default=512, help='LKL guest RAM, 64..%d MiB (slot VM RAM minus headroom)' % MAX_MEMORY_MIB)
+    p.add_argument('--ncpus', type=int, choices=range(1, 9), metavar='N',
+                   help='LKL CPUs, 1..8 (default: leave boot unchanged)')
     p.add_argument('--runtime-port', type=int, default=2223)
     p.add_argument('--vnc-port', type=int)
     p.add_argument('--bind', default='0.0.0.0', choices=('0.0.0.0', '127.0.0.1'))
@@ -800,10 +811,11 @@ def main(argv=None, *, acceptance=False):
     args.probe_fn = external_probes
     names, steps = plan(args)
     if not args.execute:
-        print(json.dumps({'qualified': False, 'dry_run': True, 'required_consecutive_runs': args.runs,
+        print(json.dumps({'qualified': False, 'dry_run': True, 'ncpus': args.ncpus, 'required_consecutive_runs': args.runs,
                           'tunnel': tunnel_command(args.slot, args.host, (args.runtime_port, *([args.vnc_port] if args.vnc_port else [])))}))
         for name, argv_ in steps:
-            print(json.dumps({'step': name, 'harness': ['kvm-kmod.py', *argv_[:1], '--slot', str(args.slot), *argv_[1:]]}))
+            print(json.dumps({'step': name, 'ncpus': args.ncpus,
+                              'harness': ['kvm-kmod.py', *argv_[:1], '--slot', str(args.slot), *argv_[1:]]}))
         return 0
     if not args.allow_pid1:
         raise SystemExit('refusing to boot PID 1 without --allow-pid1 (Main: only after K2-K4 basics pass)')

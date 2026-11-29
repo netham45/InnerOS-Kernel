@@ -496,7 +496,9 @@ blk_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
         goto out;
     if (type == DEV_BLK_TYPE_WRITE) {
         bytes = req->total_len - (u32)sizeof(struct blk_outhdr) - 1;
-        /* write-back: reserve ring space now; the copy runs outside the lock (enqueue is serialised by the CPU lease and the workers touch a job only once it is queued) */
+        /* write-back: reserve ring space now; the copy runs outside b->lock.
+         * The virtio queue producer is serialized by the lease on UP and by
+         * process_lock on SMP; workers see the job only after it is queued. */
         if (b->wb_buf != NULL && !b->be.read_only && bytes != 0 && bytes <= DEV_BLK_WB_MAXREQ && (bytes & 511) == 0 && h->sector <= (0x7fffffffffffffffull >> 9)) {
             lkl_host_hlock_lock(b->lock);
             if (b->wb_live < DEV_BLK_WB_JOBS && !b->stopping)

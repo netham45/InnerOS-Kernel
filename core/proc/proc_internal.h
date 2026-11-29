@@ -75,6 +75,9 @@ struct lkl_endpoint {
     lkl_u32 kill_queued;                /* a Linux SIGKILL for this task's group was requested (once) */
     struct lkl_eproc *pr;
     void   *handle;                     /* struct lkl_external_task * of this task */
+#ifdef LKL_SMP
+    lkl_u64 handle_generation;          /* immutable; rejects a recycled Linux handle address */
+#endif
     void   *owner;                      /* handle whose pending lifecycle record is committed at start */
     void   *td;                         /* the BSD thread */
     lkl_s32 linux_pid;

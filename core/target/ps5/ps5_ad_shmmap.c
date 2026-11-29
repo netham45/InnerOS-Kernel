@@ -5,6 +5,9 @@
 #include "ps5_ad_shmmap.h"
 #include "lkl_kimports.h"
 #include "lkl_keep.h"
+#ifdef LKL_SMP
+#include "lkl_host.h"
+#endif
 
 extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
 
@@ -51,7 +54,7 @@ static struct ps5_shmmap_stats stats;
 
 static void ring(const char *what)
 {
-    stats.refused++;
+    PS5_STAT_INC(stats.refused);
     lkl_printf("ps5: shm_map refused: %s\n", what);
 }
 
@@ -59,6 +62,9 @@ static void ring(const char *what)
 #define ST_FREE        0u
 #define ST_RESERVED    1u                  /* claimed by a shm_map in progress / a shm_unmap that won the entry */
 #define ST_USED        2u
+#ifdef LKL_SMP
+#define ST_MASK 3u
+#endif
 struct ent {
     ps5_u64 shmfd;
     ps5_u64 kva;                           /* first mapped byte (the guard page is the 16 KiB below) */
@@ -73,10 +79,17 @@ static int slot_reserve(void)
     ps5_u32 i;
 
     for (i = 0; i < PS5_SHMMAP_MAX; i++) {
+#ifdef LKL_SMP
+        ps5_u32 want = __atomic_load_n(&tab[i].state, __ATOMIC_RELAXED);
+
+        if ((want & ST_MASK) == ST_FREE &&
+            __atomic_compare_exchange_n(&tab[i].state, &want, want | ST_RESERVED, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+#else
         ps5_u32 want = ST_FREE;
 
         if (__atomic_load_n(&tab[i].state, __ATOMIC_RELAXED) == ST_FREE &&
             __atomic_compare_exchange_n(&tab[i].state, &want, ST_RESERVED, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+#endif
             return (int)i;
     }
     return -1;
@@ -84,7 +97,13 @@ static int slot_reserve(void)
 
 static void slot_release(int i)
 {
+#ifdef LKL_SMP
+    ps5_u32 lifetime = __atomic_load_n(&tab[i].state, __ATOMIC_RELAXED) & ~ST_MASK;
+
+    __atomic_store_n(&tab[i].state, lifetime + ST_MASK + 1, __ATOMIC_RELEASE);
+#else
     __atomic_store_n(&tab[i].state, ST_FREE, __ATOMIC_RELEASE);
+#endif
 }
 
 /* the entry that is exactly (shmfd, kva, size), taken for teardown; -1 when there is none */
@@ -93,11 +112,22 @@ static int slot_take(ps5_u64 shmfd, ps5_u64 kva, ps5_u64 size)
     ps5_u32 i;
 
     for (i = 0; i < PS5_SHMMAP_MAX; i++) {
+#ifdef LKL_SMP
+        ps5_u32 want = __atomic_load_n(&tab[i].state, __ATOMIC_ACQUIRE);
+
+        if ((want & ST_MASK) != ST_USED ||
+            __atomic_load_n(&tab[i].kva, __ATOMIC_RELAXED) != kva ||
+            __atomic_load_n(&tab[i].shmfd, __ATOMIC_RELAXED) != shmfd ||
+            __atomic_load_n(&tab[i].size, __ATOMIC_RELAXED) != size)
+            continue;
+        if (__atomic_compare_exchange_n(&tab[i].state, &want, (want & ~ST_MASK) | ST_RESERVED, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+#else
         ps5_u32 want = ST_USED;
 
         if (__atomic_load_n(&tab[i].state, __ATOMIC_ACQUIRE) != ST_USED || tab[i].kva != kva || tab[i].shmfd != shmfd || tab[i].size != size)
             continue;
         if (__atomic_compare_exchange_n(&tab[i].state, &want, ST_RESERVED, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+#endif
             return (int)i;
     }
     return -1;
@@ -185,7 +215,7 @@ static int page_wired(char *obj, ps5_u64 pindex, void **out)
     if (*(volatile ps5_u32 *)(m + PG_VALID) != PG_BITS_ALL) {
         if (((int (*)(void *, ps5_u64, void *, void *))haspage)(obj, pindex, 0, 0) == 0) {      /* dis 0x8181b2: call r13 (obj, idx, 0, 0) */
             raw.page_zero_invalid(m, 1);               /* dis 0x8181e0-0x8181e8: nothing backs the page: zero fill */
-            stats.zerofill++;
+            PS5_STAT_INC(stats.zerofill);
         } else {
             if (raw.pager_getpages(obj, (void **)&m, 1, 0, 0) != 0) {      /* dis 0x8181ca (rdi obj, rsi &m, edx 1, ecx 0, r8d 0) */
                 page_lock(m);                          /* dis 0x818429-0x818494: the error path frees the busied page under its lock and answers EIO */
@@ -194,7 +224,7 @@ static int page_wired(char *obj, ps5_u64 pindex, void **out)
                 ring("page-in failed");
                 return PS5_SHMMAP_EIO;
             }
-            stats.pagein++;
+            PS5_STAT_INC(stats.pagein);
         }
     }
     *(volatile ps5_u32 *)(m + PG_DIRTY) = PG_BITS_ALL;
@@ -220,7 +250,7 @@ static void pages_unwire(char *obj, char *shmfd, ps5_u64 first, ps5_u64 n, int u
 
         if (m == 0) {
             lost = 1;
-            stats.lost_pages++;
+            PS5_STAT_INC(stats.lost_pages);
             continue;
         }
         page_lock(m);
@@ -241,6 +271,9 @@ int ps5_ki_shm_map(void *fp, unsigned long size, long long offset, void **memp)
     void *ma[QENTER_BATCH];
     int slot, e = 0;
     ps5_u32 i, k;
+#ifdef LKL_SMP
+    unsigned pt_pages;
+#endif
 
     if (shmfd == 0 || memp == 0 || size == 0 || offset < 0)
         return PS5_SHMMAP_EINVAL;
@@ -271,7 +304,17 @@ int ps5_ki_shm_map(void *fp, unsigned long size, long long offset, void **memp)
     }
     *(volatile int *)(shmfd + SHMFD_KMAP) += 1;                       /* the shrink in shm_dotruncate now answers EBUSY (0x818563) */
     obj_unlock(obj);
+#ifdef LKL_SMP
+    if (lkl_target_kva_claim(n16 * PG_SZ + PG_SZ, &pt_pages) != 0) {
+        pages_unwire(obj, shmfd, 0, 0, 1);
+        slot_release(slot);
+        return PS5_SHMMAP_ENOMEM;
+    }
+#endif
     base = raw.kva_alloc(n16 * PG_SZ + PG_SZ);                        /* dis 0x560901-0x560904: one guard page and the pages */
+#ifdef LKL_SMP
+    lkl_target_pt_drop_kva(pt_pages);
+#endif
     if (base == 0) {
         pages_unwire(obj, shmfd, 0, 0, 1);
         slot_release(slot);
@@ -299,13 +342,23 @@ int ps5_ki_shm_map(void *fp, unsigned long size, long long offset, void **memp)
         }
         raw.qenter(kva + done * PG_SZ, ma, (int)k);                   /* dis 0x5609a7-0x5609b3: qenter(va, ma, pages) after the object lock is released */
     }
+#ifdef LKL_SMP
+    __atomic_store_n(&tab[slot].shmfd, (ps5_u64)shmfd, __ATOMIC_RELAXED);
+    __atomic_store_n(&tab[slot].kva, kva, __ATOMIC_RELAXED);
+    __atomic_store_n(&tab[slot].size, (ps5_u64)size, __ATOMIC_RELAXED);
+    __atomic_store_n(&tab[slot].first, (ps5_u32)first, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&stats.maps, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&stats.live, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&tab[slot].state, (__atomic_load_n(&tab[slot].state, __ATOMIC_RELAXED) & ~ST_MASK) | ST_USED, __ATOMIC_RELEASE);
+#else
     tab[slot].shmfd = (ps5_u64)shmfd;
     tab[slot].kva = kva;
     tab[slot].size = (ps5_u64)size;
     tab[slot].first = (ps5_u32)first;
     __atomic_store_n(&tab[slot].state, ST_USED, __ATOMIC_RELEASE);
-    stats.maps++;
-    stats.live++;
+    PS5_STAT_INC(stats.maps);
+    PS5_STAT_INC(stats.live);
+#endif
     *memp = (void *)kva;
     return 0;
 }
@@ -337,8 +390,8 @@ int ps5_ki_shm_unmap(void *fp, void *mem, unsigned long size)
     raw.qremove(kva, (int)n16);                                       /* dis 0x560ac7: pmap_qremove first, then the pages (vm_thread_dispose) */
     pages_unwire(obj, shmfd, first, n16, 1);
     raw.kva_free(kva - PG_SZ, n16 * PG_SZ + PG_SZ);                   /* dis 0x560b8b-0x560ba8: kva_free(ks - guard, pages + guard) */
-    stats.unmaps++;
-    stats.live--;
+    PS5_STAT_INC(stats.unmaps);
+    PS5_STAT_DEC(stats.live);
     slot_release(slot);
     return 0;
 }
@@ -439,5 +492,5 @@ void ps5_ad_shmmap_install(struct lkl_kimports *imp)
 
 void ps5_ad_shmmap_stats(struct ps5_shmmap_stats *out)
 {
-    *out = stats;
+    PS5_STATS_READ(out, stats);
 }

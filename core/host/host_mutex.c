@@ -14,6 +14,10 @@
  * The lease is still sleepable and nothing spins.  If WITNESS lock-order
  * proofs on the lease are wanted later, only this file changes.
  *
+ * The SMP token transition lock uses the same mutex with DEAD unwinding
+ * disabled. Waiters on it need no DEAD registration: the holder never
+ * waits for a Linux task, and unlock always wakes a contender.
+ *
  * Recursive mutexes record the owner thread; non-recursive ones do not
  * (unlock-by-non-owner is not diagnosed: LKL already asserts balance, e.g.
  * "unbalanced put" in cpu_lease.inc).
@@ -27,15 +31,24 @@ struct lkl_mutex {
     u32 recursive;
     void *owner;                /* recursive only */
     u32 depth;
+#ifdef LKL_SMP
+    int nounwind;
+#endif
 };
 
 struct lkl_mutex *
-host_op_mutex_alloc(int recursive)
+host_op_mutex_alloc(int mode)
 {
     struct lkl_mutex *m = host_obj_alloc(sizeof(*m), HOST_OBJ_MUTEX, 1);
 
-    if (m != NULL)
-        m->recursive = recursive != 0;
+    if (m != NULL) {
+#ifdef LKL_SMP
+        m->nounwind = mode == LKL_MUTEX_NOUNWIND;
+        m->recursive = !m->nounwind && mode != 0;
+#else
+        m->recursive = mode != 0;
+#endif
+    }
     return m;
 }
 
@@ -50,9 +63,16 @@ mutex_wait2(struct lkl_mutex *m, struct host_rec *r)
 {
     struct host_wb *b = host_wb_for(m);
 
+#ifdef LKL_SMP
+    /* The CPU transition mutex cannot call back into unwinding its owner. */
+    const int unwind = !m->nounwind;
+#else
+    const int unwind = 1;
+#endif
+
     host_wb_enter(b, r, m);
     if (H_LOAD(&m->state) == 2) {
-        if (host_is_dead()) {
+        if (unwind && host_is_dead()) {
             host_wb_leave(b, r);
             host_dead_unwind();
         }
@@ -70,7 +90,7 @@ mutex_wait2(struct lkl_mutex *m, struct host_rec *r)
             host_wb_sleep(b, m);
     }
     host_wb_leave(b, r);
-    if (host_is_dead() && H_LOAD(&m->state) != 0)
+    if (unwind && host_is_dead() && H_LOAD(&m->state) != 0)
         host_dead_unwind();
 }
 
@@ -88,7 +108,13 @@ host_op_mutex_lock(struct lkl_mutex *m)
         }
     }
     if (!h_cas32(&m->state, &c, 1)) {
-        struct host_rec *r = host_rec_self();
+        struct host_rec *r;
+
+#ifdef LKL_SMP
+        r = m->nounwind ? NULL : host_rec_self();
+#else
+        r = host_rec_self();
+#endif
 
         /* c holds the observed value (1 or 2). */
         do {
@@ -104,6 +130,27 @@ host_op_mutex_lock(struct lkl_mutex *m)
         m->depth = 1;
     }
 }
+
+#ifdef LKL_SMP
+int
+host_op_mutex_trylock(struct lkl_mutex *m)
+{
+    u32 c = 0;
+    void *self = m->recursive ? host_curthread() : NULL;
+
+    if (self != NULL && H_LOAD(&m->owner) == self) {
+        m->depth++;
+        return 1;
+    }
+    if (!h_cas32(&m->state, &c, 1))
+        return 0;
+    if (m->recursive) {
+        H_STORE(&m->owner, self);
+        m->depth = 1;
+    }
+    return 1;
+}
+#endif
 
 void
 host_op_mutex_unlock(struct lkl_mutex *m)

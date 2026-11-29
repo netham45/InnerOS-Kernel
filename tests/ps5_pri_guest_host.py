@@ -49,6 +49,10 @@ class PriGuest(unittest.TestCase):
     def test_ceiling_with_rescue(self):
         self.build_run(['-DLKL_PRI_CEILING=710', '-DLKL_PRI_RESCUE=710', '-DBOTH_TEST', '-DRESCUE_TEST'], 'both')
 
+    def test_smp_overlapping_rescues(self):
+        self.build_run(['-DLKL_SMP=1', '-DLKL_PRI_CEILING=710', '-DLKL_PRI_RESCUE=710',
+                        '-DSMP_RESCUE_TEST'], 'smp-rescue')
+
     def test_mutants(self):
         """each guard of the two policies is needed: a build without it must fail the host test"""
         src = (ROOT / 'core/target/ps5/ps5_pri.c').read_text()
@@ -69,7 +73,7 @@ class PriGuest(unittest.TestCase):
             ('halt: a kernel-lent thread is lent', ['-DLKL_PRI_HALT_BOOST=710', '-DHALT_TEST'], '        } else if (*(const volatile unsigned *)((const volatile unsigned char *)td + PS5_TD_FLAGS) & 1u) {     /* the kernel lends to it already */', '        } else if (0) {'),
             ('halt: only the first thread', ['-DLKL_PRI_HALT_BOOST=710', '-DHALT_TEST'], '        td = *(void *volatile *)((unsigned char *)td + PS5_TD_PLIST_NEXT);', '        td = NULL;'),
             ('halt: unbounded walk', ['-DLKL_PRI_HALT_BOOST=710', '-DHALT_TEST'], 'while (td != NULL && n < PS5_HALT_BOOST_MAX) {', 'while (td != NULL && n < 100000u) {'),
-            ('halt: thread not locked', ['-DLKL_PRI_HALT_BOOST=710', '-DHALT_TEST'], '            ki->thread_lock_flags_(td, 0, "lkl", 0);\n            sched_lend_fn(td, (unsigned)LKL_PRI_HALT_BOOST);', '            sched_lend_fn(td, (unsigned)LKL_PRI_HALT_BOOST);'),
+            ('halt: thread not locked', ['-DLKL_PRI_HALT_BOOST=710', '-DHALT_TEST'], '            ki->thread_lock_flags_(td, 0, "lkl", 0);\n#endif\n            sched_lend_fn(td, (unsigned)LKL_PRI_HALT_BOOST);', '#endif\n            sched_lend_fn(td, (unsigned)LKL_PRI_HALT_BOOST);'),
             ('halt: role ignored', ['-DLKL_PRI_HALT_BOOST=710', '-DHALT_TEST'], '    if (role == LKL_PRI_ROLE_DYING) {\n        halt_boost(td);', '    if (0) {\n        halt_boost(td);'),
             ('rescue: no owner re-check before the thread lock', ['-DLKL_PRI_RESCUE=710', '-DRESCUE_TEST'], '    if (vec_ktask_of(td) == NULL || ps5_prof_owner_now() != td) {', '    if (0) {'),
             ('rescue: no lock-free state check before the thread lock', ['-DLKL_PRI_RESCUE=710', '-DRESCUE_TEST'], '    if (st != 2u && st != 3u) {', '    if (0) {'),

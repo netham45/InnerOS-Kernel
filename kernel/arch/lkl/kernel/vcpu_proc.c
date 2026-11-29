@@ -2,8 +2,8 @@
 /*
  * vcpu_proc.c - the CPU topology the guest sees for its N virtual CPUs (asm/vcpu.h): /proc/cpuinfo and /sys/devices/system/cpu/cpuN/{online,topology,cache}.
  *
- * Linux itself is one CPU (!SMP: per_cpu() of every CPU is slot 0, the cpu masks have one bit), so nothing here uses per_cpu(), cpu_online_mask or the
- * generic cacheinfo/topology code.  The data comes from the CPUID instruction (it runs natively), read once at boot; every virtual CPU is one core of
+ * The topology and cache data comes from the CPUID instruction (it runs natively), read once at boot.
+ * Logical Linux CPU devices reuse this reporting view; the remaining devices are synthetic. Every virtual CPU is one core of
  * one package (siblings == cpu cores == N, no SMT), core id / apicid = the CPU number.  The sysfs root files (online, possible, present, kernel_max) are
  * the overlay of drivers/base/cpu.c; the aggregate-split /proc/stat is the overlay of fs/proc/stat.c; Cpus_allowed is fs/proc/array.c.
  *
@@ -672,16 +672,20 @@ static int __init vp_sysfs_init(void)
 	unsigned int n = lkl_vcpu_count();
 
 	for (unsigned int cpu = 0; cpu < n; cpu++) {
-		struct device *dev;
+		struct device *dev = NULL;
 		int err;
 
-		if (!cpu) {
-			/* cpu0 was registered by the generic cpu code as a non-hotpluggable boot CPU: no "online" file. */
-			dev = get_cpu_device(0);
-			if (!dev)
-				return -ENODEV;
-			err = sysfs_create_group(&dev->kobj, &vp_topology_group);
+		if (!cpu || IS_ENABLED(CONFIG_LKL_SMP))
+			dev = get_cpu_device(cpu);
+		if (dev) {
+			/* Preserve the boot CPU's lack of an "online" file. */
+			if (!cpu)
+				err = sysfs_create_group(&dev->kobj, &vp_topology_group);
+			else
+				err = sysfs_create_groups(&dev->kobj, vp_cpu_groups);
 		} else {
+			if (!cpu)
+				return -ENODEV;
 			dev = kzalloc(sizeof(*dev), GFP_KERNEL);
 			if (!dev)
 				return -ENOMEM;

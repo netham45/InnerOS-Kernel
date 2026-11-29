@@ -346,6 +346,31 @@ int lkl_external_task_get_robust_list(struct lkl_external_task *handle,
 	if (ret)
 		goto out;
 	switch_to_host_task(handle->task);
+#ifdef CONFIG_LKL_SMP
+	external_registry_read_lock();
+	if (!pid)
+		target = handle;
+	else
+		for_each_external_handle(candidate)
+			if (READ_ONCE(candidate->state) == LKL_EXT_LIVE &&
+			    task_pid_vnr(candidate->task) == pid) {
+				target = candidate;
+				break;
+			}
+	if (!target) {
+		ret = -ESRCH;
+		goto out_registry;
+	}
+	if (!same_thread_group(handle->task, target->task)) {
+		ret = -EPERM;
+		goto out_registry;
+	}
+	*head = READ_ONCE(target->robust_list);
+	*length = READ_ONCE(target->robust_list_length);
+	ret = 0;
+out_registry:
+	external_registry_read_unlock();
+#else
 	if (!pid)
 		target = handle;
 	else
@@ -366,6 +391,7 @@ int lkl_external_task_get_robust_list(struct lkl_external_task *handle,
 	*head = target->robust_list;
 	*length = target->robust_list_length;
 	ret = 0;
+#endif
 out:
 	lkl_cpu_put();
 	return ret;
@@ -430,6 +456,21 @@ out:
 bool lkl_external_task_exe_file(struct task_struct *task, struct file **file)
 {
 	struct lkl_external_task *handle;
+#ifdef CONFIG_LKL_SMP
+	unsigned long flags;
+	bool found = false;
+
+	external_registry_lock_irqsave(flags);
+	list_for_each_entry(handle, &external_tasks, list) {
+		if (handle->task != task)
+			continue;
+		*file = handle->executable ? get_file(handle->executable) : NULL;
+		found = true;
+		break;
+	}
+	external_registry_unlock_irqrestore(flags);
+	return found;
+#else
 
 	list_for_each_entry(handle, &external_tasks, list) {
 		if (handle->task != task)
@@ -438,13 +479,18 @@ bool lkl_external_task_exe_file(struct task_struct *task, struct file **file)
 		return true;
 	}
 	return false;
+#endif
 }
 
 int lkl_external_task_exec(struct lkl_external_task *handle, u64 executable_id,
 			   const char *name,
 			   struct lkl_external_exec_result *exec_result)
 {
+#ifdef CONFIG_LKL_SMP
+	struct lkl_external_file_ref *reference = NULL;
+#else
 	struct lkl_external_file_ref *reference;
+#endif
 	struct lkl_external_futex_domain *domain = NULL;
 	struct files_struct *files = NULL, *old_files;
 	struct linux_binprm bprm = {};
@@ -474,7 +520,11 @@ int lkl_external_task_exec(struct lkl_external_task *handle, u64 executable_id,
 		ret = -EOPNOTSUPP;
 		goto out;
 	}
+#ifdef CONFIG_LKL_SMP
+	reference = external_file_get_ref(executable_id);
+#else
 	reference = find_external_file(executable_id);
+#endif
 	if (!reference || !reference->executable) {
 		ret = -EBADF;
 		goto out;
@@ -538,8 +588,12 @@ int lkl_external_task_exec(struct lkl_external_task *handle, u64 executable_id,
 			current->signal->rlim[RLIMIT_STACK].rlim_cur = _STK_LIM;
 		task_unlock(current->group_leader);
 	}
+#ifdef CONFIG_LKL_SMP
+	old_executable = external_swap_executable(handle, get_file(bprm.file));
+#else
 	old_executable = handle->executable;
 	handle->executable = get_file(bprm.file);
+#endif
 	if (files) {
 		task_lock(current);
 		old_files = current->files;
@@ -606,6 +660,9 @@ out_update:
 out_guard:
 	mutex_unlock(&current->signal->cred_guard_mutex);
 out:
+#ifdef CONFIG_LKL_SMP
+	external_file_put_ref(reference);
+#endif
 	lkl_cpu_put();
 	return ret;
 }
@@ -721,15 +778,29 @@ int lkl_external_task_clone(struct lkl_external_task *parent, u64 flags,
 	init_handle(handle, task, parent->task, LKL_EXT_PREPARED, domain);
 	handle->clone_flags = flags;
 	if (vfork) {
+#ifdef CONFIG_LKL_SMP
+		unsigned long irqflags;
+
+#endif
 		vfork->parent = get_task_struct(parent->task);
 		vfork->child = get_task_struct(task);
 		handle->vfork_parent = vfork;
+#ifdef CONFIG_LKL_SMP
+		external_registry_lock_irqsave(irqflags);
+#endif
 		parent->vfork_child = vfork;
+#ifdef CONFIG_LKL_SMP
+		external_registry_unlock_irqrestore(irqflags);
+#endif
 	}
 	if (parent->executable) {
 		/* The parent's live executable already denies writes. */
 		WARN_ON_ONCE(deny_write_access(parent->executable));
+#ifdef CONFIG_LKL_SMP
+		external_swap_executable(handle, get_file(parent->executable));
+#else
 		handle->executable = get_file(parent->executable);
+#endif
 	}
 	put_task_struct(task);
 	/* Initialize the host-task scheduler endpoint, then return to parent. */
@@ -780,12 +851,20 @@ int lkl_external_task_commit_cpu_held(struct lkl_external_task *handle)
 
 int lkl_external_task_commit(struct lkl_external_task *handle)
 {
+#ifdef CONFIG_LKL_SMP
+	int ret = lkl_host_control_begin();
+#else
 	int ret = external_cpu_get();
+#endif
 
 	if (ret < 0)
 		return ret;
 	ret = lkl_external_task_commit_cpu_held(handle);
+#ifdef CONFIG_LKL_SMP
+	lkl_host_control_end();
+#else
 	lkl_cpu_put();
+#endif
 	return ret;
 }
 
@@ -809,11 +888,31 @@ static int exit_commit_locked_mode(struct lkl_external_task *handle, int status,
 	int ret;
 	bool ext_user;
 
+#ifdef CONFIG_LKL_SMP
+	{
+		unsigned long flags;
+
+		external_registry_lock_irqsave(flags);
+		if (handle->owner && !exit_binding)
+			ret = -EBUSY;
+		else if (handle->state != LKL_EXT_LIVE &&
+			 !(allow_prepared && handle->state == LKL_EXT_PREPARED))
+			ret = -EINVAL;
+		else {
+			WRITE_ONCE(handle->state, LKL_EXT_EXITING);
+			ret = 0;
+		}
+		external_registry_unlock_irqrestore(flags);
+		if (ret)
+			return ret;
+	}
+#else
 	if (handle->owner && !exit_binding)
 		return -EBUSY;
 	if (handle->state != LKL_EXT_LIVE &&
 	    !(allow_prepared && handle->state == LKL_EXT_PREPARED))
 		return -EINVAL;
+#endif
 	ext_user = handle->ext_user;
 	ext_user = ext_user || (handle->task->mm &&
 				handle->task->mm->context.ext_user);
@@ -823,24 +922,49 @@ static int exit_commit_locked_mode(struct lkl_external_task *handle, int status,
 	}
 	switch_to_host_task(handle->task);
 	external_clear_tid(handle);
+#ifndef CONFIG_LKL_SMP
 	handle->state = LKL_EXT_EXITING;
+#endif
 	/* Shared CLEARTID copies need the exiting task's bound lease context
 	 * until their aliases and pins are gone. Consume it before do_exit. */
 	if (exit_binding) {
+#ifdef CONFIG_LKL_SMP
+		unsigned long flags;
+		bool embedded = exit_binding == &handle->ext_user_binding;
+
+#endif
 		lkl_ops->tls_set(task_key, NULL);
+#ifdef CONFIG_LKL_SMP
+		external_registry_lock_irqsave(flags);
+		WRITE_ONCE(handle->owner, 0);
+		external_registry_unlock_irqrestore(flags);
+		if (!embedded)
+#else
 		handle->owner = 0;
 		if (exit_binding != &handle->ext_user_binding)
+#endif
 			kfree(exit_binding);
 	}
 	if (refcount_dec_and_test(&handle->futex_domain->references))
 		kfree(handle->futex_domain);
 	handle->futex_domain = NULL;
 	external_vfork_release(handle);
+#ifdef CONFIG_LKL_SMP
+	{
+		struct file *exe = external_swap_executable(handle, NULL);
+
+		if (exe) {
+			allow_write_access(exe);
+			external_file_put(exe);
+		}
+	}
+#else
 	if (handle->executable) {
 		allow_write_access(handle->executable);
 		external_file_put(handle->executable);
 		handle->executable = NULL;
 	}
+#endif
 	if (current->signal->flags & SIGNAL_GROUP_EXIT)
 		status = current->signal->group_exit_code;
 	current->exit_code = status;
@@ -864,7 +988,12 @@ static int exit_commit_locked_mode(struct lkl_external_task *handle, int status,
 	/* host0 is externally owned PID 1, not an unbound recovery context. */
 	if (binding)
 		switch_to_host_task(binding->task);
+#ifdef CONFIG_LKL_SMP
+	if (!allow_prepared)
+		WRITE_ONCE(handle->state, LKL_EXT_EXITED);
+#else
 	handle->state = LKL_EXT_EXITED;
+#endif
 	return 0;
 }
 
@@ -927,6 +1056,27 @@ int lkl_external_task_group_exit_commit(struct lkl_external_task *handle,
 	return ret;
 }
 
+#ifdef CONFIG_LKL_SMP
+static int wait_locked(struct lkl_external_task *child, struct task_struct *task,
+		       int options, int *status)
+{
+	long ret;
+	unsigned long flags;
+
+	if (options & ~LKL_EXT_WAIT_NOHANG)
+		return -EINVAL;
+	ret = kernel_wait4(task_pid_nr(task), status,
+			   options & LKL_EXT_WAIT_NOHANG ? WNOHANG : 0, NULL);
+	if (ret > 0) {
+		external_registry_lock_irqsave(flags);
+		if (handle_registered_locked(child) && child->task == task &&
+		    child->state != LKL_EXT_EXITING)
+			WRITE_ONCE(child->state, LKL_EXT_REAPED);
+		external_registry_unlock_irqrestore(flags);
+	}
+	return ret;
+}
+#else
 static int wait_locked(struct lkl_external_task *child, int options, int *status)
 {
 	long ret;
@@ -939,11 +1089,36 @@ static int wait_locked(struct lkl_external_task *child, int options, int *status
 		child->state = LKL_EXT_REAPED;
 	return ret;
 }
+#endif
 
 int lkl_external_task_wait(struct lkl_external_task *parent,
 			   struct lkl_external_task *child, int options,
 			   int *status)
 {
+#ifdef CONFIG_LKL_SMP
+	struct task_struct *task;
+	int ret = validate_handle(parent);
+
+	if (ret)
+		return ret;
+	if (!child || !status)
+		return ret ? ret : -EINVAL;
+	ret = external_cpu_get();
+	if (ret < 0)
+		return ret;
+	ret = require_bound(parent);
+	if (!ret)
+		switch_to_host_task(parent->task);
+	task = ret ? NULL : external_snapshot_task(child);
+	if (!ret && !task)
+		ret = -ESRCH;
+	if (!ret && rcu_access_pointer(task->real_parent) != parent->task)
+		ret = -ECHILD;
+	if (!ret)
+		ret = wait_locked(child, task, options, status);
+	if (task)
+		external_snapshot_task_put(task);
+#else
 	int ret = validate_handle(parent);
 
 	if (ret)
@@ -961,6 +1136,7 @@ int lkl_external_task_wait(struct lkl_external_task *parent,
 		ret = -ECHILD;
 	if (!ret)
 		ret = wait_locked(child, options, status);
+#endif
 	lkl_cpu_put();
 	return ret;
 }
@@ -1051,11 +1227,23 @@ static int external_waitid_cpu_held(struct lkl_external_task *parent,
 	if (ret > 0) {
 		external_wait_result(result, &info, &usage);
 		if (!(options & WNOWAIT)) {
+#ifdef CONFIG_LKL_SMP
+			unsigned long flags;
+
+			external_registry_lock_irqsave(flags);
+#endif
 			list_for_each_entry(child, &external_tasks, list) {
 				if (READ_ONCE(child->task->exit_state) == EXIT_DEAD &&
 				    child->state == LKL_EXT_EXITED)
+#ifdef CONFIG_LKL_SMP
+					WRITE_ONCE(child->state, LKL_EXT_REAPED);
+#else
 					child->state = LKL_EXT_REAPED;
+#endif
 			}
+#ifdef CONFIG_LKL_SMP
+			external_registry_unlock_irqrestore(flags);
+#endif
 		}
 	}
 	return ret;
@@ -1104,6 +1292,41 @@ int lkl_external_task_wait4(struct lkl_external_task *parent,
 
 int lkl_external_task_cancel_wait(struct lkl_external_task *handle)
 {
+#ifdef CONFIG_LKL_SMP
+	struct task_struct *task = NULL;
+	unsigned long flags;
+	int ret;
+
+	if (!handle)
+		return -EINVAL;
+	ret = external_cpu_get();
+	if (ret < 0)
+		return ret;
+	external_registry_lock_irqsave(flags);
+	if (!handle_registered_locked(handle)) {
+		ret = -ESRCH;
+		goto out_unlock;
+	}
+	/* The owner is suspended in an external syscall.  Waking the Linux task
+	 * lets do_wait() remove its wait-queue entry before the host dispatch is
+	 * completed as cancelled.  No guest register image may be resumed. */
+	if (!READ_ONCE(handle->task->thread.ext_user_active) ||
+	    READ_ONCE(handle->task->thread.ext_user_task) != handle ||
+	    !READ_ONCE(handle->task->thread.ext_user_is_syscall)) {
+		ret = -EAGAIN;
+		goto out_unlock;
+	}
+	WRITE_ONCE(handle->wait_cancel_pending, true);
+	task = handle->task;
+	get_task_struct(task);
+	ret = 0;
+out_unlock:
+	external_registry_unlock_irqrestore(flags);
+	if (task) {
+		wake_up_process(task);
+		external_snapshot_task_put(task);
+	}
+#else
 	int ret = validate_handle(handle);
 
 	if (ret)
@@ -1124,6 +1347,7 @@ int lkl_external_task_cancel_wait(struct lkl_external_task *handle)
 	wake_up_process(handle->task);
 	ret = 0;
 out:
+#endif
 	lkl_cpu_put();
 	return ret;
 }
@@ -1178,6 +1402,10 @@ int lkl_external_task_rollback(struct lkl_external_task *handle)
 		ret = kernel_wait4(task_pid_nr(handle->task), &status, __WALL, NULL);
 		if (ret < 0)
 			goto out;
+#ifdef CONFIG_LKL_SMP
+	}
+	external_vfork_put(external_vfork_take_child(parent_handle, handle->task));
+#else
 	} else {
 		handle->state = LKL_EXT_REAPED;
 	}
@@ -1186,6 +1414,7 @@ int lkl_external_task_rollback(struct lkl_external_task *handle)
 		external_vfork_put(parent_handle->vfork_child);
 		parent_handle->vfork_child = NULL;
 	}
+#endif
 	free_handle(handle);
 	ret = 0;
 out:
@@ -1196,6 +1425,49 @@ out:
 
 int lkl_external_task_release(struct lkl_external_task *handle)
 {
+#ifdef CONFIG_LKL_SMP
+	unsigned long flags;
+	int ret;
+
+	if (!handle)
+		return -EINVAL;
+	ret = lkl_host_control_begin();
+	if (ret < 0)
+		return ret;
+	external_registry_lock_irqsave(flags);
+	if (!handle_registered_locked(handle)) {
+		ret = -ESRCH;
+		goto out_unlock;
+	}
+	ret = validate_handle(handle);
+	if (ret)
+		goto out_unlock;
+
+	if (handle->owner || handle->state == LKL_EXT_INIT ||
+	    handle->state == LKL_EXT_HALTING) {
+		ret = -EBUSY;
+		goto out_unlock;
+	}
+	/* A group signal can exit a sibling without running its external EXIT
+	 * lifecycle. The task's EXIT_DEAD state, not that unused lifecycle, is
+	 * the authority for reclaiming its retained external handle. */
+	if ((handle->state == LKL_EXT_EXITED || handle->state == LKL_EXT_LIVE) &&
+	    READ_ONCE(handle->task->exit_state) == EXIT_DEAD)
+		handle->state = LKL_EXT_REAPED;
+	if (handle->state != LKL_EXT_REAPED) {
+		ret = -EBUSY;
+		goto out_unlock;
+	}
+	unlink_handle_locked(handle);
+	external_registry_unlock_irqrestore(flags);
+	destroy_handle(handle);
+	ret = 0;
+	goto out;
+out_unlock:
+	external_registry_unlock_irqrestore(flags);
+out:
+	lkl_host_control_end();
+#else
 	int ret = validate_handle(handle);
 
 	if (ret)
@@ -1223,6 +1495,7 @@ int lkl_external_task_release(struct lkl_external_task *handle)
 	ret = 0;
 out:
 	lkl_cpu_put();
+#endif
 	return ret;
 }
 
@@ -1230,6 +1503,30 @@ int lkl_external_task_set_signal_notifier(struct lkl_external_task *handle,
 					  lkl_external_signal_notifier notifier,
 					  void *opaque)
 {
+#ifdef CONFIG_LKL_SMP
+	unsigned long flags;
+	int ret;
+
+	if (!handle)
+		return -EINVAL;
+	ret = external_cpu_get();
+	if (ret < 0)
+		return ret;
+	external_registry_lock_irqsave(flags);
+	if (!handle_registered_locked(handle)) {
+		ret = -ESRCH;
+		goto out;
+	}
+	ret = validate_handle(handle);
+	if (ret)
+		goto out;
+	handle->notifier_opaque = opaque;
+	WRITE_ONCE(handle->notifier, notifier);
+out:
+	external_registry_unlock_irqrestore(flags);
+	lkl_cpu_put();
+	return ret;
+#else
 	int ret = validate_handle(handle);
 
 	if (ret)
@@ -1241,4 +1538,5 @@ int lkl_external_task_set_signal_notifier(struct lkl_external_task *handle,
 	WRITE_ONCE(handle->notifier, notifier);
 	lkl_cpu_put();
 	return 0;
+#endif
 }

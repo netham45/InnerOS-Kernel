@@ -17,6 +17,10 @@
 #include <linux/init_task.h>
 #include <linux/kernel.h>
 #include <linux/list.h>
+#ifdef CONFIG_LKL_SMP
+#include <linux/rculist.h>
+#include <linux/hashtable.h>
+#endif
 #include <linux/mm.h>
 #include <linux/mman.h>
 #include <linux/pagemap.h>
@@ -293,6 +297,10 @@ struct lkl_external_task {
 	u64 robust_list_length;
 	struct lkl_external_mapping_transaction *mapping_storage;
 	struct list_head list;
+#ifdef CONFIG_LKL_SMP
+	struct hlist_node registry_node;
+	u64 registry_generation;
+#endif
 	/* Last fused syscall / fault entry's TSC stamps, see
 	 * lkl_external_task_acct_stamps(). Written under the CPU lease. */
 	struct lkl_ext_acct_stamps acct_stamps;
@@ -325,11 +333,42 @@ static struct task_struct *host0;
 static struct task_struct *halt_host;
 static struct lkl_tls_key *task_key;
 static LIST_HEAD(external_tasks);
+#ifdef CONFIG_LKL_SMP
+/*
+ * Protect registry membership and remote owner/notifier observations.
+ * Never acquire a tasklist, siglock, pi_lock or rq lock while holding it.
+ * RCU readers may take those locks; unlink waits for them without the lock.
+ */
+static DEFINE_SPINLOCK(external_registry_lock);
+static DEFINE_HASHTABLE(external_handle_index, 8);
+static u64 external_handle_generation;
+/* Reap callbacks and management entries use host mutexes, not Linux waits. */
+static struct lkl_mutex *external_reap_lock;
+static struct task_struct *control_host;
+static struct lkl_mutex *host0_lock;
+static struct lkl_mutex *control_host_lock;
+static lkl_thread_t control_host_owner;
+#define external_registry_lock_irqsave(flags) spin_lock_irqsave(&external_registry_lock, flags)
+#define external_registry_unlock_irqrestore(flags) spin_unlock_irqrestore(&external_registry_lock, flags)
+#define external_registry_read_lock() rcu_read_lock()
+#define external_registry_read_unlock() rcu_read_unlock()
+#define for_each_external_handle(h) list_for_each_entry_rcu(h, &external_tasks, list)
+#else
+#define external_registry_lock_irqsave(flags) ((void)sizeof(flags))
+#define external_registry_unlock_irqrestore(flags) ((void)sizeof(flags))
+#endif
 static bool external_mode;
+#ifdef CONFIG_LKL_SMP
+static atomic_t host_task_id = ATOMIC_INIT(0);
+#else
 static int host_task_id;
+#endif
 
 struct lkl_external_file_ref {
 	unsigned int references;
+#ifdef CONFIG_LKL_SMP
+	refcount_t users;	/* xarray membership plus in-flight file operations */
+#endif
 	struct file *file;
 	bool executable;
 };
@@ -372,6 +411,11 @@ struct lkl_mapping_notifier {
 	struct list_head aliases;
 	struct list_head list;
 	bool released;
+#ifdef CONFIG_LKL_SMP
+	struct mmu_notifier nonblock_gate;
+	u64 invalidate_seq;
+	unsigned int blockable, nonblockable;
+#endif
 };
 
 struct lkl_persistent_alias {
@@ -487,8 +531,15 @@ static int create_host_task(struct task_struct **task, bool new_process,
 	*task = find_get_task(pid);
 	if (!*task)
 		return -ESRCH;
+#ifdef CONFIG_LKL_SMP
+	task_lock(*task);
+	snprintf((*task)->comm, sizeof((*task)->comm), "host%d",
+		 atomic_inc_return(&host_task_id));
+	task_unlock(*task);
+#else
 	host_task_id++;
 	snprintf((*task)->comm, sizeof((*task)->comm), "host%d", host_task_id);
+#endif
 	return 0;
 }
 
@@ -508,10 +559,21 @@ static void binding_destructor(void *arg)
 		return;
 	if (binding->external) {
 		struct lkl_external_task *handle = binding->external;
+#ifdef CONFIG_LKL_SMP
+		unsigned long flags;
+		bool embedded = binding == &handle->ext_user_binding;
+
+		external_registry_lock_irqsave(flags);
+		if (handle->owner == lkl_ops->thread_self())
+			WRITE_ONCE(handle->owner, 0);
+		external_registry_unlock_irqrestore(flags);
+		if (!embedded)
+#else
 
 		if (handle->owner == lkl_ops->thread_self())
 			handle->owner = 0;
 		if (binding != &handle->ext_user_binding)
+#endif
 			kfree(binding);
 		lkl_cpu_put();
 		return;
@@ -521,7 +583,11 @@ static void binding_destructor(void *arg)
 	ti = task_thread_info(binding->task);
 	put_task_struct(binding->task);
 	kfree(binding);
+#ifdef CONFIG_LKL_SMP
+	atomic_dec(&host_task_id);
+#else
 	host_task_id--;
+#endif
 	set_ti_thread_flag(ti, TIF_EXIT_JB);
 	lkl_ops->jmp_buf_set(&ti->sched_jb, legacy_exit);
 }
@@ -536,6 +602,24 @@ int lkl_external_tasks_init(struct task_struct *init_host)
 	if (!lkl_ops->tls_alloc)
 		return 0;
 	task_key = lkl_ops->tls_alloc(binding_destructor);
+#ifdef CONFIG_LKL_SMP
+	if (task_key) {
+		host0_lock = lkl_ops->mutex_alloc(0);
+		control_host_lock = lkl_ops->mutex_alloc(LKL_MUTEX_NOUNWIND);
+		external_reap_lock = lkl_ops->mutex_alloc(0);
+		if (!host0_lock || !control_host_lock || !external_reap_lock) {
+			if (host0_lock)
+				lkl_ops->mutex_free(host0_lock);
+			if (control_host_lock)
+				lkl_ops->mutex_free(control_host_lock);
+			if (external_reap_lock)
+				lkl_ops->mutex_free(external_reap_lock);
+			host0_lock = control_host_lock = external_reap_lock = NULL;
+			lkl_ops->tls_free(task_key);
+			task_key = NULL;
+		}
+	}
+#endif
 	return task_key ? 0 : -ENOMEM;
 }
 
@@ -544,10 +628,43 @@ void lkl_external_tasks_cleanup(void)
 	WARN_ON(!xa_empty(&external_file_refs));
 	WARN_ON(!xa_empty(&external_mappings));
 	WARN_ON(!list_empty(&external_mapping_notifiers));
+#ifdef CONFIG_LKL_SMP
+	if (host0_lock)
+		lkl_ops->mutex_free(host0_lock);
+	host0_lock = NULL;
+	if (external_reap_lock)
+		lkl_ops->mutex_free(external_reap_lock);
+	external_reap_lock = NULL;
+	if (control_host_lock)
+		lkl_ops->mutex_free(control_host_lock);
+	control_host_lock = NULL;
+#endif
 	if (lkl_ops->tls_free && task_key)
 		lkl_ops->tls_free(task_key);
 	task_key = NULL;
 }
+
+#ifdef CONFIG_LKL_SMP
+int lkl_external_syscall_cpu_get(void)
+{
+	bool reserved = false;
+	int ret;
+
+	if (!current_binding() && !smp_load_acquire(&external_mode)) {
+		if (!host0_lock)
+			return -ENODEV;
+		lkl_ops->mutex_lock(host0_lock);
+		if (!READ_ONCE(external_mode))
+			reserved = true;
+		else
+			lkl_ops->mutex_unlock(host0_lock);
+	}
+	ret = lkl_cpu_get();
+	if (ret < 0 && reserved)
+		lkl_ops->mutex_unlock(host0_lock);
+	return ret;
+}
+#endif
 
 struct task_struct *lkl_external_syscall_task(bool new_process, int *error)
 {
@@ -562,28 +679,55 @@ struct task_struct *lkl_external_syscall_task(bool new_process, int *error)
 		}
 		return binding->task;
 	}
+#ifdef CONFIG_LKL_SMP
+	if (READ_ONCE(external_mode)) {
+#else
 	if (external_mode) {
+#endif
 		*error = -EPERM;
 		return NULL;
 	}
 	if (!lkl_ops->tls_get)
 		return host0;
+#ifdef CONFIG_LKL_SMP
+	/* lkl_external_syscall_cpu_get() reserved host0 before taking a token. */
+	switch_to_host_task(host0);
+#endif
 
 	binding = kzalloc(sizeof(*binding), GFP_KERNEL);
 	if (!binding) {
 		*error = -ENOMEM;
+#ifdef CONFIG_LKL_SMP
+		goto unlock_host0;
+#else
 		return NULL;
+#endif
 	}
 	ret = create_host_task(&task, new_process, CLONE_FS | CLONE_FILES, false);
 	if (ret) {
 		kfree(binding);
 		*error = ret;
+#ifdef CONFIG_LKL_SMP
+		goto unlock_host0;
+#else
 		return NULL;
+#endif
 	}
 	binding->task = task;
 	binding->legacy = true;
 	lkl_ops->tls_set(task_key, binding);
+#ifdef CONFIG_LKL_SMP
+	/* The next creator may bind host0 once this caller has left it. */
+	switch_to_host_task(task);
+	lkl_ops->mutex_unlock(host0_lock);
+#endif
 	return task;
+#ifdef CONFIG_LKL_SMP
+unlock_host0:
+	lkl_sched_park(host0);
+	lkl_ops->mutex_unlock(host0_lock);
+	return NULL;
+#endif
 }
 
 
