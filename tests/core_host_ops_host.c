@@ -67,13 +67,82 @@ static struct lkl_host_operations *ops = &lkl_core_host_ops;
 
 #ifdef LKL_SMP
 /* Kernel side of the host-ops registration boundary in this host-only harness. */
+static const struct lkl_smp_host_operations *smp_host_ops;
+
 int lkl_register_smp_host_ops(const struct lkl_smp_host_operations *smp_ops, unsigned long size)
 {
     if (size != sizeof(*smp_ops) || smp_ops->version != LKL_SMP_HOST_OPS_VERSION ||
         !smp_ops->thread_cur_slot || !smp_ops->mutex_trylock ||
         !smp_ops->sem_down_cleanup || !smp_ops->thread_yield)
         return -EINVAL;
+    smp_host_ops = smp_ops;
     return 0;
+}
+#endif
+
+#ifdef LKL_SMP
+struct slot_ctx {
+    void *identity;
+    struct lkl_sem *gate;
+};
+
+static void slot_thread(void *arg)
+{
+    struct slot_ctx *ctx = arg;
+    void **slot = smp_host_ops->thread_cur_slot();
+    int i;
+
+    CHECK(slot != NULL && *slot == NULL);
+    if (!slot)
+        return;
+    *slot = ctx->identity;
+    ops->sem_down(ctx->gate);
+    for (i = 0; i < 1000; i++)
+        CHECK(smp_host_ops->thread_cur_slot() == slot && *slot == ctx->identity);
+}
+
+static void test_current_slot(void)
+{
+    void **slot, **reused;
+    struct slot_ctx ctx[4];
+    struct lkl_sem *gate;
+    lkl_thread_t threads[4];
+    int i, ids[4];
+
+    lkl_host_thread_forget();          /* init may already have waited here */
+    CHECK(smp_host_ops->thread_cur_slot() == NULL);
+    lkl_host_stack_set(0, 0);        /* create this native thread's record */
+    slot = smp_host_ops->thread_cur_slot();
+    CHECK(slot != NULL && *slot == NULL);
+    if (!slot)
+        return;
+    *slot = (void *)0x1234;
+    for (i = 0; i < 1000; i++)
+        CHECK(smp_host_ops->thread_cur_slot() == slot && *slot == (void *)0x1234);
+
+    lkl_host_thread_forget();
+    CHECK(smp_host_ops->thread_cur_slot() == NULL);
+    lkl_host_stack_set(0, 0);        /* same td, recycled or new record */
+    reused = smp_host_ops->thread_cur_slot();
+    CHECK(reused != NULL && *reused == NULL);
+    gate = ops->sem_alloc(0);
+    CHECK(gate != NULL);
+    if (!gate)
+        return;
+    for (i = 0; i < 4; i++) {
+        ids[i] = i;
+        ctx[i].identity = &ids[i];
+        ctx[i].gate = gate;
+        threads[i] = ops->thread_create(slot_thread, &ctx[i]);
+        CHECK(threads[i] != 0);
+    }
+    for (i = 0; i < 4; i++)
+        ops->sem_up(gate);
+    for (i = 0; i < 4; i++)
+        if (threads[i])
+            CHECK(ops->thread_join(threads[i]) == 0);
+    ops->sem_free(gate);
+    CHECK(reused && smp_host_ops->thread_cur_slot() == reused && *reused == NULL);
 }
 #endif
 
@@ -2885,6 +2954,10 @@ int main(void)
     CHECK(lkl_host_kproc() != NULL && lkl_host_anchor_td() != NULL);
     lkl_host_stats(&st);
     CHECK(st.nkthread == 1 && st.ncallout == 0 && st.nparked == 0);
+#ifdef LKL_SMP
+    test_current_slot();
+    wait_idle();                         /* join returns before the native exit decrements nkthread */
+#endif
 
     test_runstate();
     test_str();

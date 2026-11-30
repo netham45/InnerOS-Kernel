@@ -5742,14 +5742,16 @@ void lkl_sched_unpark_bind(struct task_struct *p)
 
 bool lkl_sched_needs_pass(void)
 {
-	struct rq *rq = this_rq();
+	struct thread_info *ti = current_thread_info();
+	struct task_struct *self = ti->task;
+	struct rq *rq = cpu_rq(ti->cpu);
 	unsigned int idle = READ_ONCE(lkl_idle_host_queued[cpu_of(rq)]);
-	unsigned int self = READ_ONCE(current->on_rq) == TASK_ON_RQ_QUEUED &&
-		!(idle && lkl_cpu_is_idle_host(current));
+	unsigned int queued = READ_ONCE(self->on_rq) == TASK_ON_RQ_QUEUED &&
+		!(idle && lkl_cpu_is_idle_host(self));
 
 	/* cpu_put() can hold the token lock, which nests inside rq locks. */
-	return test_tsk_thread_flag(current, TIF_LKL_PARK_PENDING) ||
-		READ_ONCE(rq->nr_running) > idle + self;
+	return test_tsk_thread_flag(self, TIF_LKL_PARK_PENDING) ||
+		READ_ONCE(rq->nr_running) > idle + queued;
 }
 
 /* Neither the token lock nor a token owner pins a remote runqueue. */
@@ -7421,6 +7423,22 @@ static __always_inline void __schedule_loop(int sched_mode)
 		preempt_disable();
 		__schedule(sched_mode);
 		sched_preempt_enable_no_resched();
+#ifdef CONFIG_LKL_SMP
+		/*
+		 * The idle host has its own scheduling loop in syscalls.c. Let
+		 * it return after one pass even if a remote wake immediately
+		 * raises need_resched again: that loop drains CPU timer/IPI
+		 * events before it retries scheduling or releases the token.
+		 * Otherwise continuous wakeups can keep the carrier inside
+		 * schedule() while its local hrtimers remain unserviced.
+		 */
+		if (unlikely(need_resched() && lkl_cpu_is_idle_host(current)))
+			break;
+		/* Other tasks can also re-enter __schedule() without reaching
+		 * an IRQ polling point when reschedules arrive continuously. */
+		if (unlikely(lkl_cpu_events_pending(raw_smp_processor_id())))
+			lkl_cpu_poll_irqs();
+#endif
 	} while (need_resched());
 }
 
@@ -7444,12 +7462,27 @@ static __always_inline void lkl_note_sleep_site(struct task_struct *tsk)
 	tsk->thread.sleep_tsc = lkl_cpu_acct_tsc();
 #endif
 	tsk->thread.sleep_pc[0] = frame->ret;
+#ifndef CONFIG_LKL_SMP
 	memset(&tsk->thread.sleep_pc[1], 0, sizeof(tsk->thread.sleep_pc) - sizeof(tsk->thread.sleep_pc[0]));
+#endif
 	for (level = 1; level < ARRAY_SIZE(tsk->thread.sleep_pc); level++) {
 		up = frame->next;
 		if (up <= frame || (unsigned long)up - (unsigned long)frame > 2048 ||
-		    ((unsigned long)up & 7))
+		    ((unsigned long)up & 7)) {
+#ifdef CONFIG_LKL_SMP
+			/*
+			 * Every previous capture has a zero tail after its
+			 * first missing frame. Repeated equal-depth captures
+			 * need no clearing; a shorter capture clears only
+			 * the old suffix, so snapshot readers see no stale PC.
+			 */
+			if (unlikely(READ_ONCE(tsk->thread.sleep_pc[level])))
+				memset(&tsk->thread.sleep_pc[level], 0,
+				       sizeof(tsk->thread.sleep_pc) -
+				       level * sizeof(tsk->thread.sleep_pc[0]));
+#endif
 			return;
+		}
 		tsk->thread.sleep_pc[level] = up->ret;
 		frame = up;
 	}

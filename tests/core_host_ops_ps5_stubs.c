@@ -21,3 +21,6 @@ void lkl_target_ram_give_back(void) {}
 void lkl_target_stats_line(void) {}
 int lkl_target_pt_check_kva(unsigned long long kva, unsigned long long bytes, int leaf) { (void)kva; (void)bytes; (void)leaf; return 0; }
 int lkl_target_kva_precheck(unsigned long long bytes) { (void)bytes; return 0; }
+int lkl_target_kva_claim(unsigned long long bytes, unsigned *pages) { (void)bytes; *pages = 0; return 0; }
+int lkl_target_pt_claim_kva(unsigned long long kva, unsigned long long bytes, int leaf, unsigned *pages) { (void)kva; (void)bytes; (void)leaf; *pages = 0; return 0; }
+void lkl_target_pt_drop_kva(unsigned pages) { (void)pages; }

@@ -42,6 +42,9 @@ Explore three small state spaces rather than multiplying unrelated dimensions:
 * Vfork progress: the child's completion makes the parent schedulable on
   the carrier's rq. Borrowing must respect both runnable work and the
   release-side reservation for EV_RESCHED, even with an endpoint waiter.
+* Carrier scheduling: repeated remote reschedule requests must not trap an idle
+  host in __schedule_loop before its CPU event drain; non-carrier schedule
+  retries drain any queued timer/IPI before the next pass (sched/core.c).
 
 With finite callers/events and no productive cycle (puts, posts and drains
 spend one-shot work), exhaustive terminal-state checks rule out stranded FIFO
@@ -735,10 +738,58 @@ def relax_policy_model():
     return True
 
 
+def carrier_schedule_model():
+    """A perpetually rescheduled carrier must reach its outer event pump."""
+    from pathlib import Path
+    from _src import read_source
+
+    root = Path(__file__).resolve().parents[1]
+    source = read_source(root, 'kernel/kernel/sched/core.c')
+    begin = source.index('static __always_inline void __schedule_loop(int sched_mode)')
+    end = source.index('} while (need_resched());', begin)
+    loop = source[begin:end]
+    enabled = loop.index('sched_preempt_enable_no_resched();')
+    leave = loop.index('need_resched() && lkl_cpu_is_idle_host(current)')
+    poll = loop.index('lkl_cpu_poll_irqs();', leave)
+    if not enabled < leave < poll:
+        return False
+
+    def schedule(carrier, wakes, posted_at):
+        pending = posted_at == 0
+        for pass_number, resched in enumerate(wakes, 1):
+            pending |= posted_at == pass_number
+            if carrier and resched:
+                # The caller's idle loop will poll before scheduling again.
+                return pass_number, pending, True
+            if pending:
+                pending = False
+            if not resched:
+                return pass_number, pending, True
+        return len(wakes), pending, False
+
+    for wake_bits in range(8):
+        wakes = tuple(bool(wake_bits & (1 << bit)) for bit in range(3))
+        for arrival in range(4):
+            carrier_passes, pending, returned = schedule(True, wakes, arrival)
+            if not returned or carrier_passes != 1:
+                return False
+            # The next operation in idle_host_task_loop is poll_irqs().
+            if pending and arrival <= carrier_passes:
+                pending = False
+            if pending and arrival <= carrier_passes:
+                return False
+            passes, pending, returned = schedule(False, wakes, arrival)
+            if arrival <= passes and pending:
+                return False
+            if not returned and not all(wakes):
+                return False
+    return True
+
+
 def main():
     cases = (*LEASE_CASES, 'wake-1', 'wake-2', 'confirm', *LAZY_CASES, 'pinned-retry', *VFORK_CASES)
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument('--case', choices=cases)
+    p.add_argument('--case', choices=cases + ('carrier-schedule',))
     p.add_argument('--mutation', choices=MUTANTS)
     p.add_argument('--selftest', action='store_true')
     a = p.parse_args()
@@ -760,6 +811,11 @@ def main():
             ok &= report(case, mutation, expected)
         ok &= nap_site_model()
         ok &= relax_policy_model()
+        ok &= carrier_schedule_model()
+        print('RESULT', 'OK' if ok else 'FAIL')
+        return 0 if ok else 1
+    if a.case == 'carrier-schedule':
+        ok = carrier_schedule_model()
         print('RESULT', 'OK' if ok else 'FAIL')
         return 0 if ok else 1
     if a.mutation:

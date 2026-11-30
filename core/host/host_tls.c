@@ -1,19 +1,14 @@
 /*
- * host_tls.c - per-thread records (td-keyed hash) and the tls_* host ops.
+ * host_tls.c - per-thread records and the tls_* host ops.
  *
- * Plan 2.3: "tls_*: a slot array in struct lkl_ktask, or a td-keyed hash for
- * kthreads".  One mechanism covers both: every thread that touches the host
- * layer gets a struct host_rec found by its thread pointer (curthread).  The
- * record also carries the thread's unwind target (entry frame), the LKL stack
- * override reported by thread_stack, the channel it sleeps on (for DEAD) and
- * its thread-create state.
+ * The general-purpose records remain in an insert-only td-keyed hash: DEAD
+ * walks them and released records are recycled. SMP's current accessor uses
+ * a separate, four-level direct radix map of native thread addresses instead.
+ * Its fixed-depth lookup never hashes, scans a bucket or acquires a lock.
  *
- * Concurrency.  The table is 256 insert-only singly linked chains.  A record
- * is only ever claimed/linked by the thread whose td it is (rec_acquire is
- * always called with curthread), so there is no creation race; readers
- * (rec_find, DEAD's rec walk, join) are lock-free.  A released record keeps
- * its place in the chain with td == NULL and is reused by the next thread that
- * hashes to that chain.  Records are freed only in host_rec_free_all().
+ * Records and radix nodes stay allocated until quiescence. A record is
+ * claimed only by its native owner; a released record clears its slot before
+ * clearing td, so it cannot be recycled under an old current-slot lookup.
  */
 #include "host_internal.h"
 
@@ -22,14 +17,89 @@
 static struct host_rec *rec_tab[REC_BUCKETS];
 #ifdef LKL_SMP
 /*
- * Cache the last current-slot lookup in each bucket. This works for endpoints,
- * kthreads and control threads without depending on td_emuldata (which is
- * ABI-owned and not valid on arbitrary BSD threads). A hit is curthread,
- * bucket index, one record-pointer load and a td check: no list walk or lock.
- * Records stay allocated until host quiescence; a recycled record is usable
- * only by its current owner.
+ * The supported amd64 FreeBSD 11/14 and PS5 native thread pointers are
+ * canonical 48-bit addresses. All 48 address bits are indexed, including
+ * the low bits (no assumption about struct thread alignment). Each level
+ * consumes 12 bits; nodes are published once and freed only at host fini.
+ * This uses no native struct thread field: td_emuldata belongs to the
+ * endpoint ABI, and arbitrary kthreads/control threads do not own it.
  */
-static struct host_rec *cur_slot_cache[REC_BUCKETS];
+#define SLOT_BITS 12u
+#define SLOT_WIDTH (1u << SLOT_BITS)
+#define SLOT_INDEX(address, shift) (((address) >> (shift)) & (SLOT_WIDTH - 1))
+struct slot_node {
+    void *entry[SLOT_WIDTH];
+};
+static struct slot_node cur_slot_root;
+
+/* Only three dependent loads; no allocation branch or loop in current(). */
+static __attribute__((always_inline)) inline struct host_rec **
+cur_slot_lookup(void *td)
+{
+    unsigned long address = (unsigned long)td;
+    struct slot_node *node;
+
+    node = __atomic_load_n(&cur_slot_root.entry[SLOT_INDEX(address, 36)],
+                           __ATOMIC_ACQUIRE);
+    if (node == NULL)
+        return NULL;
+    node = __atomic_load_n(&node->entry[SLOT_INDEX(address, 24)],
+                           __ATOMIC_ACQUIRE);
+    if (node == NULL)
+        return NULL;
+    node = __atomic_load_n(&node->entry[SLOT_INDEX(address, 12)],
+                           __ATOMIC_ACQUIRE);
+    if (node == NULL)
+        return NULL;
+    return (struct host_rec **)&node->entry[SLOT_INDEX(address, 0)];
+}
+
+/* Slow first use: publish each missing node once, never reclaim until fini. */
+static struct host_rec **
+cur_slot_acquire(void *td)
+{
+    unsigned long address = (unsigned long)td;
+    struct slot_node *node = &cur_slot_root;
+    unsigned int shift;
+
+    for (shift = 36; shift != 0; shift -= SLOT_BITS) {
+        void **entry = &node->entry[SLOT_INDEX(address, shift)];
+        struct slot_node *child = __atomic_load_n(entry, __ATOMIC_ACQUIRE);
+
+        if (child == NULL) {
+            struct slot_node *fresh = host_kmalloc(sizeof(*fresh), 1);
+            void *empty = NULL;
+
+            if (fresh == NULL)
+                return NULL;
+            if (!__atomic_compare_exchange_n(entry, &empty, fresh, 0,
+                                             __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+                host_kfree(fresh);
+                child = empty;
+            } else
+                child = fresh;
+        }
+        node = child;
+    }
+    return (struct host_rec **)&node->entry[SLOT_INDEX(address, 0)];
+}
+
+static void
+cur_slot_free(struct slot_node *node, unsigned int level)
+{
+    unsigned int i;
+
+    if (level) {
+        for (i = 0; i < SLOT_WIDTH; i++) {
+            struct slot_node *child = node->entry[i];
+
+            if (child != NULL)
+                cur_slot_free(child, level - 1);
+        }
+    }
+    if (node != &cur_slot_root)
+        host_kfree(node);
+}
 #endif
 
 /* tls keys */
@@ -68,17 +138,10 @@ host_rec_find(void *td)
 void **
 host_op_thread_cur_slot(void)
 {
-    void *td = host_curthread();
-    unsigned int bucket = rec_hash(td);
-    struct host_rec *r = __atomic_load_n(&cur_slot_cache[bucket], __ATOMIC_ACQUIRE);
+    struct host_rec **leaf = cur_slot_lookup(host_curthread());
+    struct host_rec *r = leaf ? __atomic_load_n(leaf, __ATOMIC_ACQUIRE) : NULL;
 
-    if (r != NULL && __atomic_load_n(&r->td, __ATOMIC_RELAXED) == td)
-        return &r->linux_current;
-    r = rec_find_bucket(td, bucket);
-    if (r == NULL)
-        return NULL;
-    __atomic_store_n(&cur_slot_cache[bucket], r, __ATOMIC_RELEASE);
-    return &r->linux_current;
+    return r ? &r->linux_current : NULL;
 }
 #endif
 
@@ -88,15 +151,27 @@ host_rec_acquire(void *td)
     unsigned int h = rec_hash(td);
     struct host_rec *r, *head;
     void *none;
+#ifdef LKL_SMP
+    struct host_rec **slot;
+#endif
 
     r = host_rec_find(td);
     if (r != NULL)
         return r;
+#ifdef LKL_SMP
+    slot = cur_slot_acquire(td);
+    if (slot == NULL)
+        return NULL;
+#endif
     for (r = H_LOAD(&rec_tab[h]); r != NULL; r = r->next) {
         none = NULL;
         if (__atomic_compare_exchange_n(&r->td, &none, td, 0, __ATOMIC_SEQ_CST,
-                                        __ATOMIC_SEQ_CST))
+                                        __ATOMIC_SEQ_CST)) {
+#ifdef LKL_SMP
+            __atomic_store_n(slot, r, __ATOMIC_RELEASE);
+#endif
             return r;
+        }
     }
     r = host_kmalloc(sizeof(*r), 1);
     if (r == NULL)
@@ -107,6 +182,9 @@ host_rec_acquire(void *td)
         r->next = head;
     } while (!__atomic_compare_exchange_n(&rec_tab[h], &head, r, 0,
                                           __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
+#ifdef LKL_SMP
+    __atomic_store_n(slot, r, __ATOMIC_RELEASE);
+#endif
     return r;
 }
 
@@ -126,6 +204,8 @@ host_rec_release(struct host_rec *r)
     r->entry = NULL;
 #ifdef LKL_SMP
     r->linux_current = NULL;
+    __atomic_store_n(cur_slot_lookup(r->td), (struct host_rec *)0,
+                     __ATOMIC_RELEASE);
 #endif
     r->unwind_inhibit = 0;              /* a record is reused by a later thread (same td, or the first free one): no inhibit/budget of the previous owner */
     H_STORE(&r->ctl_budget_ms, 0);
@@ -154,10 +234,12 @@ host_rec_free_all(void)
     unsigned int i;
     struct host_rec *r, *next;
 
-    for (i = 0; i < REC_BUCKETS; i++) {
 #ifdef LKL_SMP
-        cur_slot_cache[i] = NULL;
+    cur_slot_free(&cur_slot_root, 3);
+    for (i = 0; i < SLOT_WIDTH; i++)
+        cur_slot_root.entry[i] = NULL;
 #endif
+    for (i = 0; i < REC_BUCKETS; i++) {
         r = rec_tab[i];
         rec_tab[i] = NULL;
         for (; r != NULL; r = next) {

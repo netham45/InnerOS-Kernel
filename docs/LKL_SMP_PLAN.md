@@ -361,6 +361,7 @@ Each item lands and is tested alone on today's tiers, with no change in behaviou
   - TREE_RCU (§2.7);
   - scheduler entry binding and migration plus per-rq park and fairness (§2.6), settling the parked-task question;
   - Every scheduler entry that can run on a parked external endpoint must handle it before `__schedule`: `rt_mutex_schedule()` (PI futexes) and the preemption entries bypass `schedule()`. A sleeping endpoint direct-blocks or attaches before the borrowed runqueue carrier can schedule; a refused runnable carrier defers rescheduling rather than retrying forever, while a refused sleeper is an invariant failure.
+  - An SMP idle-host carrier must return from `schedule()` after one pass when `need_resched` is reasserted: its outer loop polls the CPU's timer/IPI events before retrying (`kernel/kernel/sched/core.c:__schedule_loop`, `kernel/arch/lkl/kernel/syscalls.c:idle_host_task_loop`). Continuous remote wakeups otherwise trap an always-runnable carrier in the scheduler retry loop and delay local hrtimer expiration by tens of milliseconds. Other SMP scheduler retries poll pending CPU events too; UP retains its original loop (`tests/smp_token_model.py --case carrier-schedule`).
   - delete the `uaccess_fair` lockless path;
   - DEAD/HALT/FINI over K holders (§2.9);
   - audit the 47 hooked generic files for UP assumptions.

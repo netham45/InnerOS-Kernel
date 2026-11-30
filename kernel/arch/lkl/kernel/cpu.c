@@ -165,28 +165,52 @@ unsigned long lkl_cpu_lease_owner(void)
 	return lkl_cpu_owner(0);
 }
 
+static inline bool lkl_cpu_thread_equal(lkl_thread_t a, lkl_thread_t b)
+{
+#ifdef CONFIG_LKL_HOST_FREEBSD_KERNEL
+	/* The FreeBSD 11/14 and PS5 host ops use the td pointer as the token:
+	 * host_op_thread_self() returns curthread and thread_equal() is a == b.
+	 * Avoid an indirect call on every held-token query. */
+	return a == b;
+#else
+	return lkl_ops->thread_equal(a, b);
+#endif
+}
+
 static int lkl_cpu_find(lkl_thread_t self)
 {
 	struct thread_info *ti = current_thread_info();
+	lkl_thread_t owner;
 	unsigned int nr;
 
 	/*
-	 * The token borrower and the scheduler successor both publish their
-	 * thread_info in the native thread's slot.  Almost every held-token
-	 * lookup is for that CPU; avoid walking all the other token cachelines.
-	 * A hand-off may transiently leave an older slot, so retain the full
-	 * search on a miss (including while an outermost put is clearing it).
+	 * A thread without a published Linux context has no usable token.
+	 * Acquisition installs the slot before returning to Linux; final put
+	 * clears it immediately before dropping ownership, with no intervening
+	 * token probe. Skip the all-token scan for ordinary off-lease callers.
 	 */
-	if (ti && lkl_cpu_valid(READ_ONCE(ti->cpu))) {
-		nr = READ_ONCE(ti->cpu);
-		if (READ_ONCE(lkl_cpus[nr].owner) &&
-		    lkl_ops->thread_equal(READ_ONCE(lkl_cpus[nr].owner), self))
+	if (!ti)
+		return -1;
+	nr = READ_ONCE(ti->cpu);
+	if (lkl_cpu_valid(nr)) {
+		owner = READ_ONCE(lkl_cpus[nr].owner);
+		if (owner && lkl_cpu_thread_equal(owner, self))
 			return nr;
+		/*
+		 * An endpoint retains its own thread_info off-lease. Its
+		 * CPU's owner mismatch proves it owns no token; migration
+		 * updates ti->cpu before handing a token back to the task.
+		 */
+		if (READ_ONCE(ti->tid) == self)
+			return -1;
 	}
+	/*
+	 * During a scheduler handoff a stale slot can still name a task on
+	 * its previous CPU. Preserve the slow search for that unusual case.
+	 */
 	for (nr = 0; nr < lkl_ncpus(); nr++) {
-		lkl_thread_t owner = READ_ONCE(lkl_cpus[nr].owner);
-
-		if (owner && lkl_ops->thread_equal(owner, self))
+		owner = READ_ONCE(lkl_cpus[nr].owner);
+		if (owner && lkl_cpu_thread_equal(owner, self))
 			return nr;
 	}
 	return -1;

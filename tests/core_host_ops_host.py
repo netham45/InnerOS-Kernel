@@ -22,10 +22,8 @@ def main():
     ap.add_argument("--target", choices=("freebsd", "ps5"), default="freebsd", help="compile the host layer for this lkl_target.h target (granule-checking mock pmap)")
     ap.add_argument("--timeout", type=int, default=150)
     a = ap.parse_args()
-    if a.smp and a.target != "freebsd":
-        ap.error("--smp needs the freebsd target")
     os.makedirs(OUT, exist_ok=True)
-    variant = "-smp" if a.smp else "-ps5" if a.target == "ps5" else ""
+    variant = ("-ps5" if a.target == "ps5" else "") + ("-smp" if a.smp else "")
     exe = os.path.join(OUT, "core_host_ops_host" + ("_tsan" if a.tsan else "") + ("_asan" if a.asan else "") + variant.replace("-", "_"))
     cc = ["gcc", "-O1", "-g", "-pthread", "-Wall", "-Wextra", "-DLKL_HOST_TEST", "-DLKL_CORE_TEST=1", "-std=gnu11",
           "-I" + HOST, "-I" + os.path.join(ROOT, "core", "include"),
