@@ -459,7 +459,13 @@ u32 lkl_external_count_user_tasks(void)
 	struct task_struct *g, *t;
 	u32 n = 0;
 
+#ifdef CONFIG_LKL_SMP
+	/* The census walks the tasklist under RCU; no sleepable task context
+	 * or scheduler pass is needed while it holds a token. */
+	if (lkl_cpu_get_borrowed() < 0)
+#else
 	if (lkl_cpu_get() < 0)
+#endif
 		return 0;
 	rcu_read_lock();
 	for_each_process_thread(g, t) {

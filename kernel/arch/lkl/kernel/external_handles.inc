@@ -1083,8 +1083,8 @@ static int external_task_bind(
 	 * work here needs the global control task.  In particular, waiting for
 	 * the child to be scheduled must not reserve control for other hosts.
 	 */
-	int ret = wait_for_cpu ? external_cpu_got(lkl_cpu_get_for_bind()) :
-				lkl_cpu_try_get_for_bind();
+	int ret = wait_for_cpu ? external_cpu_got(lkl_cpu_get_borrowed()) :
+				lkl_cpu_try_get_borrowed();
 
 	if (!wait_for_cpu && ret == 0)
 		ret = -EAGAIN;
@@ -1588,31 +1588,40 @@ int lkl_sched_profile_snapshot(struct lkl_sched_profile *profile)
 static int external_task_get_identity(struct lkl_external_task *handle, u64 generation,
 				      struct lkl_external_task_identity *identity)
 {
-	struct task_struct *task;
+	struct task_struct *task = NULL;
+	unsigned long flags;
 	int ret;
 
 	if (!handle || !identity)
 		return -EINVAL;
-	ret = external_cpu_get();
+	/* The registry check prevents address reuse, and RCU keeps a removed
+	 * handle's task reference alive until the identity copy completes. No
+	 * final put_task_struct or sleepable task context is needed here. */
+	ret = external_cpu_got(lkl_cpu_get_borrowed());
 	if (ret < 0)
 		return ret;
-	task = external_snapshot_task_gen(handle, generation);
-	if (!task) {
-		lkl_cpu_put();
-		return -ESRCH;
-	}
 	rcu_read_lock();
+	external_registry_lock_irqsave(flags);
+	if (handle_registered_locked(handle) && !validate_handle(handle) &&
+	    (!generation || handle->registry_generation == generation))
+		task = handle->task;
+	external_registry_unlock_irqrestore(flags);
+	if (!task) {
+		ret = -ESRCH;
+		goto out;
+	}
 	identity->pid = task_tgid_nr(task);
 	identity->tid = task_pid_nr(task);
 	identity->parent_pid = task_ppid_nr(task);
 	identity->thread_group_id = task_tgid_nr(task);
 	identity->ns_pid = task_tgid_nr_ns(task, task_active_pid_ns(task));
-	rcu_read_unlock();
 	if (identity->ns_pid <= 0)
 		identity->ns_pid = identity->pid;
-	external_snapshot_task_put(task);
+	ret = 0;
+out:
+	rcu_read_unlock();
 	lkl_cpu_put();
-	return 0;
+	return ret;
 }
 
 int lkl_external_task_get_identity(struct lkl_external_task *handle,

@@ -670,8 +670,14 @@ State after the g25 core16-fresh run on hwgl12 (artifacts/ps5/20261122T083935696
 
 The pinned PS5 release recipe (`ps5/release/build-core.sh`) builds SMP by default.
 Keep the sealed container (`lkl-core-ps5.blob`), manifest, ELF, and full
-SHA-256. **Cold boot before switching either direction between an older UP
-blob and SMP.** Their fixed RX/RW boundaries differ (12 and 13 MiB).
+SHA-256. **Cold boot before switching to or from a blob with a different
+RX/RW boundary.** UP ends at 12 MiB (`0xC00000`); older SMP blobs end at
+13 MiB (`0xD00000`); current SMP blobs (normal and diag) end at 16 MiB
+(`0x1000000`). This is a 4 KiB-aligned W^X split inside the existing
+64 MiB image reservation, not a PS5 executable-memory limit. The packer
+derives segment sizes from `__core_code_end`, and the loader uses those
+segments to install page permissions. Re-arm cannot safely promote NX
+pages while other CPUs may retain their old translations.
 
 1. On an independently authorized cold console, use the updated release
    loader with `core:3:mib=64:cpus=game` (also the default when omitted).
@@ -714,6 +720,18 @@ blob and SMP.** Their fixed RX/RW boundaries differ (12 and 13 MiB).
    occur, and use the new `wait_site=` rows to attribute any remaining
    queues or long waits. The old log has no per-site wait counts; attributing
    its 178.6 ms maximum to a particular waiter is not justified.
+
+   The v0.1.32 capture (core 442f533a4) instead shows a read-only process
+   census reserving control for 4,759 calls / 19.77 billion held cycles,
+   including one 5.42-billion-cycle hold; the metadata-only task-identity
+   lookup adds 1,131 reservations / 2.17 billion cycles. Both now borrow
+   an idle carrier and never reserve the shared control task. The 95,753
+   task-release calls still account for 17.67 billion held cycles and may
+   block in the reap-notifier host mutex or synchronous delayed-fput drain.
+   A `control phase_site=` row distinguishes CPU-token/task acquisition
+   time and maximum from time spent in the caller's body. Compare its
+   `acquire_tsc` to `hold_tsc` and `body_max_tsc` to `hold_max_tsc` before
+   changing release ordering or file-reference semantics.
 
 Sony FIFO has no periodic equal-priority rotation, and putting a waiter at
 the tail still cannot admit a worse-priority holder

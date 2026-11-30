@@ -180,6 +180,7 @@ static int op_state(void *arg, unsigned cf)
 
     if (e)
         return e;
+    a.flags = lkl_ld32(&lkl_keep.pid1_orderly) ? LKL_STATE_F_PID1_ORDERLY : 0;
     a.state = lkl_ld32(&lkl_keep.state);
     a.dead_reason = a.state == LKL_STATE_DEAD ? lkl_ld32(&lkl_keep.dead_reason) : 0;
     a.boot_generation = lkl_keep.boot_generation;
@@ -355,6 +356,7 @@ static int op_reset(void *arg, unsigned cf)
         if (e == 0) {
             lkl_keep.boot_generation++;
             lkl_keep.booted = 0;
+            lkl_st32(&lkl_keep.pid1_orderly, 0);
             lkl_st32(&lkl_keep.dead_reason, 0);
             lkl_st32(&lkl_keep.state, LKL_STATE_BOOTING);
         }

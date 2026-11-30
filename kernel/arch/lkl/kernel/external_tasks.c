@@ -352,11 +352,12 @@ static lkl_thread_t control_host_owner;
 /* control_host_lock by acquirer site. Its holder writes; snapshots read racily. */
 static struct {
 	u64 locks, contended, wait_tsc, wait_max_tsc;
-	u64 hold_start_tsc;
+	u64 hold_start_tsc, body_start_tsc;
 	unsigned int hold_slot;
 	struct {
 		unsigned long pc;
 		u64 holds, tsc, max_tsc, waits, wait_tsc, wait_max_tsc;
+		u64 acquire_tsc, acquire_max_tsc, body_max_tsc;
 	} site[LKL_CONTROL_ACCT_MAX_SITES];
 } control_acct;
 static u64 control_exit_tails;

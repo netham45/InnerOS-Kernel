@@ -8,7 +8,7 @@ ENTRY(lkl_ctl_entry)
 PHDRS { image PT_LOAD FLAGS(7); }
 SECTIONS
 {
-    LKL_PS5_CODE_END = DEFINED(__lkl_smp_blob) ? 0xD00000 : 0xC00000;
+    LKL_PS5_CODE_END = DEFINED(__lkl_smp_blob) ? 0x1000000 : 0xC00000;
     . = 0;
     .lkl_header : { KEEP(*(.lkl_header)) } :image
     . = ALIGN(64);
@@ -17,10 +17,10 @@ SECTIONS
     __core_text_start = .;
     .text : { *(.text .text.* .init.text .exit.text) }
     /* PS5 (loader option A, docs/PS5_PORT_PLAN.md 3.4): code and everything written at first INIT (the RELATIVE relocations land in .rodata) must not share a 4 KiB leaf. */
-    /* FIXED per build profile (hwgl13c+): 12 MiB UP, 13 MiB SMP. Never
-     * re-arm across profiles: a retained NX TLB entry would cover new
-     * code pages. Cold boot the console before switching either way.
-     * Enforce the boundary even when .text grows. */
+    /* Fixed 4 KiB-aligned RX/RW split: 12 MiB UP, 16 MiB SMP (formerly
+     * 13 MiB). SMP reserves room for the diagnostics build as well.
+     * Cold boot before switching between blobs with different splits:
+     * re-arm cannot safely promote NX pages while other CPUs retain TLB entries. */
     __core_text_used = .;
     ASSERT(__core_text_used <= LKL_PS5_CODE_END, "PS5 core: .text outgrew the fixed code region LKL_PS5_CODE_END (core/build/blob-ps5.lds)")
     . = LKL_PS5_CODE_END;

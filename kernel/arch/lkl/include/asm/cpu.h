@@ -50,10 +50,11 @@ int lkl_cpu_boot_get(int cpu);
 void lkl_cpu_put_for_bind(void);
 /* Top-level re-entry for a task that cannot migrate to an any-token grant. */
 int lkl_cpu_get_for(int cpu);
-/* A host thread about to bind its own endpoint needs only a token and its
- * idle carrier, not a reservation of the shared control task. */
-int lkl_cpu_get_for_bind(void);
-int lkl_cpu_try_get_for_bind(void);
+/* Callers that cannot sleep until they bind an endpoint, or finish a
+ * read-only RCU snapshot, may use the idle carrier without reserving the
+ * shared control task. */
+int lkl_cpu_get_borrowed(void);
+int lkl_cpu_try_get_borrowed(void);
 /* Reserve the control task for a caller that needs Linux sleepable context;
  * @site is the caller credited for the reservation. */
 int lkl_cpu_get_task(unsigned long site);

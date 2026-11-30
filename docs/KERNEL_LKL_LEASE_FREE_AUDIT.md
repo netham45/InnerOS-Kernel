@@ -102,8 +102,8 @@ The following core calls originate without a caller-held lease, but the exported
 
 - `lkl_trigger_irq` (`kernel/arch/lkl/kernel/irq.c:79`) → `lkl_cpu_try_run_irq`; core IRQ threads call it from bridge/console/device/net paths.
 - `lkl_external_guest_census_snapshot` (`kernel/arch/lkl/kernel/external_signals.inc:119`) → `lkl_cpu_try_get_nowait`; only after success does it use task-list/RCU helpers.
-- `lkl_external_count_user_tasks` (`kernel/arch/lkl/kernel/external_reap.inc:221`) → `lkl_cpu_get`, then RCU task walk.
-- `lkl_external_task_get_identity`, `lkl_external_task_get_ids`, `lkl_external_task_get_comm`, and `lkl_external_task_get_exe_path` acquire through `external_cpu_get`/`lkl_cpu_get` before Linux helpers.
+- `lkl_external_count_user_tasks` → `lkl_cpu_get_borrowed`, then a read-only RCU task walk. The idle carrier needs no shared control task because this path cannot schedule.
+- `lkl_external_task_get_identity` → `lkl_cpu_get_borrowed`, then a registry-spinlock membership/generation check under RCU and an RCU identity snapshot. The handle's task reference is retained until its RCU reclaim, so the reader needs no potentially final task put. The other identity/comm/exe-path entry points still acquire through `external_cpu_get`/`lkl_cpu_get` where their operations may sleep.
 - `lkl_ext_user_take_lifecycle`, `lkl_ext_user_lifecycle_started`, `lkl_ext_user_detach_vmspace`, task signal/reap/notifier operations, and ordinary ext-user syscall/fault/resume/segment operations acquire the lease internally.
 - `lkl_external_console_install`, external file/mapping APIs, and ordinary `lkl_syscall` paths enter through their lease-acquiring wrappers.
 - `lkl_external_task_set_reap_notifier` acquires with `lkl_cpu_get` before modifying the Linux task registry.

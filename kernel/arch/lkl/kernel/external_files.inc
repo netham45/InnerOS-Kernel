@@ -702,6 +702,7 @@ int lkl_host_control_lock(bool nowait, unsigned long site,
 		control_acct.site[i].pc = site;
 	control_acct.hold_slot = i;
 	control_acct.hold_start_tsc = lkl_cpu_acct_tsc();
+	control_acct.body_start_tsc = 0;
 	control_acct.locks++;
 	if (start) {
 		u64 waited = control_acct.hold_start_tsc - start;
@@ -719,6 +720,18 @@ int lkl_host_control_lock(bool nowait, unsigned long site,
 	return 0;
 }
 
+void lkl_host_control_acct_enter(void)
+{
+	u64 now = lkl_cpu_acct_tsc();
+	u64 acquire = now - control_acct.hold_start_tsc;
+	unsigned int i = control_acct.hold_slot;
+
+	control_acct.body_start_tsc = now;
+	control_acct.site[i].acquire_tsc += acquire;
+	if (acquire > control_acct.site[i].acquire_max_tsc)
+		control_acct.site[i].acquire_max_tsc = acquire;
+}
+
 void lkl_host_control_unlock(void)
 {
 	u64 held = lkl_cpu_acct_tsc() - control_acct.hold_start_tsc;
@@ -728,6 +741,13 @@ void lkl_host_control_unlock(void)
 	control_acct.site[i].tsc += held;
 	if (held > control_acct.site[i].max_tsc)
 		control_acct.site[i].max_tsc = held;
+	if (control_acct.body_start_tsc) {
+		u64 body = held - (control_acct.body_start_tsc -
+				   control_acct.hold_start_tsc);
+
+		if (body > control_acct.site[i].body_max_tsc)
+			control_acct.site[i].body_max_tsc = body;
+	}
 	WRITE_ONCE(control_host_owner, 0);
 	lkl_ops->mutex_unlock(control_host_lock);
 }
@@ -735,7 +755,8 @@ void lkl_host_control_unlock(void)
 /*
  * totals: reservations, contended ones, their wait cycles and longest wait,
  * exit tails that borrowed instead. sites[i]: acquirer pc (0 in the overflow
- * slot), holds, held cycles, longest hold, waits, wait cycles, longest wait.
+ * slot), holds, held cycles, longest hold, waits, wait cycles, longest wait,
+ * token/task acquisition cycles, longest acquisition, longest body.
  */
 unsigned int lkl_host_control_acct_snapshot(u64 totals[5],
 					    u64 (*sites)[LKL_CONTROL_ACCT_SITE_COLS],
@@ -758,6 +779,9 @@ unsigned int lkl_host_control_acct_snapshot(u64 totals[5],
 		sites[i][4] = READ_ONCE(control_acct.site[i].waits);
 		sites[i][5] = READ_ONCE(control_acct.site[i].wait_tsc);
 		sites[i][6] = READ_ONCE(control_acct.site[i].wait_max_tsc);
+		sites[i][7] = READ_ONCE(control_acct.site[i].acquire_tsc);
+		sites[i][8] = READ_ONCE(control_acct.site[i].acquire_max_tsc);
+		sites[i][9] = READ_ONCE(control_acct.site[i].body_max_tsc);
 	}
 	return max;
 }

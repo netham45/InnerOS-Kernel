@@ -4,6 +4,6 @@
 
 /* lkl_host_control_acct_snapshot(): rows and u64 fields in each site row. */
 #define LKL_CONTROL_ACCT_MAX_SITES 16u
-#define LKL_CONTROL_ACCT_SITE_COLS 7u
+#define LKL_CONTROL_ACCT_SITE_COLS 10u
 
 #endif

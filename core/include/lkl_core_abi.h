@@ -398,9 +398,10 @@ struct lkl_ctl_lifecycle_args {
 };
 
 /* --- STATE --------------------------------------------------------- */
+#define LKL_STATE_F_PID1_ORDERLY 0x1u /* PID 1 exited orderly in this boot; HALT is still required */
 struct lkl_ctl_state_args {
     lkl_u32 size;
-    lkl_u32 flags;
+    lkl_u32 flags;                  /* out: LKL_STATE_F_* */
     lkl_u32 state;                  /* out: enum lkl_state */
     lkl_u32 dead_reason;            /* out: nonzero iff DEAD (core-defined code) */
     lkl_u64 boot_generation;        /* out: bumped by every BOOT and RESET */

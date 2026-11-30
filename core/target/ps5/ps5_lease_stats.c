@@ -108,6 +108,9 @@ static void lease_control_stats(void)
                    LU(s[i][0] != 0 ? s[i][0] - (lkl_u64)(unsigned long)&lkl_cpu_get : 0), LU(s[i][1]), LU(s[i][2]), LU(s[i][3]));
         lkl_printf("ps5: lease: control wait_site=%llx waits=%llu wait_tsc=%llu wait_max_tsc=%llu\n",
                    LU(s[i][0] != 0 ? s[i][0] - (lkl_u64)(unsigned long)&lkl_cpu_get : 0), LU(s[i][4]), LU(s[i][5]), LU(s[i][6]));
+        lkl_printf("ps5: lease: control phase_site=%llx acquire_tsc=%llu acquire_max_tsc=%llu body_max_tsc=%llu\n",
+                   LU(s[i][0] != 0 ? s[i][0] - (lkl_u64)(unsigned long)&lkl_cpu_get : 0),
+                   LU(s[i][7]), LU(s[i][8]), LU(s[i][9]));
     }
     lkl_sched_load_snapshot(&running, &unint, &parked);
     lkl_printf("ps5: lease: load running=%lld uninterruptible=%lld parked=%llu\n", (long long)running, (long long)unint, LU(parked));

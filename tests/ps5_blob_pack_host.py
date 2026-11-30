@@ -255,7 +255,7 @@ def test_link_scripts():
     removed = [l for l in difflib.ndiff(a, b) if l.startswith('- ')]
     check(not removed, 'blob-ps5.lds removes lines of blob.lds')
     code = [l for l in added if not l.startswith(('/*', '*'))]
-    check(code == ['LKL_PS5_CODE_END = DEFINED(__lkl_smp_blob) ? 0xD00000 : 0xC00000;', '__core_text_used = .;',
+    check(code == ['LKL_PS5_CODE_END = DEFINED(__lkl_smp_blob) ? 0x1000000 : 0xC00000;', '__core_text_used = .;',
                    'ASSERT(__core_text_used <= LKL_PS5_CODE_END, "PS5 core: .text outgrew the fixed code region LKL_PS5_CODE_END (core/build/blob-ps5.lds)")',
                    '. = LKL_PS5_CODE_END;', '__core_code_end = .;'], f'blob-ps5.lds differs from blob.lds by more than the fixed code end: {code}')
 
@@ -281,7 +281,7 @@ def test_fixed_code_region(tmp):
         nm = subprocess.run(['nm', str(elf)], capture_output=True, text=True).stdout
         return {l.split()[2]: int(l.split()[0], 16) for l in nm.splitlines() if len(l.split()) == 3}, ''
 
-    for smp, boundary in ((False, 0xC00000), (True, 0xD00000)):
+    for smp, boundary in ((False, 0xC00000), (True, 0x1000000)):
         for size in (4096, 10 * 1024 * 1024, boundary - 256 * 1024):
             syms, err = link(size, smp)
             check(syms is not None and syms['__core_code_end'] == boundary,

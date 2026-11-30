@@ -462,6 +462,8 @@ static __always_inline int lkl_cpu_get_as(unsigned long caller, bool need_task)
 			}
 		}
 		switch_to_host_task(task);
+		if (control)
+			lkl_host_control_acct_enter();
 	} else if (ret <= 0 && control)
 		lkl_cpu_release_control();
 	return ret;
@@ -477,13 +479,13 @@ int lkl_cpu_get_task(unsigned long site)
 	return lkl_cpu_get_as(site, true);
 }
 
-int lkl_cpu_get_for_bind(void)
+int lkl_cpu_get_borrowed(void)
 {
 	return lkl_cpu_get_on(-1, (unsigned long)__builtin_return_address(0),
 			      false);
 }
 
-int lkl_cpu_try_get_for_bind(void)
+int lkl_cpu_try_get_borrowed(void)
 {
 	struct lkl_cpu *cpu;
 	int ret = __cpu_try_get_lock(1, false, -1, true, &cpu);
@@ -524,6 +526,8 @@ int lkl_cpu_try_get(void)
 		lkl_cpu_enter(cpu);
 	else if (ret <= 0 && control)
 		lkl_cpu_release_control();
+	if (control && ret > 0)
+		lkl_host_control_acct_enter();
 	return ret == -EAGAIN ? 0 : ret;
 }
 

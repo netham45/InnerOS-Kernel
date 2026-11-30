@@ -93,6 +93,9 @@ void lkl_host_control_end(void);
  * acquirer the reservation is accounted to. */
 int lkl_host_control_lock(bool nowait, unsigned long site,
 			  struct task_struct **task);
+/* The control task has been entered; separate token/scheduler acquisition
+ * from work done under its reservation. */
+void lkl_host_control_acct_enter(void);
 unsigned int lkl_host_control_acct_snapshot(u64 totals[5],
 					    u64 (*sites)[LKL_CONTROL_ACCT_SITE_COLS],
 					    unsigned int max);

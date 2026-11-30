@@ -2150,8 +2150,14 @@ static void test_proc_and_snapshot(void)
     CHECK_EQ(ctlk(LKL_CTL_SNAPSHOT, &sn), LKL_EINVAL);           /* cannot hold the header */
 
     /* PID 1 exit hooks */
+    st.flags = ~0u;
+    CHECK_EQ(ctlk(LKL_CTL_STATE, &st), 0);
+    CHECK_EQ(st.flags, 0);
     m_pcfg.on_pid1_exit(&px);
-    CHECK_EQ(lkl_keep.pid1_orderly, 1); CHECK_EQ(state_now(), LKL_STATE_RUNNING);
+    CHECK_EQ(lkl_keep.pid1_orderly, 1);
+    CHECK_EQ(ctlk(LKL_CTL_STATE, &st), 0);
+    CHECK_EQ(st.state, LKL_STATE_RUNNING);
+    CHECK_EQ(st.flags, LKL_STATE_F_PID1_ORDERLY);
     px.orderly = 0; px.exit_signal = 9;
     /* PID 1 ending while HALT drains a live guest (HALT refuses it the lease): not a crash, no DEAD (DEAD would unwind the lease owner and fail the quiesce) */
     CHECK(lkl_state_cas(LKL_STATE_RUNNING, LKL_STATE_HALTING));
@@ -2170,6 +2176,8 @@ static void test_proc_and_snapshot(void)
     CHECK_EQ(ctlk(LKL_CTL_RESET, &r), 0);
     CHECK(strcmp(trace, "frfini,pwake,pwake,pwake,pfini,dfini,cfini,mrel,hfini,") == 0);
     CHECK_EQ(lkl_keep.proc_up, 0);
+    CHECK_EQ(ctlk(LKL_CTL_STATE, &st), 0);
+    CHECK_EQ(st.flags, 0);
 
     /* HALT of a running core with endpoints: waiters woken before LKL halts, then fini */
     k1_fresh(); mocks_reset(); b = good_boot(); b.init_path = "/sbin/init";
