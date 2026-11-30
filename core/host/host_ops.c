@@ -141,6 +141,7 @@ host_op_thread_yield(unsigned int usec)
     /* C_PREL(7) (11.4 and 14.x): request sub-microsecond timer precision
      * for 5-us lock-held naps, rather than coalescing with tick timers.
      * Scheduling latency may still dominate; the caller measures cycles. */
+    start = __builtin_ia32_rdtsc();
     (void)HK(_sleep)(&start, NULL, 0, "lklsmp",
                     (unsigned long long)usec * 4295ull, 0,
                     usec <= 5 ? 16 /* C_PREL(7) */ : 0);

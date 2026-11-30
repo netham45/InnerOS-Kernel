@@ -37,6 +37,11 @@ struct thread_info {
 	unsigned int cpu;
 	/* PREEMPT_NONE does not count held raw spinlocks. */
 	unsigned int spinlock_depth;
+#if defined(LKL_MM_DIAG) && LKL_MM_DIAG
+	/* The currently attempted raw lock, for diagnostic host-nap attribution. */
+	unsigned long contended_lock_ip;
+	const void *contended_lock;
+#endif
 #endif
 	struct lkl_sem *sched_sem;
 	struct lkl_jmp_buf sched_jb;
@@ -68,6 +73,40 @@ static inline struct thread_info *current_thread_info(void)
 	return slot ? READ_ONCE(*slot) : NULL;
 }
 
+#if defined(LKL_MM_DIAG) && LKL_MM_DIAG
+struct lkl_nap_lock_site {
+	unsigned long ip;
+	const void *lock;
+};
+
+static inline struct lkl_nap_lock_site
+lkl_nap_lock_site_enter(unsigned long ip, const void *lock)
+{
+	struct thread_info *ti = current_thread_info();
+	struct lkl_nap_lock_site prior = { 0 };
+
+	if (ti) {
+		prior.ip = ti->contended_lock_ip;
+		prior.lock = ti->contended_lock;
+		/* A nested wrapper for the same lock must retain the outer callsite. */
+		if (prior.lock != lock) {
+			ti->contended_lock_ip = ip;
+			ti->contended_lock = lock;
+		}
+	}
+	return prior;
+}
+
+static inline void lkl_nap_lock_site_leave(struct lkl_nap_lock_site prior)
+{
+	struct thread_info *ti = current_thread_info();
+
+	if (ti) {
+		ti->contended_lock_ip = prior.ip;
+		ti->contended_lock = prior.lock;
+	}
+}
+#endif
 static inline void lkl_thread_set_current(struct thread_info *ti)
 {
 	WRITE_ONCE(*lkl_smp_ops.thread_cur_slot(), ti);

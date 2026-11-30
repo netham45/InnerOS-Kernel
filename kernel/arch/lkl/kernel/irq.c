@@ -67,9 +67,10 @@ bool lkl_vcpu_is_preempted(int cpu)
 	return !lkl_cpu_owner(cpu) || READ_ONCE(irq_cpus[cpu].host_napping);
 }
 #if defined(LKL_MM_DIAG) && LKL_MM_DIAG
-#define LKL_NAP_SITE_SLOTS 32
+#define LKL_NAP_SITE_SLOTS 128
 struct lkl_nap_site {
 	unsigned long caller;
+	const void *lock;
 	u64 naps, unsafe, cycles, max_cycles;
 	u64 held_naps, held_unsafe, held_cycles;
 };
@@ -79,11 +80,12 @@ static struct {
 } ____cacheline_aligned_in_smp lkl_nap_sites[NR_CPUS];
 static struct lkl_nap_site lkl_nap_unowned;
 
-static void lkl_nap_site_record(unsigned int cpu, unsigned long caller, u64 cycles,
-				unsigned int depth)
+static void lkl_nap_site_record(unsigned int cpu, unsigned long caller,
+				const void *lock, u64 cycles, unsigned int depth)
 {
 	struct lkl_nap_site *site = NULL;
-	unsigned int i, index = (caller >> 4) & (LKL_NAP_SITE_SLOTS - 1);
+	unsigned int i, index = ((caller >> 4) ^ ((unsigned long)lock >> 4)) &
+				(LKL_NAP_SITE_SLOTS - 1);
 
 	if (unlikely(!lkl_cpu_held_by_self())) {
 		u64 old;
@@ -115,15 +117,18 @@ static void lkl_nap_site_record(unsigned int cpu, unsigned long caller, u64 cycl
 		struct lkl_nap_site *candidate =
 			&lkl_nap_sites[cpu].slots[(index + i) & (LKL_NAP_SITE_SLOTS - 1)];
 
-		if (!candidate->caller || candidate->caller == caller) {
+		if (!candidate->caller ||
+		    (candidate->caller == caller && candidate->lock == lock)) {
 			site = candidate;
 			break;
 		}
 	}
 	if (!site)
 		site = &lkl_nap_sites[cpu].overflow;
-	if (site != &lkl_nap_sites[cpu].overflow)
+	if (site != &lkl_nap_sites[cpu].overflow) {
 		site->caller = caller;
+		site->lock = lock;
+	}
 	if (cycles == ~0ULL) {
 		site->unsafe++;
 		if (depth)
@@ -150,9 +155,9 @@ void lkl_cpu_relax_nap_sites(struct seq_file *m)
 
 			if (!READ_ONCE(site->naps) && !READ_ONCE(site->unsafe))
 				continue;
-			seq_printf(m, "nap_site cpu=%u caller=%pS pc=%px naps=%llu unsafe=%llu cycles=%llu max_cycles=%llu held_naps=%llu held_unsafe=%llu held_cycles=%llu\n",
+			seq_printf(m, "nap_site cpu=%u caller=%pS pc=%px lock=%px naps=%llu unsafe=%llu cycles=%llu max_cycles=%llu held_naps=%llu held_unsafe=%llu held_cycles=%llu\n",
 				   cpu, (void *)site->caller, (void *)site->caller,
-				   READ_ONCE(site->naps), READ_ONCE(site->unsafe),
+				   site->lock, READ_ONCE(site->naps), READ_ONCE(site->unsafe),
 				   READ_ONCE(site->cycles), READ_ONCE(site->max_cycles),
 				   READ_ONCE(site->held_naps), READ_ONCE(site->held_unsafe),
 				   READ_ONCE(site->held_cycles));
@@ -410,8 +415,10 @@ void lkl_cpu_relax_irq(void)
 		if (held)
 			WRITE_ONCE(state->host_napping, false);
 #if defined(LKL_MM_DIAG) && LKL_MM_DIAG
-		lkl_nap_site_record(cpu, (unsigned long)__builtin_return_address(0),
-				    cycles, depth);
+		lkl_nap_site_record(cpu,
+				    ti->contended_lock_ip ? ti->contended_lock_ip :
+				    (unsigned long)__builtin_return_address(0),
+				    ti->contended_lock, cycles, depth);
 #endif
 		if (cycles != ~0ULL) {
 			state->relax_since_sleep = 0;
