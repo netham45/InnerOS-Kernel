@@ -7404,8 +7404,19 @@ static void sched_update_worker(struct task_struct *tsk)
 	}
 }
 
+#ifdef CONFIG_LKL_SMP
+static bool lkl_schedule_detached(struct task_struct *tsk);
+#endif
+
 static __always_inline void __schedule_loop(int sched_mode)
 {
+#ifdef CONFIG_LKL_SMP
+	/* rt_mutex_schedule() and schedule_rtlock() bypass schedule(). A
+	 * parked external endpoint must bind or block before touching the
+	 * runqueue carrier's scheduling context. */
+	if (unlikely(lkl_schedule_detached(current)))
+		return;
+#endif
 	do {
 		preempt_disable();
 		__schedule(sched_mode);
@@ -7504,6 +7515,27 @@ static bool lkl_try_direct_block(struct task_struct *p)
 	lkl_thread_wait_blocked(p, pinned_cpu);
 	return true;
 }
+
+static bool lkl_schedule_detached(struct task_struct *tsk)
+{
+	if (!READ_ONCE(tsk->thread.ext_user_parked))
+		return false;
+
+	if (task_is_running(tsk)) {
+		if (!lkl_sched_needs_pass()) {
+			clear_tsk_need_resched(tsk);
+			clear_preempt_need_resched();
+			lkl_cpu_yield_detached(tsk);
+			return true;
+		}
+		lkl_thread_attach(LKL_HOST_BIND_KERNEL_WORK);
+	} else {
+		if (lkl_try_direct_block(tsk))
+			return true;
+		lkl_thread_attach(LKL_HOST_BIND_SLEEP);
+	}
+	return false;
+}
 #endif
 #line 7285
 asmlinkage __visible void __sched schedule(void)
@@ -7518,25 +7550,8 @@ asmlinkage __visible void __sched schedule(void)
 
 	if (!task_is_running(tsk))
 		sched_submit_work(tsk);
-#ifdef CONFIG_LKL_SMP
-	if (READ_ONCE(tsk->thread.ext_user_parked)) {
-		if (task_is_running(tsk)) {
-			if (!lkl_sched_needs_pass()) {
-				clear_tsk_need_resched(tsk);
-				clear_preempt_need_resched();
-				lkl_cpu_yield_detached(tsk);
-				return;
-			}
-			lkl_thread_attach(LKL_HOST_BIND_KERNEL_WORK);
-		} else {
-			if (lkl_try_direct_block(tsk)) {
-				sched_update_worker(tsk);
-				return;
-			}
-			lkl_thread_attach(LKL_HOST_BIND_SLEEP);
-		}
-	}
-#endif
+	/* __schedule_loop() handles detached tasks for every caller, including
+	 * PI futex waits through rt_mutex_schedule(). */
 #line 7297
 	__schedule_loop(SM_NONE);
 	sched_update_worker(tsk);
@@ -7609,6 +7624,10 @@ NOKPROBE_SYMBOL(schedule_rtlock);
 
 static void __sched notrace preempt_schedule_common(void)
 {
+#ifdef CONFIG_LKL_SMP
+	if (unlikely(lkl_schedule_detached(current)))
+		return;
+#endif
 	do {
 		/*
 		 * Because the function tracer can trace preempt_count_sub()
@@ -7695,6 +7714,10 @@ asmlinkage __visible void __sched notrace preempt_schedule_notrace(void)
 
 	if (likely(!preemptible()))
 		return;
+#ifdef CONFIG_LKL_SMP
+	if (unlikely(lkl_schedule_detached(current)))
+		return;
+#endif
 
 	do {
 		/*
@@ -7764,6 +7787,22 @@ asmlinkage __visible void __sched preempt_schedule_irq(void)
 	BUG_ON(preempt_count() || !irqs_disabled());
 
 	prev_state = exception_enter();
+#ifdef CONFIG_LKL_SMP
+	/* PREEMPT_NONE LKL does not enter here, but a preemptible build must
+	 * not try to schedule an unbound endpoint on its borrowed carrier.
+	 * Restore the IRQ-disabled entry contract before returning. */
+	if (unlikely(READ_ONCE(current->thread.ext_user_parked))) {
+		bool handled;
+
+		local_irq_enable();
+		handled = lkl_schedule_detached(current);
+		local_irq_disable();
+		if (handled) {
+			exception_exit(prev_state);
+			return;
+		}
+	}
+#endif
 
 	do {
 		preempt_disable();
@@ -7819,6 +7858,9 @@ void rt_mutex_pre_schedule(void)
 void rt_mutex_schedule(void)
 {
 	lockdep_assert(current->sched_rt_mutex);
+#ifdef CONFIG_LKL_SMP
+	lkl_note_sleep_site(current);
+#endif
 	__schedule_loop(SM_NONE);
 }
 

@@ -512,6 +512,8 @@ int lkl_core_teardown(lkl_u32 timeout_ms)
             TEARDOWN_BUSY("dev-workers", 0, 0);
             return LKL_EBUSY;
         }
+        /* The detached worker completed; a later BOOT must start a new finalizer. */
+        __atomic_store_n(&dev_worker_started, 0, __ATOMIC_RELEASE);
     }
     if (lkl_console_fini() != 0) {      /* host memory: must go before the host layer is released; EBUSY = a ring user is still inside */
         TEARDOWN_BUSY("console", 0, 0);
@@ -1226,10 +1228,11 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
     if (e)
         goto early_teardown;
     *step = 4;                          /* lkl_dev_init */
+    /* A partial dev_init also owns resources; teardown must run its finalizer. */
+    lkl_st32(&lkl_keep.dev_up, 1);
     e = lkl_dev_init(lki, kab, &lkl_core_host_ops);
     if (e)
         goto early_teardown;
-    lkl_st32(&lkl_keep.dev_up, 1);
     *step = 5;                          /* disks */
     for (i = 0; i < bargs.ndisks; i++) {
         e = lkl_dev_blk_add_file(td, &bargs.disks[i], &id);

@@ -10,6 +10,10 @@ struct task_struct;
 #ifdef CONFIG_LKL_SMP
 void lkl_cpu_relax_irq(void);
 
+/* The vCPU is a lease, not a permanently running host thread. */
+bool lkl_vcpu_is_preempted(int cpu);
+#define vcpu_is_preempted lkl_vcpu_is_preempted
+
 static inline void cpu_relax(void)
 {
 	lkl_cpu_relax_irq();

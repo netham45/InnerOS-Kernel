@@ -2172,10 +2172,16 @@ extern long sched_getaffinity(pid_t pid, struct cpumask *mask);
 static inline bool owner_on_cpu(struct task_struct *owner)
 {
 	/*
-	 * As lock holder preemption issue, we both skip spinning if
-	 * task is not on cpu or its cpu is preempted
+	 * Native LKL endpoints can retain on_cpu while parked outside Linux.
+	 * Neither they nor a host-napping token carrier can release a Linux lock.
 	 */
+#ifdef CONFIG_LKL_SMP
+	return READ_ONCE(owner->on_cpu) &&
+		!READ_ONCE(owner->thread.ext_user_parked) &&
+		!vcpu_is_preempted(task_cpu(owner));
+#else
 	return READ_ONCE(owner->on_cpu) && !vcpu_is_preempted(task_cpu(owner));
+#endif
 }
 
 /* Returns effective CPU energy utilization, as seen by the scheduler */

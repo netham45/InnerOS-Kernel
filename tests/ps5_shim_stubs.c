@@ -9,6 +9,10 @@ STUB(lkl_core_wait) STUB(lkl_dispatch) STUB(lkl_fetch_syscall_args) STUB(lkl_fet
 STUB(lkl_set_syscall_retval) STUB(lkl_sv_sendsig) STUB(lkl_sv_thread_detach) STUB(lkl_sv_trap)
 /* Ps5Mem's projector test (ps5_mm_projtest, stage flag MEMPROJ) links against the booted core's projector and RAM frame table; the staged harness never runs it. */
 STUB(lkl_mm_vmproj_create) STUB(lkl_mm_vmproj_destroy) STUB(lkl_mm_vmproj_resident)
+/* G0's booted-core window path is outside staged bring-up; fail the harness if it is reached.
+ * The real projector/window implementation is exercised by core_window_host.py. */
+STUB(lkl_win_init) STUB(lkl_win_obj_create) STUB(lkl_win_obj_resize)
+STUB(lkl_win_obj_map) STUB(lkl_win_pa) STUB(lkl_win_release) STUB(lkl_win_obj_release)
 char lkl_mm_ops[1024];
 void *lkl_ram_frame;
 unsigned long lkl_ram_nframes;

@@ -192,8 +192,10 @@ static int lkl_kernel_invalidate_start(struct mmu_notifier *notifier,
 	atomic64_inc(&context->uaccess_generation);
 	mutex_lock(&context->projection_lock);
 #ifdef CONFIG_LKL_SMP
-	if (!(range->flags & LKL_EXT_USER_RELAXED_INVALIDATION))
+	if (!(range->flags & LKL_EXT_USER_RELAXED_INVALIDATION)) {
 		WRITE_ONCE(context->invalidations, context->invalidations + 1);
+		__atomic_add_fetch(&context->revoke_seq, 1, __ATOMIC_SEQ_CST);
+	}
 #endif
 	lkl_kernel_flush_locked(context);
 	if (!(range->flags & LKL_EXT_USER_RELAXED_INVALIDATION) &&
@@ -285,19 +287,20 @@ static void lkl_kernel_release_locked(struct lkl_ext_mm *context)
 	struct lkl_kernel_projector *projector, *next;
 
 	list_for_each_entry_safe(projector, next, &context->projectors, link) {
-		int error = lkl_kernel_projection_ops->release(projector->opaque,
-							     context->id);
-
+		int error;
+#ifdef CONFIG_LKL_SMP
+		lkl_kernel_projector_detach(context, projector);
+#endif
+		error = lkl_kernel_projection_ops->release(projector->opaque,
+							   context->id);
 		if (unlikely(error))
 			panic("LKL synchronous projection release failed: %d", error);
 #ifdef CONFIG_LKL_SMP
-		spin_lock(&context->pending_lock);
-#endif
+		kfree_rcu(projector, rcu);
+#else
 		list_del(&projector->link);
-#ifdef CONFIG_LKL_SMP
-		spin_unlock(&context->pending_lock);
-#endif
 		kfree(projector);
+#endif
 	}
 #ifdef CONFIG_LKL_SMP
 	spin_lock(&context->pending_lock);

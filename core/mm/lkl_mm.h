@@ -62,11 +62,13 @@ struct lkl_mm_projection {
 };
 _Static_assert(sizeof(struct lkl_mm_projection) == 48, "mirror of struct lkl_ext_user_projection");
 
-/* ---- the ops table registered with Linux (3 slots, same layout as kernel) ---------- */
+/* ---- ops table registered with Linux (4 slots, mirrored by ext_user.h) ---- */
 struct lkl_mm_ops {
     int (*attach)(void *opaque, lkl_u64 mm_id, lkl_s32 pid, lkl_s32 tid, lkl_u64 *granule);
     int (*project)(void *opaque, const struct lkl_mm_projection *ops, lkl_u32 count);
     int (*release)(void *opaque, lkl_u64 mm_id);
+    int (*project_checked)(void *opaque, const struct lkl_mm_projection *ops,
+                           lkl_u32 count, const lkl_u64 *seq, lkl_u64 expected);
 #if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
     lkl_u32 size;
     int (*audit_next)(void *opaque, lkl_u64 start, lkl_u64 end,

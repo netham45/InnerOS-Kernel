@@ -322,6 +322,20 @@ static void test_lifecycle_and_fanout(void)
     CHECK(mm_revoke(&mm, LKL_MM_PROJECT_UNMAP, VA(0), 16 * 4096, 0) == 0);
     for (i = 0; i < 3; i++)
         CHECK(!pmap_find(vm[i], VA(3), NULL, NULL) && lkl_mm_vmproj_resident(vp[i]) == 0);
+    {
+        lkl_u64 seq = 4;
+        struct lkl_mm_projection o = { .kind = LKL_MM_PROJECT_MAP,
+            .address = VA(12), .length = 4096, .physical_offset = 12 * 4096,
+            .prot = LKL_MM_PROT_READ, .mm_id = 7 };
+        long before = enter_calls;
+
+        CHECK(lkl_mm_ops.project_checked(vp[0], &o, 1, &seq, 3) == -116);
+        CHECK(enter_calls == before && !pmap_find(vm[0], VA(12), NULL, NULL));
+        CHECK(lkl_mm_ops.project_checked(vp[0], &o, 1, &seq, 4) == 0);
+        CHECK(pmap_find(vm[0], VA(12), NULL, NULL));
+        CHECK(mm_revoke(&mm, LKL_MM_PROJECT_UNMAP, VA(12), 4096, 0) == 0);
+        CHECK(!pmap_find(vm[0], VA(12), NULL, NULL));
+    }
 
     /* validation: every rejection happens before any pmap call */
     {

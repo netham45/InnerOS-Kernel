@@ -1509,10 +1509,15 @@ static void model_test(unsigned long long seed, int steps)
 
 
 /* ---- the console self-test (ps5_mm_selftest.c) against the model: the milestone's own code path ------------------------------------------------------- */
-static int st_next, st_freed, st_zeroed;
+static int st_next, st_freed, st_zeroed, st_no_large;
+static struct sdesc st_large[128];
 static void *st_alloc(void *obj, ps5_u64 pindex, int req, ps5_u64 npages, ps5_u64 low, ps5_u64 high, ps5_u64 align, ps5_u64 boundary, int memattr)
 {
     (void)obj; (void)pindex; (void)req; (void)low; (void)high; (void)align; (void)boundary; (void)memattr;
+    if (npages == 128 && !st_no_large) {
+        st_large[0].pa = 0x600000000ull;
+        return st_large;
+    }
     if (npages != 1 || st_next >= (int)GROUPS)
         return NULL;
     return &descs[st_next++];
@@ -1591,8 +1596,8 @@ static void test_console_g0probe(void)
     ps5_adapt_bind(&pr);
     td.proc = &proc;
     allow_scratch = 1;
-    /* The one-group fast path skips V=0 dark PTE0; G0 confirms that
-     * expected skip and repairs the group before cleanup. */
+    /* The model deliberately creates a V=0 dark group, unlike the console's
+     * prot=0 no-op; exercise the probe's expected-skip and repair branches. */
     res = ps5_mm_g0probe(&td, offsetof(__typeof__(proc), vmspace),
                          offsetof(struct mvm, pmap), 0);
     allow_scratch = 0;
@@ -1600,6 +1605,11 @@ static void test_console_g0probe(void)
     res = ps5_mm_g0probe(&td, offsetof(__typeof__(proc), vmspace),
                          offsetof(struct mvm, pmap), 1);
     CHECK((res & 0xff) == PS5_MEMSELF_OK && vm->pmap.resident == 0);
+    st_no_large = 1;
+    res = ps5_mm_g0probe(&td, offsetof(__typeof__(proc), vmspace),
+                         offsetof(struct mvm, pmap), 0);
+    CHECK((res & 0xff) == PS5_MEMSELF_CHECK && vm->pmap.resident == 0);
+    st_no_large = 0;
     CHECK(v_leak > leaks);
     v_leak = leaks;
     free_vm(vm);

@@ -852,12 +852,15 @@ static int lkl_quartet_show(struct seq_file *m, void *v)
 			sum.strict_starts += READ_ONCE(d->strict_starts);
 			sum.relaxed_starts += READ_ONCE(d->relaxed_starts);
 			sum.busy_waits += READ_ONCE(d->busy_waits);
+			sum.stale_retries += READ_ONCE(d->stale_retries);
+			sum.slow_installs += READ_ONCE(d->slow_installs);
 		}
-		seq_printf(m, "mm_diag fork_ranges=%llu fork_unmap_ops=%llu fork_unmap_slots=%llu fork_protect_ops=%llu fork_protect_slots=%llu projection_only_faults=%llu strict_starts=%llu relaxed_starts=%llu busy_waits=%llu\n",
+		seq_printf(m, "mm_diag fork_ranges=%llu fork_unmap_ops=%llu fork_unmap_slots=%llu fork_protect_ops=%llu fork_protect_slots=%llu projection_only_faults=%llu strict_starts=%llu relaxed_starts=%llu busy_waits=%llu stale_retries=%llu slow_installs=%llu\n",
 			   sum.fork_starts, sum.fork_unmap_ops, sum.fork_unmap_slots,
 			   sum.fork_protect_ops, sum.fork_protect_slots,
 			   sum.projection_only_faults, sum.strict_starts,
-			   sum.relaxed_starts, sum.busy_waits);
+			   sum.relaxed_starts, sum.busy_waits,
+			   sum.stale_retries, sum.slow_installs);
 	}
 #endif
 #if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
@@ -926,6 +929,133 @@ static int __init lkl_faultaround_init(void)
 	return 0;
 }
 late_initcall(lkl_faultaround_init);
+#ifdef CONFIG_LKL_SMP
+/* The PTE sample holds page references, not projection_lock. The checked host
+ * call compares revoke_seq while owning the same vmproj lock as every revoke.
+ * -ESTALE asks the caller to use the original locked path after three races. */
+static int lkl_kernel_project_checked_page(struct mm_struct *mm,
+					    unsigned long address,
+					    unsigned int flags)
+{
+	struct lkl_ext_mm *context = mm->context.ext_user;
+	unsigned int attempt;
+
+	for (attempt = 0; attempt < 3; attempt++) {
+		struct lkl_kernel_projector *target;
+		struct lkl_ext_user_projection op;
+		u64 seq;
+		int error;
+		u64 t_start = lkl_cpu_acct_tsc(), t_sample;
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+		struct page *pages[4] = {};
+		unsigned int i;
+#else
+		struct page *page = NULL;
+#endif
+
+		target = lkl_kernel_projector_pin(context, task_tgid_nr(current));
+		if (!target || READ_ONCE(context->dying)) {
+			if (target)
+				lkl_kernel_projector_unpin(target);
+			return -ENODEV;
+		}
+		seq = __atomic_load_n(&context->revoke_seq, __ATOMIC_SEQ_CST);
+		if (READ_ONCE(context->invalidations)) {
+			lkl_kernel_projector_unpin(target);
+			return -EBUSY;
+		}
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+		error = lkl_kernel_lookup_quartet(mm, address, flags, &op, pages);
+#else
+		error = lkl_kernel_lookup(mm, address, flags & FAULT_FLAG_WRITE,
+					  &op, &page, NULL);
+		if (!error && !lkl_kernel_projection_satisfies(op.prot, flags))
+			error = -EFAULT;
+#endif
+		t_sample = lkl_cpu_acct_tsc();
+		if (!error &&
+		    (READ_ONCE(context->pending_count) ||
+		     READ_ONCE(context->revoke_all) ||
+		     READ_ONCE(context->draining))) {
+			error = -ESTALE;
+			lkl_kernel_projector_unpin(target);
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+			for (i = 0; i < 4; i++)
+				if (pages[i])
+					put_page(pages[i]);
+#else
+			if (page)
+				put_page(page);
+#endif
+			mutex_lock(&context->projection_lock);
+			lkl_kernel_flush_locked(context);
+			mutex_unlock(&context->projection_lock);
+			goto stale;
+		}
+		if (!error)
+			error = lkl_kernel_projection_ops->project_checked(
+				target->opaque, &op, 1, &context->revoke_seq, seq);
+		lkl_kernel_projector_unpin(target);
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+		for (i = 0; i < 4; i++)
+			if (pages[i])
+				put_page(pages[i]);
+#else
+		if (page)
+			put_page(page);
+#endif
+#if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
+		if (!error) {
+			mutex_lock(&context->projection_lock);
+			lkl_kernel_audit_record_locked(context, op.address, op.length);
+			mutex_unlock(&context->projection_lock);
+		}
+#endif
+		if (!error) {
+			struct vm_area_struct *vma = vma_lookup(mm, address);
+			unsigned int slot = lkl_mm_stats_slot();
+			u64 *c = lkl_fault_cpu[slot].pq[vma ?
+				lkl_kernel_fault_class(vma) : 5];
+			u64 lookup = t_sample - t_start;
+			u64 project = lkl_cpu_acct_tsc() - t_sample;
+
+			if (slot == NR_CPUS) {
+				__atomic_fetch_add(&c[0], 1, __ATOMIC_RELAXED);
+				__atomic_fetch_add(&c[3], lookup, __ATOMIC_RELAXED);
+				__atomic_fetch_add(&c[4], project, __ATOMIC_RELAXED);
+			} else {
+				c[0]++;
+				c[3] += lookup;
+				c[4] += project;
+			}
+		}
+		if (error == -ESTALE) {
+stale:
+#if defined(LKL_MM_DIAG) && LKL_MM_DIAG
+			LKL_DIAG_ADD(stale_retries, 1);
+#endif
+			continue;
+		}
+		/* Quartet rehome and optional leaf split retain their locked
+		 * protocols; neither is a normal validated install. */
+		if (error == -EXDEV || error == -E2BIG
+#ifdef CONFIG_LKL_EXT_USER_THP
+		    || error == -LKL_EXT_USER_E_LEAF_INELIGIBLE
+#endif
+		    )
+			return error;
+		if (unlikely(error && error != -ENOMEM && error != -EAGAIN &&
+			     error != -EBUSY && error != -ENODEV &&
+			     error != -EFAULT && error != -ERANGE)) {
+			atomic_long_inc(&lkl_kernel_map_refused);
+			lkl_ext_user_record_map_refused(error, op.prot, op.address);
+			return -EIO;
+		}
+		return error;
+	}
+	return -ESTALE;
+}
+#endif
 #ifdef CONFIG_LKL_EXT_USER_QUARTET
 static int lkl_kernel_project_quartet(struct mm_struct *mm,
 #ifdef CONFIG_LKL_SMP
@@ -1097,6 +1227,26 @@ static int lkl_kernel_project_page(struct mm_struct *mm, unsigned long address,
 	struct lkl_ext_user_projection op;
 	struct page *page;
 	int error;
+#ifdef CONFIG_LKL_SMP
+#ifndef CONFIG_LKL_EXT_USER_QUARTET
+	if (range_end <= (address & PAGE_MASK) + PAGE_SIZE) {
+#endif
+		error = lkl_kernel_project_checked_page(mm, address, flags);
+		if (error == -ESTALE) {
+#if defined(LKL_MM_DIAG) && LKL_MM_DIAG
+			LKL_DIAG_ADD(slow_installs, 1);
+#endif
+		} else if (error != -EXDEV && error != -E2BIG
+#ifdef CONFIG_LKL_EXT_USER_THP
+			   && error != -LKL_EXT_USER_E_LEAF_INELIGIBLE
+#endif
+			   ) {
+			return error;
+		}
+#ifndef CONFIG_LKL_EXT_USER_QUARTET
+	}
+#endif
+#endif
 #ifdef CONFIG_LKL_EXT_USER_QUARTET
 #ifdef CONFIG_LKL_SMP
 	return lkl_kernel_project_quartet(mm, address, flags);

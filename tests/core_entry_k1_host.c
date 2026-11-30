@@ -12,6 +12,7 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -77,12 +78,37 @@ int lkl_host_register_smp_ops(void)
 }
 #endif
 static int m_thread_ran, m_thread_creates;
-static int m_defer_thread; static void (*m_def_fn)(void *); static void *m_def_arg;
+static int m_defer_thread, m_halt_worker_defer; static void (*m_def_fn)(void *); static void *m_def_arg;
 static lkl_thread_t mock_thread_create(void (*f)(void *), void *arg)
 {
     m_thread_creates++;
     if (m_defer_thread) { m_def_fn = f; m_def_arg = arg; return 7; }
     f(arg); m_thread_ran++; return 1;
+}
+/* A deferred lease sampler must not defer the independent bounded HALT worker. */
+lkl_thread_t lkl_host_thread_create_bounded(void (*f)(void *), void *arg, lkl_u32 ms)
+{
+    int defer = m_defer_thread;
+    lkl_thread_t tid;
+
+    (void)ms;
+    m_defer_thread = m_halt_worker_defer;
+    tid = mock_thread_create(f, arg);
+    m_defer_thread = defer;
+    return tid;
+}
+int lkl_host_thread_join_bounded(lkl_thread_t tid, lkl_u32 ms)
+{
+    (void)ms;
+    return lkl_core_host_ops.thread_join(tid);
+}
+int host_thread_fini(void) { return 0; }
+static void mock_thread_detach(void) { }
+static unsigned long long mock_time(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long long)ts.tv_sec * 1000000000ull + ts.tv_nsec;
 }
 /* Lease watchdog mocks use the production snapshot layouts. */
 static unsigned m_peek_irq; static unsigned long long m_host_irq_pending;
@@ -120,6 +146,18 @@ int lkl_cpu_lease_peek_cpu(int cpu, struct k_peek *o)
 int lkl_cpu_lease_peek(struct k_peek *o) { return lkl_cpu_lease_peek_cpu(0, o); }
 #ifdef LKL_SMP
 lkl_u64 lkl_thread_borrowed_schedule_refusals(void) { return 3; }
+int lkl_thread_borrowed_schedule_site(unsigned int cpu, unsigned int recent,
+                                       unsigned long *site, lkl_u64 *count,
+                                       int *pid, unsigned long *state)
+{
+    if (cpu != 2 || recent != 0)
+        return 0;
+    *site = 0x4567;
+    *count = 42;
+    *pid = 123;
+    *state = 1;
+    return 1;
+}
 int lkl_cpu_token_acct_snapshot(unsigned int cpu, struct lkl_snap_lease_cpu_acct *out)
 {
     CHECK(cpu < m_ncpus);
@@ -539,19 +577,11 @@ int lkl_frame_read(lkl_u32 cf, struct lkl_ctl_frame_read_args *a)
 static unsigned m_proc_live;
 void lkl_proc_stats_get(struct lkl_proc_stats *o) { memset(o, 0, sizeof(*o)); o->live = m_proc_live; }
 static int m_in_launcher;      /* a Linux task is bound to this thread */
-static int m_stall_never_woken;
-static int m_launcher_stall;   /* the guest is wedged: the launcher call never finishes on its own; only the HALT watchdog (deferred thread) can end it */
 int lkl_proc_launcher_run(int (*fn)(void *), void *arg)
 {
     int r;
 
     T("lrun");
-    if (m_launcher_stall && m_def_fn != NULL) {
-        m_wait_timeouts = 1; m_wait_calls = 0;      /* the watchdog's one timed wait expires ... */
-        m_def_fn(m_def_arg);                        /* ... it runs now: declares DEAD, which wakes the stalled caller ... */
-        if (!m_is_dead) { m_stall_never_woken = 1; return 0; }   /* nothing woke it: in the guest this is the hang */
-        return 5;                                   /* ... that unwinds out of the guarded call with an error */
-    }
     m_in_launcher = 1; r = fn(arg); m_in_launcher = 0;
     return r;
 }
@@ -711,8 +741,10 @@ static void mocks_reset(void)
 {
     trace[0] = 0;
     lkl_core_host_ops.thread_create = mock_thread_create; lkl_core_host_ops.thread_join = mock_thread_join;
+    lkl_core_host_ops.thread_detach = mock_thread_detach; lkl_core_host_ops.time = mock_time;
     lkl_core_host_ops.mem_alloc = mock_mem_alloc; lkl_core_host_ops.mem_free = mock_mem_free;
     m_thread_ran = m_thread_creates = m_tty_attach = 0;
+    m_halt_worker_defer = 0;
     m_ram_reserve_err = 0;
     m_dev_init_dead = 0; m_host_init_err = m_dev_init_err = m_add_err = m_lkl_init_ret = m_start_ret = m_halt_ret = 0;
     m_fini_err = m_entry_dead = m_is_dead = 0;
@@ -734,6 +766,7 @@ static void mocks_reset(void)
     m_smp_host_registrations = 0;
 #endif
 }
+void k1_mocks_init(void) { mocks_reset(); }
 static struct lkl_ctl_boot_args good_boot(void)
 {
     struct lkl_ctl_boot_args b;
@@ -1138,34 +1171,33 @@ static void test_halt_bounded(void)
     struct lkl_ctl_state_args st;
     int creates;
 
-    /* (a) a healthy HALT creates the watchdog, finishes first, and never declares anything */
+    /* A healthy HALT finishes even while an unrelated sampler is deferred. */
     k1_fresh(); mocks_reset(); b = good_boot();
     b.flags = LKL_BOOT_F_MOUNT_ROOT; b.init_path = "/sbin/init";
     CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), 0);
     m_defer_thread = 1; m_def_fn = NULL; creates = m_thread_creates;
     CHECK_EQ(ctlk(LKL_CTL_HALT, &h), 0);
-    CHECK_EQ(m_thread_creates, creates + 1);                        /* the HALT watchdog */
-    CHECK(m_def_fn != NULL);
-    CHECK(strstr(m_ringcat, "core_halt_timeout") == NULL);
-    m_def_fn(m_def_arg);                                            /* it runs after halt_body finished: done flag set, no timeout, no DEAD */
+    CHECK_EQ(m_thread_creates, creates + 2);                  /* HALT body and device finalizer */
+    CHECK(m_def_fn == NULL);
     CHECK(strstr(m_ringcat, "core_halt_timeout") == NULL);
     CHECK_EQ(ctlk(LKL_CTL_RESET, &r), 0);
     m_defer_thread = 0;
 
-    /* (b) the guest is wedged: the watchdog expires, declares DEAD (ring event with the bound), HALT fails instead of hanging */
+    /* A stuck body times out without returning its resources; RESET waits for the worker to leave. */
     k1_fresh(); mocks_reset(); b = good_boot();
     b.flags = LKL_BOOT_F_MOUNT_ROOT; b.init_path = "/sbin/init";
     CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), 0);
-    m_defer_thread = 1; m_def_fn = NULL; m_launcher_stall = 1;
-    m_stall_never_woken = 0;
-    CHECK(ctlk(LKL_CTL_HALT, &h) != 0);
-    CHECK_EQ(m_stall_never_woken, 0);                               /* the watchdog's DEAD is what ended the stalled call */
+    m_defer_thread = 1; m_halt_worker_defer = 1; m_def_fn = NULL;
+    CHECK_EQ(ctlk(LKL_CTL_HALT, &h), LKL_EOWNERDEAD);
+    CHECK(m_def_fn != NULL);
     CHECK(strstr(m_ringcat, "{\"event\":\"core_halt_timeout\",\"timeout_ms\":60000}") != NULL);
     memset(&st, 0, sizeof(st)); st.size = sizeof(st);
     CHECK_EQ(ctlk(LKL_CTL_STATE, &st), 0);
     CHECK_EQ(st.state, LKL_STATE_DEAD);
     CHECK_EQ(st.dead_reason, LKL_HOST_DEAD_INTERNAL);
-    m_launcher_stall = 0; m_defer_thread = 0;
+    CHECK_EQ(ctlk(LKL_CTL_RESET, &r), LKL_EBUSY);
+    m_halt_worker_defer = 0; m_defer_thread = 0;
+    m_def_fn(m_def_arg);
     CHECK_EQ(ctlk(LKL_CTL_RESET, &r), 0);
 }
 
@@ -1479,6 +1511,11 @@ static void test_k6_lease_watchdog(void)
     CHECK_EQ(sl_full.cpu_acct_ext[7].holds, 20);
     CHECK_EQ(sl_full.cpus_ext[7].cur_pid, 115);
     CHECK_EQ(sn.out_len, sizeof(sl_full));
+    CHECK_EQ(sl_full.refusal_sites[2][0].site, 0x4567);
+    CHECK_EQ(sl_full.refusal_sites[2][0].count, 42);
+    CHECK_EQ(sl_full.refusal_sites[2][0].pid, 123);
+    CHECK_EQ(sl_full.refusal_sites[2][0].state, 1);
+    CHECK_EQ(sl_full.refusal_sites[2][1].site, 0);
     m_ncpus = 1;
     m_peek_i = 0;
 #endif
@@ -2393,7 +2430,7 @@ static void test_rootfs_console_frame(void)
     /* console init failure unwinds like any early BOOT failure */
     k1_fresh(); mocks_reset(); b = good_boot(); m_console_init_err = LKL_ENOMEM;
     CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), LKL_ENOMEM);
-    CHECK(strcmp(trace, "hinit,cinit,dfini,mrel,hfini,") == 0); CHECK_EQ(state_now(), LKL_STATE_BOOTING);
+    CHECK(strcmp(trace, "hinit,cinit,mrel,hfini,") == 0); CHECK_EQ(state_now(), LKL_STATE_BOOTING);
 
     /* mount flags/options/mkdir -p and the API mounts */
     {

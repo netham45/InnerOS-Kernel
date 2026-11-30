@@ -326,6 +326,84 @@ def projection_auditor_model():
     return True
 
 
+def validated_install_model():
+    """Exercise the ordering edges that protect a lockless MAP."""
+    def counter_case(mutation=None):
+        # The install sampled before the PTL change. A producer increments
+        # before enqueue; its drainer can run before the install's host call.
+        seq = 0
+        sampled_seq = seq
+        if mutation != 'increment_after_enqueue':
+            seq += 1
+        queued = True
+        draining = True
+        queued = False
+        # Mutated hook has not incremented yet when the host compares.
+        rejected = seq != sampled_seq
+        if mutation == 'increment_after_enqueue':
+            seq += 1
+        return rejected
+
+    def vmproj_case(mutation=None):
+        # The successful check precedes a competing hook. Revoke cannot
+        # enter the same vmproj while the installer still holds its lock.
+        lock_held = mutation != 'check_outside_lock'
+        revoke_passed = not lock_held
+        return not revoke_passed
+
+    def bridge_case(mutation=None):
+        # Producer queue held one op before a drainer swaps. The installer
+        # samples pending_count, revoke_all, draining in that exact order.
+        pending, overflow, draining = 1, False, False
+        if mutation == 'n1_reverse':
+            saw_draining = draining  # premature read
+        if mutation != 'draining_after_zero':
+            draining = True
+        pending = 0
+        saw_count = pending
+        saw_overflow = overflow
+        if mutation == 'draining_after_zero':
+            saw_draining = draining  # gap after zeroing count
+            draining = True
+        elif mutation != 'n1_reverse':
+            saw_draining = draining
+        return bool(saw_count or saw_overflow or saw_draining)
+
+    def strict_case(mutation=None):
+        # START publishes invalidations before incrementing seq. Reading seq
+        # first observes either its old value (checked call rejects later)
+        # or its new value followed by the live strict gate.
+        invalidations, seq = 0, 0
+        if mutation == 'gate_before_seq':
+            observed_gate = invalidations
+        expected = seq if mutation is None else None
+        invalidations = 1
+        seq += 1
+        if mutation is None:
+            observed_gate = invalidations
+        else:
+            expected = seq
+        return bool(observed_gate or seq != expected)
+
+    assert counter_case() and not counter_case('increment_after_enqueue')
+    assert vmproj_case() and not vmproj_case('check_outside_lock')
+    assert bridge_case() and not bridge_case('n1_reverse')
+    assert bridge_case() and not bridge_case('draining_after_zero')
+    assert strict_case() and not strict_case('gate_before_seq')
+    # An RCU walker acquires busy before testing detached; unlink forbids
+    # subsequent pins, busy drains before core release, RCU before free.
+    def lifetime_case(mutation=None):
+        busy, rcu_reader = 1, True
+        release_allowed = not busy or mutation == 'release_without_busy'
+        free_allowed = not rcu_reader or mutation == 'free_without_rcu'
+        return not release_allowed and not free_allowed
+
+    assert lifetime_case()
+    assert not lifetime_case('release_without_busy')
+    assert not lifetime_case('free_without_rcu')
+    return True
+
+
 def selftest():
     ok = report(False, None, required=('queue-overflow', 'revoke-all',
                                       'queue-during-batch', 'clear-pinned-sample',
@@ -335,6 +413,7 @@ def selftest():
     ok &= release_model()
     ok &= invalidation_classes_model()
     ok &= projection_auditor_model()
+    ok &= validated_install_model()
     ok &= profile_model()
     for mutation, (notifier, expected) in MUTANTS.items():
         ok &= report(notifier, mutation, expected)

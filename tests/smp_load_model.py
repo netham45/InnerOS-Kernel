@@ -5,7 +5,8 @@ Linux's load average is nr_running + nr_uninterruptible.  A task's sched_contrib
 __block_task() (rq->nr_uninterruptible++) and by the matching wakeup (--).  Nothing ever clears it, so every reader must be preceded by a write for
 the same sleep.  SMP adds three transitions that upstream does not have:
         park          __schedule(), TIF_LKL_PARK_PENDING: block_task() takes a runnable endpoint off the runqueue while it runs native code
-        direct block  lkl_try_direct_block(): a parked endpoint sleeps without a scheduler pass (__block_task() only)
+        direct block  lkl_try_direct_block(): a parked endpoint sleeps without a scheduler pass (__block_task() only);
+                      this also covers PI-futex waits via rt_mutex_schedule()
         direct wake   __try_to_wake_up(), ext_direct_blocked: the endpoint is parked again
 and a parked endpoint attaches with a plain activate_task() (lkl_sched_place_parked), which does not account.
 
@@ -20,7 +21,9 @@ Mutations (each must be detected):
         direct_block_stale_flag lkl_try_direct_block() does not rewrite the bit before __block_task()
         direct_wake_no_dec      the direct wake does not undo the direct block's count
 
-The selftest also checks the three orderings in the kernel source itself.
+The selftest also checks the source entry path for a PI futex's rt_mutex_schedule()
+and models a parked endpoint sleeping on that mutex and waking through the
+direct-block semaphore before reentering Linux.
 Usage: smp_load_model.py [--mutation NAME] [--selftest]
 """
 import argparse
@@ -75,7 +78,8 @@ def succ(s, mut):
             # lkl_try_direct_block()
             for nxt, fresh in ((DD, True), (DI, False)):
                 counted = flag if mut == 'direct_block_stale_flag' else fresh
-                out.append(('direct-' + nxt, (replace(tasks, i, nxt, counted), unint + (1 if counted else 0))))
+                out.append((('pi-futex-wait-D' if nxt == DD else 'direct-' + nxt),
+                            (replace(tasks, i, nxt, counted), unint + (1 if counted else 0))))
         elif state in (DD, DI):
             # __try_to_wake_up(), ext_direct_blocked
             dec = 0 if mut == 'direct_wake_no_dec' else (1 if flag else 0)
@@ -119,6 +123,28 @@ def trace(parent, s):
         s = p
     return list(reversed(path))
 
+def pi_futex_wait_cycle():
+    """Parked user task -> PI mutex wait -> native semaphore wake -> parked task."""
+    before = (((P, False), (X, False)), 0)
+    wait = next(ns for tag, ns in succ(before, None) if tag == 'pi-futex-wait-D')
+    woke = next(ns for tag, ns in succ(wait, None) if tag == 'direct-wake')
+    return wait == (((DD, True), (X, False)), 1) and woke == (((P, True), (X, False)), 0)
+
+
+def optimistic_spin_cycle():
+    """Only a CPU actually running its attached owner can justify spinning."""
+    transitions = (
+        # on_cpu, detached, token_owned, host_napping, should_spin
+        (True, False, True, False, True),
+        (True, False, True, True, False),   # host sleep with the lease held
+        (True, False, False, False, False), # token released before on_cpu clears
+        (True, True, True, False, False),   # detached in native code
+        (True, True, False, False, False),
+        (False, False, True, False, False),
+    )
+    return all((on_cpu and not detached and owned and not napping) == expected
+               for on_cpu, detached, owned, napping, expected in transitions)
+
 
 def source_violations():
     """Every reader of the bit in the three SMP transitions follows a write (or is the matching decrement)."""
@@ -148,6 +174,43 @@ def source_violations():
     wake = region('if (p->thread.ext_direct_blocked) {', 'p->thread.ext_direct_blocked = false;')
     if wake and not re.search(r'if \(p->sched_contributes_to_load\)\s+rq->nr_uninterruptible--;', wake):
         bad.append('source: the direct wake must undo the direct block\'s nr_uninterruptible count')
+
+    loop = region('static __always_inline void __schedule_loop(int sched_mode)', '} while (need_resched());')
+    if loop and not 0 <= loop.find('lkl_schedule_detached(current)') < loop.find('__schedule(sched_mode)'):
+        bad.append('source: all voluntary scheduler entries must handle a detached endpoint before __schedule()')
+    pi = region('void rt_mutex_schedule(void)', 'void rt_mutex_post_schedule(void)')
+    if pi and '__schedule_loop(SM_NONE)' not in pi:
+        bad.append('source: PI futex wait must use the detached-aware scheduler entry')
+    detached = region("""static bool lkl_schedule_detached(struct task_struct *tsk)
+{""", '#endif')
+    if detached and not 0 <= detached.find('lkl_try_direct_block(tsk)') < detached.find('lkl_thread_attach(LKL_HOST_BIND_SLEEP)'):
+        bad.append('source: sleeping PI waiter must direct-block or attach before using the carrier')
+    processor = read_source(ROOT, 'kernel/arch/lkl/include/asm/processor.h')
+    irq = read_source(ROOT, 'kernel/arch/lkl/kernel/irq.c')
+    sched = read_source(ROOT, 'kernel/include/linux/sched.h')
+    if '#define vcpu_is_preempted lkl_vcpu_is_preempted' not in processor:
+        bad.append('source: SMP must install the arch vCPU-preempted hook')
+    hook_start = irq.find('bool lkl_vcpu_is_preempted(int cpu)')
+    hook_end = irq.find('\n}', hook_start) if hook_start >= 0 else -1
+    hook = irq[hook_start:hook_end] if hook_end >= 0 else ''
+    if not hook or '!lkl_cpu_owner(cpu)' not in hook or 'READ_ONCE(irq_cpus[cpu].host_napping)' not in hook:
+        bad.append('source: free or host-napping token must report vCPU preemption')
+    nap = irq.find('WRITE_ONCE(state->host_napping, true);')
+    yield_at = irq.find('lkl_smp_ops.thread_yield(duration);', nap)
+    awake = irq.find('WRITE_ONCE(state->host_napping, false);', yield_at)
+    if not 0 <= nap < yield_at < awake:
+        bad.append('source: host nap must bracket thread_yield() under the token')
+    owner_start = sched.find('static inline bool owner_on_cpu(struct task_struct *owner)')
+    owner_end = sched.find('\n}', owner_start) if owner_start >= 0 else -1
+    owner = sched[owner_start:owner_end] if owner_end >= 0 else ''
+    if '!READ_ONCE(owner->thread.ext_user_parked)' not in owner:
+        bad.append('source: detached native endpoint must not appear to run its lock owner')
+    syscalls = read_source(ROOT, 'kernel/kernel/sched/syscalls.c')
+    idle_start = syscalls.find('int available_idle_cpu(int cpu)')
+    idle_end = syscalls.find('\n}', idle_start) if idle_start >= 0 else -1
+    idle = syscalls[idle_start:idle_end] if idle_end >= 0 else ''
+    if not 0 <= idle.find('!lkl_cpu_owner(cpu)') < idle.find('vcpu_is_preempted(cpu)'):
+        bad.append('source: a free LKL token must remain available to idle placement')
     return bad
 
 
@@ -161,6 +224,12 @@ def main():
         n, bad, _ = run(None)
         ok = not bad and n > 1
         print('%s clean: %d states, %d violations' % ('ok  ' if ok else 'FAIL', n, len(bad)))
+        pi_ok = pi_futex_wait_cycle()
+        print('%s PI futex: parked -> direct block -> direct wake -> parked' % ('ok  ' if pi_ok else 'FAIL'))
+        fails += not pi_ok
+        spin_ok = optimistic_spin_cycle()
+        print('%s optimistic spin: running, nap, release and detach' % ('ok  ' if spin_ok else 'FAIL'))
+        fails += not spin_ok
         fails += not ok
         for m in MUTATIONS:
             n, bad, _ = run(m)

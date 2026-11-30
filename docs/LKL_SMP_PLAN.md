@@ -192,6 +192,8 @@ Binding rules (AGENTS.md):
   3. then does today's `wake_up_process` / `thread_sched_jb` / `sem_down` sequence on runqueue `i`.
   - **Open design question:** should a parked task stay queued (today, for `nr_running` and `/proc` state R) or be dequeued while native and re-enqueued at entry? Queued tasks mean cross-rq migration on every entry from another vCPU. Dequeued tasks need care so that load average and `/proc` still say R. Decide in P2 with `tests/pass_model.py` extended.
   - **Lazy-attach update (`exp-smp`):** established endpoints run off the runqueue. Detached resume and targeted retry both return migration-disabled tasks to their source vCPU, even if their Linux affinity mask changes while detached.
+- **Owner spinning (`exp-smp`):** `vcpu_is_preempted(cpu)` observes the token owner and the token holder's explicit host-yield/sleep interval without taking the transition lock. A free token or napping carrier cannot advance an optimistic lock owner. `owner_on_cpu` also rejects detached native endpoints even when their `on_cpu` bit has not yet cleared. Arbitrary host scheduler preemption has no available lock-free signal; only explicit host naps are detectable here.
+  Scheduler idle placement treats a free token as available even though the owner-spin heuristic treats the same CPU as unable to advance a lock holder.
 - **Fairness pass.** It becomes per-vCPU. `lkl_sched_needs_pass` uses `this_rq()`.
 - **Lease courtesy** (`kernel/cpu_irq.inc:118-168`). A long hold now blocks only its own vCPU, so retire courtesy or make it per-vCPU, gated on that vCPU's waiters.
 - **Kernel-thread wakeups.** A woken task enqueued on an idle vCPU's runqueue is started by the direct token grant of §2.4.
@@ -362,6 +364,7 @@ Each item lands and is tested alone on today's tiers, with no change in behaviou
   - per-vCPU clock events (§2.5);
   - TREE_RCU (§2.7);
   - scheduler entry binding and migration plus per-rq park and fairness (§2.6), settling the parked-task question;
+  - Every scheduler entry that can run on a parked external endpoint must handle it before `__schedule`: `rt_mutex_schedule()` (PI futexes) and the preemption entries bypass `schedule()`. A sleeping endpoint direct-blocks or attaches before the borrowed runqueue carrier can schedule; a refused runnable carrier defers rescheduling rather than retrying forever, while a refused sleeper is an invariant failure.
   - delete the `uaccess_fair` lockless path;
   - DEAD/HALT/FINI over K holders (§2.9);
   - audit the 47 hooked generic files for UP assumptions.

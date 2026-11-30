@@ -710,10 +710,9 @@ def relax_policy_model():
             return delay
     w = Wait()
     assert w.call(0, work=100) == 0
-    assert w.call(100) == 0  # Work inside the prior call cannot reset the episode.
-    assert w.call(120) == 50
-    assert w.call(170) == 0  # No immediate second sleep after waking.
-    assert w.call(190) == 100  # Same episode; grade increases after another bound.
+    assert w.call(100) == 50  # IRQ work consumes the bound; it cannot reset the episode.
+    assert w.call(150) == 0  # A completed sleep starts another bounded spin burst.
+    assert w.call(170) == 100  # Same wait episode; sleep grade still increases.
     for expected in (200, 400, 800, 1000):
         assert w.call(w.return_at) == 0
         assert w.call(w.return_at + 20) == expected

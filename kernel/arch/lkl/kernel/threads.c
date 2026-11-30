@@ -268,6 +268,15 @@ bool lkl_thread_schedule_allowed(struct task_struct *prev, unsigned long site)
 	}
 	WRITE_ONCE(borrowed_sites[cpu][head].count,
 		   READ_ONCE(borrowed_sites[cpu][head].count) + 1);
+	/* No task may sleep on a borrowed carrier: its native thread has no
+	 * scheduler continuation. Expose the broken caller, but let a runnable
+	 * borrower finish and release its token. */
+	WARN_ON_ONCE(1);
+	BUG_ON(!task_is_running(prev) || !task_is_running(current));
+	clear_tsk_need_resched(prev);
+	if (current != prev)
+		clear_tsk_need_resched(current);
+	clear_preempt_need_resched();
 	/* The core arms the lease invariant checks only in test blobs. Trap
 	 * before acquiring the rq lock, without printing or taking a lock.
 	 */

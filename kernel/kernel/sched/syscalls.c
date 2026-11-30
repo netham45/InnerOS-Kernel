@@ -10,6 +10,9 @@
 #include <linux/sched.h>
 #include <linux/cpuset.h>
 #include <linux/sched/debug.h>
+#ifdef CONFIG_LKL_SMP
+#include <asm/cpu.h>
+#endif
 
 #include <uapi/linux/sched/types.h>
 
@@ -227,6 +230,11 @@ int available_idle_cpu(int cpu)
 {
 	if (!idle_cpu(cpu))
 		return 0;
+#ifdef CONFIG_LKL_SMP
+	/* A free token is idle and available, not a descheduled host vCPU. */
+	if (!lkl_cpu_owner(cpu))
+		return 1;
+#endif
 
 	if (vcpu_is_preempted(cpu))
 		return 0;

@@ -98,6 +98,7 @@ int lkl_ext_user_register_projection_ops_audit(const void *ops, lkl_u32 size);
 #define E_NODEV     19
 #define E_INVAL     22
 #define E_RANGE     34
+#define E_STALE    116
 #define E_SHUTDOWN 108
 
 #define PAGE_SZ        4096ull
@@ -516,6 +517,42 @@ mm_project(void *opaque, const struct lkl_mm_projection *ops, lkl_u32 count)
 }
 
 static int
+mm_project_checked(void *opaque, const struct lkl_mm_projection *ops,
+                   lkl_u32 count, const lkl_u64 *seq, lkl_u64 expected)
+{
+    struct lkl_vmproj *vp = opaque;
+    lkl_u32 i;
+    int err = 0;
+
+    if (!vp || !seq || (!ops && count))
+        return -E_INVAL;
+    OPS->mutex_lock(vp->lock);
+    if (__atomic_load_n(seq, __ATOMIC_SEQ_CST) != expected)
+        err = -E_STALE;
+    else if (vp->state != ST_ATTACHED)
+        err = -E_NODEV;
+    else {
+        for (i = 0; i < count && !err; i++) {
+            if (LKL_TARGET_STATS_PERIOD_NS != 0) {
+                const lkl_u64 t0 = op_tsc();
+
+                err = one_op(vp, &ops[i]);
+                op_timed(ops[i].kind == LKL_MM_PROJECT_MAP ? 0u : ops[i].kind == LKL_MM_PROJECT_UNMAP ? 1u : ops[i].kind == LKL_MM_PROJECT_PROTECT ? 2u : 3u, op_tsc() - t0);
+            } else {
+                err = one_op(vp, &ops[i]);
+            }
+#ifdef LKL_MM_TRACE
+            mmt_op(vp->mm_id, &ops[i], err);
+#endif
+        }
+    }
+    OPS->mutex_unlock(vp->lock);
+    if (err && err != -E_STALE)
+        STAT_ADD(errors, 1);
+    return err;
+}
+
+static int
 mm_release(void *opaque, lkl_u64 mm_id)
 {
     struct lkl_vmproj *vp = opaque;
@@ -604,6 +641,7 @@ const struct lkl_mm_ops lkl_mm_ops = {
     .attach = mm_attach,
     .project = mm_project,
     .release = mm_release,
+    .project_checked = mm_project_checked,
 #if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
     .size = sizeof(struct lkl_mm_ops),
     .audit_next = mm_audit_next,

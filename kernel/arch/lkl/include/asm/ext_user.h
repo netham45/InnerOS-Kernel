@@ -261,6 +261,10 @@ struct lkl_ext_user_projection_ops {
 		       const struct lkl_ext_user_projection *operations,
 		       u32 count);
 	int (*release)(void *opaque, u64 mm_id);
+	/* seq is aligned shared memory; compare while holding the vmproj lock. */
+	int (*project_checked)(void *opaque,
+			       const struct lkl_ext_user_projection *operations,
+			       u32 count, const u64 *seq, u64 expected);
 #if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
 	/* Append-only diagnostic ABI: size must cover this optional operation. */
 	u32 size;
@@ -281,14 +285,15 @@ struct lkl_ext_user_projection_ops {
 LKL_PROJECTION_OPS_ABI_ASSERT(attach, 0);
 LKL_PROJECTION_OPS_ABI_ASSERT(project, 1);
 LKL_PROJECTION_OPS_ABI_ASSERT(release, 2);
+LKL_PROJECTION_OPS_ABI_ASSERT(project_checked, 3);
 #if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
-_Static_assert(offsetof(struct lkl_ext_user_projection_ops, audit_next) == 32,
+_Static_assert(offsetof(struct lkl_ext_user_projection_ops, audit_next) == 40,
 	       "audit callback offset");
-_Static_assert(sizeof(struct lkl_ext_user_projection_ops) == 48,
+_Static_assert(sizeof(struct lkl_ext_user_projection_ops) == 56,
 	       "audit projection callback table size");
 #else
 _Static_assert(sizeof(struct lkl_ext_user_projection_ops) ==
-	       3 * sizeof(void (*)(void)), "kernel projection callback table size");
+	       4 * sizeof(void (*)(void)), "kernel projection callback table size");
 #endif
 #undef LKL_PROJECTION_OPS_ABI_ASSERT
 

@@ -735,9 +735,11 @@ static void test_lifecycle(void)
 void *k1_td(void) { return &ftd; }
 void k1_fresh(void) { fresh(); if (init_ok() != 0) { failures++; printf("FAIL k1_fresh INIT\n"); } }
 void k1_run(void);
+void k1_mocks_init(void);
 
 int main(void)
 {
+    k1_mocks_init();
     test_relocator();
     test_reset_image();
     test_gate();

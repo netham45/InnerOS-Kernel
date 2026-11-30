@@ -9,11 +9,12 @@
  * - PTE hooks never call the host or allocate. They queue exact downgrades;
  *   notifier END, PTL-unlock queue-pressure and mmu_gather boundaries drain
  *   them before frame reuse. flush_tlb_* itself may run under PTL.
- * - The projection mutex is acquired before sampling a Linux PTE. The PTL
- *   is dropped before any host call. A page reference covers the host call.
- *   A concurrent PTL-only change is queued and revoked under the same
- *   projection mutex before frame reuse. No MAP is installed during an
- *   open blockable invalidation under SMP.
+ * - A fault pins its projector under RCU, reads revoke_seq then the strict
+ *   gate, samples the PTE under PTL and retains a page reference. After the
+ *   pending/count/draining check the core compares the sequence under the
+ *   vmproj lock before installing. Revokes take that same vmproj lock; a
+ *   stale sample cannot survive its synchronous drain. After three stale
+ *   attempts the old projection_lock protocol handles the install.
  * - SMP uaccess holds mmap_lock and the final PTL through each chunk. No
  *   TLB/PTE hook waits for a copier, and no copier needs projection_lock
  *   while it holds PTL.
@@ -72,6 +73,12 @@ struct lkl_kernel_projector {
 	struct list_head link;
 	void *opaque;
 	pid_t tgid;
+#ifdef CONFIG_LKL_SMP
+	atomic_t busy;
+	bool detached;
+	wait_queue_head_t idle;
+	struct rcu_head rcu;
+#endif
 #ifdef CONFIG_LKL_EXT_USER_THP
 	bool map2m_capable;
 #endif
@@ -93,6 +100,10 @@ struct lkl_ext_mm {
 #ifdef CONFIG_LKL_SMP
 	u32 pending_offset;	/* swap the producer and consumer halves at drain */
 	unsigned int invalidations;	/* under projection_lock */
+	/* A plain aligned word shared with the core: seq_cst increment precedes
+	 * queue publication, and the core compares under the vmproj lock. */
+	u64 revoke_seq;
+	bool draining;
 	wait_queue_head_t invalidate_wait;
 #endif
 	u32 pending_count;
@@ -173,6 +184,7 @@ static struct lkl_mm_diag_cpu {
 	u64 fork_starts, fork_unmap_ops, fork_unmap_slots;
 	u64 fork_protect_ops, fork_protect_slots;
 	u64 projection_only_faults, strict_starts, relaxed_starts, busy_waits;
+	u64 stale_retries, slow_installs;
 } ____cacheline_aligned_in_smp lkl_mm_diag[NR_CPUS + 1];
 #define LKL_DIAG_ADD(field, delta) do {				\
 	unsigned int slot = lkl_mm_stats_slot();			\

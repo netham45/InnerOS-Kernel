@@ -10,6 +10,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <pthread.h>
+#include <time.h>
 #include <unistd.h>
 #include "mock_bsd.h"
 #include "lkl_host.h"
@@ -23,6 +24,7 @@ lkl_u32 lkl_vec_host_vcpu(void *td) { (void)td; return g_vcpu_stub; }
 
 struct lkl_kimports lkl_core_imports;
 struct lkl_kabi lkl_core_kabi;
+struct lkl_host_operations lkl_core_host_ops;
 void *(*vec_test_curthread)(void);
 lkl_u64 (*fast_test_tsc)(void);
 
@@ -76,6 +78,12 @@ static struct lkl_vdso_data canon[2];
 static struct lkl_fast_bind bind_out;
 static lkl_u64 tsc_now;
 static lkl_u64 fake_tsc(void) { return tsc_now; }
+static lkl_u64 host_time_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (lkl_u64)ts.tv_sec * 1000000000ull + ts.tv_nsec;
+}
 
 int lkl_host_is_dead(void) { return W.dead; }
 static void *quiesce_thread(void *p)
@@ -843,6 +851,7 @@ static void test_futex_quiesce(void)
 int main(void)
 {
     mock_fill_kabi(&lkl_core_kabi);
+    lkl_core_host_ops.time = host_time_ns;
     lkl_core_imports.copyout = mock_copyout;
     lkl_core_imports.pause_sbt = (int (*)(const char *, lki_sbt, lki_sbt, int))mock_pause;
     fast_test_tsc = fake_tsc;

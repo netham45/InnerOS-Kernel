@@ -113,6 +113,46 @@ u64 lkl_ext_user_mm_identity_cpu_held(struct mm_struct *mm)
 	return lkl_ext_user_mm_managed(mm) ? mm->context.ext_user->id : 0;
 }
 
+#ifdef CONFIG_LKL_SMP
+static struct lkl_kernel_projector *
+lkl_kernel_projector_pin(struct lkl_ext_mm *context, pid_t tgid)
+{
+	struct lkl_kernel_projector *projector, *target = NULL;
+
+	rcu_read_lock();
+	list_for_each_entry_rcu(projector, &context->projectors, link) {
+		if (projector->tgid != tgid)
+			continue;
+		atomic_inc(&projector->busy);
+		if (READ_ONCE(projector->detached)) {
+			if (atomic_dec_and_test(&projector->busy))
+				wake_up_all(&projector->idle);
+		} else {
+			target = projector;
+		}
+		break;
+	}
+	rcu_read_unlock();
+	return target;
+}
+
+static void lkl_kernel_projector_unpin(struct lkl_kernel_projector *projector)
+{
+	if (atomic_dec_and_test(&projector->busy))
+		wake_up_all(&projector->idle);
+}
+
+/* projection_lock held; the detached check excludes new users. */
+static void lkl_kernel_projector_detach(struct lkl_ext_mm *context,
+					struct lkl_kernel_projector *projector)
+{
+	spin_lock(&context->pending_lock);
+	WRITE_ONCE(projector->detached, true);
+	list_del_rcu(&projector->link);
+	spin_unlock(&context->pending_lock);
+	wait_event(projector->idle, !atomic_read(&projector->busy));
+}
+#endif
 /* A host failure cannot allow Linux to recycle a still-native-visible PFN.
  * panic is the core DEAD boundary, not FreeBSD panic (plan section 5).
  */
@@ -155,6 +195,8 @@ static void lkl_kernel_flush_locked(struct lkl_ext_mm *context)
 	bool revoke_all;
 
 	spin_lock(&context->pending_lock);
+	/* N1: publish before zeroing count, in the same producer-lock section. */
+	__atomic_store_n(&context->draining, true, __ATOMIC_SEQ_CST);
 	revoke_all = context->revoke_all;
 	count = context->pending_count;
 	if (!revoke_all && count) {
@@ -191,6 +233,7 @@ static void lkl_kernel_flush_locked(struct lkl_ext_mm *context)
 	}
 	lkl_kernel_audit_installs_locked(context);
 #endif
+	__atomic_store_n(&context->draining, false, __ATOMIC_SEQ_CST);
 #else
 	if (context->revoke_all) {
 		struct lkl_ext_user_projection op = {
@@ -437,6 +480,7 @@ static void lkl_kernel_queue(struct mm_struct *mm,
 	if (READ_ONCE(context->dying))
 		return;
 	spin_lock(&context->pending_lock);
+	__atomic_add_fetch(&context->revoke_seq, 1, __ATOMIC_SEQ_CST);
 	if (context->dying || list_empty(&context->projectors) ||
 	    context->revoke_all)
 		goto unlock;
@@ -500,6 +544,7 @@ int lkl_ext_user_mm_init(struct task_struct *task, struct mm_struct *mm)
 	mutex_init(&context->projection_lock);
 #ifdef CONFIG_LKL_SMP
 	spin_lock_init(&context->pending_lock);
+	__atomic_store_n(&context->revoke_seq, 1, __ATOMIC_SEQ_CST);
 	init_waitqueue_head(&context->invalidate_wait);
 #endif
 #ifdef CONFIG_LKL_EXT_USER_QUARTET
@@ -609,7 +654,8 @@ void lkl_ext_user_mm_destroy(struct mm_struct *mm)
 int lkl_ext_user_register_projection_ops(
 	const struct lkl_ext_user_projection_ops *ops)
 {
-	if (!ops || !ops->attach || !ops->project || !ops->release)
+	if (!ops || !ops->attach || !ops->project || !ops->release ||
+	    !ops->project_checked)
 		return -EINVAL;
 #if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
 	/* Legacy registration cannot establish the appended callback's size. */
@@ -626,7 +672,7 @@ int lkl_ext_user_register_projection_ops_audit(
 {
 	if (!ops || size != sizeof(*ops) || ops->size != size ||
 	    !ops->attach || !ops->project || !ops->release ||
-	    !ops->audit_next || !ops->audit_frame)
+	    !ops->project_checked || !ops->audit_next || !ops->audit_frame)
 		return -EINVAL;
 	if (lkl_kernel_projection_ops && lkl_kernel_projection_ops != ops)
 		return -EBUSY;
@@ -719,6 +765,10 @@ int lkl_ext_user_attach_vmspace_task_cpu_held(struct task_struct *task,
 #endif
 	projector->opaque = opaque;
 	projector->tgid = task_tgid_nr(task);
+#ifdef CONFIG_LKL_SMP
+	atomic_set(&projector->busy, 0);
+	init_waitqueue_head(&projector->idle);
+#endif
 	/*
 	 * Never allocate under projection_lock.  A GFP_KERNEL allocation enters
 	 * direct reclaim, which unmaps pages through lkl_kernel_invalidate_start()
@@ -809,7 +859,11 @@ int lkl_ext_user_attach_vmspace_task_cpu_held(struct task_struct *task,
 #ifdef CONFIG_LKL_SMP
 	spin_lock(&context->pending_lock);
 #endif
+#ifdef CONFIG_LKL_SMP
+	list_add_tail_rcu(&projector->link, &context->projectors);
+#else
 	list_add_tail(&projector->link, &context->projectors);
+#endif
 #ifdef CONFIG_LKL_SMP
 	spin_unlock(&context->pending_lock);
 #endif
@@ -994,15 +1048,14 @@ int lkl_ext_user_detach_vmspace(u64 mm_id, void *opaque)
 	list_for_each_entry(projector, &context->projectors, link) {
 		if (projector->opaque != opaque)
 			continue;
+#ifdef CONFIG_LKL_SMP
+		lkl_kernel_projector_detach(context, projector);
+#endif
 		error = lkl_kernel_projection_ops->release(opaque, context->id);
 		if (unlikely(error))
 			panic("LKL projector detach failed: %d", error);
-#ifdef CONFIG_LKL_SMP
-		spin_lock(&context->pending_lock);
-#endif
+#ifndef CONFIG_LKL_SMP
 		list_del(&projector->link);
-#ifdef CONFIG_LKL_SMP
-		spin_unlock(&context->pending_lock);
 #endif
 #ifdef CONFIG_LKL_EXT_USER_THP
 		/* An incapable member can leave; reevaluate the surviving set. */
@@ -1014,7 +1067,11 @@ int lkl_ext_user_detach_vmspace(u64 mm_id, void *opaque)
 				context->native_2m_capable &= member->map2m_capable;
 		}
 #endif
+#ifdef CONFIG_LKL_SMP
+		kfree_rcu(projector, rcu);
+#else
 		kfree(projector);
+#endif
 		break;
 	}
 	mutex_unlock(&context->projection_lock);

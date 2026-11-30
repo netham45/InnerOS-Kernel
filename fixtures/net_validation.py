@@ -182,8 +182,13 @@ def send_cases():
     expect('sendto: unconnected TCP with a destination is EPIPE', r, errno.EPIPE)
     srv, c3, _p3 = connected_pair(socket.SOCK_STREAM)
     bad = sockaddr_in(1, '127.0.0.1', 47)
-    expect('sendto: connected TCP ignores a bogus destination', call(libc.sendto, c3.fileno(), data, 10, 0, bad, 16), 0)
-    expect('sendto: connected TCP ignores a short destination length', call(libc.sendto, c3.fileno(), data, 10, 0, sa, 3), 0)
+    # Linux 7 validates the supplied address before using the connected peer;
+    # earlier kernels ignore the supplied address on a connected TCP socket.
+    validates_peer = int(os.uname().release.split('.', 1)[0]) >= 7
+    expect('sendto: connected TCP bogus destination', call(libc.sendto, c3.fileno(), data, 10, 0, bad, 16),
+           errno.EAFNOSUPPORT if validates_peer else 0)
+    expect('sendto: connected TCP short destination length', call(libc.sendto, c3.fileno(), data, 10, 0, sa, 3),
+           errno.EINVAL if validates_peer else 0)
     ua = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     ua.bind(('127.0.0.1', 0))
     ub = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

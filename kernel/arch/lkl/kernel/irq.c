@@ -53,9 +53,19 @@ struct lkl_irq_cpu {
 	bool draining;
 	u64 relax_return_tsc, relax_start_tsc;
 	unsigned int relax_since_sleep, sleep_us;
+	/* Published around a host yield/sleep while retaining this CPU's token. */
+	bool host_napping;
 } ____cacheline_aligned_in_smp;
 
 static struct lkl_irq_cpu irq_cpus[NR_CPUS];
+
+bool lkl_vcpu_is_preempted(int cpu)
+{
+	/* A free token or a sleeping carrier cannot advance a lock owner. */
+	if ((unsigned int)cpu >= lkl_ncpus())
+		return true;
+	return !lkl_cpu_owner(cpu) || READ_ONCE(irq_cpus[cpu].host_napping);
+}
 #if defined(LKL_MM_DIAG) && LKL_MM_DIAG
 #define LKL_NAP_SITE_SLOTS 32
 struct lkl_nap_site {
@@ -335,6 +345,7 @@ void lkl_cpu_relax_irq(void)
 	struct lkl_irq_cpu *state;
 	unsigned int cpu, duration = 0;
 	bool slept = false;
+	bool held;
 	u64 entry, cycles;
 
 	if (unlikely(!lkl_smp_ops.thread_cur_slot))
@@ -358,7 +369,12 @@ void lkl_cpu_relax_irq(void)
 	else if (entry - state->relax_start_tsc >= 31980)
 		duration = state->sleep_us ? min(state->sleep_us * 2, 1000U) : 50;
 	if (duration) {
+		held = lkl_cpu_self() == cpu;
+		if (held)
+			WRITE_ONCE(state->host_napping, true);
 		cycles = lkl_smp_ops.thread_yield(duration);
+		if (held)
+			WRITE_ONCE(state->host_napping, false);
 #if defined(LKL_MM_DIAG) && LKL_MM_DIAG
 		lkl_nap_site_record(cpu, (unsigned long)__builtin_return_address(0),
 				    cycles);
