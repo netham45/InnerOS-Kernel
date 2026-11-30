@@ -184,30 +184,21 @@ static int lkl_cpu_find(lkl_thread_t self)
 	unsigned int nr;
 
 	/*
-	 * A thread without a published Linux context has no usable token.
-	 * Acquisition installs the slot before returning to Linux; final put
-	 * clears it immediately before dropping ownership, with no intervening
-	 * token probe. Skip the all-token scan for ordinary off-lease callers.
+	 * Usually the current task's CPU is the held token. A handoff may,
+	 * however, publish the new owner before the waking native thread
+	 * installs that CPU's thread_info; its old slot may still name a task
+	 * with tid == self on a different CPU. Neither a mismatched owner nor
+	 * a missing slot proves that this thread owns no token.
 	 */
-	if (!ti)
-		return -1;
-	nr = READ_ONCE(ti->cpu);
-	if (lkl_cpu_valid(nr)) {
-		owner = READ_ONCE(lkl_cpus[nr].owner);
-		if (owner && lkl_cpu_thread_equal(owner, self))
-			return nr;
-		/*
-		 * An endpoint retains its own thread_info off-lease. Its
-		 * CPU's owner mismatch proves it owns no token; migration
-		 * updates ti->cpu before handing a token back to the task.
-		 */
-		if (READ_ONCE(ti->tid) == self)
-			return -1;
+	if (ti) {
+		nr = READ_ONCE(ti->cpu);
+		if (lkl_cpu_valid(nr)) {
+			owner = READ_ONCE(lkl_cpus[nr].owner);
+			if (owner && lkl_cpu_thread_equal(owner, self))
+				return nr;
+		}
 	}
-	/*
-	 * During a scheduler handoff a stale slot can still name a task on
-	 * its previous CPU. Preserve the slow search for that unusual case.
-	 */
+	/* Only the unusual handoff/unknown-slot path scans other CPUs. */
 	for (nr = 0; nr < lkl_ncpus(); nr++) {
 		owner = READ_ONCE(lkl_cpus[nr].owner);
 		if (owner && lkl_cpu_thread_equal(owner, self))
