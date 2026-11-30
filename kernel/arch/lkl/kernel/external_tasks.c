@@ -350,7 +350,6 @@ static struct lkl_mutex *host0_lock;
 static struct lkl_mutex *control_host_lock;
 static lkl_thread_t control_host_owner;
 /* control_host_lock by acquirer site. Its holder writes; snapshots read racily. */
-#define CONTROL_ACCT_SITES 16
 static struct {
 	u64 locks, contended, wait_tsc, wait_max_tsc;
 	u64 hold_start_tsc;
@@ -358,7 +357,7 @@ static struct {
 	struct {
 		unsigned long pc;
 		u64 holds, tsc, max_tsc, waits, wait_tsc, wait_max_tsc;
-	} site[CONTROL_ACCT_SITES];
+	} site[LKL_CONTROL_ACCT_MAX_SITES];
 } control_acct;
 static u64 control_exit_tails;
 #define external_registry_lock_irqsave(flags) spin_lock_irqsave(&external_registry_lock, flags)

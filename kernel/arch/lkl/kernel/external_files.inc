@@ -694,11 +694,11 @@ int lkl_host_control_lock(bool nowait, unsigned long site,
 	WRITE_ONCE(control_host_owner, lkl_ops->thread_self());
 	/* Assign the site while this reservation owns the mutex. The final
 	 * slot folds rare callers once all named sites have been used. */
-	for (i = 0; i < CONTROL_ACCT_SITES - 1; i++)
+	for (i = 0; i < LKL_CONTROL_ACCT_MAX_SITES - 1; i++)
 		if (control_acct.site[i].pc == site ||
 		    !control_acct.site[i].pc)
 			break;
-	if (i < CONTROL_ACCT_SITES - 1)
+	if (i < LKL_CONTROL_ACCT_MAX_SITES - 1)
 		control_acct.site[i].pc = site;
 	control_acct.hold_slot = i;
 	control_acct.hold_start_tsc = lkl_cpu_acct_tsc();
@@ -737,7 +737,8 @@ void lkl_host_control_unlock(void)
  * exit tails that borrowed instead. sites[i]: acquirer pc (0 in the overflow
  * slot), holds, held cycles, longest hold, waits, wait cycles, longest wait.
  */
-unsigned int lkl_host_control_acct_snapshot(u64 totals[5], u64 (*sites)[7],
+unsigned int lkl_host_control_acct_snapshot(u64 totals[5],
+					    u64 (*sites)[LKL_CONTROL_ACCT_SITE_COLS],
 					    unsigned int max)
 {
 	unsigned int i;
@@ -747,8 +748,8 @@ unsigned int lkl_host_control_acct_snapshot(u64 totals[5], u64 (*sites)[7],
 	totals[2] = READ_ONCE(control_acct.wait_tsc);
 	totals[3] = READ_ONCE(control_acct.wait_max_tsc);
 	totals[4] = __atomic_load_n(&control_exit_tails, __ATOMIC_RELAXED);
-	if (max > CONTROL_ACCT_SITES)
-		max = CONTROL_ACCT_SITES;
+	if (max > LKL_CONTROL_ACCT_MAX_SITES)
+		max = LKL_CONTROL_ACCT_MAX_SITES;
 	for (i = 0; i < max; i++) {
 		sites[i][0] = READ_ONCE(control_acct.site[i].pc);
 		sites[i][1] = READ_ONCE(control_acct.site[i].holds);

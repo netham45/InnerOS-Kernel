@@ -3,6 +3,7 @@
 #define _ASM_LKL_EXTERNAL_TASKS_H
 
 #include <linux/types.h>
+#include <uapi/asm/lkl_control_acct.h>
 
 
 /*
@@ -92,7 +93,8 @@ void lkl_host_control_end(void);
  * acquirer the reservation is accounted to. */
 int lkl_host_control_lock(bool nowait, unsigned long site,
 			  struct task_struct **task);
-unsigned int lkl_host_control_acct_snapshot(u64 totals[5], u64 (*sites)[4],
+unsigned int lkl_host_control_acct_snapshot(u64 totals[5],
+					    u64 (*sites)[LKL_CONTROL_ACCT_SITE_COLS],
 					    unsigned int max);
 bool lkl_host_control_owned(void);
 void lkl_host_control_unlock(void);

@@ -14,6 +14,7 @@
 #include "lkl_mm.h"
 #include "window.h"
 #include "ps5_ad_shmmap.h"
+#include <uapi/asm/lkl_control_acct.h>
 
 extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
 extern void lkl_mm_stats(struct lkl_mm_stats *out) __attribute__((weak));       /* absent in the staged bring-up image */
@@ -35,16 +36,16 @@ extern lkl_u64 lkl_thread_borrowed_schedule_refusals(void);
 extern unsigned long long lkl_target_spin_wait_cycles(void);
 extern void lkl_cpu_wait_kind_snapshot(lkl_u64 n[2], lkl_u64 tsc[2]);
 extern int lkl_cpu_get(void);
-extern unsigned lkl_host_control_acct_snapshot(lkl_u64 totals[5], lkl_u64 (*sites)[7], unsigned max);
+extern unsigned lkl_host_control_acct_snapshot(lkl_u64 totals[5], lkl_u64 (*sites)[LKL_CONTROL_ACCT_SITE_COLS], unsigned max);
 extern void lkl_sched_load_snapshot(lkl_s64 *running, lkl_s64 *uninterruptible, lkl_u64 *parked);
 
 /* The shared control task's reservation (kernel external_files.inc) and the terms of the load average: who still queues for control and for how long, and
  * whether nr_uninterruptible follows the real D-state sleepers. Sites are relative to lkl_cpu_get (0: the overflow slot). */
 static void lease_control_stats(void)
 {
-    lkl_u64 t[5], s[16][7], parked;
+    lkl_u64 t[5], s[LKL_CONTROL_ACCT_MAX_SITES][LKL_CONTROL_ACCT_SITE_COLS], parked;
     lkl_s64 running, unint;
-    unsigned i, n = lkl_host_control_acct_snapshot(t, s, 16);
+    unsigned i, n = lkl_host_control_acct_snapshot(t, s, LKL_CONTROL_ACCT_MAX_SITES);
 
     lkl_printf("ps5: lease: control locks=%llu contended=%llu wait_tsc=%llu wait_max_tsc=%llu exit_borrows=%llu\n",
                LU(t[0]), LU(t[1]), LU(t[2]), LU(t[3]), LU(t[4]));
