@@ -18,6 +18,7 @@ SKIP = {
     'ps5_loader_auto_host': 'requires module-loader source; run by loader.yml',
     'ps5_loader_hold_host': 'requires module-loader source; run by loader.yml',
     'ps5_loader_localsync_host': 'requires module-loader source; run by loader.yml',
+    'ps5_loader_layout_reload_host': 'requires module-loader source; run by the tests.yml loader job',
     'ps5_loader_pad_host': 'requires module-loader source; run by loader.yml',
     'ps5_loader_soft_host': 'requires module-loader source; run by loader.yml',
 }
