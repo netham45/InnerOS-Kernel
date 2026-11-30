@@ -1945,7 +1945,7 @@ void unmap_vmas(struct mmu_gather *tlb, struct ma_state *mas,
 				break;
 			}
 			scan = mas_find(&scan_mas, tree_end - 1);
-			if (scan)
+			if (scan && likely(!xa_is_zero(scan)))
 				mas_set(&scan_mas, scan->vm_end);
 		} while (scan && likely(!xa_is_zero(scan)));
 		mmu_notifier_range_init(&range, MMU_NOTIFY_UNMAP,

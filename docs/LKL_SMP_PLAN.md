@@ -224,6 +224,7 @@ Binding rules (AGENTS.md):
 - The host pmap code shoots down only the CPUs in that pmap's `pm_active` (`docs/KERNEL_LKL_PLAN.md:574`; Sony's `0x8e2a40/0x8e2ba0/0x8e2d20/0x8e2ef0`, `docs/PS5_PT_CAPACITY_DESIGN.md:40`).
 - That is exactly "synchronously stop only the workers projecting that mm".
 - **The lease added a global serialisation the rule never asked for.** Under SMP, revokes of different mms proceed in parallel on different vCPUs, and revokes of one mm stay serialised by that mm's `projection_lock` (`kernel/ext_user/mm_projection.inc:128`).
+- `unmap_vmas` has an LKL-only lookahead to choose relaxed invalidation for private VMAs; upstream has only the unmap loop. The lookahead must reject `xa_is_zero()` before reading the next VMA's `vm_end`: fork/OOM rollback can expose the maple tree's `XA_ZERO_ENTRY` (0x406), which is not a VMA. The upstream unmap loop already guards its own iterator. Regression coverage: `tests/mmap_unmap_model.py` and `tests/mmap_oom_fork_guest.sh`.
 - `mm_cpumask` and Linux IPIs play no part in (a). `switch_mm` stays a no-op (`include/asm/mmu_context.h`).
 
 **(b) Software caches: the only real Linux-level "shootdown".**
