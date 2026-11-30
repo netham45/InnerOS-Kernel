@@ -773,9 +773,14 @@ static void lkl_cpu_put_internal(bool release_control)
 	lkl_cpu_acct_hold_end(cpu);
 	lkl_thread_token_leave();
 	lkl_ops->mutex_lock(cpu_lock);
-	lkl_cpu_release_locked(cpu);
+	/*
+	 * Publish the native endpoint's final on_cpu=0 before making its
+	 * token available. A new hold can set on_cpu=1 immediately after
+	 * owner=0; the old releaser must not clear that new execution.
+	 */
 	if (detached)
 		smp_store_release(&detached->on_cpu, 0);
+	lkl_cpu_release_locked(cpu);
 	if (drop_control)
 		lkl_cpu_release_control();
 }

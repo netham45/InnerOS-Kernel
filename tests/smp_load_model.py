@@ -146,6 +146,29 @@ def optimistic_spin_cycle():
                for on_cpu, detached, owned, napping, expected in transitions)
 
 
+def detached_reentry_safe(clear_before_free):
+    """Interleave an old token put with the same endpoint's immediate re-entry."""
+    old = ('leave', 'clear', 'free') if clear_before_free else ('leave', 'free', 'clear')
+    new = ('acquire', 'enter')
+
+    def explore(old_at, new_at, owned, on_cpu, entered):
+        if entered and not on_cpu:
+            return False
+        if old_at < len(old):
+            action = old[old_at]
+            if not explore(old_at + 1, new_at, action != 'free' and owned,
+                           action != 'clear' and on_cpu, entered):
+                return False
+        if new_at < len(new) and (new_at or not owned):
+            action = new[new_at]
+            if not explore(old_at, new_at + 1, action == 'acquire' or owned,
+                           action == 'enter' or on_cpu, entered or action == 'enter'):
+                return False
+        return True
+
+    return explore(0, 0, True, True, False)
+
+
 def source_violations():
     """Every reader of the bit in the three SMP transitions follows a write (or is the matching decrement)."""
     text = read_source(ROOT, 'kernel/kernel/sched/core.c')
@@ -211,6 +234,12 @@ def source_violations():
     idle = syscalls[idle_start:idle_end] if idle_end >= 0 else ''
     if not 0 <= idle.find('!lkl_cpu_owner(cpu)') < idle.find('vcpu_is_preempted(cpu)'):
         bad.append('source: a free LKL token must remain available to idle placement')
+    lease = read_source(ROOT, 'kernel/arch/lkl/kernel/cpu_lease.inc')
+    begin = lease.find('static void lkl_cpu_put_internal(bool release_control)')
+    end = lease.find('\nvoid lkl_cpu_put(void)', begin) if begin >= 0 else -1
+    put = lease[begin:end] if end >= 0 else ''
+    if not 0 <= put.find('smp_store_release(&detached->on_cpu, 0)') < put.find('lkl_cpu_release_locked(cpu)'):
+        bad.append('source: publish detached on_cpu=0 before freeing the token')
     return bad
 
 
@@ -230,6 +259,10 @@ def main():
         spin_ok = optimistic_spin_cycle()
         print('%s optimistic spin: running, nap, release and detach' % ('ok  ' if spin_ok else 'FAIL'))
         fails += not spin_ok
+        release_ok = detached_reentry_safe(True) and not detached_reentry_safe(False)
+        print('%s detached release/re-entry: ordered put safe, late clear detected' %
+              ('ok  ' if release_ok else 'FAIL'))
+        fails += not release_ok
         fails += not ok
         for m in MUTATIONS:
             n, bad, _ = run(m)
