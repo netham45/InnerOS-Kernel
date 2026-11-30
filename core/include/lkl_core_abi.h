@@ -848,12 +848,22 @@ struct lkl_snap_lease_bind_acct {
     lkl_u64 native_time_flushes;
 };
 
+#define LKL_SNAP_LEASE_REFUSAL_SITES 4u
+#define LKL_SNAP_LEASE_REFUSAL_DIAG 1 /* optional v3 SMP tail, present only with EXT_CPUS */
+struct lkl_snap_lease_refusal_site {
+    lkl_u64 site, count, state;
+    lkl_s32 pid;
+    lkl_u32 pad;
+};
+
+
 struct lkl_snap_lease_with_bind {
     struct lkl_snap_lease lease;
     struct lkl_snap_lease_bind_acct bind;
     /* Only with LKL_SNAPF_LEASE_EXT_CPUS. All prior v3 offsets are unchanged. */
     struct lkl_snap_lease_cpu cpus_ext[LKL_SNAP_LEASE_MAX_CPUS - LKL_SNAP_LEASE_BASE_CPUS];
     struct lkl_snap_lease_cpu_acct cpu_acct_ext[LKL_SNAP_LEASE_MAX_CPUS - LKL_SNAP_LEASE_BASE_CPUS];
+    struct lkl_snap_lease_refusal_site refusal_sites[LKL_SNAP_LEASE_MAX_CPUS][LKL_SNAP_LEASE_REFUSAL_SITES];
 };
 
 /* LKL_SNAP_CORE.  Every field is a monotonic counter unless noted.  `size`/`version` are filled by the core (size =

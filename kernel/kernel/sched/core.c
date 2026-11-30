@@ -7155,7 +7155,10 @@ static void __sched notrace __schedule(int sched_mode)
 	rq = cpu_rq(cpu);
 	prev = rq->curr;
 #ifdef CONFIG_LKL_SMP
-	if (unlikely(!lkl_thread_schedule_allowed(prev)))
+	if (unlikely(!lkl_thread_schedule_allowed(prev,
+			sched_mode == SM_NONE && READ_ONCE(prev->thread.sleep_pc[0]) ?
+			READ_ONCE(prev->thread.sleep_pc[0]) :
+			(unsigned long)__builtin_return_address(0))))
 		return;
 	if (unlikely(READ_ONCE(lkl_bindprof_on)))
 		lkl_bindprof_stamp(cpu, 0) = lkl_cpu_acct_tsc();

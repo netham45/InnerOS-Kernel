@@ -73,8 +73,11 @@ static inline void lkl_thread_set_current(struct thread_info *ti)
 
 void lkl_thread_token_enter(int cpu);
 void lkl_thread_token_leave(void);
-bool lkl_thread_schedule_allowed(struct task_struct *prev);
+bool lkl_thread_schedule_allowed(struct task_struct *prev, unsigned long site);
 u64 lkl_thread_borrowed_schedule_refusals(void);
+int lkl_thread_borrowed_schedule_site(unsigned int cpu, unsigned int recent,
+				     unsigned long *site, u64 *count,
+				     int *pid, unsigned long *state);
 void lkl_thread_sched_jb(void);
 struct task_struct *lkl_thread_switch_resume(struct thread_info *ti);
 void lkl_thread_switch_finish(void);

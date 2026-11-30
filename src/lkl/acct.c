@@ -197,7 +197,8 @@ int lkl_acct_snapshot_json(FILE *out, const struct lkl_ctl_snapshot_args *a)
 #endif
 #ifdef LKL_SNAPF_LEASE_EXT_CPUS
         const struct lkl_snap_lease_with_bind *full = (const void *)s;
-        const unsigned max_cpus = a->out_len >= sizeof(*full) && s->size >= sizeof(*full) ?
+        const unsigned max_cpus = a->out_len >= offsetof(struct lkl_snap_lease_with_bind, refusal_sites) &&
+            s->size >= offsetof(struct lkl_snap_lease_with_bind, refusal_sites) ?
             LKL_SNAP_LEASE_MAX_CPUS : LKL_SNAP_LEASE_BASE_CPUS;
 #else
         const unsigned max_cpus = LKL_SNAP_LEASE_MAX_CPUS;
@@ -285,6 +286,22 @@ int lkl_acct_snapshot_json(FILE *out, const struct lkl_ctl_snapshot_args *a)
                     SNAP_FIELD(acct, gets); SNAP_FIELD(acct, holds); SNAP_FIELD(acct, held_tsc);
                     SNAP_FIELD(acct, waits); SNAP_FIELD(acct, wait_tsc);
                     SNAP_FIELD(acct, rq_switch_count); SNAP_FIELD(acct, rq_switch_tsc); SNAP_FIELD(acct, rq_switch_max_tsc);
+                }
+#endif
+#ifdef LKL_SNAP_LEASE_REFUSAL_DIAG
+                if (s->size >= sizeof(*full)) {
+                    unsigned recent;
+
+                    fputs(",\"refusal_sites\":[", out);
+                    for (recent = 0; recent < LKL_SNAP_LEASE_REFUSAL_SITES; recent++) {
+                        const struct lkl_snap_lease_refusal_site *r = &full->refusal_sites[i][recent];
+
+                        fprintf(out, "%s{\"site\":%llu,\"count\":%llu,\"pid\":%d,\"state\":%llu}",
+                                recent ? "," : "", (unsigned long long)r->site,
+                                (unsigned long long)r->count, (int)r->pid,
+                                (unsigned long long)r->state);
+                    }
+                    fputc(']', out);
                 }
 #endif
                 fputc('}', out);

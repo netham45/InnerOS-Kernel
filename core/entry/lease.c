@@ -25,6 +25,9 @@
 extern int lkl_cpu_acct_holdhist_snapshot(struct k_holdhist *out);
 #ifdef LKL_SMP
 extern lkl_u64 lkl_thread_borrowed_schedule_refusals(void);
+extern int lkl_thread_borrowed_schedule_site(unsigned int cpu, unsigned int recent,
+                                              unsigned long *site, lkl_u64 *count,
+                                              int *pid, unsigned long *state);
 extern void lkl_cpu_acct_bind_snapshot(struct lkl_snap_lease_bind_acct *out);
 #endif
 
@@ -283,6 +286,24 @@ int lkl_core_lease_fill(void *arg)
         if (o->size < sizeof(struct lkl_snap_lease_with_bind) && ncpus > LKL_SNAP_LEASE_BASE_CPUS)
             o->ncpus = ncpus = LKL_SNAP_LEASE_BASE_CPUS;
         o->borrowed_schedule_refusals = lkl_thread_borrowed_schedule_refusals();
+        if (o->size >= sizeof(struct lkl_snap_lease_with_bind)) {
+            struct lkl_snap_lease_with_bind *full = (void *)o;
+
+            for (k = 0; k < ncpus; k++)
+                for (b = 0; b < LKL_SNAP_LEASE_REFUSAL_SITES; b++) {
+                    struct lkl_snap_lease_refusal_site *r = &full->refusal_sites[k][b];
+                    unsigned long site, state;
+                    lkl_u64 count;
+                    int pid;
+
+                    if (!lkl_thread_borrowed_schedule_site(k, b, &site, &count, &pid, &state))
+                        continue;
+                    r->site = site;
+                    r->count = count;
+                    r->pid = pid;
+                    r->state = state;
+                }
+        }
         lkl_cpu_acct_bind_snapshot(&((struct lkl_snap_lease_with_bind *)o)->bind);
     }
     for (k = 0; k < ncpus; k++) {

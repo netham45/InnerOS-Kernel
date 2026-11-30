@@ -128,7 +128,8 @@ LKL_ENTRY_POINTS += \
 endif
 
 ifeq ($(CONFIG_LKL_SMP),y)
-LKL_ENTRY_POINTS += lkl_cpu_dead_release lkl_thread_borrowed_schedule_refusals lkl_register_smp_host_ops
+LKL_ENTRY_POINTS += lkl_cpu_dead_release lkl_thread_borrowed_schedule_refusals \
+	lkl_thread_borrowed_schedule_site lkl_register_smp_host_ops
 LKL_ENTRY_POINTS += lkl_cpu_token_acct_snapshot lkl_cpu_wait_kind_snapshot
 LKL_ENTRY_POINTS += lkl_cpu_acct_bind_snapshot
 LKL_ENTRY_POINTS += lkl_host_control_acct_snapshot lkl_sched_load_snapshot

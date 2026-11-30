@@ -334,6 +334,7 @@ ps5_u32 ps5_mm_g0probe(void *td, ps5_u32 proc_p_vmspace, ps5_u32 vmspace_vm_pmap
     for (i = 0; i < 4; i++) {
         desc[i] = ps5_ki_page_block_alloc(4, PS5_GROUP_BYTES);
         if (!desc[i]) {
+            lkl_printf("ps5: G0 alloc FAIL 16KiB slot=%u (before=%u)\n", i, booted);
             rc = PS5_MEMSELF_ALLOC;
             goto out;
         }
@@ -342,12 +343,18 @@ ps5_u32 ps5_mm_g0probe(void *td, ps5_u32 proc_p_vmspace, ps5_u32 vmspace_vm_pmap
         *(volatile ps5_u64 *)r->dmap(pa[i]) = 0x47300000ull + i;
 #endif
     }
+    /* Sony's 2 MiB-aligned allocation can fail at PREPARE even though
+     * 16 KiB groups are available. Do not abort the remaining G0 checks:
+     * the full PT can be populated with the already-owned 16 KiB block. */
     large_desc = ps5_ki_page_block_alloc(512, G0_PT_BYTES);
     if (!large_desc) {
-        rc = PS5_MEMSELF_ALLOC;
-        goto out;
+        lkl_printf("ps5: G0 alloc 2MiB alignment unavailable; trying 16KiB alignment\n");
+        large_desc = ps5_ki_page_block_alloc(512, PS5_GROUP_BYTES);
     }
-    large_pa = rd((const volatile ps5_u64 *)((char *)large_desc + 0x30));
+    if (large_desc)
+        large_pa = rd((const volatile ps5_u64 *)((char *)large_desc + 0x30));
+    else
+        lkl_printf("ps5: G0 alloc contiguous 2MiB unavailable; using repeat 16KiB source for full PT\n");
 #ifndef MOCK_PS5
     if (booted) {
         rc = lkl_win_init();
@@ -477,6 +484,9 @@ ps5_u32 ps5_mm_g0probe(void *td, ps5_u32 proc_p_vmspace, ps5_u32 vmspace_vm_pmap
 
     /* Fill one complete PT (128 groups, 512 PTEs); leave one group alive
      * while removing a neighbour and verify that no table was promoted. */
+    g0_case("full PT contiguous source", large_desc != 0, large_pa, 1);
+    lkl_printf("ps5: G0 full PT frame source contiguous=%u aligned2MiB=%u\n",
+               large_desc != 0, large_desc && (large_pa & (G0_PT_BYTES - 1)) == 0);
     for (i = 0; i < 128; i++) {
         rc = ps5_mm_enter(pmap, base + (ps5_u64)i * PS5_GROUP_BYTES, desc[0], PS5_ACC_R, 0);
         if (rc) {
@@ -488,10 +498,10 @@ ps5_u32 ps5_mm_g0probe(void *td, ps5_u32 proc_p_vmspace, ps5_u32 vmspace_vm_pmap
         if (!g)
             break;
         {
-            ps5_u64 frames[4] = { large_pa + (ps5_u64)i * PS5_GROUP_BYTES,
-                                  large_pa + (ps5_u64)i * PS5_GROUP_BYTES + 4096,
-                                  large_pa + (ps5_u64)i * PS5_GROUP_BYTES + 8192,
-                                  large_pa + (ps5_u64)i * PS5_GROUP_BYTES + 12288 };
+            ps5_u64 frames[4] = { (large_desc ? large_pa + (ps5_u64)i * PS5_GROUP_BYTES : pa[0]),
+                                  (large_desc ? large_pa + (ps5_u64)i * PS5_GROUP_BYTES : pa[0]) + 4096,
+                                  (large_desc ? large_pa + (ps5_u64)i * PS5_GROUP_BYTES : pa[0]) + 8192,
+                                  (large_desc ? large_pa + (ps5_u64)i * PS5_GROUP_BYTES : pa[0]) + 12288 };
             g0_rewrite(pmap, base + (ps5_u64)i * PS5_GROUP_BYTES, frames);
         }
     }

@@ -13,8 +13,8 @@ defaults:
 
 env:
   MM_DIAG: ${{ contains(fromJSON('["v0.1.16","v0.1.18","v0.1.20","v0.1.22"]'), github.ref_name) && '1' || '0' }}
-  G0_PROBE: ${{ github.ref_name == 'v0.1.28-g0probe' && '1' || '0' }}
-  CORE_BUILD_NAME: ${{ github.ref_name == 'v0.1.28-g0probe' && 'g0-probe' || 'inneros-ci' }}
+  G0_PROBE: ${{ github.ref_name == 'v0.1.30-g0probe' && '1' || '0' }}
+  CORE_BUILD_NAME: ${{ github.ref_name == 'v0.1.30-g0probe' && 'g0-probe' || 'inneros-ci' }}
 
 jobs:
   core:

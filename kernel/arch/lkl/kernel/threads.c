@@ -124,6 +124,14 @@ static struct lkl_switch_state switch_state[NR_CPUS] = {
 };
 
 static u64 borrowed_schedule_refusals;
+#define LKL_BORROWED_SITES 4
+static struct {
+	unsigned long site;
+	u64 count;
+	int pid;
+	unsigned long state;
+} borrowed_sites[NR_CPUS][LKL_BORROWED_SITES];
+static unsigned int borrowed_site_head[NR_CPUS];
 
 struct lkl_smp_host_operations lkl_smp_ops;
 
@@ -235,14 +243,31 @@ void lkl_thread_wake_blocked(struct task_struct *p)
 	lkl_ops->sem_up(task_thread_info(p)->sched_sem);
 }
 
-bool lkl_thread_schedule_allowed(struct task_struct *prev)
+bool lkl_thread_schedule_allowed(struct task_struct *prev, unsigned long site)
 {
-	if (likely(!switch_state[task_cpu(prev)].borrowed) ||
+	unsigned int cpu = task_cpu(prev), head;
+
+	if (likely(!switch_state[cpu].borrowed) ||
 	    test_tsk_thread_flag(prev, TIF_SCHED_JB))
 		return true;
 
-	/* This host has no continuation of prev and cannot wait on its sem. */
+	/* A borrowed carrier cannot wait on prev's semaphore. Remember the
+	 * caller of schedule(), not the __schedule() gate: a refused sleep can
+	 * otherwise retry forever without ever publishing a stack sample.
+	 */
 	__atomic_fetch_add(&borrowed_schedule_refusals, 1, __ATOMIC_RELAXED);
+	head = borrowed_site_head[cpu];
+	if (unlikely(READ_ONCE(borrowed_sites[cpu][head].site) != site)) {
+		if (READ_ONCE(borrowed_sites[cpu][head].site))
+			head = (head + 1) % LKL_BORROWED_SITES;
+		WRITE_ONCE(borrowed_sites[cpu][head].count, 0);
+		WRITE_ONCE(borrowed_sites[cpu][head].pid, prev->pid);
+		WRITE_ONCE(borrowed_sites[cpu][head].state, READ_ONCE(prev->__state));
+		WRITE_ONCE(borrowed_sites[cpu][head].site, site);
+		WRITE_ONCE(borrowed_site_head[cpu], head);
+	}
+	WRITE_ONCE(borrowed_sites[cpu][head].count,
+		   READ_ONCE(borrowed_sites[cpu][head].count) + 1);
 	/* The core arms the lease invariant checks only in test blobs. Trap
 	 * before acquiring the rq lock, without printing or taking a lock.
 	 */
@@ -254,6 +279,24 @@ bool lkl_thread_schedule_allowed(struct task_struct *prev)
 u64 lkl_thread_borrowed_schedule_refusals(void)
 {
 	return READ_ONCE(borrowed_schedule_refusals);
+}
+
+int lkl_thread_borrowed_schedule_site(unsigned int cpu, unsigned int recent,
+				     unsigned long *site, u64 *count,
+				     int *pid, unsigned long *state)
+{
+	unsigned int head, slot;
+
+	if (cpu >= nr_cpu_ids || recent >= LKL_BORROWED_SITES ||
+	    !site || !count || !pid || !state)
+		return 0;
+	head = READ_ONCE(borrowed_site_head[cpu]);
+	slot = (head + LKL_BORROWED_SITES - recent) % LKL_BORROWED_SITES;
+	*site = READ_ONCE(borrowed_sites[cpu][slot].site);
+	*count = READ_ONCE(borrowed_sites[cpu][slot].count);
+	*pid = READ_ONCE(borrowed_sites[cpu][slot].pid);
+	*state = READ_ONCE(borrowed_sites[cpu][slot].state);
+	return *site != 0;
 }
 
 static void lkl_thread_schedule_out(void)

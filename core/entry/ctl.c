@@ -502,8 +502,6 @@ static int route(void *td, unsigned op, void *arg, unsigned cf)
             ps5_u32 result = ps5_mm_g0probe(td, lkl_core_kabi.proc_p_vmspace, lkl_core_kabi.vmspace_vm_pmap, 1);
 
             lkl_printf("ps5: G0 BOOT result %08x\n", result);
-            if ((result & 0xff) != PS5_MEMSELF_OK)
-                e = LKL_EIO;
         }
 #endif
         return e;

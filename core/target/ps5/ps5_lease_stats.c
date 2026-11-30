@@ -33,6 +33,9 @@ extern int lkl_cpu_acct_longholds_snapshot(struct k_longholds *out);
 extern void lkl_target_spin_wait_stats(unsigned long long *, unsigned long long *, unsigned long long *);
 extern lkl_u64 lkl_core_lease_watchdog_trips(void);
 extern lkl_u64 lkl_thread_borrowed_schedule_refusals(void);
+extern int lkl_thread_borrowed_schedule_site(unsigned int cpu, unsigned int recent,
+                                              unsigned long *site, lkl_u64 *count,
+                                              int *pid, unsigned long *state);
 extern unsigned long long lkl_target_spin_wait_cycles(void);
 extern void lkl_cpu_wait_kind_snapshot(lkl_u64 n[2], lkl_u64 tsc[2]);
 extern int lkl_cpu_get(void);
@@ -93,6 +96,15 @@ static void lease_token_stats(void)
             lkl_printf("ps5: lease: cpu=%u owner=%llx st=%d held_ms=%llu pid=%d handoffs=%llu sleepers=%llu irq=%x\n",
                        cpu, LU(p.owner), lkl_host_thread_runstate((void *)(unsigned long)p.owner), LU(p.held_ms),
                        (int)p.cur_pid, LU(p.handoffs), LU(p.sleepers), p.irq_flags);
+        for (unsigned recent = 0; recent < 4; recent++) {
+            unsigned long site, state;
+            lkl_u64 count;
+            int pid;
+
+            if (lkl_thread_borrowed_schedule_site(cpu, recent, &site, &count, &pid, &state))
+                lkl_printf("ps5: lease: refused cpu=%u recent=%u site=%llx count=%llu pid=%d state=%lx\n",
+                           cpu, recent, LU(site - (unsigned long)&lkl_cpu_get), LU(count), pid, state);
+        }
     }
 }
 #endif
