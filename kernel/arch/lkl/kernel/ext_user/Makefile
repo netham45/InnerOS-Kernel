@@ -81,12 +81,18 @@ $(obj)/syscall_table_32.h: $(syscall32) $(syscalltbl) FORCE
 $(obj)/ia32.o: $(obj)/syscall_table_32.h
 targets += syscall_table_32.h
 
-targets += vdso32.o vdso32.lds vdso32.so.dbg vdso32.so vdso-image-32.c
+targets += vdso32.o vdso32-clock.o vdso32.lds vdso32.so.dbg vdso32.so vdso-image-32.c
 CPPFLAGS_vdso32.lds += -P -C
 AFLAGS_vdso32.o += -m32
+$(obj)/vdso32-clock.o: KBUILD_CFLAGS := \
+	$(filter-out -m64 -mcmodel=% $(CC_FLAGS_LTO) $(CC_FLAGS_CFI) \
+	$(RANDSTRUCT_CFLAGS) $(GCC_PLUGINS_CFLAGS),$(KBUILD_CFLAGS)) \
+	-m32 -msoft-float -mregparm=0 -fPIC -O2 -fno-stack-protector \
+	-DDISABLE_BRANCH_PROFILING -DBUILD_VDSO -DBUILD_VDSO32 -DBUILD_VDSO32_64
+CFLAGS_REMOVE_vdso32-clock.o = -pg
 VDSO_LDFLAGS_vdso32.lds = -m elf_i386 -soname linux-gate.so.1 \
 	--no-undefined -z max-page-size=4096
-$(obj)/vdso32.so.dbg: $(obj)/vdso32.lds $(obj)/vdso32.o FORCE
+$(obj)/vdso32.so.dbg: $(obj)/vdso32.lds $(obj)/vdso32.o $(obj)/vdso32-clock.o FORCE
 	$(call if_changed,lkl_vdso)
 $(obj)/vdso32.so: OBJCOPYFLAGS := -S
 $(obj)/vdso32.so: $(obj)/vdso32.so.dbg FORCE

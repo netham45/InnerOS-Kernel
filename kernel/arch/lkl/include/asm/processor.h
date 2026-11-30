@@ -2,6 +2,9 @@
 #define _ASM_LKL_PROCESSOR_H
 
 #include <asm/ext_user.h>
+#ifdef CONFIG_LKL_SMP
+#include <uapi/asm/host_ops.h>
+#endif
 
 struct mm_struct;
 #include <asm/ptrace.h>
@@ -136,6 +139,11 @@ struct thread_struct {
 	atomic64_t pending_user_ns;
 	atomic64_t pending_kernel_ns;
 	bool ext_direct_blocked;	/* protected by pi_lock */
+	/* Linux publishes requested under rq/pi_lock; native thread locking
+	 * serializes applied across direct wake and user-return. */
+	struct lkl_host_priority host_priority;
+	void *host_priority_handle;
+	u64 host_priority_generation;
 	struct lkl_uaccess_cache {
 		struct mm_struct *mm;
 		struct page *page;
@@ -159,6 +167,13 @@ struct thread_struct {
 };
 
 #define INIT_THREAD { }
+#ifdef CONFIG_LKL_SMP
+void lkl_sched_host_priority_changed(struct task_struct *p);
+void lkl_sched_host_priority_apply(struct task_struct *p);
+void lkl_sched_host_priority_init(struct task_struct *p);
+int lkl_sched_host_priority_alloc(struct task_struct *p);
+void lkl_sched_host_priority_free(struct task_struct *p);
+#endif
 
 #define task_pt_regs(tsk) (&(tsk)->thread.regs)
 

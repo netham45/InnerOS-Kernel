@@ -431,9 +431,7 @@ int lkl_ext_user_begin_cpu_held(struct lkl_external_task *handle)
 #ifdef CONFIG_LKL_SMP
 		if (user_ns)
 			atomic64_add(user_ns, &task->thread.pending_user_ns);
-		if (lkl_cpu_timers_armed(task) ||
-		    atomic64_read(&task->thread.pending_user_ns) +
-		    atomic64_read(&task->thread.pending_kernel_ns) >= NSEC_PER_MSEC)
+		if (lkl_native_time_due(task))
 			lkl_flush_native_time(task);
 #else
 

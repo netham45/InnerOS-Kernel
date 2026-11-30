@@ -32,6 +32,23 @@
 
 /* futex (202): FUTEX_WAKE_PRIVATE (0x81) and FUTEX_WAKE_BITSET_PRIVATE (0x8a) with no waiter in the futex's hash bucket (the third opt-in table: LKL_BOOT_F_FASTFUTEX). */
 #define LKL_NR_FUTEX        202
+/* Linux i386 syscall table numbers (also used by ELF64 int80 callers). */
+#define LKL_IA32_NR_TIME 13
+#define LKL_IA32_NR_GETPID 20
+#define LKL_IA32_NR_GETPPID 64
+#define LKL_IA32_NR_GETTIMEOFDAY 78
+/* Legacy 16-bit UID/GID calls stay in Linux for its overflow-ID conversion. */
+#define LKL_IA32_NR_GETUID 199
+#define LKL_IA32_NR_GETGID 200
+#define LKL_IA32_NR_GETEUID 201
+#define LKL_IA32_NR_GETEGID 202
+#define LKL_IA32_NR_GETTID 224
+#define LKL_IA32_NR_FUTEX 240
+#define LKL_IA32_NR_CLOCK_GETTIME 265
+#define LKL_IA32_NR_CLOCK_GETRES 266
+#define LKL_IA32_NR_GETCPU 318
+#define LKL_IA32_NR_CLOCK_GETTIME64 403
+#define LKL_IA32_NR_CLOCK_GETRES64 406
 
 /* vec_fast_try() results. */
 #define VF_NORMAL 0     /* not served: run the ordinary Linux entry (the trapframe and registers are untouched) */
@@ -39,6 +56,7 @@
 #define VF_DEAD   2     /* a core fault inside the fast frame: the core is DEAD, the caller leaves the thread (leave_dead) */
 
 int  vec_fast_try(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs);
+int  vec_fast_try_ia32(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs);
 
 /* Refuse new fast attempts before HALT/DEAD. The bounded quiesce only
  * disables Linux-side knobs when every attempt has left; a timeout keeps
@@ -46,6 +64,7 @@ int  vec_fast_try(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs);
 void lkl_vec_fast_enable(void);
 void lkl_vec_fastident_enable(void);
 void lkl_vec_fastfutex_enable(void);
+int  lkl_external_futex_fast_supported(void);   /* build-time capability; callable before Linux startup */
 int lkl_vec_fast_quiesce(lkl_u32 timeout_ms);
 int lkl_vec_fast_drained(void);
 int  lkl_vec_fast_enabled(void);        /* 1 between enable and quiesce */

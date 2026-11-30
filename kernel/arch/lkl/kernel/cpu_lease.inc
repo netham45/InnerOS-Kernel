@@ -245,7 +245,7 @@ out:
 	return ret;
 }
 
-void lkl_cpu_change_owner(lkl_thread_t owner)
+void lkl_cpu_switch_owner(lkl_thread_t owner, bool carrier)
 {
 	struct lkl_cpu *cpu = lkl_cpu_this();
 
@@ -260,7 +260,7 @@ void lkl_cpu_change_owner(lkl_thread_t owner)
 	 * round trip per switch (F191/F192: "__switch_to glue" 13.6 us per jump
 	 * bind).
 	 */
-	if (cpu->count == 1 && READ_ONCE(cpu->owner) &&
+	if (!carrier && cpu->count == 1 && READ_ONCE(cpu->owner) &&
 	    lkl_ops->thread_equal(READ_ONCE(cpu->owner), owner))
 		return;
 #endif
@@ -275,11 +275,18 @@ void lkl_cpu_change_owner(lkl_thread_t owner)
 	cpu->profile_index = lkl_cpu_profile_slot(cpu);
 	cpu->hold_start_ns = lkl_ops->time();
 #endif
+	if (carrier)
+		__atomic_fetch_or(&cpu->carrier_wake, LKL_IDLE_NOMINATED,
+				  __ATOMIC_RELEASE);
 	WRITE_ONCE(cpu->owner, owner);
 	LKL_CPU_TRACE(cpu, 3, owner);
 	lkl_ops->mutex_unlock(cpu_lock);
 }
 
+void lkl_cpu_change_owner(lkl_thread_t owner)
+{
+	lkl_cpu_switch_owner(owner, false);
+}
 
 static void lkl_cpu_acquire_cancel(void);
 
@@ -616,22 +623,39 @@ static bool lkl_cpu_finish_shutdown(void)
 	return true;
 }
 
-/*
- * A kick may race the last put: the kicker orders its event store before
- * checking owner; the releasing holder orders owner=0 before checking
- * events. At least one sees the other's store. The CAS gives exactly one
- * poster per idle wait, even when both sides see it.
+/* Each wake reason joins the existing credit or owns exactly one physical
+ * post, including when that post is delayed or its grant isn't acknowledged.
+ */
+static void lkl_cpu_carrier_post(struct lkl_cpu *cpu, struct lkl_sem *sem,
+				 unsigned int reason)
+{
+	unsigned int old = READ_ONCE(cpu->carrier_wake);
+
+	do {
+		if ((old & LKL_IDLE_CANCELLED) ||
+		    (!reason && (!(old & LKL_IDLE_WAITING) ||
+				 (old & LKL_IDLE_CREDIT))))
+			return;
+	} while (!try_cmpxchg(&cpu->carrier_wake, &old,
+			      old | LKL_IDLE_CREDIT | reason));
+	if (!(old & LKL_IDLE_CREDIT))
+		lkl_ops->sem_up(sem);
+}
+
+/* Event publication and owner clear are ordered against one another. A
+ * producer can reserve a kick only while the carrier has armed its wait.
  */
 static void lkl_cpu_maybe_wake_idle(struct lkl_cpu *cpu)
 {
-	if (!cpu_online(cpu->id))
+	struct task_struct *task;
+
+	if (!cpu_online(cpu->id) || !READ_ONCE(cpu->events) ||
+	    READ_ONCE(cpu->owner) || READ_ONCE(cpu->handoffs) ||
+	    READ_ONCE(cpu->target_handoff))
 		return;
-	if (READ_ONCE(cpu->events) && !READ_ONCE(cpu->owner) &&
-	    !READ_ONCE(cpu->handoffs) && !READ_ONCE(cpu->target_handoff) &&
-	    READ_ONCE(cpu->idle_state) == LKL_IDLE_WAITING &&
-	    cmpxchg(&cpu->idle_state, LKL_IDLE_WAITING,
-		    LKL_IDLE_NOTIFIED) == LKL_IDLE_WAITING)
-		lkl_cpu_wake_idle_host(cpu->id);
+	task = smp_load_acquire(&cpu->idle_host);
+	if (task)
+		lkl_cpu_carrier_post(cpu, task_thread_info(task)->sched_sem, 0);
 }
 
 static void lkl_cpu_drain(struct lkl_cpu *cpu)
@@ -657,7 +681,7 @@ static void lkl_cpu_release_locked(struct lkl_cpu *cpu)
 		 */
 		if (!cpu->idle_host ||
 		    lkl_sched_token_current(cpu->id) != cpu->idle_host ||
-		    READ_ONCE(cpu->idle_state) == LKL_IDLE_RUNNING)
+		    !(READ_ONCE(cpu->carrier_wake) & LKL_IDLE_WAITING))
 			LKL_CPU_PROTOCOL_BUG_LOCKED("free token without idle carrier\n");
 
 		/* A reserved token must be honoured, so reserve only if the

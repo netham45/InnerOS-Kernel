@@ -13,6 +13,47 @@
 #define VDSO_HAS_TIME 1
 #define VDSO_HAS_CLOCK_GETRES 1
 
+#ifdef BUILD_VDSO32
+static __always_inline long lkl_vdso_int80(unsigned long nr,
+					    unsigned long arg0, void *arg1)
+{
+	long ret;
+
+	asm volatile("int $0x80" : "=a" (ret)
+		     : "0" (nr), "b" (arg0), "c" (arg1) : "memory", "cc");
+	return ret;
+}
+
+static __always_inline long
+clock_gettime_fallback(clockid_t clock, struct __kernel_timespec *ts)
+{
+	return lkl_vdso_int80(403, clock, ts);
+}
+
+static __always_inline long
+clock_gettime32_fallback(clockid_t clock, struct old_timespec32 *ts)
+{
+	return lkl_vdso_int80(265, clock, ts);
+}
+
+static __always_inline long
+gettimeofday_fallback(struct __kernel_old_timeval *tv, struct timezone *tz)
+{
+	return lkl_vdso_int80(78, (unsigned long)tv, tz);
+}
+
+static __always_inline long
+clock_getres_fallback(clockid_t clock, struct __kernel_timespec *ts)
+{
+	return lkl_vdso_int80(406, clock, ts);
+}
+
+static __always_inline long
+clock_getres32_fallback(clockid_t clock, struct old_timespec32 *ts)
+{
+	return lkl_vdso_int80(266, clock, ts);
+}
+#else
 static __always_inline long
 clock_gettime_fallback(clockid_t clock, struct __kernel_timespec *ts)
 {
@@ -45,6 +86,7 @@ clock_getres_fallback(clockid_t clock, struct __kernel_timespec *ts)
 		     "rcx", "r11", "memory");
 	return ret;
 }
+#endif
 
 #ifndef LKL_VDSO_RDTSC_HOOK
 static __always_inline u64 lkl_vdso_rdtsc(void)
@@ -58,6 +100,15 @@ static __always_inline u64 lkl_vdso_rdtsc(void)
 
 static __always_inline u64 lkl_vdso_mul_shift(u64 value, u32 mult, u32 shift)
 {
+#ifdef BUILD_VDSO32
+	/* i386 cannot use mulq. Carry the low product into the high product
+	 * before shifting, just as the 64-bit reader carries the full product. */
+	u64 lo = (u64)(u32)value * mult;
+	u64 hi = (value >> 32) * mult + (lo >> 32);
+	u64 low = (hi << 32) | (u32)lo;
+
+	return shift ? (low >> shift) | ((hi >> 32) << (64 - shift)) : low;
+#else
 	u64 low, high;
 
 	asm("mulq %3" : "=a" (low), "=d" (high) : "a" (value),
@@ -65,6 +116,7 @@ static __always_inline u64 lkl_vdso_mul_shift(u64 value, u32 mult, u32 shift)
 	if (!shift)
 		return low;
 	return (low >> shift) | (high << (64 - shift));
+#endif
 }
 
 static __always_inline u64

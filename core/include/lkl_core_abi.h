@@ -960,7 +960,9 @@ struct lkl_snap_core {
     /* The host clock (CLOCK_MONOTONIC nanoseconds) at which this BOOT's guest CLOCK_MONOTONIC / CLOCK_MONOTONIC_RAW / CLOCK_BOOTTIME read 0 (every BOOT starts the guest's clocks at zero).
      * A host stamp t on the host's CLOCK_MONOTONIC reads t - guest_clock_origin_ns on the guest's; 0 until the guest's clocksource is up (and in any state but RUNNING). */
     lkl_u64 guest_clock_origin_ns;
+    lkl_u64 vec_segemu_redirect_count, vec_segemu_redirect_cycles;
 };
+#define LKL_SNAP_CORE_REDIRECT_TIMING 1 /* accepted Wine far-jump / iretq count and decoded-service TSC cycles */
 #define LKL_SNAP_CORE_CLOCK_ORIGIN 1 /* struct lkl_snap_core.guest_clock_origin_ns exists (appended) */
 #define LKL_SNAP_CORE_MM_SHORTAGE 1  /* struct lkl_snap_core.mm_map_shortage/mm_backoff_naps exist (appended) */
 #define LKL_SNAP_CORE_TEST_START_ERROR 1 /* TEST-only cold failure record in flags; PROD stays zero */

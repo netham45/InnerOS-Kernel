@@ -12,6 +12,7 @@
 #include <pthread.h>
 #include <time.h>
 #include <unistd.h>
+#include "ext_user_if.h"
 #include "mock_bsd.h"
 #include "lkl_host.h"
 #include "vec_internal.h"
@@ -68,6 +69,7 @@ static struct {
     int futex_knob;                 /* last lkl_external_futex_fast_enable() argument, -1 = never called */
     int futex_knob_alive_at_enable; /* lkl_vec_fastfutex_enabled() when the knob was switched on (must be 0: Linux side first) */
     int time_due;                   /* vec_user_time_due() */
+    int time_due_in_frame;
     int due_calls;
     struct lkl_ktask *kt;
     struct proc *proc;
@@ -144,6 +146,8 @@ int lkl_external_task_fast_futex_wake(void *task, unsigned long uaddr, uint64_t 
     W.futex_calls++;
     W.futex_uaddr = uaddr;
     W.futex_in_frame = W.in_frame;
+    if (W.time_due_in_frame)
+        W.time_due = 1;
     if (W.futex_rc == 0)
         *ret = W.futex_ret;
     return W.futex_rc;
@@ -250,12 +254,25 @@ static struct lkl_vec_regs mk(unsigned nr, uint64_t a0, uint64_t a1)
 }
 
 static uint64_t le64(const uint8_t *b) { uint64_t v = 0; int i; for (i = 7; i >= 0; i--) v = (v << 8) | b[i]; return v; }
+static uint32_t le32(const uint8_t *b)
+{ return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24); }
+
 
 static int try_(unsigned nr, uint64_t a0, uint64_t a1, struct lkl_vec_regs *out)
 {
     *out = mk(nr, a0, a1);
     return vec_fast_try(W.td, W.kt, out);
 }
+static int try_ia32(unsigned nr, uint64_t a0, uint64_t a1, struct lkl_vec_regs *out)
+{
+    *out = mk(nr, 0xbad0000, 0xbad0004);
+    out->orig_rax = LKL_NR_IA32_TAG | nr;
+    out->rax = out->orig_rax;
+    out->rbx = 0xfeed000000000000ull | a0;
+    out->rcx = 0xfeed000000000000ull | a1;
+    return vec_fast_try_ia32(W.td, W.kt, out);
+}
+
 
 /* a refusal must leave registers and user memory untouched */
 static void expect_refused(unsigned nr, uint64_t a0, uint64_t a1, int why_copyouts_ok)
@@ -326,6 +343,63 @@ static void test_served(void)
     g_vcpu_stub = 0; canon[0].cpu = 0;
     W.copyouts = 0;
     CHECK(try_(LKL_NR_GETCPU, 0, 0, &r) == VF_DONE && r.rax == 0 && W.copyouts == 0);
+    world_free();
+}
+
+static void test_ia32_time(void)
+{
+    struct lkl_vec_regs r, before;
+    struct fast_ts ts = {0};
+    lkl_s64 sec = 0, usec = 0;
+    lkl_s32 minw = 0, dst = 0;
+    lkl_u64 res = 0;
+
+    world_reset();
+    CHECK(fast_clock_gettime(canon, canon, 1, &ts) == 0);
+    CHECK(try_ia32(LKL_IA32_NR_CLOCK_GETTIME, 1, 0x7000100, &r) == VF_DONE);
+    CHECK(r.rax == 0 && r.orig_rax == (LKL_NR_IA32_TAG | LKL_IA32_NR_CLOCK_GETTIME));
+    CHECK(W.co_uaddr[0] == 0x7000100 && W.co_len[0] == 8 &&
+          (int32_t)le32(W.co_buf[0]) == ts.sec && (int32_t)le32(W.co_buf[0] + 4) == ts.nsec);
+    W.copyouts = 0;
+    CHECK(try_ia32(LKL_IA32_NR_CLOCK_GETTIME64, 1, 0x7000100, &r) == VF_DONE);
+    CHECK(W.copyouts == 1 && W.co_len[0] == 16 && (int64_t)le64(W.co_buf[0]) == ts.sec &&
+          (int64_t)le64(W.co_buf[0] + 8) == ts.nsec);
+    CHECK(fast_clock_getres(canon, canon, 10000000u, 1, &res) == 0);
+    W.copyouts = 0;
+    CHECK(try_ia32(LKL_IA32_NR_CLOCK_GETRES, 1, 0x7000200, &r) == VF_DONE);
+    CHECK(W.copyouts == 1 && W.co_len[0] == 8 && le32(W.co_buf[0]) == 0 && le32(W.co_buf[0] + 4) == res);
+    W.copyouts = 0;
+    CHECK(try_ia32(LKL_IA32_NR_CLOCK_GETRES64, 1, 0x7000200, &r) == VF_DONE);
+    CHECK(W.copyouts == 1 && W.co_len[0] == 16 && le64(W.co_buf[0]) == 0 && le64(W.co_buf[0] + 8) == res);
+    CHECK(fast_gettimeofday(canon, canon, 1, 1, &sec, &usec, &minw, &dst) == 0);
+    W.copyouts = 0;
+    CHECK(try_ia32(LKL_IA32_NR_GETTIMEOFDAY, 0x7000300, 0x7000400, &r) == VF_DONE);
+    CHECK(W.copyouts == 2 && W.co_len[0] == 8 && W.co_len[1] == 8 &&
+          (int32_t)le32(W.co_buf[0]) == sec && le32(W.co_buf[0] + 4) == usec &&
+          (int32_t)le32(W.co_buf[1]) == minw && (int32_t)le32(W.co_buf[1] + 4) == dst);
+    W.copyouts = 0;
+    CHECK(try_ia32(LKL_IA32_NR_TIME, 0x7000500, 0, &r) == VF_DONE);
+    CHECK(r.rax == (uint64_t)fast_time(canon, canon) && W.copyouts == 1 && W.co_len[0] == 4 &&
+          le32(W.co_buf[0]) == r.rax);
+    W.copyouts = 0;
+    CHECK(try_ia32(LKL_IA32_NR_GETCPU, 0x7000600, 0x7000700, &r) == VF_DONE);
+    CHECK(W.copyouts == 2 && W.co_len[0] == 4 && W.co_len[1] == 4);
+    before = mk(999, 0xbad0000, 0xbad0004);
+    before.orig_rax = LKL_NR_IA32_TAG | 999; before.rax = before.orig_rax;
+    before.rbx = 0xfeed000000000001ull; before.rcx = 0xfeed000000000002ull;
+    r = before;
+    CHECK(vec_fast_try_ia32(W.td, W.kt, &r) == VF_NORMAL && memcmp(&r, &before, sizeof(r)) == 0);
+    canon[0].basetime[LKL_CLOCK_MONOTONIC].sec = 0x80000010ull;
+    before = mk(LKL_IA32_NR_CLOCK_GETTIME, 0xbad0000, 0xbad0004);
+    before.orig_rax = LKL_NR_IA32_TAG | LKL_IA32_NR_CLOCK_GETTIME;
+    before.rax = before.orig_rax;
+    before.rbx = 1; before.rcx = 0x7000100;
+    r = before;
+    W.copyouts = 0;
+    CHECK(vec_fast_try_ia32(W.td, W.kt, &r) == VF_NORMAL &&
+          memcmp(&r, &before, sizeof(r)) == 0 && W.copyouts == 0);
+    CHECK(try_ia32(LKL_IA32_NR_CLOCK_GETTIME64, 1, 0x7000100, &r) == VF_DONE &&
+          W.co_len[0] == 16 && le64(W.co_buf[0]) >= 0x80000010ull);
     world_free();
 }
 
@@ -537,6 +611,23 @@ static void test_ident_served(void)
     }
     world_free();
 }
+static void test_ia32_ident(void)
+{
+    static const unsigned ia32_nr[] = {20, 224, 64, 199, 201, 200, 202};
+    struct lkl_vec_regs r;
+    int i;
+
+    ident_world();
+    for (i = 0; i < LKL_FAST_IDENT_CALLS; i++) {
+        W.ident_ret = 200 + i;
+        CHECK(try_ia32(ia32_nr[i], 0, 0, &r) == VF_DONE);
+        CHECK(r.rax == 200 + (unsigned)i && W.ident_nr == ident_nr[i] &&
+              r.orig_rax == (LKL_NR_IA32_TAG | ia32_nr[i]));
+    }
+    CHECK(try_ia32(24, 0, 0, &r) == VF_NORMAL); /* getuid16 has different overflow semantics */
+    world_free();
+}
+
 
 static void test_ident_tables_independent(void)
 {
@@ -698,12 +789,35 @@ static void test_futex_served(void)
     CHECK(memcmp(&r, &before, sizeof(r)) == 0);                          /* only rax changes */
     CHECK(W.futex_calls == 1 && W.futex_uaddr == 0x7f0012345670ul && W.futex_in_frame == 1);
     CHECK(W.copyouts == 0 && W.notes == 0 && W.bind_calls == 0 && W.recheck_calls == 0 && W.ident_calls == 0);
-    r = futex_regs(0x7f0012345674ull, OP_WAKE_BITSET_PRIVATE, 0xffffffffull);   /* a bitset with bits set */
+    r = futex_regs(0x7f0012345674ull, OP_WAKE_BITSET_PRIVATE, 0x80000000ull);
+    r.rdx = 0; r.r10 = (uint64_t)-1; r.r8 = (uint64_t)-1;
     CHECK(vec_fast_try(W.td, W.kt, &r) == VF_DONE && r.rax == 0 && W.futex_uaddr == 0x7f0012345674ul);
     r = futex_regs(0x7f0012345678ull, OP_WAKE_BITSET_PRIVATE, 0xdeadbeef00000001ull);   /* the bitset is the low 32 bits of the argument */
+    r.rdx = (uint64_t)-1;
+    CHECK(vec_fast_try(W.td, W.kt, &r) == VF_DONE && r.rax == 0);
+    r = futex_regs(0x7f001234567cull, OP_WAKE_BITSET_PRIVATE, 0xffffffffull);
     CHECK(vec_fast_try(W.td, W.kt, &r) == VF_DONE && r.rax == 0);
     lkl_vec_fastfutex_stats_get(&st);
-    CHECK(st.hits - st0.hits == 3 && st.bitset_hits - st0.bitset_hits == 2 && st.attempts - st0.attempts == 3 && st.refused == st0.refused);
+    CHECK(st.hits - st0.hits == 4 && st.bitset_hits - st0.bitset_hits == 3 && st.attempts - st0.attempts == 4 && st.refused == st0.refused);
+    world_free();
+}
+
+static void test_ia32_futex(void)
+{
+    struct lkl_vec_regs r, before;
+
+    futex_world();
+    W.futex_ret = 0;
+    CHECK(try_ia32(LKL_IA32_NR_FUTEX, 0x712340, OP_WAKE_PRIVATE, &r) == VF_DONE);
+    CHECK(r.rax == 0 && W.futex_uaddr == 0x712340);
+    r = mk(LKL_IA32_NR_FUTEX, 0xbad0000, 0xbad0004);
+    r.rbx = 0xfeed000000712344ull; r.rcx = 0xfeed00000000008aull; r.rbp = 0xabcd000080000000ull;
+    r.orig_rax = LKL_NR_IA32_TAG | LKL_IA32_NR_FUTEX;
+    before = r;
+    CHECK(vec_fast_try_ia32(W.td, W.kt, &r) == VF_DONE && r.rax == 0 && W.futex_uaddr == 0x712344);
+    r = before; r.rbp = 0;
+    before = r;
+    CHECK(vec_fast_try_ia32(W.td, W.kt, &r) == VF_NORMAL && memcmp(&r, &before, sizeof(r)) == 0);
     world_free();
 }
 
@@ -820,6 +934,8 @@ static void test_futex_kernel_refusals(void)
     W.kick_in_compute = 0; __atomic_store_n(&W.kt->kick_pending, 0, __ATOMIC_SEQ_CST);
     W.signal_in_compute = 1; futex_refused(q, 1);
     W.signal_in_compute = 0; W.proc->p_siglist[0] = 0;
+    W.time_due_in_frame = 1; futex_refused(q, 1);
+    W.time_due_in_frame = W.time_due = 0;
     /* the frame ends DEAD: the caller leaves the thread; EXIT: ordinary path */
     W.frame_result = LKL_HOST_ENTRY_DEAD; r = q; CHECK(vec_fast_try(W.td, W.kt, &r) == VF_DEAD && r.rax == LKL_NR_FUTEX);
     W.frame_result = LKL_HOST_ENTRY_EXIT; futex_refused(q, 1);
@@ -856,6 +972,7 @@ int main(void)
     lkl_core_imports.pause_sbt = (int (*)(const char *, lki_sbt, lki_sbt, int))mock_pause;
     fast_test_tsc = fake_tsc;
     test_served();
+    test_ia32_time();
     test_time_namespace();
     test_gates();
     test_compute_refusals();
@@ -863,11 +980,13 @@ int main(void)
     test_stats();
     test_quiesce_waits();
     test_ident_served();
+    test_ia32_ident();
     test_ident_tables_independent();
     test_ident_gates();
     test_ident_kernel_refusals();
     test_ident_quiesce();
     test_futex_served();
+    test_ia32_futex();
     test_futex_ops();
     test_futex_tables_independent();
     test_futex_gates();

@@ -1,31 +1,24 @@
 /*
  * host_tls.c - per-thread records and the tls_* host ops.
  *
- * The general-purpose records remain in an insert-only td-keyed hash: DEAD
- * walks them and released records are recycled. SMP's current accessor uses
- * a separate, four-level direct radix map of native thread addresses instead.
- * Its fixed-depth lookup never hashes, scans a bucket or acquires a lock.
- *
- * Records and radix nodes stay allocated until quiescence. A record is
- * claimed only by its native owner; a released record clears its slot before
- * clearing td, so it cannot be recycled under an old current-slot lookup.
+ * These records stay allocated until host quiescence. DEAD walks the
+ * td-keyed hash; a stopped thread's record can be recycled after its last
+ * LKL action. The native current lookup bypasses the hash entirely.
  */
 #include "host_internal.h"
 
 #define REC_BUCKETS 256u
 
 static struct host_rec *rec_tab[REC_BUCKETS];
-#ifdef LKL_SMP
+#if defined(LKL_SMP) && defined(LKL_CURRENT_DIAG) && LKL_CURRENT_DIAG
 /*
  * The supported amd64 FreeBSD 11/14 and PS5 native thread pointers are
  * canonical 48-bit addresses. All 48 address bits are indexed, including
  * the low bits (no assumption about struct thread alignment). Each level
  * consumes 12 bits; nodes are published once and freed only at host fini.
- * This uses no native struct thread field: td_emuldata belongs to the
- * endpoint ABI, and arbitrary kthreads/control threads do not own it.
  */
-#define SLOT_BITS LKL_SMP_SLOT_BITS
-#define SLOT_WIDTH LKL_SMP_SLOT_WIDTH
+#define SLOT_BITS 12U
+#define SLOT_WIDTH (1U << SLOT_BITS)
 #define SLOT_INDEX(address, shift) (((address) >> (shift)) & (SLOT_WIDTH - 1))
 struct slot_node {
     void *entry[SLOT_WIDTH];
@@ -33,7 +26,7 @@ struct slot_node {
 static struct slot_node cur_slot_root;
 
 /* Only three dependent node loads; the leaf holds a stable current slot. */
-static __attribute__((always_inline)) inline void ***
+static inline struct lkl_td_rec **
 cur_slot_lookup(void *td)
 {
     unsigned long address = (unsigned long)td;
@@ -51,11 +44,11 @@ cur_slot_lookup(void *td)
                            __ATOMIC_ACQUIRE);
     if (node == NULL)
         return NULL;
-    return (void ***)&node->entry[SLOT_INDEX(address, 0)];
+    return (struct lkl_td_rec **)&node->entry[SLOT_INDEX(address, 0)];
 }
 
 /* Slow first use: publish each missing node once, never reclaim until fini. */
-static void ***
+static struct lkl_td_rec **
 cur_slot_acquire(void *td)
 {
     unsigned long address = (unsigned long)td;
@@ -81,7 +74,7 @@ cur_slot_acquire(void *td)
         }
         node = child;
     }
-    return (void ***)&node->entry[SLOT_INDEX(address, 0)];
+    return (struct lkl_td_rec **)&node->entry[SLOT_INDEX(address, 0)];
 }
 
 static void
@@ -134,17 +127,11 @@ host_rec_find(void *td)
     return rec_find_bucket(td, rec_hash(td));
 }
 
-#ifdef LKL_SMP
-void *const *
-host_op_thread_cur_root(void)
+#if defined(LKL_SMP) && defined(LKL_CURRENT_DIAG) && LKL_CURRENT_DIAG
+struct lkl_td_rec *
+host_op_thread_cur_record(void)
 {
-    return cur_slot_root.entry;
-}
-
-void **
-host_op_thread_cur_slot(void)
-{
-    void ***leaf = cur_slot_lookup(host_curthread());
+    struct lkl_td_rec **leaf = cur_slot_lookup(host_curthread());
 
     return leaf ? __atomic_load_n(leaf, __ATOMIC_ACQUIRE) : NULL;
 }
@@ -156,14 +143,14 @@ host_rec_acquire(void *td)
     unsigned int h = rec_hash(td);
     struct host_rec *r, *head;
     void *none;
-#ifdef LKL_SMP
-    void ***slot;
+#if defined(LKL_SMP) && defined(LKL_CURRENT_DIAG) && LKL_CURRENT_DIAG
+    struct lkl_td_rec **slot;
 #endif
 
     r = host_rec_find(td);
     if (r != NULL)
         return r;
-#ifdef LKL_SMP
+#if defined(LKL_SMP) && defined(LKL_CURRENT_DIAG) && LKL_CURRENT_DIAG
     slot = cur_slot_acquire(td);
     if (slot == NULL)
         return NULL;
@@ -172,8 +159,8 @@ host_rec_acquire(void *td)
         none = NULL;
         if (__atomic_compare_exchange_n(&r->td, &none, td, 0, __ATOMIC_SEQ_CST,
                                         __ATOMIC_SEQ_CST)) {
-#ifdef LKL_SMP
-            __atomic_store_n(slot, &r->linux_current, __ATOMIC_RELEASE);
+#if defined(LKL_SMP) && defined(LKL_CURRENT_DIAG) && LKL_CURRENT_DIAG
+            r->current_leaf = slot;
 #endif
             return r;
         }
@@ -187,8 +174,8 @@ host_rec_acquire(void *td)
         r->next = head;
     } while (!__atomic_compare_exchange_n(&rec_tab[h], &head, r, 0,
                                           __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
-#ifdef LKL_SMP
-    __atomic_store_n(slot, &r->linux_current, __ATOMIC_RELEASE);
+#if defined(LKL_SMP) && defined(LKL_CURRENT_DIAG) && LKL_CURRENT_DIAG
+    r->current_leaf = slot;
 #endif
     return r;
 }
@@ -199,6 +186,35 @@ host_rec_self(void)
     return host_rec_acquire(host_curthread());
 }
 
+#if HOST_CURRENT_PS5_DIAG
+void
+host_current_audit(void *td, struct lkl_td_rec *expected,
+                   const char *stage, int allow_empty)
+{
+    extern int lkl_printf(const char *, ...);
+    void *observed = __atomic_load_n(host_td_emuldata(td), __ATOMIC_RELAXED);
+
+    if (observed != expected && (observed != NULL || !allow_empty))
+        lkl_printf("ps5: native current %s td=%p emuldata=%p expected=%p\n",
+                   stage, td, observed, (void *)expected);
+}
+#endif
+
+#ifdef LKL_SMP
+int
+lkl_host_endpoint_current(struct lkl_td_rec *rec)
+{
+    struct host_rec *r = host_rec_self();
+
+    if (r == NULL)
+        return LKL_ENOMEM;
+    host_current_audit(r->td, rec, "endpoint-bind", 0);
+    r->endpoint_current = rec;
+    host_current_shadow_set(r, rec);
+    return 0;
+}
+#endif
+
 void
 host_rec_release(struct host_rec *r)
 {
@@ -208,8 +224,12 @@ host_rec_release(struct host_rec *r)
         __atomic_store_n(&r->tls[i], (void *)0, __ATOMIC_RELAXED);
     r->entry = NULL;
 #ifdef LKL_SMP
-    r->linux_current = NULL;
-    __atomic_store_n(cur_slot_lookup(r->td), (void **)0, __ATOMIC_RELEASE);
+    r->current.ti = NULL;
+    r->endpoint_current = NULL;
+#if defined(LKL_CURRENT_DIAG) && LKL_CURRENT_DIAG
+    r->current.lookups = 0;
+    host_current_shadow_set(r, NULL);
+#endif
 #endif
     r->unwind_inhibit = 0;              /* a record is reused by a later thread (same td, or the first free one): no inhibit/budget of the previous owner */
     H_STORE(&r->ctl_budget_ms, 0);
@@ -238,7 +258,7 @@ host_rec_free_all(void)
     unsigned int i;
     struct host_rec *r, *next;
 
-#ifdef LKL_SMP
+#if defined(LKL_SMP) && defined(LKL_CURRENT_DIAG) && LKL_CURRENT_DIAG
     cur_slot_free(&cur_slot_root, 3);
     for (i = 0; i < SLOT_WIDTH; i++)
         cur_slot_root.entry[i] = NULL;
@@ -286,10 +306,31 @@ void
 lkl_host_thread_forget(void)
 {
     struct host_rec *r = host_cold() ? NULL : host_rec_find(host_curthread());
+#ifdef LKL_SMP
+    struct lkl_td_rec *rec;
+    void **field, *saved;
+#endif
 
     if (r == NULL)
         return;
+#ifdef LKL_SMP
+    /* A binding destructor may enter Linux. Borrow a record when the
+     * caller's native field does not already hold our record. */
+    rec = r->endpoint_current ? r->endpoint_current : &r->current;
+    field = host_td_emuldata(r->td);
+    saved = *field;
+    if (r->endpoint_current)
+        host_current_audit(r->td, rec, "endpoint-exit", 0);
+    if (saved != rec)
+        *field = rec;
+    host_current_shadow_set(r, rec);
+#endif
     host_tls_thread_exit(r);
+#ifdef LKL_SMP
+    rec->ti = NULL;
+    if (saved != rec)
+        *field = saved;
+#endif
     host_rec_release(r);
 }
 

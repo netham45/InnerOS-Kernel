@@ -159,6 +159,7 @@ struct fast_ctx {
     void *task;
     u32 nr;
     u64 a0, a1;
+    int ia32, time64;           /* i386 wire layout; time64 selects the 16-byte timespec */
     u32 cpu;                    /* getcpu: the caller's virtual CPU (read natively, before the kernel frame) */
     int why;                    /* 0 = answered; otherwise the refusal class */
     lkl_s64 ret;
@@ -207,15 +208,25 @@ fast_frame(void *arg)
         if (c->a1 == 0) { c->why = WHY_ARGS; return; }
         if (fast_clock_gettime(b.vd, b.real, (lkl_s32)c->a0, &ts) != 0)
             return;
-        c->out[0].uptr = c->a1; c->out[0].len = 16;
-        put64(c->out[0].buf, (lkl_u64)ts.sec); put64(c->out[0].buf + 8, (lkl_u64)ts.nsec);
+        if (c->ia32 && !c->time64 && ts.sec != (lkl_s32)ts.sec)
+            return;
+        c->out[0].uptr = c->a1; c->out[0].len = c->ia32 && !c->time64 ? 8 : 16;
+        if (c->out[0].len == 8) {
+            put32(c->out[0].buf, (lkl_u32)ts.sec); put32(c->out[0].buf + 4, (lkl_u32)ts.nsec);
+        } else {
+            put64(c->out[0].buf, (lkl_u64)ts.sec); put64(c->out[0].buf + 8, (lkl_u64)ts.nsec);
+        }
         break;
     case LKL_NR_CLOCK_GETRES:
         if (fast_clock_getres(b.vd, b.real, b.low_res_nsec, (lkl_s32)c->a0, &res) != 0)
             return;
-        if (c->a1 != 0) {                       /* a NULL result pointer is valid: only the clock id is checked */
-            c->out[0].uptr = c->a1; c->out[0].len = 16;
-            put64(c->out[0].buf, 0); put64(c->out[0].buf + 8, res);
+        if (c->a1 != 0) {
+            c->out[0].uptr = c->a1; c->out[0].len = c->ia32 && !c->time64 ? 8 : 16;
+            if (c->out[0].len == 8) {
+                put32(c->out[0].buf, 0); put32(c->out[0].buf + 4, (lkl_u32)res);
+            } else {
+                put64(c->out[0].buf, 0); put64(c->out[0].buf + 8, res);
+            }
         }
         break;
     case LKL_NR_GETTIMEOFDAY:
@@ -224,8 +235,14 @@ fast_frame(void *arg)
         if (fast_gettimeofday(b.vd, b.real, c->a0 != 0, c->a1 != 0, &sec, &usec, &minw, &dst) != 0)
             return;
         if (c->a0 != 0) {
-            c->out[0].uptr = c->a0; c->out[0].len = 16;
-            put64(c->out[0].buf, (lkl_u64)sec); put64(c->out[0].buf + 8, (lkl_u64)usec);
+            if (c->ia32 && sec != (lkl_s32)sec)
+                return;
+            c->out[0].uptr = c->a0; c->out[0].len = c->ia32 ? 8 : 16;
+            if (c->ia32) {
+                put32(c->out[0].buf, (lkl_u32)sec); put32(c->out[0].buf + 4, (lkl_u32)usec);
+            } else {
+                put64(c->out[0].buf, (lkl_u64)sec); put64(c->out[0].buf + 8, (lkl_u64)usec);
+            }
         }
         if (c->a1 != 0) {
             c->out[1].uptr = c->a1; c->out[1].len = 8;
@@ -234,9 +251,14 @@ fast_frame(void *arg)
         break;
     case LKL_NR_TIME:
         c->ret = fast_time(b.vd, b.real);
+        if (c->ia32 && c->ret != (lkl_s32)c->ret)
+            return;
         if (c->a0 != 0) {
-            c->out[0].uptr = c->a0; c->out[0].len = 8;
-            put64(c->out[0].buf, (lkl_u64)c->ret);
+            c->out[0].uptr = c->a0; c->out[0].len = c->ia32 ? 4 : 8;
+            if (c->ia32)
+                put32(c->out[0].buf, (lkl_u32)c->ret);
+            else
+                put64(c->out[0].buf, (lkl_u64)c->ret);
         }
         break;
     case LKL_NR_GETCPU:
@@ -305,7 +327,7 @@ ident_frame(void *arg)
  * copyout and no user memory involved, so nothing between the kernel's recheck and the register write can fault.
  */
 static int
-fast_ident(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int ii)
+fast_ident(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int ii, u32 nr, int ia32)
 {
     struct lkl_host_entry e;
     struct ident_ctx c;
@@ -313,7 +335,7 @@ fast_ident(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int ii)
 
     if (ii < 0 || !(__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_IDENT))
         return VF_NORMAL;
-    if (regs->orig_rax >> 32)                   /* a 64-bit number that only truncates to ours */
+    if (!ia32 && regs->orig_rax >> 32)
         return VF_NORMAL;
     if (kt == NULL || kt->handle == NULL)
         return VF_NORMAL;
@@ -330,7 +352,7 @@ fast_ident(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int ii)
         return VF_NORMAL;
     }
     c.task = kt->handle;
-    c.nr = (u32)regs->orig_rax;
+    c.nr = nr;
     c.rc = FI_POLICY;
     c.ret = 0;
     r = lkl_host_entry_run(&e, ident_frame, &c);
@@ -382,17 +404,19 @@ futex_frame(void *arg)
  * waiter, any policy) is the ordinary entry's.  No user memory is touched; the structure of the attempt is the identity path's (inflight / quiet / entry frame / quiet again).
  */
 static int
-fast_futex(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs)
+fast_futex(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int ia32)
 {
     struct lkl_host_entry e;
     struct futex_ctx c;
     int r;
+    u64 op = ia32 ? (u32)regs->rcx : regs->rsi;
+    u32 bitset = ia32 ? (u32)regs->rbp : (u32)regs->r9;
 
     if (!(__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_FUTEX))
         return VF_NORMAL;
-    if (regs->orig_rax >> 32 || kt == NULL || kt->handle == NULL || kt->ia32_process)
+    if (kt == NULL || kt->handle == NULL || (!ia32 && (regs->orig_rax >> 32 || kt->ia32_process)))
         return VF_NORMAL;
-    if (!(regs->rsi == 0x81 || (regs->rsi == 0x8a && (regs->r9 & 0xffffffffu) != 0)))
+    if (!(op == 0x81 || (op == 0x8a && bitset != 0)))
         return VF_NORMAL;
     FFXS(attempts);
     __atomic_add_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
@@ -408,7 +432,7 @@ fast_futex(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs)
         return VF_NORMAL;
     }
     c.task = kt->handle;
-    c.uaddr = (unsigned long)regs->rdi;
+    c.uaddr = ia32 ? (unsigned long)(u32)regs->rbx : (unsigned long)regs->rdi;
     c.rc = FFX_POLICY;
     c.ret = 0;
     r = lkl_host_entry_run(&e, futex_frame, &c);
@@ -431,42 +455,50 @@ fast_futex(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs)
         FFXS(refused);
         return VF_NORMAL;
     }
+    if (vec_user_time_due(td, kt)) {
+        FFXS(refused);
+        FFXS(acct);
+        return VF_NORMAL;
+    }
     regs->rax = c.ret;
     FFXS(hits);
-    if (regs->rsi == 0x8a)
+    if (op == 0x8a)
         FFXS(bitset_hits);
     return VF_DONE;
 }
 
-int
-vec_fast_try(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs)
+static int
+fast_try_abi(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs,
+             u32 nr, int ia32, int time64)
 {
     struct lkl_host_entry e;
     struct fast_ctx c;
-    int idx = call_index((u32)regs->orig_rax), i, r;
+    int idx = call_index(nr), i, r;
 
     if (idx < 0) {
-        if ((u32)regs->orig_rax == LKL_NR_FUTEX)
-            return fast_futex(td, kt, regs);
-        return fast_ident(td, kt, regs, ident_index((u32)regs->orig_rax));
+        if (nr == LKL_NR_FUTEX)
+            return fast_futex(td, kt, regs, ia32);
+        return fast_ident(td, kt, regs, ident_index(nr), nr, ia32);
     }
     if (!(__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_TIME))
         return VF_NORMAL;
-    if (regs->orig_rax >> 32)                   /* a 64-bit number that only truncates to ours */
+    if (!ia32 && regs->orig_rax >> 32)
         return VF_NORMAL;
     if (kt == NULL || kt->handle == NULL)
         return VF_NORMAL;
     __atomic_add_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
-    if (!(__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_TIME) || !fast_quiet(td, kt)) {   /* Dekker with quiesce: alive is re-read after inflight */
+    if (!(__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_TIME) || !fast_quiet(td, kt)) {
         __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
         FST(refused);
         return VF_NORMAL;
     }
     c.task = kt->handle;
-    c.nr = (u32)regs->orig_rax;
-    c.a0 = regs->rdi;
-    c.a1 = regs->rsi;
-    c.cpu = c.nr == LKL_NR_GETCPU ? lkl_vec_host_vcpu(td) : 0;
+    c.nr = nr;
+    c.ia32 = ia32;
+    c.time64 = time64;
+    c.a0 = ia32 ? (u32)regs->rbx : regs->rdi;
+    c.a1 = ia32 ? (u32)regs->rcx : regs->rsi;
+    c.cpu = nr == LKL_NR_GETCPU ? lkl_vec_host_vcpu(td) : 0;
     c.why = WHY_COMPUTE;
     c.ret = 0;
     for (i = 0; i < 2; i++) {
@@ -474,7 +506,7 @@ vec_fast_try(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs)
         c.out[i].len = 0;
     }
     r = lkl_host_entry_run(&e, fast_frame, &c);
-    __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);    /* the kernel structures are not touched again */
+    __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
     if (r != LKL_HOST_ENTRY_NORMAL) {
         FST(refused);
         return r == LKL_HOST_ENTRY_DEAD ? VF_DEAD : VF_NORMAL;
@@ -485,7 +517,7 @@ vec_fast_try(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs)
             FST(refused_policy);
         return VF_NORMAL;
     }
-    if (!fast_quiet(td, kt)) {                  /* a kick / signal / kill arrived during the compute: the ordinary entry sees it first */
+    if (!fast_quiet(td, kt)) {
         FST(refused);
         return VF_NORMAL;
     }
@@ -501,4 +533,37 @@ vec_fast_try(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs)
     FST(hits);
     __atomic_add_fetch(&fst.per_call[idx], 1, __ATOMIC_RELAXED);
     return VF_DONE;
+}
+
+int
+vec_fast_try(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs)
+{
+    return fast_try_abi(td, kt, regs, (u32)regs->orig_rax, 0, 0);
+}
+
+int
+vec_fast_try_ia32(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs)
+{
+    u32 nr;
+    int time64 = 0;
+
+    switch ((u32)regs->orig_rax) {
+    case LKL_IA32_NR_CLOCK_GETTIME64: time64 = 1; /* fall through */
+    case LKL_IA32_NR_CLOCK_GETTIME: nr = LKL_NR_CLOCK_GETTIME; break;
+    case LKL_IA32_NR_CLOCK_GETRES64: time64 = 1; /* fall through */
+    case LKL_IA32_NR_CLOCK_GETRES: nr = LKL_NR_CLOCK_GETRES; break;
+    case LKL_IA32_NR_GETTIMEOFDAY: nr = LKL_NR_GETTIMEOFDAY; break;
+    case LKL_IA32_NR_TIME: nr = LKL_NR_TIME; break;
+    case LKL_IA32_NR_GETCPU: nr = LKL_NR_GETCPU; break;
+    case LKL_IA32_NR_GETPID: nr = LKL_NR_GETPID; break;
+    case LKL_IA32_NR_GETTID: nr = LKL_NR_GETTID; break;
+    case LKL_IA32_NR_GETPPID: nr = LKL_NR_GETPPID; break;
+    case LKL_IA32_NR_GETUID: nr = LKL_NR_GETUID; break;
+    case LKL_IA32_NR_GETEUID: nr = LKL_NR_GETEUID; break;
+    case LKL_IA32_NR_GETGID: nr = LKL_NR_GETGID; break;
+    case LKL_IA32_NR_GETEGID: nr = LKL_NR_GETEGID; break;
+    case LKL_IA32_NR_FUTEX: nr = LKL_NR_FUTEX; break;
+    default: return VF_NORMAL;
+    }
+    return fast_try_abi(td, kt, regs, nr, 1, time64);
 }

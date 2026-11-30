@@ -147,14 +147,16 @@ ps5_pri_read(void *td, struct ps5_pri *o)
     o->flag = *(const volatile int *)(b + PS5_TD_FLAG5A8);
 }
 
-#if LKL_PRI_ELEVATE != 0 || LKL_PRI_CLAMP != 0 || LKL_PRI_RESCUE != 0 || LKL_PRI_CEILING != 0 || LKL_PRI_HALT_BOOST != 0
+#if LKL_PRI_ELEVATE != 0 || LKL_PRI_CLAMP != 0 || LKL_PRI_RESCUE != 0 || LKL_PRI_CEILING != 0 || LKL_PRI_HALT_BOOST != 0 || LKL_PRI_GUEST != 0
 /* The unlock word of thread_lock(td): td_lock (offset 0, read NOW: sched_prio / lend may have switched the thread lock) + mtx_mtx_lock.  Passing the mutex itself unlocks the wrong word. */
 static void *
 td_lockword(void *td)
 {
     return (void *)((unsigned char *)*(void *volatile *)td + PS5_MTX_LOCK_OFF);
 }
+#endif
 
+#if LKL_PRI_ELEVATE != 0 || LKL_PRI_CLAMP != 0 || LKL_PRI_RESCUE != 0 || LKL_PRI_CEILING != 0 || LKL_PRI_HALT_BOOST != 0
 static void
 max_cyc(unsigned long long *m, unsigned long long dt)
 {
@@ -732,6 +734,73 @@ born_dump(void)
 }
 #endif
 
+#if LKL_PRI_GUEST != 0
+/* The safe guest RR band is below Sony's 700 and the core's 710 handoff
+ * ceiling.  The only knob for moving the Linux nice band is its base. */
+#ifndef LKL_PRI_HOST_NICE_BASE
+#define LKL_PRI_HOST_NICE_BASE 740u
+#endif
+#if LKL_PRI_HOST_NICE_BASE < 731 || LKL_PRI_HOST_NICE_BASE > 748
+#error "The guest nice band must stay below Sony (700), the ceiling (710), and inside the RR user range"
+#endif
+static unsigned
+ps5_guest_prio(unsigned guest)
+{
+    static const struct {
+        unsigned first, last, best, worst;
+    } map[] = {
+        { 1, 101, 719, 711 },                  /* FIFO/RR, PI and deadline */
+        { 200, 239, LKL_PRI_HOST_NICE_BASE - 20, LKL_PRI_HOST_NICE_BASE + 19 },
+        { 240, 240, 765, 765 },                   /* SCHED_IDLE */
+    };
+    unsigned i;
+
+    for (i = 0; i < sizeof(map) / sizeof(map[0]); ++i)
+        if (guest >= map[i].first && guest <= map[i].last)
+            return map[i].first == map[i].last ? map[i].best :
+                (unsigned)((int)map[i].best +
+                (int)(guest - map[i].first) *
+                ((int)map[i].worst - (int)map[i].best) /
+                (int)(map[i].last - map[i].first));
+    return 0;
+}
+
+static unsigned int
+ps5_guest_priority_apply(void *td, lkl_u32 native_tid, lkl_s32 native_pid,
+                         struct lkl_host_priority *wanted)
+{
+    unsigned guest, priority;
+    volatile unsigned char *b = (volatile unsigned char *)td;
+
+    (void)native_pid;
+    /* The PS5 imports cannot pin a remote native thread against exit.
+     * Its own thread is pinned by the caller; a stale endpoint is never
+     * dereferenced.  A remote PI change stays pending until its next
+     * kernel entry or return to user. */
+    if (td != lkl_host_curthread() || native_tid == 0 ||
+        (lkl_u32)*(volatile int *)(b + PS5_TD_TID) != native_tid ||
+        ki == NULL || sched_user_fn == NULL || sched_prio_fn == NULL ||
+        *(volatile int *)(b + PS5_TD_FLAG5A8) < 0)
+        return 0;
+    ki->thread_lock_flags_(td, 0, "lkl", 0);
+    guest = __atomic_load_n(&wanted->requested, __ATOMIC_ACQUIRE);
+    if (guest == __atomic_load_n(&wanted->applied, __ATOMIC_ACQUIRE)) {
+        ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
+        return guest;
+    }
+    priority = ps5_guest_prio(guest);
+    if (priority != 0) {
+        sched_user_fn(td, priority);
+        if ((*(volatile unsigned *)(b + PS5_TD_FLAGS) & 1u) == 0)
+            sched_prio_fn(td, priority);
+    }
+    if (priority != 0)
+        __atomic_store_n(&wanted->applied, guest, __ATOMIC_RELEASE);
+    ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
+    return priority != 0 ? guest : 0;
+}
+#endif
+
 void
 ps5_pri_bind(unsigned long long text_base, const struct lkl_kimports *imp)
 {
@@ -739,7 +808,7 @@ ps5_pri_bind(unsigned long long text_base, const struct lkl_kimports *imp)
 #if LKL_PRI_BORN || LKL_PRI_GUEST != 0
     lkl_host_born_hook = born_hook;
 #endif
-#if LKL_PRI_ELEVATE != 0 || LKL_PRI_CLAMP != 0 || LKL_PRI_RESCUE != 0 || LKL_PRI_CEILING != 0 || LKL_PRI_HALT_BOOST != 0
+#if LKL_PRI_ELEVATE != 0 || LKL_PRI_CLAMP != 0 || LKL_PRI_RESCUE != 0 || LKL_PRI_CEILING != 0 || LKL_PRI_HALT_BOOST != 0 || LKL_PRI_GUEST != 0
     /* No read of Sony kernel text in this function (the R2 build, which loaded 24 bytes at each of the three text addresses here, never returned from stage 2: 2 of 2 blobs that load text-VA bytes hung there, 0 of 12 that do not; docs/PS5_FIRST_CORE_RUN.md, tests/ps5_text_noread_guard.py).  The addresses are
      * the raw offsets of the 10.60 image (disassembled offline from kernel_1060.bin; the loader refuses any other firmware before the blob runs), bound exactly like every other raw
      * import in ps5_bound_table.h, none of which is verified by a read either. */
@@ -765,7 +834,12 @@ ps5_pri_bind(unsigned long long text_base, const struct lkl_kimports *imp)
         sched_user_fn = ps5_pri_user_override;
 #endif
     state = "armed";
+#if LKL_PRI_GUEST != 0
+    lkl_host_pri_apply = ps5_guest_priority_apply;
+#endif
+#if LKL_PRI_ELEVATE != 0 || LKL_PRI_CLAMP != 0 || LKL_PRI_RESCUE != 0 || LKL_PRI_CEILING != 0 || LKL_PRI_HALT_BOOST != 0
     lkl_host_pri_hook = pri_hook;
+#endif
 #if LKL_PRI_CEILING != 0
     lkl_core_host_ops.sleep_pri = ceiling_sleep;        /* the kernel's three lease-sleep sites call it (NULL on every other tier) */
 #endif

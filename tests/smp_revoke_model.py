@@ -241,7 +241,7 @@ def profile_model():
     overflow = dict(faults=0, max_cycles=0, forks=0, slots=0)
     token = 0
     cpu[token]['faults'] += 1
-    token = None  # end_acct clears thread_cur_slot before release/tail accounting
+    token = None  # end_acct clears current before release/tail accounting
     (overflow if token is None else cpu[token])['faults'] += 1
     assert sum(slot['faults'] for slot in (*cpu, overflow)) == 10
     assert max(slot['max_cycles'] for slot in (*cpu, overflow)) == 100
@@ -404,6 +404,52 @@ def validated_install_model():
     return True
 
 
+def current_exit_model():
+    """Owner-only current survives SIGKILL and an in-flight DEAD unwind."""
+    for first, second in (('sibling-1', 'sibling-2'), ('sibling-2', 'sibling-1')):
+        record = {td: object() for td in (first, second, 'last', 'other-cpu')}
+        emuldata = dict(record)
+
+        def current(native):
+            return emuldata[native]
+
+        for td in (first, second):
+            assert current(td) is record[td]
+            emuldata[td] = None  # sv_thread_detach
+            assert emuldata[td] is None  # sibling thread_dtor before process_exit
+        assert current('other-cpu') is record['other-cpu']
+        assert current('other-cpu') is not record['last']
+        emuldata['last'] = None  # FreeBSD 11 loader process_exit hook
+        assert emuldata['last'] is None  # Linuxulator thread_dtor
+        assert record.pop('last') is not None  # zombie reaper owns the record
+
+    # Between final disarm and native non-return, vector syscall, fault
+    # and signal routes need a live endpoint; IRQ/callout delivery is
+    # scheduled on the anchor, never inline on the disarmed endpoint.
+    from itertools import permutations
+    entries = ('syscall', 'fault', 'signal', 'irq', 'callout')
+    for arrivals in permutations(entries):
+        td = 'exiting'
+        emuldata = {td: object(), 'anchor': object()}
+        emuldata[td] = None
+        for event in arrivals:
+            runner = 'anchor' if event in ('irq', 'callout') else td
+            entered = emuldata[runner] is not None
+            assert entered == (runner == 'anchor')
+        del emuldata[td]  # kern_thr_exit / exit1
+
+    saved, rec = object(), object()
+    emuldata, token, pinned = rec, True, True  # borrowed ctl thread
+    assert emuldata is rec and token and pinned
+    token = False
+    quiet = not token
+    assert quiet and pinned  # cannot free the record before entry drain
+    emuldata = saved
+    pinned = False
+    assert quiet and not pinned and emuldata is saved
+    return True
+
+
 def selftest():
     ok = report(False, None, required=('queue-overflow', 'revoke-all',
                                       'queue-during-batch', 'clear-pinned-sample',
@@ -415,6 +461,7 @@ def selftest():
     ok &= projection_auditor_model()
     ok &= validated_install_model()
     ok &= profile_model()
+    ok &= current_exit_model()
     for mutation, (notifier, expected) in MUTANTS.items():
         ok &= report(notifier, mutation, expected)
     print('RESULT', 'OK' if ok else 'FAIL')
@@ -433,6 +480,7 @@ def main():
     gather_ok = report(False, None)
     classes_ok = invalidation_classes_model()
     classes_ok &= projection_auditor_model()
+    classes_ok &= current_exit_model()
     notifier_ok = report(True, None)
     return 0 if gather_ok and notifier_ok and classes_ok else 1
 

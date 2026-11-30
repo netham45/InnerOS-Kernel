@@ -411,7 +411,11 @@ lkl_vec_run_frame(struct lkl_ktask *kt, int (*fn)(void *), void *arg)
 static void
 leave_dead(void *td)
 {
+    struct lkl_ktask *kt = vec_ktask_of(td);
+
     VEC_STAT(dead_exits);
+    if (kt != NULL && vec_ops != NULL && vec_ops->dead_exit != NULL)
+        vec_ops->dead_exit(td, kt);
     FLDPTR(td, VK->thread_td_emuldata) = NULL;      /* the struct thread is recycled: leave no pointer into the endpoint behind */
     VI->exit1(td, 0, LKL_VEC_SIGKILL);      /* does not return */
 }
@@ -591,9 +595,9 @@ lkl_vec_sample_user_time(unsigned long owner, void *handle)
         vec_note_user_time(td, kt);
 }
 
-/* 1 when vec_note_user_time() would note a delta right now (the thread's user ticks moved since the baseline): an attempt that does not enter
- * Linux must refuse, because the ordinary entry is what charges that time into utime/sum_exec_runtime before the syscall returns.  Reads
- * only; no baseline yet or no tick source = nothing would be noted = 0. */
+/* Read-only: ordinary entry must establish the baseline or charge new native
+ * user ticks before returning. Without a tick source there is nothing to do.
+ */
 int
 vec_user_time_due(void *td, struct lkl_ktask *kt)
 {
@@ -602,7 +606,7 @@ vec_user_time_due(void *td, struct lkl_ktask *kt)
     {
         u64 base = __atomic_load_n(&kt->reserved[0], __ATOMIC_ACQUIRE);
 
-        return (base >> 32) != 0 && (s32)(FLD32(td, VK->thread_td_uticks) - (u32)base) > 0;
+        return (base >> 32) == 0 || (s32)(FLD32(td, VK->thread_td_uticks) - (u32)base) > 0;
     }
 }
 
@@ -836,6 +840,18 @@ vec_int80(void *td, struct lkl_ktask *kt, void *tf)
     if (vec_trace_on()) {
         trace_t0 = vec_trace_tsc();
         kt->fault_valid = 0;
+    }
+    switch (vec_fast_try_ia32(td, kt, &c.regs)) {
+    case VF_DONE:
+        (void)lkl_vec_regs_to_tf(tf, TD_PCB(td), &c.regs, kt->ia32_process);
+        if (trace_t0 != 0)
+            vec_trace_syscall(kt, (u32)nr, trace_t0, (s32)c.regs.rax, LKL_TRACE_FLAG_IA32 | LKL_TRACE_FLAG_FAST);
+        return LKL_VEC_EJUSTRETURN;
+    case VF_DEAD:
+        leave_dead(td);
+        return LKL_VEC_EJUSTRETURN;
+    default:
+        break;
     }
     left = vec_handle(td, kt, &c);
     if (!left && (u32)c.regs.rax == (u32)-LKL_VEC_ENOSYS_LINUX)

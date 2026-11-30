@@ -1690,6 +1690,14 @@ void lkl_run_posix_cpu_timers_for(struct task_struct *tsk)
  * update_curr(), so without this CLOCK_PROCESS_CPUTIME_ID timers (CPUCLOCK_SCHED) of a natively spinning process never expire.  CPU lease held.
  */
 #ifdef CONFIG_LKL_SMP
+/* Also read on the task's native owner, without a Linux CPU token. */
+bool lkl_native_time_due(struct task_struct *tsk)
+{
+	return lkl_cpu_timers_armed(tsk) ||
+	       atomic64_read(&tsk->thread.pending_user_ns) +
+	       atomic64_read(&tsk->thread.pending_kernel_ns) >= NSEC_PER_MSEC;
+}
+
 static DEFINE_PER_CPU(u64, native_time_flushes);
 
 void lkl_flush_native_time_locked(struct task_struct *tsk)

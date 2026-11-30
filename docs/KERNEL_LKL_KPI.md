@@ -942,9 +942,9 @@ and again after it, as in the time table; native `fast_quiet` (kick, killed, in_
 evaluated before and after the whole attempt, so a kick published during the attempt refuses before the register write. A signal that
 arrives after the commit is ordered after the call and delivered at the AST on the way out, exactly as for any other syscall.
 
-**Accounting.** A hit enters no Linux code, so it cannot charge user time. `vec_user_time_due()` (read-only twin of `vec_note_user_time`)
-and `handle->user_ns_pending != 0` both refuse: the ordinary entry notes and charges the tick before the syscall returns, so a hit never
-defers visible utime/sum_exec_runtime (review finding 2). A hit itself adds no Linux runtime (it runs in native system time, as the time table).
+**Accounting.** A hit cannot charge Linux user time. `vec_user_time_due()` refuses while the native tick baseline is unset or when
+new ticks need charging; `handle->user_ns_pending != 0` likewise refuses. Ordinary entry establishes the baseline, then accounts
+new time before returning. A hit itself adds no Linux runtime (it runs in native system time, as the time table).
 
 **Containment and lifetime.** Same frame, same `inflight`/`quiesce` Dekker as the time table; no copyout, no faultable access after the
 Linux recheck. `lkl_vec_fastident_enable()` switches the Linux side (`lkl_external_ident_enable(1)`) on BEFORE admitting attempts,

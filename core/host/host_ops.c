@@ -159,19 +159,33 @@ host_op_thread_yield(unsigned int usec)
 #endif
 }
 
+static unsigned int
+host_op_thread_set_priority(void *handle, unsigned long long generation,
+			    struct lkl_host_priority *priority)
+{
+    if (lkl_host_pri_apply == NULL || handle == NULL || generation == 0)
+        return 0;
+    return lkl_proc_guest_priority_apply(handle, generation, priority);
+}
+
 int
 lkl_host_register_smp_ops(void)
 {
     static struct lkl_smp_host_operations ops = {
         .version = LKL_SMP_HOST_OPS_VERSION,
-        .thread_cur_slot = host_op_thread_cur_slot,
+#if defined(LKL_CURRENT_DIAG) && LKL_CURRENT_DIAG
+        .thread_cur_record = host_op_thread_cur_record,
+#endif
         .mutex_trylock = host_op_mutex_trylock,
         .sem_down_cleanup = host_op_sem_down_cleanup,
+        .sem_down_carrier = host_op_sem_down_carrier,
+        .dead_unwind = host_dead_unwind,
         .thread_yield = host_op_thread_yield,
+        .thread_set_priority = host_op_thread_set_priority,
     };
 
-    ops.thread_cur_root = host_op_thread_cur_root();
     ops.pc_curthread_off = host_kabi->pcpu_pc_curthread;
+    ops.td_emuldata_off = host_kabi->thread_td_emuldata;
 
     return lkl_register_smp_host_ops(&ops, sizeof(ops));
 }

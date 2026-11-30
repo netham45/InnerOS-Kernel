@@ -2,6 +2,7 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/kernel.h>
+#include <sys/eventhandler.h>
 #include <sys/module.h>
 #include <sys/malloc.h>
 #include <sys/namei.h>
@@ -43,6 +44,25 @@ blob_pointer(const void *pointer)
 	return ((uintptr_t)pointer >= (uintptr_t)image &&
 	    (uintptr_t)pointer - (uintptr_t)image < image_size);
 }
+
+#if __FreeBSD_version < 1200000
+static eventhandler_tag endpoint_exit_tag;
+
+static void
+legacy_endpoint_exit(void *unused, struct proc *p)
+{
+	(void)unused;
+	/*
+	 * exit1 has stopped all siblings (sv_thread_detach clears their
+	 * pointers before kern_thr_exit). The last thread may have reached
+	 * exit1 via sigexit without taking the LKL EXIT hook. Clear its
+	 * pointer before 11.x Linuxulator's global thread_dtor frees it.
+	 * The core, not this hook, still owns and reaps the endpoint.
+	 */
+	if (blob_pointer(p->p_sysent) && p->p_sysent->sv_size == 1)
+		curthread->td_emuldata = NULL;
+}
+#endif
 
 /*
  * There are no lifecycle hooks in the FreeBSD 11 sysentvec.  Cover inherited
@@ -489,6 +509,15 @@ loader_event(module_t module, int event, void *arg)
 			return (error);
 		}
 		lkl_native_tables(&imports, &kabi);
+#if __FreeBSD_version < 1200000
+		endpoint_exit_tag = EVENTHANDLER_REGISTER(process_exit,
+		    legacy_endpoint_exit, NULL, EVENTHANDLER_PRI_FIRST);
+		if (endpoint_exit_tag == NULL) {
+			error = ENOMEM;
+			goto load_failure;
+		}
+		imports.reserved[LKL_KIMPORTS_LEGACY_EMULDATA_EXIT] = 1;
+#endif
 		{
 			const char *missing = lkl_kimports_first_missing(&imports);
 
@@ -501,6 +530,13 @@ loader_event(module_t module, int event, void *arg)
 			}
 		}
 		if (error != 0) {
+#if __FreeBSD_version < 1200000
+load_failure:
+			if (endpoint_exit_tag != NULL) {
+				EVENTHANDLER_DEREGISTER(process_exit, endpoint_exit_tag);
+				endpoint_exit_tag = NULL;
+			}
+#endif
 			free(allocation, M_LKL);
 			allocation = image = NULL;
 			image_size = 0;
@@ -554,6 +590,10 @@ loader_event(module_t module, int event, void *arg)
 			sx_xunlock(&loader_lock);
 			return (error);
 		}
+#if __FreeBSD_version < 1200000
+		EVENTHANDLER_DEREGISTER(process_exit, endpoint_exit_tag);
+		endpoint_exit_tag = NULL;
+#endif
 		free(allocation, M_LKL);
 		allocation = image = NULL;
 		image_size = 0;

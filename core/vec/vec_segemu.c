@@ -18,6 +18,15 @@
 #include "vec_segemu_decode.h"
 
 #define VEC_INSN_MAX 15u
+static inline u64
+segemu_tsc(void)
+{
+    u32 lo, hi;
+
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((u64)hi << 32) | lo;
+}
+
 
 int
 vec_segemu_try(void *td, struct lkl_ktask *kt, void *tf)
@@ -29,6 +38,7 @@ vec_segemu_try(void *td, struct lkl_ktask *kt, void *tf)
     u64 rip = TF64(tf, tf_rip);
     unsigned first, avail;
     int r, left;
+    u64 redirect_t0 = 0;
 
     int compat;
 
@@ -96,9 +106,15 @@ vec_segemu_try(void *td, struct lkl_ktask *kt, void *tf)
     default:
         return 0;
     }
+    if (in.kind == VSX_FARJMP32 || in.kind == VSX_IRETQ)
+        redirect_t0 = segemu_tsc();
     left = vec_handle(td, kt, &c);
     if (left == 2)
         return 0;                                       /* declined: nothing changed, the ordinary fault path follows */
+    if (redirect_t0 != 0 && left == 0) {
+        VEC_STAT(segemu_redirect_count);
+        __atomic_add_fetch(&vec_stats.segemu_redirect_cycles, segemu_tsc() - redirect_t0, __ATOMIC_RELAXED);
+    }
     return left ? 2 : 1;
 }
 

@@ -1,6 +1,7 @@
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/hash.h>
+#include <linux/kasan.h>
 #include <linux/sched/stat.h>
 #include <linux/workqueue.h>
 #include <asm/host_ops.h>
@@ -36,10 +37,13 @@ __setup("lkl_courtesy_lease=", lkl_courtesy_lease_setup);
 #endif
 
 #ifdef CONFIG_LKL_SMP
-enum lkl_idle_state {
-	LKL_IDLE_RUNNING,	/* carrier has not made an idle wait wakeable */
-	LKL_IDLE_WAITING,	/* native carrier is committed to its idle wait */
-	LKL_IDLE_NOTIFIED,	/* exclusive claim on one pending/counting post */
+enum lkl_carrier_bits {
+	LKL_IDLE_WAITING	= BIT(0), /* clear = RUNNING */
+	LKL_IDLE_CREDIT		= BIT(1),
+	LKL_IDLE_NOMINATED	= BIT(2),
+	LKL_IDLE_READY		= BIT(3),
+	LKL_IDLE_RETIRE		= BIT(4),
+	LKL_IDLE_CANCELLED	= BIT(5),
 };
 #endif
 
@@ -59,7 +63,7 @@ struct lkl_cpu {
 	unsigned long events;
 	unsigned int id;
 	struct task_struct *idle_host;
-	unsigned int idle_state;
+	unsigned int carrier_wake;
 	unsigned long deferred_idle_wakes;
 	struct lkl_sem *target_sem;
 	unsigned int target_sleepers;
@@ -177,6 +181,29 @@ static inline bool lkl_cpu_thread_equal(lkl_thread_t a, lkl_thread_t b)
 #endif
 }
 
+/* Foreign host callbacks can inspect the owner table, but must not read
+ * td_emuldata: they never installed a current record.
+ */
+static int lkl_cpu_scan_owner(lkl_thread_t self)
+{
+	unsigned int nr;
+
+	for (nr = 0; nr < lkl_ncpus(); nr++) {
+		lkl_thread_t owner = READ_ONCE(lkl_cpus[nr].owner);
+
+		if (owner && lkl_cpu_thread_equal(owner, self))
+			return nr;
+	}
+	return -1;
+}
+
+int lkl_cpu_self_host(void)
+{
+	if (!READ_ONCE(lkl_ops) || !READ_ONCE(lkl_smp_ops.version))
+		return -1;
+	return lkl_cpu_scan_owner(lkl_ops->thread_self());
+}
+
 static int lkl_cpu_find(lkl_thread_t self)
 {
 	struct thread_info *ti = current_thread_info();
@@ -199,18 +226,13 @@ static int lkl_cpu_find(lkl_thread_t self)
 		}
 	}
 	/* Only the unusual handoff/unknown-slot path scans other CPUs. */
-	for (nr = 0; nr < lkl_ncpus(); nr++) {
-		owner = READ_ONCE(lkl_cpus[nr].owner);
-		if (owner && lkl_cpu_thread_equal(owner, self))
-			return nr;
-	}
-	return -1;
+	return lkl_cpu_scan_owner(self);
 }
 
 int lkl_cpu_self(void)
 {
 	/* DEAD may be raised by the core before any host ops were installed. */
-	if (!READ_ONCE(lkl_ops))
+	if (!READ_ONCE(lkl_ops) || !READ_ONCE(lkl_smp_ops.version))
 		return -1;
 	return lkl_cpu_find(lkl_ops->thread_self());
 }

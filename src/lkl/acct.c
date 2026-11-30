@@ -400,6 +400,9 @@ int lkl_acct_snapshot_json(FILE *out, const struct lkl_ctl_snapshot_args *a)
         SNAP_FIELD(s, vec_sel_rejects); SNAP_FIELD(s, vec_compat_syscalls);
         SNAP_FIELD(s, vec_segemu_done); SNAP_FIELD(s, vec_segemu_declined); SNAP_FIELD(s, vec_int80_served); SNAP_FIELD(s, vec_int80_enosys);
 #endif
+#ifdef LKL_SNAP_CORE_REDIRECT_TIMING
+        SNAP_FIELD(s, vec_segemu_redirect_count); SNAP_FIELD(s, vec_segemu_redirect_cycles);
+#endif
 #ifdef LKL_SNAP_CORE_ONE_CPU
         SNAP_FIELD(s, host_one_cpu_plus1);
 #endif

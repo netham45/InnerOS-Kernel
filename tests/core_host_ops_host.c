@@ -68,12 +68,26 @@ static struct lkl_host_operations *ops = &lkl_core_host_ops;
 #ifdef LKL_SMP
 /* Kernel side of the host-ops registration boundary in this host-only harness. */
 static const struct lkl_smp_host_operations *smp_host_ops;
+/* The core/proc layer is not linked by the host-only harness. */
+unsigned int lkl_proc_guest_priority_apply(void *handle, lkl_u64 generation,
+					    struct lkl_host_priority *priority)
+{
+    (void)handle; (void)generation; (void)priority;
+    return 0;
+}
 
 int lkl_register_smp_host_ops(const struct lkl_smp_host_operations *smp_ops, unsigned long size)
 {
     if (size != sizeof(*smp_ops) || smp_ops->version != LKL_SMP_HOST_OPS_VERSION ||
-        !smp_ops->thread_cur_slot || !smp_ops->thread_cur_root ||
+        smp_ops->pc_curthread_off != kabi.pcpu_pc_curthread ||
+        smp_ops->td_emuldata_off != offsetof(struct mock_td, emuldata) ||
+#if defined(LKL_CURRENT_DIAG) && LKL_CURRENT_DIAG
+        !smp_ops->thread_cur_record ||
+#else
+        smp_ops->thread_cur_record ||
+#endif
         !smp_ops->mutex_trylock || !smp_ops->sem_down_cleanup ||
+        !smp_ops->sem_down_carrier || !smp_ops->dead_unwind ||
         !smp_ops->thread_yield)
         return -EINVAL;
     smp_host_ops = smp_ops;
@@ -83,73 +97,92 @@ int lkl_register_smp_host_ops(const struct lkl_smp_host_operations *smp_ops, uns
 
 #ifdef LKL_SMP
 struct slot_ctx {
-    void *identity;
+    struct thread_info *identity;
     struct lkl_sem *gate;
 };
 
-static void **direct_slot(void)
+static struct lkl_td_rec *direct_current(void)
 {
-    unsigned long td = (unsigned long)host_test_curthread();
-    void *const *node = smp_host_ops->thread_cur_root;
-    unsigned int shift;
+    char *td = host_test_curthread();
+    struct lkl_td_rec *rec =
+        *(struct lkl_td_rec **)(td + smp_host_ops->td_emuldata_off);
 
-    for (shift = 3 * LKL_SMP_SLOT_BITS; shift; shift -= LKL_SMP_SLOT_BITS) {
-        node = __atomic_load_n(&node[(td >> shift) & (LKL_SMP_SLOT_WIDTH - 1)],
-                               __ATOMIC_ACQUIRE);
-        if (!node)
-            return NULL;
-    }
-    return __atomic_load_n(&node[td & (LKL_SMP_SLOT_WIDTH - 1)], __ATOMIC_ACQUIRE);
+#if defined(LKL_CURRENT_DIAG) && LKL_CURRENT_DIAG
+    CHECK(rec == smp_host_ops->thread_cur_record());
+#endif
+    return rec;
 }
 
 static void slot_thread(void *arg)
 {
     struct slot_ctx *ctx = arg;
-    void **slot = smp_host_ops->thread_cur_slot();
+    struct lkl_td_rec *rec = direct_current();
     int i;
 
-    CHECK(slot != NULL && slot == direct_slot() && *slot == NULL);
-    if (!slot)
+    CHECK(rec != NULL && rec->ti == NULL);
+    if (!rec)
         return;
-    *slot = ctx->identity;
+    /* Linux's kthread bootstrap sets current before its first operation. */
+    rec->ti = ctx->identity;
     ops->sem_down(ctx->gate);
     for (i = 0; i < 1000; i++)
-        CHECK(smp_host_ops->thread_cur_slot() == slot && direct_slot() == slot &&
-              *slot == ctx->identity);
+        CHECK(direct_current() == rec && rec->ti == ctx->identity);
+}
+
+static void slot_nested(void *arg)
+{
+    struct lkl_td_rec *rec = arg;
+
+    CHECK(direct_current() == rec && rec->ti == (void *)0x1234);
+}
+
+static void slot_borrowed(void *arg)
+{
+    struct lkl_host_entry nested;
+    struct lkl_td_rec *rec = direct_current();
+
+    CHECK(rec != NULL && rec->ti == NULL);
+    if (!rec)
+        return;
+    rec->ti = (void *)0x1234;
+    CHECK(lkl_host_entry_run(&nested, slot_nested, rec) == LKL_HOST_ENTRY_NORMAL);
+    CHECK(direct_current() == rec && rec->ti == (void *)0x1234);
+    if (arg != NULL)
+        lkl_host_dead(LKL_HOST_DEAD_BUG);
 }
 
 static void test_current_slot(void)
 {
-    void **slot, **reused;
+    struct lkl_host_entry entry;
+    struct lkl_td_rec endpoint = { .ti = (void *)0x1234 };
     struct slot_ctx ctx[4];
     struct lkl_sem *gate;
     lkl_thread_t threads[4];
     int i, ids[4];
-
-    lkl_host_thread_forget();          /* init may already have waited here */
-    CHECK(smp_host_ops->thread_cur_slot() == NULL && direct_slot() == NULL);
-    lkl_host_stack_set(0, 0);        /* create this native thread's record */
-    slot = smp_host_ops->thread_cur_slot();
-    CHECK(slot != NULL && slot == direct_slot() && *slot == NULL);
-    if (!slot)
-        return;
-    *slot = (void *)0x1234;
-    for (i = 0; i < 1000; i++)
-        CHECK(smp_host_ops->thread_cur_slot() == slot && direct_slot() == slot &&
-              *slot == (void *)0x1234);
+    void *native = &ids[0];
 
     lkl_host_thread_forget();
-    CHECK(smp_host_ops->thread_cur_slot() == NULL && direct_slot() == NULL);
-    lkl_host_stack_set(0, 0);        /* same td, recycled or new record */
-    reused = smp_host_ops->thread_cur_slot();
-    CHECK(reused != NULL && reused == direct_slot() && *reused == NULL);
+    tls_td.emuldata = native;
+    CHECK(lkl_host_entry_run(&entry, slot_borrowed, NULL) == LKL_HOST_ENTRY_NORMAL);
+    CHECK(tls_td.emuldata == native);
+    CHECK(lkl_host_entry_run(&entry, slot_borrowed, native) == LKL_HOST_ENTRY_DEAD);
+    CHECK(tls_td.emuldata == native);
+    lkl_host_dead_clear();
+
+    tls_td.emuldata = &endpoint;
+    CHECK(lkl_host_endpoint_current(&endpoint) == 0);
+    CHECK(lkl_host_entry_run(&entry, slot_nested, &endpoint) == LKL_HOST_ENTRY_NORMAL);
+    CHECK(tls_td.emuldata == &endpoint);
+    lkl_host_thread_forget();
+    tls_td.emuldata = NULL;
+    CHECK(direct_current() == NULL);
+
     gate = ops->sem_alloc(0);
     CHECK(gate != NULL);
     if (!gate)
         return;
     for (i = 0; i < 4; i++) {
-        ids[i] = i;
-        ctx[i].identity = &ids[i];
+        ctx[i].identity = (void *)&ids[i];
         ctx[i].gate = gate;
         threads[i] = ops->thread_create(slot_thread, &ctx[i]);
         CHECK(threads[i] != 0);
@@ -160,8 +193,7 @@ static void test_current_slot(void)
         if (threads[i])
             CHECK(ops->thread_join(threads[i]) == 0);
     ops->sem_free(gate);
-    CHECK(reused && smp_host_ops->thread_cur_slot() == reused &&
-          direct_slot() == reused && *reused == NULL);
+    CHECK(direct_current() == NULL);
 }
 #endif
 
@@ -1574,6 +1606,20 @@ static void test_dead(void)
         ops->sem_down(s);                    /* unit available: still succeeds */
         ops->sem_free(s);
     }
+#ifdef LKL_SMP
+    {
+        struct lkl_sem *s = ops->sem_alloc(1);
+
+        CHECK(smp_host_ops->sem_down_carrier(s, LKL_CARRIER_REPORT_DEAD) == 1);
+        CHECK(smp_host_ops->sem_down_carrier(s, LKL_CARRIER_REPORT_DEAD) == 0);
+        CHECK(smp_host_ops->sem_down_carrier(s, LKL_CARRIER_SLICE) == 0);
+        /* Both no-grant returns must dequeue before the next post. */
+        ops->sem_up(s);
+        CHECK(smp_host_ops->sem_down_carrier(s, LKL_CARRIER_GRANT) == 1);
+        CHECK(smp_host_ops->sem_down_carrier(s, LKL_CARRIER_REPORT_DEAD) == 0);
+        ops->sem_free(s);
+    }
+#endif
     lkl_host_dead_clear();
     CHECK(!lkl_host_is_dead());
 

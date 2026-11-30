@@ -28,6 +28,9 @@
 #include "lkl_core_abi.h"
 #include "lkl_kimports.h"
 #include "lkl_kabi.h"
+#ifdef LKL_SMP
+#include "uapi/asm/host_ops.h"
+#endif
 
 /* struct lkl_ext_user_regs (kernel/arch/lkl/include/asm/ext_user.h): pt_regs order + bases. */
 struct lkl_vec_regs {
@@ -80,6 +83,9 @@ extern unsigned long long vec_test_kernel_base;          /* the host test uses a
 /* Per Linux task (= per FreeBSD thread) record, td->td_emuldata.  The endpoint slice owns the
  * allocation and lifetime; the vector code only reads it. */
 struct lkl_ktask {
+#ifdef LKL_SMP
+    struct lkl_td_rec current;  /* td_emuldata points to this first member */
+#endif
     void   *td;                 /* the BSD struct thread this task runs on (kick target) */
     void   *handle;             /* struct lkl_external_task *: bound retained Linux task */
     lkl_u64 stack_base;         /* LKL stack (guard page below the base), 16-byte aligned top = base + size */
@@ -159,6 +165,9 @@ struct lkl_vec_ops {
      * process (kern_thread.c thread_suspend_check, P_SINGLE_EXIT), without reporting EXIT to Linux.  Proc lock dropped,
      * sleepable.  Must clean the task up (unbind) and hand it to the orphan adopter. */
     void (*thread_detach)(void *td, struct lkl_ktask *kt);
+    /* The core has gone DEAD. Invalidate a native endpoint under the same
+     * lock used by deferred host-priority delivery before exiting its td. */
+    void (*dead_exit)(void *td, struct lkl_ktask *kt);
 };
 void lkl_vec_set_ops(const struct lkl_vec_ops *ops);
 
@@ -185,6 +194,8 @@ struct lkl_vec_stats {
     lkl_u64 segemu_declined;    /* decoded forms Linux declined (wrong selector, no TLS entry, bad frame): the normal fault path ran */
     lkl_u64 int80_served;       /* int80 calls dispatched to Linux's ia32 table */
     lkl_u64 int80_enosys;       /* Linux ia32 table returned ENOSYS */
+    lkl_u64 segemu_redirect_count;  /* accepted 64-bit-mode far jump / iretq into 32-bit code */
+    lkl_u64 segemu_redirect_cycles; /* TSC cycles in decoded redirect service, not native #GP entry */
     lkl_u64 kicks_deferred;     /* kicks that arrived inside an entry frame (delivered when it ended) */
     lkl_u64 sleep_eintr;        /* host sleeps interrupted by a FreeBSD signal (PCATCH) */
     lkl_u64 sleep_kills;        /* FreeBSD SIGKILL seen in a host sleep: Linux SIGKILL queued */

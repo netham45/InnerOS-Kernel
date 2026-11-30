@@ -64,6 +64,7 @@ run)
     "$out/ia32-trace" "$out/exec64"
     "$out/ia32-trace" --entry "$out/entry"
     "$out/process-dynamic" hello
+    "$out/process-dynamic" vdso-clock
     "$out/process-dynamic"
     "$out/process-static"
     "$out/ia32-tls3" all

@@ -90,6 +90,9 @@ void set_user_nice(struct task_struct *p, long nice)
 	 */
 	if (task_has_dl_policy(p) || task_has_rt_policy(p)) {
 		p->static_prio = NICE_TO_PRIO(nice);
+#ifdef CONFIG_LKL_SMP
+		lkl_sched_host_priority_changed(p);
+#endif
 		return;
 	}
 
@@ -115,6 +118,9 @@ void set_user_nice(struct task_struct *p, long nice)
 	 * lowered its priority, then reschedule its CPU:
 	 */
 	p->sched_class->prio_changed(rq, p, old_prio);
+#ifdef CONFIG_LKL_SMP
+	lkl_sched_host_priority_changed(p);
+#endif
 }
 EXPORT_SYMBOL(set_user_nice);
 
@@ -749,6 +755,9 @@ change:
 		set_next_task(rq, p);
 
 	check_class_changed(rq, p, prev_class, oldprio);
+#ifdef CONFIG_LKL_SMP
+	lkl_sched_host_priority_changed(p);
+#endif
 
 	/* Avoid rq from going away on us: */
 	preempt_disable();

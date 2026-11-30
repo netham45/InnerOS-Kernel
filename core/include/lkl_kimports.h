@@ -386,8 +386,12 @@ struct lkl_kimports {
     int  (*kern_writev)(lki_ptr td, int fd, lki_ptr uio);
     int  (*kern_readv)(lki_ptr td, int fd, lki_ptr uio);
 
-    lkl_u64 reserved[4];                /* v5 reserve (planner: so the PS5 bindings need no second bump); `reserved` stays the end marker of the sealed layout assertion (offsetof reserved), sizeof == 1104 */
+    /* v5 ABI reserve: [0] optionally supplies the native priority thunk; [1]
+     * signals the native FreeBSD 11 process-exit emuldata backstop. */
+    lkl_u64 reserved[4];
 };
+
+#define LKL_KIMPORTS_LEGACY_EMULDATA_EXIT 1u  /* index in reserved[] */
 
 /* ---- Which imports a loader MUST fill ---------------------------------------------------------------------------
  * Every field of struct lkl_kimports above (all are pointers) is REQUIRED except those in LKL_KIMPORTS_OPTIONAL.  INIT

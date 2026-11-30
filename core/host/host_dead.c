@@ -315,6 +315,10 @@ lkl_host_entry_run(struct lkl_host_entry *e, void (*fn)(void *), void *arg)
     int val;
 
     int counted;
+#ifdef LKL_SMP
+    void *saved_emuldata = NULL;
+    int scoped;
+#endif
 
     if (r == NULL)
         return LKL_HOST_ENTRY_DEAD;
@@ -324,21 +328,32 @@ lkl_host_entry_run(struct lkl_host_entry *e, void (*fn)(void *), void *arg)
     if (counted)
         H_ADD(&nentry, 1);
     e->prev = r->entry;
+#ifdef LKL_SMP
+    scoped = counted && e->prev == NULL && r->endpoint_current == NULL;
+    if (scoped) {
+        saved_emuldata = *host_td_emuldata(td);
+        *host_td_emuldata(td) = &r->current;
+        host_current_shadow_set(r, &r->current);
+    }
+#endif
     val = host_setjmp(&e->jb);
     if (val == 0) {
         r->entry = e;
         e->onfault_prev = lkl_fault_arm(td);
         fn(arg);
-        lkl_fault_restore(td, e->onfault_prev);
-        r->entry = e->prev;
-        entry_left(counted);
-        return LKL_HOST_ENTRY_NORMAL;
     }
-    /* unwound (DEAD / thread_exit): re-establish the caller's context */
+    /* Normal return and DEAD/EXIT restore the native caller before unpinning. */
     lkl_fault_restore(td, e->onfault_prev);
     r->entry = e->prev;
+#ifdef LKL_SMP
+    if (scoped) {
+        r->current.ti = NULL;
+        *host_td_emuldata(td) = saved_emuldata;
+        host_current_shadow_set(r, NULL);
+    }
+#endif
     entry_left(counted);
-    return val;
+    return val == 0 ? LKL_HOST_ENTRY_NORMAL : val;
 }
 
 /* Wait until at most `keep` counted entries are open (the caller's own, if it is inside one).  DEAD does not interrupt it:

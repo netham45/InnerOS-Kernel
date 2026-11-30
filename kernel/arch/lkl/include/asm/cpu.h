@@ -42,6 +42,7 @@ unsigned long lkl_cpu_events_take(int cpu);
 struct task_struct;
 void lkl_cpu_register_idle_host(int cpu, struct task_struct *task);
 #ifdef CONFIG_LKL_SMP
+int lkl_cpu_self_host(void);
 void lkl_cpu_idle_release(int cpu);
 void lkl_cpu_finalize_count(void);
 void lkl_cpu_flush_idle_wakes(int sender);
@@ -65,7 +66,10 @@ void lkl_cpu_yield_detached(struct task_struct *p);
 void lkl_irq_enable_for_release(int cpu);
 void lkl_thread_wait_blocked(struct task_struct *p, int pinned_cpu);
 void lkl_thread_wake_blocked(struct task_struct *p);
-void lkl_cpu_wake_idle_host(int cpu);
+void lkl_cpu_switch_owner(lkl_thread_t owner, bool carrier);
+void lkl_cpu_carrier_ready(int cpu, struct lkl_sem *sem);
+void lkl_cpu_carrier_retire(int cpu, struct lkl_sem *sem);
+void lkl_cpu_carrier_switch_wait(int cpu, struct lkl_sem *sem);
 bool lkl_cpu_is_idle_host(const struct task_struct *task);
 bool lkl_cpu_stopping(void);
 void lkl_cpu_dead_release(void);
@@ -98,6 +102,7 @@ void lkl_cpu_acct_bind_snapshot(struct lkl_cpu_bind_acct *out);
 void lkl_flush_native_time(struct task_struct *p);
 void lkl_flush_native_time_locked(struct task_struct *p);
 u64 lkl_native_time_flush_count(void);
+bool lkl_native_time_due(struct task_struct *p);
 void lkl_sched_handoff_release(struct task_struct *prev,
 			       struct task_struct *next);
 #endif

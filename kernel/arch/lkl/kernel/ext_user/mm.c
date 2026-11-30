@@ -160,7 +160,7 @@ static inline u64 lkl_mm_profile_read(const u64 *counter)
 static atomic_long_t lkl_kernel_map2m_capable_attaches;
 #endif
 
-/* The native caller may have released its lease and cleared thread_cur_slot.
+/* The native caller may have released its lease and cleared current.
  * Only a holder writes a token-local slot; detached callers use atomic overflow.
  */
 static unsigned int lkl_mm_stats_slot(void)
@@ -168,7 +168,7 @@ static unsigned int lkl_mm_stats_slot(void)
 #ifdef CONFIG_LKL_SMP
 	struct thread_info *ti;
 
-	if (!lkl_smp_ops.thread_cur_slot)
+	if (!lkl_smp_ops.version)
 		return NR_CPUS;
 	ti = current_thread_info();
 	if (!ti || !lkl_cpu_held_by_self() || READ_ONCE(ti->cpu) >= nr_cpu_ids)

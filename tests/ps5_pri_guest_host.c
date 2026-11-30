@@ -7,6 +7,8 @@
 #include "ps5_pri.c"                           /* the file under test, statics included */
 
 int (*lkl_host_pri_hook)(void *td, int role);
+unsigned int (*lkl_host_pri_apply)(void *td, lkl_u32 native_tid, lkl_s32 native_pid,
+				    struct lkl_host_priority *priority);
 int (*lkl_host_cpu_hook)(int role, void *td, const char *name);
 unsigned long long (*lkl_host_born_hook)(int path, void *creator_td, void *child_td, unsigned long long cookie);
 static char ring[1 << 16];
@@ -85,9 +87,32 @@ static int fails;
 static char order[64]; static int norder; static void *lock_a;
 static unsigned lent_to, unlent_n, lend_n;
 static void *race_td; static unsigned race_state;
-static void m_lock(void *td, int o, const char *f, int l) { (void)o; (void)f; (void)l; order[norder++] = 'L'; if (td == race_td) *(unsigned *)((char *)td + PS5_TD_STATE) = race_state; }
+static unsigned *race_priority_ptr;
+static unsigned race_priority_value;
+static void m_lock(void *td, int o, const char *f, int l)
+{
+    (void)o; (void)f; (void)l;
+    order[norder++] = 'L';
+    if (td == race_td) *(unsigned *)((char *)td + PS5_TD_STATE) = race_state;
+    if (race_priority_ptr != NULL) {
+        __atomic_store_n(race_priority_ptr, race_priority_value, __ATOMIC_RELEASE);
+        race_priority_ptr = NULL;
+    }
+}
 static void m_unlock(void *word, int o, const char *f, int l) { (void)o; (void)f; (void)l; order[norder++] = word == (void *)((char *)lock_a + PS5_MTX_LOCK_OFF) ? 'U' : 'X'; }
 static void m_nop(void *td, unsigned prio) { (void)td; (void)prio; order[norder++] = '!'; }
+static void m_sched(void *td, unsigned prio)
+{
+    order[norder++] = 's';
+    *(unsigned short *)((char *)td + PS5_TD_PRIORITY) = (unsigned short)prio;
+    *(unsigned short *)((char *)td + PS5_TD_BASE_PRI) = (unsigned short)prio;
+}
+static void m_user(void *td, unsigned prio)
+{
+    order[norder++] = 'u';
+    *(unsigned short *)((char *)td + PS5_TD_USER_PRI) = (unsigned short)prio;
+    *(unsigned short *)((char *)td + PS5_TD_BASE_USER_PRI) = (unsigned short)prio;
+}
 static void m_lend(void *td, unsigned prio) { order[norder++] = 'l'; lend_n++; lent_to = prio; *(unsigned short *)((char *)td + PS5_TD_PRIORITY) = (unsigned short)prio; *(unsigned *)((char *)td + PS5_TD_FLAGS) |= 1u; }
 static void m_unlend(void *td, unsigned prio) { order[norder++] = 'n'; unlent_n++; (void)prio; *(unsigned short *)((char *)td + PS5_TD_PRIORITY) = *(unsigned short *)((char *)td + PS5_TD_USER_PRI); *(unsigned *)((char *)td + PS5_TD_FLAGS) &= ~1u; }
 
@@ -181,6 +206,63 @@ int main(void)
         ps5_pri_dump();
         CHECK(strstr(ring, "ps5: pri guest to=740 set=3 worse=1 refused=1 rr=0 rr_other=0\n") != NULL);
         CHECK(strstr(ring, "state=armed guest=740 rescue=0") != NULL || strstr(ring, "guest=740 rescue=0") != NULL);
+    }
+    {
+        struct td *t = mk(740, 740, 740, 0, 0, 3);
+        struct lkl_host_priority desired = {0};
+
+        *(void **)t = lock_a;
+        *(int *)(t->b + PS5_TD_TID) = 42;
+        g_cur = t;
+        ps5_pri_sched_override = m_sched;
+        ps5_pri_user_override = m_user;
+        ps5_pri_bind(0x1000, &ki);
+        CHECK(lkl_host_pri_apply != NULL && lkl_host_pri_hook == NULL);
+        desired.requested = 200;  /* Linux nice -20 */
+        norder = 0;
+        CHECK(lkl_host_pri_apply((void *)1, 42, 41, &desired) == 0);
+        CHECK(lkl_host_pri_apply(t, 43, 41, &desired) == 0);
+        CHECK(desired.applied == 0 && norder == 0);
+        CHECK(lkl_host_pri_apply(t, 42, 41, &desired) == desired.requested);
+        order[norder] = 0;
+        CHECK(strcmp(order, "LusU") == 0 && us(t, PS5_TD_PRIORITY) == 720);
+        desired.requested = 220;
+        CHECK(lkl_host_pri_apply(t, 42, 41, &desired) == desired.requested && us(t, PS5_TD_PRIORITY) == 740);
+        desired.requested = 239;  /* Linux nice +19 */
+        CHECK(lkl_host_pri_apply(t, 42, 41, &desired) == desired.requested && us(t, PS5_TD_PRIORITY) == 759);
+        desired.requested = 2;    /* FIFO/RR priority 1 */
+        CHECK(lkl_host_pri_apply(t, 42, 41, &desired) == desired.requested && us(t, PS5_TD_PRIORITY) == 719);
+        desired.requested = 100;  /* FIFO/RR priority 99 */
+        CHECK(lkl_host_pri_apply(t, 42, 41, &desired) == desired.requested && us(t, PS5_TD_PRIORITY) == 712);
+        desired.requested = 101;  /* deadline */
+        CHECK(lkl_host_pri_apply(t, 42, 41, &desired) == desired.requested && us(t, PS5_TD_PRIORITY) == 711);
+        desired.requested = 240;  /* SCHED_IDLE */
+        CHECK(lkl_host_pri_apply(t, 42, 41, &desired) == 240 && us(t, PS5_TD_PRIORITY) == 765);
+        *(unsigned *)(t->b + PS5_TD_FLAGS) = 1;
+        *(unsigned short *)(t->b + PS5_TD_PRIORITY) = 710;
+        desired.requested = 239;  /* don't overwrite the native turnstile/lease lend */
+        CHECK(lkl_host_pri_apply(t, 42, 41, &desired) == desired.requested);
+        CHECK(us(t, PS5_TD_PRIORITY) == 710 && us(t, PS5_TD_USER_PRI) == 759);
+        *(unsigned *)(t->b + PS5_TD_FLAGS) = 0;
+        desired.requested = 200;
+        race_priority_ptr = &desired.requested;
+        race_priority_value = 101;  /* a newer PI boost races an old nice update */
+        CHECK(lkl_host_pri_apply(t, 42, 41, &desired) == 101);
+        CHECK(us(t, PS5_TD_PRIORITY) == 711 && race_priority_ptr == NULL);
+        CHECK(desired.applied == 101);
+        norder = 0;
+        CHECK(lkl_host_pri_apply(t, 42, 41, &desired) == 101);
+        order[norder] = 0;
+        CHECK(strcmp(order, "LU") == 0);   /* already applied: no native scheduler writes */
+        desired.requested = 220;
+        g_cur = NULL; /* remote PI work does not touch a native thread */
+        norder = 0;
+        CHECK(lkl_host_pri_apply(t, 42, 41, &desired) == 0);
+        CHECK(desired.applied == 101 && norder == 0);
+        g_cur = t; /* target's next kernel return delivers the pending value */
+        CHECK(lkl_host_pri_apply(t, 42, 41, &desired) == 220);
+        g_cur = NULL;
+        free(t);
     }
 #endif
 #ifdef RESCUE_TEST

@@ -38,7 +38,7 @@ CORE_SMP ?= 0
 CORE_DIAG ?= 0
 # The PS5 profiler requests and drains stack samples for each CPU;
 # keep FreeBSD's SMP polling path and unused diagnostic ABI unchanged.
-CORE_KCFLAGS = $(KCFLAGS)$(if $(and $(filter ps5,$(LKL_TARGET)),$(filter 1,$(CORE_SMP))), -DLKL_PS5_TOKEN_SAMPLER=1)
+CORE_KCFLAGS = $(KCFLAGS)$(if $(and $(filter ps5,$(LKL_TARGET)),$(filter 1,$(CORE_SMP))), -DLKL_PS5_TOKEN_SAMPLER=1)$(if $(and $(filter 1,$(CORE_SMP)),$(filter 1,$(CORE_DIAG))), -DLKL_CURRENT_DIAG=1)
 LKL_CORE_TEST ?= 0
 CORE_CFLAGS = $(if $(filter 1,$(CORE_QUARTET_SHIM)),-DLKL_QUARTET_SHIM=1) -O2 -g -std=gnu11 -ffreestanding -fno-builtin \
 	-fno-tree-loop-distribute-patterns -fno-stack-protector -fvisibility=hidden \
@@ -55,6 +55,9 @@ CORE_CFLAGS += -DLKL_PS5_MAP2M=1
 endif
 ifeq ($(CORE_SMP),1)
 CORE_CFLAGS += -DLKL_SMP=1
+ifeq ($(CORE_DIAG),1)
+CORE_CFLAGS += -DLKL_CURRENT_DIAG=1
+endif
 endif
 CORE_SOURCES = core/entry/entry.S core/entry/blob_header.c core/entry/keep.c \
 	core/entry/ctl.c core/entry/vec.c core/entry/reset.c \

@@ -12,6 +12,16 @@
 #endif
 
 #include <asm/futex.h>
+#include <asm/page.h>
+
+static inline void futex_private_key(union futex_key *key,
+				     struct mm_struct *mm, unsigned long address)
+{
+	*key = FUTEX_KEY_INIT;
+	key->private.mm = IS_ENABLED(CONFIG_MMU) ? mm : NULL;
+	key->private.address = address & PAGE_MASK;
+	key->both.offset = address & ~PAGE_MASK;
+}
 
 /*
  * Futex flags used to encode options to functions and preserve them across
@@ -261,21 +271,16 @@ extern void wait_for_owner_exiting(int ret, struct task_struct *exiting);
  */
 static inline void futex_hb_waiters_inc(struct futex_hash_bucket *hb)
 {
-#ifdef CONFIG_LKL
-	/*
-	 * LKL (docs/PS5_FUTEX_WAKE_FAST.md): the kernel is UP, but the core wakes a PRIVATE futex without taking the CPU lease when this counter reads 0
-	 * (lkl_futex_waiters_zero, arch/lkl/kernel/futex_fast.c).  The counter is maintained always (the lease serialises its writers) and the increment is
-	 * followed by a real full barrier (A): either the waiter's read of the futex word sees the waker's store, or the waker's read of the counter sees
-	 * this increment (the SMP rule of the ordering comment above, with the host threads as the "CPUs").
-	 */
-	atomic_inc(&hb->waiters);
-	__atomic_thread_fence(__ATOMIC_SEQ_CST);
-#elif defined(CONFIG_SMP)
+#ifdef CONFIG_SMP
 	atomic_inc(&hb->waiters);
 	/*
 	 * Full barrier (A), see the ordering comment above.
 	 */
 	smp_mb__after_atomic();
+#elif defined(CONFIG_LKL)
+	/* UP lease serializes writers, but the native reader runs concurrently. */
+	atomic_inc(&hb->waiters);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);	/* (A) against the native probe */
 #endif
 }
 

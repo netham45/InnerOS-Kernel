@@ -169,6 +169,14 @@ host_wb_sleep_sig(struct host_wb *b, const void *chan)
     return wb_sleep(b, chan, 0) == WB_SIGNALLED;
 }
 
+#ifdef LKL_SMP
+void
+host_wb_sleep_slice(struct host_wb *b, const void *chan)
+{
+    (void)wb_sleep(b, chan, (1LL << 32) / 20); /* 50 ms */
+}
+#endif
+
 void
 host_wb_wakeup_chan(const void *chan)
 {

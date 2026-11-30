@@ -23,6 +23,55 @@ Where the 255 comes from is open: no core code writes an endpoint's priority; a 
 | the rescued lease holder (while lent) | 710 | beats all guest threads (740), loses to Sony / compositor / gpud (700) |
 | every guest endpoint thread, born | 740 | loses to all of the above |
 
+### Linux nice and RT/PI priority mirroring
+
+The SMP host priority hook maps effective Linux priority (including futex PI
+boosts and deboosts) to the PS5's existing RR endpoint class. `nice -20..19`
+maps to native `720..759` (`740 + nice`); FIFO/RR priorities 1..99 and
+deadline/PI map into `719..711`; SCHED_IDLE maps to 765. The one build-time knob
+`LKL_PRI_HOST_NICE_BASE` moves the nice range (default 740) within the safe
+guest band; never cross the native 710 lease/halt ceiling or Sony's 700
+threads. The guest remains RR, not FIFO: a CPU-bound RT guest cannot run
+forever ahead of another equal-priority guest. Native core workers at 68
+outrank all guests.
+
+`set_user_nice`, `sched_setscheduler`/`sched_setattr`, and
+`rt_mutex_setprio` publish only actual priority changes. Notification on
+return to user applies them outside Linux scheduler locks; changed-priority
+IRQ work also attempts remote delivery, on FreeBSD only. The worker holds a
+Linux task reference but identifies the native endpoint only by handle plus
+generation. The core resolves that pair under its endpoint-table lock;
+EXIT and DEAD unlink under the same lock before native thread exit, but
+SIGKILL can bypass vec EXIT and leave an endpoint linked until reaping.
+FreeBSD therefore calls `tdfind(tid, pid)` to pin the native thread under
+its process lock, compares the cached pointer, then takes its thread lock.
+Before endpoint-table teardown the core closes priority admission and waits
+for in-flight lookups, so a late IRQ work item cannot lock a freed mutex.
+A direct rt_mutex/futex wake attempts delivery before posting the native
+wait semaphore. A newly forked endpoint drops its parent's native identity
+and resets inherited priority notification before its first user return.
+The native thread lock serializes simultaneous boost/deboost delivery,
+reading the latest value inside it; unchanged syscalls never call the
+priority setter. An existing native turnstile lend is not overridden.
+
+PS5 has no imported native TID lookup/pin; its setter checks that the
+endpoint is the **calling** native thread and its TID matches before
+dereferencing it. A remote PI boost, `renice`, or rtkit policy change stays
+pending until the target's next kernel return. A user-mode spinner that
+never makes a syscall has no remote boost guarantee. A waking thread cannot
+reprioritize its target before posting its semaphore on PS5, but the target
+applies the pending value before returning to user. A thread changing its
+own priority applies it on that same return. The PS5 remains in its
+time-sliced RR class, below the 710 lease-rescue ceiling.
+
+The FreeBSD VM uses its ULE **timeshare**, never its realtime class (the
+latter outranks kernel workers). Linux RT/PI and negative nice are persistent
+per-thread ULE user-priority lends; positive nice and SCHED_IDLE temporarily
+set the native base user priority and restore the saved base when that guest
+policy ends. Positive nice is best effort because ULE can periodically
+recompute a thread's base from its native process's shared `p_nice`.
+The PS5 RR policy above is the product priority guarantee.
+
 ## 4. Arguments
 
 **No starvation of Sony, the compositor, gpud or the core.**  A guest thread is born at 740 and `sched_userret` restores 740 on every return to user mode.  Sony's default threads (700), the compositor and gpud workers (700) and the core's kthreads (68) are strictly better, so a guest thread, however long it spins in user mode, can be on a CPU only when no thread of those classes is runnable.  The lend of the rescue policy is capped at 710: it is worse than 700, so even a lent holder never outranks Sony's or our own host threads.  The one way for a guest thread to get better than 740 is the kernel's own turnstile lend (priority inheritance for a lock it holds), which is bounded by the lock's hold and which the policy never touches.

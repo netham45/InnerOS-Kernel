@@ -82,7 +82,7 @@ jobs:
         run: |
           ln -s "$GITHUB_WORKSPACE/loader-source" "$HOME/ps5_module_loader"
           mkdir -p build
-          for name in auto hold localsync pad soft; do
+          for name in auto hold localsync pad soft layout_reload; do
             python3 "tests/ps5_loader_${name}_host.py"
           done
           python3 tests/ps5_loader_deploy_host.py LoaderRunHost

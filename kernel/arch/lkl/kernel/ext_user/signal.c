@@ -582,6 +582,10 @@ int lkl_ext_user_exit_to_user(struct lkl_external_task *task,
 			resume_user_mode_work((struct pt_regs *)regs);
 			memcpy(task_pt_regs(current), regs,
 			       sizeof(*task_pt_regs(current)));
+#ifdef CONFIG_LKL_SMP
+			/* All Linux rq and PI locks are gone at this boundary. */
+			lkl_sched_host_priority_apply(current);
+#endif
 		}
 	}
 	return 0;

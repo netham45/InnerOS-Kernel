@@ -352,6 +352,7 @@ kthread_main(void *larg)
         kexit();
         return;
     }
+    host_current_audit(r->td, &r->current, "kthread-create", 1);
     if (host_cfg.one_cpu_plus1 != 0 && pin_self() != 0) {      /* confinement was asked for and cannot be had: the thread must not run unconfined */
         host_rec_release(r);
         H_STORE(&l->started, 2);
@@ -365,6 +366,10 @@ kthread_main(void *larg)
     H_STORE(&r->fn, l->fn);
     H_STORE(&r->name, l->name);
     H_STORE(&r->flags, HOST_REC_KTHREAD);
+#ifdef LKL_SMP
+    *host_td_emuldata(r->td) = &r->current;
+    host_current_shadow_set(r, &r->current);
+#endif
     if (lkl_host_cpu_hook != NULL)
         (void)lkl_host_cpu_hook(LKL_CPU_ROLE_KTHREAD, host_curthread(), l->name);     /* PS5 BOOT affinity: the thread's own CPU set, soft */
     if (lkl_host_pri_hook != NULL)
@@ -377,6 +382,10 @@ kthread_main(void *larg)
         /* Cancel handshake: the creator gives up after its bound (started 0 -> LAUNCH_CANCELLED) and reports failure; a thread that only
          * now gets to run must then leave WITHOUT running fn (the creator freed what fn would use). */
         if (!h_cas32(&l->started, &pending, 1)) {
+#ifdef LKL_SMP
+            host_current_audit(r->td, &r->current, "kthread-cancel", 0);
+            *host_td_emuldata(r->td) = NULL;
+#endif
             host_rec_release(r);
             host_wake_all(&r->flags);
             launch_put(l);
@@ -389,7 +398,9 @@ kthread_main(void *larg)
     host_wake_all(&l->started);         /* the thread is done with l: its reference goes, the creator's may be the last */
     launch_put(l);
 
+    host_current_audit(r->td, &r->current, "kthread-bind", 0);
     rc = lkl_host_entry_run(&e, run_body, &body);
+    host_current_audit(r->td, &r->current, "kthread-return", 0);
     if (rc != LKL_HOST_ENTRY_DEAD)
         host_tls_thread_exit(r);
 
@@ -405,6 +416,10 @@ kthread_main(void *larg)
         }
     }
     hw_note(stack_used(r));
+#ifdef LKL_SMP
+    host_current_audit(r->td, &r->current, "kthread-exit", 0);
+    *host_td_emuldata(r->td) = NULL;     /* no more Linux or current reads before native exit */
+#endif
     host_rec_release(r);
     host_wake_all(&r->flags);           /* a joiner waiting for this (DEAD-unwound) thread re-checks r->td */
     leave_note();

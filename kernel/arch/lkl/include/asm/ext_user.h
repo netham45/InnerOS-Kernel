@@ -16,6 +16,7 @@ struct lkl_external_task;
 int lkl_ext_user_ia32_task(struct lkl_external_task *handle);
 
 struct task_struct;
+unsigned long lkl_ext_user_task_size_of(const struct task_struct *task);
 struct completion;
 struct kernel_clone_args;
 struct linux_binprm;
@@ -132,6 +133,7 @@ int lkl_external_task_fast_ident(struct lkl_external_task *task, u32 nr, u64 *re
 #define LKL_FAST_FUTEX_NONEMPTY	5	/* the bucket has a waiter (this futex's, or an unrelated one sharing the bucket) */
 #define LKL_FAST_FUTEX_ARGS	6	/* unaligned or out-of-range address: the ordinary entry answers the error */
 int lkl_external_task_fast_futex_wake(struct lkl_external_task *task, unsigned long uaddr, u64 *ret);
+int lkl_external_futex_fast_supported(void);
 void lkl_external_futex_fast_enable(int on);
 void lkl_external_ident_enable(int on);
 struct task_struct;

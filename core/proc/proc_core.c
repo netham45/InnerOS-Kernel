@@ -7,12 +7,18 @@
 #include "../vec/vec_fast.h"
 
 struct proc_global proc_g;
+#ifdef LKL_SMP
+/* Priority IRQ work can outlive a native endpoint. Close admission and
+ * drain in-flight lookups before proc_fini frees the endpoint table lock. */
+static lkl_u32 priority_open, priority_inflight;
+#endif
 
 static const struct lkl_vec_ops proc_ops_table = {
     .lifecycle = proc_lifecycle,
     .forward_signal = NULL,                 /* default: lkl_vec_forward_default */
     .kill_task = proc_kill_task,
     .thread_detach = proc_thread_detach,
+    .dead_exit = proc_priority_dead_exit,
 };
 
 const struct lkl_vec_ops *
@@ -143,6 +149,44 @@ proc_bump_exit_gen(void)
     VI->mtx_unlock_flags_((u8 *)proc_g.wait_mtx + VK->mtx_mtx_lock, 0, "lkl", 0);
     VI->wakeup(&proc_g.exit_gen);
 }
+#ifdef LKL_SMP
+unsigned int
+lkl_proc_guest_priority_apply(void *handle, lkl_u64 generation,
+			      struct lkl_host_priority *priority)
+{
+	struct lkl_eproc *pr;
+	struct lkl_endpoint *ep;
+	unsigned int applied = 0;
+
+	__atomic_add_fetch(&priority_inflight, 1, __ATOMIC_SEQ_CST);
+	if (!__atomic_load_n(&priority_open, __ATOMIC_SEQ_CST) ||
+	    lkl_host_is_dead() || lkl_host_pri_apply == NULL)
+		goto done;
+	proc_lock();
+	if (proc_g.stopping || lkl_host_is_dead())
+		goto out;
+	for (pr = proc_g.live; pr != NULL; pr = pr->next)
+		for (ep = pr->eps; ep != NULL; ep = ep->enext) {
+			if (ep->handle != handle ||
+			    ep->handle_generation != generation ||
+			    ep->td == NULL ||
+			    __atomic_load_n(&ep->state, __ATOMIC_ACQUIRE) < EP_QUEUED ||
+			    __atomic_load_n(&ep->state, __ATOMIC_ACQUIRE) > EP_RUNNING)
+				continue;
+			/* A native SIGKILL can bypass vec EXIT and leave a stale
+			 * endpoint until the reaper.  Do not dereference ep->td
+			 * without the target's own native identity/lifetime pin. */
+			applied = lkl_host_pri_apply(ep->td, ep->bsd_tid,
+						     pr->bsd_pid, priority);
+			goto out;
+		}
+out:
+	proc_unlock();
+done:
+	__atomic_sub_fetch(&priority_inflight, 1, __ATOMIC_SEQ_CST);
+	return applied;
+}
+#endif
 
 static void proc_dead_sweep(void);
 
@@ -281,6 +325,18 @@ proc_ep_unlink(struct lkl_endpoint *ep)
         ep->linked = 0;
     }
     proc_unlock();
+}
+
+void
+proc_priority_dead_exit(void *td, struct lkl_ktask *kt)
+{
+	struct lkl_endpoint *ep;
+
+	if (kt == NULL)
+		return;
+	ep = proc_ep_of_kt(kt);
+	if (ep->td == td)
+		proc_ep_unlink(ep);
 }
 
 /* A put (or a reference grab) on an endpoint that was already freed: its chunk may belong to anyone by now (the 14.4 K5 vmcore: a struct ucred's cr_mtx sat on
@@ -1101,7 +1157,9 @@ proc_thread_detach(void *td, struct lkl_ktask *kt)
     run.ep = ep;
     run.unbound = 0;
     (void)proc_call_nounwind(detach_linux_body, &run);      /* unwound: unbound stays 0 (DEAD: nothing will be driven) */
+#ifndef LKL_SMP
     FLDPTR(td, VK->thread_td_emuldata) = NULL;
+#endif
     ep->kt.handle = NULL;                                   /* ep->handle stays for the adopter; the vec layer sees no task */
     proc_lock();
     ep->pr->nthreads--;
@@ -1109,6 +1167,9 @@ proc_thread_detach(void *td, struct lkl_ktask *kt)
     proc_unlock();
     proc_ep_unlink(ep);
     lkl_host_thread_forget();
+#ifdef LKL_SMP
+    FLDPTR(td, VK->thread_td_emuldata) = NULL;
+#endif
     PST(abandoned_endpoints);
     proc_orphan_queue(ep, run.unbound);
 }
@@ -1504,6 +1565,9 @@ lkl_proc_init(const struct lkl_proc_cfg *cfg)
         goto nomem;
     }
     proc_g.ready = 1;
+#ifdef LKL_SMP
+	__atomic_store_n(&priority_open, 1, __ATOMIC_SEQ_CST);
+#endif
     proc_g.vcpus = cfg->vcpus ? cfg->vcpus : 1;
     /* Linux reaps are reported from release_task(): the handles of tasks reaped by Linux parents are released then. */
     if (lkl_external_task_set_reap_notifier(reap_notify, NULL) != 0) {
@@ -1672,7 +1736,16 @@ lkl_proc_fini(void)
         return LKL_EBUSY;
     }
     proc_g.stopping = 1;
+#ifdef LKL_SMP
+	__atomic_store_n(&priority_open, 0, __ATOMIC_SEQ_CST);
+#endif
     proc_unlock();
+#ifdef LKL_SMP
+	/* A lookup that passed the gate holds an in-flight pin until it
+	 * drops proc_lock; late entrants recheck open before locking. */
+	if (__atomic_load_n(&priority_inflight, __ATOMIC_SEQ_CST))
+		return LKL_EBUSY;
+#endif
     if (!lkl_host_is_dead())                                /* no Linux after DEAD/HALT (RESET restores the kernel's data) */
         (void)lkl_external_task_set_reap_notifier(NULL, NULL);     /* no more callbacks into the library */
     if (proc_umh_stop() != 0)                               /* the lkl-umh kthread: no more helpers; pending ones are cancelled */
@@ -1823,6 +1896,8 @@ lkl_proc_snapshot_core(struct lkl_snap_core *out)
     out->vec_dead_exits = v.dead_exits; out->vec_base_rejects = v.base_rejects;
     out->vec_sel_rejects = v.sel_rejects; out->vec_compat_syscalls = v.compat_syscalls;
     out->vec_segemu_done = v.segemu_done; out->vec_segemu_declined = v.segemu_declined; out->vec_int80_served = v.int80_served; out->vec_int80_enosys = v.int80_enosys;
+    out->vec_segemu_redirect_count = v.segemu_redirect_count;
+    out->vec_segemu_redirect_cycles = v.segemu_redirect_cycles;
     out->vec_sleep_eintr = v.sleep_eintr; out->vec_sleep_kills = v.sleep_kills; out->vec_tail_kills = v.tail_kills;
     out->proc_fork1_calls = p.fork1_calls; out->proc_fork1_wrong_parent = p.fork1_wrong_parent;
     out->proc_endpoints_created = p.endpoints_created; out->proc_endpoints_started = p.endpoints_started;

@@ -161,7 +161,7 @@ int vec_int80(void *td, struct lkl_ktask *kt, void *tf) VEC_HIDDEN;
 /* The syscall entered through the `int $0x80` stub (needs the ia32_syscall kimport; 0 without it).  vec_syscall.c. */
 int vec_entry_is_int80(const void *tf) VEC_HIDDEN;
 void vec_note_user_time(void *td, struct lkl_ktask *kt) VEC_HIDDEN;   /* native user ticks -> noted ns for the next entry */
-int vec_user_time_due(void *td, struct lkl_ktask *kt) VEC_HIDDEN;       /* 1 if vec_note_user_time would note a delta now (read-only): a non-entering fast attempt must then refuse */
+int vec_user_time_due(void *td, struct lkl_ktask *kt) VEC_HIDDEN;       /* ordinary entry must sample its baseline or charge new ticks */
 
 /* Mutex words of the proc / sigacts locks (the imports take lock-word pointers). */
 static inline void *vec_proc_lock(void *proc) { return (u8 *)proc + VK->proc_p_mtx + VK->mtx_mtx_lock; }

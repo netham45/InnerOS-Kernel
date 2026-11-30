@@ -16,8 +16,11 @@ struct mock_td {
     int tid;                             /* td_tid: assigned on first use */
     unsigned sigpend[4];                 /* td_siglist: pending FreeBSD signals (sigset_t = 4 x u32, signal n = bit n-1); only core_bridge_host.c fills it */
     int state;                           /* td_state (TDS_RUNNING = 4): lkl_host_thread_runstate */
+    void *emuldata;
 };
-static __thread struct mock_td tls_td = { 0x1000, 8, { 0, 0 }, (void *)0x77, 0, { 0, 0, 0, 0 }, 0 };
+static __thread struct mock_td tls_td = {
+    .kstack = 0x1000, .kstack_pages = 8, .ucred = (void *)0x77
+};
 static int mock_next_tid = 100;
 void *(*host_test_curthread)(void);
 static void *mock_curthread(void) { if (tls_td.tid == 0) tls_td.tid = __atomic_add_fetch(&mock_next_tid, 1, __ATOMIC_SEQ_CST); return &tls_td; }
@@ -595,6 +598,7 @@ static void setup_mock(void)
     kabi.thread_td_kstack_pages = offsetof(struct mock_td, kstack_pages);
     kabi.thread_td_tid = offsetof(struct mock_td, tid);
     kabi.thread_td_state = offsetof(struct mock_td, state);
+    kabi.thread_td_emuldata = offsetof(struct mock_td, emuldata);
 }
 
 

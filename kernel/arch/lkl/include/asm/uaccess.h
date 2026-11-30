@@ -9,6 +9,12 @@
 #include <asm/page.h>
 
 /* Keep uaccess in the same guest VA window as TASK_SIZE and projection. */
+static __always_inline bool
+lkl_ext_user_addr_limit_ok(unsigned long address, unsigned long size,
+			   unsigned long limit)
+{
+	return size <= limit && address <= limit - size;
+}
 
 static __always_inline int
 lkl_ext_user_access_ok(const void __user *ptr, unsigned long size)
@@ -22,8 +28,7 @@ lkl_ext_user_access_ok(const void __user *ptr, unsigned long size)
 		return address <= ~0UL - size;
 	}
 
-	return size <= lkl_ext_user_task_size() &&
-	       address <= lkl_ext_user_task_size() - size;
+	return lkl_ext_user_addr_limit_ok(address, size, lkl_ext_user_task_size());
 }
 
 #define __access_ok lkl_ext_user_access_ok

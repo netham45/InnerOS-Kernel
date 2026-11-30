@@ -1,6 +1,9 @@
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/sched.h>
+#ifdef CONFIG_LKL_SMP
+#include <linux/irq_work.h>
+#endif
 #include <linux/cpumask.h>
 #include <linux/kernel_stat.h>
 #include <linux/sched/task.h>
@@ -32,6 +35,7 @@ static int init_ti(struct thread_info *ti)
 	ti->sched_handoff = false;
 	ti->spinlock_depth = 0;
 	ti->bootstrap_arg = NULL;
+	ti->host_priority_work = NULL;
 #else
 	ti->prev_sched = NULL;
 #endif
@@ -90,6 +94,9 @@ void arch_free_thread_stack(struct task_struct *tsk)
 	struct thread_info *ti = task_thread_info(tsk);
 
 	kill_thread(ti);
+#ifdef CONFIG_LKL_SMP
+	lkl_sched_host_priority_free(tsk);
+#endif
 	kfree(ti);
 }
 
@@ -143,17 +150,46 @@ int lkl_register_smp_host_ops(const struct lkl_smp_host_operations *ops,
 		return -EBUSY;
 	if (!ops || size < sizeof(*ops))
 		return -EINVAL;
-	if (ops->version != LKL_SMP_HOST_OPS_VERSION || !ops->thread_cur_slot ||
-	    !ops->mutex_trylock || !ops->sem_down_cleanup || !ops->thread_yield)
+	if (ops->version != LKL_SMP_HOST_OPS_VERSION ||
+	    !ops->mutex_trylock || !ops->sem_down_cleanup ||
+	    !ops->sem_down_carrier || !ops->dead_unwind || !ops->thread_yield)
 		return -EOPNOTSUPP;
 #ifdef CONFIG_LKL_HOST_FREEBSD_KERNEL
-	if (!ops->thread_cur_root)
+	if (ops->pc_curthread_off > 4096 - sizeof(void *) ||
+	    !ops->td_emuldata_off ||
+	    ops->td_emuldata_off > 4096 - sizeof(void *))
+		return -EOPNOTSUPP;
+#endif
+#if !defined(CONFIG_LKL_HOST_FREEBSD_KERNEL) || \
+	(defined(LKL_CURRENT_DIAG) && LKL_CURRENT_DIAG)
+	if (!ops->thread_cur_record)
 		return -EOPNOTSUPP;
 #endif
 
 	lkl_smp_ops = *ops;
 	return 0;
 }
+
+#if defined(CONFIG_LKL_HOST_FREEBSD_KERNEL) && defined(LKL_CURRENT_DIAG) && LKL_CURRENT_DIAG
+void __noreturn lkl_current_invalid(void)
+{
+	static const char error[] = "lkl: invalid native current record (missing td_emuldata or radix mismatch)\n";
+
+	/* BUG()/panic() formatting itself uses current. Log directly, then
+	 * trap instead of recursively entering the scheduler or logger.
+	 */
+	lkl_ops->print(error, sizeof(error) - 1);
+	__builtin_trap();
+}
+
+void lkl_current_check(struct lkl_td_rec *rec, struct thread_info *ti)
+{
+	struct lkl_td_rec *old = lkl_smp_ops.thread_cur_record();
+
+	if (old != rec || READ_ONCE(old->ti) != ti)
+		lkl_current_invalid();
+}
+#endif
 
 /*
  * The parked rq current is the scheduling context for an outer token
@@ -227,6 +263,104 @@ void lkl_thread_token_leave(void)
 		lkl_thread_set_current(NULL);
 }
 
+struct lkl_host_priority_irq_work {
+	struct irq_work work;
+	struct task_struct *task;
+};
+
+static void lkl_sched_host_priority_irqwork(struct irq_work *work)
+{
+	struct lkl_host_priority_irq_work *pw =
+		container_of(work, struct lkl_host_priority_irq_work, work);
+	struct task_struct *p = pw->task;
+
+	/* A detached owner may execute user code indefinitely. The queued
+	 * callback runs after the mutator released Linux rq and PI locks. */
+	lkl_sched_host_priority_apply(p);
+	put_task_struct(p);
+}
+
+void lkl_sched_host_priority_init(struct task_struct *p)
+{
+	/* copy_process copies thread_struct from the parent before sched_fork:
+	 * its native handle may still refer to the parent's live endpoint. */
+	WRITE_ONCE(p->thread.host_priority_handle, NULL);
+	WRITE_ONCE(p->thread.host_priority_generation, 0);
+}
+
+int lkl_sched_host_priority_alloc(struct task_struct *p)
+{
+	struct lkl_host_priority_irq_work *pw;
+
+	pw = kzalloc(sizeof(*pw), GFP_KERNEL);
+	if (!pw)
+		return -ENOMEM;
+	pw->task = p;
+	init_irq_work(&pw->work, lkl_sched_host_priority_irqwork);
+	task_thread_info(p)->host_priority_work = pw;
+	return 0;
+}
+
+void lkl_sched_host_priority_free(struct task_struct *p)
+{
+	kfree(task_thread_info(p)->host_priority_work);
+}
+
+void lkl_sched_host_priority_changed(struct task_struct *p)
+{
+	unsigned int priority;
+
+	if (!test_tsk_thread_flag(p, TIF_HOST_THREAD))
+		return;
+	/* Effective priority includes PI and deadline boosts.  1..101 encode
+	 * RT/deadline, 200..239 encode nice -20..19, 240 means SCHED_IDLE.
+	 */
+	if (READ_ONCE(p->prio) < MAX_RT_PRIO)
+		priority = MAX_RT_PRIO - READ_ONCE(p->prio);
+	else if (READ_ONCE(p->policy) == SCHED_IDLE)
+		priority = 240;
+	else
+		priority = 220 + task_nice(p);
+	if (READ_ONCE(p->thread.host_priority.requested) == priority)
+		return;
+	smp_store_release(&p->thread.host_priority.requested, priority);
+	/* The ordinary return-to-user path already tests NOTIFY_RESUME.  Only a
+	 * changed priority reaches the host callback; unrelated syscalls do not.
+	 */
+	set_tsk_thread_flag(p, TIF_NOTIFY_RESUME);
+	/* Only changed priorities queue work.  irq_work_queue is lockless and
+	 * its CPU kick only publishes event bits while a guest rq lock is held.
+	 * The extra task reference lives until the native priority update.
+	 */
+	get_task_struct(p);
+	if (!irq_work_queue(&task_thread_info(p)->host_priority_work->work))
+		put_task_struct(p);
+}
+
+void lkl_sched_host_priority_apply(struct task_struct *p)
+{
+	void *handle;
+	u64 generation;
+	unsigned int requested;
+
+	if (!lkl_smp_ops.thread_set_priority ||
+	    !test_tsk_thread_flag(p, TIF_HOST_THREAD))
+		return;
+	requested = smp_load_acquire(&p->thread.host_priority.requested);
+	if (!requested || requested == READ_ONCE(p->thread.host_priority.applied))
+		return;	/* unchanged wake/notify: no table lock or native call */
+	handle = READ_ONCE(p->thread.host_priority_handle);
+	generation = READ_ONCE(p->thread.host_priority_generation);
+	if (!handle || !generation)
+		return;	/* child not registered yet: its first user exit retries */
+	/* The core resolves this identity under its endpoint lock.  The
+	 * target additionally pins the native td (FreeBSD) or applies only
+	 * on its own live native thread (PS5).  SIGKILL can leave a stale
+	 * endpoint until reaping, so the endpoint lock alone is insufficient. */
+	lkl_smp_ops.thread_set_priority(handle, generation,
+					&p->thread.host_priority);
+}
+
 void lkl_thread_wait_blocked(struct task_struct *p, int pinned_cpu)
 {
 	struct lkl_sem *sem = task_thread_info(p)->sched_sem;
@@ -245,6 +379,10 @@ void lkl_thread_wait_blocked(struct task_struct *p, int pinned_cpu)
 
 void lkl_thread_wake_blocked(struct task_struct *p)
 {
+	/* ttwu has dropped pi_lock and rq->lock here.  FreeBSD resolves and
+	 * boosts the native endpoint before posting; PS5 has no safe remote
+	 * td lookup, so its target applies the pending boost on user return. */
+	lkl_sched_host_priority_apply(p);
 	lkl_ops->sem_up(task_thread_info(p)->sched_sem);
 }
 
@@ -408,13 +546,15 @@ struct task_struct *__switch_to(struct task_struct *prev,
 {
 	struct thread_info *_prev = task_thread_info(prev);
 	struct thread_info *_next = task_thread_info(next);
-	struct lkl_switch_state *state = &switch_state[task_cpu(prev)];
+	int cpu = task_cpu(prev);
+	struct lkl_switch_state *state = &switch_state[cpu];
 	unsigned long _prev_flags = READ_ONCE(_prev->flags);
 	struct lkl_jmp_buf _prev_jb;
 	bool clear_current = false;
 	struct lkl_sem *prev_sem;
 	bool host_thread = test_ti_thread_flag(_prev, TIF_HOST_THREAD);
 	bool idle_carrier = host_thread && lkl_cpu_is_idle_host(prev);
+	bool next_carrier = lkl_cpu_is_idle_host(next);
 	/* Exit cleanup may sleep or reschedule. Preserve continuations until
 	 * do_task_dead has completed cleanup and makes its terminal switch. */
 	bool ext_user_exit = test_bit(TIF_EXT_USER_EXIT_JB, &_prev_flags) &&
@@ -467,7 +607,7 @@ struct task_struct *__switch_to(struct task_struct *prev,
 	}
 
 	BUG_ON(!_next->tid);
-	lkl_cpu_change_owner(_next->tid);
+	lkl_cpu_switch_owner(_next->tid, next_carrier);
 	if (jump) {
 		lkl_sched_profile_event(LKL_SCHED_PROFILE_JUMP_SWITCH);
 		if (lkl_ops->sched_profile_event &&
@@ -488,7 +628,10 @@ struct task_struct *__switch_to(struct task_struct *prev,
 	 */
 	state->borrowed = false;
 	state->sw_exit = state->window_start = lkl_cpu_acct_tsc();
-	lkl_ops->sem_up(_next->sched_sem);
+	if (next_carrier)
+		lkl_cpu_carrier_ready(cpu, _next->sched_sem);
+	else
+		lkl_ops->sem_up(_next->sched_sem);
 	if (jump) {
 		if (clear_current)
 			lkl_thread_set_current(NULL);
@@ -496,6 +639,10 @@ struct task_struct *__switch_to(struct task_struct *prev,
 	}
 	if (lkl_ops->sleep_pri)
 		lkl_ops->sleep_pri(2);	/* after the hand-off: off the next owner's critical path; we wake at the priority we have now */
+	if (idle_carrier) {
+		lkl_cpu_carrier_switch_wait(cpu, prev_sem);
+		goto resume;
+	}
 	lkl_ops->sem_down(prev_sem);
 	/*
 	 * A counted notification can precede this hand-off, so a live task
@@ -518,8 +665,7 @@ struct task_struct *__switch_to(struct task_struct *prev,
 		 * longer finish this switch; let its cleanup join it instead of
 		 * waiting forever on the (now unreachable) token.
 		 */
-		if (unlikely((!host_thread || idle_carrier) &&
-			     lkl_cpu_stopping())) {
+		if (unlikely(!host_thread && lkl_cpu_stopping())) {
 			kasan_unpoison_stack();
 			lkl_ops->thread_exit();
 			unreachable();
@@ -527,6 +673,7 @@ struct task_struct *__switch_to(struct task_struct *prev,
 		lkl_ops->sem_down(prev_sem);
 	}
 
+resume:
 	lkl_cpu_acct_slice_resume();
 	return lkl_thread_switch_resume(_prev);
 }

@@ -448,27 +448,41 @@ struct lkl_host_operations {
 	unsigned long (*vmalloc_base)(unsigned long ram_end);
 };
 
-#define LKL_SMP_HOST_OPS_VERSION 5U
-#define LKL_SMP_SLOT_BITS 12U
-#define LKL_SMP_SLOT_WIDTH (1U << LKL_SMP_SLOT_BITS)
+#define LKL_SMP_HOST_OPS_VERSION 9U
+
+/* First member of every native record installed in td_emuldata. */
+struct thread_info;
+struct lkl_td_rec {
+	struct thread_info *ti;
+#if defined(LKL_CURRENT_DIAG) && LKL_CURRENT_DIAG
+	unsigned int lookups;
+#endif
+};
 
 /*
  * Required extension for SMP builds. The host registers this separately,
  * before starting LKL, so a legacy base table is never read past its end.
  */
+/* Requested is published under Linux rq/pi_lock.  Applied and the saved
+ * native base user priority are written only under the native thread lock,
+ * shared by direct wake and user-return.  The saved base restores a native
+ * ULE thread after a transient positive nice / SCHED_IDLE adjustment. */
+struct lkl_host_priority {
+	unsigned int requested;
+	unsigned int applied;
+	unsigned int native_base_user_pri;
+};
+enum lkl_carrier_wait {
+	LKL_CARRIER_REPORT_DEAD, /* until a grant or DEAD supplies a result */
+	LKL_CARRIER_SLICE,	/* bounded retry even when DEAD */
+	LKL_CARRIER_GRANT,	/* nominated; only a grant may return */
+};
+
 struct lkl_smp_host_operations {
 	unsigned int version;
-	/* Per-host-thread Linux current slot, stable until the thread is
-	 * forgotten. NULL means the calling thread is not registered.
-	 */
-	void **(*thread_cur_slot)(void);
-	/*
-	 * FreeBSD/PS5: direct four-level radix map keyed by every bit of the
-	 * native curthread pointer. Non-FreeBSD hosts use thread_cur_slot().
-	 * Leaf entries point to a stable per-thread Linux current slot; the
-	 * host publishes/clears them on native thread acquire/release.
-	 */
-	void *const *thread_cur_root;
+	/* Non-native backend, or the native diagnostic radix reference. */
+	struct lkl_td_rec *(*thread_cur_record)(void);
+	/* FreeBSD/PS5 kernel %gs and native thread layout. */
 	unsigned long pc_curthread_off;
 	/* Acquire without blocking or unwinding; nonzero means success. */
 	int (*mutex_trylock)(struct lkl_mutex *mutex);
@@ -476,6 +490,20 @@ struct lkl_smp_host_operations {
 	void (*sem_down_cleanup)(struct lkl_sem *sem, void (*cancel)(void));
 	/* Requested microseconds; elapsed TSC cycles or ~0ULL if unsafe. */
 	unsigned long long (*thread_yield)(unsigned int usec);
+	/*
+	 * Resolve handle and generation through the core's live endpoint table.
+	 * Never retain a native thread pointer in queued Linux work: the native
+	 * thread can exit while the Linux task_struct remains referenced.
+	 * Under the endpoint lock, read requested and update applied under the
+	 * native thread lock. Returns zero if the endpoint is gone.
+	 */
+	unsigned int (*thread_set_priority)(void *handle,
+					   unsigned long long generation,
+					   struct lkl_host_priority *priority);
+	unsigned long td_emuldata_off;
+	/* Grant wins over DEAD or timeout. Returns zero without a grant. */
+	int (*sem_down_carrier)(struct lkl_sem *sem, enum lkl_carrier_wait mode);
+	void (*dead_unwind)(void); /* DEAD already published; never returns */
 };
 
 int lkl_register_smp_host_ops(const struct lkl_smp_host_operations *ops,

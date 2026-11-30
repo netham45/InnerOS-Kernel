@@ -622,7 +622,9 @@ void lkl_cpu_kick(int nr, unsigned long events)
 	__atomic_fetch_or(&cpu->events, events, __ATOMIC_SEQ_CST);
 	/* The releasing holder also rechecks the bits after clearing owner. */
 	if (READ_ONCE(cpu->owner) ||
-	    READ_ONCE(cpu->idle_state) != LKL_IDLE_WAITING)
+	    (READ_ONCE(cpu->carrier_wake) &
+	     (LKL_IDLE_WAITING | LKL_IDLE_CREDIT | LKL_IDLE_CANCELLED)) !=
+	    LKL_IDLE_WAITING)
 		return;
 	sender = lkl_cpu_self();
 	if (sender >= 0) {
@@ -756,7 +758,8 @@ out:
 
 void lkl_cpu_dead_release(void)
 {
-	struct lkl_cpu *cpu = lkl_cpu_this();
+	int nr = lkl_cpu_self_host();
+	struct lkl_cpu *cpu = nr < 0 ? NULL : &lkl_cpus[nr];
 	struct lkl_cpu_cancelled cancelled;
 
 	if (!cpu)
@@ -842,7 +845,11 @@ void wakeup_idle_host_task(void);
 
 void lkl_cpu_register_idle_host(int nr, struct task_struct *task)
 {
-	WRITE_ONCE(lkl_cpus[nr].idle_host, task);
+	struct lkl_cpu *cpu = &lkl_cpus[nr];
+
+	if (task)
+		WRITE_ONCE(cpu->carrier_wake, 0);
+	smp_store_release(&cpu->idle_host, task);
 }
 
 bool lkl_cpu_is_idle_host(const struct task_struct *task)
@@ -850,6 +857,100 @@ bool lkl_cpu_is_idle_host(const struct task_struct *task)
 	int nr = task_cpu(task);
 
 	return lkl_cpu_valid(nr) && task == READ_ONCE(lkl_cpus[nr].idle_host);
+}
+
+void lkl_cpu_carrier_ready(int nr, struct lkl_sem *sem)
+{
+	lkl_cpu_carrier_post(&lkl_cpus[nr], sem, LKL_IDLE_READY);
+}
+
+void lkl_cpu_carrier_retire(int nr, struct lkl_sem *sem)
+{
+	lkl_cpu_carrier_post(&lkl_cpus[nr], sem, LKL_IDLE_RETIRE);
+}
+
+/* No sleeping with the gate pinned or the transition lock held. With the
+ * shutdown sentinel set, no new locked owner can enter, and the static
+ * owner and wake words suffice even after the lock has been destroyed.
+ */
+static bool lkl_cpu_carrier_cancel(struct lkl_cpu *cpu)
+{
+	unsigned int gate = __sync_fetch_and_add(&cpu_shutdown_gate, 1);
+	struct lkl_mutex *lock = NULL;
+	unsigned int old;
+	bool cancelled = false;
+
+	if (gate < MAX_THREADS) {
+		lock = READ_ONCE(cpu_lock);
+		if (!lock || !lkl_smp_ops.mutex_trylock(lock))
+			goto out;
+	}
+	old = READ_ONCE(cpu->carrier_wake);
+	while (!READ_ONCE(cpu->owner) && !(old & LKL_IDLE_NOMINATED)) {
+		if (try_cmpxchg(&cpu->carrier_wake, &old,
+				old | LKL_IDLE_CANCELLED)) {
+			cancelled = true;
+			break;
+		}
+	}
+	if (lock)
+		lkl_ops->mutex_unlock(lock);
+out:
+	__sync_fetch_and_sub(&cpu_shutdown_gate, 1);
+	return cancelled;
+}
+
+/* A kick grant can predate READY, even after owner publication. Only the
+ * READY acknowledgement consumes the nomination or resumes a switch.
+ */
+static unsigned int lkl_cpu_carrier_wait(struct lkl_cpu *cpu,
+					struct lkl_sem *sem)
+{
+	bool dead = false;
+
+	for (;;) {
+		unsigned int old = READ_ONCE(cpu->carrier_wake);
+		unsigned int clear = LKL_IDLE_CREDIT | LKL_IDLE_READY | LKL_IDLE_RETIRE;
+		enum lkl_carrier_wait mode = LKL_CARRIER_REPORT_DEAD;
+
+		if (old & LKL_IDLE_NOMINATED)
+			mode = LKL_CARRIER_GRANT;
+		else if (dead)
+			mode = LKL_CARRIER_SLICE;
+
+		if (!lkl_smp_ops.sem_down_carrier(sem, mode)) {
+			/* Real shutdown already closed admission. */
+			if (!dead && READ_ONCE(cpu_shutdown_gate) < MAX_THREADS)
+				lkl_cpu_quiesce_try();
+			dead = true;
+			if (lkl_cpu_carrier_cancel(cpu)) {
+				lkl_smp_ops.dead_unwind();
+				unreachable();
+			}
+			continue;
+		}
+
+		old = READ_ONCE(cpu->carrier_wake);
+		do {
+			if (old & LKL_IDLE_READY)
+				clear |= LKL_IDLE_NOMINATED | LKL_IDLE_WAITING;
+		} while (!try_cmpxchg(&cpu->carrier_wake, &old, old & ~clear));
+		if (old & LKL_IDLE_RETIRE) {
+			kasan_unpoison_stack();
+			lkl_ops->thread_exit();
+			unreachable();
+		}
+		if (!(old & LKL_IDLE_NOMINATED) || (old & LKL_IDLE_READY))
+			return old;
+	}
+}
+
+void lkl_cpu_carrier_switch_wait(int nr, struct lkl_sem *sem)
+{
+	struct lkl_cpu *cpu = &lkl_cpus[nr];
+
+	while (!(lkl_cpu_carrier_wait(cpu, sem) & LKL_IDLE_READY))
+		;
 }
 
 void lkl_cpu_idle_release(int nr)
@@ -875,57 +976,36 @@ void lkl_cpu_idle_release(int nr)
 	lkl_thread_token_leave();
 	lkl_ops->mutex_lock(cpu_lock);
 	cpu->count = 0;
-	WRITE_ONCE(cpu->idle_state, LKL_IDLE_WAITING);
+	__atomic_fetch_or(&cpu->carrier_wake, LKL_IDLE_WAITING, __ATOMIC_RELEASE);
 	lkl_cpu_release_locked(cpu);
 
 	for (;;) {
-		bool scheduled;
+		unsigned int wake = lkl_cpu_carrier_wait(cpu, sem);
 		unsigned int gate;
-		lkl_thread_t owner;
 
-		lkl_ops->sem_down(sem);
-		if (!READ_ONCE(cpu->idle_host))
-			break;		/* unregister + wake by syscalls_cleanup() */
+		/* Inherited ownership keeps the CPU live even after close. */
+		if (wake & LKL_IDLE_READY)
+			return;
 		gate = __sync_fetch_and_add(&cpu_shutdown_gate, 1);
-		/*
-		 * After gate closure an existing scheduler handoff still owns
-		 * this token and must finish dropping its inherited rq lock.
-		 */
-		owner = READ_ONCE(cpu->owner);
-		if (gate >= MAX_THREADS &&
-		    (!owner || !lkl_ops->thread_equal(owner, self))) {
+		if (gate >= MAX_THREADS) {
 			__sync_fetch_and_sub(&cpu_shutdown_gate, 1);
 			continue;
 		}
 		lkl_ops->mutex_lock(cpu_lock);
-		scheduled = cpu->owner && lkl_ops->thread_equal(cpu->owner, self);
-		if (scheduled) {
-			/*
-			 * A concurrent idle kick may have left one counted post.
-			 * Consume it at the next idle wait, after dropping the
-			 * token and completing any pending scheduler handoff.
-			 */
-			xchg(&cpu->idle_state, LKL_IDLE_RUNNING);
-		} else if (lkl_cpu_stopping()) {
-			lkl_ops->mutex_unlock(cpu_lock);
-			__sync_fetch_and_sub(&cpu_shutdown_gate, 1);
-			continue;
-		} else if (!cpu->owner && !cpu->handoffs && !cpu->target_handoff) {
-			WRITE_ONCE(cpu->idle_state, LKL_IDLE_RUNNING);
-			lkl_cpu_acquire_locked(cpu, self, false);
-		} else {
-			WRITE_ONCE(cpu->idle_state, LKL_IDLE_WAITING);
+		if (lkl_cpu_stopping() || cpu->owner || cpu->handoffs ||
+		    cpu->target_handoff) {
 			lkl_ops->mutex_unlock(cpu_lock);
 			__sync_fetch_and_sub(&cpu_shutdown_gate, 1);
 			continue;
 		}
+		__atomic_fetch_and(&cpu->carrier_wake, ~LKL_IDLE_WAITING,
+				   __ATOMIC_RELEASE);
+		lkl_cpu_acquire_locked(cpu, self, false);
 		lkl_ops->mutex_unlock(cpu_lock);
 		__sync_fetch_and_sub(&cpu_shutdown_gate, 1);
-		if (!scheduled)
-			lkl_cpu_enter(cpu);
+		lkl_cpu_enter(cpu);
 		return;
 	}
-	lkl_ops->thread_exit();
 }
 
 /* SMP releases from the parked idle host outside the swapper's RCU EQS. */

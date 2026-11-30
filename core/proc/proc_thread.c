@@ -178,6 +178,11 @@ lkl_thread_start(void *arg, void *frame)
     (void)frame;
     ep->bsd_tid = FLD32(td, VK->thread_td_tid);
     run.ep = ep; run.td = td; run.bound = 0; run.err = 0;
+#ifdef LKL_SMP
+    if (lkl_host_endpoint_current(&ep->kt.current) != 0)
+        run.err = LKL_ENOMEM;
+    else
+#endif
     if (lkl_host_entry_run(&fe, thread_body, &run) != LKL_HOST_ENTRY_NORMAL) {
         run.err = LKL_ENXIO;                                /* DEAD: fail the start without touching Linux again */
         proc_step_note(PS_START_DEAD, LKL_ENXIO);
@@ -195,7 +200,9 @@ lkl_thread_start(void *arg, void *frame)
     }
     if (bound)
         (void)lkl_external_task_unbind(ep->handle);
+#ifndef LKL_SMP
     FLDPTR(td, VK->thread_td_emuldata) = NULL;
+#endif
     proc_ep_unlink(ep);
     ep->error = err;
     __atomic_store_n(&ep->state, EP_FAILED, __ATOMIC_RELEASE);
@@ -204,6 +211,9 @@ lkl_thread_start(void *arg, void *frame)
     ep->pr->nthreads--;
     proc_unlock();
     lkl_host_thread_forget();
+#ifdef LKL_SMP
+    FLDPTR(td, VK->thread_td_emuldata) = NULL;
+#endif
     PHOST->sem_up(ep->done);
     proc_ep_put(ep);                                        /* the thread reference */
     (void)VI->kern_thr_exit(td);                            /* not the last thread: does not return */

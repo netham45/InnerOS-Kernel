@@ -46,6 +46,101 @@
 #include "lkl_loader.h"
 #include "lkl_pagealloc.h"
 #include "lkl_compat110.h"	/* stock FreeBSD 11.0 adapters, selected at compile time (nothing on 11.4 / 14.4) */
+#include "../../kernel/arch/lkl/include/uapi/asm/host_ops.h"
+/*
+ * Guest priorities use the FreeBSD ULE timeshare class only: native
+ * realtime (8..39) would outrank FreeBSD's own kernel workers (40..55).
+ * Negative nice and PI/RT are persistent per-thread user-priority lends.
+ * Positive nice is best effort: ULE recomputes td_base_user_pri using the
+ * shared native process's p_nice at its next interactivity update.
+ */
+static unsigned
+native_guest_user_prio(unsigned guest)
+{
+	static const struct {
+		unsigned first, last, best, worst;
+	} map[] = {
+		{ 1, 101, PRI_MIN_TIMESHARE, PRI_MIN_TIMESHARE },
+		{ 200, 219, PRI_MIN_TIMESHARE, PRI_MIN_TIMESHARE + 38 },
+		{ 220, 220, PRI_MAX_TIMESHARE, PRI_MAX_TIMESHARE },
+		{ 221, 239, PRI_MIN_TIMESHARE + 98, PRI_MIN_TIMESHARE + 136 },
+		{ 240, 240, PRI_MAX_TIMESHARE, PRI_MAX_TIMESHARE },
+	};
+	unsigned i;
+
+	for (i = 0; i < nitems(map); ++i) {
+		if (guest >= map[i].first && guest <= map[i].last) {
+			if (map[i].first == map[i].last)
+				return (map[i].best);
+			return (map[i].best + (guest - map[i].first) *
+			    (map[i].worst - map[i].best) /
+			    (map[i].last - map[i].first));
+		}
+	}
+	return (PRI_MAX_TIMESHARE);
+}
+
+static unsigned
+native_guest_priority_apply(void *target, unsigned native_tid, int native_pid,
+    struct lkl_host_priority *wanted)
+{
+	struct thread *td;
+	struct proc *p;
+	unsigned guest, priority;
+
+	if (native_tid == 0 || native_pid <= 0)
+		return (0);
+	/* tdfind returns with PROC_LOCK held, which pins the thread against
+	 * unlink/free.  The cached endpoint td is only an identity check:
+	 * SIGKILL can exit without passing the vec EXIT hook. */
+	td = tdfind((lwpid_t)native_tid, (pid_t)native_pid);
+	if (td == NULL)
+		return (0);
+	p = td->td_proc;
+	if (td != target) {
+		PROC_UNLOCK(p);
+		return (0);
+	}
+	thread_lock(td);
+	/* Snapshot only AFTER taking the native lock: a late deboost cannot
+	 * overwrite a newer boost delivered by the waking thread. */
+	guest = __atomic_load_n(&wanted->requested, __ATOMIC_ACQUIRE);
+	if (guest < 1 || (guest > 101 && guest < 200) || guest > 240 ||
+	    td->td_pri_class != PRI_TIMESHARE) {
+		thread_unlock(td);
+		PROC_UNLOCK(p);
+		return (0);
+	}
+	if (guest == __atomic_load_n(&wanted->applied, __ATOMIC_ACQUIRE)) {
+		thread_unlock(td);
+		PROC_UNLOCK(p);
+		return (guest);
+	}
+	priority = native_guest_user_prio(guest);
+	if (guest > 220) {
+		/* Lending only improves priority.  Save the native ULE base
+		 * before a positive nice / idle change and restore it on exit. */
+		if (wanted->native_base_user_pri == 0)
+			wanted->native_base_user_pri = td->td_base_user_pri;
+		sched_user_prio(td, (u_char)priority);
+	} else if (wanted->native_base_user_pri != 0) {
+		sched_user_prio(td, (u_char)wanted->native_base_user_pri);
+		wanted->native_base_user_pri = 0;
+	}
+	sched_lend_user_prio(td, (u_char)(guest > 220 ?
+	    PRI_MAX_TIMESHARE : priority));
+	/* sched_lend_user_prio defers deboost until userret; a guest endpoint
+	 * stays in kernel mode while running Linux user code, so apply now.
+	 * Do not cancel an unrelated native turnstile's inherited priority. */
+	if ((td->td_flags & TDF_BORROWING) == 0 &&
+	    td->td_priority != td->td_user_pri)
+		sched_prio(td, td->td_user_pri);
+	__atomic_store_n(&wanted->applied, guest, __ATOMIC_RELEASE);
+	thread_unlock(td);
+	PROC_UNLOCK(p);
+	return (guest);
+}
+
 
 /*
  * Test-only native observer/failure seam (kmod/lkl_ifacetest). Defined solely
@@ -878,6 +973,8 @@ lkl_native_tables(struct lkl_kimports *i, struct lkl_kabi *k)
 	BIND(kern_socketpair, kern_socketpair);
 	BIND(kern_writev, kern_writev);
 	BIND(kern_readv, kern_readv);
+	/* v5 reserved slot: native-only, does not change the PS5 wire ABI. */
+	i->reserved[0] = (lkl_u64)(uintptr_t)native_guest_priority_apply;
 	i->soupcall_set = native_soupcall_set;
 	i->soupcall_clear = native_soupcall_clear;
 	i->solisten_upcall_set = native_solisten_upcall_set;

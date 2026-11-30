@@ -116,14 +116,6 @@ out:
  */
 static struct task_struct *idle_host_tasks[NR_CPUS];
 
-void lkl_cpu_wake_idle_host(int cpu)
-{
-	struct task_struct *task = smp_load_acquire(&idle_host_tasks[cpu]);
-
-	if (task)
-		lkl_ops->sem_up(task_thread_info(task)->sched_sem);
-}
-
 static int idle_host_task_loop(void *arg)
 {
 	unsigned int cpu = (unsigned long)arg;
@@ -131,8 +123,8 @@ static int idle_host_task_loop(void *arg)
 	struct task_struct *task = current;
 
 	set_thread_flag(TIF_HOST_THREAD);
-	smp_store_release(&idle_host_tasks[cpu], task);
 	lkl_cpu_register_idle_host(cpu, task);
+	WRITE_ONCE(idle_host_tasks[cpu], task);
 	lkl_sched_park(task);
 
 	/*
@@ -258,8 +250,7 @@ void syscalls_cleanup(void)
 
 			lkl_cpu_register_idle_host(cpu, NULL);
 			WRITE_ONCE(idle_host_tasks[cpu], NULL);
-			WRITE_ONCE(ti->dead, true);
-			lkl_ops->sem_up(ti->sched_sem);
+			lkl_cpu_carrier_retire(cpu, ti->sched_sem);
 			lkl_ops->thread_join(ti->tid);
 			ti->tid = 0;
 		}

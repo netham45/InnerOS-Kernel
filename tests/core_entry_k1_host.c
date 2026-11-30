@@ -623,7 +623,9 @@ int lkl_external_task_fast_recheck(void *t) { (void)t; return -11; }
 int lkl_external_task_fast_ident(void *t, unsigned int nr, unsigned long long *r) { (void)t; (void)nr; (void)r; return 1; }   /* identity table: never reached while it is not enabled */
 void lkl_external_ident_enable(int on) { (void)on; }
 int lkl_external_task_fast_futex_wake(void *t, unsigned long a, unsigned long long *r) { (void)t; (void)a; (void)r; return 1; }
-void lkl_external_futex_fast_enable(int on) { (void)on; }
+static int m_futex_enabled, m_futex_unavailable;
+void lkl_external_futex_fast_enable(int on) { m_futex_enabled = on; }
+int lkl_external_futex_fast_supported(void) { return !m_futex_unavailable; }
 static unsigned m_entries_open, m_thread_dumps;
 lkl_u32 lkl_host_entries_open(void) { return m_entries_open; }
 void lkl_host_threads_dump(unsigned long base) { (void)base; m_thread_dumps++; }
@@ -1278,13 +1280,16 @@ static void test_k6_user_time(void)
     memset(&kt, 0, sizeof(kt)); memset(td, 0, sizeof(td));
     /* feature off: ABSENT offset, or no tick length, never notes anything */
     lkl_core_kabi.thread_td_uticks = LKL_KABI_ABSENT; lkl_core_kabi.k_UTICK_NS = 7874016;
+    CHECK_EQ(vec_user_time_due(td, &kt), 0);
     *uticks = 5; m_noted_ns = 0; m_noted_calls = 0;
     vec_note_user_time(td, &kt); *uticks = 9; vec_note_user_time(td, &kt);
     CHECK_EQ(m_noted_calls, 0); CHECK_EQ(kt.reserved[0], 0);
     lkl_core_kabi.thread_td_uticks = 16; lkl_core_kabi.k_UTICK_NS = 0;
+    CHECK_EQ(vec_user_time_due(td, &kt), 0);
     vec_note_user_time(td, &kt); CHECK_EQ(m_noted_calls, 0);
     /* on: the first entry only takes the baseline; later entries note (delta * tick) */
     lkl_core_kabi.k_UTICK_NS = 7874016;
+    CHECK_EQ(vec_user_time_due(td, &kt), 1);                                    /* first fast syscall must let ordinary entry establish the baseline */
     *uticks = 100; vec_note_user_time(td, &kt); CHECK_EQ(m_noted_calls, 0); CHECK_EQ(kt.reserved[0] >> 32, 1);
     *uticks = 103; vec_note_user_time(td, &kt); CHECK_EQ(m_noted_calls, 1); CHECK_EQ(m_noted_ns, 3ull * 7874016);
     vec_note_user_time(td, &kt); CHECK_EQ(m_noted_ns, 3ull * 7874016);          /* no ticks since: noted 0 (adds nothing) */
@@ -1390,6 +1395,36 @@ static void test_k6_perf(void)
     CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), 0);
     CHECK(m_host_cfg_flags & LKL_HOST_CFG_ALLOC_AUDIT);
     m_nkthread = 1; CHECK_EQ(ctlk(LKL_CTL_HALT, &h), 0); CHECK_EQ(ctlk(LKL_CTL_RESET, &r), 0);
+}
+
+static void test_fastfutex_boot(void)
+{
+    struct lkl_ctl_boot_args b;
+    struct lkl_ctl_halt_args h = { sizeof(h), 0, 50, 0 };
+    struct lkl_ctl_reset_args r = { sizeof(r) };
+
+    k1_fresh(); mocks_reset(); b = good_boot(); b.flags = LKL_BOOT_F_FASTFUTEX;
+    m_futex_unavailable = 1;
+    CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), LKL_ENOTSUP);
+    CHECK(!lkl_vec_fastfutex_enabled() && !m_futex_enabled);
+    m_futex_unavailable = 0;
+#ifdef LKL_SMP
+    b.flags |= LKL_BOOT_F_FASTIDENT;
+    CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), LKL_ENOTSUP);
+    b.flags &= ~LKL_BOOT_F_FASTIDENT;
+#endif
+    CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), 0);
+    CHECK(lkl_vec_fastfutex_enabled() && m_futex_enabled && !lkl_vec_fastident_enabled());
+    m_nkthread = 1;
+    CHECK_EQ(ctlk(LKL_CTL_HALT, &h), 0);
+    CHECK(!lkl_vec_fastfutex_enabled() && !m_futex_enabled);
+    CHECK_EQ(ctlk(LKL_CTL_RESET, &r), 0);
+    k1_fresh(); mocks_reset(); b = good_boot();
+    CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), 0);
+    CHECK(!lkl_vec_fastfutex_enabled() && !m_futex_enabled);
+    m_nkthread = 1;
+    CHECK_EQ(ctlk(LKL_CTL_HALT, &h), 0);
+    CHECK_EQ(ctlk(LKL_CTL_RESET, &r), 0);
 }
 
 static void test_k7_trace(void)
@@ -3077,6 +3112,7 @@ void k1_run(void)
     test_k6_lease_watchdog();
     test_k7_snapshots();
     test_k6_perf();
+    test_fastfutex_boot();
     test_k7_trace();
     test_ctl_lease_budget();
     test_k6_user_time();

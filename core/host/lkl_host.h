@@ -129,6 +129,13 @@ void lkl_host_hlock_unlock(void *l);
 
 /* ---- per-thread records ---------------------------------------------------- */
 
+#ifdef LKL_SMP
+/* Called by the endpoint before its first Linux entry. Its creator has
+ * already published this record in td_emuldata before making it runnable.
+ */
+int lkl_host_endpoint_current(struct lkl_td_rec *rec);
+#endif
+
 /* Call when a thread that was NOT created by thread_create (controller,
  * endpoint) leaves LKL for good (its tls slots and record are recycled).
  * Created kthreads clean up themselves. */
@@ -260,6 +267,17 @@ void lkl_host_threads_each(void (*fn)(void *td, const char *name, int kthread, v
 #define LKL_PRI_ROLE_DYING 4    /* HALT / DEAD sweep (proc_dead_sweep), with the process lock held: `td` is the FIRST thread of a process that is about to be SIGKILLed; the policy may make its threads able to run and die.  Never returns 1, no LEAVE. */
 #define LKL_PRI_ROLE_LEAK 3     /* at the START of an entry whose thread record still says it lent itself a priority during the previous entry (kt->pri_slept): LEAVE was missed; the policy ends the lend and counts it (never returns 1) */
 extern int (*lkl_host_pri_hook)(void *td, int role);
+/* Native reprioritization, installed by the target at INIT (PS5) or by the
+ * FreeBSD loader's reserved kimport at BOOT.  The proc layer passes the
+ * endpoint's native identity; a cached td alone is NOT a lifetime pin
+ * (SIGKILL can bypass vec EXIT).  FreeBSD resolves tid/pid with tdfind;
+ * PS5 applies only on the target's own thread.  Called only on changes,
+ * outside Linux scheduler locks. */
+extern unsigned int (*lkl_host_pri_apply)(void *td, lkl_u32 native_tid,
+					 lkl_s32 native_pid,
+					 struct lkl_host_priority *priority);
+unsigned int lkl_proc_guest_priority_apply(void *handle, lkl_u64 generation,
+					    struct lkl_host_priority *priority);
 
 /* The creation observer (a diagnostic, default off: a target installs it only under LKL_PRI_BORN, PS5 core/target/ps5/ps5_pri.c): the proc layer calls it for every new endpoint thread, twice, with the CREATING thread's td and the
  * NEW thread's td: stage 0 right after the new td took its fields from the creator / from fork1 (cookie 0, the return value is the observer's cookie), stage 1 after the scheduler was told and just before the thread is made

@@ -45,6 +45,15 @@ Explore three small state spaces rather than multiplying unrelated dimensions:
 * Carrier scheduling: repeated remote reschedule requests must not trap an idle
   host in __schedule_loop before its CPU event drain; non-carrier schedule
   retries drain any queued timer/IPI before the next pass (sched/core.c).
+* Timer: a local hrtimer deadline survives a native one-shot callback while
+  the carrier arms its semaphore wait. The host IRQ publication and idle
+  release recheck must deliver that callback; after processing the first
+  deadline, the remaining hrtimer must acquire a new native arm.
+
+* Identity snapshot: a borrower starts RCU before checking registry
+  membership/generation, and keeps it through the last task-field read.
+  Handle retirement unlinks under the same registry spinlock and defers
+  releasing its task reference until the RCU grace period completes.
 
 With finite callers/events and no productive cycle (puts, posts and drains
 spend one-shot work), exhaustive terminal-state checks rule out stranded FIFO
@@ -635,7 +644,115 @@ MUTANTS = {
     'borrow_with_runnable_parent': ('vfork-borrow', 'BORROWED_WITH_RUNNABLE_PARENT'),
     'grant_before_kernel_work': ('vfork-grant', 'GRANTED_WITH_KERNEL_WORK'),
     'refuse_busy_grant': ('vfork-late-enqueue', 'STRANDED_VFORK'),
+    'skip_timer_rearm': ('timer-rearm', 'LOST_TIMER_DEADLINE'),
+    'identity_free_before_rcu': ('identity-rcu', 'RCU_EARLY_FREE'),
+    'identity_ignore_generation': ('identity-rcu', 'WRONG_GENERATION'),
+    'run_before_current': ('current-record', 'LINUX_WITHOUT_CURRENT'),
+    'no_owner_rescan': ('current-record', 'HANDOFF_OWNER_LOST'),
 }
+
+
+class IdentitySnapshot(NamedTuple):
+    reader: int = 0  # new, RCU held, lookup done, copy done, unlocked
+    writer: int = 0  # registered, unlinked, call_rcu queued, freed, reused
+    registered: bool = True
+    generation: int = 7
+    accepted: bool = False
+    observed: int = 0
+
+
+def identity_steps(s, mutation):
+    if s.reader == 0:
+        yield 'identity-rcu-lock', s._replace(reader=1), None
+    if s.reader == 1:
+        matches = s.registered and (s.generation == 7 or
+                                    mutation == 'identity_ignore_generation')
+        yield 'identity-registry-check', s._replace(reader=2, accepted=matches), None
+    if s.reader == 2:
+        if s.accepted:
+            yield 'identity-read-task', s._replace(reader=3, observed=s.generation), None
+        else:
+            yield 'identity-reject', s._replace(reader=3), None
+    if s.reader == 3:
+        yield 'identity-rcu-unlock', s._replace(reader=4), None
+    if s.writer == 0:
+        yield 'registry-unlink', s._replace(writer=1, registered=False), None
+    if s.writer == 1:
+        yield 'schedule-rcu-reclaim', s._replace(writer=2), None
+    if s.writer == 2 and (s.reader in (0, 4) or
+                          mutation == 'identity_free_before_rcu'):
+        yield 'rcu-reclaim', s._replace(writer=3), (
+            'RCU_EARLY_FREE' if s.reader in (1, 2, 3) else None)
+    if s.writer == 3:
+        yield 'reuse-address', s._replace(writer=4, registered=True, generation=8), None
+
+
+def identity_check(s, terminal):
+    if s.accepted and s.observed and s.observed != 7:
+        return 'WRONG_GENERATION'
+    if terminal and (s.reader != 4 or s.writer != 4):
+        return 'STRANDED_IDENTITY'
+    return None
+
+
+IDENTITY_COVERAGE = ('identity-rcu-lock', 'identity-registry-check',
+                     'identity-read-task', 'identity-reject',
+                     'registry-unlink', 'schedule-rcu-reclaim',
+                     'rcu-reclaim', 'reuse-address')
+
+
+def identity_source_order():
+    from pathlib import Path
+
+    source = (Path(__file__).resolve().parents[1] /
+              'kernel/arch/lkl/kernel/external_handles.inc').read_text()
+    body = source.split('static int external_task_get_identity(', 1)[1].split(
+        'int lkl_external_task_get_identity(', 1)[0]
+    return (body.index('rcu_read_lock();') <
+            body.index('external_registry_lock_irqsave(flags);') <
+            body.index('identity->pid = task_tgid_nr(task);') <
+            body.index('rcu_read_unlock();'))
+
+
+class CurrentRecord(NamedTuple):
+    phase: int = 0
+    ti_cpu: int = -1
+
+
+def current_record_steps(s, mutation):
+    if s.phase == 0:
+        yield 'publish-record', s._replace(phase=1), None
+    if s.phase == 1:
+        yield 'install-bootstrap-ti', s._replace(phase=2, ti_cpu=0), None
+        if mutation == 'run_before_current':
+            yield 'run-before-bootstrap-ti', s, 'LINUX_WITHOUT_CURRENT'
+    if s.phase == 2:
+        yield 'run-linux', s._replace(phase=3), None
+    if s.phase == 3:
+        # The waker publishes this td as owner of CPU1, but never writes
+        # its record. The waking td's old TI still refers to CPU0.
+        yield 'handoff-publish-owner', s._replace(phase=4), None
+    if s.phase == 4:
+        owners = (None, 'self')
+        hinted = owners[s.ti_cpu] == 'self'
+        owns = hinted or (mutation != 'no_owner_rescan' and 'self' in owners)
+        yield 'owner-check-with-old-ti', s._replace(phase=5), (
+            None if owns else 'HANDOFF_OWNER_LOST')
+    if s.phase == 5:
+        yield 'reinstall-on-waking-thread', s._replace(phase=6, ti_cpu=1), None
+    if s.phase == 6:
+        yield 'unbind-current', s._replace(phase=7, ti_cpu=-1), None
+
+
+def current_record_check(s, terminal):
+    if terminal and (s.phase != 7 or s.ti_cpu != -1):
+        return 'CURRENT_NOT_CLEARED'
+    return None
+
+
+CURRENT_COVERAGE = ('publish-record', 'install-bootstrap-ti', 'run-linux',
+                    'handoff-publish-owner', 'owner-check-with-old-ti',
+                    'reinstall-on-waking-thread', 'unbind-current')
 
 
 def run(case, mutation=None):
@@ -650,11 +767,22 @@ def run(case, mutation=None):
                        lambda s, terminal: lazy_check(s, terminal, direct, sleep))
     if case == 'pinned-retry':
         return explore(PinnedRetry(), lambda s: pinned_retry_steps(s, mutation), pinned_retry_check)
+    if case == 'identity-rcu':
+        return explore(IdentitySnapshot(), lambda s: identity_steps(s, mutation),
+                       identity_check)
     if case in VFORK_CASES:
         initial, _ = VFORK_CASES[case]
         return explore(initial, lambda s: vfork_steps(s, mutation), vfork_check)
     if case == 'confirm':
         return explore(Confirm(), lambda s: confirm_steps(s, mutation), confirm_check)
+    if case == 'timer-rearm':
+        return explore(TimerInterleave(),
+                       lambda s: timer_interleaving_steps(s, mutation),
+                       timer_interleaving_check)
+    if case == 'current-record':
+        return explore(CurrentRecord(),
+                       lambda s: current_record_steps(s, mutation),
+                       current_record_check)
     return explore(Wake(remaining=int(case[-1])), lambda s: wake_steps(s, mutation), wake_check)
 
 
@@ -738,6 +866,61 @@ def relax_policy_model():
     return True
 
 
+class TimerInterleave(NamedTuple):
+    now: int = 0
+    owner: int = CARRIER
+    latch: int = RUNNING
+    posts: int = 0
+    pending: int = 3  # hrtimers due at logical times 1 and 2
+    callout_due: int = 1
+    host_irq: bool = False
+    events: bool = False
+
+
+def timer_interleaving_steps(s, mutation):
+    if s.now < 2:
+        yield 'clock-advance', s._replace(now=s.now + 1), None
+    if s.owner == CARRIER and s.latch == RUNNING and not s.events:
+        yield 'arm-idle', s._replace(latch=WAITING), None
+    if s.owner == CARRIER and s.latch == WAITING:
+        notified = s.events
+        yield 'publish-free-recheck', s._replace(
+            owner=FREE, latch=NOTIFIED if notified else WAITING,
+            posts=s.posts + int(notified)), None
+    if s.callout_due and s.now >= s.callout_due:
+        yield 'native-fire', s._replace(callout_due=0, host_irq=True), None
+    if s.host_irq:
+        notify = s.owner == FREE and s.latch == WAITING
+        yield 'host-dispatch', s._replace(
+            host_irq=False, events=True,
+            latch=NOTIFIED if notify else s.latch,
+            posts=s.posts + int(notify)), None
+    if s.owner == FREE and s.posts:
+        yield 'resume-carrier', s._replace(
+            owner=CARRIER, latch=RUNNING, posts=s.posts - 1), None
+    if s.owner == CARRIER and s.latch == RUNNING and s.events:
+        expired = (1 if s.now >= 1 else 0) | (2 if s.now >= 2 else 0)
+        pending = s.pending & ~expired
+        due = 2 if pending and mutation != 'skip_timer_rearm' else 0
+        label = ('expire-second' if not pending else
+                 'rearm-second' if due else 'expire-first')
+        yield label, s._replace(events=False, pending=pending,
+                                callout_due=due), None
+
+
+def timer_interleaving_check(s, terminal):
+    if s.posts != int(s.latch == NOTIFIED):
+        return 'BAD_TIMER_WAKE_POST'
+    if terminal and s.pending:
+        return 'LOST_TIMER_DEADLINE'
+    return None
+
+
+TIMER_COVERAGE = ('arm-idle', 'publish-free-recheck', 'native-fire',
+                  'host-dispatch', 'resume-carrier', 'rearm-second',
+                  'expire-second')
+
+
 def carrier_schedule_model():
     """A perpetually rescheduled carrier must reach its outer event pump."""
     from pathlib import Path
@@ -786,8 +969,225 @@ def carrier_schedule_model():
     return True
 
 
+def carrier_capacity_model(saturate):
+    """Model 16(a): the physical slot, a FIFO grant, and delayed posters.
+
+    Both receivers use the same down operation. Idle can proceed on either
+    wake; the switch receiver loops until scheduler publication. A delayed
+    idle post may still arrive after the receiver re-arms.
+    """
+    from itertools import permutations
+
+    for receiver in ('idle', 'switch'):
+        for order in permutations(('kick', 'publish', 'post', 'down', 'take')):
+            if order.index('post') < order.index('publish'):
+                continue
+            if order.index('take') < order.index('down'):
+                continue
+            available = 0
+            for _ in range(32):
+                queued = granted = ready = resumed = False
+                for step in order:
+                    if step == 'publish':
+                        ready = True
+                    elif step in ('kick', 'post'):
+                        if queued:
+                            queued, granted = False, True
+                        elif not (saturate and available):
+                            available += 1
+                    elif step == 'down':
+                        if available:
+                            available -= 1
+                            granted = True
+                        else:
+                            queued = True
+                    elif granted:
+                        granted = False
+                        resumed = receiver == 'idle' or ready
+                        if not resumed:
+                            if available:
+                                available -= 1
+                                granted = True
+                            else:
+                                queued = True
+                    if available > 1:
+                        return False
+                if not resumed:
+                    if not (granted or available) or not ready:
+                        return False
+                    if not granted:
+                        available -= 1
+    return True
+
+
+class Carrier(NamedTuple):
+    owner: int = 0                  # free, predecessor, carrier
+    switch: int = 0                 # dequeue, nominate, transfer, finish, READY
+    kick: int = 0                   # unprepared, checked free, credit published
+    pending: int = 0
+    posted: int = 0
+    granted: int = 0
+    ready: bool = False
+    retire: bool = False
+    dead: bool = False
+    closed: bool = False
+    cancelled: bool = False
+    resumed: bool = False
+    exited: bool = False
+    cycle: int = 0
+    fresh: bool = False
+    on_cpu: bool = False
+    waker: int = 0                  # none, IRQ-off spin, resolved
+
+
+def carrier_steps(s, receiver, dying, mutation):
+    def move(label, **kw):
+        return label, s._replace(**kw), None
+
+    def publish(label, **kw):
+        outstanding = s.pending + s.posted + s.granted
+        post = not outstanding or mutation == 'dual-post'
+        return move(label, pending=s.pending + post, **kw)
+
+    if not s.closed:
+        yield move('shutdown', closed=True)
+    if not s.dead:
+        yield move('DEAD', dead=True, closed=True)
+    if s.resumed and s.cycle < 2 and s.waker != 1:
+        yield ('rearm', Carrier(kick=int(s.kick == 1), dead=s.dead,
+                                closed=s.closed, cycle=s.cycle + 1), None)
+    if not dying and 1 <= s.switch <= 3 and s.waker == 0:
+        yield move('remote-waker-irq-off', waker=1)
+    if s.waker == 1 and not s.on_cpu:
+        yield move('remote-waker-resolved', waker=2)
+    if not s.exited and not s.resumed:
+        if not s.owner and s.kick == 0 and not s.closed:
+            yield move('kick-checked', kick=1)
+        if s.kick == 1 and not s.cancelled:
+            yield publish('kick-publish', kick=2)
+        if s.switch == 0 and not s.owner and not s.closed:
+            yield move('dequeue', owner=1, switch=1, on_cpu=True)
+        if s.switch == 1:
+            yield move('nominate', switch=2)
+        if s.switch == 2:
+            yield move('transfer', owner=2, switch=3)
+        if s.switch == 3:
+            yield move('finish-predecessor' if not dying else 'publish-dying-prev',
+                       switch=4, on_cpu=dying)
+        if s.switch == 4:
+            yield publish('ready-on-grant' if s.granted else
+                          'ready-on-pending' if s.pending else 'ready-publish',
+                          switch=5, ready=True)
+        if s.closed and not s.owner and not s.pending and s.kick != 1 and not s.retire:
+            yield publish('retire-with-credit' if s.posted or s.granted else 'retire',
+                          retire=True)
+        if s.dead and not s.posted and not s.granted:
+            if not s.owner or mutation == 'cancel-predecessor' and s.owner == 1:
+                yield move('cancel-before-nomination', cancelled=True, exited=True)
+            elif s.switch < 5 or s.pending:
+                yield move(f'defer-cancel-{s.switch}')
+                if s.switch == 1 and s.waker == 1:
+                    yield move('defer-cancel-dequeued-waker')
+        if s.posted and not s.granted:
+            yield move('down', posted=s.posted - 1, granted=1)
+        if s.granted:
+            if s.retire:
+                yield move('retire-ack', granted=0, retire=False, exited=True)
+            elif s.ready:
+                yield move('incoming-finish' if dying else 'resume',
+                           granted=0, ready=False, resumed=True, on_cpu=False)
+            else:
+                yield move(f'{receiver}-kick-ack-{s.switch}', granted=0)
+                if receiver == 'idle' and not s.owner and not s.closed:
+                    yield move('idle-fresh-claim', owner=2, granted=0,
+                               resumed=True, fresh=True)
+    if s.pending:
+        yield move('physical-post', pending=s.pending - 1, posted=s.posted + 1)
+
+
+def carrier_credit_check(s, terminal):
+    if s.pending + s.posted + s.granted > 1:
+        return 'carrier credit overflow'
+    if s.cancelled and s.owner:
+        return 'cancelled a dequeued predecessor'
+    if s.resumed and (s.owner != 2 or not s.fresh and s.switch != 5):
+        return 'resumed before predecessor publication'
+    if s.switch == 5 and not s.resumed and not (s.pending or s.posted or s.granted):
+        return 'lost scheduler wake'
+    if s.waker == 2 and s.on_cpu:
+        return 'remote waker passed on_cpu prematurely'
+    if terminal and s.owner and not s.resumed:
+        return 'lost scheduler wake'
+    if terminal and s.retire and not s.exited:
+        return 'lost retirement wake'
+    return None
+
+
+def carrier_credit_model():
+    ok = True
+    for receiver in ('idle', 'switch'):
+        for dying in (False, True):
+            for mutation, expected in ((None, None),
+                                       ('dual-post', 'carrier credit overflow'),
+                                       ('cancel-predecessor', 'cancelled a dequeued predecessor')):
+                states, covered, bad, path = explore(
+                    Carrier(), lambda s: carrier_steps(s, receiver, dying, mutation),
+                    carrier_credit_check)
+                required = {'kick-checked', 'ready-on-grant', 'ready-on-pending',
+                            'retire-with-credit', 'cancel-before-nomination',
+                            *(f'defer-cancel-{phase}' for phase in (1, 2, 3, 4, 5)),
+                            f'{receiver}-kick-ack-3',
+                            'rearm', 'incoming-finish' if dying else 'resume'}
+                if receiver == 'idle':
+                    required.add('idle-fresh-claim')
+                if not dying:
+                    required.update(('remote-waker-irq-off', 'remote-waker-resolved',
+                                     'defer-cancel-dequeued-waker'))
+                missing = required - covered if mutation is None else set()
+                match = bad == expected and not missing
+                print('OK' if match else 'FAIL', 'carrier-credit', receiver, dying,
+                      mutation, states, bad, sorted(missing))
+                if not match and path:
+                    print(path)
+                ok &= match
+    return ok
+
+
+def carrier_lifetime_model():
+    """The HALT watchdog, carrier retry and host quiet budget are independent."""
+    for drain in (None, 950, 1050):
+        for closure in ('advisory', 'shutdown-cleanup', 'shutdown-worker-DEAD'):
+            pin = True                   # kick winner delayed before physical up
+            destroyed = unregistered = joined = False
+            quiet_at = None
+            for now in range(0, 3100, 50):
+                busy = drain is None or now < drain
+                if closure == 'shutdown-cleanup' and not busy and not pin:
+                    destroyed = unregistered = True
+                if not busy and quiet_at is None:
+                    # Can cancel without lock access even if shutdown never
+                    # reaches unregister; start DEAD's quiet timer only now.
+                    quiet_at = now
+                assert not (destroyed and pin)
+                if now == 1100:
+                    assert not destroyed
+                    pin = False
+                if quiet_at is not None and now == 1200:
+                    joined = True        # successful join, not attempted join
+                assert not joined or quiet_at is not None
+                if now == 1000:
+                    watchdog_failed = busy
+            assert watchdog_failed == (drain is None or drain > 1000)
+            assert quiet_at == drain
+            assert not unregistered or closure == 'shutdown-cleanup' and joined
+            assert joined == (drain is not None)
+    return True
+
+
 def main():
-    cases = (*LEASE_CASES, 'wake-1', 'wake-2', 'confirm', *LAZY_CASES, 'pinned-retry', *VFORK_CASES)
+    cases = (*LEASE_CASES, 'wake-1', 'wake-2', 'confirm', *LAZY_CASES, 'pinned-retry', *VFORK_CASES, 'timer-rearm')
+    cases += ('identity-rcu',)
+    cases += ('current-record',)
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument('--case', choices=cases + ('carrier-schedule',))
     p.add_argument('--mutation', choices=MUTANTS)
@@ -800,10 +1200,16 @@ def main():
                 required = LEASE_CASES[case][2]
             elif case in LAZY_CASES:
                 required = LAZY_CASES[case][2]
+            elif case == 'identity-rcu':
+                required = IDENTITY_COVERAGE
+            elif case == 'timer-rearm':
+                required = TIMER_COVERAGE
             elif case == 'pinned-retry':
                 required = PINNED_COVERAGE
             elif case in VFORK_CASES:
                 required = VFORK_CASES[case][1]
+            elif case == 'current-record':
+                required = CURRENT_COVERAGE
             else:
                 required = CONFIRM_COVERAGE if case == 'confirm' else WAKE_COVERAGE
             ok &= report(case, required=required)
@@ -812,8 +1218,15 @@ def main():
         ok &= nap_site_model()
         ok &= relax_policy_model()
         ok &= carrier_schedule_model()
+        ok &= carrier_capacity_model(True) and not carrier_capacity_model(False)
+        ok &= carrier_credit_model()
+        ok &= carrier_lifetime_model()
+        ok &= identity_source_order()
         print('RESULT', 'OK' if ok else 'FAIL')
         return 0 if ok else 1
+    if a.case == 'identity-rcu' and not identity_source_order():
+        print('FAIL identity-rcu: missing RCU coverage in source')
+        return 1
     if a.case == 'carrier-schedule':
         ok = carrier_schedule_model()
         print('RESULT', 'OK' if ok else 'FAIL')

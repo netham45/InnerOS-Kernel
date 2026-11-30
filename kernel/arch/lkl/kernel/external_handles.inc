@@ -313,6 +313,12 @@ static void init_handle(struct lkl_external_task *handle,
 	handle->registry_generation = ++external_handle_generation;
 	if (unlikely(!handle->registry_generation))
 		handle->registry_generation = ++external_handle_generation;
+	/* The scheduler may queue a PI change while the native owner runs
+	 * without a CPU token.  Its worker carries only this checked identity,
+	 * never a native thread pointer which could outlive the endpoint. */
+	WRITE_ONCE(task->thread.host_priority_handle, handle);
+	WRITE_ONCE(task->thread.host_priority_generation,
+		   handle->registry_generation);
 	hash_add(external_handle_index, &handle->registry_node, (unsigned long)handle);
 	list_add_tail_rcu(&handle->list, &external_tasks);
 	external_registry_unlock_irqrestore(flags);
@@ -1046,6 +1052,9 @@ static int external_task_bind_cpu_held(
 	handle->task->thread.ext_user_active = false;
 	handle->task->thread.ext_user_task = NULL;
 #ifdef CONFIG_LKL_SMP
+	/* A queued PI change may have preceded endpoint publication: apply
+	 * the child's own class now, before its first native user return. */
+	lkl_sched_host_priority_apply(handle->task);
 	if (diagnostic) {
 		diagnostic->state = READ_ONCE(handle->state);
 		diagnostic->owner_thread = caller;
@@ -1483,49 +1492,73 @@ int lkl_external_task_fast_ident(struct lkl_external_task *handle, u32 nr, u64 *
 #endif
 }
 
-/*
- * Private FUTEX_WAKE fast path (docs/PS5_FUTEX_WAKE_FAST.md): lkl_external_task_fast_futex_wake() answers futex(uaddr, FUTEX_WAKE_PRIVATE | FUTEX_WAKE_BITSET_PRIVATE, ...) with
- * "0 woken" without the CPU lease when the futex hash bucket of (mm, uaddr) has no waiter.  No gate and no snapshot: the bucket counter (kernel/futex/futex.h, lkl_futex_waiters_zero) is
- * the whole state, ordered against a concurrent waiter by the Dekker pair [waker: user store of the futex word; FENCE; read counter] / [waiter: counter++; FENCE; read the futex word].  The
- * policy half is the identity path's: the same quiet predicate before and after, uncharged native user time refuses.  Every refusal leaves everything untouched.
- */
-#ifndef CONFIG_LKL_SMP
+/* Keep off-token call chains out of instrumented builds unless qualified. */
+#if defined(CONFIG_FUTEX) && defined(CONFIG_MMU) && !defined(CONFIG_FAIL_FUTEX) && \
+    !defined(CONFIG_KASAN) && !defined(CONFIG_KCSAN) && !defined(CONFIG_KCOV) && \
+    !defined(CONFIG_UBSAN) && !defined(CONFIG_FUNCTION_TRACER) && !defined(CONFIG_GCOV_KERNEL)
+#define LKL_FUTEX_FAST_SUPPORTED 1
 extern bool lkl_futex_waiters_zero(struct mm_struct *mm, unsigned long uaddr);
 static int lkl_futex_fast_on;
+
+static bool lkl_fast_futex_accounting_due(struct lkl_external_task *handle,
+					  struct task_struct *task)
+{
+	if (READ_ONCE(handle->user_ns_pending))
+		return true;
+#ifdef CONFIG_LKL_SMP
+	return lkl_native_time_due(task);
+#else
+	return false;
 #endif
+}
+#endif
+
+int notrace lkl_external_futex_fast_supported(void)
+{
+	return IS_ENABLED(LKL_FUTEX_FAST_SUPPORTED);
+}
 
 void lkl_external_futex_fast_enable(int on)
 {
-#ifndef CONFIG_LKL_SMP
+#ifdef LKL_FUTEX_FAST_SUPPORTED
 	WRITE_ONCE(lkl_futex_fast_on, on != 0);
 #endif
 }
 
 int lkl_external_task_fast_futex_wake(struct lkl_external_task *handle, unsigned long uaddr, u64 *ret)
 {
-#ifdef CONFIG_LKL_SMP
-	return LKL_FAST_FUTEX_POLICY;
-#else
+#ifdef LKL_FUTEX_FAST_SUPPORTED
+	struct task_struct *task;
 	struct mm_struct *mm;
 
-	if (!handle || validate_handle(handle) || !READ_ONCE(lkl_futex_fast_on))
+	/*
+	 * Match native TLS before reading through the candidate. Only the
+	 * bound owner keeps the live task, its stack and its current mm pinned.
+	 */
+	if (!READ_ONCE(lkl_futex_fast_on) || !handle || require_bound(handle) ||
+	    validate_handle(handle))
 		return LKL_FAST_FUTEX_POLICY;
-	if (!lkl_fast_task_quiet(handle, handle->task))
+	task = handle->task;
+	if (!lkl_fast_task_quiet(handle, task))
 		return LKL_FAST_FUTEX_POLICY;
-	if (READ_ONCE(handle->user_ns_pending))
+	if (lkl_fast_futex_accounting_due(handle, task))
 		return LKL_FAST_FUTEX_ACCT;
-	if ((uaddr & 3) || uaddr > LKL_EXT_USER_TASK_SIZE - 4)	/* the ordinary entry answers -EINVAL / -EFAULT */
+	if ((uaddr & (sizeof(u32) - 1)) ||
+	    !lkl_ext_user_addr_limit_ok(uaddr, sizeof(u32), lkl_ext_user_task_size_of(task)))
 		return LKL_FAST_FUTEX_ARGS;
-	mm = READ_ONCE(handle->task->mm);			/* the endpoint's own task is in user mode: its mm cannot change or go away under us */
+	mm = READ_ONCE(task->mm);	/* exec/exit may change it between attempts */
 	if (!mm)
 		return LKL_FAST_FUTEX_POLICY;
-	__atomic_thread_fence(__ATOMIC_SEQ_CST);		/* (B): the waker's user store of the futex word is globally visible before the counter is read */
 	if (!lkl_futex_waiters_zero(mm, uaddr))
 		return LKL_FAST_FUTEX_NONEMPTY;
-	if (!lkl_fast_task_quiet(handle, handle->task))
+	if (!lkl_fast_task_quiet(handle, task))
 		return LKL_FAST_FUTEX_POLICY;
+	if (lkl_fast_futex_accounting_due(handle, task))
+		return LKL_FAST_FUTEX_ACCT;
 	*ret = 0;
 	return LKL_FAST_FUTEX_OK;
+#else
+	return LKL_FAST_FUTEX_POLICY;
 #endif
 }
 

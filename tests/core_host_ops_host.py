@@ -19,17 +19,24 @@ def main():
     ap.add_argument("--tsan", action="store_true")
     ap.add_argument("--asan", action="store_true")
     ap.add_argument("--smp", action="store_true", help="compile SMP host operations and exercise two-holder DEAD quiescence")
+    ap.add_argument("--current-diag", action="store_true", help="cross-check the SMP native current record against the diagnostic radix")
     ap.add_argument("--target", choices=("freebsd", "ps5"), default="freebsd", help="compile the host layer for this lkl_target.h target (granule-checking mock pmap)")
     ap.add_argument("--timeout", type=int, default=150)
     a = ap.parse_args()
+    if a.current_diag and not a.smp:
+        ap.error("--current-diag needs --smp")
     os.makedirs(OUT, exist_ok=True)
     variant = ("-ps5" if a.target == "ps5" else "") + ("-smp" if a.smp else "")
+    if a.current_diag:
+        variant += "-diag"
     exe = os.path.join(OUT, "core_host_ops_host" + ("_tsan" if a.tsan else "") + ("_asan" if a.asan else "") + variant.replace("-", "_"))
     cc = ["gcc", "-O1", "-g", "-pthread", "-Wall", "-Wextra", "-DLKL_HOST_TEST", "-DLKL_CORE_TEST=1", "-std=gnu11",
           "-I" + HOST, "-I" + os.path.join(ROOT, "core", "include"),
           "-I" + os.path.join(ROOT, "kernel", "arch", "lkl", "include")]
     if a.smp:
         cc.append("-DLKL_SMP=1")
+    if a.current_diag:
+        cc.append("-DLKL_CURRENT_DIAG=1")
     if a.target == "ps5":
         cc += ["-DLKL_TARGET_PS5=1", "-DLKL_PROF_GROUPS=12"]       # 12 = FT + MW: the PS5 default (0) compiles the missed-wake counters out, which this file asserts on (the FreeBSD tier's default is 12)
     if a.tsan:

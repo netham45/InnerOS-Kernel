@@ -706,9 +706,11 @@ static int boot_validate(void)
     if (a->ncpus > 1)
         return LKL_ENOTSUP;
 #else
-    if (a->flags & (LKL_BOOT_F_FASTIDENT | LKL_BOOT_F_FASTFUTEX))
-        return LKL_ENOTSUP;         /* those fast tables rely on a global lease */
+    if (a->flags & LKL_BOOT_F_FASTIDENT)
+        return LKL_ENOTSUP;         /* the identity gate depends on a global lease */
 #endif
+    if ((a->flags & LKL_BOOT_F_FASTFUTEX) && !lkl_external_futex_fast_supported())
+        return LKL_ENOTSUP;
     if ((a->flags & LKL_BOOT_F_EARLY_MOUNTS) && !(a->flags & LKL_BOOT_F_MOUNT_ROOT))
         return LKL_EINVAL;              /* the API mounts go into the new root */
     if (a->flags & LKL_BOOT_F_INITRD) {

@@ -31,14 +31,7 @@
 int lkl_mm_counter_cpu(void)
 {
 #ifdef CONFIG_LKL_SMP
-	struct thread_info *ti;
-
-	if (!lkl_smp_ops.thread_cur_slot || !lkl_cpu_held_by_self())
-		return -1;
-	ti = current_thread_info();
-	if (!ti || READ_ONCE(ti->cpu) >= nr_cpu_ids)
-		return -1;
-	return READ_ONCE(ti->cpu);
+	return lkl_cpu_self_host();
 #else
 	return lkl_cpu_held_by_self() ? 0 : -1;
 #endif
@@ -375,7 +368,7 @@ void lkl_cpu_relax_irq(void)
 	bool held;
 	u64 entry, cycles;
 
-	if (unlikely(!lkl_smp_ops.thread_cur_slot))
+	if (unlikely(!lkl_smp_ops.version))
 		return;
 	ti = current_thread_info();
 	if (!ti)

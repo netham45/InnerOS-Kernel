@@ -89,10 +89,15 @@ static void abort_unpublished_child(struct task_struct *task)
                 wake_up_new_task(task);
 }
 
+unsigned long lkl_ext_user_task_size_of(const struct task_struct *task)
+{
+	return READ_ONCE(task->thread.ia32_process) ? 0xffffe000UL :
+		LKL_EXT_USER_TASK_SIZE;
+}
+
 unsigned long lkl_ext_user_task_size(void)
 {
-	return current->thread.ia32_process ? 0xffffe000UL :
-		LKL_EXT_USER_TASK_SIZE;
+	return lkl_ext_user_task_size_of(current);
 }
 
 void lkl_set_personality(bool compat)
@@ -224,7 +229,18 @@ int lkl_ext_user_copy_thread(struct task_struct *task,
         task->thread.lifecycle_taken = false;
         task->thread.ext_user_signal_deliveries = 0;
         task->thread.ext_user_signal_returns = 0;
+#ifdef CONFIG_LKL_SMP
+	if (lkl_sched_host_priority_alloc(task))
+		return -ENOMEM;
+#endif
         set_tsk_thread_flag(task, TIF_HOST_THREAD);
+#ifdef CONFIG_LKL_SMP
+	/* Native fork/clone inherits the creator's host priority, not the
+	 * child's Linux class/nice after RESET_ON_FORK. */
+	WRITE_ONCE(task->thread.host_priority.requested, 0);
+	WRITE_ONCE(task->thread.host_priority.applied, 0);
+	lkl_sched_host_priority_changed(task);
+#endif
 
         current->thread.lifecycle.flags = args->flags;
         current->thread.lifecycle.tls = task->thread.fs_base;

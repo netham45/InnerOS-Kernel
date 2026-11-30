@@ -116,6 +116,8 @@ void lkl_external_task_note_user_ns(void *task, lkl_u64 ns) { (void)task; g_note
 static int g_fast_rc = VF_NORMAL; static uint64_t g_fast_rax;
 int vec_fast_try(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs)
 { (void)td; (void)kt; if (g_fast_rc == VF_DONE) regs->rax = g_fast_rax; return g_fast_rc; }
+int vec_fast_try_ia32(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs)
+{ return vec_fast_try(td, kt, regs); }
 void lkl_vec_fast_enable(void) {}
 void lkl_vec_fastident_enable(void) {}
 int lkl_vec_fastident_enabled(void) { return 0; }
@@ -144,7 +146,7 @@ static int hook_lifecycle(void *td, struct lkl_ktask *kt, long action, struct lk
 { (void)td; g_ops_calls++; g_ops_action = action; regs->rax = 0x777; if (g_ops_flag) kt->pri_slept = 1; return g_ops_ret; }
 static int g_fwd_calls, g_fwd_sig, g_fwd_code;
 static void hook_forward(void *td, struct lkl_ktask *kt, int sig, int code) { (void)td; (void)kt; g_fwd_calls++; g_fwd_sig = sig; g_fwd_code = code; }
-static const struct lkl_vec_ops g_ops = { hook_lifecycle, hook_forward, NULL, NULL };
+static const struct lkl_vec_ops g_ops = { hook_lifecycle, hook_forward, NULL, NULL, NULL };
 
 static void reset_world(void)
 {
@@ -256,10 +258,14 @@ static void t_segemu(void)
     CHECK_EQ(g_tf.tf_rip, 0x1234); CHECK_EQ(g_tf.tf_cs, 0x87); CHECK_EQ(g_tf.tf_fs, 0x97); CHECK_EQ(g_pcb.pcb_fsbase, 0x20001020);
     CHECK(strcmp(g_lockevents, "spPS") == 0); CHECK_EQ(g_exit1_calls, 0); CHECK_EQ(g_segemu.task, (void *)0x1234);
     lkl_vec_stats_get(&b); CHECK_EQ(b.segemu_done, a.segemu_done + 1); CHECK_EQ(b.segemu_declined, a.segemu_declined);
+    CHECK_EQ(b.segemu_redirect_count, a.segemu_redirect_count + 1);
+    CHECK(b.segemu_redirect_cycles > a.segemu_redirect_cycles);
 
     reset_world(); setup_frame(); umem_clear(); umem_insn(0, 0x401000, iretq, sizeof(iretq)); g_segemu.mutate = mut_segemu_ok;
     mk_ksi(&k, 11, 1, 9, 0); lkl_sv_sendsig(NULL, &k, NULL);
     CHECK_EQ(g_segemu.calls, 1); CHECK_EQ(g_segemu.rq.kind, LKL_SEGEMU_IRETQ); CHECK_EQ(g_segemu.rq.len, 2); CHECK_EQ(g_segemu.rq.ea, 0); CHECK_EQ(g_ext[E_FAULT].calls, 0);
+    lkl_vec_stats_get(&b);
+    CHECK_EQ(b.segemu_redirect_count, a.segemu_redirect_count + 2);
 
     reset_world(); setup_frame(); umem_clear(); umem_insn(0, 0x401000, movfs_ax, sizeof(movfs_ax)); g_tf.tf_rax = 0xffffffffffff0063ull; g_segemu.mutate = mut_segemu_ok;
     mk_ksi(&k, 11, 1, 9, 0); lkl_sv_sendsig(NULL, &k, NULL);
@@ -270,6 +276,8 @@ static void t_segemu(void)
     mk_ksi(&k, 11, 1, 9, 0); lkl_sv_sendsig(NULL, &k, NULL);
     CHECK_EQ(g_segemu.calls, 1); CHECK_EQ(g_segemu.rq.kind, LKL_SEGEMU_MOV_FS); CHECK_EQ(g_segemu.rq.len, 7); CHECK_EQ(g_segemu.rq.ea, 0x20000090);
     CHECK_EQ(g_segemu.rq.flags, LKL_SEGEMU_F_MEM); CHECK_EQ(g_segemu.rq.value, 0);
+    lkl_vec_stats_get(&b);
+    CHECK_EQ(b.segemu_redirect_count, a.segemu_redirect_count + 2); /* FS loads are not mode-switch redirects */
 
     /* rip-relative operand: the address of the NEXT instruction plus the displacement */
     {
@@ -285,6 +293,7 @@ static void t_segemu(void)
     CHECK_EQ(g_segemu.calls, 1); CHECK_EQ(g_ext[E_FAULT].calls, 1); CHECK_EQ(g_ext[E_FAULT].trap, 13); CHECK_EQ(g_ext[E_FAULT].err, 0x23);
     CHECK_EQ(g_ext[E_FAULT].in.rip, 0x401000); CHECK_EQ(g_ext[E_FAULT].in.cs, 0x43);       /* the fault saw the untouched image */
     lkl_vec_stats_get(&b); CHECK_EQ(b.segemu_declined, a.segemu_declined + 1); CHECK_EQ(b.segemu_done, a.segemu_done);
+    CHECK_EQ(b.segemu_redirect_count, a.segemu_redirect_count);
     CHECK(strcmp(g_lockevents, "spPS") == 0);
     /* a Linux error is a decline too (and counted) */
     reset_world(); setup_frame(); umem_clear(); umem_insn(0, 0x401000, iretq, sizeof(iretq)); g_segemu.ret = -12;
@@ -490,6 +499,13 @@ static void t_int80(void)
     CHECK_EQ(g_ext[E_SYS].in.rbx, 0xbbbb0000bbbbull); CHECK_EQ(g_ext[E_SYS].in.rdi, 0x1234);                        /* ebx stays in rbx: Linux reads its low half */
     CHECK_EQ(g_ext[E_SYS].in.rcx, 0x1111); CHECK_EQ(g_ext[E_SYS].in.r10, 0x2222); CHECK_EQ(g_ext[E_SYS].in.r11, 0x3333);
     lkl_vec_stats_get(&b); CHECK_EQ(b.int80_served, a.int80_served + 1); CHECK_EQ(b.int80_enosys, a.int80_enosys);
+    /* An ia32 time call can finish in the shared fast table, without a Linux entry. */
+    I80_SETUP(); g_i80.tf.tf_rax = LKL_IA32_NR_CLOCK_GETTIME;
+    g_fast_rc = VF_DONE; g_fast_rax = 777;
+    lkl_fetch_syscall_args(&g_td);
+    CHECK_EQ(lkl_dispatch(&g_td, NULL), LKL_VEC_EJUSTRETURN);
+    CHECK_EQ(g_ext[E_SYS].calls, 0); CHECK_EQ(g_i80.tf.tf_rax, 777);
+    g_fast_rc = VF_NORMAL;
     /* eax 123 */
     I80_SETUP(); g_i80.tf.tf_rax = 123; lkl_fetch_syscall_args(&g_td); lkl_dispatch(&g_td, NULL);
     CHECK_EQ(g_ext[E_SYS].calls, 1); CHECK_EQ(g_ext[E_SYS].in.rax, LKL_NR_IA32_TAG | 123);
@@ -1444,7 +1460,7 @@ static void t_dispatch(void)
 
 static int hook_vfork(void *td, struct lkl_ktask *kt, long action, struct lkl_vec_regs *regs)
 { if (action != 4) return LKL_VEC_RESUME; return lkl_vec_vfork_wait(td, kt, regs) ? LKL_VEC_NORETURN : LKL_VEC_DONE; }
-static const struct lkl_vec_ops g_vfork_ops = { hook_vfork, NULL, NULL, NULL };
+static const struct lkl_vec_ops g_vfork_ops = { hook_vfork, NULL, NULL, NULL, NULL };
 
 
 struct lkl_ktask *vec_ktask_of(void *td);                /* vec_dispatch.c (hidden visibility, same test binary) */
@@ -1782,7 +1798,7 @@ static void t_signal_map(void)
 
 static int g_kill_calls; static struct lkl_ktask *g_kill_kt;
 static void hook_kill(struct lkl_ktask *kt) { g_kill_calls++; g_kill_kt = kt; }
-static const struct lkl_vec_ops g_ops_kill = { NULL, NULL, hook_kill, NULL };
+static const struct lkl_vec_ops g_ops_kill = { NULL, NULL, hook_kill, NULL, NULL };
 static void kill_pending(void) { g_td.td_siglist[0] |= 1u << 8; }
 static void (*g_inject)(void);
 static void inject_mutate(struct lkl_vec_regs *r) { (void)r; if (g_inject) g_inject(); }
@@ -1876,7 +1892,7 @@ static void t_sleep_and_kill(void)
 
 static int g_det_calls; static void *g_det_td; static struct lkl_ktask *g_det_kt;
 static void hook_detach(void *td, struct lkl_ktask *kt) { g_det_calls++; g_det_td = td; g_det_kt = kt; }
-static const struct lkl_vec_ops g_ops_detach = { NULL, NULL, NULL, hook_detach };
+static const struct lkl_vec_ops g_ops_detach = { NULL, NULL, NULL, hook_detach, NULL };
 static int g_frame_ran; static void *g_frame_arg;
 static int frame_fn(void *arg) { g_frame_ran++; g_frame_arg = arg; return 0; }
 

@@ -378,6 +378,27 @@
       ]
     },
     {
+      "name": "futex_fast_kernel_host",
+      "command": [
+        "{python}",
+        "tests/futex_fast_kernel_host.py"
+      ]
+    },
+    {
+      "name": "futex_wake_tso_model",
+      "command": [
+        "{python}",
+        "tests/futex_wake_tso_model.py"
+      ]
+    },
+    {
+      "name": "futex_wake_queue_model",
+      "command": [
+        "{python}",
+        "tests/futex_wake_queue_model.py"
+      ]
+    },
+    {
       "name": "core_host_ops_host",
       "command": [
         "{python}",

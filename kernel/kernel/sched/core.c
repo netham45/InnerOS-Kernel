@@ -4812,6 +4812,9 @@ late_initcall(sched_core_sysctl_init);
 int sched_fork(unsigned long clone_flags, struct task_struct *p)
 {
 	__sched_fork(clone_flags, p);
+#ifdef CONFIG_LKL_SMP
+	lkl_sched_host_priority_init(p);
+#endif
 	/*
 	 * We mark the process as NEW here. This guarantees that
 	 * nobody will actually run it, and a signal or other external
@@ -8054,6 +8057,9 @@ void rt_mutex_setprio(struct task_struct *p, struct task_struct *pi_task)
 		set_next_task(rq, p);
 
 	check_class_changed(rq, p, prev_class, oldprio);
+#ifdef CONFIG_LKL_SMP
+	lkl_sched_host_priority_changed(p);
+#endif
 out_unlock:
 	/* Avoid rq from going away on us: */
 	preempt_disable();

@@ -8,6 +8,8 @@
 #include "ps5_pri.c"                           /* the file under test, statics included */
 
 int (*lkl_host_pri_hook)(void *td, int role);
+unsigned int (*lkl_host_pri_apply)(void *td, lkl_u32 native_tid, lkl_s32 native_pid,
+				    struct lkl_host_priority *priority);
 int (*lkl_host_cpu_hook)(int role, void *td, const char *name);
 static char ring[1 << 16];
 int lkl_printf(const char *fmt, ...)

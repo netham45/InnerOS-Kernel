@@ -18,7 +18,7 @@ static __always_inline void lkl_spinlock_acquired(void)
 {
 	struct thread_info *ti;
 
-	if (likely(lkl_smp_ops.thread_cur_slot)) {
+	if (likely(lkl_smp_ops.version)) {
 		ti = current_thread_info();
 		if (likely(ti))
 			ti->spinlock_depth++;
@@ -29,7 +29,7 @@ static __always_inline void lkl_spinlock_released(void)
 {
 	struct thread_info *ti;
 
-	if (likely(lkl_smp_ops.thread_cur_slot)) {
+	if (likely(lkl_smp_ops.version)) {
 		ti = current_thread_info();
 		if (likely(ti) && ti->spinlock_depth)
 			ti->spinlock_depth--;

@@ -397,8 +397,9 @@ static int m_kern_sigaction(void *td, int sig, const void *act, void *oact, int 
     if (sig == 1) ord('S');
     if (g_fail_sigaction_at && sig == g_fail_sigaction_at) return 22;
     struct thread *t = td;
-    struct sigacts *ps = t->td_proc->p_sigacts;
-    if ((sig == 20) == (t->td_proc == &g_kproc)) g_sig_bad++;
+    struct proc *p = t->td_proc;
+    struct sigacts *ps = p->p_sigacts;
+    if ((sig == 20) == (p == &g_kproc)) g_sig_bad++;
     ps->caught[sig / 32] |= 1u << (sig % 32);
     const struct sigaction *a = act;
     if (!a || a->sa_handler == NULL || a->sa_handler == (void *)1 || !(a->sa_flags & 0x10) || a->sa_mask[0] || a->sa_mask[1] ||
@@ -496,6 +497,13 @@ void lkl_host_stats(struct lkl_host_stats *o)            /* what proc_step_note 
 { memset(o, 0, sizeof(*o)); o->ntask_stack = (lkl_u32)(atomic_load(&c_stack_alloc) - atomic_load(&c_stack_free)); o->nkthread = 7; o->nobject = 11; }
 static _Thread_local int t_is_kthread;
 void lkl_host_thread_forget(void) { atomic_fetch_add(&c_forget, 1); }
+#ifdef LKL_SMP
+int lkl_host_endpoint_current(struct lkl_td_rec *rec)
+{
+    CHECK(t_td->td_emuldata == rec && rec->ti == NULL);
+    return 0;
+}
+#endif
 static _Atomic(void *) g_forget_dead_last;
 static atomic_int c_forget_dead;
 void lkl_host_thread_forget_dead(void *td) { atomic_store(&g_forget_dead_last, td); atomic_fetch_add(&c_forget_dead, 1); }
@@ -514,6 +522,7 @@ void lkl_host_log_write(const char *b, int n) { if (n > 0 && n < (int)sizeof(g_l
 void lkl_external_task_note_user_ns(void *t, lkl_u64 ns) { (void)t; (void)ns; }
 int lkl_external_task_sclat_get(void *t, unsigned long long *o) { (void)t; (void)o; return 0; }
 int (*lkl_host_pri_hook)(void *td, int role);
+unsigned int (*lkl_host_pri_apply)(void *, lkl_u32, lkl_s32, struct lkl_host_priority *);
 static _Atomic int g_pri_flag_bind, g_pri_leave_n, g_pri_leave_bad;                  /* LKL_PRI_CEILING: a bind wait lends the thread a priority (kt->pri_slept); the start frames must end it */
 static void *g_dying_td[64]; static _Atomic int g_dying_n;                         /* LKL_PRI_ROLE_DYING calls of the dead sweep: the first thread of each process about to be SIGKILLed */
 static int pri_dying_hook(void *td, int role) { if (role == LKL_PRI_ROLE_DYING) { int i = atomic_fetch_add(&g_dying_n, 1); if (i < 64) g_dying_td[i] = td; } return 0; }
@@ -656,6 +665,15 @@ static lkl_thread_t op_thread_create(void (*f)(void *), void *a)
 static int op_thread_join(lkl_thread_t t) { atomic_fetch_add(&g_kthreads_joined, 1); return pthread_join((pthread_t)t, NULL); }
 static void op_panic(void) { abort(); }
 static struct lkl_host_operations g_hops;
+#ifdef LKL_SMP
+struct lkl_host_operations lkl_core_host_ops;
+static lkl_u64 mock_host_time(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (lkl_u64)now.tv_sec * 1000000000ull + (lkl_u64)now.tv_nsec;
+}
+#endif
 
 /* ---------------------------------------------------------------------------------------- Linux side mock */
 struct ltask {
@@ -869,6 +887,7 @@ int lkl_external_task_fast_futex_wake(void *t, unsigned long a, unsigned long lo
 int lkl_host_thread_runstate(void *td) { (void)td; return 1; }
 int lkl_external_task_phase(void *t, unsigned long long *s) { (void)t; if (s) *s = 0; return 4; }          /* proc_core.c lkl_proc_ept_probe (profiler endpoint probe) */
 void lkl_external_futex_fast_enable(int on) { (void)on; }
+int lkl_external_futex_fast_supported(void) { return 1; }
 void lkl_host_ram_stats(struct lkl_host_ram_stats *o) { o->alloc_ns = 11; o->max_ns = 5; o->calls = 3; o->slow = 1; }
 void lkl_irq_lease_check_get(lkl_u64 *t, lkl_u64 *c, lkl_u64 *f, unsigned long *a) { *t = 7; *c = 3; *f = 4; *a = 0x1234; }
 unsigned lkl_external_count_user_tasks(void)
@@ -3402,6 +3421,9 @@ int main(void)
     g_hops.sem_up = op_sem_up; g_hops.sem_down = op_sem_down; g_hops.mutex_alloc = op_mutex_alloc; g_hops.mutex_free = op_mutex_free;
     g_hops.mutex_lock = op_mutex_lock; g_hops.mutex_unlock = op_mutex_unlock; g_hops.thread_create = op_thread_create;
     g_hops.thread_join = op_thread_join; g_hops.panic = op_panic;
+#ifdef LKL_SMP
+    lkl_core_host_ops.time = mock_host_time;
+#endif
     t_td = &g_anchor_td; g_anchor_td.td_proc = &g_kproc;
     /* the Linux vector, cloned from a native one with user limits, then finished */
     memset(&g_native_vec, 0, sizeof(g_native_vec)); g_native_vec.sv_size = 500; g_native_vec.sv_table = g_native_table;

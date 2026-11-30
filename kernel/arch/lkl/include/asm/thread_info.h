@@ -51,6 +51,8 @@ struct thread_info {
 #ifdef CONFIG_LKL_SMP
 	bool sched_handoff;
 	void *bootstrap_arg;
+	/* Allocated only for a native guest endpoint, never for kthreads. */
+	struct lkl_host_priority_irq_work *host_priority_work;
 #else
 	struct task_struct *prev_sched;
 #endif
@@ -66,37 +68,51 @@ struct thread_info {
 
 /* how to get the thread information struct from C */
 #ifdef CONFIG_LKL_SMP
-static __always_inline void **lkl_thread_current_slot(void)
-{
 #ifdef CONFIG_LKL_HOST_FREEBSD_KERNEL
-	unsigned long td, off = READ_ONCE(lkl_smp_ops.pc_curthread_off);
-	void *const *node = READ_ONCE(lkl_smp_ops.thread_cur_root);
-
-	__asm__ volatile("movq %%gs:(%1), %0" : "=r"(td) : "r"(off));
-	node = smp_load_acquire(&node[(td >> (3 * LKL_SMP_SLOT_BITS)) &
-				      (LKL_SMP_SLOT_WIDTH - 1)]);
-	if (!node)
-		return NULL;
-	node = smp_load_acquire(&node[(td >> (2 * LKL_SMP_SLOT_BITS)) &
-				      (LKL_SMP_SLOT_WIDTH - 1)]);
-	if (!node)
-		return NULL;
-	node = smp_load_acquire(&node[(td >> LKL_SMP_SLOT_BITS) &
-				      (LKL_SMP_SLOT_WIDTH - 1)]);
-	if (!node)
-		return NULL;
-	return smp_load_acquire(&node[td & (LKL_SMP_SLOT_WIDTH - 1)]);
-#else
-	return lkl_smp_ops.thread_cur_slot();
+#if defined(LKL_CURRENT_DIAG) && LKL_CURRENT_DIAG
+void __noreturn lkl_current_invalid(void);
+void lkl_current_check(struct lkl_td_rec *rec, struct thread_info *ti);
 #endif
+
+static __always_inline struct lkl_td_rec *lkl_current_record(void)
+{
+	struct lkl_td_rec *rec;
+	unsigned long td, off = lkl_smp_ops.pc_curthread_off;
+
+	/* Native kernel entry has already done swapgs. Never read user TLS. */
+	__asm__ volatile("movq %%gs:(%1), %0" : "=r"(td) : "r"(off));
+	rec = READ_ONCE(*(struct lkl_td_rec **)(td + lkl_smp_ops.td_emuldata_off));
+#if defined(LKL_CURRENT_DIAG) && LKL_CURRENT_DIAG
+	if (unlikely(!rec))
+		lkl_current_invalid();
+#endif
+	return rec;
+}
+
+static __always_inline struct thread_info *current_thread_info(void)
+{
+	struct lkl_td_rec *rec = lkl_current_record();
+	struct thread_info *ti = READ_ONCE(rec->ti);
+
+#if defined(LKL_CURRENT_DIAG) && LKL_CURRENT_DIAG
+	if (unlikely(!(rec->lookups++ & 1023)))
+		lkl_current_check(rec, ti);
+#endif
+	return ti;
+}
+#else
+static inline struct lkl_td_rec *lkl_current_record(void)
+{
+	return lkl_smp_ops.thread_cur_record();
 }
 
 static inline struct thread_info *current_thread_info(void)
 {
-	void **slot = lkl_thread_current_slot();
+	struct lkl_td_rec *rec = lkl_current_record();
 
-	return slot ? READ_ONCE(*slot) : NULL;
+	return rec ? READ_ONCE(rec->ti) : NULL;
 }
+#endif
 
 #if defined(LKL_MM_DIAG) && LKL_MM_DIAG
 struct lkl_nap_lock_site {
@@ -134,7 +150,10 @@ static inline void lkl_nap_lock_site_leave(struct lkl_nap_lock_site prior)
 #endif
 static inline void lkl_thread_set_current(struct thread_info *ti)
 {
-	WRITE_ONCE(*lkl_thread_current_slot(), ti);
+	/* Only this native thread writes its record. The scheduler publishes
+	 * the token's new owner first; that owner installs its own ti on wake.
+	 */
+	WRITE_ONCE(lkl_current_record()->ti, ti);
 }
 
 void lkl_thread_token_enter(int cpu);

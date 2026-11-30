@@ -229,6 +229,45 @@ host_op_sem_down(struct lkl_sem *s)
 }
 
 #ifdef LKL_SMP
+/* Report a failed wait only after unlinking from the host FIFO. */
+int
+host_op_sem_down_carrier(struct lkl_sem *s, enum lkl_carrier_wait mode)
+{
+    u64 state = H_LOAD(&s->state);
+    struct host_rec *r;
+    struct host_wb *b;
+    int granted;
+
+    if (sem_try_fast(s, &state))
+        return 1;
+    b = host_wb_for(s);
+    r = host_rec_self();
+    host_wb_enter(b, r, s);
+    r->wchan = &r->granted;
+    H_STORE(&r->granted, 0);
+    sem_enqueue(s, r);
+    H_ADD(&s->state, SEM_WAITER);
+    sem_dispatch(s);
+    if (mode == LKL_CARRIER_SLICE) {
+        if (!H_LOAD(&r->granted))
+            host_wb_sleep_slice(b, &r->granted);
+    } else {
+        while (!H_LOAD(&r->granted) &&
+               (mode == LKL_CARRIER_GRANT || !host_is_dead()))
+            host_wb_sleep_chan(b, &r->granted);
+    }
+    granted = H_LOAD(&r->granted);
+    if (granted) {
+        H_STORE(&r->granted, 0);
+    } else {
+        sem_dequeue(s, r);
+        H_SUB(&s->state, SEM_WAITER);
+    }
+    r->wchan = NULL;
+    host_wb_leave(b, r);
+    return granted;
+}
+
 void
 host_op_sem_down(struct lkl_sem *s)
 {

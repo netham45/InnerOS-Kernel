@@ -13,6 +13,7 @@ void host_op_sem_up(struct lkl_sem *sem);
 void host_op_sem_down(struct lkl_sem *sem);
 #ifdef LKL_SMP
 void host_op_sem_down_cleanup(struct lkl_sem *sem, void (*cancel)(void));
+int host_op_sem_down_carrier(struct lkl_sem *sem, enum lkl_carrier_wait mode);
 #endif
 
 struct lkl_mutex *host_op_mutex_alloc(int mode);
@@ -30,9 +31,8 @@ int host_op_thread_join(lkl_thread_t tid);
 lkl_thread_t host_op_thread_self(void);
 int host_op_thread_equal(lkl_thread_t a, lkl_thread_t b);
 void *host_op_thread_stack(unsigned long *size);
-#ifdef LKL_SMP
-void *const *host_op_thread_cur_root(void);
-void **host_op_thread_cur_slot(void);
+#if defined(LKL_SMP) && defined(LKL_CURRENT_DIAG) && LKL_CURRENT_DIAG
+struct lkl_td_rec *host_op_thread_cur_record(void);
 #endif
 
 struct lkl_tls_key *host_op_tls_alloc(void (*destructor)(void *));

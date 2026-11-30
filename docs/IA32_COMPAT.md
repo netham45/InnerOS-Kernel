@@ -40,7 +40,11 @@ Existing Wine WoW64 segment support is not Linux i386 process support.
   Legacy sigreturn, rt_sigreturn, alternate stacks and signal restarts use
   the i386 ABI. ELF64/WoW64 retains the existing x86-64 signal path.
 * A separate ELF32 vDSO provides AT_SYSINFO and AT_SYSINFO_EHDR,
-  __kernel_vsyscall and both signal restorers. Every entry uses int80.
+  `__kernel_vsyscall` and both signal restorers use int80. Its `LINUX_2.6`
+  clock symbols read the same sequenced vvar data as x86-64, including
+  time namespaces. Unsupported clocks or clock modes take the int80
+  fallback; the time32 and time64 clock entry points retain their i386
+  output layouts.
 * Linux remains authoritative for fork/clone/exec and ptrace. Core endpoints
   remain empty 64-bit FreeBSD processes running 32-bit user code through the
   existing LDT code alias; no FreeBSD ELF activator or Linuxulator is used.
@@ -98,6 +102,18 @@ as only `sysret`, without dispatch. Existing native 14.4/11.4 proofs in
 without dispatch, and sysenter raising SIGILL. No host MSRs/stubs are
 patched, no new instruction-emulation exception is introduced, and no
 literal-instruction support is claimed.
+
+The core int80 entry offers the same optional raw-clock fast table as the
+x86-64 syscall entry: i386 clock_gettime/getres (time32 and time64),
+gettimeofday, time and getcpu use i386 argument registers and output layouts.
+Time32 overflow declines to Linux's ordinary handler. Identity queries and
+private futex wake use the existing table/policy and fall through unchanged
+when refused. With CONFIG_LKL_SMP, identity and futex fast admission are
+currently disabled for *both* ABIs, not just i386. In the PS5 #GP int80
+emulation, the two-byte trap decode still precedes this shared entry.
+The core snapshot reports accepted far-jump/iretq Wine redirects and TSC
+cycles spent servicing them after decoding; it excludes the native #GP entry
+and rejected redirects.
 
 ## TLS: Linux's three GDT entries (12..14) for ELF32 tasks
 

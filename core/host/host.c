@@ -10,6 +10,8 @@ struct lkl_host_cfg host_cfg;
 unsigned long host_pc_curthread_off;
 #endif
 int (*lkl_host_pri_hook)(void *td, int role);
+unsigned int (*lkl_host_pri_apply)(void *td, lkl_u32 native_tid, lkl_s32 native_pid,
+				   struct lkl_host_priority *priority);
 int (*lkl_host_cpu_hook)(int role, void *td, const char *name);
 int (*lkl_host_ram_exports_live)(void);
 unsigned long long (*lkl_host_born_hook)(int path, void *creator_td, void *child_td, unsigned long long cookie);
@@ -201,8 +203,12 @@ lkl_host_init(const struct lkl_kimports *ki, const struct lkl_kabi *kabi,
         kabi->vm_page_phys_addr == LKL_KABI_ABSENT || kabi->mtx_mtx_lock == LKL_KABI_ABSENT)
         return LKL_EINVAL;
 #ifdef LKL_SMP
-    if (kabi->pcpu_pc_curthread == LKL_KABI_ABSENT)
+    if (kabi->pcpu_pc_curthread == LKL_KABI_ABSENT ||
+        kabi->thread_td_emuldata == LKL_KABI_ABSENT)
         return LKL_EINVAL;
+    if (kabi->target_major == 11 && !(kabi->target_flags & LKL_KABI_T_PS5) &&
+        !ki->reserved[LKL_KIMPORTS_LEGACY_EMULDATA_EXIT])
+        return LKL_ENOTSUP;
 #endif
     if (cfg != NULL && cfg->one_cpu_plus1 != 0) {
         if (ki->cpuset_setthread == NULL)
@@ -212,6 +218,10 @@ lkl_host_init(const struct lkl_kimports *ki, const struct lkl_kabi *kabi,
     }
     host_ki = ki;
     host_kabi = kabi;
+    /* The loader's reserved slot is optional; older loaders cannot mirror
+     * guest priorities.  The native thunk resolves the cached tid/pid. */
+    if (ki->reserved[0] != 0)
+        lkl_host_pri_apply = (unsigned int (*)(void *, lkl_u32, lkl_s32, struct lkl_host_priority *))(unsigned long)ki->reserved[0];
     host_cfg.kthread_pages = cfg != NULL ? cfg->kthread_pages : 0;
     host_cfg.flags = cfg != NULL ? cfg->flags : 0;
     host_cfg.task_stack_pages = cfg != NULL ? cfg->task_stack_pages : 0;
@@ -277,6 +287,7 @@ lkl_host_fini(void)
     host_alloc_audit_report();          /* test blobs: one "core: LEAK" log line per M_LKL allocation still outstanding */
     host_up = 0;
     lkl_host_pri_hook = NULL;           /* a target re-installs its policy at the next INIT */
+    lkl_host_pri_apply = NULL;
     lkl_host_cpu_hook = NULL;
     lkl_core_host_ops.sleep_pri = NULL;
     lkl_host_born_hook = NULL;

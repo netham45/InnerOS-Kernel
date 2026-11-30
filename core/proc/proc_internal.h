@@ -166,6 +166,7 @@ void  proc_ep_link(struct lkl_eproc *pr, struct lkl_endpoint *ep) VEC_HIDDEN;   
 void  proc_ep_unlink(struct lkl_endpoint *ep) VEC_HIDDEN;
 void  proc_kill_task(struct lkl_ktask *kt) VEC_HIDDEN;
 void  proc_thread_detach(void *td, struct lkl_ktask *kt) VEC_HIDDEN;   /* vec_ops->thread_detach */
+void  proc_priority_dead_exit(void *td, struct lkl_ktask *kt) VEC_HIDDEN;
 void  proc_orphan_queue(struct lkl_endpoint *ep, int unbound) VEC_HIDDEN;      /* vec_ops->kill_task: queue to the lkl-sig kthread */
 const struct lkl_vec_ops *proc_vec_ops(void) VEC_HIDDEN;
 void  proc_unbind_event(void) VEC_HIDDEN;                     /* an exited endpoint unbound its Linux task: retry parked releases */

@@ -265,10 +265,8 @@ int get_futex_key(u32 __user *uaddr, unsigned int flags, union futex_key *key,
 	/*
 	 * The futex address must be "naturally" aligned.
 	 */
-	key->both.offset = address % PAGE_SIZE;
 	if (unlikely((address % sizeof(u32)) != 0))
 		return -EINVAL;
-	address -= key->both.offset;
 
 	if (unlikely(!access_ok(uaddr, sizeof(u32))))
 		return -EFAULT;
@@ -284,20 +282,12 @@ int get_futex_key(u32 __user *uaddr, unsigned int flags, union futex_key *key,
 	 *        but access_ok() should be faster than find_vma()
 	 */
 	if (!fshared) {
-		/*
-		 * On no-MMU, shared futexes are treated as private, therefore
-		 * we must not include the current process in the key. Since
-		 * there is only one address space, the address is a unique key
-		 * on its own.
-		 */
-		if (IS_ENABLED(CONFIG_MMU))
-			key->private.mm = mm;
-		else
-			key->private.mm = NULL;
-
-		key->private.address = address;
+		futex_private_key(key, mm, address);
 		return 0;
 	}
+
+	key->both.offset = address & ~PAGE_MASK;
+	address &= PAGE_MASK;
 
 	if (lkl_futex_hostshm_key(mm, address, key))
 		return 0;

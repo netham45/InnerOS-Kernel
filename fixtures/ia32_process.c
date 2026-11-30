@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 #define _GNU_SOURCE
+#include <dlfcn.h>
 #include <errno.h>
 #include <asm/ldt.h>
 #include <sys/syscall.h>
@@ -11,9 +12,11 @@
 #include <string.h>
 #include <sys/auxv.h>
 #include <sys/mman.h>
+#include <sys/time.h>
 #include <sys/ptrace.h>
 #include <sys/user.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -226,6 +229,46 @@ static void exec_entry(const char *path)
 	fail("exec raw ELF32 entry");
 }
 
+/* Run on the dynamically linked fixture so glibc exposes the ELF32 vDSO
+ * in its loader namespace. Test both clock widths and the int80 fallback. */
+static void vdso_clock(void)
+{
+	struct { int64_t sec, nsec; } ts64;
+	struct timeval tv;
+	struct timespec before, now, after;
+	time_t t;
+	void *vdso = dlopen("linux-gate.so.1", RTLD_LAZY | RTLD_NOLOAD);
+	require(vdso != NULL, "i386 vDSO loader handle");
+	int (*clock32)(clockid_t, struct timespec *) =
+		dlvsym(vdso, "__vdso_clock_gettime", "LINUX_2.6");
+	int (*clock64)(clockid_t, void *) =
+		dlvsym(vdso, "__vdso_clock_gettime64", "LINUX_2.6");
+	int (*gtod)(struct timeval *, void *) =
+		dlvsym(vdso, "__vdso_gettimeofday", "LINUX_2.6");
+	time_t (*vdso_time)(time_t *) =
+		dlvsym(vdso, "__vdso_time", "LINUX_2.6");
+	require(clock32 && clock64 && gtod && vdso_time, "versioned i386 vDSO clocks");
+	require(syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &before) == 0 &&
+		clock32(CLOCK_MONOTONIC, &now) == 0 &&
+		clock64(CLOCK_MONOTONIC, &ts64) == 0 &&
+		syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &after) == 0,
+		"i386 vDSO monotonic clocks");
+	int64_t b = (int64_t)before.tv_sec * 1000000000 + before.tv_nsec;
+	int64_t n = (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+	int64_t w = ts64.sec * 1000000000 + ts64.nsec;
+	int64_t a = (int64_t)after.tv_sec * 1000000000 + after.tv_nsec;
+	require(b <= n && n <= w && w <= a, "both vDSO time widths agree with Linux");
+	require(gtod(&tv, NULL) == 0 && tv.tv_usec >= 0 && tv.tv_usec < 1000000,
+		"i386 vDSO gettimeofday");
+	time_t ret = vdso_time(&t);
+	require(ret == t && t >= tv.tv_sec, "i386 vDSO time");
+	require(clock32(CLOCK_THREAD_CPUTIME_ID, &now) == 0 &&
+		clock64(CLOCK_THREAD_CPUTIME_ID, &ts64) == 0 &&
+		clock32(-1, &now) == -EINVAL, "i386 vDSO int80 fallback");
+	dlclose(vdso);
+	puts("ia32 vDSO clocks PASS");
+}
+
 int main(int argc, char **argv)
 {
 	if (argc == 3 && !strcmp(argv[1], "exec-entry")) {
@@ -239,6 +282,10 @@ int main(int argc, char **argv)
 	}
 	if (argc == 2 && !strcmp(argv[1], "hello")) {
 		puts("ia32 dynamic hello");
+		return 0;
+	}
+	if (argc == 2 && !strcmp(argv[1], "vdso-clock")) {
+		vdso_clock();
 		return 0;
 	}
 	require(sizeof(void *) == 4, "ELF32 process");

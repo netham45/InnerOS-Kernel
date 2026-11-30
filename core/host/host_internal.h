@@ -111,6 +111,9 @@ void host_wb_leave(struct host_wb *b, struct host_rec *r);
 void host_wb_sleep(struct host_wb *b, const void *chan);
 void host_wb_sleep_chan(struct host_wb *b, const void *chan);   /* like host_wb_sleep; the caller published `waiting` (a key in b) and set r->wchan = chan */
 int  host_wb_sleep_sig(struct host_wb *b, const void *chan);     /* like host_wb_sleep_chan; returns 1 when a signal ended the sleep (missed-wake accounting) */
+#ifdef LKL_SMP
+void host_wb_sleep_slice(struct host_wb *b, const void *chan);
+#endif
 void host_wb_wakeup_chan(const void *chan);                     /* wakeup(chan) with the bucket already held (the caller's own sleepers only) */
 void host_wake_one(const void *chan);
 void host_wake_all(const void *chan);
@@ -140,10 +143,16 @@ void host_obj_reclaim(void);
 #define HOST_TLS_KEYS 64
 
 struct host_rec {
+#ifdef LKL_SMP
+    struct lkl_td_rec current;           /* native kthread or scoped controller */
+#endif
     struct host_rec *next;               /* hash-bucket chain; immutable after link */
     void *td;                            /* owner thread; NULL = free (atomic) */
 #ifdef LKL_SMP
-    void *linux_current;                 /* accessed only by the owner thread */
+    struct lkl_td_rec *endpoint_current; /* permanent endpoint record, never freed here */
+#if defined(LKL_CURRENT_DIAG) && LKL_CURRENT_DIAG
+    struct lkl_td_rec **current_leaf;    /* diagnostic radix leaf, valid until release */
+#endif
 #endif
     struct lkl_host_entry *entry;        /* innermost unwind target (owner thread only) */
     const void *waiting;                 /* chan this thread sleeps on (atomic) */
@@ -171,6 +180,33 @@ struct host_rec *host_rec_self(void);              /* acquire(curthread) */
 void host_rec_release(struct host_rec *r);         /* td = NULL, slots cleared */
 void host_rec_free_all(void);
 void host_rec_for_each(void (*fn)(struct host_rec *, void *), void *arg);
+
+#ifdef LKL_SMP
+static inline void **host_td_emuldata(void *td)
+{
+    return (void **)((char *)td + host_kabi->thread_td_emuldata);
+}
+#endif
+
+#if defined(LKL_SMP) && defined(LKL_CURRENT_DIAG) && LKL_CURRENT_DIAG
+static inline void host_current_shadow_set(struct host_rec *r,
+                                           struct lkl_td_rec *rec)
+{
+    __atomic_store_n(r->current_leaf, rec, __ATOMIC_RELEASE);
+}
+#else
+#define host_current_shadow_set(r, rec) ((void)0)
+#endif
+
+#if defined(LKL_SMP) && defined(LKL_CURRENT_DIAG) && LKL_CURRENT_DIAG && \
+    defined(LKL_TARGET_PS5) && LKL_TARGET_PS5
+#define HOST_CURRENT_PS5_DIAG 1
+void host_current_audit(void *td, struct lkl_td_rec *expected,
+                        const char *stage, int allow_empty);
+#else
+#define HOST_CURRENT_PS5_DIAG 0
+#define host_current_audit(td, expected, stage, allow_empty) ((void)0)
+#endif
 
 /* ---- host_dead.c --------------------------------------------------------------- */
 
@@ -209,9 +245,6 @@ void host_stack_hw_reset(void);
 
 /* ---- host_tls.c ---------------------------------------------------------------- */
 void host_tls_thread_exit(struct host_rec *r);     /* run destructors */
-#ifdef LKL_SMP
-void **host_op_thread_cur_slot(void);
-#endif
 
 /* ---- host_timer.c (irq sources + timers) --------------------------------------- */
 int  host_irq_init(void);

@@ -445,6 +445,11 @@ lkl_endpoint_start(void *arg, void *frame)
     /* The start sequence calls into Linux (bind, attach, xstate, notifier): a thread unwound by DEAD with no entry frame has
      * nowhere to go and parks for good (host_dead_unwind), so it never exits and the process is never reaped. */
     run.ep = ep; run.td = td; run.proc = proc; run.bound = 0; run.err = 0;
+#ifdef LKL_SMP
+    if (lkl_host_endpoint_current(&ep->kt.current) != 0)
+        run.err = LKL_ENOMEM;
+    else
+#endif
     if (lkl_host_entry_run(&fe, start_body, &run) != LKL_HOST_ENTRY_NORMAL) {
         run.err = LKL_ENXIO;                                /* DEAD: fail the start without touching Linux again */
         proc_step_note(PS_START_DEAD, LKL_ENXIO);
@@ -463,12 +468,17 @@ lkl_endpoint_start(void *arg, void *frame)
     /* Failed: the Linux task is still intact and unbound for the creator to retire. */
     if (bound)
         (void)lkl_external_task_unbind(ep->handle);
+#ifndef LKL_SMP
     FLDPTR(td, VK->thread_td_emuldata) = NULL;
+#endif
     proc_ep_unlink(ep);                                     /* before exit1: the reaper must not see it as abandoned */
     ep->error = err;
     __atomic_store_n(&ep->state, EP_FAILED, __ATOMIC_RELEASE);
     PST(endpoints_failed);
     lkl_host_thread_forget();
+#ifdef LKL_SMP
+    FLDPTR(td, VK->thread_td_emuldata) = NULL;
+#endif
     PHOST->sem_up(ep->done);
     VI->exit1(td, 0, 0);                                    /* zombie for the reaper; ep freed there */
 }

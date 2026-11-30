@@ -70,9 +70,15 @@ endpoint_exit(void *td, struct lkl_endpoint *ep)
 
     /* The LKL stack is no longer in use (we are back on the kernel stack). */
     proc_ep_release_resources(ep);
+#ifndef LKL_SMP
     FLDPTR(td, VK->thread_td_emuldata) = NULL;
+#endif
     ep->kt.handle = NULL;
     lkl_host_thread_forget();
+#ifdef LKL_SMP
+    /* After the last Linux/TLS action; all remaining calls are native. */
+    FLDPTR(td, VK->thread_td_emuldata) = NULL;
+#endif
     proc_ep_put(ep);                                        /* the running-thread reference (creator's is gone) */
     /* kern_thr_exit returns only for the LAST thread (0): it ends the process; the vmproj is destroyed by the reaper once
      * Linux has released its projection.  Every other thread leaves here and never returns. */

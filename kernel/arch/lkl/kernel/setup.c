@@ -201,7 +201,7 @@ int __init lkl_start_kernel(const char *fmt, ...)
 	va_list ap;
 
 #ifdef CONFIG_LKL_SMP
-	if (!lkl_smp_ops.thread_cur_slot)
+	if (!lkl_smp_ops.version)
 		return -EOPNOTSUPP;
 #endif
 	cmd_line_append("%s ", CONFIG_BUILTIN_CMDLINE);

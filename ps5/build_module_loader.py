@@ -53,6 +53,7 @@ PATCH_FILES = {
     '99zs-reinit-soft': 'standalone-99zs-reinit-soft.patch',        # sorts after 99y/99z, before 99zz
     '99zt-reinit-auto': 'standalone-99zt-reinit-auto.patch',    # reads core booted before HOLD; SOFT follows
     '99zzz-layout-pad': 'standalone-99zzz-layout-pad.patch',        # after 99zz (it edits the gate 99zz adds)
+    '99zzzz-layout-reload': 'standalone-99zzzz-layout-reload.patch',  # after local-sync and layout-pad
     '99zz-local-sync': 'standalone-99zz-local-sync.patch',          # patches apply in sorted-name order: this one LAST (after 92, 96, 99y, 99z: same files and functions)
 }
 KNOBS = {  # knob -> (required patch, extra cflags)
@@ -89,8 +90,9 @@ KNOBS = {  # knob -> (required patch, extra cflags)
     # WITHOUT any FINI, landing/leaf write, temporary route, sync or bootstrap (docs/PS5_FIRST_CORE_RUN.md 'Resuming a module without a loader').  HOLD_ONLY refuses instead of re-initing.
     'PHASE3_REINIT_HOLD': ('99h-reinit-hold', []),
     'PHASE3_REINIT_HOLD_ONLY': ('99h-reinit-hold', []),
-    # Pin THIS thread to one CPU for the kernel phase of a first install / re-arm and replace the all-CPU visibility handler (Sony's TLB-shootdown IPI + wbinvd rendezvous, both spin without a timeout
-    # until every CPU answers: wedges #3/#4) by a LOCAL flush of the pinned CPU (docs/PS5_FIRST_CORE_RUN.md 'Pin + local flush').  Needs a blob layout whose RX/RW boundary does not move (blob-ps5.lds).
+    # Pin the loader thread for ordinary publishes and flush that CPU locally instead of using Sony's
+    # unbounded all-CPU visibility routines. Reloads that change NX/X roles additionally invalidate
+    # affected kernel-pmap leaves across CPUs using the production projection-revoke primitive.
     'PHASE3_LOCAL_SYNC': ('99zz-local-sync', []),
     # Pad rule of the local sync's layout gate: zero padding pages that are NX in the installed layout and X in the new segment map keep their NX leaf (never flipped), so a re-arm across a code-region
     # growth of a blob that does not put real code on those pages passes the gate (docs/PS5_FIRST_CORE_RUN.md 'Layout pad').
