@@ -14,18 +14,6 @@
 #include "lkl_host.h"
 #include "../mm/lkl_mm.h"
 
-/* Sony's native vmspace/PASID retirement can lag a guest waitpid.  Only its
- * native ENOMEM gets a bounded, sleepable retry; other targets retain their
- * ordinary fork/exec failure semantics.  Host tests opt in explicitly. */
-#ifndef LKL_NATIVE_VM_RETRY
-#if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5
-#define LKL_NATIVE_VM_RETRY 1
-#else
-#define LKL_NATIVE_VM_RETRY 0
-#endif
-#endif
-
-
 /* FreeBSD constants identical on 11.4 and 14.4 (sys/unistd.h, sys/wait.h, sys/signal.h, sys/errno.h). */
 #define P_RFPROC     (1u << 4)
 #define P_RFCFDG     (1u << 12)

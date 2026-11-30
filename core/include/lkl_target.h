@@ -154,6 +154,17 @@
 #define LKL_TARGET_RAM_HEADROOM 0ull
 #endif
 
+/* Sony's native vmspace/PASID retirement can lag a guest waitpid.  Only its
+ * native ENOMEM gets a bounded, sleepable retry; other targets retain their
+ * ordinary fork/exec failure semantics.  Host tests opt in explicitly. */
+#ifndef LKL_NATIVE_VM_RETRY
+#if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5
+#define LKL_NATIVE_VM_RETRY 1
+#else
+#define LKL_NATIVE_VM_RETRY 0
+#endif
+#endif
+
 /*
  * Profiling groups (docs/PS5_FIRST_CORE_RUN.md "Profiling groups").  The profiling work is split into independent groups so the console can enable them one at a time: a bit mask
  * LKL_PROF_GROUPS (-DLKL_PROF_GROUPS=n, e.g. through PS5_EXTRA_CFLAGS).  PS5 default 0 = none of it is compiled in as active code (new diagnostics are default-off); the FreeBSD tier keeps
