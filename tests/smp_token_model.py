@@ -705,14 +705,18 @@ def relax_policy_model():
             if delay and not unsafe:
                 self.count, self.sleep = 0, delay
             self.return_at = entry + work + (delay if not unsafe else 0)
+            if delay and not unsafe:
+                self.start = self.return_at
             return delay
-
     w = Wait()
     assert w.call(0, work=100) == 0
     assert w.call(100) == 0  # Work inside the prior call cannot reset the episode.
     assert w.call(120) == 50
-    assert w.call(170) == 100
-    assert [w.call(w.return_at + 20) for _ in range(4)] == [200, 400, 800, 1000]
+    assert w.call(170) == 0  # No immediate second sleep after waking.
+    assert w.call(190) == 100  # Same episode; grade increases after another bound.
+    for expected in (200, 400, 800, 1000):
+        assert w.call(w.return_at) == 0
+        assert w.call(w.return_at + 20) == expected
     w = Wait()
     for i in range(4095):
         assert w.call(i * 21) == 0  # Each gap starts another episode.

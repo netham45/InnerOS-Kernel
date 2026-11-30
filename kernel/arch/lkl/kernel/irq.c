@@ -334,6 +334,7 @@ void lkl_cpu_relax_irq(void)
 	struct thread_info *ti;
 	struct lkl_irq_cpu *state;
 	unsigned int cpu, duration = 0;
+	bool slept = false;
 	u64 entry, cycles;
 
 	if (unlikely(!lkl_smp_ops.thread_cur_slot))
@@ -365,6 +366,7 @@ void lkl_cpu_relax_irq(void)
 		if (cycles != ~0ULL) {
 			state->relax_since_sleep = 0;
 			state->sleep_us = duration;
+			slept = true;
 		}
 	}
 	if (!READ_ONCE(state->enabled) || READ_ONCE(state->draining) ||
@@ -377,6 +379,11 @@ void lkl_cpu_relax_irq(void)
 		lkl_cpu_poll_irqs();
 done:
 	state->relax_return_tsc = __builtin_ia32_rdtsc();
+	/* A sleep bounds the preceding spin burst. Give the same waiter a new
+	 * bounded spin burst before another graded sleep; keep its sleep grade
+	 * until the gap between calls actually ends the wait episode. */
+	if (slept)
+		state->relax_start_tsc = state->relax_return_tsc;
 }
 
 void run_irqs(void)
