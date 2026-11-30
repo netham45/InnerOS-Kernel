@@ -1026,14 +1026,17 @@ static void test_reap_recycled_td(void)
     int old_tid = td->tid;
     int new_tid = __atomic_add_fetch(&mock_next_tid, 1, __ATOMIC_SEQ_CST);
     lkl_thread_t worker;
+    long allocations;
 
     CHECK(key != NULL);
     if (!key)
         return;
     CHECK(ops->tls_set(key, td) == 0);
+    allocations = __atomic_load_n(&mock_malloc_live, __ATOMIC_SEQ_CST);
     td->tid = new_tid;
     CHECK(ops->tls_get(key) == NULL);
     CHECK(ops->tls_set(key, key) == 0);
+    CHECK(__atomic_load_n(&mock_malloc_live, __ATOMIC_SEQ_CST) == allocations);
 #ifdef LKL_SMP
     {
         struct lkl_host_entry e;
@@ -3099,7 +3102,6 @@ int main(void)
     test_mutex();
     test_threads();
     test_tls();
-    test_reap_recycled_td();
     test_random_bytes();
     test_timers();
     test_timer_rearm_from_irq();
@@ -3120,6 +3122,7 @@ int main(void)
     test_entry_drain();
     test_entry_drain_keep();
     test_mw_irq_pump();
+    test_reap_recycled_td();
 
     /* fini */
     wait_idle();

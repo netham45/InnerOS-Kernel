@@ -154,6 +154,15 @@ host_op_thread_cur_record(void)
 }
 #endif
 
+/* Only one of the process reaper and a replacement native thread may
+ * retire the old lifetime. Keep the td reserved until cleanup finishes. */
+static void
+rec_reap(struct host_rec *r, u32 tid)
+{
+    if (h_cas32(&r->tid, &tid, 0))
+        host_rec_release(r);
+}
+
 struct host_rec *
 host_rec_self(void)
 {
@@ -168,9 +177,16 @@ host_rec_self(void)
     struct lkl_td_rec **slot;
 #endif
 
-    r = rec_find_bucket(td, tid, h);
-    if (r != NULL)
-        return r;
+    for (r = H_LOAD(&rec_tab[h]); r != NULL; r = r->next) {
+        u32 old_tid = H_LOAD(&r->tid);
+
+        /* Read identity before td: another bucket user may reuse r. */
+        if (old_tid == 0 || H_LOAD(&r->td) != td)
+            continue;
+        if (old_tid == tid)
+            return r;
+        rec_reap(r, old_tid);
+    }
 #if defined(LKL_SMP) && defined(LKL_CURRENT_DIAG) && LKL_CURRENT_DIAG
     slot = cur_slot_acquire(td);
     if (slot == NULL)
@@ -365,7 +381,7 @@ lkl_host_thread_forget_dead(void *td, lkl_u32 tid)
                           ? rec_find_bucket(td, tid, rec_hash(td)) : NULL;
 
     if (r != NULL && !(H_LOAD(&r->flags) & HOST_REC_KTHREAD))
-        host_rec_release(r);
+        rec_reap(r, tid);
 }
 
 void
