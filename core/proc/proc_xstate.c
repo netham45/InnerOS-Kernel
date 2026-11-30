@@ -57,7 +57,7 @@ xstate_pin(const struct lkl_native_thread *id, void **proc)
     *proc = NULL;
     if (vec_native_is_self(id, vec_curthread()))
         return 1;
-#if !defined(LKL_TARGET_PS5) || !LKL_TARGET_PS5
+#if LKL_TARGET_REMOTE_XSTATE
     *proc = vec_native_lock(id);
     if (*proc != NULL && !(FLD32(*proc, VK->proc_p_flag) & VEC_BSD_P_WEXIT))
         return 1;

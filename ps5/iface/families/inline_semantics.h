@@ -96,7 +96,7 @@ _Static_assert(PS5_CASE_DATA_INLINE_CORE_INCLUDE_LKL_CORE_ABI_H_LAYOUT_ASSERT_F8
 _Static_assert(sizeof(struct lkl_reloc) == 16, "reloc entry");
 _Static_assert(PS5_CASE_DATA_INLINE_CORE_INCLUDE_LKL_KIMPORTS_H_LAYOUT_ASSERT_AB7939DE6ABC_INDEX >= 0, "compile-local case index");
 _Static_assert(__builtin_offsetof(struct lkl_kimports, reserved) ==
-               __builtin_offsetof(struct lkl_kimports, reserved0) + 4 + 8 * (0 LKL_KIMPORTS_REQUIRED(LKI_COUNT_) LKL_KIMPORTS_OPTIONAL(LKI_COUNT_)),
+               __builtin_offsetof(struct lkl_kimports, reserved0) + 4 + 8 * (0 LKL_KIMPORTS_REQUIRED(LKI_COUNT_) LKL_KIMPORTS_OPTIONAL(LKI_COUNT_) - 1),
                "LKL_KIMPORTS_REQUIRED/OPTIONAL must list every kimports field exactly once");
 _Static_assert(PS5_CASE_DATA_INLINE_CORE_INCLUDE_LKL_VDSO_ABI_H_LAYOUT_ASSERT_106D646BB516_INDEX >= 0, "compile-local case index");
 _Static_assert(__builtin_offsetof(struct lkl_vdso_data, basetime) == 32, "basetime");

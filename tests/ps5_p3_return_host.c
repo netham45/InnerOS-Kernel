@@ -45,6 +45,7 @@ void proc_unlock(void) {}
 void proc_plock(void *proc) { (void)proc; }
 void proc_punlock(void *proc) { (void)proc; }
 void proc_ep_unlink(struct lkl_endpoint *ep) { (void)ep; }
+void proc_kick_notifier(void *opaque) { (void)opaque; abort(); } /* a frame-only test must never publish a signal notifier */
 int proc_inject_hit(unsigned step) { (void)step; return 0; }
 
 /* ---- the PS5 kabi exactly as ps5_tables.c fills it ------------------------------------------------------------------------------------- */

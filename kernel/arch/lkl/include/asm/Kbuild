@@ -1,4 +1,3 @@
-generic-y += cache.h
 generic-y += extable.h
 generic-y += ioctl.h
 generic-y += irqflags.h

@@ -53,6 +53,7 @@
 #define LKL_TARGET_VMALLOC_RESERVE (256ull << 20)   /* PS5: every 2 MiB of new kernel KVA costs the kernel one page-table page from a ~8000-page pool for the whole OS (ps5_ptpool.h): 128 pages, not 256 */
 #define LKL_TARGET_TRACK_LEAVERS 1
 #define LKL_TARGET_ENDPOINT_CRED_FROM_BOOT 0
+#define LKL_TARGET_REMOTE_XSTATE 0                /* Sony's FPU save/restore contract is verified only for the current thread */
 #define LKL_TARGET_BOOT_NEEDS_PREPARE 1
 #define LKL_TARGET_FIXED_CPU_SET 1                /* BOOT selects a target-defined set rather than a CPU count */
 #define LKL_TARGET_SMP_WATCHDOG_STATS 1           /* expose the watchdog count to the native SMP sampler */
@@ -112,6 +113,7 @@
 #define LKL_TARGET_ID          1
 #define LKL_TARGET_BLOB_ALIGN  16384
 #define LKL_TARGET_ENDPOINT_CRED_FROM_BOOT 1
+#define LKL_TARGET_REMOTE_XSTATE 1                /* FreeBSD supports stopped tracees under PROC_LOCK */
 #define LKL_TARGET_BOOT_NEEDS_PREPARE 0
 #define LKL_TARGET_FIXED_CPU_SET 0
 #define LKL_TARGET_SMP_WATCHDOG_STATS 0

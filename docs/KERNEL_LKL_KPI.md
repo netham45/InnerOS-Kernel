@@ -346,6 +346,9 @@ work before installing thread state. The registered carrier has one wake credit 
 grant acknowledging scheduler readiness can resume an inherited switch. DEAD can cancel its wait only after admission is closed and the carrier's
 CPU has neither an owner nor a nomination. UP keeps its original semaphore and lock protocol. See `tests/smp_token_model.py`.
 
+LKL's x86-64 builds use the native 64-byte cache line in `arch/lkl/include/asm/cache.h`. Linux derives both SMP and internode alignment
+from that value; other compiler targets keep the generic default. These are internal object layouts, not changes to the native loader or snapshot ABI.
+
 ### Boot entropy for the guest's crng (optional kimport `arc4rand`, host op `random_bytes`; v16.2)
 
 Found with the lease watchdog trip event (`core_lease_trip`): the guest's FIRST `getrandom()` caller before the crng is ready (`lvm`, at kernel t=0.48 s of every
