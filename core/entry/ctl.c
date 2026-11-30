@@ -22,7 +22,7 @@
 #if LKL_TARGET_DMEM_POOL
 #include "window.h"
 #endif
-#if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5 && defined(PS5_G0_PROBE) && PS5_G0_PROBE
+#if LKL_TARGET_G0_PROBE
 #include "ps5_mm_selftest.h"
 extern int lkl_printf(const char *fmt, ...);
 #endif
@@ -497,7 +497,7 @@ static int route(void *td, unsigned op, void *arg, unsigned cf)
     case LKL_CTL_DETACH: return op_detach(td, arg, cf);
     case LKL_CTL_BOOT: {
         int e = lkl_core_boot(td, arg, cf);
-#if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5 && defined(PS5_G0_PROBE) && PS5_G0_PROBE
+#if LKL_TARGET_G0_PROBE
         if (e == 0) {
             ps5_u32 result = ps5_mm_g0probe(td, lkl_core_kabi.proc_p_vmspace, lkl_core_kabi.vmspace_vm_pmap, 1);
 

@@ -81,8 +81,8 @@ int lkl_host_is_dead(void) { return W.dead; }
 static void *quiesce_thread(void *p)
 {
     (void)p;
-    lkl_vec_fast_quiesce();
-    __atomic_store_n(&W.quiesce_returned, 1, __ATOMIC_SEQ_CST);
+    int done = lkl_vec_fast_quiesce(10000) == 0;
+    __atomic_store_n(&W.quiesce_returned, done, __ATOMIC_SEQ_CST);
     return NULL;
 }
 int lkl_host_entry_run(struct lkl_host_entry *e, void (*fn)(void *), void *arg)
@@ -213,7 +213,7 @@ static void sane_canon(void)
 
 static void world_reset(void)
 {
-    lkl_vec_fast_quiesce();                     /* both tables off: a test enables what it needs */
+    CHECK(lkl_vec_fast_quiesce(10000) == 0);    /* both tables off: a test enables what it needs */
     memset(&W, 0, sizeof(W));
     W.ident_knob = -1;
     W.futex_knob = -1;
@@ -350,7 +350,7 @@ static void test_gates(void)
     struct lkl_vec_regs r;
 
     /* not enabled / quiesced */
-    world_reset(); lkl_vec_fast_quiesce(); expect_refused(LKL_NR_CLOCK_GETTIME, 1, 0x7000100, 0);
+    world_reset(); CHECK(lkl_vec_fast_quiesce(10000) == 0); expect_refused(LKL_NR_CLOCK_GETTIME, 1, 0x7000100, 0);
     CHECK(W.bind_calls == 0);
     lkl_vec_fast_enable(); CHECK(try_(LKL_NR_CLOCK_GETTIME, 1, 0x7000100, &r) == VF_DONE);
     world_free();
@@ -539,7 +539,7 @@ static void test_ident_tables_independent(void)
     ident_refused(LKL_NR_GETPID, 0);
     CHECK(W.ident_knob == -1 || W.ident_knob == 0);
     world_free();
-    world_reset(); lkl_vec_fast_quiesce(); lkl_vec_fastident_enable();    /* identity table only */
+    world_reset(); CHECK(lkl_vec_fast_quiesce(10000) == 0); lkl_vec_fastident_enable();    /* identity table only */
     CHECK(!lkl_vec_fast_enabled() && lkl_vec_fastident_enabled());
     expect_refused(LKL_NR_CLOCK_GETTIME, 1, 0x7000100, 0);
     CHECK(W.bind_calls == 0);
@@ -748,7 +748,7 @@ static void test_futex_tables_independent(void)
     futex_refused(futex_regs(0x7f0000001000ull, OP_WAKE_PRIVATE, 0), 0);
     CHECK(W.futex_knob == -1 || W.futex_knob == 0);
     world_free();
-    world_reset(); lkl_vec_fast_quiesce(); lkl_vec_fastfutex_enable();   /* futex table only */
+    world_reset(); CHECK(lkl_vec_fast_quiesce(10000) == 0); lkl_vec_fastfutex_enable();   /* futex table only */
     CHECK(!lkl_vec_fast_enabled() && !lkl_vec_fastident_enabled() && lkl_vec_fastfutex_enabled());
     expect_refused(LKL_NR_CLOCK_GETTIME, 1, 0x7000100, 0);
     r = mk(LKL_NR_GETPID, 0, 0);
@@ -865,7 +865,7 @@ int main(void)
     test_futex_kernel_refusals();
     test_futex_quiesce();
     /* quiesce with nothing in flight returns at once, no sleep */
-    world_reset(); W.pauses = 0; lkl_vec_fast_quiesce(); CHECK(W.pauses == 0); world_free();
+    world_reset(); W.pauses = 0; CHECK(lkl_vec_fast_quiesce(10000) == 0); CHECK(W.pauses == 0); world_free();
     printf("{\"test\":\"core_vec_fast_glue_host\",\"checks\":%d,\"failures\":%d,\"exit\":%d}\n", g_checks, g_fail, g_fail ? 1 : 0);
     return g_fail ? 1 : 0;
 }

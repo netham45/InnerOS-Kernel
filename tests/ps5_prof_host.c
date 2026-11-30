@@ -85,6 +85,14 @@ static struct k_samples mock_smp;
 int lkl_cpu_samples_snapshot(struct k_samples *o) { *o = mock_smp; return 0; }
 int lkl_host_wait_ms(lkl_u32 *w, lkl_u32 v, lkl_u32 ms) { (void)w; (void)v; (void)ms; return 2; }
 void lkl_host_wake(const void *w) { (void)w; }
+/* The profiler fixture never launches the sampler. If it does, join through
+ * the supplied host op rather than treating an unfinished worker as done. */
+int lkl_host_thread_join_bounded(lkl_thread_t tid, lkl_u32 timeout_ms)
+{
+    (void)timeout_ms;
+    return lkl_core_host_ops.thread_join ? lkl_core_host_ops.thread_join(tid) : LKL_EBUSY;
+}
+
 
 void lkl_vec_fastfutex_stats_get(struct lkl_vec_fastfutex_stats *o)
 {

@@ -68,13 +68,13 @@ static volatile lkl_u32 log_lock;
 
 /* A timed-out HALT body may remain in native code. Keep its host and Linux
  * objects pinned until its thread has actually left the guarded body. */
-static volatile lkl_u32 halt_worker_done = 1;
+static lkl_u32 halt_worker_done = 1;
 static volatile int halt_worker_rc;
 static void *halt_worker_arg;
 /* Device workers may be blocked in native joins. The device finalizer runs
  * separately so HALT never frees their queues after timing out. */
 static volatile lkl_u32 dev_worker_started;
-static volatile lkl_u32 dev_worker_done = 1;
+static lkl_u32 dev_worker_done = 1;
 
 
 /* ------------------------------------------------------------------ */
@@ -506,7 +506,7 @@ int lkl_core_teardown(lkl_u32 timeout_ms)
         }
         if (!__atomic_load_n(&dev_worker_done, __ATOMIC_ACQUIRE) &&
             teardown_left(start_ns, timeout_ms))
-            (void)lkl_host_wait_ms_teardown((lkl_u32 *)&dev_worker_done, 0,
+            (void)lkl_host_wait_ms_teardown(&dev_worker_done, 0,
                                              teardown_left(start_ns, timeout_ms));
         if (!__atomic_load_n(&dev_worker_done, __ATOMIC_ACQUIRE)) {
             TEARDOWN_BUSY("dev-workers", 0, 0);
@@ -1600,7 +1600,7 @@ static int halt_body_bounded(void *td, void *do_halt, lkl_u32 timeout_ms)
         ms = elapsed >= ms ? 0 : ms - (lkl_u32)elapsed;
     }
     if (ms)
-        (void)lkl_host_wait_ms_teardown((lkl_u32 *)&halt_worker_done, 0, ms);
+        (void)lkl_host_wait_ms_teardown(&halt_worker_done, 0, ms);
     if (!__atomic_load_n(&halt_worker_done, __ATOMIC_ACQUIRE)) {
         lkl_core_emit_halt_timeout_event(__atomic_load_n(&halt_body_ms, __ATOMIC_RELAXED));
         lkl_core_set_dead(LKL_HOST_DEAD_INTERNAL);

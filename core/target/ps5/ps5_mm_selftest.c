@@ -455,7 +455,7 @@ ps5_u32 ps5_mm_g0probe(void *td, ps5_u32 proc_p_vmspace, ps5_u32 vmspace_vm_pmap
             (ps5_u64)(unsigned long)ps5_pte_locate(pmap, base), 0);
     rc = ps5_mm_enter_dark(pmap, base, desc[0]);
     g = ps5_pte_locate(pmap, base);
-    g0_case("dark enter absent PT", rc == 0 && g && !(rd(&g[0]) & PS5_PTE_V), g ? rd(&g[0]) : rc, 0);
+    g0_case("dark enter absent PT", rc == 0 && g && !(rd(&g[0]) & PS5_PTE_V), g ? rd(&g[0]) : (ps5_u64)(unsigned)rc, 0);
     if (g) {
         ps5_u64 frames[4] = { pa[0], pa[1], pa[2], pa[3] };
         dark_live = 1;

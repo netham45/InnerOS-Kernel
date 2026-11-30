@@ -38,6 +38,7 @@
  *   LKL_TARGET_RAM_HEADROOM  bytes the host must still be able to allocate (and immediately gives back) after BOOT has taken the guest's RAM: a BOOT that would leave the
  *                          console with nothing free fails with ENOMEM instead of starving the kernel's own allocations (docs/PS5_MEMORY_PRESSURE_NOTE.md item 3, plain
  *                          allocation probe: no free-count symbol is needed).  FreeBSD 0: no probe, unchanged.
+ *   LKL_TARGET_G0_PROBE  1 = run the PS5 stage-G0 page-table probe after BOOT when PS5_G0_PROBE is enabled; 0 = no probe.
  */
 #ifndef LKL_TARGET_H
 #define LKL_TARGET_H
@@ -64,6 +65,11 @@
 #define LKL_TARGET_DMEM_POOL 1
 #endif
 #define LKL_TARGET_HALT_UNBOOTED_READY 1           /* HALT of a core that never booted (INIT/PREPARE only: an app whose RAM donation or attach failed) is a no-op that leaves it BOOTING+prepared, ready for the next BIND/BOOT without the loader re-preparing it (FreeBSD: HALTED) */
+#if defined(PS5_G0_PROBE) && PS5_G0_PROBE
+#define LKL_TARGET_G0_PROBE 1
+#else
+#define LKL_TARGET_G0_PROBE 0
+#endif
 #ifndef LKL_TARGET_BLK_WB_BYTES
 #define LKL_TARGET_BLK_WB_BYTES (2u << 20)          /* virtio-blk write-back ring (core/dev/dev_blk.c, docs/PS5_BLK_WRITEBACK.md): a small write is answered from the ring, written to the host later and merged; 0 = write-through */
 #endif
@@ -144,6 +150,7 @@
 #define LKL_TARGET_BLK_WB_BYTES 0u                  /* write-through (the FreeBSD tiers' behaviour is unchanged) */
 #endif
 #define LKL_TARGET_HALT_UNBOOTED_READY 0
+#define LKL_TARGET_G0_PROBE 0
 #define LKL_TARGET_RAM_HEADROOM 0ull
 #endif
 

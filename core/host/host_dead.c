@@ -347,9 +347,15 @@ int
 lkl_host_entry_drain(lkl_u32 keep, lkl_u32 timeout_ms)
 {
     struct lkl_mw_w mw = LKL_MW_W(LKL_MW_SITE("host.entry_drain"));
-    lkl_u64 deadline = lkl_core_host_ops.time() + (lkl_u64)timeout_ms * 1000000ull;
+    lkl_u64 deadline;
     lkl_u32 n;
     int rc = 0;
+
+    /* INIT/PREPARE can drain before the host imports (including the clock)
+     * exist. No entry may be open while the host layer is cold. */
+    if (host_cold())
+        return H_LOAD(&nentry) <= keep ? 0 : LKL_EBUSY;
+    deadline = lkl_core_host_ops.time() + (lkl_u64)timeout_ms * 1000000ull;
 
     H_STORE(&draining, 1);                      /* before the first read of nentry: either this read sees a leaver's decrement or its entry_left sees the flag */
     while ((n = H_LOAD(&nentry)) > keep) {
