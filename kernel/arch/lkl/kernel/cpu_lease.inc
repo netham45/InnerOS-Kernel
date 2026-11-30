@@ -178,6 +178,8 @@ static int __cpu_try_get_lock(int n, bool woken, int requested, bool nowait,
 			    (!woken && !lkl_cpu_stopping() && lkl_sched_rq_busy(requested)))
 				return 0;
 			cpu->target_handoff = false;
+			if (woken)
+				cpu_waiters_total--;
 		} else {
 			struct task_struct *bound = lkl_host_bound_task();
 			int preferred = bound ? task_cpu(bound) : -1;
@@ -190,6 +192,8 @@ static int __cpu_try_get_lock(int n, bool woken, int requested, bool nowait,
 				return 0;
 			if (woken)
 				cpu->handoffs--;
+			if (woken)
+				cpu_waiters_total--;
 		}
 	}
 	lkl_cpu_acquire_locked(cpu, self, woken);
@@ -346,6 +350,7 @@ static __always_inline int lkl_cpu_get_on(int requested, unsigned long caller,
 			sem = lkl_cpus[requested].target_sem;
 		} else
 			cpu_sleepers++;
+		cpu_waiters_total++;
 		waiters = lkl_cpu_waiters();
 		if (waiters > cpu_max_waiters)
 			WRITE_ONCE(cpu_max_waiters, waiters);
@@ -564,6 +569,7 @@ static void lkl_cpu_cancel_waiters(struct lkl_cpu_cancelled *cancelled)
 	}
 	cancelled->any = cpu_sleepers;
 	cpu_sleepers = 0;
+	cpu_waiters_total = 0;
 }
 
 /* Never wake arbitrarily many host waiters under the transition lock. */

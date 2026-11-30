@@ -49,8 +49,9 @@ Phases 1 and 2 are implemented as a default-off clean cutover:
    holds `mmap_lock` read and `projection_lock`, samples all four PTEs under one PTL, computes each slot's access from its own VMA/PTE (the faulting slot uses
    the real access and neighbours use their maximum PTE-granted access), and pins every present RAM page across the host call.  A DIRECT granule emits one
    complete MAP with an aligned owner offset and four access nibbles.  hostshm/non-RAM is `-ERANGE`.  MIXED drops `projection_lock`, calls the serialized
-   rehome transaction, and reclassifies; two failed repair/reclassification attempts become counted `-EIO`.  Fault-around and sequential prefault are disabled
-   in quartet builds.  PTE/notifier revocations remain exact 4 KiB UNMAP/PROTECT operations.
+   rehome transaction, and reclassifies; after two in-hold repair attempts a still-mixed granule is retried on a later fault after a short interruptible sleep,
+   not signalled as an I/O error.  Fault-around and sequential prefault are disabled in quartet builds.  PTE/notifier revocations remain exact 4 KiB
+   UNMAP/PROTECT operations.
 2. **Anonymous placement (K2).** Before the ordinary anonymous fault allocates a page, a managed private-anonymous, non-uffd VMA whose whole granule is
    `pte_none` gets one zeroed order-2 buddy allocation.  It is split into four independent base folios; every slot inside that same VMA is charged, rmap/LRU
    installed and mapped, and the unused slots are freed immediately.  Allocation or a racing neighbour falls back to Linux's ordinary one-page path.  Managed
@@ -63,8 +64,10 @@ Phases 1 and 2 are implemented as a default-off clean cutover:
    released after the PTL; notifier END runs on every post-START exit.  A COW-shared anonymous source is therefore eagerly privately copied.
 4. **Special mappings (K6).** The canonical vvar page is slot 0 of a split aligned order-2 allocation.  Each vDSO image is retained in a granule-rounded,
    physically aligned allocation, and initial vvar/vDSO VMAs are placed at 16 KiB-aligned addresses, so their special PTEs are DIRECT without repair.
-5. **Diagnostics.** `/proc/lkl_quartet` exposes counters for unrepresentable RAM ranges, terminal rehome refusals and exhausted repair retries.  No quartet
-   fault, PTL, notifier or rehome path prints.
+5. **Diagnostics.** `/proc/lkl_quartet` exposes counters for unrepresentable RAM ranges, terminal rehome refusals and repair attempts deferred to a later fault.
+   No quartet fault, PTL, notifier or rehome path prints.  A busy/writeback shared folio uses asynchronous migration: its transient `-EAGAIN` must not share
+   the native allocator's bounded-shortage retry count.  The fault path releases its mmap/projection locks and sleeps interruptibly before retrying, allowing
+   another Linux thread to unlock the folio.  This is a quartet-only safety measure until direct 4 KiB projection removes the owner invariant and rehome.
 6. **Shared mappings (tier 2).** With the option enabled, order-0 regular-file
    page-cache, readahead and regular shmem/tmpfs/memfd allocations use base
    folios split from aligned order-2 owners.  Every valid member of an empty

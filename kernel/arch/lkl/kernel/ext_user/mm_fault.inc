@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /* Direct 4 KiB native fault service; included by mm_kernel.inc. */
 #include "mm_prot.h"
+#include <linux/delay.h>
 #include <asm/hostshm.h>
 #if defined(LKL_MM_DIAG) && LKL_MM_DIAG && defined(CONFIG_LKL_SMP)
 void lkl_cpu_relax_nap_sites(struct seq_file *m);
@@ -9,6 +10,11 @@ void lkl_cpu_relax_nap_sites(struct seq_file *m);
  * created, the task is resumed and simply faults again after the core's backoff outside the lease.  LKL_MAP_SHORTAGE_RETRIES consecutive refusals (about a minute of 5 ms naps) end in
  * SIGBUS like any MAP that cannot be installed. */
 #define LKL_MAP_SHORTAGE_RETRIES 12000
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+/* A quartet owner that cannot yet be stabilized is not a native allocator
+ * shortage.  Let the contending fault/writeback complete before refaulting. */
+#define LKL_REHOME_RETRY	(-EINPROGRESS)
+#endif
 static atomic_long_t lkl_kernel_map_shortage;	/* faults resumed for a retry after -EAGAIN (counter) */
 static atomic_long_t lkl_kernel_map_refused;	/* MAP ops the core refused (answered with SIGBUS); a counter for the census/diagnostics */
 #ifdef CONFIG_LKL_SMP
@@ -1053,12 +1059,14 @@ retry_after_split:
 		}
 		mutex_unlock(&context->projection_lock);
 		if (attempt == 2) {
-			if (last_rehome_eagain) {
+			if (last_rehome_eagain)
 				atomic_long_inc(&lkl_kernel_rehome_eagain_exhausted);
-				return -EAGAIN; /* refault after releasing CPU lease */
-			}
-			atomic_long_inc(&lkl_kernel_quartet_retry_exhausted);
-			return -EIO;
+			else
+				atomic_long_inc(&lkl_kernel_quartet_retry_exhausted);
+			/* Another CPU can populate a neighbouring PTE after each
+			 * rehome; neither that race nor a locked/writeback folio
+			 * means the executable mapping is invalid. */
+			return LKL_REHOME_RETRY;
 		}
 		error = lkl_quartet_rehome(mm,
 			ALIGN_DOWN(address, LKL_EXT_USER_PROJECT_GRANULE));
@@ -1070,7 +1078,7 @@ retry_after_split:
 			return error;
 		}
 	}
-	return -EIO;
+	return LKL_REHOME_RETRY;
 }
 #endif
 
@@ -1212,7 +1220,11 @@ retry:
 		return error;
 	}
 #endif
-	return error == -EAGAIN ? -ENOMEM : error;	/* callers other than the fault entry cannot retry: the host short of memory is -ENOMEM to them, as before */
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+	if (error == LKL_REHOME_RETRY)
+		return -ENOMEM;	/* explicit projections have no native trap to retry */
+#endif
+	return error == -EAGAIN ? -ENOMEM : error;	/* explicit projections cannot retry a host shortage */
 }
 
 int lkl_ext_user_project_page_cpu_held(struct lkl_external_task *handle,
@@ -1455,6 +1467,17 @@ projected:
 		if (!lkl_kernel_wait_invalidation(mm->context.ext_user))
 			goto retry;
 		/* A fatal signal interrupted the wait; let the common tail deliver it. */
+		result = LKL_EXT_USER_RESUME;
+		goto out;
+	}
+#endif
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+	if (error == LKL_REHOME_RETRY) {
+		/* The mmap and projection locks are gone.  Sleep through a
+		 * scheduler switch so a competing fault or the folio writer can
+		 * finish; the native fault will be retried, not signalled. */
+		if (!fatal_signal_pending(current))
+			msleep_interruptible(5);
 		result = LKL_EXT_USER_RESUME;
 		goto out;
 	}

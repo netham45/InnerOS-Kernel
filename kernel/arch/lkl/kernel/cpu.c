@@ -114,6 +114,8 @@ static struct lkl_cpu lkl_cpus[NR_CPUS];
 static struct lkl_mutex *cpu_lock;
 static struct lkl_sem *cpu_sem, *cpu_shutdown_sem;
 static unsigned int cpu_sleepers;
+/* Registrations stay counted while promoted to a reserved handoff. */
+static unsigned int cpu_waiters_total;
 static unsigned int cpu_max_waiters;
 
 /*
@@ -165,8 +167,22 @@ unsigned long lkl_cpu_lease_owner(void)
 
 static int lkl_cpu_find(lkl_thread_t self)
 {
+	struct thread_info *ti = current_thread_info();
 	unsigned int nr;
 
+	/*
+	 * The token borrower and the scheduler successor both publish their
+	 * thread_info in the native thread's slot.  Almost every held-token
+	 * lookup is for that CPU; avoid walking all the other token cachelines.
+	 * A hand-off may transiently leave an older slot, so retain the full
+	 * search on a miss (including while an outermost put is clearing it).
+	 */
+	if (ti && lkl_cpu_valid(READ_ONCE(ti->cpu))) {
+		nr = READ_ONCE(ti->cpu);
+		if (READ_ONCE(lkl_cpus[nr].owner) &&
+		    lkl_ops->thread_equal(READ_ONCE(lkl_cpus[nr].owner), self))
+			return nr;
+	}
 	for (nr = 0; nr < lkl_ncpus(); nr++) {
 		lkl_thread_t owner = READ_ONCE(lkl_cpus[nr].owner);
 
@@ -269,14 +285,7 @@ static void lkl_cpu_record_owner_task(struct lkl_cpu *cpu)
  */
 static unsigned int lkl_cpu_waiters(void)
 {
-	unsigned int nr, count = READ_ONCE(cpu_sleepers);
-
-	for (nr = 0; nr < lkl_ncpus(); nr++) {
-		count += READ_ONCE(lkl_cpus[nr].handoffs);
-		count += READ_ONCE(lkl_cpus[nr].target_sleepers);
-		count += READ_ONCE(lkl_cpus[nr].target_handoff);
-	}
-	return count;
+	return READ_ONCE(cpu_waiters_total);
 }
 #else
 
