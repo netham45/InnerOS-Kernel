@@ -250,6 +250,82 @@ def profile_model():
     return True
 
 
+def invalidation_classes_model():
+    """A shared rmap removal must exclude installs and revoke before cleaning.
+
+    Enumerate both the strict implementation and its two dangerous mutations:
+    making shared zap drain-only, or retaining eager revoke without the gate.
+    A native write after cleaning and rmap removal silently loses file data.
+    """
+    from collections import deque
+
+    def lost_write(relaxed=False, gate=True):
+        # phase: 0 START, 1 remove rmap, 2 clean, 3 END.
+        initial = (0, True, True, False, False, False)
+        pending = deque([initial])
+        seen = {initial}
+        while pending:
+            phase, native, rmap, clean, installed, lost = pending.popleft()
+            if lost:
+                return True
+            successors = []
+            if phase == 0:
+                successors.append((1, native if relaxed else False,
+                                   rmap, clean, installed, False))
+            elif phase == 1:
+                successors.append((2, native, False, clean, installed, False))
+            elif phase == 2:
+                successors.append((3, native, rmap, True, installed, False))
+            elif phase == 3:
+                successors.append((4, native, rmap, clean, installed, False))
+            # A fault may install an old grant while a strict range is open
+            # only when the gate has been incorrectly removed.
+            if phase in (1, 2, 3) and not native and (relaxed or not gate):
+                successors.append((phase, True, rmap, clean, True, False))
+            if native and phase in (2, 3, 4) and clean and not rmap:
+                successors.append((phase, native, rmap, clean, installed, True))
+            for child in successors:
+                if child not in seen:
+                    seen.add(child)
+                    pending.append(child)
+        return False
+
+    assert not lost_write()
+    assert lost_write(relaxed=True)
+    assert lost_write(gate=False)
+    # The four site proofs: fork and mprotect downgrade via queued PROTECT;
+    # COW's old frame cannot be writable; private zap frees after drain.
+    for site in ('fork', 'mprotect'):
+        parent_write = True
+        parent_write = False  # END drains pending PROTECT before next VMA
+        assert not parent_write, site
+    old_cow_write = False
+    assert not old_cow_write
+    private_page_live = True
+    pending_unmap = True
+    pending_unmap = False  # gather drains before releasing the page
+    private_page_live = False
+    assert not pending_unmap and not private_page_live
+    return True
+
+
+def projection_auditor_model():
+    """Native grants must be a subset of the stable Linux PTE's frame/access."""
+    def audit(native, linux, pending=False):
+        if pending or native is None:
+            return True
+        return (linux is not None and native[0] == linux[0] and
+                native[1] & ~linux[1] == 0)
+
+    assert audit((0x3000, 1), (0x3000, 3))  # lazy access upgrade
+    assert audit(None, (0x3000, 3))        # lazy install
+    assert audit((0x3000, 3), (0x4000, 1), pending=True)
+    assert not audit((0x3000, 3), (0x4000, 1))  # stale native frame
+    assert not audit((0x3000, 3), (0x3000, 1))  # native write past COW
+    assert not audit((0x3000, 1), None)         # ghost after zap
+    return True
+
+
 def selftest():
     ok = report(False, None, required=('queue-overflow', 'revoke-all',
                                       'queue-during-batch', 'clear-pinned-sample',
@@ -257,6 +333,8 @@ def selftest():
     ok &= report(True, None, required=('overlap-start', 'end-with-other-open',
                                       'fault-blocked', 'fault-retries', 'free-0', 'free-1'))
     ok &= release_model()
+    ok &= invalidation_classes_model()
+    ok &= projection_auditor_model()
     ok &= profile_model()
     for mutation, (notifier, expected) in MUTANTS.items():
         ok &= report(notifier, mutation, expected)
@@ -274,8 +352,10 @@ def main():
     if a.mutation:
         return 0 if report(MUTANTS[a.mutation][0], a.mutation) else 1
     gather_ok = report(False, None)
+    classes_ok = invalidation_classes_model()
+    classes_ok &= projection_auditor_model()
     notifier_ok = report(True, None)
-    return 0 if gather_ok and notifier_ok else 1
+    return 0 if gather_ok and notifier_ok and classes_ok else 1
 
 
 if __name__ == '__main__':

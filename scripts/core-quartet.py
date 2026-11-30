@@ -26,7 +26,7 @@ sys.modules['core_smoke_base'] = base
 spec.loader.exec_module(base)
 common = base.common
 
-QUARTET_FIXTURES = ('quartet_probe', 'cow_stress', 'fork_race', 'fault_loop', 'guard_grow', 'file_map', 'futex_mmap_race')
+QUARTET_FIXTURES = ('quartet_probe', 'cow_stress', 'fork_race', 'fault_loop', 'guard_grow', 'file_map', 'futex_mmap_race', 'shared_dirty_race')
 # (fixture, argv, seconds budget the fixture itself runs for); every one is short and bounded
 RUNS = (
     ('quartet_probe', (), None),
@@ -36,6 +36,7 @@ RUNS = (
     ('guard_grow', ('4', '10'), 10),
     ('file_map', ('200', '4'), None),
     ('futex_mmap_race', ('10', '4', '2', '2'), 10),
+    ('shared_dirty_race', (), None),
 )
 COUNTERS = ('range', 'rehome_failed', 'retry_exhausted')
 

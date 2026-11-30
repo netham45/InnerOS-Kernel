@@ -63,9 +63,11 @@ static bool lkl_kernel_mm_has_projector(struct mm_struct *mm, bool live)
 	if (!lkl_ext_user_mm_managed(mm))
 		return false;
 	context = mm->context.ext_user;
-	spin_lock(&context->pending_lock);
-	attached = !list_empty(&context->projectors) && (!live || !context->dying);
-	spin_unlock(&context->pending_lock);
+	/* List membership changes under the projection lock; only the
+	 * empty/nonempty observation is needed on this fault-path probe.
+	 */
+	attached = READ_ONCE(context->projectors.next) != &context->projectors &&
+		   (!live || !READ_ONCE(context->dying));
 	return attached;
 }
 #endif
@@ -139,6 +141,11 @@ static void lkl_kernel_revoke(struct lkl_ext_mm *context,
 	list_for_each_entry(projector, &context->projectors, link)
 		lkl_kernel_project(projector, ops, count);
 }
+#if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
+static void lkl_kernel_audit_range_locked(struct lkl_ext_mm *context,
+					  unsigned long start, unsigned long end);
+static void lkl_kernel_audit_installs_locked(struct lkl_ext_mm *context);
+#endif
 
 static void lkl_kernel_flush_locked(struct lkl_ext_mm *context)
 {
@@ -172,6 +179,18 @@ static void lkl_kernel_flush_locked(struct lkl_ext_mm *context)
 		/* projection_lock pins this half; producers write the other half. */
 		lkl_kernel_revoke(context, pending, count);
 	}
+#if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
+	if (revoke_all) {
+		lkl_kernel_audit_range_locked(context, 0, LKL_EXT_USER_TASK_SIZE);
+	} else if (pending) {
+		u32 i;
+
+		for (i = 0; i < count; i++)
+			lkl_kernel_audit_range_locked(context, pending[i].address,
+						      pending[i].address + pending[i].length);
+	}
+	lkl_kernel_audit_installs_locked(context);
+#endif
 #else
 	if (context->revoke_all) {
 		struct lkl_ext_user_projection op = {
@@ -259,6 +278,152 @@ static u32 lkl_kernel_pte_prot(pte_t pte)
 		prot |= LKL_EXT_USER_PROT_EXEC;
 	return prot;
 }
+#if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
+static void lkl_kernel_audit_record_locked(struct lkl_ext_mm *context,
+					    unsigned long address, unsigned long length)
+{
+	unsigned long end = address + length;
+
+	for (; address < end; address += PAGE_SIZE) {
+		context->audit_installs[context->audit_head++ %
+					ARRAY_SIZE(context->audit_installs)] = address;
+		if (context->audit_count < ARRAY_SIZE(context->audit_installs))
+			context->audit_count++;
+	}
+}
+static bool lkl_kernel_audit_pending(struct lkl_ext_mm *context)
+{
+	bool pending;
+
+#ifdef CONFIG_LKL_SMP
+	spin_lock(&context->pending_lock);
+#endif
+	pending = context->pending_count || context->revoke_all;
+#ifdef CONFIG_LKL_SMP
+	spin_unlock(&context->pending_lock);
+#endif
+	return pending;
+}
+
+
+/* The PTL stabilizes each authoritative PTE for the native comparison.
+ * A newly pending revocation has not reached its drain point; audit it on
+ * that drain instead of interpreting the old native grant as corruption.
+ */
+static void lkl_kernel_audit_range_locked(struct lkl_ext_mm *context,
+					  unsigned long start, unsigned long end)
+{
+	struct lkl_kernel_projector *projector;
+	end = min_t(unsigned long, end, LKL_EXT_USER_TASK_SIZE);
+	if (start >= end)
+		return;
+
+
+	list_for_each_entry(projector, &context->projectors, link) {
+		unsigned long cursor = start;
+
+		while (cursor < end) {
+			u64 address, native_pa, expected_pa = 0;
+			u32 native_prot, linux_prot = 0;
+			pgd_t *pgd;
+			p4d_t *p4d;
+			pud_t *pud;
+			pmd_t *pmd;
+			pte_t *ptep;
+			spinlock_t *ptl;
+			int error = 0;
+			bool pending;
+
+			error = lkl_kernel_projection_ops->audit_next(projector->opaque,
+					cursor, end, &address, &native_pa, &native_prot);
+			if (error == -ENOSYS) {
+				atomic64_inc(&lkl_proj_audit_unsupported);
+				break;
+			}
+			if (error == -ENOENT)
+				break;
+			if (error || address < cursor || address >= end ||
+			    (address & ~PAGE_MASK))
+				panic("LKL projection audit native walk failed: %d", error);
+			cursor = address + PAGE_SIZE;
+			pgd = pgd_offset(context->mm, address);
+			if (pgd_none(*pgd) || pgd_bad(*pgd))
+				goto missing;
+			p4d = p4d_offset(pgd, address);
+			if (p4d_none(*p4d) || p4d_bad(*p4d))
+				goto missing;
+			pud = pud_offset(p4d, address);
+			if (pud_none(*pud) || pud_bad(*pud))
+				goto missing;
+			pmd = pmd_offset(pud, address);
+			if (pmd_none(*pmd) || pmd_bad(*pmd))
+				goto missing;
+#ifdef CONFIG_LKL_EXT_USER_THP
+			if (pmd_leaf(*pmd)) {
+				pmd_t entry;
+
+				ptl = pmd_lock(context->mm, pmd);
+				entry = READ_ONCE(*pmd);
+				if (!pmd_leaf(entry) || !pmd_present(entry)) {
+					spin_unlock(ptl);
+					goto missing;
+				}
+				linux_prot = pmd_read(entry) ?
+					LKL_EXT_USER_PROT_READ : 0;
+				if (pmd_write(entry) && pmd_dirty(entry))
+					linux_prot |= LKL_EXT_USER_PROT_WRITE;
+				if (pmd_exec(entry))
+					linux_prot |= LKL_EXT_USER_PROT_EXEC;
+				error = lkl_kernel_projection_ops->audit_frame(
+					((u64)pmd_pfn(entry) << PAGE_SHIFT) -
+					memory_start + (address & ~PMD_MASK), &expected_pa);
+				pending = lkl_kernel_audit_pending(context);
+				if (!pending && (error || !linux_prot ||
+				    (native_prot & ~linux_prot) ||
+				    native_pa != expected_pa))
+					panic("LKL projection audit leaf mismatch at %llx",
+					      address);
+				spin_unlock(ptl);
+				continue;
+			}
+#endif
+			ptep = pte_offset_map_lock(context->mm, pmd, address, &ptl);
+			if (!ptep)
+				goto missing;
+			if (pte_present(ptep_get(ptep))) {
+				pte_t entry = ptep_get(ptep);
+
+				linux_prot = lkl_kernel_pte_prot(entry);
+				error = lkl_kernel_projection_ops->audit_frame(
+					((u64)pte_pfn(entry) << PAGE_SHIFT) -
+					memory_start, &expected_pa);
+			}
+			pending = lkl_kernel_audit_pending(context);
+			if (!pending && (error || !linux_prot ||
+			    (native_prot & ~linux_prot) || native_pa != expected_pa))
+				panic("LKL projection audit PTE mismatch at %llx", address);
+			pte_unmap_unlock(ptep, ptl);
+			continue;
+missing:
+			pending = lkl_kernel_audit_pending(context);
+			if (!pending)
+				panic("LKL projection audit unmapped PTE at %llx", address);
+		}
+	}
+}
+
+static void lkl_kernel_audit_installs_locked(struct lkl_ext_mm *context)
+{
+	u32 i;
+
+	for (i = 0; i < context->audit_count; i++) {
+		unsigned long address = context->audit_installs[i];
+
+		lkl_kernel_audit_range_locked(context, address,
+					      address + PAGE_SIZE);
+	}
+}
+#endif
 
 /* PTL-only producer: no host calls and no allocation, including overflow. */
 static void lkl_kernel_queue(struct mm_struct *mm,
@@ -269,6 +434,8 @@ static void lkl_kernel_queue(struct mm_struct *mm,
 	struct lkl_ext_user_projection *pending;
 	struct lkl_ext_user_projection *last;
 
+	if (READ_ONCE(context->dying))
+		return;
 	spin_lock(&context->pending_lock);
 	if (context->dying || list_empty(&context->projectors) ||
 	    context->revoke_all)
@@ -444,11 +611,29 @@ int lkl_ext_user_register_projection_ops(
 {
 	if (!ops || !ops->attach || !ops->project || !ops->release)
 		return -EINVAL;
+#if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
+	/* Legacy registration cannot establish the appended callback's size. */
+	return -EOPNOTSUPP;
+#endif
 	if (lkl_kernel_projection_ops && lkl_kernel_projection_ops != ops)
 		return -EBUSY;
 	lkl_kernel_projection_ops = ops;
 	return 0;
 }
+#if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
+int lkl_ext_user_register_projection_ops_audit(
+	const struct lkl_ext_user_projection_ops *ops, u32 size)
+{
+	if (!ops || size != sizeof(*ops) || ops->size != size ||
+	    !ops->attach || !ops->project || !ops->release ||
+	    !ops->audit_next || !ops->audit_frame)
+		return -EINVAL;
+	if (lkl_kernel_projection_ops && lkl_kernel_projection_ops != ops)
+		return -EBUSY;
+	lkl_kernel_projection_ops = ops;
+	return 0;
+}
+#endif
 
 bool lkl_ext_user_projection_registered(void)
 {

@@ -45,17 +45,79 @@ static void granule_remove_all(struct lkl_vmproj *vp);
 
 static struct { struct lkl_vmproj *vp; lkl_u32 busy; } ptx_tab[PTX_MAX];
 static unsigned ptx_n;
-static lkl_u32 ptx_sl, ptx_overflow, ptx_word;
+static lkl_u32 ptx_overflow, ptx_word;
+static void *ptx_mutex;
+static lkl_u32 ptx_initializing;
 
 static void ptx_lock(void)
 {
-    while (__atomic_exchange_n(&ptx_sl, 1, __ATOMIC_ACQUIRE))
-        ;
+    void *lock = __atomic_load_n(&ptx_mutex, __ATOMIC_ACQUIRE);
+
+    if (!lock) {
+        if (!__atomic_exchange_n(&ptx_initializing, 1, __ATOMIC_ACQUIRE)) {
+            lock = OPS->mutex_alloc(0);
+            if (!lock)
+                __builtin_trap(); /* A missing lock cannot permit an attach. */
+            __atomic_store_n(&ptx_mutex, lock, __ATOMIC_RELEASE);
+            __atomic_store_n(&ptx_initializing, 0, __ATOMIC_RELEASE);
+            lkl_host_wake(&ptx_initializing);
+        } else {
+            while (!(lock = __atomic_load_n(&ptx_mutex, __ATOMIC_ACQUIRE)))
+                (void)lkl_host_wait_ms(&ptx_initializing, 1, 1);
+        }
+    }
+    OPS->mutex_lock(lock);
 }
 static void ptx_unlock(void)
 {
-    __atomic_store_n(&ptx_sl, 0, __ATOMIC_RELEASE);
+    OPS->mutex_unlock(ptx_mutex);
 }
+#if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
+/* Called under vp->lock. ps5_pte_read takes only Sony's pmap mutex;
+ * neither the registry mutex nor a mutating pmap operation is involved.
+ */
+static int target_audit_next(struct lkl_vmproj *vp, lkl_u64 start, lkl_u64 end,
+                             lkl_u64 *address, lkl_u64 *pa, lkl_u32 *prot)
+{
+    lkl_u64 va = start & ~(PAGE_SZ - 1);
+
+    while (va < end) {
+        lkl_u64 window_end, run = ps5_pde_next_run(vp->pmap, va, end, &window_end);
+        lkl_u64 pde;
+
+        if (run == PS5_WINDOW_NONE)
+            break;
+        if (va < run)
+            va = run;
+        if (ps5_pde_probe(vp->pmap, va, &pde) != 0)
+            return -E_NOSYS; /* A foreign 1 GiB leaf has no slot walk. */
+        if (pde & PS5_PTE_PS) {
+            *address = va;
+            *pa = (pde & PS5_PTE_FRAME) + (va & (PS5_WINDOW_BYTES - 1));
+            *prot = ps5_pte_access(pde);
+            if (*prot)
+                return 0;
+            va += PAGE_SZ;
+            continue;
+        }
+        while (va < end && va < window_end) {
+            lkl_u64 pte[4];
+            unsigned slot = (unsigned)((va / PAGE_SZ) % G_SLOTS);
+
+            if (ps5_pte_read(vp->pmap, va & ~(G_BYTES - 1), pte, NULL) == 0) {
+                *prot = ps5_pte_access(pte[slot]);
+                if (*prot) {
+                    *address = va;
+                    *pa = pte[slot] & PS5_PTE_FRAME;
+                    return 0;
+                }
+            }
+            va += PAGE_SZ;
+        }
+    }
+    return -E_NOENT;
+}
+#endif
 static void ptx_set_domain(char *pmap, unsigned domain)
 {
     if (pmap != NULL)

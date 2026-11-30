@@ -134,6 +134,12 @@ struct lkl_ext_user_projection_ops {
 	int (*attach)(void *, uint64_t, int32_t, int32_t, uint64_t *);
 	int (*project)(void *, const struct lkl_ext_user_projection *, uint32_t);
 	int (*release)(void *, uint64_t);
+#if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
+	uint32_t size;
+	int (*audit_next)(void *, uint64_t, uint64_t, uint64_t *,
+			  uint64_t *, uint32_t *);
+	int (*audit_frame)(uint64_t, uint64_t *);
+#endif
 };
 /* Mirror the kernel's offset/size checks for every callback slot. */
 #ifdef __cplusplus
@@ -151,8 +157,13 @@ struct lkl_ext_user_projection_ops {
 LKL_PROJECTION_OPS_ABI_ASSERT(attach, 0);
 LKL_PROJECTION_OPS_ABI_ASSERT(project, 1);
 LKL_PROJECTION_OPS_ABI_ASSERT(release, 2);
+#if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
+LKL_PROJECTION_OPS_STATIC_ASSERT(sizeof(struct lkl_ext_user_projection_ops) ==
+	       48, "audit projection callback table size");
+#else
 LKL_PROJECTION_OPS_STATIC_ASSERT(sizeof(struct lkl_ext_user_projection_ops) ==
 	       3 * sizeof(void (*)(void)), "projection callback table size");
+#endif
 #undef LKL_PROJECTION_OPS_ABI_ASSERT
 #undef LKL_PROJECTION_OPS_STATIC_ASSERT
 
@@ -220,6 +231,10 @@ int lkl_ext_user_lifecycle_started(struct lkl_external_task *,
 int lkl_ext_user_vfork_complete(struct lkl_external_task *);
 int lkl_ext_user_register_projection_ops(
 	const struct lkl_ext_user_projection_ops *);
+#if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
+int lkl_ext_user_register_projection_ops_audit(
+	const struct lkl_ext_user_projection_ops *, uint32_t size);
+#endif
 
 
 

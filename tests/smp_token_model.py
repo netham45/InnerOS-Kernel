@@ -686,6 +686,52 @@ def nap_site_model():
     return True
 
 
+def relax_policy_model():
+    """Exercise the episode clock, graded waits, count backstop and DEAD wake."""
+    class Wait:
+        def __init__(self):
+            self.return_at = None
+            self.start = 0
+            self.count = 0
+            self.sleep = 0
+
+        def call(self, entry, work=0, unsafe=False):
+            if self.return_at is None or entry - self.return_at > 20:
+                self.start, self.sleep = entry, 0
+            self.count += 1
+            delay = (50 if self.count >= 4096 else
+                     min(self.sleep * 2, 1000) if self.sleep and entry - self.start >= 20 else
+                     50 if entry - self.start >= 20 else 0)
+            if delay and not unsafe:
+                self.count, self.sleep = 0, delay
+            self.return_at = entry + work + (delay if not unsafe else 0)
+            return delay
+
+    w = Wait()
+    assert w.call(0, work=100) == 0
+    assert w.call(100) == 0  # Work inside the prior call cannot reset the episode.
+    assert w.call(120) == 50
+    assert w.call(170) == 100
+    assert [w.call(w.return_at + 20) for _ in range(4)] == [200, 400, 800, 1000]
+    w = Wait()
+    for i in range(4095):
+        assert w.call(i * 21) == 0  # Each gap starts another episode.
+    assert w.call(4095 * 21) == 50
+    assert w.count == 0
+    w = Wait()
+    assert w.call(0) == 0
+    assert w.call(20, unsafe=True) == 50
+    assert w.count == 2  # An unsafe attempt must not reset the backstop.
+    dead = False
+    w = Wait()
+    for now in (0, 20, 70):
+        if w.call(now):
+            dead = True  # A sleeping waiter observes DEAD on its next wake.
+            break
+    assert dead
+    return True
+
+
 def main():
     cases = (*LEASE_CASES, 'wake-1', 'wake-2', 'confirm', *LAZY_CASES, 'pinned-retry', *VFORK_CASES)
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -710,6 +756,7 @@ def main():
         for mutation, (case, expected) in MUTANTS.items():
             ok &= report(case, mutation, expected)
         ok &= nap_site_model()
+        ok &= relax_policy_model()
         print('RESULT', 'OK' if ok else 'FAIL')
         return 0 if ok else 1
     if a.mutation:

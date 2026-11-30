@@ -448,11 +448,7 @@ struct lkl_host_operations {
 	unsigned long (*vmalloc_base)(unsigned long ram_end);
 };
 
-#if defined(LKL_MM_DIAG) && LKL_MM_DIAG
-#define LKL_SMP_HOST_OPS_VERSION 3U
-#else
-#define LKL_SMP_HOST_OPS_VERSION 2U
-#endif
+#define LKL_SMP_HOST_OPS_VERSION 4U
 
 /*
  * Required extension for SMP builds. The host registers this separately,
@@ -468,12 +464,8 @@ struct lkl_smp_host_operations {
 	int (*mutex_trylock)(struct lkl_mutex *mutex);
 	/* Like sem_down; if DEAD unwinds the wait, first call cancel. */
 	void (*sem_down_cleanup)(struct lkl_sem *sem, void (*cancel)(void));
-	/* Voluntarily schedule another native thread while a Linux CPU spins. */
-	void (*thread_yield)(void);
-#if defined(LKL_MM_DIAG) && LKL_MM_DIAG
-	/* Exact host nap duration; ~0ULL means the context could not sleep. */
-	unsigned long long (*thread_yield_timed)(void);
-#endif
+	/* Requested microseconds; elapsed TSC cycles or ~0ULL if unsafe. */
+	unsigned long long (*thread_yield)(unsigned int usec);
 };
 
 int lkl_register_smp_host_ops(const struct lkl_smp_host_operations *ops,

@@ -350,7 +350,7 @@ class Qualification:
             'k4': ('kmod_init', 'kmod_fork_provenance', 'kmod_mm_revoke', 'kmod_mm_dirty', 'reap_exit'),
             'k5': ('kmod_init', 'k5_setup', 'desktop_guest'),
             'smoke': ('kmod_init', 'kmod_endpoint_probe', 'kmod_threads', 'kmod_fork_provenance', 'reap_exit', 'k5_setup'),
-            'quartet': ('kmod_init', 'quartet_probe', 'cow_stress', 'fork_race', 'fault_loop', 'guard_grow', 'file_map', 'futex_mmap_race'),
+            'quartet': ('kmod_init', 'quartet_probe', 'cow_stress', 'fork_race', 'fault_loop', 'guard_grow', 'file_map', 'futex_mmap_race', 'shared_dirty_race'),
         }.get(self.stage.lower(), C_FIXTURES)
         # Per-run directory: concurrent qualification runs (other slots/agents, other stages) must never share the fixture
         # binaries or fixtures.ext4 (one run's rebuild raced another's sync: every SPAWN then failed ENOENT).  Removed at exit.

@@ -520,13 +520,10 @@ static inline pte_t pte_swp_clear_exclusive(pte_t pte)
 	return pte;
 }
 
-static inline void update_mmu_cache_range(struct vm_fault *vmf,
-		struct vm_area_struct *vma, unsigned long address,
-		pte_t *ptep, unsigned int nr)
-{
-	lkl_ext_user_tlb_flush(vma->vm_mm, address,
-			       address + nr * PAGE_SIZE);
-}
+/* A newly installed Linux PTE does not revoke an existing native grant.
+ * Removal/downgrade is queued by the PTE hooks instead.
+ */
+#define update_mmu_cache_range(vmf, vma, address, ptep, nr) do { } while (0)
 
 static inline pte_t pte_mkuptodate(pte_t pte)
 {

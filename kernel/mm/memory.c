@@ -1419,8 +1419,12 @@ copy_page_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma)
 	is_cow = is_cow_mapping(src_vma->vm_flags);
 
 	if (is_cow) {
+		/* Parent PTE hooks queue PROTECT; END drains before the next VMA.
+		 * The child has no native mapping, as with Linux's fork flush.
+		 */
 		mmu_notifier_range_init(&range, MMU_NOTIFY_PROTECTION_PAGE,
-					LKL_EXT_USER_FORK_INVALIDATION,
+					LKL_EXT_USER_FORK_INVALIDATION |
+					LKL_EXT_USER_RELAXED_INVALIDATION,
 					src_mm, addr, end);
 		LKL_ACCT_FORK_NOTIFIER(src_mm,
 			LKL_CPU_ACCT_PH_CLONE_NOTIF_START, end - addr,
@@ -1926,8 +1930,28 @@ void unmap_vmas(struct mmu_gather *tlb, struct ma_state *mas,
 		.even_cows = true,
 	};
 
-	mmu_notifier_range_init(&range, MMU_NOTIFY_UNMAP, 0, vma->vm_mm,
-				start_addr, end_addr);
+	/* Private pages are read-only page-cache pages or anonymous pages
+	 * retained until the gather drain. Shared VMAs require strict START.
+	 */
+	{
+		struct vm_area_struct *scan = vma;
+		struct ma_state scan_mas = *mas;
+		bool shared = false;
+		mas_set(&scan_mas, vma->vm_end);
+
+		do {
+			if (scan->vm_flags & VM_SHARED) {
+				shared = true;
+				break;
+			}
+			scan = mas_find(&scan_mas, tree_end - 1);
+			if (scan)
+				mas_set(&scan_mas, scan->vm_end);
+		} while (scan && likely(!xa_is_zero(scan)));
+		mmu_notifier_range_init(&range, MMU_NOTIFY_UNMAP,
+			shared ? 0 : LKL_EXT_USER_RELAXED_INVALIDATION,
+			vma->vm_mm, start_addr, end_addr);
+	}
 	mmu_notifier_invalidate_range_start(&range);
 	do {
 		unsigned long start = start_addr;
@@ -1958,8 +1982,13 @@ void zap_page_range_single(struct vm_area_struct *vma, unsigned long address,
 	struct mmu_gather tlb;
 
 	lru_add_drain();
-	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, vma->vm_mm,
-				address, end);
+	/* Private page-cache mappings are read-only; anonymous pages remain
+	 * allocated until the gather drain completes.
+	 */
+	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR,
+			(vma->vm_flags & VM_SHARED) ? 0 :
+			LKL_EXT_USER_RELAXED_INVALIDATION, vma->vm_mm,
+			address, end);
 	hugetlb_zap_begin(vma, &range.start, &range.end);
 	tlb_gather_mmu(&tlb, vma->vm_mm);
 	update_hiwater_rss(vma->vm_mm);
@@ -3419,7 +3448,11 @@ static vm_fault_t wp_page_copy(struct vm_fault *vmf)
 
 	__folio_mark_uptodate(new_folio);
 
-	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, mm,
+	/* The old COW page is natively read-only; replacing its frame in
+	 * the same pmap PTE shoots down the old translation.
+	 */
+	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR,
+				LKL_EXT_USER_RELAXED_INVALIDATION, mm,
 				vmf->address & PAGE_MASK,
 				(vmf->address & PAGE_MASK) + PAGE_SIZE);
 	mmu_notifier_invalidate_range_start(&range);

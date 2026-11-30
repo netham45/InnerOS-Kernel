@@ -182,31 +182,30 @@ static int lkl_kernel_invalidate_start(struct mmu_notifier *notifier,
 	if (!mmu_notifier_range_blockable(range))
 		return -EAGAIN;
 #if defined(LKL_MM_DIAG) && LKL_MM_DIAG
-	LKL_DIAG_ADD(strict_starts, 1);
+	if (range->flags & LKL_EXT_USER_RELAXED_INVALIDATION)
+		LKL_DIAG_ADD(relaxed_starts, 1);
+	else
+		LKL_DIAG_ADD(strict_starts, 1);
 	if (range->flags & LKL_EXT_USER_FORK_INVALIDATION)
 		LKL_DIAG_ADD(fork_starts, 1);
 #endif
 	atomic64_inc(&context->uaccess_generation);
 	mutex_lock(&context->projection_lock);
 #ifdef CONFIG_LKL_SMP
-	WRITE_ONCE(context->invalidations, context->invalidations + 1);
+	if (!(range->flags & LKL_EXT_USER_RELAXED_INVALIDATION))
+		WRITE_ONCE(context->invalidations, context->invalidations + 1);
 #endif
 	lkl_kernel_flush_locked(context);
-	if (!context->dying && range->end > range->start &&
+	if (!(range->flags & LKL_EXT_USER_RELAXED_INVALIDATION) &&
+	    !context->dying && range->end > range->start &&
 	    op.address < LKL_EXT_USER_TASK_SIZE) {
 		op.length = PAGE_ALIGN(min_t(unsigned long, range->end,
 			LKL_EXT_USER_TASK_SIZE)) - op.address;
-#if defined(LKL_MM_DIAG) && LKL_MM_DIAG
-		if (range->flags & LKL_EXT_USER_FORK_INVALIDATION) {
-			struct lkl_kernel_projector *projector;
-
-			list_for_each_entry(projector, &context->projectors, link) {
-				LKL_DIAG_ADD(fork_unmap_ops, 1);
-				LKL_DIAG_ADD(fork_unmap_slots, op.length / PAGE_SIZE);
-			}
-		}
-#endif
 		lkl_kernel_revoke(context, &op, 1);
+#if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
+		lkl_kernel_audit_range_locked(context, op.address,
+					      op.address + op.length);
+#endif
 		lkl_mm_profile_add(&lkl_kernel_inval_profile.count[3][0], 1);
 		if (range->flags & LKL_EXT_USER_RMAP_CLEAR_INVALIDATION)
 			((struct mmu_notifier_range *)range)->
@@ -227,9 +226,50 @@ static void lkl_kernel_invalidate_end(struct mmu_notifier *notifier,
 	if (mmu_notifier_range_blockable(range)) {
 #ifdef CONFIG_LKL_SMP
 		mutex_lock(&context->projection_lock);
+#if defined(LKL_MM_DIAG) && LKL_MM_DIAG
+		if (range->flags & LKL_EXT_USER_FORK_INVALIDATION) {
+			struct lkl_kernel_projector *projector;
+			u32 n;
+
+			spin_lock(&context->pending_lock);
+			if (context->revoke_all) {
+				list_for_each_entry(projector, &context->projectors, link) {
+					LKL_DIAG_ADD(fork_unmap_ops, 1);
+					LKL_DIAG_ADD(fork_unmap_slots,
+						     LKL_EXT_USER_TASK_SIZE / PAGE_SIZE);
+				}
+			} else {
+				for (n = 0; n < context->pending_count; n++) {
+					const struct lkl_ext_user_projection *op =
+						context->pending + context->pending_offset + n;
+
+					if (op->kind != LKL_EXT_USER_PROJECT_PROTECT ||
+					    op->address < range->start ||
+					    op->address >= range->end)
+						continue;
+					list_for_each_entry(projector, &context->projectors, link) {
+						LKL_DIAG_ADD(fork_protect_ops, 1);
+						LKL_DIAG_ADD(fork_protect_slots,
+							     op->length / PAGE_SIZE);
+					}
+				}
+			}
+			spin_unlock(&context->pending_lock);
+		}
+#endif
 		lkl_kernel_flush_locked(context);
-		WRITE_ONCE(context->invalidations, context->invalidations - 1);
-		wake = !context->invalidations;
+#if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
+		lkl_kernel_audit_range_locked(context, range->start,
+			min_t(unsigned long, range->end, LKL_EXT_USER_TASK_SIZE));
+		lkl_kernel_audit_installs_locked(context);
+#endif
+		if (!(range->flags & LKL_EXT_USER_RELAXED_INVALIDATION)) {
+			WRITE_ONCE(context->invalidations,
+				   context->invalidations - 1);
+			wake = !context->invalidations;
+		} else {
+			wake = false;
+		}
 		mutex_unlock(&context->projection_lock);
 		if (wake)
 			wake_up_all(&context->invalidate_wait);

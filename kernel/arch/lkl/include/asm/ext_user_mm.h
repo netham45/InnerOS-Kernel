@@ -26,6 +26,8 @@ struct vm_area_struct;
 #define LKL_EXT_USER_MIGRATION_INVALIDATION	(1U << 1)
 /* Genuine try_to_unmap_one() CLEAR: the rmap walker does not own mmap_lock. */
 #define LKL_EXT_USER_RMAP_CLEAR_INVALIDATION	(1U << 2)
+/* Drain-only notifications require a site-specific safety proof. */
+#define LKL_EXT_USER_RELAXED_INVALIDATION	(1U << 4)
 
 /* A copy_page_range() notification, distinct from other protection changes. */
 #if defined(LKL_MM_DIAG) && LKL_MM_DIAG

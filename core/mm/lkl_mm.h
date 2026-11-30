@@ -67,6 +67,13 @@ struct lkl_mm_ops {
     int (*attach)(void *opaque, lkl_u64 mm_id, lkl_s32 pid, lkl_s32 tid, lkl_u64 *granule);
     int (*project)(void *opaque, const struct lkl_mm_projection *ops, lkl_u32 count);
     int (*release)(void *opaque, lkl_u64 mm_id);
+#if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
+    lkl_u32 size;
+    int (*audit_next)(void *opaque, lkl_u64 start, lkl_u64 end,
+                      lkl_u64 *address, lkl_u64 *native_pa,
+                      lkl_u32 *native_prot);
+    int (*audit_frame)(lkl_u64 physical_offset, lkl_u64 *native_pa);
+#endif
 };
 extern const struct lkl_mm_ops lkl_mm_ops;
 

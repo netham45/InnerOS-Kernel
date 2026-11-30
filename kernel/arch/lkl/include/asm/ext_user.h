@@ -261,6 +261,13 @@ struct lkl_ext_user_projection_ops {
 		       const struct lkl_ext_user_projection *operations,
 		       u32 count);
 	int (*release)(void *opaque, u64 mm_id);
+#if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
+	/* Append-only diagnostic ABI: size must cover this optional operation. */
+	u32 size;
+	int (*audit_next)(void *opaque, u64 start, u64 end,
+			  u64 *address, u64 *native_pa, u32 *native_prot);
+	int (*audit_frame)(u64 physical_offset, u64 *native_pa);
+#endif
 };
 /* Both the kernel and host headers assert every callback slot; an appended
  * callback must update both layouts before either side can compile. */
@@ -274,8 +281,15 @@ struct lkl_ext_user_projection_ops {
 LKL_PROJECTION_OPS_ABI_ASSERT(attach, 0);
 LKL_PROJECTION_OPS_ABI_ASSERT(project, 1);
 LKL_PROJECTION_OPS_ABI_ASSERT(release, 2);
+#if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
+_Static_assert(offsetof(struct lkl_ext_user_projection_ops, audit_next) == 32,
+	       "audit callback offset");
+_Static_assert(sizeof(struct lkl_ext_user_projection_ops) == 48,
+	       "audit projection callback table size");
+#else
 _Static_assert(sizeof(struct lkl_ext_user_projection_ops) ==
 	       3 * sizeof(void (*)(void)), "kernel projection callback table size");
+#endif
 #undef LKL_PROJECTION_OPS_ABI_ASSERT
 
 
@@ -474,6 +488,10 @@ int lkl_ext_user_vfork_wait(struct lkl_external_task *task);
  * Linux mm to its one native vmspace. CLONE_VM tasks bind the same opaque. */
 int lkl_ext_user_register_projection_ops(
 	const struct lkl_ext_user_projection_ops *ops);
+#if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
+int lkl_ext_user_register_projection_ops_audit(
+	const struct lkl_ext_user_projection_ops *ops, u32 size);
+#endif
 
 /*
  * Native projection of the Linux mm's LDT (modify_ldt, docs/KERNEL_LKL_SEGMENT_ABI.md 6.1).  One immutable table registered by the process runtime.

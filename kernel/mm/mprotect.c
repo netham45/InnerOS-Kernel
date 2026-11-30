@@ -458,8 +458,12 @@ again:
 			continue;
 
 		if (!range.start) {
+			/* The rmap persists: concurrent folio_mkclean enters
+			 * strict START and drains PROTECT before cleaning.
+			 */
 			mmu_notifier_range_init(&range,
-						MMU_NOTIFY_PROTECTION_VMA, 0,
+						MMU_NOTIFY_PROTECTION_VMA,
+						LKL_EXT_USER_RELAXED_INVALIDATION,
 						vma->vm_mm, addr, end);
 			mmu_notifier_invalidate_range_start(&range);
 		}

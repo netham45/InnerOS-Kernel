@@ -127,31 +127,20 @@ lkl_target_spin_wait_cycles(void)
 }
 #endif
 
-#if defined(LKL_MM_DIAG) && LKL_MM_DIAG
 static unsigned long long
-host_op_thread_yield_timed(void)
-#else
-static void
-host_op_thread_yield(void)
-#endif
+host_op_thread_yield(unsigned int usec)
 {
 #if LKL_TARGET_SMP_SPIN_SLEEP
     unsigned long long start, elapsed, max;
 
-    /* Sony FIFO does not time-slice, and even a tail requeue can pick us
-     * again ahead of a worse-priority owner. Sleep on a private channel for
-     * 1 ms at priority zero (no lending, no PCATCH). Linux IRQ state is
-     * virtual, but never sleep with a native spin lock or critical pin. */
+    /* Virtual Linux IRQ state permits sleep; native pins and locks do not. */
     if (!HK(thread_unwind_safe) || !HK(thread_unwind_safe)()) {
         __atomic_add_fetch(&spin_unsafe, 1, __ATOMIC_RELAXED);
-#if defined(LKL_MM_DIAG) && LKL_MM_DIAG
         return ~0ull;
-#else
-        return;
-#endif
     }
     start = __builtin_ia32_rdtsc();
-    (void)HK(_sleep)(&start, NULL, 0, "lklsmp", 4294967ll, 0, 0);
+    (void)HK(_sleep)(&start, NULL, 0, "lklsmp",
+                    (unsigned long long)usec * 4295ull, 0, 0);
     elapsed = __builtin_ia32_rdtsc() - start;
     __atomic_add_fetch(&spin_waits, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&spin_total_tsc, elapsed, __ATOMIC_RELAXED);
@@ -159,24 +148,12 @@ host_op_thread_yield(void)
     while (elapsed > max && !__atomic_compare_exchange_n(&spin_max_tsc, &max, elapsed, 1,
                                                          __ATOMIC_RELAXED, __ATOMIC_RELAXED))
         ;
-#if defined(LKL_MM_DIAG) && LKL_MM_DIAG
     return elapsed;
-#endif
 #else
-    /* FreeBSD PRI_USER is -2; yield without leaving the Linux CPU lease. */
     HK(kern_yield)(-2);
-#if defined(LKL_MM_DIAG) && LKL_MM_DIAG
     return 0;
 #endif
-#endif
 }
-#if defined(LKL_MM_DIAG) && LKL_MM_DIAG
-static void
-host_op_thread_yield(void)
-{
-    (void)host_op_thread_yield_timed();
-}
-#endif
 
 int
 lkl_host_register_smp_ops(void)
@@ -187,9 +164,6 @@ lkl_host_register_smp_ops(void)
         .mutex_trylock = host_op_mutex_trylock,
         .sem_down_cleanup = host_op_sem_down_cleanup,
         .thread_yield = host_op_thread_yield,
-#if defined(LKL_MM_DIAG) && LKL_MM_DIAG
-        .thread_yield_timed = host_op_thread_yield_timed,
-#endif
     };
 
     return lkl_register_smp_host_ops(&ops, sizeof(ops));

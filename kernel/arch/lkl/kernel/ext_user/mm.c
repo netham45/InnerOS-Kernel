@@ -104,6 +104,12 @@ struct lkl_ext_mm {
 #endif
 	u64 id;
 	atomic64_t uaccess_generation;
+#if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
+	/* Addresses of the last successful native installs; projection_lock held. */
+	u64 audit_installs[64];
+	u32 audit_head;
+	u32 audit_count;
+#endif
 };
 
 struct lkl_kernel_notifier {
@@ -116,6 +122,9 @@ static DEFINE_SPINLOCK(lkl_kernel_mms_lock);
 #endif
 static atomic64_t lkl_kernel_next_mm_id = ATOMIC64_INIT(0);
 static const struct lkl_ext_user_projection_ops *lkl_kernel_projection_ops;
+#if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
+static atomic64_t lkl_proj_audit_unsupported = ATOMIC64_INIT(0);
+#endif
 static struct lkl_ext_user_inval_profile lkl_kernel_inval_profile;
 
 /* Snapshots are not transactional. Keep ordinary updates on UP. */

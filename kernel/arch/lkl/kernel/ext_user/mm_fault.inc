@@ -854,6 +854,10 @@ static int lkl_quartet_show(struct seq_file *m, void *v)
 			   sum.relaxed_starts, sum.busy_waits);
 	}
 #endif
+#if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
+	seq_printf(m, "proj_audit_unsupported %lld\n",
+		   atomic64_read(&lkl_proj_audit_unsupported));
+#endif
 #if defined(LKL_MM_DIAG) && LKL_MM_DIAG && defined(CONFIG_LKL_SMP)
 	lkl_cpu_relax_nap_sites(m);
 #endif
@@ -976,6 +980,10 @@ retry_after_split:
 #endif
 				error = lkl_kernel_projection_ops->project(
 					target->opaque, &op, 1);
+#if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
+				if (!error)
+					lkl_kernel_audit_record_locked(context, op.address, op.length);
+#endif
 				for (i = 0; i < 4; i++)
 					if (pages[i])
 						put_page(pages[i]);
@@ -1124,6 +1132,10 @@ static int lkl_kernel_project_page(struct mm_struct *mm, unsigned long address,
 		 * unmap/protect could leave a stale native PFN.  Any other MAP failure is still a core bug (panic).
 		 */
 		error = lkl_kernel_projection_ops->project(target->opaque, &op, 1);
+#if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
+		if (!error)
+			lkl_kernel_audit_record_locked(context, op.address, op.length);
+#endif
 		if (unlikely(error && error != -ENOMEM && error != -EAGAIN)) {
 			/*
 			 * The core refused a MAP (a disagreement between this side and the native rules, e.g. an unsupported protection).  Nothing
@@ -1147,6 +1159,11 @@ static int lkl_kernel_project_page(struct mm_struct *mm, unsigned long address,
 			if (n) {
 				/* Best effort: the faulting page is installed; a failure here only means those pages fault on their own. */
 				(void)lkl_kernel_projection_ops->project(target->opaque, ops, n);
+#if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
+				for (i = 0; i < n; i++)
+					lkl_kernel_audit_record_locked(context,
+								ops[i].address, ops[i].length);
+#endif
 				for (i = 0; i < n; i++)
 					if (pages[i])
 						put_page(pages[i]);

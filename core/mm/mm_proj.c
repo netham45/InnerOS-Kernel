@@ -81,11 +81,16 @@ extern struct lkl_kimports lkl_core_imports __attribute__((visibility("hidden"))
 extern struct lkl_kabi lkl_core_kabi __attribute__((visibility("hidden")));
 /* Linux symbol (kernel/arch/lkl/kernel/ext_user/mm_kernel.inc) */
 int lkl_ext_user_register_projection_ops(const void *ops);
+#if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
+int lkl_ext_user_register_projection_ops_audit(const void *ops, lkl_u32 size);
+#endif
 
 #define KI (&lkl_core_imports)
 #define KB (&lkl_core_kabi)
 #define OPS (&lkl_core_host_ops)
 
+#define E_NOENT      2
+#define E_NOSYS     38
 #define E_SRCH       3
 #define E_AGAIN     11
 #define E_NOMEM     12
@@ -199,6 +204,17 @@ static int granule_op(struct lkl_vmproj *vp, const struct lkl_mm_projection *o) 
 static int granule_op(struct lkl_vmproj *vp, const struct lkl_mm_projection *o) { (void)vp; (void)o; return -E_INVAL; }
 static void granule_remove_all(struct lkl_vmproj *vp) __attribute__((unused));
 static void granule_remove_all(struct lkl_vmproj *vp) { (void)vp; }
+#endif
+#if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT && !defined(MM_PROJ_TARGET_HOOKS)
+/* FreeBSD VM tiers lack an imported read-only PTE/access walk. Report
+ * unsupported rather than pretending pmap_extract proves access bits.
+ */
+static int target_audit_next(struct lkl_vmproj *vp, lkl_u64 start, lkl_u64 end,
+                             lkl_u64 *address, lkl_u64 *pa, lkl_u32 *prot)
+{
+    (void)vp; (void)start; (void)end; (void)address; (void)pa; (void)prot;
+    return -E_NOSYS;
+}
 #endif
 
 #ifndef MM_PROJ_ATTACH_GRANULE
@@ -547,14 +563,61 @@ mm_release(void *opaque, lkl_u64 mm_id)
     return err;
 }
 
+#if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
+/* Diagnostic-only read-only walk: vp->lock precedes the native pmap lock. */
+static int mm_audit_next(void *opaque, lkl_u64 start, lkl_u64 end,
+                         lkl_u64 *address, lkl_u64 *pa, lkl_u32 *prot)
+{
+    struct lkl_vmproj *vp = opaque;
+    int result;
+
+    if (!vp || !address || !pa || !prot || start >= end)
+        return -E_INVAL;
+    OPS->mutex_lock(vp->lock);
+    result = vp->state == ST_ATTACHED
+        ? target_audit_next(vp, start, end, address, pa, prot)
+        : -E_NODEV;
+    OPS->mutex_unlock(vp->lock);
+    return result;
+}
+#endif
+#if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
+static int mm_audit_frame(lkl_u64 offset, lkl_u64 *pa)
+{
+    lkl_u64 idx;
+
+    if (!pa || (offset & (PAGE_SZ - 1)))
+        return -E_INVAL;
+    idx = offset / PAGE_SZ;
+    if (idx < lkl_ram_nframes) {
+        *pa = lkl_ram_frame[idx].pa;
+        return 0;
+    }
+#ifdef MM_PROJ_TARGET_HOOKS
+    return lkl_win_pa(lkl_host_ram_base() + offset, LKL_MM_PROT_READ, pa);
+#else
+    return -E_NOSYS;
+#endif
+}
+#endif
 const struct lkl_mm_ops lkl_mm_ops = {
     .attach = mm_attach,
     .project = mm_project,
     .release = mm_release,
+#if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
+    .size = sizeof(struct lkl_mm_ops),
+    .audit_next = mm_audit_next,
+    .audit_frame = mm_audit_frame,
+#endif
 };
 
 int
 lkl_mm_register(void)
 {
+#if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
+    return lkl_ext_user_register_projection_ops_audit(&lkl_mm_ops,
+                                                      sizeof(lkl_mm_ops));
+#else
     return lkl_ext_user_register_projection_ops(&lkl_mm_ops);
+#endif
 }

@@ -51,7 +51,8 @@ struct lkl_irq_cpu {
 	unsigned long index;
 	bool enabled;
 	bool draining;
-	unsigned int relax_count;
+	u64 relax_return_tsc, relax_start_tsc;
+	unsigned int relax_since_sleep, sleep_us;
 } ____cacheline_aligned_in_smp;
 
 static struct lkl_irq_cpu irq_cpus[NR_CPUS];
@@ -332,7 +333,8 @@ void lkl_cpu_relax_irq(void)
 {
 	struct thread_info *ti;
 	struct lkl_irq_cpu *state;
-	unsigned int cpu;
+	unsigned int cpu, duration = 0;
+	u64 entry, cycles;
 
 	if (unlikely(!lkl_smp_ops.thread_cur_slot))
 		return;
@@ -343,29 +345,38 @@ void lkl_cpu_relax_irq(void)
 	if (unlikely(cpu >= nr_cpu_ids))
 		return;
 	state = &irq_cpus[cpu];
-	/*
-	 * Linux CPUs are native FreeBSD threads: an equal-priority lock owner
-	 * need not run while its waiter burns a CPU token. Periodically yield
-	 * the host thread even with Linux IRQs disabled so that owner can run.
-	 */
-	if (!(++state->relax_count & 255)) {
+	entry = __builtin_ia32_rdtsc();
+	/* Measure the gap from the previous return: IRQ work below is not a gap. */
+	if (!state->relax_return_tsc ||
+	    entry - state->relax_return_tsc > 31980) {
+		state->relax_start_tsc = entry;
+		state->sleep_us = 0;
+	}
+	if (++state->relax_since_sleep >= 4096)
+		duration = 50;
+	else if (entry - state->relax_start_tsc >= 31980)
+		duration = state->sleep_us ? min(state->sleep_us * 2, 1000U) : 50;
+	if (duration) {
+		cycles = lkl_smp_ops.thread_yield(duration);
 #if defined(LKL_MM_DIAG) && LKL_MM_DIAG
-		u64 cycles = lkl_smp_ops.thread_yield_timed();
-
 		lkl_nap_site_record(cpu, (unsigned long)__builtin_return_address(0),
 				    cycles);
-#else
-		lkl_smp_ops.thread_yield();
 #endif
+		if (cycles != ~0ULL) {
+			state->relax_since_sleep = 0;
+			state->sleep_us = duration;
+		}
 	}
 	if (!READ_ONCE(state->enabled) || READ_ONCE(state->draining) ||
 	    in_interrupt())
-		return;
+		goto done;
 	/* IRQ restore handles wakes deferred while nested in spinlocks. */
 	if (preempt_count() <= PREEMPT_DISABLE_OFFSET)
 		lkl_cpu_flush_idle_wakes(cpu);
 	if (lkl_cpu_events_pending(cpu))
 		lkl_cpu_poll_irqs();
+done:
+	state->relax_return_tsc = __builtin_ia32_rdtsc();
 }
 
 void run_irqs(void)
