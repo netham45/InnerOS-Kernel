@@ -301,7 +301,11 @@ unlock:
 static void
 ceiling_end(void *td, int leaked)
 {
-    struct lkl_ktask *kt = vec_ktask_of(td);
+    struct lkl_ktask *kt;
+
+    if (td != lkl_host_curthread())
+        return;
+    kt = vec_ktask_of(td);
 
     if (kt == NULL || !__atomic_load_n(&kt->pri_slept, __ATOMIC_ACQUIRE))
         return;
@@ -665,7 +669,7 @@ born_hook(int path, void *creator_td, void *child_td, unsigned long long cookie)
     if (cookie == 0)
         return born_pack(&n) | (1ull << 63);                     /* the cookie is never 0 (the top bit: user <= 1023 leaves bit 63 free) */
 #if LKL_PRI_GUEST != 0
-    {   /* stage 1: the child is on no run queue and visible to nobody: born at the guest priority (never better than it) */
+    {   /* stage 1: the creator holds the process and scheduler locks on an INACTIVE child. */
         volatile unsigned char *b = (volatile unsigned char *)child_td;
 
         if (n.flag < 0) {

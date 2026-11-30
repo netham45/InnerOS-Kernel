@@ -132,7 +132,7 @@ static int lkl_ldt_apply(struct task_struct *task, u32 start, u32 num,
 
 	if (!ops)
 		return -ENOSYS;
-	return ops->apply(task->thread.xstate_ctx, start, num, descs);
+	return ops->apply(task->thread.xstate_ctx.td, start, num, descs);
 }
 
 /*
@@ -247,7 +247,7 @@ static long lkl_ldt_set_locked(struct mm_struct *mm, struct task_struct *task, u
 	u32 old_nr = old_ldt ? old_ldt->nr : 0;
 	u32 new_nr = max(index + 1, old_nr);
 	/* the native process is the running task's: another task's change (a fork/clone child, a ptrace write) reaches its process at the task's next entry (ldt_serial) */
-	bool apply = task == current && thread->xstate_ctx;
+	bool apply = task == current && thread->xstate_ctx.td;
 	long ret;
 
 	if (!READ_ONCE(lkl_ldt_ops))

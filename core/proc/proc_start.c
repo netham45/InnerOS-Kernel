@@ -344,7 +344,7 @@ proc_note_attached(struct lkl_eproc *pr, struct lkl_vmproj *vp)
 
 /* Bind the task to this thread and publish it (plan 3.1 step 3). */
 int
-proc_publish(struct lkl_endpoint *ep, void *td, struct lkl_vmproj *vp, int *bound)
+proc_publish(struct lkl_endpoint *ep, struct lkl_vmproj *vp, int *bound)
 {
     int err;
 
@@ -360,17 +360,19 @@ proc_publish(struct lkl_endpoint *ep, void *td, struct lkl_vmproj *vp, int *boun
     /* register_xstate_ops is CPU-lease-held; it installs the default/clone/exec image through ops->set before publishing. */
     err = lkl_cpu_get();
     if (err >= 0) {
-        err = lkl_ext_user_register_xstate_ops(ep->handle, &proc_xstate_ops, td);
+        err = lkl_ext_user_register_xstate_ops(ep->handle, &proc_xstate_ops, &ep->kt.native);
         lkl_cpu_put();
     }
     if (err < 0)
         return proc_start_failed(PS_XSTATE, -err);
-    err = lkl_external_task_set_signal_notifier(ep->handle, lkl_vec_kick_notifier, &ep->kt);
+    if (PROC_INJECT(ep->is_thread ? PI_THREAD_PUBLISH : PI_PROC_PUBLISH))
+        return proc_start_failed(PS_INJECT, LKL_ENOMEM);
+    err = lkl_external_task_set_signal_notifier(ep->handle, proc_kick_notifier, ep);
     if (err < 0)
         return proc_start_failed(PS_NOTIFIER, -err);
-    if (PROC_INJECT(ep->is_thread ? PI_THREAD_PUBLISH : PI_PROC_PUBLISH))     /* after the bind, BEFORE the commit: the only window a creator can still roll back */
-        return proc_start_failed(PS_INJECT, LKL_ENOMEM);
-    err = lkl_ext_user_lifecycle_started(ep->owner, ep->action);    /* commits the child for FORK/NEW_THREAD */
+    err = lkl_ext_user_lifecycle_started(ep->owner, ep->action);
+    if (err < 0)
+        (void)lkl_external_task_set_signal_notifier(ep->handle, NULL, NULL);
     return err < 0 ? proc_start_failed(PS_COMMIT, -err) : 0;
 }
 
@@ -409,7 +411,7 @@ ep_start(struct lkl_endpoint *ep, void *td, void *proc, int *bound)
         ep->pr->comm[i] = '\0';
     }
     proc_punlock(proc);
-    return proc_publish(ep, td, vp, bound);
+    return proc_publish(ep, vp, bound);
 }
 
 struct start_run {
@@ -437,7 +439,6 @@ lkl_endpoint_start(void *arg, void *frame)
     int bound, err;
 
     (void)frame;
-    ep->bsd_tid = FLD32(td, VK->thread_td_tid);
     if (!__atomic_load_n(&ep->pr->forked, __ATOMIC_ACQUIRE)) {          /* do_fork makes the child runnable only after forked = 1: seeing 0 here is an ordering bug, name it */
         static const char m[] = "core: endpoint started before pr->forked was set\n";
 

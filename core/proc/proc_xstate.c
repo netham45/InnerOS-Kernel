@@ -4,10 +4,9 @@
  * The user FPU image of a thread lives in its pcb save area (td->td_pcb->pcb_save, the user save area while the
  * thread is in the kernel).  get: fpugetregs(td) makes that area current (it saves the live registers when the
  * thread owns the FPU); the XSAVE image is copied out as-is (standard, non-compacted format).  set: fpusetregs(td,
- * legacy 512 bytes, xsave header + extended area, size) as sysarch/sigreturn do.  `ctx` is the TARGET thread: a
- * ptrace regset call runs on the tracer's host thread while the tracee is stopped (FreeBSD's own ptrace uses
- * fpugetregs/fpusetregs the same way); a thread that is not stopped is not our caller's business (the FreeBSD
- * calls then see a changing image).
+ * legacy 512 bytes, xsave header + extended area, size) as sysarch/sigreturn do. Both imports
+ * may write the save area. Native FreeBSD ptrace accesses a stopped tracee under its PROC_LOCK;
+ * the PS5 transport is restricted to self, where the save-area/FPU ownership contract is known.
  *
  * Size and feature mask come from the CPU: CPUID.1:ECX[27] (OSXSAVE) -> XGETBV(0) = enabled feature mask,
  * CPUID.(0xD,0):EBX = save size for it.  No XSAVE: 512-byte FXSAVE image, features x87|SSE.
@@ -18,6 +17,7 @@
 #include "lkl_target.h"
 
 #define XF_FPSSE 0x3ull
+#define LINUX_ESRCH 3
 
 #ifdef LKL_PROC_TEST
 unsigned proc_test_xsave_size = 832;
@@ -49,10 +49,28 @@ probe(u32 *size, u64 *xf)
 }
 #endif
 
+/* True for self (lifetime held by execution) or for a pinned FreeBSD
+ * tracee. Never follow the saved td into the PCB before this check. */
 static int
-xstate_get(void *ctx, struct lkl_et_xstate *out)
+xstate_pin(const struct lkl_native_thread *id, void **proc)
 {
-    void *td = ctx;
+    *proc = NULL;
+    if (vec_native_is_self(id, vec_curthread()))
+        return 1;
+#if !defined(LKL_TARGET_PS5) || !LKL_TARGET_PS5
+    *proc = vec_native_lock(id);
+    if (*proc != NULL && !(FLD32(*proc, VK->proc_p_flag) & VEC_BSD_P_WEXIT))
+        return 1;
+    if (*proc != NULL)
+        proc_punlock(*proc);
+#endif
+    return 0;
+}
+
+static int
+xstate_get(const struct lkl_native_thread *id, struct lkl_et_xstate *out)
+{
+    void *td = id->td, *proc;
     const u8 *src;
     u32 size, i;
     u64 xf;
@@ -61,12 +79,18 @@ xstate_get(void *ctx, struct lkl_et_xstate *out)
     probe(&size, &xf);
     if (size < 512 || size > LKL_ET_XSAVE_MAX)
         return -LKL_EINVAL;
+    if (!xstate_pin(id, &proc))
+        return -LINUX_ESRCH;
     err = VI->fpugetregs(td);
-    if (err != 0 && (unsigned)(err - 0x20000) > 2)     /* FreeBSD returns 0x2000x (_MC_FPOWNED_*); an adapter that refuses (PS5: its premise check) answers an errno, and the save area is then stale */
-        return -LKL_EINVAL;
+    if (err != 0 && (unsigned)(err - 0x20000) > 2) {
+        err = -LKL_EINVAL;
+        goto out;
+    }
     src = FLDPTR(TD_PCB(td), VK->pcb_pcb_save);
-    if (src == NULL)
-        return -LKL_EFAULT;
+    if (src == NULL) {
+        err = -LKL_EFAULT;
+        goto out;
+    }
     if (LKL_TARGET_MEM_FAST) {          /* PS5: a size-dispatched copy, not a byte loop (the core is built -mno-sse -fno-builtin) */
         (void)lkl_target_mem_cpy(out->data, src, size);
     } else {
@@ -76,13 +100,17 @@ xstate_get(void *ctx, struct lkl_et_xstate *out)
     out->size = size;
     out->reserved = 0;
     out->xfeatures = xf;
-    return 0;
+    err = 0;
+out:
+    if (proc != NULL)
+        proc_punlock(proc);
+    return err;
 }
 
 static int
-xstate_set(void *ctx, const struct lkl_et_xstate *in)
+xstate_set(const struct lkl_native_thread *id, const struct lkl_et_xstate *in)
 {
-    void *td = ctx;
+    void *td = id->td, *proc;
     u8 zero_header[64];
     u32 size, i;
     u64 xf;
@@ -91,6 +119,8 @@ xstate_set(void *ctx, const struct lkl_et_xstate *in)
     probe(&size, &xf);
     if (in->reserved != 0 || in->size < 512 || in->size > size)
         return -LKL_EINVAL;
+    if (!xstate_pin(id, &proc))
+        return -LINUX_ESRCH;
     if (in->size == 512 && size > 512) {
         /* An FXSAVE-only image on an XSAVE machine: an empty xsave header (all components in their init state). */
         for (i = 0; i < sizeof(zero_header); i++)
@@ -99,6 +129,8 @@ xstate_set(void *ctx, const struct lkl_et_xstate *in)
     } else {
         err = VI->fpusetregs(td, (void *)in->data, (char *)in->data + 512, in->size - 512);
     }
+    if (proc != NULL)
+        proc_punlock(proc);
     return err == 0 ? 0 : -lkl_dev_errno_bsd_to_linux(err);
 }
 

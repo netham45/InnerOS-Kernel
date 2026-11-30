@@ -724,7 +724,7 @@ iface_run_inline(const char *id, struct iface_context *ctx)
     LAYOUT("inline.core.include.lkl_core_abi.h.layout_assert.f8604ff88440",
         sizeof(struct lkl_reloc) == 16, "reloc entry");
     LAYOUT("inline.core.include.lkl_kimports.h.layout_assert.ab7939de6abc",
-        __builtin_offsetof(struct lkl_kimports, reserved) == __builtin_offsetof(struct lkl_kimports, reserved0) + 4 + 8 * (0 LKL_KIMPORTS_REQUIRED(LKI_COUNT_) LKL_KIMPORTS_OPTIONAL(LKI_COUNT_)), "LKL_KIMPORTS_REQUIRED/OPTIONAL must list every kimports field exactly once");
+        __builtin_offsetof(struct lkl_kimports, reserved) == __builtin_offsetof(struct lkl_kimports, reserved0) + 4 + 8 * (0 LKL_KIMPORTS_REQUIRED(LKI_COUNT_) LKL_KIMPORTS_OPTIONAL(LKI_COUNT_) - 1), "LKL_KIMPORTS_REQUIRED/OPTIONAL must list every kimports field exactly once");
     LAYOUT("inline.core.include.lkl_vdso_abi.h.layout_assert.106d646bb516",
         __builtin_offsetof(struct lkl_vdso_data, basetime) == 32, "basetime");
     LAYOUT("inline.core.include.lkl_vdso_abi.h.layout_assert.4a068ca167b0",

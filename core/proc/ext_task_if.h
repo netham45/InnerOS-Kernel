@@ -48,8 +48,8 @@ struct lkl_et_xstate {                          /* struct lkl_ext_user_xstate */
 };
 _Static_assert(__builtin_offsetof(struct lkl_et_xstate, data) == 64, "xstate data offset");
 struct lkl_et_xstate_ops {                      /* struct lkl_ext_user_xstate_ops */
-    int (*get)(void *ctx, struct lkl_et_xstate *out);
-    int (*set)(void *ctx, const struct lkl_et_xstate *in);
+    int (*get)(const struct lkl_native_thread *ctx, struct lkl_et_xstate *out);
+    int (*set)(const struct lkl_native_thread *ctx, const struct lkl_et_xstate *in);
 };
 
 int  lkl_external_task_claim_init(void **task_out);
@@ -83,7 +83,7 @@ int  lkl_ext_user_take_lifecycle(void *task, struct lkl_et_lifecycle *lifecycle)
 int  lkl_ext_user_ia32_task(void *task);
 int  lkl_ext_user_lifecycle_started(void *task, int action);
 int  lkl_ext_user_attach_vmspace(void *task, void *opaque);
-int  lkl_ext_user_register_xstate_ops(void *task, const struct lkl_et_xstate_ops *ops, void *ctx);
+int  lkl_ext_user_register_xstate_ops(void *task, const struct lkl_et_xstate_ops *ops, const struct lkl_native_thread *ctx);
 struct lkl_et_ldt_ops {                         /* struct lkl_ext_user_ldt_ops */
     int (*apply)(void *ctx, lkl_u32 start, lkl_u32 num, const lkl_u64 *descs);
     lkl_u32 max_entries;                        /* machdep.max_ldt_segment as read by the loader (kabi LDT_MAX; 0 = unknown) */

@@ -187,7 +187,7 @@ int lkl_ext_user_copy_thread(struct task_struct *task,
                 childregs->sp = args->stack;
         /* dup_task_struct copied the parent's endpoint cookie, not ownership. */
         memset(&task->thread.xstate_ops, 0, sizeof(task->thread.xstate_ops));
-        task->thread.xstate_ctx = NULL;
+        task->thread.xstate_ctx = (struct lkl_native_thread){};
         task->thread.xstate_error = 0;
         ret = lkl_ext_user_pull_xstate(current);
         if (ret)

@@ -37,12 +37,19 @@ struct lkl_ext_user_xstate {
 	uint8_t data[LKL_EXT_USER_XSAVE_MAX_SIZE] LKL_EXT_USER_ALIGNED(64);
 };
 
+struct lkl_native_thread {
+	void *td;
+	uint32_t tid;
+	int32_t pid;
+	const void *cookie;
+};
+
 struct lkl_ext_user_xstate_ops {
-	int (*get)(void *, struct lkl_ext_user_xstate *);
-	int (*set)(void *, const struct lkl_ext_user_xstate *);
+	int (*get)(const struct lkl_native_thread *, struct lkl_ext_user_xstate *);
+	int (*set)(const struct lkl_native_thread *, const struct lkl_ext_user_xstate *);
 };
 int lkl_ext_user_register_xstate_ops(struct lkl_external_task *,
-	const struct lkl_ext_user_xstate_ops *, void *);
+	const struct lkl_ext_user_xstate_ops *, const struct lkl_native_thread *);
 int lkl_ext_user_detach_vmspace(uint64_t mm_id, void *opaque);
 int lkl_ext_user_lifecycle_abort(struct lkl_external_task *);
 int lkl_ext_user_vfork_wait(struct lkl_external_task *);

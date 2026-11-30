@@ -1305,9 +1305,13 @@ static void test_k6_user_time(void)
         void *handle = (void *)0x1234, *other = (void *)0x5678;
 
         lkl_core_kabi.thread_td_emuldata = 32;
-        kt.td = td; kt.handle = handle;
+        lkl_core_kabi.thread_td_tid = 40;
+        lkl_core_kabi.proc_p_pid = 44;
+        *(unsigned *)(td + 40) = 12;
+        kt.handle = handle;
         *(void **)(td + 32) = &kt;
         CHECK_EQ(lkl_vec_ktask_register(&kt), 0);
+        lkl_vec_ktask_set_native(&kt, td, td);
         m_noted_ns = 0; *uticks = 6;
         lkl_vec_sample_user_time((unsigned long)td, other); CHECK_EQ(m_noted_ns, 0);          /* another task's handle: refused */
         lkl_vec_sample_user_time((unsigned long)td, handle); CHECK_EQ(m_noted_ns, 4ull * 7874016);   /* 2 -> 6 */

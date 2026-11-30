@@ -40,9 +40,8 @@ extern struct lkl_kabi lkl_core_kabi VEC_HIDDEN;
 #define TD_FRAME(td) FLDPTR((td), VK->thread_td_frame)
 #define TD_PCB(td)   FLDPTR((td), VK->thread_td_pcb)
 #define TD_PROC(td)  FLDPTR((td), VK->thread_td_proc)
-/* td_emuldata is NOT proof of an endpoint: FreeBSD recycles struct thread from its zone without clearing it, so a native kthread
- * (lkl-irq, ...) can carry a stale pointer into a freed endpoint.  Only a ktask in the core-owned registry whose td is this thread
- * is trusted; every reader of td_emuldata goes through this. */
+/* Only for curthread or a td already pinned against native exit. Verify
+ * the host TID in the registry before dereferencing recycled emuldata. */
 struct lkl_ktask *vec_ktask_of(void *td) VEC_HIDDEN;
 
 /* The thread executing this code: pcpu->pc_curthread via %gs. */
@@ -165,6 +164,34 @@ int vec_user_time_due(void *td, struct lkl_ktask *kt) VEC_HIDDEN;       /* ordin
 
 /* Mutex words of the proc / sigacts locks (the imports take lock-word pointers). */
 static inline void *vec_proc_lock(void *proc) { return (u8 *)proc + VK->proc_p_mtx + VK->mtx_mtx_lock; }
+
+/* Resolve without taking a lock through a cached native pointer. Returns
+ * the locked process, or NULL. The caller unlocks it after using id->td. */
+static inline void *vec_native_lock(const struct lkl_native_thread *id)
+{
+    void *td, *proc;
+
+    if (id->tid == 0 || VI->tdfind == NULL)
+        return NULL;
+    td = VI->tdfind((int)id->tid, id->pid);
+    if (td == NULL)
+        return NULL;
+    proc = TD_PROC(td);
+    if (td == id->td && FLD32(td, VK->thread_td_tid) == id->tid &&
+        (id->pid == -1 || (s32)FLD32(proc, VK->proc_p_pid) == id->pid) &&
+        (!id->cookie || FLDPTR(td, VK->thread_td_emuldata) == id->cookie))
+        return proc;
+    VI->mtx_unlock_flags_(vec_proc_lock(proc), 0, "lkl", 0);
+    return NULL;
+}
+
+static inline int vec_native_is_self(const struct lkl_native_thread *id, void *self)
+{
+    return self != NULL && self == id->td && id->tid != 0 &&
+           FLD32(self, VK->thread_td_tid) == id->tid &&
+           (id->pid == -1 || (s32)FLD32(TD_PROC(self), VK->proc_p_pid) == id->pid) &&
+           (!id->cookie || FLDPTR(self, VK->thread_td_emuldata) == id->cookie);
+}
 static inline void *vec_ps_lock(void *ps)     { return (u8 *)ps + VK->sigacts_ps_mtx + VK->mtx_mtx_lock; }
 
 /* ---- pending FreeBSD signals of a thread (td_siglist | p_siglist: sigset_t = 4 x u32, signal n = bit n-1) ----- */

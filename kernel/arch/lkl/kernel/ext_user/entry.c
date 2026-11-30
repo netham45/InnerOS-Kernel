@@ -350,7 +350,7 @@ int lkl_ext_user_pull_xstate(struct task_struct *task)
 		return -EINVAL;
 	lkl_ext_init_xstate(&task->thread);
 	if (task->thread.xstate_ops.get) {
-		ret = task->thread.xstate_ops.get(task->thread.xstate_ctx,
+		ret = task->thread.xstate_ops.get(&task->thread.xstate_ctx,
 						&task->thread.xstate);
 		if (ret)
 			return lkl_ext_xstate_result(task, ret);
@@ -367,18 +367,18 @@ int lkl_ext_user_push_xstate(struct task_struct *task)
 		return -EINVAL;
 	ret = lkl_ext_validate_xstate(&task->thread.xstate);
 	if (!ret && task->thread.xstate_ops.set)
-		ret = task->thread.xstate_ops.set(task->thread.xstate_ctx,
+		ret = task->thread.xstate_ops.set(&task->thread.xstate_ctx,
 						&task->thread.xstate);
 	return lkl_ext_xstate_result(task, ret);
 }
 
 int lkl_ext_user_register_xstate_ops(struct lkl_external_task *handle,
-	const struct lkl_ext_user_xstate_ops *ops, void *ctx)
+	const struct lkl_ext_user_xstate_ops *ops, const struct lkl_native_thread *ctx)
 {
 	struct task_struct *task;
 	int ret;
 
-	if (!handle || !ops || !ops->get || !ops->set)
+	if (!handle || !ops || !ops->get || !ops->set || !ctx)
 		return -EINVAL;
 	task = lkl_ext_user_task_struct(handle);
 	if (!task)
@@ -396,7 +396,7 @@ int lkl_ext_user_register_xstate_ops(struct lkl_external_task *handle,
 	if (ret)
 		return lkl_ext_xstate_result(task, ret);
 	task->thread.xstate_ops = *ops;
-	task->thread.xstate_ctx = ctx;
+	task->thread.xstate_ctx = *ctx;
 	ret = lkl_ldt_sync_slow(task);
 	if (ret)
 		return lkl_ext_xstate_result(task, ret);
@@ -581,7 +581,7 @@ int lkl_ext_user_set_xstate_task_cpu_held(struct task_struct *task,
 	if (ret)
 		return ret;
 	if (task->thread.xstate_ops.set) {
-		ret = task->thread.xstate_ops.set(task->thread.xstate_ctx, xstate);
+		ret = task->thread.xstate_ops.set(&task->thread.xstate_ctx, xstate);
 		if (ret)
 			return lkl_ext_xstate_result(task, ret);
 	}

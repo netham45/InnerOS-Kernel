@@ -141,6 +141,13 @@ static struct lkl_ktask g_kt;
 static char g_stack[16384] __attribute__((aligned(16)));
 static struct pcpu g_pcpu;
 static void *curthread_mock(void) { return g_pcpu.pc_curthread; }
+static void *m_tdfind(int tid, int pid)
+{
+    if (tid != g_td.td_tid || pid != g_proc.p_pid)
+        return NULL;
+    m_mtx_lock((void *)&g_proc.p_mtx.mtx_lock, 0, NULL, 0);
+    return &g_td;
+}
 static unsigned g_ops_calls; static long g_ops_action; static int g_ops_ret, g_ops_flag;
 static int hook_lifecycle(void *td, struct lkl_ktask *kt, long action, struct lkl_vec_regs *regs)
 { (void)td; g_ops_calls++; g_ops_action = action; regs->rax = 0x777; if (g_ops_flag) kt->pri_slept = 1; return g_ops_ret; }
@@ -154,9 +161,12 @@ static void reset_world(void)
     memset(&g_ps, 0, sizeof(g_ps)); memset(&g_kt, 0, sizeof(g_kt)); memset(g_ext, 0, sizeof(g_ext));
     g_pm = &g_proc.p_mtx; g_psm = &g_ps.ps_mtx;
     g_proc.p_sysent = &g_linux_vec; g_proc.p_sigacts = &g_ps;
+    g_proc.p_pid = 31;
+    g_td.td_tid = 70001;
     g_td.td_proc = &g_proc; g_td.td_frame = &g_tf; g_td.td_pcb = &g_pcb; g_td.td_emuldata = &g_kt;
     lkl_vec_ktask_unregister(&g_kt); (void)lkl_vec_ktask_register(&g_kt);              /* a live endpoint: registered, td matches */
-    g_kt.td = &g_td; g_kt.handle = (void *)0x1234; g_kt.stack_base = (uint64_t)(uintptr_t)g_stack; g_kt.stack_size = sizeof(g_stack);
+    lkl_vec_ktask_set_native(&g_kt, &g_td, &g_proc);
+    g_kt.handle = (void *)0x1234; g_kt.stack_base = (uint64_t)(uintptr_t)g_stack; g_kt.stack_size = sizeof(g_stack);
     g_pcpu.pc_curthread = &g_td;
     g_exit1_calls = 0; g_nlock = 0; memset(g_lockevents, 0, sizeof(g_lockevents));
     g_dead = 0; g_entry_result = 0; g_entry_calls = 0; g_stack_set_calls = g_stack_cleared = 0; g_cos_calls = 0;
@@ -1476,9 +1486,11 @@ static void t_ktask_capacity(void)
 
     reset_world();
     for (int i = 0; i < N; i++) {
-        kts[i].td = &tds[i]; kts[i].handle = (void *)(uintptr_t)(0x1000 + i); kts[i].stack_base = 0x1000; kts[i].stack_size = 8192;
+        kts[i].handle = (void *)(uintptr_t)(0x1000 + i); kts[i].stack_base = 0x1000; kts[i].stack_size = 8192;
+        tds[i].td_tid = 80000 + i;
         if (lkl_vec_ktask_register(&kts[i]) != 0)
             failed++;
+        lkl_vec_ktask_set_native(&kts[i], &tds[i], &g_proc);
         tds[i].td_emuldata = &kts[i];
     }
     CHECK_EQ(failed, 0);
@@ -1539,12 +1551,29 @@ static void t_stale_emuldata(void)
     CHECK(vec_ktask_of(&g_td) == NULL);
     g_td.td_emuldata = &g_kt;                               /* registered, belongs to this thread: trusted */
     CHECK(vec_ktask_of(&g_td) == &g_kt);
+    /* A foreign curthread reuses the same native address and inherits
+     * the slot while the old ktask is still registered. */
+    g_td.td_tid++;
+    g_kt.in_entry = 1;
+    g_kt.pri_slept = 1;
+    CHECK(vec_ktask_of(&g_td) == NULL);
+    CHECK_EQ(lkl_vec_sleep_priority(), 0);
+    g_pri_calls = 0;
+    lkl_host_pri_hook = pri_hook_fn;
+    lkl_vec_pri_end(&g_kt);
+    CHECK_EQ(g_pri_calls, 0);
+    CHECK_EQ(g_kt.pri_slept, 1);
+    lkl_host_pri_hook = NULL;
+    g_td.td_tid--;
     lkl_vec_ktask_unregister(&g_kt);                        /* the endpoint was freed: the pointer in the recycled thread is stale */
     CHECK(vec_ktask_of(&g_td) == NULL);
     CHECK_EQ(lkl_vec_sleep_priority(), 0);
     CHECK_EQ(lkl_vec_ktask_register(&g_kt), 0); CHECK_EQ(lkl_vec_ktask_register(&g_kt), -1);   /* duplicate refused */
-    memset(&foreign, 0, sizeof(foreign)); memset(&other, 0, sizeof(other)); foreign.td = &other;
+    lkl_vec_ktask_set_native(&g_kt, &g_td, &g_proc);
+    memset(&foreign, 0, sizeof(foreign)); memset(&other, 0, sizeof(other));
+    other.td_tid = g_td.td_tid;
     CHECK_EQ(lkl_vec_ktask_register(&foreign), 0);
+    lkl_vec_ktask_set_native(&foreign, &other, &g_proc);
     CHECK(vec_ktask_of(&g_td) == &g_kt);
     g_td.td_emuldata = &foreign;                            /* registered but for a different thread (address reuse): rejected */
     CHECK(vec_ktask_of(&g_td) == NULL);
@@ -1802,20 +1831,32 @@ static const struct lkl_vec_ops g_ops_kill = { NULL, NULL, hook_kill, NULL, NULL
 static void kill_pending(void) { g_td.td_siglist[0] |= 1u << 8; }
 static void (*g_inject)(void);
 static void inject_mutate(struct lkl_vec_regs *r) { (void)r; if (g_inject) g_inject(); }
-static void inj_kick(void) { lkl_vec_kick_notifier(&g_kt); }
+static void inj_kick(void) { CHECK_EQ(lkl_vec_kick_defer(&g_kt), 0); }
 static void inj_kill(void) { kill_pending(); }
 
 static void t_kick(void)
 {
     const int KICK = (int)lkl_core_kabi.k_LKL_KICK_SIG;
     reset_world();
-    g_tdsignal_sig = 0; lkl_vec_kick_notifier(&g_kt);
+    lkl_vec_kick(&g_kt);
     CHECK(g_tdsignal_td == &g_td); CHECK_EQ(g_tdsignal_sig, KICK); g_tdsignal_sig = 0;
     CHECK_EQ(g_tdsig_lockev, 'P');                              /* tdsignal requires PROC_LOCK */
     CHECK(strcmp(g_lockevents, "Pp") == 0);
     lkl_vec_kick(&g_kt);
     CHECK(g_tdsignal_td == &g_td); CHECK_EQ(g_tdsignal_sig, KICK);
     g_tdsignal_sig = 0; lkl_vec_kick(NULL); CHECK_EQ(g_tdsignal_sig, 0);
+    /* A remote wake resolves the captured native identity before locking.
+     * Recycle the address with the same emuldata; no signal or foreign lock. */
+    reset_world();
+    g_pcpu.pc_curthread = NULL;
+    lkl_vec_kick(&g_kt);
+    CHECK_EQ(g_tdsignal_sig, KICK);
+    CHECK_EQ(g_tdsig_lockev, 'P');
+    g_nlock = g_tdsignal_sig = 0;
+    g_td.td_tid++;
+    lkl_vec_kick(&g_kt);
+    CHECK_EQ(g_nlock, 0);
+    CHECK_EQ(g_tdsignal_sig, 0);
 
     /* kick while the thread is inside an entry frame: remembered, not signalled; sent when the frame ends */
     reset_world(); setup_frame(); lkl_fetch_syscall_args(&g_td);
@@ -1960,6 +2001,7 @@ int main(void)
     lkl_core_imports.magic = LKL_KIMPORTS_MAGIC; lkl_core_imports.version = LKL_KIMPORTS_VERSION;
     lkl_core_imports.exit1 = (void *)m_exit1; lkl_core_imports.tdsignal = (void *)m_tdsignal;
     lkl_core_imports.mtx_lock_flags_ = (void *)m_mtx_lock; lkl_core_imports.mtx_unlock_flags_ = (void *)m_mtx_unlock;
+    lkl_core_imports.tdfind = m_tdfind;
     lkl_core_imports.copyin = (void *)m_copyin;
     vec_test_curthread = curthread_mock;
     (void)m_lock;

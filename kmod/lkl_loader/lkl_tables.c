@@ -1006,6 +1006,7 @@ lkl_native_tables(struct lkl_kimports *i, struct lkl_kabi *k)
 	BIND(cpu_copy_thread, cpu_copy_thread);
 	BIND(thread_link, thread_link);
 	BIND(tidhash_add, tidhash_add);
+	BIND(tdfind, tdfind);
 	BIND(sched_add, sched_add);
 	BIND(thread_exit, thread_exit);
 	BIND(exit1, exit1);

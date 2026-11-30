@@ -617,7 +617,52 @@ release_main(void *arg)
     }
 }
 
-/* ---- the lkl-sig kthread: Linux SIGKILL for a task a FreeBSD SIGKILL interrupted (plan 3.4) -------------------- */
+/* ---- lkl-sig: move signals between Linux and native thread context --------------------------------------- */
+
+static void
+kick_callout(void *arg)
+{
+    PHOST->sem_up(arg);
+}
+
+void
+proc_kick_notifier(void *opaque)
+{
+    struct lkl_endpoint *ep = opaque, *old;
+
+    /* Linux calls with spin locks held and interrupts disabled. The
+     * callback can publish work and arm a native callout, but must not
+     * do a tdfind, take PROC_LOCK, or post a contended host semaphore. */
+    if (lkl_host_is_dead() || !__atomic_load_n(&proc_g.kick_open, __ATOMIC_SEQ_CST))
+        return;
+    __atomic_add_fetch(&proc_g.kick_users, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&proc_g.kick_open, __ATOMIC_SEQ_CST) &&
+        lkl_vec_kick_defer(&ep->kt) &&
+        !__atomic_exchange_n(&ep->kick_queued, 1, __ATOMIC_ACQ_REL)) {
+        __atomic_add_fetch(&ep->refs, 1, __ATOMIC_RELAXED);
+        old = __atomic_load_n(&proc_g.kick_head, __ATOMIC_RELAXED);
+        do {
+            ep->kick_next = old;
+        } while (!__atomic_compare_exchange_n(&proc_g.kick_head, &old, ep, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        if (old == NULL)
+            (void)VI->callout_reset_sbt_on(proc_g.kick_callout, 1, 0, kick_callout, proc_g.kill_sem, -1, 0);
+    }
+    __atomic_sub_fetch(&proc_g.kick_users, 1, __ATOMIC_SEQ_CST);
+}
+
+static void
+proc_kick_drain(void)
+{
+    struct lkl_endpoint *ep, *next;
+
+    for (ep = __atomic_exchange_n(&proc_g.kick_head, NULL, __ATOMIC_ACQUIRE); ep != NULL; ep = next) {
+        next = ep->kick_next;
+        __atomic_store_n(&ep->kick_queued, 0, __ATOMIC_RELEASE);
+        if (!lkl_host_is_dead())
+            lkl_vec_kick(&ep->kt);
+        proc_ep_put(ep);
+    }
+}
 
 /* vec_ops->kill_task: called on the sleeping thread right after it left a host sleep (no sleeping, no allocation, no
  * BSD lock): a lock-free push of the endpoint (one reference held) and a semaphore post. */
@@ -699,11 +744,10 @@ sig_main(void *arg)
     (void)arg;
     for (;;) {
         PHOST->sem_down(proc_g.kill_sem);
-        if (__atomic_load_n(&proc_g.kill_head, __ATOMIC_ACQUIRE) == NULL) {
-            if (proc_g.stopping)
-                break;
-            continue;
-        }
+        if (__atomic_load_n(&proc_g.kick_head, __ATOMIC_ACQUIRE) == NULL &&
+            __atomic_load_n(&proc_g.kill_head, __ATOMIC_ACQUIRE) == NULL && proc_g.stopping)
+            break;
+        proc_kick_drain();
         proc_kill_drain();
     }
 }
@@ -727,7 +771,8 @@ do_fork(struct lkl_endpoint *ep)
     void *kproc = lkl_host_kproc();
     struct lkl_eproc *pr = ep->pr;
     u64 frbuf[16];
-    void *p2 = NULL, *td2;
+    void *p2 = NULL, *td2, *pinned;
+    struct lkl_native_thread id;
     unsigned long long born = 0;
     int err;
     unsigned i;
@@ -800,75 +845,65 @@ do_fork(struct lkl_endpoint *ep)
         return;
     }
 
-    /* The child is stopped and empty.  Before it can run: Linux ABI, credentials, endpoint pointers. */
-    td2 = FLDPTR(p2, VK->proc_p_threads);                   /* TAILQ_FIRST(&p->p_threads) */
-    if (lkl_host_born_hook != NULL)
-        born = lkl_host_born_hook(LKL_BORN_FORK1, td, td2, 0);  /* the child main thread's priority tuple as fork1 left it (the creator is the lkl-spawn kthread) */
+    /* RFSTOPPED hands the creator its child before the child is on a run
+     * queue. Capture identity before any subsequent rediscovery of the td. */
+    td2 = FLDPTR(p2, VK->proc_p_threads);
+    id = (struct lkl_native_thread){ td2, FLD32(td2, VK->thread_td_tid),
+                                   (s32)FLD32(p2, VK->proc_p_pid), NULL };
     if (proc_g.cred != NULL)
         (void)VI->endpoint_cred_set(p2, td2, proc_g.cred);
-    proc_plock(p2);
+
+    /* HALT takes g.lock then PROC_LOCK. Keep publication and enqueue in
+     * the same critical section so HALT cannot signal a half-built child.
+     * The native pin also excludes reuse independently of the live list. */
+    proc_lock();
+    pinned = vec_native_lock(&id);
+    if (pinned != p2) {
+        if (pinned != NULL)
+            proc_punlock(pinned);
+        proc_unlock();
+        spawn_fail(ep, proc_start_failed(PS_START_DEAD, LKL_ENXIO));
+        return;
+    }
+    VI->thread_lock_flags_(td2, 0, "lkl", 0);
+    if (FLD32(td2, VK->thread_td_state) != 0) {
+        VI->mtx_unlock_spin_flags_(proc_td_lockword(td2), 0, "lkl", 0);
+        proc_punlock(p2);
+        proc_unlock();
+        spawn_fail(ep, proc_start_failed(PS_START_DEAD, LKL_ENXIO));
+        return;
+    }
+    if (lkl_host_born_hook != NULL)
+        born = lkl_host_born_hook(LKL_BORN_FORK1, td, td2, 0);
     FLDPTR(p2, VK->proc_p_sysent) = proc_g.vec;
     FLDPTR(p2, VK->proc_p_emuldata) = pr;
-    proc_punlock(p2);
+    lkl_vec_ktask_set_native(&ep->kt, td2, p2);
     FLDPTR(td2, VK->thread_td_emuldata) = &ep->kt;
     pr->proc = p2;
     pr->nthreads = 1;
-    pr->bsd_pid = (lkl_s32)FLD32(p2, VK->proc_p_pid);
+    pr->bsd_pid = id.pid;
     ep->td = td2;
-    ep->kt.td = td2;
+    ep->bsd_tid = id.tid;
+    /* fork_trampoline calls the handler with (arg, trapframe). */
+    VI->cpu_fork_kthread_handler(td2, (void (*)(void *))(void *)lkl_endpoint_start, ep);
+    if (lkl_host_born_hook != NULL)
+        (void)lkl_host_born_hook(LKL_BORN_FORK1, td, td2, born);
+    if (lkl_host_cpu_hook != NULL)
+        (void)lkl_host_cpu_hook(LKL_CPU_ROLE_FORK1, td2, NULL);
     if (proc_g.vec_inc != NULL)
         proc_g.vec_inc();
-    /* The process is visible to the reaper BEFORE its child can run, start or die: a child that something else starts (a signal on the stopped child) and
-     * that exits at once is reaped by whichever wait6 sees its zombie; if pr were not on the live list yet, reap_detach would find nothing, the zombie would be
-     * reaped without our bookkeeping and nlive / pr / the vm projector would leak for good.  Nothing can run the child before the handler below installs its
-     * start function. */
-    proc_lock();
     proc_g.nlive++;
     pr->forked = 1;
     pr->next = proc_g.live;
     proc_g.live = pr;
-    proc_unlock();
-    PHOST->sem_up(proc_g.reap_sem);                         /* one reap token per child process */
-    /* fork_trampoline calls the function with (arg, trapframe); the import prototype shows only arg. */
-    VI->cpu_fork_kthread_handler(td2, (void (*)(void *))(void *)lkl_endpoint_start, ep);
-
-    proc_lock();
-    {   /* QUEUED -> FORKED only: a child something else already started (a signal on the stopped child) may have reported RUNNING / FAILED and posted `done`
-         * before this point; a plain store would move the state BACK to FORKED, the creator's stray-wake guard (state >= EP_RUNNING) would take the real post for a
-         * stray one and wait for ever (the 14.4 proc-host hang). */
-        int queued = EP_QUEUED;
-
-#ifdef PROC_TEST_FORKED_STORE_MUTANT                        /* host-test mutant (run.sh header): the old plain store */
-        (void)queued;
-        __atomic_store_n(&ep->state, EP_FORKED, __ATOMIC_RELEASE);
-#else
-        (void)__atomic_compare_exchange_n(&ep->state, &queued, EP_FORKED, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
-#endif
-    }
-    proc_unlock();
-
-    /* Make it runnable (kproc_create / create_init sequence); 14.4 sched_add would unlock the thread unless SRQ_HOLDTD.
-     * The ONE start site of a fork child: under the thread lock, only a thread that is still the stopped TDS_INACTIVE (0 on 11.4 and 14.4) we created is
-     * made runnable; the marker is stored before the thread can run.  A child that is already past INACTIVE here was started by something else (a signal, a
-     * suspension release): adding it again would corrupt the run queue, so it is left alone and the event is logged (state in the line). */
-    if (lkl_host_born_hook != NULL)
-        (void)lkl_host_born_hook(LKL_BORN_FORK1, td, td2, born);
-    if (lkl_host_cpu_hook != NULL)
-        (void)lkl_host_cpu_hook(LKL_CPU_ROLE_FORK1, td2, NULL);    /* PS5 Game policy verifies the main thread inherited its creator's cpuset */
-    VI->thread_lock_flags_(td2, 0, "lkl", 0);
-    if (FLD32(td2, VK->thread_td_state) == 0) {
-        __atomic_store_n(&pr->runnable_set, 1, __ATOMIC_RELEASE);
-        FLD32(td2, VK->thread_td_state) = VK->k_TDS_CAN_RUN;
-        VI->sched_add(td2, P_SRQ_BORING | (int)VK->k_SRQ_HOLDTD);
-    } else {
-        char line[48] = "core: fork child already past INACTIVE state=";
-        unsigned n = 45;
-
-        line[n++] = (char)('0' + (FLD32(td2, VK->thread_td_state) % 10));
-        line[n++] = '\n';
-        lkl_host_log_write(line, (int)n);
-    }
+    __atomic_store_n(&ep->state, EP_FORKED, __ATOMIC_RELEASE);
+    __atomic_store_n(&pr->runnable_set, 1, __ATOMIC_RELEASE);
+    FLD32(td2, VK->thread_td_state) = VK->k_TDS_CAN_RUN;
+    VI->sched_add(td2, P_SRQ_BORING | (int)VK->k_SRQ_HOLDTD);
     VI->mtx_unlock_spin_flags_(proc_td_lockword(td2), 0, "lkl", 0);
+    proc_punlock(p2);
+    proc_unlock();
+    PHOST->sem_up(proc_g.reap_sem);
 }
 
 static void
@@ -888,6 +923,7 @@ spawn_main(void *arg)
             if (proc_g.q_head == NULL)
                 proc_g.q_tail = NULL;
             ep->qnext = NULL;
+            proc_g.spawning = 1;
         }
         stop = proc_g.stopping;
         proc_unlock();
@@ -904,13 +940,16 @@ spawn_main(void *arg)
             int err = TD_PROC(td) == lkl_host_kproc()
                 ? proc_catch_signals(td, 0) : LKL_EPERM;
 
-            if (err != 0) {
+            if (err != 0)
                 spawn_fail(ep, proc_start_failed(PS_SIGNALS, err));
-                continue;
-            }
-            signals_ready = 1;
+            else
+                signals_ready = 1;
         }
-        do_fork(ep);
+        if (signals_ready)
+            do_fork(ep);
+        proc_lock();
+        proc_g.spawning = 0;
+        proc_unlock();
     }
 }
 
@@ -1412,6 +1451,7 @@ proc_dead_sweep(void)
     int need_reaper;
 
     proc_kill_drain();                                      /* the lkl-sig kthread may be gone: nobody else puts the queued references */
+    proc_kick_drain();
     proc_lock();
     proc_g.q_head = proc_g.q_tail = NULL;                   /* creators asleep on them unwound at DEAD */
     for (pr = proc_g.live; pr != NULL; pr = pr->next) {
@@ -1480,8 +1520,9 @@ static int imports_complete(void)
            k->pmap_protect && k->kern_sigaction && k->tdsignal && k->fpugetregs && k->fpusetregs && k->crhold &&
            k->crfree && k->endpoint_cred_set && k->kern_thr_alloc && k->thread_cow_get && k->thread_cow_free &&
            k->thread_free && k->sched_fork_thread && k->kern_thr_exit && k->thread_single && k->cpu_copy_thread &&
-           k->thread_link && k->tidhash_add && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&
-           k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr;
+           k->thread_link && k->tidhash_add && k->tdfind && k->_sleep && k->wakeup && k->mtx_init && k->mtx_destroy_ &&
+           k->mtx_lock_flags_ && k->mtx_unlock_flags_ && k->copyin && k->copyinstr &&
+           k->callout_init && k->callout_reset_sbt_on && k->callout_stop_safe;
 }
 
 int
@@ -1513,6 +1554,7 @@ lkl_proc_init(const struct lkl_proc_cfg *cfg)
     proc_g.pmap_base = 0;
     proc_g.pmap_base_set = 0;
     proc_g.q_head = proc_g.q_tail = NULL;
+    proc_g.spawning = 0;
     proc_g.live = NULL;
     proc_g.handles = NULL;
     proc_g.release_q = NULL;
@@ -1537,13 +1579,16 @@ lkl_proc_init(const struct lkl_proc_cfg *cfg)
     proc_g.release_sem = PHOST->sem_alloc(0);
     proc_g.kill_sem = PHOST->sem_alloc(0);
     proc_g.kill_head = NULL;
+    proc_g.kick_head = NULL;
+    proc_g.kick_callout = proc_alloc(VK->sizeof_callout);
     proc_g.orphan_sem = PHOST->sem_alloc(0);
     proc_g.orphan_head = proc_g.orphan_tail = NULL;
     proc_g.norphans = 0;
     proc_g.spawn_prepare = cfg->spawn_prepare;
     if (proc_g.lock == NULL || proc_g.launcher_lock == NULL || proc_g.spawn_sem == NULL || proc_g.reap_sem == NULL ||
-        proc_g.release_sem == NULL || proc_g.kill_sem == NULL || proc_g.orphan_sem == NULL)
+        proc_g.release_sem == NULL || proc_g.kill_sem == NULL || proc_g.orphan_sem == NULL || proc_g.kick_callout == NULL)
         goto nomem;
+    VI->callout_init(proc_g.kick_callout, 1);
     /* The WAIT interlock is a real BSD mutex: _sleep(chan, &mtx->lock_object, PCATCH, ...) needs one. */
     proc_g.wait_mtx = proc_mtx_alloc("lkl wait");
     if (proc_g.wait_mtx == NULL)
@@ -1592,6 +1637,7 @@ lkl_proc_init(const struct lkl_proc_cfg *cfg)
         goto nomem;
     }
     proc_g.ready = 1;
+    __atomic_store_n(&proc_g.kick_open, 1, __ATOMIC_SEQ_CST);
 #ifdef LKL_SMP
 	__atomic_store_n(&priority_open, 1, __ATOMIC_SEQ_CST);
 #endif
@@ -1604,6 +1650,10 @@ lkl_proc_init(const struct lkl_proc_cfg *cfg)
     return 0;
 
 nomem:
+    if (proc_g.kick_callout != NULL) {
+        proc_free(proc_g.kick_callout);              /* no notifier could be installed before ready */
+        proc_g.kick_callout = NULL;
+    }
     proc_mtx_free(proc_g.wait_mtx);
     proc_g.wait_mtx = NULL;
     if (proc_g.cred != NULL) {
@@ -1756,13 +1806,15 @@ lkl_proc_fini(void)
     if (!proc_g.ready)
         return 0;
     proc_lock();
-    if (proc_g.nlive != 0 || proc_g.q_head != NULL || __atomic_load_n(&proc_g.norphans, __ATOMIC_ACQUIRE) != 0 ||
+    if (proc_g.nlive != 0 || proc_g.q_head != NULL || proc_g.spawning ||
+        __atomic_load_n(&proc_g.norphans, __ATOMIC_ACQUIRE) != 0 ||
         (lkl_host_is_dead() && __atomic_load_n(&proc_g.reap_running, __ATOMIC_ACQUIRE) != 0)) {
         proc_log_busy();
         proc_unlock();
         return LKL_EBUSY;
     }
     proc_g.stopping = 1;
+    __atomic_store_n(&proc_g.kick_open, 0, __ATOMIC_SEQ_CST);
 #ifdef LKL_SMP
 	__atomic_store_n(&priority_open, 0, __ATOMIC_SEQ_CST);
 #endif
@@ -1773,6 +1825,9 @@ lkl_proc_fini(void)
 	if (__atomic_load_n(&priority_inflight, __ATOMIC_SEQ_CST))
 		return LKL_EBUSY;
 #endif
+    if (__atomic_load_n(&proc_g.kick_users, __ATOMIC_SEQ_CST))
+        return LKL_EBUSY;
+    (void)VI->callout_stop_safe(proc_g.kick_callout, 1 /* CS_DRAIN */, NULL);
     if (!lkl_host_is_dead())                                /* no Linux after DEAD/HALT (RESET restores the kernel's data) */
         (void)lkl_external_task_set_reap_notifier(NULL, NULL);     /* no more callbacks into the library */
     if (proc_umh_stop() != 0)                               /* the lkl-umh kthread: no more helpers; pending ones are cancelled */
@@ -1788,6 +1843,7 @@ lkl_proc_fini(void)
         join_one(&proc_g.orphan_tid) != 0)
         return LKL_EBUSY;
     proc_kill_drain();                                      /* kills queued after the lkl-sig thread left (or while it was being unwound) */
+    proc_kick_drain();
     proc_bump_exit_gen();                                   /* WAIT sleepers: they see !ready and leave */
     lkl_vec_set_ops(NULL);
     while ((r = proc_g.handles) != NULL) {                  /* Linux never reaped them: RESET drops the tasks */
@@ -1814,6 +1870,8 @@ lkl_proc_fini(void)
     PHOST->sem_free(proc_g.reap_sem);
     PHOST->sem_free(proc_g.release_sem);
     PHOST->sem_free(proc_g.kill_sem);
+    proc_free(proc_g.kick_callout);
+    proc_g.kick_callout = NULL;
     PHOST->sem_free(proc_g.orphan_sem);
     proc_g.lock = proc_g.launcher_lock = proc_g.spawn_sem = proc_g.reap_sem = proc_g.release_sem = proc_g.kill_sem = proc_g.orphan_sem = NULL;
     proc_g.launcher = NULL;

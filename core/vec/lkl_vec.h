@@ -80,13 +80,23 @@ extern unsigned long long vec_test_kernel_base;          /* the host test uses a
 #define LKL_VEC_SIGKILL        9
 #define LKL_VEC_ENOSYS_LINUX   38
 
+/* Immutable native identity. The address is a comparison key, not a
+ * reference. An endpoint cookie is checked against the pinned td's
+ * emuldata and is never dereferenced by a delayed callback. */
+struct lkl_native_thread {
+    void *td;
+    lkl_u32 tid;
+    lkl_s32 pid;
+    const void *cookie;
+};
+
 /* Per Linux task (= per FreeBSD thread) record, td->td_emuldata.  The endpoint slice owns the
  * allocation and lifetime; the vector code only reads it. */
 struct lkl_ktask {
 #ifdef LKL_SMP
     struct lkl_td_rec current;  /* td_emuldata points to this first member */
 #endif
-    void   *td;                 /* the BSD struct thread this task runs on (kick target) */
+    struct lkl_native_thread native;
     void   *handle;             /* struct lkl_external_task *: bound retained Linux task */
     lkl_u64 stack_base;         /* LKL stack (guard page below the base), 16-byte aligned top = base + size */
     lkl_u64 stack_size;
@@ -109,7 +119,7 @@ struct lkl_ktask {
     lkl_u32 ept_fast;
     lkl_u32 pri_slept;          /* default off (LKL_PRI_CEILING): 1 while the thread lent ITSELF a priority before sleeping on a lease hand-off semaphore during this entry (core/target/ps5/ps5_pri.c); set and cleared by
                                  * the thread itself, read by vec_dispatch at the end of every entry (LKL_PRI_ROLE_LEAVE) and at the start of the next one (LKL_PRI_ROLE_LEAK: a lend that was not ended) */
-    lkl_u64 reserved[1];
+    lkl_u64 reserved[1];       /* native user tick baseline (vec_note_user_time) */
     #if LKL_CORE_TEST
     lkl_u32 ia32_last_cpu_plus1, ia32_migration;
     #endif
@@ -138,6 +148,7 @@ void lkl_vec_ept_track_enable(int on);                 /* core/vec/vec_dispatch.
 /* Registry of live endpoint ktasks (positive identification of endpoint threads, see vec_ktask_of).  The endpoint slice registers a
  * ktask when it is created and unregisters it before the memory is freed.  0 or -1 (table full / duplicate). */
 int  lkl_vec_ktask_register(struct lkl_ktask *kt);
+void lkl_vec_ktask_set_native(struct lkl_ktask *kt, void *td, void *proc);
 /* Kernel cputime poll (CPU lease held): note the user time the native thread `owner` (a struct thread *) ran since the last note, if `handle` is the task it carries. */
 void lkl_vec_sample_user_time(unsigned long owner, void *handle);
 /* The CPUs the guest reports (kernel asm/vcpu.h): set at BOOT; the virtual CPU of the host thread `td` (its td_oncpu mapped into 0..N-1, 0 when N = 1). */
@@ -280,16 +291,12 @@ int  lkl_vec_run_frame(struct lkl_ktask *kt, int (*fn)(void *), void *arg);
  * frames.  One relaxed load when nothing was lent; call it right after the frame returned, on every path that continues running the thread. */
 void lkl_vec_pri_end(struct lkl_ktask *kt);
 
-/* Kick a Linux task (the arch hook lkl_external_signal_wake -> the notifier): if its thread is in user mode (or in a
- * hook), tdsignal(td, LKL_KICK_SIG) under the proc lock (tdsignal requires it) - FreeBSD's tdsigwakeup/forward_signal
- * then gets the thread through ast/postsig into lkl_sv_sendsig, which runs lkl_ext_user_resume.  If the thread is inside
- * an entry frame, Linux itself wakes/handles it: the kick is remembered and sent when the frame ends (so a PCATCH sleep
- * is never spun by our own signal).  Callable from any context that may take the proc lock (not callout/softclock).
- * LKL_KICK_SIG must be a signal that nothing else sends to Linux processes: the loader picks SIGRTMAX (126). */
+/* Record a Linux wake; true if the native kick needs to be queued to a
+ * sleepable context, false if the running entry will deliver it on exit. */
+int lkl_vec_kick_defer(struct lkl_ktask *kt);
+/* Deliver a queued wake, in a context that can take PROC_LOCK. SIGRTMAX
+ * reaches sv_sendsig, where the endpoint runs Linux return-to-user work. */
 void lkl_vec_kick(struct lkl_ktask *kt);
-/* The same as a void (*)(void *opaque) notifier for lkl_external_task_set_signal_notifier(task, fn, opaque):
- * opaque is the struct lkl_ktask *. */
-void lkl_vec_kick_notifier(void *opaque);
 
 /* Host sleeps of the calling thread (core/host host_wb_sleep, plan 3.4 'FreeBSD SIGKILL while sleeping in LKL').
  *   lkl_vec_sleep_priority()     the `priority` argument for _sleep(): PCATCH when the thread is an endpoint thread inside

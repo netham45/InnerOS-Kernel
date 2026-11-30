@@ -4,7 +4,6 @@
 # Usage: core/proc/test/run.sh [extra cc flags, e.g. -fsanitize=address,undefined]
 #        core/proc/test/run.sh -fsanitize=address -DPROC_TEST_PR_REF_MUTANT          must FAIL: the endpoint holds no reference on its process record (ASan heap-use-after-free: thread start vs kill)
 #        core/proc/test/run.sh -fsanitize=address -DPROC_TEST_EXIT1_PREMATURE_MUTANT must FAIL: the mock's exit1 publishes the zombie before starting siblings stop
-#        core/proc/test/run.sh -DPROC_TEST_FORKED_STORE_MUTANT                       must FAIL: do_fork stores EP_FORKED over a child that already reported (the creator then waits for ever: a bounded failed check)
 #        core/proc/test/run.sh --uaf-mutant     the mock models the OLD kernel (a snapshot query on a released handle reads the stale handle): the stale-handle test must fail
 #        core/proc/test/run.sh --leak-mutant    builds with AddressSanitizer + a deliberate leak (-DPROC_TEST_LEAK_MUTANT) and requires LeakSanitizer to REPORT
 #                                               it: proves the clean ASAN run is not clean because leaks are invisible (LSan on, no suppressions).

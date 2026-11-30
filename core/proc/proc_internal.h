@@ -73,7 +73,9 @@ struct lkl_endpoint {
     lkl_u32 priority_retired;           /* skip deferred priority lookup, not reaping (g.lock) */
 #endif
     struct lkl_endpoint *knext;         /* lkl-sig queue (lock-free stack) */
-    lkl_u32 bsd_tid;                    /* td_tid, cached at start */
+    struct lkl_endpoint *kick_next;     /* lkl-sig native wake queue */
+    lkl_u32 kick_queued;
+    lkl_u32 bsd_tid;                    /* captured while the newborn td is owned */
     lkl_u32 linked;                     /* on pr->eps */
     lkl_u32 pr_ref;                     /* holds a reference on pr (taken by proc_ep_link, dropped by the final proc_ep_put) */
     lkl_u32 kill_queued;                /* a Linux SIGKILL for this task's group was requested (once) */
@@ -128,7 +130,11 @@ struct proc_global {
     lkl_s32 orphan_busy;
     int   (*spawn_prepare)(void *child, lkl_u32 flags);
     struct lkl_endpoint *kill_head;     /* lock-free stack of endpoints whose group needs a Linux SIGKILL (lkl-sig) */
+    struct lkl_endpoint *kick_head;     /* lock-free native wake stack (lkl-sig) */
+    void   *kick_callout;               /* moves the wakeup out of Linux spinlock context */
+    lkl_u32 kick_open, kick_users;      /* close admission before draining the callout */
     struct lkl_endpoint *q_head, *q_tail;
+    int spawning;                       /* dequeued fork in progress, guarded by g.lock */
     struct lkl_eproc *live;
     struct handle_rec *handles;         /* handles awaiting the Linux reap */
     struct handle_rec *release_q;       /* handles Linux reaped, waiting for the lkl-handle kthread */
@@ -177,6 +183,7 @@ void  proc_handle_forget(void *handle) VEC_HIDDEN;
 void  proc_ep_link(struct lkl_eproc *pr, struct lkl_endpoint *ep) VEC_HIDDEN;      /* onto pr->eps */
 void  proc_ep_unlink(struct lkl_endpoint *ep) VEC_HIDDEN;
 void  proc_kill_task(struct lkl_ktask *kt) VEC_HIDDEN;
+void  proc_kick_notifier(void *opaque) VEC_HIDDEN;
 void  proc_thread_detach(void *td, struct lkl_ktask *kt) VEC_HIDDEN;   /* vec_ops->thread_detach */
 void  proc_orphan_queue(struct lkl_endpoint *ep, int unbound) VEC_HIDDEN;      /* vec_ops->kill_task: queue to the lkl-sig kthread */
 const struct lkl_vec_ops *proc_vec_ops(void) VEC_HIDDEN;
@@ -228,7 +235,7 @@ static inline int proc_start_failed(unsigned stage, int error)
 #endif
 /* Bind the task to the calling thread and publish it: bind, attach vmspace, xstate ops (CPU lease held), kick
  * notifier, lifecycle_started(owner).  *bound set once bound.  Returns 0 or a FreeBSD errno. */
-int  proc_publish(struct lkl_endpoint *ep, void *td, struct lkl_vmproj *vp, int *bound) VEC_HIDDEN;
+int  proc_publish(struct lkl_endpoint *ep, struct lkl_vmproj *vp, int *bound) VEC_HIDDEN;
 /* Prepare inherited catchable dispositions once on the kproc; each child catches SIGCHLD after fork1. */
 int  proc_catch_signals(void *td, int child_only) VEC_HIDDEN;
 int  proc_new_vmspace(struct lkl_eproc *pr, void *proc, struct lkl_vmproj **vp_out) VEC_HIDDEN;

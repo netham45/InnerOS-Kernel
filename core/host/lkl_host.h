@@ -280,14 +280,14 @@ unsigned int lkl_proc_guest_priority_apply(void *handle, lkl_u64 generation,
 /* The creation observer (a diagnostic, default off: a target installs it only under LKL_PRI_BORN, PS5 core/target/ps5/ps5_pri.c): the proc layer calls it for every new endpoint thread, twice, with the CREATING thread's td and the
  * NEW thread's td: stage 0 right after the new td took its fields from the creator / from fork1 (cookie 0, the return value is the observer's cookie), stage 1 after the scheduler was told and just before the thread is made
  * runnable (the cookie of stage 0; the return value is ignored).  `path`: LKL_BORN_FORK1 a process main thread (the creator is the lkl-spawn kthread), LKL_BORN_THREAD a clone thread (the creator is the creating guest thread).
- * Called in any thread context with no spin lock held; it must not sleep, take a sleeping lock or call Linux.  NULL (the default and the FreeBSD tier) = nothing. */
+ * Stage 1 holds the child's native process and scheduler locks, so neither stage may sleep or take a sleepable lock. NULL (the default and FreeBSD tier) = nothing. */
 #define LKL_BORN_FORK1 1
 #define LKL_BORN_THREAD 2
 /* CPU placement policy (PS5 Game CPU set; NULL = none): the host layer calls it once for every LKL kthread, first thing it runs on the
  * thread itself (LKL_CPU_ROLE_KTHREAD, `name` = the kthread's name: "lkl-irq" the anchor, "lkl-task" every other kernel task), and the proc layer once for every new endpoint thread, after the
  * scheduler was told and just before the thread is made runnable (LKL_CPU_ROLE_FORK1 the main thread of a new process, LKL_CPU_ROLE_THREAD a clone thread; `td` = the NEW thread, name NULL): a
- * native thread inherits its creator's cpuset (sched_fork_thread), so the endpoint calls only VERIFY and count.  Never fails the thread: the return value is informational.  Called with no lock held,
- * may sleep (the PS5 policy calls the kernel's cpuset_setthread on a kthread), never calls Linux. */
+ * native thread inherits its creator's cpuset (sched_fork_thread), so endpoint calls only verify/count and must not sleep: they run under the child's native process and scheduler locks.
+ * The kthread call has no locks held and may sleep. No call fails thread creation or enters Linux. */
 #define LKL_CPU_ROLE_KTHREAD 0
 #define LKL_CPU_ROLE_FORK1 1
 #define LKL_CPU_ROLE_THREAD 2

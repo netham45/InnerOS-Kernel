@@ -82,13 +82,21 @@ struct lkl_ext_user_xstate {
 	u8 data[LKL_EXT_USER_XSAVE_MAX_SIZE] __aligned(64);
 };
 
+/* Copied into the Linux task, not a pointer to a host endpoint record. */
+struct lkl_native_thread {
+	void *td;
+	u32 tid;
+	s32 pid;
+	const void *cookie;
+};
+
 /* Registered per endpoint. Signal-free entry never copies the XSAVE image. */
 struct lkl_ext_user_xstate_ops {
-	int (*get)(void *ctx, struct lkl_ext_user_xstate *out);
-	int (*set)(void *ctx, const struct lkl_ext_user_xstate *in);
+	int (*get)(const struct lkl_native_thread *ctx, struct lkl_ext_user_xstate *out);
+	int (*set)(const struct lkl_native_thread *ctx, const struct lkl_ext_user_xstate *in);
 };
 int lkl_ext_user_register_xstate_ops(struct lkl_external_task *task,
-	const struct lkl_ext_user_xstate_ops *ops, void *ctx);
+	const struct lkl_ext_user_xstate_ops *ops, const struct lkl_native_thread *ctx);
 /* Native user time of the endpoint's FreeBSD thread since its last entry (ns): noted by the host, charged at the next entry. */
 void lkl_external_task_note_user_ns(struct lkl_external_task *task, u64 ns);
 u64 lkl_external_task_take_user_ns(struct lkl_external_task *task);

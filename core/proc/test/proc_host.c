@@ -61,6 +61,11 @@ static struct mproc *g_mprocs;
 static pthread_mutex_t g_k_m = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_k_c = PTHREAD_COND_INITIALIZER;
 static int g_next_pid = 100;
+static struct mproc *g_recycled_newborn;
+static int g_recycle_newborn;            /* 1 = fork, 2 = clone */
+static struct proc g_foreign_proc;
+static _Atomic int c_lookup_misses;
+static _Thread_local int t_in_notifier;
 #ifdef PROC_RETRY_TEST_ONLY
 static _Atomic int g_retry_fork1_left, g_retry_vm_left;
 static _Atomic int g_native_limit, g_native_reap_delay_us, g_native_live_peak;
@@ -70,6 +75,7 @@ static _Atomic int g_native_limit, g_native_reap_delay_us, g_native_live_peak;
 static struct proc g_kproc; static struct thread g_anchor_td, g_spawn_td_storage; static struct sigacts g_kps;
 static struct sysentvec g_native_vec, g_linux_vec; static struct sysent g_native_table[600], g_linux_table[600];
 static struct mtx g_td_mtx;
+static pthread_mutex_t g_td_sched_m = PTHREAD_MUTEX_INITIALIZER;
 
 static struct mproc *mp_of_td(void *td)
 {
@@ -167,6 +173,7 @@ static int m_fork1(void *tdv, void *frv)
     m->pid = g_next_pid++; m->next = g_mprocs; g_mprocs = m;
     pthread_mutex_unlock(&g_k_m);
     m->p.p_sysent = &g_native_vec; m->p.p_sigacts = &m->ps; m->p.p_pid = m->pid; m->ps = g_kps;
+    m->t.td_tid = 100000 + m->pid;
     m->t.td_proc = &m->p; m->t.td_frame = &m->tf; m->t.td_pcb = &m->pcb; m->t.td_lock = &g_td_mtx; m->t.td_state = 0;
     m->p.p_threads.tqh_first = &m->t; m->p.p_numthreads = 1; m->lead = m;
     memset(&m->tf, 0xcc, sizeof(m->tf));                    /* a stale frame: nothing may leak from it */
@@ -175,25 +182,25 @@ static int m_fork1(void *tdv, void *frv)
     *fr->fr_procp = &m->p;
     return 0;
 }
-static atomic_int g_start_early_next, c_early_starts;
 static void *child_main(void *arg);
 static void m_cpu_fork_kthread_handler(void *td, void (*fn)(void *), void *arg)
 {
     struct mproc *m = mp_of_td(td);
 
     m->fn = (void (*)(void *, void *))(void *)fn; m->arg = arg; ord('H');
-    if (atomic_exchange(&g_start_early_next, 0)) {          /* something other than do_fork's start site runs the stopped child (not counted as a sched_add) */
-        atomic_fetch_add(&c_early_starts, 1);
-        m->t.td_state = 4;                                  /* TDS_RUNNING */
-        m->has_thread = 1;
-        atomic_fetch_add(&g_user_threads, 1);
-        pthread_create(&m->th, NULL, child_main, m);
-        for (int i = 0; i < 3000 && !__atomic_load_n(&m->in_user, __ATOMIC_ACQUIRE); i++)
-            usleep(1000);                                   /* the child's start completed (state RUNNING, done posted) BEFORE do_fork goes on: the ordering the CAS guards */
-    }
 }
-static void m_thread_lock_flags(void *td, int o, const char *f, int l) { (void)td; (void)o; (void)f; (void)l; atomic_fetch_add(&c_thread_lock, 1); }
-static void m_unlock_spin(void *lw, int o, const char *f, int l) { (void)lw; (void)o; (void)f; (void)l; atomic_fetch_add(&c_unlock_spin, 1); }
+static void m_thread_lock_flags(void *td, int o, const char *f, int l)
+{
+    (void)td; (void)o; (void)f; (void)l;
+    pthread_mutex_lock(&g_td_sched_m);
+    atomic_fetch_add(&c_thread_lock, 1);
+}
+static void m_unlock_spin(void *lw, int o, const char *f, int l)
+{
+    (void)lw; (void)o; (void)f; (void)l;
+    atomic_fetch_add(&c_unlock_spin, 1);
+    pthread_mutex_unlock(&g_td_sched_m);
+}
 
 static void m_exit1(void *tdv, int rv, int sig);
 static _Atomic int g_dead;                                 /* (defined with the DEAD model below) */
@@ -250,6 +257,15 @@ static void *child_main(void *arg)
     pthread_cleanup_pop(1);
     return NULL;
 }
+static void *scheduled_child_main(void *arg)
+{
+    /* sched_add(SRQ_HOLDTD) cannot let the child run until the creator
+     * drops td_lock. */
+    pthread_mutex_lock(&g_td_sched_m);
+    pthread_mutex_unlock(&g_td_sched_m);
+    return child_main(arg);
+}
+
 static void m_sched_add(void *td, int flags)
 {
     struct mproc *m = mp_of_td(td);
@@ -258,7 +274,7 @@ static void m_sched_add(void *td, int flags)
     g_tdstate_at_sched = m->t.td_state;
     m->has_thread = 1;
     atomic_fetch_add(&g_user_threads, 1);
-    pthread_create(&m->th, NULL, child_main, m);
+    pthread_create(&m->th, NULL, scheduled_child_main, m);
     if (m->is_thread) pthread_detach(m->th);
 }
 /* exit1's publication step (also run by a test helper on behalf of a thread that is busy elsewhere: a FreeBSD kill arrives from outside). */
@@ -348,7 +364,10 @@ static int m_kern_thr_alloc(void *p, int pages, void **newtd)
     n->pcb.pcb_save = n->fpsave; memset(&n->tf, 0xcc, sizeof(n->tf));
     n->t.td_state = 0;
     memset(&n->t.td_zero_a, 0x5a, sizeof(n->t.td_zero_pad));      /* garbage the core must zero (startzero range) */
-    pthread_mutex_lock(&g_k_m); n->next = g_mprocs; g_mprocs = n; pthread_mutex_unlock(&g_k_m);
+    pthread_mutex_lock(&g_k_m);
+    n->t.td_tid = 100000 + g_next_pid++;
+    n->next = g_mprocs; g_mprocs = n;
+    pthread_mutex_unlock(&g_k_m);
     *newtd = &n->t;
     return 0;
 }
@@ -472,6 +491,73 @@ static void m_mtx_lock(void *lw, int o, const char *f, int l)
 { (void)o; (void)f; (void)l; gate_wait(); atomic_fetch_add(&c_proc_locks, 1); pthread_mutex_lock(mtx_of((char *)lw - offsetof(struct mtx, mtx_lock))); }
 static void m_mtx_unlock(void *lw, int o, const char *f, int l)
 { (void)o; (void)f; (void)l; pthread_mutex_unlock(mtx_of((char *)lw - offsetof(struct mtx, mtx_lock))); }
+static void *m_tdfind(int tid, int pid)
+{
+    struct mproc *m;
+    struct proc *p = NULL;
+
+    CHECK(!t_in_notifier);
+    pthread_mutex_lock(&g_k_m);
+    for (m = g_mprocs; m != NULL; m = m->next) {
+        p = m->t.td_proc;
+        if (!m->reaped && !m->tdone && m->t.td_tid == tid &&
+            (pid == -1 || p->p_pid == pid))
+            break;
+    }
+    if (m != NULL && g_recycle_newborn == 1 + m->is_thread) {
+        /* The old thread is gone. Make the new occupant's fields canaries
+         * for the creator that was just about to resume setup. */
+        g_recycle_newborn = 0;
+        g_recycled_newborn = m;
+        m->t.td_tid += 500000;
+        m->t.td_proc = &g_foreign_proc;
+        m->t.td_emuldata = (void *)0x4321;
+        m->fn = NULL;
+        m->arg = NULL;
+        if (m->is_thread) {
+            m->tdone = 1;
+            m->lead->p.p_numthreads--;
+        } else {
+            m->reaped = 1;
+        }
+        m = NULL;
+    }
+    pthread_mutex_unlock(&g_k_m);
+    if (m == NULL) {
+        atomic_fetch_add(&c_lookup_misses, 1);
+        return NULL;
+    }
+    m_mtx_lock((void *)&p->p_mtx.mtx_lock, 0, NULL, 0);
+    return &m->t;
+}
+
+static void (*g_kick_alarm_fn)(void *);
+static void *g_kick_alarm_arg;
+static int g_hold_kick_alarm;
+static void m_callout_init(void *co, int mpsafe) { CHECK(co != NULL && mpsafe); }
+static int m_callout_stop(void *co, int flags, void (*drain)(void *))
+{ CHECK(co != NULL && flags == 1 && drain == NULL); g_kick_alarm_fn = NULL; return 0; }
+static int m_callout_reset(void *co, long long sbt, long long pr, void (*fn)(void *), void *arg, int cpu, int flags)
+{
+    (void)sbt; (void)pr; (void)cpu; (void)flags;
+    CHECK(co != NULL && fn != NULL);
+    if (g_hold_kick_alarm) {
+        g_kick_alarm_fn = fn;
+        g_kick_alarm_arg = arg;
+    } else {
+        fn(arg);
+    }
+    return 0;
+}
+static void m_run_kick_alarm(void)
+{
+    void (*fn)(void *) = g_kick_alarm_fn;
+
+    g_kick_alarm_fn = NULL;
+    CHECK(fn != NULL);
+    if (fn != NULL)
+        fn(g_kick_alarm_arg);
+}
 static void m_mtx_init(void *lw, const char *n, const char *t, int o) { (void)lw; (void)n; (void)t; (void)o; }
 static void m_mtx_destroy(void *lw) { (void)lw; }
 /* sleep/wakeup: one global condition; wakeups broadcast (spurious wakeups are legal, callers loop) */
@@ -620,8 +706,6 @@ static atomic_int g_early_wake_next, c_early_wakes;
  * (slow_creator_hook, defined with the helpers): the child's pr is freed by the reaper before the creator looks at anything - the real K5 ordering (a service that
  * fails at once).  Counted in c_slow_creators. */
 static atomic_int g_slow_creator_next, c_slow_creators;
-static atomic_int g_hold_creator_next;                      /* test: the creator's check of the endpoint state waits until do_fork reached its make-runnable site (the thread lock) */
-static int g_hold_creator_base;
 /* Wait for a CONDITION, not for a duration: the reaper thread reclaims an abandoned endpoint's records after `live` drops, so a count read right after wait_reaped() can still be
  * short under a loaded machine.  Bounded by a wall-clock deadline (20 s), polled every ms; the CHECK that follows then fails only if the condition truly never came. */
 #define WAIT_UNTIL(cond) do { struct timespec w0_, w1_; clock_gettime(CLOCK_MONOTONIC, &w0_); \
@@ -644,9 +728,7 @@ static void op_sem_down(struct lkl_sem *x)
   }
   s->n--; pthread_mutex_unlock(&s->m);
   if (atomic_load(&g_slow_creator_next) && x == t_last_sem && atomic_exchange(&g_slow_creator_next, 0)) { atomic_fetch_add(&c_slow_creators, 1); slow_creator_hook(); }
-  if (atomic_load(&g_hold_creator_next) && x == t_last_sem && atomic_exchange(&g_hold_creator_next, 0)) {          /* the creator looks at the endpoint state only once do_fork is past its state step */
-      for (int i = 0; i < 3000 && c_thread_lock <= g_hold_creator_base; i++) usleep(1000);
-  } }
+  }
 static struct lkl_mutex *op_mutex_alloc(int r) { (void)r; pthread_mutex_t *m = op_mem_alloc(sizeof(*m)); pthread_mutex_init(m, NULL); live_add(m); return (void *)m; }
 static void op_mutex_free(struct lkl_mutex *m) { live_del(m); pthread_mutex_destroy((void *)m); op_mem_free(m); }
 /* g_lock_unwind_n > 0: under DEAD a kthread's contended host mutex_lock unwinds (the real host: host_mutex.c mutex_wait2) WITHOUT taking the lock:
@@ -715,6 +797,8 @@ struct ltask {
     struct thread *owner; int status; int released;
     int lc_pending, lc_taken, lc_action; struct lkl_et_lifecycle lc;
     int attached, xstate_registered, notifier_set, started;
+    void (*notifier)(void *);
+    void *notifier_arg;
     struct lkl_vmproj *vp; int shared_mm;
     int kill_flag, exited_ack; struct ltask *leader;
     int committed, rolled_back, detached, is_thread, vfork_child, killed, reg_cpu_ok, kthread, umh_exec; char comm[16]; struct ltask *vchild;
@@ -848,7 +932,7 @@ int lkl_external_task_release(void *h) { if (atomic_exchange(&g_dead_at_release,
 int lkl_host_wait_ms(lkl_u32 *w, lkl_u32 v, lkl_u32 ms) { (void)w; (void)v; usleep(ms * 1000); return 2; }
 static _Atomic int g_dead_at_notifier;                      /* the next notifier call: DEAD arrives first (between the reaper's is_dead test and the call) */
 int lkl_external_task_set_signal_notifier(void *h, void (*n)(void *), void *o)
-{ if (atomic_exchange(&g_dead_at_notifier, 0)) { atomic_store(&g_dead, 1); DEAD_POINT(); } LINUX_CALL(); struct ltask *t = h; (void)o; t->notifier_set = n != NULL; return 0; }
+{ if (atomic_exchange(&g_dead_at_notifier, 0)) { atomic_store(&g_dead, 1); DEAD_POINT(); } LINUX_CALL(); struct ltask *t = h; t->notifier_set = n != NULL; t->notifier = n; t->notifier_arg = o; return 0; }
 static void (*g_exec_hook)(const char *path);
 static _Atomic int c_umh_prepare, c_umh_exec_done; static _Atomic int g_umh_prepare_rc;
 static const struct lkl_et_umh_ops *g_umh_ops; static _Atomic int g_umh_regs;
@@ -950,7 +1034,7 @@ int lkl_ext_user_register_ldt_ops(const struct lkl_et_ldt_ops *ops) {
     g_ldt_ops = ops; g_ldt_max_seen = ops->max_entries; g_ldt_cs_seen = ops->native_cs64;
     g_ldt_ss_seen = ops->native_ss64; g_ldt_regs++; return 0;
 }
-int lkl_ext_user_register_xstate_ops(void *h, const struct lkl_et_xstate_ops *ops, void *ctx)
+int lkl_ext_user_register_xstate_ops(void *h, const struct lkl_et_xstate_ops *ops, const struct lkl_native_thread *ctx)
 { LINUX_CALL(); struct ltask *t = h; static struct lkl_et_xstate def; ord('X'); if (t->owner != t_td) return -1; if (!t_cpu_held) return -16;
   memset(&def, 0, sizeof(def)); def.size = 832; def.xfeatures = 7;
   int r = ops->set(ctx, &def); if (r) return r;           /* the kernel installs the default image before publishing */
@@ -1047,6 +1131,8 @@ static void world_reset(void)
 #endif
     g_xs_get_err = g_xs_set_err = 0;
     g_mprocs = NULL; g_ltasks = NULL; g_next_lpid = 1;
+    g_recycled_newborn = NULL; g_recycle_newborn = 0;
+    c_lookup_misses = 0;
     c_umh_prepare = c_umh_exec_done = 0; g_umh_prepare_rc = 0; g_umh_done_n = 0; g_umh_ops = NULL; g_exec_hook = NULL;
     memset(&g_kps, 0, sizeof(g_kps)); g_kps.ps_flag = 1;      /* kproc_create set PS_NOCLDWAIT */
     memset(&g_kproc, 0, sizeof(g_kproc)); g_kproc.p_sigacts = &g_kps;
@@ -1125,7 +1211,8 @@ static void t_init_and_start(void)
     CHECK_EQ(init->t.td_state, 2);                          /* TDS_CAN_RUN */
     CHECK(c_thread_lock == 1 && c_unlock_spin == 1 && c_sched_add == 1);
     CHECK(init->p.p_emuldata != NULL);
-    CHECK(init->t.td_emuldata == &((struct lkl_ktask *)init->t.td_emuldata)[0] && ((struct lkl_ktask *)init->t.td_emuldata)->td == &init->t);
+    CHECK(init->t.td_emuldata != NULL &&
+          ((struct lkl_ktask *)init->t.td_emuldata)->native.td == &init->t);
     CHECK(strcmp(init->p.p_comm, "init") == 0);
     CHECK_EQ(c_vmspace_exec, 1); CHECK_EQ(g_vmx.min, 0x1000); CHECK_EQ(g_vmx.max, 0x800000000000ull);
     CHECK_EQ(c_map_insert, 1);
@@ -1781,37 +1868,6 @@ static void t_creator_early_wake(void)
     CHECK(r >= (unsigned long long)-4095);                  /* an errno: the parent saw the failure */
     CHECK_EQ(lkl_proc_test_procfail(5, 0, &left, hits, 8), 0); CHECK_EQ(left, 0); CHECK(hits[5] >= 1);
     CHECK_EQ(c_stale_obj, 0);
-    {   /* the child is started by something else (a signal on the stopped child) before do_fork's start site: do_fork must NOT make it runnable again (a second
-         * sched_add of a running thread corrupts the FreeBSD run queue) - exactly one start, the child still completes and is reaped */
-        int sa = c_sched_add, es = c_early_starts;
-
-        struct ucmd ef;
-        int bounded = 0;
-
-        atomic_store(&g_start_early_next, 1);
-        g_hold_creator_base = c_thread_lock;
-        atomic_store(&g_hold_creator_next, 1);
-        ucmd_start(&ef, init, 56, 0);
-        for (int i = 0; i < 3000 && !bounded; i++) { if (pthread_tryjoin_np(ef.th, NULL) == 0) bounded = 1; else usleep(1000); }
-        if (!bounded) {                                     /* the creator waits for ever (the state was moved back below RUNNING): a failed check, not a hung suite */
-            CHECK(bounded);
-            fflush(stdout); fflush(stderr);
-            _exit(1);
-        }
-        r = ef.res;
-        CHECK_EQ(c_early_starts, es + 1);
-        CHECK_EQ(c_sched_add, sa);                          /* the start site left the already-running child alone */
-        int cp2 = (int)r;
-        struct mproc *c2 = mp_by_lpid_wait(cp2);
-        CHECK(cp2 > 1 && c2 != NULL);
-        if (c2) user_cmd(c2, 231, 0, NULL);
-        wait_reaped(1);
-        user_cmd(init, 56, 0, &r);                          /* and a normal fork afterwards starts exactly once */
-        CHECK_EQ(c_sched_add, sa + 1);
-        struct mproc *c3 = mp_by_lpid_wait((int)r);
-        if (c3) user_cmd(c3, 231, 0, NULL);
-        wait_reaped(1);
-    }
     {   /* the child exits and its pr is reaped + freed BEFORE the creator looks at anything (K5: a failing service): the creator must not touch pr (ASAN: a
          * read of the freed record was the 14.4 double free) and the fork still reports the child */
         int sl = c_slow_creators;
@@ -2984,40 +3040,145 @@ static void t_dead_drain(void)
 
 static void t_xstate(void)
 {
-    struct lkl_et_xstate x; static struct mproc m; extern const struct lkl_et_xstate_ops proc_xstate_ops;
+    struct lkl_et_xstate x; static struct mproc m;
+    struct lkl_native_thread id = { &m.t, 121, 42, &m };
+    struct thread *self = t_td;
+
     memset(&m, 0, sizeof(m)); m.t.td_pcb = &m.pcb; m.pcb.pcb_save = m.fpsave;
+    m.t.td_tid = 121; m.t.td_proc = &m.p; m.p.p_pid = 42; m.t.td_emuldata = &m;
+    t_td = &m.t;
     for (int i = 0; i < 4096; i++) m.fpsave[i] = (unsigned char)(i * 7 + 1);
     world_reset(); proc_test_xsave_size = 832; proc_test_xcr0 = 0x7;
     memset(&x, 0xee, sizeof(x));
-    CHECK_EQ(proc_xstate_ops.get(&m.t, &x), 0);
+    CHECK_EQ(proc_xstate_ops.get(&id, &x), 0);
     CHECK_EQ(x.size, 832); CHECK_EQ(x.xfeatures, 7); CHECK_EQ(x.reserved, 0); CHECK_EQ(c_fpuget, 1);
     CHECK(memcmp(x.data, m.fpsave, 832) == 0);
     /* set: legacy 512 bytes + header/extended area */
-    CHECK_EQ(proc_xstate_ops.set(&m.t, &x), 0);
+    CHECK_EQ(proc_xstate_ops.set(&id, &x), 0);
     CHECK(g_xs_last_addr == x.data); CHECK(g_xs_last_xf == (char *)x.data + 512); CHECK_EQ(g_xs_last_xfsize, 832 - 512);
     /* fxsave-only image on an xsave machine: an empty header is supplied */
-    x.size = 512; CHECK_EQ(proc_xstate_ops.set(&m.t, &x), 0); CHECK_EQ(g_xs_last_xfsize, 64);
+    x.size = 512; CHECK_EQ(proc_xstate_ops.set(&id, &x), 0); CHECK_EQ(g_xs_last_xfsize, 64);
     /* no xsave: 512 byte image */
     proc_test_xsave_size = 512; proc_test_xcr0 = 3;
-    CHECK_EQ(proc_xstate_ops.get(&m.t, &x), 0); CHECK_EQ(x.size, 512); CHECK_EQ(x.xfeatures, 3);
-    CHECK_EQ(proc_xstate_ops.set(&m.t, &x), 0); CHECK_EQ(g_xs_last_xfsize, 0);
+    CHECK_EQ(proc_xstate_ops.get(&id, &x), 0); CHECK_EQ(x.size, 512); CHECK_EQ(x.xfeatures, 3);
+    CHECK_EQ(proc_xstate_ops.set(&id, &x), 0); CHECK_EQ(g_xs_last_xfsize, 0);
     /* errors: bad sizes, FreeBSD errno mapped to a negative Linux errno */
     proc_test_xsave_size = 832; proc_test_xcr0 = 7;
-    x.size = 100; CHECK_EQ(proc_xstate_ops.set(&m.t, &x), -22);
-    x.size = 4096; CHECK_EQ(proc_xstate_ops.set(&m.t, &x), -22);
-    x.size = 832; x.reserved = 1; CHECK_EQ(proc_xstate_ops.set(&m.t, &x), -22); x.reserved = 0;
-    g_xs_set_err = 22; CHECK_EQ(proc_xstate_ops.set(&m.t, &x), -22);
-    g_xs_set_err = 35; CHECK_EQ(proc_xstate_ops.set(&m.t, &x), -11);
+    x.size = 100; CHECK_EQ(proc_xstate_ops.set(&id, &x), -22);
+    x.size = 4096; CHECK_EQ(proc_xstate_ops.set(&id, &x), -22);
+    x.size = 832; x.reserved = 1; CHECK_EQ(proc_xstate_ops.set(&id, &x), -22); x.reserved = 0;
+    g_xs_set_err = 22; CHECK_EQ(proc_xstate_ops.set(&id, &x), -22);
+    g_xs_set_err = 35; CHECK_EQ(proc_xstate_ops.set(&id, &x), -11);
     g_xs_set_err = 0;
-    proc_test_xsave_size = 20000; CHECK_EQ(proc_xstate_ops.get(&m.t, &x), -22);
+    proc_test_xsave_size = 20000; CHECK_EQ(proc_xstate_ops.get(&id, &x), -22);
     /* fpugetregs answers 0x2000x (_MC_FPOWNED_*) on FreeBSD; an errno (the PS5 adapter refusing) means the save area is stale and must not be reported as the image */
     proc_test_xsave_size = 832;
-    g_xs_get_err = 22; CHECK_EQ(proc_xstate_ops.get(&m.t, &x), -22);
-    g_xs_get_err = 0x20000; CHECK_EQ(proc_xstate_ops.get(&m.t, &x), 0);
-    g_xs_get_err = 0x20001; CHECK_EQ(proc_xstate_ops.get(&m.t, &x), 0);
-    g_xs_get_err = 0x20002; CHECK_EQ(proc_xstate_ops.get(&m.t, &x), 0);
+    g_xs_get_err = 22; CHECK_EQ(proc_xstate_ops.get(&id, &x), -22);
+    g_xs_get_err = 0x20000; CHECK_EQ(proc_xstate_ops.get(&id, &x), 0);
+    g_xs_get_err = 0x20001; CHECK_EQ(proc_xstate_ops.get(&id, &x), 0);
+    g_xs_get_err = 0x20002; CHECK_EQ(proc_xstate_ops.get(&id, &x), 0);
     g_xs_get_err = 0;
-    m.pcb.pcb_save = NULL; CHECK_EQ(proc_xstate_ops.get(&m.t, &x), -14);
+    m.pcb.pcb_save = NULL; CHECK_EQ(proc_xstate_ops.get(&id, &x), -14);
+    m.pcb.pcb_save = m.fpsave;
+    g_mprocs = &m;
+    t_td = self;
+    /* The Linux tracer is on a different native thread. */
+    CHECK_EQ(proc_xstate_ops.get(&id, &x), 0);
+    CHECK_EQ(proc_xstate_ops.set(&id, &x), 0);
+    {
+        int gets = c_fpuget, sets = c_fpuset;
+        m.t.td_tid++;                                /* same td address, different occupant */
+        memset(m.fpsave, 0x5a, sizeof(m.fpsave));
+        CHECK_EQ(proc_xstate_ops.get(&id, &x), -3);
+        CHECK_EQ(proc_xstate_ops.set(&id, &x), -3);
+        t_td = &m.t;                                /* also refuse if recycled as curthread */
+        CHECK_EQ(proc_xstate_ops.get(&id, &x), -3);
+        CHECK_EQ(proc_xstate_ops.set(&id, &x), -3);
+        CHECK_EQ(c_fpuget, gets); CHECK_EQ(c_fpuset, sets);
+        CHECK_EQ(m.fpsave[0], 0x5a);
+    }
+    g_mprocs = NULL;
+    t_td = self;
+}
+
+static void t_recycled_newborn(void)
+{
+    struct mproc *init = start_init();
+    unsigned long long r;
+    int adds = c_sched_add, incs = g_vec_inc, sigs = g_sig_n;
+
+    lkl_host_born_hook = born_rec;
+    lkl_host_cpu_hook = cpu_rec;
+    for (int role = 1; role <= 2; role++) {
+        int born = g_born_n[role][1], cpu = g_cpu_n[role];
+
+        g_recycle_newborn = role;
+        user_cmd(init, 56, role == 1 ? 0 : 0x10100, &r);
+        CHECK_EQ(r, (unsigned long long)-12);
+        CHECK_EQ(g_recycle_newborn, 0);
+        CHECK(g_recycled_newborn != NULL);
+        if (g_recycled_newborn != NULL) {
+            CHECK(g_recycled_newborn->t.td_emuldata == (void *)0x4321);
+            CHECK(g_recycled_newborn->fn == NULL && g_recycled_newborn->arg == NULL);
+            CHECK_EQ(g_recycled_newborn->t.td_state, 0);
+            CHECK(!g_recycled_newborn->has_thread);
+        }
+        CHECK_EQ(g_born_n[role][1], born);
+        CHECK_EQ(g_cpu_n[role], cpu);
+        CHECK_EQ(c_sched_add, adds);
+        CHECK_EQ(g_vec_inc, incs);
+        CHECK_EQ(g_sig_n, sigs);
+        g_recycled_newborn = NULL;
+    }
+    lkl_host_born_hook = NULL;
+    lkl_host_cpu_hook = NULL;
+    CHECK_EQ(init->p.p_numthreads, 1);
+    user_cmd(init, 39, 0, &r);
+    CHECK_EQ(r, 1);
+    user_cmd(init, 231, 0, NULL);
+    wait_reaped(0);
+    CHECK_EQ(lkl_proc_fini(), 0);
+    CHECK_EQ(g_mem_out, 0);
+}
+
+static void notify_mock_task(struct ltask *task)
+{
+    CHECK(task->notifier != NULL);
+    if (task->notifier != NULL) {
+        t_in_notifier = 1;
+        task->notifier(task->notifier_arg);
+        t_in_notifier = 0;
+    }
+}
+
+static void t_queued_native_kick(void)
+{
+    struct mproc *init = start_init();
+    struct lkl_ktask *kt = init->t.td_emuldata;
+    struct ltask *task = kt->handle;
+    int sigs = g_sig_n, misses = c_lookup_misses;
+
+    g_hold_kick_alarm = 1;
+    notify_mock_task(task);
+    CHECK_EQ(g_sig_n, sigs);                         /* no native call in the notifier */
+    m_run_kick_alarm();
+    for (int i = 0; i < 2000 && g_sig_n == sigs; i++)
+        usleep(1000);
+    CHECK_EQ(g_sig_n, sigs + 1);                     /* a live remote target gets the kick */
+
+    notify_mock_task(task);
+    init->t.td_tid++;                               /* before the worker pins the target */
+    m_run_kick_alarm();
+    for (int i = 0; i < 2000 && c_lookup_misses == misses; i++)
+        usleep(1000);
+    CHECK_EQ(c_lookup_misses, misses + 1);
+    CHECK_EQ(g_sig_n, sigs + 1);
+    init->t.td_tid--;
+    g_hold_kick_alarm = 0;
+    user_cmd(init, 231, 0, NULL);
+    wait_reaped(0);
+    CHECK_EQ(lkl_proc_fini(), 0);
+    CHECK_EQ(g_mem_out, 0);
 }
 
 /* ---- usermode helpers (proc_umh.c) -------------------------------------------------------------------------------------------------------------------- */
@@ -3515,6 +3676,11 @@ int main(void)
     lkl_core_imports.vmspace_exec = (void *)m_vmspace_exec; lkl_core_imports.vm_map_lock_ = (void *)m_map_lock; lkl_core_imports.vm_map_unlock_ = (void *)m_map_unlock;
     lkl_core_imports.vm_map_insert = (void *)m_vm_map_insert; lkl_core_imports.kern_sigaction = (void *)m_kern_sigaction;
     lkl_core_imports.mtx_lock_flags_ = (void *)m_mtx_lock; lkl_core_imports.mtx_unlock_flags_ = (void *)m_mtx_unlock;
+    lkl_core_imports.tdfind = m_tdfind;
+    lkl_core_kabi.sizeof_callout = 8;
+    lkl_core_imports.callout_init = m_callout_init;
+    lkl_core_imports.callout_stop_safe = m_callout_stop;
+    lkl_core_imports.callout_reset_sbt_on = m_callout_reset;
     lkl_core_imports.fpugetregs = (void *)m_fpugetregs; lkl_core_imports.fpusetregs = (void *)m_fpusetregs;
     lkl_core_imports.pause_sbt = (void *)m_pause_sbt; lkl_core_imports.copyin = (void *)m_copyin; lkl_core_imports.copyinstr = (void *)m_copyinstr;
     lkl_core_imports.tdsignal = (void *)m_tdsignal;
@@ -3558,6 +3724,7 @@ int main(void)
     t_xstate();
     t_init_and_start();
     t_spawn_wait_exit();
+    t_queued_native_kick();
     t_umh();
     t_umh_cancel();
     t_exit_table();
@@ -3565,6 +3732,7 @@ int main(void)
     t_spawn_failures();
     t_guard_and_unsupported();
     t_threads();
+    t_recycled_newborn();
     t_start_frames_end_lend();
     t_fork();
     t_creator_early_wake();

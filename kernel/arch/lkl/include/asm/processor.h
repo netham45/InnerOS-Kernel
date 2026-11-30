@@ -74,7 +74,7 @@ struct thread_struct {
 	struct pt_regs regs;
 	struct lkl_ext_user_xstate xstate;
 	struct lkl_ext_user_xstate_ops xstate_ops;
-	void *xstate_ctx;
+	struct lkl_native_thread xstate_ctx;
 	int xstate_error;
 	u64 fs_base;
 	u64 gs_base;

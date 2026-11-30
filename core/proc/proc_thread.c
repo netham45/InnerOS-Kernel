@@ -35,6 +35,7 @@ bsd_thread_create(void *td, struct lkl_endpoint *ep)
     const struct lkl_kabi *k = VK;
     void *p = TD_PROC(td);
     void *newtd = NULL;
+    void *pinned;
     unsigned long long born = 0;
     int err;
     u32 i;
@@ -66,13 +67,12 @@ bsd_thread_create(void *td, struct lkl_endpoint *ep)
     VI->cpu_copy_thread(newtd, td);
     /* First run: lkl_thread_start(ep, frame), then userret (same trampoline contract as a fork child). */
     VI->cpu_fork_kthread_handler(newtd, (void (*)(void *))(void *)lkl_thread_start, ep);
+    lkl_vec_ktask_set_native(&ep->kt, newtd, p);
     FLDPTR(newtd, k->thread_td_emuldata) = &ep->kt;
-    ep->td = newtd;
-    ep->kt.td = newtd;
+    ep->bsd_tid = ep->kt.native.tid;
 
     proc_lock();
     ep->pr->nthreads++;
-    proc_unlock();
 
     proc_plock(p);
     FLD32(p, k->proc_p_flag) |= k->k_P_HADTHREADS;
@@ -90,21 +90,30 @@ bsd_thread_create(void *td, struct lkl_endpoint *ep)
     VI->mtx_unlock_spin_flags_(proc_td_lockword(td), 0, "lkl", 0);
     proc_punlock(p);
     VI->tidhash_add(newtd);
-    if (lkl_host_born_hook != NULL)
-        (void)lkl_host_born_hook(LKL_BORN_THREAD, td, newtd, born);     /* ... and after the scheduler was told */
-    if (lkl_host_cpu_hook != NULL)
-        (void)lkl_host_cpu_hook(LKL_CPU_ROLE_THREAD, newtd, NULL);      /* PS5 Game policy verifies the clone inherited its creator's cpuset */
-
+    /* The native thread is now findable. Do not use the cached address
+     * after dropping PROC_LOCK until tdfind has pinned the same identity.
+     * g.lock excludes HALT's traversal across link, hash and enqueue. */
+    pinned = vec_native_lock(&ep->kt.native);
+    if (pinned != p) {
+        if (pinned != NULL)
+            proc_punlock(pinned);
+        ep->pr->nthreads--;
+        proc_unlock();
+        return proc_start_failed(PS_START_DEAD, LKL_ENXIO);
+    }
+    ep->td = newtd;
     VI->thread_lock_flags_(newtd, 0, "lkl", 0);
-    if (FLD32(newtd, k->thread_td_state) == 0) {            /* the one start site: still the TDS_INACTIVE thread we linked; anything else was started by someone else and a second sched_add would corrupt the run queue */
+    if (FLD32(newtd, k->thread_td_state) == 0) {
+        if (lkl_host_born_hook != NULL)
+            (void)lkl_host_born_hook(LKL_BORN_THREAD, td, newtd, born);
+        if (lkl_host_cpu_hook != NULL)
+            (void)lkl_host_cpu_hook(LKL_CPU_ROLE_THREAD, newtd, NULL);
         FLD32(newtd, k->thread_td_state) = k->k_TDS_CAN_RUN;
         VI->sched_add(newtd, P_SRQ_BORING | (int)k->k_SRQ_HOLDTD);
-    } else {
-        static const char m[] = "core: new thread already past INACTIVE at its start site\n";
-
-        lkl_host_log_write(m, (int)sizeof(m) - 1);
     }
     VI->mtx_unlock_spin_flags_(proc_td_lockword(newtd), 0, "lkl", 0);
+    proc_punlock(p);
+    proc_unlock();
     return 0;
 }
 
@@ -163,7 +172,7 @@ thread_body(void *arg)
         proc_step_note(PS_FRAME, r->err);
         return;
     }
-    r->err = proc_publish(r->ep, r->td, r->ep->pr->vp, &r->bound);
+    r->err = proc_publish(r->ep, r->ep->pr->vp, &r->bound);
 }
 
 void
@@ -176,7 +185,6 @@ lkl_thread_start(void *arg, void *frame)
     int bound, err;
 
     (void)frame;
-    ep->bsd_tid = FLD32(td, VK->thread_td_tid);
     run.ep = ep; run.td = td; run.bound = 0; run.err = 0;
 #ifdef LKL_SMP
     if (lkl_host_endpoint_current(&ep->kt.current) != 0)

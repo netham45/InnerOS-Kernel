@@ -202,6 +202,9 @@ void ps5_tables_build(const struct ps5_bases *b, struct lkl_kimports *imp, struc
         U64(imp->f) = raw_to_va(b, #sp[0], off);
     PS5_BOUND_KIMPORTS(X)
 #undef X
+    /* 10.60 tdfind: the TID hash lookup returns with the matching process's
+     * +0x148 mutex held (see the tidhash_add survey's find-after-add proof). */
+    U64(imp->tdfind) = raw_to_va(b, 'T', 0xb8a5a0ull);
     /* ADAPTED: the raw entries the thunks wrap, then the thunks themselves. */
     raw_kmem_malloc = b->text + 0x52a940ull;
     raw_free = b->text + 0xc04cf0ull;

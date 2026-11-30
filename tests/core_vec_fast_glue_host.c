@@ -233,7 +233,6 @@ static void world_reset(void)
     W.proc = calloc(1, sizeof(struct proc));
     W.td->td_proc = W.proc;
     W.kt = calloc(1, sizeof(struct lkl_ktask));
-    W.kt->td = W.td;
     W.kt->handle = (void *)0x1000;
     lkl_vec_fast_enable();
     sane_canon();

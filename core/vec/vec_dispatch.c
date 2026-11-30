@@ -300,7 +300,10 @@ vec_frame_entry(void *arg)
                                                          * (lkl_thread_cap) must stay below that; each endpoint costs ~150 KiB of wired memory (128 KiB LKL stack + kernel stack), which bounds it first */
 #define KT_PROBES 128u
 #define KT_TOMB   ((struct lkl_ktask *)1)
-static struct lkl_ktask *kt_table[KT_SLOTS];            /* lock-free: CAS insert/remove, atomic reads */
+static struct kt_slot {
+    struct lkl_ktask *kt;
+    u32 tid;
+} kt_table[KT_SLOTS];                                   /* pointer and published TID, read atomically */
 
 static unsigned
 kt_hash(const struct lkl_ktask *kt)
@@ -317,7 +320,7 @@ lkl_vec_ktask_register(struct lkl_ktask *kt)
         return -1;
     h = kt_hash(kt);
     for (i = 0; i < KT_PROBES; i++) {
-        struct lkl_ktask **slot = &kt_table[(h + i) & (KT_SLOTS - 1u)];
+        struct lkl_ktask **slot = &kt_table[(h + i) & (KT_SLOTS - 1u)].kt;
         struct lkl_ktask *cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
 
         if (cur == kt)
@@ -329,65 +332,75 @@ lkl_vec_ktask_register(struct lkl_ktask *kt)
     return -1;
 }
 
-void
-lkl_vec_ktask_unregister(struct lkl_ktask *kt)
-{
-    unsigned i, h;
-
-    if (kt == NULL)
-        return;
-    h = kt_hash(kt);
-    for (i = 0; i < KT_PROBES; i++) {
-        struct lkl_ktask **slot = &kt_table[(h + i) & (KT_SLOTS - 1u)];
-        struct lkl_ktask *cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
-
-        if (cur == NULL)
-            return;
-        if (cur == kt) {
-            (void)__atomic_compare_exchange_n(slot, &cur, KT_TOMB, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-            return;
-        }
-    }
-}
-
-static int
-kt_registered(const struct lkl_ktask *kt)
+static struct kt_slot *
+kt_find(const struct lkl_ktask *kt)
 {
     unsigned i, h = kt_hash(kt);
 
     for (i = 0; i < KT_PROBES; i++) {
-        struct lkl_ktask *cur = __atomic_load_n(&kt_table[(h + i) & (KT_SLOTS - 1u)], __ATOMIC_ACQUIRE);
+        struct kt_slot *slot = &kt_table[(h + i) & (KT_SLOTS - 1u)];
+        struct lkl_ktask *cur = __atomic_load_n(&slot->kt, __ATOMIC_ACQUIRE);
 
         if (cur == NULL)
-            return 0;
+            return NULL;
         if (cur == kt)
-            return 1;
+            return slot;
     }
-    return 0;
+    return NULL;
+}
+
+void
+lkl_vec_ktask_set_native(struct lkl_ktask *kt, void *td, void *proc)
+{
+    struct kt_slot *slot = kt_find(kt);
+
+    kt->native.td = td;
+    kt->native.tid = FLD32(td, VK->thread_td_tid);
+    kt->native.pid = (s32)FLD32(proc, VK->proc_p_pid);
+    kt->native.cookie = kt;
+    if (slot != NULL)
+        __atomic_store_n(&slot->tid, kt->native.tid, __ATOMIC_RELEASE);
+}
+
+void
+lkl_vec_ktask_unregister(struct lkl_ktask *kt)
+{
+    struct kt_slot *slot = kt == NULL ? NULL : kt_find(kt);
+
+    if (slot != NULL) {
+        __atomic_store_n(&slot->tid, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&slot->kt, KT_TOMB, __ATOMIC_RELEASE);
+    }
 }
 
 struct lkl_ktask *
 vec_ktask_of(void *td)
 {
     struct lkl_ktask *kt;
+    struct kt_slot *slot;
+    u32 tid;
 
     if (td == NULL)
         return NULL;
     kt = (struct lkl_ktask *)FLDPTR(td, VK->thread_td_emuldata);
-    if (kt == NULL || kt == KT_TOMB || !kt_registered(kt))
-        return NULL;                                    /* stale / foreign pointer: never dereferenced */
-    return kt->td == td ? kt : NULL;
+    if (kt == NULL || kt == KT_TOMB || (slot = kt_find(kt)) == NULL)
+        return NULL;
+    tid = FLD32(td, VK->thread_td_tid);
+    if (tid == 0 || __atomic_load_n(&slot->tid, __ATOMIC_ACQUIRE) != tid ||
+        __atomic_load_n(&slot->kt, __ATOMIC_ACQUIRE) != kt)
+        return NULL;                                   /* do not dereference a stale endpoint */
+    return kt->native.td == td ? kt : NULL;
 }
 
 void
 lkl_vec_pri_end(struct lkl_ktask *kt)
 {
-#if LKL_TARGET_SMP_PRI_RESCUE
-    if (kt != NULL && lkl_host_pri_hook != NULL)
-#else
-    if (kt != NULL && lkl_host_pri_hook != NULL && __atomic_load_n(&kt->pri_slept, __ATOMIC_RELAXED))
+    if (kt != NULL && lkl_host_pri_hook != NULL &&
+#if !LKL_TARGET_SMP_PRI_RESCUE
+        __atomic_load_n(&kt->pri_slept, __ATOMIC_RELAXED) &&
 #endif
-        (void)lkl_host_pri_hook(kt->td, LKL_PRI_ROLE_LEAVE);
+        vec_native_is_self(&kt->native, vec_curthread()))
+        (void)lkl_host_pri_hook(kt->native.td, LKL_PRI_ROLE_LEAVE);
 }
 
 int
@@ -421,17 +434,20 @@ leave_dead(void *td)
 }
 
 static void
-vec_send_kick(void *td)
+vec_send_kick(const struct lkl_native_thread *id)
 {
-    void *proc = TD_PROC(td);
+    void *proc, *self = vec_curthread();
 
-    /* tdsignal -> tdsendsignal asserts PROC_LOCK(p); it also needs the thread to stay valid: the notifier is cleared
-     * (under the Linux CPU lease the kick runs under) before the thread is torn down. */
-    VI->mtx_lock_flags_(vec_proc_lock(proc), 0, "lkl", 0);
-    /* tdsendsignal must not see an exiting process (P_WEXIT); the Linux task of a process FreeBSD is killing is driven
-     * to exit by the orphan adopter, nobody needs this kick. */
+    if (vec_native_is_self(id, self)) {
+        proc = TD_PROC(self);
+        VI->mtx_lock_flags_(vec_proc_lock(proc), 0, "lkl", 0);
+    } else {
+        proc = vec_native_lock(id);
+        if (proc == NULL)
+            return;
+    }
     if ((FLD32(proc, VK->proc_p_flag) & VEC_BSD_P_WEXIT) == 0)
-        VI->tdsignal(td, (int)VK->k_LKL_KICK_SIG);
+        VI->tdsignal(id->td, (int)VK->k_LKL_KICK_SIG);
     VI->mtx_unlock_flags_(vec_proc_lock(proc), 0, "lkl", 0);
 }
 
@@ -729,7 +745,7 @@ vec_handle(void *td, struct lkl_ktask *kt, struct vec_call *c)
     /* A Linux signal wake that arrived while Linux was running this task could not be signalled (a pending BSD signal
      * would spin the PCATCH sleeps of the frame): make it pending now, the user boundary delivers it. */
     if (__atomic_exchange_n(&kt->kick_pending, 0, __ATOMIC_SEQ_CST))
-        vec_send_kick(td);
+        vec_send_kick(&kt->native);
     if (r == LKL_HOST_ENTRY_DEAD) {
         leave_dead(td);
         return 1;
@@ -963,25 +979,26 @@ lkl_dispatch(void *td, void *uap)
     return LKL_VEC_EJUSTRETURN;
 }
 
-void
-lkl_vec_kick(struct lkl_ktask *kt)
+int
+lkl_vec_kick_defer(struct lkl_ktask *kt)
 {
-    if (kt == NULL || kt->td == NULL)
-        return;
-    /* Dekker with vec_handle: publish the wake, then look at in_entry; the frame end clears in_entry, then looks at the
-     * wake.  One of the two always sends the signal. */
+    if (kt == NULL || kt->native.tid == 0)
+        return 0;
+    /* Dekker with vec_handle: a frame about to return clears in_entry
+     * before testing kick_pending. One side always observes the other. */
     __atomic_store_n(&kt->kick_pending, 1, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&kt->in_entry, __ATOMIC_SEQ_CST)) {
         VEC_STAT(kicks_deferred);
-        return;
+        return 0;
     }
-    vec_send_kick(kt->td);
+    return 1;
 }
 
 void
-lkl_vec_kick_notifier(void *opaque)
+lkl_vec_kick(struct lkl_ktask *kt)
 {
-    lkl_vec_kick((struct lkl_ktask *)opaque);
+    if (lkl_vec_kick_defer(kt))
+        vec_send_kick(&kt->native);
 }
 
 int

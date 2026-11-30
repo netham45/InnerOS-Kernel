@@ -1491,7 +1491,7 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
 #endif
 	/* New tasks must not inherit a different native endpoint's FPU cookie. */
 	memset(&p->thread.xstate_ops, 0, sizeof(p->thread.xstate_ops));
-	p->thread.xstate_ctx = NULL;
+	p->thread.xstate_ctx = (struct lkl_native_thread){};
 	p->thread.xstate_error = 0;
 	p->thread.ext_user_active = false;
 	p->thread.lkl_hostcall = false;
