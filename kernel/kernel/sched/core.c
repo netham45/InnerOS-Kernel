@@ -5789,6 +5789,13 @@ static bool lkl_sched_place_parked(struct task_struct *p, int cpu,
 	struct rq_flags rf;
 	unsigned long flags;
 	bool placed = false;
+	struct {
+		int src_cpu;
+		unsigned int parked, on_rq, on_cpu, migration_disabled;
+		unsigned int state;
+		bool detached;
+	} failure;
+	bool failed_attach = false;
 
 	raw_spin_lock_irqsave(&p->pi_lock, flags);
 retry:
@@ -5803,8 +5810,19 @@ retry:
 	if (!p->thread.ext_user_parked || p->on_rq ||
 	    (!attach && !task_is_running(p)) ||
 	    (src != dst && (task_on_cpu(src, p) || is_migration_disabled(p))) ||
-	    (!attach && !is_cpu_allowed(p, cpu)))
+	    (!attach && !is_cpu_allowed(p, cpu))) {
+		if (unlikely(attach)) {
+			failure.src_cpu = cpu_of(src);
+			failure.parked = READ_ONCE(p->thread.ext_user_parked);
+			failure.on_rq = READ_ONCE(p->on_rq);
+			failure.on_cpu = READ_ONCE(p->on_cpu);
+			failure.migration_disabled = READ_ONCE(p->migration_disabled);
+			failure.state = READ_ONCE(p->__state);
+			failure.detached = lkl_thread_detached_task(cpu) == p;
+			failed_attach = true;
+		}
 		goto out;
+	}
 
 	lkl_sched_unpark(p);
 	if (attach) {
@@ -5830,6 +5848,13 @@ retry:
 out:
 	double_rq_unlock(src, dst);
 	raw_spin_unlock_irqrestore(&p->pi_lock, flags);
+	if (unlikely(failed_attach))
+		pr_emerg("lkl: parked attach rejected pid=%d cpu=%d src=%d parked=%u on_rq=%u on_cpu=%u migration_disabled=%u state=%x detached=%u bound=%u owner=%lx tid=%lx\n",
+			 p->pid, cpu, failure.src_cpu, failure.parked,
+			 failure.on_rq, failure.on_cpu,
+			 failure.migration_disabled, failure.state,
+			 failure.detached, current == p, lkl_cpu_owner(cpu),
+			 (unsigned long)tid);
 	return placed;
 }
 
