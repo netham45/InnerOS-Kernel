@@ -19,6 +19,13 @@ static const volatile ps5_u32 *dmap_pml4_idx;
 static const volatile int *dmap_pdp_idx;
 
 typedef ps5_u64 __attribute__((may_alias)) ps5_u64a;
+static int (*user_copyin)(const void *, void *, unsigned long);
+
+static int ps5_probe_read_user(void *pmap, ps5_u64 va, ps5_u64 *value)
+{
+    (void)pmap;
+    return user_copyin((const void *)(unsigned long)va, value, sizeof(*value));
+}
 
 static void *dmap_live(ps5_u64 pa)
 {
@@ -33,11 +40,14 @@ void ps5_mm_bind(const struct ps5_bases *b, const struct lkl_kimports *imp)
     raw.pmap_remove = (void (*)(void *, ps5_u64, ps5_u64))(b->text + PS5_RAW_PMAP_REMOVE);
     raw.invalidate_4k = (void (*)(void *, ps5_u64))(b->text + PS5_RAW_PMAP_INVALIDATE_4K);
     raw.invalidate_page = (void (*)(void *, ps5_u64))(b->text + PS5_RAW_PMAP_INVALIDATE_PG);
+    raw.invalidate_range = (void (*)(void *, ps5_u64, ps5_u64))(b->text + PS5_RAW_PMAP_INVALIDATE_RANGE);
     raw.pmap_map_pa = (void (*)(void *, ps5_u64, ps5_u64, ps5_u64, ps5_u32, ps5_u32))(b->text + PS5_RAW_PMAP_MAP_PA);
     raw.kernel_pmap = (void *)(b->data + PS5_RAW_KERNEL_PMAP);
     raw.invalidate_cache = (void (*)(void))(b->text + PS5_RAW_PMAP_INVALIDATE_CACHE);
     raw.mtx_lock = (void (*)(void *, int, const char *, int))(*(const ps5_u64a *)&imp->mtx_lock_flags_);
     raw.mtx_unlock = (void (*)(void *, int, const char *, int))(*(const ps5_u64a *)&imp->mtx_unlock_flags_);
+    user_copyin = (int (*)(const void *, void *, unsigned long))(*(const ps5_u64a *)&imp->copyin);
+    raw.read_user = ps5_probe_read_user;
     dmap_pml4_idx = (const volatile ps5_u32 *)(b->data + PS5_RAW_DMAP_IDX_PML4);
     dmap_pdp_idx = (const volatile int *)(b->data + PS5_RAW_DMAP_IDX_PDP);
     raw.dmap = dmap_live;
@@ -81,6 +91,16 @@ int ps5_mm_enter(void *pmap, ps5_u64 va, void *descriptor, ps5_u32 prot, ps5_u32
     }
     MM_ADD(enters, 1);
     return raw.pmap_enter(pmap, va, descriptor, prot, flags, 0) == 0 ? 0 : 12;
+}
+
+int ps5_mm_enter_dark(void *pmap, ps5_u64 va, void *descriptor)
+{
+    if (pmap == 0 || descriptor == 0 || (va & (PS5_GROUP_BYTES - 1)) != 0) {
+        MM_ADD(refused, 1);
+        return 22;
+    }
+    MM_ADD(enters, 1);
+    return raw.pmap_enter(pmap, va, descriptor, 0, 0, 0) == 0 ? 0 : 12;
 }
 
 int ps5_mm_remove(void *pmap, ps5_u64 sva, ps5_u64 eva)

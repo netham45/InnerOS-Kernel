@@ -65,8 +65,8 @@
                                              * alignment; 0 or 12 (ENOMEM = none); locks the unit mutex, claims nothing (Ps5Mem, docs/PS5_DIRECT_MEMORY_NOTE.md) */
 #define PS5_RAW_DMAP_PML4_IDX   0x39b1194ull    /* u32 */
 #define PS5_RAW_DMAP_PDP_IDX    0x39b1198ull    /* s32 */
-#define PS5_STAGE_F_MEMSELF     0x8   /* stages >= 2, after INIT, before BOOT: Ps5Mem's user-pmap self test on the runtime process's own pmap (core/target/ps5/ps5_mm_selftest.c); a failing result ends the run with PS5_E_MEMSELF */
-#define PS5_STAGE_F_MEMPROJ     0x10  /* stage 3, after a successful BOOT and before HALT/KEEP: Ps5Mem's projector test over the booted core's RAM frames (ps5_mm_projtest); failure = PS5_E_MEMSELF */
+#define PS5_STAGE_F_MEMSELF     0x8   /* stages >= 2, after INIT, before BOOT: original user-pmap self-test followed by opt-in G0 Sony dark-enter/frame-rewrite probe; may panic the console; failure = PS5_E_MEMSELF */
+#define PS5_STAGE_F_MEMPROJ     0x10  /* stage 3 after BOOT, before HALT/KEEP: G0 first (domain-9 reserve active), then original projector self-test; failure = PS5_E_MEMSELF */
 #define PS5_STAGE_F_LINGER      0x20  /* stage 3, after a successful BOOT: sleep up to PS5_LINGER_S seconds (interruptibly) before the HALT, so the loader process can be killed with the guest running and the thread inside
                                        * the core (S3b kill case).  An interrupted sleep (signal) skips the HALT and returns OK with the guest left RUNNING: a later FINI must stop it. */
 #define PS5_LINGER_S            20

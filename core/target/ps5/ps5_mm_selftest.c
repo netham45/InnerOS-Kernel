@@ -259,3 +259,238 @@ ps5_u32 ps5_mm_projtest(void *td, ps5_u32 proc_p_vmspace, ps5_u32 vmspace_vm_pma
     lkl_printf("ps5: memproj done: %u checks, first failure #%u\n", checks, failed_first);
     return failed_first ? (PS5_MEMSELF_CHECK | (failed_first << 8) | (checks << 16)) : (PS5_MEMSELF_OK | (checks << 16));
 }
+
+/* G0 deliberately calls Sony's unproven prot=0 path. Never run implicitly. */
+#define G0_VA (TEST_VA + 0x400000ull)
+#define G0_PT_BYTES (512ull * PS5_SLOT_BYTES)
+
+static void g0_case(const char *name, int good, ps5_u64 observed, ps5_u64 expected)
+{
+    checks++;
+    lkl_printf("ps5: G0 %s %s observed=%llx expected=%llx\n",
+               name, good ? "PASS" : "FAIL", observed, expected);
+    if (!good && !failed_first)
+        failed_first = checks;
+}
+
+static ps5_u64 g0_frame(ps5_u64 pte, ps5_u64 pa, unsigned access)
+{
+    return ps5_pte_with_access((pte & ~PS5_PTE_FRAME) | pa, access);
+}
+
+static void g0_rewrite(void *pmap, ps5_u64 va, const ps5_u64 pa[4])
+{
+    const struct ps5_mm_raw *r = ps5_mm_raw_get();
+    volatile ps5_u64 *g;
+    unsigned i;
+
+    r->mtx_lock((char *)pmap + PS5_PMAP_LOCK_WORD, 0, 0, 0);
+    g = ps5_pte_locate(pmap, va);
+    if (g)
+        for (i = 0; i < 4; i++) {
+            ps5_u64 old = g[i], next;
+            do {
+                next = g0_frame(old, pa[i], PS5_ACC_R);
+            } while (!__atomic_compare_exchange_n(&g[i], &old, next, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED));
+        }
+    r->invalidate_range(pmap, va, va + PS5_GROUP_BYTES);
+    r->mtx_unlock((char *)pmap + PS5_PMAP_LOCK_WORD, 0, 0, 0);
+}
+
+ps5_u32 ps5_mm_g0probe(void *td, ps5_u32 proc_p_vmspace, ps5_u32 vmspace_vm_pmap, int booted)
+{
+    const struct ps5_mm_raw *r = ps5_mm_raw_get();
+    struct ps5_ptpool pool0 = {0}, pool1 = {0};
+    ps5_u64 proc, vm, res0, pa[4], words[4], base, large_pa = 0, pde = 0;
+    char *pmap;
+    void *desc[4] = { 0, 0, 0, 0 }, *large_desc = 0;
+    volatile ps5_u64 *g;
+    unsigned i, populated = 0, read_faults = 0, reserve_before = 0;
+    int dark_live = 0, rc = 0;
+
+    checks = failed_first = 0;
+    proc = rd((const volatile ps5_u64 *)((char *)td + PS5_TD_PROC));
+    if (!PS5_KPTR_OK(proc))
+        return PS5_MEMSELF_NOPMAP;
+    vm = rd((const volatile ps5_u64 *)(proc + proc_p_vmspace));
+    if (!PS5_KPTR_OK(vm))
+        return PS5_MEMSELF_NOPMAP;
+    pmap = (char *)(unsigned long)(vm + vmspace_vm_pmap);
+    if (!PS5_KPTR_OK(rd((const volatile ps5_u64 *)(pmap + PS5_PMAP_PML4)))
+        || !r->invalidate_range)
+        return PS5_MEMSELF_NOPMAP;
+    for (i = 0; i < 129; i++)
+        if (ps5_pte_locate(pmap, G0_VA + i * PS5_GROUP_BYTES))
+            return PS5_MEMSELF_COLLIDE;
+    for (i = 0; i < 4; i++) {
+        desc[i] = ps5_ki_page_block_alloc(4, PS5_GROUP_BYTES);
+        if (!desc[i]) {
+            rc = PS5_MEMSELF_ALLOC;
+            goto out;
+        }
+        pa[i] = rd((const volatile ps5_u64 *)((char *)desc[i] + 0x30));
+#ifndef MOCK_PS5
+        *(volatile ps5_u64 *)r->dmap(pa[i]) = 0x47300000ull + i;
+#endif
+    }
+    large_desc = ps5_ki_page_block_alloc(512, G0_PT_BYTES);
+    if (!large_desc) {
+        rc = PS5_MEMSELF_ALLOC;
+        goto out;
+    }
+    large_pa = rd((const volatile ps5_u64 *)((char *)large_desc + 0x30));
+    res0 = rd((const volatile ps5_u64 *)(pmap + PM_RES));
+    (void)ps5_ptpool_read(&pool0);
+    reserve_before = ps5_ptres_active() ? ps5_ptres_free() : 0;
+    lkl_printf("ps5: G0 %s pool before domain0=%u/%u domain9=%u resident=%llu\n",
+               booted ? "after BOOT" : "before BOOT", pool0.free, pool0.capacity,
+               ps5_ptres_active() ? ps5_ptres_free() : 0, res0);
+
+    /* A conventional entry seeds a PT page; a dark enter in its neighbour
+     * distinguishes Sony's present-PT path from its absent-PT path below. */
+    rc = ps5_mm_enter(pmap, G0_VA, desc[0], PS5_ACC_R, 0);
+    if (rc) {
+        g0_case("seed present PT", 0, rc, 0);
+        goto out;
+    }
+    populated++;
+    rc = ps5_mm_enter_dark(pmap, G0_VA + PS5_GROUP_BYTES, desc[0]);
+    g = ps5_pte_locate(pmap, G0_VA + PS5_GROUP_BYTES);
+    g0_case("dark enter present PT", rc == 0 && g != 0, rc, 0);
+    if (g) {
+        for (i = 0; i < 4; i++)
+            words[i] = rd(&g[i]);
+        dark_live = 1;
+        g0_case("present PT dark PTE0 V=0", !(words[0] & PS5_PTE_V), words[0], 0);
+        g0_case("present PT dark resident +1", rd((const volatile ps5_u64 *)(pmap + PM_RES)) == res0 + 2,
+                rd((const volatile ps5_u64 *)(pmap + PM_RES)), res0 + 2);
+        /* Probe the exact one-group fast path before rendering PTE0 valid.
+         * If Sony skips it, restore PTE0 so cleanup can remove the group. */
+        (void)ps5_mm_remove(pmap, G0_VA + PS5_GROUP_BYTES, G0_VA + 2 * PS5_GROUP_BYTES);
+        g = ps5_pte_locate(pmap, G0_VA + PS5_GROUP_BYTES);
+        g0_case("dark one-group expected skip", g && (rd(&g[0]) | rd(&g[1]) | rd(&g[2]) | rd(&g[3])),
+                g ? rd(&g[0]) : 0, words[0]);
+        g0_case("dark one-group resident unchanged",
+                rd((const volatile ps5_u64 *)(pmap + PM_RES)) == res0 + 2,
+                rd((const volatile ps5_u64 *)(pmap + PM_RES)), res0 + 2);
+        if (g && (rd(&g[0]) | rd(&g[1]) | rd(&g[2]) | rd(&g[3]))) {
+            ps5_u64 frames[4] = { pa[0], pa[0] + 4096, pa[0] + 8192, pa[0] + 12288 };
+            g0_rewrite(pmap, G0_VA + PS5_GROUP_BYTES, frames);
+            (void)ps5_mm_remove(pmap, G0_VA + PS5_GROUP_BYTES, G0_VA + 2 * PS5_GROUP_BYTES);
+        }
+        g = ps5_pte_locate(pmap, G0_VA + PS5_GROUP_BYTES);
+        g0_case("valid PTE0 one-group remove",
+                !g || !(rd(&g[0]) | rd(&g[1]) | rd(&g[2]) | rd(&g[3])),
+                g ? rd(&g[0]) : 0, 0);
+        dark_live = 0;
+    }
+
+    /* Four unrelated 16 KiB allocations, with slot frames from different
+     * blocks, including a non-guest-RAM physical frame in the BOOT stage. */
+    /* Prime the four translations so the readback also tests shootdown. */
+    if (r->read_user) {
+        ps5_u64 ignored;
+        for (i = 0; i < 4; i++)
+            read_faults += r->read_user(pmap, G0_VA + i * PS5_SLOT_BYTES, &ignored) != 0;
+    }
+    g0_rewrite(pmap, G0_VA, pa);
+    g = ps5_pte_locate(pmap, G0_VA);
+    for (i = 0; i < 4; i++)
+        g0_case("unmanaged slot frame", g && (rd(&g[i]) & PS5_PTE_FRAME) == pa[i],
+                g ? rd(&g[i]) & PS5_PTE_FRAME : 0, pa[i]);
+    for (i = 0; i < 4; i++) {
+        ps5_u64 value = 0;
+        int fault = r->read_user ? r->read_user(pmap, G0_VA + i * PS5_SLOT_BYTES, &value) : 14;
+
+        read_faults += fault != 0;
+#ifdef MOCK_PS5
+        g0_case("user read rewritten frame", fault == 0 && value == pa[i], value, pa[i]);
+#else
+        g0_case("user read rewritten frame", fault == 0 && value == 0x47300000ull + i,
+                value, 0x47300000ull + i);
+#endif
+    }
+    lkl_printf("ps5: G0 read copyin_faults=%u (spurious fault counter unavailable in this stage)\n", read_faults);
+    (void)ps5_mm_remove(pmap, G0_VA, G0_VA + PS5_GROUP_BYTES);
+    populated = 0;
+    g0_case("rewritten group removed", rd((const volatile ps5_u64 *)(pmap + PM_RES)) == res0,
+            rd((const volatile ps5_u64 *)(pmap + PM_RES)), res0);
+
+    /* Fresh PDE/PT page; use a different 2 MiB window so neither the seed
+     * nor Sony's old PT page can make the absent-PT case accidentally pass. */
+    base = G0_VA + G0_PT_BYTES;
+    g0_case("absent PT before dark enter", ps5_pte_locate(pmap, base) == 0,
+            (ps5_u64)(unsigned long)ps5_pte_locate(pmap, base), 0);
+    rc = ps5_mm_enter_dark(pmap, base, desc[0]);
+    g = ps5_pte_locate(pmap, base);
+    g0_case("dark enter absent PT", rc == 0 && g && !(rd(&g[0]) & PS5_PTE_V), g ? rd(&g[0]) : rc, 0);
+    if (g) {
+        ps5_u64 frames[4] = { pa[0], pa[1], pa[2], pa[3] };
+        dark_live = 1;
+        g0_case("absent PT dark resident +1", rd((const volatile ps5_u64 *)(pmap + PM_RES)) == res0 + 1,
+                rd((const volatile ps5_u64 *)(pmap + PM_RES)), res0 + 1);
+        /* The range walker, unlike the one-group fast path, checks PTE0 != 0. */
+        (void)ps5_mm_remove(pmap, base, base + 2 * PS5_GROUP_BYTES);
+        g = ps5_pte_locate(pmap, base);
+        g0_case("dark range remove", !g || !(rd(&g[0]) | rd(&g[1]) | rd(&g[2]) | rd(&g[3])),
+                g ? rd(&g[0]) : 0, 0);
+        if (g && (rd(&g[0]) | rd(&g[1]) | rd(&g[2]) | rd(&g[3]))) {
+            g0_rewrite(pmap, base, frames);
+            (void)ps5_mm_remove(pmap, base, base + PS5_GROUP_BYTES);
+        }
+        dark_live = 0;
+    }
+    g0_case("dark remove resident restored", rd((const volatile ps5_u64 *)(pmap + PM_RES)) == res0,
+            rd((const volatile ps5_u64 *)(pmap + PM_RES)), res0);
+
+    /* Fill one complete PT (128 groups, 512 PTEs); leave one group alive
+     * while removing a neighbour and verify that no table was promoted. */
+    for (i = 0; i < 128; i++) {
+        rc = ps5_mm_enter(pmap, base + (ps5_u64)i * PS5_GROUP_BYTES, desc[0], PS5_ACC_R, 0);
+        if (rc) {
+            g0_case("full PT enter", 0, rc, 0);
+            break;
+        }
+        populated++;
+        g = ps5_pte_locate(pmap, base + (ps5_u64)i * PS5_GROUP_BYTES);
+        if (!g)
+            break;
+        {
+            ps5_u64 frames[4] = { large_pa + (ps5_u64)i * PS5_GROUP_BYTES,
+                                  large_pa + (ps5_u64)i * PS5_GROUP_BYTES + 4096,
+                                  large_pa + (ps5_u64)i * PS5_GROUP_BYTES + 8192,
+                                  large_pa + (ps5_u64)i * PS5_GROUP_BYTES + 12288 };
+            g0_rewrite(pmap, base + (ps5_u64)i * PS5_GROUP_BYTES, frames);
+        }
+    }
+    g0_case("full PT 512 PTEs", populated == 128 && ps5_pte_locate(pmap, base + G0_PT_BYTES - PS5_GROUP_BYTES) != 0,
+            populated * 4, 512);
+    rc = ps5_pde_probe(pmap, base, &pde);
+    g0_case("full PT no promotion", rc == 0 && !(pde & PS5_PTE_PS), pde, 0);
+    for (i = 0; i < populated; i++)
+        (void)ps5_mm_remove(pmap, base + (ps5_u64)i * PS5_GROUP_BYTES, base + (ps5_u64)(i + 1) * PS5_GROUP_BYTES);
+    populated = 0;
+    g0_case("full PT resident restored", rd((const volatile ps5_u64 *)(pmap + PM_RES)) == res0,
+            rd((const volatile ps5_u64 *)(pmap + PM_RES)), res0);
+out:
+    if (dark_live)
+        lkl_printf("ps5: G0 FAIL dark group still live: descriptor retained for safety\n");
+    if (large_desc && !dark_live)
+        ps5_ki_page_block_free(large_desc, 512);
+    for (i = 0; i < 4; i++)
+        if (desc[i] && !dark_live)
+            ps5_ki_page_block_free(desc[i], 4);
+    (void)ps5_ptpool_read(&pool1);
+    lkl_printf("ps5: G0 pool after domain0=%u/%u domain9=%u checks=%u failed=%u\n",
+               pool1.free, pool1.capacity, ps5_ptres_active() ? ps5_ptres_free() : 0, checks, failed_first);
+    if (rc != PS5_MEMSELF_ALLOC) {
+        g0_case("pool domain0 restored", pool0.free == pool1.free, pool1.free, pool0.free);
+        g0_case("pool domain9 restored",
+                reserve_before == (ps5_ptres_active() ? ps5_ptres_free() : 0),
+                ps5_ptres_active() ? ps5_ptres_free() : 0, reserve_before);
+    }
+    if (rc == PS5_MEMSELF_ALLOC)
+        return rc;
+    return failed_first ? PS5_MEMSELF_CHECK | (failed_first << 8) | (checks << 16)
+                        : PS5_MEMSELF_OK | (checks << 16);
+}

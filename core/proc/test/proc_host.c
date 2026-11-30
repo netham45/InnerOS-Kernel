@@ -392,10 +392,14 @@ static int m_vm_map_insert(void *map, void *obj, uint64_t off, uint64_t s, uint6
 }
 static int m_kern_sigaction(void *td, int sig, const void *act, void *oact, int flags)
 {
-    (void)td; (void)flags;
+    (void)flags;
     atomic_fetch_add(&c_sigaction, 1);
     if (sig == 1) ord('S');
     if (g_fail_sigaction_at && sig == g_fail_sigaction_at) return 22;
+    struct thread *t = td;
+    struct sigacts *ps = t->td_proc->p_sigacts;
+    if ((sig == 20) == (t->td_proc == &g_kproc)) g_sig_bad++;
+    ps->caught[sig / 32] |= 1u << (sig % 32);
     const struct sigaction *a = act;
     if (!a || a->sa_handler == NULL || a->sa_handler == (void *)1 || !(a->sa_flags & 0x10) || a->sa_mask[0] || a->sa_mask[1] ||
         a->sa_mask[2] || a->sa_mask[3] || oact != NULL || sig == 9 || sig == 17 || sig < 1 || sig > 126) g_sig_bad++;
@@ -1070,17 +1074,20 @@ static void t_init_and_start(void)
     CHECK_EQ(c_map_insert, 1);
     CHECK(g_ins.obj == NULL && g_ins.off == 0 && g_ins.start == 0x1000 && g_ins.end == 0x00007ffffffff000ull);
     CHECK_EQ(g_ins.prot, 0); CHECK_EQ(g_ins.max, 0); CHECK_EQ(g_ins.cow, 0);   /* NONE/NONE placeholder, never MAP_NOFAULT */
-    CHECK_EQ(c_sigaction, 124);                             /* 1..126 minus SIGKILL, SIGSTOP */
+    CHECK_EQ(c_sigaction, 124);                             /* 123 once on kproc, SIGCHLD once on child */
     CHECK_EQ(g_sig_bad, 0); CHECK_EQ(g_sig_seen[9], 0); CHECK_EQ(g_sig_seen[17], 0); CHECK_EQ(g_sig_seen[1], 1); CHECK_EQ(g_sig_seen[126], 1);
+    CHECK_EQ(g_sig_seen[20], 1);
+    for (int sig = 1; sig <= 126; sig++)
+        CHECK_EQ((init->ps.caught[sig / 32] >> (sig % 32)) & 1u, sig != 9 && sig != 17);
     CHECK_EQ(init->t.td_sigmask[0] | init->t.td_sigmask[1] | init->t.td_sigmask[2] | init->t.td_sigmask[3], 0);
     CHECK_EQ(c_mm_create, 1); CHECK_EQ(c_l_attach, 1);
     CHECK(g_reap_fn != NULL);                               /* the reap notifier is registered at init */
     CHECK_EQ(c_crhold, 1); CHECK_EQ(c_cred_set, 1); CHECK(init->cred == (void *)0xC0DE);     /* BOOT credentials applied before the first run */
     CHECK_EQ(c_l_cpu_get, 1); CHECK_EQ(c_l_cpu_put, 1);                                       /* xstate registration holds the CPU lease */
     CHECK_EQ(c_fpuset, 1);                                  /* default image installed through the registered ops */
-    /* child-side order: exec(E) map( I ) vmproj(V) signals(S) attach(A) xstate(X) started(L) */
+    /* kproc signals are prepared before fork1; the child catches SIGCHLD after inheriting the rest. */
     CHECK(strstr(g_order, "H") != NULL);
-    CHECK(strcmp(g_order, "HE(I)VSAXL") == 0);
+    CHECK(strcmp(g_order, "SHE(I)VAXL") == 0);
     /* the first trapframe: everything set, nothing from the stale 0xcc frame */
     struct trapframe *tf = &init->tf;
     CHECK_EQ(tf->tf_cs, 0x43); CHECK_EQ(tf->tf_ss, 0x3b); CHECK_EQ(tf->tf_ds, 0x3b); CHECK_EQ(tf->tf_es, 0x3b);
@@ -1361,8 +1368,8 @@ static void t_spawn_failures(void)
     lkl_proc_stats_get(&st); CHECK_EQ(st.live, 1); CHECK_EQ(st.endpoints_failed, 2);
     CHECK_EQ(c_l_exit_commit, exitc + 1);
     CHECK(c_stack_free > st_free0);
-    /* ... and a bind failure in the child (after signals): unbound again, error reported */
-    g_fail_sigaction_at = 40;
+    /* A child-side SIGCHLD setup failure still rolls back the endpoint. */
+    g_fail_sigaction_at = 20;
     CHECK_EQ(lkl_proc_spawn(LKL_CALL_KERNEL, &a), 22);
     g_fail_sigaction_at = 0;
     wait_reaped(1);
@@ -1390,7 +1397,7 @@ static void t_spawn_failures(void)
         STEP_CASE(g_fail_vmspace_exec = 12, g_fail_vmspace_exec = 0, 12, PS_VM_EXEC, 12, PS_VM, 2);                                   /* the child's vmspace_exec: named, then reported as PS_VM */
         if (LKL_TARGET_PROC_STEPS)
             CHECK_EQ(sb.fail[PS_VM], sa.fail[PS_VM] + 1);
-        STEP_CASE(g_fail_sigaction_at = 40, g_fail_sigaction_at = 0, 22, PS_SIGNALS, 22, PS_SIGNALS, 2);                              /* the child's signal setup */
+        STEP_CASE(g_fail_sigaction_at = 20, g_fail_sigaction_at = 0, 22, PS_SIGNALS, 22, PS_SIGNALS, 2);                              /* the child's SIGCHLD setup */
 #undef STEP_CASE
     }
 
@@ -1442,6 +1449,13 @@ static void t_guard_and_unsupported(void)
       lkl_core_imports.thread_single = save; }
     { void *save = lkl_core_imports.pmap_enter; lkl_core_imports.pmap_enter = NULL;
       CHECK_EQ(lkl_proc_init(&g_cfg), LKL_ENOSYS); lkl_core_imports.pmap_enter = save; }
+    CHECK_EQ(lkl_proc_init(&g_cfg), 0);
+    g_fail_sigaction_at = 40;
+    { const char *argv[] = { "/sbin/init", NULL }, *envp[] = { NULL }; int lerr = 0;
+      CHECK_EQ(lkl_proc_start_init("/sbin/init", argv, envp, &lerr), 22); }
+    g_fail_sigaction_at = 0;
+    CHECK_EQ(lkl_proc_fini(), 0);
+    CHECK_EQ(g_kthreads_live, 0); CHECK_EQ(g_mem_out, 0);
     fixture_up();
     CHECK_EQ(lkl_proc_fini(), 0);
     /* operations before init / after fini */

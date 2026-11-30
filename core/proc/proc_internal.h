@@ -26,6 +26,7 @@
 #define P_EINTR      4
 #define P_ERESTART   (-1)
 #define P_SIGKILL    9
+#define P_SIGCHLD    20
 #define P_SIGSTOP    17
 #define P_SIGRTMAX   126
 #define P_SRQ_BORING 0
@@ -216,6 +217,8 @@ static inline int proc_start_failed(unsigned stage, int error)
 /* Bind the task to the calling thread and publish it: bind, attach vmspace, xstate ops (CPU lease held), kick
  * notifier, lifecycle_started(owner).  *bound set once bound.  Returns 0 or a FreeBSD errno. */
 int  proc_publish(struct lkl_endpoint *ep, void *td, struct lkl_vmproj *vp, int *bound) VEC_HIDDEN;
+/* Prepare inherited catchable dispositions once on the kproc; each child catches SIGCHLD after fork1. */
+int  proc_catch_signals(void *td, int child_only) VEC_HIDDEN;
 int  proc_new_vmspace(struct lkl_eproc *pr, void *proc, struct lkl_vmproj **vp_out) VEC_HIDDEN;
 void proc_note_attached(struct lkl_eproc *pr, struct lkl_vmproj *vp) VEC_HIDDEN;   /* snapshot bookkeeping */   /* vmspace_exec + placeholder + vmproj */
 

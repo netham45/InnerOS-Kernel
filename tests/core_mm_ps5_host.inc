@@ -433,8 +433,7 @@ static int m_enter(void *pmap, unsigned long long va, void *m, unsigned prot, un
         v_enter_desc++;
     if (allow_scratch)
         n_scratch++;
-    if (!(prot & 7))
-        return 0;
+    /* prot=0 still allocates and accounts for an unmanaged dark group. */
     pthread_mutex_lock(&pm->mu);                    /* pmap_enter takes the pmap lock itself */
     if (pm->held && pthread_equal(pm->holder, pthread_self()))
         v_recursive++;
@@ -447,8 +446,10 @@ static int m_enter(void *pmap, unsigned long long va, void *m, unsigned prot, un
     }
     replacing = (g[0] & 0x0050000000000001ull) != 0;
     for (k = 0; k < 4; k++) {
-        unsigned long long p = (d->pa + (unsigned long long)k * 4096) | 1ull | 0x20ull | 4ull;   /* V | A | U (user pmap) */
+        unsigned long long p = (d->pa + (unsigned long long)k * 4096) | 0x20ull;
 
+        if (prot & 7)
+            p |= 1ull | 4ull;
         if (prot & 2)
             p |= 2;
         if (!(prot & 4))
@@ -595,10 +596,36 @@ static void m_invpg(void *pmap, unsigned long long va)
     for (k = 0; k < 4; k++)
         tlb_drop(pm, (va & ~16383ull) + (unsigned long long)k * 4096);
 }
+static void m_invrange(void *pmap, unsigned long long sva, unsigned long long eva)
+{
+    struct spmap *pm = pmap;
+    unsigned long long va;
 
+    if (!holds(pm))
+        v_nolock++;
+    for (va = sva; va < eva; va += 4096)
+        tlb_drop(pm, va);
+}
+
+static int m_read_user(void *pmap, unsigned long long va, unsigned long long *value)
+{
+    struct spmap *pm = pmap;
+    int i;
+
+    if (!hw_access(pm, va))
+        return 14;
+    for (i = 0; i < pm->tlb_n; i++)
+        if (pm->tlb[i].valid && pm->tlb[i].va == (va & ~4095ull)) {
+            *value = pm->tlb[i].pte & 0x000ffffffffff000ull;
+            return 0;
+        }
+    tlb_fill(pm, va & ~4095ull);
+    *value = hw_pa(pm, va);
+    return 0;
+}
 static void bind_model(void)
 {
-    struct ps5_mm_raw r = { m_enter, m_remove, m_inv4k, m_invpg, m_lock, m_unlock, m_dmap2, m_map_pa, &kmodel, m_invcache };
+    struct ps5_mm_raw r = { m_enter, m_remove, m_inv4k, m_invpg, m_invrange, m_lock, m_unlock, m_dmap2, m_map_pa, &kmodel, m_invcache, m_read_user };
 
     ps5_mm_bind_raw(&r);
 }
@@ -969,7 +996,7 @@ static void test_failures_and_shortage(void)
     struct lkl_vmproj *vp[1];
     struct mm_model *mm = new_mm(11, 1, vm, pr, vp);
     struct spmap *pm = &vm[0]->pmap;
-    struct ps5_mm_raw r = { m_enter_failing, m_remove, m_inv4k, m_invpg, m_lock, m_unlock, m_dmap2, m_map_pa, &kmodel, m_invcache };
+    struct ps5_mm_raw r = { m_enter_failing, m_remove, m_inv4k, m_invpg, m_invrange, m_lock, m_unlock, m_dmap2, m_map_pa, &kmodel, m_invcache, m_read_user };
     struct lkl_mm_stats s0, s1;
 
     bind_arena(vm[0]);
@@ -1550,6 +1577,33 @@ static void test_console_projtest(void)
     free_vm(vm);
 }
 
+
+static void test_console_g0probe(void)
+{
+    struct mvm *vm = new_vm();
+    struct { char pad[8]; void *proc; char pad2[0x400]; } td = {0};
+    struct { char pad[0x20]; void *vmspace; } proc = {{0}, vm};
+    struct ps5_raw pr = { st_alloc, st_unwire, st_free, st_zero, st_qenter, st_qremove, st_sleep };
+    ps5_u32 res;
+    long leaks = v_leak;
+
+    bind_arena(vm);
+    ps5_adapt_bind(&pr);
+    td.proc = &proc;
+    allow_scratch = 1;
+    /* The one-group fast path skips V=0 dark PTE0; G0 confirms that
+     * expected skip and repairs the group before cleanup. */
+    res = ps5_mm_g0probe(&td, offsetof(__typeof__(proc), vmspace),
+                         offsetof(struct mvm, pmap), 0);
+    allow_scratch = 0;
+    CHECK((res & 0xff) == PS5_MEMSELF_OK && vm->pmap.resident == 0);
+    res = ps5_mm_g0probe(&td, offsetof(__typeof__(proc), vmspace),
+                         offsetof(struct mvm, pmap), 1);
+    CHECK((res & 0xff) == PS5_MEMSELF_OK && vm->pmap.resident == 0);
+    CHECK(v_leak > leaks);
+    v_leak = leaks;
+    free_vm(vm);
+}
 
 /* ---- donated RAM (ps5_ram.c): the donation walk, the table, the host_mem hooks, the ctl op, the scratch-descriptor projector ---------------------------- */
 #define DON_PA       0x200000000ull                    /* donated physical memory: outside every kernel domain of the fake image */
@@ -4319,6 +4373,7 @@ int main(void)
     test_fanout_release();
     test_console_selftest();
     test_console_projtest();
+    test_console_g0probe();
     ps5_ram_set_bound_check(test_bound_yes);                                    /* the DMAP tests donate as a BOUND donor; test_dmap_wb checks the refusal */
     test_donation();
     test_ram_ctl();

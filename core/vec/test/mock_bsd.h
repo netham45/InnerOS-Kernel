@@ -56,7 +56,7 @@ struct thread {
 #define td_endzero td_zero_b
 #define td_startcopy td_zero_b
 #define td_endcopy td_copy_b
-struct sigacts { char pad[24]; struct mtx ps_mtx; int ps_flag; };
+struct sigacts { char pad[24]; struct mtx ps_mtx; int ps_flag; uint32_t caught[4]; };
 struct proc {
     char pad0[16]; struct sysentvec *p_sysent; void *p_vmspace; void *p_emuldata; char p_comm[20];
     struct mtx p_mtx; struct sigacts *p_sigacts; int p_pid; void *p_ucred; unsigned p_flag; int p_numthreads;

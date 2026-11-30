@@ -793,6 +793,7 @@ spawn_main(void *arg)
 {
     struct lkl_endpoint *ep;
     int stop;
+    int signals_ready = 0;
 
     (void)arg;
     for (;;) {
@@ -811,6 +812,20 @@ spawn_main(void *arg)
             if (stop)
                 break;
             continue;
+        }
+        /* This thread belongs to the kproc, unlike the BOOT caller. Fork1
+         * inherits its signal dispositions; a failed setup leaves this
+         * endpoint unstarted and is retried for the next request. */
+        if (!signals_ready) {
+            void *td = vec_curthread();
+            int err = TD_PROC(td) == lkl_host_kproc()
+                ? proc_catch_signals(td, 0) : LKL_EPERM;
+
+            if (err != 0) {
+                spawn_fail(ep, proc_start_failed(PS_SIGNALS, err));
+                continue;
+            }
+            signals_ready = 1;
         }
         do_fork(ep);
     }

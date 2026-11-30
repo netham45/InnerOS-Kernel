@@ -233,10 +233,12 @@ proc_frame_init(struct lkl_endpoint *ep, void *td)
     return 0;
 }
 
-/* Mark every catchable signal as caught with SA_NODEFER and an empty mask (plan 3.1): trapsignal/postsig then
- * always reach sv_sendsig, and the FreeBSD thread's signal mask stays empty. */
-static int
-catch_all_signals(void *td)
+/* Fork1 inherits the kproc's caught dispositions. Prepare them once, but leave
+ * the kproc's SIGCHLD disposition alone: it is the parent of every endpoint.
+ * Each child catches SIGCHLD itself, so postsig reaches sv_sendsig for all
+ * catchable signals without generating pending SIGCHLD on the kproc. */
+int
+proc_catch_signals(void *td, int child_only)
 {
     u64 act[8];
     unsigned i;
@@ -248,8 +250,10 @@ catch_all_signals(void *td)
         act[i] = 0;
     FLDPTR(act, VK->sigaction_sa_handler) = (void *)&proc_sig_dummy;
     FLD32(act, VK->sigaction_sa_flags) = VK->k_SA_NODEFER;
+    if (child_only)
+        return VI->kern_sigaction(td, P_SIGCHLD, act, NULL, 0);
     for (sig = 1; sig <= P_SIGRTMAX; sig++) {
-        if (sig == P_SIGKILL || sig == P_SIGSTOP)
+        if (sig == P_SIGKILL || sig == P_SIGSTOP || sig == P_SIGCHLD)
             continue;
         err = VI->kern_sigaction(td, sig, act, NULL, 0);
         if (err != 0)
@@ -367,7 +371,7 @@ ep_start(struct lkl_endpoint *ep, void *td, void *proc, int *bound)
     if (err != 0)
         return proc_start_failed(PS_VM, err);
     ep->pr->vp = vp;
-    err = catch_all_signals(td);
+    err = proc_catch_signals(td, 1);
     if (err != 0)
         return proc_start_failed(PS_SIGNALS, err);
     /* The first trapframe cannot fail after the commit: once lkl_ext_user_lifecycle_started() made the child LIVE, a failure here could not be rolled back

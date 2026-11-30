@@ -620,6 +620,17 @@ static int stage_boot_run(void *td, unsigned req, unsigned ram_mib, unsigned fla
         lkl_printf("ps5: LINGER over\n");
     }
     if (flags & PS5_STAGE_F_MEMPROJ) {
+        const ps5_u32 r = ps5_mm_g0probe(td, ps5_kabi.proc_p_vmspace, ps5_kabi.vmspace_vm_pmap, 1);
+
+        lkl_printf("ps5: G0 after BOOT result %08x\n", r);
+        if ((r & 0xff) != PS5_MEMSELF_OK) {
+            lkl_zero(&ha, sizeof(ha));
+            ha.size = sizeof(ha);
+            (void)lkl_blob_ctl(td, LKL_CTL_HALT, &ha, LKL_CALL_KERNEL);
+            return finish(td, req, PS5_STAGE_INIT, PS5_E_DETAIL(PS5_E_MEMSELF, r & 0xffff));
+        }
+    }
+    if (flags & PS5_STAGE_F_MEMPROJ) {
         const ps5_u32 r = ps5_mm_projtest(td, ps5_kabi.proc_p_vmspace, ps5_kabi.vmspace_vm_pmap);
 
         lkl_printf("ps5: memproj result %08x\n", r);
@@ -824,6 +835,13 @@ int ps5_stage_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, cons
         const ps5_u32 r = ps5_mm_selftest(td, ps5_kabi.proc_p_vmspace, ps5_kabi.vmspace_vm_pmap);
 
         lkl_printf("ps5: memself result %08x\n", r);
+        if ((r & 0xff) != PS5_MEMSELF_OK)
+            return finish(td, req, PS5_STAGE_INIT, PS5_E_DETAIL(PS5_E_MEMSELF, r & 0xffff));
+    }
+    if (flag_arg & PS5_STAGE_F_MEMSELF) {
+        const ps5_u32 r = ps5_mm_g0probe(td, ps5_kabi.proc_p_vmspace, ps5_kabi.vmspace_vm_pmap, 0);
+
+        lkl_printf("ps5: G0 before BOOT result %08x\n", r);
         if ((r & 0xff) != PS5_MEMSELF_OK)
             return finish(td, req, PS5_STAGE_INIT, PS5_E_DETAIL(PS5_E_MEMSELF, r & 0xffff));
     }

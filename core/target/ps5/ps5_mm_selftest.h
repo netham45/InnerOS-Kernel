@@ -25,4 +25,7 @@ ps5_u32 ps5_mm_selftest(void *td, ps5_u32 proc_p_vmspace, ps5_u32 vmspace_vm_pma
  * PS5_STAGE_F_MEMPROJ).  Result word as above; everything it maps is removed and the vmproj released before it returns. */
 ps5_u32 ps5_mm_projtest(void *td, ps5_u32 proc_p_vmspace, ps5_u32 vmspace_vm_pmap);
 
+/* G0 runs only with MEMSELF/MEMPROJ stage flags. It may trigger a Sony panic. */
+ps5_u32 ps5_mm_g0probe(void *td, ps5_u32 proc_p_vmspace, ps5_u32 vmspace_vm_pmap, int booted);
+
 #endif
