@@ -354,10 +354,10 @@ static lkl_thread_t control_host_owner;
 static struct {
 	u64 locks, contended, wait_tsc, wait_max_tsc;
 	u64 hold_start_tsc;
-	unsigned long hold_pc;
+	unsigned int hold_slot;
 	struct {
 		unsigned long pc;
-		u64 holds, tsc, max_tsc;
+		u64 holds, tsc, max_tsc, waits, wait_tsc, wait_max_tsc;
 	} site[CONTROL_ACCT_SITES];
 } control_acct;
 static u64 control_exit_tails;

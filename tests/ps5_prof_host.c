@@ -426,6 +426,7 @@ int main(void)
     CHECK(strstr(ring, "ps5: fx who llvmpipe-19 calls=20000000 wake0=9500 ") != NULL && strstr(ring, "ps5: fx who llvmpipe-17 ") != NULL && strstr(ring, "ps5: fx who llvmpipe-16 ") == NULL);
     CHECK(strstr(ring, "ps5: fastfx attempts=") != NULL && strstr(ring, " bitset_hits=7 ") != NULL);
     CHECK(strstr(ring, "ps5: phw ") != NULL && strstr(ring, "ps5: phx ") != NULL && strstr(ring, "ps5: seg max key:ms/slow ") != NULL);
+    CHECK(strstr(ring, "ps5: phw 87:") != NULL);
     if (getenv("DUMP")) printf("%s", ring);
     printf("ps5_prof_host: %d failures\n", fails);
     return fails != 0;

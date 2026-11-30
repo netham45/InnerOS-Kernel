@@ -11,6 +11,9 @@ defaults:
   run:
     shell: bash
 
+env:
+  MM_DIAG: ${{ contains(fromJSON('["v0.1.16","v0.1.18"]'), github.ref_name) && '1' || '0' }}
+
 jobs:
   core:
     runs-on: ubuntu-24.04
@@ -52,7 +55,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/lkl-core
-          key: lkl-core-${{ runner.arch }}-${{ hashFiles('kernel/.upstream', 'kernel/.delete', 'kernel/**', 'config/*', 'ps5/release/core.env', 'ps5/env/Containerfile', 'ps5/env/env.lock.json') }}${{ github.ref_name == 'v0.1.16' && '-mm-diag' || '' }}
+          key: lkl-core-${{ runner.arch }}-${{ hashFiles('kernel/.upstream', 'kernel/.delete', 'kernel/**', 'config/*', 'ps5/release/core.env', 'ps5/env/Containerfile', 'ps5/env/env.lock.json') }}${{ env.MM_DIAG == '1' && '-mm-diag' || '' }}
       - name: Build the release blob in the pinned image
         run: |
           image=$(python3 -c 'import json; print("localhost/" + json.load(open("ps5/env/env.lock.json"))["image"] + ":latest")')
@@ -61,7 +64,7 @@ jobs:
           cache="$HOME/.cache/lkl-core"
           mkdir -p "$cache"
           extra=()
-          if [[ "$GITHUB_REF_NAME" == v0.1.16 ]]; then
+          if [[ "$MM_DIAG" == 1 ]]; then
             extra+=(--env LKL_MM_DIAG=1)
           fi
           # Invoke the recipe inside the image even when the runner has a complete native toolchain.
@@ -117,7 +120,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           notes=()
-          if [[ "$GITHUB_REF_NAME" == v0.1.16 ]]; then
+          if [[ "$MM_DIAG" == 1 ]]; then
             notes+=(--notes 'LKL_MM_DIAG=1 diagnostics build')
           fi
           gh release create --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \

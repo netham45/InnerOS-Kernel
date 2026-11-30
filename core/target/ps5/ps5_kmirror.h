@@ -63,6 +63,9 @@ struct smp_ent { lkl_u64 tsc; lkl_u64 pc[SMP_DEPTH]; lkl_u32 key, n; char comm[1
 struct k_samples { lkl_u64 version, requested, taken, missed, wr; struct smp_ent ring[SMP_RING]; };
 _Static_assert(sizeof(struct smp_ent) == 8 + 8 * SMP_DEPTH + 8 + 16 && sizeof(struct k_samples) == 40 + SMP_RING * 112, "samples mirror");
 #define PH_SLOTS 136
+/* asm/cpu_acct.h enum lkl_cpu_acct_phase: EXIT_REACQ is not guaranteed to
+ * rank in the six largest phases, but must be visible while exits happen. */
+#define PH_EXIT_REACQ 87u
 struct k_phases { lkl_u64 version, count[PH_SLOTS], wall_tsc[PH_SLOTS], off_tsc[PH_SLOTS], max_tsc[PH_SLOTS], max_aux[PH_SLOTS], aux_sum[PH_SLOTS]; };
 _Static_assert(sizeof(struct k_phases) == 8 + 6 * 8 * PH_SLOTS, "phases mirror");
 

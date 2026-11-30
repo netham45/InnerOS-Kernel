@@ -1076,7 +1076,21 @@ static int external_task_bind(
 	struct lkl_external_task_bind_diagnostic *diagnostic,
 	bool wait_for_cpu)
 {
+#ifdef CONFIG_LKL_SMP
+	/*
+	 * This native thread is about to bind its own endpoint.  Until that
+	 * scheduler switch completes it can run on the idle carrier; no Linux
+	 * work here needs the global control task.  In particular, waiting for
+	 * the child to be scheduled must not reserve control for other hosts.
+	 */
+	int ret = wait_for_cpu ? external_cpu_got(lkl_cpu_get_for_bind()) :
+				lkl_cpu_try_get_for_bind();
+
+	if (!wait_for_cpu && ret == 0)
+		ret = -EAGAIN;
+#else
 	int ret = wait_for_cpu ? external_cpu_get() : external_cpu_try_get();
+#endif
 
 	if (ret < 0) {
 		if (diagnostic)

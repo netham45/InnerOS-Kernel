@@ -678,6 +678,7 @@ int lkl_host_control_lock(bool nowait, unsigned long site,
 			  struct task_struct **task)
 {
 	u64 start = 0;
+	unsigned int i;
 
 	*task = NULL;
 	if (!smp_load_acquire(&external_mode) || lkl_host_bound_task() ||
@@ -691,7 +692,15 @@ int lkl_host_control_lock(bool nowait, unsigned long site,
 		lkl_ops->mutex_lock(control_host_lock);
 	}
 	WRITE_ONCE(control_host_owner, lkl_ops->thread_self());
-	control_acct.hold_pc = site;
+	/* Assign the site while this reservation owns the mutex. The final
+	 * slot folds rare callers once all named sites have been used. */
+	for (i = 0; i < CONTROL_ACCT_SITES - 1; i++)
+		if (control_acct.site[i].pc == site ||
+		    !control_acct.site[i].pc)
+			break;
+	if (i < CONTROL_ACCT_SITES - 1)
+		control_acct.site[i].pc = site;
+	control_acct.hold_slot = i;
 	control_acct.hold_start_tsc = lkl_cpu_acct_tsc();
 	control_acct.locks++;
 	if (start) {
@@ -701,6 +710,10 @@ int lkl_host_control_lock(bool nowait, unsigned long site,
 		control_acct.wait_tsc += waited;
 		if (waited > control_acct.wait_max_tsc)
 			control_acct.wait_max_tsc = waited;
+		control_acct.site[i].waits++;
+		control_acct.site[i].wait_tsc += waited;
+		if (waited > control_acct.site[i].wait_max_tsc)
+			control_acct.site[i].wait_max_tsc = waited;
 	}
 	*task = READ_ONCE(control_host);
 	return 0;
@@ -709,15 +722,8 @@ int lkl_host_control_lock(bool nowait, unsigned long site,
 void lkl_host_control_unlock(void)
 {
 	u64 held = lkl_cpu_acct_tsc() - control_acct.hold_start_tsc;
-	unsigned int i;
+	unsigned int i = control_acct.hold_slot;
 
-	/* The last slot collects every site after the table filled. */
-	for (i = 0; i < CONTROL_ACCT_SITES - 1; i++)
-		if (control_acct.site[i].pc == control_acct.hold_pc ||
-		    !control_acct.site[i].pc)
-			break;
-	if (i < CONTROL_ACCT_SITES - 1)
-		control_acct.site[i].pc = control_acct.hold_pc;
 	control_acct.site[i].holds++;
 	control_acct.site[i].tsc += held;
 	if (held > control_acct.site[i].max_tsc)
@@ -729,9 +735,9 @@ void lkl_host_control_unlock(void)
 /*
  * totals: reservations, contended ones, their wait cycles and longest wait,
  * exit tails that borrowed instead. sites[i]: acquirer pc (0 in the overflow
- * slot), holds, held cycles, longest hold. Returns the site rows written.
+ * slot), holds, held cycles, longest hold, waits, wait cycles, longest wait.
  */
-unsigned int lkl_host_control_acct_snapshot(u64 totals[5], u64 (*sites)[4],
+unsigned int lkl_host_control_acct_snapshot(u64 totals[5], u64 (*sites)[7],
 					    unsigned int max)
 {
 	unsigned int i;
@@ -748,6 +754,9 @@ unsigned int lkl_host_control_acct_snapshot(u64 totals[5], u64 (*sites)[4],
 		sites[i][1] = READ_ONCE(control_acct.site[i].holds);
 		sites[i][2] = READ_ONCE(control_acct.site[i].tsc);
 		sites[i][3] = READ_ONCE(control_acct.site[i].max_tsc);
+		sites[i][4] = READ_ONCE(control_acct.site[i].waits);
+		sites[i][5] = READ_ONCE(control_acct.site[i].wait_tsc);
+		sites[i][6] = READ_ONCE(control_acct.site[i].wait_max_tsc);
 	}
 	return max;
 }

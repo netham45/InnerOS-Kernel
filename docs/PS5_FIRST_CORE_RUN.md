@@ -695,11 +695,25 @@ blob and SMP.** Their fixed RX/RW boundaries differ (12 and 13 MiB).
    context skips, and longest observed elapsed TSC time.
    `ps5: lease: control` counts the shared control task's reservations
    (all, contended, wait cycles, longest wait) and the exit tails that
-   borrowed a token instead, followed by its four largest acquirer sites
-   (relative to `lkl_cpu_get`); `ps5: lease: load` gives the load-average
-   terms (runnable tasks including one idle carrier per CPU,
+   borrowed a token instead. Each acquirer has a `control site=` hold row
+   and a `control wait_site=` wait row, both relative to `lkl_cpu_get`;
+   site zero combines callers beyond the table's 15 named entries.
+   `ps5: phw 87` reports exit re-acquire in every window with exits,
+   even if it is not in the six largest phases. `ps5: lease: load` gives the
+   load-average terms (runnable tasks including one idle carrier per CPU,
    load-contributing sleepers, parked endpoints). End with clean
    HALT/FINI and no live pmaps, native threads, callbacks, or RAM exports.
+
+   In v0.1.55, endpoint binds held control for 2,926 entries and 27.55
+   billion cycles (17.2 s at 1.599 GHz), with a 41.6 ms maximum. The
+   1,950 contended reservations waited 23.5 s in total and up to 178.6 ms.
+   A bind now acquires a token on its idle carrier and switches directly
+   to its own endpoint, rather than reserving the shared control task
+   through that scheduler pass. The first post-change run must show bind
+   absent from the `control site=` rows, report phase 87 whenever exits
+   occur, and use the new `wait_site=` rows to attribute any remaining
+   queues or long waits. The old log has no per-site wait counts; attributing
+   its 178.6 ms maximum to a particular waiter is not justified.
 
 Sony FIFO has no periodic equal-priority rotation, and putting a waiter at
 the tail still cannot admit a worse-priority holder

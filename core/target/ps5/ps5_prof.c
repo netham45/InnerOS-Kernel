@@ -535,6 +535,7 @@ static void dump_keystat(void)
 static void dump_phases(void)
 {
     lkl_u32 b[2][6], i, j, k, q;
+    _Bool reacq_in_top_six = 0;
     lkl_u64 v;
 
     if (lkl_cpu_acct_phases_snapshot(&ph) != 0 || ph.version == 0)
@@ -567,9 +568,16 @@ static void dump_phases(void)
 
             if (id == PH_SLOTS)
                 break;
+            if (q == 0 && id == PH_EXIT_REACQ)
+                reacq_in_top_six = 1;
             lkl_printf("ps5: ph%c %u:%llu/%llu/%llu\n", q == 0 ? 'w' : 'x', id, LU(ph.count[id] - ph_prev.count[id]), LU(ms_of(ph.wall_tsc[id] - ph_prev.wall_tsc[id])), LU(ms_of(ph.max_tsc[id])));
         }
     }
+    if (!reacq_in_top_six && ph.count[PH_EXIT_REACQ] != ph_prev.count[PH_EXIT_REACQ])
+        lkl_printf("ps5: phw %u:%llu/%llu/%llu\n", PH_EXIT_REACQ,
+                   LU(ph.count[PH_EXIT_REACQ] - ph_prev.count[PH_EXIT_REACQ]),
+                   LU(ms_of(ph.wall_tsc[PH_EXIT_REACQ] - ph_prev.wall_tsc[PH_EXIT_REACQ])),
+                   LU(ms_of(ph.max_tsc[PH_EXIT_REACQ])));
     copy_words(&ph_prev, &ph, sizeof(ph));
 }
 

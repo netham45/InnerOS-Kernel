@@ -472,6 +472,23 @@ int lkl_cpu_get_task(unsigned long site)
 	return lkl_cpu_get_as(site, true);
 }
 
+int lkl_cpu_get_for_bind(void)
+{
+	return lkl_cpu_get_on(-1, (unsigned long)__builtin_return_address(0),
+			      false);
+}
+
+int lkl_cpu_try_get_for_bind(void)
+{
+	struct lkl_cpu *cpu;
+	int ret = __cpu_try_get_lock(1, false, -1, true, &cpu);
+
+	__cpu_try_get_unlock(ret, 1);
+	if (ret > 0 && cpu->count == 1)
+		lkl_cpu_enter(cpu);
+	return ret == -EAGAIN ? 0 : ret;
+}
+
 int lkl_cpu_get_for(int nr)
 {
 	int held = lkl_cpu_self();

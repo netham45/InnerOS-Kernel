@@ -50,8 +50,12 @@ int lkl_cpu_boot_get(int cpu);
 void lkl_cpu_put_for_bind(void);
 /* Top-level re-entry for a task that cannot migrate to an any-token grant. */
 int lkl_cpu_get_for(int cpu);
-/* lkl_cpu_get() that gives an exited endpoint's host thread the control task;
- * @site is the acquirer the hold is accounted to. */
+/* A host thread about to bind its own endpoint needs only a token and its
+ * idle carrier, not a reservation of the shared control task. */
+int lkl_cpu_get_for_bind(void);
+int lkl_cpu_try_get_for_bind(void);
+/* Reserve the control task for a caller that needs Linux sleepable context;
+ * @site is the caller credited for the reservation. */
 int lkl_cpu_get_task(unsigned long site);
 bool lkl_cpu_can_block(void);
 void lkl_cpu_put_blocked(void);
