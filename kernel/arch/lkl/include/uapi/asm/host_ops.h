@@ -448,7 +448,9 @@ struct lkl_host_operations {
 	unsigned long (*vmalloc_base)(unsigned long ram_end);
 };
 
-#define LKL_SMP_HOST_OPS_VERSION 4U
+#define LKL_SMP_HOST_OPS_VERSION 5U
+#define LKL_SMP_SLOT_BITS 12U
+#define LKL_SMP_SLOT_WIDTH (1U << LKL_SMP_SLOT_BITS)
 
 /*
  * Required extension for SMP builds. The host registers this separately,
@@ -460,6 +462,14 @@ struct lkl_smp_host_operations {
 	 * forgotten. NULL means the calling thread is not registered.
 	 */
 	void **(*thread_cur_slot)(void);
+	/*
+	 * FreeBSD/PS5: direct four-level radix map keyed by every bit of the
+	 * native curthread pointer. Non-FreeBSD hosts use thread_cur_slot().
+	 * Leaf entries point to a stable per-thread Linux current slot; the
+	 * host publishes/clears them on native thread acquire/release.
+	 */
+	void *const *thread_cur_root;
+	unsigned long pc_curthread_off;
 	/* Acquire without blocking or unwinding; nonzero means success. */
 	int (*mutex_trylock)(struct lkl_mutex *mutex);
 	/* Like sem_down; if DEAD unwinds the wait, first call cancel. */

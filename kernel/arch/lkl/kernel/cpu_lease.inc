@@ -750,9 +750,10 @@ static void lkl_cpu_put_internal(bool release_control)
 	/* Detached endpoints put directly; an attached task must jump out. */
 	if (cpu->count == 1 && !lkl_cpu_stopping() &&
 	    lkl_sched_token_current(cpu->id) != READ_ONCE(cpu->idle_host)) {
-		if (unlikely(lkl_sched_token_current(cpu->id) != current))
+		struct thread_info *ti = current_thread_info();
+		if (unlikely(lkl_sched_token_current(cpu->id) != ti->task))
 			LKL_CPU_PROTOCOL_BUG_LOCKED("put of mismatched attached task\n");
-		if (!test_ti_thread_flag(current_thread_info(), TIF_HOST_THREAD))
+		if (!test_ti_thread_flag(ti, TIF_HOST_THREAD))
 			LKL_CPU_PROTOCOL_BUG_LOCKED("put of active kernel task\n");
 		lkl_sched_profile_event(LKL_SCHED_PROFILE_FAIRNESS_PASS);
 		if (in_interrupt())

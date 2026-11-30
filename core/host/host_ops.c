@@ -162,13 +162,16 @@ host_op_thread_yield(unsigned int usec)
 int
 lkl_host_register_smp_ops(void)
 {
-    static const struct lkl_smp_host_operations ops = {
+    static struct lkl_smp_host_operations ops = {
         .version = LKL_SMP_HOST_OPS_VERSION,
         .thread_cur_slot = host_op_thread_cur_slot,
         .mutex_trylock = host_op_mutex_trylock,
         .sem_down_cleanup = host_op_sem_down_cleanup,
         .thread_yield = host_op_thread_yield,
     };
+
+    ops.thread_cur_root = host_op_thread_cur_root();
+    ops.pc_curthread_off = host_kabi->pcpu_pc_curthread;
 
     return lkl_register_smp_host_ops(&ops, sizeof(ops));
 }

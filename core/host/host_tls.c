@@ -24,16 +24,16 @@ static struct host_rec *rec_tab[REC_BUCKETS];
  * This uses no native struct thread field: td_emuldata belongs to the
  * endpoint ABI, and arbitrary kthreads/control threads do not own it.
  */
-#define SLOT_BITS 12u
-#define SLOT_WIDTH (1u << SLOT_BITS)
+#define SLOT_BITS LKL_SMP_SLOT_BITS
+#define SLOT_WIDTH LKL_SMP_SLOT_WIDTH
 #define SLOT_INDEX(address, shift) (((address) >> (shift)) & (SLOT_WIDTH - 1))
 struct slot_node {
     void *entry[SLOT_WIDTH];
 };
 static struct slot_node cur_slot_root;
 
-/* Only three dependent loads; no allocation branch or loop in current(). */
-static __attribute__((always_inline)) inline struct host_rec **
+/* Only three dependent node loads; the leaf holds a stable current slot. */
+static __attribute__((always_inline)) inline void ***
 cur_slot_lookup(void *td)
 {
     unsigned long address = (unsigned long)td;
@@ -51,11 +51,11 @@ cur_slot_lookup(void *td)
                            __ATOMIC_ACQUIRE);
     if (node == NULL)
         return NULL;
-    return (struct host_rec **)&node->entry[SLOT_INDEX(address, 0)];
+    return (void ***)&node->entry[SLOT_INDEX(address, 0)];
 }
 
 /* Slow first use: publish each missing node once, never reclaim until fini. */
-static struct host_rec **
+static void ***
 cur_slot_acquire(void *td)
 {
     unsigned long address = (unsigned long)td;
@@ -81,7 +81,7 @@ cur_slot_acquire(void *td)
         }
         node = child;
     }
-    return (struct host_rec **)&node->entry[SLOT_INDEX(address, 0)];
+    return (void ***)&node->entry[SLOT_INDEX(address, 0)];
 }
 
 static void
@@ -135,13 +135,18 @@ host_rec_find(void *td)
 }
 
 #ifdef LKL_SMP
+void *const *
+host_op_thread_cur_root(void)
+{
+    return cur_slot_root.entry;
+}
+
 void **
 host_op_thread_cur_slot(void)
 {
-    struct host_rec **leaf = cur_slot_lookup(host_curthread());
-    struct host_rec *r = leaf ? __atomic_load_n(leaf, __ATOMIC_ACQUIRE) : NULL;
+    void ***leaf = cur_slot_lookup(host_curthread());
 
-    return r ? &r->linux_current : NULL;
+    return leaf ? __atomic_load_n(leaf, __ATOMIC_ACQUIRE) : NULL;
 }
 #endif
 
@@ -152,7 +157,7 @@ host_rec_acquire(void *td)
     struct host_rec *r, *head;
     void *none;
 #ifdef LKL_SMP
-    struct host_rec **slot;
+    void ***slot;
 #endif
 
     r = host_rec_find(td);
@@ -168,7 +173,7 @@ host_rec_acquire(void *td)
         if (__atomic_compare_exchange_n(&r->td, &none, td, 0, __ATOMIC_SEQ_CST,
                                         __ATOMIC_SEQ_CST)) {
 #ifdef LKL_SMP
-            __atomic_store_n(slot, r, __ATOMIC_RELEASE);
+            __atomic_store_n(slot, &r->linux_current, __ATOMIC_RELEASE);
 #endif
             return r;
         }
@@ -183,7 +188,7 @@ host_rec_acquire(void *td)
     } while (!__atomic_compare_exchange_n(&rec_tab[h], &head, r, 0,
                                           __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
 #ifdef LKL_SMP
-    __atomic_store_n(slot, r, __ATOMIC_RELEASE);
+    __atomic_store_n(slot, &r->linux_current, __ATOMIC_RELEASE);
 #endif
     return r;
 }
@@ -204,8 +209,7 @@ host_rec_release(struct host_rec *r)
     r->entry = NULL;
 #ifdef LKL_SMP
     r->linux_current = NULL;
-    __atomic_store_n(cur_slot_lookup(r->td), (struct host_rec *)0,
-                     __ATOMIC_RELEASE);
+    __atomic_store_n(cur_slot_lookup(r->td), (void **)0, __ATOMIC_RELEASE);
 #endif
     r->unwind_inhibit = 0;              /* a record is reused by a later thread (same td, or the first free one): no inhibit/budget of the previous owner */
     H_STORE(&r->ctl_budget_ms, 0);

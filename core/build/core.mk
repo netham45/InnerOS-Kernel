@@ -34,6 +34,8 @@ endif
 CORE_CONTAINERS ?= 0              # 1: kernel gets config/lkl-containers.fragment (container blob; default off)
 # 1: SMP kernel fragment and core-side multi-token support (default off).
 CORE_SMP ?= 0
+# Opt-in release diagnostic kernel: hung-task reports, paired with LKL_SLEEP_DIAG in ps5/release/core.env.
+CORE_DIAG ?= 0
 # The PS5 profiler requests and drains stack samples for each CPU;
 # keep FreeBSD's SMP polling path and unused diagnostic ABI unchanged.
 CORE_KCFLAGS = $(KCFLAGS)$(if $(and $(filter ps5,$(LKL_TARGET)),$(filter 1,$(CORE_SMP))), -DLKL_PS5_TOKEN_SAMPLER=1)
@@ -106,7 +108,7 @@ CORE_BUILDER = python3 core/build/build.py --build '$(CORE_BUILD)' \
 	--jobs '$(CORE_JOBS)' --cc '$(CORE_CC)' --ld '$(CORE_LD)' \
 	--objcopy '$(CORE_OBJCOPY)' --objdump '$(CORE_OBJDUMP)' \
 	--core-test '$(LKL_CORE_TEST)' --image '$(CORE_CONTAINER_IMAGE)' --kcflags='$(KCFLAGS)' --version='$(CORE_VERSION)' --lkl-target '$(LKL_TARGET)' --quartet '$(CORE_QUARTET)' --quartet-shim '$(CORE_QUARTET_SHIM)' --thp '$(CORE_THP)' --ps5-stages '$(PS5_CORE_STAGES)' --ps5-extra-cflags='$(PS5_EXTRA_CFLAGS)' $(if $(filter 1,$(CORE_CONTAINERS)),--containers) \
-	--smp '$(CORE_SMP)' \
+	--smp '$(CORE_SMP)' --diag '$(CORE_DIAG)' \
 	--cache '$(CORE_KERNEL_CACHE)' --cache-gb '$(CORE_KERNEL_CACHE_GB)'
 CORE_PRIVATE_BUILDER = python3 core/build/private.py --name '$(PRIVATE)' \
 	--source '$(CORE_LKL_SOURCE)' --jobs '$(CORE_JOBS)' --cc '$(CORE_CC)' \
@@ -163,7 +165,7 @@ core-kernel:
 	$(CORE_BUILDER) --target core-kernel-native
 
 core-kernel-native: $(CORE_BUILD)/source-inputs.json
-	python3 core/build/kernel.py --output $(CORE_KERNEL_BUILD) --source $(CORE_LKL_SOURCE) --jobs $(CORE_JOBS) --cc $(CORE_CC) --kcflags='$(CORE_KCFLAGS)' $(if $(filter 1,$(CORE_CONTAINERS)),--containers) $(if $(filter 1,$(CORE_QUARTET)),--quartet) $(if $(filter 1,$(CORE_THP)),--thp) $(if $(filter 1,$(CORE_SMP)),--smp) --cache '$(CORE_KERNEL_CACHE)' --cache-gb '$(CORE_KERNEL_CACHE_GB)'
+	python3 core/build/kernel.py --output $(CORE_KERNEL_BUILD) --source $(CORE_LKL_SOURCE) --jobs $(CORE_JOBS) --cc $(CORE_CC) --kcflags='$(CORE_KCFLAGS)' $(if $(filter 1,$(CORE_CONTAINERS)),--containers) $(if $(filter 1,$(CORE_QUARTET)),--quartet) $(if $(filter 1,$(CORE_THP)),--thp) $(if $(filter 1,$(CORE_SMP)),--smp) $(if $(filter 1,$(CORE_DIAG)),--diag) --cache '$(CORE_KERNEL_CACHE)' --cache-gb '$(CORE_KERNEL_CACHE_GB)'
 
 $(CORE_KERNEL_BUILD)/kernel/lkl.o: core-kernel-native
 	@test -s $@

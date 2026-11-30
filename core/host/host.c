@@ -200,6 +200,10 @@ lkl_host_init(const struct lkl_kimports *ki, const struct lkl_kabi *kabi,
         kabi->thread_td_kstack_pages == LKL_KABI_ABSENT ||
         kabi->vm_page_phys_addr == LKL_KABI_ABSENT || kabi->mtx_mtx_lock == LKL_KABI_ABSENT)
         return LKL_EINVAL;
+#ifdef LKL_SMP
+    if (kabi->pcpu_pc_curthread == LKL_KABI_ABSENT)
+        return LKL_EINVAL;
+#endif
     if (cfg != NULL && cfg->one_cpu_plus1 != 0) {
         if (ki->cpuset_setthread == NULL)
             return LKL_ENOTSUP;                             /* an older loader, the PS5: no such import */

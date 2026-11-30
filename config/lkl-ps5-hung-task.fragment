@@ -1,0 +1,4 @@
+# Diagnostic PS5 core only: report blocked guest tasks without guest SSH.
+CONFIG_DETECT_HUNG_TASK=y
+CONFIG_DEFAULT_HUNG_TASK_TIMEOUT=30
+# CONFIG_BOOTPARAM_HUNG_TASK_PANIC is not set

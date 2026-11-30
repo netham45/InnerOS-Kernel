@@ -72,8 +72,9 @@ static const struct lkl_smp_host_operations *smp_host_ops;
 int lkl_register_smp_host_ops(const struct lkl_smp_host_operations *smp_ops, unsigned long size)
 {
     if (size != sizeof(*smp_ops) || smp_ops->version != LKL_SMP_HOST_OPS_VERSION ||
-        !smp_ops->thread_cur_slot || !smp_ops->mutex_trylock ||
-        !smp_ops->sem_down_cleanup || !smp_ops->thread_yield)
+        !smp_ops->thread_cur_slot || !smp_ops->thread_cur_root ||
+        !smp_ops->mutex_trylock || !smp_ops->sem_down_cleanup ||
+        !smp_ops->thread_yield)
         return -EINVAL;
     smp_host_ops = smp_ops;
     return 0;
@@ -86,19 +87,35 @@ struct slot_ctx {
     struct lkl_sem *gate;
 };
 
+static void **direct_slot(void)
+{
+    unsigned long td = (unsigned long)host_test_curthread();
+    void *const *node = smp_host_ops->thread_cur_root;
+    unsigned int shift;
+
+    for (shift = 3 * LKL_SMP_SLOT_BITS; shift; shift -= LKL_SMP_SLOT_BITS) {
+        node = __atomic_load_n(&node[(td >> shift) & (LKL_SMP_SLOT_WIDTH - 1)],
+                               __ATOMIC_ACQUIRE);
+        if (!node)
+            return NULL;
+    }
+    return __atomic_load_n(&node[td & (LKL_SMP_SLOT_WIDTH - 1)], __ATOMIC_ACQUIRE);
+}
+
 static void slot_thread(void *arg)
 {
     struct slot_ctx *ctx = arg;
     void **slot = smp_host_ops->thread_cur_slot();
     int i;
 
-    CHECK(slot != NULL && *slot == NULL);
+    CHECK(slot != NULL && slot == direct_slot() && *slot == NULL);
     if (!slot)
         return;
     *slot = ctx->identity;
     ops->sem_down(ctx->gate);
     for (i = 0; i < 1000; i++)
-        CHECK(smp_host_ops->thread_cur_slot() == slot && *slot == ctx->identity);
+        CHECK(smp_host_ops->thread_cur_slot() == slot && direct_slot() == slot &&
+              *slot == ctx->identity);
 }
 
 static void test_current_slot(void)
@@ -110,21 +127,22 @@ static void test_current_slot(void)
     int i, ids[4];
 
     lkl_host_thread_forget();          /* init may already have waited here */
-    CHECK(smp_host_ops->thread_cur_slot() == NULL);
+    CHECK(smp_host_ops->thread_cur_slot() == NULL && direct_slot() == NULL);
     lkl_host_stack_set(0, 0);        /* create this native thread's record */
     slot = smp_host_ops->thread_cur_slot();
-    CHECK(slot != NULL && *slot == NULL);
+    CHECK(slot != NULL && slot == direct_slot() && *slot == NULL);
     if (!slot)
         return;
     *slot = (void *)0x1234;
     for (i = 0; i < 1000; i++)
-        CHECK(smp_host_ops->thread_cur_slot() == slot && *slot == (void *)0x1234);
+        CHECK(smp_host_ops->thread_cur_slot() == slot && direct_slot() == slot &&
+              *slot == (void *)0x1234);
 
     lkl_host_thread_forget();
-    CHECK(smp_host_ops->thread_cur_slot() == NULL);
+    CHECK(smp_host_ops->thread_cur_slot() == NULL && direct_slot() == NULL);
     lkl_host_stack_set(0, 0);        /* same td, recycled or new record */
     reused = smp_host_ops->thread_cur_slot();
-    CHECK(reused != NULL && *reused == NULL);
+    CHECK(reused != NULL && reused == direct_slot() && *reused == NULL);
     gate = ops->sem_alloc(0);
     CHECK(gate != NULL);
     if (!gate)
@@ -142,7 +160,8 @@ static void test_current_slot(void)
         if (threads[i])
             CHECK(ops->thread_join(threads[i]) == 0);
     ops->sem_free(gate);
-    CHECK(reused && smp_host_ops->thread_cur_slot() == reused && *reused == NULL);
+    CHECK(reused && smp_host_ops->thread_cur_slot() == reused &&
+          direct_slot() == reused && *reused == NULL);
 }
 #endif
 

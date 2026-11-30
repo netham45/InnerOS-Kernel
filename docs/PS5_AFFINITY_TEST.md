@@ -30,6 +30,8 @@ The kernel image's own resource table (`~/lkl-ps5-launch/docs/PS5_CPU_RESEARCH.m
 
 `request = current & game` where `current` is read from the thread's own td (`td+0x60 -> mask`; the saved set at `td+0x608` while `sched_bind` has it bound). The thread therefore only ever asks for a SUBSET of what it has (the kernel refuses bits outside the parent cpuset with EAGAIN). Then, in order: no readable set -> `nomask`; already inside the Game cores -> `inside` (nothing asked); a CPU-mode class the gate model does not cover (0x40, ...) -> `class` (never narrowed blind); fewer than `LKL_TARGET_GAME_CORES_MIN` (2) CPUs left that the gate model admits (`request & eligible`) -> `toofew` (and `gate` when the cpuset alone would have taken it); otherwise ONE call: `0` -> `applied`, else `refused` + the errno. **A refusal keeps the old set, is never retried, and the thread runs on.** With the knob off nothing is bound, counted or printed.
 
+The 16-CPU floor uses a local bit count: `__builtin_popcountll` lowered to libgcc's unresolved `__popcountdi2` in the freestanding core without `-mpopcnt`. `ps5/release/build-core.sh` uses `core.env`'s PS5 flags without `-mpopcnt`; the local count works with that release path and leaves FreeBSD core flags unchanged.
+
 ## 4. Counters (memory only; the 15 s dump and the exit dump print them; never from a fork / mm / thread-creation path)
 
 ```

@@ -66,9 +66,34 @@ struct thread_info {
 
 /* how to get the thread information struct from C */
 #ifdef CONFIG_LKL_SMP
+static __always_inline void **lkl_thread_current_slot(void)
+{
+#ifdef CONFIG_LKL_HOST_FREEBSD_KERNEL
+	unsigned long td, off = READ_ONCE(lkl_smp_ops.pc_curthread_off);
+	void *const *node = READ_ONCE(lkl_smp_ops.thread_cur_root);
+
+	__asm__ volatile("movq %%gs:(%1), %0" : "=r"(td) : "r"(off));
+	node = smp_load_acquire(&node[(td >> (3 * LKL_SMP_SLOT_BITS)) &
+				      (LKL_SMP_SLOT_WIDTH - 1)]);
+	if (!node)
+		return NULL;
+	node = smp_load_acquire(&node[(td >> (2 * LKL_SMP_SLOT_BITS)) &
+				      (LKL_SMP_SLOT_WIDTH - 1)]);
+	if (!node)
+		return NULL;
+	node = smp_load_acquire(&node[(td >> LKL_SMP_SLOT_BITS) &
+				      (LKL_SMP_SLOT_WIDTH - 1)]);
+	if (!node)
+		return NULL;
+	return smp_load_acquire(&node[td & (LKL_SMP_SLOT_WIDTH - 1)]);
+#else
+	return lkl_smp_ops.thread_cur_slot();
+#endif
+}
+
 static inline struct thread_info *current_thread_info(void)
 {
-	void **slot = lkl_smp_ops.thread_cur_slot();
+	void **slot = lkl_thread_current_slot();
 
 	return slot ? READ_ONCE(*slot) : NULL;
 }
@@ -109,7 +134,7 @@ static inline void lkl_nap_lock_site_leave(struct lkl_nap_lock_site prior)
 #endif
 static inline void lkl_thread_set_current(struct thread_info *ti)
 {
-	WRITE_ONCE(*lkl_smp_ops.thread_cur_slot(), ti);
+	WRITE_ONCE(*lkl_thread_current_slot(), ti);
 }
 
 void lkl_thread_token_enter(int cpu);

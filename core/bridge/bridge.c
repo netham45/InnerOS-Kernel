@@ -84,11 +84,21 @@ struct br_ep {
     char host_name[LKL_BRIDGE_PATH_MAX];
 };
 
+#if LKL_MM_DIAG
+_Static_assert(CONN_MAX == LKL_BRIDGE_DIAG_CONNS, "bridge diag connection count");
+#define DIAG_ADD(c, f, n) do { __atomic_add_fetch(&(c)->diag.f, (n), __ATOMIC_RELAXED); __atomic_add_fetch(&B.diag.f, (n), __ATOMIC_RELAXED); } while (0)
+#else
+#define DIAG_ADD(c, f, n) do { } while (0)
+#endif
+
 struct br_conn {
     lkl_u32 live, gen, ep;
     int fd;
     void *fp, *so;
     int aborted;                                 /* a descriptor arrived that cannot be bridged: every later call fails */
+#if LKL_MM_DIAG
+    struct lkl_bridge_recv_diag diag;
+#endif
 };
 
 /* A pipe relay: the native end the core reads or writes on behalf of one Linux pipe end (the guest relay thread moves the bytes).  A relay lives and dies with its parent
@@ -121,6 +131,9 @@ static struct {
     lkl_thread_t tid;
     lkl_u32 up, stop, inflight, version;
     struct lkl_bridge_stats st;
+#if LKL_MM_DIAG
+    struct lkl_bridge_recv_diag diag;
+#endif
 } B;
 
 static lkl_u32 init_state;                       /* 0 down, 1 starting, 2 up (outside B: zero(&B) must not reset a live gate) */
@@ -712,6 +725,7 @@ op_recv(struct br_conn *c, struct lkl_bridge_request *r)
     int reject = 0;
 
     r->nrights = 0;
+    DIAG_ADD(c, calls, 1);
     if (c->aborted)
         return -LX_ECONNRESET;
     zero(uiob, sizeof(uiob));
@@ -727,11 +741,16 @@ op_recv(struct br_conn *c, struct lkl_bridge_request *r)
         nfd = rights_collect(control, fds, LKL_BRIDGE_MAX_RIGHTS);
     resid = e == 0 ? *(long *)(uiob + KB->uio_uio_resid) : (long)r->length;
     got = (long)r->length - resid;
+    if (e == 0 && got > 0)
+        DIAG_ADD(c, messages, 1);
+    if (nfd != 0)
+        DIAG_ADD(c, fds, nfd);
     if (nfd > LKL_BRIDGE_MAX_RIGHTS) {
         for (i = 0; i < LKL_BRIDGE_MAX_RIGHTS; i++)
             (void)KI->kern_close(td, fds[i]);
         conn_abort(c);
         ST_ADD(rights_rejected, 1);
+        DIAG_ADD(c, rejected, 1);
         return -LX_ECONNRESET;
     }
     if (nfd != 0) {
@@ -754,6 +773,7 @@ op_recv(struct br_conn *c, struct lkl_bridge_request *r)
                     r->rights[done].handle = (unsigned long)info.id;
                     r->rights[done].address = (unsigned long)info.kva;
                     r->rights[done].length = (unsigned long)info.len;
+                    DIAG_ADD(c, shm, 1);
                     done++;
                 } else if (ie == FB_EINVAL && fd_is_empty(td, fds[i])) {
                     r->rights[done].kind = LKL_BRIDGE_RIGHT_INERT;      /* Linux gets its own /dev/null in place of it */
@@ -763,6 +783,7 @@ op_recv(struct br_conn *c, struct lkl_bridge_request *r)
                     r->rights[done].length = 0;
                     done++;
                     ST_ADD(rights_inert, 1);
+                    DIAG_ADD(c, inert, 1);
                 } else if (ie == FB_EINVAL && relay_adopt(c, fds[i], &rh)) {
                     r->rights[done].kind = LKL_BRIDGE_RIGHT_RELAY;      /* the guest makes a Linux pipe and RELAY_WRITEs what is written into it */
                     r->rights[done].flags = LKL_BRIDGE_RELAY_DIR_TO_SERVER;
@@ -771,6 +792,7 @@ op_recv(struct br_conn *c, struct lkl_bridge_request *r)
                     r->rights[done].length = 0;
                     done++;
                     keep = 1;
+                    DIAG_ADD(c, relay, 1);
                 } else {
                     reject = 1;
                 }
@@ -785,6 +807,7 @@ op_recv(struct br_conn *c, struct lkl_bridge_request *r)
             r->nrights = 0;
             conn_abort(c);                       /* closes the relays adopted from this message too */
             ST_ADD(rights_rejected, 1);
+            DIAG_ADD(c, rejected, 1);
             return -LX_ECONNRESET;
         }
         r->nrights = done;
@@ -1472,6 +1495,39 @@ lkl_bridge_stats_get(struct lkl_bridge_stats *out)
     out->window_slots = ws.slots_live;
     out->window_objs = ws.objs_live;
 }
+
+#if LKL_MM_DIAG
+void lkl_bridge_recv_diag_snapshot(struct lkl_bridge_recv_diag *out)
+{
+    const lkl_u64 *src = (const lkl_u64 *)&B.diag;
+    lkl_u64 *dst = (lkl_u64 *)out;
+    unsigned i;
+
+    for (i = 0; i < sizeof(*out) / sizeof(lkl_u64); i++)
+        dst[i] = __atomic_load_n(&src[i], __ATOMIC_RELAXED);
+}
+
+void lkl_bridge_conn_diag_snapshot(unsigned index, struct lkl_bridge_conn_diag *out)
+{
+    const struct br_conn *c;
+    const lkl_u64 *src;
+    lkl_u64 *dst;
+    unsigned i;
+
+    if (index >= CONN_MAX) {
+        zero(out, sizeof(*out));
+        return;
+    }
+    c = &B.conns[index];
+    out->live = __atomic_load_n(&c->live, __ATOMIC_RELAXED);
+    out->gen = __atomic_load_n(&c->gen, __ATOMIC_RELAXED);
+    out->ep = __atomic_load_n(&c->ep, __ATOMIC_RELAXED);
+    src = (const lkl_u64 *)&c->diag;
+    dst = (lkl_u64 *)&out->recv;
+    for (i = 0; i < sizeof(out->recv) / sizeof(lkl_u64); i++)
+        dst[i] = __atomic_load_n(&src[i], __ATOMIC_RELAXED);
+}
+#endif
 
 int
 lkl_bridge_ctl(void *td, struct lkl_ctl_bridge_args *a)

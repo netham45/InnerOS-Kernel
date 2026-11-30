@@ -68,6 +68,7 @@ int main(void)
 {
     struct td *t, *u, *v;
     unsigned long long game = LKL_TARGET_GAME_CORES_MASK;
+    unsigned mask;
 
     /* one constant: the user mask 0..12, the kernel's reversed numbering derived from it (the resource table's `Internal reverse16` column) */
     CHECK(LKL_TARGET_GAME_CORES_USER_MASK == 0x1fffu);
@@ -76,6 +77,16 @@ int main(void)
     CHECK(LKL_CPU_REV16(0xea00u) == 0x0057ull);             /* SYSTEM: user 9,11,13,14,15 = internal 0,1,2,4,6 */
     CHECK((game & 0x0007ull) == 0);                         /* the System-only cores (user 13,14,15 = internal 0,1,2) are not in it */
     CHECK(LKL_TARGET_GAME_CORES_MIN == 2u);
+    /* All native masks, including the two-CPU floor boundary and sparse sets. */
+    for (mask = 0; mask <= PS5_ALL_CPUS; mask++) {
+        unsigned value = mask, count = 0;
+
+        while (value) {
+            count += value & 1u;
+            value >>= 1;
+        }
+        CHECK(cpu_mask_popcount16(mask) == count);
+    }
 
     ps5_cpu_set_override = mock_setthread;
     CHECK(lkl_host_cpu_hook == NULL);

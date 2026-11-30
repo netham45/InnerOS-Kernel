@@ -162,6 +162,7 @@ def main():
     p.add_argument('--quartet', action='store_true', help='append config/lkl-ps5.config: usermode quartets, 16 KiB projection granule (LKL_TARGET=ps5 and the quartet-shim test blobs)')
     p.add_argument('--thp', action='store_true', help='opt-in: also append config/lkl-ps5-thp.config (guest THP; needs --quartet; the core must be built with LKL_PS5_MAP2M, make CORE_THP=1)')
     p.add_argument('--smp', action='store_true', help='append config/lkl-smp.fragment (make CORE_SMP=1)')
+    p.add_argument('--diag', action='store_true', help='append PS5 hung-task diagnostic config (make CORE_DIAG=1)')
     p.add_argument('--cache', type=Path, default=Path.home() / '.cache/lkl-core/kernel-v1')
     p.add_argument('--cache-gb', type=float, default=12)
     args = p.parse_args()
@@ -170,7 +171,7 @@ def main():
     pin = (ROOT / 'kernel/.upstream').read_text().strip()
     commit, baseline = upstream_config(args.source, pin)
     toolchain, environment = toolchain_identity(args.cc), build_environment()
-    inputs = identity(ROOT, commit, baseline, args.host_mode, args.kcflags, toolchain, environment, args.containers, args.quartet, args.thp, args.smp)
+    inputs = identity(ROOT, commit, baseline, args.host_mode, args.kcflags, toolchain, environment, args.containers, args.quartet, args.thp, args.smp, args.diag)
     fragment = (ROOT / 'config/lkl-systemd.config').read_bytes()
     if digest(fragment) != inputs['config_fragment_sha256']:
         raise ValueError('kernel configuration changed while snapshotting')
@@ -194,6 +195,11 @@ def main():
         if digest(smp) != inputs['smp_fragment_sha256']:
             raise ValueError('SMP kernel configuration changed while snapshotting')
         fragment += b'\n' + smp
+    if args.diag:
+        diag = (ROOT / 'config/lkl-ps5-hung-task.fragment').read_bytes()
+        if digest(diag) != inputs['ps5_hung_task_fragment_sha256']:
+            raise ValueError('PS5 hung-task diagnostic config changed while snapshotting')
+        fragment += b'\n' + diag
 
     def build(entry):
         src = materialize(entry, args.source, commit, ROOT / 'kernel', inputs)
@@ -213,13 +219,15 @@ def main():
             required += '\nCONFIG_LKL_EXT_USER_THP=y\nCONFIG_TRANSPARENT_HUGEPAGE=y\n'
         if args.smp:
             required += '\nCONFIG_LKL_SMP=y\nCONFIG_SMP=y\nCONFIG_NR_CPUS=16\n'
+        if args.diag:
+            required += '\nCONFIG_DETECT_HUNG_TASK=y\nCONFIG_DEFAULT_HUNG_TASK_TIMEOUT=30\n'
         missing = missing_required((obj / '.config').read_text(), required)
         if missing:
             raise ValueError('effective kernel config lacks required options (unmet dependency or removed from the fragment): ' + ' '.join(missing))
         run(*command, '-j' + args.jobs, 'all')
         export_builtin_metadata(entry, obj)
         (obj / '.lkl-kcflags').write_text(args.kcflags)
-        if inputs != identity(ROOT, commit, baseline, args.host_mode, args.kcflags, toolchain, environment, args.containers, args.quartet, args.thp, args.smp):
+        if inputs != identity(ROOT, commit, baseline, args.host_mode, args.kcflags, toolchain, environment, args.containers, args.quartet, args.thp, args.smp, args.diag):
             raise ValueError('kernel inputs changed during build; cache entry not published')
 
     cache = KernelCache(args.cache, int(args.cache_gb * 1024 ** 3))

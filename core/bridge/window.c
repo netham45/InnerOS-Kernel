@@ -80,6 +80,51 @@ static lkl_u32 w_up;
 #define ST_ADD(f, n) __atomic_add_fetch(&W.st.f, (n), __ATOMIC_RELAXED)
 #define ST_SUB(f, n) __atomic_sub_fetch(&W.st.f, (n), __ATOMIC_RELAXED)
 
+enum win_refuse_reason {
+    WIN_R_NOT_SHM, WIN_R_EMPTY, WIN_R_SIZE, WIN_R_RANGE, WIN_R_SLOT,
+    WIN_R_SHM_MAP, WIN_R_OVERLAP, WIN_R_POOL_RANGE, WIN_R_POOL_REF,
+    WIN_R_POOL_SLOT, WIN_R_OBJ_SLOT, WIN_R_OBJ_CREATE, WIN_R_OBJ_MAP
+};
+
+#if LKL_MM_DIAG
+static struct lkl_win_refuse_diag refuse_diag;
+
+static void win_refuse(unsigned reason, int err, int fd, unsigned long caller)
+{
+    lkl_u64 n = __atomic_add_fetch(&refuse_diag.reasons[reason], 1, __ATOMIC_RELAXED);
+    unsigned i;
+
+    ST_ADD(refused, 1);
+    if (n <= 2) {
+        struct lkl_win_refuse_sample *s = &refuse_diag.first[reason][n - 1];
+
+        __atomic_store_n(&s->err, err, __ATOMIC_RELAXED);
+        __atomic_store_n(&s->fd, fd, __ATOMIC_RELAXED);
+        __atomic_store_n(&s->caller, caller, __ATOMIC_RELEASE);
+    }
+    for (i = 0; i < LKL_WIN_REFUSE_CALLERS; i++) {
+        unsigned long site = __atomic_load_n(&refuse_diag.callers[i].caller, __ATOMIC_RELAXED);
+
+        if (site == caller || (site == 0 &&
+            (__atomic_compare_exchange_n(&refuse_diag.callers[i].caller, &site, caller, 0,
+                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED) || site == caller))) {
+            __atomic_add_fetch(&refuse_diag.callers[i].count, 1, __ATOMIC_RELAXED);
+            return;
+        }
+    }
+    __atomic_add_fetch(&refuse_diag.caller_overflow, 1, __ATOMIC_RELAXED);
+}
+#else
+static void win_refuse(unsigned reason, int err, int fd, unsigned long caller)
+{
+    (void)reason;
+    (void)err;
+    (void)fd;
+    (void)caller;
+    ST_ADD(refused, 1);
+}
+#endif
+
 static void *
 cur_td(void)
 {
@@ -111,6 +156,15 @@ lkl_win_init(void)
         for (i = 0; i < sizeof(W); i++)
             p[i] = 0;
     }
+#if LKL_MM_DIAG
+    {
+        lkl_u32 i;
+        unsigned char *p = (unsigned char *)&refuse_diag;
+
+        for (i = 0; i < sizeof(refuse_diag); i++)
+            p[i] = 0;
+    }
+#endif
     W.budget = W_BUDGET;
     W.lock = lkl_host_hlock_alloc();
     if (W.lock == NULL)
@@ -271,13 +325,14 @@ win_overlaps(lkl_u64 wbase, lkl_u64 wlen)
 }
 
 static int
-import_common(int kfd, int at, lkl_u64 wbase, lkl_u64 wlen, struct lkl_win_info *out)
+import_common(int kfd, int at, lkl_u64 wbase, lkl_u64 wlen, struct lkl_win_info *out, unsigned long caller)
 {
     void *td = cur_td(), *fp = NULL;
     lkl_u64 size = 0, len;
     lkl_u32 flags = 0, idx;
     void *mem = NULL;
     int e;
+    unsigned reason = WIN_R_NOT_SHM;
 
     if (!__atomic_load_n(&w_up, __ATOMIC_ACQUIRE))
         return LKL_EINVAL;
@@ -288,15 +343,18 @@ import_common(int kfd, int at, lkl_u64 wbase, lkl_u64 wlen, struct lkl_win_info 
         return e;
     e = KI->shm_file_info(fp, &size, &flags);
     if (e != 0 || size == 0) {
+        reason = e != 0 ? WIN_R_NOT_SHM : WIN_R_EMPTY;
         e = e != 0 ? e : W_EINVAL;
         goto refuse;
     }
     if (size > W_MAX_OBJECT) {
+        reason = WIN_R_SIZE;
         e = W_EFBIG;
         goto refuse;
     }
     len = (size + W_PAGE - 1) & ~(W_PAGE - 1);
     if (at && (((wbase | wlen) & (W_PAGE - 1)) != 0 || wlen == 0 || wlen > len || wbase + wlen < wbase)) {
+        reason = WIN_R_RANGE;
         e = W_EINVAL;
         goto refuse;
     }
@@ -304,10 +362,13 @@ import_common(int kfd, int at, lkl_u64 wbase, lkl_u64 wlen, struct lkl_win_info 
     idx = slot_reserve(len);                            /* reserved while the (sleepable) mapping is made; never resolvable */
     lkl_host_hlock_unlock(W.lock);
     if (idx == LKL_WIN_MAX) {
+        reason = WIN_R_SLOT;
         e = W_ENOSPC;
         goto refuse;
     }
     e = KI->shm_map(fp, (lki_ulong)len, 0, &mem);
+    if (e != 0)
+        reason = WIN_R_SHM_MAP;
     if (e != 0) {
         lkl_host_hlock_lock(W.lock);
         slot_unreserve(idx, len);
@@ -336,12 +397,13 @@ import_common(int kfd, int at, lkl_u64 wbase, lkl_u64 wlen, struct lkl_win_info 
             lkl_host_hlock_unlock(W.lock);
             ST_ADD(unmap_stuck, 1);
             ST_ADD(slots_live, 1);
-            ST_ADD(refused, 1);
+            win_refuse(WIN_R_OVERLAP, W_EEXIST, kfd, caller);
             return W_EEXIST;
         }
         lkl_host_hlock_lock(W.lock);
         slot_unreserve(idx, len);
         lkl_host_hlock_unlock(W.lock);
+        reason = WIN_R_OVERLAP;
         e = W_EEXIST;
         goto refuse;
     }
@@ -372,20 +434,20 @@ import_common(int kfd, int at, lkl_u64 wbase, lkl_u64 wlen, struct lkl_win_info 
     return 0;
 refuse:
     KI->fdrop(fp, td);
-    ST_ADD(refused, 1);
+    win_refuse(reason, e, kfd, caller);
     return e;
 }
 
 int
 lkl_win_import_fd(int kfd, struct lkl_win_info *out)
 {
-    return import_common(kfd, 0, 0, 0, out);
+    return import_common(kfd, 0, 0, 0, out, (unsigned long)__builtin_return_address(0));
 }
 
 int
 lkl_win_import_fd_at(int kfd, lkl_u64 wbase, lkl_u64 wlen, struct lkl_win_info *out)
 {
-    return import_common(kfd, 1, wbase, wlen, out);
+    return import_common(kfd, 1, wbase, wlen, out, (unsigned long)__builtin_return_address(0));
 }
 
 #if LKL_TARGET_DMEM_POOL
@@ -400,11 +462,11 @@ lkl_win_import_pool_at(lkl_u64 pool, lkl_u64 poff, lkl_u64 wbase, lkl_u64 wlen, 
     if (!__atomic_load_n(&w_up, __ATOMIC_ACQUIRE))
         return LKL_EINVAL;
     if (pool == 0 || wlen == 0 || ((wbase | wlen) & (W_PAGE - 1)) != 0 || ((wbase | poff) & (W_GROUP - 1)) != 0 || wbase + wlen < wbase || poff + wlen < poff || wlen > W_MAX_OBJECT) {
-        ST_ADD(refused, 1);
+        win_refuse(WIN_R_POOL_RANGE, W_EINVAL, -1, (unsigned long)__builtin_return_address(0));
         return W_EINVAL;
     }
     if (lkl_target_dmem_pool_ref(pool, poff, wlen) != 0) {   /* the target's table has its own lock: never taken under W.lock */
-        ST_ADD(refused, 1);
+        win_refuse(WIN_R_POOL_REF, W_EINVAL, -1, (unsigned long)__builtin_return_address(0));
         return W_EINVAL;
     }
     lkl_host_hlock_lock(W.lock);
@@ -442,7 +504,7 @@ lkl_win_import_pool_at(lkl_u64 pool, lkl_u64 poff, lkl_u64 wbase, lkl_u64 wlen, 
     lkl_host_hlock_unlock(W.lock);
     if (e != 0) {
         lkl_target_dmem_pool_unref(pool);
-        ST_ADD(refused, 1);
+        win_refuse(WIN_R_POOL_SLOT, e, -1, (unsigned long)__builtin_return_address(0));
         return e;
     }
     ST_ADD(imported, 1);
@@ -807,7 +869,7 @@ lkl_win_obj_create(lkl_u64 *id)
     idx = obj_reserve();
     lkl_host_hlock_unlock(W.lock);
     if (idx == LKL_WIN_OBJ_MAX) {
-        ST_ADD(refused, 1);
+        win_refuse(WIN_R_OBJ_SLOT, W_ENOSPC, -1, (unsigned long)__builtin_return_address(0));
         return W_ENOSPC;
     }
     e = KI->shm_create(td, &fd);
@@ -832,7 +894,7 @@ lkl_win_obj_create(lkl_u64 *id)
     }
     lkl_host_hlock_unlock(W.lock);
     if (e != 0) {
-        ST_ADD(refused, 1);
+        win_refuse(WIN_R_OBJ_CREATE, e, fd, (unsigned long)__builtin_return_address(0));
         return e == W_ENOMEM ? W_ENOMEM : W_EIO;
     }
     ST_ADD(objs_created, 1);
@@ -909,7 +971,7 @@ lkl_win_obj_map(lkl_u64 id, lkl_u64 off, lkl_u64 len, struct lkl_win_info *out)
     }
     lkl_host_hlock_unlock(W.lock);
     if (idx == LKL_WIN_MAX) {
-        ST_ADD(refused, 1);
+        win_refuse(WIN_R_OBJ_SLOT, W_ENOSPC, -1, (unsigned long)__builtin_return_address(0));
         return W_ENOSPC;
     }
     e = KI->shm_map(fp, (lki_ulong)len, (lkl_s64)off, &mem);
@@ -918,7 +980,7 @@ lkl_win_obj_map(lkl_u64 id, lkl_u64 off, lkl_u64 len, struct lkl_win_info *out)
         slot_unreserve(idx, len);
         W.objs[oi].nchunks--;
         lkl_host_hlock_unlock(W.lock);
-        ST_ADD(refused, 1);
+        win_refuse(WIN_R_OBJ_MAP, e, -1, (unsigned long)__builtin_return_address(0));
         return e == W_ENOMEM ? W_ENOMEM : W_EIO;
     }
     {
@@ -1166,3 +1228,24 @@ lkl_win_stats_get(struct lkl_win_stats *out)
     out->objs_live = __atomic_load_n(&W.st.objs_live, __ATOMIC_RELAXED);
     out->unmap_stuck = __atomic_load_n(&W.st.unmap_stuck, __ATOMIC_RELAXED);
 }
+
+#if LKL_MM_DIAG
+void lkl_win_refuse_diag_snapshot(struct lkl_win_refuse_diag *out)
+{
+    unsigned i, j;
+
+    for (i = 0; i < LKL_WIN_REFUSE_REASONS; i++) {
+        out->reasons[i] = __atomic_load_n(&refuse_diag.reasons[i], __ATOMIC_RELAXED);
+        for (j = 0; j < 2; j++) {
+            out->first[i][j].caller = __atomic_load_n(&refuse_diag.first[i][j].caller, __ATOMIC_ACQUIRE);
+            out->first[i][j].err = __atomic_load_n(&refuse_diag.first[i][j].err, __ATOMIC_RELAXED);
+            out->first[i][j].fd = __atomic_load_n(&refuse_diag.first[i][j].fd, __ATOMIC_RELAXED);
+        }
+    }
+    for (i = 0; i < LKL_WIN_REFUSE_CALLERS; i++) {
+        out->callers[i].caller = __atomic_load_n(&refuse_diag.callers[i].caller, __ATOMIC_RELAXED);
+        out->callers[i].count = __atomic_load_n(&refuse_diag.callers[i].count, __ATOMIC_RELAXED);
+    }
+    out->caller_overflow = __atomic_load_n(&refuse_diag.caller_overflow, __ATOMIC_RELAXED);
+}
+#endif

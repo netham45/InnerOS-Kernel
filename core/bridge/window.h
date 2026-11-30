@@ -55,6 +55,25 @@ struct lkl_win_stats {
     lkl_u64 unmap_stuck;                        /* shm_unmap refused a slot that must be unmappable on its own: the slot stays pending (wired) */
 };
 
+#if LKL_MM_DIAG
+#define LKL_WIN_REFUSE_REASONS 13u
+#define LKL_WIN_REFUSE_CALLERS 8u
+struct lkl_win_refuse_sample {
+    unsigned long caller;
+    int err, fd;
+};
+struct lkl_win_refuse_diag {
+    lkl_u64 reasons[LKL_WIN_REFUSE_REASONS];
+    struct {
+        unsigned long caller;
+        lkl_u64 count;
+    } callers[LKL_WIN_REFUSE_CALLERS];
+    struct lkl_win_refuse_sample first[LKL_WIN_REFUSE_REASONS][2];
+    lkl_u64 caller_overflow;
+};
+void lkl_win_refuse_diag_snapshot(struct lkl_win_refuse_diag *out);
+#endif
+
 /* BOOT/teardown.  fini returns LKL_EBUSY while a slot is live (its Linux file still exists). */
 /* The wired-byte cap over all slots defaults to 1 GiB each time the window comes up; lkl_win_budget_raise lifts it to `bytes` (never lowers it; at most 8 GiB).  BOOT (core/entry/boot.c) calls it with the
  * virtio-gpu region size after the device was added: an operator who asks for a bigger host-visible region asks for that much wired FreeBSD shared memory. */

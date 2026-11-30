@@ -30,6 +30,10 @@ int host_op_thread_join(lkl_thread_t tid);
 lkl_thread_t host_op_thread_self(void);
 int host_op_thread_equal(lkl_thread_t a, lkl_thread_t b);
 void *host_op_thread_stack(unsigned long *size);
+#ifdef LKL_SMP
+void *const *host_op_thread_cur_root(void);
+void **host_op_thread_cur_slot(void);
+#endif
 
 struct lkl_tls_key *host_op_tls_alloc(void (*destructor)(void *));
 void host_op_tls_free(struct lkl_tls_key *key);

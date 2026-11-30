@@ -41,6 +41,7 @@ def main():
     p.add_argument('--quartet-shim', choices=('0', '1'), default='0', help='TEST-ONLY FreeBSD-target blob with the quartet-invariant shim projector (make CORE_QUARTET_SHIM)')
     p.add_argument('--thp', choices=('0', '1'), default='0', help='opt-in PS5 guest THP: kernel fragment config/lkl-ps5-thp.config + core -DLKL_PS5_MAP2M (make CORE_THP; default 0)')
     p.add_argument('--smp', choices=('0', '1'), default='0', help='SMP kernel and core (make CORE_SMP=1)')
+    p.add_argument('--diag', choices=('0', '1'), default='0', help='PS5 hung-task diagnostics (make CORE_DIAG=1)')
     p.add_argument('--cache', type=Path, default=Path.home() / '.cache/lkl-core/kernel-v1')
     p.add_argument('--cache-gb', default='12')
     args = p.parse_args()
@@ -70,7 +71,7 @@ def main():
                'CORE_KERNEL_CACHE_GB=' + args.cache_gb,
                'CORE_CONTAINERS=' + ('1' if args.containers else '0'),
                'CORE_QUARTET=' + args.quartet, 'CORE_QUARTET_SHIM=' + args.quartet_shim, 'CORE_THP=' + args.thp,
-               'CORE_SMP=' + args.smp,
+               'CORE_SMP=' + args.smp, 'CORE_DIAG=' + args.diag,
                'LKL_TARGET=' + args.lkl_target, 'PS5_CORE_STAGES=' + args.ps5_stages,
                'PS5_EXTRA_CFLAGS=' + args.ps5_extra_cflags]
     required = [make, args.cc, args.ld, args.objcopy, args.objdump, 'as', 'ar', 'nm',

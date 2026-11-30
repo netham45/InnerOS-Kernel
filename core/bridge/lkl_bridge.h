@@ -25,6 +25,18 @@ int lkl_bridge_fini(void);
 /* LKL_CTL_BRIDGE; `a` is the kernel copy.  Returns 0 or a FreeBSD errno; `a->stats` is always filled. */
 int lkl_bridge_ctl(void *td, struct lkl_ctl_bridge_args *a);
 void lkl_bridge_stats_get(struct lkl_bridge_stats *out);
+#if LKL_MM_DIAG
+#define LKL_BRIDGE_DIAG_CONNS 64u
+struct lkl_bridge_recv_diag {
+    lkl_u64 calls, messages, fds, shm, inert, relay, rejected;
+};
+struct lkl_bridge_conn_diag {
+    lkl_u32 live, gen, ep;
+    struct lkl_bridge_recv_diag recv;
+};
+void lkl_bridge_recv_diag_snapshot(struct lkl_bridge_recv_diag *out);
+void lkl_bridge_conn_diag_snapshot(unsigned index, struct lkl_bridge_conn_diag *out);
+#endif
 /* The bridge's op table entry (what Linux calls). */
 int lkl_bridge_call(int operation, struct lkl_bridge_request *request);
 

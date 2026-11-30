@@ -14,6 +14,9 @@
 #include "lkl_mm.h"
 #include "window.h"
 #include "ps5_ad_shmmap.h"
+#if LKL_MM_DIAG
+#include "lkl_bridge.h"
+#endif
 #include <uapi/asm/lkl_control_acct.h>
 
 extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
@@ -26,6 +29,52 @@ extern void lkl_win_stats_get(struct lkl_win_stats *out) __attribute__((weak));
 extern void ps5_ad_shmmap_stats(struct ps5_shmmap_stats *out) __attribute__((weak));
 
 #define LU(x) ((unsigned long long)(x))
+
+#if LKL_MM_DIAG
+static void lease_bridge_window_diag(void)
+{
+    static unsigned char first_printed[LKL_WIN_REFUSE_REASONS][2];
+    struct lkl_win_refuse_diag d;
+    struct lkl_bridge_recv_diag recv;
+    struct lkl_bridge_conn_diag conn;
+    struct lkl_bridge_stats bs;
+    unsigned i, j;
+
+    lkl_win_refuse_diag_snapshot(&d);
+    lkl_bridge_recv_diag_snapshot(&recv);
+    lkl_bridge_stats_get(&bs);
+    lkl_printf("ps5: bridge diag calls=%llu recv_calls=%llu msgs=%llu fds=%llu shm=%llu inert=%llu relay=%llu reject=%llu rights_in=%llu rights_inert=%llu relay_opened=%llu recv_bytes=%llu\n",
+               LU(bs.calls), LU(recv.calls), LU(recv.messages), LU(recv.fds), LU(recv.shm), LU(recv.inert),
+               LU(recv.relay), LU(recv.rejected), LU(bs.rights_in), LU(bs.rights_inert), LU(bs.relays_opened), LU(bs.bytes_from_server));
+    for (i = 0; i < LKL_BRIDGE_DIAG_CONNS; i++) {
+        lkl_bridge_conn_diag_snapshot(i, &conn);
+        if (!conn.live || (conn.recv.fds == 0 && conn.recv.messages < 1000))
+            continue;
+        lkl_printf("ps5: bridge conn=%u gen=%u ep=%u recv=%llu msgs=%llu fds=%llu shm=%llu inert=%llu relay=%llu reject=%llu\n",
+                   i, conn.gen, conn.ep, LU(conn.recv.calls), LU(conn.recv.messages), LU(conn.recv.fds),
+                   LU(conn.recv.shm), LU(conn.recv.inert), LU(conn.recv.relay), LU(conn.recv.rejected));
+    }
+    for (i = 0; i < LKL_WIN_REFUSE_REASONS; i++) {
+        if (d.reasons[i] == 0)
+            continue;
+        lkl_printf("ps5: win refuse reason=%u count=%llu\n", i, LU(d.reasons[i]));
+        for (j = 0; j < 2; j++) {
+            struct lkl_win_refuse_sample *s = &d.first[i][j];
+
+            if (s->caller != 0 && !first_printed[i][j]) {
+                lkl_printf("ps5: win refuse first reason=%u caller=%p fd=%d errno=%d\n",
+                           i, (void *)s->caller, s->fd, s->err);
+                first_printed[i][j] = 1;
+            }
+        }
+    }
+    for (i = 0; i < LKL_WIN_REFUSE_CALLERS; i++)
+        if (d.callers[i].caller != 0)
+            lkl_printf("ps5: win refuse caller=%p count=%llu\n", (void *)d.callers[i].caller, LU(d.callers[i].count));
+    if (d.caller_overflow != 0)
+        lkl_printf("ps5: win refuse caller_overflow=%llu\n", LU(d.caller_overflow));
+}
+#endif
 
 extern int lkl_cpu_acct_longholds_snapshot(struct k_longholds *out);
 
@@ -340,5 +389,8 @@ void ps5_lease_stats_line(void)
                    (unsigned)LKL_WIN_MAX, LU(ws.bytes_live >> 20), LU(ws.imported), LU(ws.released), LU(ws.refused), LU(ws.unmap_stuck), (unsigned)ws.objs_live, LU(ws.objs_created), LU(ws.obj_chunks),
                    (unsigned)sm.live, (unsigned)PS5_SHMMAP_MAX, (unsigned)sm.maps, (unsigned)sm.unmaps, (unsigned)sm.refused);
     }
+#if LKL_MM_DIAG
+    lease_bridge_window_diag();
+#endif
     __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
 }

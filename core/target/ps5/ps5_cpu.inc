@@ -52,6 +52,19 @@ int (*ps5_cpu_set_override)(int tid, void *mask);
 #define CPU_ADD(x) ((void)__atomic_add_fetch(&(x), 1, __ATOMIC_RELAXED))
 #define CPU_ST(x, v) __atomic_store_n(&(x), (v), __ATOMIC_RELAXED)
 
+/* Sony exposes 16 CPUs. GCC lowers __builtin_popcountll to __popcountdi2
+ * without -mpopcnt, but the freestanding core has no libgcc at link time. */
+static unsigned
+cpu_mask_popcount16(unsigned long long mask)
+{
+    unsigned x = (unsigned)mask & (unsigned)PS5_ALL_CPUS;
+
+    x -= (x >> 1) & 0x5555u;
+    x = (x & 0x3333u) + ((x >> 2) & 0x3333u);
+    x = (x + (x >> 4)) & 0x0f0fu;
+    return (x & 0xffu) + (x >> 8);
+}
+
 /* The thread's current allowed set, 0 when unreadable (plain loads of struct thread memory, UMA_ZONE_NOFREE as the priority snapshot; the thread is the caller itself, or a child nothing else can
  * reach yet, so the set pointer cannot be swapped under us). */
 static unsigned long long
@@ -131,8 +144,8 @@ cpu_hook(int role, void *td, const char *name)
         CPU_ADD(k->cls);                         /* a CPU-mode class the gate model does not cover: never narrow it blind */
         return -1;
     }
-    if ((unsigned)__builtin_popcountll(req & elig) < LKL_TARGET_GAME_CORES_MIN) {
-        if ((unsigned)__builtin_popcountll(req) >= LKL_TARGET_GAME_CORES_MIN)
+    if (cpu_mask_popcount16(req & elig) < LKL_TARGET_GAME_CORES_MIN) {
+        if (cpu_mask_popcount16(req) >= LKL_TARGET_GAME_CORES_MIN)
             CPU_ADD(k->gate);                    /* the cpuset would take it, the scheduler's CPU-mode gate would leave it no CPU to run on */
         CPU_ADD(k->toofew);                      /* narrowing would leave fewer runnable CPUs than the floor (or none): keep the old set */
         return -1;

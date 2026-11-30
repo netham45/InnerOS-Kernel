@@ -35,7 +35,7 @@ def overlay_files(overlay):
             for path in sorted(overlay.rglob('*')) if path.is_file()}
 
 
-def identity(root, upstream_commit, base_config, host_mode, kcflags, toolchain, environment, containers=False, quartet=False, thp=False, smp=False):
+def identity(root, upstream_commit, base_config, host_mode, kcflags, toolchain, environment, containers=False, quartet=False, thp=False, smp=False, diag=False):
     inputs = dict(format=FORMAT, upstream_commit=upstream_commit,
                 overlay=overlay_files(root / 'kernel'),
                 base_config_sha256=digest(base_config),
@@ -53,6 +53,8 @@ def identity(root, upstream_commit, base_config, host_mode, kcflags, toolchain, 
         inputs['thp_fragment_sha256'] = file_digest(root / 'config/lkl-ps5-thp.config')
     if smp:
         inputs['smp_fragment_sha256'] = file_digest(root / 'config/lkl-smp.fragment')
+    if diag:
+        inputs['ps5_hung_task_fragment_sha256'] = file_digest(root / 'config/lkl-ps5-hung-task.fragment')
     return inputs
 
 

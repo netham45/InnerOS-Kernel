@@ -99,8 +99,8 @@ static int put_reg(char *m, int n, const char *name, lkl_u64 v, lkl_u64 base, lk
 }
 
 /* Called by the pad on the faulting stack (nothing may fault here: the stack words are read only while they lie inside the same kernel
- * stack page span as rsp).  Writes to the log ring (LOG_READ after DEAD): line 1 = the fault (trap number, error code, cr2, rsp,
- * rflags; blob pointers are relative to the blob base) and the stack's return addresses; line 2 = the general registers at the fault. */
+ * stack page span as rsp). Writes to the log ring (LOG_READ after DEAD): fault and raw stack words, bounded task-stack location
+ * (including distance to its lower guard), then the general registers. The original RIP was replaced by pcb_onfault in trap(). */
 void lkl_fault_note(unsigned long fault_rsp)
 {
     static volatile unsigned int busy;
@@ -145,6 +145,24 @@ void lkl_fault_note(unsigned long fault_rsp)
     }
     m[n++] = '\n';
     lkl_host_log_write(m, n);
+    {
+        static const char h[] = "core: FAULT stack";
+        unsigned long size = 0;
+        unsigned long low = (unsigned long)lkl_core_host_ops.thread_stack(&size);
+        unsigned long rsp = tf ? TF64(tf_rsp) : fault_rsp;
+        unsigned long left = low && rsp >= low && rsp - low < size ?
+            rsp - low : 0;
+
+        n = 0;
+        for (i = 0; i + 1 < (int)sizeof(h); i++)
+            m[n++] = h[i];
+        n = put_reg(m, n, "low", low, base, total);
+        n = put_reg(m, n, "high", low && size <= ~0ul - low ? low + size : 0, base, total);
+        n = put_reg(m, n, "left", left, 0, 0);
+        n = put_reg(m, n, "outside", !low || rsp < low || rsp - low >= size, 0, 0);
+        m[n++] = '\n';
+        lkl_host_log_write(m, n);
+    }
     /* tf_rip is gone (trap() replaced it with this pad), so the first words at the fault rsp are the best proof of WHERE it faulted: a call's pushed
      * return address at [rsp] means the fault is in the callee's first instructions, a saved rbp/args means mid-function.  Raw words, blob pointers
      * relative, read only while they lie in the stack page span of rsp. */

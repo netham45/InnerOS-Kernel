@@ -146,6 +146,10 @@ int lkl_register_smp_host_ops(const struct lkl_smp_host_operations *ops,
 	if (ops->version != LKL_SMP_HOST_OPS_VERSION || !ops->thread_cur_slot ||
 	    !ops->mutex_trylock || !ops->sem_down_cleanup || !ops->thread_yield)
 		return -EOPNOTSUPP;
+#ifdef CONFIG_LKL_HOST_FREEBSD_KERNEL
+	if (!ops->thread_cur_root)
+		return -EOPNOTSUPP;
+#endif
 
 	lkl_smp_ops = *ops;
 	return 0;

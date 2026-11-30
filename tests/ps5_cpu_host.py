@@ -50,6 +50,19 @@ class GameCores(unittest.TestCase):
     def killed(self, r):
         self.assertNotEqual(r.returncode, 0, 'the mutant survived: ' + r.stdout)
 
+    def test_freestanding_policy_does_not_call_libgcc_popcount(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / 'build') as tmp:
+            obj = Path(tmp) / 'ps5_pri.o'
+            cmd = ['gcc', '-O2', '-ffreestanding', '-fno-builtin',
+                   '-fno-stack-protector', '-DLKL_TARGET_PS5=1',
+                   '-DPS5_PRI_HOST', *INC,
+                   '-c', str(ROOT / 'core/target/ps5/ps5_pri.c'), '-o', str(obj)]
+            built = subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT)
+            self.assertEqual(built.returncode, 0, built.stderr)
+            symbols = subprocess.run(['nm', '-u', str(obj)], capture_output=True, text=True)
+            self.assertEqual(symbols.returncode, 0, symbols.stderr)
+            self.assertNotIn('__popcount', symbols.stdout)
+
     def test_mutant_no_intersection(self):          # asks for the Game mask itself: a bit outside the parent, and a System-class thread widened
         self.killed(mutated('req = cur & (unsigned long long)LKL_TARGET_GAME_CORES_MASK;', 'req = (unsigned long long)LKL_TARGET_GAME_CORES_MASK;'))
 
@@ -60,7 +73,7 @@ class GameCores(unittest.TestCase):
         self.killed(mutated('    if (rc == 0) {\n        CPU_ADD(k->applied);', '    if (rc != 0)\n        rc = cpuset_set_fn(*(const int *)(const void *)((const unsigned char *)td + PS5_TD_TID), mask);\n    if (rc == 0) {\n        CPU_ADD(k->applied);'))
 
     def test_mutant_floor_of_one(self):             # a one-CPU result is allowed: the M79 single-CPU stall
-        self.killed(mutated('(unsigned)__builtin_popcountll(req & elig) < LKL_TARGET_GAME_CORES_MIN', '(unsigned)__builtin_popcountll(req & elig) < 1u'))
+        self.killed(mutated('cpu_mask_popcount16(req & elig) < LKL_TARGET_GAME_CORES_MIN', 'cpu_mask_popcount16(req & elig) < 1u'))
 
     def test_mutant_wrong_constant(self):           # user CPUs 0..13 would include a System-only core
         self.killed(mutated('#define LKL_TARGET_GAME_CORES_USER_MASK 0x1fffu', '#define LKL_TARGET_GAME_CORES_USER_MASK 0x3fffu', header=True))
