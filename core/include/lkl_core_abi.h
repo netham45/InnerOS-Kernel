@@ -961,6 +961,11 @@ struct lkl_snap_core {
      * A host stamp t on the host's CLOCK_MONOTONIC reads t - guest_clock_origin_ns on the guest's; 0 until the guest's clocksource is up (and in any state but RUNNING). */
     lkl_u64 guest_clock_origin_ns;
     lkl_u64 vec_segemu_redirect_count, vec_segemu_redirect_cycles;
+    /* Native address-space ENOMEM (Sony PASID retirement can be delayed):
+     * one retry count per additional fork1/vmspace_exec attempt, one terminal
+     * failure count after the bounded ~2 s wait.  Zero on non-PS5 builds. */
+    lkl_u64 proc_fork1_retries, proc_fork1_retry_failed;
+    lkl_u64 proc_vmspace_retries, proc_vmspace_retry_failed;
 };
 #define LKL_SNAP_CORE_REDIRECT_TIMING 1 /* accepted Wine far-jump / iretq count and decoded-service TSC cycles */
 #define LKL_SNAP_CORE_CLOCK_ORIGIN 1 /* struct lkl_snap_core.guest_clock_origin_ns exists (appended) */

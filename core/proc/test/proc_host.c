@@ -61,6 +61,11 @@ static struct mproc *g_mprocs;
 static pthread_mutex_t g_k_m = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_k_c = PTHREAD_COND_INITIALIZER;
 static int g_next_pid = 100;
+#ifdef PROC_RETRY_TEST_ONLY
+static _Atomic int g_retry_fork1_left, g_retry_vm_left;
+static _Atomic int g_native_limit, g_native_reap_delay_us, g_native_live_peak;
+#endif
+
 
 static struct proc g_kproc; static struct thread g_anchor_td, g_spawn_td_storage; static struct sigacts g_kps;
 static struct sysentvec g_native_vec, g_linux_vec; static struct sysent g_native_table[600], g_linux_table[600];
@@ -138,10 +143,27 @@ static int m_fork1(void *tdv, void *frv)
     if (td->td_proc != &g_kproc) atomic_fetch_add(&c_fork1_bad_parent, 1);
     CHECK_EQ(fr->fr_flags, (1 << 4) | (1 << 12) | (1 << 17));
     CHECK(fr->fr_procp != NULL && fr->fr_pidp == NULL && fr->fr_pages == 0 && fr->fr_flags2 == 0);
+#ifdef PROC_RETRY_TEST_ONLY
+    if (atomic_load(&g_retry_fork1_left) > 0 && atomic_fetch_sub(&g_retry_fork1_left, 1) > 0)
+        return 12;
+#endif
     if (g_fail_fork1) return g_fail_fork1;
     struct mproc *m = arena_calloc(sizeof(*m));
     pthread_mutex_init(&m->m, NULL); pthread_cond_init(&m->c, NULL);
     pthread_mutex_lock(&g_k_m);
+#ifdef PROC_RETRY_TEST_ONLY
+    if (g_native_limit) {
+        int live = 0;
+        for (struct mproc *q = g_mprocs; q; q = q->next)
+            live += !q->is_thread && !q->reaped;
+        if (live >= g_native_limit) {
+            pthread_mutex_unlock(&g_k_m);
+            return 12;                                     /* transient native address-space exhaustion */
+        }
+        if (live + 1 > g_native_live_peak)
+            g_native_live_peak = live + 1;
+    }
+#endif
     m->pid = g_next_pid++; m->next = g_mprocs; g_mprocs = m;
     pthread_mutex_unlock(&g_k_m);
     m->p.p_sysent = &g_native_vec; m->p.p_sigacts = &m->ps; m->p.p_pid = m->pid; m->ps = g_kps;
@@ -282,6 +304,10 @@ static int m_kern_wait6(void *tdv, int idtype, long long id, int *status, int op
     atomic_fetch_add(&c_wait6, 1);
     CHECK(td->td_proc == &g_kproc); CHECK_EQ(options & ~8, 16); CHECK(idtype == 7 || idtype == 0);
     CHECK(nowait == (idtype == 7));                         /* WNOWAIT peek on P_ALL, then the real reap by P_PID */
+#ifdef PROC_RETRY_TEST_ONLY
+    if (idtype == 0 && g_native_reap_delay_us)
+        usleep((useconds_t)g_native_reap_delay_us);
+#endif
     pthread_mutex_lock(&g_k_m);
     for (;;) {
         int children = 0;
@@ -375,9 +401,18 @@ static int m_vmspace_exec(void *p, uint64_t mn, uint64_t mx)
 {
     struct mproc *m = mp_of_proc(p);
     if (t_td->td_pflags & 0x40000000) atomic_fetch_add(&c_vmx_recursed, 1);     /* INVARIANTS: KASSERT(!(td_pflags & TDP_EXECVMSPC), "vmspace_exec recursed") */
+#ifndef PROC_RETRY_TEST_ONLY
     if (p == t_td->td_proc) t_td->td_pflags |= 0x40000000;
+#endif
     atomic_fetch_add(&c_vmspace_exec, 1); ord('E'); g_vmx.min = mn; g_vmx.max = mx;
+#ifdef PROC_RETRY_TEST_ONLY
+    if (atomic_load(&g_retry_vm_left) > 0 && atomic_fetch_sub(&g_retry_vm_left, 1) > 0)
+        return 12;
+#endif
     if (g_fail_vmspace_exec) return g_fail_vmspace_exec;
+#ifdef PROC_RETRY_TEST_ONLY
+    if (p == t_td->td_proc) t_td->td_pflags |= 0x40000000;
+#endif
     { static void *grave[1024]; static int ng; if (ng < 1024) grave[ng++] = m->vm; (void)grave; }   /* never reuse an address: vmspace identity */
     m->vm = arena_calloc(sizeof(struct vmspace)); m->p.p_vmspace = m->vm;
     return 0;
@@ -665,7 +700,6 @@ static lkl_thread_t op_thread_create(void (*f)(void *), void *a)
 static int op_thread_join(lkl_thread_t t) { atomic_fetch_add(&g_kthreads_joined, 1); return pthread_join((pthread_t)t, NULL); }
 static void op_panic(void) { abort(); }
 static struct lkl_host_operations g_hops;
-#ifdef LKL_SMP
 struct lkl_host_operations lkl_core_host_ops;
 static lkl_u64 mock_host_time(void)
 {
@@ -673,7 +707,6 @@ static lkl_u64 mock_host_time(void)
     clock_gettime(CLOCK_MONOTONIC, &now);
     return (lkl_u64)now.tv_sec * 1000000000ull + (lkl_u64)now.tv_nsec;
 }
-#endif
 
 /* ---------------------------------------------------------------------------------------- Linux side mock */
 struct ltask {
@@ -1007,6 +1040,10 @@ static void world_reset(void)
     c_l_exec = c_l_clone = c_l_exit_commit = c_l_wait4 = c_l_release = c_l_bind = c_l_unbind = c_l_attach = 0;
     memset(g_sig_seen, 0, sizeof(g_sig_seen)); g_sig_bad = 0;
     g_fail_fork1 = g_fail_vmspace_exec = g_fail_sigaction_at = g_fail_bind = 0; g_vec_inc = g_vec_dec = 0;
+#ifdef PROC_RETRY_TEST_ONLY
+    atomic_store(&g_retry_fork1_left, 0); atomic_store(&g_retry_vm_left, 0);
+    atomic_store(&g_native_limit, 0); atomic_store(&g_native_reap_delay_us, 0); atomic_store(&g_native_live_peak, 0);
+#endif
     g_xs_get_err = g_xs_set_err = 0;
     g_mprocs = NULL; g_ltasks = NULL; g_next_lpid = 1;
     c_umh_prepare = c_umh_exec_done = 0; g_umh_prepare_rc = 0; g_umh_done_n = 0; g_umh_ops = NULL; g_exec_hook = NULL;
@@ -3389,6 +3426,80 @@ static void t_cpu_ops(void)
     lkl_core_imports.cpuset_setthread = saved; proc_g.vcpus = saved_vcpus;
 }
 
+#ifdef PROC_RETRY_TEST_ONLY
+/* The Linux parent can fork the next child immediately after its waitpid,
+ * while native address-space retirement is still queued.  A simulated
+ * 8-vmspace host must never see more than 8 live native processes even
+ * during 80 serial fork/exit cycles; transient ENOMEM waits for retirement,
+ * while permanent ENOMEM stays bounded and is counted exactly once. */
+static void t_native_vm_retry(void)
+{
+    struct mproc *init = start_init();
+    struct lkl_proc_stats st;
+    unsigned long long pid;
+    int fork0 = c_fork1, vm0 = c_vmspace_exec;
+
+    atomic_store(&g_retry_fork1_left, 2);
+    atomic_store(&g_retry_vm_left, 2);
+    user_cmd(init, 56, 0, &pid);
+    CHECK(pid > 1 && pid < (unsigned long long)-4095);
+    struct mproc *child = mp_by_lpid_wait((int)pid);
+    CHECK(child != NULL);
+    if (child) user_cmd(child, 231, 0, NULL);
+    wait_reaped(1);
+    lkl_proc_stats_get(&st);
+    CHECK_EQ(c_fork1, fork0 + 3); CHECK_EQ(c_vmspace_exec, vm0 + 3);
+    CHECK_EQ(st.fork1_retries, 2); CHECK_EQ(st.vmspace_retries, 2);
+    CHECK_EQ(st.fork1_retry_failed, 0); CHECK_EQ(st.vmspace_retry_failed, 0);
+    {   /* Another native failure is not a PASID retirement request. */
+        int before = c_fork1;
+        g_fail_fork1 = 35;
+        user_cmd(init, 56, 0, &pid);
+        CHECK_EQ(pid, (unsigned long long)-12);
+        g_fail_fork1 = 0;
+        CHECK_EQ(c_fork1, before + 1);
+        lkl_proc_stats_get(&st);
+        CHECK_EQ(st.fork1_retries, 2);
+    }
+
+    g_native_limit = 8;
+    g_native_reap_delay_us = 40000;
+    for (int i = 0; i < 80; i++) {
+        user_cmd(init, 56, 0, &pid);
+        CHECK(pid > 1 && pid < (unsigned long long)-4095);
+        child = mp_by_lpid_wait((int)pid);
+        CHECK(child != NULL);
+        if (child) user_cmd(child, 231, 0, NULL);
+        lkl_proc_stats_get(&st);
+        CHECK(st.live <= 8);
+    }
+    CHECK(g_native_live_peak <= 8);
+    lkl_proc_stats_get(&st);
+    CHECK(st.fork1_retries > 2);
+    CHECK_EQ(st.fork1_retry_failed, 0);
+    g_native_reap_delay_us = 0;
+    wait_reaped(1);
+
+    /* The final refusal is reported instead of trapping the guest forever. */
+    g_fail_fork1 = 12;
+    user_cmd(init, 56, 0, &pid);
+    CHECK_EQ(pid, (unsigned long long)-12);
+    g_fail_fork1 = 0;
+    g_fail_vmspace_exec = 12;
+    user_cmd(init, 56, 0, &pid);
+    CHECK_EQ(pid, (unsigned long long)-12);
+    g_fail_vmspace_exec = 0;
+    wait_reaped(1);
+    lkl_proc_stats_get(&st);
+    CHECK_EQ(st.fork1_retry_failed, 1); CHECK_EQ(st.vmspace_retry_failed, 1);
+    CHECK(st.fork1_retries >= 13); CHECK_EQ(st.vmspace_retries, 13);
+    user_cmd(init, 231, 0, NULL);
+    wait_reaped(0);
+    CHECK_EQ(lkl_proc_fini(), 0);
+    CHECK_EQ(g_mem_out, 0); CHECK_EQ(g_kthreads_live, 0);
+}
+#endif
+
 int main(void)
 {
     mock_fill_kabi(&lkl_core_kabi);
@@ -3421,9 +3532,7 @@ int main(void)
     g_hops.sem_up = op_sem_up; g_hops.sem_down = op_sem_down; g_hops.mutex_alloc = op_mutex_alloc; g_hops.mutex_free = op_mutex_free;
     g_hops.mutex_lock = op_mutex_lock; g_hops.mutex_unlock = op_mutex_unlock; g_hops.thread_create = op_thread_create;
     g_hops.thread_join = op_thread_join; g_hops.panic = op_panic;
-#ifdef LKL_SMP
     lkl_core_host_ops.time = mock_host_time;
-#endif
     t_td = &g_anchor_td; g_anchor_td.td_proc = &g_kproc;
     /* the Linux vector, cloned from a native one with user limits, then finished */
     memset(&g_native_vec, 0, sizeof(g_native_vec)); g_native_vec.sv_size = 500; g_native_vec.sv_table = g_native_table;
@@ -3433,6 +3542,15 @@ int main(void)
     g_cfg.host_ops = &g_hops; g_cfg.linux64_vec = &g_linux_vec; g_cfg.proc_vec_inc = vec_inc; g_cfg.proc_vec_dec = vec_dec;
     g_boot_td.td_ucred = (void *)0xC0DE; g_cfg.boot_td = &g_boot_td; g_cfg.on_pid1_exit = on_pid1_exit;
     (void)g_spawn_td_storage;
+#ifdef PROC_RETRY_TEST_ONLY
+    t_native_vm_retry();
+    for (int i = 0; i < 5000 && (atomic_load(&g_user_threads) != 0 || atomic_load(&g_kthreads_live) != 0); i++) usleep(1000);
+    CHECK_EQ(atomic_load(&g_user_threads), 0); CHECK_EQ(atomic_load(&g_kthreads_live), 0);
+    if (atomic_load(&g_user_threads) == 0 && atomic_load(&g_kthreads_live) == 0)
+        arena_free_all();
+    printf("core/proc native-vm retry: %d checks, %d failed\n", g_checks, g_failed);
+    return g_failed ? 1 : 0;
+#endif
 
     t_ep_stale_put();
     t_xstate();

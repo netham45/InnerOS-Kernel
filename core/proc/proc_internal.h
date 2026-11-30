@@ -14,6 +14,18 @@
 #include "lkl_host.h"
 #include "../mm/lkl_mm.h"
 
+/* Sony's native vmspace/PASID retirement can lag a guest waitpid.  Only its
+ * native ENOMEM gets a bounded, sleepable retry; other targets retain their
+ * ordinary fork/exec failure semantics.  Host tests opt in explicitly. */
+#ifndef LKL_NATIVE_VM_RETRY
+#if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5
+#define LKL_NATIVE_VM_RETRY 1
+#else
+#define LKL_NATIVE_VM_RETRY 0
+#endif
+#endif
+
+
 /* FreeBSD constants identical on 11.4 and 14.4 (sys/unistd.h, sys/wait.h, sys/signal.h, sys/errno.h). */
 #define P_RFPROC     (1u << 4)
 #define P_RFCFDG     (1u << 12)
@@ -69,6 +81,9 @@ struct lkl_endpoint {
     struct lkl_endpoint *enext;         /* pr->eps list (g.lock) */
     struct lkl_endpoint *onext;         /* orphan queue */
     lkl_u32 orphan_unbound;             /* the Linux task was already unbound (thread_detach): bind, don't adopt */
+#ifdef LKL_SMP
+    lkl_u32 priority_retired;           /* skip deferred priority lookup, not reaping (g.lock) */
+#endif
     struct lkl_endpoint *knext;         /* lkl-sig queue (lock-free stack) */
     lkl_u32 bsd_tid;                    /* td_tid, cached at start */
     lkl_u32 linked;                     /* on pr->eps */
@@ -153,6 +168,15 @@ extern struct proc_global proc_g VEC_HIDDEN;
 #define PHOST (proc_g.ops)
 #define PROC_SBT_10MS 42949673ll        /* sbintime_t: 10 ms */
 
+#if LKL_NATIVE_VM_RETRY
+/* 1+2+...+1024 ms = 2047 ms maximum per native creation.  Neither caller
+ * holds a Linux CPU token, the control lock, or a BSD proc/map lock here. */
+static inline void proc_native_vm_retry_pause(unsigned ms)
+{
+    (void)VI->pause_sbt("lklvm", (PROC_SBT_10MS / 10) * ms, 0, 0);
+}
+#endif
+
 /* proc_core.c */
 void *proc_alloc(unsigned long n) VEC_HIDDEN;                 /* zeroed host mem; NULL on failure */
 void  proc_free(void *p) VEC_HIDDEN;
@@ -166,7 +190,6 @@ void  proc_ep_link(struct lkl_eproc *pr, struct lkl_endpoint *ep) VEC_HIDDEN;   
 void  proc_ep_unlink(struct lkl_endpoint *ep) VEC_HIDDEN;
 void  proc_kill_task(struct lkl_ktask *kt) VEC_HIDDEN;
 void  proc_thread_detach(void *td, struct lkl_ktask *kt) VEC_HIDDEN;   /* vec_ops->thread_detach */
-void  proc_priority_dead_exit(void *td, struct lkl_ktask *kt) VEC_HIDDEN;
 void  proc_orphan_queue(struct lkl_endpoint *ep, int unbound) VEC_HIDDEN;      /* vec_ops->kill_task: queue to the lkl-sig kthread */
 const struct lkl_vec_ops *proc_vec_ops(void) VEC_HIDDEN;
 void  proc_unbind_event(void) VEC_HIDDEN;                     /* an exited endpoint unbound its Linux task: retry parked releases */

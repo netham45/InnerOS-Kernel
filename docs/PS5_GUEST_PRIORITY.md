@@ -40,9 +40,10 @@ outrank all guests.
 return to user applies them outside Linux scheduler locks; changed-priority
 IRQ work also attempts remote delivery, on FreeBSD only. The worker holds a
 Linux task reference but identifies the native endpoint only by handle plus
-generation. The core resolves that pair under its endpoint-table lock;
-EXIT and DEAD unlink under the same lock before native thread exit, but
-SIGKILL can bypass vec EXIT and leave an endpoint linked until reaping.
+generation. The core resolves that pair under its endpoint-table lock.
+Orderly EXIT unlinks under the same lock before native exit; DEAD blocks
+priority delivery under that lock but leaves the endpoint linked so the
+reaper releases it. A native SIGKILL can bypass both hooks.
 FreeBSD therefore calls `tdfind(tid, pid)` to pin the native thread under
 its process lock, compares the cached pointer, then takes its thread lock.
 Before endpoint-table teardown the core closes priority admission and waits

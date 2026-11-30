@@ -13,6 +13,15 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../.." && pwd)
 out=${PROC_TEST_OUT:-/tmp/lkl-proc-host-test}
 mkdir -p "$out"
+if [ "${1:-}" = "--native-vm-retry" ]; then
+  cc -std=gnu11 -O1 -g -Wall -Wextra -DLKL_VEC_TEST -DLKL_PROC_TEST -DLKL_CORE_TEST=1 -DMOCK_14 \
+     -DLKL_NATIVE_VM_RETRY=1 -DPROC_RETRY_TEST_ONLY \
+     -I"$root/core/include" -I"$root/core/host" -I"$root/core/vec" -I"$root/core/vec/test" -I"$root/core/mm" -I"$root/core/dev" \
+     -I"$root/core/proc" -I"$root/kernel/arch/lkl/include" \
+     "$root"/core/proc/proc_*.c "$root"/core/vec/vec_*.c "$root/core/dev/dev_errno.c" "$root/core/host/host_ft.c" "$here/proc_host.c" -lpthread -o "$out/proc_host_native_retry"
+  "$out/proc_host_native_retry"
+  exit 0
+fi
 if [ "${1:-}" = "--uaf-mutant" ]; then      # the old kernel behaviour for a snapshot of a released handle (PROC_TEST_UAF_MUTANT): the test must FAIL
   cc -std=gnu11 -O1 -g -Wall -Wextra -DLKL_VEC_TEST -DLKL_PROC_TEST -DLKL_CORE_TEST=1 -DMOCK_14 -DPROC_TEST_UAF_MUTANT \
      -I"$root/core/include" -I"$root/core/host" -I"$root/core/vec" -I"$root/core/vec/test" -I"$root/core/mm" -I"$root/core/dev" \

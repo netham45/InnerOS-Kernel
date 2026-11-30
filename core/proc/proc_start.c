@@ -281,7 +281,21 @@ proc_new_vmspace(struct lkl_eproc *pr, void *proc, struct lkl_vmproj **vp_out)
 
     if (end > maxuser)
         end = maxuser & ~((u64)LKL_TARGET_PMAP_GRANULE - 1);
+#if LKL_NATIVE_VM_RETRY
+    for (unsigned delay = 1;; delay <<= 1) {
+        err = VI->vmspace_exec(proc, minuser, maxuser);
+        if (err != LKL_ENOMEM)
+            break;
+        if (delay > 1024 || __atomic_load_n(&proc_g.stopping, __ATOMIC_ACQUIRE) || lkl_host_is_dead()) {
+            PST(vmspace_retry_failed);
+            break;
+        }
+        PST(vmspace_retries);
+        proc_native_vm_retry_pause(delay);
+    }
+#else
     err = VI->vmspace_exec(proc, minuser, maxuser);
+#endif
     if (err != 0) {
         proc_step_note(PS_VM_EXEC, err);
         return err;

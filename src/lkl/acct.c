@@ -350,6 +350,8 @@ int lkl_acct_snapshot_json(FILE *out, const struct lkl_ctl_snapshot_args *a)
         SNAP_FIELD(s, proc_spawn_ok); SNAP_FIELD(s, proc_spawn_exec_failed); SNAP_FIELD(s, proc_spawn_failed);
         SNAP_FIELD(s, proc_threads_created); SNAP_FIELD(s, proc_thread_exits); SNAP_FIELD(s, proc_thread_failed);
         SNAP_FIELD(s, proc_forks); SNAP_FIELD(s, proc_vforks); SNAP_FIELD(s, proc_fork_failed);
+        SNAP_FIELD(s, proc_fork1_retries); SNAP_FIELD(s, proc_fork1_retry_failed);
+        SNAP_FIELD(s, proc_vmspace_retries); SNAP_FIELD(s, proc_vmspace_retry_failed);
         SNAP_FIELD(s, proc_execs); SNAP_FIELD(s, proc_exec_failed); SNAP_FIELD(s, proc_pid1_exits);
         SNAP_FIELD(s, proc_exits_before_linux); SNAP_FIELD(s, proc_abandoned_endpoints);
         SNAP_FIELD(s, proc_sig_kills_queued); SNAP_FIELD(s, proc_wait_eintr);

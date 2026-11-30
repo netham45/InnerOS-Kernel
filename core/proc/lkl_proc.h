@@ -86,7 +86,8 @@ struct lkl_proc_stats {
     lkl_u64 handles_released;               /* Linux task handles released after the Linux reap */
     lkl_u32 live;                           /* endpoint PROCESSES created and not yet reaped */
     lkl_u32 reserved;
-    lkl_u64 reserved2[4];
+    lkl_u64 fork1_retries, fork1_retry_failed;
+    lkl_u64 vmspace_retries, vmspace_retry_failed;
 };
 
 /* After lkl_host_init (needs the kproc and its anchor).  Starts the lkl-spawn and lkl-reap kthreads,

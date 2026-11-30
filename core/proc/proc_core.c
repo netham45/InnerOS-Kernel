@@ -11,6 +11,7 @@ struct proc_global proc_g;
 /* Priority IRQ work can outlive a native endpoint. Close admission and
  * drain in-flight lookups before proc_fini frees the endpoint table lock. */
 static lkl_u32 priority_open, priority_inflight;
+static void proc_priority_dead_exit(void *td, struct lkl_ktask *kt);
 #endif
 
 static const struct lkl_vec_ops proc_ops_table = {
@@ -18,7 +19,9 @@ static const struct lkl_vec_ops proc_ops_table = {
     .forward_signal = NULL,                 /* default: lkl_vec_forward_default */
     .kill_task = proc_kill_task,
     .thread_detach = proc_thread_detach,
+#ifdef LKL_SMP
     .dead_exit = proc_priority_dead_exit,
+#endif
 };
 
 const struct lkl_vec_ops *
@@ -169,7 +172,7 @@ lkl_proc_guest_priority_apply(void *handle, lkl_u64 generation,
 		for (ep = pr->eps; ep != NULL; ep = ep->enext) {
 			if (ep->handle != handle ||
 			    ep->handle_generation != generation ||
-			    ep->td == NULL ||
+			    ep->td == NULL || ep->priority_retired ||
 			    __atomic_load_n(&ep->state, __ATOMIC_ACQUIRE) < EP_QUEUED ||
 			    __atomic_load_n(&ep->state, __ATOMIC_ACQUIRE) > EP_RUNNING)
 				continue;
@@ -327,17 +330,22 @@ proc_ep_unlink(struct lkl_endpoint *ep)
     proc_unlock();
 }
 
-void
+#ifdef LKL_SMP
+static void
 proc_priority_dead_exit(void *td, struct lkl_ktask *kt)
 {
-	struct lkl_endpoint *ep;
+    struct lkl_endpoint *ep = proc_ep_of_kt(kt);
 
-	if (kt == NULL)
-		return;
-	ep = proc_ep_of_kt(kt);
-	if (ep->td == td)
-		proc_ep_unlink(ep);
+    if (ep->td != td)
+        return;
+    /* Exclude priority delivery before native exit, but leave the endpoint
+     * linked so the reaper can retire its host record and release its stack
+     * and process reference. */
+    proc_lock();
+    ep->priority_retired = 1;
+    proc_unlock();
 }
+#endif
 
 /* A put (or a reference grab) on an endpoint that was already freed: its chunk may belong to anyone by now (the 14.4 K5 vmcore: a struct ucred's cr_mtx sat on
  * the endpoint header, the second free then faulted inside the registry lock and the dying thread left it owned: FreeBSD panic).  Never touch the memory:
@@ -761,12 +769,31 @@ do_fork(struct lkl_endpoint *ep)
     FLD32(frbuf, VK->fork_req_fr_flags) = P_RFPROC | P_RFCFDG | P_RFSTOPPED;
     FLD32(frbuf, VK->fork_req_fr_pages) = 0;
     FLDPTR(frbuf, VK->fork_req_fr_procp) = &p2;
-    PST(fork1_calls);
     {
-        lkl_u64 ft0 = proc_step_tsc();
+#if LKL_NATIVE_VM_RETRY
+        unsigned delay = 1;
+#endif
+        for (;;) {
+            lkl_u64 ft0 = proc_step_tsc();
+            int injected = PROC_INJECT(PI_FORK1);
 
-        err = PROC_INJECT(PI_FORK1) ? LKL_ENOMEM : VI->fork1(td, frbuf);
-        proc_step_fork1(ft0, err != 0 || p2 == NULL);
+            p2 = NULL;
+            PST(fork1_calls);
+            err = injected ? LKL_ENOMEM : VI->fork1(td, frbuf);
+            proc_step_fork1(ft0, err != 0 || p2 == NULL);
+#if LKL_NATIVE_VM_RETRY
+            if (err == LKL_ENOMEM && p2 == NULL && !injected && delay <= 1024 &&
+                !__atomic_load_n(&proc_g.stopping, __ATOMIC_ACQUIRE) && !lkl_host_is_dead()) {
+                PST(fork1_retries);
+                proc_native_vm_retry_pause(delay);
+                delay <<= 1;
+                continue;
+            }
+            if (err == LKL_ENOMEM && p2 == NULL && !injected)
+                PST(fork1_retry_failed);
+#endif
+            break;
+        }
     }
     if (err != 0 || p2 == NULL) {
         spawn_fail(ep, proc_start_failed(PS_FORK1, err != 0 ? err : LKL_EINVAL));
@@ -1905,6 +1932,8 @@ lkl_proc_snapshot_core(struct lkl_snap_core *out)
     out->proc_spawn_ok = p.spawn_ok; out->proc_spawn_exec_failed = p.spawn_exec_failed; out->proc_spawn_failed = p.spawn_failed;
     out->proc_threads_created = p.threads_created; out->proc_thread_exits = p.thread_exits; out->proc_thread_failed = p.thread_failed;
     out->proc_forks = p.forks; out->proc_vforks = p.vforks; out->proc_fork_failed = p.fork_failed;
+    out->proc_fork1_retries = p.fork1_retries; out->proc_fork1_retry_failed = p.fork1_retry_failed;
+    out->proc_vmspace_retries = p.vmspace_retries; out->proc_vmspace_retry_failed = p.vmspace_retry_failed;
     out->proc_execs = p.execs; out->proc_exec_failed = p.exec_failed; out->proc_pid1_exits = p.pid1_exits;
     out->proc_exits_before_linux = p.exits_before_linux; out->proc_abandoned_endpoints = p.abandoned_endpoints;
     out->proc_sig_kills_queued = p.sig_kills_queued; out->proc_wait_eintr = p.wait_eintr;
