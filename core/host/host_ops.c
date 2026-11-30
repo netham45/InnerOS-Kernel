@@ -138,9 +138,12 @@ host_op_thread_yield(unsigned int usec)
         __atomic_add_fetch(&spin_unsafe, 1, __ATOMIC_RELAXED);
         return ~0ull;
     }
-    start = __builtin_ia32_rdtsc();
+    /* C_PREL(7) (11.4 and 14.x): request sub-microsecond timer precision
+     * for 5-us lock-held naps, rather than coalescing with tick timers.
+     * Scheduling latency may still dominate; the caller measures cycles. */
     (void)HK(_sleep)(&start, NULL, 0, "lklsmp",
-                    (unsigned long long)usec * 4295ull, 0, 0);
+                    (unsigned long long)usec * 4295ull, 0,
+                    usec <= 5 ? 16 /* C_PREL(7) */ : 0);
     elapsed = __builtin_ia32_rdtsc() - start;
     __atomic_add_fetch(&spin_waits, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&spin_total_tsc, elapsed, __ATOMIC_RELAXED);

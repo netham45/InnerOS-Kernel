@@ -142,17 +142,13 @@ Binding rules (AGENTS.md):
   - This is useful even before SMP. It removes the "never call a Linux atomic without the lease" trap (`docs/KERNEL_LKL_KPI.md:805-808`, the v9 utime incident) and makes futex-style lease-free reads sound (§4).
   - `lkl_phys_cmpxchg` already uses host atomics.
 - **Barriers.** `include/asm/barrier.h` already makes `__mb`/`__smp_mb` a real `__sync_synchronize` and leaves `rmb`/`wmb` as compiler barriers (x86 TSO). Under `CONFIG_SMP` the `smp_*` variants then take real effect, and nothing else changes.
-- **Spinlocks.**
-  - A host thread holding a Linux spinlock can be preempted by ULE at any time. `critical_enter()` cannot be used: a fault with `td_critnest != 0` is an uncontainable panic (`docs/KERNEL_LKL_PLAN.md:688-692`), and ULE would still not prevent interrupts.
-  - Plain spinning on a preempted holder is exactly what `ps5/KNOWN_FACTS.md:44` (#26) forbids.
-  - Required: a **paravirt-style qspinlock or ticket lock**:
-    1. a strictly bounded spin (`pause`, TSC-bounded, 0 on FreeBSD by policy, like the lease today);
-    2. then a sleep on the lock word through the core's wait buckets (`core/host/host_wait.c`, `_sleep`/`wakeup`);
-    3. the unlocker kicks a sleeper only when the lock records waiters.
-  - This is the same idea as Linux's `pv_wait`/`pv_kick`, without the hypercalls.
-  - The sleep must be DEAD-aware (`host_wait.c` already is). It must not be PCATCH-abandonable, because a spinlock acquire cannot fail. Killability comes from DEAD only, as for lease sleepers today (`host_sem.c:18-21`).
-  - rwlocks use qrwlock on top of it.
-  - Effect on the hold path: every `spin_lock` becomes a lock-prefixed RMW instead of nothing. That is a **single-thread slowdown estimated at 5-15 % of Linux-side hold time** [INFERENCE; typical UP vs SMP kernel overhead, to be measured in P3].
+- **Spinlocks (implemented).**
+  - A host thread holding a Linux spinlock can be preempted by ULE at any time. `critical_enter()` cannot be used: a fault with `td_critnest != 0` is an uncontainable panic (`docs/KERNEL_LKL_PLAN.md:688-692`).
+  - LKL SMP uses a 32-bit test-and-test-and-set raw spinlock (acquire compare-exchange, release store) with `cpu_relax()` on contention. Unlike the former ticket lock, an unlocked lock never waits for the next ticket's descheduled carrier: any running waiter may acquire it. The one-word layout, static initializer, queued-rwlock writer wait lock, and lockdep/debug wrappers retain their existing sizes and interfaces; UP remains unchanged.
+  - This trades strict FIFO fairness for availability under host descheduling. Neither this lock nor x86's `virt_spin_lock()` TAS fallback provides starvation bounds; measure worst-case latency as well as throughput. Enabling generic qspinlock plus `virt_spin_lock()` would add an unreachable MCS slowpath and per-CPU queue nodes without improving that fairness. Plain qspinlock without the TAS fallback recreates the preempted-head convoy.
+  - A true PV qspinlock could recover ordered handoff with `pv_wait`/`pv_kick` over host wait buckets, but needs atomic registration and wakeup without lost kicks, dead-host cancellation semantics, and a guaranteed host callback safe while a Linux raw spinlock is held with IRQs disabled. It is not implemented; the existing bounded host nap applies instead. Queued rwlocks still serialize writers on this raw spinlock and retain their reader-count/writer-pending behavior.
+  - Nested spin-waiters still need to relinquish a physical core: the PS5 FIFO scheduler cannot run a runnable holder if all cores are occupied by same/higher-priority spinners. LKL `PREEMPT_NONE` does not count held spinlocks, so the arch lock tracks depth in `thread_info`. A first-lock waiter keeps the existing graded 50–1000 µs host nap; while holding a raw lock, the waiter spins up to 100 µs or 4096 relax calls before a fixed 5 µs nap (with `C_PREL(7)` timer precision). Real wake latency can exceed requested time; `nap_site` reports nap counts/cycles separately for depth zero and held-lock waiters.
+  - Effect on the hold path: every `spin_lock` becomes a lock-prefixed RMW instead of nothing. The **single-thread slowdown estimate of 5-15 % of Linux-side hold time** remains [INFERENCE; to be measured in P3].
 
 ### 2.4 Interrupt flag, IRQs and IPIs over the host
 

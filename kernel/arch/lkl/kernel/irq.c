@@ -71,6 +71,7 @@ bool lkl_vcpu_is_preempted(int cpu)
 struct lkl_nap_site {
 	unsigned long caller;
 	u64 naps, unsafe, cycles, max_cycles;
+	u64 held_naps, held_unsafe, held_cycles;
 };
 static struct {
 	struct lkl_nap_site slots[LKL_NAP_SITE_SLOTS];
@@ -78,7 +79,8 @@ static struct {
 } ____cacheline_aligned_in_smp lkl_nap_sites[NR_CPUS];
 static struct lkl_nap_site lkl_nap_unowned;
 
-static void lkl_nap_site_record(unsigned int cpu, unsigned long caller, u64 cycles)
+static void lkl_nap_site_record(unsigned int cpu, unsigned long caller, u64 cycles,
+				unsigned int depth)
 {
 	struct lkl_nap_site *site = NULL;
 	unsigned int i, index = (caller >> 4) & (LKL_NAP_SITE_SLOTS - 1);
@@ -88,10 +90,19 @@ static void lkl_nap_site_record(unsigned int cpu, unsigned long caller, u64 cycl
 
 		if (cycles == ~0ULL) {
 			__atomic_fetch_add(&lkl_nap_unowned.unsafe, 1, __ATOMIC_RELAXED);
+			if (depth)
+				__atomic_fetch_add(&lkl_nap_unowned.held_unsafe, 1,
+						   __ATOMIC_RELAXED);
 			return;
 		}
 		__atomic_fetch_add(&lkl_nap_unowned.naps, 1, __ATOMIC_RELAXED);
 		__atomic_fetch_add(&lkl_nap_unowned.cycles, cycles, __ATOMIC_RELAXED);
+		if (depth) {
+			__atomic_fetch_add(&lkl_nap_unowned.held_naps, 1,
+					   __ATOMIC_RELAXED);
+			__atomic_fetch_add(&lkl_nap_unowned.held_cycles, cycles,
+					   __ATOMIC_RELAXED);
+		}
 		old = __atomic_load_n(&lkl_nap_unowned.max_cycles, __ATOMIC_RELAXED);
 		while (cycles > old &&
 		       !__atomic_compare_exchange_n(&lkl_nap_unowned.max_cycles,
@@ -115,11 +126,17 @@ static void lkl_nap_site_record(unsigned int cpu, unsigned long caller, u64 cycl
 		site->caller = caller;
 	if (cycles == ~0ULL) {
 		site->unsafe++;
+		if (depth)
+			site->held_unsafe++;
 		return;
 	}
 	site->naps++;
 	site->cycles += cycles;
 	site->max_cycles = max(site->max_cycles, cycles);
+	if (depth) {
+		site->held_naps++;
+		site->held_cycles += cycles;
+	}
 }
 
 void lkl_cpu_relax_nap_sites(struct seq_file *m)
@@ -133,17 +150,22 @@ void lkl_cpu_relax_nap_sites(struct seq_file *m)
 
 			if (!READ_ONCE(site->naps) && !READ_ONCE(site->unsafe))
 				continue;
-			seq_printf(m, "nap_site cpu=%u caller=%pS pc=%px naps=%llu unsafe=%llu cycles=%llu max_cycles=%llu\n",
+			seq_printf(m, "nap_site cpu=%u caller=%pS pc=%px naps=%llu unsafe=%llu cycles=%llu max_cycles=%llu held_naps=%llu held_unsafe=%llu held_cycles=%llu\n",
 				   cpu, (void *)site->caller, (void *)site->caller,
 				   READ_ONCE(site->naps), READ_ONCE(site->unsafe),
-				   READ_ONCE(site->cycles), READ_ONCE(site->max_cycles));
+				   READ_ONCE(site->cycles), READ_ONCE(site->max_cycles),
+				   READ_ONCE(site->held_naps), READ_ONCE(site->held_unsafe),
+				   READ_ONCE(site->held_cycles));
 		}
 	if (READ_ONCE(lkl_nap_unowned.naps) || READ_ONCE(lkl_nap_unowned.unsafe))
-		seq_printf(m, "nap_site cpu=unowned naps=%llu unsafe=%llu cycles=%llu max_cycles=%llu\n",
+		seq_printf(m, "nap_site cpu=unowned naps=%llu unsafe=%llu cycles=%llu max_cycles=%llu held_naps=%llu held_unsafe=%llu held_cycles=%llu\n",
 			   READ_ONCE(lkl_nap_unowned.naps),
 			   READ_ONCE(lkl_nap_unowned.unsafe),
 			   READ_ONCE(lkl_nap_unowned.cycles),
-			   READ_ONCE(lkl_nap_unowned.max_cycles));
+			   READ_ONCE(lkl_nap_unowned.max_cycles),
+			   READ_ONCE(lkl_nap_unowned.held_naps),
+			   READ_ONCE(lkl_nap_unowned.held_unsafe),
+			   READ_ONCE(lkl_nap_unowned.held_cycles));
 }
 #endif
 
@@ -343,7 +365,7 @@ void lkl_cpu_relax_irq(void)
 {
 	struct thread_info *ti;
 	struct lkl_irq_cpu *state;
-	unsigned int cpu, duration = 0;
+	unsigned int cpu, duration = 0, depth;
 	bool slept = false;
 	bool held;
 	u64 entry, cycles;
@@ -357,6 +379,7 @@ void lkl_cpu_relax_irq(void)
 	if (unlikely(cpu >= nr_cpu_ids))
 		return;
 	state = &irq_cpus[cpu];
+	depth = READ_ONCE(ti->spinlock_depth);
 	entry = __builtin_ia32_rdtsc();
 	/* Measure the gap from the previous return: IRQ work below is not a gap. */
 	if (!state->relax_return_tsc ||
@@ -364,10 +387,21 @@ void lkl_cpu_relax_irq(void)
 		state->relax_start_tsc = entry;
 		state->sleep_us = 0;
 	}
-	if (++state->relax_since_sleep >= 4096)
+	++state->relax_since_sleep;
+	/*
+	 * A sleeping waiter holding another lock stalls all its own waiters.
+	 * Still relinquish the physical core periodically: PS5 FIFO threads
+	 * cannot spin forever when the holder is runnable on that same core.
+	 */
+	if (depth) {
+		if (state->relax_since_sleep >= 4096 ||
+		    entry - state->relax_start_tsc >= 319800)
+			duration = 5;
+	} else if (state->relax_since_sleep >= 4096) {
 		duration = 50;
-	else if (entry - state->relax_start_tsc >= 31980)
+	} else if (entry - state->relax_start_tsc >= 31980) {
 		duration = state->sleep_us ? min(state->sleep_us * 2, 1000U) : 50;
+	}
 	if (duration) {
 		held = lkl_cpu_self() == cpu;
 		if (held)
@@ -377,11 +411,11 @@ void lkl_cpu_relax_irq(void)
 			WRITE_ONCE(state->host_napping, false);
 #if defined(LKL_MM_DIAG) && LKL_MM_DIAG
 		lkl_nap_site_record(cpu, (unsigned long)__builtin_return_address(0),
-				    cycles);
+				    cycles, depth);
 #endif
 		if (cycles != ~0ULL) {
 			state->relax_since_sleep = 0;
-			state->sleep_us = duration;
+			state->sleep_us = depth ? 0 : duration;
 			slept = true;
 		}
 	}

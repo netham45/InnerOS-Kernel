@@ -30,6 +30,7 @@ static int init_ti(struct thread_info *ti)
 	ti->dead = false;
 #ifdef CONFIG_LKL_SMP
 	ti->sched_handoff = false;
+	ti->spinlock_depth = 0;
 	ti->bootstrap_arg = NULL;
 #else
 	ti->prev_sched = NULL;

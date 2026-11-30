@@ -35,6 +35,8 @@ struct thread_info {
 	int preempt_count;
 #ifdef CONFIG_LKL_SMP
 	unsigned int cpu;
+	/* PREEMPT_NONE does not count held raw spinlocks. */
+	unsigned int spinlock_depth;
 #endif
 	struct lkl_sem *sched_sem;
 	struct lkl_jmp_buf sched_jb;
