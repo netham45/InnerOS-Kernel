@@ -15,7 +15,7 @@ void lkl_cpu_lease_snapshot(struct lkl_cpu_lease_state *state)
 	/* No CPU or mutex acquisition: the watchdog must never join the stall. */
 	state->count = 0;
 	state->handoffs = 0;
-	state->sleepers = READ_ONCE(cpu_sleepers);
+	state->sleepers = lkl_cpu_any_sleepers() + READ_ONCE(cpu_advisory_notified);
 	for (nr = 0; nr < lkl_ncpus(); nr++) {
 		state->count += READ_ONCE(lkl_cpus[nr].count);
 		state->handoffs += READ_ONCE(lkl_cpus[nr].handoffs);

@@ -72,12 +72,7 @@ struct lkl_cpu {
 	/* Oldest undelivered IRQ: SMP packs the attribution kind in bits 0..2. */
 	u64 irq_pend_tsc;
 	unsigned int irq_pend_owner;
-	/*
-	 * Releases that woke a sleeper and still reserve the unowned CPU for
-	 * it.  Without the reservation a host thread that releases and
-	 * immediately reacquires the CPU (a driver servicing back-to-back
-	 * external syscalls) wins every race and starves the sleepers.
-	 */
+	/* Strict grants reserve an otherwise unowned slot for a sleeper. */
 	unsigned int handoffs;
 	/*
 	 * TSC at which the newest reservation was made, and how many arrivals
@@ -118,14 +113,15 @@ static inline lkl_thread_t lkl_cpu_owner_tid(const struct lkl_cpu *cpu)
 }
 
 /*
- * This mutex serializes slow transitions, not Linux execution. The
- * shared semaphore counts grants to the host's FIFO of any-token waiters.
- * Each posted unit has one token reserved for it (cpu->handoffs).
+ * cpu_lock serializes slow transitions, not Linux execution. The strict
+ * any-token FIFO has one reserved slot per notification. The advisory
+ * FIFO counts notifications independently, with no claim on a slot.
  */
 static struct lkl_mutex *cpu_lock;
-static struct lkl_sem *cpu_sem, *cpu_shutdown_sem;
-static unsigned int cpu_sleepers;
-/* Registrations stay counted while promoted to a reserved handoff. */
+static struct lkl_sem *cpu_sem, *cpu_advisory_sem, *cpu_shutdown_sem;
+static unsigned int cpu_sleepers, cpu_advisory_sleepers;
+static unsigned int cpu_advisory_notified, cpu_advisory_turn;
+/* All live registrations, including notifications not yet acknowledged. */
 static unsigned int cpu_waiters_total;
 static unsigned int cpu_max_waiters;
 
@@ -323,7 +319,7 @@ static void lkl_cpu_record_owner_task(struct lkl_cpu *cpu)
  * of the releasing task decides: interrupt context, the idle task, a kernel
  * thread, anything else (external-task bookkeeping).
  *
- * Waiters are the ungranted global sleepers plus the reserved token grants.
+ * Waiters include all registered sleeps and unacknowledged notifications.
  * A get that blocked adds its blocked time to the statistics of the token
  * it eventually acquired.
  */

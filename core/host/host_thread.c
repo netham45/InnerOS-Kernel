@@ -342,7 +342,7 @@ kthread_main(void *larg)
      * (started 2) or gives up (cancelled) may roll the host layer back at once (host_wait_fini, the audit table, host_ki / host_kabi); host_thread_init
      * waits for the count first - the failing thread is still inside host_wake_all / launch_put after it published the failure (TSAN: a one_cpu init
      * failure raced the anchor with the rollback). */
-    r = host_rec_acquire(host_curthread());
+    r = host_rec_self();
     if (r == NULL) {
         H_STORE(&l->started, 2);
         host_wake_all(&l->started);
@@ -524,7 +524,7 @@ lkl_host_thread_create_bounded(void (*fn)(void *), void *arg, lkl_u32 timeout_ms
 static int
 host_thread_join_budget(unsigned long tid, u32 budget_ms)
 {
-    struct host_rec *r = host_rec_find((void *)tid);
+    struct host_rec *r = host_rec_find_kthread((void *)tid);
     void *td = (void *)tid;
     u32 f;
     u64 deadline = host_op_time() + (u64)budget_ms * 1000000ull;

@@ -540,8 +540,9 @@ int lkl_host_endpoint_current(struct lkl_td_rec *rec)
 }
 #endif
 static _Atomic(void *) g_forget_dead_last;
+static atomic_uint g_forget_dead_tid;
 static atomic_int c_forget_dead;
-void lkl_host_thread_forget_dead(void *td) { atomic_store(&g_forget_dead_last, td); atomic_fetch_add(&c_forget_dead, 1); }
+void lkl_host_thread_forget_dead(void *td, lkl_u32 tid) { atomic_store(&g_forget_dead_last, td); atomic_store(&g_forget_dead_tid, tid); atomic_fetch_add(&c_forget_dead, 1); }
 void lkl_host_stack_set(unsigned long b, unsigned long s) { (void)b; (void)s; }
 /* Entering Linux is the lease acquisition of the real kernel: DEAD is checked THERE, a thread inside an entry frame unwinds to it (longjmp: the Linux body never runs) and a thread without
  * a frame would park for good (c_parked, which every DEAD test asserts stays 0).  Whether DEAD is already published when the call starts is a race the core cannot close (the exits racing
@@ -2249,8 +2250,9 @@ static void t_kill9(void)
     wait_reaped(1); wait_orphans();
     lkl_proc_stats_get(&st);
     CHECK_EQ(st.exits_before_linux, 1); CHECK_EQ(st.orphans_adopted, 1); CHECK_EQ(st.orphans_exited, 1); CHECK_EQ(st.orphans_failed, 0);
-    /* the killed thread never ran lkl_host_thread_forget(): its host record (stale task binding) is dropped by td, once */
+    /* The killed thread never ran lkl_host_thread_forget(): release its exact native lifetime. */
     CHECK_EQ(atomic_load(&c_forget_dead), fd0 + 1); CHECK(atomic_load(&g_forget_dead_last) == (void *)&a->t);
+    CHECK_EQ(atomic_load(&g_forget_dead_tid), a->t.td_tid);
     CHECK_EQ(la->state, 1); CHECK(la->owner == NULL && la->exited_ack);                    /* Linux zombie, EXIT acknowledged, unbound */
     CHECK_EQ(la->kill_flag, 1); CHECK_EQ(c_stack_free, fr0 + 1);
     CHECK_EQ(c_l_release, fork0);                                                          /* the zombie stays until its Linux parent reaps it */

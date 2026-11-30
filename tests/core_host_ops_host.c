@@ -113,6 +113,15 @@ static struct lkl_td_rec *direct_current(void)
     return rec;
 }
 
+static void reap_recycled_entry(void *old_tid)
+{
+    struct lkl_td_rec *rec = direct_current();
+
+    CHECK(rec != NULL);
+    lkl_host_thread_forget_dead(host_test_curthread(), *(int *)old_tid);
+    CHECK(direct_current() == rec);
+}
+
 static void slot_thread(void *arg)
 {
     struct slot_ctx *ctx = arg;
@@ -996,6 +1005,54 @@ static void test_dead_does_not_survive_reinit(void)
     CHECK(host_test_rec_reuse_leak() == 0);
     wait_idle();
     CHECK(lkl_host_fini() == 0);
+}
+
+static void reap_live_kthread(void *arg)
+{
+    struct mock_td *td = host_test_curthread();
+    struct lkl_tls_key *key = arg;
+
+    CHECK(ops->tls_set(key, td) == 0);
+    lkl_host_thread_forget_dead(td, td->tid);
+    CHECK(ops->tls_get(key) == td);     /* only the native trampoline owns this record */
+}
+
+/* Model a sibling's native td recycled before the process reaper sees
+ * its zombie. The replacement must neither inherit nor lose TLS. */
+static void test_reap_recycled_td(void)
+{
+    struct mock_td *td = host_test_curthread();
+    struct lkl_tls_key *key = ops->tls_alloc(NULL);
+    int old_tid = td->tid;
+    int new_tid = __atomic_add_fetch(&mock_next_tid, 1, __ATOMIC_SEQ_CST);
+    lkl_thread_t worker;
+
+    CHECK(key != NULL);
+    if (!key)
+        return;
+    CHECK(ops->tls_set(key, td) == 0);
+    td->tid = new_tid;
+    CHECK(ops->tls_get(key) == NULL);
+    CHECK(ops->tls_set(key, key) == 0);
+#ifdef LKL_SMP
+    {
+        struct lkl_host_entry e;
+
+        /* Reap while the replacement has published its own slot. The
+         * diagnostic shadow lookup must still follow that replacement. */
+        CHECK(lkl_host_entry_run(&e, reap_recycled_entry, &old_tid) == LKL_HOST_ENTRY_NORMAL);
+    }
+#else
+    lkl_host_thread_forget_dead(td, old_tid);
+#endif
+    CHECK(ops->tls_get(key) == key);
+    lkl_host_thread_forget();
+    td->tid = old_tid;
+    CHECK(ops->tls_get(key) == NULL);
+    worker = ops->thread_create(reap_live_kthread, key);
+    CHECK(worker && ops->thread_join(worker) == 0);
+    wait_idle();                       /* includes clearing td_emuldata and native exit */
+    ops->tls_free(key);
 }
 
 static void test_timers(void)
@@ -2873,7 +2930,7 @@ static void test_cold_surface(const char *when)
     CHECK(lkl_host_hlock_alloc() == NULL);
     lkl_host_hlock_free(NULL);
     lkl_host_thread_forget();
-    lkl_host_thread_forget_dead(NULL);
+    lkl_host_thread_forget_dead(NULL, 0);
     lkl_host_stack_set(0, 0);
     CHECK(lkl_host_curthread() == NULL && lkl_host_kproc() == NULL && lkl_host_anchor_td() == NULL);
     CHECK(lkl_host_irq_src_alloc(NULL, NULL, NULL) < 0);
@@ -3010,6 +3067,12 @@ int main(void)
         bad.pmap_qenter = NULL;
         CHECK(lkl_host_init(&bad, &kabi, &cfg) == LKL_ENOSYS);
     }
+    {
+        struct lkl_kabi bad = kabi;
+
+        bad.thread_td_tid = LKL_KABI_ABSENT;
+        CHECK(lkl_host_init(&ki, &bad, &cfg) == LKL_EINVAL);
+    }
     live_before = MOCK_LIVE();
     CHECK(lkl_host_init(&ki, &kabi, &cfg) == 0);
 #ifdef LKL_SMP
@@ -3036,6 +3099,7 @@ int main(void)
     test_mutex();
     test_threads();
     test_tls();
+    test_reap_recycled_td();
     test_random_bytes();
     test_timers();
     test_timer_rearm_from_irq();

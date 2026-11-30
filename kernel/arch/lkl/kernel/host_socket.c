@@ -564,9 +564,22 @@ static irqreturn_t host_socket_interrupt(int irq, void *opaque)
 	struct lkl_host_sock *socket;
 	unsigned long flags;
 
+	/*
+	 * host_sockets_lock pins both sk and its socket-owned sk_wq: release
+	 * removes the socket from this list before sock_orphan() clears sk_wq
+	 * and before the socket inode (which contains the waitqueue) can die.
+	 * The wakeup takes wq->wait.lock, also used by epoll's pollwait removal.
+	 */
 	spin_lock_irqsave(&host_sockets_lock, flags);
-	list_for_each_entry(socket, &host_sockets, link)
-		wake_up_interruptible(sk_sleep(&socket->inet.sk));
+	list_for_each_entry(socket, &host_sockets, link) {
+		struct socket_wq *wq = rcu_dereference_protected(
+			socket->inet.sk.sk_wq, lockdep_is_held(&host_sockets_lock));
+
+		if (skwq_has_sleeper(wq))
+			wake_up_interruptible_poll(&wq->wait, EPOLLIN | EPOLLOUT |
+				EPOLLPRI | EPOLLRDHUP | EPOLLERR | EPOLLHUP |
+				EPOLLRDNORM | EPOLLWRNORM);
+	}
 	spin_unlock_irqrestore(&host_sockets_lock, flags);
 	return IRQ_HANDLED;
 }

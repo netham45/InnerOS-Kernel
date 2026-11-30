@@ -235,10 +235,14 @@ def source_violations():
     if not 0 <= idle.find('!lkl_cpu_owner(cpu)') < idle.find('vcpu_is_preempted(cpu)'):
         bad.append('source: a free LKL token must remain available to idle placement')
     lease = read_source(ROOT, 'kernel/arch/lkl/kernel/cpu_lease.inc')
-    begin = lease.find('static void lkl_cpu_put_internal(bool release_control)')
-    end = lease.find('\nvoid lkl_cpu_put(void)', begin) if begin >= 0 else -1
-    put = lease[begin:end] if end >= 0 else ''
-    if not 0 <= put.find('smp_store_release(&detached->on_cpu, 0)') < put.find('lkl_cpu_release_locked(cpu)'):
+    begin = lease.find('static void lkl_cpu_release(struct lkl_cpu *cpu, struct task_struct *detached)')
+    put_begin = lease.find('static void lkl_cpu_put_internal(bool release_control)', begin)
+    put_end = lease.find('\nvoid lkl_cpu_put(void)', put_begin)
+    release = lease[begin:put_begin] if 0 <= begin < put_begin else ''
+    put = lease[put_begin:put_end] if 0 <= put_begin < put_end else ''
+    if ('lkl_cpu_release(cpu, detached);' not in put or
+        not 0 <= release.find('smp_store_release(&detached->on_cpu, 0)') <
+        release.find('lkl_cpu_clear_owner_pinned(cpu, self, false);')):
         bad.append('source: publish detached on_cpu=0 before freeing the token')
     return bad
 

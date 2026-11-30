@@ -141,12 +141,10 @@ int lkl_host_endpoint_current(struct lkl_td_rec *rec);
  * Created kthreads clean up themselves. */
 void lkl_host_thread_forget(void);
 
-/* The record of a thread that is already DEAD and could not call lkl_host_thread_forget() itself: a FreeBSD SIGKILL ends the
- * last thread of a process in user mode (sigexit -> exit1) with no hook of ours running.  Records are keyed by the td pointer,
- * so the stale tls slots (the Linux task binding) would otherwise be inherited by the next thread that gets the recycled
- * td and make its lkl_external_task_bind fail with EBUSY.  Call it while the thread is still intact (the zombie not yet
- * reaped, so the td is not recycled).  Tls destructors are NOT run: the dead thread's binding is embedded in its handle. */
-void lkl_host_thread_forget_dead(void *td);
+/* Reclaim a dead endpoint's record without invoking TLS destructors. The
+ * unreaped zombie pins its last thread, not its former siblings, so use
+ * the original native TID and never dereference the saved td address. */
+void lkl_host_thread_forget_dead(void *td, lkl_u32 tid);
 
 /* LKL stack of the calling thread, reported by thread_stack() instead of the
  * kernel stack while a task runs on a dedicated LKL stack (plan 4.4).

@@ -110,13 +110,19 @@ rec_hash(void *td)
     return (unsigned int)(((u64)(unsigned long)td >> 4) * 0x9E3779B97F4A7C15ull >> 56);
 }
 
+static inline u32
+rec_native_tid(void *td)
+{
+    return *(const u32 *)((const char *)td + host_kabi->thread_td_tid);
+}
+
 static inline struct host_rec *
-rec_find_bucket(void *td, unsigned int bucket)
+rec_find_bucket(void *td, u32 tid, unsigned int bucket)
 {
     struct host_rec *r;
 
     for (r = H_LOAD(&rec_tab[bucket]); r != NULL; r = r->next)
-        if (H_LOAD(&r->td) == td)
+        if (H_LOAD(&r->td) == td && H_LOAD(&r->tid) == tid)
             return r;
     return NULL;
 }
@@ -124,7 +130,18 @@ rec_find_bucket(void *td, unsigned int bucket)
 struct host_rec *
 host_rec_find(void *td)
 {
-    return rec_find_bucket(td, rec_hash(td));
+    return rec_find_bucket(td, rec_native_tid(td), rec_hash(td));
+}
+
+struct host_rec *
+host_rec_find_kthread(void *td)
+{
+    struct host_rec *r;
+
+    for (r = H_LOAD(&rec_tab[rec_hash(td)]); r != NULL; r = r->next)
+        if (H_LOAD(&r->td) == td && (H_LOAD(&r->flags) & HOST_REC_KTHREAD))
+            return r;
+    return NULL;
 }
 
 #if defined(LKL_SMP) && defined(LKL_CURRENT_DIAG) && LKL_CURRENT_DIAG
@@ -138,8 +155,12 @@ host_op_thread_cur_record(void)
 #endif
 
 struct host_rec *
-host_rec_acquire(void *td)
+host_rec_self(void)
 {
+    /* A sibling can leave before its process is reaped. Its old record
+     * must not become the record of whoever reuses that native td. */
+    void *td = host_curthread();
+    u32 tid = rec_native_tid(td);
     unsigned int h = rec_hash(td);
     struct host_rec *r, *head;
     void *none;
@@ -147,7 +168,7 @@ host_rec_acquire(void *td)
     struct lkl_td_rec **slot;
 #endif
 
-    r = host_rec_find(td);
+    r = rec_find_bucket(td, tid, h);
     if (r != NULL)
         return r;
 #if defined(LKL_SMP) && defined(LKL_CURRENT_DIAG) && LKL_CURRENT_DIAG
@@ -162,6 +183,7 @@ host_rec_acquire(void *td)
 #if defined(LKL_SMP) && defined(LKL_CURRENT_DIAG) && LKL_CURRENT_DIAG
             r->current_leaf = slot;
 #endif
+            H_STORE(&r->tid, tid);
             return r;
         }
     }
@@ -169,21 +191,16 @@ host_rec_acquire(void *td)
     if (r == NULL)
         return NULL;
     r->td = td;
+    r->tid = tid;
+#if defined(LKL_SMP) && defined(LKL_CURRENT_DIAG) && LKL_CURRENT_DIAG
+    r->current_leaf = slot;
+#endif
     head = H_LOAD(&rec_tab[h]);
     do {
         r->next = head;
     } while (!__atomic_compare_exchange_n(&rec_tab[h], &head, r, 0,
                                           __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
-#if defined(LKL_SMP) && defined(LKL_CURRENT_DIAG) && LKL_CURRENT_DIAG
-    r->current_leaf = slot;
-#endif
     return r;
-}
-
-struct host_rec *
-host_rec_self(void)
-{
-    return host_rec_acquire(host_curthread());
 }
 
 #if HOST_CURRENT_PS5_DIAG
@@ -225,11 +242,17 @@ host_rec_release(struct host_rec *r)
     r->entry = NULL;
 #ifdef LKL_SMP
     r->current.ti = NULL;
-    r->endpoint_current = NULL;
 #if defined(LKL_CURRENT_DIAG) && LKL_CURRENT_DIAG
+    {
+        /* Do not withdraw a mapping already published by a newer td lifetime. */
+        struct lkl_td_rec *rec = r->endpoint_current ? r->endpoint_current : &r->current;
+
+        __atomic_compare_exchange_n(r->current_leaf, &rec, NULL, 0,
+                                    __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    }
     r->current.lookups = 0;
-    host_current_shadow_set(r, NULL);
 #endif
+    r->endpoint_current = NULL;
 #endif
     r->unwind_inhibit = 0;              /* a record is reused by a later thread (same td, or the first free one): no inhibit/budget of the previous owner */
     H_STORE(&r->ctl_budget_ms, 0);
@@ -238,6 +261,7 @@ host_rec_release(struct host_rec *r)
     r->paint_base = r->paint_size = 0;
     H_STORE(&r->waiting, (const void *)0);
     H_STORE(&r->flags, 0);
+    H_STORE(&r->tid, 0);
     H_STORE(&r->td, (void *)0);
 }
 
@@ -335,11 +359,12 @@ lkl_host_thread_forget(void)
 }
 
 void
-lkl_host_thread_forget_dead(void *td)
+lkl_host_thread_forget_dead(void *td, lkl_u32 tid)
 {
-    struct host_rec *r = td != NULL ? host_rec_find(td) : NULL;
+    struct host_rec *r = td != NULL && tid != 0
+                          ? rec_find_bucket(td, tid, rec_hash(td)) : NULL;
 
-    if (r != NULL)
+    if (r != NULL && !(H_LOAD(&r->flags) & HOST_REC_KTHREAD))
         host_rec_release(r);
 }
 

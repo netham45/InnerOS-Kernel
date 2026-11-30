@@ -200,6 +200,7 @@ lkl_host_init(const struct lkl_kimports *ki, const struct lkl_kabi *kabi,
     if (kabi->sizeof_mtx == 0 || kabi->sizeof_callout == 0 ||
         kabi->thread_td_kstack == LKL_KABI_ABSENT ||
         kabi->thread_td_kstack_pages == LKL_KABI_ABSENT ||
+        kabi->thread_td_tid == LKL_KABI_ABSENT ||
         kabi->vm_page_phys_addr == LKL_KABI_ABSENT || kabi->mtx_mtx_lock == LKL_KABI_ABSENT)
         return LKL_EINVAL;
 #ifdef LKL_SMP

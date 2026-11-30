@@ -97,7 +97,7 @@ int lkl_cpu_lease_peek_cpu(int nr, struct lkl_cpu_lease_peek *out)
 	acct = lkl_cpu_stats(cpu);
 	out->owner = lkl_cpu_owner_tid(cpu);
 	if (nr <= 0)
-		out->sleepers += READ_ONCE(cpu_sleepers);
+		out->sleepers += lkl_cpu_any_sleepers() + READ_ONCE(cpu_advisory_notified);
 	out->hold_hint = READ_ONCE(cpu->acct_hint);
 	out->pc = READ_ONCE(cpu->acct_pc);
 	out->caller_pc = READ_ONCE(cpu->acct_caller_pc);
@@ -152,7 +152,7 @@ bool lkl_cpu_try_get_nowait(void)
 bool lkl_cpu_ready(void)
 {
 	return READ_ONCE(cpu_lock) && READ_ONCE(cpu_sem) &&
-		READ_ONCE(cpu_shutdown_sem);
+		READ_ONCE(cpu_advisory_sem) && READ_ONCE(cpu_shutdown_sem);
 }
 #else
 
@@ -663,7 +663,7 @@ int lkl_cpu_try_run_irq(int irq)
 	int ret;
 
 	/* A free CPU0 or a recursive CPU0 entry can deliver directly. */
-	ret = __cpu_try_get_lock(1, false, 0, true, &cpu);
+	ret = __cpu_try_get_lock(1, LKL_CPU_PROBE, 0, true, 0, &cpu);
 	if (!ret || ret == -EAGAIN) {
 		__cpu_try_get_unlock(ret, 1);
 		lkl_irq_queue(0, irq);
@@ -828,6 +828,8 @@ static void lkl_cpu_cleanup(bool shutdown)
 		lkl_ops->sem_free(cpu_shutdown_sem);
 	if (cpu_sem)
 		lkl_ops->sem_free(cpu_sem);
+	if (cpu_advisory_sem)
+		lkl_ops->sem_free(cpu_advisory_sem);
 	for (nr = 0; nr < NR_CPUS; nr++) {
 		if (lkl_cpus[nr].target_sem)
 			lkl_ops->sem_free(lkl_cpus[nr].target_sem);
@@ -836,6 +838,7 @@ static void lkl_cpu_cleanup(bool shutdown)
 	if (cpu_lock)
 		lkl_ops->mutex_free(cpu_lock);
 	WRITE_ONCE(cpu_sem, NULL);
+	WRITE_ONCE(cpu_advisory_sem, NULL);
 	WRITE_ONCE(cpu_shutdown_sem, NULL);
 	WRITE_ONCE(cpu_lock, NULL);
 }
@@ -1047,9 +1050,10 @@ int lkl_cpu_init(void)
 		lkl_cpus[nr].id = nr;
 	cpu_lock = lkl_ops->mutex_alloc(LKL_MUTEX_NOUNWIND);
 	cpu_sem = lkl_ops->sem_alloc(0);
+	cpu_advisory_sem = lkl_ops->sem_alloc(0);
 	cpu_shutdown_sem = lkl_ops->sem_alloc(0);
 
-	if (!cpu_lock || !cpu_sem || !cpu_shutdown_sem) {
+	if (!cpu_lock || !cpu_sem || !cpu_advisory_sem || !cpu_shutdown_sem) {
 		lkl_cpu_cleanup(false);
 		return -ENOMEM;
 	}

@@ -1262,11 +1262,11 @@ reap_release_eps(struct lkl_endpoint *eps)
 
     if (eps != NULL && !lkl_host_is_dead())
         (void)lkl_host_entry_run(&fe, reap_clear_notifiers, eps);          /* DEAD: unwound mid-call; nothing more to clear */
-    /* The dead threads never ran lkl_host_thread_forget(): drop their host records (the stale task binding in the tls slot)
-     * while the zombie keeps the td from being recycled, or the next process thread with the same td inherits the binding
-     * and its first lkl_external_task_bind fails with EBUSY (spawn after kill -9 of a user-mode process). */
+    /* Endpoints that never ran lkl_host_thread_forget() leave TLS bindings
+     * behind. Only the last td is pinned by the zombie: pass the original
+     * TID so a recycled sibling's td cannot select a live native thread. */
     for (ep = eps; ep != NULL; ep = ep->enext)
-        lkl_host_thread_forget_dead(ep->td);
+        lkl_host_thread_forget_dead(ep->td, ep->bsd_tid);
 }
 
 /* Phase 2, after the BSD process is gone. */

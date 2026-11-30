@@ -148,6 +148,7 @@ struct host_rec {
 #endif
     struct host_rec *next;               /* hash-bucket chain; immutable after link */
     void *td;                            /* owner thread; NULL = free (atomic) */
+    u32 tid;                             /* native td_tid for this lifetime (atomic; 0 = unpublished) */
 #ifdef LKL_SMP
     struct lkl_td_rec *endpoint_current; /* permanent endpoint record, never freed here */
 #if defined(LKL_CURRENT_DIAG) && LKL_CURRENT_DIAG
@@ -174,9 +175,9 @@ struct host_rec {
 #define HOST_REC_JOINED    0x8u
 #define HOST_REC_PARKED    0x10u         /* host_dead_unwind found no entry frame: parked for good (stats.nparked), a non-interruptible sleep */
 
-struct host_rec *host_rec_find(void *td);          /* lock-free; NULL if none */
-struct host_rec *host_rec_acquire(void *td);       /* find or create (may sleep) */
-struct host_rec *host_rec_self(void);              /* acquire(curthread) */
+struct host_rec *host_rec_find(void *td);          /* lock-free; td must be a live native thread */
+struct host_rec *host_rec_find_kthread(void *td);  /* join handle lookup; does not dereference td */
+struct host_rec *host_rec_self(void);             /* find or create for curthread (may sleep) */
 void host_rec_release(struct host_rec *r);         /* td = NULL, slots cleared */
 void host_rec_free_all(void);
 void host_rec_for_each(void (*fn)(struct host_rec *, void *), void *arg);

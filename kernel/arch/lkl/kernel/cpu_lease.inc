@@ -44,9 +44,9 @@ static bool lkl_cpu_handoff_expired(void)
 #endif
 
 /*
- * NO SPINNING.  The lease is sleepable and nothing spins (docs/KERNEL_LKL_PLAN.md section 5, Locks): waiters sleep on cpu.sem (a wait-bucket _sleep/wakeup
- * in the host layer) and the releasing owner hands the CPU to the head sleeper with a reservation.  Spinning for the lease is prohibited in this project:
- * the PS5 session of m3bo3 (bounded 20 us spin) was no better than m3bm and was removed on the owner's order; do not reintroduce it.
+ * NO SPINNING. The lease is sleepable (see docs/KERNEL_LKL_PLAN.md section
+ * 5). The host wait bucket provides the FIFO; the release decides whether
+ * the wake reserves a token. Do not reintroduce lease spinning.
  */
 /* Set by lkl_cpu_quiesce_try() (core HALT with live tasks): lease acquisition fails from now on; see cpu_irq.inc. */
 static bool cpu_quiesced;
@@ -79,6 +79,20 @@ void lkl_cpu_ctl_arm(unsigned int (*budget_ms)(void), unsigned int (*seen)(void)
 }
 
 #ifdef CONFIG_LKL_SMP
+enum lkl_cpu_wake {
+	LKL_CPU_PROBE,
+	LKL_CPU_HARD_WAKE,
+	LKL_CPU_ADVISORY_WAKE,
+};
+
+#define LKL_CPU_ADVISORY_RETRIES 2U
+#define LKL_CPU_ADVISORY_CADENCE 4U
+
+static unsigned int lkl_cpu_any_sleepers(void)
+{
+	return READ_ONCE(cpu_sleepers) + READ_ONCE(cpu_advisory_sleepers);
+}
+
 static void lkl_cpu_commit_hold(struct lkl_cpu *cpu, lkl_thread_t self,
 				bool woken)
 {
@@ -105,8 +119,9 @@ static void lkl_cpu_clear_slow_locked(struct lkl_cpu *cpu)
 {
 	unsigned long old;
 
-	if (cpu_sleepers || cpu->target_sleepers || cpu->handoffs ||
-	    cpu->target_handoff || READ_ONCE(cpu_shutdown_gate) >= MAX_THREADS)
+	if (cpu_sleepers || cpu_advisory_sleepers || cpu->target_sleepers ||
+	    cpu->handoffs || cpu->target_handoff ||
+	    READ_ONCE(cpu_shutdown_gate) >= MAX_THREADS)
 		return;
 	old = READ_ONCE(cpu->owner_word);
 	while ((old & LKL_OWNER_SLOW) &&
@@ -161,6 +176,11 @@ static void lkl_cpu_enter(struct lkl_cpu *cpu)
 
 static void lkl_cpu_abort_reservation(struct lkl_cpu *cpu, lkl_thread_t self);
 
+static bool lkl_cpu_deadline_expired(u64 deadline)
+{
+	return unlikely(deadline) && lkl_ops->time() >= deadline;
+}
+
 /* With the lifetime gate pinned, reserve an untagged FREE slot. No
  * owner-local state may be touched until closure, online and rq validate.
  */
@@ -180,18 +200,19 @@ static bool lkl_cpu_try_fast_slot(int nr, lkl_thread_t self)
 	return true;
 }
 
-static bool lkl_cpu_try_fast(int requested, lkl_thread_t self,
-			     struct lkl_cpu **acquired)
+static int lkl_cpu_try_fast(int requested, lkl_thread_t self, u64 deadline,
+			    struct lkl_cpu **acquired)
 {
 	struct task_struct *bound;
 	int nr = lkl_cpu_find(self), preferred;
+	bool reentered = nr >= 0;
 
-	if (nr >= 0) {
+	if (reentered) {
 		if (requested >= 0 && requested != nr)
-			return false;
+			return 0;
 	} else if (requested >= 0) {
 		if (!lkl_cpu_try_fast_slot(requested, self))
-			return false;
+			return 0;
 		nr = requested;
 	} else {
 		bound = lkl_host_bound_task();
@@ -204,26 +225,38 @@ static bool lkl_cpu_try_fast(int requested, lkl_thread_t self,
 					break;
 			}
 			if (nr == lkl_ncpus())
-				return false;
+				return 0;
 		}
+	}
+	if (unlikely(lkl_cpu_deadline_expired(deadline))) {
+		if (!reentered)
+			lkl_cpu_abort_reservation(&lkl_cpus[nr], self);
+		return lkl_cpu_stopping() ? -2 : -EBUSY;
 	}
 	*acquired = &lkl_cpus[nr];
 	lkl_cpu_commit_hold(*acquired, self, false);
-	return true;
+	return 2;
 }
 
 /* The locked admission path's CAS is still needed: cpu_lock doesn't
  * exclude ordinary fast getters from claiming untagged FREE slots.
  */
-static int lkl_cpu_get_locked(bool woken, int requested, bool nowait,
-			      lkl_thread_t self, struct lkl_cpu **acquired)
+static int lkl_cpu_get_locked(enum lkl_cpu_wake wake, int requested, bool nowait,
+			      lkl_thread_t self, u64 deadline,
+			      struct lkl_cpu **acquired)
 {
 	struct lkl_cpu *cpu = NULL;
 	int nr = lkl_cpu_find(self);
+	bool reentered = nr >= 0;
+	bool woken = wake == LKL_CPU_HARD_WAKE;
 
 	if (lkl_cpu_stopping())
 		return -1;
-	if (nr >= 0) {
+	if (wake == LKL_CPU_ADVISORY_WAKE) {
+		cpu_advisory_notified--;
+		cpu_waiters_total--;
+	}
+	if (reentered) {
 		if (requested >= 0 && requested != nr)
 			return 0;
 		cpu = &lkl_cpus[nr];
@@ -267,17 +300,25 @@ static int lkl_cpu_get_locked(bool woken, int requested, bool nowait,
 			cpu_waiters_total--;
 		}
 	}
+	/* Only ordinary ctl retries have a deadline, never hard receivers. */
+	if (unlikely(lkl_cpu_deadline_expired(deadline))) {
+		lkl_ops->mutex_unlock(cpu_lock);
+		if (!reentered)
+			lkl_cpu_abort_reservation(cpu, self);
+		return lkl_cpu_stopping() ? -2 : -EBUSY;
+	}
 	lkl_cpu_commit_hold(cpu, self, woken);
 	lkl_cpu_clear_slow_locked(cpu);
 	*acquired = cpu;
 	return 1;
 }
 
-/* Result 2 is a fast acquisition; -2 and -EAGAIN also do not hold the
- * mutex. All results own the requested gate references.
+/*
+ * 2 is a fast acquisition. -2, -EAGAIN and -EBUSY don't hold cpu_lock.
+ * All results own the requested gate references.
  */
-static int __cpu_try_get_lock(int n, bool woken, int requested, bool nowait,
-			     struct lkl_cpu **acquired)
+static int __cpu_try_get_lock(int n, enum lkl_cpu_wake wake, int requested,
+			      bool nowait, u64 deadline, struct lkl_cpu **acquired)
 {
 	struct lkl_mutex *lock;
 	lkl_thread_t self;
@@ -292,12 +333,18 @@ static int __cpu_try_get_lock(int n, bool woken, int requested, bool nowait,
 		if (!lkl_smp_ops.mutex_trylock(lock))
 			return -EAGAIN;
 	} else {
-		if (!woken && !lkl_cpu_stopping() &&
-		    lkl_cpu_try_fast(requested, self, acquired))
-			return 2;
+		if (wake == LKL_CPU_PROBE && !lkl_cpu_stopping()) {
+			int ret;
+
+			if (unlikely(lkl_cpu_deadline_expired(deadline)))
+				return lkl_cpu_stopping() ? -2 : -EBUSY;
+			ret = lkl_cpu_try_fast(requested, self, deadline, acquired);
+			if (ret)
+				return ret;
+		}
 		lkl_ops->mutex_lock(lock);
 	}
-	return lkl_cpu_get_locked(woken, requested, nowait, self, acquired);
+	return lkl_cpu_get_locked(wake, requested, nowait, self, deadline, acquired);
 }
 
 static void __cpu_try_get_unlock(int lock_ret, int n)
@@ -402,6 +449,7 @@ static __always_inline int lkl_cpu_get_on(int requested, unsigned long caller,
 	int ret;
 	bool blocked = false;
 	u64 wait_start = 0;
+	unsigned int advisory_losses = 0;
 #if defined(PS5_HOTPATH) && PS5_HOTPATH
 	u64 started_ns = lkl_ops->time();
 #endif
@@ -409,7 +457,7 @@ static __always_inline int lkl_cpu_get_on(int requested, unsigned long caller,
 	if (lkl_ops->cpu_acquire)
 		lkl_ops->cpu_acquire();
 
-	ret = __cpu_try_get_lock(1, false, requested, false, &cpu);
+	ret = __cpu_try_get_lock(1, LKL_CPU_PROBE, requested, false, 0, &cpu);
 
 	if (budgeted && unlikely(ret == 0 && READ_ONCE(cpu_ctl_budget_ms))) {
 		unsigned int budget = READ_ONCE(cpu_ctl_budget_ms)();
@@ -425,7 +473,8 @@ static __always_inline int lkl_cpu_get_on(int requested, unsigned long caller,
 				u64 now;
 				int w;
 
-				ret = __cpu_try_get_lock(1, false, requested, false, &cpu);
+				ret = __cpu_try_get_lock(1, LKL_CPU_PROBE, requested,
+							false, deadline, &cpu);
 				if (ret != 0)
 					break;	/* acquired (ret > 0, lock + gate held) or shut down (ret < 0): the common tail below */
 				__cpu_try_get_unlock(ret, 1);
@@ -455,14 +504,15 @@ static __always_inline int lkl_cpu_get_on(int requested, unsigned long caller,
 	}
 	while (ret == 0) {
 		unsigned int waiters;
-		struct lkl_sem *sem = cpu_sem;
+		struct lkl_sem *sem;
+		enum lkl_cpu_wake wake = LKL_CPU_HARD_WAKE;
 
 		/* A fast release ahead of the mark leaves FREE for this probe.
 		 * A release behind it must serialize with our registration.
 		 */
 		lkl_cpu_mark_slow_locked(requested);
-		ret = lkl_cpu_get_locked(false, requested, false,
-					 lkl_ops->thread_self(), &cpu);
+		ret = lkl_cpu_get_locked(LKL_CPU_PROBE, requested, false,
+					 lkl_ops->thread_self(), 0, &cpu);
 		if (ret) {
 			if (ret < 0 && requested >= 0)
 				lkl_cpu_clear_slow_locked(&lkl_cpus[requested]);
@@ -472,8 +522,14 @@ static __always_inline int lkl_cpu_get_on(int requested, unsigned long caller,
 		if (requested >= 0) {
 			lkl_cpus[requested].target_sleepers++;
 			sem = lkl_cpus[requested].target_sem;
-		} else
+		} else if (advisory_losses < LKL_CPU_ADVISORY_RETRIES) {
+			cpu_advisory_sleepers++;
+			sem = cpu_advisory_sem;
+			wake = LKL_CPU_ADVISORY_WAKE;
+		} else {
 			cpu_sleepers++;
+			sem = cpu_sem;
+		}
 		cpu_waiters_total++;
 		waiters = lkl_cpu_waiters();
 		if (waiters > cpu_max_waiters)
@@ -487,7 +543,9 @@ static __always_inline int lkl_cpu_get_on(int requested, unsigned long caller,
 		if (lkl_ops->sleep_pri)
 			lkl_ops->sleep_pri(1);	/* we wake at the priority we have now: let the host arrange it while we run (cpu.lock is not held) */
 		lkl_smp_ops.sem_down_cleanup(sem, lkl_cpu_acquire_cancel);
-		ret = __cpu_try_get_lock(0, true, requested, false, &cpu);
+		ret = __cpu_try_get_lock(0, wake, requested, false, 0, &cpu);
+		if (wake == LKL_CPU_ADVISORY_WAKE && ret == 0)
+			advisory_losses++;
 	}
 
 got:
@@ -612,7 +670,7 @@ int lkl_cpu_get_borrowed(void)
 int lkl_cpu_try_get_borrowed(void)
 {
 	struct lkl_cpu *cpu;
-	int ret = __cpu_try_get_lock(1, false, -1, true, &cpu);
+	int ret = __cpu_try_get_lock(1, LKL_CPU_PROBE, -1, true, 0, &cpu);
 
 	__cpu_try_get_unlock(ret, 1);
 	if (ret > 0 && cpu->count == 1)
@@ -644,7 +702,7 @@ int lkl_cpu_try_get(void)
 			return 0;
 	}
 
-	ret = __cpu_try_get_lock(1, false, -1, true, &cpu);
+	ret = __cpu_try_get_lock(1, LKL_CPU_PROBE, -1, true, 0, &cpu);
 	__cpu_try_get_unlock(ret, 1);
 	if (ret > 0 && cpu->count == 1)
 		lkl_cpu_enter(cpu);
@@ -674,7 +732,7 @@ static bool lkl_cpu_any_owned(void)
 static bool cpu_shutdown_signalled;
 
 struct lkl_cpu_cancelled {
-	unsigned int any, target[NR_CPUS];
+	unsigned int any, advisory, target[NR_CPUS];
 };
 
 static unsigned int lkl_cpu_cancel_target_waiters(struct lkl_cpu *cpu)
@@ -697,6 +755,11 @@ static void lkl_cpu_cancel_waiters(struct lkl_cpu_cancelled *cancelled)
 	}
 	cancelled->any = cpu_sleepers;
 	cpu_sleepers = 0;
+	cancelled->advisory = cpu_advisory_sleepers;
+	cpu_advisory_sleepers = 0;
+	/* Notifications already chosen still have a producer with a gate pin. */
+	cpu_advisory_notified = 0;
+	cpu_advisory_turn = 0;
 	cpu_waiters_total = 0;
 }
 
@@ -707,6 +770,8 @@ static void lkl_cpu_post_cancelled(const struct lkl_cpu_cancelled *cancelled)
 
 	for (count = cancelled->any; count; count--)
 		lkl_ops->sem_up(cpu_sem);
+	for (count = cancelled->advisory; count; count--)
+		lkl_ops->sem_up(cpu_advisory_sem);
 	for (nr = 0; nr < lkl_ncpus(); nr++)
 		for (count = cancelled->target[nr]; count; count--)
 			lkl_ops->sem_up(lkl_cpus[nr].target_sem);
@@ -802,14 +867,17 @@ static bool lkl_cpu_release_work(struct lkl_cpu *cpu)
 	return true;
 }
 
-/* Slow releases choose a grant before exposing FREE. The successful CAS
- * leaves the flag in place until all waiter metadata permits clearing it.
- */
-static struct lkl_sem *lkl_cpu_clear_owner_locked(struct lkl_cpu *cpu,
-						 bool reservation)
+struct lkl_cpu_posts {
+	struct lkl_sem *hard;
+	bool advisory;
+};
+
+/* Choose wakeups before exposing FREE. Only a hard wake reserves the slot. */
+static struct lkl_cpu_posts lkl_cpu_clear_owner_locked(struct lkl_cpu *cpu,
+						      bool reservation)
 {
 	struct lkl_cpu_account *acct = lkl_cpu_stats(cpu);
-	struct lkl_sem *post = NULL;
+	struct lkl_cpu_posts posts = {};
 	unsigned long old;
 	u64 stamp = 0;
 
@@ -820,38 +888,46 @@ static struct lkl_sem *lkl_cpu_clear_owner_locked(struct lkl_cpu *cpu,
 			cpu->target_sleepers--;
 			cpu->target_handoff = true;
 			cpu->last_grant_targeted = true;
-			post = cpu->target_sem;
+			posts.hard = cpu->target_sem;
 		} else if (cpu_sleepers) {
 			cpu_sleepers--;
 			cpu->handoffs++;
 			cpu->last_grant_targeted = false;
-			post = cpu_sem;
+			posts.hard = cpu_sem;
+		}
+		if (cpu_advisory_sleepers &&
+		    (!posts.hard || ++cpu_advisory_turn == LKL_CPU_ADVISORY_CADENCE)) {
+			cpu_advisory_turn = 0;
+			cpu_advisory_sleepers--;
+			cpu_advisory_notified++;
+			posts.advisory = true;
+			lkl_sched_profile_event(LKL_SCHED_PROFILE_CPU_SEM_POST);
 		}
 	}
 	if (reservation) {
-		if (post)
+		if (posts.hard)
 			stamp = lkl_cpu_acct_tsc();
-	} else if (cpu_sleepers || cpu->handoffs || post) {
+	} else if (cpu_sleepers || cpu->handoffs || posts.hard) {
 		stamp = acct->hold_end_tsc;
 	}
-	if (post) {
+	if (posts.hard) {
 		cpu->handoff_tsc = stamp;
 		lkl_sched_profile_event(LKL_SCHED_PROFILE_CPU_SEM_POST);
 	}
-	if (!reservation || post)
+	if (!reservation || posts.hard)
 		acct->idle_since = stamp;
 	old = READ_ONCE(cpu->owner_word);
 	while (!try_cmpxchg(&cpu->owner_word, &old, old & LKL_OWNER_SLOW))
 		;
 	lkl_cpu_clear_slow_locked(cpu);
 	lkl_ops->mutex_unlock(cpu_lock);
-	return post;
+	return posts;
 }
 
 /* Called after the owner-clear CAS, still holding the old holder's pin.
  * No writes to owner-local accounting or thread state are allowed here.
  */
-static void lkl_cpu_release_notify(struct lkl_cpu *cpu, struct lkl_sem *post)
+static void lkl_cpu_release_notify(struct lkl_cpu *cpu, struct lkl_cpu_posts posts)
 {
 	void (*notify)(void);
 
@@ -875,8 +951,10 @@ static void lkl_cpu_release_notify(struct lkl_cpu *cpu, struct lkl_sem *post)
 		if (notify)
 			notify();
 	}
-	if (post)
-		lkl_ops->sem_up(post);
+	if (posts.hard)
+		lkl_ops->sem_up(posts.hard);
+	if (posts.advisory)
+		lkl_ops->sem_up(cpu_advisory_sem);
 	if (!lkl_cpu_stopping())
 		lkl_cpu_maybe_wake_idle(cpu);
 }
@@ -884,7 +962,7 @@ static void lkl_cpu_release_notify(struct lkl_cpu *cpu, struct lkl_sem *post)
 static void lkl_cpu_clear_owner_pinned(struct lkl_cpu *cpu, lkl_thread_t self,
 				       bool reservation)
 {
-	struct lkl_sem *post = NULL;
+	struct lkl_cpu_posts posts = {};
 
 	if (!(READ_ONCE(cpu->owner_word) & LKL_OWNER_SLOW)) {
 		lkl_cpu_release_work(cpu);
@@ -894,9 +972,9 @@ static void lkl_cpu_clear_owner_pinned(struct lkl_cpu *cpu, lkl_thread_t self,
 			goto notify;
 	}
 	lkl_ops->mutex_lock(cpu_lock);
-	post = lkl_cpu_clear_owner_locked(cpu, reservation);
+	posts = lkl_cpu_clear_owner_locked(cpu, reservation);
 notify:
-	lkl_cpu_release_notify(cpu, post);
+	lkl_cpu_release_notify(cpu, posts);
 }
 
 static void lkl_cpu_abort_reservation(struct lkl_cpu *cpu, lkl_thread_t self)
@@ -916,12 +994,12 @@ static void lkl_cpu_trace_release(struct lkl_cpu *cpu, lkl_thread_t self)
 /* Idle, STOP and DEAD already own the transition lock. */
 static void lkl_cpu_release_locked(struct lkl_cpu *cpu)
 {
-	struct lkl_sem *post;
+	struct lkl_cpu_posts posts;
 
 	lkl_cpu_trace_release(cpu, lkl_cpu_owner_tid(cpu));
 	__sync_fetch_and_add(&cpu_shutdown_gate, 1);
-	post = lkl_cpu_clear_owner_locked(cpu, false);
-	lkl_cpu_release_notify(cpu, post);
+	posts = lkl_cpu_clear_owner_locked(cpu, false);
+	lkl_cpu_release_notify(cpu, posts);
 	__sync_fetch_and_sub(&cpu_shutdown_gate, 1);
 }
 
@@ -1063,7 +1141,7 @@ void lkl_cpu_yield_detached(struct task_struct *p)
 	u16 key;
 
 	if (cpu->count != 1 ||
-	    (!READ_ONCE(cpu_sleepers) && !READ_ONCE(cpu->target_sleepers)))
+	    (!lkl_cpu_any_sleepers() && !READ_ONCE(cpu->target_sleepers)))
 		return;
 
 	pinned_cpu = p->migration_disabled ? cpu->id : -1;
