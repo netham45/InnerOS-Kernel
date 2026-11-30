@@ -1722,14 +1722,15 @@ log_leak(lkl_u32 sockets, lkl_u32 upcalls)
 int
 lkl_net_fini(void)
 {
-    if (!__atomic_load_n(&N.up, __ATOMIC_ACQUIRE))
+    if (!__atomic_load_n(&N.up, __ATOMIC_ACQUIRE) && N.socks == NULL)
         return 0;
     if (__atomic_load_n(&N.inflight, __ATOMIC_SEQ_CST) != 0)
         return LKL_EBUSY;
     __atomic_store_n(&N.stop, 1, __ATOMIC_RELEASE);          /* new requests are refused from here (lkl_net_host_socket) */
     net_kick();
     if (N.tid != 0) {
-        (void)OPS->thread_join(N.tid);
+        if (lkl_host_thread_join_bounded(N.tid, 100) != 0)
+            return LKL_EBUSY;                            /* the socket table still belongs to its worker */
         N.tid = 0;                                           /* joined once; a retry only re-checks what is left */
         emit_error_histogram();
     }
@@ -1737,13 +1738,18 @@ lkl_net_fini(void)
         log_leak(N.st.sockets_live, N.st.upcalls_armed);
         return LKL_EBUSY;
     }
+    /* Close admission before looking at the reader count. A reader that
+     * started earlier pins the table; retries can still finish its release. */
     __atomic_store_n(&N.up, 0, __ATOMIC_SEQ_CST);
-    for (;;) {                                               /* a lock-free lkl_net_dump scan may still be reading socks[] */
+    {   /* A reader in native code may never return. Keep its table pinned and
+         * let the next DEAD HALT retry instead of spinning inside this HALT. */
         lkl_u32 refs = __atomic_load_n(&net_dump_refs, __ATOMIC_SEQ_CST);
 
-        if (refs == 0)
-            break;
-        (void)lkl_host_wait_ms_teardown(&net_dump_refs, refs, 10);
+        if (refs) {
+            (void)lkl_host_wait_ms_teardown(&net_dump_refs, refs, 10);
+            if (__atomic_load_n(&net_dump_refs, __ATOMIC_SEQ_CST) != 0)
+                return LKL_EBUSY;
+        }
     }
     lkl_host_irq_src_free(N.src);
 #if LKL_TARGET_NET_ICMP

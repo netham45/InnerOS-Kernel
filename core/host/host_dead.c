@@ -146,8 +146,10 @@ lkl_host_dead_nounwind(lkl_u32 reason)
 
     if (h_cas32(&host_dead_flag, &zero, 1)) {
         H_STORE(&dead_reason, reason);
-        host_wake_dead_sleepers();
+        /* Publish Linux check points before waking hundreds of sleepers:
+         * the DEAD wake walk must not postpone a token owner's unwind. */
         lkl_cpu_dead_mark(dead_owner_unwind);
+        host_wake_dead_sleepers();
     }
 }
 
@@ -211,25 +213,26 @@ int
 lkl_host_wait_linux_quiet(lkl_u32 timeout_ms, int (*confirm)(void *), void *carg, int *last)
 {
     struct lkl_mw_w mw = LKL_MW_W(LKL_MW_SITE("host.linux_quiet"));
-    lkl_u32 waited = 0;
-    unsigned wakes = 0;
+    lkl_u64 deadline = lkl_core_host_ops.time() + (lkl_u64)timeout_ms * 1000000ull;
     int r;
 
     lkl_cpu_quiesce_arm(quiet_notify);
     for (;;) {
         u32 seen = H_LOAD(&quiet_word);
+        lkl_u64 now;
+        lkl_u32 left;
 
         r = lkl_cpu_quiesce_try();
         if (r == 0)
             lkl_mw_found(&mw, &quiet_word);     /* Linux stopped after a timed-out slice and nothing moved the word: the kernel freed the lease without quiet_notify */
         if (r == 0 && confirm != NULL)
             r = confirm(carg);
-        if (r == 0 || waited >= timeout_ms || wakes > 100000u)
+        now = lkl_core_host_ops.time();
+        if (r == 0 || now >= deadline)
             break;
-        if (lkl_mw_wait_ms_teardown(&mw, &quiet_word, seen, 50) == 2)
-            waited += 50;
-        else
-            wakes++;
+        left = (lkl_u32)((deadline - now + 999999ull) / 1000000ull);
+        (void)lkl_mw_wait_ms_teardown(&mw, &quiet_word, seen,
+                                      left < 50 ? left : 50);
     }
     if (last != NULL)
         *last = r;
@@ -344,17 +347,22 @@ int
 lkl_host_entry_drain(lkl_u32 keep, lkl_u32 timeout_ms)
 {
     struct lkl_mw_w mw = LKL_MW_W(LKL_MW_SITE("host.entry_drain"));
-    lkl_u32 left = timeout_ms, n;
+    lkl_u64 deadline = lkl_core_host_ops.time() + (lkl_u64)timeout_ms * 1000000ull;
+    lkl_u32 n;
     int rc = 0;
 
     H_STORE(&draining, 1);                      /* before the first read of nentry: either this read sees a leaver's decrement or its entry_left sees the flag */
     while ((n = H_LOAD(&nentry)) > keep) {
-        if (left == 0) {
+        lkl_u64 now = lkl_core_host_ops.time();
+        lkl_u32 left = now < deadline ?
+            (lkl_u32)((deadline - now + 999999ull) / 1000000ull) : 0;
+
+        if (!left) {
             rc = LKL_EBUSY;
             break;
         }
-        if (lkl_mw_wait_ms_teardown(&mw, &nentry, n, left > 100 ? 100 : left) == 2)
-            left = left > 100 ? left - 100 : 0;
+        (void)lkl_mw_wait_ms_teardown(&mw, &nentry, n,
+                                      left < 100 ? left : 100);
     }
     H_STORE(&draining, 0);
     return rc;

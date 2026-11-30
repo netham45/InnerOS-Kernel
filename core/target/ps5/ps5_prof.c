@@ -1183,14 +1183,16 @@ int lkl_target_prof_start(void)
     return P.tid == 0 ? LKL_ENOMEM : 0;
 }
 
-void lkl_target_prof_stop(void)
+int lkl_target_prof_stop(void)
 {
     if (P.tid == 0)
-        return;
+        return 0;
     __atomic_store_n(&P.stop, 1, __ATOMIC_RELEASE);
     lkl_host_wake(&P.stop);
-    (void)OPS->thread_join(P.tid);
+    if (lkl_host_thread_join_bounded(P.tid, 100) != 0)
+        return LKL_EBUSY;
     P.tid = 0;
     if (LKL_TARGET_PROF_STACKS)
         lkl_cpu_sample_configure(0, 0);
+    return 0;
 }

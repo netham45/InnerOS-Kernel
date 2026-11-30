@@ -5,8 +5,9 @@
 
 /* BOOT (state about to be RUNNING): start the sampler iff threshold_ms != 0.  0 or a FreeBSD errno. */
 int lkl_core_lease_start(lkl_u32 threshold_ms);
-/* Teardown / failed BOOT: stop and join the sampler.  Idempotent. */
-void lkl_core_lease_stop(void);
+/* Teardown / failed BOOT: stop and join the sampler. EBUSY leaves its
+ * resources intact so the next DEAD HALT can retry. */
+int lkl_core_lease_stop(void);
 /* SNAPSHOT: core-owned counters (any state) ... */
 void lkl_core_lease_counters(struct lkl_snap_lease *out);
 /* ... and the kernel's hold histogram + live holder; run in a guarded entry, only while RUNNING. */

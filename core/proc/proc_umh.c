@@ -416,7 +416,11 @@ proc_umh_stop(void)
     __atomic_store_n(&umh.running, 0, __ATOMIC_RELEASE);
     PHOST->sem_up(umh.sem);
     if (umh.tid != 0) {
+#ifdef LKL_PROC_TEST
         if (PHOST->thread_join(umh.tid) != 0)
+#else
+        if (lkl_host_thread_join_bounded(umh.tid, 100) != 0)
+#endif
             return 1;
         umh.tid = 0;
     }

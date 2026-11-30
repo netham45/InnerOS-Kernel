@@ -93,15 +93,27 @@ lkl_vec_fastident_enabled(void)
     return (__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_IDENT) != 0;
 }
 
-void
-lkl_vec_fast_quiesce(void)
+int
+lkl_vec_fast_drained(void)
 {
     __atomic_store_n(&fast_alive, 0, __ATOMIC_SEQ_CST);
-    /* An attempt is microseconds long; sleep in 1 ms steps (never spin) until the last one has left. */
-    while (__atomic_load_n(&fast_inflight, __ATOMIC_SEQ_CST) != 0)
+    return __atomic_load_n(&fast_inflight, __ATOMIC_SEQ_CST) == 0;
+}
+
+int
+lkl_vec_fast_quiesce(lkl_u32 timeout_ms)
+{
+    lkl_u64 start = lkl_core_host_ops.time();
+
+    __atomic_store_n(&fast_alive, 0, __ATOMIC_SEQ_CST);
+    while (!lkl_vec_fast_drained()) {
+        if ((lkl_core_host_ops.time() - start) / 1000000ull >= timeout_ms)
+            return LKL_EBUSY;
         (void)VI->pause_sbt("lklfast", 4294967ll /* 1 ms */, 0, 0);
-    lkl_external_ident_enable(0);               /* after the drain: no reader is left that could see the knob change */
+    }
+    lkl_external_ident_enable(0);
     lkl_external_futex_fast_enable(0);
+    return 0;
 }
 
 void

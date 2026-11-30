@@ -1533,7 +1533,8 @@ lkl_bridge_fini(void)
         __atomic_store_n(&B.stop, 1, __ATOMIC_RELEASE);          /* new requests are refused from here */
         br_kick();
         if (B.tid != 0) {
-            (void)OPS->thread_join(B.tid);
+            if (lkl_host_thread_join_bounded(B.tid, 100) != 0)
+                return LKL_EBUSY;                        /* B still owns the native descriptors */
             B.tid = 0;
         }
         if (B.st.conns_live != 0 || B.st.upcalls_armed != 0)

@@ -25,6 +25,7 @@
  */
 #include "host_internal.h"
 #include "lkl_mw.h"
+#include "host_ops_decl.h"
 
 #define LAUNCH_CANCELLED 3u
 #ifdef LKL_HOST_TEST
@@ -411,13 +412,15 @@ kthread_main(void *larg)
     kexit();                            /* nothing below may touch host state */
 }
 
-unsigned long
-host_thread_create_named(void (*fn)(void *), void *arg, const char *name)
+static unsigned long
+host_thread_create_named_budget(void (*fn)(void *), void *arg,
+                                const char *name, u32 budget_ms)
 {
     struct host_launch *l;
     void *td = NULL;
     unsigned long tid;
     u32 pages = host_cfg.kthread_pages ? host_cfg.kthread_pages : LKL_HOST_KTHREAD_PAGES;
+    u64 deadline = budget_ms ? host_op_time() + (u64)budget_ms * 1000000ull : 0;
     int err, tries;
 
     l = host_kmalloc(sizeof(*l), 1);
@@ -435,7 +438,8 @@ host_thread_create_named(void (*fn)(void *), void *arg, const char *name)
     H_ADD(&g_nkthread, 1);
     for (tries = 0;; tries++) {
         err = HK(kproc_kthread_add)(kthread_main, l, &g_kproc, &td, 0, (int)pages, "lkl", "%s", name);
-        if (err != 12 /* ENOMEM */ || tries >= 500)
+        if (err != 12 /* ENOMEM */ || tries >= 500 ||
+            (deadline && host_op_time() >= deadline))
             break;
         (void)HK(pause_sbt)("lklthr", 42949673ll /* 10 ms */, 0, 0);
     }
@@ -445,26 +449,39 @@ host_thread_create_named(void (*fn)(void *), void *arg, const char *name)
         return 0;
     }
     /*
-     * The thread exists now: reporting failure while it is merely late would leave a thread nobody knows about, started later and never
-     * joined, using whatever the creator frees on failure (found at HALT: the proc reaper locked memory lkl_proc_fini had freed).  So
-     * wait for its first run even when the core is DEAD (DEAD does not stop a kthread from starting: it unwinds at its first wait), with
-     * the same 60 s bound as a join.  Only a thread that really never starts is reported as failed; the launch record then stays
-     * alive for it (refcount).
+     * A newly created thread must either start or be cancelled before the
+     * creator can release its arguments. The ordinary launch allows 60 s;
+     * HALT uses its remaining deadline. The late cancelled starter retains
+     * the launch record until it exits and never calls fn.
      */
     {
         u32 waited_ms = 0;
         struct lkl_mw_w mw = LKL_MW_W(LKL_MW_SITE("host.thread_start"));
 
-        while (lkl_mw_wait_ms_teardown(&mw, &l->started, 0, 100 /* ms slice */) == 2) {
-            waited_ms += 100;
-            if (waited_ms >= CREATE_BOUND_MS) {
-                u32 pending = 0;
+        while (H_LOAD(&l->started) == 0) {
+            u32 slice = 100;
 
-                if (h_cas32(&l->started, &pending, LAUNCH_CANCELLED)) {
-                    launch_put(l);      /* the thread exits without running fn and drops its own reference */
-                    return 0;
-                }
-                break;                  /* it started (or failed) at the last moment: handled below */
+            if (deadline) {
+                u64 now = host_op_time();
+                u64 left = now < deadline ? (deadline - now) / 1000000ull : 0;
+
+                if (!left)
+                    break;
+                if (slice > left)
+                    slice = (u32)left;
+            } else if (waited_ms >= CREATE_BOUND_MS) {
+                break;
+            }
+            if (lkl_mw_wait_ms_teardown(&mw, &l->started, 0, slice) != 2)
+                break;
+            waited_ms += slice;
+        }
+        if (H_LOAD(&l->started) == 0) {
+            u32 pending = 0;
+
+            if (h_cas32(&l->started, &pending, LAUNCH_CANCELLED)) {
+                launch_put(l);      /* the late thread exits without running fn */
+                return 0;
             }
         }
     }
@@ -477,13 +494,25 @@ host_thread_create_named(void (*fn)(void *), void *arg, const char *name)
     return tid;
 }
 
-int
-host_thread_join_handle(unsigned long tid)
+unsigned long
+host_thread_create_named(void (*fn)(void *), void *arg, const char *name)
+{
+    return host_thread_create_named_budget(fn, arg, name, 0);
+}
+
+lkl_thread_t
+lkl_host_thread_create_bounded(void (*fn)(void *), void *arg, lkl_u32 timeout_ms)
+{
+    return (lkl_thread_t)host_thread_create_named_budget(fn, arg, "lkl-halt", timeout_ms);
+}
+
+static int
+host_thread_join_budget(unsigned long tid, u32 budget_ms)
 {
     struct host_rec *r = host_rec_find((void *)tid);
     void *td = (void *)tid;
     u32 f;
-    u32 waited_ms = 0;
+    u64 deadline = host_op_time() + (u64)budget_ms * 1000000ull;
     struct lkl_mw_w mw = LKL_MW_W_QUIET(LKL_MW_SITE("host.thread_join"));      /* flags also carry bits (PARKED...) set without a wake: only DONE / the record release wake */
 
     f = r != NULL ? H_LOAD(&r->flags) : 0;      /* ONE snapshot: a thread unwinding through DEAD releases its record (flags 0) at any moment, and a second read of the flags below took that for "not a kthread" (-1) instead of "gone" (0) */
@@ -506,15 +535,29 @@ host_thread_join_handle(unsigned long tid)
             break;
         if (H_LOAD(&r->td) != td)
             return 0;                   /* unwound through DEAD and released its record: it is gone */
-        if (lkl_mw_wait_ms_teardown(&mw, &r->flags, f, 100 /* ms slice */) == 2) {
-            waited_ms += 100;
-            if (waited_ms >= 60000)
-                return -1;              /* wedged thread: report failure instead of success (the caller must not free) */
-        }
+        u64 now = host_op_time();
+        u64 left = now < deadline ? (deadline - now) / 1000000ull : 0;
+        u32 slice = left < 100 ? (u32)left : 100;
+
+        if (!slice)
+            return -1;              /* caller must not free objects this thread uses */
+        (void)lkl_mw_wait_ms_teardown(&mw, &r->flags, f, slice);
     }
     H_OR(&r->flags, HOST_REC_JOINED);
     host_wake_all(&r->flags);
     return 0;
+}
+
+int
+host_thread_join_handle(unsigned long tid)
+{
+    return host_thread_join_budget(tid, 60000);
+}
+
+int
+lkl_host_thread_join_bounded(lkl_thread_t tid, lkl_u32 timeout_ms)
+{
+    return host_thread_join_budget((unsigned long)tid, timeout_ms);
 }
 
 void
@@ -637,15 +680,18 @@ host_thread_fini(void)
         return LKL_EBUSY;
     host_timers_free_all();             /* HALT/DEAD may leave armed clock events behind */
     host_irq_stop();
-    /* The anchor is detached: it releases its record, decrements g_nkthread and
-     * then only calls kthread_exit().  Wait for that without spinning. */
-    while (H_LOAD(&g_nkthread) != 0)
+    /* The detached anchor drops nkthread after releasing its record. If it
+     * cannot leave, keep the host layer pinned and let DEAD HALT retry. */
+    for (n = 0; n < 100 && H_LOAD(&g_nkthread) != 0; n++)
         (void)HK(pause_sbt)("lklfini", HOST_SBT_1MS, 0, 0);
+    if (H_LOAD(&g_nkthread) != 0)
+        return LKL_EBUSY;
     g_anchor_tid = 0;
     g_anchor_td = NULL;
     g_kproc = NULL;
     return 0;
 }
+
 
 /* ---- diagnostics ------------------------------------------------------------------- */
 

@@ -1647,7 +1647,11 @@ join_one(lkl_thread_t *tid)
 {
     if (*tid == 0)
         return 0;
+#ifdef LKL_PROC_TEST
     if (PHOST->thread_join(*tid) != 0)
+#else
+    if (lkl_host_thread_join_bounded(*tid, 100) != 0)
+#endif
         return 1;
     *tid = 0;
     return 0;
@@ -1678,9 +1682,8 @@ lkl_proc_fini(void)
     PHOST->sem_up(proc_g.release_sem);
     PHOST->sem_up(proc_g.kill_sem);
     PHOST->sem_up(proc_g.orphan_sem);
-    /* A join that fails means the thread is still running on what is freed below (host_thread_join_handle: a wedged thread after its
-     * 60 s bound; the join of a thread unwound by DEAD succeeds): refuse instead of freeing under it.  stopping stays set and every
-     * joined tid is cleared, so a later fini only waits for the rest. */
+    /* A failed join leaves its tid and all of its resources intact for a
+     * later DEAD HALT. Do not wait 60 seconds per worker on a 12-second HALT. */
     if (join_one(&proc_g.spawn_tid) + join_one(&proc_g.reap_tid) + join_one(&proc_g.release_tid) + join_one(&proc_g.kill_tid) +
         join_one(&proc_g.orphan_tid) != 0)
         return LKL_EBUSY;

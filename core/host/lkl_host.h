@@ -108,6 +108,12 @@ int lkl_host_entry_run(struct lkl_host_entry *e, void (*fn)(void *), void *arg);
 /* Teardown: wait (DEAD-agnostic, bounded) until at most `keep` non-kthread entries (endpoint / ctl threads inside LKL) are open;
  * `keep` = the caller's own open entries.  0 or EBUSY.  lkl_host_entries_open() reads the count. */
 int lkl_host_entry_drain(lkl_u32 keep, lkl_u32 timeout_ms);
+/* HALT body: bound the worker launch handshake too. A late starter is
+ * cancelled, remains counted until it leaves, and cannot run fn. */
+lkl_thread_t lkl_host_thread_create_bounded(void (*fn)(void *), void *arg, lkl_u32 timeout_ms);
+/* Join for a bounded teardown attempt; a timeout retains the worker and all
+ * objects it might still access, so a later HALT can retry. */
+int lkl_host_thread_join_bounded(lkl_thread_t tid, lkl_u32 timeout_ms);
 /* Close the Linux CPU to new execution and wait - event-driven (the kernel wakes the waiter when the lease is freed), bounded by timeout_ms - until no
  * thread runs Linux.  confirm (optional) is the strict check, run in the caller's entry frame.  0, or -16 (-EBUSY); *last = the last check's result. */
 int lkl_host_wait_linux_quiet(lkl_u32 timeout_ms, int (*confirm)(void *), void *carg, int *last);

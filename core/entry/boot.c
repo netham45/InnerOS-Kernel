@@ -66,6 +66,17 @@ static char ucmd[USER_CMDLINE_MAX];
 static char log_chunk[LOG_CHUNK];
 static volatile lkl_u32 log_lock;
 
+/* A timed-out HALT body may remain in native code. Keep its host and Linux
+ * objects pinned until its thread has actually left the guarded body. */
+static volatile lkl_u32 halt_worker_done = 1;
+static volatile int halt_worker_rc;
+static void *halt_worker_arg;
+/* Device workers may be blocked in native joins. The device finalizer runs
+ * separately so HALT never frees their queues after timing out. */
+static volatile lkl_u32 dev_worker_started;
+static volatile lkl_u32 dev_worker_done = 1;
+
+
 /* ------------------------------------------------------------------ */
 static int c_in_buf(unsigned cf, void *dst, const void *src, lki_ulong n)
 {
@@ -375,15 +386,56 @@ static int net_saved_valid;
 extern void lkl_cpu_prof_configure(unsigned int flags);
 extern unsigned long long lkl_guest_clock_origin_ns(void);      /* kernel time.c: host clock at the guest's CLOCK_MONOTONIC 0 */
 extern int lkl_target_prof_start(void);       /* LKL_TARGET_PROF_SAMPLER: core/target/ps5/ps5_prof.c (strong: a build with the group on and the file missing must fail to link) */
-extern void lkl_target_prof_stop(void);
+extern int lkl_target_prof_stop(void);
+
+static void dev_fini_worker(void *unused)
+{
+    (void)unused;
+    lkl_dev_fini();
+    lkl_core_host_ops.thread_detach();
+    lkl_st32(&lkl_keep.dev_up, 0);
+    __atomic_store_n(&dev_worker_done, 1, __ATOMIC_RELEASE);
+    lkl_host_wake(&dev_worker_done);
+}
+
+static lkl_u32 teardown_left(lkl_u64 start_ns, lkl_u32 timeout_ms)
+{
+    lkl_u64 now, elapsed;
+
+    if (!start_ns)
+        return timeout_ms;
+    now = lkl_core_host_ops.time();
+    elapsed = now > start_ns ? (now - start_ns) / 1000000ull : 0;
+    return elapsed >= timeout_ms ? 0 : timeout_ms - (lkl_u32)elapsed;
+}
 
 int lkl_core_teardown(lkl_u32 timeout_ms)
 {
+    lkl_u64 start_ns = lkl_ld32(&lkl_keep.host_up) ?
+        lkl_core_host_ops.time() : 0;
+    struct lkl_host_stats hs;
+    int e;
+
+    if (!timeout_ms)
+        timeout_ms = 10000;
+    if (!__atomic_load_n(&halt_worker_done, __ATOMIC_ACQUIRE)) {
+        TEARDOWN_BUSY("halt-body", 0, 0);
+        return LKL_EBUSY;
+    }
+    if (!lkl_vec_fast_drained()) {
+        TEARDOWN_BUSY("fast-inflight", 0, 0);
+        return LKL_EBUSY;
+    }
     lkl_st32(&lkl_keep.guest_init_ready, 0);
     rootfs_active = 0;
-    lkl_core_lease_stop();              /* the watchdog sampler (nothing to stop when the knob was off) */
-    if (LKL_TARGET_PROF_SAMPLER)
-        lkl_target_prof_stop();         /* the profile sampler (joined; its counters stay readable) */
+    if (lkl_core_lease_stop() != 0) {   /* a wedged sampler still owns host objects */
+        TEARDOWN_BUSY("lease-sampler", 0, 0);
+        return LKL_EBUSY;
+    }
+    if (LKL_TARGET_PROF_SAMPLER && lkl_target_prof_stop() != 0) {
+        TEARDOWN_BUSY("profile-sampler", 0, 0);
+        return LKL_EBUSY;
+    }
     lkl_vec_perf_enable(0);             /* stop stamping; the counters stay readable until the next BOOT */
     {   /* the trace ring is host memory: gone with the teardown (read it with `lklctl trace` before HALT) */
         void *tb = lkl_vec_trace_stop();
@@ -391,14 +443,8 @@ int lkl_core_teardown(lkl_u32 timeout_ms)
         if (tb != NULL)
             lkl_core_host_ops.mem_free(tb);
     }
-    struct lkl_host_stats hs;
-    lkl_u32 waited = 0;
-    int e;
-
     if (!lkl_ld32(&lkl_keep.host_up) && !lkl_ld32(&lkl_keep.dev_up) && !lkl_ld32(&lkl_keep.net_up))
         return 0;
-    if (timeout_ms == 0)
-        timeout_ms = 10000;
     if (lkl_frame_fini() != 0) {        /* forgets the scanout: no Linux calls from here on; EBUSY = a FRAME_READ is still running */
         TEARDOWN_BUSY("frame", 0, 0);
         return LKL_EBUSY;
@@ -410,12 +456,11 @@ int lkl_core_teardown(lkl_u32 timeout_ms)
             lkl_st32(&lkl_keep.proc_up, 0);
             break;
         }
-        if (waited >= timeout_ms) {
+        if (!teardown_left(start_ns, timeout_ms)) {
             TEARDOWN_BUSY("proc", 0, 0);
             return LKL_EBUSY;
         }
         lki->pause_sbt("lklproc", SBT_10MS, 0, 0);
-        waited += 10;
     }
     if (lkl_ld32(&lkl_keep.net_up)) {
         lkl_net_stats(&net_saved);          /* counters die with the fini: kept for the closing ring events */
@@ -427,25 +472,47 @@ int lkl_core_teardown(lkl_u32 timeout_ms)
             lkl_st32(&lkl_keep.net_up, 0);
             break;
         }
-        if (waited >= timeout_ms) {
+        if (!teardown_left(start_ns, timeout_ms)) {
             TEARDOWN_BUSY("net", 0, 0);
             return LKL_EBUSY;
         }
         lki->pause_sbt("lklnet", SBT_10MS, 0, 0);
-        waited += 10;
     }
     while (lkl_bridge_fini() != 0) {    /* closes every native bridge socket and stops the lkl-bridge kthread; withdraws the op table */
-        if (waited >= timeout_ms) {
+        if (!teardown_left(start_ns, timeout_ms)) {
             TEARDOWN_BUSY("bridge", 0, 0);
             return LKL_EBUSY;
         }
         lki->pause_sbt("lklbridge", SBT_10MS, 0, 0);
-        waited += 10;
     }
-    /* The virtio I/O workers are LKL kthreads of the kproc: stop and join them (and close the
-     * descriptors) before waiting for the kthread count to drop to the anchor. */
-    lkl_dev_fini();
-    lkl_st32(&lkl_keep.dev_up, 0);
+    /* A device finalizer can join a worker stuck in a native/Sony wait.
+     * Leave both its thread and backing objects intact across a timeout. */
+    if (lkl_ld32(&lkl_keep.dev_up)) {
+        if (!__atomic_load_n(&dev_worker_started, __ATOMIC_ACQUIRE)) {
+            lkl_u32 ms = teardown_left(start_ns, timeout_ms);
+            if (!ms) {
+                TEARDOWN_BUSY("dev-start", 0, 0);
+                return LKL_EBUSY;
+            }
+
+            __atomic_store_n(&dev_worker_done, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&dev_worker_started, 1, __ATOMIC_RELEASE);
+            if (!lkl_host_thread_create_bounded(dev_fini_worker, (void *)0, ms)) {
+                __atomic_store_n(&dev_worker_started, 0, __ATOMIC_RELEASE);
+                __atomic_store_n(&dev_worker_done, 1, __ATOMIC_RELEASE);
+                TEARDOWN_BUSY("dev-start", 0, 0);
+                return LKL_EBUSY;
+            }
+        }
+        if (!__atomic_load_n(&dev_worker_done, __ATOMIC_ACQUIRE) &&
+            teardown_left(start_ns, timeout_ms))
+            (void)lkl_host_wait_ms_teardown((lkl_u32 *)&dev_worker_done, 0,
+                                             teardown_left(start_ns, timeout_ms));
+        if (!__atomic_load_n(&dev_worker_done, __ATOMIC_ACQUIRE)) {
+            TEARDOWN_BUSY("dev-workers", 0, 0);
+            return LKL_EBUSY;
+        }
+    }
     if (lkl_console_fini() != 0) {      /* host memory: must go before the host layer is released; EBUSY = a ring user is still inside */
         TEARDOWN_BUSY("console", 0, 0);
         return LKL_EBUSY;
@@ -456,12 +523,11 @@ int lkl_core_teardown(lkl_u32 timeout_ms)
             lkl_host_stats(&hs);
             if (hs.nkthread <= 1)       /* only the anchor */
                 break;
-            if (waited >= timeout_ms) {
+            if (!teardown_left(start_ns, timeout_ms)) {
                 TEARDOWN_BUSY("kthreads", hs.nkthread, hs.nparked);
                 return LKL_EBUSY;
             }
             lki->pause_sbt("lklhalt", SBT_10MS, 0, 0);
-            waited += 10;
         }
         if (hs.nparked) {
             TEARDOWN_BUSY("parked", hs.nkthread, hs.nparked);
@@ -478,7 +544,8 @@ int lkl_core_teardown(lkl_u32 timeout_ms)
 
         /* the app that serves in-place guest backing (gpud) must prove it holds no mapping before they are revoked (LKL_RAMMAP_QUIESCE_*): bounded wait, then HALT is EBUSY and can be retried */
         while (lkl_target_ram_quiesce() != 0) {
-            if (qwaited + 10u > LKL_TARGET_RAM_QUIESCE_MS) {
+            if (qwaited + 10u > LKL_TARGET_RAM_QUIESCE_MS ||
+                !teardown_left(start_ns, timeout_ms)) {
                 TEARDOWN_BUSY("rammap-quiesce", lkl_host_ram_exports_live != NULL ? (lkl_u32)lkl_host_ram_exports_live() : 0, 0);      /* a = windows the app still holds */
                 return LKL_EBUSY;
             }
@@ -504,6 +571,10 @@ int lkl_core_teardown(lkl_u32 timeout_ms)
             lkl_host_log_write(m, (int)n);
             teardown_detail();
             (void)lkl_host_stack_abandon();
+        }
+        if (host_thread_fini() != 0) {
+            TEARDOWN_BUSY("host-anchor", 0, 0);
+            return LKL_EBUSY;
         }
         lkl_host_mem_release();
         e = lkl_host_fini();
@@ -1480,45 +1551,62 @@ static int halt_body(void *do_halt)
 #define LKL_QUIESCE_TIMEOUT_MS 2000u
 
 /*
- * HALT bound.  halt_body runs Linux on the controller's thread (sync, unmount under the launcher, and for a bare boot lkl_sys_halt): if the guest is
- * wedged (a lost wakeup: nobody owns the lease and nothing is runnable) it never returns and `lklctl halt` hangs for ever.  A watchdog kthread waits
- * (event-driven, one timed wait) for halt_body to finish; on expiry it declares the core DEAD, which wakes every sleeper including the controller's
- * thread, so the guarded call unwinds and HALT carries on with the DEAD drain (the same drain RESET takes after a fault).
+ * HALT can block in native code, where DEAD cannot interrupt it. Merely
+ * setting DEAD on a watchdog and joining the stuck controller does not bound
+ * the syscall. Run the body on a kthread; a timed-out body pins the image and
+ * the next DEAD teardown retries once that kthread really finishes.
  */
 #define LKL_HALT_BODY_TIMEOUT_MS 60000u
-static lkl_u32 halt_wd_done;
-static lkl_u32 halt_body_ms = LKL_HALT_BODY_TIMEOUT_MS;     /* LKL_HALT_F_BOUND_BODY lowers it for one HALT (lkl_core_halt_body_bound) */
+static lkl_u32 halt_body_ms = LKL_HALT_BODY_TIMEOUT_MS;
 
 void lkl_core_halt_body_bound(lkl_u32 ms)
 {
     __atomic_store_n(&halt_body_ms, ms ? ms : LKL_HALT_BODY_TIMEOUT_MS, __ATOMIC_RELAXED);
 }
 
-static void halt_watchdog(void *unused)
+static void halt_worker(void *unused)
 {
-    lkl_u32 ms = __atomic_load_n(&halt_body_ms, __ATOMIC_RELAXED);
+    int rc;
 
     (void)unused;
-    if (lkl_host_wait_ms(&halt_wd_done, 0, ms) == 2 && !__atomic_load_n(&halt_wd_done, __ATOMIC_ACQUIRE)) {
-        lkl_core_emit_halt_timeout_event(ms);
-        lkl_core_set_dead(LKL_HOST_DEAD_INTERNAL);
-    }
+    rc = lkl_core_guarded((void *)0, halt_body, halt_worker_arg);
+    /* A detached worker can leave after notifying the caller; teardown
+     * still waits for the kthread count before releasing host memory. */
+    lkl_core_host_ops.thread_detach();
+    __atomic_store_n(&halt_worker_rc, rc, __ATOMIC_RELAXED);
+    __atomic_store_n(&halt_worker_done, 1, __ATOMIC_RELEASE);
+    lkl_host_wake(&halt_worker_done);
 }
 
-static int halt_body_bounded(void *td, void *do_halt)
+static int halt_body_bounded(void *td, void *do_halt, lkl_u32 timeout_ms)
 {
     lkl_thread_t t;
-    int e;
+    lkl_u32 ms = __atomic_load_n(&halt_body_ms, __ATOMIC_RELAXED);
+    lkl_u64 start = lkl_core_host_ops.time();
 
-    __atomic_store_n(&halt_wd_done, 0, __ATOMIC_RELEASE);
-    t = lkl_ld32(&lkl_keep.host_up) && lkl_core_host_ops.thread_create ? lkl_core_host_ops.thread_create(halt_watchdog, (void *)0) : 0;   /* 0: no watchdog: unbounded as before */
-    e = lkl_core_guarded(td, halt_body, do_halt);
-    if (t != 0) {
-        __atomic_store_n(&halt_wd_done, 1, __ATOMIC_RELEASE);
-        lkl_host_wake(&halt_wd_done);
-        (void)lkl_core_host_ops.thread_join(t);
+    (void)td;
+    if (timeout_ms && ms > timeout_ms)
+        ms = timeout_ms;
+    halt_worker_arg = do_halt;
+    __atomic_store_n(&halt_worker_done, 0, __ATOMIC_RELEASE);
+    t = lkl_host_thread_create_bounded(halt_worker, (void *)0, ms);
+    if (!t) {
+        __atomic_store_n(&halt_worker_done, 1, __ATOMIC_RELEASE);
+        return LKL_EBUSY;
     }
-    return e;
+    {
+        lkl_u64 elapsed = (lkl_core_host_ops.time() - start) / 1000000ull;
+
+        ms = elapsed >= ms ? 0 : ms - (lkl_u32)elapsed;
+    }
+    if (ms)
+        (void)lkl_host_wait_ms_teardown((lkl_u32 *)&halt_worker_done, 0, ms);
+    if (!__atomic_load_n(&halt_worker_done, __ATOMIC_ACQUIRE)) {
+        lkl_core_emit_halt_timeout_event(__atomic_load_n(&halt_body_ms, __ATOMIC_RELAXED));
+        lkl_core_set_dead(LKL_HOST_DEAD_INTERNAL);
+        return LKL_EOWNERDEAD;
+    }
+    return __atomic_load_n(&halt_worker_rc, __ATOMIC_RELAXED);
 }
 
 /* Close the CPU to new Linux execution and wait for it to stop (event-driven, bounded; core/host host_dead.c).  The strict confirmation (cpu.lock) runs in a
@@ -1559,12 +1647,16 @@ static int lkl_core_linux_quiesce(void *td, lkl_u32 timeout_ms)
 
 int lkl_core_halt(void *td, lkl_u32 timeout_ms)
 {
+    lkl_u64 start_ns = lkl_core_host_ops.time ? lkl_core_host_ops.time() : 0;
     int e, linux_halt;
 
     if (!lkl_state_cas(LKL_STATE_RUNNING, LKL_STATE_HALTING))
         return LKL_EBUSY;
     lkl_core_ctl_lease_arm(0);          /* the hooks point into this blob: gone before Linux is stopped */
-    lkl_vec_fast_quiesce();             /* no fast-path attempt may be inside the Linux structures once teardown starts */
+    if (lkl_vec_fast_quiesce(timeout_ms ? timeout_ms : 10000) != 0) {
+        lkl_core_set_dead(LKL_HOST_DEAD_INTERNAL);
+        return LKL_EBUSY;              /* a fast attempt owns Linux data */
+    }
 #if LKL_CORE_TEST
     lkl_irq_lease_check_enable(0);      /* teardown legitimately runs Linux-adjacent code without the lease; the counters keep their values */
     lkl_sched_stale_check_enable(0);
@@ -1588,10 +1680,15 @@ int lkl_core_halt(void *td, lkl_u32 timeout_ms)
         lkl_proc_stats_get(&ps);
         linux_halt = ps.live == 0;
     }
-    e = halt_body_bounded(td, (void *)(unsigned long)linux_halt);
+    if (start_ns && timeout_ms && !teardown_left(start_ns, timeout_ms)) {
+        lkl_core_set_dead(LKL_HOST_DEAD_INTERNAL);
+        return LKL_EBUSY;
+    }
+    e = halt_body_bounded(td, (void *)(unsigned long)linux_halt,
+                          start_ns && timeout_ms ? teardown_left(start_ns, timeout_ms) : timeout_ms);
     if (e == LKL_EOWNERDEAD) {
-        /* died while halting: state is DEAD; drain so unload/RESET can proceed */
-        (void)lkl_core_teardown(timeout_ms);
+        /* The body may be stuck in a native wait: never drain its resources
+         * while it still runs. A subsequent DEAD HALT retries the drain. */
         return e;
     }
     if (e != 0) {
@@ -1599,15 +1696,26 @@ int lkl_core_halt(void *td, lkl_u32 timeout_ms)
         lkl_core_set_dead(LKL_HOST_DEAD_INTERNAL);
         return e;
     }
+    if (start_ns && timeout_ms && !teardown_left(start_ns, timeout_ms)) {
+        lkl_core_set_dead(LKL_HOST_DEAD_INTERNAL);
+        return LKL_EBUSY;
+    }
     if (linux_halt)
         lkl_cleanup();
     else {
         /* Linux keeps running here (it is not halted): stop it BEFORE any host thread that carries a Linux task is unwound, or a still-running
          * Linux thread walks timer/wait entries that live on the freed stacks of the unwound ones. */
-        e = lkl_core_linux_quiesce(td, LKL_QUIESCE_TIMEOUT_MS);
+        lkl_u32 left = start_ns && timeout_ms ?
+            teardown_left(start_ns, timeout_ms) : LKL_QUIESCE_TIMEOUT_MS;
+
+        if (!left) {
+            lkl_core_set_dead(LKL_HOST_DEAD_INTERNAL);
+            return LKL_EBUSY;
+        }
+        e = lkl_core_linux_quiesce(td, left < LKL_QUIESCE_TIMEOUT_MS ?
+                                    left : LKL_QUIESCE_TIMEOUT_MS);
         if (e) {
-            lkl_core_set_dead(LKL_HOST_DEAD_INTERNAL);   /* a thread is stuck inside Linux: nothing safe is left but the DEAD drain */
-            (void)lkl_core_teardown(timeout_ms);
+            lkl_core_set_dead(LKL_HOST_DEAD_INTERNAL);   /* a thread is stuck inside Linux; later DEAD HALT retries the drain */
             return e;
         }
     }
@@ -1615,6 +1723,15 @@ int lkl_core_halt(void *td, lkl_u32 timeout_ms)
      * wake, and proc_fini would stay busy forever.  Wake them exactly like DEAD does (the same drain RESET uses after DEAD; the
      * proc layer keys on lkl_host_is_dead()); the core state stays HALTING -> HALTED, this is not a failure. */
     lkl_host_dead_nounwind(LKL_HOST_DEAD_HALT);
+    if (start_ns && timeout_ms) {
+        lkl_u64 elapsed_ms = (lkl_core_host_ops.time() - start_ns) / 1000000ull;
+
+        if (elapsed_ms >= timeout_ms) {
+            lkl_core_set_dead(LKL_HOST_DEAD_INTERNAL);
+            return LKL_EBUSY;
+        }
+        timeout_ms -= (lkl_u32)elapsed_ms;
+    }
     e = lkl_core_teardown(timeout_ms);
     lkl_core_emit_halt_events(0, e, linux_halt, net_saved_valid ? &net_saved : (const struct lkl_net_stats *)0);
     net_saved_valid = 0;

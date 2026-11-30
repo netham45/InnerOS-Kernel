@@ -119,7 +119,8 @@ int vec_fast_try(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs)
 void lkl_vec_fast_enable(void) {}
 void lkl_vec_fastident_enable(void) {}
 int lkl_vec_fastident_enabled(void) { return 0; }
-void lkl_vec_fast_quiesce(void) {}
+int lkl_vec_fast_quiesce(lkl_u32 ms) { (void)ms; return 0; }
+int lkl_vec_fast_drained(void) { return 1; }
 void lkl_vec_fast_stats_get(struct lkl_vec_fast_stats *o) { memset(o, 0, sizeof(*o)); }
 static struct { lkl_u64 enter, acquired, released; } g_stamps;
 static int g_sclat_valid; static unsigned long long g_sclat_step[8]; static unsigned long long g_sclat_is = 1;

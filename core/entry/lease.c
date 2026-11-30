@@ -200,15 +200,17 @@ int lkl_core_lease_start(lkl_u32 threshold_ms)
     return 0;
 }
 
-/* Idempotent; joins the sampler (it exits within one SAMPLE_MS, or at once on DEAD). */
-void lkl_core_lease_stop(void)
+/* Idempotent; a wedged sampler must not trap the HALT syscall in its join. */
+int lkl_core_lease_stop(void)
 {
     if (wd.tid == 0)
-        return;
+        return 0;
     __atomic_store_n(&wd.stop, 1, __ATOMIC_RELEASE);
     lkl_host_wake(&wd.stop);
-    (void)OPS->thread_join(wd.tid);
+    if (lkl_host_thread_join_bounded(wd.tid, 100) != 0)
+        return LKL_EBUSY;
     wd.tid = 0;
+    return 0;
 }
 
 /* Counters that live in the core (knob and sampler); readable in any state. */

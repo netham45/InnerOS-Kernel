@@ -40,13 +40,14 @@
 
 int  vec_fast_try(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs);
 
-/* Lifecycle (core/entry boot.c): enable when BOOT reaches RUNNING (only with LKL_BOOT_F_FASTCALL / LKL_BOOT_F_FASTIDENT: opt-in, independent),
- * quiesce at the start of HALT/RESET teardown.  quiesce() refuses new attempts and waits (sleeping, never spinning) until every attempt in
- * flight has left the kernel structures: after it returns the Linux task_structs, nsproxies and vvar pages may be freed. */
-void lkl_vec_fast_enable(void);                 /* the time table */
-void lkl_vec_fastident_enable(void);            /* the identity table (also switches the Linux-side gate/publisher on) */
-void lkl_vec_fastfutex_enable(void);           /* the private futex-wake table (also switches the Linux-side knob on) */
-void lkl_vec_fast_quiesce(void);
+/* Refuse new fast attempts before HALT/DEAD. The bounded quiesce only
+ * disables Linux-side knobs when every attempt has left; a timeout keeps
+ * their data pinned until a later teardown sees lkl_vec_fast_drained(). */
+void lkl_vec_fast_enable(void);
+void lkl_vec_fastident_enable(void);
+void lkl_vec_fastfutex_enable(void);
+int lkl_vec_fast_quiesce(lkl_u32 timeout_ms);
+int lkl_vec_fast_drained(void);
 int  lkl_vec_fast_enabled(void);        /* 1 between enable and quiesce */
 int  lkl_vec_fastident_enabled(void);   /* 1 between fastident_enable and quiesce */
 int  lkl_vec_fastfutex_enabled(void);   /* 1 between fastfutex_enable and quiesce */
