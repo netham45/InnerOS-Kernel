@@ -1513,12 +1513,15 @@ static bool lkl_fast_futex_accounting_due(struct lkl_external_task *handle,
 }
 #endif
 
-int notrace lkl_external_futex_fast_supported(void)
+/* BOOT validation and shutdown can call these before/after Linux owns a CPU. */
+int notrace __no_profile __no_kcsan __no_sanitize_coverage
+lkl_external_futex_fast_supported(void)
 {
 	return IS_ENABLED(LKL_FUTEX_FAST_SUPPORTED);
 }
 
-void lkl_external_futex_fast_enable(int on)
+void notrace __no_profile __no_kcsan __no_sanitize_coverage
+lkl_external_futex_fast_enable(int on)
 {
 #ifdef LKL_FUTEX_FAST_SUPPORTED
 	WRITE_ONCE(lkl_futex_fast_on, on != 0);

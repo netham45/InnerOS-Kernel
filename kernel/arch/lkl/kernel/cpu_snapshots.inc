@@ -21,10 +21,10 @@ void lkl_cpu_lease_snapshot(struct lkl_cpu_lease_state *state)
 		state->handoffs += READ_ONCE(lkl_cpus[nr].handoffs);
 		state->sleepers += READ_ONCE(lkl_cpus[nr].target_sleepers);
 		state->handoffs += READ_ONCE(lkl_cpus[nr].target_handoff);
-		if (!READ_ONCE(cpu->owner) && lkl_cpu_owner(nr))
+		if (!lkl_cpu_owner_tid(cpu) && lkl_cpu_owner(nr))
 			cpu = &lkl_cpus[nr];
 	}
-	state->owner = READ_ONCE(cpu->owner);
+	state->owner = lkl_cpu_owner_tid(cpu);
 	state->owner_pid = READ_ONCE(cpu->owner_pid);
 	for (i = 0; i < sizeof(state->owner_comm); i++)
 		state->owner_comm[i] = READ_ONCE(cpu->owner_comm[i]);

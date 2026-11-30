@@ -340,6 +340,12 @@ semaphores freed by the woken waiter (one `up` per semaphore, `net_sock` `done`)
 the bucket. Host mutexes (`host_mutex.c`, including the lease's `cpu.lock`) still use `wakeup_one`: they guard critical sections that never sleep, so a waiter is not parked for the lease's duration; if a stall with a mutex as the sleeper ever shows up, the same FIFO treatment applies. Test: `tests/core_host_ops_host.c`
 `test_sem_fifo` (order, burst, no lost unit; a LIFO mutant is caught) and `tests/lease_model.py` (FIFO-handoff semantics).
 
+On SMP, an ordinary get/put claims or clears the per-CPU owner word by CAS rather than taking the shared transition mutex. The spare SLOW bit
+serializes semaphore registrations, FIFO grants and idle-carrier transitions. A fresh reservation checks closure, CPU online state and runnable
+work before installing thread state. The registered carrier has one wake credit shared by IRQ kicks, scheduler handoff and retirement; only a
+grant acknowledging scheduler readiness can resume an inherited switch. DEAD can cancel its wait only after admission is closed and the carrier's
+CPU has neither an owner nor a nomination. UP keeps its original semaphore and lock protocol. See `tests/smp_token_model.py`.
+
 ### Boot entropy for the guest's crng (optional kimport `arc4rand`, host op `random_bytes`; v16.2)
 
 Found with the lease watchdog trip event (`core_lease_trip`): the guest's FIRST `getrandom()` caller before the crng is ready (`lvm`, at kernel t=0.48 s of every

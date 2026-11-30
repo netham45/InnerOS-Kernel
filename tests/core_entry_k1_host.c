@@ -1407,6 +1407,16 @@ static void test_fastfutex_boot(void)
     m_futex_unavailable = 1;
     CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), LKL_ENOTSUP);
     CHECK(!lkl_vec_fastfutex_enabled() && !m_futex_enabled);
+    b.flags = 0;
+    CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), 0);
+    CHECK(!lkl_vec_fastfutex_enabled() && !m_futex_enabled);
+    m_nkthread = 1;
+    CHECK_EQ(ctlk(LKL_CTL_HALT, &h), 0);
+    CHECK_EQ(ctlk(LKL_CTL_RESET, &r), 0);
+    k1_fresh(); mocks_reset(); b = good_boot();
+    b.flags = LKL_BOOT_F_FASTFUTEX | LKL_BOOT_F_NO_FASTFUTEX;
+    CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), LKL_EINVAL);
+    b.flags = LKL_BOOT_F_FASTFUTEX;
     m_futex_unavailable = 0;
 #ifdef LKL_SMP
     b.flags |= LKL_BOOT_F_FASTIDENT;
@@ -1420,6 +1430,16 @@ static void test_fastfutex_boot(void)
     CHECK(!lkl_vec_fastfutex_enabled() && !m_futex_enabled);
     CHECK_EQ(ctlk(LKL_CTL_RESET, &r), 0);
     k1_fresh(); mocks_reset(); b = good_boot();
+    CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), 0);
+#if LKL_SMP
+    CHECK(lkl_vec_fastfutex_enabled() && m_futex_enabled);
+#else
+    CHECK(!lkl_vec_fastfutex_enabled() && !m_futex_enabled);
+#endif
+    m_nkthread = 1;
+    CHECK_EQ(ctlk(LKL_CTL_HALT, &h), 0);
+    CHECK_EQ(ctlk(LKL_CTL_RESET, &r), 0);
+    k1_fresh(); mocks_reset(); b = good_boot(); b.flags = LKL_BOOT_F_NO_FASTFUTEX;
     CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), 0);
     CHECK(!lkl_vec_fastfutex_enabled() && !m_futex_enabled);
     m_nkthread = 1;

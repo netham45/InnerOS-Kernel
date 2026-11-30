@@ -95,7 +95,7 @@ int lkl_cpu_lease_peek_cpu(int nr, struct lkl_cpu_lease_peek *out)
 	}
 	cpu = &lkl_cpus[which];
 	acct = lkl_cpu_stats(cpu);
-	out->owner = (u64)READ_ONCE(cpu->owner);
+	out->owner = lkl_cpu_owner_tid(cpu);
 	if (nr <= 0)
 		out->sleepers += READ_ONCE(cpu_sleepers);
 	out->hold_hint = READ_ONCE(cpu->acct_hint);
@@ -310,7 +310,7 @@ void lkl_cpu_sample_configure(unsigned long text_lo, unsigned long text_hi)
 bool lkl_cpu_sample_request_cpu(unsigned int nr, unsigned long owner)
 {
 	if (!READ_ONCE(cpu_sample_hi) || nr >= lkl_ncpus() || !owner ||
-	    (unsigned long)READ_ONCE(lkl_cpus[nr].owner) != owner ||
+	    lkl_cpu_owner_tid(&lkl_cpus[nr]) != owner ||
 	    READ_ONCE(cpu_sample_slots[nr].req))
 		return false;
 	/* One requester (the profiler). Publish its identity before the flag. */
@@ -411,7 +411,7 @@ static noinline void lkl_cpu_sample_take(void)
 
 	if (!hi || cmpxchg_acquire(&cpu_sample_slots[nr].req, 1, 2) != 1)
 		return;
-	if (READ_ONCE(cpu_sample_slots[nr].owner) != (unsigned long)READ_ONCE(cpu->owner)) {
+	if (READ_ONCE(cpu_sample_slots[nr].owner) != lkl_cpu_owner_tid(cpu)) {
 		WRITE_ONCE(samples->missed, READ_ONCE(samples->missed) + 1);
 		smp_store_release(&cpu_sample_slots[nr].req, 0);
 		return;
@@ -621,7 +621,7 @@ void lkl_cpu_kick(int nr, unsigned long events)
 	}
 	__atomic_fetch_or(&cpu->events, events, __ATOMIC_SEQ_CST);
 	/* The releasing holder also rechecks the bits after clearing owner. */
-	if (READ_ONCE(cpu->owner) ||
+	if (lkl_cpu_owner_tid(cpu) ||
 	    (READ_ONCE(cpu->carrier_wake) &
 	     (LKL_IDLE_WAITING | LKL_IDLE_CREDIT | LKL_IDLE_CANCELLED)) !=
 	    LKL_IDLE_WAITING)
@@ -690,6 +690,7 @@ void lkl_cpu_shutdown(void)
 	lkl_ops->mutex_lock(cpu_lock);
 	/* Keep primitives alive through the notifications below. */
 	__sync_fetch_and_add(&cpu_shutdown_gate, MAX_THREADS + 1);
+	lkl_cpu_mark_slow_locked(-1);
 	lkl_cpu_cancel_waiters(&cancelled);
 	shutdown = lkl_cpu_finish_shutdown();
 	lkl_ops->mutex_unlock(cpu_lock);
@@ -728,31 +729,44 @@ int lkl_cpu_quiesce_try(void)
 	return lkl_cpu_any_owned() ? -EBUSY : 0;
 }
 
+static unsigned int cpu_confirming;
+
 int lkl_cpu_quiesce_confirm(void)
 {
 	struct lkl_cpu_cancelled cancelled;
 	struct lkl_mutex *lock;
-	int ret = lkl_cpu_quiesce_try();
+	unsigned int gate;
+	int ret = -EBUSY;
 
-	if (ret || !READ_ONCE(cpu_lock))
+	/* Competing confirmers must not count each other's transient pins. */
+	if (cmpxchg(&cpu_confirming, 0U, 1U))
 		return ret;
-	if (__sync_fetch_and_add(&cpu_shutdown_gate, 1) >= MAX_THREADS) {
-		ret = smp_load_acquire(&cpu_shutdown_signalled) ? 0 : -EBUSY;
-		__sync_fetch_and_sub(&cpu_shutdown_gate, 1);
-		return ret;
+	lkl_cpu_quiesce_try();
+	if (!READ_ONCE(cpu_lock) && READ_ONCE(cpu_shutdown_gate) < MAX_THREADS) {
+		ret = 0;
+		goto unguard;
 	}
-	/* Pin the host primitives, then rule out an entrant in its publish window. */
+	gate = __sync_fetch_and_add(&cpu_shutdown_gate, 1);
+	if (gate >= MAX_THREADS) {
+		if (gate == MAX_THREADS && smp_load_acquire(&cpu_shutdown_signalled))
+			ret = 0;
+		goto unpin;
+	}
 	lock = READ_ONCE(cpu_lock);
-	if (!lock || !lkl_smp_ops.mutex_trylock(lock)) {
-		ret = -EBUSY;
-		goto out;
-	}
-	ret = lkl_cpu_any_owned() ? -EBUSY : 0;
+	if (!lock || !lkl_smp_ops.mutex_trylock(lock))
+		goto unpin;
+	if (!lkl_cpu_any_owned())
+		ret = 0;
 	lkl_cpu_cancel_waiters(&cancelled);
 	lkl_ops->mutex_unlock(lock);
 	lkl_cpu_post_cancelled(&cancelled);
-out:
+	/* Includes releases after owner clear, admission and cancelled sleepers. */
+	if (__sync_fetch_and_add(&cpu_shutdown_gate, 0) != 1)
+		ret = -EBUSY;
+unpin:
 	__sync_fetch_and_sub(&cpu_shutdown_gate, 1);
+unguard:
+	smp_store_release(&cpu_confirming, 0);
 	return ret;
 }
 
@@ -886,7 +900,7 @@ static bool lkl_cpu_carrier_cancel(struct lkl_cpu *cpu)
 			goto out;
 	}
 	old = READ_ONCE(cpu->carrier_wake);
-	while (!READ_ONCE(cpu->owner) && !(old & LKL_IDLE_NOMINATED)) {
+	while (!lkl_cpu_owner_tid(cpu) && !(old & LKL_IDLE_NOMINATED)) {
 		if (try_cmpxchg(&cpu->carrier_wake, &old,
 				old | LKL_IDLE_CANCELLED)) {
 			cancelled = true;
@@ -961,7 +975,7 @@ void lkl_cpu_idle_release(int nr)
 	lkl_thread_t self = lkl_ops->thread_self();
 
 	if (!idle || READ_ONCE(cpu->count) != 1 ||
-	    !lkl_ops->thread_equal(READ_ONCE(cpu->owner), self))
+	    !lkl_cpu_thread_equal(lkl_cpu_owner_tid(cpu), self))
 		LKL_CPU_PROTOCOL_BUG("%s: idle without outermost token\n", __func__);
 	sem = task_thread_info(idle)->sched_sem;
 
@@ -992,15 +1006,20 @@ void lkl_cpu_idle_release(int nr)
 			continue;
 		}
 		lkl_ops->mutex_lock(cpu_lock);
-		if (lkl_cpu_stopping() || cpu->owner || cpu->handoffs ||
-		    cpu->target_handoff) {
+		lkl_cpu_mark_slow_locked(nr);
+		if (lkl_cpu_stopping() || !cpu_online(nr) || cpu->handoffs ||
+		    cpu->target_handoff || !lkl_cpu_claim_locked(cpu, self)) {
+			__atomic_fetch_or(&cpu->carrier_wake, LKL_IDLE_WAITING,
+					  __ATOMIC_RELEASE);
+			lkl_cpu_clear_slow_locked(cpu);
 			lkl_ops->mutex_unlock(cpu_lock);
 			__sync_fetch_and_sub(&cpu_shutdown_gate, 1);
 			continue;
 		}
 		__atomic_fetch_and(&cpu->carrier_wake, ~LKL_IDLE_WAITING,
 				   __ATOMIC_RELEASE);
-		lkl_cpu_acquire_locked(cpu, self, false);
+		lkl_cpu_commit_hold(cpu, self, false);
+		lkl_cpu_clear_slow_locked(cpu);
 		lkl_ops->mutex_unlock(cpu_lock);
 		__sync_fetch_and_sub(&cpu_shutdown_gate, 1);
 		lkl_cpu_enter(cpu);
@@ -1021,6 +1040,9 @@ int lkl_cpu_init(void)
 {
 	unsigned int nr;
 
+	/* The native TD representation must leave the flag bit available. */
+	if (lkl_ops->thread_self() & LKL_OWNER_SLOW)
+		return -EINVAL;
 	for (nr = 0; nr < NR_CPUS; nr++)
 		lkl_cpus[nr].id = nr;
 	cpu_lock = lkl_ops->mutex_alloc(LKL_MUTEX_NOUNWIND);

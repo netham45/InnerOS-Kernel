@@ -1185,11 +1185,13 @@ def carrier_lifetime_model():
 
 
 def main():
+    from smp_owner_split_model import selftest as owner_split_model
+
     cases = (*LEASE_CASES, 'wake-1', 'wake-2', 'confirm', *LAZY_CASES, 'pinned-retry', *VFORK_CASES, 'timer-rearm')
     cases += ('identity-rcu',)
     cases += ('current-record',)
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument('--case', choices=cases + ('carrier-schedule',))
+    p.add_argument('--case', choices=cases + ('carrier-schedule', 'owner-split'))
     p.add_argument('--mutation', choices=MUTANTS)
     p.add_argument('--selftest', action='store_true')
     a = p.parse_args()
@@ -1221,9 +1223,12 @@ def main():
         ok &= carrier_capacity_model(True) and not carrier_capacity_model(False)
         ok &= carrier_credit_model()
         ok &= carrier_lifetime_model()
+        ok &= owner_split_model()
         ok &= identity_source_order()
         print('RESULT', 'OK' if ok else 'FAIL')
         return 0 if ok else 1
+    if a.case == 'owner-split':
+        return 0 if owner_split_model() else 1
     if a.case == 'identity-rcu' and not identity_source_order():
         print('FAIL identity-rcu: missing RCU coverage in source')
         return 1

@@ -88,8 +88,8 @@ struct lkl_cpu {
 	unsigned int handoff_barges;
 	/* no of times the current thread got the CPU */
 	unsigned int count;
-	/* current thread that owns the CPU */
-	lkl_thread_t owner;
+	/* Native TD plus LKL_OWNER_SLOW; zero TD means unowned. */
+	unsigned long owner_word;
 	int owner_pid;
 	char owner_comm[16];
 	unsigned long owner_work_func;
@@ -110,8 +110,15 @@ struct lkl_cpu {
 
 static struct lkl_cpu lkl_cpus[NR_CPUS];
 
+#define LKL_OWNER_SLOW 1UL
+
+static inline lkl_thread_t lkl_cpu_owner_tid(const struct lkl_cpu *cpu)
+{
+	return READ_ONCE(cpu->owner_word) & ~LKL_OWNER_SLOW;
+}
+
 /*
- * This mutex serializes ownership transitions, not Linux execution. The
+ * This mutex serializes slow transitions, not Linux execution. The
  * shared semaphore counts grants to the host's FIFO of any-token waiters.
  * Each posted unit has one token reserved for it (cpu->handoffs).
  */
@@ -161,7 +168,7 @@ static inline bool lkl_cpu_valid(int nr)
 
 unsigned long lkl_cpu_owner(int nr)
 {
-	return lkl_cpu_valid(nr) ? (unsigned long)READ_ONCE(lkl_cpus[nr].owner) : 0;
+	return lkl_cpu_valid(nr) ? lkl_cpu_owner_tid(&lkl_cpus[nr]) : 0;
 }
 
 unsigned long lkl_cpu_lease_owner(void)
@@ -189,7 +196,7 @@ static int lkl_cpu_scan_owner(lkl_thread_t self)
 	unsigned int nr;
 
 	for (nr = 0; nr < lkl_ncpus(); nr++) {
-		lkl_thread_t owner = READ_ONCE(lkl_cpus[nr].owner);
+		lkl_thread_t owner = lkl_cpu_owner_tid(&lkl_cpus[nr]);
 
 		if (owner && lkl_cpu_thread_equal(owner, self))
 			return nr;
@@ -220,7 +227,7 @@ static int lkl_cpu_find(lkl_thread_t self)
 	if (ti) {
 		nr = READ_ONCE(ti->cpu);
 		if (lkl_cpu_valid(nr)) {
-			owner = READ_ONCE(lkl_cpus[nr].owner);
+			owner = lkl_cpu_owner_tid(&lkl_cpus[nr]);
 			if (owner && lkl_cpu_thread_equal(owner, self))
 				return nr;
 		}

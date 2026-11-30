@@ -434,8 +434,7 @@ struct lkl_ctl_state_args {
                                        Independent of FASTCALL.  Opt-in until the VM equivalence and benefit runs pass on both tiers; every lease
                                        grant/release then pays the gate stores, a task that asked for a snapshot pays one publication per hold.  The
                                        fast_ident_* counters of SNAPSHOT core are always present */
-#define LKL_BOOT_F_FASTFUTEX   0x400u /* default off: enable the private futex-wake table (FUTEX_WAKE_PRIVATE / FUTEX_WAKE_BITSET_PRIVATE answered "0 woken" by the core without the Linux lease when the
-                                       futex's hash bucket has no waiter; docs/PS5_FUTEX_WAKE_FAST.md).  Independent of FASTCALL and FASTIDENT; counters in the core's ring (`ps5: fastfx`) */
+#define LKL_BOOT_F_FASTFUTEX   0x400u /* enable the token-free empty private futex-wake table; implicit on supported SMP blobs */
 #define LKL_BOOT_F_TRACE       0x20u /* default off: record every Linux syscall (entry/exit, pid/tid, nr, result, TSC) and process fork/exec/exit events in a
                                        bounded ring read by LKL_SNAP_TRACE / `lklctl trace` (K7 syscall-correlation audit); one predictable branch when off */
 #define LKL_BOOT_F_ONE_HOST_CPU 0x80u /* default off, opt-in, native tiers only (needs the optional kimport cpuset_setthread, else BOOT fails ENOTSUP): confine every
@@ -452,6 +451,7 @@ struct lkl_ctl_state_args {
                                         initramfs unpacker, then start PID 1 from that archive.  No root mount. */
 #define LKL_BOOT_F_PAD_INPUT  0x200u /* default off: register virtio-input touchpad and gamepad for native pad events; keyboard/tablet remain scanout-driven */
 #define LKL_BOOT_F_PS5_CPUS_ALL 0x800u /* PS5: use all 16 logical CPUs instead of the default 13 Game CPUs */
+#define LKL_BOOT_F_NO_FASTFUTEX 0x1000u /* keep the private futex-wake table off (including on SMP); mutually exclusive with FASTFUTEX */
 /* lkl_boot_mount.flags (the low bits are the Linux MS_* values) */
 #define LKL_BOOT_MOUNT_F_RO      0x1u   /* read-only (implied when the disk is read-only) */
 #define LKL_BOOT_MOUNT_F_NOSUID  0x2u

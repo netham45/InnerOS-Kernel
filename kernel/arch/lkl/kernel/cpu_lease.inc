@@ -59,9 +59,9 @@ static void (*cpu_quiesce_notify)(void);	/* set by lkl_cpu_quiesce_arm(): called
  * reservation or semaphore unit is ever owed to it, so abandoning the wait cannot lose a wakeup for anybody else), it retries the ordinary
  * non-woken acquisition after each lease release (cpu_ctl_notify, fired from the final release below) and gives up with -EBUSY when its budget
  * is spent or -EINTR when a signal arrives, before it touched any Linux state.  It can be overtaken by sleepers (reservations) - it only waits,
- * and an unlimited wait is exactly what it must not do.  Lost-wake proof: the waiter counts itself in cpu_ctl_waiters and reads the event word
- * BEFORE its probe; the probe saw the lease busy under cpu.lock, so the release that frees it takes cpu.lock after the probe released it and
- * then reads cpu_ctl_waiters (>= 1) and bumps the word: the wait returns at once or never sleeps.
+ * and an unlimited wait is exactly what it must not do. The waiter counts
+ * itself and samples the event before probing the owner word. An ordered
+ * owner clear either permits its probe or sees the count and notifies it.
  */
 static unsigned int (*cpu_ctl_budget_ms)(void);
 static unsigned int (*cpu_ctl_seen)(void);
@@ -79,10 +79,10 @@ void lkl_cpu_ctl_arm(unsigned int (*budget_ms)(void), unsigned int (*seen)(void)
 }
 
 #ifdef CONFIG_LKL_SMP
-static void lkl_cpu_acquire_locked(struct lkl_cpu *cpu, lkl_thread_t self,
-				   bool woken)
+static void lkl_cpu_commit_hold(struct lkl_cpu *cpu, lkl_thread_t self,
+				bool woken)
 {
-	if (!cpu->owner) {
+	if (!cpu->count) {
 #if LKL_CPU_OWNER_TRACE
 		if (lkl_ops->cpu_lease_trace)
 			lkl_cpu_record_owner_task(cpu);
@@ -97,19 +97,43 @@ static void lkl_cpu_acquire_locked(struct lkl_cpu *cpu, lkl_thread_t self,
 	if (woken)
 		cpu->handoff_barges = 0;
 
-	WRITE_ONCE(cpu->owner, self);
 	cpu->count++;
 	LKL_CPU_TRACE(cpu, 1, self);
 }
 
-static struct lkl_cpu *lkl_cpu_candidate(int nr, bool woken)
+static void lkl_cpu_clear_slow_locked(struct lkl_cpu *cpu)
 {
-	struct lkl_cpu *cpu = &lkl_cpus[nr];
+	unsigned long old;
 
-	return !cpu->owner && !cpu->target_handoff &&
-		!!cpu->handoffs == woken && cpu_online(nr) &&
-		(woken || lkl_cpu_stopping() || !lkl_sched_rq_busy(nr)) ?
-		cpu : NULL;
+	if (cpu_sleepers || cpu->target_sleepers || cpu->handoffs ||
+	    cpu->target_handoff || READ_ONCE(cpu_shutdown_gate) >= MAX_THREADS)
+		return;
+	old = READ_ONCE(cpu->owner_word);
+	while ((old & LKL_OWNER_SLOW) &&
+	       !try_cmpxchg(&cpu->owner_word, &old, old & ~LKL_OWNER_SLOW))
+		;
+}
+
+static bool lkl_cpu_claim_locked(struct lkl_cpu *cpu, lkl_thread_t self)
+{
+	unsigned long old = READ_ONCE(cpu->owner_word);
+
+	return !(old & ~LKL_OWNER_SLOW) &&
+	       try_cmpxchg(&cpu->owner_word, &old, self | old);
+}
+
+static void lkl_cpu_mark_slow_locked(int requested)
+{
+	unsigned int nr;
+
+	if (requested >= 0) {
+		__atomic_fetch_or(&lkl_cpus[requested].owner_word, LKL_OWNER_SLOW,
+				  __ATOMIC_SEQ_CST);
+		return;
+	}
+	for (nr = 0; nr < lkl_ncpus(); nr++)
+		__atomic_fetch_or(&lkl_cpus[nr].owner_word, LKL_OWNER_SLOW,
+				  __ATOMIC_SEQ_CST);
 }
 static void lkl_cpu_note_owner(struct lkl_cpu *cpu, struct task_struct *task)
 {
@@ -135,75 +159,150 @@ static void lkl_cpu_enter(struct lkl_cpu *cpu)
 	lkl_cpu_note_owner(cpu, current);
 }
 
-/*
- * Return with the gate reference and mutex held (except -2, no mutex).
- * A semaphore unit grants a reserved token, not merely permission to race
- * with fresh callers. SMP never expires these FIFO grants.
+static void lkl_cpu_abort_reservation(struct lkl_cpu *cpu, lkl_thread_t self);
+
+/* With the lifetime gate pinned, reserve an untagged FREE slot. No
+ * owner-local state may be touched until closure, online and rq validate.
  */
-/* A contended nowait probe returns -EAGAIN without the mutex. */
-static int __cpu_try_get_lock(int n, bool woken, int requested, bool nowait,
+static bool lkl_cpu_try_fast_slot(int nr, lkl_thread_t self)
+{
+	struct lkl_cpu *cpu = &lkl_cpus[nr];
+
+	if (READ_ONCE(cpu->owner_word) || !cpu_online(nr) ||
+	    !READ_ONCE(cpu->idle_host) || lkl_sched_rq_busy(nr))
+		return false;
+	if (cmpxchg(&cpu->owner_word, 0UL, self) != 0)
+		return false;
+	if (unlikely(lkl_cpu_stopping() || !cpu_online(nr) || lkl_sched_rq_busy(nr))) {
+		lkl_cpu_abort_reservation(cpu, self);
+		return false;
+	}
+	return true;
+}
+
+static bool lkl_cpu_try_fast(int requested, lkl_thread_t self,
 			     struct lkl_cpu **acquired)
 {
-	struct lkl_cpu *cpu;
-	lkl_thread_t self;
+	struct task_struct *bound;
+	int nr = lkl_cpu_find(self), preferred;
 
-	if (__sync_fetch_and_add(&cpu_shutdown_gate, n) >= MAX_THREADS)
-		return -2;
-
-	if (!READ_ONCE(cpu_lock))
-		return -2;
-	if (nowait) {
-		if (!lkl_smp_ops.mutex_trylock(cpu_lock))
-			return -EAGAIN;	/* no transition lock */
-	} else
-		lkl_ops->mutex_lock(cpu_lock);
-	if (READ_ONCE(cpu_shutdown_gate) >= MAX_THREADS ||
-	    READ_ONCE(cpu_quiesced))
-		return -1;
-
-	self = lkl_ops->thread_self();
-	{
-		int nr = lkl_cpu_find(self);
-
-		if (nr >= 0) {
-			if (requested >= 0 && requested != nr)
-				return 0;
-			cpu = &lkl_cpus[nr];
-		} else if (requested >= 0) {
-			cpu = &lkl_cpus[requested];
-			if (!cpu_online(requested))
-				return -1;
-			if (cpu->owner || cpu->handoffs ||
-			    cpu->target_handoff != woken ||
-			    (!woken && !lkl_cpu_stopping() && lkl_sched_rq_busy(requested)))
-				return 0;
-			cpu->target_handoff = false;
-			if (woken)
-				cpu_waiters_total--;
+	if (nr >= 0) {
+		if (requested >= 0 && requested != nr)
+			return false;
+	} else if (requested >= 0) {
+		if (!lkl_cpu_try_fast_slot(requested, self))
+			return false;
+		nr = requested;
+	} else {
+		bound = lkl_host_bound_task();
+		preferred = bound ? task_cpu(bound) : -1;
+		if (lkl_cpu_valid(preferred) && lkl_cpu_try_fast_slot(preferred, self)) {
+			nr = preferred;
 		} else {
-			struct task_struct *bound = lkl_host_bound_task();
-			int preferred = bound ? task_cpu(bound) : -1;
-
-			cpu = lkl_cpu_valid(preferred) ?
-				lkl_cpu_candidate(preferred, woken) : NULL;
-			for (nr = 0; !cpu && nr < lkl_ncpus(); nr++)
-				cpu = lkl_cpu_candidate(nr, woken);
-			if (!cpu)
-				return 0;
-			if (woken)
-				cpu->handoffs--;
-			if (woken)
-				cpu_waiters_total--;
+			for (nr = 0; nr < lkl_ncpus(); nr++) {
+				if (nr != preferred && lkl_cpu_try_fast_slot(nr, self))
+					break;
+			}
+			if (nr == lkl_ncpus())
+				return false;
 		}
 	}
-	lkl_cpu_acquire_locked(cpu, self, woken);
+	*acquired = &lkl_cpus[nr];
+	lkl_cpu_commit_hold(*acquired, self, false);
+	return true;
+}
+
+/* The locked admission path's CAS is still needed: cpu_lock doesn't
+ * exclude ordinary fast getters from claiming untagged FREE slots.
+ */
+static int lkl_cpu_get_locked(bool woken, int requested, bool nowait,
+			      lkl_thread_t self, struct lkl_cpu **acquired)
+{
+	struct lkl_cpu *cpu = NULL;
+	int nr = lkl_cpu_find(self);
+
+	if (lkl_cpu_stopping())
+		return -1;
+	if (nr >= 0) {
+		if (requested >= 0 && requested != nr)
+			return 0;
+		cpu = &lkl_cpus[nr];
+	} else if (requested >= 0) {
+		cpu = &lkl_cpus[requested];
+		if (!cpu_online(requested))
+			return -1;
+		if (cpu->handoffs || cpu->target_handoff != woken ||
+		    (!woken && lkl_sched_rq_busy(requested)) ||
+		    !lkl_cpu_claim_locked(cpu, self))
+			return 0;
+		if (woken) {
+			cpu->target_handoff = false;
+			cpu_waiters_total--;
+		}
+	} else {
+		struct task_struct *bound = lkl_host_bound_task();
+		int preferred = bound ? task_cpu(bound) : -1;
+		int count = lkl_ncpus();
+
+		/* Visit the bound preference first, then the whole configured set. */
+		for (nr = -1; nr < count; nr++) {
+			int id = nr < 0 ? preferred : nr;
+
+			if (!lkl_cpu_valid(id) || (nr >= 0 && id == preferred))
+				continue;
+			cpu = &lkl_cpus[id];
+			if (lkl_cpu_owner_tid(cpu) || cpu->target_handoff ||
+			    !!cpu->handoffs != woken || !cpu_online(id) ||
+			    (!woken && lkl_sched_rq_busy(id)))
+				continue;
+			if (lkl_cpu_claim_locked(cpu, self))
+				break;
+			if (nowait)
+				return 0;
+		}
+		if (nr == count)
+			return 0;
+		if (woken) {
+			cpu->handoffs--;
+			cpu_waiters_total--;
+		}
+	}
+	lkl_cpu_commit_hold(cpu, self, woken);
+	lkl_cpu_clear_slow_locked(cpu);
 	*acquired = cpu;
 	return 1;
 }
 
+/* Result 2 is a fast acquisition; -2 and -EAGAIN also do not hold the
+ * mutex. All results own the requested gate references.
+ */
+static int __cpu_try_get_lock(int n, bool woken, int requested, bool nowait,
+			     struct lkl_cpu **acquired)
+{
+	struct lkl_mutex *lock;
+	lkl_thread_t self;
+
+	if (__sync_fetch_and_add(&cpu_shutdown_gate, n) >= MAX_THREADS)
+		return -2;
+	lock = READ_ONCE(cpu_lock);
+	if (!lock)
+		return -2;
+	self = lkl_ops->thread_self();
+	if (nowait) {
+		if (!lkl_smp_ops.mutex_trylock(lock))
+			return -EAGAIN;
+	} else {
+		if (!woken && !lkl_cpu_stopping() &&
+		    lkl_cpu_try_fast(requested, self, acquired))
+			return 2;
+		lkl_ops->mutex_lock(lock);
+	}
+	return lkl_cpu_get_locked(woken, requested, nowait, self, acquired);
+}
+
 static void __cpu_try_get_unlock(int lock_ret, int n)
 {
-	if (lock_ret >= -1)
+	if (lock_ret >= -1 && lock_ret != 2)
 		lkl_ops->mutex_unlock(cpu_lock);
 	__sync_fetch_and_sub(&cpu_shutdown_gate, n);
 }
@@ -229,10 +328,12 @@ int lkl_cpu_boot_get(int nr)
 	lkl_ops->mutex_lock(cpu_lock);
 	if (!lkl_cpu_stopping()) {
 		ret = -EBUSY;
-		if (!cpu->target_sem && !cpu->owner && lkl_cpu_find(self) < 0) {
+		if (!cpu->target_sem && lkl_cpu_find(self) < 0 &&
+		    lkl_cpu_claim_locked(cpu, self)) {
 			cpu->target_sem = sem;
 			sem = NULL;
-			lkl_cpu_acquire_locked(cpu, self, false);
+			lkl_cpu_commit_hold(cpu, self, false);
+			lkl_cpu_clear_slow_locked(cpu);
 			lkl_cpu_note_owner(cpu, current);
 			ret = 0;
 		}
@@ -248,6 +349,7 @@ out:
 void lkl_cpu_switch_owner(lkl_thread_t owner, bool carrier)
 {
 	struct lkl_cpu *cpu = lkl_cpu_this();
+	unsigned long old;
 
 	if (unlikely(!cpu))
 		LKL_CPU_PROTOCOL_BUG("%s: no CPU token\n", __func__);
@@ -260,14 +362,14 @@ void lkl_cpu_switch_owner(lkl_thread_t owner, bool carrier)
 	 * round trip per switch (F191/F192: "__switch_to glue" 13.6 us per jump
 	 * bind).
 	 */
-	if (!carrier && cpu->count == 1 && READ_ONCE(cpu->owner) &&
-	    lkl_ops->thread_equal(READ_ONCE(cpu->owner), owner))
+	if (!carrier && cpu->count == 1 &&
+	    lkl_cpu_thread_equal(lkl_cpu_owner_tid(cpu), owner))
 		return;
 #endif
 	lkl_ops->mutex_lock(cpu_lock);
 	if (cpu->count > 1)
 		LKL_CPU_PROTOCOL_BUG_LOCKED("bad count while changing owner\n");
-	LKL_CPU_TRACE(cpu, 2, cpu->owner);
+	LKL_CPU_TRACE(cpu, 2, lkl_cpu_owner_tid(cpu));
 	lkl_cpu_note_owner(cpu, lkl_sched_token_current(cpu->id));
 #if defined(PS5_HOTPATH) && PS5_HOTPATH
 	lkl_cpu_stats(cpu)->profile.slots[cpu->profile_index].hold_ns +=
@@ -278,7 +380,10 @@ void lkl_cpu_switch_owner(lkl_thread_t owner, bool carrier)
 	if (carrier)
 		__atomic_fetch_or(&cpu->carrier_wake, LKL_IDLE_NOMINATED,
 				  __ATOMIC_RELEASE);
-	WRITE_ONCE(cpu->owner, owner);
+	old = READ_ONCE(cpu->owner_word);
+	while (!try_cmpxchg(&cpu->owner_word, &old, owner | (old & LKL_OWNER_SLOW)))
+		;
+	lkl_cpu_clear_slow_locked(cpu);
 	LKL_CPU_TRACE(cpu, 3, owner);
 	lkl_ops->mutex_unlock(cpu_lock);
 }
@@ -352,6 +457,18 @@ static __always_inline int lkl_cpu_get_on(int requested, unsigned long caller,
 		unsigned int waiters;
 		struct lkl_sem *sem = cpu_sem;
 
+		/* A fast release ahead of the mark leaves FREE for this probe.
+		 * A release behind it must serialize with our registration.
+		 */
+		lkl_cpu_mark_slow_locked(requested);
+		ret = lkl_cpu_get_locked(false, requested, false,
+					 lkl_ops->thread_self(), &cpu);
+		if (ret) {
+			if (ret < 0 && requested >= 0)
+				lkl_cpu_clear_slow_locked(&lkl_cpus[requested]);
+			break;
+		}
+
 		if (requested >= 0) {
 			lkl_cpus[requested].target_sleepers++;
 			sem = lkl_cpus[requested].target_sem;
@@ -400,7 +517,7 @@ got:
 	if (ret > 0 && cpu->count == 1)
 		lkl_cpu_enter(cpu);
 
-	return ret;
+	return ret == 2 ? 1 : ret;
 }
 
 /* Cumulative totals; a moving snapshot may pair a count with an adjacent
@@ -650,7 +767,7 @@ static void lkl_cpu_maybe_wake_idle(struct lkl_cpu *cpu)
 	struct task_struct *task;
 
 	if (!cpu_online(cpu->id) || !READ_ONCE(cpu->events) ||
-	    READ_ONCE(cpu->owner) || READ_ONCE(cpu->handoffs) ||
+	    lkl_cpu_owner_tid(cpu) || READ_ONCE(cpu->handoffs) ||
 	    READ_ONCE(cpu->target_handoff))
 		return;
 	task = smp_load_acquire(&cpu->idle_host);
@@ -664,33 +781,42 @@ static void lkl_cpu_drain(struct lkl_cpu *cpu)
 		run_irqs();
 }
 
-/* End the outermost hold; called with the transition lock and count == 0. */
-static void lkl_cpu_release_locked(struct lkl_cpu *cpu)
+/* An ordinary releaser must check the carrier before dismantling the
+ * hold or pinning the lifetime gate: the panic path can enter DEAD.
+ */
+static void lkl_cpu_check_carrier(struct lkl_cpu *cpu)
+{
+	if (!lkl_cpu_stopping() && cpu_online(cpu->id) &&
+	    (!READ_ONCE(cpu->idle_host) ||
+	     lkl_sched_token_current(cpu->id) != READ_ONCE(cpu->idle_host) ||
+	     !(READ_ONCE(cpu->carrier_wake) & LKL_IDLE_WAITING)))
+		LKL_CPU_PROTOCOL_BUG("free token without idle carrier\n");
+}
+
+static bool lkl_cpu_release_work(struct lkl_cpu *cpu)
+{
+	if (lkl_cpu_stopping() || !cpu_online(cpu->id) ||
+	    !lkl_sched_rq_busy(cpu->id))
+		return false;
+	__atomic_fetch_or(&cpu->events, LKL_CPU_EV_RESCHED, __ATOMIC_RELAXED);
+	return true;
+}
+
+/* Slow releases choose a grant before exposing FREE. The successful CAS
+ * leaves the flag in place until all waiter metadata permits clearing it.
+ */
+static struct lkl_sem *lkl_cpu_clear_owner_locked(struct lkl_cpu *cpu,
+						 bool reservation)
 {
 	struct lkl_cpu_account *acct = lkl_cpu_stats(cpu);
 	struct lkl_sem *post = NULL;
-	void (*quiet)(void) = NULL;
-	void (*ctl)(void) = NULL;
-	bool shutdown;
+	unsigned long old;
+	u64 stamp = 0;
 
-	if (!lkl_cpu_stopping() && cpu_online(cpu->id)) {
-		/*
-		 * Before publishing a free token: the native idle carrier is
-		 * in its lease wait or already has one notification in flight.
-		 * A normal scheduler switch by the carrier never lends a token.
-		 */
-		if (!cpu->idle_host ||
-		    lkl_sched_token_current(cpu->id) != cpu->idle_host ||
-		    !(READ_ONCE(cpu->carrier_wake) & LKL_IDLE_WAITING))
-			LKL_CPU_PROTOCOL_BUG_LOCKED("free token without idle carrier\n");
-
-		/* A reserved token must be honoured, so reserve only if the
-		 * carrier has no runnable kernel work at this release.
-		 */
-		if (lkl_sched_rq_busy(cpu->id)) {
-			__atomic_fetch_or(&cpu->events, LKL_CPU_EV_RESCHED, __ATOMIC_RELAXED);
-		} else if (cpu->target_sleepers &&
-			   (!cpu_sleepers || !cpu->last_grant_targeted)) {
+	if (!lkl_cpu_release_work(cpu) && !lkl_cpu_stopping() &&
+	    cpu_online(cpu->id)) {
+		if (cpu->target_sleepers &&
+		    (!cpu_sleepers || !cpu->last_grant_targeted)) {
 			cpu->target_sleepers--;
 			cpu->target_handoff = true;
 			cpu->last_grant_targeted = true;
@@ -702,46 +828,122 @@ static void lkl_cpu_release_locked(struct lkl_cpu *cpu)
 			post = cpu_sem;
 		}
 	}
+	if (reservation) {
+		if (post)
+			stamp = lkl_cpu_acct_tsc();
+	} else if (cpu_sleepers || cpu->handoffs || post) {
+		stamp = acct->hold_end_tsc;
+	}
 	if (post) {
-		cpu->handoff_tsc = acct->hold_end_tsc;
+		cpu->handoff_tsc = stamp;
 		lkl_sched_profile_event(LKL_SCHED_PROFILE_CPU_SEM_POST);
 	}
-	acct->idle_since = (cpu_sleepers || cpu->handoffs || post) ?
-		acct->hold_end_tsc : 0;
-#if defined(PS5_HOTPATH) && PS5_HOTPATH
-	acct->profile.slots[cpu->profile_index].hold_ns +=
-		lkl_ops->time() - cpu->hold_start_ns;
-#endif
-	LKL_CPU_TRACE(cpu, 2, cpu->owner);
-	/*
-	 * Keep the host objects alive across owner=0 and any wake after unlock.
-	 * SMP shutdown may now see the last holder disappear.
-	 */
-	__sync_fetch_and_add(&cpu_shutdown_gate, 1);
-	WRITE_ONCE(cpu->owner, 0);
-	if (unlikely(READ_ONCE(cpu_quiesced)))
-		quiet = READ_ONCE(cpu_quiesce_notify);
-	if (unlikely(READ_ONCE(cpu_ctl_waiters)))
-		ctl = READ_ONCE(cpu_ctl_notify);
-	shutdown = lkl_cpu_finish_shutdown();
+	if (!reservation || post)
+		acct->idle_since = stamp;
+	old = READ_ONCE(cpu->owner_word);
+	while (!try_cmpxchg(&cpu->owner_word, &old, old & LKL_OWNER_SLOW))
+		;
+	lkl_cpu_clear_slow_locked(cpu);
 	lkl_ops->mutex_unlock(cpu_lock);
-	if (quiet)
-		quiet();
-	if (ctl)
-		ctl();
-	if (shutdown)
-		lkl_ops->sem_up(cpu_shutdown_sem);
+	return post;
+}
+
+/* Called after the owner-clear CAS, still holding the old holder's pin.
+ * No writes to owner-local accounting or thread state are allowed here.
+ */
+static void lkl_cpu_release_notify(struct lkl_cpu *cpu, struct lkl_sem *post)
+{
+	void (*notify)(void);
+
+	if (unlikely(READ_ONCE(cpu_shutdown_gate) >= MAX_THREADS &&
+		     !smp_load_acquire(&cpu_shutdown_signalled))) {
+		bool shutdown;
+
+		lkl_ops->mutex_lock(cpu_lock);
+		shutdown = lkl_cpu_finish_shutdown();
+		lkl_ops->mutex_unlock(cpu_lock);
+		if (shutdown)
+			lkl_ops->sem_up(cpu_shutdown_sem);
+	}
+	if (unlikely(READ_ONCE(cpu_quiesced))) {
+		notify = READ_ONCE(cpu_quiesce_notify);
+		if (notify)
+			notify();
+	}
+	if (unlikely(READ_ONCE(cpu_ctl_waiters))) {
+		notify = READ_ONCE(cpu_ctl_notify);
+		if (notify)
+			notify();
+	}
 	if (post)
 		lkl_ops->sem_up(post);
-	smp_mb();
 	if (!lkl_cpu_stopping())
 		lkl_cpu_maybe_wake_idle(cpu);
+}
+
+static void lkl_cpu_clear_owner_pinned(struct lkl_cpu *cpu, lkl_thread_t self,
+				       bool reservation)
+{
+	struct lkl_sem *post = NULL;
+
+	if (!(READ_ONCE(cpu->owner_word) & LKL_OWNER_SLOW)) {
+		lkl_cpu_release_work(cpu);
+		if (!reservation)
+			lkl_cpu_stats(cpu)->idle_since = 0;
+		if (cmpxchg(&cpu->owner_word, self, 0UL) == self)
+			goto notify;
+	}
+	lkl_ops->mutex_lock(cpu_lock);
+	post = lkl_cpu_clear_owner_locked(cpu, reservation);
+notify:
+	lkl_cpu_release_notify(cpu, post);
+}
+
+static void lkl_cpu_abort_reservation(struct lkl_cpu *cpu, lkl_thread_t self)
+{
+	lkl_cpu_clear_owner_pinned(cpu, self, true);
+}
+
+static void lkl_cpu_trace_release(struct lkl_cpu *cpu, lkl_thread_t self)
+{
+#if defined(PS5_HOTPATH) && PS5_HOTPATH
+	lkl_cpu_stats(cpu)->profile.slots[cpu->profile_index].hold_ns +=
+		lkl_ops->time() - cpu->hold_start_ns;
+#endif
+	LKL_CPU_TRACE(cpu, 2, self);
+}
+
+/* Idle, STOP and DEAD already own the transition lock. */
+static void lkl_cpu_release_locked(struct lkl_cpu *cpu)
+{
+	struct lkl_sem *post;
+
+	lkl_cpu_trace_release(cpu, lkl_cpu_owner_tid(cpu));
+	__sync_fetch_and_add(&cpu_shutdown_gate, 1);
+	post = lkl_cpu_clear_owner_locked(cpu, false);
+	lkl_cpu_release_notify(cpu, post);
+	__sync_fetch_and_sub(&cpu_shutdown_gate, 1);
+}
+
+static void lkl_cpu_release(struct lkl_cpu *cpu, struct task_struct *detached)
+{
+	lkl_thread_t self = lkl_cpu_owner_tid(cpu);
+
+	lkl_cpu_trace_release(cpu, self);
+	cpu->count = 0;
+	/* The next holder may immediately set on_cpu=1 again. */
+	if (detached)
+		smp_store_release(&detached->on_cpu, 0);
+	__sync_fetch_and_add(&cpu_shutdown_gate, 1);
+	lkl_cpu_clear_owner_pinned(cpu, self, false);
 	__sync_fetch_and_sub(&cpu_shutdown_gate, 1);
 }
 
 static void lkl_cpu_put_internal(bool release_control)
 {
-	struct lkl_cpu *cpu = lkl_cpu_this();
+	lkl_thread_t self = lkl_ops->thread_self();
+	int nr = lkl_cpu_find(self);
+	struct lkl_cpu *cpu = nr < 0 ? NULL : &lkl_cpus[nr];
 	struct task_struct *detached = NULL;
 	bool drop_control = cpu && release_control && cpu->count == 1 &&
 		lkl_host_control_owned();
@@ -770,46 +972,35 @@ static void lkl_cpu_put_internal(bool release_control)
 	if (drop_control && !lkl_cpu_stopping() &&
 	    lkl_host_is_control_task(current))
 		lkl_sched_park(current);
-	lkl_ops->mutex_lock(cpu_lock);
-	if (!cpu->count || !cpu->owner ||
-	    !lkl_ops->thread_equal(cpu->owner, lkl_ops->thread_self()))
-		LKL_CPU_PROTOCOL_BUG_LOCKED("%s: unbalanced put\n", __func__);
+	if (unlikely(!cpu->count ||
+	    !lkl_cpu_thread_equal(lkl_cpu_owner_tid(cpu), self)))
+		LKL_CPU_PROTOCOL_BUG("%s: unbalanced put\n", __func__);
 
 	/* Detached endpoints put directly; an attached task must jump out. */
 	if (cpu->count == 1 && !lkl_cpu_stopping() &&
 	    lkl_sched_token_current(cpu->id) != READ_ONCE(cpu->idle_host)) {
 		struct thread_info *ti = current_thread_info();
 		if (unlikely(lkl_sched_token_current(cpu->id) != ti->task))
-			LKL_CPU_PROTOCOL_BUG_LOCKED("put of mismatched attached task\n");
+			LKL_CPU_PROTOCOL_BUG("put of mismatched attached task\n");
 		if (!test_ti_thread_flag(ti, TIF_HOST_THREAD))
-			LKL_CPU_PROTOCOL_BUG_LOCKED("put of active kernel task\n");
+			LKL_CPU_PROTOCOL_BUG("put of active kernel task\n");
 		lkl_sched_profile_event(LKL_SCHED_PROFILE_FAIRNESS_PASS);
 		if (in_interrupt())
-			LKL_CPU_PROTOCOL_BUG_LOCKED("%s: in interrupt\n", __func__);
-		lkl_ops->mutex_unlock(cpu_lock);
+			LKL_CPU_PROTOCOL_BUG("%s: in interrupt\n", __func__);
 		lkl_thread_sched_jb();
 		if (drop_control)
 			lkl_cpu_release_control();
 		return;
 	}
-	if (--cpu->count) {
-		LKL_CPU_TRACE(cpu, 4, cpu->owner);
-		lkl_ops->mutex_unlock(cpu_lock);
+	if (cpu->count > 1) {
+		cpu->count--;
+		LKL_CPU_TRACE(cpu, 4, lkl_cpu_owner_tid(cpu));
 		return;
 	}
-	/* Expensive diagnostic accounting and TLS work don't serialize tokens. */
-	lkl_ops->mutex_unlock(cpu_lock);
+	lkl_cpu_check_carrier(cpu);
 	lkl_cpu_acct_hold_end(cpu);
 	lkl_thread_token_leave();
-	lkl_ops->mutex_lock(cpu_lock);
-	/*
-	 * Publish the native endpoint's final on_cpu=0 before making its
-	 * token available. A new hold can set on_cpu=1 immediately after
-	 * owner=0; the old releaser must not clear that new execution.
-	 */
-	if (detached)
-		smp_store_release(&detached->on_cpu, 0);
-	lkl_cpu_release_locked(cpu);
+	lkl_cpu_release(cpu, detached);
 	if (drop_control)
 		lkl_cpu_release_control();
 }
@@ -836,14 +1027,13 @@ void lkl_cpu_put_blocked(void)
 	if (unlikely(!cpu || cpu->count != 1))
 		LKL_CPU_PROTOCOL_BUG("unbalanced direct block\n");
 
+	lkl_cpu_check_carrier(cpu);
 	lkl_cpu_acct_hold_end(cpu);
 	lkl_cpu_flush_idle_wakes(cpu->id);
 	lkl_irq_enable_for_release(cpu->id);
 	lkl_thread_set_current(NULL);
 
-	lkl_ops->mutex_lock(cpu_lock);
-	cpu->count = 0;
-	lkl_cpu_release_locked(cpu);
+	lkl_cpu_release(cpu, NULL);
 }
 
 int lkl_cpu_resume_detached(struct task_struct *p, int pinned_cpu)

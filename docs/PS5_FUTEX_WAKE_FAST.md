@@ -1,6 +1,6 @@
 # Lease-free private FUTEX_WAKE with no waiter (design, gate proof, status)
 
-Opt-in BOOT flag `LKL_BOOT_F_FASTFUTEX` (0x400; `lklctl boot --fastfutex`), default off, independent of FASTCALL / FASTIDENT. Available on supported UP and SMP blobs. Kernels without futexes or an MMU, with futex fault injection, or with unqualified instrumentation reject the flag.
+Enabled by default on supported SMP blobs. Use `lklctl boot --no-fastfutex` to disable it, or `--fastfutex` to opt in on UP. The table is independent of FASTCALL and FASTIDENT. Kernels without futexes or an MMU, with futex fault injection, or with unqualified instrumentation leave the table disabled and reject explicit requests to enable it.
 
 ## Measured motivation (m3bint4 loaded-desktop run, 600 s, `ps5: fx` lines)
 
@@ -40,6 +40,27 @@ If a future change ever published the mm through a snapshot, the rule would be: 
 `tests/futex_fast_kernel_host.py` runs the extracted kernel guard and bucket-probe logic against owned/unowned endpoint, image, mm, policy, and accounting timelines. `tests/core_vec_fast_glue_host.py` checks ABI decoding, unchanged fallback registers and frame/drain behavior; `tests/core_entry_host.py --smp` covers boot validation, a fresh tick baseline and flag reset.
 
 On a real SMP LKL VM, build `tests/futex_fast_smp_guest.c` with `cc -O2 -static -pthread` and run the same binary on the same sealed core with `--fastfutex` off and on. The default run checks the guest errno, queued sleepers, CPU migration, robust/clear-TID exit, ptrace rewrite, seccomp TSYNC, signals/timers, and private mm identity across fork/vfork/exec. A separate `trace` run emits 2048 empty wakes with a known TID for BOOT `--trace` and token snapshots. With tracing off, `bench WORKERS KIND` reports p50/p95/p99 cycles for isolated and fan-in x64 hot buckets (`0`), cold buckets (`1`), queued disjoint-mask declines (`2`), and `int80` hot buckets (`3`).
+
+On the eight-CPU FreeBSD 14 qualification VM, the ordered LKMM test had zero lost-wake witnesses; all five ordering mutants had one. The hardware stress found zero in 50,000 rounds, and the linked blob emitted a locked waiter increment and a hardware store/load fence before the empty-bucket read. The real-VM correctness cases passed with both flag settings; migrating wakers completed 2,048 rounds and changed native TSC_AUX 31 times on each run. The dedicated empty-wake trace marked 2,047 of 2,048 calls FAST with the flag on, versus 0 with it off. The FAST branch and its reachable helpers contain no token acquisition; the lease snapshots include concurrent system threads and are not per-call counters.
+
+### Quiet SMP latency (flag off → on)
+
+Same sealed blob (`eea17a9f6251…`) and guest program; median of three runs of 4,096 samples per worker, TSC cycles at 3.793 GHz. One SMP8 VM, host CPU PSI `some avg10` at most 0.08 in the five-second preflight and 0.02 at the end.
+
+| Workload | Workers | p50 | p95 | p99 |
+|---|---:|---:|---:|---:|
+| Hot x64, empty | 1 | 3914 → 1482 | 4864 → 1900 | 5852 → 1900 |
+| Hot x64, empty | 2 | 4636 → 1672 | 10184 → 2508 | 21774 → 2698 |
+| Hot x64, empty | 4 | 6878 → 2052 | 17062 → 2736 | 30210 → 3192 |
+| Hot x64, empty | 8 | 10754 → 2508 | 35302 → 3572 | 117648 → 4066 |
+| Cold x64, empty | 1 | 4256 → 1862 | 5244 → 2698 | 6232 → 3800 |
+| Cold x64, empty | 8 | 10906 → 2546 | 38380 → 3838 | 147250 → 4446 |
+| Queued, disjoint bitset | 1 | 3952 → 4104 | 4902 → 4522 | 5168 → 6384 |
+| Queued, disjoint bitset | 8 | 10868 → 12008 | 35492 → 38000 | 133684 → 117686 |
+| Hot int80, empty | 1 | 4028 → 2014 | 5054 → 2090 | 5206 → 2242 |
+| Hot int80, empty | 8 | 10868 → 2584 | 37278 → 3800 | 148390 → 4294 |
+
+Declines pay the failed probe before ordinary entry, and their measured tails were mixed. This VM result is not a console or game benchmark.
 
 ## The -EAGAIN WAIT half was built, measured and REMOVED
 

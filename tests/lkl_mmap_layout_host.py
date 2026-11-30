@@ -29,6 +29,7 @@ STUB = r'''
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#define READ_ONCE(x) (*(volatile __typeof__(x) *)&(x))
 #define PAGE_SHIFT 12
 #define PAGE_SIZE (1UL << PAGE_SHIFT)
 #define PAGE_ALIGN(x) (((x) + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1))
@@ -269,10 +270,13 @@ def main():
     assert '#ifdef CONFIG_LKL_HOST_FREEBSD_KERNEL\n#define HAVE_ARCH_PICK_MMAP_LAYOUT 1' in processor
     limit = macro((ARCH / 'include/asm/ext_user.h').read_text(), 'LKL_EXT_USER_TASK_SIZE')
     process = (ARCH / 'kernel/ext_user/process.c').read_text()
-    task_size = re.search(r'^unsigned long lkl_ext_user_task_size\(void\)\n\{.*?^\}',
-                          process, re.M | re.S)
-    if task_size is None:
-        raise AssertionError('missing production lkl_ext_user_task_size definition')
+    task_size_functions = []
+    for name in ('lkl_ext_user_task_size_of', 'lkl_ext_user_task_size'):
+        definition = re.search(r'^unsigned long ' + name + r'\([^()\n]*\)\n\{.*?^\}',
+                               process, re.M | re.S)
+        if definition is None:
+            raise AssertionError('missing production ' + name + ' definition')
+        task_size_functions.append(definition.group(0))
     with tempfile.TemporaryDirectory(prefix='lkl-mmap-layout-') as tmp:
         root = Path(tmp)
         (root / 'linux').mkdir()
@@ -295,7 +299,7 @@ def main():
             (root / 'asm' / name).symlink_to(ARCH / 'include/asm' / name)
         source = root / 'test.c'
         source.write_text(TEST.replace('ARCH_POLICY', str(ARCH / 'mm/mmap.c'))
-                          .replace('TASK_SIZE_FUNCTION', task_size.group(0)))
+                          .replace('TASK_SIZE_FUNCTION', '\n\n'.join(task_size_functions)))
         binary = root / 'test'
         compile_command = [os.environ.get('CC', 'gcc'), '-std=gnu11', '-O2', '-Wall', '-Wextra', '-Werror',
                            '-DCONFIG_LKL_HOST_FREEBSD_KERNEL=1', '-DCONFIG_MMU=1', '-DCONFIG_64BIT=1',

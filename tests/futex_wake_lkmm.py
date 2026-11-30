@@ -33,6 +33,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('memory_model', type=Path)
     parser.add_argument('--herd', default='herd7')
+    parser.add_argument('--libdir', type=Path, help='herd7 library directory for an uninstalled executable')
     args = parser.parse_args()
     tests = []
     with tempfile.TemporaryDirectory() as tmp:
@@ -60,8 +61,10 @@ P1(atomic_t *count, int *word)
 exists (0:r0=0 /\\ 1:r0=0)
 ''')
             tests.append(path)
-        log = subprocess.check_output([args.herd, '-conf', 'linux-kernel.cfg', *tests],
-                                      cwd=args.memory_model, text=True, timeout=30)
+        cmd = [args.herd, '-conf', 'linux-kernel.cfg']
+        if args.libdir:
+            cmd += ['-set-libdir', args.libdir.resolve()]
+        log = subprocess.check_output([*cmd, *tests], cwd=args.memory_model, text=True, timeout=30)
     print(log, end='')
     observed = dict(re.findall(r'^Observation FutexWake-(\w+) (Never|Sometimes|Always) ', log, re.M))
     assert observed == {name: expected for name, _, _, expected in CASES}, observed

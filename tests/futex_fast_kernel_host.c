@@ -26,6 +26,9 @@
 #define atomic64_read(x) READ_ONCE(*(x))
 #define smp_mb() __atomic_thread_fence(__ATOMIC_SEQ_CST)
 #define notrace
+#define __no_profile
+#define __no_kcsan
+#define __no_sanitize_coverage
 #define PAGE_MASK (~4095UL)
 #define NSEC_PER_MSEC 1000000L
 #define LKL_EXT_MAGIC 0x4c4b4c54U

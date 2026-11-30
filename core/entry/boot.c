@@ -692,6 +692,7 @@ static int boot_validate(void)
         return LKL_EINVAL;
     if (a->flags & ~(LKL_BOOT_F_MOUNT_ROOT | LKL_BOOT_F_EARLY_MOUNTS | LKL_BOOT_F_PERF | LKL_BOOT_F_ALLOC_AUDIT | LKL_BOOT_F_FASTCALL |
                     LKL_BOOT_F_TRACE | LKL_BOOT_F_FASTIDENT | LKL_BOOT_F_FASTFUTEX | LKL_BOOT_F_ONE_HOST_CPU | LKL_BOOT_F_INITRD | LKL_BOOT_F_PAD_INPUT |
+                    LKL_BOOT_F_NO_FASTFUTEX |
                     (LKL_TARGET_FIXED_CPU_SET ? LKL_BOOT_F_PS5_CPUS_ALL : 0u)))
         return LKL_EINVAL;
     if (a->ncpus > LKL_BOOT_MAX_CPUS)
@@ -709,6 +710,8 @@ static int boot_validate(void)
     if (a->flags & LKL_BOOT_F_FASTIDENT)
         return LKL_ENOTSUP;         /* the identity gate depends on a global lease */
 #endif
+    if ((a->flags & LKL_BOOT_F_FASTFUTEX) && (a->flags & LKL_BOOT_F_NO_FASTFUTEX))
+        return LKL_EINVAL;
     if ((a->flags & LKL_BOOT_F_FASTFUTEX) && !lkl_external_futex_fast_supported())
         return LKL_ENOTSUP;
     if ((a->flags & LKL_BOOT_F_EARLY_MOUNTS) && !(a->flags & LKL_BOOT_F_MOUNT_ROOT))
@@ -1430,8 +1433,12 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
         lkl_vec_fast_enable();                                  /* raw syscall fast table (opt-in): on from RUNNING until HALT/RESET quiesces it */
     if (bargs.flags & LKL_BOOT_F_FASTIDENT)
         lkl_vec_fastident_enable();                             /* identity fast table (opt-in, independent of FASTCALL): on from RUNNING until HALT/RESET quiesces it */
+#if LKL_SMP
+    if (!(bargs.flags & LKL_BOOT_F_NO_FASTFUTEX) && lkl_external_futex_fast_supported())
+#else
     if (bargs.flags & LKL_BOOT_F_FASTFUTEX)
-        lkl_vec_fastfutex_enable();                             /* private futex-wake table (opt-in, independent of the others) */
+#endif
+        lkl_vec_fastfutex_enable();
     lkl_vec_sclat_enable(LKL_TARGET_PROF_KERNEL && LKL_TARGET_PROF_PERF);                   /* per-stage histograms of the "sclat" microbenchmark thread (docs/PS5_SYSCALL_TIMING.md) */
     lkl_vec_perf_enable((bargs.flags & LKL_BOOT_F_PERF) != 0 || LKL_TARGET_PROF_PERF);      /* default off: the entry path then pays one load; the PS5 profile keeps it on (per-syscall timing) */
     if (bargs.flags & LKL_BOOT_F_TRACE) {                   /* default off: the syscall/process trace ring (freed by lkl_core_teardown) */

@@ -40,6 +40,7 @@ static void usage(void)
     fprintf(stderr, "usage: lklctl {init|state|status|halt|reset|k0}\n"
         "       lklctl boot [--iso INSTALLER.iso] [--ram-mib N [--ram-min-mib M]] [--ncpus N] [--cmdline TEXT] [--init PATH] [--init-arg A]... [--init-env K=V]... [--mount-root [--early-mounts]] [--root-disk N] [--root-part N] [--root-opts DATA] [--root-fstype T] [--mount DISK:FSTYPE:/DIR[:ro,nosuid,nodev,noexec,mkdir,part=N]]... [--xmount \"FLAGS|SOURCE|FSTYPE|/PATH[|OPTIONS]\"]... [--newroot /DIR] [--disk-ro IMAGE] [--disk-rw IMAGE] [--netdev [--net-address A.B.C.D]] [--gpu DIR NAME [--gpu-contexts N] [--gpu-region-mib N] [--gpu-require-server] [--gpu-virgl] [--gpu-scanout WxH[@HZ] [--gpu-scanout-crc] [--gpu-display DIR NAME]]] [--snd DIR NAME [--snd-require-server]] [--no-oracle] [--perf] [--one-host-cpu[=N]] [--trace] [--alloc-audit] [--fastcall] [--fastfutex] [--fastident] [--lease-watchdog-ms N] [--forward tcp|udp:HOSTPORT:GUESTPORT[:ADDR]]...\n"
         "       --disk-swap and --disk-grow flag the preceding disk; swap needs a writable dedicated disk, and grow needs a writable ext4 root disk.\n"
+        "       --no-fastfutex disables the private futex-wake fast path on SMP cores.\n"
         "       lklctl spawn [--console] PATH [ARG ...]\n"
         "       lklctl wait [--nohang] PID\n"
         "       lklctl console {read-out|read-err|write-in TEXT [--hup|--tty]|hup-in|winsize ROWS COLS [XPIXEL YPIXEL]}\n"
@@ -240,7 +241,10 @@ static int boot(int argc, char **argv)
         if (!strcmp(option, "--fastcall")) { a.flags |= LKL_BOOT_F_FASTCALL; continue; }     /* raw time syscalls answered by the core (opt-in until qualified) */
         if (!strcmp(option, "--early-mounts")) { a.flags |= LKL_BOOT_F_EARLY_MOUNTS; continue; }          /* with --mount-root: proc/sys/dev/devpts/cgroup2 mounted in the new root */
         if (!strcmp(option, "--fastident")) { a.flags |= LKL_BOOT_F_FASTIDENT; continue; }   /* raw identity syscalls (getpid/gettid/getppid/get[e]uid/get[e]gid) answered by the core (opt-in until qualified) */
-        if (!strcmp(option, "--fastfutex")) { a.flags |= LKL_BOOT_F_FASTFUTEX; continue; }   /* private FUTEX_WAKE with no waiter in its hash bucket answered by the core without the Linux lease (opt-in; docs/PS5_FUTEX_WAKE_FAST.md) */
+        if (!strcmp(option, "--fastfutex")) { a.flags |= LKL_BOOT_F_FASTFUTEX; continue; }
+#ifdef LKL_BOOT_F_NO_FASTFUTEX
+        if (!strcmp(option, "--no-fastfutex")) { a.flags |= LKL_BOOT_F_NO_FASTFUTEX; continue; }
+#endif
         if (!strcmp(option, "--alloc-audit")) { a.flags |= LKL_BOOT_F_ALLOC_AUDIT; continue; }     /* log leaked M_LKL allocations at HALT (default off) */
         if (!strcmp(option, "--perf")) { a.flags |= LKL_BOOT_F_PERF; continue; }
 #ifdef LKL_BOOT_F_ONE_HOST_CPU
