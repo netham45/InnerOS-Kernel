@@ -532,6 +532,15 @@ static int ps5_prepare_run(void *td, const struct ps5_bases *b, int routes)
     pa.size = sizeof(pa);
     e = lkl_blob_ctl(td, LKL_CTL_PREPARE, &pa, LKL_CALL_KERNEL);
     lkl_printf("ps5: PREPARE errno %d (host layer up=%u prepared=%u)\n", e, lkl_ld32(&lkl_keep.host_up), lkl_ld32(&lkl_keep.prepared));
+#if defined(PS5_G0_PROBE) && PS5_G0_PROBE
+    if (e == 0) {
+        const ps5_u32 result = ps5_mm_g0probe(td, ps5_kabi.proc_p_vmspace, ps5_kabi.vmspace_vm_pmap, 0);
+
+        lkl_printf("ps5: G0 PREPARE result %08x\n", result);
+        if ((result & 0xff) != PS5_MEMSELF_OK)
+            e = 22;
+    }
+#endif
     if (e == 0 && routes) {         /* kernel text patching belongs to the plain payload: the app only swaps its p_sysent */
         e = ps5_upcall_route_install(b, &detail);
         if (e == 0)

@@ -15,9 +15,13 @@
 #include "mm_pte.h"
 #include "ps5_adapt.h"
 #include "ps5_ram.h"
+#include "ps5_ptpool.h"
 #include "lkl_keep.h"
 #include "lkl_mm.h"
 #include "lkl_host.h"
+#ifndef MOCK_PS5
+#include "window.h"
+#endif
 
 extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
 
@@ -304,6 +308,11 @@ ps5_u32 ps5_mm_g0probe(void *td, ps5_u32 proc_p_vmspace, ps5_u32 vmspace_vm_pmap
     ps5_u64 proc, vm, res0, pa[4], words[4], base, large_pa = 0, pde = 0;
     char *pmap;
     void *desc[4] = { 0, 0, 0, 0 }, *large_desc = 0;
+#ifndef MOCK_PS5
+    struct lkl_win_info win = {0};
+    ps5_u64 win_obj = 0, window_pa = 0;
+    int window_live = 0;
+#endif
     volatile ps5_u64 *g;
     unsigned i, populated = 0, read_faults = 0, reserve_before = 0;
     int dark_live = 0, rc = 0;
@@ -339,6 +348,25 @@ ps5_u32 ps5_mm_g0probe(void *td, ps5_u32 proc_p_vmspace, ps5_u32 vmspace_vm_pmap
         goto out;
     }
     large_pa = rd((const volatile ps5_u64 *)((char *)large_desc + 0x30));
+#ifndef MOCK_PS5
+    if (booted) {
+        rc = lkl_win_init();
+        if (!rc)
+            rc = lkl_win_obj_create(&win_obj);
+        if (!rc)
+            rc = lkl_win_obj_resize(win_obj, PS5_GROUP_BYTES);
+        if (!rc)
+            rc = lkl_win_obj_map(win_obj, 0, PS5_GROUP_BYTES, &win);
+        if (!rc) {
+            window_live = 1;
+            rc = lkl_win_pa(win.wbase, PS5_ACC_R, &window_pa);
+        }
+        g0_case("registered host window PA", rc == 0 && window_pa != 0, window_pa, 1);
+        if (rc)
+            goto out;
+        *(volatile ps5_u64 *)(unsigned long)win.kva = 0x47300003ull;
+    }
+#endif
     res0 = rd((const volatile ps5_u64 *)(pmap + PM_RES));
     (void)ps5_ptpool_read(&pool0);
     reserve_before = ps5_ptres_active() ? ps5_ptres_free() : 0;
@@ -393,6 +421,10 @@ ps5_u32 ps5_mm_g0probe(void *td, ps5_u32 proc_p_vmspace, ps5_u32 vmspace_vm_pmap
         for (i = 0; i < 4; i++)
             read_faults += r->read_user(pmap, G0_VA + i * PS5_SLOT_BYTES, &ignored) != 0;
     }
+#ifndef MOCK_PS5
+    if (booted)
+        pa[3] = window_pa;
+#endif
     g0_rewrite(pmap, G0_VA, pa);
     g = ps5_pte_locate(pmap, G0_VA);
     for (i = 0; i < 4; i++)
@@ -480,6 +512,12 @@ out:
     for (i = 0; i < 4; i++)
         if (desc[i] && !dark_live)
             ps5_ki_page_block_free(desc[i], 4);
+#ifndef MOCK_PS5
+    if (window_live)
+        (void)lkl_win_release(win.id);
+    if (win_obj)
+        (void)lkl_win_obj_release(win_obj);
+#endif
     (void)ps5_ptpool_read(&pool1);
     lkl_printf("ps5: G0 pool after domain0=%u/%u domain9=%u checks=%u failed=%u\n",
                pool1.free, pool1.capacity, ps5_ptres_active() ? ps5_ptres_free() : 0, checks, failed_first);

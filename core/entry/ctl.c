@@ -22,6 +22,10 @@
 #if LKL_TARGET_DMEM_POOL
 #include "window.h"
 #endif
+#if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5 && defined(PS5_G0_PROBE) && PS5_G0_PROBE
+#include "ps5_mm_selftest.h"
+extern int lkl_printf(const char *fmt, ...);
+#endif
 #if LKL_CORE_TEST
 #include "lkl_ctl_test.h"
 #endif
@@ -491,7 +495,19 @@ static int route(void *td, unsigned op, void *arg, unsigned cf)
     switch (op) {
     case LKL_CTL_ATTACH: return op_attach(td, arg, cf);
     case LKL_CTL_DETACH: return op_detach(td, arg, cf);
-    case LKL_CTL_BOOT:     return lkl_core_boot(td, arg, cf);
+    case LKL_CTL_BOOT: {
+        int e = lkl_core_boot(td, arg, cf);
+#if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5 && defined(PS5_G0_PROBE) && PS5_G0_PROBE
+        if (e == 0) {
+            ps5_u32 result = ps5_mm_g0probe(td, lkl_core_kabi.proc_p_vmspace, lkl_core_kabi.vmspace_vm_pmap, 1);
+
+            lkl_printf("ps5: G0 BOOT result %08x\n", result);
+            if ((result & 0xff) != PS5_MEMSELF_OK)
+                e = LKL_EIO;
+        }
+#endif
+        return e;
+    }
     case LKL_CTL_PREPARE:  return lkl_core_prepare(td, arg, cf);
     case LKL_CTL_RAM:      return op_ram(td, arg, cf);
     case LKL_CTL_RAMMAP:   return op_rammap(td, arg, cf);
