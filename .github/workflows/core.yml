@@ -13,6 +13,7 @@ defaults:
 
 env:
   MM_DIAG: ${{ contains(fromJSON('["v0.1.16","v0.1.18","v0.1.20","v0.1.22","v0.1.34","v0.1.36","v0.1.37"]'), github.ref_name) && '1' || '0' }}
+  CORE_DIAG: ${{ github.ref_name == 'v0.1.37' && '1' || '0' }}
   G0_PROBE: ${{ github.ref_name == 'v0.1.30-g0probe' && '1' || '0' }}
   CORE_BUILD_NAME: ${{ github.ref_name == 'v0.1.30-g0probe' && 'g0-probe' || 'inneros-ci' }}
 
@@ -57,7 +58,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/lkl-core
-          key: lkl-core-${{ runner.arch }}-${{ hashFiles('kernel/.upstream', 'kernel/.delete', 'kernel/**', 'config/*', 'ps5/release/core.env', 'ps5/env/Containerfile', 'ps5/env/env.lock.json') }}${{ env.MM_DIAG == '1' && '-mm-diag' || '' }}${{ env.G0_PROBE == '1' && '-g0-probe' || '' }}
+          key: lkl-core-${{ runner.arch }}-${{ hashFiles('kernel/.upstream', 'kernel/.delete', 'kernel/**', 'config/*', 'ps5/release/core.env', 'ps5/env/Containerfile', 'ps5/env/env.lock.json') }}${{ env.MM_DIAG == '1' && '-mm-diag' || '' }}${{ env.CORE_DIAG == '1' && '-core-diag' || '' }}${{ env.G0_PROBE == '1' && '-g0-probe' || '' }}
       - name: Build the release blob in the pinned image
         run: |
           image=$(python3 -c 'import json; print("localhost/" + json.load(open("ps5/env/env.lock.json"))["image"] + ":latest")')
@@ -68,6 +69,9 @@ jobs:
           extra=()
           if [[ "$MM_DIAG" == 1 ]]; then
             extra+=(--env LKL_MM_DIAG=1)
+          fi
+          if [[ "$CORE_DIAG" == 1 ]]; then
+            extra+=(--env CORE_DIAG=1)
           fi
           if [[ "$G0_PROBE" == 1 ]]; then
             extra+=(--env PS5_G0_PROBE=1)
@@ -126,7 +130,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           notes=()
-          if [[ "$MM_DIAG" == 1 ]]; then
+          if [[ "$CORE_DIAG" == 1 ]]; then
+            notes+=(--notes 'LKL_MM_DIAG=1 and CORE_DIAG=1 diagnostics build')
+          elif [[ "$MM_DIAG" == 1 ]]; then
             notes+=(--notes 'LKL_MM_DIAG=1 diagnostics build')
           fi
           if [[ "$G0_PROBE" == 1 ]]; then
