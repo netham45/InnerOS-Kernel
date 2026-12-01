@@ -876,6 +876,7 @@ int lkl_external_task_claim_init(struct lkl_external_task **task_out)
 	lkl_ops->tls_set(task_key, binding);
 #ifdef CONFIG_LKL_SMP
 	smp_store_release(&external_mode, true);
+	lkl_sched_start_native_load();
 #else
 	external_mode = true;
 #endif

@@ -167,9 +167,22 @@ static struct lkl_et_ldt_ops proc_ldt_ops = {
     .apply = ldt_apply,
 };
 
-/* CPU-time timers of natively running tasks: the kernel's cputime poll asks the core for the live native user time of a bound thread. */
+#ifdef LKL_SMP
+static int
+proc_native_runnable(unsigned long owner)
+{
+    int state = lkl_host_thread_runstate((void *)owner);
+
+    /* CAN_RUN, RUNQ or RUNNING (never an inhibited FreeBSD thread). */
+    return state >= 2 && state <= 4;
+}
+#endif
+
 static struct lkl_et_cputime_ops proc_cputime_ops = {
     .sample_user_time = lkl_vec_sample_user_time,
+#ifdef LKL_SMP
+    .owner_runnable = proc_native_runnable,
+#endif
 };
 
 void

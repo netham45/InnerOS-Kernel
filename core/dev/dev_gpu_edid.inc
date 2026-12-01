@@ -7,7 +7,7 @@
  *   - range limits       24-75 Hz, 20-160 kHz, default GTF, continuous-frequency flag set: the Linux EDID parser (drm_add_edid_modes) adds the DMT / GTF modes inside the range, so the guest lists
  *                        every standard mode up to the native one (1440p, 1080p, 1600x900, 1280x720, ...), the native one marked preferred;
  *   - standard timings   1920x1080, 1280x720, 1600x900, 1680x1050, 1280x800, 1440x900, 1024x768, 800x600 at 60 Hz;
- *   - monitor name       "LKL Display".
+ *   - monitor name       "InnerOS Panel" (EDID limits this field to 13 characters).
  * Physical size 600 mm wide (the aspect of the mode gives the height) so the guest's DPI stays near 90-120 whatever the pixel size.
  * Pure function of (w, h): the mode changes (lkl_dev_gpu_display, the presenter's configure) raise the DISPLAY config event, after which the Linux driver fetches the EDID again.
  */
@@ -143,7 +143,7 @@ gpu_edid_build(u8 *out, u32 w, u32 h)
     out[90 + 11] = 0x0a;
     for (i = 12; i < 18u; i++)
         out[90 + i] = 0x20;
-    edid_text(&out[108], 0xfc, "LKL Display");
+    edid_text(&out[108], 0xfc, "InnerOS Panel");
     out[126] = 0;                                                    /* no extension block */
     for (i = 0; i < 127u; i++)
         sum += out[i];

@@ -292,6 +292,16 @@ static inline u64 account_other_time(u64 max)
 #ifdef CONFIG_64BIT
 static inline u64 read_sum_exec_runtime(struct task_struct *t)
 {
+#ifdef CONFIG_LKL_SMP
+	/*
+	 * The carrier needs a fair-class virtual runtime to pass the token,
+	 * but its idle loop is not a task execution sample. Keep only CPU
+	 * time actually charged to it (e.g. a nested IRQ).
+	 */
+	if (unlikely((READ_ONCE(t->flags) & PF_KTHREAD) &&
+		     lkl_cpu_is_idle_host(t)))
+		return READ_ONCE(t->utime) + READ_ONCE(t->stime);
+#endif
 	return t->se.sum_exec_runtime;
 }
 #else
@@ -355,6 +365,18 @@ void thread_group_cputime(struct task_struct *tsk, struct task_cputime *times)
 	rcu_read_unlock();
 }
 
+static bool cputime_is_idle_task(struct task_struct *p)
+{
+	if (p == this_rq()->idle)
+		return true;
+#ifdef CONFIG_LKL_SMP
+	/* The clockevent wakes this carrier for ticks during a token nap. */
+	return lkl_cpu_is_idle_host(p);
+#else
+	return false;
+#endif
+}
+
 #ifdef CONFIG_IRQ_TIME_ACCOUNTING
 /*
  * Account a tick to a process and cpustat
@@ -404,7 +426,7 @@ static void irqtime_account_process_tick(struct task_struct *p, int user_tick,
 		account_system_index_time(p, cputime, CPUTIME_SOFTIRQ);
 	} else if (user_tick) {
 		account_user_time(p, cputime);
-	} else if (p == this_rq()->idle) {
+	} else if (cputime_is_idle_task(p)) {
 		account_idle_time(cputime);
 	} else if (p->flags & PF_VCPU) { /* System time or guest time */
 		account_guest_time(p, cputime);
@@ -519,7 +541,7 @@ void account_process_tick(struct task_struct *p, int user_tick)
 
 	if (user_tick)
 		account_user_time(p, cputime);
-	else if ((p != this_rq()->idle) || (irq_count() != HARDIRQ_OFFSET))
+	else if (!cputime_is_idle_task(p) || irq_count() != HARDIRQ_OFFSET)
 		account_system_time(p, HARDIRQ_OFFSET, cputime);
 	else
 		account_idle_time(cputime);
@@ -649,7 +671,7 @@ out:
 void task_cputime_adjusted(struct task_struct *p, u64 *ut, u64 *st)
 {
 	struct task_cputime cputime = {
-		.sum_exec_runtime = p->se.sum_exec_runtime,
+		.sum_exec_runtime = read_sum_exec_runtime(p),
 	};
 
 	if (task_cputime(p, &cputime.utime, &cputime.stime))

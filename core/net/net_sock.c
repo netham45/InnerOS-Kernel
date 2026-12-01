@@ -29,6 +29,9 @@ int lkl_trigger_irq(int irq);                    /* LKL kernel: takes the lease 
 #define OPS (&lkl_core_host_ops)
 
 #define SOCK_LIMIT LKL_HOST_SOCKET_SLOTS
+#define SOCK_CHUNK 64u                            /* one ready word / worker-owned slot bitmap */
+#define SOCK_CHUNKS (SOCK_LIMIT / SOCK_CHUNK)
+_Static_assert(SOCK_LIMIT == 64u * SOCK_CHUNK, "socket summary bitmap width");
 #define SB_RCV (KB->k_SO_RCV)                    /* soupcall_set `which`: 11.4 1/2, 14.4 enum 0/1 (kabi consts) */
 #define SB_SND (KB->k_SO_SND)
 #define UIOSEG_SYS 1                             /* UIO_SYSSPACE */
@@ -51,6 +54,7 @@ int lkl_trigger_irq(int irq);                    /* LKL kernel: takes the lease 
 
 struct net_sock {
     lkl_u32 live, gen;
+    unsigned slot;
     int family, type, protocol;                  /* guest values */
     int fd;
     void *fp, *so;
@@ -79,7 +83,9 @@ struct net_call {
 };
 
 static struct {
-    struct net_sock *socks;
+    struct net_sock *chunks[SOCK_CHUNKS];         /* lazy, type-stable until fini; only the census reads concurrently */
+    lkl_u64 free_chunks, free_slots[SOCK_CHUNKS]; /* lowest available slot, including chunks not allocated yet */
+    lkl_u64 bound_chunks, bound_slots[SOCK_CHUNKS]; /* address rewrite visits only mapped slots, in slot order */
     struct lkl_boot_fwd fwd[LKL_BOOT_MAX_FWD];
     lkl_u32 nfwd;
     lkl_u8 guest_ipv4[4];                        /* BOOT netdev_ipv4: the guest's eth0 address (0.0.0.0 = unknown) */
@@ -104,7 +110,7 @@ static struct {
 #endif
 } N;
 
-/* lkl_net_dump readers of N.socks[]: fini frees them only after the readers are gone.  Outside N so zero(&N) can never reset a live pin. */
+/* Census readers pin all published chunks until fini. Outside N so zero(&N) cannot reset a live pin. */
 static lkl_u32 net_dump_refs;
 
 #define ST_ADD(f, n) __atomic_add_fetch(&N.st.f, (n), __ATOMIC_RELAXED)
@@ -159,7 +165,7 @@ static struct net_sock *
 lookup(unsigned long handle)
 {
     lkl_u32 idx, gen;
-    struct net_sock *s;
+    struct net_sock *chunk, *s;
 
     if ((lkl_u32)handle == 0)
         return NULL;
@@ -167,49 +173,129 @@ lookup(unsigned long handle)
     gen = (lkl_u32)(handle >> 32);
     if (idx >= SOCK_LIMIT)
         return NULL;
-    s = &N.socks[idx];
+    chunk = N.chunks[idx / SOCK_CHUNK];
+    if (chunk == NULL)
+        return NULL;
+    s = &chunk[idx % SOCK_CHUNK];
     return s->live == 1 && s->gen == gen ? s : NULL;
 }
 
-static struct net_sock *
-slot_alloc(int family, int type, int protocol, unsigned long *handle)
+static int
+slot_alloc(int family, int type, int protocol, unsigned long *handle, struct net_sock **out)
 {
-    lkl_u32 i;
+    unsigned word, bit;
+    struct net_sock *chunk, *s;
+    lkl_u32 live;
 
-    for (i = 0; i < SOCK_LIMIT; i++) {
-        struct net_sock *s = &N.socks[i];
-
-        if (s->live)
-            continue;
-        s->gen++;
-        if (s->gen == 0)
-            s->gen = 1;
-        s->live = 1;
-        s->family = family;
-        s->type = type;
-        s->protocol = protocol;
-        s->guest_bound_len = 0;
-        s->native_bound_len = 0;
-        s->nkept = 0;                               /* options remembered for a previous owner of this slot must not leak */
-        s->peer_len = 0;
-        s->fd = -1;
-        s->fp = s->so = NULL;
-        s->listening = 0;
-        s->connecting = s->sticky_err = s->shut_wr = 0;
-        s->npend = 0;
-        *handle = make_handle(i, s->gen);
-        ST_ADD(sockets_live, 1);
-        return s;
+    if (N.free_chunks == 0) {
+        ST_ADD(slots_full, 1);
+        return -LX_EMFILE;
     }
-    return NULL;
+    word = __builtin_ctzll(N.free_chunks);
+    chunk = N.chunks[word];
+    if (chunk == NULL) {
+        chunk = OPS->mem_alloc(sizeof(*chunk) * SOCK_CHUNK);
+        if (chunk == NULL)
+            return -LX_ENOMEM;
+        zero(chunk, sizeof(*chunk) * SOCK_CHUNK);
+        N.free_slots[word] = ~0ull;
+        __atomic_store_n(&N.chunks[word], chunk, __ATOMIC_RELEASE);
+    }
+    bit = __builtin_ctzll(N.free_slots[word]);
+    N.free_slots[word] &= ~(1ull << bit);
+    if (N.free_slots[word] == 0)
+        N.free_chunks &= ~(1ull << word);
+    s = &chunk[bit];
+    s->slot = word * SOCK_CHUNK + bit;
+    s->gen++;
+    if (s->gen == 0)
+        s->gen = 1;
+    s->family = family;
+    s->type = type;
+    s->protocol = protocol;
+    s->guest_bound_len = 0;
+    s->native_bound_len = 0;
+    s->nkept = 0;       /* keep no options from the previous lifetime */
+    s->peer_len = 0;
+    s->fd = -1;
+    s->fp = s->so = NULL;
+    s->listening = 0;
+    s->connecting = s->sticky_err = s->shut_wr = 0;
+    s->npend = 0;
+    *handle = make_handle(s->slot, s->gen);
+    *out = s;
+    __atomic_store_n(&s->live, 1, __ATOMIC_RELEASE);
+    live = ST_ADD(sockets_live, 1);
+    if (live > __atomic_load_n(&N.st.sockets_peak, __ATOMIC_RELAXED))
+        __atomic_store_n(&N.st.sockets_peak, live, __ATOMIC_RELAXED);
+    return 0;
 }
 
 static void
 slot_free(struct net_sock *s)
 {
-    s->live = 0;
+    unsigned word = s->slot / SOCK_CHUNK;
+    lkl_u64 bit = 1ull << (s->slot % SOCK_CHUNK);
+
+    __atomic_store_n(&s->live, 0, __ATOMIC_RELEASE);
+    N.free_slots[word] |= bit;
+    N.free_chunks |= 1ull << word;
+    N.bound_slots[word] &= ~bit;
+    if (N.bound_slots[word] == 0)
+        N.bound_chunks &= ~(1ull << word);
     s->guest_bound_len = s->native_bound_len = 0;
     ST_SUB(sockets_live, 1);
+}
+
+static void
+track_binding(const struct net_sock *s)
+{
+    unsigned word = s->slot / SOCK_CHUNK;
+
+    if (s->guest_bound_len == 0)
+        return;
+    N.bound_slots[word] |= 1ull << (s->slot % SOCK_CHUNK);
+    N.bound_chunks |= 1ull << word;
+}
+
+struct bound_iter {
+    lkl_u64 words, bits;
+    unsigned word;
+};
+
+static const struct net_sock *
+next_binding(struct bound_iter *it)
+{
+    unsigned bit;
+
+    if (it->bits == 0) {
+        if (it->words == 0)
+            return NULL;
+        it->word = __builtin_ctzll(it->words);
+        it->words &= it->words - 1;
+        it->bits = N.bound_slots[it->word];
+    }
+    bit = __builtin_ctzll(it->bits);
+    it->bits &= it->bits - 1;
+    return &N.chunks[it->word][bit];
+}
+
+static void
+free_chunks(void)
+{
+    unsigned i;
+
+    for (i = 0; i < SOCK_CHUNKS; i++)
+        if (N.chunks[i] != NULL)
+            OPS->mem_free(N.chunks[i]);
+}
+
+/* Count native admission failures separately from registry exhaustion. */
+static void
+note_fd_pressure(int error)
+{
+    if (error == 24 /* EMFILE */ || error == 23 /* ENFILE */)
+        ST_ADD(native_fd_full, 1);
 }
 
 /* readiness upcall: sockbuf lock held, never sleeps, never takes the lease */
@@ -217,16 +303,16 @@ static int
 net_upcall(void *so, void *arg, int waitflag)
 {
     struct lkl_host_socket_ready *ready = __atomic_load_n(&N.ready, __ATOMIC_ACQUIRE);
-    unsigned slot = (unsigned)((struct net_sock *)arg - N.socks);
-    unsigned word = slot / 64;
+    unsigned slot = ((struct net_sock *)arg)->slot;
+    unsigned word = slot / SOCK_CHUNK;
 
     (void)so;
     (void)waitflag;
     if (ready != NULL) {
-        __atomic_fetch_or(&ready->slots[word], 1ull << (slot % 64), __ATOMIC_RELAXED);
+        __atomic_fetch_or(&ready->slots[word], 1ull << (slot % SOCK_CHUNK), __ATOMIC_RELAXED);
         /* If a drain took the slot bit early, the new summary bit can be
          * empty. If it missed the slot, this OR schedules the next drain. */
-        if (__atomic_fetch_or(&ready->words, 1u << word, __ATOMIC_ACQ_REL) == 0) {
+        if (__atomic_fetch_or(&ready->words, 1ull << word, __ATOMIC_ACQ_REL) == 0) {
             ST_ADD(irq_raises, 1);
             lkl_host_irq_raise(__atomic_load_n(&N.src, __ATOMIC_RELAXED));
         }
@@ -360,12 +446,11 @@ same_native(const lkl_u8 *a, lkl_u32 al, const lkl_u8 *b, lkl_u32 bl)
 static void
 rewrite_dest(int type, const void *guest, lkl_u32 glen, lkl_u8 *fb, lkl_u32 *fblen)
 {
-    lkl_u32 i;
+    struct bound_iter it = { .words = N.bound_chunks };
+    const struct net_sock *c;
 
-    for (i = 0; i < SOCK_LIMIT; i++) {
-        struct net_sock *c = &N.socks[i];
-
-        if (c->live == 1 && c->type == type && c->native_bound_len != 0 && guest_match(c, guest, glen)) {
+    while ((c = next_binding(&it)) != NULL) {
+        if (c->type == type && c->native_bound_len != 0 && guest_match(c, guest, glen)) {
             copy(fb, c->native_bound, c->native_bound_len);
             *fblen = c->native_bound_len;
             if (fb[1] == FB_AF_INET) {
@@ -393,12 +478,11 @@ rewrite_dest(int type, const void *guest, lkl_u32 glen, lkl_u8 *fb, lkl_u32 *fbl
 static void
 rewrite_source(int type, const lkl_u8 *fb, lkl_u32 fblen, void *guest, lkl_u32 *glen)
 {
-    lkl_u32 i;
+    struct bound_iter it = { .words = N.bound_chunks };
+    const struct net_sock *c;
 
-    for (i = 0; i < SOCK_LIMIT; i++) {
-        struct net_sock *c = &N.socks[i];
-
-        if (c->live == 1 && c->type == type && c->guest_bound_len != 0 &&
+    while ((c = next_binding(&it)) != NULL) {
+        if (c->type == type &&
             same_native(c->native_bound, c->native_bound_len, fb, fblen)) {
             lkl_u32 n = c->guest_bound_len < *glen ? c->guest_bound_len : *glen;
 
@@ -478,8 +562,10 @@ op_create(struct lkl_host_socket_request *r)
                                                                            * every tier does (python's test_socket skips its SCTP tests; on 11.4 only the data path failed) */
         return -LX_EPROTONOSUPPORT;
     e = KI->kern_socket(td, fam, type | FB_SOCK_NONBLOCK, r->protocol);
-    if (e != 0)
+    if (e != 0) {
+        note_fd_pressure(e);
         return nerr(e);
+    }
     {
         int fd = (int)td_rv0(td);
 
@@ -494,10 +580,10 @@ op_create(struct lkl_host_socket_request *r)
             (void)KI->kern_setsockopt(td, fd, FB_IPPROTO_IPV6, FB_IPV6_V6ONLY, &off, UIOSEG_SYS, sizeof(off));
         }
 
-        s = slot_alloc(r->family, r->type, r->protocol, &r->result_handle);
-        if (s == NULL) {
+        e = slot_alloc(r->family, r->type, r->protocol, &r->result_handle, &s);
+        if (e != 0) {
             (void)KI->kern_close(td, fd);
-            return -LX_EMFILE;
+            return e;
         }
         e = attach(s, fd, NULL);
         if (e != 0) {
@@ -616,6 +702,7 @@ op_bind(struct net_sock *s, struct lkl_host_socket_request *r)
         s->guest_bound[2] = s->native_bound[2];
         s->guest_bound[3] = s->native_bound[3];
     }
+    track_binding(s);
     return 0;
 }
 
@@ -690,6 +777,8 @@ accept_native(struct net_sock *l, int *fd, void **fp)
     e = KI->kern_accept(td, l->fd, NULL, NULL, fp);
     if (e == 0)
         *fd = (int)td_rv0(td);
+    else
+        note_fd_pressure(e);
     return e;
 }
 
@@ -711,11 +800,11 @@ op_accept(struct net_sock *l, struct lkl_host_socket_request *r)
     }
     if (e != 0)
         return nerr(e);
-    s = slot_alloc(l->family, l->type, l->protocol, &r->result_handle);
-    if (s == NULL) {
+    e = slot_alloc(l->family, l->type, l->protocol, &r->result_handle, &s);
+    if (e != 0) {
         (void)KI->kern_close(td, fd);
         KI->fdrop(fp, td);
-        return -LX_EMFILE;
+        return e;
     }
     s->guest_bound_len = l->guest_bound_len;
     copy(s->guest_bound, l->guest_bound, l->guest_bound_len);
@@ -731,6 +820,7 @@ op_accept(struct net_sock *l, struct lkl_host_socket_request *r)
         KI->fdrop(fp, td);
         return nerr(e);
     }
+    track_binding(s);
     ST_ADD(accepted, 1);
     return 0;
 }
@@ -1470,11 +1560,12 @@ net_exec(int op, struct lkl_host_socket_request *r)
 static void
 close_all(void)
 {
-    lkl_u32 i;
+    unsigned i, j;
 
-    for (i = 0; i < SOCK_LIMIT; i++)
-        if (N.socks[i].live == 1)
-            (void)op_close(&N.socks[i]);
+    for (i = 0; i < SOCK_CHUNKS && N.chunks[i] != NULL; i++)
+        for (j = 0; j < SOCK_CHUNK; j++)
+            if (N.chunks[i][j].live == 1)
+                (void)op_close(&N.chunks[i][j]);
 }
 
 static struct net_call *
@@ -1644,11 +1735,10 @@ lkl_net_init(const struct lkl_boot_fwd *fwd, lkl_u32 nfwd, const lkl_u8 guest_ip
     zero(&N, sizeof(N));
     if (guest_ipv4 != NULL)
         copy(N.guest_ipv4, guest_ipv4, 4);
-    N.socks = OPS->mem_alloc(sizeof(struct net_sock) * SOCK_LIMIT);
+    N.free_chunks = ~0ull;
     N.dbuf = OPS->mem_alloc(DGRAM_BUF);
-    if (N.socks == NULL || N.dbuf == NULL)
+    if (N.dbuf == NULL)
         goto nomem;
-    zero(N.socks, sizeof(struct net_sock) * SOCK_LIMIT);
     N.nfwd = nfwd;
     if (nfwd != 0)
         copy(N.fwd, fwd, nfwd * sizeof(*fwd));
@@ -1673,7 +1763,6 @@ lkl_net_init(const struct lkl_boot_fwd *fwd, lkl_u32 nfwd, const lkl_u8 guest_ip
     return 0;
 nomem:
     if (N.qlock) lkl_host_hlock_free(N.qlock);
-    if (N.socks) OPS->mem_free(N.socks);
     if (N.dbuf) OPS->mem_free(N.dbuf);
     zero(&N, sizeof(N));
     return LKL_ENOMEM;
@@ -1735,7 +1824,7 @@ log_leak(lkl_u32 sockets, lkl_u32 upcalls)
 int
 lkl_net_fini(void)
 {
-    if (!__atomic_load_n(&N.up, __ATOMIC_ACQUIRE) && N.socks == NULL)
+    if (N.dbuf == NULL)
         return 0;
     if (__atomic_load_n(&N.inflight, __ATOMIC_SEQ_CST) != 0)
         return LKL_EBUSY;
@@ -1769,7 +1858,7 @@ lkl_net_fini(void)
     icmp_free();
 #endif
     lkl_host_hlock_free(N.qlock);
-    OPS->mem_free(N.socks);
+    free_chunks();
     OPS->mem_free(N.dbuf);
     zero(&N, sizeof(N));
     return 0;
@@ -1780,7 +1869,24 @@ lkl_net_stats(struct lkl_net_stats *out)
 {
 #define LD(f) out->f = __atomic_load_n(&N.st.f, __ATOMIC_RELAXED)      /* the lkl-net thread and the guest's calls update these concurrently */
     LD(created); LD(accepted); LD(closed); LD(sent_bytes); LD(received_bytes); LD(calls); LD(errors); LD(irq_raises); LD(sockets_live); LD(upcalls_armed);
+    LD(sockets_peak); LD(slots_full); LD(native_fd_full);
 #undef LD
+}
+
+void
+lkl_net_socket_line(void)
+{
+    lkl_u32 live, peak;
+    lkl_u64 slot_full, native_fd_full;
+
+    if (!__atomic_load_n(&N.up, __ATOMIC_ACQUIRE))
+        return;
+    live = __atomic_load_n(&N.st.sockets_live, __ATOMIC_RELAXED);
+    peak = __atomic_load_n(&N.st.sockets_peak, __ATOMIC_RELAXED);
+    slot_full = __atomic_load_n(&N.st.slots_full, __ATOMIC_RELAXED);
+    native_fd_full = __atomic_load_n(&N.st.native_fd_full, __ATOMIC_RELAXED);
+    lkl_printf("ps5: stats: host-sockets live=%u peak=%u limit=%u slot_full=%llu native_fd_full=%llu\n",
+        live, peak, (unsigned)SOCK_LIMIT, (unsigned long long)slot_full, (unsigned long long)native_fd_full);
 }
 
 static int
@@ -1804,27 +1910,35 @@ dump_put(char *b, int n, const char *key, lkl_u64 v)
 void
 lkl_net_dump(void)
 {
-    char b[384];
+    char b[640];                                 /* all fields at their maximum decimal widths */
+    struct lkl_host_socket_ready *ready;
     int n = 0;
-    lkl_u32 i, live = 0, listening = 0, connecting = 0, pend = 0, sticky = 0, shut = 0;
+    unsigned i, j;
+    lkl_u32 live = 0, listening = 0, connecting = 0, pend = 0, sticky = 0, shut = 0;
 
-    __atomic_add_fetch(&net_dump_refs, 1, __ATOMIC_SEQ_CST);   /* pin socks[] against lkl_net_fini (it frees them after clearing up) */
+    __atomic_add_fetch(&net_dump_refs, 1, __ATOMIC_SEQ_CST);   /* pin published chunks against lkl_net_fini */
     if (!__atomic_load_n(&N.up, __ATOMIC_SEQ_CST)) {
         __atomic_sub_fetch(&net_dump_refs, 1, __ATOMIC_SEQ_CST);
         lkl_host_wake(&net_dump_refs);
         return;
     }
-    for (i = 0; i < SOCK_LIMIT; i++) {
-        const struct net_sock *s = &N.socks[i];
+    for (i = 0; i < SOCK_CHUNKS; i++) {
+        const struct net_sock *chunk = __atomic_load_n(&N.chunks[i], __ATOMIC_ACQUIRE);
 
-        if (__atomic_load_n(&s->live, __ATOMIC_RELAXED) != 1)
-            continue;
-        live++;
-        listening += s->listening != 0;
-        connecting += s->connecting != 0;
-        pend += s->npend != 0;
-        sticky += s->sticky_err != 0;
-        shut += s->shut_wr != 0;
+        if (chunk == NULL)
+            break;
+        for (j = 0; j < SOCK_CHUNK; j++) {
+            const struct net_sock *s = &chunk[j];
+
+            if (__atomic_load_n(&s->live, __ATOMIC_ACQUIRE) != 1)
+                continue;
+            live++;
+            listening += s->listening != 0;
+            connecting += s->connecting != 0;
+            pend += s->npend != 0;
+            sticky += s->sticky_err != 0;
+            shut += s->shut_wr != 0;
+        }
     }
     n = dump_put(b, n, "{\"event\":\"core_net_dump\",\"raises\":", __atomic_load_n(&N.st.irq_raises, __ATOMIC_RELAXED));
     n = dump_put(b, n, ",\"irq_fn\":", __atomic_load_n(&N.dbg.irq_fn, __ATOMIC_RELAXED));
@@ -1843,6 +1957,12 @@ lkl_net_dump(void)
     n = dump_put(b, n, ",\"kick\":", __atomic_load_n(&N.kick, __ATOMIC_RELAXED));
     n = dump_put(b, n, ",\"calls\":", __atomic_load_n(&N.st.calls, __ATOMIC_RELAXED));
     n = dump_put(b, n, ",\"errors\":", __atomic_load_n(&N.st.errors, __ATOMIC_RELAXED));
+    n = dump_put(b, n, ",\"slots_peak\":", __atomic_load_n(&N.st.sockets_peak, __ATOMIC_RELAXED));
+    n = dump_put(b, n, ",\"slots_limit\":", SOCK_LIMIT);
+    n = dump_put(b, n, ",\"slots_full\":", __atomic_load_n(&N.st.slots_full, __ATOMIC_RELAXED));
+    n = dump_put(b, n, ",\"native_fd_full\":", __atomic_load_n(&N.st.native_fd_full, __ATOMIC_RELAXED));
+    ready = __atomic_load_n(&N.ready, __ATOMIC_ACQUIRE);
+    n = dump_put(b, n, ",\"ready_words\":", ready == NULL ? 0 : __atomic_load_n(&ready->words, __ATOMIC_RELAXED));
     b[n++] = '}';
     b[n++] = '\n';
     __atomic_sub_fetch(&net_dump_refs, 1, __ATOMIC_SEQ_CST);
@@ -1862,7 +1982,7 @@ net_test_abandon(void)
 #endif
     lkl_host_irq_src_free(N.src);
     lkl_host_hlock_free(N.qlock);
-    OPS->mem_free(N.socks);
+    free_chunks();
     OPS->mem_free(N.dbuf);
     zero(&N, sizeof(N));
 }

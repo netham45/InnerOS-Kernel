@@ -42,7 +42,9 @@ same table check (`0x5348c9 cmp rcx,0xa4`; `lea rdx,[rip-0x27d210]` at `0x534879
   the setters read it at every arm; 0 = route not installed = **refuse** (ring line, nothing stored). The app (`routes == 0`) patches no text, so its core arms nothing unless the payload routed it first.
 * `ps5_upcall_dispatch(so, rec, waitflag)` is what the kernel's `call r15` reaches through the thunk. It calls `rec->fn(so, rec->arg, waitflag)` and returns its value (the core returns 0 = SU_OK).
 
-### Records (static table, `PS5_FDNET_UPCALL_RECORDS` = 4096 x 32 bytes = 128 KiB bss, 2048 buffers armed at once; worst case of the core: net `SOCK_LIMIT` 1024 x 2 + bridge `CONN_MAX` 64 x 2 + `RELAY_MAX` 32 = 2208 arms; the shmmap table is also 4096 entries)
+### Records (static table, `PS5_FDNET_UPCALL_RECORDS` = 16,384 × 32 bytes = 512 KiB BSS)
+
+Worst case of the core: host sockets 4,096 × 2, bridge 64 × 2, relay 32, and ICMP 1 = 8,353 records. The host-socket registry grows in 64-slot chunks and stops at 4,096 or at the native descriptor limit, whichever comes first. `ps5: stats: host-sockets` captures live and peak occupancy plus separate counters for registry exhaustion and native `EMFILE`/`ENFILE`.
 `{fn, arg, so, gen:u32, which:u32}`. `gen` = lifetime << 2 | state, state 0 free, 1 armed, 3 being released.
 * **Claim**: lock-free, one compare-and-swap free -> armed, `so` still 0 (nobody can match it); **publish**: `fn`, `arg`, `which`, then a release store of `so`. Full table: `soupcall_set` unlocks, counts `upcall_full`, writes ONE ring line, stores nothing (an
   armed buffer being re-armed keeps its old arming).
@@ -88,7 +90,7 @@ Cases that wedged before (`session2-soupcall-wedge.md`) were direct blob functio
 ## Host test (what it proves, what it cannot)
 `tests/ps5_ad_fdnet_host.c`: the kernel side is modelled (`kernel_wake`: sockbuf mutex held, CFI range check of the slot, `ps5_upcall_dispatch(so, [sb+0x110], 1)`, return 1 clears the receive slot), the route is scripted (`ps5_cfi_thunk`).
 Checked: the slot holds the routed thunk and a record (never the caller's argument), flag last, lock words `so+0xf0` / `so+0x238`, handler called with the caller's argument, `waitflag` 1 and the mutex held, send/receive/listener forms, re-arm replaces,
-clear releases under the lock (live count already down at unlock), double clear, no route / thunk outside the table / invalid request refused with one ring line each and nothing stored (clear still works without the route), a full table (4096 records armed,
+clear releases under the lock (live count already down at unlock), double clear, no route / thunk outside the table / invalid request refused with one ring line each and nothing stored (clear still works without the route), a full table (16,384 records armed,
 one contiguous table of distinct 32-byte records) refuses the next arm with one ring line and one lock round trip, a freed record reused by another socket is never called through the old holder's pointer or a forged slot and is not released by the old
 holder's clear, pointers outside/between/past the table are never called (and, under AddressSanitizer, never read), a release between the dispatcher's reads and its generation re-check (test hook `ps5_upcall_test_hook`, `PS5_HOST_TEST` only) is detected,
 SU_ISCONNECTED from either buffer. `ps5_ad_fdnet_host.py` additionally builds the same run under ASan+UBSan and mutation-checks every rule (see the MUTANTS list: stale record, exhaustion, double clear, wrong argument stored, route not installed, ...).
@@ -98,6 +100,6 @@ Not host-testable: genuine SMP interleaving of claim/release (the compare-and-sw
 ## Open questions
 1. (Resolved) FINI refusal: `ps5_fini_main` checks `ps5_ad_fdnet_stats().upcall_live` before `ps5_cfi_remove_all`. A non-zero count returns EBUSY with `PS5_E_FINI_ROUTES`, detail `0x100 | min(live, 0xff)` (route-removal failures carry a count below 8, so the 0x100 bit tells them apart), the ring line `ps5: FINI: N socket upcalls still armed: routes kept`, nothing sealed and the routes still installed.
    Reason: removing the route restores the stock thunk, whose landing is the stripped d_read stub (int3), so a still-armed sockbuf's next wake would panic. The core clears every upcall before teardown completes, so this fires only on a core bug; a retry succeeds once the arming is cleared (`tests/ps5_shim_host.c`, `test_route_stage`).
-2. Table size 4096 covers the core's worst case (2208 arms, see Records). A full table would still refuse new arms only (the guest socket gets no readiness, one ring line each), never an older one.
+2. The 16,384 records cover the core's worst case (8,353 arms, see Records). A full table would still refuse new arms only (the guest socket gets no readiness, one ring line each), never an older one.
 3. Console precedent: the interface fixture `ps5/iface/families/function_socket.h:622-739` routes ITS thunk `0x2b76e8` straight to a module handler, stores `{thunk, state}` into a private datagram socket's receive sockbuf under the receive lock, sends one datagram, and clears with `0x534cc0(so, 1)` under that lock;
    ledger `10.60|kimports.soupcall_clear` = good (batch91, 40 checks, 2026-11-20): exactly one completed callback, `so` as expected, `nowait == 1`, callback/argument/flag zero after the clear. Not yet seen on the console: a landing that jumps to a dispatcher which then calls through a record (steps 1-7 above), and thunk `0x2b7b18` itself.

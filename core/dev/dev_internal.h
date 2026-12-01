@@ -248,7 +248,7 @@ struct dev_blk_backend {
     void *ctx;
 };
 
-#define DEV_BLK_WORKERS 4
+#define DEV_BLK_WORKERS 5               /* four bulk calls plus one reserved short-read worker */
 #define DEV_BLK_QUEUE_DEPTH 1024              /* ring entries; each indirect request uses one */
 #define DEV_BLK_WB_JOBS 128                    /* cached writes retained after their ring entries have been returned */
 #define DEV_BLK_WB_MAXREQ 65536u               /* the biggest write that is cached; bigger ones go through */

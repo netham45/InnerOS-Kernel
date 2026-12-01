@@ -524,14 +524,17 @@ struct lkl_ext_user_ldt_ops {
 int lkl_ext_user_register_ldt_ops(const struct lkl_ext_user_ldt_ops *ops);
 
 /*
- * Native user time on demand (CPU-time timers of natively running tasks).  A task that spins in user mode makes no entry, so the entry-time charge of its user time
- * (lkl_external_task_take_user_ns) never happens and no tick looks at it.  The core registers one op: `sample_user_time(owner, task)` notes the thread's
- * td_uticks delta of the task bound to host thread `owner` through lkl_external_task_note_user_ns() (the same baseline the entry path uses, advanced atomically:
- * a delta is noted exactly once whichever of the two runs).  Called with the CPU lease held from the LKL cputime poll, only for tasks that have an armed CPU-time
- * timer.  Registered with compiler atomics (lease-free, BOOT thread); NULL ops = the poll does nothing.
+ * Native CPU statistics: a task spinning off-lease never reaches the Linux
+ * tick or an entry-time charge. sample_user_time() notes its host statclock
+ * delta using the same atomic baseline as the entry path. SMP also samples
+ * host runnable state for Linux load average. The external task registry
+ * pins the native owner across both callbacks.
  */
 struct lkl_ext_user_cputime_ops {
 	void (*sample_user_time)(unsigned long owner, struct lkl_external_task *task);	/* owner = the bound lkl_thread_t (the FreeBSD thread) */
+#ifdef CONFIG_LKL_SMP
+	int (*owner_runnable)(unsigned long owner);
+#endif
 };
 int lkl_ext_user_register_cputime_ops(const struct lkl_ext_user_cputime_ops *ops);
 

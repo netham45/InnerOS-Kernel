@@ -80,7 +80,7 @@ The `ptrace-xstate` guest case stops a tracee at entry to an untimed real-time `
 
 Before the fix, a direct PS5 v0.1.49 `PTRACE_SYSCALL` reproducer stopped the tracee at that futex entry, observed `PTRACE_GETREGSET/NT_X86_XSTATE` fail with `ESRCH`, and then observed the resumed futex itself return `ESRCH` instead of sleeping until woken. The reproducer did not involve the futex fast path; the leak was in external-user ptrace state handling.
 
-The focused `bcb773e535` eight-CPU VM image with only the xstate error-scope fix passed `ptrace-xstate`, `errno-matrix` (digest `89db65933038d4ff`) and `waitv-robust`; the same C binary passed all three cases on native Linux. Both native Linux and the VM permit the remote regset request, so a post-fix PS5 guest run is still needed to exercise the PS5-specific `-ESRCH` branch. The earlier pre-fix PS5 reproducer above exercised that branch and failed as expected.
+The focused `bcb773e535` eight-CPU VM image with only the xstate error-scope fix passed `ptrace-xstate`, `errno-matrix` (digest `89db65933038d4ff`) and `waitv-robust`; the same C binary passed all three cases on native Linux. Both native Linux and the VM permit the remote regset request. On the patched PS5 v0.1.51, the same `ptrace-xstate` binary observed the PS5-specific `PTRACE_GETREGSET` error `ESRCH` (3) while the tracee's futex returned successfully after a wake (0). Steam was already running when checked: its main process and web helper remained alive beyond two minutes, with nine helpers running; the current manager capture contained no `futex unexpected` entries.
 
 ## Open risks
 

@@ -770,7 +770,7 @@ void init_IRQ(void)
 	for (i = 0; i < NR_IRQS; i++)
 		irq_set_chip_and_handler(i, &dummy_irq_chip, handle_simple_irq);
 
-	pr_info("lkl: irqs initialized\n");
+	pr_info("InnerOS: IRQs initialized\n");
 }
 
 void cpu_yield_to_irqs(void)

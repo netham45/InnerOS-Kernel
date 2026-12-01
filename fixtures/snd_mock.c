@@ -366,7 +366,7 @@ static int pa_connect_stream(void)
         goto fail;
     tsw_cmd(&t, PA_COMMAND_SET_CLIENT_NAME, tag = pa_next_tag++);
     tsw_pl_begin(&t);
-    tsw_pl_str(&t, "application.name", "LKL virtio-snd");
+    tsw_pl_str(&t, "application.name", "InnerOS Audio");
     tsw_pl_str(&t, "application.id", "org.lkl.virtio-snd");
     tsw_pl_end(&t);
     if (pa_send_cmd(&t) || pa_wait_reply(tag))
@@ -387,7 +387,7 @@ static int pa_connect_stream(void)
     tsw_bool(&t, 0);
     tsw_bool(&t, 0);
     tsw_pl_begin(&t);
-    tsw_pl_str(&t, "media.name", "LKL virtio-snd playback");
+    tsw_pl_str(&t, "media.name", "InnerOS Audio playback");
     tsw_pl_str(&t, "media.role", "music");
     tsw_pl_end(&t);
     tsw_bool(&t, 0); tsw_bool(&t, 0);

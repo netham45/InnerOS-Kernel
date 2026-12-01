@@ -101,7 +101,7 @@ in_answer(const struct in_dev *in, u8 select, u8 sub, u8 *out)
 {
     u32 n = 0, i;
     static const char *names[] = {
-        "LKL virtio keyboard", "LKL virtio tablet", "LKL virtio touchpad", "LKL virtio gamepad", "LKL virtio mouse"
+        "InnerOS Keyboard", "InnerOS Tablet", "InnerOS Touchpad", "InnerOS Controller", "InnerOS Mouse"
     };
 
     if (in->kind > LKL_INPUT_MOUSE)

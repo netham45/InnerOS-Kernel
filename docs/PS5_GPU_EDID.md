@@ -11,7 +11,7 @@ P-run evidence (`g26-hwgl13n-r4s4p-gravitymark-governor-9530.log`, `...-glmark2-
 - Feature bit 1 (`VIRTIO_GPU_F_EDID`) is offered when a scanout is configured (`lkl_gpu_cfg.scanout_w != 0`) and `gpu_edid_enable` is set.
 - `GET_EDID` (0x010a, `{hdr, scanout, padding}`) -> `OK_EDID` (0x1104, `{hdr, size = 128, padding, edid[1024]}`): scanout 0 only (any other: ERR_INVALID_PARAMETER; a short request too); with no scanout or the feature off: ERR_UNSPEC as before.
 - The EDID (`gpu_edid_build(out, w, h)`, a pure function of the scanout's CURRENT mode `cfg_w x cfg_h`):
-  - EDID 1.4, digital 8 bpc, manufacturer `LKL`, monitor name `LKL Display`, sRGB, physical size 600 mm wide (aspect from the mode: the guest's DPI stays about 90-120 at 1080p..4K);
+  - EDID 1.4, digital 8 bpc, existing manufacturer ID `LKL`, monitor name `InnerOS Panel` (the EDID field holds 13 characters), sRGB, physical size 600 mm wide (aspect from the mode: the guest's DPI stays about 90-120 at 1080p..4K);
   - detailed timing 1 = the preferred mode at 60 Hz with CVT reduced-blanking timings (1920x1080: 138.5 MHz, 2080x1111; 3840x2160: 533 MHz, the 16-bit 10 kHz pixel-clock field allows up to 655 MHz);
   - detailed timing 2 = the next standard mode strictly below it (1920x1080, 1280x720, 1024x768, 800x600) or a dummy descriptor;
   - range limits 24-75 Hz, 20-160 kHz, max clock 660 MHz, default GTF, EDID byte 24 bit 0 (continuous frequency) set: Linux's `drm_add_edid_modes` then adds every DMT / GTF mode inside the range, so the guest lists all the standard modes up to the native one (4K, 1440p, 1080p, 1600x900, 1280x720 ...), the native one `+preferred`;

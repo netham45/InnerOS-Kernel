@@ -6,6 +6,7 @@
 #include "ps5_cfi.h"
 #include "lkl_kimports.h"
 #include "lkl_keep.h"
+#include "uapi/asm/host_ops.h"
 
 extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
 
@@ -509,6 +510,7 @@ struct upc_rec {
 #define UPC_STATE(g)   ((g) & 3u)
 _Static_assert(sizeof(struct upc_rec) == 32, "upcall record");
 _Static_assert((PS5_FDNET_UPCALL_RECORDS & (PS5_FDNET_UPCALL_RECORDS - 1)) == 0, "upcall record count is a power of two");
+_Static_assert(PS5_FDNET_UPCALL_RECORDS >= LKL_HOST_SOCKET_SLOTS * 2 + 64 * 2 + 32 + 1, "room for host, bridge, relay and ICMP upcalls");
 static struct upc_rec upc[PS5_FDNET_UPCALL_RECORDS] __attribute__((aligned(32)));
 static ps5_u32 upc_hint;                /* where the next claim starts looking */
 #ifdef PS5_HOST_TEST

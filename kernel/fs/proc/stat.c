@@ -16,6 +16,9 @@
 #include <linux/tick.h>
 #include <asm/vcpu.h>
 
+#ifdef CONFIG_LKL_SMP
+#include <asm/cpu.h>
+#endif
 #ifndef arch_irq_stat_cpu
 #define arch_irq_stat_cpu(cpu) 0
 #endif
@@ -35,6 +38,14 @@ u64 get_idle_time(struct kernel_cpustat *kcs, int cpu)
 {
 	u64 idle, idle_usecs = -1ULL;
 
+	/*
+	 * In LKL SMP the carrier retains the tick while its native thread
+	 * naps. Use the tick-based idle counter, which also covers the
+	 * swapper's missed ticks when it stops the tick in NO_HZ idle.
+	 */
+	if (IS_ENABLED(CONFIG_LKL_SMP))
+		return kcs->cpustat[CPUTIME_IDLE];
+
 	if (cpu_online(cpu))
 		idle_usecs = get_cpu_idle_time_us(cpu, NULL);
 
@@ -50,6 +61,9 @@ u64 get_idle_time(struct kernel_cpustat *kcs, int cpu)
 static u64 get_iowait_time(struct kernel_cpustat *kcs, int cpu)
 {
 	u64 iowait, iowait_usecs = -1ULL;
+
+	if (IS_ENABLED(CONFIG_LKL_SMP))
+		return kcs->cpustat[CPUTIME_IOWAIT];
 
 	if (cpu_online(cpu))
 		iowait_usecs = get_cpu_iowait_time_us(cpu, NULL);
@@ -98,6 +112,10 @@ static int show_stat(struct seq_file *p, void *v)
 	unsigned int per_softirq_sums[NR_SOFTIRQS] = {0};
 	struct timespec64 boottime;
 
+#ifdef CONFIG_LKL_SMP
+	lkl_cputime_sync_native();
+#endif
+
 	user = nice = system = idle = iowait =
 		irq = softirq = steal = 0;
 	guest = guest_nice = 0;
@@ -134,16 +152,27 @@ static int show_stat(struct seq_file *p, void *v)
 	sum += arch_irq_stat();
 
 	/*
-	 * LKL: the guest's one real kcpustat has no idle accounting that matches the N CPUs it reports (NO_HZ_IDLE stops the tick while the one CPU is idle, so idle time is not
-	 * ticked, and the lease holder is never "idle" in the statclock sense): the aggregate showed idle ~ 0 and htop drew every virtual CPU at 100 %.  The reported capacity is
-	 * N CPUs x the time since boot; whatever the busy classes (user, nice, system, irq, softirq, steal) and iowait do not use is idle.  Never less than the idle the kernel counted.
+	 * Off-lease native user threads run on the reported host CPUs even
+	 * while Linux's CPU tokens are idle. They are accounted separately,
+	 * so don't report overlapping native execution as spare capacity.
+	 * UP has only one token and projects its idle count onto N host CPUs.
 	 */
 	{
-		const u64 capacity = ktime_get_boottime_ns() * lkl_vcpu_count();
-		const u64 used = user + nice + system + irq + softirq + steal + iowait;
+		const u64 uptime = ktime_get_boottime_ns();
+		const unsigned int cpus = lkl_vcpu_count();
+		const u64 capacity = uptime * cpus;
+		const u64 busy = user + nice + system + irq + softirq + steal;
+		const u64 available = capacity - min(capacity, busy);
 
-		if (capacity > used && capacity - used > idle)
-			idle = capacity - used;
+		if (IS_ENABLED(CONFIG_LKL_SMP)) {
+			/* Capacity for native threads with no matching Linux token. */
+			u64 unrepresented = uptime * (cpus - num_possible_cpus());
+
+			iowait = min(iowait, available);
+			idle = min(idle + unrepresented, available - iowait);
+		} else if (available > iowait) {
+			idle = max(idle, available - iowait);
+		}
 	}
 
 	seq_put_decimal_ull(p, "cpu  ", nsec_to_clock_t(user));
@@ -159,8 +188,8 @@ static int show_stat(struct seq_file *p, void *v)
 	seq_putc(p, '\n');
 
 	/*
-	 * LKL: the guest has one real kcpustat (slot 0); the "cpu" line above is its total.  Report it as lkl_vcpu_count() CPUs,
-	 * the aggregate split evenly (remainder to cpu0), so the per-CPU lines sum to the aggregate line exactly.
+	 * Native user time has no per-Linux-CPU placement. Keep the reported
+	 * host CPU lines balanced (remainder to cpu0) against the aggregate.
 	 */
 	for (i = 0; i < lkl_vcpu_count(); i++) {
 		seq_printf(p, "cpu%d", i);

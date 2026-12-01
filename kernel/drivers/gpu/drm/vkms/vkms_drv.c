@@ -239,7 +239,7 @@ out_unregister:
 /* LKL L5: VKMS is the in-LKL oracle (a second KMS card).  Desktop profiles boot with vkms.disable=1 so that display managers and compositors only ever see the virtio-gpu card. */
 static bool vkms_disable;
 module_param_named(disable, vkms_disable, bool, 0444);
-MODULE_PARM_DESC(disable, "Do not create the VKMS device (LKL desktop profiles)");
+MODULE_PARM_DESC(disable, "Do not create the VKMS device (InnerOS desktop profiles)");
 
 static int __init vkms_init(void)
 {

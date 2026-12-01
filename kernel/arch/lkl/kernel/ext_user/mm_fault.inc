@@ -530,6 +530,16 @@ static int lkl_kernel_lookup_quartet(struct mm_struct *mm,
 				error = -ERANGE;
 				break;
 			}
+			/* vm_insert_pages() marks its VMA MIXEDMAP. Only its
+			 * refcounted normal pages may use a direct owner; a
+			 * special PFN must not bypass the rehome refusal. VM_IO
+			 * window mappings retain their existing window path. */
+			if ((vma->vm_flags & VM_MIXEDMAP) &&
+			    !(vma->vm_flags & VM_IO) &&
+			    !vm_normal_page(vma, slot, pte)) {
+				error = -EOPNOTSUPP;
+				break;
+			}
 			pages[i] = pte_page(pte);
 			get_page(pages[i]);
 		}

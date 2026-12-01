@@ -179,8 +179,11 @@ void lkl_quartet_refusal_get(long out[6])
 		out[i] = atomic_long_read(&lkl_quartet_refusal[i]);
 }
 
-/* A rehome refused while scanning the granule (before any copy or migration): 6 = the vma is PFNMAP/MIXEDMAP/IO/HUGETLB/uffd (flags = vm_flags: a DRM GEM dumb-buffer mapping is VM_MIXEDMAP with special
- * PTEs, which can neither be copied nor migrated), 7 = a present PTE without a normal page, 8 = DMA-pinned page.  Read out as `recolour_refused why N slot S pfn P ... flags F`. */
+/* A rehome refused while scanning the granule (before any copy or migration):
+ * 6 = PFNMAP/IO/HUGETLB/uffd, or a non-direct MIXEDMAP (its pages belong
+ * to the mapping owner and cannot be rehomed); 7 = a present PTE without a
+ * normal page (including a special MIXEDMAP PFN); 8 = DMA-pinned page.
+ * Read out as `recolour_refused why N slot S pfn P ... flags F`. */
 static void lkl_quartet_note_scan(long why, unsigned int slot, unsigned long pfn, unsigned long vm_flags)
 {
 	atomic_long_set(&lkl_quartet_refusal[0], why);
@@ -676,7 +679,7 @@ int lkl_quartet_rehome(struct mm_struct *mm, unsigned long address)
 	spinlock_t *ptl;
 	unsigned long owner = 0;
 	unsigned int i, present = 0;
-	bool direct = true, invalidating = false, shared = false;
+	bool direct = true, invalidating = false, shared = false, mixed = false;
 	int error;
 
 	if (!lkl_ext_user_mm_managed(mm))
@@ -746,19 +749,21 @@ rescan:
 			direct = false;
 
 		vma = vma_lookup(mm, slot);
-		if (!vma || (vma->vm_flags & (VM_PFNMAP | VM_MIXEDMAP |
-			VM_IO | VM_HUGETLB)) || userfaultfd_armed(vma)) {
+		if (!vma || (vma->vm_flags & (VM_PFNMAP | VM_IO |
+			VM_HUGETLB)) || userfaultfd_armed(vma)) {
 			lkl_quartet_note_scan(6, i, pfn, vma ? vma->vm_flags : 0);
 			error = -EOPNOTSUPP;
 			goto scan_fail;
 		}
+		mixed |= !!(vma->vm_flags & VM_MIXEDMAP);
 		slots[i].vma = vma;
 		if (vma->vm_flags & (VM_SHARED | VM_MAYSHARE)) {
 			shared = true;
 			slots[i].shared = true;
 		}
 		page = vm_normal_page(vma, slot, entry);
-		if (!page && !is_zero_pfn(pfn)) {
+		if (!page && ((vma->vm_flags & VM_MIXEDMAP) ||
+			      !is_zero_pfn(pfn))) {
 			lkl_quartet_note_scan(7, i, pfn, vma->vm_flags);
 			error = -EOPNOTSUPP;
 			goto scan_fail;
@@ -776,6 +781,14 @@ rescan:
 	pte_unmap_unlock(ptep, ptl);
 	if (!present || direct) {
 		error = 0;
+		goto release_sources;
+	}
+	/* A refcounted MIXEDMAP page is safe to project if the entire
+	 * granule is already direct, but must never be migrated or copied:
+	 * its owning subsystem, not the VMA, controls its lifetime. */
+	if (mixed) {
+		lkl_quartet_note_scan(6, 0, owner, VM_MIXEDMAP);
+		error = -EOPNOTSUPP;
 		goto release_sources;
 	}
 #ifdef CONFIG_LKL_EXT_USER_THP

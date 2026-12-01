@@ -389,7 +389,7 @@ static void test_stream_basic(void)
     si = srv_info(0);
     CHECK(si.version == 35 && si.cookie_zero && si.created && si.bad_frames == 0 && si.violations == 0);
     CHECK(si.tlength == DEF_BUFFER / 2 && si.maxlength == DEF_BUFFER && si.minreq == DEF_PERIOD && si.prebuf == DEF_BUFFER / 2 && !si.corked);
-    CHECK(strcmp(si.app_name, "LKL virtio-snd") == 0 && strcmp(si.media_name, "LKL virtio-snd playback") == 0);
+    CHECK(strcmp(si.app_name, "InnerOS Audio") == 0 && strcmp(si.media_name, "InnerOS Audio playback") == 0);
     CHECK(si.granted == DEF_BUFFER / 2);                                                  /* the initial REQUEST credit */
     st = gs();
     CHECK(st.pa_connects == 1 && st.pa_streams_created == 1 && st.streams_live == 1 && st.prepares == 1 && st.set_params == 1 && st.native_fds == 3);

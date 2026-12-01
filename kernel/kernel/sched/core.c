@@ -5622,8 +5622,13 @@ unsigned int nr_running(void)
 {
 	unsigned int i, sum = 0;
 
-	for_each_online_cpu(i)
+	for_each_online_cpu(i) {
+#ifdef CONFIG_LKL_SMP
+		sum += lkl_sched_nr_running(i);
+#else
 		sum += cpu_rq(i)->nr_running;
+#endif
+	}
 
 	return sum;
 }
@@ -5687,6 +5692,31 @@ static void lkl_sched_thaw_exec(struct rq *rq, struct task_struct *p)
 		update_rq_clock(rq);
 		p->se.exec_start = rq_clock_task(rq);
 	}
+}
+
+/* The carrier stays rq->curr while its native thread is asleep. */
+void lkl_sched_carrier_sleep(void)
+{
+	struct rq *rq = this_rq();
+	struct rq_flags rf;
+	struct task_struct *p = current;
+
+	rq_lock_irqsave(rq, &rf);
+	update_rq_clock(rq);
+	p->sched_class->update_curr(rq);
+	p->se.exec_start = LKL_PARKED_EXEC_START;
+	rq_unlock_irqrestore(rq, &rf);
+}
+
+void lkl_sched_carrier_wake(void)
+{
+	struct task_struct *p = current;
+	struct rq *rq = this_rq();
+	struct rq_flags rf;
+
+	rq_lock_irqsave(rq, &rf);
+	lkl_sched_thaw_exec(rq, p);
+	rq_unlock_irqrestore(rq, &rf);
 }
 
 void lkl_sched_park(struct task_struct *p)
@@ -5757,7 +5787,14 @@ bool lkl_sched_needs_pass(void)
 		READ_ONCE(rq->nr_running) > idle + queued;
 }
 
-/* Neither the token lock nor a token owner pins a remote runqueue. */
+/* A remote observer can race enqueue/dequeue, so avoid unsigned underflow. */
+unsigned int lkl_sched_nr_running(int cpu)
+{
+	int running = READ_ONCE(cpu_rq(cpu)->nr_running);
+
+	return max(running - READ_ONCE(lkl_idle_host_queued[cpu]), 0);
+}
+
 bool lkl_sched_rq_busy(int cpu)
 {
 	return READ_ONCE(cpu_rq(cpu)->nr_running) >
@@ -7265,11 +7302,14 @@ static void __sched notrace __schedule(int sched_mode)
 			WRITE_ONCE(prev->__state, TASK_RUNNING);
 		} else {
 			int flags = DEQUEUE_NOCLOCK;
-
 			prev->sched_contributes_to_load =
 				(prev_state & TASK_UNINTERRUPTIBLE) &&
-				!(prev_state & TASK_NOLOAD) &&
-				!(prev_state & TASK_FROZEN);
+				!(prev_state & (TASK_NOLOAD | TASK_FROZEN));
+#ifdef CONFIG_LKL_SMP
+			/* A host jump yields the token without blocking. */
+			if (test_tsk_thread_flag(prev, TIF_SCHED_JB))
+				prev->sched_contributes_to_load = false;
+#endif
 
 			if (unlikely(is_special_task_state(prev_state)))
 				flags |= DEQUEUE_SPECIAL;

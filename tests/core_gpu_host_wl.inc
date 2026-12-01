@@ -1056,7 +1056,7 @@ static void test_wl_basic(void)
     CHECK(wm_get(WMK_REGISTRY, 0, 3, &r) && r.a[0] == 4 && r.a[1] == 5 && !strcmp(r.str, "wl_seat"));
     CHECK(wm_get(WMK_REGISTRY, 0, 4, &r) && r.a[0] == 5 && r.a[1] == 3 && !strcmp(r.str, "wl_output"));
     CHECK(wm_count(WMK_COMPOSITOR, 0) == 1 && wm_count(WMK_WMBASE, 2) == 1 && wm_count(WMK_XDG, 1) == 1);
-    CHECK(wm_get(WMK_TOPLEVEL, 2, 0, &r) && !strcmp(r.str, "LKL"));
+    CHECK(wm_get(WMK_TOPLEVEL, 2, 0, &r) && !strcmp(r.str, "InnerOS Display"));
     CHECK(wm_get(WMK_TOPLEVEL, 3, 0, &r) && !strcmp(r.str, "org.lkl.display"));
     CHECK(wm_get(WMK_TOPLEVEL, 11, 0, &r) && r.a[0] == 0);                         /* set_fullscreen(NULL) */
     CHECK(wm_count(WMK_SURFACE, 6) == 1);                                          /* the first commit, no buffer */
@@ -1342,7 +1342,7 @@ static void input_query(u32 kind, u8 select, u8 sub, u8 want_size, const u8 *wan
 static void test_input_configs(void)
 {
     static const char *const names[] = {
-        "LKL virtio keyboard", "LKL virtio tablet", "LKL virtio touchpad", "LKL virtio gamepad", "LKL virtio mouse"
+        "InnerOS Keyboard", "InnerOS Tablet", "InnerOS Touchpad", "InnerOS Controller", "InnerOS Mouse"
     };
     static const u16 pad_keys[] = { 0x110, 0x14a, 0x145, 0x14d };
     static const u16 game_keys[] = {

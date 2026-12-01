@@ -330,26 +330,26 @@ void __init time_init(void)
 
 	if (!lkl_ops->timer_alloc || !lkl_ops->timer_free ||
 	    !lkl_ops->timer_set_oneshot || !lkl_ops->time) {
-		pr_err("lkl: no time or timer support provided by host\n");
+		pr_err("InnerOS: no time or timer support provided by host\n");
 		return;
 	}
 	ret = lkl_vdso_time_init();
 	if (!ret)
 		clocksource.vdso_clock_mode = VDSO_CLOCKMODE_LKL_TSC;
 	else
-		pr_warn("lkl: external vDSO clock unavailable: %d\n", ret);
+		pr_warn("InnerOS: external vDSO clock unavailable: %d\n", ret);
 
 #ifndef CONFIG_LKL_SMP
 	timer_irq = lkl_get_free_irq("timer");
 	ret = request_irq(timer_irq, timer_irq_handler, timer_irq_flags,
 			  "timer", &clockevent);
 	if (ret)
-		pr_err("lkl: failed to request timer irq %u\n", timer_irq);
+		pr_err("InnerOS: failed to request timer IRQ %u\n", timer_irq);
 #endif
 
 	ret = clocksource_register_khz(&clocksource, 1000000);
 	if (ret)
-		pr_err("lkl: unable to register clocksource\n");
+		pr_err("InnerOS: unable to register clocksource\n");
 
 #ifdef CONFIG_LKL_SMP
 	lkl_clockevent_init_cpu(0);
@@ -360,6 +360,6 @@ void __init time_init(void)
 	WRITE_ONCE(clock_origin_ns, 0);
 	boot_time = lkl_ops->time();
 #ifndef CONFIG_LKL_SMP
-	pr_info("lkl: time and timers initialized (irq%d)\n", timer_irq);
+	pr_info("InnerOS: time and timers initialized (IRQ %d)\n", timer_irq);
 #endif
 }

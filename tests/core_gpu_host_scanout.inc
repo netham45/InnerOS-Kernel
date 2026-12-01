@@ -714,7 +714,7 @@ static int edid_ok(const u8 *e, u32 w, u32 h)
         sum += e[i];
     return (sum & 255u) == 0 && e[0] == 0 && e[1] == 0xff && e[7] == 0 && e[18] == 1 && e[19] == 4 &&
            (u32)(e[56] | (e[58] >> 4) << 8) == w && (u32)(e[59] | (e[61] >> 4) << 8) == h &&      /* the first detailed timing = the preferred mode */
-           (e[24] & 2u) != 0 && e[108 + 3] == 0xfc && memcmp(&e[108 + 5], "LKL Display", 11) == 0;
+           (e[24] & 2u) != 0 && e[108 + 3] == 0xfc && memcmp(&e[108 + 5], "InnerOS Panel", 13) == 0;
 }
 
 static void test_edid(void)

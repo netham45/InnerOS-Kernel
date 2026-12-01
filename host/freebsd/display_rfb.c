@@ -758,7 +758,7 @@ rfb_server_start(int ctl_number, uint32_t scanout_id, unsigned int port, uint32_
     atomic_store_explicit(&server->client_fd, -1, memory_order_relaxed);
     server->ctl_number = ctl_number;
     server->scanout_id = scanout_id;
-    (void)snprintf(server->name, sizeof(server->name), "LKL VKMS scanout");
+    (void)snprintf(server->name, sizeof(server->name), "InnerOS Display");
     if ((status = pthread_mutex_init(&server->mutex, NULL)) != 0)
         goto fail;
     if ((status = allocate_frames(server, width, height, stride)) != 0)

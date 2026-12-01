@@ -987,6 +987,7 @@ void lkl_cpu_idle_release(int nr)
 			lkl_cpu_flush_idle_wakes(nr);
 		if (need_resched() || lkl_sched_needs_pass())
 			return;
+		lkl_sched_carrier_sleep();
 	}
 	lkl_cpu_acct_hold_end(cpu);
 	lkl_thread_token_leave();
@@ -1025,6 +1026,7 @@ void lkl_cpu_idle_release(int nr)
 		lkl_ops->mutex_unlock(cpu_lock);
 		__sync_fetch_and_sub(&cpu_shutdown_gate, 1);
 		lkl_cpu_enter(cpu);
+		lkl_sched_carrier_wake();
 		return;
 	}
 }

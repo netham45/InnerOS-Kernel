@@ -92,10 +92,12 @@ struct lkl_et_ldt_ops {                         /* struct lkl_ext_user_ldt_ops *
 };
 int  lkl_ext_user_register_ldt_ops(const struct lkl_et_ldt_ops *ops);
 
-/* Native user time on demand (kernel/arch/lkl/include/asm/ext_user.h struct lkl_ext_user_cputime_ops): the LKL cputime poll calls sample_user_time(owner, task) with the CPU lease
- * held for a task that has an armed CPU-time timer and runs natively; the core notes that thread's td_uticks delta (lkl_vec_sample_user_time). */
+/* Linux samples native user ticks for CPU-time timers and CPU statistics. */
 struct lkl_et_cputime_ops {
     void (*sample_user_time)(unsigned long owner, void *task);
+#ifdef LKL_SMP
+    int (*owner_runnable)(unsigned long owner);
+#endif
 };
 int  lkl_ext_user_register_cputime_ops(const struct lkl_et_cputime_ops *ops);
 

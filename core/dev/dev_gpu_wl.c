@@ -588,7 +588,7 @@ wl_setup(struct gpu_dev *g, struct wl_pres *w)
     tx_put(t, w->id_toplevel);
     tx_end(t);
     tx_begin(t, w->id_toplevel, XTL_SET_TITLE);
-    tx_str(t, "LKL");
+    tx_str(t, "InnerOS Display");
     tx_end(t);
     tx_begin(t, w->id_toplevel, XTL_SET_APP_ID);
     tx_str(t, "org.lkl.display");

@@ -567,7 +567,7 @@ static void host_cork_timer(struct work_struct *work)
 
 static irqreturn_t host_socket_interrupt(int irq, void *opaque)
 {
-	unsigned int words = xchg(&host_ready_map.words, 0);
+	u64 words = xchg(&host_ready_map.words, 0);
 	unsigned long flags;
 
 	if (!words)
@@ -579,7 +579,7 @@ static irqreturn_t host_socket_interrupt(int irq, void *opaque)
 	 */
 	spin_lock_irqsave(&host_sockets_lock, flags);
 	while (words) {
-		unsigned int word = __ffs(words);
+		unsigned int word = __ffs64(words);
 		u64 slots = xchg(&host_ready_map.slots[word], 0);
 
 		words &= words - 1;

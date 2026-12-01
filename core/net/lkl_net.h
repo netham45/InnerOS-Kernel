@@ -53,11 +53,15 @@ struct lkl_net_stats {
     lkl_u64 irq_raises;                 /* upcalls that raised the irq source */
     lkl_u32 sockets_live;
     lkl_u32 upcalls_armed;              /* soupcall_set minus soupcall_clear (LIFECYCLE nupcall) */
+    lkl_u32 sockets_peak;
+    lkl_u64 slots_full, native_fd_full; /* registry exhaustion vs native socket/accept EMFILE or ENFILE */
 };
 void lkl_net_stats(struct lkl_net_stats *out);
 
 /* One ring line of bridge counters (irq raise -> lkl-irq -> trigger chain, per-slot flag census) for stall diagnosis; no Linux call. */
 void lkl_net_dump(void);
+/* Periodic PS5 occupancy and admission failure counters, without a slot walk. */
+void lkl_net_socket_line(void);
 
 /*
  * ICMP echo proxy (LKL_TARGET_NET_ICMP, default off; core/net/net_icmp.inc).  The guest's NIC (core/dev/dev_net.c) hands the ICMP echo requests its virtual router does not answer itself to

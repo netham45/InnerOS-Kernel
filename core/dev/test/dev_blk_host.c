@@ -274,6 +274,7 @@ static _Atomic int g_ev_n_write, g_ev_n_fsync;
 static _Atomic int g_write_delay_us;
 static _Atomic int g_write_delay_all_us;                /* every write sleeps this long (concurrency tests) */
 static _Atomic long g_write_gate_off, g_read_gate_off;     /* hold a host call at this offset; -2 holds all, -1 disables */
+static _Atomic int g_read_gate_min_bytes;                /* optional: block only bulk host reads */
 static _Atomic int g_log_events;
 static pthread_mutex_t g_inj_m = PTHREAD_MUTEX_INITIALIZER;
 
@@ -327,6 +328,8 @@ static int mock_io(void *td, int fd, struct mock_uio *u, off_t off, int is_write
     for (int i = 0; i < 3000; i++) {
         long gate = atomic_load(is_write ? &g_write_gate_off : &g_read_gate_off);
 
+        if (!is_write && u->uio_resid < atomic_load(&g_read_gate_min_bytes))
+            break;
         if (gate != off && gate != -2)
             break;
         usleep(1000);
@@ -667,7 +670,7 @@ static void t_negotiate_and_config(void)
     CHECK(f & (1u << 9));                                   /* FLUSH offered */
     CHECK(!(f & (1u << 5)));                                /* RO not offered */
     struct lkl_dev_stats st; lkl_dev_stats(&st);
-    CHECK_EQ(st.ndevices, 1); CHECK_EQ(st.nworkers, 4); CHECK_EQ(st.nirq_src, 1);
+    CHECK_EQ(st.ndevices, 1); CHECK_EQ(st.nworkers, 5); CHECK_EQ(st.nirq_src, 1);
     CHECK_EQ(g_finstall_count, 1);
     CHECK_EQ(g_install_wrong_td, 0);                        /* installed by a worker with td == curthread, never the BOOT caller's thread */
     CHECK_EQ(g_fdrop_count, 1);                             /* controller's fget reference dropped after install */
@@ -822,6 +825,86 @@ static void t_read_bypasses_queued_writes(void)
     CHECK(drv_wait_used(&d, 0, WRITES + 1, 5000));
     for (unsigned i = 0; i < WRITES; i++)
         CHECK_EQ(*writes[i].status, 0);
+    end();
+}
+
+/* Four blocked bulk host calls retain the old sequential-read parallelism;
+ * the fifth worker serves a 72 KiB executable refault before any bulk call returns. */
+static void t_bulk_read_budget_preserves_refault(void)
+{
+    enum { BIG = 1 << 20, SMALL = 72 << 10, BULK = 4 };
+    struct drv d;
+    struct blkreq bulk[BULK], refault;
+    uint32_t big = BIG, small = SMALL;
+    void *data, *page;
+    const size_t capacity = BULK * BIG + SMALL;
+
+    CHECK_EQ(begin_queues(LKL_BOOT_F_DISK_SWAP, capacity, capacity, &d, 1), 0);
+    data = arena_alloc(BIG);
+    page = arena_alloc(SMALL);
+    atomic_store(&g_read_gate_min_bytes, BIG);
+    atomic_store(&g_read_gate_off, -2);
+    for (int i = 0; i < BULK; i++)
+        bulk[i] = blk_submit(&d, 0, i * (BIG / 512), 1, &data, &big, 1);
+    drv_notify(&d, 0);
+    long until = now_ms() + 1000;
+    while (g_read_calls < BULK && now_ms() < until)
+        usleep(1000);
+    CHECK_EQ(g_read_calls, BULK);
+    refault = blk_submit(&d, 0, BULK * (BIG / 512), 1, &page, &small, 1);
+    drv_notify(&d, 0);
+    CHECK(drv_wait_used(&d, 0, 1, 1000));
+    CHECK_EQ(*refault.status, 0);
+    CHECK_EQ(((unsigned char *)page)[0], pat(BULK * BIG));
+    CHECK_EQ(g_read_calls, BULK + 1);
+    atomic_store(&g_read_gate_off, -1);
+    CHECK(drv_wait_used(&d, 0, BULK + 1, 5000));
+    for (int i = 0; i < BULK; i++)
+        CHECK_EQ(*bulk[i].status, 0);
+    atomic_store(&g_read_gate_min_bytes, 0);
+    end();
+}
+
+/* Two 8 MiB reads consume the 16 MiB host budget; a third waits even though
+ * two bulk workers are free, while the short-read lane remains available. */
+static void t_bulk_read_bytes_are_bounded(void)
+{
+    enum { UNIT = 1 << 20, PARTS = 8, BIG = UNIT * PARTS, BULK = 4, SMALL = 72 << 10 };
+    struct drv d;
+    struct blkreq bulk[BULK], refault;
+    uint32_t lengths[PARTS], small = SMALL;
+    void *parts[PARTS], *page;
+    const size_t capacity = BULK * BIG + SMALL;
+
+    CHECK_EQ(begin_queues(LKL_BOOT_F_DISK_SWAP, capacity, capacity, &d, 1), 0);
+    void *span = arena_alloc(UNIT);
+    page = arena_alloc(SMALL);
+    for (int i = 0; i < PARTS; i++) {
+        parts[i] = span;
+        lengths[i] = UNIT;
+    }
+    atomic_store(&g_read_gate_min_bytes, BIG);
+    atomic_store(&g_read_gate_off, -2);
+    for (int i = 0; i < BULK; i++)
+        bulk[i] = blk_submit(&d, 0, i * (BIG / 512), PARTS, parts, lengths, 1);
+    drv_notify(&d, 0);
+    long until = now_ms() + 1000;
+    while (g_read_calls < 2 && now_ms() < until)
+        usleep(1000);
+    CHECK_EQ(g_read_calls, 2);
+    usleep(20000);
+    CHECK_EQ(g_read_calls, 2);
+    CHECK_EQ(__atomic_load_n(&d.q[0].used->idx, __ATOMIC_ACQUIRE), 0);
+    refault = blk_submit(&d, 0, BULK * (BIG / 512), 1, &page, &small, 1);
+    drv_notify(&d, 0);
+    CHECK(drv_wait_used(&d, 0, 1, 1000));
+    CHECK_EQ(*refault.status, 0);
+    CHECK_EQ(((unsigned char *)page)[0], pat(BULK * BIG));
+    atomic_store(&g_read_gate_off, -1);
+    CHECK(drv_wait_used(&d, 0, BULK + 1, 5000));
+    for (int i = 0; i < BULK; i++)
+        CHECK_EQ(*bulk[i].status, 0);
+    atomic_store(&g_read_gate_min_bytes, 0);
     end();
 }
 
@@ -1775,6 +1858,8 @@ int main(void)
     t_read_bypasses_queued_writes();
     t_active_read_caps_write_merge();
     t_outstanding_write_bytes_are_bounded();
+    t_bulk_read_budget_preserves_refault();
+    t_bulk_read_bytes_are_bounded();
 #ifdef LKL_SMP
     t_multiple_queues();
 #endif

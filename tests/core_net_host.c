@@ -62,7 +62,7 @@ static int wait_for(int (*pred)(void), int timeout_ms)
 /* ---- fake FreeBSD sockets ----------------------------------------------------- */
 
 #define QCAP 65536
-#define MAXFD 512
+#define MAXFD (LKL_HOST_SOCKET_SLOTS + 16)
 enum { S_NEW, S_BOUND, S_LISTEN, S_CONN, S_CLOSED };
 struct fsock {
     int type, fam, state, nonblock, so_error;
@@ -136,6 +136,7 @@ static void upcall(struct fsock *s)
 static int g_raw_err, g_raw_calls, g_raw_block, g_raw_send_err;
 static struct { unsigned char sa[16]; unsigned len; unsigned char data[1600]; } g_raw_sent[256];
 static int g_raw_nsent;
+static int g_socket_err;
 static int m_socket(void *td, int dom, int type, int proto)
 {
     struct fsock *s;
@@ -146,6 +147,8 @@ static int m_socket(void *td, int dom, int type, int proto)
     }
     if (!(type & 0x20000000))
         abort();                                          /* core/net must create nonblocking sockets */
+    if (g_socket_err)
+        return g_socket_err;
     pthread_mutex_lock(&fmu);
     s = fs_new(dom, type & 0xff);
     s->nonblock = 1;
@@ -628,10 +631,10 @@ static unsigned int ready_count[LKL_HOST_SOCKET_SLOTS], ready_expect, ready_base
 
 int lkl_trigger_irq(int irq)
 {
-    unsigned int words = __atomic_exchange_n(&ready_map.words, 0, __ATOMIC_ACQ_REL);
+    unsigned long long words = __atomic_exchange_n(&ready_map.words, 0, __ATOMIC_ACQ_REL);
 
     while (words) {
-        unsigned int word = __builtin_ctz(words);
+        unsigned int word = __builtin_ctzll(words);
         unsigned long long slots = __atomic_exchange_n(&ready_map.slots[word], 0, __ATOMIC_ACQ_REL);
 
         words &= words - 1;
@@ -807,6 +810,47 @@ static void test_ready_slots(void)
     CHECK(__atomic_load_n(&ready_count[(unsigned int)sockets[66] - 1], __ATOMIC_SEQ_CST) == others);
     for (i = 0; i < sizeof(sockets) / sizeof(sockets[0]); i++)
         CHECK(do_close(sockets[i]) == 0);
+}
+
+static void test_socket_capacity(void)
+{
+    static unsigned long handles[LKL_HOST_SOCKET_SLOTS];
+    struct lkl_net_stats st;
+    unsigned long replacement;
+    unsigned int last = LKL_HOST_SOCKET_SLOTS - 1, i;
+    unsigned char addr[16];
+
+    g_socket_err = 24; /* native EMFILE, not the core's 4,096-slot cap */
+    CHECK(create_proto(LX_AF_INET, LX_SOCK_DGRAM, 0) == -LX_EMFILE);
+    g_socket_err = 0;
+    lkl_net_stats(&st);
+    CHECK(st.native_fd_full == 1 && st.slots_full == 0);
+    for (i = 0; i <= last; i++) {
+        handles[i] = mksock(LX_AF_INET, LX_SOCK_DGRAM);
+        CHECK(handles[i] != 0 && (unsigned int)handles[i] == i + 1);
+    }
+    CHECK(create_proto(LX_AF_INET, LX_SOCK_DGRAM, 0) == -LX_EMFILE);
+    lkl_net_stats(&st);
+    CHECK(st.sockets_live == LKL_HOST_SOCKET_SLOTS && st.sockets_peak == LKL_HOST_SOCKET_SLOTS &&
+          st.slots_full == 1 && st.native_fd_full == 1 && fds_live == LKL_HOST_SOCKET_SLOTS);
+
+    /* The highest bit of the ready summary and the slot word must reach the IRQ. */
+    gaddr4(addr, 29792, 127, 0, 0, 1);
+    CHECK(do_bind(handles[last], addr, sizeof(addr)) == 0);
+    ready_expect = last;
+    ready_base = __atomic_load_n(&ready_count[last], __ATOMIC_SEQ_CST);
+    CHECK(do_send(handles[0], "r", 1, addr) == 1);
+    CHECK(wait_for(ready_pred, 2000));
+
+    CHECK(do_close(handles[last]) == 0);
+    replacement = mksock(LX_AF_INET, LX_SOCK_DGRAM);
+    CHECK(replacement != 0 && (unsigned int)replacement == last + 1 && replacement != handles[last]);
+    CHECK(do_close(handles[last]) == -LX_EBADF);
+    CHECK(do_close(replacement) == 0);
+    for (i = 0; i < last; i++)
+        CHECK(do_close(handles[i]) == 0);
+    lkl_net_stats(&st);
+    CHECK(st.sockets_live == 0 && st.sockets_peak == LKL_HOST_SOCKET_SLOTS && fds_live == 0);
 }
 
 /* Readiness is emulated with plain socket calls (sopoll aborts in the mock): listener pre-accept stash, connecting
@@ -1155,6 +1199,7 @@ static void test_stream(void)
                           &last_err, &live, &listening) == 8);
         CHECK(raises > 0 && irq_fn > 0 && irq_fn <= raises && trigger + irq_skip == irq_fn && trigger_err == 0);
         CHECK(live == 0 && listening == 0);
+        CHECK(l && strstr(l, ",\"ready_words\":0}\n") != NULL);
     }
     CHECK(fds_live == fds_before);                                       /* every descriptor was closed */
 }
@@ -2048,6 +2093,7 @@ int main(void)
     test_v4mapped_dual_stack();
     test_concurrent();
     test_ready_slots();
+    test_socket_capacity();
     lkl_net_stats(&st);
     CHECK(st.sockets_live == 0 && st.upcalls_armed == 0 && __atomic_load_n(&upcalls_set, __ATOMIC_RELAXED) == 0);
     CHECK(fsocks_live == 0 && fds_live == 0);

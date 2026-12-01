@@ -139,7 +139,7 @@ static void test_input_config(void)
     in_up();
     in_drv_init(in_mmio_nth(0));
     n = in_query(1, 0, u);                                                        /* ID_NAME */
-    CHECK(n == strlen("LKL virtio keyboard") && memcmp(u, "LKL virtio keyboard", n) == 0);
+    CHECK(n == strlen("InnerOS Keyboard") && memcmp(u, "InnerOS Keyboard", n) == 0);
     CHECK(in_query(2, 0, u) == 0);                                                /* no serial */
     CHECK(in_query(3, 0, u) == 8 && u[0] == 6 && u[2] == 0xf4 && u[3] == 0x1a && u[4] == 1);   /* BUS_VIRTUAL, vendor 0x1af4 */
     CHECK(in_query(0x10, 0, u) == 0);                                             /* no properties */
@@ -155,11 +155,12 @@ static void test_input_config(void)
     {   /* a select/subsel write is answered at once, and a read of the answer is stable */
         u8 a[128], b[128];
 
-        CHECK(in_query(1, 0, a) == in_query(1, 0, b) && memcmp(a, b, 19) == 0);
+        n = in_query(1, 0, a);
+        CHECK(n == strlen("InnerOS Keyboard") && n == in_query(1, 0, b) && memcmp(a, b, n) == 0);
     }
     in_drv_init(in_mmio_nth(1));
     n = in_query(1, 0, u);
-    CHECK(n == strlen("LKL virtio tablet") && memcmp(u, "LKL virtio tablet", n) == 0);
+    CHECK(n == strlen("InnerOS Tablet") && memcmp(u, "InnerOS Tablet", n) == 0);
     CHECK(in_query(3, 0, u) == 8 && u[4] == 3);
     n = in_query(0x11, 1, u);                                                     /* buttons: BTN_LEFT .. BTN_BACK */
     CHECK(n == 0x116 / 8 + 1 && bit(u, n, 0x110) && bit(u, n, 0x111) && bit(u, n, 0x112) && bit(u, n, 0x113) && bit(u, n, 0x114) && bit(u, n, 0x115) && bit(u, n, 0x116) && !bit(u, n, 30));

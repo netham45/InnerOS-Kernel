@@ -67,7 +67,7 @@ static void check_mode(u32 w, u32 h)
     CHECK(e[90 + 3] == 0xfd && e[90 + 5] == 24 && e[90 + 6] == 75 && e[90 + 7] == 20 && e[90 + 8] == 160 && e[90 + 10] == 0);
     CHECK((u32)e[90 + 9] * 10000u >= t.clk_khz);
     CHECK((double)t.clk_khz * 1000.0 / ht / 1000.0 <= 160.0 && (double)t.clk_khz * 1000.0 / ht / 1000.0 >= 20.0);   /* the line rate is inside the limits */
-    CHECK(memcmp(&e[108 + 5], "LKL Display\n ", 13) == 0 && e[108 + 3] == 0xfc);
+    CHECK(memcmp(&e[108 + 5], "InnerOS Panel", 13) == 0 && e[108 + 3] == 0xfc);
     /* standard timings: (hres/8 - 31, aspect << 6 | (hz - 60)) */
     for (i = 0; i < 8; i++) {
         u32 hres = ((u32)e[38 + 2 * i] + 31u) * 8u;

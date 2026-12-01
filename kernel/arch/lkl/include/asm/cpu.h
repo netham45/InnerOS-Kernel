@@ -71,6 +71,9 @@ void lkl_cpu_carrier_ready(int cpu, struct lkl_sem *sem);
 void lkl_cpu_carrier_retire(int cpu, struct lkl_sem *sem);
 void lkl_cpu_carrier_switch_wait(int cpu, struct lkl_sem *sem);
 bool lkl_cpu_is_idle_host(const struct task_struct *task);
+void lkl_sched_carrier_sleep(void);
+void lkl_sched_carrier_wake(void);
+unsigned int lkl_sched_nr_running(int cpu);
 bool lkl_cpu_stopping(void);
 void lkl_cpu_dead_release(void);
 void __noreturn lkl_cpu_stop_local(void);
@@ -115,6 +118,11 @@ bool lkl_sched_needs_pass(void);
 /* CPU-time timers of natively running tasks (kernel/external_cputime.inc, kernel/kernel/time/posix-cpu-timers.c). */
 void lkl_cputime_poll_arm(void);
 bool lkl_cpu_timers_armed(struct task_struct *tsk);
+#ifdef CONFIG_LKL_SMP
+void lkl_cputime_sync_native(void);
+bool lkl_cputime_sample_native_running(unsigned int *running);
+void lkl_sched_start_native_load(void);
+#endif
 void lkl_run_posix_cpu_timers_for(struct task_struct *tsk);
 #ifndef CONFIG_LKL_SMP
 void lkl_account_native_user_time(struct task_struct *tsk, u64 ns);

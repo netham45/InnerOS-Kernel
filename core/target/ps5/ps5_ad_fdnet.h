@@ -38,7 +38,7 @@ struct lkl_kimports;
 #define PS5_FDNET_RAW_TDSIGNAL        0x5877a0ull   /* void (td, sig) */
 #define PS5_FDNET_UPCALL_TABLE        0x2b7670ull   /* first of the 0xa5 eight-byte CFI thunks a socket upcall may point to (0x924528-0x924540) */
 #define PS5_FDNET_UPCALL_THUNKS       0xa5u
-#define PS5_FDNET_UPCALL_RECORDS      4096u         /* armed sockbufs at once (a power of two, 128 KiB bss): net SOCK_LIMIT 1024 x 2 + bridge CONN_MAX 64 x 2 + RELAY_MAX 32 = 2208 worst case; a full table refuses the arm, stores nothing */
+#define PS5_FDNET_UPCALL_RECORDS      16384u        /* power of two: two per host socket plus bridge, relay and ICMP arms */
 
 struct ps5_fdnet_raw {
     int (*fget)(void *td, int fd, void **out, int mode);

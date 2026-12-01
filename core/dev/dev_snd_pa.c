@@ -17,12 +17,12 @@
  * CLIENT -> SERVER (in this order, one request at a time during setup; each reply is awaited, at most cfg.io_timeout_ms for the whole reply):
  *   1. AUTH (8):                 'L' 8, 'L' tag, 'L' 35 (protocol version, no flag bits), 'x' 256 (a cookie of zeros; the server runs auth-anonymous=1)
  *      reply:                    'L' REPLY, 'L' tag, 'L' server version (low 16 bits must be >= 21; the flag bits are ignored: no SHM is ever used)
- *   2. SET_CLIENT_NAME (9):      'L' 9, 'L' tag, 'P' {application.name = "LKL virtio-snd", application.id = "org.lkl.virtio-snd"}
+ *   2. SET_CLIENT_NAME (9):      'L' 9, 'L' tag, 'P' {application.name = "InnerOS Audio", application.id = "org.lkl.virtio-snd"}
  *      reply:                    'L' REPLY, 'L' tag, 'L' client index
  *   3. CREATE_PLAYBACK_STREAM (3): 'L' 3, 'L' tag, 'a' {S16LE=3, 2, 48000}, 'm' {2, FRONT_LEFT=1, FRONT_RIGHT=2}, 'L' sink index 0xFFFFFFFF, 'N' (sink name: the default sink),
  *                                'L' maxlength, '0' corked=false, 'L' tlength, 'L' prebuf, 'L' minreq, 'L' syncid 0, 'v' {2, 0x10000, 0x10000},
  *                                then (version >= 12) seven booleans all '0' (no_remap, no_remix, fix_format, fix_rate, fix_channels, no_move, variable_rate),
- *                                (>= 13) '0' muted, '0' adjust_latency, 'P' {media.name = "LKL virtio-snd playback", media.role = "music"},
+ *                                (>= 13) '0' muted, '0' adjust_latency, 'P' {media.name = "InnerOS Audio playback", media.role = "music"},
  *                                (>= 14) '0' volume_set, '0' early_requests, (>= 15) '0' muted_set, '0' dont_inhibit_auto_suspend, '0' fail_on_suspend,
  *                                (>= 17) '0' relative_volume, (>= 18) '0' passthrough, (>= 21) 'B' 0 (no formats)
  *      reply:                    'L' REPLY, 'L' tag, 'L' channel (the stream index: the memblock CHANNEL), 'L' sink input index, 'L' missing (the initial REQUEST credit in bytes),
@@ -842,7 +842,7 @@ spa_auth(struct snd_dev *d, struct snd_pa *p)
     tag = spa_tag(p);
     w_command(&w, buf, sizeof(buf), SPA_CMD_SET_CLIENT_NAME, tag);
     w_u8raw(&w, 'P');
-    w_prop(&w, "application.name", "LKL virtio-snd");
+    w_prop(&w, "application.name", "InnerOS Audio");
     w_prop(&w, "application.id", "org.lkl.virtio-snd");
     w_str(&w, NULL);
     e = spa_transact(d, p, &w, tag, &t);
@@ -882,7 +882,7 @@ spa_create(struct snd_dev *d, struct snd_pa *p, const struct spa_attr *a)
     w_bool(&w, 0);                                                               /* muted */
     w_bool(&w, 0);                                                               /* adjust_latency */
     w_u8raw(&w, 'P');
-    w_prop(&w, "media.name", "LKL virtio-snd playback");
+    w_prop(&w, "media.name", "InnerOS Audio playback");
     w_prop(&w, "media.role", "music");
     w_str(&w, NULL);
     w_bool(&w, 0);                                                               /* volume_set */

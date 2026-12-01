@@ -188,6 +188,12 @@ def source_violations():
     if park and not 0 <= clear < block:
         bad.append('source: the park path must clear sched_contributes_to_load before block_task()')
 
+    jump = region('/* A host jump yields the token without blocking. */',
+                  'block_task(rq, prev, flags);')
+    if jump and not re.search(r'if \(test_tsk_thread_flag\(prev, TIF_SCHED_JB\)\)\s+'
+                              r'prev->sched_contributes_to_load = false;', jump):
+        bad.append('source: a synthetic host jump must not contribute to load')
+
     direct = region('static bool lkl_try_direct_block(struct task_struct *p)', 'lkl_thread_wait_blocked(p, pinned_cpu);')
     fresh = direct.find('p->sched_contributes_to_load = (state & TASK_UNINTERRUPTIBLE)')
     block = direct.find('__block_task(rq, p);')

@@ -189,7 +189,7 @@ enum lkl_host_socket_event {
 	LKL_HOST_SOCKET_HANGUP = 0x010,
 };
 
-#define LKL_HOST_SOCKET_SLOTS		1024
+#define LKL_HOST_SOCKET_SLOTS		4096
 #define LKL_HOST_SOCKET_READY_WORDS	(LKL_HOST_SOCKET_SLOTS / 64)
 
 /*
@@ -200,7 +200,7 @@ enum lkl_host_socket_event {
  */
 struct lkl_host_socket_ready {
 	unsigned long long slots[LKL_HOST_SOCKET_READY_WORDS];
-	unsigned int words;
+	unsigned long long words;
 };
 
 struct lkl_host_socket_request {
