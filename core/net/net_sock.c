@@ -28,7 +28,7 @@ int lkl_trigger_irq(int irq);                    /* LKL kernel: takes the lease 
 #define KB (&lkl_core_kabi)
 #define OPS (&lkl_core_host_ops)
 
-#define SOCK_LIMIT 1024u
+#define SOCK_LIMIT LKL_HOST_SOCKET_SLOTS
 #define SB_RCV (KB->k_SO_RCV)                    /* soupcall_set `which`: 11.4 1/2, 14.4 enum 0/1 (kabi consts) */
 #define SB_SND (KB->k_SO_SND)
 #define UIOSEG_SYS 1                             /* UIO_SYSSPACE */
@@ -84,6 +84,7 @@ static struct {
     lkl_u32 nfwd;
     lkl_u8 guest_ipv4[4];                        /* BOOT netdev_ipv4: the guest's eth0 address (0.0.0.0 = unknown) */
     int irq;                                     /* registered guest irq (atomic) */
+    struct lkl_host_socket_ready *ready;          /* guest-owned, published at IRQ registration */
     int src;                                     /* lkl-irq source id */
     void *qlock;                                 /* lkl_host_hlock: a few instructions, never unwinds the lkl-net thread under DEAD */
     struct net_call *qhead, *qtail;
@@ -215,12 +216,22 @@ slot_free(struct net_sock *s)
 static int
 net_upcall(void *so, void *arg, int waitflag)
 {
+    struct lkl_host_socket_ready *ready = __atomic_load_n(&N.ready, __ATOMIC_ACQUIRE);
+    unsigned slot = (unsigned)((struct net_sock *)arg - N.socks);
+    unsigned word = slot / 64;
+
     (void)so;
-    (void)arg;
     (void)waitflag;
-    ST_ADD(irq_raises, 1);
-    lkl_host_irq_raise(__atomic_load_n(&N.src, __ATOMIC_RELAXED));
-    return 0;                                    /* SU_OK */
+    if (ready != NULL) {
+        __atomic_fetch_or(&ready->slots[word], 1ull << (slot % 64), __ATOMIC_RELAXED);
+        /* If a drain took the slot bit early, the new summary bit can be
+         * empty. If it missed the slot, this OR schedules the next drain. */
+        if (__atomic_fetch_or(&ready->words, 1u << word, __ATOMIC_ACQ_REL) == 0) {
+            ST_ADD(irq_raises, 1);
+            lkl_host_irq_raise(__atomic_load_n(&N.src, __ATOMIC_RELAXED));
+        }
+    }
+    return 0;
 }
 
 static void
@@ -261,8 +272,8 @@ attach(struct net_sock *s, int fd, void *fp)
     s->fd = fd;
     s->fp = fp;
     s->so = *(void **)((char *)fp + KB->file_f_data);
-    KI->soupcall_set(s->so, SB_RCV, net_upcall, NULL);
-    KI->soupcall_set(s->so, SB_SND, net_upcall, NULL);
+    KI->soupcall_set(s->so, SB_RCV, net_upcall, s);
+    KI->soupcall_set(s->so, SB_SND, net_upcall, s);
     ST_ADD(upcalls_armed, 2);
     return 0;
 }
@@ -623,12 +634,12 @@ op_listen(struct net_sock *s, struct lkl_host_socket_request *r)
     ST_SUB(upcalls_armed, 2);
     e = KI->kern_listen(td, s->fd, r->backlog);
     if (e != 0) {                                            /* still a plain socket: re-arm */
-        KI->soupcall_set(s->so, SB_RCV, net_upcall, NULL);
-        KI->soupcall_set(s->so, SB_SND, net_upcall, NULL);
+        KI->soupcall_set(s->so, SB_RCV, net_upcall, s);
+        KI->soupcall_set(s->so, SB_SND, net_upcall, s);
         ST_ADD(upcalls_armed, 2);
         return nerr(e);
     }
-    KI->solisten_upcall_set(s->so, net_upcall, NULL);
+    KI->solisten_upcall_set(s->so, net_upcall, s);
     s->listening = 1;
     ST_ADD(upcalls_armed, 1);
     return 0;
@@ -1430,7 +1441,6 @@ net_exec(int op, struct lkl_host_socket_request *r)
     case LKL_HOST_SOCKET_GETPEERNAME: res = op_name(s, r, 1); break;
     case LKL_HOST_SOCKET_SENDMSG: res = op_send(s, r); break;
     case LKL_HOST_SOCKET_RECVMSG: res = op_recv(s, r); break;
-    case LKL_HOST_SOCKET_TRACE_COPY: res = (r->events == 1 || r->events == 2) ? 0 : -LX_EINVAL; break;
     case LKL_HOST_SOCKET_SHUTDOWN:
         res = nerr(KI->kern_shutdown(cur_td(), s->fd, r->how));
         if (res == 0 && (r->how == 1 || r->how == 2))
@@ -1583,7 +1593,10 @@ lkl_net_host_socket(void *opaque, int op, struct lkl_host_socket_request *r)
     if (r == NULL)
         return -LX_EINVAL;
     if (op == LKL_HOST_SOCKET_REGISTER_IRQ) {
+        if (r->buffer == NULL || r->length != sizeof(*N.ready))
+            return -LX_EINVAL;
         __atomic_store_n(&N.irq, r->irq, __ATOMIC_RELEASE);
+        __atomic_store_n(&N.ready, r->buffer, __ATOMIC_RELEASE);
         return 0;
     }
     if (!__atomic_load_n(&N.up, __ATOMIC_ACQUIRE) || __atomic_load_n(&N.stop, __ATOMIC_ACQUIRE))

@@ -9,10 +9,10 @@
  *   bind          = forward-table rewrite (BOOT lkl_boot_fwd), guest loopback
  *                   stays native loopback, privileged guest ports map to
  *                   ephemeral native ports
- *   readiness     = soupcall_set on the socket's buffers; the upcall (sockbuf
- *                   lock held, non-sleepable) ONLY calls lkl_host_irq_raise();
- *                   the lkl-irq kthread then runs lkl_trigger_irq(irq), which
- *                   takes the lease.  POLL asks sopoll() on demand.
+ *   readiness     = soupcalls mark the socket's bit in the guest IRQ bitmap
+ *                   under the native socket's lock and raise lkl-irq on the
+ *                   empty-to-pending transition. The guest IRQ notifies only
+ *                   indicated sockets; POLL still probes native readiness.
  *   errno         = FreeBSD errno -> Linux errno; sockaddr/option/flag tables
  *
  * Execution.  Descriptors live in ONE process's table, so every kern_* call is
@@ -21,8 +21,8 @@
  * caller sleeps on a host semaphore until its request is done; DEAD wakes it.
  *
  * Plug-in: after lkl_net_init() set lkl_core_host_ops.host_socket =
- * lkl_net_host_socket (opaque unused).  The LKL side (kernel/arch/lkl/kernel/
- * host_socket.c) is unchanged.
+ * lkl_net_host_socket. REGISTER_IRQ publishes the guest's ready bitmap to
+ * the native upcalls; it stays valid until all upcalls are detached at HALT.
  *
  * Receive ancillary data: request->local_address (IP_PKTINFO) is answered for AF_INET from the socket's guest binding (loopback
  * or eth0 address for wildcard sockets, see fill_local_address); IPv6 pktinfo and IP_RECVTTL/hoplimit results stay unset.

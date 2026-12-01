@@ -50,7 +50,14 @@
 
 static LIST_HEAD(host_sockets);
 static DEFINE_SPINLOCK(host_sockets_lock);
+static struct lkl_host_sock *host_slots[LKL_HOST_SOCKET_SLOTS];
+static struct lkl_host_socket_ready host_ready_map;
 static int host_socket_irq;
+
+static unsigned int host_slot(unsigned long handle)
+{
+	return (u32)handle - 1;
+}
 
 static struct lkl_host_sock *host_sk(struct socket *sock)
 {
@@ -84,7 +91,6 @@ static void host_trace_call(int operation, struct lkl_host_socket_request *reque
 		arg = request->result_handle;
 		break;
 	case LKL_HOST_SOCKET_POLL:		/* the guest-level poll event carries the result and only logs a change */
-	case LKL_HOST_SOCKET_TRACE_COPY:
 		return;
 	default:
 		break;
@@ -561,24 +567,36 @@ static void host_cork_timer(struct work_struct *work)
 
 static irqreturn_t host_socket_interrupt(int irq, void *opaque)
 {
-	struct lkl_host_sock *socket;
+	unsigned int words = xchg(&host_ready_map.words, 0);
 	unsigned long flags;
 
+	if (!words)
+		return IRQ_HANDLED;
 	/*
-	 * host_sockets_lock pins both sk and its socket-owned sk_wq: release
-	 * removes the socket from this list before sock_orphan() clears sk_wq
-	 * and before the socket inode (which contains the waitqueue) can die.
-	 * The wakeup takes wq->wait.lock, also used by epoll's pollwait removal.
+	 * Keep d001f155a's waitqueue lifetime rule: release removes the slot
+	 * before sock_orphan() clears sk_wq. A pending bit for a reused slot
+	 * can only cause an extra poll of the replacement socket.
 	 */
 	spin_lock_irqsave(&host_sockets_lock, flags);
-	list_for_each_entry(socket, &host_sockets, link) {
-		struct socket_wq *wq = rcu_dereference_protected(
-			socket->inet.sk.sk_wq, lockdep_is_held(&host_sockets_lock));
+	while (words) {
+		unsigned int word = __ffs(words);
+		u64 slots = xchg(&host_ready_map.slots[word], 0);
 
-		if (skwq_has_sleeper(wq))
-			wake_up_interruptible_poll(&wq->wait, EPOLLIN | EPOLLOUT |
-				EPOLLPRI | EPOLLRDHUP | EPOLLERR | EPOLLHUP |
-				EPOLLRDNORM | EPOLLWRNORM);
+		words &= words - 1;
+		while (slots) {
+			struct lkl_host_sock *socket = host_slots[word * 64 + __ffs64(slots)];
+			struct socket_wq *wq;
+
+			slots &= slots - 1;
+			if (!socket)
+				continue;
+			wq = rcu_dereference_protected(socket->inet.sk.sk_wq,
+				lockdep_is_held(&host_sockets_lock));
+			if (skwq_has_sleeper(wq))
+				wake_up_interruptible_poll(&wq->wait, EPOLLIN | EPOLLOUT |
+					EPOLLPRI | EPOLLRDHUP | EPOLLERR | EPOLLHUP |
+					EPOLLRDNORM | EPOLLWRNORM);
+		}
 	}
 	spin_unlock_irqrestore(&host_sockets_lock, flags);
 	return IRQ_HANDLED;
@@ -599,6 +617,8 @@ static int host_socket_initialize(void)
 	if (result)
 		goto release_irq;
 	request.irq = host_socket_irq;
+	request.buffer = &host_ready_map;
+	request.length = sizeof(host_ready_map);
 	result = host_call(LKL_HOST_SOCKET_REGISTER_IRQ, &request);
 	if (result)
 		goto release_handler;
@@ -635,7 +655,10 @@ static int host_attach(struct net *net, struct socket *sock, int family,
 	struct lkl_host_sock *socket;
 	struct sock *sk;
 	unsigned long flags;
+	unsigned int slot = host_slot(handle);
 
+	if (slot >= ARRAY_SIZE(host_slots))
+		return -EBADF;
 	sk = sk_alloc(net, family, GFP_KERNEL, &host_socket_proto, kern);
 	if (!sk)
 		return -ENOMEM;
@@ -659,6 +682,7 @@ static int host_attach(struct net *net, struct socket *sock, int family,
 	set_bit(LKL_HS_NAMES_STALE, &socket->flags);
 	spin_lock_irqsave(&host_sockets_lock, flags);
 	list_add_tail_rcu(&socket->link, &host_sockets);
+	host_slots[slot] = socket;
 	spin_unlock_irqrestore(&host_sockets_lock, flags);
 	HT(LKL_HT_ATTACH, 0, TCP_CLOSE, handle, 0, kern, family << 16 | protocol, 0, 0);
 	return 0;
@@ -717,6 +741,7 @@ static int host_release_impl(struct socket *sock)
 		(void)host_call(LKL_HOST_SOCKET_SETSOCKOPT, &abort);
 	}
 	spin_lock_irqsave(&host_sockets_lock, flags);
+	host_slots[host_slot(socket->handle)] = NULL;
 	list_del_rcu(&socket->link);
 	spin_unlock_irqrestore(&host_sockets_lock, flags);
 	if (orphaned) {
@@ -1645,14 +1670,6 @@ static int host_sendmsg_impl(struct socket *sock, struct msghdr *message,
 		goto out;
 	}
 	iov_iter_revert(&message->msg_iter, length);
-	{
-		struct lkl_host_socket_request copy = request;
-
-		copy.buffer = buffer + held;
-		copy.length = length;
-		copy.events = 1; /* guest copy-in */
-		(void)host_call(LKL_HOST_SOCKET_TRACE_COPY, &copy);
-	}
 	/* a stream's held bytes go first: keep sending until at least one byte of THIS call went out (the partial-write contract), else the caller would see 0 */
 	cmsgs = host_cmsg_apply(sock, message, undo);
 	do {
@@ -1762,19 +1779,6 @@ static int host_recvmsg_impl(struct socket *sock, struct msghdr *message,
 
 		if (copied != available)
 			result = copied ? copied : -EFAULT;
-	}
-	if (result >= 0) {
-		struct lkl_host_socket_request copy = {
-			.handle = request.handle,
-			.address = request.address,
-			.address_length = request.address_length,
-			.buffer = buffer,
-			.length = min_t(size_t, result, length),
-			.option_length = result,
-			.events = 2, /* guest copy-out */
-		};
-
-		(void)host_call(LKL_HOST_SOCKET_TRACE_COPY, &copy);
 	}
 	if (result >= 0) {
 		message->msg_namelen = request.address_length;

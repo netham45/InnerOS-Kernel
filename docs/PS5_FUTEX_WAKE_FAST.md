@@ -76,6 +76,12 @@ Host tests: `tests/core_vec_fast_glue_host.c` (the table's gates, op filter incl
 
 `errno-matrix` in `tests/futex_fast_smp_guest.c` compares every futex command and both flag bits for x86-64, compat time32 and compat time64, plus timed waits, PI, requeue and wake-op errors; `waitv-robust` covers futex_waitv and robust-list errors. On the bcb773e535 eight-CPU VM, both fast-default and `--no-fastfutex` returned the native Linux 7.0.14 digest `89db65933038d4ff` and passed the robust-list cases. The native syscall boundary logs at most 16 `core: futex unexpected` lines for the glibc condvar opcode 0x189, including the Linux result, native action, final errno, operation and flags; a mismatched Linux result versus final errno distinguishes a front-door failure from a kernel syscall result.
 
+The `ptrace-xstate` guest case stops a tracee at entry to an untimed real-time `FUTEX_WAIT_BITSET`, requests its `NT_X86_XSTATE` regset, resumes it and wakes it. On native Linux the regset is accessible; on PS5 the self-only native FPU backend correctly rejects remote access with `-ESRCH`. That error must go back to the ptracer only: latching it into the stopped tracee's `thread.xstate_error` changes the tracee's unrelated futex result to `-ESRCH`, which glibc treats as impossible. Only errors from the current active external-user task's own FPU continuation are latched.
+
+Before the fix, a direct PS5 v0.1.49 `PTRACE_SYSCALL` reproducer stopped the tracee at that futex entry, observed `PTRACE_GETREGSET/NT_X86_XSTATE` fail with `ESRCH`, and then observed the resumed futex itself return `ESRCH` instead of sleeping until woken. The reproducer did not involve the futex fast path; the leak was in external-user ptrace state handling.
+
+The focused `bcb773e535` eight-CPU VM image with only the xstate error-scope fix passed `ptrace-xstate`, `errno-matrix` (digest `89db65933038d4ff`) and `waitv-robust`; the same C binary passed all three cases on native Linux. Both native Linux and the VM permit the remote regset request, so a post-fix PS5 guest run is still needed to exercise the PS5-specific `-ESRCH` branch. The earlier pre-fix PS5 reproducer above exercised that branch and failed as expected.
+
 ## Open risks
 
 * The overlay copies of `futex.h` and `core.c` follow the pinned upstream LKL commit (`sources.lock.json`); a kernel pin bump must re-copy them (two small hunks, both under `CONFIG_LKL`).

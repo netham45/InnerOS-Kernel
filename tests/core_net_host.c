@@ -76,6 +76,7 @@ struct fsock {
     struct fsock *backlog[16];
     int nback;
     int (*up_rcv)(void *, void *, int), (*up_snd)(void *, void *, int);
+    void *up_rcv_arg, *up_snd_arg;
     int refs_open;                       /* the fd's own reference */
     int v6only;                          /* AF_INET6: IPV6_V6ONLY; FreeBSD's default is 1 (net.inet6.ip6.v6only) */
     int urgent;                          /* TCP urgent byte waiting (a send with FB_MSG_OOB): soreceive(MSG_OOB) returns it, MSG_PEEK leaves it */
@@ -126,8 +127,8 @@ static void upcall(struct fsock *s)
 {
     int (*r)(void *, void *, int) = s->up_rcv, (*w)(void *, void *, int) = s->up_snd;
 
-    if (r) r(s, NULL, 2);
-    if (w) w(s, NULL, 2);
+    if (r) r(s, s->up_rcv_arg, 2);
+    if (w) w(s, s->up_snd_arg, 2);
 }
 
 /* The proxy's raw ICMP socket (core/net/net_icmp.inc): SOCK_RAW/IPPROTO_ICMP creation can be made to fail (g_raw_err = FreeBSD errno, e.g. 1 EPERM), the packets sent through it are captured (the
@@ -478,11 +479,11 @@ static int m_sopoll(void *sov, int events, void *cred, void *td)
 static void m_soupcall_set(void *so, int which, int (*f)(void *, void *, int), void *arg)
 {
     struct fsock *s = so;
-    (void)arg;
     if (which != 0 && which != 1) abort();                   /* 14.4 enum sb_which: SO_RCV 0, SO_SND 1 */
     if (s->state == S_LISTEN) abort();                      /* 14.4: sockbuf upcalls on a listener corrupt sol_lock */
     pthread_mutex_lock(&fmu);
-    if (which == 0) s->up_rcv = f; else s->up_snd = f;
+    if (which == 0) { s->up_rcv = f; s->up_rcv_arg = arg; }
+    else { s->up_snd = f; s->up_snd_arg = arg; }
     __atomic_add_fetch(&upcalls_set, 1, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&fmu);
 }
@@ -498,10 +499,10 @@ static void m_soupcall_clear(void *so, int which)
 static void m_solisten_upcall_set(void *so, int (*f)(void *, void *, int), void *arg)
 {
     struct fsock *s = so;
-    (void)arg;
     if (s->state != S_LISTEN) abort();
     pthread_mutex_lock(&fmu);
     s->up_rcv = f;
+    s->up_rcv_arg = arg;
     s->up_snd = NULL;
     if (f) __atomic_add_fetch(&upcalls_set, 1, __ATOMIC_RELAXED); else __atomic_sub_fetch(&upcalls_set, 1, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&fmu);
@@ -622,8 +623,25 @@ static void m_free_soname(void *sa) { free(sa); }
 
 static int irq_calls, irq_last, irq_on_anchor;
 static int up_ctr;
+static struct lkl_host_socket_ready ready_map;
+static unsigned int ready_count[LKL_HOST_SOCKET_SLOTS], ready_expect, ready_base;
+
 int lkl_trigger_irq(int irq)
 {
+    unsigned int words = __atomic_exchange_n(&ready_map.words, 0, __ATOMIC_ACQ_REL);
+
+    while (words) {
+        unsigned int word = __builtin_ctz(words);
+        unsigned long long slots = __atomic_exchange_n(&ready_map.slots[word], 0, __ATOMIC_ACQ_REL);
+
+        words &= words - 1;
+        while (slots) {
+            unsigned int slot = word * 64 + __builtin_ctzll(slots);
+
+            __atomic_add_fetch(&ready_count[slot], 1, __ATOMIC_SEQ_CST);
+            slots &= slots - 1;
+        }
+    }
     irq_last = irq;
     if (host_test_curthread() == lkl_host_anchor_td())
         __atomic_add_fetch(&irq_on_anchor, 1, __ATOMIC_SEQ_CST);
@@ -762,6 +780,34 @@ static void test_xlate(void)
 }
 
 static int irq_pred_calls(void) { return __atomic_load_n(&irq_calls, __ATOMIC_SEQ_CST) > up_ctr; }
+
+static int ready_pred(void) { return __atomic_load_n(&ready_count[ready_expect], __ATOMIC_SEQ_CST) > ready_base; }
+
+static void test_ready_slots(void)
+{
+    unsigned long sockets[67];
+    unsigned char addr[16];
+    unsigned int i, others;
+
+    for (i = 0; i < sizeof(sockets) / sizeof(sockets[0]); i++) {
+        sockets[i] = mksock(LX_AF_INET, LX_SOCK_DGRAM);
+        CHECK(sockets[i] != 0);
+    }
+    /* The receiver is in another bitmap word from the sender. */
+    ready_expect = (unsigned int)sockets[65] - 1;
+    CHECK(ready_expect / 64 != ((unsigned int)sockets[0] - 1) / 64);
+    others = __atomic_load_n(&ready_count[(unsigned int)sockets[66] - 1], __ATOMIC_SEQ_CST);
+    gaddr4(addr, 19191, 127, 0, 0, 1);
+    CHECK(do_bind(sockets[65], addr, sizeof(addr)) == 0);
+    for (i = 0; i < 2; i++) {
+        ready_base = __atomic_load_n(&ready_count[ready_expect], __ATOMIC_SEQ_CST);
+        CHECK(do_send(sockets[0], "r", 1, addr) == 1);
+        CHECK(wait_for(ready_pred, 2000));
+    }
+    CHECK(__atomic_load_n(&ready_count[(unsigned int)sockets[66] - 1], __ATOMIC_SEQ_CST) == others);
+    for (i = 0; i < sizeof(sockets) / sizeof(sockets[0]); i++)
+        CHECK(do_close(sockets[i]) == 0);
+}
 
 /* Readiness is emulated with plain socket calls (sopoll aborts in the mock): listener pre-accept stash, connecting
  * detection, FIONSPACE, MSG_PEEK, sticky so_error. */
@@ -1956,7 +2002,7 @@ int main(void)
     struct lkl_host_cfg cfg = { 0, 0, 0, 0 };
     struct lkl_boot_fwd fwd = { .proto = 6, .host_addr = 0, .host_port = 18080, .guest_port = 8080 };
     struct lkl_net_stats st;
-    struct lkl_host_socket_request reg = { .irq = 7 };
+    struct lkl_host_socket_request reg = { .irq = 7, .buffer = &ready_map, .length = sizeof(ready_map) };
     long live_before;
     int i;
 
@@ -2001,6 +2047,7 @@ int main(void)
     test_unreachable_fails_fast();
     test_v4mapped_dual_stack();
     test_concurrent();
+    test_ready_slots();
     lkl_net_stats(&st);
     CHECK(st.sockets_live == 0 && st.upcalls_armed == 0 && __atomic_load_n(&upcalls_set, __ATOMIC_RELAXED) == 0);
     CHECK(fsocks_live == 0 && fds_live == 0);

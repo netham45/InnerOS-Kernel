@@ -123,6 +123,8 @@ here; the core's blocking point towards it is `snd.pa_block`).  The worker threa
 Both run requests on a dedicated host thread (`lkl-net`, `lkl-bridge`); the caller waits.  `sock.<op>` / `bridge.<op>` time the execution on that thread (the native kern_* call, i.e. the host wait);
 `sock.call` / `bridge.call` time the whole call as the guest's kernel sees it (queue wait + execution + wake), so call minus execution is the thread hand-off cost.  `bridge.call` also covers the inline
 window / object operations.
+Socket payload copies are local to the Linux iterator path. They do not enqueue a diagnostic request: each successful uncorked send or receive previously queued a second `sock.other` job that did not trace or copy anything on either production host.
+A host-socket IRQ now drains the published ready-slot bitmap instead of scanning every open host socket. It retains the keyed poll wake and lifetime lock; slot bits coalesce before the shared pump runs and are not a substitute for the host readiness probe.
 
 | site | file:line | what | expected |
 | --- | --- | --- | --- |

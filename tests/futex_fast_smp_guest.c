@@ -2,6 +2,7 @@
 /* Build on kvmhost: cc -O2 -static -pthread -Wall -Wextra -Werror -o futex-smp this-file.c */
 #define _GNU_SOURCE
 #include <assert.h>
+#include <elf.h>
 #include <errno.h>
 #include <limits.h>
 #include <linux/filter.h>
@@ -22,6 +23,7 @@
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/user.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -482,6 +484,59 @@ static void exit_cleanup(void)
     assert(pthread_mutexattr_destroy(&a) == 0);
 }
 
+/* Remote FP regset requests may fail when the native backend only permits
+ * self-owned FPU access.  The failure belongs to the ptracer, not the stopped
+ * tracee's futex syscall.  Native Linux permits the request; test both paths. */
+static void ptrace_remote_xstate_wait(void)
+{
+    const int op = FUTEX_WAIT_BITSET | FUTEX_CLOCK_REALTIME;
+    word *shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE,
+                        MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    pid_t p;
+    int status, regset_errno = 0;
+    unsigned char image[8192];
+    struct iovec io = { .iov_base = image, .iov_len = sizeof(image) };
+    struct user_regs_struct regs;
+
+    assert(shared != MAP_FAILED);
+    atomic_store(shared, 0);
+    p = fork();
+    assert(p >= 0);
+    if (!p) {
+        long ret;
+        assert(ptrace(PTRACE_TRACEME, 0, 0, 0) == 0);
+        raise(SIGSTOP);
+        ret = fx(shared, op, 0, 0, NULL, FUTEX_BITSET_MATCH_ANY);
+        if (ret)
+            fprintf(stderr, "ptrace-xstate futex unexpectedly returned %ld\n", ret);
+        _exit(ret != 0);
+    }
+    assert(waitpid(p, &status, 0) == p && WIFSTOPPED(status));
+    assert(ptrace(PTRACE_SETOPTIONS, p, 0, PTRACE_O_TRACESYSGOOD | PTRACE_O_EXITKILL) == 0);
+    for (;;) {
+        assert(ptrace(PTRACE_SYSCALL, p, 0, 0) == 0);
+        assert(waitpid(p, &status, 0) == p && WIFSTOPPED(status));
+        assert(WSTOPSIG(status) == (SIGTRAP | 0x80));
+        assert(ptrace(PTRACE_GETREGS, p, 0, &regs) == 0);
+        if (regs.orig_rax == SYS_futex && (int)regs.rsi == op &&
+            (long)regs.rax == -ENOSYS)
+            break;
+    }
+    if (ptrace(PTRACE_GETREGSET, p, (void *)(uintptr_t)NT_X86_XSTATE, &io) < 0) {
+        regset_errno = errno;
+        assert(regset_errno == ESRCH);
+    }
+    assert(ptrace(PTRACE_CONT, p, 0, 0) == 0);
+    for (unsigned spins = 0; fx(shared, FUTEX_WAKE, 1, 0, NULL, 0) == 0; ++spins) {
+        if (!(spins & 255))
+            assert(waitpid(p, &status, WNOHANG) == 0);
+        sched_yield();
+    }
+    assert(waitpid(p, &status, 0) == p && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    assert(munmap(shared, sizeof(*shared)) == 0);
+    printf("ptrace-xstate: regset errno=%d, futex wake=0\n", regset_errno);
+}
+
 static void tracing(void)
 {
     int status, seen = 0;
@@ -669,8 +724,8 @@ int main(int argc, char **argv)
     static const struct { const char *name; void (*fn)(void); } cases[] = {
         {"abi", abi}, {"errno-matrix", errno_matrix}, {"waitv-robust", vector_and_robust},
         {"migration", migratory_waker}, {"robust", exit_cleanup},
-        {"ptrace", tracing}, {"seccomp", filters}, {"signals", signals_and_timers},
-        {"private-mm", private_mm},
+        {"ptrace", tracing}, {"ptrace-xstate", ptrace_remote_xstate_wait},
+        {"seccomp", filters}, {"signals", signals_and_timers}, {"private-mm", private_mm},
     };
     assert(argc <= 2);
     int ran = 0;

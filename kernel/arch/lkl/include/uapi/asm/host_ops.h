@@ -180,7 +180,6 @@ enum lkl_host_socket_operation {
 	LKL_HOST_SOCKET_GET_ERROR,
 	LKL_HOST_SOCKET_POLL,
 	LKL_HOST_SOCKET_IOCTL,
-	LKL_HOST_SOCKET_TRACE_COPY,
 };
 
 enum lkl_host_socket_event {
@@ -188,6 +187,20 @@ enum lkl_host_socket_event {
 	LKL_HOST_SOCKET_WRITABLE = 0x004,
 	LKL_HOST_SOCKET_ERROR = 0x008,
 	LKL_HOST_SOCKET_HANGUP = 0x010,
+};
+
+#define LKL_HOST_SOCKET_SLOTS		1024
+#define LKL_HOST_SOCKET_READY_WORDS	(LKL_HOST_SOCKET_SLOTS / 64)
+
+/*
+ * REGISTER_IRQ passes this guest-owned map in request.buffer. A handle's low
+ * 32 bits are its one-based slot. Native upcalls set the slot bit, then the
+ * bit for its word; the guest exchanges words and the indicated slots with
+ * zero. A bit is a poll hint, not a readiness result or a socket reference.
+ */
+struct lkl_host_socket_ready {
+	unsigned long long slots[LKL_HOST_SOCKET_READY_WORDS];
+	unsigned int words;
 };
 
 struct lkl_host_socket_request {

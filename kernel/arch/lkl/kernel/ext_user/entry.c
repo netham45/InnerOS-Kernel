@@ -347,9 +347,13 @@ static int lkl_ext_validate_xstate(const struct lkl_ext_user_xstate *xstate)
 
 static int lkl_ext_xstate_result(struct task_struct *task, int ret)
 {
-	/* Positive callback results are not lifecycle actions. */
-	task->thread.xstate_error = ret > 0 ? -EIO : ret;
-	return task->thread.xstate_error;
+	/* A ptracer may inspect another task's FP state while that task is
+	 * stopped in a syscall.  Report the failure to the ptracer, not to the
+	 * tracee's unrelated syscall continuation. */
+	ret = ret > 0 ? -EIO : ret;
+	if (task == current && task->thread.ext_user_active)
+		task->thread.xstate_error = ret;
+	return ret;
 }
 
 int lkl_ext_user_pull_xstate(struct task_struct *task)

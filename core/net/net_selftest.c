@@ -277,7 +277,10 @@ lkl_net_selftest(struct lkl_ctl_test_net_args *a)
 {
     struct lkl_host_cfg cfg = { .kthread_pages = 0 };
     struct lkl_boot_fwd fwd = { .proto = 6, .host_addr = 0, .host_port = 28999, .guest_port = 18999 };
-    struct lkl_host_socket_request reg = { .irq = 0 };
+    /* This scratch net layer has no Linux IRQ handler. Keep its mailbox
+     * valid even if teardown refuses to drop the native upcalls. */
+    static struct lkl_host_socket_ready ready;
+    struct lkl_host_socket_request reg = { .buffer = &ready, .length = sizeof(ready) };
     struct lkl_net_stats st;
     int err;
 
@@ -295,7 +298,10 @@ lkl_net_selftest(struct lkl_ctl_test_net_args *a)
         goto out;
     }
     a->elapsed_ns = lkl_core_host_ops.time();
-    (void)lkl_net_host_socket(NULL, LKL_HOST_SOCKET_REGISTER_IRQ, &reg);
+    ready.words = 0;
+    for (unsigned int i = 0; i < LKL_HOST_SOCKET_READY_WORDS; i++)
+        ready.slots[i] = 0;
+    CHECK(lkl_net_host_socket(NULL, LKL_HOST_SOCKET_REGISTER_IRQ, &reg) == 0);
     phase = 1; test_tcp(a);
     phase = 2; test_udp();
     phase = 3; test_errors();
