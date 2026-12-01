@@ -153,7 +153,15 @@ class Client:
         for flag in ("folder_exists", "file_exists"):
             if not isinstance(check.get(flag), bool):
                 raise ConsoleError("malformed payload management existence flags")
-        return check, str(PurePosixPath("/data/pldmgr/payloads") / folder / name)
+        # Payload Manager 0.6 stores uploads under payloads/local/<folder>/ and reports
+        # that slot in "existing"; a not-yet-uploaded name gets the same slot.
+        existing = check.get("existing")
+        slot = existing.get("slot") if isinstance(existing, dict) else None
+        if slot is None:
+            slot = "local/" + folder
+        if slot != "local/" + folder:
+            raise ConsoleError(f"unexpected payload slot {slot!r}")
+        return check, str(PurePosixPath("/data/pldmgr/payloads") / slot / name)
 
     def resolve(self, name):
         check, path = self.checked_path(name)

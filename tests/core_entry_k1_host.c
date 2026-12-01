@@ -620,6 +620,11 @@ int lkl_start_kernel(const char *fmt, ...)
     if (m_start_ret == 0) m_ram_wired = 1 << 20;
     return m_start_ret;
 }
+int lkl_select_ostree_boot(const char *bootlink)
+{
+    (void)bootlink;
+    return 0;       /* the host fixture has no OSTree BLS entries */
+}
 int lkl_set_initrd(const void *data, unsigned long size)
 {
     (void)data;
