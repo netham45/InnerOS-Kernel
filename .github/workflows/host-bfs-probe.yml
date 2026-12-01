@@ -1,0 +1,48 @@
+name: Build PS5 host file-write probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      snapshot:
+        description: Full InnerOS-Kernel snapshot commit SHA containing the probe
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: [self-hosted, local-ubuntu]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.snapshot }}
+          persist-credentials: false
+      - name: Build with the pinned PS5 environment and SDK
+        shell: bash
+        env:
+          SNAPSHOT: ${{ inputs.snapshot }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SNAPSHOT"
+          if [[ ! -d .sdk/bin ]]; then
+            # env/run needs a readable SDK mount even to run the installer.
+            bootstrap_sdk=$(mktemp -d)
+            mkdir "$bootstrap_sdk/bin"
+            trap 'rmdir "$bootstrap_sdk/bin" "$bootstrap_sdk"' EXIT
+            LKLFB_PS5_SDK="$bootstrap_sdk" ps5/env/run ps5/install-sdk.sh
+          else
+            ps5/env/run ps5/install-sdk.sh
+          fi
+          ps5/env/run make -C ps5/probes host-bfs-probe
+          cd build/ps5/probes
+          test -s lklfb-host-bfs-probe.elf
+          sha256sum lklfb-host-bfs-probe.elf | tee SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: lklfb-host-bfs-probe
+          path: |
+            build/ps5/probes/lklfb-host-bfs-probe.elf
+            build/ps5/probes/SHA256SUMS
+          if-no-files-found: error
