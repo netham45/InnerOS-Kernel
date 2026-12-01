@@ -57,6 +57,41 @@ void free_initrd_mem(unsigned long start, unsigned long end)
 
 struct lkl_host_operations *lkl_ops;
 static char cmd_line[COMMAND_LINE_SIZE];
+
+/* BOOT mounts the disk after start_kernel. Publish the selected BLS bootlink
+ * before PID 1 runs so /proc/cmdline reports the deployment actually mounted. */
+static char lkl_selected_cmdline[COMMAND_LINE_SIZE];
+
+int lkl_select_ostree_boot(const char *bootlink)
+{
+	const char *old = saved_command_line;
+	const char *arg, *end;
+	size_t prefix, suffix, selected;
+
+	if (!old || !bootlink || bootlink[0] != '/')
+		return -EINVAL;
+	arg = old;
+	for (;;) {
+		while (*arg == ' ') arg++;
+		if (!*arg) return -EINVAL;
+		if (!strncmp(arg, "ostree=", 7)) break;
+		while (*arg && *arg != ' ') arg++;
+	}
+	end = strchrnul(arg, ' ');
+	prefix = arg - old;
+	suffix = strlen(end);
+	selected = strlen(bootlink);
+	if (prefix + 7 + selected + suffix >= sizeof(lkl_selected_cmdline))
+		return -E2BIG;
+	memcpy(lkl_selected_cmdline, old, prefix);
+	memcpy(lkl_selected_cmdline + prefix, "ostree=", 7);
+	memcpy(lkl_selected_cmdline + prefix + 7, bootlink, selected);
+	memcpy(lkl_selected_cmdline + prefix + 7 + selected, end, suffix + 1);
+	saved_command_line = lkl_selected_cmdline;
+	saved_command_line_len = prefix + 7 + selected + suffix;
+	return 0;
+}
+
 static void *init_sem;
 static int init_ret;
 static int is_running;

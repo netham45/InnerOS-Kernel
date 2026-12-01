@@ -10,9 +10,11 @@
  *   2. for every disk used: mknod /dev/vdX, in the ramfs;
  *   3. mount the root disk at /root;
  *   4. mount each extra filesystem at /root<path> (the directory must already exist: the root may be read-only);
+ *   4a. for OSTree select the default BLS entry and resolve its bootlink to the real deployment before the xmounts;
  *   4b. each source-string mount (LKL_BOOT_XMOUNT: bind, overlay, erofs from a file ...), in order, at its ABSOLUTE path (B14: the root assembly an
  *       initramfs does for ostree / SteamOS);
  *   5. chdir to the new root ("/root", or lkl_ctl_boot_args.newroot, symlinks followed); move that mount onto /; chroot .; chdir /.
+ *   6. for OSTree publish /run/ostree-booted with the backing deployment directory's device and inode.
  *
  * The device nodes stay in the old ramfs (the new root may be read-only).  Moving the root mount, rather than only
  * chrooting into /root, makes paths from an old mount namespace resolve without that bootstrap prefix after unshare.
@@ -38,6 +40,16 @@ extern long lkl_syscall(long no, long *params);
 #define NR_chdir     49
 #define NR_chroot    51
 #define AT_FDCWD_    (-100L)
+#define NR_getdents64 61
+#define NR_write 64
+#define NR_readlinkat 78
+#define NR_newfstatat 79
+#define NR_symlinkat 36
+#define O_RDONLY_ 0
+#define O_CREAT_ 0100
+#define O_TRUNC_ 01000
+#define O_DIRECTORY_ 0200000
+#define AT_STATX_SYNC_AS_STAT_ 0
 #define MS_RDONLY_   1L
 #define MS_MOVE_     8192L
 #define MS_BIND_     4096L
@@ -326,6 +338,344 @@ static int early_mount(const char *src, const char *dir, const char *fstype, con
     return 0;
 }
 
+/* OSTree's bootloader entries, not the installation result, determine the
+ * deployment. All paths below are on the mounted sysroot, before switch_root. */
+static unsigned text_len(const char *s)
+{
+    unsigned n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+static int text_eq(const char *a, const char *b)
+{
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+
+static int text_prefix(const char *s, const char *prefix)
+{
+    while (*prefix && *s == *prefix) { s++; prefix++; }
+    return !*prefix;
+}
+
+static int copy_text(char *dst, unsigned cap, const char *src)
+{
+    unsigned n = text_len(src);
+    if (n >= cap) return -1;
+    lkl_copy(dst, src, n + 1);
+    return 0;
+}
+
+static int read_file(const char *path, char *buf, unsigned cap)
+{
+    long fd = sys(NR_openat, AT_FDCWD_, (long)path, O_RDONLY_, 0, 0, 0);
+    long n;
+    if (fd < 0) return -1;
+    n = sys(NR_read, fd, (long)buf, cap - 1, 0, 0, 0);
+    (void)sys(NR_close, fd, 0, 0, 0, 0, 0);
+    if (n < 0 || (unsigned)n == cap - 1) return -1;
+    buf[n] = 0;
+    return (int)n;
+}
+
+static int bls_field(const char *buf, const char *key, char *out, unsigned cap)
+{
+    unsigned k = text_len(key);
+    while (*buf) {
+        const char *line = buf, *end;
+        unsigned n;
+        while (*buf && *buf != '\n') buf++;
+        end = buf;
+        if (*buf) buf++;
+        while (line < end && (*line == ' ' || *line == '\t')) line++;
+        if ((unsigned)(end - line) <= k || !text_prefix(line, key) ||
+            (line[k] != ' ' && line[k] != '\t')) continue;
+        line += k;
+        while (line < end && (*line == ' ' || *line == '\t')) line++;
+        while (end > line && (end[-1] == '\r' || end[-1] == ' ' || end[-1] == '\t')) end--;
+        n = (unsigned)(end - line);
+        if (!n || n >= cap) return -1;
+        lkl_copy(out, line, n); out[n] = 0;
+        return 0;
+    }
+    return -1;
+}
+
+/* BLS compares versions naturally (e.g. 10 > 9), descending; an explicit
+ * loader.conf default overrides version ordering, including rollback. */
+static int version_cmp(const char *a, const char *b)
+{
+    while (*a && *b) {
+        if (*a >= '0' && *a <= '9' && *b >= '0' && *b <= '9') {
+            const char *ae, *be;
+            while (*a == '0') a++;
+            while (*b == '0') b++;
+            ae = a; be = b;
+            while (*ae >= '0' && *ae <= '9') ae++;
+            while (*be >= '0' && *be <= '9') be++;
+            if (ae - a != be - b) return ae > a + (be - b) ? 1 : -1;
+            while (a < ae && *a == *b) { a++; b++; }
+            if (a < ae) return (unsigned char)*a > (unsigned char)*b ? 1 : -1;
+            a = ae; b = be;
+        } else {
+            if (*a != *b) return (unsigned char)*a > (unsigned char)*b ? 1 : -1;
+            a++; b++;
+        }
+    }
+    return *a ? 1 : *b ? -1 : 0;
+}
+
+static int default_match(const char *name, const char *pattern)
+{
+    unsigned i = 0, suffix;
+    while (pattern[i] && pattern[i] != '*') {
+        if (name[i] != pattern[i]) return 0;
+        i++;
+    }
+    if (!pattern[i]) return !name[i];
+    suffix = text_len(pattern + i + 1);
+    return text_len(name) >= i + suffix &&
+        text_eq(name + text_len(name) - suffix, pattern + i + 1);
+}
+
+static int bls_ostree_arg(const char *options, char *out, unsigned cap)
+{
+    const char *p = options;
+    while (*p) {
+        const char *begin;
+        unsigned n;
+        while (*p == ' ' || *p == '\t') p++;
+        begin = p;
+        while (*p && *p != ' ' && *p != '\t') p++;
+        n = (unsigned)(p - begin);
+        if (n > 7 && text_prefix(begin, "ostree=")) {
+            if (n - 7 >= cap) return -1;
+            lkl_copy(out, begin + 7, n - 7); out[n - 7] = 0;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int bls_select(char *ostree, unsigned cap)
+{
+    char conf[1024], preferred[128] = "", best[128] = "", best_version[128] = "";
+    char entry[2048], version[128], options[1024], chosen[256] = "";
+    char dents[4096];
+    long fd, nr;
+    int have = 0, chosen_default = 0;
+    if (read_file("/root/boot/loader/loader.conf", conf, sizeof(conf)) >= 0)
+        (void)bls_field(conf, "default", preferred, sizeof(preferred));
+    fd = sys(NR_openat, AT_FDCWD_, (long)"/root/boot/loader/entries",
+             O_RDONLY_ | O_DIRECTORY_, 0, 0, 0);
+    if (fd < 0) return -1;
+    while ((nr = sys(NR_getdents64, fd, (long)dents, sizeof(dents), 0, 0, 0)) > 0) {
+        unsigned off = 0;
+        while (off < (unsigned)nr) {
+            /* linux_dirent64: ino[8], off[8], reclen[2], type[1], name[] */
+            const char *name = dents + off + 19;
+            unsigned reclen = (unsigned)(unsigned char)dents[off + 16] |
+                              ((unsigned)(unsigned char)dents[off + 17] << 8);
+            unsigned len = text_len(name);
+            char path[256], arg[256];
+            int is_default;
+            if (reclen < 20 || off + reclen > (unsigned)nr || len >= reclen - 19) {
+                (void)sys(NR_close, fd, 0, 0, 0, 0, 0); return -1;
+            }
+            off += reclen;
+            if (!text_prefix(name, "ostree-") || len < 12 ||
+                !text_eq(name + len - 5, ".conf") || len > 100) continue;
+            lkl_copy(path, "/root/boot/loader/entries/", 26);
+            lkl_copy(path + 26, name, len + 1);
+            if (read_file(path, entry, sizeof(entry)) < 0 ||
+                bls_field(entry, "options", options, sizeof(options)) ||
+                bls_field(entry, "version", version, sizeof(version)) ||
+                bls_ostree_arg(options, arg, sizeof(arg))) continue;
+            is_default = preferred[0] && default_match(name, preferred);
+            if (!have || (is_default && !chosen_default) ||
+                (is_default == chosen_default && version_cmp(version, best_version) > 0) ||
+                (is_default == chosen_default && text_eq(version, best_version) &&
+                 version_cmp(best, name) > 0)) {
+                if (copy_text(best, sizeof(best), name) ||
+                    copy_text(best_version, sizeof(best_version), version) ||
+                    copy_text(chosen, sizeof(chosen), arg)) {
+                    (void)sys(NR_close, fd, 0, 0, 0, 0, 0); return -1;
+                }
+                have = 1; chosen_default = is_default;
+            }
+        }
+    }
+    (void)sys(NR_close, fd, 0, 0, 0, 0, 0);
+    if (nr < 0 || !have) return -1;
+    return copy_text(ostree, cap, chosen);
+}
+
+/* Resolve the bootlink's relative symlink to the real deployment directory.
+ * No user-controlled path may escape /root/ostree/deploy. */
+static int deployment_path(const char *bootlink, char *out, unsigned cap)
+{
+    char source[256], path[512], *parts[32];
+    unsigned n, count = 0, i, used;
+    long r;
+    if (!text_prefix(bootlink, "/ostree/boot.") || text_len(bootlink) >= 200) return -1;
+    n = text_len("/root") + text_len(bootlink);
+    if (n >= sizeof(path)) return -1;
+    lkl_copy(path, "/root", 5);
+    lkl_copy(path + 5, bootlink, text_len(bootlink) + 1);
+    r = sys(NR_readlinkat, AT_FDCWD_, (long)path, (long)source, sizeof(source) - 1, 0, 0);
+    if (r < 0 || (unsigned)r >= sizeof(source) - 1) return -1;
+    source[r] = 0;
+    while (n && path[n - 1] != '/') n--;
+    if (n + (unsigned)r >= sizeof(path)) return -1;
+    lkl_copy(path + n, source, (unsigned)r + 1);
+    /* Normalize components without following additional symlinks. */
+    for (i = 0; path[i]; ) {
+        char *component;
+        while (path[i] == '/') i++;
+        if (!path[i]) break;
+        component = path + i;
+        while (path[i] && path[i] != '/') i++;
+        if (path[i]) path[i++] = 0;
+        if (text_eq(component, ".")) continue;
+        if (text_eq(component, "..")) { if (!count) return -1; count--; continue; }
+        if (count == 32) return -1;
+        parts[count++] = component;
+    }
+    used = 0;
+    for (i = 0; i < count; i++) {
+        n = text_len(parts[i]);
+        if (used + n + 1 >= cap) return -1;
+        out[used++] = '/';
+        lkl_copy(out + used, parts[i], n);
+        used += n;
+    }
+    out[used] = 0;
+    return text_prefix(out, "/root/ostree/deploy/") && text_len(out) > 25 ? 0 : -1;
+}
+
+static void put_le64(unsigned char *p, lkl_u64 value)
+{
+    for (unsigned i = 0; i < 8; i++) p[i] = (unsigned char)(value >> (i * 8));
+}
+
+/* GLib's normal-form a{sv}: 8-aligned dictionary entries, key's trailing
+ * framing byte, then one-byte array offsets. Values match prepare-root:
+ * backing-root-device-inode (tt), root.transient, root.transient-ro,
+ * sysroot-ro, composefs and composefs.verity (b). */
+static int ostree_marker(lkl_u64 device, lkl_u64 inode)
+{
+    static const char *keys[] = {
+        "backing-root-device-inode", "root.transient", "root.transient-ro",
+        "sysroot-ro", "composefs", "composefs.verity"
+    };
+    unsigned char data[256], offsets[6];
+    unsigned n = 0, i;
+    long fd, r;
+    char block[64];
+    long root_stat[32];
+    lkl_u64 root_dev;
+    lkl_u32 major, minor;
+    unsigned len;
+    for (i = 0; i < 6; i++) {
+        unsigned k = text_len(keys[i]);
+        while (n & 7) data[n++] = 0;
+        lkl_copy(data + n, keys[i], k + 1); n += k + 1;
+        while (n & 7) data[n++] = 0;
+        if (!i) {
+            put_le64(data + n, device); n += 8;
+            put_le64(data + n, inode); n += 8;
+            data[n++] = 0;
+            lkl_copy(data + n, "(tt)", 4); n += 4;
+        } else {
+            data[n++] = i == 3 || i == 4 ? 1 : 0;
+            data[n++] = 0;
+            data[n++] = 'b';
+        }
+        data[n++] = (unsigned char)(k + 1);
+        offsets[i] = (unsigned char)n;
+    }
+    for (i = 0; i < 6; i++) data[n++] = offsets[i];
+    r = sys(NR_mkdirat, AT_FDCWD_, (long)"/run/ostree", 0755, 0, 0, 0);
+    if (r < 0 && r != -17) return fail("mkdir ostree runtime", "/run/ostree", r);
+    r = sys(NR_mkdirat, AT_FDCWD_, (long)"/run/ostree/.private", 0, 0, 0, 0);
+    if (r < 0 && r != -17) return fail("mkdir ostree private", "/run/ostree/.private", r);
+    /* /var is already mounted from the stateroot; the system generator
+     * must not generate a second var.mount over it. */
+    fd = sys(NR_openat, AT_FDCWD_, (long)"/run/ostree/initramfs-mount-var",
+             O_CREAT_ | O_TRUNC_ | 1, 0644, 0, 0);
+    if (fd < 0) return fail("open mounted-var marker", "/run/ostree/initramfs-mount-var", fd);
+    (void)sys(NR_close, fd, 0, 0, 0, 0, 0);
+    /* systemd uses this link to discover the physical disk behind an
+     * overlay root; the path need not be resolvable until udev runs. */
+    if (sys(NR_newfstatat, AT_FDCWD_, (long)"/sysroot", (long)root_stat, 0, 0, 0) == 0) {
+        root_dev = (lkl_u64)(unsigned long)root_stat[0];
+        major = (lkl_u32)(((root_dev >> 8) & 0xfff) | ((root_dev >> 32) & ~0xfffULL));
+        minor = (lkl_u32)((root_dev & 0xff) | ((root_dev >> 12) & ~0xffULL));
+        if (major) {
+            len = put_text(block, 0, "/dev/block/");
+            len = put_dec(block, len, major);
+            block[len++] = ':';
+            len = put_dec(block, len, minor);
+            block[len] = 0;
+            r = sys(NR_mkdirat, AT_FDCWD_, (long)"/run/systemd", 0755, 0, 0, 0);
+            if (r == 0 || r == -17)
+                (void)sys(NR_symlinkat, (long)block, AT_FDCWD_,
+                          (long)"/run/systemd/volatile-root", 0, 0, 0);
+        }
+    }
+    fd = sys(NR_openat, AT_FDCWD_, (long)"/run/ostree-booted",
+             O_CREAT_ | O_TRUNC_ | 1, 0644, 0, 0);
+    if (fd < 0) return fail("open marker", "/run/ostree-booted", fd);
+    r = sys(NR_write, fd, (long)data, n, 0, 0, 0);
+    (void)sys(NR_close, fd, 0, 0, 0, 0, 0);
+    return r == (long)n ? 0 : fail("write marker", "/run/ostree-booted", r < 0 ? r : -5);
+}
+
+extern int lkl_select_ostree_boot(const char *bootlink);
+
+static int ostree_boot_select(struct lkl_rootfs_cfg *c, lkl_u64 *dev, lkl_u64 *ino)
+{
+    char bootlink[256], deploy[160], marker_path[192];
+    int selected;
+    long st[32], r;
+    unsigned replacement;
+    if (bls_select(bootlink, sizeof(bootlink)) ||
+        deployment_path(bootlink, deploy, sizeof(deploy)))
+        return fail("select BLS deployment", "/root/boot/loader/entries", -22);
+    r = sys(NR_newfstatat, AT_FDCWD_, (long)deploy, (long)st, AT_STATX_SYNC_AS_STAT_, 0, 0);
+    if (r < 0) return fail("stat deployment", deploy, r);
+    *dev = (lkl_u64)(unsigned long)st[0];
+    *ino = (lkl_u64)(unsigned long)st[1];
+    /* The recipe is only a template: apply the bootloader's selected root
+     * consistently to composefs, deployment /etc and shared stateroot /var. */
+    if (copy_text(c->xmounts[0].source, sizeof(c->xmounts[0].source), deploy) ||
+        copy_text(c->xmounts[2].source, sizeof(c->xmounts[2].source), deploy))
+        return fail("deployment path too long", deploy, -36);
+    replacement = text_len(deploy);
+    if (replacement + 13 >= sizeof(c->xmounts[0].source) ||
+        replacement + 4 >= sizeof(c->xmounts[2].source)) return fail("deployment path too long", deploy, -36);
+    lkl_copy(c->xmounts[0].source + replacement, "/.ostree.cfs", 13);
+    lkl_copy(c->xmounts[2].source + replacement, "/etc", 5);
+    /* Deployment lives at .../deploy/C.N; the stateroot var is ../../var. */
+    if (copy_text(marker_path, sizeof(marker_path), deploy)) return LKL_EINVAL;
+    while (replacement && marker_path[replacement - 1] != '/') replacement--;
+    if (replacement < 8) return LKL_EINVAL;
+    marker_path[replacement - 1] = 0;
+    replacement--;
+    while (replacement && marker_path[replacement - 1] != '/') replacement--;
+    if (replacement < 8) return fail("invalid deployment stateroot", deploy, -22);
+    marker_path[replacement - 1] = 0;
+    if (replacement + 3 >= sizeof(c->xmounts[3].source) ||
+        copy_text(c->xmounts[3].source, sizeof(c->xmounts[3].source), marker_path)) return LKL_EINVAL;
+    replacement = text_len(c->xmounts[3].source);
+    lkl_copy(c->xmounts[3].source + replacement, "/var", 5);
+    /* /proc/cmdline is consumed by OSTree's generator and rpm-ostreed after
+     * root assembly; its ostree= must reflect this BLS boot selection. */
+    selected = lkl_select_ostree_boot(bootlink);
+    return selected < 0 ? fail("select kernel cmdline", bootlink, selected) : 0;
+}
+
 int lkl_core_rootfs_body(void *arg)
 {
     struct lkl_rootfs_cfg *c = arg;
@@ -378,6 +728,13 @@ int lkl_core_rootfs_body(void *arg)
         if (r < 0)
             return fail("mount extra", dir, r);
     }
+    lkl_u64 boot_dev = 0, boot_ino = 0;
+    int ostree = c->nxmounts >= 7 && text_eq(c->newroot, "/newroot") &&
+                 text_eq(c->xmounts[0].fstype, "erofs") &&
+                 text_eq(c->xmounts[1].fstype, "overlay") &&
+                 text_eq(c->xmounts[6].path, "/newroot/run");
+    if (ostree && (r = ostree_boot_select(c, &boot_dev, &boot_ino)) != 0)
+        return (int)r;
     for (i = 0; i < c->nxmounts; i++) {
         struct lkl_rootfs_xmount *x = &c->xmounts[i];
         long mf = (long)(x->flags & 0xf);
@@ -453,5 +810,7 @@ int lkl_core_rootfs_body(void *arg)
             return e;
     }
 #endif
+    if (ostree && (r = ostree_marker(boot_dev, boot_ino)) != 0)
+        return (int)r;
     return 0;
 }

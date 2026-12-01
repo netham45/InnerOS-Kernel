@@ -38,7 +38,7 @@ NPROC=$(shell sysctl -n hw.ncpu)
 endif
 
 LDFLAGS_vmlinux += -r
-LKL_ENTRY_POINTS := lkl_start_kernel lkl_set_initrd lkl_sys_halt lkl_syscall lkl_trigger_irq \
+LKL_ENTRY_POINTS := lkl_start_kernel lkl_select_ostree_boot lkl_set_initrd lkl_sys_halt lkl_syscall lkl_trigger_irq \
 	lkl_get_free_irq lkl_put_irq lkl_is_running lkl_va_layout_plan lkl_bug lkl_printf \
 	lkl_init lkl_cleanup lkl_sched_profile_snapshot lkl_cpu_lease_snapshot \
 	lkl_cpu_fatal_snapshot lkl_cpu_lease_profile_snapshot \
