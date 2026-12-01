@@ -541,7 +541,19 @@ static void lkl_swtrace_note(struct task_struct *prev, struct task_struct *next,
 static void lkl_bind_wake_note(unsigned int state);
 static void lkl_bind_who_note(struct task_struct *task);
 
-extern void lkl_capture_sleep_stack(struct task_struct *p, unsigned long frame);
+#ifdef CONFIG_ARCH_STACKWALK
+static __always_inline void lkl_snapshot_sleep(struct task_struct *p, bool jump,
+					     unsigned long frame)
+{
+	if (likely(!READ_ONCE(lkl_sleep_stack_on) || jump ||
+		   !(READ_ONCE(p->__state) & (TASK_NORMAL | __TASK_STOPPED |
+					    __TASK_TRACED | TASK_PARKED | TASK_FROZEN)) ||
+		   READ_ONCE(p->thread.ext_user_parked)))
+		return;
+
+	lkl_capture_sleep_stack(p, frame);
+}
+#endif
 
 #ifdef CONFIG_LKL_SMP
 struct task_struct *__switch_to(struct task_struct *prev,
@@ -568,11 +580,9 @@ struct task_struct *__switch_to(struct task_struct *prev,
 	if (ext_user_exit)
 		lkl_kobs_syscall_nonreturn(prev);
 
-	/* The context records its own stack when it goes to sleep uninterruptibly (/proc/pid/stack, sysrq-w, hung task: arch/lkl/kernel/stacktrace.c; default off). */
-	/* Only a REAL kernel sleep: an external task that is running user code outside the lease (parked) is also in TASK_UNINTERRUPTIBLE, on every syscall/fault exit (g24 hwgl8f: 99.999 % of bind
-	 * wakes find state 2): skipping them keeps the knob's cost to the genuine D sleeps. */
-	if (unlikely(READ_ONCE(lkl_sleep_stack_on) && (READ_ONCE(prev->__state) & TASK_UNINTERRUPTIBLE) && !READ_ONCE(prev->thread.ext_user_parked)))
-		lkl_capture_sleep_stack(prev, (unsigned long)__builtin_frame_address(0));
+#ifdef CONFIG_ARCH_STACKWALK
+	lkl_snapshot_sleep(prev, jump, (unsigned long)__builtin_frame_address(0));
+#endif
 
 	if (unlikely(READ_ONCE(lkl_swtrace_on)))
 		lkl_swtrace_note(state, prev, next, jump);
@@ -698,11 +708,9 @@ struct task_struct *__switch_to(struct task_struct *prev,
 	if (ext_user_exit)
 		lkl_kobs_syscall_nonreturn(prev);
 
-	/* The context records its own stack when it goes to sleep uninterruptibly (/proc/pid/stack, sysrq-w, hung task: arch/lkl/kernel/stacktrace.c; default off). */
-	/* Only a REAL kernel sleep: an external task that is running user code outside the lease (parked) is also in TASK_UNINTERRUPTIBLE, on every syscall/fault exit (g24 hwgl8f: 99.999 % of bind
-	 * wakes find state 2): skipping them keeps the knob's cost to the genuine D sleeps. */
-	if (unlikely(READ_ONCE(lkl_sleep_stack_on) && (READ_ONCE(prev->__state) & TASK_UNINTERRUPTIBLE) && !READ_ONCE(prev->thread.ext_user_parked)))
-		lkl_capture_sleep_stack(prev, (unsigned long)__builtin_frame_address(0));
+#ifdef CONFIG_ARCH_STACKWALK
+	lkl_snapshot_sleep(prev, jump, (unsigned long)__builtin_frame_address(0));
+#endif
 
 	if (unlikely(READ_ONCE(lkl_swtrace_on)))
 		lkl_swtrace_note(prev, next, jump);
@@ -1478,6 +1486,9 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
 	struct thread_info *ti = task_thread_info(p);
 	struct thread_bootstrap_arg *tba;
 
+#ifdef CONFIG_ARCH_STACKWALK
+	p->thread.sleep_trace_n = 0;
+#endif
 	p->thread.acct_key = 0;
 	p->thread.acct_off_start = 0;
 	p->thread.acct_off_total = 0;

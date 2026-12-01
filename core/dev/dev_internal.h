@@ -252,8 +252,7 @@ struct dev_blk_backend {
 #define DEV_BLK_QUEUE_DEPTH 1024              /* ring entries; each indirect request uses one */
 #define DEV_BLK_WB_JOBS 128                    /* cached writes retained after their ring entries have been returned */
 #define DEV_BLK_WB_MAXREQ 65536u               /* the biggest write that is cached; bigger ones go through */
-#define DEV_BLK_WB_BATCH 16u                   /* cached writes merged into one host call (at most; also bounded by the backend's iovec limit) */
-#define DEV_BLK_WB_BATCH_BYTES 262144u         /* ... and bytes */
+#define DEV_BLK_BATCH_BYTES (4u << 20)         /* maximum gathered host write, using up to DEV_BLK_MAX_SEGMENTS vectors */
 
 /* Takes ownership of be->ctx in every case: on success or failure it is released
  * exactly once through be->release (after be->close ran in a worker, when the

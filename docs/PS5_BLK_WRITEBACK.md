@@ -1,6 +1,6 @@
 # virtio-blk write-back cache (PS5)
 
-Status: implemented in `core/dev/dev_blk.c`, host-tested (`core/dev/test/run.sh`, two builds), **not run on the console**.  Target switch: `LKL_TARGET_BLK_WB_BYTES` in `core/include/lkl_target.h` (PS5 2 MiB, FreeBSD tiers 0 = write-through: their behaviour is unchanged).
+The host tests (`core/dev/test/run.sh`) exercise write-back and write-through. The original 2 MiB PS5 ring was verified on the console (see the drain proof below); the widened 4 MiB ring and batches still need a console comparison. `LKL_TARGET_BLK_WB_BYTES` remains zero on FreeBSD and swap stays write-through on both targets.
 
 ## Why
 
@@ -8,8 +8,8 @@ Measured on the m3bint / m3bint3 loaded-desktop runs (`docs/PS5_FIRST_CORE_RUN.m
 
 ## What it does
 
-* A write of at most `DEV_BLK_WB_MAXREQ` (64 KiB, a multiple of 512) is **copied into a 2 MiB ring and completed to the guest at once** (status OK). Space comes from a FIFO ring (`blk_wb_alloc`). Cached jobs have their own pool budget on top of the maximum live request chains across all queues, so cached jobs cannot consume space reserved for write-through.
-* Workers may write disjoint ranges concurrently. Consecutive runnable writes with adjacent sectors merge into a single `pwritev` (at most 16 vectors / 256 KiB). This applies to write-through, including swap: the vectors point to the original guest buffers and the guest gets completion only after the host I/O. Cached and write-through writes are never merged together. The ring reclaims space in allocation order even if host I/O completes out of order.
+* A write of at most `DEV_BLK_WB_MAXREQ` (64 KiB, a multiple of 512) is **copied into a 4 MiB PS5 ring and completed to the guest at once** (status OK). Space comes from a FIFO ring (`blk_wb_alloc`). Cached jobs have their own pool budget on top of the maximum live request chains across all queues, so cached jobs cannot consume space reserved for write-through.
+* Workers may write disjoint ranges concurrently. Consecutive runnable writes with adjacent sectors merge into a single `pwritev` (at most 254 vectors / 4 MiB per batch). Adjacent cached spans of the ring share one host vector; wrapped spans do not. For write-through, including swap, the vectors point to the original guest buffers (direct or indirect descriptors); completion comes only after host I/O. Cached and write-through writes are never merged together. Ring space is reclaimed in allocation order even when host I/O completes out of order.
 * **Order**: overlapping writes keep issue order. A FLUSH starts only after all earlier writes finish and later writes cannot pass it.
 * **Reads** run concurrently with everything, except that a read never starts while a write (cached or not) touching its sectors is incomplete (`dirty[]`: 1024 buckets of 128 sectors, a counter per bucket; collisions only delay a read).  A read therefore always sees the data the guest wrote.
 * **FLUSH** = drain every earlier write to the host file, then `fsync`.  It is answered after that.

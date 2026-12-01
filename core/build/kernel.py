@@ -214,7 +214,7 @@ def main():
         run(*command, 'olddefconfig')
         required = (ROOT / 'config/required-kernel-options.txt').read_text()
         if args.host_mode == 'kernel':
-            required += '\nCONFIG_FTRACE_SYSCALLS=y\n'
+            required += '\nCONFIG_FTRACE_SYSCALLS=y\nCONFIG_STACKTRACE=y\nCONFIG_ARCH_STACKWALK=y\n'
         if args.quartet:
             required += '\nCONFIG_LKL_EXT_USER_QUARTET=y\nCONFIG_INPUT_JOYDEV=y\n'      # the PS5 guest's gamepad needs a /dev/input/js* node (Chromium/CEF, Firefox, GLFW enumerate joydev)
         if args.thp:

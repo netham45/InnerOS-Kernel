@@ -7435,7 +7435,7 @@ static void sched_update_worker(struct task_struct *tsk)
 }
 
 #ifdef CONFIG_LKL_SMP
-static bool lkl_schedule_detached(struct task_struct *tsk);
+static bool __sched lkl_schedule_detached(struct task_struct *tsk);
 #endif
 
 static __always_inline void __schedule_loop(int sched_mode)
@@ -7518,7 +7518,7 @@ static __always_inline void lkl_note_sleep_site(struct task_struct *tsk)
 
 #ifdef CONFIG_LKL_SMP
 /* False only when there is no outer token to drop or this is terminal. */
-static bool lkl_try_direct_block(struct task_struct *p)
+static bool __sched lkl_try_direct_block(struct task_struct *p)
 {
 	struct rq_flags rf;
 	struct rq *rq;
@@ -7562,6 +7562,11 @@ static bool lkl_try_direct_block(struct task_struct *p)
 	}
 #endif
 	p->nvcsw++;
+#ifdef CONFIG_ARCH_STACKWALK
+	/* This native sleep bypasses __switch_to(). Publish before on_cpu=0. */
+	if (unlikely(READ_ONCE(lkl_sleep_stack_on)))
+		lkl_capture_sleep_stack(p, (unsigned long)__builtin_frame_address(0));
+#endif
 	pinned_cpu = is_migration_disabled(p) ? cpu_of(rq) : -1;
 	p->thread.ext_direct_blocked = true;
 	lkl_thread_clear_detached(cpu_of(rq));
@@ -7577,7 +7582,7 @@ static bool lkl_try_direct_block(struct task_struct *p)
 	return true;
 }
 
-static bool lkl_schedule_detached(struct task_struct *tsk)
+static bool __sched lkl_schedule_detached(struct task_struct *tsk)
 {
 	if (!READ_ONCE(tsk->thread.ext_user_parked))
 		return false;

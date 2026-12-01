@@ -55,6 +55,7 @@ config LKL_HOST_FREEBSD_KERNEL
 	bool "Kernel-resident FreeBSD host"
 	depends on 64BIT && OUTPUT_FORMAT = "elf64-x86-64"
 	default n
+	select ARCH_STACKWALK if FRAME_POINTER
 	select ARCH_HAS_ELF_RANDOMIZE if MMU
 	select HAVE_SYSCALL_TRACEPOINTS if MMU
 	select TRACE_IRQFLAGS_SUPPORT if MMU

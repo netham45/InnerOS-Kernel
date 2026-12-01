@@ -1383,7 +1383,7 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
     lkl_guard_arm();                    /* tables are final: shadow them for the DEAD-time comparison (guard.c) */
 
     lkl_vec_ept_track_enable(LKL_TARGET_EPT_PROBE);             /* the last syscall of every endpoint (ps5: ept; default off) */
-    lkl_cpu_prof_configure((LKL_TARGET_PROF_KERNEL ? 15u : 0u) | (LKL_TARGET_SLEEP_STACK ? 16u : 0u) | (LKL_TARGET_RCU_NOWAKE ? 32u : 0u) | (LKL_TARGET_SWTRACE ? 64u : 0u));   /* the kernel's profiling group (off by default); before the kernel runs its first slice */
+    lkl_cpu_prof_configure((LKL_TARGET_PROF_KERNEL ? 15u : 0u) | (LKL_TARGET_RCU_NOWAKE ? 32u : 0u) | (LKL_TARGET_SWTRACE ? 64u : 0u));   /* the kernel's profiling group (off by default); before the kernel runs its first slice */
     *step = 8;                          /* lkl_start_kernel */
     e = lkl_core_guarded(td, start_body, (void *)0);
     if (e == LKL_EOWNERDEAD)

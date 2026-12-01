@@ -3,8 +3,11 @@
 #include <linux/sched.h>
 #include <linux/sched/task.h>
 #include <asm/thread_info.h>
+#include <linux/spinlock.h>
+#include <linux/sysctl.h>
 #include <asm/host_ops.h>
 #include <asm/lkl_stackwalk.h>
+#include <asm/sections.h>
 #include <linux/stacktrace.h>
 #include <linux/sched/debug.h>
 #ifdef LKL_STACK_SELFTEST
@@ -28,7 +31,7 @@
  * The bounds come from host_ops->thread_stack() (the core publishes the private stack of the running context); frames must be 8-byte aligned, strictly
  * ascending and entirely inside [base, base + size); without a usable window the walk stays inside the page of the current frame (asm/lkl_stackwalk.h).
  */
-#ifdef CONFIG_PRINTK
+#if defined(CONFIG_PRINTK) || defined(CONFIG_STACKTRACE) || defined(CONFIG_ARCH_STACKWALK)
 static void lkl_stack_bounds(unsigned long frame, unsigned long *lo, unsigned long *hi)
 {
 	unsigned long size = 0, base = 0;
@@ -37,71 +40,176 @@ static void lkl_stack_bounds(unsigned long frame, unsigned long *lo, unsigned lo
 		base = (unsigned long)lkl_ops->thread_stack(&size);
 	lkl_stack_window(frame, base, size, lo, hi);
 }
+#endif
 
-/* Default OFF (core knob: lkl_cpu_prof_configure bit 16): the capture costs one bounded walk per uninterruptible sleep. */
-bool lkl_sleep_stack_on;
+#ifdef CONFIG_ARCH_STACKWALK
+bool lkl_sleep_stack_on __read_mostly = IS_ENABLED(LKL_SLEEP_DIAG);
 
-void lkl_sleep_stack_enable(bool on)
+#ifdef CONFIG_SYSCTL
+static struct ctl_table lkl_sleep_stack_sysctls[] = {
+	{
+		.procname = "lkl_sleep_stack",
+		.data = &lkl_sleep_stack_on,
+		.maxlen = sizeof(lkl_sleep_stack_on),
+		.mode = 0644,
+		.proc_handler = proc_dobool,
+	},
+};
+
+static int __init lkl_sleep_stack_init(void)
 {
-	WRITE_ONCE(lkl_sleep_stack_on, on);
+	register_sysctl_init("kernel", lkl_sleep_stack_sysctls);
+	return 0;
+}
+late_initcall(lkl_sleep_stack_init);
+#endif
+
+/* __schedule() increments one of these before handing off the task. */
+static unsigned long lkl_task_switches(struct task_struct *p)
+{
+	return READ_ONCE(p->nvcsw) + READ_ONCE(p->nivcsw);
 }
 
-#ifdef CONFIG_PRINTK
-/*
- * The stack of a task that is not running cannot be walked from another context (its frames are on a private core stack that only the running context's window covers: walking
- * them is the host panic described above).  Instead the context records its OWN stack, bounded and safe, at the moment it goes to sleep uninterruptibly (__switch_to ->
- * lkl_capture_sleep_stack, frame pointers) and /proc/pid/stack, sysrq-w and the hung-task detector print that record.  Before this /proc/pid/stack was empty and a task stuck
- * in D could not be located (g24 hwgl8c/R4o: vkcube).
- */
 struct capture_ctx {
-	struct task_struct *p;
+	unsigned long *trace;
 	unsigned int n;
 };
+
+static bool lkl_return_in_text(unsigned long addr)
+{
+	return addr > (unsigned long)_stext && addr <= (unsigned long)_etext;
+}
 
 static int capture_frame(void *data, unsigned long addr)
 {
 	struct capture_ctx *c = data;
 
-	if (c->n >= LKL_SLEEP_TRACE_MAX)
+	if (!lkl_return_in_text(addr))
 		return 1;
-	c->p->thread.sleep_trace[c->n++] = addr;
-	return 0;
+	c->trace[c->n++] = addr;
+	return c->n == LKL_SLEEP_TRACE_MAX;
 }
 
-void lkl_capture_sleep_stack(struct task_struct *p, unsigned long frame);
+/*
+ * Called only for a real sleep, before the outgoing native thread drops its
+ * Linux CPU. Its stack is not task->stack and a task stack ref does not pin
+ * it. Save return addresses, not a pointer into the native stack: the host
+ * can unwind an endpoint and reclaim/reuse its stack during DEAD teardown.
+ */
 void lkl_capture_sleep_stack(struct task_struct *p, unsigned long frame)
 {
-#if defined(CONFIG_FRAME_POINTER) && !defined(__s390__)
+	struct capture_ctx c = { .trace = p->thread.sleep_trace };
 	unsigned long lo, hi;
-	struct capture_ctx c = { .p = p };
 
 	lkl_stack_bounds(frame, &lo, &hi);
 	lkl_stack_walk(frame, lo, hi, capture_frame, &c);
-	p->thread.sleep_trace_n = c.n;
-#else
-	p->thread.sleep_trace_n = 0;
-#endif
+	p->thread.sleep_trace_switches = lkl_task_switches(p);
+	WRITE_ONCE(p->thread.sleep_trace_n, c.n);
 }
 
-/* The recorded trace of a sleeping (uninterruptible) task; 0 entries when there is none (running, or never slept in D). */
-static unsigned int lkl_sleep_stack(struct task_struct *p, unsigned long **trace)
+/* pi_lock excludes wakeups; the scheduler releases on_cpu after the copy. */
+static unsigned int lkl_sleep_trace_count(struct task_struct *p)
 {
-	if (!(READ_ONCE(p->__state) & TASK_UNINTERRUPTIBLE))
+	unsigned int state = READ_ONCE(p->__state);
+
+	if (!state || state == TASK_WAKING || READ_ONCE(p->on_rq) ||
+	    READ_ONCE(p->exit_state) || READ_ONCE(p->thread.ext_user_parked))
 		return 0;
-	*trace = p->thread.sleep_trace;
-	return min_t(unsigned int, p->thread.sleep_trace_n, LKL_SLEEP_TRACE_MAX);
+#ifdef CONFIG_LKL_SMP
+	if (smp_load_acquire(&p->on_cpu))
+		return 0;
+#endif
+	/* A later sleep with capture off or a host jump cannot reuse a record. */
+	if (p->thread.sleep_trace_switches != lkl_task_switches(p))
+		return 0;
+	return READ_ONCE(p->thread.sleep_trace_n);
 }
 
+/* get_wchan() owns pi_lock. Return a PC within the first non-scheduler frame. */
+unsigned long __get_wchan(struct task_struct *p)
+{
+	unsigned int i, n = lkl_sleep_trace_count(p);
+
+	for (i = 0; i < n; i++) {
+		unsigned long ip = p->thread.sleep_trace[i] - 1;
+
+		if (!in_sched_functions(ip))
+			return ip;
+	}
+	return 0;
+}
+
+static unsigned int lkl_read_sleep_stack(struct task_struct *p,
+					 unsigned long *entries)
+{
+	unsigned long flags;
+	unsigned int n;
+
+	/* Remote dump_stack() callers may already hold this lock. */
+	if (!raw_spin_trylock_irqsave(&p->pi_lock, flags))
+		return 0;
+	n = lkl_sleep_trace_count(p);
+	memcpy(entries, p->thread.sleep_trace, n * sizeof(*entries));
+	raw_spin_unlock_irqrestore(&p->pi_lock, flags);
+	return n;
+}
+
+struct walk_ctx {
+	stack_trace_consume_fn consume;
+	void *cookie;
+};
+
+static int consume_frame(void *arg, unsigned long addr)
+{
+	struct walk_ctx *ctx = arg;
+
+	return !lkl_return_in_text(addr) || !ctx->consume(ctx->cookie, addr);
+}
+
+noinline void arch_stack_walk(stack_trace_consume_fn consume, void *cookie,
+			      struct task_struct *task, struct pt_regs *regs)
+{
+	struct walk_ctx ctx = { consume, cookie };
+	unsigned long frame = (unsigned long)__builtin_frame_address(0), lo, hi;
+
+	if (task && task != current) {
+		unsigned long entries[LKL_SLEEP_TRACE_MAX];
+		unsigned int i, n;
+
+		if (regs)
+			return;
+		n = lkl_read_sleep_stack(task, entries);
+		for (i = 0; i < n && consume(cookie, entries[i]); i++)
+			;
+		return;
+	}
+
+	lkl_stack_bounds(frame, &lo, &hi);
+	if (regs) {
+		if (user_mode(regs) || !lkl_return_in_text(regs->ip) ||
+		    !consume(cookie, regs->ip))
+			return;
+		frame = regs->bp;
+	}
+	lkl_stack_walk(frame, lo, hi, consume_frame, &ctx);
+}
+#endif
+
+#ifdef CONFIG_PRINTK
 static void lkl_show_sleep_stack(struct task_struct *task, const char *loglvl)
 {
-	unsigned long *trace = NULL;
-	unsigned int i, n = lkl_sleep_stack(task, &trace);
+#ifdef CONFIG_ARCH_STACKWALK
+	unsigned long entries[LKL_SLEEP_TRACE_MAX];
+	unsigned int i, n = lkl_read_sleep_stack(task, entries);
 
-	printk("%s Call Trace (sleep record):\n", loglvl);
+	if (!n)
+		return;
+	printk("%s Call Trace (sleep):\n", loglvl);
 	for (i = 0; i < n; i++)
-		printk("%s #%02u [<0x%016lx>] %pS\n", loglvl, i, trace[i], (void *)trace[i]);
-}
+		printk("%s #%02u [<0x%016lx>] %pB\n", loglvl, i, entries[i],
+		       (void *)entries[i]);
 #endif
+}
 
 #if defined(CONFIG_FRAME_POINTER) && !defined(__s390__)
 /* Frame layout with frame pointers enabled: struct lkl_stack_frame (asm/lkl_stackwalk.h).  It works on every architecture LKL supports. */
@@ -168,7 +276,7 @@ void show_stack(struct task_struct *task, unsigned long *sp,
 #endif
 #endif
 
-#ifdef CONFIG_STACKTRACE
+#if defined(CONFIG_STACKTRACE) && !defined(CONFIG_ARCH_STACKWALK)
 static int trace_frame(void *data, unsigned long addr)
 {
 	struct stack_trace *t = data;
@@ -183,36 +291,26 @@ static int trace_frame(void *data, unsigned long addr)
 	return 0;
 }
 
+void save_stack_trace(struct stack_trace *trace)
+{
+#if defined(CONFIG_FRAME_POINTER) && !defined(__s390__)
+	unsigned long lo, hi, frame = (unsigned long)__builtin_frame_address(0);
+
+	lkl_stack_bounds(frame, &lo, &hi);
+	lkl_stack_walk(frame, lo, hi, trace_frame, trace);
+#endif
+}
+
 void save_stack_trace_tsk(struct task_struct *tsk, struct stack_trace *trace)
 {
-	unsigned long *rec = NULL;
-	unsigned int i, n;
-
-	if (tsk == current) {
-#if defined(CONFIG_FRAME_POINTER) && !defined(__s390__)
-		unsigned long lo, hi, frame = (unsigned long)__builtin_frame_address(0);
-
-		lkl_stack_bounds(frame, &lo, &hi);
-		lkl_stack_walk(frame, lo, hi, trace_frame, trace);
-#endif
-		return;
-	}
-	n = lkl_sleep_stack(tsk, &rec);
-	for (i = 0; i < n; i++)
-		if (trace_frame(trace, rec[i]))
-			break;
+	if (tsk == current)
+		save_stack_trace(trace);
 }
 #endif
 
 void show_regs(struct pt_regs *regs)
 {
 }
-
-#ifdef CONFIG_STACKTRACE
-void save_stack_trace(struct stack_trace *trace)
-{
-}
-#endif
 
 #ifdef LKL_STACK_SELFTEST
 /*

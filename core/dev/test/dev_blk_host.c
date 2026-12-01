@@ -268,6 +268,7 @@ struct inject { int err; int skip; int count; };      /* err returned (no progre
 static struct inject g_inj_read, g_inj_write, g_inj_fsync;
 static _Atomic int g_max_chunk;                       /* 0 = unlimited bytes per call */
 static _Atomic long g_read_calls, g_write_calls, g_fsync_calls;
+static _Atomic int g_max_write_iovs;
 static _Atomic long g_event_seq; static long g_ev_write_start[8], g_ev_write_end[8], g_ev_fsync[8];
 static _Atomic int g_ev_n_write, g_ev_n_fsync;
 static _Atomic int g_write_delay_us;
@@ -304,7 +305,15 @@ static int mock_io(void *td, int fd, struct mock_uio *u, off_t off, int is_write
     long evstart = 0;
     size_t budget, total = 0;
 
-    if (is_write) atomic_fetch_add(&g_write_calls, 1); else atomic_fetch_add(&g_read_calls, 1);
+    if (is_write) {
+        int n = atomic_load(&g_max_write_iovs);
+
+        while (n < u->uio_iovcnt && !atomic_compare_exchange_weak(&g_max_write_iovs, &n, u->uio_iovcnt))
+            ;
+        atomic_fetch_add(&g_write_calls, 1);
+    } else {
+        atomic_fetch_add(&g_read_calls, 1);
+    }
     if (f == NULL) return 9;                               /* EBADF */
     if (u->uio_segflg != 1) atomic_fetch_add(&g_segflg_bad, 1);
     if (err) return err;
@@ -559,6 +568,7 @@ static void reset_mocks(void)
 {
     memset(&g_inj_read, 0, sizeof(g_inj_read)); memset(&g_inj_write, 0, sizeof(g_inj_write)); memset(&g_inj_fsync, 0, sizeof(g_inj_fsync));
     atomic_store(&g_max_chunk, 0); atomic_store(&g_read_calls, 0); atomic_store(&g_write_calls, 0); atomic_store(&g_fsync_calls, 0);
+    atomic_store(&g_max_write_iovs, 0);
     atomic_store(&g_fdrop_count, 0); atomic_store(&g_close_count, 0); atomic_store(&g_close_in_worker, 0); atomic_store(&g_close_wrong_td, 0); atomic_store(&g_install_wrong_td, 0); atomic_store(&g_finstall_count, 0);
     atomic_store(&g_bad_td, 0); atomic_store(&g_segflg_bad, 0); atomic_store(&g_write_delay_us, 0); atomic_store(&g_log_events, 0);
     atomic_store(&g_write_gate_off, -1);
@@ -708,31 +718,32 @@ static void t_block_event_idx(void)
     end();
 }
 
-static struct blkreq submit_wide(struct drv *d, void *data, int read, int indirect)
+static struct blkreq submit_wide(struct drv *d, void *data, int read, int indirect, unsigned segments, uint64_t sector)
 {
-    enum { SEGMENTS = 254, CHAIN = SEGMENTS + 2, UNIT = 4096 };
+    enum { UNIT = 4096 };
+    const unsigned chain = segments + 2;
     struct blkreq r;
     const unsigned mask = d->q[0].num - 1;
     const unsigned head = d->q[0].next_desc & mask;
-    struct vdesc *table = indirect ? arena_alloc(CHAIN * sizeof(*table)) : d->q[0].desc;
+    struct vdesc *table = indirect ? arena_alloc(chain * sizeof(*table)) : d->q[0].desc;
     const unsigned start = indirect ? 0 : head;
-    const unsigned chain_mask = indirect ? CHAIN - 1 : mask;
+    const unsigned chain_mask = indirect ? UINT16_MAX : mask;
 
     r.hdr = arena_alloc(sizeof(*r.hdr));
     r.status = arena_alloc(1);
     r.hdr->type = read ? 0 : 1;
     r.hdr->prio = 0;
-    r.hdr->sector = 0;
+    r.hdr->sector = sector;
     *r.status = 0xaa;
     table[start] = (struct vdesc){ (uintptr_t)r.hdr, sizeof(*r.hdr), 1, (start + 1) & chain_mask };
-    for (unsigned i = 1; i <= SEGMENTS; i++)
+    for (unsigned i = 1; i <= segments; i++)
         table[(start + i) & chain_mask] = (struct vdesc){
             (uintptr_t)data + (i - 1) * UNIT, UNIT, read ? 3 : 1, (start + i + 1) & chain_mask
         };
-    table[(start + CHAIN - 1) & chain_mask] = (struct vdesc){ (uintptr_t)r.status, 1, 2, 0 };
+    table[(start + chain - 1) & chain_mask] = (struct vdesc){ (uintptr_t)r.status, 1, 2, 0 };
     if (indirect)
-        d->q[0].desc[head] = (struct vdesc){ (uintptr_t)table, CHAIN * sizeof(*table), 4, 0 };
-    d->q[0].next_desc += indirect ? 1 : CHAIN;
+        d->q[0].desc[head] = (struct vdesc){ (uintptr_t)table, chain * sizeof(*table), 4, 0 };
+    d->q[0].next_desc += indirect ? 1 : chain;
     d->q[0].avail->ring[d->q[0].avail_idx & mask] = head;
     d->q[0].avail_idx++;
     __atomic_store_n(&d->q[0].avail->idx, d->q[0].avail_idx, __ATOMIC_RELEASE);
@@ -752,19 +763,63 @@ static void t_wide_sg_io(void)
     for (unsigned i = 0; i < BYTES; i++)
         src[i] = pat(i + 18373);
     atomic_store(&g_max_chunk, 160 * 1024 + 512);
-    wr = submit_wide(&d, src, 0, 1);
+    wr = submit_wide(&d, src, 0, 1, 254, 0);
     drv_notify(&d, 0);
     CHECK(drv_wait_used(&d, 0, 1, 5000));
     CHECK_EQ(*wr.status, 0);
     CHECK_EQ(d.q[0].used->ring[0].id, 0);
     CHECK_EQ(d.q[0].used->ring[0].len, 1);
-    rd = submit_wide(&d, dst, 1, 0);
+    rd = submit_wide(&d, dst, 1, 0, 254, 0);
     drv_notify(&d, 0);
     CHECK(drv_wait_used(&d, 0, 2, 5000));
     CHECK_EQ(*rd.status, 0);
     CHECK_EQ(d.q[0].used->ring[1].id, 1);
     CHECK_EQ(d.q[0].used->ring[1].len, BYTES + 1);
     CHECK(memcmp(src, dst, BYTES) == 0);
+    end();
+}
+
+static long now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
+static void t_wide_swap_batch(void)
+{
+    enum { SEGMENTS = 95, BYTES = SEGMENTS * 4096, SECTOR = 8 };
+    struct drv d;
+    uint32_t first_len = 512;
+    void *first, *data;
+
+    CHECK_EQ(begin(LKL_BOOT_F_DISK_SWAP, (size_t)CAP_SECTORS * 512, &d), 0);
+    first = arena_alloc(first_len);
+    data = arena_alloc(2 * BYTES);
+    memset(data, 0x42, BYTES);
+    memset((char *)data + BYTES, 0x45, BYTES);
+    atomic_store(&g_write_gate_off, 0);
+    struct blkreq held = blk_submit(&d, 1, 0, 1, &first, &first_len, 0);
+    struct blkreq barrier = blk_submit(&d, 4, 0, 0, NULL, NULL, 0);
+    struct blkreq wr0 = submit_wide(&d, data, 0, 1, SEGMENTS, SECTOR);
+    struct blkreq wr1 = submit_wide(&d, (char *)data + BYTES, 0, 0, SEGMENTS, SECTOR + BYTES / 512);
+    drv_notify(&d, 0);
+    long until = now_ms() + 1500;
+    while (g_write_calls == 0 && now_ms() < until)
+        usleep(1000);
+    CHECK_EQ(g_write_calls, 1);
+    CHECK_EQ(__atomic_load_n(&d.q[0].used->idx, __ATOMIC_ACQUIRE), 0);
+    atomic_store(&g_write_gate_off, -1);
+    CHECK(drv_wait_used(&d, 0, 4, 5000));
+    CHECK_EQ(*held.status, 0);
+    CHECK_EQ(*barrier.status, 0);
+    CHECK_EQ(*wr0.status, 0);
+    CHECK_EQ(*wr1.status, 0);
+    CHECK_EQ(g_write_calls, 2);
+    CHECK_EQ(g_max_write_iovs, 2 * SEGMENTS);
+    uint8_t *got = file_bytes(SECTOR * 512, 2 * BYTES);
+    CHECK(memcmp(got, data, 2 * BYTES) == 0);
+    free(got);
     end();
 }
 
@@ -1055,13 +1110,6 @@ int lkl_printf(const char *fmt, ...)
     return 0;
 }
 
-static long now_ms(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
-}
-
 /* Two writes to the same sector keep their issue order (one write at a time: the whole sequence takes the sum of the delays). */
 static void t_overlap_keeps_order(void)
 {
@@ -1301,6 +1349,7 @@ static void t_wb_coalesce(void)
     int used;
     CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, &used), 0);
     CHECK_EQ(g_write_calls, 2);                               /* one held call, then one batch of eight */
+    CHECK_EQ(g_max_write_iovs, 1);                            /* the cached writes are contiguous in the ring too */
     uint8_t *got = file_bytes(720 * 512, 8 * 4096);
     for (int i = 0; i < 8; i++) CHECK(got[i * 4096] == 0x10 + i && got[i * 4096 + 4095] == 0x10 + i);
     free(got);
@@ -1617,6 +1666,7 @@ int main(void)
     t_disjoint_writes_run_together();
     t_block_event_idx();
     t_wide_sg_io();
+    t_wide_swap_batch();
 #ifdef LKL_SMP
     t_multiple_queues();
 #endif

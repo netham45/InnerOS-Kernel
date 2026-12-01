@@ -73,12 +73,12 @@ static int virtio_gpu_vram_mmap(struct drm_gem_object *obj,
 		return -EPERM;
 	vm_flags_clear(vma, VM_MAYEXEC);
 
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
+#if defined(CONFIG_LKL_EXT_USER_QUARTET) && defined(LKL_SLEEP_DIAG)
 	/*
-	 * The wait is uninterruptible (a task in it shows as D).  g24 hwgl8c/R4o: vkcube sat in D-state for minutes right after the host created a host-pointer blob; with the
-	 * sleep-stack diagnostic on (core knob, default off) this names the wait (resource, state, how long).  Behaviour is unchanged: it still waits for the MAP_BLOB reply.
+	 * In a diagnostic kernel, report slow uninterruptible waits for the
+	 * MAP_BLOB reply. The proc stack sysctl does not change this wait.
 	 */
-	if (READ_ONCE(lkl_sleep_stack_on)) {
+	{
 		unsigned long waited = 0;
 
 		while (!wait_event_timeout(vgdev->resp_wq, vram->map_state != STATE_INITIALIZING, 5 * HZ)) {
@@ -86,8 +86,6 @@ static int virtio_gpu_vram_mmap(struct drm_gem_object *obj,
 			pr_warn_ratelimited("virtio-gpu: %s[%d] mmap of blob resource %u still waiting for the MAP_BLOB reply after %lu s (map_state %d)\n",
 					    current->comm, task_pid_nr(current), bo->hw_res_handle, waited, vram->map_state);
 		}
-	} else {
-		wait_event(vgdev->resp_wq, vram->map_state != STATE_INITIALIZING);
 	}
 #else
 	wait_event(vgdev->resp_wq, vram->map_state != STATE_INITIALIZING);

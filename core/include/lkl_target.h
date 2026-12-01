@@ -72,7 +72,7 @@
 #define LKL_TARGET_G0_PROBE 0
 #endif
 #ifndef LKL_TARGET_BLK_WB_BYTES
-#define LKL_TARGET_BLK_WB_BYTES (2u << 20)          /* virtio-blk write-back ring (core/dev/dev_blk.c, docs/PS5_BLK_WRITEBACK.md): a small write is answered from the ring, written to the host later and merged; 0 = write-through */
+#define LKL_TARGET_BLK_WB_BYTES (4u << 20)          /* virtio-blk write-back ring (core/dev/dev_blk.c, docs/PS5_BLK_WRITEBACK.md): a small write is answered from the ring, written to the host later and merged; 0 = write-through */
 #endif
 #define LKL_TARGET_RAM_QUIESCE_MS 5000              /* HALT waits this long for the app that holds RAMMAP windows to quiesce (LKL_RAMMAP_QUIESCE_*) before it revokes them */
 #define LKL_TARGET_GPU_EDID 1                        /* the virtio-gpu scanout offers VIRTIO_GPU_F_EDID + a generated EDID of its current mode (docs/PS5_GPU_EDID.md): the guest lists the standard modes below the native one and KDE gets an output identity of its own */
@@ -202,11 +202,6 @@
 #define LKL_EPT_PROBE 0
 #endif
 #define LKL_TARGET_EPT_PROBE (LKL_EPT_PROBE != 0)
-/* -DLKL_SLEEP_STACK=1 (default off, any target): uninterruptible sleepers record their own stack (kernel arch/lkl/kernel/stacktrace.c); passed to the kernel as profiling bit 16. */
-#ifndef LKL_SLEEP_STACK
-#define LKL_SLEEP_STACK 0
-#endif
-#define LKL_TARGET_SLEEP_STACK (LKL_SLEEP_STACK != 0)
 #define LKL_TARGET_PROF_PERF    ((LKL_PROF_GROUPS & 2) != 0)
 #define LKL_TARGET_PROF_FT      ((LKL_PROF_GROUPS & 4) != 0)
 #define LKL_TARGET_PROF_MW      ((LKL_PROF_GROUPS & 8) != 0)

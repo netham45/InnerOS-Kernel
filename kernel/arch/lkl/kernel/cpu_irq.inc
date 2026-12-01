@@ -293,7 +293,6 @@ void lkl_cpu_prof_configure(unsigned int flags)
 	lkl_wq_acct_enable(!!(flags & 4));
 	lkl_sclat_enable(!!(flags & 8));
 	lkl_bind_prof_enable(!!(flags & 8));
-	lkl_sleep_stack_enable(!!(flags & 16));	/* LKL_TARGET_SLEEP_STACK (default off): a context records its own bounded stack when it sleeps uninterruptibly (/proc/pid/stack, sysrq-w, hung task; arch/lkl/kernel/stacktrace.c) */
 	lkl_swtrace_enable(!!(flags & 64));	/* LKL_TARGET_SWTRACE (default off): the last context switches of the guest test `wakecount` (kernel/arch/lkl/kernel/threads.c) */
 #ifndef CONFIG_LKL_SMP
 	lkl_rcu_nowake_enable(!!(flags & 32));	/* LKL_TARGET_RCU_NOWAKE (default off): rcu_qs() sets RCU_SOFTIRQ pending without waking ksoftirqd (kernel/rcu/tiny.c) */

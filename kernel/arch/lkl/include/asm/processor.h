@@ -46,10 +46,14 @@ static inline void prepare_to_copy(struct task_struct *tsk)
 {
 }
 
+#ifdef CONFIG_ARCH_STACKWALK
+unsigned long __get_wchan(struct task_struct *p);
+#else
 static inline unsigned long __get_wchan(struct task_struct *p)
 {
 	return 0;
 }
+#endif
 
 static inline void flush_thread(void)
 {
@@ -64,11 +68,12 @@ struct lkl_ext_user_fault_state {
 	bool pending;
 };
 
-/* Sleep-stack diagnostic (arch/lkl/kernel/stacktrace.c; runtime knob lkl_sleep_stack_enable, default OFF): a context records its own bounded stack when it sleeps
- * uninterruptibly, so /proc/pid/stack, sysrq-w and the hung-task detector can show where a D-state task sleeps. */
-#define LKL_SLEEP_TRACE_MAX 14
+#ifdef CONFIG_ARCH_STACKWALK
+/* The native sleeper owns its frame until this bounded snapshot is taken. */
+#define LKL_SLEEP_TRACE_MAX 8
 extern bool lkl_sleep_stack_on;
-void lkl_sleep_stack_enable(bool on);
+void lkl_capture_sleep_stack(struct task_struct *p, unsigned long frame);
+#endif
 
 struct thread_struct {
 	struct pt_regs regs;
@@ -90,8 +95,11 @@ struct thread_struct {
 	u32 ldt_applied_n;	/* entries that projection covered (so a shrink zeroes the tail) */
 	struct lkl_ext_user_fault_state fault;
 	u64 cr2;
-	unsigned long sleep_trace[LKL_SLEEP_TRACE_MAX];	/* return addresses of the context's last uninterruptible sleep (captured in __switch_to; /proc/pid/stack, sysrq-w, hung task) */
+#ifdef CONFIG_ARCH_STACKWALK
+	unsigned long sleep_trace[LKL_SLEEP_TRACE_MAX];
+	unsigned long sleep_trace_switches;
 	u8 sleep_trace_n;
+#endif
 	u64 pf_last;		/* page number of this thread previous write fault on an anonymous/shmem mapping (sequential prefault, ext_user/mm_fault.inc) */
 	u8 pf_run;		/* consecutive sequential write faults */
 	struct lkl_ext_user_lifecycle lifecycle;

@@ -196,9 +196,9 @@ blk_overlaps(const struct blk_job *a, const struct blk_job *b)
 
 /* No write may pass an older overlapping write, even one still in the queue. */
 static int
-blk_write_blocked(const struct dev_blk *b, const struct blk_job *older, const struct blk_job *job)
+blk_write_blocked(const struct blk_job *running, const struct blk_job *older, const struct blk_job *job)
 {
-    for (const struct blk_job *r = b->running; r != NULL; r = r->run_next)
+    for (const struct blk_job *r = running; r != NULL; r = r->run_next)
         if (blk_overlaps(r, job))
             return 1;
     for (; older != NULL && older != job; older = older->next)
@@ -243,7 +243,7 @@ pick_runnable(struct dev_blk *b, int dead)
                     barrier = 1;
                     goto skip;
                 }
-            } else if (blk_write_blocked(b, older, j)) {
+            } else if (blk_write_blocked(b->running, older, j)) {
                 if (older == NULL)
                     older = j;
                 goto skip;
@@ -258,16 +258,22 @@ pick_runnable(struct dev_blk *b, int dead)
         j->next = NULL;
         j->batch_next = NULL;
         if (!j->is_read) {
-            j->run_next = b->running;
+            struct blk_job *running = b->running;
+
+            j->run_next = running;
             b->running = j;
-            if (j->write_bytes != 0 && j->write_bytes <= DEV_BLK_WB_BATCH_BYTES) {
+            if (j->write_bytes != 0 && j->write_bytes <= DEV_BLK_BATCH_BYTES) {
                 struct blk_job *tail = j;
                 u32 bytes = j->write_bytes;
                 unsigned n = j->cached ? 1 : (unsigned)j->io.count;
 
                 while ((nx = prev != NULL ? prev->next : b->first) != NULL && nx->write_bytes != 0 && nx->cached == j->cached &&
-                       nx->sec_lo == tail->sec_hi && nx->io.prio == j->io.prio && nx->write_bytes <= DEV_BLK_WB_BATCH_BYTES - bytes &&
-                       n + (nx->cached ? 1 : (unsigned)nx->io.count) <= DEV_BLK_WB_BATCH && !blk_write_blocked(b, older, nx)) {
+                       nx->sec_lo == tail->sec_hi && nx->io.prio == j->io.prio && nx->write_bytes <= DEV_BLK_BATCH_BYTES - bytes) {
+                    const unsigned extra = !nx->cached ? (unsigned)nx->io.count : (tail->wb_off + tail->write_bytes != nx->wb_off);
+
+                    /* The candidate is adjacent to, not overlapping, every member already batched. */
+                    if (n + extra > DEV_BLK_MAX_SEGMENTS || blk_write_blocked(running, older, nx))
+                        break;
                     if (prev != NULL)
                         prev->next = nx->next;
                     else
@@ -281,7 +287,7 @@ pick_runnable(struct dev_blk *b, int dead)
                     tail->batch_next = nx;
                     tail = nx;
                     bytes += nx->write_bytes;
-                    n += nx->cached ? 1 : (unsigned)nx->io.count;
+                    n += extra;
                 }
             }
         }
@@ -363,22 +369,32 @@ blk_wait_req(struct dev_blk *b, int *state, lkl_u32 bound_ms)
 
 /* Gather the already queued writes. Write-through buffers still belong to their virtqueue requests. */
 static int
-blk_write_batch(struct dev_blk *b, struct blk_job *first, unsigned *requests)
+blk_write_batch(struct blk_worker *worker, struct blk_job *first, unsigned *requests)
 {
-    struct dev_iovec iov[DEV_BLK_WB_BATCH];
+    struct dev_blk *b = worker->disk;
+    struct dev_iovec *iov = worker->vec;
     struct dev_blk_req io = { .type = DEV_BLK_TYPE_WRITE, .prio = first->io.prio, .sector = first->sec_lo,
                              .buf = iov, .buf_owned = 1 };
+    const struct blk_job *prev = NULL;
 
     *requests = 0;
     for (struct blk_job *m = first; m != NULL; m = m->batch_next) {
         (*requests)++;
         if (m->cached) {
-            iov[io.count].iov_base = b->wb_buf + m->wb_off;
-            iov[io.count++].iov_len = m->write_bytes;
+            if (prev != NULL && prev->wb_off + prev->write_bytes == m->wb_off) {
+                iov[io.count - 1].iov_len += m->write_bytes;
+            } else {
+                iov[io.count].iov_base = b->wb_buf + m->wb_off;
+                iov[io.count++].iov_len = m->write_bytes;
+            }
         } else {
-            for (int i = 0; i < m->io.count; i++)
-                iov[io.count++] = m->io.buf[i];
+            if (m->io.buf == NULL)
+                dev_virtio_req_slice(m->req, 1, &iov[io.count], (u32)m->io.count);
+            else
+                dev_memcpy(&iov[io.count], m->io.buf, (u32)m->io.count * sizeof(*iov));
+            io.count += m->io.count;
         }
+        prev = m;
     }
     return b->be.request(b->be.ctx, &io);
 }
@@ -475,7 +491,7 @@ blk_worker(void *arg)
             unsigned n, k;
             int flush_err;
 
-            st = blk_write_batch(b, job, &n);
+            st = blk_write_batch(worker, job, &n);
             ft_done = lkl_ft_tsc();
             LKL_FT_SPAN("blk.host_batch", ft_take, ft_done);
             LKL_FT_VALUE("#blk.wb_batch", n);
@@ -516,7 +532,7 @@ blk_worker(void *arg)
         } else if (job->batch_next != NULL) {
             unsigned n;
 
-            st = blk_write_batch(b, job, &n);
+            st = blk_write_batch(worker, job, &n);
             LKL_FT_VALUE("#blk.wt_batch", n);
         } else {
             if (job->io.buf == NULL && job->io.count != 0) {
