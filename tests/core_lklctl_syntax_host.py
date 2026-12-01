@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """tools/lklctl/lklctl.c must parse.  lklctl is built only on FreeBSD (it includes <sys/sysctl.h>), so a syntax
 error in it is invisible to every Linux host test and surfaces as a failed VM setup (04d2f873: an unescaped quote
-in the usage() string).  This test runs a syntax-only compile of the real source with an empty <sys/sysctl.h>
-stub and fails on any error; the second half proves the check detects the 04d2f873 defect by compiling a copy
-with that exact kind of damage (a bare double quote inside a string literal) and requiring a diagnostic."""
+in the usage() string).  This test syntax-checks the real source with minimal FreeBSD header stubs.
+The second half proves the check detects the 04d2f873 defect by compiling a copy with a bare
+double quote inside a string literal and requiring a diagnostic.
+"""
 import os
 import subprocess
 import sys
@@ -24,6 +25,9 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         os.makedirs(os.path.join(tmp, "sys"))
         open(os.path.join(tmp, "sys", "sysctl.h"), "w").close()
+        with open(os.path.join(tmp, "sys", "disk.h"), "w") as disk:
+            disk.write("#include <sys/ioctl.h>\n#include <sys/types.h>\n"
+                       "#define DIOCGMEDIASIZE _IOR('d', 129, off_t)\n")
         rc, errors = syntax_errors(SRC, tmp)
         if rc != 0:
             print("FAIL: lklctl.c does not parse:\n" + "\n".join(errors[:10]))

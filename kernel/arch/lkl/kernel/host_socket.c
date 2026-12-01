@@ -14,6 +14,7 @@
 #include <linux/slab.h>
 #include <linux/capability.h>
 #include <linux/compat.h>
+#include <linux/filter.h>
 #include <linux/socket.h>
 #include <linux/tcp.h>
 #include <linux/udp.h>
@@ -692,18 +693,49 @@ static int host_attach(struct net *net, struct socket *sock, int family,
 	return 0;
 }
 
+static void host_unpublish(struct lkl_host_sock *socket)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&host_sockets_lock, flags);
+	host_slots[host_slot(socket->handle)] = NULL;
+	list_del_rcu(&socket->link);
+	spin_unlock_irqrestore(&host_sockets_lock, flags);
+}
+
+static struct socket *host_dhcp(struct socket *sock)
+{
+	return smp_load_acquire(&host_sk(sock)->dhcp);
+}
+
+struct sock *lkl_host_socket_effective_sk(struct socket *sock);
+struct sock *lkl_host_socket_effective_sk(struct socket *sock)
+{
+	struct sock *sk = sock->sk;
+	struct socket *local;
+
+	if (!lkl_host_sock_is(sk))
+		return sk;
+	local = host_dhcp(sock);
+	return local ? local->sk : sk;
+}
+
 static int host_release_impl(struct socket *sock)
 {
 	struct lkl_host_socket_request request = {0};
 	struct sock *sk = sock->sk;
 	struct lkl_host_sock *socket;
 	struct host_orphan *orphaned = NULL;
-	unsigned long flags;
 	int result;
 
 	if (!sk)
 		return 0;
 	socket = host_sk(sock);
+	if (socket->dhcp) {
+		sock_release(socket->dhcp);
+		result = 0;
+		goto drop_sock;
+	}
 	request.handle = socket->handle;
 	cancel_delayed_work_sync(&socket->cork_work);
 	if (socket->cork_len && sk->sk_type == SOCK_STREAM && !(sock_flag(sk, SOCK_LINGER) && !sk->sk_lingertime)) {
@@ -744,16 +776,14 @@ static int host_release_impl(struct socket *sock)
 
 		(void)host_call(LKL_HOST_SOCKET_SETSOCKOPT, &abort);
 	}
-	spin_lock_irqsave(&host_sockets_lock, flags);
-	host_slots[host_slot(socket->handle)] = NULL;
-	list_del_rcu(&socket->link);
-	spin_unlock_irqrestore(&host_sockets_lock, flags);
+	host_unpublish(socket);
 	if (orphaned) {
 		schedule_delayed_work(&orphaned->work, 0);
 		result = 0;
 	} else {
 		result = host_call(LKL_HOST_SOCKET_CLOSE, &request);
 	}
+drop_sock:
 	sock_orphan(sk);
 	sock->sk = NULL;
 	sock_put(sk);
@@ -1002,6 +1032,123 @@ static int host_check_dgram_address(struct socket *sock, const struct sockaddr *
 	return 0;
 }
 
+static int host_getname_impl(struct socket *sock, struct sockaddr *address, int peer);
+
+static bool host_dhcp_port(struct socket *sock, const struct sockaddr *addr, int len)
+{
+	__be16 port;
+
+	if (sock->type != SOCK_DGRAM ||
+	    (host_sk(sock)->protocol && host_sk(sock)->protocol != IPPROTO_UDP))
+		return false;
+	if (host_sk(sock)->family == AF_INET && len >= (int)sizeof(struct sockaddr_in) &&
+	    (addr->sa_family == AF_INET || addr->sa_family == AF_UNSPEC))
+		port = ((const struct sockaddr_in *)addr)->sin_port;
+	else if (host_sk(sock)->family == AF_INET6 && len >= SIN6_LEN_RFC2133 &&
+		 addr->sa_family == AF_INET6)
+		port = ((const struct sockaddr_in6 *)addr)->sin6_port;
+	else
+		return false;
+	return port == htons(67) || port == htons(68) ||
+	       port == htons(546) || port == htons(547);
+}
+
+static int host_dhcp_copy_options(struct lkl_host_sock *host, struct socket *local)
+{
+	struct sock *old = &host->inet.sk, *sk = local->sk;
+	struct sk_filter *filter;
+	bool charged = true;
+	int on = 1, err;
+	static const int flags[] = { SOCK_BROADCAST, SOCK_LOCALROUTE, SOCK_FILTER_LOCKED };
+
+	lock_sock(old);
+	sk->sk_uid = old->sk_uid;
+	sk->sk_bound_dev_if = old->sk_bound_dev_if;
+	sk->sk_reuse = old->sk_reuse;
+	sk->sk_reuseport = old->sk_reuseport;
+	sk->sk_mark = old->sk_mark;
+	sk->sk_priority = old->sk_priority;
+	sk->sk_rcvbuf = old->sk_rcvbuf;
+	sk->sk_sndbuf = old->sk_sndbuf;
+	sk->sk_userlocks = old->sk_userlocks;
+	sk->sk_rcvtimeo = old->sk_rcvtimeo;
+	sk->sk_sndtimeo = old->sk_sndtimeo;
+	sk->sk_ipv6only = old->sk_ipv6only;
+	for (int i = 0; i < ARRAY_SIZE(flags); i++)
+		if (sock_flag(old, flags[i]))
+			sock_set_flag(sk, flags[i]);
+	filter = rcu_dereference_protected(old->sk_filter, lockdep_sock_is_held(old));
+	if (filter) {
+		charged = sk_filter_charge(sk, filter);
+		if (charged)
+			RCU_INIT_POINTER(sk->sk_filter, filter);
+	}
+	release_sock(old);
+	if (!charged)
+		return -ENOMEM;
+
+	/* DHCP clients configure these options before switching to UDP. */
+	if (host->family == AF_INET) {
+		if (host->ip_tos) {
+			err = ip_setsockopt(sk, IPPROTO_IP, IP_TOS, KERNEL_SOCKPTR(&host->ip_tos), sizeof(int));
+			if (err)
+				return err;
+		}
+		if (host->recv_pktinfo)
+			return ip_setsockopt(sk, IPPROTO_IP, IP_PKTINFO, KERNEL_SOCKPTR(&on), sizeof(on));
+	}
+#if IS_ENABLED(CONFIG_IPV6)
+	if (host->family == AF_INET6 && host->recv_pktinfo)
+		return ipv6_setsockopt(sk, IPPROTO_IPV6, IPV6_RECVPKTINFO,
+				       KERNEL_SOCKPTR(&on), sizeof(on));
+#endif
+	return 0;
+}
+
+static int host_dhcp_bind(struct socket *sock, struct sockaddr *addr, int len)
+{
+	struct lkl_host_sock *host = host_sk(sock);
+	struct lkl_host_socket_request close = { .handle = host->handle };
+	struct sockaddr_storage name;
+	struct socket *local;
+	int err;
+
+	/* Keep the outer waitqueue for epoll registrations made before bind. */
+	mutex_lock(&host->cork_lock);
+	local = host_dhcp(sock);
+	if (local) {
+		err = local->ops->bind(local, addr, len);
+		goto out;
+	}
+	err = host_getname_impl(sock, (struct sockaddr *)&name, 0);
+	if (err < 0)
+		goto out;
+	/* sin_port and sin6_port occupy the same position. */
+	if (((struct sockaddr_in *)&name)->sin_port) {
+		err = -EINVAL;
+		goto out;
+	}
+	err = sock_create_kern(sock_net(sock->sk), host->family, SOCK_DGRAM,
+			       IPPROTO_UDP, &local);
+	if (err)
+		goto out;
+	err = host_dhcp_copy_options(host, local);
+	if (!err)
+		err = local->ops->bind(local, addr, len);
+	if (err) {
+		sock_release(local);
+		goto out;
+	}
+	rcu_assign_pointer(local->sk->sk_wq, &sock->wq);
+	host_unpublish(host);
+	smp_store_release(&host->dhcp, local);
+	wake_up_interruptible_all(&sock->wq.wait);
+	(void)host_call(LKL_HOST_SOCKET_CLOSE, &close);
+out:
+	mutex_unlock(&host->cork_lock);
+	return err;
+}
+
 static int host_bind_impl(struct socket *sock, struct sockaddr *address, int length)
 {
 	struct lkl_host_socket_request request = {
@@ -1009,7 +1156,14 @@ static int host_bind_impl(struct socket *sock, struct sockaddr *address, int len
 		.address = address,
 		.address_length = length,
 	};
-	int result = host_check_bind_address(sock, address, length);
+	struct socket *local = host_dhcp(sock);
+	int result;
+
+	if (local)
+		return local->ops->bind(local, address, length);
+	if (host_dhcp_port(sock, address, length))
+		return host_dhcp_bind(sock, address, length);
+	result = host_check_bind_address(sock, address, length);
 
 	if (result)
 		return result;
@@ -1066,7 +1220,12 @@ static int host_connect_impl(struct socket *sock, struct sockaddr *address,
 		.address = address,
 		.address_length = length,
 	};
-	int result = host_check_connect_address(sock, address, length);
+	struct socket *local = host_dhcp(sock);
+	int result;
+
+	if (local)
+		return local->ops->connect(local, address, length, flags);
+	result = host_check_connect_address(sock, address, length);
 
 	if (result)
 		return result;
@@ -1205,17 +1364,26 @@ static int host_getname_impl(struct socket *sock, struct sockaddr *address, int 
 		.address = address,
 		.address_length = sizeof(struct sockaddr_storage),
 	};
-	int result = host_call(peer ? LKL_HOST_SOCKET_GETPEERNAME :
-		LKL_HOST_SOCKET_GETSOCKNAME, &request);
+	struct socket *local = host_dhcp(sock);
+	int result;
+
+	if (local)
+		return local->ops->getname(local, address, peer);
+	result = host_call(peer ? LKL_HOST_SOCKET_GETPEERNAME :
+			   LKL_HOST_SOCKET_GETSOCKNAME, &request);
 	return result ? result : request.address_length;
 }
 
 static __poll_t host_poll_impl(struct file *file, struct socket *sock,
 	poll_table *wait)
 {
+	struct socket *local;
 	int result;
 
 	sock_poll_wait(file, sock, wait);
+	local = host_dhcp(sock);
+	if (local)
+		return local->ops->poll(file, local, NULL);
 	/* EPOLLPRI (0x002, TCP urgent data) is not a member of enum lkl_host_socket_event: the numbers are epoll's, the core answers it for stream sockets */
 	result = host_ready(sock, LKL_HOST_SOCKET_READABLE |
 		LKL_HOST_SOCKET_WRITABLE | LKL_HOST_SOCKET_ERROR |
@@ -1275,9 +1443,12 @@ static int host_shutdown_impl(struct socket *sock, int how)
 		.how = how,
 	};
 	struct lkl_host_sock *socket = host_sk(sock);
+	struct socket *local = host_dhcp(sock);
 	int result;
 
 	bool deferred = false;
+	if (local)
+		return local->ops->shutdown(local, how);
 
 	if (how != SHUT_RD && sock->type == SOCK_STREAM && READ_ONCE(socket->cork_len)) {
 		mutex_lock(&socket->cork_lock);			/* the FIN follows the data that was held back */
@@ -1333,6 +1504,13 @@ static int host_setsockopt(struct socket *sock, int level, int option,
 	};
 	void *buffer;
 	int val, result;
+	struct socket *local = host_dhcp(sock);
+
+	if (local) {
+		if (level == SOL_SOCKET)
+			return sock_setsockopt(local, level, option, value, length);
+		return local->ops->setsockopt(local, level, option, value, length);
+	}
 
 	if (level == SOL_SOCKET) {
 		/*
@@ -1387,6 +1565,8 @@ static int host_setsockopt(struct socket *sock, int level, int option,
 	result = host_call(LKL_HOST_SOCKET_SETSOCKOPT, &request);
 	if (!result && length >= sizeof(val)) {
 		memcpy(&val, buffer, sizeof(val));
+		if (level == IPPROTO_IP && option == IP_TOS && sock->type == SOCK_DGRAM)
+			host_sk(sock)->ip_tos = val;
 		if ((level == IPPROTO_IP && option == IP_PKTINFO) ||
 		    (level == IPPROTO_IPV6 && option == IPV6_RECVPKTINFO))
 			host_sk(sock)->recv_pktinfo = !!val;
@@ -1491,6 +1671,10 @@ static int host_getsockopt(struct socket *sock, int level, int option,
 	};
 	int length, result;
 	void *buffer;
+	struct socket *local = host_dhcp(sock);
+
+	if (local)
+		return local->ops->getsockopt(local, level, option, value, user_length);
 
 	/* Linux: an option level the protocol does not have is EOPNOTSUPP for getsockopt (ip_getsockopt / udp_lib_getsockopt: SOL_UDP on a TCP socket, SOL_TCP on a UDP one) */
 	if ((level == IPPROTO_UDP && sock->type != SOCK_DGRAM) || (level == IPPROTO_TCP && sock->type != SOCK_STREAM))
@@ -1708,6 +1892,10 @@ static int host_sendmsg_impl(struct socket *sock, struct msghdr *message,
 	int cmsgs = 0;
 	void *buffer;
 	int result;
+	struct socket *local = host_dhcp(sock);
+
+	if (local)
+		return local->ops->sendmsg(local, message, total);
 
 	host_sync_reuse(sock);
 	if (dgram) {
@@ -1869,6 +2057,10 @@ static int host_recvmsg_impl(struct socket *sock, struct msghdr *message,
 	bool waitall = sock->type == SOCK_STREAM && (flags & MSG_WAITALL) &&
 		!(flags & MSG_OOB);
 	bool peek = flags & MSG_PEEK;
+	struct socket *dhcp = host_dhcp(sock);
+
+	if (dhcp)
+		return dhcp->ops->recvmsg(dhcp, message, total, flags);
 
 	host_sync_reuse(sock);
 	if (!length && sock->type != SOCK_DGRAM)
@@ -2029,6 +2221,10 @@ static int host_ioctl(struct socket *sock, unsigned int command,
 		.command = command,
 	};
 	int value, result;
+	struct socket *local = host_dhcp(sock);
+
+	if (local)
+		return local->ops->ioctl(local, command, argument);
 
 	if (command != SIOCINQ)
 		return -ENOIOCTLCMD;

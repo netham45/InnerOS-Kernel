@@ -113,6 +113,7 @@
 #include <asm/host_ops.h>
 int lkl_host_socket_create(struct net *net, int family, int type, int protocol,
 			   struct socket *sock, int kern);
+struct sock *lkl_host_socket_effective_sk(struct socket *sock);
 
 #ifdef CONFIG_NET_RX_BUSY_POLL
 unsigned int sysctl_net_busy_read __read_mostly;
@@ -2402,6 +2403,7 @@ int do_sock_getsockopt(struct socket *sock, bool compat, int level,
 {
 	int max_optlen __maybe_unused = 0;
 	const struct proto_ops *ops;
+	struct sock *sk;
 	int err;
 
 	err = security_socket_getsockopt(sock, level, optname);
@@ -2412,8 +2414,9 @@ int do_sock_getsockopt(struct socket *sock, bool compat, int level,
 		copy_from_sockptr(&max_optlen, optlen, sizeof(int));
 
 	ops = READ_ONCE(sock->ops);
+	sk = lkl_host_socket_effective_sk(sock);
 	if (level == SOL_SOCKET) {
-		err = sk_getsockopt(sock->sk, level, optname, optval, optlen);
+		err = sk_getsockopt(sk, level, optname, optval, optlen);
 	} else if (unlikely(!ops->getsockopt)) {
 		err = -EOPNOTSUPP;
 	} else {
@@ -2426,7 +2429,7 @@ int do_sock_getsockopt(struct socket *sock, bool compat, int level,
 	}
 
 	if (!compat)
-		err = BPF_CGROUP_RUN_PROG_GETSOCKOPT(sock->sk, level, optname,
+		err = BPF_CGROUP_RUN_PROG_GETSOCKOPT(sk, level, optname,
 						     optval, optlen, max_optlen,
 						     err);
 

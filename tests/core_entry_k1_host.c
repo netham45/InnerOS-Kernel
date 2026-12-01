@@ -421,8 +421,16 @@ int lkl_ext_user_vfork_wait(void *t) { (void)t; return 0; }
 int lkl_mm_selftest(void *td, void *a) { (void)td; (void)a; return LKL_ENOSYS; }      /* core/mm test op (HostOps): not exercised here */
 int lkl_external_task_sclat_get(void *t, unsigned long long *o) { (void)t; (void)o; return 0; }
 int lkl_external_task_acct_stamps(void *t, void *o) { (void)t; memset(o, 0, 24); return 0; }
-static unsigned long long m_noted_ns; static int m_noted_calls;
-void lkl_external_task_note_user_ns(void *t, unsigned long long ns) { (void)t; __atomic_fetch_add(&m_noted_ns, ns, __ATOMIC_RELAXED); __atomic_fetch_add(&m_noted_calls, 1, __ATOMIC_RELAXED); }
+static unsigned long long m_noted_ns;
+static int m_noted_calls;
+static unsigned int m_noted_cpu;
+void lkl_external_task_note_user_ns(void *t, lkl_u64 ns, unsigned int cpu)
+{
+    (void)t;
+    __atomic_fetch_add(&m_noted_ns, ns, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&m_noted_calls, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&m_noted_cpu, cpu, __ATOMIC_RELAXED);
+}
 int lkl_external_task_queue_signal(void *t, const void *i) { (void)t; (void)i; return 0; }
 int lkl_dev_errno_bsd_to_linux(int e) { return e; }
 int lkl_net_selftest(struct lkl_ctl_test_net_args *a) { a->size = a->size; return 0; }
@@ -1301,9 +1309,13 @@ static void test_k6_user_time(void)
     vec_note_user_time(td, &kt); CHECK_EQ(m_noted_calls, 0);
     /* on: the first entry only takes the baseline; later entries note (delta * tick) */
     lkl_core_kabi.k_UTICK_NS = 7874016;
+    lkl_core_kabi.thread_td_oncpu = 20;
+    *(unsigned *)(td + 20) = 1;
     CHECK_EQ(vec_user_time_due(td, &kt), 1);                                    /* first fast syscall must let ordinary entry establish the baseline */
-    *uticks = 100; vec_note_user_time(td, &kt); CHECK_EQ(m_noted_calls, 0); CHECK_EQ(kt.reserved[0] >> 32, 1);
+    *uticks = 100; vec_note_user_time(td, &kt); CHECK_EQ(m_noted_calls, 0);
+    CHECK_EQ((unsigned)kt.reserved[0], 100u); CHECK_EQ(vec_user_time_due(td, &kt), 0);
     *uticks = 103; vec_note_user_time(td, &kt); CHECK_EQ(m_noted_calls, 1); CHECK_EQ(m_noted_ns, 3ull * 7874016);
+    CHECK_EQ(m_noted_cpu, lkl_vec_host_vcpu(td));
     vec_note_user_time(td, &kt); CHECK_EQ(m_noted_ns, 3ull * 7874016);          /* no ticks since: noted 0 (adds nothing) */
     kt.reserved[0] = ((unsigned long long)1 << 32) | 0xfffffffeu;               /* u32 counter wrap is a plain forward delta */
     *uticks = 2; m_noted_ns = 0; vec_note_user_time(td, &kt); CHECK_EQ(m_noted_ns, 4ull * 7874016);

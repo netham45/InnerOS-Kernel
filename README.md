@@ -53,6 +53,7 @@ lklctl boot --ram-mib 512 --disk-rw root.ext4 \
 
 With `--netdev`, wildcard and external-interface Linux TCP/UDP binds use
 the same port on the host. FreeBSD enforces conflicts and reserved ports.
+UDP ports 67, 68, 546, and 547 stay on the guest network, not on the host.
 Loopback-only binds can use a different native loopback port to keep guest
 aliases distinct. Binding port zero reports the host's ephemeral assignment.
 On PS5 and FreeBSD, stock guest SSH uses TCP 22 if sshd is running and can bind.

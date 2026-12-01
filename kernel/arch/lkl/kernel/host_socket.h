@@ -36,9 +36,11 @@ struct lkl_host_sock {
 	struct inet_sock inet;		/* FIRST: &inet.sk is the struct sock (host_sk(), inet_sk()) */
 	struct list_head link;
 	unsigned long handle;
+	struct socket *dhcp;		/* published after the first successful DHCP bind */
 	int family;
 	int protocol;
 	int unicast_ifindex;
+	int ip_tos;			/* preserved on the DHCP packet-to-UDP switch */
 	bool recv_pktinfo;
 	bool recv_hoplimit;
 	bool recv_tos;			/* IP_RECVTOS */
