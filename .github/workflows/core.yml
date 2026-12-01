@@ -136,7 +136,7 @@ jobs:
             notes+=(--notes 'LKL_MM_DIAG=1 diagnostics build')
           fi
           if [[ "$G0_PROBE" == 1 ]]; then
-            notes+=(--prerelease --notes 'G0 probe build — not for normal use')
+            notes+=(--notes 'G0 probe build — not for normal use')
           fi
-          gh release create --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+          gh release create --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --prerelease \
             "${notes[@]}" -- "$GITHUB_REF_NAME" release/*
