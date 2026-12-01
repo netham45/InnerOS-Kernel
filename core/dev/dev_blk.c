@@ -5,7 +5,8 @@
  * never take the CPU lease: completion publishes the used ring under the queue's host mutex and raises the device irq source (lkl-irq takes the lease).
  *
  * Ordering: disjoint writes can run concurrently, overlapping writes keep issue order, and FLUSH is a write barrier in both directions. Reads can run alongside both, except that a
- * read never starts while a write touching its sector buckets is incomplete.
+ * read never starts while an incomplete write overlaps its range.
+ * Prefer eligible reads over queued bursts of writes, and leave a worker available to start them even at full write depth.
  *
  * Write-back cache (LKL_TARGET_BLK_WB_BYTES != 0; PS5 only, docs/PS5_BLK_WRITEBACK.md). A write of up to DEV_BLK_WB_MAXREQ bytes is copied into a bounded ring and COMPLETED TO THE
  * GUEST AT ONCE; the workers write it to the host file later, merging consecutive adjacent sectors into one host call. Exactly the contract of a disk with a volatile write cache (the
@@ -50,8 +51,14 @@ struct blk_job {
     u8 ft_dirty;                        /* a read that was skipped at least once because a write touching its sectors was incomplete (function timers: where the read's queue wait went) */
 };
 
-#define BLK_DIRTY_BUCKETS 1024u         /* incomplete writes by 128-sector (64 KiB) bucket: a read starts only when none of its buckets has one (collisions only delay) */
+#define BLK_DIRTY_BUCKETS 1024u         /* 64 KiB buckets are a fast negative filter for read/write overlap */
 #define BLK_BUCKET_SHIFT 7
+#define BLK_READ_BURST 8u               /* give a runnable writer (including FLUSH) a turn */
+#define BLK_MIXED_BATCH_BYTES (256u << 10)
+
+struct blk_queue {
+    struct blk_job *first, *last;
+};
 
 struct blk_worker {
     struct dev_blk *disk;
@@ -67,7 +74,11 @@ struct dev_blk {
     void *wb_submit_lock;               /* cached producers only: reserve, copy, publish in ring allocation order */
     u32 kick;                           /* bumped (then lkl_host_wake) for every change a worker must look at: work queued, open/close requested, stop */
     u32 done;                           /* bumped (then lkl_host_wake) when an open/close request or a cache drain finished */
-    struct blk_job *first, *last, *available, *running;
+    struct blk_queue reads, writes;
+    struct blk_job *available, *running;
+    u32 readers, writers;               /* active worker calls, not jobs within a batch */
+    u32 active_write_bytes;              /* bytes in all outstanding host write calls */
+    u32 read_streak;                     /* priority reads selected while a writer was queued */
     int stopping;
     int close_req;                      /* 0 none, 1 requested, 2 running, 3 done */
     int open_req;                       /* same states: backend open() runs on a worker (its curthread is a thread of the kproc) */
@@ -202,100 +213,163 @@ blk_write_blocked(const struct blk_job *running, const struct blk_job *older, co
         if (blk_overlaps(r, job))
             return 1;
     for (; older != NULL && older != job; older = older->next)
-        if (!older->is_read && blk_overlaps(older, job))
+        if (blk_overlaps(older, job))
             return 1;
     return 0;
 }
 
-/* Under b->lock: pick work in issue order, skipping reads with dirty sectors and writes with unresolved dependencies.
- * Reads may cross a FLUSH, but writes on either side of one cannot run together. After DEAD, keep only acknowledged cached writes. */
-static struct blk_job *
-pick_runnable(struct dev_blk *b, int dead)
+static int
+blk_read_blocked(const struct dev_blk *b, const struct blk_job *job)
 {
-    struct blk_job *prev = NULL, *older = NULL, *j, *nx;
-    int barrier = b->running != NULL && b->running->is_flush;
+    if (!blk_dirty_hit(b, job->sec_lo, job->sec_hi))
+        return 0;
+    /* A bucket may be dirty anywhere within 64 KiB, or because of a 64 MiB alias.
+     * Only actual overlap gates reads; a running FLUSH cannot change read data. */
+    for (const struct blk_job *w = b->running; w != NULL; w = w->run_next)
+        if (!w->is_flush && blk_overlaps(w, job))
+            return 1;
+    for (const struct blk_job *w = b->writes.first; w != NULL; w = w->next)
+        if (!w->is_flush && blk_overlaps(w, job))
+            return 1;
+    return 0;
+}
 
-    for (j = b->first; j != NULL; j = nx) {
+/* Helpers below run under b->lock. Reads do not participate in the write/FLUSH fence. */
+static void
+blk_unlink(struct blk_queue *q, struct blk_job *prev, struct blk_job *job)
+{
+    if (prev != NULL)
+        prev->next = job->next;
+    else
+        q->first = job->next;
+    if (q->last == job)
+        q->last = prev;
+    job->next = NULL;
+}
+
+static void
+blk_drop_queue(struct dev_blk *b, struct blk_queue *q)
+{
+    struct blk_job *job;
+
+    while ((job = q->first) != NULL) {
+        q->first = job->next;
+        job->next = b->available;
+        b->available = job;
+    }
+    q->last = NULL;
+}
+
+static struct blk_job *
+blk_pick_read(struct dev_blk *b)
+{
+    struct blk_queue *q = &b->reads;
+    struct blk_job *prev = NULL, *j;
+
+    for (j = q->first; j != NULL; prev = j, j = j->next) {
+        if (blk_read_blocked(b, j)) {
+            j->ft_dirty = 1;
+            continue;
+        }
+        blk_unlink(q, prev, j);
+        b->readers++;
+        if (b->writes.first != NULL && b->read_streak < BLK_READ_BURST)
+            b->read_streak++;
+        return j;
+    }
+    return NULL;
+}
+
+static struct blk_job *
+blk_pick_write(struct dev_blk *b, int dead)
+{
+    struct blk_queue *q = &b->writes;
+    struct blk_job *prev = NULL, *older = NULL, *j, *nx;
+    const int barrier = b->running != NULL && b->running->is_flush;
+    u32 room, limit;
+
+    /* Don't queue every worker behind one vnode's non-preemptible writes. */
+    if ((DEV_BLK_WORKERS > 1 && b->writers >= DEV_BLK_WORKERS - 1) || (barrier && !dead))
+        return NULL;
+    room = b->active_write_bytes < DEV_BLK_BATCH_BYTES ?
+           DEV_BLK_BATCH_BYTES - b->active_write_bytes : 0;
+    limit = (b->reads.first != NULL || b->readers != 0) && room > BLK_MIXED_BATCH_BYTES ?
+            BLK_MIXED_BATCH_BYTES : room;
+    for (j = q->first; j != NULL; j = nx) {
         nx = j->next;
-        if (dead && !j->cached) {                                /* its completion would run Linux: never answered; drop it */
-            if (prev != NULL)
-                prev->next = nx;
-            else
-                b->first = nx;
-            if (b->last == j)
-                b->last = prev;
-            if (!j->is_read && !j->is_flush)
+        if (dead && !j->cached) {
+            blk_unlink(q, prev, j);
+            if (!j->is_flush)
                 blk_dirty_add(b, j->sec_lo, j->sec_hi, -1);
             j->next = b->available;
             b->available = j;
             continue;
         }
-        if (j->is_read) {
-            if (blk_dirty_hit(b, j->sec_lo, j->sec_hi)) {
-                j->ft_dirty = 1;
-                goto skip;
-            }
-        } else {
-            if (barrier)
-                goto skip;
-            if (j->is_flush) {
-                if (b->running != NULL || older != NULL) {
-                    barrier = 1;
-                    goto skip;
-                }
-            } else if (blk_write_blocked(b->running, older, j)) {
-                if (older == NULL)
-                    older = j;
-                goto skip;
-            }
+        if (barrier)
+            goto skip;
+        if (j->is_flush) {
+            if (b->running != NULL || older != NULL)
+                break;
+        } else if (blk_write_blocked(b->running, older, j)) {
+            if (older == NULL)
+                older = j;
+            goto skip;
         }
-        if (prev != NULL)
-            prev->next = nx;
-        else
-            b->first = nx;
-        if (b->last == j)
-            b->last = prev;
-        j->next = NULL;
+        /* Don't let smaller successors starve a write that needs the budget to drain. */
+        if (b->active_write_bytes != 0 && j->write_bytes > room)
+            break;
+        blk_unlink(q, prev, j);
         j->batch_next = NULL;
-        if (!j->is_read) {
-            struct blk_job *running = b->running;
+        struct blk_job *running = b->running;
+        struct blk_job *tail = j;
+        u32 bytes = j->write_bytes;
+        unsigned n = j->cached ? 1 : (unsigned)j->io.count;
 
-            j->run_next = running;
-            b->running = j;
-            if (j->write_bytes != 0 && j->write_bytes <= DEV_BLK_BATCH_BYTES) {
-                struct blk_job *tail = j;
-                u32 bytes = j->write_bytes;
-                unsigned n = j->cached ? 1 : (unsigned)j->io.count;
+        j->run_next = running;
+        b->running = j;
+        /* The mixed limit applies to merging, never to an individual guest request. */
+        while (bytes != 0 && bytes < limit && (nx = prev != NULL ? prev->next : q->first) != NULL &&
+               nx->write_bytes != 0 && nx->cached == j->cached && nx->sec_lo == tail->sec_hi &&
+               nx->io.prio == j->io.prio && nx->write_bytes <= limit - bytes) {
+            const unsigned extra = !nx->cached ? (unsigned)nx->io.count : (tail->wb_off + tail->write_bytes != nx->wb_off);
 
-                while ((nx = prev != NULL ? prev->next : b->first) != NULL && nx->write_bytes != 0 && nx->cached == j->cached &&
-                       nx->sec_lo == tail->sec_hi && nx->io.prio == j->io.prio && nx->write_bytes <= DEV_BLK_BATCH_BYTES - bytes) {
-                    const unsigned extra = !nx->cached ? (unsigned)nx->io.count : (tail->wb_off + tail->write_bytes != nx->wb_off);
-
-                    /* The candidate is adjacent to, not overlapping, every member already batched. */
-                    if (n + extra > DEV_BLK_MAX_SEGMENTS || blk_write_blocked(running, older, nx))
-                        break;
-                    if (prev != NULL)
-                        prev->next = nx->next;
-                    else
-                        b->first = nx->next;
-                    if (b->last == nx)
-                        b->last = prev;
-                    nx->next = NULL;
-                    nx->batch_next = NULL;
-                    nx->run_next = b->running;
-                    b->running = nx;
-                    tail->batch_next = nx;
-                    tail = nx;
-                    bytes += nx->write_bytes;
-                    n += extra;
-                }
-            }
+            /* The candidate is adjacent to, not overlapping, every member already batched. */
+            if (n + extra > DEV_BLK_MAX_SEGMENTS || blk_write_blocked(running, older, nx))
+                break;
+            blk_unlink(q, prev, nx);
+            nx->batch_next = NULL;
+            nx->run_next = b->running;
+            b->running = nx;
+            tail->batch_next = nx;
+            tail = nx;
+            bytes += nx->write_bytes;
+            n += extra;
         }
+        b->read_streak = 0;
+        b->writers++;
+        b->active_write_bytes += bytes;
         return j;
 skip:
         prev = j;
     }
     return NULL;
+}
+
+static struct blk_job *
+pick_runnable(struct dev_blk *b, int dead)
+{
+    struct blk_job *j;
+
+    if (dead) {
+        blk_drop_queue(b, &b->reads);
+        return blk_pick_write(b, 1);
+    }
+    if (b->read_streak < BLK_READ_BURST || b->writes.first == NULL) {
+        j = blk_pick_read(b);
+        return j != NULL ? j : blk_pick_write(b, 0);
+    }
+    j = blk_pick_write(b, 0);
+    return j != NULL ? j : blk_pick_read(b);
 }
 
 /* Under b->lock. Leave completed cache entries in the ring until its allocation-order prefix is done. */
@@ -307,6 +381,7 @@ blk_unrun(struct dev_blk *b, struct blk_job *job)
     while (*pp != job)
         pp = &(*pp)->run_next;
     *pp = job->run_next;
+    b->active_write_bytes -= job->write_bytes;
     if (!job->is_flush)
         blk_dirty_add(b, job->sec_lo, job->sec_hi, -1);
 }
@@ -414,8 +489,13 @@ blk_complete(struct dev_blk *b, struct blk_job *job, int st, lkl_u64 take, lkl_u
         DEV_ATOMIC_ADD(&dev_stats.blk_errors, 1);
     *job->status = (u8)st;
     lkl_host_hlock_lock(b->lock);
-    if (ordered)
+    if (ordered) {
         blk_unrun(b, job);
+        if (kick)
+            b->writers--;
+    } else {
+        b->readers--;
+    }
     job->next = b->available;
     b->available = job;
     lkl_host_hlock_unlock(b->lock);
@@ -510,6 +590,7 @@ blk_worker(void *arg)
                 LKL_FT_SPAN("blk.wb_dirty", m->ft_enq, ft_done);
                 m->wb_done = 1;
             }
+            b->writers--;
             blk_wb_reap(b);
             k = b->wb_live;
             lkl_host_hlock_unlock(b->lock);
@@ -677,11 +758,13 @@ blk_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
     job->ft_enq = lkl_ft_tsc();
     job->ft_dirty = 0;
     ft_depth = __atomic_add_fetch(&b->ft_inflight, 1, __ATOMIC_RELAXED);
-    if (b->last != NULL)
-        b->last->next = job;
+    struct blk_queue *pending = job->is_read ? &b->reads : &b->writes;
+
+    if (pending->last != NULL)
+        pending->last->next = job;
     else
-        b->first = job;
-    b->last = job;
+        pending->first = job;
+    pending->last = job;
     lkl_host_hlock_unlock(b->lock);
     if (wb_submit_lock != NULL)
         lkl_host_hlock_unlock(wb_submit_lock);
@@ -728,7 +811,6 @@ static void
 blk_shutdown(struct dev_vdev *dev)
 {
     struct dev_blk *b = (struct dev_blk *)dev;
-    struct blk_job *j;
     int i, n = b->nworkers;
 
     if (n > 0) {
@@ -759,12 +841,8 @@ blk_shutdown(struct dev_vdev *dev)
     }
     lkl_host_hlock_lock(b->lock);
     b->stopping = 1;
-    while ((j = b->first) != NULL) {    /* drop queued work: the guest is gone */
-        b->first = j->next;
-        j->next = b->available;
-        b->available = j;
-    }
-    b->last = NULL;
+    blk_drop_queue(b, &b->reads);        /* drop queued work: the guest is gone */
+    blk_drop_queue(b, &b->writes);
     lkl_host_hlock_unlock(b->lock);
     blk_kick(b);
     for (i = 0; i < n; i++) {
@@ -810,7 +888,7 @@ dev_blk_add(const struct dev_blk_backend *be, u32 nqueues, int *id_out)
 {
     struct dev_blk *b;
     u32 njobs;
-    int i, err;
+    int err;
 
     if (be == NULL)
         return LKL_EINVAL;

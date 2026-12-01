@@ -273,7 +273,7 @@ static _Atomic long g_event_seq; static long g_ev_write_start[8], g_ev_write_end
 static _Atomic int g_ev_n_write, g_ev_n_fsync;
 static _Atomic int g_write_delay_us;
 static _Atomic int g_write_delay_all_us;                /* every write sleeps this long (concurrency tests) */
-static _Atomic long g_write_gate_off;                    /* hold a host write at this byte offset until released */
+static _Atomic long g_write_gate_off, g_read_gate_off;     /* hold a host call at this offset; -2 holds all, -1 disables */
 static _Atomic int g_log_events;
 static pthread_mutex_t g_inj_m = PTHREAD_MUTEX_INITIALIZER;
 
@@ -324,9 +324,13 @@ static int mock_io(void *td, int fd, struct mock_uio *u, off_t off, int is_write
         if (n < 8) g_ev_write_start[n] = evstart;
     }
     if (is_write) { int d = atomic_exchange(&g_write_delay_us, 0); if (d) usleep(d); d = atomic_load(&g_write_delay_all_us); if (d) usleep(d); }
-    if (is_write)
-        for (int i = 0; i < 3000 && atomic_load(&g_write_gate_off) == off; i++)
-            usleep(1000);
+    for (int i = 0; i < 3000; i++) {
+        long gate = atomic_load(is_write ? &g_write_gate_off : &g_read_gate_off);
+
+        if (gate != off && gate != -2)
+            break;
+        usleep(1000);
+    }
     budget = atomic_load(&g_max_chunk) ? (size_t)atomic_load(&g_max_chunk) : (size_t)-1;
     if (budget > (size_t)u->uio_resid) budget = (size_t)u->uio_resid;
     while (budget > 0 && u->uio_iovcnt > 0) {
@@ -572,6 +576,7 @@ static void reset_mocks(void)
     atomic_store(&g_fdrop_count, 0); atomic_store(&g_close_count, 0); atomic_store(&g_close_in_worker, 0); atomic_store(&g_close_wrong_td, 0); atomic_store(&g_install_wrong_td, 0); atomic_store(&g_finstall_count, 0);
     atomic_store(&g_bad_td, 0); atomic_store(&g_segflg_bad, 0); atomic_store(&g_write_delay_us, 0); atomic_store(&g_log_events, 0);
     atomic_store(&g_write_gate_off, -1);
+    atomic_store(&g_read_gate_off, -1);
     atomic_store(&g_event_seq, 0); atomic_store(&g_ev_n_write, 0); atomic_store(&g_ev_n_fsync, 0); atomic_store(&g_trigger_count, 0);
     g_fget_err = g_finstall_err = 0; g_fail_thread_create = 0;
     memset(g_kproc_table, 0, sizeof(g_kproc_table));
@@ -591,10 +596,10 @@ static void fresh_backing(size_t bytes)
     g_files[3].real_fd = g_backing_fd; g_files[3].refs = 1;
 }
 
-static int begin_queues(lkl_u32 flags, size_t backing_bytes, struct drv *d, int queues)
+static int begin_queues(lkl_u32 flags, size_t backing_bytes, size_t capacity_bytes, struct drv *d, int queues)
 {
     int id = -1, err;
-    struct lkl_boot_disk disk = { .fd = 3, .flags = flags, .size = (uint64_t)CAP_SECTORS * 512 };
+    struct lkl_boot_disk disk = { .fd = 3, .flags = flags, .size = capacity_bytes };
     reset_mocks();
     fresh_backing(backing_bytes);
     g_files[3].refs = 1;
@@ -611,7 +616,7 @@ static int begin_queues(lkl_u32 flags, size_t backing_bytes, struct drv *d, int 
 
 static int begin(lkl_u32 flags, size_t backing_bytes, struct drv *d)
 {
-    return begin_queues(flags, backing_bytes, d, 1);
+    return begin_queues(flags, backing_bytes, (size_t)CAP_SECTORS * 512, d, 1);
 }
 
 static void end(void)
@@ -786,6 +791,106 @@ static long now_ms(void)
     return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
 }
 
+static void t_read_bypasses_queued_writes(void)
+{
+    enum { WRITES = 4, READ_SECTOR = 16 };      /* disjoint from, but in the same 64 KiB bucket as, write 0 */
+    struct drv d;
+    struct blkreq writes[WRITES];
+    uint32_t len = 4096;
+    void *write, *read;
+
+    CHECK_EQ(begin(LKL_BOOT_F_DISK_SWAP, (size_t)CAP_SECTORS * 512, &d), 0);
+    write = arena_alloc(len);
+    read = arena_alloc(len);
+    memset(write, 0x93, len);
+    atomic_store(&g_write_gate_off, -2);
+    for (unsigned i = 0; i < WRITES; i++)
+        writes[i] = blk_submit(&d, 1, 128 * i, 1, &write, &len, 0);
+    drv_notify(&d, 0);
+    long until = now_ms() + 1000;
+    while (g_write_calls < WRITES - 1 && now_ms() < until)
+        usleep(1000);
+    CHECK_EQ(g_write_calls, WRITES - 1);
+    struct blkreq rd = blk_submit(&d, 0, READ_SECTOR, 1, &read, &len, 1);
+    drv_notify(&d, 0);
+    CHECK(drv_wait_used(&d, 0, 1, 500));
+    CHECK_EQ(*rd.status, 0);
+    CHECK_EQ(((unsigned char *)read)[0], pat(READ_SECTOR * 512));
+    CHECK_EQ(g_write_calls, WRITES - 1);
+    CHECK_EQ(__atomic_load_n(&d.q[0].used->idx, __ATOMIC_ACQUIRE), 1);
+    atomic_store(&g_write_gate_off, -1);
+    CHECK(drv_wait_used(&d, 0, WRITES + 1, 5000));
+    for (unsigned i = 0; i < WRITES; i++)
+        CHECK_EQ(*writes[i].status, 0);
+    end();
+}
+
+static void t_active_read_caps_write_merge(void)
+{
+    enum { HOLD_SECTOR = 128, DATA_SECTOR = 256 };
+    uint32_t big = 256 * 1024, mid = 128 * 1024, small = 4096;
+    struct drv d;
+    struct blkreq r[4], rd;
+    void *p, *dst;
+
+    CHECK_EQ(begin(LKL_BOOT_F_DISK_SWAP, (size_t)CAP_SECTORS * 512, &d), 0);
+    p = arena_alloc(big);
+    dst = arena_alloc(small);
+    memset(p, 0x34, big);
+    atomic_store(&g_read_gate_off, 0);
+    atomic_store(&g_write_gate_off, HOLD_SECTOR * 512);
+    rd = blk_submit(&d, 0, 0, 1, &dst, &small, 1);
+    r[0] = blk_submit(&d, 1, HOLD_SECTOR, 1, &p, &small, 0);
+    r[1] = blk_submit(&d, 4, 0, 0, NULL, NULL, 0);
+    r[2] = blk_submit(&d, 1, DATA_SECTOR, 1, &p, &mid, 0);
+    r[3] = blk_submit(&d, 1, DATA_SECTOR + mid / 512, 1, &p, &big, 0);
+    drv_notify(&d, 0);
+    long until = now_ms() + 1000;
+    while ((g_read_calls == 0 || g_write_calls == 0) && now_ms() < until)
+        usleep(1000);
+    CHECK_EQ(g_read_calls, 1);
+    CHECK_EQ(g_write_calls, 1);
+    atomic_store(&g_write_gate_off, -1);
+    CHECK(drv_wait_used(&d, 0, 4, 500));
+    CHECK_EQ(g_write_calls, 3);     /* 384 KiB total, so two calls while the read is active */
+    CHECK_EQ(g_fsync_calls, 1);
+    CHECK_EQ(__atomic_load_n(&d.q[0].used->idx, __ATOMIC_ACQUIRE), 4);
+    for (unsigned i = 0; i < 4; i++)
+        CHECK_EQ(*r[i].status, 0);
+    atomic_store(&g_read_gate_off, -1);
+    CHECK(drv_wait_used(&d, 0, 5, 5000));
+    CHECK_EQ(*rd.status, 0);
+    end();
+}
+
+static void t_outstanding_write_bytes_are_bounded(void)
+{
+    enum { WRITES = 3, SPAN = 2 << 20, GAP = 64 << 10 };
+    struct drv d;
+    struct blkreq reqs[WRITES];
+    const size_t capacity = WRITES * (SPAN + GAP);
+    uint32_t len = SPAN;
+    void *src;
+
+    CHECK_EQ(begin_queues(LKL_BOOT_F_DISK_SWAP, capacity, capacity, &d, 1), 0);
+    src = arena_alloc(SPAN);
+    memset(src, 0x29, len);
+    atomic_store(&g_write_gate_off, -2);
+    for (unsigned i = 0; i < WRITES; i++)
+        reqs[i] = blk_submit(&d, 1, i * ((SPAN + GAP) / 512), 1, &src, &len, 0);
+    drv_notify(&d, 0);
+    long until = now_ms() + 500;
+    while (g_write_calls < WRITES && now_ms() < until)
+        usleep(1000);
+    CHECK_EQ(g_write_calls, 2);     /* writer slots still available, byte budget exhausted */
+    atomic_store(&g_write_gate_off, -1);
+    CHECK(drv_wait_used(&d, 0, WRITES, 5000));
+    CHECK_EQ(g_write_calls, WRITES);
+    for (unsigned i = 0; i < WRITES; i++)
+        CHECK_EQ(*reqs[i].status, 0);
+    end();
+}
+
 static void t_wide_swap_batch(void)
 {
     enum { SEGMENTS = 95, BYTES = SEGMENTS * 4096, SECTOR = 8 };
@@ -843,7 +948,7 @@ static void t_multiple_queues(void)
     uint32_t bytes = 16384;
     int used;
 
-    CHECK_EQ(begin_queues(0, (size_t)CAP_SECTORS * 512, &d, 2), 0);
+    CHECK_EQ(begin_queues(0, (size_t)CAP_SECTORS * 512, (size_t)CAP_SECTORS * 512, &d, 2), 0);
     mmio_w(&d, 0x014, 0);
     CHECK(mmio_r(&d, 0x010) & (1u << 12));
     {
@@ -1667,6 +1772,9 @@ int main(void)
     t_block_event_idx();
     t_wide_sg_io();
     t_wide_swap_batch();
+    t_read_bypasses_queued_writes();
+    t_active_read_caps_write_merge();
+    t_outstanding_write_bytes_are_bounded();
 #ifdef LKL_SMP
     t_multiple_queues();
 #endif
