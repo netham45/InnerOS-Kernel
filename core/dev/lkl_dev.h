@@ -120,7 +120,7 @@ int  lkl_gpu_blob_export(lkl_u32 res_id, int *kfd);
 /* struct lkl_gpu_stats lives in lkl_bridge_abi.h (it is also what `lklctl bridge stats` returns). */
 void lkl_dev_gpu_stats(struct lkl_gpu_stats *out);
 void lkl_dev_gpu_wl_cursor_counts(lkl_u64 out[9]);      /* core/dev/dev_gpu_wl.c: UPDATE_CURSORs seen, set_cursor sent (image, hide), skipped (not ready, outside, no serial, no image), MOVE_CURSOR positions sent / not sent (no virtual pointer) */
-void lkl_dev_gpu_pipe_dump(void);                       /* core/dev/dev_gpu_pipe.inc (-DLKL_GPU_PIPE=1 only): the display-pipeline window lines `ps5: gpipe ...`, the deltas since the previous call; called by the profile dump */
+void lkl_dev_gpu_pipe_dump(lkl_u64 tsc_khz);             /* 15 s profile sampler: display and command pipeline windows */
 
 /* The headless presenter's display (plan 3.20 hot-plug: what the Wayland client does when the outer compositor appears or goes): connected = 0 unplugs the connector (GET_DISPLAY_INFO
  * reports enabled = 0, the DISPLAY event is raised, held flushes complete), 1 replugs it, with the new mode when w and h are nonzero.  Needs a device with a scanout: 0, or a FreeBSD

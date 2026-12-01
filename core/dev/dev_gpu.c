@@ -778,6 +778,10 @@ gpu_ft_done(u32 type, lkl_u64 enq)
     }
 }
 
+#if LKL_TARGET_GPU_PIPE
+static void gpc_record(const struct gpu_job *j, u64 end);
+#endif
+
 /* The request is done: publish the used ring (never while the core is DEAD or the device stops: the guest is gone) and recycle the job. */
 void
 job_finish(struct gpu_dev *g, struct gpu_job *j, u32 used)
@@ -786,8 +790,11 @@ job_finish(struct gpu_dev *g, struct gpu_job *j, u32 used)
     u32 ft_type = j->hdr.type;
     lkl_u64 ft_enq = j->ft_enq;
 
-    if (!gpu_should_abort(g))
+    if (!gpu_should_abort(g)) {
+        GPIPE_RESULT(j);                           /* direct completions, including cursorq */
         dev_virtio_req_complete(req, used);
+        GPIPE_NOTIFIED(j);
+    }
     GPIPE_JOB_DONE(g, j);
     gpu_ft_done(ft_type, ft_enq);
     job_put(g, j);
@@ -800,6 +807,7 @@ job_resp(struct gpu_dev *g, struct gpu_job *j, u32 type, const void *payload, u3
     struct vgpu_hdr r;
     u32 w = 0;
 
+    GPIPE_RESULT(j);
     dev_memset(&r, 0, sizeof(r));
     r.type = type;
     if (j->hdr.flags & VGPU_FLAG_FENCE) {
@@ -916,14 +924,17 @@ fence_inverted(struct gpu_dev *g, const struct gpu_job *j)
 }
 
 static void
-ring_complete_upto(struct gpu_dev *g, struct gpu_ctx *c, struct gpu_ring *r, u64 seq)
+ring_complete_upto(struct gpu_dev *g, struct gpu_ctx *c, struct gpu_ring *r, u64 seq, u64 bell_tsc)
 {
     struct gpu_job *j;
 
+    (void)bell_tsc;
     while ((j = r->head) != NULL && j->seq <= seq) {
         r->head = j->next;
         if (r->head == NULL)
             r->tail = NULL;
+        /* Other jobs held behind the same ring already had a result. */
+        GPIPE_FENCE_DONE(j, j->pp_done != 0 ? j->pp_done : bell_tsc);
         GST_SUB(g, fences_pending, 1);
         GST_ADD(g, fences_completed, 1);
         if (c->capset_id != GPU_CAPSET_ID && (j->hdr.flags & VGPU_FLAG_FENCE)) {
@@ -964,6 +975,7 @@ ctx_fail_fences(struct gpu_dev *g, struct gpu_ctx *c)
                 r->tail = NULL;
             GST_SUB(g, fences_pending, 1);
             GST_ADD(g, fences_failed, 1);
+            GPIPE_FENCE_FAIL(j);
             job_resp(g, j, VGPU_RESP_ERR_UNSPEC, NULL, 0);
         }
     }
@@ -1296,6 +1308,7 @@ capset_ensure(struct gpu_dev *g)
 static void
 job_reply(struct gpu_dev *g, struct gpu_job *j, u32 type, const void *payload, u32 plen)
 {
+    GPIPE_RESULT(j);
     if ((j->hdr.flags & VGPU_FLAG_FENCE) && !(j->hdr.flags & VGPU_FLAG_INFO_RING_IDX) && plen <= sizeof(j->payload) && sc_defer_fenced(g, j, type, payload, plen))
         return;                                     /* behind a fenced flush still waiting for its frame: the driver signals every smaller fence of the timeline */
     if ((j->hdr.flags & VGPU_FLAG_FENCE) && plen <= sizeof(j->payload)) {
@@ -1356,6 +1369,7 @@ do_capset(struct gpu_dev *g, struct gpu_job *j)
         return;
     }
     /* header + the cached bytes (truncated to the writable space) */
+    GPIPE_RESULT(j);
     {
         struct vgpu_hdr r;
 
@@ -1752,6 +1766,7 @@ submit_finish_inner(struct gpu_dev *g, struct gpu_ctx *c, int e)
         if (fenced) {
             for (k = 0; k < n; k++)
                 if ((jobs[k]->hdr.flags & VGPU_FLAG_FENCE) != 0) {
+                    GPIPE_FENCE_ARM(jobs[k]);
                     ring_append(g, r, jobs[k], base + ++nf, VGPU_RESP_OK_NODATA, NULL, 0);    /* in arrival order: the ring answers them in order when the one sync of the submit signals */
                     queued[k] = 1;
                     GST_ADD(g, fences_submitted, 1);
@@ -2050,6 +2065,10 @@ do_submit(struct gpu_dev *g, struct gpu_job *j)
             }
             heap = 1;
         }
+#if LKL_TARGET_GPU_PIPE
+        for (u32 k = 0; k < vs->nmore; k++)
+            GPIPE_BATCH_START(vs->more[k], j);
+#endif
         {
             u32 k, off = 0, got;
             struct gpu_job *jj;
@@ -2797,6 +2816,7 @@ handle_job(struct gpu_dev *g, struct gpu_job *j)
     pp_ctx = j->hdr.ctx_id;
 #endif
     if (j->cursor) {                                /* cursorq: nothing is answered */
+        GPIPE_START(j);
         if (!sc_handle(g, j))
             job_finish(g, j, 0);
         LKL_FT_END("gpu.cursor", ft0);
@@ -2958,6 +2978,7 @@ recheck:
             }
         }
     }
+    GPIPE_START(j);
     ft_type = j->hdr.type;                          /* the job may be recycled once answered */
     switch (j->hdr.type) {
     case VGPU_CMD_GET_DISPLAY_INFO:   do_display_info(g, j); break;
@@ -3054,7 +3075,13 @@ handle_event(struct gpu_dev *g, const struct gpu_evt *ev)
         vt_fd_close(g, r->bell_fd);
         r->bell_fd = -1;
         r->bell_gen = 0;
-        ring_complete_upto(g, c, r, r->bell_seq);
+        ring_complete_upto(g, c, r, r->bell_seq,
+#if LKL_TARGET_GPU_PIPE
+                           ev->bell_tsc
+#else
+                           0
+#endif
+        );
         if (r->head != NULL && c->c.status_pending) {
             c->rewait_rings |= 1ull << ring;        /* the next SYNC_WAIT is a transaction: it goes out when the pending status is done (submit_finish) */
             return;
@@ -3104,8 +3131,9 @@ handle_event(struct gpu_dev *g, const struct gpu_evt *ev)
 
 /* The event queue: the pump pushes, the worker pops (both under g->lock). */
 static void
-evq_push(struct gpu_dev *g, u64 cookie, lkl_s64 data, u32 flags)
+evq_push(struct gpu_dev *g, u64 cookie, lkl_s64 data, u32 flags, u64 bell_tsc)
 {
+    (void)bell_tsc;
     lkl_host_hlock_lock(g->lock);
     if (g->evq_tail - g->evq_head < g->evq_cap) {
         struct gpu_evt *e = &g->evq[g->evq_tail % g->evq_cap];
@@ -3113,6 +3141,9 @@ evq_push(struct gpu_dev *g, u64 cookie, lkl_s64 data, u32 flags)
         e->cookie = cookie;
         e->data = data;
         e->flags = flags;
+#if LKL_TARGET_GPU_PIPE
+        e->bell_tsc = bell_tsc;
+#endif
         g->evq_tail++;
     } else {
         g->evq_dropped++;                           /* cannot happen: at most one armed registration per ring and per context */
@@ -3229,18 +3260,24 @@ gpu_bell_main(void *arg)
 
     for (;;) {
         int n = DK(kq_op)(td, LKL_KQ_WAIT, g->kq, -1, NULL, ev, 16, -1), i;
+        u64 bell_tsc = 0;
 
         if (__atomic_load_n(&g->bell_stop, __ATOMIC_ACQUIRE))
             break;
         if (n < 0) {
             if (n == -GB_EINTR)
                 continue;
-            evq_push(g, GPU_CK_MAKE(GPU_CK_PUMP, 0, 0, 1), 0, 0);      /* the wait is broken: tell the worker, then stop */
+            evq_push(g, GPU_CK_MAKE(GPU_CK_PUMP, 0, 0, 1), 0, 0, 0);   /* the wait is broken: tell the worker, then stop */
             gpu_kick(g);
             break;
         }
-        for (i = 0; i < n; i++)
-            evq_push(g, (u64)(unsigned long)ev[i].udata, ev[i].data, ev[i].flags);
+        for (i = 0; i < n; i++) {
+#if LKL_TARGET_GPU_PIPE
+            if (bell_tsc == 0 && GPU_CK_KIND((u64)(unsigned long)ev[i].udata) == GPU_CK_BELL)
+                bell_tsc = GPIPE_TSC();
+#endif
+            evq_push(g, (u64)(unsigned long)ev[i].udata, ev[i].data, ev[i].flags, bell_tsc);
+        }
         if (n > 0)
             gpu_kick(g);
     }
@@ -3798,7 +3835,7 @@ lkl_dev_gpu_display(int connected, lkl_u32 w, lkl_u32 h)
         return LKL_ENXIO;
     if (g->sc.cfg_w == 0 || !g->sc.headless || (connected && (w != 0 || h != 0) && (w < 32 || h < 32 || (u64)w * h > GPU_SC_MAX_PIXELS)))
         return LKL_EINVAL;
-    evq_push(g, GPU_CK_MAKE(GPU_CK_DISPLAY, 0, 0, 0), (lkl_s64)((u64)w | ((u64)h << 32)), connected ? 1u : 0u);
+    evq_push(g, GPU_CK_MAKE(GPU_CK_DISPLAY, 0, 0, 0), (lkl_s64)((u64)w | ((u64)h << 32)), connected ? 1u : 0u, 0);
     gpu_kick(g);
     return 0;
 }

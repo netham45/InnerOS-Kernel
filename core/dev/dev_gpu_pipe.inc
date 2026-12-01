@@ -12,6 +12,8 @@ static struct gpipe pp_snap, pp_prev;
 static lkl_u64 pp_prev_ms;
 static lkl_u32 pp_prev_ring;
 
+static void gpc_reset(void);
+
 #define PPR(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
 #define PPADD(x, v) ((void)__atomic_add_fetch(&(x), (v), __ATOMIC_RELAXED))
 
@@ -117,6 +119,7 @@ gpu_pipe_reset(void)
     pp_prev_ms = 0;
     pp_prev_ring = 0;
     dev_memset(&pl, 0, sizeof(pl));
+    gpc_reset();
 }
 
 /* The statistics start over; the contexts keep their identity and the frame in the pipeline is left alone (a measurement that begins while the device runs: every word is cleared with a relaxed store, the worker
@@ -154,6 +157,8 @@ pp_tidx(lkl_u32 type)
     return 34u;
 }
 
+#include "dev_gpu_cmd_prof.inc"
+
 static lkl_u32
 pp_ctx_row(struct gpu_dev *g, lkl_u32 id)
 {
@@ -168,6 +173,7 @@ pp_ctx_row(struct gpu_dev *g, lkl_u32 id)
 void
 gpu_pipe_enq(struct gpu_job *j)
 {
+    j->pp_enq_tsc = GPIPE_TSC();
     j->pp_enq = gpu_now_ns();
     j->pp_take = j->pp_park = 0;
     j->pp_fid = 0;
@@ -524,7 +530,7 @@ pp_line(const char *name, const struct gpipe_h *c, const struct gpipe_h *p)
 }
 
 void
-lkl_dev_gpu_pipe_dump(void)
+lkl_dev_gpu_pipe_dump(lkl_u64 tsc_khz)
 {
     struct gpipe *c = &pp_snap, *p = &pp_prev;
     lkl_u64 now_ms = gpu_now_ms(), win, busy = 0, d[GPW_N], di, dn, dj, de, fr[GPR_N], tot_fr = 0;
@@ -532,6 +538,7 @@ lkl_dev_gpu_pipe_dump(void)
     char nm[40];
 
     dev_memcpy(c, &gpu_pipe, sizeof(*c));
+    gpc_dump(tsc_khz);
     win = pp_prev_ms != 0 ? now_ms - pp_prev_ms : 0;
     for (i = 0; i < GPW_N; i++) {
         d[i] = c->busy_ns[i] >= p->busy_ns[i] ? c->busy_ns[i] - p->busy_ns[i] : c->busy_ns[i];

@@ -581,6 +581,69 @@ static void test_pipe_dumb_mirror(void)
     }
 }
 
+#if LKL_TARGET_GPU_PIPE
+/* Inspect the real ring: every completed submit contributes to three stages,
+ * only retired fences contribute to the fourth, and a subsequent dump is empty. */
+static void test_pipe_cmd_rows(unsigned min_submits, unsigned min_fences)
+{
+    static const char *const names[] = {"queue", "exec", "notify", "fence"};
+    unsigned count[4] = {0}, bins[4] = {0}, top = 0;
+    unsigned long long prev = ~0ull;
+    lkl_u64 cur = 0;
+    lkl_u32 got, lost;
+    char buf[32768], *line, *save;
+
+    do {
+        got = lkl_host_log_read(&cur, buf, sizeof(buf) - 1, &lost);
+    } while (got != 0);
+    lkl_dev_gpu_pipe_dump(1600000);                    /* fixed scale for this test */
+    got = lkl_host_log_read(&cur, buf, sizeof(buf) - 1, &lost);
+    CHECK(got > 0 && lost == 0);
+    buf[got] = '\0';
+    for (line = strtok_r(buf, "\n", &save); line != NULL; line = strtok_r(NULL, "\n", &save)) {
+        unsigned i, n, b, c[8], rank, type, ctx, bytes;
+        unsigned long long av, p50, p99, max, fence, tsc, total, q, ex, notify, wait;
+        char stage[16];
+
+        if (sscanf(line, "ps5: gpipe cmd-phase type=0x207 stage=%15s n=%u avg_us=%llu p50_us<=%llu p99_us<=%llu max_us=%llu",
+                   stage, &n, &av, &p50, &p99, &max) == 6) {
+            for (i = 0; i < 4 && strcmp(stage, names[i]) != 0; i++)
+                ;
+            CHECK(i < 4 && count[i] == 0 && av <= max && p50 <= p99);
+            if (i < 4)
+                count[i] = n;
+            if (strcmp(stage, "exec") == 0)
+                puts(line);
+        } else if (sscanf(line, "ps5: gpipe cmd-hist type=0x207 stage=%15s b=%u counts=%u,%u,%u,%u,%u,%u,%u,%u",
+                          stage, &b, &c[0], &c[1], &c[2], &c[3], &c[4], &c[5], &c[6], &c[7]) == 10) {
+            for (i = 0; i < 4 && strcmp(stage, names[i]) != 0; i++)
+                ;
+            CHECK(i < 4 && b % 8 == 0 && b <= 32);
+            if (i < 4)
+                for (unsigned k = 0; k < 8; k++)
+                    bins[i] += c[k];
+        } else if (sscanf(line, "ps5: gpipe cmd-slow rank=%u type=0x%x ctx=%u bytes=%u fence=%llu tsc=%llu us=%llu/%llu/%llu/%llu/%llu",
+                          &rank, &type, &ctx, &bytes, &fence, &tsc, &total, &q, &ex, &notify, &wait) == 11) {
+            CHECK(rank == ++top && total <= prev && q + ex + notify <= total && total - q - ex - notify <= 2 && wait <= ex);
+            prev = total;
+            if (type == 0x207)
+                CHECK(ctx == 11 && bytes == sizeof(struct vgpu_cmd_submit) + 4);
+            if (rank == 1)
+                puts(line);
+        }
+    }
+    CHECK(count[0] >= min_submits && count[0] == count[1] && count[1] == count[2]);
+    CHECK(count[3] >= min_fences && count[3] < count[2]);
+    for (unsigned i = 0; i < 4; i++)
+        CHECK(count[i] == bins[i]);
+    CHECK(top == 8);
+    lkl_dev_gpu_pipe_dump(1600000);
+    got = lkl_host_log_read(&cur, buf, sizeof(buf) - 1, &lost);
+    buf[got] = '\0';
+    CHECK(strstr(buf, "gpipe cmd-") == NULL);
+}
+#endif
+
 /* The instrumentation records what happens: one zero-copy frame per flush, the id is the wire sequence, the stages add up, the worker's occupancy and the per-context fence latency are there. */
 static void test_pipe_selftest(void)
 {
@@ -629,8 +692,7 @@ static void test_pipe_selftest(void)
 
         (void)c0;
     }
-    lkl_dev_gpu_pipe_dump();                                                       /* the dump runs and does not disturb the counters */
-    lkl_dev_gpu_pipe_dump();
+    test_pipe_cmd_rows(n * 2u, n);
 #endif
 }
 

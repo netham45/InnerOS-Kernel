@@ -1095,7 +1095,7 @@ void ps5_prof_dump(void)
     dump_gpu();
     dump_cursor();
 #if LKL_TARGET_GPU_PIPE
-    lkl_dev_gpu_pipe_dump();
+    lkl_dev_gpu_pipe_dump(P.tsc_khz);
 #endif
     dump_mem();
     dump_sirq();

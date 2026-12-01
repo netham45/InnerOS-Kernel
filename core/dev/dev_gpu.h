@@ -435,7 +435,14 @@ void vt_fd_close(struct gpu_dev *g, int fd);                                /* k
 #define GPU_CK_RING(ck) ((u32)((ck) & 0xffu))
 #define GPU_CK_GEN(ck)  ((u32)((ck) >> 32))
 
-struct gpu_evt { u64 cookie; lkl_s64 data; u32 flags; u32 pad; };      /* a kq event, cookie = udata */
+struct gpu_evt {
+    u64 cookie;
+    lkl_s64 data;
+    u32 flags;
+#if LKL_TARGET_GPU_PIPE
+    u64 bell_tsc;                   /* kqueue observed this renderer fence */
+#endif
+};
 
 /* One virtio request being handled: from the inbox until its response is written (a fenced SUBMIT_3D lives in its ring until the doorbell). */
 struct gpu_job {
@@ -465,6 +472,7 @@ struct gpu_job {
     int deferred;                   /* it waited in its context's dq for a pending SUBMIT_STATUS and is handled again: its chain and header are already read, it is not counted twice */
 #if LKL_TARGET_GPU_PIPE
     u64 pp_enq, pp_take, pp_park;   /* LKL_GPU_PIPE: gpu_now_ns() when the lease holder queued it / the worker took it / the flush was parked for the next frame */
+    u64 pp_enq_tsc, pp_start, pp_done, pp_fence;
     u32 pp_fid;                     /* LKL_GPU_PIPE: the frame id a parked flush belongs to once its frame launched (0 = none) */
 #endif
 };

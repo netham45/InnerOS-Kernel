@@ -370,6 +370,7 @@ sc_defer_fenced(struct gpu_dev *g, struct gpu_job *j, u32 type, const void *payl
 static void
 flush_complete(struct gpu_dev *g, struct gpu_job *j)
 {
+    GPIPE_RESULT(j);
     if (j->tl0_ready == 0 && sc_flush_on_tl0(j)) {                     /* a fenced flush of the device-wide timeline sits in the timeline list */
         j->tl0_ready = 1;
         tl0_drain(g);
@@ -1303,6 +1304,7 @@ gpu_sc_connection(struct gpu_dev *g, int connected, u32 w, u32 h)
 static void
 reply(struct gpu_dev *g, struct gpu_job *j, u32 type)
 {
+    GPIPE_RESULT(j);
     if ((j->hdr.flags & VGPU_FLAG_FENCE) && !(j->hdr.flags & VGPU_FLAG_INFO_RING_IDX) && sc_defer_fenced(g, j, type, NULL, 0))
         return;
     job_resp(g, j, type, NULL, 0);
