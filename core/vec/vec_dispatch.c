@@ -554,9 +554,29 @@ vec_perf_record(struct lkl_ktask *kt, struct vec_call *c, struct vec_run *run)
  * the lease at the next entry OR by the kernel's cputime poll (lkl_vec_sample_user_time, only for tasks with an armed CPU-time timer).  Off when the loader
  * reports no td_uticks or no tick length.  The first note of a task only takes the baseline.
  *
- * The baseline (kt->reserved[0]: bit 32 = taken, low 32 = the last noted td_uticks) advances by compare-and-swap and only FORWARD, and the delta is noted by
- * the caller that won the swap: the endpoint thread's entry and the lease thread's poll can run at the same instant and every tick is still counted exactly once
- * (a loser re-reads the new baseline; a stale reading that is not ahead of it notes nothing). */
+ * The baseline (kt->reserved[0]: bit 32 = taken, low 32 = last td_uticks, bits 33+ = last CPU) advances by compare-and-swap and only forward.
+ * Only the winner reports the delta, so a remote sample and a local entry cannot both charge the same ticks.
+ */
+static lkl_u32 vec_vcpus = 1;
+
+/* NOCPU is -1 (FreeBSD 14) or UCHAR_MAX (11); read their common low byte. */
+static u32
+vec_sample_cpu(void *td, u32 fallback)
+{
+    u32 n = __atomic_load_n(&vec_vcpus, __ATOMIC_RELAXED);
+    u32 cpu;
+
+    if (n <= 1)
+        return 0;
+    cpu = FLD32(td, VK->thread_td_oncpu) & 0xffu;
+
+    return cpu == 0xffu ? fallback : cpu < n ? cpu : cpu % n;
+}
+
+/*
+ * Native statclock is cumulative per thread, not per CPU. Attribute the
+ * delta to the observed CPU, or its last observation while descheduled.
+ */
 void
 vec_note_user_time(void *td, struct lkl_ktask *kt)
 {
@@ -568,21 +588,21 @@ vec_note_user_time(void *td, struct lkl_ktask *kt)
         return;
     now = FLD32(td, VK->thread_td_uticks);
     for (;;) {
+        u32 cpu;
         s32 delta;
 
         old = __atomic_load_n(&kt->reserved[0], __ATOMIC_ACQUIRE);
         delta = (s32)(now - (u32)old);
         if ((old >> 32) != 0 && delta <= 0)
             return;                                         /* nothing new, or a reading older than the baseline */
-        if (__atomic_compare_exchange_n(&kt->reserved[0], &old, ((u64)1 << 32) | now, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        cpu = vec_sample_cpu(td, (u32)(old >> 33));
+        if (__atomic_compare_exchange_n(&kt->reserved[0], &old, ((u64)cpu << 33) | ((u64)1 << 32) | now, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             if ((old >> 32) != 0)
-                lkl_external_task_note_user_ns(kt->handle, (u64)(u32)delta * tick_ns);
+                lkl_external_task_note_user_ns(kt->handle, (u64)(u32)delta * tick_ns, cpu);
             return;
         }
     }
 }
-
-static lkl_u32 vec_vcpus = 1;
 
 void
 lkl_vec_set_vcpus(lkl_u32 n)
@@ -593,12 +613,7 @@ lkl_vec_set_vcpus(lkl_u32 n)
 lkl_u32
 lkl_vec_host_vcpu(void *td)
 {
-    u32 n = __atomic_load_n(&vec_vcpus, __ATOMIC_RELAXED), cpu;
-
-    if (n <= 1 || td == NULL)
-        return 0;
-    cpu = FLD32(td, VK->thread_td_oncpu) & 0xffu;       /* u_char on 11.x, int on later trees: the low byte is the CPU either way (mp_maxid < 255) */
-    return cpu < n ? cpu : cpu % n;
+    return td == NULL ? 0 : vec_sample_cpu(td, 0);
 }
 
 void

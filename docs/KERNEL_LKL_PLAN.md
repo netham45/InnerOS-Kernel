@@ -217,7 +217,7 @@ Native values come from `offsetof`. The PS5 values come from your kernel dump. `
 
    | Op | Purpose |
    |---|---|
-   | `BOOT` | cmdline, RAM size, image fds, netdev and forward table |
+   | `BOOT` | cmdline, RAM size, image fds and netdev |
    | `HALT` | stop LKL |
    | `STATE` | BOOTING / RUNNING / HALTING / HALTED / DEAD |
    | `SPAWN` | ask Linux to create a process (`path`, `argv`, `envp`); returns the Linux PID or the Linux errno (§3.1) |
@@ -925,8 +925,9 @@ Checks:
 
 **Deliverable.**
 
-- `host_socket_kern.c`: `socket_passthrough.c` semantics over `so*` plus upcalls, with listeners from the `BOOT`
-  forward table.
+- `core/net/net_sock.c`: host sockets over `kern_*`/`so*` plus upcalls. Bind
+  the guest's TCP/UDP port on the host and propagate native failures; a
+  zero port reports the host's ephemeral assignment.
 - The vvar page.
 - The `FRAME_READ` op plus the `lklctl` RFB presenter.
 - PTY/console relay.

@@ -97,8 +97,8 @@ struct lkl_ext_user_xstate_ops {
 };
 int lkl_ext_user_register_xstate_ops(struct lkl_external_task *task,
 	const struct lkl_ext_user_xstate_ops *ops, const struct lkl_native_thread *ctx);
-/* Native user time of the endpoint's FreeBSD thread since its last entry (ns): noted by the host, charged at the next entry. */
-void lkl_external_task_note_user_ns(struct lkl_external_task *task, u64 ns);
+/* Native user time since the last sample (ns), with the observed host CPU. */
+void lkl_external_task_note_user_ns(struct lkl_external_task *task, u64 ns, unsigned int cpu);
 u64 lkl_external_task_take_user_ns(struct lkl_external_task *task);
 
 /*

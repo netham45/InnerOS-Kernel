@@ -536,8 +536,11 @@ def start(tier, timeout, forwards, cpu_model, mem_mib=DEFAULT_MEM_MIB, smp=DEFAU
             existing.update(cpu_model=actual_cpu_model, smp=actual_smp)
             STATE.write_text(json.dumps(existing) + "\n")
         return False
-    image = BASE / "images" / f"freebsd-{tier}.qcow2"
-    if not image.exists():
+    image_info = json.loads((BASE / "images/SHA256.json").read_text()).get(tier, {})
+    if image_info.get("management_port") != 2200:
+        raise RuntimeError(f"tier {tier} needs a prepared FreeBSD image with management SSH on port 2200")
+    image = Path(image_info["prepared_image"])
+    if not image.is_file():
         raise RuntimeError(f"provisioned tier is missing: {image}")
     disk = DIRECTORY / "disk.qcow2"
     if disk.exists():
@@ -553,7 +556,7 @@ def start(tier, timeout, forwards, cpu_model, mem_mib=DEFAULT_MEM_MIB, smp=DEFAU
     with dump_disk.open("wb") as stream:
         stream.truncate(6 * 1024**3)
     # Do not advertise IPv6 reachability this user-network backend cannot provide.
-    network = f"user,id=n0,ipv6=off,hostfwd=tcp:127.0.0.1:{PORT}-:22"
+    network = f"user,id=n0,ipv6=off,hostfwd=tcp:127.0.0.1:{PORT}-:2200"
     for host_port, guest_port in forwards:
         network += f",hostfwd=tcp:127.0.0.1:{host_port}-:{guest_port}"
     command = ["qemu-system-x86_64", "-name", f"klkl-slot{SLOT}", "-machine", "pc",

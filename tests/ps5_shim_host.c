@@ -413,6 +413,7 @@ static void test_tables(void)
     struct ps5_table_stats st;
     const char *names[200];
     unsigned n, one_to_one_raw = 0, required = 0;
+    volatile int *stathz = (void *)(TEXT_BASE + PS5_BOUND_STATHZ);
 
     core_reset();
     {   /* the i386 entries ps5_ad_gdt / ps5_ad_ldt bind only over their prologue bytes (docs/ps5_ad/gdt.md, ldt.md), and max_ldt_segment (data 0x1aa2018) which k_LDT_MAX reads */
@@ -430,10 +431,18 @@ static void test_tables(void)
             *(int *)(m + 0x18) = 1024;
         }
     }
+    *stathz = 127;
+    ps5_tables_build(&bases, &imp, &abi, &st);
+    CHECK_EQ(abi.k_UTICK_NS, 7874015);
+    *stathz = 0;
+    ps5_tables_build(&bases, &imp, &abi, &st);
+    CHECK_EQ(abi.k_UTICK_NS, 0);
+    *stathz = 1000;
     ps5_tables_build(&bases, &imp, &abi, &st);
     CHECK_EQ(lkl_tables_validate(&imp, &abi), 0);
     CHECK_EQ(imp.magic, LKL_KIMPORTS_MAGIC);
     CHECK_EQ(abi.magic, LKL_KABI_MAGIC);
+    CHECK_EQ(abi.k_UTICK_NS, 1000000);
     /* every survey one_to_one import without an adapter flag is exactly base + raw */
 #define X(f, sp, off, verdict, adapter) \
     if ((verdict) == 1 && !(adapter) && imp.f && P(imp.f) < TEXT_BASE + 0x10000000ull && P(imp.f) >= TEXT_BASE) { expect_raw(#f, P(imp.f), #sp[0], off); one_to_one_raw++; }
@@ -1882,6 +1891,13 @@ static void test_ladder_stage(void)
 
 int main(void)
 {
+    void *clock_page = (void *)(TEXT_BASE + (PS5_BOUND_STATHZ & ~0xfffull));
+
+    if (mmap(clock_page, 0x1000, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) == MAP_FAILED) {
+        perror("mock stathz");
+        return 1;
+    }
     test_ps5_init();
     test_args_stage();
     test_tables();

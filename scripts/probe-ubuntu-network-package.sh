@@ -57,6 +57,34 @@ attempts=3; run getent timeout -k 5 30 getent ahostsv4 google.com || overall=1; 
 attempts=3; run resolvectl timeout -k 5 30 resolvectl query google.com || overall=1; attempts=1
 attempts=5; run dns_udp_1_1_1_1 python3 -c "import socket; q=bytes.fromhex(\"4c4b0100000100000000000006676f6f676c6503636f6d0000010001\"); s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.settimeout(5); s.sendto(q,(\"1.1.1.1\",53)); d,p=s.recvfrom(4096); assert p[0]==\"1.1.1.1\" and len(d)>=12 and d[:2]==q[:2] and d[3]&15==0; print(\"DNS_UDP_REPLY\",p[0],len(d))" || overall=1; attempts=1
 attempts=3; run dig timeout -k 5 30 dig +time=5 +tries=1 google.com A || overall=1; attempts=1
+if [ "$(readlink -f /etc/resolv.conf)" = /run/systemd/resolve/stub-resolv.conf ]; then
+    attempts=3; run resolved_stub timeout -k 5 25 python3 -c "$(cat <<\PY
+import socket
+import struct
+
+query = bytes.fromhex("4c4b0100000100000000000006676f6f676c6503636f6d0000010001")
+for address in ("127.0.0.53", "127.0.0.54"):
+    for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
+        with socket.socket(socket.AF_INET, kind) as sock:
+            sock.settimeout(5)
+            sock.connect((address, 53))
+            if kind == socket.SOCK_STREAM:
+                sock.sendall(struct.pack("!H", len(query)) + query)
+                with sock.makefile("rb") as stream:
+                    prefix = stream.read(2)
+                    assert len(prefix) == 2, (address, "short DNS/TCP response prefix", prefix)
+                    size, = struct.unpack("!H", prefix)
+                    reply = stream.read(size)
+                    assert len(reply) == size, (address, kind, len(reply), size)
+            else:
+                sock.sendall(query)
+                reply = sock.recv(4096)
+            ident, flags, _, answers, _, _ = struct.unpack_from("!6H", reply)
+            assert ident == 0x4c4b and flags & 0x820f == 0x8000 and answers, (address, kind, reply)
+            print("RESOLVED_STUB_REPLY", address, kind.name, answers)
+PY
+    )" || overall=1; attempts=1
+fi
 attempts=3; run wget wget -nv -4 -T 20 -O /tmp/lkl-debian-index http://deb.debian.org/ || overall=1; attempts=1
 attempts=3; run curl_https curl -4 --fail --show-error --silent --connect-timeout 20 --max-time 30 -o /tmp/lkl-debian-curl https://deb.debian.org/ || overall=1; attempts=1
 if [ "${package_apt:-1}" = 1 ]; then

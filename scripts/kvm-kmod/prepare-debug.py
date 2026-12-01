@@ -52,9 +52,10 @@ base_tier = tier[:-1]
 marker = slot / 'prepare-debug.json'
 final = images / ('freebsd-' + tier + '.qcow2')
 disk = slot / 'disk.qcow2'
-backing = images / ('freebsd-' + base_tier + '.qcow2')
 archive = images / (base_tier + '-src.txz')
 manifest = images / 'SHA256.json'
+base_image = json.loads(manifest.read_text())[base_tier]
+backing = Path(base_image['prepared_image'])
 commands = []
 
 def digest(path):
@@ -162,8 +163,8 @@ def operation():
         actual = digest(archive)
         if actual != expected:
             raise RuntimeError('host source archive SHA256 mismatch')
-        if not backing.is_file() or backing.stat().st_mode & 0o222:
-            raise RuntimeError('prepared backing must exist and be immutable')
+        if base_image.get('management_port') != 2200 or not backing.is_file() or backing.stat().st_mode & 0o222:
+            raise RuntimeError('prepared backing must be immutable and use management SSH on port 2200')
         if request['resume']:
             value = owned()
             if value.get('source_sha256') != expected:
@@ -195,7 +196,7 @@ def operation():
             raise RuntimeError('saved harness command is not a QEMU command')
         # Replay only the exact assigned-slot disk/console/SSH configuration.
         required = ['klkl-slot' + str(slot_number), 'file=' + str(disk) + ',format=qcow2,if=virtio',
-                    'user,id=n0,hostfwd=tcp:127.0.0.1:' + str(port) + '-:22',
+                    'user,id=n0,ipv6=off,hostfwd=tcp:127.0.0.1:' + str(port) + '-:2200',
                     'unix:' + str(slot / 'qmp.sock') + ',server=on,wait=off',
                     str(slot / 'qemu.pid')]
         if any(item not in command for item in required):
@@ -276,7 +277,7 @@ def operation():
             if tier in rows:
                 raise RuntimeError('refusing to replace an existing debug manifest row')
             rows[tier] = dict(prepared_sha256=image_hash, prepared_image=str(final),
-                             prepared_backing=str(backing), src_sha256=value['source_sha256'],
+                             prepared_backing=str(backing), management_port=2200, src_sha256=value['source_sha256'],
                              kernel_sha256=metadata['kernel_sha256'], kernel_ident=metadata['kernel_ident'],
                              kernel_config=metadata['kernel_ident'], options=metadata['options'],
                              metadata=metadata, runtime=request['runtime'],

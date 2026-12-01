@@ -30,11 +30,11 @@ The port owes page-block, executable-memory and reclaim adapters, reusing the ex
 
 **IDs:** `kimports.page_block_alloc`, `kimports.page_block_free`, `kabi.constant.M_EXEC`, `loader.M_EXEC`, `loader.malloc_exec`, `loader.VM_ALLOC_NOOBJ`, `loader.VM_ALLOC_NOWAIT`, `loader.vm_page_reclaim_contig`.
 
-## 5. Loader-owned objects and thunks — no dump can supply their eventual addresses (7 IDs)
+## 5. Loader-owned objects and thunks — no dump can supply their eventual addresses (6 IDs)
 
-No missing image address: the port must create/register M_LKL and supply the free_soname/unwind thunks, empty-rights object and live UTICK_NS conversion. For _ucodesel, provide a genuine DATA object/width if known; otherwise the port owns an integer containing the established 0x43 selector. No new sysctl value is requested.
+No missing image address: the port must create/register M_LKL and supply the free_soname/unwind thunks and empty-rights object. For _ucodesel, provide a genuine DATA object/width if known; otherwise the port owns an integer containing the established 0x43 selector. No new sysctl value is requested. `kabi.constant.UTICK_NS` is now derived from the live `symbol.stathz` binding rather than a fixed firmware literal.
 
-**IDs:** `kimports.m_lkl`, `symbol.M_LKL`, `kimports.free_soname`, `kimports.thread_unwind_safe`, `symbol.cap_no_rights`, `symbol._ucodesel`, `kabi.constant.UTICK_NS`.
+**IDs:** `kimports.m_lkl`, `symbol.M_LKL`, `kimports.free_soname`, `kimports.thread_unwind_safe`, `symbol.cap_no_rights`, `symbol._ucodesel`.
 
 ## 6. Checked LDT adapter and loader-local request layout — no new setter address needed (6 IDs)
 

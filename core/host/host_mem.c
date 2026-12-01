@@ -681,5 +681,11 @@ host_op_mem_free(void *p)
 unsigned long
 host_op_host_page_size(void)
 {
-    return LKL_TARGET_PMAP_GRANULE;         /* the native pmap's mapping granule: Linux aligns every hosted alias to it (arch/lkl/mm/mmu_mem.c mmap_pages_for_ptes) */
+#if defined(LKL_QUARTET_SHIM) && LKL_QUARTET_SHIM
+    /* Model PS5's alias granule on the FreeBSD test host as well as its
+     * user-page quartet projection; otherwise vmap failures go untested. */
+    return 16384;
+#else
+    return LKL_TARGET_PMAP_GRANULE;
+#endif
 }

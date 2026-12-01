@@ -62,7 +62,7 @@ def main():
     sockpath = slot / 'provision.sock'
     process = subprocess.Popen(['qemu-system-x86_64', '-machine', 'pc', '-accel', 'kvm', '-cpu', 'host', '-m', '4096', '-smp', '2',
         '-drive', f'file={source},format=qcow2,if=virtio', '-drive', f'file={dump},format=raw,if=virtio',
-        '-netdev', f'user,id=n0,hostfwd=tcp:127.0.0.1:{2300 + args.slot * 10}-:22', '-device', 'virtio-net-pci,netdev=n0',
+        '-netdev', f'user,id=n0,hostfwd=tcp:127.0.0.1:{2300 + args.slot * 10}-:2200', '-device', 'virtio-net-pci,netdev=n0',
         '-display', 'none', '-monitor', 'none', '-chardev', f'socket,id=s0,path={sockpath},server=on,wait=off,logfile={log}',
         '-serial', 'chardev:s0', '-qmp', f'unix:{slot}/provision-qmp.sock,server=on,wait=off'])
     sock = socket.socket(socket.AF_UNIX)
@@ -171,6 +171,7 @@ def main():
             rows[tier]['prepared_sha256'] = hashlib.file_digest(image, 'sha256').hexdigest()
         rows[tier]['prepared_image'] = str(final)
         rows[tier]['prepared_backing'] = str(backing)
+        rows[tier]['management_port'] = 2200
         manifest.write_text(json.dumps(rows, indent=2) + '\n')
         print(json.dumps({'tier':tier,'exit_status':0,'timed_out':False,'image':str(final)}))
     finally:

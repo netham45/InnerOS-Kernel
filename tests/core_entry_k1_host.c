@@ -486,7 +486,7 @@ static unsigned m_mm_live;
 int lkl_mm_register(void) { T("mm"); return m_mm_reg_err; }
 void lkl_mm_stats(struct lkl_mm_stats *o) { memset(o, 0, sizeof(*o)); o->vmproj_live = m_mm_live; }
 static int m_net_init_err, m_net_fini_busy;
-static unsigned m_net_live, m_net_nfwd;
+static unsigned m_net_live;
 static int m_dnet_err;
 int lkl_dev_net_add_nat(const lkl_u8 *ip, int *id) { (void)ip; (void)id; T("dnet"); return m_dnet_err; }
 int lkl_dev_gpu_add(const struct lkl_gpu_cfg *cfg, int *id) { (void)cfg; (void)id; T("dgpu"); return 0; }
@@ -505,13 +505,26 @@ int lkl_dev_input_post(lkl_u32 kind, const struct lkl_input_event *ev, lkl_u32 n
         m_in_ev[i] = ev[i];
     return 0;
 }
+static lkl_u32 m_pad_kind, m_pad_calls;
+static int m_pad_present;
+int lkl_dev_pad_present(lkl_u32 kind, int present)
+{
+    m_pad_calls++; m_pad_kind = kind; m_pad_present = present;
+    return 0;
+}
+int lkl_dev_pad_rumble(struct lkl_input_rumble out[LKL_INPUT_GAMEPADS])
+{
+    memset(out, 0, LKL_INPUT_GAMEPADS * sizeof(*out));
+    out[3] = (struct lkl_input_rumble){ 0xabc0, 0x1230 };
+    return 0;
+}
 int lkl_dev_gpu_display(int connected, lkl_u32 w, lkl_u32 h) { (void)connected; (void)w; (void)h; return 0; }
 lkl_u64 lkl_dev_gpu_handshake_refused(void) { return 0; }
 void lkl_dev_snd_stats(struct lkl_snd_stats *out) { unsigned char *p = (unsigned char *)out; unsigned i; for (i = 0; i < sizeof(*out); i++) p[i] = 0; }
 void lkl_dev_gpu_wl_cursor_counts(lkl_u64 out[9]) { unsigned i; for (i = 0; i < 9; i++) out[i] = 0; }
 void lkl_dev_gpu_stats(struct lkl_gpu_stats *out) { unsigned char *p = (unsigned char *)out; unsigned i; for (i = 0; i < sizeof(*out); i++) p[i] = 0; }
 static unsigned char m_net_ipv4[4];
-int lkl_net_init(const struct lkl_boot_fwd *f, lkl_u32 n, const lkl_u8 ip[4]) { (void)f; T("netinit"); m_net_nfwd = n; memcpy(m_net_ipv4, ip, 4); return m_net_init_err; }
+int lkl_net_init(const lkl_u8 ip[4]) { T("netinit"); memcpy(m_net_ipv4, ip, 4); return m_net_init_err; }
 int lkl_net_fini(void) { if (m_net_fini_busy > 0) { m_net_fini_busy--; return LKL_EBUSY; } T("nfini"); return 0; }
 int lkl_net_host_socket(void *o, int op, struct lkl_host_socket_request *r) { (void)o; (void)op; (void)r; return 0; }
 static struct lkl_net_stats m_net_stats;
@@ -758,7 +771,7 @@ static void mocks_reset(void)
     memset(sc_ext4_super, 0, sizeof(sc_ext4_super));
     sc_device_bytes = sc_resize_target = 0;
     sc_resize_err = 0;
-    m_mm_reg_err = 0; m_mm_live = 0; m_net_init_err = 0; m_net_fini_busy = 0; m_net_live = 0; memset(&m_net_stats, 0, sizeof(m_net_stats)); m_net_nfwd = 0;
+    m_mm_reg_err = 0; m_mm_live = 0; m_net_init_err = 0; m_net_fini_busy = 0; m_net_live = 0; memset(&m_net_stats, 0, sizeof(m_net_stats));
     m_dead_reason = m_nkthread = m_nparked = m_nirq = 0; m_ram_wired = 0; m_ntask_stack = 0; m_stack_abandoned = 0;
     m_cmdline[0] = 0; m_ndisks_added = 0; m_stack_hw = 0; log_entries_left = 0;
     fslen = fspos = 0; sc_calls = 0;
@@ -808,9 +821,8 @@ static void test_boot_validation(void)
     BAD_BOOT(b.flags = LKL_BOOT_F_EARLY_MOUNTS, LKL_EINVAL);                                 /* API mounts need MOUNT_ROOT */
     BAD_BOOT(b.nmounts = 1, LKL_EINVAL);                                                   /* mounts need MOUNT_ROOT */
     BAD_BOOT(b.ndisks = 9, LKL_EINVAL);
-    BAD_BOOT(b.nfwd = 33, LKL_EINVAL);
     BAD_BOOT(b.disks[1].flags = 0x8, LKL_EINVAL);
-    BAD_BOOT(b.nfwd = 1, LKL_EINVAL);                           /* forwards need netdev 1 */
+    BAD_BOOT(b.netdev = 1; b.reserved_net_count = 1, LKL_EINVAL); /* stale port remap requests must not boot */
     BAD_BOOT(b.netdev = 2, LKL_EINVAL);
     BAD_BOOT(b.size = 8, LKL_EINVAL);
     BAD_BOOT(b.ncpus = LKL_BOOT_MAX_CPUS + 1, LKL_EINVAL);
@@ -1861,10 +1873,9 @@ static void test_boot_net(void)
     struct lkl_ctl_lifecycle_args lc;
 
     k1_fresh(); mocks_reset();
-    b.netdev = 1; b.nfwd = 2;
+    b.netdev = 1;
     CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), 0);
     CHECK(strcmp(trace, "hinit,cinit,dinit,dadd,dadd,dnet,netinit,linit,mm,start,") == 0);      /* the guest gets its eth0 link, then the socket bridge */
-    CHECK_EQ(m_net_nfwd, 2);
     CHECK_EQ(lkl_keep.net_up, 1);
     CHECK(m_net_ipv4[0] == 0 && m_net_ipv4[3] == 0);                 /* no address configured: BOOT passes 0.0.0.0 */
     m_nkthread = 1; CHECK_EQ(ctlk(LKL_CTL_HALT, &h), 0); CHECK_EQ(ctlk(LKL_CTL_RESET, &r), 0);
@@ -1872,7 +1883,7 @@ static void test_boot_net(void)
     b.netdev_ipv4[0] = 10; b.netdev_ipv4[1] = 0; b.netdev_ipv4[2] = 2; b.netdev_ipv4[3] = 15;
     CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), 0);
     CHECK(m_net_ipv4[0] == 10 && m_net_ipv4[1] == 0 && m_net_ipv4[2] == 2 && m_net_ipv4[3] == 15);   /* BOOT hands the guest address to the net layer */
-    k1_fresh(); mocks_reset(); b = good_boot(); b.netdev = 1; b.nfwd = 2;
+    k1_fresh(); mocks_reset(); b = good_boot(); b.netdev = 1;
     CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), 0);
     CHECK_EQ(lkl_keep.net_up, 1);
     m_nkthread = 1; m_net_live = 3;
@@ -2050,7 +2061,7 @@ static void test_bridge_input_op(void)
     lkl_u32 k;
 
     k1_fresh(); mocks_reset(); b = good_boot(); CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), 0); CHECK_EQ(state_now(), LKL_STATE_RUNNING);
-    for (k = 0; k < 4; k++) {
+    for (k = 0; k <= LKL_INPUT_GAMEPAD_4; k++) {
         lkl_u32 n;
 
         for (n = 1; n <= LKL_INPUT_BATCH_MAX; n += 7) {
@@ -2071,7 +2082,22 @@ static void test_bridge_input_op(void)
       a.input_n = 0; CHECK_EQ(ctlk(LKL_CTL_BRIDGE, &a), LKL_EINVAL);
       a.input_n = LKL_INPUT_BATCH_MAX + 1; CHECK_EQ(ctlk(LKL_CTL_BRIDGE, &a), LKL_EINVAL);
       CHECK_EQ(m_in_calls, calls0); }
+    { lkl_u32 calls0 = m_pad_calls;
+      a.action = LKL_BRIDGE_A_PAD_PRESENT; a.input_kind = LKL_INPUT_GAMEPAD_4;
+      a.input_n = 2; CHECK_EQ(ctlk(LKL_CTL_BRIDGE, &a), LKL_EINVAL);
+      CHECK_EQ(m_pad_calls, calls0);
+      a.input_n = 1; CHECK_EQ(ctlk(LKL_CTL_BRIDGE, &a), 0);
+      CHECK_EQ(m_pad_calls, calls0 + 1); CHECK_EQ(m_pad_kind, LKL_INPUT_GAMEPAD_4); CHECK_EQ(m_pad_present, 1);
+      a.input_n = 0; CHECK_EQ(ctlk(LKL_CTL_BRIDGE, &a), 0);
+      CHECK_EQ(m_pad_calls, calls0 + 2); CHECK_EQ(m_pad_present, 0); }
+    a.action = LKL_BRIDGE_A_PAD_RUMBLE;
+    CHECK_EQ(ctlk(LKL_CTL_BRIDGE, &a), 0);
+    CHECK_EQ(a.rumble[0].strong, 0);
+    CHECK_EQ(a.rumble[3].strong, 0xabc0);
+    CHECK_EQ(a.rumble[3].weak, 0x1230);
     CHECK_EQ(ctlk(LKL_CTL_HALT, &h), 0);
+    CHECK_EQ(ctlk(LKL_CTL_BRIDGE, &a), LKL_ENXIO);
+    a.action = LKL_BRIDGE_A_INPUT;
     { lkl_u32 calls0 = m_in_calls;
       a.input_n = 1; CHECK(ctlk(LKL_CTL_BRIDGE, &a) != 0);                                   /* HALTED: nothing posted */
       CHECK_EQ(m_in_calls, calls0); }
@@ -2485,7 +2511,7 @@ static void test_rootfs_console_frame(void)
         g.flags = LKL_BOOT_F_MOUNT_ROOT; g.init_path = "/sbin/init"; g.xmounts = &xs[5]; g.nxmounts = 1; g.newroot = "/newroot"; sc_mount_err = -12;
         CHECK_EQ(ctlk(LKL_CTL_BOOT, &g), LKL_ENOMEM);
         CHECK_EQ(state_now(), LKL_STATE_DEAD);
-        CHECK(strstr(m_ringcat, "core: rootfs xmount /cfs failed errno=12\n") != NULL);
+        CHECK(strstr(m_ringcat, "core: rootfs xmount /cfs type=erofs source=erofs-image failed errno=12\n") != NULL);
         CHECK(!has("pinit") && strstr(sc_log, "chdir:/newroot;") == NULL);
 
         k1_fresh(); mocks_reset(); g = good_boot(); g.disks[0].flags = 0;

@@ -460,12 +460,14 @@ static void lkl_thread_schedule_out(void)
 
 	preempt_disable();
 	set_ti_thread_flag(ti, TIF_SCHED_JB);
-	/* The scheduler deactivates parked endpoints without setting a sleep
-	 * state, since they remain runnable in native user mode.
+	/*
+	 * Only a native bind can resume the synthetic jump wait. Keep it
+	 * non-interruptible without charging it as a blocked Linux task.
+	 * Parked endpoints remain runnable in native userspace instead.
 	 */
 	if (!test_ti_thread_flag(ti, TIF_LKL_PARK_PENDING) &&
 	    !READ_ONCE(ti->task->thread.ext_user_parked))
-		set_current_state(TASK_UNINTERRUPTIBLE);
+		set_current_state(TASK_IDLE);
 	preempt_enable_no_resched();
 	schedule();
 }

@@ -2957,6 +2957,12 @@ void vm_unmap_ram(const void *mem, unsigned int count)
 
 	might_sleep();
 	BUG_ON(!addr);
+	/* Large-granule LKL uses vmap() (or its RAM direct map) rather than
+	 * sub-granule vmap blocks for vm_map_ram(). */
+	if (arch_vmalloc_guard_size() > PAGE_SIZE) {
+		vunmap(mem);
+		return;
+	}
 	BUG_ON(addr < VMALLOC_START);
 	BUG_ON(addr > VMALLOC_END);
 	BUG_ON(!PAGE_ALIGNED(addr));
@@ -2997,6 +3003,8 @@ void *vm_map_ram(struct page **pages, unsigned int count, int node)
 	unsigned long size = (unsigned long)count << PAGE_SHIFT;
 	unsigned long addr;
 	void *mem;
+	if (arch_vmalloc_guard_size() > PAGE_SIZE)
+		return vmap(pages, count, VM_MAP, PAGE_KERNEL);
 
 	if (likely(count <= VMAP_MAX_ALLOC)) {
 		mem = vb_alloc(size, GFP_KERNEL);
@@ -3422,6 +3430,10 @@ void vunmap(const void *addr)
 
 	if (!addr)
 		return;
+	/* A direct-map return from vmap() never acquired a vmalloc area. */
+	if (arch_vmalloc_guard_size() > PAGE_SIZE && virt_addr_valid(addr) &&
+	    !is_vmalloc_addr(addr))
+		return;
 	vm = remove_vm_area(addr);
 	if (unlikely(!vm)) {
 		WARN(1, KERN_ERR "Trying to vunmap() nonexistent vm area (%p)\n",
@@ -3479,9 +3491,28 @@ void *vmap(struct page **pages, unsigned int count,
 		 */
 		const unsigned long host_size = arch_vmalloc_guard_size();
 		const unsigned int group = host_size >> PAGE_SHIFT;
+		unsigned int i;
+		/*
+		 * LKL RAM already has a direct map. A single 4 KiB page needs
+		 * no alias, and a contiguous run beginning inside a 16 KiB host
+		 * container cannot be independently aliased. Return its existing
+		 * address only with the direct map's normal cache/protection and
+		 * without transferred page ownership. Arbitrary discontiguous
+		 * pages cannot be represented by a 16 KiB host mapping.
+		 */
+		if (count && !(flags & ~VM_MAP) &&
+		    pgprot_val(prot) == pgprot_val(PAGE_KERNEL) &&
+		    lkl_vmap_direct_candidate(page_to_pfn(pages[0]), count, group)) {
+			unsigned long first = page_to_pfn(pages[0]);
+
+			for (i = 1; i < count; i++)
+				if (page_to_pfn(pages[i]) != first + i)
+					break;
+			if (i == count)
+				return page_address(pages[0]);
+		}
 		const unsigned int total = lkl_vmap_total(count, group);
 		struct page **tmp;
-		unsigned int i;
 		int vmap_err;
 
 		size = (unsigned long)total << PAGE_SHIFT;

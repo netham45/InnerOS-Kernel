@@ -105,6 +105,11 @@ def generate():
                 and rid.split('.', 2)[2] in kabi_consts:
             rows.append(f"    X({rid.split('.', 2)[2]}, {records[rid]['value']})")
     out.append(' \\\n'.join(rows))
+    stathz = records['symbol.stathz']
+    if (stathz['status'], stathz['address_space'], stathz['c_type']) != ('proven', 'data', 'int32_t'):
+        raise ValueError('symbol.stathz must be a proven native int32_t data binding')
+    out += ['', '/* Live data used to derive UTICK_NS. */',
+            f"#define PS5_BOUND_STATHZ {hexs(int(stathz['address'], 16))}"]
     out += ['', '#endif', '']
     return '\n'.join(out)
 

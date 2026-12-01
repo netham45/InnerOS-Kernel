@@ -82,6 +82,8 @@ Before the fix, a direct PS5 v0.1.49 `PTRACE_SYSCALL` reproducer stopped the tra
 
 The focused `bcb773e535` eight-CPU VM image with only the xstate error-scope fix passed `ptrace-xstate`, `errno-matrix` (digest `89db65933038d4ff`) and `waitv-robust`; the same C binary passed all three cases on native Linux. Both native Linux and the VM permit the remote regset request. On the patched PS5 v0.1.51, the same `ptrace-xstate` binary observed the PS5-specific `PTRACE_GETREGSET` error `ESRCH` (3) while the tracee's futex returned successfully after a wake (0). Steam was already running when checked: its main process and web helper remained alive beyond two minutes, with nine helpers running; the current manager capture contained no `futex unexpected` entries.
 
+The `restart-nohandler` guest case tests an untimed private `FUTEX_WAIT_BITSET|FUTEX_CLOCK_REALTIME` waiter across both `SIGSTOP`/`SIGCONT` and `PTRACE_ATTACH`/`PTRACE_DETACH`, for x86-64 and compat int80 time32. A same-process helper must wake the original waiter normally; unexpected errno, wrong syscall restart or a stuck waiter fails the case. The same static C binary passed all four cases on native Linux, the focused `bcb773e535` eight-CPU VM, and PS5 v0.1.51. The game thread's transition from a futex wait to a separate `pause()` call was not reproduced; its reason remains unknown because the user killed the game before its stack or signal state was captured, and the manager log has a gap spanning the freeze.
+
 ## Open risks
 
 * The overlay copies of `futex.h` and `core.c` follow the pinned upstream LKL commit (`sources.lock.json`); a kernel pin bump must re-copy them (two small hunks, both under `CONFIG_LKL`).

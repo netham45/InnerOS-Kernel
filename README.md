@@ -51,6 +51,20 @@ lklctl boot --ram-mib 512 --disk-rw root.ext4 \
   --mount-root --root-disk 0 --init /sbin/init
 ```
 
+With `--netdev`, wildcard and external-interface Linux TCP/UDP binds use
+the same port on the host. FreeBSD enforces conflicts and reserved ports.
+Loopback-only binds can use a different native loopback port to keep guest
+aliases distinct. Binding port zero reports the host's ephemeral assignment.
+On PS5 and FreeBSD, stock guest SSH uses TCP 22 if sshd is running and can bind.
+Guest wildcard listeners are visible on host interfaces; use a trusted network
+or configure the guest service not to listen.
+
+The socket bridge preserves Linux's millisecond `TCP_USER_TIMEOUT` value.
+It uses the host TCP progress timer where available and monitors unacknowledged
+and zero-window send data on older hosts.
+For a stalled-receiver check inside a booted guest, run
+`python3 fixtures/tcp_user_timeout.py`.
+
 See [`docs/KERNEL_LKL_PLAN.md`](docs/KERNEL_LKL_PLAN.md) and [`scripts/kvm-kmod/README.md`](scripts/kvm-kmod/README.md) for the FreeBSD runtime design and VM test environment.
 
 ### Build the PS5 core

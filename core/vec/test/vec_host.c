@@ -109,8 +109,8 @@ static struct { int calls; void *task; struct lkl_vec_siginfo si; int ret; } g_q
 int lkl_external_task_queue_signal(void *task, const struct lkl_vec_siginfo *info)
 { g_qs.calls++; g_qs.task = task; g_qs.si = *info; return g_qs.ret; }
 /* native user time + kernel acct stamps of the last entry */
-static unsigned long long g_noted_ns; static int g_noted_calls;
-void lkl_external_task_note_user_ns(void *task, lkl_u64 ns) { (void)task; g_noted_ns += ns; g_noted_calls++; }
+static unsigned long long g_noted_ns; static int g_noted_calls; static unsigned int g_noted_cpu;
+void lkl_external_task_note_user_ns(void *task, lkl_u64 ns, unsigned int cpu) { (void)task; g_noted_ns += ns; g_noted_calls++; g_noted_cpu = cpu; }
 /* raw time fast path: vec_fast.c is not linked into this test; vec_fast_try is a stub driven by g_fast_rc / g_fast_rax (the real one is
  * covered by tests/core_vec_fast_glue_host.c) */
 static int g_fast_rc = VF_NORMAL; static uint64_t g_fast_rax;
@@ -1002,11 +1002,20 @@ static void t_user_time(void)
     reset_world(); setup_frame();
     lkl_core_kabi.thread_td_uticks = (lkl_u32)offsetof(struct thread, td_rb_inact); lkl_core_kabi.k_UTICK_NS = 7874016;
     g_noted_ns = 0; g_noted_calls = 0;
+    lkl_vec_set_vcpus(4);
+    g_td.td_oncpu = 1;
     g_tf.tf_rax = 39; lkl_fetch_syscall_args(&g_td); g_ext[E_SYS].ret = 0;
     *(unsigned *)((char *)&g_td + lkl_core_kabi.thread_td_uticks) = 50;
     CHECK_EQ(lkl_dispatch(&g_td, NULL), LKL_VEC_EJUSTRETURN); CHECK_EQ(g_noted_calls, 0);
+    g_td.td_oncpu = 2;
     *(unsigned *)((char *)&g_td + lkl_core_kabi.thread_td_uticks) = 55;
     CHECK_EQ(lkl_dispatch(&g_td, NULL), LKL_VEC_EJUSTRETURN); CHECK_EQ(g_noted_ns, 5ull * 7874016);
+    CHECK_EQ(g_noted_cpu, 2);
+    g_td.td_oncpu = 0xff;
+    *(unsigned *)((char *)&g_td + lkl_core_kabi.thread_td_uticks) = 56;
+    CHECK_EQ(lkl_dispatch(&g_td, NULL), LKL_VEC_EJUSTRETURN);
+    CHECK_EQ(g_noted_ns, 6ull * 7874016); CHECK_EQ(g_noted_cpu, 2);
+    lkl_vec_set_vcpus(1);
     lkl_core_kabi = saved;
 }
 

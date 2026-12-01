@@ -18,6 +18,7 @@ static void *io_mem_alloc_compound(struct page **pages, int nr_pages,
 {
 	struct page *page;
 	int i, order;
+	order = get_order(size);
 
 #ifdef CONFIG_LKL_EXT_USER_QUARTET
 	/* Native mappings require a 16 KiB-aligned owner even for a short

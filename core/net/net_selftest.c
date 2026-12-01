@@ -117,7 +117,7 @@ test_tcp(struct lkl_ctl_test_net_args *a)
     CHECK(srv && cli);
     if (!srv || !cli)
         return;
-    a4(ga, 18999, 0);                              /* guest 18999 -> forwarded to native host port 28999 */
+    a4(ga, 18999, 0);
     CHECK(bind4(srv, ga) == 0);
     r = (struct lkl_host_socket_request){ .handle = srv, .backlog = 4 };
     CHECK(call(LKL_HOST_SOCKET_LISTEN, &r) == 0);
@@ -276,7 +276,6 @@ int
 lkl_net_selftest(struct lkl_ctl_test_net_args *a)
 {
     struct lkl_host_cfg cfg = { .kthread_pages = 0 };
-    struct lkl_boot_fwd fwd = { .proto = 6, .host_addr = 0, .host_port = 28999, .guest_port = 18999 };
     /* This scratch net layer has no Linux IRQ handler. Keep its mailbox
      * valid even if teardown refuses to drop the native upcalls. */
     static struct lkl_host_socket_ready ready;
@@ -291,7 +290,7 @@ lkl_net_selftest(struct lkl_ctl_test_net_args *a)
     a->init_err = (lkl_u32)err;
     if (err != 0)
         goto out;
-    err = lkl_net_init(&fwd, 1, NULL);
+    err = lkl_net_init(NULL);
     if (err != 0) {
         a->init_err = (lkl_u32)err | 0x10000u;
         (void)lkl_host_fini();

@@ -75,7 +75,8 @@ class Smoke(common.Qualification):
         self.invoke('vm-up', 'up', '--tier', self.args.tier, *k5.up_args_for(self.args.slot), *(('--mem-mib', os.environ['SMOKE_MEM_MIB']) if os.environ.get('SMOKE_MEM_MIB') else ()), '--timeout', '300')
         self.guest_ready = True
         self.invoke('stage-inputs', 'stage-inputs', '--timeout', '600', limit=660)
-        self.invoke('sync-native-and-fixtures', 'sync', 'kmod/lkl_loader', 'tools/lklctl', self.relative_bundle, self.relative_blob, payload)
+        self.invoke('sync-native-and-fixtures', 'sync', 'kmod/lkl_loader', 'tools/lklctl',
+                    'kernel/arch/lkl/include/uapi/asm/host_ops.h', self.relative_bundle, self.relative_blob, payload)
         guest_bundle = GUEST + '/' + str(self.relative_bundle)
         self.run('install-matching-bundle', f'mkdir -p {GUEST} && cp -R {shlex.quote(guest_bundle + "/.")} {GUEST}/', setup_transport=True)
         self.abi = f'{GUEST}/{self.relative_bundle}/core/include'
@@ -140,13 +141,13 @@ class Smoke(common.Qualification):
         self.assert_no_helpers('process-tree-before')
 
     def boot_ubuntu(self):
-        """Boot 2: the stock Ubuntu image as PID 1 with the network and the ssh forward (the K1 production / K5 network-package profile)."""
+        """Boot 2: stock Ubuntu as PID 1 with same-port networking (the K1 production / K5 network-package profile)."""
         self.run('prepare-ubuntu-root', f'cp {shlex.quote(self.args.root_image)} {self.root_copy} && cp {k5.SEED_GUEST} {self.work}/seed.img && chmod 600 {self.root_copy} {self.work}/seed.img && sync', 900, setup_transport=True)
         boot = ['boot', '--ram-mib', '512', '--cmdline', k5.KERNEL_CMDLINE, '--disk-rw', self.root_copy, '--disk-ro', self.work + '/seed.img', '--mount-root', '--root-disk', '0',
                 '--root-fstype', 'ext4', '--mount', '1:vfat:/var/lib/cloud/seed/nocloud:ro,nosuid,nodev,noexec,mkdir', '--init', '/sbin/init', '--init-arg', '/sbin/init']
         for entry in k5.INIT_ENV:
             boot += ['--init-env', entry]
-        boot += ['--netdev', '--forward', f'tcp:{k5.GUEST_SSH_FORWARD}:22']
+        boot += ['--netdev']
         self.control('boot-ubuntu', *boot)
         rows = self.control('boot-ubuntu-state', 'state')
         self.check('ubuntu-core-running', any(row.get('operation') == 'state' and row.get('state') == 2 for row in rows), rows)

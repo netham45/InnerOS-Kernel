@@ -21,7 +21,7 @@ long lkl_ext_user_resume(void *task, struct lkl_vec_regs *regs);
 int  lkl_external_task_phase(void *task, lkl_u64 *since);             /* lease-free entry phase: 1 lkl_cpu_get, 2 bind, 3 body, 4 not in an entry (ps5: ept stuck) */
 int  lkl_external_task_sclat_get(void *task, lkl_u64 *out);           /* the last syscall entry of a task while profiling bit 3 is on (once; 0 = none): the per-syscall held time and the sclat per-stage recorder */
 int  lkl_external_task_acct_stamps(void *task, void *out);        /* enter/acquired/released TSC of the task's last entry (lease-free read) */
-void lkl_external_task_note_user_ns(void *task, lkl_u64 ns);      /* native user time since the last entry; charged into utime at the next */
+void lkl_external_task_note_user_ns(void *task, lkl_u64 ns, unsigned int cpu); /* native user time and sampled host CPU */
 int  lkl_ext_user_vfork_wait(void *parent);                   /* 0, -EINVAL (nothing pending), -EINTR (fatal signal) */
 long lkl_ext_user_fault(void *task, int signal, int code, lkl_u64 address, lkl_u32 trap_number,
                         lkl_u32 error_code, struct lkl_vec_regs *regs);

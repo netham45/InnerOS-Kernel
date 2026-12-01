@@ -188,6 +188,7 @@ void ps5_tables_build(const struct ps5_bases *b, struct lkl_kimports *imp, struc
                       struct ps5_table_stats *st)
 {
     ps5_u32 i;
+    int stathz;
 
     lkl_zero(imp, sizeof(*imp));
     lkl_zero(st, sizeof(*st));
@@ -314,7 +315,11 @@ void ps5_tables_build(const struct ps5_bases *b, struct lkl_kimports *imp, struc
 #else
     abi->k_LDT_MAX = 0;                     /* unknown until read from max_ldt_segment (the i386 build reads it live) */
 #endif
-    abi->k_UTICK_NS = 0;                    /* utime accounting off */
+    /* Retail statclock increments td_uticks only on its user-mode branch.
+     * Read its live frequency; TSC time between entries includes preemption.
+     */
+    stathz = *(const volatile int *)(b->data + PS5_BOUND_STATHZ);
+    abi->k_UTICK_NS = stathz > 0 ? 1000000000u / (unsigned int)stathz : 0;
     abi->capabilities = LKL_KABI_CAP_STACK_SYSCALL_ARGS;    /* [3] fetch is (td, sa) with a stack record; no td_sa */
     /* ABSENT by survey: sv_onexit/ontdexit/onexec, p_handler, original_code, fr_flags2, td_sa stay LKL_KABI_ABSENT. */
 }

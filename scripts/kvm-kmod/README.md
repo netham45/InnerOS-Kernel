@@ -49,6 +49,11 @@ inspection. `reset` stops QEMU and discards only the slot's work overlay,
 retaining logs and dumps. It does not boot again; use `up` to select the
 next tier.
 
+The slot's `2300 + N*10` management port forwards to FreeBSD sshd on TCP
+2200. The external management port is unchanged; FreeBSD TCP 22 is free for
+the Linux guest. Use prepared images recorded with `management_port: 2200`
+in `/root/klkl/images/SHA256.json`.
+
 Every operation emits JSON; `run` includes `command`, the actual SSH/guest
 `exit_status` (null if the transport itself times out), `timed_out`, stdout,
 stderr, `serial_log_tail`, `panic_detected`, `recovery`, and `dumps`.
@@ -105,13 +110,14 @@ Host-only failure injection (fake owned processes/QMP, no real guest):
 Extra runtime TCP ports are opt-in and bind only to `127.0.0.1` on kvmhost:
 
 ```sh
-python3 scripts/kvm-kmod.py up --slot 1 --tier 14 --forward 2312:2223 --forward 2313:5901
+python3 scripts/kvm-kmod.py up --slot 1 --tier 14 --forward 2312:22 --forward 2313:5900
 ```
 
 `--forward HOST_PORT:GUEST_PORT` is repeatable. Both ports must be numeric;
 the six management SSH ports (2310–2360, step 10) are reserved. A running
 slot must be reset before changing its forward set. Recommended runtime
-ports are `2300 + N*10 + 2` for guest SSH 2223 and `+3` for guest VNC 5901.
+ports are `2300 + N*10 + 2` for guest SSH (TCP 22) and `+3` for guest VNC
+(TCP 5900, if the guest is running a VNC server).
 The actual forward pairs are recorded in the `up` JSON and slot state.
 
 CPU selection is per slot and defaults unchanged to `-cpu host`:
@@ -648,12 +654,12 @@ RFB client sees EOF instead of the protocol greeting.
 
 Network-package boots stock Ubuntu PID 1 on a private writable image. Change
 the VM forward set before this gate; for slot N, use port `2300 + N*10 + 2`
-to guest port 2223:
+to FreeBSD TCP 22, which is also the Linux guest's SSH port:
 
 ```sh
 python3 scripts/kvm-kmod.py down --slot 6
 python3 scripts/kvm-kmod.py reset --slot 6
-python3 scripts/kvm-kmod.py up --slot 6 --tier 14 --forward 2362:2223
+python3 scripts/kvm-kmod.py up --slot 6 --tier 14 --forward 2362:22
 python3 scripts/core-k5.py network-package --slot 6 --tier 14 \
   --blob build/k5/core/lkl-core.bin --output artifacts/core-k5-network-14.jsonl
 ```
@@ -663,6 +669,11 @@ router as PS5: the default lease is `10.0.2.15`, the gateway is `10.0.2.2`,
 and the DHCP DNS servers are `1.1.1.1` and `8.8.8.8`. Stock installer guests
 can bring their link online without a cloud-init network seed; TCP and UDP
 still use the FreeBSD host-socket bridge.
+
+`python3 scripts/core-port-bind.py --slot N --tier 14 --blob BLOB` verifies
+guest bind/listen on free ports (including TCP 22), rejection of a native
+conflict, and delivery of host traffic to the exact fixed and ephemeral
+ports reported by the guest for TCP and UDP over IPv4 and IPv6.
 
 Each `NETWORK_PACKAGE_STATUS` record starts on its own line, including after
 partial command output; wget uses non-verbose output rather than a progress
@@ -720,8 +731,8 @@ full client/presenter or all DNS/HTTPS/package-manager assertions, plus cleanup.
 
 `k6_probes.py` exposes `run_probes` for the K6 driver's concurrent native
 `run-pid1` process. The probes use workstation SSH with `-J kvmhost` to the
-slot's loopback hostfwd (`2300 + N*10 + 2` to FreeBSD port 2223), then the
-core's TCP forward to Ubuntu port 22. The staged seed's Ubuntu key is
+slot's loopback hostfwd (`2300 + N*10 + 2` to FreeBSD TCP 22), where the
+core's TCP socket for Ubuntu sshd listens. The staged seed's Ubuntu key is
 selected by the same archive-safe discovery as the VM harness.
 
 The helper runs the existing network/package probe, the static

@@ -26,6 +26,7 @@
 #define arch_irq_stat() 0
 #endif
 
+#ifndef CONFIG_LKL_SMP
 /* LKL: virtual CPU @cpu's share of the aggregate @total: total / N, the remainder to cpu0. */
 static u64 lkl_vcpu_share(u64 total, unsigned int cpu)
 {
@@ -33,6 +34,7 @@ static u64 lkl_vcpu_share(u64 total, unsigned int cpu)
 
 	return total / n + (cpu ? 0 : total % n);
 }
+#endif
 
 u64 get_idle_time(struct kernel_cpustat *kcs, int cpu)
 {
@@ -102,6 +104,43 @@ static void show_all_irqs(struct seq_file *p)
 	show_irq_gap(p, nr_irqs - next);
 }
 
+#ifdef CONFIG_LKL_SMP
+static void show_lkl_cpu(struct seq_file *p, unsigned int cpu, u64 uptime)
+{
+	struct kernel_cpustat stat = { };
+	u64 *s = stat.cpustat;
+	u64 busy, available;
+
+	if (cpu < nr_cpu_ids && cpu_possible(cpu)) {
+		kcpustat_cpu_fetch(&stat, cpu);
+		lkl_cputime_unplace_native(cpu, &s[CPUTIME_USER], &s[CPUTIME_NICE]);
+	} else {
+		s[CPUTIME_IDLE] = uptime;
+	}
+	lkl_cputime_native_cpu(cpu, &s[CPUTIME_USER], &s[CPUTIME_NICE]);
+
+	/* Idle token time can overlap native userspace on the host CPU. */
+	busy = s[CPUTIME_USER] + s[CPUTIME_NICE] + s[CPUTIME_SYSTEM] +
+	       s[CPUTIME_IRQ] + s[CPUTIME_SOFTIRQ] + s[CPUTIME_STEAL];
+	available = uptime - min(uptime, busy);
+	s[CPUTIME_IOWAIT] = min(s[CPUTIME_IOWAIT], available);
+	s[CPUTIME_IDLE] = min(s[CPUTIME_IDLE], available - s[CPUTIME_IOWAIT]);
+
+	seq_printf(p, "cpu%d", cpu);
+	seq_put_decimal_ull(p, " ", nsec_to_clock_t(s[CPUTIME_USER]));
+	seq_put_decimal_ull(p, " ", nsec_to_clock_t(s[CPUTIME_NICE]));
+	seq_put_decimal_ull(p, " ", nsec_to_clock_t(s[CPUTIME_SYSTEM]));
+	seq_put_decimal_ull(p, " ", nsec_to_clock_t(s[CPUTIME_IDLE]));
+	seq_put_decimal_ull(p, " ", nsec_to_clock_t(s[CPUTIME_IOWAIT]));
+	seq_put_decimal_ull(p, " ", nsec_to_clock_t(s[CPUTIME_IRQ]));
+	seq_put_decimal_ull(p, " ", nsec_to_clock_t(s[CPUTIME_SOFTIRQ]));
+	seq_put_decimal_ull(p, " ", nsec_to_clock_t(s[CPUTIME_STEAL]));
+	seq_put_decimal_ull(p, " ", nsec_to_clock_t(s[CPUTIME_GUEST]));
+	seq_put_decimal_ull(p, " ", nsec_to_clock_t(s[CPUTIME_GUEST_NICE]));
+	seq_putc(p, '\n');
+}
+#endif
+
 static int show_stat(struct seq_file *p, void *v)
 {
 	int i, j;
@@ -111,6 +150,8 @@ static int show_stat(struct seq_file *p, void *v)
 	u64 sum_softirq = 0;
 	unsigned int per_softirq_sums[NR_SOFTIRQS] = {0};
 	struct timespec64 boottime;
+	const unsigned int cpus = lkl_vcpu_count();
+	u64 uptime;
 
 #ifdef CONFIG_LKL_SMP
 	lkl_cputime_sync_native();
@@ -128,6 +169,9 @@ static int show_stat(struct seq_file *p, void *v)
 		u64 *cpustat = kcpustat.cpustat;
 
 		kcpustat_cpu_fetch(&kcpustat, i);
+#ifdef CONFIG_LKL_SMP
+		lkl_cputime_unplace_native(i, &cpustat[CPUTIME_USER], &cpustat[CPUTIME_NICE]);
+#endif
 
 		user		+= cpustat[CPUTIME_USER];
 		nice		+= cpustat[CPUTIME_NICE];
@@ -151,6 +195,12 @@ static int show_stat(struct seq_file *p, void *v)
 	}
 	sum += arch_irq_stat();
 
+#ifdef CONFIG_LKL_SMP
+	for (i = 0; i < cpus; i++)
+		lkl_cputime_native_cpu(i, &user, &nice);
+#endif
+	uptime = ktime_get_boottime_ns();
+
 	/*
 	 * Off-lease native user threads run on the reported host CPUs even
 	 * while Linux's CPU tokens are idle. They are accounted separately,
@@ -158,8 +208,6 @@ static int show_stat(struct seq_file *p, void *v)
 	 * UP has only one token and projects its idle count onto N host CPUs.
 	 */
 	{
-		const u64 uptime = ktime_get_boottime_ns();
-		const unsigned int cpus = lkl_vcpu_count();
 		const u64 capacity = uptime * cpus;
 		const u64 busy = user + nice + system + irq + softirq + steal;
 		const u64 available = capacity - min(capacity, busy);
@@ -187,11 +235,11 @@ static int show_stat(struct seq_file *p, void *v)
 	seq_put_decimal_ull(p, " ", nsec_to_clock_t(guest_nice));
 	seq_putc(p, '\n');
 
-	/*
-	 * Native user time has no per-Linux-CPU placement. Keep the reported
-	 * host CPU lines balanced (remainder to cpu0) against the aggregate.
-	 */
-	for (i = 0; i < lkl_vcpu_count(); i++) {
+	for (i = 0; i < cpus; i++) {
+#ifdef CONFIG_LKL_SMP
+		show_lkl_cpu(p, i, uptime);
+#else
+		/* UP still projects one Linux CPU onto the host topology. */
 		seq_printf(p, "cpu%d", i);
 		seq_put_decimal_ull(p, " ", lkl_vcpu_share(nsec_to_clock_t(user), i));
 		seq_put_decimal_ull(p, " ", lkl_vcpu_share(nsec_to_clock_t(nice), i));
@@ -204,6 +252,7 @@ static int show_stat(struct seq_file *p, void *v)
 		seq_put_decimal_ull(p, " ", lkl_vcpu_share(nsec_to_clock_t(guest), i));
 		seq_put_decimal_ull(p, " ", lkl_vcpu_share(nsec_to_clock_t(guest_nice), i));
 		seq_putc(p, '\n');
+#endif
 	}
 	seq_put_decimal_ull(p, "intr ", (unsigned long long)sum);
 

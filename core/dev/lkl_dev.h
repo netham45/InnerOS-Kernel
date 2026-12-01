@@ -137,6 +137,9 @@ int  lkl_dev_gpu_display(int connected, lkl_u32 w, lkl_u32 h);
 #define LKL_INPUT_TOUCHPAD_RES 30  /* touchpad ABS_X/Y/MT_POSITION_X/Y resolution, units per mm (the same on both axes: the pad is ~64 mm wide for 1920 units) */
 int  lkl_dev_input_add(lkl_u32 kind, int *id_out);
 int  lkl_dev_input_post(lkl_u32 kind, const struct lkl_input_event *ev, lkl_u32 n);
+/* Managed gamepads have permanent transports but are published in the guest only while present. */
+int  lkl_dev_pad_present(lkl_u32 kind, int present);
+int  lkl_dev_pad_rumble(struct lkl_input_rumble out[LKL_INPUT_GAMEPADS]);
 
 #define LKL_SND_F_REQUIRE_SERVER 0x1u   /* lkl_dev_snd_add fails when the PulseAudio server cannot be reached (default: add succeeds, the connection is made at the first PCM prepare) */
 

@@ -277,4 +277,7 @@
     X(UGSSEL, 27) \
     X(UIO_SYSSPACE, 1)
 
+/* Live data used to derive UTICK_NS. */
+#define PS5_BOUND_STATHZ 0x3c4b1bcull
+
 #endif

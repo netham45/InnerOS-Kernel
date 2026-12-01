@@ -171,9 +171,9 @@ def default_key():
     return resolve_ssh_key(ROOT)
 
 
-def host_forward(slot, runtime_port=2223):
-    """QEMU hostfwd -> FreeBSD core socket -> embedded Ubuntu sshd."""
-    return f"{2300 + slot * 10 + 2}:{runtime_port}"
+def host_forward(slot):
+    """QEMU hostfwd to TCP 22, the Ubuntu sshd's port on FreeBSD."""
+    return f"{2300 + slot * 10 + 2}:22"
 
 
 def ssh_command(host, port, key):

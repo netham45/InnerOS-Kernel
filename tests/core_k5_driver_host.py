@@ -23,7 +23,7 @@ def check(c, what):
 check(k5.slot_of(['--slot', '2', '--tier', '14']) == 2, '--slot N')
 check(k5.slot_of(['--tier', '14', '--slot=5']) == 5, '--slot=N')
 check(k5.slot_of(['--tier', '14']) == 1, 'default slot 1')
-check(k5.up_args_for(2) == ('--forward', f'2322:{k5.GUEST_SSH_FORWARD}'), 'slot 2 forward: %s' % (k5.up_args_for(2),))
+check(k5.up_args_for(2) == ('--forward', '2322:22'), 'slot 2 forward: %s' % (k5.up_args_for(2),))
 check(k5.up_args_for(1)[1].startswith('2312:'), 'slot 1 forward port 2312')
 
 # --- main(): the Qualification of every gate carries the identical up_args ----------------------------------------------------------

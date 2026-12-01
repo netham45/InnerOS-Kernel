@@ -21,6 +21,8 @@
 #define LKL_BRIDGE_A_STATS   3u   /* out: stats */
 #define LKL_BRIDGE_A_DISPLAY 4u   /* the virtio-gpu scanout's headless display: display_connected (0 unplug / 1 plug), display_w/h (0 = keep the mode); lkl_dev_gpu_display */
 #define LKL_BRIDGE_A_INPUT   5u   /* post input_n events (followed by one EV_SYN SYN_REPORT) to the virtio-input device input_kind: lkl_dev_input_post */
+#define LKL_BRIDGE_A_PAD_PRESENT 6u /* set physical presence: input_kind = controller, input_n = 0 (unplug) or 1 (plug) */
+#define LKL_BRIDGE_A_PAD_RUMBLE  7u /* out: rumble[0..3], in player order; disconnected controllers return zero */
 
 #define LKL_BRIDGE_KIND_STREAM_ABI 1u
 
@@ -110,12 +112,32 @@ struct lkl_bridge_stats {
 #define LKL_INPUT_KEYBOARD 0u
 #define LKL_INPUT_TABLET   1u
 #define LKL_INPUT_TOUCHPAD 2u
-#define LKL_INPUT_GAMEPAD  3u
+#define LKL_INPUT_GAMEPAD  3u    /* player 1; later players are appended after MOUSE */
 #define LKL_INPUT_MOUSE    4u    /* relative mouse (REL_X/Y/WHEEL/HWHEEL + hi-res, BTN_LEFT..BTN_EXTRA): raw deltas for the guest's libinput; like the touchpad/gamepad it needs LKL_BOOT_F_PAD_INPUT */
+#define LKL_INPUT_GAMEPAD_2 5u
+#define LKL_INPUT_GAMEPAD_3 6u
+#define LKL_INPUT_GAMEPAD_4 7u
+#define LKL_INPUT_GAMEPADS  4u
+
+/* Caller supplies a zero-based slot < LKL_INPUT_GAMEPADS. */
+static inline lkl_u32 lkl_input_gamepad_kind(lkl_u32 slot)
+{
+    return slot ? LKL_INPUT_GAMEPAD_2 + slot - 1 : LKL_INPUT_GAMEPAD;
+}
+
+static inline int lkl_input_is_gamepad(lkl_u32 kind)
+{
+    return kind == LKL_INPUT_GAMEPAD || (kind >= LKL_INPUT_GAMEPAD_2 && kind <= LKL_INPUT_GAMEPAD_4);
+}
+
 #define LKL_INPUT_BATCH_MAX 8
 struct lkl_input_event {
     lkl_u16 type, code;
     lkl_s32 value;
+};
+
+struct lkl_input_rumble {
+    lkl_u16 strong, weak;                  /* FF_RUMBLE magnitudes, 0..65535 */
 };
 
 struct lkl_ctl_bridge_args {
@@ -133,8 +155,11 @@ struct lkl_ctl_bridge_args {
     char host_name[LKL_BRIDGE_ABI_NAME_MAX];    /* ADD: socket name relative to dirfd (e.g. "wayland-0", "pulse/native") */
     struct lkl_bridge_stats stats;          /* STATS out (valid for every action) */
     lkl_u32 display_connected, display_w, display_h;    /* DISPLAY */
-    lkl_u32 input_kind, input_n;            /* INPUT: LKL_INPUT_*, events used of input[] (1 .. LKL_INPUT_BATCH_MAX) */
-    struct lkl_input_event input[LKL_INPUT_BATCH_MAX];
+    lkl_u32 input_kind, input_n;            /* INPUT: device kind and 1..8 events; PAD_PRESENT: gamepad kind and presence */
+    union {
+        struct lkl_input_event input[LKL_INPUT_BATCH_MAX];
+        struct lkl_input_rumble rumble[LKL_INPUT_GAMEPADS];
+    };
     lkl_u64 gpu_handshake_refused;           /* server accepted then closed a GPU context's handshake; distinguish resource refusal from absent device */
 };
 

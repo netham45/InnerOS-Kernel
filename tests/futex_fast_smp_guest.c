@@ -337,6 +337,106 @@ static void realtime_cond(void)
     puts("realtime-wait: PASS");
 }
 
+/* Stop/continue and ptrace attach/detach can interrupt a private, untimed
+ * FUTEX_WAIT_BITSET without delivering a userspace handler.  In both cases
+ * the waiter must restart its futex, not escape into another syscall. */
+struct restart_wait_state {
+    word futex, ready, release;
+};
+
+static void *restart_waker(void *arg)
+{
+    struct restart_wait_state *state = arg;
+    const struct timespec pause = { .tv_nsec = 1000000 };
+
+    while (!atomic_load_explicit(&state->release, memory_order_acquire))
+        sched_yield();
+    for (;;) {
+        long woke = fx(&state->futex, WAKE, 1, 0, NULL, 0);
+        assert(woke == 0 || woke == 1);
+        if (woke == 1)
+            return NULL;
+        nanosleep(&pause, NULL);
+    }
+}
+
+static void restart_wait_case(int use_ptrace, int compat)
+{
+    struct restart_wait_state *state = mmap(NULL, sizeof(*state),
+        PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS |
+        (compat ? MAP_32BIT : 0), -1, 0);
+    const struct timespec pause = { .tv_nsec = 1000000 };
+    struct timespec start, now;
+    int status;
+    pid_t child;
+
+    assert(state != MAP_FAILED);
+    if (compat)
+        assert((uintptr_t)state + sizeof(*state) <= UINT32_MAX);
+    child = fork();
+    assert(child >= 0);
+    if (!child) {
+        pthread_t waker;
+        long ret;
+
+        assert(pthread_create(&waker, NULL, restart_waker, state) == 0);
+        atomic_store_explicit(&state->ready, 1, memory_order_release);
+        ret = compat ?
+            fx32_call(IA32_FUTEX_TIME32, (uintptr_t)&state->futex,
+                      WAIT_BITS | FUTEX_CLOCK_REALTIME, 0, 0, 0,
+                      FUTEX_BITSET_MATCH_ANY) :
+            fx(&state->futex, WAIT_BITS | FUTEX_CLOCK_REALTIME, 0,
+               0, NULL, FUTEX_BITSET_MATCH_ANY);
+        if (ret)
+            fprintf(stderr, "restart-%s-%s futex unexpectedly returned %ld\n",
+                    use_ptrace ? "ptrace" : "stop", compat ? "int80" : "x64", ret);
+        _exit(ret != 0);
+    }
+    while (!atomic_load_explicit(&state->ready, memory_order_acquire))
+        sched_yield();
+    {
+        const struct timespec queued = { .tv_nsec = 20000000 };
+        nanosleep(&queued, NULL);
+    }
+    if (use_ptrace) {
+        assert(ptrace(PTRACE_ATTACH, child, 0, 0) == 0);
+        assert(waitpid(child, &status, __WALL) == child && WIFSTOPPED(status));
+        assert(ptrace(PTRACE_DETACH, child, 0, 0) == 0);
+    } else {
+        assert(kill(child, SIGSTOP) == 0);
+        assert(waitpid(child, &status, WUNTRACED) == child &&
+               WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP);
+        assert(kill(child, SIGCONT) == 0);
+    }
+    atomic_store_explicit(&state->release, 1, memory_order_release);
+    assert(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+    for (;;) {
+        pid_t ended = waitpid(child, &status, WNOHANG);
+        assert(ended == 0 || ended == child);
+        if (ended == child)
+            break;
+        assert(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+        if (now.tv_sec - start.tv_sec > 3) {
+            kill(child, SIGKILL);
+            waitpid(child, &status, 0);
+            fprintf(stderr, "restart-%s-%s waiter did not resume\n",
+                    use_ptrace ? "ptrace" : "stop", compat ? "int80" : "x64");
+            abort();
+        }
+        nanosleep(&pause, NULL);
+    }
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    assert(munmap(state, sizeof(*state)) == 0);
+}
+
+static void restart_nohandler(void)
+{
+    for (int compat = 0; compat < 2; compat++) {
+        restart_wait_case(0, compat);
+        restart_wait_case(1, compat);
+    }
+}
+
 static word src, dst;
 static struct timespec deadline;
 static void *sleep_on_src(void *arg)
@@ -725,7 +825,8 @@ int main(int argc, char **argv)
         {"abi", abi}, {"errno-matrix", errno_matrix}, {"waitv-robust", vector_and_robust},
         {"migration", migratory_waker}, {"robust", exit_cleanup},
         {"ptrace", tracing}, {"ptrace-xstate", ptrace_remote_xstate_wait},
-        {"seccomp", filters}, {"signals", signals_and_timers}, {"private-mm", private_mm},
+        {"seccomp", filters}, {"signals", signals_and_timers},
+        {"restart-nohandler", restart_nohandler}, {"private-mm", private_mm},
     };
     assert(argc <= 2);
     int ran = 0;

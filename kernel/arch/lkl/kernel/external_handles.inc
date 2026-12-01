@@ -1349,15 +1349,33 @@ u64 *lkl_external_task_acct_steps_slot(struct lkl_external_task *handle)
  * released.  The caller reads them after that entry returned; nothing else
  * writes them in between.
  */
-/*
- * Native user time (plan 5, Scheduling): the host measures the FreeBSD thread's user ticks between two entries and notes the
- * delta here without the lease (one atomic add); the next entry charges it into the Linux task's utime under the lease
- * (lkl_ext_user_begin_cpu_held).  Never blocks, never prints.
- */
-void lkl_external_task_note_user_ns(struct lkl_external_task *handle, u64 ns)
+#ifdef CONFIG_LKL_SMP
+static struct {
+	u64 user;
+	u64 nice;
+} lkl_native_cpustat[LKL_VCPU_MAX];
+
+void lkl_cputime_native_cpu(unsigned int cpu, u64 *user, u64 *nice)
 {
-	if (handle && ns)
-		__atomic_fetch_add(&handle->user_ns_pending, ns, __ATOMIC_RELAXED);	/* lease-free: see struct field comment */
+	*user += __atomic_load_n(&lkl_native_cpustat[cpu].user, __ATOMIC_RELAXED);
+	*nice += __atomic_load_n(&lkl_native_cpustat[cpu].nice, __ATOMIC_RELAXED);
+}
+#endif
+
+/* The host notes both charges without a Linux CPU lease. The task charge
+ * is drained at the next guest entry or sample.
+ */
+void lkl_external_task_note_user_ns(struct lkl_external_task *handle, u64 ns, unsigned int cpu)
+{
+	if (!handle || !ns)
+		return;
+#ifdef CONFIG_LKL_SMP
+	/* Independent of the token that later accounts this delta to the task. */
+	__atomic_fetch_add(task_nice(handle->task) > 0 ?
+			   &lkl_native_cpustat[cpu].nice : &lkl_native_cpustat[cpu].user,
+			   ns, __ATOMIC_RELAXED);
+#endif
+	__atomic_fetch_add(&handle->user_ns_pending, ns, __ATOMIC_RELAXED);
 }
 
 u64 lkl_external_task_take_user_ns(struct lkl_external_task *handle)

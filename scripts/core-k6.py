@@ -76,7 +76,7 @@ def create_swap_image(work_image):
     return f'(umask 077; truncate -s {SWAP_BYTES} {shlex.quote(swap_image(work_image))})'
 
 
-def boot_command(ctl, work_image, seed_image, memory_mib, ssh_port, vnc_port=None, bind='0.0.0.0', *, trace=False, lease_watchdog_ms=0, ncpus=None):
+def boot_command(ctl, work_image, seed_image, memory_mib, *, trace=False, lease_watchdog_ms=0, ncpus=None):
     """Boot PID 1 with private root and swap disks and a read-only NoCloud seed."""
     if not MIN_MEMORY_MIB <= memory_mib <= MAX_MEMORY_MIB:
         raise ValueError(f'memory must be {MIN_MEMORY_MIB}..{MAX_MEMORY_MIB} MiB (the {SLOT_VM_RAM_MIB} MiB slot VM minus {HOST_HEADROOM_MIB} MiB for FreeBSD)')
@@ -88,10 +88,7 @@ def boot_command(ctl, work_image, seed_image, memory_mib, ssh_port, vnc_port=Non
             '--init', INIT_PATH, '--init-arg', INIT_PATH]
     for entry in INIT_ENV:
         args += ['--init-env', entry]
-    bind_arg = [] if bind == '0.0.0.0' else [':' + bind]
-    args += ['--netdev', '--net-address', GUEST_IPV4, '--forward', f'tcp:{ssh_port}:22' + (bind_arg[0] if bind_arg else '')]
-    if vnc_port:
-        args += ['--forward', f'tcp:{vnc_port}:5900' + (bind_arg[0] if bind_arg else '')]
+    args += ['--netdev', '--net-address', GUEST_IPV4]
     if trace:
         args.append('--trace')
     if lease_watchdog_ms:
@@ -102,11 +99,11 @@ def boot_command(ctl, work_image, seed_image, memory_mib, ssh_port, vnc_port=Non
     return shlex.join(args)
 
 
-def tunnel_command(slot, host='kvmhost', ports=(2223, 5901), key='vm/id_ed25519'):
-    """Workstation tunnel to the guest's runtime listeners over the slot's existing SSH port (no extra kvmhost port)."""
-    cmd = ['ssh', '-N', '-i', key, '-o', f'ProxyCommand=ssh {host} -W %h:%p', '-p', str(2300 + slot * 10)]
-    for port in ports:
-        cmd += ['-L', f'127.0.0.1:{port}:127.0.0.1:{port}']
+def tunnel_command(slot, host='kvmhost', key='vm/id_ed25519'):
+    """Workstation tunnel to guest SSH over the existing FreeBSD management port."""
+    external = 2300 + slot * 10
+    cmd = ['ssh', '-N', '-i', key, '-o', f'ProxyCommand=ssh {host} -W %h:%p', '-p', str(external)]
+    cmd += ['-L', f'127.0.0.1:{external + 2}:127.0.0.1:22']
     return cmd + ['root@127.0.0.1']
 
 
@@ -132,7 +129,7 @@ def guest_script(args, names, seed_source):
     stall_timeout = getattr(args, 'stall_timeout', DEFAULT_STALL_TIMEOUT)
     stall_min = getattr(args, 'stall_min_syscalls', DEFAULT_STALL_MIN_SYSCALLS)
     w = names
-    boot = boot_command(ctl, w['work'], w['seed'], args.memory_mib, args.runtime_port, args.vnc_port, args.bind,
+    boot = boot_command(ctl, w['work'], w['seed'], args.memory_mib,
                         trace=getattr(args, 'trace', False), lease_watchdog_ms=1500 if getattr(args, 'blob_test', False) else 0,
                         ncpus=getattr(args, 'ncpus', None))
     q = shlex.quote
@@ -412,9 +409,12 @@ def plan(args):
     run_script = guest_script(args, names, seed_src)
     tree = getattr(args, 'source_tree', None)
     kmod_src = f'{tree}/kmod/lkl_loader' if tree and (ROOT / tree / 'kmod/lkl_loader').is_dir() else 'kmod/lkl_loader'
-    sync = ['sync', kmod_src, *([f'{tree}/tools/lklctl']
+    host_ops = 'kernel/arch/lkl/include/uapi/asm/host_ops.h'
+    if tree and (ROOT / tree / host_ops).is_file():
+        host_ops = f'{tree}/{host_ops}'
+    sync = ['sync', kmod_src, host_ops, *([f'{tree}/tools/lklctl']
                                          if tree else ['tools/lklctl']), blob, bundle] + ([str(args.seed_local)] if args.seed_local else [])
-    forward = ['--forward', host_forward(args.slot, args.runtime_port)] if getattr(args, 'probes', False) else []
+    forward = ['--forward', host_forward(args.slot)] if getattr(args, 'probes', False) else []
     up = ['up', '--tier', args.tier, '--timeout', '300', '--mem-mib', str(SLOT_VM_RAM_MIB), *forward]
     if getattr(args, 'smp', None) is not None:
         up += ['--smp', str(args.smp)]
@@ -780,9 +780,6 @@ def main(argv=None, *, acceptance=False):
                    help=f'LKL guest RAM, {MIN_MEMORY_MIB}..{MAX_MEMORY_MIB} MiB (default {DEFAULT_MEMORY_MIB})')
     p.add_argument('--ncpus', type=int, choices=range(1, 9), metavar='N',
                    help='LKL CPUs, 1..8 (default: leave boot unchanged)')
-    p.add_argument('--runtime-port', type=int, default=2223)
-    p.add_argument('--vnc-port', type=int)
-    p.add_argument('--bind', default='0.0.0.0', choices=('0.0.0.0', '127.0.0.1'))
     p.add_argument('--init-timeout', type=int, default=DEFAULT_INIT_TIMEOUT,
                    help='seconds, from BOOT, to wait for sshd + the probes to finish (observed passing runs: boot to probes-done 53-77 s on both tiers, '
                         'also under the slot-6 load runs; default %d = ~3.9x the worst observed 77 s)' % DEFAULT_INIT_TIMEOUT)
@@ -814,8 +811,6 @@ def main(argv=None, *, acceptance=False):
         p.error('--run-id must contain only letters, digits, dot, underscore or dash')
     if args.init_timeout < 1:
         p.error('--init-timeout must be positive')
-    if any(port is not None and not 1 <= port <= 65535 for port in (args.runtime_port, args.vnc_port)):
-        p.error('listener ports must be between 1 and 65535')
     if args.seed_local and (args.seed_local.is_absolute() or '..' in args.seed_local.parts):
         p.error('--seed-local must be repository-relative')
     args.probes = not args.no_probes
@@ -823,7 +818,7 @@ def main(argv=None, *, acceptance=False):
     names, steps = plan(args)
     if not args.execute:
         print(json.dumps({'qualified': False, 'dry_run': True, 'ncpus': args.ncpus, 'required_consecutive_runs': args.runs,
-                          'tunnel': tunnel_command(args.slot, args.host, (args.runtime_port, *([args.vnc_port] if args.vnc_port else [])))}))
+                          'tunnel': tunnel_command(args.slot, args.host)}))
         for name, argv_ in steps:
             print(json.dumps({'step': name, 'ncpus': args.ncpus,
                               'harness': ['kvm-kmod.py', *argv_[:1], '--slot', str(args.slot), *argv_[1:]]}))

@@ -1,6 +1,8 @@
 /* Native FreeBSD controller: kernel tables are supplied only by the loader. */
 #include <sys/types.h>
 #include <sys/sysctl.h>
+#include <sys/disk.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -38,7 +40,7 @@ static volatile sig_atomic_t stopping;
 static void usage(void)
 {
     fprintf(stderr, "usage: lklctl {init|state|status|halt|reset|k0}\n"
-        "       lklctl boot [--iso INSTALLER.iso] [--ram-mib N [--ram-min-mib M]] [--ncpus N] [--cmdline TEXT] [--init PATH] [--init-arg A]... [--init-env K=V]... [--mount-root [--early-mounts]] [--root-disk N] [--root-part N] [--root-opts DATA] [--root-fstype T] [--mount DISK:FSTYPE:/DIR[:ro,nosuid,nodev,noexec,mkdir,part=N]]... [--xmount \"FLAGS|SOURCE|FSTYPE|/PATH[|OPTIONS]\"]... [--newroot /DIR] [--disk-ro IMAGE] [--disk-rw IMAGE] [--netdev [--net-address A.B.C.D]] [--gpu DIR NAME [--gpu-contexts N] [--gpu-region-mib N] [--gpu-require-server] [--gpu-virgl] [--gpu-scanout WxH[@HZ] [--gpu-scanout-crc] [--gpu-display DIR NAME]]] [--snd DIR NAME [--snd-require-server]] [--no-oracle] [--perf] [--one-host-cpu[=N]] [--trace] [--alloc-audit] [--fastcall] [--fastfutex] [--fastident] [--lease-watchdog-ms N] [--forward tcp|udp:HOSTPORT:GUESTPORT[:ADDR]]...\n"
+        "       lklctl boot [--iso INSTALLER.iso] [--ram-mib N [--ram-min-mib M]] [--ncpus N] [--cmdline TEXT] [--init PATH] [--init-arg A]... [--init-env K=V]... [--mount-root [--early-mounts]] [--root-disk N] [--root-part N] [--root-opts DATA] [--root-fstype T] [--mount DISK:FSTYPE:/DIR[:ro,nosuid,nodev,noexec,mkdir,part=N]]... [--xmount \"FLAGS|SOURCE|FSTYPE|/PATH[|OPTIONS]\"]... [--newroot /DIR] [--disk-ro IMAGE] [--disk-rw IMAGE] [--netdev [--net-address A.B.C.D]] [--gpu DIR NAME [--gpu-contexts N] [--gpu-region-mib N] [--gpu-require-server] [--gpu-virgl] [--gpu-scanout WxH[@HZ] [--gpu-scanout-crc] [--gpu-display DIR NAME]]] [--snd DIR NAME [--snd-require-server]] [--no-oracle] [--perf] [--one-host-cpu[=N]] [--trace] [--alloc-audit] [--fastcall] [--fastfutex] [--fastident] [--lease-watchdog-ms N]\n"
         "       --disk-swap and --disk-grow flag the preceding disk; swap needs a writable dedicated disk, and grow needs a writable ext4 root disk.\n"
         "       --no-fastfutex disables the private futex-wake fast path on SMP cores.\n"
         "       lklctl spawn [--console] PATH [ARG ...]\n"
@@ -384,31 +386,6 @@ static int boot(int argc, char **argv)
         else if (!strcmp(option, "--newroot")) { if (argv[n][0] != '/') usage(); a.newroot = argv[n]; a.flags |= LKL_BOOT_F_MOUNT_ROOT; }   /* the directory moved onto / (default /root); must be a mount point */
 #endif
 #endif
-        else if (!strcmp(option, "--forward")) {
-            /* PROTO:HOSTPORT:GUESTPORT[:ADDR] - host listener -> guest port (needs the host-socket backend) */
-            char text[96], *proto, *hp, *gp, *addr, *save = NULL;
-            unsigned long h, g;
-            struct lkl_boot_fwd *f;
-
-            if (a.nfwd == LKL_BOOT_MAX_FWD || strlen(argv[n]) >= sizeof(text)) usage();
-            strcpy(text, argv[n]);
-            proto = strtok_r(text, ":", &save); hp = strtok_r(NULL, ":", &save);
-            gp = strtok_r(NULL, ":", &save); addr = strtok_r(NULL, ":", &save);
-            if (!proto || !hp || !gp || (strcmp(proto, "tcp") && strcmp(proto, "udp"))) usage();
-            h = number(hp); g = number(gp);
-            if (!h || h > 65535 || !g || g > 65535) usage();
-            f = &a.fwd[a.nfwd++];
-            f->proto = !strcmp(proto, "tcp") ? 6 : 17;
-            f->host_port = (lkl_u16)h;
-            f->guest_port = (lkl_u16)g;
-            f->host_addr = 0;
-            if (addr) {
-                struct in_addr ia;
-                if (inet_pton(AF_INET, addr, &ia) != 1) usage();
-                f->host_addr = ia.s_addr;      /* network byte order */
-            }
-            a.netdev = 1;
-        }
         else if (!strcmp(option, "--init-arg") || !strcmp(option, "--init-env")) {
             int is_arg = !strcmp(option, "--init-arg");
             char *buf = is_arg ? abuf : ebuf;
@@ -422,17 +399,22 @@ static int boot(int argc, char **argv)
         }
         else if (!strcmp(option, "--disk-ro") || !strcmp(option, "--disk-rw")) {
             struct stat st;
+            off_t capacity;
             int ro = !strcmp(option, "--disk-ro");
             if (a.ndisks == LKL_BOOT_MAX_DISKS) usage();
             int fd = open(argv[n], ro ? O_RDONLY : O_RDWR);
             if (fd == -1) { perror(argv[n]); goto out; }
             if (fstat(fd, &st) == -1) { perror("fstat image"); close(fd); goto out; }
-            if (st.st_size <= 0 || (st.st_size % 512)) {
+            capacity = st.st_size;
+            if (S_ISCHR(st.st_mode) && ioctl(fd, DIOCGMEDIASIZE, &capacity) == -1) {
+                perror("disk media size"); close(fd); goto out;
+            }
+            if (capacity <= 0 || (capacity % 512)) {
                 fprintf(stderr, "image capacity must be nonzero and sector aligned\n");
                 close(fd); goto out;
             }
             a.disks[a.ndisks].fd = fd;
-            a.disks[a.ndisks].size = (lkl_u64)st.st_size;
+            a.disks[a.ndisks].size = (lkl_u64)capacity;
             a.disks[a.ndisks++].flags = ro ? LKL_BOOT_F_DISK_RO : 0;
         } else usage();
     }

@@ -31,6 +31,14 @@ int main(void)
 		}
 	/* the fbdev case: 2025 pages / 4 per container: one container padded by 3 */
 	if (lkl_vmap_total(2025, 4) - 2025 != 3 || lkl_vmap_pad_pfn(0x4000, 2028, 4, 2025) != 0x4001 || lkl_vmap_pad_pfn(0x4000, 2028, 4, 2027) != 0x4003) { printf("fbdev case\n"); fail++; }
+	/* Direct-map fallback only for a single page or a physically contiguous
+	 * run that begins partway through a host-granule quartet. */
+	if (!lkl_vmap_direct_candidate(0x4001, 1, 4) ||
+	    !lkl_vmap_direct_candidate(0x4000, 1, 4) ||
+	    !lkl_vmap_direct_candidate(0x4002, 3, 4) ||
+	    lkl_vmap_direct_candidate(0x4000, 4, 4) ||
+	    lkl_vmap_direct_candidate(0x4000, 2025, 4))
+		{ printf("direct-map candidate\n"); fail++; }
 	printf("ps5_vmap_group_host: %u failures\n", fail);
 	return fail != 0;
 }
@@ -53,6 +61,8 @@ class VmapGroup(unittest.TestCase):
         self.assertIn('lkl_vmap_total(count, group)', text)
         self.assertIn('lkl_vmap_pad_pfn(', text)
         self.assertIn('__get_vm_area_node(size, host_size, PAGE_SHIFT', text)
+        self.assertIn('lkl_vmap_direct_candidate(', text)
+        self.assertIn('return vmap(pages, count, VM_MAP, PAGE_KERNEL);', text)
 
 
 if __name__ == '__main__':

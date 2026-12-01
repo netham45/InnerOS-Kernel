@@ -66,7 +66,7 @@ class ProbeContracts(unittest.TestCase):
         for argv in ([], ['RUNTIME', 'RUNNER', 'ROOTFS', 'FIXTURE'],
                      ['--slot', '2', '--blob', 'b', '--execute'],
                      ['--slot', '2', '--blob', 'b', '--seed-local', '../seed'],
-                     ['--slot', '2', '--blob', 'b', '--runtime-port', '0'],
+                     ['--slot', '2', '--blob', 'b', '--console-port', '0'],
                      ['--slot', '2', '--blob', 'b', '--init-timeout', '0']):
             with self.subTest(argv=argv), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
                 probe.options(argv)

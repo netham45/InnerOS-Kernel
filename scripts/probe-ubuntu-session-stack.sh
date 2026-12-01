@@ -8,7 +8,7 @@ cd "$root"
 
 jump=${LKL_SSH_JUMP_HOST:-kvmhost}
 host=${LKL_SESSION_HOST:-127.0.0.1}
-port=${LKL_HOST_SOCKET_SSH_PORT:-2223}
+port=${LKL_HOST_SOCKET_SSH_PORT:-2312}
 user=${LKL_SSH_USER:-ubuntu}
 key=${LKL_SSH_PROBE_KEY:-build/lkl-ssh-pid1}
 remote_script=${LKL_SESSION_REMOTE_SCRIPT:-scripts/probe-ubuntu-session-stack-remote.sh}

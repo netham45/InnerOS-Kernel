@@ -641,7 +641,7 @@ static _Thread_local jmp_buf *t_dead_jb;
 int lkl_host_is_dead(void) { return g_dead; }
 static char g_log_buf[512];
 void lkl_host_log_write(const char *b, int n) { if (n > 0 && n < (int)sizeof(g_log_buf)) { memcpy(g_log_buf, b, (size_t)n); g_log_buf[n] = 0; } }
-void lkl_external_task_note_user_ns(void *t, lkl_u64 ns) { (void)t; (void)ns; }
+void lkl_external_task_note_user_ns(void *t, lkl_u64 ns, unsigned int cpu) { (void)t; (void)ns; (void)cpu; }
 int lkl_external_task_sclat_get(void *t, unsigned long long *o) { (void)t; (void)o; return 0; }
 int (*lkl_host_pri_hook)(void *td, int role);
 unsigned int (*lkl_host_pri_apply)(void *, lkl_u32, lkl_s32, struct lkl_host_priority *);

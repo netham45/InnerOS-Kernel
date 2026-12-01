@@ -120,6 +120,9 @@ void lkl_cputime_poll_arm(void);
 bool lkl_cpu_timers_armed(struct task_struct *tsk);
 #ifdef CONFIG_LKL_SMP
 void lkl_cputime_sync_native(void);
+void lkl_cputime_native_cpu(unsigned int cpu, u64 *user, u64 *nice);
+void lkl_cputime_unplace_native(unsigned int cpu, u64 *user, u64 *nice);
+void lkl_account_native_user_task_time(struct task_struct *tsk, u64 ns);
 bool lkl_cputime_sample_native_running(unsigned int *running);
 void lkl_sched_start_native_load(void);
 #endif

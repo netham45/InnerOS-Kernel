@@ -32,7 +32,7 @@ script = ci.boot_script(args, names)
 fol = ci.follower_command(args, names)
 for name, text in (('prepare', prep), ('boot', script)):
     check(subprocess.run(['sh', '-n'], input=text, text=True, capture_output=True).returncode == 0, '%s script is valid sh' % name)
-boot_line = ci.k6.boot_command(f'{ci.k6.native_root(args)}/tools/lklctl/lklctl', names['work'], names['seed_private'], 1024, 2223, None, '0.0.0.0')
+boot_line = ci.k6.boot_command(f'{ci.k6.native_root(args)}/tools/lklctl/lklctl', names['work'], names['seed_private'], 1024)
 check(boot_line in script, 'the boot line is exactly K6\'s boot_command')
 for part in ('CANONICAL_MISMATCH', 'kldload', ' init || exit 2', 'sha256 -q /boot/modules/lkl-core.bin'):
     check(part in prep, 'prepare script has %s' % part)
@@ -43,7 +43,7 @@ for forbidden in (' halt', ' reset', 'kldunload', 'systemctl', 'trap '):
 for name, text in (('prepare', prep), ('boot', script)):
     check('&' not in text.replace('&&', '').replace('>&1', '').replace('2>&1', ''), 'no background process in the %s run script' % name)
 check(fol.startswith('nohup ') and fol.endswith('</dev/null >/dev/null 2>&1 &') and 'logs --follow' in fol, 'the log follower is a detached management command: %s' % fol[-60:])
-check('--netdev' in script and 'tcp:2223:22' in script, 'network + sshd forward in the boot line')
+check('--netdev' in script and '--forward' not in script, 'same-port host-socket network in the boot line')
 check(ci.mgmt_port(3) == 2330 and ci.mgmt_port(3) + 2 == 2332, 'ports: management 2330, default guest ssh 2332 for slot 3')
 # every `up` has its own run id (banked blob dir / work image / log): a second `up` in the same checkout never collides with, or deletes, the first
 import tempfile, time

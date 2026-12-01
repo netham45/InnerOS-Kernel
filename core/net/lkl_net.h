@@ -5,10 +5,14 @@
  * FreeBSD kernel's syscall-level socket interface:
  *
  *   guest socket  = one nonblocking FreeBSD socket descriptor (kern_socket,
- *                   SOCK_NONBLOCK); every call carries MSG_DONTWAIT
- *   bind          = forward-table rewrite (BOOT lkl_boot_fwd), guest loopback
- *                   stays native loopback, privileged guest ports map to
- *                   ephemeral native ports
+ *                   SOCK_NONBLOCK); every receive carries MSG_DONTWAIT and
+ *                   strips native MSG_WAITALL (which can block the shared
+ *                   worker despite DONTWAIT). Guest stream receive handles
+ *                   WAITALL by retrying with its own waitqueue.
+ *   bind          = wildcard/external use the same native TCP/UDP port and
+ *                   propagate bind errors. Loopback aliases share native
+ *                   loopback and may use an ephemeral native port. Port 0
+ *                   always reports the native ephemeral assignment.
  *   readiness     = soupcalls mark the socket's bit in the guest IRQ bitmap
  *                   under the native socket's lock and raise lkl-irq on the
  *                   empty-to-pending transition. The guest IRQ notifies only
@@ -34,10 +38,10 @@
 #include "lkl_core_abi.h"
 #include "uapi/asm/host_ops.h"
 
-/* BOOT: copy of the forward table (may be NULL/0).  Sleepable; creates the
+/* BOOT: awake/sleepable context, creates the
  * lkl-net kthread and the irq source.  Needs lkl_host_init() done.
  * 0 or a FreeBSD errno. */
-int lkl_net_init(const struct lkl_boot_fwd *fwd, lkl_u32 nfwd, const lkl_u8 guest_ipv4[4]);
+int lkl_net_init(const lkl_u8 guest_ipv4[4]);
 
 /* HALT/RESET: stop the kthread (it closes every socket from its own table),
  * release the irq source.  0 or LKL_EBUSY if requests are in flight. */

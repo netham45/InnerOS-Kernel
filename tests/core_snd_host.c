@@ -229,6 +229,7 @@ int main(int argc, char **argv)
     TEST("stats", test_stats);
     TEST("input_config", test_input_config);
     TEST("input_events", test_input_events);
+    TEST("input_gamepads", test_input_gamepads);
 #if LKL_TARGET_GPU_CTX_TRACE
     TEST("input_window", test_input_window);
 #endif

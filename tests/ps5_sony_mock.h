@@ -35,7 +35,7 @@
 #include <unistd.h>
 
 #define SK_TEXT        0x300000000ull          /* fake kernel text base (also the data base: `data == text`) */
-#define SK_TEXT_SIZE   0x3c00000ull
+#define SK_TEXT_SIZE   0x3c50000ull
 #define SK_LAND        0xe00000ull             /* landing trampolines for the CFI thunk slots (a free text range) */
 
 /* FreeBSD errno numbers */

@@ -82,20 +82,31 @@ static unsigned put_text(char *out, unsigned n, const char *s)
     return n;
 }
 
-static int fail(const char *step, const char *target, long r)
+static int fail_at(const char *step, const char *target, const char *fstype, const char *source, long r)
 {
-    char line[288];                    /* longest target: dir[200] below */
+    char line[384];                    /* xmount: path[128], fstype[16], source[160]; other targets fit in dir[200] */
     long e = -r;
     unsigned n = put_text(line, 0, "core: rootfs ");
 
     n = put_text(line, n, step);
     line[n++] = ' ';
     n = put_text(line, n, target);
+    if (fstype) {
+        n = put_text(line, n, " type=");
+        n = put_text(line, n, fstype);
+        n = put_text(line, n, " source=");
+        n = put_text(line, n, source);
+    }
     n = put_text(line, n, " failed errno=");
     n = put_dec(line, n, (unsigned)e);
     line[n++] = '\n';
     lkl_host_log_write(line, (int)n);
     return (e <= 0 || e == 11 || e > 34) ? LKL_EIO : (int)e;
+}
+
+static int fail(const char *step, const char *target, long r)
+{
+    return fail_at(step, target, NULL, NULL, r);
 }
 
 static int node_fail(const struct lkl_rootfs_cfg *c, lkl_u32 id, const char *step, const char *node, long r)
@@ -394,10 +405,12 @@ int lkl_core_rootfs_body(void *arg)
                     return fail("xmount bind remount", x->path, r);
             }
         } else {
-            r = sys(NR_mount, (long)src, (long)x->path, (long)(x->fstype[0] ? x->fstype : "none"), mf,
+            const char *fstype = x->fstype[0] ? x->fstype : "none";
+
+            r = sys(NR_mount, (long)src, (long)x->path, (long)fstype, mf,
                     (long)(x->options[0] ? x->options : zero_page), 0);
             if (r < 0)
-                return fail("xmount", x->path, r);
+                return fail_at("xmount", x->path, fstype, src, r);
         }
         if (x->flags & LKL_BOOT_XMOUNT_F_PRIVATE) {
             r = sys(NR_mount, 0, (long)x->path, 0, MS_PRIVATE_, 0, 0);

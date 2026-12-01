@@ -97,6 +97,86 @@ def blocking_recv():
     threading.Timer(0.5, lambda: server.sendall(b'late')).start()
     return client.recv(16) == b'late', 'late data'
 
+def waitall_split_write():
+    peer = os.environ.get('NET_WAITALL_PEER')
+    if peer:
+        client = socket.create_connection((peer, 52139))
+        ping = socket.create_connection((peer, 52139))
+        if client.recv(2, socket.MSG_PEEK) != b'ab':
+            return False, 'external sender did not deliver the first fragment'
+    else:
+        _, client, server = tcp_pair()
+        _, ping, pong = tcp_pair()
+        server.sendall(b'ab')
+    received = []
+    started = threading.Event()
+
+    def reader():
+        started.set()
+        received.append(client.recv(4, socket.MSG_WAITALL))
+
+    thread = threading.Thread(target=reader)
+    thread.start()
+    started.wait()
+    time.sleep(0.05)
+    # An external sender guarantees the second fragment arrives even if the
+    # native worker blocks. The other hosted socket should answer beforehand.
+    start = time.monotonic()
+    if peer:
+        ping.sendall(b'x')
+    else:
+        pong.sendall(b'x')
+    ping.settimeout(2)
+    live = ping.recv(1) == b'x'
+    elapsed = time.monotonic() - start
+    if peer:
+        print(f'WAITALL_OTHER_SOCKET_S={elapsed:.6f}', flush=True)
+    if not peer:
+        server.sendall(b'cd')
+    thread.join(2)
+    return live and received == [b'abcd'] and (not peer or elapsed < 0.25), (
+        f'other socket live={live}, latency={elapsed:.3f}s, WAITALL={received}')
+
+
+def split_server(bind):
+    with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind((bind, 52139))
+        listener.listen(2)
+        print('ready', flush=True)
+        with listener.accept()[0] as data, listener.accept()[0] as ping:
+            data.sendall(b'ab')
+
+            def answer():
+                if ping.recv(1) == b'x':
+                    ping.sendall(b'x')
+
+            thread = threading.Thread(target=answer)
+            thread.start()
+            time.sleep(0.55)
+            data.sendall(b'cd')
+            thread.join(2)
+
+
+
+
+def waitall_nonblocking():
+    _, client, server = tcp_pair()
+    server.sendall(b'ab')
+    client.setblocking(False)
+    data = client.recv(4, socket.MSG_WAITALL)
+    return data == b'ab', f'partial={data!r}'
+
+
+def waitall_peek():
+    _, client, server = tcp_pair()
+    server.sendall(b'ab')
+    threading.Timer(0.2, lambda: server.sendall(b'cd')).start()
+    data = client.recv(4, socket.MSG_WAITALL | socket.MSG_PEEK)
+    consumed = client.recv(4, socket.MSG_WAITALL)
+    return data == consumed == b'abcd', f'peek={data!r}, consumed={consumed!r}'
+
+
 
 def blocking_send():
     _, client, server = tcp_pair()
@@ -139,6 +219,9 @@ def main():
     child('recv MSG_OOB on TCP without urgent data returns', oob_without_data)
     child('blocking accept completes with a late peer', blocking_accept)
     child('blocking recv completes with late data', blocking_recv)
+    child('split-write WAITALL leaves the other socket live', waitall_split_write, 4)
+    child('nonblocking WAITALL returns partial data', waitall_nonblocking, 4)
+    child('WAITALL PEEK waits for the second write without consuming', waitall_peek, 4)
     child('blocking send of 8 MiB completes while the peer drains', blocking_send, 60)
     child('a signal ends a blocked recv', signal_interrupts_recv)
     print('NET_RECV_PROGRESS_RESULT ' + ('PASS' if not FAILS else 'FAIL') + f' fails={FAILS}')
@@ -146,4 +229,11 @@ def main():
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    if len(sys.argv) == 3 and sys.argv[1] == 'split-server':
+        split_server(sys.argv[2])
+    elif len(sys.argv) == 3 and sys.argv[1] == 'split-client':
+        os.environ['NET_WAITALL_PEER'] = sys.argv[2]
+        child('split-write WAITALL leaves the other socket live', waitall_split_write, 4)
+        sys.exit(1 if FAILS else 0)
+    else:
+        sys.exit(main())

@@ -64,7 +64,7 @@ def new_run_id():
 def make_args(opts):
     return types.SimpleNamespace(
         slot=opts.slot, tier=opts.tier, host=opts.host, blob=opts.blob, seed_guest='/home/builder/lkl-inputs/cidata.img', seed_local=opts.seed_local,
-        run_id=getattr(opts, 'run_id', None) or new_run_id(), memory_mib=opts.memory_mib, disk_bytes=getattr(opts, 'disk_bytes', None), runtime_port=2223, vnc_port=None, bind='0.0.0.0', init_timeout=300, poweroff_wait=240, probes=False,
+        run_id=getattr(opts, 'run_id', None) or new_run_id(), memory_mib=opts.memory_mib, disk_bytes=getattr(opts, 'disk_bytes', None), init_timeout=300, poweroff_wait=240, probes=False,
         source_tree=None, exploratory_test_blob=getattr(opts, 'exploratory_test_blob', False), stall_timeout=120, stall_min_syscalls=1000, run_budget=900)
 
 
@@ -99,7 +99,7 @@ def follower_command(args, names):
 def boot_script(args, names):
     """The guest /bin/sh script, part 2: BOOT (output to its own log) and the state.  No background process.  Pure (host-testable)."""
     ctl = f'{k6.native_root(args)}/tools/lklctl/lklctl'
-    boot = k6.boot_command(ctl, names['work'], names['seed_private'], args.memory_mib, args.runtime_port, None, '0.0.0.0')
+    boot = k6.boot_command(ctl, names['work'], names['seed_private'], args.memory_mib)
     q = shlex.quote
     return f"""set -u
 cd {k6.GUEST}
@@ -132,7 +132,7 @@ def cmd_up(opts):
         if name in ('run-pid1', 'post-cleanup'):
             continue
         if name == 'up':
-            argv = [*argv, '--forward', f'{opts.ssh_port}:{args.runtime_port}']
+            argv = [*argv, '--forward', f'{opts.ssh_port}:22']
         r = harness(opts.slot, opts.host, argv)
         last = [line for line in r.stdout.splitlines() if line.startswith('{')][-1:]
         print(name, 'rc', r.returncode, (last[0][:200] if last else r.stderr[:200]), flush=True)

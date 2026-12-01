@@ -7305,11 +7305,6 @@ static void __sched notrace __schedule(int sched_mode)
 			prev->sched_contributes_to_load =
 				(prev_state & TASK_UNINTERRUPTIBLE) &&
 				!(prev_state & (TASK_NOLOAD | TASK_FROZEN));
-#ifdef CONFIG_LKL_SMP
-			/* A host jump yields the token without blocking. */
-			if (test_tsk_thread_flag(prev, TIF_SCHED_JB))
-				prev->sched_contributes_to_load = false;
-#endif
 
 			if (unlikely(is_special_task_state(prev_state)))
 				flags |= DEQUEUE_SPECIAL;

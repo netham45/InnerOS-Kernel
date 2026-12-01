@@ -12,30 +12,29 @@ def check(c, what):
     if not c:
         fails += 1; print('FAIL', what)
 
-cmd = shlex.split(k6.boot_command('/ctl', '/w.ext4', '/s.img', 512, 2223, 5901))
+cmd = shlex.split(k6.boot_command('/ctl', '/w.ext4', '/s.img', 512))
 check(cmd[:2] == ['/ctl', 'boot'], 'verb')
 check(cmd[cmd.index('--cmdline') + 1] == 'loglevel=7 ds=nocloud;s=file:///var/lib/cloud/seed/nocloud/', 'cmdline')
 check(not any('console=' in t for t in cmd), 'no console=')
-check(cmd.count('--forward') == 2 and 'tcp:2223:22' in cmd and 'tcp:5901:5900' in cmd, 'forwards')
+check('--netdev' in cmd and '--forward' not in cmd, 'same-port network')
 check(cmd[cmd.index('--init') + 1] == '/sbin/init' and cmd.count('--init-env') == 3, 'init')
 check(cmd.index('--disk-rw') < cmd.index('--disk-ro'), 'root disk first')
 check(cmd[cmd.index('--disk-swap') - 2:cmd.index('--disk-swap')] == ['--disk-rw', '/w.ext4.swap'], 'native swap is a separate writable disk')
 check(cmd.index('--disk-ro') < cmd.index('--disk-swap'), 'swap follows the seed to preserve disk indices')
 check('1:vfat:/var/lib/cloud/seed/nocloud:ro,nosuid,nodev,noexec,mkdir' in cmd, 'seed mount')
 check('--lease-watchdog-ms' not in cmd, 'production boot leaves watchdog off')
-test_cmd = shlex.split(k6.boot_command('/ctl', '/w.ext4', '/s.img', 512, 2223, lease_watchdog_ms=1500))
+test_cmd = shlex.split(k6.boot_command('/ctl', '/w.ext4', '/s.img', 512, lease_watchdog_ms=1500))
 check(test_cmd[test_cmd.index('--lease-watchdog-ms') + 1] == '1500', 'test boot arms 1.5 s watchdog')
-check('tcp:2223:22:127.0.0.1' in shlex.split(k6.boot_command('/c', 'w', 's', 512, 2223, bind='127.0.0.1')), 'bind')
 try: k6.kernel_cmdline('console=ttyLKL0'); check(False, 'console rejected')
 except ValueError: pass
 check(k6.DEFAULT_MEMORY_MIB == 6144 and k6.SLOT_VM_RAM_MIB == 8192 and k6.SWAP_BYTES == 8 << 30, 'PS5 memory profile')
 check(k6.MAX_MEMORY_MIB == 7680 and k6.SLOT_VM_RAM_MIB - k6.MAX_MEMORY_MIB == k6.HOST_HEADROOM_MIB >= 512, 'memory cap is the slot VM minus a >= 512 MiB margin')
 for ok_mib in (64, 2048, 3072, 6144, 7680):
-    check(shlex.split(k6.boot_command('/c', 'w', 's', ok_mib, 1))[shlex.split(k6.boot_command('/c', 'w', 's', ok_mib, 1)).index('--ram-mib') + 1] == str(ok_mib), 'memory accepted %d' % ok_mib)
+    check(shlex.split(k6.boot_command('/c', 'w', 's', ok_mib))[shlex.split(k6.boot_command('/c', 'w', 's', ok_mib)).index('--ram-mib') + 1] == str(ok_mib), 'memory accepted %d' % ok_mib)
 for bad_mib in (0, 63, 7681, 8192):
-    try: k6.boot_command('/c', 'w', 's', bad_mib, 1); check(False, 'memory refused %d' % bad_mib)
+    try: k6.boot_command('/c', 'w', 's', bad_mib); check(False, 'memory refused %d' % bad_mib)
     except ValueError: check(True, 'memory refused %d' % bad_mib)
-try: k6.boot_command('/c', 'w', 's', 8, 1); check(False, 'memory range')
+try: k6.boot_command('/c', 'w', 's', 8); check(False, 'memory range')
 except ValueError: pass
 
 def log(drop=False, sha=k6.IMAGE_SHA256, live=0):
@@ -68,9 +67,9 @@ with tempfile.TemporaryDirectory() as d:
     check(not verdict['passed'] and verdict['evidence']['lease_trips'] == [trip],
           'a trip during HALT fails the row and banks owner, PC and comm')
 t = k6.tunnel_command(4)
-check(t[t.index('-p') + 1] == '2340' and '127.0.0.1:2223:127.0.0.1:2223' in t and 'ProxyCommand=ssh kvmhost -W %h:%p' in t, 'tunnel')
+check(t[t.index('-p') + 1] == '2340' and '127.0.0.1:2342:127.0.0.1:22' in t and 'ProxyCommand=ssh kvmhost -W %h:%p' in t, 'tunnel')
 names, steps = k6.plan(type('A', (), dict(slot=2, run_id='x', tier='14', blob=Path('b'), seed_local=None, seed_guest='/home/builder/lkl-inputs/cidata.img', memory_mib=512,
-    runtime_port=2223, vnc_port=None, bind='0.0.0.0', init_timeout=1200, poweroff_wait=240))())
+    init_timeout=1200, poweroff_wait=240))())
 check([x[0] for x in steps] == ['up', 'stage-inputs', 'sync', 'install-frozen-abi', 'build-native', 'run-pid1', 'post-cleanup'], 'plan steps')
 up = steps[0][1]
 check(up[up.index('--mem-mib') + 1] == '8192', 'FreeBSD slot memory')
@@ -78,6 +77,7 @@ swap = k6.swap_image(names['work'])
 check(f'truncate -s {8 << 30} {swap}' in steps[5][1][-1] and swap in steps[6][1][-1], 'stage and clean up private swap')
 sync = steps[2][1]
 check('core/include' not in sync and 'build/core-k6-x/bundle' in sync and 'build/core-k6-x/lkl-core.bin' in sync, 'sync: banked blob+bundle, no core/include')
+check('kernel/arch/lkl/include/uapi/asm/host_ops.h' in sync, 'sync the native loader host operations ABI')
 check('/bundle/. ' in steps[3][1][-1] and '/bundle/core/.' not in steps[3][1][-1],
       'install all frozen controller/helper/assets inputs, not headers alone')
 check(names['blob'].endswith('build/core-k6-x/lkl-core.bin') and '/home/builder/lkl-inputs/cidata.img' in steps[5][1][-1] and 'kldunload' in steps[6][1][-1] and steps[6][1][-1].index('kldunload') < steps[6][1][-1].index('rm -f'), 'guest paths + unload-before-delete cleanup')
@@ -88,10 +88,10 @@ run_script = steps[5][1][-1]
 for required in ('BOOT_COMMAND=', 'DIAG_STALL', 'DIAG_CENSUS', 'DIAG_LEASE', 'DIAG_PROCSTAT',
                  'SNAP_core', 'SNAP_tasks', 'SNAP_$k', 'PO t=', ' + 240 '):
     check(required in run_script, 'retained v14 diagnostic: ' + required)
-trace_command = shlex.split(k6.boot_command('/ctl', '/w', '/s', 512, 2223, trace=True))
+trace_command = shlex.split(k6.boot_command('/ctl', '/w', '/s', 512, trace=True))
 check('--trace' in trace_command and '--net-address' in trace_command, 'native trace opt-in preserves the v14 net address')
 test_args = type('A', (), dict(slot=2, run_id='watchdog', tier='14', blob=Path('b'), seed_local=None,
-    seed_guest='/s', memory_mib=512, runtime_port=2223, vnc_port=None, bind='0.0.0.0',
+    seed_guest='/s', memory_mib=512,
     init_timeout=1200, poweroff_wait=240, blob_test=True, exploratory_test_blob=True))()
 _, test_steps = k6.plan(test_args)
 check('--lease-watchdog-ms 1500' in test_steps[5][1][-1] and
@@ -154,7 +154,7 @@ def drive(dead_line=None, probe_passes=True, pid1_log=None, probes=True, banner=
             seen['harness_stop_calls'] += 1
         if action == 'up':
             time.sleep(up_sleep)
-            seen['forward'] = '--forward' in cmd and '2322:2223' in cmd
+            seen['forward'] = '--forward' in cmd and '2322:22' in cmd
         if action == 'run' and f"touch {names['stop']}" in script:
             raise AssertionError('stop must not reacquire the long-running harness lock')
         if action == 'run' and 'lklctl' in script and 'snapshot core' in script:   # the run-pid1 guest script: blocks until the stop file
@@ -177,7 +177,7 @@ def drive(dead_line=None, probe_passes=True, pid1_log=None, probes=True, banner=
         return dict(passed=probe_passes, records=[dict(name='two-hop', passed=probe_passes)])
 
     args = argparse.Namespace(slot=2, tier='14', host='kvmhost', blob=Path('b'), seed_local=None, seed_guest='/home/builder/lkl-inputs/cidata.img',
-                              memory_mib=512, runtime_port=2223, vnc_port=None, bind='0.0.0.0', init_timeout=(init_timeout or (60 if banner else 6)), poweroff_wait=240, run_id='t', probes=probes,
+                              memory_mib=512, init_timeout=(init_timeout or (60 if banner else 6)), poweroff_wait=240, run_id='t', probes=probes,
                               probe_fn=probe_fn, trace=trace, run_budget=run_budget if run_budget is not None else 3600, exploratory_test_blob=False, output=out_dir / 'l.jsonl', blob_sha256='0' * 64)
     names, steps = k6.plan(args)
     subprocess.run = fake

@@ -32,8 +32,6 @@
  * override them separately. PS5WL_SOCK_DIR keeps the old shared-directory
  * contract for embedded host fixtures, with PS5WL_{GPU,SND,WL}_NAME overrides.
  * PS5WL_SCANOUT_W/H default to 1920x1080.
- * PS5WL_SSH_FORWARD=1 (native-app only) explicitly forwards PS5 TCP 2222 to
- * the guest's stock sshd TCP 22; the LAN listener is off by default.
  * PS5WL_CPUS=game (default) or all selects the fixed PS5 CPU set at BOOT.
  * Optional session key: boot.lease_watchdog_ms (default 0/off).
  * Returns 0 or -errno (the BOOT/BRIDGE errno, -ENOENT for a missing image/socket directory).
@@ -719,16 +717,6 @@ int ps5wl_session_boot_core(unsigned donated_mib)
     boot_args.netdev_ipv4[1] = 0;
     boot_args.netdev_ipv4[2] = 2;
     boot_args.netdev_ipv4[3] = 15;
-    /* The host listener is visible to the LAN: expose the guest's unchanged
-     * sshd only when this native app run explicitly opts in. */
-    if (strcmp(env_str("PS5WL_SSH_FORWARD", "0"), "1") == 0) {
-        boot_args.nfwd = 1;
-        boot_args.fwd[0] = (struct lkl_boot_fwd){
-            .proto = 6, .host_port = 2222, .guest_port = 22,
-        };
-    }
-    ps5wl_boot_disk_log("guest SSH TCP2222 forward=%s",
-        boot_args.nfwd ? "enabled by native opt-in" : "disabled (default)");
     boot_args.init_path = "/sbin/init";
     boot_args.root_fstype = config.fstype;
     boot_args.root_part = env_uint("PS5WL_LKL_PART", config.root_part);

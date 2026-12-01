@@ -8,7 +8,7 @@
     core-k5.py network-package    scripts/probe-ubuntu-network-package.sh against a stock-PID-1 Ubuntu on the core
 
 The gates keep their assertions.  Only the way the guest is booted and observed changes (old: build/lkl-service supervisor +
-translated runner on a host process; new: lklctl boot --mount-root / spawn --console / --forward on the loaded core):
+translated runner on a host process; new: lklctl boot --mount-root / spawn --console / --netdev on the loaded core):
 
   tty-pty, socket   the same static Linux fixtures, SPAWNed and WAITed.  Old pass condition: the fixture's root exit status 0 and
                     exact lifecycle counts (tty: 2 forks, 2 exits, 2 reaps, 0 execs; socket: 1/1/1/0) plus resource reclaim ==
@@ -18,8 +18,8 @@ translated runner on a host process; new: lklctl boot --mount-root / spawn --con
                     tty_pty_abi.S are compared before it exits); the core has no host-visible frame-build counter, see the report.
                     Environment the old gate's host driver created is made by fixtures/k5_setup.c (devpts + ptmx nodes; lo up).
   network-package   the unchanged shell script, run from the workstation through `ssh -J kvmhost -p PORT`, against the guest's
-                    sshd reached by the slot VM's `up --forward PORT:2223` hostfwd and lklctl `--forward tcp:2223:22`.  The
-                    stock image, NoCloud seed and key are the staged K6 inputs.
+                    sshd reached by the slot VM's `up --forward PORT:22` QEMU forward to the same-port host socket.
+                    The stock image, NoCloud seed and key are the staged K6 inputs.
 
 Nothing here runs on a PS5; every run is on a kvmhost slot VM.  Ledger: artifacts/core-k5-<gate>.jsonl (or --output).
 """
@@ -58,7 +58,6 @@ def ssh_key():
         raise SystemExit(f'ssh key not found: {error}')
 
 
-GUEST_SSH_FORWARD = 2223
 KERNEL_CMDLINE = 'loglevel=7 ds=nocloud;s=file:///var/lib/cloud/seed/nocloud/'
 # K5_DISTRO=NAME: a stock distribution disk (GPT root, scripts/distro/guest_image.py) instead of the staged Ubuntu ext4 image
 _distro_spec = importlib.util.spec_from_file_location('distro_guest_image', Path(__file__).with_name('distro') / 'guest_image.py')
@@ -224,7 +223,8 @@ class NetworkQualification(common.Qualification):
             started = time.monotonic()
             DISTRO.stage(self.args.slot, self.args.host)
             self.emit(dict(kind='diagnostic', step='stage-distro-image', distro=DISTRO.name, root_image=DISTRO.root_image, sha256=DISTRO.root_sha256, elapsed_seconds=time.monotonic() - started))
-        self.invoke('sync-native', 'sync', 'kmod/lkl_loader', 'tools/lklctl', self.relative_bundle, self.relative_blob)
+        self.invoke('sync-native', 'sync', 'kmod/lkl_loader', 'tools/lklctl',
+                    'kernel/arch/lkl/include/uapi/asm/host_ops.h', self.relative_bundle, self.relative_blob)
         self.run('install-matching-bundle',
                  f'cp -R {shlex.quote(common.GUEST + "/" + str(self.relative_bundle) + "/.")} {common.GUEST}/', setup_transport=True)
         self.run('build-native', f'cd {common.GUEST}/kmod/lkl_loader && make clean && make LKL_CORE_TEST={self.core_test} && make -C {common.GUEST}/tools/lklctl clean all', 300, setup_transport=True)
@@ -263,7 +263,7 @@ class NetworkQualification(common.Qualification):
             boot += ['--lease-watchdog-ms', '1500']
         for entry in INIT_ENV:
             boot += ['--init-env', entry]
-        boot += ['--netdev', '--forward', f'tcp:{GUEST_SSH_FORWARD}:22']
+        boot += ['--netdev']
         self.control('boot', *boot)
         self.booted = True
         rows = self.control('boot-state', 'state')
@@ -319,7 +319,7 @@ def ssh_port_for(slot):
 
 def up_args_for(slot):
     mem = os.environ.get('K5_SLOT_MEM_MIB')      # B14: a larger FreeBSD slot VM (kvm-kmod.py up --mem-mib) for the heavy stock desktops (SteamOS + Steam need a 3 GiB guest plus the host side)
-    return ('--forward', f'{ssh_port_for(slot)}:{GUEST_SSH_FORWARD}') + (('--mem-mib', mem) if mem else ())
+    return ('--forward', f'{ssh_port_for(slot)}:22') + (('--mem-mib', mem) if mem else ())
 
 
 def main():

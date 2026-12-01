@@ -412,7 +412,6 @@ struct lkl_ctl_state_args {
 /* --- BOOT ---------------------------------------------------------
  * All pointers are caller-space pointers per the call flags. */
 #define LKL_BOOT_MAX_DISKS     8
-#define LKL_BOOT_MAX_FWD       32
 #define LKL_BOOT_F_DISK_RO     0x1u /* per disk */
 #define LKL_BOOT_F_DISK_SWAP   0x2u /* dedicated writable raw device; initialize and enable swap before PID 1 */
 #define LKL_BOOT_F_DISK_GROW   0x4u /* writable ext4 root only: grow the filesystem to the mounted device's capacity */
@@ -503,13 +502,6 @@ struct lkl_boot_disk {
     lkl_u64 size;                   /* capacity in bytes, REQUIRED nonzero multiple of 512
                                        (lklctl fstat()s the image; the core has no fstat import) */
 };
-struct lkl_boot_fwd {               /* host -> guest TCP/UDP port forward */
-    lkl_u8  proto;                  /* 6 = tcp, 17 = udp */
-    lkl_u8  reserved[3];
-    lkl_u32 host_addr;              /* IPv4, network byte order; 0 = any */
-    lkl_u16 host_port;              /* host byte order */
-    lkl_u16 guest_port;
-};
 #define LKL_BOOT_NETDEV_IPV4 1    /* lkl_ctl_boot_args.netdev_ipv4 exists */
 #define LKL_BOOT_SND_F_REQUIRE_SERVER 0x1u   /* BOOT fails when the PulseAudio server is absent (default: the connection is made at the first PCM prepare) */
 #define LKL_BOOT_GPU_F_REQUIRE_SERVER 0x1u   /* BOOT fails when the vtest server is absent or incompatible (default: the capset is read on first need) */
@@ -528,9 +520,9 @@ struct lkl_ctl_boot_args {
     lkl_u32 envp_len;
     lkl_u32 envc;
     lkl_u32 ndisks;
-    lkl_u32 nfwd;
+    lkl_u32 reserved_net_count;     /* must be zero; former host port remap count */
     struct lkl_boot_disk disks[LKL_BOOT_MAX_DISKS];
-    struct lkl_boot_fwd  fwd[LKL_BOOT_MAX_FWD];
+    lkl_u8 reserved_net[384];       /* former port remap storage; reserved to preserve ABI offsets */
     lkl_u32 netdev;                 /* 0 = none, 1 = host-socket backend */
     /* Root filesystem (only with LKL_BOOT_F_MOUNT_ROOT).  LKL does not mount a "real" root by itself (arch/lkl
      * setup.c fs_setup: ramfs only), so BOOT does what a boot loader would: mount the root disk at /root, mount the extra

@@ -6,7 +6,7 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
 
 jump=${LKL_SSH_JUMP_HOST:-kvmhost}
-host_port=${LKL_HOST_SOCKET_SSH_PORT:-2223}
+host_port=${LKL_HOST_SOCKET_SSH_PORT:-2312}
 guest_user=${LKL_SSH_USER:-ubuntu}
 key=${LKL_SSH_PROBE_KEY:-build/lkl-ssh-diagnostic}
 server_mode=${LKL_SSH_SERVER_MODE:-standalone}

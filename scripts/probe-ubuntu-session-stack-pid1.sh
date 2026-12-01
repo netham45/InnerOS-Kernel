@@ -377,9 +377,6 @@ def options(argv):
     parser.add_argument('--key', type=Path, default=default_key(), help='key authorized by the selected NoCloud seed')
     parser.add_argument('--run-id', default='retained-pid1-' + str(time.time_ns()))
     parser.add_argument('--memory-mib', type=int, default=512)
-    parser.add_argument('--runtime-port', type=int, default=2223)
-    parser.add_argument('--vnc-port', type=int)
-    parser.add_argument('--bind', choices=('0.0.0.0', '127.0.0.1'), default='0.0.0.0')
     parser.add_argument('--init-timeout', type=int, default=1200)
     parser.add_argument('--poweroff-wait', type=int, default=240)
     parser.add_argument('--session-timeout', type=int, default=900)
@@ -397,10 +394,8 @@ def options(argv):
         parser.error('--memory-mib must be 64..2048')
     if min(args.init_timeout, args.session_timeout, args.console_timeout) < 1:
         parser.error('timeouts must be positive')
-    if any(port is not None and not 1 <= port <= 65535 for port in (args.runtime_port, args.vnc_port, args.console_port)):
-        parser.error('ports must be 1..65535')
-    if args.vnc_port == args.runtime_port:
-        parser.error('SSH and VNC ports must differ')
+    if not 1 <= args.console_port <= 65535:
+        parser.error('--console-port must be 1..65535')
     if args.seed_local and (args.seed_local.is_absolute() or '..' in args.seed_local.parts):
         parser.error('--seed-local must be repository-relative')
     if args.execute and not args.allow_pid1:

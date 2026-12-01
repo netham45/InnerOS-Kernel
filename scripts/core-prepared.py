@@ -167,7 +167,7 @@ def cmd_rerun(a):
     k6 = ci.k6
     seed = work.replace('.ext4', '-cidata.img')
     memory_mib = k6.DEFAULT_MEMORY_MIB if a.memory_mib is None else a.memory_mib
-    boot = k6.boot_command(CTL, work, seed, memory_mib, 2223, None, '0.0.0.0')
+    boot = k6.boot_command(CTL, work, seed, memory_mib)
     log = work.replace('.ext4', '-rerun.boot')
     r = bsd(a.slot, a.host, f'cd {GUEST}; {k6.create_swap_image(work)} || exit 2; {boot} </dev/null >{log} 2>&1; echo BOOT_STATUS=$?; {CTL} state', check=False)
     print(r.stdout[-400:])

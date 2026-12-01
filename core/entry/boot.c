@@ -688,7 +688,7 @@ static int boot_validate(void)
     if (a->ram_bytes == 0 || a->ram_bytes % 16384 != 0 || a->ram_bytes < (16ull << 20) ||
         a->ram_bytes > (1ull << 36))
         return LKL_EINVAL;
-    if (a->ndisks > LKL_BOOT_MAX_DISKS || a->nfwd > LKL_BOOT_MAX_FWD)
+    if (a->ndisks > LKL_BOOT_MAX_DISKS)
         return LKL_EINVAL;
     if (a->flags & ~(LKL_BOOT_F_MOUNT_ROOT | LKL_BOOT_F_EARLY_MOUNTS | LKL_BOOT_F_PERF | LKL_BOOT_F_ALLOC_AUDIT | LKL_BOOT_F_FASTCALL |
                     LKL_BOOT_F_TRACE | LKL_BOOT_F_FASTIDENT | LKL_BOOT_F_FASTFUTEX | LKL_BOOT_F_ONE_HOST_CPU | LKL_BOOT_F_INITRD | LKL_BOOT_F_PAD_INPUT |
@@ -751,8 +751,8 @@ static int boot_validate(void)
         return LKL_EINVAL;
     if (a->lease_watchdog_ms != 0 && (a->lease_watchdog_ms < 50 || a->lease_watchdog_ms > 3600000u))
         return LKL_EINVAL;              /* 0 = off, else 50 ms .. 1 h */
-    if (a->netdev > 1 || (a->netdev == 0 && a->nfwd != 0))
-        return LKL_EINVAL;              /* netdev 1 = host-socket backend; forwards need it */
+    if (a->netdev > 1 || a->reserved_net_count != 0)
+        return LKL_EINVAL;              /* netdev 1 = same-port host-socket backend; remaps are no longer supported */
     if ((a->gpu_flags & LKL_BOOT_GPU_F_VIRGL) && a->gpu_name[0] == 0)
         return LKL_EINVAL;              /* host GL must have a virtio-gpu device */
     return 0;
@@ -1305,8 +1305,8 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
         lkl_printf("core: LKL_BOOT_F_PAD_INPUT ignored (this build has LKL_PAD_INPUT=0: no virtio touchpad/gamepad)\n");
     if ((bargs.flags & LKL_BOOT_F_PAD_INPUT) && LKL_TARGET_PAD_INPUT) {
         e = lkl_dev_input_add(LKL_INPUT_TOUCHPAD, (int *)0);
-        if (!e)
-            e = lkl_dev_input_add(LKL_INPUT_GAMEPAD, (int *)0);
+        for (lkl_u32 slot = 0; !e && slot < LKL_INPUT_GAMEPADS; slot++)
+            e = lkl_dev_input_add(lkl_input_gamepad_kind(slot), (int *)0);
         if (!e)
             e = lkl_dev_input_add(LKL_INPUT_MOUSE, (int *)0);
         if (e)
@@ -1338,7 +1338,7 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
         if (e)
             goto early_teardown;
         *step = 9;                      /* lkl_net_init */
-        e = lkl_net_init(bargs.fwd, bargs.nfwd, bargs.netdev_ipv4);
+        e = lkl_net_init(bargs.netdev_ipv4);
         if (e)
             goto early_teardown;
         lkl_st32(&lkl_keep.net_up, 1);
@@ -2300,6 +2300,13 @@ int lkl_core_bridge(void *td, void *arg, unsigned cf)
             ev[k].value = 0;
             e = lkl_dev_input_post(a.input_kind, ev, a.input_n + 1);
         }
+    } else if (a.action == LKL_BRIDGE_A_PAD_PRESENT) {
+        if (a.input_n > 1)
+            e = LKL_EINVAL;
+        else
+            e = lkl_ld32(&lkl_keep.state) == LKL_STATE_RUNNING ? lkl_dev_pad_present(a.input_kind, a.input_n) : LKL_ENXIO;
+    } else if (a.action == LKL_BRIDGE_A_PAD_RUMBLE) {
+        e = lkl_ld32(&lkl_keep.state) == LKL_STATE_RUNNING ? lkl_dev_pad_rumble(a.rumble) : LKL_ENXIO;
     } else {
         e = lkl_bridge_ctl(td, &a);      /* ENXIO before BOOT is the dispatcher's; stats are filled whatever the result */
     }

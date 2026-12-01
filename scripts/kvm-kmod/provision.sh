@@ -29,7 +29,7 @@ for home in /root /home/builder; do
     chmod 600 "$home/.ssh/authorized_keys"
 done
 chown -R builder:builder /home/builder/.ssh
-printf '\nPermitRootLogin prohibit-password\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n' >> /etc/ssh/sshd_config
+printf '\nPort 2200\nPermitRootLogin prohibit-password\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n' >> /etc/ssh/sshd_config
 ssh-keygen -A
 service sshd restart
 mkdir -p /home/builder/lkl-kernel

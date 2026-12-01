@@ -1,16 +1,17 @@
 /*
  * dev_input.c - virtio-input devices (virtio device id 18, virtio-mmio): scanout keyboard/tablet plus opt-in touchpad/gamepad.
  *
- * The guest's stock virtio_input driver binds each device and registers an evdev node from the config space it reads:
+ * The guest's virtio_input driver builds evdev devices from the config space it reads:
  *   keyboard: EV_KEY 1..248, EV_LED (num/caps/scroll lock);
  *   tablet:   EV_KEY BTN_LEFT .. BTN_BACK (0x110 .. 0x116), EV_REL REL_HWHEEL/REL_WHEEL, EV_ABS ABS_X/ABS_Y 0 .. LKL_INPUT_ABS_MAX (the tablet maps onto whatever the scanout size is).
  *   mouse:    EV_KEY BTN_LEFT .. BTN_EXTRA (0x110 .. 0x114), EV_REL REL_X/REL_Y/REL_HWHEEL/REL_WHEEL/REL_WHEEL_HI_RES/REL_HWHEEL_HI_RES, no ABS, no INPUT_PROP; raw deltas, the guest's libinput does the acceleration (LKL_BOOT_F_PAD_INPUT)
  *   touchpad: two MT slots in native pad coordinates (0..1919, 0..1079), ABS_X/Y primary-pointer emulation like Linux INPUT_MT_POINTER, BTN_LEFT for a pad press;
- *   gamepad: buttons, sticks, triggers and dpad axes, independent of the pointer.
+ *   gamepads: four independent hotplug slots, buttons, sticks, triggers, dpad axes and FF_RUMBLE.
  * All: ID_NAME, no serial, DEVIDS {BUS_VIRTUAL, 0x1af4, product, 1}; keyboard/tablet have no INPUT_PROP.
  *
  * QUEUES.  eventq (0): the driver posts empty 8-byte buffers (struct virtio_input_event); the core owns them until an event arrives (asynchronous queue: completions may come from any
- * thread through dev_virtio_req_complete).  statusq (1): LED / sound events of the driver, completed at once and ignored.
+ * thread through dev_virtio_req_complete). Gamepad lifecycle messages share eventq so they cannot overtake old reports.
+ * statusq (1): gamepad rumble, or LED / sound events (ignored).
  *
  * EVENTS.  lkl_dev_input_post() appends a batch to a 512-entry FIFO and drains it into the posted buffers, in order: one drainer at a time (a producer that finds the drain running
  * leaves its events to it), so the used ring order is the event order.  A batch that does not fit is dropped whole (counted) and the next batch that fits is preceded by SYN_DROPPED.
@@ -40,6 +41,13 @@
 #define EV_REL 2
 #define EV_ABS 3
 #define EV_LED 0x11
+#define EV_FF  0x15
+#define FF_RUMBLE 0x50
+/* Private LKL virtio-input protocol, mirrored in kernel/drivers/virtio/virtio_input.c. The length of this config
+ * query identifies a managed pad; eventq lifecycle is (VIN_PAD_LIFECYCLE, generation, online). Statusq EV_FF
+ * carries (generation, strong | weak << 16). A generation is odd while connected and even while disconnected. */
+#define VIN_CFG_LKL_PAD      0x80
+#define VIN_PAD_LIFECYCLE    0xffff
 #define SYN_REPORT  0
 #define SYN_DROPPED 3
 #define BTN_LEFT 0x110
@@ -70,6 +78,8 @@ struct in_dev {
     u32 rd, wr;                     /* indices count up */
     int draining;
     int resync;                     /* a batch was dropped: SYN_DROPPED first */
+    u16 generation, sent_generation;
+    struct lkl_input_rumble rumble;
     u64 posted, delivered, dropped; /* events */
     u64 bufs_in;                    /* eventq buffers the guest handed over (a driver that never fills its queue has none) */
     u64 l_posted, l_delivered, l_bufs;  /* what the last trace line showed */
@@ -78,6 +88,17 @@ struct in_dev {
 };
 
 static struct in_dev *in_list;
+
+static struct in_dev *
+in_find(u32 kind)
+{
+    struct in_dev *in;
+
+    for (in = in_list; in != NULL; in = in->next)
+        if (in->kind == kind)
+            return in;
+    return NULL;
+}
 
 #ifdef LKL_DEV_TEST
 /* Host tests (tests/core_gpu_host_wl.inc) watch what a presenter posts without a guest driver behind the devices: a hook that sees every batch first (0 = the device path continues). */
@@ -100,12 +121,11 @@ static u32
 in_answer(const struct in_dev *in, u8 select, u8 sub, u8 *out)
 {
     u32 n = 0, i;
-    static const char *names[] = {
-        "InnerOS Keyboard", "InnerOS Tablet", "InnerOS Touchpad", "InnerOS Controller", "InnerOS Mouse"
+    static const char *const names[] = {
+        "InnerOS Keyboard", "InnerOS Tablet", "InnerOS Touchpad", "InnerOS Controller 1",
+        "InnerOS Mouse", "InnerOS Controller 2", "InnerOS Controller 3", "InnerOS Controller 4"
     };
-
-    if (in->kind > LKL_INPUT_MOUSE)
-        return 0;
+    int pad = lkl_input_is_gamepad(in->kind);
     dev_memset(out, 0, IN_UNION_MAX);
     switch (select) {
     case VIN_CFG_ID_NAME: {
@@ -120,9 +140,11 @@ in_answer(const struct in_dev *in, u8 select, u8 sub, u8 *out)
     case VIN_CFG_ID_DEVIDS:
         out[0] = 0x06;              /* bustype BUS_VIRTUAL */
         out[2] = 0xf4; out[3] = 0x1a;                       /* vendor 0x1af4 */
-        out[4] = (u8)(in->kind == LKL_INPUT_KEYBOARD ? 1 : in->kind == LKL_INPUT_TABLET ? 3 : in->kind + 2); /* stable products 1, 3, 4, 5, 6 */
+        out[4] = (u8)(pad ? 5 : in->kind == LKL_INPUT_KEYBOARD ? 1 : in->kind == LKL_INPUT_TABLET ? 3 : in->kind + 2);
         out[6] = 1;                 /* version */
         return 8;
+    case VIN_CFG_LKL_PAD:
+        return pad ? 1 : 0;
     case VIN_CFG_PROP_BITS:
         if (in->kind == LKL_INPUT_TOUCHPAD) {
             out[0] = 0x05;          /* INPUT_PROP_POINTER | INPUT_PROP_BUTTONPAD */
@@ -180,7 +202,7 @@ in_answer(const struct in_dev *in, u8 select, u8 sub, u8 *out)
             }
             return 0;                   /* no ABS, no INPUT_PROP */
         }
-        if (in->kind == LKL_INPUT_GAMEPAD) {
+        if (pad) {
             if (sub == EV_SYN) {
                 out[0] = (1u << EV_SYN) | (1u << EV_KEY) | (1u << EV_ABS);
                 return 1;
@@ -201,6 +223,10 @@ in_answer(const struct in_dev *in, u8 select, u8 sub, u8 *out)
 
                 set_bits(out, axes, IN_ARRAY_LEN(axes));
                 return 17 / 8 + 1;
+            }
+            if (sub == EV_FF) {
+                out[FF_RUMBLE / 8] = 1u << (FF_RUMBLE % 8);
+                return FF_RUMBLE / 8 + 1;
             }
             return 0;
         }
@@ -245,7 +271,7 @@ in_answer(const struct in_dev *in, u8 select, u8 sub, u8 *out)
             dev_memcpy(out + 16, &res, 4);
             return 20;
         }
-        if (in->kind == LKL_INPUT_GAMEPAD) {
+        if (pad) {
             u32 min = 0, max = 255;
 
             switch (sub) {
@@ -282,11 +308,7 @@ in_config_write(struct dev_vdev *dev, int offset, int size)
 /* Exercise the same select/subsel config write that a guest performs, on a registered device. */
 int dev_input_test_config(lkl_u32 kind, u8 select, u8 sub, u8 *size, u8 *data)
 {
-    struct in_dev *in;
-
-    for (in = in_list; in != NULL; in = in->next)
-        if (in->kind == kind)
-            break;
+    struct in_dev *in = in_find(kind);
     if (in == NULL)
         return LKL_ENXIO;
     in->config[IN_CFG_SELECT] = select;
@@ -330,8 +352,10 @@ in_drain(struct in_dev *in)
     for (;;) {
         struct dev_vreq *req;
         struct lkl_input_event ev;
+        const u16 generation = in->generation;
+        const int lifecycle = generation != in->sent_generation;
 
-        if (in->held_head == NULL || in->rd == in->wr || in->stopping) {
+        if (in->held_head == NULL || (!lifecycle && in->rd == in->wr) || in->stopping) {
             in->draining = 0;
             lkl_host_hlock_unlock(in->lock);
             return;
@@ -341,7 +365,8 @@ in_drain(struct in_dev *in)
         if (in->held_head == NULL)
             in->held_tail = NULL;
         req->next = NULL;
-        ev = in->ring[in->rd % IN_RING];
+        ev = lifecycle ? (struct lkl_input_event){ VIN_PAD_LIFECYCLE, generation, generation & 1 }
+                       : in->ring[in->rd % IN_RING];
         lkl_host_hlock_unlock(in->lock);
         {
             lkl_u64 ft0 = lkl_ft_tsc();
@@ -349,8 +374,10 @@ in_drain(struct in_dev *in)
 
             LKL_FT_END("inp.event", ft0);               /* function timers: one input event copied into a held guest buffer + used ring + interrupt */
             lkl_host_hlock_lock(in->lock);
-            if (ft_ok)
-                in->rd++;                           /* consumed only now: a failed delivery retries with the next buffer */
+            if (ft_ok && lifecycle)
+                in->sent_generation = generation;
+            else if (ft_ok && generation == in->generation)
+                in->rd++;           /* no dequeue from the new generation after an unplug */
         }
     }
 }
@@ -360,7 +387,24 @@ in_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
 {
     struct in_dev *in = (struct in_dev *)dev;
 
-    if (q != 0) {                           /* statusq: LED / sound events: nothing to do */
+    if (q != 0) {
+        u32 i;
+
+        if (lkl_input_is_gamepad(in->kind))
+            for (i = 0; i < req->buf_count && i < DEV_VIRTIO_REQ_MAX_BUFS; i++) {
+                struct lkl_input_event ev;
+
+                if (req->buf_write[i] || req->buf[i].iov_len < sizeof(ev))
+                    continue;
+                dev_memcpy(&ev, req->buf[i].iov_base, sizeof(ev));
+                lkl_host_hlock_lock(in->lock);
+                if (ev.type == EV_FF && (in->generation & 1) && ev.code == in->generation) {
+                    in->rumble.strong = (u16)ev.value;
+                    in->rumble.weak = (u16)((u32)ev.value >> 16);
+                }
+                lkl_host_hlock_unlock(in->lock);
+                break;
+            }
         dev_virtio_req_complete(req, 0);
         return 0;
     }
@@ -384,6 +428,11 @@ in_reset(struct dev_vdev *dev)
 
     lkl_host_hlock_lock(in->lock);
     in->held_head = in->held_tail = NULL;   /* the driver's queue starts again: those buffers are void */
+    if (lkl_input_is_gamepad(in->kind)) {
+        /* A rebind needs a new registration even if the physical pad did not change. */
+        in->sent_generation = in->generation & ~1u;
+        in->rumble = (struct lkl_input_rumble){0};
+    }
     lkl_host_hlock_unlock(in->lock);
 }
 
@@ -428,11 +477,10 @@ lkl_dev_input_add(lkl_u32 kind, int *id_out)
     struct in_dev *in;
     int err;
 
-    if (dev_ki == NULL || kind > LKL_INPUT_MOUSE)
+    if (dev_ki == NULL || kind > LKL_INPUT_GAMEPAD_4)
         return LKL_EINVAL;
-    for (in = in_list; in != NULL; in = in->next)
-        if (in->kind == kind)
-            return LKL_EBUSY;
+    if (in_find(kind) != NULL)
+        return LKL_EBUSY;
     in = dev_alloc(sizeof(*in));
     if (in == NULL)
         return LKL_ENOMEM;
@@ -473,13 +521,11 @@ lkl_dev_input_post(lkl_u32 kind, const struct lkl_input_event *ev, lkl_u32 n)
     if (dev_input_test_hook != NULL && dev_input_test_hook(kind, ev, n) != 0)
         return 0;
 #endif
-    for (in = in_list; in != NULL; in = in->next)
-        if (in->kind == kind)
-            break;
+    in = in_find(kind);
     if (in == NULL)
         return LKL_ENXIO;
     lkl_host_hlock_lock(in->lock);
-    if (in->stopping) {
+    if (in->stopping || (lkl_input_is_gamepad(kind) && !(in->generation & 1))) {
         lkl_host_hlock_unlock(in->lock);
         return LKL_ENXIO;
     }
@@ -501,6 +547,48 @@ lkl_dev_input_post(lkl_u32 kind, const struct lkl_input_event *ev, lkl_u32 n)
     lkl_host_hlock_unlock(in->lock);
     in_drain(in);
     return 0;
+}
+
+int
+lkl_dev_pad_present(lkl_u32 kind, int present)
+{
+    struct in_dev *in;
+
+    if (!lkl_input_is_gamepad(kind) || (present != 0 && present != 1))
+        return LKL_EINVAL;
+    in = in_find(kind);
+    if (in == NULL)
+        return LKL_ENXIO;
+    lkl_host_hlock_lock(in->lock);
+    if ((in->generation & 1) != present) {
+        in->generation++;
+        in->rd = in->wr;             /* discard stale reports; the next event is the new lifecycle marker */
+        in->resync = 0;
+        in->rumble = (struct lkl_input_rumble){0};
+    }
+    lkl_host_hlock_unlock(in->lock);
+    in_drain(in);
+    return 0;
+}
+
+int
+lkl_dev_pad_rumble(struct lkl_input_rumble out[LKL_INPUT_GAMEPADS])
+{
+    u32 i;
+    int have_pad = 0;
+
+    for (i = 0; i < LKL_INPUT_GAMEPADS; i++) {
+        struct in_dev *in = in_find(lkl_input_gamepad_kind(i));
+
+        out[i] = (struct lkl_input_rumble){0};
+        if (in == NULL)
+            continue;
+        lkl_host_hlock_lock(in->lock);
+        out[i] = in->rumble;
+        lkl_host_hlock_unlock(in->lock);
+        have_pad = 1;
+    }
+    return have_pad ? 0 : LKL_ENXIO;
 }
 
 #if LKL_TARGET_GPU_CTX_TRACE

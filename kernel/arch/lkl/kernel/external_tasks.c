@@ -66,6 +66,7 @@
 #include <uapi/linux/sched.h>
 #include <uapi/linux/wait.h>
 #include <asm/cpu.h>
+#include <asm/vcpu.h>
 #include <asm/external_tasks.h>
 #include <asm/ext_user.h>
 #include <asm/ext_user_cpu_held.h>

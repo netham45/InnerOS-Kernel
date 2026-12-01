@@ -257,7 +257,7 @@ int main(void)
                                  "snd_aloop.enable=0 console=ttyLKL0 console=tty0"));
     assert(boot_seen.netdev == 1 && boot_seen.netdev_ipv4[0] == 10 &&
            boot_seen.netdev_ipv4[1] == 0 && boot_seen.netdev_ipv4[2] == 2 &&
-           boot_seen.netdev_ipv4[3] == 15 && boot_seen.nfwd == 0);
+           boot_seen.netdev_ipv4[3] == 15 && boot_seen.reserved_net_count == 0);
     assert(!strcmp(boot_seen.gpu_name, "vtest") && boot_seen.gpu_scanout_w == 1920 && boot_seen.gpu_scanout_h == 1080 && boot_seen.gpu_scanout_hz == 60); /* the scanout brings the keyboard */
     assert(boot_seen.gpu_region_mib == 4096); /* sparse guest-visible GPU SHM range */
     assert(!strcmp(boot_seen.gpu_wl_name, "wayland-0") && !strcmp(boot_seen.snd_name, "pulse/native"));
@@ -268,13 +268,9 @@ int main(void)
     assert(fcntl(fds_open_at_boot, F_GETFD) < 0);                                        /* the app's descriptors were closed afterwards */
     assert(!strcmp(boot_img_path_seen, img_absolute)); /* Underlying route defaults off. */
     nops = 0;
-    assert(setenv("PS5WL_SSH_FORWARD", "1", 1) == 0);
     assert(setenv("PS5WL_GPU_VIRGL", "1", 1) == 0);
     assert(ps5wl_session_boot_core(0) == 0 && nops == 2);
-    assert(boot_seen.nfwd == 1 && boot_seen.fwd[0].proto == 6 &&
-           boot_seen.fwd[0].host_port == 2222 && boot_seen.fwd[0].guest_port == 22);
     assert(boot_seen.gpu_flags == LKL_BOOT_GPU_F_VIRGL);
-    assert(unsetenv("PS5WL_SSH_FORWARD") == 0);
     assert(unsetenv("PS5WL_GPU_VIRGL") == 0);
     /* No donation uses the compiled baseline; a donor uses what it accepted
      * and retains the compile-time core/PT reserve. */

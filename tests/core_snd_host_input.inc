@@ -214,7 +214,7 @@ static void test_input_events(void)
         sleep_ms(5);
         CHECK(!vq_done(QI_EVT, r[4].head));                                         /* and never reach the keyboard's buffers */
     }
-    CHECK(lkl_dev_input_post(5, b, 1) == LKL_ENXIO && lkl_dev_input_post(LKL_INPUT_KEYBOARD, NULL, 1) == LKL_EINVAL && lkl_dev_input_post(LKL_INPUT_KEYBOARD, b, 0) == LKL_EINVAL);
+    CHECK(lkl_dev_input_post(LKL_INPUT_GAMEPAD_4 + 1, b, 1) == LKL_ENXIO && lkl_dev_input_post(LKL_INPUT_KEYBOARD, NULL, 1) == LKL_EINVAL && lkl_dev_input_post(LKL_INPUT_KEYBOARD, b, 0) == LKL_EINVAL);
     {   /* a buffer that cannot hold an event is handed back unused and the event waits for the next one */
         struct sreq small;
         u32 used = 99;
@@ -240,6 +240,82 @@ static void test_input_events(void)
     }
     in_down();
     check_baseline("input_events");
+}
+
+static void in_rumble(u16 generation, u16 strong, u16 weak)
+{
+    struct ievt cmd = { 0x15, generation, (int32_t)((u32)weak << 16 | strong) };
+    struct sreq s = sreq_post(QI_STATUS, &cmd, sizeof(cmd), 0, 1, 0);
+    u32 used = 99;
+
+    CHECK(s.head >= 0 && sreq_wait(&s, &used, 2000) == 0 && used == 0);
+}
+
+static void test_input_gamepads(void)
+{
+    struct lkl_input_rumble rumble[LKL_INPUT_GAMEPADS];
+    struct lkl_input_event event = { 1, 0x130, 1 };
+    struct sreq guest[4];
+    struct ievt e;
+    unsigned i, j;
+
+    in_up();
+    CHECK(lkl_dev_pad_present(LKL_INPUT_MOUSE, 1) == LKL_EINVAL);
+    CHECK(lkl_dev_pad_present(LKL_INPUT_GAMEPAD, 1) == LKL_ENXIO);
+    CHECK(lkl_dev_pad_rumble(rumble) == LKL_ENXIO);
+    for (i = 0; i < LKL_INPUT_GAMEPADS; i++) {
+        int id = -1;
+        u32 kind = lkl_input_gamepad_kind(i);
+
+        CHECK(lkl_dev_input_add(kind, &id) == 0 && id == (int)i + 2);
+        CHECK(lkl_dev_input_post(kind, &event, 1) == LKL_ENXIO);
+        CHECK(lkl_dev_pad_present(kind, 1) == 0);
+        event.code = 0x130 + i;
+        CHECK(lkl_dev_input_post(kind, &event, 1) == 0);
+    }
+    for (i = 0; i < LKL_INPUT_GAMEPADS; i++) {
+        char name[32];
+        u8 buf[128];
+        unsigned len;
+
+        snprintf(name, sizeof(name), "InnerOS Controller %u", i + 1);
+        in_drv_init(in_mmio_nth(i + 2));
+        len = in_query(1, 0, buf);
+        CHECK(len == strlen(name) && memcmp(buf, name, len) == 0);
+        CHECK(in_query(0x80, 0, buf) == 1);
+        len = in_query(0x11, 0x15, buf);
+        CHECK(len == 11 && bit(buf, len, 0x50));
+        in_bufs(guest, 2);
+        CHECK(in_got(guest, &e, 2000) && e.type == 0xffff && e.code == 1 && e.value == 1);
+        CHECK(in_got(guest + 1, &e, 2000) && e.type == 1 && e.code == 0x130 + i && e.value == 1);
+        in_rumble(1, (u16)(100 + i), (u16)(60000 + i));
+        CHECK(lkl_dev_pad_rumble(rumble) == 0);
+        for (j = 0; j < LKL_INPUT_GAMEPADS; j++) {
+            CHECK(rumble[j].strong == (j <= i ? 100 + j : 0));
+            CHECK(rumble[j].weak == (j <= i ? 60000 + j : 0));
+        }
+    }
+
+    /* Pad four is still selected. Unplug while an event is pending: old
+     * data is discarded, the other three devices and their FF are intact. */
+    CHECK(lkl_dev_input_post(LKL_INPUT_GAMEPAD_4, &event, 1) == 0);
+    CHECK(lkl_dev_pad_present(LKL_INPUT_GAMEPAD_4, 0) == 0);
+    CHECK(lkl_dev_input_post(LKL_INPUT_GAMEPAD_4, &event, 1) == LKL_ENXIO);
+    CHECK(lkl_dev_pad_rumble(rumble) == 0 && rumble[0].strong == 100 &&
+          rumble[3].strong == 0 && rumble[3].weak == 0);
+    in_bufs(guest + 2, 2);
+    CHECK(in_got(guest + 2, &e, 2000) && e.type == 0xffff && e.code == 2 && e.value == 0);
+    CHECK(!vq_done(QI_EVT, guest[3].head));
+    CHECK(lkl_dev_pad_present(LKL_INPUT_GAMEPAD_4, 1) == 0);
+    CHECK(in_got(guest + 3, &e, 2000) && e.type == 0xffff && e.code == 3 && e.value == 1);
+    in_rumble(1, 900, 901);  /* stale Linux file/effect cannot vibrate the replacement */
+    CHECK(lkl_dev_pad_rumble(rumble) == 0 && rumble[3].strong == 0 && rumble[3].weak == 0);
+    in_rumble(3, 900, 901);
+    CHECK(lkl_dev_pad_rumble(rumble) == 0 && rumble[3].strong == 900 && rumble[3].weak == 901);
+    in_rumble(3, 0, 0);
+    CHECK(lkl_dev_pad_rumble(rumble) == 0 && rumble[3].strong == 0 && rumble[3].weak == 0);
+    in_down();
+    check_baseline("input_gamepads");
 }
 
 #if LKL_TARGET_GPU_CTX_TRACE
@@ -411,7 +487,7 @@ static void test_input_add(void)
     int id = -1;
 
     CHECK(lkl_dev_init(&ki2, &kabi2, &lkl_core_host_ops) == 0);
-    CHECK(lkl_dev_input_add(7, &id) == LKL_EINVAL);
+    CHECK(lkl_dev_input_add(LKL_INPUT_GAMEPAD_4 + 1, &id) == LKL_EINVAL);
     CHECK(lkl_dev_input_add(LKL_INPUT_TABLET, &id) == 0 && id == 0);
     CHECK(lkl_dev_input_add(LKL_INPUT_TABLET, &id) == LKL_EBUSY);
     CHECK(lkl_dev_input_post(LKL_INPUT_KEYBOARD, &(struct lkl_input_event){ 0, 0, 0 }, 1) == LKL_ENXIO);

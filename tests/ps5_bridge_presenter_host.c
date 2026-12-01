@@ -13,6 +13,7 @@
 #include "lkl_dev.h"
 #include "window.h"
 #include "ps5_tables.h"
+#include "ps5_bound_table.h"
 #include "ps5_ad_fdnet.h"
 #include "ps5_ad_bridgenet.h"
 #include "ps5_ad_shmkq.h"
@@ -566,6 +567,8 @@ int main(void)
     struct ps5_shmmap_stats shmmap;
 
     sk_kernel_init();
+    sk_map_pages(PS5_BOUND_STATHZ, sizeof(int), PROT_READ | PROT_WRITE);
+    *(int *)(SK_TEXT + PS5_BOUND_STATHZ) = 1000;
     setup_mock();
     ps5_tables_build(&bases, &sony, &sony_abi, &st);
     /* These are the complete, actual gate sets, not a summary count. */
@@ -579,6 +582,7 @@ int main(void)
 #undef GATE
     REQUIRE(sony_abi.sizeof_msghdr == 48 && sony_abi.sizeof_iovec == 16 && sony_abi.sizeof_uio <= 160);
     REQUIRE(sony_abi.thread_td_retval != LKL_KABI_ABSENT && sony_abi.k_UIO_SYSSPACE != 0);
+    REQUIRE(sony_abi.k_UTICK_NS == 1000000);
     printf("PASS TABLE\n"); fflush(stdout);
 
     stage = "BRIDGE";

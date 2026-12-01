@@ -174,7 +174,7 @@ def main():
     check_wakelat_row_gate()
     provenance = json.loads(args.provenance.read_text())
     results = []
-    assert host_forward(1, 2223) == '2312:2223'
+    assert host_forward(1) == '2312:22'
     assert parse_measurement('{"label":"k6-getppid","n":1}') is None
     with tempfile.TemporaryDirectory(prefix='k6-simulated-guest-') as temporary:
         base = Path(temporary)

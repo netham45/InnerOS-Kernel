@@ -357,13 +357,16 @@ class Qualification:
         directory = ROOT / 'build/core-qualification/fixture-runs' / f'{self.stage.lower()}-slot{self.args.slot}-{os.getpid()}'
         directory.mkdir(parents=True, exist_ok=True)
         self.fixture_run_dir = directory
-        clang = shutil.which('clang') or shutil.which('clang-18')
-        linker = shutil.which('ld.lld') or shutil.which('ld.lld-18')
         cc = shutil.which('gcc') or shutil.which('cc')
         formatter = shutil.which('mke2fs')
-        self.check('fixture-build-tools', all((clang, linker, cc, formatter)), dict(clang=clang, linker=linker, cc=cc, mke2fs=formatter), blocked=True)
+        tools = {'cc': cc, 'mke2fs': formatter}
+        if asm_names:
+            clang = shutil.which('clang') or shutil.which('clang-18')
+            linker = shutil.which('ld.lld') or shutil.which('ld.lld-18')
+            tools.update(clang=clang, linker=linker)
+        self.check('fixture-build-tools', all(tools.values()), tools, blocked=True)
         provenance = dict(fixtures={}, toolchain={})
-        for name, tool in [('cc',cc),('clang',clang),('linker',linker),('mke2fs',formatter)]:
+        for name, tool in tools.items():
             version = self.local('toolchain-' + name, [tool, '-V' if name == 'mke2fs' else '--version'])
             provenance['toolchain'][name] = version.get('stdout','') + version.get('stderr','')
         with tempfile.TemporaryDirectory(prefix='core-fixture-root-', dir=directory) as temporary:
@@ -405,7 +408,8 @@ class Qualification:
         self.invoke('vm-up', 'up', '--tier', self.args.tier, *getattr(self, 'up_args', ()), '--timeout', '300')
         self.guest_ready = True
         self.invoke('stage-inputs', 'stage-inputs', '--timeout', '600', limit=660)
-        self.invoke('sync-native-and-fixtures', 'sync', 'kmod/lkl_loader', 'tools/lklctl', self.relative_bundle, self.relative_blob, payload)
+        self.invoke('sync-native-and-fixtures', 'sync', 'kmod/lkl_loader', 'tools/lklctl',
+                    'kernel/arch/lkl/include/uapi/asm/host_ops.h', self.relative_bundle, self.relative_blob, payload)
         guest_bundle = GUEST + '/' + str(self.relative_bundle)
         self.run('install-matching-bundle',
                  f'mkdir -p {GUEST} && cp -R {shlex.quote(guest_bundle + "/.")} {GUEST}/', setup_transport=True)

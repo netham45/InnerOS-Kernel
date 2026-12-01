@@ -1714,7 +1714,7 @@ void lkl_account_native_user_time(struct task_struct *tsk, u64 ns)
 		return;
 	this_cpu_inc(native_time_flushes);
 	if (user_ns)
-		account_user_time(tsk, user_ns);
+		lkl_account_native_user_task_time(tsk, user_ns);
 #else
 	account_user_time(tsk, ns);
 #endif

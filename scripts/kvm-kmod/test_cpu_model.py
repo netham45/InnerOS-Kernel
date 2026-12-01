@@ -72,8 +72,10 @@ class CpuModelTests(unittest.TestCase):
         directory.mkdir()
         images = base / "images"
         images.mkdir()
-        (images / "freebsd-14.qcow2").touch()
-        (images / "SHA256.json").write_text(json.dumps({"14": {}}))
+        prepared = images / "freebsd-14-ssh2200.qcow2"
+        prepared.touch()
+        (images / "SHA256.json").write_text(json.dumps({"14": {
+            "management_port": 2200, "prepared_image": str(prepared)}}))
         state_path = directory / "state.json"
         if state is not None:
             state_path.write_text(json.dumps(state) + "\n")
@@ -85,7 +87,7 @@ class CpuModelTests(unittest.TestCase):
 
         namespace = {
             "datetime": datetime, "json": json, "re": re, "os": __import__("os"),
-            "BASE": base, "DIRECTORY": directory, "STATE": state_path,
+            "BASE": base, "DIRECTORY": directory, "STATE": state_path, "Path": Path,
             "SERIAL": directory / "serial.log", "SLOT": 3, "PORT": 2330,
             "REQUEST": {"action": "up", "slot": 3, "tier": "14", **(request or {})},
             "running": mock.Mock(return_value=state is not None),
@@ -111,6 +113,7 @@ class CpuModelTests(unittest.TestCase):
         calls = namespace["invoke"].call_args_list
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0].args[0][0], "qemu-img")
+        self.assertIn(str(namespace["BASE"] / "images/freebsd-14-ssh2200.qcow2"), calls[0].args[0])
         command = calls[1].args[0]
         self.assertIsInstance(command, list)
         self.assertEqual(command[0], "qemu-system-x86_64")
@@ -120,7 +123,7 @@ class CpuModelTests(unittest.TestCase):
         self.assertEqual(command[command.index("-smp") + 1], str(smp))
         self.assertEqual(command[command.index("-m") + 1], "4096")
         self.assertEqual(command[command.index("-netdev") + 1],
-                         "user,id=n0,ipv6=off,hostfwd=tcp:127.0.0.1:2330-:22")
+                         "user,id=n0,ipv6=off,hostfwd=tcp:127.0.0.1:2330-:2200")
         state = json.loads(namespace["STATE"].read_text())
         self.assertEqual(state["cpu_model"], expected)
         self.assertEqual(state["smp"], smp)
@@ -403,14 +406,14 @@ class CpuModelTests(unittest.TestCase):
         self.assertEqual(namespace["unfaulted_vm_memory_mib"](), 4096 - 1024)
 
     def test_remote_ipv4_user_network_preserves_extra_forwards(self):
-        forwards = [[2332, 2223], [2333, 22]]
+        forwards = [[2332, 22], [2333, 5900]]
         namespace = self.remote({"forwards": forwards})
         record = self.up(namespace)
         command = namespace["invoke"].call_args_list[1].args[0]
         self.assertEqual(command[command.index("-netdev") + 1],
-                         "user,id=n0,ipv6=off,hostfwd=tcp:127.0.0.1:2330-:22,"
-                         "hostfwd=tcp:127.0.0.1:2332-:2223,"
-                         "hostfwd=tcp:127.0.0.1:2333-:22")
+                         "user,id=n0,ipv6=off,hostfwd=tcp:127.0.0.1:2330-:2200,"
+                         "hostfwd=tcp:127.0.0.1:2332-:22,"
+                         "hostfwd=tcp:127.0.0.1:2333-:5900")
         self.assertEqual(record["forwards"], forwards)
         self.assertEqual(json.loads(namespace["STATE"].read_text())["forwards"], forwards)
 
@@ -465,7 +468,7 @@ class CpuModelTests(unittest.TestCase):
 
     def test_running_tier_and_forward_mismatches_still_require_reset(self):
         for fields, message in (({"tier": "11"}, "another tier"),
-                                ({"forwards": [[2332, 2223]]}, "different forwards")):
+                                ({"forwards": [[2332, 22]]}, "different forwards")):
             with self.subTest(fields=fields):
                 namespace = self.remote(state={"tier": "14", "forwards": [],
                                                "cpu_model": "host", **fields})

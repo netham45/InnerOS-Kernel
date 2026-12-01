@@ -21,4 +21,13 @@ static inline unsigned long lkl_vmap_pad_pfn(unsigned long head_pfn, unsigned in
 	return head_pfn + (i - (total - group));
 }
 
+/* A single page, or a physically contiguous run starting inside a native
+ * container, can use LKL's existing RAM direct map instead of an impossible
+ * hosted alias. The caller must also check all PFNs and mapping protection. */
+static inline int lkl_vmap_direct_candidate(unsigned long first_pfn,
+					    unsigned int count, unsigned int group)
+{
+	return count == 1 || first_pfn % group != 0;
+}
+
 #endif

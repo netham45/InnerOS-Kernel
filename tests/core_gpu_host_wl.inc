@@ -1342,7 +1342,8 @@ static void input_query(u32 kind, u8 select, u8 sub, u8 want_size, const u8 *wan
 static void test_input_configs(void)
 {
     static const char *const names[] = {
-        "InnerOS Keyboard", "InnerOS Tablet", "InnerOS Touchpad", "InnerOS Controller", "InnerOS Mouse"
+        "InnerOS Keyboard", "InnerOS Tablet", "InnerOS Touchpad", "InnerOS Controller 1", "InnerOS Mouse",
+        "InnerOS Controller 2", "InnerOS Controller 3", "InnerOS Controller 4"
     };
     static const u16 pad_keys[] = { 0x110, 0x14a, 0x145, 0x14d };
     static const u16 game_keys[] = {
@@ -1351,18 +1352,18 @@ static void test_input_configs(void)
     };
     static const u8 types[] = { 0x0b }, pad_props[] = { 0x05 }, no_bits[] = { 0 };
     u8 data[128] = { 0 }, size;
-    int ids[5], i;
+    int ids[LKL_INPUT_GAMEPAD_4 + 1], i;
 
     CHECK(dev_input_test_config(LKL_INPUT_TOUCHPAD, 1, 0, &size, data) == LKL_ENXIO);
     CHECK(dev_input_test_config(LKL_INPUT_GAMEPAD, 1, 0, &size, data) == LKL_ENXIO);
     CHECK(dev_input_test_config(LKL_INPUT_MOUSE, 1, 0, &size, data) == LKL_ENXIO);
-    CHECK(lkl_dev_input_add(LKL_INPUT_MOUSE + 1, NULL) == LKL_EINVAL);
-    for (i = 0; i < 5; i++) {
+    CHECK(lkl_dev_input_add(LKL_INPUT_GAMEPAD_4 + 1, NULL) == LKL_EINVAL);
+    for (i = 0; i < (int)(sizeof(ids) / sizeof(ids[0])); i++) {
         CHECK(lkl_dev_input_add((u32)i, &ids[i]) == 0);
         CHECK(ids[i] >= 0);
         input_query((u32)i, 1, 0, (u8)strlen(names[i]), (const u8 *)names[i]);
         data[0] = 6; data[2] = 0xf4; data[3] = 0x1a;
-        data[4] = (u8)(i == 0 ? 1 : i == 1 ? 3 : i + 2);
+        data[4] = (u8)(lkl_input_is_gamepad((u32)i) ? 5 : i == 0 ? 1 : i == 1 ? 3 : i + 2);
         data[6] = 1;
         input_query((u32)i, 3, 0, 8, data);
         memset(data, 0, sizeof(data));

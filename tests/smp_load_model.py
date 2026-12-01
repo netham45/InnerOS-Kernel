@@ -188,13 +188,14 @@ def source_violations():
     if park and not 0 <= clear < block:
         bad.append('source: the park path must clear sched_contributes_to_load before block_task()')
 
-    jump = region('/* A host jump yields the token without blocking. */',
-                  'block_task(rq, prev, flags);')
-    if jump and not re.search(r'if \(test_tsk_thread_flag\(prev, TIF_SCHED_JB\)\)\s+'
-                              r'prev->sched_contributes_to_load = false;', jump):
-        bad.append('source: a synthetic host jump must not contribute to load')
+    threads = read_source(ROOT, 'kernel/arch/lkl/kernel/threads.c')
+    jump = threads.split('static void lkl_thread_schedule_out(void)', 1)[-1]
+    jump = jump.split('void lkl_thread_sched_jb(void)', 1)[0]
+    if not re.search(r'!READ_ONCE\(ti->task->thread\.ext_user_parked\)\)\s+'
+                     r'set_current_state\(TASK_IDLE\);', jump):
+        bad.append('source: a synthetic host jump must wait in TASK_IDLE')
 
-    direct = region('static bool lkl_try_direct_block(struct task_struct *p)', 'lkl_thread_wait_blocked(p, pinned_cpu);')
+    direct = region('lkl_try_direct_block(struct task_struct *p)', 'lkl_thread_wait_blocked(p, pinned_cpu);')
     fresh = direct.find('p->sched_contributes_to_load = (state & TASK_UNINTERRUPTIBLE)')
     block = direct.find('__block_task(rq, p);')
     if direct and not 0 <= fresh < block:
@@ -210,8 +211,7 @@ def source_violations():
     pi = region('void rt_mutex_schedule(void)', 'void rt_mutex_post_schedule(void)')
     if pi and '__schedule_loop(SM_NONE)' not in pi:
         bad.append('source: PI futex wait must use the detached-aware scheduler entry')
-    detached = region("""static bool lkl_schedule_detached(struct task_struct *tsk)
-{""", '#endif')
+    detached = region('lkl_schedule_detached(struct task_struct *tsk)\n{', '#endif')
     if detached and not 0 <= detached.find('lkl_try_direct_block(tsk)') < detached.find('lkl_thread_attach(LKL_HOST_BIND_SLEEP)'):
         bad.append('source: sleeping PI waiter must direct-block or attach before using the carrier')
     processor = read_source(ROOT, 'kernel/arch/lkl/include/asm/processor.h')

@@ -117,27 +117,60 @@ static inline void task_group_account_field(struct task_struct *p, int index,
 	cgroup_account_cputime_field(p, index, tmp);
 }
 
+#ifdef CONFIG_LKL_SMP
+static DEFINE_PER_CPU(struct {
+	u64 user;
+	u64 nice;
+}, lkl_token_native);
+
+void lkl_cputime_unplace_native(unsigned int cpu, u64 *user, u64 *nice)
+{
+	/* The token totals remain intact for the task and cgroup readers. */
+	*user -= min(*user, READ_ONCE(per_cpu(lkl_token_native, cpu).user));
+	*nice -= min(*nice, READ_ONCE(per_cpu(lkl_token_native, cpu).nice));
+}
+#endif
+
 /*
  * Account user CPU time to a process.
  * @p: the process that the CPU time gets accounted to
  * @cputime: the CPU time spent in user space since the last update
  */
-void account_user_time(struct task_struct *p, u64 cputime)
+static __always_inline void account_user_task_time(struct task_struct *p, u64 cputime,
+						    bool native)
 {
-	int index;
+	int index = (task_nice(p) > 0) ? CPUTIME_NICE : CPUTIME_USER;
 
 	/* Add user time to process. */
 	p->utime += cputime;
 	account_group_user_time(p, cputime);
 
-	index = (task_nice(p) > 0) ? CPUTIME_NICE : CPUTIME_USER;
-
-	/* Add user time to cpustat. */
+#ifdef CONFIG_LKL_SMP
+	if (native) {
+		/* Remember the token charge so /proc/stat can place it by host CPU. */
+		if (index == CPUTIME_NICE)
+			__this_cpu_add(lkl_token_native.nice, cputime);
+		else
+			__this_cpu_add(lkl_token_native.user, cputime);
+	}
+#endif
 	task_group_account_field(p, index, cputime);
 
 	/* Account for user time used */
 	acct_account_cputime(p);
 }
+
+void account_user_time(struct task_struct *p, u64 cputime)
+{
+	account_user_task_time(p, cputime, false);
+}
+
+#ifdef CONFIG_LKL_SMP
+void lkl_account_native_user_task_time(struct task_struct *p, u64 cputime)
+{
+	account_user_task_time(p, cputime, true);
+}
+#endif
 
 /*
  * Account guest CPU time to a process.
