@@ -38,7 +38,7 @@ static void granule_remove_all(struct lkl_vmproj *vp);
 /* ---- registry of attached vmprojs and the private page-table pool (docs/PS5_PT_CAPACITY_DESIGN.md L0) --------------------------------------------------
  * While the reserve is installed (ps5_ptres_*, ps5_ptpool.h) each attached pmap's pool-domain byte (pmap+0x280) points at the reserve's domain, so the PT-level pages of the guest's address spaces come
  * from donated memory instead of Sony's fixed pool.  The registry lets lkl_mm_ptres_quiesce() find every live pmap when the reserve goes away: it points them back at domain 0 and removes all their native
- * entries (the guest is stopped), which returns every reserve page to the record.  attach/release run under the CPU lease; quiesce does not, so entries carry a busy count: a release waits for it.
+ * entries (the guest is stopped), which returns every reserve page to the record. Quiesce can run without the CPU lease, so entries carry a busy count that final projector destruction waits for.
  */
 #define MM_PROJ_TARGET_HOOKS 1
 #define PTX_MAX 4096u
@@ -49,7 +49,8 @@ static lkl_u32 ptx_overflow, ptx_word;
 static void *ptx_mutex;
 static lkl_u32 ptx_initializing;
 
-static void ptx_lock(void)
+/* Prepare outside Linux's projection_lock: mutex_alloc uses M_WAITOK. */
+static void ptx_prepare(void)
 {
     void *lock = __atomic_load_n(&ptx_mutex, __ATOMIC_ACQUIRE);
 
@@ -66,7 +67,11 @@ static void ptx_lock(void)
                 (void)lkl_host_wait_ms(&ptx_initializing, 1, 1);
         }
     }
-    OPS->mutex_lock(lock);
+}
+
+static void ptx_lock(void)
+{
+    OPS->mutex_lock(ptx_mutex);
 }
 static void ptx_unlock(void)
 {
@@ -175,7 +180,7 @@ target_vp_attached(struct lkl_vmproj *vp)
 }
 
 static void
-target_vp_pre_release(struct lkl_vmproj *vp)
+target_vp_destroying(struct lkl_vmproj *vp)
 {
     for (;;) {
         int i;
@@ -208,6 +213,8 @@ int
 lkl_mm_ptres_quiesce(void)
 {
     unsigned i = 0, visited = 0;
+
+    ptx_prepare();
 
     for (;;) {
         struct lkl_vmproj *vp;

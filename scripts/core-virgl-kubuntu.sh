@@ -112,7 +112,7 @@ def renderer_management(slot, host, remote, timeout):
     return result
 gfx.ci.management = renderer_management
 sys.argv = ['scripts/gfx/lkl-up.py', 'up', '--slot', '6', '--tier', '14',
-            '--blob', blob, '--exploratory-test-blob', '--memory-mib', '3072',
+            '--blob', blob, '--exploratory-test-blob',
             '--ssh-port', '2362']
 raise SystemExit(gfx.main())
 PY

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Interactive Ubuntu guest on the in-kernel core: bring it up like a K6 run (same image, seed, init=systemd, network) and LEAVE IT RUNNING.
 
-  scripts/core-interactive.py up   --slot 3 --tier 14 --blob build/core-vX/lkl-core.bin [--seed-local build/k6-seed/cidata.img] [--ssh-port 2332] [--memory-mib 1024]
+  scripts/core-interactive.py up   --slot 3 --tier 14 --blob build/core-vX/lkl-core.bin [--seed-local build/k6-seed/cidata.img] [--ssh-port 2332] [--memory-mib 6144]
   scripts/core-interactive.py down --slot 3 [--poweroff-guest] [--reset-slot]
 
 `up` runs K6's bring-up steps (VM up with a kvmhost forward, stage-inputs, sync of the banked blob + bundle + loader + lklctl, frozen ABI, native build), then
@@ -81,6 +81,7 @@ cd {k6.GUEST}
 before=$(sha256 -q {k6.CANONICAL}); [ "$before" = {k6.IMAGE_SHA256} ] || {{ echo CANONICAL_MISMATCH; exit 2; }}
 cp {k6.CANONICAL} {q(names['work'])} || exit 2
 {grow}cp {q(seed_src)} {q(names['seed_private'])} || exit 2
+{k6.create_swap_image(names['work'])} || exit 2
 install -m 600 {q(names['blob'])} /boot/modules/lkl-core.bin || exit 2
 [ "$(sha256 -q /boot/modules/lkl-core.bin)" = {blob_sha256} ] || exit 2
 kldload {k6.kmod_root(args)}/kmod/lkl_loader/lkl_loader.ko || exit 2
@@ -204,7 +205,7 @@ def main(argv=None):
     u.add_argument('--exploratory-test-blob', action='store_true',
                    help='NOT acceptance: explicitly allow a TEST blob, with the same sealed-bundle validation as core-k6')
     u.add_argument('--seed-local', type=Path, default=Path('build/k6-seed/cidata.img'))
-    u.add_argument('--memory-mib', type=int, default=1024)
+    u.add_argument('--memory-mib', type=int, default=k6.DEFAULT_MEMORY_MIB)
     u.add_argument('--disk-size', default=None, help='grow the guest root disk to this size before boot (e.g. 12G; > 4G, <= 16G); the ext4 is resize2fs-ed online when the guest is up')
     d = sub.choices['down']
     d.add_argument('--poweroff-guest', action='store_true', help='ask the guest to power off first (orderly PID 1 exit)')

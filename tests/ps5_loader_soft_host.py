@@ -65,6 +65,7 @@ class Soft(unittest.TestCase):
             'page check removed': ('if (!page_rw(o->ctx, image + s->image_offset + at)) {', 'if (0) {'),
             'executable segment rewritten': ('    if (!(s->permissions & PHASE3_SEG_W))\n      continue;\n    for (uint64_t at = 0; at < s->memory_size;) {', '    if (0)\n      continue;\n    for (uint64_t at = 0; at < s->memory_size;) {'),
             'digest not compared': (' || memcmp(m.digest, blob->header.digest, sizeof(m.digest))) {\n    o->mark(o->ctx, "reinit-soft-refused"', ') {\n    o->mark(o->ctx, "reinit-soft-refused"'),
+            'PREPARED call counters ignored': ('m.state != PHASE3_MODULE_PREPARED || m.init_calls || m.hello_calls || m.reserved', 'm.state != PHASE3_MODULE_PREPARED'),
             'landings called': ('o->mark(o->ctx, "reinit-finalized", m.state, 0);\n  for', 'o->mark(o->ctx, "reinit-finalized", m.state, 0);\n  (void)o->landings(o->ctx, 0);\n  for'),
             'bss not zeroed': ('      if (reinit_put(o, image + s->image_offset + at, zero, count))\n        return REINIT_IMAGE_FAILED;\n      at += count;', '      at += count;'),
         }

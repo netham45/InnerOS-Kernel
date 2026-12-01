@@ -92,6 +92,7 @@ void  dev_iomem_reset(void);
 struct dev_iovec { void *iov_base; unsigned long iov_len; };   /* struct iovec layout */
 
 #define DEV_VIRTIO_REQ_MAX_BUFS 18     /* MAX_SKB_FRAGS(17) + 2, as in LKL's virtio.c */
+#define DEV_VIRTIO_F_INDIRECT_DESC 28
 
 struct dev_vreq {
     u16 buf_count;                      /* descriptors in the chain.  A device that sets dev->bufs_lazy gets the TOTAL here, which may exceed
@@ -144,6 +145,7 @@ struct dev_vdev {
     u32 mmio_id;                /* index in the command line */
     int async;                  /* completions come from worker threads */
     int bufs_lazy;              /* requests may have more descriptors than DEV_VIRTIO_REQ_MAX_BUFS (see struct dev_vreq) */
+    u16 max_chain;              /* 0 = transport default; bound a device's lazy chains */
     u32 shm_sel;                /* SHM_SEL register */
     u32 transport;              /* DEV_VIRTIO_MMIO / DEV_VIRTIO_PCI */
     void *pci;                  /* DEV_VIRTIO_PCI: dev_vpci.c state (config space image) */
@@ -201,6 +203,8 @@ void dev_virtio_irq_acked(struct dev_vdev *dev, u32 old, u32 cleared);
  * descriptor), at most `max`; returns the chain length (copy it with max >= req->buf_count for all).  For devices with bufs_lazy whose chains exceed
  * DEV_VIRTIO_REQ_MAX_BUFS; valid until the request completes.  Re-reads the descriptor table (guest RAM). */
 u32  dev_virtio_req_chain(struct dev_vreq *req, struct dev_iovec *iov, u8 *write, u32 max);
+struct dev_iovec dev_virtio_req_tail(struct dev_vreq *req);
+void dev_virtio_req_slice(struct dev_vreq *req, u32 first, struct dev_iovec *iov, u32 count);
 void dev_virtio_process_queue(struct dev_vdev *dev, u32 qidx);
 struct dev_vdev *dev_virtio_first(void);
 int  dev_virtio_ndevices(void);
@@ -214,6 +218,7 @@ void dev_virtio_registry_reset(void);
 #define DEV_BLK_STATUS_OK       0
 #define DEV_BLK_STATUS_IOERR    1
 #define DEV_BLK_STATUS_UNSUP    2
+#define DEV_BLK_MAX_SEGMENTS     254
 
 struct dev_blk_req {
     u32 type;
@@ -221,6 +226,7 @@ struct dev_blk_req {
     u64 sector;
     struct dev_iovec *buf;
     int count;
+    int buf_owned;                       /* backend may consume/mutate these iovec entries */
 };
 
 struct dev_blk_backend {
@@ -243,8 +249,8 @@ struct dev_blk_backend {
 };
 
 #define DEV_BLK_WORKERS 4
-#define DEV_BLK_QUEUE_DEPTH 32
-#define DEV_BLK_WB_JOBS 128                    /* cached writes in the write-back ring at once (their jobs come on top of the DEV_BLK_QUEUE_DEPTH ordinary ones) */
+#define DEV_BLK_QUEUE_DEPTH 1024              /* ring entries; each indirect request uses one */
+#define DEV_BLK_WB_JOBS 128                    /* cached writes retained after their ring entries have been returned */
 #define DEV_BLK_WB_MAXREQ 65536u               /* the biggest write that is cached; bigger ones go through */
 #define DEV_BLK_WB_BATCH 16u                   /* cached writes merged into one host call (at most; also bounded by the backend's iovec limit) */
 #define DEV_BLK_WB_BATCH_BYTES 262144u         /* ... and bytes */
@@ -252,7 +258,7 @@ struct dev_blk_backend {
 /* Takes ownership of be->ctx in every case: on success or failure it is released
  * exactly once through be->release (after be->close ran in a worker, when the
  * workers were running and the core is not DEAD). */
-int  dev_blk_add(const struct dev_blk_backend *be, int *id_out);
+int  dev_blk_add(const struct dev_blk_backend *be, u32 nqueues, int *id_out);
 void dev_blk_fini(void);
 
 /* ---- file backend (dev_blk_file.c) -------------------------------------------------- */

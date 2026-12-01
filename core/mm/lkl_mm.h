@@ -12,14 +12,14 @@
  *   project  MAP    pmap_enter(vmspace pmap, va, lkl_ram_frame[off>>12].page, prot)
  *            UNMAP  pmap_remove(va, va+len)
  *            PROTECT pmap_protect(va, va+len, prot)   (prot = what remains allowed)
- *   release  removes every native entry, drops the vmspace reference (terminal)
+ *   release  removes every native entry (terminal); destroy drops the vmspace reference
  *
  * Native entries are always direct 4 KiB PTEs with exactly Linux's R/W/X; a
  * write mapping exists only if Linux sent WRITE (it does so only on a write fault
  * of a writable, dirty PTE).  Errors are negative Linux errnos; Linux turns any
  * error into DEAD (lkl_host_dead), never FreeBSD panic.
  *
- * Freestanding; sleepable context (pmap_enter may sleep for page-table pages).
+ * Freestanding; native mutexes can wait, but MAP never waits for memory.
  */
 #ifndef LKL_MM_H
 #define LKL_MM_H
@@ -87,7 +87,8 @@ struct lkl_vmproj;
 /* proc = the endpoint's struct proc * (the vmspace is looked up, referenced, at attach).
  * NULL on ENOMEM. */
 struct lkl_vmproj *lkl_mm_vmproj_create(void *proc);
-/* Frees the object; LKL_EBUSY while attached.  Linux releases it either through the mm
+/* Frees the object and drops its native vmspace reference; LKL_EBUSY while attached.
+ * Linux releases the native mappings either through the mm
  * notifier (ops->release) or, when the endpoint's vmspace is retired while sibling
  * threads of a shared mm live on (exec/exit of a CLONE_VM/vfork child), through
  * lkl_ext_user_detach_vmspace(mm_id, opaque) - call that first, outside BSD proc/map

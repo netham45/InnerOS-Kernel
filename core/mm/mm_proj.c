@@ -5,10 +5,10 @@
  * Locking.  Every vmproj has its own sleepable mutex (the host mutex, so DEAD
  * releases waiters).  Lock order for the whole core: CPU lease -> Linux
  * projection_lock (taken by Linux before it calls project/release) -> vmproj
- * lock -> pmap internals.  The vmproj lock is held across the pmap calls of a
- * batch so that a release (which drops the vmspace reference) can never overlap
- * a pmap call on the same vmspace; project() after release is a no-op (UNMAP,
- * PROTECT) or ENODEV (MAP).  Nothing else is held while pmap_enter may sleep.
+ * lock -> pmap internals. The vmproj lock serializes a batch's pmap calls
+ * with release; project() after release is a no-op (UNMAP, PROTECT) or
+ * ENODEV (MAP). MAP never waits for memory. Destruction drops the vmspace
+ * reference outside the projection lock and the vmproj mutex.
  *
  * No printing, no FreeBSD panic: failures are returned as negative errnos.
  */
@@ -262,6 +262,9 @@ lkl_mm_vmproj_create(void *proc)
         OPS->mem_free(vp);
         return NULL;
     }
+#ifdef MM_PROJ_TARGET_HOOKS
+    ptx_prepare();
+#endif
     vp->proc = proc;
     STAT_ADD(vmproj_live, 1);
     return vp;
@@ -278,6 +281,14 @@ lkl_mm_vmproj_destroy(struct lkl_vmproj *vp)
         return LKL_EBUSY;
     }
     OPS->mutex_unlock(vp->lock);
+#ifdef MM_PROJ_TARGET_HOOKS
+    target_vp_destroying(vp);
+#endif
+    /* Release revoked every Linux frame synchronously. Dropping the last
+     * native vmspace reference can run map/pager teardown, so do it here,
+     * outside Linux's projection_lock and the projector mutex. */
+    if (vp->vmspace != NULL)
+        KI->vmspace_free(vp->vmspace);
     OPS->mutex_free(vp->lock);
     OPS->mem_free(vp);
     STAT_SUB(vmproj_live, 1);
@@ -560,9 +571,6 @@ mm_release(void *opaque, lkl_u64 mm_id)
 
     if (vp == NULL)
         return -E_INVAL;
-#if defined(MM_PROJ_TARGET_HOOKS) && !defined(LKL_SMP)
-    target_vp_pre_release(vp);                  /* before the vmproj lock: waits for a reserve quiesce that is working on this vmproj */
-#endif
     OPS->mutex_lock(vp->lock);
     if (vp->state == ST_RELEASED) {
         /* idempotent */
@@ -577,8 +585,6 @@ mm_release(void *opaque, lkl_u64 mm_id)
             granule_remove_all(vp);
         else
             KI->pmap_remove(vp->pmap, 0, USER_MAX);
-        KI->vmspace_free(vp->vmspace);
-        vp->vmspace = NULL;
         vp->pmap = NULL;
         __atomic_store_n(&vp->state, ST_RELEASED, __ATOMIC_RELEASE);
         STAT_ADD(releases, 1);
@@ -588,13 +594,6 @@ mm_release(void *opaque, lkl_u64 mm_id)
 #endif
     }
     OPS->mutex_unlock(vp->lock);
-#if defined(MM_PROJ_TARGET_HOOKS) && defined(LKL_SMP)
-    /* Drop membership only after a successful release. A quiescer may
-     * have pinned the vp before we cleared its state; let it observe that
-     * state and finish before the caller can free the vp. */
-    if (!err)
-        target_vp_pre_release(vp);
-#endif
     if (err != 0)
         STAT_ADD(errors, 1);
     return err;

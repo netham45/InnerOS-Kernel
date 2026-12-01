@@ -1,3 +1,118 @@
+enum lkl_projection_stage {
+	P_INSTALL, P_FLUSH, P_INVALIDATE_START, P_INVALIDATE_END,
+	P_ATTACH, P_DETACH, P_EXIT, P_AUDIT, P_STAGE_COUNT
+};
+
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+static const char *const lkl_projection_stage_names[] = {
+	[P_INSTALL] = "install", [P_FLUSH] = "flush",
+	[P_INVALIDATE_START] = "invalidate_start",
+	[P_INVALIDATE_END] = "invalidate_end", [P_ATTACH] = "attach",
+	[P_DETACH] = "detach", [P_EXIT] = "exit", [P_AUDIT] = "audit",
+};
+
+struct lkl_projection_metric {
+	u64 n, wait, hold;
+};
+
+static struct {
+	struct lkl_projection_metric stages[P_STAGE_COUNT];
+} ____cacheline_aligned_in_smp projection_metrics[NR_CPUS + 1];
+
+static void lkl_projection_trace_show(struct seq_file *m)
+{
+	struct lkl_ext_mm *context;
+	u64 stamp = 0, id = 0;
+	unsigned int stage = 0, i;
+	pid_t pid = 0;
+
+	for (i = 0; i < P_STAGE_COUNT; i++) {
+		struct lkl_projection_metric sum = {};
+		unsigned int slot;
+
+		for (slot = 0; slot <= NR_CPUS; slot++) {
+			const struct lkl_projection_metric *s = &projection_metrics[slot].stages[i];
+
+			sum.n += READ_ONCE(s->n);
+			sum.wait += READ_ONCE(s->wait);
+			sum.hold += READ_ONCE(s->hold);
+		}
+		seq_printf(m, "qstage_projection_%s n=%llu wait=%llu hold=%llu\n",
+			   lkl_projection_stage_names[i], sum.n, sum.wait, sum.hold);
+	}
+#ifdef CONFIG_LKL_SMP
+	spin_lock(&lkl_kernel_mms_lock);
+#endif
+	list_for_each_entry(context, &lkl_kernel_mms, all_mms) {
+		u64 started = smp_load_acquire(&context->projection_started);
+		unsigned int sampled_stage;
+		pid_t sampled_pid;
+
+		if (!started || (stamp && started >= stamp))
+			continue;
+		sampled_stage = READ_ONCE(context->projection_stage);
+		sampled_pid = READ_ONCE(context->projection_pid);
+		smp_rmb();
+		if (READ_ONCE(context->projection_started) != started)
+			continue;
+		stamp = started;
+		id = context->id;
+		stage = sampled_stage;
+		pid = sampled_pid;
+	}
+#ifdef CONFIG_LKL_SMP
+	spin_unlock(&lkl_kernel_mms_lock);
+#endif
+	if (stamp)
+		seq_printf(m, "qstage_projection_active stage=%s pid=%d mm=%llu age_tsc=%llu\n",
+			   lkl_projection_stage_names[stage], pid, id,
+			   lkl_cpu_acct_tsc() - stamp);
+}
+#endif
+
+static void lkl_projection_lock(struct lkl_ext_mm *context,
+				enum lkl_projection_stage stage)
+{
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+	u64 before = lkl_cpu_acct_tsc(), acquired;
+#endif
+
+	mutex_lock(&context->projection_lock);
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+	acquired = lkl_cpu_acct_tsc();
+	context->projection_wait = acquired - before;
+	WRITE_ONCE(context->projection_pid, task_pid_nr(current));
+	WRITE_ONCE(context->projection_stage, stage);
+	smp_store_release(&context->projection_started, acquired);
+#endif
+}
+
+static void lkl_projection_unlock(struct lkl_ext_mm *context)
+{
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+	unsigned int stage = context->projection_stage, slot;
+	struct lkl_projection_metric *s;
+	u64 wait = context->projection_wait;
+	u64 hold = lkl_cpu_acct_tsc() - context->projection_started;
+
+	WRITE_ONCE(context->projection_started, 0);
+#endif
+	mutex_unlock(&context->projection_lock);
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+	slot = lkl_mm_stats_slot();
+	s = &projection_metrics[slot].stages[stage];
+	if (slot == NR_CPUS) {
+		lkl_mm_profile_add(&s->n, 1);
+		lkl_mm_profile_add(&s->wait, wait);
+		lkl_mm_profile_add(&s->hold, hold);
+	} else {
+		s->n++;
+		s->wait += wait;
+		s->hold += hold;
+	}
+#endif
+}
+
 /* Census: the caller pins mm; RCU pins the sampled owner task under SMP.
  * The owner and wait-list samples need not describe the same instant. */
 int lkl_ext_user_mm_projection_lock_info(struct mm_struct *mm, s32 *owner_pid, u32 *owner_state, u32 *waiters, u64 *id)
@@ -43,14 +158,9 @@ bool lkl_ext_user_mm_managed(struct mm_struct *mm)
 	return mm && mm != &init_mm && mm->context.ext_user;
 }
 #ifdef CONFIG_LKL_EXT_USER_QUARTET
-void lkl_ext_user_quartet_lock(struct mm_struct *mm)
+struct lkl_quartet_serial *lkl_ext_user_quartet_serial(struct mm_struct *mm)
 {
-	mutex_lock(&mm->context.ext_user->quartet_lock);
-}
-
-void lkl_ext_user_quartet_unlock(struct mm_struct *mm)
-{
-	mutex_unlock(&mm->context.ext_user->quartet_lock);
+	return &mm->context.ext_user->quartet;
 }
 #endif
 
@@ -260,9 +370,9 @@ int lkl_ext_user_flush_mm(struct mm_struct *mm, bool defer_on_eagain)
 	if (!lkl_ext_user_mm_managed(mm))
 		return 0;
 	context = mm->context.ext_user;
-	mutex_lock(&context->projection_lock);
+	lkl_projection_lock(context, P_FLUSH);
 	lkl_kernel_flush_locked(context);
-	mutex_unlock(&context->projection_lock);
+	lkl_projection_unlock(context);
 	return 0;
 }
 
@@ -548,7 +658,8 @@ int lkl_ext_user_mm_init(struct task_struct *task, struct mm_struct *mm)
 	init_waitqueue_head(&context->invalidate_wait);
 #endif
 #ifdef CONFIG_LKL_EXT_USER_QUARTET
-	mutex_init(&context->quartet_lock);
+	spin_lock_init(&context->quartet.lock);
+	INIT_LIST_HEAD(&context->quartet.claims);
 #endif
 	INIT_LIST_HEAD(&context->projectors);
 	atomic64_set(&context->uaccess_generation, 1);
@@ -797,7 +908,7 @@ int lkl_ext_user_attach_vmspace_task_cpu_held(struct task_struct *task,
 #endif
 		}
 	}
-	mutex_lock(&context->projection_lock);
+	lkl_projection_lock(context, P_ATTACH);
 #ifdef CONFIG_LKL_SMP
 	if (context->dying || !context->notifier) {
 		error = -ESHUTDOWN;
@@ -869,7 +980,7 @@ int lkl_ext_user_attach_vmspace_task_cpu_held(struct task_struct *task,
 #endif
 	projector = NULL;
 out:
-	mutex_unlock(&context->projection_lock);
+	lkl_projection_unlock(context);
 	kvfree(pending);
 	kfree(projector);
 #ifdef CONFIG_LKL_SMP
@@ -1044,7 +1155,7 @@ int lkl_ext_user_detach_vmspace(u64 mm_id, void *opaque)
 #endif
 		return 0; /* Final notifier release already removed the vmspace. */
 	}
-	mutex_lock(&context->projection_lock);
+	lkl_projection_lock(context, P_DETACH);
 	list_for_each_entry(projector, &context->projectors, link) {
 		if (projector->opaque != opaque)
 			continue;
@@ -1074,7 +1185,7 @@ int lkl_ext_user_detach_vmspace(u64 mm_id, void *opaque)
 #endif
 		break;
 	}
-	mutex_unlock(&context->projection_lock);
+	lkl_projection_unlock(context);
 #ifdef CONFIG_LKL_SMP
 	mmdrop(mm);
 	lkl_host_control_end();

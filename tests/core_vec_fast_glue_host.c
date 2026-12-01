@@ -820,20 +820,47 @@ static void test_ia32_futex(void)
     world_free();
 }
 
-/* only exactly FUTEX_WAKE_PRIVATE / FUTEX_WAKE_BITSET_PRIVATE (non-zero bitset) of syscall 202 reach the kernel */
+/* Classify the full legacy opcode/flag space in both ABIs, preserving every fallback register. */
 static void test_futex_ops(void)
 {
     static const uint64_t other_ops[] = {
-        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,        /* the shared forms */
-        0x80, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8b, 0x8c, 0x8d, 0x8e, 0xff,        /* private WAIT, FD, REQUEUE, CMP_REQUEUE, WAKE_OP, PI ... */
-        0x181, 0x18a,                                                                              /* FUTEX_CLOCK_REALTIME on a wake: -ENOSYS in Linux */
-        0x100000081ull, 0x80000008aull, 0xffffffff00000081ull,                                     /* upper bits of a 64-bit register: the ordinary entry decides */
+        0x100000081ull, 0x80000008aull, 0xffffffff00000081ull, /* upper bits: native int argument, ordinary entry decides */
+        0x481, 0x48a, 0xffffffff,                             /* unknown bits/opcodes */
     };
     struct lkl_vec_regs r;
     unsigned i;
     int n;
 
     futex_world();
+    for (unsigned cmd = 0; cmd < 0x80; ++cmd) {
+        for (unsigned flags = 0; flags < 4; ++flags) {
+            unsigned op = cmd | (flags << 7);  /* no flags, PRIVATE, CLOCK_REALTIME, both */
+            for (unsigned bits = 0; bits <= 1; ++bits) {
+                const int hit = op == OP_WAKE_PRIVATE || (op == OP_WAKE_BITSET_PRIVATE && bits != 0);
+                for (unsigned abi = 0; abi < 3; ++abi) {
+                    struct lkl_vec_regs before = futex_regs(0x712340, op, bits);
+                    if (abi) {
+                        before.rax = before.orig_rax = LKL_NR_IA32_TAG | (abi == 1 ? LKL_IA32_NR_FUTEX : 422u);
+                        before.rbx = 0xdead000000712340ull;
+                        before.rcx = 0xfeed000000000000ull | op;
+                        before.rdx = 0xdead000000000001ull;
+                        before.rbp = 0xbeef000000000000ull | bits;
+                        before.rsi = 0x100100; before.rdi = 0x200200;
+                    }
+                    r = before;
+                    W.futex_calls = 0;
+                    int rc = abi ? vec_fast_try_ia32(W.td, W.kt, &r) : vec_fast_try(W.td, W.kt, &r);
+                    int served = hit && abi < 2;
+                    CHECK(rc == (served ? VF_DONE : VF_NORMAL) && W.futex_calls == served);
+                    if (served) {
+                        CHECK(W.futex_uaddr == 0x712340);
+                        before.rax = 0;
+                    }
+                    CHECK(memcmp(&r, &before, sizeof(r)) == 0);
+                }
+            }
+        }
+    }
     for (i = 0; i < sizeof(other_ops) / sizeof(other_ops[0]); i++)
         futex_refused(futex_regs(0x7f0000001000ull, other_ops[i], 0xffffffffull), 0);
     futex_refused(futex_regs(0x7f0000001000ull, OP_WAKE_BITSET_PRIVATE, 0), 0);                  /* bitset 0: -EINVAL in Linux */

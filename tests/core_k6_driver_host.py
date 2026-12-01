@@ -19,6 +19,8 @@ check(not any('console=' in t for t in cmd), 'no console=')
 check(cmd.count('--forward') == 2 and 'tcp:2223:22' in cmd and 'tcp:5901:5900' in cmd, 'forwards')
 check(cmd[cmd.index('--init') + 1] == '/sbin/init' and cmd.count('--init-env') == 3, 'init')
 check(cmd.index('--disk-rw') < cmd.index('--disk-ro'), 'root disk first')
+check(cmd[cmd.index('--disk-swap') - 2:cmd.index('--disk-swap')] == ['--disk-rw', '/w.ext4.swap'], 'native swap is a separate writable disk')
+check(cmd.index('--disk-ro') < cmd.index('--disk-swap'), 'swap follows the seed to preserve disk indices')
 check('1:vfat:/var/lib/cloud/seed/nocloud:ro,nosuid,nodev,noexec,mkdir' in cmd, 'seed mount')
 check('--lease-watchdog-ms' not in cmd, 'production boot leaves watchdog off')
 test_cmd = shlex.split(k6.boot_command('/ctl', '/w.ext4', '/s.img', 512, 2223, lease_watchdog_ms=1500))
@@ -26,10 +28,11 @@ check(test_cmd[test_cmd.index('--lease-watchdog-ms') + 1] == '1500', 'test boot 
 check('tcp:2223:22:127.0.0.1' in shlex.split(k6.boot_command('/c', 'w', 's', 512, 2223, bind='127.0.0.1')), 'bind')
 try: k6.kernel_cmdline('console=ttyLKL0'); check(False, 'console rejected')
 except ValueError: pass
-check(k6.MAX_MEMORY_MIB == 3584 and k6.SLOT_VM_RAM_MIB - k6.MAX_MEMORY_MIB == k6.HOST_HEADROOM_MIB >= 512, 'memory cap is the slot VM minus a >= 512 MiB margin')
-for ok_mib in (64, 2048, 3072, 3584):
+check(k6.DEFAULT_MEMORY_MIB == 6144 and k6.SLOT_VM_RAM_MIB == 8192 and k6.SWAP_BYTES == 8 << 30, 'PS5 memory profile')
+check(k6.MAX_MEMORY_MIB == 7680 and k6.SLOT_VM_RAM_MIB - k6.MAX_MEMORY_MIB == k6.HOST_HEADROOM_MIB >= 512, 'memory cap is the slot VM minus a >= 512 MiB margin')
+for ok_mib in (64, 2048, 3072, 6144, 7680):
     check(shlex.split(k6.boot_command('/c', 'w', 's', ok_mib, 1))[shlex.split(k6.boot_command('/c', 'w', 's', ok_mib, 1)).index('--ram-mib') + 1] == str(ok_mib), 'memory accepted %d' % ok_mib)
-for bad_mib in (0, 63, 3585, 4096, 8192):
+for bad_mib in (0, 63, 7681, 8192):
     try: k6.boot_command('/c', 'w', 's', bad_mib, 1); check(False, 'memory refused %d' % bad_mib)
     except ValueError: check(True, 'memory refused %d' % bad_mib)
 try: k6.boot_command('/c', 'w', 's', 8, 1); check(False, 'memory range')
@@ -69,6 +72,10 @@ check(t[t.index('-p') + 1] == '2340' and '127.0.0.1:2223:127.0.0.1:2223' in t an
 names, steps = k6.plan(type('A', (), dict(slot=2, run_id='x', tier='14', blob=Path('b'), seed_local=None, seed_guest='/home/builder/lkl-inputs/cidata.img', memory_mib=512,
     runtime_port=2223, vnc_port=None, bind='0.0.0.0', init_timeout=1200, poweroff_wait=240))())
 check([x[0] for x in steps] == ['up', 'stage-inputs', 'sync', 'install-frozen-abi', 'build-native', 'run-pid1', 'post-cleanup'], 'plan steps')
+up = steps[0][1]
+check(up[up.index('--mem-mib') + 1] == '8192', 'FreeBSD slot memory')
+swap = k6.swap_image(names['work'])
+check(f'truncate -s {8 << 30} {swap}' in steps[5][1][-1] and swap in steps[6][1][-1], 'stage and clean up private swap')
 sync = steps[2][1]
 check('core/include' not in sync and 'build/core-k6-x/bundle' in sync and 'build/core-k6-x/lkl-core.bin' in sync, 'sync: banked blob+bundle, no core/include')
 check('/bundle/. ' in steps[3][1][-1] and '/bundle/core/.' not in steps[3][1][-1],

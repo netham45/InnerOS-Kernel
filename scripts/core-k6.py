@@ -39,10 +39,10 @@ DEFAULT_STALL_TIMEOUT = 120
 DEFAULT_STALL_MIN_SYSCALLS = 1000
 PROBE_DRAIN_SECONDS = 30
 CLEANUP_RESERVE_SECONDS = 300
-# Guest RAM of the LKL core: bounded by the slot VM (4096 MiB, scripts/kvm-kmod/remote.py) minus a fixed margin for the FreeBSD kernel itself (wired ~0.5 GiB at idle,
-# the buffer cache, the controller, sshd).  3584 MiB is measured to boot on the 4 GiB slot VMs; the controller's own check (free + reclaimable pages, 109 MiB
-# headroom) is a second line of defence and refuses at run time what the host cannot give.
-SLOT_VM_RAM_MIB = 4096
+# The default leaves 2 GiB for FreeBSD, its buffer cache, and native endpoints.
+DEFAULT_MEMORY_MIB = 6144
+SLOT_VM_RAM_MIB = 8192
+SWAP_BYTES = 8 << 30
 HOST_HEADROOM_MIB = 512
 MIN_MEMORY_MIB = 64
 MAX_MEMORY_MIB = SLOT_VM_RAM_MIB - HOST_HEADROOM_MIB
@@ -67,12 +67,22 @@ def kernel_cmdline(extra=''):
     return text
 
 
+def swap_image(work_image):
+    return work_image + '.swap'
+
+
+def create_swap_image(work_image):
+    """Create a private sparse raw backing file on the FreeBSD slot overlay."""
+    return f'(umask 077; truncate -s {SWAP_BYTES} {shlex.quote(swap_image(work_image))})'
+
+
 def boot_command(ctl, work_image, seed_image, memory_mib, ssh_port, vnc_port=None, bind='0.0.0.0', *, trace=False, lease_watchdog_ms=0, ncpus=None):
-    """Boot PID 1 with a private root disk and a read-only NoCloud seed."""
+    """Boot PID 1 with private root and swap disks and a read-only NoCloud seed."""
     if not MIN_MEMORY_MIB <= memory_mib <= MAX_MEMORY_MIB:
         raise ValueError(f'memory must be {MIN_MEMORY_MIB}..{MAX_MEMORY_MIB} MiB (the {SLOT_VM_RAM_MIB} MiB slot VM minus {HOST_HEADROOM_MIB} MiB for FreeBSD)')
     args = [ctl, 'boot', '--ram-mib', str(memory_mib), '--cmdline', kernel_cmdline(os.environ.get('K6_EXTRA_CMDLINE', '')),
             '--disk-rw', work_image, '--disk-ro', seed_image,
+            '--disk-rw', swap_image(work_image), '--disk-swap',
             '--mount-root', '--root-disk', '0', '--root-fstype', 'ext4',
             '--mount', '1:vfat:/var/lib/cloud/seed/nocloud:ro,nosuid,nodev,noexec,mkdir',
             '--init', INIT_PATH, '--init-arg', INIT_PATH]
@@ -126,6 +136,7 @@ def guest_script(args, names, seed_source):
                         trace=getattr(args, 'trace', False), lease_watchdog_ms=1500 if getattr(args, 'blob_test', False) else 0,
                         ncpus=getattr(args, 'ncpus', None))
     q = shlex.quote
+    disposable_images = shlex.join([w['work'], w['seed'], swap_image(w['work'])])
     trace_start = ''
     if getattr(args, 'trace', False):
         trace_start = f"""trace={q(w['log'] + '.trace.jsonl')}
@@ -178,11 +189,9 @@ finish() {{
   fi
   after=$(sha256 -q {CANONICAL}); echo "SOURCE_SHA256_AFTER=$after" >> "$status"
   if [ "${{before:-}}" = "$after" ]; then echo SOURCE_IMAGE_UNCHANGED=true >> "$status"; else echo SOURCE_IMAGE_UNCHANGED=false >> "$status"; runtime_status=1; fi
-  if [ $loaded -eq 0 ] && rm -f {q(w['work'])} {q(w['seed'])} && [ ! -e {q(w['work'])} ] && [ ! -e {q(w['seed'])} ]; then
-    images_removed=true
-  else
-    runtime_status=1
-  fi
+  if [ $loaded -eq 0 ] && rm -f {disposable_images}; then images_removed=true; fi
+  for image in {disposable_images}; do [ ! -e "$image" ] || images_removed=false; done
+  [ "$images_removed" = true ] || runtime_status=1
   echo "RESET_STATUS=$reset_status UNLOAD_STATUS=$unload_status HALT_STATUS=$halt_status" >> "$status"
   echo "DISPOSABLE_IMAGES_REMOVED=$images_removed" >> "$status"
   echo "RUNTIME_STATUS=$runtime_status" >> "$status"
@@ -196,6 +205,7 @@ echo "SOURCE_SHA256_EXPECTED={IMAGE_SHA256}" >> "$status"
 [ "$before" = {IMAGE_SHA256} ] || exit 2
 cp {q(seed_source)} {q(w['seed'])} || exit 2
 cp {CANONICAL} {q(w['work'])} || exit 2
+{create_swap_image(w['work'])} || exit 2
 install -m 600 {q(w['blob'])} /boot/modules/lkl-core.bin || exit 2
 [ "$(sha256 -q /boot/modules/lkl-core.bin)" = {q(w['blob_sha256'])} ] || exit 2     # the banked, verified blob
 kldload {kmod_root(args)}/kmod/lkl_loader/lkl_loader.ko || exit 2
@@ -348,10 +358,10 @@ fi
 loaded=0; kldstat -q -m lkl_loader && loaded=1
 if [ $loaded -eq 1 ]; then {ctl} halt >/dev/null 2>&1; {ctl} reset >/dev/null 2>&1; kldunload lkl_loader; fi
 kldstat -q -m lkl_loader && module=loaded || module=unloaded
-if [ $module = unloaded ]; then rm -f {q(names['work'])} {q(names['seed_private'])}; fi
+if [ $module = unloaded ]; then rm -f {q(names['work'])} {q(names['seed_private'])} {q(swap_image(names['work']))}; fi
 left=$(pgrep -x 'lkl.*' | wc -l | tr -d ' ')
 images=0
-for image in {q(names['work'])} {q(names['seed_private'])}; do [ ! -e "$image" ] || images=$((images + 1)); done
+for image in {q(names['work'])} {q(names['seed_private'])} {q(swap_image(names['work']))}; do [ ! -e "$image" ] || images=$((images + 1)); done
 echo "CLEANUP module=$module runtime_processes=$left images_left=$images"
 [ $module = unloaded ] && [ "$left" = 0 ] && [ "$images" = 0 ] || exit 1
 rm -f "$owner/follower" "$owner/trace_follower" "$owner/token"
@@ -405,7 +415,7 @@ def plan(args):
     sync = ['sync', kmod_src, *([f'{tree}/tools/lklctl']
                                          if tree else ['tools/lklctl']), blob, bundle] + ([str(args.seed_local)] if args.seed_local else [])
     forward = ['--forward', host_forward(args.slot, args.runtime_port)] if getattr(args, 'probes', False) else []
-    up = ['up', '--tier', args.tier, '--timeout', '300', *forward]
+    up = ['up', '--tier', args.tier, '--timeout', '300', '--mem-mib', str(SLOT_VM_RAM_MIB), *forward]
     if getattr(args, 'smp', None) is not None:
         up += ['--smp', str(args.smp)]
     steps = [('up', up),
@@ -766,7 +776,8 @@ def main(argv=None, *, acceptance=False):
     p.add_argument('--seed-local', type=Path, default=None,
                    help='alternative: a seed made on the workstation (repo-relative), synced into the guest')
     p.add_argument('--run-id', default=f'core-k6-{time.time_ns()}')
-    p.add_argument('--memory-mib', type=int, default=512, help='LKL guest RAM, 64..%d MiB (slot VM RAM minus headroom)' % MAX_MEMORY_MIB)
+    p.add_argument('--memory-mib', type=int, default=DEFAULT_MEMORY_MIB,
+                   help=f'LKL guest RAM, {MIN_MEMORY_MIB}..{MAX_MEMORY_MIB} MiB (default {DEFAULT_MEMORY_MIB})')
     p.add_argument('--ncpus', type=int, choices=range(1, 9), metavar='N',
                    help='LKL CPUs, 1..8 (default: leave boot unchanged)')
     p.add_argument('--runtime-port', type=int, default=2223)

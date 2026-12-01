@@ -12,3 +12,4 @@ generic-y += resource.h
 generic-y += user.h
 
 generated-y += config.h
+generated-y += lkl_x64_unistd.h

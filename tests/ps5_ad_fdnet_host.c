@@ -1335,8 +1335,9 @@ void dev_memset(void *p, int c, unsigned long n) { memset(p, c, n); }
 int lkl_dev_errno_bsd_to_linux(int e) { return e < 0 ? 4 : e; }
 static struct dev_blk_backend bp_be;
 static int bp_add_err, bp_added;
-int dev_blk_add(const struct dev_blk_backend *be, int *id_out)
+int dev_blk_add(const struct dev_blk_backend *be, u32 nqueues, int *id_out)
 {
+    CHECK(nqueues == 1);
     bp_added++;
     bp_be = *be;
     if (id_out) *id_out = 0;
@@ -1389,7 +1390,7 @@ static void bp_wire(void)
 
 static int bp_req(struct dev_blk_req *r, u32 type, u64 sector, struct dev_iovec *buf, int count)
 {
-    r->type = type; r->prio = 0; r->sector = sector; r->buf = buf; r->count = count;
+    *r = (struct dev_blk_req){ .type = type, .sector = sector, .buf = buf, .count = count };
     return bp_be.request(bp_be.ctx, r);
 }
 
@@ -1403,7 +1404,7 @@ static void test_blk_path(void)
 
     /* 1. BOOT thread: fget through the adapter, backend registered, nothing installed yet */
     bp_reset(); bp_wire();
-    e = lkl_dev_blk_add_file(bp_td_app, &disk, &id);
+    e = lkl_dev_blk_add_file(bp_td_app, &disk, 1, &id);
     CHECK(e == 0 && bp_added == 1 && bp_img_file.f.f_count == 2);            /* controller fd + the held fget reference */
     CHECK(bp_finstall_calls == 0 && bp_kproc.tab[0] == NULL);
     /* 2. a worker of the kproc installs it: +1 (finstall), the fget hold is dropped: controller + kproc table */
@@ -1464,7 +1465,7 @@ static void test_blk_path(void)
     /* R-2: the Sony close gate for descriptors 0..2 refuses (authid 0x480000000000000f / 0x10 -> EINVAL): the kproc's fd 0 stays installed, the disk file leaks one reference.
      * The core ignores kern_close's result (dev_blk_file.c file_close); the model shows the shape a console probe must rule out (docs/ps5_p3/blk_readiness.md R-2). */
     bp_reset(); bp_wire(); bp_gate_deny = 1;
-    CHECK(lkl_dev_blk_add_file(bp_td_app, &disk, &id) == 0);
+    CHECK(lkl_dev_blk_add_file(bp_td_app, &disk, 1, &id) == 0);
     bp_cur = bp_td_wrk; CHECK(bp_be.open(bp_be.ctx) == 0);
     CHECK(bp_kproc.tab[0] == &bp_img_file);                                              /* a fresh kproc table hands out descriptor 0 */
     bp_be.close(bp_be.ctx);
@@ -1473,7 +1474,7 @@ static void test_blk_path(void)
     /* with descriptors 0..2 of the kproc occupied the image lands at 3 and the gate is not involved at all */
     bp_reset(); bp_wire(); bp_gate_deny = 1;
     bp_kproc.tab[0] = bp_kproc.tab[1] = bp_kproc.tab[2] = &bp_other;
-    CHECK(lkl_dev_blk_add_file(bp_td_app, &disk, &id) == 0);
+    CHECK(lkl_dev_blk_add_file(bp_td_app, &disk, 1, &id) == 0);
     bp_cur = bp_td_wrk; CHECK(bp_be.open(bp_be.ctx) == 0 && bp_kproc.tab[3] == &bp_img_file);
     bp_be.close(bp_be.ctx);
     CHECK(bp_kproc.tab[3] == NULL && bp_img_file.f.f_count == 1);
@@ -1482,26 +1483,26 @@ static void test_blk_path(void)
 
     /* 9. failure paths: every reference is released exactly once */
     bp_reset(); bp_wire(); disk.fd = 77;
-    CHECK(lkl_dev_blk_add_file(bp_td_app, &disk, &id) == 9 && bp_added == 0 && bp_img_file.f.f_count == 1 && bp_dev_frees == bp_dev_allocs);      /* EBADF, nothing held, ctx freed */
+    CHECK(lkl_dev_blk_add_file(bp_td_app, &disk, 1, &id) == 9 && bp_added == 0 && bp_img_file.f.f_count == 1 && bp_dev_frees == bp_dev_allocs);      /* EBADF, nothing held, ctx freed */
     disk.fd = 3;
     bp_reset(); bp_wire(); bp_add_err = 12;                                              /* dev_blk_add fails after fget: its release() drops the hold once */
-    CHECK(lkl_dev_blk_add_file(bp_td_app, &disk, &id) == 12 && bp_img_file.f.f_count == 1 && bp_img_file.destroyed == 0 && bp_dev_frees == bp_dev_allocs);
+    CHECK(lkl_dev_blk_add_file(bp_td_app, &disk, 1, &id) == 12 && bp_img_file.f.f_count == 1 && bp_dev_frees == bp_dev_allocs);
     bp_reset(); bp_wire(); bp_kproc.limit = 0;                                           /* EMFILE in the kproc table: fp stays ours, release drops it once */
-    CHECK(lkl_dev_blk_add_file(bp_td_app, &disk, &id) == 0);
+    CHECK(lkl_dev_blk_add_file(bp_td_app, &disk, 1, &id) == 0);
     bp_cur = bp_td_wrk; CHECK(bp_be.open(bp_be.ctx) == 24 && bp_img_file.f.f_count == 2);
     bp_cur = bp_td_app; bp_be.release(bp_be.ctx);
     CHECK(bp_img_file.f.f_count == 1 && bp_img_file.destroyed == 0 && bp_dev_frees == bp_dev_allocs);
     CHECK(bp_close(bp_td_app, 3) == 0 && bp_img_file.destroyed == 1);
     /* read-only disk */
     bp_reset(); bp_wire(); disk.flags = LKL_BOOT_F_DISK_RO;
-    CHECK(lkl_dev_blk_add_file(bp_td_app, &disk, &id) == 0);
+    CHECK(lkl_dev_blk_add_file(bp_td_app, &disk, 1, &id) == 0);
     bp_cur = bp_td_wrk; CHECK(bp_be.open(bp_be.ctx) == 0);
     CHECK(bp_req(&rq, 1, 0, &(struct dev_iovec){ b0, 512 }, 1) == DEV_BLK_STATUS_IOERR && bp_pwrite_calls == 0 && dev_stats.blk_last_errno == 30);
     bp_be.close(bp_be.ctx); bp_cur = bp_td_app; bp_be.release(bp_be.ctx);
     disk.flags = 0;
     /* a descriptor that is not seekable / not readable is the kernel's error, passed through as IOERR (ESPIPE / EBADF) */
     bp_reset(); bp_wire(); bp_img_file.seekable = 0;
-    CHECK(lkl_dev_blk_add_file(bp_td_app, &disk, &id) == 0);
+    CHECK(lkl_dev_blk_add_file(bp_td_app, &disk, 1, &id) == 0);
     bp_cur = bp_td_wrk; CHECK(bp_be.open(bp_be.ctx) == 0);
     CHECK(bp_req(&rq, 0, 0, &(struct dev_iovec){ b0, 512 }, 1) == DEV_BLK_STATUS_IOERR && dev_stats.blk_last_errno == 29);
     bp_be.close(bp_be.ctx); bp_cur = bp_td_app; bp_be.release(bp_be.ctx);

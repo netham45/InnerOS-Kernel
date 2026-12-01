@@ -81,7 +81,8 @@ for bad in ('4G', '3G', '17G', '0', 'abc', '', '12T', '-5G'):
     except ValueError:
         ok = True
     check(ok, 'parse_size(%r) rejected' % bad)
-check('truncate' not in prep, 'no truncate without --disk-size')
+check(prep.count('truncate') == 1 and f'truncate -s {8 << 30} {ci.k6.swap_image(names["work"])}' in prep,
+      'only the private swap disk is truncated without --disk-size')
 args_d = ci.make_args(argparse.Namespace(**{**vars(opts), 'disk_bytes': 12 << 30}))
 names_d, _ = ci.k6.plan(type('B', (), dict(**vars(args_d), blob_sha256='ab' * 32))())
 prep_d = ci.prepare_script(args_d, names_d, 'ab' * 32)

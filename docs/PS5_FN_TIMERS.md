@@ -42,6 +42,8 @@ site + `blk.complete_to_irq` add up to `blk.total`.  Size classes use the data b
 | `blk.complete_to_irq` | dev_blk.c:64 | `done` -> `end`: status byte, ordering bookkeeping, used ring, interrupt raise | 2-20 us |
 | `blk.total` | dev_blk.c:65 | `enq` -> `end` | sum of the above |
 | `#blk.qdepth` (value) | dev_blk.c:303 | requests queued or in service at submit, the new request included | 1-4 typical, up to `DEV_BLK_QUEUE_DEPTH` |
+| `blk.host_pw4k` / `blk.host_pw64k` / `blk.host_pw1m` | dev_blk_file.c (`file_io`) | exact 4 KiB / 64 KiB / 1 MiB `kern_pwritev` call latency; measures the host request, not the guest request before coalescing | compare host-file service cost across sizes at controlled guest depth |
+| `#blk.host_write_kib` | dev_blk_file.c (`file_io`) | actual bytes requested per host `kern_pwritev` call, in KiB rounded down (includes the remaining portion on short-transfer retries) | compare with guest diskstats to estimate request amplification and coalescing |
 
 ### virtio transport (`core/dev/dev_virtio.c`)
 

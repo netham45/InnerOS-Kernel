@@ -56,6 +56,8 @@ config LKL_HOST_FREEBSD_KERNEL
 	depends on 64BIT && OUTPUT_FORMAT = "elf64-x86-64"
 	default n
 	select ARCH_HAS_ELF_RANDOMIZE if MMU
+	select HAVE_SYSCALL_TRACEPOINTS if MMU
+	select TRACE_IRQFLAGS_SUPPORT if MMU
 	select HAVE_ARCH_MMAP_RND_BITS if MMU
 	help
 	  Build the LKL object for the kernel-resident PIC core, without a red

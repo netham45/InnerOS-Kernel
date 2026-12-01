@@ -57,6 +57,9 @@ unsigned long *arch_alloc_thread_stack_node(struct task_struct *task, int node)
 		return NULL;
 	}
 	ti->task = task;
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+	ti->quartet_trace = NULL;
+#endif
 
 
 	return (unsigned long *)ti;

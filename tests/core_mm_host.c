@@ -358,7 +358,7 @@ static void test_lifecycle_and_fanout(void)
         mm.id = 7;
     }
 
-    /* release: removes everything, drops the reference, is terminal and idempotent */
+    /* release: synchronously revokes every mapping, is terminal and idempotent */
     CHECK(mm_map(&mm, 0, VA(2), 2 * 4096, LKL_MM_PROT_READ | LKL_MM_PROT_WRITE) == 0);
     CHECK(pmap_find(vm[0], VA(2), NULL, NULL));
     {
@@ -371,12 +371,12 @@ static void test_lifecycle_and_fanout(void)
         (void)bogus;
     }
     for (i = 0; i < 3; i++) {
-        CHECK(vm[i]->refs == 1 && !vm[i]->freed);                       /* only the process's own ref remains */
+        CHECK(vm[i]->refs == 2 && !vm[i]->freed);                       /* destroy drops the projector's reference */
         CHECK(vm[i]->pmap.stats.resident_count == 0);
         CHECK(lkl_mm_vmproj_state(vp[i]) == 2);
     }
     CHECK(lkl_mm_ops.release(vp[0], 7) == 0);                           /* idempotent */
-    CHECK(vm[0]->refs == 1);
+    CHECK(vm[0]->refs == 2);
     {
         unsigned long long g;
         struct lkl_mm_projection o = { .kind = LKL_MM_PROJECT_UNMAP, .address = VA(2), .length = 4096, .mm_id = 7 };
@@ -393,6 +393,7 @@ static void test_lifecycle_and_fanout(void)
     CHECK(s.attached == 0 && s.releases == 3 && s.stale_ops >= 2 && s.errors > 10);
     for (i = 0; i < 3; i++) {
         CHECK(lkl_mm_vmproj_destroy(vp[i]) == 0);
+        CHECK(vm[i]->refs == 1 && !vm[i]->freed);
         free(vm[i]);
     }
     lkl_mm_stats(&s);
@@ -472,11 +473,12 @@ static void test_release_race(void)
         __atomic_store_n(&c.stop, 1, __ATOMIC_SEQ_CST);
         pthread_join(a, NULL);
         CHECK(c.bad == 0);
-        CHECK(bad_access == ba);                       /* no pmap call after the vmspace reference went */
-        CHECK(vm->refs == 1 && !vm->freed);
+        CHECK(bad_access == ba);                       /* no pmap call after mappings were released */
+        CHECK(vm->refs == 2 && !vm->freed);
         CHECK(vm->pmap.stats.resident_count == 0);     /* release cleaned up whatever the projector installed */
         CHECK(lkl_mm_vmproj_state(vp) == 2);
         CHECK(lkl_mm_vmproj_destroy(vp) == 0);
+        CHECK(vm->refs == 1 && !vm->freed);
         total_ok += c.maps_ok;
         total_nodev += c.maps_nodev;
         free(vm);

@@ -52,10 +52,6 @@ bool lkl_ext_user_mm_native_projected(struct mm_struct *mm);
 bool lkl_ext_user_rmap_reclaim_requires_ack(struct mm_struct *mm);
 bool lkl_ext_user_rmap_lazy_native4k(struct mm_struct *mm);
 bool lkl_ext_user_mm_native_attached(struct mm_struct *mm);
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-void lkl_ext_user_quartet_lock(struct mm_struct *mm);
-void lkl_ext_user_quartet_unlock(struct mm_struct *mm);
-#endif
 
 struct vm_area_struct;
 

@@ -166,9 +166,10 @@ def cmd_rerun(a):
     ci = importlib.util.module_from_spec(spec); spec.loader.exec_module(ci)
     k6 = ci.k6
     seed = work.replace('.ext4', '-cidata.img')
-    boot = k6.boot_command(CTL, work, seed, a.memory_mib, 2223, None, '0.0.0.0')
+    memory_mib = k6.DEFAULT_MEMORY_MIB if a.memory_mib is None else a.memory_mib
+    boot = k6.boot_command(CTL, work, seed, memory_mib, 2223, None, '0.0.0.0')
     log = work.replace('.ext4', '-rerun.boot')
-    r = bsd(a.slot, a.host, f'cd {GUEST}; {boot} </dev/null >{log} 2>&1; echo BOOT_STATUS=$?; {CTL} state', check=False)
+    r = bsd(a.slot, a.host, f'cd {GUEST}; {k6.create_swap_image(work)} || exit 2; {boot} </dev/null >{log} 2>&1; echo BOOT_STATUS=$?; {CTL} state', check=False)
     print(r.stdout[-400:])
     sys.exit(0 if 'BOOT_STATUS=0' in r.stdout else 1)
 
@@ -182,7 +183,7 @@ def main():
         s.add_argument('--host', default='kvmhost')
         s.add_argument('--ssh-port', type=int)
         s.add_argument('--name', default='steam-apt9-root')
-        s.add_argument('--memory-mib', type=int, default=3072)
+        s.add_argument('--memory-mib', type=int, help='LKL guest RAM (default: same as core-interactive)')
         s.add_argument('--dry-run', action='store_true', help='stage: print the pipeline and exit')
         s.add_argument('--from-host', action='store_true', help='rerun: stream the sealed gzip from kvmhost instead of the staged copy (needs ~9 GB less VM disk, ~3 min more)')
     a = p.parse_args()

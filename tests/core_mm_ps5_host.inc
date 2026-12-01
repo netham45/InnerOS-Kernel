@@ -1228,11 +1228,11 @@ static void test_fanout_release(void)
         bind_arena(vm[i]);
         CHECK(lkl_mm_vmproj_resident(vp[i]) == 4);
     }
-    /* release: everything gone, only the process's own reference remains */
+    /* release revokes all mappings; destroy drops the vmspace reference */
     for (i = 0; i < 3; i++) {
         bind_arena(vm[i]);
         CHECK(lkl_mm_ops.release(vp[i], 21) == 0);
-        CHECK(vm[i]->refs == 1 && vm[i]->pmap.resident == 0);
+        CHECK(vm[i]->refs == 2 && vm[i]->pmap.resident == 0);
         CHECK(lkl_mm_vmproj_state(vp[i]) == 2);
     }
     {
@@ -1248,6 +1248,7 @@ static void test_fanout_release(void)
     CHECK(s.stale_ops >= 2);
     for (i = 0; i < 3; i++) {
         CHECK(lkl_mm_vmproj_destroy(vp[i]) == 0);
+        CHECK(vm[i]->refs == 1 && !vm[i]->freed);
         free_vm(vm[i]);
     }
     free(mm);
@@ -1308,10 +1309,11 @@ static void test_release_race(void)
         __atomic_store_n(&c.stop, 1, __ATOMIC_SEQ_CST);
         pthread_join(a, NULL);
         CHECK(c.bad == 0);
-        CHECK(vm[0]->refs == 1 && !vm[0]->freed);
+        CHECK(vm[0]->refs == 2 && !vm[0]->freed);
         CHECK(vm[0]->pmap.resident == 0);               /* release cleaned up whatever the projector installed */
         CHECK(lkl_mm_vmproj_state(vp[0]) == 2);
         CHECK(lkl_mm_vmproj_destroy(vp[0]) == 0);
+        CHECK(vm[0]->refs == 1 && !vm[0]->freed);
         total += c.ok;
         free_vm(vm[0]);
         free(mm);

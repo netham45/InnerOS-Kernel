@@ -1067,8 +1067,10 @@ ssh -J kvmhost -p 2332 -i vm/id_ed25519 -o IdentitiesOnly=yes ubuntu@127.0.0.1  
 python3 scripts/core-interactive.py down --slot 3 --poweroff-guest --reset-slot                                            # clean shutdown
 ```
 
-The guest sshd is forwarded to `127.0.0.1:<ssh-port>` on kvmhost (default `2300+10*slot+2`; loopback only, hence `-J kvmhost`). The guest has 1024 MiB RAM
-(`--memory-mib`, 64..2048) and a DISPOSABLE copy of the canonical image: nothing persists after `down --reset-slot`. Host test: `tests/core_interactive_host.py`.
+The guest sshd is forwarded to `127.0.0.1:<ssh-port>` on kvmhost (default `2300+10*slot+2`; loopback only, hence `-J kvmhost`).
+Interactive and K6 guests default to 6 GiB RAM (`--memory-mib`, 64..7680 MiB), 8 GiB native LKL swap, and an 8 GiB FreeBSD slot VM.
+The swap disk is a sparse raw file beside the disposable root image in the slot overlay, attached after the NoCloud seed and activated by `--disk-swap` before PID 1.
+No cloud-init swap setup or swappiness override is needed. `down --reset-slot` discards the overlay, including both disks. Host test: `tests/core_interactive_host.py`.
 
 `--disk-size 12G` (`up`; > 4G, <= 16G) extends the private image copy (sparse) before BOOT, so the guest root disk starts larger, and `up` grows the mounted ext4 online
 (`resize2fs`) once the guest sshd answers (waits at most 300 s).  Every `up` gets its own run id (`interactive-ubuntu-<timestamp>`: banked blob copy, work image, ring log;

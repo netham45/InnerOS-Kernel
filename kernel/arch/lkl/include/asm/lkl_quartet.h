@@ -10,12 +10,23 @@ struct folio;
 struct mempolicy;
 struct page;
 struct vm_fault;
+struct seq_file;
 
 
 #define LKL_QUARTET_ORDER	2
 #define LKL_QUARTET_PAGES	(1U << LKL_QUARTET_ORDER)
 #define LKL_QUARTET_SIZE	(PAGE_SIZE << LKL_QUARTET_ORDER)
 #ifdef CONFIG_LKL_EXT_USER_QUARTET
+#include <linux/list.h>
+#include <linux/spinlock_types.h>
+
+struct lkl_quartet_serial {
+	spinlock_t lock;
+	struct list_head claims;
+};
+
+struct lkl_quartet_serial *lkl_ext_user_quartet_serial(struct mm_struct *mm);
+
 #define PG_lkl_quartet PG_arch_1
 
 static inline bool PageLklQuartet(const struct page *page)
@@ -54,6 +65,8 @@ void lkl_quartet_note_lookup(long why, unsigned int slot, unsigned long pfn, uns
 
 vm_fault_t lkl_quartet_anon_fault(struct vm_fault *vmf, bool *handled);
 int lkl_quartet_rehome(struct mm_struct *mm, unsigned long base);
+void lkl_quartet_trace_show(struct seq_file *m);
+void lkl_quartet_trace_reclaim(void);
 #endif
 
 #endif /* _ASM_LKL_QUARTET_H */

@@ -190,7 +190,7 @@ static int lkl_kernel_invalidate_start(struct mmu_notifier *notifier,
 		LKL_DIAG_ADD(fork_starts, 1);
 #endif
 	atomic64_inc(&context->uaccess_generation);
-	mutex_lock(&context->projection_lock);
+	lkl_projection_lock(context, P_INVALIDATE_START);
 #ifdef CONFIG_LKL_SMP
 	if (!(range->flags & LKL_EXT_USER_RELAXED_INVALIDATION)) {
 		WRITE_ONCE(context->invalidations, context->invalidations + 1);
@@ -213,7 +213,7 @@ static int lkl_kernel_invalidate_start(struct mmu_notifier *notifier,
 			((struct mmu_notifier_range *)range)->
 				lkl_ext_user_rmap_acked = true;
 	}
-	mutex_unlock(&context->projection_lock);
+	lkl_projection_unlock(context);
 	return 0;
 }
 
@@ -227,7 +227,7 @@ static void lkl_kernel_invalidate_end(struct mmu_notifier *notifier,
 
 	if (mmu_notifier_range_blockable(range)) {
 #ifdef CONFIG_LKL_SMP
-		mutex_lock(&context->projection_lock);
+		lkl_projection_lock(context, P_INVALIDATE_END);
 #if defined(LKL_MM_DIAG) && LKL_MM_DIAG
 		if (range->flags & LKL_EXT_USER_FORK_INVALIDATION) {
 			struct lkl_kernel_projector *projector;
@@ -272,7 +272,7 @@ static void lkl_kernel_invalidate_end(struct mmu_notifier *notifier,
 		} else {
 			wake = false;
 		}
-		mutex_unlock(&context->projection_lock);
+		lkl_projection_unlock(context);
 		if (wake)
 			wake_up_all(&context->invalidate_wait);
 #else
@@ -323,7 +323,7 @@ void lkl_ext_user_exit_mmap(struct mm_struct *mm)
 	if (!notifier)
 		return;
 
-	mutex_lock(&context->projection_lock);
+	lkl_projection_lock(context, P_EXIT);
 #ifdef CONFIG_LKL_SMP
 	spin_lock(&context->pending_lock);
 	WRITE_ONCE(context->dying, true);
@@ -333,7 +333,7 @@ void lkl_ext_user_exit_mmap(struct mm_struct *mm)
 #endif
 	lkl_kernel_release_locked(context);
 	context->notifier = NULL;
-	mutex_unlock(&context->projection_lock);
+	lkl_projection_unlock(context);
 #ifdef CONFIG_LKL_SMP
 	wake_up_all(&context->invalidate_wait);
 #endif

@@ -14,7 +14,6 @@
 #include "dev_internal.h"
 #include "lkl_ft.h"
 
-#define FILE_MAX_IOV   (DEV_VIRTIO_REQ_MAX_BUFS)
 #define FILE_UIO_BYTES 128
 
 struct file_ctx {
@@ -48,7 +47,8 @@ static int
 file_io(struct file_ctx *c, struct dev_blk_req *r, u64 length, u64 offset, int is_write)
 {
     unsigned long long uio_mem[FILE_UIO_BYTES / 8];
-    struct dev_iovec iov[FILE_MAX_IOV];
+    struct dev_iovec scratch[DEV_VIRTIO_REQ_MAX_BUFS];
+    struct dev_iovec *iov = r->buf;
     void *uio = uio_mem;
     const struct lkl_kabi *k = dev_kabi;
     void *td = dev_curthread();
@@ -57,8 +57,11 @@ file_io(struct file_ctx *c, struct dev_blk_req *r, u64 length, u64 offset, int i
     int i, error;
 
     dev_memset(uio_mem, 0, sizeof(uio_mem));
-    for (i = 0; i < r->count; i++)
-        iov[i] = r->buf[i];
+    if (!r->buf_owned) {
+        iov = scratch;
+        for (i = 0; i < r->count; i++)
+            iov[i] = r->buf[i];
+    }
     uio_put_ptr(uio, k->uio_uio_iov, iov);
     uio_put_i32(uio, k->uio_uio_iovcnt, r->count);
     uio_put_i64(uio, k->uio_uio_resid, (lkl_s64)length);
@@ -73,7 +76,20 @@ file_io(struct file_ctx *c, struct dev_blk_req *r, u64 length, u64 offset, int i
 
             if (is_write) {
                 error = DK(kern_pwritev)(td, c->kfd, uio, (lkl_s64)(offset + done));
-                LKL_FT_END("blk.host_pwritev", ft0);
+                const lkl_u64 ft1 = lkl_ft_tsc();
+
+                LKL_FT_SPAN("blk.host_pwritev", ft0, ft1);
+                if (LKL_TARGET_PROF_FT) {
+                    /* The residue before this call is the actual host
+                     * submission size, after any virtio/WB coalescing. */
+                    LKL_FT_VALUE("#blk.host_write_kib", (lkl_u64)before >> 10);
+                    if (before == 4096)
+                        LKL_FT_SPAN("blk.host_pw4k", ft0, ft1);
+                    else if (before == 65536)
+                        LKL_FT_SPAN("blk.host_pw64k", ft0, ft1);
+                    else if (before == 1048576)
+                        LKL_FT_SPAN("blk.host_pw1m", ft0, ft1);
+                }
             } else {
                 error = DK(kern_preadv)(td, c->kfd, uio, (lkl_s64)(offset + done));
                 LKL_FT_END("blk.host_preadv", ft0);
@@ -106,7 +122,8 @@ file_request(void *ctx, struct dev_blk_req *r)
     u64 length = 0, offset;
     int i, error, is_write;
 
-    if (r == NULL || r->count < 0 || r->count > FILE_MAX_IOV || (r->count != 0 && r->buf == NULL))
+    if (r == NULL || r->count < 0 || r->count > DEV_BLK_MAX_SEGMENTS ||
+        (!r->buf_owned && r->count > DEV_VIRTIO_REQ_MAX_BUFS) || (r->count != 0 && r->buf == NULL))
         return DEV_BLK_STATUS_IOERR;
     switch (r->type) {
     case DEV_BLK_TYPE_FLUSH:
@@ -201,7 +218,7 @@ file_release(void *ctx)
 }
 
 int
-lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, int *id_out)
+lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, lkl_u32 nqueues, int *id_out)
 {
     const struct lkl_kimports *ki = dev_ki;
     const struct lkl_kabi *k = dev_kabi;
@@ -246,5 +263,5 @@ lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, int *id_ou
     be.close = file_close;
     be.release = file_release;
     be.ctx = c;
-    return dev_blk_add(&be, id_out);    /* consumes c on every path */
+    return dev_blk_add(&be, nqueues, id_out);    /* consumes c on every path */
 }

@@ -48,17 +48,18 @@ Phases 1 and 2 are implemented as a default-off clean cutover:
 1. **Projection (K1).** `LKL_EXT_USER_PROJECT_GRANULE` is 16 KiB with the option and 4 KiB otherwise; attach accepts exactly that value.  A quartet fault
    holds `mmap_lock` read and `projection_lock`, samples all four PTEs under one PTL, computes each slot's access from its own VMA/PTE (the faulting slot uses
    the real access and neighbours use their maximum PTE-granted access), and pins every present RAM page across the host call.  A DIRECT granule emits one
-   complete MAP with an aligned owner offset and four access nibbles.  hostshm/non-RAM is `-ERANGE`.  MIXED drops `projection_lock`, calls the serialized
-   rehome transaction, and reclassifies; after two in-hold repair attempts a still-mixed granule is retried on a later fault after a short interruptible sleep,
+   complete MAP with an aligned owner offset and four access nibbles. hostshm/non-RAM is `-ERANGE`. MIXED drops `projection_lock`, claims just that
+   granule for repair, and reclassifies; after two repair attempts a still-mixed granule is retried on a later fault after a short interruptible sleep,
    not signalled as an I/O error.  Fault-around and sequential prefault are disabled in quartet builds.  PTE/notifier revocations remain exact 4 KiB
    UNMAP/PROTECT operations.
 2. **Anonymous placement (K2).** Before the ordinary anonymous fault allocates a page, a managed private-anonymous, non-uffd VMA whose whole granule is
    `pte_none` gets one zeroed order-2 buddy allocation.  It is split into four independent base folios; every slot inside that same VMA is charged, rmap/LRU
    installed and mapped, and the unused slots are freed immediately.  Allocation or a racing neighbour falls back to Linux's ordinary one-page path.  Managed
    quartet mms never install the shared zero page.
-3. **Repair (K3).** `lkl_quartet_rehome()` requires `mmap_lock` read and no `projection_lock`, and serializes per mm with `quartet_lock`.  It reclassifies under
-   one PTL; rejects missing-VMAs, shared/PFNMAP/MIXEDMAP/IO/hugetlb/uffd slots and maybe-DMA-pinned folios; pins sources; allocates, splits and memcg-charges one
-   order-2 owner; then starts a whole-granule `MMU_NOTIFY_CLEAR` invalidation before copying.  A second PTL pass requires every PTE to be `pte_same` and repeats
+3. **Repair (K3).** `lkl_quartet_rehome()` requires `mmap_lock` read and no `projection_lock`. The per-mm `quartet.lock` only adds or removes a
+   stack-owned claim; a colliding repair retries without waiting for the owner, and other granules do not wait for it. The owner reclassifies under
+   one PTL, rejects special/DMA-pinned pages, and pins the sources. Order-2 allocation, anon-vma setup, memcg charge, swap throttling and shared
+   folio split/migration run with neither lock held. The private path starts a whole-granule `MMU_NOTIFY_CLEAR` invalidation before copying. A second PTL pass requires every PTE to be `pte_same` and repeats
    the DMA-pin check before any mutation.  Commit clears each old PTE, transfers rmap/accounting to a new exclusive anonymous folio, preserves young, dirty,
    soft-dirty and uffd-wp, and makes the copy writable+dirty when the old PTE was writable or the VMA is writable private.  Old PTE/source references are
    released after the PTL; notifier END runs on every post-START exit.  A COW-shared anonymous source is therefore eagerly privately copied.
@@ -68,6 +69,11 @@ Phases 1 and 2 are implemented as a default-off clean cutover:
    No quartet fault, PTL, notifier or rehome path prints.  A busy/writeback shared folio uses asynchronous migration: its transient `-EAGAIN` must not share
    the native allocator's bounded-shortage retry count.  The fault path releases its mmap/projection locks and sleeps interruptibly before retrying, allowing
    another Linux thread to unlock the folio.  This is a quartet-only safety measure until direct 4 KiB projection removes the owner invariant and rehome.
+   `qstage_*` counts, total and peak TSC cover lock acquisition/hold and each repair stage. `locked` and `locked_reclaim` record elapsed cycles and
+   allocator direct-reclaim entries while the quartet lock was held; `reclaim` does not include memcg-only reclaim or kswapd. The oldest active repair
+   and projection owner include their Linux PID, mm ID, stage and elapsed cycles. `projection_lock` still serializes native installs/revokes, and its
+   detach path drains checked installs before revocation. That drain and the native projector/pmap locks can wait for concurrency, not storage:
+   registry allocation and final native vmspace destruction run outside the lock.
 6. **Shared mappings (tier 2).** With the option enabled, order-0 regular-file
    page-cache, readahead and regular shmem/tmpfs/memfd allocations use base
    folios split from aligned order-2 owners.  Every valid member of an empty

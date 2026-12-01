@@ -758,7 +758,6 @@ static unsigned long lkl_kernel_fault_range(struct vm_area_struct *vma, unsigned
 }
 
 #include <linux/proc_fs.h>
-#include <linux/seq_file.h>
 #include <linux/uaccess.h>
 static int lkl_faultaround_show(struct seq_file *m, void *v)
 {
@@ -835,6 +834,8 @@ static int lkl_quartet_show(struct seq_file *m, void *v)
 				   lkl_pq_read(c, 2), lkl_pq_read(c, 3),
 				   lkl_pq_read(c, 4));
 	}
+	lkl_quartet_trace_show(m);
+	lkl_projection_trace_show(m);
 #if defined(LKL_MM_DIAG) && LKL_MM_DIAG
 	{
 		struct lkl_mm_diag_cpu sum = {};
@@ -987,9 +988,9 @@ static int lkl_kernel_project_checked_page(struct mm_struct *mm,
 			if (page)
 				put_page(page);
 #endif
-			mutex_lock(&context->projection_lock);
+			lkl_projection_lock(context, P_FLUSH);
 			lkl_kernel_flush_locked(context);
-			mutex_unlock(&context->projection_lock);
+			lkl_projection_unlock(context);
 			goto stale;
 		}
 		if (!error)
@@ -1006,9 +1007,9 @@ static int lkl_kernel_project_checked_page(struct mm_struct *mm,
 #endif
 #if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
 		if (!error) {
-			mutex_lock(&context->projection_lock);
+			lkl_projection_lock(context, P_AUDIT);
 			lkl_kernel_audit_record_locked(context, op.address, op.length);
-			mutex_unlock(&context->projection_lock);
+			lkl_projection_unlock(context);
 		}
 #endif
 		if (!error) {
@@ -1083,7 +1084,7 @@ retry_after_split:
 #endif
 
 		t_lock0 = lkl_cpu_acct_tsc();
-		mutex_lock(&context->projection_lock);
+		lkl_projection_lock(context, P_INSTALL);
 		t_lock1 = lkl_cpu_acct_tsc();
 		lkl_kernel_flush_locked(context);
 		t_flush = lkl_cpu_acct_tsc();
@@ -1093,12 +1094,12 @@ retry_after_split:
 				break;
 			}
 		if (!target || context->dying) {
-			mutex_unlock(&context->projection_lock);
+			lkl_projection_unlock(context);
 			return -ENODEV;
 		}
 #ifdef CONFIG_LKL_SMP
 		if (context->invalidations) {
-			mutex_unlock(&context->projection_lock);
+			lkl_projection_unlock(context);
 			return -EBUSY;
 		}
 		error = lkl_kernel_lookup_quartet(mm, address, flags,
@@ -1175,7 +1176,7 @@ retry_after_split:
 			if (leaf_fallback) {
 				/* Split outside projection_lock: notifier START must
 				 * synchronously revoke the old leaf before reuse. */
-				mutex_unlock(&context->projection_lock);
+				lkl_projection_unlock(context);
 				error = lkl_kernel_split_map2m(mm, address);
 				if (error == 1)
 					return 0; /* file/shmem: refault into PTE table */
@@ -1184,10 +1185,10 @@ retry_after_split:
 				goto retry_after_split;
 			}
 #endif
-			mutex_unlock(&context->projection_lock);
+			lkl_projection_unlock(context);
 			return error;
 		}
-		mutex_unlock(&context->projection_lock);
+		lkl_projection_unlock(context);
 		if (attempt == 2) {
 			if (last_rehome_eagain)
 				atomic_long_inc(&lkl_kernel_rehome_eagain_exhausted);
@@ -1256,7 +1257,7 @@ static int lkl_kernel_project_page(struct mm_struct *mm, unsigned long address,
 #endif
 
 
-	mutex_lock(&context->projection_lock);
+	lkl_projection_lock(context, P_INSTALL);
 	lkl_kernel_flush_locked(context);
 	list_for_each_entry(projector, &context->projectors, link)
 		if (projector->tgid == task_tgid_nr(current)) {
@@ -1332,7 +1333,7 @@ static int lkl_kernel_project_page(struct mm_struct *mm, unsigned long address,
 		}
 	}
 out:
-	mutex_unlock(&context->projection_lock);
+	lkl_projection_unlock(context);
 	return error;
 }
 

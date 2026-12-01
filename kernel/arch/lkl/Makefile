@@ -166,6 +166,19 @@ arch/lkl/include/generated/uapi/asm/config.h: FORCE
 
 archprepare: arch/lkl/include/generated/uapi/asm/config.h
 
+# External users make native x86-64 calls, not asm-generic LKL calls.
+lkl_x64_syscalls := $(srctree)/arch/x86/entry/syscalls/syscall_64.tbl
+quiet_cmd_lkl_x64_unistd = SYSHDR  $@
+      cmd_lkl_x64_unistd = mkdir -p $(dir $@); \
+	$(CONFIG_SHELL) $(srctree)/scripts/syscallhdr.sh \
+		--abis common,64 --emit-nr --prefix lkl_x64_ $< $@
+
+arch/lkl/include/generated/asm/lkl_x64_unistd.h: $(lkl_x64_syscalls) $(srctree)/scripts/syscallhdr.sh FORCE
+	$(call if_changed,lkl_x64_unistd)
+
+targets += arch/lkl/include/generated/asm/lkl_x64_unistd.h
+archprepare: arch/lkl/include/generated/asm/lkl_x64_unistd.h
+
 all: lkl.o arch/lkl/include/generated/uapi/asm/syscall_defs.h
 
 # The recipe runs on every build because 'vmlinux' is PHONY in the top-level

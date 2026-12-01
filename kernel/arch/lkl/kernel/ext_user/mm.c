@@ -38,6 +38,7 @@
 #include <linux/pgtable.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
+#include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/swap.h>
@@ -87,7 +88,10 @@ struct lkl_kernel_projector {
 struct lkl_ext_mm {
 	struct mutex projection_lock;
 #ifdef CONFIG_LKL_EXT_USER_QUARTET
-	struct mutex quartet_lock;
+	struct lkl_quartet_serial quartet;
+	u64 projection_started, projection_wait;
+	pid_t projection_pid;
+	unsigned int projection_stage;
 #endif
 	struct list_head projectors;
 	struct list_head all_mms;

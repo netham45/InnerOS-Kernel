@@ -13,13 +13,150 @@
 #include <linux/oom.h>
 #include <linux/pagemap.h>
 #include <linux/rmap.h>
+#include <linux/seq_file.h>
+#include <linux/spinlock.h>
 #include <linux/swap.h>
 #include <linux/userfaultfd_k.h>
 
+#include <asm/cpu_acct.h>
+#include <asm/ext_user.h>
 #include <asm/ext_user_mm.h>
 #include <asm/lkl_quartet.h>
 
 #include "internal.h"
+
+enum lkl_quartet_stage {
+	Q_LOCK_WAIT, Q_LOCK_HOLD, Q_SCAN, Q_ALLOC, Q_ANON_VMA, Q_CHARGE,
+	Q_SPLIT, Q_RECOLOUR, Q_COMMIT, Q_CLEANUP, Q_STAGE_COUNT
+};
+
+static const char *const lkl_quartet_stage_names[] = {
+	[Q_LOCK_WAIT] = "lock_wait", [Q_LOCK_HOLD] = "lock_hold",
+	[Q_SCAN] = "scan", [Q_ALLOC] = "alloc", [Q_ANON_VMA] = "anon_vma",
+	[Q_CHARGE] = "charge", [Q_SPLIT] = "split", [Q_RECOLOUR] = "recolour",
+	[Q_COMMIT] = "commit", [Q_CLEANUP] = "cleanup",
+};
+
+static struct lkl_quartet_metric {
+	atomic64_t n, tsc, max, locked_tsc, reclaim, locked_reclaim;
+} quartet_metrics[Q_STAGE_COUNT];
+
+/* The list is for live diagnostics only. Entries are owned by the faulting
+ * thread's stack and cannot leave it until removed under this short lock. */
+static LIST_HEAD(quartet_active);
+static DEFINE_SPINLOCK(quartet_active_lock);
+
+struct lkl_quartet_trace {
+	struct list_head link;
+	struct list_head claim;
+	enum lkl_quartet_stage stage;
+	bool locked;
+	pid_t pid;
+	unsigned long base;
+	u64 mm_id, entered, stamp;
+};
+
+static void quartet_trace_record(enum lkl_quartet_stage stage, u64 tsc, bool locked)
+{
+	struct lkl_quartet_metric *m = &quartet_metrics[stage];
+	s64 max = atomic64_read(&m->max);
+
+	atomic64_inc(&m->n);
+	atomic64_add(tsc, &m->tsc);
+	if (locked)
+		atomic64_add(tsc, &m->locked_tsc);
+	while (tsc > max && !atomic64_try_cmpxchg_relaxed(&m->max, &max, tsc))
+		;
+}
+
+static void quartet_trace_stage(struct lkl_quartet_trace *trace,
+				enum lkl_quartet_stage stage)
+{
+	u64 now = lkl_cpu_acct_tsc();
+
+	quartet_trace_record(trace->stage, now - trace->stamp, trace->locked);
+	trace->stamp = now;
+	WRITE_ONCE(trace->stage, stage);
+}
+
+void lkl_quartet_trace_reclaim(void)
+{
+	struct lkl_quartet_trace *trace = current_thread_info()->quartet_trace;
+	struct lkl_quartet_metric *m;
+
+	if (!trace)
+		return;
+	m = &quartet_metrics[trace->stage];
+	atomic64_inc(&m->reclaim);
+	if (trace->locked)
+		atomic64_inc(&m->locked_reclaim);
+}
+
+/* A claim excludes only another repair of the same granule, never ordinary
+ * faults, reclaim or a different granule in this mm. Conflicts use the
+ * native fault's existing unlocked -EAGAIN retry. */
+static bool quartet_claim(struct lkl_quartet_serial *serial,
+			  struct lkl_quartet_trace *trace, bool add)
+{
+	struct lkl_quartet_trace *entry;
+	bool ok = true;
+	u64 start = lkl_cpu_acct_tsc(), acquired, held;
+
+	spin_lock(&serial->lock);
+	acquired = lkl_cpu_acct_tsc();
+	WRITE_ONCE(trace->locked, true);
+	if (add) {
+		list_for_each_entry(entry, &serial->claims, claim) {
+			if (entry->base == trace->base) {
+				ok = false;
+				break;
+			}
+		}
+		if (ok)
+			list_add(&trace->claim, &serial->claims);
+	} else {
+		list_del(&trace->claim);
+	}
+	held = lkl_cpu_acct_tsc() - acquired;
+	WRITE_ONCE(trace->locked, false);
+	spin_unlock(&serial->lock);
+
+	quartet_trace_record(Q_LOCK_WAIT, acquired - start, false);
+	quartet_trace_record(Q_LOCK_HOLD, held, true);
+	return ok;
+}
+
+void lkl_quartet_trace_show(struct seq_file *m)
+{
+	struct lkl_quartet_trace oldest = {};
+	struct lkl_quartet_trace *trace;
+	unsigned int i;
+
+	for (i = 0; i < Q_STAGE_COUNT; i++) {
+		struct lkl_quartet_metric *s = &quartet_metrics[i];
+
+		seq_printf(m, "qstage_%s n=%lld tsc=%lld max=%lld locked=%lld reclaim=%lld locked_reclaim=%lld\n",
+			   lkl_quartet_stage_names[i], atomic64_read(&s->n),
+			   atomic64_read(&s->tsc), atomic64_read(&s->max),
+			   atomic64_read(&s->locked_tsc), atomic64_read(&s->reclaim),
+			   atomic64_read(&s->locked_reclaim));
+	}
+	spin_lock(&quartet_active_lock);
+	trace = list_first_entry_or_null(&quartet_active, struct lkl_quartet_trace, link);
+	if (trace) {
+		oldest.pid = trace->pid;
+		oldest.mm_id = trace->mm_id;
+		oldest.base = trace->base;
+		oldest.entered = trace->entered;
+		oldest.stage = READ_ONCE(trace->stage);
+		oldest.locked = READ_ONCE(trace->locked);
+	}
+	spin_unlock(&quartet_active_lock);
+	if (oldest.pid)
+		seq_printf(m, "qstage_active stage=%s pid=%d mm=%llu va=%lx age_tsc=%llu locked=%u\n",
+			   lkl_quartet_stage_names[oldest.stage], oldest.pid, oldest.mm_id,
+			   oldest.base, lkl_cpu_acct_tsc() - oldest.entered, oldest.locked);
+}
 
 static atomic_long_t lkl_quartet_async_eagain;
 static atomic_long_t lkl_quartet_shared_unaligned;
@@ -335,10 +472,13 @@ static void lkl_quartet_recolour_put(struct folio *dst, unsigned long private)
  * caller into the same block) keep their block pages.  A granule may mix both: a MAP_SHARED file mapping ends inside a granule whose other slots belong to
  * an anonymous neighbour (P3-9: a 2-page file mapping next to an anonymous page).  Moved slots are left with moved = true, present = false.
  */
-static int lkl_quartet_recolour_shared(struct lkl_quartet_slot *slots,
-	struct page **blockp)
+static int lkl_quartet_recolour_shared(struct mm_struct *mm, unsigned long base,
+	struct lkl_quartet_slot *slots, struct page **blockp, struct lkl_quartet_trace *trace)
 {
 	struct lkl_quartet_recolour rc = {};
+	pmd_t *pmd;
+	pte_t *ptep;
+	spinlock_t *ptl;
 	LIST_HEAD(list);
 	unsigned int i, succeeded = 0, moved = 0;
 	int error = 0;
@@ -369,9 +509,33 @@ static int lkl_quartet_recolour_shared(struct lkl_quartet_slot *slots,
 			return -EAGAIN;
 		}
 	}
+	quartet_trace_stage(trace, Q_ALLOC);
 	rc.block = lkl_quartet_cache_alloc(GFP_HIGHUSER_MOVABLE);
+	quartet_trace_stage(trace, Q_RECOLOUR);
 	if (!rc.block)
 		return -ENOMEM;
+
+	/* Allocation can reclaim this mm's mappings. Do not migrate a source
+	 * picked by an obsolete PTE scan. Linux's migration still validates
+	 * folios and mappings independently after the PTL is dropped. */
+	error = -EAGAIN;
+	if (lkl_quartet_get_pmd(mm, base, &pmd))
+		goto free_unused;
+#ifdef CONFIG_LKL_EXT_USER_THP
+	if (pmd_leaf(pmdp_get_lockless(pmd)))
+		goto free_unused;
+#endif
+	ptep = pte_offset_map_lock(mm, pmd, base, &ptl);
+	if (!ptep)
+		goto free_unused;
+	for (i = 0; i < LKL_QUARTET_PAGES; i++)
+		if (!pte_same(ptep_get(ptep + i), slots[i].old_pte))
+			break;
+	pte_unmap_unlock(ptep, ptl);
+	if (i != LKL_QUARTET_PAGES)
+		goto free_unused;
+	error = 0;
+
 	lru_add_drain();			/* a freshly added cache page may still sit in this CPU's LRU batch: folio_isolate_lru would refuse it */
 
 	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
@@ -404,6 +568,7 @@ static int lkl_quartet_recolour_shared(struct lkl_quartet_slot *slots,
 	}
 	if (!list_empty(&list))
 		putback_movable_pages(&list);
+free_unused:
 	if (error == -EAGAIN)
 		atomic_long_inc(&lkl_quartet_async_eagain);
 	if (error) {
@@ -433,8 +598,8 @@ static int lkl_quartet_recolour_shared(struct lkl_quartet_slot *slots,
  * A split PMD can still reference one large shmem or file-cache folio from
  * its PTEs.  If other mappings now occupy the same native granule, split
  * that folio before migrating its shared base pages into a quartet.
- * Caller holds mmap_lock for read and quartet_lock, but neither a PTL nor
- * projection_lock.
+ * Caller holds mmap_lock for read and a logical granule claim, but no
+ * quartet lock, projection_lock or PTL.
  *
  * Return 1 to rescan (all scan references were dropped), 0 if no large
  * shared folio exists, -EAGAIN for a locked/writeback folio or a transient
@@ -502,6 +667,9 @@ int lkl_quartet_rehome(struct mm_struct *mm, unsigned long address)
 	struct lkl_quartet_slot slots[LKL_QUARTET_PAGES] = {};
 	unsigned long base = ALIGN_DOWN(address, LKL_QUARTET_SIZE);
 	struct mmu_notifier_range range;
+	struct lkl_quartet_trace trace = { .base = base };
+	struct lkl_quartet_trace *prior_trace;
+	struct lkl_quartet_serial *serial;
 	struct page *block = NULL;
 	pmd_t *pmd;
 	pte_t *ptep;
@@ -513,7 +681,22 @@ int lkl_quartet_rehome(struct mm_struct *mm, unsigned long address)
 
 	if (!lkl_ext_user_mm_managed(mm))
 		return -EINVAL;
-	lkl_ext_user_quartet_lock(mm);
+	trace.pid = task_pid_nr(current);
+	trace.mm_id = lkl_ext_user_mm_identity_cpu_held(mm);
+	trace.entered = trace.stamp = lkl_cpu_acct_tsc();
+	trace.stage = Q_LOCK_WAIT;
+	spin_lock(&quartet_active_lock);
+	list_add_tail(&trace.link, &quartet_active);
+	spin_unlock(&quartet_active_lock);
+	prior_trace = current_thread_info()->quartet_trace;
+	current_thread_info()->quartet_trace = &trace;
+	serial = lkl_ext_user_quartet_serial(mm);
+	if (!quartet_claim(serial, &trace, true)) {
+		error = -EAGAIN;
+		goto out_trace;
+	}
+	trace.stamp = lkl_cpu_acct_tsc();
+	WRITE_ONCE(trace.stage, Q_SCAN);
 #ifdef CONFIG_LKL_EXT_USER_THP
 rescan:
 	;
@@ -597,11 +780,13 @@ rescan:
 	}
 #ifdef CONFIG_LKL_EXT_USER_THP
 	if (shared) {
+		quartet_trace_stage(&trace, Q_SPLIT);
 		error = lkl_quartet_split_large_shared(slots);
 		if (error < 0)
 			goto out_unlock;
 		if (error) {
 			memset(slots, 0, sizeof(slots));
+			quartet_trace_stage(&trace, Q_SCAN);
 			owner = 0;
 			present = 0;
 			direct = true;
@@ -610,10 +795,20 @@ rescan:
 		}
 	}
 #endif
+	quartet_trace_stage(&trace, Q_ANON_VMA);
+	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
+		if (slots[i].present && !slots[i].shared &&
+		    anon_vma_prepare(slots[i].vma)) {
+			error = -ENOMEM;
+			goto release_sources;
+		}
+	}
+
 	if (shared) {
 		unsigned int rest = 0;
 
-		error = lkl_quartet_recolour_shared(slots, &block);
+		quartet_trace_stage(&trace, Q_RECOLOUR);
+		error = lkl_quartet_recolour_shared(mm, base, slots, &block, &trace);
 		if (error) {
 			if (error == -EOPNOTSUPP)
 				atomic_long_inc(&lkl_quartet_shared_mixed);
@@ -629,13 +824,8 @@ rescan:
 		}
 	}
 
-	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
-		if (slots[i].present && anon_vma_prepare(slots[i].vma)) {
-			error = -ENOMEM;
-			goto release_sources;
-		}
-	}
 	if (!block) {
+		quartet_trace_stage(&trace, Q_ALLOC);
 		block = alloc_pages(GFP_HIGHUSER_MOVABLE, LKL_QUARTET_ORDER);
 		if (!block) {
 			error = -ENOMEM;
@@ -643,12 +833,14 @@ rescan:
 		}
 		split_page(block, LKL_QUARTET_ORDER);
 	}
+	quartet_trace_stage(&trace, Q_CHARGE);
+	/* Own every unused destination before the first charge can fail. */
+	for (i = 0; i < LKL_QUARTET_PAGES; i++)
+		if (!slots[i].moved)
+			slots[i].new_page = block + i;
 	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
 		struct folio *folio;
 
-		if (slots[i].moved)		/* its page was migrated into the block and is owned by the page cache */
-			continue;
-		slots[i].new_page = block + i;
 		if (!slots[i].present)
 			continue;
 		folio = page_folio(slots[i].new_page);
@@ -660,6 +852,7 @@ rescan:
 		folio_throttle_swaprate(folio, GFP_HIGHUSER_MOVABLE);
 	}
 
+	quartet_trace_stage(&trace, Q_COMMIT);
 	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, mm, base,
 		base + LKL_QUARTET_SIZE);
 	mmu_notifier_invalidate_range_start(&range);
@@ -762,6 +955,7 @@ release_new:
 		if (slots[i].new_page && !slots[i].installed)
 			put_page(slots[i].new_page);
 release_sources:
+	quartet_trace_stage(&trace, Q_CLEANUP);
 	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
 		if (!slots[i].old_page)
 			continue;
@@ -774,7 +968,13 @@ release_sources:
 out_unlock:
 	if (invalidating)
 		mmu_notifier_invalidate_range_end(&range);
-	lkl_ext_user_quartet_unlock(mm);
+	quartet_trace_record(trace.stage, lkl_cpu_acct_tsc() - trace.stamp, trace.locked);
+	quartet_claim(serial, &trace, false);
+out_trace:
+	current_thread_info()->quartet_trace = prior_trace;
+	spin_lock(&quartet_active_lock);
+	list_del(&trace.link);
+	spin_unlock(&quartet_active_lock);
 	return error;
 
 scan_fail:

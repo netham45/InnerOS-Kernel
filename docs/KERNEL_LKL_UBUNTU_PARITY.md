@@ -163,7 +163,7 @@ After the container/boot-critical datapaths, qualify these as grouped protocols 
 | HugeTLB/hugepage cgroups (`HUGETLBFS`, `HUGETLB_PAGE`, `CGROUP_HUGETLB`) and DAX | Huge-page allocation, mapping/demotion/accounting with LKL4KiB versus native16KiB granularity; DAX additionally needs a real safe device-memory backend and PTE-devmap/hotplug prerequisites. No direct host physical mappings. | HostOps + Contract (mm) |
 | perf software events and cgroup perf (`PERF_EVENTS`, `HAVE_PERF_EVENTS`, `CGROUP_PERF`) | Architecture event/scheduling/clock hooks covering native user execution, not only time spent holding the Linux lease. Hardware PMU access needs a separate mediated backend. | CoreSkeleton + HostOps |
 | BPF JIT, BPF events/LSM and tracing probes (`BPF_JIT*`, `BPF_EVENTS`, `BPF_LSM`, KPROBES/UPROBES and events) | Appropriate LKL architecture code generation/trampolines/register access and safe executable-memory lifecycle; preserve the existing interpreter and verifier. UP-only/no-UPROBES is a current architecture restriction, not proof these APIs are unnecessary. | CoreSkeleton + Contract, HostOps for executable memory |
-| Function/syscall/user/synthetic/histogram tracing (`FTRACE*`, `USER_EVENTS`, `SYNTH_EVENTS`, `HIST_TRIGGERS`) | TRACE_IRQFLAGS/register/return-site and NMI-safe atomic prerequisites; tracefs consumer ABI, overflow and native-user event coverage. LKL's existing TRACING and core trace producer are not equivalent to all Linux ftrace APIs. | CoreSkeleton + Contract |
+| Function/user/synthetic/histogram tracing (`FUNCTION_TRACER`, `USER_EVENTS`, `SYNTH_EVENTS`, `HIST_TRIGGERS`) | Architecture register/return-site and NMI-safe atomic prerequisites; tracefs consumer ABI, overflow and native-user event coverage. | CoreSkeleton + Contract |
 | Syscall/path audit (`AUDITSYSCALL`, `HAVE_ARCH_AUDITSYSCALL`) | Complete x86-64 audit classification/context hooks and correct fast-path refusal when audit applies. AUDIT alone and compiled-out entry calls are insufficient. | Contract + CoreSkeleton |
 | BTF (`DEBUG_INFO_BTF`) | Install/record compatible pahole, generate and retain matching BTF through the lkl.o/PIC-blob build, and prove `/sys/kernel/btf/vmlinux` describes this image. Current PAHOLE_VERSION0 is a build prerequisite gap, not missing CPU hardware. | BlobBuild |
 | Utilization clamps (`UCLAMP_TASK`, `UCLAMP_TASK_GROUP`) | Resolve schedutil/cpufreq dependencies and define enforcement for native user execution; test attributes and cgroup/sysctl behavior, not empty controls. | CoreSkeleton + HostOps |
@@ -178,6 +178,49 @@ After the container/boot-critical datapaths, qualify these as grouped protocols 
 | Guest-only virtual firmware/topology/PMU interfaces | Define a guest backend and authority model before exposing firmware variables, multiple NUMA/CPU nodes or counters; never proxy raw host resources by accident. | HostOps + CoreSkeleton |
 
 Any A guest failure exposing these mechanisms is moved into this table with the exact failing artifact and its owner before the batch is declared complete.
+
+### Syscall tracing
+
+The PS5 and FreeBSD cores provide `events/syscalls` and `events/raw_syscalls`
+under tracefs. Named events use the external x86-64 syscall table, not the
+LKL host-call ABI. Use raw events for IA32, whose syscall numbers and argument
+registers differ. With no subscribers, external-user syscalls only test the
+syscall-work bit; lease-free vector fast paths already test the same bit and
+fall back to the normal entry while syscall tracing is active.
+
+For example, as guest root in `/sys/kernel/tracing`:
+
+```sh
+echo 'ret == -11' > events/syscalls/sys_exit_futex/filter
+echo 1 > events/syscalls/sys_exit_futex/enable
+# Run the workload, then read trace or trace_pipe.
+```
+
+The pinned Linux tree has no separate `events/futex` tracepoint group. Use
+`sys_enter_futex` and `sys_exit_futex` for operation and return-value filters.
+
+Kprobes and uprobes remain off. On PS5 the 16 MiB SMP code region is mapped
+RX without a writable text alias, and the core's `pcb_onfault` recovery does
+not receive supervisor breakpoints. Neither patching RX text nor routing a
+breakpoint through the guest's user signal hook would work.
+
+FreeBSD's executable loader allocation is writable, but that is only the
+text-patching half of kprobes. The native DTrace `dtrace_invop` dispatcher
+walks its subscriber list without locking; `dtrace_invop_remove` frees the
+unlinked entry immediately. An unloadable loader cannot safely unregister
+that callback while another CPU could be handling a host DTrace breakpoint.
+See FreeBSD 14.4's [invop implementation][freebsd-invop].
+
+One FreeBSD option is an aligned, compiler-reserved function-entry slot and
+an atomic text patch to call an LKL register-saving trampoline. It would
+support entry probes without a native exception hook, but not arbitrary
+instruction offsets or return probes. It would still need a writable alias,
+instruction-cache synchronization and safe reset/teardown; that does not
+solve PS5's RX-only placement. Uprobes need native-user breakpoint routing
+and instruction displacement, separate from kernel probes. These tracefs
+events do not require `PERF_EVENTS` or expose host PMU access.
+
+[freebsd-invop]: https://github.com/freebsd/freebsd-src/blob/releng/14.4/sys/cddl/dev/dtrace/amd64/dtrace_subr.c#L65-L122
 
 ## C: current architectural/isolation decisions, not blanket exclusions
 

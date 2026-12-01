@@ -4,9 +4,45 @@
 
 #include <linux/err.h>
 #include <linux/sched.h>
+#include <linux/string.h>
 #include <uapi/linux/audit.h>
 #include <asm/external_tasks.h>
 #include <asm/ptrace.h>
+#include <asm/lkl_x64_unistd.h>
+
+typedef long (*lkl_x64_syscall_fn)(unsigned long, unsigned long,
+				  unsigned long, unsigned long,
+				  unsigned long, unsigned long);
+
+#ifdef CONFIG_FTRACE_SYSCALLS
+#define NR_syscalls __NR_lkl_x64_syscalls
+extern const lkl_x64_syscall_fn sys_call_table[NR_syscalls];
+
+#define ARCH_HAS_SYSCALL_MATCH_SYM_NAME
+static inline bool arch_syscall_match_sym_name(const char *sym, const char *name)
+{
+	/* Kallsyms can choose the alias or the implementation at the same PC. */
+	if (!strncmp(sym, "__se_", 5))
+		sym += 5;
+	else if (!strncmp(sym, "lkl_x64_", 8))
+		return !strcmp(sym + 8, name + 4);
+	else if (!strncmp(sym, "lkl_sys_", 8))
+		sym += 4;
+	return !strcmp(sym, name);
+}
+
+/*
+ * A named event's number and argument metadata describe x86-64 only.
+ * The raw events retain the numeric syscall and the actual ABI arguments.
+ */
+#ifdef CONFIG_COMPAT
+#define ARCH_TRACE_IGNORE_COMPAT_SYSCALLS
+static inline bool arch_trace_is_compat_syscall(struct pt_regs *regs)
+{
+	return current->thread.ia32_syscall;
+}
+#endif
+#endif
 
 static inline bool lkl_regs_are_external_user(struct task_struct *task,
 					       struct pt_regs *regs)

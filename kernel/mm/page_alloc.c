@@ -57,6 +57,9 @@
 #include <linux/pgalloc_tag.h>
 #include <asm/div64.h>
 #include <asm/cpu_acct.h>
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+#include <asm/lkl_quartet.h>
+#endif
 #include "internal.h"
 #include "shuffle.h"
 #include "page_reporting.h"
@@ -3925,6 +3928,9 @@ __perform_reclaim(gfp_t gfp_mask, unsigned int order,
 	cpuset_memory_pressure_bump();
 	fs_reclaim_acquire(gfp_mask);
 	noreclaim_flag = memalloc_noreclaim_save();
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+	lkl_quartet_trace_reclaim();
+#endif
 
 	progress = try_to_free_pages(ac->zonelist, order, gfp_mask,
 								ac->nodemask);

@@ -74,6 +74,8 @@ The attempt is inside the same `inflight` / `lkl_vec_fast_quiesce` protocol as t
 
 Host tests: `tests/core_vec_fast_glue_host.c` (the table's gates, op filter incl. every other op and syscall number, counters, quiesce; mutation-checked by `tests/core_vec_fast_glue_mutation.py`), the TSO model and the stress above.  Console: `ps5: fastfx attempts= hits= bitset_hits= refused= nonempty= policy= acct= args=` (cumulative) and `ps5: fx wake ... w0=` / `row202 avg_lease_wait_us` (before/after).  Expected: `hits` ~ the woke-nobody wakes (minus nonempty), the lease acquisition rate falls by the hit count, `row202` average lease wait falls.
 
+`errno-matrix` in `tests/futex_fast_smp_guest.c` compares every futex command and both flag bits for x86-64, compat time32 and compat time64, plus timed waits, PI, requeue and wake-op errors; `waitv-robust` covers futex_waitv and robust-list errors. On the bcb773e535 eight-CPU VM, both fast-default and `--no-fastfutex` returned the native Linux 7.0.14 digest `89db65933038d4ff` and passed the robust-list cases. The native syscall boundary logs at most 16 `core: futex unexpected` lines for the glibc condvar opcode 0x189, including the Linux result, native action, final errno, operation and flags; a mismatched Linux result versus final errno distinguishes a front-door failure from a kernel syscall result.
+
 ## Open risks
 
 * The overlay copies of `futex.h` and `core.c` follow the pinned upstream LKL commit (`sources.lock.json`); a kernel pin bump must re-copy them (two small hunks, both under `CONFIG_LKL`).

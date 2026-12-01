@@ -471,9 +471,9 @@ int lkl_dev_init(const struct lkl_kimports *ki, const struct lkl_kabi *kb, struc
 }
 void lkl_dev_fini(void) { T("dfini"); }
 void lkl_dev_stats(struct lkl_dev_stats *o) { memset(o, 0, sizeof(*o)); o->nirq_src = m_nirq; }
-int lkl_dev_blk_add_file(void *btd, const struct lkl_boot_disk *d, int *id)
+int lkl_dev_blk_add_file(void *btd, const struct lkl_boot_disk *d, lkl_u32 nqueues, int *id)
 {
-    (void)btd;
+    (void)btd; (void)nqueues;
     T("dadd");
     if (m_add_err) return m_add_err;
     m_disks[m_ndisks_added] = *d;

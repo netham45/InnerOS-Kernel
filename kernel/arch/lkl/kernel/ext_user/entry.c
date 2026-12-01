@@ -17,7 +17,9 @@
 #include <linux/spinlock.h>
 #include <linux/uaccess.h>
 #include <linux/workqueue.h>
+#define CREATE_TRACE_POINTS
 #include <trace/events/syscalls.h>
+#undef CREATE_TRACE_POINTS
 
 #include <asm/cpu.h>
 #include <asm/vcpu.h>
@@ -124,7 +126,6 @@ int lkl_ext_user_entry_diag_snapshot(u64 *out)
 	return 0;
 }
 
-#define LKL_X64_NR_SYSCALLS 463U
 #define LKL_X64_NR_MMAP 9U
 #define LKL_X64_NR_MUNMAP 11U
 #define LKL_X64_NR_MREMAP 25U
@@ -161,9 +162,6 @@ struct lkl_x64_xsave_header {
 	u64 xcomp_bv;
 	u64 reserved[6];
 };
-
-typedef long (*lkl_x64_syscall_fn)(unsigned long, unsigned long,
-	unsigned long, unsigned long, unsigned long, unsigned long);
 
 static long lkl_x64_unsupported(unsigned long a0, unsigned long a1,
 	unsigned long a2, unsigned long a3, unsigned long a4, unsigned long a5)
@@ -228,7 +226,19 @@ static long lkl_x64_alarm(unsigned long seconds, unsigned long a1,
 	return lkl_task_alarm((unsigned int)seconds);
 }
 
-/* Architecture-only x86 calls have no meaningful LKL/FreeBSD operation. */
+/* The x86-only entry points have no generic SYSCALL_DEFINE metadata. */
+SYSCALL_METADATA(_mmap, 6, unsigned long, addr, unsigned long, len,
+		 unsigned long, prot, unsigned long, flags, unsigned long, fd,
+		 unsigned long, off);
+SYSCALL_METADATA(_arch_prctl, 2, int, option, unsigned long, arg2);
+SYSCALL_METADATA(_rt_sigreturn, 0);
+SYSCALL_METADATA(_modify_ldt, 3, int, func, void __user *, ptr,
+		 unsigned long, bytecount);
+SYSCALL_METADATA(_iopl, 1, unsigned int, level);
+SYSCALL_METADATA(_ioperm, 3, unsigned long, from, unsigned long, num,
+		 int, turn_on);
+
+/* Architecture-only x86 calls use LKL's native-user implementations. */
 #define sys_modify_ldt lkl_x64_modify_ldt
 #define sys_iopl lkl_x64_iopl
 #define sys_ioperm lkl_x64_ioperm
@@ -248,8 +258,8 @@ static long lkl_x64_alarm(unsigned long seconds, unsigned long a1,
 #define __SYSCALL_NORETURN(nr, symbol) __SYSCALL(nr, symbol)
 #define __SYSCALL_WITH_COMPAT(nr, symbol, compat) __SYSCALL(nr, symbol)
 #define __SYSCALL_COMPAT_NORETURN(nr, symbol, compat) __SYSCALL(nr, symbol)
-static lkl_x64_syscall_fn const lkl_x64_sys_call_table[LKL_X64_NR_SYSCALLS] = {
-	[0 ... LKL_X64_NR_SYSCALLS - 1] = lkl_x64_unsupported,
+const lkl_x64_syscall_fn sys_call_table[__NR_lkl_x64_syscalls] = {
+	[0 ... __NR_lkl_x64_syscalls - 1] = lkl_x64_unsupported,
 #include "syscall_table.h"
 };
 #undef __SYSCALL
@@ -668,7 +678,7 @@ static long lkl_ext_ptrace_seccomp_audit_enter(struct pt_regs *regs)
 		return -1;
 	nr = syscall_get_nr(current, regs);
 #ifdef CONFIG_HAVE_SYSCALL_TRACEPOINTS
-	if (test_thread_flag(TIF_SYSCALL_TRACEPOINT)) {
+	if (unlikely(test_syscall_work(SYSCALL_TRACEPOINT))) {
 		trace_sys_enter(regs, nr);
 		nr = syscall_get_nr(current, regs);
 	}
@@ -684,7 +694,7 @@ static void lkl_ext_ptrace_audit_exit(struct pt_regs *regs)
 {
 	audit_syscall_exit(regs);
 #ifdef CONFIG_HAVE_SYSCALL_TRACEPOINTS
-	if (test_thread_flag(TIF_SYSCALL_TRACEPOINT))
+	if (unlikely(test_syscall_work(SYSCALL_TRACEPOINT)))
 		trace_sys_exit(regs, syscall_get_return_value(current, regs));
 #endif
 	if (test_thread_flag(TIF_SYSCALL_TRACE))
@@ -857,9 +867,9 @@ static long lkl_ext_invoke(struct pt_regs *regs, unsigned long nr)
 	if (current->thread.ia32_syscall)
 		return lkl_ia32_invoke(regs, nr);
 #endif
-	if (nr >= ARRAY_SIZE(lkl_x64_sys_call_table))
+	if (nr >= ARRAY_SIZE(sys_call_table))
 		return -ENOSYS;
-	handler = lkl_x64_sys_call_table[nr];
+	handler = sys_call_table[nr];
 	if (unlikely(READ_ONCE(futex_acct_on)) && (group = lkl_futex_group(nr, regs, &op)) >= 0) {
 		t0 = lkl_cpu_acct_tsc();
 		r = handler(regs->di, regs->si, regs->dx, regs->r10, regs->r8, regs->r9);
@@ -883,9 +893,9 @@ bool lkl_ext_ident_compute(u32 *v)
 		unsigned int nr = lkl_ident_nr(i);
 		long r;
 
-		if (nr >= ARRAY_SIZE(lkl_x64_sys_call_table))
+		if (nr >= ARRAY_SIZE(sys_call_table))
 			return false;
-		r = lkl_x64_sys_call_table[nr](0, 0, 0, 0, 0, 0);
+		r = sys_call_table[nr](0, 0, 0, 0, 0, 0);
 		if (r < 0 || r > (long)U32_MAX)
 			return false;
 		v[i] = (u32)r;

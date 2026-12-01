@@ -272,6 +272,7 @@ static _Atomic long g_event_seq; static long g_ev_write_start[8], g_ev_write_end
 static _Atomic int g_ev_n_write, g_ev_n_fsync;
 static _Atomic int g_write_delay_us;
 static _Atomic int g_write_delay_all_us;                /* every write sleeps this long (concurrency tests) */
+static _Atomic long g_write_gate_off;                    /* hold a host write at this byte offset until released */
 static _Atomic int g_log_events;
 static pthread_mutex_t g_inj_m = PTHREAD_MUTEX_INITIALIZER;
 
@@ -314,6 +315,9 @@ static int mock_io(void *td, int fd, struct mock_uio *u, off_t off, int is_write
         if (n < 8) g_ev_write_start[n] = evstart;
     }
     if (is_write) { int d = atomic_exchange(&g_write_delay_us, 0); if (d) usleep(d); d = atomic_load(&g_write_delay_all_us); if (d) usleep(d); }
+    if (is_write)
+        for (int i = 0; i < 3000 && atomic_load(&g_write_gate_off) == off; i++)
+            usleep(1000);
     budget = atomic_load(&g_max_chunk) ? (size_t)atomic_load(&g_max_chunk) : (size_t)-1;
     if (budget > (size_t)u->uio_resid) budget = (size_t)u->uio_resid;
     while (budget > 0 && u->uio_iovcnt > 0) {
@@ -527,7 +531,7 @@ static int drv_wait_used(struct drv *d, int qi, int count, int timeout_ms)
 }
 
 struct blkreq { struct { uint32_t type, prio; uint64_t sector; } *hdr; uint8_t *status; };
-static struct blkreq blk_submit(struct drv *d, uint32_t type, uint64_t sector, int ndata, void **data, uint32_t *dlen, int dev_writes_data)
+static struct blkreq blk_submit_q(struct drv *d, int q, uint32_t type, uint64_t sector, int ndata, void **data, uint32_t *dlen, int dev_writes_data)
 {
     struct blkreq r;
     void *buf[18]; uint32_t len[18]; unsigned wr = 0; int n = 0;
@@ -536,8 +540,13 @@ static struct blkreq blk_submit(struct drv *d, uint32_t type, uint64_t sector, i
     buf[n] = r.hdr; len[n] = 16; n++;
     for (int i = 0; i < ndata; i++) { buf[n] = data[i]; len[n] = dlen[i]; if (dev_writes_data) wr |= 1u << n; n++; }
     buf[n] = r.status; len[n] = 1; wr |= 1u << n; n++;
-    drv_submit(d, 0, n, buf, len, wr);
+    drv_submit(d, q, n, buf, len, wr);
     return r;
+}
+
+static struct blkreq blk_submit(struct drv *d, uint32_t type, uint64_t sector, int ndata, void **data, uint32_t *dlen, int dev_writes_data)
+{
+    return blk_submit_q(d, 0, type, sector, ndata, data, dlen, dev_writes_data);
 }
 
 /* ---- test fixture ------------------------------------------------------------------------ */
@@ -552,6 +561,7 @@ static void reset_mocks(void)
     atomic_store(&g_max_chunk, 0); atomic_store(&g_read_calls, 0); atomic_store(&g_write_calls, 0); atomic_store(&g_fsync_calls, 0);
     atomic_store(&g_fdrop_count, 0); atomic_store(&g_close_count, 0); atomic_store(&g_close_in_worker, 0); atomic_store(&g_close_wrong_td, 0); atomic_store(&g_install_wrong_td, 0); atomic_store(&g_finstall_count, 0);
     atomic_store(&g_bad_td, 0); atomic_store(&g_segflg_bad, 0); atomic_store(&g_write_delay_us, 0); atomic_store(&g_log_events, 0);
+    atomic_store(&g_write_gate_off, -1);
     atomic_store(&g_event_seq, 0); atomic_store(&g_ev_n_write, 0); atomic_store(&g_ev_n_fsync, 0); atomic_store(&g_trigger_count, 0);
     g_fget_err = g_finstall_err = 0; g_fail_thread_create = 0;
     memset(g_kproc_table, 0, sizeof(g_kproc_table));
@@ -571,7 +581,7 @@ static void fresh_backing(size_t bytes)
     g_files[3].real_fd = g_backing_fd; g_files[3].refs = 1;
 }
 
-static int begin(lkl_u32 flags, size_t backing_bytes, struct drv *d)
+static int begin_queues(lkl_u32 flags, size_t backing_bytes, struct drv *d, int queues)
 {
     int id = -1, err;
     struct lkl_boot_disk disk = { .fd = 3, .flags = flags, .size = (uint64_t)CAP_SECTORS * 512 };
@@ -581,12 +591,17 @@ static int begin(lkl_u32 flags, size_t backing_bytes, struct drv *d)
     g_ops.mem_alloc = mock_mem_alloc;
     err = lkl_dev_init(&g_ki, &g_kabi, &g_ops);
     CHECK_EQ(err, 0);
-    err = lkl_dev_blk_add_file(&g_main_td, &disk, &id);
+    err = lkl_dev_blk_add_file(&g_main_td, &disk, (lkl_u32)queues, &id);
     CHECK_EQ(err, 0);
     if (err) return err;
-    drv_probe(d, 0, 1, 32);
+    drv_probe(d, 0, queues, 1024);
     g_booted = 1;
     return 0;
+}
+
+static int begin(lkl_u32 flags, size_t backing_bytes, struct drv *d)
+{
+    return begin_queues(flags, backing_bytes, d, 1);
 }
 
 static void end(void)
@@ -628,8 +643,12 @@ static void t_negotiate_and_config(void)
     uint64_t cap = 0;
     CHECK_EQ(lkl_dev_iomem_access((void *)(d.base + 0x100), &cap, 8, 0), 0);
     CHECK_EQ(cap, CAP_SECTORS);
+    CHECK_EQ(mmio_r(&d, 0x034), 1024);
+    CHECK_EQ(mmio_r(&d, 0x10c), 254);
     uint64_t f = 0;
     mmio_w(&d, 0x014, 0); f |= mmio_r(&d, 0x010);
+    CHECK(f & (1u << 2));                                   /* SEG_MAX offered */
+    CHECK(f & (1u << 28));                                  /* INDIRECT_DESC offered */
     CHECK(f & (1u << 9));                                   /* FLUSH offered */
     CHECK(!(f & (1u << 5)));                                /* RO not offered */
     struct lkl_dev_stats st; lkl_dev_stats(&st);
@@ -642,6 +661,172 @@ static void t_negotiate_and_config(void)
     CHECK_EQ(g_close_wrong_td, 0);                          /* ... with a thread of the owning kproc, never the caller's */
     CHECK_EQ(g_bad_td, 0);
 }
+
+static void t_queue_depth(void)
+{
+    struct drv d;
+    struct blkreq reqs[32];
+    void *buffers[32];
+    uint32_t bytes = 4096;
+
+    CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
+    for (unsigned i = 0; i < 32; i++) {
+        buffers[i] = arena_alloc(bytes);
+        reqs[i] = blk_submit(&d, 0, 8 * i, 1, &buffers[i], &bytes, 1);
+    }
+    drv_notify(&d, 0);
+    CHECK(drv_wait_used(&d, 0, 32, 5000));
+    for (unsigned i = 0; i < 32; i++) {
+        CHECK_EQ(*reqs[i].status, 0);
+        CHECK_EQ(((uint8_t *)buffers[i])[511], pat((size_t)i * bytes + 511));
+    }
+    CHECK_EQ(g_read_calls, 32);
+    end();
+}
+
+static void t_block_event_idx(void)
+{
+    struct drv d;
+    struct blkreq reqs[3];
+    uint32_t bytes = 512;
+
+    CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
+    __atomic_store_n(&d.q[0].avail->ring[d.q[0].num], 2, __ATOMIC_RELEASE);
+    for (int i = 0; i < 3; i++) {
+        void *buffer = arena_alloc(bytes);
+
+        reqs[i] = blk_submit(&d, 0, i, 1, &buffer, &bytes, 1);
+        drv_notify(&d, 0);
+        CHECK(drv_wait_used(&d, 0, i + 1, 5000));
+        CHECK_EQ(*reqs[i].status, 0);
+        if (i < 2)
+            CHECK_EQ(mmio_r(&d, 0x060), 0);
+    }
+    CHECK(wait_triggers(1));
+    CHECK_EQ(atomic_load(&g_trigger_count), 1);
+    CHECK_EQ(mmio_r(&d, 0x060), 1);
+    end();
+}
+
+static struct blkreq submit_wide(struct drv *d, void *data, int read, int indirect)
+{
+    enum { SEGMENTS = 254, CHAIN = SEGMENTS + 2, UNIT = 4096 };
+    struct blkreq r;
+    const unsigned mask = d->q[0].num - 1;
+    const unsigned head = d->q[0].next_desc & mask;
+    struct vdesc *table = indirect ? arena_alloc(CHAIN * sizeof(*table)) : d->q[0].desc;
+    const unsigned start = indirect ? 0 : head;
+    const unsigned chain_mask = indirect ? CHAIN - 1 : mask;
+
+    r.hdr = arena_alloc(sizeof(*r.hdr));
+    r.status = arena_alloc(1);
+    r.hdr->type = read ? 0 : 1;
+    r.hdr->prio = 0;
+    r.hdr->sector = 0;
+    *r.status = 0xaa;
+    table[start] = (struct vdesc){ (uintptr_t)r.hdr, sizeof(*r.hdr), 1, (start + 1) & chain_mask };
+    for (unsigned i = 1; i <= SEGMENTS; i++)
+        table[(start + i) & chain_mask] = (struct vdesc){
+            (uintptr_t)data + (i - 1) * UNIT, UNIT, read ? 3 : 1, (start + i + 1) & chain_mask
+        };
+    table[(start + CHAIN - 1) & chain_mask] = (struct vdesc){ (uintptr_t)r.status, 1, 2, 0 };
+    if (indirect)
+        d->q[0].desc[head] = (struct vdesc){ (uintptr_t)table, CHAIN * sizeof(*table), 4, 0 };
+    d->q[0].next_desc += indirect ? 1 : CHAIN;
+    d->q[0].avail->ring[d->q[0].avail_idx & mask] = head;
+    d->q[0].avail_idx++;
+    __atomic_store_n(&d->q[0].avail->idx, d->q[0].avail_idx, __ATOMIC_RELEASE);
+    return r;
+}
+
+static void t_wide_sg_io(void)
+{
+    enum { BYTES = 254 * 4096 };
+    struct drv d;
+    struct blkreq wr, rd;
+    unsigned char *src, *dst;
+
+    CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
+    src = arena_alloc(BYTES);
+    dst = arena_alloc(BYTES);
+    for (unsigned i = 0; i < BYTES; i++)
+        src[i] = pat(i + 18373);
+    atomic_store(&g_max_chunk, 160 * 1024 + 512);
+    wr = submit_wide(&d, src, 0, 1);
+    drv_notify(&d, 0);
+    CHECK(drv_wait_used(&d, 0, 1, 5000));
+    CHECK_EQ(*wr.status, 0);
+    CHECK_EQ(d.q[0].used->ring[0].id, 0);
+    CHECK_EQ(d.q[0].used->ring[0].len, 1);
+    rd = submit_wide(&d, dst, 1, 0);
+    drv_notify(&d, 0);
+    CHECK(drv_wait_used(&d, 0, 2, 5000));
+    CHECK_EQ(*rd.status, 0);
+    CHECK_EQ(d.q[0].used->ring[1].id, 1);
+    CHECK_EQ(d.q[0].used->ring[1].len, BYTES + 1);
+    CHECK(memcmp(src, dst, BYTES) == 0);
+    end();
+}
+
+#ifdef LKL_SMP
+struct queue_kick { struct drv *d; int q, rc; };
+static void *kick_queue(void *arg)
+{
+    struct queue_kick *k = arg;
+
+    k->rc = mmio_w(k->d, 0x050, k->q);
+    return NULL;
+}
+
+static void t_multiple_queues(void)
+{
+    struct drv d;
+    struct queue_kick kicks[] = {{ &d, 0, -1 }, { &d, 1, -1 }};
+    pthread_t notifier;
+    struct blkreq wr[2], flush;
+    void *buffers[2];
+    uint32_t bytes = 16384;
+    int used;
+
+    CHECK_EQ(begin_queues(0, (size_t)CAP_SECTORS * 512, &d, 2), 0);
+    mmio_w(&d, 0x014, 0);
+    CHECK(mmio_r(&d, 0x010) & (1u << 12));
+    {
+        uint16_t nqueues = 0;
+
+        CHECK_EQ(lkl_dev_iomem_access((void *)(d.base + 0x122), &nqueues, 2, 0), 0);
+        CHECK_EQ(nqueues, 2);
+    }
+    atomic_store(&g_write_delay_all_us, 30000);
+    for (int q = 0; q < 2; q++) {
+        buffers[q] = arena_alloc(bytes);
+        memset(buffers[q], 0x29 + q, bytes);
+        wr[q] = blk_submit_q(&d, q, 1, (uint64_t)q * 128, 1, &buffers[q], &bytes, 0);
+    }
+    assert(pthread_create(&notifier, NULL, kick_queue, &kicks[0]) == 0);
+    kick_queue(&kicks[1]);
+    assert(pthread_join(notifier, NULL) == 0);
+    CHECK_EQ(kicks[0].rc, 0);
+    CHECK_EQ(kicks[1].rc, 0);
+    flush = blk_submit_q(&d, 1, 4, 0, 0, NULL, NULL, 0);
+    drv_notify(&d, 1);
+    CHECK(drv_wait_used(&d, 1, 2, 5000));
+    CHECK(drv_wait_used(&d, 0, 1, 5000));
+    CHECK_EQ(*flush.status, 0);
+    for (int q = 0; q < 2; q++) {
+        uint8_t *got = file_bytes((size_t)q * 65536, bytes);
+
+        CHECK_EQ(*wr[q].status, 0);
+        CHECK(memcmp(got, buffers[q], bytes) == 0);
+        free(got);
+    }
+    memset(buffers[1], 0, bytes);
+    CHECK_EQ(blk_do(&d, 0, 128, 1, &buffers[1], &bytes, 1, &used), 0);
+    CHECK_EQ(((uint8_t *)buffers[1])[bytes - 1], 0x2a);
+    atomic_store(&g_write_delay_all_us, 0);
+    end();
+}
+#endif
 
 /* HALT with processes raises DEAD before the devices are torn down.  DEAD wakes every thread asleep in a host semaphore and unwinds it, so a worker
  * parked there for its next job exited WITHOUT closing the backend descriptor (which lives in the kproc's table: only a worker can close it), and
@@ -673,24 +858,29 @@ static void t_write_read_multi_iov(void)
 {
     struct drv d; int used;
     CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
-    uint8_t *a = arena_alloc(512), *b = arena_alloc(1024), *c = arena_alloc(512);
-    for (int i = 0; i < 512; i++) { a[i] = (uint8_t)(i ^ 0x5a); c[i] = (uint8_t)(i + 3); }
-    for (int i = 0; i < 1024; i++) b[i] = (uint8_t)(i * 3);
-    void *wb[3] = { a, b, c }; uint32_t wl[3] = { 512, 1024, 512 };
-    CHECK_EQ(blk_do(&d, 1, 8, 3, wb, wl, 0, &used), 0);
+    void *wb[16], *rb[16];
+    uint32_t lens[16];
+
+    for (unsigned i = 0; i < 16; i++) {
+        lens[i] = 512 * (1 + (i & 1));
+        wb[i] = arena_alloc(lens[i]);
+        rb[i] = arena_alloc(lens[i]);
+        memset(wb[i], (int)i + 1, lens[i]);
+    }
+    CHECK_EQ(blk_do(&d, 1, 8, 16, wb, lens, 0, &used), 0);
     CHECK_EQ(used, 1);                                      /* write: only the status byte is device-written */
-    uint8_t *got = file_bytes(8 * 512, 2048);
-    CHECK(memcmp(got, a, 512) == 0); CHECK(memcmp(got + 512, b, 1024) == 0); CHECK(memcmp(got + 1536, c, 512) == 0);
+    uint8_t *got = file_bytes(8 * 512, 24 * 512);
+    CHECK_EQ(blk_do(&d, 0, 8, 16, rb, lens, 1, &used), 0);
+    CHECK_EQ(used, 24 * 512 + 1);                           /* data bytes + status */
+    for (size_t i = 0, off = 0; i < 16; off += lens[i++]) {
+        CHECK(memcmp(got + off, wb[i], lens[i]) == 0);
+        CHECK(memcmp(rb[i], wb[i], lens[i]) == 0);
+    }
     free(got);
-    uint8_t *r1 = arena_alloc(1536), *r2 = arena_alloc(512);
-    void *rb[2] = { r1, r2 }; uint32_t rl[2] = { 1536, 512 };
-    CHECK_EQ(blk_do(&d, 0, 8, 2, rb, rl, 1, &used), 0);
-    CHECK_EQ(used, 2048 + 1);                               /* data bytes + status */
-    CHECK(memcmp(r1, a, 512) == 0 && memcmp(r1 + 512, b, 1024) == 0 && memcmp(r2, c, 512) == 0);
     CHECK_EQ(g_segflg_bad, 0);
     struct lkl_dev_stats st; lkl_dev_stats(&st);
-    CHECK_EQ(st.blk_read_ops, 1); CHECK_EQ(st.blk_read_bytes, 2048);
-    CHECK_EQ(st.blk_write_ops, 1); CHECK_EQ(st.blk_write_bytes, 2048);
+    CHECK_EQ(st.blk_read_ops, 1); CHECK_EQ(st.blk_read_bytes, 24 * 512);
+    CHECK_EQ(st.blk_write_ops, 1); CHECK_EQ(st.blk_write_bytes, 24 * 512);
     CHECK_EQ(st.blk_errors, 0);
     CHECK(wait_triggers(1));                             /* interrupts went through the irq source */
     CHECK(mmio_r(&d, 0x060) & 1);                           /* INT_STATUS pending until ack */
@@ -898,6 +1088,56 @@ static void t_overlap_keeps_order(void)
     end();
 }
 
+/* Hold W1 in its host call. W2 overlaps W1, and W3 overlaps only W2;
+ * neither may pass. W4 is disjoint, even though it is in the same 64 KiB bucket. */
+static void t_disjoint_writes_run_together(void)
+{
+    struct drv d;
+    struct blkreq r[4];
+    uint8_t live = 0;
+    const unsigned sectors[] = { 300, 301, 302, 303 };
+    uint32_t lengths[] = { 1024, 1024, 512, 512 };
+
+    CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
+    atomic_store(&g_write_gate_off, 300 * 512);
+    int base = *(volatile uint16_t *)&d.q[0].used->idx;
+    for (int i = 0; i < 4; i++) {
+        uint8_t *data = arena_alloc(lengths[i]);
+        memset(data, 0x60 + i, lengths[i]);
+        void *bb[] = { data };
+        r[i] = blk_submit(&d, 1, sectors[i], 1, bb, &lengths[i], 0);
+    }
+    drv_notify(&d, 0);
+    long until = now_ms() + 1500;
+    do {
+        CHECK_EQ(pread(g_backing_fd, &live, 1, 303 * 512), 1);
+        if (live == 0x63)
+            break;
+        usleep(1000);
+    } while (now_ms() < until);
+    CHECK_EQ(live, 0x63);
+    uint8_t *got = file_bytes(300 * 512, 3 * 512);
+    for (int i = 0; i < 3 * 512; i++)
+        if (got[i] != pat(300 * 512 + i)) {
+            CHECK_EQ(got[i], pat(300 * 512 + i));
+            break;
+        }
+    free(got);
+    atomic_store(&g_write_gate_off, -1);
+    CHECK(drv_wait_used(&d, 0, base + 4, 5000));
+    for (int i = 0; i < 4; i++)
+        CHECK_EQ(*r[i].status, 0);
+    int used;
+    CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, &used), 0);
+    got = file_bytes(300 * 512, 4 * 512);
+    for (int i = 0; i < 4; i++) {
+        CHECK_EQ(got[i * 512], 0x60 + i);
+        CHECK_EQ(got[(i + 1) * 512 - 1], 0x60 + i);
+    }
+    free(got);
+    end();
+}
+
 /* W1 W2 F W3 W4: both early writes complete before the flush starts, both late writes start after it. */
 static void t_barrier_both_ways(void)
 {
@@ -1008,19 +1248,59 @@ static void t_swap_write_through(void)
     end();
 }
 
+/* Swap still waits for host completion, even though adjacent writes share one host call. */
+static void t_swap_coalesce(void)
+{
+    struct drv d;
+    struct blkreq held, r[8];
+
+    CHECK_EQ(begin(LKL_BOOT_F_DISK_SWAP, (size_t)CAP_SECTORS * 512, &d), 0);
+    atomic_store(&g_write_gate_off, 700 * 512);
+    int base = *(volatile uint16_t *)&d.q[0].used->idx;
+    put_write(&d, &held, 700, 512, 0x31);
+    struct blkreq barrier = blk_submit(&d, 4, 0, 0, NULL, NULL, 0);
+    for (int i = 0; i < 8; i++)
+        put_write(&d, &r[i], 720 + (uint64_t)i * 8, 4096, 0x10 + i);
+    drv_notify(&d, 0);
+    long until = now_ms() + 1500;
+    while (g_write_calls == 0 && now_ms() < until)
+        usleep(1000);
+    CHECK_EQ(g_write_calls, 1);
+    CHECK_EQ(*(volatile uint16_t *)&d.q[0].used->idx, base);
+    atomic_store(&g_write_gate_off, -1);
+    CHECK(drv_wait_used(&d, 0, base + 10, 5000));
+    CHECK_EQ(*held.status, 0);
+    CHECK_EQ(*barrier.status, 0);
+    CHECK_EQ(g_write_calls, 2);
+    CHECK_EQ(g_fsync_calls, 1);
+    uint8_t *got = file_bytes(720 * 512, 8 * 4096);
+    for (int i = 0; i < 8; i++) {
+        CHECK_EQ(*r[i].status, 0);
+        CHECK(got[i * 4096] == 0x10 + i && got[i * 4096 + 4095] == 0x10 + i);
+    }
+    free(got);
+    end();
+}
+
 /* Eight adjacent 4 KiB writes become one or two host calls. */
 static void t_wb_coalesce(void)
 {
     struct drv d; struct blkreq r[8];
     CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
-    atomic_store(&g_write_delay_us, 100000);                 /* the first host write is slow: the rest queue up behind it */
+    atomic_store(&g_write_gate_off, 700 * 512);
     int base = *(volatile uint16_t *)&d.q[0].used->idx;
+    struct blkreq held;
+    put_write(&d, &held, 700, 512, 0x31);
+    struct blkreq barrier = blk_submit(&d, 4, 0, 0, NULL, NULL, 0);
     for (int i = 0; i < 8; i++) put_write(&d, &r[i], 720 + (uint64_t)i * 8, 4096, 0x10 + i);
     drv_notify(&d, 0);
-    CHECK(drv_wait_used(&d, 0, base + 8, 5000));
+    CHECK(drv_wait_used(&d, 0, base + 9, 5000));              /* the held write and all eight queued writes were acknowledged */
+    atomic_store(&g_write_gate_off, -1);
+    CHECK(drv_wait_used(&d, 0, base + 10, 5000));
+    CHECK_EQ(*held.status, 0); CHECK_EQ(*barrier.status, 0);
     int used;
     CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, &used), 0);
-    CHECK(g_write_calls >= 1 && g_write_calls <= 3);         /* not 8 */
+    CHECK_EQ(g_write_calls, 2);                               /* one held call, then one batch of eight */
     uint8_t *got = file_bytes(720 * 512, 8 * 4096);
     for (int i = 0; i < 8; i++) CHECK(got[i * 4096] == 0x10 + i && got[i * 4096 + 4095] == 0x10 + i);
     free(got);
@@ -1197,7 +1477,7 @@ static void t_bad_rings(void)
     int id; struct lkl_boot_disk disk = { .fd = 3, .flags = 0, .size = (uint64_t)CAP_SECTORS * 512 };
     reset_mocks(); fresh_backing(512 * CAP_SECTORS);
     CHECK_EQ(lkl_dev_init(&g_ki, &g_kabi, &g_ops), 0);
-    CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &disk, &id), 0);
+    CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &disk, 1, &id), 0);
     CHECK_EQ(parse_cmdline_entry(0, &d), 0);
     mmio_w(&d, 0x070, 1 | 2);
     uint64_t f = 0; mmio_w(&d, 0x014, 0); f |= mmio_r(&d, 0x010); mmio_w(&d, 0x014, 1); f |= (uint64_t)mmio_r(&d, 0x010) << 32;
@@ -1213,7 +1493,7 @@ static void t_bad_rings(void)
     CHECK_EQ(mmio_r(&d, 0x044), 0);                         /* rejected: stays not ready */
     /* queue size not a power of two, and larger than num_max */
     CHECK_EQ(drv_setup_queue(&d, 0, 24) , 0);
-    mmio_w(&d, 0x030, 0); mmio_w(&d, 0x038, 64);
+    mmio_w(&d, 0x030, 0); mmio_w(&d, 0x038, 2048);
     mmio_w(&d, 0x044, 1); CHECK_EQ(mmio_r(&d, 0x044), 0);
     /* selecting a queue that does not exist */
     mmio_w(&d, 0x030, 5); CHECK(mmio_w(&d, 0x044, 1) != 0);
@@ -1281,39 +1561,39 @@ static void t_add_failures(void)
     CHECK_EQ(lkl_dev_init(&g_ki, &g_kabi, &g_ops), 0);
     CHECK_EQ(lkl_dev_init(&g_ki, &g_kabi, &g_ops), LKL_EALREADY);
     struct lkl_boot_disk bad = disk; bad.size = 1000;
-    CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &bad, &id), LKL_EINVAL);
-    bad = disk; bad.size = 0; CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &bad, &id), LKL_EINVAL);
-    bad = disk; bad.fd = -1; CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &bad, &id), LKL_EINVAL);
-    bad = disk; bad.flags = 0x10; CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &bad, &id), LKL_EINVAL);
+    CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &bad, 1, &id), LKL_EINVAL);
+    bad = disk; bad.size = 0; CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &bad, 1, &id), LKL_EINVAL);
+    bad = disk; bad.fd = -1; CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &bad, 1, &id), LKL_EINVAL);
+    bad = disk; bad.flags = 0x10; CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &bad, 1, &id), LKL_EINVAL);
     g_fget_err = 9;
-    CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &disk, &id), 9);
+    CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &disk, 1, &id), 9);
     g_fget_err = 0;
     CHECK_EQ(g_mem_outstanding, 0 + 0);                     /* nothing leaked (init allocates nothing) */
     g_finstall_err = 24;                                    /* EMFILE: device torn down, fp reference dropped */
-    CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &disk, &id), 24);
+    CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &disk, 1, &id), 24);
     g_finstall_err = 0;
     CHECK_EQ(g_mem_outstanding, 0);
     CHECK_EQ(g_threads_live, 0);
     CHECK_EQ(g_files[3].refs, 1);                           /* the fget reference came back */
     g_fail_thread_create = 3;                               /* third worker fails to start */
-    CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &disk, &id), LKL_ENOMEM);
+    CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &disk, 1, &id), LKL_ENOMEM);
     g_fail_thread_create = 0;
     CHECK_EQ(g_mem_outstanding, 0);
     CHECK_EQ(g_threads_live, 0);
     CHECK_EQ(g_files[3].refs, 1);
     g_running = 1;                                          /* hot-add after the kernel runs: refused */
-    CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &disk, &id), LKL_EBUSY);
+    CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &disk, 1, &id), LKL_EBUSY);
     g_running = 0;
     CHECK_EQ(g_mem_outstanding, 0);
     CHECK_EQ(g_files[3].refs, 1);
     /* a healthy add after all the failures */
-    CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &disk, &id), 0);
+    CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &disk, 1, &id), 0);
     drv_probe(&d, 0, 1, 32);
     end();
     /* second init/fini cycle: tables reusable (RESET + new BOOT) */
     reset_mocks(); fresh_backing(512 * CAP_SECTORS);
     CHECK_EQ(lkl_dev_init(&g_ki, &g_kabi, &g_ops), 0);
-    CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &disk, &id), 0);
+    CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &disk, 1, &id), 0);
     CHECK_EQ(id, 0);
     end();
 }
@@ -1334,10 +1614,18 @@ int main(void)
     g_irq_thread_run = 1;
     pthread_create(&g_irq_thread, NULL, irq_thread, NULL);
 
+    t_disjoint_writes_run_together();
+    t_block_event_idx();
+    t_wide_sg_io();
+#ifdef LKL_SMP
+    t_multiple_queues();
+#endif
 #ifdef WB_TESTS
     t_negotiate_and_config();
+    t_eof_and_range();
     t_wb_acks_before_host();
     t_swap_write_through();
+    t_swap_coalesce();
     t_wb_coalesce();
     t_wb_read_after_write();
     t_wb_flush_barrier();
@@ -1348,6 +1636,7 @@ int main(void)
 #else
     t_negotiate_and_config();
     t_dead_before_fini();
+    t_queue_depth();
     t_write_read_multi_iov();
     t_partial_and_eintr();
     t_error_mapping();

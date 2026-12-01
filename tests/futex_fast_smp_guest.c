@@ -40,15 +40,22 @@ static long fx(word *p, int op, int n, uintptr_t a4, word *p2, unsigned bits)
     return r < 0 ? -errno : r;
 }
 
-static int fx32(uint32_t va, uint32_t op, uint32_t n, uint32_t bits)
+enum { IA32_FUTEX_TIME32 = 240, IA32_FUTEX_TIME64 = 422 };
+
+static int fx32_call(uint32_t nr, uint32_t va, uint32_t op, uint32_t n,
+                     uint32_t a4, uint32_t va2, uint32_t bits)
 {
-    uint32_t r = 240;
     register uint64_t arg6 asm("rbp") = UINT64_C(0xbad0000000000000) | bits;
     uint64_t rawva = UINT64_C(0xdead000000000000) | va;
 
-    asm volatile("int $0x80" : "+a"(r) : "b"(rawva), "c"(op), "d"(n), "r"(arg6),
-                 "S"(0), "D"(0) : "memory", "r8", "r9", "r10", "r11", "cc");
-    return (int)r;
+    asm volatile("int $0x80" : "+a"(nr) : "b"(rawva), "c"(op), "d"(n), "r"(arg6),
+                 "S"(a4), "D"(va2) : "memory", "r8", "r9", "r10", "r11", "cc");
+    return (int32_t)nr;
+}
+
+static int fx32(uint32_t va, uint32_t op, uint32_t n, uint32_t bits)
+{
+    return fx32_call(IA32_FUTEX_TIME32, va, op, n, 0, 0, bits);
 }
 
 static void abi(void)
@@ -68,6 +75,264 @@ static void abi(void)
     assert(fx32(0x40000000, WAKE_BITS, -1, MASK31) == 0);
     assert(fx32(0x40000000, WAKE_BITS, 1, 0) == -EINVAL);
     assert(fx32(0x40000001, WAKE, 1, 0) == -EINVAL);
+}
+
+static struct {
+    word a, b;
+    struct { int32_t sec, nsec; } time32;
+    struct { int64_t sec, nsec; } time64;
+} matrix;
+static uint64_t errno_digest = UINT64_C(1469598103934665603);
+
+
+static long matrix_call(unsigned abi, word *p, int op, int val,
+                        uintptr_t a4, word *p2, unsigned bits)
+{
+    if (abi == 2)
+        return fx(p, op, val, a4, p2, bits);
+    return fx32_call(abi ? IA32_FUTEX_TIME64 : IA32_FUTEX_TIME32,
+                     (uintptr_t)p, op, val, a4, (uintptr_t)p2, bits);
+}
+
+static void matrix_expect(unsigned abi, word *p, int op, int val,
+                          uintptr_t a4, word *p2, unsigned bits, long expected)
+{
+    long actual = matrix_call(abi, p, op, val, a4, p2, bits);
+    if (actual != expected) {
+        fprintf(stderr, "futex matrix: abi=%s op=%#x uaddr=%p val=%d arg4=%#lx uaddr2=%p val3=%#x: got %ld, wanted %ld\n",
+                (const char *[]){"int80-time32", "int80-time64", "syscall-x64"}[abi],
+                op, (void *)p, val, (unsigned long)a4, (void *)p2, bits, actual, expected);
+        abort();
+    }
+    /* Stable fingerprint for comparison with native Linux and both VM paths. */
+    errno_digest = (errno_digest ^ (uint64_t)(uint32_t)actual) * UINT64_C(1099511628211);
+}
+static void realtime_cond(void);
+
+
+static void errno_matrix(void)
+{
+    word *a = &matrix.a, *b = &matrix.b;
+    assert((uintptr_t)&matrix + sizeof(matrix) <= UINT32_MAX);
+    for (unsigned abi = 0; abi < 3; ++abi) {
+        uintptr_t timeout = abi ? (uintptr_t)&matrix.time64 : (uintptr_t)&matrix.time32;
+        uintptr_t bad = UINT32_MAX - 15;
+
+        for (unsigned flags = 0; flags < 4; ++flags) {
+            int f = flags << 7;  /* FUTEX_PRIVATE_FLAG and FUTEX_CLOCK_REALTIME */
+            int rt = f & FUTEX_CLOCK_REALTIME;
+
+            for (int cmd = 0; cmd < FUTEX_PRIVATE_FLAG; ++cmd) {
+                uintptr_t arg4 = 0;
+                unsigned bits = 1;
+                int val = 1;
+                long expected = -ENOSYS;
+
+                atomic_store(a, 0);
+                atomic_store(b, 0);
+                switch (cmd) {
+                case FUTEX_WAIT:
+                    if (!rt)
+                        expected = -EAGAIN;
+                    arg4 = timeout;
+                    break;
+                case FUTEX_WAIT_BITSET:
+                case FUTEX_WAIT_REQUEUE_PI:
+                    expected = -EAGAIN;
+                    arg4 = timeout;
+                    break;
+                case FUTEX_WAKE:
+                case FUTEX_WAKE_BITSET:
+                case FUTEX_REQUEUE:
+                    if (!rt)
+                        expected = 0;
+                    break;
+                case FUTEX_CMP_REQUEUE:
+                    if (!rt)
+                        expected = -EAGAIN;
+                    break;
+                case FUTEX_CMP_REQUEUE_PI:
+                    if (!rt)
+                        expected = -EAGAIN;
+                    break;
+                case FUTEX_WAKE_OP:
+                    if (!rt)
+                        expected = 0;
+                    bits = FUTEX_OP(FUTEX_OP_ADD, 2, FUTEX_OP_CMP_EQ, 0);
+                    break;
+                case FUTEX_LOCK_PI:
+                case FUTEX_TRYLOCK_PI:
+                    if (!rt)
+                        expected = 0;
+                    break;
+                case FUTEX_LOCK_PI2:
+                    expected = 0;
+                    arg4 = timeout;
+                    break;
+                case FUTEX_UNLOCK_PI:
+                    if (!rt)
+                        expected = -EPERM;
+                    break;
+                }
+                matrix_expect(abi, a, cmd | f, val, arg4, b, bits, expected);
+                if (expected == 0 && (cmd == FUTEX_LOCK_PI || cmd == FUTEX_TRYLOCK_PI || cmd == FUTEX_LOCK_PI2)) {
+                    matrix_expect(abi, a, FUTEX_TRYLOCK_PI | (f & FUTEX_PRIVATE_FLAG), 0, 0, NULL, 0, -EDEADLK);
+                    matrix_expect(abi, a, FUTEX_UNLOCK_PI | (f & FUTEX_PRIVATE_FLAG), 0, 0, NULL, 0, 0);
+                }
+                if (cmd == FUTEX_WAKE_OP)
+                    assert(atomic_load(b) == (rt ? 0 : 2));
+            }
+
+            /* Timer expiry vs mismatch, validation order, pointer errors, and bitset handling. */
+            atomic_store(a, 0);
+            matrix_expect(abi, a, FUTEX_WAIT_BITSET | f, 0, timeout, NULL, MASK31, -ETIMEDOUT);
+            matrix_expect(abi, a, FUTEX_WAIT_REQUEUE_PI | f, 0, timeout, b, 0, -ETIMEDOUT);
+            matrix_expect(abi, a, FUTEX_WAIT_BITSET | f, 1, timeout, NULL, 0, -EINVAL);
+            matrix_expect(abi, a, FUTEX_WAIT_BITSET | f, 1, bad, NULL, MASK31, -EFAULT);
+            matrix.time32.nsec = matrix.time64.nsec = 1000000000;
+            matrix_expect(abi, a, FUTEX_WAIT_BITSET | f, 1, timeout, NULL, MASK31, -EINVAL);
+            matrix.time32.nsec = matrix.time64.nsec = 0;
+            matrix_expect(abi, a, FUTEX_WAKE_BITSET | f, 1, bad, b, 0, rt ? -ENOSYS : -EINVAL);
+            matrix_expect(abi, (void *)((uintptr_t)a + 1), FUTEX_WAKE | f, 1, bad, b, 0, rt ? -ENOSYS : -EINVAL);
+            if (!rt) {
+                matrix_expect(abi, a, FUTEX_WAIT | f, 0, timeout, NULL, 0, -ETIMEDOUT);
+                matrix_expect(abi, a, FUTEX_WAIT | f, 1, timeout, NULL, 0, -EAGAIN);
+                matrix_expect(abi, (void *)bad, FUTEX_WAIT | f, 0, timeout, NULL, 0, -EFAULT);
+                matrix_expect(abi, a, FUTEX_WAKE | f, -1, bad, b, 0, 0);
+                matrix_expect(abi, a, FUTEX_WAKE_BITSET | f, 0, bad, b, MASK31, 0);
+                matrix_expect(abi, a, FUTEX_WAKE_OP | f, 1, 1, b, UINT32_C(0xf0000000), -ENOSYS);
+                matrix_expect(abi, a, FUTEX_CMP_REQUEUE_PI | f, 0, 1, b, 0, -EINVAL);
+            }
+            matrix_expect(abi, a, 0x400 | FUTEX_WAKE | f, 1, 0, NULL, 0, -ENOSYS);
+        }
+    }
+    realtime_cond();
+    printf("errno-matrix digest=%016llx\n", (unsigned long long)errno_digest);
+}
+
+static void vector_and_robust(void)
+{
+    word *a = &matrix.a;
+    struct futex_waitv waiter = {
+        .val = 1, .uaddr = (uintptr_t)a,
+        .flags = FUTEX_32 | FUTEX_PRIVATE_FLAG,
+    };
+    struct timespec expired = { 0, 0 };
+    struct robust_list_head *head;
+    size_t len;
+
+    atomic_store(a, 0);
+    matrix_expect(2, a, FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG, 1,
+                  (uintptr_t)&expired, NULL, FUTEX_BITSET_MATCH_ANY, -EAGAIN);
+#ifdef SYS_futex_waitv
+    assert(syscall(SYS_futex_waitv, &waiter, 1, 0, &expired, CLOCK_MONOTONIC) == -1 && errno == EAGAIN);
+    waiter.val = 0;
+    assert(syscall(SYS_futex_waitv, &waiter, 1, 0, &expired, CLOCK_MONOTONIC) == -1 && errno == ETIMEDOUT);
+    assert(syscall(SYS_futex_waitv, &waiter, 1, 0, &expired, CLOCK_REALTIME) == -1 && errno == ETIMEDOUT);
+    waiter.flags = 0;
+    assert(syscall(SYS_futex_waitv, &waiter, 1, 0, NULL, CLOCK_MONOTONIC) == -1 && errno == EINVAL);
+    assert(syscall(SYS_futex_waitv, &waiter, 0, 0, NULL, CLOCK_MONOTONIC) == -1 && errno == EINVAL);
+    waiter.flags = FUTEX_32 | FUTEX_PRIVATE_FLAG;
+    assert(syscall(SYS_futex_waitv, &waiter, 1, 1, NULL, CLOCK_MONOTONIC) == -1 && errno == EINVAL);
+    assert(syscall(SYS_futex_waitv, &waiter, 1, 0, &expired, CLOCK_TAI) == -1 && errno == EINVAL);
+#endif
+    assert(syscall(SYS_get_robust_list, 0, &head, &len) == 0);
+    assert(len == sizeof(*head));
+    assert(syscall(SYS_set_robust_list, head, len - 1) == -1 && errno == EINVAL);
+    assert(syscall(SYS_get_robust_list, 0, (void *)1, &len) == -1 && errno == EFAULT);
+    assert(syscall(SYS_get_robust_list, INT_MAX, &head, &len) == -1 && errno == ESRCH);
+}
+
+static word direct_word, direct_ready;
+static pthread_mutex_t cond_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cond_variable = PTHREAD_COND_INITIALIZER;
+static word cond_ready;
+static int cond_done;
+
+static void *direct_realtime_waiter(void *unused)
+{
+    (void)unused;
+    atomic_store_explicit(&direct_ready, 1, memory_order_release);
+    assert(fx(&direct_word, WAIT_BITS | FUTEX_CLOCK_REALTIME, 0, 0,
+              NULL, FUTEX_BITSET_MATCH_ANY) == 0);
+    return NULL;
+}
+
+static word interrupted_word, interrupted_dst, interrupted_ready;
+
+static void signal_noop(int signal_number)
+{
+    (void)signal_number;
+}
+
+static void *interrupted_realtime_waiter(void *unused)
+{
+    (void)unused;
+    atomic_store_explicit(&interrupted_ready, 1, memory_order_release);
+    return (void *)(intptr_t)fx(&interrupted_word,
+                                WAIT_BITS | FUTEX_CLOCK_REALTIME,
+                                0, 0, NULL, FUTEX_BITSET_MATCH_ANY);
+}
+
+
+static void *condition_waiter(void *unused)
+{
+    (void)unused;
+    assert(pthread_mutex_lock(&cond_mutex) == 0);
+    atomic_store_explicit(&cond_ready, 1, memory_order_release);
+    while (!cond_done)
+        assert(pthread_cond_wait(&cond_variable, &cond_mutex) == 0);
+    assert(pthread_mutex_unlock(&cond_mutex) == 0);
+    return NULL;
+}
+
+static void realtime_cond(void)
+{
+    pthread_t thread;
+    assert(pthread_create(&thread, NULL, direct_realtime_waiter, NULL) == 0);
+    while (!atomic_load_explicit(&direct_ready, memory_order_acquire))
+        sched_yield();
+    for (;;) {
+        long woke = fx(&direct_word, WAKE_BITS, 1, 0, NULL,
+                       FUTEX_BITSET_MATCH_ANY);
+        assert(woke == 0 || woke == 1);
+        if (woke == 1)
+            break;
+        sched_yield();
+    }
+    assert(pthread_join(thread, NULL) == 0);
+    {
+        struct sigaction action = { .sa_handler = signal_noop }, previous;
+        void *result;
+        assert(sigemptyset(&action.sa_mask) == 0);
+        assert(sigaction(SIGUSR1, &action, &previous) == 0);
+        assert(pthread_create(&thread, NULL, interrupted_realtime_waiter, NULL) == 0);
+        while (!atomic_load_explicit(&interrupted_ready, memory_order_acquire))
+            sched_yield();
+        for (;;) {
+            long moved = fx(&interrupted_word, FUTEX_CMP_REQUEUE | FUTEX_PRIVATE_FLAG,
+                            0, 1, &interrupted_dst, 0);
+            assert(moved == 0 || moved == 1);
+            if (moved == 1)
+                break;  /* Exactly one linked waiter proves signal occurs in the wait. */
+            sched_yield();
+        }
+        assert(pthread_kill(thread, SIGUSR1) == 0);
+        assert(pthread_join(thread, &result) == 0);
+        assert((intptr_t)result == -EINTR);
+        assert(sigaction(SIGUSR1, &previous, NULL) == 0);
+    }
+    assert(pthread_create(&thread, NULL, condition_waiter, NULL) == 0);
+    while (!atomic_load_explicit(&cond_ready, memory_order_acquire))
+        sched_yield();
+    assert(pthread_mutex_lock(&cond_mutex) == 0);
+    cond_done = 1;
+    assert(pthread_cond_signal(&cond_variable) == 0);
+    assert(pthread_mutex_unlock(&cond_mutex) == 0);
+    assert(pthread_join(thread, NULL) == 0);
+    assert(pthread_cond_destroy(&cond_variable) == 0);
+    assert(pthread_mutex_destroy(&cond_mutex) == 0);
+    puts("realtime-wait: PASS");
 }
 
 static word src, dst;
@@ -402,7 +667,8 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "after-exec"))
         return fx(&dst, WAKE_BITS, 1, 0, NULL, MASK31) != 0;
     static const struct { const char *name; void (*fn)(void); } cases[] = {
-        {"abi", abi}, {"migration", migratory_waker}, {"robust", exit_cleanup},
+        {"abi", abi}, {"errno-matrix", errno_matrix}, {"waitv-robust", vector_and_robust},
+        {"migration", migratory_waker}, {"robust", exit_cleanup},
         {"ptrace", tracing}, {"seccomp", filters}, {"signals", signals_and_timers},
         {"private-mm", private_mm},
     };

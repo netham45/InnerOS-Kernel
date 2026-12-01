@@ -189,6 +189,26 @@ int main(void)
   assert(f.fini_calls == 1 && !f.tripwires && !f.violations && !f.ro_writes && f.rw_writes);
   assert(ev_idx(&f, "fini") < ev_idx(&f, "reinit-finalized") && ev_idx(&f, "reinit-finalized") < ev_idx(&f, "reinit-soft-prepared"));
   expect_data_fresh(&f);
+
+  /* Clean HALT leaves the module ACTIVE; if the next loader is interrupted
+   * after it resets data but before attached INIT, PREPARED has zero calls.
+   * A subsequent same-blob launch must finish that transition without FINI. */
+  OPS.ctx = &f; setup(&f, PHASE3_MODULE_PREPARED);
+  M(&f)->init_calls = M(&f)->hello_calls = 0;
+  memset(f.mem + CODE_OFF + PHASE3_BLOB_IMAGE_OFFSET + 0x5000, 0xaa, 0x3000);
+  assert(reinit_run_soft(&OPS, &env, f_page_rw) == REINIT_OK);
+  assert(!f.fini_calls && f.pauses >= 2 && !f.tripwires && !f.violations);
+  expect_data_fresh(&f);
+  assert(reinit_run_soft(&OPS, &env, f_page_rw) == REINIT_OK);
+  assert(!f.fini_calls && !f.tripwires && !f.violations);
+  assert(!phase3_module_transition(M(&f), PHASE3_MODULE_PREPARED, PHASE3_MODULE_REGISTERED));
+  assert(!phase3_module_transition(M(&f), PHASE3_MODULE_REGISTERED, PHASE3_MODULE_INITIALIZING));
+  assert(!phase3_module_transition(M(&f), PHASE3_MODULE_INITIALIZING, PHASE3_MODULE_INITIALIZED));
+  M(&f)->init_calls = 1;
+  assert(!phase3_module_transition(M(&f), PHASE3_MODULE_INITIALIZED, PHASE3_MODULE_ACTIVE));
+  assert(reinit_run_soft(&OPS, &env, f_page_rw) == REINIT_OK);
+  assert(f.fini_calls == 1 && !f.tripwires && !f.violations);
+  expect_data_fresh(&f);
   total_ops = 0;
 
   /* 2. a different digest: refused, nothing written, no FINI */
@@ -202,6 +222,9 @@ int main(void)
     if (bad == 0) { f.bad_page = 0; continue; }
     assert(reinit_run_soft(&OPS, &env, f_page_rw) == REINIT_REFUSED && !f.fini_calls && !f.rw_writes && !f.tripwires);
   }
+  OPS.ctx = &f; setup(&f, PHASE3_MODULE_PREPARED);
+  M(&f)->init_calls = M(&f)->hello_calls = 0; f.bad_page = 0x5000;
+  assert(reinit_run_soft(&OPS, &env, f_page_rw) == REINIT_REFUSED && !f.rw_writes && !f.fini_calls);
 
   /* 4. FINI busy: ACTIVE restored, data untouched; other errno / not issued: quarantine or refusal, never a write */
   OPS.ctx = &f; setup(&f, PHASE3_MODULE_ACTIVE); f.fini = FINI_BUSY;
@@ -215,8 +238,18 @@ int main(void)
   OPS.ctx = &f; setup(&f, PHASE3_MODULE_ACTIVE); f.stuck_inflight = 1;
   assert(reinit_run_soft(&OPS, &env, f_page_rw) == REINIT_DRAIN_FAILED && M(&f)->quarantined && !f.rw_writes && !f.tripwires);
 
-  /* 6. a module that is neither ACTIVE nor FINALIZED (PREPARED = nothing to re-init) and a quarantined one: refused */
+  /* 6. A PREPARED module with evidence of an unfinished INIT is unsafe. */
   OPS.ctx = &f; setup(&f, PHASE3_MODULE_PREPARED);
+  assert(reinit_run_soft(&OPS, &env, f_page_rw) == REINIT_REFUSED && !f.rw_writes && !f.fini_calls);
+  OPS.ctx = &f; setup(&f, PHASE3_MODULE_PREPARED); M(&f)->init_calls = 0;
+  assert(reinit_run_soft(&OPS, &env, f_page_rw) == REINIT_REFUSED && !f.rw_writes && !f.fini_calls);
+  OPS.ctx = &f; setup(&f, PHASE3_MODULE_PREPARED); M(&f)->hello_calls = 0;
+  assert(reinit_run_soft(&OPS, &env, f_page_rw) == REINIT_REFUSED && !f.rw_writes && !f.fini_calls);
+  OPS.ctx = &f; setup(&f, PHASE3_MODULE_PREPARED); M(&f)->init_calls = M(&f)->hello_calls = 0; M(&f)->reserved = 1;
+  assert(reinit_run_soft(&OPS, &env, f_page_rw) == REINIT_REFUSED && !f.rw_writes && !f.fini_calls);
+  OPS.ctx = &f; setup(&f, PHASE3_MODULE_INITIALIZED);
+  assert(reinit_run_soft(&OPS, &env, f_page_rw) == REINIT_REFUSED && !f.rw_writes && !f.fini_calls);
+  OPS.ctx = &f; setup(&f, PHASE3_MODULE_FINALIZING);
   assert(reinit_run_soft(&OPS, &env, f_page_rw) == REINIT_REFUSED && !f.rw_writes && !f.fini_calls);
   OPS.ctx = &f; setup(&f, PHASE3_MODULE_ACTIVE); M(&f)->quarantined = 1;
   assert(reinit_run_soft(&OPS, &env, f_page_rw) == REINIT_REFUSED && !f.rw_writes && !f.fini_calls);

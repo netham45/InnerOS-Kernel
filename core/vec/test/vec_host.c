@@ -1373,6 +1373,33 @@ static void t_segments(void)
     }
 }
 
+static void set_futex_internal_error(struct lkl_vec_regs *r) { r->rax = (uint64_t)-512; }
+static void set_futex_eagain(struct lkl_vec_regs *r) { r->rax = (uint64_t)-11; }
+
+static void t_futex_errno_log(void)
+{
+    reset_world(); setup_frame(); g_ring_n = g_ring_lines = 0;
+    g_tf.tf_rax = 202; g_tf.tf_rsi = 0x189;
+    g_ext[E_SYS].mutate = set_futex_internal_error;
+    CHECK_EQ(lkl_dispatch(&g_td, NULL), LKL_VEC_EJUSTRETURN);
+    CHECK_EQ(g_tf.tf_rax, (uint64_t)-512);
+    CHECK_EQ(g_ring_lines, 1);
+    CHECK(strstr(g_ring, "op=9 flags=384 errno=-512 linux=-512 action=0") != NULL);
+
+    /* A front-door failure replaces an otherwise valid Linux result. */
+    g_tf.tf_rax = 202; g_ext[E_SYS].mutate = set_futex_eagain; g_ext[E_SYS].ret = -5;
+    CHECK_EQ(lkl_dispatch(&g_td, NULL), LKL_VEC_EJUSTRETURN);
+    CHECK_EQ(g_ring_lines, 2);
+    CHECK(strstr(g_ring, "errno=-5 linux=-11 action=-5") != NULL);
+
+    g_tf.tf_rax = 202; g_ext[E_SYS].ret = 0;
+    CHECK_EQ(lkl_dispatch(&g_td, NULL), LKL_VEC_EJUSTRETURN);
+    CHECK_EQ(g_ring_lines, 2); /* EAGAIN is expected. */
+    g_tf.tf_rax = 202; g_tf.tf_rsi = 0x81; g_ext[E_SYS].mutate = set_futex_internal_error;
+    CHECK_EQ(lkl_dispatch(&g_td, NULL), LKL_VEC_EJUSTRETURN);
+    CHECK_EQ(g_ring_lines, 2); /* A different opcode has different legal errnos. */
+}
+
 static void t_dispatch(void)
 {
     struct lkl_vec_stats st;
@@ -2016,6 +2043,7 @@ int main(void)
     t_segments();
     t_translations();
     t_dispatch();
+    t_futex_errno_log();
     t_perf();
     t_sclat();
     t_trace();

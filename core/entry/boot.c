@@ -1240,7 +1240,12 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
         goto early_teardown;
     *step = 5;                          /* disks */
     for (i = 0; i < bargs.ndisks; i++) {
-        e = lkl_dev_blk_add_file(td, &bargs.disks[i], &id);
+        lkl_u32 nqueues = 1;
+#ifdef LKL_SMP
+        if (bargs.ncpus > 1)
+            nqueues = bargs.ncpus;
+#endif
+        e = lkl_dev_blk_add_file(td, &bargs.disks[i], nqueues, &id);
         if (e && (bargs.disks[i].flags & LKL_BOOT_F_DISK_SWAP))
             e = lkl_core_swap_error(i, "open", (unsigned)e);
         if (e)

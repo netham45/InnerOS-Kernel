@@ -680,6 +680,62 @@ vec_log_unresumable(void *td, struct lkl_ktask *kt, struct vec_call *c, long act
     lkl_host_log_write(line, (int)n);
 }
 
+/* Capture the syscall result after Linux's exit-to-user work and after the
+ * native front door has applied its action.  In particular, a leaked internal
+ * -ERESTART* or a front-door error must never reach glibc's condvar wait.
+ * Keep diagnostics bounded and off the ordinary futex hot path. */
+static void
+vec_log_futex_wait_errno(struct lkl_ktask *kt, struct vec_call *c,
+                         u64 linux_result, long action)
+{
+    static u32 logged;
+    const char *prefix = "core: futex unexpected";
+    struct { const char *name; u64 value; unsigned base; } fields[8];
+    char line[320];
+    long long result = (long long)c->regs.rax;
+    long long raw = (long long)linux_result;
+    unsigned n = 0, i, k;
+
+    /* This is the exact pthread_cond_wait call in steamwebhelper's core.
+     * Other futex operations have different legitimate error sets (for
+     * example FUTEX_UNLOCK_PI can return EPERM). */
+    if (c->kind != VC_SYSCALL || c->regs.orig_rax != LKL_NR_FUTEX ||
+        c->regs.rsi != 0x189 || result >= 0 ||
+        result == -11 || result == -4 || result == -110)
+        return;
+    if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) >= 16)
+        return;
+
+    fields[0] = (typeof(fields[0])) { " tgid=", (u64)kt->linux_tgid, 10 };
+    fields[1] = (typeof(fields[0])) { " tid=", (u64)kt->linux_tid, 10 };
+    fields[2] = (typeof(fields[0])) { " uaddr=0x", c->regs.rdi, 16 };
+    fields[3] = (typeof(fields[0])) { " op=", c->regs.rsi & 127, 10 };
+    fields[4] = (typeof(fields[0])) { " flags=", c->regs.rsi & ~127ull, 10 };
+    fields[5] = (typeof(fields[0])) { " errno=-", (u64)-result, 10 };
+    fields[6] = (typeof(fields[0])) { raw < 0 ? " linux=-" : " linux=",
+                                      raw < 0 ? (u64)-raw : (u64)raw, 10 };
+    fields[7] = (typeof(fields[0])) { action < 0 ? " action=-" : " action=",
+                                      action < 0 ? (u64)-action : (u64)action, 10 };
+    for (i = 0; prefix[i]; i++)
+        line[n++] = prefix[i];
+    for (k = 0; k < 8; k++) {
+        char digits[20];
+        unsigned count = 0;
+        u64 value = fields[k].value;
+
+        for (i = 0; fields[k].name[i]; i++)
+            line[n++] = fields[k].name[i];
+        do {
+            digits[count++] = "0123456789abcdef"[value % fields[k].base];
+            value /= fields[k].base;
+        } while (value && count < sizeof(digits));
+        while (count)
+            line[n++] = digits[--count];
+    }
+    line[n++] = '\n';
+    lkl_host_log_write(line, (int)n);
+}
+
 /* Test-image-only CPU migration proof: td_oncpu is the host CPU, not Linux's UP CPU id. */
 lkl_u32
 lkl_vec_ia32_migration(const struct lkl_ktask *kt)
@@ -702,6 +758,7 @@ vec_handle(void *td, struct lkl_ktask *kt, struct vec_call *c)
     int r;
     int pri_lent = 0;
     long action;
+    u64 linux_result;
 
     if (lkl_host_is_dead()) {
         leave_dead(td);
@@ -751,6 +808,7 @@ vec_handle(void *td, struct lkl_ktask *kt, struct vec_call *c)
         return 1;
     }
     action = r == LKL_HOST_ENTRY_EXIT ? LKL_EXT_USER_EXIT : c->action;
+    linux_result = c->regs.rax;
     /* The core went DEAD (and its lease was quiesced) between the check above and this entry's lease acquisition: Linux refused the entry with -EPERM
      * (the quiesced lease's -1) instead of unwinding the frame.  That is the teardown, not a fault Linux could not answer: leave like the DEAD unwind
      * (no SIGKILL queued into a stopped Linux, no resume of a user image).  Seen in the ring of the m3bint11 Wayland run as
@@ -822,6 +880,8 @@ vec_handle(void *td, struct lkl_ktask *kt, struct vec_call *c)
             }
         }
     }
+    if (c->kind == VC_SYSCALL && action <= 0)
+        vec_log_futex_wait_errno(kt, c, linux_result, action);
     (void)lkl_vec_regs_to_tf(tf, pcb, &c->regs, kt->ia32_process);
     if (run.t2 != 0)
         vec_perf_record(kt, c, &run);

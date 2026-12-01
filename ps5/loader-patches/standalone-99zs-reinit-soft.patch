@@ -1,7 +1,7 @@
 diff -r a/include/loader_reinit1060.h b/include/loader_reinit1060.h
 --- a/include/loader_reinit1060.h
 +++ b/include/loader_reinit1060.h
-@@ -291,5 +291,111 @@
+@@ -291,5 +291,113 @@
    return REINIT_OK;
  }
  
@@ -9,10 +9,11 @@ diff -r a/include/loader_reinit1060.h b/include/loader_reinit1060.h
 +/*
 + * SOFT same-blob re-init (PHASE3_REINIT_SOFT, default off): the module installed on this boot IS the requested blob (same digest), so its CODE pages (RX), the router page, the landings and the
 + * page tables are already exactly what a re-init would publish.  What a core that has run needs is fresh DATA: the core's own lifecycle is one-way (BOOTING -> RUNNING -> HALTED/DEAD) and only a
-+ * new INIT, from the blob's initial data, makes it bootable again.  So: FINI (the module's own call, as in reinit_run), the same drain, then rewrite ONLY the segments the blob marks writable
-+ * through their virtual addresses (their leaves are already present, writable and NX: no leaf is changed, nothing is flushed), reset the module record to PREPARED and let the caller run the
-+ * normal attached INIT + stage.  There is no landing write, no leaf write, no temporary route, no sync, no bootstrap: o->landings / o->leaves are never called (the host test installs tripwires).
-+ * Every page to be written is checked first through page_rw (present + writable + NX) and a refusal writes nothing.  FINALIZED is resumable: every later step is idempotent.
++ * new INIT, from the blob's initial data, makes it bootable again.  So: FINI for ACTIVE (the module's own call, as in reinit_run); for PREPARED, which never reached INIT, require zero call counters;
++ * drain, rewrite ONLY the segments the blob marks writable through their virtual addresses (their leaves are already present, writable and NX: no leaf is changed, nothing is flushed), reset the
++ * module record to PREPARED and let the caller run the normal attached INIT + stage.  There is no landing write, no leaf write, no temporary route, no sync, no bootstrap: o->landings / o->leaves
++ * are never called (the host test installs tripwires). Every page to be written is checked first through page_rw (present + writable + NX) and a refusal writes nothing.
++ * FINALIZED is resumable: every later step is idempotent.
 + */
 +typedef int (*reinit_page_rw_fn)(void *ctx, uint64_t address);
 +
@@ -30,7 +31,8 @@ diff -r a/include/loader_reinit1060.h b/include/loader_reinit1060.h
 +  if (phase2_global_validate(&g) || g.state != PHASE2_ROUTER_LIVE || g.quarantined || g.attachment_count || g.inflight || g.attached_proc ||
 +      m.magic != REINIT_MODULE_MAGIC || m.generation != PHASE3_GENERATION || m.quarantined || m.inflight || m.attached_proc || m.image_address != image ||
 +      m.image_size != size || PHASE3_BLOB_IMAGE_OFFSET + size > g.code_size ||
-+      (m.state != PHASE3_MODULE_ACTIVE && m.state != PHASE3_MODULE_FINALIZED) || memcmp(m.digest, blob->header.digest, sizeof(m.digest))) {
++      (m.state != PHASE3_MODULE_ACTIVE && m.state != PHASE3_MODULE_FINALIZED &&
++       (m.state != PHASE3_MODULE_PREPARED || m.init_calls || m.hello_calls || m.reserved)) || memcmp(m.digest, blob->header.digest, sizeof(m.digest))) {
 +    o->mark(o->ctx, "reinit-soft-refused", m.state, g.state);
 +    return REINIT_REFUSED;
 +  }
@@ -70,7 +72,7 @@ diff -r a/include/loader_reinit1060.h b/include/loader_reinit1060.h
 +      return REINIT_FINI_AMBIGUOUS;
 +    }
 +  }
-+  if (m.state == PHASE3_MODULE_FINALIZING) {
++  if (m.state == PHASE3_MODULE_FINALIZING || m.state == PHASE3_MODULE_PREPARED) {
 +    if (reinit_drain(o, e)) {
 +      reinit_quarantine(o, e, &g, &m, "reinit-drain-failed");
 +      return REINIT_DRAIN_FAILED;

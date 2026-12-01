@@ -65,6 +65,7 @@ int  lkl_trigger_irq(int irq);
 
 #define VRING_DESC_F_NEXT           1u
 #define VRING_DESC_F_WRITE          2u
+#define VRING_DESC_F_INDIRECT       4u
 
 struct vring_desc {
     u64 addr;
@@ -108,6 +109,9 @@ struct dev_vreq_item {
     struct dev_vq *q;
     u16 idx;
     u16 head;
+    u16 first;
+    struct vring_desc *chain;
+    struct vring_desc *tail;
 };
 
 #define DEV_CONTAINER_OF(ptr, type, member) \
@@ -315,12 +319,14 @@ dev_virtio_req_complete(struct dev_vreq *req, u32 len)
     if (!async)
         SET_LAST_AVAIL(q, avail_idx + 1);
 
-    /* Always signal when the driver has no buffer left; otherwise follow the
-     * EVENT_IDX protocol (the driver publishes used_event). */
-    if (LAST_AVAIL(q) == get_avail_idx(q))
-        send_irq = 1;
-    if (send_irq || need_event(get_used_event(q), get_used_idx(q), q->last_used_idx_signaled)) {
-        q->last_used_idx_signaled = get_used_idx(q);
+    if (dev->device_id == DEV_VIRTIO_ID_BLOCK) {
+        /* Consuming all available heads does not mean the driver is out of
+         * buffers: other workers may still own them. Honor the driver's
+         * EVENT_IDX arm; its recheck pairs with the post-index barrier. */
+        send_irq = need_event(get_used_event(q), used_idx, (u16)(used_idx - 1));
+    } else if (LAST_AVAIL(q) == get_avail_idx(q) ||
+               need_event(get_used_event(q), used_idx, q->last_used_idx_signaled)) {
+        q->last_used_idx_signaled = used_idx;
         send_irq = 1;
     }
     if (async)
@@ -332,16 +338,11 @@ dev_virtio_req_complete(struct dev_vreq *req, u32 len)
 
 /* ---- request assembly --------------------------------------------------------------- */
 
-static struct vring_desc *
-desc_at(struct dev_vq *q, u16 idx)
-{
-    return &q->desc[idx & (q->num - 1)];
-}
-
 static void
-add_buf(struct dev_vreq *req, struct vring_desc *d, int lazy)
+add_buf(struct dev_vreq *req, const struct vring_desc *d)
 {
-    if (!guest_range_ok(d->addr, d->len))
+    if (!guest_range_ok(d->addr, d->len) || d->len > ~0u - req->total_len ||
+        (d->flags & VRING_DESC_F_INDIRECT))
         VIRTIO_PANIC();
     if (req->buf_count < DEV_VIRTIO_REQ_MAX_BUFS) {
         struct dev_iovec *b = &req->buf[req->buf_count];
@@ -349,8 +350,6 @@ add_buf(struct dev_vreq *req, struct vring_desc *d, int lazy)
         b->iov_base = (void *)(unsigned long)d->addr;
         b->iov_len = d->len;
         req->buf_write[req->buf_count] = (d->flags & VRING_DESC_F_WRITE) != 0;
-    } else if (!lazy) {
-        VIRTIO_PANIC();
     }
     req->buf_count++;                   /* a lazy device's count goes beyond the inline arrays */
     req->total_len += d->len;
@@ -364,7 +363,7 @@ process_one(struct dev_vdev *dev, int qidx)
     u16 head = q->avail->ring[idx & (q->num - 1)];
     struct dev_vreq_item *item;
     struct vring_desc *desc;
-    u16 n = 0;
+    u32 table_count = q->num, limit;
     int result;
 
     if (head >= q->num)
@@ -384,17 +383,30 @@ process_one(struct dev_vdev *dev, int qidx)
     item->dev = dev;
     item->q = q;
     item->idx = idx;
-    desc = desc_at(q, head);
+    item->chain = q->desc;
+    item->first = head;
+    desc = &q->desc[head];
+    limit = dev->bufs_lazy ? (dev->max_chain != 0 ? dev->max_chain : q->num) : DEV_VIRTIO_REQ_MAX_BUFS;
+    if (desc->flags & VRING_DESC_F_INDIRECT) {
+        if (!(dev->driver_features & (1ull << DEV_VIRTIO_F_INDIRECT_DESC)) ||
+            (desc->flags & (VRING_DESC_F_NEXT | VRING_DESC_F_WRITE)) != 0 ||
+            (desc->addr % sizeof(*desc)) != 0 || (desc->len % sizeof(*desc)) != 0 ||
+            !guest_range_ok(desc->addr, desc->len) || desc->len / sizeof(*desc) > limit)
+            VIRTIO_PANIC();
+        table_count = desc->len / sizeof(*desc);
+        item->chain = (struct vring_desc *)(unsigned long)desc->addr;
+        item->first = 0;
+        desc = item->chain;
+    }
     for (;;) {
-        add_buf(&item->req, desc, dev->bufs_lazy);
+        add_buf(&item->req, desc);
         if (!(desc->flags & VRING_DESC_F_NEXT))
             break;
-        if (dev->bufs_lazy ? ++n >= q->num : (++n >= DEV_VIRTIO_REQ_MAX_BUFS || item->req.buf_count >= DEV_VIRTIO_REQ_MAX_BUFS))
+        if (item->req.buf_count >= limit || item->req.buf_count >= table_count || desc->next >= table_count)
             VIRTIO_PANIC();
-        if (desc->next >= q->num)
-            VIRTIO_PANIC();
-        desc = desc_at(q, desc->next);
+        desc = &item->chain[desc->next];
     }
+    item->tail = desc;
     /* Only the block device owns asynchronous requests.  Reserve the head
      * before publishing the job: a worker may complete it immediately. */
     if (q->used_lock != NULL)
@@ -405,26 +417,46 @@ process_one(struct dev_vdev *dev, int qidx)
     return result;
 }
 
+struct dev_iovec
+dev_virtio_req_tail(struct dev_vreq *req)
+{
+    struct dev_vreq_item *item = DEV_CONTAINER_OF(req, struct dev_vreq_item, req);
+
+    return (struct dev_iovec){ (void *)(unsigned long)item->tail->addr, item->tail->len };
+}
+
+static void
+req_slice(struct dev_vreq *req, u32 first, struct dev_iovec *iov, u8 *write, u32 count)
+{
+    struct dev_vreq_item *item = DEV_CONTAINER_OF(req, struct dev_vreq_item, req);
+    const struct vring_desc *desc = &item->chain[item->first];
+
+    /* The guest keeps this validated chain unchanged until we publish used. */
+    while (first--)
+        desc = &item->chain[desc->next];
+    for (u32 n = 0; n < count; n++) {
+        iov[n].iov_base = (void *)(unsigned long)desc->addr;
+        iov[n].iov_len = desc->len;
+        if (write != NULL)
+            write[n] = (desc->flags & VRING_DESC_F_WRITE) != 0;
+        if (n + 1 != count)
+            desc = &item->chain[desc->next];
+    }
+}
+
+void
+dev_virtio_req_slice(struct dev_vreq *req, u32 first, struct dev_iovec *iov, u32 count)
+{
+    req_slice(req, first, iov, NULL, count);
+}
+
 u32
 dev_virtio_req_chain(struct dev_vreq *req, struct dev_iovec *iov, u8 *write, u32 max)
 {
-    struct dev_vreq_item *item = DEV_CONTAINER_OF(req, struct dev_vreq_item, req);
-    struct dev_vq *q = item->q;
-    struct vring_desc *desc = desc_at(q, item->head);
-    u32 n = 0;
+    u32 count = req->buf_count;
 
-    for (;;) {
-        if (n < max) {
-            iov[n].iov_base = (void *)(unsigned long)desc->addr;
-            iov[n].iov_len = desc->len;
-            write[n] = (desc->flags & VRING_DESC_F_WRITE) != 0;
-        }
-        n++;
-        if (!(desc->flags & VRING_DESC_F_NEXT) || n >= req->buf_count)
-            break;                      /* the chain was validated (length, loops, ranges) when the request was taken */
-        desc = desc_at(q, desc->next);
-    }
-    return n;
+    req_slice(req, 0, iov, write, max < count ? max : count);
+    return count;
 }
 
 static void

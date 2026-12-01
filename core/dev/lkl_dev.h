@@ -51,10 +51,10 @@ void lkl_dev_fini(void);
 /* Disks.  `boot_td` is the BOOT caller's struct thread * (owner of disk->fd): the file is fget()ed from it on the
  * calling thread and finstall()ed, by an I/O worker kthread (a thread of the kproc "lkl": finstall/fdalloc require
  * td == curthread), into the kproc's table so the workers can address it; the BOOT caller's descriptor is left
- * untouched.  disk->size must be a nonzero multiple of 512.  Devices can only
- * be added before the kernel runs (EBUSY otherwise).  *id_out (optional) is
- * the virtio-mmio index (cmdline order). */
-int  lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, int *id_out);
+ * untouched.  disk->size must be a nonzero multiple of 512.  nqueues is the
+ * configured Linux CPU count (1 for UP).  Devices can only be added before the
+ * kernel runs (EBUSY otherwise).  *id_out (optional) is the MMIO device index. */
+int  lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, lkl_u32 nqueues, int *id_out);
 
 /* Virtio-net with a virtual router (core/dev/dev_net_nic.c) that answers ARP for the gateway, DHCP (lease of `guest_ipv4`, NULL or
  * 0.0.0.0 = 10.0.2.15; router 10.0.2.2; DNS 1.1.1.1 / 8.8.8.8) and ICMP echo to the gateway through the RX queue.  Guest sockets use host sockets (core/net/net_sock.c); the NIC
