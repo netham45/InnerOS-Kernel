@@ -1082,12 +1082,9 @@ static void lkl_bind_host_task(struct task_struct *task, enum lkl_host_bind_kind
 	if (attach) {
 		unsigned long irq_flags;
 
-		cpu = raw_smp_processor_id();
-		local_irq_save(irq_flags);
-		rcu_note_context_switch(false);
-		local_irq_restore(irq_flags);
 		/* exit_mm() leaves a lazy reference that context_switch()
-		 * would overwrite when it lends the carrier's active_mm.
+		 * would overwrite when it lends the carrier's active_mm. Drop it
+		 * with IRQs enabled: the final mmdrop can wait for remote CPUs.
 		 */
 		if (!task->mm && task->active_mm) {
 			struct mm_struct *mm = task->active_mm;
@@ -1095,9 +1092,31 @@ static void lkl_bind_host_task(struct task_struct *task, enum lkl_host_bind_kind
 			task->active_mm = NULL;
 			mmdrop_lazy_tlb(mm);
 		}
+		cpu = raw_smp_processor_id();
+		/*
+		 * An IRQ drained during mmdrop may have attached this task on
+		 * this very thread. Only that fully bound state can skip the
+		 * attach; all other unexpected states still fail the scheduler
+		 * predicate below.
+		 */
+		local_irq_save(irq_flags);
+		if (unlikely(!READ_ONCE(task->thread.ext_user_parked) &&
+			     current == task && READ_ONCE(ti->tid) == tid &&
+			     READ_ONCE(task->on_cpu) &&
+			     READ_ONCE(task->on_rq))) {
+			local_irq_restore(irq_flags);
+			return;
+		}
+		/*
+		 * IRQ restore can drain a timer/IPI and re-enter detached
+		 * scheduling. Finish the parked transition and install the
+		 * carrier identity first so it cannot attach twice.
+		 */
+		rcu_note_context_switch(false);
 		BUG_ON(!lkl_sched_attach_parked(task, tid));
 		preempt_count_set(FORK_PREEMPT_COUNT);
 		lkl_thread_token_enter(cpu);
+		local_irq_restore(irq_flags);
 	}
 
 retry:

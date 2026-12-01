@@ -968,6 +968,54 @@ def carrier_schedule_model():
                 return False
     return True
 
+def parked_attach_reentry_model():
+    """IRQ drain must not recursively attach a task during its first attach."""
+    from pathlib import Path
+    from _src import read_source
+
+    root = Path(__file__).resolve().parents[1]
+    source = read_source(root, 'kernel/arch/lkl/kernel/threads.c')
+    begin = source.index('static void lkl_bind_host_task(')
+    end = source.index('\nretry:', begin)
+    attach = source[begin:end]
+    start = attach.index('if (attach) {')
+    attach = attach[start:]
+    drop = attach.index('mmdrop_lazy_tlb(mm);')
+    mask = attach.index('local_irq_save(irq_flags);')
+    place = attach.index('lkl_sched_attach_parked(task, tid)')
+    identity = attach.index('lkl_thread_token_enter(cpu);')
+    unmask = attach.index('local_irq_restore(irq_flags);', identity)
+    check = attach.index('READ_ONCE(task->thread.ext_user_parked)')
+    if not drop < mask < check < place < identity < unmask:
+        return False
+    already_bound = attach[check:place]
+    if not all(term in already_bound for term in (
+        'current == task', 'READ_ONCE(ti->tid) == tid',
+        'READ_ONCE(task->on_cpu)', 'READ_ONCE(task->on_rq)',
+        'return;')):
+        return False
+
+    def survives_interrupt(restore_at):
+        for arrival in ('before-rcu', 'after-rcu', 'after-place', 'after-identity'):
+            parked, bound, pending = True, False, False
+            for stage in ('before-rcu', 'after-rcu', 'after-place',
+                          'after-identity'):
+                pending |= stage == arrival
+                if stage == 'after-place':
+                    parked = False
+                if stage == 'after-identity':
+                    bound = True
+                if pending and stage == restore_at:
+                    # Restoring IRQs invokes the scheduler while the outer
+                    # attach is still on this native thread's stack.
+                    if parked or not bound:
+                        return False
+                    pending = False
+        return True
+
+    return survives_interrupt('after-identity') and not survives_interrupt(
+        'after-rcu')
+
 
 def carrier_capacity_model(saturate):
     """Model 16(a): the physical slot, a FIFO grant, and delayed posters.
@@ -1192,7 +1240,7 @@ def main():
     cases += ('identity-rcu',)
     cases += ('current-record',)
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument('--case', choices=cases + ('carrier-schedule', 'owner-split', 'advisory'))
+    p.add_argument('--case', choices=cases + ('carrier-schedule', 'parked-attach', 'owner-split', 'advisory'))
     p.add_argument('--mutation', choices=MUTANTS)
     p.add_argument('--selftest', action='store_true')
     a = p.parse_args()
@@ -1221,6 +1269,7 @@ def main():
         ok &= nap_site_model()
         ok &= relax_policy_model()
         ok &= carrier_schedule_model()
+        ok &= parked_attach_reentry_model()
         ok &= carrier_capacity_model(True) and not carrier_capacity_model(False)
         ok &= carrier_credit_model()
         ok &= carrier_lifetime_model()
@@ -1238,6 +1287,10 @@ def main():
         return 1
     if a.case == 'carrier-schedule':
         ok = carrier_schedule_model()
+        print('RESULT', 'OK' if ok else 'FAIL')
+        return 0 if ok else 1
+    if a.case == 'parked-attach':
+        ok = parked_attach_reentry_model()
         print('RESULT', 'OK' if ok else 'FAIL')
         return 0 if ok else 1
     if a.mutation:
