@@ -375,6 +375,11 @@ Fix that must cover (b) whatever (a) is: (1) the session refuses to BOOT a root 
 
 ## Profiling groups and the crash ladder (m3br crashed twice; second time with the verified root)
 
+The current release still uses mask 63 for futex/workqueue aggregates (bit 1),
+native fault entry phase sums (bit 2), FT/MW, the sampler and stack sampling.
+The detailed lease and per-entry/per-syscall tables described in the historical
+run below now require BOOT `--perf` or a `CORE_DIAG=1` build.
+
 Second crash (`artifacts/ps5-loader-review/g24-m3br-profile-verified-compositor.log`, `artifacts/ps5/20261121T095638390856Z-loader-g24-m3br-profile-verified-resident`): verified root `da2319bf...`, INIT+PREPARE of m3br ok, installer ok, launch, then the compositor's 9530 log port never opened and the console stopped answering.  The root image is ruled out.  Two things changed against the healthy m3bo3 run: the blob AND the compositor (WineVenus' profile installer d2a672bb... embeds ea26..., whose BOOT sets `LKL_BOOT_F_PAD_INPUT`, so BOOT creates two more virtio-input devices; m3bo3 booted with the old compositor).  Crash 1 happened inside BOOT (after +137 ms), crash 2 before the compositor logged anything, i.e. before ATTACH/BOOT: only code that is live without a BOOT can explain crash 2 from the blob side (the host-layer hooks in idle kthreads and the ops-table wrappers); PAD_INPUT, PERF, the kernel accounting and the sampler cannot (they run in or after BOOT).  Neither crash left a post-mortem, so no group is proven.
 
 **Every m3br-over-m3bo3 change that can run before BOOT returns, by group (each is now a compile-time group, PS5 default OFF; `-DLKL_PROF_GROUPS=<mask>` via PS5_EXTRA_CFLAGS, `lkl_target.h`):**

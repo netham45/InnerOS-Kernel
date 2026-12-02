@@ -1078,7 +1078,7 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
     lkl_u32 i, n;
     int e, id;
     lkl_u32 st;
-    int run_fs = 0;
+    int run_fs = 0, detail_prof;
 
     if (!lkl_cas32(&lkl_keep.booted, 0, 1))
         return LKL_EBUSY;
@@ -1383,7 +1383,10 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
     lkl_guard_arm();                    /* tables are final: shadow them for the DEAD-time comparison (guard.c) */
 
     lkl_vec_ept_track_enable(LKL_TARGET_EPT_PROBE);             /* the last syscall of every endpoint (ps5: ept; default off) */
-    lkl_cpu_prof_configure((LKL_TARGET_PROF_KERNEL ? 15u : 0u) | (LKL_TARGET_RCU_NOWAKE ? 32u : 0u) | (LKL_TARGET_SWTRACE ? 64u : 0u));   /* the kernel's profiling group (off by default); before the kernel runs its first slice */
+    detail_prof = LKL_PROF_DETAIL || (bargs.flags & LKL_BOOT_F_PERF);
+    /* Keep futex/workqueue aggregates; sample detailed slices/binds only on request. */
+    lkl_cpu_prof_configure((LKL_TARGET_PROF_KERNEL ? 6u : 0u) | (detail_prof ? 9u : 0u) |
+                           (LKL_TARGET_RCU_NOWAKE ? 32u : 0u) | (LKL_TARGET_SWTRACE ? 64u : 0u));
     *step = 8;                          /* lkl_start_kernel */
     e = lkl_core_guarded(td, start_body, (void *)0);
     if (e == LKL_EOWNERDEAD)
@@ -1444,8 +1447,9 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
     if (bargs.flags & LKL_BOOT_F_FASTFUTEX)
 #endif
         lkl_vec_fastfutex_enable();
-    lkl_vec_sclat_enable(LKL_TARGET_PROF_KERNEL && LKL_TARGET_PROF_PERF);                   /* per-stage histograms of the "sclat" microbenchmark thread (docs/PS5_SYSCALL_TIMING.md) */
-    lkl_vec_perf_enable((bargs.flags & LKL_BOOT_F_PERF) != 0 || LKL_TARGET_PROF_PERF);      /* default off: the entry path then pays one load; the PS5 profile keeps it on (per-syscall timing) */
+    lkl_vec_sclat_enable(detail_prof);
+    lkl_vec_perf_enable((detail_prof ? LKL_VEC_PERF_DETAIL : 0u) |
+                        (detail_prof || LKL_TARGET_PROF_FAULT ? LKL_VEC_PERF_FAULT : 0u));
     if (bargs.flags & LKL_BOOT_F_TRACE) {                   /* default off: the syscall/process trace ring (freed by lkl_core_teardown) */
         void *tb = lkl_core_host_ops.mem_alloc(LKL_TRACE_RING_EVENTS * sizeof(struct lkl_trace_event));
 

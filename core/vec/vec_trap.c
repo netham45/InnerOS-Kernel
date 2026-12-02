@@ -25,7 +25,6 @@ lkl_sv_trap(void *td)
     }
     VEC_STAT(page_faults);
     c.kind = VC_PFAULT;
-    c.t0 = lkl_vec_perf_stamp();
     lkl_vec_regs_from_tf(tf, TD_PCB(td), (u64)-1, &c.regs);
     c.address = TF64(tf, tf_addr);
     c.error_code = (u32)TF64(tf, tf_err);

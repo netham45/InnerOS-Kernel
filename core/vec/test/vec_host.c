@@ -884,7 +884,7 @@ static void t_sclat(void)
     CHECK_EQ(lkl_vec_sclat_bucket_mid(18), 52);         /* [48, 56) */
     CHECK_EQ(lkl_vec_sclat_bucket_mid(35), 960);        /* [896, 1024) */
     /* off: nothing recorded */
-    reset_world(); setup_frame(); lkl_vec_perf_enable(1); lkl_vec_sclat_enable(0);
+    reset_world(); setup_frame(); lkl_vec_perf_enable(LKL_VEC_PERF_DETAIL); lkl_vec_sclat_enable(0);
     g_ext[E_SYS].mutate = sclat_mutate; g_tf.tf_rax = 39; lkl_fetch_syscall_args(&g_td); g_ext[E_SYS].ret = 0;
     CHECK_EQ(lkl_dispatch(&g_td, NULL), LKL_VEC_EJUSTRETURN);
     lkl_vec_sclat_take(&h);
@@ -969,7 +969,7 @@ static void t_perf(void)
     memset(&sp, 0, sizeof(sp)); lkl_vec_perf_get(&sp);
     CHECK_EQ(sp.entries[0], 0); CHECK_EQ(sp.flags & LKL_PERF_F_ON, 0);
     /* on: one syscall entry with kernel stamps 100/150/400 -> LEASE_WAIT 50 (bucket 6), LINUX 250 (bucket 8) */
-    reset_world(); setup_frame(); lkl_vec_perf_enable(1);
+    reset_world(); setup_frame(); lkl_vec_perf_enable(LKL_VEC_PERF_DETAIL);
     g_stamps.enter = 100; g_stamps.acquired = 150; g_stamps.released = 400;
     g_tf.tf_rax = 39; lkl_fetch_syscall_args(&g_td); g_ext[E_SYS].ret = 0;
     CHECK_EQ(lkl_dispatch(&g_td, NULL), LKL_VEC_EJUSTRETURN);
@@ -990,7 +990,25 @@ static void t_perf(void)
     CHECK_EQ(lkl_dispatch(&g_td, NULL), LKL_VEC_EJUSTRETURN);
     memset(&sp, 0, sizeof(sp)); lkl_vec_perf_get(&sp);
     CHECK_EQ(sp.entries[0], 1); CHECK_EQ(sp.flags & LKL_PERF_F_ON, 0);
-    lkl_vec_perf_enable(1); memset(&sp, 0, sizeof(sp)); lkl_vec_perf_get(&sp); CHECK_EQ(sp.entries[0], 0);
+    lkl_vec_perf_enable(LKL_VEC_PERF_DETAIL); memset(&sp, 0, sizeof(sp)); lkl_vec_perf_get(&sp); CHECK_EQ(sp.entries[0], 0);
+    lkl_vec_perf_enable(0);
+
+    /* Release fault timing does not turn on syscall entry instrumentation. */
+    lkl_vec_perf_enable(LKL_VEC_PERF_FAULT);
+    reset_world(); setup_frame();
+    g_tf.tf_rax = 39; lkl_fetch_syscall_args(&g_td); g_ext[E_SYS].ret = 0;
+    CHECK_EQ(lkl_dispatch(&g_td, NULL), LKL_VEC_EJUSTRETURN);
+    g_tf.tf_addr = 0x7f0012345000; g_tf.tf_err = 0x6;
+    g_ext[E_PF].ret = 0;
+    CHECK_EQ(lkl_sv_trap(&g_td), 0);
+    memset(&sp, 0, sizeof(sp)); lkl_vec_perf_get(&sp);
+    CHECK_EQ(sp.flags, 0); CHECK_EQ(sp.entries[0], 0); CHECK_EQ(sp.entries[1], 0);
+    {
+        lkl_u64 calls, pre, ext, post;
+
+        lkl_vec_fault_perf_get(&calls, &pre, &ext, &post);
+        CHECK_EQ(calls, 1); CHECK(pre > 0); CHECK(ext > 0); CHECK(post > 0);
+    }
     lkl_vec_perf_enable(0);
 }
 

@@ -66,7 +66,6 @@ lkl_sv_sendsig(void *catcher, void *ksi, void *mask)
     } else if (is_hardware(signo, code) && trapno == (int)VK->k_T_PAGEFLT &&
                (signo == BSD_SIGSEGV || signo == BSD_SIGBUS)) {
         c.kind = VC_PFAULT;
-        c.t0 = lkl_vec_perf_stamp();
         c.address = addr;
         c.error_code = (u32)TF64(tf, tf_err);
         VEC_STAT(page_faults);

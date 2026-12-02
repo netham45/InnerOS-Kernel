@@ -34,18 +34,22 @@ static struct vec_perf_counters perf;
 static u64 fault_perf[4];      /* native fault entries (VC_PFAULT/VC_FAULT): calls, PRE, EXT, POST cycle sums */
 
 void
-lkl_vec_perf_enable(int on)
+lkl_vec_perf_enable(unsigned int flags)
 {
-    if (on) {
+    if (flags & LKL_VEC_PERF_DETAIL) {
         u64 *p = (u64 *)&perf;
         unsigned i;
 
         for (i = 0; i < sizeof(perf) / sizeof(u64); i++)
             __atomic_store_n(&p[i], 0, __ATOMIC_RELAXED);
+    }
+    if (flags & LKL_VEC_PERF_FAULT) {
+        unsigned i;
+
         for (i = 0; i < 4; i++)
             __atomic_store_n(&fault_perf[i], 0, __ATOMIC_RELAXED);
     }
-    __atomic_store_n(&perf_enabled, on ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&perf_enabled, flags, __ATOMIC_RELEASE);
 }
 
 /* ---- per-stage latency histograms of the microbenchmark thread (lkl_vec.h struct lkl_vec_sclat) ---- */
@@ -155,17 +159,10 @@ lkl_vec_fault_perf_get(lkl_u64 *calls, lkl_u64 *pre, lkl_u64 *ext, lkl_u64 *post
     *post = __atomic_load_n(&fault_perf[3], __ATOMIC_RELAXED);
 }
 
-/* The perf stamp for entries that are not lkl_dispatch (0 = PERF off). */
-u64
-lkl_vec_perf_stamp(void)
-{
-    return __atomic_load_n(&perf_enabled, __ATOMIC_RELAXED) ? perf_tsc() : 0;
-}
-
 int
 lkl_vec_perf_on(void)
 {
-    return __atomic_load_n(&perf_enabled, __ATOMIC_RELAXED) != 0;
+    return (__atomic_load_n(&perf_enabled, __ATOMIC_RELAXED) & LKL_VEC_PERF_DETAIL) != 0;
 }
 
 static void
@@ -230,7 +227,7 @@ vec_stack_fn(void *arg)
     struct vec_call *c = r->c;
     void *task = r->kt->handle;
 
-    if (lkl_vec_perf_on())
+    if (c->t0)
         r->t1 = perf_tsc();
     lkl_prof(LKL_PROF_LINUX_BEGIN, (u64)(unsigned long)r->kt, c->kind);
     switch (c->kind) {
@@ -513,22 +510,14 @@ sclat_record(const struct vec_call *c, const struct vec_run *run, const struct p
 }
 
 static void
-vec_perf_record(struct lkl_ktask *kt, struct vec_call *c, struct vec_run *run)
+vec_perf_record(struct lkl_ktask *kt, struct vec_call *c, struct vec_run *run, u64 t3)
 {
     struct perf_kstamps ks = { 0, 0, 0 };
-    u64 t3 = perf_tsc();
 
     __atomic_fetch_add(&perf.entries[c->kind == VC_SYSCALL ? 0 : (c->kind == VC_PFAULT || c->kind == VC_FAULT) ? 1 : 2], 1,
         __ATOMIC_RELAXED);
     if (c->t0 && run->t1 >= c->t0)
         perf_add(LKL_PERF_PRE, run->t1 - c->t0);
-    if (c->kind == VC_PFAULT || c->kind == VC_FAULT) {
-        __atomic_fetch_add(&fault_perf[0], 1, __ATOMIC_RELAXED);
-        if (c->t0 && run->t1 >= c->t0)
-            __atomic_fetch_add(&fault_perf[1], run->t1 - c->t0, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&fault_perf[2], run->t2 - run->t1, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&fault_perf[3], t3 - run->t2, __ATOMIC_RELAXED);
-    }
     perf_add(LKL_PERF_EXT, run->t2 - run->t1);
     perf_add(LKL_PERF_POST, t3 - run->t2);
     if (lkl_external_task_acct_stamps(kt->handle, &ks) == 0 && ks.acquired >= ks.enter && ks.released >= ks.acquired &&
@@ -547,6 +536,23 @@ vec_perf_record(struct lkl_ktask *kt, struct vec_call *c, struct vec_run *run)
         if (got && st[7] && ks.released != 0 && run->t1 >= c->t0 && ks.enter >= run->t1 && st[5] <= ks.released && ks.released <= run->t2 && run->t2 <= t3)
             sclat_record(c, run, &ks, t3, st);
     }
+}
+
+static void
+vec_profile_entry(struct lkl_ktask *kt, struct vec_call *c, struct vec_run *run)
+{
+    unsigned int flags = __atomic_load_n(&perf_enabled, __ATOMIC_RELAXED);
+    u64 t3 = perf_tsc();
+
+    if ((flags & LKL_VEC_PERF_FAULT) && (c->kind == VC_PFAULT || c->kind == VC_FAULT)) {
+        __atomic_fetch_add(&fault_perf[0], 1, __ATOMIC_RELAXED);
+        if (run->t1 >= c->t0)
+            __atomic_fetch_add(&fault_perf[1], run->t1 - c->t0, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&fault_perf[2], run->t2 - run->t1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&fault_perf[3], t3 - run->t2, __ATOMIC_RELAXED);
+    }
+    if (flags & LKL_VEC_PERF_DETAIL)
+        vec_perf_record(kt, c, run, t3);
 }
 
 /* Native user time (plan 5 Scheduling): the thread's td_uticks advance only in user mode, so the delta since the previous
@@ -800,8 +806,14 @@ vec_handle(void *td, struct lkl_ktask *kt, struct vec_call *c)
         kt->fault_trap = c->kind == VC_PFAULT ? 14 : c->trap_number;
         kt->fault_valid = 1;
     }
-    if (lkl_vec_perf_on() && c->kind != VC_SYSCALL)
-        c->t0 = perf_tsc();            /* only lkl_dispatch stamps its own t0; the other creators leave it unset */
+    if (c->kind != VC_SYSCALL) {
+        unsigned int flags = __atomic_load_n(&perf_enabled, __ATOMIC_RELAXED);
+        unsigned int mask = LKL_VEC_PERF_DETAIL;
+
+        if (c->kind == VC_PFAULT || c->kind == VC_FAULT)
+            mask |= LKL_VEC_PERF_FAULT;
+        c->t0 = flags & mask ? perf_tsc() : 0;
+    }
     vec_note_user_time(td, kt);
     if (lkl_host_pri_hook != NULL) {
         if (__atomic_load_n(&kt->pri_slept, __ATOMIC_RELAXED))
@@ -899,7 +911,7 @@ vec_handle(void *td, struct lkl_ktask *kt, struct vec_call *c)
         vec_log_futex_wait_errno(kt, c, linux_result, action);
     (void)lkl_vec_regs_to_tf(tf, pcb, &c->regs, kt->ia32_process);
     if (run.t2 != 0)
-        vec_perf_record(kt, c, &run);
+        vec_profile_entry(kt, c, &run);
     /* FreeBSD SIGKILL arrived while Linux ran this task but not while it slept (the sleep hook saw nothing): left alone the
      * user boundary would sigexit the BSD process with the Linux task still alive.  Queue the Linux SIGKILL now and let
      * Linux run its exit-to-user work, which ends in the EXIT lifecycle action. */
@@ -924,7 +936,7 @@ vec_int80(void *td, struct lkl_ktask *kt, void *tf)
     if (TF64(tf, tf_cs) != VK->k_UCODESEL)
         VEC_STAT(compat_syscalls);
     c.kind = VC_SYSCALL;
-    c.t0 = __atomic_load_n(&perf_enabled, __ATOMIC_RELAXED) ? perf_tsc() : 0;
+    c.t0 = lkl_vec_perf_on() ? perf_tsc() : 0;
     c.action = 0;
     lkl_vec_regs_from_tf(tf, TD_PCB(td), priv, &c.regs);
     c.regs.rax = priv;                          /* the image's rax is the number Linux runs; the arguments stay in ebx/ecx/edx where Linux reads them */
@@ -1002,7 +1014,7 @@ lkl_dispatch(void *td, void *uap)
     if (TF64(tf, tf_cs) != VK->k_UCODESEL || vec_entry_is_int80(tf))
         return vec_int80(td, kt, tf);
     c.kind = VC_SYSCALL;
-    c.t0 = __atomic_load_n(&perf_enabled, __ATOMIC_RELAXED) ? perf_tsc() : 0;
+    c.t0 = lkl_vec_perf_on() ? perf_tsc() : 0;
     lkl_vec_regs_from_tf(tf, TD_PCB(td), TF64(tf, tf_rax), &c.regs);
     if (__builtin_expect(__atomic_load_n(&ept_track, __ATOMIC_RELAXED), 0))
         ept_begin(kt, &c.regs);

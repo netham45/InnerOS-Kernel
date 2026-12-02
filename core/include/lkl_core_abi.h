@@ -441,7 +441,7 @@ struct lkl_ctl_state_args {
                                        endpoint processes and threads inherit it from their creating thread.  Mitigation for the stock-Wine XSAVEC dispatcher hazard
                                        (docs/KERNEL_LKL_KPI.md): all Linux threads then share one FreeBSD CPU (about 65% slower Firefox shots, wake-to-run ~3x faster).
                                        Recorded in LKL_SNAP_CORE boot_flags and host_one_cpu_plus1.  Never set on the PS5. */
-#define LKL_BOOT_F_PERF        0x4u /* default off: stamp every vec entry with TSC and accumulate phase sums/histograms (LKL_SNAP_PERF) */
+#define LKL_BOOT_F_PERF        0x4u /* enable detailed vec entry, kernel slice and syscall timing (LKL_SNAP_PERF) */
 #define LKL_BOOT_F_EARLY_MOUNTS 0x2u /* with MOUNT_ROOT: after the root switch mount the API filesystems a PID 1 expects:
                                        proc on /proc, sysfs on /sys, devtmpfs on /dev, devpts on /dev/pts
                                        ("newinstance,ptmxmode=0666,mode=0620"), cgroup2 on /sys/fs/cgroup (mkdir first;
@@ -751,7 +751,7 @@ struct lkl_snap_trace {
 };
 
 #define LKL_SNAP_PERF_VERSION 1u
-#define LKL_PERF_F_ON         0x1u      /* BOOT had LKL_BOOT_F_PERF */
+#define LKL_PERF_F_ON         0x1u      /* detailed entry profiling is active */
 #define LKL_PERF_PHASES       5
 #define LKL_PERF_HIST         48
 enum lkl_perf_phase {
@@ -1050,7 +1050,7 @@ struct lkl_snap_irq_timer {
 #define LKL_SNAP_EXT_USER_V_FAULTLOG     0x20u   /* fault_log_* (the deferred "segfault at" report ring) */
 #define LKL_SNAP_EXT_USER_V_LDT          0x80u   /* ldt_* (native LDT size read from the kernel, the TLS-alias pool and its exhaustion counter) */
 #define LKL_SNAP_EXT_USER_V_FAULTSPLIT   0x100u /* fault_queue_* .. fault_handoff_* (the kernel's split of fault_wait_cycles; absent = zeros) */
-#define LKL_SNAP_EXT_USER_V_FAULTNATIVE  0x200u /* fault_native_* (core-side stamps of the native fault entry; only counted with LKL_BOOT_F_PERF, else zeros) */
+#define LKL_SNAP_EXT_USER_V_FAULTNATIVE  0x200u /* fault_native_* (native fault-entry aggregate stamps) */
 #define LKL_SNAP_EXT_USER_V_ENTRYDIAG    0x40u   /* entry_diag_* (the -EIO diagnostics of the entry path, counted instead of printed) */
 struct lkl_snap_ext_user {
     lkl_u32 size, version, state;
@@ -1074,7 +1074,7 @@ struct lkl_snap_ext_user {
     lkl_u64 fault_contended_calls, fault_handoff_calls, fault_handoff_cycles;/* queued faults / those served by a sleeping hand-off / sum of (acquired - previous holder's hold end) */
     lkl_u64 fault_queue_hist[24];                       /* fault_queue_cycles by significant bits of the per-fault value (bucket 23 = larger) */
     lkl_u64 fault_tail_cycles, fault_total_cycles;      /* the kernel fault function: after the lease release (resume) / entry -> return */
-    lkl_u64 fault_native_calls, fault_native_pre_cycles, fault_native_ext_cycles, fault_native_post_cycles;   /* LKL_BOOT_F_PERF: faults seen by the native hook; hook entry -> before the Linux call / the whole Linux call / after it -> before return to user mode */
+    lkl_u64 fault_native_calls, fault_native_pre_cycles, fault_native_ext_cycles, fault_native_post_cycles;   /* faults seen by the native hook: hook entry -> before the Linux call / the whole Linux call / after it -> before return to user mode */
 };
 
 /* LKL_SNAP_CENSUS: every retained Linux guest task (runnable, sleeping, zombie) from the kernel's bounded census: state,

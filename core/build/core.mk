@@ -48,6 +48,9 @@ CORE_CFLAGS = $(if $(filter 1,$(CORE_QUARTET_SHIM)),-DLKL_QUARTET_SHIM=1) -O2 $(
 	-msoft-float -fno-asynchronous-unwind-tables -fno-unwind-tables \
 	-DLKL_CORE_TEST=$(LKL_CORE_TEST) -Icore/include -Icore/host -Icore/dev -Icore/vec -Icore/mm -Icore/proc -Icore/net -Icore/frame -Icore/console -Icore/bridge \
 	-Ikernel/arch/lkl/include -I$(CORE_KERNEL_BUILD)/kernel -MMD -MP
+ifeq ($(CORE_DIAG),1)
+CORE_CFLAGS += -DLKL_PROF_DETAIL=1
+endif
 # Audit extends the in-image Linux/core callback table: both sides must agree.
 ifneq ($(findstring -DLKL_PROJ_AUDIT=1,$(CORE_KCFLAGS)),)
 CORE_CFLAGS += -DLKL_PROJ_AUDIT=1

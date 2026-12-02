@@ -82,6 +82,8 @@ Production builds use `-O2` and omit DWARF; the core and PS5 loader also use
 `NDEBUG`. Guest syscall tracing, stack unwinding and stack-initialization
 hardening remain available. `CORE_DIAG=1` keeps DWARF and the guest scheduler
 and slab diagnostics for a diagnostic core build.
+Production keeps fault, lease, futex and device counters; per-entry timing
+and detailed lease stamps require BOOT `--perf` or a `CORE_DIAG=1` build.
 
 The production launcher stages the core at `/data/inneros/core/lkl-core-ps5.blob` and the loader at `/data/inneros/bin/loader.elf`. See [`ps5/README.md`](ps5/README.md) for PS5-specific build, testing, and console procedures.
 

@@ -271,7 +271,8 @@ int lkl_mw_wait_ms_intr(struct lkl_mw_w *mw, lkl_u32 *w, lkl_u32 v, lkl_u32 ms) 
 void lkl_cpu_ctl_arm(unsigned int (*b)(void), unsigned int (*s)(void), int (*w)(unsigned int, unsigned int), void (*n)(void))
 { m_ctl_arm_calls++; m_ctl_armed = b != NULL && s != NULL && w != NULL && n != NULL; }
 int lkl_cpu_get(void) { return 1; }
-void lkl_cpu_prof_configure(unsigned int flags) { (void)flags; }
+static unsigned int m_cpu_prof_flags;
+void lkl_cpu_prof_configure(unsigned int flags) { m_cpu_prof_flags = flags; }
 unsigned long long lkl_guest_clock_origin_ns(void) { return 0; }
 static int m_unproject_tgid = -1, m_unproject_ret = 1;
 int lkl_proc_test_unproject(int linux_tgid) { m_unproject_tgid = linux_tgid; return m_unproject_ret; }
@@ -1385,6 +1386,7 @@ static void test_k6_perf(void)
     k1_fresh(); mocks_reset(); b = good_boot();
     CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), 0);
     CHECK(!lkl_vec_perf_on());
+    CHECK_EQ(m_cpu_prof_flags & 9u, 0);
     PERF_SNAP(); CHECK_EQ(ctlk(LKL_CTL_SNAPSHOT, &sn), 0);
     CHECK_EQ(sp.size, sizeof(sp)); CHECK_EQ(sp.version, LKL_SNAP_PERF_VERSION); CHECK_EQ(sp.state, LKL_STATE_RUNNING);
     CHECK_EQ(sp.flags, 0); CHECK_EQ(sp.entries[0], 0);
@@ -1393,6 +1395,7 @@ static void test_k6_perf(void)
     k1_fresh(); mocks_reset(); b = good_boot(); b.flags |= LKL_BOOT_F_PERF;
     CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), 0);
     CHECK(lkl_vec_perf_on());
+    CHECK_EQ(m_cpu_prof_flags & 9u, 9u);
     PERF_SNAP(); CHECK_EQ(ctlk(LKL_CTL_SNAPSHOT, &sn), 0); CHECK_EQ(sp.flags, LKL_PERF_F_ON);
     m_nkthread = 1; CHECK_EQ(ctlk(LKL_CTL_HALT, &h), 0);
     CHECK(!lkl_vec_perf_on());

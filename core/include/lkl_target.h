@@ -171,8 +171,8 @@
  * Profiling groups (docs/PS5_FIRST_CORE_RUN.md "Profiling groups").  The profiling work is split into independent groups so the console can enable them one at a time: a bit mask
  * LKL_PROF_GROUPS (-DLKL_PROF_GROUPS=n, e.g. through PS5_EXTRA_CFLAGS).  PS5 default 0 = none of it is compiled in as active code (new diagnostics are default-off); the FreeBSD tier keeps
  * the always-on counters it had (function timers and missed-wake counters, nothing else).
- *   1  KERNEL   the kernel's per-slice maxima / slow-slice ring / bracketed host-op duration (cpu_acct keystat), switched on at BOOT by lkl_cpu_prof_configure
- *   2  PERF     the vec PERF phase timing and the per-syscall table (lkl_vec_sysstats), on from BOOT
+ *   1  KERNEL   futex and workqueue aggregates
+ *   2  FAULT    native fault entry phase sums (not per-syscall instrumentation)
  *   4  FT       function timers (lkl_ft_*) in the host layer, devices, ctl, irq thread
  *   8  MW       missed-wake counters (lkl_mw_*) and their timestamps in the host layer and devices
  *   16 SAMPLER  the profile sampler kthread and the 15 s dump (ps5_prof.c: sys/slow/seg/ph/perf/ft/mw lines, lease-holder state classes)
@@ -187,6 +187,10 @@
 #endif
 #endif
 #define LKL_TARGET_PROF_KERNEL  ((LKL_PROF_GROUPS & 1) != 0)
+/* Detailed lease/entry timing is opt-in via BOOT PERF or CORE_DIAG. */
+#ifndef LKL_PROF_DETAIL
+#define LKL_PROF_DETAIL 0
+#endif
 /* -DLKL_RCU_NOWAKE=1 (default off, any target): the kernel's TINY_RCU raises RCU_SOFTIRQ without waking ksoftirqd (docs/PS5_SYSCALL_TIMING.md 9.5); passed to the kernel as profiling bit 32. */
 #ifndef LKL_RCU_NOWAKE
 #define LKL_RCU_NOWAKE 0
@@ -202,7 +206,7 @@
 #define LKL_EPT_PROBE 0
 #endif
 #define LKL_TARGET_EPT_PROBE (LKL_EPT_PROBE != 0)
-#define LKL_TARGET_PROF_PERF    ((LKL_PROF_GROUPS & 2) != 0)
+#define LKL_TARGET_PROF_FAULT   ((LKL_PROF_GROUPS & 2) != 0)
 #define LKL_TARGET_PROF_FT      ((LKL_PROF_GROUPS & 4) != 0)
 #define LKL_TARGET_PROF_MW      ((LKL_PROF_GROUPS & 8) != 0)
 #define LKL_TARGET_PROF_SAMPLER ((LKL_PROF_GROUPS & 16) != 0)

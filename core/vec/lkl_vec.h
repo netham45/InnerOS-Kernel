@@ -215,16 +215,17 @@ struct lkl_vec_stats {
 };
 void lkl_vec_stats_get(struct lkl_vec_stats *out);
 
-/* Per-phase entry timing (BOOT flag LKL_BOOT_F_PERF, default off): TSC stamps around every vec entry, summed and
- * histogrammed in memory, never printed.  enable(1) zeroes the counters; get() fills entries/phase_*; the caller sets
- * size/version/state/flags.  With the flag off the entry path executes one predictable load and nothing else. */
-void lkl_vec_perf_enable(int on);
+/* BOOT PERF adds per-entry histograms. Native fault phase sums may be
+ * enabled separately without stamping successful syscalls.
+ */
+#define LKL_VEC_PERF_DETAIL 1u
+#define LKL_VEC_PERF_FAULT  2u
+void lkl_vec_perf_enable(unsigned int flags);
 int  lkl_vec_perf_on(void);
-lkl_u64 lkl_vec_perf_stamp(void);
-void lkl_vec_fault_perf_get(lkl_u64 *calls, lkl_u64 *pre, lkl_u64 *ext, lkl_u64 *post);   /* LKL_BOOT_F_PERF native fault-entry phase sums */
+void lkl_vec_fault_perf_get(lkl_u64 *calls, lkl_u64 *pre, lkl_u64 *ext, lkl_u64 *post);
 void lkl_vec_perf_get(struct lkl_snap_perf *out);
 
-/* Per-syscall-number timing of every entry into Linux while PERF is on (the PS5 profiling blob turns PERF on at BOOT: LKL_TARGET_PROFILE).  Row nr < 512 = Linux syscall nr; 512 = a number >= 512 or an
+/* Per-syscall-number timing of every entry into Linux while detailed PERF is on. Row nr < 512 = Linux syscall nr; 512 = a number >= 512 or an
  * ia32 entry; 513 = native fault entries; 514 = other entries.  wall = dispatch entry -> just before returning to user mode (everything the application waits for: transport, lease wait, Linux, result
  * write-back); wait = the lease wait inside it; linux = the lease hold of this entry.  Cycles are TSC.  Counters only, relaxed atomics; the slow ring keeps the last entries whose wall was at least
  * LKL_VEC_SLOW_TSC (the individual stalls, with their TSC for correlation with the lease and sampler lines). */

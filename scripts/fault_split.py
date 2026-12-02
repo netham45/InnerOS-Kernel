@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Core-side split of the native page-fault path (needs a blob with the fault split counters and a guest booted with --perf).
+"""Core-side split of the native page-fault path. Requires a blob built with
+LKL_FAULT_SPLIT and native fault aggregates (profile mask bit 2 or BOOT --perf).
 
 Per configuration: us per fault of the kernel's queue (lease acquire), bind (switch_to_host_task, lease held), lease-held body, release (park + lease put),
 the native hook phases (entry -> Linux call, the Linux call, after it -> before return to user mode), the contended share and the sleeping hand-off latency,
