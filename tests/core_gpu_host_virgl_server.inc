@@ -242,6 +242,109 @@ static int srv_virgl_stream_locked(struct srv_conn *c, const u32 *words, u32 cou
     return 1;
 }
 
+static void srv_scanout_add_locked(struct srv_conn *c, u32 id, u32 handle)
+{
+    for (unsigned i = 0; i < sizeof(S.scanout_alias) / sizeof(S.scanout_alias[0]); i++)
+        if (!S.scanout_alias[i].id) {
+            S.scanout_alias[i].conn = c->id;
+            S.scanout_alias[i].id = id;
+            S.scanout_alias[i].handle = handle;
+            __atomic_add_fetch(&S.scanout_live, 1, __ATOMIC_SEQ_CST);
+            return;
+        }
+    abort();
+}
+
+static unsigned srv_scanout_drop_locked(struct srv_conn *c, u32 id, u32 handle, int dumb)
+{
+    unsigned dropped = 0;
+
+    for (unsigned i = 0; i < sizeof(S.scanout_alias) / sizeof(S.scanout_alias[0]); i++)
+        if (S.scanout_alias[i].id && S.scanout_alias[i].conn == c->id &&
+            (handle ? S.scanout_alias[i].handle == handle :
+             S.scanout_alias[i].id == id && (S.scanout_alias[i].handle == 0x5d0001u) == dumb)) {
+            S.scanout_alias[i].id = 0;
+            ++dropped;
+            if (handle)
+                break;
+        }
+    if (dropped)
+        __atomic_sub_fetch(&S.scanout_live, (int)dropped, __ATOMIC_SEQ_CST);
+    return dropped;
+}
+
+static void srv_retire_ref_locked(struct srv_res *ref)
+{
+    if (ref->fd >= 0)
+        close(ref->fd);
+    else
+        srv_virgl_unref_locked(ref->id);
+    ref->used = 0;
+}
+
+static int srv_virgl_retire(struct srv_conn *c, const u32 *p, u32 n)
+{
+    const unsigned count = sizeof(c->res) / sizeof(c->res[0]);
+    struct srv_virgl_res *r;
+    unsigned i;
+    int fault;
+    u32 reply[5];
+
+    if (n != 4 || p[0] < 1 || p[0] > 5)
+        return 0;
+    reply[0] = 0;
+    memcpy(reply + 1, p, 4 * sizeof(*p));
+    fault = __atomic_exchange_n(&S.retire_fault, 0, __ATOMIC_SEQ_CST);
+    if (fault == 3)
+        return 0;
+    if (fault == 1) {
+        reply[0] = 2;
+    } else if (fault == 2) {
+        reply[3] ^= 1u;                    /* a forged/stale DONE does not release storage */
+    } else if (__atomic_load_n(&S.retire_hold_kind, __ATOMIC_RELAXED) == (int)p[0] &&
+               (__atomic_load_n(&S.retire_hold_conn, __ATOMIC_RELAXED) == -1 ||
+                __atomic_load_n(&S.retire_hold_conn, __ATOMIC_RELAXED) == c->id)) {
+        reply[0] = 1;
+    } else {
+        pthread_mutex_lock(&S.mu);
+        r = srv_virgl_find_locked(p[1]);
+        for (i = 0; i < count && (!c->res[i].used || c->res[i].id != p[1]); i++)
+            ;
+        if (p[0] == 4) {                   /* CLOSE */
+            for (i = 0; i < count; i++)
+                if (c->res[i].used)
+                    srv_retire_ref_locked(&c->res[i]);
+            c->ctx_inited = 0;
+        } else if (p[0] == 5) {            /* DUMB alias-only, no renderer ID required */
+            srv_scanout_drop_locked(c, p[1], 0, 1);
+        } else if (i == count) {
+            reply[0] = 2;
+        } else if (p[0] == 3 && r && r->refs != 1) {
+            reply[0] = 1;                 /* final owner cannot certify an importer drop */
+        } else if (p[0] == 2) {
+            if (!r) {
+                reply[0] = 2;
+            } else {
+                srv_scanout_drop_locked(c, p[1], 0, 0);
+                srv_virgl_backing_bytes -= r->backing_bytes;
+                r->backing_bytes = 0;
+                free(r->staging);
+                free(r->runs);
+                r->staging = NULL;
+                r->runs = NULL;
+                r->runs_total = r->runs_have = 0;
+            }
+        } else {
+            if (p[0] == 3)
+                srv_scanout_drop_locked(c, p[1], 0, 0);
+            srv_retire_ref_locked(&c->res[i]);
+        }
+        pthread_mutex_unlock(&S.mu);
+    }
+    srv_reply(c, 0x110, reply, 5);
+    return 1;
+}
+
 /* Returns 0 only for an invalid command (server closes the connection). */
 static int srv_virgl_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
 {
@@ -249,6 +352,8 @@ static int srv_virgl_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
 
     if (!S.virgl_mode || !c->ctx_inited || c->capset_id == 4)
         return 0;
+    if (cmd == 0x110)
+        return srv_virgl_retire(c, p, n);
     if (cmd == 0x102) {                     /* CREATE_GLOBAL, on the device anchor */
         struct srv_virgl_res *r = NULL;
         u64 bytes;
@@ -328,7 +433,7 @@ static int srv_virgl_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
             reply[2] = 0x5c0000u + p[0];                /* handle lo: unique per resource id; hi = generation 1 */
             reply[3] = 1;
             reply[4] = r->width; reply[5] = r->height; reply[6] = 0x34325258; reply[7] = 0; reply[8] = 0; reply[9] = 0xd0d0;
-            __atomic_add_fetch(&S.scanout_live, 1, __ATOMIC_SEQ_CST);
+            srv_scanout_add_locked(c, p[0], reply[2]);
         }
         pthread_mutex_unlock(&S.mu);
         if (st != 0) {
@@ -340,10 +445,10 @@ static int srv_virgl_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
         }
         return 1;
     }
-    if (cmd == 0x10E) {                     /* SCANOUT_DUMB_BEGIN [w, h, stride, fmt, total] -> [errno, handle lo, hi] */
+    if (cmd == 0x10E) {                     /* SCANOUT_DUMB_BEGIN [w, h, stride, fmt, total, id] */
         u32 reply[3] = { 0, 0, 0 };
 
-        if (__atomic_load_n(&S.scanout_support, __ATOMIC_RELAXED) < 2 || n != 5)
+        if (__atomic_load_n(&S.scanout_support, __ATOMIC_RELAXED) < 2 || n != 6 || !p[5])
             return 0;
         if (__atomic_load_n(&S.scanout_status, __ATOMIC_RELAXED)) {
             reply[0] = (u32)__atomic_exchange_n(&S.scanout_status, 0, __ATOMIC_SEQ_CST);
@@ -358,6 +463,7 @@ static int srv_virgl_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
         pthread_mutex_lock(&S.mu);
         S.scanout_dumb_total = p[4];
         S.scanout_dumb_have = 0;
+        S.scanout_dumb_id = p[5];
         S.scanout_dumb_w = p[0]; S.scanout_dumb_h = p[1]; S.scanout_dumb_stride = p[2]; S.scanout_dumb_fmt = p[3];
         pthread_mutex_unlock(&S.mu);
         reply[1] = 0x5d0001u;
@@ -387,7 +493,7 @@ static int srv_virgl_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
             S.scanout_dumb_have += k;
             last = S.scanout_dumb_have == S.scanout_dumb_total;
             if (last) {
-                __atomic_add_fetch(&S.scanout_live, 1, __ATOMIC_SEQ_CST);
+                srv_scanout_add_locked(c, S.scanout_dumb_id, 0x5d0001u);
                 reply[0] = 0; reply[1] = 8; reply[2] = 0x5d0001u; reply[3] = 1;
                 reply[4] = S.scanout_dumb_w; reply[5] = S.scanout_dumb_h; reply[6] = S.scanout_dumb_stride; reply[7] = S.scanout_dumb_fmt; reply[8] = 0; reply[9] = 0xd1d1;
             }
@@ -409,10 +515,10 @@ static int srv_virgl_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
 
         if (!__atomic_load_n(&S.scanout_support, __ATOMIC_RELAXED) || n != 2)
             return 0;
-        if (((p[0] & 0xffff0000u) != 0x5c0000u && p[0] != 0x5d0001u) || p[1] != 1 || __atomic_load_n(&S.scanout_live, __ATOMIC_RELAXED) <= 0)
+        pthread_mutex_lock(&S.mu);
+        if (p[1] != 1 || !srv_scanout_drop_locked(c, 0, p[0], 0))
             st = ENOENT;
-        else
-            __atomic_sub_fetch(&S.scanout_live, 1, __ATOMIC_SEQ_CST);
+        pthread_mutex_unlock(&S.mu);
         srv_reply(c, cmd, &st, 1);
         return 1;
     }

@@ -12,6 +12,7 @@ static void srv_reset(void)
     pthread_mutex_lock(&S.mu);
     S.nconns = 0;
     S.fake_draw_id = S.fake_draw_color = 0;
+    memset(S.scanout_alias, 0, sizeof(S.scanout_alias));
     pthread_mutex_unlock(&S.mu);
     srv_misbehave(0, 0, 0);
     __atomic_store_n(&S.refuse, 0, __ATOMIC_SEQ_CST);
@@ -26,6 +27,10 @@ static void srv_reset(void)
     __atomic_store_n(&S.scanout_support, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.scanout_status, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.scanout_live, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.retire_missing, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.retire_hold_kind, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.retire_hold_conn, -1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.retire_fault, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.runs_support, LKL_GPU_STAGING ? 0 : 1, __ATOMIC_SEQ_CST);     /* zero-copy target: the fake server maps guest RAM in place; a test of the staging path sets gpu_staging = 1 and runs_support = 0 after srv_reset */
     __atomic_store_n(&S.submit_status_support, 1, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.submit_status_probe_drop, 0, __ATOMIC_SEQ_CST);

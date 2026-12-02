@@ -810,31 +810,7 @@ vt_res_unref(struct gpu_dev *g, struct vt_conn *c, u32 res_id)
     return vt_send_cmd(g, c, VT_CMD_RESOURCE_UNREF, &res_id, 1);
 }
 
-/* The server drops what a connection holds (its references to resources, its renderer context) when it reads the EOF, in its own thread, and closes its end only afterwards.  A resource id the guest reuses
- * right after the context's destruction meets a server that still holds the old resource through the closing connection (EEXIST).  Half-closing and reading until the server's EOF makes the destruction
- * synchronous; the wait is bounded (a server stuck behind its renderer lock must not stop the device) and ends at once on EOF, error, stop or DEAD. */
-void
-vt_close_wait(struct gpu_dev *g, struct vt_conn *c, u32 ms)
-{
-    u8 sink[256];
-    u64 deadline;
-
-    if (c->fd < 0 || DK(kern_shutdown) == NULL || DK(kern_shutdown)(dev_curthread(), c->fd, 1 /* SHUT_WR */) != 0)
-        return;
-    deadline = vt_now_ms() + ms;
-    while (!gpu_should_abort(g) && vt_now_ms() < deadline) {
-        u32 got = 0;
-        int e = vt_recv_some(g, c, sink, sizeof(sink), &got);
-
-        if (e == 0)
-            continue;                                   /* late bytes of the connection (a status reply): drop them */
-        if (e == GB_EAGAIN || e == GB_EINTR || e == DEV_B_ERESTART)
-            continue;
-        break;                                          /* EOF: the server is done with the connection */
-    }
-}
-
-/* UNREF has no reply and every connection has its own server thread: only a command WITH a reply on the same connection proves the UNREF was run.  PROTOCOL_VERSION is answered by every vtest server in any state. */
+/* Ordered dispatch only: a reply follows every earlier command on this socket. It is not a release certificate. */
 int
 vt_ping(struct gpu_dev *g, struct vt_conn *c)
 {
@@ -1058,6 +1034,25 @@ vt_probe_scanout(struct gpu_dev *g, struct vt_conn *c, int *supported)
 }
 
 int
+vt_probe_retirement(struct gpu_dev *g, struct vt_conn *c)
+{
+    u32 param = VT_PARAM_RETIRE_PROOF, words = 0, r[2];
+    int e = vt_send_cmd(g, c, VT_CMD_GET_PARAM, &param, 1);
+
+    if (e == 0)
+        e = vt_reply(g, c, VT_CMD_GET_PARAM, 2, &words);
+    if (e == 0 && words != 2)
+        e = GB_EPROTO;
+    if (e == 0)
+        e = vt_recv(g, c, r, sizeof(r));
+    if (e == 0 && r[0] == 1 && r[1] == 1)
+        return 0;
+    if (e != GB_ECANCELED)
+        lkl_printf("ps5: gpu BOOT VirGL retirement proof capability 0x10a5 missing or invalid (err=%d); matched gpud required\n", e);
+    return e == GB_ECANCELED ? e : GB_EPROTO;
+}
+
+int
 vt_scanout_export(struct gpu_dev *g, struct vt_conn *c, u32 id, u32 *desc, u32 *ndesc, u32 *status)
 {
     u32 words = 0, r[2 + VT_SCANOUT_DESC_MAX];
@@ -1084,10 +1079,10 @@ vt_scanout_export(struct gpu_dev *g, struct vt_conn *c, u32 id, u32 *desc, u32 *
 }
 
 int
-vt_scanout_dumb(struct gpu_dev *g, struct vt_conn *c, u32 w, u32 h, u32 stride, u32 fmt, const struct vgpu_mem_entry *ents, u32 n, u64 ram_base, u32 *desc, u32 *ndesc, u32 *status)
+vt_scanout_dumb(struct gpu_dev *g, struct vt_conn *c, u32 id, u32 w, u32 h, u32 stride, u32 fmt, const struct vgpu_mem_entry *ents, u32 n, u64 ram_base, u32 *desc, u32 *ndesc, u32 *status)
 {
-    u32 req[5] = { w, h, stride, fmt, n }, words = 0, r[3], start = 0, handle[2];
-    int e = vt_send_cmd(g, c, VT_CMD_SCANOUT_DUMB_BEGIN, req, 5);
+    u32 req[6] = { w, h, stride, fmt, n, id }, words = 0, r[3], start = 0, handle[2];
+    int e = vt_send_cmd(g, c, VT_CMD_SCANOUT_DUMB_BEGIN, req, 6);
 
     *status = 0;
     *ndesc = 0;
@@ -1341,8 +1336,9 @@ vt_fixed_send_step(struct gpu_dev *g, struct vt_conn *c, int block)
     return 0;
 }
 
-int
-vt_fixed_start(struct gpu_dev *g, struct vt_conn *c, u32 op, const u32 *arg)
+static int
+vt_fixed_request(struct gpu_dev *g, struct vt_conn *c, u32 op, const u32 *args,
+                 u32 nargs, u32 nreply, u64 deadline_ms)
 {
     struct vt_fixed *x = &c->fixed;
     int e;
@@ -1350,19 +1346,35 @@ vt_fixed_start(struct gpu_dev *g, struct vt_conn *c, u32 op, const u32 *arg)
     if (vt_fixed_active(c))
         return GB_EPROTO;
     VT_TRACE_CMD(c, op);
-    x->tx[0] = arg != NULL;
+    x->tx[0] = nargs;
     x->tx[1] = op;
-    if (arg != NULL)
-        x->tx[2] = *arg;
-    x->len = (u8)((2u + x->tx[0]) * sizeof(u32));
+    for (u32 i = 0; i < nargs; i++)
+        x->tx[2 + i] = args[i];
+    x->len = (u8)((2u + nargs) * sizeof(u32));
+    x->rx_len = (u8)((2u + nreply) * sizeof(u32));
     x->sent = x->received = 0;
-    x->deadline_ms = vt_deadline(g, c);
+    x->deadline_ms = deadline_ms;
     e = vt_fixed_send_step(g, c, 0);
     if (e != 0 && e != GB_EAGAIN) {
         x->len = 0;
         return e == GB_EINVAL ? GB_EPROTO : e;
     }
     return 0;
+}
+
+int
+vt_fixed_start(struct gpu_dev *g, struct vt_conn *c, u32 op, const u32 *arg)
+{
+    return vt_fixed_request(g, c, op, arg, arg != NULL, 1, vt_deadline(g, c));
+}
+
+int
+vt_retire_start(struct gpu_dev *g, struct vt_conn *c, u32 kind, u32 id, u64 nonce,
+                u64 deadline_ms)
+{
+    const u32 args[4] = {kind, id, (u32)nonce, (u32)(nonce >> 32)};
+
+    return vt_fixed_request(g, c, VT_CMD_RESOURCE_RETIRE, args, 4, 5, deadline_ms);
 }
 
 int
@@ -1381,14 +1393,24 @@ vt_fixed_step(struct gpu_dev *g, struct vt_conn *c, int block, u32 *status)
         if (vt_now_ms() >= x->deadline_ms)
             return GB_ETIMEDOUT;
         e = vt_recv_some_flags(g, c, (u8 *)x->rx + x->received,
-                               sizeof(x->rx) - x->received, &got, block ? 0 : GB_MSG_DONTWAIT);
+                               x->rx_len - x->received, &got, block ? 0 : GB_MSG_DONTWAIT);
         if (c->violation || c->nfds != 0)
             return GB_EPROTO;
         if (e == 0) {
             x->received += got;
-            if (x->received == sizeof(x->rx)) {
-                if (x->rx[0] != 1 || x->rx[1] != x->tx[1] || x->rx[2] > 4095u)
+            if (x->received >= 2u * sizeof(u32) &&
+                (x->rx[0] != x->rx_len / sizeof(u32) - 2u || x->rx[1] != x->tx[1]))
+                return GB_EPROTO;
+            if (x->received == x->rx_len) {
+                if (x->tx[1] == VT_CMD_RESOURCE_RETIRE) {
+                    if (x->rx[2] > VT_PROOF_REFUSED)
+                        return GB_EPROTO;
+                    for (u32 i = 0; i < 4; i++)
+                        if (x->rx[3 + i] != x->tx[2 + i])
+                            return GB_EPROTO;
+                } else if (x->rx[2] > 4095u) {
                     return GB_EPROTO;
+                }
                 *status = x->rx[2];
                 return 0;
             }

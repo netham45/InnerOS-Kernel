@@ -238,7 +238,7 @@ _Static_assert(sizeof(struct vgpu_hdr) == 24 && sizeof(struct vgpu_ctx_create) =
 #define VT_CMD_RESOURCE_ATTACH_RUNS 0x10Au
 #define VT_RUNS_CHUNK             128u
 #define GPU_LAYOUT_CACHE          64u    /* entries of the transfer-layout cache (direct mapped) */
-#define GPU_CTX_CLOSE_WAIT_MS     1500u  /* CTX_DESTROY waits at most this long for the server to finish tearing the context's connection down (vt_close_wait) */
+#define GPU_RETIRE_RETRY_MS 8u
 #define GPU_VIRGL_GATE_MS         10000u /* BOOT waits this long for a zero-copy server to become ready (its RAMMAP self-test needs the RAM this BOOT reserves) */
 /* Zero-copy presentation (docs/PS5_ZERO_COPY_PRESENT.md): the guest's scanout image stays a GPU image of the server; the core never reads it back.
  * GET_PARAM(VT_PARAM_SCANOUT) -> [valid, value]: valid=1,value=1 = SCANOUT_EXPORT/RELEASE are implemented (and the server's native proof passed).
@@ -255,6 +255,14 @@ _Static_assert(sizeof(struct vgpu_hdr) == 24 && sizeof(struct vgpu_ctx_create) =
  * SCANOUT_RELEASE frees it as for a 3D image.  Offered with GET_PARAM(VT_PARAM_SCANOUT) = 2 (3D + dumb); value 1 = 3D only. */
 #define VT_CMD_SCANOUT_DUMB_BEGIN 0x10Eu
 #define VT_CMD_SCANOUT_DUMB_RUNS  0x10Fu
+/* Matched VirGL peers: GET_PARAM(0x10A5) must return [1, 1].
+ * RESOURCE_RETIRE [kind, id, nonce_lo, nonce_hi] returns
+ * [proof, kind, id, nonce_lo, nonce_hi]. PENDING is not an acknowledgment. */
+#define VT_PARAM_RETIRE_PROOF 0x10A5u
+#define VT_CMD_RESOURCE_RETIRE 0x110u
+enum { VT_RET_REF = 1, VT_RET_BACKING, VT_RET_OWNER, VT_RET_CLOSE, VT_RET_DUMB };
+enum { VT_PROOF_DONE = 0, VT_PROOF_PENDING, VT_PROOF_REFUSED };
+#define VT_RUNS_RETAINED 4095u      /* failed attach may still own a native RAMMAP alias */
 #define VT_BLOB_TYPE_HOST3D       2u
 /* Direct-memory blobs (docs/PS5_DMEM_BLOB_POOL.md; LKL_TARGET_DMEM_POOL targets only, Venus AND virgl contexts).  GET_PARAM(VT_PARAM_DMEM_BLOB) -> [valid, value]: valid=1, value=1 enables it for this connection.  Then EVERY
  * RESOURCE_CREATE_BLOB success reply (Venus six-word wire; virgl seven-word wire: the [0, errno] refusal reply is unchanged and carries no record) is [res id] (one word, as before) followed by a 24-byte record {u32 kind; u32 reserved = 0; u64 pool_handle; u64 pool_offset}: kind 0 = ONE descriptor message follows (the legacy
@@ -303,8 +311,8 @@ struct gpu_dev;
  * the guest job and retains the expected context/resource generations. */
 struct vt_fixed {
     u64 deadline_ms;
-    u32 tx[3], rx[3];                /* header plus at most one payload word */
-    u8 len, sent, received;          /* byte cursors; len == 0 means idle */
+    u32 tx[6], rx[7];                /* bounded header and typed reply */
+    u8 len, sent, received, rx_len;  /* byte cursors; len == 0 means idle */
 };
 
 struct vt_conn {
@@ -377,7 +385,6 @@ int  vt_blob_create(struct gpu_dev *g, struct vt_conn *c, u32 flags, u64 size, u
 int  vt_probe_dmem(struct gpu_dev *g, struct vt_conn *c, int *supported);    /* GET_PARAM(VT_PARAM_DMEM_BLOB): *supported = 1 only when the server says valid=1 value=1 on a LKL_TARGET_DMEM_POOL target */
 int  vt_res_unref(struct gpu_dev *g, struct vt_conn *c, u32 res_id);
 int  vt_ping(struct gpu_dev *g, struct vt_conn *c);
-void vt_close_wait(struct gpu_dev *g, struct vt_conn *c, u32 ms);   /* half-close (the server sees EOF) and wait until the server closed its end, i.e. dropped what the connection held; bounded; the caller then vt_close()s */          /* PROTOCOL_VERSION round trip: the server has run every command sent before it on this connection */
 int  vt_probe_import(struct gpu_dev *g, struct vt_conn *c, int *supported);  /* GET_PARAM(RESOURCE_IMPORT); *supported = 1 only when the server says so AND the m_get2 import exists */
 int  vt_probe_submit_status(struct gpu_dev *g, struct vt_conn *c); /* old-server EOF/timeout reconnects without querying 0x109 */
 /* RESOURCE_IMPORT: sends `fd` (a descriptor of the kproc table; it stays ours) with the command; *status = the server's errno (0 = imported).  A nonzero RETURN means the connection broke. */
@@ -393,7 +400,7 @@ int  vt_virgl_xfer(struct gpu_dev *g, struct vt_conn *c, const struct vgpu_xfer_
 int  vt_probe_runs(struct gpu_dev *g, struct vt_conn *c, int *supported);   /* GET_PARAM(GUEST_RAM_RUNS): *supported = 1 only when the server says valid=1 value=1 */
 int  vt_probe_scanout(struct gpu_dev *g, struct vt_conn *c, int *supported);    /* *supported = the GET_PARAM value (0 none, 1 = 3D, 2 = 3D + dumb) */                     /* GET_PARAM(VT_PARAM_SCANOUT) */
 int  vt_scanout_export(struct gpu_dev *g, struct vt_conn *c, u32 id, u32 *desc, u32 *ndesc, u32 *status);   /* *desc = VT_SCANOUT_DESC_MAX words, *ndesc = N; *status = the server's errno */
-int  vt_scanout_dumb(struct gpu_dev *g, struct vt_conn *c, u32 w, u32 h, u32 stride, u32 fmt, const struct vgpu_mem_entry *ents, u32 n, u64 ram_base, u32 *desc, u32 *ndesc, u32 *status);
+int  vt_scanout_dumb(struct gpu_dev *g, struct vt_conn *c, u32 id, u32 w, u32 h, u32 stride, u32 fmt, const struct vgpu_mem_entry *ents, u32 n, u64 ram_base, u32 *desc, u32 *ndesc, u32 *status);
 int  vt_scanout_release(struct gpu_dev *g, struct vt_conn *c, u64 handle, u32 *status);
 int  vt_virgl_backing_runs(struct gpu_dev *g, struct vt_conn *c, u32 id, const struct vgpu_mem_entry *ents, u32 n, u64 ram_base, u32 *status);
 int  vt_virgl_stage_push(struct gpu_dev *g, struct vt_conn *c, const struct gpu_res *r, u64 off, u32 bytes, u32 *status);
@@ -401,6 +408,8 @@ int  vt_virgl_stage_pull(struct gpu_dev *g, struct vt_conn *c, u32 id, u64 off, 
 int  vt_virgl_stage_release(struct gpu_dev *g, struct vt_conn *c, u32 id, u64 off, u32 bytes, u32 *status);
 int  vt_virgl_submit_status(struct gpu_dev *g, struct vt_conn *c, u32 *status);
 int  vt_fixed_start(struct gpu_dev *g, struct vt_conn *c, u32 op, const u32 *arg);
+int  vt_probe_retirement(struct gpu_dev *g, struct vt_conn *c);
+int  vt_retire_start(struct gpu_dev *g, struct vt_conn *c, u32 kind, u32 id, u64 nonce, u64 deadline_ms);
 int  vt_fixed_send_step(struct gpu_dev *g, struct vt_conn *c, int block);
 int  vt_fixed_step(struct gpu_dev *g, struct vt_conn *c, int block, u32 *status);
 void vt_fd_close(struct gpu_dev *g, int fd);                                /* kern_close on the worker thread */
@@ -482,6 +491,11 @@ struct gpu_job {
     u64 rx_ns;                      /* LKL_GPU_FENCE_TRACE: gpu_now_ns() when the core received it (the fence latency histogram, receive -> answered) */
 #endif
     int deferred;                   /* it waited in its context's dq for a pending SUBMIT_STATUS and is handled again: its chain and header are already read, it is not counted twice */
+    struct gpu_job *ret_next, *ret_head, *ret_tail;
+    struct gpu_res *ret_res;
+    u64 ret_deadline;
+    u32 ret_kind, ret_slot, ret_gen, ret_ops;
+    int ret_failed, ret_done;
 #if LKL_TARGET_GPU_PIPE
     u64 pp_enq, pp_take, pp_park;   /* LKL_GPU_PIPE: gpu_now_ns() when the lease holder queued it / the worker took it / the flush was parked for the next frame */
     u64 pp_enq_tsc, pp_start, pp_done, pp_fence;
@@ -574,6 +588,15 @@ struct gpu_vsub {
     u64 started_ms;
 };
 
+/* One bounded retirement exchange on a context or the anchor. A PENDING
+ * reply retains the logical owner but releases the stream between retries. */
+struct gpu_retire_lane {
+    struct gpu_job *job;
+    u32 pending_replies;
+    u64 nonce, retry;
+    u32 kind, id;
+};
+
 enum { GC_FREE = 0, GC_LIVE = 1, GC_LOST = 2 };
 struct gpu_ctx {
     u32 state, id, gen;             /* generation of this context slot */
@@ -588,7 +611,7 @@ struct gpu_ctx {
     int renderer_error;             /* vrend's sticky in_error: no more streams until CTX_DESTROY */
     int watch_armed;                 /* zero, LKL_KQ_ADD_READ_ONESHOT, or LKL_KQ_ADD_WRITE_ONESHOT */
     u32 watch_gen;
-    int unref_unsynced;             /* a one-way UNREF (resource freed / handle detached) was sent on this connection and its server thread has not been proven to have run it: a CREATE_GLOBAL of a reused id on the anchor is a different connection and may overtake it (EEXIST), see virgl_unref_barrier */
+    struct gpu_retire_lane retire;
     struct gpu_vsub vs;             /* the virgl SUBMIT_3D whose status is pending (vs.job != NULL), see above */
     struct gpu_job *attach_job;      /* outstanding RESOURCE_ATTACH_GLOBAL reply */
     u32 attach_id, attach_vseq;
@@ -615,7 +638,10 @@ struct gpu_res {
     u32 ctx_slot, ctx_gen;          /* 3D owner or 2D host-mirror generation on the device anchor */
     u32 vseq;                       /* serial of this resource's creation at the server (the transfer-layout cache is keyed by it: an id reused after UNREF never meets the old entry) */
     u32 attached;
+    struct gpu_job *retiring;       /* keeps the hash entry and backing reserved until the positive proof */
+    u32 alias_gen;                  /* generation of the anchor with a possibly referenced scanout alias */
     u64 imports[GPU_CTX_TABLE / 64u]; /* one bit per context slot, including LOST ids; tests assert the table is a multiple of 64 */
+    int virgl_blob, owner_closed;  /* HOST3D blob in the VirGL namespace; a CLOSE proof may drop the original owner */
     u64 size, offset, win_id;
     int fd;                         /* the blob's shared-memory descriptor, or -1 for a direct-memory pool slice (pool != 0) */
     u64 pool, pool_off;             /* a kind-1 blob: the LKL_CTL_DMEMPOOL handle and the slice's pool offset */
@@ -756,13 +782,17 @@ struct gpu_dev {
     u32 cookie_seq;                 /* worker-only: generation source of the cookies */
     struct gpu_job *in_head, *in_tail, *free_jobs, *jobs;
     u64 next_order;                 /* assigned under lock at enqueue */
-    int inplace_orphan;             /* the anchor was lost while in-place resources existed: their DETACH/UNREF are held while RAMMAP windows are live (docs/PS5_ZERO_STAGING_BACKING.md) */
-    struct gpu_job *hold_head, *hold_tail;  /* the held jobs, arrival order */
-    u32 hold_logged;
     u32 lane_skips;                 /* worker only: cursor requests served in a row before the head job (GPU_LANE_MAX_SKIP) */
     u32 vs_pending;                 /* contexts with pending VirGL replies (worker deadline scan and idle cap) */
     u64 vs_deadline_ms;              /* earliest pending fixed transaction deadline; removal can leave an earlier wake */
     int no_write_watch;              /* old loader/adapter rejected the additive write-watch opcode */
+    struct gpu_job *retire_head;
+    struct gpu_job **retire_tail;
+    struct gpu_job *anchor_head, *anchor_tail;  /* jobs waiting for the in-flight fixed anchor wire slot */
+    u64 retire_due, retire_nonce;
+    struct gpu_retire_lane anchor_retire;
+    u64 scanout_releases[GPU_ZC_CACHE];        /* image releases generated by events while the anchor wire is busy */
+    u32 nscanout_releases;
     struct gpu_evt *evq;
     u32 evq_head, evq_tail, evq_cap;    /* indices count up; entries = tail - head */
     /* worker-only state from here on */
@@ -815,7 +845,6 @@ void gpu_trace_sc_readback(struct gpu_dev *g, u32 bytes, u64 ms, int error);
 #endif
 int gpu_virgl_mirror_create(struct gpu_dev *g, struct gpu_res *r); /* lazy 2D host-texture mirror; 0 on success */
 int gpu_virgl_mirror_upload(struct gpu_dev *g, struct gpu_res *r, const struct vgpu_rect *rect);
-void gpu_virgl_mirror_free(struct gpu_dev *g, struct gpu_res *r);
 int gpu_virgl_scanout_fmt(u32 fmt);                           /* one of the eight 32-bit virtio GPU formats */
 
 /* The statistics are static (like dev_stats): readable at any time, also while the device is being torn down, and they keep their last values after it

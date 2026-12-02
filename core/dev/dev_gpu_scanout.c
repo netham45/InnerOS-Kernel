@@ -148,15 +148,14 @@ sc_blob_res(struct gpu_dev *g, u32 id)
     return r != NULL && r->kind == GRK_BLOB ? r : NULL;
 }
 
-static void sc_zc_res_gone(struct gpu_dev *g, u32 res);
+static void sc_zc_res_gone(struct gpu_dev *g, u32 res, int tell_server);
 
 void
 sc_free_res(struct gpu_dev *g, struct gpu_res *r)
 {
-    sc_zc_res_gone(g, r->id);                /* a dumb resource's cached scanout image goes with it */
+    sc_zc_res_gone(g, r->id, 0);             /* any server aliases were already retired */
     if (sc_unbind_if(g, r->id))
         sc_rb_retire(g);                     /* the bound resource is destroyed: nothing shows any more, the readback connection ends (a later bind makes one) */
-    gpu_virgl_mirror_free(g, r);             /* no-op on the unchanged Venus-only 2D path */
     dev_free(r->ents);
     gpu_res_put(g, r);
     dev_memset(r, 0, sizeof(*r));
@@ -813,20 +812,30 @@ sc_zc_flush_all(struct gpu_dev *g, int tell_server)
 
 /* The resource is gone (UNREF / DETACH of its backing): its images go, bound or not. */
 static void
-sc_zc_res_gone(struct gpu_dev *g, u32 res)
+sc_zc_res_gone(struct gpu_dev *g, u32 res, int tell_server)
 {
     u32 i;
 
     for (i = 0; i < GPU_ZC_CACHE; i++)
         if (g->sc.zc_ent[i].used && g->sc.zc_ent[i].res == res)
-            sc_zc_ent_drop(g, (int)i, 1);
+            sc_zc_ent_drop(g, (int)i, tell_server);
 }
 
 void
 gpu_sc_zc_anchor_lost(struct gpu_dev *g)
 {
-    if (g->sc.pres != NULL)
-        sc_zc_flush_all(g, 0);                          /* the server's images are gone with its connection */
+    struct gpu_scanout *sc = &g->sc;
+
+    if (sc->pres != NULL) {
+        /* Losing a zero-copy dumb view invalidates the binding, not the
+         * backing. Do not let the same-resource fast path claim a live
+         * scanout, or fall through to a CPU copy with the view gone. */
+        struct gpu_res *bound = sc->zc ? gpu_res_find(g, sc->bound) : NULL;
+
+        if (bound != NULL && bound->kind == GRK_2D)
+            sc_unbind(g);
+        sc_zc_flush_all(g, 0);
+    }
 }
 
 void
@@ -1354,9 +1363,12 @@ sc_unbind_if(struct gpu_dev *g, u32 id)
 void
 sc_res_gone(struct gpu_dev *g, struct gpu_res *r)
 {
-    sc_zc_res_gone(g, r->id);                /* its cached scanout images go with it, bound or not */
-    if ((r->kind == GRK_BLOB || r->kind == GRK_3D) && sc_unbind_if(g, r->id))
-        sc_rb_retire(g);                     /* the bound resource is destroyed: nothing shows any more, the readback connection ends */
+    sc_zc_res_gone(g, r->id, r->retiring == NULL);
+    if ((r->kind != GRK_2D || r->alias_gen != 0 ||
+         (r->retiring != NULL && r->retiring->ret_kind == VT_RET_OWNER)) && sc_unbind_if(g, r->id))
+        sc_rb_retire(g);
+    else if (r->retiring != NULL && __atomic_load_n(&g->sc.rb_state, __ATOMIC_ACQUIRE) != 0 && g->sc.rb_res == r->id)
+        sc_rb_retire(g);
 }
 
 static void
@@ -1465,7 +1477,7 @@ do_detach_backing(struct gpu_dev *g, struct gpu_job *j)
     if (r->nents != 0 && r->id == g->sc.bound &&
         (g->sc.zc || !(g->virgl_anchor.fd >= 0 && r->ctx_gen == g->virgl_anchor_gen)))     /* zero-copy: the shown image IS these pages: they go back to the guest, so the scanout goes off first */
         (void)sc_unbind_if(g, r->id);               /* a mirrored 2D texture can stay on screen without CPU backing */
-    sc_zc_res_gone(g, r->id);                       /* its pages go back to the guest: the cached image of them goes (after the unbind decision above) */
+    sc_zc_res_gone(g, r->id, 1);                    /* resources with negotiated dumb aliases retire before reaching this path */
     dev_free(r->ents);
     r->ents = NULL;
     r->nents = 0;

@@ -60,19 +60,9 @@ struct ps5wl_run {
     unsigned long long len;
 };
 
-#define PS5WL_RAMMAP_MAX_STUCK 16u                      /* mappings whose UNMAP failed that are still tracked (and retried) */
-struct ps5wl_rammap_stuck {         /* a mapping that could not be unmapped: it may still alias guest pages, so its VA and its budget charge are KEPT until an unmap succeeds */
-    unsigned long long va, bytes;
-};
-
 struct ps5wl_rammap_budget {        /* the process-wide totals; zero-initialise once */
-    unsigned long long bytes;       /* mapped now (includes every stuck / lost mapping: nothing is given back for a mapping that may still exist) */
+    unsigned long long bytes;       /* mapped now, including retained rollback windows */
     unsigned maps;                  /* live RAMMAP mappings now (same rule) */
-    unsigned nstuck;
-    struct ps5wl_rammap_stuck stuck[PS5WL_RAMMAP_MAX_STUCK];
-    unsigned long long lost_bytes;  /* failed unmaps that did not fit the stuck table: untracked forever, charged forever */
-    unsigned lost_maps;
-    int poisoned;                   /* a mapping was lost: attach fails closed (-EIO) from now on (the guest's resources are refused) */
     unsigned long long arena;       /* base of the VA arena (0 = not picked yet) */
     unsigned pt_pages;              /* touched 2 MiB arena windows now */
     unsigned long arena_low;        /* lower bound of the first free arena granule (every granule below is busy or blocked): first-fit scans start here */
@@ -96,21 +86,21 @@ struct ps5wl_rammap_res {           /* what one attached resource holds (zero-in
  * Map the runs of ONE resource: the runs are rounded out to 16 KiB groups, runs that touch or overlap (in order) share a segment, segments are mapped read-write in calls of at most PS5WL_RAMMAP_CALL_SEGS, each call at the first free
  * VA of the arena.  iov[i] (nruns entries, caller-owned) = the address of run i's first byte.  Everything is checked BEFORE the first call: runs (len != 0, off + len <= ram_bytes,
  * overflow-safe, nruns <= PS5WL_RAMMAP_MAX_RUNS), segments <= PS5WL_RAMMAP_MAX_SEGS (-E2BIG), mapped bytes + b->bytes <= PS5WL_RAMMAP_MAX_BYTES and live maps + calls <=
- * PS5WL_RAMMAP_MAX_LIVE_MAPS (-ENOMEM); arena space / page-table pages are checked per call (-ENOMEM, everything undone).  All or nothing: a failing call unmaps the calls already made.  The budget is charged on success only.
+ * PS5WL_RAMMAP_MAX_LIVE_MAPS (-ENOMEM). VA space and page tables are checked per call. On failure, only calls whose rollback UNMAP fails stay charged and in `res` (live=1).
+ * No returned iov is usable on failure.
  */
 int ps5wl_rammap_attach(const struct ps5wl_rammap_ops *ops, struct ps5wl_rammap_budget *b, unsigned long long ram_bytes, const struct ps5wl_run *runs, unsigned nruns,
                         struct ps5wl_rammap_res *res, void **iov);
 
 /* Unmap everything the resource holds (every call, whole) and give the budget back; a no-op when !res->live.  Returns the first UNMAP error (the rest are still attempted).
  * FAIL CLOSED: a call whose UNMAP failed is NOT forgotten: it stays in `res` (live stays 1, ncalls/bytes/call_va describe only the calls still mapped) and its budget charge stays, so
- * the caller can retry; a nonzero return means the guest pages may still be mapped: the caller must NOT answer the guest's DETACH/UNREF as done (or must quarantine the resource).
- * An attach that fails half way and cannot unmap what it mapped moves those mappings into b->stuck (charged, retried by every later attach / detach / ps5wl_rammap_reap). */
+ * the caller can retry; a nonzero return means the guest pages may still be mapped. A failed attach can leave the same per-resource release obligation. */
 int ps5wl_rammap_detach(const struct ps5wl_rammap_ops *ops, struct ps5wl_rammap_budget *b, struct ps5wl_rammap_res *res);
 
 /* AFTER a CONFIRMED guest HALT (the HALT ctl returned errno 0): the core has removed every RAMMAP mapping of the process (docs/PS5_ZERO_STAGING_BACKING.md: HALT and process exit remove every
  * mapping first), so the VAs the library still tracks are stale: NO ctl call may touch them (an UNMAP would be -ENOENT or, worse, hit a VA reused since).  These two calls drop the bookkeeping
- * only: ps5wl_rammap_forget_after_halt(res) clears one resource's record (live = 0, no ctl call, no budget change), ps5wl_rammap_budget_reset_after_halt(b) zeroes the whole budget including
- * the stuck / lost / poisoned state.  Call them ONLY after HALT succeeded; if HALT failed or is unknown, keep using detach (which unmaps for real and fails closed). */
+ * only: ps5wl_rammap_forget_after_halt(res) clears one resource's record (live = 0, no ctl call, no budget change), ps5wl_rammap_budget_reset_after_halt(b) zeroes the whole budget.
+ * Call them ONLY after HALT succeeded; if HALT failed or is unknown, keep using detach (which unmaps for real and fails closed). */
 void ps5wl_rammap_forget_after_halt(struct ps5wl_rammap_res *res);
 void ps5wl_rammap_budget_reset_after_halt(struct ps5wl_rammap_budget *b);
 
@@ -121,8 +111,5 @@ int ps5wl_rammap_quiesce_arm(const struct ps5wl_rammap_ops *ops);
 int ps5wl_rammap_quiesce_state(const struct ps5wl_rammap_ops *ops, unsigned *state);
 int ps5wl_rammap_quiesce_done(const struct ps5wl_rammap_ops *ops);
 int ps5wl_rammap_quiesce_fail(const struct ps5wl_rammap_ops *ops);
-
-/* Retry every stuck mapping; returns how many are still stuck.  Called by attach and detach too. */
-unsigned ps5wl_rammap_reap(const struct ps5wl_rammap_ops *ops, struct ps5wl_rammap_budget *b);
 
 #endif

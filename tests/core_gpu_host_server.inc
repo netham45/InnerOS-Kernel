@@ -80,8 +80,11 @@ static struct {
     int scanout_support;                         /* GET_PARAM(0x10A4) answers 1 and SCANOUT_EXPORT (0x10B) / SCANOUT_RELEASE (0x10C) work (the zero-copy presentation) */
     int scanout_status;                          /* nonzero: the next SCANOUT_EXPORT answers this errno */
     int scanout_dumb_total, scanout_dumb_have;   /* the fake server's dumb-pages export in progress */
+    u32 scanout_dumb_id;
     u32 scanout_dumb_w, scanout_dumb_h, scanout_dumb_stride, scanout_dumb_fmt;
     int scanout_live;                            /* exported images not yet released */
+    struct { int conn; u32 id, handle; } scanout_alias[32];
+    int retire_missing, retire_hold_kind, retire_hold_conn, retire_fault;
     int submit_status_support;                   /* GET_PARAM(0x10A2) valid=1 value=1; old servers answer invalid */
     int submit_status_probe_drop;                /* old server closes once on unknown 0x10A2; client must reconnect */
     int submit_status_reply_errno;               /* one raw gpud-framed 0x109 reply override; -1 uses renderer result */
@@ -401,6 +404,9 @@ static void *srv_conn_main(void *arg)
                         r[0] = 1;
                         r[1] = 1;
                     } else if (p[0] == 0x10A2 && __atomic_load_n(&S.submit_status_support, __ATOMIC_RELAXED)) {
+                        r[0] = 1;
+                        r[1] = 1;
+                    } else if (p[0] == 0x10A5 && !__atomic_load_n(&S.retire_missing, __ATOMIC_RELAXED)) {
                         r[0] = 1;
                         r[1] = 1;
                     } else {
@@ -1022,7 +1028,7 @@ static int srv_attach_res_before_submit(u32 res, u32 marker)
     return att >= 0 && sub >= 0 && att < sub;
 }
 
-/* The SUBMIT_CMD2 whose first stream word is `marker` is logged BEFORE the first RESOURCE_UNREF (3) that follows the first submit: a resource must not be released ahead of an older stream that names it. */
+/* The submit naming this resource must precede the negotiated retirement. */
 static int srv_submit_before_unref(u32 marker)
 {
     int i, sub = -1, unref = -1;
@@ -1031,11 +1037,11 @@ static int srv_submit_before_unref(u32 marker)
     for (i = 0; i < S.nlog; i++) {
         if (S.log[i].cmd == 24 && S.log[i].w != NULL && S.log[i].len > 9 && S.log[i].w[9] == marker && sub < 0)
             sub = i;
-        if (S.log[i].cmd == 3 && unref < 0)
+        if (S.log[i].cmd == 0x110 && unref < 0)
             unref = i;
     }
     pthread_mutex_unlock(&S.mu);
-    return sub >= 0 && (unref < 0 || sub < unref);
+    return sub >= 0 && unref >= 0 && sub < unref;
 }
 
 static int srv_alive_conns(void)

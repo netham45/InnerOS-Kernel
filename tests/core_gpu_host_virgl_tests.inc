@@ -1155,6 +1155,25 @@ static void test_zc_dumb(void)
         CHECK(sc_set_scanout(0, 2, full) == VR_UNSPEC && srv_count(-1, 0x10E) == b0);
         CHECK(c_res(VC_UNREF, 0, 2) == VR_OK);
     }
+    /* An earlier SDK alias can remain mapped after its anchor disconnects.
+     * Rebinding via a new anchor must not replace that ownership record. */
+    {
+        struct { struct vh hd; u32 id, pad; } drop;
+        const struct srv_log *anchor;
+        int n = srv_count(-1, 0x10E);
+
+        CHECK(sc_create(3, SF_XRGB, W, H) == VR_OK && sc_attach(3, img, BYTES, cuts, 3) == VR_OK);
+        CHECK(sc_set_scanout(0, 3, full) == VR_OK);
+        anchor = srv_nth(-1, 0x10E, n);
+        CHECK(anchor != NULL);
+        if (anchor != NULL)
+            srv_kill_conn(anchor->conn);
+        sleep_ms(300);
+        CHECK(sc_set_scanout(0, 3, full) == VR_UNSPEC && srv_count(-1, 0x10E) == n + 1);
+        mkh(&drop.hd, VC_UNREF, 0, 0, 0, 0); drop.id = 3; drop.pad = 0;
+        q = vg_post(&drop, sizeof(drop), NULL, 0, 24);
+        CHECK(sc_create(4, SF_XRGB, W, H) == VR_OK && !vq_done(0, q.head));
+    }
     /* a server that only does 3D images (value 1): the dumb bind fails closed */
     gpu_down();
     srv_reset();
@@ -3397,9 +3416,8 @@ static void test_scanout_waits_for_inflight_writer(void)
     check_baseline("scanout-inflight-writer");
 }
 
-/* The guest reuses a resource id as soon as its UNREF is answered.  The old resource is still held at the server through a context connection whose (one-way) UNREF the server has not run yet (a slow server
- * thread): the CREATE_GLOBAL of the same id goes out on the anchor, a different connection, and must NOT overtake it (EEXIST -> the guest's CREATE_3D fails, every later stream that names the id is 'Illegal
- * resource').  Same for a DETACH followed by an UNREF.  The core asks every connection it sent an UNREF / DETACH a question with a reply before the next CREATE_GLOBAL. */
+/* A numeric ID may be reused immediately after the terminal owner result.
+ * Delay a proof on the old importer; the subsequent CREATE must still work. */
 static void test_unref_create_overtake(void)
 {
     enum { W = 16, H = 8 };
@@ -3416,9 +3434,9 @@ static void test_unref_create_overtake(void)
 
         CHECK(virgl_create(id, SF_XRGB, W, H) == VR_OK);
         CHECK(c_res(VC_ATTACH, 81, id) == VR_OK && c_res(VC_ATTACH, 82, id) == VR_OK);
+        srv_misbehave(MB_DELAY, 0x110, 1);
         if (round == 1)
-            CHECK(c_res(VC_DETACH, 81, id) == VR_OK);                                    /* ctx 81's detach is the slow one; 82 still holds it */
-        srv_misbehave(MB_DELAY, 3, 1);                                                     /* the first UNREF the server reads is run 300 ms late */
+            CHECK(c_res(VC_DETACH, 81, id) == VR_OK);
         CHECK(c_res(VC_UNREF, 0, id) == VR_OK);
         CHECK(virgl_create(id, SF_XRGB, W, H) == VR_OK);                                   /* reused at once: must exist, not EEXIST */
         CHECK(c_res(VC_ATTACH, 81, id) == VR_OK);                                          /* and a context can use it */
@@ -3430,8 +3448,7 @@ static void test_unref_create_overtake(void)
     check_baseline("unref-create-overtake");
 }
 
-/* The id-reuse race through a context that is DESTROYED right after the UNREF (g50: the splash and a client are torn down in the same batch as the failing context): the server still holds the old resource through
- * the closing connection until it ran that connection's queued UNREF and its EOF; the core must not let the guest's next CREATE of the id meet it. */
+/* The importer may close before the anchor creates the next generation. */
 static void test_unref_destroy_create_overtake(void)
 {
     enum { W = 16, H = 8 };
@@ -3449,7 +3466,7 @@ static void test_unref_destroy_create_overtake(void)
         CHECK(c_ctx_create(92, 2) == VR_OK);
         CHECK(virgl_create(id, SF_XRGB, W, H) == VR_OK);
         CHECK(c_res(VC_ATTACH, 92, id) == VR_OK);
-        srv_misbehave(MB_DELAY, 3, 1);                                                     /* the context's UNREF is run 300 ms late */
+        srv_misbehave(MB_DELAY, 0x110, 1);
         CHECK(c_res(VC_UNREF, 0, id) == VR_OK);
         CHECK(c_ctx_destroy(92) == VR_OK);                                                 /* destroyed at once ... */
         CHECK(virgl_create(id, SF_XRGB, W, H) == VR_OK);                                   /* ... the id is reused: must exist, not EEXIST */
@@ -3462,8 +3479,8 @@ static void test_unref_destroy_create_overtake(void)
     check_baseline("unref-destroy-create-overtake");
 }
 
-/* docs/PS5_ZERO_STAGING_BACKING.md: the server's mapping of an in-place resource's guest pages is gone BEFORE the guest hears that the resource is.  The UNREF reaches the server one-way on every connection that
- * holds the resource, each in its own thread (here one is 300 ms late); the core answers only after all of them ran it. */
+/* The owner must certify that the last native alias is unmapped, including
+ * when an importer replies late. */
 static void test_unref_inplace_waits_for_server(void)
 {
     enum { W = 16, H = 8, BYTES = W * H * 4 };
@@ -3485,7 +3502,7 @@ static void test_unref_inplace_waits_for_server(void)
 
         CHECK(virgl_create(id, SF_XRGB, W, H) == VR_OK && c_res(VC_ATTACH, 41, id) == VR_OK && c_res(VC_ATTACH, 42, id) == VR_OK);
         CHECK(sc_attach(id, backing, BYTES, NULL, 0) == VR_OK);
-        srv_misbehave(MB_DELAY, 3, 1);
+        srv_misbehave(MB_DELAY, 0x110, 1);
         CHECK(c_res(VC_UNREF, 0, id) == VR_OK);
         pthread_mutex_lock(&S.mu);
         present = srv_virgl_find_locked(id) != NULL;
@@ -3495,6 +3512,134 @@ static void test_unref_inplace_waits_for_server(void)
     CHECK(c_ctx_destroy(41) == VR_OK && c_ctx_destroy(42) == VR_OK);
     gpu_down();
     check_baseline("unref-inplace-waits");
+}
+
+static void test_retirement_independent(void)
+{
+    enum { W = 64, H = 48, OLD = 7710, DISPLAY = 7711 };
+    struct gcfg gc = GC_DEFAULT;
+    const struct srect box = {0, 0, W, H};
+    struct { struct vh h; u32 id, pad; } un;
+    struct { struct vh hd; u32 id, target, fmt, bind, w, h, depth, array, level, samples, flags, pad; } create = {0};
+    struct vreq dropped, reused, flip, fence;
+    const struct srv_log *slow, *fast;
+    u32 used, nop = 0, refs = 0;
+    int before;
+    u8 *backing;
+
+    srv_reset();
+    gc.flags = LKL_GPU_F_VIRGL;
+    gc.sc_w = W; gc.sc_h = H; gc.sc_hz = 60;
+    __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.scanout_support, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.fence_auto, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gpu_zc_present, 1, __ATOMIC_SEQ_CST);
+    CHECK(gpu_up(&gc) == 0);
+    CHECK(c_ctx_create(141, 2) == VR_OK && c_ctx_create(142, 2) == VR_OK &&
+          c_ctx_create(143, 2) == VR_OK);
+    CHECK(virgl_create(OLD, SF_XRGB, W, H) == VR_OK);
+    CHECK(c_res(VC_ATTACH, 141, OLD) == VR_OK && c_res(VC_ATTACH, 142, OLD) == VR_OK);
+    slow = srv_nth(-1, 0x101, 0);
+    fast = srv_nth(-1, 0x101, 1);
+    CHECK(slow != NULL && fast != NULL && slow->conn != fast->conn);
+    backing = ram_alloc(W * H * 4, 16384);
+    CHECK(sc_attach(OLD, backing, W * H * 4, NULL, 0) == VR_OK);
+    CHECK(virgl_create(DISPLAY, SF_XRGB, W, H) == VR_OK && c_res(VC_ATTACH, 143, DISPLAY) == VR_OK);
+    CHECK(sc_set_scanout(0, DISPLAY, box) == VR_OK);
+
+    __atomic_store_n(&S.retire_hold_conn, slow ? slow->conn : -1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.retire_hold_kind, 1, __ATOMIC_SEQ_CST);
+    mkh(&un.h, VC_UNREF, 0, 0, 0, 0); un.id = OLD; un.pad = 0;
+    dropped = vg_post(&un, sizeof(un), NULL, 0, 24);
+    mkh(&create.hd, VC_CREATE_3D, 0, 0, 0, 0);
+    create.id = OLD; create.target = 2; create.fmt = SF_XRGB; create.bind = 1;
+    create.w = W; create.h = H; create.depth = create.array = 1;
+    reused = vg_post(&create, sizeof(create), NULL, 0, 24);
+    CHECK(fast != NULL && srv_wait_count(fast->conn, 0x110, 1, 1000));
+    for (int i = 0; i < 200 && refs != 2; i++) {
+        const struct srv_virgl_res *r;
+
+        pthread_mutex_lock(&S.mu);
+        r = srv_virgl_find_locked(OLD);
+        refs = r != NULL ? r->refs : 0;        /* fast reply arrived before slow: owner + slow only */
+        pthread_mutex_unlock(&S.mu);
+        if (refs != 2)
+            sleep_ms(1);
+    }
+    CHECK(refs == 2 && !vq_done(0, dropped.head) && !vq_done(0, reused.head));
+    CHECK(virgl_create(7712, SF_XRGB, W, H) == VR_OK);
+
+    __atomic_store_n(&S.retire_hold_conn, -1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.retire_hold_kind, 3, __ATOMIC_SEQ_CST);
+    if (slow != NULL)
+        srv_kill_conn(slow->conn);
+    before = srv_count(-1, 0x110);
+    CHECK(srv_wait_count(-1, 0x110, before + 2, 1000)); /* owner polling PENDING */
+    CHECK(virgl_create(7713, SF_XRGB, W, H) == VR_OK);    /* same anchor, different ID */
+    fence = c_submit_post(143, 0, VF_FENCE | VF_RING, 111, &nop, 4, 4, 1);
+    flip = sc_flush_post(DISPLAY, box, 0, 0);
+    CHECK(vg_wait(&fence, &used, 500) == 0 && resp_type(&fence) == VR_OK);
+    CHECK(sc_wait(&flip, NULL, NULL, 500) == VR_OK);
+    CHECK(!vq_done(0, dropped.head) && !vq_done(0, reused.head));
+    __atomic_store_n(&S.retire_hold_kind, 0, __ATOMIC_SEQ_CST);
+    CHECK(vg_wait(&dropped, &used, 1000) == 0 && resp_type(&dropped) == VR_OK);
+    CHECK(vg_wait(&reused, &used, 1000) == 0 && resp_type(&reused) == VR_OK);
+    memset(backing, 0xa5, W * H * 4);                   /* poison old pages only after safe return */
+    CHECK(c_res(VC_ATTACH, 142, OLD) == VR_OK);
+    CHECK(c_ctx_destroy(141) == VR_OK && c_ctx_create(141, 2) == VR_OK);
+    CHECK(c_res(VC_UNREF, 0, OLD) == VR_OK);
+    gpu_down();
+    check_baseline("retirement-independent");
+}
+
+static void test_retirement_fail_closed(void)
+{
+    struct gcfg gc = GC_DEFAULT;
+
+    gc.flags = LKL_GPU_F_VIRGL;
+    srv_reset();
+    __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.retire_missing, 1, __ATOMIC_SEQ_CST);
+    CHECK(gpu_up(&gc) != 0 && srv_count(-1, 17) == 0);   /* no VirGL BOOT against an old gpud */
+    gpu_down();
+    check_baseline("retirement-old-peer");
+
+    for (int fault = 1; fault <= 3; fault++) {
+        struct { struct vh h; u32 id, pad; } cmd;
+        struct vreq held, info;
+        u32 used, pings;
+        u8 *ram;
+
+        srv_reset();
+        __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
+        CHECK(gpu_up(&gc) == 0);
+        ram = ram_alloc(4096, 4096);
+        CHECK(virgl_create(7750, SF_XRGB, 16, 8) == VR_OK);
+        CHECK(virgl_attach_runs_n(7750, ram, 1, 4096) == VR_OK);
+        pings = srv_count(-1, 11);
+        __atomic_store_n(&S.retire_fault, fault, __ATOMIC_SEQ_CST);
+        mkh(&cmd.h, VC_DETACH_BACKING, 0, 0, 0, 0); cmd.id = 7750; cmd.pad = 0;
+        held = vg_post(&cmd, sizeof(cmd), NULL, 0, 24);
+        CHECK(srv_wait_count(-1, 0x110, 1, 1000));
+        mkh(&cmd.h, VC_DISPLAY_INFO, 0, 0, 0, 0);
+        info = vg_post(&cmd.h, sizeof(cmd.h), NULL, 0, 408);
+        CHECK(vg_wait(&info, &used, 500) == 0 && !vq_done(0, held.head));
+        sleep_ms(30);
+        CHECK(!vq_done(0, held.head));                 /* REFUSED, stale DONE, and EOF cannot return pages */
+        if (fault == 1) {
+            const struct srv_virgl_res *r;
+
+            CHECK(srv_count(-1, 11) == pings);         /* no post-refusal ordering ping */
+            pthread_mutex_lock(&S.mu);
+            r = srv_virgl_find_locked(7750);
+            CHECK(r != NULL && r->runs != NULL);
+            pthread_mutex_unlock(&S.mu);
+        }
+        gpu_down();
+        check_baseline("retirement-fail-closed");
+    }
 }
 
 /* Rank 5 of the performance review: a stream with several in-place transfers is ONE submit (the transfers read / write the guest pages when vrend runs them: nothing is done between them, so the stream is not

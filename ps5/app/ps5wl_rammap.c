@@ -151,26 +151,6 @@ static void arena_release(struct ps5wl_rammap_budget *b, unsigned long long va, 
         b->arena_low = g0;                              /* a hole opened below the hint */
 }
 
-/* A mapping that could not be unmapped stays charged and tracked (retried later); with no room left it is counted as lost and the budget is poisoned (attach fails closed). */
-static void rm_retain(const struct ps5wl_rammap_ops *ops, struct ps5wl_rammap_budget *b, unsigned long long va, unsigned long long bytes, int charge)
-{
-    if (charge) {
-        b->bytes += bytes;
-        b->maps++;
-    }
-    if (b->nstuck < PS5WL_RAMMAP_MAX_STUCK) {
-        b->stuck[b->nstuck].va = va;
-        b->stuck[b->nstuck].bytes = bytes;
-        b->nstuck++;
-        LOGF("ps5wl rammap: UNMAP of va=%llx (%llu bytes) FAILED: kept charged and tracked (%u stuck), will retry\n", va, bytes, b->nstuck);
-    } else {
-        b->lost_bytes += bytes;
-        b->lost_maps++;
-        b->poisoned = 1;
-        LOGF("ps5wl rammap: UNMAP of va=%llx (%llu bytes) FAILED with the stuck table full: LOST, budget poisoned, attach fails closed\n", va, bytes);
-    }
-}
-
 static int rm_q(const struct ps5wl_rammap_ops *ops, unsigned cmd, unsigned *state)
 {
     struct lkl_ctl_rammap_args a;
@@ -199,25 +179,6 @@ void ps5wl_rammap_forget_after_halt(struct ps5wl_rammap_res *res)
 void ps5wl_rammap_budget_reset_after_halt(struct ps5wl_rammap_budget *b)
 {
     memset(b, 0, sizeof(*b));
-}
-
-unsigned ps5wl_rammap_reap(const struct ps5wl_rammap_ops *ops, struct ps5wl_rammap_budget *b)
-{
-    unsigned i = 0;
-
-    while (i < b->nstuck) {
-        if (rm_unmap(ops, b->stuck[i].va) == 0) {
-            b->bytes -= b->stuck[i].bytes;
-            b->maps--;
-            arena_release(b, b->stuck[i].va, b->stuck[i].bytes);
-            LOGF("ps5wl rammap: stuck mapping va=%llx unmapped on retry\n", b->stuck[i].va);
-            b->stuck[i] = b->stuck[b->nstuck - 1];
-            b->nstuck--;
-        } else {
-            i++;
-        }
-    }
-    return b->nstuck;
 }
 
 /* ---- self-test -------------------------------------------------------------------------------------------------------------------------------------------- */
@@ -365,10 +326,6 @@ int ps5wl_rammap_attach(const struct ps5wl_rammap_ops *ops, struct ps5wl_rammap_
     memset(res, 0, sizeof(*res));
     if (ops->ctl == NULL || runs == NULL || iov == NULL || nruns == 0 || nruns > PS5WL_RAMMAP_MAX_RUNS || ram_bytes == 0)
         return -EINVAL;
-    if (b->nstuck != 0)
-        (void)ps5wl_rammap_reap(ops, b);
-    if (b->poisoned)
-        return -EIO;                                    /* a mapping was lost: fail closed, the guest's resources are refused */
     seg = malloc(sizeof(*seg) * (size_t)(nruns < PS5WL_RAMMAP_MAX_SEGS + 1u ? nruns : PS5WL_RAMMAP_MAX_SEGS + 1u));
     segva = malloc(sizeof(*segva) * (size_t)(nruns < PS5WL_RAMMAP_MAX_SEGS + 1u ? nruns : PS5WL_RAMMAP_MAX_SEGS + 1u));
     if (seg == NULL || segva == NULL) {
@@ -427,18 +384,26 @@ int ps5wl_rammap_attach(const struct ps5wl_rammap_ops *ops, struct ps5wl_rammap_
             bytes += seg[first + k].len;
         e = attach_call(ops, b, &seg[first], n, bytes, &va);
         if (e != 0) {
-            LOGF("ps5wl rammap: attach call %u/%u failed rc=%d (%llu bytes): undone, the resource is refused\n", c + 1, ncalls, e, bytes);
-            while (c-- > 0) {
-                if (rm_unmap(ops, res->call[c].va) == 0) {
-                    arena_release(b, res->call[c].va, res->call[c].bytes);
+            for (unsigned done = 0; done < c; done++) {
+                const struct ps5wl_rammap_call call = res->call[done];
+
+                if (rm_unmap(ops, call.va) == 0) {
+                    arena_release(b, call.va, call.bytes);
                 } else {
-                    b->bytes += res->call[c].bytes;
-                    b->maps++;
-                    rm_retain(ops, b, res->call[c].va, res->call[c].bytes, 0);     /* may still alias guest pages: tracked and charged (arena granules stay busy), not forgotten */
+                    res->call[res->ncalls++] = call;
+                    res->bytes += call.bytes;
+                    LOGF("ps5wl rammap: rollback UNMAP va=%llx (%llu bytes) failed; retained by this resource\n", call.va, call.bytes);
                 }
             }
-            free(res->call);
-            memset(res, 0, sizeof(*res));
+            res->live = res->ncalls != 0;
+            if (res->live) {
+                b->bytes += res->bytes;
+                b->maps += res->ncalls;
+            } else {
+                free(res->call);
+                res->call = NULL;
+            }
+            LOGF("ps5wl rammap: attach call %u/%u failed rc=%d, retained %u windows\n", c + 1, ncalls, e, res->ncalls);
             rc = e;
             goto out;
         }
@@ -474,8 +439,6 @@ int ps5wl_rammap_detach(const struct ps5wl_rammap_ops *ops, struct ps5wl_rammap_
 
     if (!res->live)
         return 0;
-    if (b->nstuck != 0)
-        (void)ps5wl_rammap_reap(ops, b);
     for (c = 0; c < res->ncalls; c++) {
         int e = rm_unmap(ops, res->call[c].va);
 

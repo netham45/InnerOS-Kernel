@@ -314,38 +314,33 @@ int main(void)
     g_fail_unmap = 1;
     CHECK(ps5wl_rammap_detach(&ops, &b, &res) == -EIO && res.live && res.ncalls == 1 && b.maps == 1 && g_live == 1 && res.bytes == b.bytes);
     CHECK(ps5wl_rammap_detach(&ops, &b, &res) == 0 && !res.live && b.maps == 0 && b.bytes == 0 && g_live == 0);
-    /* an attach that fails half way and cannot unmap the first call: the mapping moves to the stuck table (charged), a later attach retries it */
+    /* Partial ATTACH retains the exact failed rollback in its own token. */
     reset();
     g_fail_cmd_n = 2;
     g_fail_unmap = 100;
-    CHECK(ps5wl_rammap_attach(&ops, &b, RAM, runs, NSEG, &res, iov) == -ENOMEM && !res.live);
-    CHECK(b.nstuck == 1 && b.maps == 1 && b.bytes == 64 * 0x4000ull && g_live == 1 && !b.poisoned);
-    CHECK(strstr(logbuf, "FAILED: kept charged and tracked") != NULL);
+    CHECK(ps5wl_rammap_attach(&ops, &b, RAM, runs, NSEG, &res, iov) == -ENOMEM && res.live);
+    CHECK(res.ncalls == 1 && b.maps == 1 && b.bytes == res.bytes && res.bytes == 64 * 0x4000ull && g_live == 1);
+    CHECK(strstr(logbuf, "retained by this resource") != NULL);
+    CHECK(ps5wl_rammap_attach(&ops, &b, RAM, runs, NSEG, &res, iov) == -EBUSY);
     g_fail_cmd_n = 0; g_fail_unmap = 0;
-    CHECK(ps5wl_rammap_attach(&ops, &b, RAM, runs, NSEG, &res, iov) == 0 && b.nstuck == 0 && b.maps == 2 && g_live == 2);     /* the stuck one was unmapped on the retry */
     CHECK(ps5wl_rammap_detach(&ops, &b, &res) == 0 && b.maps == 0 && b.bytes == 0 && g_live == 0);
-    /* the stuck table full: the lost mapping poisons the budget, attach fails closed without a ctl call */
-    reset();
-    memset(&b, 0, sizeof(b));
-    b.nstuck = PS5WL_RAMMAP_MAX_STUCK;                                                 /* dummy entries the fake cannot unmap (ENOENT) */
-    for (i = 0; i < (int)PS5WL_RAMMAP_MAX_STUCK; i++) {
-        b.stuck[i].va = 0x7000000000ull + i * 0x10000ull;
-        b.stuck[i].bytes = 0x4000;
-    }
-    b.bytes = PS5WL_RAMMAP_MAX_STUCK * 0x4000ull;
-    b.maps = PS5WL_RAMMAP_MAX_STUCK;
-    g_fail_cmd_n = 0;
+    /* Exceed the old global rollback table without losing or poisoning any
+     * record. Retiring one token must not release a different resource. */
     {
-        int c0;
-
-        g_calls = 0;
-        g_fail_cmd_n = 2 + (int)PS5WL_RAMMAP_MAX_STUCK;                                /* reap makes 16 failing calls first, then map #1 ok, map #2 fails */
-        g_fail_unmap = 1000;
-        CHECK(ps5wl_rammap_attach(&ops, &b, RAM, runs, NSEG, &res, iov) == -ENOMEM);
-        CHECK(b.poisoned && b.lost_maps == 1 && b.lost_bytes == 64 * 0x4000ull && b.nstuck == PS5WL_RAMMAP_MAX_STUCK && g_live == 1);
-        g_fail_unmap = 0;
-        c0 = g_calls;
-        CHECK(ps5wl_rammap_attach(&ops, &b, RAM, runs, 1, &res, iov) == -EIO && g_calls == c0 + (int)PS5WL_RAMMAP_MAX_STUCK);   /* only the reap's unmaps, no map */
+        struct ps5wl_rammap_res retained[17] = {0};
+        for (i = 0; i < 17; i++) {
+            g_fail_cmd_n = g_calls + 2;
+            g_fail_unmap = 1;
+            CHECK(ps5wl_rammap_attach(&ops, &b, RAM, runs, NSEG, &retained[i], iov) == -ENOMEM);
+            CHECK(retained[i].live && retained[i].ncalls == 1 && b.maps == (unsigned)i + 1);
+        }
+        CHECK(g_live == 17);
+        for (i = 17; i != 0;) {
+            --i;
+            CHECK(ps5wl_rammap_detach(&ops, &b, &retained[i]) == 0);
+            CHECK(!retained[i].live && b.maps == i && g_live == (int)i);
+        }
+        CHECK(b.bytes == 0);
     }
     /* after a confirmed HALT the library forgets without any ctl call */
     reset();
@@ -356,7 +351,7 @@ int main(void)
 
         ps5wl_rammap_forget_after_halt(&res);
         ps5wl_rammap_budget_reset_after_halt(&b);
-        CHECK(g_calls == c0 && !res.live && b.maps == 0 && b.bytes == 0 && b.nstuck == 0 && !b.poisoned);
+        CHECK(g_calls == c0 && !res.live && b.maps == 0 && b.bytes == 0);
         CHECK(ps5wl_rammap_detach(&ops, &b, &res) == 0 && g_calls == c0);              /* nothing left to unmap */
     }
     reset();                                                                            /* (the fake "HALT" is the test's reset: it unmaps what the core would) */

@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
-"""Guest bind() conflicts, Linux semantics (v16.3: a second guest bind to a port another guest socket holds silently succeeded on LKL).  stdlib only; the same script
-must pass on native Linux (reference) and in the LKL guest.  Prints one ok/FAIL line per check and `NET_BIND_CONFLICT_RESULT PASS|FAIL fails=N`.
+"""Check Linux bind conflicts, or the hosted FreeBSD contract with --hosted-freebsd.
+
+The hosted profile reports the known SO_REUSEADDR difference explicitly.
+The default profile remains a strict native Linux reference. Prints one
+ok/FAIL/KNOWN line per check and `NET_BIND_CONFLICT_RESULT PASS|FAIL`.
 Cases: TCP/UDP, v4/v6, exact vs wildcard addresses (both directions), SO_REUSEADDR (TCP listener blocks it, UDP and TCP non-listening allow it), SO_REUSEPORT, close
 releases the port, asyncio start_server twice (test_create_server_addr_in_use), multiprocessing-style second bind (test_multiple_bind)."""
+import argparse
 import asyncio
 import errno
 import socket
 import sys
 
 fails = 0
+known_differences = 0
 
 
 def check(name, ok, detail=''):
@@ -45,7 +50,8 @@ REUSEADDR = (socket.SOL_SOCKET, socket.SO_REUSEADDR)
 REUSEPORT = (socket.SOL_SOCKET, getattr(socket, 'SO_REUSEPORT', 15))
 
 
-def case(label, family, loop, any_address):
+def case(label, family, loop, any_address, hosted_freebsd):
+    global known_differences
     for kind, kname in ((socket.SOCK_STREAM, 'tcp'), (socket.SOCK_DGRAM, 'udp')):
         tag = f'{label} {kname}'
         a, port = holder(family, kind, loop, kind == socket.SOCK_STREAM)
@@ -72,7 +78,14 @@ def case(label, family, loop, any_address):
         # SO_REUSEADDR on both
         a, port = holder(family, kind, any_address, False, REUSEADDR)
         e, b = bind_error(family, kind, any_address, REUSEADDR, port=port)
-        check(f'{tag}: SO_REUSEADDR on both sockets, holder not listening: bind allowed', e == 0, f'errno={e}')
+        description = f'{tag}: SO_REUSEADDR on both sockets, holder not listening'
+        if hosted_freebsd and e == errno.EADDRINUSE:
+            print(f'KNOWN {description}: Linux permits the bind, native FreeBSD rejects it')
+            known_differences += 1
+        else:
+            actual_port = b.getsockname()[1] if b else None
+            check(f'{description}: bind allowed', e == 0 and actual_port == port,
+                  f'errno={e} port={actual_port} expected_port={port}')
         if b: b.close()
         a.close()
         if kind == socket.SOCK_STREAM:
@@ -206,14 +219,19 @@ def reuseaddr_restart_case():
 
 
 def main():
-    case('v4', socket.AF_INET, '127.0.0.1', '0.0.0.0')
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--hosted-freebsd', action='store_true',
+                        help='report native FreeBSD exact-bind EADDRINUSE with SO_REUSEADDR as a known difference')
+    args = parser.parse_args()
+    case('v4', socket.AF_INET, '127.0.0.1', '0.0.0.0', args.hosted_freebsd)
     try:
         probe = socket.socket(socket.AF_INET6)
         probe.bind(('::1', 0))
         probe.close()
-        case('v6', socket.AF_INET6, '::1', '::')
     except OSError as e:
         print('note: no IPv6 loopback; v6 cases skipped', e)
+    else:
+        case('v6', socket.AF_INET6, '::1', '::', args.hosted_freebsd)
     privileged_port_case()
     v6only_case()
     reuseaddr_restart_case()
@@ -226,7 +244,8 @@ def main():
     check('SO_REUSEADDR wildcard bind over a LISTENing holder is EADDRINUSE', e == errno.EADDRINUSE, f'errno={e}')
     if c: c.close()
     a.close()
-    print('NET_BIND_CONFLICT_RESULT', 'PASS' if not fails else 'FAIL', f'fails={fails}')
+    print('NET_BIND_CONFLICT_RESULT', 'PASS' if not fails else 'FAIL',
+          f'fails={fails} known_differences={known_differences}')
     return 1 if fails else 0
 
 

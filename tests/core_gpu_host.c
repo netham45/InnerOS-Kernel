@@ -291,6 +291,8 @@ int main(int argc, char **argv)
     if (only == NULL || strcmp(only, "inplace_stream_single_submit") == 0) RUN(test_inplace_stream_single_submit);
     if (only == NULL || strcmp(only, "unref_inplace_waits") == 0) RUN(test_unref_inplace_waits_for_server);
     if (only == NULL || strcmp(only, "unref_destroy_create_overtake") == 0) RUN(test_unref_destroy_create_overtake);
+    if (only == NULL || strcmp(only, "retirement_independent") == 0) RUN(test_retirement_independent);
+    if (only == NULL || strcmp(only, "retirement_fail_closed") == 0) RUN(test_retirement_fail_closed);
     if (only == NULL || strcmp(only, "resource_order_model") == 0) RUN(test_resource_order_model);
 #if LKL_GPU_RES_TRACE
     if (only == NULL || strcmp(only, "res_trace_dump") == 0) RUN(test_res_trace_dump);

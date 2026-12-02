@@ -845,40 +845,40 @@ ctx_find(struct gpu_dev *g, u32 id)
 }
 
 static u32
-ctx_slot(struct gpu_dev *g, struct gpu_ctx *c)
+ctx_slot(const struct gpu_dev *g, const struct gpu_ctx *c)
 {
     return (u32)(c - g->ctx);
 }
 
 /* A context socket watches the active transaction's direction, or EOF when idle. */
 static void
-watch_pause(struct gpu_dev *g, struct gpu_ctx *c)
+socket_watch_pause(struct gpu_dev *g, struct vt_conn *vc, int *armed, u32 *gen)
 {
-    if (c->watch_armed) {
-        if (c->watch_armed == LKL_KQ_ADD_WRITE_ONESHOT)
-            (void)DK(kq_op)(dev_curthread(), LKL_KQ_DEL_WRITE, g->kq, c->c.fd, NULL, NULL, 0, 0);
+    if (*armed != 0) {
+        if (*armed == LKL_KQ_ADD_WRITE_ONESHOT)
+            (void)DK(kq_op)(dev_curthread(), LKL_KQ_DEL_WRITE, g->kq, vc->fd, NULL, NULL, 0, 0);
         else
-            kq_del(g, c->c.fd);
-        c->watch_armed = 0;
-        c->watch_gen = 0;                       /* an event already queued for the old registration is stale */
+            kq_del(g, vc->fd);
+        *armed = 0;
+        *gen = 0;                               /* any queued event for the old registration is stale */
     }
 }
 
 /* 0 or a FreeBSD errno (the registration failed: the caller loses the context). */
 static int
-watch_arm(struct gpu_dev *g, struct gpu_ctx *c)
+socket_watch_arm(struct gpu_dev *g, struct vt_conn *vc, u32 kind, u32 slot, int *armed, u32 *watch_gen)
 {
     u32 gen;
     int e, op = LKL_KQ_ADD_READ_ONESHOT;
     u64 cookie;
 
-    if (c->state != GC_LIVE || c->watch_armed)
+    if (vc->fd < 0 || *armed != 0)
         return 0;
     gen = gpu_next_gen(g);
-    cookie = GPU_CK_MAKE(GPU_CK_SOCK, ctx_slot(g, c), 0, gen);
-    if (vt_fixed_writing(&c->c)) {
+    cookie = GPU_CK_MAKE(kind, slot, 0, gen);
+    if (vt_fixed_writing(vc)) {
         if (!g->no_write_watch) {
-            int r = DK(kq_op)(dev_curthread(), LKL_KQ_ADD_WRITE_ONESHOT, g->kq, c->c.fd,
+            int r = DK(kq_op)(dev_curthread(), LKL_KQ_ADD_WRITE_ONESHOT, g->kq, vc->fd,
                              (void *)(unsigned long)cookie, NULL, 0, 0);
 
             if (r >= 0) {
@@ -891,17 +891,29 @@ watch_arm(struct gpu_dev *g, struct gpu_ctx *c)
         }
         /* An older loader cannot wake a blocked writer. Keep the old TX
          * wait for this pairing only, starting at the exact unsent byte. */
-        e = vt_fixed_send_step(g, &c->c, 1);
+        e = vt_fixed_send_step(g, vc, 1);
         if (e != 0)
             return e;
     }
-    e = kq_add(g, c->c.fd, cookie);
+    e = kq_add(g, vc->fd, cookie);
     if (e != 0)
         return e;
 armed:
-    c->watch_armed = op;
-    c->watch_gen = gen;
+    *armed = op;
+    *watch_gen = gen;
     return 0;
+}
+
+static void
+watch_pause(struct gpu_dev *g, struct gpu_ctx *c)
+{
+    socket_watch_pause(g, &c->c, &c->watch_armed, &c->watch_gen);
+}
+
+static int
+watch_arm(struct gpu_dev *g, struct gpu_ctx *c)
+{
+    return socket_watch_arm(g, &c->c, GPU_CK_SOCK, ctx_slot(g, c), &c->watch_armed, &c->watch_gen);
 }
 
 /* Append a job to its ring's FIFO (ascending seq) with the response it gets when the fence completes. */
@@ -1072,7 +1084,11 @@ static void vs_pending_clear(struct gpu_dev *g, struct gpu_ctx *c);
 static void ctx_replay_deferred(struct gpu_dev *g, struct gpu_ctx *c);
 static int lifetime_job(const struct gpu_job *j);
 static struct gpu_res *res_find(struct gpu_dev *g, u32 id);
-static void virgl_attach_finish(struct gpu_dev *g, struct gpu_job *j, struct gpu_ctx *c, struct gpu_res *r, int attach, int e, u32 status);
+static void virgl_attach_finish(struct gpu_dev *g, struct gpu_job *j, struct gpu_ctx *c, struct gpu_res *r, int e, u32 status);
+static void retire_connection_lost(struct gpu_dev *g, struct gpu_ctx *c);
+static void retire_resume(struct gpu_dev *g);
+static void retire_start_job(struct gpu_dev *g, struct gpu_job *j, struct gpu_res *r,
+                             struct gpu_ctx *c, u32 kind);
 
 static void
 ctx_release(struct gpu_dev *g, struct gpu_ctx *c)
@@ -1080,6 +1096,7 @@ ctx_release(struct gpu_dev *g, struct gpu_ctx *c)
     u32 i;
 
     GPU_RT('X', c->id, 0, 0);
+    retire_connection_lost(g, c);
     res_forget_imports(g, c);
     ctx_share_clear(g, ctx_slot(g, c));
     c->watch_armed = 0;                         /* closing the socket drops the registration */
@@ -1207,15 +1224,6 @@ static void
 ctx_free(struct gpu_dev *g, struct gpu_ctx *c)
 {
     if (c->state == GC_LIVE) {
-        if (!__atomic_load_n(&g->stopping, __ATOMIC_ACQUIRE) && c->capset_id != GPU_CAPSET_ID && c->c.fd >= 0) {
-            /* the context is destroyed by the guest: its connection's queued UNREFs have run and the server dropped the connection's references before the guest can reuse an id (virgl_unref_barrier skips contexts that are gone) */
-            watch_pause(g, c);
-            if (c->c.settle != NULL)
-                (void)c->c.settle(g, &c->c);
-            if (c->state == GC_LIVE && c->c.fd >= 0) {
-                vt_close_wait(g, &c->c, GPU_CTX_CLOSE_WAIT_MS);
-            }
-        }
         GST_SUB(g, ctx_live, 1);
         ctx_release(g, c);
     } else if (c->state == GC_LOST) {
@@ -1288,6 +1296,8 @@ capset_fetch(struct gpu_dev *g)
             break;
         }
     }
+    if (e == 0 && vl[0] >= 300 && vl[1] >= vl[0])
+        e = vt_probe_retirement(g, &c);          /* refuse an unprovable VirGL peer before publishing its capsets */
     if (e == 0 && vl[0] >= 300 && vl[1] >= vl[0] && !__atomic_load_n(&gpu_staging, __ATOMIC_RELAXED)) {
         /* Zero-copy target: virgl is offered to the guest only when the server can map guest RAM in place (and, with zero-copy presentation, export its scanout image).  The server's answer
          * becomes valid only after ITS RAMMAP self-test, which can run only once this BOOT has reserved the guest RAM: wait here (bounded) so the guest's first virtio-gpu probe can never meet a
@@ -1559,6 +1569,8 @@ do_ctx_create(struct gpu_dev *g, struct gpu_job *j)
     e = vt_handshake(g, &c->c);
     if (e == 0 && c->capset_id != GPU_CAPSET_ID)
         e = vt_probe_submit_status(g, &c->c);
+    if (e == 0 && c->capset_id != GPU_CAPSET_ID)
+        e = vt_probe_retirement(g, &c->c);
     if (e == 0)
         GPU_CREATE_STAGE(capset);
     if (e == 0) {
@@ -1666,6 +1678,10 @@ do_ctx_destroy(struct gpu_dev *g, struct gpu_job *j)
     }
     GPU_CTX_LOG(g, "ps5: gpu ctx destroy id=%u cap=%u live=%llu\n",
                 c->id, c->capset_id, (unsigned long long)GST_GET(g, ctx_live));
+    if (c->state == GC_LIVE && c->capset_id != GPU_CAPSET_ID) {
+        retire_start_job(g, j, NULL, c, VT_RET_CLOSE);
+        return;
+    }
     ctx_free(g, c);
     GST_ADD(g, ctx_destroyed, 1);
     job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
@@ -1711,16 +1727,8 @@ static int virgl_submit_run(struct gpu_dev *g, struct gpu_ctx *c);
 
 /* Replay in guest order even if two context replies arrive in reverse order. */
 static void
-ctx_replay_deferred(struct gpu_dev *g, struct gpu_ctx *c)
+replay_jobs(struct gpu_dev *g, struct gpu_job *h, struct gpu_job *t)
 {
-    struct gpu_job *h = c->dq_head, *t = c->dq_tail;
-
-    if (h == NULL)
-        return;
-    c->dq_head = c->dq_tail = NULL;
-    if (g->parked_lifetimes != 0)
-        for (const struct gpu_job *j = h; j != NULL; j = j->next)
-            g->parked_lifetimes -= lifetime_job(j);
     lkl_host_hlock_lock(g->lock);
     if (g->in_head == NULL || t->order < g->in_head->order) {
         t->next = g->in_head;
@@ -1745,6 +1753,19 @@ ctx_replay_deferred(struct gpu_dev *g, struct gpu_ctx *c)
     }
     lkl_host_hlock_unlock(g->lock);
     gpu_kick(g);
+}
+
+static void
+ctx_replay_deferred(struct gpu_dev *g, struct gpu_ctx *c)
+{
+    struct gpu_job *h = c->dq_head, *t = c->dq_tail;
+
+    c->dq_head = c->dq_tail = NULL;
+    for (const struct gpu_job *j = h; g->parked_lifetimes != 0 && j != NULL; j = j->next)
+        g->parked_lifetimes -= lifetime_job(j);
+    if (h != NULL)
+        replay_jobs(g, h, t);
+    retire_resume(g);
 }
 
 /* The queue that holds an earlier job of context `id` (a parked job waits in its own context's queue or in a PEER's: handle_job), NULL when none of its jobs is parked.  Only a queue whose owner still has a status
@@ -1941,7 +1962,7 @@ vs_status_step(struct gpu_dev *g, struct gpu_ctx *c, int block)
             g->pending_attaches--;
             if (r != NULL && (r->vseq != c->attach_vseq || r->ctx_gen != g->virgl_anchor_gen))
                 r = NULL;
-            virgl_attach_finish(g, j, c, r, 1, e, status);
+            virgl_attach_finish(g, j, c, r, e, status);
             ctx_reply_resumed(g, c);
             return c->state == GC_LIVE ? 0 : GB_ECONNRESET;
         }
@@ -2034,7 +2055,7 @@ lifetime_dependency(struct gpu_dev *g, const struct gpu_job *j)
         struct gpu_ctx *q = &g->ctx[i];
         const struct gpu_job *dj;
 
-        if (q->state != GC_LIVE || !vt_fixed_active(&q->c))
+        if (q->state != GC_LIVE || q->retire.job != NULL || !vt_fixed_active(&q->c))
             continue;
         if (q->vs.job != NULL && q->vs.job->order < j->order &&
             (all || (x != NULL ? q == x : res_has_import(r, i) || (r->kind == GRK_BLOB && r->ctx_slot == i))))
@@ -2359,7 +2380,7 @@ vs_deadline_scan(struct gpu_dev *g)
         struct gpu_ctx *c = &g->ctx[i];
         u64 deadline;
 
-        if (c->state != GC_LIVE || !vt_fixed_active(&c->c))
+        if (c->state != GC_LIVE || c->retire.job != NULL || !vt_fixed_active(&c->c))
             continue;
         deadline = c->c.fixed.deadline_ms;
         if (now >= deadline)
@@ -2471,6 +2492,7 @@ res_unmap(struct gpu_dev *g, struct gpu_res *r)
 }
 
 static void virgl_free_res(struct gpu_dev *g, struct gpu_res *r);
+static int retire_unref(struct gpu_dev *g, struct gpu_job *j, struct gpu_res *r);
 /* Free a resource entry: unmap, drop the descriptor (the shared-memory object), the byte accounting.  The server's side is the caller's business. */
 static void
 res_free(struct gpu_dev *g, struct gpu_res *r)
@@ -2612,6 +2634,7 @@ do_blob_create(struct gpu_dev *g, struct gpu_job *j)
     r->flags = cmd.blob_flags;
     r->ctx_slot = ctx_slot(g, c);
     r->ctx_gen = c->gen;
+    r->virgl_blob = virgl_id != 0;
     r->attached = 1;
     r->size = cmd.size;
     r->fd = fd;
@@ -2657,6 +2680,7 @@ do_blob_map(struct gpu_dev *g, struct gpu_job *j)
     }
     span = res_span(r);
     if (r->state != GR_CREATED || !(r->flags & VGPU_BLOB_FLAG_MAPPABLE) || (cmd.offset & (GPU_PAGE - 1)) != 0 ||
+        (r->virgl_blob && r->pool != 0 && res_owner(g, r) == NULL) ||
         cmd.offset > g->cfg.region_bytes || span > g->cfg.region_bytes - cmd.offset) {
         GPU_BLOB_LOG("ps5: gpu blob map refused res=%u off=%llx span=%llx state=%u fl=%x region=%llx\n", cmd.resource_id, (unsigned long long)cmd.offset, (unsigned long long)span, r->state,
                      r->flags, (unsigned long long)g->cfg.region_bytes);
@@ -2728,6 +2752,8 @@ do_res_unref(struct gpu_dev *g, struct gpu_job *j)
         job_err(g, j, VGPU_RESP_ERR_INVALID_RESOURCE_ID);
         return;
     }
+    if (retire_unref(g, j, r))
+        return;
     if (r->kind == GRK_2D) {
         sc_free_res(g, r);
         job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
@@ -2952,7 +2978,7 @@ flush_hold_ctx(struct gpu_dev *g, struct gpu_job *j)
         struct gpu_job *dj;
         u64 attaching[GPU_CTX_TABLE / 64u] = {0};
 
-        if (q->state != GC_LIVE || !vt_fixed_active(&q->c))
+        if (q->state != GC_LIVE || q->retire.job != NULL || !vt_fixed_active(&q->c))
             continue;
         if (q->vs.job != NULL && res_has_import(r, slot))
             return q;
@@ -3055,25 +3081,10 @@ recheck:
     pp_type = j->hdr.type;
     pp_ctx = j->hdr.ctx_id;
 #endif
-    if (__atomic_load_n(&g->inplace_orphan, __ATOMIC_ACQUIRE) != 0 && lkl_host_ram_exports_live != NULL &&
-        (j->hdr.type == VGPU_CMD_DETACH_BACKING || j->hdr.type == VGPU_CMD_RESOURCE_UNREF)) {
-        u32 rid = 0;
-        struct gpu_res *hr;
-
-        if (jr(j, sizeof(j->hdr), &rid, 4) == 4 && (hr = res_find(g, rid)) != NULL && hr->inplace && lkl_host_ram_exports_live() != 0) {
-            /* a lost server's in-place windows still exist: the guest's pages are still mapped by it, so the guest is not told they are free (fail closed; released when the windows are gone) */
-            j->deferred = 1;
-            j->next = NULL;
-            if (g->hold_tail != NULL)
-                g->hold_tail->next = j;
-            else
-                g->hold_head = j;
-            g->hold_tail = j;
-            if (g->hold_logged++ == 0)
-                lkl_printf("ps5: gpu in-place hold: DETACH/UNREF of resource %u waits for the lost server's RAMMAP windows (%d live)\n", rid, lkl_host_ram_exports_live());
-            return;
-        }
-    }
+    if (g->retire_head != NULL && retire_depends(g, j))
+        return;
+    if (vt_fixed_active(&g->virgl_anchor) && retire_anchor_busy(g, j))
+        return;
     if (g->parked_lifetimes != 0) {
         struct gpu_ctx *q = parked_lifetime_dependency(g, j);
 
@@ -3147,7 +3158,7 @@ recheck:
                     s = w * 64u + (u32)__builtin_ctzll(m);
                     m &= m - 1;
                     peer = &g->ctx[s];
-                    if (peer->state != GC_LIVE || !vt_fixed_active(&peer->c))
+                    if (peer->state != GC_LIVE || peer->retire.job != NULL || !vt_fixed_active(&peer->c))
                         continue;
                     ctx_park_job(g, peer, j);
                     GPU_AS_NOTE(g, peer_deferred);
@@ -3186,6 +3197,14 @@ recheck:
     case VGPU_CMD_RESOURCE_UNMAP_BLOB: do_blob_unmap(g, j); break;
     case VGPU_CMD_RESOURCE_UNREF:     do_res_unref(g, j); break;
     default:
+        if (j->hdr.type == VGPU_CMD_DETACH_BACKING) {
+            struct gpu_res *r = res_find(g, job_resource(j));
+
+            if (r != NULL && r->kind == GRK_2D && r->alias_gen != 0) {
+                retire_start_job(g, j, r, NULL, VT_RET_DUMB);
+                break;
+            }
+        }
         if ((j->hdr.type == VGPU_CMD_ATTACH_BACKING || j->hdr.type == VGPU_CMD_DETACH_BACKING) &&
             virgl_backing(g, j, j->hdr.type == VGPU_CMD_ATTACH_BACKING))
             break;
@@ -3206,12 +3225,21 @@ handle_event(struct gpu_dev *g, const struct gpu_evt *ev)
     struct gpu_ctx *c;
     int broken = (ev->flags & LKL_KQ_EV_ERROR) != 0, eof = (ev->flags & LKL_KQ_EV_EOF) != 0;
     if (kind == GPU_CK_ANCHOR) {
-        if (g->virgl_anchor.fd >= 0 && g->virgl_anchor_watch_gen == gen) {
-            VT_TRACE_FAIL(&g->virgl_anchor, broken || eof ? "event/anchor-EOF" : "event/anchor-unexpected-bytes",
-                          broken || eof ? GB_ECONNRESET : GB_EPROTO);
-            virgl_anchor_drop(g);
-        } else
+        int op = g->virgl_anchor_armed;
+
+        if (op == 0 || g->virgl_anchor_watch_gen != gen) {
             GST_ADD(g, stale_events, 1);
+            return;
+        }
+        g->virgl_anchor_armed = 0;                 /* one-shot consumed */
+        if (vt_fixed_active(&g->virgl_anchor)) {
+            retire_io(g, NULL, broken || (eof && (op == LKL_KQ_ADD_WRITE_ONESHOT || ev->data <= 0))
+                      ? GB_ECONNRESET : 0);
+            return;
+        }
+        VT_TRACE_FAIL(&g->virgl_anchor, broken || eof ? "event/anchor-EOF" : "event/anchor-unexpected-bytes",
+                      broken || eof ? GB_ECONNRESET : GB_EPROTO);
+        virgl_anchor_drop(g);
         return;
     }
 
@@ -3261,8 +3289,8 @@ handle_event(struct gpu_dev *g, const struct gpu_evt *ev)
                            0
 #endif
         );
-        if (r->head != NULL && vt_fixed_active(&c->c)) {
-            c->rewait_rings |= 1ull << ring;        /* the next SYNC_WAIT is a transaction: it goes out when the pending status is done (submit_finish) */
+        if (r->head != NULL && (c->retire.job != NULL || vt_fixed_active(&c->c))) {
+            c->rewait_rings |= 1ull << ring;        /* the next SYNC_WAIT shares the owned socket */
             return;
         }
         if (r->head != NULL) {
@@ -3289,6 +3317,11 @@ handle_event(struct gpu_dev *g, const struct gpu_evt *ev)
         }
         c->watch_armed = 0;                         /* one-shot: consumed */
         if (vt_fixed_active(&c->c)) {
+            if (c->retire.job != NULL) {
+                retire_io(g, c, broken || (eof && (op == LKL_KQ_ADD_WRITE_ONESHOT || ev->data <= 0))
+                          ? GB_ECONNRESET : 0);
+                return;
+            }
             if (broken || (eof && (op == LKL_KQ_ADD_WRITE_ONESHOT || ev->data <= 0))) {
                 GST_ADD(g, socket_eof, 1);
                 vs_status_fail(g, c, "event/fixed-EOF", GB_ECONNRESET);
@@ -3537,13 +3570,13 @@ do_teardown(struct gpu_dev *g)
     while (__atomic_load_n(&gx.users, __ATOMIC_SEQ_CST) != 0)
         gx_wait_ms();
 
-    while (g->hold_head != NULL) {                  /* held guest jobs: the guest is gone */
-        struct gpu_job *hj = g->hold_head;
+    while (g->anchor_head != NULL) {
+        struct gpu_job *j = g->anchor_head;
 
-        g->hold_head = hj->next;
-        job_put(g, hj);
+        g->anchor_head = j->next;
+        job_put(g, j);
     }
-    g->hold_tail = NULL;
+    g->anchor_tail = NULL;
     for (i = 0; i < GPU_CTX_TABLE; i++)
         if (g->ctx[i].state != GC_FREE)
             ctx_free(g, &g->ctx[i]);
@@ -3551,6 +3584,18 @@ do_teardown(struct gpu_dev *g)
         if (g->res[i].state != GR_FREE)
             res_free(g, &g->res[i]);
     vt_close(g, &g->virgl_anchor);
+    while (g->retire_head != NULL) {
+        struct gpu_job *j = g->retire_head;
+
+        g->retire_head = j->ret_next;
+        while (j->ret_head != NULL) {
+            struct gpu_job *d = j->ret_head;
+
+            j->ret_head = d->next;
+            job_put(g, d);
+        }
+        job_put(g, j);                            /* no used entry without terminal proof */
+    }
     if (g->bell_up) {
         __atomic_store_n(&g->bell_stop, 1, __ATOMIC_RELEASE);
         (void)DK(kq_op)(td, LKL_KQ_WAKE, g->kq, -1, NULL, NULL, 0, 0);
@@ -3617,19 +3662,10 @@ gpu_worker(void *arg)
         if (!lkl_host_is_dead()) {
             gpu_trace_window(g);
             vs_deadline_scan(g);
-            if (g->hold_head != NULL && (lkl_host_ram_exports_live == NULL || lkl_host_ram_exports_live() == 0)) {
-                struct gpu_job *hh = g->hold_head, *ht = g->hold_tail;
-
-                g->hold_head = g->hold_tail = NULL;
-                g->inplace_orphan = 0;
-                lkl_host_hlock_lock(g->lock);
-                ht->next = g->in_head;
-                g->in_head = hh;
-                if (g->in_tail == NULL)
-                    g->in_tail = ht;
-                lkl_host_hlock_unlock(g->lock);
-            }
+            if (g->nscanout_releases != 0 && !vt_fixed_active(&g->virgl_anchor))
+                gpu_virgl_scanout_release(g, g->scanout_releases[--g->nscanout_releases]);
             GPIPE_BUSY(GPW_RB, sc_readback_done(g));     /* async GET completion commits only on this worker */
+            retire_tick(g);
             GPIPE_BUSY(GPW_TICK, sc_tick(g));
             if (event_burst < 8 && evq_pop(g, &ev)) {
                 event_burst++;
@@ -3660,10 +3696,10 @@ gpu_worker(void *arg)
             u64 dl = sc_deadline_ms(g);
             u32 ms = GPU_IDLE_MS;
 
-            if (g->hold_head != NULL)
-                ms = 250u;                          /* check unresolved in-place mappings */
             if (g->vs_deadline_ms != 0 && (dl == 0 || g->vs_deadline_ms < dl) && !lkl_host_is_dead())
                 dl = g->vs_deadline_ms;
+            if (g->retire_due != 0 && (dl == 0 || g->retire_due < dl) && !lkl_host_is_dead())
+                dl = g->retire_due;
 
             if (dl != 0) {                          /* the presenter's frame timer */
                 u64 now = gpu_now_ms();
