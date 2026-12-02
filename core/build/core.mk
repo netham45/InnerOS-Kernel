@@ -40,7 +40,9 @@ CORE_DIAG ?= 0
 # keep FreeBSD's SMP polling path and unused diagnostic ABI unchanged.
 CORE_KCFLAGS = $(KCFLAGS)$(if $(and $(filter ps5,$(LKL_TARGET)),$(filter 1,$(CORE_SMP))), -DLKL_PS5_TOKEN_SAMPLER=1)$(if $(and $(filter 1,$(CORE_SMP)),$(filter 1,$(CORE_DIAG))), -DLKL_CURRENT_DIAG=1)
 LKL_CORE_TEST ?= 0
-CORE_CFLAGS = $(if $(filter 1,$(CORE_QUARTET_SHIM)),-DLKL_QUARTET_SHIM=1) -O2 -g -std=gnu11 -ffreestanding -fno-builtin \
+# Keep debug symbols and assertions in test/diagnostic builds only.
+CORE_DEBUG_CFLAGS = $(if $(filter 1,$(LKL_CORE_TEST) $(CORE_DIAG)),-g,-g0 -DNDEBUG)
+CORE_CFLAGS = $(if $(filter 1,$(CORE_QUARTET_SHIM)),-DLKL_QUARTET_SHIM=1) -O2 $(CORE_DEBUG_CFLAGS) -std=gnu11 -ffreestanding -fno-builtin \
 	-fno-tree-loop-distribute-patterns -fno-stack-protector -fvisibility=hidden \
 	-fPIC -mno-red-zone -mno-mmx -mno-sse -mno-sse2 -mno-avx \
 	-msoft-float -fno-asynchronous-unwind-tables -fno-unwind-tables \

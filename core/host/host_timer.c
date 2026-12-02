@@ -2,20 +2,17 @@
  * host_timer.c - irq sources, the lkl-irq kthread, and lkl_host_operations
  * timer_* / time.
  *
- * Plan 2.3 / 5: a callout (or socket upcall, bufdone) must never take the CPU
- * lease.  It sets a pending bit and wakes the lkl-irq kthread, which takes the
- * lease through whatever `fn` it runs (for the clock event: LKL's timer_fn ->
- * lkl_trigger_irq).  The only thing non-sleepable contexts do is
- * lkl_host_irq_raise(): one atomic OR plus one MTX_DEF wait-bucket
- * acquisition around wakeup().
+ * Host callbacks must never take the CPU lease. These sources raise a
+ * pending bit for lkl-irq. Don't run a timer callout in hardware interrupt
+ * context: posting the host wait channel takes an MTX_DEF wait-bucket lock.
  *
  * Timer semantics follow posix-host.c's FreeBSD timer: one-shot, ns == 0
  * disarms, re-arming supersedes the previous deadline.  A callout instance
  * that was already running when a timer is re-armed or cancelled can still
  * raise one stale event; the Linux clock event handler tolerates that (the
- * user-space host has the same window).  timer_free() drains the callout and
- * never waits for the irq thread (which may be blocked on the lease the caller
- * holds): the timer memory is released by whoever drops the last reference.
+ * user-space host has the same window). timer_free() drains the callout but
+ * never waits for lkl-irq, which may be blocked on the caller's lease:
+ * the last reference releases the timer.
  */
 #include "host_internal.h"
 #include "host_ops_decl.h"
@@ -310,7 +307,7 @@ timer_irq_cb(void *arg)                      /* lkl-irq kthread: may take the le
         lkl_u64 ft0 = lkl_ft_tsc();
 
         t->fn();
-        LKL_FT_END("irq.timer", ft0);            /* the guest's clockevent interrupt: lease + timer interrupt handler */
+        LKL_FT_END("irq.timer", ft0);
     }
 }
 

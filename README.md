@@ -78,6 +78,11 @@ LKL_SOURCE=/path/to/lkl/linux ps5/release/build-core.sh inneros-local
 
 This produces `build/inneros-local/lkl-core-ps5.blob`. The [core release workflow](.github/workflows/core.yml) validates and publishes the PS5 blob and runs the [loader release workflow](.github/workflows/loader.yml) to build `loader.elf` from the pinned loader source. Both artifacts are consumed by [InnerOS-Launcher](https://github.com/netham45/InnerOS-Launcher).
 
+Production builds use `-O2` and omit DWARF; the core and PS5 loader also use
+`NDEBUG`. Guest syscall tracing, stack unwinding and stack-initialization
+hardening remain available. `CORE_DIAG=1` keeps DWARF and the guest scheduler
+and slab diagnostics for a diagnostic core build.
+
 The production launcher stages the core at `/data/inneros/core/lkl-core-ps5.blob` and the loader at `/data/inneros/bin/loader.elf`. See [`ps5/README.md`](ps5/README.md) for PS5-specific build, testing, and console procedures.
 
 ### Source layout

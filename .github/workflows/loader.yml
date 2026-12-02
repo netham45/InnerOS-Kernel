@@ -52,7 +52,7 @@ jobs:
               raise SystemExit(f'Module-loader checkout {checkout} does not match the configured commit')
           recipe = json.loads(Path('ps5/release/loader.json').read_text())
           command = [sys.executable, 'ps5/build_module_loader.py', '--label', 'inneros-ci',
-                     '--source', str(source), '--toolchain', 'sdk-host']
+                     '--source', str(source), '--toolchain', 'sdk-host', '--release']
           for flag, values in (('--patch', recipe['patches']), ('--enable-knob', recipe['knobs']),
                                ('--define', [f'{k}={v}' for k, v in recipe['defines'].items()])):
               for value in values:

@@ -66,6 +66,8 @@ python3 ps5/build_module_loader.py --label iface --patch 10-ack-channel --patch 
 Output `build/ps5loader-<label>/{module_loader.elf,receipt.json}`. The receipt is the recorded source state: loader lock and
 `SHA256SUMS` digests, patch hashes, knobs, repo-owned headers compiled in, toolchain, section hashes, and `source_state`
 (hash of all of it). `receipts/` holds copies of the receipts of ELFs proposed for the console.
+The release workflow passes `--release` (`-O2 -g0 -DNDEBUG`); local diagnostic
+builds keep the standalone loader's debug flags unless `--release` is requested.
 
 ## Frontend session source archive
 

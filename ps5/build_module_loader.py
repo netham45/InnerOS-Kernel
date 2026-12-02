@@ -56,6 +56,7 @@ PATCH_FILES = {
     '99zzzz-layout-reload': 'standalone-99zzzz-layout-reload.patch',  # after local-sync and layout-pad
     '99zz-local-sync': 'standalone-99zz-local-sync.patch',          # patches apply in sorted-name order: this one LAST (after 92, 96, 99y, 99z: same files and functions)
 }
+RELEASE_CFLAGS = ('-O2', '-g0', '-DNDEBUG')
 KNOBS = {  # knob -> (required patch, extra cflags)
     'PHASE3_ACK_CHANNEL': ('10-ack-channel', []),
     'PHASE3_IFACE_MODE': ('20-iface-test-mode', ['-pthread', '-I' + str(ROOT / 'ps5')]),
@@ -247,10 +248,12 @@ def toolchain_id(kind, sdk, pin):
     return {'kind': kind, 'sdk_tag': pin['tag'], 'sdk_sha256': pin['sha256'], 'compiler': version}
 
 
-def compile_elf(src, kind, sdk, knobs, prefix_map, defines=()):
+def compile_elf(src, kind, sdk, knobs, defines=(), release=False):
     # clang applies the LAST matching prefix map: broadest first, the build directory last.
     cflags = ['-fdebug-prefix-map=' + str(ROOT) + '=/lkl', '-fdebug-prefix-map=' + str(sdk) + '=/ps5sdk',
               '-fdebug-prefix-map=' + str(src) + '=/ps5loader/src']
+    if release:
+        cflags.extend(RELEASE_CFLAGS)
     for knob in knobs:
         cflags.append('-D' + knob)
         cflags.extend(KNOBS[knob.split('=')[0]][1])
@@ -326,7 +329,7 @@ def build(args):
         work.mkdir(parents=True, exist_ok=True)
         src, lock = stage_source(args.source, work)
         applied = apply_patches(src, patch_names)
-        elf, cflags = compile_elf(src, args.toolchain, sdk, knobs, None, defines)
+        elf, cflags = compile_elf(src, args.toolchain, sdk, knobs, defines, release=args.release)
         final = work / 'module_loader.elf'
         shutil.copy2(elf, final)
         results.append((final, applied, cflags, lock))
@@ -339,6 +342,8 @@ def build(args):
     toolchain = toolchain_id(args.toolchain, sdk, pin)
     state = {'loader_files': lock['files'], 'patches': applied, 'knobs': sorted(knobs),
              'defines': dict(defines), 'repo_inputs': inputs, 'toolchain': toolchain}
+    if args.release:
+        state['release_cflags'] = RELEASE_CFLAGS
     receipt = {
         'label': args.label, 'elf': 'module_loader.elf', 'elf_sha256': sha256(data), 'elf_size': len(data),
         'source_state': sha256(json.dumps(state, sort_keys=True).encode()),
@@ -377,6 +382,7 @@ def main(argv=None):
     p.add_argument('--enable-knob', action='append', help='compile knob (default none): ' + ', '.join(KNOBS))
     p.add_argument('--define', action='append', help='absolute loader path NAME=/path (PHASE3_BLOB_PATH or PHASE3_SESSION_PATH)')
     p.add_argument('--toolchain', choices=('sdk-host', 'container'), default='sdk-host')
+    p.add_argument('--release', action='store_true', help='build optimized with assertions and DWARF disabled')
     p.add_argument('--verify-reproducible', action='store_true')
     p.add_argument('--compare-sections', action='append', type=Path, help='ELF whose key sections to compare')
     p.add_argument('--receipt-copy', type=Path, help='also write <label>.json here (tracked receipts)')

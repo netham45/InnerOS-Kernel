@@ -63,8 +63,8 @@ Two items should be stated explicitly for the PS5 target (§5).
 | HZ | **100** remains the explicit shipped baseline; kernel-host Kconfig offers 100/250/300/1000. A repeated native 100/1000 comparison has been measured (§3.1), but no new HZ policy has been selected | `config/lkl-systemd.config:3-10`, `kernel/arch/lkl/Kconfig:124-150`; `artifacts/parity-a1-hzbothfix-native-comparison-slot4.json` |
 | Idle tick / clockevent | unchanged: `NO_HZ_IDLE`, `HIGH_RES_TIMERS`, one-shot ns clockevent, min delta 1 ns | `kernel/arch/lkl/configs/defconfig:1-3`, `kernel/arch/lkl/Kconfig:1-14`, `kernel/arch/lkl/kernel/time.c:124-211` |
 | Clocksource | unchanged TSC line; calibration from CPUID or two ≥20 ms windows agreeing within 1/1000; fallback host `time()` = `nanouptime` (a direct kernel call, no syscall) | `kernel/arch/lkl/kernel/time.c:60-118`, `kernel/arch/lkl/kernel/ext_user/vdso.c:66-222`, `core/host/host_timer.c:411-429` |
-| Host timer | FreeBSD callout: `callout_reset_sbt_on(c, sbt, 0, cb, t, -1, 0)` with the ns delta converted to 32.32 sbintime; zero cancels; the callout only marks the IRQ pending, the `lkl-irq` kthread delivers it under the lease | `core/host/host_timer.c:12-18,227-337` |
-| Host-side rounding | with flags 0 FreeBSD derives precision from the delta (`tc_precexp`) and, for deltas above `sbt_tickthreshold`, anchors to the last hardclock + `tick_sbt` of the **host** hz | `vendor/freebsd-src/sys/kern/kern_timeout.c:876-916` (`~/lkl-freebsd`) |
+| Host timer | Relative FreeBSD callout (`callout_reset_sbt_on`); the host can coalesce using its own precision. Zero cancels. | `core/host/host_timer.c` |
+| Timer delivery | The softclock callout queues work for `lkl-irq`; in SMP the pump publishes the event for the target vCPU, whose token holder handles it. | `core/host/host_timer.c`, `kernel/arch/lkl/kernel/time.c` |
 | Timed host waits | absolute ns deadline, relative sbintime per sleep (≥1 unit, capped at 2^40 ns), rechecked after wake; no fixed quantum | `core/host/host_wait.c:324-370,410-455` |
 
 Native 11.4/HZ1000 evidence on slot 4 found a **36,216 ns cross-host-CPU TSC skew** at a timekeeping boundary:
@@ -157,7 +157,7 @@ Native evidence for the courtesy (v16.2): `lease_wait_latency` one hog, max 85�
 | HZ | 100 effective (1000 requested, ignored) | 100 explicit, 1000 selectable, repeated native comparison measured without changing the shipped policy | **carried over** (same effective value) |
 | `NO_HZ_IDLE`, `HIGH_RES_TIMERS`, ns one-shot clockevent | yes | yes | carried over |
 | TSC clocksource / `sched_clock` | yes (PS5 syscall cost) | yes | carried over |
-| Host timer mechanism | timer thread + timed umtx, ns deadline | callout, ns→sbintime, IRQ kthread | equivalent design; both rely on FreeBSD's own sleep/callout precision [INFERENCE: umtx timed waits also go through FreeBSD's sleepqueue callouts] |
+| Host timer mechanism | timer thread + timed umtx, ns deadline | relative callout, ns→sbintime, IRQ kthread | Both rely on host callout precision. The exact-deadline variant did not pass the repeat storage-pressure gate. |
 | Lease time slice | none | none | carried over |
 | No spinning | runtime (0,0) | compiled 0 + BOOT (0,0) | carried over (stronger) |
 | Handoff reservation 20k TSC / 4 | yes | yes | carried over |
@@ -182,5 +182,6 @@ Native evidence for the courtesy (v16.2): `lease_wait_latency` one hog, max 85�
    0.5–0.8 ms vs 100–150 µs requested) is host timer/scheduling lateness, to be re-measured on the console from the core's
    existing `kthread_courtesy` accounting rather than compensated in code.
 4. **PS5 host timer facts to respect** (from `docs/PS5_RESEARCH_ANSWERS.md` §5): the PS5 kernel's `hz` image value is 1000
-   and `tick_sbt` 4294967; `callout_reset_sbt_on` takes its flags on the stack; `CLOCK_MONOTONIC` is uptime + an offset. The core's
-   callout path needs no change beyond the PS5 adapter binding.
+   and `tick_sbt` 4294967; `callout_reset_sbt_on` takes its flags on the stack; `CLOCK_MONOTONIC` is uptime + an offset.
+   Retail 10.60 supports absolute callouts, but the release uses relative callouts; `C_DIRECT_EXEC` is not safe for a
+   callback that posts a host wait channel.
