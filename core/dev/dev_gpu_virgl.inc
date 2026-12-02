@@ -189,7 +189,7 @@ virgl_unref_barrier(struct gpu_dev *g)
         c->unref_unsynced = 0;
         if (c->state != GC_LIVE || c->capset_id == GPU_CAPSET_ID)
             continue;
-        if (c->c.status_pending && c->c.settle != NULL && c->c.settle(g, &c->c) != 0)       /* the status reply of its last submit comes first (it may re-arm the watch: pause only after it) */
+        if (c->c.settle != NULL && c->c.settle(g, &c->c) != 0)       /* pause only after the ordered transaction: it may have rearmed the watch */
             watch_pause(g, c);
         if (c->state != GC_LIVE)
             continue;
@@ -685,11 +685,38 @@ virgl_attach(struct gpu_dev *g, struct gpu_job *j, struct gpu_ctx *c,
         return;
     }
     watch_pause(g, c);
-    if (attach)
+    if (attach && gpu_async_status) {
+        e = vt_fixed_start(g, &c->c, VT_CMD_RESOURCE_ATTACH_GLOBAL, &r->id);
+        if (e == 0) {
+            c->attach_job = j;
+            g->pending_attaches++;
+            c->attach_id = r->id;
+            c->attach_vseq = r->vseq;
+            vs_pending_set(g, c);
+            e = watch_arm(g, c);
+            if (e != 0)
+                vs_status_fail(g, c, "event/attach-watch", e);
+            return;
+        }
+    } else if (attach) {
         e = vt_virgl_attach(g, &c->c, r->id, &status);
-    else {
+    } else {
         c->unref_unsynced = 1;
         e = vt_res_unref(g, &c->c, r->id);
+    }
+    virgl_attach_finish(g, j, c, r, attach, e, status);
+}
+
+static void
+virgl_attach_finish(struct gpu_dev *g, struct gpu_job *j, struct gpu_ctx *c,
+                    struct gpu_res *r, int attach, int e, u32 status)
+{
+    u32 slot = ctx_slot(g, c);
+
+    if (r == NULL) {
+        ctx_lose(g, c);
+        job_err(g, j, VGPU_RESP_ERR_UNSPEC);
+        return;
     }
     GPU_RT(e != 0 || status != 0 ? 'f' : (attach ? 'A' : 'D'), c->id, r->id, e != 0 ? (u32)e : status);
     if (e != 0 || watch_arm(g, c) != 0) {
@@ -1357,8 +1384,8 @@ virgl_status_apply(struct gpu_dev *g, struct gpu_ctx *c, u32 status)
  * A renderer refusal stops this whole split stream without losing the socket.
  * The fence sequence is consumed by a submitted command even if vrend rejects
  * its contents, lest a later fence reuse the same value.
- * With `pending` (the asynchronous status, gpu_async_status) the query is only SENT: the connection is marked pending, *pending = 1, and 0 is returned; the
- * reply is read by ctx_settle_status (the readable event of the socket, or the next send on the connection) and its result applied by virgl_status_apply. */
+ * With asynchronous status enabled, `pending` transfers ownership to the
+ * connection reactor until its ordered query is written and answered. */
 static int
 virgl_submit_next_d(struct gpu_dev *g, struct gpu_ctx *c,
                     const struct dev_iovec *seg, u32 nseg, struct vt_seg_cursor *cur,
@@ -1376,7 +1403,7 @@ virgl_submit_next_d(struct gpu_dev *g, struct gpu_ctx *c,
     if (!c->c.submit_status_supported)
         return 0;
     if (pending != NULL && __atomic_load_n(&gpu_async_status, __ATOMIC_RELAXED) != 0) {
-        e = vt_virgl_status_send(g, &c->c);
+        e = vt_fixed_start(g, &c->c, VT_CMD_SUBMIT_STATUS, NULL);
         if (e != 0)
             return e;
         vs_pending_set(g, c);

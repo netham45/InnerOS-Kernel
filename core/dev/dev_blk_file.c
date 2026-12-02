@@ -21,6 +21,9 @@ struct file_ctx {
     int   kfd;                  /* descriptor in the kproc table, -1 before install */
     int   read_only;
     u64   capacity;
+#if DEV_BLK_PROFILE
+    struct dev_blk_profile *profile;
+#endif
 };
 
 /* ---- uio access through the kabi table -------------------------------------------- */
@@ -41,6 +44,14 @@ file_error_status(int bsd_errno)
     return (bsd_errno == DEV_B_EOPNOTSUPP || bsd_errno == DEV_B_ENOSYS)
         ? DEV_BLK_STATUS_UNSUP : DEV_BLK_STATUS_IOERR;
 }
+#if DEV_BLK_PROFILE
+static void
+file_profile_bind(void *ctx, struct dev_blk_profile *profile)
+{
+    ((struct file_ctx *)ctx)->profile = profile;
+}
+#endif
+
 
 /* One transfer of `length` bytes at byte `offset`; returns 0 or a FreeBSD errno. */
 static int
@@ -74,6 +85,18 @@ file_io(struct file_ctx *c, struct dev_blk_req *r, u64 length, u64 offset, int i
         {
             const lkl_u64 ft0 = lkl_ft_tsc();
 
+#if DEV_BLK_PROFILE
+            if (is_write && c->profile != NULL) {
+                struct dev_blk_profile *p = c->profile;
+                u64 *bucket = before <= 4096 ? &p->host_le4k :
+                              before <= 65536 ? &p->host_le64k :
+                              before <= 262144 ? &p->host_le256k : &p->host_gt256k;
+
+                __atomic_fetch_add(&p->host_calls, 1, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&p->host_bytes, (u64)before, __ATOMIC_RELAXED);
+                __atomic_fetch_add(bucket, 1, __ATOMIC_RELAXED);
+            }
+#endif
             if (is_write) {
                 error = DK(kern_pwritev)(td, c->kfd, uio, (lkl_s64)(offset + done));
                 const lkl_u64 ft1 = lkl_ft_tsc();
@@ -259,6 +282,9 @@ lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, lkl_u32 nq
     be.read_only = c->read_only;
     be.write_through = (disk->flags & LKL_BOOT_F_DISK_SWAP) != 0;
     be.request = file_request;
+#if DEV_BLK_PROFILE
+    be.profile_bind = file_profile_bind;
+#endif
     be.open = file_open;
     be.close = file_close;
     be.release = file_release;

@@ -38,7 +38,7 @@ static struct mock_td *td_of(void *td) { return td; }
 struct mkq {
     int rfd, wfd;                                   /* self-pipe: rfd is the "kqueue descriptor" */
     pthread_mutex_t mu;
-    struct { int fd; void *udata; } reg[KQ_MAXREG];
+    struct { int fd; short events; void *udata; } reg[KQ_MAXREG];
     int nreg;
     int woken;
 };
@@ -47,8 +47,28 @@ static pthread_mutex_t kqmu = PTHREAD_MUTEX_INITIALIZER;
 static int kq_fail_wait;                            /* test: the next WAIT fails with this errno */
 static int kq_fail_add;                             /* test: the next ADD fails with this errno */
 static long kq_waits, kq_adds, kq_dels, kq_wakes;
+static int kq_old_write, kq_old_write_refused;
+static int kq_tx_short_next, kq_tx_fd = -1, kq_tx_paused;
+static int kq_tx_kq = -1;
+static unsigned long kq_tx_cookie, kq_injected_cookie;
 
 static void kq_poke(struct mkq *q) { char c = 1; ssize_t r = write(q->wfd, &c, 1); (void)r; }
+
+static void kq_poke_all(void)
+{
+    pthread_mutex_lock(&kqmu);
+    for (int i = 0; i < MAXFD; i++)
+        if (kqs[i] != NULL)
+            kq_poke(kqs[i]);
+    pthread_mutex_unlock(&kqmu);
+}
+
+static void kq_tx_release(void)
+{
+    __atomic_store_n(&kq_tx_fd, -1, __ATOMIC_RELEASE);
+    __atomic_store_n(&kq_tx_paused, 0, __ATOMIC_RELEASE);
+    kq_poke_all();
+}
 
 /* LKL_KQ_CREATE: returns the kqueue descriptor (>= 0) or a negated errno */
 static int kq_create(void)
@@ -97,16 +117,22 @@ static int m_kq_op(void *td, int op, int kqfd, int fd, void *udata, struct lkl_k
     if (q == NULL)
         return -9;
     switch (op) {
-    case LKL_KQ_ADD_READ_ONESHOT: {
+    case LKL_KQ_ADD_READ_ONESHOT:
+    case LKL_KQ_ADD_WRITE_ONESHOT: {
+        short events = op == LKL_KQ_ADD_READ_ONESHOT ? POLLIN : POLLOUT;
         int e = __atomic_exchange_n(&kq_fail_add, 0, __ATOMIC_SEQ_CST);
 
         __atomic_add_fetch(&kq_adds, 1, __ATOMIC_RELAXED);
+        if (op == LKL_KQ_ADD_WRITE_ONESHOT && __atomic_load_n(&kq_old_write, __ATOMIC_ACQUIRE)) {
+            __atomic_add_fetch(&kq_old_write_refused, 1, __ATOMIC_RELAXED);
+            return -GB_EINVAL;
+        }
         if (e != 0)
             return -e;
         if (fd < 0 || fcntl(fd, F_GETFD) < 0)
             return -9;
         pthread_mutex_lock(&q->mu);
-        for (i = 0; i < q->nreg && q->reg[i].fd != fd; i++)
+        for (i = 0; i < q->nreg && (q->reg[i].fd != fd || q->reg[i].events != events); i++)
             ;
         if (i == q->nreg) {
             if (q->nreg == KQ_MAXREG) {
@@ -116,16 +142,22 @@ static int m_kq_op(void *td, int op, int kqfd, int fd, void *udata, struct lkl_k
             q->nreg++;
         }
         q->reg[i].fd = fd;
+        q->reg[i].events = events;
         q->reg[i].udata = udata;
+        if (op == LKL_KQ_ADD_WRITE_ONESHOT) {
+            __atomic_store_n(&kq_tx_kq, kqfd, __ATOMIC_RELEASE);
+            __atomic_store_n(&kq_tx_cookie, (unsigned long)udata, __ATOMIC_RELEASE);
+        }
         pthread_mutex_unlock(&q->mu);
         kq_poke(q);
         return 0;
     }
     case LKL_KQ_DEL:
+    case LKL_KQ_DEL_WRITE:
         __atomic_add_fetch(&kq_dels, 1, __ATOMIC_RELAXED);
         pthread_mutex_lock(&q->mu);
         for (i = 0; i < q->nreg; i++)
-            if (q->reg[i].fd == fd) {
+            if (q->reg[i].fd == fd && q->reg[i].events == (op == LKL_KQ_DEL ? POLLIN : POLLOUT)) {
                 q->reg[i] = q->reg[--q->nreg];
                 break;
             }
@@ -153,11 +185,23 @@ static int m_kq_op(void *td, int op, int kqfd, int fd, void *udata, struct lkl_k
             int n, nr, pr, got = 0;
             long long left;
 
+            if (kqfd == __atomic_load_n(&kq_tx_kq, __ATOMIC_ACQUIRE)) {
+                unsigned long cookie = __atomic_exchange_n(&kq_injected_cookie, 0, __ATOMIC_ACQ_REL);
+
+                if (cookie != 0) {
+                    ready[0] = (struct lkl_kq_event){ .udata = (void *)cookie };
+                    return 1;
+                }
+            }
             pthread_mutex_lock(&q->mu);
             nr = q->nreg;
             for (i = 0; i < nr; i++) {
                 fds[i] = q->reg[i].fd;
                 uds[i] = q->reg[i].udata;
+                pf[i + 1].events = q->reg[i].events;
+                if (pf[i + 1].events == POLLOUT && __atomic_load_n(&kq_tx_paused, __ATOMIC_ACQUIRE) &&
+                    fds[i] == __atomic_load_n(&kq_tx_fd, __ATOMIC_ACQUIRE))
+                    pf[i + 1].events = 0;
             }
             if (q->woken) {                          /* a trigger stays pending until a WAIT consumed it */
                 q->woken = 0;
@@ -170,7 +214,6 @@ static int m_kq_op(void *td, int op, int kqfd, int fd, void *udata, struct lkl_k
             pf[0].revents = 0;
             for (i = 0; i < nr; i++) {
                 pf[i + 1].fd = fds[i];
-                pf[i + 1].events = POLLIN;
                 pf[i + 1].revents = 0;
             }
             left = deadline < 0 ? -1 : (deadline - now_ns() + 999999) / 1000000;
@@ -189,7 +232,7 @@ static int m_kq_op(void *td, int op, int kqfd, int fd, void *udata, struct lkl_k
             for (i = 0; i < nr && got < nready; i++) {
                 int rev = pf[i + 1].revents, j, inreg = 0, avail = 0;
 
-                if (!(rev & (POLLIN | POLLHUP | POLLERR | POLLRDHUP)))
+                if (!(rev & (POLLIN | POLLOUT | POLLHUP | POLLERR | POLLRDHUP)))
                     continue;
                 for (j = 0; j < q->nreg; j++)        /* still registered, with the same cookie (a close or DEL removes it) */
                     if (q->reg[j].fd == fds[i] && q->reg[j].udata == uds[i]) {
@@ -198,7 +241,9 @@ static int m_kq_op(void *td, int op, int kqfd, int fd, void *udata, struct lkl_k
                     }
                 if (!inreg)
                     continue;
-                if (ioctl(fds[i], FIONREAD, &avail) != 0)
+                if (rev & POLLOUT)
+                    avail = 1;
+                else if (ioctl(fds[i], FIONREAD, &avail) != 0)
                     avail = 0;
                 ready[got].udata = uds[i];
                 ready[got].data = avail;
@@ -269,11 +314,11 @@ static int m_kern_close(void *td, int fd)
             int j;
 
             pthread_mutex_lock(&kqs[i]->mu);
-            for (j = 0; j < kqs[i]->nreg; j++)
+            for (j = 0; j < kqs[i]->nreg; )
                 if (kqs[i]->reg[j].fd == fd) {
                     kqs[i]->reg[j] = kqs[i]->reg[--kqs[i]->nreg];
-                    break;
-                }
+                } else
+                    j++;
             pthread_mutex_unlock(&kqs[i]->mu);
             kq_poke(kqs[i]);
         }
@@ -360,13 +405,27 @@ static int m_kern_sendit(void *td, int fd, void *mhv, int flags, void *ctl, int 
     struct msghdr mh = { .msg_iov = &iov, .msg_iovlen = 1 };
     char control[CMSG_SPACE(sizeof(int))];
     ssize_t n;
-    int fe;
+    int fe, short_tx = 0;
 
     char cbuf[CMSG_SPACE(sizeof(int) * 4)];
 
     if (seg != 1 || !(flags & 0x20000))
         abort();                                      /* UIO_SYSSPACE, MSG_NOSIGNAL */
     __atomic_add_fetch(&g_send_calls, 1, __ATOMIC_RELAXED);
+    if (fd == __atomic_load_n(&kq_tx_fd, __ATOMIC_ACQUIRE)) {
+        if (ctl != NULL)
+            abort();
+        __atomic_store_n(&kq_tx_paused, 1, __ATOMIC_RELEASE);
+        if (!(flags & GB_MSG_DONTWAIT))
+            usleep(1000);
+        return GB_EAGAIN;
+    }
+    if ((flags & GB_MSG_DONTWAIT) && __atomic_exchange_n(&kq_tx_short_next, 0, __ATOMIC_ACQ_REL)) {
+        if (iov.iov_len < 4)
+            abort();
+        short_tx = 1;
+        iov.iov_len = 3;                 /* fragment even the fixed-size request header */
+    }
     if (ctl != NULL) {                                /* SCM_RIGHTS in the FreeBSD layout (u32 len, int level, int type, ints at 16): the Wayland client sends pool descriptors; consumed whatever happens */
         struct mmbuf *c = ctl;
         unsigned clen;
@@ -398,7 +457,9 @@ static int m_kern_sendit(void *td, int fd, void *mhv, int flags, void *ctl, int 
             memcpy(CMSG_DATA(cm), c->data + 16, clen - 16);
         }
     }
-    n = sendmsg(fd, &mh, MSG_NOSIGNAL);
+    n = sendmsg(fd, &mh, MSG_NOSIGNAL | ((flags & GB_MSG_DONTWAIT) ? MSG_DONTWAIT : 0));
+    if (n > 0 && short_tx)
+        __atomic_store_n(&kq_tx_fd, fd, __ATOMIC_RELEASE);
     if (ctl != NULL) {
         free(ctl);
         __atomic_sub_fetch(&mbufs_live, 1, __ATOMIC_RELAXED);
@@ -454,9 +515,9 @@ static int m_soreceive(void *sov, void **psa, void *uiov, void **mp0, void **ctl
     struct msghdr mh = { .msg_iov = &v, .msg_iovlen = 1, .msg_control = cbuf, .msg_controllen = sizeof(cbuf) };
     ssize_t n;
 
-    if (psa != NULL || mp0 != NULL || *flagsp != 0 || u->segflg != 1)
-        abort();                                      /* a blocking receive into kernel memory */
-    n = recvmsg(s->fd, &mh, 0);
+    if (psa != NULL || mp0 != NULL || (*flagsp & ~GB_MSG_DONTWAIT) != 0 || u->segflg != 1)
+        abort();
+    n = recvmsg(s->fd, &mh, (*flagsp & GB_MSG_DONTWAIT) ? MSG_DONTWAIT : 0);
     if (n < 0) {
         if (errno == EAGAIN)
             __atomic_add_fetch(&g_recv_timeouts, 1, __ATOMIC_RELAXED);

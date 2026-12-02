@@ -354,13 +354,20 @@ struct lkl_ctl_rammap_args {
  *          server's connection dies (the blob is stale, not gone): the owner must not recycle a slice before BUSY says 0 (or HALT).  EPERM for another process, ENOENT for a stale handle, EINVAL for a bad range.
  * Lifetime: the VA range must stay mapped until RELEASE returned 0 or the core is HALTed / the controller exited: HALT and the process-exit handler drop every slot and pool BEFORE the kernel frees the
  * memory (the donation's ordering).  A guest blob slot over a pool slice is mapped write-back, resolved by physical address; it has no descriptor (no S2 export, no scanout, no kernel address). */
+/* EXPORT_BO registers one independently owned contiguous BO, with the same validation
+ * and lifetime as EXPORT. Its handles use the same window/RELEASE/BUSY operations.
+ * QUERY_BO probes support and reports registration count, bytes and mapped slots
+ * for BOs only. The separate BO table has a 4 GiB aggregate byte limit. */
 #define LKL_DMEMPOOL_EXPORT   1u
 #define LKL_DMEMPOOL_RELEASE  2u
 #define LKL_DMEMPOOL_QUERY    3u
 #define LKL_DMEMPOOL_BUSY     4u
+#define LKL_DMEMPOOL_EXPORT_BO 5u
+#define LKL_DMEMPOOL_QUERY_BO  6u
 #define LKL_DMEMPOOL_MAX_RUNS  64u
 #define LKL_DMEMPOOL_MAX_POOLS 8u
 #define LKL_DMEMPOOL_MAX_BYTES (4ull << 30)
+#define LKL_DMEMPOOL_MAX_BOS   16384u
 struct lkl_ctl_dmempool_args {
     lkl_u32 size;
     lkl_u32 cmd;                    /* LKL_DMEMPOOL_* */

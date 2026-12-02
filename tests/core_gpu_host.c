@@ -311,6 +311,7 @@ int main(int argc, char **argv)
     if (only == NULL || strcmp(only, "async_status_failures") == 0) RUN(test_async_status_failures);
     if (only == NULL || strcmp(only, "async_status_attach_order") == 0) RUN(test_async_status_attach_order);
     if (only == NULL || strcmp(only, "async_status_unref_order") == 0) RUN(test_async_status_unref_order);
+    if (only == NULL || strcmp(only, "async_fixed_reactor") == 0) RUN(test_async_fixed_reactor);
     if (only == NULL || strcmp(only, "async_status_ctx_fifo") == 0) RUN(test_async_status_ctx_fifo);
     if (only == NULL || strcmp(only, "async_status_program_fuzz") == 0) RUN(test_async_status_program_fuzz);
     if (only == NULL || strcmp(only, "inplace_orphan_hold") == 0) RUN(test_inplace_orphan_hold);

@@ -77,6 +77,7 @@ Which resource decides: for TRANSFER3D it is the resource itself (`v[0]`); for C
   (before it frees guest RAM) waits up to `LKL_TARGET_RAM_QUIESCE_MS` (5 s, PS5) for the armed process to unmap every window and send DONE; DONE is accepted only when the core's own export table
   shows NO live mapping of that process (EBUSY otherwise, EPERM from another process). Not answered in time: HALT returns EBUSY and the guest RAM is NOT released. The process-exit handler does not wait
   (the process is being destroyed; the core removes its windows itself). Library: `ps5wl_rammap_quiesce_arm/state/done/fail`.
+* **QUERY remains readable during HALT:** entering DEAD closes admission of new MAP/ARM calls but does not revoke the armed process's windows. QUERY continues to report the live export count, byte total and quiesce bits while a published frame table or live export remains. A frontend must not interpret `ENXIO` as proof of revocation: it may discard local tokens without UNMAP only after the core accepts `QUIESCE_DONE`, which verifies zero exports in the armed pmap.
 * **EOF hold:** if the gpud anchor connection is lost while resources are in place, the guest's DETACH_BACKING / UNREF of an in-place resource is HELD (not answered, the pages stay the core's) while the core's export table
   still has live windows (`lkl_host_ram_exports_live`); it is answered when none remain (the gpu worker rechecks every 250 ms while jobs are held). Without a lost anchor nothing is held (the server confirms its own unmap).
 

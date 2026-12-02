@@ -87,6 +87,10 @@ struct dev_blk {
     int open_err;
     int nworkers;
     u32 ft_inflight;                    /* queued + in service, for the "#blk.qdepth" value site */
+#if DEV_BLK_PROFILE
+    u32 disk_unit;                       /* block registration order: vda, vdb, ... */
+    struct dev_blk_profile profile;
+#endif
     /* write-back cache (all under lock) */
     u8 *wb_buf;                         /* the ring; NULL = write-through only */
     u32 wb_size, wb_head, wb_tail;      /* tail = ring offset of the oldest live cached write */
@@ -102,6 +106,55 @@ struct dev_blk {
 };
 
 static struct dev_blk *blk_list;
+#if DEV_BLK_PROFILE
+static u32 blk_disk_unit;
+
+/* Called only with b->lock held. Count individual requests, not host batches. */
+static void
+blk_profile_enqueue(struct dev_blk *b, const struct blk_job *j, u32 depth)
+{
+    struct dev_blk_queue_profile *p = &b->profile.queue;
+
+    if (j->is_read) {
+        p->q_read++;
+        p->enq_read++;
+    } else if (j->is_flush) {
+        if (++p->q_flush > p->peak_flush)
+            p->peak_flush = p->q_flush;
+        p->enq_flush++;
+    } else if (j->cached) {
+        if (++p->q_wb > p->peak_wb)
+            p->peak_wb = p->q_wb;
+        p->enq_wb++;
+    } else {
+        if (++p->q_wt > p->peak_wt)
+            p->peak_wt = p->q_wt;
+        p->enq_wt++;
+    }
+    if (depth > p->peak_all)
+        p->peak_all = depth;
+}
+
+static void
+blk_profile_take(struct dev_blk *b, const struct blk_job *j)
+{
+    struct dev_blk_queue_profile *p = &b->profile.queue;
+
+    if (j->is_read)
+        p->q_read--;
+    else if (j->is_flush) {
+        p->q_flush--;
+        p->take_flush++;
+    } else if (j->cached) {
+        p->q_wb--;
+        p->take_wb++;
+    } else {
+        p->q_wt--;
+        p->take_wt++;
+    }
+}
+#endif
+
 
 /* Function timers (docs/PS5_FN_TIMERS.md).  The stamps of one request: enq (queued by the lease holder), take (a worker took it), done (the backend finished the host file io), end (used ring
  * updated, interrupt raised): blk.submit_to_host = enq..take, blk.rd/wr/flush = take..done by size class, blk.complete_to_irq = done..end, blk.total = enq..end. */
@@ -290,6 +343,9 @@ blk_pick_read(struct dev_blk *b)
                 b->active_read_bytes += j->read_bytes;
             }
             blk_unlink(q, prev, j);
+#if DEV_BLK_PROFILE
+            blk_profile_take(b, j);
+#endif
             b->readers++;
             if (b->writes.first != NULL && b->read_streak < BLK_READ_BURST)
                 b->read_streak++;
@@ -306,11 +362,28 @@ blk_pick_write(struct dev_blk *b, int dead)
     struct blk_job *prev = NULL, *older = NULL, *j, *nx;
     const int barrier = b->running != NULL && b->running->is_flush;
     u32 room, limit;
-
     /* Preserve three active writers; bulk reads share four slots with them. */
-    if (b->writers >= 3 || b->writers + b->bulk_readers >= DEV_BLK_WORKERS - 1 ||
-        (barrier && !dead))
+    if (b->writers >= 3) {
+#if DEV_BLK_PROFILE
+        if (q->first != NULL)
+            b->profile.queue.cap_writers++;
+#endif
         return NULL;
+    }
+    if (b->writers + b->bulk_readers >= DEV_BLK_WORKERS - 1) {
+#if DEV_BLK_PROFILE
+        if (q->first != NULL)
+            b->profile.queue.cap_shared++;
+#endif
+        return NULL;
+    }
+    if (barrier && !dead) {
+#if DEV_BLK_PROFILE
+        if (q->first != NULL)
+            b->profile.queue.barrier++;
+#endif
+        return NULL;
+    }
     room = b->active_write_bytes < DEV_BLK_BATCH_BYTES ?
            DEV_BLK_BATCH_BYTES - b->active_write_bytes : 0;
     limit = (b->small_reads.first != NULL || b->reads.first != NULL || b->readers != 0) &&
@@ -328,16 +401,30 @@ blk_pick_write(struct dev_blk *b, int dead)
         if (barrier)
             goto skip;
         if (j->is_flush) {
-            if (b->running != NULL || older != NULL)
+            if (b->running != NULL || older != NULL) {
+#if DEV_BLK_PROFILE
+                b->profile.queue.barrier++;
+#endif
                 break;
+            }
         } else if (blk_write_blocked(b->running, older, j)) {
+#if DEV_BLK_PROFILE
+            b->profile.queue.overlap++;
+#endif
             if (older == NULL)
                 older = j;
             goto skip;
         }
         /* Don't let smaller successors starve a write that needs the budget to drain. */
-        if (b->active_write_bytes != 0 && j->write_bytes > room)
+        if (b->active_write_bytes != 0 && j->write_bytes > room) {
+#if DEV_BLK_PROFILE
+            b->profile.queue.cap_bytes++;
+#endif
             break;
+        }
+#if DEV_BLK_PROFILE
+        blk_profile_take(b, j);
+#endif
         blk_unlink(q, prev, j);
         j->batch_next = NULL;
         struct blk_job *running = b->running;
@@ -357,6 +444,9 @@ blk_pick_write(struct dev_blk *b, int dead)
             if (n + extra > DEV_BLK_MAX_SEGMENTS || blk_write_blocked(running, older, nx))
                 break;
             blk_unlink(q, prev, nx);
+#if DEV_BLK_PROFILE
+            blk_profile_take(b, nx);
+#endif
             nx->batch_next = NULL;
             nx->run_next = b->running;
             b->running = nx;
@@ -367,6 +457,10 @@ blk_pick_write(struct dev_blk *b, int dead)
         }
         b->read_streak = 0;
         b->writers++;
+#if DEV_BLK_PROFILE
+        if (b->writers > b->profile.queue.peak_writers)
+            b->profile.queue.peak_writers = b->writers;
+#endif
         b->active_write_bytes += bytes;
         return j;
 skip:
@@ -387,6 +481,10 @@ pick_runnable(struct dev_blk *b, int dead)
     }
     if (b->read_streak < BLK_READ_BURST || b->writes.first == NULL) {
         j = blk_pick_read(b);
+#if DEV_BLK_PROFILE
+        if (j != NULL && b->writes.first != NULL)
+            b->profile.queue.read_first++;
+#endif
         return j != NULL ? j : blk_pick_write(b, 0);
     }
     j = blk_pick_write(b, 0);
@@ -790,6 +888,9 @@ blk_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
     struct blk_queue *pending = job->is_read ?
         (job->read_bytes <= BLK_SMALL_READ_BYTES ? &b->small_reads : &b->reads) : &b->writes;
 
+#if DEV_BLK_PROFILE
+    blk_profile_enqueue(b, job, ft_depth);
+#endif
     if (pending->last != NULL)
         pending->last->next = job;
     else
@@ -936,6 +1037,11 @@ dev_blk_add(const struct dev_blk_backend *be, u32 nqueues, int *id_out)
         return LKL_ENOMEM;
     }
     b->be = *be;
+#if DEV_BLK_PROFILE
+    b->disk_unit = blk_disk_unit++;
+    if (b->be.profile_bind != NULL)
+        b->be.profile_bind(b->be.ctx, &b->profile);
+#endif
     b->dev.device_id = DEV_VIRTIO_ID_BLOCK;
     b->dev.device_features = (1ull << VIRTIO_BLK_F_FLUSH) | (1ull << VIRTIO_BLK_F_SEG_MAX) |
                              (1ull << DEV_VIRTIO_F_INDIRECT_DESC);
@@ -1013,6 +1119,51 @@ dev_blk_add(const struct dev_blk_backend *be, u32 nqueues, int *id_out)
     return 0;
 }
 
+#if DEV_BLK_PROFILE
+/* The PS5 sampler stops before device teardown (core/entry/boot.c), so the
+ * live disk list and its locks remain valid throughout this snapshot. */
+void
+dev_blk_profile_line(void)
+{
+    for (struct dev_blk *b = blk_list; b != NULL; b = b->next_blk) {
+        struct dev_blk_queue_profile q;
+        struct dev_blk_queue_profile *p = &b->profile.queue;
+        u64 calls, bytes, s4k, s64k, s256k, big;
+
+        lkl_host_hlock_lock(b->lock);
+        dev_memcpy(&q, p, sizeof(q));
+        dev_memset(&p->enq_wt, 0, sizeof(*p) - offsetof(struct dev_blk_queue_profile, enq_wt));
+        p->peak_wt = p->q_wt;
+        p->peak_wb = p->q_wb;
+        p->peak_flush = p->q_flush;
+        p->peak_all = __atomic_load_n(&b->ft_inflight, __ATOMIC_RELAXED);
+        p->peak_writers = b->writers;
+        lkl_host_hlock_unlock(b->lock);
+        calls = __atomic_exchange_n(&b->profile.host_calls, 0, __ATOMIC_RELAXED);
+        bytes = __atomic_exchange_n(&b->profile.host_bytes, 0, __ATOMIC_RELAXED);
+        s4k = __atomic_exchange_n(&b->profile.host_le4k, 0, __ATOMIC_RELAXED);
+        s64k = __atomic_exchange_n(&b->profile.host_le64k, 0, __ATOMIC_RELAXED);
+        s256k = __atomic_exchange_n(&b->profile.host_le256k, 0, __ATOMIC_RELAXED);
+        big = __atomic_exchange_n(&b->profile.host_gt256k, 0, __ATOMIC_RELAXED);
+        lkl_printf("ps5: blkdiag disk=vd%c swap=%d wb=%u q wt=%u wb=%u fl=%u rd=%u peak wt=%u wb=%u fl=%u all=%u wr=%u\n",
+                   (int)('a' + b->disk_unit), b->be.write_through, b->wb_size,
+                   q.q_wt, q.q_wb, q.q_flush, q.q_read,
+                   q.peak_wt, q.peak_wb, q.peak_flush, q.peak_all, q.peak_writers);
+        lkl_printf("ps5: blkdiag disk=vd%c enq wt=%llu wb=%llu fl=%llu rd=%llu take wt=%llu wb=%llu fl=%llu\n",
+                   (int)('a' + b->disk_unit), (unsigned long long)q.enq_wt, (unsigned long long)q.enq_wb,
+                   (unsigned long long)q.enq_flush, (unsigned long long)q.enq_read,
+                   (unsigned long long)q.take_wt, (unsigned long long)q.take_wb, (unsigned long long)q.take_flush);
+        lkl_printf("ps5: blkdiag disk=vd%c blocked writers=%llu shared=%llu bytes=%llu overlap=%llu barrier=%llu read_first=%llu\n",
+                   (int)('a' + b->disk_unit), (unsigned long long)q.cap_writers, (unsigned long long)q.cap_shared,
+                   (unsigned long long)q.cap_bytes, (unsigned long long)q.overlap, (unsigned long long)q.barrier,
+                   (unsigned long long)q.read_first);
+        lkl_printf("ps5: blkdiag disk=vd%c pwritev calls=%llu kib=%llu size_le4k=%llu le64k=%llu le256k=%llu gt256k=%llu\n",
+                   (int)('a' + b->disk_unit), (unsigned long long)calls, (unsigned long long)(bytes >> 10),
+                   (unsigned long long)s4k, (unsigned long long)s64k, (unsigned long long)s256k, (unsigned long long)big);
+    }
+}
+#endif
+
 void
 dev_blk_fini(void)
 {
@@ -1022,4 +1173,7 @@ dev_blk_fini(void)
         blk_list = b->next_blk;
         dev_virtio_cleanup(&b->dev);    /* shutdown, then release() frees b */
     }
+#if DEV_BLK_PROFILE
+    blk_disk_unit = 0;
+#endif
 }

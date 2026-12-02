@@ -1858,12 +1858,6 @@ int lkl_target_rammap_ctl(void *td, struct lkl_ctl_rammap_args *a)
         break;
     }
     case LKL_RAMMAP_QUERY:
-#ifdef LKL_SMP
-        if (!rammap_guest_ready())
-#else
-        if (lkl_ram_frame == 0 || lkl_ram_nframes == 0)
-#endif
-            e = 6;                                                  /* ENXIO until the BOOT reservation is complete; no new maps after teardown starts */
         break;
     default:
         break;
@@ -1875,6 +1869,13 @@ int lkl_target_rammap_ctl(void *td, struct lkl_ctl_rammap_args *a)
         ps5_ram_export_totals(&b, &n);
         a->mapped_bytes = b;
         a->nmaps = n;
+        /* QUERY observes published frames and exports, not MAP admission.
+         * DEAD and device-worker teardown must still expose REQUESTED with
+         * live windows. BOOTING before dev_up may have a partial frame table. */
+        if (a->cmd == LKL_RAMMAP_QUERY && n == 0 &&
+            (lkl_ram_frame == 0 || lkl_ram_nframes == 0 ||
+             (lkl_ld32(&lkl_keep.state) == LKL_STATE_BOOTING && !lkl_ld32(&lkl_keep.dev_up))))
+            e = LKL_ENXIO;
 #ifdef LKL_SMP
         a->quiesce = (__atomic_load_n(&Q.armed, __ATOMIC_ACQUIRE) ? LKL_RAMMAP_Q_ARMED : 0u) | __atomic_load_n(&Q.state, __ATOMIC_ACQUIRE);
 #else
@@ -1960,42 +1961,83 @@ void ps5_ram_exit_cleanup(int halt_errno)
 #define E_NOENT 2
 
 struct dpool {
-    ps5_u32 live, gen;
-    void *proc;                              /* the exporting process (= the bound controller at export time) */
+    void *proc;                              /* non-NULL while registered */
     ps5_u64 bytes;
-    unsigned nruns, nslots;
-    struct ps5_ram_run run[LKL_DMEMPOOL_MAX_RUNS];
+    ps5_u32 gen, nslots;
 };
 static struct dpool DP[LKL_DMEMPOOL_MAX_POOLS];
+static struct {
+    unsigned nruns;
+    struct ps5_ram_run run[LKL_DMEMPOOL_MAX_RUNS];
+} DPrun[LKL_DMEMPOOL_MAX_POOLS];
+
+/* The native winsys allocates/owns the memory. We only index registrations.
+ * As in the window table, the compact order array permits binary searches. */
+#define DBO_TAG (1ull << 63)
+static struct {
+    struct dpool pool;
+    ps5_u64 pa;
+    unsigned next;
+} DBO[LKL_DMEMPOOL_MAX_BOS];
+static lkl_u16 DBOorder[LKL_DMEMPOOL_MAX_BOS];
+static unsigned DBOn, DBOused, DBOfree, DBOrefs;
+static ps5_u64 DBObytes;
 
 /* lock() held */
+static unsigned dbo_lower_bound(ps5_u64 pa)
+{
+    unsigned lo = 0, hi = DBOn;
+
+    while (lo < hi) {
+        const unsigned mid = lo + (hi - lo) / 2;
+
+        if (DBO[DBOorder[mid]].pa < pa)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
 static struct dpool *dpool_by_handle(ps5_u64 h)
 {
-    const ps5_u32 idx = (ps5_u32)(h & 0xffffu), gen = (ps5_u32)((h >> 16) & 0xffffu);
+    const unsigned idx = (unsigned)(h & 0xffffu);
+    struct dpool *d;
 
-    if ((h >> 32) != 0 || idx == 0 || idx > LKL_DMEMPOOL_MAX_POOLS)
+    if (idx == 0)
         return 0;
-    if (!DP[idx - 1].live || DP[idx - 1].gen != gen)
-        return 0;
-    return &DP[idx - 1];
+    if (h & DBO_TAG) {
+        if (((h & ~DBO_TAG) >> 48) != 0 || idx > DBOused)
+            return 0;
+        d = &DBO[idx - 1].pool;
+    } else {
+        if ((h >> 32) != 0 || idx > LKL_DMEMPOOL_MAX_POOLS)
+            return 0;
+        d = &DP[idx - 1];
+    }
+    return d->proc != 0 && d->gen == (ps5_u32)(h >> 16) ? d : 0;
 }
 
 /* lock() held */
 static int dpool_overlaps(ps5_u64 pa, ps5_u64 bytes)
 {
     unsigned i, j;
+    const unsigned pos = dbo_lower_bound(pa);
 
+    if ((pos < DBOn && DBO[DBOorder[pos]].pa < pa + bytes) ||
+        (pos != 0 && DBO[DBOorder[pos - 1]].pa + DBO[DBOorder[pos - 1]].pool.bytes > pa))
+        return 1;
     for (i = 0; i < LKL_DMEMPOOL_MAX_POOLS; i++) {
-        if (!DP[i].live)
+        if (DP[i].proc == 0)
             continue;
-        for (j = 0; j < DP[i].nruns; j++)
-            if (pa < DP[i].run[j].pa + DP[i].run[j].bytes && pa + bytes > DP[i].run[j].pa)
+        for (j = 0; j < DPrun[i].nruns; j++)
+            if (pa < DPrun[i].run[j].pa + DPrun[i].run[j].bytes && pa + bytes > DPrun[i].run[j].pa)
                 return 1;
     }
     return 0;
 }
 
-int ps5_dmem_export(void *pmap, void *proc, ps5_u64 va, ps5_u64 len, ps5_u64 *handle, unsigned *nruns)
+static int dpool_export(void *pmap, void *proc, ps5_u64 va, ps5_u64 len, ps5_u64 *handle, unsigned *nruns, int bo)
 {
     static struct collect pc;                /* one walk at a time (S.donating); ~4 KiB kept off the LKL stack */
     struct ps5_ram_extent x;
@@ -2031,7 +2073,7 @@ int ps5_dmem_export(void *pmap, void *proc, ps5_u64 va, ps5_u64 len, ps5_u64 *ha
     x.len = len;
     why = collect_extent(pmap, &x, &pc);                 /* collect_add refuses beyond PS5_RAM_MAX_RUNS runs (WHY_FULL); the pool limit is smaller, checked below */
     lock();
-    if (why == 0 && pc.n > LKL_DMEMPOOL_MAX_RUNS)
+    if (why == 0 && pc.n > (bo ? 1u : LKL_DMEMPOOL_MAX_RUNS))
         why = why_set(va, PS5_RAM_WHY_FULL);
     for (i = 0; why == 0 && i < pc.n; i++) {
         if (ps5_ram_kernel_owns(pc.run[i].pa, pc.run[i].bytes))
@@ -2042,15 +2084,46 @@ int ps5_dmem_export(void *pmap, void *proc, ps5_u64 va, ps5_u64 len, ps5_u64 *ha
         if (why == 0 && dpool_overlaps(pc.run[i].pa, pc.run[i].bytes))
             why = why_set(pc.run[i].pa, PS5_RAM_WHY_OVERLAP);
     }
-    for (slot = 0; why == 0 && slot < LKL_DMEMPOOL_MAX_POOLS && DP[slot].live; slot++)
-        ;
-    if (why == 0 && slot == LKL_DMEMPOOL_MAX_POOLS)
-        why = why_set(0, PS5_RAM_WHY_POOLS_FULL);
+    if (bo) {
+        if (why == 0 && (DBOn == LKL_DMEMPOOL_MAX_BOS || len > LKL_DMEMPOOL_MAX_BYTES - DBObytes))
+            why = why_set(va, PS5_RAM_WHY_POOLS_FULL);
+        slot = 0;
+    } else {
+        for (slot = 0; why == 0 && slot < LKL_DMEMPOOL_MAX_POOLS && DP[slot].proc != 0; slot++)
+            ;
+        if (why == 0 && slot == LKL_DMEMPOOL_MAX_POOLS)
+            why = why_set(0, PS5_RAM_WHY_POOLS_FULL);
+    }
     if (why != 0) {
         PS5_STAT_INC(S.st.refused);
         e = why == PS5_RAM_WHY_FULL || why == PS5_RAM_WHY_POOLS_FULL ? E_FBIG : why == PS5_RAM_WHY_OVERLAP ? E_EXIST : why == PS5_RAM_WHY_NOT_MAPPED ? E_FAULT :
             why == PS5_RAM_WHY_KERNEL_RAM ? E_PERM : why == PS5_RAM_WHY_CACHE ? E_NOTSUP : E_INVAL;
         lkl_printf("ps5: dmem pool export refused why=%u at %llx (errno %d)\n", why, PS5_STAT_GET(S.st.last_refusal_va), e);
+    } else if (bo) {
+        const unsigned pos = dbo_lower_bound(pc.run[0].pa);
+        struct dpool *d;
+
+        if (DBOfree) {
+            slot = DBOfree - 1;
+            DBOfree = DBO[slot].next;
+        } else {
+            slot = DBOused++;
+        }
+        d = &DBO[slot].pool;
+        if (++d->gen == 0)
+            d->gen = 1;
+        d->proc = proc;
+        d->bytes = len;
+        d->nslots = 0;
+        DBO[slot].pa = pc.run[0].pa;
+        for (i = DBOn; i > pos; i--)
+            DBOorder[i] = DBOorder[i - 1];
+        DBOorder[pos] = (lkl_u16)slot;
+        DBOn++;
+        DBObytes += len;
+        *handle = DBO_TAG | ((ps5_u64)d->gen << 16) | (slot + 1u);
+        if (nruns)
+            *nruns = 1;
     } else {
         struct dpool *d = &DP[slot];
 
@@ -2059,22 +2132,26 @@ int ps5_dmem_export(void *pmap, void *proc, ps5_u64 va, ps5_u64 len, ps5_u64 *ha
             d->gen = 1;
         d->proc = proc;
         d->bytes = pc.bytes;
-        d->nruns = pc.n;
         d->nslots = 0;
+        DPrun[slot].nruns = pc.n;
         for (i = 0; i < pc.n; i++)
-            d->run[i] = pc.run[i];
-        d->live = 1;
+            DPrun[slot].run[i] = pc.run[i];
         *handle = ((ps5_u64)d->gen << 16) | (slot + 1u);
         if (nruns)
             *nruns = pc.n;
         for (i = 0; i < LKL_DMEMPOOL_MAX_POOLS; i++)
-            if (DP[i].live)
+            if (DP[i].proc != 0)
                 total += DP[i].bytes;
         lkl_printf("ps5: dmem pool %llx exported: %llx bytes in %u runs (va %llx, pools %llx bytes)\n", *handle, pc.bytes, pc.n, va, total);
     }
     unlock();
     __atomic_store_n(&S.donating, 0, __ATOMIC_RELEASE);
     return e;
+}
+
+int ps5_dmem_export(void *pmap, void *proc, ps5_u64 va, ps5_u64 len, ps5_u64 *handle, unsigned *nruns)
+{
+    return dpool_export(pmap, proc, va, len, handle, nruns, 0);
 }
 
 int ps5_dmem_release(void *proc, ps5_u64 handle)
@@ -2090,10 +2167,22 @@ int ps5_dmem_release(void *proc, ps5_u64 handle)
         e = E_PERM;
     else if (d->nslots != 0)
         e = E_BUSY;
-    else
-        d->live = 0;
+    else {
+        if (handle & DBO_TAG) {
+            const unsigned slot = (unsigned)(handle & 0xffffu) - 1;
+            unsigned i = dbo_lower_bound(DBO[slot].pa);
+
+            DBOn--;
+            for (; i < DBOn; i++)
+                DBOorder[i] = DBOorder[i + 1];
+            DBObytes -= d->bytes;
+            DBO[slot].next = DBOfree;
+            DBOfree = slot + 1;
+        }
+        d->proc = 0;
+    }
     unlock();
-    if (e == 0)
+    if (e == 0 && !(handle & DBO_TAG))
         lkl_printf("ps5: dmem pool %llx released\n", handle);
     return e;
 }
@@ -2122,8 +2211,11 @@ void ps5_dmem_totals(ps5_u64 *bytes, unsigned *pools, unsigned *slots)
     ps5_u64 b = 0;
 
     lock();
+    b = DBObytes;
+    p = DBOn;
+    n = DBOrefs;
     for (i = 0; i < LKL_DMEMPOOL_MAX_POOLS; i++)
-        if (DP[i].live) {
+        if (DP[i].proc != 0) {
             b += DP[i].bytes;
             p++;
             n += DP[i].nslots;
@@ -2148,10 +2240,14 @@ int lkl_target_dmem_pool_ref(ps5_u64 handle, ps5_u64 off, ps5_u64 len)
         e = E_NOENT;
     else if (!donor_bound(d->proc))
         e = E_PERM;                          /* the controller is no longer bound: nothing new may map its memory */
-    else if ((off & (PS5_GROUP_BYTES - 1)) != 0 || len == 0 || off > d->bytes || len > d->bytes - off)
+    else if ((off & (PS5_GROUP_BYTES - 1)) != 0 || len == 0 || off > d->bytes || len > d->bytes - off ||
+             ((handle & DBO_TAG) && (off != 0 || len != d->bytes)))
         e = E_INVAL;
-    else
+    else {
         d->nslots++;
+        if (handle & DBO_TAG)
+            DBOrefs++;
+    }
     unlock();
     return e;
 }
@@ -2162,8 +2258,11 @@ void lkl_target_dmem_pool_unref(ps5_u64 handle)
 
     lock();
     d = dpool_by_handle(handle);
-    if (d != 0 && d->nslots != 0)
+    if (d != 0 && d->nslots != 0) {
         d->nslots--;
+        if (handle & DBO_TAG)
+            DBOrefs--;
+    }
     unlock();
 }
 
@@ -2176,16 +2275,25 @@ int lkl_target_dmem_pool_pa(ps5_u64 handle, ps5_u64 off, ps5_u64 *pa)
     lock();
     d = dpool_by_handle(handle);
     if (d != 0) {
-        ps5_u64 base = 0;
+        const unsigned idx = (unsigned)(handle & 0xffffu) - 1;
 
         e = E_INVAL;
-        for (i = 0; i < d->nruns; i++) {
-            if (off >= base && off - base < d->run[i].bytes) {
-                *pa = d->run[i].pa + (off - base);
+        if (handle & DBO_TAG) {
+            if (off < d->bytes) {
+                *pa = DBO[idx].pa + off;
                 e = 0;
-                break;
             }
-            base += d->run[i].bytes;
+        } else {
+            ps5_u64 base = 0;
+
+            for (i = 0; i < DPrun[idx].nruns; i++) {
+                if (off - base < DPrun[idx].run[i].bytes) {
+                    *pa = DPrun[idx].run[i].pa + (off - base);
+                    e = 0;
+                    break;
+                }
+                base += DPrun[idx].run[i].bytes;
+            }
         }
     }
     unlock();
@@ -2198,12 +2306,18 @@ void ps5_dmem_drop_all(void)
 
     lock();
     for (i = 0; i < LKL_DMEMPOOL_MAX_POOLS; i++)
-        if (DP[i].live) {
+        if (DP[i].proc != 0) {
             pools++;
             slots += DP[i].nslots;
-            DP[i].live = 0;
+            DP[i].proc = 0;
             DP[i].nslots = 0;
         }
+    pools += DBOn;
+    slots += DBOrefs;
+    for (i = 0; i < DBOn; i++)
+        DBO[DBOorder[i]].pool.proc = 0;
+    DBOn = DBOused = DBOfree = DBOrefs = 0;
+    DBObytes = 0;
     unlock();
     if (pools != 0)
         lkl_printf("ps5: dmem pools dropped: %u pool(s), %u window slot(s) still referenced them (they no longer resolve)\n", pools, slots);
@@ -2215,6 +2329,7 @@ int lkl_target_dmempool_ctl(void *td, struct lkl_ctl_dmempool_args *a)
     void *proc = *(void *const *)((char *)td + PS5_TD_PROC);
 
     switch (a->cmd) {
+    case LKL_DMEMPOOL_EXPORT_BO:
     case LKL_DMEMPOOL_EXPORT: {
         void *vm = lkl_core_imports.vmspace_acquire_ref(proc);
         unsigned nruns = 0;
@@ -2224,7 +2339,8 @@ int lkl_target_dmempool_ctl(void *td, struct lkl_ctl_dmempool_args *a)
             e = LKL_EINVAL;
             break;
         }
-        e = ps5_dmem_export((char *)vm + lkl_core_kabi.vmspace_vm_pmap, proc, a->va, a->len, &h, &nruns);
+        e = dpool_export((char *)vm + lkl_core_kabi.vmspace_vm_pmap, proc, a->va, a->len, &h, &nruns,
+                         a->cmd == LKL_DMEMPOOL_EXPORT_BO);
         lkl_core_imports.vmspace_free(vm);                      /* nothing is mapped: the pool is physical, the caller's own mapping stays the caller's */
         a->handle = h;
         a->nruns = nruns;
@@ -2245,7 +2361,15 @@ int lkl_target_dmempool_ctl(void *td, struct lkl_ctl_dmempool_args *a)
         ps5_ram_stats_get(&st);
         a->why = st.last_refusal;
         a->why_va = st.last_refusal_va;
-        ps5_dmem_totals(&a->pool_bytes, &a->npools, &a->nslots);
+        if (a->cmd == LKL_DMEMPOOL_EXPORT_BO || a->cmd == LKL_DMEMPOOL_QUERY_BO) {
+            lock();
+            a->pool_bytes = DBObytes;
+            a->npools = DBOn;
+            a->nslots = DBOrefs;
+            unlock();
+        } else {
+            ps5_dmem_totals(&a->pool_bytes, &a->npools, &a->nslots);
+        }
     }
     return e;
 }

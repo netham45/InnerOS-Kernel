@@ -62,6 +62,7 @@ _Static_assert(__builtin_offsetof(struct shmkq_kevent, filter) == 8 && __builtin
 
 /* filter / flag values (the sysfilt_ops table at 0x1a766a0, 16-byte entries indexed by ~filter: dis 0x360936-0x360959; entry 0 = file filterops = EVFILT_READ, entry 10 = 0x1a76628 = EVFILT_USER) */
 #define EVFILT_READ_V  (-1)
+#define EVFILT_WRITE_V (-2)
 #define EVFILT_USER_V  (-11)
 #define EV_ADD_V       0x0001u              /* dis 0x3609b7 test byte [kev+0xa], 1 */
 #define EV_DELETE_V    0x0002u              /* dis 0x360f51 test cl, 2 */
@@ -407,8 +408,14 @@ int ps5_ki_kq_op(void *td, int op, int kqfd, int fd, void *udata, struct lkl_kq_
     case LKL_KQ_ADD_READ_ONESHOT:
         e = kq_change(td, kqfd, (ps5_u64)(long long)fd, EVFILT_READ_V, EV_ADD_V | EV_ONESHOT_V, 0, udata);
         return -e;
+    case LKL_KQ_ADD_WRITE_ONESHOT:
+        e = kq_change(td, kqfd, (ps5_u64)(long long)fd, EVFILT_WRITE_V, EV_ADD_V | EV_ONESHOT_V, 0, udata);
+        return -e;
     case LKL_KQ_DEL:
         e = kq_change(td, kqfd, (ps5_u64)(long long)fd, EVFILT_READ_V, EV_DELETE_V, 0, 0);
+        return e == E_NOENT ? 0 : -e;
+    case LKL_KQ_DEL_WRITE:
+        e = kq_change(td, kqfd, (ps5_u64)(long long)fd, EVFILT_WRITE_V, EV_DELETE_V, 0, 0);
         return e == E_NOENT ? 0 : -e;
     case LKL_KQ_WAIT:
         return kq_wait(td, kqfd, ready, nready, timeout_ms);

@@ -2350,7 +2350,8 @@ ia_kq_case(struct iface_context *ctx)
         __offsetof(struct kevent, fflags) == 12 && __offsetof(struct kevent, data) == 16 && __offsetof(struct kevent, udata) == 24 &&
         sizeof(((struct kevent *)0)->ident) == 8 && sizeof(((struct kevent *)0)->filter) == 2 && sizeof(((struct kevent *)0)->flags) == 2 &&
         sizeof(((struct kevent *)0)->fflags) == 4 && sizeof(struct timespec) == 16 && __offsetof(struct timespec, tv_sec) == 0 &&
-        __offsetof(struct timespec, tv_nsec) == 8 && sizeof(u_short) == 2 && EVFILT_READ == -1 && EVFILT_USER == -11 && EV_ADD == 0x1 && EV_DELETE == 0x2 &&
+        __offsetof(struct timespec, tv_nsec) == 8 && sizeof(u_short) == 2 && EVFILT_READ == -1 && EVFILT_WRITE == -2 &&
+        EVFILT_USER == -11 && EV_ADD == 0x1 && EV_DELETE == 0x2 &&
         EV_ONESHOT == 0x10 && EV_CLEAR == 0x20 && EV_ERROR == 0x4000 && EV_EOF == 0x8000 && NOTE_TRIGGER == 0x01000000 && ENOENT == 2 && EINTR == 4 && ERESTART == -1,
         "struct kevent / struct timespec layout or an event constant is not the amd64 value the thunk relies on");
     iface_check(ctx, sizeof(struct kevent_copyops) == __offsetof(struct kevent_copyops, k_copyin) + 8 + (__FreeBSD_version >= 1200000 ? 8 : 0) &&
@@ -2430,6 +2431,15 @@ ia_kq_case(struct iface_context *ctx)
 
     /* A socketpair: the receive-buffer byte count, then EOF when the peer closes. */
     if (ia_errno(ctx, kern_socketpair(td, AF_UNIX, SOCK_STREAM, 0, sv), 0, "create a socketpair")) {
+        iface_check(ctx, i->kq_op(td, LKL_KQ_ADD_WRITE_ONESHOT, kq, sv[0], (void *)(uintptr_t)0x7701, NULL, 0, 0) == 0,
+            "ADD_WRITE of a socket with send space");
+        r = i->kq_op(td, LKL_KQ_WAIT, kq, 0, NULL, ev, 8, 0);
+        iface_check(ctx, r == 1 && ev[0].udata == (void *)(uintptr_t)0x7701 && ev[0].data > 0 && ev[0].flags == 0,
+            "a writable socket reports send space with the correct cookie");
+        iface_check(ctx, i->kq_op(td, LKL_KQ_WAIT, kq, 0, NULL, ev, 8, 0) == 0, "write watch is one-shot");
+        iface_check(ctx, i->kq_op(td, LKL_KQ_ADD_WRITE_ONESHOT, kq, sv[0], (void *)(uintptr_t)0x7702, NULL, 0, 0) == 0 &&
+            i->kq_op(td, LKL_KQ_DEL_WRITE, kq, sv[0], NULL, NULL, 0, 0) == 0 &&
+            i->kq_op(td, LKL_KQ_WAIT, kq, 0, NULL, ev, 8, 0) == 0, "DEL_WRITE removes an already-ready watch");
         iface_check(ctx, i->kq_op(td, LKL_KQ_ADD_READ_ONESHOT, kq, sv[0], (void *)(uintptr_t)0x7777, NULL, 0, 0) == 0, "ADD of a socket");
         ia_kq_write(ctx, sv[1], five, 4);
         r = i->kq_op(td, LKL_KQ_WAIT, kq, 0, NULL, ev, 8, 2000);

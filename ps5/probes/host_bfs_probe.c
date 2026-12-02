@@ -1,6 +1,7 @@
 /* Bounded native PS5 filesystem comparison; never opens an installed image. */
 #include "ps5log.h"
 
+#include <aio.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -15,11 +16,11 @@
 #include <unistd.h>
 
 #define LOG_PORT 9642
-#define JOBS 4
+#define JOBS 8
 #define FILES 2
-#define MAX_BLOCK (64u << 10)
+#define MAX_BLOCK (1u << 20)
 #define REGION (8u << 20)
-#define TRIAL_NS UINT64_C(2000000000)
+#define TRIAL_NS UINT64_C(500000000)
 #define HIST 32
 
 typedef unsigned long long ull;
@@ -36,7 +37,8 @@ struct job {
     struct trial *trial;
     struct iovec vec;
     off_t base, last;
-    int fd, error;
+    unsigned stride;
+    unsigned offset_shift;             /* isolate 4 KiB writes inside a 64 KiB BFS block */
     uint32_t random, ops, hist[HIST];
     uint64_t sum_ns, done_ns;
 };
@@ -64,8 +66,8 @@ write_worker(void *arg)
 {
     struct job *j = arg;
     struct trial *t = j->trial;
-    const size_t block = j->vec.iov_len;
-    const uint32_t mask = REGION / block - 1;
+    const size_t stride = j->stride;
+    const uint32_t mask = REGION / stride - 1;
     uint64_t until, done;
 
     pthread_mutex_lock(&t->mutex);
@@ -76,7 +78,7 @@ write_worker(void *arg)
     until = t->until;
     pthread_mutex_unlock(&t->mutex);
     for (done = now(); done < until;) {
-        const off_t off = j->base + (off_t)(step(&j->random) & mask) * block;
+        const off_t off = j->base + (off_t)(step(&j->random) & mask) * stride + j->offset_shift;
         const uint64_t start = now();
         ssize_t n = pwritev(j->fd, &j->vec, 1, off);
         const int e = errno;
@@ -104,7 +106,7 @@ not_supported(int e)
 }
 
 static int
-run_trial(const int fd[FILES], unsigned block, unsigned files, unsigned threads, int direct, char *buffers)
+run_trial(const int fd[FILES], unsigned block, unsigned stride, unsigned shift, unsigned files, unsigned threads, int direct, char *buffers)
 {
     struct trial t = { .mutex = PTHREAD_MUTEX_INITIALIZER, .wake = PTHREAD_COND_INITIALIZER };
     struct job jobs[JOBS] = {0};
@@ -119,6 +121,8 @@ run_trial(const int fd[FILES], unsigned block, unsigned files, unsigned threads,
         j->trial = &t;
         j->vec = (struct iovec){ buffers + created * MAX_BLOCK, block };
         j->base = (off_t)created * REGION; /* disjoint regions, even on a shared fd */
+        j->stride = stride;
+        j->offset_shift = shift;
         j->fd = fd[created % files];
         ((uint32_t *)j->vec.iov_base)[0] += block + files * 2 + threads * 8 + (unsigned)direct;
         j->random = 0xaf3051b3u + created;
@@ -150,8 +154,8 @@ run_trial(const int fd[FILES], unsigned block, unsigned files, unsigned threads,
     pthread_cond_destroy(&t.wake);
     pthread_mutex_destroy(&t.mutex);
     if (error || !ops) {
-        ps5log("write block=%u files=%u threads=%u direct=%d ops=%u errno=%d status=%s",
-            block, files, threads, direct, ops, error,
+        ps5log("write block=%u stride=%u shift=%u files=%u threads=%u direct=%d ops=%u errno=%d status=%s",
+            block, stride, shift, files, threads, direct, ops, error,
             direct && !ops && created == threads && not_supported(error) ? "UNSUPPORTED" : "ERROR");
         return direct && !ops && created == threads && not_supported(error) ? 0 : 1;
     }
@@ -172,10 +176,73 @@ run_trial(const int fd[FILES], unsigned block, unsigned files, unsigned threads,
             memcmp(readback.iov_base, j->vec.iov_base, block) != 0)
             error = EIO;
     }
-    ps5log("write block=%u files=%u threads=%u direct=%d ops=%u iops=%llu mean_us=%llu p99_us_le=%llu fsync_us=%llu errno=%d",
-        block, files, threads, direct, ops, (ull)((uint64_t)ops * UINT64_C(1000000000) / wall),
+    ps5log("write block=%u stride=%u shift=%u files=%u threads=%u direct=%d ops=%u iops=%llu mean_us=%llu p99_us_le=%llu fsync_us=%llu errno=%d",
+        block, stride, shift, files, threads, direct, ops, (ull)((uint64_t)ops * UINT64_C(1000000000) / wall),
         (ull)(sum / ops / 1000), (ull)((UINT64_C(1) << p99) - 1), (ull)(flush_ns / 1000), error);
     return error != 0;
+}
+
+/* AIO batches unrelated file offsets; unlike pwritev this does not turn them
+ * into one write.  Each 4 KiB buffer stays alive until aio_return(). */
+static int
+run_nonadjacent_aio(int fd, unsigned depth, char *buffers)
+{
+    struct aiocb requests[JOBS];
+    off_t offsets[JOBS];
+    uint64_t start = now(), finish = start;
+    unsigned ops = 0, batches = 0;
+    int error = 0;
+
+    while (finish - start < TRIAL_NS) {
+        unsigned submitted = 0;
+
+        memset(requests, 0, sizeof(requests));
+        for (unsigned i = 0; i < depth; i++) {
+            offsets[i] = (off_t)((batches * JOBS + i) % (REGION / 65536)) * 65536;
+            requests[i].aio_fildes = fd;
+            requests[i].aio_offset = offsets[i];
+            requests[i].aio_buf = buffers + i * MAX_BLOCK;
+            requests[i].aio_nbytes = 4096;
+            if (aio_write(&requests[i]) != 0) {
+                error = errno;
+                break;
+            }
+            submitted++;
+        }
+        for (unsigned i = 0; i < submitted; i++) {
+            int result;
+            ssize_t written;
+
+            while ((result = aio_error(&requests[i])) == EINPROGRESS) {
+                const struct aiocb *one = &requests[i];
+
+                if (aio_suspend(&one, 1, NULL) != 0 && errno != EINTR && !error)
+                    error = errno;          /* drain every accepted request before reusing its buffer */
+            }
+            written = aio_return(&requests[i]);
+            if (result == 0 && written == 4096)
+                ops++;
+            else if (!error)
+                error = result != 0 ? result : EIO;
+        }
+        batches++;
+        finish = now();
+        if (error)
+            break;
+    }
+    if (!error && fsync(fd) != 0)
+        error = errno;
+    for (unsigned i = 0; !error && i < depth; i++) {
+        char *data = buffers + i * MAX_BLOCK;
+
+        if (!batches || pread(fd, buffers + JOBS * MAX_BLOCK, 4096, offsets[i]) != 4096 ||
+            memcmp(data, buffers + JOBS * MAX_BLOCK, 4096) != 0)
+            error = EIO;
+    }
+    ps5log("aio nonadjacent=1 depth=%u block=4096 stride=65536 ops=%u batches=%u iops=%llu errno=%d status=%s",
+        depth, ops, batches, finish > start ? (ull)((uint64_t)ops * UINT64_C(1000000000) / (finish - start)) : 0,
+        error, !ops && not_supported(error) ? "UNSUPPORTED" : error ? "ERROR" : "OK");
+    return error != 0 && !(ops == 0 && not_supported(error));
 }
 
 static int
@@ -234,8 +301,8 @@ main(void)
     if (ps5log_init("host-bfs-probe", LOG_PORT) != 0 || ps5log_wait_client(15000) != 0)
         return 1;
     ps5log_enable_backpressure();
-    alarm(52);
-    ps5log("BEGIN host-bfs-probe: native userspace pwritev on disposable files; no guest disk");
+    alarm(70);
+    ps5log("BEGIN host-bfs-probe: native pwritev and optional AIO on fully written disposable files; no guest disk");
     if (posix_memalign(&buffers, MAX_BLOCK, (JOBS + 1) * MAX_BLOCK) != 0) {
         ps5log("scratch buffer allocation failed");
         goto out;
@@ -265,15 +332,25 @@ main(void)
         fs.f_fstypename, (ull)fs.f_bsize, (ull)fs.f_iosize, fcntl(fd[0][0], F_GETFL),
         fd[1][0] < 0 ? 0 : fcntl(fd[1][0], F_GETFL));
     status = 0;
-    for (unsigned block = 4096; block <= MAX_BLOCK; block *= 16)
-        for (unsigned mode = 0; mode < 2; mode++) {
-            if (fd[mode][0] < 0)
-                continue;
-            status |= run_trial(fd[mode], block, 1, 1, (int)mode, buffers);
-            status |= run_trial(fd[mode], block, 1, JOBS, (int)mode, buffers);
-            if (fd[mode][1] >= 0)
-                status |= run_trial(fd[mode], block, 2, JOBS, (int)mode, buffers);
-        }
+    static const unsigned blocks[] = {4096, 65536, 1u << 20};
+    static const unsigned depths[] = {1, 3, 8};
+    for (unsigned size = 0; size < sizeof(blocks) / sizeof(blocks[0]); size++)
+        for (unsigned alignment = 0; alignment < (blocks[size] == 4096 ? 3u : 1u); alignment++)
+            for (unsigned mode = 0; mode < 2; mode++) {
+                if (fd[mode][0] < 0)
+                    continue;
+                const unsigned stride = alignment ? 65536 : blocks[size];
+                const unsigned shift = alignment == 2 ? 4096 : 0;
+                for (unsigned d = 0; d < sizeof(depths) / sizeof(depths[0]); d++)
+                    status |= run_trial(fd[mode], blocks[size], stride, shift, 1, depths[d], (int)mode, buffers);
+                if (fd[mode][1] >= 0)
+                    status |= run_trial(fd[mode], blocks[size], stride, shift, 2, 8, (int)mode, buffers);
+            }
+    if (!status) {
+        status |= run_nonadjacent_aio(fd[0][0], 1, buffers);
+        status |= run_nonadjacent_aio(fd[0][0], 3, buffers);
+        status |= run_nonadjacent_aio(fd[0][0], 8, buffers);
+    }
     if (!status)
         ps5log("BFS scratch probe complete");
 out:

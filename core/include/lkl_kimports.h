@@ -38,12 +38,14 @@ typedef lkl_s64            lki_sbt;       /* sbintime_t */
 #define LKL_KQ_DEL              3
 #define LKL_KQ_WAIT             4
 #define LKL_KQ_WAKE             5
+#define LKL_KQ_ADD_WRITE_ONESHOT 6
+#define LKL_KQ_DEL_WRITE        7
 #define LKL_KQ_WAKE_IDENT       1        /* EVFILT_USER ident the thunk registers in LKL_KQ_CREATE */
 #define LKL_KQ_EV_EOF           0x1u
 #define LKL_KQ_EV_ERROR         0x2u
 struct lkl_kq_event {
-    void *udata;                    /* the cookie registered with LKL_KQ_ADD_READ_ONESHOT */
-    lkl_s64 data;                   /* bytes readable (kevent.data); the errno when LKL_KQ_EV_ERROR */
+    void *udata;                    /* the cookie registered with the one-shot watch */
+    lkl_s64 data;                   /* bytes readable/writable (kevent.data); errno for LKL_KQ_EV_ERROR */
     lkl_u32 flags;                  /* LKL_KQ_EV_* */
     lkl_u32 pad;
 };
@@ -344,6 +346,8 @@ struct lkl_kimports {
      *   LKL_KQ_DEL               EV_DELETE of the EVFILT_READ registration of `fd`; ENOENT (already delivered) is success.  An event already queued for it but not yet returned
      *                            by WAIT is dropped by the kernel (EV_DELETE removes the knote); the core nevertheless treats a late event as stale (cookies carry a
      *                            generation).  Returns 0.
+     *   LKL_KQ_ADD_WRITE_ONESHOT and LKL_KQ_DEL_WRITE mirror ADD_READ_ONESHOT and DEL for EVFILT_WRITE. Older adapter tables return -EINVAL for an
+     *                            unknown operation; callers that need write readiness must support that pairing.
      *   LKL_KQ_WAIT              kern_kevent(td, kqfd, no changes, ready, nready, timeout): sleeps in the kernel until at least one registered event is ready, LKL_KQ_WAKE was
      *                            triggered, or `timeout_ms` elapsed (timeout_ms < 0 = no timeout).  Stores up to `nready` events into `ready`, which is an ARRAY of that many
      *                            `struct lkl_kq_event` (a deliberate refinement of `void **`: the record carries the flags and the byte count) and returns the number stored (0 on

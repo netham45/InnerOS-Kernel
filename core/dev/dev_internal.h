@@ -220,6 +220,28 @@ void dev_virtio_registry_reset(void);
 #define DEV_BLK_STATUS_UNSUP    2
 #define DEV_BLK_MAX_SEGMENTS     254
 
+/* PS5-only, per-disk diagnostics. Queue fields are protected by the disk's
+ * host lock; file-backend call counters use relaxed atomics. */
+#include "lkl_target.h"
+#if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5 && LKL_TARGET_PROF_FT
+#define DEV_BLK_PROFILE 1
+struct dev_blk_queue_profile {
+    u32 q_wt, q_wb, q_flush, q_read;
+    u32 peak_wt, peak_wb, peak_flush, peak_all, peak_writers;
+    u64 enq_wt, enq_wb, enq_flush, enq_read;
+    u64 take_wt, take_wb, take_flush;
+    u64 cap_writers, cap_shared, cap_bytes, barrier, overlap, read_first;
+};
+struct dev_blk_profile {
+    struct dev_blk_queue_profile queue;
+    u64 host_calls, host_bytes;
+    u64 host_le4k, host_le64k, host_le256k, host_gt256k;
+};
+#else
+#define DEV_BLK_PROFILE 0
+#endif
+
+
 struct dev_blk_req {
     u32 type;
     u32 prio;
@@ -235,6 +257,10 @@ struct dev_blk_backend {
     int write_through;                 /* do not acknowledge a write before the host I/O completes */
     /* Run in a worker kthread.  Return a DEV_BLK_STATUS_*. */
     int  (*request)(void *ctx, struct dev_blk_req *req);
+#if DEV_BLK_PROFILE
+    /* Optional one-time link to per-disk counters for individual host calls. */
+    void (*profile_bind)(void *ctx, struct dev_blk_profile *profile);
+#endif
     /* Optional.  Called on the adding thread once the device is registered and the
      * workers run (the file backend installs its descriptor here).  Nonzero =
      * FreeBSD errno: the device is torn down and dev_blk_add() returns it. */

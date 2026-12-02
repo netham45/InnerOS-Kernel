@@ -33,6 +33,24 @@ A kind-1 blob has no descriptor: the S2 bridge export (`lkl_gpu_blob_export`) fi
 `tests/core_window_host.py` (pool slots: overlap, alignment, revoke, release once, drain, budget untouched; both configurations), `tests/core_mm_host.py --ps5` (`test_dmem_pool`: export, every refusal, overlap with donations and pools, 64-run / 8-pool limits, references, release, drop at HALT / exit, the ctl entry), `tests/core_gpu_host.py` (`test_dmem_blobs`: kind 1 map / resolve / unmap / unref accounting, shareable stays kind 0, S2 export refused, contract violations lose the context, teardown drains, an old server keeps the wire; `--no-dmem` builds the FreeBSD value), `tests/core_entry_host.c` (op 19 is ENOSYS on FreeBSD).
 
 
+## Independent Venus BO registrations
+
+`LKL_CTL_DMEMPOOL / EXPORT_BO` registers one contiguous, independently allocated
+native RADV buffer. `QUERY_BO` probes support and reports BO-only bytes,
+registrations and mapped slots. The table is separate from the eight legacy
+pools: it holds up to 16,384 registrations (the guest window's slot limit)
+and 4 GiB of registered bytes. The controller owns the allocation; the core
+registers it but does not allocate it or suballocate it.
+
+The existing kind-1 reply carries the BO handle and zero offset. The whole
+registered span is mapped or refused. `RELEASE` still returns `EBUSY` while a
+guest mapping, including a revoked one on disconnect, can resolve its pages.
+The owner can unmap or release the native allocation only after `RELEASE`
+succeeds or the core has torn down the registration. No FD or scanout export
+is added.
+
+Focused fixture: `python3 tests/core_mm_host.py --ps5 --dmem`.
+
 ## virgl HOST3D blobs on the pool (2026-11-22, hwgl13i; same wire, same ABI)
 
 Superposition's GLParticles vertex buffer (a virgl HOST3D blob, MAPPABLE only, 0x2d000 bytes) failed with the server's `shm-map errno=12` (flexible-memory budget exhausted by SHM blob maps; the core's blob trace line `gpu blob refused by server ctx=3 res=2555 size=2d000 fl=1 mem=2 errno=12`). v1 only negotiated and parsed the pool path for Venus contexts. Now (`dev_gpu.c` probe on every context, `dev_gpu_vtest.c vt_blob_create`): the core sends GET_PARAM(0x10A3) on every gpu context's vtest connection, virgl included; on a pool-enabled connection a successful virgl RESOURCE_CREATE_BLOB reply (seven-word request) is `[res id == the virgl_res_id sent]` followed by the 24-byte kind record, exactly as for Venus; the `[0, errno]` refusal reply (words == 2) is unchanged and has no record. Kind 1 is only legal for a MAPPABLE, non-SHAREABLE, non-CROSS_DEVICE blob; the slice reserves ceil16K(size) from a 16 KiB aligned pool offset; a pool blob has no descriptor, so it can be neither a scanout source nor imported into another context (v2: token-fd S2 export for shareable/scanout blobs). Host test: `tests/core_gpu_host.c test_dmem_virgl_blobs` (mutation-checked: without the vtest change it fails 16 checks).

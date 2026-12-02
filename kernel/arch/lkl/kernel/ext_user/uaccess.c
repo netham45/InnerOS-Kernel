@@ -8,9 +8,11 @@
 #include <linux/mman.h>
 #include <linux/pagemap.h>
 #include <linux/pgtable.h>
+#include <linux/printk.h>
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
+#include <linux/oom.h>
 #include <linux/swap.h>
 #include <asm/cpu.h>
 #include <linux/string.h>
@@ -24,6 +26,11 @@
 
 #include "uaccess_policy.h"
 #include "uaccess_knobs.h"
+
+/* Count only accesses which ultimately succeeded after a fault the former
+ * one-shot walker would have reported as EFAULT. */
+static atomic_long_t lkl_ext_user_recovered_nopte = ATOMIC_LONG_INIT(0);
+static atomic_long_t lkl_ext_user_recovered_oom = ATOMIC_LONG_INIT(0);
 
 struct lkl_ext_user_page {
 	struct mm_struct *mm;
@@ -440,6 +447,9 @@ static int __lkl_ext_user_map_page(struct mm_struct *mm, unsigned long address,
 	bool locked = true;
 	unsigned long switches = 0;
 	bool blocked = false;
+	bool refault = false;
+	bool postfault_missed = false;
+	bool oom_retried = false;
 
 	if (!lkl_ext_user_range_ok(mm, address, 1))
 		return -EFAULT;
@@ -487,27 +497,65 @@ retry_pin:
 		if (execute)
 			fault_flags |= FAULT_FLAG_INSTRUCTION;
 retry_fault:
+		/*
+		 * A successful handle_mm_fault() need not leave a PTE: another
+		 * fault may have changed the swap entry, or reclaim may have
+		 * removed the PTE before our walk.  Keep faulting until the walk
+		 * actually pins the page (or a real fault error occurs).
+		 */
+		if (refault) {
+			if (fatal_signal_pending(current))
+				goto error;
+			mmap_read_unlock(mm);
+			cond_resched();
+			mmap_read_lock(mm);
+			vma = vma_lookup(mm, address);
+			if (!vma ||
+			    !lkl_ext_user_vma_allows(vma, write, execute))
+				goto error;
+			/* This is a new fault, not the continuation of an I/O retry. */
+			fault_flags &= ~FAULT_FLAG_TRIED;
+		}
+		refault = true;
 		result = handle_mm_fault(vma, address & PAGE_MASK,
 					 fault_flags, NULL);
 		if (result & VM_FAULT_COMPLETED) {
 			mmap_read_lock(mm);
-		} else if (result & VM_FAULT_ERROR) {
-			goto error;
 		} else if (result & VM_FAULT_RETRY) {
-			mmap_read_lock(mm);
+			/* ALLOW_RETRY drops mmap_lock; TRIED keeps subsequent
+			 * attempts from repeatedly dropping it for the same I/O. */
 			if (fatal_signal_pending(current))
-				goto error;
+				return -EFAULT;
+			mmap_read_lock(mm);
 			fault_flags |= FAULT_FLAG_TRIED;
 			vma = vma_lookup(mm, address);
 			if (!vma ||
 			    !lkl_ext_user_vma_allows(vma, write, execute))
 				goto error;
+			refault = false;
+			goto retry_fault;
+		} else if (result & VM_FAULT_ERROR) {
+			if (!(result & VM_FAULT_OOM))
+				goto error;
+			oom_retried = true;
+			mmap_read_unlock(mm);
+			pagefault_out_of_memory();
+			cond_resched();
+			if (fatal_signal_pending(current))
+				return -EFAULT;
+			mmap_read_lock(mm);
+			vma = vma_lookup(mm, address);
+			if (!vma ||
+			    !lkl_ext_user_vma_allows(vma, write, execute))
+				goto error;
+			refault = false;
 			goto retry_fault;
 		}
 
 		vma = vma_lookup(mm, address);
 		if (!vma || !lkl_ext_user_vma_allows(vma, write, execute))
 			goto error;
+		mapped->pin.owner = NULL;
 		page = lkl_ext_user_walk_page(mm, vma, address, write, execute,
 					      copy, mapped, &blocked);
 		if (blocked) {
@@ -521,6 +569,13 @@ retry_fault:
 		if (!lkl_ext_user_window_resolve(mapped, write, atomic))
 #endif
 			goto error;
+		/* A PFNMAP/MIXEDMAP page without a pinnable backing is not a
+		 * transient anonymous PTE; repeating its fault cannot help. */
+		if (!page && !mapped->pin.owner &&
+		    !(vma->vm_flags & (VM_PFNMAP | VM_MIXEDMAP))) {
+			postfault_missed = true;
+			goto retry_fault;
+		}
 	}
 	if (!page && !mapped->pin.owner)
 		goto error;
@@ -541,6 +596,18 @@ retry_fault:
 		else
 			lkl_hostshm_user_unpin(&mapped->pin);
 		goto error;
+	}
+	if (unlikely(postfault_missed)) {
+		long count = atomic_long_inc_return(&lkl_ext_user_recovered_nopte);
+
+		pr_info_ratelimited("lkl-uaccess: recovered no-PTE postfault count=%ld\n",
+				    count);
+	}
+	if (unlikely(oom_retried)) {
+		long count = atomic_long_inc_return(&lkl_ext_user_recovered_oom);
+
+		pr_info_ratelimited("lkl-uaccess: recovered OOM fault count=%ld\n",
+				    count);
 	}
 	return 0;
 

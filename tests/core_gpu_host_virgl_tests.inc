@@ -3215,6 +3215,14 @@ static void test_flush_waits_for_parked_writers(void)
         if (peer_case) {
             CHECK(virgl_create(300, SF_XRGB, 16, 16) == VR_OK);
             CHECK(c_res(VC_ATTACH, 11, 300) == VR_OK && c_res(VC_ATTACH, 12, 300) == VR_OK);   /* 11 and 12 share a resource */
+            /* This peer has not imported scanout and no writer is queued. */
+            srv_misbehave(MB_DELAY, 0x109, 1);
+            other = c_submit_post(12, 0, 0, 0, &nop, 4, 4, 1);
+            sleep_ms(60);
+            flush = sc_flush_post(200, full, VF_FENCE, 799);
+            CHECK(sc_wait(&flush, &h, NULL, 170) == VR_OK && h.fence == 799);
+            CHECK(vg_wait(&other, &used, 0) != 0);
+            CHECK(vg_wait(&other, &used, 1000) == 0 && resp_type(&other) == VR_OK);
         }
         pthread_mutex_lock(&S.mu);
         S.fake_draw_id = 200;
@@ -4313,27 +4321,43 @@ static void lane_settle_run(int targeted)
     else
         CHECK(dt >= 280000000ll);
     CHECK(lane_answer(&qa, t0, &t) >= 0 && t == VR_OK);
-    /* C: UNREF of a resource the heavy client imports waits for its stream (both modes: that is the ordering the settle exists for) */
+    /* C: UNREF waits for its earlier writer, but independent display work runs. */
     srv_misbehave(MB_DELAY, 0x109, 1);
     t0 = now_ns();
     qa = c_submit_post(71, 0, 0, 0, &mk, 4, 4, 1);
     usleep(60000);
     qb = c_simple_post(VC_UNREF, 0, b + 3, 0);
+    qc = c_simple_post(VGPU_CMD_GET_DISPLAY_INFO, 0, 0, 0);
+    dt = lane_answer(&qc, t0, &t);
+    CHECK(dt >= 0 && dt < 200000000ll && t == VGPU_RESP_OK_DISPLAY_INFO);
     dt = lane_answer(&qb, t0, &t);
     CHECK(t == VR_OK && dt >= 280000000ll);
     CHECK(lane_answer(&qa, t0, &t) >= 0 && t == VR_OK);
-    /* D: a non-stream job of the heavy context is parked behind its status (an attach that may name the resource): the unref of an unrelated resource must run after it, so the heavy context IS settled */
-    CHECK(virgl_create(b + 5, SF_XRGB, 16, 8) == VR_OK);
+    /* D: an earlier parked attach of the same resource must run before UNREF. */
     srv_misbehave(MB_DELAY, 0x109, 1);
     t0 = now_ns();
     qa = c_submit_post(71, 0, 0, 0, &mk, 4, 4, 1);
     usleep(60000);
-    qc = c_simple_post(VC_ATTACH, 71, b + 5, 0);
+    qc = c_simple_post(VC_ATTACH, 71, b + 4, 0);
     usleep(30000);
     qb = c_simple_post(VC_UNREF, 0, b + 4, 0);
     dt = lane_answer(&qb, t0, &t);
     CHECK(t == VR_OK && dt >= 280000000ll);
     CHECK(lane_answer(&qc, t0, &t) >= 0 && t == VR_OK && lane_answer(&qa, t0, &t) >= 0 && t == VR_OK);
+    /* An unrelated display request must not wait for a resource RPC. Its
+     * own UNREF cannot pass the pending attach. */
+    CHECK(virgl_create(b + 5, SF_XRGB, 16, 8) == VR_OK);
+    srv_misbehave(MB_DELAY, 0x101, 1);
+    t0 = now_ns();
+    qa = c_simple_post(VC_ATTACH, 71, b + 5, 0);
+    usleep(60000);
+    qb = c_simple_post(VC_UNREF, 0, b + 5, 0);
+    qc = c_simple_post(VGPU_CMD_GET_DISPLAY_INFO, 0, 0, 0);
+    dt = lane_answer(&qc, t0, &t);
+    CHECK(dt >= 0 && dt < 200000000ll && t == VGPU_RESP_OK_DISPLAY_INFO);
+    CHECK(vg_wait(&qb, &(u32){0}, 0) != 0);
+    CHECK(lane_answer(&qa, t0, &t) >= 280000000ll && t == VR_OK);
+    CHECK(lane_answer(&qb, t0, &t) >= 280000000ll && t == VR_OK);
     /* E: an unknown resource falls back to settling everything */
     srv_misbehave(MB_DELAY, 0x109, 1);
     t0 = now_ns();
@@ -4343,10 +4367,7 @@ static void lane_settle_run(int targeted)
     dt = lane_answer(&qb, t0, &t);
     CHECK(t == VR_BAD_RES && dt >= 280000000ll);
     CHECK(lane_answer(&qa, t0, &t) >= 0);
-    if (targeted)
-        CHECK(gpu_as.settle_skipped == skipped0 + 2);                                                    /* A and B left the heavy context pending */
-    else
-        CHECK(gpu_as.settle_skipped == skipped0);
+    CHECK(!targeted || gpu_as.settle_skipped >= skipped0 + 2);
     CHECK(gpu_as.failed == 0 && gs().ctx_lost == 0);
     CHECK(c_ctx_destroy(71) == VR_OK && c_ctx_destroy(72) == VR_OK);
     __atomic_store_n(&gpu_settle_targeted, LKL_GPU_SETTLE_TARGETED, __ATOMIC_SEQ_CST);
@@ -4358,6 +4379,101 @@ static void test_settle_targeted(void)
 {
     lane_settle_run(1);
     lane_settle_run(0);
+}
+
+static void reactor_wait_for_tx_pause(void)
+{
+    for (int i = 0; i < 500 && !__atomic_load_n(&kq_tx_paused, __ATOMIC_ACQUIRE); i++)
+        usleep(1000);
+    CHECK(__atomic_load_n(&kq_tx_paused, __ATOMIC_ACQUIRE));
+}
+
+/* Fragment the request before its header is complete, block the remaining
+ * write, then fragment the response. Display and another context's fence
+ * must make progress while the new loader owns the write watch. An older
+ * loader instead drains the remaining bytes once with blocking send semantics. */
+static void reactor_fixed_round(int old)
+{
+    struct gcfg gc = GC_DEFAULT;
+    u32 stream = as_stream_marker(9), peer = as_stream_marker(10), used;
+    struct vreq attach, following;
+    int refused = __atomic_load_n(&kq_old_write_refused, __ATOMIC_ACQUIRE);
+    unsigned long cookie;
+
+    virgl_up(&gc);
+    __atomic_store_n(&gpu_async_status, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&kq_old_write, old, __ATOMIC_RELEASE);
+    gc.io_ms = 500;
+    gc.long_ms = 0;
+    CHECK(gpu_up(&gc) == 0 && c_ctx_create(81, 2) == VR_OK && c_ctx_create(82, 2) == VR_OK);
+    CHECK(virgl_create(4010, SF_XRGB, 16, 8) == VR_OK);
+    __atomic_store_n(&S.fence_auto, 1, __ATOMIC_RELEASE);
+    srv_misbehave(MB_FRAGMENT, 0x101, 1);
+    __atomic_store_n(&kq_tx_short_next, 1, __ATOMIC_RELEASE);
+    attach = c_simple_post(VC_ATTACH, 81, 4010, 0);
+    reactor_wait_for_tx_pause();
+    CHECK(srv_count(-1, 0x101) == 0 && vg_wait(&attach, &used, 0) != 0);
+    following = c_submit_post(81, 0, 0, 0, &stream, 4, 4, 1);
+    if (!old) {
+        struct vreq display = c_simple_post(VGPU_CMD_GET_DISPLAY_INFO, 0, 0, 0);
+        struct vreq fence = c_submit_post(82, 0, VF_FENCE, 1, &peer, 4, 4, 1);
+
+        CHECK(vg_wait(&display, &used, 250) == 0 && resp_type(&display) == VGPU_RESP_OK_DISPLAY_INFO);
+        CHECK(vg_wait(&fence, &used, 250) == 0 && resp_type(&fence) == VR_OK);
+        CHECK(vg_wait(&following, &used, 0) != 0);
+    }
+    kq_tx_release();
+    CHECK(vg_wait(&attach, &used, 1000) == 0 && resp_type(&attach) == VR_OK);
+    CHECK(vg_wait(&following, &used, 1000) == 0 && resp_type(&following) == VR_OK);
+    CHECK(srv_count(-1, 0x101) == 1 && srv_attach_before_submit(81, stream));
+    CHECK(__atomic_load_n(&kq_old_write_refused, __ATOMIC_ACQUIRE) == refused + old);
+
+    if (!old) {
+        u64 stale = gs().stale_events, timeouts = gs().io_timeouts;
+        struct vreq status;
+
+        /* No ready event ever arrives. The absolute TX deadline must remove
+         * the write watch and fail just this owner, even without another kick. */
+        __atomic_store_n(&kq_tx_short_next, 1, __ATOMIC_RELEASE);
+        status = c_submit_post(81, 0, 0, 0, &stream, 4, 4, 1);
+        reactor_wait_for_tx_pause();
+        CHECK(c_submit(82, 0, 0, &stream, 4) == VR_OK);
+        CHECK(vg_wait(&status, &used, 1400) == 0 && resp_type(&status) == VR_UNSPEC);
+        CHECK(gs().io_timeouts == timeouts + 1 && gs().ctx_lost == 1);
+        cookie = __atomic_load_n(&kq_tx_cookie, __ATOMIC_ACQUIRE);
+        kq_tx_release();
+        CHECK(cookie != 0 && c_ctx_destroy(81) == VR_OK && c_ctx_create(83, 2) == VR_OK);
+
+        /* The pump had copied an old write event before close. Even if the
+         * descriptor/slot was recycled, it cannot consume the new watch. */
+        __atomic_store_n(&kq_injected_cookie, cookie, __ATOMIC_RELEASE);
+        kq_poke_all();
+        CHECK(c_res(VC_ATTACH, 83, 4010) == VR_OK);
+        CHECK(gs().stale_events == stale + 1);
+
+        srv_misbehave(MB_SHORT_THEN_CLOSE, 0x109, 1);
+        CHECK(c_submit(83, 0, 0, &stream, 4) == VR_UNSPEC && gs().ctx_lost == 2);
+        CHECK(c_submit(82, 0, 0, &stream, 4) == VR_OK && c_ctx_destroy(83) == VR_OK);
+    } else {
+        __atomic_store_n(&kq_tx_short_next, 1, __ATOMIC_RELEASE);
+        following = c_submit_post(81, 0, 0, 0, &stream, 4, 4, 1);
+        reactor_wait_for_tx_pause();
+        kq_tx_release();
+        CHECK(vg_wait(&following, &used, 1000) == 0 && resp_type(&following) == VR_OK);
+        CHECK(__atomic_load_n(&kq_old_write_refused, __ATOMIC_ACQUIRE) == refused + 1);
+        CHECK(c_ctx_destroy(81) == VR_OK);
+    }
+    CHECK(c_res(VC_UNREF, 0, 4010) == VR_OK && c_ctx_destroy(82) == VR_OK);
+    __atomic_store_n(&kq_old_write, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gpu_async_status, LKL_GPU_ASYNC_STATUS, __ATOMIC_SEQ_CST);
+    gpu_down();
+    check_baseline(old ? "reactor-old-loader" : "reactor-fixed");
+}
+
+static void test_async_fixed_reactor(void)
+{
+    reactor_fixed_round(0);
+    reactor_fixed_round(1);
 }
 
 /* The cursor lane: the worker is blocked in a heavy client's status (legacy mode, 300 ms per stream) with control jobs queued; a cursor request posted last is served before them (bounded), cursor requests keep

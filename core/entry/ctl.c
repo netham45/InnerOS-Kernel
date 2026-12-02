@@ -249,7 +249,7 @@ static int op_dmempool(void *td, void *arg, unsigned cf)
     e = get_args(cf, arg, &a, sizeof(a));
     if (e)
         return e;
-    if (a.cmd < LKL_DMEMPOOL_EXPORT || a.cmd > LKL_DMEMPOOL_BUSY || a.flags != 0)
+    if (a.cmd < LKL_DMEMPOOL_EXPORT || a.cmd > LKL_DMEMPOOL_QUERY_BO || a.flags != 0)
         return LKL_EINVAL;
     e = lkl_target_dmempool_ctl(td, &a);
     if (e == 0 && a.cmd == LKL_DMEMPOOL_BUSY)

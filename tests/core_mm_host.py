@@ -19,7 +19,13 @@ def main():
     ap.add_argument("--tsan", action="store_true")
     ap.add_argument("--timeout", type=int, default=150)
     ap.add_argument("--ps5", action="store_true", help="MOCK_PS5 build: the PS5 projector (core/target/ps5) over a scripted Sony pmap model")
+    ap.add_argument("--dmem", action="store_true", help="run only the PS5 Direct registration fixture")
+    ap.add_argument("--rammap-quiesce", action="store_true", help="run only the PS5 RAMMAP HALT fixture")
     a = ap.parse_args()
+    if a.dmem and not a.ps5:
+        ap.error("--dmem requires --ps5")
+    if a.rammap_quiesce and (not a.ps5 or a.dmem):
+        ap.error("--rammap-quiesce requires --ps5 without --dmem")
     os.makedirs(OUT, exist_ok=True)
     exe = os.path.join(OUT, "core_mm_host" + ("_ps5" if a.ps5 else "") + ("_tsan" if a.tsan else ""))
     cc = ["gcc", "-O1", "-g", "-pthread", "-Wall", "-Wextra", "-DLKL_HOST_TEST", "-std=gnu11", "-I" + os.path.join(ROOT, "core", "mm"),
@@ -37,6 +43,10 @@ def main():
     runs = []
     if b.returncode == 0:
         cmd = ["setarch", "-R", exe] if a.tsan else [exe]
+        if a.dmem:
+            cmd.append("--dmem")
+        if a.rammap_quiesce:
+            cmd.append("--rammap-quiesce")
         for _ in range(a.repeat):
             t0 = time.time()
             timed_out = False

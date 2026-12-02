@@ -195,7 +195,7 @@ gpu_trace_window(struct gpu_dev *g)
                 continue;
             for (hj = hc->dq_head; hj != NULL; hj = hj->next)
                 dq++;
-            stp += hc->c.status_pending != 0;
+            stp += vt_fixed_active(&hc->c);
             for (ri = 0; hc->rings != NULL && ri < hc->max_rings; ri++)
                 if (hc->rings[ri].head != NULL) {
                     ringp++;
@@ -850,12 +850,15 @@ ctx_slot(struct gpu_dev *g, struct gpu_ctx *c)
     return (u32)(c - g->ctx);
 }
 
-/* The EOF watch of the context's socket: registered while the worker is not inside a transaction that expects a reply. */
+/* A context socket watches the active transaction's direction, or EOF when idle. */
 static void
 watch_pause(struct gpu_dev *g, struct gpu_ctx *c)
 {
     if (c->watch_armed) {
-        kq_del(g, c->c.fd);
+        if (c->watch_armed == LKL_KQ_ADD_WRITE_ONESHOT)
+            (void)DK(kq_op)(dev_curthread(), LKL_KQ_DEL_WRITE, g->kq, c->c.fd, NULL, NULL, 0, 0);
+        else
+            kq_del(g, c->c.fd);
         c->watch_armed = 0;
         c->watch_gen = 0;                       /* an event already queued for the old registration is stale */
     }
@@ -866,17 +869,39 @@ static int
 watch_arm(struct gpu_dev *g, struct gpu_ctx *c)
 {
     u32 gen;
-    int e;
+    int e, op = LKL_KQ_ADD_READ_ONESHOT;
+    u64 cookie;
 
     if (c->state != GC_LIVE || c->watch_armed)
         return 0;
     gen = gpu_next_gen(g);
-    e = kq_add(g, c->c.fd, GPU_CK_MAKE(GPU_CK_SOCK, ctx_slot(g, c), 0, gen));
-    if (e == 0) {
-        c->watch_armed = 1;
-        c->watch_gen = gen;
+    cookie = GPU_CK_MAKE(GPU_CK_SOCK, ctx_slot(g, c), 0, gen);
+    if (vt_fixed_writing(&c->c)) {
+        if (!g->no_write_watch) {
+            int r = DK(kq_op)(dev_curthread(), LKL_KQ_ADD_WRITE_ONESHOT, g->kq, c->c.fd,
+                             (void *)(unsigned long)cookie, NULL, 0, 0);
+
+            if (r >= 0) {
+                op = LKL_KQ_ADD_WRITE_ONESHOT;
+                goto armed;
+            }
+            if (r != -GB_EINVAL && r != -GB_ENOSYS)
+                return -r;
+            g->no_write_watch = 1;
+        }
+        /* An older loader cannot wake a blocked writer. Keep the old TX
+         * wait for this pairing only, starting at the exact unsent byte. */
+        e = vt_fixed_send_step(g, &c->c, 1);
+        if (e != 0)
+            return e;
     }
-    return e;
+    e = kq_add(g, c->c.fd, cookie);
+    if (e != 0)
+        return e;
+armed:
+    c->watch_armed = op;
+    c->watch_gen = gen;
+    return 0;
 }
 
 /* Append a job to its ring's FIFO (ascending seq) with the response it gets when the fence completes. */
@@ -1045,6 +1070,9 @@ res_forget_imports(struct gpu_dev *g, struct gpu_ctx *c)
 static void job_err(struct gpu_dev *g, struct gpu_job *j, u32 type);
 static void vs_pending_clear(struct gpu_dev *g, struct gpu_ctx *c);
 static void ctx_replay_deferred(struct gpu_dev *g, struct gpu_ctx *c);
+static int lifetime_job(const struct gpu_job *j);
+static struct gpu_res *res_find(struct gpu_dev *g, u32 id);
+static void virgl_attach_finish(struct gpu_dev *g, struct gpu_job *j, struct gpu_ctx *c, struct gpu_res *r, int attach, int e, u32 status);
 
 static void
 ctx_release(struct gpu_dev *g, struct gpu_ctx *c)
@@ -1076,6 +1104,16 @@ ctx_release(struct gpu_dev *g, struct gpu_ctx *c)
                 job_err(g, vj, VGPU_RESP_ERR_UNSPEC);
         }
     }
+    if (c->attach_job != NULL) {
+        struct gpu_job *j = c->attach_job;
+
+        c->attach_job = NULL;
+        g->pending_attaches--;
+        if (__atomic_load_n(&g->stopping, __ATOMIC_ACQUIRE))
+            job_put(g, j);
+        else
+            job_err(g, j, VGPU_RESP_ERR_UNSPEC);
+    }
     c->rewait_rings = 0;
     if (c->dq_head != NULL) {                   /* jobs that waited for it: handled again, they find a lost context and fail like any other job of one */
         if (__atomic_load_n(&g->stopping, __ATOMIC_ACQUIRE)) {
@@ -1083,6 +1121,7 @@ ctx_release(struct gpu_dev *g, struct gpu_ctx *c)
 
             while ((dj = c->dq_head) != NULL) {
                 c->dq_head = dj->next;
+                g->parked_lifetimes -= lifetime_job(dj);
                 job_put(g, dj);
             }
             c->dq_tail = NULL;
@@ -1171,7 +1210,7 @@ ctx_free(struct gpu_dev *g, struct gpu_ctx *c)
         if (!__atomic_load_n(&g->stopping, __ATOMIC_ACQUIRE) && c->capset_id != GPU_CAPSET_ID && c->c.fd >= 0) {
             /* the context is destroyed by the guest: its connection's queued UNREFs have run and the server dropped the connection's references before the guest can reuse an id (virgl_unref_barrier skips contexts that are gone) */
             watch_pause(g, c);
-            if (c->c.status_pending && c->c.settle != NULL)
+            if (c->c.settle != NULL)
                 (void)c->c.settle(g, &c->c);
             if (c->state == GC_LIVE && c->c.fd >= 0) {
                 vt_close_wait(g, &c->c, GPU_CTX_CLOSE_WAIT_MS);
@@ -1646,30 +1685,31 @@ u32 gpu_zc_cache_max = LKL_GPU_ZC_CACHE_MAX;
 u32 gpu_virgl_gate_ms = GPU_VIRGL_GATE_MS;
 static int virgl_status_apply(struct gpu_dev *g, struct gpu_ctx *c, u32 status);
 
-/* The connection's SUBMIT_STATUS reply is pending / no longer pending (ctx_settle_status is the `settle` callback; the counter is the worker's deadline scan switch). */
+/* Register the single worker-owned continuation and its absolute deadline. */
 static int ctx_settle_status(struct gpu_dev *g, struct vt_conn *vc);
+static void vs_status_fail(struct gpu_dev *g, struct gpu_ctx *c, const char *phase, int err);
 static void
 vs_pending_set(struct gpu_dev *g, struct gpu_ctx *c)
 {
-    if (!c->c.status_pending)
-        __atomic_add_fetch(&g->vs_pending, 1, __ATOMIC_ACQ_REL);
-    c->c.status_pending = 1;
+    __atomic_add_fetch(&g->vs_pending, 1, __ATOMIC_ACQ_REL);
+    if (g->vs_deadline_ms == 0 || c->c.fixed.deadline_ms < g->vs_deadline_ms)
+        g->vs_deadline_ms = c->c.fixed.deadline_ms;
     c->c.settle = ctx_settle_status;
 }
 
 static void
 vs_pending_clear(struct gpu_dev *g, struct gpu_ctx *c)
 {
-    if (c->c.status_pending)
-        __atomic_sub_fetch(&g->vs_pending, 1, __ATOMIC_ACQ_REL);
-    c->c.status_pending = 0;
+    if (c->c.settle != NULL && __atomic_sub_fetch(&g->vs_pending, 1, __ATOMIC_ACQ_REL) == 0)
+        g->vs_deadline_ms = 0;
     c->c.settle = NULL;
+    c->c.fixed.len = 0;
 }
 typedef char gpu_vsub_seg_size_check[(sizeof(((struct gpu_vsub *)0)->seg_small) == DEV_VIRTIO_REQ_MAX_BUFS * sizeof(struct dev_iovec)) ? 1 : -1];
 
 static int virgl_submit_run(struct gpu_dev *g, struct gpu_ctx *c);
 
-/* The jobs that arrived for a context while its status was pending go back to the FRONT of the inbox, in their arrival order, ahead of anything newer. */
+/* Replay in guest order even if two context replies arrive in reverse order. */
 static void
 ctx_replay_deferred(struct gpu_dev *g, struct gpu_ctx *c)
 {
@@ -1678,11 +1718,31 @@ ctx_replay_deferred(struct gpu_dev *g, struct gpu_ctx *c)
     if (h == NULL)
         return;
     c->dq_head = c->dq_tail = NULL;
+    if (g->parked_lifetimes != 0)
+        for (const struct gpu_job *j = h; j != NULL; j = j->next)
+            g->parked_lifetimes -= lifetime_job(j);
     lkl_host_hlock_lock(g->lock);
-    t->next = g->in_head;
-    g->in_head = h;
-    if (g->in_tail == NULL)
-        g->in_tail = t;
+    if (g->in_head == NULL || t->order < g->in_head->order) {
+        t->next = g->in_head;
+        g->in_head = h;
+        if (g->in_tail == NULL)
+            g->in_tail = t;
+    } else {
+        struct gpu_job **at = &g->in_head;
+
+        while (h != NULL) {
+            struct gpu_job *n = h->next;
+
+            while (*at != NULL && (*at)->order < h->order)
+                at = &(*at)->next;
+            if (*at == NULL)
+                g->in_tail = h;
+            h->next = *at;
+            *at = h;
+            at = &h->next;
+            h = n;
+        }
+    }
     lkl_host_hlock_unlock(g->lock);
     gpu_kick(g);
 }
@@ -1690,7 +1750,7 @@ ctx_replay_deferred(struct gpu_dev *g, struct gpu_ctx *c)
 /* The queue that holds an earlier job of context `id` (a parked job waits in its own context's queue or in a PEER's: handle_job), NULL when none of its jobs is parked.  Only a queue whose owner still has a status
  * pending counts: that status is what replays it. */
 static struct gpu_ctx *
-ctx_parked_queue(struct gpu_dev *g, u32 id)
+ctx_parked_queue(struct gpu_dev *g, const struct gpu_job *j)
 {
     u32 i;
 
@@ -1698,13 +1758,35 @@ ctx_parked_queue(struct gpu_dev *g, u32 id)
         struct gpu_ctx *q = &g->ctx[i];
         struct gpu_job *dj;
 
-        if (q->state != GC_LIVE || !q->c.status_pending)
+        if (q->state != GC_LIVE || !vt_fixed_active(&q->c))
             continue;
-        for (dj = q->dq_head; dj != NULL; dj = dj->next)
-            if (dj->hdr.ctx_id == id)
+        for (dj = q->dq_head; dj != NULL && dj->order < j->order; dj = dj->next)
+            if (dj->hdr.ctx_id == j->hdr.ctx_id)
                 return q;
     }
     return NULL;
+}
+
+static void
+ctx_park_job(struct gpu_dev *g, struct gpu_ctx *q, struct gpu_job *j)
+{
+    j->deferred = 1;
+    g->parked_lifetimes += lifetime_job(j);
+    if (q->dq_tail == NULL || q->dq_tail->order < j->order) {
+        j->next = NULL;
+        if (q->dq_tail != NULL)
+            q->dq_tail->next = j;
+        else
+            q->dq_head = j;
+        q->dq_tail = j;
+    } else {
+        struct gpu_job **at = &q->dq_head;
+
+        while ((*at)->order < j->order)
+            at = &(*at)->next;
+        j->next = *at;
+        *at = j;
+    }
 }
 
 /* The tail of a SUBMIT_3D once its stream is on the wire and its (optional) status answered: `e` is the result of the stream (0, an errno, GPU_VIRGL_SUBMIT_REJECTED).  The job and everything it needs are in c->vs. */
@@ -1794,13 +1876,8 @@ submit_finish_inner(struct gpu_dev *g, struct gpu_ctx *c, int e)
 }
 
 static void
-submit_finish(struct gpu_dev *g, struct gpu_ctx *c, int e)
+ctx_reply_resumed(struct gpu_dev *g, struct gpu_ctx *c)
 {
-    const int was_fenced = c->vs.fenced != 0 && c->vs.ring == 0;
-
-    submit_finish_inner(g, c, e);
-    if (was_fenced)
-        gpu_sc_fence_done(g);                       /* a flush that waited for this stream while its status was pending: the fence is in the ring now (or the stream failed): look again */
     if (c->state == GC_LIVE && c->rewait_rings != 0) {   /* doorbells that fired while the status was pending: their next SYNC_WAIT goes out now */
         u64 m = c->rewait_rings;
         u32 ri;
@@ -1824,40 +1901,64 @@ submit_finish(struct gpu_dev *g, struct gpu_ctx *c, int e)
     ctx_replay_deferred(g, c);                      /* the jobs that waited for this status go first, in order */
 }
 
-/* The status of the pending virgl stream arrived (the socket is readable) or a sender needs the connection (`block`): read it, apply it and go on with the stream.  The stream may pend again: asynchronously the
- * socket watch is re-armed and the worker returns to its loop, blocking every following status is read in place.  The job completes in submit_finish. */
+static void
+submit_finish(struct gpu_dev *g, struct gpu_ctx *c, int e)
+{
+    const int was_fenced = c->vs.fenced != 0 && c->vs.ring == 0;
+
+    submit_finish_inner(g, c, e);
+    if (was_fenced)
+        gpu_sc_fence_done(g);
+    ctx_reply_resumed(g, c);
+}
+
+/* Resume the fixed wire transaction, then release its guest continuation.
+ * A legacy synchronous operation on this same socket can drain it in place. */
 static int
 vs_status_step(struct gpu_dev *g, struct gpu_ctx *c, int block)
 {
-    struct gpu_vsub *vs = &c->vs;
-
     for (;;) {
         u32 status = 0;
         int e;
 
-        if (!c->c.status_pending || vs->job == NULL)
+        if (!vt_fixed_active(&c->c))
             return 0;
-        vs_pending_clear(g, c);
         watch_pause(g, c);
-        e = vt_virgl_status_recv(g, &c->c, &status);
-        if (e == 0)
-            e = virgl_status_apply(g, c, status);
+        e = vt_fixed_step(g, &c->c, block, &status);
+        if (e != 0) {
+            if (e == GB_EAGAIN)
+                e = watch_arm(g, c);
+            if (e != 0)
+                vs_status_fail(g, c, "event/fixed-progress", e);
+            return e;
+        }
+        vs_pending_clear(g, c);
+        if (c->attach_job != NULL) {
+            struct gpu_job *j = c->attach_job;
+            struct gpu_res *r = res_find(g, c->attach_id);
+
+            c->attach_job = NULL;
+            g->pending_attaches--;
+            if (r != NULL && (r->vseq != c->attach_vseq || r->ctx_gen != g->virgl_anchor_gen))
+                r = NULL;
+            virgl_attach_finish(g, j, c, r, 1, e, status);
+            ctx_reply_resumed(g, c);
+            return c->state == GC_LIVE ? 0 : GB_ECONNRESET;
+        }
+        e = virgl_status_apply(g, c, status);
         if (e == 0)
             e = virgl_submit_run(g, c);             /* the rest of the stream: it may send more and pend again */
         if (e == GPU_VIRGL_SUBMIT_PENDING) {
             GPU_AS_NOTE(g, pend_again);
 #if LKL_TARGET_GPU_PIPE
-            vs->pp_sent = gpu_now_ns();
+            c->vs.pp_sent = gpu_now_ns();
 #endif
-            vs->deadline_ms = vt_status_deadline(g, &c->c);
             if (block)
                 continue;
-            if (watch_arm(g, c) != 0) {
-                VT_TRACE_FAIL(&c->c, "event/status-watch", GB_EINVAL);
-                vs_pending_clear(g, c);
-                submit_finish(g, c, GB_EINVAL);
-            }
-            return 0;
+            e = watch_arm(g, c);
+            if (e != 0)
+                vs_status_fail(g, c, "event/fixed-watch", e);
+            return e;
         }
         GPU_AS_NOTE(g, completed);
         submit_finish(g, c, e);
@@ -1865,72 +1966,156 @@ vs_status_step(struct gpu_dev *g, struct gpu_ctx *c, int block)
     }
 }
 
-/* Every pending status is read now (blocking, in context order): the lifetime-ending jobs wait for the streams that may still be executing. */
-static void
-vs_settle_all(struct gpu_dev *g)
+static int
+lifetime_job(const struct gpu_job *j)
 {
-    u32 i;
-
-    for (i = 0; i < GPU_CTX_TABLE; i++) {
-        struct gpu_ctx *c = &g->ctx[i];
-
-        if (c->state == GC_LIVE && c->c.status_pending) {
-            GPU_AS_NOTE(g, drained);
-            (void)vs_status_step(g, c, 1);
-        }
+    switch (j->hdr.type) {
+    case VGPU_CMD_DETACH_BACKING:
+    case VGPU_CMD_ATTACH_BACKING:
+    case VGPU_CMD_RESOURCE_UNREF:
+    case VGPU_CMD_CTX_DETACH_RESOURCE:
+    case VGPU_CMD_RESOURCE_UNMAP_BLOB:
+        return 1;
+    default:
+        return 0;
     }
 }
 
-static struct gpu_res *res_find(struct gpu_dev *g, u32 id);
-static struct gpu_ctx *ctx_find(struct gpu_dev *g, u32 id);
-
-/* The settle of a lifetime-ending job (docs/PS5_GPU_LANES.md): only the pending streams that can read what it ends.  CTX_DETACH_RESOURCE(X, R) ends X's use of R: X's stream only.  UNREF / DETACH_BACKING / ATTACH_BACKING /
- * UNMAP_BLOB of R end R for everybody: the contexts that import R, its owner, and every context whose deferred queue holds a job that is not a plain SUBMIT_3D (an attach / detach / transfer that may name R is parked
- * there and must run first: the arrival order the blanket settle gave).  A context that is not any of these cannot reference R in a stream (it never imported it), so its status stays pending and its parked jobs stay
- * parked.  An unknown resource or context: the blanket settle. */
-static void
-vs_settle_for(struct gpu_dev *g, const struct gpu_job *j)
+/* Explicit resource IDs; a VirGL submit can reference any of its imports. */
+static u32
+job_resource(const struct gpu_job *j)
 {
-    u32 rid = 0, i;
-    struct gpu_res *r = NULL;
-    struct gpu_ctx *x = NULL;
+    u32 id, off = sizeof(j->hdr);
 
-    if (!gpu_settle_targeted) {
-        vs_settle_all(g);
-        return;
+    switch (j->hdr.type) {
+    case VGPU_CMD_SET_SCANOUT:
+    case VGPU_CMD_SET_SCANOUT_BLOB:
+        off = __builtin_offsetof(struct vgpu_set_scanout, resource_id);
+        break;
+    case VGPU_CMD_RESOURCE_FLUSH:
+        off = __builtin_offsetof(struct vgpu_res_flush, resource_id);
+        break;
+    case VGPU_CMD_TRANSFER_TO_HOST_2D:
+        off = __builtin_offsetof(struct vgpu_xfer_2d, resource_id);
+        break;
+    case VGPU_CMD_TRANSFER_TO_HOST_3D:
+    case VGPU_CMD_TRANSFER_FROM_HOST_3D:
+        off = __builtin_offsetof(struct vgpu_xfer_3d, resource_id);
+        break;
+    case VGPU_CMD_RESOURCE_CREATE_2D:
+    case VGPU_CMD_RESOURCE_CREATE_3D:
+    case VGPU_CMD_RESOURCE_CREATE_BLOB:
+    case VGPU_CMD_RESOURCE_MAP_BLOB:
+    case VGPU_CMD_RESOURCE_UNMAP_BLOB:
+    case VGPU_CMD_RESOURCE_UNREF:
+    case VGPU_CMD_ATTACH_BACKING:
+    case VGPU_CMD_DETACH_BACKING:
+    case VGPU_CMD_CTX_ATTACH_RESOURCE:
+    case VGPU_CMD_CTX_DETACH_RESOURCE:
+        break;
+    default:
+        return 0;
     }
-    if (j->hdr.type == VGPU_CMD_CTX_DETACH_RESOURCE) {
-        x = ctx_find(g, j->hdr.ctx_id);
-        if (x == NULL || x->state != GC_LIVE) {
-            vs_settle_all(g);
-            return;
-        }
-    } else if (jr(j, sizeof(j->hdr), &rid, 4) < 4 || (r = res_find(g, rid)) == NULL) {
-        vs_settle_all(g);
-        return;
-    }
-    for (i = 0; i < GPU_CTX_TABLE; i++) {
-        struct gpu_ctx *c = &g->ctx[i];
-        int need = 0;
+    return jr(j, off, &id, sizeof(id)) == sizeof(id) ? id : 0;
+}
 
-        if (c->state != GC_LIVE || !c->c.status_pending)
+/* A lifetime change must follow earlier uses of that resource, including an
+ * attach parked before its submit. Leave the worker free for other resources. */
+static struct gpu_ctx *
+lifetime_dependency(struct gpu_dev *g, const struct gpu_job *j)
+{
+    u32 rid = job_resource(j);
+    struct gpu_res *r = rid != 0 ? res_find(g, rid) : NULL;
+    struct gpu_ctx *x = j->hdr.type == VGPU_CMD_CTX_DETACH_RESOURCE ? ctx_find(g, j->hdr.ctx_id) : NULL;
+    int all = !gpu_settle_targeted || (j->hdr.type == VGPU_CMD_CTX_DETACH_RESOURCE ? x == NULL : r == NULL);
+    u32 i;
+
+    for (i = 0; i < GPU_CTX_TABLE; ++i) {
+        struct gpu_ctx *q = &g->ctx[i];
+        const struct gpu_job *dj;
+
+        if (q->state != GC_LIVE || !vt_fixed_active(&q->c))
             continue;
-        if (x != NULL) {
-            need = c == x;
-        } else {
-            struct gpu_job *dj;
+        if (q->vs.job != NULL && q->vs.job->order < j->order &&
+            (all || (x != NULL ? q == x : res_has_import(r, i) || (r->kind == GRK_BLOB && r->ctx_slot == i))))
+            return q;
+        if (q->attach_job != NULL && q->attach_job->order < j->order &&
+            (all || (x != NULL ? q == x : rid == q->attach_id)))
+            return q;
+        for (dj = q->dq_head; dj != NULL && dj->order < j->order; dj = dj->next) {
+            const struct gpu_ctx *writer;
 
-            need = res_has_import(r, i) || (r->kind == GRK_BLOB && r->ctx_slot == i);       /* ctx_slot is only meaningful for a blob (its creating context) */
-            for (dj = c->dq_head; !need && dj != NULL; dj = dj->next)
-                need = dj->hdr.type != VGPU_CMD_SUBMIT_3D;
+            if (all || (x != NULL && dj->hdr.ctx_id == x->id))
+                return q;
+            if (x != NULL)
+                continue;
+            if (job_resource(dj) == rid)
+                return q;
+            if (dj->hdr.type == VGPU_CMD_SUBMIT_3D &&
+                (writer = ctx_find(g, dj->hdr.ctx_id)) != NULL &&
+                res_has_import(r, ctx_slot(g, writer)))
+                return q;
         }
-        if (need) {
-            GPU_AS_NOTE(g, drained);
-            (void)vs_status_step(g, c, 1);
-        } else {
-            GPU_AS_NOTE(g, settle_skipped);
+        GPU_AS_NOTE(g, settle_skipped);
+    }
+    return NULL;
+}
+
+/* A newer job may not overtake a parked lifetime change on a resource it
+ * names or may use. Replay checks the dependency again in original order. */
+static struct gpu_ctx *
+parked_lifetime_dependency(struct gpu_dev *g, const struct gpu_job *j)
+{
+    u32 rid = job_resource(j), i;
+    struct gpu_ctx *user = j->hdr.type == VGPU_CMD_SUBMIT_3D ? ctx_find(g, j->hdr.ctx_id) : NULL;
+
+    if (rid == 0 && user == NULL)
+        return NULL;
+    for (i = 0; i < GPU_CTX_TABLE; ++i) {
+        struct gpu_ctx *q = &g->ctx[i];
+        const struct gpu_job *dj;
+
+        if (!vt_fixed_active(&q->c))
+            continue;
+        for (dj = q->dq_head; dj != NULL && dj->order < j->order; dj = dj->next) {
+            struct gpu_res *r;
+            u32 barrier;
+
+            if (!lifetime_job(dj) || (barrier = job_resource(dj)) == 0)
+                continue;
+            if (rid == barrier || (user != NULL && (r = res_find(g, barrier)) != NULL &&
+                                   res_has_import(r, ctx_slot(g, user))))
+                return q;
         }
     }
+    return NULL;
+}
+
+/* An import isn't visible to share[] until it succeeds. A submit already
+ * parked behind that import still precedes a later peer using it. */
+static struct gpu_ctx *
+pending_import_writer(struct gpu_dev *g, const struct gpu_job *j, struct gpu_ctx *c)
+{
+    u32 rid = job_resource(j), slot = ctx_slot(g, c);
+
+    if (rid == 0 && j->hdr.type != VGPU_CMD_SUBMIT_3D)
+        return NULL;
+    for (u32 i = 0; i < GPU_CTX_TABLE; i++) {
+        struct gpu_ctx *q = &g->ctx[i];
+        const struct gpu_job *d;
+        struct gpu_res *r;
+
+        if (q->attach_job == NULL || q->attach_job->order >= j->order ||
+            (rid != 0 && rid != q->attach_id))
+            continue;
+        r = res_find(g, q->attach_id);
+        if (r == NULL || !res_has_import(r, slot))
+            continue;
+        for (d = q->dq_head; d != NULL && d->order < j->order; d = d->next)
+            if (d->hdr.ctx_id == q->id && d->hdr.type == VGPU_CMD_SUBMIT_3D)
+                return q;
+    }
+    return NULL;
 }
 
 /* vt_conn.settle: a command is about to be sent on a connection whose status reply is pending (every job of this context is deferred, so this is the safety net: an exotic path, a resource owner's socket). */
@@ -1948,15 +2133,20 @@ static void
 vs_status_fail(struct gpu_dev *g, struct gpu_ctx *c, const char *phase, int err)
 {
     (void)phase;
+    if (err == GB_EINVAL)                           /* a watcher/transport error is not a malformed guest stream */
+        err = GB_EPROTO;
     VT_TRACE_FAIL(&c->c, phase, err);
     vs_pending_clear(g, c);
     GPU_AS_NOTE(g, failed);
     watch_pause(g, c);
     if (err == GB_ETIMEDOUT)
         GST_ADD(g, io_timeouts, 1);
-    else if (err != GB_ECANCELED)
+    else if (err != GB_ECANCELED && c->attach_job != NULL)
         GPU_IO_ERR(g);
-    submit_finish(g, c, err);
+    if (c->attach_job != NULL)
+        ctx_lose(g, c);
+    else
+        submit_finish(g, c, err);
 }
 
 static void
@@ -2000,12 +2190,9 @@ do_submit(struct gpu_dev *g, struct gpu_job *j)
         job_err(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
         return;
     }
-    if (c->c.status_pending) {                      /* cannot happen (the dispatcher defers the jobs of a pending context): never overwrite the held submit, finish it first */
-        (void)vs_status_step(g, c, 1);
-        if (c->state != GC_LIVE) {
-            job_err(g, j, VGPU_RESP_ERR_UNSPEC);
-            return;
-        }
+    if (vt_fixed_active(&c->c)) {
+        ctx_park_job(g, c, j);
+        return;
     }
     vs = &c->vs;
     dev_memset(vs, 0, sizeof(*vs));
@@ -2139,17 +2326,14 @@ do_submit(struct gpu_dev *g, struct gpu_job *j)
         } else {
             e = virgl_submit_run(g, c);
             if (e == GPU_VIRGL_SUBMIT_PENDING) {
-                /* The query is on the wire, its reply is not read: the worker goes back to its loop; the socket becoming readable completes the submit (handle_event), the step bound is checked by vs_deadline_scan. */
+                /* The reactor owns the ordered query through its complete reply. */
                 GPU_AS_NOTE(g, started);
 #if LKL_TARGET_GPU_PIPE
                 vs->pp_sent = gpu_now_ns();
 #endif
-                vs->deadline_ms = vt_status_deadline(g, &c->c);
-                if (watch_arm(g, c) != 0) {
-                    VT_TRACE_FAIL(&c->c, "event/status-watch", GB_EINVAL);
-                    vs_pending_clear(g, c);
-                    submit_finish(g, c, GB_EINVAL);
-                }
+                e = watch_arm(g, c);
+                if (e != 0)
+                    vs_status_fail(g, c, "event/fixed-watch", e);
                 return;
             }
         }
@@ -2157,21 +2341,31 @@ do_submit(struct gpu_dev *g, struct gpu_job *j)
     submit_finish(g, c, e);
 }
 
-/* The pending statuses of the contexts older than their step bound fail their contexts (the legacy blocking wait had the same bound); called from the worker's loop, free when nothing is pending. */
+/* Use the earliest absolute deadline for the worker sleep. Recompute it
+ * only when due; clearing a transaction may leave one extra early wake. */
 static void
 vs_deadline_scan(struct gpu_dev *g)
 {
     u32 i;
     u64 now;
 
-    if (__atomic_load_n(&g->vs_pending, __ATOMIC_ACQUIRE) == 0)
+    if (g->vs_deadline_ms == 0)
         return;
     now = gpu_now_ms();
+    if (now < g->vs_deadline_ms)
+        return;
+    g->vs_deadline_ms = 0;
     for (i = 0; i < GPU_CTX_TABLE; i++) {
         struct gpu_ctx *c = &g->ctx[i];
+        u64 deadline;
 
-        if (c->state == GC_LIVE && c->c.status_pending && c->vs.job != NULL && now >= c->vs.deadline_ms)
-            vs_status_fail(g, c, "event/status-timeout", GB_ETIMEDOUT);
+        if (c->state != GC_LIVE || !vt_fixed_active(&c->c))
+            continue;
+        deadline = c->c.fixed.deadline_ms;
+        if (now >= deadline)
+            vs_status_fail(g, c, "event/fixed-timeout", GB_ETIMEDOUT);
+        else if (g->vs_deadline_ms == 0 || deadline < g->vs_deadline_ms)
+            g->vs_deadline_ms = deadline;
     }
 }
 
@@ -2738,11 +2932,9 @@ gpu_ft_cmd(u32 type, lkl_u64 t0)
     }
 }
 
-/* A RESOURCE_FLUSH has no context, so the async-status deferral never held it, yet the guest's flip does not wait for the frame's render fences (virtgpu_plane.c prepare_fb fences only dumb BOs): the device must show
- * the frame only after EVERY stream that preceded the flush in the control queue ran.  The flush's writer snapshot (dev_gpu_scanout.c) sees what is in a ring or in flight; a stream parked in a queue because
- * its context (or a context it shares a resource with) still owes a status has no sequence yet and is invisible to it.  So a flush of resource R that some importing context c of R still has a stream owed for
- * (c's status pending, a non-empty queue of c, or a status pending at a context c shares with) is parked at the END of that queue, behind the writer's jobs; it is handled again when the status is done (and
- * parked again if another stream went out meanwhile), and then finds only fences in the rings, which the snapshot covers.  Returns the context whose queue takes the flush, or NULL. */
+/* The fence snapshot sees work already handed to the renderer, not the
+ * deferred FIFO. A peer that shares only a different resource is not a writer
+ * unless its FIFO actually contains earlier work writing this scanout. */
 static struct gpu_ctx *
 flush_hold_ctx(struct gpu_dev *g, struct gpu_job *j)
 {
@@ -2756,22 +2948,37 @@ flush_hold_ctx(struct gpu_dev *g, struct gpu_job *j)
     if (r == NULL || (r->kind != GRK_3D && r->kind != GRK_2D))
         return NULL;
     for (slot = 0; slot < GPU_CTX_TABLE; slot++) {
-        struct gpu_ctx *c = &g->ctx[slot];
-        u32 w;
+        struct gpu_ctx *q = &g->ctx[slot];
+        struct gpu_job *dj;
+        u64 attaching[GPU_CTX_TABLE / 64u] = {0};
 
-        if (c->state != GC_LIVE || c->capset_id == GPU_CAPSET_ID || !res_has_import(r, slot))
+        if (q->state != GC_LIVE || !vt_fixed_active(&q->c))
             continue;
-        if (c->c.status_pending || c->dq_head != NULL)
-            return c;
-        for (w = 0; w < GPU_CTX_TABLE / 64u; w++) {
-            u64 m = c->share[w];
+        if (q->vs.job != NULL && res_has_import(r, slot))
+            return q;
+        if (q->attach_job != NULL && q->attach_job->order < j->order && q->attach_id == r->id)
+            attaching[slot / 64u] |= 1ull << (slot % 64u);
+        for (dj = q->dq_head; dj != NULL && dj->order < j->order; dj = dj->next) {
+            struct gpu_ctx *c;
+            u32 rid, s;
 
-            while (m != 0) {
-                struct gpu_ctx *peer = &g->ctx[w * 64u + (u32)__builtin_ctzll(m)];
-
-                m &= m - 1;
-                if (peer->state == GC_LIVE && peer->c.status_pending)
-                    return peer;
+            if (dj->hdr.type == VGPU_CMD_TRANSFER_TO_HOST_3D) {
+                if (jr(dj, __builtin_offsetof(struct vgpu_xfer_3d, resource_id), &rid, sizeof(rid)) == sizeof(rid) &&
+                    rid == r->id)
+                    return q;
+                continue;
+            }
+            if (dj->hdr.type != VGPU_CMD_SUBMIT_3D && dj->hdr.type != VGPU_CMD_CTX_ATTACH_RESOURCE)
+                continue;
+            c = ctx_find(g, dj->hdr.ctx_id);
+            if (c == NULL || c->state != GC_LIVE || c->capset_id == GPU_CAPSET_ID)
+                continue;
+            s = ctx_slot(g, c);
+            if (dj->hdr.type == VGPU_CMD_SUBMIT_3D) {
+                if (res_has_import(r, s) || (attaching[s / 64u] & (1ull << (s % 64u))) != 0)
+                    return q;
+            } else if (jr(dj, sizeof(dj->hdr), &rid, sizeof(rid)) == sizeof(rid) && rid == r->id) {
+                attaching[s / 64u] |= 1ull << (s % 64u);   /* an earlier parked attach can make this stream an importer */
             }
         }
     }
@@ -2867,46 +3074,31 @@ recheck:
             return;
         }
     }
-    if (__atomic_load_n(&g->vs_pending, __ATOMIC_ACQUIRE) != 0 &&
-        (j->hdr.type == VGPU_CMD_DETACH_BACKING || j->hdr.type == VGPU_CMD_ATTACH_BACKING || j->hdr.type == VGPU_CMD_RESOURCE_UNREF ||
-         j->hdr.type == VGPU_CMD_CTX_DETACH_RESOURCE || j->hdr.type == VGPU_CMD_RESOURCE_UNMAP_BLOB)) {
-        /* These end (or replace) what a stream that is still executing may be reading or writing: the guest pages behind a resource, the resource itself, a blob window.  The control queue is in order, so they are
-         * not answered before every pending stream has executed (the legacy behaviour of the blocking status wait): all pending statuses are settled first. */
-        struct gpu_job *h0;
+    if (g->parked_lifetimes != 0) {
+        struct gpu_ctx *q = parked_lifetime_dependency(g, j);
 
-        lkl_host_hlock_lock(g->lock);
-        h0 = g->in_head;
-        lkl_host_hlock_unlock(g->lock);
-        vs_settle_for(g, j);
-        lkl_host_hlock_lock(g->lock);
-        if (g->in_head != h0) {
-            /* settling replayed older deferred jobs of some context to the front of the inbox: they arrived BEFORE this one, so they run first (a stream that names the resource must not meet its unref) */
-            struct gpu_job *pj = g->in_head;
-
-            j->deferred = 1;
-            while (pj->next != h0)
-                pj = pj->next;                      /* the replayed chain ends where the old inbox began */
-            pj->next = j;
-            j->next = h0;
-            if (h0 == NULL)
-                g->in_tail = j;
-            lkl_host_hlock_unlock(g->lock);
+        if (q != NULL) {
+            if (j->hdr.type == VGPU_CMD_RESOURCE_FLUSH)
+                sc_flush_enter_tl0(g, j);
+            ctx_park_job(g, q, j);
             return;
         }
-        lkl_host_hlock_unlock(g->lock);
+    }
+    if (lifetime_job(j) && __atomic_load_n(&g->vs_pending, __ATOMIC_ACQUIRE) != 0) {
+        struct gpu_ctx *q = lifetime_dependency(g, j);
+
+        if (q != NULL) {
+            ctx_park_job(g, q, j);
+            GPU_AS_NOTE(g, drained);
+            return;
+        }
     }
     if (__atomic_load_n(&g->vs_pending, __ATOMIC_ACQUIRE) != 0 && j->hdr.type == VGPU_CMD_RESOURCE_FLUSH && j->hdr.ctx_id == 0) {
         struct gpu_ctx *hc = flush_hold_ctx(g, j);
 
         if (hc != NULL) {
             sc_flush_enter_tl0(g, j);
-            j->deferred = 1;
-            j->next = NULL;
-            if (hc->dq_tail != NULL)
-                hc->dq_tail->next = j;
-            else
-                hc->dq_head = j;
-            hc->dq_tail = j;
+            ctx_park_job(g, hc, j);
             GPU_AS_NOTE(g, flush_deferred);
             return;
         }
@@ -2918,31 +3110,24 @@ recheck:
             /* A context's jobs run in the guest's order (R26: `Illegal resource 424`).  An earlier job of this context that is still parked (in its own queue or in a PEER's) must run first, and jobs of one context can
              * be parked in DIFFERENT queues (the peer search takes the first pending peer; a replayed job parks again behind whichever peer is pending then), which replay in the order the statuses complete, not the
              * order the jobs arrived (the attach of a resource ran after the stream that names it).  So: a job of a context that has parked jobs goes behind them, in the queue that holds them. */
-            struct gpu_ctx *fq = ctx_parked_queue(g, j->hdr.ctx_id);
+            struct gpu_ctx *fq = ctx_parked_queue(g, j);
 
             if (fq != NULL) {
-                j->deferred = 1;
-                j->next = NULL;
-                if (fq->dq_tail != NULL)
-                    fq->dq_tail->next = j;
-                else
-                    fq->dq_head = j;
-                fq->dq_tail = j;
+                ctx_park_job(g, fq, j);
                 GPU_AS_NOTE(g, fifo_followed);
                 GPU_RT('F', j->hdr.ctx_id, j->hdr.type & 0xffu, fq->id);     /* behind the same context's parked jobs */
                 return;
             }
+            if (g->pending_attaches != 0 && (fq = pending_import_writer(g, j, pc)) != NULL) {
+                ctx_park_job(g, fq, j);
+                GPU_AS_NOTE(g, peer_deferred);
+                return;
+            }
         }
-        if (pc != NULL && pc->state == GC_LIVE && pc->c.status_pending) {
+        if (pc != NULL && pc->state == GC_LIVE && vt_fixed_active(&pc->c)) {
             /* This context's connection still owes the reply of its last submit: whatever this job sends would be answered behind it.  It waits in the context's queue (arrival order) and the worker goes on with the
              * other contexts' jobs, the scanout and the events; vs_status_step replays it when the status is done. */
-            j->deferred = 1;
-            j->next = NULL;
-            if (pc->dq_tail != NULL)
-                pc->dq_tail->next = j;
-            else
-                pc->dq_head = j;
-            pc->dq_tail = j;
+            ctx_park_job(g, pc, j);
             GPU_AS_NOTE(g, deferred);
             GPU_RT('p', j->hdr.ctx_id, j->hdr.type & 0xffu, pc->id);        /* parked in its own context's queue */
             return;
@@ -2962,15 +3147,9 @@ recheck:
                     s = w * 64u + (u32)__builtin_ctzll(m);
                     m &= m - 1;
                     peer = &g->ctx[s];
-                    if (peer->state != GC_LIVE || !peer->c.status_pending)
+                    if (peer->state != GC_LIVE || !vt_fixed_active(&peer->c))
                         continue;
-                    j->deferred = 1;
-                    j->next = NULL;
-                    if (peer->dq_tail != NULL)
-                        peer->dq_tail->next = j;
-                    else
-                        peer->dq_head = j;
-                    peer->dq_tail = j;
+                    ctx_park_job(g, peer, j);
                     GPU_AS_NOTE(g, peer_deferred);
                     GPU_RT('q', j->hdr.ctx_id, j->hdr.type & 0xffu, peer->id);     /* parked in a PEER's queue */
                     return;
@@ -3082,7 +3261,7 @@ handle_event(struct gpu_dev *g, const struct gpu_evt *ev)
                            0
 #endif
         );
-        if (r->head != NULL && c->c.status_pending) {
+        if (r->head != NULL && vt_fixed_active(&c->c)) {
             c->rewait_rings |= 1ull << ring;        /* the next SYNC_WAIT is a transaction: it goes out when the pending status is done (submit_finish) */
             return;
         }
@@ -3102,16 +3281,17 @@ handle_event(struct gpu_dev *g, const struct gpu_evt *ev)
         return;
     }
     if (kind == GPU_CK_SOCK) {
-        if (!c->watch_armed || c->watch_gen != gen) {
+        int op = c->watch_armed;
+
+        if (op == 0 || c->watch_gen != gen) {
             GST_ADD(g, stale_events, 1);
             return;
         }
         c->watch_armed = 0;                         /* one-shot: consumed */
-        if (c->c.status_pending) {
-            /* not an unsolicited byte: the reply of the SUBMIT_STATUS the last submit is waiting for (or the server's EOF after it) */
-            if ((broken || eof) && ev->data <= 0) {
+        if (vt_fixed_active(&c->c)) {
+            if (broken || (eof && (op == LKL_KQ_ADD_WRITE_ONESHOT || ev->data <= 0))) {
                 GST_ADD(g, socket_eof, 1);
-                vs_status_fail(g, c, "event/status-EOF", GB_ECONNRESET);
+                vs_status_fail(g, c, "event/fixed-EOF", GB_ECONNRESET);
                 return;
             }
             (void)vs_status_step(g, c, 0);
@@ -3408,6 +3588,7 @@ gpu_worker(void *arg)
 {
     struct gpu_dev *g = arg;
     struct lkl_mw_w mw = LKL_MW_W(LKL_MW_SITE("gpu.worker"));
+    u32 event_burst = 0;
 
     __atomic_store_n(&g->worker_td, dev_curthread(), __ATOMIC_RELEASE);
     for (;;) {
@@ -3450,7 +3631,8 @@ gpu_worker(void *arg)
             }
             GPIPE_BUSY(GPW_RB, sc_readback_done(g));     /* async GET completion commits only on this worker */
             GPIPE_BUSY(GPW_TICK, sc_tick(g));
-            if (evq_pop(g, &ev)) {
+            if (event_burst < 8 && evq_pop(g, &ev)) {
+                event_burst++;
                 lkl_mw_found(&mw, &g->kick);
                 {
                     lkl_u64 ft0 = lkl_ft_tsc();
@@ -3462,18 +3644,26 @@ gpu_worker(void *arg)
             }
             j = inbox_pop(g);
             if (j != NULL) {
+                event_burst = 0;
                 lkl_mw_found(&mw, &g->kick);
                 GPIPE_POP(g);
                 GPIPE_BUSY(GPW_JOB, handle_job(g, j));
                 continue;
             }
+            if (event_burst == 8) {
+                event_burst = 0;
+                continue;                          /* give the remaining events another turn */
+            }
+            event_burst = 0;
         }
         {
             u64 dl = sc_deadline_ms(g);
             u32 ms = GPU_IDLE_MS;
 
-            if ((__atomic_load_n(&g->vs_pending, __ATOMIC_ACQUIRE) != 0 || g->hold_head != NULL) && ms > 250u)
-                ms = 250u;                          /* a pending status has a step bound: look at it often enough */
+            if (g->hold_head != NULL)
+                ms = 250u;                          /* check unresolved in-place mappings */
+            if (g->vs_deadline_ms != 0 && (dl == 0 || g->vs_deadline_ms < dl) && !lkl_host_is_dead())
+                dl = g->vs_deadline_ms;
 
             if (dl != 0) {                          /* the presenter's frame timer */
                 u64 now = gpu_now_ms();
@@ -3525,6 +3715,7 @@ gpu_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
     j->rx_ns = gpu_now_ns();
 #endif
     lkl_host_hlock_lock(g->lock);
+    j->order = ++g->next_order;
     if (g->in_tail != NULL)
         g->in_tail->next = j;
     else

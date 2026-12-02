@@ -607,8 +607,13 @@ native_kq_op(void *tdp, int op, int kqfd, int fd, void *udata, struct lkl_kq_eve
 		return (kq);
 	case LKL_KQ_ADD_READ_ONESHOT:
 		return (kq_change(td, kqfd, (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_ONESHOT, 0, udata));
+	case LKL_KQ_ADD_WRITE_ONESHOT:
+		return (kq_change(td, kqfd, (uintptr_t)fd, EVFILT_WRITE, EV_ADD | EV_ONESHOT, 0, udata));
 	case LKL_KQ_DEL:
 		error = kq_change(td, kqfd, (uintptr_t)fd, EVFILT_READ, EV_DELETE, 0, NULL);
+		return (error == -ENOENT ? 0 : error);
+	case LKL_KQ_DEL_WRITE:
+		error = kq_change(td, kqfd, (uintptr_t)fd, EVFILT_WRITE, EV_DELETE, 0, NULL);
 		return (error == -ENOENT ? 0 : error);
 	case LKL_KQ_WAIT:
 		if (ready == NULL || nready <= 0)

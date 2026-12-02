@@ -82,6 +82,7 @@ extern void lkl_cpu_sample_configure(unsigned long text_lo, unsigned long text_h
 extern int lkl_cpu_get(void);
 extern char __core_text_start[] LKL_HIDDEN, __core_code_end[] LKL_HIDDEN;        /* blob-ps5.lds: the code range */
 extern void ps5_ft_stats_line(void);       /* ps5_ft_stats.c: the function timers (strong: a build that drops the file must fail to link, not silently print nothing) */
+extern void dev_blk_profile_line(void);    /* dev_blk.c: per-disk write/dispatch/host-call aggregates, FT profiling group */
 extern void ps5_mw_stats_line(void);       /* ps5_mw_stats.c: the missed-wake table (same) */
 
 #define WINDOW_NS     60000000000ull
@@ -1104,6 +1105,8 @@ void ps5_prof_dump(void)
     dump_perf();
     if (LKL_TARGET_PROF_FT)
         ps5_ft_stats_line();
+    if (LKL_TARGET_PROF_FT)
+        dev_blk_profile_line();
     if (LKL_TARGET_PROF_MW)
         ps5_mw_stats_line();
 }

@@ -31,6 +31,7 @@ enum { MB_NONE = 0,
        MB_BLOB_REFUSE_INVAL,                     /* reply [0, EINVAL] without fd (virgl and Venus wire); connection stays live */
        MB_RENDERER_REJECT,                       /* a well-framed virgl submit has a vrend decode error */
        MB_DELAY,                                 /* `cmd` is answered 300 ms late (the connection stays live) */
+       MB_FRAGMENT,                              /* split a fixed reply inside both header and body */
        MB_STALL                                  /* after `cmd` was read the server reads NOTHING more (unlike MB_HANG, which drains the socket) until the client closes: the client's next big send blocks */
 };
 
@@ -212,6 +213,17 @@ static void srv_reply(struct srv_conn *c, u32 cmd, const void *data, u32 words)
     if (srv_mb(MB_SHORT_THEN_CLOSE, (int)cmd)) {
         srv_send_all(c->fd, h, 5);
         shutdown(c->fd, SHUT_RDWR);
+        return;
+    }
+    if (srv_mb(MB_FRAGMENT, (int)cmd)) {
+        if (words != 1)
+            abort();
+        srv_send_all(c->fd, h, 5);
+        usleep(25000);
+        srv_send_all(c->fd, (const u8 *)h + 5, 3);
+        srv_send_all(c->fd, data, 2);
+        usleep(25000);
+        srv_send_all(c->fd, (const u8 *)data + 2, 2);
         return;
     }
     srv_send_all(c->fd, h, sizeof(h));
@@ -532,7 +544,10 @@ static void *srv_conn_main(void *arg)
                         wire[1] = 0x10b;         /* garbled reply opcode */
                     else if (fault == 2)
                         wire[0] = 0;             /* short reply: zero payload words */
-                    srv_send_all(c->fd, wire, fault == 2 ? 8 : sizeof(wire));
+                    if (fault)
+                        srv_send_all(c->fd, wire, fault == 2 ? 8 : sizeof(wire));
+                    else
+                        srv_reply(c, cmd, &wire[2], 1);
                 }
                 break;
             }

@@ -25,6 +25,10 @@
 #include "ps5_ram_selftest.h"
 #include "window.h"
 #include "lkl_core_abi.h"
+#include "lkl_keep.h"
+
+struct lkl_keep lkl_keep;                         /* lifecycle visible to the real RAMMAP QUERY */
+
 int lkl_target_ram_ctl(void *td, struct lkl_ctl_ram_args *a);
 int lkl_target_rammap_ctl(void *td, struct lkl_ctl_rammap_args *a);
 int lkl_target_ram_quiesce(void);
@@ -1667,18 +1671,8 @@ static unsigned long long don_total;
         CHECK(e == (err) && st.last_refusal == (why_) && st.total == don_total && nn == st.nruns); \
     } while (0)
 
-static void test_donation(void)
+static void bind_donation_model(void)
 {
-    struct mvm *vm = new_vm();
-    struct spmap *pm = &vm->pmap;
-    struct ps5_ram_extent x[PS5_RAM_MAX_EXTENTS + 1];
-    struct ps5_ram_stats st;
-    const struct ps5_ram_run *runs;
-    unsigned n, i;
-    unsigned long long total = 0, v;
-    int e;
-
-    bind_arena(vm);
     /* the fake kernel image: domain 0 owns [0x10000000, 0x20000000) and [0x30000000, 0x31000000); domain 8 [0x44b600000, 0x44f600000); domain 3 is not valid */
     if (!fake_text)
         fake_text = calloc(1, 0x3b00000);
@@ -1693,6 +1687,21 @@ static void test_donation(void)
     *(unsigned long long *)(fake_text + 0x3579a10ull + 3 * 0x8c0) = DON_PA;                 /* invalid domain 3 (valid word 0): must not count */
     *(unsigned long long *)(fake_text + 0x3579a10ull + 3 * 0x8c0 + 8) = DON_PA + (1ull << 30);
     ps5_ram_bind((unsigned long long)(unsigned long)fake_text), ps5_ptpool_bind((unsigned long long)(unsigned long)fake_text);
+}
+
+static void test_donation(void)
+{
+    struct mvm *vm = new_vm();
+    struct spmap *pm = &vm->pmap;
+    struct ps5_ram_extent x[PS5_RAM_MAX_EXTENTS + 1];
+    struct ps5_ram_stats st;
+    const struct ps5_ram_run *runs;
+    unsigned n, i;
+    unsigned long long total = 0, v;
+    int e;
+
+    bind_arena(vm);
+    bind_donation_model();
     CHECK(ps5_ram_kernel_owns(0x10000000ull, 16384) && ps5_ram_kernel_owns(0x1fffc000ull, 16384) && !ps5_ram_kernel_owns(0x20000000ull, 16384));
     CHECK(ps5_ram_kernel_owns(0x30000000ull, 4096) && ps5_ram_kernel_owns(0x44b600000ull, 16384) && !ps5_ram_kernel_owns(DON_PA, 1ull << 30));
     CHECK(ps5_ram_kernel_owns(0x0fff0000ull, 0x20000ull));                                  /* overlaps the start of a range */
@@ -2410,9 +2419,14 @@ static void test_rammap_quiesce(void)
     CHECK(lkl_target_rammap_ctl(&td, &a) == 1);                       /* not armed: EPERM */
     a.cmd = LKL_RAMMAP_QUIESCE_ARM;
     CHECK(lkl_target_rammap_ctl(&td, &a) == 0 && (a.quiesce & LKL_RAMMAP_Q_ARMED) && a.nmaps == 1);
+    /* An orderly Linux poweroff makes the core DEAD before gpud sees its
+     * socket EOF or quiesce request. The observer must still see live RAM. */
+    lkl_st32(&lkl_keep.state, LKL_STATE_DEAD);
+    lkl_st32(&lkl_keep.dev_up, 0);
     CHECK(lkl_target_ram_quiesce() == 16);                             /* HALT: a mapping is live -> EBUSY, REQUESTED */
     a.cmd = LKL_RAMMAP_QUERY;
-    CHECK(lkl_target_rammap_ctl(&td, &a) == 0 && (a.quiesce & LKL_RAMMAP_Q_REQUESTED) && (a.quiesce & LKL_RAMMAP_Q_ARMED));
+    CHECK(lkl_target_rammap_ctl(&td, &a) == 0 && a.nmaps == 1 && a.mapped_bytes == 0x8000 &&
+          (a.quiesce & LKL_RAMMAP_Q_REQUESTED) && (a.quiesce & LKL_RAMMAP_Q_ARMED));
     a.cmd = LKL_RAMMAP_QUIESCE_DONE;
     CHECK(lkl_target_rammap_ctl(&td, &a) == 16);                      /* DONE while a mapping lives: refused */
     CHECK(lkl_target_ram_quiesce() == 16);
@@ -2450,6 +2464,12 @@ static void test_rammap_quiesce(void)
     a.cmd = LKL_RAMMAP_QUERY;
     CHECK(lkl_target_rammap_ctl(&td, &a) == 0 && a.nmaps == 0 && a.quiesce == 0);
     CHECK(lkl_target_ram_quiesce() == 0);
+    lkl_st32(&lkl_keep.state, LKL_STATE_BOOTING);   /* incomplete reservation is still not advertised */
+    CHECK(lkl_target_rammap_ctl(&td, &a) == LKL_ENXIO);
+    lkl_st32(&lkl_keep.dev_up, 1);
+    CHECK(lkl_target_rammap_ctl(&td, &a) == 0 && a.nmaps == 0);
+    lkl_st32(&lkl_keep.state, 0);
+    lkl_st32(&lkl_keep.dev_up, 0);
     CHECK(VIOLATIONS() == 0);
     free_vm(vm);
 }
@@ -3612,6 +3632,52 @@ static void test_dmem_pool(void)
     ps5_dmem_totals(&bytes, &pools, &slots);
     CHECK(pools == 0);
 
+    /* Independent BOs do not consume the eight legacy pool slots. Export in
+     * reverse PA order and free out of order. */
+    {
+        unsigned long long bo[9];
+        const unsigned long long va = DON_VA + (96ull << 20);
+        const unsigned long long phys = DON_PA + (512ull << 20);
+
+        a = (struct lkl_ctl_dmempool_args){ .size = sizeof(a), .cmd = LKL_DMEMPOOL_QUERY_BO };
+        CHECK(lkl_target_dmempool_ctl(&td, &a) == 0 && a.npools == 0 && a.pool_bytes == 0);
+        a.cmd = LKL_DMEMPOOL_EXPORT_BO;
+        a.len = 2 * 16384;
+        for (i = 0; i < 9; i++) {
+            a.va = va + (8 - i) * 2 * 16384;
+            donor_4k(pm, a.va, phys + (8 - i) * 2 * 16384, 2, F_PLAIN);
+            CHECK(lkl_target_dmempool_ctl(&td, &a) == 0 && a.handle != 0 && a.nruns == 1 && a.npools == i + 1);
+            bo[i] = a.handle;
+            CHECK(lkl_target_dmem_pool_ref(bo[i], 0, a.len) == 0);
+            CHECK(lkl_target_dmem_pool_pa(bo[i], 32767, &pa) == 0 && pa == phys + (8 - i) * 32768 + 32767);
+        }
+        CHECK(lkl_target_dmem_pool_ref(bo[0], 16384, 16384) == 22);
+        CHECK(lkl_target_dmem_pool_ref(bo[0], 0, 16384) == 22);
+        CHECK(ps5_dmem_release(proc, bo[4]) == 16);
+        a.cmd = LKL_DMEMPOOL_QUERY_BO;
+        CHECK(lkl_target_dmempool_ctl(&td, &a) == 0 && a.npools == 9 && a.nslots == 9 && a.pool_bytes == 9 * 32768);
+
+        a.cmd = LKL_DMEMPOOL_EXPORT_BO;
+        a.va = va;
+        CHECK(lkl_target_dmempool_ctl(&td, &a) == 17 && !a.handle);
+        CHECK(ps5_dmem_export(pm, proc, va, 32768, &h, &nruns) == 17 && !h);
+        a.va = va + (1 << 20);
+        donor_4k(pm, a.va, phys + (1 << 20), 1, F_PLAIN);
+        donor_4k(pm, a.va + 16384, phys + (2 << 20), 1, F_PLAIN);
+        CHECK(lkl_target_dmempool_ctl(&td, &a) == 27 && !a.handle);
+
+        lkl_target_dmem_pool_unref(bo[4]);
+        CHECK(ps5_dmem_release(proc, bo[4]) == 0);
+        a.va = va + 4 * 32768;
+        CHECK(lkl_target_dmempool_ctl(&td, &a) == 0 && a.handle != bo[4] && a.npools == 9 && a.nslots == 8);
+        CHECK(lkl_target_dmem_pool_pa(bo[4], 0, &pa) == 2);
+        h = a.handle;
+        ps5_dmem_drop_all();
+        CHECK(lkl_target_dmem_pool_pa(h, 0, &pa) == 2 && lkl_target_dmem_pool_pa(bo[0], 0, &pa) == 2);
+        a.cmd = LKL_DMEMPOOL_QUERY_BO;
+        CHECK(lkl_target_dmempool_ctl(&td, &a) == 0 && !a.npools && !a.nslots && !a.pool_bytes);
+    }
+
     /* the ctl entry: in the caller's own pmap through the vmspace, the QUERY counters, RELEASE, refusal reporting */
     memset(&a, 0, sizeof(a));
     a.size = sizeof(a);
@@ -4342,7 +4408,7 @@ static void dmap_backing_init(void)
     }
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     struct lkl_host_cfg cfg = { 0, 0, 0, 0 };
     pthread_t wd;
@@ -4372,6 +4438,16 @@ int main(void)
         lkl_ram_frame[i].page = &descs[i / 4];
     }
     bind_model();
+    if (argc == 2 && strcmp(argv[1], "--dmem") == 0) {
+        bind_donation_model();
+        test_dmem_pool();
+        CHECK(VIOLATIONS() == 0);
+        goto finish;
+    }
+    if (argc == 2 && strcmp(argv[1], "--rammap-quiesce") == 0) {
+        test_rammap_quiesce();
+        goto finish;
+    }
 
     test_encoders();
     test_register();
@@ -4417,6 +4493,7 @@ int main(void)
     CHECK(VIOLATIONS() == 0);
 
     test_host_mem_dmap();
+finish:
     lkl_host_mem_release();
     CHECK(lkl_host_fini() == 0);
     rc = g_fail ? 1 : 0;

@@ -292,12 +292,21 @@ _Static_assert(sizeof(struct vgpu_hdr) == 24 && sizeof(struct vgpu_ctx_create) =
 #define GB_SO_RCVBUF     0x1002
 #define GB_SO_SNDTIMEO   0x1005
 #define GB_SO_RCVTIMEO   0x1006
+#define GB_MSG_DONTWAIT 0x00000080
 #define GB_MSG_NOSIGNAL  0x00020000
 #define GB_SCM_RIGHTS    1
 
 struct gpu_dev;
 
 /* ---- one vtest connection ------------------------------------------------------------------------------------------------------------------------ */
+/* One ordered fixed-reply transaction per connection. Its continuation owns
+ * the guest job and retains the expected context/resource generations. */
+struct vt_fixed {
+    u64 deadline_ms;
+    u32 tx[3], rx[3];                /* header plus at most one payload word */
+    u8 len, sent, received;          /* byte cursors; len == 0 means idle */
+};
+
 struct vt_conn {
     int fd;                         /* socket, in the kproc table; -1 = none */
     void *fp, *so;                  /* fget() reference and the socket behind it */
@@ -307,9 +316,8 @@ struct vt_conn {
     u64 probe_deadline_ms;           /* absolute capset 1/2 BOOT probe cutoff; zero on normal connections */
     int long_wait;                  /* set once CONTEXT_INIT went out: from then on a step waits up to gpu_long_wait_ms (not cfg.io_timeout_ms) while the connection is alive */
     int submit_status_supported;    /* opt-in 0x109: probed once after handshake on a virgl connection */
-    int status_pending;             /* a SUBMIT_STATUS query is on the wire and its reply NOT read yet (docs/PS5_GPU_ASYNC_STATUS.md): the next command that is sent on this connection first calls `settle` */
-    int status_sending;             /* the async sender itself is sending the query (no settle) */
-    int (*settle)(struct gpu_dev *g, struct vt_conn *c);     /* reads the pending reply and completes the submit that waits for it; 0 or a FreeBSD errno */
+    struct vt_fixed fixed;
+    int (*settle)(struct gpu_dev *g, struct vt_conn *c);     /* legacy synchronous caller: finish the ordered transaction before touching its wire */
 #if LKL_TARGET_GPU_CTX_TRACE
     u32 trace_cmd;                  /* current vtest opcode, including direct-send commands */
     int trace_error;                /* first transport/protocol failure on this transaction */
@@ -318,6 +326,8 @@ struct vt_conn {
     u32 tx_cmds, stall_logged;      /* vtest messages sent; stall lines printed for this connection (`gpu vtest stall`) */
 #endif
 };
+static inline int vt_fixed_active(const struct vt_conn *c) { return c->fixed.len != 0; }
+static inline int vt_fixed_writing(const struct vt_conn *c) { return c->fixed.sent < c->fixed.len; }
 #if LKL_TARGET_GPU_CTX_TRACE
 #define VT_TRACE_CMD(c, op) do { (c)->trace_cmd = (op); (c)->trace_error = 0; (c)->trace_phase = NULL; (c)->tx_cmds++; } while (0)
 #define VT_TRACE_FAIL(c, phase, err) do { if ((c)->trace_error == 0) { (c)->trace_error = (err); (c)->trace_phase = (phase); } } while (0)
@@ -390,8 +400,9 @@ int  vt_virgl_stage_push(struct gpu_dev *g, struct vt_conn *c, const struct gpu_
 int  vt_virgl_stage_pull(struct gpu_dev *g, struct vt_conn *c, u32 id, u64 off, void *data, u32 bytes, u32 *status);
 int  vt_virgl_stage_release(struct gpu_dev *g, struct vt_conn *c, u32 id, u64 off, u32 bytes, u32 *status);
 int  vt_virgl_submit_status(struct gpu_dev *g, struct vt_conn *c, u32 *status);
-int  vt_virgl_status_send(struct gpu_dev *g, struct vt_conn *c);                 /* the query only: the reply is read later by vt_virgl_status_recv */
-int  vt_virgl_status_recv(struct gpu_dev *g, struct vt_conn *c, u32 *status);
+int  vt_fixed_start(struct gpu_dev *g, struct vt_conn *c, u32 op, const u32 *arg);
+int  vt_fixed_send_step(struct gpu_dev *g, struct vt_conn *c, int block);
+int  vt_fixed_step(struct gpu_dev *g, struct vt_conn *c, int block, u32 *status);
 void vt_fd_close(struct gpu_dev *g, int fd);                                /* kern_close on the worker thread */
 
 /* ---- device state ------------------------------------------------------------------------------------------------------------------------------- */
@@ -447,6 +458,7 @@ struct gpu_evt {
 /* One virtio request being handled: from the inbox until its response is written (a fenced SUBMIT_3D lives in its ring until the doorbell). */
 struct gpu_job {
     struct gpu_job *next;           /* inbox / free list / ring FIFO */
+    u64 order;                      /* control queue order across deferred FIFOs */
     struct dev_vreq *req;
     struct vgpu_hdr hdr;            /* the request header (zero when it was too short to read) */
     struct dev_iovec *iov;          /* the whole chain in order: req->buf when it fits, else a heap copy (heap != 0) */
@@ -556,7 +568,6 @@ struct gpu_vsub {
     u32 pos, sent_bytes;
     u32 skip_bytes;                 /* VSR_AFTER_SKIP: the bytes of the skipped transfer command the `sent` cursor still has to step over */
     u32 resume;                     /* VSR_*: where the stream goes on after the pending status */
-    u64 deadline_ms;                /* the pending status gives up at this time (gpu_now_ms) */
 #if LKL_TARGET_GPU_PIPE
     u64 pp_sent;                    /* LKL_GPU_PIPE: gpu_now_ns() when the stream's last send went out and its status became pending (0 = none) */
 #endif
@@ -575,10 +586,12 @@ struct gpu_ctx {
     u32 renderer_status_failures;   /* consecutive nonzero 0x109 replies; reset by a good submit */
     u32 renderer_error_replies;     /* rate-limit quarantine logs, not the guest error replies */
     int renderer_error;             /* vrend's sticky in_error: no more streams until CTX_DESTROY */
-    int watch_armed;
+    int watch_armed;                 /* zero, LKL_KQ_ADD_READ_ONESHOT, or LKL_KQ_ADD_WRITE_ONESHOT */
     u32 watch_gen;
     int unref_unsynced;             /* a one-way UNREF (resource freed / handle detached) was sent on this connection and its server thread has not been proven to have run it: a CREATE_GLOBAL of a reused id on the anchor is a different connection and may overtake it (EEXIST), see virgl_unref_barrier */
     struct gpu_vsub vs;             /* the virgl SUBMIT_3D whose status is pending (vs.job != NULL), see above */
+    struct gpu_job *attach_job;      /* outstanding RESOURCE_ATTACH_GLOBAL reply */
+    u32 attach_id, attach_vseq;
     struct gpu_job *dq_head, *dq_tail;  /* jobs of this context that arrived while its status was pending, in arrival order (and, behind them, the jobs of contexts that SHARE a resource with it: see `share`) */
     u64 share[GPU_CTX_TABLE / 64u];     /* the context slots that have imported a resource this context has imported too (symmetric, kept until either context is released): a job of one of them must not run before this context's pending stream executed */
     u64 rewait_rings;               /* rings whose next SYNC_WAIT was due while the status was pending (their doorbell fired) */
@@ -742,14 +755,19 @@ struct gpu_dev {
     u32 evq_dropped;                /* events that did not fit the queue (cannot happen by construction) */
     u32 cookie_seq;                 /* worker-only: generation source of the cookies */
     struct gpu_job *in_head, *in_tail, *free_jobs, *jobs;
+    u64 next_order;                 /* assigned under lock at enqueue */
     int inplace_orphan;             /* the anchor was lost while in-place resources existed: their DETACH/UNREF are held while RAMMAP windows are live (docs/PS5_ZERO_STAGING_BACKING.md) */
     struct gpu_job *hold_head, *hold_tail;  /* the held jobs, arrival order */
     u32 hold_logged;
     u32 lane_skips;                 /* worker only: cursor requests served in a row before the head job (GPU_LANE_MAX_SKIP) */
-    u32 vs_pending;                 /* contexts whose virgl SUBMIT_STATUS reply is pending (the worker's deadline scan and idle cap) */
+    u32 vs_pending;                 /* contexts with pending VirGL replies (worker deadline scan and idle cap) */
+    u64 vs_deadline_ms;              /* earliest pending fixed transaction deadline; removal can leave an earlier wake */
+    int no_write_watch;              /* old loader/adapter rejected the additive write-watch opcode */
     struct gpu_evt *evq;
     u32 evq_head, evq_tail, evq_cap;    /* indices count up; entries = tail - head */
     /* worker-only state from here on */
+    u32 parked_lifetimes;           /* lifetime barriers currently in context FIFOs */
+    u32 pending_attaches;           /* worker-owned count of outstanding attach replies */
     u8 capset[GPU_CAPSET_MAX];
     u32 capset_len;                 /* 0 = not read yet (atomic: the stats reader looks at it) */
     struct gpu_ctx ctx[GPU_CTX_TABLE];
@@ -812,7 +830,6 @@ extern struct gpu_ss_counters gpu_ss;
 struct gpu_as_counters { lkl_u64 started, completed, pend_again, drained, deferred, failed, peer_deferred, flush_deferred, settle_skipped, cursor_first, coalesced, coalesce_batches, fence_legacy, fence_ringinfo, fence_inv, fifo_followed, cursor_in_wait; };
 extern struct gpu_as_counters gpu_as;
 #define GPU_AS_NOTE(g, f) ((void)(g), __atomic_add_fetch(&gpu_as.f, 1, __ATOMIC_RELAXED))
-u64  vt_status_deadline(struct gpu_dev *g, const struct vt_conn *c);     /* the step bound of this connection from now (long wait after CONTEXT_INIT) */
 #define GSS_GET(f)    __atomic_load_n(&gpu_ss.f, __ATOMIC_RELAXED)
 #define GST_ADD(g, f, n) ((void)(g), __atomic_add_fetch(&gpu_st.f, (n), __ATOMIC_RELAXED))
 #define GST_SUB(g, f, n) ((void)(g), __atomic_sub_fetch(&gpu_st.f, (n), __ATOMIC_RELAXED))

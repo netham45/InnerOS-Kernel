@@ -79,12 +79,6 @@ vt_deadline(struct gpu_dev *g, const struct vt_conn *c)
         c->probe_deadline_ms : deadline;
 }
 
-u64
-vt_status_deadline(struct gpu_dev *g, const struct vt_conn *c)
-{
-    return vt_deadline(g, c);
-}
-
 /* ---- descriptors ------------------------------------------------------------------------------------------------------------------------------- */
 
 void
@@ -180,7 +174,7 @@ vt_stall_note(struct gpu_dev *g, struct vt_conn *c, u64 start_ms, u32 *stage)
     c->stall_logged++;
     nm = vt_conn_name(g, c, &id);
     lkl_printf("ps5: gpu vtest stall conn=%s id=%u fd=%d waited_ms=%llu op=0x%x tx_cmds=%u tx_bytes=%llu rx_bytes=%llu pending=%d\n", nm, id, c->fd, (unsigned long long)waited, c->trace_cmd,
-               c->tx_cmds, (unsigned long long)c->tx_bytes, (unsigned long long)c->rx_bytes, c->status_pending);
+               c->tx_cmds, (unsigned long long)c->tx_bytes, (unsigned long long)c->rx_bytes, vt_fixed_active(c));
 }
 
 /* At close: the anchor, and any connection that stalled, say what they sent and read in total. */
@@ -201,38 +195,45 @@ vt_close_note(struct gpu_dev *g, struct vt_conn *c)
 #define VT_RX_ADD(c, n) ((void)0)
 #endif
 
+/* One send system call; kernel sendit sets retval for a partial success. */
+static int
+vt_send_some(struct vt_conn *c, const void *buf, u32 len, u32 *sent, int flags)
+{
+    struct fb_iovec iov = { .base = (void *)buf, .len = len };
+    struct fb_msghdr mh = { .iov = &iov, .iovlen = 1 };
+    void *td = dev_curthread();
+    int e = DK(kern_sendit)(td, c->fd, &mh, GB_MSG_NOSIGNAL | flags, NULL, (int)KB->k_UIO_SYSSPACE);
+    long n;
+
+    if (e != 0)
+        return e;
+    n = td_rv0(td);
+    if (n <= 0 || (u64)n > len)
+        return GB_EPIPE;
+    *sent = (u32)n;
+    VT_TX_ADD(c, n);
+    return 0;
+}
+
 static int
 vt_send_io(struct gpu_dev *g, struct vt_conn *c, const void *buf, u64 len)
 {
-    void *td = dev_curthread();
-    const u8 *p = buf;
     u64 deadline = vt_deadline(g, c);
+    const u8 *p = buf;
 
     while (len != 0) {
-        struct fb_iovec iov;
-        struct fb_msghdr mh;
+        u32 n;
         int e;
 
         if (c->probe_deadline_ms && vt_now_ms() >= c->probe_deadline_ms) {
             VT_TRACE_FAIL(c, "send/probe-timeout", GB_ETIMEDOUT);
             return vt_expired(g, c->probe_deadline_ms);
         }
-        iov.base = (void *)p;
-        iov.len = len > VT_IOV_CHUNK ? VT_IOV_CHUNK : (unsigned long)len;
-        dev_memset(&mh, 0, sizeof(mh));
-        mh.iov = &iov;
-        mh.iovlen = 1;
-        e = DK(kern_sendit)(td, c->fd, &mh, GB_MSG_NOSIGNAL, NULL, (int)KB->k_UIO_SYSSPACE);
+        e = vt_send_some(c, p, len > VT_IOV_CHUNK ? VT_IOV_CHUNK : (u32)len, &n, 0);
         if (e == 0) {
-            long n = td_rv0(td);
-
-            if (n <= 0) {
-                VT_TRACE_FAIL(c, "send/peer-closed", GB_EPIPE);
-                return GB_EPIPE;
-            }
             p += n;
             len -= (u64)n;
-            VT_TX_ADD(c, n);
+            /* Legacy sends keep the existing sliding progress deadline. */
             deadline = vt_deadline(g, c);
             continue;
         }
@@ -258,7 +259,7 @@ vt_send(struct gpu_dev *g, struct vt_conn *c, const void *buf, u64 len)
     lkl_u64 ft0 = lkl_ft_tsc();
     int e;
 
-    if (c->status_pending && !c->status_sending && c->settle != NULL) {
+    if (c->settle != NULL) {
         e = c->settle(g, c);                /* a SUBMIT_STATUS reply is still due: replies come in command order, so it is read (and its submit completed) before anything else is sent */
         if (e != 0)
             return e;
@@ -270,14 +271,14 @@ vt_send(struct gpu_dev *g, struct vt_conn *c, const void *buf, u64 len)
 }
 
 /* One soreceive of at most `want` bytes (blocking up to a slice).  0 with *got > 0, GB_EAGAIN on a slice timeout, GB_ECONNRESET on EOF, or the error. */
-int
-vt_recv_some(struct gpu_dev *g, struct vt_conn *c, void *buf, u32 want, u32 *got)
+static int
+vt_recv_some_flags(struct gpu_dev *g, struct vt_conn *c, void *buf, u32 want, u32 *got, int flags)
 {
     void *td = dev_curthread();
     u8 uiob[160] __attribute__((aligned(8)));
     struct fb_iovec iov;
     void *control = NULL;
-    int flags = 0, e;
+    int e;
     long resid;
 
     iov.base = buf;
@@ -312,6 +313,12 @@ vt_recv_some(struct gpu_dev *g, struct vt_conn *c, void *buf, u32 want, u32 *got
         return GB_ECONNRESET;                           /* EOF: the server closed its end */
     }
     return 0;
+}
+
+int
+vt_recv_some(struct gpu_dev *g, struct vt_conn *c, void *buf, u32 want, u32 *got)
+{
+    return vt_recv_some_flags(g, c, buf, want, got, 0);
 }
 
 static int
@@ -418,8 +425,7 @@ vt_close(struct gpu_dev *g, struct vt_conn *c)
     }
     c->so = NULL;
     c->violation = 0;
-    c->status_pending = 0;
-    c->status_sending = 0;
+    c->fixed.len = 0;
     c->settle = NULL;
 }
 
@@ -1304,35 +1310,95 @@ vt_virgl_stage_release(struct gpu_dev *g, struct vt_conn *c, u32 id,
  * decode failure without turning a valid renderer errno into socket loss.
  * Return the positive errno AND expose it via status, distinguishing that
  * result from a transport failure which can have the same errno. */
-/* The asynchronous form: send the query now (the caller marks the connection pending) and read the reply later with vt_virgl_status_recv.  0 or a FreeBSD errno of the send. */
+/* Fixed transactions take one nonblocking syscall per phase and event. A
+ * short send/receive yields to the reactor and its one-shot level watch.
+ * Legacy adapters may drain the TX phase with the same cursor and deadline. */
 int
-vt_virgl_status_send(struct gpu_dev *g, struct vt_conn *c)
+vt_fixed_send_step(struct gpu_dev *g, struct vt_conn *c, int block)
 {
-    int e;
+    struct vt_fixed *x = &c->fixed;
 
-    if (!c->submit_status_supported)
-        return GB_EINVAL;
-    c->status_sending = 1;
-    e = vt_send_cmd(g, c, VT_CMD_SUBMIT_STATUS, NULL, 0);
-    c->status_sending = 0;
-    return e;
-}
+    while (x->sent < x->len) {
+        u32 n;
+        int e;
 
-/* The reply of vt_virgl_status_send: 0 with *status (a renderer errno or 0), or a transport / protocol error (*status = 0). */
-int
-vt_virgl_status_recv(struct gpu_dev *g, struct vt_conn *c, u32 *status)
-{
-    int e;
-
-    *status = 0;
-    e = vt_virgl_status(g, c, VT_CMD_SUBMIT_STATUS, status);
-    if (e != 0)
-        return e;
-    if (*status > 4095u) {
-        *status = 0;
-        return GB_EPROTO;
+        if (gpu_should_abort(g))
+            return GB_ECANCELED;
+        if (vt_now_ms() >= x->deadline_ms)
+            return GB_ETIMEDOUT;
+        e = vt_send_some(c, (const u8 *)x->tx + x->sent, x->len - x->sent, &n, block ? 0 : GB_MSG_DONTWAIT);
+        if (e == 0) {
+            x->sent += n;
+            if (x->sent == x->len)
+                return 0;
+        } else if (e != GB_EAGAIN && e != GB_EINTR && e != DEV_B_ERESTART) {
+            VT_TRACE_FAIL(c, "send/fixed", e);
+            return e;
+        }
+        if (!block)
+            return GB_EAGAIN;
     }
     return 0;
+}
+
+int
+vt_fixed_start(struct gpu_dev *g, struct vt_conn *c, u32 op, const u32 *arg)
+{
+    struct vt_fixed *x = &c->fixed;
+    int e;
+
+    if (vt_fixed_active(c))
+        return GB_EPROTO;
+    VT_TRACE_CMD(c, op);
+    x->tx[0] = arg != NULL;
+    x->tx[1] = op;
+    if (arg != NULL)
+        x->tx[2] = *arg;
+    x->len = (u8)((2u + x->tx[0]) * sizeof(u32));
+    x->sent = x->received = 0;
+    x->deadline_ms = vt_deadline(g, c);
+    e = vt_fixed_send_step(g, c, 0);
+    if (e != 0 && e != GB_EAGAIN) {
+        x->len = 0;
+        return e == GB_EINVAL ? GB_EPROTO : e;
+    }
+    return 0;
+}
+
+int
+vt_fixed_step(struct gpu_dev *g, struct vt_conn *c, int block, u32 *status)
+{
+    struct vt_fixed *x = &c->fixed;
+    int e = vt_fixed_send_step(g, c, block);
+
+    if (e != 0)
+        return e;
+    do {
+        u32 got;
+
+        if (gpu_should_abort(g))
+            return GB_ECANCELED;
+        if (vt_now_ms() >= x->deadline_ms)
+            return GB_ETIMEDOUT;
+        e = vt_recv_some_flags(g, c, (u8 *)x->rx + x->received,
+                               sizeof(x->rx) - x->received, &got, block ? 0 : GB_MSG_DONTWAIT);
+        if (c->violation || c->nfds != 0)
+            return GB_EPROTO;
+        if (e == 0) {
+            x->received += got;
+            if (x->received == sizeof(x->rx)) {
+                if (x->rx[0] != 1 || x->rx[1] != x->tx[1] || x->rx[2] > 4095u)
+                    return GB_EPROTO;
+                *status = x->rx[2];
+                return 0;
+            }
+        } else if (e != GB_EAGAIN && e != GB_EINTR && e != DEV_B_ERESTART) {
+            return e;
+        } else if (block) {
+            gpu_wait_service(g);
+        }
+    } while (block);
+    return GB_EAGAIN;
 }
 
 int
