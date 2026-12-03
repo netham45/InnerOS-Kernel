@@ -2,7 +2,7 @@
 """ps5_p3_return_host.py: the return-to-user / register-state audit of the core against retail 10.60 (docs/ps5_p3/return_path.md).
 
 1. builds and runs tests/ps5_p3_return_host.c: the REAL core/vec/vec_regs.c and core/proc/proc_start.c (proc_frame_init) over the 10.60 trapframe/pcb
-   layout of core/target/ps5/ps5_bound_table.h, against a model of Sony's return path (literal offsets);
+   layout derived from the golden firmware table, against a model of Sony's return path (literal offsets);
 2. re-derives every literal of that model from the kernel image (default ~/ps5_kernel/kernel_1060.bin; SKIP, exit 0, when the image or capstone is
    missing): the instructions of the common user return 0x2524d0-0x2526ed, the syscall exit 0x252b44-0x252c97, fork_trampoline 0x24fba0, cpu_fork's
    FULL_IRET / td_frame setup, the iretq fault fixup 0x42be54 and its CFI thunks;
@@ -19,7 +19,7 @@ args = [a for a in sys.argv[1:] if not a.startswith('--')]
 IMAGE = Path(args[0]) if args else Path.home() / 'ps5_kernel' / 'kernel_1060.bin'
 MUTATION = '--no-mutation' not in sys.argv
 
-INC = ['-I' + str(ROOT / d) for d in ('core/include', 'core/host', 'core/vec', 'core/mm', 'core/dev', 'core/proc', 'kernel/arch/lkl/include')]
+INC = ['-I' + str(ROOT / d) for d in ('tests', 'core/target/ps5', 'core/include', 'core/host', 'core/vec', 'core/mm', 'core/dev', 'core/proc', 'kernel/arch/lkl/include')]
 FLAGS = ['-std=gnu11', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-DLKL_VEC_TEST', '-DLKL_PROC_TEST', '-DLKL_CORE_TEST=1']
 failures = []
 
@@ -31,7 +31,8 @@ def check(cond, what):
 
 
 def build_run(out, defs=(), vec_regs=None, proc_start=None):
-    cmd = ['cc', *FLAGS, *defs, *INC, str(ROOT / 'tests/ps5_p3_return_host.c'), str(vec_regs or ROOT / 'core/vec/vec_regs.c'),
+    cmd = ['cc', *FLAGS, *defs, *INC, str(ROOT / 'tests/ps5_p3_return_host.c'), str(ROOT / 'core/target/ps5/ps5_fw.c'),
+           str(vec_regs or ROOT / 'core/vec/vec_regs.c'),
            str(proc_start or ROOT / 'core/proc/proc_start.c'), '-Wl,--unresolved-symbols=ignore-all', '-no-pie', '-o', str(out)]
     b = subprocess.run(cmd, capture_output=True, text=True)
     if b.returncode != 0:
@@ -130,6 +131,15 @@ def image_checks(path):
 
 def main():
     tmp = Path(tempfile.mkdtemp(prefix='ps5-p3-return-'))
+    golden = tmp / 'golden.bin'
+    generated = subprocess.run([sys.executable, str(ROOT / 'tools/ps5-fw-table-gen.py'),
+                                '--check', '--golden-table', str(golden)],
+                               capture_output=True, text=True)
+    if generated.returncode:
+        print(generated.stderr or generated.stdout)
+        shutil.rmtree(tmp, ignore_errors=True)
+        return generated.returncode
+    os.environ['PS5_FW_GOLDEN_TABLE'] = str(golden)
     try:
         rc, out = build_run(tmp / 'base')
         check(rc == 0, 'host test on the unmodified core: ' + (out if rc is None else out[-400:]))

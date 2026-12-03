@@ -1,0 +1,1160 @@
+{
+  "schema": 1,
+  "family": "proc_thread",
+  "helpers": [],
+  "recipes": [
+    {
+      "id": "helpers.allproc_try_slock",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "49 89 fe 48 8d 3d [rel32:target6] 31 d2 4c 89 f6 e8 [rel32:target13] 0f 1f 40 00 49 8b 46 18",
+          "take": "start"
+        },
+        {
+          "op": "add",
+          "n": "-0x28"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The masked interior sequence identifies all-process shared-lock acquisition body and its lock-state branch; relative calls and RIP displacements are masked, and func_start rules out a coincidental interior landing."
+    },
+    {
+      "id": "helpers.kthread_add",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "48 83 3d [rel32:target3@1] 00 0f 84 [rel32:target7] 49 89 fe 44 89 cf 48 89 d3 49 89 f5 e8 [rel32:target21]",
+          "take": "start"
+        },
+        {
+          "op": "add",
+          "n": "-0x28"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The masked interior sequence identifies kernel-thread creation body with thread allocation and proc0 fallback; relative calls and RIP displacements are masked, and func_start rules out a coincidental interior landing."
+    },
+    {
+      "id": "helpers.process_dtor_name",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "data"
+          },
+          "bytes": "70 72 6f 63 65 73 73 5f 64 74 6f 72 00",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        }
+      ],
+      "why": "The NUL-terminated process_dtor callback name identifies this static destructor-name string, not a data address."
+    },
+    {
+      "id": "helpers.thread_dtor_name",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "data"
+          },
+          "bytes": "74 68 72 65 61 64 5f 64 74 6f 72 00 55 6e 65 78 70 65 63 74 65 64 20 43 50 55 20 6d 6f 64 65",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        }
+      ],
+      "why": "The thread_dtor callback name followed by the adjacent Unexpected CPU mode diagnostic distinguishes the core thread-destructor string from two unrelated debugger copies."
+    },
+    {
+      "id": "kimports.cpu_copy_thread",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "e8 [rel32:target1] 49 8d b6 c0 01 00 00 41 83 a6 00 01 00 00 e3 49 89 b6 48 01 00 00 41 8b 87 78 04 00 00 8b 15 [rel32:target33] c1 e0 0e",
+          "take": "start"
+        },
+        {
+          "op": "add",
+          "n": "-0x26"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The masked interior sequence identifies copying the forked thread PCB and FPU save area; relative calls and RIP displacements are masked, and func_start rules out a coincidental interior landing."
+    },
+    {
+      "id": "kimports.cpu_fork_kthread_handler",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 48 8b 87 f8 03 00 00 48 89 70 18 48 8b 87 f8 03 00 00 48 89 50 30 5d",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The masked interior sequence identifies copying the PCB stack and return frame for a kernel-thread fork; relative calls and RIP displacements are masked, and func_start rules out a coincidental interior landing."
+    },
+    {
+      "id": "kimports.crfree",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "48 85 ff 74 [rel8:target4] e8 [rel32:target6] 48 8b 7b 30 48 85 ff 74 [rel8:target15] e8 [rel32:target17] 48 8b 7b 38 48 85 ff",
+          "take": "start"
+        },
+        {
+          "op": "add",
+          "n": "-0x29"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The masked interior sequence identifies releasing a credential after the reference count reaches zero; relative calls and RIP displacements are masked, and func_start rules out a coincidental interior landing."
+    },
+    {
+      "id": "kimports.crhold",
+      "deps": [
+        "kimports.thread_cow_get"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.thread_cow_get"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 72
+          },
+          "bytes": "48 8b be 40 01 00 00 48 89 f3 e8 [rel32:cred] 49 89 86 40 01 00 00",
+          "take": "cred"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "thread_cow_get reads the credential field and directly calls the refcount-acquiring crhold before storing its returned credential; this identifies the tiny shared-body function without a non-unique prologue."
+    },
+    {
+      "id": "kimports.endpoint_cred_set",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 48 8b 47 40 48 89 77 40 48 85 f6 74 [rel8:target16] ff 87 0c 02 00 00",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The masked interior sequence identifies swapping a process credential and releasing the old reference; relative calls and RIP displacements are masked, and func_start rules out a coincidental interior landing."
+    },
+    {
+      "id": "kimports.fpugetregs",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "4c 89 f7 e8 [rel32:target4] 8b 15 [rel32:target7] 48 89 df 48 89 c6 e8 [rel32:target15] 41 0f b7 9e 04 01 00 00",
+          "take": "start"
+        },
+        {
+          "op": "add",
+          "n": "-0x29"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The masked interior sequence identifies saving the live FPU state into the thread save area; relative calls and RIP displacements are masked, and func_start rules out a coincidental interior landing."
+    },
+    {
+      "id": "kimports.fpusetregs",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "0f 85 [rel32:target2] 41 f6 85 00 01 00 00 04 0f 85 [rel32:target13] 4d 85 e4 74 [rel8:target18] 83 3d [rel32:target21@1] 00 0f 84 [rel32:target25]",
+          "take": "start"
+        },
+        {
+          "op": "add",
+          "n": "-0x32"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The masked interior sequence identifies restoring FPU registers from a thread save area; relative calls and RIP displacements are masked, and func_start rules out a coincidental interior landing."
+    },
+    {
+      "id": "kimports.kproc_create",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "48 89 bd 60 ff ff ff 49 8b 45 00 48 89 45 d0 48 83 3d [rel32:target18@1] 00 0f 84 [rel32:target22] 4c 8d 7d 80 be 30 00 00 00",
+          "take": "start"
+        },
+        {
+          "op": "add",
+          "n": "-0x29"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "text"
+              },
+              "bytes": "48 89 bd 60 ff ff ff 48 8b 03 48 89 45 d0 48 83 3d [rel32:target17@1] 00 0f 84 [rel32:target21] 4c 8d 7d 80 be 30 00 00 00",
+              "take": "start"
+            },
+            {
+              "op": "add",
+              "n": "-0x29"
+            }
+          ],
+          "added_for": "13.60",
+          "why": "Author sig/diff: 13.60 changes register/stack/field encodings in the creating a kernel process through fork1 with kernel-process flags sequence; the new interior window uniquely locates 0x9255b0 while the trunk has no 13.60 match."
+        }
+      ],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The masked interior sequence identifies creating a kernel process through fork1 with kernel-process flags; relative calls and RIP displacements are masked, and func_start rules out a coincidental interior landing."
+    },
+    {
+      "id": "kimports.kproc_exit",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "31 c9 4c 89 e7 e8 [rel32:target6] 4d 8d af 48 01 00 00 31 f6 31 d2 31 c9",
+          "take": "start"
+        },
+        {
+          "op": "add",
+          "n": "-0x28"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The masked interior sequence identifies exiting a kernel process and releasing proc/thread locks; relative calls and RIP displacements are masked, and func_start rules out a coincidental interior landing."
+    },
+    {
+      "id": "kimports.kproc_kthread_add",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "48 8b 00 48 89 45 d0 49 83 3e 00 74 [rel8:target12] 48 8d 85 00 ff ff ff 48 8d 7d 20 48 89 8d 38 ff ff ff",
+          "take": "start"
+        },
+        {
+          "op": "add",
+          "n": "-0x28"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The masked interior sequence identifies attaching a kernel thread to a kernel process; relative calls and RIP displacements are masked, and func_start rules out a coincidental interior landing."
+    },
+    {
+      "id": "kimports.kthread_exit",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "31 d2 e8 [rel32:target3] 4d 8d be 48 01 00 00 31 f6 31 d2 31 c9 4c 89 ff",
+          "take": "start"
+        },
+        {
+          "op": "add",
+          "n": "-0x28"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The masked interior sequence identifies exiting a kernel thread and performing the kproc exit path; relative calls and RIP displacements are masked, and func_start rules out a coincidental interior landing."
+    },
+    {
+      "id": "kimports.tdsignal",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "4c 89 ff 49 8b 04 24 48 89 45 d8 e8 [rel32:target12] 89 9d 78 ff ff ff c7 45 80 06 00 01 00 4c 89 f6",
+          "take": "start"
+        },
+        {
+          "op": "add",
+          "n": "-0x2a"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The masked interior sequence identifies building a signal-delivery request and invoking the signal core; relative calls and RIP displacements are masked, and func_start rules out a coincidental interior landing."
+    },
+    {
+      "id": "kimports.thread_alloc",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "48 89 c3 e8 [rel32:target4] 85 c0 74 [rel8:target8] 48 89 df e8 [rel32:target13] 48 89 df",
+          "take": "start"
+        },
+        {
+          "op": "add",
+          "n": "-0x28"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The masked interior sequence identifies allocating a charged thread and initializing the CPU state; relative calls and RIP displacements are masked, and func_start rules out a coincidental interior landing."
+    },
+    {
+      "id": "kimports.thread_cow_free",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "48 8b bb 48 01 00 00 48 83 c4 08 48 85 ff 74 [rel8:target15] 5b 5d e9 [rel32:target19]",
+          "take": "start"
+        },
+        {
+          "op": "add",
+          "n": "-0x1a"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The masked interior sequence identifies releasing a copied thread credential through crfree; relative calls and RIP displacements are masked, and func_start rules out a coincidental interior landing."
+    },
+    {
+      "id": "kimports.thread_cow_get",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "e8 [rel32:target1] 49 89 86 48 01 00 00 8b 83 18 04 00 00 41 89 86 18 04 00 00 5b 41 5e 5d",
+          "take": "start"
+        },
+        {
+          "op": "add",
+          "n": "-0x27"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The masked interior sequence identifies acquiring a credential through crhold while copying thread state; relative calls and RIP displacements are masked, and func_start rules out a coincidental interior landing."
+    },
+    {
+      "id": "kimports.thread_exit",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "48 89 de 31 ff e8 [rel32:target6] 48 89 df e8 [rel32:target11] 41 f6 86 b0 00 00 00 80 0f 84 [rel32:target22]",
+          "take": "start"
+        },
+        {
+          "op": "add",
+          "n": "-0x25"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The masked interior sequence identifies tearing down the thread and notifying process waiters; relative calls and RIP displacements are masked, and func_start rules out a coincidental interior landing."
+    },
+    {
+      "id": "kimports.thread_free",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "e8 [rel32:target1] 48 83 bb 70 04 00 00 00 74 [rel8:target11] 48 89 df e8 [rel32:target16] 48 8d bb 90 00 00 00 e8 [rel32:target25]",
+          "take": "start"
+        },
+        {
+          "op": "add",
+          "n": "-0x27"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The masked interior sequence identifies freeing a thread PCB and its charged allocation; relative calls and RIP displacements are masked, and func_start rules out a coincidental interior landing."
+    },
+    {
+      "id": "kimports.thread_link",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "48 c7 87 b8 04 00 00 00 00 00 00 49 89 fe 48 c7 87 c0 04 00 00 00 00 00 00 48 81 c7 a0 00 00 00 48 89 f3 e8 [rel32:target36] 49 8d be 20 04 00 00",
+          "take": "start"
+        },
+        {
+          "op": "add",
+          "n": "-0x2a"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The masked interior sequence identifies linking a new thread into a process thread list; relative calls and RIP displacements are masked, and func_start rules out a coincidental interior landing."
+    },
+    {
+      "id": "kimports.thread_single",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "74 [rel8:target1] 89 c1 45 31 ff 81 e1 80 00 00 00 0f 84 [rel32:target15] 49 8b 8e 98 03 00 00 48 85 c9",
+          "take": "start"
+        },
+        {
+          "op": "add",
+          "n": "-0x29"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "text"
+              },
+              "bytes": "0f 95 c2 45 31 ff 84 ca 0f 85 [rel32:target10] 48 8b 8f 98 03 00 00 49 89 fe 41 bf 01 00 00 00",
+              "take": "start"
+            },
+            {
+              "op": "add",
+              "n": "-0x28"
+            }
+          ],
+          "added_for": "13.60",
+          "why": "Author sig/diff: 13.60 changes register/stack/field encodings in the coordinating single-thread process state sequence; the new interior window uniquely locates 0xb911e0 while the trunk has no 13.60 match."
+        }
+      ],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The masked interior sequence identifies coordinating single-thread process state; relative calls and RIP displacements are masked, and func_start rules out a coincidental interior landing."
+    },
+    {
+      "id": "kimports.tidhash_add",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "48 8b 05 [rel32:target3] 48 21 ca 48 8b 34 d0 48 89 73 50 48 85 f6 74 [rel8:target19] 48 8d 53 50",
+          "take": "start"
+        },
+        {
+          "op": "add",
+          "n": "-0x27"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "text"
+              },
+              "bytes": "48 8b 0d [rel32:target3] 48 21 c2 48 8b 0c d1 48 89 4b 50 48 85 c9 74 [rel8:target19] 48 23 05 [rel32:target23]",
+              "take": "start"
+            },
+            {
+              "op": "add",
+              "n": "-0x27"
+            }
+          ],
+          "added_for": "13.60",
+          "why": "Author sig/diff: 13.60 changes register/stack/field encodings in the inserting a thread into the TID hash bucket sequence; the new interior window uniquely locates 0xb92670 while the trunk has no 13.60 match."
+        }
+      ],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The masked interior sequence identifies inserting a thread into the TID hash bucket; relative calls and RIP displacements are masked, and func_start rules out a coincidental interior landing."
+    },
+    {
+      "id": "ps5.data.ad_fpu_mxcsr_mask",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "8b 05 [rel32:addr] 48 8d b3 e0 01 00 00 4c 89 f7 4c 89 c1 21 83 f8 01 00 00 e8 [rel32:call]",
+          "take": "addr"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        },
+        {
+          "v": "value",
+          "width": 4,
+          "eq": "0x2ffff"
+        }
+      ],
+      "why": "The FPU setter masks supplied MXCSR bits with the global hardware-supported mask before fpusetregs."
+    },
+    {
+      "id": "ps5.data.ad_fpu_save_cap",
+      "deps": [
+        "kimports.fpugetregs"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.fpugetregs"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 96
+          },
+          "bytes": "8b 15 [rel32:addr] 48 89 df 48 89 c6 e8 [rel32:call]",
+          "take": "addr"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        },
+        {
+          "v": "value",
+          "width": 4,
+          "eq": "0x400"
+        }
+      ],
+      "why": "fpugetregs reads the FPU save-size cap immediately before copying the save area into its result buffer."
+    },
+    {
+      "id": "ps5.data.ad_fpu_xcr0_mask",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "4c 8d 35 [rel32:addr] 41 8b 06 41 8b 56 04 41 0f ae 30",
+          "take": "addr"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        },
+        {
+          "v": "value",
+          "width": 8,
+          "eq": "0x7"
+        }
+      ],
+      "why": "The XSAVEOPT path loads the 64-bit XCR0 mask immediately before xsaveopt."
+    },
+    {
+      "id": "ps5.data.ad_fpu_xsave_enabled",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "83 3d [rel32:addr@1] 00 75 [rel8:skip] 41 0f ae 00 eb [rel8:skip2] 48 89 d1 4c 8d 35 [rel32:mask]",
+          "take": "addr"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        },
+        {
+          "v": "value",
+          "width": 4,
+          "eq": "0x1"
+        }
+      ],
+      "why": "The conditional XSAVE-vs-FXSAVE path tests xsave_enabled and loads the adjacent XCR0 mask when enabled."
+    },
+    {
+      "id": "ps5.data.el_g_pasid_proc",
+      "deps": [
+        "kimports.kproc_exit"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.kproc_exit"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 128
+          },
+          "bytes": "48 8b 35 [rel32:addr] 4c 89 ff e8 [rel32:call] 4c 89 ef 31 f6 31 d2",
+          "take": "addr"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        }
+      ],
+      "why": "kproc_exit loads the global PASID process pointer immediately before passing it to the process-exit helper; its RIP target identifies that global in both images."
+    },
+    {
+      "id": "ps5.data.ldt_max_ldt",
+      "deps": [
+        "ps5.func.ldt_alloc"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "ps5.func.ldt_alloc"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 480
+          },
+          "bytes": "48 63 35 [rel32:addr] ba 02 01 00 00 49 89 c6 48 8b 39 48 c1 e6 03",
+          "take": "addr"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        },
+        {
+          "v": "value",
+          "width": 4,
+          "eq": "0x400"
+        }
+      ],
+      "why": "ldt_alloc multiplies max_ldt_segment by descriptor width to size its allocation."
+    },
+    {
+      "id": "ps5.data.th1_max_threads",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "41 8b 87 40 0b 00 00 3b 05 [rel32:addr] 0f 8d [rel32:jump] 31 ff e8 [rel32:callee] 48 83 f8 ff",
+          "take": "addr"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "text"
+              },
+              "bytes": "41 8b 87 48 0b 00 00 3b 05 [rel32:addr] 0f 8d [rel32:jump] 31 ff e8 [rel32:callee] 48 83 f8 ff",
+              "take": "addr"
+            }
+          ],
+          "added_for": "13.60",
+          "why": "E9 and author count: Sony proc.p_numthreads moved +8, from 0xb40 to 0xb48; this otherwise identical compare locates the 13.60 maximum (0x1ac1568)."
+        }
+      ],
+      "validators": [
+        {
+          "v": "in_data"
+        },
+        {
+          "v": "value",
+          "width": 4,
+          "eq": "0x5dc"
+        }
+      ],
+      "why": "The thread-creation guard compares proc.p_numthreads against the global maximum before allocating the thread."
+    },
+    {
+      "id": "ps5.func.ad_fpu_env_mxcsr",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 d9 37 0f ae 5f 1c 31 c0 d9 2f 5d",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The masked interior sequence identifies saving x87 environment and MXCSR into the passed buffer; relative calls and RIP displacements are masked, and func_start rules out a coincidental interior landing."
+    },
+    {
+      "id": "ps5.func.ad_fpu_user_save_td",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "83 c1 3f 48 98 48 03 87 70 04 00 00 83 e1 c0 48 29 c8 5d c3",
+          "take": "start"
+        },
+        {
+          "op": "add",
+          "n": "-0x13"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The masked interior sequence identifies selecting the per-thread FPU save area from its save-size cap; relative calls and RIP displacements are masked, and func_start rules out a coincidental interior landing."
+    },
+    {
+      "id": "ps5.func.cpuset_setthread",
+      "deps": [
+        "h.sys_cpuset_setaffinity"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.sys_cpuset_setaffinity"
+        },
+        {
+          "op": "add",
+          "n": "-0x2000"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "range",
+            "from": "$",
+            "len": 8192
+          },
+          "bytes": "55 48 89 e5 ba ff ff ff ff 5d e9 [rel32:body]",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The cpuset-setthread wrapper passes current-thread ID (-1) to the shared affinity body; uniquely identify that wrapper within the syscall handler\u2019s local cpuset text cluster, not by its common prefix alone."
+    },
+    {
+      "id": "ps5.func.gdt_update_fsbase",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "65 48 8b 04 25 b8 07 00 00 48 ba ff ff 00 00 00 ff ff 00 48 23 10 89 d9 c1 eb 18 81 e1 ff ff ff 00 48 c1 e3 38",
+          "take": "start"
+        },
+        {
+          "op": "add",
+          "n": "-0x2a"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The masked interior sequence identifies updating FS descriptor base in the active GDT; relative calls and RIP displacements are masked, and func_start rules out a coincidental interior landing."
+    },
+    {
+      "id": "ps5.func.gdt_update_gsbase",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "65 48 8b 04 25 c0 07 00 00 48 ba ff ff 00 00 00 ff ff 00 48 23 10 89 d9 c1 eb 18 81 e1 ff ff ff 00 48 c1 e3 38",
+          "take": "start"
+        },
+        {
+          "op": "add",
+          "n": "-0x2a"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The masked interior sequence identifies updating GS descriptor base in the active GDT; relative calls and RIP displacements are masked, and func_start rules out a coincidental interior landing."
+    },
+    {
+      "id": "ps5.func.ldt_alloc",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "0f 84 [rel32:target2] 4c 8d 25 [rel32:target6] 31 f6 31 d2 31 c9 4c 89 e7 e8 [rel32:target17]",
+          "take": "start"
+        },
+        {
+          "op": "add",
+          "n": "-0x28"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "text"
+              },
+              "bytes": "4c 8d 3d [rel32:target3] 85 f6 4c 89 ff 41 0f 95 c5 31 f6 31 d2 31 c9",
+              "take": "start"
+            },
+            {
+              "op": "add",
+              "n": "-0x2b"
+            }
+          ],
+          "added_for": "13.60",
+          "why": "Author diff/count: 13.60 changes LDT allocator register assignment and condition flow. The old opening body also matches an unrelated function at 0xa19150; disjoint interior windows instead identify the actual max_ldt_segment reader at 0x47b680."
+        }
+      ],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The LDT allocator branches on its requested mode, takes the LDT lock, and reads max_ldt_segment before allocating descriptor storage; require that control-flow sequence rather than a shared stack-setup prefix."
+    },
+    {
+      "id": "ps5.func.ldt_store",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "48 c1 e2 03 48 8b 80 48 0b 00 00 48 03 30 e8 [rel32:target15] 31 c0 5d c3",
+          "take": "start"
+        },
+        {
+          "op": "add",
+          "n": "-0x15"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "text"
+              },
+              "bytes": "48 c1 e2 03 48 8b 80 50 0b 00 00 48 03 30 e8 [rel32:target15] 31 c0 5d c3",
+              "take": "start"
+            },
+            {
+              "op": "add",
+              "n": "-0x15"
+            }
+          ],
+          "added_for": "13.60",
+          "why": "Author sig/diff: 13.60 changes register/stack/field encodings in the storing an LDT descriptor into a process table sequence; the new interior window uniquely locates 0x47b910 while the trunk has no 13.60 match."
+        }
+      ],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The masked interior sequence identifies storing an LDT descriptor into a process table; relative calls and RIP displacements are masked, and func_start rules out a coincidental interior landing."
+    },
+    {
+      "id": "ps5.func.tdfind",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "48 23 0d [rel32:target3] 48 8b 05 [rel32:target7] 48 8b 04 c8 48 85 c0 0f 84 [rel32:target17] 45 31 e4 66 66 66 2e 0f 1f 84 00 00 00 00 00",
+          "take": "start"
+        },
+        {
+          "op": "add",
+          "n": "-0x26"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The masked interior sequence identifies finding a thread by its TID in the TID hash; relative calls and RIP displacements are masked, and func_start rules out a coincidental interior landing."
+    },
+    {
+      "id": "symbol.allproc",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "48 8d 05 [rel32:addr] 66 66 2e 0f 1f 84 00 00 00 00 00 48 8b 00 48 85 c0 74 [rel8:branch] 48 8b 88 00 02 00 00 48 8b 89 d8 01 00 00",
+          "take": "addr"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        }
+      ],
+      "why": "A process traversal loads the allproc list head, follows its next pointer, then walks proc+vmspace+pmap fields; the captured RIP target is the global list head."
+    },
+    {
+      "id": "symbol.proc0",
+      "deps": [
+        "helpers.kthread_add"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "helpers.kthread_add"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 160
+          },
+          "bytes": "48 85 db 4c 8d 25 [rel32:addr] 4c 0f 45 e3 31 f6 31 d2",
+          "take": "addr"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        }
+      ],
+      "why": "kthread_add chooses proc0 when no explicit proc was supplied; the cmovne after RIP-relative lea selects the supplied process otherwise."
+    }
+  ]
+}

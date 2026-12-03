@@ -1,9 +1,7 @@
 /*
- * ps5_abi.h - the contract between the PS5 core and the user's standalone module loader (retail 10.60).
+ * ps5_abi.h - runtime firmware-table contract between the PS5 core and its module loader.
  *
- * Assembler-safe numeric constants first (entry_ps5.S includes this file), C types after `#ifndef __ASSEMBLER__`.
- * Sources of every fact: docs/PS5_PORT_PLAN.md 3.1, ps5/loader-patches/README.md, ~/ps5_module_loader
- * (include/phase3_module1060.h, phase3_module1060.c router builders), docs/PS5_RESEARCH_ANSWERS.md 3.
+ * Assembler-safe protocol constants first (entry_ps5.S includes this file), C types after `#ifndef __ASSEMBLER__`.
  */
 #ifndef PS5_ABI_H
 #define PS5_ABI_H
@@ -22,26 +20,17 @@
 #define PS5_FINI_HALT_MS        3000u
 #define PS5_FINI_LEAVE_MS       1500u
 #define PS5_HELLO_RESULT        0x0301060a11
-#define PS5_CTX_ABI             1
-#define PS5_CTX_SIZE            40
-#define PS5_GENERATION          0x0000000300000001
+#define PS5_CTX_ABI             2
+#define PS5_CTX_SIZE            56
+#define PS5_GENERATION          0x0000000300000002
 
-/* Retail 10.60 kernel layout (RA 3, 4; ~/ps5_module_loader/firmware_profile1060.c). */
-#define PS5_TD_PROC             0x8
-#define PS5_TD_RETVAL0          0x408
-#define PS5_TD_RETVAL1          0x410
-#define PS5_PROC_SYSENT         0xa00
-#define PS5_SV_FETCH            0xb0        /* sysentvec.sv_fetch_syscall_args, never replaced in the loader's private clone */
-#define PS5_TEXT_FETCH_RAW      0x42ce70    /* raw image offset of the stock fetch function (text-relative) */
-#define PS5_TEXT_FETCH_THUNK    0x2b64c8    /* what the 10.60 sysentvec slot really holds: a CFI thunk, `e9 rel32` to the function (first console run, KNOWN_FACTS 56:
-                                             * ps5/iface/families/layout_entry.h PS5_THUNK_FETCH_SYSCALL_ARGS_OFFSET); the slot may equal the function OR this thunk */
 
-/* The loader's core mode (-DPHASE3_CORE_MODE) passes: rdi = 2, rsi = text base, rdx = stage, r10 = data base, r8 = pid,
- * r9 = the magic below.  An unpatched loader leaves r9 unspecified: without the magic the call is a plain hello. */
+/* 504 core mode: text base in uap[1], stage word in uap[2], and a kernel
+ * pointer to the complete, bounded firmware wire table in uap[3]. */
 #define PS5_UAP_OP              0
 #define PS5_UAP_TEXT            1
 #define PS5_UAP_STAGE           2
-#define PS5_UAP_DATA            3
+#define PS5_UAP_FWTABLE         3
 #define PS5_UAP_PID             4
 #define PS5_UAP_MAGIC           5
 #define PS5_ARG_MAGIC           0x3145524f434c4b4c      /* "LKLCORE1" little endian: not a pointer, not a small integer */
@@ -57,14 +46,7 @@
 #define PS5_STAGE_CPUS_ALL (1ull << 36)
 #define PS5_STAGE_F_MEMSURVEY   0x2   /* stages >= 2 (after INIT, before BOOT): log how much the page allocator hands out in the NORMAL and SYSTEM classes (ps5_adapt_survey), then give it all back; read-only dump of the four direct-memory units (raw words, area table, root pointer value) and the DMAP index words */
 #define PS5_STAGE_F_DMEMWALK    0x4   /* stages >= 2, with MEMSURVEY: bounded dump of the dmem segment-tree nodes (pointer chasing on a layout that is only partly proven: a wrong guess is a kernel panic, hence its own flag) */
-/* Direct-memory units (docs/PS5_DIRECT_MEMORY_NOTE.md 2): TEXT_BASE-relative image offsets */
-#define PS5_RAW_DMEM_UNITS      0x3395140ull
-#define PS5_DMEM_UNIT_STRIDE    0x138
-#define PS5_DMEM_NUNITS         4
-#define PS5_RAW_DMEM_AVAILABLE  0x407400ull     /* int dmem_available(int unit, u64 *inout_start, u64 search_end, u64 align, u64 *out_size): the kernel's own read-only query, largest free run in [start,end) at that
-                                             * alignment; 0 or 12 (ENOMEM = none); locks the unit mutex, claims nothing (Ps5Mem, docs/PS5_DIRECT_MEMORY_NOTE.md) */
-#define PS5_RAW_DMAP_PML4_IDX   0x39b1194ull    /* u32 */
-#define PS5_RAW_DMAP_PDP_IDX    0x39b1198ull    /* s32 */
+/* Direct-memory unit locations and layout come from the firmware table. */
 #define PS5_STAGE_F_MEMSELF     0x8   /* stages >= 2, after INIT, before BOOT: original user-pmap self-test followed by opt-in G0 Sony dark-enter/frame-rewrite probe; may panic the console; failure = PS5_E_MEMSELF */
 #define PS5_STAGE_F_MEMPROJ     0x10  /* stage 3 after BOOT, before HALT/KEEP: G0 first (domain-9 reserve active), then original projector self-test; failure = PS5_E_MEMSELF */
 #define PS5_STAGE_F_LINGER      0x20  /* stage 3, after a successful BOOT: sleep up to PS5_LINGER_S seconds (interruptibly) before the HALT, so the loader process can be killed with the guest running and the thread inside
@@ -99,9 +81,9 @@
 #define PS5_E_OK                0
 #define PS5_E_CTX               1           /* module context is not what the loader contract says */
 #define PS5_E_STAGE             2           /* requested stage is above PS5_CORE_STAGE_MAX */
-#define PS5_E_BASES             3           /* text/data base not kernel-canonical, page aligned, ordered */
+#define PS5_E_BASES             3           /* kernel text base invalid or not page aligned */
 #define PS5_E_TD                4           /* td -> proc -> sysentvec -> fetch chain is not canonical kernel pointers */
-#define PS5_E_FETCH             5           /* the stock fetch slot is neither the function (text + 0x42ce70) nor its thunk (text + 0x2b64c8, `e9` to the function): wrong text base or a patched vector; bits 8..23 = (slot - text) & 0xffff */
+#define PS5_E_FETCH             5           /* stock fetch slot differs from the table's function and thunk; bits 8..23 = (slot - text) & 0xffff */
 #define PS5_E_ALIGN             6           /* ctx->module_base is not the image's own base */
 #define PS5_E_RELOC             7           /* first entry (self-relocation) failed: low bits carry the errno << 8 below */
 #define PS5_E_TABLES            8           /* table validation refused: line code in bits 8.. */
@@ -118,10 +100,7 @@
 #define PS5_E_FINI_ROUTES       19          /* FINI: a CFI route could not be verified removed (EBUSY, nothing sealed; the routed landing still points into this image): count in bits 8.. ; or socket upcalls are still armed (EBUSY, every route kept, nothing sealed): bits 8.. = 0x100 | min(armed, 0xff) */
 #define PS5_E_ROUTE             20          /* ROUTE test: a route was refused or the read-back differs: bits 8..15 = route id, 16..23 = code */
 #define PS5_E_ATTACH            21          /* ATTACH failed: bits 8..15 = step (1 route, 2 attach), 16..23 = code/errno; the route is removed again */
-#define PS5_RAW_EH_REGISTER     0x759080    /* eventhandler_register(list|NULL, name, fn, metadata, arg, priority) -> tag (RA 4); dmem registers its process_exit_vmspace_exit_done handler at 0x41101b with list NULL, prio 0x4e20 */
-#define PS5_RAW_EH_FIND         0x759630    /* eventhandler_find_list(name) -> the list with its lock (list+0x28) HELD, or NULL */
-#define PS5_RAW_EH_DEREGISTER   0x7593d0    /* eventhandler_deregister(list, tag): list locked by the caller; an entry is only marked dead (priority -1) while list+0xc (runcount) != 0 */
-#define PS5_EXIT_PRIORITY       0x1000      /* below the generic process_exit handlers (0x2710) and dmem's vmspace_exit_done (0x4e20): runs first */
+#define PS5_EXIT_PRIORITY       0x1000      /* core policy: run before the kernel's generic process-exit handlers */
 #define PS5_EXIT_HALT_MS        PS5_FINI_HALT_MS
 #define PS5_EXIT_UNBIND_MS      2000u
 #define PS5_STAGE_FLAG_SHIFT    20          /* stage argument: stage bits 0..7, MiB bits 8..19 (0..4095, 0 = 64, clamped to 32..2048), flags bits 20..31 (PS5_STAGE_F_*) */
@@ -130,8 +109,6 @@
 #define PS5_STAGE_F_NOREAP      0x400       /* stage 4: do not clear the kproc's PS_NOCLDWAIT and do not reap the test child (it is reparented to proc0 and stays a zombie there, as in m3j): the A/B switch against the reaped path */
 #define PS5_STAGE_F_BLKPROBE    0x400       /* STAGE 2 ONLY (the same bit is NOREAP at stage 4; the 12 flag bits are all used: 0x800 is Ps5Mem's RAMTEST), after INIT (+ an implicit PREPARE if needed): ladder rung L0 of docs/ps5_p3/blk_readiness.md (ps5_blkprobe.c): read-only look at the kproc's descriptor table and credentials, one /dev/null descriptor opened/fget/finstall/fdrop/closed from a kproc kthread; failure = PS5_E_BLKPROBE */
 #define PS5_STAGE_F_BIND        0x100       /* stages >= 2, after INIT: BIND (ps5_exit.h): the core's lifetime is the lifetime of THIS process; its exit runs DEAD + bounded HALT before dmem frees anything */
-#define PS5_CFI_TABLE_RAW       0x2b5980    /* the CFI thunk table amd64_syscall range-checks sv_fetch_syscall_args and sy_call against: 0x39c eight-byte entries, `(x - table) ror 3 <= 0x39b` */
-#define PS5_CFI_TABLE_LAST      0x39b
 #define PS5_E_BIND              23          /* the process_exit handler could not be registered (BIND): detail = ps5_exit_bind code */
 #define PS5_E_FINI_EXIT         24          /* FINI: the process_exit handler could not be shown drained within PS5_EXIT_UNBIND_MS (EBUSY, nothing sealed): the entry is dead, FINI may retry */
 #define PS5_E_NOT_INIT          25          /* stage 5 on a core that was not INIT'd by an earlier process */
@@ -142,6 +119,7 @@
 #define PS5_E_NETPROBE          30          /* stage 6, rung 100: the bridge/device adapter probe failed: detail = its result word & 0xffff (PS5_NETPROBE_* | check << 8); the ring has the line */
 #define PS5_E_PROCTEST          22          /* stage 4: the process-layer test failed: bits 8..23 = its result word & 0xffff (PS5_PROCTEST_* | step << 8); the core is HALTed first */
 #define PS5_E_HALF_FINALIZED    31          /* ATTACH/BIND on a core whose FINI got past its first destructive step (exit handler unbound, vector detached, CFI routes removed) without sealing: refused until FINI completes */
+#define PS5_E_FWTABLE           32          /* missing, incompatible or malformed firmware table */
 #define PS5_E_DETAIL(code, detail) ((code) | ((unsigned long long)(detail) << 8))
 
 #ifndef __ASSEMBLER__
@@ -185,21 +163,21 @@ static inline void ps5_stats_read(void *out, const void *stats, unsigned words)
 #define PS5_STAT_OR(v, x) ((v) |= (x))
 #endif
 
-struct ps5_module_ctx {                 /* module_context_v1 */
+struct ps5_module_ctx {                 /* module_context_v2 */
     ps5_u32 abi_version;
     ps5_u32 size;
     ps5_u64 generation;
     ps5_u64 module_base;                /* address of image offset 0 */
     ps5_u64 image_size;
     ps5_u64 allowed_operations;         /* bit per op */
+    ps5_u64 scratch_base;               /* loader-owned, boot-lifetime kernel pages */
+    ps5_u64 scratch_size;               /* >= 0x1a000, page-aligned */
 };
-_Static_assert(sizeof(struct ps5_module_ctx) == PS5_CTX_SIZE, "module_context_v1");
+_Static_assert(sizeof(struct ps5_module_ctx) == PS5_CTX_SIZE, "module_context_v2");
 
 struct ps5_bases {
-    ps5_u64 text;                       /* KERNEL_ADDRESS_TEXT_BASE: the survey's raw offsets (code AND data) are relative to it */
-    ps5_u64 data;                       /* base for the survey's raw DATA offsets: equal to `text`.  NOT the loader's KERNEL_ADDRESS_DATA_BASE (KNOWN_FACTS 55: the survey's
-                                         * data offsets are image offsets; DATA_BASE is 0xcc0000 above the text base and adding it reads the wrong object).  ps5_stage.c validates the
-                                         * loader's value and then sets this field to `text`. */
+    ps5_u64 text;                       /* kernel image base: raw code and data offsets are relative to it */
+    ps5_u64 data;                       /* image-relative data offsets use the same base as text */
 };
 
 int ps5_stage_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, const ps5_u64 *uap);

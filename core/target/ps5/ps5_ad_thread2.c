@@ -2,6 +2,7 @@
  * ps5_ad_thread2.c - see ps5_ad_thread2.h and docs/ps5_ad/thread2.md.  Position independent, no libc, no recursion, no kernel call except through `raw`.
  */
 #include "ps5_ad_thread2.h"
+#include "ps5_fw.h"
 #include "lkl_keep.h"
 
 extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
@@ -18,14 +19,14 @@ static struct ps5_ad_thread2_stats stats;
 
 void ps5_ad_thread2_bind(const struct ps5_bases *b)
 {
-    raw.cpu_copy_thread = (void (*)(void *, void *))(b->text + PS5_RAW_CPU_COPY_THREAD);
-    raw.thread_single = (int (*)(void *, int))(b->text + PS5_RAW_THREAD_SINGLE);
-    raw.proc_set_cred = (void *(*)(void *, void *))(b->text + PS5_RAW_PROC_SET_CRED);
-    raw.crhold = (void *(*)(void *))(b->text + PS5_RAW_CRHOLD);
-    raw.crfree = (void (*)(void *))(b->text + PS5_RAW_CRFREE);
-    raw.mtx_lock = (void (*)(void *, int, const char *, int))(b->text + PS5_RAW_MTX_LOCK);
-    raw.mtx_unlock = (void (*)(void *, int, const char *, int))(b->text + PS5_RAW_MTX_UNLOCK);
-    raw.ext_state_size = (const volatile ps5_u32 *)(b->text + PS5_RAW_EXT_STATE_SIZE);
+    raw.cpu_copy_thread = (void (*)(void *, void *))ps5_fw_text(PS5_FW_KIMPORTS_CPU_COPY_THREAD, b);
+    raw.thread_single = (int (*)(void *, int))ps5_fw_text(PS5_FW_KIMPORTS_THREAD_SINGLE, b);
+    raw.proc_set_cred = (void *(*)(void *, void *))ps5_fw_text(PS5_FW_KIMPORTS_ENDPOINT_CRED_SET, b);
+    raw.crhold = (void *(*)(void *))ps5_fw_text(PS5_FW_KIMPORTS_CRHOLD, b);
+    raw.crfree = (void (*)(void *))ps5_fw_text(PS5_FW_KIMPORTS_CRFREE, b);
+    raw.mtx_lock = (void (*)(void *, int, const char *, int))ps5_fw_text(PS5_FW_KIMPORTS_MTX_LOCK_FLAGS_, b);
+    raw.mtx_unlock = (void (*)(void *, int, const char *, int))ps5_fw_text(PS5_FW_KIMPORTS_MTX_UNLOCK_FLAGS_, b);
+    raw.ext_state_size = (const volatile ps5_u32 *)ps5_fw_text(PS5_FW_PS5_DATA_AD_FPU_SAVE_CAP, b);
 }
 
 void ps5_ad_thread2_bind_raw(const struct ps5_ad_thread2_raw *r)
@@ -77,14 +78,18 @@ static int kptr_ok(const void *p)
  */
 static int td_layout_ok(const void *td, ps5_u32 ext)
 {
-    ps5_u64 ks = rd64(td, PS5_T2_TD_KSTACK), pcb = rd64(td, PS5_T2_TD_PCB), frame = rd64(td, PS5_T2_TD_FRAME), a;
-    ps5_u32 pages = *(const volatile ps5_u32 *)((const char *)td + PS5_T2_TD_KSTACK_PAGES);
-    ps5_u32 sz = (ext + (PS5_T2_FPU_ALIGN - 1)) & ~(PS5_T2_FPU_ALIGN - 1);
+    ps5_u64 ks = rd64(td, ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_KSTACK));
+    ps5_u64 pcb = rd64(td, ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PCB));
+    ps5_u64 frame = rd64(td, ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_FRAME)), a;
+    ps5_u32 pages = *(const volatile ps5_u32 *)((const char *)td + ps5_fw(PS5_FW_PS5_SIZE_T2_TD_KSTACK_PAGES));
+    ps5_u32 align = ps5_fw(PS5_FW_PS5_CONST_T2_FPU_ALIGN);
+    ps5_u32 sz = (ext + align - 1) & ~(align - 1);
 
     if (!kptr_ok((const void *)ks) || pages == 0)
         return 0;
-    a = ks + (ps5_u64)(long long)(int)(pages << PS5_T2_PAGE_SHIFT) - sz;
-    return pcb == a - PS5_T2_PCB_SIZE && frame == a - PS5_T2_PCB_SIZE - PS5_T2_FRAME_BELOW_PCB;
+    a = ks + (ps5_u64)(long long)(int)(pages << ps5_fw(PS5_FW_PS5_SIZE_T2_PAGE_SHIFT)) - sz;
+    return pcb == a - ps5_fw(PS5_FW_PS5_SIZE_T2_PCB_SIZE) &&
+           frame == a - ps5_fw(PS5_FW_PS5_SIZE_T2_PCB_SIZE) - ps5_fw(PS5_FW_PS5_OFF_THREAD_FRAME_BELOW_PCB);
 }
 
 void ps5_ki_cpu_copy_thread(lki_ptr td, lki_ptr td0)
@@ -124,15 +129,15 @@ int ps5_ki_thread_single(lki_ptr p, int mode)
     void *cur = curthread();
     ps5_u64 w;
 
-    if (mode != PS5_T2_SINGLE_EXIT)
+    if (mode != (int)ps5_fw(PS5_FW_PS5_CONST_T2_SINGLE_EXIT))
         why = "mode is not SINGLE_EXIT (the core never asks for another mode; SINGLE_ALLPROC 3 does not exist in FreeBSD 11)";
     else if (!kptr_ok(p) || !kptr_ok(cur))
         why = "p or curthread is not a kernel pointer";
-    else if ((void *)rd64(cur, PS5_T2_TD_PROC) != p)
+    else if ((void *)rd64(cur, ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PROC)) != p)
         why = "curthread is not a thread of p";
     else {
-        w = rd64(p, PS5_T2_P_LOCK);
-        if ((w & ~PS5_T2_MTX_FLAGS) != (ps5_u64)cur)
+        w = rd64(p, ps5_fw(PS5_FW_PS5_OFF_T2_P_LOCK));
+        if ((w & ~ps5_fw(PS5_FW_PS5_CONST_T2_MTX_FLAGS)) != (ps5_u64)cur)
             why = "the proc lock is not held by curthread";
         else
             why = 0;
@@ -156,7 +161,7 @@ int ps5_ki_endpoint_cred_set(lki_ptr p, lki_ptr td, lki_ptr cred)
     cur = curthread();
     if (!kptr_ok(p) || !kptr_ok(td) || !kptr_ok(cred))
         why = "p, td or cred is not a kernel pointer";
-    else if ((void *)rd64(td, PS5_T2_TD_PROC) != p)
+    else if ((void *)rd64(td, ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PROC)) != p)
         why = "td is not a thread of p";
     else if (td == cur)
         why = "td is the running thread (only a stopped child is proven)";
@@ -168,12 +173,13 @@ int ps5_ki_endpoint_cred_set(lki_ptr p, lki_ptr td, lki_ptr cred)
         return PS5_T2_EINVAL;
     }
     STAT(cred_calls);
-    lockword = (char *)p + PS5_T2_P_LOCK;
+    lockword = (char *)p + ps5_fw(PS5_FW_PS5_OFF_T2_P_LOCK);
     raw.mtx_lock(lockword, 0, 0, 0);
     held = raw.crhold(cred);
     old = raw.proc_set_cred(p, held);
-    oldtd = (void *)rd64(td, PS5_T2_TD_UCRED);
-    *(void *volatile *)((char *)td + PS5_T2_TD_UCRED) = raw.crhold((void *)rd64(p, PS5_T2_P_UCRED));
+    oldtd = (void *)rd64(td, ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_UCRED));
+    *(void *volatile *)((char *)td + ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_UCRED)) =
+        raw.crhold((void *)rd64(p, ps5_fw(PS5_FW_KABI_OFFSET_PROC_P_UCRED)));
     raw.mtx_unlock(lockword, 0, 0, 0);
     if (oldtd != 0)                         /* the thread destructor (0xb88ae0) tests td_ucred for NULL, the kernel's own credential setup (0x55d7d2) does not */
         raw.crfree(oldtd);

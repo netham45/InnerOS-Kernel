@@ -14,15 +14,16 @@
 #define PS5_CFI_ROUTE_H
 
 #include <stdint.h>
+#include "ps5_fw.h"
 
-#define PS5_ROUTE_KERNEL_PMAP_OFFSET      0x39b0ef8ULL
-#define PS5_ROUTE_DMAP_PML4_SLOT_OFFSET   0x39b1194ULL
-#define PS5_ROUTE_DMAP_PDPT_SLOT_OFFSET   0x39b1198ULL
-#define PS5_ROUTE_PMAP_ROOT_FIELD         0x20ULL
-#define PS5_ROUTE_PMAP_INVALIDATE_ALL     0x8e2ef0ULL   /* void pmap_invalidate_all(pmap_t) */
-#define PS5_ROUTE_ALL_CORE_INSTRUCTION    0x8e3140ULL   /* all-core instruction sync (wbinvd + hypervisor sync), no arguments */
+#define PS5_ROUTE_KERNEL_PMAP_OFFSET      ps5_fw(PS5_FW_PS5_DATA_KERNEL_PMAP)
+#define PS5_ROUTE_DMAP_PML4_SLOT_OFFSET   ps5_fw(PS5_FW_PS5_DATA_DMAP_PML4_IDX)
+#define PS5_ROUTE_DMAP_PDPT_SLOT_OFFSET   ps5_fw(PS5_FW_PS5_DATA_DMAP_PDP_IDX)
+#define PS5_ROUTE_PMAP_ROOT_FIELD         ps5_fw(PS5_FW_PS5_OFF_PMAP_PM_PML4)
+#define PS5_ROUTE_PMAP_INVALIDATE_ALL     ps5_fw(PS5_FW_PS5_FUNC_PMAP_INVALIDATE_ALL)
+#define PS5_ROUTE_ALL_CORE_INSTRUCTION    ps5_fw(PS5_FW_PS5_FUNC_ALL_CORE_INSTRUCTION)
 #define PS5_ROUTE_LANDING_BYTES           32u
-#define PS5_ROUTE_PFN_MASK                0x000ffffffffff000ULL
+#define PS5_ROUTE_PFN_MASK                ps5_fw(PS5_FW_PS5_CONST_PFN_MASK)
 
 struct ps5_cfi_route_spec {
     uint64_t table_base, table_entries;   /* the range the kernel checks */
@@ -53,17 +54,18 @@ struct ps5_cfi_route_spec {
 #ifndef PS5_ROUTE_COUNT
 #define PS5_ROUTE_COUNT     7u
 #endif
-static const struct ps5_cfi_route_spec ps5_cfi_route_specs[PS5_ROUTE_COUNT] = {
-    {0x2b5980ULL, 0x39c, 0x2b5aa8ULL, 0x407d0ULL},
-    {0x2b5980ULL, 0x39c, 0x2b5b58ULL, 0x3d390ULL},
-    {0x2bc580ULL, 0x686, 0x2bc5c8ULL, 0x3a020ULL},
-    {0x2b3b30ULL, 0x104, 0x2b3ba0ULL, 0x1130b0ULL},
-    {0x2ae950ULL, 0x41,  0x2aea38ULL, 0xec420ULL},
-    {0x2b5980ULL, 0x39c, 0x2b5cf0ULL, 0x3f9c0ULL},
-    /* UPCALL: soupcall table 0x2b7670. Thunk 0x2b7b18 (landing 0x12bec0, 32 x int3 between int3 padding) is census-free, has no rel32/rip reference, is not the interface module's
-     * 0x2b76e8, and its only reference in the whole image is the d_read slot (data 0x1a5ea38) of the static dev-switch entry "deci5_sdk_eventlog" (docs/ps5_ad/upcall.md). */
-    {0x2b7670ULL, 0xa5,  0x2b7b18ULL, 0x12bec0ULL},
-};
+extern struct ps5_cfi_route_spec ps5_cfi_route_specs[PS5_ROUTE_COUNT];
+void ps5_cfi_bind_specs(void);
+static inline enum ps5_fw_id ps5_cfi_thunk_bytes_id(unsigned index)
+{
+    static const enum ps5_fw_id ids[PS5_ROUTE_COUNT] = {
+        PS5_FW_PS5_BYTES_CFI_THUNK_SYSCALL, PS5_FW_PS5_BYTES_CFI_THUNK_FETCH,
+        PS5_FW_PS5_BYTES_CFI_THUNK_TRAP, PS5_FW_PS5_BYTES_CFI_THUNK_RETVAL,
+        PS5_FW_PS5_BYTES_CFI_THUNK_SENDSIG, PS5_FW_PS5_BYTES_CFI_THUNK_DISPATCH,
+        PS5_FW_PS5_BYTES_CFI_THUNK_UPCALL,
+    };
+    return ids[index];
+}
 
 /* Memory/sync access, replaceable so the walk and the byte sequence can be tested on the host. Reads and writes take kernel
  * virtual addresses (data, DMAP, and the text landing once its mapping has been made readable/writable). */
@@ -76,10 +78,10 @@ struct ps5_route_env {
     void     (*sync)(uint64_t text_base);           /* invalidate kernel pmap on all cores + all-core instruction sync */
 };
 
-#define PS5_PAGE_WRITABLE (1ULL << 1)
-#define PS5_PAGE_HUGE     (1ULL << 7)
-#define PS5_PAGE_XOTEXT   (1ULL << 58)
-#define PS5_PAGE_NX       (1ULL << 63)
+#define PS5_PAGE_WRITABLE ps5_fw(PS5_FW_PS5_CONST_PAGE_WRITABLE)
+#define PS5_PAGE_HUGE     ps5_fw(PS5_FW_PS5_CONST_PAGE_HUGE)
+#define PS5_PAGE_XOTEXT   ps5_fw(PS5_FW_PS5_CONST_PAGE_XOTEXT)
+#define PS5_PAGE_NX       ps5_fw(PS5_FW_PS5_CONST_PAGE_NX)
 
 struct ps5_route_entry { uint64_t address, original; };
 struct ps5_cfi_route {
@@ -127,8 +129,10 @@ static inline unsigned ps5_route_walk(const struct ps5_route_env *env, uint64_t 
 static inline void ps5_route_landing_bytes(uint8_t out[PS5_ROUTE_LANDING_BYTES], uint64_t handler)
 {
     unsigned i;
+    ps5_u32 stock_len;
+    const ps5_u8 *stock = ps5_fw_bytes(PS5_FW_PS5_BYTES_CFI_LANDING_STOCK, &stock_len);
     for (i = 0; i < PS5_ROUTE_LANDING_BYTES; ++i)
-        out[i] = 0xcc;
+        out[i] = stock[i];
     out[0] = 0x48; out[1] = 0xb8;                       /* movabs rax, handler */
     for (i = 0; i < 8; ++i)
         out[2 + i] = (uint8_t)(handler >> (8 * i));
@@ -157,7 +161,8 @@ static inline int ps5_cfi_route_install(const struct ps5_route_env *env, uint64_
     const struct ps5_cfi_route_spec *spec;
     uint64_t dmap, thunk, landing;
     uint8_t want[PS5_ROUTE_LANDING_BYTES];
-    int32_t rel;
+    const ps5_u8 *stock_thunk, *stock_landing;
+    ps5_u32 thunk_len, landing_len;
     unsigned i, levels;
     if (!route)
         return 1;
@@ -176,12 +181,11 @@ static inline int ps5_cfi_route_install(const struct ps5_route_env *env, uint64_
         return 3;
     route->entry_count = levels;
     /* the jump-table thunks live in readable text (the loader reads its own pairs' thunks the same way) */
-    rel = (int32_t)(spec->landing_offset - (spec->thunk_offset + 5));
-    if (env->rd8(thunk) != 0xe9 || env->rd8(thunk + 5) != 0xcc || env->rd8(thunk + 6) != 0xcc || env->rd8(thunk + 7) != 0xcc)
-        return 4;
-    for (i = 0; i < 4; ++i)
-        if (env->rd8(thunk + 1 + i) != (uint8_t)((uint32_t)rel >> (8 * i)))
-            return 5;
+    stock_thunk = ps5_fw_bytes(ps5_cfi_thunk_bytes_id(spec_index), &thunk_len);
+    for (i = 0; i < thunk_len; ++i)
+        if (env->rd8(thunk + i) != stock_thunk[i])
+            return (i == 0 || i >= 5) ? 4 : 5;
+    stock_landing = ps5_fw_bytes(PS5_FW_PS5_BYTES_CFI_LANDING_STOCK, &landing_len);
     for (i = 0; i < levels; ++i)
         env->wr64(route->entries[i].address,
                   (route->entries[i].original | PS5_PAGE_WRITABLE) & ~(PS5_PAGE_NX | PS5_PAGE_XOTEXT));
@@ -198,10 +202,10 @@ static inline int ps5_cfi_route_install(const struct ps5_route_env *env, uint64_
          * outlives the module image): movabs rax, imm64; jmp rax; then int3. Anything else is refused. */
         const int own = env->rd8(landing) == 0x48 && env->rd8(landing + 1) == 0xb8 && env->rd8(landing + 10) == 0xff &&
                         env->rd8(landing + 11) == 0xe0;
-        for (i = own ? 12 : 0; i < PS5_ROUTE_LANDING_BYTES; ++i)
-            if (env->rd8(landing + i) != 0xcc) {
+        for (i = own ? 12 : 0; i < landing_len; ++i)
+            if (env->rd8(landing + i) != stock_landing[i]) {
                 ps5_route_restore_mapping(env, text_base, route);
-                return 6;                                /* neither stock padding nor our stub: refuse */
+                return 6;
             }
     }
     ps5_route_landing_bytes(want, handler);
@@ -210,7 +214,7 @@ static inline int ps5_cfi_route_install(const struct ps5_route_env *env, uint64_
     for (i = 0; i < PS5_ROUTE_LANDING_BYTES; ++i)
         if (env->rd8(landing + i) != want[i]) {
             for (i = 0; i < PS5_ROUTE_LANDING_BYTES; ++i)
-                env->wr8(landing + i, 0xcc);
+                env->wr8(landing + i, stock_landing[i]);
             ps5_route_restore_mapping(env, text_base, route);
             return 7;
         }
@@ -228,11 +232,15 @@ static inline int ps5_cfi_route_remove(const struct ps5_route_env *env, uint64_t
     unsigned i;
     if (!route || !route->installed)
         return 0;
-    for (i = 0; i < PS5_ROUTE_LANDING_BYTES; ++i)
-        env->wr8(route->landing_va + i, 0xcc);
-    for (i = 0; i < PS5_ROUTE_LANDING_BYTES; ++i)
-        if (env->rd8(route->landing_va + i) != 0xcc)
-            return 1;
+    {
+        ps5_u32 len;
+        const ps5_u8 *stock = ps5_fw_bytes(PS5_FW_PS5_BYTES_CFI_LANDING_STOCK, &len);
+        for (i = 0; i < len; ++i)
+            env->wr8(route->landing_va + i, stock[i]);
+        for (i = 0; i < len; ++i)
+            if (env->rd8(route->landing_va + i) != stock[i])
+                return 1;
+    }
     env->sync(text_base);
     route->installed = 0;
     ps5_route_restore_mapping(env, text_base, route);

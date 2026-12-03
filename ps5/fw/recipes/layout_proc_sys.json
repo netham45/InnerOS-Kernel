@@ -1,0 +1,3321 @@
+{
+  "schema": 1,
+  "family": "layout_proc_sys",
+  "helpers": [
+    {
+      "id": "h.layout_proc_sys.fetch",
+      "deps": [
+        "h.sysentvec",
+        "h.sysentvec_self"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.sysentvec"
+        },
+        {
+          "op": "read",
+          "width": 8,
+          "at_off": 176
+        },
+        {
+          "op": "thunk"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The live sysentvec fetch callback at +0xb0 points through its CFI thunk to the syscall argument fetch function."
+    },
+    {
+      "id": "h.layout_proc_sys.retval",
+      "deps": [
+        "h.sysentvec",
+        "h.sysentvec_self"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.sysentvec"
+        },
+        {
+          "op": "read",
+          "width": 8,
+          "at_off": 168
+        },
+        {
+          "op": "thunk"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The live sysentvec return-value callback at +0xa8 points through its CFI thunk to the return function."
+    },
+    {
+      "id": "h.layout_proc_sys.sendsig",
+      "deps": [
+        "h.sysentvec",
+        "h.sysentvec_self"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.sysentvec"
+        },
+        {
+          "op": "read",
+          "width": 8,
+          "at_off": 48
+        },
+        {
+          "op": "thunk"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The live sysentvec sendsig callback at +0x30 points through its CFI thunk to the signal-delivery function."
+    },
+    {
+      "id": "h.layout_proc_sys.xfast",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "0f 22 c0 b9 80 00 00 c0 0f 32 83 c8 01 0f 30 48 8d 05 [rel32:slot] b9 82 00 00 c0 48 89 c2 48 c1 ea 20 0f 30",
+          "take": "slot"
+        },
+        {
+          "op": "thunk"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The unique EFER-enable and wrmsr LSTAR initialization loads the kernel fast-syscall entry CFI thunk; following it identifies the register-save assembly entry."
+    },
+    {
+      "id": "h.layout_proc_sys.fork1",
+      "deps": [
+        "h.sys_fork"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.sys_fork"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_fork",
+            "len": 128
+          },
+          "bytes": "48 89 df 4c 89 f6 c7 45 b0 14 00 00 00 48 89 45 b8 e8 [rel32:callee] 85 c0",
+          "take": "callee"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The SYS_fork handler prepares its 0x30-byte fork_req in r14 and calls fork1 with the current thread in rdi and request in rsi."
+    },
+    {
+      "id": "h.layout_proc_sys.minuser_slot",
+      "deps": ["h.sysentvec_self"],
+      "trunk": [{"op":"ref","id":"h.sysentvec_self"},{"op":"add","n":"0x68"}],
+      "alternates": [],
+      "validators": [{"v":"in_data"}],
+      "why": "The independently self-checked stock sysentvec identifies the candidate zero qword immediately preceding the typed maxuser slot."
+    },
+    {
+      "id": "h.layout_proc_sys.vector_tail",
+      "deps": ["h.sysentvec_self"],
+      "trunk": [{"op":"ref","id":"h.sysentvec_self"},{"op":"add","n":"0x108"}],
+      "alternates": [],
+      "validators": [{"v":"in_data"}],
+      "why": "The stock vector's validated self-pointer occupies +0x108, followed by two eight-byte zero words making the observed clone extent."
+    },
+    {
+      "id": "h.layout_proc_sys.authid_predicate_0f",
+      "deps": ["kimports.kern_close"],
+      "trunk": [
+        {"op":"ref","id":"kimports.kern_close"},
+        {"op":"pattern","scope":{"in":"func","of":"kimports.kern_close","len":160},"bytes":"83 fe 02 77 ?? 48 8b bb 40 01 00 00 e8 [rel32:pred] 85 c0 75 10 48 8b bb 40 01 00 00 e8 [rel32:next] 85 c0 74 17","take":"pred"},
+        {"op":"pattern","scope":{"in":"range","from":"$","len":5},"bytes":"e9 [rel32:body]","take":"body"}
+      ],
+      "alternates": [],
+      "validators": [{"v":"func_start"}],
+      "why": "The kern_close descriptor-0..2 gate tests the Sony authid 0xf predicate first; follow its unique two-predicate call context through the entry jump to the predicate body."
+    },
+    {
+      "id": "h.layout_proc_sys.authid_predicate_10",
+      "deps": ["kimports.kern_close"],
+      "trunk": [
+        {"op":"ref","id":"kimports.kern_close"},
+        {"op":"pattern","scope":{"in":"func","of":"kimports.kern_close","len":160},"bytes":"48 8b bb 40 01 00 00 e8 [rel32:pred] 85 c0 74 17 be 0a 03 02 a0 48 89 df","take":"pred"},
+        {"op":"pattern","scope":{"in":"range","from":"$","len":5},"bytes":"e9 [rel32:body]","take":"body"}
+      ],
+      "alternates": [],
+      "validators": [{"v":"func_start"}],
+      "why": "The independent second authid predicate in kern_close's descriptor-0..2 gate tests Sony authid 0x10 and then reports failure; follow its own call through the entry jump."
+    },
+    {
+      "id": "h.layout_proc_sys.authid_10_field",
+      "deps": ["h.layout_proc_sys.authid_predicate_10"],
+      "trunk": [
+        {"op":"ref","id":"h.layout_proc_sys.authid_predicate_10"},
+        {"op":"pattern","scope":{"in":"func","of":"h.layout_proc_sys.authid_predicate_10","len":32},"bytes":"48 b9 10 00 00 00 00 00 00 48 31 c0 48 39 4f [u8:field] 0f 94 c0 5d c3","take":"field"}
+      ],
+      "alternates": [],
+      "validators": [{"v":"lt","n":"0x2000"}],
+      "why": "The second kern_close credential predicate independently compares credential authid 0x10 through its own one-byte ucred field displacement."
+    }
+  ],
+  "recipes": [
+    {
+      "id": "ps5.off.ucred.cr_authid",
+      "deps": ["h.layout_proc_sys.authid_predicate_0f","h.layout_proc_sys.authid_10_field"],
+      "trunk": [
+        {"op":"ref","id":"h.layout_proc_sys.authid_predicate_0f"},
+        {"op":"pattern","scope":{"in":"func","of":"h.layout_proc_sys.authid_predicate_0f","len":32},"bytes":"48 b9 0f 00 00 00 00 00 00 48 31 c0 48 39 4f [u8:field] 0f 94 c0 5d c3","take":"field"}
+      ],
+      "alternates": [],
+      "validators": [{"v":"agree","id":"h.layout_proc_sys.authid_10_field"},{"v":"lt","n":"0x2000"}],
+      "why": "Two separately called Sony authid predicates in the descriptor-0..2 kern_close path compare authid 0xf and 0x10 through the same ucred+field load; their captured field displacements must agree."
+    },
+    {
+      "id": "helpers.iface_clone_owner_magic_offset",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x200"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "This is a private interface-test callback-vector layout owned and allocated by the module, not a kernel-image struct; its fixed ABI member slot has no kernel use site."
+    },
+    {
+      "id": "helpers.private_vector_callback_active",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x210"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "This is a private interface-test callback-vector layout owned and allocated by the module, not a kernel-image struct; its fixed ABI member slot has no kernel use site."
+    },
+    {
+      "id": "helpers.private_vector_callback_owner",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x208"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "This is a private interface-test callback-vector layout owned and allocated by the module, not a kernel-image struct; its fixed ABI member slot has no kernel use site."
+    },
+    {
+      "id": "helpers.private_vector_original_fetch",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x228"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "This is a private interface-test callback-vector layout owned and allocated by the module, not a kernel-image struct; its fixed ABI member slot has no kernel use site."
+    },
+    {
+      "id": "helpers.private_vector_original_set",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x230"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "This is a private interface-test callback-vector layout owned and allocated by the module, not a kernel-image struct; its fixed ABI member slot has no kernel use site."
+    },
+    {
+      "id": "helpers.private_vector_original_syscall",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x220"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "This is a private interface-test callback-vector layout owned and allocated by the module, not a kernel-image struct; its fixed ABI member slot has no kernel use site."
+    },
+    {
+      "id": "helpers.private_vector_original_trap",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x238"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "This is a private interface-test callback-vector layout owned and allocated by the module, not a kernel-image struct; its fixed ABI member slot has no kernel use site."
+    },
+    {
+      "id": "helpers.private_vector_stock_sendsig_original",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x218"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "This is a private interface-test callback-vector layout owned and allocated by the module, not a kernel-image struct; its fixed ABI member slot has no kernel use site."
+    },
+    {
+      "id": "helpers.ucred.cr_ref",
+      "deps": [
+        "kimports.crhold"
+      ],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x0"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "kimports.crhold",
+            "len": 32
+          },
+          "bytes": "f0 83 07 01 48 89 f8"
+        }
+      ],
+      "why": "crhold atomically increments the first dword of ucred; the first field is offset 0 without a displacement byte."
+    },
+    {
+      "id": "kabi.offset.fork_req.fr_flags",
+      "deps": [
+        "kimports.fork1"
+      ],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x0"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "kimports.fork1",
+            "len": 128
+          },
+          "bytes": "44 8b 26 41 f7 c4 8b 8f 00 60"
+        }
+      ],
+      "why": "fork1 reads the first dword of fork_req from [rsi] as fork flags; zero offset has no displacement encoding."
+    },
+    {
+      "id": "kabi.offset.fork_req.fr_pages",
+      "deps": [
+        "kimports.fork1"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.fork1"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "kimports.fork1",
+            "len": 343
+          },
+          "bytes": "75 [rel8:jump36] 44 8b 76 [u8:field] 41 f7 c4 00 00 08 00",
+          "take": "field"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "ref",
+              "id": "kimports.fork1"
+            },
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "func",
+                "of": "kimports.fork1",
+                "len": 343
+              },
+              "bytes": "75 [rel8:jump42] 44 8b 76 [u8:field] 41 f7 c4 00 00 00 10",
+              "take": "field"
+            }
+          ],
+          "added_for": "13.60",
+          "why": "13.60 fork1 reads fr_pages at +0x8e (10.60 +0x7b); recompilation reorders flag checks and immediately tests 0x10000000 rather than 0x80000. The request-base RSI plus four is captured independently."
+        }
+      ],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "fork1 reads the pages count from its fork_req argument."
+    },
+    {
+      "id": "kabi.offset.fork_req.fr_pidp",
+      "deps": [
+        "kimports.fork1"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.fork1"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "kimports.fork1",
+            "len": 806
+          },
+          "bytes": "e9 [rel32:jump148] 48 8b 4e [u8:field] 48 85 c9",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "fork1 reads fork_req.fr_pidp from the request pointer rsi and initializes the pointed-to PID output."
+    },
+    {
+      "id": "kabi.offset.fork_req.fr_procp",
+      "deps": [
+        "kimports.fork1"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.fork1"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "kimports.fork1",
+            "len": 408
+          },
+          "bytes": "75 [rel8:jump54] 48 8b 4e [u8:field] 48 85 c9",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "fork1 reads fork_req.fr_procp from the request pointer rsi and initializes the pointed-to proc output."
+    },
+    {
+      "id": "kabi.offset.ksiginfo.ksi_signo",
+      "deps": [
+        "h.layout_proc_sys.sendsig"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.sendsig"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.sendsig",
+            "len": 301
+          },
+          "bytes": "4d 8b bc 24 60 04 00 00 8b 4e [u8:field] 48 89 73 38",
+          "take": "field"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "ref",
+              "id": "h.layout_proc_sys.sendsig"
+            },
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "func",
+                "of": "h.layout_proc_sys.sendsig",
+                "len": 301
+              },
+              "bytes": "4d 8b bc 24 60 04 00 00 8b 4e [u8:field] 48 89 73 40",
+              "take": "field"
+            }
+          ],
+          "added_for": "13.60",
+          "why": "Diff of h.layout_proc_sys.sendsig: the same mov field access is at +0x51 rather than +0x51 after recompilation; its captured field is 0x10 (10.60: 0x10)."
+        }
+      ],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "Stock sendsig reads the signo dword from its ksiginfo pointer rsi before building the signal frame."
+    },
+    {
+      "id": "kabi.offset.proc.p_comm",
+      "deps": [
+        "h.sys_exit"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.sys_exit"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_exit",
+            "len": 260
+          },
+          "bytes": "41 8b b7 bc 00 00 00 4d 8d a7 [u32:field] 4c 89 e2",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "The process exit syscall forms a pointer to its proc command name for its exit handling."
+    },
+    {
+      "id": "kabi.offset.proc.p_flag",
+      "deps": [
+        "h.sys_close"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.sys_close"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_close",
+            "len": 320
+          },
+          "bytes": "48 8b 43 08 f6 80 [u32:field] 04 75 [rel8:jump36]",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "The close syscall tests a process flag byte in its process context."
+    },
+    {
+      "id": "kabi.offset.proc.p_mtx",
+      "deps": [
+        "kimports.fork1"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.fork1"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "kimports.fork1",
+            "len": 1264
+          },
+          "bytes": "e8 [rel32:jump269] 4c 8d b3 [u32:field] 4c 89 f7",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "fork1 forms the address of the process mutex before locking it."
+    },
+    {
+      "id": "kabi.offset.proc.p_numthreads",
+      "deps": [
+        "kimports.thread_link"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.thread_link"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "kimports.thread_link",
+            "len": 349
+          },
+          "bytes": "48 89 43 18 ff 83 [u32:field] 49 c7 86 28 05 00 00 00 00 00 00",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "thread_link increments the owning process thread count after linking the thread."
+    },
+    {
+      "id": "kabi.offset.proc.p_pid",
+      "deps": [
+        "h.sys_exit"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.sys_exit"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_exit",
+            "len": 256
+          },
+          "bytes": "41 8b 0e 41 8b b7 [u32:field] 4d 8d a7 dc 05 00 00",
+          "take": "field"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "ref",
+              "id": "h.sys_exit"
+            },
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "func",
+                "of": "h.sys_exit",
+                "len": 256
+              },
+              "bytes": "41 8b 0e 41 8b b7 [u32:field] 4d 8d a7 e4 05 00 00",
+              "take": "field"
+            }
+          ],
+          "added_for": "13.60",
+          "why": "Diff of h.sys_exit: the same mov field access is at +0x21 rather than +0x21 after recompilation; its captured field is 0xbc (10.60: 0xbc)."
+        }
+      ],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "The exit syscall reads the current process PID, not a syscall argument."
+    },
+    {
+      "id": "kabi.offset.proc.p_sigacts",
+      "deps": [
+        "h.sys_sigaction"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.sys_sigaction"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_sigaction",
+            "len": 450
+          },
+          "bytes": "4c 89 bd 78 ff ff ff 4d 8b bf [u32:field] 31 f6",
+          "take": "field"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "ref",
+              "id": "h.sys_sigaction"
+            },
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "func",
+                "of": "h.sys_sigaction",
+                "len": 449
+              },
+              "bytes": "4c 89 7d 88 4d 8b bf [u32:field] 31 f6",
+              "take": "field"
+            }
+          ],
+          "added_for": "13.60",
+          "why": "Diff of h.sys_sigaction: the same mov field access is at +0xe5 rather than +0xe6 after recompilation; its captured field is 0xa8 (10.60: 0xa8)."
+        }
+      ],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "The sigaction syscall obtains the process signal-action object through p_sigacts."
+    },
+    {
+      "id": "kabi.offset.proc.p_sysent",
+      "deps": [
+        "h.sys_read"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.sys_read"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_read",
+            "len": 281
+          },
+          "bytes": "48 8b 40 08 48 8b 80 [u32:field] f6 80 a1 00 00 00 01",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "The read syscall follows td_proc to p_sysent before loading the syscall vector, with the write syscall as independent agreement."
+    },
+    {
+      "id": "kabi.offset.proc.p_threads",
+      "deps": [
+        "kimports.thread_alloc"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.thread_alloc"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "kimports.thread_alloc",
+            "len": 1011
+          },
+          "bytes": "e8 [rel32:jump255] 49 8b 7e [u8:field] 48 89 de",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "Thread allocation follows the proc p_threads linked-list head through proc register r14."
+    },
+    {
+      "id": "kabi.offset.proc.p_ucred",
+      "deps": [
+        "kimports.fork1"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.fork1"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "kimports.fork1",
+            "len": 1531
+          },
+          "bytes": "45 31 ff 48 8b 7b [u8:field] e8 [rel32:jump337]",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "On fork rollback, fork1 reads the child proc credential from the new proc before releasing its reference."
+    },
+    {
+      "id": "kabi.offset.proc.p_vmspace",
+      "deps": [
+        "h.layout_proc_sys.fetch"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.fetch"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.fetch",
+            "len": 961
+          },
+          "bytes": "49 8b b7 00 0a 00 00 49 8b bf [u32:field] 48 8b 96 d0 00 00 00",
+          "take": "field"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "ref",
+              "id": "h.layout_proc_sys.fetch"
+            },
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "func",
+                "of": "h.layout_proc_sys.fetch",
+                "len": 959
+              },
+              "bytes": "49 8b b7 08 0a 00 00 49 8b bf [u32:field] 48 8b 96 d0 00 00 00",
+              "take": "field"
+            }
+          ],
+          "added_for": "13.60",
+          "why": "Diff of h.layout_proc_sys.fetch: the same mov field access is at +0x2e3 rather than +0x2e5 after recompilation; its captured field is 0x200 (10.60: 0x200)."
+        }
+      ],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "The syscall fetch/dispatch path reads the current process vmspace before copyin."
+    },
+    {
+      "id": "kabi.offset.sigaction.sa_flags",
+      "deps": [
+        "h.sys_sigaction"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.sys_sigaction"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_sigaction",
+            "len": 1024
+          },
+          "bytes": "72 [rel8:jump37] 83 7d [u8:field] 7f 0f 87 [rel32:jump39]",
+          "take": "field"
+        },
+        {
+          "op": "add",
+          "n": "-0xb0"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x20"
+        }
+      ],
+      "why": "sys_sigaction copies user sigaction to rbp-0x50 then reads signal action flags at rbp-0x48; the displacement minus the local-copy origin recovers its struct offset."
+    },
+    {
+      "id": "kabi.offset.sigaction.sa_handler",
+      "deps": [
+        "h.sys_sigaction"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.sys_sigaction"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_sigaction",
+            "len": 1024
+          },
+          "bytes": "0f 87 [rel32:jump35] 48 83 7d [u8:field] 02 72 [rel8:jump37]",
+          "take": "field"
+        },
+        {
+          "op": "add",
+          "n": "-0xb0"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x20"
+        }
+      ],
+      "why": "sys_sigaction copies user sigaction to rbp-0x50 then reads handler pointer at rbp-0x50; the displacement minus the local-copy origin recovers its struct offset."
+    },
+    {
+      "id": "kabi.offset.sigaction.sa_mask",
+      "deps": [
+        "h.sys_sigaction"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.sys_sigaction"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_sigaction",
+            "len": 1024
+          },
+          "bytes": "e9 [rel32:jump128] 48 8b 55 [u8:field] 44 89 e8",
+          "take": "field"
+        },
+        {
+          "op": "add",
+          "n": "-0xb0"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x20"
+        }
+      ],
+      "why": "sys_sigaction copies user sigaction to rbp-0x50 then reads mask at rbp-0x44; the displacement minus the local-copy origin recovers its struct offset."
+    },
+    {
+      "id": "kabi.offset.sigacts.ps_flag",
+      "deps": [
+        "h.sys_sigaction"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.sys_sigaction"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_sigaction",
+            "len": 672
+          },
+          "bytes": "75 [rel8:jump103] 41 8b 87 [u32:field] a8 03",
+          "take": "field"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "ref",
+              "id": "h.sys_sigaction"
+            },
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "func",
+                "of": "h.sys_sigaction",
+                "len": 669
+              },
+              "bytes": "75 [rel8:jump105] 41 8b 87 [u32:field] a8 02",
+              "take": "field"
+            }
+          ],
+          "added_for": "13.60",
+          "why": "Diff of h.sys_sigaction: the same mov field access is at +0x1c1 rather than +0x1c4 after recompilation; its captured field is 0xca0 (10.60: 0xca0)."
+        }
+      ],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "sigaction reads ps_flag from the process sigacts after obtaining p_sigacts."
+    },
+    {
+      "id": "kabi.offset.sigacts.ps_mtx",
+      "deps": [
+        "h.sys_sigaction",
+        "ps5.off.proc.lock_word"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.sys_sigaction"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_sigaction",
+            "len": 512
+          },
+          "bytes": "31 c9 49 8d bf [u32:field] 48 89 7d 88",
+          "take": "field"
+        },
+        {
+          "op": "add",
+          "n": "-0x18"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "ref",
+              "id": "h.sys_sigaction"
+            },
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "func",
+                "of": "h.sys_sigaction",
+                "len": 512
+              },
+              "bytes": "31 c9 49 8d bf [u32:field] 48 89 bd 70 ff ff ff",
+              "take": "field"
+            },
+            {
+              "op": "add",
+              "n": "-0x18"
+            }
+          ],
+          "added_for": "13.60",
+          "why": "Diff: sigacts lock-word address formation moves to +0xf2 inside sys_sigaction; lock-word displacement remains +0xcc0."
+        }
+      ],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "sigaction locks the process sigacts at the embedded mutex lock word (+0x18 inside a mutex); capture +0xcc0 and subtract 0x18 to recover ps_mtx."
+    },
+    {
+      "id": "kabi.offset.syscall_args.args",
+      "deps": [
+        "h.layout_proc_sys.fetch"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.fetch"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.fetch",
+            "len": 375
+          },
+          "bytes": "8b 04 06 49 8d 77 [u8:field] 41 89 47 50",
+          "take": "field"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "ref",
+              "id": "h.layout_proc_sys.fetch"
+            },
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "func",
+                "of": "h.layout_proc_sys.fetch",
+                "len": 345
+              },
+              "bytes": "49 8d 7c cd 00 4d 8d 67 [u8:field] 0f 43 c2",
+              "take": "field"
+            }
+          ],
+          "added_for": "13.60",
+          "why": "Diff of h.layout_proc_sys.fetch: the same lea field access is at +0x7d rather than +0x9b after recompilation; its captured field is 0x10 (10.60: 0x10)."
+        }
+      ],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "fetch_syscall_args addresses the arguments array to populate the copied syscall arguments."
+    },
+    {
+      "id": "kabi.offset.syscall_args.callp",
+      "deps": [
+        "h.layout_proc_sys.fetch"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.fetch"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.fetch",
+            "len": 360
+          },
+          "bytes": "48 8d 14 06 49 89 57 [u8:field] 42 8d 14 f5 00 00 00 00",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "fetch_syscall_args records the chosen sysent entry pointer in callp."
+    },
+    {
+      "id": "kabi.offset.syscall_args.code",
+      "deps": [
+        "h.layout_proc_sys.fetch"
+      ],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x0"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.fetch",
+            "len": 128
+          },
+          "bytes": "8b 45 ?? 89 06"
+        }
+      ],
+      "why": "fetch_syscall_args copies the syscall number into the first word of syscall_args; the destination [rsi] encodes no displacement."
+    },
+    {
+      "id": "kabi.offset.syscall_args.narg",
+      "deps": [
+        "h.layout_proc_sys.fetch"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.fetch"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.fetch",
+            "len": 379
+          },
+          "bytes": "49 8d 77 10 41 89 47 [u8:field] e8 [rel32:jump47]",
+          "take": "field"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "ref",
+              "id": "h.layout_proc_sys.fetch"
+            },
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "func",
+                "of": "h.layout_proc_sys.fetch",
+                "len": 382
+              },
+              "bytes": "4c 89 e6 41 89 47 [u8:field] e8 [rel32:jump48]",
+              "take": "field"
+            }
+          ],
+          "added_for": "13.60",
+          "why": "Diff of h.layout_proc_sys.fetch: the same mov field access is at +0xa2 rather than +0x9f after recompilation; its captured field is 0x50 (10.60: 0x50)."
+        }
+      ],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "fetch_syscall_args stores the resolved argument count in syscall_args.narg."
+    },
+    {
+      "id": "kabi.offset.sysent.sy_call",
+      "deps": [
+        "h.sysent"
+      ],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x8"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "range",
+            "from": "h.sysent",
+            "len": 48
+          },
+          "bytes": "00 00 00 00 00 00 00 00 [u32:call_low] ff ff ff ff"
+        }
+      ],
+      "why": "The structurally resolved first sysent entry has its sy_call kernel pointer at +8; the first 8 bytes are the zero-argument count/padding, and the pointer high dword is ffffffff. Its CFI thunk is followed by syscall handler anchors."
+    },
+    {
+      "id": "kabi.offset.sysent.sy_narg",
+      "deps": [
+        "h.layout_proc_sys.fetch"
+      ],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x0"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.fetch",
+            "len": 256
+          },
+          "bytes": "8b 04 06"
+        }
+      ],
+      "why": "fetch_syscall_args reads sysent.sy_narg from the entry selected via the 0x30-byte stride; entry base has no encoded displacement."
+    },
+    {
+      "id": "kabi.offset.sysentvec.sv_fetch_syscall_args",
+      "deps": [
+        "h.layout_proc_sys.fetch"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.fetch"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.fetch",
+            "len": 731
+          },
+          "bytes": "48 8d 0d [rel32:rip162] 4c 8b a0 [u32:field] 4c 89 e0",
+          "take": "field"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "ref",
+              "id": "h.layout_proc_sys.fetch"
+            },
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "func",
+                "of": "h.layout_proc_sys.fetch",
+                "len": 725
+              },
+              "bytes": "49 8b 87 08 0a 00 00 4c 8b a0 [u32:field] 48 8d 05 [rel32:rip162]",
+              "take": "field"
+            }
+          ],
+          "added_for": "13.60",
+          "why": "Diff of h.layout_proc_sys.fetch: the same mov field access is at +0x1f9 rather than +0x1ff after recompilation; its captured field is 0xb0 (10.60: 0xb0)."
+        }
+      ],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "The fetch path loads p_sysent then reads the fetch callback from the resulting sysentvec, before its CFI check."
+    },
+    {
+      "id": "kabi.offset.sysentvec.sv_size",
+      "deps": [
+        "h.layout_proc_sys.fetch"
+      ],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x0"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.fetch",
+            "len": 512
+          },
+          "bytes": "31 d2 3b 06 48 8b 76 08"
+        }
+      ],
+      "why": "syscall fetch compares the syscall number to the dword at sysentvec+0, then loads sv_table at +8; the compare has no encoded displacement."
+    },
+    {
+      "id": "kabi.offset.sysentvec.sv_table",
+      "deps": [
+        "h.layout_proc_sys.fetch"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.fetch"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.fetch",
+            "len": 336
+          },
+          "bytes": "3b 06 48 8b 76 [u8:field] 49 8d 7c cd 00",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "fetch_syscall_args loads sysentvec.sv_table after reading the process p_sysent and bounding the syscall number."
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_cs",
+      "deps": [
+        "h.layout_proc_sys.sendsig"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.sendsig"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.sendsig",
+            "len": 1433
+          },
+          "bytes": "31 d2 49 89 8f [u32:field] 31 c9",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "Signal delivery writes the user CS selector into the actual saved trapframe reached via td_frame."
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_ds",
+      "deps": [
+        "h.layout_proc_sys.sendsig"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.sendsig"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.sendsig",
+            "len": 1449
+          },
+          "bytes": "48 63 05 [rel32:rip264] 66 41 89 87 [u16:field] 00 00 49 89 87 08 01 00 00",
+          "take": "field"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "ref",
+              "id": "h.layout_proc_sys.sendsig"
+            },
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "func",
+                "of": "h.layout_proc_sys.sendsig",
+                "len": 1465
+              },
+              "bytes": "0f b7 05 [rel32:rip268] 66 41 89 87 [u16:field] 00 00 48 63 05 [rel32:rip270]",
+              "take": "field"
+            }
+          ],
+          "added_for": "13.60",
+          "why": "Diff of h.layout_proc_sys.sendsig: the same mov field access is at +0x4dd rather than +0x4cd after recompilation; its captured field is 0x8e (10.60: 0x8e)."
+        }
+      ],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "Signal delivery writes the user DS selector into the saved trapframe."
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_err",
+      "deps": [
+        "h.layout_proc_sys.retval"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.retval"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.retval",
+            "len": 302
+          },
+          "bytes": "48 8b 87 60 04 00 00 48 8b 88 [u32:field] 48 29 88 e8 00 00 00",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "The syscall return path reads the saved trap error code to adjust RIP."
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_es",
+      "deps": [
+        "h.layout_proc_sys.sendsig"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.sendsig"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.sendsig",
+            "len": 1464
+          },
+          "bytes": "49 89 87 08 01 00 00 66 41 89 87 [u16:field] 00 00 0f b7 05 [rel32:rip268]",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "Signal delivery writes the user ES selector into the saved trapframe."
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_flags",
+      "deps": [
+        "h.layout_proc_sys.sendsig"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.sendsig"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.sendsig",
+            "len": 1496
+          },
+          "bytes": "66 41 89 47 7e 41 c7 87 [u32:field] 01 00 00 00 48 8b 43 48",
+          "take": "field"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "ref",
+              "id": "h.layout_proc_sys.sendsig"
+            },
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "func",
+                "of": "h.layout_proc_sys.sendsig",
+                "len": 1519
+              },
+              "bytes": "66 41 89 47 7e 41 c7 87 [u32:field] 01 00 00 00 48 8b 43 50",
+              "take": "field"
+            }
+          ],
+          "added_for": "13.60",
+          "why": "Diff of h.layout_proc_sys.sendsig: the same mov field access is at +0x513 rather than +0x4fc after recompilation; its captured field is 0x88 (10.60: 0x88)."
+        }
+      ],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "Signal delivery writes the saved frame flags field."
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_fs",
+      "deps": [
+        "h.layout_proc_sys.sendsig"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.sendsig"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.sendsig",
+            "len": 1479
+          },
+          "bytes": "0f b7 05 [rel32:rip268] 66 41 89 47 [u8:field] 0f b7 05 [rel32:rip270]",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "Signal delivery writes the user FS selector into the saved trapframe."
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_gs",
+      "deps": [
+        "h.layout_proc_sys.sendsig"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.sendsig"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.sendsig",
+            "len": 1491
+          },
+          "bytes": "0f b7 05 [rel32:rip270] 66 41 89 47 [u8:field] 41 c7 87 88 00 00 00 01 00 00 00",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "Signal delivery writes the user GS selector into the saved trapframe."
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_r10",
+      "deps": [
+        "h.layout_proc_sys.retval"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.retval"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.retval",
+            "len": 327
+          },
+          "bytes": "48 8b 48 18 48 89 48 [u8:field] 48 8b 87 f8 03 00 00",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "The syscall return path writes saved R10 in the trapframe."
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_rax",
+      "deps": [
+        "h.layout_proc_sys.fetch"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.fetch"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.fetch",
+            "len": 259
+          },
+          "bytes": "49 8b 9d 00 01 00 00 41 8b 45 [u8:field] 89 06",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "The syscall fetch reads the syscall number from saved trapframe RAX."
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_rcx",
+      "deps": [
+        "h.layout_proc_sys.retval"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.retval"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.retval",
+            "len": 323
+          },
+          "bytes": "48 8b 87 60 04 00 00 48 8b 48 [u8:field] 48 89 48 48",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "The syscall return path restores saved RCX from the frame."
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_rdi",
+      "deps": [
+        "h.layout_proc_sys.fetch"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.fetch"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.fetch",
+            "len": 276
+          },
+          "bytes": "75 [rel8:jump18] 41 8b 45 [u8:field] 41 be 05 00 00 00",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "The syscall fetch obtains first syscall argument from saved trapframe RDI."
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_rdx",
+      "deps": [
+        "h.layout_proc_sys.fetch"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.fetch"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.fetch",
+            "len": 469
+          },
+          "bytes": "48 c7 81 08 04 00 00 00 00 00 00 49 8b 45 [u8:field] 48 89 81 10 04 00 00",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "The fetch path obtains the third syscall argument from saved trapframe RDX."
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_rflags",
+      "deps": [
+        "h.layout_proc_sys.retval"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.retval"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.retval",
+            "len": 285
+          },
+          "bytes": "48 8b 87 60 04 00 00 48 83 a0 [u32:field] fe 5d",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "The syscall return path clears carry in saved trapframe flags."
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_rip",
+      "deps": [
+        "h.layout_proc_sys.retval"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.retval"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.retval",
+            "len": 309
+          },
+          "bytes": "48 8b 88 e0 00 00 00 48 29 88 [u32:field] 48 8b 87 60 04 00 00",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "The return path adjusts the saved trapframe instruction pointer after a syscall."
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_rsp",
+      "deps": [
+        "h.layout_proc_sys.fetch"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.fetch"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.fetch",
+            "len": 256
+          },
+          "bytes": "48 89 7d d0 49 8b 9d [u32:field] 41 8b 45 30",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "fetch_syscall_args obtains the user stack pointer from the current trapframe."
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_ss",
+      "deps": [
+        "h.layout_proc_sys.sendsig"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.sendsig"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.sendsig",
+            "len": 1457
+          },
+          "bytes": "66 41 89 87 8e 00 00 00 49 89 87 [u32:field] 66 41 89 87 8c 00 00 00",
+          "take": "field"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "ref",
+              "id": "h.layout_proc_sys.sendsig"
+            },
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "func",
+                "of": "h.layout_proc_sys.sendsig",
+                "len": 1480
+              },
+              "bytes": "48 63 05 [rel32:rip270] 49 89 87 [u32:field] 66 41 89 87 8c 00 00 00",
+              "take": "field"
+            }
+          ],
+          "added_for": "13.60",
+          "why": "Diff of h.layout_proc_sys.sendsig: the same mov field access is at +0x4ec rather than +0x4d5 after recompilation; its captured field is 0x108 (10.60: 0x108)."
+        }
+      ],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "Signal delivery writes the user SS selector into the saved trapframe."
+    },
+    {
+      "id": "kabi.size.fork_req",
+      "deps": [
+        "h.sys_fork"
+      ],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x30"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_fork",
+            "len": 128
+          },
+          "bytes": "4c 8d 75 b0 be 30 00 00 00 4c 89 f7"
+        }
+      ],
+      "why": "fork syscall zeroes the 0x30-byte fork_req stack object before passing it to fork1."
+    },
+    {
+      "id": "kabi.size.sigaction",
+      "deps": [
+        "h.sys_sigaction"
+      ],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x20"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_sigaction",
+            "len": 128
+          },
+          "bytes": "48 8d 7d 90 be 20 00 00 00"
+        }
+      ],
+      "why": "The sigaction handler clears a 0x20-byte sigaction local copy before importing the user action."
+    },
+    {
+      "id": "kabi.size.syscall_args",
+      "deps": [
+        "h.layout_proc_sys.fetch"
+      ],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x58"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.fetch",
+            "len": 256
+          },
+          "bytes": "41 89 47 50"
+        }
+      ],
+      "why": "The fetch callback writes the final 4-byte narg field at +0x50 in its eight-byte-aligned syscall_args object, establishing size 0x58."
+    },
+    {
+      "id": "kabi.size.sysent",
+      "deps": [
+        "h.layout_proc_sys.fetch"
+      ],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x30"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.fetch",
+            "len": 256
+          },
+          "bytes": "48 8d 04 40 48 c1 e0 04 48 8d 14 06"
+        }
+      ],
+      "why": "fetch_syscall_args indexes syscall entries by n*3*16 = 0x30 bytes, the sysent stride."
+    },
+    {
+      "id": "kabi.size.trapframe",
+      "deps": [
+        "kimports.cpu_copy_thread"
+      ],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x110"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "kimports.cpu_copy_thread",
+            "len": 256
+          },
+          "bytes": "ba 10 01 00 00 49 8b bf 60 04 00 00 48 8b b3 60 04 00 00"
+        }
+      ],
+      "why": "cpu_copy_thread copies exactly 0x110 bytes from old td_frame to new td_frame."
+    },
+    {
+      "id": "ps5.off.proc.lock_word",
+      "deps": [
+        "h.sys_sigaction"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.sys_sigaction"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_sigaction",
+            "len": 424
+          },
+          "bytes": "31 c9 49 8d bf [u32:field] 48 89 bd 60 ff ff ff",
+          "take": "field"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "ref",
+              "id": "h.sys_sigaction"
+            },
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "func",
+                "of": "h.sys_sigaction",
+                "len": 426
+              },
+              "bytes": "4c 89 cb 49 8d bf [u32:field] 48 89 bd 68 ff ff ff",
+              "take": "field"
+            }
+          ],
+          "added_for": "13.60",
+          "why": "Diff of h.sys_sigaction: the same lea field access is at +0xce rather than +0xcc after recompilation; its captured field is 0x148 (10.60: 0x148)."
+        }
+      ],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "sigaction forms the process lock word at proc+0x148 before entering its lock primitive."
+    },
+    {
+      "id": "ps5.off.proc_sysent",
+      "deps": [
+        "kabi.offset.proc.p_sysent"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kabi.offset.proc.p_sysent"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "agree",
+          "id": "kabi.offset.proc.p_sysent"
+        }
+      ],
+      "why": "The consumer names the same field as kabi.offset.proc.p_sysent, so follow its instruction-derived displacement rather than duplicating an offset."
+    },
+    {
+      "id": "kabi.offset.proc.p_emuldata",
+      "deps": [
+        "ps5.off.ldt_proc_ldt"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "ps5.off.ldt_proc_ldt"
+        },
+        {
+          "op": "add",
+          "n": "0x70"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "POSITIONAL (as the golden derivation, RA \u00a74; docs/ps5_p3/endpoint_readiness.md:232): proc p_md/proc_ldt is followed by p_itcallout (+0x18, size 0x40), p_acflag (+0x58), p_peers (+0x60), p_leader (+0x68), then unused application-owned p_emuldata (+0x70). No kernel-instruction consumer of the emuldata slot exists; its ownership and shifted layout require review on each new firmware."
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_rsi",
+      "deps": [
+        "h.layout_proc_sys.xfast"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.xfast"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.xfast",
+            "len": 660
+          },
+          "bytes": "48 89 3c 24 48 89 74 24 [u8:field] 48 89 54 24 10",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "Xfast_syscall writes the incoming user RSI register into saved trapframe RSI."
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_r8",
+      "deps": [
+        "h.layout_proc_sys.xfast"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.xfast"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.xfast",
+            "len": 675
+          },
+          "bytes": "4c 89 54 24 18 4c 89 44 24 [u8:field] 4c 89 4c 24 28",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "Xfast_syscall writes incoming R8 to saved trapframe R8."
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_r9",
+      "deps": [
+        "h.layout_proc_sys.xfast"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.xfast"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.xfast",
+            "len": 680
+          },
+          "bytes": "4c 89 44 24 20 4c 89 4c 24 [u8:field] 48 c7 44 24 48 11 ca 15 05",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "Xfast_syscall writes incoming R9 to saved trapframe R9."
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_rbx",
+      "deps": [
+        "h.layout_proc_sys.xfast"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.xfast"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.xfast",
+            "len": 699
+          },
+          "bytes": "48 89 44 24 30 48 89 5c 24 [u8:field] 48 89 6c 24 40",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "Xfast_syscall writes incoming RBX to saved trapframe RBX."
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_rbp",
+      "deps": [
+        "h.layout_proc_sys.xfast"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.xfast"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.xfast",
+            "len": 704
+          },
+          "bytes": "48 89 5c 24 38 48 89 6c 24 [u8:field] 4c 89 64 24 58",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "Xfast_syscall writes incoming RBP to saved trapframe RBP."
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_r12",
+      "deps": [
+        "h.layout_proc_sys.xfast"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.xfast"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.xfast",
+            "len": 709
+          },
+          "bytes": "48 89 6c 24 40 4c 89 64 24 [u8:field] 4c 89 6c 24 60",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "Xfast_syscall writes incoming R12 to saved trapframe R12."
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_r13",
+      "deps": [
+        "h.layout_proc_sys.xfast"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.xfast"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.xfast",
+            "len": 714
+          },
+          "bytes": "4c 89 64 24 58 4c 89 6c 24 [u8:field] 4c 89 74 24 68",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "Xfast_syscall writes incoming R13 to saved trapframe R13."
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_r14",
+      "deps": [
+        "h.layout_proc_sys.xfast"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.xfast"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.xfast",
+            "len": 719
+          },
+          "bytes": "4c 89 6c 24 60 4c 89 74 24 [u8:field] 4c 89 7c 24 70",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "Xfast_syscall writes incoming R14 to saved trapframe R14."
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_r15",
+      "deps": [
+        "h.layout_proc_sys.xfast"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.xfast"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.xfast",
+            "len": 724
+          },
+          "bytes": "4c 89 74 24 68 4c 89 7c 24 [u8:field] c7 84 24 88 00 00 00 01 00 00 00",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "Xfast_syscall writes incoming R15 to saved trapframe R15."
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_r11",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "4c 89 54 24 48 4c 89 5c 24 [u8:r11] 4c 89 64 24 58 4c 89 6c 24 60 4c 89 74 24 68 4c 89 7c 24 70 c7 84 24 88 00 00 00 01 00 00 00 9c 48 81 24 24 ff fb fb ff 9d f6 84 24 f0 00 00 00 03 0f 85 [rel32:branch] 83 7c 24 [u8:trapno] 03 0f 85 [rel32:branch2]",
+          "take": "r11"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x110"
+        }
+      ],
+      "why": "The unique breakpoint IDT entry saves incoming R11 in the trapframe before checking trap number 3 and optionally invoking the debugger."
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_trapno",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "48 81 ec e8 00 00 00 c7 44 24 [u8:trapno] 03 00 00 00 48 c7 84 24 [u32:addr] 00 00 00 00",
+          "take": "trapno"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x110"
+        }
+      ],
+      "why": "The breakpoint IDT stub writes exception number 3 into the trap number slot immediately before zeroing the fault-address slot."
+    },
+    {
+      "id": "kabi.offset.trapframe.tf_addr",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "48 81 ec e8 00 00 00 c7 44 24 [u8:trapno] 03 00 00 00 48 c7 84 24 [u32:addr] 00 00 00 00",
+          "take": "addr"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x110"
+        }
+      ],
+      "why": "The breakpoint IDT stub initializes the saved fault-address slot to zero immediately after writing exception number 3."
+    },
+    {
+      "id": "inline.struct.proc.p_children",
+      "deps": [
+        "h.layout_proc_sys.fork1"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.fork1"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.fork1",
+            "len": 4701
+          },
+          "bytes": "4c 89 ee 49 c7 84 24 [u32:field] 00 00 00 00 31 d2",
+          "take": "field"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "ref",
+              "id": "h.layout_proc_sys.fork1"
+            },
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "func",
+                "of": "h.layout_proc_sys.fork1",
+                "len": 4692
+              },
+              "bytes": "4c 89 ee 48 c7 83 [u32:field] 00 00 00 00 31 d2",
+              "take": "field"
+            }
+          ],
+          "added_for": "13.60",
+          "why": "Fork insertion recompiled at fork1+0x118c (was +0x1195); changed registers, but the same list/parent field displacement remains 0xf8."
+        }
+      ],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "fork1 initializes the new child p_children LIST_HEAD before linking to the effective parent."
+    },
+    {
+      "id": "inline.struct.proc.p_pptr",
+      "deps": [
+        "h.layout_proc_sys.fork1"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.fork1"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.fork1",
+            "len": 4876
+          },
+          "bytes": "49 89 8c 24 00 01 00 00 49 89 84 24 [u32:field] 48 8b 88 f8 00 00 00",
+          "take": "field"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "ref",
+              "id": "h.layout_proc_sys.fork1"
+            },
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "func",
+                "of": "h.layout_proc_sys.fork1",
+                "len": 4864
+              },
+              "bytes": "48 89 8b 00 01 00 00 48 89 83 [u32:field] 48 8b 88 f8 00 00 00",
+              "take": "field"
+            }
+          ],
+          "added_for": "13.60",
+          "why": "Fork insertion recompiled at fork1+0x1238 (was +0x1244); changed registers, but the same list/parent field displacement remains 0xe0."
+        }
+      ],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "fork1 writes the effective parent pointer into child proc.p_pptr under the tree lock."
+    },
+    {
+      "id": "inline.struct.proc.p_sibling",
+      "deps": [
+        "h.layout_proc_sys.fork1"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.fork1"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.fork1",
+            "len": 4897
+          },
+          "bytes": "48 05 f8 00 00 00 49 89 8c 24 [u32:field] 48 85 c9",
+          "take": "field"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "ref",
+              "id": "h.layout_proc_sys.fork1"
+            },
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "func",
+                "of": "h.layout_proc_sys.fork1",
+                "len": 4884
+              },
+              "bytes": "48 05 f8 00 00 00 48 89 8b [u32:field] 48 85 c9",
+              "take": "field"
+            }
+          ],
+          "added_for": "13.60",
+          "why": "Fork insertion recompiled at fork1+0x124c (was +0x1259); changed registers, but the same list/parent field displacement remains 0xe8."
+        }
+      ],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "fork1 links the new child p_sibling to the old first sibling when inserting in the parent children list."
+    },
+    {
+      "id": "inline.struct.proc.p_list",
+      "deps": [
+        "h.layout_proc_sys.fork1"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.fork1"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.fork1",
+            "len": 2820
+          },
+          "bytes": "4c 89 25 [rel32:rip695] 49 89 44 24 [u8:field] ff 05 [rel32:rip697]",
+          "take": "field"
+        },
+        {
+          "op": "add",
+          "n": "-0x8"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "ref",
+              "id": "h.layout_proc_sys.fork1"
+            },
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "func",
+                "of": "h.layout_proc_sys.fork1",
+                "len": 2812
+              },
+              "bytes": "48 89 1d [rel32:rip692] 48 89 43 [u8:field] ff 05 [rel32:rip694]",
+              "take": "field"
+            },
+            {
+              "op": "add",
+              "n": "-0x8"
+            }
+          ],
+          "added_for": "13.60",
+          "why": "Fork insertion recompiled at fork1+0xa34 (was +0xa3c); changed registers, but the same list/parent field displacement remains 0x0."
+        }
+      ],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "fork1 inserts a new child at the global allproc LIST_HEAD: its second LIST_ENTRY pointer at child+8 stores the allproc head address, and preceding store to [child] sets first pointer, so p_list starts 8 bytes before the captured backlink."
+    },
+    {
+      "id": "kabi.offset.ksiginfo.ksi_code",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "89 8d [s32:code] 44 89 7d [s8:trap] 48 89 45 [s8:addr] 0f 84 [rel32:branch] 44 89 ea 4c 8b ad 90 fe ff ff",
+          "take": "code"
+        },
+        {
+          "op": "add",
+          "n": "0xa0"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x70"
+        }
+      ],
+      "why": "Trap signal-construction zeroes a ksiginfo object at rbp-0xa0 and writes its signal code at a captured negative rbp displacement; adding 0xa0 converts to the struct offset."
+    },
+    {
+      "id": "kabi.offset.ksiginfo.ksi_trapno",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "89 8d [s32:code] 44 89 7d [s8:trap] 48 89 45 [s8:addr] 0f 84 [rel32:branch] 44 89 ea 4c 8b ad 90 fe ff ff",
+          "take": "trap"
+        },
+        {
+          "op": "add",
+          "n": "0xa0"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x70"
+        }
+      ],
+      "why": "Trap signal-construction zeroes a ksiginfo object at rbp-0xa0 and writes its trap number at a captured negative rbp displacement; adding 0xa0 converts to the struct offset."
+    },
+    {
+      "id": "kabi.offset.ksiginfo.ksi_addr",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "89 8d [s32:code] 44 89 7d [s8:trap] 48 89 45 [s8:addr] 0f 84 [rel32:branch] 44 89 ea 4c 8b ad 90 fe ff ff",
+          "take": "addr"
+        },
+        {
+          "op": "add",
+          "n": "0xa0"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x70"
+        }
+      ],
+      "why": "Trap signal-construction zeroes a ksiginfo object at rbp-0xa0 and writes its fault address at a captured negative rbp displacement; adding 0xa0 converts to the struct offset."
+    },
+    {
+      "id": "kabi.offset.proc.p_siglist",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "48 8b 43 08 8b 88 [u32:field] 85 c9 75 ?? 83 b8 ?? ?? ?? ?? 00",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "Signal-pending checker gets proc from td+8 and tests the four consecutive proc signal bitset words starting at p_siglist, separately from td pending bits."
+    },
+    {
+      "id": "kabi.offset.sysent.sy_thrcnt",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "8b 4e [u8:field] 31 c0 f6 c1 01",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "The syscall thrcnt helper reads the sysent entry passed through syscall_args.callp at +0x2c and tests its thread-count control flags."
+    },
+    {
+      "id": "kabi.offset.sysentvec.sv_flags",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "b8 ff 00 04 00 23 83 [u32:field] 3d 09 00 04 00 0f 85 [rel32:fail]",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "Sysentvec initialization masks the vector feature flags with 0x400ff then compares 0x40009, identifying its scalar flags field."
+    },
+    {
+      "id": "kabi.offset.sysentvec.sv_maxuser",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "48 8b 90 [u32:sysent] b8 16 00 00 00 48 3b 4a [u8:field] 0f 83 [rel32:err]",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "User-address guard follows p_sysent and compares the copied user pointer against sysentvec.sv_maxuser before EINVAL."
+    },
+    {
+      "id": "kabi.offset.sysentvec.sv_sendsig",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "49 8b 84 24 [u32:proc] 4d 89 f5 4c 8b 60 [u8:field] 48 8d 05 [rel32:table]",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "Signal delivery follows process p_sysent to its sendsig callback slot, loading the callback just before CFI range checking."
+    },
+    {
+      "id": "kabi.offset.sysentvec.sv_set_syscall_retval",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "49 8b 87 [u32:proc] 4c 8b b8 [u32:field] 48 8d 05 [rel32:table]",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "Syscall dispatcher follows process p_sysent and loads set_syscall_retval callback immediately before its CFI check."
+    },
+    {
+      "id": "kabi.offset.sysentvec.sv_thread_detach",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "49 8b 86 [u32:proc] 4c 8b b0 [u32:field] 4d 85 f6 75 ?? 48 89 df e8 [rel32:cleanup]",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "Single-thread exit follows proc p_sysent and invokes nonnull thread-detach callback before terminal cleanup."
+    },
+    {
+      "id": "kabi.offset.sysentvec.sv_trap",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "48 8b 85 90 fe ff ff 48 8b 80 [u32:proc] 4c 8b a8 [u32:field] 4d 85 ed",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "User page-fault handler loads sysentvec.sv_trap after following p_sysent; null callback falls back to native fault and signal path."
+    },
+    {
+      "id": "kabi.offset.sysent.sy_flags",
+      "deps": [
+        "kabi.offset.sysent.sy_thrcnt"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kabi.offset.sysent.sy_thrcnt"
+        },
+        {
+          "op": "add",
+          "n": "-0x4"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "range",
+            "from": "h.sysent",
+            "len": 48
+          },
+          "bytes": "00 00 00 00 01 00 00 00"
+        },
+        {
+          "v": "lt",
+          "n": "0x30"
+        }
+      ],
+      "why": "The structurally anchored sysent first entry has consecutive sy_flags=0 and sy_thrcnt=1 dwords at +0x28/+0x2c; the independently instruction-derived sy_thrcnt field minus four bytes identifies sy_flags."
+    },
+    {
+      "id": "kabi.offset.sysentvec.sv_minuser",
+      "deps": [
+        "kabi.offset.sysentvec.sv_maxuser",
+        "h.sysentvec_self",
+        "h.layout_proc_sys.minuser_slot"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kabi.offset.sysentvec.sv_maxuser"
+        },
+        {
+          "op": "add",
+          "n": "-0x8"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {"v":"pattern","scope":{"in":"range","from":"h.layout_proc_sys.minuser_slot","len":8},"bytes":"00 00 00 00 00 00 00 00"},
+        {
+          "v": "lt",
+          "n": "0x120"
+        }
+      ],
+      "why": "POSITIONAL (as the golden derivation, RA \u00a73): proposed sv_minuser is the zero qword immediately preceding typed sv_maxuser (+0x70). The kernel lower-bound code reads +0x60 instead, so +0x68 remains a candidate field without a typed reader; review before trusting on new firmware."
+    },
+    {
+      "id": "kabi.size.sysentvec",
+      "deps": [
+        "kabi.offset.sysentvec.sv_thread_detach",
+        "h.sysentvec_self",
+        "h.layout_proc_sys.vector_tail"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kabi.offset.sysentvec.sv_thread_detach"
+        },
+        {
+          "op": "add",
+          "n": "0x38"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {"v":"pattern","scope":{"in":"range","from":"h.layout_proc_sys.vector_tail","len":24},"bytes":"[u64:self] 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"},
+        {
+          "v": "lt",
+          "n": "0x200"
+        }
+      ],
+      "why": "The 0x120-byte stock vector clone extent comprises the self-pointer at +0x108 and two trailing eight-byte zero qwords +0x110/+0x118 (RA \u00a73); field copy extent is structural, not proven declared C sizeof."
+    },
+    {
+      "id": "ps5.off.proc.state",
+      "deps": [
+        "h.layout_proc_sys.fork1"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.fork1"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.fork1",
+            "len": 2740
+          },
+          "bytes": "e8 [rel32:jump681] 41 c7 84 24 [u32:field] 00 00 00 00 45 89 ac 24 bc 00 00 00",
+          "take": "field"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "ref",
+              "id": "h.layout_proc_sys.fork1"
+            },
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "func",
+                "of": "h.layout_proc_sys.fork1",
+                "len": 2736
+              },
+              "bytes": "e8 [rel32:jump678] c7 83 [u32:field] 00 00 00 00 44 89 ab bc 00 00 00",
+              "take": "field"
+            }
+          ],
+          "added_for": "13.60",
+          "why": "Fork insertion recompiled at fork1+0x9e8 (was +0x9ec); changed registers, but the same list/parent field displacement remains 0xb8."
+        }
+      ],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "fork1 initializes the newly allocated child process state before assigning its PID and linking allproc."
+    },
+    {
+      "id": "ps5.off.proc.p_reaper",
+      "deps": [
+        "h.layout_proc_sys.fork1"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.fork1"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.fork1",
+            "len": 4868
+          },
+          "bytes": "48 89 c8 49 89 8c 24 [u32:field] 49 89 84 24 e0 00 00 00",
+          "take": "field"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "ref",
+              "id": "h.layout_proc_sys.fork1"
+            },
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "func",
+                "of": "h.layout_proc_sys.fork1",
+                "len": 4857
+              },
+              "bytes": "48 89 c8 48 89 8b [u32:field] 48 89 83 e0 00 00 00",
+              "take": "field"
+            }
+          ],
+          "added_for": "13.60",
+          "why": "Fork insertion recompiled at fork1+0x1231 (was +0x123c); changed registers, but the same list/parent field displacement remains 0x100."
+        }
+      ],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "fork1 copies the effective parent reaper pointer into the new proc under the process tree lock."
+    },
+    {
+      "id": "ps5.off.proc.p3c0",
+      "deps": [
+        "h.layout_proc_sys.fork1"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.layout_proc_sys.fork1"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.layout_proc_sys.fork1",
+            "len": 6012
+          },
+          "bytes": "4c 8b 75 80 49 8b bc 24 [u32:field] 4c 89 f6",
+          "take": "field"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "ref",
+              "id": "h.layout_proc_sys.fork1"
+            },
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "func",
+                "of": "h.layout_proc_sys.fork1",
+                "len": 5940
+              },
+              "bytes": "4c 8b 7d 90 48 8b bb [u32:field] 4c 89 fe",
+              "take": "field"
+            }
+          ],
+          "added_for": "13.60",
+          "why": "Fork insertion recompiled at fork1+0x166c (was +0x16b4); changed registers, but the same list/parent field displacement remains 0x3c0."
+        }
+      ],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "fork1 inspects the child process descriptor pointer at proc+0x3c0 on descriptor-creation path."
+    },
+    {
+      "id": "ps5.off.proc.p570",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "48 8b 9e [u32:field] 48 85 db 0f 84 [rel32:exit] 83 39 00",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "vmspace_exec event handler reads the per-process Sony object pointer from proc argument rsi before acting on the event; it shifts +8 in 13.60."
+    },
+    {
+      "id": "ps5.off.proc_info.type",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 8b 47 [u8:field] 5d c3 90 90 90 90 90 90 90 55 48 89 e5 83 bf [u32:next] 02",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "The proc-info type getter reads the dword at [rdi+field]; its callers compare result to 0x2000100 on special thread-charge path. Adjacent state predicate distinguishes identical small getters."
+    },
+    {
+      "id": "ps5.off.sigacts.caught",
+      "deps": [
+        "h.sys_sigaction"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.sys_sigaction"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_sigaction",
+            "len": 1273
+          },
+          "bytes": "49 83 3c c7 00 43 8b 84 af [u32:field] 74 [rel8:jump256]",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "sigaction indexes the 128-bit caught-signal set in sigacts at +0xc60 after acquiring the process signal-action lock."
+    },
+    {
+      "id": "ps5.off.proc.gate",
+      "deps": [
+        "kimports.copyin"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.copyin"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "kimports.copyin",
+            "len": 176
+          },
+          "bytes": "65 48 8b 04 25 00 00 00 00 48 8b 40 08 80 b8 [u32:field] 00 75 ?? 48 b8 ff ff ff ff ff 7f 00 00",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x2000"
+        }
+      ],
+      "why": "copyin loads current td from gs:0, td_proc at +8, and rejects copying when the process gate byte is nonzero; same access is +0x591 on 13.60."
+    }
+  ]
+}

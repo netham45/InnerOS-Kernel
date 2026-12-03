@@ -1,0 +1,1825 @@
+{
+  "schema": 1,
+  "family": "cfi_loader",
+  "helpers": [
+    {
+      "id": "h.cfi_loader.entries.syscall",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "48 8b 95 f8 fe ff ff 48 8d 0d [rel32:table] 48 8b 45 80 4c 8b 60 08 4c 89 e0 48 29 c8 ?{0,40} 48 3d [u32:bound] 0f 87",
+          "take": "bound"
+        },
+        {
+          "op": "add",
+          "n": "0x1"
+        }
+      ],
+      "alternates": [
+        {
+          "added_for": "13.60",
+          "why": "The recompiled checker in 13.60 changes its register flow and bound; its same callback load and range check capture the new bound.",
+          "steps": [
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "text"
+              },
+              "bytes": "44 89 c6 ba 13 00 00 00 44 89 f9 41 ff d5 4c 89 f7 e8 [rel32:call] 49 8b 46 38 4c 8b 78 08 48 8d 05 [rel32:table] 4c 29 f8 48 c1 c8 03 48 3d [u32:bound] 77 ??",
+              "take": "bound"
+            },
+            {
+              "op": "add",
+              "n": "0x1"
+            }
+          ]
+        }
+      ],
+      "validators": [],
+      "why": "The syscall callback checker subtracts its thunk-table base, divides by eight and compares with the inclusive last entry; bound + 1 is the exact number of 8-byte CFI slots."
+    },
+    {
+      "id": "h.cfi_loader.entries.trap",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "4d 85 ed 74 2c 48 8d 05 [rel32:table] 4c 89 e9 48 29 c1 48 c1 c9 03 48 81 f9 [u32:bound] 0f 87",
+          "take": "bound"
+        },
+        {
+          "op": "add",
+          "n": "0x1"
+        }
+      ],
+      "alternates": [
+        {
+          "added_for": "13.60",
+          "why": "The recompiled checker in 13.60 changes its register flow and bound; its same callback load and range check capture the new bound.",
+          "steps": [
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "text"
+              },
+              "bytes": "4d 8b 7d 28 4d 85 ff 0f 84 [rel32:branch] 48 8d 05 [rel32:table] 4c 29 f8 48 c1 c8 03 48 3d [u32:bound] 0f 87",
+              "take": "bound"
+            },
+            {
+              "op": "add",
+              "n": "0x1"
+            }
+          ]
+        }
+      ],
+      "validators": [],
+      "why": "The trap callback checker subtracts its thunk-table base, divides by eight and compares with the inclusive last entry; bound + 1 is the exact number of 8-byte CFI slots."
+    },
+    {
+      "id": "h.cfi_loader.entries.retval",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "4c 8b b8 a8 00 00 00 48 8d 05 [rel32:table] 4c 89 f9 48 29 c1 48 c1 c9 03 48 81 f9 [u32:bound] 0f 87",
+          "take": "bound"
+        },
+        {
+          "op": "add",
+          "n": "0x1"
+        }
+      ],
+      "alternates": [
+        {
+          "added_for": "13.60",
+          "why": "The recompiled checker in 13.60 changes its register flow and bound; its same callback load and range check capture the new bound.",
+          "steps": [
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "text"
+              },
+              "bytes": "48 89 fb 4c 8b 70 30 48 8d 05 [rel32:table] 4c 29 f0 48 c1 c8 03 48 3d [u32:bound] 0f 87",
+              "take": "bound"
+            },
+            {
+              "op": "add",
+              "n": "0x1"
+            }
+          ]
+        }
+      ],
+      "validators": [],
+      "why": "The retval callback checker subtracts its thunk-table base, divides by eight and compares with the inclusive last entry; bound + 1 is the exact number of 8-byte CFI slots."
+    },
+    {
+      "id": "h.cfi_loader.entries.sendsig",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "49 8b 84 24 00 0a 00 00 4d 89 f5 4c 8b 60 30 48 8d 05 [rel32:table] 4c 89 e1 48 29 c1 48 c1 c9 03 48 83 f9 [u8:bound] 0f 87",
+          "take": "bound"
+        },
+        {
+          "op": "add",
+          "n": "0x1"
+        }
+      ],
+      "alternates": [
+        {
+          "added_for": "13.60",
+          "why": "The recompiled checker in 13.60 changes its register flow and bound; its same callback load and range check capture the new bound.",
+          "steps": [
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "text"
+              },
+              "bytes": "4c 8b 73 48 48 8d 05 [rel32:table] 4c 29 f0 48 c1 c8 03 48 3d [u32:bound] 0f 87",
+              "take": "bound"
+            },
+            {
+              "op": "add",
+              "n": "0x1"
+            }
+          ]
+        }
+      ],
+      "validators": [],
+      "why": "The sendsig callback checker subtracts its thunk-table base, divides by eight and compares with the inclusive last entry; bound + 1 is the exact number of 8-byte CFI slots."
+    },
+    {
+      "id": "h.cfi_loader.entries.upcall",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "4d 8b be 08 01 00 00 4d 85 ff 74 ?? 48 8d 05 [rel32:table] 4c 89 f9 48 29 c1 48 c1 c9 03 48 81 f9 [u32:bound] 0f 87",
+          "take": "bound"
+        },
+        {
+          "op": "add",
+          "n": "0x1"
+        }
+      ],
+      "alternates": [
+        {
+          "added_for": "13.60",
+          "why": "The recompiled checker in 13.60 changes its register flow and bound; its same callback load and range check capture the new bound.",
+          "steps": [
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "text"
+              },
+              "bytes": "48 39 30 74 17 48 8d 34 d1 48 8b b9 00 08 00 00 48 8d 15 [rel32:arg] e8 [rel32:call] 4c 8b 60 08 48 8d 05 [rel32:table] 4c 29 e0 48 c1 c8 03 48 3d [u32:bound] 0f 87 [rel32:fail] 8b 55 b0 48 89 df 4c 89 fe 41 ff d4",
+              "take": "bound"
+            },
+            {
+              "op": "add",
+              "n": "0x1"
+            }
+          ]
+        }
+      ],
+      "validators": [],
+      "why": "The upcall callback checker subtracts its thunk-table base, divides by eight and compares with the inclusive last entry; bound + 1 is the exact number of 8-byte CFI slots."
+    },
+    {
+      "id": "h.cfi_loader.temporary",
+      "deps": [
+        "ps5.cfi.table.syscall",
+        "h.cfi_loader.entries.syscall",
+        "ps5.cfi.route.iface.ext_free",
+        "ps5.cfi.route.core.sendsig",
+        "ps5.cfi.route.iface.sv_retval",
+        "ps5.cfi.route.core.retval"
+      ],
+      "trunk": [
+        {
+          "op": "cfi_route",
+          "table": "ps5.cfi.table.syscall",
+          "entries": "h.cfi_loader.entries.syscall",
+          "rank": 0,
+          "exclude": [
+            "ps5.cfi.route.iface.ext_free",
+            "ps5.cfi.route.core.sendsig",
+            "ps5.cfi.route.iface.sv_retval",
+            "ps5.cfi.route.core.retval"
+          ],
+          "landing_len": 32
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "In the syscall callback CFI class, the 0th 10.60 census-qualified free slot is the existing h.cfi_loader.temporary 10.60 choice; after reserving earlier selected routes, choose the same deterministic rank on other firmwares. Requires an e9 thunk, 32 int3 landing, no other code references, and excludes already selected thunks and landings. This is candidate selection, not on-device proof of admission."
+    },
+    {
+      "id": "h.cfi_loader.pair_0",
+      "deps": [
+        "ps5.cfi.table.syscall",
+        "h.cfi_loader.entries.syscall",
+        "ps5.cfi.route.iface.ext_free",
+        "ps5.cfi.route.core.sendsig",
+        "ps5.cfi.route.iface.sv_retval",
+        "ps5.cfi.route.core.retval",
+        "h.cfi_loader.temporary"
+      ],
+      "trunk": [
+        {
+          "op": "cfi_route",
+          "table": "ps5.cfi.table.syscall",
+          "entries": "h.cfi_loader.entries.syscall",
+          "rank": 0,
+          "exclude": [
+            "ps5.cfi.route.iface.ext_free",
+            "ps5.cfi.route.core.sendsig",
+            "ps5.cfi.route.iface.sv_retval",
+            "ps5.cfi.route.core.retval",
+            "h.cfi_loader.temporary"
+          ],
+          "landing_len": 32
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "In the syscall callback CFI class, the 1th 10.60 census-qualified free slot is the existing h.cfi_loader.pair_0 10.60 choice; after reserving earlier selected routes, choose the same deterministic rank on other firmwares. Requires an e9 thunk, 32 int3 landing, no other code references, and excludes already selected thunks and landings. This is candidate selection, not on-device proof of admission."
+    },
+    {
+      "id": "h.cfi_loader.pair_1",
+      "deps": [
+        "ps5.cfi.table.syscall",
+        "h.cfi_loader.entries.syscall",
+        "ps5.cfi.route.iface.ext_free",
+        "ps5.cfi.route.core.sendsig",
+        "ps5.cfi.route.iface.sv_retval",
+        "ps5.cfi.route.core.retval",
+        "h.cfi_loader.temporary",
+        "h.cfi_loader.pair_0",
+        "ps5.cfi.route.iface.sysent",
+        "ps5.cfi.route.core.syscall",
+        "ps5.cfi.route.core.fetch",
+        "ps5.cfi.route.core.dispatch"
+      ],
+      "trunk": [
+        {
+          "op": "cfi_route",
+          "table": "ps5.cfi.table.syscall",
+          "entries": "h.cfi_loader.entries.syscall",
+          "rank": 0,
+          "exclude": [
+            "ps5.cfi.route.iface.ext_free",
+            "ps5.cfi.route.core.sendsig",
+            "ps5.cfi.route.iface.sv_retval",
+            "ps5.cfi.route.core.retval",
+            "h.cfi_loader.temporary",
+            "h.cfi_loader.pair_0",
+            "ps5.cfi.route.iface.sysent",
+            "ps5.cfi.route.core.syscall",
+            "ps5.cfi.route.core.fetch",
+            "ps5.cfi.route.core.dispatch"
+          ],
+          "landing_len": 32
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "In the syscall callback CFI class, the 6th 10.60 census-qualified free slot is the existing h.cfi_loader.pair_1 10.60 choice; after reserving earlier selected routes, choose the same deterministic rank on other firmwares. Requires an e9 thunk, 32 int3 landing, no other code references, and excludes already selected thunks and landings. This is candidate selection, not on-device proof of admission."
+    },
+    {
+      "id": "h.cfi_loader.pair_2",
+      "deps": [
+        "ps5.cfi.table.syscall",
+        "h.cfi_loader.entries.syscall",
+        "ps5.cfi.route.iface.ext_free",
+        "ps5.cfi.route.core.sendsig",
+        "ps5.cfi.route.iface.sv_retval",
+        "ps5.cfi.route.core.retval",
+        "h.cfi_loader.temporary",
+        "h.cfi_loader.pair_0",
+        "ps5.cfi.route.iface.sysent",
+        "ps5.cfi.route.core.syscall",
+        "ps5.cfi.route.core.fetch",
+        "ps5.cfi.route.core.dispatch",
+        "h.cfi_loader.pair_1"
+      ],
+      "trunk": [
+        {
+          "op": "cfi_route",
+          "table": "ps5.cfi.table.syscall",
+          "entries": "h.cfi_loader.entries.syscall",
+          "rank": 40,
+          "exclude": [
+            "ps5.cfi.route.iface.ext_free",
+            "ps5.cfi.route.core.sendsig",
+            "ps5.cfi.route.iface.sv_retval",
+            "ps5.cfi.route.core.retval",
+            "h.cfi_loader.temporary",
+            "h.cfi_loader.pair_0",
+            "ps5.cfi.route.iface.sysent",
+            "ps5.cfi.route.core.syscall",
+            "ps5.cfi.route.core.fetch",
+            "ps5.cfi.route.core.dispatch",
+            "h.cfi_loader.pair_1"
+          ],
+          "landing_len": 32
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "In the syscall callback CFI class, the 47th 10.60 census-qualified free slot is the existing h.cfi_loader.pair_2 10.60 choice; after reserving earlier selected routes, choose the same deterministic rank on other firmwares. Requires an e9 thunk, 32 int3 landing, no other code references, and excludes already selected thunks and landings. This is candidate selection, not on-device proof of admission."
+    },
+    {
+      "id": "h.cfi_loader.pair_3",
+      "deps": [
+        "ps5.cfi.table.syscall",
+        "h.cfi_loader.entries.syscall",
+        "ps5.cfi.route.iface.ext_free",
+        "ps5.cfi.route.core.sendsig",
+        "ps5.cfi.route.iface.sv_retval",
+        "ps5.cfi.route.core.retval",
+        "h.cfi_loader.temporary",
+        "h.cfi_loader.pair_0",
+        "ps5.cfi.route.iface.sysent",
+        "ps5.cfi.route.core.syscall",
+        "ps5.cfi.route.core.fetch",
+        "ps5.cfi.route.core.dispatch",
+        "h.cfi_loader.pair_1",
+        "h.cfi_loader.pair_2"
+      ],
+      "trunk": [
+        {
+          "op": "cfi_route",
+          "table": "ps5.cfi.table.syscall",
+          "entries": "h.cfi_loader.entries.syscall",
+          "rank": 48,
+          "exclude": [
+            "ps5.cfi.route.iface.ext_free",
+            "ps5.cfi.route.core.sendsig",
+            "ps5.cfi.route.iface.sv_retval",
+            "ps5.cfi.route.core.retval",
+            "h.cfi_loader.temporary",
+            "h.cfi_loader.pair_0",
+            "ps5.cfi.route.iface.sysent",
+            "ps5.cfi.route.core.syscall",
+            "ps5.cfi.route.core.fetch",
+            "ps5.cfi.route.core.dispatch",
+            "h.cfi_loader.pair_1",
+            "h.cfi_loader.pair_2"
+          ],
+          "landing_len": 32
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "In the syscall callback CFI class, the 56th 10.60 census-qualified free slot is the existing h.cfi_loader.pair_3 10.60 choice; after reserving earlier selected routes, choose the same deterministic rank on other firmwares. Requires an e9 thunk, 32 int3 landing, no other code references, and excludes already selected thunks and landings. This is candidate selection, not on-device proof of admission."
+    },
+    {
+      "id": "h.cfi_loader.pipe_resize",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {"in": "text"},
+          "bytes": "49 8d be 70 01 00 00 4c 89 fe e8 [rel32:lock] 4c 89 f7 be 00 40 00 00 e8 [rel32:resize] 41 c7 86 00 01 00 00 ff ff ff ff",
+          "take": "resize"
+        }
+      ],
+      "alternates": [],
+      "validators": [{"v": "func_start"}],
+      "why": "The pipe initialization path takes its pipe lock, calls the pipe buffer resize routine with a 0x4000-byte initial allocation, then initializes the pipe bookkeeping sentinel. The call's rel32 target locates the resize routine by its pipe caller and behavior, not by a prologue."
+    },
+    {
+      "id": "h.cfi_loader.pipe_read_capacity",
+      "deps": ["h.cfi_loader.pipe_resize"],
+      "trunk": [
+        {"op": "ref", "id": "h.cfi_loader.pipe_resize"},
+        {
+          "op": "pattern",
+          "scope": {"in": "func", "of": "$", "len": 560},
+          "bytes": "48 8b 73 [u8:buffer] 8b 53 [u8:capacity] 48 8b 3d [rel32:allocator] 48 01 f2",
+          "take": "capacity"
+        }
+      ],
+      "alternates": [],
+      "validators": [{"v": "lt", "n": "0x80"}],
+      "why": "When freeing the old pipe buffer, the resize routine reads its capacity field to compute the original allocation extent; this is independent of the later capacity store."
+    },
+    {
+      "id": "h.cfi_loader.pipe_read_buffer",
+      "deps": ["h.cfi_loader.pipe_resize"],
+      "trunk": [
+        {"op": "ref", "id": "h.cfi_loader.pipe_resize"},
+        {
+          "op": "pattern",
+          "scope": {"in": "func", "of": "$", "len": 560},
+          "bytes": "48 8b 73 [u8:buffer] 8b 53 [u8:capacity] 48 8b 3d [rel32:allocator] 48 01 f2",
+          "take": "buffer"
+        }
+      ],
+      "alternates": [],
+      "validators": [{"v": "lt", "n": "0x80"}],
+      "why": "The resize routine reads the old pipe buffer pointer before freeing its allocation; this confirms the later store addresses that same pointer field."
+    }
+  ],
+  "recipes": [
+    {
+      "id": "ps5.cfi.route.iface.ext_free",
+      "deps": [
+        "ps5.cfi.table.sendsig",
+        "h.cfi_loader.entries.sendsig"
+      ],
+      "trunk": [
+        {
+          "op": "cfi_route",
+          "table": "ps5.cfi.table.sendsig",
+          "entries": "h.cfi_loader.entries.sendsig",
+          "rank": 0,
+          "exclude": [],
+          "landing_len": 32
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "In the sendsig callback CFI class, the 0th 10.60 census-qualified free slot is the existing ps5.cfi.route.iface.ext_free 10.60 choice; after reserving earlier selected routes, choose the same deterministic rank on other firmwares. Requires an e9 thunk, 32 int3 landing, no other code references, and excludes already selected thunks and landings. This is candidate selection, not on-device proof of admission."
+    },
+    {
+      "id": "ps5.cfi.route.core.sendsig",
+      "deps": [
+        "ps5.cfi.table.sendsig",
+        "h.cfi_loader.entries.sendsig",
+        "ps5.cfi.route.iface.ext_free"
+      ],
+      "trunk": [
+        {
+          "op": "cfi_route",
+          "table": "ps5.cfi.table.sendsig",
+          "entries": "h.cfi_loader.entries.sendsig",
+          "rank": 0,
+          "exclude": [
+            "ps5.cfi.route.iface.ext_free"
+          ],
+          "landing_len": 32
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "In the sendsig callback CFI class, the 1th 10.60 census-qualified free slot is the existing ps5.cfi.route.core.sendsig 10.60 choice; after reserving earlier selected routes, choose the same deterministic rank on other firmwares. Requires an e9 thunk, 32 int3 landing, no other code references, and excludes already selected thunks and landings. This is candidate selection, not on-device proof of admission."
+    },
+    {
+      "id": "ps5.cfi.route.iface.sv_retval",
+      "deps": [
+        "ps5.cfi.table.retval",
+        "h.cfi_loader.entries.retval",
+        "ps5.cfi.route.iface.ext_free",
+        "ps5.cfi.route.core.sendsig"
+      ],
+      "trunk": [
+        {
+          "op": "cfi_route",
+          "table": "ps5.cfi.table.retval",
+          "entries": "h.cfi_loader.entries.retval",
+          "rank": 0,
+          "exclude": [
+            "ps5.cfi.route.iface.ext_free",
+            "ps5.cfi.route.core.sendsig"
+          ],
+          "landing_len": 32
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "In the retval callback CFI class, the 0th 10.60 census-qualified free slot is the existing ps5.cfi.route.iface.sv_retval 10.60 choice; after reserving earlier selected routes, choose the same deterministic rank on other firmwares. Requires an e9 thunk, 32 int3 landing, no other code references, and excludes already selected thunks and landings. This is candidate selection, not on-device proof of admission."
+    },
+    {
+      "id": "ps5.cfi.route.core.retval",
+      "deps": [
+        "ps5.cfi.table.retval",
+        "h.cfi_loader.entries.retval",
+        "ps5.cfi.route.iface.ext_free",
+        "ps5.cfi.route.core.sendsig",
+        "ps5.cfi.route.iface.sv_retval"
+      ],
+      "trunk": [
+        {
+          "op": "cfi_route",
+          "table": "ps5.cfi.table.retval",
+          "entries": "h.cfi_loader.entries.retval",
+          "rank": 0,
+          "exclude": [
+            "ps5.cfi.route.iface.ext_free",
+            "ps5.cfi.route.core.sendsig",
+            "ps5.cfi.route.iface.sv_retval"
+          ],
+          "landing_len": 32
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "In the retval callback CFI class, the 1th 10.60 census-qualified free slot is the existing ps5.cfi.route.core.retval 10.60 choice; after reserving earlier selected routes, choose the same deterministic rank on other firmwares. Requires an e9 thunk, 32 int3 landing, no other code references, and excludes already selected thunks and landings. This is candidate selection, not on-device proof of admission."
+    },
+    {
+      "id": "ps5.cfi.route.iface.sysent",
+      "deps": [
+        "ps5.cfi.table.syscall",
+        "h.cfi_loader.entries.syscall",
+        "ps5.cfi.route.iface.ext_free",
+        "ps5.cfi.route.core.sendsig",
+        "ps5.cfi.route.iface.sv_retval",
+        "ps5.cfi.route.core.retval",
+        "h.cfi_loader.temporary",
+        "h.cfi_loader.pair_0"
+      ],
+      "trunk": [
+        {
+          "op": "cfi_route",
+          "table": "ps5.cfi.table.syscall",
+          "entries": "h.cfi_loader.entries.syscall",
+          "rank": 0,
+          "exclude": [
+            "ps5.cfi.route.iface.ext_free",
+            "ps5.cfi.route.core.sendsig",
+            "ps5.cfi.route.iface.sv_retval",
+            "ps5.cfi.route.core.retval",
+            "h.cfi_loader.temporary",
+            "h.cfi_loader.pair_0"
+          ],
+          "landing_len": 32
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "In the syscall callback CFI class, the 2th 10.60 census-qualified free slot is the existing ps5.cfi.route.iface.sysent 10.60 choice; after reserving earlier selected routes, choose the same deterministic rank on other firmwares. Requires an e9 thunk, 32 int3 landing, no other code references, and excludes already selected thunks and landings. This is candidate selection, not on-device proof of admission."
+    },
+    {
+      "id": "ps5.cfi.route.core.syscall",
+      "deps": [
+        "ps5.cfi.table.syscall",
+        "h.cfi_loader.entries.syscall",
+        "ps5.cfi.route.iface.ext_free",
+        "ps5.cfi.route.core.sendsig",
+        "ps5.cfi.route.iface.sv_retval",
+        "ps5.cfi.route.core.retval",
+        "h.cfi_loader.temporary",
+        "h.cfi_loader.pair_0",
+        "ps5.cfi.route.iface.sysent"
+      ],
+      "trunk": [
+        {
+          "op": "cfi_route",
+          "table": "ps5.cfi.table.syscall",
+          "entries": "h.cfi_loader.entries.syscall",
+          "rank": 0,
+          "exclude": [
+            "ps5.cfi.route.iface.ext_free",
+            "ps5.cfi.route.core.sendsig",
+            "ps5.cfi.route.iface.sv_retval",
+            "ps5.cfi.route.core.retval",
+            "h.cfi_loader.temporary",
+            "h.cfi_loader.pair_0",
+            "ps5.cfi.route.iface.sysent"
+          ],
+          "landing_len": 32
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "In the syscall callback CFI class, the 3th 10.60 census-qualified free slot is the existing ps5.cfi.route.core.syscall 10.60 choice; after reserving earlier selected routes, choose the same deterministic rank on other firmwares. Requires an e9 thunk, 32 int3 landing, no other code references, and excludes already selected thunks and landings. This is candidate selection, not on-device proof of admission."
+    },
+    {
+      "id": "ps5.cfi.route.core.fetch",
+      "deps": [
+        "ps5.cfi.table.syscall",
+        "h.cfi_loader.entries.syscall",
+        "ps5.cfi.route.iface.ext_free",
+        "ps5.cfi.route.core.sendsig",
+        "ps5.cfi.route.iface.sv_retval",
+        "ps5.cfi.route.core.retval",
+        "h.cfi_loader.temporary",
+        "h.cfi_loader.pair_0",
+        "ps5.cfi.route.iface.sysent",
+        "ps5.cfi.route.core.syscall"
+      ],
+      "trunk": [
+        {
+          "op": "cfi_route",
+          "table": "ps5.cfi.table.syscall",
+          "entries": "h.cfi_loader.entries.syscall",
+          "rank": 0,
+          "exclude": [
+            "ps5.cfi.route.iface.ext_free",
+            "ps5.cfi.route.core.sendsig",
+            "ps5.cfi.route.iface.sv_retval",
+            "ps5.cfi.route.core.retval",
+            "h.cfi_loader.temporary",
+            "h.cfi_loader.pair_0",
+            "ps5.cfi.route.iface.sysent",
+            "ps5.cfi.route.core.syscall"
+          ],
+          "landing_len": 32
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "In the syscall callback CFI class, the 4th 10.60 census-qualified free slot is the existing ps5.cfi.route.core.fetch 10.60 choice; after reserving earlier selected routes, choose the same deterministic rank on other firmwares. Requires an e9 thunk, 32 int3 landing, no other code references, and excludes already selected thunks and landings. This is candidate selection, not on-device proof of admission."
+    },
+    {
+      "id": "ps5.cfi.route.core.dispatch",
+      "deps": [
+        "ps5.cfi.table.syscall",
+        "h.cfi_loader.entries.syscall",
+        "ps5.cfi.route.iface.ext_free",
+        "ps5.cfi.route.core.sendsig",
+        "ps5.cfi.route.iface.sv_retval",
+        "ps5.cfi.route.core.retval",
+        "h.cfi_loader.temporary",
+        "h.cfi_loader.pair_0",
+        "ps5.cfi.route.iface.sysent",
+        "ps5.cfi.route.core.syscall",
+        "ps5.cfi.route.core.fetch"
+      ],
+      "trunk": [
+        {
+          "op": "cfi_route",
+          "table": "ps5.cfi.table.syscall",
+          "entries": "h.cfi_loader.entries.syscall",
+          "rank": 0,
+          "exclude": [
+            "ps5.cfi.route.iface.ext_free",
+            "ps5.cfi.route.core.sendsig",
+            "ps5.cfi.route.iface.sv_retval",
+            "ps5.cfi.route.core.retval",
+            "h.cfi_loader.temporary",
+            "h.cfi_loader.pair_0",
+            "ps5.cfi.route.iface.sysent",
+            "ps5.cfi.route.core.syscall",
+            "ps5.cfi.route.core.fetch"
+          ],
+          "landing_len": 32
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "In the syscall callback CFI class, the 5th 10.60 census-qualified free slot is the existing ps5.cfi.route.core.dispatch 10.60 choice; after reserving earlier selected routes, choose the same deterministic rank on other firmwares. Requires an e9 thunk, 32 int3 landing, no other code references, and excludes already selected thunks and landings. This is candidate selection, not on-device proof of admission."
+    },
+    {
+      "id": "ps5.cfi.route.iface.soupcall",
+      "deps": [
+        "ps5.cfi.table.upcall",
+        "h.cfi_loader.entries.upcall",
+        "ps5.cfi.route.iface.ext_free",
+        "ps5.cfi.route.core.sendsig",
+        "ps5.cfi.route.iface.sv_retval",
+        "ps5.cfi.route.core.retval",
+        "h.cfi_loader.temporary",
+        "h.cfi_loader.pair_0",
+        "ps5.cfi.route.iface.sysent",
+        "ps5.cfi.route.core.syscall",
+        "ps5.cfi.route.core.fetch",
+        "ps5.cfi.route.core.dispatch",
+        "h.cfi_loader.pair_1",
+        "h.cfi_loader.pair_2",
+        "h.cfi_loader.pair_3"
+      ],
+      "trunk": [
+        {
+          "op": "cfi_route",
+          "table": "ps5.cfi.table.upcall",
+          "entries": "h.cfi_loader.entries.upcall",
+          "rank": 0,
+          "exclude": [
+            "ps5.cfi.route.iface.ext_free",
+            "ps5.cfi.route.core.sendsig",
+            "ps5.cfi.route.iface.sv_retval",
+            "ps5.cfi.route.core.retval",
+            "h.cfi_loader.temporary",
+            "h.cfi_loader.pair_0",
+            "ps5.cfi.route.iface.sysent",
+            "ps5.cfi.route.core.syscall",
+            "ps5.cfi.route.core.fetch",
+            "ps5.cfi.route.core.dispatch",
+            "h.cfi_loader.pair_1",
+            "h.cfi_loader.pair_2",
+            "h.cfi_loader.pair_3"
+          ],
+          "landing_len": 32
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "In the upcall callback CFI class, the 0th 10.60 census-qualified free slot is the existing ps5.cfi.route.iface.soupcall 10.60 choice; after reserving earlier selected routes, choose the same deterministic rank on other firmwares. Requires an e9 thunk, 32 int3 landing, no other code references, and excludes already selected thunks and landings. This is candidate selection, not on-device proof of admission."
+    },
+    {
+      "id": "ps5.cfi.route.core.upcall",
+      "deps": [
+        "ps5.cfi.table.upcall",
+        "h.cfi_loader.entries.upcall",
+        "ps5.cfi.route.iface.ext_free",
+        "ps5.cfi.route.core.sendsig",
+        "ps5.cfi.route.iface.sv_retval",
+        "ps5.cfi.route.core.retval",
+        "h.cfi_loader.temporary",
+        "h.cfi_loader.pair_0",
+        "ps5.cfi.route.iface.sysent",
+        "ps5.cfi.route.core.syscall",
+        "ps5.cfi.route.core.fetch",
+        "ps5.cfi.route.core.dispatch",
+        "h.cfi_loader.pair_1",
+        "h.cfi_loader.pair_2",
+        "h.cfi_loader.pair_3",
+        "ps5.cfi.route.iface.soupcall"
+      ],
+      "trunk": [
+        {
+          "op": "cfi_route",
+          "table": "ps5.cfi.table.upcall",
+          "entries": "h.cfi_loader.entries.upcall",
+          "rank": 13,
+          "exclude": [
+            "ps5.cfi.route.iface.ext_free",
+            "ps5.cfi.route.core.sendsig",
+            "ps5.cfi.route.iface.sv_retval",
+            "ps5.cfi.route.core.retval",
+            "h.cfi_loader.temporary",
+            "h.cfi_loader.pair_0",
+            "ps5.cfi.route.iface.sysent",
+            "ps5.cfi.route.core.syscall",
+            "ps5.cfi.route.core.fetch",
+            "ps5.cfi.route.core.dispatch",
+            "h.cfi_loader.pair_1",
+            "h.cfi_loader.pair_2",
+            "h.cfi_loader.pair_3",
+            "ps5.cfi.route.iface.soupcall"
+          ],
+          "landing_len": 32
+        }
+      ],
+      "alternates": [
+        {
+          "added_for": "13.60",
+          "why": "The 13.60 upcall table has only eight qualifying free slots after reserving iface.soupcall, so the 10.60 calibrated rank 13 cannot match. Its changed sockbuf callback load and 0xa4 bound uniquely identify this firmware's checker; choose the lowest remaining free slot (rank zero), subject to on-device admission review.",
+          "steps": [
+            {
+              "op": "pattern",
+              "scope": {"in": "text"},
+              "bytes": "48 39 30 74 17 48 8d 34 d1 48 8b b9 00 08 00 00 48 8d 15 [rel32:arg] e8 [rel32:call] 4c 8b 60 08 48 8d 05 [rel32:table] 4c 29 e0 48 c1 c8 03 48 3d [u32:bound] 0f 87 [rel32:fail] 8b 55 b0 48 89 df 4c 89 fe 41 ff d4",
+              "take": "table"
+            },
+            {
+              "op": "cfi_route",
+              "table": "ps5.cfi.table.upcall",
+              "entries": "h.cfi_loader.entries.upcall",
+              "rank": 0,
+              "exclude": [
+                "ps5.cfi.route.iface.ext_free",
+                "ps5.cfi.route.core.sendsig",
+                "ps5.cfi.route.iface.sv_retval",
+                "ps5.cfi.route.core.retval",
+                "h.cfi_loader.temporary",
+                "h.cfi_loader.pair_0",
+                "ps5.cfi.route.iface.sysent",
+                "ps5.cfi.route.core.syscall",
+                "ps5.cfi.route.core.fetch",
+                "ps5.cfi.route.core.dispatch",
+                "h.cfi_loader.pair_1",
+                "h.cfi_loader.pair_2",
+                "h.cfi_loader.pair_3",
+                "ps5.cfi.route.iface.soupcall"
+              ],
+              "landing_len": 32
+            }
+          ]
+        }
+      ],
+      "validators": [],
+      "why": "In the upcall callback class, 10.60's golden 0x2b7b18 thunk and 32-int3 landing are the engine's rank-13 unused candidate after earlier routes. Two free slots differ from the historical census classification; rank is calibrated against the stated no-other-code-reference rule. Recompilation can shrink the table's free set, requiring a separately gated alternate. This choice is not proof of on-device CFI admission."
+    },
+    {
+      "id": "ps5.cfi.route.iface.sv_trap",
+      "deps": [
+        "ps5.cfi.table.trap",
+        "h.cfi_loader.entries.trap",
+        "ps5.cfi.route.iface.ext_free",
+        "ps5.cfi.route.core.sendsig",
+        "ps5.cfi.route.iface.sv_retval",
+        "ps5.cfi.route.core.retval",
+        "h.cfi_loader.temporary",
+        "h.cfi_loader.pair_0",
+        "ps5.cfi.route.iface.sysent",
+        "ps5.cfi.route.core.syscall",
+        "ps5.cfi.route.core.fetch",
+        "ps5.cfi.route.core.dispatch",
+        "h.cfi_loader.pair_1",
+        "h.cfi_loader.pair_2",
+        "h.cfi_loader.pair_3",
+        "ps5.cfi.route.iface.soupcall",
+        "ps5.cfi.route.core.upcall"
+      ],
+      "trunk": [
+        {
+          "op": "cfi_route",
+          "table": "ps5.cfi.table.trap",
+          "entries": "h.cfi_loader.entries.trap",
+          "rank": 0,
+          "exclude": [
+            "ps5.cfi.route.iface.ext_free",
+            "ps5.cfi.route.core.sendsig",
+            "ps5.cfi.route.iface.sv_retval",
+            "ps5.cfi.route.core.retval",
+            "h.cfi_loader.temporary",
+            "h.cfi_loader.pair_0",
+            "ps5.cfi.route.iface.sysent",
+            "ps5.cfi.route.core.syscall",
+            "ps5.cfi.route.core.fetch",
+            "ps5.cfi.route.core.dispatch",
+            "h.cfi_loader.pair_1",
+            "h.cfi_loader.pair_2",
+            "h.cfi_loader.pair_3",
+            "ps5.cfi.route.iface.soupcall",
+            "ps5.cfi.route.core.upcall"
+          ],
+          "landing_len": 32
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "In the trap callback CFI class, the 0th 10.60 census-qualified free slot is the existing ps5.cfi.route.iface.sv_trap 10.60 choice; after reserving earlier selected routes, choose the same deterministic rank on other firmwares. Requires an e9 thunk, 32 int3 landing, no other code references, and excludes already selected thunks and landings. This is candidate selection, not on-device proof of admission."
+    },
+    {
+      "id": "ps5.cfi.route.core.trap",
+      "deps": [
+        "ps5.cfi.table.trap",
+        "h.cfi_loader.entries.trap",
+        "ps5.cfi.route.iface.ext_free",
+        "ps5.cfi.route.core.sendsig",
+        "ps5.cfi.route.iface.sv_retval",
+        "ps5.cfi.route.core.retval",
+        "h.cfi_loader.temporary",
+        "h.cfi_loader.pair_0",
+        "ps5.cfi.route.iface.sysent",
+        "ps5.cfi.route.core.syscall",
+        "ps5.cfi.route.core.fetch",
+        "ps5.cfi.route.core.dispatch",
+        "h.cfi_loader.pair_1",
+        "h.cfi_loader.pair_2",
+        "h.cfi_loader.pair_3",
+        "ps5.cfi.route.iface.soupcall",
+        "ps5.cfi.route.core.upcall",
+        "ps5.cfi.route.iface.sv_trap"
+      ],
+      "trunk": [
+        {
+          "op": "cfi_route",
+          "table": "ps5.cfi.table.trap",
+          "entries": "h.cfi_loader.entries.trap",
+          "rank": 0,
+          "exclude": [
+            "ps5.cfi.route.iface.ext_free",
+            "ps5.cfi.route.core.sendsig",
+            "ps5.cfi.route.iface.sv_retval",
+            "ps5.cfi.route.core.retval",
+            "h.cfi_loader.temporary",
+            "h.cfi_loader.pair_0",
+            "ps5.cfi.route.iface.sysent",
+            "ps5.cfi.route.core.syscall",
+            "ps5.cfi.route.core.fetch",
+            "ps5.cfi.route.core.dispatch",
+            "h.cfi_loader.pair_1",
+            "h.cfi_loader.pair_2",
+            "h.cfi_loader.pair_3",
+            "ps5.cfi.route.iface.soupcall",
+            "ps5.cfi.route.core.upcall",
+            "ps5.cfi.route.iface.sv_trap"
+          ],
+          "landing_len": 32
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "In the trap callback CFI class, the 1th 10.60 census-qualified free slot is the existing ps5.cfi.route.core.trap 10.60 choice; after reserving earlier selected routes, choose the same deterministic rank on other firmwares. Requires an e9 thunk, 32 int3 landing, no other code references, and excludes already selected thunks and landings. This is candidate selection, not on-device proof of admission."
+    },
+    {
+      "id": "loader.profile.sysent_offset",
+      "deps": [
+        "h.sysent"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.sysent"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        }
+      ],
+      "why": "The loader uses exactly the structurally identified FreeBSD sysent table as a raw image offset."
+    },
+    {
+      "id": "loader.profile.sysentvec_offset",
+      "deps": [
+        "h.sysentvec",
+        "h.sysentvec_self",
+        "h.sysentvec_table"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.sysentvec"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        }
+      ],
+      "why": "The loader vector is the verified sysentvec containing sysent at +8 and its own self-reference at +0x108."
+    },
+    {
+      "id": "loader.profile.router_uap_syscall_backoff",
+      "deps": [
+        "kabi.offset.syscall_args.args"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kabi.offset.syscall_args.args"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "The selected syscall number immediately precedes the syscall_args argument area by this ABI field displacement."
+    },
+    {
+      "id": "loader.profile.router_path_1",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 81 ec e8 00 00 00 4c 8d 35 [rel32:global] 89 b5 00 ff ff ff 48 89 fb 49 8b 06 48 89 45 d0",
+          "take": "start"
+        }
+      ],
+      "alternates": [
+        {
+          "added_for": "13.60",
+          "why": "diff 10.60 0x42cfb0 vs 13.60 0x3ef4c0: stack allocation changes e8→d8, context register r14→r13, selected-number slot -0x100→-0xfc.",
+          "steps": [
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "text"
+              },
+              "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 81 ec d8 00 00 00 4c 8d 2d [rel32:global] 89 b5 04 ff ff ff 48 89 fb 49 8b 45 00 48 89 45 d0",
+              "take": "start"
+            }
+          ]
+        }
+      ],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The syscall dispatcher function initializes the per-CPU context, saves the selected syscall number and later performs the checked sy_call dispatch."
+    },
+    {
+      "id": "loader.profile.router_path_2",
+      "deps": [
+        "loader.profile.router_path_1"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "loader.profile.router_path_1"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 1800
+          },
+          "bytes": "48 8d 75 88 48 89 df 41 ff d4 41 89 c4 8b 83 ec 00 00 00 a9 00 00 00 01",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "The dispatcher builds the argument pointer, invokes checked sy_call through r12, then handles syscall return flags; locate that exact interior sequence, not an arbitrary indirect call."
+    },
+    {
+      "id": "loader.profile.router_path_3",
+      "deps": [
+        "loader.profile.router_path_2"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "loader.profile.router_path_2"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 32
+          },
+          "bytes": "48 8d 75 88 48 89 df 41 ff d4 41 89 c4",
+          "take": "start"
+        },
+        {
+          "op": "add",
+          "n": "0x7"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "range",
+            "from": "$",
+            "len": 5
+          },
+          "bytes": "41 ff d4 41 89"
+        }
+      ],
+      "why": "Seven bytes after the argument setup is the actual indirect `call r12` instruction of the syscall dispatch path."
+    },
+    {
+      "id": "loader.profile.firmware",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "env",
+          "key": "firmware"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Firmware identity comes from the loader-provided kernel_get_fw_version reading, never from a guessed image byte signature."
+    },
+    {
+      "id": "loader.profile.soc_id",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "env",
+          "key": "soc_id"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "The SoC identity is supplied by the live sceKernelGetMainSocId() reading and cannot be inferred from a kernel image; 13.60 corpus has no SoC measurement."
+    },
+    {
+      "id": "loader.profile.sysentvec_size",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x200"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Fixed FreeBSD sysentvec allocation size used by this loader ABI; the vector itself and its slots are validated separately."
+    },
+    {
+      "id": "loader.profile.pipe_file_buffer",
+      "deps": ["h.cfi_loader.pipe_resize", "h.cfi_loader.pipe_read_buffer"],
+      "trunk": [
+        {"op": "ref", "id": "h.cfi_loader.pipe_resize"},
+        {
+          "op": "pattern",
+          "scope": {"in": "func", "of": "$", "len": 560},
+          "bytes": "48 8b 45 c8 48 89 43 [u8:buffer] 44 89 73 [u8:capacity] 44 89 6b 04 c7 43 08 00 00 00 00",
+          "take": "buffer"
+        }
+      ],
+      "alternates": [],
+      "validators": [{"v": "agree", "id": "h.cfi_loader.pipe_read_buffer"}],
+      "why": "After allocating a resized pipe buffer, the pipe resize routine stores its pointer at this field; its independent read of the previous buffer before freeing agrees with the store displacement. The loader dereferences the same pipe object after pipe2."
+    },
+    {
+      "id": "loader.profile.pipe_buffer_capacity",
+      "deps": ["h.cfi_loader.pipe_resize", "h.cfi_loader.pipe_read_capacity"],
+      "trunk": [
+        {"op": "ref", "id": "h.cfi_loader.pipe_resize"},
+        {
+          "op": "pattern",
+          "scope": {"in": "func", "of": "$", "len": 560},
+          "bytes": "48 8b 45 c8 48 89 43 [u8:buffer] 44 89 73 [u8:capacity] 44 89 6b 04 c7 43 08 00 00 00 00",
+          "take": "capacity"
+        }
+      ],
+      "alternates": [],
+      "validators": [{"v": "agree", "id": "h.cfi_loader.pipe_read_capacity"}, {"v": "lt", "n": "0x80"}],
+      "why": "The anchored pipe resize routine stores the new capacity next to its new buffer pointer; its earlier capacity read before freeing the old buffer independently confirms the field displacement, which the loader needs to bound its scratch pipe buffer."
+    },
+    {
+      "id": "loader.profile.temporary_thunk_offset",
+      "deps": [
+        "h.cfi_loader.temporary"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.cfi_loader.temporary"
+        },
+        {
+          "op": "route_field",
+          "field": "thunk"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_text"
+        }
+      ],
+      "why": "The thunk is the selected h.cfi_loader.temporary CFI route's thunk field, not a fixed raw address; the same route supplies the verifier bytes."
+    },
+    {
+      "id": "loader.profile.temporary_thunk_bytes",
+      "deps": [
+        "loader.profile.temporary_thunk_offset"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "loader.profile.temporary_thunk_offset"
+        },
+        {
+          "op": "bytes",
+          "len": 5
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Read the original thunk bytes at the selected CFI route; verify the bytes which will actually be overwritten on the running kernel."
+    },
+    {
+      "id": "loader.profile.temporary_landing_offset",
+      "deps": [
+        "h.cfi_loader.temporary"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.cfi_loader.temporary"
+        },
+        {
+          "op": "route_field",
+          "field": "landing"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_text"
+        }
+      ],
+      "why": "The landing is the selected h.cfi_loader.temporary CFI route's landing field, not a fixed raw address; the same route supplies the verifier bytes."
+    },
+    {
+      "id": "loader.profile.temporary_landing_bytes",
+      "deps": [
+        "loader.profile.temporary_landing_offset"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "loader.profile.temporary_landing_offset"
+        },
+        {
+          "op": "bytes",
+          "len": 32
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Read the original landing bytes at the selected CFI route; verify the bytes which will actually be overwritten on the running kernel."
+    },
+    {
+      "id": "loader.profile.cfi_pair_0_thunk",
+      "deps": [
+        "h.cfi_loader.pair_0"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.cfi_loader.pair_0"
+        },
+        {
+          "op": "route_field",
+          "field": "thunk"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_text"
+        }
+      ],
+      "why": "The thunk is the selected h.cfi_loader.pair_0 CFI route's thunk field, not a fixed raw address; the same route supplies the verifier bytes."
+    },
+    {
+      "id": "loader.profile.cfi_pair_0_thunk_bytes",
+      "deps": [
+        "loader.profile.cfi_pair_0_thunk"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "loader.profile.cfi_pair_0_thunk"
+        },
+        {
+          "op": "bytes",
+          "len": 8
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Read the original thunk bytes at the selected CFI route; verify the bytes which will actually be overwritten on the running kernel."
+    },
+    {
+      "id": "loader.profile.cfi_pair_0_landing",
+      "deps": [
+        "h.cfi_loader.pair_0"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.cfi_loader.pair_0"
+        },
+        {
+          "op": "route_field",
+          "field": "landing"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_text"
+        }
+      ],
+      "why": "The landing is the selected h.cfi_loader.pair_0 CFI route's landing field, not a fixed raw address; the same route supplies the verifier bytes."
+    },
+    {
+      "id": "loader.profile.cfi_pair_0_landing_bytes",
+      "deps": [
+        "loader.profile.cfi_pair_0_landing"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "loader.profile.cfi_pair_0_landing"
+        },
+        {
+          "op": "bytes",
+          "len": 32
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Read the original landing bytes at the selected CFI route; verify the bytes which will actually be overwritten on the running kernel."
+    },
+    {
+      "id": "loader.profile.cfi_pair_1_thunk",
+      "deps": [
+        "h.cfi_loader.pair_1"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.cfi_loader.pair_1"
+        },
+        {
+          "op": "route_field",
+          "field": "thunk"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_text"
+        }
+      ],
+      "why": "The thunk is the selected h.cfi_loader.pair_1 CFI route's thunk field, not a fixed raw address; the same route supplies the verifier bytes."
+    },
+    {
+      "id": "loader.profile.cfi_pair_1_thunk_bytes",
+      "deps": [
+        "loader.profile.cfi_pair_1_thunk"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "loader.profile.cfi_pair_1_thunk"
+        },
+        {
+          "op": "bytes",
+          "len": 8
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Read the original thunk bytes at the selected CFI route; verify the bytes which will actually be overwritten on the running kernel."
+    },
+    {
+      "id": "loader.profile.cfi_pair_1_landing",
+      "deps": [
+        "h.cfi_loader.pair_1"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.cfi_loader.pair_1"
+        },
+        {
+          "op": "route_field",
+          "field": "landing"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_text"
+        }
+      ],
+      "why": "The landing is the selected h.cfi_loader.pair_1 CFI route's landing field, not a fixed raw address; the same route supplies the verifier bytes."
+    },
+    {
+      "id": "loader.profile.cfi_pair_1_landing_bytes",
+      "deps": [
+        "loader.profile.cfi_pair_1_landing"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "loader.profile.cfi_pair_1_landing"
+        },
+        {
+          "op": "bytes",
+          "len": 32
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Read the original landing bytes at the selected CFI route; verify the bytes which will actually be overwritten on the running kernel."
+    },
+    {
+      "id": "loader.profile.cfi_pair_2_thunk",
+      "deps": [
+        "h.cfi_loader.pair_2"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.cfi_loader.pair_2"
+        },
+        {
+          "op": "route_field",
+          "field": "thunk"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_text"
+        }
+      ],
+      "why": "The thunk is the selected h.cfi_loader.pair_2 CFI route's thunk field, not a fixed raw address; the same route supplies the verifier bytes."
+    },
+    {
+      "id": "loader.profile.cfi_pair_2_thunk_bytes",
+      "deps": [
+        "loader.profile.cfi_pair_2_thunk"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "loader.profile.cfi_pair_2_thunk"
+        },
+        {
+          "op": "bytes",
+          "len": 8
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Read the original thunk bytes at the selected CFI route; verify the bytes which will actually be overwritten on the running kernel."
+    },
+    {
+      "id": "loader.profile.cfi_pair_2_landing",
+      "deps": [
+        "h.cfi_loader.pair_2"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.cfi_loader.pair_2"
+        },
+        {
+          "op": "route_field",
+          "field": "landing"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_text"
+        }
+      ],
+      "why": "The landing is the selected h.cfi_loader.pair_2 CFI route's landing field, not a fixed raw address; the same route supplies the verifier bytes."
+    },
+    {
+      "id": "loader.profile.cfi_pair_2_landing_bytes",
+      "deps": [
+        "loader.profile.cfi_pair_2_landing"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "loader.profile.cfi_pair_2_landing"
+        },
+        {
+          "op": "bytes",
+          "len": 32
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Read the original landing bytes at the selected CFI route; verify the bytes which will actually be overwritten on the running kernel."
+    },
+    {
+      "id": "loader.profile.cfi_pair_3_thunk",
+      "deps": [
+        "h.cfi_loader.pair_3"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.cfi_loader.pair_3"
+        },
+        {
+          "op": "route_field",
+          "field": "thunk"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_text"
+        }
+      ],
+      "why": "The thunk is the selected h.cfi_loader.pair_3 CFI route's thunk field, not a fixed raw address; the same route supplies the verifier bytes."
+    },
+    {
+      "id": "loader.profile.cfi_pair_3_thunk_bytes",
+      "deps": [
+        "loader.profile.cfi_pair_3_thunk"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "loader.profile.cfi_pair_3_thunk"
+        },
+        {
+          "op": "bytes",
+          "len": 8
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Read the original thunk bytes at the selected CFI route; verify the bytes which will actually be overwritten on the running kernel."
+    },
+    {
+      "id": "loader.profile.cfi_pair_3_landing",
+      "deps": [
+        "h.cfi_loader.pair_3"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.cfi_loader.pair_3"
+        },
+        {
+          "op": "route_field",
+          "field": "landing"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_text"
+        }
+      ],
+      "why": "The landing is the selected h.cfi_loader.pair_3 CFI route's landing field, not a fixed raw address; the same route supplies the verifier bytes."
+    },
+    {
+      "id": "loader.profile.cfi_pair_3_landing_bytes",
+      "deps": [
+        "loader.profile.cfi_pair_3_landing"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "loader.profile.cfi_pair_3_landing"
+        },
+        {
+          "op": "bytes",
+          "len": 32
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Read the original landing bytes at the selected CFI route; verify the bytes which will actually be overwritten on the running kernel."
+    },
+    {
+      "id": "ps5.bytes.cfi_landing_stock",
+      "deps": [
+        "ps5.cfi.route.core.dispatch"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "ps5.cfi.route.core.dispatch"
+        },
+        {
+          "op": "route_field",
+          "field": "landing"
+        },
+        {
+          "op": "bytes",
+          "len": 32
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Read 32 original int3 bytes at the reserved dispatcher landing before overwriting it."
+    },
+    {
+      "id": "ps5.bytes.cfi_thunk_dispatch",
+      "deps": [
+        "ps5.cfi.route.core.dispatch"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "ps5.cfi.route.core.dispatch"
+        },
+        {
+          "op": "route_field",
+          "field": "thunk"
+        },
+        {
+          "op": "bytes",
+          "len": 8
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Read the exact e9 rel32 and three int3 bytes at the selected ps5.cfi.route.core.dispatch thunk; displacement is relocation-dependent."
+    },
+    {
+      "id": "ps5.bytes.cfi_thunk_fetch",
+      "deps": [
+        "ps5.cfi.route.core.fetch"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "ps5.cfi.route.core.fetch"
+        },
+        {
+          "op": "route_field",
+          "field": "thunk"
+        },
+        {
+          "op": "bytes",
+          "len": 8
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Read the exact e9 rel32 and three int3 bytes at the selected ps5.cfi.route.core.fetch thunk; displacement is relocation-dependent."
+    },
+    {
+      "id": "ps5.bytes.cfi_thunk_retval",
+      "deps": [
+        "ps5.cfi.route.core.retval"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "ps5.cfi.route.core.retval"
+        },
+        {
+          "op": "route_field",
+          "field": "thunk"
+        },
+        {
+          "op": "bytes",
+          "len": 8
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Read the exact e9 rel32 and three int3 bytes at the selected ps5.cfi.route.core.retval thunk; displacement is relocation-dependent."
+    },
+    {
+      "id": "ps5.bytes.cfi_thunk_sendsig",
+      "deps": [
+        "ps5.cfi.route.core.sendsig"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "ps5.cfi.route.core.sendsig"
+        },
+        {
+          "op": "route_field",
+          "field": "thunk"
+        },
+        {
+          "op": "bytes",
+          "len": 8
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Read the exact e9 rel32 and three int3 bytes at the selected ps5.cfi.route.core.sendsig thunk; displacement is relocation-dependent."
+    },
+    {
+      "id": "ps5.bytes.cfi_thunk_syscall",
+      "deps": [
+        "ps5.cfi.route.core.syscall"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "ps5.cfi.route.core.syscall"
+        },
+        {
+          "op": "route_field",
+          "field": "thunk"
+        },
+        {
+          "op": "bytes",
+          "len": 8
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Read the exact e9 rel32 and three int3 bytes at the selected ps5.cfi.route.core.syscall thunk; displacement is relocation-dependent."
+    },
+    {
+      "id": "ps5.bytes.cfi_thunk_trap",
+      "deps": [
+        "ps5.cfi.route.core.trap"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "ps5.cfi.route.core.trap"
+        },
+        {
+          "op": "route_field",
+          "field": "thunk"
+        },
+        {
+          "op": "bytes",
+          "len": 8
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Read the exact e9 rel32 and three int3 bytes at the selected ps5.cfi.route.core.trap thunk; displacement is relocation-dependent."
+    },
+    {
+      "id": "ps5.bytes.cfi_thunk_upcall",
+      "deps": [
+        "ps5.cfi.route.core.upcall"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "ps5.cfi.route.core.upcall"
+        },
+        {
+          "op": "route_field",
+          "field": "thunk"
+        },
+        {
+          "op": "bytes",
+          "len": 8
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Read the exact e9 rel32 and three int3 bytes at the selected ps5.cfi.route.core.upcall thunk; displacement is relocation-dependent."
+    },
+    {
+      "id": "ps5.bytes.gdt_prologue_bytes",
+      "deps": [
+        "ps5.func.gdt_update_fsbase"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "ps5.func.gdt_update_fsbase"
+        },
+        {
+          "op": "bytes",
+          "len": 14
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Read the exact original function entry bytes at the resolved ps5.func.gdt_update_fsbase address for the loader prologue guard."
+    },
+    {
+      "id": "ps5.bytes.ldt_alloc_prologue_bytes",
+      "deps": [
+        "ps5.func.ldt_alloc"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "ps5.func.ldt_alloc"
+        },
+        {
+          "op": "bytes",
+          "len": 8
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Read the exact original function entry bytes at the resolved ps5.func.ldt_alloc address for the loader prologue guard."
+    },
+    {
+      "id": "ps5.bytes.ldt_store_prologue_bytes",
+      "deps": [
+        "ps5.func.ldt_store"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "ps5.func.ldt_store"
+        },
+        {
+          "op": "bytes",
+          "len": 8
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Read the exact original function entry bytes at the resolved ps5.func.ldt_store address for the loader prologue guard."
+    },
+    {
+      "id": "ps5.bytes.stock_fetch_thunk",
+      "deps": [
+        "ps5.func.fetch_syscall_args_thunk"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "ps5.func.fetch_syscall_args_thunk"
+        },
+        {
+          "op": "bytes",
+          "len": 5
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "The syscall-vector stock fetch entry points to a CFI e9 thunk; take its actual five-byte original jump for live verification."
+    }
+  ]
+}

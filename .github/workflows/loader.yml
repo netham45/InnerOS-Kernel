@@ -69,6 +69,11 @@ jobs:
           receipt['elf'] = elf.name
           receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + '\n')
 
+          # Firmware discovery: writes the verified /data/inneros/core/fw/<key>.json the loader requires.
+          subprocess.run([sys.executable, 'ps5/build_discover.py', '--out-dir', 'build/fw-discover-ci'], check=True)
+          discover = output / 'discover.elf'
+          shutil.copyfile(Path('build/fw-discover-ci/discover.elf'), discover)
+
           # Mirror stage-session.sh's loader/ and app/ trees; ABI comes from the core release.
           patched = built / 'src'
           required = ('ml_lib1060.c', 'phase2_router1060.c', 'phase3_module1060.c',
@@ -93,7 +98,7 @@ jobs:
                           tar.addfile(member, data)
           manifest = {
               'repo': os.environ['GITHUB_REPOSITORY'], 'commit': head('.'),
-              'files': [{'name': path.name, 'size': path.stat().st_size} for path in (elf, receipt_path, archive)],
+              'files': [{'name': path.name, 'size': path.stat().st_size} for path in (elf, receipt_path, discover, archive)],
               'build_inputs': {
                   'loader_repo': os.environ['LOADER_REPO'], 'loader_commit': checkout,
                   'loader_recipe': recipe, 'toolchain': receipt['toolchain'],

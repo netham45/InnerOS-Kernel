@@ -2,6 +2,7 @@
 /vm/
 /build/*
 !/build/mn.mk
+/ps5/fwscan/build/
 /.sdk/
 /.cache/
 /vendor/lkl

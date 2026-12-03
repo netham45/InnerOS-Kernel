@@ -10,6 +10,7 @@
 Usage: python3 tests/ps5_ad_bridgenet_host.py [--no-mutation]
 """
 import os
+import json
 from pathlib import Path
 import re
 import struct
@@ -27,6 +28,8 @@ BLOB = ['-O2', '-std=gnu11', '-ffreestanding', '-fno-builtin', '-fno-tree-loop-d
 SRC = ROOT / 'core/target/ps5/ps5_ad_bridgenet.c'
 HDR = ROOT / 'core/target/ps5/ps5_ad_bridgenet.h'
 TEST = ROOT / 'tests/ps5_ad_bridgenet_host.c'
+GEN = ROOT / "tools/ps5-fw-table-gen.py"
+REG = ROOT / "ps5/fw/registry.json"
 DOC = ROOT / 'docs/ps5_ad/bridgenet.md'
 KERNEL = Path.home() / 'ps5_kernel/kernel_1060.bin'
 KBASE = 0xffffffff9bc50000
@@ -50,14 +53,14 @@ MUTANTS = [
     ('socketpair always passes O_CLOEXEC', 'int oflag = (t & SOCK_CLOEXEC_BIT) != 0 ? O_CLOEXEC_FLAG : 0;', 'int oflag = O_CLOEXEC_FLAG;'),
     ('socketpair passes the type flags to socreate', 'int st = (int)(t & ~(SOCK_CLOEXEC_BIT | SOCK_NONBLOCK_BIT));', 'int st = (int)t;'),
     ('socketpair strips only CLOEXEC', 'int st = (int)(t & ~(SOCK_CLOEXEC_BIT | SOCK_NONBLOCK_BIT));', 'int st = (int)(t & ~SOCK_CLOEXEC_BIT);'),
-    ('socketpair non-blocking file flag', '#define FFLAG_NONBLOCK     4 ', '#define FFLAG_NONBLOCK     2 '),
-    ('socketpair read/write file flags', '#define FFLAG_RW           3 ', '#define FFLAG_RW           1 '),
-    ('socketpair falloc tag', '#define FALLOC_TAG         0xb ', '#define FALLOC_TAG         0x6 '),
-    ('socketpair file type', '#define DTYPE_UNIX         0xf ', '#define DTYPE_UNIX         0x2 '),
-    ('socketpair accepts other domains', 'if (domain != AF_UNIX_DOMAIN) {', 'if (0) {'),
+    ('socketpair non-blocking file flag', '#define FFLAG_NONBLOCK ps5_fw(PS5_FW_PS5_CONST_FFLAG_NONBLOCK)', '#define FFLAG_NONBLOCK ps5_fw(PS5_FW_PS5_CONST_FFLAG_RW)'),
+    ('socketpair read/write file flags', '#define FFLAG_RW ps5_fw(PS5_FW_PS5_CONST_FFLAG_RW)', '#define FFLAG_RW ps5_fw(PS5_FW_PS5_CONST_FFLAG_NONBLOCK)'),
+    ('socketpair falloc tag', '#define FALLOC_TAG ps5_fw(PS5_FW_PS5_CONST_FALLOC_TAG)', '#define FALLOC_TAG ps5_fw(PS5_FW_PS5_CONST_DTYPE_UNIX)'),
+    ('socketpair file type', '#define DTYPE_UNIX ps5_fw(PS5_FW_PS5_CONST_DTYPE_UNIX)', '#define DTYPE_UNIX ps5_fw(PS5_FW_PS5_CONST_FALLOC_TAG)'),
+    ('socketpair accepts other domains', 'if (domain != (int)AF_UNIX_DOMAIN) {', 'if (0) {'),
     ('socketpair without the rsv guard', 'if (rsv == 0)\n        return E_FAULT;', 'if (0)\n        return E_FAULT;'),
     ('socketpair without credentials', 'cred = *(void *volatile *)((char *)td + TD_UCRED);', 'cred = 0;'),
-    ('socketpair td_ucred offset', '#define TD_UCRED     0x140 ', '#define TD_UCRED     0x138 '),
+    ('socketpair td_ucred offset', '#define TD_UCRED ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_UCRED)', '#define TD_UCRED ps5_fw(PS5_FW_HELPERS_IFACE_CLONE_OWNER_MAGIC_OFFSET)'),
     ('socketpair drops the protocol', 'e = raw.socreate(domain, &so1, st, protocol, cred, td);', 'e = raw.socreate(domain, &so1, st, 0, cred, td);'),
     ('socketpair writes rsv before success', 'cred = *(void *volatile *)((char *)td + TD_UCRED);', 'cred = *(void *volatile *)((char *)td + TD_UCRED);\n    rsv[0] = 0;'),
     ('second socreate failure leaks the first socket', '    if (e != 0) {\n        (void)raw.soclose(so1);\n        return e;\n    }', '    if (e != 0) {\n        return e;\n    }'),
@@ -70,17 +73,17 @@ MUTANTS = [
     ('connect order', 'e = raw.soconnect2(so1, so2);', 'e = raw.soconnect2(so2, so1);'),
     ('datagram pair is not connected back', 'e = raw.soconnect2(so2, so1);', 'e = 0;'),
     ('datagram reverse connect order', 'e = raw.soconnect2(so2, so1);', 'e = raw.soconnect2(so1, so2);'),
-    ('datagram test lost', 'if (st == SOCK_DGRAM_TYPE) {', 'if (0) {'),
+    ('datagram test lost', 'if (st == (int)SOCK_DGRAM_TYPE) {', 'if (0) {'),
     ('stream credential copy skipped', 'raw.unp_peercred(td, unp1, unp2, unp1);', '(void)unp1; (void)unp2;'),
     ('credential copy argument order', 'raw.unp_peercred(td, unp1, unp2, unp1);', 'raw.unp_peercred(td, unp2, unp1, unp1);'),
-    ('credential copy gate bit', '#define PR_CONNREQUIRED    4 ', '#define PR_CONNREQUIRED    8 '),
+    ('credential copy gate bit', '#define PR_CONNREQUIRED ps5_fw(PS5_FW_PS5_CONST_PR_CONNREQUIRED)', '#define PR_CONNREQUIRED ps5_fw(PS5_FW_PS5_CONST_FFLAG_RW)'),
     ('f_data not stored after falloc', '*(void *volatile *)((char *)fp1 + FILE_DATA) = so1;', '(void)so1;'),
     ('finit of the first file gets the second socket', 'raw.finit(fp1, fflag, DTYPE_UNIX, so1, (void *)raw.socketops);', 'raw.finit(fp1, fflag, DTYPE_UNIX, so2, (void *)raw.socketops);'),
     ('finit without the socket ops', 'raw.finit(fp2, fflag, DTYPE_UNIX, so2, (void *)raw.socketops);', 'raw.finit(fp2, fflag, DTYPE_UNIX, so2, (void *)0);'),
     ('FIONBIO skipped', '    if (nb) {\n        e = raw.kern_ioctl(td, fd1, FIONBIO_COM, &one);', '    if (0) {\n        e = raw.kern_ioctl(td, fd1, FIONBIO_COM, &one);'),
     ('FIONBIO on the first descriptor only', '        if (e == 0)\n            e = raw.kern_ioctl(td, fd2, FIONBIO_COM, &one);', '        (void)fd2;'),
     ('FIONBIO value 0', 'int fd1 = -1, fd2 = -1, e, one = 1;', 'int fd1 = -1, fd2 = -1, e, one = 0;'),
-    ('FIONBIO command', '#define FIONBIO_COM        0x8004667eul', '#define FIONBIO_COM        0x8004667dul'),
+    ('FIONBIO command', '#define FIONBIO_COM ps5_fw(PS5_FW_PS5_CONST_FIONBIO_COM)', '#define FIONBIO_COM ps5_fw(PS5_FW_HELPERS_M_WAITOK)'),
     ('caller references not dropped', '    file_drop(td, fp1);\n    file_drop(td, fp2);\n    if (e != 0) {', '    if (e != 0) {'),
     ('FIONBIO failure keeps the descriptors', '        (void)raw.kern_close(td, fd1);\n        (void)raw.kern_close(td, fd2);', '        (void)fd1;'),
     ('rsv order', '    rsv[0] = fd1;\n    rsv[1] = fd2;', '    rsv[0] = fd2;\n    rsv[1] = fd1;'),
@@ -88,20 +91,23 @@ MUTANTS = [
     ('m_get2 size', 'return raw.m_get2(size, how, type, flags);', 'return raw.m_get2(size + 8, how, type, flags);'),
     ('install skips readv', 'U64(imp->kern_readv) = (ps5_u64)ps5_ki_kern_readv;', '(void)imp;'),
     ('install skips m_get2', 'U64(imp->m_get2) = (ps5_u64)ps5_ki_m_get2;', '(void)imp;'),
-    ('bind offset dofileread', '#define PS5_BRIDGENET_RAW_DOFILEREAD  0x513a10ull', '#define PS5_BRIDGENET_RAW_DOFILEREAD  0x513a20ull', HDR),
-    ('bind offset dofilewrite', '#define PS5_BRIDGENET_RAW_DOFILEWRITE 0x514030ull', '#define PS5_BRIDGENET_RAW_DOFILEWRITE 0x514040ull', HDR),
-    ('bind offset falloc', '#define PS5_BRIDGENET_RAW_FALLOC      0x7482b0ull', '#define PS5_BRIDGENET_RAW_FALLOC      0x7482c0ull', HDR),
-    ('bind offset socketops', '#define PS5_BRIDGENET_SOCKETOPS       0x1a96688ull', '#define PS5_BRIDGENET_SOCKETOPS       0x1a96690ull', HDR),
-    ('bind offset m_get2', '#define PS5_BRIDGENET_RAW_M_GET2      0x4683d0ull', '#define PS5_BRIDGENET_RAW_M_GET2      0x4683e0ull', HDR),
-    ('bind offset finit', '#define PS5_BRIDGENET_RAW_FINIT       0x749730ull', '#define PS5_BRIDGENET_RAW_FINIT       0x749740ull', HDR),
+    ('bind offset dofileread', 'r.dofileread = (int (*)(void *, int, void *, void *, long long, int))(ps5_fw_text(PS5_FW_PS5_FUNC_BRIDGENET_DOFILEREAD, b));', 'r.dofileread = (int (*)(void *, int, void *, void *, long long, int))(ps5_fw_text(PS5_FW_KIMPORTS_FGET, b));'),
+    ('bind offset dofilewrite', 'r.dofilewrite = (int (*)(void *, int, void *, void *, long long, int))(ps5_fw_text(PS5_FW_PS5_FUNC_BRIDGENET_DOFILEWRITE, b));', 'r.dofilewrite = (int (*)(void *, int, void *, void *, long long, int))(ps5_fw_text(PS5_FW_KIMPORTS_FGET, b));'),
+    ('bind offset falloc', 'r.falloc = (int (*)(void *, void **, int *, int, int, void *))(ps5_fw_text(PS5_FW_PS5_FUNC_BRIDGENET_FALLOC, b));', 'r.falloc = (int (*)(void *, void **, int *, int, int, void *))(ps5_fw_text(PS5_FW_KIMPORTS_FGET, b));'),
+    ('bind offset m_get2', 'r.m_get2 = (void *(*)(int, int, short, int))(ps5_fw_text(PS5_FW_PS5_FUNC_BRIDGENET_M_GET2, b));', 'r.m_get2 = (void *(*)(int, int, short, int))(ps5_fw_text(PS5_FW_KIMPORTS_FGET, b));'),
+    ('bind offset finit', 'r.finit = (void (*)(void *, int, int, void *, void *))(ps5_fw_text(PS5_FW_PS5_FUNC_BRIDGENET_FINIT, b));', 'r.finit = (void (*)(void *, int, int, void *, void *))(ps5_fw_text(PS5_FW_KIMPORTS_FGET, b));'),
 ]
+
+def registry_value(record_id):
+    record = next(row for row in json.loads(REG.read_text())["records"] if row["id"] == record_id)
+    return int(record["value"], 16)
 
 # (call-site raw offset, called raw entry): the sites the adapters' comments cite
 CALLS = [
-    (0x51398b, 0x7498b0), (0x5139ae, 0x513a10), (0x513fab, 0x7498d0), (0x513fce, 0x514030),
-    (0x5576dd, 0x52e500), (0x557700, 0x52e500), (0x557723, 0x7482b0), (0x557753, 0x7482b0), (0x5577ed, 0x52ffa0), (0x557842, 0x52ffa0),
-    (0x55786e, 0x98e3b0), (0x557890, 0x749730), (0x5578a7, 0x749730), (0x557768, 0x749440), (0x557807, 0x749440), (0x55779a, 0x52f6f0),
-    (0x557787, 0x746b00), (0x55782a, 0x746b00), (0x5579c5, 0x7476a0), (0x5579d0, 0x7476a0), (0x5579ae, 0x28e420), (0x557bb6, 0x4683d0),
+    (0x51398b, 0x7498b0), (0x5139ae, registry_value("ps5.func.bridgenet_dofileread")), (0x513fab, 0x7498d0), (0x513fce, registry_value("ps5.func.bridgenet_dofilewrite")),
+    (0x5576dd, registry_value("ps5.func.bridgenet_socreate")), (0x557700, registry_value("ps5.func.bridgenet_socreate")), (0x557723, registry_value("ps5.func.bridgenet_falloc")), (0x557753, registry_value("ps5.func.bridgenet_falloc")), (0x5577ed, registry_value("ps5.func.bridgenet_soconnect2")), (0x557842, registry_value("ps5.func.bridgenet_soconnect2")),
+    (0x55786e, registry_value("ps5.func.bridgenet_unp_peercred")), (0x557890, registry_value("ps5.func.bridgenet_finit")), (0x5578a7, registry_value("ps5.func.bridgenet_finit")), (0x557768, registry_value("ps5.func.bridgenet_fdclose")), (0x557807, registry_value("ps5.func.bridgenet_fdclose")), (0x55779a, registry_value("ps5.func.bridgenet_soclose")),
+    (0x557787, registry_value("ps5.func.bridgenet_fdrop_last")), (0x55782a, registry_value("ps5.func.bridgenet_fdrop_last")), (0x5579c5, registry_value("kimports.kern_close")), (0x5579d0, registry_value("kimports.kern_close")), (0x5579ae, registry_value("kimports.copyout")), (0x557bb6, registry_value("ps5.func.bridgenet_m_get2")),
 ]
 SYSENT = 0xe64bd0
 SYSCALLS = {120: 0x513920, 121: 0x513f40, 135: 0x557650}
@@ -118,11 +124,11 @@ def build_and_run(tmp, src_text, hdr_text, name):
     (d / 'ps5_ad_bridgenet.c').write_text(src_text)
     (d / 'ps5_ad_bridgenet.h').write_text(hdr_text)
     exe = d / 'test'
-    cmd = [CC, '-I' + str(d), *FLAGS, str(d / 'ps5_ad_bridgenet.c'), str(TEST), '-o', str(exe)]
+    cmd = [CC, '-I' + str(d), *FLAGS, str(d / 'ps5_ad_bridgenet.c'), str(TEST), str(ROOT / "core/target/ps5/ps5_fw.c"), '-o', str(exe)]
     b = run(cmd)
     if b.returncode:
         return False, None, b.stderr
-    r = run([str(exe)])
+    r = run([str(exe), str(tmp / 'golden.bin')])
     return True, r.returncode, r.stdout + r.stderr
 
 
@@ -133,14 +139,21 @@ def check_blob(tmp):
         return ['blob-flag build failed: ' + b.stderr]
     nm = run(['nm', '-u', str(obj)]).stdout.split()
     undefined = [x for x in nm if x not in ('U',)]
-    return [] if undefined == ['lkl_printf'] else ['undefined symbols in the blob build: %s' % undefined]
+    return [] if set(undefined) == set(['lkl_printf', 'ps5_fw', 'ps5_fw_text']) else ['undefined symbols in the blob build: %s' % undefined]
 
+
+def bound_records():
+    rows = json.loads(REG.read_text())["records"]
+    prefix = "core/target/ps5/ps5_ad_bridgenet."
+    return {r["id"]: int(r["value"], 16) for r in rows
+            if r["kind"] in ("func", "data", "cfi_table") and
+            any(c["path"].startswith(prefix) for c in r["consumers"])}
 
 def check_doc():
     errs = []
     doc = DOC.read_text() if DOC.exists() else ''
-    for name, off in re.findall(r'#define\s+(PS5_BRIDGENET_(?:RAW_\w+|SOCKETOPS))\s+(0x[0-9a-f]+)ull', HDR.read_text()):
-        if off.lower() not in doc.lower():
+    for name, off in bound_records().items():
+        if hex(off).lower() not in doc.lower():
             errs.append('%s %s not in docs/ps5_ad/bridgenet.md' % (name, off))
     return errs
 
@@ -151,8 +164,10 @@ def check_image():
     errs = []
     img = KERNEL.read_bytes()
     n = 0
-    for name, off in re.findall(r'#define\s+(PS5_BRIDGENET_RAW_\w+)\s+(0x[0-9a-f]+)ull', HDR.read_text()):
-        o = int(off, 16)
+    for name, off in bound_records().items():
+        if not name.startswith(("ps5.func.", "kimports.")):
+            continue
+        o = off
         head = img[o:o + 4]
         # push rbp; mov rbp,rsp | mov rax,[rdi+0x28] (soconnect2)
         if not (head == bytes.fromhex('554889e5') or head == bytes.fromhex('488b4728')):
@@ -205,6 +220,10 @@ def main():
     hdr = HDR.read_text()
     errors = []
     with tempfile.TemporaryDirectory() as t:
+        golden = Path(t) / "golden.bin"
+        generated = run([sys.executable, str(GEN), "--check", "--registry", str(REG), "--golden-table", str(golden)])
+        if generated.returncode:
+            raise AssertionError(generated.stderr)
         tmp = Path(t)
         ok, rc, out = build_and_run(tmp, src, hdr, 'base')
         print(out.strip())

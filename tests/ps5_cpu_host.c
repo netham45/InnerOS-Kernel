@@ -4,6 +4,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include "ps5_fw_golden.h"
 #include "ps5_pri.c"                           /* the file under test, statics included */
 
 int (*lkl_host_pri_hook)(void *td, int role);
@@ -69,6 +70,7 @@ int main(void)
     struct td *t, *u, *v;
     unsigned long long game = LKL_TARGET_GAME_CORES_MASK;
     unsigned mask;
+    CHECK(ps5_fw_bind_golden() == 0);
 
     /* one constant: the user mask 0..12, the kernel's reversed numbering derived from it (the resource table's `Internal reverse16` column) */
     CHECK(LKL_TARGET_GAME_CORES_USER_MASK == 0x1fffu);

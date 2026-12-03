@@ -16,15 +16,20 @@
  * Every raw offset below is relative to the kernel TEXT base, like the survey's data offsets (KNOWN_FACTS 55). */
 
 #include <stdint.h>
+#include "../../fw/table/ps5_fw_table.h"
+#ifndef PS5_IFACE_FW_TABLE_DECLARED
+extern const uint8_t ps5_iface_fw_blob[];
+#endif
+static inline uint64_t ps5_iface_value(enum ps5_fw_id id);
 
-#define PS5_ROUTE_KERNEL_PMAP_OFFSET      0x39b0ef8ULL
-#define PS5_ROUTE_DMAP_PML4_SLOT_OFFSET   0x39b1194ULL
-#define PS5_ROUTE_DMAP_PDPT_SLOT_OFFSET   0x39b1198ULL
-#define PS5_ROUTE_PMAP_ROOT_FIELD         0x20ULL
-#define PS5_ROUTE_PMAP_INVALIDATE_ALL     0x8e2ef0ULL   /* void pmap_invalidate_all(pmap_t) */
-#define PS5_ROUTE_ALL_CORE_INSTRUCTION    0x8e3140ULL   /* all-core instruction sync (wbinvd + hypervisor sync), no arguments */
+#define PS5_ROUTE_KERNEL_PMAP_OFFSET      ps5_iface_value(PS5_FW_PS5_DATA_KERNEL_PMAP)
+#define PS5_ROUTE_DMAP_PML4_SLOT_OFFSET   ps5_iface_value(PS5_FW_PS5_DATA_DMAP_PML4_IDX)
+#define PS5_ROUTE_DMAP_PDPT_SLOT_OFFSET   ps5_iface_value(PS5_FW_PS5_DATA_DMAP_PDP_IDX)
+#define PS5_ROUTE_PMAP_ROOT_FIELD         ps5_iface_value(PS5_FW_PS5_OFF_PMAP_PM_PML4)
+#define PS5_ROUTE_PMAP_INVALIDATE_ALL     ps5_iface_value(PS5_FW_PS5_FUNC_PMAP_INVALIDATE_ALL)
+#define PS5_ROUTE_ALL_CORE_INSTRUCTION    ps5_iface_value(PS5_FW_PS5_FUNC_ALL_CORE_INSTRUCTION)
 #define PS5_ROUTE_LANDING_BYTES           32u
-#define PS5_ROUTE_PFN_MASK                0x000ffffffffff000ULL
+#define PS5_ROUTE_PFN_MASK                ps5_iface_value(PS5_FW_PS5_CONST_PFN_MASK)
 
 /* One free thunk per jump table (all unreferenced by any rip-relative/call reference in kernel_1060.bin). */
 struct ps5_cfi_route_spec {
@@ -36,13 +41,23 @@ struct ps5_cfi_route_spec {
 #define PS5_ROUTE_SPEC_SYSENT    2u   /* syscall sy_call (0x42d400), thread_create initialize: table 0x2b5980, 0x39c entries */
 #define PS5_ROUTE_SPEC_SV_TRAP   3u
 #define PS5_ROUTE_SPEC_SV_RETVAL 4u   /* sv_set_syscall_retval (0x42d536): table 0x2b3b30, 0x104 entries; sv_fetch_syscall_args (0x42d096, 0x42d2c7) uses the sysent table */   /* sv_trap (0x42c032): table 0x2bc580, 0x686 entries */
-static const struct ps5_cfi_route_spec ps5_cfi_route_specs[] = {   /* {table base, entries, thunk offset, landing offset} */
-    {0x2ae950ULL, 0x41,  0x2ae988ULL, 0x1624d0ULL},   /* ext_free / sendsig */
-    {0x2b7670ULL, 0xa5,  0x2b76e8ULL, 0x97b80ULL},    /* socket upcall */
-    {0x2b5980ULL, 0x39c, 0x2b5a60ULL, 0x401f0ULL},    /* sysent sy_call / thread_create initialize */
-    {0x2bc580ULL, 0x686, 0x2bc5b8ULL, 0x141c00ULL},   /* sv_trap */
-    {0x2b3b30ULL, 0x104, 0x2b3b90ULL, 0xdac70ULL},    /* sv_set_syscall_retval (0x42d536) */
-};
+#define PS5_ROUTE_SPEC_COUNT 5u
+static inline int ps5_cfi_route_spec_get(unsigned index, struct ps5_cfi_route_spec *out)
+{
+    static const enum ps5_fw_id route_ids[PS5_ROUTE_SPEC_COUNT] = {
+        PS5_FW_PS5_CFI_ROUTE_IFACE_EXT_FREE, PS5_FW_PS5_CFI_ROUTE_IFACE_SOUPCALL,
+        PS5_FW_PS5_CFI_ROUTE_IFACE_SYSENT, PS5_FW_PS5_CFI_ROUTE_IFACE_SV_TRAP,
+        PS5_FW_PS5_CFI_ROUTE_IFACE_SV_RETVAL
+    };
+    struct ps5_fw_route route;
+    if (index >= PS5_ROUTE_SPEC_COUNT ||
+        ps5_fw_table_route(ps5_iface_fw_blob, route_ids[index], &route))
+        return -1;
+    *out = (struct ps5_cfi_route_spec){
+        route.table, route.entries, route.thunk, route.landing
+    };
+    return 0;
+}
 
 /* Memory/sync access, replaceable so the walk and the byte sequence can be tested on the host. Reads and writes take kernel
  * virtual addresses (data, DMAP, and the text landing once its mapping has been made readable/writable). */
@@ -55,10 +70,10 @@ struct ps5_route_env {
     void     (*sync)(uint64_t text_base);           /* invalidate kernel pmap on all cores + all-core instruction sync */
 };
 
-#define PS5_PAGE_WRITABLE (1ULL << 1)
-#define PS5_PAGE_HUGE     (1ULL << 7)
-#define PS5_PAGE_XOTEXT   (1ULL << 58)
-#define PS5_PAGE_NX       (1ULL << 63)
+#define PS5_PAGE_WRITABLE ps5_iface_value(PS5_FW_PS5_CONST_PAGE_WRITABLE)
+#define PS5_PAGE_HUGE     ps5_iface_value(PS5_FW_PS5_CONST_PAGE_HUGE)
+#define PS5_PAGE_XOTEXT   ps5_iface_value(PS5_FW_PS5_CONST_PAGE_XOTEXT)
+#define PS5_PAGE_NX       ps5_iface_value(PS5_FW_PS5_CONST_PAGE_NX)
 
 struct ps5_route_entry { uint64_t address, original; };
 struct ps5_cfi_route {
@@ -133,7 +148,8 @@ static inline void ps5_route_restore_mapping(const struct ps5_route_env *env, ui
 static inline int ps5_cfi_route_install(const struct ps5_route_env *env, uint64_t text_base, unsigned spec_index,
                                         uint64_t handler, struct ps5_cfi_route *route)
 {
-    const struct ps5_cfi_route_spec *spec;
+    struct ps5_cfi_route_spec route_spec;
+    const struct ps5_cfi_route_spec *spec = &route_spec;
     uint64_t dmap, thunk, landing;
     uint8_t want[PS5_ROUTE_LANDING_BYTES];
     int32_t rel;
@@ -142,9 +158,8 @@ static inline int ps5_cfi_route_install(const struct ps5_route_env *env, uint64_
         return 1;
     route->installed = route->mapping_changed = 0;
     route->entry_count = 0;
-    if (spec_index >= sizeof(ps5_cfi_route_specs) / sizeof(ps5_cfi_route_specs[0]) || !handler)
+    if (!handler || ps5_cfi_route_spec_get(spec_index, &route_spec))
         return 1;
-    spec = &ps5_cfi_route_specs[spec_index];
     if ((spec->thunk_offset - spec->table_base) % 8 || (spec->thunk_offset - spec->table_base) / 8 >= spec->table_entries)
         return 2;
     thunk = text_base + spec->thunk_offset;

@@ -23,22 +23,8 @@
 #include "ps5_abi.h"
 #include "lkl_kimports.h"
 
-#define PS5_RAW_KERN_WAIT6      0xbd90b0ull   /* int kern_wait6(td, idtype, id, *status, options, *wrusage, *siginfo) */
-#define PS5_RAW_VM_MAP_REMOVE   0x31d7f0ull   /* int vm_map_remove(map, start, end) -> KERN_* (0, 4) */
 
-/* sys/wait.h option bits as the Sony code tests them (0xbd9165-0xbd917e mask 0x36 + 0x3f, 0xbd9388 WNOHANG, 0xbd952f WNOWAIT, 0xbd9de8 WEXITED) */
-#define PS5_WNOHANG             0x1
-#define PS5_WNOWAIT             0x8
-#define PS5_WEXITED             0x10
-#define PS5_WAIT_OPTS_ALLOWED   (PS5_WNOHANG | PS5_WNOWAIT | PS5_WEXITED)
-/* idtype_t values: the match function's jump table (0xbd9d3b) indexes 0 = P_PID (p_pid at proc+0xbc), 7 = P_ALL (no procdesc child) */
-#define PS5_P_PID               0
-#define PS5_P_ALL               7
-
-#define PS5_ECHILD              10
 #define PS5_EINVAL              22
-#define PS5_KERN_INVALID_ARGUMENT 4
-#define PS5_VM_GROUP_BYTES      0x4000ull
 
 struct ps5_ad_wait_raw {
     int (*kern_wait6)(void *td, int idtype, long long id, int *status, int options, void *wrusage, void *siginfo);

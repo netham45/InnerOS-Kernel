@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Exercise BOOT-time Game/all affinity and kill eleven native policy mutants."""
+import os
 from pathlib import Path
-import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -11,6 +12,8 @@ INC = ['-Icore/include', '-Icore/dev', '-Icore/host', '-Icore/entry', '-Icore/mm
 CC = ['gcc', '-std=gnu11', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unused-function', '-DLKL_TARGET_PS5=1', '-DPS5_PRI_HOST']
 INC_FILE = ROOT / 'core/target/ps5/ps5_cpu.inc'
 TARGET_H = ROOT / 'core/include/lkl_target.h'
+FW = ROOT / 'core/target/ps5/ps5_fw.c'
+GEN = ROOT / 'tools/ps5-fw-table-gen.py'
 
 
 def build_run(extra, shadow=None):
@@ -24,10 +27,12 @@ def build_run(extra, shadow=None):
                 (d / name).write_text(text)
             (d / 'ps5_pri.c').write_text((ROOT / 'core/target/ps5/ps5_pri.c').read_text()) if 'ps5_pri.c' not in shadow else None
             inc = ['-I' + str(d)] + inc
-        r = subprocess.run(CC + extra + inc + [str(ROOT / 'tests/ps5_cpu_host.c'), '-o', str(exe)], capture_output=True, text=True, cwd=ROOT)
+        r = subprocess.run(CC + extra + ['-Itests'] + inc + [str(ROOT / 'tests/ps5_cpu_host.c'), str(FW), '-o', str(exe)], capture_output=True, text=True, cwd=ROOT)
         if r.returncode != 0:
             return r
-        return subprocess.run([str(exe)], capture_output=True, text=True)
+        golden = d / 'golden.bin'
+        subprocess.run([sys.executable, str(GEN), '--check', '--golden-table', str(golden)], check=True, cwd=ROOT)
+        return subprocess.run([str(exe)], capture_output=True, text=True, env={**os.environ, 'PS5_FW_GOLDEN_TABLE': str(golden)})
 
 
 def mutated(old, new, header=False):
@@ -95,7 +100,7 @@ class GameCores(unittest.TestCase):
         self.killed(mutated('(fl & PS5_CPUMODE_FLAG_SPECIAL) != 0 || sum > 0', '(fl & 0u) != 0 || sum > 0'))
 
     def test_mutant_pair_not_excluded(self):        # class 0 admitted on CPUs 4 and 6
-        self.killed(mutated('#define PS5_CPUMODE_PAIR_EXCLUDED 0x0050ull', '#define PS5_CPUMODE_PAIR_EXCLUDED 0x0000ull'))
+        self.killed(mutated('#define PS5_CPUMODE_PAIR_EXCLUDED ps5_fw(PS5_FW_PS5_CONST_CPUMODE_PAIR_EXCLUDED)', '#define PS5_CPUMODE_PAIR_EXCLUDED 0ull'))
 
 if __name__ == '__main__':
     unittest.main()

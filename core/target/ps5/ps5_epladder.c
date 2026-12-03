@@ -8,6 +8,7 @@
  * (`mov r13,[rip+0x2ecd91b]` at 0x51ffce; bitmap at +0x60948..+0x60960 = three qwords, device list head at +0xb8, next = first qword of a node, [dev+0x6084] = active flag), 0x1a9e1b8 = max_threads_per_proc.
  */
 #include "ps5_epladder.h"
+#include "ps5_fw.h"
 #include "ps5_mm_adapt.h"
 #include "mm_pte.h"
 #include "ps5_ad_fpu.h"
@@ -21,45 +22,47 @@
 extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
 #ifdef PS5_HOST_TEST
 extern void *ps5_host_curthread;
+/* The standalone host test overrides this; a packed host blob uses the real CPUID path. */
+__attribute__((weak)) unsigned ps5_epladder_host_xsize;
 #endif
 
 #define LOG(...) lkl_printf("ps5: epladder " __VA_ARGS__)
 
-#define EL_RFPROC      (1u << 4)
-#define EL_RFCFDG      (1u << 12)
-#define EL_RFSTOPPED   (1u << 17)
-#define EL_P_PID       0            /* idtype_t P_PID */
-#define EL_WEXITED     16
-#define EL_WNOHANG     1
+#define EL_RFPROC ps5_fw(PS5_FW_PS5_CONST_RFPROC)
+#define EL_RFCFDG ps5_fw(PS5_FW_PS5_CONST_RFCFDG)
+#define EL_RFSTOPPED ps5_fw(PS5_FW_PS5_CONST_RFSTOPPED)
+#define EL_P_PID ps5_fw(PS5_FW_PS5_CONST_P_PID)
+#define EL_WEXITED ps5_fw(PS5_FW_PS5_CONST_WEXITED)
+#define EL_WNOHANG ps5_fw(PS5_FW_PS5_CONST_WNOHANG)
 #define EL_SRQ_BORING  0
 
 #define EL_G           ((lkl_u64)LKL_TARGET_PMAP_GRANULE)
 #define EL_TASK_SIZE   0x00007ffffffff000ull    /* LKL_VEC_TASK_SIZE (core/vec/lkl_vec.h, not on this include path; tests/ps5_epladder_host.c pins the equality) */
 #define EL_UVA         PS5_EPLADDER_UVA         /* the rung-4 / rung-6 group: 16 KiB aligned, inside the placeholder, away from ps5_sig_scratch.c's 0x7fffffff8000 */
 #define EL_USER_TOP    (1ull << 47)
-#define EL_SIGMAX      126                      /* P_SIGRTMAX */
-#define EL_SIGKILL     9
+#define EL_SIGMAX ((int)ps5_fw(PS5_FW_PS5_CONST_SIGRTMAX))
+#define EL_SIGKILL ((int)ps5_fw(PS5_FW_PS5_CONST_SIGKILL))
+#define EL_SIGSTOP ((int)ps5_fw(PS5_FW_PS5_CONST_SIGSTOP))
 #define EL_PROG_NR     0x2a                     /* rung 6: any number, the Linux vector has ONE dispatcher entry */
 #define EL_RUN_MS      200                      /* rung 6: how long the parent lets the child run in user mode before the kill */
 #define EL_KILL_MS     3000                     /* rung 6: how long after the kill the child may take to become a zombie */
 
-#define EL_PROC_GATE   0x589u
-#define EL_PROC_P570   0x570u
-#define EL_PROC_P3C0   0x3c0u
-#define EL_PROC_STATE  0xb8u
-#define EL_PROC_ZOMBIE 2u
-#define EL_VM_MIN      0x20u
-#define EL_VM_MAX      0x28u
-#define EL_VM_REFCNT   0x2e0u
-#define EL_SIGACTS_CAUGHT 0xc60u
+#define EL_PROC_GATE ps5_fw(PS5_FW_PS5_OFF_PROC_GATE)
+#define EL_PROC_P570 ps5_fw(PS5_FW_PS5_OFF_PROC_P570)
+#define EL_PROC_P3C0 ps5_fw(PS5_FW_PS5_OFF_PROC_P3C0)
+#define EL_PROC_STATE ps5_fw(PS5_FW_PS5_OFF_PROC_STATE)
+#define EL_PROC_ZOMBIE ps5_fw(PS5_FW_PS5_CONST_PROC_ZOMBIE)
+#define EL_VM_MIN ps5_fw(PS5_FW_PS5_OFF_VMSPACE_MIN)
+#define EL_VM_MAX ps5_fw(PS5_FW_PS5_OFF_VMSPACE_MAX)
+#define EL_VM_REFCNT ps5_fw(PS5_FW_PS5_OFF_VMSPACE_REFCNT)
+#define EL_SIGACTS_CAUGHT ps5_fw(PS5_FW_PS5_OFF_SIGACTS_CAUGHT)
 
-#define EL_G_PASID_PROC   0x3424620ull
-#define EL_G_PASID_STATE  0x33ed8f0ull
-#define EL_PASID_BITMAP   0x60948u
-#define EL_PASID_NQ       3u
-#define EL_PASID_DEVLIST  0xb8u
-#define EL_PASID_DEVFLAG  0x6084u
-#define EL_G_MAX_THREADS  0x1a9e1b8ull
+#define EL_G_PASID_PROC ps5_fw(PS5_FW_PS5_DATA_EL_G_PASID_PROC)
+#define EL_G_PASID_STATE ps5_fw(PS5_FW_PS5_DATA_EL_G_PASID_STATE)
+#define EL_PASID_BITMAP ps5_fw(PS5_FW_PS5_OFF_PASID_BITMAP)
+#define EL_PASID_DEVLIST ps5_fw(PS5_FW_PS5_OFF_PASID_DEVLIST)
+#define EL_PASID_DEVFLAG ps5_fw(PS5_FW_PS5_OFF_PASID_DEVFLAG)
+#define EL_G_MAX_THREADS ps5_fw(PS5_FW_PS5_DATA_TH1_MAX_THREADS)
 
 static struct ps5_bases bases;
 
@@ -83,7 +86,7 @@ static struct {
     lkl_u64 r6_entries, r6_no_task;
 } el;
 
-static lkl_u8 zero_header[PS5_FPU_HDR_SIZE];
+static lkl_u8 zero_header[512];
 static lkl_u8 fpu_img[4096] __attribute__((aligned(64)));
 
 static inline lkl_u8 *fld(void *base, lkl_u64 off)
@@ -186,8 +189,8 @@ static void probe_proc(const char *tag, void *proc)
         LOG("r1: %s proc %p not a kernel pointer\n", tag, proc);
         return;
     }
-    LOG("r1: %s proc=%p pid=%d state=%u p_flag=%#x gate[+0x589]=%#x\n", tag, proc, pid_of(proc), rd32(proc, EL_PROC_STATE), rd32(proc, kab->proc_p_flag), rd8(proc, EL_PROC_GATE));
-    LOG("r1: %s [+0x570]=%p [+0x3c0]=%p emuldata[+%#x]=%p\n", tag, rdp(proc, EL_PROC_P570), rdp(proc, EL_PROC_P3C0), (unsigned)kab->proc_p_emuldata, rdp(proc, kab->proc_p_emuldata));
+    LOG("r1: %s proc=%p pid=%d state=%u p_flag=%#x gate[+%#llx]=%#x\n", tag, proc, pid_of(proc), rd32(proc, EL_PROC_STATE), rd32(proc, kab->proc_p_flag), (unsigned long long)EL_PROC_GATE, rd8(proc, EL_PROC_GATE));
+    LOG("r1: %s [+%#llx]=%p [+%#llx]=%p emuldata[+%#x]=%p\n", tag, (unsigned long long)EL_PROC_P570, rdp(proc, EL_PROC_P570), (unsigned long long)EL_PROC_P3C0, rdp(proc, EL_PROC_P3C0), (unsigned)kab->proc_p_emuldata, rdp(proc, kab->proc_p_emuldata));
     LOG("r1: %s p_sysent=%p vmspace=%p sigacts=%p\n", tag, rdp(proc, kab->proc_p_sysent), vm, ps);
     if (kp(vm)) {
         void *pmap = fld(vm, kab->vmspace_vm_pmap);
@@ -196,7 +199,7 @@ static void probe_proc(const char *tag, void *proc)
             kab->pmap_pm_stats == LKL_KABI_ABSENT ? -1ll : (long long)rd64(pmap, kab->pmap_pm_stats));
     }
     if (kp(ps))
-        LOG("r1: %s sigacts caught[+%#x]=%016llx %016llx ps_flag=%#x\n", tag, EL_SIGACTS_CAUGHT, rd64(ps, EL_SIGACTS_CAUGHT), rd64(ps, EL_SIGACTS_CAUGHT + 8), rd32(ps, kab->sigacts_ps_flag));
+        LOG("r1: %s sigacts caught[+%#x]=%016llx %016llx ps_flag=%#x\n", tag, (unsigned)EL_SIGACTS_CAUGHT, rd64(ps, EL_SIGACTS_CAUGHT), rd64(ps, EL_SIGACTS_CAUGHT + 8), rd32(ps, kab->sigacts_ps_flag));
 }
 
 static void probe_thread(const char *tag, void *td2)
@@ -217,7 +220,7 @@ static void probe_thread(const char *tag, void *td2)
     LOG("r1: %s kstack=%p pages=%u (%u bytes) top=%p\n", tag, kstack, pages, pages * (unsigned)LKL_TARGET_KSTACK_UNIT, pages ? (void *)((lkl_u8 *)kstack + (lkl_u64)pages * LKL_TARGET_KSTACK_UNIT) : NULL);
     LOG("r1: %s pcb is %s the stack, pcb+0x1c0 (fpu save) is %s the stack\n", tag,
         (kp(kstack) && kp(pcb) && pages && (lkl_u8 *)pcb >= (lkl_u8 *)kstack && (lkl_u8 *)pcb < (lkl_u8 *)kstack + (lkl_u64)pages * LKL_TARGET_KSTACK_UNIT) ? "inside" : "OUTSIDE",
-        (kp(kstack) && kp(pcb) && pages && (lkl_u8 *)pcb + PS5_FPU_PCB_SAVE < (lkl_u8 *)kstack + (lkl_u64)pages * LKL_TARGET_KSTACK_UNIT) ? "inside" : "OUTSIDE");
+        (kp(kstack) && kp(pcb) && pages && (lkl_u8 *)pcb + ps5_fw(PS5_FW_PS5_OFF_FPU_PCB_SAVE) < (lkl_u8 *)kstack + (lkl_u64)pages * LKL_TARGET_KSTACK_UNIT) ? "inside" : "OUTSIDE");
 }
 
 static void probe_globals(void)
@@ -255,8 +258,8 @@ static void probe_globals(void)
 
 static void probe_kproc(void *kproc)
 {
-    LOG("r1: kproc proc=%p pid=%d p_flag=%#x gate[+0x589]=%#x [+0x570]=%p [+0x3c0]=%p p_sysent=%p ucred=%p\n", kproc, pid_of(kproc), rd32(kproc, kab->proc_p_flag), rd8(kproc, EL_PROC_GATE),
-        rdp(kproc, EL_PROC_P570), rdp(kproc, EL_PROC_P3C0), rdp(kproc, kab->proc_p_sysent), rdp(kproc, kab->proc_p_ucred));
+    LOG("r1: kproc proc=%p pid=%d p_flag=%#x gate[+%#llx]=%#x [+%#llx]=%p [+%#llx]=%p p_sysent=%p ucred=%p\n", kproc, pid_of(kproc), rd32(kproc, kab->proc_p_flag), (unsigned long long)EL_PROC_GATE, rd8(kproc, EL_PROC_GATE),
+        (unsigned long long)EL_PROC_P570, rdp(kproc, EL_PROC_P570), (unsigned long long)EL_PROC_P3C0, rdp(kproc, EL_PROC_P3C0), rdp(kproc, kab->proc_p_sysent), rdp(kproc, kab->proc_p_ucred));
     probe_vec("kproc", rdp(kproc, kab->proc_p_sysent));
     probe_vec("linux64", (void *)(unsigned long)lkl_keep.linux64_vec);
 }
@@ -480,10 +483,10 @@ static lkl_u32 c_sig(void *td, void *proc)
         act[i] = 0;
     *(void *volatile *)fld(act, kab->sigaction_sa_handler) = (void *)&ep_sig_dummy;
     *(volatile lkl_u32 *)fld(act, kab->sigaction_sa_flags) = kab->k_SA_NODEFER;
-    LOG("r5: catch_all_signals: kern_sigaction(td=%p, 1..%d without 9 and 17, handler %p, SA_NODEFER %#x)\n", td, EL_SIGMAX, (void *)&ep_sig_dummy, (unsigned)kab->k_SA_NODEFER);
-    LOG("r5: sigacts caught[+%#x] before %016llx %016llx\n", EL_SIGACTS_CAUGHT, b0, b1);
+    LOG("r5: catch_all_signals: kern_sigaction(td=%p, 1..%d without 9 and 17, handler %p, SA_NODEFER %#x)\n", td, (int)EL_SIGMAX, (void *)&ep_sig_dummy, (unsigned)kab->k_SA_NODEFER);
+    LOG("r5: sigacts caught[+%#x] before %016llx %016llx\n", (unsigned)EL_SIGACTS_CAUGHT, b0, b1);
     for (sig = 1; sig <= EL_SIGMAX; sig++) {
-        if (sig == 9 || sig == 17)
+        if (sig == EL_SIGKILL || sig == EL_SIGSTOP)
             continue;
         rc = lki->kern_sigaction(td, sig, act, NULL, 0);
         ncall++;
@@ -504,14 +507,14 @@ static lkl_u32 c_sig(void *td, void *proc)
         c1 = rd64(ps, EL_SIGACTS_CAUGHT + 8);
         for (sig = 1; sig <= 128; sig++) {
             const lkl_u64 w = sig <= 64 ? c0 : c1, bit = 1ull << ((sig - 1) & 63);
-            const int want = sig <= EL_SIGMAX && sig != 9 && sig != 17;
+            const int want = sig <= EL_SIGMAX && sig != EL_SIGKILL && sig != EL_SIGSTOP;
 
             if (want && !(w & bit))
                 miss++;
             else if (!want && (w & bit) && !((sig <= 64 ? b0 : b1) & bit))
                 extra++;
         }
-        LOG("r5: sigacts caught[+%#x] after %016llx %016llx: %u of 124 registered signals missing, %u unexpected new bits\n", EL_SIGACTS_CAUGHT, c0, c1, miss, extra);
+        LOG("r5: sigacts caught[+%#x] after %016llx %016llx: %u of 124 registered signals missing, %u unexpected new bits\n", (unsigned)EL_SIGACTS_CAUGHT, c0, c1, miss, extra);
     } else {
         LOG("r5: sigacts %p is not a kernel pointer: caught bits not read\n", ps);
         miss++;
@@ -721,17 +724,16 @@ static lkl_u32 get32(const lkl_u8 *p)
 
 static lkl_u32 xsave_size(int xsave)
 {
-#ifdef PS5_HOST_TEST
-    (void)xsave;
-    return ps5_epladder_host_xsize;
-#else
     lkl_u32 a, b, c, d;
 
+#ifdef PS5_HOST_TEST
+    if (ps5_epladder_host_xsize != 0)
+        return ps5_epladder_host_xsize;
+#endif
     if (!xsave)
         return 512;
-    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "0"(0xd), "2"(0));     /* CPUID.(0xD,0).EBX: the standard-format size for the enabled features, as proc_xstate.c probe() */
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "0"(0xd), "2"(0)); /* CPUID.(0xD,0).EBX: standard enabled-feature size */
     return b;
-#endif
 }
 
 /* The default Linux image: FCW 0x37f, the given MXCSR, a pattern in xmm0..15 and (AVX) in the high halves of ymm0..15, xstate_bv = xbv, the rest zero. */
@@ -742,12 +744,12 @@ static void fpu_build(lkl_u8 *img, lkl_u32 size, lkl_u64 xbv, lkl_u32 mxcsr)
     lkl_zero(img, size);
     img[0] = 0x7f;
     img[1] = 0x03;
-    put32(img + PS5_FPU_MXCSR_OFF, mxcsr);
+    put32(img + ps5_fw(PS5_FW_PS5_OFF_FPU_MXCSR_OFF), mxcsr);
     for (i = 0; i < 16; i++)
         for (j = 0; j < 16; j++)
             img[160 + i * 16 + j] = (lkl_u8)(i * 16 + j + 1);
-    put32(img + PS5_FPU_LEGACY_SIZE, (lkl_u32)xbv);
-    put32(img + PS5_FPU_LEGACY_SIZE + 4, (lkl_u32)(xbv >> 32));
+    put32(img + ps5_fw(PS5_FW_PS5_SIZE_FPU_LEGACY_SIZE), (lkl_u32)xbv);
+    put32(img + ps5_fw(PS5_FW_PS5_SIZE_FPU_LEGACY_SIZE) + 4, (lkl_u32)(xbv >> 32));
     if ((xbv & 4) && size >= 832)
         for (i = 0; i < 16; i++)
             for (j = 0; j < 16; j++)
@@ -763,7 +765,7 @@ static lkl_u32 fpu_diff(const lkl_u8 *s, const lkl_u8 *img, lkl_u32 size, lkl_u6
         return 1;
     if (s[4] != img[4])
         return 2;
-    if (get32(s + PS5_FPU_MXCSR_OFF) != mxcsr_expected)
+    if (get32(s + ps5_fw(PS5_FW_PS5_OFF_FPU_MXCSR_OFF)) != mxcsr_expected)
         return 3;
     for (i = 0; i < 256; i++)
         if (s[160 + i] != img[160 + i])
@@ -772,7 +774,7 @@ static lkl_u32 fpu_diff(const lkl_u8 *s, const lkl_u8 *img, lkl_u32 size, lkl_u6
         for (i = 0; i < 256; i++)
             if (s[576 + i] != img[576 + i])
                 return 5;
-    if (size > PS5_FPU_LEGACY_SIZE && ((get32(s + PS5_FPU_LEGACY_SIZE) & (lkl_u32)xbv) != (lkl_u32)xbv))
+    if (size > ps5_fw(PS5_FW_PS5_SIZE_FPU_LEGACY_SIZE) && ((get32(s + ps5_fw(PS5_FW_PS5_SIZE_FPU_LEGACY_SIZE)) & (lkl_u32)xbv) != (lkl_u32)xbv))
         return 6;
     return 0;
 }
@@ -783,15 +785,16 @@ static int fpu_cycle(void *td, int xsave, lkl_u32 size, int zero_hdr, const char
     void *pcb = rdp(td, kab->thread_td_pcb);
     lkl_u8 *s;
 
-    *set_rc = lki->fpusetregs(td, fpu_img, xsave ? (char *)(zero_hdr ? zero_header : fpu_img + PS5_FPU_LEGACY_SIZE) : NULL,
-                              xsave ? (zero_hdr ? PS5_FPU_HDR_SIZE : size - PS5_FPU_LEGACY_SIZE) : 0);
+    *set_rc = lki->fpusetregs(td, fpu_img, xsave ? (char *)(zero_hdr ? zero_header : fpu_img + ps5_fw(PS5_FW_PS5_SIZE_FPU_LEGACY_SIZE)) : NULL,
+                              xsave ? (zero_hdr ? ps5_fw(PS5_FW_PS5_SIZE_FPU_HDR_SIZE) : size - ps5_fw(PS5_FW_PS5_SIZE_FPU_LEGACY_SIZE)) : 0);
     LOG("r7: %s: fpusetregs rc=%d%s\n", what, *set_rc, *set_rc == 0 ? "" : " (refused)");
     *get_rc = lki->fpugetregs(td);
     s = kp(pcb) ? (lkl_u8 *)rdp(pcb, kab->pcb_pcb_save) : NULL;
-    LOG("r7: %s: fpugetregs rc=%#x (0x20001 owned by the FPU, 0x20002 in the pcb); pcb_save=%p (pcb %p, +%#llx)\n", what, (unsigned)*get_rc, (void *)s, pcb,
+    LOG("r7: %s: fpugetregs rc=%#x (%#llx owned by the FPU, %#llx in the pcb); pcb_save=%p (pcb %p, +%#llx)\n", what, (unsigned)*get_rc,
+        (unsigned long long)ps5_fw(PS5_FW_PS5_CONST_FPU_OWNED_FPU), (unsigned long long)ps5_fw(PS5_FW_PS5_CONST_FPU_OWNED_PCB), (void *)s, pcb,
         kp(s) && kp(pcb) ? (unsigned long long)(s - (lkl_u8 *)pcb) : 0ull);
     *s_out = s;
-    return *get_rc == PS5_FPU_OWNED_FPU || *get_rc == PS5_FPU_OWNED_PCB;
+    return *get_rc == (int)ps5_fw(PS5_FW_PS5_CONST_FPU_OWNED_FPU) || *get_rc == (int)ps5_fw(PS5_FW_PS5_CONST_FPU_OWNED_PCB);
 }
 
 static lkl_u32 c_fpu(void *td)
@@ -808,54 +811,54 @@ static lkl_u32 c_fpu(void *td)
     mask = fi.mxcsr_mask;
     LOG("r7: kernel: xsave=%u xcr0=%#llx cpu_mxcsr_mask=%#x save_capacity=%u; the Linux image is %u bytes (xstate_bv %#llx)\n", (unsigned)fi.xsave, (unsigned long long)fi.xcr0, (unsigned)mask,
         (unsigned)fi.save_capacity, size, (unsigned long long)xbv);
-    if (size < PS5_FPU_LEGACY_SIZE || size > sizeof(fpu_img) || size > fi.save_capacity || mask == 0) {
+    if (size < ps5_fw(PS5_FW_PS5_SIZE_FPU_LEGACY_SIZE) || size > sizeof(fpu_img) || size > fi.save_capacity || ps5_fw(PS5_FW_PS5_SIZE_FPU_HDR_SIZE) > sizeof(zero_header) || mask == 0) {
         LOG("r7: image size %u does not fit the kernel's save area (%u bytes) or the MXCSR mask is 0\n", size, (unsigned)fi.save_capacity);
         return fail(PS5_EPLADDER_RUNG, PS5_ELS_FPU_SIZE, size & 0xffff);
     }
-    lkl_zero(zero_header, sizeof(zero_header));
+    lkl_zero(zero_header, (lkl_u32)ps5_fw(PS5_FW_PS5_SIZE_FPU_HDR_SIZE));
 
     /* A: the default image (what xstate_set gets from a Linux 832-byte image) */
-    fpu_build(fpu_img, size, xbv, 0x1f80);
+    fpu_build(fpu_img, size, xbv, (lkl_u32)ps5_fw(PS5_FW_PS5_CONST_NATIVE_MXCSR_DEFAULT));
     if (!fpu_cycle(td, (int)fi.xsave, size, 0, "default", &s, &sr, &gr))
         return fail(PS5_EPLADDER_RUNG, sr != 0 ? PS5_ELS_FPU_SET : PS5_ELS_FPU_GET, (lkl_u32)(sr != 0 ? sr : gr) & 0xffff);
     if (sr != 0)
         return fail(PS5_EPLADDER_RUNG, PS5_ELS_FPU_SET, (lkl_u32)sr);
     if (!kp(s))
         return fail(PS5_EPLADDER_RUNG, PS5_ELS_FPU_GET, 14);
-    d = fpu_diff(s, fpu_img, size, xbv, 0x1f80);
+    d = fpu_diff(s, fpu_img, size, xbv, (lkl_u32)ps5_fw(PS5_FW_PS5_CONST_NATIVE_MXCSR_DEFAULT));
     LOG("r7: default: image read back %s (first difference code %u: 1 FCW 2 FTW 3 MXCSR 4 xmm 5 ymm 6 xstate_bv); FCW=%#x MXCSR=%#x xstate_bv=%#x\n", d == 0 ? "identical" : "DIFFERENT", d,
-        (unsigned)(s[0] | s[1] << 8), get32(s + PS5_FPU_MXCSR_OFF), size > PS5_FPU_LEGACY_SIZE ? get32(s + PS5_FPU_LEGACY_SIZE) : 0);
+        (unsigned)(s[0] | s[1] << 8), get32(s + ps5_fw(PS5_FW_PS5_OFF_FPU_MXCSR_OFF)), size > ps5_fw(PS5_FW_PS5_SIZE_FPU_LEGACY_SIZE) ? get32(s + ps5_fw(PS5_FW_PS5_SIZE_FPU_LEGACY_SIZE)) : 0);
     if (d != 0)
         return fail(PS5_EPLADDER_RUNG, PS5_ELS_FPU_COMPARE, (1u << 8) | d);
 
     /* B: MXCSR with reserved bits 16 and 31: the adapter masks it (Sony's setter does not; an unmasked value is a #GP in XRSTOR) */
-    fpu_build(fpu_img, size, xbv, 0x1f80 | 0x00010000u | 0x80000000u);
+    fpu_build(fpu_img, size, xbv, (lkl_u32)ps5_fw(PS5_FW_PS5_CONST_NATIVE_MXCSR_DEFAULT) | 0x00010000u | 0x80000000u);
     if (!fpu_cycle(td, (int)fi.xsave, size, 0, "reserved-MXCSR", &s, &sr, &gr))
         return fail(PS5_EPLADDER_RUNG, PS5_ELS_FPU_MXCSR, (lkl_u32)(sr != 0 ? sr : gr) & 0xffff);
     if (sr != 0)
         return fail(PS5_EPLADDER_RUNG, PS5_ELS_FPU_MXCSR, (lkl_u32)sr & 0xffff);
     if (!kp(s))
         return fail(PS5_EPLADDER_RUNG, PS5_ELS_FPU_GET, 14);
-    rb = get32(s + PS5_FPU_MXCSR_OFF);
-    LOG("r7: reserved-MXCSR: set %#x, read back %#x, expected %#x (set & cpu_mxcsr_mask %#x)\n", 0x1f80 | 0x00010000u | 0x80000000u, rb, (0x1f80 | 0x00010000u | 0x80000000u) & mask, (unsigned)mask);
-    if (rb != ((0x1f80 | 0x00010000u | 0x80000000u) & mask))
+    rb = get32(s + ps5_fw(PS5_FW_PS5_OFF_FPU_MXCSR_OFF));
+    LOG("r7: reserved-MXCSR: set %#x, read back %#x, expected %#x (set & cpu_mxcsr_mask %#x)\n", (lkl_u32)ps5_fw(PS5_FW_PS5_CONST_NATIVE_MXCSR_DEFAULT) | 0x00010000u | 0x80000000u, rb, ((lkl_u32)ps5_fw(PS5_FW_PS5_CONST_NATIVE_MXCSR_DEFAULT) | 0x00010000u | 0x80000000u) & mask, (unsigned)mask);
+    if (rb != (((lkl_u32)ps5_fw(PS5_FW_PS5_CONST_NATIVE_MXCSR_DEFAULT) | 0x00010000u | 0x80000000u) & mask))
         return fail(PS5_EPLADDER_RUNG, PS5_ELS_FPU_MXCSR, 0x100 | (rb & 0xff));
 
     /* C: a zero xsave header (xstate_bv = 0), the 512-byte-image path of proc_xstate.c xstate_set: XRSTOR puts the components in the INIT state; reported, not judged beyond "accepted" */
     if (fi.xsave) {
-        fpu_build(fpu_img, size, xbv, 0x1f80);
+        fpu_build(fpu_img, size, xbv, (lkl_u32)ps5_fw(PS5_FW_PS5_CONST_NATIVE_MXCSR_DEFAULT));
         if (!fpu_cycle(td, 1, size, 1, "zero-header", &s, &sr, &gr))
             return fail(PS5_EPLADDER_RUNG, PS5_ELS_FPU_ZERO, (lkl_u32)(sr != 0 ? sr : gr) & 0xffff);
         if (sr != 0)
             return fail(PS5_EPLADDER_RUNG, PS5_ELS_FPU_ZERO, (lkl_u32)sr & 0xffff);
         if (!kp(s))
             return fail(PS5_EPLADDER_RUNG, PS5_ELS_FPU_GET, 14);
-        LOG("r7: zero-header: read back FCW=%#x MXCSR=%#x xmm0[0..3]=%08x xstate_bv=%#x\n", (unsigned)(s[0] | s[1] << 8), get32(s + PS5_FPU_MXCSR_OFF), get32(s + 160),
-            size > PS5_FPU_LEGACY_SIZE ? get32(s + PS5_FPU_LEGACY_SIZE) : 0);
-        LOG("r7: zero-header: the legacy image %s the one passed (XRSTOR with xstate_bv 0 loads INIT state, docs/ps5_ad/fpu.md)\n", fpu_diff(s, fpu_img, size, 0, 0x1f80) == 0 ? "equals" : "differs from");
+        LOG("r7: zero-header: read back FCW=%#x MXCSR=%#x xmm0[0..3]=%08x xstate_bv=%#x\n", (unsigned)(s[0] | s[1] << 8), get32(s + ps5_fw(PS5_FW_PS5_OFF_FPU_MXCSR_OFF)), get32(s + 160),
+            size > ps5_fw(PS5_FW_PS5_SIZE_FPU_LEGACY_SIZE) ? get32(s + ps5_fw(PS5_FW_PS5_SIZE_FPU_LEGACY_SIZE)) : 0);
+        LOG("r7: zero-header: the legacy image %s the one passed (XRSTOR with xstate_bv 0 loads INIT state, docs/ps5_ad/fpu.md)\n", fpu_diff(s, fpu_img, size, 0, (lkl_u32)ps5_fw(PS5_FW_PS5_CONST_NATIVE_MXCSR_DEFAULT)) == 0 ? "equals" : "differs from");
         /* back to the default image: the thread leaves the ladder with an ordinary FPU state */
-        fpu_build(fpu_img, size, xbv, 0x1f80);
-        if (!fpu_cycle(td, 1, size, 0, "restore-default", &s, &sr, &gr) || sr != 0 || !kp(s) || fpu_diff(s, fpu_img, size, xbv, 0x1f80) != 0)
+        fpu_build(fpu_img, size, xbv, (lkl_u32)ps5_fw(PS5_FW_PS5_CONST_NATIVE_MXCSR_DEFAULT));
+        if (!fpu_cycle(td, 1, size, 0, "restore-default", &s, &sr, &gr) || sr != 0 || !kp(s) || fpu_diff(s, fpu_img, size, xbv, (lkl_u32)ps5_fw(PS5_FW_PS5_CONST_NATIVE_MXCSR_DEFAULT)) != 0)
             return fail(PS5_EPLADDER_RUNG, PS5_ELS_FPU_COMPARE, (2u << 8) | 1);
     }
     LOG("r7: round trips ok\n");
@@ -935,7 +938,7 @@ static lkl_u32 runner_body(void *td)
 
         lki->mtx_lock_flags_(lw, 0, "lkl", 0);
         f = rd32(ps, kab->sigacts_ps_flag);
-        *(volatile lkl_u32 *)fld(ps, kab->sigacts_ps_flag) = f & ~(kab->k_PS_NOCLDWAIT | 4u);
+        *(volatile lkl_u32 *)fld(ps, kab->sigacts_ps_flag) = f & ~(kab->k_PS_NOCLDWAIT | ps5_fw(PS5_FW_PS5_CONST_PS_CLDSIGIGN));
         lki->mtx_unlock_flags_(lw, 0, "lkl", 0);
         LOG("kproc sigacts flag %#x -> cleared\n", f);
     }

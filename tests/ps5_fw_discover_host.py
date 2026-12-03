@@ -1,0 +1,428 @@
+#!/usr/bin/env python3
+"""Host-only discovery/cache gate; never touches a PS5 console."""
+import ctypes
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+CORPUS = json.loads((ROOT / 'ps5/fw/corpus.json').read_text())['images'][0]
+CORPUS_1360 = json.loads((ROOT / 'ps5/fw/corpus.json').read_text())['images'][1]
+ORDER = json.dumps([
+    {'phase': 'read_only', 'name': 'image entry bytes', 'ids': ['kimports.copyin'],
+     'recipes': {'kimports.copyin': 'trunk'}},
+    {'phase': 'loader_install', 'name': 'preflight', 'ids': ['loader.profile.sysent'],
+     'recipes': {'loader.profile.sysent': 'trunk'}},
+    {'phase': 'iface_safe', 'name': 'case 1', 'ids': ['kimports.copyout'],
+     'recipes': {'kimports.copyout': 'trunk'}}], separators=(',', ':'))
+
+
+def call(*argv, timeout=240):
+    return subprocess.run([str(x) for x in argv], cwd=ROOT, capture_output=True, text=True, timeout=timeout)
+_snapshot = None
+
+
+def snapshot_sources():
+    global _snapshot
+    if _snapshot is not None:
+        return Path(_snapshot.name)
+    _snapshot = tempfile.TemporaryDirectory(prefix='fw-discover-snapshot-')
+    root = Path(_snapshot.name)
+    (root / 'ps5/fw').mkdir(parents=True)
+    shutil.copytree(ROOT / 'ps5/fw/recipes', root / 'ps5/fw/recipes')
+    shutil.copy2(ROOT / 'ps5/fw/registry.json', root / 'ps5/fw/registry.json')
+    reference = root / 'ps5/fw/reference/10.60.json'
+    generated_ref = call('python3', ROOT / 'ps5/fw/discover/generate_reference.py',
+                         '--registry', root / 'ps5/fw/registry.json', '--output', reference)
+    if generated_ref.returncode:
+        raise AssertionError(f'reference generation exit {generated_ref.returncode}: {generated_ref.stderr}')
+    header = root / 'core/target/ps5/ps5_fw_ids.h'
+    generated = call('python3', ROOT / 'tools/ps5-fw-table-gen.py',
+                     '--registry', root / 'ps5/fw/registry.json', '--header', header)
+    if generated.returncode:
+        raise AssertionError(f'snapshot header generation exit {generated.returncode}: {generated.stderr}')
+    (root / 'core/include').symlink_to(ROOT / 'core/include', target_is_directory=True)
+    table = root / 'ps5/fw/table'
+    table.mkdir()
+    for source in ('ps5_fw_table_build.c', 'ps5_fw_table.h'):
+        shutil.copy2(ROOT / 'ps5/fw/table' / source, table / source)
+    return root
+
+
+
+def load_table_builder(source, library):
+    wrapper = '#include "ps5/fw/table/ps5_fw_table.h"\nint validate_wire(const void *p,size_t n){return ps5_fw_table_validate(p,n);}\n'
+    result = subprocess.run(['cc', '-shared', '-fPIC', '-std=c11', '-O2', '-I', str(source),
+                             '-x', 'c', '-', str(source / 'ps5/fw/table/ps5_fw_table_build.c'),
+                             '-o', str(library)], input=wrapper, capture_output=True, text=True)
+    if result.returncode:
+        raise AssertionError(f'table builder compile exited {result.returncode}: {result.stderr}')
+    table = ctypes.CDLL(str(library))
+    table.ps5_fw_table_build.argtypes = [ctypes.c_char_p, ctypes.c_size_t,
+                                         ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t)]
+    table.validate_wire.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    table.validate_wire.restype = ctypes.c_int
+    return table
+
+
+def build_wire(table, entry):
+    output, length = ctypes.c_void_p(), ctypes.c_size_t()
+    result = table.ps5_fw_table_build(entry, len(entry), ctypes.byref(output), ctypes.byref(length))
+    valid = table.validate_wire(output, length.value) if result == 0 else -1
+    if output:
+        libc = ctypes.CDLL(None)
+        libc.free.argtypes = [ctypes.c_void_p]
+        libc.free(output)
+    return result, valid
+
+
+class DiscoveryHost(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.work = tempfile.TemporaryDirectory(prefix='fw-discover-host-')
+        cls.root = Path(cls.work.name)
+        cls.build = cls.root / 'build'
+        cls.source = snapshot_sources()
+        result = call('python3', 'ps5/build_discover.py', '--host', '--out-dir', cls.build,
+                      '--recipes-dir', cls.source / 'ps5/fw/recipes',
+                      '--registry', cls.source / 'ps5/fw/registry.json',
+                      '--ids-header', cls.source / 'core/target/ps5/ps5_fw_ids.h',
+                      '--references-dir', cls.source / 'ps5/fw/reference')
+        if result.returncode:
+            raise AssertionError(f'host build exit {result.returncode}: {result.stderr}')
+        cls.exe = cls.build / 'discover-host'
+        cls.table = load_table_builder(cls.source, cls.root / 'loader-table.so')
+        cls.engine = ROOT / 'ps5/fwscan/build/ps5-fwscan'
+        if not cls.engine.exists():
+            result = call('make', '-C', 'ps5/fwscan')
+            if result.returncode:
+                raise AssertionError(f'engine build exit {result.returncode}: {result.stderr}')
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.work.cleanup()
+
+    def test_golden_engine_cli_values(self):
+        image = Path(CORPUS['path']).expanduser()
+        self.assertTrue(image.exists(), image)
+        cache_dir = self.root / 'golden'
+        host = call(self.exe, '--image', image, '--cache-dir', cache_dir,
+                    '--base', CORPUS['base'], '--firmware', CORPUS['firmware'],
+                    '--soc-id', CORPUS['soc_id'], '--text-end', CORPUS['text_end'], timeout=300)
+        self.assertEqual(host.returncode, 0, host.stderr)
+        files = list(cache_dir.glob('*.json'))
+        self.assertEqual(len(files), 1, host.stderr)
+        cache = json.loads(files[0].read_text())
+        output = self.root / 'resolved.json'
+        cli = call(self.engine, '--image', image, '--base', CORPUS['base'],
+                   '--size-check', CORPUS['size'], '--text-end', CORPUS['text_end'],
+                   '--data-start', CORPUS['data_start'], '--recipes', self.source / 'ps5/fw/recipes',
+                   '--registry', self.source / 'ps5/fw/registry.json',
+                   '--env', 'firmware=' + CORPUS['firmware'], '--env', 'soc_id=' + CORPUS['soc_id'],
+                   '--out', output, timeout=300)
+        self.assertEqual(cli.returncode, 0, cli.stderr)
+        expected = json.loads(output.read_text())
+        self.assertEqual({k: (v['status'], v['value']) for k, v in cache['resolution']['ids'].items()},
+                         {k: (v['status'], v['value']) for k, v in expected['ids'].items()})
+        self.assertEqual(cache['values'],
+                         {k: v['value'] for k, v in expected['ids'].items() if v['status'] == 'resolved'})
+        self.assertTrue(cache['resolution']['go'])
+        self.assertEqual(cache['state'], 'verified')
+        self.assertEqual(cache['results'][0]['result'], 'success')
+        self.assertIn('958/958 equal', cache['results'][0]['detail'])
+        self.assertEqual(len(cache['test_order'][0]['ids']), len(cache['values']))
+        self.assertEqual(set(cache['test_order'][0]['recipes']), set(cache['values']))
+        for row in json.loads((self.source / 'ps5/fw/registry.json').read_text())['records']:
+            actual = cache['values'][row['id']]
+            if row['kind'] == 'var':
+                actual = int(actual, 16)
+            self.assertEqual(actual, row['value'], row['id'])
+        self.assertEqual(build_wire(self.table, files[0].read_bytes()), (0, 0))
+
+    def test_1360_reports_required_unresolved_id(self):
+        image = Path(CORPUS_1360['path']).expanduser()
+        self.assertTrue(image.exists(), image)
+        cache_dir = self.root / 'fw1360'
+        host = call(self.exe, '--image', image, '--cache-dir', cache_dir,
+                    '--base', CORPUS_1360['base'], '--firmware', CORPUS_1360['firmware'],
+                    '--soc-id', '0', '--text-end', CORPUS_1360['text_end'], timeout=300)
+        self.assertEqual(host.returncode, 1, host.stderr)
+        cache = json.loads(next(cache_dir.glob('*.json')).read_text())
+        self.assertEqual(cache['state'], 'failed:discovery')
+        self.assertIn('ps5.const.cpumode_pair_excluded', cache['report'])
+
+    def test_unmatched_reference_stays_discovered_and_loader_refuses(self):
+        references = self.root / 'nonmatching-references'
+        shutil.copytree(self.source / 'ps5/fw/reference', references)
+        path = references / '10.60.json'
+        reference = json.loads(path.read_text())
+        reference['identity']['build'] += ' unmatched'
+        path.write_text(json.dumps(reference, sort_keys=True) + '\n')
+        build_dir = self.root / 'unmatched-build'
+        built = call('python3', 'ps5/build_discover.py', '--host', '--out-dir', build_dir,
+                     '--recipes-dir', self.source / 'ps5/fw/recipes',
+                     '--registry', self.source / 'ps5/fw/registry.json',
+                     '--ids-header', self.source / 'core/target/ps5/ps5_fw_ids.h',
+                     '--references-dir', references)
+        self.assertEqual(built.returncode, 0, built.stderr)
+        cache_dir = self.root / 'unmatched'
+        host = call(build_dir / 'discover-host', '--image', Path(CORPUS['path']).expanduser(),
+                    '--cache-dir', cache_dir, '--base', CORPUS['base'], '--firmware', CORPUS['firmware'],
+                    '--soc-id', CORPUS['soc_id'], '--text-end', CORPUS['text_end'], timeout=300)
+        self.assertEqual(host.returncode, 0, host.stderr)
+        entry = next(cache_dir.glob('*.json')).read_bytes()
+        self.assertEqual(json.loads(entry)['state'], 'discovered')
+        self.assertEqual(build_wire(self.table, entry)[0], -1)
+
+    def test_data_mutation_fails_reference_with_id_report(self):
+        image = self.root / 'mutated-1060.bin'
+        shutil.copyfile(Path(CORPUS['path']).expanduser(), image)
+        records = {r['id']: r for r in json.loads((self.source / 'ps5/fw/registry.json').read_text())['records']}
+        sysent = int(records['loader.profile.sysent_offset']['value'], 16)
+        stride = int(records['kabi.size.sysent']['value'], 16)
+        field = int(records['kabi.offset.sysent.sy_call']['value'], 16)
+        original = sysent + 20 * stride + field
+        replacement = sysent + 21 * stride + field
+        with image.open('r+b') as fp:
+            fp.seek(original)
+            previous = int.from_bytes(fp.read(8), 'little')
+            self.assertEqual(previous - int(CORPUS['base'], 16),
+                             int(records['ps5.func.thunk_sys_getpid_offset']['value'], 16))
+            fp.seek(replacement)
+            alternate = fp.read(8)
+            self.assertNotEqual(alternate, previous.to_bytes(8, 'little'))
+            fp.seek(original)
+            fp.write(alternate)
+        cache_dir = self.root / 'mutated'
+        host = call(self.exe, '--image', image, '--cache-dir', cache_dir,
+                    '--base', CORPUS['base'], '--firmware', CORPUS['firmware'],
+                    '--soc-id', CORPUS['soc_id'], '--text-end', CORPUS['text_end'], timeout=300)
+        self.assertEqual(host.returncode, 1, host.stderr)
+        cache = json.loads(next(cache_dir.glob('*.json')).read_text())
+        self.assertTrue(cache['resolution']['go'])
+        self.assertEqual(cache['state'], 'failed:verify:reference')
+        self.assertEqual(cache['results'][0]['result'], 'fail')
+        self.assertIn('ps5.func.thunk_sys_getpid_offset', cache['report'])
+        self.assertEqual(cache['resolution']['ids']['ps5.func.thunk_sys_getpid_offset']['value'],
+                         hex(int.from_bytes(alternate, 'little') - int(CORPUS['base'], 16)))
+
+    def test_key_changes_with_image_and_recipe_digest(self):
+        # Tiny image checks the executable's key path without repeating the
+        # full-image gate. The second binary embeds a changed recipe digest.
+        image = self.root / 'tiny.bin'
+        data = bytearray(32768)
+        data[12000:12000 + 46] = b'r222754/releases/10.60 Jan 16 2025 02:17:16\x00'
+        image.write_bytes(data)
+        paths = []
+        for index in (0, 1):
+            data[8] = index
+            image.write_bytes(data)
+            target = self.root / f'key-{index}'
+            result = call(self.exe, '--image', image, '--cache-dir', target,
+                          '--base', CORPUS['base'], '--firmware', CORPUS['firmware'],
+                          '--soc-id', CORPUS['soc_id'], '--text-end', '0x2000', timeout=30)
+            self.assertIn(result.returncode, (0, 1), result.stderr)
+            paths.append(next(target.glob('*.json')))
+        self.assertNotEqual(paths[0].stem, paths[1].stem)
+        recipes = self.root / 'altered-recipes'
+        shutil.copytree(self.source / 'ps5/fw/recipes', recipes)
+        fragment = next(recipes.glob('*.json'))
+        fragment.write_bytes(fragment.read_bytes() + b' ')
+        alternate = self.root / 'other-build'
+        built = call('python3', 'ps5/build_discover.py', '--host',
+                     '--out-dir', alternate, '--recipes-dir', recipes,
+                     '--registry', self.source / 'ps5/fw/registry.json',
+                     '--ids-header', self.source / 'core/target/ps5/ps5_fw_ids.h',
+                     '--references-dir', self.source / 'ps5/fw/reference')
+        self.assertEqual(built.returncode, 0, built.stderr)
+        changed = self.root / 'key-recipe'
+        result = call(alternate / 'discover-host', '--image', image, '--cache-dir', changed,
+                      '--base', CORPUS['base'], '--firmware', CORPUS['firmware'],
+                      '--soc-id', CORPUS['soc_id'], '--text-end', '0x2000', timeout=30)
+        self.assertIn(result.returncode, (0, 1), result.stderr)
+        other = next(changed.glob('*.json'))
+        self.assertNotEqual(paths[1].stem, other.stem)
+        self.assertNotEqual(json.loads(paths[1].read_text())['identity']['recipes_sha256'],
+                            json.loads(other.read_text())['identity']['recipes_sha256'])
+
+
+class CacheState(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.work = tempfile.TemporaryDirectory(prefix='fwcache-')
+        cls.source = snapshot_sources()
+        cls.libpath = Path(cls.work.name) / 'fwcache.so'
+        result = call('cc', '-shared', '-fPIC', '-std=c11', '-O2',
+                      ROOT / 'ps5/fw/discover/fwcache.c', '-o', cls.libpath)
+        if result.returncode:
+            raise AssertionError(f'fwcache build exit {result.returncode}: {result.stderr}')
+        cls.lib = ctypes.CDLL(str(cls.libpath))
+        lib = cls.lib
+        lib.fwcache_open.argtypes = [ctypes.c_char_p] * 5
+        lib.fwcache_open.restype = ctypes.c_void_p
+        lib.fwcache_close.argtypes = [ctypes.c_void_p]
+        lib.fwcache_resolution.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        lib.fwcache_order.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        lib.fwcache_discovered.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p]
+        lib.fwcache_begin.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        lib.fwcache_complete.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_char_p]
+        lib.fwcache_verified.argtypes = [ctypes.c_void_p]
+        lib.fwcache_state.argtypes = [ctypes.c_void_p]
+        lib.fwcache_state.restype = ctypes.c_char_p
+        lib.fwcache_next_test.argtypes = [ctypes.c_void_p]
+        lib.fwcache_next_test.restype = ctypes.c_size_t
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.work.cleanup()
+
+    def opening(self, name):
+        identity = b'{"firmware":"0x10600006"}'
+        key = hashlib.sha256(identity).hexdigest().encode()
+        ptr = self.lib.fwcache_open(str(Path(self.work.name) / name).encode(),
+                                    key, identity, b'{}', ORDER.encode())
+        self.assertTrue(ptr)
+        return ptr
+
+    def killed_child(self, name, action):
+        pid = os.fork()
+        if pid == 0:
+            ptr = self.opening(name)
+            action(ptr)
+            os.kill(os.getpid(), signal.SIGKILL)
+        waited, status = os.waitpid(pid, 0)
+        self.assertEqual(waited, pid)
+        self.assertEqual(os.WTERMSIG(status), signal.SIGKILL)
+
+    def test_kill_at_each_transition_and_durable_results(self):
+        lib = self.lib
+        for killed in range(10):
+            name = f'transition-{killed}.json'
+            actions = [lambda c: None,
+                       lambda c: lib.fwcache_resolution(c, b'{"go":true}'),
+                       lambda c: lib.fwcache_discovered(c, 1, b'ok'),
+                       lambda c: lib.fwcache_begin(c, 0),
+                       lambda c: lib.fwcache_complete(c, 0, 1, b'first passed'),
+                       lambda c: lib.fwcache_begin(c, 1),
+                       lambda c: lib.fwcache_complete(c, 1, 1, b'second passed'),
+                       lambda c: lib.fwcache_begin(c, 2),
+                       lambda c: lib.fwcache_complete(c, 2, 1, b'third passed'),
+                       lambda c: lib.fwcache_verified(c)]
+            def child(c):
+                for step in actions[:killed + 1]:
+                    self.assertEqual(step(c), 0 if step is not actions[0] else None)
+            self.killed_child(name, child)
+            entry = json.loads((Path(self.work.name) / name).read_text())
+            ptr = self.opening(name)
+            resumed = json.loads((Path(self.work.name) / name).read_text())
+            if killed in (3, 5, 7):
+                culprit = {3: 0, 5: 1, 7: 2}[killed]
+                self.assertEqual(lib.fwcache_state(ptr).decode(), f'failed:verify {culprit}')
+                self.assertIn('unfinished test ' + str(culprit), resumed['report'])
+                self.assertEqual(len(resumed['results']), culprit)
+                self.assertEqual(resumed['test_order'], json.loads(ORDER))
+            else:
+                self.assertEqual(entry['state'], resumed['state'])
+            lib.fwcache_close(ptr)
+        for state in ('failed:discovery', 'failed:verify 0'):
+            name = 'killed-' + state.replace(':', '-') + '.json'
+            def failing(c):
+                self.assertEqual(lib.fwcache_discovered(c, state != 'failed:discovery', b'failure'), 0)
+                if state == 'failed:verify 0':
+                    self.assertEqual(lib.fwcache_begin(c, 0), 0)
+                    self.assertEqual(lib.fwcache_complete(c, 0, 0, b'bad result'), 0)
+            self.killed_child(name, failing)
+            ptr = self.opening(name)
+            self.assertEqual(lib.fwcache_state(ptr).decode(), state)
+            lib.fwcache_close(ptr)
+
+    def test_full_success_and_failure(self):
+        lib = self.lib
+        ptr = self.opening('finished.json')
+        self.assertEqual(lib.fwcache_discovered(ptr, 1, b'found'), 0)
+        for i in range(3):
+            self.assertEqual(lib.fwcache_begin(ptr, i), 0)
+            self.assertEqual(lib.fwcache_complete(ptr, i, 1, ('case %d' % i).encode()), 0)
+        self.assertEqual(lib.fwcache_verified(ptr), 0)
+        lib.fwcache_close(ptr)
+        ptr = self.opening('finished.json')
+        self.assertEqual(lib.fwcache_state(ptr), b'verified')
+        self.assertEqual(lib.fwcache_next_test(ptr), 3)
+        lib.fwcache_close(ptr)
+        ptr = self.opening('failed.json')
+        self.assertEqual(lib.fwcache_discovered(ptr, 1, b'found'), 0)
+        self.assertEqual(lib.fwcache_begin(ptr, 0), 0)
+        self.assertEqual(lib.fwcache_complete(ptr, 0, 0, b'unexpected return'), 0)
+        self.assertEqual(lib.fwcache_state(ptr), b'failed:verify 0')
+        self.assertNotEqual(lib.fwcache_begin(ptr, 1), 0)
+        lib.fwcache_close(ptr)
+        self.assertEqual(json.loads((Path(self.work.name) / 'failed.json').read_text())['results'][0]['result'], 'fail')
+        ptr = self.opening('discovery-failed.json')
+        self.assertEqual(lib.fwcache_discovered(ptr, 0, b'copyout refused'), 0)
+        lib.fwcache_close(ptr)
+        ptr = self.opening('discovery-failed.json')
+        self.assertEqual(lib.fwcache_state(ptr), b'failed:discovery')
+        self.assertNotEqual(lib.fwcache_begin(ptr, 0), 0)
+        lib.fwcache_close(ptr)
+        self.assertEqual(json.loads((Path(self.work.name) / 'discovery-failed.json').read_text())['report'],
+                         'copyout refused')
+
+
+    def test_verified_cache_builds_wire_table(self):
+        # This fixture uses the real complete 10.60 registry, not a mocked
+        # subset. The C cache writer emits values, and the C loader builder
+        # must consume that exact on-disk entry before its wire validator.
+        records = json.loads((self.source / 'ps5/fw/registry.json').read_text())['records']
+        ids = {r['id']: {'status': 'resolved', 'value': r['value']} for r in records}
+        header = (self.source / 'core/target/ps5/ps5_fw_ids.h').read_text()
+        id_hash = re.search(r'#define PS5_FW_ID_SET_SHA256 "([0-9a-f]{64})"', header).group(1)
+        identity = {'firmware': CORPUS['firmware'], 'soc_id': CORPUS['soc_id'],
+                    'build': 'r222754/releases/10.60', 'masked_text_sha256': '0' * 64,
+                    'recipes_sha256': '1' * 64, 'id_set_sha256': id_hash,
+                    'kimports_version': 5, 'kabi_version': 11, 'table_schema': 1}
+        compact = lambda value: json.dumps(value, separators=(',', ':')).encode()
+        encoded = compact(identity)
+        key = hashlib.sha256(encoded).hexdigest()
+        path = Path(self.work.name) / 'builder-cache.json'
+        ptr = self.lib.fwcache_open(str(path).encode(), key.encode(), encoded,
+                                    compact({'ids': ids}), ORDER.encode())
+        self.assertTrue(ptr)
+        self.assertEqual(self.lib.fwcache_discovered(ptr, 1, b'golden values'), 0)
+        for i in range(3):
+            self.assertEqual(self.lib.fwcache_begin(ptr, i), 0)
+            self.assertEqual(self.lib.fwcache_complete(ptr, i, 1, b'host fixture'), 0)
+        self.assertEqual(self.lib.fwcache_verified(ptr), 0)
+        self.lib.fwcache_close(ptr)
+        entry = path.read_bytes()
+        self.assertEqual(json.loads(entry)['values'], {r['id']: r['value'] for r in records})
+        wrapper = '#include "ps5/fw/table/ps5_fw_table.h"\nint validate_wire(const void *p,size_t n){return ps5_fw_table_validate(p,n);}\n'
+        library = Path(self.work.name) / 'table.so'
+        result = subprocess.run(['cc', '-shared', '-fPIC', '-std=c11', '-O2', '-I', str(self.source),
+                                 '-x', 'c', '-', str(self.source / 'ps5/fw/table/ps5_fw_table_build.c'),
+                                 '-o', str(library)], input=wrapper, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        table = ctypes.CDLL(str(library))
+        table.ps5_fw_table_build.argtypes = [ctypes.c_char_p, ctypes.c_size_t,
+                                             ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t)]
+        table.validate_wire.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        table.validate_wire.restype = ctypes.c_int
+        output, length = ctypes.c_void_p(), ctypes.c_size_t()
+        self.assertEqual(table.ps5_fw_table_build(entry, len(entry), ctypes.byref(output),
+                                                   ctypes.byref(length)), 0)
+        try:
+            self.assertGreater(length.value, 100)
+            self.assertEqual(table.validate_wire(output, length.value), 0)
+        finally:
+            libc = ctypes.CDLL(None)
+            libc.free.argtypes = [ctypes.c_void_p]
+            libc.free(output)
+
+if __name__ == '__main__':
+    unittest.main()

@@ -16,6 +16,8 @@
 #include <unistd.h>
 #include "iface/runtime_register_witness.h"
 #include "iface/runtime_witness_user.h"
+#include "kdlsym.h"
+#define PS5_IFACE_CLONE_FW_VALUE p3_fw_value
 #include "iface/runtime/clone_extension.h"
 
 /* Sentinel the module stores in td_retval[1] when a case reports no observed value. */
@@ -100,14 +102,15 @@ static int iface_recv_line(int client, char *line, size_t cap)
 static void iface_local_failure(unsigned index, const char *stage)
 {
   char path[180], record[180];
+  uint32_t firmware = (uint32_t)p3_fw_value(PS5_FW_LOADER_PROFILE_FIRMWARE);
   const char *directory = "/data/module-loader";
   int fd, dir;
   int n = snprintf(path, sizeof(path),
       "%s/iface-failure-%d-%u-%s.json", directory, getpid(), index, stage);
   if (n <= 0 || n >= (int)sizeof(path)) return;
   n = snprintf(record, sizeof(record),
-      "{\"target\":\"ps5\",\"firmware\":\"10.60\",\"index\":%u,\"stage\":\"%s\",\"status\":\"transport_failure\"}\n",
-      index, stage);
+      "{\"target\":\"ps5\",\"firmware\":\"%02x.%02x\",\"index\":%u,\"stage\":\"%s\",\"status\":\"transport_failure\"}\n",
+      firmware >> 24, (firmware >> 16) & 0xff, index, stage);
   if (n <= 0 || n >= (int)sizeof(record)) return;
   fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
   if (fd < 0) return;
@@ -188,9 +191,7 @@ static int iface_dispatch_user(struct iface_dispatch_work *work)
   register uint64_t rdi __asm__("rdi") = PHASE3_OPERATION_HELLO;
   register uint64_t rsi __asm__("rsi") = KERNEL_ADDRESS_TEXT_BASE;
   register uint64_t rdx __asm__("rdx") = index;
-  /* The survey's raw offsets, DATA symbols included, are relative to the kernel image base = TEXT_BASE, not to the SDK's
-   * KERNEL_ADDRESS_DATA_BASE (console 2026-11-19: allproc == TEXT_BASE + 0x3425d70, and hz/mp_ncpus/tick_sbt read 0 at
-   * DATA_BASE + survey offset). uap[3] is "the base survey data offsets are added to": pass TEXT_BASE. */
+  /* DATA offsets in the wire table are relative to the kernel image base. */
   register uint64_t r10 __asm__("r10") = KERNEL_ADDRESS_TEXT_BASE;
   register uint64_t r8 __asm__("r8") = (uint32_t)getpid();
   register uint64_t r9 __asm__("r9") =

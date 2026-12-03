@@ -18,6 +18,7 @@
 
 #include "ps5_mm_adapt.h"
 #include "mm_pte.h"
+#include "ps5_fw.h"
 #include "ps5_adapt.h"
 #include "ps5_mm_selftest.h"
 #include "ps5_ram.h"
@@ -71,7 +72,7 @@ struct spmap {
     struct tlbent tlb[64];
     int tlb_n;
 };
-_Static_assert(offsetof(struct spmap, lockword) == 0x18 && offsetof(struct spmap, pml4) == 0x20 && offsetof(struct spmap, resident) == 0x50 && offsetof(struct spmap, domain) == PS5_PMAP_DOMAIN, "struct pmap layout");
+_Static_assert(offsetof(struct spmap, lockword) == 0x18 && offsetof(struct spmap, pml4) == 0x20 && offsetof(struct spmap, resident) == 0x50 && offsetof(struct spmap, domain) == 0x280, "struct pmap model layout");
 
 struct mvm {
     long refs;
@@ -1687,6 +1688,23 @@ static void bind_donation_model(void)
     *(unsigned long long *)(fake_text + 0x3579a10ull + 3 * 0x8c0) = DON_PA;                 /* invalid domain 3 (valid word 0): must not count */
     *(unsigned long long *)(fake_text + 0x3579a10ull + 3 * 0x8c0 + 8) = DON_PA + (1ull << 30);
     ps5_ram_bind((unsigned long long)(unsigned long)fake_text), ps5_ptpool_bind((unsigned long long)(unsigned long)fake_text);
+    CHECK(ps5_pt_pool_raw == 0x39afd90ull && ps5_pt_pool_stride == 0x68ull);
+    CHECK(ps5_pt_pool_lock == 0x18u && ps5_pt_pool_head == 0x20u);
+    CHECK(ps5_pt_pool_nodes == 0x28u && ps5_pt_pool_nodes_b == 0x30u);
+    CHECK(ps5_pt_pool_count == 0x50u && ps5_pt_node_bytes == 0x30u);
+    CHECK(ps5_pt_ext_domain == 9u && ps5_pmap_domain == 0x280u);
+    CHECK(ps5_pt_pool_enabled == 0x60u && ps5_pt_pool_quota == 0x58u);
+    CHECK(ps5_pt_pool_reserved == 0x5cu && ps5_pt_pool_pa == 0x40u);
+    CHECK(ps5_fw(PS5_FW_PS5_DATA_VM_DOMAINS) == 0x3579a10ull);
+    CHECK(ps5_fw(PS5_FW_PS5_SIZE_DOMAIN_STRIDE) == 0x8c0ull);
+    CHECK(ps5_fw(PS5_FW_PS5_OFF_VM_DOMAIN_VALID) == 0x8b4ull);
+    CHECK(ps5_fw(PS5_FW_PS5_SIZE_DOMAIN_RECSZ) == 0x28ull);
+    CHECK(ps5_fw(PS5_FW_PS5_CONST_USER_END) == 0x800000000000ull);
+    CHECK(ps5_fw(PS5_FW_PS5_CONST_LEAF_2M_FRAME) == 0x000fffffffe00000ull);
+    CHECK(ps5_fw(PS5_FW_PS5_CONST_LEAF_1G_FRAME) == 0x000fffffc0000000ull);
+    CHECK(ps5_fw(PS5_FW_PS5_CONST_NOLEAF_PIECE) == 0x100000ull);
+    CHECK(ps5_fw(PS5_FW_KABI_OFFSET_VM_PAGE_PHYS_ADDR) == 0x30ull);
+    CHECK(ps5_ram_desc_bytes() == 0x78u);
 }
 
 static void test_donation(void)
@@ -4415,6 +4433,28 @@ int main(int argc, char **argv)
     unsigned i;
     int rc;
 
+    {
+        FILE *f = fopen(PS5_TEST_FW_TABLE, "rb");
+        unsigned char table[1024 * 1024];
+        size_t n;
+        CHECK(f != NULL);
+        n = fread(table, 1, sizeof(table), f);
+        CHECK(!ferror(f) && feof(f));
+        fclose(f);
+        CHECK(ps5_fw_bind(table, n) == 0);
+        ps5_pte_fw_bind();
+        ps5_group_bytes = ps5_fw(PS5_FW_PS5_SIZE_GROUP_BYTES);
+        ps5_slot_bytes = ps5_fw(PS5_FW_PS5_SIZE_SLOT_BYTES);
+        ps5_pmap_lock_word = ps5_fw(PS5_FW_PS5_OFF_PMAP_LOCK_WORD);
+        ps5_pmap_pml4 = ps5_fw(PS5_FW_PS5_OFF_PMAP_PML4);
+        ps5_memattr_wb = ps5_fw(PS5_FW_PS5_CONST_MEMATTR_WB);
+        ps5_ram_bind(0); /* bind descriptor/layout values before the self-test; fake image comes later */
+    }
+    CHECK(ps5_group_bytes == 0x4000ull && ps5_slot_bytes == 0x1000ull);
+    CHECK(ps5_pmap_lock_word == 0x18u && ps5_pmap_pml4 == 0x20u);
+    CHECK(ps5_pte_v == 1 && ps5_pte_rw == 2 && ps5_pte_u == 4);
+    CHECK(ps5_pte_ps == 0x80 && ps5_pte_nx == (1ull << 63));
+    CHECK(ps5_pte_frame == 0x000ffffffffff000ull && ps5_pte_seen == 0x0050000000000001ull);
     pthread_create(&wd, NULL, watchdog_fn, NULL);
     dmap_backing_init();
     setup_mock();

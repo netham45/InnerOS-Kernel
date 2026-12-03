@@ -19,25 +19,6 @@
 struct lkl_kimports;
 
 /* Raw 10.60 entries (raw image offsets).  The proof of each is in docs/ps5_ad/fdnet.md. */
-#define PS5_FDNET_RAW_FGET            0x749750ull   /* int (td, fd, struct file **out, int mode): out zeroed first, mode 0 = no access-mode check */
-#define PS5_FDNET_RAW_FDROP           0x749240ull   /* int (fp, td) */
-#define PS5_FDNET_RAW_OPENAT          0x8fc610ull   /* int (td, dirfd, path, pathseg, flags, mode, int seventh): called with seventh = 0, the shape the console fixture ran (ps5_io_open) */
-#define PS5_FDNET_RAW_FSYNC           0x9009c0ull   /* int (td, fd, fullsync): fullsync is never read as a selector */
-#define PS5_FDNET_RAW_SOCKET_BODY     0x5557f0ull   /* int (td, args *): args = {domain, type, protocol} at +0/+8/+0x10; fd -> td+0x408 */
-#define PS5_FDNET_RAW_LISTEN_BODY     0x5566f0ull   /* int (td, args *): args = {fd, backlog} at +0/+8 */
-#define PS5_FDNET_RAW_ACCEPT4         0x5567c0ull   /* int (td, fd, sockaddr **name, u32 *namelen, int flags, file **fpp); fd -> td+0x408 */
-#define PS5_FDNET_RAW_GETSOCK         0x5556b0ull   /* int (td, fd, rights *, file **fpp, u32 *flagsp, filecaps *): the socket lookup of every syscall body above */
-#define PS5_FDNET_RAW_SOSHUTDOWN      0x5324c0ull   /* int (so, how) */
-#define PS5_FDNET_RAW_SOSEND          0x530ac0ull   /* int (so, to, uio *, top, control, flags, td) (td on the stack) */
-#define PS5_FDNET_RAW_SOSETOPT        0x532790ull   /* int (so, sockopt *, td) */
-#define PS5_FDNET_RAW_SOGETOPT        0x533780ull   /* int (so, sockopt *) */
-#define PS5_FDNET_RAW_M_FREEM         0x4689c0ull   /* void (m) */
-#define PS5_FDNET_RAW_SOUPCALL_CLEAR  0x534cc0ull   /* void (so, which): which 1 = so+0x88 receive, 2 = so+0x1d0 send; caller holds that sockbuf's lock */
-#define PS5_FDNET_RAW_MTX_LOCK        0x4eec40ull   /* void (lock word, opts, file, line) */
-#define PS5_FDNET_RAW_MTX_UNLOCK      0x4ef1d0ull   /* void (lock word, opts, file, line) */
-#define PS5_FDNET_RAW_TDSIGNAL        0x5877a0ull   /* void (td, sig) */
-#define PS5_FDNET_UPCALL_TABLE        0x2b7670ull   /* first of the 0xa5 eight-byte CFI thunks a socket upcall may point to (0x924528-0x924540) */
-#define PS5_FDNET_UPCALL_THUNKS       0xa5u
 #define PS5_FDNET_UPCALL_RECORDS      16384u        /* power of two: two per host socket plus bridge, relay and ICMP arms */
 
 struct ps5_fdnet_raw {

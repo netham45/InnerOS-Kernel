@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build `module_loader.elf` from the recorded standalone loader copy plus this repository's patches.
 
-The user's loader tree (default ~/ps5_module_loader) is NEVER modified: its source files are verified against
+The user's loader tree (default ~/inneros/InnerOS-Loader) is NEVER modified: its source files are verified against
 `ps5/loader-patches/loader.lock.json`, copied to `build/ps5loader-<label>/src`, patched there with
 `ps5/loader-patches/standalone-*.patch` and built with the pinned PS5 payload SDK (ps5/sdk.lock.json).
 
@@ -26,7 +26,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 PATCHES = ROOT / 'ps5/loader-patches'
 LOCK = PATCHES / 'loader.lock.json'
-DEFAULT_SOURCE = Path.home() / 'ps5_module_loader'
+DEFAULT_SOURCE = Path.home() / 'inneros' / 'InnerOS-Loader'
 PATCH_FILES = {
     '00-build-knobs': 'standalone-00-build-knobs.patch',
     '10-ack-channel': 'standalone-10-ack-channel.patch',
@@ -55,6 +55,8 @@ PATCH_FILES = {
     '99zzz-layout-pad': 'standalone-99zzz-layout-pad.patch',        # after 99zz (it edits the gate 99zz adds)
     '99zzzz-layout-reload': 'standalone-99zzzz-layout-reload.patch',  # after local-sync and layout-pad
     '99zz-local-sync': 'standalone-99zz-local-sync.patch',          # patches apply in sorted-name order: this one LAST (after 92, 96, 99y, 99z: same files and functions)
+    '9a-drop-dead-kdlsym': 'standalone-9a-drop-dead-kdlsym.patch',
+    '9b-fw-table': 'standalone-9b-fw-table.patch',
 }
 RELEASE_CFLAGS = ('-O2', '-g0', '-DNDEBUG')
 KNOBS = {  # knob -> (required patch, extra cflags)
@@ -121,6 +123,12 @@ _IFACE_INPUTS = ['ps5/iface_runtime_mode.h', 'ps5/iface/runtime_register_witness
                  'ps5/iface/runtime_witness_user.h', 'ps5/iface/runtime_witness.h',
                  'ps5/iface/runtime/clone_extension.h', 'ps5/iface/runtime/callback_wait.h']
 KNOB_INPUTS = {'PHASE3_IFACE_MODE': _IFACE_INPUTS, 'PHASE3_SESSION_MODE': _IFACE_INPUTS}
+FW_TABLE_INPUTS = (
+    'ps5/fw/table/ps5_fw_table.h', 'ps5/fw/table/ps5_fw_table_build.c',
+    'core/target/ps5/ps5_fw_ids.h',
+    'core/include/lkl_kimports.h', 'core/include/lkl_kabi.h',
+    'core/include/lkl_core_abi.h',
+)
 SECTIONS = ('.text', '.rodata', '.data', '.data.rel.ro', '.dynstr', '.dynsym', '.rela.dyn')
 
 
@@ -197,7 +205,7 @@ def write_lock(source):
         files[name] = digest
     hello = source / 'phase3_hello.blob'
     lock = {
-        'loader': 'standalone retail-10.60 module loader (user tree ~/ps5_module_loader; never modified here)',
+        'loader': 'standalone retail-10.60 module loader (user tree ~/inneros/InnerOS-Loader; never modified here)',
         'sha256sums_file_sha256': sha256((source / 'SHA256SUMS').read_bytes()),
         'files': files,
         'readme': readme,
@@ -211,7 +219,7 @@ def write_lock(source):
     print(f'wrote {LOCK}')
 
 
-def stage_source(source, out):
+def stage_source(source, out, patches=()):
     lock = json.loads(LOCK.read_text())
     src = out / 'src'
     if src.exists():
@@ -224,6 +232,11 @@ def stage_source(source, out):
         target = src / name
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
+    if '9b-fw-table' in patches:
+        for name in FW_TABLE_INPUTS:
+            target = src / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / name, target)
     return src, lock
 
 
@@ -321,13 +334,13 @@ def build(args):
             raise SystemExit(f'PHASE3_SESSION_MODE chooses mode and stage per run from the config file: drop {sorted(banned)}')
     patch_names.sort()
     sdk, pin = find_sdk()
-    out = (ROOT / 'build' / f'ps5loader-{args.label}').resolve()
+    out = (args.output_dir or ROOT / 'build' / f'ps5loader-{args.label}').resolve()
     out.mkdir(parents=True, exist_ok=True)
     results = []
     for index in range(2 if args.verify_reproducible else 1):
         work = out if index == 0 else out / 'repro'
         work.mkdir(parents=True, exist_ok=True)
-        src, lock = stage_source(args.source, work)
+        src, lock = stage_source(args.source, work, patch_names)
         applied = apply_patches(src, patch_names)
         elf, cflags = compile_elf(src, args.toolchain, sdk, knobs, defines, release=args.release)
         final = work / 'module_loader.elf'
@@ -338,6 +351,9 @@ def build(args):
     inputs = {}
     for knob in knobs:
         for rel in KNOB_INPUTS.get(knob.split('=')[0], ()):
+            inputs[rel] = sha256((ROOT / rel).read_bytes())
+    if '9b-fw-table' in patch_names:
+        for rel in FW_TABLE_INPUTS:
             inputs[rel] = sha256((ROOT / rel).read_bytes())
     toolchain = toolchain_id(args.toolchain, sdk, pin)
     state = {'loader_files': lock['files'], 'patches': applied, 'knobs': sorted(knobs),
@@ -376,6 +392,7 @@ def build(args):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--label', help='build directory suffix: build/ps5loader-<label>')
+    p.add_argument('--output-dir', type=Path, help='private output directory (default build/ps5loader-<label>)')
     p.add_argument('--source', type=Path, default=DEFAULT_SOURCE)
     p.add_argument('--patch', action='append', help='patch to apply (00-build-knobs is always applied): ' +
                    ', '.join(PATCH_FILES))

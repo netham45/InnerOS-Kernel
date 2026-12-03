@@ -6,7 +6,8 @@
     "96-dead-attachment", "97-sync-before-marker", "98-core-stage3",
     "99-session-syscall", "99h-reinit-hold", "99y-temp-route-trace",
     "99z-fresh-path-acks", "99zs-reinit-soft", "99zt-reinit-auto",
-    "99zz-local-sync", "99zzz-layout-pad", "99zzzz-layout-reload"
+    "99zz-local-sync", "99zzz-layout-pad", "99zzzz-layout-reload",
+    "9a-drop-dead-kdlsym", "9b-fw-table"
   ],
   "knobs": [
     "PHASE3_ACK_CHANNEL", "PHASE3_CORE_MODE", "PHASE3_SESSION_MODE",

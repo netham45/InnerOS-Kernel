@@ -14,8 +14,17 @@ ROOT = Path(__file__).resolve().parents[1]
 C_SOURCE = r'''
 #include <assert.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #define PS5_ROUTE_REAL 1
+#include "ps5/fw/table/ps5_fw_table.h"
+static uint8_t ps5_iface_fw_blob[PS5_FW_TABLE_BYTES_MAX];
+#define PS5_IFACE_FW_TABLE_DECLARED 1
+static inline uint64_t ps5_iface_value(enum ps5_fw_id id)
+{
+    return ps5_fw_table_scalar(ps5_iface_fw_blob, id);
+}
 #include "ps5/iface/runtime/cfi_route.h"
 
 #define TEXT 0xffffffff82000000ULL
@@ -84,8 +93,10 @@ static void build(void) {
     set64(PD_PA + 8 * ((t >> 21) & 0x1ff), HUGE_LEAF);
     set64(PD_PA + 8 * (((t >> 21) & 0x1ff) + 1), PT_PA | 1);
     for (i = 0; i < 512; ++i) set64(PT_PA + 8 * i, (0x800000ULL + 0x1000ULL * i) | 1 | PS5_PAGE_NX);
-    for (i = 0; i < sizeof(ps5_cfi_route_specs) / sizeof(ps5_cfi_route_specs[0]); ++i) {
-        const struct ps5_cfi_route_spec *s = &ps5_cfi_route_specs[i];
+    for (i = 0; i < PS5_ROUTE_SPEC_COUNT; ++i) {
+        struct ps5_cfi_route_spec spec;
+        assert(ps5_cfi_route_spec_get(i, &spec) == 0);
+        const struct ps5_cfi_route_spec *s = &spec;
         uint8_t *th = phys + pa_of(s->thunk_offset), *ld = phys + pa_of(s->landing_offset);
         int32_t rel = (int32_t)(s->landing_offset - (s->thunk_offset + 5));
         assert(s->thunk_offset >= 0x200000 && s->landing_offset < 0x200000);   /* thunk tables above, landings below, as in the kernel */
@@ -96,14 +107,21 @@ static void build(void) {
 }
 
 int main(void) {
+    const char *path = getenv("PS5_FW_GOLDEN_TABLE");
+    FILE *input = path ? fopen(path, "rb") : NULL;
     unsigned i, s;
     struct ps5_route_entry walked[4];
+    size_t length = input ? fread(ps5_iface_fw_blob, 1, sizeof(ps5_iface_fw_blob), input) : 0;
+    if (input) fclose(input);
+    assert(length && ps5_fw_table_validate(ps5_iface_fw_blob, length) == 0);
     build();
     assert(ps5_route_dmap_base(&env, TEXT) == DMAP);
     assert(ps5_route_walk(&env, TEXT, DMAP, TEXT + 0x1624d0, walked) == 3);   /* 2 MiB leaf: three levels */
     assert(ps5_route_walk(&env, TEXT, DMAP, TEXT + 0x2ae988, walked) == 4);   /* 4 KiB leaf: four levels */
-    for (s = 0; s < sizeof(ps5_cfi_route_specs) / sizeof(ps5_cfi_route_specs[0]); ++s) {
-        const struct ps5_cfi_route_spec *sp = &ps5_cfi_route_specs[s];
+    for (s = 0; s < PS5_ROUTE_SPEC_COUNT; ++s) {
+        struct ps5_cfi_route_spec spec;
+        assert(ps5_cfi_route_spec_get(s, &spec) == 0);
+        const struct ps5_cfi_route_spec *sp = &spec;
         struct ps5_cfi_route route;
         uint64_t handler = 0x1122334455667788ULL + s;
         uint8_t *ld, *th, saved_th[8];
@@ -173,10 +191,16 @@ class CfiRouteHost(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='ps5-cfi-route-') as tmp:
             source = Path(tmp) / 'test.c'
             binary = Path(tmp) / 'test'
+            golden = Path(tmp) / 'golden.bin'
+            subprocess.run([os.environ.get('PYTHON', 'python3'),
+                            str(ROOT / 'tools/ps5-fw-table-gen.py'),
+                            '--golden-table', str(golden)],
+                           check=True, timeout=60)
             source.write_text(C_SOURCE)
             subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-Wall', '-Wextra', '-Werror', '-I', str(ROOT),
                             str(source), '-o', str(binary)], check=True, timeout=60)
-            subprocess.run([str(binary)], check=True, timeout=10)
+            subprocess.run([str(binary)], check=True, timeout=10,
+                           env={**os.environ, 'PS5_FW_GOLDEN_TABLE': str(golden)})
 
 
 if __name__ == '__main__':

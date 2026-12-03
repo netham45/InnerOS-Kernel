@@ -9,6 +9,8 @@
 #include <sys/mman.h>
 
 #include "ps5_ad_gdt.h"
+#include "ps5_fw.h"
+#include "ps5_fw_golden.h"
 #include "lkl_kimports.h"
 
 void lkl_printf(const char *fmt, ...) { (void)fmt; }
@@ -55,6 +57,7 @@ int main(void)
 {
     struct ps5_gdt_raw model = { sony_fs, sony_gs };
     struct ps5_gdt_stats st;
+    if (ps5_fw_bind_golden() != 0) return 2;
     ps5_u64 rng = 0x1234567887654321ull;
 
     *(char **)(cur_td_obj + TD_PCB) = pcbs[0];
@@ -110,7 +113,8 @@ int main(void)
     {
         enum { TEXT_SIZE = 0x4c0000 };
 #if PS5_GDT_VERIFY_PROLOGUE
-        static const ps5_u8 pro[PS5_GDT_PROLOGUE_LEN] = PS5_GDT_PROLOGUE_BYTES;
+        ps5_u32 pro_len;
+        const ps5_u8 *pro = ps5_fw_bytes(PS5_FW_PS5_BYTES_GDT_PROLOGUE_BYTES, &pro_len);
 #endif
 #if PS5_GDT_VERIFY_PROLOGUE
         ps5_u8 *text = calloc(1, TEXT_SIZE);
@@ -125,8 +129,8 @@ int main(void)
         b.text = (ps5_u64)(unsigned long)text; b.data = b.text;
         ps5_ad_gdt_bind(&b);
         rg = ps5_ad_gdt_raw_get();
-        CHECK((ps5_u64)(unsigned long)rg->update_fsbase == b.text + 0x4b8cf0ull, "fsbase raw %p", (void *)rg->update_fsbase);
-        CHECK((ps5_u64)(unsigned long)rg->update_gsbase == b.text + 0x4b8c80ull, "gsbase raw %p", (void *)rg->update_gsbase);
+        CHECK((ps5_u64)(unsigned long)rg->update_fsbase == ps5_fw_text(PS5_FW_PS5_FUNC_GDT_UPDATE_FSBASE, &b), "fsbase raw %p", (void *)rg->update_fsbase);
+        CHECK((ps5_u64)(unsigned long)rg->update_gsbase == ps5_fw_text(PS5_FW_PS5_FUNC_GDT_UPDATE_GSBASE, &b), "gsbase raw %p", (void *)rg->update_gsbase);
 
 #if !PS5_GDT_VERIFY_PROLOGUE
         memset(&imp, 0, sizeof(imp));
@@ -145,7 +149,7 @@ int main(void)
         ps5_ad_gdt_stats(&st);
         CHECK(st.prologue_mismatch == 3, "mismatch bits %u", st.prologue_mismatch);
 
-        memcpy(text + 0x4b8cf0, pro, sizeof(pro));
+        memcpy(text + ps5_fw(PS5_FW_PS5_FUNC_GDT_UPDATE_FSBASE), pro, pro_len);
         memset(&imp, 0, sizeof(imp));
         ps5_ad_gdt_install(&imp);
         CHECK(imp.update_gdt_fsbase == (void *)ps5_ki_update_gdt_fsbase, "fs adapter not installed");
@@ -153,7 +157,7 @@ int main(void)
         ps5_ad_gdt_stats(&st);
         CHECK(st.prologue_mismatch == 2, "mismatch bits %u", st.prologue_mismatch);
 
-        memcpy(text + 0x4b8c80, pro, sizeof(pro));
+        memcpy(text + ps5_fw(PS5_FW_PS5_FUNC_GDT_UPDATE_GSBASE), pro, pro_len);
         memset(&imp, 0, sizeof(imp));
         ps5_ad_gdt_install(&imp);
         CHECK(imp.update_gdt_fsbase == (void *)ps5_ki_update_gdt_fsbase && imp.update_gdt_gsbase == (void *)ps5_ki_update_gdt_gsbase, "both adapters expected");
@@ -161,17 +165,17 @@ int main(void)
         CHECK(st.prologue_mismatch == 0, "mismatch bits %u", st.prologue_mismatch);
 
         /* every prologue byte matters: flip each, the slot must stay NULL */
-        for (unsigned k = 0; k < PS5_GDT_PROLOGUE_LEN; k++) {
-            text[0x4b8cf0 + k] ^= 0x10;
+        for (unsigned k = 0; k < pro_len; k++) {
+            text[ps5_fw(PS5_FW_PS5_FUNC_GDT_UPDATE_FSBASE) + k] ^= 0x10;
             memset(&imp, 0, sizeof(imp));
             ps5_ad_gdt_install(&imp);
             CHECK(imp.update_gdt_fsbase == NULL, "fs prologue byte %u not checked", k);
-            text[0x4b8cf0 + k] ^= 0x10;
-            text[0x4b8c80 + k] ^= 0x10;
+            text[ps5_fw(PS5_FW_PS5_FUNC_GDT_UPDATE_FSBASE) + k] ^= 0x10;
+            text[ps5_fw(PS5_FW_PS5_FUNC_GDT_UPDATE_GSBASE) + k] ^= 0x10;
             memset(&imp, 0, sizeof(imp));
             ps5_ad_gdt_install(&imp);
             CHECK(imp.update_gdt_gsbase == NULL, "gs prologue byte %u not checked", k);
-            text[0x4b8c80 + k] ^= 0x10;
+            text[ps5_fw(PS5_FW_PS5_FUNC_GDT_UPDATE_GSBASE) + k] ^= 0x10;
         }
         free(text);
     }

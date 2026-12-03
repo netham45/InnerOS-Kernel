@@ -3,6 +3,7 @@
  * [fdp] = the file table base with 0x30-byte entries at +8, td+0x140 = td_ucred, cred+0x58 = cr_authid, proc+0xb0 = p_flag (0x4 = kernel process, 0x200 set by kproc_create), file+0x28 = f_count.
  */
 #include "ps5_blkprobe.h"
+#include "ps5_fw.h"
 #include "lkl_keep.h"
 #include "lkl_host.h"
 #include <stddef.h>
@@ -10,7 +11,7 @@
 extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
 
 #define BP_AT_FDCWD   (-100)
-#define BP_O_RDWR     2
+#define BP_O_RDWR ps5_fw(PS5_FW_PS5_CONST_O_RDWR_FLAG)
 
 static struct {
     lkl_u32 done;
@@ -65,11 +66,11 @@ static lkl_u32 body(void *td)
     if (!kp(proc) || proc != lkl_host_kproc())
         return fail(PS5_BLKPROBE_NOHOST, 2, 0);
     /* L0-a: reads only */
-    fdp = (void *)(unsigned long)rd64(proc, 0x48);
-    ucred = (void *)(unsigned long)rd64(td, 0x140);
-    lkl_printf("ps5: blkprobe L0-a: proc=%p p_flag=%#x p_fd=%p ucred=%p\n", proc, rd32(proc, 0xb0), fdp, ucred);
+    fdp = (void *)(unsigned long)rd64(proc, ps5_fw(PS5_FW_PS5_OFF_NP_PROC_P_FD));
+    ucred = (void *)(unsigned long)rd64(td, ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_UCRED));
+    lkl_printf("ps5: blkprobe L0-a: proc=%p p_flag=%#x p_fd=%p ucred=%p\n", proc, rd32(proc, ps5_fw(PS5_FW_KABI_OFFSET_PROC_P_FLAG)), fdp, ucred);
     if (kp(ucred))
-        lkl_printf("ps5: blkprobe L0-a: cr_authid=%#llx (the fd 0..2 close gate refuses 0x480000000000000f / 0x4800000000000010; a kernel process (p_flag & 4) is let through)\n", rd64(ucred, 0x58));
+        lkl_printf("ps5: blkprobe L0-a: cr_authid=%#llx (the fd 0..2 close gate refuses 0x480000000000000f / 0x4800000000000010; a kernel process (p_flag & 4) is let through)\n", rd64(ucred, ps5_fw(PS5_FW_PS5_OFF_UCRED_CR_AUTHID)));
     if (!kp(fdp))
         return fail(PS5_BLKPROBE_PTR, 1, 0);
     /* The fd table field layout is NOT proven (the first console run read fd_nfiles 0xffffffff at +0x28): print raw words and trust nothing. */
@@ -78,7 +79,7 @@ static lkl_u32 body(void *td)
     tbl = (void *)(unsigned long)rd64(fdp, 0);
     if (kp(tbl))
         for (i = 0; i < 4; i++)
-            lkl_printf("ps5: blkprobe L0-a: table+%02x = %016llx\n", 8 + 0x30 * i, rd64(tbl, 8 + 0x30ull * i));
+            lkl_printf("ps5: blkprobe L0-a: table+%02x = %016llx\n", 8 + (unsigned)ps5_fw(PS5_FW_PS5_SIZE_NP_FDT_STRIDE) * i, rd64(tbl, 8 + ps5_fw(PS5_FW_PS5_SIZE_NP_FDT_STRIDE) * i));
     (void)nfiles;
     (void)used;
     /* L0-b: one /dev/null descriptor opened, closed; then the fget/finstall/fdrop reference sequence */
@@ -95,13 +96,13 @@ static lkl_u32 body(void *td)
         (void)lki->cap_rights_init_(0, rights, 0ull);                /* the empty rights set exactly as dev_blk_file.c builds it */
         rc2 = lki->fget(td, (int)fd0, rights, &fpp);
         fp = fpp;
-        lkl_printf("ps5: blkprobe L0-b: fget rc=%d fp=%p f_count=%u\n", rc2, fp, kp(fp) ? rd32(fp, 0x28) : 0xffffffffu);
+        lkl_printf("ps5: blkprobe L0-b: fget rc=%d fp=%p f_count=%u\n", rc2, fp, kp(fp) ? rd32(fp, ps5_fw(PS5_FW_PS5_OFF_FILE_F_COUNT)) : 0xffffffffu);
         if (rc2 == 0 && kp(fp)) {
             rc2 = lki->finstall(td, fp, (int *)&fdn, 0, NULL);
-            lkl_printf("ps5: blkprobe L0-b: finstall rc=%d fd=%u f_count=%u (expect before+1)\n", rc2, fdn, rd32(fp, 0x28));
+            lkl_printf("ps5: blkprobe L0-b: finstall rc=%d fd=%u f_count=%u (expect before+1)\n", rc2, fdn, rd32(fp, ps5_fw(PS5_FW_PS5_OFF_FILE_F_COUNT)));
             if (rc2 == 0) {
                 rc2 = lki->kern_close(td, (int)fdn);
-                lkl_printf("ps5: blkprobe L0-b: kern_close(second fd %u) rc=%d f_count=%u (expect before)\n", fdn, rc2, rd32(fp, 0x28));
+                lkl_printf("ps5: blkprobe L0-b: kern_close(second fd %u) rc=%d f_count=%u (expect before)\n", fdn, rc2, rd32(fp, ps5_fw(PS5_FW_PS5_OFF_FILE_F_COUNT)));
             }
             (void)lki->fdrop(fp, td);
         }

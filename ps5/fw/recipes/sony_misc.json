@@ -1,0 +1,778 @@
+{
+  "schema": 1,
+  "family": "sony_misc",
+  "helpers": [
+    {
+      "id": "h.sony_misc.pasid_write",
+      "deps": [],
+      "trunk": [
+        {"op": "pattern", "scope": {"in": "text"}, "bytes": "48 89 05 [rel32:pasid] e8 [rel32:call] 49 8d 7e 18", "take": "pasid"}
+      ],
+      "alternates": [],
+      "validators": [{"v": "in_data"}],
+      "why": "The PASID initialization path stores the state pointer immediately before its initialization call; this independently locates the same global as the read path."
+    }
+  ],
+  "recipes": [
+    {
+      "id": "helpers.sysentvec.stock_677",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "struct_scan",
+          "scope": {
+            "in": "data"
+          },
+          "stride": 8,
+          "count": 1,
+          "elems": [
+            {
+              "off": 0,
+              "width": 8,
+              "eq": "0x2a5"
+            }
+          ],
+          "kptr": [
+            8,
+            48,
+            168,
+            176
+          ]
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        }
+      ],
+      "why": "The stock 677-entry sysentvec carries sv_size=677, a sy_call table pointer, callback thunk pointers and a self-reference at +0x108, distinguishing it from the active 734/735-entry sysentvec."
+    },
+    {
+      "id": "helpers.sysentvec.stock_734_alt",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "struct_scan",
+          "scope": {
+            "in": "data"
+          },
+          "stride": 8,
+          "count": 1,
+          "elems": [
+            {
+              "off": 0,
+              "width": 8,
+              "eq": "0x2de"
+            },
+            {
+              "off": 288,
+              "width": 8,
+              "eq": "0x1"
+            }
+          ],
+          "kptr": [
+            8,
+            48,
+            168,
+            176
+          ]
+        }
+      ],
+      "alternates": [
+        {
+          "added_for": "13.60",
+          "why": "The 13.60 sysent table grows from 734 to 735 entries (E3), while the secondary stock vector still carries flags 1 at +0x120; the structural search uniquely selects the 13.60 secondary vector, not the active one.",
+          "steps": [
+            {
+              "op": "struct_scan",
+              "scope": {
+                "in": "data"
+              },
+              "stride": 8,
+              "count": 1,
+              "elems": [
+                {
+                  "off": 0,
+                  "width": 8,
+                  "eq": "0x2df"
+                },
+                {
+                  "off": 288,
+                  "width": 8,
+                  "eq": "0x1"
+                }
+              ],
+              "kptr": [
+                8,
+                48,
+                168,
+                176
+              ]
+            }
+          ]
+        }
+      ],
+      "validators": [
+        {
+          "v": "in_data"
+        }
+      ],
+      "why": "The secondary stock sysentvec shares sysent with the active vector but has flags 1 at +0x120 rather than the active vector flags, plus a full syscall count and callback pointers."
+    },
+    {
+      "id": "helpers.sysentvec.stock_sendsig_entry",
+      "deps": [
+        "helpers.sysentvec.stock_677"
+      ],
+      "trunk": [
+        {
+          "op": "table",
+          "base": "helpers.sysentvec.stock_677",
+          "stride": 1,
+          "index": 0,
+          "field": 48
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "sv_sendsig at +0x30 of the separately located 677-entry stock sysentvec is the actual CFI thunk for the stock signal callback."
+    },
+    {
+      "id": "helpers.uma_zalloc_arg",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "48 8b 40 08 31 d2 48 3b 05 [rel32:target9] 0f 94 c2 31 f6 c1 e2 0a 83 ca 01 e8 [rel32:target22] 49 89 06 48 85 c0",
+          "take": "target22"
+        }
+      ],
+      "alternates": [
+        {
+          "added_for": "13.60",
+          "why": "The 13.60 allocator caller changes OR edx,1 to INC edx, so the 10.60 caller fingerprint fails; both call sites still prepare zone/flags and store the allocation result, and the 13.60 call independently targets the unique entry at 0x43b880.",
+          "steps": [
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "text"
+              },
+              "bytes": "48 8b 40 08 31 d2 48 3b 05 [rel32:target9] 0f 94 c2 31 f6 c1 e2 0a ff c2 e8 [rel32:target21] 49 89 06 48 85 c0",
+              "take": "target21"
+            }
+          ]
+        }
+      ],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The UMA caller derives the allocation flags from per-zone state, invokes zalloc_arg, and stores its result; capture its direct call target rather than a prologue look-alike."
+    },
+    {
+      "id": "loader.NDFREE",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 57 41 56 53 48 83 ec 28 4c 8d 3d [rel32:target16] 41 89 f6 48 89 fb 49 8b 07 48 89 45 e0 41 f6 c6 20 75 [rel8:target35] f6 83 91 00 00 00 04 74 [rel8:target44] 48 8b 3d [rel32:target48]",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The instruction sequence at the entry implements NDFREE; its register, field, and call flow distinguish this body from similar function prologues."
+    },
+    {
+      "id": "loader.NDINIT",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 50 4c 8b 6d 18 48 89 b7 88 00 00 00 48 89 fb 48 89 97 90 00 00 00 48 81 c7 c8 00 00 00 be 20 00 00 00 45 89 ce 4d 89 c7",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The instruction sequence at the entry implements NDINIT; its register, field, and call flow distinguish this body from similar function prologues."
+    },
+    {
+      "id": "loader.bcmp",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 48 89 d1 48 c1 e9 03 fc f3 48 a7 75 [rel8:target16] 48 89 d1 48 83 e1 07 f3 a6 0f 95 c0 0f be c0",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The instruction sequence at the entry implements bcmp; its register, field, and call flow distinguish this body from similar function prologues."
+    },
+    {
+      "id": "loader.bzero",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 49 89 fa 49 01 f2 72 [rel8:target11] 49 39 e2 76 [rel8:target16] 4c 8d 55 10 4c 39 d7 7d [rel8:target25] 48 89 ff 48 89 f6 e8 [rel32:target33] e8 [rel32:target35] 48 89 f1 31 c0",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The instruction sequence at the entry implements bzero; its register, field, and call flow distinguish this body from similar function prologues."
+    },
+    {
+      "id": "loader.malloc_init",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 56 53 48 81 7f 08 e9 f8 54 34 75 [rel8:target16] 48 89 fb 48 8b 3d [rel32:target23] ba 02 01 00 00 31 f6 e8 [rel32:target32] 4c 8d 35 [rel32:target36] 48 89 43 18 c6 40 08 00 31 f6 31 d2",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The instruction sequence at the entry implements malloc init; its register, field, and call flow distinguish this body from similar function prologues."
+    },
+    {
+      "id": "loader.malloc_uninit",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 57 41 56 53 50 49 89 fe 48 8d 3d [rel32:target16] 31 f6 31 d2 31 c9 e8 [rel32:target24] 49 8b 5e 18 49 c7 46 18 00 00 00 00 48 8b 0d [rel32:target40] 4c 39 f1",
+          "take": "start"
+        }
+      ],
+      "alternates": [
+        {
+          "added_for": "13.60",
+          "why": "The 13.60 malloc-type teardown changes register allocation and stack access, and the 10.60 body signature misses. The unique 13.60 teardown body releases bookkeeping after its write-lock call; the adjacent init/teardown pair remains in order.",
+          "steps": [
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "text"
+              },
+              "bytes": "55 48 89 e5 41 57 41 56 53 50 49 89 fe 48 8d 3d [rel32:target16] 31 f6 31 d2 31 c9 e8 [rel32:target24] 49 8b 5e 18 49 c7 46 18 00 00 00 00 48 8b 0d [rel32:target40] 49 39 ce",
+              "take": "start"
+            }
+          ]
+        }
+      ],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The instruction sequence at the entry implements malloc uninit; its register, field, and call flow distinguish this body from similar function prologues."
+    },
+    {
+      "id": "loader.memcmp",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 48 85 d2 74 [rel8:target8] 31 c9 0f 1f 44 00 00 0f b6 04 0f 44 0f b6 04 0e 44 38 c0 75 [rel8:target29] 48 ff c1 48 39 ca 75 [rel8:target37] 31 c0 5d c3",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The instruction sequence at the entry implements memcmp; its register, field, and call flow distinguish this body from similar function prologues."
+    },
+    {
+      "id": "loader.memset",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 53 50 48 89 fb 85 f6 74 [rel8:target12] 48 85 d2 74 [rel8:target17] 31 c0 66 66 66 2e 0f 1f 84 00 00 00 00 00 40 88 34 03 48 ff c0 48 39 c2 75 [rel8:target43] eb [rel8:target45]",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The instruction sequence at the entry implements memset; its register, field, and call flow distinguish this body from similar function prologues."
+    },
+    {
+      "id": "loader.priv_check",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 48 8b bf 40 01 00 00 5d e9 [rel32:target13]",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The instruction sequence at the entry implements priv check; its register, field, and call flow distinguish this body from similar function prologues."
+    },
+    {
+      "id": "ps5.data.dmem_pool_global_0",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "48 8b 3d [rel32:target3] 48 8b 73 78 e8 [rel32:target9]",
+          "take": "target3"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        }
+      ],
+      "why": "RIP-relative reference to the dmem pool global 0 object inside a unique caller instruction flow; the matched instruction calculates the data address instead of assuming a firmware address."
+    },
+    {
+      "id": "ps5.data.dmem_pool_global_1",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "48 89 05 [rel32:target3] 4c 0f 43 e1 4c 29 e6",
+          "take": "target3"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        }
+      ],
+      "why": "RIP-relative reference to the dmem pool global 1 object inside a unique caller instruction flow; the matched instruction calculates the data address instead of assuming a firmware address."
+    },
+    {
+      "id": "ps5.data.dmem_pool_global_2",
+      "deps": [
+        "ps5.data.dmem_pool_global_1"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "ps5.data.dmem_pool_global_1"
+        },
+        {
+          "op": "add",
+          "n": "0x8"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        }
+      ],
+      "why": "The second pool-global pointer is the next contiguous qword after the separately located first pool-global pointer; both images retain this adjacent pair."
+    },
+    {
+      "id": "ps5.data.dmem_pool_global_3",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "data"
+          },
+          "bytes": "01 00 00 00 3b 00 00 00 13 00 00 00 1b 00 00 00",
+          "take": "start"
+        },
+        {
+          "op": "add",
+          "n": "-0x8"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        }
+      ],
+      "why": "The third pool-global slot immediately precedes the uniquely occurring x86 user selector group (1, 0x3b, 0x13, 0x1b); locate that entire semantic selector group and subtract the pool-slot displacement."
+    },
+    {
+      "id": "ps5.data.dmem_units",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "48 8d 05 [rel32:target3] 48 89 d9 48 29 c1 48 c1 e9 03 69 c1 97 6f f9 96 ff c8 83 f8 02 77 [rel8:target26]",
+          "take": "target3"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        }
+      ],
+      "why": "RIP-relative reference to the dmem units object inside a unique caller instruction flow; the matched instruction calculates the data address instead of assuming a firmware address."
+    },
+    {
+      "id": "ps5.data.el_g_pasid_state",
+      "deps": ["h.sony_misc.pasid_write"],
+      "trunk": [
+        {"op": "pattern", "scope": {"in": "text"}, "bytes": "48 8b 05 [rel32:pasid] b9 00 80 00 00 48 89 fb", "take": "pasid"}
+      ],
+      "alternates": [],
+      "validators": [{"v": "in_data"}, {"v": "agree", "id": "h.sony_misc.pasid_write"}],
+      "why": "The EPLadder path loads the global PASID state before preparing a 0x8000-unit request, and an independent initialization write site must calculate exactly the same address."
+    },
+    {
+      "id": "ps5.data.vm_counters",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "48 8d 05 [rel32:target3] 44 8b 26 29 c6",
+          "take": "target3"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        }
+      ],
+      "why": "RIP-relative reference to the vm counters object inside a unique caller instruction flow; the matched instruction calculates the data address instead of assuming a firmware address."
+    },
+    {
+      "id": "ps5.data.vm_domains",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "48 8d 3d [rel32:target3] e8 [rel32:target5] 48 8d 3d [rel32:target9] 89 c3 e8 [rel32:target13]",
+          "take": "target3"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        }
+      ],
+      "why": "RIP-relative reference to the vm domains object inside a unique caller instruction flow; the matched instruction calculates the data address instead of assuming a firmware address."
+    },
+    {
+      "id": "ps5.func.dmem_available",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "c4 e2 f8 f3 c9 b8 16 00 00 00 0f 85 [rel32:target12] 55 48 89 e5 41 57 41 56 41 55 41 54 53 48 83 ec 48 89 7d cc 48 81 f9 01 40 00 00 b8 00 40 00 00 48 63 ff 48 8d 1d [rel32:target51]",
+          "take": "start"
+        }
+      ],
+      "alternates": [
+        {
+          "added_for": "13.60",
+          "why": "The 13.60 compiler moves the frame setup ahead of BLSR, changes stack slots and switches the dmem-unit base LEA to r12. The unique new body still tests 0x4001, bounds the request to 0x4000, and its captured LEA points to the independently discovered dmem_units address (0x34d0e50).",
+          "steps": [
+            {
+              "op": "pattern",
+              "scope": {"in": "text"},
+              "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 83 ec 58 c4 e2 f8 f3 c9 b8 16 00 00 00 48 89 75 a8 0f 85 [rel32:target33] 89 7d cc 48 81 f9 01 40 00 00 b8 00 40 00 00 48 63 ff 4c 8d 25 [rel32:target55] 49 89 d6 4c 89 45 98 48 0f 43 c1",
+              "take": "start"
+            }
+          ]
+        }
+      ],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The Sony dmem-availability body uses BLSR on the request and guards the 0x4001-unit limit before indexing 0x138-byte dmem units; these operations and its masked unit-table LEA identify the function rather than its frame alone."
+    },
+    {
+      "id": "ps5.func.shmmap_rw_wlock",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 57 41 56 53 50 65 48 8b 34 25 00 00 00 00 66 83 be 14 01 00 00 00 75 [rel8:target28] 66 ff 86 0a 01 00 00 48 8b 07 48 83 f8 01 75 [rel8:target44] b8 01 00 00 00 f0 48 0f b1 37 75 [rel8:target56]",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The instruction sequence at the entry implements shmmap rw wlock; its register, field, and call flow distinguish this body from similar function prologues."
+    },
+    {
+      "id": "ps5.func.shmmap_rw_wunlock",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 50 65 48 8b 1c 25 00 00 00 00 66 83 bb 14 01 00 00 00 0f 85 [rel32:target33] 8b 47 f4 49 89 fe 85 c0 74 [rel8:target43] ff c8",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The instruction sequence at the entry implements shmmap rw wunlock; its register, field, and call flow distinguish this body from similar function prologues."
+    },
+    {
+      "id": "ps5.func.thunk_set_syscall_retval_offset",
+      "deps": [
+        "helpers.sysentvec.stock_677"
+      ],
+      "trunk": [
+        {
+          "op": "table",
+          "base": "helpers.sysentvec.stock_677",
+          "stride": 1,
+          "index": 0,
+          "field": 168
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "pattern",
+          "scope": {"in": "func", "of": "$", "len": 8},
+          "bytes": "e9 [rel32:landing] cc cc cc"
+        }
+      ],
+      "why": "sv_set_syscall_retval at +0xa8 of the independently located stock sysentvec points directly to the callback CFI thunk; its e9/INT3 encoding verifies the pointer (the 13.60 thunk is only eight-byte aligned, so func_start cannot apply)."
+    },
+    {
+      "id": "ps5.func.thunk_sys_getpid_offset",
+      "deps": [
+        "h.sysent"
+      ],
+      "trunk": [
+        {
+          "op": "table",
+          "base": "h.sysent",
+          "stride": 48,
+          "index": 20,
+          "field": 8
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "pattern",
+          "scope": {"in": "func", "of": "$", "len": 8},
+          "bytes": "e9 [rel32:handler] cc cc cc"
+        }
+      ],
+      "why": "SYS_getpid has syscall ordinal 20; its sy_call slot is the exact stock CFI thunk whose e9/INT3 encoding is checked rather than following it to the handler (the thunk is only eight-byte aligned on both images, so func_start cannot apply)."
+    },
+    {
+      "id": "symbol._udatasel",
+      "deps": [
+        "ps5.data.dmem_pool_global_3"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "ps5.data.dmem_pool_global_3"
+        },
+        {
+          "op": "add",
+          "n": "0xc"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        },
+        {
+          "v": "value",
+          "width": 4,
+          "eq": "0x3b"
+        }
+      ],
+      "why": "The x86 user segment selector is the 0xc field of the uniquely identified pool/selector group; validate its architectural selector value in the image."
+    },
+    {
+      "id": "symbol._ufssel",
+      "deps": [
+        "ps5.data.dmem_pool_global_3"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "ps5.data.dmem_pool_global_3"
+        },
+        {
+          "op": "add",
+          "n": "0x10"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        },
+        {
+          "v": "value",
+          "width": 4,
+          "eq": "0x13"
+        }
+      ],
+      "why": "The x86 user segment selector is the 0x10 field of the uniquely identified pool/selector group; validate its architectural selector value in the image."
+    },
+    {
+      "id": "symbol._ugssel",
+      "deps": [
+        "ps5.data.dmem_pool_global_3"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "ps5.data.dmem_pool_global_3"
+        },
+        {
+          "op": "add",
+          "n": "0x14"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        },
+        {
+          "v": "value",
+          "width": 4,
+          "eq": "0x1b"
+        }
+      ],
+      "why": "The x86 user segment selector is the 0x14 field of the uniquely identified pool/selector group; validate its architectural selector value in the image."
+    },
+    {
+      "id": "symbol.tick_sbt",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "48 8b 05 [rel32:target3] 48 8d 3d [rel32:target7] b9 00 01 00 00 31 d2 48 01 c0 48 8d 34 80 e8 [rel32:target23] e9 [rel32:target25]",
+          "take": "target3"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        }
+      ],
+      "why": "RIP-relative reference to the tick sbt object inside a unique caller instruction flow; the matched instruction calculates the data address instead of assuming a firmware address."
+    }
+  ]
+}

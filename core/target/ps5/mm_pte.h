@@ -18,13 +18,17 @@
 
 #include "ps5_mm_adapt.h"
 
-#define PS5_PTE_V       (1ull << 0)
-#define PS5_PTE_RW      (1ull << 1)
-#define PS5_PTE_U       (1ull << 2)
-#define PS5_PTE_PS      (1ull << 7)
-#define PS5_PTE_NX      (1ull << 63)
-#define PS5_PTE_FRAME   0x000ffffffffff000ull
-#define PS5_PTE_SEEN    0x0050000000000001ull    /* the "entry present" mask Sony's walkers test (V | b52 | b54) */
+extern ps5_u64 ps5_pte_v, ps5_pte_rw, ps5_pte_u, ps5_pte_ps;
+extern ps5_u64 ps5_pte_nx, ps5_pte_frame, ps5_pte_seen;
+extern ps5_u64 ps5_leaf_2m_frame;
+#define PS5_PTE_V ps5_pte_v
+#define PS5_PTE_RW ps5_pte_rw
+#define PS5_PTE_U ps5_pte_u
+#define PS5_PTE_PS ps5_pte_ps
+#define PS5_PTE_NX ps5_pte_nx
+#define PS5_PTE_FRAME ps5_pte_frame
+#define PS5_PTE_SEEN ps5_pte_seen
+void ps5_pte_fw_bind(void);
 
 #define PS5_ACC_R 1u
 #define PS5_ACC_W 2u

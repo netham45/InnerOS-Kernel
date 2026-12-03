@@ -7,6 +7,7 @@
 #include "ps5_mm_adapt.h"
 #include "mm_pte.h"
 #include "ps5_adapt.h"
+#include "ps5_fw.h"
 #include "lkl_host.h"
 #include "lkl_kimports.h"
 #include "lkl_keep.h"
@@ -64,12 +65,12 @@ static int va_busy(void *pmap, ps5_u64 va)
 
 static void *desc_of(void *first, unsigned k)
 {
-    return (char *)first + (ps5_u64)k * PS5_DESC_STRIDE;
+    return (char *)first + (ps5_u64)k * ps5_fw(PS5_FW_KABI_SIZE_VM_PAGE);
 }
 
 static int resolve_pmap(void *td, ps5_u32 p_vmspace, ps5_u32 vm_pmap, void **pmap_out)
 {
-    ps5_u64 proc = rd((const volatile ps5_u64 *)((char *)td + PS5_TD_PROC)), vm;
+    ps5_u64 proc = rd((const volatile ps5_u64 *)((char *)td + ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PROC))), vm;
     char *pmap;
 
     if (!PS5_KPTR_OK(proc))
@@ -136,7 +137,7 @@ static ps5_u32 donor_build(void *pmap, unsigned nchunks, int want_big)
             return PS5_MEMSELF_ALLOC;
         }
         D.chunk[i] = c;
-        D.chunk_pa[i] = rd((const volatile ps5_u64 *)((char *)c + 0x30));
+        D.chunk_pa[i] = rd((const volatile ps5_u64 *)((char *)c + ps5_fw(PS5_FW_KABI_OFFSET_VM_PAGE_PHYS_ADDR)));
         D.nchunks = i + 1;
         if (ps5_ptpool_check(pmap, DONOR_VA + (ps5_u64)i * CHUNK_BYTES, CHUNK_BYTES, 0) != 0) {
             donor_free();
@@ -150,9 +151,9 @@ static ps5_u32 donor_build(void *pmap, unsigned nchunks, int want_big)
     if (want_big) {
         void *b = ps5_ki_page_block_alloc(512, 2ull << 20);
 
-        if (b != 0 && (rd((const volatile ps5_u64 *)((char *)b + 0x30)) & ((2ull << 20) - 1)) == 0) {
+        if (b != 0 && (rd((const volatile ps5_u64 *)((char *)b + ps5_fw(PS5_FW_KABI_OFFSET_VM_PAGE_PHYS_ADDR))) & ((2ull << 20) - 1)) == 0) {
             D.big = b;
-            D.big_pa = rd((const volatile ps5_u64 *)((char *)b + 0x30));
+            D.big_pa = rd((const volatile ps5_u64 *)((char *)b + ps5_fw(PS5_FW_KABI_OFFSET_VM_PAGE_PHYS_ADDR)));
             if (enter_block(pmap, DONOR_VA2, b, 128) != 0) {
                 donor_free();
                 return PS5_MEMSELF_ENTER;

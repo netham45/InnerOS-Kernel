@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "ps5_ad_shmkq.h"
+#include "ps5_fw.h"
 #include "lkl_keep.h"
 #include "lkl_kimports.h"
 
@@ -18,6 +19,20 @@ int lkl_printf(const char *fmt, ...) { (void)fmt; ring_lines++; return 0; }
 
 static int checks, failures;
 #define CHECK(c) do { checks++; if (!(c)) { failures++; printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
+static void bind_golden_table(const char *path)
+{
+    unsigned char *data;
+    long n;
+    FILE *file = fopen(path, "rb");
+    if (!file || fseek(file, 0, SEEK_END) != 0 || (n = ftell(file)) <= 0 || fseek(file, 0, SEEK_SET) != 0 ||
+        (data = malloc((size_t)n)) == NULL || fread(data, 1, (size_t)n, file) != (size_t)n ||
+        ps5_fw_bind(data, (ps5_u64)n) != 0) {
+        fprintf(stderr, "failed to bind golden firmware table: %s\n", path);
+        exit(2);
+    }
+    free(data);
+    fclose(file);
+}
 
 static int viol;
 #define VIOL_IF(c) do { if (c) { viol++; printf("VIOLATION %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
@@ -245,18 +260,18 @@ static void test_bind_install(void)
 
     ps5_ad_shmkq_bind(&b);
     ps5_ad_shmkq_raw_get(&r);
-    CHECK((unsigned long long)(void *)r.ftruncate == b.text + 0x514330ull);
-    CHECK((unsigned long long)(void *)r.shm_open_body == b.text + 0x818ea0ull);
-    CHECK((unsigned long long)(void *)r.kqueue_body == b.text + 0x3612b0ull);
-    CHECK((unsigned long long)(void *)r.kqueue_register == b.text + 0x3608f0ull);
-    CHECK((unsigned long long)(void *)r.kqueue_scan == b.text + 0x363db0ull);
-    CHECK((unsigned long long)(void *)r.fget == b.text + 0x749750ull);
-    CHECK((unsigned long long)(void *)r.fdrop == b.text + 0x749240ull);
-    CHECK((unsigned long long)(void *)r.close == b.text + 0x7476a0ull);
-    CHECK((unsigned long long)(void *)r.mtx_lock == b.text + 0x4eec40ull);
-    CHECK((unsigned long long)(void *)r.mtx_unlock == b.text + 0x4ef1d0ull);
-    CHECK((unsigned long long)(void *)r.wakeup == b.text + 0xc02780ull);
-    CHECK(r.kevent_copyout == b.text + 0x2b7900ull && r.thunk_lo == b.text + 0x2b7670ull && r.thunk_n == 0xa5);
+    CHECK((unsigned long long)(void *)r.ftruncate == ps5_fw_text(PS5_FW_PS5_FUNC_SHMKQ_FTRUNCATE, &b));
+    CHECK((unsigned long long)(void *)r.shm_open_body == ps5_fw_text(PS5_FW_PS5_FUNC_SHMKQ_SHM_OPEN_BODY, &b));
+    CHECK((unsigned long long)(void *)r.kqueue_body == ps5_fw_text(PS5_FW_PS5_FUNC_SHMKQ_KQUEUE_BODY, &b));
+    CHECK((unsigned long long)(void *)r.kqueue_register == ps5_fw_text(PS5_FW_PS5_FUNC_SHMKQ_KQUEUE_REGISTER, &b));
+    CHECK((unsigned long long)(void *)r.kqueue_scan == ps5_fw_text(PS5_FW_PS5_FUNC_SHMKQ_KQUEUE_SCAN, &b));
+    CHECK((unsigned long long)(void *)r.fget == ps5_fw_text(PS5_FW_KIMPORTS_FGET, &b));
+    CHECK((unsigned long long)(void *)r.fdrop == ps5_fw_text(PS5_FW_KIMPORTS_FDROP, &b));
+    CHECK((unsigned long long)(void *)r.close == ps5_fw_text(PS5_FW_KIMPORTS_KERN_CLOSE, &b));
+    CHECK((unsigned long long)(void *)r.mtx_lock == ps5_fw_text(PS5_FW_KIMPORTS_MTX_LOCK_FLAGS_, &b));
+    CHECK((unsigned long long)(void *)r.mtx_unlock == ps5_fw_text(PS5_FW_KIMPORTS_MTX_UNLOCK_FLAGS_, &b));
+    CHECK((unsigned long long)(void *)r.wakeup == ps5_fw_text(PS5_FW_KIMPORTS_WAKEUP, &b));
+    CHECK(r.kevent_copyout == ps5_fw_text(PS5_FW_PS5_FUNC_SHMKQ_THUNK_KEVENT_COPYOUT, &b) && r.thunk_lo == ps5_fw_text(PS5_FW_PS5_CFI_TABLE_UPCALL, &b) && r.thunk_n == ps5_fw(PS5_FW_PS5_CONST_UPCALL_THUNKS));
     memset(&imp, 0, sizeof(imp));
     ps5_ad_shmkq_install(k);
     {
@@ -536,9 +551,10 @@ static void test_kq_wait(void)
     }
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
-    bind_mocks();
+    if (argc != 2) return 2;
+    bind_golden_table(argv[1]);
     test_bind_install();
     test_ftruncate();
     test_shm_create();

@@ -2,6 +2,7 @@
  * ps5_ad_wait.c - see ps5_ad_wait.h and docs/ps5_ad/wait.md.  Position independent, no libc, no recursion, no kernel call except through `raw`.
  */
 #include "ps5_ad_wait.h"
+#include "ps5_fw.h"
 #include "lkl_keep.h"
 
 extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
@@ -20,8 +21,8 @@ typedef ps5_u64 __attribute__((may_alias)) ps5_u64a;
 
 void ps5_ad_wait_bind(const struct ps5_bases *b)
 {
-    raw.kern_wait6 = (int (*)(void *, int, long long, int *, int, void *, void *))(b->text + PS5_RAW_KERN_WAIT6);
-    raw.vm_map_remove = (int (*)(void *, ps5_u64, ps5_u64))(b->text + PS5_RAW_VM_MAP_REMOVE);
+    raw.kern_wait6 = (int (*)(void *, int, long long, int *, int, void *, void *))ps5_fw_text(PS5_FW_KIMPORTS_KERN_WAIT6, b);
+    raw.vm_map_remove = (int (*)(void *, ps5_u64, ps5_u64))ps5_fw_text(PS5_FW_KIMPORTS_VM_MAP_REMOVE, b);
 }
 
 void ps5_ad_wait_bind_raw(const struct ps5_ad_wait_raw *r)
@@ -64,11 +65,13 @@ int ps5_ki_kern_wait6(lki_ptr td, int idtype, lkl_s64 id, int *status, int optio
 
     if (td == 0 || td != curthread())
         why = "td is not curthread";
-    else if ((options & ~PS5_WAIT_OPTS_ALLOWED) != 0 || (options & PS5_WEXITED) == 0)
+    else if ((options & ~(ps5_fw(PS5_FW_PS5_CONST_WEXITED) | ps5_fw(PS5_FW_PS5_CONST_WNOHANG) |
+                          ps5_fw(PS5_FW_PS5_CONST_WNOWAIT))) != 0 ||
+             (options & ps5_fw(PS5_FW_PS5_CONST_WEXITED)) == 0)
         why = "options are not WEXITED [| WNOHANG | WNOWAIT]";      /* 0xbd9165-0xbd9184 answers EINVAL itself for bits outside 0x3f or without an event bit; the other events are not proven */
-    else if (idtype != PS5_P_PID && idtype != PS5_P_ALL)
+    else if (idtype != (int)ps5_fw(PS5_FW_PS5_CONST_P_PID) && idtype != (int)ps5_fw(PS5_FW_PS5_CONST_P_ALL))
         why = "idtype is neither P_PID nor P_ALL";
-    else if (idtype == PS5_P_PID && (id <= 0 || id > 0x7fffffffll))
+    else if (idtype == (int)ps5_fw(PS5_FW_PS5_CONST_P_PID) && (id <= 0 || id > 0x7fffffffll))
         why = "P_PID id is not a positive pid (0 means the own process group on this kernel, 0xbd9118-0xbd915b)";
     else if (wrusage != 0)
         why = "wrusage is not NULL (layout not proven)";
@@ -90,10 +93,10 @@ int ps5_ki_kern_wait6(lki_ptr td, int idtype, lkl_s64 id, int *status, int optio
  */
 int ps5_ki_vm_map_remove(lki_ptr map, lkl_u64 start, lkl_u64 end)
 {
-    if (map == 0 || ((start | end) & (PS5_VM_GROUP_BYTES - 1)) != 0) {
+    if (map == 0 || ((start | end) & (ps5_fw(PS5_FW_PS5_SIZE_VM_GROUP_BYTES) - 1)) != 0) {
         STAT(vmrm_refused);
         lkl_printf("ps5: vm_map_remove refused map=%p %llx..%llx (bounds must be 16 KiB aligned)\n", map, (unsigned long long)start, (unsigned long long)end);
-        return PS5_KERN_INVALID_ARGUMENT;
+        return ps5_fw(PS5_FW_PS5_CONST_KERN_INVALID_ARGUMENT);
     }
     if (start >= end)
         return 0;

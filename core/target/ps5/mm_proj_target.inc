@@ -380,7 +380,7 @@ leaf_map(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
     if (ps5_mm_map_pa(vp->pmap, va, LEAF_BYTES, pa0, prot, PS5_MEMATTR_WB) != 0)
         return -E_NOMEM;
 #endif
-    if (ps5_pde_probe(vp->pmap, va, &e) != 0 || (e & PS5_PTE_SEEN) == 0 || (e & PS5_PTE_PS) == 0 || (e & PS5_PTE_U) == 0 || (e & 0x000fffffffe00000ull) != pa0 ||
+    if (ps5_pde_probe(vp->pmap, va, &e) != 0 || (e & PS5_PTE_SEEN) == 0 || (e & PS5_PTE_PS) == 0 || (e & PS5_PTE_U) == 0 || (e & ps5_leaf_2m_frame) != pa0 ||
         ((e & PS5_PTE_RW) != 0) != ((prot & LKL_MM_PROT_WRITE) != 0) || ((e & PS5_PTE_NX) == 0) != ((prot & LKL_MM_PROT_EXEC) != 0)) {
         (void)ps5_mm_remove(vp->pmap, va, va + LEAF_BYTES);              /* not the entry we asked for: never leave it mapped */
         goto ineligible;

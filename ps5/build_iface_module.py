@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parent
 HEADER = struct.Struct('<8sHHIQQQQIIQQQQQ32s')
 SEGMENT = struct.Struct('<QQQQQI')
 SYSCALL = struct.Struct('<IHHII')
+FW_DESCRIPTOR = struct.Struct('<8sQQ')  # blob offset 208, outside the v1 header and syscall records
 assert (HEADER.size, SEGMENT.size, SYSCALL.size) == (128, 44, 16)
 
 
@@ -38,7 +39,7 @@ def reject_writable_sections(object_file):
                              f'{match.group(1)} ({match.group(2)} bytes)')
 
 
-def package(image, init, dispatch, image_bytes=None):
+def package(image, init, dispatch, image_bytes=None, *, fw_offset=None, fw_capacity=None):
     """Build the PS5BLB1 v1 file. With image_bytes, file and image are both exactly that size (zero tail).
 
     The loader sizes its mutable-state backing as 0x1000 + 24 bytes per code page. A tiny image gives a
@@ -66,6 +67,13 @@ def package(image, init, dispatch, image_bytes=None):
     data[128:172] = SEGMENT.pack(image_offset, 0, filesz, image_size, 4096, 5)
     data[176:192] = SYSCALL.pack(500, 0, 0, 1, 1)
     data[192:208] = SYSCALL.pack(504, 0, 0, 2, 2)
+    if fw_offset is not None:
+        if (fw_capacity is None or fw_offset % 4096 or fw_capacity % 4096 or
+                fw_offset < 0 or fw_offset + fw_capacity > len(image) or
+                any(image[fw_offset:fw_offset + fw_capacity])):
+            raise ValueError('firmware table region must be page-aligned, zero and inside RX image')
+        data[208:208 + FW_DESCRIPTOR.size] = FW_DESCRIPTOR.pack(
+            b'PS5FWS1\0', fw_offset, fw_capacity)
     data[image_offset:image_offset + len(padded)] = padded
     data[96:128] = hashlib.sha256(data).digest()  # digest field was zero
     return bytes(data)
@@ -228,19 +236,91 @@ def build(output, catalog, image_bytes=None):
                     macros.append(f'-DPS5_BINDING_{stem}_VALUE={proof["value"]}')
                 elif proof.get('kind') not in ('contract', 'expression'):
                     raise ValueError(f'supporting binding has no executable typed field: {ident}')
-    macros = list(dict.fromkeys(macros))
+    # Catalog indices and approved case manifests are build-time facts. Firmware
+    # values are keyed by the registry ID and read from the loader's wire table.
+    registry = json.loads((ROOT / 'fw/registry.json').read_text())['records']
+    ids = {}
+    case_ids = {}
+    for record in registry:
+        enum_name = 'PS5_FW_' + re.sub(r'[^A-Za-z0-9]', '_', record['id']).upper()
+        for name in (record['id'], *record.get('aliases', ())):
+            ids[re.sub(r'[^A-Za-z0-9]+', '_', name).strip('_').upper()] = enum_name
+            case_ids[name] = enum_name
+    referenced = (ROOT / 'iface_module.c').read_text()
+    referenced += '\n'.join(path.read_text()
+                            for path in (ROOT / 'iface/families').glob('*.h'))
+    referenced += '\n'.join(path.read_text()
+                            for path in (ROOT / 'iface/runtime').glob('*.h'))
+    runtime_definitions = []
+    compile_definitions = []
+    for definition in dict.fromkeys(macros):
+        name, _, value = definition[2:].partition('=')
+        if name.startswith(('PS5_BINDING_', 'PS5_CASE_')) and name not in referenced:
+            continue
+        suffix = next((s for s in ('_TEXT_OFFSET', '_DATA_OFFSET', '_FIELD_OFFSET', '_VALUE')
+                       if name.endswith(s)), None)
+        if suffix and (name.startswith('PS5_BINDING_') or
+                       name.startswith('PS5_CASE_')):
+            stem = name.removeprefix('PS5_BINDING_').removeprefix('PS5_CASE_')
+            stem = stem.removeprefix('DATA_')
+            stem = stem.removesuffix(suffix)
+            if name.startswith('PS5_CASE_'):
+                case = next((case for case in cases if case['binding'] and
+                             case['binding'].get('macro') == name.removesuffix(suffix)), None)
+                if case is None:
+                    raise ValueError(f'firmware case missing from catalog: {name}')
+                ident = case['inventory_id']
+                if ident not in case_ids:
+                    proof = case['binding']['typed_binding']
+                    address = proof.get('address')
+                    candidates = [record for record in registry
+                                  if address and record['kind'] in ('func', 'data') and
+                                  record['value'] == address]
+                    if candidates:
+                        ident = candidates[0]['id']
+                    elif proof.get('offset') == 0 and proof.get('address') is None:
+                        ident = 'kabi.offset.pcpu.pc_curthread'
+                    else:
+                        raise ValueError(f'firmware case without registry ID: {name}')
+                runtime_definitions.append(
+                    f'#define {name} ps5_iface_value({case_ids[ident]})')
+                continue
+            if stem not in ids:
+                raise ValueError(f'firmware value without registry ID: {name}')
+            runtime_definitions.append(f'#define {name} ps5_iface_value({ids[stem]})')
+        elif name == 'PS5_IFACE_RETVAL0_OFFSET':
+            continue
+        elif name.startswith('PS5_LAYOUT_') and name.endswith('_OFFSET'):
+            stem = {'PCPU_CURTHREAD': 'KABI_OFFSET_PCPU_PC_CURTHREAD',
+                    'THREAD_PROC': 'KABI_OFFSET_THREAD_TD_PROC',
+                    'PROC_PID': 'KABI_OFFSET_PROC_P_PID',
+                    'THREAD_FRAME': 'KABI_OFFSET_THREAD_TD_FRAME',
+                    'TF_CS': 'KABI_OFFSET_TRAPFRAME_TF_CS',
+                    'TF_RDI': 'KABI_OFFSET_TRAPFRAME_TF_RDI',
+                    'TF_RSI': 'KABI_OFFSET_TRAPFRAME_TF_RSI',
+                    'TF_RDX': 'KABI_OFFSET_TRAPFRAME_TF_RDX',
+                    'TF_R10': 'KABI_OFFSET_TRAPFRAME_TF_R10',
+                    'TF_R8': 'KABI_OFFSET_TRAPFRAME_TF_R8',
+                    'TF_R9': 'KABI_OFFSET_TRAPFRAME_TF_R9'}.get(name[11:-7])
+            if stem is None:
+                raise ValueError(f'unknown layout field: {name}')
+            runtime_definitions.append(f'#define {name} ps5_iface_value({ids[stem]})')
+        elif name.startswith('PS5_WITNESS_') and name.endswith('_TEXT_OFFSET'):
+            stem = 'KIMPORTS_COPYIN' if 'COPYIN' in name else 'KIMPORTS_COPYOUT'
+            runtime_definitions.append(f'#define {name} ps5_iface_value({ids[stem]})')
+        else:
+            compile_definitions.append(definition)
+    macros = compile_definitions
     output.mkdir(parents=True, exist_ok=False)
+    (output / 'ps5_iface_bindings.generated.h').write_text(
+        '/* Registry IDs only: never compile firmware values into this module. */\n'
+        + '\n'.join(dict.fromkeys(runtime_definitions)) + '\n')
     if family_cases or static_cases:
         lines = ['/* Generated per-ID dispatcher; no unlisted ID calls a family. */']
         for family in sorted(set(family_cases) | set(static_cases)):
             header = ROOT / 'iface/families' / f'{family}.h'
             if not header.is_file():
                 raise ValueError(f'missing reviewed family header: {family}')
-            source = header.read_text()
-            if any('_Static_assert' not in source or
-                   case['binding']['macro'] not in source
-                   for case in static_cases.get(family, ())):
-                raise ValueError(f'static-only case lacks compiled family assertions: {family}')
             lines.append(f'#include "{family}.h"')
         lines.append('static uint64_t ps5_iface_family_dispatch(unsigned index, void *td,'
                      ' const uint64_t uap[6]) {')
@@ -254,8 +334,7 @@ def build(output, catalog, image_bytes=None):
                                    for item in active)
             lines.append(f'    if ({predicate}) {{')
             lines.append('        if (!uap[1] || (uap[1] & 0xfff) ||'
-                         ' (uap[1] >> 48) != 0xffff || !uap[3] ||'
-                         ' (uap[3] & 0xfff) || (uap[3] >> 48) != 0xffff)')
+                         ' (uap[1] >> 48) != 0xffff)')
             lines.append('            return IFACE_WORD(IFACE_STATUS_FAIL, 1, 1);')
             lines.append(f'        return ps5_iface_{family}(index, td, uap);')
             lines.append('    }')
@@ -265,10 +344,19 @@ def build(output, catalog, image_bytes=None):
         macros.append('-DPS5_HAS_FAMILY_CASES=1')
     obj, elf, binary, blob = (output / f'iface-module.{ext}'
                               for ext in ('o', 'elf', 'bin', 'blob'))
+    fw_ids_header = (ROOT.parent / 'core/target/ps5/ps5_fw_ids.h').read_text()
+    max_bytes = int(re.search(r'^#define PS5_FW_TABLE_BYTES_MAX (\d+)u$',
+                              fw_ids_header, re.MULTILINE).group(1))
+    id_set_sha256 = re.search(r'^#define PS5_FW_ID_SET_SHA256 "([0-9a-f]{64})"$',
+                              fw_ids_header, re.MULTILINE).group(1)
+    table_schema = int(re.search(r'^#define PS5_FW_TABLE_VERSION (\d+)u$',
+        (ROOT / 'fw/table/ps5_fw_table.h').read_text(), re.MULTILINE).group(1))
+    fw_capacity = (max_bytes + 4095) & ~4095
     invoke(os.environ.get('CC', 'cc'), '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
            '-fPIC', '-ffreestanding', '-fno-stack-protector', '-mno-red-zone',
            '-fno-asynchronous-unwind-tables', '-fno-unwind-tables',
-           *macros, '-I', str(ROOT.parent), '-I', str(output),
+           *macros, f'-DPS5_IFACE_FW_BYTES={fw_capacity}',
+           '-I', str(ROOT.parent), '-I', str(output),
            '-I', str(ROOT / 'iface/families'),
            '-I', str(ROOT.parent / 'core/include'),
            '-I', str(ROOT.parent / 'core/vec'),
@@ -288,9 +376,11 @@ def build(output, catalog, image_bytes=None):
     invoke(os.environ.get('OBJCOPY', 'objcopy'), '-j', '.text', '-O', 'binary',
            str(elf), str(binary))
     code = binary.read_bytes()
-    blob.write_bytes(package(code, symbols['iface_init'], symbols['iface_dispatch'], image_bytes))
+    fw_offset = symbols['ps5_iface_fw_blob']
+    blob.write_bytes(package(code, symbols['iface_init'], symbols['iface_dispatch'],
+                             image_bytes, fw_offset=fw_offset, fw_capacity=fw_capacity))
     (output / 'build.json').write_text(json.dumps({
-        'target': 'ps5', 'firmware': '10.60', 'catalog': str(catalog),
+        'target': 'ps5', 'firmware': 'runtime-table', 'catalog': str(catalog),
         'catalog_sha256': hashlib.sha256(json.dumps(
             catalog_data, sort_keys=True, separators=(',', ':')).encode()).hexdigest(),
         'compile_definitions': macros,
@@ -300,6 +390,8 @@ def build(output, catalog, image_bytes=None):
         'static_case_count': sum(map(len, static_cases.values())),
         'image_size': len(code), 'padded_image_bytes': image_bytes, 'init_offset': symbols['iface_init'],
         'dispatch_offset': symbols['iface_dispatch'],
+        'fw_table_offset': fw_offset, 'fw_table_capacity': fw_capacity,
+        'fw_id_set_sha256': id_set_sha256, 'fw_table_schema': table_schema,
         'sha256': hashlib.sha256(blob.read_bytes()).hexdigest(),
         'load_path': '/data/module-loader/phase3_hello.blob',
     }, indent=2) + '\n')

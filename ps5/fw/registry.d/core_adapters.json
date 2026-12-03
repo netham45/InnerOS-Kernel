@@ -1,0 +1,7446 @@
+{
+  "schema": 1,
+  "area": "core_adapters",
+  "records": [
+    {
+      "id": "helpers.thread.running_state",
+      "kind": "const",
+      "space": "none",
+      "value": "0x4",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_prof.c",
+          "line": 92,
+          "symbol": "RUNSTATE_RUNNING"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "inline.struct.proc.p_pptr",
+      "kind": "off",
+      "space": "none",
+      "value": "0xe0",
+      "struct": "proc",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_proctest.c",
+          "line": 60,
+          "symbol": "p_pptr"
+        },
+        {
+          "path": "core/target/ps5/ps5_proctest.c",
+          "line": 73,
+          "symbol": "p_pptr"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kabi.offset.file.f_data",
+      "kind": "off",
+      "space": "none",
+      "value": "0x0",
+      "struct": "file",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_bridgenet.c",
+          "line": 38,
+          "symbol": "FILE_DATA"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 40,
+          "symbol": "FILE_DATA"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 26,
+          "symbol": "FILE_DATA"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.c",
+          "line": 21,
+          "symbol": "FILE_DATA"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kabi.offset.mtx.mtx_lock",
+      "kind": "off",
+      "space": "none",
+      "value": "0x18",
+      "struct": "mtx",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.h",
+          "line": 24,
+          "symbol": "PS5_MTX_LOCK_OFF"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kabi.offset.pcb.pcb_flags",
+      "kind": "off",
+      "space": "none",
+      "value": "0x100",
+      "struct": "pcb",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fpu.h",
+          "line": 44,
+          "symbol": "PS5_FPU_PCB_FLAGS"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_ldt.h",
+          "line": 32,
+          "symbol": "PS5_LDT_PCB_FLAGS"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kabi.offset.proc.p_ucred",
+      "kind": "off",
+      "space": "none",
+      "value": "0x40",
+      "struct": "proc",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_thread2.h",
+          "line": 47,
+          "symbol": "PS5_T2_P_UCRED"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kabi.offset.sysentvec.sv_fetch_syscall_args",
+      "kind": "off",
+      "space": "none",
+      "value": "0xb0",
+      "struct": "sysentvec",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_abi.h",
+          "line": 34,
+          "symbol": "PS5_SV_FETCH"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kabi.offset.thread.td_frame",
+      "kind": "off",
+      "space": "none",
+      "value": "0x460",
+      "struct": "thread",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_thread2.h",
+          "line": 43,
+          "symbol": "PS5_T2_TD_FRAME"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kabi.offset.thread.td_kstack",
+      "kind": "off",
+      "space": "none",
+      "value": "0x470",
+      "struct": "thread",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fpu.h",
+          "line": 42,
+          "symbol": "PS5_FPU_TD_KSTACK"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_thread2.h",
+          "line": 44,
+          "symbol": "PS5_T2_TD_KSTACK"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kabi.offset.thread.td_name",
+      "kind": "off",
+      "space": "none",
+      "value": "0x294",
+      "struct": "thread",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.h",
+          "line": 22,
+          "symbol": "PS5_TD_NAME"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kabi.offset.thread.td_pcb",
+      "kind": "off",
+      "space": "none",
+      "value": "0x3f8",
+      "struct": "thread",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fpu.h",
+          "line": 41,
+          "symbol": "PS5_FPU_TD_PCB"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_ldt.h",
+          "line": 31,
+          "symbol": "PS5_LDT_TD_PCB"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_thread2.h",
+          "line": 42,
+          "symbol": "PS5_T2_TD_PCB"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kabi.offset.thread.td_pflags",
+      "kind": "off",
+      "space": "none",
+      "value": "0xec",
+      "struct": "thread",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_thread1.h",
+          "line": 26,
+          "symbol": "PS5_TH1_TD_PFLAGS"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kabi.offset.thread.td_proc",
+      "kind": "off",
+      "space": "none",
+      "value": "0x8",
+      "struct": "thread",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_abi.h",
+          "line": 30,
+          "symbol": "PS5_TD_PROC"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 38,
+          "symbol": "TD_PROC"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_ldt.h",
+          "line": 30,
+          "symbol": "PS5_LDT_TD_PROC"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_thread1.h",
+          "line": 25,
+          "symbol": "PS5_TH1_TD_PROC"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_thread2.h",
+          "line": 40,
+          "symbol": "PS5_T2_TD_PROC"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kabi.offset.thread.td_retval",
+      "kind": "off",
+      "space": "none",
+      "value": "0x408",
+      "struct": "thread",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_abi.h",
+          "line": 31,
+          "symbol": "PS5_TD_RETVAL0"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 37,
+          "symbol": "TD_RETVAL0"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 23,
+          "symbol": "TD_RETVAL0"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kabi.offset.thread.td_state",
+      "kind": "off",
+      "space": "none",
+      "value": "0x400",
+      "struct": "thread",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.h",
+          "line": 19,
+          "symbol": "PS5_TD_STATE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kabi.offset.thread.td_tid",
+      "kind": "off",
+      "space": "none",
+      "value": "0x9c",
+      "struct": "thread",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.h",
+          "line": 21,
+          "symbol": "PS5_TD_TID"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kabi.offset.thread.td_ucred",
+      "kind": "off",
+      "space": "none",
+      "value": "0x140",
+      "struct": "thread",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_bridgenet.c",
+          "line": 40,
+          "symbol": "TD_UCRED"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_thread2.h",
+          "line": 41,
+          "symbol": "PS5_T2_TD_UCRED"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kabi.offset.vm_page.phys_addr",
+      "kind": "off",
+      "space": "none",
+      "value": "0x30",
+      "struct": "vm_page",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.c",
+          "line": 40,
+          "symbol": "PG_PHYS"
+        },
+        {
+          "path": "core/target/ps5/ps5_mm_selftest.c",
+          "line": 80,
+          "symbol": "phys_addr"
+        },
+        {
+          "path": "core/target/ps5/ps5_mm_selftest.c",
+          "line": 341,
+          "symbol": "phys_addr"
+        },
+        {
+          "path": "core/target/ps5/ps5_mm_selftest.c",
+          "line": 355,
+          "symbol": "phys_addr"
+        },
+        {
+          "path": "core/target/ps5/ps5_ram.c",
+          "line": 1097,
+          "symbol": "phys_addr"
+        },
+        {
+          "path": "core/target/ps5/ps5_ram_selftest.c",
+          "line": 139,
+          "symbol": "phys_addr"
+        },
+        {
+          "path": "core/target/ps5/ps5_ram_selftest.c",
+          "line": 153,
+          "symbol": "phys_addr"
+        },
+        {
+          "path": "core/target/ps5/ps5_ram_selftest.c",
+          "line": 155,
+          "symbol": "phys_addr"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kabi.size.sigaction",
+      "kind": "size",
+      "space": "none",
+      "value": "0x20",
+      "struct": "sigaction",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_signal.h",
+          "line": 24,
+          "symbol": "PS5_SIG_ACTSIZE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kabi.size.vm_page",
+      "kind": "size",
+      "space": "none",
+      "value": "0x78",
+      "struct": "vm_page",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_adapt.h",
+          "line": 22,
+          "symbol": "PS5_DESC_STRIDE"
+        },
+        {
+          "path": "core/target/ps5/ps5_ram.h",
+          "line": 75,
+          "symbol": "PS5_DESC_BYTES"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports._sleep",
+      "kind": "func",
+      "space": "text",
+      "value": "0xc020d0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_adapt.h",
+          "line": 20,
+          "symbol": "PS5_RAW_SLEEP"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.cpu_copy_thread",
+      "kind": "func",
+      "space": "text",
+      "value": "0xa50c70",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_thread2.h",
+          "line": 30,
+          "symbol": "PS5_RAW_CPU_COPY_THREAD"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.crfree",
+      "kind": "func",
+      "space": "text",
+      "value": "0x2f57c0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_thread2.h",
+          "line": 34,
+          "symbol": "PS5_RAW_CRFREE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.crhold",
+      "kind": "func",
+      "space": "text",
+      "value": "0x2f7590",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_thread2.h",
+          "line": 33,
+          "symbol": "PS5_RAW_CRHOLD"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.critical_enter",
+      "kind": "func",
+      "space": "text",
+      "value": "0x6bd160",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fpu.h",
+          "line": 31,
+          "symbol": "PS5_AD_FPU_RAW_CRITICAL_ENTER"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.critical_exit",
+      "kind": "func",
+      "space": "text",
+      "value": "0x6bd180",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fpu.h",
+          "line": 32,
+          "symbol": "PS5_AD_FPU_RAW_CRITICAL_EXIT"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.endpoint_cred_set",
+      "kind": "func",
+      "space": "text",
+      "value": "0x2f57a0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_thread2.h",
+          "line": 32,
+          "symbol": "PS5_RAW_PROC_SET_CRED"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.fdrop",
+      "kind": "func",
+      "space": "text",
+      "value": "0x749240",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.h",
+          "line": 23,
+          "symbol": "PS5_FDNET_RAW_FDROP"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.h",
+          "line": 28,
+          "symbol": "PS5_SHMKQ_RAW_FDROP"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.fget",
+      "kind": "func",
+      "space": "text",
+      "value": "0x749750",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_bridgenet.h",
+          "line": 22,
+          "symbol": "PS5_BRIDGENET_RAW_FGET"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.h",
+          "line": 22,
+          "symbol": "PS5_FDNET_RAW_FGET"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.h",
+          "line": 27,
+          "symbol": "PS5_SHMKQ_RAW_FGET"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.fpugetregs",
+      "kind": "func",
+      "space": "text",
+      "value": "0x74ce40",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fpu.h",
+          "line": 28,
+          "symbol": "PS5_AD_FPU_RAW_GETREGS"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.fpusetregs",
+      "kind": "func",
+      "space": "text",
+      "value": "0x74d0a0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fpu.h",
+          "line": 29,
+          "symbol": "PS5_AD_FPU_RAW_SETREGS"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.kern_accept",
+      "kind": "func",
+      "space": "text",
+      "value": "0x5567c0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.h",
+          "line": 28,
+          "symbol": "PS5_FDNET_RAW_ACCEPT4"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.kern_close",
+      "kind": "func",
+      "space": "text",
+      "value": "0x7476a0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_bridgenet.h",
+          "line": 34,
+          "symbol": "PS5_BRIDGENET_RAW_KERN_CLOSE"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.h",
+          "line": 29,
+          "symbol": "PS5_SHMKQ_RAW_CLOSE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.kern_fsync",
+      "kind": "func",
+      "space": "text",
+      "value": "0x9009c0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.h",
+          "line": 25,
+          "symbol": "PS5_FDNET_RAW_FSYNC"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.kern_ioctl",
+      "kind": "func",
+      "space": "text",
+      "value": "0x514690",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_bridgenet.h",
+          "line": 33,
+          "symbol": "PS5_BRIDGENET_RAW_KERN_IOCTL"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.kern_listen",
+      "kind": "func",
+      "space": "text",
+      "value": "0x5566f0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.h",
+          "line": 27,
+          "symbol": "PS5_FDNET_RAW_LISTEN_BODY"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.kern_openat",
+      "kind": "func",
+      "space": "text",
+      "value": "0x8fc610",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.h",
+          "line": 24,
+          "symbol": "PS5_FDNET_RAW_OPENAT"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.kern_socket",
+      "kind": "func",
+      "space": "text",
+      "value": "0x5557f0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.h",
+          "line": 26,
+          "symbol": "PS5_FDNET_RAW_SOCKET_BODY"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.kern_thr_alloc",
+      "kind": "func",
+      "space": "text",
+      "value": "0xb88c20",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_thread1.h",
+          "line": 17,
+          "symbol": "PS5_TH1_RAW_THREAD_ALLOC_CHARGED"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.kern_wait6",
+      "kind": "func",
+      "space": "text",
+      "value": "0xbd90b0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_wait.h",
+          "line": 26,
+          "symbol": "PS5_RAW_KERN_WAIT6"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.kva_alloc",
+      "kind": "func",
+      "space": "text",
+      "value": "0x52a8b0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.h",
+          "line": 42,
+          "symbol": "PS5_SHMMAP_RAW_KVA_ALLOC"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.kva_free",
+      "kind": "func",
+      "space": "text",
+      "value": "0x52a910",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.h",
+          "line": 43,
+          "symbol": "PS5_SHMMAP_RAW_KVA_FREE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.m_freem",
+      "kind": "func",
+      "space": "text",
+      "value": "0x4689c0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.h",
+          "line": 34,
+          "symbol": "PS5_FDNET_RAW_M_FREEM"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.mtx_lock_flags_",
+      "kind": "func",
+      "space": "text",
+      "value": "0x4eec40",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.h",
+          "line": 36,
+          "symbol": "PS5_FDNET_RAW_MTX_LOCK"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_ldt.h",
+          "line": 25,
+          "symbol": "PS5_LDT_RAW_MTX_LOCK"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.h",
+          "line": 30,
+          "symbol": "PS5_SHMKQ_RAW_MTX_LOCK"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.h",
+          "line": 32,
+          "symbol": "PS5_SHMMAP_RAW_MTX_LOCK"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_thread2.h",
+          "line": 35,
+          "symbol": "PS5_RAW_MTX_LOCK"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.mtx_unlock_flags_",
+      "kind": "func",
+      "space": "text",
+      "value": "0x4ef1d0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.h",
+          "line": 37,
+          "symbol": "PS5_FDNET_RAW_MTX_UNLOCK"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_ldt.h",
+          "line": 26,
+          "symbol": "PS5_LDT_RAW_MTX_UNLOCK"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.h",
+          "line": 31,
+          "symbol": "PS5_SHMKQ_RAW_MTX_UNLOCK"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.h",
+          "line": 33,
+          "symbol": "PS5_SHMMAP_RAW_MTX_UNLOCK"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_thread2.h",
+          "line": 36,
+          "symbol": "PS5_RAW_MTX_UNLOCK"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.pmap_enter",
+      "kind": "func",
+      "space": "text",
+      "value": "0x8e78f0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_mm_adapt.h",
+          "line": 25,
+          "symbol": "PS5_RAW_PMAP_ENTER"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.pmap_qenter",
+      "kind": "func",
+      "space": "text",
+      "value": "0x8e3da0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.h",
+          "line": 44,
+          "symbol": "PS5_SHMMAP_RAW_PMAP_QENTER"
+        },
+        {
+          "path": "core/target/ps5/ps5_adapt.h",
+          "line": 18,
+          "symbol": "PS5_RAW_PMAP_QENTER"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.pmap_qremove",
+      "kind": "func",
+      "space": "text",
+      "value": "0x8e3ed0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.h",
+          "line": 45,
+          "symbol": "PS5_SHMMAP_RAW_PMAP_QREMOVE"
+        },
+        {
+          "path": "core/target/ps5/ps5_adapt.h",
+          "line": 19,
+          "symbol": "PS5_RAW_PMAP_QREMOVE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.pmap_remove",
+      "kind": "func",
+      "space": "text",
+      "value": "0x8e47e0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_mm_adapt.h",
+          "line": 26,
+          "symbol": "PS5_RAW_PMAP_REMOVE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.soupcall_clear",
+      "kind": "func",
+      "space": "text",
+      "value": "0x534cc0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.h",
+          "line": 35,
+          "symbol": "PS5_FDNET_RAW_SOUPCALL_CLEAR"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.tdsignal",
+      "kind": "func",
+      "space": "text",
+      "value": "0x5877a0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.h",
+          "line": 38,
+          "symbol": "PS5_FDNET_RAW_TDSIGNAL"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_signal.h",
+          "line": 20,
+          "symbol": "PS5_RAW_TDSIGNAL"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.thread_alloc",
+      "kind": "func",
+      "space": "text",
+      "value": "0xb88bb0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_thread1.h",
+          "line": 16,
+          "symbol": "PS5_TH1_RAW_THREAD_ALLOC"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.thread_cow_get",
+      "kind": "func",
+      "space": "text",
+      "value": "0xb88d50",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_thread1.h",
+          "line": 20,
+          "symbol": "PS5_TH1_RAW_THREAD_COW_GET"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.thread_free",
+      "kind": "func",
+      "space": "text",
+      "value": "0xb88b10",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_thread1.h",
+          "line": 18,
+          "symbol": "PS5_TH1_RAW_THREAD_FREE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.thread_link",
+      "kind": "func",
+      "space": "text",
+      "value": "0xb881d0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_thread1.h",
+          "line": 19,
+          "symbol": "PS5_TH1_RAW_THREAD_LINK"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.thread_lock_flags_",
+      "kind": "func",
+      "space": "text",
+      "value": "0x4efaf0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_thread1.h",
+          "line": 21,
+          "symbol": "PS5_TH1_RAW_THREAD_LOCK"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.thread_single",
+      "kind": "func",
+      "space": "text",
+      "value": "0xb89350",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_thread2.h",
+          "line": 31,
+          "symbol": "PS5_RAW_THREAD_SINGLE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.vm_map_remove",
+      "kind": "func",
+      "space": "text",
+      "value": "0x31d7f0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_wait.h",
+          "line": 27,
+          "symbol": "PS5_RAW_VM_MAP_REMOVE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.wakeup",
+      "kind": "func",
+      "space": "text",
+      "value": "0xc02780",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.h",
+          "line": 32,
+          "symbol": "PS5_SHMKQ_RAW_WAKEUP"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.bytes.gdt_prologue_bytes",
+      "kind": "bytes",
+      "space": "none",
+      "value": "65488b0425000000004839f87401",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_gdt.h",
+          "line": 28,
+          "symbol": "PS5_GDT_PROLOGUE_BYTES"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.bytes.ldt_alloc_prologue_bytes",
+      "kind": "bytes",
+      "space": "none",
+      "value": "554889e541574156",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_ldt.h",
+          "line": 68,
+          "symbol": "PS5_LDT_ALLOC_PROLOGUE_BYTES"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.bytes.ldt_store_prologue_bytes",
+      "kind": "bytes",
+      "space": "none",
+      "value": "554889e5488b4708",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_ldt.h",
+          "line": 69,
+          "symbol": "PS5_LDT_STORE_PROLOGUE_BYTES"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.cfi.table.shmmap_cfi_haspage",
+      "kind": "cfi_table",
+      "space": "text",
+      "value": "0x2ac9e0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.h",
+          "line": 50,
+          "symbol": "PS5_SHMMAP_CFI_HASPAGE"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.cfi.table.shmmap_cfi_unswapped",
+      "kind": "cfi_table",
+      "space": "text",
+      "value": "0x2b8120",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.h",
+          "line": 52,
+          "symbol": "PS5_SHMMAP_CFI_UNSWAPPED"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.cfi.table.syscall",
+      "kind": "cfi_table",
+      "space": "text",
+      "value": "0x2b5980",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_abi.h",
+          "line": 133,
+          "symbol": "PS5_CFI_TABLE_RAW"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.cfi.table.upcall",
+      "kind": "cfi_table",
+      "space": "text",
+      "value": "0x2b7670",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.h",
+          "line": 39,
+          "symbol": "PS5_FDNET_UPCALL_TABLE"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.h",
+          "line": 34,
+          "symbol": "PS5_SHMKQ_THUNK_TABLE"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.accept4_inherit",
+      "kind": "const",
+      "space": "none",
+      "value": "0x1",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 34,
+          "symbol": "accept4_inherit"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.af_unix_domain",
+      "kind": "const",
+      "space": "none",
+      "value": "0x1",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_bridgenet.c",
+          "line": 21,
+          "symbol": "AF_UNIX_DOMAIN"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.all_cpus",
+      "kind": "const",
+      "space": "none",
+      "value": "0xffff",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_cpu.inc",
+          "line": 20,
+          "symbol": "PS5_ALL_CPUS"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.cfi_table_last",
+      "kind": "const",
+      "space": "none",
+      "value": "0x39b",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_abi.h",
+          "line": 134,
+          "symbol": "PS5_CFI_TABLE_LAST"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.class_rt_fifo",
+      "kind": "const",
+      "space": "none",
+      "value": "0xa",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.h",
+          "line": 17,
+          "symbol": "PS5_CLASS_RT_FIFO"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.class_rt_rr",
+      "kind": "const",
+      "space": "none",
+      "value": "0x2",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.h",
+          "line": 16,
+          "symbol": "PS5_CLASS_RT_RR"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.cmsg_align_mask",
+      "kind": "const",
+      "space": "none",
+      "value": "0x7",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_netprobe.c",
+          "line": 534,
+          "symbol": "cmsg_align_mask"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.cpumode_class_2",
+      "kind": "const",
+      "space": "none",
+      "value": "0x2",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_cpu.inc",
+          "line": 35,
+          "symbol": "PS5_CPUMODE_CLASS_2"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.cpumode_class_pass",
+      "kind": "const",
+      "space": "none",
+      "value": "0x30",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_cpu.inc",
+          "line": 34,
+          "symbol": "PS5_CPUMODE_CLASS_PASS"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.cpumode_flag_special",
+      "kind": "const",
+      "space": "none",
+      "value": "0x20",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_cpu.inc",
+          "line": 33,
+          "symbol": "PS5_CPUMODE_FLAG_SPECIAL"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.cpumode_pair_excluded",
+      "kind": "const",
+      "space": "none",
+      "value": "0x50",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_cpu.inc",
+          "line": 36,
+          "symbol": "PS5_CPUMODE_PAIR_EXCLUDED"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.desc_pgzero",
+      "kind": "const",
+      "space": "none",
+      "value": "0x8",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_adapt.h",
+          "line": 24,
+          "symbol": "PS5_DESC_PGZERO"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.dmem_nunits",
+      "kind": "const",
+      "space": "none",
+      "value": "0x4",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_abi.h",
+          "line": 63,
+          "symbol": "PS5_DMEM_NUNITS"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.domain_count",
+      "kind": "const",
+      "space": "none",
+      "value": "0xc",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ram.c",
+          "line": 47,
+          "symbol": "DOMAIN_COUNT"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.domain_recs",
+      "kind": "const",
+      "space": "none",
+      "value": "0x10",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ram.c",
+          "line": 48,
+          "symbol": "DOMAIN_RECS"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.dtype_kqueue",
+      "kind": "const",
+      "space": "none",
+      "value": "0x5",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 29,
+          "symbol": "DTYPE_KQUEUE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.dtype_shm",
+      "kind": "const",
+      "space": "none",
+      "value": "0x8",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 30,
+          "symbol": "DTYPE_SHM"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.c",
+          "line": 23,
+          "symbol": "DTYPE_SHM"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.dtype_unix",
+      "kind": "const",
+      "space": "none",
+      "value": "0xf",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_bridgenet.c",
+          "line": 27,
+          "symbol": "DTYPE_UNIX"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.echild",
+      "kind": "const",
+      "space": "none",
+      "value": "0xa",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_wait.h",
+          "line": 38,
+          "symbol": "PS5_ECHILD"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.ev_add_v",
+      "kind": "const",
+      "space": "none",
+      "value": "0x1",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 67,
+          "symbol": "EV_ADD_V"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.ev_clear",
+      "kind": "const",
+      "space": "none",
+      "value": "0x20",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 70,
+          "symbol": "EV_CLEAR_V"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 70,
+          "symbol": "ev_clear"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.ev_delete_v",
+      "kind": "const",
+      "space": "none",
+      "value": "0x2",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 68,
+          "symbol": "EV_DELETE_V"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.ev_eof_v",
+      "kind": "const",
+      "space": "none",
+      "value": "0x8000",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 72,
+          "symbol": "EV_EOF_V"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.ev_error",
+      "kind": "const",
+      "space": "none",
+      "value": "0x4000",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 71,
+          "symbol": "EV_ERROR_V"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 71,
+          "symbol": "ev_error"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.ev_oneshot",
+      "kind": "const",
+      "space": "none",
+      "value": "0x10",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 69,
+          "symbol": "EV_ONESHOT_V"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 69,
+          "symbol": "ev_oneshot"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.falloc_tag",
+      "kind": "const",
+      "space": "none",
+      "value": "0xb",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_bridgenet.c",
+          "line": 26,
+          "symbol": "FALLOC_TAG"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.fflag_nonblock",
+      "kind": "const",
+      "space": "none",
+      "value": "0x4",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_bridgenet.c",
+          "line": 29,
+          "symbol": "FFLAG_NONBLOCK"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.fflag_rw",
+      "kind": "const",
+      "space": "none",
+      "value": "0x3",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_bridgenet.c",
+          "line": 28,
+          "symbol": "FFLAG_RW"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.fget_read",
+      "kind": "const",
+      "space": "none",
+      "value": "0x1",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_bridgenet.c",
+          "line": 32,
+          "symbol": "FGET_READ"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.fget_write",
+      "kind": "const",
+      "space": "none",
+      "value": "0x2",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_bridgenet.c",
+          "line": 33,
+          "symbol": "FGET_WRITE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.fionbio_com",
+      "kind": "const",
+      "space": "none",
+      "value": "0x8004667e",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_bridgenet.c",
+          "line": 31,
+          "symbol": "fionbio_com"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.fpu_owned_fpu",
+      "kind": "const",
+      "space": "none",
+      "value": "0x20001",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fpu.h",
+          "line": 56,
+          "symbol": "PS5_FPU_OWNED_FPU"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.fpu_owned_pcb",
+      "kind": "const",
+      "space": "none",
+      "value": "0x20002",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fpu.h",
+          "line": 57,
+          "symbol": "PS5_FPU_OWNED_PCB"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.fpu_pcbf_initdone",
+      "kind": "const",
+      "space": "none",
+      "value": "0x8",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fpu.h",
+          "line": 49,
+          "symbol": "PS5_FPU_PCBF_INITDONE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.fpu_pcbf_kernfpu",
+      "kind": "const",
+      "space": "none",
+      "value": "0x4",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fpu.h",
+          "line": 48,
+          "symbol": "PS5_FPU_PCBF_KERNFPU"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.fpu_pcbf_userinit",
+      "kind": "const",
+      "space": "none",
+      "value": "0x10",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fpu.h",
+          "line": 50,
+          "symbol": "PS5_FPU_PCBF_USERINIT"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.fwrite",
+      "kind": "const",
+      "space": "none",
+      "value": "0x2",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 31,
+          "symbol": "FWRITE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.kern_invalid_argument",
+      "kind": "const",
+      "space": "none",
+      "value": "0x4",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_wait.h",
+          "line": 40,
+          "symbol": "PS5_KERN_INVALID_ARGUMENT"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.kern_sendit_sony_errno",
+      "kind": "const",
+      "space": "none",
+      "value": "0xa7",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 26,
+          "symbol": "kern_sendit_sony_errno"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.kernel_only_addr",
+      "kind": "const",
+      "space": "none",
+      "value": "0x800000000000",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 88,
+          "symbol": "KERNEL_ONLY_ADDR"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.kq_closing",
+      "kind": "const",
+      "space": "none",
+      "value": "0x10",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 45,
+          "symbol": "KQ_CLOSING"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 45,
+          "symbol": "kq_closing"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.ldt_pcbf_full_iret",
+      "kind": "const",
+      "space": "none",
+      "value": "0x1",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_ldt.h",
+          "line": 33,
+          "symbol": "PS5_LDT_PCBF_FULL_IRET"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.leaf_1g_frame",
+      "kind": "const",
+      "space": "none",
+      "value": "0xfffffc0000000",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ram.c",
+          "line": 37,
+          "symbol": "LEAF_1G_FRAME"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.leaf_2m_frame",
+      "kind": "const",
+      "space": "none",
+      "value": "0xfffffffe00000",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ram.c",
+          "line": 36,
+          "symbol": "LEAF_2M_FRAME"
+        },
+        {
+          "path": "core/target/ps5/mm_proj_target.inc",
+          "line": 383,
+          "symbol": "leaf_2m_frame"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.lock_stripe",
+      "kind": "const",
+      "space": "none",
+      "value": "0x3fc0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.c",
+          "line": 50,
+          "symbol": "LOCK_STRIPE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.memattr_wb",
+      "kind": "const",
+      "space": "none",
+      "value": "0x6",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_adapt.h",
+          "line": 32,
+          "symbol": "PS5_MEMATTR_WB"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.msg_nosignal_bit",
+      "kind": "const",
+      "space": "none",
+      "value": "0x20000",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 31,
+          "symbol": "msg_nosignal_bit"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.msg_sony_bit",
+      "kind": "const",
+      "space": "none",
+      "value": "0x40000000",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 32,
+          "symbol": "MSG_SONY_BIT"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.mtx_flagmask",
+      "kind": "const",
+      "space": "none",
+      "value": "0x7",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_signal.h",
+          "line": 31,
+          "symbol": "PS5_MTX_FLAGMASK"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.native_mxcsr_default",
+      "kind": "const",
+      "space": "none",
+      "value": "0x1f80",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fpu.c",
+          "line": 96,
+          "symbol": "native_mxcsr_default"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_fpu.c",
+          "line": 118,
+          "symbol": "native_mxcsr_default"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.native_mxcsr_extended",
+      "kind": "const",
+      "space": "none",
+      "value": "0x9fc0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fpu.c",
+          "line": 96,
+          "symbol": "native_mxcsr_extended"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_fpu.c",
+          "line": 118,
+          "symbol": "native_mxcsr_extended"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.noleaf_piece",
+      "kind": "const",
+      "space": "none",
+      "value": "0x100000",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ram.c",
+          "line": 41,
+          "symbol": "PS5_NOLEAF_PIECE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.note_trigger",
+      "kind": "const",
+      "space": "none",
+      "value": "0x1000000",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 73,
+          "symbol": "NOTE_TRIGGER_V"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 73,
+          "symbol": "note_trigger"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.o_cloexec_flag",
+      "kind": "const",
+      "space": "none",
+      "value": "0x100000",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_bridgenet.c",
+          "line": 25,
+          "symbol": "o_cloexec_flag"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.o_rdwr_flag",
+      "kind": "const",
+      "space": "none",
+      "value": "0x2",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 38,
+          "symbol": "O_RDWR_FLAG"
+        },
+        {
+          "path": "core/target/ps5/ps5_blkprobe.c",
+          "line": 13,
+          "symbol": "BP_O_RDWR"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.p_all",
+      "kind": "const",
+      "space": "none",
+      "value": "0x7",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_wait.h",
+          "line": 36,
+          "symbol": "PS5_P_ALL"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.p_pid",
+      "kind": "const",
+      "space": "none",
+      "value": "0x0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_wait.h",
+          "line": 35,
+          "symbol": "PS5_P_PID"
+        },
+        {
+          "path": "core/target/ps5/ps5_epladder.c",
+          "line": 31,
+          "symbol": "EL_P_PID"
+        },
+        {
+          "path": "core/target/ps5/ps5_proctest.c",
+          "line": 14,
+          "symbol": "PT_P_PID"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.page_lock_stripe_shift",
+      "kind": "const",
+      "space": "none",
+      "value": "0xf",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.c",
+          "line": 161,
+          "symbol": "page_lock_stripe_shift"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.pasid_nq",
+      "kind": "const",
+      "space": "none",
+      "value": "0x3",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_epladder.c",
+          "line": 59,
+          "symbol": "EL_PASID_NQ"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.pcatch",
+      "kind": "const",
+      "space": "none",
+      "value": "0x1000",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_adapt.h",
+          "line": 33,
+          "symbol": "PS5_PCATCH"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.pg_bits_all",
+      "kind": "const",
+      "space": "none",
+      "value": "0xffffffff",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.c",
+          "line": 46,
+          "symbol": "PG_BITS_ALL"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.pg_busy_excl",
+      "kind": "const",
+      "space": "none",
+      "value": "0x2",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.c",
+          "line": 44,
+          "symbol": "PG_BUSY_EXCL"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.pg_busy_free",
+      "kind": "const",
+      "space": "none",
+      "value": "0x1",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.c",
+          "line": 45,
+          "symbol": "PG_BUSY_FREE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.pg_shift",
+      "kind": "const",
+      "space": "none",
+      "value": "0xe",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.c",
+          "line": 47,
+          "symbol": "PG_SHIFT"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.pq_inactive",
+      "kind": "const",
+      "space": "none",
+      "value": "0x0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.c",
+          "line": 49,
+          "symbol": "PQ_INACTIVE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.pq_none",
+      "kind": "const",
+      "space": "none",
+      "value": "0xff",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_adapt.h",
+          "line": 31,
+          "symbol": "PS5_PQ_NONE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.pr_connrequired",
+      "kind": "const",
+      "space": "none",
+      "value": "0x4",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_bridgenet.c",
+          "line": 30,
+          "symbol": "PR_CONNREQUIRED"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.pri_unlend_none",
+      "kind": "const",
+      "space": "none",
+      "value": "0x3ff",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.h",
+          "line": 29,
+          "symbol": "PS5_PRI_UNLEND_NONE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.proc_zombie",
+      "kind": "const",
+      "space": "none",
+      "value": "0x2",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_epladder.c",
+          "line": 50,
+          "symbol": "EL_PROC_ZOMBIE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.ps_cldsigign",
+      "kind": "const",
+      "space": "none",
+      "value": "0x4",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_proctest.c",
+          "line": 111,
+          "symbol": "ps_cldsigign"
+        },
+        {
+          "path": "core/target/ps5/ps5_epladder.c",
+          "line": 938,
+          "symbol": "ps_cldsigign"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.pte_frame",
+      "kind": "const",
+      "space": "none",
+      "value": "0xffffffffff000",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/mm_pte.h",
+          "line": 26,
+          "symbol": "PS5_PTE_FRAME"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.pte_managed",
+      "kind": "const",
+      "space": "none",
+      "value": "0x400",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ram.c",
+          "line": 35,
+          "symbol": "PTE_MANAGED"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.pte_nx",
+      "kind": "const",
+      "space": "none",
+      "value": "0x8000000000000000",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/mm_pte.h",
+          "line": 25,
+          "symbol": "PS5_PTE_NX"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.pte_pat_4k",
+      "kind": "const",
+      "space": "none",
+      "value": "0x80",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ram.c",
+          "line": 33,
+          "symbol": "PTE_PAT_4K"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.pte_pat_large",
+      "kind": "const",
+      "space": "none",
+      "value": "0x1000",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ram.c",
+          "line": 34,
+          "symbol": "PTE_PAT_LARGE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.pte_pcd",
+      "kind": "const",
+      "space": "none",
+      "value": "0x10",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ram.c",
+          "line": 32,
+          "symbol": "PTE_PCD"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.pte_ps",
+      "kind": "const",
+      "space": "none",
+      "value": "0x80",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/mm_pte.h",
+          "line": 24,
+          "symbol": "PS5_PTE_PS"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.pte_pwt",
+      "kind": "const",
+      "space": "none",
+      "value": "0x8",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ram.c",
+          "line": 31,
+          "symbol": "PTE_PWT"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.pte_rw",
+      "kind": "const",
+      "space": "none",
+      "value": "0x2",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/mm_pte.h",
+          "line": 22,
+          "symbol": "PS5_PTE_RW"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.pte_seen",
+      "kind": "const",
+      "space": "none",
+      "value": "0x50000000000001",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/mm_pte.h",
+          "line": 27,
+          "symbol": "PS5_PTE_SEEN"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.pte_u",
+      "kind": "const",
+      "space": "none",
+      "value": "0x4",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/mm_pte.h",
+          "line": 23,
+          "symbol": "PS5_PTE_U"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.pte_v",
+      "kind": "const",
+      "space": "none",
+      "value": "0x1",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/mm_pte.h",
+          "line": 21,
+          "symbol": "PS5_PTE_V"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.req_block",
+      "kind": "const",
+      "space": "none",
+      "value": "0x260",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_adapt.h",
+          "line": 26,
+          "symbol": "PS5_REQ_BLOCK"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.req_system",
+      "kind": "const",
+      "space": "none",
+      "value": "0x262",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_adapt.h",
+          "line": 30,
+          "symbol": "PS5_REQ_SYSTEM"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.resident_count_per_large_page",
+      "kind": "const",
+      "space": "none",
+      "value": "0x80",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ram.c",
+          "line": 802,
+          "symbol": "resident_count_per_large_page"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.rfcfdg",
+      "kind": "const",
+      "space": "none",
+      "value": "0x1000",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_epladder.c",
+          "line": 29,
+          "symbol": "EL_RFCFDG"
+        },
+        {
+          "path": "core/target/ps5/ps5_proctest.c",
+          "line": 12,
+          "symbol": "PT_RFCFDG"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.rfproc",
+      "kind": "const",
+      "space": "none",
+      "value": "0x10",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_epladder.c",
+          "line": 28,
+          "symbol": "EL_RFPROC"
+        },
+        {
+          "path": "core/target/ps5/ps5_proctest.c",
+          "line": 11,
+          "symbol": "PT_RFPROC"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.rfstopped",
+      "kind": "const",
+      "space": "none",
+      "value": "0x20000",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_epladder.c",
+          "line": 30,
+          "symbol": "EL_RFSTOPPED"
+        },
+        {
+          "path": "core/target/ps5/ps5_proctest.c",
+          "line": 13,
+          "symbol": "PT_RFSTOPPED"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.rights_empty0",
+      "kind": "const",
+      "space": "none",
+      "value": "0x200000000000000",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 48,
+          "symbol": "RIGHTS_EMPTY0"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.rights_getsockopt0",
+      "kind": "const",
+      "space": "none",
+      "value": "0x200000400000000",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 52,
+          "symbol": "RIGHTS_GETSOCKOPT0"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.rights_send0",
+      "kind": "const",
+      "space": "none",
+      "value": "0x200000000000002",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 49,
+          "symbol": "RIGHTS_SEND0"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.rights_send_name0",
+      "kind": "const",
+      "space": "none",
+      "value": "0x200000080000002",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 50,
+          "symbol": "RIGHTS_SEND_NAME0"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.rights_setsockopt0",
+      "kind": "const",
+      "space": "none",
+      "value": "0x200002000000000",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 51,
+          "symbol": "RIGHTS_SETSOCKOPT0"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.rights_shutdown0",
+      "kind": "const",
+      "space": "none",
+      "value": "0x200004000000000",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 53,
+          "symbol": "RIGHTS_SHUTDOWN0"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.rights_w1",
+      "kind": "const",
+      "space": "none",
+      "value": "0x400000000000000",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 47,
+          "symbol": "RIGHTS_W1"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.runstate_can_run",
+      "kind": "const",
+      "space": "none",
+      "value": "0x2",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_prof.c",
+          "line": 235,
+          "symbol": "runstate_can_run"
+        },
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 494,
+          "symbol": "runstate_can_run"
+        },
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 502,
+          "symbol": "runstate_can_run"
+        },
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 576,
+          "symbol": "runstate_can_run"
+        },
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 583,
+          "symbol": "runstate_can_run"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.runstate_inhib",
+      "kind": "const",
+      "space": "none",
+      "value": "0x1",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_prof.c",
+          "line": 93,
+          "symbol": "RUNSTATE_INHIB"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.runstate_runq",
+      "kind": "const",
+      "space": "none",
+      "value": "0x3",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_prof.c",
+          "line": 235,
+          "symbol": "runstate_runq"
+        },
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 494,
+          "symbol": "runstate_runq"
+        },
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 502,
+          "symbol": "runstate_runq"
+        },
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 576,
+          "symbol": "runstate_runq"
+        },
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 583,
+          "symbol": "runstate_runq"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.sb_upcall_bit",
+      "kind": "const",
+      "space": "none",
+      "value": "0x20",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 62,
+          "symbol": "SB_UPCALL_BIT"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.shm_anon_path",
+      "kind": "const",
+      "space": "none",
+      "value": "0x1",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 37,
+          "symbol": "SHM_ANON_PATH"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.shm_mode_0600",
+      "kind": "const",
+      "space": "none",
+      "value": "0x180",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 39,
+          "symbol": "SHM_MODE_0600"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.shmmap_cfi_haspage_n",
+      "kind": "const",
+      "space": "none",
+      "value": "0xe",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.h",
+          "line": 51,
+          "symbol": "PS5_SHMMAP_CFI_HASPAGE_N"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.shmmap_cfi_unswapped_n",
+      "kind": "const",
+      "space": "none",
+      "value": "0x88a",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.h",
+          "line": 53,
+          "symbol": "PS5_SHMMAP_CFI_UNSWAPPED_N"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.sig_nsig",
+      "kind": "const",
+      "space": "none",
+      "value": "0x80",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_signal.h",
+          "line": 23,
+          "symbol": "PS5_SIG_NSIG"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.sig_user_limit",
+      "kind": "const",
+      "space": "none",
+      "value": "0x800000000000",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_signal.h",
+          "line": 28,
+          "symbol": "PS5_SIG_USER_LIMIT"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.sigkill",
+      "kind": "const",
+      "space": "none",
+      "value": "0x9",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_epladder.c",
+          "line": 41,
+          "symbol": "EL_SIGKILL"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.sigpipe_no",
+      "kind": "const",
+      "space": "none",
+      "value": "0xd",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 35,
+          "symbol": "SIGPIPE_NO"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.sigrtmax",
+      "kind": "const",
+      "space": "none",
+      "value": "0x7e",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_epladder.c",
+          "line": 40,
+          "symbol": "EL_SIGMAX"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.sigstop",
+      "kind": "const",
+      "space": "none",
+      "value": "0x11",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_epladder.c",
+          "line": 486,
+          "symbol": "sigstop"
+        },
+        {
+          "path": "core/target/ps5/ps5_epladder.c",
+          "line": 507,
+          "symbol": "sigstop"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.so_nosigpipe_bit",
+      "kind": "const",
+      "space": "none",
+      "value": "0x800",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 33,
+          "symbol": "so_nosigpipe_bit"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.sock_cloexec_bit",
+      "kind": "const",
+      "space": "none",
+      "value": "0x10000000",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_bridgenet.c",
+          "line": 22,
+          "symbol": "SOCK_CLOEXEC_BIT"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 29,
+          "symbol": "SOCK_CLOEXEC_BIT"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_bridgenet.c",
+          "line": 22,
+          "symbol": "sock_cloexec_bit"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.sock_dgram_type",
+      "kind": "const",
+      "space": "none",
+      "value": "0x2",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_bridgenet.c",
+          "line": 24,
+          "symbol": "SOCK_DGRAM_TYPE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.sock_nonblock_bit",
+      "kind": "const",
+      "space": "none",
+      "value": "0x20000000",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_bridgenet.c",
+          "line": 23,
+          "symbol": "SOCK_NONBLOCK_BIT"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 30,
+          "symbol": "SOCK_NONBLOCK_BIT"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.socket_send_clear_mask",
+      "kind": "const",
+      "space": "none",
+      "value": "0x7f",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 464,
+          "symbol": "socket_send_clear_mask"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.socket_send_gate",
+      "kind": "const",
+      "space": "none",
+      "value": "0x800000",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 452,
+          "symbol": "socket_send_gate"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.socket_send_setflag",
+      "kind": "const",
+      "space": "none",
+      "value": "0x10000",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 453,
+          "symbol": "socket_send_setflag"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.t2_fpu_align",
+      "kind": "const",
+      "space": "none",
+      "value": "0x40",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_thread2.h",
+          "line": 53,
+          "symbol": "PS5_T2_FPU_ALIGN"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.t2_mtx_flags",
+      "kind": "const",
+      "space": "none",
+      "value": "0x7",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_thread2.h",
+          "line": 57,
+          "symbol": "PS5_T2_MTX_FLAGS"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.t2_single_exit",
+      "kind": "const",
+      "space": "none",
+      "value": "0x1",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_thread2.h",
+          "line": 55,
+          "symbol": "PS5_T2_SINGLE_EXIT"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.td_flags_lent",
+      "kind": "const",
+      "space": "none",
+      "value": "0x1",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 186,
+          "symbol": "td_flags_lent"
+        },
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 272,
+          "symbol": "td_flags_lent"
+        },
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 382,
+          "symbol": "td_flags_lent"
+        },
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 515,
+          "symbol": "td_flags_lent"
+        },
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 563,
+          "symbol": "td_flags_lent"
+        },
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 622,
+          "symbol": "td_flags_lent"
+        },
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 798,
+          "symbol": "td_flags_lent"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.th1_eproclim",
+      "kind": "const",
+      "space": "none",
+      "value": "0x43",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_thread1.h",
+          "line": 33,
+          "symbol": "PS5_TH1_EPROCLIM"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.th1_info_type_special",
+      "kind": "const",
+      "space": "none",
+      "value": "0x2000100",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_thread1.h",
+          "line": 32,
+          "symbol": "PS5_TH1_INFO_TYPE_SPECIAL"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.th1_tdp_kthread",
+      "kind": "const",
+      "space": "none",
+      "value": "0x200000",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_thread1.h",
+          "line": 27,
+          "symbol": "PS5_TH1_TDP_KTHREAD"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.upcall_thunks",
+      "kind": "const",
+      "space": "none",
+      "value": "0xa5",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.h",
+          "line": 40,
+          "symbol": "PS5_FDNET_UPCALL_THUNKS"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.h",
+          "line": 35,
+          "symbol": "PS5_SHMKQ_THUNKS"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.user_end",
+      "kind": "const",
+      "space": "none",
+      "value": "0x800000000000",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ram.c",
+          "line": 30,
+          "symbol": "USER_END"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.vm_page_size",
+      "kind": "const",
+      "space": "none",
+      "value": "0x4000",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.c",
+          "line": 48,
+          "symbol": "PG_SZ"
+        },
+        {
+          "path": "core/target/ps5/ps5_netprobe.c",
+          "line": 41,
+          "symbol": "NP_PAGE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.wexited",
+      "kind": "const",
+      "space": "none",
+      "value": "0x10",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_wait.h",
+          "line": 32,
+          "symbol": "PS5_WEXITED"
+        },
+        {
+          "path": "core/target/ps5/ps5_epladder.c",
+          "line": 32,
+          "symbol": "EL_WEXITED"
+        },
+        {
+          "path": "core/target/ps5/ps5_proctest.c",
+          "line": 15,
+          "symbol": "PT_WEXITED"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.wnohang",
+      "kind": "const",
+      "space": "none",
+      "value": "0x1",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_wait.h",
+          "line": 30,
+          "symbol": "PS5_WNOHANG"
+        },
+        {
+          "path": "core/target/ps5/ps5_epladder.c",
+          "line": 33,
+          "symbol": "EL_WNOHANG"
+        },
+        {
+          "path": "core/target/ps5/ps5_proctest.c",
+          "line": 16,
+          "symbol": "PT_WNOHANG"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.wnowait",
+      "kind": "const",
+      "space": "none",
+      "value": "0x8",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_wait.h",
+          "line": 31,
+          "symbol": "PS5_WNOWAIT"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.data.ad_fpu_mxcsr_mask",
+      "kind": "data",
+      "space": "data",
+      "value": "0x39f5f04",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fpu.h",
+          "line": 37,
+          "symbol": "PS5_AD_FPU_RAW_MXCSR_MASK"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.data.ad_fpu_save_cap",
+      "kind": "data",
+      "space": "data",
+      "value": "0x39f5f08",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fpu.h",
+          "line": 38,
+          "symbol": "PS5_AD_FPU_RAW_SAVE_CAP"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_thread2.h",
+          "line": 37,
+          "symbol": "PS5_RAW_EXT_STATE_SIZE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.data.ad_fpu_xcr0_mask",
+      "kind": "data",
+      "space": "data",
+      "value": "0x3805b88",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fpu.h",
+          "line": 36,
+          "symbol": "PS5_AD_FPU_RAW_XCR0_MASK"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.data.ad_fpu_xsave_enabled",
+      "kind": "data",
+      "space": "data",
+      "value": "0x3805b80",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fpu.h",
+          "line": 35,
+          "symbol": "PS5_AD_FPU_RAW_XSAVE_ENABLED"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.data.bridgenet_socketops",
+      "kind": "data",
+      "space": "data",
+      "value": "0x1a96688",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_bridgenet.h",
+          "line": 36,
+          "symbol": "PS5_BRIDGENET_SOCKETOPS"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.data.dmap_pdp_idx",
+      "kind": "data",
+      "space": "data",
+      "value": "0x39b1198",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_abi.h",
+          "line": 67,
+          "symbol": "PS5_RAW_DMAP_PDP_IDX"
+        },
+        {
+          "path": "core/target/ps5/ps5_mm_adapt.h",
+          "line": 34,
+          "symbol": "PS5_RAW_DMAP_IDX_PDP"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": true,
+      "notes": "",
+      "aliases": [
+        "ps5.data.dmap_pdpt_slot"
+      ]
+    },
+    {
+      "id": "ps5.data.dmap_pml4_idx",
+      "kind": "data",
+      "space": "data",
+      "value": "0x39b1194",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_abi.h",
+          "line": 66,
+          "symbol": "PS5_RAW_DMAP_PML4_IDX"
+        },
+        {
+          "path": "core/target/ps5/ps5_mm_adapt.h",
+          "line": 33,
+          "symbol": "PS5_RAW_DMAP_IDX_PML4"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": true,
+      "notes": "",
+      "aliases": [
+        "ps5.data.dmap_pml4_slot"
+      ]
+    },
+    {
+      "id": "ps5.data.dmem_units",
+      "kind": "data",
+      "space": "data",
+      "value": "0x3395140",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_abi.h",
+          "line": 61,
+          "symbol": "PS5_RAW_DMEM_UNITS"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.data.el_g_pasid_proc",
+      "kind": "data",
+      "space": "data",
+      "value": "0x3424620",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_epladder.c",
+          "line": 56,
+          "symbol": "EL_G_PASID_PROC"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.data.el_g_pasid_state",
+      "kind": "data",
+      "space": "data",
+      "value": "0x33ed8f0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_epladder.c",
+          "line": 57,
+          "symbol": "EL_G_PASID_STATE"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.data.kernel_pmap",
+      "kind": "data",
+      "space": "data",
+      "value": "0x39b0ef8",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_mm_adapt.h",
+          "line": 35,
+          "symbol": "PS5_RAW_KERNEL_PMAP"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.data.ldt_dt_lock",
+      "kind": "data",
+      "space": "data",
+      "value": "0x3a1c2f0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_ldt.h",
+          "line": 27,
+          "symbol": "PS5_LDT_RAW_DT_LOCK"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.data.ldt_max_ldt",
+      "kind": "data",
+      "space": "data",
+      "value": "0x1aa2018",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_ldt.h",
+          "line": 28,
+          "symbol": "PS5_LDT_RAW_MAX_LDT"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.data.pt_pool",
+      "kind": "data",
+      "space": "data",
+      "value": "0x39afd90",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ptpool.h",
+          "line": 22,
+          "symbol": "PS5_RAW_PT_POOL"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.data.shmmap_data_pager_ops",
+      "kind": "data",
+      "space": "data",
+      "value": "0x1aa04f0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.h",
+          "line": 48,
+          "symbol": "PS5_SHMMAP_DATA_PAGER_OPS"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.data.th1_max_threads",
+      "kind": "data",
+      "space": "data",
+      "value": "0x1a9e1b8",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_thread1.h",
+          "line": 22,
+          "symbol": "PS5_TH1_RAW_MAX_THREADS"
+        },
+        {
+          "path": "core/target/ps5/ps5_epladder.c",
+          "line": 62,
+          "symbol": "EL_G_MAX_THREADS"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": true,
+      "notes": ""
+    },
+    {
+      "id": "ps5.data.vm_domains",
+      "kind": "data",
+      "space": "data",
+      "value": "0x3579a10",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ram.c",
+          "line": 44,
+          "symbol": "DOMAIN_BASE"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.ad_fpu_env_mxcsr",
+      "kind": "func",
+      "space": "text",
+      "value": "0xac11d0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fpu.h",
+          "line": 33,
+          "symbol": "PS5_AD_FPU_RAW_ENV_MXCSR"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.ad_fpu_user_save_td",
+      "kind": "func",
+      "space": "text",
+      "value": "0xa505f0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fpu.h",
+          "line": 30,
+          "symbol": "PS5_AD_FPU_RAW_USER_SAVE_TD"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.all_core_instruction",
+      "kind": "func",
+      "space": "text",
+      "value": "0x8e3140",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_mm_adapt.h",
+          "line": 30,
+          "symbol": "PS5_RAW_PMAP_INVALIDATE_CACHE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.bridgenet_dofileread",
+      "kind": "func",
+      "space": "text",
+      "value": "0x513a10",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_bridgenet.h",
+          "line": 24,
+          "symbol": "PS5_BRIDGENET_RAW_DOFILEREAD"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.bridgenet_dofilewrite",
+      "kind": "func",
+      "space": "text",
+      "value": "0x514030",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_bridgenet.h",
+          "line": 25,
+          "symbol": "PS5_BRIDGENET_RAW_DOFILEWRITE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.bridgenet_falloc",
+      "kind": "func",
+      "space": "text",
+      "value": "0x7482b0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_bridgenet.h",
+          "line": 29,
+          "symbol": "PS5_BRIDGENET_RAW_FALLOC"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.bridgenet_fdclose",
+      "kind": "func",
+      "space": "text",
+      "value": "0x749440",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_bridgenet.h",
+          "line": 30,
+          "symbol": "PS5_BRIDGENET_RAW_FDCLOSE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.bridgenet_fdrop_last",
+      "kind": "func",
+      "space": "text",
+      "value": "0x746b00",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_bridgenet.h",
+          "line": 23,
+          "symbol": "PS5_BRIDGENET_RAW_FDROP_LAST"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.bridgenet_finit",
+      "kind": "func",
+      "space": "text",
+      "value": "0x749730",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_bridgenet.h",
+          "line": 31,
+          "symbol": "PS5_BRIDGENET_RAW_FINIT"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.bridgenet_m_get2",
+      "kind": "func",
+      "space": "text",
+      "value": "0x4683d0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_bridgenet.h",
+          "line": 35,
+          "symbol": "PS5_BRIDGENET_RAW_M_GET2"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.bridgenet_soclose",
+      "kind": "func",
+      "space": "text",
+      "value": "0x52f6f0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_bridgenet.h",
+          "line": 27,
+          "symbol": "PS5_BRIDGENET_RAW_SOCLOSE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.bridgenet_soconnect2",
+      "kind": "func",
+      "space": "text",
+      "value": "0x52ffa0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_bridgenet.h",
+          "line": 28,
+          "symbol": "PS5_BRIDGENET_RAW_SOCONNECT2"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.bridgenet_socreate",
+      "kind": "func",
+      "space": "text",
+      "value": "0x52e500",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_bridgenet.h",
+          "line": 26,
+          "symbol": "PS5_BRIDGENET_RAW_SOCREATE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.bridgenet_unp_peercred",
+      "kind": "func",
+      "space": "text",
+      "value": "0x98e3b0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_bridgenet.h",
+          "line": 32,
+          "symbol": "PS5_BRIDGENET_RAW_UNP_PEERCRED"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.cpuset_setthread",
+      "kind": "func",
+      "space": "text",
+      "value": "0x847710",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_cpu.inc",
+          "line": 23,
+          "symbol": "PS5_CPUSET_SETTHREAD_RAW"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.dmem_available",
+      "kind": "func",
+      "space": "text",
+      "value": "0x407400",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_abi.h",
+          "line": 64,
+          "symbol": "PS5_RAW_DMEM_AVAILABLE"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.eventhandler_deregister",
+      "kind": "func",
+      "space": "text",
+      "value": "0x7593d0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_abi.h",
+          "line": 123,
+          "symbol": "PS5_RAW_EH_DEREGISTER"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.eventhandler_find_list",
+      "kind": "func",
+      "space": "text",
+      "value": "0x759630",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_abi.h",
+          "line": 122,
+          "symbol": "PS5_RAW_EH_FIND"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.eventhandler_register",
+      "kind": "func",
+      "space": "text",
+      "value": "0x759080",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_abi.h",
+          "line": 121,
+          "symbol": "PS5_RAW_EH_REGISTER"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.fdnet_getsock",
+      "kind": "func",
+      "space": "text",
+      "value": "0x5556b0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.h",
+          "line": 29,
+          "symbol": "PS5_FDNET_RAW_GETSOCK"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.fdnet_sogetopt",
+      "kind": "func",
+      "space": "text",
+      "value": "0x533780",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.h",
+          "line": 33,
+          "symbol": "PS5_FDNET_RAW_SOGETOPT"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.fdnet_sosend",
+      "kind": "func",
+      "space": "text",
+      "value": "0x530ac0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.h",
+          "line": 31,
+          "symbol": "PS5_FDNET_RAW_SOSEND"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.fdnet_sosetopt",
+      "kind": "func",
+      "space": "text",
+      "value": "0x532790",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.h",
+          "line": 32,
+          "symbol": "PS5_FDNET_RAW_SOSETOPT"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.fdnet_soshutdown",
+      "kind": "func",
+      "space": "text",
+      "value": "0x5324c0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.h",
+          "line": 30,
+          "symbol": "PS5_FDNET_RAW_SOSHUTDOWN"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.fetch_syscall_args",
+      "kind": "func",
+      "space": "text",
+      "value": "0x42ce70",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_abi.h",
+          "line": 35,
+          "symbol": "PS5_TEXT_FETCH_RAW"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.fetch_syscall_args_thunk",
+      "kind": "func",
+      "space": "text",
+      "value": "0x2b64c8",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_abi.h",
+          "line": 36,
+          "symbol": "PS5_TEXT_FETCH_THUNK"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.gdt_update_fsbase",
+      "kind": "func",
+      "space": "text",
+      "value": "0x4b8cf0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_gdt.h",
+          "line": 23,
+          "symbol": "PS5_GDT_RAW_UPDATE_FSBASE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.gdt_update_gsbase",
+      "kind": "func",
+      "space": "text",
+      "value": "0x4b8c80",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_gdt.h",
+          "line": 24,
+          "symbol": "PS5_GDT_RAW_UPDATE_GSBASE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.ldt_alloc",
+      "kind": "func",
+      "space": "text",
+      "value": "0x4b9390",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_ldt.h",
+          "line": 23,
+          "symbol": "PS5_LDT_RAW_ALLOC"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.ldt_store",
+      "kind": "func",
+      "space": "text",
+      "value": "0x4b9620",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_ldt.h",
+          "line": 24,
+          "symbol": "PS5_LDT_RAW_STORE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.page_zero",
+      "kind": "func",
+      "space": "text",
+      "value": "0x8ece20",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_adapt.h",
+          "line": 17,
+          "symbol": "PS5_RAW_PAGE_ZERO"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.pmap_invalidate_4k",
+      "kind": "func",
+      "space": "text",
+      "value": "0x8e2a40",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_mm_adapt.h",
+          "line": 28,
+          "symbol": "PS5_RAW_PMAP_INVALIDATE_4K"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.pmap_invalidate_pg",
+      "kind": "func",
+      "space": "text",
+      "value": "0x8e2ba0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_mm_adapt.h",
+          "line": 29,
+          "symbol": "PS5_RAW_PMAP_INVALIDATE_PG"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.pmap_invalidate_range",
+      "kind": "func",
+      "space": "text",
+      "value": "0x8e2d20",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_mm_adapt.h",
+          "line": 27,
+          "symbol": "PS5_RAW_PMAP_INVALIDATE_RANGE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.pmap_map_pa",
+      "kind": "func",
+      "space": "text",
+      "value": "0x8f2d80",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_mm_adapt.h",
+          "line": 31,
+          "symbol": "PS5_RAW_PMAP_MAP_PA"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.sched_lend",
+      "kind": "func",
+      "space": "text",
+      "value": "0x6d03a0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.h",
+          "line": 27,
+          "symbol": "PS5_SCHED_LEND_RAW"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.sched_prio",
+      "kind": "func",
+      "space": "text",
+      "value": "0x6d0610",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.h",
+          "line": 26,
+          "symbol": "PS5_SCHED_PRIO_RAW"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.sched_unlend",
+      "kind": "func",
+      "space": "text",
+      "value": "0x6d1480",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.h",
+          "line": 28,
+          "symbol": "PS5_SCHED_UNLEND_RAW"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.sched_user_prio",
+      "kind": "func",
+      "space": "text",
+      "value": "0x6d1510",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.h",
+          "line": 30,
+          "symbol": "PS5_SCHED_USER_PRIO_RAW"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.shmkq_ftruncate",
+      "kind": "func",
+      "space": "text",
+      "value": "0x514330",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.h",
+          "line": 22,
+          "symbol": "PS5_SHMKQ_RAW_FTRUNCATE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.shmkq_kqueue_body",
+      "kind": "func",
+      "space": "text",
+      "value": "0x3612b0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.h",
+          "line": 24,
+          "symbol": "PS5_SHMKQ_RAW_KQUEUE_BODY"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.shmkq_kqueue_register",
+      "kind": "func",
+      "space": "text",
+      "value": "0x3608f0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.h",
+          "line": 25,
+          "symbol": "PS5_SHMKQ_RAW_KQUEUE_REGISTER"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.shmkq_kqueue_scan",
+      "kind": "func",
+      "space": "text",
+      "value": "0x363db0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.h",
+          "line": 26,
+          "symbol": "PS5_SHMKQ_RAW_KQUEUE_SCAN"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.shmkq_shm_open_body",
+      "kind": "func",
+      "space": "text",
+      "value": "0x818ea0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.h",
+          "line": 23,
+          "symbol": "PS5_SHMKQ_RAW_SHM_OPEN_BODY"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.shmkq_thunk_kevent_copyout",
+      "kind": "func",
+      "space": "text",
+      "value": "0x2b7900",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.h",
+          "line": 33,
+          "symbol": "PS5_SHMKQ_THUNK_KEVENT_COPYOUT"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.shmmap_page_free",
+      "kind": "func",
+      "space": "text",
+      "value": "0xb812d0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.h",
+          "line": 38,
+          "symbol": "PS5_SHMMAP_RAW_PAGE_FREE"
+        },
+        {
+          "path": "core/target/ps5/ps5_adapt.h",
+          "line": 16,
+          "symbol": "PS5_RAW_VM_PAGE_FREE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.shmmap_page_grab",
+      "kind": "func",
+      "space": "text",
+      "value": "0xb851f0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.h",
+          "line": 35,
+          "symbol": "PS5_SHMMAP_RAW_PAGE_GRAB"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.shmmap_page_lookup",
+      "kind": "func",
+      "space": "text",
+      "value": "0xb81750",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.h",
+          "line": 34,
+          "symbol": "PS5_SHMMAP_RAW_PAGE_LOOKUP"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.shmmap_page_unwire",
+      "kind": "func",
+      "space": "text",
+      "value": "0xb84a30",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.h",
+          "line": 37,
+          "symbol": "PS5_SHMMAP_RAW_PAGE_UNWIRE"
+        },
+        {
+          "path": "core/target/ps5/ps5_adapt.h",
+          "line": 15,
+          "symbol": "PS5_RAW_VM_PAGE_UNWIRE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.shmmap_page_wire",
+      "kind": "func",
+      "space": "text",
+      "value": "0xb849e0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.h",
+          "line": 36,
+          "symbol": "PS5_SHMMAP_RAW_PAGE_WIRE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.shmmap_page_xunbusy",
+      "kind": "func",
+      "space": "text",
+      "value": "0xb80e60",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.h",
+          "line": 39,
+          "symbol": "PS5_SHMMAP_RAW_PAGE_XUNBUSY"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.shmmap_page_zero_inv",
+      "kind": "func",
+      "space": "text",
+      "value": "0xb85760",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.h",
+          "line": 40,
+          "symbol": "PS5_SHMMAP_RAW_PAGE_ZERO_INV"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.shmmap_pager_getpages",
+      "kind": "func",
+      "space": "text",
+      "value": "0x49bcb0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.h",
+          "line": 41,
+          "symbol": "PS5_SHMMAP_RAW_PAGER_GETPAGES"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.shmmap_pmap_kextract",
+      "kind": "func",
+      "space": "text",
+      "value": "0x8e3450",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.h",
+          "line": 46,
+          "symbol": "PS5_SHMMAP_RAW_PMAP_KEXTRACT"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.shmmap_rw_wlock",
+      "kind": "func",
+      "space": "text",
+      "value": "0x7ecec0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.h",
+          "line": 30,
+          "symbol": "PS5_SHMMAP_RAW_RW_WLOCK"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.shmmap_rw_wunlock",
+      "kind": "func",
+      "space": "text",
+      "value": "0x7ed6d0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.h",
+          "line": 31,
+          "symbol": "PS5_SHMMAP_RAW_RW_WUNLOCK"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.sigaction",
+      "kind": "func",
+      "space": "text",
+      "value": "0x583680",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_signal.h",
+          "line": 21,
+          "symbol": "PS5_RAW_SIGACTION"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.vm_page_alloc_contig",
+      "kind": "func",
+      "space": "text",
+      "value": "0xb82ca0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_adapt.h",
+          "line": 14,
+          "symbol": "PS5_RAW_VM_PAGE_ALLOC_CONTIG"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.cmsghdr.data",
+      "kind": "off",
+      "space": "none",
+      "value": "0x10",
+      "struct": "cmsghdr",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_netprobe.c",
+          "line": 490,
+          "symbol": "data"
+        },
+        {
+          "path": "core/target/ps5/ps5_netprobe.c",
+          "line": 519,
+          "symbol": "data"
+        },
+        {
+          "path": "core/target/ps5/ps5_netprobe.c",
+          "line": 520,
+          "symbol": "data"
+        },
+        {
+          "path": "core/target/ps5/ps5_netprobe.c",
+          "line": 526,
+          "symbol": "data"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.cmsghdr.level",
+      "kind": "off",
+      "space": "none",
+      "value": "0x4",
+      "struct": "cmsghdr",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_netprobe.c",
+          "line": 488,
+          "symbol": "level"
+        },
+        {
+          "path": "core/target/ps5/ps5_netprobe.c",
+          "line": 514,
+          "symbol": "level"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.cmsghdr.type",
+      "kind": "off",
+      "space": "none",
+      "value": "0x8",
+      "struct": "cmsghdr",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_netprobe.c",
+          "line": 489,
+          "symbol": "type"
+        },
+        {
+          "path": "core/target/ps5/ps5_netprobe.c",
+          "line": 515,
+          "symbol": "type"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.copyout_dst_off",
+      "kind": "off",
+      "space": "none",
+      "value": "0x18",
+      "struct": "copyout_dst_off",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 87,
+          "symbol": "COPYOUT_DST_OFF"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.eh_lock_off",
+      "kind": "off",
+      "space": "none",
+      "value": "0x28",
+      "struct": "eh_lock_off",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_exit.c",
+          "line": 17,
+          "symbol": "EH_LOCK_OFF"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.eh_runcount_off",
+      "kind": "off",
+      "space": "none",
+      "value": "0xc",
+      "struct": "eh_runcount_off",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_exit.c",
+          "line": 16,
+          "symbol": "EH_RUNCOUNT_OFF"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.file.f_count",
+      "kind": "off",
+      "space": "none",
+      "value": "0x28",
+      "struct": "file",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_bridgenet.c",
+          "line": 39,
+          "symbol": "FILE_COUNT"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.file.f_flag",
+      "kind": "off",
+      "space": "none",
+      "value": "0x24",
+      "struct": "file",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 28,
+          "symbol": "FILE_FLAG"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.file.f_type",
+      "kind": "off",
+      "space": "none",
+      "value": "0x20",
+      "struct": "file",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 27,
+          "symbol": "FILE_TYPE"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.c",
+          "line": 22,
+          "symbol": "FILE_TYPE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.filedesc_table.flags",
+      "kind": "off",
+      "space": "none",
+      "value": "0x30",
+      "struct": "filedesc_table",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_netprobe.c",
+          "line": 38,
+          "symbol": "NP_FDT_FLAGS"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.fpu_mxcsr_off",
+      "kind": "off",
+      "space": "none",
+      "value": "0x18",
+      "struct": "fpu_mxcsr_off",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fpu.h",
+          "line": 54,
+          "symbol": "PS5_FPU_MXCSR_OFF"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.fpu_pcb_fcw",
+      "kind": "off",
+      "space": "none",
+      "value": "0x104",
+      "struct": "fpu_pcb_fcw",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fpu.h",
+          "line": 45,
+          "symbol": "PS5_FPU_PCB_FCW"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.fpu_pcb_save",
+      "kind": "off",
+      "space": "none",
+      "value": "0x1c0",
+      "struct": "fpu_pcb_save",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fpu.h",
+          "line": 46,
+          "symbol": "PS5_FPU_PCB_SAVE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.fpu_pcb_save_ptr",
+      "kind": "off",
+      "space": "none",
+      "value": "0x148",
+      "struct": "fpu_pcb_save_ptr",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fpu.h",
+          "line": 47,
+          "symbol": "PS5_FPU_PCB_SAVE_PTR"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.fpu_td_kstack_pg",
+      "kind": "off",
+      "space": "none",
+      "value": "0x478",
+      "struct": "fpu_td_kstack_pg",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fpu.h",
+          "line": 43,
+          "symbol": "PS5_FPU_TD_KSTACK_PG"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.host_pcb_rsp",
+      "kind": "off",
+      "space": "none",
+      "value": "0x28",
+      "struct": "host_pcb_rsp",
+      "consumers": [
+        {
+          "path": "core/host/host_thread.c",
+          "line": 269,
+          "symbol": "HOST_PCB_RSP"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.kevent.data",
+      "kind": "off",
+      "space": "none",
+      "value": "0x10",
+      "struct": "kevent",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 60,
+          "symbol": "data"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.kevent.fflags",
+      "kind": "off",
+      "space": "none",
+      "value": "0xc",
+      "struct": "kevent",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 60,
+          "symbol": "fflags"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.kevent.filter",
+      "kind": "off",
+      "space": "none",
+      "value": "0x8",
+      "struct": "kevent",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 59,
+          "symbol": "filter"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.kevent.flags",
+      "kind": "off",
+      "space": "none",
+      "value": "0xa",
+      "struct": "kevent",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 59,
+          "symbol": "flags"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.kevent.ident",
+      "kind": "off",
+      "space": "none",
+      "value": "0x0",
+      "struct": "kevent",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 51,
+          "symbol": "ident"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.kevent.udata",
+      "kind": "off",
+      "space": "none",
+      "value": "0x18",
+      "struct": "kevent",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 61,
+          "symbol": "udata"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.kqueue.lock_word",
+      "kind": "off",
+      "space": "none",
+      "value": "0x18",
+      "struct": "kqueue",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 42,
+          "symbol": "KQ_LOCK"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.kqueue.refcnt",
+      "kind": "off",
+      "space": "none",
+      "value": "0x20",
+      "struct": "kqueue",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 43,
+          "symbol": "KQ_REFCNT"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.kqueue.state",
+      "kind": "off",
+      "space": "none",
+      "value": "0xb0",
+      "struct": "kqueue",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 44,
+          "symbol": "KQ_STATE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.ldt_proc_ldt",
+      "kind": "off",
+      "space": "none",
+      "value": "0xb48",
+      "struct": "ldt_proc_ldt",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_ldt.h",
+          "line": 34,
+          "symbol": "PS5_LDT_PROC_LDT"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.lock_word_off",
+      "kind": "off",
+      "space": "none",
+      "value": "0x18",
+      "struct": "lock_word_off",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.c",
+          "line": 51,
+          "symbol": "LOCK_WORD_OFF"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.np_proc_p_fd",
+      "kind": "off",
+      "space": "none",
+      "value": "0x48",
+      "struct": "np_proc_p_fd",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_netprobe.c",
+          "line": 36,
+          "symbol": "NP_PROC_P_FD"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.pagerops.pgo_haspage",
+      "kind": "off",
+      "space": "none",
+      "value": "0x38",
+      "struct": "pagerops",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.c",
+          "line": 35,
+          "symbol": "PGO_HASPAGE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.pagerops.pgo_pageunswapped",
+      "kind": "off",
+      "space": "none",
+      "value": "0x40",
+      "struct": "pagerops",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.c",
+          "line": 36,
+          "symbol": "PGO_UNSWAPPED"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.pasid.bitmap",
+      "kind": "off",
+      "space": "none",
+      "value": "0x60948",
+      "struct": "pasid",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_epladder.c",
+          "line": 58,
+          "symbol": "EL_PASID_BITMAP"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.pasid.devflag",
+      "kind": "off",
+      "space": "none",
+      "value": "0x6084",
+      "struct": "pasid",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_epladder.c",
+          "line": 61,
+          "symbol": "EL_PASID_DEVFLAG"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.pasid.devlist",
+      "kind": "off",
+      "space": "none",
+      "value": "0xb8",
+      "struct": "pasid",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_epladder.c",
+          "line": 60,
+          "symbol": "EL_PASID_DEVLIST"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.pmap.resident_count",
+      "kind": "off",
+      "space": "none",
+      "value": "0x50",
+      "struct": "pmap",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_mm_selftest.c",
+          "line": 29,
+          "symbol": "PM_RES"
+        },
+        {
+          "path": "core/target/ps5/ps5_ram.c",
+          "line": 802,
+          "symbol": "resident_count"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.pmap_domain",
+      "kind": "off",
+      "space": "none",
+      "value": "0x280",
+      "struct": "pmap_domain",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ptpool.h",
+          "line": 64,
+          "symbol": "PS5_PMAP_DOMAIN"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.pmap_lock_word",
+      "kind": "off",
+      "space": "none",
+      "value": "0x18",
+      "struct": "pmap_lock_word",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_mm_adapt.h",
+          "line": 38,
+          "symbol": "PS5_PMAP_LOCK_WORD"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.pmap_pml4",
+      "kind": "off",
+      "space": "none",
+      "value": "0x20",
+      "struct": "pmap_pml4",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_mm_adapt.h",
+          "line": 39,
+          "symbol": "PS5_PMAP_PML4"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.proc.gate",
+      "kind": "off",
+      "space": "none",
+      "value": "0x589",
+      "struct": "proc",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_epladder.c",
+          "line": 46,
+          "symbol": "EL_PROC_GATE"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.proc.lock_word",
+      "kind": "off",
+      "space": "none",
+      "value": "0x148",
+      "struct": "proc",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 39,
+          "symbol": "PROC_MTX"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_signal.h",
+          "line": 30,
+          "symbol": "PS5_PROC_LOCK_WORD"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.proc.p3c0",
+      "kind": "off",
+      "space": "none",
+      "value": "0x3c0",
+      "struct": "proc",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_epladder.c",
+          "line": 48,
+          "symbol": "EL_PROC_P3C0"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.proc.p570",
+      "kind": "off",
+      "space": "none",
+      "value": "0x570",
+      "struct": "proc",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_epladder.c",
+          "line": 47,
+          "symbol": "EL_PROC_P570"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.proc.p_reaper",
+      "kind": "off",
+      "space": "none",
+      "value": "0x100",
+      "struct": "proc",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_proctest.c",
+          "line": 60,
+          "symbol": "p_reaper"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.proc.state",
+      "kind": "off",
+      "space": "none",
+      "value": "0xb8",
+      "struct": "proc",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_epladder.c",
+          "line": 49,
+          "symbol": "EL_PROC_STATE"
+        },
+        {
+          "path": "core/target/ps5/ps5_proctest.c",
+          "line": 63,
+          "symbol": "state"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.proc_info.type",
+      "kind": "off",
+      "space": "none",
+      "value": "0x60",
+      "struct": "proc_info",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_thread1.h",
+          "line": 31,
+          "symbol": "PS5_TH1_INFO_TYPE"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.proc_sysent",
+      "kind": "off",
+      "space": "none",
+      "value": "0xa00",
+      "struct": "proc_sysent",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_abi.h",
+          "line": 33,
+          "symbol": "PS5_PROC_SYSENT"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.protosw.flags",
+      "kind": "off",
+      "space": "none",
+      "value": "0x12",
+      "struct": "protosw",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_bridgenet.c",
+          "line": 37,
+          "symbol": "PROTO_FLAGS"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.pt_ext_domain",
+      "kind": "off",
+      "space": "none",
+      "value": "0x9",
+      "struct": "pt_ext_domain",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ptpool.h",
+          "line": 63,
+          "symbol": "PS5_PT_EXT_DOMAIN"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.pt_pool_count",
+      "kind": "off",
+      "space": "none",
+      "value": "0x50",
+      "struct": "pt_pool_count",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ptpool.h",
+          "line": 28,
+          "symbol": "PS5_PT_POOL_COUNT"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.pt_pool_enabled",
+      "kind": "off",
+      "space": "none",
+      "value": "0x60",
+      "struct": "pt_pool_enabled",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ptpool.h",
+          "line": 65,
+          "symbol": "PS5_PT_POOL_ENABLED"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.pt_pool_head",
+      "kind": "off",
+      "space": "none",
+      "value": "0x20",
+      "struct": "pt_pool_head",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ptpool.h",
+          "line": 25,
+          "symbol": "PS5_PT_POOL_HEAD"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.pt_pool_lock",
+      "kind": "off",
+      "space": "none",
+      "value": "0x18",
+      "struct": "pt_pool_lock",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ptpool.h",
+          "line": 24,
+          "symbol": "PS5_PT_POOL_LOCK"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.pt_pool_nodes",
+      "kind": "off",
+      "space": "none",
+      "value": "0x28",
+      "struct": "pt_pool_nodes",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ptpool.h",
+          "line": 26,
+          "symbol": "PS5_PT_POOL_NODES"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.pt_pool_nodes_b",
+      "kind": "off",
+      "space": "none",
+      "value": "0x30",
+      "struct": "pt_pool_nodes_b",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ptpool.h",
+          "line": 27,
+          "symbol": "PS5_PT_POOL_NODES_B"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.pt_pool_pa",
+      "kind": "off",
+      "space": "none",
+      "value": "0x40",
+      "struct": "pt_pool_pa",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ptpool.h",
+          "line": 68,
+          "symbol": "PS5_PT_POOL_PA"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.pt_pool_quota",
+      "kind": "off",
+      "space": "none",
+      "value": "0x58",
+      "struct": "pt_pool_quota",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ptpool.h",
+          "line": 66,
+          "symbol": "PS5_PT_POOL_QUOTA"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.pt_pool_reserved",
+      "kind": "off",
+      "space": "none",
+      "value": "0x5c",
+      "struct": "pt_pool_reserved",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ptpool.h",
+          "line": 67,
+          "symbol": "PS5_PT_POOL_RESERVED"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.ptpool_node.domain",
+      "kind": "off",
+      "space": "none",
+      "value": "0x2d",
+      "struct": "ptpool_node",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ptpool.c",
+          "line": 500,
+          "symbol": "domain"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.req_domain10",
+      "kind": "off",
+      "space": "none",
+      "value": "0x10",
+      "struct": "req_domain10",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_adapt.h",
+          "line": 29,
+          "symbol": "PS5_REQ_DOMAIN10"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.sb_rcv_off",
+      "kind": "off",
+      "space": "none",
+      "value": "0x88",
+      "struct": "sb_rcv_off",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 56,
+          "symbol": "SB_RCV_OFF"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.sb_snd_off",
+      "kind": "off",
+      "space": "none",
+      "value": "0x1d0",
+      "struct": "sb_snd_off",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 57,
+          "symbol": "SB_SND_OFF"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.shmfd.kmappings",
+      "kind": "off",
+      "space": "none",
+      "value": "0x20",
+      "struct": "shmfd",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.c",
+          "line": 29,
+          "symbol": "SHMFD_KMAP"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.shmfd.object",
+      "kind": "off",
+      "space": "none",
+      "value": "0x8",
+      "struct": "shmfd",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.c",
+          "line": 28,
+          "symbol": "SHMFD_OBJECT"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.shmfd.size",
+      "kind": "off",
+      "space": "none",
+      "value": "0x0",
+      "struct": "shmfd",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 34,
+          "symbol": "SHMFD_SIZE"
+        },
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.c",
+          "line": 27,
+          "symbol": "SHMFD_SIZE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.sigacts.caught",
+      "kind": "off",
+      "space": "none",
+      "value": "0xc60",
+      "struct": "sigacts",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_epladder.c",
+          "line": 54,
+          "symbol": "EL_SIGACTS_CAUGHT"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.sockbuf.flags",
+      "kind": "off",
+      "space": "none",
+      "value": "0xf0",
+      "struct": "sockbuf",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 59,
+          "symbol": "SB_FLAGS"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.sockbuf.lock_word",
+      "kind": "off",
+      "space": "none",
+      "value": "0x68",
+      "struct": "sockbuf",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 58,
+          "symbol": "SB_LOCK"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.sockbuf.upcall_arg",
+      "kind": "off",
+      "space": "none",
+      "value": "0x110",
+      "struct": "sockbuf",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 61,
+          "symbol": "SB_UPCALL_AR"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.sockbuf.upcall_fn",
+      "kind": "off",
+      "space": "none",
+      "value": "0x108",
+      "struct": "sockbuf",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 60,
+          "symbol": "SB_UPCALL_FN"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.socket.flags10",
+      "kind": "off",
+      "space": "none",
+      "value": "0x10",
+      "struct": "socket",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 42,
+          "symbol": "SO_FLAGS10"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.socket.flags12",
+      "kind": "off",
+      "space": "none",
+      "value": "0x12",
+      "struct": "socket",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 43,
+          "symbol": "SO_FLAGS12"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.socket.so_options",
+      "kind": "off",
+      "space": "none",
+      "value": "0x8",
+      "struct": "socket",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 41,
+          "symbol": "SO_OPTIONS"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.socket.so_pcb",
+      "kind": "off",
+      "space": "none",
+      "value": "0x18",
+      "struct": "socket",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_bridgenet.c",
+          "line": 35,
+          "symbol": "SO_PCB"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.socket.so_proto",
+      "kind": "off",
+      "space": "none",
+      "value": "0x28",
+      "struct": "socket",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_bridgenet.c",
+          "line": 36,
+          "symbol": "SO_PROTO"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.sockopt.dir",
+      "kind": "off",
+      "space": "none",
+      "value": "0x0",
+      "struct": "sockopt",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 68,
+          "symbol": "dir"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.sockopt.level",
+      "kind": "off",
+      "space": "none",
+      "value": "0x4",
+      "struct": "sockopt",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 69,
+          "symbol": "level"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.sockopt.name",
+      "kind": "off",
+      "space": "none",
+      "value": "0x8",
+      "struct": "sockopt",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 70,
+          "symbol": "name"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.sockopt.td",
+      "kind": "off",
+      "space": "none",
+      "value": "0x20",
+      "struct": "sockopt",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 78,
+          "symbol": "td"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.sockopt.val",
+      "kind": "off",
+      "space": "none",
+      "value": "0x10",
+      "struct": "sockopt",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 77,
+          "symbol": "val"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.sockopt.valsize",
+      "kind": "off",
+      "space": "none",
+      "value": "0x18",
+      "struct": "sockopt",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 77,
+          "symbol": "valsize"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.t2_p_lock",
+      "kind": "off",
+      "space": "none",
+      "value": "0x148",
+      "struct": "t2_p_lock",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_thread2.h",
+          "line": 48,
+          "symbol": "PS5_T2_P_LOCK"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.td_base_pri",
+      "kind": "off",
+      "space": "none",
+      "value": "0x3c2",
+      "struct": "td_base_pri",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.h",
+          "line": 11,
+          "symbol": "PS5_TD_BASE_PRI"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.td_base_user_pri",
+      "kind": "off",
+      "space": "none",
+      "value": "0x3ca",
+      "struct": "td_base_user_pri",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.h",
+          "line": 18,
+          "symbol": "PS5_TD_BASE_USER_PRI"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.td_bound",
+      "kind": "off",
+      "space": "none",
+      "value": "0x600",
+      "struct": "td_bound",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_cpu.inc",
+          "line": 24,
+          "symbol": "PS5_TD_BOUND"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.td_cpumode_class",
+      "kind": "off",
+      "space": "none",
+      "value": "0x384",
+      "struct": "td_cpumode_class",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_cpu.inc",
+          "line": 30,
+          "symbol": "PS5_TD_CPUMODE_CLASS"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.td_cpumode_flags",
+      "kind": "off",
+      "space": "none",
+      "value": "0xee",
+      "struct": "td_cpumode_flags",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_cpu.inc",
+          "line": 31,
+          "symbol": "PS5_TD_CPUMODE_FLAGS"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.td_cpumode_ovr0",
+      "kind": "off",
+      "space": "none",
+      "value": "0x10a",
+      "struct": "td_cpumode_ovr0",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_cpu.inc",
+          "line": 32,
+          "symbol": "PS5_TD_CPUMODE_OVR0"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.td_cpuset",
+      "kind": "off",
+      "space": "none",
+      "value": "0x60",
+      "struct": "td_cpuset",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_cpu.inc",
+          "line": 19,
+          "symbol": "PS5_TD_CPUSET"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.td_flag5a8",
+      "kind": "off",
+      "space": "none",
+      "value": "0x5a8",
+      "struct": "td_flag5a8",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.h",
+          "line": 23,
+          "symbol": "PS5_TD_FLAG5A8"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.td_flags",
+      "kind": "off",
+      "space": "none",
+      "value": "0xe4",
+      "struct": "td_flags",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.h",
+          "line": 25,
+          "symbol": "PS5_TD_FLAGS"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.td_plist_next",
+      "kind": "off",
+      "space": "none",
+      "value": "0x10",
+      "struct": "td_plist_next",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.h",
+          "line": 14,
+          "symbol": "PS5_TD_PLIST_NEXT"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.td_pri_class",
+      "kind": "off",
+      "space": "none",
+      "value": "0x3c6",
+      "struct": "td_pri_class",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.h",
+          "line": 13,
+          "symbol": "PS5_TD_PRI_CLASS"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.td_priority",
+      "kind": "off",
+      "space": "none",
+      "value": "0x3c4",
+      "struct": "td_priority",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.h",
+          "line": 12,
+          "symbol": "PS5_TD_PRIORITY"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.td_retval1",
+      "kind": "off",
+      "space": "none",
+      "value": "0x410",
+      "struct": "td_retval1",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_abi.h",
+          "line": 32,
+          "symbol": "PS5_TD_RETVAL1"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.td_saved_cpuset",
+      "kind": "off",
+      "space": "none",
+      "value": "0x608",
+      "struct": "td_saved_cpuset",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_cpu.inc",
+          "line": 25,
+          "symbol": "PS5_TD_SAVED_CPUSET"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.td_user_pri",
+      "kind": "off",
+      "space": "none",
+      "value": "0x3c8",
+      "struct": "td_user_pri",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.h",
+          "line": 20,
+          "symbol": "PS5_TD_USER_PRI"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.th1_proc_info",
+      "kind": "off",
+      "space": "none",
+      "value": "0x578",
+      "struct": "th1_proc_info",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_thread1.h",
+          "line": 30,
+          "symbol": "PS5_TH1_PROC_INFO"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.th1_proc_numthreads",
+      "kind": "off",
+      "space": "none",
+      "value": "0xb40",
+      "struct": "th1_proc_numthreads",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_thread1.h",
+          "line": 28,
+          "symbol": "PS5_TH1_PROC_NUMTHREADS"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.th1_proc_uidcharge",
+      "kind": "off",
+      "space": "none",
+      "value": "0x5c4",
+      "struct": "th1_proc_uidcharge",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_thread1.h",
+          "line": 29,
+          "symbol": "PS5_TH1_PROC_UIDCHARGE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.thread.frame_below_pcb",
+      "kind": "off",
+      "space": "none",
+      "value": "0x110",
+      "struct": "thread",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_thread2.h",
+          "line": 51,
+          "symbol": "PS5_T2_FRAME_BELOW_PCB"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.thread.td_copy_gate_a",
+      "kind": "off",
+      "space": "none",
+      "value": "0x13c",
+      "struct": "thread",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_adapt.c",
+          "line": 153,
+          "symbol": "td_copy_gate_a"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.thread.td_copy_gate_b",
+      "kind": "off",
+      "space": "none",
+      "value": "0x138",
+      "struct": "thread",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_adapt.c",
+          "line": 153,
+          "symbol": "td_copy_gate_b"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.thread.td_pending_interrupt",
+      "kind": "off",
+      "space": "none",
+      "value": "0x47c",
+      "struct": "thread",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_adapt.c",
+          "line": 152,
+          "symbol": "td_pending_interrupt"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.thread.td_pending_trap",
+      "kind": "off",
+      "space": "none",
+      "value": "0x480",
+      "struct": "thread",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_adapt.c",
+          "line": 152,
+          "symbol": "td_pending_trap"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.ucred.cr_authid",
+      "kind": "off",
+      "space": "none",
+      "value": "0x58",
+      "struct": "ucred",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_blkprobe.c",
+          "line": 72,
+          "symbol": "cr_authid"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.vm_domain.valid",
+      "kind": "off",
+      "space": "none",
+      "value": "0x8b4",
+      "struct": "vm_domain",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ram.c",
+          "line": 46,
+          "symbol": "DOMAIN_VALID"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.vm_domain_record.end",
+      "kind": "off",
+      "space": "none",
+      "value": "0x8",
+      "struct": "vm_domain_record",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ram.c",
+          "line": 188,
+          "symbol": "end"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.vm_object.lock_word",
+      "kind": "off",
+      "space": "none",
+      "value": "0x18",
+      "struct": "vm_object",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.c",
+          "line": 32,
+          "symbol": "OBJ_LOCK"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.vm_object.type",
+      "kind": "off",
+      "space": "none",
+      "value": "0x9d",
+      "struct": "vm_object",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.c",
+          "line": 33,
+          "symbol": "OBJ_TYPE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.vm_page.busy",
+      "kind": "off",
+      "space": "none",
+      "value": "0x5c",
+      "struct": "vm_page",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.c",
+          "line": 41,
+          "symbol": "PG_BUSY"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.vm_page.dirty",
+      "kind": "off",
+      "space": "none",
+      "value": "0x70",
+      "struct": "vm_page",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.c",
+          "line": 43,
+          "symbol": "PG_DIRTY"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.vm_page.domain",
+      "kind": "off",
+      "space": "none",
+      "value": "0x6b",
+      "struct": "vm_page",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_adapt.c",
+          "line": 190,
+          "symbol": "domain"
+        },
+        {
+          "path": "core/target/ps5/ps5_adapt.c",
+          "line": 202,
+          "symbol": "domain"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.vm_page.flags",
+      "kind": "off",
+      "space": "none",
+      "value": "0x62",
+      "struct": "vm_page",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_adapt.h",
+          "line": 23,
+          "symbol": "PS5_DESC_FLAGS"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.vm_page.valid",
+      "kind": "off",
+      "space": "none",
+      "value": "0x6c",
+      "struct": "vm_page",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.c",
+          "line": 42,
+          "symbol": "PG_VALID"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.vmspace.max",
+      "kind": "off",
+      "space": "none",
+      "value": "0x28",
+      "struct": "vmspace",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_epladder.c",
+          "line": 52,
+          "symbol": "EL_VM_MAX"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.vmspace.min",
+      "kind": "off",
+      "space": "none",
+      "value": "0x20",
+      "struct": "vmspace",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_epladder.c",
+          "line": 51,
+          "symbol": "EL_VM_MIN"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.vmspace.refcnt",
+      "kind": "off",
+      "space": "none",
+      "value": "0x2e0",
+      "struct": "vmspace",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_epladder.c",
+          "line": 53,
+          "symbol": "EL_VM_REFCNT"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.size.cmsghdr_header",
+      "kind": "size",
+      "space": "none",
+      "value": "0xc",
+      "struct": "cmsghdr",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_netprobe.c",
+          "line": 509,
+          "symbol": "cmsghdr_header"
+        },
+        {
+          "path": "core/target/ps5/ps5_netprobe.c",
+          "line": 516,
+          "symbol": "cmsghdr_header"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.size.cmsghdr_rights",
+      "kind": "size",
+      "space": "none",
+      "value": "0x14",
+      "struct": "cmsghdr",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_netprobe.c",
+          "line": 477,
+          "symbol": "cmsghdr_rights"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.size.cmsghdr_rights_space",
+      "kind": "size",
+      "space": "none",
+      "value": "0x18",
+      "struct": "cmsghdr",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_netprobe.c",
+          "line": 478,
+          "symbol": "cmsghdr_rights_space"
+        },
+        {
+          "path": "core/target/ps5/ps5_netprobe.c",
+          "line": 486,
+          "symbol": "cmsghdr_rights_space"
+        },
+        {
+          "path": "core/target/ps5/ps5_netprobe.c",
+          "line": 491,
+          "symbol": "cmsghdr_rights_space"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.size.dmem_unit_stride",
+      "kind": "size",
+      "space": "none",
+      "value": "0x138",
+      "struct": "dmem_unit_stride",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_abi.h",
+          "line": 62,
+          "symbol": "PS5_DMEM_UNIT_STRIDE"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.size.domain_recsz",
+      "kind": "size",
+      "space": "none",
+      "value": "0x28",
+      "struct": "domain_recsz",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ram.c",
+          "line": 49,
+          "symbol": "DOMAIN_RECSZ"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.size.domain_stride",
+      "kind": "size",
+      "space": "none",
+      "value": "0x8c0",
+      "struct": "domain_stride",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ram.c",
+          "line": 45,
+          "symbol": "DOMAIN_STRIDE"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.size.fpu_hdr_size",
+      "kind": "size",
+      "space": "none",
+      "value": "0x40",
+      "struct": "fpu_hdr_size",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fpu.h",
+          "line": 55,
+          "symbol": "PS5_FPU_HDR_SIZE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.size.fpu_legacy_size",
+      "kind": "size",
+      "space": "none",
+      "value": "0x200",
+      "struct": "fpu_legacy_size",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fpu.h",
+          "line": 53,
+          "symbol": "PS5_FPU_LEGACY_SIZE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.size.group",
+      "kind": "size",
+      "space": "none",
+      "value": "0x4000",
+      "struct": "group",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_adapt.h",
+          "line": 25,
+          "symbol": "PS5_GROUP"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.size.group_bytes",
+      "kind": "size",
+      "space": "none",
+      "value": "0x4000",
+      "struct": "group_bytes",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_mm_adapt.h",
+          "line": 40,
+          "symbol": "PS5_GROUP_BYTES"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.size.kevent",
+      "kind": "size",
+      "space": "none",
+      "value": "0x20",
+      "struct": "kevent",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmkq.c",
+          "line": 58,
+          "symbol": "size"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.size.np_fdt_stride",
+      "kind": "size",
+      "space": "none",
+      "value": "0x30",
+      "struct": "np_fdt_stride",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_netprobe.c",
+          "line": 37,
+          "symbol": "NP_FDT_STRIDE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.size.pt_node_bytes",
+      "kind": "size",
+      "space": "none",
+      "value": "0x30",
+      "struct": "pt_node_bytes",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ptpool.h",
+          "line": 29,
+          "symbol": "PS5_PT_NODE_BYTES"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.size.pt_pool_stride",
+      "kind": "size",
+      "space": "none",
+      "value": "0x68",
+      "struct": "pt_pool_stride",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ptpool.h",
+          "line": 23,
+          "symbol": "PS5_PT_POOL_STRIDE"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.size.sig_page",
+      "kind": "size",
+      "space": "none",
+      "value": "0x4000",
+      "struct": "sig_page",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_signal.h",
+          "line": 29,
+          "symbol": "PS5_SIG_PAGE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.size.slot_bytes",
+      "kind": "size",
+      "space": "none",
+      "value": "0x1000",
+      "struct": "slot_bytes",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_mm_adapt.h",
+          "line": 41,
+          "symbol": "PS5_SLOT_BYTES"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.size.sockopt",
+      "kind": "size",
+      "space": "none",
+      "value": "0x28",
+      "struct": "sockopt",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 76,
+          "symbol": "size"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.size.t2_page_shift",
+      "kind": "size",
+      "space": "none",
+      "value": "0xe",
+      "struct": "t2_page_shift",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_thread2.h",
+          "line": 52,
+          "symbol": "PS5_T2_PAGE_SHIFT"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.size.t2_pcb_size",
+      "kind": "size",
+      "space": "none",
+      "value": "0x1c0",
+      "struct": "t2_pcb_size",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_thread2.h",
+          "line": 50,
+          "symbol": "PS5_T2_PCB_SIZE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.size.t2_td_kstack_pages",
+      "kind": "size",
+      "space": "none",
+      "value": "0x478",
+      "struct": "t2_td_kstack_pages",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_thread2.h",
+          "line": 45,
+          "symbol": "PS5_T2_TD_KSTACK_PAGES"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.size.vm_group_bytes",
+      "kind": "size",
+      "space": "none",
+      "value": "0x4000",
+      "struct": "vm_group_bytes",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_wait.h",
+          "line": 41,
+          "symbol": "PS5_VM_GROUP_BYTES"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "symbol.pa_lock",
+      "kind": "data",
+      "space": "data",
+      "value": "0x3bdc640",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.h",
+          "line": 49,
+          "symbol": "PS5_SHMMAP_DATA_PAGE_LOCKS"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "",
+      "aliases": [
+        "ps5.data.shmmap_data_page_locks"
+      ]
+    }
+  ]
+}

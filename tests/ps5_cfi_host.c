@@ -1,7 +1,10 @@
 #include "ps5_cfi_fake.h"
+#include "ps5_fw_golden.h"
 
 int main(void) {
     unsigned id, i;
+    assert(ps5_fw_bind_golden() == 0);
+    ps5_cfi_bind_specs();
     build();
     ps5_cfi_set_env(&env);
     assert(ps5_cfi_routed() == 0 && ps5_cfi_thunk(PS5_ROUTE_SYSCALL) == 0);

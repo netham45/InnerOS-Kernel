@@ -11,7 +11,7 @@ struct vmem;
 struct proc;
 struct vmspace;
 struct ucred;
-#define PS5_VM_PAGE_SIZE 0x4000u
+#define PS5_VM_PAGE_SIZE ps5_iface_value(PS5_FW_PS5_CONST_VM_PAGE_SIZE)
 
 static int ps5_vm_object(uintptr_t p)
 {
@@ -25,9 +25,9 @@ static int ps5_vm_bases(const uint64_t uap[6])
 {
     return uap != NULL && ps5_vm_object((uintptr_t)uap[1]) &&
         ps5_vm_object((uintptr_t)uap[3]) &&
-        (uap[1] & 0xfff) == 0 && (uap[3] & 0xfff) == 0 &&
-        uap[1] <= UINT64_MAX - 0xcc0000 &&
-        uap[3] <= UINT64_MAX - 0x3c8c000;
+        (uap[3] & 0xfff) == 0 && (uap[3] & 0xfff) == 0 &&
+        uap[1] <= UINT64_MAX - ps5_iface_value(PS5_FW_PS5_CONST_KERNEL_TEXT_BYTES) &&
+        uap[3] <= UINT64_MAX - ps5_iface_value(PS5_FW_PS5_CONST_KERNEL_IMAGE_BYTES);
 }
 
 /* Byte verification is independently runnable on a real host allocation.
@@ -99,7 +99,7 @@ static int ps5_vm_pte_group(const volatile uint64_t *pte, uint64_t pa, int prese
         const uint64_t entry = pte[n];
         if (present)
             valid &= (entry & 3) == (present == 1 ? 3u : 1u) &&
-                (entry & 0x000ffffffffff000ULL) == pa + n * 0x1000u;
+                (entry & ps5_iface_value(PS5_FW_PS5_CONST_PFN_MASK)) == pa + n * 0x1000u;
         else
             valid &= (entry & 1) == 0;
     }
@@ -113,7 +113,7 @@ static volatile uint64_t *ps5_vm_pte_address(uint64_t va, uint32_t slot)
     /* Exact helpers.PTE_FOR_VA expression; one 16-KiB owner gives four PTEs. */
     return (volatile uint64_t *)(uintptr_t)(
         (0xffff800000000000ULL | ((uint64_t)slot << 39) |
-         ((va >> 9) & 0x7fffffffe0ULL)) + (((va >> 12) & 3) * 8));
+         ((va >> 9) & ps5_iface_value(PS5_FW_PS5_CONST_PTE_FOR_VA_MASK))) + (((va >> 12) & 3) * 8));
 }
 
 static int ps5_vm_confirm_removed(const struct ps5_vm_api *api,
@@ -276,7 +276,7 @@ static uint64_t ps5_vm_owned_page_fixture(const uint64_t uap[6],
         kernel_map = (struct pmap *)(uintptr_t)(uap[3] +
             PS5_BINDING_HELPERS_KERNEL_PMAP_DATA_OFFSET);
         api.zero(page);
-        if (iface_check(&checks, api.enter(kernel_map, va, page, 3, 0x203, 0) == 0,
+        if (iface_check(&checks, api.enter(kernel_map, va, page, 3, ps5_iface_value(PS5_FW_PS5_CONST_PMAP_ENTER_FLAGS), 0) == 0,
                          "pmap_enter must map one owned target page")) {
             if (iface_check(&checks, ps5_vm_pte_group(pte, pa, 1),
                              "pmap_enter must install four writable owned PTEs")) {
@@ -362,7 +362,7 @@ static uint64_t ps5_vm_page_fields(const uint64_t uap[6],
     uint16_t zero_flag)
 {
     return ps5_vm_owned_page_fixture(uap, physical_offset, wire_offset,
-        flags_offset, zero_flag, 0, PS5_VM_PAGE_SIZE, 0x260);
+        flags_offset, zero_flag, 0, PS5_VM_PAGE_SIZE, ps5_iface_value(PS5_FW_PS5_CONST_VM_ALLOC_FLAGS));
 }
 
 /* Target operand values are independently decoded from the 10.60 allocator
@@ -373,8 +373,10 @@ static inline int ps5_vm_operands_valid(struct iface_checks *checks,
     size_t page_size, uint16_t zero_flag, int alloc_zero, int alloc_wired)
 {
     return iface_check(checks,
-        page_size == PS5_VM_PAGE_SIZE && zero_flag == 0x8 &&
-        alloc_zero == 0x40 && alloc_wired == 0x20,
+        page_size == PS5_VM_PAGE_SIZE &&
+        zero_flag == ps5_iface_value(PS5_FW_LOADER_PG_ZERO) &&
+        (uint64_t)alloc_zero == ps5_iface_value(PS5_FW_PS5_CONST_VM_ALLOC_ZERO) &&
+        (uint64_t)alloc_wired == ps5_iface_value(PS5_FW_PS5_CONST_VM_ALLOC_WIRED),
         "page size and zero/wire operands must match independent target allocator ABI");
 }
 
@@ -389,7 +391,8 @@ static inline uint64_t ps5_vm_page_operands(const uint64_t uap[6],
         PS5_BINDING_KABI_OFFSET_VM_PAGE_PHYS_ADDR_FIELD_OFFSET,
         PS5_BINDING_LOADER_VM_PAGE_WIRED_FIELD_OFFSET,
         PS5_BINDING_HELPERS_VM_PAGE_ALLOCATOR_ZERO_FLAGS_FIELD_FIELD_OFFSET,
-        zero_flag, 0, page_size, 0x200 | alloc_zero | alloc_wired);
+        zero_flag, 0, page_size,
+        ps5_iface_value(PS5_FW_PS5_CONST_VM_ALLOC_NOBUSY) | alloc_zero | alloc_wired);
 }
 
 /* Stable two-input API used by the sync and original VM families. */
@@ -457,7 +460,7 @@ ps5_iface_function_vm(unsigned index, void *td, const uint64_t uap[6])
         return ps5_vm_owned_page_fixture(uap,
             PS5_BINDING_KABI_OFFSET_VM_PAGE_PHYS_ADDR_FIELD_OFFSET,
             PS5_BINDING_LOADER_VM_PAGE_WIRED_FIELD_OFFSET, 0, 0, 1,
-            PS5_VM_PAGE_SIZE, 0x260);
+            PS5_VM_PAGE_SIZE, ps5_iface_value(PS5_FW_PS5_CONST_VM_ALLOC_FLAGS));
     case PS5_CASE_KIMPORTS_PHYS_TO_VM_PAGE_INDEX:
     case PS5_CASE_LOADER_PHYS_TO_VM_PAGE_INDEX:
     case PS5_CASE_KIMPORTS_PMAP_QENTER_INDEX:

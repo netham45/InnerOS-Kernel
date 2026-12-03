@@ -54,7 +54,7 @@ ps5_misc_file(unsigned operation, uintptr_t subject, void *td, const uint64_t ua
     int fd = -1, duplicate = -1, error;
     if (!iface_check(&checks, ps5_io_context(td, uap), "valid owned file context"))
         return result_from_checks(checks);
-    error = ps5_io_open(td, uap, "/dev/null", 2 | 4 | 0x100000);
+    error = ps5_io_open(td, uap, "/dev/null", 2 | 4 | ps5_iface_value(PS5_FW_PS5_CONST_OPENAT_KERNEL_FLAGS));
     if (!ps5_io_errno(&checks, error, 0, "open owned native null descriptor"))
         goto out;
     fd = (int)*(const uint64_t *)((const uint8_t *)td + PS5_BINDING_INLINE_STRUCT_THREAD_TD_URETOFF_FIELD_OFFSET);
@@ -71,7 +71,7 @@ ps5_misc_file(unsigned operation, uintptr_t subject, void *td, const uint64_t ua
             *(const uint32_t *)((const uint8_t *)held + PS5_BINDING_HELPERS_FILE_F_COUNT_FIELD_OFFSET) >= 2,
             "owned installed file retains both descriptor and lookup references");
         error = ((int (*)(struct thread *, struct file *, int *, int,
-            struct filecaps *))subject)(td, held, &duplicate, 0x100000, NULL);
+            struct filecaps *))subject)(td, held, &duplicate, ps5_iface_value(PS5_FW_PS5_CONST_OPENAT_KERNEL_FLAGS), NULL);
         if (!ps5_io_errno(&checks, error, 0, "install duplicate owned descriptor"))
             goto out;
         error = ps5_io_get(td, uap, duplicate, &again);
@@ -204,7 +204,7 @@ ps5_misc_wait6(void *td, uintptr_t subject)
         "real invoking thread required for bounded no-child wait"))
         return result_from_checks(checks);
     {
-        int error = wait6(td, 0 /* P_PID; idtype 1 is P_PPID, unsupported by wait6 */, INT32_MAX, &status, 0x11 /* WNOHANG|WEXITED: wait6 rejects options without WEXITED/WUNTRACED/WCONTINUED/WTRAPPED */, NULL, NULL);
+        int error = wait6(td, 0 /* P_PID; idtype 1 is P_PPID, unsupported by wait6 */, INT32_MAX, &status, ps5_iface_value(PS5_FW_PS5_CONST_WAIT6_NOHANG_WEXITED) /* WNOHANG|WEXITED: wait6 rejects options without WEXITED/WUNTRACED/WCONTINUED/WTRAPPED */, NULL, NULL);
         if (!iface_check(&checks, error == 10 && status == 0x6ac54217,
             "nonexistent child reports ECHILD without altering output"))
             iface_observe(td, ((uint64_t)(uint32_t)status << 16) | (uint64_t)(error & 0xffff)); /* errno | status << 16 */
@@ -223,7 +223,10 @@ ps5_misc_fpugetregs(void *td, uintptr_t subject)
     {
         int error = get(td);
         /* fpugetregs returns the FPU ownership state (_MC_FPOWNED_NONE/FPU/PCB = 0x20000/0x20001/0x20002); observed 0x20001 on 10.60 */
-        if (!iface_check(&checks, error >= 0x20000 && error <= 0x20002, "native FPU query reports a valid ownership state on invoking thread"))
+        if (!iface_check(&checks, error >= 0 &&
+            (uint64_t)error >= ps5_iface_value(PS5_FW_PS5_CONST_FPU_OWNED_NONE) &&
+            (uint64_t)error <= ps5_iface_value(PS5_FW_PS5_CONST_FPU_OWNED_PCB),
+            "native FPU query reports a valid ownership state on invoking thread"))
             iface_observe(td, (uint64_t)(uint32_t)error);
     }
     return result_from_checks(checks);
@@ -238,12 +241,12 @@ ps5_misc_rights_state(cap_rights_t *result, cap_rights_t *value, int guards)
     /* Native CAP_RIGHTS_VERSION=0, CAP_READ/WRITE bits and valid index tags.
      * Target producer/consumer proof: ps5_target_caps_evidence.json:15-18. */
     IFACE_SHARED_RIGHTS_INIT(&checks, result == value &&
-        value->cr_rights[0] == 0x0200000000000003ULL &&
-        value->cr_rights[1] == 0x0400000000000000ULL && guards);
+        value->cr_rights[0] == ps5_iface_value(PS5_FW_PS5_CONST_CAP_READ_WRITE) &&
+        value->cr_rights[1] == ps5_iface_value(PS5_FW_PS5_CONST_CAP_INDEX_TAG) && guards);
     value->cr_rights[0] &= ~2ULL;
     IFACE_SHARED_RIGHTS_MUTATE(&checks,
-        value->cr_rights[0] == 0x0200000000000001ULL &&
-        value->cr_rights[1] == 0x0400000000000000ULL && guards);
+        value->cr_rights[0] == ps5_iface_value(PS5_FW_PS5_CONST_CAP_READ) &&
+        value->cr_rights[1] == ps5_iface_value(PS5_FW_PS5_CONST_CAP_INDEX_TAG) && guards);
     return result_from_checks(checks);
 }
 
@@ -258,7 +261,7 @@ ps5_misc_rights(uintptr_t target)
     cap_rights_t *(*initialize)(int, cap_rights_t *, ...) =
         (cap_rights_t *(*)(int, cap_rights_t *, ...))target;
     cap_rights_t *result = initialize(0, &owned.value,
-        0x0200000000000001ULL, 0x0200000000000002ULL, 0ULL);
+        ps5_iface_value(PS5_FW_PS5_CONST_CAP_READ), ps5_iface_value(PS5_FW_PS5_CONST_CAP_WRITE), 0ULL);
     return ps5_misc_rights_state(result, &owned.value,
         owned.before == 0x91b6d4a23c7850efULL &&
         owned.after == 0x91b6d4a23c7850efULL);
@@ -339,27 +342,6 @@ struct ps5_misc_clone_owner {
     uint32_t index, kind, in_flight, failed;
     struct ps5_cfi_route route;      /* CFI-valid thunk the kernel calls instead of the module handler */
 };
-_Static_assert(PS5_BINDING_HELPERS_PRIVATE_VECTOR_CALLBACK_OWNER_FIELD_OFFSET ==
-               IFACE_CLONE_OWNER_OFFSET &&
-               PS5_BINDING_HELPERS_IFACE_CLONE_OWNER_MAGIC_OFFSET_FIELD_OFFSET ==
-               IFACE_CLONE_EXTENSION_OFFSET &&
-               PS5_BINDING_HELPERS_IFACE_CLONE_OWNER_MAGIC_VALUE ==
-               IFACE_CLONE_EXTENSION_MAGIC &&
-               PS5_BINDING_HELPERS_PRIVATE_VECTOR_CALLBACK_ACTIVE_FIELD_OFFSET ==
-               IFACE_CLONE_ACTIVE_OFFSET &&
-               PS5_BINDING_HELPERS_PRIVATE_VECTOR_ORIGINAL_SYSCALL_FIELD_OFFSET ==
-               IFACE_CLONE_SYSCALL_ORIGINAL_OFFSET &&
-               PS5_BINDING_HELPERS_PRIVATE_VECTOR_ORIGINAL_FETCH_FIELD_OFFSET ==
-               IFACE_CLONE_FETCH_ORIGINAL_OFFSET &&
-               PS5_BINDING_HELPERS_PRIVATE_VECTOR_ORIGINAL_SET_FIELD_OFFSET ==
-               IFACE_CLONE_SET_ORIGINAL_OFFSET &&
-               PS5_BINDING_HELPERS_PRIVATE_VECTOR_ORIGINAL_TRAP_FIELD_OFFSET ==
-               IFACE_CLONE_TRAP_ORIGINAL_OFFSET,
-               "typed private clone owner extension agrees with runtime ABI");
-_Static_assert((PS5_BINDING_HELPERS_SYSENTVEC_STOCK_677_DATA_OFFSET & 0xfff) &&
-               (PS5_BINDING_HELPERS_SYSENTVEC_STOCK_734_DATA_OFFSET & 0xfff) &&
-               (PS5_BINDING_HELPERS_SYSENTVEC_STOCK_734_ALT_DATA_OFFSET & 0xfff),
-               "all independently bound native stock vectors lack clone alignment");
 static inline struct iface_clone_extension_v1 *
 ps5_misc_clone_extension(uintptr_t vector)
 {
@@ -368,9 +350,9 @@ ps5_misc_clone_extension(uintptr_t vector)
 }
 /* Only the loader's page-aligned PRIVATE clone has a mode extension. The
  * independently bound stock vectors are unaligned; never inspect their
- * memory beyond the native 0x200-byte vector. After a successful owned
- * trigger returns/joins and active drains, no pre-fetched handler remains
- * when the loader restores a stock vector. Timeout retains the clone. */
+ * memory beyond the table-derived native vector size. After a successful
+ * owned trigger returns/joins and active drains, no pre-fetched handler
+ * remains when the loader restores a stock vector. Timeout retains the clone. */
 static uintptr_t
 ps5_misc_clone_vector(struct thread *td)
 {
@@ -558,7 +540,7 @@ ps5_misc_clone_callback(unsigned kind, unsigned field, void *td,
     struct iface_runtime_witness_v1 witness;
     struct iface_runtime_callback_v2 exchange;
     struct ps5_misc_clone_owner *state;
-    uintptr_t process, vector, table, slot, module_handler;
+    uintptr_t process, vector, table, slot = 0, module_handler;
     if (!iface_check(&checks,
         ps5_iface_load_callback_exchange(uap, &witness, &exchange),
         "typed copyin of owned private-vector callback exchange"))
@@ -606,7 +588,7 @@ ps5_misc_clone_callback(unsigned kind, unsigned field, void *td,
                 __ATOMIC_ACQUIRE),
             "ARM follows only a drained private hook"))
             return result_from_checks(checks);
-        state = ps5_iface_callback_alloc(uap[1], uap[3], sizeof(*state));
+        state = ps5_iface_callback_alloc(uap[3], uap[3], sizeof(*state));
         if (!iface_check(&checks, kernel_object((uintptr_t)state),
             "persistent private clone callback owner allocated"))
             return result_from_checks(checks);
@@ -623,7 +605,7 @@ ps5_misc_clone_callback(unsigned kind, unsigned field, void *td,
             (state->original && (state->original >> 48) == 0xffff &&
              state->original != module_handler),
             "private clone preserves native callback or absent trap hook")) {
-            ps5_iface_callback_free(uap[1], uap[3], state);
+            ps5_iface_callback_free(uap[3], uap[3], state);
             return result_from_checks(checks);
         }
         /* Save the native or module-owned 504 implementation in our private
@@ -637,7 +619,7 @@ ps5_misc_clone_callback(unsigned kind, unsigned field, void *td,
                 ps5_misc_clone_snapshot_offset(kind)), __ATOMIC_ACQUIRE) ==
                 state->original,
             "private clone published exact native fallback before hook")) {
-            ps5_iface_callback_free(uap[1], uap[3], state);
+            ps5_iface_callback_free(uap[3], uap[3], state);
             return result_from_checks(checks);
         }
         /* The kernel range-checks every one of these callees (sy_call/fetch 0x42d096,0x42d2c7,0x42d400; set_retval 0x42d536;
@@ -647,7 +629,7 @@ ps5_misc_clone_callback(unsigned kind, unsigned field, void *td,
                 kind == 3 ? PS5_ROUTE_SPEC_SV_RETVAL : kind == 4 ? PS5_ROUTE_SPEC_SV_TRAP : PS5_ROUTE_SPEC_SYSENT,
                 module_handler, &state->route) == 0,
                 "CFI route for the private clone callback installs on stock bytes")) {
-            ps5_iface_callback_free(uap[1], uap[3], state);
+            ps5_iface_callback_free(uap[3], uap[3], state);
             return result_from_checks(checks);
         }
         __atomic_store_n((uintptr_t *)(vector +
@@ -752,11 +734,9 @@ ps5_misc_callback_callout(void *td, const uint64_t uap[6])
             (uap[3] + PS5_BINDING_HELPERS_M_TEMP_DATA_OFFSET)
     };
     int64_t tick;
-    _Static_assert(PS5_CASE_DATA_HOOK_KIMPORTS_CALLOUT_RESET_SBT_ON_FN_VALUE == 3,
-        "native callout callback occupies its independently typed fourth parameter");
     if (!iface_check(&checks, kernel_object((uintptr_t)td) &&
-        kernel_object(uap[1]) && !(uap[1] & 0xfff) &&
         kernel_object(uap[3]) && !(uap[3] & 0xfff) &&
+        kernel_object(uap[1]) && !(uap[1] & 0xfff) &&
         *(const uint32_t *)((const uint8_t *)td +
             PS5_BINDING_INLINE_STRUCT_THREAD_TD_CRITNEST_FIELD_OFFSET) == 0,
         "callout callback runs outside every lock and critical section"))
@@ -765,11 +745,6 @@ ps5_misc_callback_callout(void *td, const uint64_t uap[6])
         (uap[3] + PS5_BINDING_SYMBOL_TICK_SBT_DATA_OFFSET);
     return ps5_time_callout_case(&ops, tick, td);
 }
-_Static_assert(PS5_CASE_DATA_HOOK_KIMPORTS_CPU_FORK_KTHREAD_HANDLER_FN_VALUE == 1,
-    "native cpu_fork_kthread_handler callback position");
-_Static_assert(PS5_CASE_DATA_HOOK_KIMPORTS_KPROC_CREATE_FN_VALUE == 0 &&
-    PS5_CASE_DATA_HOOK_KIMPORTS_KPROC_KTHREAD_ADD_FN_VALUE == 0,
-    "native process worker callback first argument");
 
 
 static uint64_t

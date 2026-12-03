@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+binary="$root/ps5/fwscan/build/ps5-fwscan"
+if [ ! -x "$binary" ]; then
+    make -C "$root/ps5/fwscan"
+fi
+exec "$binary" "$@"

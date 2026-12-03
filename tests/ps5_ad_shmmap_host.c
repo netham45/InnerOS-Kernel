@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "ps5_ad_shmmap.h"
+#include "ps5_fw.h"
 #include "lkl_keep.h"
 #include "lkl_kimports.h"
 
@@ -18,6 +19,20 @@ static int ring_lines;
 int lkl_printf(const char *fmt, ...) { (void)fmt; ring_lines++; return 0; }
 
 static int checks, failures;
+static void bind_golden_table(const char *path)
+{
+    unsigned char *data;
+    long n;
+    FILE *file = fopen(path, "rb");
+    if (!file || fseek(file, 0, SEEK_END) != 0 || (n = ftell(file)) <= 0 || fseek(file, 0, SEEK_SET) != 0 ||
+        (data = malloc((size_t)n)) == NULL || fread(data, 1, (size_t)n, file) != (size_t)n ||
+        ps5_fw_bind(data, (ps5_u64)n) != 0) {
+        fprintf(stderr, "failed to bind golden firmware table: %s\n", path);
+        exit(2);
+    }
+    free(data);
+    fclose(file);
+}
 #define CHECK(c) do { checks++; if (!(c)) { failures++; printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
 static int viol;
 #define VIOL_IF(c) do { if (c) { viol++; printf("VIOLATION %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
@@ -729,16 +744,16 @@ static void test_bind_install(void)
     ps5_ad_shmmap_raw_get(&keep);
     ps5_ad_shmmap_bind(&b);
     ps5_ad_shmmap_raw_get(&r);
-    CHECK((u64)r.rw_wlock == b.text + 0x7ecec0 && (u64)r.rw_wunlock == b.text + 0x7ed6d0);
-    CHECK((u64)r.mtx_lock == b.text + 0x4eec40 && (u64)r.mtx_unlock == b.text + 0x4ef1d0);
-    CHECK((u64)r.page_lookup == b.text + 0xb81750 && (u64)r.page_grab == b.text + 0xb851f0);
-    CHECK((u64)r.page_wire == b.text + 0xb849e0 && (u64)r.page_unwire == b.text + 0xb84a30 && (u64)r.page_free == b.text + 0xb812d0);
-    CHECK((u64)r.page_xunbusy == b.text + 0xb80e60 && (u64)r.page_zero_invalid == b.text + 0xb85760 && (u64)r.pager_getpages == b.text + 0x49bcb0);
-    CHECK((u64)r.kva_alloc == b.text + 0x52a8b0 && (u64)r.kva_free == b.text + 0x52a910);
-    CHECK((u64)r.qenter == b.text + 0x8e3da0 && (u64)r.qremove == b.text + 0x8e3ed0 && (u64)r.pmap_kextract == b.text + 0x8e3450);
-    CHECK(r.pager_ops == b.data + 0x1aa04f0 && r.page_locks == b.data + 0x3bdc640);
-    CHECK(r.cfi_haspage_lo == b.text + 0x2ac9e0 && r.cfi_haspage_n == 14);
-    CHECK(r.cfi_unswapped_lo == b.text + 0x2b8120 && r.cfi_unswapped_n == 0x88a);
+    CHECK((u64)r.rw_wlock == ps5_fw_text(PS5_FW_PS5_FUNC_SHMMAP_RW_WLOCK, &b) && (u64)r.rw_wunlock == ps5_fw_text(PS5_FW_PS5_FUNC_SHMMAP_RW_WUNLOCK, &b));
+    CHECK((u64)r.mtx_lock == ps5_fw_text(PS5_FW_KIMPORTS_MTX_LOCK_FLAGS_, &b) && (u64)r.mtx_unlock == ps5_fw_text(PS5_FW_KIMPORTS_MTX_UNLOCK_FLAGS_, &b));
+    CHECK((u64)r.page_lookup == ps5_fw_text(PS5_FW_PS5_FUNC_SHMMAP_PAGE_LOOKUP, &b) && (u64)r.page_grab == ps5_fw_text(PS5_FW_PS5_FUNC_SHMMAP_PAGE_GRAB, &b));
+    CHECK((u64)r.page_wire == ps5_fw_text(PS5_FW_PS5_FUNC_SHMMAP_PAGE_WIRE, &b) && (u64)r.page_unwire == ps5_fw_text(PS5_FW_PS5_FUNC_SHMMAP_PAGE_UNWIRE, &b) && (u64)r.page_free == ps5_fw_text(PS5_FW_PS5_FUNC_SHMMAP_PAGE_FREE, &b));
+    CHECK((u64)r.page_xunbusy == ps5_fw_text(PS5_FW_PS5_FUNC_SHMMAP_PAGE_XUNBUSY, &b) && (u64)r.page_zero_invalid == ps5_fw_text(PS5_FW_PS5_FUNC_SHMMAP_PAGE_ZERO_INV, &b) && (u64)r.pager_getpages == ps5_fw_text(PS5_FW_PS5_FUNC_SHMMAP_PAGER_GETPAGES, &b));
+    CHECK((u64)r.kva_alloc == ps5_fw_text(PS5_FW_KIMPORTS_KVA_ALLOC, &b) && (u64)r.kva_free == ps5_fw_text(PS5_FW_KIMPORTS_KVA_FREE, &b));
+    CHECK((u64)r.qenter == ps5_fw_text(PS5_FW_KIMPORTS_PMAP_QENTER, &b) && (u64)r.qremove == ps5_fw_text(PS5_FW_KIMPORTS_PMAP_QREMOVE, &b) && (u64)r.pmap_kextract == ps5_fw_text(PS5_FW_PS5_FUNC_SHMMAP_PMAP_KEXTRACT, &b));
+    CHECK(r.pager_ops == ps5_fw_text(PS5_FW_PS5_DATA_SHMMAP_DATA_PAGER_OPS, &b) && r.page_locks == ps5_fw_text(PS5_FW_SYMBOL_PA_LOCK, &b));
+    CHECK(r.cfi_haspage_lo == ps5_fw_text(PS5_FW_PS5_CFI_TABLE_SHMMAP_CFI_HASPAGE, &b) && r.cfi_haspage_n == ps5_fw(PS5_FW_PS5_CONST_SHMMAP_CFI_HASPAGE_N));
+    CHECK(r.cfi_unswapped_lo == ps5_fw_text(PS5_FW_PS5_CFI_TABLE_SHMMAP_CFI_UNSWAPPED, &b) && r.cfi_unswapped_n == ps5_fw(PS5_FW_PS5_CONST_SHMMAP_CFI_UNSWAPPED_N));
     ps5_ad_shmmap_bind_raw(&keep);
     memset(&imp, 0, sizeof(imp));
     ps5_ad_shmmap_install(&imp);
@@ -747,9 +762,12 @@ static void test_bind_install(void)
     CHECK(*(u64 *)&imp.pmap_kextract == (u64)ps5_ki_pmap_kextract);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
-    mocks.rw_wlock = m_rwlock; mocks.rw_wunlock = m_rwunlock; mocks.mtx_lock = m_mtx_lock; mocks.mtx_unlock = m_mtx_unlock;
+    if (argc != 2) return 2;
+    bind_golden_table(argv[1]);
+    mocks.rw_wlock = m_rwlock; mocks.rw_wunlock = m_rwunlock;
+    mocks.mtx_lock = m_mtx_lock; mocks.mtx_unlock = m_mtx_unlock;
     mocks.page_lookup = m_lookup; mocks.page_grab = m_grab; mocks.page_wire = m_wire; mocks.page_unwire = m_unwire; mocks.page_free = m_free;
     mocks.page_xunbusy = m_xunbusy; mocks.page_zero_invalid = m_zeroinv; mocks.pager_getpages = m_getpages;
     mocks.kva_alloc = m_kva_alloc; mocks.kva_free = m_kva_free; mocks.qenter = m_qenter; mocks.qremove = m_qremove; mocks.pmap_kextract = m_kextract;

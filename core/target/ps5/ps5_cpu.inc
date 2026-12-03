@@ -16,24 +16,18 @@
  * The mask is one constant (core/include/lkl_target.h: LKL_TARGET_GAME_CORES_USER_MASK, the kernel's reversed numbering derived from it).  Counters only (never printed from a fork / mm / thread
  * creation path); the periodic dump prints them.  No call touches another process: cpuset_setthread is called with the thread's OWN tid, from that thread.
  */
-#define PS5_TD_CPUSET 0x60u                    /* struct thread.td_cpuset; first u64 of the object is its mask */
-#define PS5_ALL_CPUS 0xffffull
-
-
-#define PS5_CPUSET_SETTHREAD_RAW 0x847710ull   /* int cpuset_setthread(int tid, cpuset *mask): `mov edx,-1; jmp 0x847590`; the kernel-resident entry the kproc constructors call */
-#define PS5_TD_BOUND 0x600u                    /* u16: bit 0 = sched_bind put an inline singleton at td+0x610 and saved the normal set pointer at td+0x608 */
-#define PS5_TD_SAVED_CPUSET 0x608u
-/* Sony's CPU-mode admission predicate (kernel_1060.bin 0x712ee0, docs/PS5_SCHEDULER_RE.md section 5; docs/PS5_CPU_RESEARCH.md section 6, the captured normal mode): a real extra eligibility filter beyond the
- * cpuset.  td+0x384 class bits, td+0xee bit 0x20 special flag, three s16 overrides at td+0x10a/0x10c/0x10e.  Special flag clear and override sum <= 0: class 0 may run on every internal CPU EXCEPT 4 and 6
- * (the pair table row {4,6}; user CPUs 11 and 9), class 2 on every CPU, any class with bits 0x30 passes, class 0x40 on none (a positive sum: CPU 0 only).  A mask that names only CPUs the gate refuses would
- * leave the thread with no CPU to run on, so the request is judged against this model (the cpuset accepting it proves nothing: ps5/KNOWN_FACTS.md 30). */
-#define PS5_TD_CPUMODE_CLASS 0x384u
-#define PS5_TD_CPUMODE_FLAGS 0xeeu
-#define PS5_TD_CPUMODE_OVR0 0x10au
-#define PS5_CPUMODE_FLAG_SPECIAL 0x20u
-#define PS5_CPUMODE_CLASS_PASS 0x30u
-#define PS5_CPUMODE_CLASS_2 2u
-#define PS5_CPUMODE_PAIR_EXCLUDED 0x0050ull    /* internal CPUs 4 and 6: refused to a class 0 thread in the captured mode */
+#define PS5_TD_CPUSET ps5_fw(PS5_FW_PS5_OFF_TD_CPUSET)
+#define PS5_ALL_CPUS ps5_fw(PS5_FW_PS5_CONST_ALL_CPUS)
+#define PS5_TD_BOUND ps5_fw(PS5_FW_PS5_OFF_TD_BOUND)
+#define PS5_TD_SAVED_CPUSET ps5_fw(PS5_FW_PS5_OFF_TD_SAVED_CPUSET)
+/* Sony's CPU-mode admission predicate is bound per firmware. */
+#define PS5_TD_CPUMODE_CLASS ps5_fw(PS5_FW_PS5_OFF_TD_CPUMODE_CLASS)
+#define PS5_TD_CPUMODE_FLAGS ps5_fw(PS5_FW_PS5_OFF_TD_CPUMODE_FLAGS)
+#define PS5_TD_CPUMODE_OVR0 ps5_fw(PS5_FW_PS5_OFF_TD_CPUMODE_OVR0)
+#define PS5_CPUMODE_FLAG_SPECIAL ps5_fw(PS5_FW_PS5_CONST_CPUMODE_FLAG_SPECIAL)
+#define PS5_CPUMODE_CLASS_PASS ps5_fw(PS5_FW_PS5_CONST_CPUMODE_CLASS_PASS)
+#define PS5_CPUMODE_CLASS_2 ps5_fw(PS5_FW_PS5_CONST_CPUMODE_CLASS_2)
+#define PS5_CPUMODE_PAIR_EXCLUDED ps5_fw(PS5_FW_PS5_CONST_CPUMODE_PAIR_EXCLUDED)
 
 enum { CC_IRQ, CC_TASK, CC_FORK1, CC_THREAD, CC_N };
 static const char *const cc_name[CC_N] = { "kthread-irq", "kthread-task", "fork1", "thread" };
@@ -178,14 +172,14 @@ cpu_bind_text(unsigned long long text_base)
         cpu_c[i].cur_and = ~0ull;
         cpu_c[i].eligible_and = ~0ull;
     }
-    /* Bound like every other raw entry: the address is only stored in a function pointer and called, the kernel text is never read (ps5_text_noread_guard.py). */
-    cpuset_set_fn = (int (*)(int, void *))(unsigned long)(text_base + PS5_CPUSET_SETTHREAD_RAW);
+    /* Store the resolved entry without reading kernel text. */
+    cpuset_set_fn = (int (*)(int, void *))(unsigned long)(text_base + ps5_fw(PS5_FW_PS5_FUNC_CPUSET_SETTHREAD));
 #ifdef PS5_PRI_HOST
     if (ps5_cpu_set_override != NULL)
         cpuset_set_fn = ps5_cpu_set_override;
 #endif
-    lkl_printf("ps5: cpu-game bind text=%llx setthread=%llx game_mask=%llx user_mask=%llx min=%u (no text read)\n", LU(text_base), LU(text_base + PS5_CPUSET_SETTHREAD_RAW),
-               LU(LKL_TARGET_GAME_CORES_MASK), LU(LKL_TARGET_GAME_CORES_USER_MASK), (unsigned)LKL_TARGET_GAME_CORES_MIN);
+    lkl_printf("ps5: cpu-game bind text=%llx setthread=%llx game_mask=%llx user_mask=%llx min=%u (no text read)\n", LU(text_base),
+               LU(text_base + ps5_fw(PS5_FW_PS5_FUNC_CPUSET_SETTHREAD)), LU(LKL_TARGET_GAME_CORES_MASK), LU(LKL_TARGET_GAME_CORES_USER_MASK), (unsigned)LKL_TARGET_GAME_CORES_MIN);
     lkl_target_ps5_cpu_policy(0);
     lkl_host_cpu_hook = cpu_hook;
 }

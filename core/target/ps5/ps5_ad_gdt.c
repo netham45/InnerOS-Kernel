@@ -3,6 +3,7 @@
  * Never sleeps (Sony's entries only enter a critical section); no stack beyond the call.
  */
 #include "ps5_ad_gdt.h"
+#include "ps5_fw.h"
 #include "lkl_kimports.h"
 #include "lkl_keep.h"
 
@@ -13,8 +14,8 @@ static struct ps5_gdt_stats stats;
 
 void ps5_ad_gdt_bind(const struct ps5_bases *b)
 {
-    raw.update_fsbase = (void (*)(void *, ps5_u32))(b->text + PS5_GDT_RAW_UPDATE_FSBASE);
-    raw.update_gsbase = (void (*)(void *, ps5_u32))(b->text + PS5_GDT_RAW_UPDATE_GSBASE);
+    raw.update_fsbase = (void (*)(void *, ps5_u32))ps5_fw_text(PS5_FW_PS5_FUNC_GDT_UPDATE_FSBASE, b);
+    raw.update_gsbase = (void (*)(void *, ps5_u32))ps5_fw_text(PS5_FW_PS5_FUNC_GDT_UPDATE_GSBASE, b);
 }
 
 void ps5_ad_gdt_bind_raw(const struct ps5_gdt_raw *r)
@@ -56,11 +57,11 @@ void ps5_ki_update_gdt_gsbase(void *td, ps5_u32 base)
 #if PS5_GDT_VERIFY_PROLOGUE
 static int prologue_ok(const void *fn)
 {
-    static const ps5_u8 want[PS5_GDT_PROLOGUE_LEN] = PS5_GDT_PROLOGUE_BYTES;
+    ps5_u32 len, i;
+    const ps5_u8 *want = ps5_fw_bytes(PS5_FW_PS5_BYTES_GDT_PROLOGUE_BYTES, &len);
     const ps5_u8 *p = (const ps5_u8 *)fn;
-    ps5_u32 i;
 
-    for (i = 0; i < PS5_GDT_PROLOGUE_LEN; i++)
+    for (i = 0; i < len; i++)
         if (p[i] != want[i])
             return 0;
     return 1;
