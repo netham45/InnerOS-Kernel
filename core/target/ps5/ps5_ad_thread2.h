@@ -26,35 +26,6 @@
 #include "ps5_abi.h"
 #include "lkl_kimports.h"
 
-/* Raw 10.60 entries (raw image offsets, text-relative; docs/ps5_ad/thread2.md carries the disassembly ranges). */
-#define PS5_RAW_CPU_COPY_THREAD     0xa50c70ull   /* void cpu_copy_thread(td, td0) */
-#define PS5_RAW_THREAD_SINGLE       0xb89350ull   /* int thread_single(p, mode) */
-#define PS5_RAW_PROC_SET_CRED       0x2f57a0ull   /* struct ucred *proc_set_cred(p, newcred): returns the old p_ucred */
-#define PS5_RAW_CRHOLD              0x2f7590ull   /* struct ucred *crhold(cred): lock add [cred], 1; returns cred */
-#define PS5_RAW_CRFREE              0x2f57c0ull   /* void crfree(cred) */
-#define PS5_RAW_MTX_LOCK            0x4eec40ull   /* void mtx_lock_flags_(lockword, opts, file, line) */
-#define PS5_RAW_MTX_UNLOCK          0x4ef1d0ull   /* void mtx_unlock_flags_(lockword, opts, file, line) */
-#define PS5_RAW_EXT_STATE_SIZE      0x39f5f08ull  /* u32 cpu_max_ext_state_size (data, text-relative: KNOWN_FACTS 55) */
-
-/* struct thread (td) offsets */
-#define PS5_T2_TD_PROC             0x008u
-#define PS5_T2_TD_UCRED            0x140u         /* kabi thread_td_ucred = 320 */
-#define PS5_T2_TD_PCB              0x3f8u         /* kabi thread_td_pcb = 1016 */
-#define PS5_T2_TD_FRAME            0x460u         /* kabi thread_td_frame = 1120 */
-#define PS5_T2_TD_KSTACK           0x470u         /* kabi thread_td_kstack = 1136 */
-#define PS5_T2_TD_KSTACK_PAGES     0x478u         /* kabi thread_td_kstack_pages = 1144 (u32; one page = 16 KiB, shift 14) */
-/* struct proc offsets */
-#define PS5_T2_P_UCRED             0x040u         /* kabi proc_p_ucred = 64 */
-#define PS5_T2_P_LOCK              0x148u         /* mutex word: kabi proc_p_mtx 0x130 + mtx_mtx_lock 0x18 */
-/* thread_alloc layout (cpu_thread_alloc 0xa50ae0-0xa50b23) */
-#define PS5_T2_PCB_SIZE            0x1c0u         /* bcopy length of the pcb (0xa50c8e); the user FPU area follows it */
-#define PS5_T2_FRAME_BELOW_PCB     0x110u         /* sizeof(struct trapframe) = kabi sizeof_trapframe 272: frame = pcb - 0x110 */
-#define PS5_T2_PAGE_SHIFT          14u
-#define PS5_T2_FPU_ALIGN           64u
-/* thread_single modes: FreeBSD 11 sys/proc.h numbers, identical on 10.60 (0xb893ac-0xb893d2); 3 is the PS5-only SINGLE_ALLPROC */
-#define PS5_T2_SINGLE_EXIT         1
-/* mutex word: owner thread pointer | MTX_RECURSED 1 | MTX_CONTESTED 2; unowned = 4 (0x4eec70-0x4eec7b lock, 0x4ef213-0x4ef223 unlock) */
-#define PS5_T2_MTX_FLAGS           7ull
 
 #define PS5_T2_EINVAL              22
 

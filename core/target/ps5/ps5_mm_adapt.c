@@ -2,6 +2,8 @@
  * ps5_mm_adapt.c - see ps5_mm_adapt.h.  Position independent, no libc.
  */
 #include "ps5_mm_adapt.h"
+#include "ps5_fw.h"
+#include "mm_pte.h"
 #include "lkl_kimports.h"
 #include "lkl_keep.h"
 #include "lkl_mm_counter.h"
@@ -16,6 +18,9 @@ static struct ps5_mm_counter_slot {
 #define MM_ADD(f, n) do { unsigned slot_ = lkl_mm_counter_slot(); \
     lkl_mm_counter_add32(&mm_counters[slot_].stats.f, slot_, (n)); } while (0)
 static const volatile ps5_u32 *dmap_pml4_idx;
+ps5_u64 ps5_group_bytes, ps5_slot_bytes;
+ps5_u32 ps5_memattr_wb;
+ps5_u32 ps5_pmap_lock_word, ps5_pmap_pml4;
 static const volatile int *dmap_pdp_idx;
 
 typedef ps5_u64 __attribute__((may_alias)) ps5_u64a;
@@ -36,20 +41,26 @@ static void *dmap_live(ps5_u64 pa)
 
 void ps5_mm_bind(const struct ps5_bases *b, const struct lkl_kimports *imp)
 {
-    raw.pmap_enter = (int (*)(void *, ps5_u64, void *, ps5_u32, ps5_u32, ps5_u32))(b->text + PS5_RAW_PMAP_ENTER);
-    raw.pmap_remove = (void (*)(void *, ps5_u64, ps5_u64))(b->text + PS5_RAW_PMAP_REMOVE);
-    raw.invalidate_4k = (void (*)(void *, ps5_u64))(b->text + PS5_RAW_PMAP_INVALIDATE_4K);
-    raw.invalidate_page = (void (*)(void *, ps5_u64))(b->text + PS5_RAW_PMAP_INVALIDATE_PG);
-    raw.invalidate_range = (void (*)(void *, ps5_u64, ps5_u64))(b->text + PS5_RAW_PMAP_INVALIDATE_RANGE);
-    raw.pmap_map_pa = (void (*)(void *, ps5_u64, ps5_u64, ps5_u64, ps5_u32, ps5_u32))(b->text + PS5_RAW_PMAP_MAP_PA);
-    raw.kernel_pmap = (void *)(b->data + PS5_RAW_KERNEL_PMAP);
-    raw.invalidate_cache = (void (*)(void))(b->text + PS5_RAW_PMAP_INVALIDATE_CACHE);
+    raw.pmap_enter = (int (*)(void *, ps5_u64, void *, ps5_u32, ps5_u32, ps5_u32))ps5_fw_text(PS5_FW_KIMPORTS_PMAP_ENTER, b);
+    raw.pmap_remove = (void (*)(void *, ps5_u64, ps5_u64))ps5_fw_text(PS5_FW_KIMPORTS_PMAP_REMOVE, b);
+    raw.invalidate_4k = (void (*)(void *, ps5_u64))ps5_fw_text(PS5_FW_PS5_FUNC_PMAP_INVALIDATE_4K, b);
+    raw.invalidate_page = (void (*)(void *, ps5_u64))ps5_fw_text(PS5_FW_PS5_FUNC_PMAP_INVALIDATE_PG, b);
+    raw.invalidate_range = (void (*)(void *, ps5_u64, ps5_u64))ps5_fw_text(PS5_FW_PS5_FUNC_PMAP_INVALIDATE_RANGE, b);
+    raw.pmap_map_pa = (void (*)(void *, ps5_u64, ps5_u64, ps5_u64, ps5_u32, ps5_u32))ps5_fw_text(PS5_FW_PS5_FUNC_PMAP_MAP_PA, b);
+    raw.kernel_pmap = (void *)(b->text + ps5_fw(PS5_FW_PS5_DATA_KERNEL_PMAP));
+    raw.invalidate_cache = (void (*)(void))ps5_fw_text(PS5_FW_PS5_FUNC_ALL_CORE_INSTRUCTION, b);
     raw.mtx_lock = (void (*)(void *, int, const char *, int))(*(const ps5_u64a *)&imp->mtx_lock_flags_);
     raw.mtx_unlock = (void (*)(void *, int, const char *, int))(*(const ps5_u64a *)&imp->mtx_unlock_flags_);
     user_copyin = (int (*)(const void *, void *, unsigned long))(*(const ps5_u64a *)&imp->copyin);
     raw.read_user = ps5_probe_read_user;
-    dmap_pml4_idx = (const volatile ps5_u32 *)(b->data + PS5_RAW_DMAP_IDX_PML4);
-    dmap_pdp_idx = (const volatile int *)(b->data + PS5_RAW_DMAP_IDX_PDP);
+    dmap_pml4_idx = (const volatile ps5_u32 *)(b->text + ps5_fw(PS5_FW_PS5_DATA_DMAP_PML4_IDX));
+    dmap_pdp_idx = (const volatile int *)(b->text + ps5_fw(PS5_FW_PS5_DATA_DMAP_PDP_IDX));
+    ps5_group_bytes = ps5_fw(PS5_FW_PS5_SIZE_GROUP_BYTES);
+    ps5_slot_bytes = ps5_fw(PS5_FW_PS5_SIZE_SLOT_BYTES);
+    ps5_pmap_lock_word = (ps5_u32)ps5_fw(PS5_FW_PS5_OFF_PMAP_LOCK_WORD);
+    ps5_memattr_wb = (ps5_u32)ps5_fw(PS5_FW_PS5_CONST_MEMATTR_WB);
+    ps5_pmap_pml4 = (ps5_u32)ps5_fw(PS5_FW_PS5_OFF_PMAP_PML4);
+    ps5_pte_fw_bind();
     raw.dmap = dmap_live;
 }
 

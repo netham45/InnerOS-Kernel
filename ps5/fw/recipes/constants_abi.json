@@ -1,0 +1,1684 @@
+{
+  "schema": 1,
+  "family": "constants_abi",
+  "helpers": [],
+  "recipes": [
+    {
+      "id": "helpers.M_WAITOK",
+      "deps": [
+        "kimports.malloc"
+      ],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x2"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "kimports.malloc",
+            "len": 112
+          },
+          "bytes": "f6 c3 02 74 ?? 65 48 8b 3c 25 00 00 00 00"
+        }
+      ],
+      "why": "The malloc flags argument is tested for M_WAITOK before fetching the current thread from GS; this flag-test sequence is unique in malloc on both images."
+    },
+    {
+      "id": "helpers.iface_clone_owner_magic",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x3145584543494649"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "helpers.iface_clone_owner_magic is the 0x3145584543494649 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "helpers.kproc.p_flag_required_mask",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x204"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "helpers.kproc.p_flag_required_mask is the 0x204 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "helpers.mbuf.alloc_args_size",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x8"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "helpers.mbuf.alloc_args_size is the 0x8 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "helpers.mbuf.ext_flag",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x100"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "helpers.mbuf.ext_flag is the 0x100 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "helpers.mbuf.ext_mod_type",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0xfd"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "helpers.mbuf.ext_mod_type is the 0xfd constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "helpers.mbuf.ext_supported_size",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x100"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "helpers.mbuf.ext_supported_size is the 0x100 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "helpers.mbuf.m_nowait",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x1"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "helpers.mbuf.m_nowait is the 0x1 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "helpers.mbuf.mt_data",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x1"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "helpers.mbuf.mt_data is the 0x1 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "helpers.pa_lock_array_count",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x100"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "helpers.pa_lock_array_count is the 0x100 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "helpers.pa_lock_array_stride",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x40"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "helpers.pa_lock_array_stride is the 0x40 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "helpers.socket.rcv_shutdown_mask",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x20"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "helpers.socket.rcv_shutdown_mask is the 0x20 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "helpers.socket.snd_shutdown_mask",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x10"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "helpers.socket.snd_shutdown_mask is the 0x10 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "helpers.socket.upcall_mask",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x20"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "helpers.socket.upcall_mask is the 0x20 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "helpers.sys_getpid_sy_flags_677",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x0"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "helpers.sys_getpid_sy_flags_677 is the 0x0 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "helpers.sys_getpid_sy_flags_734",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x1"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "helpers.sys_getpid_sy_flags_734 is the 0x1 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "helpers.sysent_677_flags_probe_index",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x3"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "helpers.sysent_677_flags_probe_index is the 0x3 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "helpers.sysent_677_flags_probe_narg",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x3"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "helpers.sysent_677_flags_probe_narg is the 0x3 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "helpers.sysent_vector_size_677",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x2a5"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "helpers.sysent_vector_size_677 is the 0x2a5 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "helpers.sysent_vector_size_734",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x2de"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "helpers.sysent_vector_size_734 is the 0x2de constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "helpers.thread.running_state",
+      "deps": [
+        "kimports.thread_link"
+      ],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x4"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "kimports.thread_link",
+            "len": 128
+          },
+          "bytes": "c7 87 e4 00 00 00 04 00 00 00 48 c7 87 28 01 00 00"
+        }
+      ],
+      "why": "thread_link initializes td_state (+0xe4) to the running-state value 4 before clearing td_oncpu (+0x128); the sequence occurs once in that routine on each image."
+    },
+    {
+      "id": "helpers.thread.td_pflags_kthread_mask",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x200000"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "helpers.thread.td_pflags_kthread_mask is the 0x200000 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "helpers.trapframe.syscall_tf_err",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x2"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "helpers.trapframe.syscall_tf_err is the 0x2 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "helpers.trapframe.syscall_tf_flags",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x1"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "helpers.trapframe.syscall_tf_flags is the 0x1 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "hook.kimports.callout_reset_sbt_on.fn",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x3"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "hook.kimports.callout_reset_sbt_on.fn is the 0x3 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "hook.kimports.cpu_fork_kthread_handler.fn",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x1"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "hook.kimports.cpu_fork_kthread_handler.fn is the 0x1 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "hook.kimports.kproc_create.fn",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x0"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "hook.kimports.kproc_create.fn is the 0x0 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "hook.kimports.kproc_kthread_add.fn",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x0"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "hook.kimports.kproc_kthread_add.fn is the 0x0 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "inline.sizeof.cap_rights",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x10"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "inline.sizeof.cap_rights is the 0x10 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "inline.sizeof.moduledata",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x18"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "inline.sizeof.moduledata is the 0x18 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "inline.sizeof.vattr",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0xa8"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "inline.sizeof.vattr is the 0xa8 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "kabi.constant.LKL_KICK_SIG",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x7e"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "kabi.constant.LKL_KICK_SIG is the 0x7e constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "kabi.constant.MAXCOMLEN",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x1f"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "kabi.constant.MAXCOMLEN is the 0x1f constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "kabi.constant.PCATCH",
+      "deps": [
+        "kimports._sleep"
+      ],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x1000"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "kimports._sleep",
+            "len": 384
+          },
+          "bytes": "81 f9 00 10 00 00"
+        }
+      ],
+      "why": "_sleep compares the catchable-sleep priority against PCATCH before selecting its interruptible sleep branch; this exact compare is unique in the bounded routine on both images."
+    },
+    {
+      "id": "kabi.constant.PCB_FULL_IRET",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x1"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "kabi.constant.PCB_FULL_IRET is the 0x1 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "kabi.constant.PS_NOCLDWAIT",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x1"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "kabi.constant.PS_NOCLDWAIT is the 0x1 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "kabi.constant.P_HADTHREADS",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x80"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "kabi.constant.P_HADTHREADS is the 0x80 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "kabi.constant.SA_NODEFER",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x10"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "kabi.constant.SA_NODEFER is the 0x10 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "kabi.constant.SO_RCV",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x1"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "kabi.constant.SO_RCV is the 0x1 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "kabi.constant.SO_SND",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x2"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "kabi.constant.SO_SND is the 0x2 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "kabi.constant.SRQ_HOLDTD",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x0"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "kabi.constant.SRQ_HOLDTD is the 0x0 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "kabi.constant.SYSENT_NARG_SIZE",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x4"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "kabi.constant.SYSENT_NARG_SIZE is the 0x4 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "kabi.constant.SY_THR_STATIC",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x1"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "kabi.constant.SY_THR_STATIC is the 0x1 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "kabi.constant.TDP_EXECVMSPC",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x40000000"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "kabi.constant.TDP_EXECVMSPC is the 0x40000000 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "kabi.constant.TDS_CAN_RUN",
+      "deps": [
+        "kimports.thread_single"
+      ],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x2"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "kimports.thread_single",
+            "len": 1100
+          },
+          "bytes": "75 0b 41 c7 87 00 04 00 00 02 00 00 00 48 8b 4d d0 25 ff f9 ff ff"
+        }
+      ],
+      "why": "thread_single moves a thread into TDS_CAN_RUN by storing 2 into td_state (+0x400) on a unique control-flow path; neighboring branch and flag update distinguish this one store on both images."
+    },
+    {
+      "id": "kabi.constant.TF_HASSEGS",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x1"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "kabi.constant.TF_HASSEGS is the 0x1 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "kabi.constant.T_PAGEFLT",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0xc"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "kabi.constant.T_PAGEFLT is the 0xc constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "kabi.constant.UCODESEL",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x43"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "kabi.constant.UCODESEL is the 0x43 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "kabi.constant.UDATASEL",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x3b"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "kabi.constant.UDATASEL is the 0x3b constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "kabi.constant.UFSSEL",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x13"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "kabi.constant.UFSSEL is the 0x13 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "kabi.constant.UGSSEL",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x1b"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "kabi.constant.UGSSEL is the 0x1b constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "kabi.constant.UIO_SYSSPACE",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x1"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "kabi.constant.UIO_SYSSPACE is the 0x1 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.CTLFLAG_MPSAFE",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x40000"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.CTLFLAG_MPSAFE is the 0x40000 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.CTLFLAG_RD",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x80000000"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.CTLFLAG_RD is the 0x80000000 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.EALREADY",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x25"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.EALREADY is the 0x25 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.EBUSY",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x10"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.EBUSY is the 0x10 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.EINTR",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x4"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.EINTR is the 0x4 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.EINVAL",
+      "deps": [
+        "kimports.fork1"
+      ],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x16"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "kimports.fork1",
+            "len": 96
+          },
+          "bytes": "b8 16 00 00 00"
+        }
+      ],
+      "why": "fork1 initializes its error return register to EINVAL before validating the requested fork flags; unique in the bounded fork1 entry on both images."
+    },
+    {
+      "id": "loader.ENOMEM",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0xc"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.ENOMEM is the 0xc constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.ENXIO",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x6"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.ENXIO is the 0x6 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.EOPNOTSUPP",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x2d"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.EOPNOTSUPP is the 0x2d constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.EPERM",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x1"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.EPERM is the 0x1 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.FOLLOW",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x40"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.FOLLOW is the 0x40 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.FREAD",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x1"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.FREAD is the 0x1 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.IO_NODELOCKED",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x8"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.IO_NODELOCKED is the 0x8 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.KERN_FAILURE",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x5"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.KERN_FAILURE is the 0x5 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.LOOKUP",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x0"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.LOOKUP is the 0x0 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.MOD_LOAD",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x0"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.MOD_LOAD is the 0x0 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.MOD_UNLOAD",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x1"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.MOD_UNLOAD is the 0x1 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.M_WAITOK",
+      "deps": [
+        "kimports.malloc"
+      ],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x2"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "kimports.malloc",
+            "len": 112
+          },
+          "bytes": "f6 c3 02 74 ?? 65 48 8b 3c 25 00 00 00 00"
+        }
+      ],
+      "why": "The loader malloc wait flag is the kernel M_WAITOK bit tested on the flags argument before reading the current thread from GS; one occurrence in malloc on both images."
+    },
+    {
+      "id": "loader.M_ZERO",
+      "deps": [
+        "kimports.malloc"
+      ],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x100"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "kimports.malloc",
+            "len": 112
+          },
+          "bytes": "41 81 ?? 00 01 00 00 4d 85 f6"
+        }
+      ],
+      "why": "malloc ORs M_ZERO into its flags before checking the requested size; the register-selecting ModRM byte changes on 13.60 and is masked, while the flag and subsequent size test stay intact."
+    },
+    {
+      "id": "loader.NDF_ONLY_PNBUF",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0xffffffdf"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.NDF_ONLY_PNBUF is the 0xffffffdf constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.NOCRED",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x0"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.NOCRED is the 0x0 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.NULL",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x0"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.NULL is the 0x0 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.OID_AUTO",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0xffffffffffffffff"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.OID_AUTO is the 0xffffffffffffffff constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.PAGE_SIZE",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x4000"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.PAGE_SIZE is the 0x4000 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.PG_ZERO",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x8"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.PG_ZERO is the 0x8 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.PQ_NONE",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0xff"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.PQ_NONE is the 0xff constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.PRIV_DRIVER",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0xe"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.PRIV_DRIVER is the 0xe constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.SI_ORDER_ANY",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0xfffffff"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.SI_ORDER_ANY is the 0xfffffff constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.SI_ORDER_MIDDLE",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x1000000"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.SI_ORDER_MIDDLE is the 0x1000000 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.SI_ORDER_THIRD",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x2"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.SI_ORDER_THIRD is the 0x2 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.SI_SUB_DRIVERS",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x3100000"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.SI_SUB_DRIVERS is the 0x3100000 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.SI_SUB_KMEM",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x1800000"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.SI_SUB_KMEM is the 0x1800000 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.SO_RCV",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x1"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.SO_RCV is the 0x1 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.TDS_CAN_RUN",
+      "deps": [
+        "kimports.thread_single"
+      ],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x2"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "kimports.thread_single",
+            "len": 1100
+          },
+          "bytes": "75 0b 41 c7 87 00 04 00 00 02 00 00 00 48 8b 4d d0 25 ff f9 ff ff"
+        }
+      ],
+      "why": "The loader's TDS_CAN_RUN value is the state 2 stored into td_state (+0x400) by thread_single on its uniquely distinguished runnable transition on both images."
+    },
+    {
+      "id": "loader.UIO_READ",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x0"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.UIO_READ is the 0x0 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.UIO_SYSSPACE",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x1"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.UIO_SYSSPACE is the 0x1 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.VM_ALLOC_NOBUSY",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x200"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.VM_ALLOC_NOBUSY is the 0x200 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.VM_ALLOC_WIRED",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x20"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.VM_ALLOC_WIRED is the 0x20 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.VM_ALLOC_ZERO",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x40"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.VM_ALLOC_ZERO is the 0x40 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.VM_MEMATTR_DEFAULT",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x6"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.VM_MEMATTR_DEFAULT is the 0x6 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.VREG",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x1"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.VREG is the 0x1 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.__FreeBSD_version",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x10c95a"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.__FreeBSD_version is the 0x10c95a constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.__size_t",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x8"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.__size_t is the 0x8 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.__uintptr_t",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x8"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.__uintptr_t is the 0x8 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.cap_rights_t",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x10"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.cap_rights_t is the 0x10 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.false",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x0"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.false is the 0x0 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.module_t",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x8"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.module_t is the 0x8 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.moduledata_t",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x18"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.moduledata_t is the 0x18 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.off_t",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x8"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.off_t is the 0x8 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.profile.cpu_count",
+      "deps": [
+        "kimports.mp_ncpus"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.mp_ncpus"
+        },
+        {
+          "op": "read",
+          "width": 4
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "The loader's CPU count must be read from the discovered mp_ncpus global rather than carried forward as the 10.60 firmware profile's hard-coded 16."
+    },
+    {
+      "id": "loader.profile.syscall_count",
+      "deps": [
+        "h.sv_size"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.sv_size"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "The loader syscall count is the native sysentvec sv_size, read only after its Native SELF name, sysent pointer, and self-pointer agree; unlike a compile-time ABI constant it changes from 734 on 10.60 to 735 on 13.60."
+    },
+    {
+      "id": "loader.register_t",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x8"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.register_t is the 0x8 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.size_t",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x8"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.size_t is the 0x8 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.ssize_t",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x8"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.ssize_t is the 0x8 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.sysinit_cfunc_t",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x8"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.sysinit_cfunc_t is the 0x8 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.sysinit_nfunc_t",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x8"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.sysinit_nfunc_t is the 0x8 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.true",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x1"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.true is the 0x1 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.u_char",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x1"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.u_char is the 0x1 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.u_int",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x4"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.u_int is the 0x4 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.u_long",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x8"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.u_long is the 0x8 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.uintptr_t",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x8"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.uintptr_t is the 0x8 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.vm_map_t",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x8"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.vm_map_t is the 0x8 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.vm_memattr_t",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x1"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.vm_memattr_t is the 0x1 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.vm_object_t",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x8"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.vm_object_t is the 0x8 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.vm_offset_t",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x8"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.vm_offset_t is the 0x8 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.vm_ooffset_t",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x8"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.vm_ooffset_t is the 0x8 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.vm_paddr_t",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x8"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.vm_paddr_t is the 0x8 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.vm_page_t",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x8"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.vm_page_t is the 0x8 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    },
+    {
+      "id": "loader.vm_prot_t",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x2"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "loader.vm_prot_t is the 0x2 constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+    }
+  ]
+}

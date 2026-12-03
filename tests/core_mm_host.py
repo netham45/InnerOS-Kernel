@@ -37,7 +37,12 @@ def main():
     if a.ps5:
         ps5 = os.path.join(ROOT, "core", "target", "ps5")
         cc += ["-DMOCK_PS5=1", "-DLKL_PS5_MAP2M=1", '-DROOT_DIR="' + ROOT + '"', "-DLKL_TARGET_PS5=1", "-DLKL_CORE_TEST=1", "-DPS5_HOST_TEST=1", "-I" + ps5, "-I" + os.path.join(ROOT, "core", "entry"), "-I" + os.path.join(ROOT, "tests")]
-        extra = [os.path.join(ps5, "ps5_mm_adapt.c"), os.path.join(ps5, "mm_pte.c"), os.path.join(ps5, "ps5_adapt.c"), os.path.join(ps5, "ps5_mm_selftest.c"), os.path.join(ps5, "ps5_ram.c"), os.path.join(ps5, "ps5_ptpool.c"), os.path.join(ps5, "ps5_ram_selftest.c"), os.path.join(ps5, "ps5_mem.c")]
+        table = os.path.join(OUT, "fw-golden.bin")
+        subprocess.run(["python3", os.path.join(ROOT, "tools", "ps5-fw-table-gen.py"),
+                        "--registry", os.path.join(ROOT, "ps5", "fw", "registry.json"),
+                        "--golden-table", table], check=True)
+        cc.append('-DPS5_TEST_FW_TABLE="' + table + '"')
+        extra = [os.path.join(ps5, "ps5_fw.c"), os.path.join(ps5, "ps5_mm_adapt.c"), os.path.join(ps5, "mm_pte.c"), os.path.join(ps5, "ps5_adapt.c"), os.path.join(ps5, "ps5_mm_selftest.c"), os.path.join(ps5, "ps5_ram.c"), os.path.join(ps5, "ps5_ptpool.c"), os.path.join(ps5, "ps5_ram_selftest.c"), os.path.join(ps5, "ps5_mem.c")]
     cc += [os.path.join(ROOT, "tests", "core_mm_host.c")] + [os.path.join(HOST, s) for s in SRC] + [os.path.join(ROOT, "core", "mm", "mm_proj.c"), os.path.join(ROOT, "core", "bridge", "window.c")] + extra + ["-o", exe]
     b = subprocess.run(cc, capture_output=True, text=True)
     runs = []

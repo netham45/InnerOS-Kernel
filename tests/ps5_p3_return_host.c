@@ -2,7 +2,7 @@
  * ps5_p3_return_host.c - the Linux-registers -> user-mode half of the core, run against the RETAIL 10.60 trapframe / pcb layout.
  *
  * What it proves (docs/ps5_p3/return_path.md): the REAL core/vec/vec_regs.c (lkl_vec_regs_to_tf / lkl_vec_regs_from_tf) and the REAL
- * core/proc/proc_start.c proc_frame_init, driven by the kabi the PS5 target fills from core/target/ps5/ps5_bound_table.h, write a trapframe
+ * core/proc/proc_start.c proc_frame_init, driven by the kabi the PS5 target fills from the golden firmware table, write a trapframe
  * and pcb that a model of Sony's 10.60 return-to-user code turns into the intended CPU state.
  *
  * The model (exit_model) is a transcription of the instructions of kernel_1060.bin at raw 0x2524d0-0x2526ed (the common user return:
@@ -18,7 +18,7 @@
 #include <string.h>
 
 #include "proc_internal.h"
-#include "../core/target/ps5/ps5_bound_table.h"
+#include "ps5_fw_golden.h"
 
 typedef uint8_t  U8;
 typedef uint16_t U16;
@@ -64,16 +64,21 @@ static void fill_kabi(void)
     LKL_KABI_OFFSETS(X)
     LKL_KABI_OPTIONAL_OFFSETS(X)
 #undef X
-#define X(s, f, v) abi->s##_##f = (v);
-    PS5_BOUND_KABI_OFFSETS(X)
+#define X(s, f, id) abi->s##_##f = ps5_fw(id);
+    PS5_FW_KABI_OFFSET_FIELDS(X)
 #undef X
-#define X(s, v) abi->sizeof_##s = (v);
-    PS5_BOUND_KABI_SIZES(X)
+#define X(s, id) abi->sizeof_##s = ps5_fw(id);
+    PS5_FW_KABI_SIZE_FIELDS(X)
 #undef X
-#define X(c, v) abi->k_##c = (v);
-    PS5_BOUND_KABI_CONSTS(X)
+#define X(c) abi->k_##c = ps5_fw(PS5_FW_KABI_CONSTANT_##c);
+    X(LKL_KICK_SIG) X(MAXCOMLEN) X(PCATCH) X(PCB_FULL_IRET)
+    X(PS_NOCLDWAIT) X(P_HADTHREADS) X(SA_NODEFER) X(SO_RCV)
+    X(SO_SND) X(SRQ_HOLDTD) X(SYSENT_NARG_SIZE) X(SY_THR_STATIC)
+    X(TDP_EXECVMSPC) X(TDS_CAN_RUN) X(TF_HASSEGS) X(T_PAGEFLT)
+    X(UCODESEL) X(UDATASEL) X(UFSSEL) X(UGSSEL) X(UIO_SYSSPACE)
 #undef X
-    abi->pcb_pcb_save = 0x148;
+    abi->k_SYSENT_FLAGS_SIZE = ps5_fw(PS5_FW_PS5_CONST_SYSENT_FLAGS_SIZE);
+    abi->k_M_EXEC = ps5_fw(PS5_FW_PS5_CONST_M_EXEC);
     abi->k_LDT_MAX = 0;
 #ifdef MUT_TF_RIP
     abi->trapframe_tf_rip = 0xe0;
@@ -453,6 +458,10 @@ static void test_fixed_cases(void)
 
 int main(void)
 {
+    if (ps5_fw_bind_golden()) {
+        fputs("failed to bind golden firmware table\n", stderr);
+        return 1;
+    }
     fill_kabi();
     vec_test_base_stored = on_base_stored;
     check_kabi_literals();

@@ -4,6 +4,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include "ps5_fw_golden.h"
 #include "ps5_pri.c"                           /* the file under test, statics included */
 
 int (*lkl_host_pri_hook)(void *td, int role);
@@ -98,16 +99,24 @@ void lkl_host_threads_each(void (*fn)(void *, const char *, int, void *), void *
 int main(void)
 {
     struct td *t700, *t300, *tneg, *t;
+    CHECK(ps5_fw_bind_golden() == 0);
 
     lock_a = (void *)0x1000; lock_b = (void *)0x2000;
     text = calloc(1, TEXT_SZ);
     imp.thread_lock_flags_ = m_lock; imp.mtx_unlock_spin_flags_ = m_unlock;
-    ps5_pri_sched_override = m_sched; ps5_pri_lend_override = m_lend; ps5_pri_unlend_override = m_unlend;
 
     /* binding reads NO kernel text: the base is an address that faults on any load */
     reset();
     ps5_pri_bind(0x7000000000000000ull, &imp);        /* a noncanonical-adjacent address: any load would fault the test */
+    /* The private scheduler addresses are not in filled_state_1060.json: prove each bound
+     * function pointer equals the registry's golden raw offset plus the supplied base. */
+    CHECK((unsigned long long)(unsigned long)sched_prio_fn == 0x7000000000000000ull + 0x6d0610ull);
+    CHECK((unsigned long long)(unsigned long)sched_lend_fn == 0x7000000000000000ull + 0x6d03a0ull);
+    CHECK((unsigned long long)(unsigned long)sched_unlend_fn == 0x7000000000000000ull + 0x6d1480ull);
+    CHECK((unsigned long long)(unsigned long)sched_user_fn == 0x7000000000000000ull + 0x6d1510ull);
+    CHECK((unsigned long long)(unsigned long)cpuset_set_fn == 0x7000000000000000ull + 0x847710ull);
     CHECK(lkl_host_pri_hook != NULL); CHECK(strcmp(state, "armed") == 0);
+    ps5_pri_sched_override = m_sched; ps5_pri_lend_override = m_lend; ps5_pri_unlend_override = m_unlend;
     /* missing imports */
     reset(); { struct lkl_kimports none; memset(&none, 0, sizeof(none)); ps5_pri_bind((unsigned long long)(unsigned long)text, &none); }
     CHECK(lkl_host_pri_hook == NULL); CHECK(strcmp(state, "no-imports") == 0);

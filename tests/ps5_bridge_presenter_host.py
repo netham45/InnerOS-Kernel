@@ -11,7 +11,7 @@ OUT = ROOT / 'build' / 'ps5-bridge-presenter-host'
 HOST = ('host.c host_wait.c host_mw.c host_sem.c host_mutex.c host_dead.c host_thread.c '
         'host_tls.c host_timer.c host_mem.c host_log.c host_str.c host_ops.c '
         'host_stack.c host_obj.c host_ft.c host_jmp.S').split()
-ADAPTER = ('ps5_tables.c ps5_adapt.c ps5_ad_wait.c ps5_ad_fdnet.c '
+ADAPTER = ('ps5_fw.c mm_pte.c ps5_tables.c ps5_adapt.c ps5_ad_wait.c ps5_ad_fdnet.c '
            'ps5_ad_bridgenet.c ps5_ad_shmkq.c ps5_ad_shmmap.c ps5_ad_gdt.c ps5_ad_ldt.c '
            'ps5_ad_signal.c ps5_sig_scratch.c ps5_ad_fpu.c '
            'ps5_ad_thread1.c ps5_ad_thread2.c ps5_mm_adapt.c ps5_ram.c ps5_ptpool.c ps5_mem.c ps5_pri.c').split()
@@ -34,6 +34,13 @@ FLAGS = ['-O1', '-g', '-no-pie', '-pthread', '-std=gnu11', '-fno-stack-protector
 
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
+    golden = OUT / 'golden.bin'
+    generated = subprocess.run([sys.executable, str(ROOT / 'tools/ps5-fw-table-gen.py'),
+                                '--check', '--golden-table', str(golden)],
+                               capture_output=True, text=True)
+    if generated.returncode:
+        print(generated.stdout, generated.stderr, file=sys.stderr)
+        return generated.returncode
     exe = OUT / 'ps5_bridge_presenter_host'
     build = subprocess.run(['nice', '-n', '19', os.environ.get('CC', 'gcc'), *FLAGS,
                             *map(str, SRC), '-o', str(exe)], capture_output=True, text=True)
@@ -44,7 +51,8 @@ def main():
         print(json.dumps({'build_exit': 0, 'exe': str(exe)}))
         return 0
     try:
-        run = subprocess.run(['nice', '-n', '19', str(exe)], capture_output=True, text=True, timeout=60)
+        run = subprocess.run(['nice', '-n', '19', str(exe)], capture_output=True, text=True, timeout=60,
+                             env={**os.environ, 'PS5_FW_GOLDEN_TABLE': str(golden)})
         result = {'build_exit': 0, 'exit': run.returncode, 'stdout': run.stdout,
                   'stderr': run.stderr, 'timed_out': False}
     except subprocess.TimeoutExpired as ex:

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from ps5_iface_fw_fixture import golden_preamble
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools/lkl-ifacetest'))
@@ -261,7 +262,7 @@ def compile_family(family, body, offset_overrides=None, *, stubs='', extra_secti
                 macro, value = supporting_macro(ident, records[ident])
                 definitions.append(f"#define {macro} {value}u")
     definitions = list(dict.fromkeys(definitions))
-    source = (C_FIXTURE.replace('@DEFINES@', '\n'.join(definitions))
+    source = (golden_preamble() + C_FIXTURE.replace('@DEFINES@', '\n'.join(definitions))
               .replace('@WITNESS_LOADER@', WITNESS_LOADER)
               .replace('@CALLBACK_LOADER@', CALLBACK_LOADER)
               .replace('@FAMILY@', family).replace('@BODY@', body)

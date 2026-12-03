@@ -31,9 +31,8 @@ KERNEL = Path.home() / 'ps5_kernel/kernel_1060.bin'
 
 # (name, which file, old text, new text): each `old` must occur exactly once.
 MUTANTS = [
-    ('fsbase raw offset', 'h', '#define PS5_GDT_RAW_UPDATE_FSBASE 0x4b8cf0ull', '#define PS5_GDT_RAW_UPDATE_FSBASE 0x4b8c80ull'),
-    ('gsbase raw offset', 'h', '#define PS5_GDT_RAW_UPDATE_GSBASE 0x4b8c80ull', '#define PS5_GDT_RAW_UPDATE_GSBASE 0x4b8cf1ull'),
-    ('bind swaps fs/gs', 'c', 'raw.update_fsbase = (void (*)(void *, ps5_u32))(b->text + PS5_GDT_RAW_UPDATE_FSBASE);', 'raw.update_fsbase = (void (*)(void *, ps5_u32))(b->text + PS5_GDT_RAW_UPDATE_GSBASE);'),
+    ('fsbase ID swap', 'c', 'ps5_fw_text(PS5_FW_PS5_FUNC_GDT_UPDATE_FSBASE, b)', 'ps5_fw_text(PS5_FW_PS5_FUNC_GDT_UPDATE_GSBASE, b)'),
+    ('gsbase ID swap', 'c', 'ps5_fw_text(PS5_FW_PS5_FUNC_GDT_UPDATE_GSBASE, b)', 'ps5_fw_text(PS5_FW_PS5_FUNC_GDT_UPDATE_FSBASE, b)'),
     ('fs adapter calls the gs entry', 'c', '    PS5_STAT_INC(stats.fs_calls);\n    raw.update_fsbase(td, base);', '    PS5_STAT_INC(stats.fs_calls);\n    raw.update_gsbase(td, base);'),
     ('gs adapter calls the fs entry', 'c', '    PS5_STAT_INC(stats.gs_calls);\n    raw.update_gsbase(td, base);', '    PS5_STAT_INC(stats.gs_calls);\n    raw.update_fsbase(td, base);'),
     ('fs adapter drops the base', 'c', 'raw.update_fsbase(td, base);', 'raw.update_fsbase(td, base >> 1);'),
@@ -43,8 +42,7 @@ MUTANTS = [
     ('refusal not counted', 'c', '        PS5_STAT_INC(stats.refused);\n        return;\n    }\n    PS5_STAT_INC(stats.fs_calls);', '        return;\n    }\n    PS5_STAT_INC(stats.fs_calls);'),
     ('install ignores the fs prologue', 'c', 'if (prologue_ok((const void *)raw.update_fsbase))', 'if (1)'),
     ('install ignores the gs prologue', 'c', 'if (prologue_ok((const void *)raw.update_gsbase))', 'if (1)'),
-    ('prologue check one byte short', 'c', 'for (i = 0; i < PS5_GDT_PROLOGUE_LEN; i++)', 'for (i = 0; i < PS5_GDT_PROLOGUE_LEN - 1; i++)'),
-    ('prologue byte wrong', 'h', '0x48, 0x39, 0xf8, 0x74, 0x01 }', '0x48, 0x39, 0xf8, 0x75, 0x01 }'),
+    ('prologue check one byte short', 'c', 'for (i = 0; i < len; i++)', 'for (i = 0; i + 1 < len; i++)'),
     ('install swaps the slots', 'c', '    if (prologue_ok((const void *)raw.update_fsbase))\n        *(ps5_u64a *)&imp->update_gdt_fsbase = (ps5_u64)ps5_ki_update_gdt_fsbase;', '    if (prologue_ok((const void *)raw.update_fsbase))\n        *(ps5_u64a *)&imp->update_gdt_fsbase = (ps5_u64)ps5_ki_update_gdt_gsbase;'),
 ]
 
@@ -74,11 +72,13 @@ FACTS += [(0x6bd160, 'push rbp'), (0x6bd164, 'mov rax, qword ptr gs:[0]'), (0x6b
 def build_run(srcdir, tmp, tag, verify=True):
     """verify=True: the test-only prologue gate (-DPS5_GDT_VERIFY_PROLOGUE=1); False: no define = exactly what the blob build compiles (install unconditional, Sony text never read)."""
     exe = tmp / tag
-    cmd = [CC, *FLAGS, *(['-DPS5_GDT_VERIFY_PROLOGUE=1'] if verify else []), '-I' + str(srcdir), str(srcdir / 'ps5_ad_gdt.c'), str(TEST), '-o', str(exe)]
+    cmd = [CC, *FLAGS, *(['-DPS5_GDT_VERIFY_PROLOGUE=1'] if verify else []), '-I' + str(srcdir),
+           str(srcdir / 'ps5_ad_gdt.c'), str(ROOT / 'core/target/ps5/ps5_fw.c'), str(TEST), '-o', str(exe)]
     build = subprocess.run(cmd, capture_output=True, text=True)
     if build.returncode:
         return 'build', build.stderr
-    run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
+    run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60,
+                         env={**os.environ, 'PS5_FW_GOLDEN_TABLE': str(tmp / 'golden.bin')})
     return ('pass' if run.returncode == 0 else 'fail'), run.stdout + run.stderr
 
 
@@ -109,6 +109,8 @@ def main():
     mutate = '--no-mutation' not in sys.argv
     tmp = Path(tempfile.mkdtemp(prefix='ps5adgdt-'))
     try:
+        subprocess.run([sys.executable, str(ROOT / 'tools/ps5-fw-table-gen.py'), '--check',
+                        '--golden-table', str(tmp / 'golden.bin')], check=True)
         state, out = build_run(SRC.parent, tmp, 'real')
         print('real adapter:', state)
         print(out.strip())
@@ -124,15 +126,15 @@ def main():
             print('blob flags: build FAILED\n' + b.stderr)
             return 1
         und = subprocess.run(['nm', '-u', str(tmp / 'blob.o')], capture_output=True, text=True).stdout.split()
-        und = [s for s in und if s not in ('U',)]
+        und = [s for s in und if s not in ('U', 'ps5_fw_text', 'ps5_fw_bytes')]
         print('blob flags: undefined symbols:', und or 'none')
         if und:
             return 1
         doc = DOC.read_text()
         hdr = HDR.read_text()
         for off in ('0x4b8cf0', '0x4b8c80'):
-            if off not in doc or off not in hdr:
-                print(f'doc: {off} missing from the header or docs/ps5_ad/gdt.md')
+            if off not in doc:
+                print(f'doc: {off} missing from docs/ps5_ad/gdt.md')
                 return 1
         print('doc: raw offsets present')
         if KERNEL.exists():

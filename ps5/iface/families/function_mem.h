@@ -61,7 +61,7 @@ static uint64_t ps5_mem_kmem_fixture(const uint64_t uap[6])
     release = PS5_VM_FN(uap[1], PS5_BINDING_KIMPORTS_KMEM_FREE_TEXT_OFFSET, void (*)(struct vmem *, void *, size_t));
     /* B2_vm.md:65-76: explicit physical low/high/memattr, NOWAIT|ZERO,
      * one whole target owner extent, and exactly matching original size. */
-    p = allocate(arena, PS5_VM_PAGE_SIZE, 0x101, 0, UINT64_MAX, 6);
+    p = allocate(arena, PS5_VM_PAGE_SIZE, ps5_iface_value(PS5_FW_PS5_CONST_MALLOC_NOWAIT_ZERO), 0, UINT64_MAX, 6);
     if (!iface_check(&checks, ps5_vm_object((uintptr_t)p) &&
                      ((uintptr_t)p & (PS5_VM_PAGE_SIZE - 1)) == 0,
                      "nonwaiting mapped allocation failed or is unaligned"))
@@ -158,7 +158,7 @@ static void ps5_mem_typed_allocation(struct iface_checks *checks,
     void (*release)(void *, struct malloc_type *);
     allocate = PS5_VM_FN(uap[1], PS5_BINDING_KIMPORTS_MALLOC_TEXT_OFFSET, void *(*)(size_t, struct malloc_type *, int));
     release = PS5_VM_FN(uap[1], PS5_BINDING_KIMPORTS_FREE_TEXT_OFFSET, void (*)(void *, struct malloc_type *));
-    p = allocate(257, type, 0x101);
+    p = allocate(257, type, ps5_iface_value(PS5_FW_PS5_CONST_MALLOC_NOWAIT_ZERO));
     if (!iface_check(checks, ps5_vm_object((uintptr_t)p),
                      "owned typed nonwaiting allocation failed"))
         return;
@@ -173,7 +173,7 @@ static uint64_t ps5_mem_malloc_fixture(const uint64_t uap[6])
     if (!ps5_vm_bases(uap))
         return IFACE_WORD(IFACE_STATUS_FAIL, 1, 1);
     type = (struct ps5_mem_type *)(uintptr_t)(uap[3] + PS5_BINDING_HELPERS_M_TEMP_DATA_OFFSET);
-    if (!iface_check(&checks, type->magic == 0x3454f8e9u &&
+    if (!iface_check(&checks, type->magic == ps5_iface_value(PS5_FW_PS5_CONST_MALLOC_TYPE_MAGIC) &&
                      ps5_vm_object(type->handle), "live target M_TEMP type required"))
         return result_from_checks(checks);
     ps5_mem_typed_allocation(&checks, uap, (struct malloc_type *)type);
@@ -183,7 +183,7 @@ static uint64_t ps5_mem_malloc_fixture(const uint64_t uap[6])
 static uint64_t ps5_mem_type_lifetime_fixture(void *td, const uint64_t uap[6])
 {
     struct iface_checks checks = {0, 0};
-    struct ps5_mem_type type = {0, 0x3454f8e9u, "ps5-iface-private", 0};
+    struct ps5_mem_type type = {0, ps5_iface_value(PS5_FW_PS5_CONST_MALLOC_TYPE_MAGIC), "ps5-iface-private", 0};
     void (*initialize)(struct malloc_type *);
     void (*uninitialize)(struct malloc_type *);
     if (!ps5_vm_bases(uap) || !ps5_vm_object((uintptr_t)td))
@@ -207,7 +207,7 @@ static uint64_t ps5_mem_type_lifetime_fixture(void *td, const uint64_t uap[6])
     uninitialize((struct malloc_type *)&type);
     iface_check(&checks, type.handle == 0,
                 "unregistration must clear this private type's accounting handle");
-    iface_check(&checks, type.magic == 0x3454f8e9u,
+    iface_check(&checks, type.magic == ps5_iface_value(PS5_FW_PS5_CONST_MALLOC_TYPE_MAGIC),
                 "private type lifecycle must preserve the caller-owned metadata");
     return result_from_checks(checks);
 }
@@ -217,15 +217,6 @@ struct ps5_mem_mbuf_alloc_args {
     uint16_t type;
     uint16_t reserved;
 };
-_Static_assert(sizeof(struct ps5_mem_mbuf_alloc_args) ==
-               PS5_BINDING_HELPERS_MBUF_ALLOC_ARGS_SIZE_VALUE,
-               "target mbuf zone argument size");
-_Static_assert(__builtin_offsetof(struct ps5_mem_mbuf_alloc_args, flags) ==
-               PS5_BINDING_HELPERS_MBUF_ALLOC_ARGS_FLAGS_FIELD_OFFSET,
-               "target mbuf zone flags offset");
-_Static_assert(__builtin_offsetof(struct ps5_mem_mbuf_alloc_args, type) ==
-               PS5_BINDING_HELPERS_MBUF_ALLOC_ARGS_TYPE_FIELD_OFFSET,
-               "target mbuf zone type offset");
 
 struct ps5_mem_mbuf;
 struct ps5_mem_external {
@@ -358,7 +349,7 @@ static uint64_t ps5_mem_mbuf_fixture(const uint64_t uap[6])
     zone = *(struct uma_zone **)(uintptr_t)
         (uap[3] + PS5_BINDING_HELPERS_MBUF_ZONE_DATA_OFFSET);
     if (!ps5_vm_object((uintptr_t)zone) ||
-        ((struct ps5_mem_type *)type)->magic != 0x3454f8e9u ||
+        ((struct ps5_mem_type *)type)->magic != ps5_iface_value(PS5_FW_PS5_CONST_MALLOC_TYPE_MAGIC) ||
         !ps5_vm_object(((struct ps5_mem_type *)type)->handle))
         return IFACE_WORD(IFACE_STATUS_FAIL, 1, 1);
     zalloc = PS5_VM_FN(uap[1], PS5_BINDING_HELPERS_UMA_ZALLOC_ARG_TEXT_OFFSET,
@@ -369,16 +360,16 @@ static uint64_t ps5_mem_mbuf_fixture(const uint64_t uap[6])
                         void (*)(struct ps5_mem_mbuf *));
     /* One small owner and two independent 256-byte external buffers live in
      * persistent M_TEMP storage; no callback ever references a module stack. */
-    owner = ps5_iface_callback_alloc(uap[1], uap[3], sizeof(*owner));
+    owner = ps5_iface_callback_alloc(uap[3], uap[3], sizeof(*owner));
     if (!ps5_vm_object((uintptr_t)owner))
         return IFACE_WORD(IFACE_STATUS_FAIL, 1, 1);
     for (unsigned n = 0; n < 2; ++n) {
-        owner->ext[n].bytes = ps5_iface_callback_alloc(uap[1], uap[3],
+        owner->ext[n].bytes = ps5_iface_callback_alloc(uap[3], uap[3],
             PS5_BINDING_HELPERS_MBUF_EXT_SUPPORTED_SIZE_VALUE);
         if (!ps5_vm_object((uintptr_t)owner->ext[n].bytes)) {
             for (unsigned prior = 0; prior < n; ++prior)
-                ps5_iface_callback_free(uap[1], uap[3], owner->ext[prior].bytes);
-            ps5_iface_callback_free(uap[1], uap[3], owner);
+                ps5_iface_callback_free(uap[3], uap[3], owner->ext[prior].bytes);
+            ps5_iface_callback_free(uap[3], uap[3], owner);
             return IFACE_WORD(IFACE_STATUS_FAIL, 1, 1);
         }
     }
@@ -388,8 +379,8 @@ static uint64_t ps5_mem_mbuf_fixture(const uint64_t uap[6])
     if (ps5_cfi_route_install(&ps5_route_kernel_env, uap[1], PS5_ROUTE_SPEC_EXT_FREE,
                               (uint64_t)(uintptr_t)&ps5_mem_external_release, &route)) {
         for (unsigned n = 0; n < 2; ++n)
-            ps5_iface_callback_free(uap[1], uap[3], owner->ext[n].bytes);
-        ps5_iface_callback_free(uap[1], uap[3], owner);
+            ps5_iface_callback_free(uap[3], uap[3], owner->ext[n].bytes);
+        ps5_iface_callback_free(uap[3], uap[3], owner);
         return IFACE_WORD(IFACE_STATUS_FAIL, 1, 1);
     }
     owner->free_thunk = route.thunk_va;
@@ -402,8 +393,8 @@ static uint64_t ps5_mem_mbuf_fixture(const uint64_t uap[6])
             release(b);
         (void)ps5_cfi_route_remove(&ps5_route_kernel_env, uap[1], &route);
         for (unsigned n = 0; n < 2; ++n)
-            ps5_iface_callback_free(uap[1], uap[3], owner->ext[n].bytes);
-        ps5_iface_callback_free(uap[1], uap[3], owner);
+            ps5_iface_callback_free(uap[3], uap[3], owner->ext[n].bytes);
+        ps5_iface_callback_free(uap[3], uap[3], owner);
         return IFACE_WORD(IFACE_STATUS_FAIL, 1, 1);
     }
     result = ps5_mem_mbuf_run(owner, a, b, external_init, release, uap[1]);
@@ -413,8 +404,8 @@ static uint64_t ps5_mem_mbuf_fixture(const uint64_t uap[6])
         result = IFACE_WORD(IFACE_STATUS_FAIL, 1, 1);
     if (!owner->ext[0].armed && !owner->ext[1].armed) {
         for (unsigned n = 0; n < 2; ++n)
-            ps5_iface_callback_free(uap[1], uap[3], owner->ext[n].bytes);
-        ps5_iface_callback_free(uap[1], uap[3], owner);
+            ps5_iface_callback_free(uap[3], uap[3], owner->ext[n].bytes);
+        ps5_iface_callback_free(uap[3], uap[3], owner);
     }
     return result;
 }

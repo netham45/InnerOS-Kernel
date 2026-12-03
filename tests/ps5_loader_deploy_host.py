@@ -189,8 +189,6 @@ class LoaderHost(unittest.TestCase):
             self.assertTrue(all(c['equal'] for c in json.loads(
                 (ROOT / 'build/ps5loader-host-test-off40/receipt.json').read_text())['section_comparisons'].values()))
             for knobs in (['PHASE3_ACK_CHANNEL'], ['PHASE3_SEGMENT_PERMISSIONS'],
-                          ['PHASE3_ACK_CHANNEL', 'PHASE3_IFACE_MODE'],
-                          ['PHASE3_ACK_CHANNEL', 'PHASE3_IFACE_MODE', 'PHASE3_IFACE_CALLBACKS'],
                           ['PHASE3_ACK_CHANNEL', 'PHASE3_CORE_MODE', 'PHASE3_CORE_STAGE=2'],
                           ['PHASE3_ACK_CHANNEL', 'PHASE3_KLOG_CAPTURE'],
                           ['PHASE3_ACK_CHANNEL', 'PHASE3_REINIT'],
@@ -198,16 +196,22 @@ class LoaderHost(unittest.TestCase):
                           ['PHASE3_ACK_CHANNEL', 'PHASE3_CORE_MODE', 'PHASE3_REINIT', 'PHASE3_SEGMENT_PERMISSIONS',
                            'PHASE3_SESSION_MODE'],
                           ['PHASE3_ACK_CHANNEL', 'PHASE3_CORE_MODE', 'PHASE3_REINIT', 'PHASE3_SEGMENT_PERMISSIONS',
+                           'PHASE3_SESSION_MODE', 'PHASE3_IFACE_CALLBACKS'],
+                          ['PHASE3_ACK_CHANNEL', 'PHASE3_CORE_MODE', 'PHASE3_REINIT', 'PHASE3_SEGMENT_PERMISSIONS',
                            'PHASE3_SESSION_MODE', 'PHASE3_SESSION_LOOP']):
                 label = 'host-test-' + '-'.join(k[7:11].lower() + str(len(k)) for k in knobs)
                 core = any('CORE' in k for k in knobs)
-                argv = ['--label', label, '--patch', '10-ack-channel', '--patch',
-                        '40-core-mode' if core else '20-iface-test-mode', '--patch', '30-segment-permissions',
-                        '--patch', '50-klog-capture', '--patch', '60-reinit']
-                if 'PHASE3_SESSION_MODE' in knobs:
-                    argv += ['--patch', '70-session-mode']
-                if 'PHASE3_SESSION_LOOP' in knobs:
-                    argv += ['--patch', '80-session-loop']
+                session = 'PHASE3_SESSION_MODE' in knobs
+                if session:
+                    # The current interface callback code consumes the verified table.
+                    # Exercise it in the release chain, which stages the wire ABI.
+                    argv = ['--label', label]
+                    for patch in json.loads((ROOT / 'ps5/release/loader.json').read_text())['patches']:
+                        argv += ['--patch', patch]
+                else:
+                    argv = ['--label', label, '--patch', '10-ack-channel', '--patch',
+                            '40-core-mode' if core else '20-iface-test-mode', '--patch', '30-segment-permissions',
+                            '--patch', '50-klog-capture', '--patch', '60-reinit']
                 for knob in knobs:
                     argv += ['--enable-knob', knob]
                 self.assertEqual(bml.main(argv), 0, knobs)

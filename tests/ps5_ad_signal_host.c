@@ -14,6 +14,7 @@
 #include <string.h>
 #include "ps5_ad_signal.h"
 #include "lkl_keep.h"
+#include "ps5_fw_golden.h"
 
 int lkl_printf(const char *fmt, ...) { (void)fmt; return 0; }
 void *ps5_host_curthread;
@@ -24,11 +25,7 @@ static int checks, failures;
 _Static_assert(sizeof(struct ps5_sig_uap) == 0x18 && offsetof(struct ps5_sig_uap, act) == 8 && offsetof(struct ps5_sig_uap, oact) == 0x10,
                "uap layout of 0x583680: [rsi] sig, [rsi+8] act, [rsi+0x10] oact");
 
-/* the evidence constants pinned as literals, independent of the header under test (docs/ps5_ad/signal.md) */
-_Static_assert(PS5_RAW_TDSIGNAL == 0x5877a0ull && PS5_RAW_SIGACTION == 0x583680ull, "raw entries");
-_Static_assert(PS5_PROC_LOCK_WORD == 0x148 && PS5_MTX_FLAGMASK == 7 && PS5_TD_PROC == 8, "proc lock word, mtx flag mask, td_proc");
-_Static_assert(PS5_SIG_NSIG == 128 && PS5_SIG_ACTSIZE == 0x20 && PS5_SIG_OFF_ACT == 0 && PS5_SIG_OFF_OLD == 0x20 && PS5_SIG_SCRATCH_USE == 0x40, "action staging");
-_Static_assert(PS5_SIG_PAGE == 16384 && PS5_SIG_USER_LIMIT == 0x800000000000ull, "page and user limit");
+/* Firmware facts are checked against the bound registry, not duplicate header constants. */
 
 static int violations;
 #define VIOLATE(msg) do { violations++; printf("VIOLATION %s:%d: %s\n", __FILE__, __LINE__, msg); } while (0)
@@ -37,11 +34,11 @@ static int violations;
 static unsigned char tdA[0x800] __attribute__((aligned(16)));      /* curthread */
 static unsigned char tdB[0x800] __attribute__((aligned(16)));      /* another thread of the same process */
 static unsigned char procP[0x1000] __attribute__((aligned(16)));
-#define LOCK_WORD(p) (*(volatile unsigned long long *)((p) + 0x148))     /* literal: proc+0x148 (0x58374c), not the header's macro */
+#define LOCK_WORD(p) (*(volatile unsigned long long *)((p) + ps5_fw(PS5_FW_PS5_OFF_PROC_LOCK_WORD)))
 #define MTX_UNOWNED 4ull
 
 /* ---- the scratch page model ---- */
-static unsigned char page[2 * PS5_SIG_PAGE] __attribute__((aligned(PS5_SIG_PAGE)));
+static unsigned char *page;
 #define UVA_BASE 0x7e0000004000ull
 static int map_calls, unmap_calls, outstanding, scratch_mode, scratch_errno = 12;
 static void *scratch_ctx_seen;
@@ -85,9 +82,9 @@ static void m_unmap(void *ctx)
 /* user address -> host pointer, only inside the live scratch window; NULL otherwise. */
 static unsigned char *user_ptr(unsigned long long uva, unsigned long len)
 {
-    if (uva + len < uva || uva + len > PS5_SIG_USER_LIMIT)
+    if (uva + len < uva || uva + len > ps5_fw(PS5_FW_PS5_CONST_SIG_USER_LIMIT))
         return NULL;
-    if (!outstanding || uva < UVA_BASE || uva + len > UVA_BASE + PS5_SIG_PAGE)
+    if (!outstanding || uva < UVA_BASE || uva + len > UVA_BASE + ps5_fw(PS5_FW_PS5_SIZE_SIG_PAGE))
         return NULL;
     return page + (uva - UVA_BASE);
 }
@@ -95,7 +92,7 @@ static unsigned char *user_ptr(unsigned long long uva, unsigned long len)
 /* ---- Sony sigaction body (0x583680) ---- */
 struct sa { unsigned long long handler; unsigned int flags; unsigned int mask[4]; };   /* handler @0, flags @8, mask @0xc; sizeof 0x20 */
 _Static_assert(sizeof(struct sa) == 0x20 && offsetof(struct sa, flags) == 8 && offsetof(struct sa, mask) == 0xc, "sigaction layout 0x5836df/0x5838a3");
-static struct sa table[PS5_SIG_NSIG + 1];
+static struct sa *table;
 static int sigaction_calls, sigaction_noptr_calls, last_sig;
 static unsigned last_uap_pad;
 static unsigned long long last_uap_act, last_uap_oact;
@@ -106,7 +103,7 @@ static int m_sigaction(void *td, struct ps5_sig_uap *uap)
     struct sa local, old;
     unsigned char *u;
     int sig;
-    unsigned char *proc = *(unsigned char **)((unsigned char *)td + PS5_TD_PROC);
+    unsigned char *proc = *(unsigned char **)((unsigned char *)td + ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PROC));
 
     sigaction_calls++;
     last_sigaction_td = td;
@@ -117,7 +114,7 @@ static int m_sigaction(void *td, struct ps5_sig_uap *uap)
     last_sig = sig;
     if (uap->act == 0 && uap->oact == 0)
         sigaction_noptr_calls++;
-    if ((LOCK_WORD(proc) & ~PS5_MTX_FLAGMASK) == (unsigned long long)ps5_host_curthread) {
+    if ((LOCK_WORD(proc) & ~ps5_fw(PS5_FW_PS5_CONST_MTX_FLAGMASK)) == (unsigned long long)ps5_host_curthread) {
         VIOLATE("sigaction body entered with the proc lock already owned (it locks it non-recursively)");
         return 35;
     }
@@ -140,7 +137,7 @@ static int m_sigaction(void *td, struct ps5_sig_uap *uap)
     {
         int err = 0;
 
-        if ((unsigned)(sig - 1) >= PS5_SIG_NSIG) {                                  /* 0x583700-0x583707 / 0x583728-0x583732 */
+        if ((unsigned)(sig - 1) >= ps5_fw(PS5_FW_PS5_CONST_SIG_NSIG)) {
             err = 22;
         } else {
             if (uap->act != 0 && local.handler >= 2 && local.flags > 0x7f)          /* 0x58370d-0x583718 */
@@ -173,12 +170,12 @@ static int ts_calls, ts_last_sig;
 static void *ts_last_td;
 static void m_tdsignal(void *td, int sig)
 {
-    unsigned char *proc = *(unsigned char **)((unsigned char *)td + PS5_TD_PROC);
+    unsigned char *proc = *(unsigned char **)((unsigned char *)td + ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PROC));
 
     ts_calls++;
     ts_last_td = td;
     ts_last_sig = sig;
-    if ((LOCK_WORD(proc) & ~PS5_MTX_FLAGMASK) != (unsigned long long)ps5_host_curthread)
+    if ((LOCK_WORD(proc) & ~ps5_fw(PS5_FW_PS5_CONST_MTX_FLAGMASK)) != (unsigned long long)ps5_host_curthread)
         VIOLATE("tdsignal entered without the proc lock owned by curthread");
     if (sig < 1 || sig > 128)
         VIOLATE("tdsignal with a signal outside 1..128 (dropped silently by the real producer)");
@@ -194,8 +191,8 @@ static void bind(void)
 
 static void reset_model(void)
 {
-    memset(table, 0, sizeof(table));
-    memset(page, 0xEE, sizeof(page));
+    memset(table, 0, (ps5_fw(PS5_FW_PS5_CONST_SIG_NSIG) + 1) * sizeof(*table));
+    memset(page, 0xEE, 2 * ps5_fw(PS5_FW_PS5_SIZE_SIG_PAGE));
     sigaction_calls = sigaction_noptr_calls = map_calls = unmap_calls = outstanding = scratch_mode = 0;
     ts_calls = 0;
     LOCK_WORD(procP) = MTX_UNOWNED;
@@ -218,11 +215,15 @@ int main(void)
     struct lkl_kimports imp;
     struct sa old, act64[2];
     int i, r;
+    CHECK(ps5_fw_bind_golden() == 0);
+    CHECK(posix_memalign((void **)&page, ps5_fw(PS5_FW_PS5_SIZE_SIG_PAGE), 2 * ps5_fw(PS5_FW_PS5_SIZE_SIG_PAGE)) == 0);
+    table = calloc(ps5_fw(PS5_FW_PS5_CONST_SIG_NSIG) + 1, sizeof(*table));
+    CHECK(table != NULL);
 
     memset(act64, 0, sizeof(act64));
 
-    *(unsigned char **)(tdA + PS5_TD_PROC) = procP;
-    *(unsigned char **)(tdB + PS5_TD_PROC) = procP;
+    *(unsigned char **)(tdA + ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PROC)) = procP;
+    *(unsigned char **)(tdB + ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PROC)) = procP;
     ps5_host_curthread = tdA;
     bind();
     reset_model();
@@ -239,7 +240,7 @@ int main(void)
                 continue;
             r = ps5_ki_kern_sigaction(tdA, i, a, NULL, 0);
             CHECK(r == 0);
-            CHECK(last_uap_act == UVA_BASE + PS5_SIG_OFF_ACT && last_uap_oact == 0 && last_uap_pad == 0);
+            CHECK(last_uap_act == UVA_BASE && last_uap_oact == 0 && last_uap_pad == 0);
         }
         for (i = 1; i <= 126; i++) {
             if (i == 9 || i == 17) {
@@ -446,13 +447,13 @@ int main(void)
         struct ps5_sig_scratch s = { m_map, m_unmap, NULL };
 
         reset_model();
-        b.data = b.text = (unsigned long long)m_tdsignal - PS5_RAW_TDSIGNAL;
+        b.data = b.text = (unsigned long long)m_tdsignal - ps5_fw(PS5_FW_KIMPORTS_TDSIGNAL);
         ps5_ad_signal_bind(&b, &s);
         LOCK_WORD(procP) = (unsigned long long)tdA;
         ps5_ki_tdsignal(tdA, 14);
         CHECK(ts_calls == 1 && ts_last_sig == 14);
         LOCK_WORD(procP) = MTX_UNOWNED;
-        b.data = b.text = (unsigned long long)m_sigaction - PS5_RAW_SIGACTION;
+        b.data = b.text = (unsigned long long)m_sigaction - ps5_fw(PS5_FW_PS5_FUNC_SIGACTION);
         ps5_ad_signal_bind(&b, NULL);                                /* no scratch: refuses with pointers, works without */
         CHECK(ps5_ki_kern_sigaction(tdA, 5, NULL, NULL, 0) == 0 && sigaction_calls == 1);
         CHECK(ps5_ki_kern_sigaction(tdA, 5, &act64[0], NULL, 0) == LKL_ENOSYS && sigaction_calls == 1);

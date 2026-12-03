@@ -36,7 +36,7 @@ ps5_data_ticks(uintptr_t address, void *td, const uint64_t uap[6])
     clock((struct timespec *)&before);
     first = *(const volatile uint32_t *)address;
     /* One bounded kernel-owned timeout; its callback is kernel text, not ours. */
-    error = pause_ticks("iface ticks", 2 * tick_sbt, 0, 0x100);
+    error = pause_ticks("iface ticks", 2 * tick_sbt, 0, ps5_iface_value(PS5_FW_PS5_CONST_PAUSE_HARDCLOCK));
     last = *(const volatile uint32_t *)address;
     clock((struct timespec *)&after);
     delta = last - first;
@@ -238,7 +238,7 @@ ps5_data_identity(unsigned kind, uintptr_t address, const uint64_t uap[6])
             uap[3], canonical, "soname", sizeof("soname"));
         iface_check(&checks,
             *(const uint32_t *)(address +
-                PS5_BINDING_HELPERS_MALLOC_TYPE_KS_MAGIC_FIELD_OFFSET) == 0x3454f8e9u,
+                PS5_BINDING_HELPERS_MALLOC_TYPE_KS_MAGIC_FIELD_OFFSET) == ps5_iface_value(PS5_FW_PS5_CONST_MALLOC_TYPE_MAGIC),
             "persistent socket-name malloc type retains native magic");
     } else if (kind == 14) {
         canonical = uap[3] + PS5_BINDING_HELPERS_SYSCTL_KERN_OID_IDENTITY_ORACLE_DATA_OFFSET;

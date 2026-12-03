@@ -1,0 +1,19 @@
+#ifndef PS5_FW_H
+#define PS5_FW_H
+
+#include "ps5_abi.h"
+#include "ps5_fw_ids.h"
+
+struct ps5_cfi_route_spec;
+
+/* Generated maximum pool plus 64 bytes of wire-format growth headroom. */
+#define PS5_FW_TABLE_MAX (PS5_FW_TABLE_BYTES_MAX + 64u)
+
+int ps5_fw_validate(const void *table, ps5_u64 size);
+int ps5_fw_bind(const void *table, ps5_u64 size);
+ps5_u64 ps5_fw(enum ps5_fw_id id);
+ps5_u64 ps5_fw_text(enum ps5_fw_id id, const struct ps5_bases *bases);
+const ps5_u8 *ps5_fw_bytes(enum ps5_fw_id id, ps5_u32 *len);
+void ps5_fw_route(enum ps5_fw_id id, struct ps5_cfi_route_spec *out);
+
+#endif

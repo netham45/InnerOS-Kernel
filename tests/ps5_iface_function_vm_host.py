@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from ps5_iface_fw_fixture import golden_preamble
 
 ROOT = Path(__file__).resolve().parents[1]
 FAMILY = 'function_vm'
@@ -101,7 +102,7 @@ class FamilyHostTests(unittest.TestCase):
 
     def test_family_c_body(self):
         source = r"""
-#define _GNU_SOURCE
+#define _GNU_SOURCE 1
 #include <assert.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -350,7 +351,7 @@ __CASE_ASSERTIONS__
             assertions.append(f'    assert(ps5_iface_{FAMILY}(~0u, NULL, NULL) == IFACE_WORD(IFACE_STATUS_NOT_IMPLEMENTED, 0, 1));')
             source = source.replace('__CASE_MACROS__', '\n'.join(macros))
             source = source.replace('__CASE_ASSERTIONS__', '\n'.join(assertions))
-            path.write_text(source)
+            path.write_text(golden_preamble() + source)
             subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror',
                             '-I', str(ROOT), str(path), '-o', str(executable)], check=True)
             subprocess.run([str(executable)], check=True)

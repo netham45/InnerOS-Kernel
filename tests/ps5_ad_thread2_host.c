@@ -10,7 +10,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include "ps5_ad_thread2.h"
-#include "ps5_bound_table.h"
+#include "ps5_fw.h"
+#include "ps5_fw_golden.h"
 #include "lkl_keep.h"
 
 static int ring_lines;
@@ -179,13 +180,6 @@ static const struct ps5_ad_thread2_raw model = {
 
 static void reset_log(void) { order[0] = 0; norder = 0; ring_lines = 0; last_line[0] = 0; }
 
-static long kabi(const char *s, const char *f)
-{
-#define X(s_, f_, v) if (!strcmp(s, #s_) && !strcmp(f, #f_)) return v;
-    PS5_BOUND_KABI_OFFSETS(X)
-#undef X
-    return -1;
-}
 
 int main(void)
 {
@@ -195,44 +189,42 @@ int main(void)
     struct ps5_bases b;
     int i;
 
-    /* ---- the constants against the generated survey table (kabi offsets) and the independently typed disassembly values ---- */
-    CHECK(kabi("proc", "p_ucred") == PS5_T2_P_UCRED && PS5_T2_P_UCRED == 0x40);
-    CHECK(kabi("proc", "p_mtx") + kabi("mtx", "mtx_lock") == PS5_T2_P_LOCK && PS5_T2_P_LOCK == 0x148);
-    CHECK(kabi("thread", "td_ucred") == PS5_T2_TD_UCRED && PS5_T2_TD_UCRED == 0x140);
-    CHECK(kabi("thread", "td_proc") == PS5_T2_TD_PROC && PS5_T2_TD_PROC == 0x8);
-    CHECK(kabi("thread", "td_pcb") == PS5_T2_TD_PCB && PS5_T2_TD_PCB == 0x3f8);
-    CHECK(kabi("thread", "td_frame") == PS5_T2_TD_FRAME && PS5_T2_TD_FRAME == 0x460);
-    CHECK(kabi("thread", "td_kstack") == PS5_T2_TD_KSTACK && PS5_T2_TD_KSTACK == 0x470);
-    CHECK(kabi("thread", "td_kstack_pages") == PS5_T2_TD_KSTACK_PAGES && PS5_T2_TD_KSTACK_PAGES == 0x478);
-#define X(s_, v) if (!strcmp(#s_, "trapframe")) CHECK((v) == PS5_T2_FRAME_BELOW_PCB);
-    PS5_BOUND_KABI_SIZES(X)
-#undef X
-    CHECK(PS5_T2_PCB_SIZE == 0x1c0 && PS5_T2_PAGE_SHIFT == 14 && PS5_T2_FPU_ALIGN == 64 && PS5_T2_SINGLE_EXIT == 1 && PS5_T2_EINVAL == 22);
-    CHECK(PS5_T2_MTX_FLAGS == 7);
-    /* the raw entries the bound table carries for the three imports are the ones the adapters call */
-#define X(f_, sp, off, v, ad) if (!strcmp(#f_, "cpu_copy_thread")) CHECK((off) == 0xa50c70ull && PS5_RAW_CPU_COPY_THREAD == (off)); \
-    if (!strcmp(#f_, "thread_single")) CHECK((off) == 0xb89350ull && PS5_RAW_THREAD_SINGLE == (off)); \
-    if (!strcmp(#f_, "endpoint_cred_set")) CHECK((off) == 0x2f57a0ull && PS5_RAW_PROC_SET_CRED == (off)); \
-    if (!strcmp(#f_, "crhold")) CHECK((off) == 0x2f7590ull && PS5_RAW_CRHOLD == (off)); \
-    if (!strcmp(#f_, "crfree")) CHECK((off) == 0x2f57c0ull && PS5_RAW_CRFREE == (off)); \
-    if (!strcmp(#f_, "mtx_lock_flags_")) CHECK((off) == 0x4eec40ull && PS5_RAW_MTX_LOCK == (off)); \
-    if (!strcmp(#f_, "mtx_unlock_flags_")) CHECK((off) == 0x4ef1d0ull && PS5_RAW_MTX_UNLOCK == (off));
-    PS5_BOUND_KIMPORTS(X)
-#undef X
-    CHECK(PS5_RAW_EXT_STATE_SIZE == 0x39f5f08ull);
+    if (ps5_fw_bind_golden() != 0) return 2;
+    CHECK(ps5_fw(PS5_FW_KABI_OFFSET_PROC_P_UCRED) == 0x40);
+    CHECK(ps5_fw(PS5_FW_PS5_OFF_T2_P_LOCK) == 0x148);
+    CHECK(ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_UCRED) == 0x140);
+    CHECK(ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PROC) == 0x8);
+    CHECK(ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PCB) == 0x3f8);
+    CHECK(ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_FRAME) == 0x460);
+    CHECK(ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_KSTACK) == 0x470);
+    CHECK(ps5_fw(PS5_FW_PS5_SIZE_T2_TD_KSTACK_PAGES) == 0x478);
+    CHECK(ps5_fw(PS5_FW_PS5_OFF_THREAD_FRAME_BELOW_PCB) == 0x110);
+    CHECK(ps5_fw(PS5_FW_PS5_SIZE_T2_PCB_SIZE) == 0x1c0 &&
+          ps5_fw(PS5_FW_PS5_SIZE_T2_PAGE_SHIFT) == 14 &&
+          ps5_fw(PS5_FW_PS5_CONST_T2_FPU_ALIGN) == 64 &&
+          ps5_fw(PS5_FW_PS5_CONST_T2_SINGLE_EXIT) == 1 && PS5_T2_EINVAL == 22);
+    CHECK(ps5_fw(PS5_FW_PS5_CONST_T2_MTX_FLAGS) == 7);
+    CHECK(ps5_fw(PS5_FW_KIMPORTS_CPU_COPY_THREAD) == 0xa50c70ull);
+    CHECK(ps5_fw(PS5_FW_KIMPORTS_THREAD_SINGLE) == 0xb89350ull);
+    CHECK(ps5_fw(PS5_FW_KIMPORTS_ENDPOINT_CRED_SET) == 0x2f57a0ull);
+    CHECK(ps5_fw(PS5_FW_KIMPORTS_CRHOLD) == 0x2f7590ull);
+    CHECK(ps5_fw(PS5_FW_KIMPORTS_CRFREE) == 0x2f57c0ull);
+    CHECK(ps5_fw(PS5_FW_KIMPORTS_MTX_LOCK_FLAGS_) == 0x4eec40ull);
+    CHECK(ps5_fw(PS5_FW_KIMPORTS_MTX_UNLOCK_FLAGS_) == 0x4ef1d0ull);
+    CHECK(ps5_fw(PS5_FW_PS5_DATA_AD_FPU_SAVE_CAP) == 0x39f5f08ull);
 
     /* ---- bind: text + raw offset, one data word ---- */
     b.text = 0x10000000ull; b.data = b.text;
     ps5_ad_thread2_bind(&b);
     ps5_ad_thread2_get_raw(&got);
-    CHECK((u64)got.cpu_copy_thread == b.text + 0xa50c70ull);
-    CHECK((u64)got.thread_single == b.text + 0xb89350ull);
-    CHECK((u64)got.proc_set_cred == b.text + 0x2f57a0ull);
-    CHECK((u64)got.crhold == b.text + 0x2f7590ull);
-    CHECK((u64)got.crfree == b.text + 0x2f57c0ull);
-    CHECK((u64)got.mtx_lock == b.text + 0x4eec40ull);
-    CHECK((u64)got.mtx_unlock == b.text + 0x4ef1d0ull);
-    CHECK((u64)got.ext_state_size == b.text + 0x39f5f08ull);
+    CHECK((u64)got.cpu_copy_thread == ps5_fw_text(PS5_FW_KIMPORTS_CPU_COPY_THREAD, &b));
+    CHECK((u64)got.thread_single == ps5_fw_text(PS5_FW_KIMPORTS_THREAD_SINGLE, &b));
+    CHECK((u64)got.proc_set_cred == ps5_fw_text(PS5_FW_KIMPORTS_ENDPOINT_CRED_SET, &b));
+    CHECK((u64)got.crhold == ps5_fw_text(PS5_FW_KIMPORTS_CRHOLD, &b));
+    CHECK((u64)got.crfree == ps5_fw_text(PS5_FW_KIMPORTS_CRFREE, &b));
+    CHECK((u64)got.mtx_lock == ps5_fw_text(PS5_FW_KIMPORTS_MTX_LOCK_FLAGS_, &b));
+    CHECK((u64)got.mtx_unlock == ps5_fw_text(PS5_FW_KIMPORTS_MTX_UNLOCK_FLAGS_, &b));
+    CHECK((u64)got.ext_state_size == ps5_fw_text(PS5_FW_PS5_DATA_AD_FPU_SAVE_CAP, &b));
     ps5_ad_thread2_bind_raw(&model);
 
     /* ---- install ---- */

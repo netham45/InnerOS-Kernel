@@ -14,6 +14,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include "ps5_ad_fpu.h"
+#include "ps5_fw.h"
+#include "ps5_fw_golden.h"
+#define PS5_FPU_PCB_FLAGS ps5_fw(PS5_FW_KABI_OFFSET_PCB_PCB_FLAGS)
+#define PS5_FPU_PCBF_USERINIT ps5_fw(PS5_FW_PS5_CONST_FPU_PCBF_USERINIT)
+#define PS5_FPU_OWNED_FPU ((int)ps5_fw(PS5_FW_PS5_CONST_FPU_OWNED_FPU))
+#define PS5_FPU_OWNED_PCB ((int)ps5_fw(PS5_FW_PS5_CONST_FPU_OWNED_PCB))
 #include "lkl_kimports.h"
 
 static int ring_lines;
@@ -301,19 +307,20 @@ int main(void)
     unsigned k;
     int rv;
 
-    /* ---- bind(): base + the survey's raw offsets (independent literals) ---- */
+    if (ps5_fw_bind_golden() != 0) return 2;
+    /* The registry is the golden source; binding must add the runtime image base. */
     ps5_ad_fpu_bind(&b);
     g = ps5_ad_fpu_raw_get();
-    CHECK((unsigned long long)g->fpugetregs == b.text + 0x74ce40ull);
-    CHECK((unsigned long long)g->fpusetregs == b.text + 0x74d0a0ull);
-    CHECK((unsigned long long)g->user_save_td == b.text + 0xa505f0ull);
-    CHECK((unsigned long long)g->critical_enter == b.text + 0x6bd160ull);
-    CHECK((unsigned long long)g->critical_exit == b.text + 0x6bd180ull);
-    CHECK((unsigned long long)g->env_mxcsr == b.text + 0xac11d0ull);
-    CHECK((unsigned long long)g->xsave_enabled == b.data + 0x3805b80ull);
-    CHECK((unsigned long long)g->xcr0_mask == b.data + 0x3805b88ull);
-    CHECK((unsigned long long)g->mxcsr_mask == b.data + 0x39f5f04ull);
-    CHECK((unsigned long long)g->save_cap == b.data + 0x39f5f08ull);
+    CHECK((unsigned long long)g->fpugetregs == ps5_fw_text(PS5_FW_KIMPORTS_FPUGETREGS, &b));
+    CHECK((unsigned long long)g->fpusetregs == ps5_fw_text(PS5_FW_KIMPORTS_FPUSETREGS, &b));
+    CHECK((unsigned long long)g->user_save_td == ps5_fw_text(PS5_FW_PS5_FUNC_AD_FPU_USER_SAVE_TD, &b));
+    CHECK((unsigned long long)g->critical_enter == ps5_fw_text(PS5_FW_KIMPORTS_CRITICAL_ENTER, &b));
+    CHECK((unsigned long long)g->critical_exit == ps5_fw_text(PS5_FW_KIMPORTS_CRITICAL_EXIT, &b));
+    CHECK((unsigned long long)g->env_mxcsr == ps5_fw_text(PS5_FW_PS5_FUNC_AD_FPU_ENV_MXCSR, &b));
+    CHECK((unsigned long long)g->xsave_enabled == ps5_fw_text(PS5_FW_PS5_DATA_AD_FPU_XSAVE_ENABLED, &b));
+    CHECK((unsigned long long)g->xcr0_mask == ps5_fw_text(PS5_FW_PS5_DATA_AD_FPU_XCR0_MASK, &b));
+    CHECK((unsigned long long)g->mxcsr_mask == ps5_fw_text(PS5_FW_PS5_DATA_AD_FPU_MXCSR_MASK, &b));
+    CHECK((unsigned long long)g->save_cap == ps5_fw_text(PS5_FW_PS5_DATA_AD_FPU_SAVE_CAP, &b));
 
     /* ---- install(): exactly the two imports ---- */
     memset(&imp, 0, sizeof(imp));

@@ -21,8 +21,8 @@ struct ps5_proc_callback_case {
 static uintptr_t ps5_lifecycle_curthread(void)
 {
     uintptr_t value;
-    __asm__ volatile("movq %%gs:%c1, %0" : "=r"(value) :
-        "i"(PS5_BINDING_KABI_OFFSET_PCPU_PC_CURTHREAD_FIELD_OFFSET));
+    __asm__ volatile("movq %%gs:(%1), %0" : "=r"(value) :
+        "r"(PS5_BINDING_KABI_OFFSET_PCPU_PC_CURTHREAD_FIELD_OFFSET));
     return value;
 }
 
@@ -116,8 +116,8 @@ static uint64_t ps5_lifecycle_run(const uint64_t uap[6], void *td,
         return IFACE_WORD(IFACE_STATUS_FAIL, 1, 1);
     if (!iface_check(&checks, kernel_object((uintptr_t)td) &&
         (uintptr_t)td == ps5_lifecycle_curthread() &&
-        uap[1] && (uap[1] & 0xfff) == 0 &&
         uap[3] && (uap[3] & 0xfff) == 0 &&
+        uap[1] && (uap[1] & 0xfff) == 0 &&
         uap[1] <= UINTPTR_MAX - target &&
         uap[3] <= UINTPTR_MAX - PS5_BINDING_HELPERS_M_TEMP_DATA_OFFSET,
         "callback case needs a live user-origin thread and relocated kernel bases"))
@@ -125,7 +125,7 @@ static uint64_t ps5_lifecycle_run(const uint64_t uap[6], void *td,
     state = ((void *(*)(size_t, struct malloc_type *, int))(uintptr_t)
         (uap[1] + PS5_BINDING_HELPERS_MALLOC_TEXT_OFFSET))
         (sizeof(*state), (struct malloc_type *)(uintptr_t)
-        (uap[3] + PS5_BINDING_HELPERS_M_TEMP_DATA_OFFSET), 0x101);
+        (uap[3] + PS5_BINDING_HELPERS_M_TEMP_DATA_OFFSET), ps5_iface_value(PS5_FW_PS5_CONST_MALLOC_NOWAIT_ZERO));
     if (!iface_check(&checks, kernel_object((uintptr_t)state),
                      "persistent callback state allocation failed"))
         return result_from_checks(checks);
@@ -153,20 +153,20 @@ static uint64_t ps5_lifecycle_run(const uint64_t uap[6], void *td,
         error = ((int (*)(void (*)(void *), void *, void *, void **,
                           int, int, const char *, ...))(uintptr_t)
             (uap[1] + PS5_BINDING_HELPERS_KTHREAD_ADD_TEXT_OFFSET))
-            (ps5_lifecycle_worker, state, NULL, &new_thread, 0x20000, 1,
+            (ps5_lifecycle_worker, state, NULL, &new_thread, ps5_iface_value(PS5_FW_PS5_CONST_THREAD_CREATE_BOUND), 1,
              "iface-owned");
     } else if (mode == 3) {
         error = ((int (*)(void (*)(void *), void *, void **, void **,
                           int, int, const char *, const char *, ...))(uintptr_t)
             (uap[1] + target))
             (ps5_lifecycle_worker, state, &new_process, &new_thread,
-             0x20000, 1, "iface-owned", "%s", "iface-worker");
+             ps5_iface_value(PS5_FW_PS5_CONST_THREAD_CREATE_BOUND), 1, "iface-owned", "%s", "iface-worker");
     } else {
         error = ((int (*)(void (*)(void *), void *, void **,
                           int, int, const char *, ...))(uintptr_t)
             (uap[1] + (mode == 2 ? target :
                 PS5_BINDING_HELPERS_KPROC_CREATE_TEXT_OFFSET)))
-            (ps5_lifecycle_worker, state, &new_process, 0x20000, 1,
+            (ps5_lifecycle_worker, state, &new_process, ps5_iface_value(PS5_FW_PS5_CONST_THREAD_CREATE_BOUND), 1,
              "%s", "iface-owned");
         if (!error && new_process)
             new_thread = *(void **)((uintptr_t)new_process +
@@ -206,8 +206,8 @@ static uint64_t ps5_lifecycle_run(const uint64_t uap[6], void *td,
             stack > UINTPTR_MAX - PS5_BINDING_LOADER_PAGE_SIZE_VALUE)
             return IFACE_WORD(IFACE_STATUS_CALLBACK_TIMEOUT, 4, 1);
         high = stack + PS5_BINDING_LOADER_PAGE_SIZE_VALUE;
-        if (pcb < stack || pcb > high - 0x1c0 ||
-            frame < stack || frame > high - 0x110 ||
+        if (pcb < stack || pcb > high - ps5_iface_value(PS5_FW_PS5_SIZE_T2_PCB_SIZE) ||
+            frame < stack || frame > high - ps5_iface_value(PS5_FW_KABI_SIZE_TRAPFRAME) ||
             !kernel_object(*(uintptr_t *)((uintptr_t)td +
                 PS5_BINDING_KABI_OFFSET_THREAD_TD_PCB_FIELD_OFFSET)) ||
             !kernel_object(*(uintptr_t *)((uintptr_t)td +

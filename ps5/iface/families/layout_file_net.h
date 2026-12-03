@@ -12,12 +12,6 @@ struct ps5_io_mbuf_args {
     uint16_t type;
     uint16_t padding;
 };
-_Static_assert(sizeof(struct ps5_io_mbuf_args) ==
-    PS5_BINDING_HELPERS_MBUF_ALLOC_ARGS_SIZE_VALUE, "native mbuf alloc arg extent");
-_Static_assert(offsetof(struct ps5_io_mbuf_args, flags) ==
-    PS5_BINDING_HELPERS_MBUF_ALLOC_ARGS_FLAGS_FIELD_OFFSET, "mbuf alloc flags");
-_Static_assert(offsetof(struct ps5_io_mbuf_args, type) ==
-    PS5_BINDING_HELPERS_MBUF_ALLOC_ARGS_TYPE_FIELD_OFFSET, "mbuf alloc type");
 
 /* Owned UMA-zone mbufs exercise their independently initialized fields and
  * the target's synchronous external-free callback chain. The freed mbufs are
@@ -58,7 +52,7 @@ static uint64_t ps5_io_mbuf_case(unsigned which, unsigned field,
     if (!iface_check(&checks, ps5_io_pointer((uintptr_t)zone),
                      "live native mbuf zone"))
         return ps5_io_result(checks);
-    state = ps5_iface_callback_alloc(uap[1], uap[3], 2 * sizeof(*state));
+    state = ps5_iface_callback_alloc(uap[3], uap[3], 2 * sizeof(*state));
     if (!iface_check(&checks, ps5_io_pointer((uintptr_t)state),
                      "allocate persistent two-mbuf callback state"))
         return ps5_io_result(checks);

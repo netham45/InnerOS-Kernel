@@ -13,7 +13,9 @@
 #include "lkl_dev.h"
 #include "window.h"
 #include "ps5_tables.h"
-#include "ps5_bound_table.h"
+#include "lkl_keep.h"
+struct lkl_keep lkl_keep;
+#include "ps5_fw_golden.h"
 #include "ps5_ad_fdnet.h"
 #include "ps5_ad_bridgenet.h"
 #include "ps5_ad_shmkq.h"
@@ -566,9 +568,13 @@ int main(void)
     struct ps5_shmkq_stats shmkq;
     struct ps5_shmmap_stats shmmap;
 
+    if (ps5_fw_bind_golden()) {
+        fprintf(stderr, "golden firmware table binding failed\n");
+        return 1;
+    }
     sk_kernel_init();
-    sk_map_pages(PS5_BOUND_STATHZ, sizeof(int), PROT_READ | PROT_WRITE);
-    *(int *)(SK_TEXT + PS5_BOUND_STATHZ) = 1000;
+    sk_map_pages(ps5_fw(PS5_FW_SYMBOL_STATHZ), sizeof(int), PROT_READ | PROT_WRITE);
+    *(int *)(SK_TEXT + ps5_fw(PS5_FW_SYMBOL_STATHZ)) = 1000;
     setup_mock();
     ps5_tables_build(&bases, &sony, &sony_abi, &st);
     /* These are the complete, actual gate sets, not a summary count. */

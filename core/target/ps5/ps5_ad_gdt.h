@@ -20,12 +20,6 @@
 
 struct lkl_kimports;
 
-#define PS5_GDT_RAW_UPDATE_FSBASE 0x4b8cf0ull   /* void update_gdt_fsbase(td, u32 base) */
-#define PS5_GDT_RAW_UPDATE_GSBASE 0x4b8c80ull   /* void update_gdt_gsbase(td, u32 base) */
-
-/* The first PS5_GDT_PROLOGUE_LEN bytes of both entries (identical): `mov rax, gs:[0]; cmp rax, rdi; je +1; ret`. */
-#define PS5_GDT_PROLOGUE_LEN 14u
-#define PS5_GDT_PROLOGUE_BYTES { 0x65, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x48, 0x39, 0xf8, 0x74, 0x01 }
 
 struct ps5_gdt_raw {
     void (*update_fsbase)(void *td, ps5_u32 base);

@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from ps5_iface_fw_fixture import golden_scalar
 
 ROOT = Path(__file__).resolve().parents[1]
 FAMILY = 'loader_surface'
@@ -61,7 +62,7 @@ class FamilyHostTests(unittest.TestCase):
             elif case['execution'] == 'static_only':
                 self.assertEqual(declared[case['id']]['kind'], 'family_static')
                 self.assertTrue(case['static_proof'])
-                self.assertIn(case['macro'] + '_INDEX', source)
+                self.assertNotIn(case['macro'] + '_INDEX', source)
             else:
                 self.assertEqual(declared[case['id']]['kind'], 'family')
                 self.assertEqual(case['kernel_callbacks'], [])
@@ -142,59 +143,19 @@ static uint64_t result_from_checks(struct iface_checks x) { return IFACE_WORD(x.
                             '-I', str(ROOT), str(cpath), '-o', str(executable)], check=True)
             subprocess.run([str(executable)], check=True)
 
-    def test_production_static_assert_rejects_bad_value(self):
-        # Compile the actual production header, not a copied expression.
-        macros = {}
-        typed = self.records
-        def emit(name, value):
-            value = int(value, 0) if isinstance(value, str) else value
-            previous = macros.setdefault(name, value)
-            self.assertEqual(previous, value, name)
-        for path in sorted((ROOT / 'ps5/iface/cases').glob('*.json')):
-            for case in json.loads(path.read_text())['cases']:
-                if case['execution'] not in ('call', 'live_object', 'static_only') or case['binding'].get('exec_forbidden'):
-                    continue
-                record = typed[case['id']]
-                stem = case['macro']
-                emit(stem + '_INDEX', record['runnable_index'])
-                if record.get('address'):
-                    emit(stem + '_' + record['address_space'].upper() + '_OFFSET', record['address'])
-                for suffix, field in (('FIELD_OFFSET', 'offset'), ('VALUE', 'value')):
-                    if record.get(field) is not None:
-                        emit(stem + '_' + suffix, record[field])
-                for ident in case.get('supporting_bindings', []):
-                    support = typed[ident]
-                    stem = 'PS5_BINDING_' + re.sub('[^A-Z0-9]+', '_', ident.upper()).strip('_')
-                    if support.get('address'):
-                        emit(stem + '_' + support['address_space'].upper() + '_OFFSET', support['address'])
-                    for suffix, field in (('FIELD_OFFSET', 'offset'), ('VALUE', 'value')):
-                        if support.get(field) is not None:
-                            emit(stem + '_' + suffix, support[field])
-        target, invalid, diagnostic = {
-            'layout_constants_sizes': ('PS5_CASE_DATA_KABI_SIZE_SYSCALL_ARGS_VALUE', 2,
-                                       'kabi.size.syscall_args compile-local operand'),
-            'inline_semantics': ('PS5_CASE_DATA_INLINE_CORE_ENTRY_BLOB_HEADER_C_LAYOUT_ASSERT_1310CDFF5EB8_INDEX', -1,
-                                 'compile-local case index'),
-            'loader_surface': ('PS5_CASE_DATA_LOADER_CTLFLAG_MPSAFE_VALUE', 0,
-                               'loader.CTLFLAG_MPSAFE compile-local operand'),
-        }[FAMILY]
-        self.assertIn(target, macros)
-        prefix = '#include <assert.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <stdbool.h>\n#define IFACE_STATUS_PASS 1u\n#define IFACE_STATUS_FAIL 2u\n#define IFACE_STATUS_NOT_IMPLEMENTED 3u\n#define IFACE_STATUS_CALLBACK_TIMEOUT 4u\n#define IFACE_WORD(s,c,f) (((uint64_t)(s)<<32)|((uint64_t)(c)<<16)|(f))\nstruct iface_checks { unsigned count, failed; };\nstatic void iface_observe(void *td, uint64_t value) __attribute__((unused)); static void iface_observe(void *td, uint64_t value) { (void)td; (void)value; } static int iface_check(struct iface_checks *x, int ok, const char *msg) { (void)msg; x->count++; x->failed += !ok; return ok; }\nstatic uint64_t result_from_checks(struct iface_checks x) { return IFACE_WORD(x.failed ? 2 : 1, x.count, x.failed); }\nstatic int kernel_object(uintptr_t p) { return p != 0 && (p >> 48) == 0xffff; }\n#include "kmod/lkl_ifacetest/iface_shared_cases.h"\n'
-        def compile_header(definitions):
-            lines = [f'#define {key} {value}' for key, value in sorted(definitions.items())]
-            code = prefix + '\n'.join(lines) + '\n#include "ps5/iface/families/' + FAMILY + '.h"\n'
-            with tempfile.TemporaryDirectory(prefix='ps5-static-proof-') as tmp:
-                path = Path(tmp) / 'header.c'
-                path.write_text(code)
-                return subprocess.run(['cc', '-std=gnu11', '-w', '-fsyntax-only',
-                                       '-I', str(ROOT), '-I', str(ROOT / 'core/include'),
-                                       str(path)], text=True, capture_output=True)
-        good = compile_header(macros)
-        self.assertEqual(good.returncode, 0, good.stderr)
-        macros[target] = invalid
-        bad = compile_header(macros)
-        self.assertNotEqual(bad.returncode, 0)
-        self.assertIn(diagnostic, bad.stderr)
+    def test_static_only_facts_are_not_compiled_into_the_family(self):
+        source = (ROOT / 'ps5/iface/families' / (FAMILY + '.h')).read_text()
+        registry = {row['id'] for row in json.loads(
+            (ROOT / 'ps5/fw/registry.json').read_text())['records']}
+        static = [case for case in self.document['cases']
+                  if case['execution'] == 'static_only']
+        self.assertTrue(static)
+        for case in static:
+            self.assertNotIn(case['macro'] + '_INDEX', source)
+            expected = case['binding'].get('value')
+            if expected is not None and case['id'] in registry:
+                value = int(expected, 0) if isinstance(expected, str) else expected
+                self.assertEqual(golden_scalar(case['id']), value & ((1 << 64) - 1))
 
 
 if __name__ == '__main__':

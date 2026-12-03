@@ -1,13 +1,9 @@
 /*
  * ps5_tables.c - the PS5 import and ABI tables (docs/PS5_PORT_PLAN.md 2.3, 4.2).
  *
- * `struct lkl_kimports` is filled here, inside the blob, from the typed survey bindings (ps5_bound_table.h, generated from
- * ps5/iface/ps5_bindings.json) and the two kernel bases the loader's 504 call carries; nothing about kernel addresses is a
- * constant of the build.  Each required import ends in exactly one of four states:
- *
- *   RAW      address = base + raw offset.  Rule: the survey's verdict is one_to_one with no adapter flag, OR the import
- *            is in `reviewed_raw` below (call ABI identical; the survey's present_different is a semantic difference the
- *            core is written not to depend on - reason beside each name).
+ * The verified firmware table supplies every bound address and layout by ID.
+ * Required imports are either raw (survey-proven call ABI), adapted, or
+ * refused; optional imports stay NULL unless their adapters bind them.
  *   ADAPTED  an in-blob thunk over the raw entry, because the Sony call shape differs (kmem_malloc, free_soname).
  *   REFUSED  required by INIT's validation but not yet adapted: a thunk that logs `ps5: UNADAPTED import <name>` into the
  *            core's log ring and returns ENOSYS.  Stages <= 2 never call an import (tests/ps5_shim_host.c proves it);
@@ -16,6 +12,7 @@
  */
 #include "lkl_host.h"
 #include "ps5_tables.h"
+#include "ps5_fw.h"
 #include "ps5_adapt.h"
 #include "ps5_ad_wait.h"
 #include "ps5_ad_fdnet.h"
@@ -38,42 +35,23 @@ void ps5_sig_scratch_install(void);
 #include "ps5_ad_thread1.h"
 #include "ps5_mm_adapt.h"
 #include "ps5_ram.h"
-#include "ps5_bound_table.h"
 
 typedef ps5_u64 __attribute__((may_alias)) ps5_u64a;
 #define U64(p) (*(ps5_u64a *)&(p))
 
-struct reviewed {
-    const char *name;
-    const char *why;
-};
-
-static const struct reviewed reviewed_raw[] = {
-    { "copyin", "same (user, kernel, len) ABI; the PS5-only process gate byte makes it fail with EFAULT, never succeed wrongly" },
-    { "copyout", "as copyin" },
-    { "copyinstr", "as copyin" },
-    { "_sleep", "seven-argument ABI identical; interruptibility is priority & 0x1000: the core passes kabi k_PCATCH (4096)" },
-    { "critical_enter", "no-argument helper; it counts in td+0x47c, which only the unwind-safety thunk reads (not yet bound)" },
-    { "mtx_init", "word-pointer ABI identical; the unowned word is 4 (native 0): the core never interprets a lock word" },
-    { "mtx_destroy_", "as mtx_init" },
-    { "mtx_lock_flags_", "as mtx_init" },
-    { "mtx_unlock_flags_", "as mtx_init" },
-    { "mtx_unlock_spin_flags_", "as mtx_init" },
-    { "PHYS_TO_VM_PAGE", "one-argument lookup; the four 4 KiB physical pages of a 16 KiB group return the same 0x78-byte descriptor (survey: dis 0x6346a0), which is what the adapters expect" },
-    { "kern_clock_gettime", "(td, clock, timespec *) identical; CLOCK_MONOTONIC carries a fixed positive offset: guest time only" },
-};
 
 /* ---------------------------------------------------------------- adapters */
 
-static ps5_u64 raw_kmem_malloc;     /* 0x52a940(arena, size, flags, low, high, memattr) */
-static ps5_u64 raw_free;            /* 0xc04cf0(ptr, type) */
+static ps5_u64 raw_kmem_malloc;
+static ps5_u64 raw_free;
 static ps5_u64 addr_m_soname;       /* &M_SONAME */
 
-/* The core's kmem_malloc is the FreeBSD 11 three-argument form.  The Sony allocator takes the arena first and three more
- * register arguments (physical low/high bounds and a memory attribute); the plan's ordinary call is (arena, n, flags, 0, ~0, 6). */
+/* The core's kmem_malloc is the FreeBSD 11 three-argument form. Sony's allocator takes the arena first and three more
+ * arguments (physical bounds and memory attribute). */
 static ps5_u64 ps5_ki_kmem_malloc(void *vmem, ps5_u64 size, int flags)
 {
-    return ((ps5_u64 (*)(void *, ps5_u64, int, ps5_u64, ps5_u64, long))raw_kmem_malloc)(vmem, size, flags, 0, ~0ull, 6);
+    return ((ps5_u64 (*)(void *, ps5_u64, int, ps5_u64, ps5_u64, long))raw_kmem_malloc)(
+        vmem, size, flags, 0, ~0ull, (long)ps5_fw(PS5_FW_PS5_CONST_MEMATTR_WB));
 }
 
 /* free_soname(sa) is a loader thunk on every tier: free(sa, M_SONAME). */
@@ -126,14 +104,6 @@ ps5_u32 ps5_tables_refused(const struct lkl_kimports *imp, const char **names, p
 
 /* ---------------------------------------------------------------- build */
 
-static int streq(const char *a, const char *b)
-{
-    while (*a && *a == *b) {
-        a++;
-        b++;
-    }
-    return *a == *b;
-}
 
 static int is_adapter(ps5_u64 v)
 {
@@ -169,20 +139,6 @@ static int is_adapter(ps5_u64 v)
            v == (ps5_u64)ps5_ki_solisten_upcall_set;
 }
 
-static int is_reviewed(const char *name)
-{
-    ps5_u32 i;
-
-    for (i = 0; i < sizeof(reviewed_raw) / sizeof(reviewed_raw[0]); i++)
-        if (streq(reviewed_raw[i].name, name))
-            return 1;
-    return 0;
-}
-
-static ps5_u64 raw_to_va(const struct ps5_bases *b, char space, ps5_u64 raw)
-{
-    return (space == 'T' ? b->text : b->data) + raw;
-}
 
 void ps5_tables_build(const struct ps5_bases *b, struct lkl_kimports *imp, struct lkl_kabi *abi,
                       struct ps5_table_stats *st)
@@ -197,31 +153,105 @@ void ps5_tables_build(const struct ps5_bases *b, struct lkl_kimports *imp, struc
     imp->size = sizeof(*imp);
     imp->target_major = 11;
 
-    /* RAW: every survey-proven address whose rule above says "call ABI identical". */
-#define X(f, sp, off, verdict, adapter) \
-    if (((verdict) == 1 && !(adapter)) || is_reviewed(#f)) \
-        U64(imp->f) = raw_to_va(b, #sp[0], off);
-    PS5_BOUND_KIMPORTS(X)
-#undef X
-    /* 10.60 tdfind: the TID hash lookup returns with the matching process's
-     * +0x148 mutex held (see the tidhash_add survey's find-after-add proof). */
-    U64(imp->tdfind) = raw_to_va(b, 'T', 0xb8a5a0ull);
+    /* Only survey-proven one-to-one entries and the explicitly reviewed
+     * present-different call ABIs below are exposed without adapters. */
+#define RAW(f, id) U64(imp->f) = ps5_fw_text(PS5_FW_KIMPORTS_##id, b);
+    RAW(PHYS_TO_VM_PAGE, PHYS_TO_VM_PAGE)
+    RAW(_sleep, _SLEEP)
+    RAW(arc4rand, ARC4RAND)
+    RAW(callout_init, CALLOUT_INIT)
+    RAW(callout_reset_sbt_on, CALLOUT_RESET_SBT_ON)
+    RAW(callout_stop_safe, CALLOUT_STOP_SAFE)
+    RAW(cap_rights_init_, CAP_RIGHTS_INIT_)
+    RAW(copyin, COPYIN)
+    RAW(copyinstr, COPYINSTR)
+    RAW(copyout, COPYOUT)
+    RAW(cpu_fork_kthread_handler, CPU_FORK_KTHREAD_HANDLER)
+    RAW(crfree, CRFREE)
+    RAW(crhold, CRHOLD)
+    RAW(critical_enter, CRITICAL_ENTER)
+    RAW(critical_exit, CRITICAL_EXIT)
+    RAW(exit1, EXIT1)
+    RAW(fdrop, FDROP)
+    RAW(finstall, FINSTALL)
+    RAW(fork1, FORK1)
+    RAW(free, FREE)
+    RAW(hz, HZ)
+    RAW(kern_bindat, KERN_BINDAT)
+    RAW(kern_clock_gettime, KERN_CLOCK_GETTIME)
+    RAW(kern_close, KERN_CLOSE)
+    RAW(kern_connectat, KERN_CONNECTAT)
+    RAW(kern_getpeername, KERN_GETPEERNAME)
+    RAW(kern_getsockname, KERN_GETSOCKNAME)
+    RAW(kern_ioctl, KERN_IOCTL)
+    RAW(kern_preadv, KERN_PREADV)
+    RAW(kern_pwritev, KERN_PWRITEV)
+    RAW(kern_thr_exit, KERN_THR_EXIT)
+    RAW(kern_yield, KERN_YIELD)
+    RAW(kernel_arena, KERNEL_ARENA)
+    RAW(kmem_free, KMEM_FREE)
+    RAW(kproc_create, KPROC_CREATE)
+    RAW(kproc_exit, KPROC_EXIT)
+    RAW(kproc_kthread_add, KPROC_KTHREAD_ADD)
+    RAW(kthread_exit, KTHREAD_EXIT)
+    RAW(kva_alloc, KVA_ALLOC)
+    RAW(kva_free, KVA_FREE)
+    RAW(m_freem, M_FREEM)
+    RAW(malloc, MALLOC)
+    RAW(mp_ncpus, MP_NCPUS)
+    RAW(mtx_destroy_, MTX_DESTROY_)
+    RAW(mtx_init, MTX_INIT)
+    RAW(mtx_lock_flags_, MTX_LOCK_FLAGS_)
+    RAW(mtx_unlock_flags_, MTX_UNLOCK_FLAGS_)
+    RAW(mtx_unlock_spin_flags_, MTX_UNLOCK_SPIN_FLAGS_)
+    RAW(nanotime, NANOTIME)
+    RAW(nanouptime, NANOUPTIME)
+    RAW(pmap_enter, PMAP_ENTER)
+    RAW(pmap_qenter, PMAP_QENTER)
+    RAW(pmap_qremove, PMAP_QREMOVE)
+    RAW(printf, PRINTF)
+    RAW(sched_add, SCHED_ADD)
+    RAW(sched_fork_thread, SCHED_FORK_THREAD)
+    RAW(sopoll, SOPOLL)
+    RAW(soreceive, SORECEIVE)
+    RAW(sx_destroy, SX_DESTROY)
+    RAW(sx_init_flags, SX_INIT_FLAGS)
+    RAW(sx_slock_, SX_SLOCK_)
+    RAW(sx_sunlock_, SX_SUNLOCK_)
+    RAW(sx_xlock_, SX_XLOCK_)
+    RAW(sx_xunlock_, SX_XUNLOCK_)
+    RAW(thread_cow_free, THREAD_COW_FREE)
+    RAW(thread_exit, THREAD_EXIT)
+    RAW(ticks, TICKS)
+    RAW(tidhash_add, TIDHASH_ADD)
+    RAW(vm_map_insert, VM_MAP_INSERT)
+    RAW(vm_map_lock_, VM_MAP_LOCK_)
+    RAW(vm_map_unlock_, VM_MAP_UNLOCK_)
+    RAW(vmspace_acquire_ref, VMSPACE_ACQUIRE_REF)
+    RAW(vmspace_exec, VMSPACE_EXEC)
+    RAW(vmspace_free, VMSPACE_FREE)
+    RAW(wakeup, WAKEUP)
+    RAW(wakeup_one, WAKEUP_ONE)
+#undef RAW
+    U64(imp->m_lkl) = ps5_fw_text(PS5_FW_PS5_DATA_M_TEMP, b);
+    /* Sony tdfind returns with the matching process's mutex held (see the tidhash_add survey). */
+    U64(imp->tdfind) = ps5_fw_text(PS5_FW_PS5_FUNC_TDFIND, b);
     /* ADAPTED: the raw entries the thunks wrap, then the thunks themselves. */
-    raw_kmem_malloc = b->text + 0x52a940ull;
-    raw_free = b->text + 0xc04cf0ull;
-    addr_m_soname = b->data + 0x1aaa0a0ull;
+    raw_kmem_malloc = ps5_fw_text(PS5_FW_KIMPORTS_KMEM_MALLOC, b);
+    raw_free = ps5_fw_text(PS5_FW_KIMPORTS_FREE, b);
+    addr_m_soname = ps5_fw_text(PS5_FW_SYMBOL_M_SONAME, b);
     U64(imp->kmem_malloc) = (ps5_u64)ps5_ki_kmem_malloc;
     U64(imp->free_soname) = (ps5_u64)ps5_ki_free_soname;
     {   /* ps5_adapt.c: page blocks, pmap_qenter/qremove, pause_sbt, thread_unwind_safe (BOOT answers Q1-Q6, Q14) */
         struct ps5_raw r;
 
-        r.alloc_contig = (void *(*)(void *, ps5_u64, int, ps5_u64, ps5_u64, ps5_u64, ps5_u64, ps5_u64, int))(b->text + PS5_RAW_VM_PAGE_ALLOC_CONTIG);
-        r.unwire = (int (*)(void *, ps5_u32))(b->text + PS5_RAW_VM_PAGE_UNWIRE);
-        r.page_free = (void (*)(void *))(b->text + PS5_RAW_VM_PAGE_FREE);
-        r.page_zero = (void (*)(void *))(b->text + PS5_RAW_PAGE_ZERO);
-        r.qenter = (void (*)(ps5_u64, void **, int))(b->text + PS5_RAW_PMAP_QENTER);
-        r.qremove = (void (*)(ps5_u64, int))(b->text + PS5_RAW_PMAP_QREMOVE);
-        r.sleep_ = (int (*)(const void *, void *, int, const char *, long long, long long, int))(b->text + PS5_RAW_SLEEP);
+        r.alloc_contig = (void *(*)(void *, ps5_u64, int, ps5_u64, ps5_u64, ps5_u64, ps5_u64, ps5_u64, int))ps5_fw_text(PS5_FW_PS5_FUNC_VM_PAGE_ALLOC_CONTIG, b);
+        r.unwire = (int (*)(void *, ps5_u32))ps5_fw_text(PS5_FW_PS5_FUNC_SHMMAP_PAGE_UNWIRE, b);
+        r.page_free = (void (*)(void *))ps5_fw_text(PS5_FW_PS5_FUNC_SHMMAP_PAGE_FREE, b);
+        r.page_zero = (void (*)(void *))ps5_fw_text(PS5_FW_PS5_FUNC_PAGE_ZERO, b);
+        r.qenter = (void (*)(ps5_u64, void **, int))ps5_fw_text(PS5_FW_KIMPORTS_PMAP_QENTER, b);
+        r.qremove = (void (*)(ps5_u64, int))ps5_fw_text(PS5_FW_KIMPORTS_PMAP_QREMOVE, b);
+        r.sleep_ = (int (*)(const void *, void *, int, const char *, long long, long long, int))ps5_fw_text(PS5_FW_KIMPORTS__SLEEP, b);
         ps5_adapt_bind(&r);
     }
     U64(imp->page_block_alloc) = (ps5_u64)ps5_ki_page_block_alloc;
@@ -293,32 +323,55 @@ void ps5_tables_build(const struct ps5_bases *b, struct lkl_kimports *imp, struc
     LKL_KABI_OFFSETS(X)
     LKL_KABI_OPTIONAL_OFFSETS(X)
 #undef X
-#define X(s, f, v) abi->s##_##f = (v);
-    PS5_BOUND_KABI_OFFSETS(X)
+#define X(s, f, id) abi->s##_##f = ps5_fw(id);
+    PS5_FW_KABI_OFFSET_FIELDS(X)
 #undef X
-#define X(s, v) abi->sizeof_##s = (v);
-    PS5_BOUND_KABI_SIZES(X)
+    abi->sysentvec_sv_thread_detach = ps5_fw(PS5_FW_KABI_OFFSET_SYSENTVEC_SV_THREAD_DETACH);
+    abi->syscall_args_narg = ps5_fw(PS5_FW_KABI_OFFSET_SYSCALL_ARGS_NARG);
+    abi->thread_td_rb_list = ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_RB_LIST);
+    abi->thread_td_rbp_list = ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_RBP_LIST);
+    abi->thread_td_rb_inact = ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_RB_INACT);
+    abi->thread_td_uticks = ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_UTICKS);
+    abi->mbuf_m_next = ps5_fw(PS5_FW_KABI_OFFSET_MBUF_M_NEXT);
+    abi->mbuf_m_data = ps5_fw(PS5_FW_KABI_OFFSET_MBUF_M_DATA);
+    abi->mbuf_m_len = ps5_fw(PS5_FW_KABI_OFFSET_MBUF_M_LEN);
+#define X(s, id) abi->sizeof_##s = ps5_fw(id);
+    PS5_FW_KABI_SIZE_FIELDS(X)
 #undef X
-#define X(c, v) abi->k_##c = (v);
-    PS5_BOUND_KABI_CONSTS(X)
-#undef X
-    /* Decided by hand (the survey marks them unproven or absent); docs/PS5_RESEARCH_ANSWERS.md section in brackets. */
-    abi->proc_p_emuldata = 0xbb8;           /* [4] positional inference; the core frees its own td_emuldata */
-    abi->thread_td_emuldata = 0x518;        /* [4] */
-    abi->pcb_pcb_save = 0x148;              /* the pcb's save POINTER (FreeBSD 11's pcb_save): equals the inline save area at pcb+0x1c0 outside an fpu_kern section (0xa507a9, 0xa50b23, 0xa50caa, 0x24b42f; docs/ps5_ad/fpu.md) */
-    abi->sysentvec_sv_minuser = 0x68;       /* [3] inferred candidate, zero on the stock vector */
-    abi->sizeof_sysentvec = 0x120;          /* [3] copy extent, self pointer at +0x108 */
-    abi->k_SYSENT_FLAGS_SIZE = 4;           /* [3] four bytes available between sy_flags +0x28 and sy_thrcnt +0x2c */
-    abi->k_M_EXEC = 0;                      /* [2] absent: kernel malloc is NX, executability is by PTE */
+#define CONST(c) abi->k_##c = ps5_fw(PS5_FW_KABI_CONSTANT_##c);
+    CONST(LKL_KICK_SIG)
+    CONST(MAXCOMLEN)
+    CONST(PCATCH)
+    CONST(PCB_FULL_IRET)
+    CONST(PS_NOCLDWAIT)
+    CONST(P_HADTHREADS)
+    CONST(SA_NODEFER)
+    CONST(SO_RCV)
+    CONST(SO_SND)
+    CONST(SRQ_HOLDTD)
+    CONST(SYSENT_NARG_SIZE)
+    CONST(SY_THR_STATIC)
+    CONST(TDP_EXECVMSPC)
+    CONST(TDS_CAN_RUN)
+    CONST(TF_HASSEGS)
+    CONST(T_PAGEFLT)
+    CONST(UCODESEL)
+    CONST(UDATASEL)
+    CONST(UFSSEL)
+    CONST(UGSSEL)
+    CONST(UIO_SYSSPACE)
+#undef CONST
+    abi->k_SYSENT_FLAGS_SIZE = ps5_fw(PS5_FW_PS5_CONST_SYSENT_FLAGS_SIZE);
+    abi->k_M_EXEC = ps5_fw(PS5_FW_PS5_CONST_M_EXEC);
 #if LKL_PS5_I386
-    abi->k_LDT_MAX = (ps5_u32)*(const volatile int *)(b->data + PS5_LDT_RAW_MAX_LDT);   /* max_ldt_segment (1024 in the image), read live: the LDT size the native allocator uses (docs/ps5_ad/ldt.md) */
+    abi->k_LDT_MAX = (ps5_u32)*(const volatile int *)(b->data + ps5_fw(PS5_FW_PS5_DATA_LDT_MAX_LDT));
 #else
     abi->k_LDT_MAX = 0;                     /* unknown until read from max_ldt_segment (the i386 build reads it live) */
 #endif
     /* Retail statclock increments td_uticks only on its user-mode branch.
      * Read its live frequency; TSC time between entries includes preemption.
      */
-    stathz = *(const volatile int *)(b->data + PS5_BOUND_STATHZ);
+    stathz = *(const volatile int *)(b->data + ps5_fw(PS5_FW_SYMBOL_STATHZ));
     abi->k_UTICK_NS = stathz > 0 ? 1000000000u / (unsigned int)stathz : 0;
     abi->capabilities = LKL_KABI_CAP_STACK_SYSCALL_ARGS;    /* [3] fetch is (td, sa) with a stack record; no td_sa */
     /* ABSENT by survey: sv_onexit/ontdexit/onexec, p_handler, original_code, fr_flags2, td_sa stay LKL_KABI_ABSENT. */

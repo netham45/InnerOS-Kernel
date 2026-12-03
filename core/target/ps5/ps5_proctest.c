@@ -2,18 +2,19 @@
  * ps5_proctest.c - see ps5_proctest.h.  Position independent, no libc.
  */
 #include "ps5_proctest.h"
+#include "ps5_fw.h"
 #include "lkl_keep.h"
 #include "lkl_host.h"
 #include <stddef.h>
 
 extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
 
-#define PT_RFPROC     (1u << 4)
-#define PT_RFCFDG     (1u << 12)
-#define PT_RFSTOPPED  (1u << 17)
-#define PT_P_PID      0            /* idtype_t P_PID */
-#define PT_WEXITED    16
-#define PT_WNOHANG    1
+#define PT_RFPROC ps5_fw(PS5_FW_PS5_CONST_RFPROC)
+#define PT_RFCFDG ps5_fw(PS5_FW_PS5_CONST_RFCFDG)
+#define PT_RFSTOPPED ps5_fw(PS5_FW_PS5_CONST_RFSTOPPED)
+#define PT_P_PID ps5_fw(PS5_FW_PS5_CONST_P_PID)
+#define PT_WEXITED ps5_fw(PS5_FW_PS5_CONST_WEXITED)
+#define PT_WNOHANG ps5_fw(PS5_FW_PS5_CONST_WNOHANG)
 #define PT_SRQ_BORING 0
 
 static int no_reap;
@@ -57,10 +58,10 @@ static void child_start(void *arg)
 static void diag(void *kproc, void *p2, const char *tag)
 {
     void *ps = *(void **)fld(kproc, kab->proc_p_sigacts);
-    void *pp = *(void **)fld(p2, 0xe0), *rp = *(void **)fld(p2, 0x100);
+    void *pp = *(void **)fld(p2, ps5_fw(PS5_FW_INLINE_STRUCT_PROC_P_PPTR)), *rp = *(void **)fld(p2, ps5_fw(PS5_FW_PS5_OFF_PROC_P_REAPER));
 
     lkl_printf("ps5: proctest %s: kproc pid=%d ps_flag=%#x | child state=%u pptr=%p (pid %d) reaper=%p (pid %d) flag=%#x\n", tag, (int)*(lkl_s32 *)fld(kproc, kab->proc_p_pid),
-               *(lkl_u32 *)fld(ps, kab->sigacts_ps_flag), *(lkl_u32 *)fld(p2, 0xb8), pp, pp ? (int)*(lkl_s32 *)fld(pp, kab->proc_p_pid) : -1, rp, rp ? (int)*(lkl_s32 *)fld(rp, kab->proc_p_pid) : -1,
+               *(lkl_u32 *)fld(ps, kab->sigacts_ps_flag), *(lkl_u32 *)fld(p2, ps5_fw(PS5_FW_PS5_OFF_PROC_STATE)), pp, pp ? (int)*(lkl_s32 *)fld(pp, kab->proc_p_pid) : -1, rp, rp ? (int)*(lkl_s32 *)fld(rp, kab->proc_p_pid) : -1,
                *(lkl_u32 *)fld(p2, kab->proc_p_flag));
 }
 
@@ -70,7 +71,7 @@ static void diag(void *kproc, void *p2, const char *tag)
 static void diag_creds(void *kproc)
 {
     void *cproc = caller_td ? *(void **)fld(caller_td, kab->thread_td_proc) : NULL;
-    void *pp = *(void **)fld(kproc, 0xe0);
+    void *pp = *(void **)fld(kproc, ps5_fw(PS5_FW_INLINE_STRUCT_PROC_P_PPTR));
 
     lkl_printf("ps5: proctest creds: caller pid=%d ucred=%p | kproc pid=%d ucred=%p pptr=%p (pid %d, ucred %p)\n", cproc ? (int)*(lkl_s32 *)fld(cproc, kab->proc_p_pid) : -1,
                cproc ? *(void **)fld(cproc, kab->proc_p_ucred) : NULL, (int)*(lkl_s32 *)fld(kproc, kab->proc_p_pid), *(void **)fld(kproc, kab->proc_p_ucred), pp,
@@ -108,7 +109,7 @@ static lkl_u32 runner_body(void *td)
 
         lki->mtx_lock_flags_(lw, 0, "lkl", 0);
         f = *(lkl_u32 *)fld(ps, kab->sigacts_ps_flag);
-        *(lkl_u32 *)fld(ps, kab->sigacts_ps_flag) = f & ~(kab->k_PS_NOCLDWAIT | 4u);
+        *(lkl_u32 *)fld(ps, kab->sigacts_ps_flag) = f & ~(kab->k_PS_NOCLDWAIT | ps5_fw(PS5_FW_PS5_CONST_PS_CLDSIGIGN));
         lki->mtx_unlock_flags_(lw, 0, "lkl", 0);
         lkl_printf("ps5: proctest kproc sigacts flag %#x -> cleared\n", f);
     }
@@ -150,7 +151,7 @@ static lkl_u32 runner_body(void *td)
             lkl_printf("ps5: proctest reaped pid %d status %#x after %u ms\n", pt.pid, (unsigned)status, waited);
             return PS5_PROCTEST_OK;
         }
-        if (rc == 10 && no_reap) {
+        if (rc == (int)ps5_fw(PS5_FW_PS5_CONST_ECHILD) && no_reap) {
             lkl_printf("ps5: proctest child was reparented (ECHILD): accepted (noreap)\n");
             return PS5_PROCTEST_OK;
         }

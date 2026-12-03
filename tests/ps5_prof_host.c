@@ -4,6 +4,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include "ps5_fw_golden.h"
 #include "ps5_prof.c"                          /* the file under test, statics included */
 
 struct lkl_keep lkl_keep;
@@ -272,6 +273,7 @@ void lkl_host_mem_stat_get(struct lkl_host_mem_stat *o)
     for (op = 0; op < 3; op++) { o->bytes[op] = 987654321987ull * big; for (b = 0; b < 11; b++) o->calls[op][b] = 98765432198ull * (b + 1) * big; }
 }
 void ps5_ft_stats_line(void) {}
+void dev_blk_profile_line(void) {}
 void ps5_mw_stats_line(void) {}
 int lkl_futex_acct_snapshot(struct k_futex *o)
 {
@@ -307,6 +309,8 @@ static void peek(lkl_u64 owner, const char *comm, lkl_u32 key, lkl_u64 sleepers,
 
 int main(void)
 {
+    if (ps5_fw_bind_golden() != 0)
+        return 2;
     lkl_u32 i;
 #ifndef LKL_SMP
     lkl_u64 pcs[3] = { 0x1000, 0x2000, 0x3000 };

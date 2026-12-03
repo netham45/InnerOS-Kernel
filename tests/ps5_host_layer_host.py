@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, 'build', 'ps5-host-layer')
@@ -33,17 +34,26 @@ def main():
         cc.append('-fsanitize=address')
     target = os.path.join(ROOT, 'core', 'target', 'ps5')
     cc += [os.path.join(ROOT, 'tests', 'ps5_host_layer_host.c'),
-           os.path.join(target, 'ps5_adapt.c'), os.path.join(target, 'ps5_mem.c')]
+           os.path.join(target, 'ps5_fw.c'), os.path.join(target, 'ps5_adapt.c'), os.path.join(target, 'ps5_mem.c')]
     cc += [os.path.join(HOST, s) for s in SRC] + ['-o', exe]
     b = subprocess.run(cc, capture_output=True, text=True)
     rec = {'test': 'ps5_host_layer_host', 'build_exit': b.returncode, 'build_stderr': b.stderr[-3000:]}
     if b.returncode == 0:
-        cmd = ['setarch', '-R', exe] if a.tsan else [exe]
-        try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=a.timeout)
-            rec.update(exit=r.returncode, timed_out=False, stdout=r.stdout.strip().splitlines()[-1:], stderr_tail=r.stderr.strip().splitlines()[-8:])
-        except subprocess.TimeoutExpired:
-            rec.update(exit=-9, timed_out=True)
+        with tempfile.TemporaryDirectory(prefix='ps5-host-layer-fw-') as tmp:
+            table = os.path.join(tmp, 'golden.bin')
+            generated = subprocess.run([sys.executable, os.path.join(ROOT, 'tools', 'ps5-fw-table-gen.py'),
+                                        '--check', '--golden-table', table], capture_output=True, text=True)
+            if generated.returncode:
+                rec.update(exit=generated.returncode, table_error=generated.stderr)
+            else:
+                cmd = ['setarch', '-R', exe] if a.tsan else [exe]
+                env = dict(os.environ, PS5_FW_GOLDEN_TABLE=table)
+                try:
+                    r = subprocess.run(cmd, capture_output=True, text=True, timeout=a.timeout, env=env)
+                    rec.update(exit=r.returncode, timed_out=False, stdout=r.stdout.strip().splitlines()[-1:],
+                               stderr_tail=r.stderr.strip().splitlines()[-8:])
+                except subprocess.TimeoutExpired:
+                    rec.update(exit=-9, timed_out=True)
     rec['ok'] = b.returncode == 0 and rec.get('exit') == 0 and not rec.get('timed_out')
     with open(os.path.join(OUT, 'result.json'), 'w') as f:
         json.dump(rec, f, indent=1)

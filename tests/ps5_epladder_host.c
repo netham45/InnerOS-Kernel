@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include "ps5_fw_golden.h"
 #include "ps5_epladder.h"
 #include "ps5_mm_adapt.h"
 #include "mm_pte.h"
@@ -1638,6 +1639,10 @@ static void test_no_bases(void)
 
 int main(int argc, char **argv)
 {
+    if (ps5_fw_bind_golden() != 0) {
+        fprintf(stderr, "failed to bind golden firmware table\n");
+        return 2;
+    }
     image = mmap(NULL, IMAGE_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (image == MAP_FAILED) {
         perror("mmap");

@@ -1,0 +1,1693 @@
+diff -r build/fw-cutover-loader-base/src/Makefile build/fw-cutover-loader-stage/src/Makefile
+--- a/Makefile	2026-12-03 07:09:09.988956257 -0700
++++ b/Makefile	2026-12-03 07:13:12.972709251 -0700
+@@ -10,11 +10,13 @@
+ BLOB := phase3_hello.blob
+ HOST_CC ?= cc
+ HOST_OBJCOPY ?= objcopy
+-CFLAGS := -Wall -Werror -Wno-unused-function -g -I./include $(EXTRA_CFLAGS)
++CFLAGS := -Wall -Werror -Wno-unused-function -g -I./include -I. $(EXTRA_CFLAGS)
+ SOURCES := phase3_runtime1060.c phase3_module1060.c phase2_router1060.c \
+-           firmware_profile1060.c kdlsym.c paging.c util.c
++           firmware_profile1060.c kdlsym.c paging.c util.c loader_fw_table.c
+ HEADERS := loader_runtime_support1060.inc loader_bootstrap1060.inc \
+-           $(wildcard include/*.h) $(wildcard include/offsets/*.h)
++           $(wildcard include/*.h) $(wildcard include/offsets/*.h) \
++           ps5/fw/table/ps5_fw_table_build.c ps5/fw/table/ps5_fw_table.h \
++           core/target/ps5/ps5_fw_ids.h
+ HEADERS += $(wildcard loader_*.inc)
+ 
+ .PHONY: all release clean host-smoke
+@@ -33,7 +35,7 @@
+ 	python3 build_phase3_blob.py phase3_blob_code.bin $@
+ 
+ phase3_smoke: phase3_smoke.c phase3_module1060.c phase2_router1060.c firmware_profile1060.c $(BLOB)
+-	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -I./include -o $@ \
++	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -I./include -I. -o $@ \
+ 	  phase3_smoke.c phase3_module1060.c phase2_router1060.c firmware_profile1060.c
+ host-smoke: phase3_smoke
+ 	./phase3_smoke
+diff -r build/fw-cutover-loader-base/src/firmware_profile1060.c build/fw-cutover-loader-stage/src/firmware_profile1060.c
+--- a/firmware_profile1060.c	2026-12-03 07:09:09.985289590 -0700
++++ b/firmware_profile1060.c	2026-12-03 07:30:48.052410415 -0700
+@@ -2,76 +2,85 @@
+ 
+ #include "firmware_profile1060.h"
+ 
+-#define CC32 \
+-  { 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, \
+-    0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, \
+-    0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, \
+-    0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc }
++fw1060_profile_t g_fw1060_profile;
+ 
+-const fw1060_profile_t g_fw1060_profile = {
+-  .firmware = FW1060_FIRMWARE,
+-  .soc_id = FW1060_SOC_ID,
+-  .cpu_count = FW1060_CPU_COUNT,
+-  .syscall_count = FW1060_SYSCALL_COUNT,
+-  .proc_p_sysent_offset = 0xa00ULL,
+-  .sysent_offset = 0x1ad120ULL,
+-  .sysent_size = 0x30U,
+-  .sy_call_offset = 0x08U,
+-  .sysentvec_offset = 0xdba6d8ULL,
+-  .sysentvec_size = 0x200U,
+-  .sysentvec_table_offset = 0x08U,
+-  .router_uap_syscall_backoff = 0x10,
+-  .router_path_offsets = {0x42ce70ULL, 0x42cfb0ULL, 0x42d3f9ULL,
+-                          0x42d400ULL},
+-  .temporary_thunk_offset = 0x2b59c0ULL,
+-  .temporary_landing_offset = 0x3fa50ULL,
+-  .temporary_thunk_bytes = {0xe9, 0x8b, 0xa0, 0xd8, 0xff},
+-  .temporary_landing_bytes = CC32,
+-  .cfi_pairs = {
+-    {
+-      .thunk_offset = 0x2b5a30ULL,
+-      .landing_offset = 0x1a7e0ULL,
+-      .thunk_bytes = {0xe9, 0xab, 0x4d, 0xd6, 0xff, 0xcc, 0xcc, 0xcc},
+-      .thunk_size = 8,
+-      .landing_bytes = CC32,
+-      .framework_exclusive = 1,
+-    },
+-    {
+-      .thunk_offset = 0x2b5d20ULL,
+-      .landing_offset = 0xddc70ULL,
+-      .thunk_bytes = {0xe9, 0x4b, 0x7f, 0xe2, 0xff, 0xcc, 0xcc, 0xcc},
+-      .thunk_size = 8,
+-      .landing_bytes = CC32,
+-      .framework_exclusive = 1,
+-    },
+-    {
+-      .thunk_offset = 0x2b6e70ULL,
+-      .landing_offset = 0x60c80ULL,
+-      .thunk_bytes = {0xe9, 0x0b, 0x9e, 0xda, 0xff, 0xcc, 0xcc, 0xcc},
+-      .thunk_size = 8,
+-      .landing_bytes = CC32,
+-      .framework_exclusive = 1,
+-    },
+-    {
+-      .thunk_offset = 0x2b7318ULL,
+-      .landing_offset = 0x90e50ULL,
+-      .thunk_bytes = {0xe9, 0x33, 0x9b, 0xdd, 0xff, 0xcc, 0xcc, 0xcc},
+-      .thunk_size = 8,
+-      .landing_bytes = CC32,
+-      .framework_exclusive = 1,
+-    },
+-  },
+-  .malloc_offset = 0xc04a50ULL,
+-  .free_offset = 0xc04cf0ULL,
+-  .malloc_type_offset = 0x2ad5670ULL,
+-  .malloc_nowait = 1U,
+-  .malloc_waitok = 2U,
+-  .malloc_zero = 0x100U,
+-  .thread_retval0_offset = 0x408U,
+-  .all_core_guest_tlb_offset = 0x8e2ef0ULL,
+-  .all_core_instruction_offset = 0x8e3140ULL,
+-};
++static int field_bytes(const void *table, enum ps5_fw_id id, uint8_t *dst, size_t cap)
++{
++  size_t n;
++  const uint8_t *p = ps5_fw_table_bytes(table, id, &n);
++  if (!p || n != cap) return -1;
++  memcpy(dst, p, cap);
++  return 0;
++}
+ 
++int fw1060_profile_bind(const void *table, uint64_t text_base, uint64_t data_base)
++{
++  static const enum ps5_fw_id thunk_ids[] = {
++    PS5_FW_LOADER_PROFILE_CFI_PAIR_0_THUNK, PS5_FW_LOADER_PROFILE_CFI_PAIR_1_THUNK,
++    PS5_FW_LOADER_PROFILE_CFI_PAIR_2_THUNK, PS5_FW_LOADER_PROFILE_CFI_PAIR_3_THUNK
++  }, landing_ids[] = {
++    PS5_FW_LOADER_PROFILE_CFI_PAIR_0_LANDING, PS5_FW_LOADER_PROFILE_CFI_PAIR_1_LANDING,
++    PS5_FW_LOADER_PROFILE_CFI_PAIR_2_LANDING, PS5_FW_LOADER_PROFILE_CFI_PAIR_3_LANDING
++  }, thunk_byte_ids[] = {
++    PS5_FW_LOADER_PROFILE_CFI_PAIR_0_THUNK_BYTES, PS5_FW_LOADER_PROFILE_CFI_PAIR_1_THUNK_BYTES,
++    PS5_FW_LOADER_PROFILE_CFI_PAIR_2_THUNK_BYTES, PS5_FW_LOADER_PROFILE_CFI_PAIR_3_THUNK_BYTES
++  }, landing_byte_ids[] = {
++    PS5_FW_LOADER_PROFILE_CFI_PAIR_0_LANDING_BYTES, PS5_FW_LOADER_PROFILE_CFI_PAIR_1_LANDING_BYTES,
++    PS5_FW_LOADER_PROFILE_CFI_PAIR_2_LANDING_BYTES, PS5_FW_LOADER_PROFILE_CFI_PAIR_3_LANDING_BYTES
++  };
++  fw1060_profile_t *p = &g_fw1060_profile;
++  if (!table || ps5_fw_table_validate(table, ps5_fw_le32((const uint8_t *)table + 12))) return -1;
++#define B(field, id) p->field = ps5_fw_table_scalar(table, PS5_FW_##id)
++  B(firmware, LOADER_PROFILE_FIRMWARE);
++  B(soc_id, LOADER_PROFILE_SOC_ID);
++  B(cpu_count, LOADER_PROFILE_CPU_COUNT);
++  B(syscall_count, LOADER_PROFILE_SYSCALL_COUNT);
++  B(proc_p_sysent_offset, KABI_OFFSET_PROC_P_SYSENT);
++  p->sysent_offset = ps5_fw_table_scalar(table, PS5_FW_LOADER_PROFILE_SYSENT_OFFSET) -
++                     (data_base - text_base);
++  B(sysent_size, KABI_SIZE_SYSENT);
++  B(sy_call_offset, KABI_OFFSET_SYSENT_SY_CALL);
++  B(sy_thrcnt_offset, KABI_OFFSET_SYSENT_SY_THRCNT);
++  B(sy_thrcnt_static, KABI_CONSTANT_SY_THR_STATIC);
++  p->sysentvec_offset = ps5_fw_table_scalar(table, PS5_FW_LOADER_PROFILE_SYSENTVEC_OFFSET) -
++                        (data_base - text_base);
++  B(sysentvec_size, LOADER_PROFILE_SYSENTVEC_SIZE);
++  B(sysentvec_table_offset, KABI_OFFSET_SYSENTVEC_SV_TABLE);
++  B(router_uap_syscall_backoff, LOADER_PROFILE_ROUTER_UAP_SYSCALL_BACKOFF);
++  p->router_path_offsets[0] = ps5_fw_table_scalar(table, PS5_FW_PS5_FUNC_FETCH_SYSCALL_ARGS);
++  p->router_path_offsets[1] = ps5_fw_table_scalar(table, PS5_FW_LOADER_PROFILE_ROUTER_PATH_1);
++  p->router_path_offsets[2] = ps5_fw_table_scalar(table, PS5_FW_LOADER_PROFILE_ROUTER_PATH_2);
++  p->router_path_offsets[3] = ps5_fw_table_scalar(table, PS5_FW_LOADER_PROFILE_ROUTER_PATH_3);
++  B(temporary_thunk_offset, LOADER_PROFILE_TEMPORARY_THUNK_OFFSET);
++  B(temporary_landing_offset, LOADER_PROFILE_TEMPORARY_LANDING_OFFSET);
++  B(malloc_offset, KIMPORTS_MALLOC);
++  B(free_offset, KIMPORTS_FREE);
++  B(malloc_type_offset, PS5_DATA_M_TEMP);
++  B(malloc_nowait, PS5_CONST_M_NOWAIT);
++  B(malloc_waitok, PS5_CONST_M_WAITOK);
++  B(malloc_zero, PS5_CONST_M_ZERO);
++  B(thread_retval0_offset, KABI_OFFSET_THREAD_TD_RETVAL);
++  B(td_proc_offset, KABI_OFFSET_THREAD_TD_PROC);
++  B(all_core_guest_tlb_offset, PS5_FUNC_PMAP_INVALIDATE_ALL);
++  B(all_core_instruction_offset, PS5_FUNC_ALL_CORE_INSTRUCTION);
++#undef B
++  if (field_bytes(table, PS5_FW_LOADER_PROFILE_TEMPORARY_THUNK_BYTES,
++                  p->temporary_thunk_bytes, sizeof(p->temporary_thunk_bytes)) ||
++      field_bytes(table, PS5_FW_LOADER_PROFILE_TEMPORARY_LANDING_BYTES,
++                  p->temporary_landing_bytes, sizeof(p->temporary_landing_bytes))) return -1;
++  for (unsigned i = 0; i < FW1060_CFI_PAIR_COUNT; ++i) {
++    fw1060_cfi_pair_t *pair = &p->cfi_pairs[i];
++    pair->thunk_offset = ps5_fw_table_scalar(table, thunk_ids[i]);
++    pair->landing_offset = ps5_fw_table_scalar(table, landing_ids[i]);
++    pair->thunk_size = FW1060_CFI_BYTES_MAX;
++    pair->framework_exclusive = 1;
++    if (field_bytes(table, thunk_byte_ids[i], pair->thunk_bytes, sizeof(pair->thunk_bytes)) ||
++        field_bytes(table, landing_byte_ids[i], pair->landing_bytes, sizeof(pair->landing_bytes)))
++      return -1;
++  }
++  return fw1060_profile_validate();
++}
++
+ static int displacement_reaches(uint64_t thunk, const uint8_t *bytes,
+                                 uint64_t landing)
+ {
+@@ -85,15 +94,16 @@
+ int fw1060_profile_validate(void)
+ {
+   const fw1060_profile_t *p = &g_fw1060_profile;
+-  if (p->firmware != FW1060_FIRMWARE || p->soc_id != FW1060_SOC_ID ||
+-      p->cpu_count != FW1060_CPU_COUNT ||
+-      p->syscall_count != FW1060_SYSCALL_COUNT ||
+-      p->sysent_size != 0x30U || p->sy_call_offset + sizeof(uint64_t) > p->sysent_size ||
+-      p->sysentvec_size != 0x200U ||
++  if (!p->firmware || !p->soc_id || !p->cpu_count || !p->syscall_count ||
++      !p->sysent_size || p->sysent_size > 256 ||
++      p->syscall_count > 0x9000u / p->sysent_size ||
++      p->sy_call_offset + sizeof(uint64_t) > p->sysent_size ||
++      p->sy_thrcnt_offset + sizeof(uint32_t) > p->sysent_size ||
++      p->sysentvec_size > 4096 ||
+       p->sysentvec_table_offset + sizeof(uint64_t) > p->sysentvec_size ||
+-      p->router_uap_syscall_backoff != 0x10 ||
+-      p->thread_retval0_offset != 0x408U ||
+-      p->all_core_guest_tlb_offset == 0 || p->all_core_instruction_offset == 0)
++      p->router_uap_syscall_backoff <= 0 || !p->thread_retval0_offset ||
++      p->td_proc_offset > UINT8_MAX ||
++      !p->all_core_guest_tlb_offset || !p->all_core_instruction_offset)
+     return -1;
+   if (!displacement_reaches(p->temporary_thunk_offset,
+                             p->temporary_thunk_bytes,
+diff -r build/fw-cutover-loader-base/src/include/firmware_profile1060.h build/fw-cutover-loader-stage/src/include/firmware_profile1060.h
+--- a/include/firmware_profile1060.h	2026-12-03 07:09:09.985289590 -0700
++++ b/include/firmware_profile1060.h	2026-12-03 07:30:48.052410415 -0700
+@@ -3,13 +3,9 @@
+ 
+ #include <stddef.h>
+ #include <stdint.h>
+-
++#include "ps5/fw/table/ps5_fw_table.h"
+ #define FW1060_CFI_PAIR_COUNT 4U
+ #define FW1060_CFI_BYTES_MAX 8U
+-#define FW1060_FIRMWARE 0x10600006U
+-#define FW1060_SOC_ID 0x00840f80U
+-#define FW1060_CPU_COUNT 16U
+-#define FW1060_SYSCALL_COUNT 734U
+ 
+ #define FW1060_LANDING_BYTES 32U
+ #define FW1060_ROUTER_PATH_COUNT 4U
+@@ -43,6 +39,8 @@
+   uint64_t sysent_offset;
+   uint32_t sysent_size;
+   uint32_t sy_call_offset;
++  uint32_t sy_thrcnt_offset;
++  uint32_t sy_thrcnt_static;
+   uint64_t sysentvec_offset;
+   uint32_t sysentvec_size;
+   uint32_t sysentvec_table_offset;
+@@ -61,12 +59,13 @@
+   uint32_t malloc_waitok;
+   uint32_t malloc_zero;
+   uint32_t thread_retval0_offset;
++  uint32_t td_proc_offset;
+   uint64_t all_core_guest_tlb_offset;
+   uint64_t all_core_instruction_offset;
+ } fw1060_profile_t;
+ 
+-extern const fw1060_profile_t g_fw1060_profile;
+-
++extern fw1060_profile_t g_fw1060_profile;
++int fw1060_profile_bind(const void *table, uint64_t text_base, uint64_t data_base);
+ int fw1060_profile_validate(void);
+ int fw1060_identity_validate(uint32_t firmware, uint32_t soc_id,
+                              uint32_t cpu_count);
+diff -r build/fw-cutover-loader-base/src/include/kdlsym.h build/fw-cutover-loader-stage/src/include/kdlsym.h
+--- a/include/kdlsym.h	2026-12-03 07:09:10.065956254 -0700
++++ b/include/kdlsym.h	2026-12-03 07:17:58.790401755 -0700
+@@ -3,14 +3,14 @@
+ #define KDLSYM_H
+ 
+ #include <sys/types.h>
++#include "ps5/fw/table/ps5_fw_table.h"
++/* Read-only, verified cache table retained for the duration of a loader run. */
++extern const void *g_loader_fw_table;
++uint64_t p3_fw_value(enum ps5_fw_id id);
++const uint8_t *p3_fw_bytes(enum ps5_fw_id id, size_t *length);
+ 
+-typedef enum {
+-  KERNEL_SYM_DATA_CAVE,
+-  KERNEL_SYM_MAX
+-} ksym_t;
+ 
+ uint64_t ktext(uint64_t offset);
+-uint64_t kdlsym(ksym_t sym);
+ uint64_t kdldmap(uint64_t pa);
+ // The 10.60 DMAP base is derived from the validated proc 0 pmap at startup.
+ void kdset_dmap_1060(uint64_t dmap);
+diff -r build/fw-cutover-loader-base/src/include/loader_reinit1060.h build/fw-cutover-loader-stage/src/include/loader_reinit1060.h
+--- a/include/loader_reinit1060.h	2026-12-03 07:09:10.058622921 -0700
++++ b/include/loader_reinit1060.h	2026-12-03 07:25:41.175621203 -0700
+@@ -260,11 +260,15 @@
+     return REINIT_RESTORE_FAILED;
+   if (reinit_write_image(o, image, blob))
+     return REINIT_IMAGE_FAILED;
++#ifdef REINIT_AFTER_IMAGE
++  if (REINIT_AFTER_IMAGE(o, image, blob))
++    return REINIT_IMAGE_FAILED;
++#endif
+   memset(page, 0, sizeof(page));
+-  init_size = phase3_build_init_router(page + 0x000, 0x200, e->module_address, g.cfi[2].thunk, PHASE2_TD_PROC_OFFSET,
++  init_size = phase3_build_init_router(page + 0x000, 0x200, e->module_address, g.cfi[2].thunk, g_fw1060_profile.td_proc_offset,
+                                        g_fw1060_profile.thread_retval0_offset);
+   hello_size = phase3_build_hello_router_v2(page + 0x200, 0x200, e->module_address, g.cfi[3].thunk,
+-                                            PHASE2_TD_PROC_OFFSET);
++                                            g_fw1060_profile.td_proc_offset);
+   if (!init_size || !hello_size || reinit_put(o, g.code_address, page, sizeof(page)))
+     return REINIT_IMAGE_FAILED;
+ 
+diff -r build/fw-cutover-loader-base/src/include/offsets/10_60.h build/fw-cutover-loader-stage/src/include/offsets/10_60.h
+--- a/include/offsets/10_60.h	2026-12-03 07:09:10.065956254 -0700
++++ b/include/offsets/10_60.h	1969-12-31 17:00:00.000000000 -0700
+@@ -1,9 +0,0 @@
+-#ifndef OFFSETS_10_60_H
+-#define OFFSETS_10_60_H
+-
+-// Retail 0x10600006 DATA_CAVE offset.
+-static const uint64_t g_sym_map_1060[] = {
+-  0x2AE3000,  // DATA_CAVE
+-};
+-
+-#endif // OFFSETS_10_60_H
+diff -r build/fw-cutover-loader-base/src/include/paging.h build/fw-cutover-loader-stage/src/include/paging.h
+--- a/include/paging.h	2026-12-03 07:09:10.065956254 -0700
++++ b/include/paging.h	2026-12-03 06:54:37.831456417 -0700
+@@ -40,10 +40,6 @@
+                                             pde |= (addr & PDE_ADDR_MASK); \
+                                         } while (0)
+ 
+-#define KERNEL_OFFSET_PROC_P_VMSPACE    0x200
+-/* note for the clanker man: this offset changed at some point so make sure to verify this when porting to certain firmwares or don't complain if nothing works. also fyi I don't really like you all that much */
+-#define KERNEL_OFFSET_VMSPACE_VM_PMAP   0x1D8
+-#define KERNEL_OFFSET_PMAP_PM_PML4      0x020
+ 
+ uint64_t find_pml4e(uint64_t pmap, uint64_t va, uint64_t *out_pml4e);
+ uint64_t find_pdpe(uint64_t pmap, uint64_t va, uint64_t *out_pdpe);
+diff -r build/fw-cutover-loader-base/src/include/phase2_router1060.h build/fw-cutover-loader-stage/src/include/phase2_router1060.h
+--- a/include/phase2_router1060.h	2026-12-03 07:09:09.985289590 -0700
++++ b/include/phase2_router1060.h	2026-12-03 07:25:41.171954537 -0700
+@@ -26,7 +26,6 @@
+ #define PHASE2_CLONE_PAGE_COUNT 16U
+ #define PHASE2_TEST_SYSCALL 551U
+ #define PHASE2_TEST_RESULT 0x0201060699ULL
+-#define PHASE2_TD_PROC_OFFSET 8U
+ #define PHASE2_ENOSYS 78U
+ 
+ #define PHASE2_PREALLOC_ARMED 1U
+@@ -169,7 +168,5 @@
+                          phase2_attachment_t *attachment);
+ int phase2_attach_release(phase2_router_global_t *global,
+                           phase2_attachment_t *attachment);
+-size_t phase2_build_router(uint8_t *out, size_t capacity,
+-                           uint64_t global_address);
+ 
+ #endif
+diff -r build/fw-cutover-loader-base/src/include/phase3_module1060.h build/fw-cutover-loader-stage/src/include/phase3_module1060.h
+--- a/include/phase3_module1060.h	2026-12-03 07:09:10.003622924 -0700
++++ b/include/phase3_module1060.h	2026-12-03 07:03:24.093404611 -0700
+@@ -4,7 +4,7 @@
+ #include <stddef.h>
+ #include <stdint.h>
+ 
+-#define PHASE3_GENERATION 0x0000000300000001ULL
++#define PHASE3_GENERATION 0x0000000300000002ULL
+ #define PHASE3_BLOB_MAGIC "PS5BLB1\0"
+ #define PHASE3_FORMAT_VERSION 1U
+ #define PHASE3_ABI_VERSION 1U
+@@ -96,6 +96,8 @@
+   uint64_t module_base;
+   uint64_t image_size;
+   uint64_t allowed_operations;
++  uint64_t scratch_base;
++  uint64_t scratch_size;
+ } module_context_v1;
+ 
+ typedef struct {
+diff -r build/fw-cutover-loader-base/src/kdlsym.c build/fw-cutover-loader-stage/src/kdlsym.c
+--- a/kdlsym.c	2026-12-03 07:09:10.065956254 -0700
++++ b/kdlsym.c	2026-12-03 07:11:42.409706396 -0700
+@@ -2,21 +2,26 @@
+ #include <ps5/kernel.h>
+ 
+ #include "kdlsym.h"
+-#include "offsets/10_60.h"
+ 
+ static uint64_t dmap_1060;
+ 
++const void *g_loader_fw_table;
++uint64_t p3_fw_value(enum ps5_fw_id id)
++{
++  return g_loader_fw_table ? ps5_fw_table_scalar(g_loader_fw_table, id) : 0;
++}
++const uint8_t *p3_fw_bytes(enum ps5_fw_id id, size_t *length)
++{
++  if (!g_loader_fw_table) {
++    if (length) *length = 0;
++    return NULL;
++  }
++  return ps5_fw_table_bytes(g_loader_fw_table, id, length);
++}
+ void kdset_dmap_1060(uint64_t dmap) { dmap_1060 = dmap; }
+ 
+ uint64_t ktext(uint64_t offset) { return KERNEL_ADDRESS_TEXT_BASE + offset; }
+ 
+-uint64_t kdlsym(ksym_t sym)
+-{
+-  if (sym >= KERNEL_SYM_MAX || kernel_get_fw_version() != 0x10600006U)
+-    return 0;
+-  uint64_t offset = g_sym_map_1060[sym];
+-  return offset ? ktext(offset) : 0;
+-}
+ 
+ uint64_t kdldmap(uint64_t physical)
+ {
+diff -r build/fw-cutover-loader-base/src/loader_bootstrap1060.inc build/fw-cutover-loader-stage/src/loader_bootstrap1060.inc
+--- a/loader_bootstrap1060.inc	2026-12-03 07:09:10.054956255 -0700
++++ b/loader_bootstrap1060.inc	2026-12-03 07:19:25.605350431 -0700
+@@ -26,7 +26,8 @@
+ typedef struct {
+   runtime_exec1060_page_t page;
+   int exec_pipe_read;
+-  uint64_t pmap;
++  int clone_pipe_read;
++  uint64_t pmap, bootstrap_cave, scratch_address;
+ } loader_bootstrap_t;
+ 
+ static int loader_readq(uint64_t address, uint64_t *value)
+@@ -320,8 +321,9 @@
+ 
+ static int loader_prepare_exec_page(uint64_t cave, loader_bootstrap_t *boot)
+ {
+-  int fds[2] = {-1, -1};
++  int fds[2] = {-1, -1}, clone_fds[2] = {-1, -1};
+   uint8_t zeroes[RUNTIME_EXEC1060_PAGE_SIZE] = {0};
++  uint8_t clone_zeroes[0x10000] = {0};
+   uint64_t file_data = 0, pmap = 0, pml4 = 0, cr3 = 0;
+   loader_pte_change_t changes[LOADER_PTE_CHANGE_MAX] = {{0}};
+   uint64_t reserved[8] = {0};
+@@ -329,6 +331,8 @@
+   int rollback_failed = 0;
+   memset(boot, 0, sizeof(*boot));
+   boot->exec_pipe_read = -1;
++  (void)cave;
++  boot->clone_pipe_read = -1;
+ #ifdef PHASE3_LOCAL_SYNC
+   {
+     /* Pin BEFORE the pipe exists: the page the pipe will use is first touched through its (NX) virtual address by the write below, on this CPU; the local flush after the PTE writes then
+@@ -341,23 +345,52 @@
+ #endif
+ 
+   if (resolve_kernel_pmap(&pmap) ||
+-      loader_readq(pmap + 0x20, &pml4) ||
+-      loader_readq(pmap + 0x28, &cr3) || !pml4 || !cr3)
++      loader_readq(pmap + ps5_fw_table_scalar(g_loader_fw_table, PS5_FW_PS5_OFF_PMAP_PM_PML4), &pml4) ||
++      loader_readq(pmap + ps5_fw_table_scalar(g_loader_fw_table, PS5_FW_PS5_OFF_PMAP_PM_CR3), &cr3) || !pml4 || !cr3)
+     return -1;
+   kdset_dmap_1060(pml4 - cr3);
+   boot->pmap = pmap;
+   LOADER_MARK("bootstrap-pmap", pmap, pml4 - cr3);
+ 
++  /* Pre-malloc clone: a large pipe write requests BIG_PIPE_SIZE. Its capacity
++   * and every mapping must be verified before using it as kernel scratch. */
++  if (pipe2(clone_fds, O_NONBLOCK) ||
++      write(clone_fds[1], clone_zeroes, sizeof(clone_zeroes)) != (ssize_t)sizeof(clone_zeroes))
++    goto fail;
++  close(clone_fds[1]); clone_fds[1] = -1;
++  {
++    uint64_t buffer = 0;
++    uint32_t capacity = 0;
++    uint64_t file = kernel_get_proc_file(-1, clone_fds[0]);
++    if (!file ||
++        kernel_copyout(file + ps5_fw_table_scalar(g_loader_fw_table,
++            PS5_FW_LOADER_PROFILE_PIPE_FILE_BUFFER), &buffer, sizeof(buffer)) ||
++        kernel_copyout(file + ps5_fw_table_scalar(g_loader_fw_table,
++            PS5_FW_LOADER_PROFILE_PIPE_BUFFER_CAPACITY), &capacity, sizeof(capacity)) ||
++        buffer < 0xffff800000000000ULL || (buffer & 0xfff) ||
++        capacity < 0x10000 || capacity > sizeof(clone_zeroes))
++      goto fail;
++    for (size_t at = 0; at < 0x10000; at += 0x1000) {
++      uint64_t leaf_address, leaf;
++      unsigned levels;
++      if (find_mapping_leaf(pmap, buffer + at, &leaf_address, &leaf, &levels) ||
++          levels != 4 || !(leaf & FW1060_PAGE_PRESENT) ||
++          !(leaf & FW1060_PAGE_WRITABLE))
++        goto fail;
++    }
++    boot->bootstrap_cave = buffer - TEMP_TABLE_OFFSET;
++    boot->clone_pipe_read = clone_fds[0];clone_fds[0] = -1;
++  }
+   /* The pipe's kernel buffer is temporary executable scratch for syscalls. */
+   if (pipe2(fds, O_NONBLOCK))
+-    return -1;
++    goto fail;
+   if (write(fds[1], zeroes, sizeof(zeroes)) != (ssize_t)sizeof(zeroes))
+     goto fail;
+   close(fds[1]);
+   fds[1] = -1;
+   file_data = kernel_get_proc_file(-1, fds[0]);
+   if (!file_data ||
+-      loader_readq(file_data + 0x10, &boot->page.address) ||
++      loader_readq(file_data + ps5_fw_table_scalar(g_loader_fw_table, PS5_FW_LOADER_PROFILE_PIPE_FILE_BUFFER), &boot->page.address) ||
+       boot->page.address < 0xffff800000000000ULL)
+     goto fail;
+ 
+@@ -423,7 +456,7 @@
+   }
+   /* No syscall (and so no ack-channel send) may run between the PTE writes above and the all-core sync: the page
+    * tables are changed but the translations are not yet flushed. The marker is sent after the sync. */
+-  if (loader_sync_before_first_exec(cave))
++  if (loader_sync_before_first_exec(boot->bootstrap_cave))
+     goto rollback;
+   LOADER_MARK("bootstrap-ptes-applied", count, boot->page.pte_value);
+   LOADER_MARK("bootstrap-sync-done", boot->page.address, 0);
+@@ -445,6 +478,9 @@
+ fail:
+   if (fds[0] >= 0) close(fds[0]);
+   if (fds[1] >= 0) close(fds[1]);
++  if (clone_fds[0] >= 0) close(clone_fds[0]);
++  if (clone_fds[1] >= 0) close(clone_fds[1]);
++  if (boot->clone_pipe_read >= 0) close(boot->clone_pipe_read);
+   return -1;
+ }
+ 
+@@ -549,7 +585,7 @@
+ 
+ /* Install only the scratch sy_call route; the owned CFI pair is restored. */
+ static int loader_run_allocations(int client, uint64_t cave,
+-                                  const runtime_exec1060_page_t *page,
++                                  loader_bootstrap_t *boot,
+                                   phase2_prealloc_record_t *pre,
+                                   int replace_index)
+ {
+@@ -565,7 +601,7 @@
+   }
+   length = loader_build_malloc_handler(handler, pre->sizes[first],
+                                        pre->malloc_type, pre->flags);
+-  if (temporary_route_open(&route, page, handler, length)) {
++  if (temporary_route_open(&route, &boot->page, handler, length)) {
+     (void)temporary_route_close(&route);
+     return -1;
+   }
+@@ -585,6 +621,21 @@
+     }
+     pre->addresses[i] = address;
+   }
++  if (!failed && !boot->scratch_address) {
++    uint64_t address = 0;
++    if (loader_malloc_call(&route, 0x1a000, pre->malloc_type, pre->flags, &address)) {
++      failed = 1;
++    } else {
++      boot->scratch_address = address;
++      for (size_t at = 0; at < 0x1a000; at += 0x1000) {
++        uint64_t leaf_address, leaf;
++        unsigned levels;
++        if (find_mapping_leaf(boot->pmap, address + at, &leaf_address, &leaf, &levels) ||
++            levels != 4 || !(leaf & FW1060_PAGE_PRESENT) ||
++            !(leaf & FW1060_PAGE_WRITABLE)) { failed = 1; break; }
++      }
++    }
++  }
+   if (temporary_route_close(&route))
+     failed = 1;
+   if (failed) {
+@@ -713,7 +764,7 @@
+ }
+ 
+ static int loader_prepare_preallocation(int client, uint64_t cave,
+-                                         const loader_bootstrap_t *boot,
++                                         loader_bootstrap_t *boot,
+                                          uint64_t image_size,
+                                          phase2_prealloc_record_t *pre)
+ {
+@@ -725,7 +776,7 @@
+   int result;
+   unsigned attempts[PHASE2_ALLOCATION_COUNT] = {0};
+   if (phase3_prealloc_prepare(pre, type, flags, image_size) ||
+-      loader_run_allocations(client, cave, &boot->page, pre, -1))
++      loader_run_allocations(client, cave, boot, pre, -1))
+     return -1;
+   pre->state = PHASE2_PREALLOC_FIRED;
+   if (phase2_prealloc_fired_validate(pre, type, flags))
+@@ -736,7 +787,7 @@
+   while (result <= -2 && result >= -4) {
+     unsigned index = (unsigned)(-result - 2);
+     if (++attempts[index] > LOADER_ALLOC_RETRIES ||
+-        loader_run_allocations(client, cave, &boot->page, pre, (int)index) ||
++        loader_run_allocations(client, cave, boot, pre, (int)index) ||
+         phase2_prealloc_fired_validate(pre, type, flags))
+       return -1;
+     result = loader_journal_allocations(boot->pmap, pre);
+@@ -747,8 +798,8 @@
+   pre->state = PHASE2_PREALLOC_VERIFIED;
+   pre->result_checksum = phase2_prealloc_result_checksum(pre);
+   if (phase2_prealloc_validate(pre, type, flags) ||
+-      kernel_copyin(pre, cave + PHASE2_PREALLOC_OFFSET, sizeof(*pre)) ||
+-      kernel_copyout(cave + PHASE2_PREALLOC_OFFSET, &verify, sizeof(verify)) ||
++      kernel_copyin(pre, boot->scratch_address + PHASE2_PREALLOC_OFFSET, sizeof(*pre)) ||
++      kernel_copyout(boot->scratch_address + PHASE2_PREALLOC_OFFSET, &verify, sizeof(verify)) ||
+       memcmp(pre, &verify, sizeof(verify)))
+     return -1;
+   return 0;
+diff -r build/fw-cutover-loader-base/src/loader_core_mode1060.inc build/fw-cutover-loader-stage/src/loader_core_mode1060.inc
+--- a/loader_core_mode1060.inc	2026-12-03 07:09:10.025622923 -0700
++++ b/loader_core_mode1060.inc	2026-12-03 07:10:31.714545020 -0700
+@@ -42,17 +42,15 @@
+ #define CORE_RING_MAX 0x100000ULL
+ #define CORE_ARG_MAGIC 0x3145524f434c4b4cULL
+ #define CORE_STATUS_TAG 0x5035U
+-#define CORE_DATA_HZ_OFFSET 0x37a4030ULL
+-#define CORE_DATA_MP_NCPUS_OFFSET 0x3b73d1cULL
+-#define CORE_DATA_TICKS_OFFSET 0x3c4b1b8ULL
+ 
++extern uint64_t p3_fw_table_kernel;
+ static int core_call_504(uint64_t stage, uint64_t *rax_out, uint64_t *rdx_out, unsigned char *carry)
+ {
+   register uint64_t rax __asm__("rax") = PHASE3_HELLO_SYSCALL;
+   register uint64_t rdi __asm__("rdi") = PHASE3_OPERATION_HELLO;
+   register uint64_t rsi __asm__("rsi") = KERNEL_ADDRESS_TEXT_BASE;
+   register uint64_t rdx __asm__("rdx") = stage;
+-  register uint64_t r10 __asm__("r10") = KERNEL_ADDRESS_DATA_BASE;
++  register uint64_t r10 __asm__("r10") = p3_fw_table_kernel;
+   register uint64_t r8 __asm__("r8") = (uint32_t)getpid();
+   register uint64_t r9 __asm__("r9") = CORE_ARG_MAGIC;
+   unsigned char cf;
+@@ -80,15 +78,16 @@
+ /* Read-only sanity check of the data base before the core runs. Returns nonzero to abort. */
+ static int core_data_check(int client)
+ {
+-  static const struct { const char *name; uint64_t offset; } items[] = {
+-    {"core-data-hz", CORE_DATA_HZ_OFFSET},
+-    {"core-data-mp-ncpus", CORE_DATA_MP_NCPUS_OFFSET},
+-    {"core-data-ticks", CORE_DATA_TICKS_OFFSET},
++  static const struct { const char *name; enum ps5_fw_id id; } items[] = {
++    {"core-data-hz", PS5_FW_KIMPORTS_HZ},
++    {"core-data-mp-ncpus", PS5_FW_KIMPORTS_MP_NCPUS},
++    {"core-data-ticks", PS5_FW_KIMPORTS_TICKS},
+   };
+   int failed = 0;
+   for (unsigned i = 0; i < sizeof(items) / sizeof(items[0]); ++i) {
+     uint32_t value = 0;
+-    int status = kernel_copyout(KERNEL_ADDRESS_DATA_BASE + items[i].offset, &value, sizeof(value));
++    int status = kernel_copyout(KERNEL_ADDRESS_TEXT_BASE +
++        ps5_fw_table_scalar(g_loader_fw_table, items[i].id), &value, sizeof(value));
+     (void)loader_ack(client, items[i].name, value, (uint64_t)(int64_t)status);
+     failed |= status != 0;
+   }
+diff -r build/fw-cutover-loader-base/src/loader_fw_locator1060.inc build/fw-cutover-loader-stage/src/loader_fw_locator1060.inc
+--- a/loader_fw_locator1060.inc	1969-12-31 17:00:00.000000000 -0700
++++ b/loader_fw_locator1060.inc	2026-12-03 07:28:35.179209440 -0700
+@@ -0,0 +1,93 @@
++/* Boot-keyed locator: never trust a persisted kernel pointer without checking
++ * the live boot key and kernel-side module, global and locator generations. */
++#include <sys/sysctl.h>
++#include <sys/time.h>
++#ifndef PHASE3_FW_LOCATOR_PATH
++#define PHASE3_FW_LOCATOR_PATH "/data/inneros/core/module.locator"
++#endif
++#define FW_LOCATOR_MAGIC UINT64_C(0x32524f54414c5746)
++typedef struct {
++  uint64_t magic, generation, boot_seconds, boot_microseconds;
++  uint64_t text_base, scratch_base, global_address;
++} loader_fw_locator_record_t;
++
++static int loader_fw_boot_key(loader_fw_locator_record_t *record)
++{
++  struct timeval boot;
++  size_t n = sizeof(boot);
++  if (sysctlbyname("kern.boottime", &boot, &n, NULL, 0) || n != sizeof(boot)) return -1;
++  record->magic = FW_LOCATOR_MAGIC;
++  record->generation = PHASE3_GENERATION;
++  record->boot_seconds = (uint64_t)boot.tv_sec;
++  record->boot_microseconds = (uint64_t)boot.tv_usec;
++  record->text_base = KERNEL_ADDRESS_TEXT_BASE;
++  return 0;
++}
++
++/* Returns 1 for verified retained module, 0 for absent/stale, -1 when the
++ * boot identity could not be obtained (fail closed, not a guessed fresh run). */
++static int loader_fw_locator_read(uint64_t *scratch, phase2_locator_t *locator)
++{
++  loader_fw_locator_record_t saved, current = {0};
++  phase2_router_global_t global;
++  phase3_module_state_t module;
++  struct stat st;
++  int fd;
++  if (loader_fw_boot_key(&current)) return -1;
++  fd = open(PHASE3_FW_LOCATOR_PATH, O_RDONLY);
++  if (fd < 0) return errno == ENOENT ? 0 : -1;
++  int ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size == sizeof(saved) &&
++           read(fd, &saved, sizeof(saved)) == sizeof(saved);
++  close(fd);
++  if (!ok || saved.magic != current.magic || saved.generation != current.generation ||
++      saved.boot_seconds != current.boot_seconds ||
++      saved.boot_microseconds != current.boot_microseconds ||
++      saved.text_base != current.text_base ||
++      saved.scratch_base < UINT64_C(0xffff800000000000) ||
++      (saved.scratch_base & 0xfff) ||
++      saved.global_address < UINT64_C(0xffff800000000000)) return 0;
++  if (kernel_copyout(saved.scratch_base + PHASE2_LOCATOR_OFFSET, locator, sizeof(*locator)) ||
++      phase2_locator_validate(locator) || locator->global_address != saved.global_address ||
++      kernel_copyout(saved.global_address, &global, sizeof(global)) ||
++      phase2_global_validate(&global) || global.generation != PHASE2_GENERATION ||
++      global.state_address < UINT64_C(0xffff800000000000) ||
++      kernel_copyout(global.state_address + PHASE3_MODULE_OFFSET, &module, sizeof(module)) ||
++      module.magic != UINT64_C(0x33454c55444f4d50) ||
++      module.generation != PHASE3_GENERATION ||
++      module.context.scratch_base != saved.scratch_base ||
++      module.context.scratch_size < 0x1a000) return 0;
++  *scratch = saved.scratch_base;
++  return 1;
++}
++
++static int loader_fw_locator_write(uint64_t scratch, const phase2_locator_t *locator)
++{
++  loader_fw_locator_record_t record = {0};
++  char tmp[sizeof(PHASE3_FW_LOCATOR_PATH) + 32];
++  char parent[sizeof(PHASE3_FW_LOCATOR_PATH)];
++  const char *slash = strrchr(PHASE3_FW_LOCATOR_PATH, '/');
++  int fd = -1, dir = -1, result = -1;
++  size_t parent_length = slash ? (size_t)(slash - PHASE3_FW_LOCATOR_PATH) : 0;
++  if (!parent_length) return -1;
++  memcpy(parent, PHASE3_FW_LOCATOR_PATH, parent_length);
++  parent[parent_length] = '\0';
++  if (loader_fw_boot_key(&record)) return -1;
++  record.scratch_base = scratch;
++  record.global_address = locator->global_address;
++  if (snprintf(tmp, sizeof(tmp), "%s.tmp.%u", PHASE3_FW_LOCATOR_PATH,
++               (unsigned)getpid()) >= (int)sizeof(tmp)) return -1;
++  fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0600);
++  if (fd < 0) return -1;
++  if (write(fd, &record, sizeof(record)) != sizeof(record) || fsync(fd)) goto out;
++  if (close(fd)) { fd = -1; goto out; }
++  fd = -1;
++  if (rename(tmp, PHASE3_FW_LOCATOR_PATH)) goto out;
++  dir = open(parent, O_RDONLY);
++  if (dir < 0 || fsync(dir)) goto out;
++  result = 0;
++out:
++  if (fd >= 0) close(fd);
++  if (dir >= 0) close(dir);
++  if (result) unlink(tmp);
++  return result;
++}
+diff -r build/fw-cutover-loader-base/src/loader_fw_table.c build/fw-cutover-loader-stage/src/loader_fw_table.c
+--- a/loader_fw_table.c	1969-12-31 17:00:00.000000000 -0700
++++ b/loader_fw_table.c	2026-12-03 07:20:53.140171014 -0700
+@@ -0,0 +1,115 @@
++/* Verified firmware cache -> wire table; this TU shares the builder's JSON parser. */
++#include <dirent.h>
++#include <fcntl.h>
++#include <stdio.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <ps5/kernel.h>
++#include "ps5/fw/table/ps5_fw_table_build.c"
++#include "firmware_profile1060.h"
++#include "kdlsym.h"
++#include "paging.h"
++
++#ifndef PHASE3_FW_CACHE_DIR
++#define PHASE3_FW_CACHE_DIR "/data/inneros/core/fw"
++#endif
++#define FW_CACHE_FILE_MAX (16u * 1024u * 1024u)
++#define FW_BUILD_SCAN_LIMIT (128u * 1024u * 1024u)
++/* The discover ELF extracts the first printable r<digits>/releases/... in
++ * mapped image bytes. Never infer the build from a firmware number or sysctl. */
++static int fw_build_match(const void *table, const char *build, size_t length)
++{
++  uint64_t proc = (uint64_t)kernel_get_proc(0), vmspace = 0, pmap = 0;
++  uint64_t pml4 = 0, cr3 = 0;
++  uint8_t page[4096 + 160];
++  size_t carry = 0;
++  if (!proc || kernel_copyout(proc + ps5_fw_table_scalar(table, PS5_FW_KABI_OFFSET_PROC_P_VMSPACE), &vmspace, 8) || !vmspace ||
++      kernel_copyout(vmspace + ps5_fw_table_scalar(table, PS5_FW_HELPERS_VM_MAP_PMAP), &pmap, 8) || !pmap ||
++      kernel_copyout(pmap + ps5_fw_table_scalar(table, PS5_FW_PS5_OFF_PMAP_PM_PML4), &pml4, 8) ||
++      kernel_copyout(pmap + ps5_fw_table_scalar(table, PS5_FW_PS5_OFF_PMAP_PM_CR3), &cr3, 8) ||
++      !pml4 || !cr3 || pml4 < cr3) return 0;
++  kdset_dmap_1060(pml4 - cr3);
++  for (size_t offset = 0; offset < FW_BUILD_SCAN_LIMIT; offset += 4096) {
++    uint64_t leaf_address, leaf;
++    unsigned levels;
++    uint64_t at = (uint64_t)KERNEL_ADDRESS_TEXT_BASE + offset;
++    if (find_mapping_leaf(pmap, at, &leaf_address, &leaf, &levels) ||
++        kernel_copyout(at, page + carry, 4096)) {
++      carry = 0;
++      continue;
++    }
++    size_t bytes = carry + 4096;
++    for (size_t i = 0; i + 30 < bytes; ++i) {
++      if (page[i] != 'r' || page[i+1] < '0' || page[i+1] > '9') continue;
++      size_t j = i + 1;
++      while (j < i + 12 && j < bytes && page[j] >= '0' && page[j] <= '9') ++j;
++      if (j == i + 1 || j + 10 >= bytes || memcmp(page+j, "/releases/", 10)) continue;
++      size_t n = 0;
++      while (n < 158 && i+n < bytes && page[i+n] >= 32 && page[i+n] < 127) ++n;
++      if (n >= 22 && n < 158)
++        return n == length && !memcmp(page+i, build, n);
++    }
++    carry = 160;
++    memcpy(page, page + bytes - carry, carry);
++  }
++  return 0;
++}
++static int fw_cache_candidate(const char *name, uint32_t fw, uint32_t soc,
++                              uint8_t **table, size_t *table_size)
++{
++  char path[512];
++  int fd = -1, result = -1;
++  struct stat st;
++  const char *json = MAP_FAILED;
++  Parser d = {0};
++  int root, identity, build, key;
++  uint8_t *candidate = NULL;
++  size_t candidate_size = 0;
++  if (strlen(name) != 69 || strcmp(name + 64, ".json") ||
++      snprintf(path, sizeof(path), "%s/%s", PHASE3_FW_CACHE_DIR, name) >= (int)sizeof(path))
++    return -1;
++  fd = open(path, O_RDONLY);
++  if (fd < 0 || fstat(fd, &st) || st.st_size <= 0 || st.st_size > FW_CACHE_FILE_MAX) goto out;
++  json = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
++  if (json == MAP_FAILED) goto out;
++  d.p = json; d.end = json + st.st_size;
++  root = parse(&d, 0); space(&d);
++  if (root != 0 || d.p != d.end || d.t[root].type != '{') goto out;
++  identity = field(&d, root, "identity");
++  build = field(&d, identity, "build");
++  key = field(&d, root, "key");
++  if (build < 0 || d.t[build].type != '"' || d.t[build].n < 3 ||
++      key < 0 || d.t[key].type != '"' || d.t[key].n != 66 ||
++      memcmp(d.t[key].p + 1, name, 64) ||
++      ps5_fw_table_build(json, (size_t)st.st_size, &candidate, &candidate_size) ||
++      ps5_fw_le32(candidate + 48) != fw || ps5_fw_le32(candidate + 52) != soc ||
++      fw1060_profile_bind(candidate, (uint64_t)KERNEL_ADDRESS_TEXT_BASE,
++                          (uint64_t)KERNEL_ADDRESS_DATA_BASE)) goto out;
++  g_loader_fw_table = candidate;
++  if (!fw_build_match(candidate, d.t[build].p + 1, d.t[build].n - 2)) goto out;
++  *table = candidate; *table_size = candidate_size;
++  candidate = NULL; result = 0;
++  g_loader_fw_table = *table;
++out:
++  if (result) g_loader_fw_table = NULL;
++  free(candidate); free(d.t);
++  if (json != MAP_FAILED) munmap((void *)json, (size_t)st.st_size);
++  if (fd >= 0) close(fd);
++  return result;
++}
++
++/* No verified matching cache => no kernel mutations. */
++int loader_fw_table_open(uint32_t firmware, uint32_t soc,
++                         uint8_t **table, size_t *size)
++{
++  DIR *dir = opendir(PHASE3_FW_CACHE_DIR);
++  struct dirent *entry;
++  if (!dir) return -1;
++  *table = NULL; *size = 0;
++  while ((entry = readdir(dir))) {
++    if (!fw_cache_candidate(entry->d_name, firmware, soc, table, size)) break;
++  }
++  closedir(dir);
++  return *table ? 0 : -1;
++}
+diff -r build/fw-cutover-loader-base/src/loader_reinit1060.inc build/fw-cutover-loader-stage/src/loader_reinit1060.inc
+--- a/loader_reinit1060.inc	2026-12-03 07:09:10.065956254 -0700
++++ b/loader_reinit1060.inc	2026-12-03 07:40:16.791323976 -0700
+@@ -12,6 +12,7 @@
+ 
+ #ifdef PHASE3_REINIT
+ #include <time.h>
++#define REINIT_AFTER_IMAGE(o, image, blob) p3_iface_table_copy((blob), (image))
+ #include "loader_reinit1060.h"
+ 
+ #ifdef PHASE3_SESSION_LOOP
+@@ -20,7 +21,8 @@
+ static int g_keep_boot_valid, g_loop_more;
+ #define REINIT_CLOSE_BOOT(b) ((void)0)   /* the process keeps the page; exit closes it */
+ #else
+-#define REINIT_CLOSE_BOOT(b) do { if ((b).exec_pipe_read >= 0) close((b).exec_pipe_read); } while (0)
++#define REINIT_CLOSE_BOOT(b) do { if ((b).exec_pipe_read >= 0) close((b).exec_pipe_read); \
++  if ((b).clone_pipe_read >= 0) close((b).clone_pipe_read); } while (0)
+ #endif
+ 
+ typedef struct {
+@@ -153,7 +155,6 @@
+  * not a timed operation: a nonresponding CPU has the same liveness risk as a
+  * normal guest projection revoke. Run only after publishing the final leaves,
+  * and before restoring any landing that can enter the new image. */
+-#define RP_PMAP_INVALIDATE_4K_OFFSET 0x8e2a40ULL
+ static size_t rp_role_flush_handler(uint8_t out[TEMP_HANDLER_MAX], uint64_t pmap,
+                                     uint64_t start, uint64_t end)
+ {
+@@ -164,7 +165,8 @@
+   static const uint8_t store[] = {0x48,0xc7,0x83}, zero[] = {0,0,0,0};
+   static const uint8_t done[] = {0x31,0xc0,0x41,0x5e,0x41,0x5d,0x41,0x5c,0x5b,0xc3};
+   uint32_t retval = g_fw1060_profile.thread_retval0_offset;
+-  uint64_t target = KERNEL_ADDRESS_TEXT_BASE + RP_PMAP_INVALIDATE_4K_OFFSET;
++  uint64_t target = KERNEL_ADDRESS_TEXT_BASE +
++      ps5_fw_table_scalar(g_loader_fw_table, PS5_FW_PS5_FUNC_PMAP_INVALIDATE_4K);
+   size_t at = 0, loop, back;
+   if (!pmap || start >= end || ((start | end) & 0xfffULL))
+     return 0;
+@@ -243,14 +245,14 @@
+   return verify_phase3_permissions(&g, rp->journal_address, rp->journal_pages, rp->pmap, final ? 1 : 0) ? -1 : 0;
+ }
+ 
+-/* rax=504 rdi=op rsi=TEXT_BASE rdx=0 r10=DATA_BASE r8=getpid r9=0; same convention as the core mode. */
++/* rax=504 rdi=FINI rsi=TEXT_BASE rdx=0 r10=validated kernel wire table r8=getpid r9=0. */
+ static void rp_syscall_504(uint64_t operation, uint64_t *rax_out, uint64_t *rdx_out, unsigned char *carry)
+ {
+   register uint64_t rax __asm__("rax") = PHASE3_HELLO_SYSCALL;
+   register uint64_t rdi __asm__("rdi") = operation;
+   register uint64_t rsi __asm__("rsi") = KERNEL_ADDRESS_TEXT_BASE;
+   register uint64_t rdx __asm__("rdx") = 0;
+-  register uint64_t r10 __asm__("r10") = KERNEL_ADDRESS_DATA_BASE;
++  register uint64_t r10 __asm__("r10") = p3_fw_table_kernel;
+   register uint64_t r8 __asm__("r8") = (uint32_t)getpid();
+   register uint64_t r9 __asm__("r9") = 0;
+   unsigned char cf;
+@@ -275,14 +277,14 @@
+   phase2_attachment_t a;
+   uint64_t proc = kernel_get_proc(getpid()), ov = 0, ot = 0, observed = 0, rb = 0;
+   uint64_t cv, ct;
+-  uint8_t entry_hello[0x30];
++  uint8_t entry_hello[P3_SYSENT_BUFFER_BYTES];
+   int switched = 0, committed = 0, failed_before = 0, detach_failed = 0;
+   if (!proc || kernel_copyout(rp->ga, &g, sizeof(g)) || phase2_global_validate(&g) ||
+       kernel_copyout(rp->ma, &m, sizeof(m)) ||
+       kernel_copyout(proc + g_fw1060_profile.proc_p_sysent_offset, &ov, 8) || !ov ||
+       kernel_copyout(ov + g_fw1060_profile.sysentvec_table_offset, &ot, 8) || !ot ||
+       kernel_copyout(ot + (uint64_t)PHASE3_HELLO_SYSCALL * g_fw1060_profile.sysent_size, entry_hello,
+-                     sizeof(entry_hello)))
++                     g_fw1060_profile.sysent_size))
+     return -1;
+   cv = g.clone_address + ATTACH_VECTOR_OFFSET;
+   ct = g.clone_address + ATTACH_TABLE_OFFSET;
+@@ -611,7 +613,8 @@
+      * under the same tags as the full re-arm (ring0-header / ring0 / ring0-done). */
+     core_ring_readout_tagged(client, m.image_address, m.image_size, "ring0-header", "ring0", "ring0-done");
+ #endif
+-    if (loader_readq(pmap + 0x20, &pml4) || loader_readq(pmap + 0x28, &cr3) || !pml4 || !cr3)
++    if (loader_readq(pmap + ps5_fw_table_scalar(g_loader_fw_table, PS5_FW_PS5_OFF_PMAP_PM_PML4), &pml4) ||
++        loader_readq(pmap + ps5_fw_table_scalar(g_loader_fw_table, PS5_FW_PS5_OFF_PMAP_PM_CR3), &cr3) || !pml4 || !cr3)
+       return (void)p3phase(client, "reinit-refused", 13, 1), REINIT_REFUSED;
+     kdset_dmap_1060(pml4 - cr3);           /* the direct-map base every page-table walk needs (reads only) */
+     env.global_address = rp.ga;
+@@ -647,6 +650,10 @@
+   {
+     if (loader_prepare_exec_page(cave, &boot))
+       return 16;
++    if (boot.clone_pipe_read >= 0) {
++      close(boot.clone_pipe_read);
++      boot.clone_pipe_read = -1;
++    }
+ #ifdef PHASE3_SESSION_LOOP
+     g_keep_boot = boot;        /* first run of this process was a re-init: keep ITS bootstrap for the next steps */
+     g_keep_boot_valid = 1;
+diff -r build/fw-cutover-loader-base/src/loader_runtime_support1060.inc build/fw-cutover-loader-stage/src/loader_runtime_support1060.inc
+--- a/loader_runtime_support1060.inc	2026-12-03 07:09:10.021956255 -0700
++++ b/loader_runtime_support1060.inc	2026-12-03 06:54:37.835123084 -0700
+@@ -266,10 +266,11 @@
+ {
+   uint64_t proc0, vmspace, pmap, pml4, cr3;
+   proc0 = kernel_get_proc(0);
+-  if (!proc0 || kernel_copyout(proc0 + 0x200, &vmspace, 8) || !vmspace ||
+-      kernel_copyout(vmspace + 0x1d8, &pmap, 8) || !pmap ||
+-      kernel_copyout(pmap + 0x20, &pml4, 8) || !pml4 ||
+-      kernel_copyout(pmap + 0x28, &cr3, 8) || !cr3)
++  if (!proc0 ||
++      kernel_copyout(proc0 + ps5_fw_table_scalar(g_loader_fw_table, PS5_FW_KABI_OFFSET_PROC_P_VMSPACE), &vmspace, 8) || !vmspace ||
++      kernel_copyout(vmspace + ps5_fw_table_scalar(g_loader_fw_table, PS5_FW_HELPERS_VM_MAP_PMAP), &pmap, 8) || !pmap ||
++      kernel_copyout(pmap + ps5_fw_table_scalar(g_loader_fw_table, PS5_FW_PS5_OFF_PMAP_PM_PML4), &pml4, 8) || !pml4 ||
++      kernel_copyout(pmap + ps5_fw_table_scalar(g_loader_fw_table, PS5_FW_PS5_OFF_PMAP_PM_CR3), &cr3, 8) || !cr3)
+     return -1;
+   kdset_dmap_1060(pml4 - cr3);
+   for (unsigned i = 0; i < FW1060_CFI_PAIR_COUNT; ++i) {
+@@ -307,8 +308,8 @@
+   uint64_t proc0, vmspace, pmap;
+   proc0 = kernel_get_proc(0);
+   if (!out || !proc0 ||
+-      kernel_copyout(proc0 + 0x200, &vmspace, sizeof(vmspace)) || !vmspace ||
+-      kernel_copyout(vmspace + 0x1d8, &pmap, sizeof(pmap)) || !pmap)
++      kernel_copyout(proc0 + ps5_fw_table_scalar(g_loader_fw_table, PS5_FW_KABI_OFFSET_PROC_P_VMSPACE), &vmspace, sizeof(vmspace)) || !vmspace ||
++      kernel_copyout(vmspace + ps5_fw_table_scalar(g_loader_fw_table, PS5_FW_HELPERS_VM_MAP_PMAP), &pmap, sizeof(pmap)) || !pmap)
+     return -1;
+   *out = pmap;
+   return 0;
+diff -r build/fw-cutover-loader-base/src/ml_lib1060.c build/fw-cutover-loader-stage/src/ml_lib1060.c
+--- a/ml_lib1060.c	2026-12-03 07:09:10.010956256 -0700
++++ b/ml_lib1060.c	2026-12-03 07:31:43.946628287 -0700
+@@ -18,15 +18,24 @@
+   phase2_router_global_t g;
+   phase3_module_state_t m;
+   phase2_attachment_t a;
+-  uint8_t entry_hello[0x30];
+-  uint64_t cave, proc, ov = 0, ot = 0, observed = 0, rb = 0, cv, ct, ga, ma;
++  uint8_t entry_hello[P3_SYSENT_BUFFER_BYTES];
++  uint64_t cave=0, proc, ov = 0, ot = 0, observed = 0, rb = 0, cv, ct, ga, ma;
+   int committed = 0, switched = 0, status = 0;
++  uint32_t live_cpus = 0;
+   if (g_ml.attached)
+     return 18;
+-  if (fw1060_identity_validate(kernel_get_fw_version(), sceKernelGetMainSocId(), FW1060_CPU_COUNT))
++  free(g_loader_fw_table_owned);
++  g_loader_fw_table_owned=NULL;g_loader_fw_table=NULL;g_loader_fw_table_size=0;
++  if (loader_fw_table_open(kernel_get_fw_version(), sceKernelGetMainSocId(),
++                           &g_loader_fw_table_owned, &g_loader_fw_table_size))
++    return 71;
++  g_loader_fw_table=g_loader_fw_table_owned;
++  if (kernel_copyout(KERNEL_ADDRESS_TEXT_BASE +
++        ps5_fw_table_scalar(g_loader_fw_table, PS5_FW_KIMPORTS_MP_NCPUS),
++        &live_cpus, sizeof(live_cpus)) ||
++      fw1060_identity_validate(kernel_get_fw_version(),sceKernelGetMainSocId(),live_cpus))
+     return 10;
+-  cave = kdlsym(KERNEL_SYM_DATA_CAVE);
+-  if (!cave || kernel_copyout(cave + PHASE2_LOCATOR_OFFSET, &locator, sizeof(locator)) || phase2_locator_validate(&locator))
++  if (loader_fw_locator_read(&cave,&locator) != 1)
+     return 11;
+   ga = locator.global_address;
+   if (kernel_copyout(ga, &g, sizeof(g)) || phase2_global_validate(&g) || g.state != PHASE2_ROUTER_LIVE || g.quarantined ||
+@@ -39,7 +48,7 @@
+   proc = kernel_get_proc(getpid());
+   if (!proc || kernel_copyout(proc + g_fw1060_profile.proc_p_sysent_offset, &ov, 8) || !ov ||
+       kernel_copyout(ov + g_fw1060_profile.sysentvec_table_offset, &ot, 8) || !ot ||
+-      kernel_copyout(ot + (uint64_t)PHASE3_HELLO_SYSCALL * g_fw1060_profile.sysent_size, entry_hello, sizeof(entry_hello)))
++      kernel_copyout(ot + (uint64_t)PHASE3_HELLO_SYSCALL * g_fw1060_profile.sysent_size, entry_hello, g_fw1060_profile.sysent_size))
+     return 14;
+   /* only a process on the firmware's stock vector/table may be cloned (the loader's install requires the same) */
+   if (ov != KERNEL_ADDRESS_DATA_BASE + g_fw1060_profile.sysentvec_offset || ot != KERNEL_ADDRESS_DATA_BASE + g_fw1060_profile.sysent_offset)
+diff -r build/fw-cutover-loader-base/src/paging.c build/fw-cutover-loader-stage/src/paging.c
+--- a/paging.c	2026-12-03 07:09:10.065956254 -0700
++++ b/paging.c	2026-12-03 07:09:47.596624304 -0700
+@@ -1,6 +1,7 @@
+ #include <ps5/kernel.h>
+ 
+ #include "kdlsym.h"
++#include "firmware_profile1060.h"
+ #include "util.h"
+ #include "paging.h"
+ 
+@@ -10,7 +11,8 @@
+   uint64_t pm_pml4;
+ 
+   // Get pmap->pm_pml4
+-  pm_pml4 = kread64(pmap + KERNEL_OFFSET_PMAP_PM_PML4);
++  pm_pml4 = kread64(pmap + ps5_fw_table_scalar(g_loader_fw_table,
++                                                PS5_FW_PS5_OFF_PMAP_PM_PML4));
+   if (pm_pml4 == 0) {
+     return 0xFFFFFFFFFFFFFFFFull;
+   }
+diff -r build/fw-cutover-loader-base/src/phase2_router1060.c build/fw-cutover-loader-stage/src/phase2_router1060.c
+--- a/phase2_router1060.c	2026-12-03 07:09:09.988956257 -0700
++++ b/phase2_router1060.c	2026-12-03 07:25:41.171954537 -0700
+@@ -315,109 +315,3 @@
+   return 0;
+ }
+ 
+-static int emit(uint8_t *out, size_t cap, size_t *at, const void *src, size_t n)
+-{
+-  if (*at > cap || n > cap - *at)
+-    return -1;
+-  memcpy(out + *at, src, n);
+-  *at += n;
+-  return 0;
+-}
+-
+-static int emit_disp32(uint8_t *out, size_t cap, size_t *at, uint32_t value)
+-{
+-  return emit(out, cap, at, &value, sizeof(value));
+-}
+-
+-size_t phase2_build_router(uint8_t *out, size_t capacity,
+-                           uint64_t global_address)
+-{
+-  size_t at = 0, j1, j2, j3, fail_after, fail_before;
+-  uint64_t generation = PHASE2_GENERATION, result = PHASE2_TEST_RESULT;
+-  const uint8_t push_rbx = 0x53, pop_ret[] = {0x5b, 0xc3};
+-  const uint8_t mov_rbx[] = {0x48, 0xbb};
+-  const uint8_t cmp_state[] = {0x83, 0xbb};
+-  const uint8_t jne[] = {0x0f, 0x85};
+-  const uint8_t mov_rax[] = {0x48, 0xb8};
+-  const uint8_t cmp_gen[] = {0x48, 0x39, 0x83};
+-  const uint8_t mov_td_proc[] = {0x48, 0x8b, 0x47,
+-                                 PHASE2_TD_PROC_OFFSET};
+-  const uint8_t cmp_proc[] = {0x48, 0x39, 0x83};
+-  const uint8_t lock_inc32[] = {0xf0, 0xff, 0x83};
+-  const uint8_t lock_inc64[] = {0xf0, 0x48, 0xff, 0x83};
+-  const uint8_t store_ret[] = {0x48, 0x89, 0x87};
+-  const uint8_t lock_dec32[] = {0xf0, 0xff, 0x8b};
+-  const uint8_t success[] = {0x31, 0xc0, 0x5b, 0xc3};
+-  const uint8_t mov_errno[] = {0xb8, PHASE2_ENOSYS, 0, 0, 0};
+-#define E(x) do { if (emit(out, capacity, &at, (x), sizeof(x))) return 0; } while (0)
+-  if (emit(out, capacity, &at, &push_rbx, 1)) return 0;
+-  E(mov_rbx);
+-  if (emit(out, capacity, &at, &global_address, 8)) return 0;
+-  E(cmp_state);
+-  if (emit_disp32(out, capacity, &at,
+-                  offsetof(phase2_router_global_t, state))) return 0;
+-  {
+-    uint8_t live = PHASE2_ROUTER_LIVE;
+-    if (emit(out, capacity, &at, &live, 1)) return 0;
+-  }
+-  E(jne); j1 = at; if (emit_disp32(out, capacity, &at, 0)) return 0;
+-  E(mov_rax);
+-  if (emit(out, capacity, &at, &generation, 8)) return 0;
+-  E(cmp_gen);
+-  if (emit_disp32(out, capacity, &at,
+-                  offsetof(phase2_router_global_t, generation))) return 0;
+-  E(jne); j2 = at; if (emit_disp32(out, capacity, &at, 0)) return 0;
+-  E(mov_td_proc);
+-  E(cmp_proc);
+-  if (emit_disp32(out, capacity, &at,
+-                  offsetof(phase2_router_global_t, attached_proc))) return 0;
+-  E(jne); j3 = at; if (emit_disp32(out, capacity, &at, 0)) return 0;
+-  E(lock_inc32);
+-  if (emit_disp32(out, capacity, &at,
+-                  offsetof(phase2_router_global_t, inflight))) return 0;
+-  E(cmp_state);
+-  if (emit_disp32(out, capacity, &at,
+-                  offsetof(phase2_router_global_t, state))) return 0;
+-  {
+-    uint8_t live = PHASE2_ROUTER_LIVE;
+-    if (emit(out, capacity, &at, &live, 1)) return 0;
+-  }
+-  E(jne);
+-  {
+-    size_t p = at;
+-    if (emit_disp32(out, capacity, &at, 0)) return 0;
+-    fail_after = p;
+-  }
+-  E(lock_inc64);
+-  if (emit_disp32(out, capacity, &at,
+-                  offsetof(phase2_router_global_t, calls))) return 0;
+-  E(mov_rax);
+-  if (emit(out, capacity, &at, &result, 8)) return 0;
+-  E(store_ret);
+-  if (emit_disp32(out, capacity, &at,
+-                  g_fw1060_profile.thread_retval0_offset)) return 0;
+-  E(lock_dec32);
+-  if (emit_disp32(out, capacity, &at,
+-                  offsetof(phase2_router_global_t, inflight))) return 0;
+-  E(success);
+-  {
+-    size_t target = at;
+-    int32_t rel = (int32_t)(target - (fail_after + 4));
+-    memcpy(out + fail_after, &rel, 4);
+-  }
+-  E(lock_dec32);
+-  if (emit_disp32(out, capacity, &at,
+-                  offsetof(phase2_router_global_t, inflight))) return 0;
+-  fail_before = at;
+-  E(mov_errno);
+-  E(pop_ret);
+-  {
+-    size_t patches[] = {j1, j2, j3};
+-    for (unsigned i = 0; i < 3; ++i) {
+-      int32_t rel = (int32_t)(fail_before - (patches[i] + 4));
+-      memcpy(out + patches[i], &rel, 4);
+-    }
+-  }
+-#undef E
+-  return at;
+-}
+diff -r build/fw-cutover-loader-base/src/phase3_runtime1060.c build/fw-cutover-loader-stage/src/phase3_runtime1060.c
+--- a/phase3_runtime1060.c	2026-12-03 07:09:10.054956255 -0700
++++ b/phase3_runtime1060.c	2026-12-03 07:32:04.798960598 -0700
+@@ -2,11 +2,8 @@
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+ #include <stddef.h>
+-#include <sys/sysent.h>
+ 
+-_Static_assert(sizeof(struct sysent) == 0x30, "firmware sysent size");
+-_Static_assert(offsetof(struct sysent, sy_call) == 8, "firmware sy_call offset");
+-_Static_assert(offsetof(struct sysent, sy_thrcnt) == 44, "firmware sy_thrcnt offset");
++#define P3_SYSENT_BUFFER_BYTES 256u /* Storage bound, not a firmware layout. */
+ 
+ #include "loader_runtime_support1060.inc"
+ 
+@@ -21,7 +18,15 @@
+ 
+ 
+ #define PHASE3_MODULE_OFFSET 0x600ULL
++#define PHASE3_FW_SLOT 0x900ULL
++_Static_assert(PHASE3_MODULE_OFFSET + sizeof(phase3_module_state_t) <= PHASE3_FW_SLOT,
++               "firmware pointer slot overlaps module state");
++uint64_t p3_fw_table_kernel;
++static uint8_t *g_loader_fw_table_owned;
++static size_t g_loader_fw_table_size;
++extern int loader_fw_table_open(uint32_t, uint32_t, uint8_t **, size_t *);
+ #define PHASE3_INIT_ROUTER_OFFSET 0x000ULL
++#include "loader_fw_locator1060.inc"
+ #define PHASE3_HELLO_ROUTER_OFFSET 0x200ULL
+ 
+ static int p3phase(int client, const char *name, uint64_t a, uint64_t b)
+@@ -149,6 +154,43 @@
+   }
+   return 0;
+ }
++/* The interface module declares a page-aligned, zero-initialized RX slot in
++ * the container header's unused padding. Fill it while the image is writable. */
++static int p3_iface_table_copy(const phase3_blob_view_t *blob, uint64_t image)
++{
++  const uint8_t *d;
++  uint64_t offset, capacity;
++  uint8_t observed[4096], zero[4096] = {0};
++  if (blob->size < 232) return -1;
++  d = blob->bytes + 208;
++  if (memcmp(d, "PS5FWS1", 8)) {
++#if defined(PHASE3_IFACE_MODE) && !defined(PHASE3_SESSION_MODE)
++    return -1;
++#elif defined(PHASE3_SESSION_MODE)
++    return g_session.mode == SESSION_IFACE ? -1 : 0;
++#else
++    return 0;
++#endif
++  }
++  offset = ps5_fw_le64(d + 8);
++  capacity = ps5_fw_le64(d + 16);
++  if ((offset & 0xfff) || (capacity & 0xfff) ||
++      capacity != ((PS5_FW_TABLE_BYTES_MAX + 0xfffU) & ~0xfffU) ||
++      offset > blob->header.image_size ||
++      capacity > blob->header.image_size - offset) return -1;
++  for (uint64_t at = 0; at < capacity; at += sizeof(observed)) {
++    if (kernel_copyout(image + offset + at, observed, sizeof(observed)) ||
++        memcmp(observed, zero, sizeof(zero))) return -1;
++  }
++  for (size_t at = 0; at < g_loader_fw_table_size; at += sizeof(observed)) {
++    size_t n = g_loader_fw_table_size - at;
++    if (n > sizeof(observed)) n = sizeof(observed);
++    if (kernel_copyin((const uint8_t *)g_loader_fw_table + at, image + offset + at, n) ||
++        kernel_copyout(image + offset + at, observed, n) ||
++        memcmp(observed, (const uint8_t *)g_loader_fw_table + at, n)) return -1;
++  }
++  return 0;
++}
+ 
+ #ifdef PHASE3_LOCAL_SYNC
+ /*
+@@ -282,59 +324,71 @@
+   phase3_module_state_t r;return kernel_copyin(m,address,sizeof(*m))||kernel_copyout(address,&r,sizeof(r))||memcmp(m,&r,sizeof(r));
+ }
+ static int write_route_entry(uint64_t table,unsigned number,
+-                             const uint8_t stock[sizeof(struct sysent)],
++                             const uint8_t *stock,
+                              uint64_t handler,uint64_t *readback){
+-  uint8_t desired[sizeof(struct sysent)],observed[sizeof(struct sysent)];
+-  uint32_t thrcnt=SY_THR_STATIC;
+-  uint64_t slot=table+(uint64_t)number*g_fw1060_profile.sysent_size;
+-  memcpy(desired,stock,sizeof(desired));
+-  memcpy(desired+offsetof(struct sysent,sy_call),&handler,sizeof(handler));
+-  memcpy(desired+offsetof(struct sysent,sy_thrcnt),&thrcnt,sizeof(thrcnt));
+-  if(kernel_copyin(desired,slot,sizeof(desired))||
+-     kernel_copyout(slot,observed,sizeof(observed))||
+-     memcmp(desired,observed,sizeof(desired)))
++  uint8_t desired[P3_SYSENT_BUFFER_BYTES],observed[P3_SYSENT_BUFFER_BYTES];
++  size_t n=g_fw1060_profile.sysent_size;
++  uint32_t thrcnt=g_fw1060_profile.sy_thrcnt_static;
++  uint64_t slot=table+(uint64_t)number*n;
++  memcpy(desired,stock,n);
++  memcpy(desired+g_fw1060_profile.sy_call_offset,&handler,sizeof(handler));
++  memcpy(desired+g_fw1060_profile.sy_thrcnt_offset,&thrcnt,sizeof(thrcnt));
++  if(kernel_copyin(desired,slot,n)||
++     kernel_copyout(slot,observed,n)||
++     memcmp(desired,observed,n))
+     return -1;
+-  memcpy(readback,observed+offsetof(struct sysent,sy_call),sizeof(*readback));
++  memcpy(readback,observed+g_fw1060_profile.sy_call_offset,sizeof(*readback));
+   return *readback!=handler;
+ }
+ static int restore_stock_entry(uint64_t table,unsigned number,
+-                               const uint8_t stock[sizeof(struct sysent)]){
+-  uint8_t observed[sizeof(struct sysent)];
+-  uint64_t slot=table+(uint64_t)number*g_fw1060_profile.sysent_size;
+-  return kernel_copyin(stock,slot,sizeof(observed))||
+-         kernel_copyout(slot,observed,sizeof(observed))||
+-         memcmp(stock,observed,sizeof(observed));
++                               const uint8_t *stock){
++  uint8_t observed[P3_SYSENT_BUFFER_BYTES];
++  size_t n=g_fw1060_profile.sysent_size;
++  uint64_t slot=table+(uint64_t)number*n;
++  return kernel_copyin(stock,slot,n)||
++         kernel_copyout(slot,observed,n)||
++         memcmp(stock,observed,n);
+ }
+ static int verify_p3_clone(uint64_t ov,uint64_t ot,uint64_t cv,uint64_t ct,
+                            int init_published,int hello_published,
+                            uint64_t init_handler,uint64_t hello_handler){
+-  uint8_t oe[0x30],ce[0x30],ovec[0x200],cvec[0x200];
+-  if(g_fw1060_profile.sysent_size!=sizeof(oe)||
+-     g_fw1060_profile.sysentvec_size!=sizeof(ovec)||
+-     kernel_copyout(ov,ovec,sizeof(ovec))||
+-     kernel_copyout(cv,cvec,sizeof(cvec)))return -1;
++  uint8_t oe[P3_SYSENT_BUFFER_BYTES],ce[P3_SYSENT_BUFFER_BYTES],ovec[0x1000],cvec[0x1000];
++  size_t entry_size=g_fw1060_profile.sysent_size,vector_size=g_fw1060_profile.sysentvec_size;
++  if(vector_size>sizeof(ovec)||
++     kernel_copyout(ov,ovec,vector_size)||
++     kernel_copyout(cv,cvec,vector_size))return -1;
+   memcpy(ovec+g_fw1060_profile.sysentvec_table_offset,&ct,8);
+-  if(memcmp(ovec,cvec,sizeof(ovec)))return -1;
++  if(memcmp(ovec,cvec,vector_size))return -1;
+   for(unsigned i=0;i<g_fw1060_profile.syscall_count;++i){
+-    if(kernel_copyout(ot+(uint64_t)i*sizeof(oe),oe,sizeof(oe))||kernel_copyout(ct+(uint64_t)i*sizeof(ce),ce,sizeof(ce)))return -1;
++    if(kernel_copyout(ot+(uint64_t)i*entry_size,oe,entry_size)||
++       kernel_copyout(ct+(uint64_t)i*entry_size,ce,entry_size))return -1;
+     if(i==PHASE3_INIT_SYSCALL&&init_published){
+-      uint32_t thrcnt=SY_THR_STATIC;
++      uint32_t thrcnt=g_fw1060_profile.sy_thrcnt_static;
+       memcpy(oe+g_fw1060_profile.sy_call_offset,&init_handler,8);
+-      memcpy(oe+offsetof(struct sysent,sy_thrcnt),&thrcnt,sizeof(thrcnt));
++      memcpy(oe+g_fw1060_profile.sy_thrcnt_offset,&thrcnt,sizeof(thrcnt));
+     }
+     if(i==PHASE3_HELLO_SYSCALL&&hello_published){
+-      uint32_t thrcnt=SY_THR_STATIC;
++      uint32_t thrcnt=g_fw1060_profile.sy_thrcnt_static;
+       memcpy(oe+g_fw1060_profile.sy_call_offset,&hello_handler,8);
+-      memcpy(oe+offsetof(struct sysent,sy_thrcnt),&thrcnt,sizeof(thrcnt));
++      memcpy(oe+g_fw1060_profile.sy_thrcnt_offset,&thrcnt,sizeof(thrcnt));
+     }
+-    if(memcmp(oe,ce,sizeof(oe)))return -1;
++    if(memcmp(oe,ce,entry_size))return -1;
+   }
+   return 0;
+ }
++/* Marker payloads retain the first six words; kernel entries may be shorter. */
++static void p3_entry_words(uint64_t words[6], const uint8_t *entry)
++{
++  size_t n = g_fw1060_profile.sysent_size;
++  if (n > 6 * sizeof(*words)) n = 6 * sizeof(*words);
++  memset(words, 0, 6 * sizeof(*words));
++  memcpy(words, entry, n);
++}
+ static int p3_stock_preflight(int client){
+   uint64_t proc=kernel_get_proc(getpid()),vector=0,table=0,count=0,init_handler=0;
+   uint64_t hello_handler=0,reference_handler=0,init_words[6],hello_words[6],reference_words[6],result;
+-  uint8_t init_entry[0x30],hello_entry[0x30],reference_entry[0x30];unsigned char carry=0;
++  uint8_t init_entry[P3_SYSENT_BUFFER_BYTES],hello_entry[P3_SYSENT_BUFFER_BYTES],
++          reference_entry[P3_SYSENT_BUFFER_BYTES];unsigned char carry=0;
+   if(!proc||
+      kernel_copyout(proc+g_fw1060_profile.proc_p_sysent_offset,&vector,8)||
+      !vector||
+@@ -342,22 +396,22 @@
+      kernel_copyout(vector+g_fw1060_profile.sysentvec_table_offset,&table,8)||
+      !table||
+      kernel_copyout(table+(uint64_t)PHASE3_INIT_SYSCALL*
+-                    g_fw1060_profile.sysent_size,init_entry,sizeof(init_entry))||
++                    g_fw1060_profile.sysent_size,init_entry,g_fw1060_profile.sysent_size)||
+      kernel_copyout(table+(uint64_t)PHASE3_HELLO_SYSCALL*
+-                    g_fw1060_profile.sysent_size,hello_entry,sizeof(hello_entry))||
++                    g_fw1060_profile.sysent_size,hello_entry,g_fw1060_profile.sysent_size)||
+      kernel_copyout(table+(uint64_t)PHASE3_NOSYS_REFERENCE*
+-                    g_fw1060_profile.sysent_size,reference_entry,sizeof(reference_entry)))
++                    g_fw1060_profile.sysent_size,reference_entry,g_fw1060_profile.sysent_size))
+     return -1;
+   memcpy(&init_handler,init_entry+g_fw1060_profile.sy_call_offset,8);
+   memcpy(&hello_handler,hello_entry+g_fw1060_profile.sy_call_offset,8);
+   memcpy(&reference_handler,reference_entry+g_fw1060_profile.sy_call_offset,8);
+-  memcpy(init_words,init_entry,sizeof(init_words));
+-  memcpy(hello_words,hello_entry,sizeof(hello_words));
+-  memcpy(reference_words,reference_entry,sizeof(reference_words));
++  p3_entry_words(init_words,init_entry);
++  p3_entry_words(hello_words,hello_entry);
++  p3_entry_words(reference_words,reference_entry);
+   if(p3phase(client,"preflight-stock-owner",vector,table)||
+      p3phase(client,"preflight-entry-contract",count,
+-             (memcmp(init_entry,reference_entry,sizeof(init_entry))!=0)|
+-             ((uint64_t)(memcmp(hello_entry,reference_entry,sizeof(hello_entry))!=0)<<1))||
++             (memcmp(init_entry,reference_entry,g_fw1060_profile.sysent_size)!=0)|
++             ((uint64_t)(memcmp(hello_entry,reference_entry,g_fw1060_profile.sysent_size)!=0)<<1))||
+      p3phase(client,"preflight-stock-reference",PHASE3_NOSYS_REFERENCE,reference_handler)||
+      p3phase(client,"preflight-reference-entry-01",reference_words[0],reference_words[1])||
+      p3phase(client,"preflight-reference-entry-23",reference_words[2],reference_words[3])||
+@@ -373,9 +427,8 @@
+      vector!=KERNEL_ADDRESS_DATA_BASE+g_fw1060_profile.sysentvec_offset||
+      table!=KERNEL_ADDRESS_DATA_BASE+g_fw1060_profile.sysent_offset||
+      count!=g_fw1060_profile.syscall_count||
+-     g_fw1060_profile.sysent_size!=sizeof(init_entry)||
+-     memcmp(init_entry,reference_entry,sizeof(init_entry))||
+-     memcmp(hello_entry,reference_entry,sizeof(hello_entry))||
++     memcmp(init_entry,reference_entry,g_fw1060_profile.sysent_size)||
++     memcmp(hello_entry,reference_entry,g_fw1060_profile.sysent_size)||
+      phase3_allowlist_handlers_validate(init_handler,hello_handler,
+                                         KERNEL_ADDRESS_TEXT_BASE,
+                                         KERNEL_ADDRESS_DATA_BASE))
+@@ -397,20 +450,21 @@
+   phase2_attachment_t a;uint64_t proc=kernel_get_proc(getpid()),ov=0,ot=0,observed=0,rb=0;
+   uint64_t cv=g->clone_address+ATTACH_VECTOR_OFFSET,ct=g->clone_address+ATTACH_TABLE_OFFSET;
+   uint64_t stock_init=0,stock_hello=0,stock_reference=0,result,count=0,calls_before=g->calls,init_words[6],hello_words[6],reference_words[6];unsigned char carry=0;
+-  uint8_t entry_init[0x30],entry_hello[0x30],entry_reference[0x30];phase3_blob_view_t rejected,restored;
++  uint8_t entry_init[P3_SYSENT_BUFFER_BYTES],entry_hello[P3_SYSENT_BUFFER_BYTES],
++          entry_reference[P3_SYSENT_BUFFER_BYTES];phase3_blob_view_t rejected,restored;
+   int switched=0,committed=0,status=-1,invalid_result;
+   if(!proc||kernel_copyout(proc+g_fw1060_profile.proc_p_sysent_offset,&ov,8)||!ov||
+      kernel_copyout(ov,&count,8)||
+      kernel_copyout(ov+g_fw1060_profile.sysentvec_table_offset,&ot,8)||!ot||
+-     kernel_copyout(ot+(uint64_t)PHASE3_INIT_SYSCALL*g_fw1060_profile.sysent_size,entry_init,sizeof(entry_init))||
+-     kernel_copyout(ot+(uint64_t)PHASE3_HELLO_SYSCALL*g_fw1060_profile.sysent_size,entry_hello,sizeof(entry_hello))||
+-     kernel_copyout(ot+(uint64_t)PHASE3_NOSYS_REFERENCE*g_fw1060_profile.sysent_size,entry_reference,sizeof(entry_reference)))goto out;
++     kernel_copyout(ot+(uint64_t)PHASE3_INIT_SYSCALL*g_fw1060_profile.sysent_size,entry_init,g_fw1060_profile.sysent_size)||
++     kernel_copyout(ot+(uint64_t)PHASE3_HELLO_SYSCALL*g_fw1060_profile.sysent_size,entry_hello,g_fw1060_profile.sysent_size)||
++     kernel_copyout(ot+(uint64_t)PHASE3_NOSYS_REFERENCE*g_fw1060_profile.sysent_size,entry_reference,g_fw1060_profile.sysent_size))goto out;
+   memcpy(&stock_init,entry_init+g_fw1060_profile.sy_call_offset,8);memcpy(&stock_hello,entry_hello+g_fw1060_profile.sy_call_offset,8);memcpy(&stock_reference,entry_reference+g_fw1060_profile.sy_call_offset,8);
+-  memcpy(init_words,entry_init,sizeof(init_words));memcpy(hello_words,entry_hello,sizeof(hello_words));memcpy(reference_words,entry_reference,sizeof(reference_words));
++  p3_entry_words(init_words,entry_init);p3_entry_words(hello_words,entry_hello);p3_entry_words(reference_words,entry_reference);
+   if(p3phase(client,"allowlist-stock-owner",ov,ot)||
+      p3phase(client,"allowlist-entry-contract",count,
+-             (memcmp(entry_init,entry_reference,sizeof(entry_init))!=0)|
+-             ((uint64_t)(memcmp(entry_hello,entry_reference,sizeof(entry_hello))!=0)<<1))||
++             (memcmp(entry_init,entry_reference,g_fw1060_profile.sysent_size)!=0)|
++             ((uint64_t)(memcmp(entry_hello,entry_reference,g_fw1060_profile.sysent_size)!=0)<<1))||
+      p3phase(client,"allowlist-stock-reference",PHASE3_NOSYS_REFERENCE,stock_reference)||
+      p3phase(client,"stock-reference-entry-01",reference_words[0],reference_words[1])||
+      p3phase(client,"stock-reference-entry-23",reference_words[2],reference_words[3])||
+@@ -426,9 +480,8 @@
+      ov!=KERNEL_ADDRESS_DATA_BASE+g_fw1060_profile.sysentvec_offset||
+      ot!=KERNEL_ADDRESS_DATA_BASE+g_fw1060_profile.sysent_offset||
+      count!=g_fw1060_profile.syscall_count||
+-     g_fw1060_profile.sysent_size!=sizeof(entry_init)||
+-     memcmp(entry_init,entry_reference,sizeof(entry_init))||
+-     memcmp(entry_hello,entry_reference,sizeof(entry_hello))||
++     memcmp(entry_init,entry_reference,g_fw1060_profile.sysent_size)||
++     memcmp(entry_hello,entry_reference,g_fw1060_profile.sysent_size)||
+      phase3_allowlist_handlers_validate(stock_init,stock_hello,
+                                         KERNEL_ADDRESS_TEXT_BASE,
+                                         KERNEL_ADDRESS_DATA_BASE))goto out;
+@@ -447,16 +500,15 @@
+     struct iface_clone_extension_v1 extension = {
+       .magic = IFACE_CLONE_EXTENSION_MAGIC, .owner = 0
+     };
+-    if(kernel_copyout(ov+IFACE_CLONE_NATIVE_SENDSIG_FIELD_OFFSET,
++    if(kernel_copyout(ov+p3_fw_value(PS5_FW_KABI_OFFSET_SYSENTVEC_SV_SENDSIG),
+         &extension.sendsig_original,sizeof(extension.sendsig_original))||
+        !extension.sendsig_original||
+        (extension.sendsig_original>>48)!=0xffff)goto out;
+     struct iface_clone_extension_v1 observed_extension;
+-    if(g_fw1060_profile.sysentvec_size != IFACE_CLONE_NATIVE_VECTOR_BYTES ||
+-       IFACE_CLONE_EXTENSION_OFFSET + sizeof(extension) >
++    if(g_fw1060_profile.sysentvec_size + sizeof(extension) >
+            ATTACH_TABLE_OFFSET - ATTACH_VECTOR_OFFSET ||
+-       kernel_copyin(&extension,cv+IFACE_CLONE_EXTENSION_OFFSET,sizeof(extension))||
+-       kernel_copyout(cv+IFACE_CLONE_EXTENSION_OFFSET,&observed_extension,sizeof(extension))||
++       kernel_copyin(&extension,cv+g_fw1060_profile.sysentvec_size,sizeof(extension))||
++       kernel_copyout(cv+g_fw1060_profile.sysentvec_size,&observed_extension,sizeof(extension))||
+        memcmp(&extension,&observed_extension,sizeof(extension)))goto out;
+   }
+ #endif
+@@ -605,6 +657,46 @@
+ #ifdef PHASE3_REINIT
+ #include "loader_reinit1060.inc"
+ #endif
++/* Kernel storage outlives the loader and is reused across module re-inits.
++ * The state allocation has a reserved pointer slot before the page journal. */
++static int p3_fw_table_place(int client, uint64_t cave,
++                             const runtime_exec1060_page_t *page,
++                             uint64_t state_address, int fresh)
++{
++  uint64_t address = 0, slot = state_address + PHASE3_FW_SLOT;
++  uint8_t verify[4096];
++  if (fresh) {
++    temporary_route_t route = {.client = client, .cave = cave};
++    uint8_t handler[TEMP_HANDLER_MAX] = {0};
++    size_t length = loader_build_malloc_handler(handler, PS5_FW_TABLE_BYTES_MAX,
++        KERNEL_ADDRESS_TEXT_BASE + g_fw1060_profile.malloc_type_offset,
++        g_fw1060_profile.malloc_waitok | g_fw1060_profile.malloc_zero);
++    int failed;
++    if (temporary_route_open(&route, page, handler, length)) {
++      (void)temporary_route_close(&route);
++      return -1;
++    }
++    failed = loader_malloc_call(&route, PS5_FW_TABLE_BYTES_MAX,
++        KERNEL_ADDRESS_TEXT_BASE + g_fw1060_profile.malloc_type_offset,
++        g_fw1060_profile.malloc_waitok | g_fw1060_profile.malloc_zero, &address);
++    if (temporary_route_close(&route) || failed) return -1;
++  } else if (kernel_copyout(slot, &address, sizeof(address)) ||
++             address < 0xffff800000000000ULL || (address & 7))
++    return -1;
++  for (size_t off = 0; off < g_loader_fw_table_size; off += sizeof(verify)) {
++    size_t n = g_loader_fw_table_size - off;
++    if (n > sizeof(verify)) n = sizeof(verify);
++    if (kernel_copyin((const uint8_t *)g_loader_fw_table + off, address + off, n) ||
++        kernel_copyout(address + off, verify, n) ||
++        memcmp((const uint8_t *)g_loader_fw_table + off, verify, n))
++      return -1;
++  }
++  if (fresh && (kernel_copyin(&address, slot, sizeof(address)) ||
++                kernel_copyout(slot, &p3_fw_table_kernel, sizeof(address)) ||
++                p3_fw_table_kernel != address)) return -1;
++  p3_fw_table_kernel = address;
++  return 0;
++}
+ 
+ static int p3_install(int client,uint64_t cave,const runtime_exec1060_page_t *page,
+                       phase2_prealloc_record_t *pre,const uint8_t *flat,
+@@ -662,11 +754,11 @@
+       (void)p3phase(client,"cfi-refused-landing",seen_landing,want_landing);
+       return 41;}
+     g.cfi[i].owned=1;}
+-  init_size=phase3_build_init_router(code+PHASE3_INIT_ROUTER_OFFSET,0x200,ma,g.cfi[2].thunk,PHASE2_TD_PROC_OFFSET,g_fw1060_profile.thread_retval0_offset);
++  init_size=phase3_build_init_router(code+PHASE3_INIT_ROUTER_OFFSET,0x200,ma,g.cfi[2].thunk,g_fw1060_profile.td_proc_offset,g_fw1060_profile.thread_retval0_offset);
+ #ifdef PHASE3_REINIT
+-  hello_size=phase3_build_hello_router_v2(code+PHASE3_HELLO_ROUTER_OFFSET,0x200,ma,g.cfi[3].thunk,PHASE2_TD_PROC_OFFSET);
++  hello_size=phase3_build_hello_router_v2(code+PHASE3_HELLO_ROUTER_OFFSET,0x200,ma,g.cfi[3].thunk,g_fw1060_profile.td_proc_offset);
+ #else
+-  hello_size=phase3_build_hello_router(code+PHASE3_HELLO_ROUTER_OFFSET,0x200,ma,g.cfi[3].thunk,PHASE2_TD_PROC_OFFSET);
++  hello_size=phase3_build_hello_router(code+PHASE3_HELLO_ROUTER_OFFSET,0x200,ma,g.cfi[3].thunk,g_fw1060_profile.td_proc_offset);
+ #endif
+   if(!init_size||!hello_size||
+      PHASE3_BLOB_IMAGE_OFFSET+blob.header.image_size>g.code_size)return 42;
+@@ -674,7 +766,8 @@
+   build_landing(g.cfi[2].installed_landing,g.cfi[2].saved_landing,g.code_address+PHASE3_BLOB_IMAGE_OFFSET+blob.header.init_offset);build_landing(g.cfi[3].installed_landing,g.cfi[3].saved_landing,g.code_address+PHASE3_BLOB_IMAGE_OFFSET+blob.header.dispatch_offset);
+   g.immutable_checksum=phase2_global_immutable_checksum(&g);
+   m.magic=0x33454c55444f4d50ULL;m.generation=PHASE3_GENERATION;m.image_address=g.code_address+PHASE3_BLOB_IMAGE_OFFSET;m.blob_address=m.image_address;m.blob_file_size=flat_size;m.image_size=blob.header.image_size;m.code_leaf_address=g.code_leaf_address;m.code_leaf_original=g.code_leaf_original;m.code_leaf_final=g.code_leaf_final;m.init_address=m.image_address+blob.header.init_offset;m.dispatch_address=m.image_address+blob.header.dispatch_offset;memcpy(m.digest,blob.header.digest,32);
+-  m.context.abi_version=PHASE3_ABI_VERSION;m.context.size=sizeof(m.context);m.context.generation=m.generation;m.context.module_base=m.image_address;m.context.image_size=m.image_size;
++  m.context.abi_version=2;m.context.size=sizeof(m.context);m.context.generation=m.generation;m.context.module_base=m.image_address;m.context.image_size=m.image_size;
++  m.context.scratch_base=cave;m.context.scratch_size=0x1a000;
+ #ifdef PHASE3_REINIT
+   m.context.allowed_operations=(1ULL<<PHASE3_OPERATION_HELLO)|(1ULL<<PHASE3_OPERATION_FINI);
+ #else
+@@ -685,6 +778,7 @@
+      kernel_copyout(g.code_address,verify,sizeof(verify))||
+      memcmp(code,verify,sizeof(code))||
+      load_phase3_image(&blob,m.image_address)||
++     p3_iface_table_copy(&blob,m.image_address)||
+      phase3_module_transition(&m,PHASE3_MODULE_VALIDATED,PHASE3_MODULE_LOADED)||
+      write_global(g.state_address,&g)||write_module(ma,&m)||
+      p3phase(client,"segments-loaded-readback",m.image_address,m.image_size))return 43;
+@@ -731,7 +825,11 @@
+   result=raw_syscall(TEMP_SYSCALL,0,&carry);if(carry||result||verify_cfi(&g,1)||p3phase(client,"cfi-all-core-visible",installed,result))goto rollback;
+   if(temporary_route_close(&route))goto quarantine;g.state=PHASE2_ROUTER_LIVE;if(write_global(g.state_address,&g)||p3phase(client,"router-LIVE",g.generation,g.state))goto quarantine;
+   locator.magic=PHASE2_LOCATOR_MAGIC;locator.generation=PHASE2_GENERATION;locator.global_address=g.state_address;locator.global_size=g.state_size;locator.checksum=phase2_locator_checksum(&locator);
+-  if(publish_locator(client,cave,&locator))goto quarantine;pre->state=PHASE2_PREALLOC_CONSUMED;pre->result_checksum=phase2_prealloc_result_checksum(pre);if(kernel_copyin(pre,cave+PHASE2_PREALLOC_OFFSET,sizeof(*pre)))goto quarantine;
++  if(publish_locator(client,cave,&locator) ||
++     loader_fw_locator_write(cave,&locator))goto quarantine;
++  pre->state=PHASE2_PREALLOC_CONSUMED;
++  pre->result_checksum=phase2_prealloc_result_checksum(pre);
++  if(kernel_copyin(pre,cave+PHASE2_PREALLOC_OFFSET,sizeof(*pre)))goto quarantine;
+   if(p3_attach_and_run(client,&g,g.state_address,&m,ma,&blob))return 46;
+   if(kernel_copyout(g.state_address,&readback,sizeof(readback))||kernel_copyout(ma,&m,sizeof(m))||readback.attachment_count||readback.inflight||m.attached_proc||m.inflight||m.quarantined||p3phase(client,"retained-pinned",m.image_address,readback.clone_address))return 47;
+   return 0;
+@@ -803,19 +901,36 @@
+ int main(void){
+ #endif
+   int client=-1,status=1,blob_fd=-1;
+-  uint64_t cave;runtime_exec1060_page_t page;phase2_prealloc_record_t pre;phase2_locator_t locator;phase2_router_global_t g;phase3_module_state_t m;char line[640];struct stat blob_stat;uint8_t *flat=MAP_FAILED;size_t flat_size=0;
+-  memset(&page,0,sizeof(page));memset(&pre,0,sizeof(pre));memset(&locator,0,sizeof(locator));memset(&g,0,sizeof(g));memset(&m,0,sizeof(m));cave=kdlsym(KERNEL_SYM_DATA_CAVE);
++  uint64_t cave=0;runtime_exec1060_page_t page;phase2_prealloc_record_t pre;phase2_locator_t locator;phase2_router_global_t g;phase3_module_state_t m;char line[640];struct stat blob_stat;uint8_t *flat=MAP_FAILED;size_t flat_size=0;
++  memset(&page,0,sizeof(page));memset(&pre,0,sizeof(pre));memset(&locator,0,sizeof(locator));memset(&g,0,sizeof(g));memset(&m,0,sizeof(m));
+ #ifdef PHASE3_ACK_CHANNEL
+   /* Listen and accept the host collector before any kernel access; bounded, no spinning. */
+   client=loader_ack_open();g_loader_ack_client=client;
+   if(client<0){status=20;goto report;}
+   /* Addresses a kernel crash dump needs to be read, and the optional pre-run /dev/klog backlog (patch 50). */
+   LOADER_MARK("kernel-bases",KERNEL_ADDRESS_TEXT_BASE,KERNEL_ADDRESS_DATA_BASE);
+-  /* Calibrates the data-offset convention: allproc vs the survey offset 0x3425d70 from either base (read-only, userland values). */
+-  LOADER_MARK("kernel-allproc",KERNEL_ADDRESS_ALLPROC,0x3425d70);
+   LOADER_KLOG(client,"klog-pre");
+ #endif
+-  if(fw1060_identity_validate(kernel_get_fw_version(),sceKernelGetMainSocId(),FW1060_CPU_COUNT)||!cave||p3phase(client,"profile-preflight",g_fw1060_profile.firmware,((uint64_t)PHASE3_INIT_SYSCALL<<32)|PHASE3_HELLO_SYSCALL)){status=10;goto report;}
++  if (loader_fw_table_open(kernel_get_fw_version(), sceKernelGetMainSocId(),
++                           &g_loader_fw_table_owned, &g_loader_fw_table_size)) {
++    fprintf(stderr, "module-loader: no verified firmware cache matching live firmware, SoC, build and ID set\n");
++    status=71;goto report;
++  }
++  g_loader_fw_table=g_loader_fw_table_owned;
++  LOADER_MARK("kernel-allproc",KERNEL_ADDRESS_ALLPROC,
++              ps5_fw_table_scalar(g_loader_fw_table, PS5_FW_SYMBOL_ALLPROC));
++  {
++    uint32_t live_cpus=0;
++    if (kernel_copyout(KERNEL_ADDRESS_TEXT_BASE +
++          ps5_fw_table_scalar(g_loader_fw_table, PS5_FW_KIMPORTS_MP_NCPUS),
++          &live_cpus, sizeof(live_cpus)) ||
++        fw1060_identity_validate(kernel_get_fw_version(),sceKernelGetMainSocId(),
++                                 live_cpus) ||
++        p3phase(client,"profile-preflight",g_fw1060_profile.firmware,
++                ((uint64_t)PHASE3_INIT_SYSCALL<<32)|PHASE3_HELLO_SYSCALL)) {
++      status=10;goto report;
++    }
++  }
+   if(p3_stock_preflight(client)){status=13;goto report;}
+   blob_fd=open(PHASE3_BLOB_PATH,O_RDONLY);
+   if(blob_fd<0||fstat(blob_fd,&blob_stat)||blob_stat.st_size<=0||
+@@ -855,8 +970,13 @@
+ #endif
+   }
+ #endif
+-  if(kernel_copyout(cave+PHASE2_LOCATOR_OFFSET,&locator,sizeof(locator))){
+-    status=11;goto report;
++  {
++    int found = loader_fw_locator_read(&cave,&locator);
++    if (found < 0) {
++      fprintf(stderr,"module-loader: cannot read live boot identity for module locator\n");
++      status=72;goto report;
++    }
++    if (!found) { cave=0;memset(&locator,0,sizeof(locator)); }
+   }
+   if(!memcmp(&locator,&(phase2_locator_t){0},sizeof(locator))){
+     /* Nothing exists yet: create every prerequisite NOW, after resume. */
+@@ -880,7 +1000,7 @@
+     LOADER_MARK("fresh-exec-page-done",boot.page.address,(uint64_t)(int64_t)boot.exec_pipe_read);
+     page=boot.page;
+ #ifdef PHASE3_LOCAL_SYNC
+-    if(local_sync_pin(client,cave,&page)){status=18;goto fresh_unpinned_done;}
++    if(local_sync_pin(client,boot.bootstrap_cave,&page)){status=18;goto fresh_unpinned_done;}
+ #endif
+     LOADER_MARK("fresh-verify-begin",page.address,0);
+     if(!runtime_exec1060_is_post_resume_verified(&page)){
+@@ -893,14 +1013,18 @@
+         status=17;
+       }else{
+         LOADER_MARK("fresh-prealloc-begin",parsed.header.image_size,0);
+-        if(loader_prepare_preallocation(client,cave,&boot,
++        if(loader_prepare_preallocation(client,boot.bootstrap_cave,&boot,
+                                         parsed.header.image_size,&pre)){
+           LOADER_MARK("fresh-prealloc-failed",17,3);
+           status=17;
+         }else{
++          cave=boot.scratch_address;
+           LOADER_MARK("fresh-prealloc-done",pre.journal_address,0);
+           LOADER_MARK("fresh-install-begin",flat_size,0);
+-          status=p3_install(client,cave,&page,&pre,flat,flat_size);
++          if (p3_fw_table_place(client,cave,&page,pre.addresses[1],1)) {
++            fprintf(stderr, "module-loader: cannot retain firmware table in kernel memory\n");
++            status=73;
++          } else status=p3_install(client,cave,&page,&pre,flat,flat_size);
+           LOADER_MARK("fresh-install-done",(uint64_t)(int64_t)status,0);
+         }
+       }
+@@ -909,6 +1033,7 @@
+     local_sync_unpin(client);
+ fresh_unpinned_done:;
+ #endif
++    if(boot.clone_pipe_read>=0){close(boot.clone_pipe_read);boot.clone_pipe_read=-1;}
+ #ifdef PHASE3_SESSION_LOOP
+     /* Keep the scratch page (the pipe fd stays open) for the re-inits of this boot: the bootstrap runs ONCE. */
+     if(status==0){g_keep_boot=boot;g_keep_boot_valid=1;}
+@@ -918,6 +1043,12 @@
+ #endif
+   }else{
+     /* A retained module is reusable; no pre-resume allocations are required. */
++    if (kernel_copyout(locator.global_address,&g,sizeof(g)) ||
++        phase2_global_validate(&g) ||
++        p3_fw_table_place(client,cave,NULL,g.state_address,0)) {
++      fprintf(stderr, "module-loader: retained firmware table missing or unreadable\n");
++      status=74;goto report;
++    }
+ #ifdef PHASE3_REINIT
+     /* Module already present on this boot: finalize it, overwrite the pinned block with this blob, re-run. */
+     status=p3_reinit(client,cave,&locator,flat,flat_size);
+@@ -934,6 +1065,9 @@
+ #endif
+   if(blob_fd>=0)close(blob_fd);
+   if(flat!=MAP_FAILED)munmap(flat,flat_size);
++  free(g_loader_fw_table_owned);
++  g_loader_fw_table_owned=NULL;g_loader_fw_table=NULL;g_loader_fw_table_size=0;
++  p3_fw_table_kernel=0;
+   if(cave&&!kernel_copyout(cave+PHASE2_LOCATOR_OFFSET,&locator,sizeof(locator))&&!phase2_locator_validate(&locator)){kernel_copyout(locator.global_address,&g,sizeof(g));kernel_copyout(locator.global_address+PHASE3_MODULE_OFFSET,&m,sizeof(m));}
+   snprintf(line,sizeof(line),"PHASE3_RESULT status=%d pid=%d generation=%016llx router_state=%u module_state=%u init_calls=%llu hello_calls=%llu attachments=%u router_inflight=%u module_inflight=%u quarantined=%u retained=%016llx locator=%016llx last=terminal\n",status,getpid(),(unsigned long long)m.generation,g.state,m.state,(unsigned long long)m.init_calls,(unsigned long long)m.hello_calls,g.attachment_count,g.inflight,m.inflight,g.quarantined||m.quarantined,(unsigned long long)m.image_address,(unsigned long long)locator.global_address);
+   printf("%s",line);
+diff -r build/fw-cutover-loader-base/src/phase3_smoke.c build/fw-cutover-loader-stage/src/phase3_smoke.c
+--- a/phase3_smoke.c	2026-12-03 07:09:09.988956257 -0700
++++ b/phase3_smoke.c	2026-12-03 07:13:12.972709251 -0700
+@@ -6,7 +6,34 @@
+ 
+ #include "phase3_module1060.h"
+ #include "phase2_router1060.h"
++#include "firmware_profile1060.h"
+ 
++static void bind_golden(void)
++{
++  const char *path = getenv("PS5_FW_GOLDEN_TABLE");
++  uint8_t *table;
++  FILE *f;
++  long n;
++  assert(path && (f=fopen(path,"rb")));
++  assert(!fseek(f,0,SEEK_END) && (n=ftell(f))>0);
++  rewind(f);
++  table=malloc((size_t)n);
++  assert(table && fread(table,1,(size_t)n,f)==(size_t)n && !fclose(f));
++  assert(!ps5_fw_table_validate(table,(size_t)n));
++  assert(!fw1060_profile_bind(table,UINT64_C(0xffffffff9bc50000),
++                                UINT64_C(0xffffffff9c910000)));
++  assert(g_fw1060_profile.sysent_offset==0x1ad120);
++  assert(g_fw1060_profile.sysentvec_offset==0xdba6d8);
++  assert(g_fw1060_profile.cpu_count==16 && g_fw1060_profile.syscall_count==734);
++  assert(!memcmp(g_fw1060_profile.temporary_thunk_bytes,
++                 (uint8_t[]){0xe9,0x8b,0xa0,0xd8,0xff},5));
++  for (unsigned i=0;i<FW1060_CFI_PAIR_COUNT;i++)
++    assert(!fw1060_verify_cfi_pair(&g_fw1060_profile.cfi_pairs[i],
++      g_fw1060_profile.cfi_pairs[i].thunk_bytes,
++      g_fw1060_profile.cfi_pairs[i].landing_bytes));
++  free(table);
++}
++
+ static void put16(uint8_t *p,uint16_t v){p[0]=v;p[1]=v>>8;}
+ static void put32(uint8_t *p,uint32_t v){for(unsigned i=0;i<4;++i)p[i]=v>>(8*i);}
+ static void put64(uint8_t *p,uint64_t v){for(unsigned i=0;i<8;++i)p[i]=v>>(8*i);}
+@@ -24,7 +51,7 @@
+ int main(void){
+   uint8_t *blob,*copy,*image,*bad,router[512]; size_t size,router_size,journal_size; phase3_blob_view_t v; phase3_module_state_t module={0};
+   uint64_t code_size,state_size,page_count;
+-  unsigned state=0,init_pub=0,hello_pub=0,init_calls=0; load_file(&blob,&size);
++  unsigned state=0,init_pub=0,hello_pub=0,init_calls=0;bind_golden();load_file(&blob,&size);
+   assert(sizeof(blob_header_v1)==128&&sizeof(blob_segment_v1)==44&&sizeof(blob_syscall_v1)==16);
+   assert(phase3_blob_validate(blob,size,&v)==0); assert(v.header.init_offset==0&&v.header.dispatch_offset==16);
+   assert(size==64ULL*1024ULL*1024ULL);

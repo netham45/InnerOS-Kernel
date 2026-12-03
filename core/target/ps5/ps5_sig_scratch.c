@@ -5,6 +5,7 @@
  * table keyed by the thread pointer) because the adapter's `ctx` is global and endpoint starts run concurrently.
  */
 #include "ps5_ad_signal.h"
+#include "ps5_fw.h"
 #include "ps5_mm_adapt.h"
 #include "lkl_keep.h"
 #ifdef LKL_SMP
@@ -46,7 +47,7 @@ static int sc_map(void *ctx, void **kva, ps5_u64 *uva)
             want = 0;
     if (i == SLOTS)
         return 12;                               /* ENOMEM: 256 sigaction calls in flight at once cannot happen */
-    desc = lki->page_block_alloc(SCRATCH_PAGES, PS5_GROUP_BYTES);   /* wired, zeroed */
+    desc = lki->page_block_alloc(SCRATCH_PAGES, ps5_fw(PS5_FW_PS5_SIZE_GROUP));
     if (desc == 0) {
         __atomic_store_n(&slot[i].td, (void *)0, __ATOMIC_RELEASE);
         return 12;
@@ -56,7 +57,7 @@ static int sc_map(void *ctx, void **kva, ps5_u64 *uva)
 #ifdef LKL_SMP
     /* A new endpoint pmap can be building on each token. Its fixed
      * scratch VA is used only during that process's native startup. */
-    ps5_u32 need = ps5_pt_need(slot[i].pmap, SCRATCH_UVA, PS5_GROUP_BYTES, 0);
+    ps5_u32 need = ps5_pt_need(slot[i].pmap, SCRATCH_UVA, ps5_fw(PS5_FW_PS5_SIZE_GROUP), 0);
 
     e = ps5_ptpool_claim(need);
     if (!e) {
@@ -90,7 +91,7 @@ static void sc_unmap(void *ctx)
         if (slot[i].td != td)
 #endif
             continue;
-        (void)ps5_mm_remove(slot[i].pmap, SCRATCH_UVA, SCRATCH_UVA + PS5_GROUP_BYTES);
+        (void)ps5_mm_remove(slot[i].pmap, SCRATCH_UVA, SCRATCH_UVA + ps5_fw(PS5_FW_PS5_SIZE_GROUP));
         lki->page_block_free(slot[i].desc, SCRATCH_PAGES);
         __atomic_store_n(&slot[i].td, (void *)0, __ATOMIC_RELEASE);
         return;

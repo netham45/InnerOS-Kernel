@@ -2,6 +2,7 @@
  * ps5_ptpool.c - see ps5_ptpool.h.  Position independent, no libc.
  */
 #include "ps5_ptpool.h"
+#include "ps5_fw.h"
 #include "ps5_mm_adapt.h"
 #include "mm_pte.h"
 #include "lkl_keep.h"
@@ -17,6 +18,10 @@ typedef ps5_u64 __attribute__((may_alias)) u64a;
 #define PML4_SPAN (512ull << 30)
 
 static ps5_u64 text;
+ps5_u64 ps5_pt_pool_raw, ps5_pt_pool_stride, ps5_pt_node_bytes;
+ps5_u32 ps5_pt_pool_lock, ps5_pt_pool_head, ps5_pt_pool_nodes, ps5_pt_pool_nodes_b, ps5_pt_pool_count;
+ps5_u32 ps5_pt_ext_domain, ps5_pmap_domain, ps5_pt_pool_enabled, ps5_pt_pool_quota, ps5_pt_pool_reserved, ps5_pt_pool_pa;
+static ps5_u32 pt_node_domain_off;
 static ps5_u32 X_pages(void);
 static ps5_u32 unreadable_logged;
 static struct ps5_ptpool_stats st = { 0, 0, 0, 0, 0xffffffffu, 0 };
@@ -42,6 +47,21 @@ static ps5_u32 pool0_pending;
 void ps5_ptpool_bind(ps5_u64 text_base)
 {
     text = text_base;
+    ps5_pt_pool_raw = ps5_fw(PS5_FW_PS5_DATA_PT_POOL);
+    ps5_pt_pool_stride = ps5_fw(PS5_FW_PS5_SIZE_PT_POOL_STRIDE);
+    ps5_pt_node_bytes = ps5_fw(PS5_FW_PS5_SIZE_PT_NODE_BYTES);
+    ps5_pt_pool_lock = (ps5_u32)ps5_fw(PS5_FW_PS5_OFF_PT_POOL_LOCK);
+    ps5_pt_pool_head = (ps5_u32)ps5_fw(PS5_FW_PS5_OFF_PT_POOL_HEAD);
+    ps5_pt_pool_nodes = (ps5_u32)ps5_fw(PS5_FW_PS5_OFF_PT_POOL_NODES);
+    ps5_pt_pool_nodes_b = (ps5_u32)ps5_fw(PS5_FW_PS5_OFF_PT_POOL_NODES_B);
+    ps5_pt_pool_count = (ps5_u32)ps5_fw(PS5_FW_PS5_OFF_PT_POOL_COUNT);
+    ps5_pt_ext_domain = (ps5_u32)ps5_fw(PS5_FW_PS5_OFF_PT_EXT_DOMAIN);
+    ps5_pmap_domain = (ps5_u32)ps5_fw(PS5_FW_PS5_OFF_PMAP_DOMAIN);
+    ps5_pt_pool_enabled = (ps5_u32)ps5_fw(PS5_FW_PS5_OFF_PT_POOL_ENABLED);
+    ps5_pt_pool_quota = (ps5_u32)ps5_fw(PS5_FW_PS5_OFF_PT_POOL_QUOTA);
+    ps5_pt_pool_reserved = (ps5_u32)ps5_fw(PS5_FW_PS5_OFF_PT_POOL_RESERVED);
+    ps5_pt_pool_pa = (ps5_u32)ps5_fw(PS5_FW_PS5_OFF_PT_POOL_PA);
+    pt_node_domain_off = (ps5_u32)ps5_fw(PS5_FW_PS5_OFF_PTPOOL_NODE_DOMAIN);
 }
 
 static ps5_u64 ld64(ps5_u64 addr)
@@ -497,7 +517,7 @@ int ps5_ptres_install(const struct ps5_ptres_plan *plan)
         w = (volatile ps5_u64 *)(nodes + i * PS5_PT_NODE_BYTES);
         w[0] = i + 1 < plan->pages ? nodes + (i + 1) * PS5_PT_NODE_BYTES : 0;
         w[1] = w[2] = w[3] = w[4] = w[5] = 0;
-        ((volatile unsigned char *)w)[0x2d] = (unsigned char)PS5_PT_EXT_DOMAIN;
+        ((volatile unsigned char *)w)[pt_node_domain_off] = (unsigned char)PS5_PT_EXT_DOMAIN;
     }
     r->mtx_lock((char *)(unsigned long)rec + PS5_PT_POOL_LOCK, 0, 0, 0);
     if (ld64(rec + PS5_PT_POOL_HEAD) != 0 || ld64(rec + PS5_PT_POOL_NODES) != 0 || *(const volatile ps5_u32 *)(rec + PS5_PT_POOL_COUNT) != 0 ||

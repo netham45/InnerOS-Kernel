@@ -9,6 +9,8 @@
 #include <sys/mman.h>
 
 #include "ps5_ad_ldt.h"
+#include "ps5_fw.h"
+#include "ps5_fw_golden.h"
 #include "lkl_kimports.h"
 
 void lkl_printf(const char *fmt, ...) { (void)fmt; }
@@ -24,8 +26,8 @@ struct proc_ldt_model { ps5_u64 *base; int refcnt; };
 static struct proc_ldt_model pldt_obj;
 
 static char td_obj[0x800], proc_obj[0x1000], pcb_obj[0x400];
-#define PROC_LDT_SLOT (*(void **)(proc_obj + PS5_LDT_PROC_LDT))
-#define PCB_FLAGS     (*(ps5_u32 *)(pcb_obj + PS5_LDT_PCB_FLAGS))
+#define PROC_LDT_SLOT (*(void **)(proc_obj + ps5_fw(PS5_FW_PS5_OFF_LDT_PROC_LDT)))
+#define PCB_FLAGS     (*(ps5_u32 *)(pcb_obj + ps5_fw(PS5_FW_KABI_OFFSET_PCB_PCB_FLAGS)))
 
 static void m_lock(void *w, int o, const char *f, int l) { (void)w; (void)o; (void)f; (void)l; if (lock_held) lock_violations++; lock_held = 1; }
 static void m_unlock(void *w, int o, const char *f, int l) { (void)w; (void)o; (void)f; (void)l; if (!lock_held) lock_violations++; lock_held = 0; }
@@ -68,9 +70,10 @@ int main(void)
     ps5_u64 d[200];
     int i;
 
+    if (ps5_fw_bind_golden() != 0) return 2;
     ps5_ad_ldt_bind_raw(&model);
-    *(void **)(td_obj + PS5_LDT_TD_PROC) = proc_obj;
-    *(void **)(td_obj + PS5_LDT_TD_PCB) = pcb_obj;
+    *(void **)(td_obj + ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PROC)) = proc_obj;
+    *(void **)(td_obj + ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PCB)) = pcb_obj;
 
     /* three valid descriptors, a null in the middle; first use allocates; neighbours untouched; PCB_FULL_IRET set */
     d[0] = D(MEMRW, 3, 1); d[1] = 0; d[2] = D(MEMERA, 3, 1);
@@ -79,7 +82,7 @@ int main(void)
     CHECK(PROC_LDT_SLOT != NULL && alloc_force_seen == 0, "LDT not allocated with force 0");
     CHECK(table[20] == d[0] && table[21] == 0 && table[22] == d[2], "stored %#llx %#llx %#llx", (unsigned long long)table[20], (unsigned long long)table[21], (unsigned long long)table[22]);
     CHECK(table[19] == 0 && table[23] == 0, "wrote outside the range");
-    CHECK(PCB_FLAGS & PS5_LDT_PCBF_FULL_IRET, "PCB_FULL_IRET not set");
+    CHECK(PCB_FLAGS & ps5_fw(PS5_FW_PS5_CONST_LDT_PCBF_FULL_IRET), "PCB_FULL_IRET not set");
     CHECK(!lock_held && lock_violations == 0, "dt_lock: held=%d violations=%d", lock_held, lock_violations);
 
     /* one-entry overwrite */
@@ -167,7 +170,9 @@ int main(void)
     {
         enum { TEXT_SIZE = 0x4c0000 };
 #if PS5_LDT_VERIFY_PROLOGUE
-        static const ps5_u8 ap[PS5_LDT_PROLOGUE_LEN] = PS5_LDT_ALLOC_PROLOGUE_BYTES, sp[PS5_LDT_PROLOGUE_LEN] = PS5_LDT_STORE_PROLOGUE_BYTES;
+        ps5_u32 ap_len, sp_len;
+        const ps5_u8 *ap = ps5_fw_bytes(PS5_FW_PS5_BYTES_LDT_ALLOC_PROLOGUE_BYTES, &ap_len);
+        const ps5_u8 *sp = ps5_fw_bytes(PS5_FW_PS5_BYTES_LDT_STORE_PROLOGUE_BYTES, &sp_len);
 #endif
 #if PS5_LDT_VERIFY_PROLOGUE
         ps5_u8 *text = calloc(1, 0x4000000);
@@ -181,11 +186,12 @@ int main(void)
         b.text = b.data = (ps5_u64)(unsigned long)text;
         ps5_ad_ldt_bind(&b);
         r = ps5_ad_ldt_raw_get();
-        CHECK((ps5_u64)(unsigned long)r->alloc == b.text + 0x4b9390ull, "alloc binding");
-        CHECK((ps5_u64)(unsigned long)r->store == b.text + 0x4b9620ull, "store binding");
-        CHECK((ps5_u64)(unsigned long)r->mtx_lock == b.text + 0x4eec40ull && (ps5_u64)(unsigned long)r->mtx_unlock == b.text + 0x4ef1d0ull, "mutex binding");
-        CHECK((ps5_u64)(unsigned long)r->dt_lock == b.data + 0x3a1c2f0ull, "dt_lock binding");
-        CHECK((ps5_u64)(unsigned long)r->max_ldt == b.data + 0x1aa2018ull, "max_ldt binding");
+        CHECK((ps5_u64)(unsigned long)r->alloc == ps5_fw_text(PS5_FW_PS5_FUNC_LDT_ALLOC, &b), "alloc binding");
+        CHECK((ps5_u64)(unsigned long)r->store == ps5_fw_text(PS5_FW_PS5_FUNC_LDT_STORE, &b), "store binding");
+        CHECK((ps5_u64)(unsigned long)r->mtx_lock == ps5_fw_text(PS5_FW_KIMPORTS_MTX_LOCK_FLAGS_, &b) &&
+              (ps5_u64)(unsigned long)r->mtx_unlock == ps5_fw_text(PS5_FW_KIMPORTS_MTX_UNLOCK_FLAGS_, &b), "mutex binding");
+        CHECK((ps5_u64)(unsigned long)r->dt_lock == ps5_fw_text(PS5_FW_PS5_DATA_LDT_DT_LOCK, &b), "dt_lock binding");
+        CHECK((ps5_u64)(unsigned long)r->max_ldt == ps5_fw_text(PS5_FW_PS5_DATA_LDT_MAX_LDT, &b), "max_ldt binding");
 #if !PS5_LDT_VERIFY_PROLOGUE
         memset(&imp, 0, sizeof(imp));
         ps5_ad_ldt_install(&imp);
@@ -198,22 +204,22 @@ int main(void)
         memset(&imp, 0, sizeof(imp));
         ps5_ad_ldt_install(&imp);
         CHECK(imp.ldt_set == NULL, "installed over blank text");
-        memcpy(text + 0x4b9390, ap, sizeof(ap));
+        memcpy(text + ps5_fw(PS5_FW_PS5_FUNC_LDT_ALLOC), ap, ap_len);
         memset(&imp, 0, sizeof(imp));
         ps5_ad_ldt_install(&imp);
         CHECK(imp.ldt_set == NULL, "installed with only the allocator prologue");
-        memcpy(text + 0x4b9620, sp, sizeof(sp));
+        memcpy(text + ps5_fw(PS5_FW_PS5_FUNC_LDT_STORE), sp, sp_len);
         ps5_ad_ldt_install(&imp);
         CHECK(imp.ldt_set == (void *)ps5_ki_ldt_set, "not installed with both prologues");
-        for (unsigned k = 0; k < PS5_LDT_PROLOGUE_LEN; k++) {
-            text[0x4b9390 + k] ^= 0x20;
+        for (unsigned k = 0; k < ap_len; k++) {
+            text[ps5_fw(PS5_FW_PS5_FUNC_LDT_ALLOC) + k] ^= 0x20;
             memset(&imp, 0, sizeof(imp)); ps5_ad_ldt_install(&imp);
             CHECK(imp.ldt_set == NULL, "alloc prologue byte %u not checked", k);
-            text[0x4b9390 + k] ^= 0x20;
-            text[0x4b9620 + k] ^= 0x20;
+            text[ps5_fw(PS5_FW_PS5_FUNC_LDT_ALLOC) + k] ^= 0x20;
+            text[ps5_fw(PS5_FW_PS5_FUNC_LDT_STORE) + k] ^= 0x20;
             memset(&imp, 0, sizeof(imp)); ps5_ad_ldt_install(&imp);
             CHECK(imp.ldt_set == NULL, "store prologue byte %u not checked", k);
-            text[0x4b9620 + k] ^= 0x20;
+            text[ps5_fw(PS5_FW_PS5_FUNC_LDT_STORE) + k] ^= 0x20;
         }
         free(text);
     }

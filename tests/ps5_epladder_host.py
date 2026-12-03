@@ -37,18 +37,18 @@ MUTANTS = [
     ('ps5_mm_remove end not 16 KiB aligned', 'c', 'ps5_mm_remove(pmap, 0, EL_USER_TOP)', 'ps5_mm_remove(pmap, 0, EL_USER_TOP - 0x1000)'),
     ('ps5_mm_remove skipped (group freed while mapped)', 'c', '    e = ps5_mm_remove(pmap, 0, EL_USER_TOP);', '    e = 0;'),
     ('resident check removed', 'c', 'else if (resAfter != res0)', 'else if (0)'),
-    ('kproc NOCLDWAIT not cleared', 'c', 'f & ~(kab->k_PS_NOCLDWAIT | 4u)', 'f'),
+    ('kproc NOCLDWAIT not cleared', 'c', 'f & ~(kab->k_PS_NOCLDWAIT | ps5_fw(PS5_FW_PS5_CONST_PS_CLDSIGIGN))', 'f'),
     ('thread lock not released', 'c', '    lki->mtx_unlock_spin_flags_((lkl_u8 *)rdp(td2, kab->thread_td_lock) + kab->mtx_mtx_lock, 0, "lkl", 0);\n', ''),
     ('thread not marked CAN_RUN', 'c', '        *(volatile lkl_u32 *)fld(td2, kab->thread_td_state) = kab->k_TDS_CAN_RUN;\n', ''),
     ('endpoint_cred_set skipped', 'c', '    err = lki->endpoint_cred_set(p2, td2, cred);', '    err = 0;'),
-    ('sigaction loop includes SIGKILL', 'c', 'if (sig == 9 || sig == 17)\n            continue;', 'if (sig == 17)\n            continue;'),
-    ('sigaction range 127', 'c', '#define EL_SIGMAX      126', '#define EL_SIGMAX      127'),
+    ('sigaction loop includes SIGKILL', 'c', 'if (sig == EL_SIGKILL || sig == EL_SIGSTOP)\n            continue;', 'if (sig == EL_SIGSTOP)\n            continue;'),
+    ('sigaction range 127', 'c', '#define EL_SIGMAX ((int)ps5_fw(PS5_FW_PS5_CONST_SIGRTMAX))', '#define EL_SIGMAX 127'),
     ('sigacts caught bits not judged', 'c', 'if (miss != 0 || extra != 0)', 'if (0)'),
-    ('zero-header case skipped', 'c', 'if (fi.xsave) {\n        fpu_build(fpu_img, size, xbv, 0x1f80);', 'if (0) {\n        fpu_build(fpu_img, size, xbv, 0x1f80);'),
-    ('zero-header case passes a real header', 'c', 'zero_hdr ? zero_header :', 'zero_hdr ? fpu_img + PS5_FPU_LEGACY_SIZE :'),
-    ('reserved-MXCSR case passes a clean MXCSR', 'c', 'fpu_build(fpu_img, size, xbv, 0x1f80 | 0x00010000u | 0x80000000u);', 'fpu_build(fpu_img, size, xbv, 0x1f80);'),
-    ('fpugetregs result ignored', 'c', '    return *get_rc == PS5_FPU_OWNED_FPU || *get_rc == PS5_FPU_OWNED_PCB;', '    return 1;'),
-    ('MXCSR readback not compared', 'c', 'if (rb != ((0x1f80 | 0x00010000u | 0x80000000u) & mask))', 'if (0)'),
+    ('zero-header case skipped', 'c', 'if (fi.xsave) {\n        fpu_build(fpu_img, size, xbv, (lkl_u32)ps5_fw(PS5_FW_PS5_CONST_NATIVE_MXCSR_DEFAULT));', 'if (0) {\n        fpu_build(fpu_img, size, xbv, (lkl_u32)ps5_fw(PS5_FW_PS5_CONST_NATIVE_MXCSR_DEFAULT));'),
+    ('zero-header case passes a real header', 'c', 'zero_hdr ? zero_header :', 'zero_hdr ? fpu_img + ps5_fw(PS5_FW_PS5_SIZE_FPU_LEGACY_SIZE) :'),
+    ('reserved-MXCSR case passes a clean MXCSR', 'c', 'fpu_build(fpu_img, size, xbv, (lkl_u32)ps5_fw(PS5_FW_PS5_CONST_NATIVE_MXCSR_DEFAULT) | 0x00010000u | 0x80000000u);', 'fpu_build(fpu_img, size, xbv, (lkl_u32)ps5_fw(PS5_FW_PS5_CONST_NATIVE_MXCSR_DEFAULT));'),
+    ('fpugetregs result ignored', 'c', '    return *get_rc == (int)ps5_fw(PS5_FW_PS5_CONST_FPU_OWNED_FPU) || *get_rc == (int)ps5_fw(PS5_FW_PS5_CONST_FPU_OWNED_PCB);', '    return 1;'),
+    ('MXCSR readback not compared', 'c', 'if (rb != (((lkl_u32)ps5_fw(PS5_FW_PS5_CONST_NATIVE_MXCSR_DEFAULT) | 0x00010000u | 0x80000000u) & mask))', 'if (0)'),
     ('acquire_ref NULL unchecked', 'c', 'kp(ref) ? rd32(ref, EL_VM_REFCNT) : 0);\n    if (!kp(ref))\n        return fail(PS5_EPLADDER_RUNG, PS5_ELS_PMAP_REF, 22);', 'kp(ref) ? rd32(ref, EL_VM_REFCNT) : 0);'),
     ('r6 acquire_ref NULL unchecked', 'c', 'rdp(proc, kab->proc_p_vmspace));\n    if (!kp(ref))\n        return fail(PS5_EPLADDER_RUNG, PS5_ELS_PMAP_REF, 22);', 'rdp(proc, kab->proc_p_vmspace));'),
     ('vmspace_exec error ignored', 'c', '    if (err != 0)\n        return fail(PS5_EPLADDER_RUNG, PS5_ELS_EXEC, (lkl_u32)err);', ''),
@@ -81,7 +81,7 @@ MUTANTS = [
     ('r6 child exits instead of returning into user mode', 'c', '        lkl_host_wake(&el.child_done);\n        return;\n    }', '        lkl_host_wake(&el.child_done);\n    }'),
     ('r6 never kills', 'c', '    lki->tdsignal(td2, EL_SIGKILL);\n', ''),
     ('r6 kills without the proc lock', 'c', '    lki->mtx_lock_flags_(lw, 0, "lkl", 0);\n    lki->tdsignal(td2, EL_SIGKILL);\n    lki->mtx_unlock_flags_(lw, 0, "lkl", 0);', '    lki->tdsignal(td2, EL_SIGKILL);'),
-    ('r6 kills with SIGTERM', 'c', '#define EL_SIGKILL     9', '#define EL_SIGKILL     15'),
+    ('r6 kills with SIGTERM', 'c', '#define EL_SIGKILL ((int)ps5_fw(PS5_FW_PS5_CONST_SIGKILL))', '#define EL_SIGKILL 15'),
     ('r6 kills only when the count is good', 'c', '    lki->mtx_lock_flags_(lw, 0, "lkl", 0);\n    lki->tdsignal(td2, EL_SIGKILL);\n    lki->mtx_unlock_flags_(lw, 0, "lkl", 0);\n    if (el.r6_entries < 2', '    if (el.r6_entries >= 2) {\n    lki->mtx_lock_flags_(lw, 0, "lkl", 0);\n    lki->tdsignal(td2, EL_SIGKILL);\n    lki->mtx_unlock_flags_(lw, 0, "lkl", 0);\n    }\n    if (el.r6_entries < 2'),
     ('r6 does not let the child run', 'c', 'for (waited = 0; waited < EL_RUN_MS; waited += 20)', 'for (waited = 0; waited < 0; waited += 20)'),
     ('r6 counters not taken before the child runs', 'c', '    if (el.level == 6)\n        lkl_vec_stats_get(&el.stats0);', '    if (el.level == 6)\n        (void)0;'),
@@ -97,13 +97,14 @@ MUTANTS = [
 
 def build(workdir, out, strict=True):
     flags = FLAGS if strict else [f for f in FLAGS if f != '-Werror']      # a mutant that only breaks the warning-free build is not a kill
-    cmd = [CC, *flags, '-I' + str(workdir), *['-I' + str(ROOT / d) for d in INC], str(workdir / 'ps5_epladder.c'), str(ROOT / 'core/vec/vec_regs.c'), str(ROOT / 'tests/ps5_epladder_host.c'), '-o', str(out)]
+    cmd = [CC, *flags, '-I' + str(workdir), '-I' + str(ROOT / 'tests'), *['-I' + str(ROOT / d) for d in INC], str(workdir / 'ps5_epladder.c'), str(ROOT / 'core/vec/vec_regs.c'), str(ROOT / 'tests/ps5_epladder_host.c'), str(ROOT / 'core/target/ps5/ps5_fw.c'), '-o', str(out)]
     return subprocess.run(cmd, capture_output=True, text=True)
 
 
-def run(exe):
+def run(exe, golden):
     try:
-        return subprocess.run([str(exe)], capture_output=True, text=True, timeout=120)
+        return subprocess.run([str(exe)], capture_output=True, text=True, timeout=120,
+                              env={**os.environ, 'PS5_FW_GOLDEN_TABLE': str(golden)})
     except subprocess.TimeoutExpired:
         return None
 
@@ -112,6 +113,8 @@ def main():
     mutants = '--no-mutants' not in sys.argv
     with tempfile.TemporaryDirectory(prefix='ps5-epladder-') as t:
         tmp = Path(t)
+        golden = tmp / 'golden.bin'
+        subprocess.run([sys.executable, str(ROOT / 'tools/ps5-fw-table-gen.py'), '--check', '--golden-table', str(golden)], check=True, cwd=ROOT)
         real = tmp / 'real'
         real.mkdir()
         for name in ('ps5_epladder.c', 'ps5_epladder.h'):
@@ -120,7 +123,7 @@ def main():
         if b.returncode:
             print('BUILD FAILED\n' + b.stderr)
             return 1
-        r = run(tmp / 'real.exe')
+        r = run(tmp / 'real.exe', golden)
         if r is None or r.returncode != 0:
             print((r.stdout if r else 'timed out') + (r.stderr if r else ''))
             return 1
@@ -146,7 +149,7 @@ def main():
             if b.returncode:
                 killed = 'build error'
             else:
-                r = run(d / 'm.exe')
+                r = run(d / 'm.exe', golden)
                 killed = 'timeout' if r is None else ('exit %d' % r.returncode if r.returncode else None)
             print(f'  mutant {i:2d} {name}: ' + (f'killed ({killed})' if killed else 'SURVIVED'))
             if not killed:
