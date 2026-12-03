@@ -13,12 +13,18 @@
  */
 #include "dev_internal.h"
 #include "lkl_ft.h"
+#if DEV_BLK_PROFILE
+extern int lkl_printf(const char *fmt, ...);
+#endif
 
 #define FILE_UIO_BYTES 128
 
 struct file_part {
     void *fp;                    /* BOOT fget reference until installed */
     int kfd;                     /* descriptor in the kproc table */
+#if DEV_BLK_PROFILE
+    struct dev_blk_part_write write;
+#endif
 };
 
 struct file_set {
@@ -61,6 +67,27 @@ static void
 file_profile_bind(void *ctx, struct dev_blk_profile *profile)
 {
     ((struct file_ctx *)ctx)->profile = profile;
+}
+
+static void
+file_parts_line(void *ctx, u32 disk_unit)
+{
+    struct file_ctx *c = ctx;
+
+    for (u32 i = 0; i < c->nparts; i++) {
+        struct dev_blk_part_write *p = &c->part[i].write;
+        u64 calls = __atomic_exchange_n(&p->calls, 0, __ATOMIC_RELAXED);
+        u64 bytes = __atomic_exchange_n(&p->bytes, 0, __ATOMIC_RELAXED);
+        u64 cycles = __atomic_exchange_n(&p->cycles, 0, __ATOMIC_RELAXED);
+        u64 longest = __atomic_exchange_n(&p->max_cycles, 0, __ATOMIC_RELAXED);
+
+        if (calls != 0)
+            lkl_printf("ps5: blkdiag disk=vd%c part=%u pwritev calls=%llu kib=%llu avg_us=%llu max_us=%llu\n",
+                       (int)('a' + disk_unit), i, (unsigned long long)calls,
+                       (unsigned long long)(bytes >> 10),
+                       (unsigned long long)(cycles / calls / 1599u),
+                       (unsigned long long)(longest / 1599u));
+    }
 }
 #endif
 
@@ -149,6 +176,21 @@ file_io(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length, u64 off
             if (is_write) {
                 error = DK(kern_pwritev)(td, c->part[part].kfd, uio, (lkl_s64)(offset + done));
                 const lkl_u64 ft1 = lkl_ft_tsc();
+#if DEV_BLK_PROFILE
+                {
+                    struct dev_blk_part_write *p = &c->part[part].write;
+                    u64 cycles = ft1 - ft0;
+                    u64 prev = __atomic_load_n(&p->max_cycles, __ATOMIC_RELAXED);
+
+                    __atomic_fetch_add(&p->calls, 1, __ATOMIC_RELAXED);
+                    __atomic_fetch_add(&p->bytes, (u64)before, __ATOMIC_RELAXED);
+                    __atomic_fetch_add(&p->cycles, cycles, __ATOMIC_RELAXED);
+                    while (cycles > prev &&
+                           !__atomic_compare_exchange_n(&p->max_cycles, &prev, cycles, 1,
+                                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+                        ;
+                }
+#endif
 
                 LKL_FT_SPAN("blk.host_pwritev", ft0, ft1);
                 if (LKL_TARGET_PROF_FT) {
@@ -191,6 +233,26 @@ file_io(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length, u64 off
         DEV_ATOMIC_ADD(&dev_stats.blk_partial, 1);
     }
     return 0;
+}
+
+/* The scheduler calls this only for striped disks while holding its queue
+ * lock. Geometry is immutable after BOOT; no kernel or host I/O is involved. */
+static u32
+file_part_at(void *ctx, u64 offset, u64 *remaining)
+{
+    const struct file_ctx *c = ctx;
+    u32 set = 0;
+    u64 start, local;
+
+    while (set + 1 < c->nsets && offset >= c->sets[set].end)
+        set++;
+    start = set ? c->sets[set - 1].end : 0;
+    local = offset - start;
+    *remaining = c->sets[set].stripe_bytes - local % c->sets[set].stripe_bytes;
+    if (*remaining > c->sets[set].end - offset)
+        *remaining = c->sets[set].end - offset;
+    return c->sets[set].first +
+           (u32)((local / c->sets[set].stripe_bytes) % c->sets[set].parts);
 }
 
 /* A guest request may cross stripe or grow-set boundaries. Split at the
@@ -475,9 +537,12 @@ lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, lkl_u32 nq
     be.capacity = disk->size;
     be.read_only = c->read_only;
     be.write_through = (disk->flags & LKL_BOOT_F_DISK_SWAP) != 0;
+    be.stripe_parts = nsets ? nparts : 0;
+    be.part_at = nsets ? file_part_at : NULL;
     be.request = file_request;
 #if DEV_BLK_PROFILE
     be.profile_bind = file_profile_bind;
+    be.parts_line = file_parts_line;
 #endif
     be.open = file_open;
     be.close = file_close;

@@ -231,6 +231,7 @@ struct dev_blk_queue_profile {
     u64 enq_wt, enq_wb, enq_flush, enq_read;
     u64 take_wt, take_wb, take_flush;
     u64 cap_writers, cap_shared, cap_bytes, barrier, overlap, read_first;
+    u64 cap_part, read_part_first;
 };
 /* Timings are cycles of the PS5 1599 MHz TSC, sampled every 15 seconds.
  * The first read host call records queue and issue-to-host wait separately. */
@@ -238,6 +239,10 @@ struct dev_blk_read_latency {
     u64 n, cycles, max_cycles;
     u64 over_1ms, over_10ms, over_100ms;
 };
+struct dev_blk_part_write {
+    u64 calls, bytes, cycles, max_cycles;
+};
+
 
 struct dev_blk_profile {
     struct dev_blk_queue_profile queue;
@@ -268,11 +273,17 @@ struct dev_blk_backend {
     u64 capacity;                       /* bytes */
     int read_only;
     int write_through;                 /* do not acknowledge a write before the host I/O completes */
-    /* Run in a worker kthread.  Return a DEV_BLK_STATUS_*. */
+    /* Optional file-backed stripe geometry. Called only under the block
+     * queue lock; returns the part containing offset and its remaining bytes
+     * before the next host-file boundary. Zero for unstriped backends. */
+    u32 stripe_parts;
+    u32 (*part_at)(void *ctx, u64 offset, u64 *remaining);
+    /* Run in a worker kthread. Return a DEV_BLK_STATUS_*. */
     int  (*request)(void *ctx, struct dev_blk_req *req);
 #if DEV_BLK_PROFILE
     /* Optional one-time link to per-disk counters for individual host calls. */
     void (*profile_bind)(void *ctx, struct dev_blk_profile *profile);
+    void (*parts_line)(void *ctx, u32 disk_unit);
 #endif
     /* Optional.  Called on the adding thread once the device is registered and the
      * workers run (the file backend installs its descriptor here).  Nonzero =
@@ -288,6 +299,7 @@ struct dev_blk_backend {
 };
 
 #define DEV_BLK_WORKERS 5               /* four bulk calls plus one reserved short-read worker */
+#define DEV_BLK_MAX_STRIPE_WORKERS 129u /* admitted writes cap at 128; one short-read lane */
 #define DEV_BLK_QUEUE_DEPTH 1024              /* ring entries; each indirect request uses one */
 #define DEV_BLK_WB_JOBS 128                    /* cached writes retained after their ring entries have been returned */
 #define DEV_BLK_WB_MAXREQ 65536u               /* the biggest write that is cached; bigger ones go through */
