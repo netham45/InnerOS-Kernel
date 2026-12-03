@@ -71,9 +71,11 @@ static void last_run(const char *dir,int rc){
     else unlink(tmp);
 }
 
-/* Bootstrap follows the SDK proc/vmspace offsets; pm_pml4 and pm_cr3 at
- * pmap+0x20/+0x28 are a bootstrap assumption, not silently a firmware ID.
- * Fail closed if either ceases to resolve to a working direct map. */
+/* Bootstrap follows the SDK's own kernel_proc_getpaddr: struct pmap is
+ * embedded in struct vmspace at KERNEL_OFFSET_VMSPACE_VM_PMAP (no pointer to
+ * follow), and pm_pml4/pm_cr3 sit at pmap+0x20/+0x28. These are a bootstrap
+ * assumption, not silently a firmware ID; the derived direct map must be
+ * canonical and the resolved pmap IDs must confirm +0x20/+0x28. */
 #ifndef DISCOVER_HOST
 static int kread(uint64_t addr,void *out,size_t size){return kernel_copyout((intptr_t)addr,out,size)==0;}
 static int qword(uint64_t addr,uint64_t *v){return kread(addr,v,sizeof(*v));}
@@ -100,9 +102,11 @@ static int snapshot(uint64_t base,unsigned char **image,unsigned char **pages,
                     size_t *size,size_t *text_end,char *reason,size_t whylen){
     uint64_t proc=(uint64_t)kernel_get_proc(0),vmspace=0,pmap=0,pml4=0,cr3=0;
     if(!proc||!qword(proc+(uint64_t)KERNEL_OFFSET_PROC_P_VMSPACE,&vmspace)||!vmspace||
-       !qword(vmspace+(uint64_t)KERNEL_OFFSET_VMSPACE_VM_PMAP,&pmap)||!pmap||
-       !qword(pmap+0x20,&pml4)||!qword(pmap+0x28,&cr3)||pml4<cr3){
-        snprintf(reason,whylen,"pmap bootstrap failure: SDK proc/vmspace offsets, pmap+0x20/+0x28");return 0;
+       !(pmap=vmspace+(uint64_t)KERNEL_OFFSET_VMSPACE_VM_PMAP)||
+       !qword(pmap+0x20,&pml4)||!qword(pmap+0x28,&cr3)||!cr3||pml4<cr3||
+       ((pml4-cr3)>>47)!=0x1ffffULL||(cr3&0xfffULL)){
+        snprintf(reason,whylen,"pmap bootstrap failure: SDK proc/vmspace offsets, embedded pmap+0x20/+0x28 "
+                 "(pml4=0x%llx cr3=0x%llx)",(unsigned long long)pml4,(unsigned long long)cr3);return 0;
     }
     uint64_t dmap=pml4-cr3;unsigned char *mem=calloc(1,LIMIT),*bitmap=calloc(1,LIMIT/PAGE);
     if(!mem||!bitmap){snprintf(reason,whylen,"allocation failure: 128 MiB image bound and page bitmap");free(mem);free(bitmap);return 0;}
