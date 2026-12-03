@@ -1577,7 +1577,7 @@ diff -r build/fw-cutover-loader-base/src/phase3_runtime1060.c build/fw-cutover-l
 +    int found = loader_fw_locator_read(&cave,&locator);
 +    if (found < 0) {
 +      fprintf(stderr,"module-loader: cannot read live boot identity for module locator\n");
-+      status=71;goto report;
++      status=72;goto report;
 +    }
 +    if (!found) { cave=0;memset(&locator,0,sizeof(locator)); }
    }
@@ -1608,7 +1608,7 @@ diff -r build/fw-cutover-loader-base/src/phase3_runtime1060.c build/fw-cutover-l
 -          status=p3_install(client,cave,&page,&pre,flat,flat_size);
 +          if (p3_fw_table_place(client,cave,&page,pre.addresses[1],1)) {
 +            fprintf(stderr, "module-loader: cannot retain firmware table in kernel memory\n");
-+            status=71;
++            status=73;
 +          } else status=p3_install(client,cave,&page,&pre,flat,flat_size);
            LOADER_MARK("fresh-install-done",(uint64_t)(int64_t)status,0);
          }
@@ -1629,7 +1629,7 @@ diff -r build/fw-cutover-loader-base/src/phase3_runtime1060.c build/fw-cutover-l
 +        phase2_global_validate(&g) ||
 +        p3_fw_table_place(client,cave,NULL,g.state_address,0)) {
 +      fprintf(stderr, "module-loader: retained firmware table missing or unreadable\n");
-+      status=71;goto report;
++      status=74;goto report;
 +    }
  #ifdef PHASE3_REINIT
      /* Module already present on this boot: finalize it, overwrite the pinned block with this blob, re-run. */
