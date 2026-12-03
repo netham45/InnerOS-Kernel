@@ -35,9 +35,13 @@ base_image=${config[1]}
 archive_date=${config[2]}
 llvm_version=${config[3]}
 environment_hash=${config[4]}
+scratch="$root/build/ps5/tmp"
+mkdir -p "$scratch"
+export TMPDIR="$scratch" TMP="$scratch" TEMP="$scratch" BUILDAH_TMPDIR="$scratch"
 label=$(podman image inspect "$image" --format '{{index .Labels "org.lklfb.ps5.environment"}}' 2>/dev/null || true)
 if [[ $label != "$environment_hash" ]]; then
-    podman build --network=host \
+    install -d -m 1777 "$scratch/image-build"
+    podman build --network=host --volume "$scratch/image-build:/tmp" \
         --build-arg "BASE_IMAGE=$base_image" \
         --build-arg "ARCHIVE_DATE=$archive_date" \
         --build-arg "LLVM_VERSION=$llvm_version" \
@@ -49,7 +53,7 @@ if (( build_only )) && [[ $# == 0 ]]; then
     exit 0
 fi
 if [[ $# == 0 ]]; then set -- bash; fi
-mkdir -p "$root/build/ps5/home" "$root/build/ps5/cache" "$root/build/ps5/tmp"
+mkdir -p "$root/build/ps5/home" "$root/build/ps5/cache"
 case "$PWD" in
     "$root"|"$root"/*) workdir=$PWD ;;
     *) workdir=$root ;;
@@ -68,11 +72,11 @@ fi
 }
 args=(
     run --rm --network=host --userns=keep-id --user "$(id -u):$(id -g)"
-    --volume "$root:$root:rw" --workdir "$workdir"
+    --volume "$root:$root:rw" --volume "$scratch:/tmp" --workdir "$workdir"
     --volume "$sdk:$sdk:ro"
     --env "HOME=$root/build/ps5/home"
     --env "XDG_CACHE_HOME=$root/build/ps5/cache"
-    --env "TMPDIR=$root/build/ps5/tmp"
+    --env TMPDIR --env TMP --env TEMP
     --env LKLFB_PS5_BUILD_ENV=1
     --env LLVM_CONFIG=/usr/bin/llvm-config
     --env "PS5_PAYLOAD_SDK=$sdk"
