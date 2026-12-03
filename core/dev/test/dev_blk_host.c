@@ -2467,8 +2467,8 @@ static void t_striped_part_writers_and_short_read(void)
         memcpy(path, "/tmp/lkl-stripe-part-XXXXXX", sizeof(path));
     }
     CHECK_EQ(lkl_dev_init(&g_ki, &g_kabi, &g_ops), 0);
-    CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &disk, 1, &id), 0);
-    drv_probe(&d, 0, 1, 1024);
+    CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &disk, 2, &id), 0);
+    drv_probe(&d, 0, 2, 1024);
     payload = arena_alloc(len);
     returned = arena_alloc(len);
     memset(payload, 0x71, len);
@@ -2547,6 +2547,105 @@ static void t_striped_part_writers_and_short_read(void)
 #else
     CHECK_EQ(g_fsync_calls, 8);
 #endif
+    /* A deep FIFO for file 0 must not make seven idle file workers scan
+     * those heads before taking the heads of files 1..7. No second kick. */
+    {
+        enum { HOT = 96, OTHER = 7 };
+        struct blkreq hot[HOT], other[OTHER];
+        long before = atomic_load(&g_write_calls);
+        unsigned used_before = __atomic_load_n(&d.q[0].used->idx, __ATOMIC_ACQUIRE);
+        unsigned other_used_before = __atomic_load_n(&d.q[1].used->idx, __ATOMIC_ACQUIRE);
+
+        atomic_store(&g_write_gate_off, 0);
+        for (int i = 0; i < HOT; i++) {
+            data = payload;
+            hot[i] = blk_submit(&d, 1, 0, 1, &data, &len, 0);
+        }
+        for (int i = 0; i < OTHER; i++) {
+            data = payload;
+            other[i] = blk_submit_q(&d, 1, 1, (i + 1) * 128, 1, &data, &len, 0);
+        }
+        drv_notify(&d, 0);
+        drv_notify(&d, 1);
+        until = now_ms() + 1500;
+        while (atomic_load(&g_write_calls) < before + 8 && now_ms() < until)
+            usleep(1000);
+        CHECK_EQ(g_write_calls, before + 8);
+        atomic_store(&g_write_gate_off, -1);
+        CHECK(drv_wait_used(&d, 0, used_before + HOT, 5000));
+        CHECK(drv_wait_used(&d, 1, other_used_before + OTHER, 5000));
+        for (int i = 0; i < HOT; i++)
+            CHECK_EQ(*hot[i].status, 0);
+        for (int i = 0; i < OTHER; i++)
+            CHECK_EQ(*other[i].status, 0);
+        CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, NULL), 0);
+    }
+    /* A two-file head owns both parts before its first host call. A younger
+     * cross-VQ write to its second part and the following FLUSH must wait. */
+    {
+        struct blkreq first, later, flush;
+        uint8_t *newer = arena_alloc(len);
+        unsigned used0 = __atomic_load_n(&d.q[0].used->idx, __ATOMIC_ACQUIRE);
+        unsigned used1 = __atomic_load_n(&d.q[1].used->idx, __ATOMIC_ACQUIRE);
+        long calls = atomic_load(&g_write_calls);
+        uint8_t got;
+
+        memset(newer, 0x82, len);
+        atomic_store(&g_write_gate_off, 65536 - 2048);
+        data = payload;
+        first = blk_submit_q(&d, 0, 1, (65536 - 2048) / 512, 1, &data, &len, 0);
+        drv_notify(&d, 0);
+        until = now_ms() + 1500;
+        while (atomic_load(&g_write_calls) < calls + 1 && now_ms() < until)
+            usleep(1000);
+        CHECK_EQ(g_write_calls, calls + 1);
+        data = newer;
+        later = blk_submit_q(&d, 1, 1, 65536 / 512, 1, &data, &len, 0);
+        flush = blk_submit_q(&d, 1, 4, 0, 0, NULL, NULL, 0);
+        drv_notify(&d, 1);
+        usleep(20000);
+        CHECK_EQ(g_write_calls, calls + 1);
+        atomic_store(&g_write_gate_off, -1);
+        CHECK(drv_wait_used(&d, 0, used0 + 1, 5000));
+        CHECK(drv_wait_used(&d, 1, used1 + 2, 5000));
+        CHECK_EQ(*first.status, 0);
+        CHECK_EQ(*later.status, 0);
+        CHECK_EQ(*flush.status, 0);
+        CHECK_EQ(pread(g_files[5].real_fd, &got, 1, 0), 1);
+        CHECK_EQ(got, 0x82);
+    }
+    /* Completion of an older in-flight read must wake the parked writer for
+     * its part immediately; the worker's idle timeout is 250 ms. */
+    {
+        struct blkreq older, waiting;
+        unsigned used0 = __atomic_load_n(&d.q[0].used->idx, __ATOMIC_ACQUIRE);
+        unsigned used1 = __atomic_load_n(&d.q[1].used->idx, __ATOMIC_ACQUIRE);
+        long reads = atomic_load(&g_read_calls), writes = atomic_load(&g_write_calls);
+
+        atomic_store(&g_read_gate_off, 0);
+        data = returned;
+        older = blk_submit_q(&d, 0, 0, 3 * 128, 1, &data, &len, 1);
+        drv_notify(&d, 0);
+        until = now_ms() + 1500;
+        while (atomic_load(&g_read_calls) < reads + 1 && now_ms() < until)
+            usleep(1000);
+        CHECK_EQ(g_read_calls, reads + 1);
+        data = payload;
+        waiting = blk_submit_q(&d, 1, 1, 3 * 128, 1, &data, &len, 0);
+        drv_notify(&d, 1);
+        usleep(15000);
+        CHECK_EQ(g_write_calls, writes);
+        atomic_store(&g_read_gate_off, -1);
+        until = now_ms() + 100;
+        while (atomic_load(&g_write_calls) < writes + 1 && now_ms() < until)
+            usleep(1000);
+        CHECK_EQ(g_write_calls, writes + 1);
+        CHECK(drv_wait_used(&d, 0, used0 + 1, 5000));
+        CHECK(drv_wait_used(&d, 1, used1 + 1, 5000));
+        CHECK_EQ(*older.status, 0);
+        CHECK_EQ(*waiting.status, 0);
+        CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, NULL), 0);
+    }
     end();
     for (int i = 0; i < 8; i++) {
         CHECK_EQ(g_files[4 + i].refs, 1);

@@ -232,6 +232,11 @@ struct dev_blk_queue_profile {
     u64 take_wt, take_wb, take_flush;
     u64 cap_writers, cap_shared, cap_bytes, barrier, overlap, read_first;
     u64 cap_part, read_part_first;
+    /* Attributed from the picker's rejection, for waits which both start
+     * and end with writes pending. All fields are protected by the disk lock. */
+    u64 idle_waits[8], idle_cycles[8];
+    u64 idle_ready_sum, idle_running_sum;
+    u64 pick_calls, pick_cycles, pick_max_cycles;
 };
 /* Timings are cycles of the PS5 1599 MHz TSC, sampled every 15 seconds.
  * The first read host call records queue and issue-to-host wait separately. */

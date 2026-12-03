@@ -199,6 +199,7 @@ int main(int argc, char **argv)
     TEST("lost", test_lost);
     TEST("reconnect", test_reconnect);
     TEST("hang", test_hang);
+    TEST("no_progress", test_no_progress);
     TEST("garbage", test_garbage);
     TEST("notifications", test_notifications);
     TEST("server_variants", test_server_variants);

@@ -91,6 +91,10 @@ RUN = r'''set -eu
 cd "$1"
 cc -O2 -Wall -Wextra -Werror venus-dri3-xcb.c -o venus-dri3-xcb -pthread -ldl \
   -Wl,--export-dynamic $(pkg-config --cflags --libs libdrm vulkan xcb xcb-dri3 xcb-present)
+if [ "${LKL_DRI3_PLAIN_ONLY:-0}" = 1 ]; then
+    VK_LOADER_DRIVERS_SELECT='*virtio*' timeout 45s ./venus-dri3-xcb --plain-memory-only
+    exit
+fi
 export XDG_RUNTIME_DIR="$PWD/run"
 mkdir -m 700 "$XDG_RUNTIME_DIR"
 if weston --help 2>&1 | grep -q -- --renderer; then
@@ -98,17 +102,40 @@ if weston --help 2>&1 | grep -q -- --renderer; then
 else
     backend='--backend=headless-backend.so --use-gl'
 fi
-weston $backend --socket=dri3-fixture --width=1920 --height=1080 --xwayland \
+rootful=${LKL_DRI3_ROOTFUL:-0}
+if [ "$rootful" = 1 ]; then xwayland_option=; else xwayland_option=--xwayland; fi
+weston $backend --socket=dri3-fixture --width=1920 --height=1080 $xwayland_option \
   --no-config --idle-time=0 --log="$PWD/weston.log" &
 weston=$!
-trap 'kill "$weston" 2>/dev/null || :; cat weston.log' EXIT
-for n in $(seq 1 30); do
-    DISPLAY=$(grep -oE 'xserver listening on display :[0-9]+' weston.log | awk 'END {print $NF}')
-    [ -z "$DISPLAY" ] || break
-    kill -0 "$weston"
-    sleep 1
-done
-: "${DISPLAY:?Weston did not start Xwayland}"
+xserver=
+trap 'if [ -n "$xserver" ]; then kill "$xserver" 2>/dev/null || :; cat xwayland.log; fi; kill "$weston" 2>/dev/null || :; cat weston.log' EXIT
+if [ "$rootful" = 1 ]; then
+    export WAYLAND_DISPLAY=dri3-fixture
+    for n in $(seq 1 30); do
+        [ ! -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ] || break
+        kill -0 "$weston"
+        sleep 1
+    done
+    test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
+    Xwayland :97 -geometry 1920x1080 -fullscreen -nolisten tcp >xwayland.log 2>&1 &
+    xserver=$!
+    DISPLAY=:97
+    for n in $(seq 1 30); do
+        if xdpyinfo -display "$DISPLAY" >/dev/null 2>&1; then break; fi
+        kill -0 "$xserver"
+        sleep 1
+    done
+    xdpyinfo -display "$DISPLAY" >/dev/null
+    unset WAYLAND_DISPLAY
+else
+    for n in $(seq 1 30); do
+        DISPLAY=$(grep -oE 'xserver listening on display :[0-9]+' weston.log | awk 'END {print $NF}')
+        [ -z "$DISPLAY" ] || break
+        kill -0 "$weston"
+        sleep 1
+    done
+    : "${DISPLAY:?Weston did not start Xwayland}"
+fi
 export DISPLAY
 xdpyinfo -queryExtensions | grep -E 'DRI3|Present'
 glxinfo -B | tee glxinfo.log
@@ -123,11 +150,27 @@ done
 
 # Verify stock X11 WSI, not only the explicit Vulkan/DRI3 oracle. A real file
 # descriptor must traverse the X11 socket; a PutImage fallback cannot do this.
-VK_LOADER_DRIVERS_SELECT='*virtio*' timeout 45s strace -qq -f -yy -s 32 \
-    -e trace=sendmsg -o vkcube.strace vkcube --c 30 >vkcube.log 2>&1
+VK_LOADER_DRIVERS_SELECT='*virtio*' timeout 45s strace -qq -f -yy -s 96 \
+    -e trace=connect,sendmsg -o vkcube.strace vkcube --c 30 >vkcube.log 2>&1
 cat vkcube.log
 grep -iq Venus vkcube.log
-grep -E 'sendmsg\(.*X11-unix.*SCM_RIGHTS' vkcube.strace
+python3 - vkcube.strace <<'PY'
+import re
+import sys
+
+connected = set()
+with open(sys.argv[1], encoding='utf-8') as trace:
+    for line in trace:
+        connection = re.search(r'connect\(\d+<([^>]+)>,.*sun_path=.*\.X11-unix/X\d+.*= 0$', line)
+        if connection:
+            connected.add(connection.group(1))
+        transfer = re.search(r'sendmsg\(\d+<([^>]+)>,.*SCM_RIGHTS', line)
+        if transfer and transfer.group(1) in connected:
+            print(f'PASS stock Vulkan X11 WSI SCM_RIGHTS on {transfer.group(1)}: {line.strip()[:200]}')
+            break
+    else:
+        sys.exit('no stock Vulkan WSI fd transfer on a connected X11 socket')
+PY
 '''
 
 
@@ -141,6 +184,8 @@ def main():
     parser.add_argument('--seed-local', type=Path, help='override the canonical seed with a checkout-relative image')
     parser.add_argument('--output', type=Path, required=True, help='new evidence log path')
     parser.add_argument('--exploratory-test-blob', action='store_true')
+    parser.add_argument('--rootful-xwayland', action='store_true', help='compare the fixture against a fullscreen rootful Xwayland server')
+    parser.add_argument('--plain-venus-only', action='store_true', help='run only plain 4 KiB Vulkan host-visible allocate/map with Direct disabled')
     args = parser.parse_args()
     if args.seed_local is not None and (args.seed_local.is_absolute() or '..' in args.seed_local.parts):
         parser.error('--seed-local must be inside this checkout')
@@ -176,7 +221,7 @@ def main():
     def follow(opts, names):
         return (f'mkdir -p {SERVER}; '
                 f'daemon -f -p {SERVER}/gpud.pid -o {SERVER}/gpud.log env '
-                'PS5WL_GPUD_TEST_VIRGL=1 PS5WL_VENUS_LINEAR=1 EGL_PLATFORM=surfaceless '
+                f'PS5WL_GPUD_TEST_VIRGL=1 PS5WL_VENUS_LINEAR={0 if args.plain_venus_only else 1} EGL_PLATFORM=surfaceless '
                 'MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink LIBGL_ALWAYS_SOFTWARE=true '
                 f'VK_DRIVER_FILES={ICD} '
                 f'{PEER} {SERVER}/gpu-0 {SERVER}/render; '
@@ -224,8 +269,15 @@ def main():
     if not re.fullmatch(r'/tmp/lkl-dri3\.[A-Za-z0-9]+', directory):
         raise SystemExit(f'invalid guest fixture directory: {directory!r}')
     try:
-        guest('stock Venus / VirGL / Xwayland oracle', 'sh -s -- ' + shlex.quote(directory), timeout=170, text=RUN)
-        print('PASS stock guest Venus PRIME, VirGL, Xwayland DRI3/Present and X11 WSI', file=evidence)
+        shell = ('LKL_DRI3_PLAIN_ONLY=1\n' if args.plain_venus_only else
+                 ('LKL_DRI3_ROOTFUL=1\n' if args.rootful_xwayland else '')) + RUN
+        guest('stock Venus / VirGL plain 4 KiB host memory' if args.plain_venus_only else
+              'stock Venus / VirGL / Xwayland oracle',
+              'sh -s -- ' + shlex.quote(directory), timeout=170, text=shell)
+        print('PASS stock guest Venus plain 4 KiB host-visible allocate/map with Direct disabled'
+              if args.plain_venus_only else
+              'PASS stock guest Venus PRIME, VirGL, Xwayland DRI3/Present and X11 WSI '
+              f'({"rootful" if args.rootful_xwayland else "rootless"})', file=evidence)
     finally:
         stats = original_mgmt(args.slot, args.host, f'tail -80 {SERVER}/gpud.log; /home/builder/lkl-kernel/tools/lklctl/lklctl gpu stats', 30)
         print(f'=== matched gpud and core counters ===\n{stats.stdout}\n{stats.stderr}', file=evidence)

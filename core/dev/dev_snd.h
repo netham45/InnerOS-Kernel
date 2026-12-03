@@ -42,7 +42,8 @@
  *     when the stream is lost they complete IO_ERR.  The server is never allowed to hold more than buffer_bytes - period_bytes of
  *     the guest's data (written minus everything it requested back): ALSA reads hw_ptr == appl_ptr (every buffer completed) as an underrun, so at least one period of tx buffers stays pending while
  *     the guest has written that much; the stream is created with tlength = half the guest buffer (at least 2 periods, at most buffer - period), minreq = period, prebuf = period.
- *     latency_bytes = the bytes the server still holds (written - consumed).  No progress (no byte written, no completion, no REQUEST) for io_timeout_ms while a buffer waits for credit or for playback -> the stream is lost.
+ *     latency_bytes = the bytes the server still holds (written - consumed). An outstanding buffer with no PCM write, completion, or new playback evidence for io_timeout_ms loses the stream.
+ *     Credit-only REQUESTs do not extend that deadline.
  *   - Stream lost (server died, EOF, error, timeout, protocol violation, KILLED) or no live server stream: every pending and every new buffer completes IO_ERR (no timeout); a lost RUNNING stream raises the
  *     eventq XRUN event.  The guest state machine is untouched; the next PREPARE + START reconnects.
  *   - RXQ: unused (output only): a buffer is completed at once, with IO_ERR written to its last 8 writable bytes when there is room.
@@ -56,7 +57,8 @@
  * in the kqueue (EVFILT_READ, one-shot, re-armed after each event) and the worker reads exactly the bytes kevent reports.
  *
  * THREADS AND LOCKS.  lkl-snd (worker): every protocol/kq/fd call and all stream state; takes work from the inbox and the event queue (g->lock); never takes the LKL CPU lease; completes requests (the used ring under
- * the transport's queue mutex + the device irq source).  lkl-snd-pump: kq WAIT only, forwards events to the worker.  The LKL CPU-lease holder (guest QUEUE_NOTIFY) only appends to the inbox / holds an event buffer
+ * the transport's queue mutex + the device irq source). lkl-snd-pump: kq WAIT only, forwards events to the worker. Repeated empty or interrupted waits back off without keeping an RT CPU busy.
+ * The LKL CPU-lease holder (guest QUEUE_NOTIFY) only appends to the inbox / holds an event buffer
  * and wakes the worker (lkl_host_wake).  Under DEAD the worker takes no guest work and completes nothing.  Shutdown: the worker closes every descriptor it owns (they live in the kproc table), joins the pump and exits.
  *
  * KNOWN LIMIT.  The transport has no device-reset hook: eventq buffers held across a guest driver unbind/rebind would be completed into a re-initialised ring.  (The Linux driver does not unbind in the core.)

@@ -1100,6 +1100,45 @@ static void test_hang(void)
     check_baseline("hang-c");
 }
 
+static void test_no_progress(void)
+{
+    struct scfg sc = { 400, 0, 1 };
+    u32 status, latency;
+
+    srv_reset();
+    __atomic_store_n(&S.initial_missing, 4, __ATOMIC_SEQ_CST);
+    CHECK(snd_up(&sc) == 0);
+    CHECK(up_running());
+    struct sreq buffer = tx_post(4096);
+    CHECK(WAIT_COND(gs().pa_bytes_out == 4, 250));
+    /* Accepted native REQUEST packets with no credit must not keep this
+     * outstanding descriptor alive or prevent the guest's XRUN recovery. */
+    for (unsigned i = 0; i < 25 && gs().streams_live; ++i) {
+        (void)srv_request(0, 0);
+        sleep_ms(25);
+    }
+    CHECK(gs().streams_live == 0 && gs().io_timeouts == 1 && gs().pa_bytes_out == 4);
+    CHECK(tx_wait(&buffer, &status, &latency, 100) == 0 && status == VS_IOERR);
+    CHECK(c_stop() == VS_OK && c_release() == VS_OK);
+    snd_down();
+    check_baseline("no-progress-credit");
+
+    srv_reset();
+    __atomic_store_n(&kq_empty_hits, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&kq_empty_storm, 1, __ATOMIC_RELAXED);
+    CHECK(snd_up(&SC_DEFAULT) == 0);
+    CHECK(WAIT_COND(__atomic_load_n(&kq_empty_hits, __ATOMIC_RELAXED) >= 32, 500));
+    sleep_ms(75);
+    CHECK(__atomic_load_n(&kq_empty_hits, __ATOMIC_RELAXED) < 128);
+    __atomic_store_n(&kq_empty_storm, 0, __ATOMIC_RELAXED);
+    CHECK(up_running());
+    buffer = tx_post(4096);
+    CHECK(tx_wait(&buffer, &status, &latency, 3000) == 0 && status == VS_OK);
+    CHECK(c_stop() == VS_OK && c_release() == VS_OK);
+    snd_down();
+    check_baseline("no-progress-pump");
+}
+
 /* anything the server says wrong loses the stream; the device recovers */
 static void test_garbage(void)
 {

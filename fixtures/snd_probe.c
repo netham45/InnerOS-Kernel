@@ -1134,7 +1134,7 @@ static int sync_ptr(int fd, int publish_appl, unsigned long appl, unsigned avail
 static void mode_mmap_timed(int argc, char **argv)
 {
     u64 frames_total = 96000, t0, t_start_ms, t_drain;
-    unsigned period = 512, buffer = 8192, ahead = 8, a, tick = 0;
+    unsigned period = 512, buffer = 8192, ahead = 8, chunk = 0, a, tick = 0;
     int fd, e, state = 0, sync_err = 0;
     struct cfg c;
     unsigned long appl = 0, hw = 0, boundary;
@@ -1154,9 +1154,15 @@ static void mode_mmap_timed(int argc, char **argv)
             buffer = (unsigned)strtoul(argv[++a], NULL, 0);
         else if ((int)a + 1 < argc && !strcmp(argv[a], "--ahead"))
             ahead = (unsigned)strtoul(argv[++a], NULL, 0);
+        else if ((int)a + 1 < argc && !strcmp(argv[a], "--chunk-frames"))
+            chunk = (unsigned)strtoul(argv[++a], NULL, 0);
     }
     if (period == 0 || period > 4096 || buffer < 2 * period || ahead == 0)
         period = 512, buffer = 8192, ahead = 8;
+    if (chunk > 4096) {
+        chk(0, "chunk-size");
+        return;
+    }
     t0 = now_ms();
     hw_access = SNDRV_PCM_ACCESS_MMAP_INTERLEAVED;
     fd = open_dev(O_RDWR);
@@ -1175,6 +1181,8 @@ static void mode_mmap_timed(int argc, char **argv)
     chk(c.period_frames == period && c.buffer_frames == buffer, "geometry");
     period = c.period_frames;
     buffer = c.buffer_frames;
+    if (chunk == 0)
+        chunk = period;
     e = set_sw(fd, &c, buffer);                         /* no automatic start: the probe starts explicitly; stop_threshold = buffer_size, the ALSA default */
     JI("sw_params_errno", -e);
     chk(e == 0, "sw-params");
@@ -1222,7 +1230,7 @@ static void mode_mmap_timed(int argc, char **argv)
     clock_gettime(CLOCK_MONOTONIC, &ts);
     t_start_ns = (long long)ts.tv_sec * 1000000000ll + ts.tv_nsec;
     t_start_ms = now_ms();
-    period_ns = (long long)period * 1000000000ll / (long long)RATE;
+    period_ns = (long long)chunk * 1000000000ll / (long long)RATE;
     while (sync_err == 0 && (e == 0 || e == -EBADFD) && written < frames_total) {
         long long deadline = t_start_ns + (long long)(++tick) * period_ns, nowns;
         unsigned long avail_f;
@@ -1258,7 +1266,7 @@ static void mode_mmap_timed(int argc, char **argv)
         }
         if ((long)avail_f < min_avail)
             min_avail = (long)avail_f;
-        n = frames_total - written < period ? frames_total - written : period;
+        n = frames_total - written < chunk ? frames_total - written : chunk;
         if (avail_f < n) {                                            /* no room: the application would have waited */
             short_avail++;
             continue;
@@ -1314,6 +1322,7 @@ static void mode_mmap_timed(int argc, char **argv)
     JI("fail_state", failed_state);
     JI("min_avail_frames", min_avail == (1l << 30) ? -1 : min_avail);
     JI("max_late_us", max_late_us);
+    JI("periods_played_before_drain", hw / period);
     JI("write_ms", now_ms() - t_start_ms);
     chk(sync_err == 0, "sync-ptr");
     chk(xruns == 0, "no-xruns");

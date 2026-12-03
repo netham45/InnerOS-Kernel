@@ -16,6 +16,7 @@
                           image of scripts/core-wayland-ubuntu.py: `aplay` of a 2 s 997 Hz WAV through the virtio-snd card, `parec -d lkl.monitor` on FreeBSD:
                           bit-exact PCM; pulseaudio killed and restarted under a playing stream: aplay fails or recovers, core and guest stay up, a new aplay
                           works; PipeWire's default route is recorded, not gated.
+    core-snd.py real-reopen  Focused real PA MMAP reopen probe: alternate 480- and 512-frame periods above two buffer wraps; verify hw_ptr, TX and IRQ-driven progress.
     core-snd.py selfcheck no VM: every planned step name of every gate is asserted by the code and the other way round, the python tone oracle equals the C one.
 
 Every gate keeps its assertions in the ledger (artifacts/core-snd-<gate>.jsonl or --output; the runs are filed under artifacts/wayland-bridge/snd/ like the gpu
@@ -138,6 +139,7 @@ PLAN = {
         'real-control-pulseaudio-up', 'real-control-selftest', 'real-control-bit-exact', 'real-card-present', 'real-aplay-lists-card', 'real-aplay-ok', 'real-bit-exact', 'real-mmap-timed', 'real-mmap-timed-bit-exact',
         'real-copy-path', 'real-pulseaudio-killed', 'real-guest-alive-down', 'real-core-alive-down', 'real-pulseaudio-restarted', 'real-aplay-after-restart',
         'real-bit-exact-after-restart', 'real-pipewire-recorded', 'real-counters', 'end-core-alive']),
+    'real-reopen': dict(funcs=('real_reopen_gate',), steps=['real-mmap-reopen', 'real-mmap-reopen-tx', 'end-core-alive']),
 }
 
 
@@ -804,18 +806,25 @@ def real_hotplug(q, base_snd, fields):
         q.emit(dict(kind='diagnostic', step=f'hot{n}-snd-stats', snd=g, base=base_snd))
 
 
-def real_mmap_timed(q):
-    """The PipeWire-shaped MMAP writer of fixtures/snd_probe.c (mode mmap-timed: 512/8192, 8 periods (85 ms) ahead, one period per period of wall time: a null sink with 50 ms of latency pulls that much from the stream when it wakes up, so a shorter prefill underflows the server at START) in the Ubuntu guest, while the FreeBSD side
-    records the null sink's monitor: returns (the probe's JSON row, the capture's tone check).  The probe is built here (static, no alsa-lib) and copied to the guest."""
+def stage_mmap_probe(q):
+    """Build the static MMAP probe (no guest alsa-lib or package changes)."""
     work = Path(tempfile.mkdtemp(prefix='core-snd-probe-'))
     try:
         exe = work / 'snd_probe'
         built = subprocess.run(['cc', '-O2', '-static', '-Wall', '-o', str(exe), str(ROOT / 'fixtures/snd_probe.c')], capture_output=True, text=True)
         if built.returncode != 0:
-            return dict(ok=False, error='snd_probe build failed: ' + built.stderr[-600:]), dict(ok=False)
+            return built.stderr[-600:]
         q.gscp_to('scp-snd-probe', exe, '/tmp/snd_probe')
     finally:
         shutil.rmtree(work, ignore_errors=True)
+    return None
+
+
+def real_mmap_timed(q):
+    """Record the PipeWire-shaped MMAP writer against the FreeBSD null sink."""
+    error = stage_mmap_probe(q)
+    if error is not None:
+        return dict(ok=False, error=error), dict(ok=False)
     q.mgmt('capture-start-mmap-timed', pa_capture_start('cap-mmap-timed'))
     out = q.gssh('mmap-timed', 'chmod +x /tmp/snd_probe && /tmp/snd_probe mmap-timed; echo RC=$?', 120, required=False)
     q.mgmt('capture-stop-mmap-timed', pa_capture_stop('cap-mmap-timed'))
@@ -885,6 +894,28 @@ def real_gate(q):
     q.check('end-core-alive', q.core_alive('end-core-state'))
 
 
+def real_reopen_gate(q):
+    q.wait_ssh()
+    error = stage_mmap_probe(q)
+    if error is not None:
+        raise RuntimeError('snd_probe build failed: ' + error)
+    begin = q.snd('reopen-snd-before')
+    out = q.gssh('reopen-mmap', 'chmod +x /tmp/snd_probe; for i in 1 2 3 4; do '
+                 'sudo -n timeout 4s /tmp/snd_probe mmap-timed --period-frames 480 --buffer-frames 7680 --chunk-frames 512 --frames 38400 || exit; '
+                 'sudo -n timeout 4s /tmp/snd_probe mmap-timed --period-frames 512 --buffer-frames 8192 --frames 40960 || exit; '
+                 'done', 40, required=False)
+    rows = parse_rows(out, 'snd_probe')
+    q.check('real-mmap-reopen', len(rows) == 8 and all(r.get('ok') is True and r.get('xruns') == 0 and
+             r.get('period_frames') == (512 if i % 2 else 480) and
+             r.get('buffer_frames') == 16 * r['period_frames'] and
+             r.get('periods_played_before_drain', 0) > 32 for i, r in enumerate(rows)), rows or out)
+    end = q.snd('reopen-snd-after')
+    q.check('real-mmap-reopen-tx', end.get('tx_ok', 0) - begin.get('tx_ok', 0) == 8 * 80 and
+            end.get('tx_io_err') == begin.get('tx_io_err') and end.get('ctl_errors') == begin.get('ctl_errors'),
+            dict(before=begin, after=end))
+    q.check('end-core-alive', q.core_alive('end-core-state'))
+
+
 # ---- driver ---------------------------------------------------------------------------------------------------------------------------------------------
 
 def guarded(gate_fn, failure):
@@ -903,7 +934,7 @@ def guarded(gate_fn, failure):
     return run
 
 
-GATES = {'snd': snd_gate, 'hotplug': hotplug_gate, 'absent': absent_gate, 'real': real_gate}
+GATES = {'snd': snd_gate, 'hotplug': hotplug_gate, 'absent': absent_gate, 'real': real_gate, 'real-reopen': real_reopen_gate}
 
 
 def planned_steps():
@@ -985,7 +1016,7 @@ def guard(argv):
 
 def main():
     if len(sys.argv) < 2 or sys.argv[1] not in tuple(GATES) + ('selfcheck',):
-        sys.exit('usage: core-snd.py {snd|hotplug|absent|real|selfcheck} [harness options: --slot N --tier 11|11.0|14 --blob ... --output ...]')
+        sys.exit('usage: core-snd.py {snd|hotplug|absent|real|real-reopen|selfcheck} [harness options: --slot N --tier 11|11.0|14 --blob ... --output ...]')
     gate = sys.argv.pop(1)
     if gate == 'selfcheck':
         return selfcheck()
@@ -997,10 +1028,10 @@ def main():
             tier = options[n + 1]
         elif a.startswith('--tier='):
             tier = a.split('=', 1)[1]
-    if gate == 'real':
+    if gate in ('real', 'real-reopen'):
         if tier != '14':
             sys.exit('the real gate runs on tier 14 only (pkg pulseaudio 17 and the stock Ubuntu image are 14.4 inputs)')
-        return main_real(options)
+        return main_real(options, gate)
     common = _load_common()
     Snd = make_snd_class(common)
     if '--output' not in options:
@@ -1013,7 +1044,7 @@ def main():
     return q.execute(guarded(GATES[gate], common.Failure))
 
 
-def main_real(options):
+def main_real(options, gate):
     cls, wu, cb, k5, common = make_real_class()
     gate_args = sys.argv[1:]
 
@@ -1021,14 +1052,14 @@ def main_real(options):
         if flag not in gate_args and not any(item.startswith(flag + '=') for item in gate_args):
             sys.argv.extend([flag, str(value)])
     slot = k5.slot_of(gate_args)
-    default('--output', ROOT / 'artifacts/core-snd-real.jsonl')
+    default('--output', ROOT / f'artifacts/core-snd-{gate}.jsonl')
     default('--ram-mib', 1536)
     default('--cmdline', k5.KERNEL_CMDLINE)
     q = cls('bridge')
-    q.planned = list(PLAN['real']['steps'])
+    q.planned = list(PLAN[gate]['steps'])
     q.up_args = k5.up_args_for(slot)
     q.extra = dict(ssh_port=k5.ssh_port_for(slot), ready_timeout=int(os.environ.get('K5_READY_TIMEOUT', 600)))
-    return q.execute(guarded(real_gate, common.Failure))
+    return q.execute(guarded(GATES[gate], common.Failure))
 
 
 if __name__ == '__main__':
