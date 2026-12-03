@@ -42,6 +42,7 @@ static void usage(void)
     fprintf(stderr, "usage: lklctl {init|state|status|halt|reset|k0}\n"
         "       lklctl boot [--iso INSTALLER.iso] [--ram-mib N [--ram-min-mib M]] [--ncpus N] [--cmdline TEXT] [--init PATH] [--init-arg A]... [--init-env K=V]... [--mount-root [--early-mounts]] [--root-disk N] [--root-part N] [--root-opts DATA] [--root-fstype T] [--mount DISK:FSTYPE:/DIR[:ro,nosuid,nodev,noexec,mkdir,part=N]]... [--xmount \"FLAGS|SOURCE|FSTYPE|/PATH[|OPTIONS]\"]... [--newroot /DIR] [--disk-ro IMAGE] [--disk-rw IMAGE] [--netdev [--net-address A.B.C.D]] [--gpu DIR NAME [--gpu-contexts N] [--gpu-region-mib N] [--gpu-require-server] [--gpu-virgl] [--gpu-scanout WxH[@HZ] [--gpu-scanout-crc] [--gpu-display DIR NAME]]] [--snd DIR NAME [--snd-require-server]] [--no-oracle] [--perf] [--one-host-cpu[=N]] [--trace] [--alloc-audit] [--fastcall] [--fastfutex] [--fastident] [--lease-watchdog-ms N]\n"
         "       --disk-swap and --disk-grow flag the preceding disk; swap needs a writable dedicated disk, and grow needs a writable ext4 root disk.\n"
+        "       --disk-stripe-set SIZE/STRIPE@P0|...|PN appends one host-only stripe set to the preceding --disk-rw disk; P0 must match that disk for the first set.\n"
         "       --no-fastfutex disables the private futex-wake fast path on SMP cores.\n"
         "       lklctl spawn [--console] PATH [ARG ...]\n"
         "       lklctl wait [--nohang] PID\n"
@@ -77,6 +78,97 @@ static unsigned long long number(const char *text)
     value = strtoull(text, &end, 0);
     if (errno || *end) usage();
     return value;
+}
+
+static int append_stripe_set(struct lkl_boot_disk *disk, const char *spec)
+{
+    char *text = strdup(spec), *at, *slash, *end, *cursor;
+    struct lkl_boot_stripe_set *sets;
+    lkl_s32 *fds;
+    unsigned long long bytes, stripe, expected, count = 1;
+    unsigned base = disk->stripe_set_count;
+
+    if (!text)
+        return -ENOMEM;
+    at = strchr(text, '@');
+    slash = strchr(text, '/');
+    if (!at || !slash || slash > at || disk->flags & LKL_BOOT_F_DISK_RO)
+        goto invalid;
+    *at++ = *slash++ = '\0';
+    errno = 0;
+    bytes = strtoull(text, &end, 10);
+    if (errno || *end || !bytes || bytes > INT64_MAX - disk->size)
+        goto invalid;
+    errno = 0;
+    stripe = strtoull(slash, &end, 10);
+    if (errno || *end || (stripe != 65536 && stripe != 262144 && stripe != 1048576) ||
+        bytes % stripe)
+        goto invalid;
+    expected = (bytes - 1) / LKL_BOOT_STRIPE_MAX_PART_BYTES + 1;
+    if (expected < LKL_BOOT_STRIPE_MIN_PARTS)
+        expected = LKL_BOOT_STRIPE_MIN_PARTS;
+    for (const char *p = at; *p; p++)
+        count += *p == '|';
+    if (count != expected || bytes / stripe < count ||
+        ((bytes / stripe + count - 1) / count) * stripe > LKL_BOOT_STRIPE_MAX_PART_BYTES ||
+        base == UINT32_MAX)
+        goto invalid;
+    fds = malloc(count * sizeof(*fds));
+    if (!fds) {
+        free(text);
+        return -ENOMEM;
+    }
+    for (unsigned i = 0; i < count; i++)
+        fds[i] = -1;
+    sets = realloc((void *)disk->stripe_sets, (base + 1) * sizeof(*sets));
+    if (!sets) {
+        free(fds);
+        free(text);
+        return -ENOMEM;
+    }
+    disk->stripe_sets = sets;
+    sets[base] = (struct lkl_boot_stripe_set){
+        .size = bytes, .part_count = count, .stripe_bytes = stripe, .fds = fds,
+    };
+    disk->stripe_set_count++;
+    cursor = at;
+    for (unsigned i = 0; i < count; i++) {
+        char *next = strchr(cursor, '|');
+        struct stat st, previous;
+        const unsigned long long nstripes = bytes / stripe;
+        const off_t part_bytes = (off_t)((nstripes / count + (i < nstripes % count)) * stripe);
+        int fd;
+
+        if (next)
+            *next++ = '\0';
+        if (*cursor != '/' || (i + 1 < count ? next == NULL : next != NULL))
+            goto invalid;
+        fd = base == 0 && i == 0 ? disk->fd : open(cursor, O_RDWR);
+        if (fd < 0) {
+            perror(cursor);
+            goto invalid;
+        }
+        fds[i] = fd;
+        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size != part_bytes) {
+            fprintf(stderr, "striped file has wrong size: %s (expected %lld)\n",
+                    cursor, (long long)part_bytes);
+            goto invalid;
+        }
+        if (base == 0 && i == 0 && (stat(cursor, &previous) ||
+            previous.st_dev != st.st_dev || previous.st_ino != st.st_ino))
+            goto invalid;
+        cursor = next;
+    }
+    if (base == 0)
+        disk->size = bytes;
+    else
+        disk->size += bytes;
+    disk->flags |= LKL_BOOT_F_DISK_STRIPED;
+    free(text);
+    return 0;
+invalid:
+    free(text);
+    return -EINVAL;
 }
 
 static int control(unsigned int op, void *arg, const char *name)
@@ -278,6 +370,16 @@ static int boot(int argc, char **argv)
             continue;
         }
 #endif
+        if (!strcmp(option, "--disk-stripe-set")) {
+            if (!a.ndisks || n + 1 >= argc || (a.disks[a.ndisks - 1].flags & LKL_BOOT_F_DISK_RO))
+                usage();
+            int error = append_stripe_set(&a.disks[a.ndisks - 1], argv[++n]);
+            if (error) {
+                fprintf(stderr, "striped disk set invalid: %d\n", error);
+                goto out;
+            }
+            continue;
+        }
         if (++n >= argc) usage();
         if (!strcmp(option, "--ram-mib")) {
             unsigned long long mb = number(argv[n]);
@@ -452,7 +554,18 @@ static int boot(int argc, char **argv)
     status = control(LKL_CTL_BOOT, &a, "boot");
     if (!status) printf("{\"operation\":\"boot\",\"ram_bytes\":%llu,\"ndisks\":%u}\n", a.ram_bytes, a.ndisks);
 out:
-    for (i = 0; i < a.ndisks; i++) close(a.disks[i].fd);
+    for (i = 0; i < a.ndisks; i++) {
+        for (unsigned s = 0; s < a.disks[i].stripe_set_count; s++) {
+            const struct lkl_boot_stripe_set *set = &a.disks[i].stripe_sets[s];
+
+            for (unsigned p = 0; p < set->part_count; p++)
+                if (set->fds[p] >= 0 && set->fds[p] != a.disks[i].fd)
+                    close(set->fds[p]);
+            free((void *)set->fds);
+        }
+        free((void *)a.disks[i].stripe_sets);
+        close(a.disks[i].fd);
+    }
     free(initrd);
     return status;
 }

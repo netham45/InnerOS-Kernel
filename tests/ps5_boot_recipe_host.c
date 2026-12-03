@@ -8,6 +8,8 @@
 #include <unistd.h>
 
 static int ops[4], nops, boot_rc, bridge_rc, fds_open_at_boot;
+static int stripe_seen_fds[32];
+static unsigned stripe_seen_count;
 static struct lkl_ctl_boot_args boot_seen;
 static struct lkl_ctl_bridge_args bridge_seen;
 static char cmdline_seen[767], init_seen[32], boot_img_path_seen[300];
@@ -53,6 +55,15 @@ int ps5wl_core_ctl(unsigned op, void *args)
         strcpy(init_seen, boot_seen.init_path);
         for (unsigned i = 0; i < boot_seen.ndisks; i++)
             assert(fcntl(boot_seen.disks[i].fd, F_GETFD) >= 0);
+        stripe_seen_count = 0;
+        for (unsigned i = 0; i < boot_seen.ndisks; i++)
+            if (boot_seen.disks[i].flags & LKL_BOOT_F_DISK_STRIPED)
+                for (unsigned s = 0; s < boot_seen.disks[i].stripe_set_count; s++)
+                    for (unsigned p = 0; p < boot_seen.disks[i].stripe_sets[s].part_count; p++) {
+                        int fd = boot_seen.disks[i].stripe_sets[s].fds[p];
+                        assert(stripe_seen_count < 32 && fcntl(fd, F_GETFD) >= 0);
+                        stripe_seen_fds[stripe_seen_count++] = fd;
+                    }
         assert(fcntl(boot_seen.gpu_dirfd, F_GETFD) >= 0 && fcntl(boot_seen.snd_dirfd, F_GETFD) >= 0 && fcntl(boot_seen.gpu_wl_dirfd, F_GETFD) >= 0);
         if (expected_gpu_dir) {
             assert(same_directory(boot_seen.gpu_dirfd, expected_gpu_dir));
@@ -217,6 +228,55 @@ static void test_session_config(const char *dir, const char *img)
     for (unsigned i = 0; i < 3; i++) assert(unlink(images[i]) == 0);
 }
 
+static void test_striped_recipe(const char *dir)
+{
+    char cfg[300], paths[16][400];
+    char *absolute = realpath(dir, NULL);
+    FILE *f;
+
+    assert(absolute);
+    snprintf(cfg, sizeof(cfg), "%s/striped.cfg", dir);
+    for (unsigned i = 0; i < 16; i++) {
+        snprintf(paths[i], sizeof(paths[i]), "%s/stripe-%u.img", absolute, i);
+        int fd = open(paths[i], O_CREAT | O_EXCL | O_RDWR, 0600);
+        assert(fd >= 0 && ftruncate(fd, i < 8 ? 65536 : 262144) == 0);
+        close(fd);
+    }
+    f = fopen(cfg, "w");
+    assert(f);
+    assert(fputs("disk.0=524288/65536@", f) >= 0);
+    for (unsigned i = 0; i < 16; i++) {
+        if (i == 8)
+            assert(fputs("+2097152/262144@", f) >= 0);
+        else if (i)
+            assert(fputc('|', f) == '|');
+        assert(fputs(paths[i], f) >= 0);
+    }
+    assert(fputs(":grow:stripe1\n", f) >= 0 && fclose(f) == 0);
+    assert(setenv("PS5WL_SESSION_CONFIG", cfg, 1) == 0);
+    assert(setenv("PS5WL_SOCK_DIR", dir, 1) == 0);
+    assert(setenv("PS5WL_LKL_ROOT_IMG", "/nonexistent/legacy-override.img", 1) == 0);
+    nops = 0;
+    assert(ps5wl_session_boot_core(0) == 0 && nops == 2);
+    assert(stripe_seen_count == 16);
+    assert(boot_seen.disks[0].flags == (LKL_BOOT_F_DISK_GROW | LKL_BOOT_F_DISK_STRIPED));
+    assert(boot_seen.disks[0].size == 524288 + 2097152);
+    assert(boot_seen.disks[0].stripe_set_count == 2);
+    assert(boot_seen.disks[0].stripe_sets[0].stripe_bytes == 65536);
+    assert(boot_seen.disks[0].stripe_sets[1].stripe_bytes == 262144);
+    for (unsigned i = 0; i < stripe_seen_count; i++)
+        assert(fcntl(stripe_seen_fds[i], F_GETFD) < 0);
+    assert(truncate(paths[9], 65536) == 0);
+    nops = 0;
+    assert(ps5wl_session_boot_core(0) == -EINVAL && nops == 0);
+    assert(unsetenv("PS5WL_SESSION_CONFIG") == 0);
+    assert(unsetenv("PS5WL_LKL_ROOT_IMG") == 0);
+    assert(unlink(cfg) == 0);
+    for (unsigned i = 0; i < 16; i++)
+        assert(unlink(paths[i]) == 0);
+    free(absolute);
+}
+
 int main(void)
 {
     char dir[] = "build/ps5core-work/ps5bootXXXXXX";   /* scratch under the repo build tree (run from the repo root) */
@@ -369,6 +429,7 @@ int main(void)
     setenv("PS5WL_SOCK_DIR", "/nonexistent/dir", 1);
     assert(ps5wl_session_boot_core(0) == -ENOENT && nops == 0);
     test_session_config(dir, img);
+    test_striped_recipe(dir);
     rmdir(gpu_path);
     rmdir(snd_path);
     rmdir(wl_path);

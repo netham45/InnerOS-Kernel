@@ -726,7 +726,8 @@ static int boot_validate(void)
     for (i = 0; i < a->ndisks; i++) {
         const struct lkl_boot_disk *d = &a->disks[i];
 
-        if (d->flags & ~(LKL_BOOT_F_DISK_RO | LKL_BOOT_F_DISK_SWAP | LKL_BOOT_F_DISK_GROW))
+        if (d->flags & ~(LKL_BOOT_F_DISK_RO | LKL_BOOT_F_DISK_SWAP |
+                         LKL_BOOT_F_DISK_GROW | LKL_BOOT_F_DISK_STRIPED))
             return LKL_EINVAL;
         if (d->flags & LKL_BOOT_F_DISK_SWAP) {
             if ((d->flags & LKL_BOOT_F_DISK_GROW) || ((a->flags & LKL_BOOT_F_MOUNT_ROOT) && i == a->root_disk) ||
@@ -1072,6 +1073,66 @@ static int start_pid1(void *td, unsigned cf)
     return 0;
 }
 
+/* BOOT copies the disk array itself, but striped disks also contain pointers
+ * to caller-owned set and descriptor arrays. Never dereference those from
+ * kernel mode: on FreeBSD, even an otherwise valid user address may fault
+ * with supervisor protection rather than returning EFAULT. The block backend
+ * takes its own references to all descriptors before this function returns. */
+static int boot_add_file_disk(void *td, const struct lkl_boot_disk *disk,
+                              unsigned cf, lkl_u32 nqueues, int *id)
+{
+    struct lkl_boot_disk staged = *disk;
+    struct lkl_boot_stripe_set *sets = NULL;
+    lkl_s32 *fds = NULL;
+    lkl_u32 parts = 0;
+    int e;
+
+    if (!(disk->flags & LKL_BOOT_F_DISK_STRIPED))
+        return lkl_dev_blk_add_file(td, disk, nqueues, id);
+    /* Bound caller-controlled metadata before allocating or multiplying. */
+    if (!disk->stripe_sets || !disk->stripe_set_count ||
+        disk->stripe_set_count > (1u << 20) / sizeof(*sets))
+        return LKL_EINVAL;
+    sets = lkl_core_host_ops.mem_alloc((lki_ulong)disk->stripe_set_count * sizeof(*sets));
+    if (!sets)
+        return LKL_ENOMEM;
+    e = c_in_buf(cf, sets, disk->stripe_sets,
+                 (lki_ulong)disk->stripe_set_count * sizeof(*sets));
+    if (e)
+        goto out;
+    for (lkl_u32 s = 0; s < disk->stripe_set_count; s++) {
+        if (sets[s].part_count < LKL_BOOT_STRIPE_MIN_PARTS ||
+            sets[s].part_count > ((1u << 20) / sizeof(*fds)) - parts) {
+            e = LKL_EINVAL;
+            goto out;
+        }
+        parts += sets[s].part_count;
+    }
+    fds = lkl_core_host_ops.mem_alloc((lki_ulong)parts * sizeof(*fds));
+    if (!fds) {
+        e = LKL_ENOMEM;
+        goto out;
+    }
+    parts = 0;
+    for (lkl_u32 s = 0; s < disk->stripe_set_count; s++) {
+        const lkl_s32 *user_fds = sets[s].fds;
+        lkl_u32 count = sets[s].part_count;
+
+        e = c_in_buf(cf, fds + parts, user_fds, (lki_ulong)count * sizeof(*fds));
+        if (e)
+            goto out;
+        sets[s].fds = fds + parts;
+        parts += count;
+    }
+    staged.stripe_sets = sets;
+    e = lkl_dev_blk_add_file(td, &staged, nqueues, id);
+out:
+    if (fds)
+        lkl_core_host_ops.mem_free(fds);
+    lkl_core_host_ops.mem_free(sets);
+    return e;
+}
+
 static int boot_impl(void *td, void *arg, unsigned cf, int *step)
 {
     struct lkl_host_cfg cfg;
@@ -1245,7 +1306,7 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
         if (bargs.ncpus > 1)
             nqueues = bargs.ncpus;
 #endif
-        e = lkl_dev_blk_add_file(td, &bargs.disks[i], nqueues, &id);
+        e = boot_add_file_disk(td, &bargs.disks[i], cf, nqueues, &id);
         if (e && (bargs.disks[i].flags & LKL_BOOT_F_DISK_SWAP))
             e = lkl_core_swap_error(i, "open", (unsigned)e);
         if (e)

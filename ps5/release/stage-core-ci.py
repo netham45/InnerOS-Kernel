@@ -69,6 +69,7 @@ def stage(build, output):
     write_json(output / 'core.manifest.json', {
         'repo': os.environ['GITHUB_REPOSITORY'],
         'commit': provenance['source']['git_head'],
+        'features': ['disk_stripe_v1'],
         'files': [{'name': path.name, 'size': path.stat().st_size} for path in (blob, seal, archive)],
         'build_inputs': {
             'lkl_upstream': provenance['source']['lkl_upstream'],

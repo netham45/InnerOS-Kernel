@@ -16,11 +16,23 @@
 
 #define FILE_UIO_BYTES 128
 
+struct file_part {
+    void *fp;                    /* BOOT fget reference until installed */
+    int kfd;                     /* descriptor in the kproc table */
+};
+
+struct file_set {
+    u64 end;                     /* exclusive logical end, including earlier sets */
+    u32 first, parts;            /* range in file_ctx.part[] */
+    u32 stripe_bytes;            /* per-set unit, persisted in the recipe */
+};
+
 struct file_ctx {
-    void *fp;                   /* fget() reference until installed */
-    int   kfd;                  /* descriptor in the kproc table, -1 before install */
-    int   read_only;
-    u64   capacity;
+    int read_only;
+    u64 capacity;
+    u32 nsets, nparts;
+    struct file_set *sets;       /* one allocation with the context and parts */
+    struct file_part *part;
 #if DEV_BLK_PROFILE
     struct dev_blk_profile *profile;
 #endif
@@ -52,10 +64,32 @@ file_profile_bind(void *ctx, struct dev_blk_profile *profile)
 }
 #endif
 
+#if DEV_BLK_PROFILE
+/* Relaxed per-disk aggregates; no lock is held while a host I/O runs. */
+static void
+file_read_latency(struct dev_blk_read_latency *s, u64 cycles)
+{
+    u64 prev = __atomic_load_n(&s->max_cycles, __ATOMIC_RELAXED);
+
+    __atomic_fetch_add(&s->n, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&s->cycles, cycles, __ATOMIC_RELAXED);
+    while (prev < cycles && !__atomic_compare_exchange_n(&s->max_cycles, &prev, cycles,
+                                                           0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        ;
+    if (cycles >= 1599000ull)
+        __atomic_fetch_add(&s->over_1ms, 1, __ATOMIC_RELAXED);
+    if (cycles >= 15990000ull)
+        __atomic_fetch_add(&s->over_10ms, 1, __ATOMIC_RELAXED);
+    if (cycles >= 159900000ull)
+        __atomic_fetch_add(&s->over_100ms, 1, __ATOMIC_RELAXED);
+}
+#endif
+
 
 /* One transfer of `length` bytes at byte `offset`; returns 0 or a FreeBSD errno. */
 static int
-file_io(struct file_ctx *c, struct dev_blk_req *r, u64 length, u64 offset, int is_write)
+file_io(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length, u64 offset,
+        int is_write, int first_read)
 {
     unsigned long long uio_mem[FILE_UIO_BYTES / 8];
     struct dev_iovec scratch[DEV_VIRTIO_REQ_MAX_BUFS];
@@ -66,6 +100,9 @@ file_io(struct file_ctx *c, struct dev_blk_req *r, u64 length, u64 offset, int i
     lkl_s64 resid, before;
     u64 done = 0;
     int i, error;
+#if !DEV_BLK_PROFILE
+    (void)first_read;
+#endif
 
     dev_memset(uio_mem, 0, sizeof(uio_mem));
     if (!r->buf_owned) {
@@ -97,8 +134,20 @@ file_io(struct file_ctx *c, struct dev_blk_req *r, u64 length, u64 offset, int i
                 __atomic_fetch_add(bucket, 1, __ATOMIC_RELAXED);
             }
 #endif
+#if DEV_BLK_PROFILE
+            if (!is_write && first_read && done == 0 && c->profile != NULL) {
+                struct dev_blk_profile *p = c->profile;
+
+                file_read_latency(&p->read_queue, r->read_take_tsc - r->read_issue_tsc);
+                file_read_latency(&p->read_start, ft0 - r->read_issue_tsc);
+                __atomic_fetch_add(&p->read_writers_at_issue,
+                                   r->read_writers_at_issue != 0, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&p->read_writers_at_take,
+                                   r->read_writers_at_take != 0, __ATOMIC_RELAXED);
+            }
+#endif
             if (is_write) {
-                error = DK(kern_pwritev)(td, c->kfd, uio, (lkl_s64)(offset + done));
+                error = DK(kern_pwritev)(td, c->part[part].kfd, uio, (lkl_s64)(offset + done));
                 const lkl_u64 ft1 = lkl_ft_tsc();
 
                 LKL_FT_SPAN("blk.host_pwritev", ft0, ft1);
@@ -114,8 +163,14 @@ file_io(struct file_ctx *c, struct dev_blk_req *r, u64 length, u64 offset, int i
                         LKL_FT_SPAN("blk.host_pw1m", ft0, ft1);
                 }
             } else {
-                error = DK(kern_preadv)(td, c->kfd, uio, (lkl_s64)(offset + done));
-                LKL_FT_END("blk.host_preadv", ft0);
+                error = DK(kern_preadv)(td, c->part[part].kfd, uio, (lkl_s64)(offset + done));
+                const lkl_u64 ft1 = lkl_ft_tsc();
+
+                LKL_FT_SPAN("blk.host_preadv", ft0, ft1);
+#if DEV_BLK_PROFILE
+                if (c->profile != NULL)
+                    file_read_latency(&c->profile->host_read, ft1 - ft0);
+#endif
             }
         }
         resid = uio_get_i64(uio, k->uio_uio_resid);
@@ -138,6 +193,66 @@ file_io(struct file_ctx *c, struct dev_blk_req *r, u64 length, u64 offset, int i
     return 0;
 }
 
+/* A guest request may cross stripe or grow-set boundaries. Split at the
+ * persisted unit of each set without copying payloads or modifying the
+ * caller's iovecs; one disk queue still orders all the parts. */
+static int
+file_striped_io(struct file_ctx *c, struct dev_blk_req *r, u64 length, u64 offset, int is_write)
+{
+    struct dev_iovec scratch[DEV_BLK_MAX_SEGMENTS];
+    u64 done = 0, seg_off = 0;
+    u32 seg = 0, set = 0;
+
+    while (done < length) {
+        const u64 logical = offset + done;
+        u64 local, chunk, left;
+        u32 nvec = 0, part;
+        struct dev_blk_req piece;
+        int error;
+
+        while (logical >= c->sets[set].end)
+            set++;
+        local = logical - (set ? c->sets[set - 1].end : 0);
+        part = c->sets[set].first +
+               (u32)((local / c->sets[set].stripe_bytes) % c->sets[set].parts);
+        chunk = c->sets[set].stripe_bytes - local % c->sets[set].stripe_bytes;
+        if (chunk > length - done)
+            chunk = length - done;
+        left = chunk;
+        while (left != 0) {
+            u64 take;
+
+            if (seg >= (u32)r->count || nvec == DEV_BLK_MAX_SEGMENTS)
+                return DEV_B_EINVAL;
+            take = r->buf[seg].iov_len - seg_off;
+            if (take > left)
+                take = left;
+            if (take != 0) {
+                scratch[nvec].iov_base = (u8 *)r->buf[seg].iov_base + seg_off;
+                scratch[nvec++].iov_len = take;
+                left -= take;
+            }
+            seg_off += take;
+            if (seg_off == r->buf[seg].iov_len) {
+                seg++;
+                seg_off = 0;
+            }
+        }
+        piece = *r;
+        piece.buf = scratch;
+        piece.count = (int)nvec;
+        piece.buf_owned = 1;
+        error = file_io(c, &piece, part, chunk,
+                        (local / ((u64)c->sets[set].parts * c->sets[set].stripe_bytes)) *
+                            c->sets[set].stripe_bytes + local % c->sets[set].stripe_bytes,
+                        is_write, done == 0);
+        if (error != 0)
+            return error;
+        done += chunk;
+    }
+    return 0;
+}
+
 static int
 file_request(void *ctx, struct dev_blk_req *r)
 {
@@ -152,12 +267,19 @@ file_request(void *ctx, struct dev_blk_req *r)
     case DEV_BLK_TYPE_FLUSH:
     case DEV_BLK_TYPE_FLUSH_OUT:
         DEV_ATOMIC_ADD(&dev_stats.blk_flush_ops, 1);
-        do {
-            const lkl_u64 ft0 = lkl_ft_tsc();
+        error = 0;
+        for (u32 part = 0; part < c->nparts; part++) {
+            int one;
 
-            error = DK(kern_fsync)(dev_curthread(), c->kfd, 1);
-            LKL_FT_END("blk.host_fsync", ft0);
-        } while (error == DEV_B_EINTR || error == DEV_B_ERESTART);
+            do {
+                const lkl_u64 ft0 = lkl_ft_tsc();
+
+                one = DK(kern_fsync)(dev_curthread(), c->part[part].kfd, 1);
+                LKL_FT_END("blk.host_fsync", ft0);
+            } while (one == DEV_B_EINTR || one == DEV_B_ERESTART);
+            if (one != 0 && error == 0)
+                error = one;          /* flush every shard even if one fails */
+        }
         return error == 0 ? DEV_BLK_STATUS_OK : file_error_status(error);
     case DEV_BLK_TYPE_READ:
     case DEV_BLK_TYPE_WRITE:
@@ -195,7 +317,8 @@ file_request(void *ctx, struct dev_blk_req *r)
     }
     if (length == 0)
         return DEV_BLK_STATUS_OK;
-    error = file_io(c, r, length, offset, is_write);
+    error = c->nsets != 0 ? file_striped_io(c, r, length, offset, is_write) :
+                            file_io(c, r, 0, length, offset, is_write, 1);
     return error == 0 ? DEV_BLK_STATUS_OK : file_error_status(error);
 }
 
@@ -203,16 +326,25 @@ static int
 file_open(void *ctx)
 {
     struct file_ctx *c = ctx;
-    int kfd = -1, error;
 
-    /* Runs on an I/O worker (dev_blk.c open_req): curthread is a thread of the kproc "lkl", so the descriptor lands in
-     * ITS table and finstall()'s td == curthread invariant holds. */
-    error = DK(finstall)(dev_curthread(), c->fp, &kfd, 0, NULL);
-    if (error != 0)
-        return error;                   /* fp stays ours: release() drops it */
-    c->kfd = kfd;
-    (void)DK(fdrop)(c->fp, dev_curthread());
-    c->fp = NULL;
+    /* All descriptors must enter the kproc's table from one of its workers.
+     * On a partial open, close the already-installed descriptors here; the
+     * remaining fget references are dropped by release(). */
+    for (u32 i = 0; i < c->nparts; i++) {
+        int kfd = -1;
+        int error = DK(finstall)(dev_curthread(), c->part[i].fp, &kfd, 0, NULL);
+
+        if (error != 0) {
+            for (u32 j = 0; j < i; j++) {
+                (void)DK(kern_close)(dev_curthread(), c->part[j].kfd);
+                c->part[j].kfd = -1;
+            }
+            return error;
+        }
+        c->part[i].kfd = kfd;
+        (void)DK(fdrop)(c->part[i].fp, dev_curthread());
+        c->part[i].fp = NULL;
+    }
     return 0;
 }
 
@@ -221,12 +353,13 @@ file_close(void *ctx)
 {
     struct file_ctx *c = ctx;
 
-    if (c->kfd >= 0) {
-        /* kfd lives in the descriptor table of the kproc "lkl" (finstall above).  blk_shutdown runs this on an I/O worker
-         * (a thread of that process): closing from a controller thread would close ITS table's descriptor of the same
-         * number and leave the file referenced. */
-        (void)DK(kern_close)(dev_curthread(), c->kfd);
-        c->kfd = -1;
+    /* HALT invokes close on a kproc worker, never on the controller's FD
+     * table; file_open's partial failure has already closed its prefix. */
+    for (u32 i = 0; i < c->nparts; i++) {
+        if (c->part[i].kfd >= 0) {
+            (void)DK(kern_close)(dev_curthread(), c->part[i].kfd);
+            c->part[i].kfd = -1;
+        }
     }
 }
 
@@ -235,8 +368,9 @@ file_release(void *ctx)
 {
     struct file_ctx *c = ctx;
 
-    if (c->fp != NULL)
-        (void)DK(fdrop)(c->fp, dev_curthread());
+    for (u32 i = 0; i < c->nparts; i++)
+        if (c->part[i].fp != NULL)
+            (void)DK(fdrop)(c->part[i].fp, dev_curthread());
     dev_free(c);
 }
 
@@ -248,13 +382,49 @@ lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, lkl_u32 nq
     unsigned long long rights[4];
     struct dev_blk_backend be;
     struct file_ctx *c;
+    u32 nsets = 0, nparts = 1, first = 0;
+    u64 total = 0;
+    unsigned long alloc_bytes;
     int error;
 
     if (ki == NULL || disk == NULL || boot_td == NULL || disk->fd < 0)
         return LKL_EINVAL;
-    if (disk->size == 0 || (disk->size & 511) != 0 ||
-        (disk->flags & ~(LKL_BOOT_F_DISK_RO | LKL_BOOT_F_DISK_SWAP | LKL_BOOT_F_DISK_GROW)) != 0)
+    if (disk->size == 0 || (disk->size & 511) != 0 || disk->stripe_reserved != 0 ||
+        (disk->flags & ~(LKL_BOOT_F_DISK_RO | LKL_BOOT_F_DISK_SWAP |
+                         LKL_BOOT_F_DISK_GROW | LKL_BOOT_F_DISK_STRIPED)) != 0)
         return LKL_EINVAL;
+    if (disk->flags & LKL_BOOT_F_DISK_STRIPED) {
+        nsets = disk->stripe_set_count;
+        nparts = 0;
+        if (nsets == 0 || disk->stripe_sets == NULL)
+            return LKL_EINVAL;
+        for (u32 s = 0; s < nsets; s++) {
+            const struct lkl_boot_stripe_set *set = &disk->stripe_sets[s];
+            u64 stripes, expected;
+
+            if (set->size == 0 || (set->stripe_bytes != 65536 &&
+                                   set->stripe_bytes != 262144 && set->stripe_bytes != 1048576) ||
+                set->size % set->stripe_bytes != 0 || set->fds == NULL ||
+                set->part_count < LKL_BOOT_STRIPE_MIN_PARTS ||
+                set->size > (u64)0x7fffffffffffffffull - total)
+                return LKL_EINVAL;
+            stripes = set->size / set->stripe_bytes;
+            expected = (set->size - 1) / LKL_BOOT_STRIPE_MAX_PART_BYTES + 1;
+            if (expected < LKL_BOOT_STRIPE_MIN_PARTS)
+                expected = LKL_BOOT_STRIPE_MIN_PARTS;
+            if (expected != set->part_count || stripes < set->part_count ||
+                ((stripes + expected - 1) / expected) * set->stripe_bytes >
+                    LKL_BOOT_STRIPE_MAX_PART_BYTES ||
+                set->part_count > ~0u - nparts)
+                return LKL_EINVAL;
+            nparts += set->part_count;
+            total += set->size;
+        }
+        if (total != disk->size || disk->fd != disk->stripe_sets[0].fds[0])
+            return LKL_EINVAL;
+    } else if (disk->stripe_sets != NULL || disk->stripe_set_count != 0) {
+        return LKL_EINVAL;
+    }
     if (ki->kern_preadv == NULL || ki->kern_pwritev == NULL || ki->kern_fsync == NULL ||
         ki->kern_close == NULL || ki->fget == NULL || ki->finstall == NULL || ki->fdrop == NULL ||
         ki->cap_rights_init_ == NULL)
@@ -264,18 +434,42 @@ lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, lkl_u32 nq
         k->uio_uio_segflg == LKL_KABI_ABSENT || k->uio_uio_td == LKL_KABI_ABSENT ||
         k->sizeof_uio == 0 || k->sizeof_uio > FILE_UIO_BYTES)
         return LKL_EINVAL;
-    c = dev_alloc(sizeof(*c));
+    if ((u64)nsets * sizeof(*c->sets) + (u64)nparts * sizeof(*c->part) >
+        ~0ul - sizeof(*c))
+        return LKL_EINVAL;
+    alloc_bytes = sizeof(*c) + (unsigned long)nsets * sizeof(*c->sets) +
+                  (unsigned long)nparts * sizeof(*c->part);
+    c = dev_alloc(alloc_bytes);
     if (c == NULL)
         return LKL_ENOMEM;
-    c->kfd = -1;
+    dev_memset(c, 0, alloc_bytes);
+    c->nsets = nsets;
+    c->nparts = nparts;
+    c->sets = (struct file_set *)(c + 1);
+    c->part = (struct file_part *)(c->sets + nsets);
     c->read_only = (disk->flags & LKL_BOOT_F_DISK_RO) != 0;
     c->capacity = disk->size;
     (void)ki->cap_rights_init_(0, rights, 0ull);
-    error = ki->fget(boot_td, disk->fd, rights, &c->fp);
-    if (error != 0) {
-        c->fp = NULL;
-        dev_free(c);
-        return error;
+    for (u32 s = 0; s < (nsets ? nsets : 1); s++) {
+        const struct lkl_boot_stripe_set *set = nsets ? &disk->stripe_sets[s] : NULL;
+        u32 count = set ? set->part_count : 1;
+
+        if (set != NULL) {
+            total = s ? c->sets[s - 1].end : 0;
+            c->sets[s] = (struct file_set){ .end = total + set->size, .first = first,
+                                           .parts = count, .stripe_bytes = set->stripe_bytes };
+        }
+        for (u32 p = 0; p < count; p++) {
+            struct file_part *part = &c->part[first + p];
+            int fd = set ? set->fds[p] : disk->fd;
+
+            part->kfd = -1;
+            if (fd < 0 || (error = ki->fget(boot_td, fd, rights, &part->fp)) != 0) {
+                file_release(c);
+                return fd < 0 ? LKL_EINVAL : error;
+            }
+        }
+        first += count;
     }
     dev_memset(&be, 0, sizeof(be));
     be.capacity = disk->size;

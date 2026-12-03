@@ -111,6 +111,10 @@ struct session_config {
     struct {
         char *path;
         unsigned flags;
+        struct lkl_boot_stripe_set *sets;
+        char **parts;
+        lkl_s32 *fds;
+        unsigned set_count, part_count;
     } disk[LKL_BOOT_MAX_DISKS];
     struct lkl_boot_xmount xmount[LKL_BOOT_MAX_XMOUNTS];
     const char *opts, *fstype, *newroot, *sock_dir, *cmdline_extra;
@@ -120,7 +124,7 @@ struct session_config {
 };
 
 /* The app serializes BOOT; pointers into this file buffer live through it. */
-static char config_text[32768];
+static char config_text[131072];
 static struct session_config config;
 static char cmdline_buf[RECIPE_CMDLINE_MAX + 1];
 
@@ -145,6 +149,94 @@ static int config_uint(const char *v, unsigned max, unsigned *out)
     return 0;
 }
 
+static int config_stripe_sets(struct session_config *c, unsigned disk, char *value)
+{
+    unsigned nsets = 1, nparts = 1, index = 0;
+    struct lkl_boot_stripe_set *sets;
+    char **paths;
+    lkl_s32 *fds;
+    void *storage;
+    char *cursor = value;
+
+    for (const char *p = value; *p; p++) {
+        nsets += *p == '+';
+        nparts += *p == '|' || *p == '+';
+    }
+    storage = calloc(1, (size_t)nsets * sizeof(*sets) +
+                       (size_t)nparts * (sizeof(*paths) + sizeof(*fds)));
+    if (storage == NULL)
+        return -ENOMEM;
+    sets = storage;
+    paths = (char **)(sets + nsets);
+    fds = (lkl_s32 *)(paths + nparts);
+    for (unsigned i = 0; i < nparts; i++)
+        fds[i] = -1;
+    for (unsigned s = 0; s < nsets; s++) {
+        char *at = strchr(cursor, '@'), *end, *unit, *plus = strchr(cursor, '+');
+        unsigned first = index;
+        unsigned long long bytes, stripe, expected;
+        char separator = 0;
+
+        if (at == NULL || (plus && at > plus))
+            goto invalid;
+        *at++ = 0;
+        unit = strchr(cursor, '/');
+        if (unit == NULL)
+            goto invalid;
+        *unit++ = 0;
+        if (*cursor < '0' || *cursor > '9')
+            goto invalid;
+        errno = 0;
+        bytes = strtoull(cursor, &end, 10);
+        if (errno == ERANGE || *end || bytes == 0)
+            goto invalid;
+        errno = 0;
+        stripe = strtoull(unit, &end, 10);
+        if (errno == ERANGE || *end ||
+            (stripe != 65536 && stripe != 262144 && stripe != 1048576) ||
+            bytes % stripe)
+            goto invalid;
+        cursor = at;
+        for (;;) {
+            char *delimiter = strpbrk(cursor, "|+");
+
+            separator = delimiter ? *delimiter : 0;
+            if (delimiter)
+                *delimiter = 0;
+            if (*cursor != '/' || index == nparts)
+                goto invalid;
+            paths[index++] = cursor;
+            cursor = delimiter ? delimiter + 1 : NULL;
+            if (separator != '|')
+                break;
+        }
+        expected = (bytes - 1) / LKL_BOOT_STRIPE_MAX_PART_BYTES + 1;
+        if (expected < LKL_BOOT_STRIPE_MIN_PARTS)
+            expected = LKL_BOOT_STRIPE_MIN_PARTS;
+        if (index - first != expected || bytes / stripe < expected ||
+            ((bytes / stripe + expected - 1) / expected) *
+                stripe > LKL_BOOT_STRIPE_MAX_PART_BYTES ||
+            (s + 1 < nsets ? separator != '+' : separator != 0))
+            goto invalid;
+        sets[s] = (struct lkl_boot_stripe_set){
+            .size = bytes, .part_count = index - first, .stripe_bytes = (lkl_u32)stripe,
+            .fds = fds + first,
+        };
+    }
+    if (index != nparts)
+        goto invalid;
+    c->disk[disk].path = paths[0];
+    c->disk[disk].sets = sets;
+    c->disk[disk].parts = paths;
+    c->disk[disk].fds = fds;
+    c->disk[disk].set_count = nsets;
+    c->disk[disk].part_count = nparts;
+    return 0;
+invalid:
+    free(storage);
+    return -EINVAL;
+}
+
 static int config_disk(struct session_config *c, unsigned n, char *value)
 {
     char *suffix = strchr(value, ':');
@@ -159,12 +251,20 @@ static int config_disk(struct session_config *c, unsigned n, char *value)
         if (!strcmp(suffix, "ro")) flag = LKL_BOOT_F_DISK_RO;
         else if (!strcmp(suffix, "swap")) flag = LKL_BOOT_F_DISK_SWAP;
         else if (!strcmp(suffix, "grow")) flag = LKL_BOOT_F_DISK_GROW;
+        else if (!strcmp(suffix, "stripe1")) flag = LKL_BOOT_F_DISK_STRIPED;
         else return -EINVAL;
         if (flags & flag) return -EINVAL;
         flags |= flag;
         suffix = next;
     }
-    c->disk[n].path = value;
+    if ((flags & LKL_BOOT_F_DISK_STRIPED) != 0) {
+        int e = config_stripe_sets(c, n, value);
+
+        if (e)
+            return e;
+    } else {
+        c->disk[n].path = value;
+    }
     c->disk[n].flags = flags;
     if (n >= c->ndisks) c->ndisks = n + 1;
     return 0;
@@ -237,6 +337,8 @@ static int load_session_config(void)
 {
     const char *path = env_str("PS5WL_SESSION_CONFIG", NULL);
 
+    for (unsigned i = 0; i < LKL_BOOT_MAX_DISKS; i++)
+        free(config.disk[i].sets);
     memset(&config, 0, sizeof(config));
     config.gpu_mib = 4096;
     if (!path) return 0;
@@ -547,7 +649,8 @@ static int open_image(struct lkl_boot_disk *d, const char *img, unsigned flags, 
     int direct_used = 0;
     struct stat st;
     int disk = open(img, flags & LKL_BOOT_F_DISK_RO ? O_RDONLY : O_RDWR);
-    if (disk < 0 && !(flags & (LKL_BOOT_F_DISK_RO | LKL_BOOT_F_DISK_SWAP | LKL_BOOT_F_DISK_GROW))) {
+    if (disk < 0 && !(flags & (LKL_BOOT_F_DISK_RO | LKL_BOOT_F_DISK_SWAP |
+                              LKL_BOOT_F_DISK_GROW | LKL_BOOT_F_DISK_STRIPED))) {
         disk = open(img, O_RDONLY);
         flags |= LKL_BOOT_F_DISK_RO;
     }
@@ -680,10 +783,45 @@ int ps5wl_session_boot_core(unsigned donated_mib)
     boot_args.root_disk = config.root_disk;
     for (unsigned i = 0; i < boot_args.ndisks; i++) {
         const char *img = config.disk[i].path;
-        if (i == boot_args.root_disk)
-            img = env_str("PS5WL_LKL_ROOT_IMG", img ? img : "/data/lkl/root.img");
-        e = open_image(&boot_args.disks[i], img, config.disk[i].flags, i == boot_args.root_disk);
-        if (e) goto out;
+        if (config.disk[i].flags & LKL_BOOT_F_DISK_STRIPED) {
+            struct lkl_boot_disk *d = &boot_args.disks[i];
+
+            d->flags = config.disk[i].flags;
+            d->stripe_sets = config.disk[i].sets;
+            d->stripe_set_count = config.disk[i].set_count;
+            for (unsigned s = 0, base = 0; s < config.disk[i].set_count; s++) {
+                const struct lkl_boot_stripe_set *set = &config.disk[i].sets[s];
+                const lkl_u64 stripes = set->size / set->stripe_bytes;
+                const lkl_u64 per_file = stripes / set->part_count;
+                const unsigned extra = stripes % set->part_count;
+
+                for (unsigned p = 0; p < set->part_count; p++) {
+                    struct lkl_boot_disk part;
+                    const lkl_u64 expected = (per_file + (p < extra)) * set->stripe_bytes;
+
+                    e = open_image(&part, config.disk[i].parts[base + p],
+                                   d->flags, 0);
+                    if (e)
+                        goto out;
+                    if (part.size != expected) {
+                        close(part.fd);
+                        e = -EINVAL;
+                        goto out;
+                    }
+                    config.disk[i].fds[base + p] = part.fd;
+                }
+                base += set->part_count;
+                d->size += set->size;
+            }
+            d->fd = config.disk[i].fds[0];
+        } else {
+            if (i == boot_args.root_disk)
+                img = env_str("PS5WL_LKL_ROOT_IMG", img ? img : "/data/lkl/root.img");
+            e = open_image(&boot_args.disks[i], img, config.disk[i].flags,
+                           i == boot_args.root_disk);
+            if (e)
+                goto out;
+        }
         opened++;
     }
     if ((gpu_dir = open_dir(gpu_base, "")) < 0 ||
@@ -771,6 +909,14 @@ out:
     if (gpu_dir >= 0) close(gpu_dir);
     if (snd_dir >= 0) close(snd_dir);
     if (wl_dir >= 0) close(wl_dir);
-    while (opened) close(boot_args.disks[--opened].fd);
+    for (unsigned i = 0; i < boot_args.ndisks; i++)
+        for (unsigned p = 0; p < config.disk[i].part_count; p++)
+            if (config.disk[i].fds[p] >= 0)
+                close(config.disk[i].fds[p]);
+    while (opened) {
+        --opened;
+        if (!(config.disk[opened].flags & LKL_BOOT_F_DISK_STRIPED))
+            close(boot_args.disks[opened].fd);
+    }
     return e;
 }

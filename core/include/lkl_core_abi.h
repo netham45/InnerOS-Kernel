@@ -422,6 +422,10 @@ struct lkl_ctl_state_args {
 #define LKL_BOOT_F_DISK_RO     0x1u /* per disk */
 #define LKL_BOOT_F_DISK_SWAP   0x2u /* dedicated writable raw device; initialize and enable swap before PID 1 */
 #define LKL_BOOT_F_DISK_GROW   0x4u /* writable ext4 root only: grow the filesystem to the mounted device's capacity */
+#define LKL_BOOT_F_DISK_STRIPED 0x8u /* host-only, variable-size sets of 1 MiB-striped backing files */
+#define LKL_BOOT_STRIPE_BYTES (1u << 20)
+#define LKL_BOOT_STRIPE_MIN_PARTS 8u
+#define LKL_BOOT_STRIPE_MAX_PART_BYTES (8ull << 30)
 #define LKL_BOOT_ERR_SWAP        92 /* FreeBSD EPROTO: mandatory swap initialization failed (see core log for disk, step and original errno) */
 #define LKL_BOOT_MAX_MOUNTS    4
 #define LKL_BOOT_MAX_XMOUNTS   24    /* lkl_ctl_boot_args.xmounts entries (B14: ostree / SteamOS root assembly) */
@@ -500,6 +504,16 @@ struct lkl_boot_xmount {            /* run in order after `mounts`, before the r
     const char *options;            /* mount data string, NULL = none */
 };
 
+/* Caller-owned until BOOT returns. A set is a fixed-size logical extent
+ * striped round-robin over its parts, each file <= 8 GiB. New sets append
+ * without changing any previously assigned sector-to-file mapping. */
+struct lkl_boot_stripe_set {
+    lkl_u64 size;
+    lkl_u32 part_count;
+    lkl_u32 stripe_bytes;             /* 64 KiB, 256 KiB or 1 MiB, chosen per set */
+    const lkl_s32 *fds;                /* caller-space array of open descriptors */
+};
+
 struct lkl_boot_disk {
     lkl_s32 fd;                     /* open descriptor of the controller (fget at BOOT, then
                                        finstall'ed into the kproc "lkl" table; the controller's
@@ -508,6 +522,9 @@ struct lkl_boot_disk {
     lkl_u32 flags;                  /* LKL_BOOT_F_DISK_* */
     lkl_u64 size;                   /* capacity in bytes, REQUIRED nonzero multiple of 512
                                        (lklctl fstat()s the image; the core has no fstat import) */
+    const struct lkl_boot_stripe_set *stripe_sets; /* caller space; NULL for a single file */
+    lkl_u32 stripe_set_count;         /* zero for a single file */
+    lkl_u32 stripe_reserved;          /* must be zero */
 };
 #define LKL_BOOT_NETDEV_IPV4 1    /* lkl_ctl_boot_args.netdev_ipv4 exists */
 #define LKL_BOOT_SND_F_REQUIRE_SERVER 0x1u   /* BOOT fails when the PulseAudio server is absent (default: the connection is made at the first PCM prepare) */

@@ -232,10 +232,19 @@ struct dev_blk_queue_profile {
     u64 take_wt, take_wb, take_flush;
     u64 cap_writers, cap_shared, cap_bytes, barrier, overlap, read_first;
 };
+/* Timings are cycles of the PS5 1599 MHz TSC, sampled every 15 seconds.
+ * The first read host call records queue and issue-to-host wait separately. */
+struct dev_blk_read_latency {
+    u64 n, cycles, max_cycles;
+    u64 over_1ms, over_10ms, over_100ms;
+};
+
 struct dev_blk_profile {
     struct dev_blk_queue_profile queue;
     u64 host_calls, host_bytes;
     u64 host_le4k, host_le64k, host_le256k, host_gt256k;
+    struct dev_blk_read_latency read_queue, read_start, host_read;
+    u64 read_writers_at_issue, read_writers_at_take;
 };
 #else
 #define DEV_BLK_PROFILE 0
@@ -249,6 +258,10 @@ struct dev_blk_req {
     struct dev_iovec *buf;
     int count;
     int buf_owned;                       /* backend may consume/mutate these iovec entries */
+#if DEV_BLK_PROFILE
+    u64 read_issue_tsc, read_take_tsc;
+    u8 read_writers_at_issue, read_writers_at_take;
+#endif
 };
 
 struct dev_blk_backend {
