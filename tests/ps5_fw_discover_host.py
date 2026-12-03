@@ -170,6 +170,19 @@ class DiscoveryHost(unittest.TestCase):
         self.assertEqual(entries(cache_dir), files)
         self.assertEqual(list(cache_dir.glob('*.tmp.*')), [])
 
+    def test_bounded_address_space(self):
+        # The console does not overcommit: a parser that allocated by remaining
+        # input (~6.5 GiB for the registry) failed there as "invalid registry JSON".
+        import resource
+        cache_dir = self.root / 'bounded'
+        limit = lambda: resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30))
+        host = subprocess.run([str(x) for x in (self.exe, '--image', Path(CORPUS['path']).expanduser(),
+                               '--cache-dir', cache_dir, '--base', CORPUS['base'], '--firmware', CORPUS['firmware'],
+                               '--soc-id', CORPUS['soc_id'], '--text-end', CORPUS['text_end'])],
+                              cwd=ROOT, capture_output=True, text=True, timeout=300, preexec_fn=limit)
+        self.assertEqual(host.returncode, 0, host.stderr)
+        self.assertEqual(last_run(cache_dir)['state'], 'verified')
+
     def test_1360_reports_required_unresolved_id(self):
         image = Path(CORPUS_1360['path']).expanduser()
         self.assertTrue(image.exists(), image)
