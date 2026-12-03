@@ -83,6 +83,14 @@ def build_wire(table, entry):
     return result, valid
 
 
+def entries(cache_dir):
+    return sorted(p for p in Path(cache_dir).glob('*.json') if re.fullmatch('[0-9a-f]{64}', p.stem))
+
+
+def last_run(cache_dir):
+    return json.loads((Path(cache_dir) / 'last-run.json').read_text())
+
+
 class DiscoveryHost(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -117,7 +125,7 @@ class DiscoveryHost(unittest.TestCase):
                     '--base', CORPUS['base'], '--firmware', CORPUS['firmware'],
                     '--soc-id', CORPUS['soc_id'], '--text-end', CORPUS['text_end'], timeout=300)
         self.assertEqual(host.returncode, 0, host.stderr)
-        files = list(cache_dir.glob('*.json'))
+        files = entries(cache_dir)
         self.assertEqual(len(files), 1, host.stderr)
         cache = json.loads(files[0].read_text())
         output = self.root / 'resolved.json'
@@ -145,6 +153,22 @@ class DiscoveryHost(unittest.TestCase):
                 actual = int(actual, 16)
             self.assertEqual(actual, row['value'], row['id'])
         self.assertEqual(build_wire(self.table, files[0].read_bytes()), (0, 0))
+        run = last_run(cache_dir)
+        self.assertEqual((run['schema'], run['exit'], run['state'], run['key'], run['error']),
+                         (1, 0, 'verified', files[0].stem, None))
+        self.assertEqual(run['entry'], str(files[0]))
+        # A rerun on a verified entry leaves the entry untouched but rewrites last-run.json.
+        before = files[0].stat().st_mtime_ns, files[0].read_bytes()
+        again = call(self.exe, '--image', image, '--cache-dir', cache_dir,
+                     '--base', CORPUS['base'], '--firmware', CORPUS['firmware'],
+                     '--soc-id', CORPUS['soc_id'], '--text-end', CORPUS['text_end'], timeout=300)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual((files[0].stat().st_mtime_ns, files[0].read_bytes()), before)
+        rerun = last_run(cache_dir)
+        self.assertNotEqual(rerun['pid'], run['pid'])
+        self.assertEqual((rerun['exit'], rerun['state'], rerun['key']), (0, 'verified', files[0].stem))
+        self.assertEqual(entries(cache_dir), files)
+        self.assertEqual(list(cache_dir.glob('*.tmp.*')), [])
 
     def test_1360_reports_required_unresolved_id(self):
         image = Path(CORPUS_1360['path']).expanduser()
@@ -154,9 +178,25 @@ class DiscoveryHost(unittest.TestCase):
                     '--base', CORPUS_1360['base'], '--firmware', CORPUS_1360['firmware'],
                     '--soc-id', '0', '--text-end', CORPUS_1360['text_end'], timeout=300)
         self.assertEqual(host.returncode, 1, host.stderr)
-        cache = json.loads(next(cache_dir.glob('*.json')).read_text())
+        cache = json.loads(entries(cache_dir)[0].read_text())
         self.assertEqual(cache['state'], 'failed:discovery')
         self.assertIn('ps5.const.cpumode_pair_excluded', cache['report'])
+        run = last_run(cache_dir)
+        self.assertEqual((run['exit'], run['state'], run['key']), (1, 'failed:discovery', entries(cache_dir)[0].stem))
+        self.assertIn('failed:discovery', run['error'])
+
+    def test_early_failure_writes_last_run_without_entry(self):
+        image = self.root / 'no-build.bin'
+        image.write_bytes(bytes(32768))
+        cache_dir = self.root / 'early'
+        host = call(self.exe, '--image', image, '--cache-dir', cache_dir,
+                    '--base', CORPUS['base'], '--firmware', CORPUS['firmware'],
+                    '--soc-id', CORPUS['soc_id'], '--text-end', '0x2000', timeout=30)
+        self.assertEqual(host.returncode, 1, host.stderr)
+        self.assertEqual(entries(cache_dir), [])
+        run = last_run(cache_dir)
+        self.assertEqual((run['exit'], run['key'], run['entry'], run['state']), (1, None, None, None))
+        self.assertIn('no build string', run['error'])
 
     def test_unmatched_reference_stays_discovered_and_loader_refuses(self):
         references = self.root / 'nonmatching-references'
@@ -177,7 +217,7 @@ class DiscoveryHost(unittest.TestCase):
                     '--cache-dir', cache_dir, '--base', CORPUS['base'], '--firmware', CORPUS['firmware'],
                     '--soc-id', CORPUS['soc_id'], '--text-end', CORPUS['text_end'], timeout=300)
         self.assertEqual(host.returncode, 0, host.stderr)
-        entry = next(cache_dir.glob('*.json')).read_bytes()
+        entry = entries(cache_dir)[0].read_bytes()
         self.assertEqual(json.loads(entry)['state'], 'discovered')
         self.assertEqual(build_wire(self.table, entry)[0], -1)
 
@@ -205,13 +245,15 @@ class DiscoveryHost(unittest.TestCase):
                     '--base', CORPUS['base'], '--firmware', CORPUS['firmware'],
                     '--soc-id', CORPUS['soc_id'], '--text-end', CORPUS['text_end'], timeout=300)
         self.assertEqual(host.returncode, 1, host.stderr)
-        cache = json.loads(next(cache_dir.glob('*.json')).read_text())
+        cache = json.loads(entries(cache_dir)[0].read_text())
         self.assertTrue(cache['resolution']['go'])
         self.assertEqual(cache['state'], 'failed:verify:reference')
         self.assertEqual(cache['results'][0]['result'], 'fail')
         self.assertIn('ps5.func.thunk_sys_getpid_offset', cache['report'])
         self.assertEqual(cache['resolution']['ids']['ps5.func.thunk_sys_getpid_offset']['value'],
                          hex(int.from_bytes(alternate, 'little') - int(CORPUS['base'], 16)))
+        run = last_run(cache_dir)
+        self.assertEqual((run['exit'], run['state']), (1, 'failed:verify:reference'))
 
     def test_key_changes_with_image_and_recipe_digest(self):
         # Tiny image checks the executable's key path without repeating the
@@ -229,7 +271,7 @@ class DiscoveryHost(unittest.TestCase):
                           '--base', CORPUS['base'], '--firmware', CORPUS['firmware'],
                           '--soc-id', CORPUS['soc_id'], '--text-end', '0x2000', timeout=30)
             self.assertIn(result.returncode, (0, 1), result.stderr)
-            paths.append(next(target.glob('*.json')))
+            paths.append(entries(target)[0])
         self.assertNotEqual(paths[0].stem, paths[1].stem)
         recipes = self.root / 'altered-recipes'
         shutil.copytree(self.source / 'ps5/fw/recipes', recipes)
@@ -247,7 +289,7 @@ class DiscoveryHost(unittest.TestCase):
                       '--base', CORPUS['base'], '--firmware', CORPUS['firmware'],
                       '--soc-id', CORPUS['soc_id'], '--text-end', '0x2000', timeout=30)
         self.assertIn(result.returncode, (0, 1), result.stderr)
-        other = next(changed.glob('*.json'))
+        other = entries(changed)[0]
         self.assertNotEqual(paths[1].stem, other.stem)
         self.assertNotEqual(json.loads(paths[1].read_text())['identity']['recipes_sha256'],
                             json.loads(other.read_text())['identity']['recipes_sha256'])

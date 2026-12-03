@@ -234,3 +234,10 @@ every registry ID has a value; it then builds the §7 wire table from `values`. 
   reference; equal → `verified` (result entry recorded and synced), any difference → `failed:verify:reference` with the
   differing IDs. Firmware without a matching reference stays `discovered` until the verification suite (plan §7.3)
   runs. 13.60 currently ends `failed:discovery` (one unresolved ID, `ps5.const.cpumode_pair_excluded`, needs variant code).
+- **Run record and launcher handshake.** Every `discover.elf` run ends by atomically rewriting
+  `/data/inneros/core/fw/last-run.json`, even after failures that write no cache entry:
+  `{"schema":1,"finished_unix","pid","exit","key","entry","state","error"}`, with `key`/`entry`/`state` null when no entry
+  was reached. Cache entries are immutable per key, so a rerun on a `verified` or `failed:*` entry leaves the entry file
+  untouched. Loader status 71 means only "no verified cache entry for the live kernel"; the launcher runs `discover.elf`
+  on 71 and retries once. Other table failures are 72 (boot identity for the module locator unreadable), 73 (table not
+  retained after preallocation) and 74 (retained table missing/unreadable).

@@ -10,9 +10,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
-#ifdef DISCOVER_HOST
 #include <fcntl.h>
+#ifdef DISCOVER_HOST
 #include <sys/mman.h>
 #else
 #include <ps5/kernel.h>
@@ -26,6 +27,49 @@ extern const struct fw_recipe fw_recipes[];
 extern const size_t fw_recipe_count, fw_registry_size;
 extern const unsigned char fw_registry[];
 extern const char fw_recipe_digest[];
+
+/* <cache-dir>/last-run.json is rewritten atomically when every run ends,
+ * including failures that never reach a cache entry: the launcher's proof
+ * that discovery ran and what it concluded. */
+static char g_err[256], g_key[65], g_entry[1024], g_state[80];
+static const char *g_out;
+#define FAIL(...) (snprintf(g_err,sizeof(g_err),__VA_ARGS__),fprintf(stderr,"%s\n",g_err))
+static void note_entry(const char *key,const char *path,const char *state){
+    snprintf(g_key,sizeof(g_key),"%s",key);snprintf(g_entry,sizeof(g_entry),"%s",path);
+    snprintf(g_state,sizeof(g_state),"%s",state?state:"");
+}
+static size_t json_string(char *out,size_t cap,const char *s){
+    size_t n=0;
+    if(!*s){if(cap>4)memcpy(out,"null",5);return 4;}
+    if(n+1<cap)out[n]='"';n++;
+    for(;*s;s++){unsigned char c=(unsigned char)*s;
+        if(c=='"'||c=='\\'){if(n+2<cap){out[n]='\\';out[n+1]=(char)c;}n+=2;}
+        else if(c<32){if(n+6<cap)snprintf(out+n,7,"\\u%04x",c);n+=6;}
+        else{if(n+1<cap)out[n]=(char)c;n++;}}
+    if(n+1<cap)out[n]='"';n++;
+    if(n<cap)out[n]=0;return n;
+}
+static void last_run(const char *dir,int rc){
+    if(!dir)return;
+    if(rc&&!g_err[0]){
+        if(g_state[0])snprintf(g_err,sizeof(g_err),"cache entry state %s; see the entry's report",g_state);
+        else snprintf(g_err,sizeof(g_err),"discovery failed (exit %d)",rc);
+    }
+    char key[160],entry[2200],state[200],err[1600],body[4400],path[1100],tmp[1200];
+    if(json_string(key,sizeof(key),g_key)>=sizeof(key)||json_string(entry,sizeof(entry),g_entry)>=sizeof(entry)||
+       json_string(state,sizeof(state),g_state)>=sizeof(state)||json_string(err,sizeof(err),g_err)>=sizeof(err))return;
+    int n=snprintf(body,sizeof(body),
+        "{\"schema\":1,\"finished_unix\":%lld,\"pid\":%ld,\"exit\":%d,\"key\":%s,\"entry\":%s,\"state\":%s,\"error\":%s}\n",
+        (long long)time(NULL),(long)getpid(),rc,key,entry,state,err);
+    if(n<0||(size_t)n>=sizeof(body)||snprintf(path,sizeof(path),"%s/last-run.json",dir)>=(int)sizeof(path)||
+       snprintf(tmp,sizeof(tmp),"%s.tmp.XXXXXX",path)>=(int)sizeof(tmp))return;
+    mkdir(dir,0755);
+    int fd=mkstemp(tmp);if(fd<0)return;
+    int ok=write(fd,body,(size_t)n)==n&&!fsync(fd);
+    if(close(fd))ok=0;
+    if(ok&&!rename(tmp,path)){int d=open(dir,O_RDONLY|O_DIRECTORY);if(d>=0){fsync(d);close(d);}}
+    else unlink(tmp);
+}
 
 /* Bootstrap follows the SDK proc/vmspace offsets; pm_pml4 and pm_cr3 at
  * pmap+0x20/+0x28 are a bootstrap assumption, not silently a firmware ID.
@@ -131,38 +175,39 @@ static int bootstrap_failure(uint32_t fw,uint32_t soc,const char *why){
     if(snprintf(path,sizeof(path),"/data/inneros/core/fw/%s.json",key)>=(int)sizeof(path)||directory(path))return -1;
     fwcache *cache=fwcache_open(path,key,identity,"{}","[]");if(!cache)return -1;
     int rc=!strcmp(fwcache_state(cache),"discovering")?fwcache_discovered(cache,0,why):0;
+    note_entry(key,path,fwcache_state(cache));
     fwcache_close(cache);return rc;
 }
 #endif
 static int resolve(unsigned char *img,const unsigned char *pages,size_t size,size_t text,uint64_t base,
                    uint32_t fw,uint32_t soc,const char *out,const char *bootstrap){
     char text_hash[65],image_hash[65],key[65],build[160];
-    if(!build_string(img,size,build)){fprintf(stderr,"no build string from kernel image\n");return 1;}
+    if(!build_string(img,size,build)){FAIL("no build string from kernel image");return 1;}
     sanitize_build(build);
     fwscan_sha256(img,size,image_hash);
     fwscan *scan=fwscan_init(img,size,base,text,text);
-    if(!scan){fprintf(stderr,"invalid image envelope\n");return 1;}
+    if(!scan){FAIL("invalid image envelope");return 1;}
     if((pages&&fwscan_pages(scan,pages,(size+PAGE-1)/PAGE,PAGE))||fwscan_env(scan,"firmware",fw)||
-       fwscan_env(scan,"soc_id",soc)){fprintf(stderr,"scanner setup: %s\n",fwscan_error(scan));fwscan_free(scan);return 1;}
+       fwscan_env(scan,"soc_id",soc)){FAIL("scanner setup: %s",fwscan_error(scan));fwscan_free(scan);return 1;}
     for(size_t i=0;i<fw_recipe_count;i++)if(fwscan_load(scan,(const char *)fw_recipes[i].json,fw_recipes[i].size)){
-        fprintf(stderr,"recipe %s: %s\n",fw_recipes[i].name,fwscan_error(scan));fwscan_free(scan);return 1;}
+        FAIL("recipe %s: %s",fw_recipes[i].name,fwscan_error(scan));fwscan_free(scan);return 1;}
     if(fwscan_registry(scan,(const char *)fw_registry,fw_registry_size)||fwscan_resolve(scan)){
-        fprintf(stderr,"scan: %s\n",fwscan_error(scan));fwscan_free(scan);return 1;}
+        FAIL("scan: %s",fwscan_error(scan));fwscan_free(scan);return 1;}
     char *report=fwscan_emit(scan,image_hash);fwscan_free(scan);
-    if(!report)return 1;
+    if(!report){FAIL("resolution report allocation failed");return 1;}
     int pmap_ok=expected_offset(report,"ps5.off.pmap.pm_pml4",0x20)&&
                 expected_offset(report,"ps5.off.pmap.pm_cr3",0x28);
     masked_text_digest(img,text,size,base,text_hash);
-    if(!text_hash[0]){free(report);return 1;}
+    if(!text_hash[0]){FAIL("masked text digest allocation failed");free(report);return 1;}
     char material[640];int n=snprintf(material,sizeof(material),
         "{\"firmware\":\"0x%08x\",\"soc_id\":\"0x%08x\",\"build\":\"%s\",\"masked_text_sha256\":\"%s\",\"recipes_sha256\":\"%s\",\"id_set_sha256\":\"%s\",\"kimports_version\":%u,\"kabi_version\":%u,\"table_schema\":1}",
         fw,soc,build,text_hash,fw_recipe_digest,PS5_FW_ID_SET_SHA256,LKL_KIMPORTS_VERSION,LKL_KABI_VERSION);
-    if(n<0||(size_t)n>=sizeof(material)){free(report);return 1;}
+    if(n<0||(size_t)n>=sizeof(material)){FAIL("cache identity too long");free(report);return 1;}
     fwscan_sha256((const unsigned char *)material,(size_t)n,key);
     char path[1024];if(snprintf(path,sizeof(path),"%s/%s.json",out,key)>=(int)sizeof(path)||directory(path)){
-        fprintf(stderr,"cannot make cache directory\n");free(report);return 1;}
+        FAIL("cannot make cache directory %s",out);free(report);return 1;}
     fwcache *cache=fwcache_open(path,key,material,"{}","[]");
-    if(!cache){fprintf(stderr,"cannot open cache entry %s\n",path);free(report);return 1;}
+    if(!cache){FAIL("cannot open cache entry %s (unreadable, malformed or identity changed)",path);free(report);return 1;}
     int go=strstr(report,"\"go\":true")!=NULL&&pmap_ok;
     const struct fw_reference *reference=NULL;
     for(size_t i=0;i<fw_reference_count;i++){
@@ -173,6 +218,7 @@ static int resolve(unsigned char *img,const unsigned char *pages,size_t size,siz
     const char *state=fwcache_state(cache);
     if(strcmp(state,"discovering")&&strcmp(state,"discovered")){
         int ready=!strcmp(state,"verified");
+        note_entry(key,path,state);
         printf("%s\n",path);fwcache_close(cache);free(report);return ready?0:1;
     }
     int rc=0;
@@ -201,9 +247,11 @@ static int resolve(unsigned char *img,const unsigned char *pages,size_t size,siz
             free(detail);
         }
     }
+    note_entry(key,path,fwcache_state(cache));
+    if(rc<0)FAIL("cache entry write failed");
     printf("%s\n",path);fwcache_close(cache);free(report);return rc?1:!go;
 }
-int main(int argc,char **argv){
+static int run(int argc,char **argv){
 #ifdef DISCOVER_HOST
     const char *path=NULL,*out=NULL,*sidecar=NULL;uint64_t base=0,fw=0,soc=0,text=0;
     for(int i=1;i+1<argc;i+=2){const char *k=argv[i],*v=argv[i+1];uint64_t *slot=NULL;
@@ -213,6 +261,7 @@ int main(int argc,char **argv){
         else if(!strcmp(k,"--soc-id"))slot=&soc;else if(!strcmp(k,"--text-end"))slot=&text;else return 2;
         if(slot){char *end;*slot=strtoull(v,&end,0);if(!v[0]||*end)return 2;}}
     if(!path||!out||!base||!fw||!text||argc%2==0)return 2;
+    g_out=out;
     int fd=open(path,O_RDONLY);if(fd<0){perror(path);return 1;}struct stat st;
     if(fstat(fd,&st)||st.st_size<=0||(uint64_t)st.st_size>LIMIT||text>(uint64_t)st.st_size){close(fd);return 1;}
     size_t size=(size_t)st.st_size;unsigned char *mem=mmap(NULL,size,PROT_READ|PROT_WRITE,MAP_PRIVATE,fd,0);close(fd);
@@ -229,14 +278,20 @@ int main(int argc,char **argv){
     free(pages);munmap(mem,size);return rc;
 #else
     (void)argc;(void)argv;uint32_t fw=kernel_get_fw_version(),soc=(uint32_t)sceKernelGetMainSocId();
+    g_out="/data/inneros/core/fw";
     uint64_t base=(uint64_t)KERNEL_ADDRESS_TEXT_BASE;unsigned char *mem=NULL,*pages=NULL;
     size_t size=0,text=0;char bootstrap[256];
     if(!snapshot(base,&mem,&pages,&size,&text,bootstrap,sizeof(bootstrap))){
         int logged=bootstrap_failure(fw,soc,bootstrap);
-        fprintf(stderr,"discovery: %s (report %s)\n",bootstrap,logged?"write failed":"fsynced");
+        FAIL("discovery: %s (report %s)",bootstrap,logged?"write failed":"fsynced");
         return 1;
     }
     int rc=resolve(mem,pages,size,text,base,fw,soc,"/data/inneros/core/fw",bootstrap);
     free(mem);free(pages);return rc;
 #endif
+}
+int main(int argc,char **argv){
+    int rc=run(argc,argv);
+    last_run(g_out,rc);
+    return rc;
 }
