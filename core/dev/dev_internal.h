@@ -238,7 +238,34 @@ struct dev_blk_queue_profile {
 struct dev_blk_read_latency {
     u64 n, cycles, max_cycles;
     u64 over_1ms, over_10ms, over_100ms;
+    /* Lifetime histogram is never reset by the sampler: lost console lines
+     * cannot erase a burst. Buckets are powers of two microseconds. */
+    u64 lifetime_n, lifetime_us[32];
+
 };
+static inline void
+dev_blk_latency_record(struct dev_blk_read_latency *s, u64 cycles)
+{
+    u64 us = (cycles + 1598u) / 1599u;
+    u32 bucket = us > 1 ? 64u - (u32)__builtin_clzll(us - 1) : 0;
+    u64 prev = __atomic_load_n(&s->max_cycles, __ATOMIC_RELAXED);
+
+    if (bucket > 31)
+        bucket = 31;
+    __atomic_fetch_add(&s->n, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&s->cycles, cycles, __ATOMIC_RELAXED);
+    while (prev < cycles && !__atomic_compare_exchange_n(&s->max_cycles, &prev, cycles,
+                                                           0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        ;
+    if (cycles >= 1599000ull)
+        __atomic_fetch_add(&s->over_1ms, 1, __ATOMIC_RELAXED);
+    if (cycles >= 15990000ull)
+        __atomic_fetch_add(&s->over_10ms, 1, __ATOMIC_RELAXED);
+    if (cycles >= 159900000ull)
+        __atomic_fetch_add(&s->over_100ms, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&s->lifetime_us[bucket], 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&s->lifetime_n, 1, __ATOMIC_RELAXED);
+}
 struct dev_blk_part_write {
     u64 calls, bytes, cycles, max_cycles;
 };
@@ -249,7 +276,9 @@ struct dev_blk_profile {
     u64 host_calls, host_bytes;
     u64 host_le4k, host_le64k, host_le256k, host_gt256k;
     struct dev_blk_read_latency read_queue, read_start, host_read;
+    struct dev_blk_read_latency write_queue, host_write;
     u64 read_writers_at_issue, read_writers_at_take;
+    u64 swap_cache_full_reads, swap_cache_partial_reads;
 };
 #else
 #define DEV_BLK_PROFILE 0
@@ -273,6 +302,7 @@ struct dev_blk_backend {
     u64 capacity;                       /* bytes */
     int read_only;
     int write_through;                 /* do not acknowledge a write before the host I/O completes */
+    int swap;                          /* volatile swap writes may use the bounded early-ack cache */
     /* Optional file-backed stripe geometry. Called only under the block
      * queue lock; returns the part containing offset and its remaining bytes
      * before the next host-file boundary. Zero for unstriped backends. */
@@ -302,6 +332,7 @@ struct dev_blk_backend {
 #define DEV_BLK_MAX_STRIPE_WORKERS 129u /* admitted writes cap at 128; one short-read lane */
 #define DEV_BLK_QUEUE_DEPTH 1024              /* ring entries; each indirect request uses one */
 #define DEV_BLK_WB_JOBS 128                    /* cached writes retained after their ring entries have been returned */
+#define DEV_BLK_SWAP_WB_JOBS 512              /* swap-only bound; root keeps the original 128 */
 #define DEV_BLK_WB_MAXREQ 65536u               /* the biggest write that is cached; bigger ones go through */
 #define DEV_BLK_BATCH_BYTES (4u << 20)         /* maximum gathered host write, using up to DEV_BLK_MAX_SEGMENTS vectors */
 

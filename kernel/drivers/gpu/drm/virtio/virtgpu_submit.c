@@ -470,6 +470,7 @@ static int virtio_gpu_lock_buflist(struct virtio_gpu_submit *submit)
 	return 0;
 }
 
+
 int virtio_gpu_execbuffer_ioctl(struct drm_device *dev, void *data,
 				struct drm_file *file)
 {

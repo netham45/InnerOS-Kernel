@@ -91,26 +91,6 @@ file_parts_line(void *ctx, u32 disk_unit)
 }
 #endif
 
-#if DEV_BLK_PROFILE
-/* Relaxed per-disk aggregates; no lock is held while a host I/O runs. */
-static void
-file_read_latency(struct dev_blk_read_latency *s, u64 cycles)
-{
-    u64 prev = __atomic_load_n(&s->max_cycles, __ATOMIC_RELAXED);
-
-    __atomic_fetch_add(&s->n, 1, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&s->cycles, cycles, __ATOMIC_RELAXED);
-    while (prev < cycles && !__atomic_compare_exchange_n(&s->max_cycles, &prev, cycles,
-                                                           0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
-        ;
-    if (cycles >= 1599000ull)
-        __atomic_fetch_add(&s->over_1ms, 1, __ATOMIC_RELAXED);
-    if (cycles >= 15990000ull)
-        __atomic_fetch_add(&s->over_10ms, 1, __ATOMIC_RELAXED);
-    if (cycles >= 159900000ull)
-        __atomic_fetch_add(&s->over_100ms, 1, __ATOMIC_RELAXED);
-}
-#endif
 
 
 /* One transfer of `length` bytes at byte `offset`; returns 0 or a FreeBSD errno. */
@@ -165,8 +145,7 @@ file_io(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length, u64 off
             if (!is_write && first_read && done == 0 && c->profile != NULL) {
                 struct dev_blk_profile *p = c->profile;
 
-                file_read_latency(&p->read_queue, r->read_take_tsc - r->read_issue_tsc);
-                file_read_latency(&p->read_start, ft0 - r->read_issue_tsc);
+                dev_blk_latency_record(&p->read_start, ft0 - r->read_issue_tsc);
                 __atomic_fetch_add(&p->read_writers_at_issue,
                                    r->read_writers_at_issue != 0, __ATOMIC_RELAXED);
                 __atomic_fetch_add(&p->read_writers_at_take,
@@ -189,6 +168,8 @@ file_io(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length, u64 off
                            !__atomic_compare_exchange_n(&p->max_cycles, &prev, cycles, 1,
                                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED))
                         ;
+                    if (c->profile != NULL)
+                        dev_blk_latency_record(&c->profile->host_write, cycles);
                 }
 #endif
 
@@ -211,7 +192,7 @@ file_io(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length, u64 off
                 LKL_FT_SPAN("blk.host_preadv", ft0, ft1);
 #if DEV_BLK_PROFILE
                 if (c->profile != NULL)
-                    file_read_latency(&c->profile->host_read, ft1 - ft0);
+                    dev_blk_latency_record(&c->profile->host_read, ft1 - ft0);
 #endif
             }
         }
@@ -536,7 +517,8 @@ lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, lkl_u32 nq
     dev_memset(&be, 0, sizeof(be));
     be.capacity = disk->size;
     be.read_only = c->read_only;
-    be.write_through = (disk->flags & LKL_BOOT_F_DISK_SWAP) != 0;
+    be.swap = (disk->flags & LKL_BOOT_F_DISK_SWAP) != 0;
+    be.write_through = 0;             /* no durability requirement for swap; early ACK only with a bounded ring */
     be.stripe_parts = nsets ? nparts : 0;
     be.part_at = nsets ? file_part_at : NULL;
     be.request = file_request;
