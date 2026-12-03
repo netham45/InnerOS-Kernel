@@ -28,7 +28,11 @@ static int hex4(Doc *d,unsigned *v) {
 }
 static char *jstring(Doc *d) {
     if(d->p>=d->end || *d->p++!='"')return NULL;
-    char *s=malloc((size_t)(d->end-d->p)+1), *w=s;
+    /* Size by the raw span to the closing quote: a decoded string is never
+     * longer than its escaped form. Never allocate by remaining input; that is
+     * quadratic over a document and fails on consoles without overcommit. */
+    const char *q=d->p;while(q<d->end&&*q!='"'){if(*q=='\\'&&q+1<d->end)q++;q++;}
+    char *s=malloc((size_t)(q-d->p)+1), *w=s;
     if(!s){d->bad=1;return NULL;}
     while(d->p<d->end) {
         unsigned char c=(unsigned char)*d->p++;
