@@ -126,6 +126,41 @@ static bool quartet_claim(struct lkl_quartet_serial *serial,
 	return ok;
 }
 
+static atomic_long_t lkl_quartet_async_eagain;
+static atomic_long_t lkl_quartet_async_locked;
+static atomic_long_t lkl_quartet_async_writeback;
+static atomic_long_t lkl_quartet_async_pte_changed;
+static atomic_long_t lkl_quartet_async_lru_busy;
+static atomic_long_t lkl_quartet_async_migrate_left;
+static atomic_long_t lkl_quartet_migrate_last_ref;
+static atomic_long_t lkl_quartet_migrate_last_expected;
+static atomic_long_t lkl_quartet_migrate_last_dirty;
+static atomic_long_t lkl_quartet_migrate_last_private;
+static atomic_long_t lkl_quartet_migrate_last_callback;
+static atomic_long_t lkl_quartet_async_lru_drain_all;
+static atomic_long_t lkl_quartet_async_wait_locked;
+static atomic_long_t lkl_quartet_async_wait_writeback;
+
+void lkl_quartet_note_lru_drain(void)
+{
+	atomic_long_inc(&lkl_quartet_async_lru_drain_all);
+}
+
+void lkl_quartet_note_folio_wait(bool writeback)
+{
+	atomic_long_inc(writeback ? &lkl_quartet_async_wait_writeback :
+			&lkl_quartet_async_wait_locked);
+}
+
+static void lkl_quartet_wait_on_folio(struct folio *folio, bool writeback)
+{
+	if (current->thread.quartet_wait_folio)
+		return;
+	folio_get(folio);
+	current->thread.quartet_wait_folio = folio;
+	current->thread.quartet_wait_writeback = writeback;
+}
+
 void lkl_quartet_trace_show(struct seq_file *m)
 {
 	struct lkl_quartet_trace oldest = {};
@@ -156,9 +191,22 @@ void lkl_quartet_trace_show(struct seq_file *m)
 		seq_printf(m, "qstage_active stage=%s pid=%d mm=%llu va=%lx age_tsc=%llu locked=%u\n",
 			   lkl_quartet_stage_names[oldest.stage], oldest.pid, oldest.mm_id,
 			   oldest.base, lkl_cpu_acct_tsc() - oldest.entered, oldest.locked);
+	seq_printf(m, "qrehome_async locked=%ld writeback=%ld pte_changed=%ld lru_busy=%ld migrate_left=%ld last_ref=%ld last_expected=%ld last_dirty=%ld last_private=%ld last_callback=%ld drain_all=%ld wait_locked=%ld wait_writeback=%ld\n",
+		   atomic_long_read(&lkl_quartet_async_locked),
+		   atomic_long_read(&lkl_quartet_async_writeback),
+		   atomic_long_read(&lkl_quartet_async_pte_changed),
+		   atomic_long_read(&lkl_quartet_async_lru_busy),
+		   atomic_long_read(&lkl_quartet_async_migrate_left),
+		   atomic_long_read(&lkl_quartet_migrate_last_ref),
+		   atomic_long_read(&lkl_quartet_migrate_last_expected),
+		   atomic_long_read(&lkl_quartet_migrate_last_dirty),
+		   atomic_long_read(&lkl_quartet_migrate_last_private),
+		   atomic_long_read(&lkl_quartet_migrate_last_callback),
+		   atomic_long_read(&lkl_quartet_async_lru_drain_all),
+		   atomic_long_read(&lkl_quartet_async_wait_locked),
+		   atomic_long_read(&lkl_quartet_async_wait_writeback));
 }
 
-static atomic_long_t lkl_quartet_async_eagain;
 static atomic_long_t lkl_quartet_shared_unaligned;
 static atomic_long_t lkl_quartet_shared_mixed;
 static atomic_long_t lkl_quartet_cache_orphans;
@@ -488,6 +536,7 @@ static int lkl_quartet_recolour_shared(struct mm_struct *mm, unsigned long base,
 
 	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
 		struct folio *folio;
+		bool locked, writeback;
 
 		if (!slots[i].present || !slots[i].shared)
 			continue;
@@ -504,10 +553,15 @@ static int lkl_quartet_recolour_shared(struct mm_struct *mm, unsigned long base,
 				i, folio, slots[i].old_page);
 			return -EOPNOTSUPP;
 		}
-		/* The CPU lease is held: a writer needed to unlock this folio
-		 * cannot run while we wait.  Retry on a later native fault.
+		/* Carry a page reference out of the mmap lock and CPU lease;
+		 * the writer cannot run while this fault still owns its lease.
 		 */
-		if (folio_test_locked(folio) || folio_test_writeback(folio)) {
+		locked = folio_test_locked(folio);
+		writeback = folio_test_writeback(folio);
+		if (locked || writeback) {
+			atomic_long_inc(locked ? &lkl_quartet_async_locked :
+					&lkl_quartet_async_writeback);
+			lkl_quartet_wait_on_folio(folio, !locked);
 			atomic_long_inc(&lkl_quartet_async_eagain);
 			return -EAGAIN;
 		}
@@ -535,8 +589,10 @@ static int lkl_quartet_recolour_shared(struct mm_struct *mm, unsigned long base,
 		if (!pte_same(ptep_get(ptep + i), slots[i].old_pte))
 			break;
 	pte_unmap_unlock(ptep, ptl);
-	if (i != LKL_QUARTET_PAGES)
+	if (i != LKL_QUARTET_PAGES) {
+		atomic_long_inc(&lkl_quartet_async_pte_changed);
 		goto free_unused;
+	}
 	error = 0;
 
 	lru_add_drain();			/* a freshly added cache page may still sit in this CPU's LRU batch: folio_isolate_lru would refuse it */
@@ -549,6 +605,9 @@ static int lkl_quartet_recolour_shared(struct mm_struct *mm, unsigned long base,
 		folio = page_folio(slots[i].old_page);
 		if (!folio_isolate_lru(folio)) {
 			error = -EAGAIN;
+			atomic_long_inc(&lkl_quartet_async_lru_busy);
+			if (!current->thread.quartet_lru_drain_done)
+				current->thread.quartet_lru_drain_pending = true;
 			break;
 		}
 		list_add_tail(&folio->lru, &list);
@@ -568,6 +627,23 @@ static int lkl_quartet_recolour_shared(struct mm_struct *mm, unsigned long base,
 			error = left == -ENOMEM ? -ENOMEM : -EAGAIN;
 		else if (left)
 			error = -EAGAIN;
+		if (left > 0) {
+			struct folio *failed = list_first_entry_or_null(&list, struct folio, lru);
+
+			atomic_long_inc(&lkl_quartet_async_migrate_left);
+			if (failed) {
+				struct address_space *mapping = folio_mapping(failed);
+
+				atomic_long_set(&lkl_quartet_migrate_last_ref, folio_ref_count(failed));
+				atomic_long_set(&lkl_quartet_migrate_last_expected,
+					1 + (mapping ? folio_nr_pages(failed) +
+					     folio_test_private(failed) : 0));
+				atomic_long_set(&lkl_quartet_migrate_last_dirty, folio_test_dirty(failed));
+				atomic_long_set(&lkl_quartet_migrate_last_private, folio_test_private(failed));
+				atomic_long_set(&lkl_quartet_migrate_last_callback,
+					mapping && !!mapping->a_ops->migrate_folio);
+			}
+		}
 	}
 	if (!list_empty(&list))
 		putback_movable_pages(&list);
@@ -632,11 +708,15 @@ static int lkl_quartet_split_large_shared(struct lkl_quartet_slot *slots)
 		}
 		if (!folio_trylock(folio)) {
 			atomic_long_inc(&lkl_quartet_async_eagain);
+			atomic_long_inc(&lkl_quartet_async_locked);
+			lkl_quartet_wait_on_folio(folio, false);
 			folio_put(folio);
 			return -EAGAIN;
 		}
 		if (folio_test_writeback(folio)) {
 			atomic_long_inc(&lkl_quartet_async_eagain);
+			atomic_long_inc(&lkl_quartet_async_writeback);
+			lkl_quartet_wait_on_folio(folio, true);
 			folio_unlock(folio);
 			folio_put(folio);
 			return -EAGAIN;
@@ -684,6 +764,11 @@ int lkl_quartet_rehome(struct mm_struct *mm, unsigned long address)
 
 	if (!lkl_ext_user_mm_managed(mm))
 		return -EINVAL;
+	/* A second repair attempt supersedes the first attempt's wait target. */
+	if (current->thread.quartet_wait_folio) {
+		folio_put(current->thread.quartet_wait_folio);
+		current->thread.quartet_wait_folio = NULL;
+	}
 	trace.pid = task_pid_nr(current);
 	trace.mm_id = lkl_ext_user_mm_identity_cpu_held(mm);
 	trace.entered = trace.stamp = lkl_cpu_acct_tsc();

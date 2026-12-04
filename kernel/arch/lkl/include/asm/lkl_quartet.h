@@ -65,6 +65,8 @@ void lkl_quartet_note_lookup(long why, unsigned int slot, unsigned long pfn, uns
 
 vm_fault_t lkl_quartet_anon_fault(struct vm_fault *vmf, bool *handled);
 int lkl_quartet_rehome(struct mm_struct *mm, unsigned long base);
+void lkl_quartet_note_lru_drain(void);
+void lkl_quartet_note_folio_wait(bool writeback);
 void lkl_quartet_trace_show(struct seq_file *m);
 void lkl_quartet_trace_reclaim(void);
 #endif

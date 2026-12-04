@@ -2,6 +2,10 @@
 /* Direct 4 KiB native fault service; included by mm_kernel.inc. */
 #include "mm_prot.h"
 #include <linux/delay.h>
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+#include <linux/pagemap.h>
+#include <linux/swap.h>
+#endif
 #include <asm/hostshm.h>
 #if defined(LKL_MM_DIAG) && LKL_MM_DIAG && defined(CONFIG_LKL_SMP)
 void lkl_cpu_relax_nap_sites(struct seq_file *m);
@@ -1373,6 +1377,13 @@ retry:
 	error = lkl_kernel_project_page(mm, address, false, 0);
 #endif
 	mmap_read_unlock(mm);
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+	if (current->thread.quartet_wait_folio) {
+		folio_put(current->thread.quartet_wait_folio);
+		current->thread.quartet_wait_folio = NULL;
+	}
+	current->thread.quartet_lru_drain_pending = false;
+#endif
 #ifdef CONFIG_LKL_SMP
 	if (error == -EBUSY) {
 		error = lkl_kernel_wait_invalidation(mm->context.ext_user);
@@ -1470,6 +1481,17 @@ static long lkl_kernel_page_fault(struct lkl_external_task *handle, u64 address,
 		result = -ENODEV;
 		goto out;
 	}
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+	if (current->thread.quartet_rehome_mm != mm ||
+	    current->thread.quartet_rehome_base !=
+	    ALIGN_DOWN(address, LKL_EXT_USER_PROJECT_GRANULE)) {
+		current->thread.quartet_rehome_mm = mm;
+		current->thread.quartet_rehome_base =
+			ALIGN_DOWN(address, LKL_EXT_USER_PROJECT_GRANULE);
+		current->thread.quartet_lru_drain_done = false;
+		current->thread.quartet_lru_drain_pending = false;
+	}
+#endif
 	current->thread.cr2 = address;
 	memcpy(&current->thread.regs, regs, sizeof(current->thread.regs));
 	current->thread.fs_base = regs->fs_base;
@@ -1634,11 +1656,34 @@ projected:
 #endif
 #ifdef CONFIG_LKL_EXT_USER_QUARTET
 	if (error == LKL_REHOME_RETRY) {
-		/* The mmap and projection locks are gone.  Sleep through a
-		 * scheduler switch so a competing fault or the folio writer can
-		 * finish; the native fault will be retried, not signalled. */
-		if (!fatal_signal_pending(current))
-			msleep_interruptible(5);
+		struct folio *folio = current->thread.quartet_wait_folio;
+		bool writeback = current->thread.quartet_wait_writeback;
+		bool drain = current->thread.quartet_lru_drain_pending &&
+			!current->thread.quartet_lru_drain_done;
+
+		/* mmap/projection locks are gone. schedule() temporarily releases
+		 * the vCPU lease so the folio owner and foreign LRU work can run. */
+		current->thread.quartet_wait_folio = NULL;
+		current->thread.quartet_lru_drain_pending = false;
+		if (!fatal_signal_pending(current)) {
+			if (drain) {
+				current->thread.quartet_lru_drain_done = true;
+				lkl_quartet_note_lru_drain();
+				lru_add_drain_all();
+			}
+			if (folio) {
+				lkl_quartet_note_folio_wait(writeback);
+				if (writeback)
+					folio_wait_writeback_killable(folio);
+				else
+					folio_wait_locked_killable(folio);
+			} else if (!drain) {
+				/* No folio event: a concurrent PTE or claim race. */
+				msleep_interruptible(5);
+			}
+		}
+		if (folio)
+			folio_put(folio);
 		result = LKL_EXT_USER_RESUME;
 		goto out;
 	}
@@ -1654,6 +1699,17 @@ projected:
 	}
 	if (!error)
 		current->thread.map_shortage_retries = 0;
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+	if (!error) {
+		current->thread.quartet_lru_drain_done = false;
+		current->thread.quartet_lru_drain_pending = false;
+	}
+	/* A later successful lookup may follow an earlier busy-folio attempt. */
+	if (current->thread.quartet_wait_folio) {
+		folio_put(current->thread.quartet_wait_folio);
+		current->thread.quartet_wait_folio = NULL;
+	}
+#endif
 	if (error == -ERANGE || error == -EOPNOTSUPP ||
 	    error == -ENOMEM || error == -EIO) {	/* no native backing could be installed (or the core refused the MAP): SIGBUS, like a vanished file page */
 #ifdef CONFIG_LKL_EXT_USER_QUARTET

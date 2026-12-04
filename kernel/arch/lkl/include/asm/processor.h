@@ -7,6 +7,7 @@
 #endif
 
 struct mm_struct;
+struct folio;
 #include <asm/ptrace.h>
 struct task_struct;
 
@@ -116,6 +117,15 @@ struct thread_struct {
 	u16 acct_key;
 	u64 acct_off_start, acct_off_total;
 	u32 map_shortage_retries;	/* consecutive page faults of this task answered -EAGAIN (the host had no page for the native mapping): bounded, then SIGBUS */
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+	/* A native fault may retry the same granule many times. Flush a foreign
+	 * CPU's pending LRU additions at most once until this fault succeeds. */
+	struct mm_struct *quartet_rehome_mm;
+	unsigned long quartet_rehome_base;
+	struct folio *quartet_wait_folio;
+	bool quartet_wait_writeback;
+	bool quartet_lru_drain_pending, quartet_lru_drain_done;
+#endif
 	/* Patch 0338: do_exit step being executed (1..20, see kernel/exit.c;
 	 * 0 = not exiting) and the three innermost return addresses of the
 	 * last schedule() the task entered (caller chain of its sleep), for

@@ -65,10 +65,13 @@ Phases 1 and 2 are implemented as a default-off clean cutover:
    released after the PTL; notifier END runs on every post-START exit.  A COW-shared anonymous source is therefore eagerly privately copied.
 4. **Special mappings (K6).** The canonical vvar page is slot 0 of a split aligned order-2 allocation.  Each vDSO image is retained in a granule-rounded,
    physically aligned allocation, and initial vvar/vDSO VMAs are placed at 16 KiB-aligned addresses, so their special PTEs are DIRECT without repair.
-5. **Diagnostics.** `/proc/lkl_quartet` exposes counters for unrepresentable RAM ranges, terminal rehome refusals and repair attempts deferred to a later fault.
-   No quartet fault, PTL, notifier or rehome path prints.  A busy/writeback shared folio uses asynchronous migration: its transient `-EAGAIN` must not share
-   the native allocator's bounded-shortage retry count.  The fault path releases its mmap/projection locks and sleeps interruptibly before retrying, allowing
-   another Linux thread to unlock the folio.  This is a quartet-only safety measure until direct 4 KiB projection removes the owner invariant and rehome.
+5. **Diagnostics and progress.** `/proc/lkl_quartet` exposes counters for unrepresentable RAM ranges, terminal rehome refusals, and repair attempts deferred
+   to a later fault. A busy/writeback shared folio uses asynchronous migration: its transient `-EAGAIN` must not share the native allocator's
+   bounded-shortage retry count. When a source page is still in another CPU's pending LRU batch, the fault flushes all CPUs' LRU additions once per
+   granule-fault sequence, then retries isolation. For locked/writeback folios it retains a page reference and releases mmap/projection locks before
+   sleeping interruptibly on the actual lock or writeback completion. The Linux scheduler temporarily releases the vCPU lease while it sleeps;
+   a new fault revalidates the page and mappings. Other PTE/claim/migration races retain a short interruptible retry nap. Counters distinguish
+   each retry reason, LRU flush and folio wait.
    `qstage_*` counts, total and peak TSC cover lock acquisition/hold and each repair stage. `locked` and `locked_reclaim` record elapsed cycles and
    allocator direct-reclaim entries while the quartet lock was held; `reclaim` does not include memcg-only reclaim or kswapd. The oldest active repair
    and projection owner include their Linux PID, mm ID, stage and elapsed cycles. `projection_lock` still serializes native installs/revokes, and its
