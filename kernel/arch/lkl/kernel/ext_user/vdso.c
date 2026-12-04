@@ -41,7 +41,7 @@ static const struct vdso_image *lkl_vdso_image;
 #ifdef CONFIG_COMPAT
 static u8 *lkl_vdso32_text_data;
 static const struct vm_special_mapping lkl_vdso32_mapping;
-static bool lkl_vdso32_syscall_requested = true;
+static bool lkl_vdso32_syscall_requested;
 static bool lkl_vdso32_syscall_ready;
 
 static int __init vdso32_syscall_setup(char *value)

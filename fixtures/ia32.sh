@@ -87,8 +87,11 @@ run)
         ${IA32_SUDO-sudo -n} "$out/exec_txtbsy_leak${bits}d"
     done
     ;;
+native-gs)
+    exec "$out/process-dynamic" native-gs-sigreturn
+    ;;
 bridge)
     exec "$out/vdso-bridge"
     ;;
-*) echo "usage: sh fixtures/ia32.sh build|build-windows|run|bridge [output-directory]" >&2; exit 2 ;;
+*) echo "usage: sh fixtures/ia32.sh build|build-windows|run|native-gs|bridge [output-directory]" >&2; exit 2 ;;
 esac
