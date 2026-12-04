@@ -826,6 +826,11 @@ ranks kernel-only variants against variants that change the GPU server (gpud) an
 **Disconnect.** The stream errors: pending tx buffers complete with `VIRTIO_SND_S_IO_ERR`, Linux reports an xrun/error
 and PipeWire restarts the stream. The next start reconnects. No Linux process has to die.
 
+The guest kernel backports Linux `f0e9db0f84249` to clear partially filled period messages on PCM PREPARE.
+RELEASE completes queued TX buffers, but cannot clear a short period that was never sent by the driver.
+`scripts/core-snd.py real-reopen` tests 512-frame MMAP writes into 480-frame periods, followed by
+same-file DROP and XRUN restarts without new HW_PARAMS.
+
 **As built (B6, WaylandBridge, 2026-11-16):**
 
 - Code: `core/dev/dev_snd.c` + `dev_snd_pa.c`; BOOT `--snd DIR NAME`; `lklctl snd stats`; `CONFIG_SND_VIRTIO`.

@@ -139,7 +139,9 @@ PLAN = {
         'real-control-pulseaudio-up', 'real-control-selftest', 'real-control-bit-exact', 'real-card-present', 'real-aplay-lists-card', 'real-aplay-ok', 'real-bit-exact', 'real-mmap-timed', 'real-mmap-timed-bit-exact',
         'real-copy-path', 'real-pulseaudio-killed', 'real-guest-alive-down', 'real-core-alive-down', 'real-pulseaudio-restarted', 'real-aplay-after-restart',
         'real-bit-exact-after-restart', 'real-pipewire-recorded', 'real-counters', 'end-core-alive']),
-    'real-reopen': dict(funcs=('real_reopen_gate',), steps=['real-mmap-reopen', 'real-mmap-reopen-tx', 'end-core-alive']),
+    'real-reopen': dict(funcs=('real_reopen_gate',), steps=[
+        'real-mmap-reopen', 'real-mmap-reopen-tx', 'real-mmap-drop-restart', 'real-mmap-xrun-restart',
+        'real-mmap-xrun-retained-stream', 'end-core-alive']),
 }
 
 
@@ -913,6 +915,39 @@ def real_reopen_gate(q):
     q.check('real-mmap-reopen-tx', end.get('tx_ok', 0) - begin.get('tx_ok', 0) == 8 * 80 and
             end.get('tx_io_err') == begin.get('tx_io_err') and end.get('ctl_errors') == begin.get('ctl_errors'),
             dict(before=begin, after=end))
+    restart = 'sudo -n timeout 6s /tmp/snd_probe mmap-timed --period-frames 480 --buffer-frames 7680 --chunk-frames 512 --frames 38400 --restart-count 3'
+    for mode in ('xrun', 'drop'):
+        before = q.snd(f'{mode}-restart-snd-before')
+        out = q.gssh(f'{mode}-restart-mmap', f'for i in 1 2 3 4; do {restart} --restart-{mode} || exit; done', 36, required=False)
+        rows = parse_rows(out, 'snd_probe')
+        after = q.snd(f'{mode}-restart-snd-after')
+        settle_until = time.monotonic() + 5
+        while after.get('streams_live') != before.get('streams_live') and time.monotonic() < settle_until:
+            time.sleep(0.25)
+            after = q.snd(f'{mode}-restart-snd-settling')
+        passed = (
+                len(rows) == 4 and all(r.get('ok') is True and r.get('restart_count') == 3 and
+                r.get('restart_pending_frames', 0) >= 480 and
+                r.get('restart_partial_frames') == 256 and r.get('restart_periods') == 8 and
+                r.get('periods_played_before_drain', 0) > 32 for r in rows) and
+                after.get('starts', 0) - before.get('starts', 0) == 16 and
+                after.get('prepares', 0) - before.get('prepares', 0) == 16 and
+                after.get('set_params', 0) - before.get('set_params', 0) == 4 and
+                after.get('ctl_errors') == before.get('ctl_errors') and
+                after.get('tx_ok', 0) - before.get('tx_ok', 0) >= 4 * 80 and
+                after.get('tx_buffers', 0) - before.get('tx_buffers', 0) >= 4 * (80 + 8 * 3))
+        evidence = dict(rows=rows, before=before, after=after)
+        if not passed:
+            ctl = shlex.quote(q.ctl_path)
+            q.run(f'{mode}-restart-core-log', f"{ctl} logs | grep -E 'snd: (ctl|tx-vq)' | tail -80", required=False)
+        if mode == 'xrun':
+            q.check('real-mmap-xrun-restart', passed, evidence)
+            q.check('real-mmap-xrun-retained-stream',
+                    4 <= after.get('pa_streams_created', 0) - before.get('pa_streams_created', 0) <= 16 and
+                    isinstance(before.get('streams_live'), int) and
+                    after.get('streams_live') == before.get('streams_live'), evidence)
+        else:
+            q.check('real-mmap-drop-restart', passed, evidence)
     q.check('end-core-alive', q.core_alive('end-core-state'))
 
 

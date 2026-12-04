@@ -270,6 +270,9 @@ struct snd_dev {
     u64 pb_pending, pb_until_ms;    /* the bytes the server received while it still prebuffered (it may REQUEST them back as credit: not consumption) and until when blocks written still count as such */
     u64 pl_anchor_ms, pl_anchor_bytes, pl_hi;   /* played(t) = anchor_bytes + (t - anchor_ms) * 192 while playing, clamped by the server's REQUEST evidence; pl_hi = the monotonic result */
     u64 stall_since;                /* ms: when the head tx buffer started waiting without progress */
+#if defined(LKL_SMP) && (LKL_CORE_TEST || defined(LKL_PROF_DETAIL))
+    u64 traced_stall_since;         /* last no-progress epoch whose TX ring was sampled */
+#endif
     int starved;                    /* the head buffer waits for credit (trace only) */
     int capped;                     /* the head buffer waits because the server holds as much as the guest may be ahead by (trace only) */
     struct snd_pa pa, zpa;          /* the active connection, the draining one */

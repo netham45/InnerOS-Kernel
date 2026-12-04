@@ -16,6 +16,9 @@
  * dev_virtio_status_set, dev_virtio_reset, dev_virtio_queue_get/set, dev_virtio_setup_pci); the mmio register file below is unchanged by that.
  */
 #include "dev_internal.h"
+#if defined(LKL_SMP) && (LKL_CORE_TEST || defined(LKL_PROF_DETAIL))
+#include "host_ops_decl.h"
+#endif
 #include "lkl_ft.h"
 #include "lkl_mw.h"
 
@@ -497,6 +500,34 @@ dev_virtio_process_queue(struct dev_vdev *dev, u32 qidx)
 #endif
     LKL_FT_END("virtio.queue", ft0);
 }
+
+#if defined(LKL_SMP) && (LKL_CORE_TEST || defined(LKL_PROF_DETAIL))
+int
+dev_virtio_queue_cursors(struct dev_vdev *dev, u32 qidx, struct dev_vq_cursors *out)
+{
+    struct dev_vq *q = &dev->queue[qidx];
+    int ok = 0;
+
+    if (!host_op_mutex_trylock(dev->reg_lock))
+        return 0;
+    if (q->ready && host_op_mutex_trylock(q->process_lock)) {
+        if (q->used_lock == NULL || host_op_mutex_trylock(q->used_lock)) {
+            out->avail = get_avail_idx(q);
+            out->last_avail = LAST_AVAIL(q);
+            out->avail_event = __atomic_load_n((au16 *)&q->used->ring[q->num], __ATOMIC_RELAXED);
+            out->used = get_used_idx(q);
+            out->used_event = get_used_event(q);
+            out->irq_status = __atomic_load_n(&dev->int_status, __ATOMIC_ACQUIRE);
+            if (q->used_lock != NULL)
+                dev_ops->mutex_unlock(q->used_lock);
+            ok = 1;
+        }
+        dev_ops->mutex_unlock(q->process_lock);
+    }
+    dev_ops->mutex_unlock(dev->reg_lock);
+    return ok;
+}
+#endif
 
 /* ---- MMIO ----------------------------------------------------------------------------- */
 

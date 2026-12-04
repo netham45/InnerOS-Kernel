@@ -100,6 +100,10 @@ static struct lkl_mutex *mock_mutex_alloc(int r)
 static void mock_mutex_free(struct lkl_mutex *m) { pthread_mutex_destroy((pthread_mutex_t *)m); mock_mem_free(m); }
 static void mock_mutex_lock(struct lkl_mutex *m) { pthread_mutex_lock((pthread_mutex_t *)m); }
 static void mock_mutex_unlock(struct lkl_mutex *m) { pthread_mutex_unlock((pthread_mutex_t *)m); }
+int host_op_mutex_trylock(struct lkl_mutex *m)
+{
+    return pthread_mutex_trylock((pthread_mutex_t *)m) == 0;
+}
 
 /* Per-thread "struct thread" identity: workers get their own, main has g_main_td. */
 struct mock_td { int is_worker; int id; };

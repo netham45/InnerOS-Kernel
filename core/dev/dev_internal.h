@@ -206,6 +206,14 @@ u32  dev_virtio_req_chain(struct dev_vreq *req, struct dev_iovec *iov, u8 *write
 struct dev_iovec dev_virtio_req_tail(struct dev_vreq *req);
 void dev_virtio_req_slice(struct dev_vreq *req, u32 first, struct dev_iovec *iov, u32 count);
 void dev_virtio_process_queue(struct dev_vdev *dev, u32 qidx);
+#if defined(LKL_SMP) && (LKL_CORE_TEST || defined(LKL_PROF_DETAIL))
+struct dev_vq_cursors {
+    u16 avail, last_avail, avail_event, used, used_event;
+    u32 irq_status;
+};
+/* Best-effort sample of a live queue, with qidx < dev->nqueues. Never waits for locks. */
+int dev_virtio_queue_cursors(struct dev_vdev *dev, u32 qidx, struct dev_vq_cursors *out);
+#endif
 struct dev_vdev *dev_virtio_first(void);
 int  dev_virtio_ndevices(void);
 void dev_virtio_registry_reset(void);

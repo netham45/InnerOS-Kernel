@@ -111,6 +111,7 @@ struct vq {
     u16 *avail;                                   /* flags, idx, ring[], used_event */
     u8 *used;                                     /* flags(2), idx(2), ring[]{id,len}, avail_event */
     u16 avail_idx, last_used;
+    int event_idx;                                /* use the driver's split-ring notification rule */
     int cursor;                                   /* descriptors are taken round robin: a head is not reused while a test still looks at its completion */
     u8 busy[VQ_NUM];
     u16 chain_n[VQ_NUM];
@@ -173,7 +174,16 @@ static int vq_post(int q, const struct seg *s, int n)
     v->avail[2 + (v->avail_idx % VQ_NUM)] = (u16)idx[0];
     v->avail_idx++;
     __atomic_store_n(&v->avail[1], v->avail_idx, __ATOMIC_RELEASE);
-    mmio_w(R_QUEUE_NOTIFY, (u32)q);
+    if (v->event_idx) {
+        u16 event;
+
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        event = __atomic_load_n((u16 *)(v->used + 4 + 8 * VQ_NUM), __ATOMIC_RELAXED);
+        if ((u16)(v->avail_idx - event - 1) == 0)
+            mmio_w(R_QUEUE_NOTIFY, (u32)q);
+    } else {
+        mmio_w(R_QUEUE_NOTIFY, (u32)q);
+    }
     return idx[0];
 }
 

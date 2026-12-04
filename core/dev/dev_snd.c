@@ -969,6 +969,10 @@ do_set_params(struct snd_dev *d, struct snd_job *j)
     d->period_bytes = p.period_bytes;
     d->features = p.features;
     d->state = SS_PARAMS;
+#if defined(LKL_SMP) && (LKL_CORE_TEST || defined(LKL_PROF_DETAIL))
+    lkl_printf("snd: ctl seq=%llu SET_PARAMS period=%u buffer=%u fs=%x\n",
+               (unsigned long long)SST_GET(ctl_requests), d->period_bytes, d->buffer_bytes, d->features);
+#endif
     ctl_reply(d, j, VSND_S_OK);
 }
 
@@ -977,6 +981,9 @@ do_pcm_simple(struct snd_dev *d, struct snd_job *j, u32 code)
 {
     struct vsnd_pcm_hdr h;
     u32 status = VSND_S_OK;
+#if defined(LKL_SMP) && (LKL_CORE_TEST || defined(LKL_PROF_DETAIL))
+    const u32 previous_state = d->state;
+#endif
 
     if (code == VSND_R_PCM_PREPARE)
         SST_ADD(prepares, 1);
@@ -1069,6 +1076,11 @@ do_pcm_simple(struct snd_dev *d, struct snd_job *j, u32 code)
         d->state = SS_RELEASED;
         break;
     }
+#if defined(LKL_SMP) && (LKL_CORE_TEST || defined(LKL_PROF_DETAIL))
+    lkl_printf("snd: ctl seq=%llu op=%x state=%u->%u status=%x pa=%u xrun=%u\n",
+               (unsigned long long)SST_GET(ctl_requests), code, previous_state, d->state, status,
+               d->pa.stream, (unsigned)d->xrun_pending);
+#endif
     ctl_reply(d, j, status);
 }
 
@@ -1464,6 +1476,27 @@ next_wait_ms(struct snd_dev *d)
         t = d->release_deadline_ms;
         best = t > now ? (t - now < best ? t - now : best) : 1;
     }
+#if defined(LKL_SMP) && (LKL_CORE_TEST || defined(LKL_PROF_DETAIL))
+    if (d->state == SS_RUNNING && d->traced_stall_since != d->stall_since && !lkl_host_is_dead()) {
+        const u64 due = d->stall_since + 250;
+        struct dev_vq_cursors tx;
+
+        /* Sample even an apparently empty inbox after audio stops making
+         * progress: a missed guest kick cannot wake the worker itself. */
+        if (due <= now && dev_virtio_queue_cursors(&d->dev, SND_Q_TX, &tx)) {
+            d->traced_stall_since = d->stall_since;
+            lkl_printf("snd: tx-vq age_ms=%llu avail=%u seen=%u arm=%u used=%u arm_irq=%u irq=%x tx=%u wb=%u credit=%llu\n",
+                       (unsigned long long)(now - d->stall_since), (unsigned)tx.avail, (unsigned)tx.last_avail,
+                       (unsigned)tx.avail_event, (unsigned)tx.used, (unsigned)tx.used_event, tx.irq_status,
+                       (unsigned)(d->tx_head != NULL), (unsigned)(d->wb_head != NULL), (unsigned long long)d->pa.credit);
+        } else {
+            const u64 wait = due > now ? due - now : 50;
+
+            if (wait < best)
+                best = wait;
+        }
+    }
+#endif
     return best < 1 ? 1 : (u32)best;
 }
 
