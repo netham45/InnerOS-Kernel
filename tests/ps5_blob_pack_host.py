@@ -5,8 +5,8 @@ Offline, no console.  Three layers:
   1. synthetic core images: the packer's segment plan, the loader validator rules (ps5/loader_blob.py = host port of
      phase3_blob_validate) on good and mutated containers, and the extra core rules (relocation targets only in writable
      segments, entries in executable segments, 64 MiB shape);
-  2. the same containers against the loader's REAL C validator and the REAL loader option-A permission function
-     (tests/ps5_loader_blob_ref.c, tests/ps5_loader_perm_ref.c compiled from the user's tree, read only);
+  2. the same containers against the release loader's REAL C validator and the REAL loader option-A
+     permission function (tests/ps5_loader_blob_ref.c, tests/ps5_loader_perm_ref.c);
   3. a real packed core (`--container PATH`, default: the newest build/*/lkl-core-ps5.blob): header, segments,
      permission runs, staged shim bytes.  Absent = reported as skipped, never as passed.
 Writes a JSON record when given an output path; exit 0 only when everything run passed.
@@ -27,7 +27,7 @@ sys.path.insert(0, str(ROOT / 'ps5'))
 import loader_blob as lb  # noqa: E402
 import ps5_container as pc  # noqa: E402
 
-LOADER = Path.home() / 'ps5_module_loader'
+LOADER = Path.home() / 'inneros/InnerOS-Loader'
 PATCH30 = ROOT / 'ps5/loader-patches/standalone-30-segment-permissions.patch'
 
 FAILURES = []
@@ -128,16 +128,22 @@ def test_plan_and_validator():
 
 
 def build_refs(tmp):
-    """Compile the loader's REAL validator and the REAL option-A permission function from the user's tree (read only)."""
+    """Compile the release loader's validator and option-A permission function."""
     if not (LOADER / 'phase3_module1060.c').is_file():
         return None
+    import build_module_loader as builder
+    release = json.loads((ROOT / 'ps5/release/loader.json').read_text())
+    patches = ['00-build-knobs', *release['patches']]
+    source, _ = builder.stage_source(LOADER, tmp / 'loader-stage', patches)
+    builder.apply_patches(source, patches)
     text = PATCH30.read_text()
     start = text.index('diff --git a/loader_segment_perms1060.inc')
     end = text.index('diff --git a/phase3_runtime1060.c')
     inc = [line[1:] for line in text[start:end].splitlines() if line.startswith('+') and not line.startswith('+++')]
     (tmp / 'loader_segment_perms1060.inc').write_text('\n'.join(inc) + '\n')
-    sources = [str(LOADER / s) for s in ('phase3_module1060.c', 'phase2_router1060.c', 'firmware_profile1060.c')]
-    common = ['cc', '-std=c11', '-Wall', '-Werror', '-Wno-unused-variable', '-I' + str(LOADER / 'include'), '-I' + str(tmp)]
+    sources = [str(source / s) for s in ('phase3_module1060.c', 'phase2_router1060.c', 'firmware_profile1060.c')]
+    common = ['cc', '-std=c11', '-Wall', '-Werror', '-Wno-unused-variable',
+              '-I' + str(source / 'include'), '-I' + str(source), '-I' + str(tmp)]
     for name, main in (('blob_ref', 'ps5_loader_blob_ref.c'), ('perm_ref', 'ps5_loader_perm_ref.c')):
         subprocess.run([*common, '-o', str(tmp / name), str(ROOT / 'tests' / main), *sources], check=True, capture_output=True, text=True)
     return tmp / 'blob_ref', tmp / 'perm_ref'

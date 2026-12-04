@@ -99,7 +99,7 @@ def build(blob, fields, init_offset, dispatch_offset, image_bytes=IMAGE_BYTES, c
     data = bytearray(image_bytes)           # file size == image size == 64 MiB (zero tail)
     data[0:128] = loader_blob.HEADER.pack(
         loader_blob.MAGIC, 1, 1, loader_blob.HEADER.size, image_bytes, image_bytes, 0,
-        loader_blob.FIRMWARE_MASK_1060_REGULAR, len(segs), 2, SEGMENT_TABLE_OFFSET, syscalls_offset,
+        loader_blob.table_id_tag(), len(segs), 2, SEGMENT_TABLE_OFFSET, syscalls_offset,
         init_offset, 0, dispatch_offset, bytes(32))
     for i, (off, file_size, mem_size, perms) in enumerate(segs):
         loader_blob.SEGMENT.pack_into(data, SEGMENT_TABLE_OFFSET + i * loader_blob.SEGMENT.size,

@@ -27,7 +27,6 @@
 #define PS5_CPUMODE_FLAG_SPECIAL ps5_fw(PS5_FW_PS5_CONST_CPUMODE_FLAG_SPECIAL)
 #define PS5_CPUMODE_CLASS_PASS ps5_fw(PS5_FW_PS5_CONST_CPUMODE_CLASS_PASS)
 #define PS5_CPUMODE_CLASS_2 ps5_fw(PS5_FW_PS5_CONST_CPUMODE_CLASS_2)
-#define PS5_CPUMODE_PAIR_EXCLUDED ps5_fw(PS5_FW_PS5_CONST_CPUMODE_PAIR_EXCLUDED)
 
 enum { CC_IRQ, CC_TASK, CC_FORK1, CC_THREAD, CC_N };
 static const char *const cc_name[CC_N] = { "kthread-irq", "kthread-task", "fork1", "thread" };
@@ -38,6 +37,7 @@ static struct cpu_cls {
 } cpu_c[CC_N];
 
 static int (*cpuset_set_fn)(int tid, void *mask);
+static unsigned long long cpu_text_base;
 static unsigned cpu_game;
 #ifdef PS5_PRI_HOST
 int (*ps5_cpu_set_override)(int tid, void *mask);
@@ -83,8 +83,12 @@ cpu_gate_eligible(void *td)
 
     if (cls & PS5_CPUMODE_CLASS_PASS)
         return PS5_ALL_CPUS;
-    if (cls == 0)
-        return ((fl & PS5_CPUMODE_FLAG_SPECIAL) != 0 || sum > 0) ? PS5_ALL_CPUS : (PS5_ALL_CPUS & ~PS5_CPUMODE_PAIR_EXCLUDED);
+    if (cls == 0) {
+        if ((fl & PS5_CPUMODE_FLAG_SPECIAL) != 0 || sum > 0)
+            return PS5_ALL_CPUS;
+        const unsigned long long pair = ps5_fw_cpumode_pair_mask(cpu_text_base);
+        return pair ? (PS5_ALL_CPUS & ~pair) : 0;
+    }
     if (cls == PS5_CPUMODE_CLASS_2)
         return PS5_ALL_CPUS;
     return 0;                                    /* 0x40 and any other class: no model */
@@ -167,6 +171,7 @@ static void
 cpu_bind_text(unsigned long long text_base)
 {
     unsigned i;
+    cpu_text_base = text_base;
 
     for (i = 0; i < CC_N; i++) {
         cpu_c[i].cur_and = ~0ull;

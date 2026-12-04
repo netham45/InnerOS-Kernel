@@ -33,6 +33,12 @@ RECORD:
 `value` encoding: `func`/`data`/`cfi_table` → hex string offset; `off`/`size`/`const` → hex string; `bytes` → bare lowercase
 even-length hex of the bytes (no `0x`, no spaces); `cfi_route` → `{"table":"0x..","entries":"0x..","thunk":"0x..","landing":"0x.."}`;
 `var` → integer variant number (10.60 = 0 unless stated); `fw` → hex string.
+For `ps5.const.cpumode_pair_excluded` specifically, bit 63 tags a runtime-pair binding: bits
+62–32 hold the text-relative selector address, bits 31–0 the text-relative pair-table address.
+The untagged 10.60 value stays the working fixed mask `0x50`; the 13.60 tagged binding is
+discovered from code references and the mutable selector is read only by the core at run time.
+The tagged binding describes exactly two table entries, each a pair of adjacent u32 CPU indices;
+the core rejects selectors outside 0–1 and indices outside the registered all-CPU mask.
 
 ID naming: reuse ledger IDs from `ps5/iface/ps5_bindings.json` when the value is that ledger record
 (`kimports.<f>`, `kabi.offset.<struct>.<member>`, `kabi.size.<struct>`, `kabi.constant.<NAME>`, `symbol.<x>`, `loader.<x>`).
@@ -84,6 +90,7 @@ are raw offsets.
 | `{"op":"xref_u64","scope":SCOPE,"to":"$"}` | unique 8-byte-aligned u64 equal to `base + $` | its offset |
 | `{"op":"add","n":"0x.."}` | `$ + n`; `n` may be signed (`"-0x8"`), 64-bit two's-complement | value |
 | `{"op":"add_ref","id":ID,"neg":false}` | `$ + value(ID)` (or `$ - value(ID)` with `"neg":true`); ID must be resolved and integer-typed | value |
+| `{"op":"pack","high":STEP_LIST,"low":STEP_LIST}` | evaluate both integer step lists independently; each must resolve uniquely; high ≤ `0x7fffffff`, low ≤ `0xffffffff` (otherwise `nomatch`) | `0x8000000000000000 \| (high << 32) \| low`, tagged runtime-pair binding; scalar 10.60 masks have bit 63 clear |
 | `{"op":"const","value":"0x.."}` | fixed value (constants that are ABI facts); pair with a `pattern` validator proving a use site | value |
 | `{"op":"variant","variants":[{"n":0,"steps":STEP_LIST},...]}` | exactly one variant's step list must succeed | its `n` |
 | `{"op":"bytes","len":N}` | read N image bytes at `$` | bare lowercase hex string (value of a `bytes` ID) |

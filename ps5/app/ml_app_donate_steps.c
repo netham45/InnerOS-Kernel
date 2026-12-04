@@ -97,7 +97,9 @@ int main(void)
   ps5log("ml_attach rc=%d", rc);
   if (rc)
     goto done;
-  rax = ml_dispatch(2, (uint64_t)KERNEL_ADDRESS_TEXT_BASE, STAGE_CONTROL | ((uint64_t)FLAG_ATTACH << 20), (uint64_t)KERNEL_ADDRESS_DATA_BASE, (uint64_t)getpid(), CORE_ARG_MAGIC, &rdx, &carry);
+  uint64_t fw_table = ml_fw_table_kernel();
+  if (!fw_table) { ps5log("retained firmware table missing or mismatched"); fail = 1; goto detach; }
+  rax = ml_dispatch(2, (uint64_t)KERNEL_ADDRESS_TEXT_BASE, STAGE_CONTROL | ((uint64_t)FLAG_ATTACH << 20), fw_table, (uint64_t)getpid(), CORE_ARG_MAGIC, &rdx, &carry);
   ps5log("504 stage 5 CONTROL/ATTACH: rax=0x%llx rdx=0x%llx carry=%u", (unsigned long long)rax, (unsigned long long)rdx, carry);
   if (carry || (rdx >> 48) != 0x5035 || (rdx & 0xffffff)) {
     fail = 1;

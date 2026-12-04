@@ -138,12 +138,12 @@ class LoaderHost(unittest.TestCase):
             path = WORK / f'blob-{name}.bin'
             path.write_bytes(blob)
             fields = run(str(ref), str(path)).stdout.split()
-            code, view = loader_blob.validate(blob)
+            code, view = loader_blob.validate(blob, require_table=False)
             self.assertEqual(int(fields[0]), code, name)
             if code == 0:
                 self.assertEqual([int(x) for x in fields[1:]], list(loader_blob.prealloc_layout(view['image_size'])), name)
-        self.assertEqual(loader_blob.validate(cases['good'])[0], 0)
-        self.assertEqual(loader_blob.validate(cases['digest'])[0], loader_blob.DIGEST_ERROR)
+        self.assertEqual(loader_blob.validate(cases['good'], require_table=False)[0], 0)
+        self.assertEqual(loader_blob.validate(cases['digest'], require_table=False)[0], loader_blob.DIGEST_ERROR)
         # two valid segments sharing one 4 KiB leaf with different permissions: LEAF_CONFLICT (-11)
         two = bytearray(273)
         two[0:8] = b'PS5BLB1\0'
@@ -156,7 +156,7 @@ class LoaderHost(unittest.TestCase):
         struct.pack_into('<IHHII', two, 232, 504, 0, 0, 2, 2)
         two[256] = 0xc3
         resign(two)
-        self.assertEqual(loader_blob.validate(bytes(two))[0], loader_blob.LEAF_CONFLICT)
+        self.assertEqual(loader_blob.validate(bytes(two), require_table=False)[0], loader_blob.LEAF_CONFLICT)
 
     def test_segment_permission_function(self):
         src = stage('segperm', ['00-build-knobs', '30-segment-permissions'])
@@ -855,13 +855,16 @@ class ConsoleDeployBase(unittest.TestCase):
         pristine = WORK / 'pristine/phase3_hello.blob'
         if not pristine.is_file():
             data = bytearray(0x2000)
-            data[:128] = struct.pack('<8sHHIQQQQIIQQQQQ32s', b'PS5BLB1\0', 1, 1, 128, len(data), len(data), 0, 1, 1, 2,
+            data[:128] = struct.pack('<8sHHIQQQQIIQQQQQ32s', b'PS5BLB1\0', 1, 1, 128, len(data), len(data), 0, loader_blob.table_id_tag(), 1, 2,
                                      128, 176, 0, 0, 16, bytes(32))
             data[128:172] = struct.pack('<QQQQQI', 0x1000, 0, 0x1000, 0x2000 - 0x1000, 16, 5)
             data[176:208] = struct.pack('<IHHII', 500, 0, 0, 1, 1) + struct.pack('<IHHII', 504, 0, 0, 2, 2)
             data[96:128] = loader_blob.blob_digest(bytes(data))
             return bytes(data)
-        return pristine.read_bytes()
+        data = bytearray(pristine.read_bytes())
+        struct.pack_into('<Q', data, 40, loader_blob.table_id_tag())
+        data[96:128] = loader_blob.blob_digest(data)
+        return bytes(data)
 
     def console(self, **kwargs):
         fake = FakeConsole(**kwargs)
@@ -1103,7 +1106,7 @@ class SessionRunPlan(ConsoleDeployBase):
 
     def argv(self, knobs, extra):
         receipt = {'elf': str(self.elf_path), 'elf_sha256': self.elf_sha, 'source_state': 'test-state', 'knobs': knobs,
-                   'patches': [{'name': 'x', 'sha256': '0'}], 'toolchain': {'kind': 'test'}}
+                   'patches': [{'name': 'standalone-9b-fw-table.patch', 'sha256': '0'}], 'toolchain': {'kind': 'test'}}
         (self.tmp / 'receipt.json').write_text(json.dumps(receipt))
         return ['--receipt', str(self.tmp / 'receipt.json'), '--blob', str(self.blob_path), '--label', 'unit',
                 '--question', 'q?', '--evidence', 'e', '--safe', str(self.safe),
@@ -1137,6 +1140,31 @@ class SessionRunPlan(ConsoleDeployBase):
         digest = loader_blob.validate(self.blob)[1]['digest']
         self.assertIn(f'mode=core stage=2 digest={digest}', out.getvalue())
         self.assertIn(console.LOADER_SESSION_PATH, out.getvalue())
+        self.assertEqual(fake.ftp_log + fake.http_log, [])
+
+
+    def test_release_loader_refuses_wrong_table_id_set_before_upload(self):
+        import build_iface_module
+        valid = build_iface_module.package(bytes([0xc3]) * 32, 0, 16)
+        self.assertEqual(loader_blob.validate(valid)[0], loader_blob.OK)
+        fake = self.console()
+        knobs = []
+        argv = self.argv(knobs, ['--collector', 'none'])
+        receipt_path = self.tmp / 'receipt.json'
+        receipt = json.loads(receipt_path.read_text())
+        receipt['patches'] = [{'name': 'standalone-9b-fw-table.patch', 'sha256': '0'}]
+        receipt_path.write_text(json.dumps(receipt))
+        for tag in (1, loader_blob.table_id_tag() ^ 1, loader_blob.table_id_tag() ^ (1 << 56)):
+            wrong = bytearray(valid)
+            struct.pack_into('<Q', wrong, 40, tag)
+            wrong[96:128] = loader_blob.blob_digest(wrong)
+            self.blob_path.write_bytes(wrong)
+            self.assertEqual(loader_run.main(argv), loader_run.EXIT_GATE)
+        self.assertEqual(fake.ftp_log + fake.http_log, [])
+        self.blob_path.write_bytes(valid)
+        self.blob_sha = hashlib.sha256(valid).hexdigest()
+        self.write_safe({self.elf_sha: {'blobs': [self.blob_sha], 'source_state': 'test-state'}})
+        self.assertEqual(loader_run.main(argv), 0)
         self.assertEqual(fake.ftp_log + fake.http_log, [])
 
 
@@ -1212,7 +1240,7 @@ class SessionLoopConsole(ConsoleDeployBase):
 class SessionLoopRunPlan(ConsoleDeployBase):
     def argv(self, knobs, extra):
         receipt = {'elf': str(self.elf_path), 'elf_sha256': self.elf_sha, 'source_state': 'test-state', 'knobs': knobs,
-                   'patches': [{'name': 'x', 'sha256': '0'}], 'toolchain': {'kind': 'test'}}
+                   'patches': [{'name': 'standalone-9b-fw-table.patch', 'sha256': '0'}], 'toolchain': {'kind': 'test'}}
         (self.tmp / 'receipt.json').write_text(json.dumps(receipt))
         return ['--receipt', str(self.tmp / 'receipt.json'), '--label', 'unit', '--question', 'q?', '--evidence', 'e',
                 '--safe', str(self.safe), '--runs-tsv', str(self.tmp / 'RUNS.tsv'),
@@ -1260,7 +1288,7 @@ class LoaderRunHost(ConsoleDeployBase):
         port = free_port()
         fake = self.console(loader_binary=self.build_loader(port), loader_mode=mode, **console_kwargs)
         receipt = {'elf': str(self.elf_path), 'elf_sha256': self.elf_sha, 'source_state': 'test-state',
-                   'knobs': ['PHASE3_ACK_CHANNEL'], 'patches': [{'name': 'x', 'sha256': '0'}],
+                   'knobs': ['PHASE3_ACK_CHANNEL'], 'patches': [{'name': 'standalone-9b-fw-table.patch', 'sha256': '0'}],
                    'toolchain': {'kind': 'test'}}
         (self.tmp / 'receipt.json').write_text(json.dumps(receipt))
         runs = self.tmp / 'RUNS.tsv'

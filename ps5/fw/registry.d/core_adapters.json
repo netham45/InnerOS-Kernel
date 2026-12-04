@@ -1504,7 +1504,7 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "10.60 mask 0x50 is fixed (cpumode_pair.md:13-18). On 13.60 this same ID packs tagged raw selector/table addresses; the core reads the selector on each eligibility check (cpumode_pair.md:19-45)."
     },
     {
       "id": "ps5.const.desc_pgzero",

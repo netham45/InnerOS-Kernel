@@ -47,6 +47,27 @@ ps5_u64 ps5_fw_text(enum ps5_fw_id id, const struct ps5_bases *bases)
     return bases->text + ps5_fw(id);
 }
 
+ps5_u64 ps5_fw_cpumode_pair_mask(ps5_u64 text_base)
+{
+    const ps5_u64 binding = ps5_fw(PS5_FW_PS5_CONST_CPUMODE_PAIR_EXCLUDED);
+    if ((binding & (1ull << 63)) == 0)
+        return binding;
+
+    const ps5_u64 selector_raw = (binding >> 32) & 0x7fffffffull;
+    const ps5_u64 table_raw = binding & 0xffffffffull;
+    const ps5_u32 selector = __atomic_load_n((const ps5_u32 *)(ps5_u64)(text_base + selector_raw), __ATOMIC_RELAXED);
+    if (selector > 1)
+        return 0;
+    const struct ps5_fw_cpu_pair { ps5_u32 first, second; } *table =
+        (const void *)(ps5_u64)(text_base + table_raw);
+    const ps5_u32 first = __atomic_load_n(&table[selector].first, __ATOMIC_RELAXED);
+    const ps5_u32 second = __atomic_load_n(&table[selector].second, __ATOMIC_RELAXED);
+    if (first >= 8 * sizeof(ps5_u64) || second >= 8 * sizeof(ps5_u64) || first == second)
+        return 0;
+    const ps5_u64 mask = (1ull << first) | (1ull << second);
+    return (mask & ~ps5_fw(PS5_FW_PS5_CONST_ALL_CPUS)) ? 0 : mask;
+}
+
 const ps5_u8 *ps5_fw_bytes(enum ps5_fw_id id, ps5_u32 *len)
 {
     size_t length = 0;

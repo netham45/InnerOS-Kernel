@@ -71,6 +71,7 @@ int main(void)
     unsigned long long game = LKL_TARGET_GAME_CORES_MASK;
     unsigned mask;
     CHECK(ps5_fw_bind_golden() == 0);
+    CHECK(ps5_fw_cpumode_pair_mask(0) == 0x50ull); /* fixed 10.60 form never dereferences text */
 
     /* one constant: the user mask 0..12, the kernel's reversed numbering derived from it (the resource table's `Internal reverse16` column) */
     CHECK(LKL_TARGET_GAME_CORES_USER_MASK == 0x1fffu);
@@ -206,6 +207,36 @@ int main(void)
     const int prev = calls;
     CHECK(lkl_host_cpu_hook(LKL_CPU_ROLE_KTHREAD, t, "lkl-task") == 0);
     CHECK(calls == prev && mask_of(t) == PS5_ALL_CPUS);
+    /* Rebind the same wire ID with the tagged 13.60 form. Both table entries
+     * and the mutable selector are read on every gate evaluation. */
+    {
+        unsigned char image[0x400] __attribute__((aligned(8))) = {0};
+        unsigned char *wire = ps5_fw_golden_storage;
+        ps5_u64 binding = (1ull << 63) | (0x100ull << 32) | 0x200ull;
+        struct td thread = {0};
+        ps5_u32 *selector = (ps5_u32 *)(void *)(image + 0x100);
+        ps5_u32 *pair = (ps5_u32 *)(void *)(image + 0x200);
+
+        pair[0] = 4; pair[1] = 6;
+        pair[2] = 8; pair[3] = 10;
+        memcpy(wire + 96 + 8 * PS5_FW_PS5_CONST_CPUMODE_PAIR_EXCLUDED, &binding, sizeof(binding));
+        CHECK(ps5_fw_bind(wire, ps5_fw_golden_size()) == 0);
+        cpu_bind_text((ps5_u64)(unsigned long)image);
+        CHECK(ps5_fw_cpumode_pair_mask((ps5_u64)(unsigned long)image) == 0x50);
+        CHECK(cpu_gate_eligible(&thread) == 0xffafull);
+        *selector = 1;
+        CHECK(ps5_fw_cpumode_pair_mask((ps5_u64)(unsigned long)image) == 0x500);
+        CHECK(cpu_gate_eligible(&thread) == 0xfaffull);
+        *selector = 2;
+        CHECK(ps5_fw_cpumode_pair_mask((ps5_u64)(unsigned long)image) == 0);
+        CHECK(cpu_gate_eligible(&thread) == 0); /* unknown class, never narrow */
+        *selector = 1;
+        pair[2] = 16;
+        CHECK(ps5_fw_cpumode_pair_mask((ps5_u64)(unsigned long)image) == 0);
+        CHECK(cpu_gate_eligible(&thread) == 0);
+        pair[2] = pair[3];
+        CHECK(ps5_fw_cpumode_pair_mask((ps5_u64)(unsigned long)image) == 0);
+    }
     if (fails)
         return 1;
     printf("ps5_cpu_host: ok\n");

@@ -129,6 +129,26 @@ class Engine(unittest.TestCase):
                                       {"op": "add_ref", "id": "h.delta", "neg": True}],
                                 deps=["h.delta"]), recipe("h.delta", [c(8)])], value=0x40)
 
+    def test_pack_runtime_pair_and_field_overflow(self):
+        pattern = "48 8d 05 [rel32:high] 48 8d 0d [rel32:low]"
+        image = bytearray(8192)
+        image[0x30:0x3e] = (b"\x48\x8d\x05" + struct.pack("<i", 0x480-0x37) +
+                            b"\x48\x8d\x0d" + struct.pack("<i", 0x500-0x3e))
+        high = pat(pattern, take="high")
+        low = pat(pattern, take="low")
+        records = [recipe("r", [{"op": "pack", "high": [high], "low": [low]}])]
+        self.good(image, records, value=(1 << 63) | (0x480 << 32) | 0x500)
+        image[0x30:0x3e] = b"\0" * 14
+        _, report = self.run_scan(image, records)
+        self.assertEqual(report["ids"]["r"]["status"], "unresolved")
+        records = [recipe("r", [{"op": "pack", "high": [c(0x80000000)], "low": [c(0x500)]}])]
+        _, report = self.run_scan(None, records)
+        self.assertEqual(report["ids"]["r"]["status"], "unresolved")
+        records[0]["trunk"][0]["high"] = [c(0x480)]
+        records[0]["trunk"][0]["low"] = [c(0x100000000)]
+        _, report = self.run_scan(None, records)
+        self.assertEqual(report["ids"]["r"]["status"], "unresolved")
+
     def test_bytes_read_const_agree_and_conflict(self):
         image = bytearray(8192)
         image[0x80:0x84] = b"\xfe\xde\xbe\xef"

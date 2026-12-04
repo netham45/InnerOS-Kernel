@@ -22,14 +22,14 @@
       "alternates": [
         {
           "added_for": "13.60",
-          "why": "The recompiled checker in 13.60 changes its register flow and bound; its same callback load and range check capture the new bound.",
+          "why": "The syscall handler reads sy_call from the sysent entry, checks its 0x3a5 CFI bound and calls the callback before testing thread flags.",
           "steps": [
             {
               "op": "pattern",
               "scope": {
                 "in": "text"
               },
-              "bytes": "44 89 c6 ba 13 00 00 00 44 89 f9 41 ff d5 4c 89 f7 e8 [rel32:call] 49 8b 46 38 4c 8b 78 08 48 8d 05 [rel32:table] 4c 29 f8 48 c1 c8 03 48 3d [u32:bound] 77 ??",
+              "bytes": "48 8b 45 80 4c 8b 60 08 48 8d 05 [rel32:table] 4c 29 e0 48 c1 c8 03 48 3d [u32:bound] 0f 87 [rel32:reject] 48 8d 75 88 48 89 df 41 ff d4 41 89 c4 8b 83 ec 00 00 00 a9 00 00 00 01",
               "take": "bound"
             },
             {
@@ -102,14 +102,14 @@
       "alternates": [
         {
           "added_for": "13.60",
-          "why": "The recompiled checker in 13.60 changes its register flow and bound; its same callback load and range check capture the new bound.",
+          "why": "The syscall-return dispatcher reads sv_set_syscall_retval from sysentvec+0xa8 and range-checks that callback before invoking it.",
           "steps": [
             {
               "op": "pattern",
               "scope": {
                 "in": "text"
               },
-              "bytes": "48 89 fb 4c 8b 70 30 48 8d 05 [rel32:table] 4c 29 f0 48 c1 c8 03 48 3d [u32:bound] 0f 87",
+              "bytes": "49 8b 87 08 0a 00 00 4c 8b b8 a8 00 00 00 48 8d 05 [rel32:table] 4c 29 f8 48 c1 c8 03 48 3d [u32:bound] 0f 87 [rel32:reject] 48 89 df 44 89 e6 41 ff d7 83 bd 04 ff ff ff 00",
               "take": "bound"
             },
             {
@@ -142,14 +142,14 @@
       "alternates": [
         {
           "added_for": "13.60",
-          "why": "The recompiled checker in 13.60 changes its register flow and bound; its same callback load and range check capture the new bound.",
+          "why": "Signal delivery reads sv_sendsig at sysentvec+0x30 and passes stack siginfo arguments to the guarded indirect callback.",
           "steps": [
             {
               "op": "pattern",
               "scope": {
                 "in": "text"
               },
-              "bytes": "4c 8b 73 48 48 8d 05 [rel32:table] 4c 29 f0 48 c1 c8 03 48 3d [u32:bound] 0f 87",
+              "bytes": "49 8b 84 24 08 0a 00 00 4d 89 f5 4c 8b 60 30 48 8d 05 [rel32:table] 4c 29 e0 48 c1 c8 03 48 83 f8 [u8:bound] 0f 87 [rel32:reject] 48 8d b5 50 ff ff ff 48 8d 95 40 ff ff ff 41 ff d4",
               "take": "bound"
             },
             {
@@ -207,8 +207,6 @@
       "deps": [
         "ps5.cfi.table.syscall",
         "h.cfi_loader.entries.syscall",
-        "ps5.cfi.route.iface.ext_free",
-        "ps5.cfi.route.core.sendsig",
         "ps5.cfi.route.iface.sv_retval",
         "ps5.cfi.route.core.retval"
       ],
@@ -219,8 +217,6 @@
           "entries": "h.cfi_loader.entries.syscall",
           "rank": 0,
           "exclude": [
-            "ps5.cfi.route.iface.ext_free",
-            "ps5.cfi.route.core.sendsig",
             "ps5.cfi.route.iface.sv_retval",
             "ps5.cfi.route.core.retval"
           ],
@@ -236,8 +232,6 @@
       "deps": [
         "ps5.cfi.table.syscall",
         "h.cfi_loader.entries.syscall",
-        "ps5.cfi.route.iface.ext_free",
-        "ps5.cfi.route.core.sendsig",
         "ps5.cfi.route.iface.sv_retval",
         "ps5.cfi.route.core.retval",
         "h.cfi_loader.temporary"
@@ -249,8 +243,6 @@
           "entries": "h.cfi_loader.entries.syscall",
           "rank": 0,
           "exclude": [
-            "ps5.cfi.route.iface.ext_free",
-            "ps5.cfi.route.core.sendsig",
             "ps5.cfi.route.iface.sv_retval",
             "ps5.cfi.route.core.retval",
             "h.cfi_loader.temporary"
@@ -267,8 +259,6 @@
       "deps": [
         "ps5.cfi.table.syscall",
         "h.cfi_loader.entries.syscall",
-        "ps5.cfi.route.iface.ext_free",
-        "ps5.cfi.route.core.sendsig",
         "ps5.cfi.route.iface.sv_retval",
         "ps5.cfi.route.core.retval",
         "h.cfi_loader.temporary",
@@ -285,8 +275,6 @@
           "entries": "h.cfi_loader.entries.syscall",
           "rank": 0,
           "exclude": [
-            "ps5.cfi.route.iface.ext_free",
-            "ps5.cfi.route.core.sendsig",
             "ps5.cfi.route.iface.sv_retval",
             "ps5.cfi.route.core.retval",
             "h.cfi_loader.temporary",
@@ -308,8 +296,6 @@
       "deps": [
         "ps5.cfi.table.syscall",
         "h.cfi_loader.entries.syscall",
-        "ps5.cfi.route.iface.ext_free",
-        "ps5.cfi.route.core.sendsig",
         "ps5.cfi.route.iface.sv_retval",
         "ps5.cfi.route.core.retval",
         "h.cfi_loader.temporary",
@@ -327,8 +313,6 @@
           "entries": "h.cfi_loader.entries.syscall",
           "rank": 40,
           "exclude": [
-            "ps5.cfi.route.iface.ext_free",
-            "ps5.cfi.route.core.sendsig",
             "ps5.cfi.route.iface.sv_retval",
             "ps5.cfi.route.core.retval",
             "h.cfi_loader.temporary",
@@ -351,8 +335,6 @@
       "deps": [
         "ps5.cfi.table.syscall",
         "h.cfi_loader.entries.syscall",
-        "ps5.cfi.route.iface.ext_free",
-        "ps5.cfi.route.core.sendsig",
         "ps5.cfi.route.iface.sv_retval",
         "ps5.cfi.route.core.retval",
         "h.cfi_loader.temporary",
@@ -371,8 +353,6 @@
           "entries": "h.cfi_loader.entries.syscall",
           "rank": 48,
           "exclude": [
-            "ps5.cfi.route.iface.ext_free",
-            "ps5.cfi.route.core.sendsig",
             "ps5.cfi.route.iface.sv_retval",
             "ps5.cfi.route.core.retval",
             "h.cfi_loader.temporary",
@@ -487,9 +467,7 @@
       "id": "ps5.cfi.route.iface.sv_retval",
       "deps": [
         "ps5.cfi.table.retval",
-        "h.cfi_loader.entries.retval",
-        "ps5.cfi.route.iface.ext_free",
-        "ps5.cfi.route.core.sendsig"
+        "h.cfi_loader.entries.retval"
       ],
       "trunk": [
         {
@@ -497,10 +475,7 @@
           "table": "ps5.cfi.table.retval",
           "entries": "h.cfi_loader.entries.retval",
           "rank": 0,
-          "exclude": [
-            "ps5.cfi.route.iface.ext_free",
-            "ps5.cfi.route.core.sendsig"
-          ],
+          "exclude": [],
           "landing_len": 32
         }
       ],
@@ -513,8 +488,6 @@
       "deps": [
         "ps5.cfi.table.retval",
         "h.cfi_loader.entries.retval",
-        "ps5.cfi.route.iface.ext_free",
-        "ps5.cfi.route.core.sendsig",
         "ps5.cfi.route.iface.sv_retval"
       ],
       "trunk": [
@@ -524,8 +497,6 @@
           "entries": "h.cfi_loader.entries.retval",
           "rank": 0,
           "exclude": [
-            "ps5.cfi.route.iface.ext_free",
-            "ps5.cfi.route.core.sendsig",
             "ps5.cfi.route.iface.sv_retval"
           ],
           "landing_len": 32
@@ -540,8 +511,6 @@
       "deps": [
         "ps5.cfi.table.syscall",
         "h.cfi_loader.entries.syscall",
-        "ps5.cfi.route.iface.ext_free",
-        "ps5.cfi.route.core.sendsig",
         "ps5.cfi.route.iface.sv_retval",
         "ps5.cfi.route.core.retval",
         "h.cfi_loader.temporary",
@@ -554,8 +523,6 @@
           "entries": "h.cfi_loader.entries.syscall",
           "rank": 0,
           "exclude": [
-            "ps5.cfi.route.iface.ext_free",
-            "ps5.cfi.route.core.sendsig",
             "ps5.cfi.route.iface.sv_retval",
             "ps5.cfi.route.core.retval",
             "h.cfi_loader.temporary",
@@ -573,8 +540,6 @@
       "deps": [
         "ps5.cfi.table.syscall",
         "h.cfi_loader.entries.syscall",
-        "ps5.cfi.route.iface.ext_free",
-        "ps5.cfi.route.core.sendsig",
         "ps5.cfi.route.iface.sv_retval",
         "ps5.cfi.route.core.retval",
         "h.cfi_loader.temporary",
@@ -588,8 +553,6 @@
           "entries": "h.cfi_loader.entries.syscall",
           "rank": 0,
           "exclude": [
-            "ps5.cfi.route.iface.ext_free",
-            "ps5.cfi.route.core.sendsig",
             "ps5.cfi.route.iface.sv_retval",
             "ps5.cfi.route.core.retval",
             "h.cfi_loader.temporary",
@@ -608,8 +571,6 @@
       "deps": [
         "ps5.cfi.table.syscall",
         "h.cfi_loader.entries.syscall",
-        "ps5.cfi.route.iface.ext_free",
-        "ps5.cfi.route.core.sendsig",
         "ps5.cfi.route.iface.sv_retval",
         "ps5.cfi.route.core.retval",
         "h.cfi_loader.temporary",
@@ -624,8 +585,6 @@
           "entries": "h.cfi_loader.entries.syscall",
           "rank": 0,
           "exclude": [
-            "ps5.cfi.route.iface.ext_free",
-            "ps5.cfi.route.core.sendsig",
             "ps5.cfi.route.iface.sv_retval",
             "ps5.cfi.route.core.retval",
             "h.cfi_loader.temporary",
@@ -645,8 +604,6 @@
       "deps": [
         "ps5.cfi.table.syscall",
         "h.cfi_loader.entries.syscall",
-        "ps5.cfi.route.iface.ext_free",
-        "ps5.cfi.route.core.sendsig",
         "ps5.cfi.route.iface.sv_retval",
         "ps5.cfi.route.core.retval",
         "h.cfi_loader.temporary",
@@ -662,8 +619,6 @@
           "entries": "h.cfi_loader.entries.syscall",
           "rank": 0,
           "exclude": [
-            "ps5.cfi.route.iface.ext_free",
-            "ps5.cfi.route.core.sendsig",
             "ps5.cfi.route.iface.sv_retval",
             "ps5.cfi.route.core.retval",
             "h.cfi_loader.temporary",
@@ -684,8 +639,6 @@
       "deps": [
         "ps5.cfi.table.upcall",
         "h.cfi_loader.entries.upcall",
-        "ps5.cfi.route.iface.ext_free",
-        "ps5.cfi.route.core.sendsig",
         "ps5.cfi.route.iface.sv_retval",
         "ps5.cfi.route.core.retval",
         "h.cfi_loader.temporary",
@@ -705,8 +658,6 @@
           "entries": "h.cfi_loader.entries.upcall",
           "rank": 0,
           "exclude": [
-            "ps5.cfi.route.iface.ext_free",
-            "ps5.cfi.route.core.sendsig",
             "ps5.cfi.route.iface.sv_retval",
             "ps5.cfi.route.core.retval",
             "h.cfi_loader.temporary",
@@ -731,8 +682,6 @@
       "deps": [
         "ps5.cfi.table.upcall",
         "h.cfi_loader.entries.upcall",
-        "ps5.cfi.route.iface.ext_free",
-        "ps5.cfi.route.core.sendsig",
         "ps5.cfi.route.iface.sv_retval",
         "ps5.cfi.route.core.retval",
         "h.cfi_loader.temporary",
@@ -753,8 +702,6 @@
           "entries": "h.cfi_loader.entries.upcall",
           "rank": 13,
           "exclude": [
-            "ps5.cfi.route.iface.ext_free",
-            "ps5.cfi.route.core.sendsig",
             "ps5.cfi.route.iface.sv_retval",
             "ps5.cfi.route.core.retval",
             "h.cfi_loader.temporary",
@@ -788,8 +735,6 @@
               "entries": "h.cfi_loader.entries.upcall",
               "rank": 0,
               "exclude": [
-                "ps5.cfi.route.iface.ext_free",
-                "ps5.cfi.route.core.sendsig",
                 "ps5.cfi.route.iface.sv_retval",
                 "ps5.cfi.route.core.retval",
                 "h.cfi_loader.temporary",
@@ -816,8 +761,6 @@
       "deps": [
         "ps5.cfi.table.trap",
         "h.cfi_loader.entries.trap",
-        "ps5.cfi.route.iface.ext_free",
-        "ps5.cfi.route.core.sendsig",
         "ps5.cfi.route.iface.sv_retval",
         "ps5.cfi.route.core.retval",
         "h.cfi_loader.temporary",
@@ -839,8 +782,6 @@
           "entries": "h.cfi_loader.entries.trap",
           "rank": 0,
           "exclude": [
-            "ps5.cfi.route.iface.ext_free",
-            "ps5.cfi.route.core.sendsig",
             "ps5.cfi.route.iface.sv_retval",
             "ps5.cfi.route.core.retval",
             "h.cfi_loader.temporary",
@@ -867,8 +808,6 @@
       "deps": [
         "ps5.cfi.table.trap",
         "h.cfi_loader.entries.trap",
-        "ps5.cfi.route.iface.ext_free",
-        "ps5.cfi.route.core.sendsig",
         "ps5.cfi.route.iface.sv_retval",
         "ps5.cfi.route.core.retval",
         "h.cfi_loader.temporary",
@@ -891,8 +830,6 @@
           "entries": "h.cfi_loader.entries.trap",
           "rank": 0,
           "exclude": [
-            "ps5.cfi.route.iface.ext_free",
-            "ps5.cfi.route.core.sendsig",
             "ps5.cfi.route.iface.sv_retval",
             "ps5.cfi.route.core.retval",
             "h.cfi_loader.temporary",

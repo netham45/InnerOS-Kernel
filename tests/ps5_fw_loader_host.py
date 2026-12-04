@@ -48,6 +48,31 @@ def main():
         run(sys.executable, ROOT / 'tools/ps5-fw-table-gen.py', '--check', '--golden-table', golden)
         run('make', '-C', source, 'host-smoke', env=__import__('os').environ |
             {'PS5_FW_GOLDEN_TABLE': str(golden)})
+        blob_ref = tmp / 'table-blob-ref'
+        run('cc', '-std=c11', '-Wall', '-Wextra', '-Werror',
+            '-I' + str(source), '-I' + str(source / 'include'),
+            ROOT / 'tests/ps5_loader_blob_ref.c', source / 'phase3_module1060.c',
+            source / 'phase2_router1060.c', source / 'firmware_profile1060.c',
+            '-o', blob_ref)
+        valid_blob = (source / 'phase3_hello.blob').read_bytes()
+        import struct
+        sys.path.insert(0, str(ROOT / 'ps5'))
+        import loader_blob
+        assert struct.unpack_from('<Q', valid_blob, 40)[0] == loader_blob.table_id_tag()
+        assert (struct.unpack_from('<Q', golden.read_bytes(), 16)[0] ^
+                (struct.unpack_from('<I', golden.read_bytes(), 8)[0] << 56)) == loader_blob.table_id_tag()
+        assert loader_blob.validate(valid_blob)[0] == 0
+        assert int(subprocess.check_output([blob_ref, source / 'phase3_hello.blob'],
+                                           text=True).split()[0]) == 0
+        for label, replacement in (('legacy', 1), ('mismatch', loader_blob.table_id_tag() ^ 1),
+                                   ('schema', loader_blob.table_id_tag() ^ (1 << 56))):
+            bad = bytearray(valid_blob)
+            struct.pack_into('<Q', bad, 40, replacement)
+            bad[96:128] = loader_blob.blob_digest(bad)
+            path = tmp / (label + '.blob')
+            path.write_bytes(bad)
+            assert loader_blob.validate(bad)[0] == loader_blob.CAP_ERROR
+            assert int(subprocess.check_output([blob_ref, path], text=True).split()[0]) == loader_blob.CAP_ERROR
         fake = tmp / 'ps5-fw-loader-host'
         run('cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-I' + str(ROOT / 'tests/ps5_loader_fake_sdk'),
             '-I' + str(source), '-I' + str(source / 'include'),

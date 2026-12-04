@@ -281,6 +281,22 @@ static int step(fwscan *f,Doc *d,int o,Val *v,size_t *matches,int depth){const c
     }
     if(!strcmp(op,"add")){if(v->kind!=VAL_INT||!signed_add(d,prop(d,o,"n"),&n))return LS_NOMATCH;v->n+=n;return LS_MATCH;}
     if(!strcmp(op,"add_ref")){int neg=boolfield(d,o,"neg");if(v->kind!=VAL_INT||neg<0)return LS_NOMATCH;if(!scalar_id(f,field(d,o,"id"),&n))return LS_DEP;v->n+=neg?0-n:n;return LS_MATCH;}
+    if(!strcmp(op,"pack")){
+        int hi=prop(d,o,"high"),lo=prop(d,o,"low");
+        Val upper={0},lower={0};
+        size_t hits=0;
+        int status=steps(f,d,hi,&upper,&hits,depth+1);
+        if(status!=LS_MATCH)return status;
+        hits=0;
+        status=steps(f,d,lo,&lower,&hits,depth+1);
+        if(status!=LS_MATCH)return status;
+        /* Bit 63 tags the runtime-pair form; fixed masks have no tag. */
+        if(upper.kind!=VAL_INT||lower.kind!=VAL_INT||
+           upper.n>UINT32_MAX/2||lower.n>UINT32_MAX)return LS_NOMATCH;
+        v->kind=VAL_INT;
+        v->n=UINT64_C(0x8000000000000000)|(upper.n<<32)|lower.n;
+        return LS_MATCH;
+    }
     if(!strcmp(op,"thunk")){if(v->kind!=VAL_INT||!present(f,v->n,5)||f->img[v->n]!=0xe9)return LS_NOMATCH;v->n=(uint64_t)((int64_t)(v->n+5)+(int32_t)le(f->img+v->n+1,4));return LS_MATCH;}
     if(!strcmp(op,"read")){if(v->kind!=VAL_INT||!numfield(d,o,"width",&n)||(n!=1&&n!=2&&n!=4&&n!=8))return LS_NOMATCH;x=0;if(prop(d,o,"at_off")>=0&&!numfield(d,o,"at_off",&x))return LS_NOMATCH;if(UINT64_MAX-v->n<x||!get(f,v->n+x,(int)n,&y))return LS_NOMATCH;
         /* "end_ptr": the value must be a kernel pointer in [base, base+size], one-past-the-end included. */

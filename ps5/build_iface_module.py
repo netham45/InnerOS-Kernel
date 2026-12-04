@@ -8,6 +8,7 @@ from pathlib import Path
 import struct
 import re
 import subprocess
+from loader_blob import table_id_tag
 
 ROOT = Path(__file__).resolve().parent
 HEADER = struct.Struct('<8sHHIQQQQIIQQQQQ32s')
@@ -62,7 +63,7 @@ def package(image, init, dispatch, image_bytes=None, *, fw_offset=None, fw_capac
         file_size, image_size, filesz = image_bytes, image_bytes, image_bytes - image_offset
     data = bytearray(file_size)
     data[:128] = HEADER.pack(b'PS5BLB1\0', 1, 1, 128, file_size, image_size,
-                             0, 1, 1, 2, 128, syscalls_offset,
+                             0, table_id_tag(), 1, 2, 128, syscalls_offset,
                              init, 0, dispatch, bytes(32))
     data[128:172] = SEGMENT.pack(image_offset, 0, filesz, image_size, 4096, 5)
     data[176:192] = SYSCALL.pack(500, 0, 0, 1, 1)
