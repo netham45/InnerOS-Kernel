@@ -34,6 +34,16 @@ def main():
         source, _ = module.stage_source(Path.home() / 'inneros/InnerOS-Loader', tmp,
                                         ['00-build-knobs', *release['patches']])
         module.apply_patches(source, ['00-build-knobs', *release['patches']])
+        header = (source / 'include/ml_lib.h').read_text()
+        library = (source / 'ml_lib1060.c').read_text()
+        assert 'uint64_t ml_fw_table_kernel(void);' in header
+        accessor = library.split('uint64_t ml_fw_table_kernel(void)', 1)[1].split('uint64_t ml_dispatch(', 1)[0]
+        for required in ('!g_ml.attached', 'g.state_address + PHASE3_FW_SLOT',
+                         'address < 0xffff800000000000ULL', '(address & 7)',
+                         'kernel_copyout(address + off, verify, n)',
+                         'memcmp(g_loader_fw_table_owned + off, verify, n)',
+                         'return address;'):
+            assert required in accessor, required
         golden = tmp / 'golden.bin'
         run(sys.executable, ROOT / 'tools/ps5-fw-table-gen.py', '--check', '--golden-table', golden)
         run('make', '-C', source, 'host-smoke', env=__import__('os').environ |

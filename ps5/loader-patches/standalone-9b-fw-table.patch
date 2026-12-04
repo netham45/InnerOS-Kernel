@@ -973,6 +973,17 @@ diff -r build/fw-cutover-loader-base/src/loader_runtime_support1060.inc build/fw
      return -1;
    *out = pmap;
    return 0;
+diff -r build/fw-cutover-loader-base/src/include/ml_lib.h build/fw-cutover-loader-stage/src/include/ml_lib.h
+--- a/include/ml_lib.h
++++ b/include/ml_lib.h
+@@ -20,3 +20,7 @@
+ int ml_attach(void);
+ 
++/* After successful ml_attach(), returns the validated kernel-resident firmware
++ * table address. Returns 0 if unattached, unreadable, noncanonical or mismatched. */
++uint64_t ml_fw_table_kernel(void);
++
+ /* One raw private-syscall-504 call from the attached process: rax = 504, rdi = op, rsi = a1, rdx = a2, r10 = a3, r8 = a4, r9 = a5.
 diff -r build/fw-cutover-loader-base/src/ml_lib1060.c build/fw-cutover-loader-stage/src/ml_lib1060.c
 --- a/ml_lib1060.c	2026-12-03 07:09:10.010956256 -0700
 +++ b/ml_lib1060.c	2026-12-03 07:31:43.946628287 -0700
@@ -1015,6 +1026,34 @@ diff -r build/fw-cutover-loader-base/src/ml_lib1060.c build/fw-cutover-loader-st
      return 14;
    /* only a process on the firmware's stock vector/table may be cloned (the loader's install requires the same) */
    if (ov != KERNEL_ADDRESS_DATA_BASE + g_fw1060_profile.sysentvec_offset || ot != KERNEL_ADDRESS_DATA_BASE + g_fw1060_profile.sysent_offset)
+@@ -92,3 +101,27 @@
+ }
+ 
++uint64_t ml_fw_table_kernel(void)
++{
++  uint64_t address = 0;
++  uint8_t verify[4096];
++  if (!g_ml.attached || !g_loader_fw_table_owned || !g_loader_fw_table_size ||
++      !g_ml.ga)
++    return 0;
++  phase2_router_global_t g;
++  if (kernel_copyout(g_ml.ga, &g, sizeof(g)) ||
++      phase2_global_validate(&g) || g.state_address == 0 ||
++      g.state_address > UINT64_MAX - PHASE3_FW_SLOT ||
++      kernel_copyout(g.state_address + PHASE3_FW_SLOT, &address, sizeof(address)) ||
++      address < 0xffff800000000000ULL || (address & 7) ||
++      g_loader_fw_table_size > UINT64_MAX - address)
++    return 0;
++  for (size_t off = 0; off < g_loader_fw_table_size; off += sizeof(verify)) {
++    size_t n = g_loader_fw_table_size - off;
++    if (n > sizeof(verify)) n = sizeof(verify);
++    if (kernel_copyout(address + off, verify, n) ||
++        memcmp(g_loader_fw_table_owned + off, verify, n)) return 0;
++  }
++  return address;
++}
++
+ uint64_t ml_dispatch(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t *rdx_out, unsigned char *carry)
 diff -r build/fw-cutover-loader-base/src/paging.c build/fw-cutover-loader-stage/src/paging.c
 --- a/paging.c	2026-12-03 07:09:10.065956254 -0700
 +++ b/paging.c	2026-12-03 07:09:47.596624304 -0700
