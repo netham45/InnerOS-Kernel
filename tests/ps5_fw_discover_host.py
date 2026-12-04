@@ -198,6 +198,27 @@ class DiscoveryHost(unittest.TestCase):
         self.assertEqual((run['exit'], run['state'], run['key']), (1, 'failed:discovery', entries(cache_dir)[0].stem))
         self.assertIn('failed:discovery', run['error'])
 
+    def test_unfinished_previous_run_is_reported(self):
+        # A wedged run leaves snapshot-progress but no matching last-run.json.
+        cache_dir = self.root / 'wedged'
+        cache_dir.mkdir()
+        (cache_dir / 'snapshot-progress').write_text('pid 424242 reading raw 0x4100000 of 0x5fb0000\n')
+        (cache_dir / 'last-run.json').write_text('{"schema":1,"pid":7,"exit":0}\n')
+        image = self.root / 'wedge-tiny.bin'
+        image.write_bytes(bytes(32768))
+        host = call(self.exe, '--image', image, '--cache-dir', cache_dir, '--base', CORPUS['base'],
+                    '--firmware', CORPUS['firmware'], '--soc-id', CORPUS['soc_id'], '--text-end', '0x2000', timeout=30)
+        self.assertEqual(host.returncode, 1, host.stderr)
+        run = last_run(cache_dir)
+        self.assertIn('pid 424242 never finished', run['previous_unfinished'])
+        self.assertIn('0x4100000', run['previous_unfinished'])
+        # Once reported, the record of this run carries its own pid; a completed
+        # progress line (at == end) is never reported.
+        (cache_dir / 'snapshot-progress').write_text('pid 424243 reading raw 0x3c8c000 of 0x3c8c000\n')
+        call(self.exe, '--image', image, '--cache-dir', cache_dir, '--base', CORPUS['base'],
+             '--firmware', CORPUS['firmware'], '--soc-id', CORPUS['soc_id'], '--text-end', '0x2000', timeout=30)
+        self.assertIsNone(last_run(cache_dir)['previous_unfinished'])
+
     def test_early_failure_writes_last_run_without_entry(self):
         image = self.root / 'no-build.bin'
         image.write_bytes(bytes(32768))

@@ -78,7 +78,7 @@ are raw offsets.
 | `{"op":"ref","id":ID}` | | the resolved value of a dep |
 | `{"op":"pattern","scope":SCOPE,"bytes":"..","take":"start\|end\|<capture>","align":N?}` | must match **exactly once** in scope (else the step list fails: 0 → `nomatch`, >1 → `ambiguous`) | match start / end / capture value |
 | `{"op":"thunk"}` | `$` must point at `e9 rel32` | the jump target |
-| `{"op":"read","width":1\|2\|4\|8,"at_off":N?}` | read image bytes at `$+N`; 8-byte reads of kernel pointers are converted to raw offsets (`ptr - base`) when they fall in `[base, base+size)` | value |
+| `{"op":"read","width":1\|2\|4\|8,"at_off":N?,"end_ptr":bool?}` | read image bytes at `$+N`; 8-byte reads of kernel pointers are converted to raw offsets (`ptr - base`) when they fall in `[base, base+size)`. With `"end_ptr":true` (width 8 only) the value must be a kernel pointer in `[base, base+size]` (one-past-the-end allowed) and is always converted | value |
 | `{"op":"table","base":ID,"stride":S,"index":I,"field":F}` | reads u64 at `base + S*I + F`, converts pointer → raw | value |
 | `{"op":"struct_scan","scope":SCOPE,"stride":S,"count":N,"elems":[{"off":O,"width":W,"eq":"0x..","seq":[...]}...],"kptr":[O...]}` | finds the unique offset where element `i` satisfies field `O` == `seq[i]` (or `eq`) and every `kptr` field is a kernel pointer into the image | start offset |
 | `{"op":"xref_u64","scope":SCOPE,"to":"$"}` | unique 8-byte-aligned u64 equal to `base + $` | its offset |
