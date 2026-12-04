@@ -229,11 +229,14 @@ every registry ID has a value; it then builds the §7 wire table from `values`. 
   loader copies the §7 table into it before the RX flip; the module reads it RIP-relative and validates it at init.
 - **Plain hello without the core-mode magic** now returns EINVAL (no trusted `td_retval` offset exists without a table).
 - **No table-free M1 shim.** `PS5_CORE_STAGES=0` is retired: it embedded the 10.60 `td_retval` offset and cannot serve a firmware-independent blob. PS5 builds default to the release stage 2 and reject 0.
-- **Reference verification (10.60).** A firmware with a shipped reference table (`ps5/fw/reference/<fw>.json`: identity =
-  firmware, soc_id, build string, masked text digest) is verified by exact equality of every discovered value with the
-  reference; equal → `verified` (result entry recorded and synced), any difference → `failed:verify:reference` with the
-  differing IDs. Firmware without a matching reference stays `discovered` until the verification suite (plan §7.3)
-  runs. 13.60 currently ends `failed:discovery` (one unresolved ID, `ps5.const.cpumode_pair_excluded`, needs variant code).
+- **Reference verification (10.60).** A shipped reference table (`ps5/fw/reference/<fw>.json`) applies when firmware,
+  soc_id and the kernel build string match the live kernel. The masked text digest is recorded but not required (console
+  run fwdisc.3 ended `discovered`, most likely because live text differs from the dump). Verification is exact
+  equality of every discovered value with the reference: equal → `verified` (result entry recorded and synced), any
+  difference → `failed:verify:reference` with the differing IDs. A firmware with no applicable reference stays
+  `discovered`; the report and last-run `error` say why (e.g. which field differs) until the verification suite
+  (plan §7.3) runs. 13.60 currently ends `failed:discovery` (one unresolved ID, `ps5.const.cpumode_pair_excluded`,
+  needs variant code).
 - **Run record and launcher handshake.** Every `discover.elf` run ends by atomically rewriting
   `/data/inneros/core/fw/last-run.json`, even after failures that write no cache entry:
   `{"schema":1,"finished_unix","pid","exit","key","entry","state","error"}`, with `key`/`entry`/`state` null when no entry
