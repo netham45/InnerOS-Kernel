@@ -127,6 +127,8 @@ lkl_sv_sendsig(void *catcher, void *ksi, void *mask)
                 goto resumed;                   /* completed: the registers are written back, the signal is consumed */
         }
         lkl_vec_regs_from_tf(tf, TD_PCB(td), (u64)-1, &c.regs);
+        if (kt->ia32_process && c.regs.cs == VK->k_UCODESEL)
+            vec_vdso32_signal(kt, tf, &c.regs);
         if (vec_handle(td, kt, &c) != 0)
             return;                             /* the thread left: exit1 never returns in the kernel */
     }

@@ -14,6 +14,7 @@
 #include "vec_perf_layout.h"
 #include "lkl_host.h"
 #include "lkl_prof.h"
+#include <asm/lkl_vdso32_bridge.h>
 
 int lkl_call_on_stack(void *top, int (*fn)(void *), void *arg);      /* core/entry/fault.c */
 
@@ -922,23 +923,45 @@ vec_handle(void *td, struct lkl_ktask *kt, struct vec_call *c)
 
 /* ---- the sysent entry ------------------------------------------------------------------------- */
 
-/* int80 always uses Linux's ia32 table, independently of the process ELF class.
- * Tag only the transport number; Linux removes the tag before seccomp/ptrace. */
-int
-vec_int80(void *td, struct lkl_ktask *kt, void *tf)
+/* Normal completion uses the existing far-call frame. Linux sees the
+ * compat gate instead, so restart, clone, signals and exec can change the
+ * return context normally, without inheriting the private frame. */
+static void
+vec_vdso32_return(void *tf, u64 gate, u32 cs32, u64 native_rsp)
+{
+    if (TF64(tf, tf_rip) == gate + LKL_VDSO32_RETURN &&
+        TF64(tf, tf_rsp) == (u32)(native_rsp + LKL_VDSO32_STACK) &&
+        TF64(tf, tf_cs) == cs32 && TF64(tf, tf_ss) == VK->k_UDATASEL) {
+        TF64(tf, tf_rip) = gate + LKL_VDSO32_LRET;
+        TF64(tf, tf_rsp) = native_rsp;
+        TF64(tf, tf_cs) = VK->k_UCODESEL;
+    }
+}
+
+/* Linux's ia32 table serves both transports. Tag only the number passed to
+ * LKL, which removes the tag before seccomp/ptrace. */
+static int
+vec_ia32(void *td, struct lkl_ktask *kt, void *tf, u64 gate, u32 cs32)
 {
     struct vec_call c;
     u64 nr = TF64(tf, tf_rax) & 0xffffffffull;
     u64 priv = LKL_NR_IA32_TAG | nr;
     u64 trace_t0 = 0;
+    u64 native_rsp = 0;
     int left;
-    VEC_STAT(int80_served);
-    if (TF64(tf, tf_cs) != VK->k_UCODESEL)
+    if (!gate)
+        VEC_STAT(int80_served);
+    if (gate || TF64(tf, tf_cs) != VK->k_UCODESEL)
         VEC_STAT(compat_syscalls);
     c.kind = VC_SYSCALL;
     c.t0 = lkl_vec_perf_on() ? perf_tsc() : 0;
     c.action = 0;
     lkl_vec_regs_from_tf(tf, TD_PCB(td), priv, &c.regs);
+    if (gate) {
+        native_rsp = c.regs.rsp = (u32)c.regs.rsp;
+        c.regs.rcx = (u32)c.regs.r10;        /* native fetch moved saved R10 out of TF_RCX */
+        vec_vdso32_unwind(tf, &c.regs, gate + LKL_VDSO32_RETURN, cs32);
+    }
     c.regs.rax = priv;                          /* the image's rax is the number Linux runs; the arguments stay in ebx/ecx/edx where Linux reads them */
     if (vec_trace_on()) {
         trace_t0 = vec_trace_tsc();
@@ -947,6 +970,8 @@ vec_int80(void *td, struct lkl_ktask *kt, void *tf)
     switch (vec_fast_try_ia32(td, kt, &c.regs)) {
     case VF_DONE:
         (void)lkl_vec_regs_to_tf(tf, TD_PCB(td), &c.regs, kt->ia32_process);
+        if (gate)
+            vec_vdso32_return(tf, gate, cs32, native_rsp);
         if (trace_t0 != 0)
             vec_trace_syscall(kt, (u32)nr, trace_t0, (s32)c.regs.rax, LKL_TRACE_FLAG_IA32 | LKL_TRACE_FLAG_FAST);
         return LKL_VEC_EJUSTRETURN;
@@ -957,7 +982,9 @@ vec_int80(void *td, struct lkl_ktask *kt, void *tf)
         break;
     }
     left = vec_handle(td, kt, &c);
-    if (!left && (u32)c.regs.rax == (u32)-LKL_VEC_ENOSYS_LINUX)
+    if (!left && gate)
+        vec_vdso32_return(tf, gate, cs32, native_rsp);
+    if (!left && !gate && (u32)c.regs.rax == (u32)-LKL_VEC_ENOSYS_LINUX)
         VEC_STAT(int80_enosys);
     if (trace_t0 != 0) {
         int noret = left || ((nr == 11 || nr == 358) && (s32)c.regs.rax >= 0);
@@ -966,6 +993,12 @@ vec_int80(void *td, struct lkl_ktask *kt, void *tf)
             LKL_TRACE_FLAG_IA32 | (noret ? LKL_TRACE_FLAG_NORETURN : 0));
     }
     return LKL_VEC_EJUSTRETURN;
+}
+
+int
+vec_int80(void *td, struct lkl_ktask *kt, void *tf)
+{
+    return vec_ia32(td, kt, tf, 0, 0);
 }
 
 static lkl_u32 ept_track;      /* LKL_EPT_PROBE: record the last syscall of every endpoint (lkl_vec_ept_track_enable) */
@@ -1013,6 +1046,13 @@ lkl_dispatch(void *td, void *uap)
     }
     if (TF64(tf, tf_cs) != VK->k_UCODESEL || vec_entry_is_int80(tf))
         return vec_int80(td, kt, tf);
+    if (kt->ia32_process) {
+        u32 cs32;
+        u64 gate = lkl_ext_user_vdso32_entry(kt->handle, &cs32);
+
+        if (gate && TF64(tf, tf_rip) == gate + LKL_VDSO32_LRET)
+            return vec_ia32(td, kt, tf, gate, cs32);
+    }
     c.kind = VC_SYSCALL;
     c.t0 = lkl_vec_perf_on() ? perf_tsc() : 0;
     lkl_vec_regs_from_tf(tf, TD_PCB(td), TF64(tf, tf_rax), &c.regs);

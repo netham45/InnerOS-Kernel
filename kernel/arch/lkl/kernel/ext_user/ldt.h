@@ -16,6 +16,8 @@ int lkl_ldt_sync_slow(struct task_struct *task);
 int lkl_ldt_sel_check(struct task_struct *task, unsigned int sel, enum lkl_seg_use use, u64 *base);
 u64 lkl_ldt_sync_error_count(void);
 int lkl_ext_user_ldt_snapshot(u64 *out);
+int lkl_ext_user_wine_patch_snapshot(u64 *out);
+extern bool lkl_wine_patch;
 long lkl_ia32_set_thread_area(unsigned long uptr);
 int lkl_tls_clone(struct task_struct *child, unsigned long clone_flags, unsigned long tls_ptr);
 u64 lkl_cs_to_linux(u64 cs);
@@ -26,6 +28,23 @@ long lkl_ia32_ptrace_thread_area(struct task_struct *task, u32 entry,
 struct pt_regs;
 struct lkl_ext_user_segemu;
 long lkl_segemu_apply(struct pt_regs *regs, const struct lkl_ext_user_segemu *rq);
+
+/*
+ * lkl_wine_patch (docs/KERNEL_LKL_SEGMENT_ABI.md section 14): a patched Wine TEB makes the thread load its own TLS alias into %fs directly, without the
+ * #GP the emulation would have answered.  The slot whose alias `sel` is, so Linux's view stays the slot's selector (0x63) exactly as after an emulated
+ * load; -1 otherwise (and always without the parameter).
+ */
+static inline int lkl_wine_alias_slot(const struct thread_struct *thread, unsigned int sel)
+{
+	int k;
+
+	if (!READ_ONCE(lkl_wine_patch) || !lkl_sel_is_ldt(sel))
+		return -1;
+	for (k = 0; k < (int)LKL_TLS_ENTRIES; k++)
+		if (thread->tls[k] && thread->tls_alias[k] && lkl_ldt_sel_of(thread->tls_alias[k]) == sel)
+			return k;
+	return -1;
+}
 
 /*
  * Register-image import of the running task (every entry): learn the native 64-bit selectors, take the Linux-visible fs/gs selectors, make fs_base/gs_base follow an LDT / TLS
@@ -44,10 +63,16 @@ static inline void lkl_ldt_import(struct task_struct *task, const struct lkl_ext
 	if (!lkl_sel_is_ldt((unsigned int)regs->ss))
 		thread->ss64 = (u16)regs->ss;
 	if (unlikely(regs->fs != thread->fs_nat)) {
+		int k = lkl_wine_alias_slot(thread, (unsigned int)regs->fs);
+
 		thread->fs_nat = (u16)regs->fs;
+		if (k >= 0) {
+			thread->fs_sel = LKL_LINUX_SEL_TLS(k);
+			thread->fs_hint = k + 1;
 		/* a program reloading the flat stand-in it read from %fs (stock Wine's set_fs(get_fs())) keeps the slot: the stand-in's base follows the slot's */
-		if (!(thread->ia32_process && regs->fs == LKL_NATIVE_UFSSEL && lkl_tls_slot_of_sel(thread->fs_sel) >= 0))
+		} else if (!(thread->ia32_process && regs->fs == LKL_NATIVE_UFSSEL && lkl_tls_slot_of_sel(thread->fs_sel) >= 0)) {
 			thread->fs_sel = thread->ia32_process && regs->fs == LKL_NATIVE_UFSSEL ? 0 : (u16)regs->fs;
+		}
 	}
 	if (unlikely(regs->gs != thread->gs_nat)) {
 		thread->gs_nat = (u16)regs->gs;

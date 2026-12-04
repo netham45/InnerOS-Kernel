@@ -264,7 +264,7 @@ Receipts `artifacts/contract-segabi/stock-1/` (`w32-11-sw3*.{json,decoded.txt}` 
 | 14.4 | 2.4 us | 3.3 us | 1.5 us |
 | 11.4 | 59 us | 74 us | 50 us |
 
-The core's own entry is ~2-3 us per emulation (`--perf`); the extra ~25 us per #GP on 11.4 is in FreeBSD 11.4's exception path (cause not investigated, and not planned: the upstream Wine patch removes the traps instead). Stock Wine creating a prefix does ~129k emulations: ~0.2 s on 14.4, ~4 s on 11.4; each 32-bit Windows syscall costs one `iretq` emulation. The PS5 kernel is the 11.x line [inf], so the 11.4 figure is the relevant one there.
+The core's own entry is ~2-3 us per emulation (`--perf`); the extra ~25 us per #GP on 11.4 is in FreeBSD 11.4's exception path (cause not investigated, and not planned: the upstream Wine patch removes the traps instead). Stock Wine creating a prefix does ~129k emulations: ~0.2 s on 14.4, ~4 s on 11.4; each 32-bit Windows NT syscall or unix call costs TWO emulations on its normal path (the dispatcher's `movw %dx,%fs` and wow64cpu's `ljmp *(%r14)`; the `iretq` is only the RESET_STATE path), see section 14. The PS5 kernel is the 11.x line [inf], so the 11.4 figure is the relevant one there.  (2026-12-04 remeasurement on current HEAD: about 1.4-1.6 us per emulated #GP unloaded on BOTH tiers; 12-28 us under a lease load, section 14.)
 
 ### 12.2 ELF32 tasks and the pool (TLS rework)
 
@@ -279,4 +279,73 @@ Entry numbers named by a register read: `mov %fs,%ax` / `mov %gs,%ax` return the
 process-wide, used by every thread it starts) pass that value's index back as the `entry_number` of `CLONE_SETTLS` / `set_thread_area`.  `lkl_tls_slot_of_native_index` maps an entry number outside
 12..14 that is the index of the flat FS / GS stand-in (2 / 3) or of the register's current native selector to the slot that register holds in the calling thread; otherwise EINVAL as on
 Linux.  `lkl_ldt_import` keeps a thread's slot when the program reloads the flat stand-in it read (the stand-in's base is exported equal to the slot's, whatever the limit).
+
+## 14. Stock-Wine transition patch (user ruling 2026-12-04; boot parameter `lkl_wine_patch=1`, default off)
+
+**Why.** Under stock WoW64 Wine every 32-bit NT syscall and every 32-bit unix call (each GL / Vulkan thunk) pays two emulated `#GP`s on its normal path: the dispatcher's
+`movw %dx,%fs` with 0x63 (`dlls/ntdll/unix/signal_x86_64.c:3176-3180`, `:3444-3448`; the callback entry `:1805-1809` with `%ax`) and wow64cpu's `ljmp *(%r14)` to 0x23
+(`dlls/wow64cpu/cpu.c:208-214`, `:268-274`).  Each is a full Linux entry on the CPU lease: ~1.5 us unloaded, 12-28 us per emulation under a lease load (measured below).
+The review behind this design: the selector is never in the faulting instruction, so "patch the instruction" means patching the DATA or CODE it came from.
+
+**What is patched (exactly two things; `kernel/arch/lkl/kernel/wine_patch.h` pure templates, `ext_user/ldt.c` `lkl_wine_patch_fs` / `lkl_wine_patch_cs`):**
+- **P-FS (data, per thread).** When the emulation completes a register-form `movw %dx|%ax,%fs` of 0x63 in 64-bit mode and the 13 bytes before it are exactly
+  `66 41 8b 95|85 <disp32> 66 85 d2|c0 74 02` (Wine's `movw disp32(%r13),%dx|%ax; testw; jz +2`), r13 is the thread's GS base with NT_TIB.Self (TEB+0x30) pointing to
+  itself, disp32 lies in the TEB's GdiTebBatch (0x2f0..0x7d7, 4-aligned; 0x338 in Wine 11) and the resulting address is aligned and still holds 0x63: that DWORD
+  (`amd64_thread_data()->fs`) becomes the thread's own TLS alias selector. Only the thread itself reads it (through `%r13` / `%gs`), and Wine reinitializes it
+  (zeroed TEB, `fs = fs32_sel`) before a reused TEB serves another thread (`dlls/ntdll/unix/virtual.c:4080-4107`, `signal_x86_64.c:2792`).
+- **P-CS (code, once per process and site).** When the emulation completes an `ljmp *(%r14)` (`41 ff 2e`) to 0x23 whose m16:32 is at r14, the 31 bytes before it are
+  exactly wow64cpu's tail `movl 0xb8(%r13),%edx; movl %edx,(%rsp); movl 0xbc(%r13),%edx; movl %edx,4(%rsp); movl 0xc4(%r13),%r14d; xchgq %r14,%rsp` (either xchg
+  encoding), r13 is TEB `TlsSlots[WOW64_TLS_CPURESERVED]` + 4 and the CPU area's SegCs is 0x23: the 7-byte `movl 0xbc(%r13),%edx` (rip-21) becomes `mov $alias,%edx`
+  + `xchg %ax,%ax` (`ba imm32 66 90`, same boundaries).  On that path SegCs is always the `cs32_sel` the entry just stored (a changed context takes the RESET_STATE
+  `iretq` path, `cpu.c:206-207`), so the constant is what the load gave, mapped; Wine-visible state (CPU-area SegCs, `GetThreadContext`) stays 0x23.  Only a private,
+  executable, non-device mapping is patched (VM_EXEC, VM_MAYWRITE, none of VM_SHARED/VM_MAYSHARE/VM_IO/VM_PFNMAP/VM_MIXEDMAP/VM_HUGETLB): the file on disk and other
+  processes never change. Under the mmap write lock, recheck the full template and CPU-area identity before taking a private anonymous page with GUP
+  (FOLL_FORCE | FOLL_WRITE | FOLL_SPLIT_PMD). The MMU notifier synchronously revokes every native projection of the page, and the PTE remains clear
+  while the 7 bytes change. The next native fetch faults and projects the complete updated page. The alias is LDT index N-1 of the mm, installed for
+  its lifetime (fork copies the table and page; exec drops both).
+- **Linux's view stays Linux's.** A native load of a thread's own TLS alias maps back to the slot's selector (0x63) in `lkl_ldt_import` (`lkl_wine_alias_slot`), exactly
+  as after an emulated load; signal frames / ptrace keep showing cs 0x23 (`lkl_cs_to_linux`).
+- **Stale-copy guard.** With the parameter, a cleared TLS slot keeps its (now null) alias index until the thread exits or execs (`lkl_tls_install`), so a stale copy of
+  the alias selector faults like Linux's cleared GDT slot instead of reaching a descriptor another thread was given later (`wine32_sim w11stale`).
+
+**Not patched:** the RESET_STATE `iretq` (`cpu.c:225-233`: its CS legitimately varies, e.g. Win16 selectors), `leave_handler`'s `mov fs32_sel,%fs` (one process-wide global,
+per-thread aliases), any other byte sequence, selector or instruction, 32-bit code.  All of those keep the emulation, which remains the complete fallback: an unmatched
+template, a refused write, a read-only TEB or a shared mapping changes nothing and completes the instruction as before.  Counters (`SNAPSHOT ext-user`):
+`wine_patch_enabled`, `wine_patch_fs`, `wine_patch_cs`, `wine_patch_declined`, `wine_patch_failed`, `wine_tls_reserved`.
+
+**Compatibility limits.** Wine can report the native TLS alias in 32-bit `SegFs`, causing `GetThreadSelectorEntry` to take its LDT path. A `CLONE_VM` child in
+a different native process must enter Linux before executing patched compat transitions so its native LDT is projected. Neither patch removes the need for a
+working initial `#GP` delivery (unverified on PS5).
+
+**Template coverage of shipped Wine (byte scan of the binaries, `artifacts/wine32-transit/template-scan.txt`):** WineHQ `wine-stable-amd64_11.0.0.0~noble-1`, Arch
+`wine-11.23-1` and Kron4ek `wine-11.0-amd64-wow64` each carry exactly 3 FS sites in `x86_64-unix/ntdll.so` (disp32 0x338) and 2 CS sites in `x86_64-windows/wow64cpu.dll`
+(xchg `4c 87 f4`); the remaining `movw %dx|%ax,%fs` sites (`leave_handler`) do not match.  WineHQ's amd64 package ships no `i386-windows` DLLs, so 32-bit programs
+there run with its separate i386 (ELF32) build [inf: from the package layout]; the patch matters for pure-WoW64 builds (Arch, Kron4ek and similar).
+
+**Tests.** Host: `tests/core_wine_patch_host.py` (the templates against the host assembler's encoding of Wine's source text, every single-byte mutation, the disp32
+range, the replacement bytes for every table size) + `tests/core_wine_patch_mutation.py` (33 mutants, 0 survivors); `tests/core_entry_host.py` (the snapshot group).
+VM: `scripts/core-segemu.py` runs `fixtures/wine32_sim.c` w11* modes (Wine's byte-exact sequences on a Wine-shaped TEB / CPU area: patch bounds, 8 concurrent threads
+on the first code patch, 32 threads reusing one TEB, fork, signals inside patched compat code, the four negative cases tmpl / shared / private / read-only TEB, the
+stale-copy guard) and the bench / benchload rows; `scripts/core-segemu-wine.py` runs the unmodified Kron4ek WoW64 Wine 11.0 (prefix creation and a 32-bit NT-syscall
+program).
+
+### 14.1 Measured (slot 6, production blobs, 2026-12-04; ledgers `artifacts/wine32-transit/`)
+
+`wine32_sim bench`: one round trip = Wine's byte-exact `%fs` load + far jump into compat code, back by `ljmp` to the runtime cs64, plus the raw `arch_prctl(ARCH_SET_FS)`
+Wine's dispatcher entry makes without FSGSBASE; 20000 timed round trips; "load" = 4 threads of another process entering Linux back to back (`uname`).  Baseline =
+HEAD 95439d31 (blob f06cf77e..), off/on = the patch blob 9c51b5ec.. without / with `lkl_wine_patch=1`.  us per round trip (emulated #GPs per round trip):
+
+| tier | baseline | patch off | **patch on** | baseline under load | patch on under load | w11neg (one byte off, never patched) on / on under load |
+|---|---|---|---|---|---|---|
+| 14.4 | 2.82 (2.0) | 3.91 (2.0) | **0.84 (0.0002)** | 37.1 | **11.9** | 3.33 / 37.5 |
+| 11.4 | 2.93 (2.0) | 3.15 (2.0) | **0.90 (0.0002)** | 77.4 | **15.2** | 3.91 / 95.1 |
+
+Per emulated #GP the core's own service (TSC around `vec_handle`, `vec_segemu_redirect_cycles`) is 0.6-0.9 us unloaded and 12-28 us under the load (the CPU lease);
+what is left with this patch alone is the one `arch_prctl` Linux entry per round trip. Gates, both tiers, patch on: `w11` 2 emulations
+in 100000 round trips (`wine_patch_fs` 1, `wine_patch_cs` 1, TEB DWORD = the alias 0xff7, the code imm = the cs32 alias 0xfff, the executable on disk unchanged); 8
+threads racing the first code patch + 32 threads reusing one TEB: 0 bad loops, 8 distinct aliases, 46-48 emulations (= 2 x 8 + 32, the expected maximum); fork child 0
+new emulations; tmpl never patched (2 per round, code unchanged); shared executable mapping never patched (code unchanged, only the TEB DWORD); private anonymous copy
+patched; read-only TEB not patched (`wine_patch_failed` per round, emulated each time, still correct); 1983 / 1994 SIGALRMs (14.4 / 11.4) inside patched compat code,
+0 frame mismatches, frames showing cs 0x23; stale-copy probe faults (`wine_tls_reserved` 1); `wine32_sim all` and `ldt_cs32 all` unchanged.  Patch off: every counter 0,
+every row as baseline.
 

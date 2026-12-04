@@ -12,13 +12,19 @@
 #include <linux/timekeeper_internal.h>
 #include <vdso/datapage.h>
 
+#include <asm/ext_user.h>
 #include <asm/host_ops.h>
 #ifdef CONFIG_LKL_EXT_USER_QUARTET
 #include <asm/ext_user_mm.h>
 #endif
+#include <asm/lkl_vdso32_bridge.h>
 #include <asm/page.h>
 #include <asm/vdso.h>
 #include <asm/vdso/vsyscall.h>
+
+#ifdef CONFIG_COMPAT
+#include "ldt.h"
+#endif
 
 #define LKL_VVAR_DATA_OFFSET 128UL
 #define LKL_VVAR_PAGES 4UL
@@ -33,8 +39,16 @@ static struct page *lkl_vvar_page;
 static void *lkl_vdso_text_data;
 static const struct vdso_image *lkl_vdso_image;
 #ifdef CONFIG_COMPAT
-static void *lkl_vdso32_text_data;
+static u8 *lkl_vdso32_text_data;
 static const struct vm_special_mapping lkl_vdso32_mapping;
+static bool lkl_vdso32_syscall_requested;
+static bool lkl_vdso32_syscall_ready;
+
+static int __init vdso32_syscall_setup(char *value)
+{
+	return kstrtobool(value, &lkl_vdso32_syscall_requested) == 0;
+}
+__setup("lkl_ia32_vdso_syscall=", vdso32_syscall_setup);
 #endif
 static struct arch_vdso_data lkl_tsc_data;
 static bool lkl_tsc_ready;
@@ -388,7 +402,7 @@ static int lkl_vdso_mremap(const struct vm_special_mapping *mapping,
 			   struct vm_area_struct *new_vma)
 {
 	(void)mapping;
-	new_vma->vm_mm->context.vdso = (void __user *)new_vma->vm_start;
+	WRITE_ONCE(new_vma->vm_mm->context.vdso, (void __user *)new_vma->vm_start);
 	return 0;
 }
 
@@ -410,7 +424,56 @@ unsigned long lkl_ia32_vsyscall(void)
 	return (unsigned long)current->mm->context.vdso +
 		vdso_image_32.sym___kernel_vsyscall;
 }
+
+/* The native selector is known when the core registers the LDT ops, before
+ * publishing any endpoint. Leave the ELF's original int80 gates untouched
+ * when the option is off. No mapped guest text is modified. */
+void lkl_vdso32_set_native_cs(unsigned int selector)
+{
+	const struct vdso_image *image = &vdso_image_32;
+	u8 *gate, *sig, *rt_sig;
+
+	if (!lkl_vdso32_syscall_requested || !lkl_vdso32_text_data ||
+	    lkl_vdso32_syscall_ready || !selector)
+		return;
+
+	gate = lkl_vdso32_text_data + image->sym___kernel_vsyscall;
+	sig = lkl_vdso32_text_data + image->sym___kernel_sigreturn +
+	      LKL_VDSO32_SIGRETURN_INT;
+	rt_sig = lkl_vdso32_text_data + image->sym___kernel_rt_sigreturn +
+		 LKL_VDSO32_RT_SIGRETURN_INT;
+	memcpy(gate + LKL_VDSO32_CS_IMMEDIATE, &selector, sizeof(selector));
+	gate[0] = sig[0] = rt_sig[0] = 0xeb;
+	gate[1] = LKL_VDSO32_FARCALL - LKL_VDSO32_RETURN;
+	sig[1] = gate - (sig + 2);
+	rt_sig[1] = gate - (rt_sig + 2);
+	smp_store_release(&lkl_vdso32_syscall_ready, true);
+}
 #endif
+
+unsigned long lkl_ext_user_vdso32_entry(struct lkl_external_task *handle,
+				      unsigned int *cs32)
+{
+#ifdef CONFIG_COMPAT
+	struct task_struct *task;
+	struct mm_struct *mm;
+	unsigned long base;
+
+	if (!smp_load_acquire(&lkl_vdso32_syscall_ready))
+		return 0;
+	task = lkl_ext_user_task_struct_unbound(handle);
+	if (!task || !READ_ONCE(task->thread.ia32_process))
+		return 0;
+	/* Only the task's native owner calls this, so exec cannot drop its mm. */
+	mm = READ_ONCE(task->mm);
+	base = mm ? (unsigned long)READ_ONCE(mm->context.vdso) : 0;
+	if (base) {
+		*cs32 = lkl_ldt_sel_of(LKL_LDT_ALIAS_CS32);
+		return base + vdso_image_32.sym___kernel_vsyscall;
+	}
+#endif
+	return 0;
+}
 
 static const struct vm_special_mapping lkl_vvar_mapping = {
 	.name = "[vvar]",

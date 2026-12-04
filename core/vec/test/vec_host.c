@@ -22,6 +22,7 @@
 #include "lkl_host.h"
 #include "mock_bsd.h"
 #include "ext_user_if.h"
+#include <asm/lkl_vdso32_bridge.h>
 
 unsigned lkl_mm_shortage_backoff(void) { return 0; }      /* core/mm (not linked here): the fault-entry backoff */
 
@@ -78,6 +79,14 @@ static long ext_common(int k, void *task, struct lkl_vec_regs *r)
 { g_ext[k].calls++; g_ext[k].task = task; g_ext[k].in = *r; if (g_ext[k].mutate) g_ext[k].mutate(r); return g_ext[k].ret; }
 long lkl_ext_user_syscall(void *task, struct lkl_vec_regs *r) { return ext_common(E_SYS, task, r); }
 long lkl_ext_user_resume(void *task, struct lkl_vec_regs *r) { return ext_common(E_RESUME, task, r); }
+
+static unsigned long g_vdso32_entry;
+unsigned long lkl_ext_user_vdso32_entry(void *task, unsigned int *cs32)
+{
+    CHECK(task != NULL);
+    *cs32 = 0x87;
+    return g_vdso32_entry;
+}
 long lkl_ext_user_page_fault(void *task, lkl_u64 a, lkl_u32 e, struct lkl_vec_regs *r)
 { g_ext[E_PF].address = a; g_ext[E_PF].err = e; return ext_common(E_PF, task, r); }
 long lkl_ext_user_fault(void *task, int sig, int code, lkl_u64 a, lkl_u32 t, lkl_u32 e, struct lkl_vec_regs *r)
@@ -171,6 +180,7 @@ static void reset_world(void)
     g_exit1_calls = 0; g_nlock = 0; memset(g_lockevents, 0, sizeof(g_lockevents));
     g_dead = 0; g_entry_result = 0; g_entry_calls = 0; g_stack_set_calls = g_stack_cleared = 0; g_cos_calls = 0;
     g_ops_calls = 0; g_ops_ret = 0; g_fwd_calls = 0; g_tdsignal_sig = 0;
+    g_vdso32_entry = 0;
     lkl_vec_set_ops(NULL);
     memset((void *)&lkl_core_kabi.reserved, 0, 0);
 }
@@ -559,6 +569,129 @@ static void t_int80(void)
     vec_test_kernel_base = saved_base;
     g_td.td_frame = &g_tf;
 #undef I80_SETUP
+}
+
+static void bridge_setup(void)
+{
+    reset_world();
+    setup_frame();
+    g_kt.ia32_process = 1;
+    g_vdso32_entry = 0xf7000000;
+    g_tf.tf_rip = g_vdso32_entry + LKL_VDSO32_LRET;
+    g_tf.tf_rsp = 0xffffc100;
+    g_tf.tf_rax = 0x1234567800000003ull;
+    g_tf.tf_rcx = 0x9876;        /* FreeBSD saved the bridge's r10 here */
+    g_tf.tf_fs = 0;
+    g_tf.tf_gs = 0xa7;
+}
+
+static void mut_bridge_restart(struct lkl_vec_regs *r)
+{
+    r->rip -= 2;
+    r->rax = 3;
+}
+
+static void mut_bridge_handler(struct lkl_vec_regs *r)
+{
+    r->rip = 0x40001234;
+    r->rsp = 0xffffa000;
+}
+
+static void t_vdso32_bridge(void)
+{
+    struct lkl_vec_stats before, after;
+    ksiginfo_t k;
+
+    bridge_setup();
+    umem_clear();
+    lkl_vec_stats_get(&before);
+    g_ext[E_SYS].mutate = mut_int80_trap_ret;
+    CHECK_EQ(lkl_fetch_syscall_args(&g_td), 0);
+    CHECK_EQ(lkl_dispatch(&g_td, NULL), LKL_VEC_EJUSTRETURN);
+    CHECK_EQ(g_ext[E_SYS].calls, 1);
+    CHECK_EQ(g_ext[E_SYS].in.orig_rax, LKL_NR_IA32_TAG | 3);
+    CHECK_EQ(g_ext[E_SYS].in.rcx, 0x9876);
+    CHECK_EQ(g_ext[E_SYS].in.rbx, g_tf.tf_rbx);
+    CHECK_EQ(g_ext[E_SYS].in.rdx, g_tf.tf_rdx);
+    CHECK_EQ(g_ext[E_SYS].in.rsi, g_tf.tf_rsi);
+    CHECK_EQ(g_ext[E_SYS].in.rdi, g_tf.tf_rdi);
+    CHECK_EQ(g_ext[E_SYS].in.rbp, g_tf.tf_rbp);
+    CHECK_EQ(g_ext[E_SYS].in.cs, 0x87);
+    CHECK_EQ(g_ext[E_SYS].in.fs, 0);
+    CHECK_EQ(g_ext[E_SYS].in.gs, 0xa7);
+    CHECK_EQ(g_ext[E_SYS].in.rsp, 0xffffc100 + LKL_VDSO32_STACK);
+    CHECK_EQ(g_ext[E_SYS].in.rip, g_vdso32_entry + LKL_VDSO32_RETURN);
+    CHECK_EQ(g_tf.tf_rax, 0x1234);
+    CHECK_EQ(g_tf.tf_rcx, 0x9876);
+    CHECK_EQ(g_tf.tf_cs, 0x43);
+    CHECK_EQ(g_tf.tf_rsp, 0xffffc100);
+    CHECK_EQ(g_tf.tf_rip, g_vdso32_entry + LKL_VDSO32_LRET);
+    CHECK_EQ(g_copyin_calls, 0);
+    lkl_vec_stats_get(&after);
+    CHECK_EQ(after.int80_served, before.int80_served);
+    CHECK_EQ(after.exceptions, before.exceptions);
+    CHECK_EQ(after.compat_syscalls, before.compat_syscalls + 1);
+
+    bridge_setup();
+    g_fast_rc = VF_DONE;
+    g_fast_rax = 777;
+    lkl_fetch_syscall_args(&g_td);
+    lkl_dispatch(&g_td, NULL);
+    CHECK_EQ(g_ext[E_SYS].calls, 0);
+    CHECK_EQ(g_tf.tf_rax, 777);
+    CHECK_EQ(g_tf.tf_rcx, 0x9876);
+    CHECK_EQ(g_tf.tf_cs, 0x43);
+    CHECK_EQ(g_tf.tf_rsp, 0xffffc100);
+    CHECK_EQ(g_tf.tf_rip, g_vdso32_entry + LKL_VDSO32_LRET);
+    g_fast_rc = VF_NORMAL;
+
+    bridge_setup();
+    g_ext[E_SYS].mutate = mut_bridge_restart;
+    lkl_fetch_syscall_args(&g_td);
+    lkl_dispatch(&g_td, NULL);
+    CHECK_EQ(g_tf.tf_cs, 0x87);
+    CHECK_EQ(g_tf.tf_rip, g_vdso32_entry);
+    CHECK_EQ(g_tf.tf_rsp, 0xffffc100 + LKL_VDSO32_STACK);
+    CHECK_EQ(g_tf.tf_rax, 3);
+
+    bridge_setup();
+    g_ext[E_SYS].mutate = mut_bridge_handler;
+    lkl_fetch_syscall_args(&g_td);
+    lkl_dispatch(&g_td, NULL);
+    CHECK_EQ(g_tf.tf_cs, 0x87);
+    CHECK_EQ(g_tf.tf_rip, 0x40001234);
+    CHECK_EQ(g_tf.tf_rsp, 0xffffa000);
+
+    /* Kicks before and after the actual syscall must save compat state. */
+    const unsigned int offsets[] = { LKL_VDSO32_LONG, LKL_VDSO32_SYSCALL, LKL_VDSO32_LRET };
+    for (unsigned int i = 0; i < sizeof(offsets) / sizeof(offsets[0]); i++) {
+        bridge_setup();
+        g_tf.tf_rip = g_vdso32_entry + offsets[i];
+        mk_ksi(&k, lkl_core_kabi.k_LKL_KICK_SIG, 0, 0, 0);
+        lkl_sv_sendsig(NULL, &k, NULL);
+        CHECK_EQ(g_ext[E_RESUME].calls, 1);
+        CHECK_EQ(g_ext[E_RESUME].in.cs, 0x87);
+        CHECK_EQ(g_ext[E_RESUME].in.rcx, 0x9876);
+        CHECK_EQ(g_ext[E_RESUME].in.rsp, 0xffffc100 + LKL_VDSO32_STACK);
+        CHECK_EQ(g_ext[E_RESUME].in.rip, g_vdso32_entry +
+                 (offsets[i] == LKL_VDSO32_LRET ? LKL_VDSO32_RETURN : 0));
+    }
+
+    /* Disabled, wrong task ABI, or a different IP: keep the x86-64 route. */
+    for (unsigned int i = 0; i < 3; i++) {
+        bridge_setup();
+        g_tf.tf_rax = 3;
+        if (i == 0)
+            g_vdso32_entry = 0;
+        else if (i == 1)
+            g_kt.ia32_process = 0;
+        else
+            g_tf.tf_rip++;
+        lkl_fetch_syscall_args(&g_td);
+        lkl_dispatch(&g_td, NULL);
+        CHECK_EQ(g_ext[E_SYS].in.orig_rax, 3);
+        CHECK_EQ(g_ext[E_SYS].in.cs, 0x43);
+    }
 }
 
 static void t_finish(void)
@@ -2092,6 +2225,7 @@ int main(void)
     t_ia32_gdt();
     t_int80();
     t_int80_trap();
+    t_vdso32_bridge();
     t_signal_map();
     t_kick();
     printf("core/vec host test (%s): %d checks, %d failed\n",

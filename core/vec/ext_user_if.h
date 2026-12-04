@@ -17,6 +17,7 @@
 
 long lkl_ext_user_syscall(void *task, struct lkl_vec_regs *regs);
 long lkl_ext_user_resume(void *task, struct lkl_vec_regs *regs);
+unsigned long lkl_ext_user_vdso32_entry(void *task, unsigned int *cs32);
 #define LKL_SCLAT_OUT 8                                           /* out[0..5] step stamps, [6] ns the task itself ran Linux code in the entry (0 = unknown), [7] 1 = the microbenchmark thread (comm "sclat"); mirror of asm/cpu_acct.h */
 int  lkl_external_task_phase(void *task, lkl_u64 *since);             /* lease-free entry phase: 1 lkl_cpu_get, 2 bind, 3 body, 4 not in an entry (ps5: ept stuck) */
 int  lkl_external_task_sclat_get(void *task, lkl_u64 *out);           /* the last syscall entry of a task while profiling bit 3 is on (once; 0 = none): the per-syscall held time and the sclat per-stage recorder */

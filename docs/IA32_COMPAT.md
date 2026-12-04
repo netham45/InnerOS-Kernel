@@ -152,6 +152,25 @@ How a selector the hardware cannot resolve (FreeBSD's GDT stops at entry 12) rea
   entries (nothing, as on Linux, until it writes one).  Fixtures: `ia32_tls3 ldtwide`, `ldtalias`.
 * The hosted-ABI deviation of the earlier design (one slot, index 3, flat descriptors only, `update_gdt_*base` required) is gone.
 
+## Native syscall transport for the i386 vDSO
+
+Boot with `--cmdline 'lkl_ia32_vdso_syscall=1'` to enable the bridge (default
+off). `AT_SYSINFO`, the i386 vDSO time fallbacks, and the vDSO's two signal
+restorers use a far call to the host's native 64-bit user selector and execute
+`syscall`. The core recognizes the exact return IP in the current ELF32
+task's vDSO and dispatches Linux's i386 syscall table without decoding user
+instructions. Ordinary completion returns through `lretl`. Linux sees the
+compat EIP/ESP and original argument registers; signal delivery, syscall
+restart and clone use that unwind state, not the private far-call frame.
+
+This does not change an application's own `int $0x80` instructions or
+libc's inline syscall sites. On PS5 those still take the protection-fault
+route. The full `fixtures/ia32.sh run` deliberately covers both transports.
+For an isolated counter check, run `fixtures/ia32.sh bridge DIR` (or spawn
+`DIR/vdso-bridge` directly). It exercises a restarted read and a vDSO
+signal return with no raw `int $0x80`; `vec_int80_served` and
+`vec_exceptions` should not increase across that run.
+
 ## Fixtures and evidence
 
 `sh fixtures/ia32.sh build DIR` builds static hello, an int80/AT_SYSINFO

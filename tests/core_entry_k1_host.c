@@ -219,6 +219,7 @@ void arch_local_irq_restore(unsigned long f) { (void)f; }
 int lkl_ext_user_mm_profile_snapshot(unsigned long long *n, unsigned long long *f) { *n = 7171; *f = 3; return 0; }
 int lkl_ext_user_lockless_profile_snapshot(unsigned long long *maps, unsigned long long *violations) { *maps = 5151; *violations = 0; return 0; }
 int lkl_ext_user_ldt_snapshot(unsigned long long *o) { o[0] = 512; o[1] = 447; o[2] = 7; o[3] = 4242; o[4] = 447; o[5] = 2; return 0; }
+int lkl_ext_user_wine_patch_snapshot(unsigned long long *o) { o[0] = 1; o[1] = 31; o[2] = 2; o[3] = 9; o[4] = 0; o[5] = 4; return 0; }
 int lkl_ext_user_fault_log_snapshot(unsigned long long *rec, unsigned long long *drops, unsigned long long *supp) { *rec = 8181; *drops = 3; *supp = 2; return 0; }
 int lkl_ext_user_entry_diag_snapshot(unsigned long long *o)
 {
@@ -415,6 +416,7 @@ unsigned long lkl_host_stack_untouched(const void *lo, unsigned long size) { (vo
 /* LKL ext_user entry points referenced by core/vec (never called by these tests) */
 long lkl_ext_user_syscall(void *t, void *r) { (void)t; (void)r; return 0; }
 long lkl_ext_user_resume(void *t, void *r) { (void)t; (void)r; return 0; }
+unsigned long lkl_ext_user_vdso32_entry(void *t, unsigned int *cs32) { (void)t; (void)cs32; return 0; }
 long lkl_ext_user_fault(void *t, int a, int b, unsigned long long c, unsigned d, void *e) { (void)t; (void)a; (void)b; (void)c; (void)d; (void)e; return 0; }
 long lkl_ext_user_page_fault(void *t, unsigned long long a, unsigned b, void *r) { (void)t; (void)a; (void)b; (void)r; return 0; }
 long lkl_ext_user_segemu(void *t, const void *q, void *r) { (void)t; (void)q; (void)r; return 100; }   /* LKL_EXT_USER_SEGEMU_DECLINED */
@@ -1786,7 +1788,8 @@ static void test_k7_snapshots(void)
     CHECK_EQ(ext.size, sizeof(ext)); CHECK_EQ(ext.version, LKL_SNAP_EXT_USER_VERSION); CHECK_EQ(ext.state, LKL_STATE_RUNNING);
     CHECK_EQ(ext.uaccess_bytes, 4096); CHECK_EQ(ext.uaccess_pages, 3); CHECK_EQ(ext.raw_pointer_rejections, 17);
     CHECK_EQ(ext.native_ready_hits, 11); CHECK_EQ(ext.native_ready_misses, 22);
-    CHECK_EQ(ext.valid, 0x3ff); CHECK_EQ(ext.ldt_entries, 512); CHECK_EQ(ext.ldt_tls_capacity, 447); CHECK_EQ(ext.ldt_tls_exhausted, 7); CHECK_EQ(ext.ldt_tls_exhausted_tgid, 4242); CHECK_EQ(ext.ldt_tls_exhausted_live, 447); CHECK_EQ(ext.ldt_sync_errors, 2); CHECK_EQ(ext.entry_diag_count[0], 600); CHECK_EQ(ext.entry_diag_count[3], 603); CHECK_EQ(ext.entry_diag_last_syscall[2], 702); CHECK_EQ(ext.entry_diag_last_result[0], (unsigned long long)-5); CHECK_EQ(ext.entry_diag_drops, 41); CHECK_EQ(ext.entry_diag_suppressed, 42); CHECK_EQ(ext.fault_log_recorded, 8181); CHECK_EQ(ext.fault_log_drops, 3); CHECK_EQ(ext.fault_log_suppressed, 2); CHECK_EQ(ext.lockless_maps, 5151); CHECK_EQ(ext.mm_notifiers_live, 7171); CHECK_EQ(ext.mm_init_failures, 3); CHECK_EQ(ext.dead_unwinds, 6161); CHECK_EQ(ext.dead_unwind_blocked, 6262); CHECK_EQ(ext.lockless_switch_violations, 0);
+    CHECK_EQ(ext.valid, 0x7ff); CHECK_EQ(ext.ldt_entries, 512); CHECK_EQ(ext.ldt_tls_capacity, 447); CHECK_EQ(ext.ldt_tls_exhausted, 7); CHECK_EQ(ext.ldt_tls_exhausted_tgid, 4242); CHECK_EQ(ext.ldt_tls_exhausted_live, 447); CHECK_EQ(ext.ldt_sync_errors, 2); CHECK_EQ(ext.entry_diag_count[0], 600); CHECK_EQ(ext.entry_diag_count[3], 603); CHECK_EQ(ext.entry_diag_last_syscall[2], 702); CHECK_EQ(ext.entry_diag_last_result[0], (unsigned long long)-5); CHECK_EQ(ext.entry_diag_drops, 41); CHECK_EQ(ext.entry_diag_suppressed, 42); CHECK_EQ(ext.fault_log_recorded, 8181); CHECK_EQ(ext.fault_log_drops, 3); CHECK_EQ(ext.fault_log_suppressed, 2); CHECK_EQ(ext.lockless_maps, 5151); CHECK_EQ(ext.mm_notifiers_live, 7171); CHECK_EQ(ext.mm_init_failures, 3); CHECK_EQ(ext.dead_unwinds, 6161); CHECK_EQ(ext.dead_unwind_blocked, 6262); CHECK_EQ(ext.lockless_switch_violations, 0);
+    CHECK_EQ(ext.wine_patch_enabled, 1); CHECK_EQ(ext.wine_patch_fs, 31); CHECK_EQ(ext.wine_patch_cs, 2); CHECK_EQ(ext.wine_patch_declined, 9); CHECK_EQ(ext.wine_patch_failed, 0); CHECK_EQ(ext.wine_tls_reserved, 4);
     CHECK_EQ(ext.fault_calls, 2000); CHECK_EQ(ext.fault_max_lease_cycles, 2011);
     CHECK_EQ(ext.fault_class_calls[0], 2012); CHECK_EQ(ext.fault_class_blocks[7], 2027); CHECK_EQ(ext.fault_class_cycles[7], 2035);
     CHECK_EQ(ext.inval_count[0][0], 3000); CHECK_EQ(ext.inval_count[8][7], 3071); CHECK_EQ(ext.inval_count[1][2], 3010);
@@ -1795,7 +1798,7 @@ static void test_k7_snapshots(void)
     sn.buf_len = sizeof(ext); m_native_ready_rc = -95;           /* a group the kernel build lacks: zeros, valid bit clear, no error */
     memset(&ext, 0xaa, sizeof(ext));
     CHECK_EQ(ctlk(LKL_CTL_SNAPSHOT, &sn), 0);
-    CHECK_EQ(ext.valid, 0x3fb); CHECK_EQ(ext.native_ready_hits, 0); CHECK_EQ(ext.fault_calls, 2000);
+    CHECK_EQ(ext.valid, 0x7fb); CHECK_EQ(ext.native_ready_hits, 0); CHECK_EQ(ext.fault_calls, 2000);
     m_native_ready_rc = -5;                                      /* any other failure is an error */
     CHECK_EQ(ctlk(LKL_CTL_SNAPSHOT, &sn), LKL_EINVAL);
     m_native_ready_rc = 0;

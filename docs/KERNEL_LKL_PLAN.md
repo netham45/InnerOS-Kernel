@@ -453,6 +453,12 @@ and no fallback. The emulation itself is only the mapping of those two selector 
 32-bit TLS alias per thread, written through the `modify_ldt` layer of the Linux mm, docs/KERNEL_LKL_SEGMENT_ABI.md §11). `int $0x80` is handled separately
 (§3.6) and is not decoded.
 
+**Wine transition patch (user ruling 2026-12-04; boot parameter `lkl_wine_patch=1`, default off).** When the Linux side completes one of the emulated forms above it may,
+only after a byte-exact comparison of Wine 11's own instruction sequence at a fixed offset before the decoded instruction (never a scan), make the next transitions of
+that code not fault: P-FS rewrites the thread's own TEB DWORD that Wine's dispatcher loads into `%fs` (0x63 -> the thread's TLS alias), P-CS replaces the one 7-byte
+`movl 0xbc(%r13),%edx` before wow64cpu's `ljmp *(%r14)` with `mov $cs32_alias,%edx; nop` in private executable memory, by a cross-modifying-code-safe page update.
+Nothing else is patched; an unmatched case keeps the emulation.  Exact conditions: docs/KERNEL_LKL_SEGMENT_ABI.md §14.
+
 ### 3.4 Asynchronous Linux signals and FreeBSD-originated signals
 
 **Task running user code on any CPU.** The arch hook `lkl_external_signal_wake` (external_tasks.h:80) calls

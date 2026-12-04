@@ -1014,6 +1014,7 @@ int lkl_external_task_get_exe_path(void *h, char *buf, unsigned len)
 { LINUX_CALL(); struct ltask *t = h; int n = snprintf(buf, len, "/mock/exe/%d", t->pid); return n; }
 int lkl_external_task_get_comm(void *h, char c[16]) { LINUX_CALL(); struct ltask *t = h; memcpy(c, t->comm, 16); return 0; }
 int lkl_ext_user_ia32_task(void *h) { LINUX_CALL(); (void)h; return 0; }
+unsigned long lkl_ext_user_vdso32_entry(void *h, unsigned int *cs32) { (void)h; (void)cs32; return 0; }
 int lkl_ext_user_lifecycle_abort(void *h)
 { LINUX_CALL(); struct ltask *t = h; atomic_fetch_add(&c_l_abort, 1); if (!t->lc_pending || !t->lc_taken || t->owner != t_td) return -22;
   if (t->lc.child) { ((struct ltask *)t->lc.child)->rolled_back = 1; }

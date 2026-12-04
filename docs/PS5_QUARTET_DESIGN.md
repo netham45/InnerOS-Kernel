@@ -40,8 +40,14 @@ allocator normally maps individual 4 KiB pages, which the PS5 alias mapper
 cannot represent. The LKL PS5 quartet build instead starts with 16 KiB-aligned
 per-CPU units and populates/reclaims whole 16 KiB, order-2 backed granules
 (`kernel/arch/lkl/kernel/smp.c`, `kernel/mm/percpu-vm.c`). The FreeBSD build
-retains 4 KiB units and pages; UP uses the direct-map per-CPU allocator. This
-fix is source-level until the next CI build and console run confirm it.
+retains 4 KiB units and pages; UP uses the direct-map per-CPU allocator.
+
+The FreeBSD 16 KiB quartet shim must also align RAM byte zero to 16 KiB.
+`ARCH_PFN_OFFSET` is derived from that address, so an order-2 allocation
+appears misaligned to `shmem_mmap` when `kva_alloc` returns a merely 4 KiB
+aligned arena. The shim over-reserves one granule, aligns the mapped RAM base,
+and frees the original full reservation. A 512 MiB, four-vCPU VM boot exercises
+the dynamic per-CPU vmalloc path that exposed this invariant.
 
 Phases 1 and 2 are implemented as a default-off clean cutover:
 

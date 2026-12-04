@@ -230,7 +230,7 @@ static void exec_entry(const char *path)
 }
 
 /* Run on the dynamically linked fixture so glibc exposes the ELF32 vDSO
- * in its loader namespace. Test both clock widths and the int80 fallback. */
+ * in its loader namespace. Test both clock widths and the syscall fallback. */
 static void vdso_clock(void)
 {
 	struct { int64_t sec, nsec; } ts64;
@@ -264,7 +264,7 @@ static void vdso_clock(void)
 	require(ret == t && t >= tv.tv_sec, "i386 vDSO time");
 	require(clock32(CLOCK_THREAD_CPUTIME_ID, &now) == 0 &&
 		clock64(CLOCK_THREAD_CPUTIME_ID, &ts64) == 0 &&
-		clock32(-1, &now) == -EINVAL, "i386 vDSO int80 fallback");
+		clock32(-1, &now) == -EINVAL, "i386 vDSO syscall fallback");
 	dlclose(vdso);
 	puts("ia32 vDSO clocks PASS");
 }

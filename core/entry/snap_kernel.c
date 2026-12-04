@@ -17,6 +17,7 @@ extern int lkl_ext_user_uaccess_profile_snapshot(lkl_u64 *bytes, lkl_u64 *pages)
 extern int lkl_ext_user_lockless_profile_snapshot(lkl_u64 *maps, lkl_u64 *violations);
 extern int lkl_ext_user_fault_log_snapshot(lkl_u64 *recorded, lkl_u64 *drops, lkl_u64 *suppressed);
 extern int lkl_ext_user_ldt_snapshot(lkl_u64 *out);
+extern int lkl_ext_user_wine_patch_snapshot(lkl_u64 *out);
 extern int lkl_ext_user_entry_diag_snapshot(lkl_u64 *out14);
 extern int lkl_ext_user_mm_profile_snapshot(lkl_u64 *notifiers_live, lkl_u64 *init_failures);
 extern lkl_u64 lkl_ext_user_uaccess_guard_rejections(void);
@@ -106,6 +107,18 @@ lkl_core_snap_ext_user_fill(void *arg)
             o->ldt_entries = l[0]; o->ldt_tls_capacity = l[1]; o->ldt_tls_exhausted = l[2];
             o->ldt_tls_exhausted_tgid = l[3]; o->ldt_tls_exhausted_live = l[4]; o->ldt_sync_errors = l[5];
             o->valid |= LKL_SNAP_EXT_USER_V_LDT;
+        } else if (r != -95) {
+            return LKL_EINVAL;
+        }
+    }
+    {
+        lkl_u64 w[6];
+
+        r = lkl_ext_user_wine_patch_snapshot(w);
+        if (r == 0) {
+            o->wine_patch_enabled = w[0]; o->wine_patch_fs = w[1]; o->wine_patch_cs = w[2];
+            o->wine_patch_declined = w[3]; o->wine_patch_failed = w[4]; o->wine_tls_reserved = w[5];
+            o->valid |= LKL_SNAP_EXT_USER_V_WINEPATCH;
         } else if (r != -95) {
             return LKL_EINVAL;
         }

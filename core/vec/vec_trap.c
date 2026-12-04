@@ -26,6 +26,8 @@ lkl_sv_trap(void *td)
     VEC_STAT(page_faults);
     c.kind = VC_PFAULT;
     lkl_vec_regs_from_tf(tf, TD_PCB(td), (u64)-1, &c.regs);
+    if (kt->ia32_process && c.regs.cs == VK->k_UCODESEL)
+        vec_vdso32_signal(kt, tf, &c.regs);
     c.address = TF64(tf, tf_addr);
     c.error_code = (u32)TF64(tf, tf_err);
     c.action = 0;

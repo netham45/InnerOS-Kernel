@@ -12,16 +12,21 @@
  * learn at their next entry; a selector used before that entry faults natively and is a normal SIGSEGV/SIGBUS).
  */
 #include <linux/errno.h>
+#include <linux/highmem.h>
+#include <linux/init.h>
 #include <linux/mm.h>
 #include <linux/mmap_lock.h>
+#include <linux/mmu_notifier.h>
+#include <linux/pgtable.h>
 #include <linux/sched.h>
 #include <linux/sched/signal.h>
-#include <linux/mm.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <asm/ext_user.h>
 #include <asm/processor.h>
+#include <asm/vdso.h>
 #include "ldt.h"
+#include "../wine_patch.h"
 
 struct lkl_ldt {
 	u32 nr;			/* entries held (1..lkl_ldt_entries) */
@@ -65,6 +70,9 @@ int lkl_ext_user_register_ldt_ops(const struct lkl_ext_user_ldt_ops *ops)
 	if (old && old != ops)
 		return -EBUSY;
 	WRITE_ONCE(lkl_ldt_entries, lkl_ldt_clamp(ops->max_entries));	/* before any task can write an LDT: the ops are registered at BOOT */
+#ifdef CONFIG_COMPAT
+	lkl_vdso32_set_native_cs(ops->native_cs64);
+#endif
 	return 0;
 }
 
@@ -85,6 +93,45 @@ int lkl_ext_user_ldt_snapshot(u64 *out)
 	out[3] = __atomic_load_n(&lkl_tls_exhausted_tgid, __ATOMIC_RELAXED);
 	out[4] = __atomic_load_n(&lkl_tls_exhausted_live, __ATOMIC_RELAXED);
 	out[5] = __atomic_load_n(&lkl_ldt_sync_errors, __ATOMIC_RELAXED);
+	return 0;
+}
+
+/*
+ * Stock-Wine transition patch (docs/KERNEL_LKL_SEGMENT_ABI.md section 14; user ruling 2026-12-04, AGENTS.md "Wine WoW64 selector-transition patch").
+ * Boot parameter lkl_wine_patch=1, default off: without it nothing below runs and the emulation alone serves every transition.  Counted, never printed:
+ * fs = TEB DWORDs rewritten, cs = code loads replaced, declined = an emulated Wine-selector #GP that did not match a template or a check, failed = a
+ * template matched but the write did not happen, tls_reserved = a cleared TLS slot that kept its alias index (so a stale copy of it faults).
+ */
+bool lkl_wine_patch __read_mostly;
+
+static int __init lkl_wine_patch_setup(char *str)
+{
+	return !kstrtobool(str, &lkl_wine_patch);
+}
+__setup("lkl_wine_patch=", lkl_wine_patch_setup);
+
+static u64 lkl_wine_patch_fs_count;
+static u64 lkl_wine_patch_cs_count;
+static u64 lkl_wine_patch_declined;
+static u64 lkl_wine_patch_failed;
+static u64 lkl_wine_tls_reserved;
+
+static void lkl_wine_count(u64 *counter)
+{
+	__atomic_add_fetch(counter, 1, __ATOMIC_RELAXED);
+}
+
+/* SNAPSHOT ext-user wine_patch_*: out[0] enabled, out[1] fs, out[2] cs, out[3] declined, out[4] failed, out[5] tls_reserved. */
+int lkl_ext_user_wine_patch_snapshot(u64 *out)
+{
+	if (!out)
+		return -EINVAL;
+	out[0] = READ_ONCE(lkl_wine_patch);
+	out[1] = __atomic_load_n(&lkl_wine_patch_fs_count, __ATOMIC_RELAXED);
+	out[2] = __atomic_load_n(&lkl_wine_patch_cs_count, __ATOMIC_RELAXED);
+	out[3] = __atomic_load_n(&lkl_wine_patch_declined, __ATOMIC_RELAXED);
+	out[4] = __atomic_load_n(&lkl_wine_patch_failed, __ATOMIC_RELAXED);
+	out[5] = __atomic_load_n(&lkl_wine_tls_reserved, __ATOMIC_RELAXED);
 	return 0;
 }
 
@@ -546,8 +593,16 @@ static long lkl_tls_install(struct task_struct *task, struct mm_struct *mm, u32 
 		}
 		if (!ret && idx)
 			ret = lkl_ldt_set_locked(mm, task, idx, need ? desc : 0, false);
-		if (!ret)
-			thread->tls_alias[slot] = need ? idx : 0;
+		if (!ret) {
+			/*
+			 * lkl_wine_patch: a cleared slot keeps its (now null) alias index until the thread exits or execs, so a stale copy of the selector in user
+			 * memory (a patched Wine TEB) faults like Linux's cleared GDT slot instead of reaching another thread's descriptor once the index is reused.
+			 */
+			if (!need && idx && READ_ONCE(lkl_wine_patch))
+				lkl_wine_count(&lkl_wine_tls_reserved);
+			else
+				thread->tls_alias[slot] = need ? idx : 0;
+		}
 		mmap_write_unlock(mm);
 		if (ret)
 			return ret;
@@ -762,6 +817,182 @@ void lkl_ldt_export_tls(struct task_struct *task, struct lkl_ext_user_regs *out)
 	out->gs_base = thread->gs_base = base;
 }
 
+/* ---- stock-Wine transition patch (../wine_patch.h, docs/KERNEL_LKL_SEGMENT_ABI.md section 14; boot parameter lkl_wine_patch) --------------------------------- */
+
+/*
+ * P-FS.  The faulting `movw %dx|%ax,%fs` of a Wine dispatcher (the FS template) loaded Linux's TLS selector of slot k from a DWORD of the thread's own TEB
+ * (r13 = the TEB = the GS base, NT_TIB.Self points to itself, the DWORD still holds that selector): store the slot's alias selector there instead, so the
+ * thread's next loads need no #GP.  Only this thread reads that DWORD (through %r13 / %gs), and the alias is this thread's own for its lifetime.
+ */
+static void lkl_wine_patch_fs(const struct pt_regs *regs, int k)
+{
+	struct thread_struct *thread = &current->thread;
+	unsigned char b[LKL_WP_FS_BEFORE + LKL_WP_FS_INSN];
+	unsigned long ea;
+	u64 self;
+	u32 cur;
+	long d;
+
+	if (regs->ip < LKL_WP_FS_BEFORE || copy_from_user(b, (const void __user *)(regs->ip - LKL_WP_FS_BEFORE), sizeof(b)))
+		goto declined;
+	d = lkl_wp_match_fs(b);
+	if (d < 0 || regs->r13 != thread->gs_base || !thread->tls_alias[k])
+		goto declined;
+	if (get_user(self, (const u64 __user *)(regs->r13 + LKL_WP_TEB_SELF)) || self != regs->r13)
+		goto declined;
+	ea = regs->r13 + (unsigned long)d;
+	if (!IS_ALIGNED(ea, sizeof(cur)) || get_user(cur, (const u32 __user *)ea) || cur != LKL_LINUX_SEL_TLS(k))
+		goto declined;
+	if (put_user((u32)lkl_ldt_sel_of(thread->tls_alias[k]), (u32 __user *)ea)) {
+		lkl_wine_count(&lkl_wine_patch_failed);
+		return;
+	}
+	lkl_wine_count(&lkl_wine_patch_fs_count);
+	return;
+declined:
+	lkl_wine_count(&lkl_wine_patch_declined);
+}
+
+/* Private executable memory only: never a shared mapping (its file or its other mappers would change), never device or hugetlb memory. */
+static bool lkl_wine_vma_patchable(const struct vm_area_struct *vma)
+{
+	return (vma->vm_flags & VM_EXEC) && (vma->vm_flags & VM_MAYWRITE) &&
+	       !(vma->vm_flags & (VM_SHARED | VM_MAYSHARE | VM_IO | VM_PFNMAP | VM_MIXEDMAP | VM_HUGETLB));
+}
+
+/* Read authoritative guest bytes with mmap_lock already held. GUP must not drop the lock. */
+static bool lkl_wine_read_locked(struct mm_struct *mm, unsigned long addr, void *out, size_t len)
+{
+	u8 *dst = out;
+
+	while (len) {
+		struct page *page;
+		size_t offset = offset_in_page(addr);
+		size_t n = min_t(size_t, len, PAGE_SIZE - offset);
+		const u8 *kaddr;
+
+		if (get_user_pages_remote(mm, addr, 1, 0, &page, NULL) != 1)
+			return false;
+		kaddr = kmap_local_page(page);
+		memcpy(dst, kaddr + offset, n);
+		kunmap_local(kaddr);
+		put_page(page);
+		addr += n;
+		dst += n;
+		len -= n;
+	}
+	return true;
+}
+
+/*
+ * Replace the matched Wine CS load with `new` (all seven bytes within one page).
+ * -EACCES and -EINVAL are non-matches; other negative errno means the write failed.
+ * Cross-modifying-code safety (x86 SDM vol. 3 8.1.3): no CPU may fetch the bytes while they change.  Under the mmap write lock (no Linux fault can map
+ * the page meanwhile, so nothing can project it natively): GUP with FOLL_FORCE | FOLL_WRITE gives this mm its own anonymous copy of the page (a file
+ * page stays untouched); the MMU notifier start synchronously revokes the page from every native projection of the mm (ext_user mm_pte_notifier.inc);
+ * the PTE is cleared while the bytes change (a lockless walker sees no page) and set again afterwards.  The next native fetch faults and projects the
+ * complete new bytes.
+ */
+static int lkl_wine_code_replace(const struct pt_regs *regs, unsigned long addr, const u8 *new)
+{
+	enum { len = LKL_WP_CS_LOAD_LEN };
+	struct mm_struct *mm = current->mm;
+	unsigned long page_addr = addr & PAGE_MASK;
+	struct mmu_notifier_range range;
+	struct vm_area_struct *vma;
+	struct page *page = NULL;
+	spinlock_t *ptl;
+	pte_t *ptep, pte;
+	u8 *kaddr;
+	u8 b[LKL_WP_CS_BEFORE + LKL_WP_CS_INSN];
+	u64 slot;
+	u32 segcs;
+	int ret;
+
+	if (!mm || (page_addr != ((addr + len - 1) & PAGE_MASK)))
+		return -EINVAL;
+	mmap_read_lock(mm);
+	vma = vma_lookup(mm, addr);
+	ret = vma && lkl_wine_vma_patchable(vma) ? 0 : -EACCES;
+	mmap_read_unlock(mm);
+	if (ret)
+		return ret;
+	if (mmap_write_lock_killable(mm))
+		return -EINTR;
+	vma = vma_lookup(mm, addr);
+	ret = -EACCES;
+	if (!vma || !lkl_wine_vma_patchable(vma))
+		goto unlock;
+	if (!lkl_wine_read_locked(mm, regs->ip - LKL_WP_CS_BEFORE, b, sizeof(b)) || !lkl_wp_match_cs(b) ||
+	    !lkl_wine_read_locked(mm, current->thread.gs_base + LKL_WP_TEB_CPURESERVED, &slot, sizeof(slot)) ||
+	    slot + 4 != regs->r13 ||
+	    !lkl_wine_read_locked(mm, regs->r13 + LKL_WP_CPU_SEGCS, &segcs, sizeof(segcs)) || segcs != LKL_LINUX_SEL_CS32)
+		goto unlock;
+	ret = get_user_pages_remote(mm, addr, 1, FOLL_FORCE | FOLL_WRITE | FOLL_SPLIT_PMD, &page, NULL);
+	if (ret != 1) {
+		page = NULL;
+		ret = ret < 0 ? ret : -EFAULT;
+		goto unlock;
+	}
+	ret = -EAGAIN;
+	if (!PageAnon(page) || !PageAnonExclusive(page) || PageCompound(page))
+		goto put;
+	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, mm, page_addr, page_addr + PAGE_SIZE);
+	mmu_notifier_invalidate_range_start(&range);
+	ret = -EAGAIN;
+	ptep = get_locked_pte(mm, page_addr, &ptl);
+	if (ptep) {
+		pte = ptep_get(ptep);
+		if (pte_present(pte) && pte_pfn(pte) == page_to_pfn(page)) {
+			pte = ptep_clear_flush(vma, page_addr, ptep);
+			kaddr = kmap_local_page(page);
+			if (!memcmp(kaddr + offset_in_page(addr), lkl_wp_cs_original(), len)) {
+				memcpy(kaddr + offset_in_page(addr), new, len);
+				ret = 0;
+			} else {
+				ret = -ESTALE;
+			}
+			kunmap_local(kaddr);
+			set_pte_at(mm, page_addr, ptep, pte);
+		}
+		pte_unmap_unlock(ptep, ptl);
+	}
+	mmu_notifier_invalidate_range_end(&range);
+put:
+	put_page(page);
+unlock:
+	mmap_write_unlock(mm);
+	return ret;
+}
+
+/*
+ * P-CS.  The faulting `ljmp *(%r14)` to Linux's 0x23 is wow64cpu's far-jump tail (the CS template), r13 is the thread's CPU area (TEB TlsSlots[
+ * WOW64_TLS_CPURESERVED] + 4) and its SegCs is 0x23: replace the load of that SegCs by `mov $alias,%edx`.  On this path SegCs is always the cs32_sel the
+ * entry just stored (a changed context takes the RESET_STATE iretq path instead, cpu.c:206-207), so the constant is what the load would have given, mapped.
+ * The alias is index N-1 of the mm's table, installed for the life of the mm (fork copies table and page, exec drops both).
+ */
+static void lkl_wine_patch_cs(const struct pt_regs *regs, const struct lkl_ext_user_segemu *rq, unsigned int sel)
+{
+	unsigned char b[LKL_WP_CS_BEFORE + LKL_WP_CS_INSN], repl[LKL_WP_CS_LOAD_LEN];
+	unsigned long at = regs->ip - LKL_WP_CS_LOAD_OFF;
+	int r;
+
+	if (rq->len != LKL_WP_CS_INSN || rq->ea != regs->r14 || regs->ip < LKL_WP_CS_BEFORE ||
+	    copy_from_user(b, (const void __user *)(regs->ip - LKL_WP_CS_BEFORE), sizeof(b)) || !lkl_wp_match_cs(b))
+		goto declined;
+	lkl_wp_cs_replacement(sel, repl);
+	r = lkl_wine_code_replace(regs, at, repl);
+	if (r == -EACCES || r == -EINVAL)
+		goto declined;
+	if (r < 0)
+		lkl_wine_count(&lkl_wine_patch_failed);
+	else
+		lkl_wine_count(&lkl_wine_patch_cs_count);
+	return;
+declined:
+	lkl_wine_count(&lkl_wine_patch_declined);
+}
+
 /*
  * Complete a user #GP that the core decoded (struct lkl_ext_user_segemu).  `regs` is the task's pt_regs for the faulting state.  Linux's selector numbers are
  * mapped, everything else is declined WITHOUT changing anything:
@@ -785,6 +1016,8 @@ long lkl_segemu_apply(struct pt_regs *regs, const struct lkl_ext_user_segemu *rq
 		sel = lkl_cs32_alias_sel();
 		if (!sel)
 			return LKL_EXT_USER_SEGEMU_DECLINED;
+		if (READ_ONCE(lkl_wine_patch))
+			lkl_wine_patch_cs(regs, rq, sel);	/* before ip moves: the template is read relative to the faulting instruction */
 		regs->ip = m.off;
 		regs->cs = sel;
 		return 0;
@@ -834,6 +1067,9 @@ long lkl_segemu_apply(struct pt_regs *regs, const struct lkl_ext_user_segemu *rq
 			thread->fs_base = base;
 			thread->fs_hint = k + 1;
 		}
+		if (READ_ONCE(lkl_wine_patch) && k == 0 && !gs && !compat && !(rq->flags & LKL_SEGEMU_F_MEM) &&
+		    lkl_tls_needs_alias(thread, thread->tls[k]))
+			lkl_wine_patch_fs(regs, k);
 		regs->ip += rq->len;
 		if (compat)
 			regs->ip = (u32)regs->ip;

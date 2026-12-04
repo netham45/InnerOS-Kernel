@@ -387,6 +387,7 @@ class Qualification:
                     command = [cc, '-std=gnu11', '-O2', '-g', '-static', '-pthread', '-fno-pie', '-no-pie', '-Wall', '-Wextra']
                     if name == 'kmod_threads': command += ['-mavx2']
                     if name == 'desktop_guest': command += ['-I', str(ROOT / 'src/lkl')]
+                    if name == 'wine32_sim': command += ['-fno-stack-protector', '-fcf-protection=none']   # its signal handler runs before libc's FS base is back
                     self.local('build-' + name, [*command, str(source), '-o', str(output)])
                 output.chmod(0o755)
                 shutil.copy2(output, fixture_root / output.name)

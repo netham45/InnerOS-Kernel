@@ -14,12 +14,12 @@
 #define VDSO_HAS_CLOCK_GETRES 1
 
 #ifdef BUILD_VDSO32
-static __always_inline long lkl_vdso_int80(unsigned long nr,
-					    unsigned long arg0, void *arg1)
+static __always_inline long lkl_vdso32_syscall(unsigned long nr,
+					      unsigned long arg0, void *arg1)
 {
 	long ret;
 
-	asm volatile("int $0x80" : "=a" (ret)
+	asm volatile("call __lkl_vdso32_syscall" : "=a" (ret)
 		     : "0" (nr), "b" (arg0), "c" (arg1) : "memory", "cc");
 	return ret;
 }
@@ -27,31 +27,31 @@ static __always_inline long lkl_vdso_int80(unsigned long nr,
 static __always_inline long
 clock_gettime_fallback(clockid_t clock, struct __kernel_timespec *ts)
 {
-	return lkl_vdso_int80(403, clock, ts);
+	return lkl_vdso32_syscall(403, clock, ts);
 }
 
 static __always_inline long
 clock_gettime32_fallback(clockid_t clock, struct old_timespec32 *ts)
 {
-	return lkl_vdso_int80(265, clock, ts);
+	return lkl_vdso32_syscall(265, clock, ts);
 }
 
 static __always_inline long
 gettimeofday_fallback(struct __kernel_old_timeval *tv, struct timezone *tz)
 {
-	return lkl_vdso_int80(78, (unsigned long)tv, tz);
+	return lkl_vdso32_syscall(78, (unsigned long)tv, tz);
 }
 
 static __always_inline long
 clock_getres_fallback(clockid_t clock, struct __kernel_timespec *ts)
 {
-	return lkl_vdso_int80(406, clock, ts);
+	return lkl_vdso32_syscall(406, clock, ts);
 }
 
 static __always_inline long
 clock_getres32_fallback(clockid_t clock, struct old_timespec32 *ts)
 {
-	return lkl_vdso_int80(266, clock, ts);
+	return lkl_vdso32_syscall(266, clock, ts);
 }
 #else
 static __always_inline long
