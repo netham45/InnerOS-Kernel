@@ -660,6 +660,7 @@ int lkl_ext_user_mm_init(struct task_struct *task, struct mm_struct *mm)
 #ifdef CONFIG_LKL_EXT_USER_QUARTET
 	spin_lock_init(&context->quartet.lock);
 	INIT_LIST_HEAD(&context->quartet.claims);
+	init_waitqueue_head(&context->quartet.claim_wait);
 #endif
 	INIT_LIST_HEAD(&context->projectors);
 	atomic64_set(&context->uaccess_generation, 1);

@@ -55,15 +55,16 @@ Phases 1 and 2 are implemented as a default-off clean cutover:
    holds `mmap_lock` read and `projection_lock`, samples all four PTEs under one PTL, computes each slot's access from its own VMA/PTE (the faulting slot uses
    the real access and neighbours use their maximum PTE-granted access), and pins every present RAM page across the host call.  A DIRECT granule emits one
    complete MAP with an aligned owner offset and four access nibbles. hostshm/non-RAM is `-ERANGE`. MIXED drops `projection_lock`, claims just that
-   granule for repair, and reclassifies; after two repair attempts a still-mixed granule is retried on a later fault after a short interruptible sleep,
-   not signalled as an I/O error.  Fault-around and sequential prefault are disabled in quartet builds.  PTE/notifier revocations remain exact 4 KiB
+   granule for repair, and reclassifies. A conflicting repair waits for that granule's owner; if a still-mixed granule has no waitable owner or folio,
+   two unsuccessful repairs defer it to a later fault after a short interruptible sleep. Fault-around and sequential prefault are disabled in quartet builds. PTE/notifier revocations remain exact 4 KiB
    UNMAP/PROTECT operations.
 2. **Anonymous placement (K2).** Before the ordinary anonymous fault allocates a page, a managed private-anonymous, non-uffd VMA whose whole granule is
    `pte_none` gets one zeroed order-2 buddy allocation.  It is split into four independent base folios; every slot inside that same VMA is charged, rmap/LRU
    installed and mapped, and the unused slots are freed immediately.  Allocation or a racing neighbour falls back to Linux's ordinary one-page path.  Managed
    quartet mms never install the shared zero page.
 3. **Repair (K3).** `lkl_quartet_rehome()` requires `mmap_lock` read and no `projection_lock`. The per-mm `quartet.lock` only adds or removes a
-   stack-owned claim; a colliding repair retries without waiting for the owner, and other granules do not wait for it. The owner reclassifies under
+   stack-owned claim; a colliding fault drops mmap/projection locks, waits killably for that claim's release, and revalidates the VMA and PTEs.
+   The waiter is queued before checking the claim, and release wakes only waiters for that granule. The owner reclassifies under
    one PTL, rejects special/DMA-pinned pages, and pins the sources. Order-2 allocation, anon-vma setup, memcg charge, swap throttling and shared
    folio split/migration run with neither lock held. The private path starts a whole-granule `MMU_NOTIFY_CLEAR` invalidation before copying. A second PTL pass requires every PTE to be `pte_same` and repeats
    the DMA-pin check before any mutation.  Commit clears each old PTE, transfers rmap/accounting to a new exclusive anonymous folio, preserves young, dirty,
@@ -76,8 +77,8 @@ Phases 1 and 2 are implemented as a default-off clean cutover:
    bounded-shortage retry count. When a source page is still in another CPU's pending LRU batch, the fault flushes all CPUs' LRU additions once per
    granule-fault sequence, then retries isolation. For locked/writeback folios it retains a page reference and releases mmap/projection locks before
    sleeping interruptibly on the actual lock or writeback completion. The Linux scheduler temporarily releases the vCPU lease while it sleeps;
-   a new fault revalidates the page and mappings. Other PTE/claim/migration races retain a short interruptible retry nap. Counters distinguish
-   each retry reason, LRU flush and folio wait.
+   a new fault revalidates the page and mappings. Other PTE and migration races retain a short interruptible retry nap. Counters distinguish
+   each retry reason, LRU flush, folio wait and contended claim wait.
    `qstage_*` counts, total and peak TSC cover lock acquisition/hold and each repair stage. `locked` and `locked_reclaim` record elapsed cycles and
    allocator direct-reclaim entries while the quartet lock was held; `reclaim` does not include memcg-only reclaim or kswapd. The oldest active repair
    and projection owner include their Linux PID, mm ID, stage and elapsed cycles. `projection_lock` still serializes native installs/revokes, and its

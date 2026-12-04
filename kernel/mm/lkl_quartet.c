@@ -92,13 +92,69 @@ void lkl_quartet_trace_reclaim(void)
 		atomic64_inc(&m->locked_reclaim);
 }
 
-/* A claim excludes only another repair of the same granule, never ordinary
- * faults, reclaim or a different granule in this mm. Conflicts use the
- * native fault's existing unlocked -EAGAIN retry. */
+/* serial->lock held. A claim excludes only another repair of the same
+ * granule, not ordinary faults, reclaim or a different granule. */
+static bool quartet_claimed(struct lkl_quartet_serial *serial, unsigned long base)
+{
+	struct lkl_quartet_trace *entry;
+
+	list_for_each_entry(entry, &serial->claims, claim)
+		if (entry->base == base)
+			return true;
+	return false;
+}
+
+struct quartet_claim_waiter {
+	wait_queue_entry_t entry;
+	unsigned long base;
+};
+
+static int quartet_claim_wake(wait_queue_entry_t *entry, unsigned int mode,
+			      int flags, void *key)
+{
+	struct quartet_claim_waiter *waiter =
+		container_of(entry, struct quartet_claim_waiter, entry);
+
+	if (waiter->base != (unsigned long)key)
+		return 0;
+	return autoremove_wake_function(entry, mode, flags, key);
+}
+
+static atomic_long_t lkl_quartet_claim_waits;
+
+int lkl_quartet_wait_claim(struct mm_struct *mm, unsigned long address)
+{
+	struct lkl_quartet_serial *serial = lkl_ext_user_quartet_serial(mm);
+	struct quartet_claim_waiter waiter = {
+		.base = ALIGN_DOWN(address, LKL_QUARTET_SIZE),
+	};
+	int error;
+
+	init_wait_entry(&waiter.entry, 0);
+	waiter.entry.func = quartet_claim_wake;
+	atomic_long_inc(&lkl_quartet_claim_waits);
+	for (;;) {
+		bool claimed;
+
+		error = prepare_to_wait_event(&serial->claim_wait, &waiter.entry,
+					      TASK_KILLABLE);
+		/* Check after publishing the waiter; if the owner already left,
+		 * there is nothing to sleep for even if its wake missed us. */
+		spin_lock(&serial->lock);
+		claimed = quartet_claimed(serial, waiter.base);
+		spin_unlock(&serial->lock);
+		if (!claimed || error)
+			break;
+		schedule();
+	}
+	finish_wait(&serial->claim_wait, &waiter.entry);
+	return error;
+}
+
 static bool quartet_claim(struct lkl_quartet_serial *serial,
 			  struct lkl_quartet_trace *trace, bool add)
 {
-	struct lkl_quartet_trace *entry;
+	bool wake = false;
 	bool ok = true;
 	u64 start = lkl_cpu_acct_tsc(), acquired, held;
 
@@ -106,16 +162,14 @@ static bool quartet_claim(struct lkl_quartet_serial *serial,
 	acquired = lkl_cpu_acct_tsc();
 	WRITE_ONCE(trace->locked, true);
 	if (add) {
-		list_for_each_entry(entry, &serial->claims, claim) {
-			if (entry->base == trace->base) {
-				ok = false;
-				break;
-			}
-		}
+		ok = !quartet_claimed(serial, trace->base);
 		if (ok)
 			list_add(&trace->claim, &serial->claims);
 	} else {
 		list_del(&trace->claim);
+		/* Waiters enqueue before checking under this same lock. Either we
+		 * observe the waiter, or its condition sees the removed claim. */
+		wake = waitqueue_active(&serial->claim_wait);
 	}
 	held = lkl_cpu_acct_tsc() - acquired;
 	WRITE_ONCE(trace->locked, false);
@@ -123,6 +177,8 @@ static bool quartet_claim(struct lkl_quartet_serial *serial,
 
 	quartet_trace_record(Q_LOCK_WAIT, acquired - start, false);
 	quartet_trace_record(Q_LOCK_HOLD, held, true);
+	if (wake)
+		__wake_up(&serial->claim_wait, TASK_NORMAL, 0, (void *)trace->base);
 	return ok;
 }
 
@@ -191,7 +247,7 @@ void lkl_quartet_trace_show(struct seq_file *m)
 		seq_printf(m, "qstage_active stage=%s pid=%d mm=%llu va=%lx age_tsc=%llu locked=%u\n",
 			   lkl_quartet_stage_names[oldest.stage], oldest.pid, oldest.mm_id,
 			   oldest.base, lkl_cpu_acct_tsc() - oldest.entered, oldest.locked);
-	seq_printf(m, "qrehome_async locked=%ld writeback=%ld pte_changed=%ld lru_busy=%ld migrate_left=%ld last_ref=%ld last_expected=%ld last_dirty=%ld last_private=%ld last_callback=%ld drain_all=%ld wait_locked=%ld wait_writeback=%ld\n",
+	seq_printf(m, "qrehome_async locked=%ld writeback=%ld pte_changed=%ld lru_busy=%ld migrate_left=%ld last_ref=%ld last_expected=%ld last_dirty=%ld last_private=%ld last_callback=%ld drain_all=%ld wait_locked=%ld wait_writeback=%ld claim_wait=%ld\n",
 		   atomic_long_read(&lkl_quartet_async_locked),
 		   atomic_long_read(&lkl_quartet_async_writeback),
 		   atomic_long_read(&lkl_quartet_async_pte_changed),
@@ -204,7 +260,8 @@ void lkl_quartet_trace_show(struct seq_file *m)
 		   atomic_long_read(&lkl_quartet_migrate_last_callback),
 		   atomic_long_read(&lkl_quartet_async_lru_drain_all),
 		   atomic_long_read(&lkl_quartet_async_wait_locked),
-		   atomic_long_read(&lkl_quartet_async_wait_writeback));
+		   atomic_long_read(&lkl_quartet_async_wait_writeback),
+		   atomic_long_read(&lkl_quartet_claim_waits));
 }
 
 static atomic_long_t lkl_quartet_shared_unaligned;
@@ -780,7 +837,7 @@ int lkl_quartet_rehome(struct mm_struct *mm, unsigned long address)
 	current_thread_info()->quartet_trace = &trace;
 	serial = lkl_ext_user_quartet_serial(mm);
 	if (!quartet_claim(serial, &trace, true)) {
-		error = -EAGAIN;
+		error = LKL_QUARTET_REHOME_CLAIMED;
 		goto out_trace;
 	}
 	trace.stamp = lkl_cpu_acct_tsc();

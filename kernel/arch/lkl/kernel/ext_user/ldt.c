@@ -102,7 +102,7 @@ int lkl_ext_user_ldt_snapshot(u64 *out)
  * fs = TEB DWORDs rewritten, cs = code loads replaced, declined = an emulated Wine-selector #GP that did not match a template or a check, failed = a
  * template matched but the write did not happen, tls_reserved = a cleared TLS slot that kept its alias index (so a stale copy of it faults).
  */
-bool lkl_wine_patch __read_mostly = true;
+bool lkl_wine_patch __read_mostly;
 
 static int __init lkl_wine_patch_setup(char *str)
 {

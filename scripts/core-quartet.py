@@ -131,11 +131,14 @@ def quartet(q):
         row = q.fixture('quartet_dirty_rehome', tolerant=True)
         _, _, after = q.counters('after-dirty-rehome')
         lru = after.get('lru_busy', 0) - before.get('lru_busy', 0)
+        claims = after.get('claim_wait', 0) - before.get('claim_wait', 0)
         q.check('q-dirty-rehome-lru-exercised', lru > 0,
                 dict(lru_busy_delta=lru, before=before, after=after))
+        q.check('q-dirty-rehome-claim-exercised', claims > 0,
+                dict(claim_wait_delta=claims, before=before, after=after))
         q.check('q-dirty-rehome-passed', row.get('passed') is True, row)
-        if row.get('passed') is not True or lru <= 0:
-            raise common.Failure('quartet_dirty_rehome must finish after cross-CPU LRU isolation')
+        if row.get('passed') is not True or lru <= 0 or claims <= 0:
+            raise common.Failure('quartet_dirty_rehome must exercise cross-CPU LRU and contended claim waits')
     q.gate('q-dirty-rehome', dirty_rehome)
     for name, argv, _seconds in RUNS:
         expected = (9, 'quartet_probe: PASSED (0 failures)') if name == 'quartet_probe' else None

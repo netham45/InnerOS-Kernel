@@ -1215,6 +1215,8 @@ retry_after_split:
 		}
 		error = lkl_quartet_rehome(mm,
 			ALIGN_DOWN(address, LKL_EXT_USER_PROJECT_GRANULE));
+		if (error == LKL_QUARTET_REHOME_CLAIMED)
+			return error;
 		last_rehome_eagain = error == -EAGAIN;
 		if (last_rehome_eagain)
 			atomic_long_inc(&lkl_kernel_rehome_eagain_retries);
@@ -1393,6 +1395,12 @@ retry:
 	}
 #endif
 #ifdef CONFIG_LKL_EXT_USER_QUARTET
+	if (error == LKL_QUARTET_REHOME_CLAIMED) {
+		error = lkl_quartet_wait_claim(mm, address);
+		if (!error)
+			goto retry;
+		return error;
+	}
 	if (error == LKL_REHOME_RETRY)
 		return -ENOMEM;	/* explicit projections have no native trap to retry */
 #endif
@@ -1655,6 +1663,16 @@ projected:
 	}
 #endif
 #ifdef CONFIG_LKL_EXT_USER_QUARTET
+	if (error == LKL_QUARTET_REHOME_CLAIMED) {
+		/* The owner may need reclaim or another vCPU. Neither mmap_lock
+		 * nor projection_lock may be held while waiting for its claim. */
+		if (!lkl_quartet_wait_claim(mm, address)) {
+			flags &= ~FAULT_FLAG_TRIED;
+			goto retry;
+		}
+		result = LKL_EXT_USER_RESUME;
+		goto out;
+	}
 	if (error == LKL_REHOME_RETRY) {
 		struct folio *folio = current->thread.quartet_wait_folio;
 		bool writeback = current->thread.quartet_wait_writeback;
@@ -1678,7 +1696,7 @@ projected:
 				else
 					folio_wait_locked_killable(folio);
 			} else if (!drain) {
-				/* No folio event: a concurrent PTE or claim race. */
+				/* No waitable owner: a concurrent PTE change. */
 				msleep_interruptible(5);
 			}
 		}

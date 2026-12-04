@@ -1523,6 +1523,7 @@ blk_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
     u8 *t;
     u32 type, ft_depth, bytes = 0, write_bytes = 0, i;
     u32 live = 0;
+    int cacheable = 0;
 #if DEV_BLK_PROFILE
     lkl_u64 cached_enq = 0;
 #endif
@@ -1547,8 +1548,10 @@ blk_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
         if (bytes != 0 && (bytes & 511) == 0 && h->sector <= (0x7fffffffffffffffull >> 9) &&
             h->sector < b->be.capacity / 512 && bytes <= b->be.capacity - h->sector * 512)
             write_bytes = bytes;
-        if (b->wb_buf != NULL && !b->be.read_only && write_bytes != 0 &&
-            write_bytes <= DEV_BLK_WB_MAXREQ && req->buf_count <= DEV_VIRTIO_REQ_MAX_BUFS) {
+        cacheable = b->wb_buf != NULL && !b->be.read_only && write_bytes != 0 &&
+                    (b->swap_cache ? write_bytes <= DEV_BLK_SWAP_WB_MAXREQ :
+                     write_bytes <= DEV_BLK_WB_MAXREQ && req->buf_count <= DEV_VIRTIO_REQ_MAX_BUFS);
+        if (cacheable) {
             wb_submit_lock = b->wb_submit_lock;
             if (wb_submit_lock != NULL)
                 lkl_host_hlock_lock(wb_submit_lock);
@@ -1610,8 +1613,7 @@ blk_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
     if (type == DEV_BLK_TYPE_WRITE) {
         if (b->parked_jobs == 0 && blk_admission_fits(b, job)) {
             blk_admit(b, job);
-            if (b->wb_buf != NULL && !b->be.read_only && write_bytes != 0 &&
-                write_bytes <= DEV_BLK_WB_MAXREQ && req->buf_count <= DEV_VIRTIO_REQ_MAX_BUFS) {
+            if (cacheable) {
                 job->publishing = 1;
                 if (b->wb_live < b->wb_job_limit)
                     woff = blk_wb_alloc(b, bytes);
@@ -1650,11 +1652,15 @@ blk_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
     lkl_host_hlock_unlock(b->lock);
 
     if (woff >= 0) {
-        u32 pos = 0;
+        if (req->buf_count > DEV_VIRTIO_REQ_MAX_BUFS) {
+            dev_virtio_req_read(req, 1, req->buf_count - 2, b->wb_buf + woff, bytes);
+        } else {
+            u32 pos = 0;
 
-        for (i = 1; i + 1 < (u32)req->buf_count; i++) {
-            dev_memcpy(b->wb_buf + woff + pos, req->buf[i].iov_base, req->buf[i].iov_len);
-            pos += (u32)req->buf[i].iov_len;
+            for (i = 1; i + 1 < (u32)req->buf_count; i++) {
+                dev_memcpy(b->wb_buf + woff + pos, req->buf[i].iov_base, req->buf[i].iov_len);
+                pos += (u32)req->buf[i].iov_len;
+            }
         }
         lkl_host_hlock_lock(b->lock);
         job->cached = 1;

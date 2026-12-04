@@ -23,6 +23,7 @@
 #define GRANULE (4 * PAGE)
 #define WORKERS 8
 #define ROUNDS 8
+#define CLAIM_ROUNDS 64
 #define PRESSURE (32 * 1024 * 1024UL)
 
 static int file_fd;
@@ -31,12 +32,16 @@ static unsigned char *pressure;
 static atomic_int start, stop, failed;
 static int worker_cpu;
 
-static void pin_to_worker_cpu(void)
+static pthread_barrier_t claim_round;
+static atomic_uint claim_ready;
+static volatile unsigned char *claim_base;
+
+static void pin_to_cpu(int cpu)
 {
     cpu_set_t one;
 
     CPU_ZERO(&one);
-    CPU_SET(worker_cpu, &one);
+    CPU_SET(cpu, &one);
     if (sched_setaffinity(0, sizeof(one), &one))
         atomic_store(&failed, 1);
 }
@@ -44,7 +49,7 @@ static void pin_to_worker_cpu(void)
 static void *churn(void *unused)
 {
     (void)unused;
-    pin_to_worker_cpu();
+    pin_to_cpu(worker_cpu);
     while (!atomic_load_explicit(&start, memory_order_acquire))
         sched_yield();
     while (!atomic_load_explicit(&stop, memory_order_relaxed)) {
@@ -59,7 +64,7 @@ static void *churn(void *unused)
 static void *faults(void *opaque)
 {
     size_t id = (size_t)(uintptr_t)opaque;
-    pin_to_worker_cpu();
+    pin_to_cpu(worker_cpu);
 
     while (!atomic_load_explicit(&start, memory_order_acquire))
         sched_yield();
@@ -86,6 +91,61 @@ static void *faults(void *opaque)
         munmap(region, 2 * GRANULE);
     }
     return NULL;
+}
+
+static void claim_fault(void)
+{
+    pthread_barrier_wait(&claim_round);
+    atomic_fetch_add_explicit(&claim_ready, 1, memory_order_release);
+    while (atomic_load_explicit(&claim_ready, memory_order_acquire) != 2)
+        __builtin_ia32_pause();
+    if (claim_base && (claim_base[0] != 0x5a || claim_base[2 * PAGE] != 0xa7))
+        atomic_store(&failed, 1);
+    pthread_barrier_wait(&claim_round);
+}
+
+static void *claim_contender(void *unused)
+{
+    (void)unused;
+    pin_to_cpu(worker_cpu);
+    for (unsigned i = 0; i < CLAIM_ROUNDS; i++)
+        claim_fault();
+    return NULL;
+}
+
+/* In contrast to faults(), both tasks fault the same virtual granule.
+ * The owner and its waiter run on different vCPUs in the same mm. */
+static int same_granule(void)
+{
+    pthread_t contender;
+
+    if (pthread_barrier_init(&claim_round, NULL, 2))
+        return 1;
+    if (pthread_create(&contender, NULL, claim_contender, NULL)) {
+        pthread_barrier_destroy(&claim_round);
+        return 1;
+    }
+    for (unsigned i = 0; i < CLAIM_ROUNDS; i++) {
+        unsigned char *area = mmap(NULL, 2 * GRANULE, PROT_READ | PROT_WRITE,
+                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        atomic_store_explicit(&claim_ready, 0, memory_order_relaxed);
+        claim_base = NULL;
+        if (area != MAP_FAILED) {
+            unsigned char *base = (void *)(((uintptr_t)area + GRANULE - 1) & ~(GRANULE - 1));
+
+            base[2 * PAGE] = 0xa7;
+            if (mmap(base, PAGE, PROT_READ, MAP_SHARED | MAP_FIXED, file_fd, 0) == base)
+                claim_base = base;
+        }
+        if (!claim_base)
+            atomic_store(&failed, 1);
+        claim_fault();
+        if (area != MAP_FAILED)
+            munmap(area, 2 * GRANULE);
+    }
+    pthread_join(contender, NULL);
+    pthread_barrier_destroy(&claim_round);
+    return atomic_load(&failed);
 }
 
 int main(void)
@@ -147,16 +207,18 @@ int main(void)
     atomic_store(&stop, 1);
     pthread_join(pressure_thread, NULL);
     clock_gettime(CLOCK_MONOTONIC, &after);
+    if (same_granule())
+        atomic_store(&failed, 1);
     alarm(0);
 
     result = atomic_load(&failed) || file_view[0] != 0x5a ||
              pread(file_fd, &byte, 1, 0) != 1 || byte != 0x5a;
-    printf("quartet_dirty_rehome: %s cross_cpu_ms=%lld concurrent_ms=%lld workers=%d rounds=%d\n",
+    printf("quartet_dirty_rehome: %s cross_cpu_ms=%lld concurrent_ms=%lld workers=%d rounds=%d claim_rounds=%d\n",
            result ? "FAIL" : "PASS",
            (long long)(middle.tv_sec - before.tv_sec) * 1000 +
            (middle.tv_nsec - before.tv_nsec) / 1000000,
            (long long)(after.tv_sec - middle.tv_sec) * 1000 +
-           (after.tv_nsec - middle.tv_nsec) / 1000000, WORKERS, ROUNDS);
+           (long long)(after.tv_nsec - middle.tv_nsec) / 1000000, WORKERS, ROUNDS, CLAIM_ROUNDS);
     munmap(file_view, PAGE);
     munmap(pressure, PRESSURE);
     close(file_fd);

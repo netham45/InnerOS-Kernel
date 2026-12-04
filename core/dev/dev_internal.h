@@ -205,6 +205,8 @@ void dev_virtio_irq_acked(struct dev_vdev *dev, u32 old, u32 cleared);
 u32  dev_virtio_req_chain(struct dev_vreq *req, struct dev_iovec *iov, u8 *write, u32 max);
 struct dev_iovec dev_virtio_req_tail(struct dev_vreq *req);
 void dev_virtio_req_slice(struct dev_vreq *req, u32 first, struct dev_iovec *iov, u32 count);
+/* Copy a validated device-readable slice before returning its virtqueue head. */
+void dev_virtio_req_read(struct dev_vreq *req, u32 first, u32 count, void *dest, u32 bytes);
 void dev_virtio_process_queue(struct dev_vdev *dev, u32 qidx);
 #if defined(LKL_SMP) && (LKL_CORE_TEST || defined(LKL_PROF_DETAIL))
 struct dev_vq_cursors {
@@ -346,7 +348,8 @@ struct dev_blk_backend {
 #define DEV_BLK_QUEUE_DEPTH 1024              /* ring entries; each indirect request uses one */
 #define DEV_BLK_WB_JOBS 128                    /* cached writes retained after their ring entries have been returned */
 #define DEV_BLK_SWAP_WB_JOBS 512              /* swap-only bound; root keeps the original 128 */
-#define DEV_BLK_WB_MAXREQ 65536u               /* the biggest write that is cached; bigger ones go through */
+#define DEV_BLK_WB_MAXREQ 65536u               /* root's write-back limit */
+#define DEV_BLK_SWAP_WB_MAXREQ (128u << 10)    /* one 32-page Linux swap cluster */
 #define DEV_BLK_BATCH_BYTES (4u << 20)         /* maximum gathered host write, using up to DEV_BLK_MAX_SEGMENTS vectors */
 
 /* Takes ownership of be->ctx in every case: on success or failure it is released

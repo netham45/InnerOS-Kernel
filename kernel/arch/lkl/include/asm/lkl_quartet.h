@@ -17,12 +17,15 @@ struct seq_file;
 #define LKL_QUARTET_PAGES	(1U << LKL_QUARTET_ORDER)
 #define LKL_QUARTET_SIZE	(PAGE_SIZE << LKL_QUARTET_ORDER)
 #ifdef CONFIG_LKL_EXT_USER_QUARTET
+#include <linux/errno.h>
 #include <linux/list.h>
 #include <linux/spinlock_types.h>
+#include <linux/wait.h>
 
 struct lkl_quartet_serial {
 	spinlock_t lock;
 	struct list_head claims;
+	wait_queue_head_t claim_wait;
 };
 
 struct lkl_quartet_serial *lkl_ext_user_quartet_serial(struct mm_struct *mm);
@@ -65,6 +68,9 @@ void lkl_quartet_note_lookup(long why, unsigned int slot, unsigned long pfn, uns
 
 vm_fault_t lkl_quartet_anon_fault(struct vm_fault *vmf, bool *handled);
 int lkl_quartet_rehome(struct mm_struct *mm, unsigned long base);
+/* The granule has another live rehome owner; wait with mmap_lock dropped. */
+#define LKL_QUARTET_REHOME_CLAIMED	(-EALREADY)
+int lkl_quartet_wait_claim(struct mm_struct *mm, unsigned long address);
 void lkl_quartet_note_lru_drain(void);
 void lkl_quartet_note_folio_wait(bool writeback);
 void lkl_quartet_trace_show(struct seq_file *m);
