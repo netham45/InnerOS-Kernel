@@ -31,8 +31,11 @@ extern const char fw_recipe_digest[];
 /* <cache-dir>/last-run.json is rewritten atomically when every run ends,
  * including failures that never reach a cache entry: the launcher's proof
  * that discovery ran and what it concluded. */
-static char g_err[256], g_key[65], g_entry[1024], g_state[80];
+static char g_err[256], g_key[65], g_entry[1024], g_state[80], g_prev[200];
 static const char *g_out;
+/* Set when the console snapshot was bounded by preload_metadata; the
+ * resolved ps5.const.kernel_image_bytes must then equal the image size. */
+static int g_image_bounded;
 #define FAIL(...) (snprintf(g_err,sizeof(g_err),__VA_ARGS__),fprintf(stderr,"%s\n",g_err))
 static void note_entry(const char *key,const char *path,const char *state){
     snprintf(g_key,sizeof(g_key),"%s",key);snprintf(g_entry,sizeof(g_entry),"%s",path);
@@ -49,26 +52,55 @@ static size_t json_string(char *out,size_t cap,const char *s){
     if(n+1<cap)out[n]='"';n++;
     if(n<cap)out[n]=0;return n;
 }
+/* Atomically replace <dir>/<name> (tmp + fsync + rename + directory fsync). */
+static int write_atomic(const char *dir,const char *name,const char *body,size_t n){
+    char path[1100],tmp[1200];
+    if(snprintf(path,sizeof(path),"%s/%s",dir,name)>=(int)sizeof(path)||
+       snprintf(tmp,sizeof(tmp),"%s.tmp.XXXXXX",path)>=(int)sizeof(tmp))return -1;
+    mkdir(dir,0755);
+    int fd=mkstemp(tmp);if(fd<0)return -1;
+    size_t done=0;int ok=1;
+    while(done<n){ssize_t written=write(fd,body+done,n-done);if(written<=0){ok=0;break;}done+=(size_t)written;}
+    if(ok&&fsync(fd))ok=0;
+    if(close(fd))ok=0;
+    if(ok&&rename(tmp,path)==0){
+        int d=open(dir,O_RDONLY|O_DIRECTORY);
+        if(d<0)return -1;
+        ok=fsync(d)==0;
+        if(close(d))ok=0;
+        return ok?0:-1;
+    }
+    unlink(tmp);return -1;
+}
 static void last_run(const char *dir,int rc){
     if(!dir)return;
     if(rc&&!g_err[0]){
         if(g_state[0])snprintf(g_err,sizeof(g_err),"cache entry state %s; see the entry's report",g_state);
         else snprintf(g_err,sizeof(g_err),"discovery failed (exit %d)",rc);
     }
-    char key[160],entry[2200],state[200],err[1600],body[4400],path[1100],tmp[1200];
+    char key[160],entry[2200],state[200],err[1600],prev[600],body[5000];
     if(json_string(key,sizeof(key),g_key)>=sizeof(key)||json_string(entry,sizeof(entry),g_entry)>=sizeof(entry)||
-       json_string(state,sizeof(state),g_state)>=sizeof(state)||json_string(err,sizeof(err),g_err)>=sizeof(err))return;
+       json_string(state,sizeof(state),g_state)>=sizeof(state)||json_string(err,sizeof(err),g_err)>=sizeof(err)||
+       json_string(prev,sizeof(prev),g_prev)>=sizeof(prev))return;
     int n=snprintf(body,sizeof(body),
-        "{\"schema\":1,\"finished_unix\":%lld,\"pid\":%ld,\"exit\":%d,\"key\":%s,\"entry\":%s,\"state\":%s,\"error\":%s}\n",
-        (long long)time(NULL),(long)getpid(),rc,key,entry,state,err);
-    if(n<0||(size_t)n>=sizeof(body)||snprintf(path,sizeof(path),"%s/last-run.json",dir)>=(int)sizeof(path)||
-       snprintf(tmp,sizeof(tmp),"%s.tmp.XXXXXX",path)>=(int)sizeof(tmp))return;
-    mkdir(dir,0755);
-    int fd=mkstemp(tmp);if(fd<0)return;
-    int ok=write(fd,body,(size_t)n)==n&&!fsync(fd);
-    if(close(fd))ok=0;
-    if(ok&&!rename(tmp,path)){int d=open(dir,O_RDONLY|O_DIRECTORY);if(d>=0){fsync(d);close(d);}}
-    else unlink(tmp);
+        "{\"schema\":1,\"finished_unix\":%lld,\"pid\":%ld,\"exit\":%d,\"key\":%s,\"entry\":%s,\"state\":%s,\"error\":%s,\"previous_unfinished\":%s}\n",
+        (long long)time(NULL),(long)getpid(),rc,key,entry,state,err,prev);
+    if(n>0&&(size_t)n<sizeof(body))write_atomic(dir,"last-run.json",body,(size_t)n);
+}
+/* A run that wedged the console leaves snapshot-progress naming its pid and
+ * position but never writes last-run.json. The next run reports it. */
+static void check_previous(const char *dir){
+    char path[1100],buf[4096];long progress_pid=0,last_pid=0;size_t at=0,end=0;
+    if(snprintf(path,sizeof(path),"%s/snapshot-progress",dir)>=(int)sizeof(path))return;
+    int fd=open(path,O_RDONLY|O_CLOEXEC);if(fd<0)return;
+    ssize_t n=read(fd,buf,sizeof(buf)-1);close(fd);if(n<=0)return;buf[n]=0;
+    if(sscanf(buf,"pid %ld reading raw 0x%zx of 0x%zx",&progress_pid,&at,&end)!=3)return;
+    if(snprintf(path,sizeof(path),"%s/last-run.json",dir)<(int)sizeof(path)&&(fd=open(path,O_RDONLY|O_CLOEXEC))>=0){
+        n=read(fd,buf,sizeof(buf)-1);close(fd);
+        if(n>0){buf[n]=0;const char *p=strstr(buf,"\"pid\":");if(p)last_pid=strtol(p+6,NULL,10);}
+    }
+    if(at!=end&&progress_pid!=last_pid)
+        snprintf(g_prev,sizeof(g_prev),"discover pid %ld never finished: last progress raw 0x%zx of 0x%zx (see last-snapshot.json)",progress_pid,at,end);
 }
 
 /* Bootstrap follows the SDK's own kernel_proc_getpaddr: struct pmap is
@@ -83,9 +115,10 @@ static int entry(uint64_t dmap,uint64_t table,unsigned index,uint64_t *out){
     if(table>UINT64_MAX-dmap-(uint64_t)index*8)return 0;
     return qword(dmap+table+(uint64_t)index*8,out);
 }
-/* -1: page-table read failed (never silently treat as absent), 0: unmapped. */
-static int mapped(uint64_t va,uint64_t dmap,uint64_t cr3,uint64_t *flags){
-    uint64_t e;
+/* -1: page-table read failed (never silently treat as absent), 0: unmapped.
+ * *large is set for 1 GiB / 2 MiB leaves (their PAT bit is bit 12, not 7). */
+static int mapped(uint64_t va,uint64_t dmap,uint64_t cr3,uint64_t *flags,int *large){
+    uint64_t e;*large=1;
     if(!entry(dmap,cr3&0x000ffffffffff000ULL,(unsigned)((va>>39)&511),&e))return -1;
     if(!(e&1))return 0;
     if(!entry(dmap,e&0x000ffffffffff000ULL,(unsigned)((va>>30)&511),&e))return -1;
@@ -96,7 +129,19 @@ static int mapped(uint64_t va,uint64_t dmap,uint64_t cr3,uint64_t *flags){
     if(e&(1u<<7)){*flags=e;return 1;}
     if(!entry(dmap,e&0x000ffffffffff000ULL,(unsigned)((va>>12)&511),&e))return -1;
     if(!(e&1))return 0;
-    *flags=e;return 1;
+    *flags=e;*large=0;return 1;
+}
+/* Ordinary kernel memory is write-back: PWT, PCD and the PAT bit all clear.
+ * Anything else is a device/special mapping and is never read. */
+static int write_back(uint64_t e,int large){return !(e&(1ULL<<3))&&!(e&(1ULL<<4))&&!(e&(large?(1ULL<<12):(1ULL<<7)));}
+enum { PG_ABSENT=0, PG_READ=1, PG_NX=2, PG_UC=4 };
+/* Diagnostics survive a wedge: the page map is fsynced before any page is
+ * read, and progress is fsynced every MiB while reading. */
+static int snapshot_progress(int fd,size_t offset,size_t end){
+    if(fd<0)return 0;
+    char line[96];int n=snprintf(line,sizeof(line),"pid %ld reading raw 0x%zx of 0x%zx\n",(long)getpid(),offset,end);
+    return n>0&&n<(int)sizeof(line)&&pwrite(fd,line,(size_t)n,0)==n&&
+           ftruncate(fd,n)==0&&fsync(fd)==0;
 }
 static int snapshot(uint64_t base,unsigned char **image,unsigned char **pages,
                     size_t *size,size_t *text_end,char *reason,size_t whylen){
@@ -108,26 +153,103 @@ static int snapshot(uint64_t base,unsigned char **image,unsigned char **pages,
         snprintf(reason,whylen,"pmap bootstrap failure: SDK proc/vmspace offsets, embedded pmap+0x20/+0x28 "
                  "(pml4=0x%llx cr3=0x%llx)",(unsigned long long)pml4,(unsigned long long)cr3);return 0;
     }
-    uint64_t dmap=pml4-cr3;unsigned char *mem=calloc(1,LIMIT),*bitmap=calloc(1,LIMIT/PAGE);
-    if(!mem||!bitmap){snprintf(reason,whylen,"allocation failure: 128 MiB image bound and page bitmap");free(mem);free(bitmap);return 0;}
-    size_t last=0,te=0;int saw_text=0;
-    /* Conservative 128 MiB address envelope. No unmapped page is copied;
-     * retain holes in the bitmap and trim the image after its final mapped
-     * page. If mappings reach the cap, we cannot prove the envelope. */
-    for(size_t offset=0;offset<LIMIT;offset+=PAGE){uint64_t flags;
-        int state=mapped(base+offset,dmap,cr3,&flags);
-        if(state<0){snprintf(reason,whylen,"page-table read failed at raw 0x%zx",offset);goto fail;}
-        if(!state){if(offset<PAGE){snprintf(reason,whylen,"text base unmapped");goto fail;}continue;}
-        if(!te&&(flags&(1ULL<<63))&&saw_text)te=offset;
-        if(!(flags&(1ULL<<63)))saw_text=1;
-        if(!kread(base+offset,mem+offset,PAGE)){snprintf(reason,whylen,"mapped page unreadable at raw 0x%zx",offset);goto fail;}
-        bitmap[offset/PAGE]=1;last=offset+PAGE;
+    uint64_t dmap=pml4-cr3;unsigned char *mem=calloc(1,LIMIT),*bitmap=calloc(1,LIMIT/PAGE),*kind=calloc(1,LIMIT/PAGE);
+    char *map=malloc(32768);int progress=-1;
+    if(!mem||!bitmap||!kind||!map){snprintf(reason,whylen,"allocation failure: 128 MiB image bound and page maps");goto fail;}
+    if(!g_out){snprintf(reason,whylen,"snapshot diagnostics directory missing");goto fail;}
+    if(mkdir(g_out,0755)&&errno!=EEXIST){snprintf(reason,whylen,"snapshot diagnostics directory creation failed: %s",strerror(errno));goto fail;}
+    char path[1100];
+    if(snprintf(path,sizeof(path),"%s/snapshot-progress",g_out)>=(int)sizeof(path)||
+       (progress=open(path,O_WRONLY|O_CREAT|O_CLOEXEC,0644))<0){
+        snprintf(reason,whylen,"snapshot progress open failed: %s",strerror(errno));goto fail;
     }
-    if(!te||te<0x100000||last==LIMIT){snprintf(reason,whylen,"text/data envelope cannot be established within 128 MiB");goto fail;}
-    *image=mem;*pages=bitmap;*size=last;*text_end=te;
-    snprintf(reason,whylen,"bootstrap: SDK proc/vmspace offsets and pmap+0x20/+0x28; NX transition 0x%zx; mapped pages only; 128 MiB upper bound",te);
+    if(!snapshot_progress(progress,0,LIMIT)){
+        snprintf(reason,whylen,"snapshot progress fsync failed: %s",strerror(errno));goto fail;
+    }
+    int directory=open(g_out,O_RDONLY|O_DIRECTORY);
+    if(directory<0){snprintf(reason,whylen,"snapshot directory open failed: %s",strerror(errno));goto fail;}
+    int synced=fsync(directory),closed=close(directory);
+    if(synced||closed){snprintf(reason,whylen,"snapshot directory fsync failed: %s",strerror(errno));goto fail;}
+    /* Pass 1 reads page tables only (through the direct map), never the pages. */
+    size_t te=0,end=0;int saw_text=0;const char *stop="unmapped page after the text/data transition";
+    for(size_t offset=0;offset<LIMIT;offset+=PAGE){uint64_t flags;int large;
+        int state=mapped(base+offset,dmap,cr3,&flags,&large);
+        if(state<0){snprintf(reason,whylen,"page-table read failed at raw 0x%zx",offset);goto fail;}
+        if(!state)continue;
+        kind[offset/PAGE]=(unsigned char)(PG_READ|((flags>>63)?PG_NX:0)|(write_back(flags,large)?0:PG_UC));
+    }
+    if(!(kind[0]&PG_READ)){snprintf(reason,whylen,"text base unmapped");goto fail;}
+    /* The kernel image is the write-back run from the base. It ends at the
+     * first unmapped page after the text/data (NX) transition, or at the first
+     * non-write-back page. Nothing beyond the image is ever read. */
+    for(size_t page=0;page<LIMIT/PAGE;page++){unsigned char k=kind[page];
+        if(k&PG_UC){end=page*PAGE;stop="non-write-back (device) mapping";break;}
+        if(!(k&PG_READ)){if(te){end=page*PAGE;break;}continue;}
+        if(!te&&(k&PG_NX)&&saw_text)te=page*PAGE;
+        if(!(k&PG_NX))saw_text=1;
+        end=(page+1)*PAGE;
+    }
+    size_t used=(size_t)snprintf(map,32768,"{\"schema\":1,\"pid\":%ld,\"base\":\"0x%llx\",\"text_end\":\"0x%zx\",\"image_end\":\"0x%zx\",\"stop\":\"%s\",\"runs\":[",
+        (long)getpid(),(unsigned long long)base,te,end,stop);
+    for(size_t page=0,runs=0;page<LIMIT/PAGE&&runs<256&&used<32000;){size_t first=page;unsigned char k=kind[page];
+        while(page<LIMIT/PAGE&&kind[page]==k)page++;
+        if(!k)continue;
+        used+=(size_t)snprintf(map+used,32768-used,"%s[\"0x%zx\",\"0x%zx\",\"%s%s\"]",runs++?",":"",first*PAGE,page*PAGE,
+                               k&PG_NX?"nx":"x",k&PG_UC?"-uc":"");
+    }
+    if(used<32700)used+=(size_t)snprintf(map+used,32768-used,"]}\n");
+    if(write_atomic(g_out,"last-snapshot.json",map,strlen(map))){
+        snprintf(reason,whylen,"snapshot page-map fsync failed: %s",strerror(errno));goto fail;
+    }
+    if(!te||te<0x100000||end>=LIMIT){snprintf(reason,whylen,"text/data envelope cannot be established within 128 MiB (see last-snapshot.json)");goto fail;}
+    /* Pass 2a reads the text (KNOWN_FACTS 58: kernel text is readable). */
+    for(size_t offset=0;offset<te;offset+=PAGE){
+        if(!(offset&0xfffff)&&!snapshot_progress(progress,offset,te)){
+            snprintf(reason,whylen,"text progress fsync failed at raw 0x%zx: %s",offset,strerror(errno));goto fail;
+        }
+        if(!(kind[offset/PAGE]&PG_READ))continue;
+        if(kind[offset/PAGE]&PG_UC){snprintf(reason,whylen,"non-write-back text page at raw 0x%zx",offset);goto fail;}
+        if(!kread(base+offset,mem+offset,PAGE)){snprintf(reason,whylen,"mapped text page unreadable at raw 0x%zx",offset);goto fail;}
+        bitmap[offset/PAGE]=1;
+    }
+    /* The mapped extent can continue past the image into boot allocations
+     * (fwdisc.4: mapped to 0x5fb0000, image 0x3c8c000). Bound the data read
+     * by the image itself: hammer_time stores preload_metadata (the loader
+     * metadata placed right after the image) with this unique sequence; the
+     * recipe ps5.const.kernel_image_bytes resolves the same value and the
+     * two are cross-checked after resolution. Bootstrap assumption. */
+    static const unsigned char hammer[]={0x48,0xc1,0xe0,0x1e,0x48,0x01,0xc7,0x48,0x89,0x3d};
+    size_t found=0,hits=0;
+    for(size_t at=0;at+sizeof(hammer)+4<=te;at++)if(!memcmp(mem+at,hammer,sizeof(hammer))){found=at;hits++;}
+    if(hits!=1){snprintf(reason,whylen,"preload_metadata store not unique in text (%zu matches)",hits);goto fail;}
+    int32_t rel;memcpy(&rel,mem+found+sizeof(hammer),4);
+    int64_t global=(int64_t)(found+sizeof(hammer)+4)+rel;uint64_t metadata=0;
+    if(global<(int64_t)te||(uint64_t)global+8>end||!(kind[(size_t)global/PAGE]&PG_READ)||
+       (kind[(size_t)global/PAGE]&PG_UC)||
+       ((size_t)global+7)/PAGE!=(size_t)global/PAGE||!qword(base+(uint64_t)global,&metadata)||
+       metadata<base||metadata-base<=te||metadata-base>end||((metadata-base)&(PAGE-1))){
+        snprintf(reason,whylen,"preload_metadata global raw 0x%llx value 0x%llx outside the mapped image",(long long)global,(unsigned long long)metadata);goto fail;}
+    size_t mapped_end=end;end=(size_t)(metadata-base);
+    /* Pass 2b reads only mapped write-back pages inside the image. */
+    for(size_t offset=te;offset<end;offset+=PAGE){
+        if(!(offset&0xfffff)&&!snapshot_progress(progress,offset,end)){
+            snprintf(reason,whylen,"data progress fsync failed at raw 0x%zx: %s",offset,strerror(errno));goto fail;
+        }
+        if(!(kind[offset/PAGE]&PG_READ))continue;
+        if(kind[offset/PAGE]&PG_UC){snprintf(reason,whylen,"non-write-back image page at raw 0x%zx",offset);goto fail;}
+        if(!kread(base+offset,mem+offset,PAGE)){snprintf(reason,whylen,"mapped image page unreadable at raw 0x%zx",offset);goto fail;}
+        bitmap[offset/PAGE]=1;
+    }
+    if(!snapshot_progress(progress,end,end)){
+        snprintf(reason,whylen,"completed snapshot progress fsync failed: %s",strerror(errno));goto fail;
+    }
+    if(progress>=0)close(progress);
+    free(kind);free(map);
+    *image=mem;*pages=bitmap;*size=end;*text_end=te;g_image_bounded=1;
+    snprintf(reason,whylen,"bootstrap: SDK proc/vmspace offsets and embedded pmap+0x20/+0x28; NX transition 0x%zx; "
+             "image end 0x%zx from preload_metadata; mapped extent 0x%zx (%s); write-back image pages only",te,end,mapped_end,stop);
     return 1;
-fail:free(mem);free(bitmap);return 0;
+fail:if(progress>=0)close(progress);free(mem);free(bitmap);free(kind);free(map);return 0;
 }
 #endif
 static void masked_text_digest(unsigned char *img,size_t text,size_t size,uint64_t base,char digest[65]){
@@ -200,7 +322,8 @@ static int resolve(unsigned char *img,const unsigned char *pages,size_t size,siz
     char *report=fwscan_emit(scan,image_hash);fwscan_free(scan);
     if(!report){FAIL("resolution report allocation failed");return 1;}
     int pmap_ok=expected_offset(report,"ps5.off.pmap.pm_pml4",0x20)&&
-                expected_offset(report,"ps5.off.pmap.pm_cr3",0x28);
+                expected_offset(report,"ps5.off.pmap.pm_cr3",0x28)&&
+                (!g_image_bounded||expected_offset(report,"ps5.const.kernel_image_bytes",size));
     masked_text_digest(img,text,size,base,text_hash);
     if(!text_hash[0]){FAIL("masked text digest allocation failed");free(report);return 1;}
     char material[640];int n=snprintf(material,sizeof(material),
@@ -243,7 +366,7 @@ static int resolve(unsigned char *img,const unsigned char *pages,size_t size,siz
         rc=fwcache_resolution(cache,report);
         char *failure=go?NULL:fwcache_discovery_report(cache);
         if(!rc)rc=fwcache_discovered(cache,go,
-            go?detail:!pmap_ok?"pmap bootstrap +0x20/+0x28 not confirmed by resolved IDs":
+            go?detail:!pmap_ok?"bootstrap not confirmed by resolved IDs (pmap +0x20/+0x28, or kernel_image_bytes vs the preload_metadata image end)":
             failure?failure:"discovery failed; see resolution report");
         free(failure);
     }
@@ -280,7 +403,7 @@ static int run(int argc,char **argv){
         else if(!strcmp(k,"--soc-id"))slot=&soc;else if(!strcmp(k,"--text-end"))slot=&text;else return 2;
         if(slot){char *end;*slot=strtoull(v,&end,0);if(!v[0]||*end)return 2;}}
     if(!path||!out||!base||!fw||!text||argc%2==0)return 2;
-    g_out=out;
+    g_out=out;check_previous(g_out);
     int fd=open(path,O_RDONLY);if(fd<0){perror(path);return 1;}struct stat st;
     if(fstat(fd,&st)||st.st_size<=0||(uint64_t)st.st_size>LIMIT||text>(uint64_t)st.st_size){close(fd);return 1;}
     size_t size=(size_t)st.st_size;unsigned char *mem=mmap(NULL,size,PROT_READ|PROT_WRITE,MAP_PRIVATE,fd,0);close(fd);
@@ -297,7 +420,7 @@ static int run(int argc,char **argv){
     free(pages);munmap(mem,size);return rc;
 #else
     (void)argc;(void)argv;uint32_t fw=kernel_get_fw_version(),soc=(uint32_t)sceKernelGetMainSocId();
-    g_out="/data/inneros/core/fw";
+    g_out="/data/inneros/core/fw";check_previous(g_out);
     uint64_t base=(uint64_t)KERNEL_ADDRESS_TEXT_BASE;unsigned char *mem=NULL,*pages=NULL;
     size_t size=0,text=0;char bootstrap[256];
     if(!snapshot(base,&mem,&pages,&size,&text,bootstrap,sizeof(bootstrap))){
