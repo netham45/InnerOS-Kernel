@@ -213,12 +213,25 @@ static int resolve(unsigned char *img,const unsigned char *pages,size_t size,siz
     fwcache *cache=fwcache_open(path,key,material,"{}","[]");
     if(!cache){FAIL("cannot open cache entry %s (unreadable, malformed or identity changed)",path);free(report);return 1;}
     int go=strstr(report,"\"go\":true")!=NULL&&pmap_ok;
+    /* A reference applies to the same firmware, SoC and kernel build. The
+     * masked text digest is NOT part of the match: the live text can differ
+     * from the dump the reference came from (runtime patches, a different
+     * mapped extent), and the value-by-value comparison below is the actual
+     * safety check. The digest outcome is still recorded in the report. */
     const struct fw_reference *reference=NULL;
+    char note[768]="";
     for(size_t i=0;i<fw_reference_count;i++){
         const struct fw_reference *r=&fw_references[i];
-        if(r->firmware==fw&&r->soc_id==soc&&!strcmp(r->build,build)&&
-           !strcmp(r->masked_text_sha256,text_hash)){reference=r;break;}
+        if(r->firmware!=fw)continue;
+        if(r->soc_id!=soc){snprintf(note,sizeof(note),"; reference %s not applied: soc_id 0x%08x differs from 0x%08x",r->name,soc,r->soc_id);continue;}
+        if(strcmp(r->build,build)){snprintf(note,sizeof(note),"; reference %s not applied: build \"%s\" differs from \"%s\"",r->name,build,r->build);continue;}
+        reference=r;
+        snprintf(note,sizeof(note),"; reference %s applies; masked text sha256 %s %s",r->name,text_hash,
+                 strcmp(r->masked_text_sha256,text_hash)?"differs from the reference dump":"equals the reference dump");
+        break;
     }
+    if(!reference&&!note[0])snprintf(note,sizeof(note),"; no reference for firmware 0x%08x",fw);
+    char detail[1100];snprintf(detail,sizeof(detail),"%s%s",bootstrap,note);
     const char *state=fwcache_state(cache);
     if(strcmp(state,"discovering")&&strcmp(state,"discovered")){
         int ready=!strcmp(state,"verified");
@@ -230,7 +243,7 @@ static int resolve(unsigned char *img,const unsigned char *pages,size_t size,siz
         rc=fwcache_resolution(cache,report);
         char *failure=go?NULL:fwcache_discovery_report(cache);
         if(!rc)rc=fwcache_discovered(cache,go,
-            go?bootstrap:!pmap_ok?"pmap bootstrap +0x20/+0x28 not confirmed by resolved IDs":
+            go?detail:!pmap_ok?"pmap bootstrap +0x20/+0x28 not confirmed by resolved IDs":
             failure?failure:"discovery failed; see resolution report");
         free(failure);
     }
@@ -240,18 +253,20 @@ static int resolve(unsigned char *img,const unsigned char *pages,size_t size,siz
         else {rc=fwcache_order(cache,order);free(order);}
         if(!rc)rc=fwcache_begin(cache,0);
         if(!rc){
-            char *detail=NULL;
-            int compared=fwcache_reference_compare(cache,reference,&detail);
+            char *compare_detail=NULL;
+            int compared=fwcache_reference_compare(cache,reference,&compare_detail);
             if(compared<0)rc=-1;
             else {
-                rc=fwcache_complete_reference(cache,0,compared==0,detail);
+                rc=fwcache_complete_reference(cache,0,compared==0,compare_detail);
                 if(!rc&&compared==0)rc=fwcache_verified(cache);
                 if(compared!=0&&rc==0)rc=1;
             }
-            free(detail);
+            free(compare_detail);
         }
     }
     note_entry(key,path,fwcache_state(cache));
+    /* Unverified but successful: say why no reference verified it. */
+    if(!rc&&!strcmp(fwcache_state(cache),"discovered"))snprintf(g_err,sizeof(g_err),"%s",note+2);
     if(rc<0)FAIL("cache entry write failed");
     printf("%s\n",path);fwcache_close(cache);free(report);return rc?1:!go;
 }

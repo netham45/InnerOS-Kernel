@@ -233,6 +233,63 @@ class DiscoveryHost(unittest.TestCase):
         entry = entries(cache_dir)[0].read_bytes()
         self.assertEqual(json.loads(entry)['state'], 'discovered')
         self.assertEqual(build_wire(self.table, entry)[0], -1)
+        run = last_run(cache_dir)
+        self.assertEqual((run['exit'], run['state']), (0, 'discovered'))
+        self.assertIn('build', run['error'])
+        self.assertIn('not applied', json.loads(entry)['report'])
+
+    def test_reference_applies_despite_text_digest_difference(self):
+        # Live text can differ from the reference dump (runtime patches); the
+        # value comparison, not the digest, decides verification.
+        references = self.root / 'digest-references'
+        shutil.copytree(self.source / 'ps5/fw/reference', references)
+        path = references / '10.60.json'
+        reference = json.loads(path.read_text())
+        reference['identity']['masked_text_sha256'] = '0' * 64
+        path.write_text(json.dumps(reference, sort_keys=True) + '\n')
+        build_dir = self.root / 'digest-build'
+        built = call('python3', 'ps5/build_discover.py', '--host', '--out-dir', build_dir,
+                     '--recipes-dir', self.source / 'ps5/fw/recipes',
+                     '--registry', self.source / 'ps5/fw/registry.json',
+                     '--ids-header', self.source / 'core/target/ps5/ps5_fw_ids.h',
+                     '--references-dir', references)
+        self.assertEqual(built.returncode, 0, built.stderr)
+        cache_dir = self.root / 'digest'
+        host = call(build_dir / 'discover-host', '--image', Path(CORPUS['path']).expanduser(),
+                    '--cache-dir', cache_dir, '--base', CORPUS['base'], '--firmware', CORPUS['firmware'],
+                    '--soc-id', CORPUS['soc_id'], '--text-end', CORPUS['text_end'], timeout=300)
+        self.assertEqual(host.returncode, 0, host.stderr)
+        entry = json.loads(entries(cache_dir)[0].read_text())
+        self.assertEqual(entry['state'], 'verified')
+        self.assertIn('differs from the reference dump', entry['report'] + json.dumps(entry['results']))
+        self.assertIsNone(last_run(cache_dir)['error'])
+
+    def test_discovered_entry_upgrades_to_verified_on_rerun(self):
+        # The console already holds a `discovered` entry from fwdisc.3; the next
+        # run with an applicable reference must verify that same entry.
+        references = self.root / 'none-references'
+        shutil.copytree(self.source / 'ps5/fw/reference', references)
+        path = references / '10.60.json'
+        reference = json.loads(path.read_text())
+        reference['identity']['build'] += ' unmatched'
+        path.write_text(json.dumps(reference, sort_keys=True) + '\n')
+        first = self.root / 'upgrade-first'
+        built = call('python3', 'ps5/build_discover.py', '--host', '--out-dir', first,
+                     '--recipes-dir', self.source / 'ps5/fw/recipes',
+                     '--registry', self.source / 'ps5/fw/registry.json',
+                     '--ids-header', self.source / 'core/target/ps5/ps5_fw_ids.h',
+                     '--references-dir', references)
+        self.assertEqual(built.returncode, 0, built.stderr)
+        cache_dir = self.root / 'upgrade'
+        args = ('--image', Path(CORPUS['path']).expanduser(), '--cache-dir', cache_dir, '--base', CORPUS['base'],
+                '--firmware', CORPUS['firmware'], '--soc-id', CORPUS['soc_id'], '--text-end', CORPUS['text_end'])
+        self.assertEqual(call(first / 'discover-host', *args, timeout=300).returncode, 0)
+        before = entries(cache_dir)
+        self.assertEqual(json.loads(before[0].read_text())['state'], 'discovered')
+        again = call(self.exe, *args, timeout=300)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(entries(cache_dir), before)
+        self.assertEqual(json.loads(before[0].read_text())['state'], 'verified')
 
     def test_data_mutation_fails_reference_with_id_report(self):
         image = self.root / 'mutated-1060.bin'
