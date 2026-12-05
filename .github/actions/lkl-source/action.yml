@@ -1,0 +1,24 @@
+name: Prepare pinned LKL source
+description: Restore a verified, shallow snapshot at the exact kernel/.upstream commit.
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: .cache/ci-sources/lkl-*.git.tar.gz
+        key: kernel-lkl-source-v1-${{ hashFiles('kernel/.upstream', '.github/git-sources.lock') }}
+    - shell: bash
+      run: |
+        source="$RUNNER_TEMP/lkl-upstream"
+        pin=$(<kernel/.upstream)
+        url=https://github.com/lkl/linux
+        if tools/checkout-mirrored-source.sh "$url@$pin" "$source"; then
+          exit 0
+        else
+          status=$?
+          [[ "$status" == 44 ]] || exit "$status"
+        fi
+        printf 'No mirror asset for LKL %s; fetching exact commit from %s\n' "$pin" "$url"
+        git init -q "$source"
+        git -C "$source" fetch --depth=1 "$url.git" "$pin"
+        git -C "$source" checkout --detach "$pin"

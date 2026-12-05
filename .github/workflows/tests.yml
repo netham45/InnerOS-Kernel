@@ -24,18 +24,13 @@ jobs:
           sudo apt-get install -y --no-install-recommends bubblewrap podman uidmap fakeroot
       - name: Enable user namespaces for the diagnostic fixtures
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - name: Fetch the pinned LKL upstream
-        run: |
-          source="$RUNNER_TEMP/lkl-upstream"
-          git init -q "$source"
-          git -C "$source" fetch --depth=1 https://github.com/lkl/linux.git "$(<kernel/.upstream)"
-          git -C "$source" checkout --detach FETCH_HEAD
+      - uses: ./.github/actions/lkl-source
       - name: Restore the pinned BusyBox test fixture
         id: busybox-cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: build/ps5core-p3/battery-deps/busybox
-          key: ps5-battery-busybox-${{ runner.arch }}-${{ hashFiles('tools/ps5-p3-rootfs.py') }}
+          key: ps5-battery-busybox-${{ runner.arch }}-${{ hashFiles('tools/ps5-p3-rootfs.py', 'tools/source_cache.py') }}
       - name: Prepare the pinned BusyBox test fixture
         run: |
           python3 - <<'PY'
