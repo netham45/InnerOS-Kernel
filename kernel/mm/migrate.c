@@ -1584,6 +1584,14 @@ static inline int try_split_folio(struct folio *folio, struct list_head *split_f
 				  enum migrate_mode mode)
 {
 	int rc;
+	/*
+	 * The retry of already split folios has no second split list. An
+	 * isolated folio cannot be split with a NULL list: its tails would be
+	 * treated as if the head were still on the LRU, and moving the head
+	 * to split_folios below would dereference NULL.
+	 */
+	if (!split_folios)
+		return -EOPNOTSUPP;
 
 	if (mode == MIGRATE_ASYNC) {
 		if (!folio_trylock(folio))
