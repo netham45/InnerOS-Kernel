@@ -3,7 +3,7 @@ name: InnerOS core
 on:
   push:
     tags: ['v*']
-    branches: ['ci/winefix-v0.1.70', 'ci/winefix2-v0.1.70']
+    branches: ['ci/winefix3-v0.1.70']
 
 permissions:
   contents: read
