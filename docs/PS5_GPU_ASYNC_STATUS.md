@@ -23,7 +23,7 @@ Everything stays single-threaded on the worker: no new threads, no new locks (th
 - Contexts still serialize at the SERVER when gpud holds a global lock around virgl execution (WineVenus): this removes the core-side head-of-line blocking (flips, scanout, other contexts' blob / transfer / ctx jobs, events), not the server's own serialization.
 - The guest's own submits on the SAME context still run in order behind each other (a stream waits for the previous one in the guest's EXECBUFFER, and the server executes a connection's commands in order).
 - Transfer-FROM-host (the guest reads pixels), the to-host staging push and the staging release still wait for the renderer by nature.
-- The Venus path was never blocked (one-way SUBMIT_CMD2 + async doorbell).
+- Venus SUBMIT_CMD2 is one-way. Its fence setup and ring doorbell exchange, and Venus or VirGL blob creation, can still wait on the renderer. Those replies now use per-context continuations (below).
 
 ## Tests (`tests/core_gpu_host_virgl_tests.inc`)
 
@@ -79,3 +79,31 @@ Ship the core and gpud together. For both PS5 and native test tiers, if BOOT fin
 `RESOURCE_RETIRE(0x110)` carries `[kind, id, nonce_lo, nonce_hi]` and receives `[result, kind, id, nonce_lo, nonce_hi]`. A context drops its importer reference on the same ordered stream; the owner only certifies last-reference release when all importers actually detached and the relevant native fence, iov and scanout/readback aliases are retired. `DETACH_BACKING` releases storage without discarding the renderer ID. A dumb export additionally carries the Linux resource ID so its independent compositor and reaper references can be accounted for even after cache eviction. A `CLOSE` certificate proves the context and its references were retired.
 
 The core keeps one fixed exchange per connection, an absolute deadline, full echo validation and fresh readiness generations. `PENDING` yields the wire until a bounded retry; unrelated CREATE can then use the anchor. An in-flight frame parks only work that needs that wire or a real resource/ordering dependency. Deferral does not bypass writer fences. The same numeric ID may not be reused while unresolved. `REFUSED`, malformed echo, unexpected EOF or timeout alone cannot return a descriptor (even an error lets the guest free pages). Outstanding unsafe descriptors are discarded only on guest teardown, not completed. A lost anchor's RAMMAP can separately be cleared by a known-zero native export count, but that count cannot certify the GPU/compositor's scanout aliases. The server checks ordered native completion before dropping a disconnected producer's references; unresolved work cannot satisfy a later resource proof.
+
+## Keep unrelated work running during Venus shader replay
+
+`RESOURCE_CREATE_BLOB`, render-submit `SYNC_CREATE`, and ring `SYNC_WAIT`
+use nonblocking socket continuations. Wire formats, the long renderer
+deadline, and submission/fence order are unchanged. The GPU worker
+continues servicing other contexts and scanout; it never waits for the
+first byte, the remaining header/body bytes, or the descriptor. A
+timed-out or malformed reply invalidates only its owning socket.
+
+Blob creation holds a resource-table slot but publishes no ID or backing
+until validation finishes. Commands naming that ID, and UNREFs that must
+write to the busy owner/importer socket, stay in guest FIFO order. Fence
+retirement requires the actual doorbell event, not merely a successful
+`SYNC_WAIT` response. A doorbell already armed can fire even while that
+socket has another outstanding request. The existing scanout writer
+dependencies still apply.
+
+The default core admission limit is 40 live contexts rather than 32.
+The observed Steam replay burst began with 21 live contexts and hit the
+old cap with 11 workers. Forty leaves 24 of gpud's 64 client slots for
+its anchor, probes and sockets retiring. A quota refusal doesn't open a
+socket or wait on another context. Smaller explicit limits still work.
+
+Focused host checks: `quota`, `blob_isolation`, and
+`scanout_overtakes_renderer`. The last renders two distinct headless
+frames while renderer sync replies are delayed, and checks the pixels
+and fence ordering.

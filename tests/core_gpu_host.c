@@ -211,6 +211,8 @@ int main(int argc, char **argv)
     if (only == NULL || strcmp(only, "blob_budget") == 0) RUN(test_blob_budget);
     if (only == NULL || strcmp(only, "blob_budget_after_lost") == 0) RUN(test_blob_budget_after_lost);
     if (only == NULL || strcmp(only, "blob_report_id") == 0) RUN(test_blob_report_id);
+    if (only == NULL || strcmp(only, "blob_isolation") == 0) RUN(test_blob_isolation);
+    if (only == NULL || strcmp(only, "scanout_overtakes_renderer") == 0) RUN(test_scanout_overtakes_renderer);
     if (only == NULL || strcmp(only, "import") == 0) RUN(test_import);
     if (only == NULL || strcmp(only, "import_upper_slots") == 0) RUN(test_import_upper_slots);
     if (only == NULL || strcmp(only, "blob_export") == 0) RUN(test_blob_export);

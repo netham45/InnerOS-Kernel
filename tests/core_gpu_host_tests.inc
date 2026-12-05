@@ -467,17 +467,18 @@ static void test_quota(void)
     gpu_down();
     check_baseline("quota");
 
-    /* A full desktop may use more than 32 contexts. Explicit 64 and the
-     * default 32 must both be real quotas, with room for failed/LOST ids. */
+    /* A Steam replay burst here is 21 existing clients + at most 13
+     * replay workers. Check the production default and capacity recovery. */
     srv_reset();
     gc.max_ctx = 0;
     CHECK(gpu_up(&gc) == 0);
-    for (i = 1; i <= 32; i++)
+    for (i = 1; i <= (int)LKL_GPU_DEFAULT_CONTEXTS; i++)
         CHECK(c_ctx_create((u32)i, 4) == VR_OK);
-    CHECK(c_ctx_create(33, 4) == VR_OOM && gs().ctx_live == 32 && gs().ctx_rejected == 1);
-    CHECK(c_ctx_destroy(33) == VR_OK && c_ctx_destroy(1) == VR_OK);
-    CHECK(c_ctx_create(33, 4) == VR_OK);
-    for (i = 2; i <= 33; i++)
+    const u32 excess = LKL_GPU_DEFAULT_CONTEXTS + 1;
+    CHECK(c_ctx_create(excess, 4) == VR_OOM && gs().ctx_live == LKL_GPU_DEFAULT_CONTEXTS && gs().ctx_rejected == 1);
+    CHECK(c_ctx_destroy(excess) == VR_OK && c_ctx_destroy(1) == VR_OK);
+    CHECK(c_ctx_create(excess, 4) == VR_OK);
+    for (i = 2; i <= (int)excess; i++)
         CHECK(c_ctx_destroy((u32)i) == VR_OK);
     gpu_down();
     check_baseline("quota-default");
@@ -1624,6 +1625,40 @@ static void test_venus_blob_refusal(void)
     CHECK(c_res(VC_UNREF, 0, 3) == VR_OK && c_ctx_destroy(1) == VR_OK);
     gpu_down();
     check_baseline("venus-blob-refusal");
+}
+
+static void test_blob_isolation(void)
+{
+    struct gcfg gc = GC_DEFAULT;
+    struct { struct vh h; u32 res, mem, flags, nr; u64 blob_id, size; } c;
+    struct { struct vh h; u32 res, pad; u64 off; } m;
+    struct vreq slow, map, other;
+    u8 stream[16] = { 0 };
+
+    srv_reset();
+    gc.max_ctx = 2;
+    gc.io_ms = 900;
+    CHECK(gpu_up(&gc) == 0 && c_ctx_create(1, 4) == VR_OK && c_ctx_create(2, 4) == VR_OK);
+    srv_misbehave(MB_DELAY, 18, 1);
+    mkh(&c.h, VC_BLOB, 0, 0, 1, 0);
+    c.res = 41; c.mem = 2; c.flags = 1; c.nr = 0; c.blob_id = 1; c.size = 4096;
+    slow = vg_post(&c, sizeof(c), NULL, 0, 64);
+    CHECK(srv_wait_count(1, 18, 1, 100));
+    mkh(&m.h, VC_MAP, 0, 0, 0, 0);
+    m.res = 41; m.pad = 0; m.off = 0x10000;
+    map = vg_post(&m, sizeof(m), NULL, 0, 64);
+    other = c_submit_post(2, 0, VF_FENCE | VF_RING, 11, stream, 16, 16, 1);
+    CHECK(srv_wait_count(2, 24, 1, 100));
+    srv_signal(2, 1, 1);
+    CHECK(vg_wait(&other, NULL, 200) == 0 && expect_fence(&other, VR_OK, 11, 2, 0));
+    CHECK(c_ctx_create(3, 4) == VR_OOM);
+    CHECK(vg_wait(&slow, NULL, 0) != 0 && vg_wait(&map, NULL, 0) != 0);
+    CHECK(vg_wait(&slow, NULL, 1000) == 0 && resp_type(&slow) == VR_OK);
+    CHECK(vg_wait(&map, NULL, 1000) == 0 && resp_type(&map) == VR_MAP_INFO);
+    CHECK(c_res(VC_UNREF, 0, 41) == VR_OK);
+    CHECK(c_ctx_destroy(1) == VR_OK && c_ctx_destroy(2) == VR_OK && c_ctx_destroy(3) == VR_OK);
+    gpu_down();
+    check_baseline("blob-isolation");
 }
 
 /* gpu_long_wait_ms: after CONTEXT_INIT a connection waits for a slow server up to the long bound, not the 10 s step bound (the PS5's 12 s SUBMIT_CMD2 in front of the 0x109 status query lost the
