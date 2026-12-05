@@ -198,8 +198,9 @@ static int boot_blockers(void)
 
 /* PS5_STAGE_F_MEMSURVEY: what the page allocator really hands out (the number that decides how big a guest fits).  Runs after INIT, before BOOT, at most 256 MiB of 1 MiB runs
  * and 256 MiB of single pages per class, never zeroes, gives everything back before it returns. */
-/* ROUTE: install every route (PS5_ROUTE_COUNT, seven today) with a probe handler (never called), check the landing bytes (movabs rax, handler; jmp rax; int3 x20) through the kernel's own mapping, remove them all and check the
- * stock 32 x int3.  The ring line per route shows the thunk the kernel would be handed.  Any refusal or mismatch ends the test (routes removed) with PS5_E_ROUTE. */
+/* ROUTE: install every route with a probe handler (never called), verify the
+ * plain or sendsig-gated landing bytes, remove all routes and verify the stock
+ * thunks. Any refusal or mismatch ends with PS5_E_ROUTE. */
 static int ps5_route_probe_handler(void)
 {
     return 0;

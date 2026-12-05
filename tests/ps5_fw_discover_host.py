@@ -144,7 +144,7 @@ class DiscoveryHost(unittest.TestCase):
         self.assertTrue(cache['resolution']['go'])
         self.assertEqual(cache['state'], 'verified')
         self.assertEqual(cache['results'][0]['result'], 'success')
-        self.assertIn('958/958 equal', cache['results'][0]['detail'])
+        self.assertIn('962/962 equal', cache['results'][0]['detail'])
         self.assertEqual(len(cache['test_order'][0]['ids']), len(cache['values']))
         self.assertEqual(set(cache['test_order'][0]['recipes']), set(cache['values']))
         for row in json.loads((self.source / 'ps5/fw/registry.json').read_text())['records']:

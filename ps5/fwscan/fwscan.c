@@ -1,4 +1,5 @@
 #include "fwscan.h"
+#include "../fw/table/cfi_gated_landing.h"
 #include <ctype.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -142,9 +143,13 @@ static int scope(fwscan *f,Doc *d,int o,uint64_t current,uint64_t *a,uint64_t *b
     *b=*a+len;return 1;
 }
 static int candidate(const fwscan *f,const Pattern *p,uint64_t pos,uint64_t end,
-                     const char *take,uint64_t *value,size_t *count,Capture cap[512]){
+                     const char *take,const uint64_t *table,uint64_t *value,size_t *count,Capture cap[512]){
     int nc=0;uint64_t finish=0;
     if(!matchat(f,p,0,pos,end,cap,&nc,&finish))return 0;
+    if(table){
+        int j=0;for(;j<nc;j++)if(!strcmp(cap[j].name,"table"))break;
+        if(j==nc||cap[j].value!=*table)return 0;
+    }
     (*count)++;
     if(*count>1)return 1;
     if(!strcmp(take,"start"))*value=pos;
@@ -167,7 +172,8 @@ static const unsigned char *anchor_hit(const fwscan *f,const Pattern *p,uint64_t
     }
     return NULL;
 }
-static int scan(fwscan *f,const Pattern *p,uint64_t start,uint64_t end,const char *take,uint64_t *value,size_t *count){
+static int scan_table(fwscan *f,const Pattern *p,uint64_t start,uint64_t end,const char *take,
+                      const uint64_t *table,uint64_t *value,size_t *count){
     *count=0;if(end>f->size||start>end||p->minimum>end-start)return 0;
     uint64_t last=end-p->minimum;Capture cap[512];
     if(p->anchor>=0){
@@ -184,7 +190,7 @@ static int scan(fwscan *f,const Pattern *p,uint64_t start,uint64_t end,const cha
             if(tested&&lo<=tested_until)lo=tested_until+1;
             if(lo<=hi){
                 for(uint64_t pos=lo;pos<=hi;pos++){
-                    int result=candidate(f,p,pos,end,take,value,count,cap);
+                    int result=candidate(f,p,pos,end,take,table,value,count,cap);
                     if(result)return result;
                 }
                 tested_until=hi;tested=1;
@@ -192,10 +198,13 @@ static int scan(fwscan *f,const Pattern *p,uint64_t start,uint64_t end,const cha
             search=h+1;
         }
     }else for(uint64_t pos=start;pos<=last;pos++){
-        int result=candidate(f,p,pos,end,take,value,count,cap);
+        int result=candidate(f,p,pos,end,take,table,value,count,cap);
         if(result)return result;
     }
     return 1;
+}
+static int scan(fwscan *f,const Pattern *p,uint64_t start,uint64_t end,const char *take,uint64_t *value,size_t *count){
+    return scan_table(f,p,start,end,take,NULL,value,count);
 }
 /* The code-reference bitmap excludes a thunk's own edge to a suitable landing.
  * Owners/multiple preserve the distinction between that edge and another thunk
@@ -306,6 +315,16 @@ static int step(fwscan *f,Doc *d,int o,Val *v,size_t *matches,int depth){const c
         v->n=y;return LS_MATCH;}
     if(!strcmp(op,"table")){int r=lookup(f,field(d,o,"base"));if(r<0||f->rec[r].status!=1||f->rec[r].value.kind!=VAL_INT)return LS_DEP;uint64_t s,i,fieldoff;if(!numfield(d,o,"stride",&s)||!numfield(d,o,"index",&i)||!numfield(d,o,"field",&fieldoff)||(s&&i>UINT64_MAX/s))return LS_NOMATCH;x=s*i;if(UINT64_MAX-x<fieldoff||UINT64_MAX-f->rec[r].value.n<x+fieldoff||!get(f,f->rec[r].value.n+x+fieldoff,8,&y)||!rawptr(f,y,&a))return LS_NOMATCH;v->kind=VAL_INT;v->n=a;return LS_MATCH;}
     if(!strcmp(op,"pattern")){const char *bytes=field(d,o,"bytes"),*take=field(d,o,"take");Pattern p;if(!bytes||!take||!pattern(bytes,&p)||!scope(f,d,prop(d,o,"scope"),v->n,&a,&b))return LS_NOMATCH;int result=scan(f,&p,a,b,take,&y,matches);if(result<0)return LS_NOMATCH;if(*matches!=1)return *matches?LS_AMBIG:LS_NOMATCH;n=1;if(prop(d,o,"align")>=0&&!numfield(d,o,"align",&n))return LS_NOMATCH;if(!n||y%n)return LS_NOMATCH;v->kind=VAL_INT;v->n=y;return LS_MATCH;}
+    if(!strcmp(op,"cfi_return")){
+        const char *bytes=field(d,o,"bytes");
+        Pattern p;uint64_t table;
+        if(!scalar_id(f,field(d,o,"table"),&table))return LS_DEP;
+        if(!bytes||!pattern(bytes,&p)||!scope(f,d,prop(d,o,"scope"),v->n,&a,&b))return LS_NOMATCH;
+        int result=scan_table(f,&p,a,b,"end",&table,&y,matches);
+        if(result<0)return LS_NOMATCH;
+        if(*matches!=1)return *matches?LS_AMBIG:LS_NOMATCH;
+        v->kind=VAL_INT;v->n=y;return LS_MATCH;
+    }
     if(!strcmp(op,"xref_u64")){if(v->kind!=VAL_INT||strcmp(field(d,o,"to")?field(d,o,"to"):"","$")||!scope(f,d,prop(d,o,"scope"),v->n,&a,&b)||v->n>=f->size||UINT64_MAX-f->base<v->n)return LS_NOMATCH;n=0;for(uint64_t off=(a+7)&~UINT64_C(7);off<=b&&b-off>=8;off+=8){if(present(f,off,8)&&le(f->img+off,8)==f->base+v->n){n++;y=off;if(n>1)break;}}*matches=(size_t)n;if(n!=1)return n?LS_AMBIG:LS_NOMATCH;v->n=y;return LS_MATCH;}
     if(!strcmp(op,"route_field")){int index=route_index(field(d,o,"field"));if(index<0||v->kind!=VAL_ROUTE)return LS_NOMATCH;v->n=v->route[index];v->kind=VAL_INT;return LS_MATCH;}
     if(!strcmp(op,"route")){
@@ -319,7 +338,11 @@ static int step(fwscan *f,Doc *d,int o,Val *v,size_t *matches,int depth){const c
         if(!numfield(d,o,"rank",&rank)||!numfield(d,o,"landing_len",&landing_len)||!landing_len||landing_len>f->size)return LS_NOMATCH;
         int excluded=prop(d,o,"exclude");if(excluded<0||d->v[excluded].type!=JARR)return LS_NOMATCH;
         for(int id=d->v[excluded].child;id>=0;id=d->v[id].next){int other=lookup(f,str(d,id));if(other<0||f->rec[other].status!=1)return LS_DEP;if(f->rec[other].value.kind!=VAL_ROUTE)return LS_NOMATCH;}
-        int forbid=boolfield(d,o,"forbid_data_refs");if(forbid<0||table>f->size||entries>(f->size-table)/8||!references(f,(size_t)landing_len))return LS_NOMATCH;
+        int forbid=boolfield(d,o,"forbid_data_refs"),gated=boolfield(d,o,"gated");
+        int allow_code_refs=boolfield(d,o,"allow_code_refs");
+        if(forbid<0||gated<0||allow_code_refs<0||(allow_code_refs&&!gated)||
+           (gated&&landing_len<PS5_CFI_GATED_CODE_BYTES)||table>f->size||
+           entries>(f->size-table)/8||!references(f,(size_t)landing_len))return LS_NOMATCH;
         uint64_t chosen=0;
         for(uint64_t i=0;i<entries;i++){
             uint64_t thunk=table+i*8,landing;
@@ -327,7 +350,7 @@ static int step(fwscan *f,Doc *d,int o,Val *v,size_t *matches,int depth){const c
             int64_t target=(int64_t)(thunk+5)+(int32_t)le(f->img+thunk+1,4);
             if(target<0||(uint64_t)target>f->size||landing_len>f->size-(uint64_t)target)continue;
             landing=(uint64_t)target;
-            if(!present(f,landing,(size_t)landing_len)||is_ref(f,thunk)||is_ref(f,landing)||(forbid&&(data_has(f,thunk)||data_has(f,landing))))continue;
+            if(!present(f,landing,(size_t)landing_len)||(!allow_code_refs&&(is_ref(f,thunk)||is_ref(f,landing)))||(forbid&&(data_has(f,thunk)||data_has(f,landing))))continue;
             int clean=1;for(uint64_t j=0;j<landing_len;j++)if(f->img[landing+j]!=0xcc){clean=0;break;}
             if(!clean)continue;
             for(int id=d->v[excluded].child;id>=0;id=d->v[id].next){Val *other=&f->rec[lookup(f,str(d,id))].value;if(other->route[2]==thunk||other->route[3]==landing){clean=0;break;}}

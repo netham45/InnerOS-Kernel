@@ -433,12 +433,36 @@
           "entries": "h.cfi_loader.entries.sendsig",
           "rank": 0,
           "exclude": [],
-          "landing_len": 32
+          "landing_len": 64,
+          "gated": true
         }
       ],
-      "alternates": [],
+      "alternates": [
+        {
+          "added_for": "13.60",
+          "why": "Only one sendsig-class int3 thunk remains. The interface and core run in separate module lifetimes and borrow it in turn; their two-call-site gates exclude its direct kernel callers.",
+          "steps": [
+            {
+              "op": "pattern",
+              "scope": {"in": "text"},
+              "bytes": "4c 8b 60 30 48 8d 05 [rel32:table] 4c 29 e0 48 c1 c8 03 48 83 f8 42 0f 87",
+              "take": "table"
+            },
+            {
+              "op": "cfi_route",
+              "table": "ps5.cfi.table.sendsig",
+              "entries": "h.cfi_loader.entries.sendsig",
+              "rank": 0,
+              "exclude": [],
+              "landing_len": 64,
+              "gated": true,
+              "allow_code_refs": true
+            }
+          ]
+        }
+      ],
       "validators": [],
-      "why": "In the sendsig callback CFI class, the 0th 10.60 census-qualified free slot is the existing ps5.cfi.route.iface.ext_free 10.60 choice; after reserving earlier selected routes, choose the same deterministic rank on other firmwares. Requires an e9 thunk, 32 int3 landing, no other code references, and excludes already selected thunks and landings. This is candidate selection, not on-device proof of admission."
+      "why": "The original 10.60 route remains the first unreferenced thunk. On 13.60 only, the gated landing permits the one code-referenced thunk; the gate admits only independently discovered checker return sites."
     },
     {
       "id": "ps5.cfi.route.core.sendsig",
@@ -456,12 +480,36 @@
           "exclude": [
             "ps5.cfi.route.iface.ext_free"
           ],
-          "landing_len": 32
+          "landing_len": 64,
+          "gated": true
         }
       ],
-      "alternates": [],
+      "alternates": [
+        {
+          "added_for": "13.60",
+          "why": "The core replaces the interface module after FINI, so it can borrow the same sole thunk with its own sendsig-only return gate.",
+          "steps": [
+            {
+              "op": "pattern",
+              "scope": {"in": "text"},
+              "bytes": "4c 8b 60 30 48 8d 05 [rel32:table] 4c 29 e0 48 c1 c8 03 48 83 f8 42 0f 87",
+              "take": "table"
+            },
+            {
+              "op": "cfi_route",
+              "table": "ps5.cfi.table.sendsig",
+              "entries": "h.cfi_loader.entries.sendsig",
+              "rank": 0,
+              "exclude": [],
+              "landing_len": 64,
+              "gated": true,
+              "allow_code_refs": true
+            }
+          ]
+        }
+      ],
       "validators": [],
-      "why": "In the sendsig callback CFI class, the 1th 10.60 census-qualified free slot is the existing ps5.cfi.route.core.sendsig 10.60 choice; after reserving earlier selected routes, choose the same deterministic rank on other firmwares. Requires an e9 thunk, 32 int3 landing, no other code references, and excludes already selected thunks and landings. This is candidate selection, not on-device proof of admission."
+      "why": "The original 10.60 core route stays the second unreferenced thunk. The gated 13.60 route shares the sole thunk with the interface across nonoverlapping module lifetimes."
     },
     {
       "id": "ps5.cfi.route.iface.sv_retval",
@@ -1497,6 +1545,58 @@
       "alternates": [],
       "validators": [],
       "why": "Read the original landing bytes at the selected CFI route; verify the bytes which will actually be overwritten on the running kernel."
+    },
+    {
+      "id": "ps5.cfi.return.iface.ext_free_0",
+      "deps": ["ps5.cfi.table.sendsig"],
+      "trunk": [
+        {"op": "cfi_return", "table": "ps5.cfi.table.sendsig", "scope": {"in": "text"}, "bytes": "48 8d 05 [rel32:table] 4c 89 f9 48 29 c1 48 c1 c9 03 48 83 f9 40 0f 87 [rel32:reject] 48 8b b3 98 00 00 00 48 8b 93 a0 00 00 00 48 89 df 41 ff d7 e9 [rel32:skip]"},
+        {"op": "add", "n": "-0x5"}
+      ],
+      "alternates": [{"added_for": "13.60", "why": "The first mbuf ext_free callback CFI checker and its indirect call.", "steps": [
+        {"op": "cfi_return", "table": "ps5.cfi.table.sendsig", "scope": {"in": "text"}, "bytes": "48 8d 05 [rel32:table] 4c 29 f8 48 c1 c8 03 48 83 f8 42 0f 87 [rel32:reject] 48 8b b3 98 00 00 00 48 8b 93 a0 00 00 00 48 89 df 41 ff d7 eb 7d"},
+        {"op": "add", "n": "-0x2"}
+      ]}],
+      "validators": [{"v": "in_text"}],
+      "why": "The return PC immediately following the first guarded indirect mbuf ext_free call; the captured checker table must equal the discovered sendsig-class table."
+    },
+    {
+      "id": "ps5.cfi.return.iface.ext_free_1",
+      "deps": ["ps5.cfi.table.sendsig"],
+      "trunk": [
+        {"op": "cfi_return", "table": "ps5.cfi.table.sendsig", "scope": {"in": "text"}, "bytes": "48 8d 05 [rel32:table] 4c 89 f9 48 29 c1 48 c1 c9 03 48 83 f9 40 0f 87 [rel32:reject] 48 8b b3 98 00 00 00 48 8b 93 a0 00 00 00 48 89 df 41 ff d7 eb [rel8:skip]"},
+        {"op": "add", "n": "-0x2"}
+      ],
+      "alternates": [{"added_for": "13.60", "why": "The second mbuf ext_free callback CFI checker and indirect call.", "steps": [
+        {"op": "cfi_return", "table": "ps5.cfi.table.sendsig", "scope": {"in": "text"}, "bytes": "48 8d 05 [rel32:table] 4c 29 f8 48 c1 c8 03 48 83 f8 42 0f 87 [rel32:reject] 48 8b b3 98 00 00 00 48 8b 93 a0 00 00 00 48 89 df 41 ff d7 eb 4d"},
+        {"op": "add", "n": "-0x2"}
+      ]}],
+      "validators": [{"v": "in_text"}],
+      "why": "The return PC immediately following the second guarded indirect mbuf ext_free call, distinguished by its short continuation branch."
+    },
+    {
+      "id": "ps5.cfi.return.core.sendsig_0",
+      "deps": ["ps5.cfi.table.sendsig"],
+      "trunk": [
+        {"op": "cfi_return", "table": "ps5.cfi.table.sendsig", "scope": {"in": "text"}, "bytes": "48 8d 05 [rel32:table] 4c 89 e1 48 29 c1 48 c1 c9 03 48 83 f9 40 0f 87 [rel32:reject] 48 8d b5 50 ff ff ff 48 8d 95 40 ff ff ff 41 ff d4"}
+      ],
+      "alternates": [{"added_for": "13.60", "why": "The primary sv_sendsig CFI checker and indirect call.", "steps": [
+        {"op": "cfi_return", "table": "ps5.cfi.table.sendsig", "scope": {"in": "text"}, "bytes": "48 8d 05 [rel32:table] 4c 29 e0 48 c1 c8 03 48 83 f8 42 0f 87 [rel32:reject] 48 8d b5 50 ff ff ff 48 8d 95 40 ff ff ff 41 ff d4"}
+      ]}],
+      "validators": [{"v": "in_text"}],
+      "why": "The return PC following the guarded primary sv_sendsig call, not the unrelated direct callers of the thunk."
+    },
+    {
+      "id": "ps5.cfi.return.core.sendsig_1",
+      "deps": ["ps5.cfi.table.sendsig"],
+      "trunk": [
+        {"op": "cfi_return", "table": "ps5.cfi.table.sendsig", "scope": {"in": "text"}, "bytes": "48 8d 05 [rel32:table] 4c 89 c1 48 29 c1 48 8b 45 a8 48 c1 c9 03 48 83 f9 40 0f 87 [rel32:reject] 4c 63 f8 48 8b 75 88 4c 89 e2 4b 8b 7c fd 00 41 ff d0"}
+      ],
+      "alternates": [{"added_for": "13.60", "why": "The secondary sv_sendsig CFI checker and indirect call.", "steps": [
+        {"op": "cfi_return", "table": "ps5.cfi.table.sendsig", "scope": {"in": "text"}, "bytes": "48 8d 05 [rel32:table] 48 29 c8 48 c1 c8 03 48 83 f8 42 48 8b 45 a8 0f 87 [rel32:reject] 4c 63 f8 48 8b 75 88 4c 89 e2 4b 8b 7c fd 00 ff d1"}
+      ]}],
+      "validators": [{"v": "in_text"}],
+      "why": "The return PC following the secondary guarded sv_sendsig call (an alternate call register on 13.60)."
     },
     {
       "id": "ps5.bytes.cfi_landing_stock",

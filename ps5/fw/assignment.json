@@ -27,6 +27,11 @@
       "id_re": "^loader\\.profile\\."
     },
     {
+      "family": "cfi_loader",
+      "kinds": ["func"],
+      "id_re": "^ps5\\.cfi\\.return\\."
+    },
+    {
       "family": "constants_ps5",
       "kinds": [
         "const"

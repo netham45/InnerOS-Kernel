@@ -7441,6 +7441,30 @@
       "aliases": [
         "ps5.data.shmmap_data_page_locks"
       ]
+    },
+    {
+      "id": "ps5.cfi.return.core.sendsig_0",
+      "kind": "func",
+      "space": "text",
+      "value": "0x5857dd",
+      "struct": null,
+      "consumers": [{"path": "core/target/ps5/ps5_cfi_route.h", "line": 179, "symbol": "ps5_cfi_gated_bytes"},
+                    {"path": "core/target/ps5/ps5_cfi.c", "line": 94, "symbol": "ps5_cfi_verify_landing"}],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "First sv_sendsig guarded indirect-call return address (not a function entry)."
+    },
+    {
+      "id": "ps5.cfi.return.core.sendsig_1",
+      "kind": "func",
+      "space": "text",
+      "value": "0x5867f3",
+      "struct": null,
+      "consumers": [{"path": "core/target/ps5/ps5_cfi_route.h", "line": 180, "symbol": "ps5_cfi_gated_bytes"},
+                    {"path": "core/target/ps5/ps5_cfi.c", "line": 95, "symbol": "ps5_cfi_verify_landing"}],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "Second sv_sendsig guarded indirect-call return address (not a function entry)."
     }
   ]
 }
