@@ -89,8 +89,8 @@ extern void ps5_mw_stats_line(void);       /* ps5_mw_stats.c: the missed-wake ta
 #define TAB           512u
 #define STACK_KEEP    6u
 #define TOP_LINES     12u
-#define RUNSTATE_RUNNING 4
-#define RUNSTATE_INHIB   1
+#define RUNSTATE_RUNNING ((int)ps5_fw(PS5_FW_HELPERS_THREAD_RUNNING_STATE))
+#define RUNSTATE_INHIB ((int)ps5_fw(PS5_FW_PS5_CONST_RUNSTATE_INHIB))
 
 /* ---- the folded-stack table (sampler thread only) ---- */
 struct fold {
@@ -232,7 +232,7 @@ static void take_sample(void)
         return;
     }
     rs = lkl_host_thread_runstate((void *)(unsigned long)p.owner);
-    cls = rs == RUNSTATE_RUNNING ? 'R' : rs == RUNSTATE_INHIB ? 'B' : (rs == 2 || rs == 3) ? 'Q' : 'O';
+    cls = rs == RUNSTATE_RUNNING ? 'R' : rs == RUNSTATE_INHIB ? 'B' : ((unsigned)rs == PS5_RUNSTATE_CAN_RUN || (unsigned)rs == PS5_RUNSTATE_RUNQ) ? 'Q' : 'O';
     if (rs >= 0)
         ps5_pri_note_owner((void *)(unsigned long)p.owner, cls);        /* the owner's td_priority tuple by sample class (ps5_pri.c) */
 #ifdef LKL_SMP
@@ -898,9 +898,9 @@ static void dump_ept(void)
                 n++;
             }
             last[j] = (lkl_u8)pr.e[i].state;
-            if (!pr.e[i].in_entry && pr.e[i].state >= 2 && pr.e[i].state <= 4)
+            if (!pr.e[i].in_entry && pr.e[i].state >= PS5_RUNSTATE_CAN_RUN && pr.e[i].state <= (unsigned)RUNSTATE_RUNNING)
                 spin[j]++;
-            else if (!pr.e[i].in_entry && pr.e[i].state == 1)
+            else if (!pr.e[i].in_entry && pr.e[i].state == (unsigned)RUNSTATE_INHIB)
                 asleep[j]++;
             if (s == LKL_EPT_SAMPLES - 1) {
                 ie += pr.e[i].in_entry ? 1u : 0u;

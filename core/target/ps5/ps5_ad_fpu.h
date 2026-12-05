@@ -24,37 +24,6 @@
 
 #include "ps5_abi.h"
 
-/* Raw 10.60 text entries (raw image offsets; text base + offset). */
-#define PS5_AD_FPU_RAW_GETREGS      0x74ce40ull   /* int fpugetregs(td) */
-#define PS5_AD_FPU_RAW_SETREGS      0x74d0a0ull   /* int fpusetregs(td, legacy512, ext, extlen) */
-#define PS5_AD_FPU_RAW_USER_SAVE_TD 0xa505f0ull   /* void *get_pcb_user_save_td(td): S = *(td+0x470) + (*(u32*)(td+0x478) << 14) - roundup64([0x39f5f08]) */
-#define PS5_AD_FPU_RAW_CRITICAL_ENTER 0x6bd160ull /* void critical_enter(void), protects live FPU owner/TS sampling */
-#define PS5_AD_FPU_RAW_CRITICAL_EXIT  0x6bd180ull /* void critical_exit(void) */
-#define PS5_AD_FPU_RAW_ENV_MXCSR 0xac11d0ull /* int fnstenv_stmxcsr(void *out32): fnstenv, stmxcsr at +0x1c, fldcw from +0 */
-/* Raw DATA offsets (image offsets; relative to the same base as text, KNOWN_FACTS 55). */
-#define PS5_AD_FPU_RAW_XSAVE_ENABLED 0x3805b80ull /* u32: nonzero = XSAVE in use */
-#define PS5_AD_FPU_RAW_XCR0_MASK     0x3805b88ull /* u64: the enabled XSAVE feature mask (what fpusetregs validates xstate_bv against) */
-#define PS5_AD_FPU_RAW_MXCSR_MASK    0x39f5f04ull /* u32: cpu_mxcsr_mask (template MXCSR_MASK, 0xffbf when the CPU reports 0) */
-#define PS5_AD_FPU_RAW_SAVE_CAP      0x39f5f08ull /* u32: reserved save-area bytes (0x400 XSAVE / 0x200 FXSAVE) */
-
-/* struct thread / struct pcb offsets (E_fpu_sig.md Q25; 0x74ce4e, 0x74ce58, 0xa505f4-0xa50612, 0xa50620). */
-#define PS5_FPU_TD_PCB        0x3f8u
-#define PS5_FPU_TD_KSTACK     0x470u    /* u64 base of the kernel stack allocation */
-#define PS5_FPU_TD_KSTACK_PG  0x478u    /* u32 pages (16 KiB each) */
-#define PS5_FPU_PCB_FLAGS     0x100u
-#define PS5_FPU_PCB_FCW       0x104u    /* u16: saved x87 control word the getter writes into a fresh image */
-#define PS5_FPU_PCB_SAVE      0x1c0u    /* the inline user save area S = pcb + 0x1c0 */
-#define PS5_FPU_PCB_SAVE_PTR  0x148u    /* the pcb_save pointer (S unless a fpu_kern section is active): documentation constant, not read by the adapters */
-#define PS5_FPU_PCBF_KERNFPU  0x4u
-#define PS5_FPU_PCBF_INITDONE 0x8u
-#define PS5_FPU_PCBF_USERINIT 0x10u
-
-/* Image layout (x86 FXSAVE / standard-format XSAVE, as read from 0x74d0a0-0x74d238). */
-#define PS5_FPU_LEGACY_SIZE   0x200u
-#define PS5_FPU_MXCSR_OFF     0x18u     /* in the legacy 512 bytes */
-#define PS5_FPU_HDR_SIZE      0x40u     /* xsave header; xstate_bv is its first qword */
-#define PS5_FPU_OWNED_FPU     0x20001   /* fpugetregs results */
-#define PS5_FPU_OWNED_PCB     0x20002
 #define PS5_FPU_EINVAL        22
 #define PS5_FPU_EOPNOTSUPP    45
 

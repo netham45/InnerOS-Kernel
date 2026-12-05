@@ -2,6 +2,23 @@
  * mm_pte.c - see mm_pte.h.  Position independent, no libc; every kernel call goes through ps5_mm_raw_get().
  */
 #include "mm_pte.h"
+#include "ps5_fw.h"
+
+ps5_u64 ps5_pte_v, ps5_pte_rw, ps5_pte_u, ps5_pte_ps;
+ps5_u64 ps5_pte_nx, ps5_pte_frame, ps5_pte_seen;
+ps5_u64 ps5_leaf_2m_frame;
+
+void ps5_pte_fw_bind(void)
+{
+    ps5_pte_v = ps5_fw(PS5_FW_PS5_CONST_PTE_V);
+    ps5_pte_rw = ps5_fw(PS5_FW_PS5_CONST_PTE_RW);
+    ps5_pte_u = ps5_fw(PS5_FW_PS5_CONST_PTE_U);
+    ps5_pte_ps = ps5_fw(PS5_FW_PS5_CONST_PTE_PS);
+    ps5_pte_nx = ps5_fw(PS5_FW_PS5_CONST_PTE_NX);
+    ps5_pte_frame = ps5_fw(PS5_FW_PS5_CONST_PTE_FRAME);
+    ps5_pte_seen = ps5_fw(PS5_FW_PS5_CONST_PTE_SEEN);
+    ps5_leaf_2m_frame = ps5_fw(PS5_FW_PS5_CONST_LEAF_2M_FRAME);
+}
 
 #define E_NOENT 2
 #define E_INVAL 22

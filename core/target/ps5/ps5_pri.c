@@ -17,12 +17,13 @@
  *                            base) so sched_userret finds an unborrowed thread at td_user_pri and has nothing to reset.  Only when ENTRY lent (the caller's flag), never for a thread the
  *                            kernel was already lending to (td_flags bit 0 set: counted `borrowed`).
  *    A thread already at or better than <prio> is left alone; a thread whose 0x5a8 word is negative (sched_prio / sched_lend_prio would cap it at 255) is refused and counted; the three
- *    functions are bound from their raw offsets WITHOUT reading kernel text (R3b does not need one; the loader validates the firmware).  Cycles per ENTRY and per LEAVE are measured (`ps5: pri entry|leave`).
+ *    functions are bound from the firmware table WITHOUT reading kernel text.  Cycles per ENTRY and per LEAVE are measured (`ps5: pri entry|leave`).
  */
 #include "lkl_keep.h"
 #include "lkl_host.h"
 #include "lkl_target.h"
 #include "ps5_pri.h"
+#include "ps5_fw.h"
 #include "lkl_vec.h"
 
 extern struct lkl_ktask *vec_ktask_of(void *td);      /* core/vec/vec_dispatch.c: the registered endpoint record of a td, NULL for any other thread */
@@ -183,7 +184,7 @@ pri_hook(void *td, int role)
         __atomic_fetch_add(&cl.refused, 1, __ATOMIC_RELAXED);
         return 0;
     }
-    if (*(const volatile unsigned *)((const volatile unsigned char *)td + PS5_TD_FLAGS) & 1u) {     /* the kernel lends to this thread right now: not ours to change */
+    if (*(const volatile unsigned *)((const volatile unsigned char *)td + PS5_TD_FLAGS) & ps5_fw(PS5_FW_PS5_CONST_TD_FLAGS_LENT)) { /* the kernel lends to this thread right now: not ours to change */
         __atomic_fetch_add(&cl.borrowed, 1, __ATOMIC_RELAXED);
         return 0;
     }
@@ -269,7 +270,7 @@ ceiling_sleep(int site)
         return;
 #endif
     }
-    if (*(const volatile unsigned *)((const volatile unsigned char *)td + PS5_TD_FLAGS) & 1u) {     /* the kernel lends to it right now: not ours to end */
+    if (*(const volatile unsigned *)((const volatile unsigned char *)td + PS5_TD_FLAGS) & ps5_fw(PS5_FW_PS5_CONST_TD_FLAGS_LENT)) { /* the kernel lends to it right now: not ours to end */
         __atomic_fetch_add(&ce.borrowed, 1, __ATOMIC_RELAXED);
 #ifdef LKL_SMP
         goto unlock;
@@ -379,7 +380,7 @@ halt_boost(void *first)
             __atomic_fetch_add(&hb.refused, 1, __ATOMIC_RELAXED);
         } else if (p.pri <= (unsigned)LKL_PRI_HALT_BOOST) { /* already as good (or better): it can run */
             __atomic_fetch_add(&hb.better, 1, __ATOMIC_RELAXED);
-        } else if (*(const volatile unsigned *)((const volatile unsigned char *)td + PS5_TD_FLAGS) & 1u) {     /* the kernel lends to it already */
+        } else if (*(const volatile unsigned *)((const volatile unsigned char *)td + PS5_TD_FLAGS) & ps5_fw(PS5_FW_PS5_CONST_TD_FLAGS_LENT)) { /* the kernel lends to it already */
             __atomic_fetch_add(&hb.borrowed, 1, __ATOMIC_RELAXED);
         } else {
 #ifndef LKL_SMP
@@ -491,7 +492,7 @@ ps5_pri_rescue_tick_cpu(unsigned cpu, void *td, char cls, unsigned long long hel
         return;
     }
     st = *(const volatile unsigned *)(t + PS5_TD_STATE);
-    if (st < 2u || st > 3u) {
+    if (st < PS5_RUNSTATE_CAN_RUN || st > PS5_RUNSTATE_RUNQ) {
         __atomic_fetch_add(&rs.running, 1, __ATOMIC_RELAXED);
         return;
     }
@@ -499,7 +500,7 @@ ps5_pri_rescue_tick_cpu(unsigned cpu, void *td, char cls, unsigned long long hel
     ki->thread_lock_flags_(td, 0, "lkl", 0);
     st = *(const volatile unsigned *)(t + PS5_TD_STATE);
     ps5_pri_read(td, &p);
-    if (st != 2u && st != 3u)
+    if (st != PS5_RUNSTATE_CAN_RUN && st != PS5_RUNSTATE_RUNQ)
         counter = &rs.running;
     else if (ps5_prof_owner_now_cpu(cpu) != td)
         counter = &rs.stale;
@@ -512,7 +513,7 @@ ps5_pri_rescue_tick_cpu(unsigned cpu, void *td, char cls, unsigned long long hel
         counter = &rs.borrowed;
     else if (kt == NULL)
         counter = &rs.stale;
-    else if (*(const volatile unsigned *)(t + PS5_TD_FLAGS) & 1u)
+    else if (*(const volatile unsigned *)(t + PS5_TD_FLAGS) & ps5_fw(PS5_FW_PS5_CONST_TD_FLAGS_LENT))
         counter = &rs.borrowed;
     else {
         sched_lend_fn(td, (unsigned)LKL_PRI_RESCUE);
@@ -560,7 +561,7 @@ ps5_pri_rescue_tick(void *td, char cls, unsigned long long held_ms)
         rq.run = 0;                                              /* counted once per RESCUE_TICKS of the same holder */
         return;
     }
-    if (*(const volatile unsigned *)((const volatile unsigned char *)td + PS5_TD_FLAGS) & 1u) {     /* the kernel lends to it already (turnstile) */
+    if (*(const volatile unsigned *)((const volatile unsigned char *)td + PS5_TD_FLAGS) & ps5_fw(PS5_FW_PS5_CONST_TD_FLAGS_LENT)) { /* the kernel lends to it already (turnstile) */
         __atomic_fetch_add(&rs.borrowed, 1, __ATOMIC_RELAXED);
         rq.run = 0;                                              /* counted once per RESCUE_TICKS of the same holder */
         return;
@@ -573,14 +574,14 @@ ps5_pri_rescue_tick(void *td, char cls, unsigned long long held_ms)
         return;
     }
     st = *(const volatile unsigned *)((const volatile unsigned char *)td + PS5_TD_STATE);
-    if (st != 2u && st != 3u) {
+    if (st != PS5_RUNSTATE_CAN_RUN && st != PS5_RUNSTATE_RUNQ) {
         __atomic_fetch_add(&rs.running, 1, __ATOMIC_RELAXED);
         rq.run = 0;
         return;
     }
     ki->thread_lock_flags_(td, 0, "lkl", 0);
     st = *(const volatile unsigned *)((const volatile unsigned char *)td + PS5_TD_STATE);
-    if (st == 2u || st == 3u) {                              /* still runnable and not on a CPU, now that the thread is locked */
+    if (st == PS5_RUNSTATE_CAN_RUN || st == PS5_RUNSTATE_RUNQ) { /* still runnable and not on a CPU, now that the thread is locked */
         sched_lend_fn(td, (unsigned)LKL_PRI_RESCUE);
         __atomic_store_n(&rescued, td, __ATOMIC_RELEASE);
         __atomic_fetch_add(&rs.lent, 1, __ATOMIC_RELAXED);
@@ -619,7 +620,7 @@ pri_hook(void *td, int role)
         __atomic_fetch_add(&el.better[r], 1, __ATOMIC_RELAXED);
         return 0;
     }
-    if (r && (*(const volatile unsigned *)((const volatile unsigned char *)td + PS5_TD_FLAGS) & 1u)) {     /* the kernel lends to this thread already: not ours to end */
+    if (r && (*(const volatile unsigned *)((const volatile unsigned char *)td + PS5_TD_FLAGS) & ps5_fw(PS5_FW_PS5_CONST_TD_FLAGS_LENT))) { /* the kernel lends to this thread already: not ours to end */
         __atomic_fetch_add(&el.borrowed, 1, __ATOMIC_RELAXED);
         return 0;
     }
@@ -795,7 +796,7 @@ ps5_guest_priority_apply(void *td, lkl_u32 native_tid, lkl_s32 native_pid,
     priority = ps5_guest_prio(guest);
     if (priority != 0) {
         sched_user_fn(td, priority);
-        if ((*(volatile unsigned *)(b + PS5_TD_FLAGS) & 1u) == 0)
+        if ((*(volatile unsigned *)(b + PS5_TD_FLAGS) & ps5_fw(PS5_FW_PS5_CONST_TD_FLAGS_LENT)) == 0)
             sched_prio_fn(td, priority);
     }
     if (priority != 0)
@@ -813,20 +814,18 @@ ps5_pri_bind(unsigned long long text_base, const struct lkl_kimports *imp)
     lkl_host_born_hook = born_hook;
 #endif
 #if LKL_PRI_ELEVATE != 0 || LKL_PRI_CLAMP != 0 || LKL_PRI_RESCUE != 0 || LKL_PRI_CEILING != 0 || LKL_PRI_HALT_BOOST != 0 || LKL_PRI_GUEST != 0
-    /* No read of Sony kernel text in this function (the R2 build, which loaded 24 bytes at each of the three text addresses here, never returned from stage 2: 2 of 2 blobs that load text-VA bytes hung there, 0 of 12 that do not; docs/PS5_FIRST_CORE_RUN.md, tests/ps5_text_noread_guard.py).  The addresses are
-     * the raw offsets of the 10.60 image (disassembled offline from kernel_1060.bin; the loader refuses any other firmware before the blob runs), bound exactly like every other raw
-     * import in ps5_bound_table.h, none of which is verified by a read either. */
+    /* Binding addresses never reads the kernel's text. */
     ki = imp;
-    lkl_printf("ps5: pri bind text=%llx prio=%llx lend=%llx unlend=%llx (no text read)\n", LU(text_base), LU(text_base + PS5_SCHED_PRIO_RAW), LU(text_base + PS5_SCHED_LEND_RAW),
-               LU(text_base + PS5_SCHED_UNLEND_RAW));
+    lkl_printf("ps5: pri bind text=%llx prio=%llx lend=%llx unlend=%llx (no text read)\n", LU(text_base), LU(text_base + ps5_fw(PS5_FW_PS5_FUNC_SCHED_PRIO)),
+               LU(text_base + ps5_fw(PS5_FW_PS5_FUNC_SCHED_LEND)), LU(text_base + ps5_fw(PS5_FW_PS5_FUNC_SCHED_UNLEND)));
     if (imp == NULL || imp->thread_lock_flags_ == NULL || imp->mtx_unlock_spin_flags_ == NULL) {
         state = "no-imports";
         return;
     }
-    sched_prio_fn = (void (*)(void *, unsigned))(unsigned long)(text_base + PS5_SCHED_PRIO_RAW);
-    sched_lend_fn = (void (*)(void *, unsigned))(unsigned long)(text_base + PS5_SCHED_LEND_RAW);
-    sched_unlend_fn = (void (*)(void *, unsigned))(unsigned long)(text_base + PS5_SCHED_UNLEND_RAW);
-    sched_user_fn = (void (*)(void *, unsigned))(unsigned long)(text_base + PS5_SCHED_USER_PRIO_RAW);
+    sched_prio_fn = (void (*)(void *, unsigned))(unsigned long)(text_base + ps5_fw(PS5_FW_PS5_FUNC_SCHED_PRIO));
+    sched_lend_fn = (void (*)(void *, unsigned))(unsigned long)(text_base + ps5_fw(PS5_FW_PS5_FUNC_SCHED_LEND));
+    sched_unlend_fn = (void (*)(void *, unsigned))(unsigned long)(text_base + ps5_fw(PS5_FW_PS5_FUNC_SCHED_UNLEND));
+    sched_user_fn = (void (*)(void *, unsigned))(unsigned long)(text_base + ps5_fw(PS5_FW_PS5_FUNC_SCHED_USER_PRIO));
 #ifdef PS5_PRI_HOST
     if (ps5_pri_sched_override != NULL)
         sched_prio_fn = ps5_pri_sched_override;

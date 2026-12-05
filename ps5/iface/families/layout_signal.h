@@ -9,8 +9,6 @@
 #define PS5_ROUTE_KERNEL_ENV 1
 #endif
 #include "../runtime/cfi_route.h"
-_Static_assert(PS5_BINDING_HELPERS_PRIVATE_VECTOR_CALLBACK_OWNER_FIELD_OFFSET ==
-    IFACE_CLONE_OWNER_OFFSET, "typed private vector owner extension drift");
 
 struct malloc_type;
 struct ps5_signal_callback_state {
@@ -164,7 +162,7 @@ static uint64_t ps5_signal_ksi_fixture(unsigned index, void *td,
         state = ((void *(*)(size_t, struct malloc_type *, int))(uintptr_t)
             (uap[1] + PS5_BINDING_HELPERS_MALLOC_TEXT_OFFSET))
             (sizeof(*state), (struct malloc_type *)(uintptr_t)
-            (uap[3] + PS5_BINDING_HELPERS_M_TEMP_DATA_OFFSET), 0x101);
+            (uap[3] + PS5_BINDING_HELPERS_M_TEMP_DATA_OFFSET), ps5_iface_value(PS5_FW_PS5_CONST_MALLOC_NOWAIT_ZERO));
         if (!iface_check(&checks, kernel_object((uintptr_t)state),
                          "persistent signal callback owner allocation failed"))
             return result_from_checks(checks);
@@ -211,7 +209,7 @@ static uint64_t ps5_signal_ksi_fixture(unsigned index, void *td,
             if (exchange.caught)
                 break;
             (void)pause_sbt("iface signal",
-                (int64_t)(UINT64_C(1) << 32) / 1000, 0, 0x100);
+                (int64_t)(UINT64_C(1) << 32) / 1000, 0, ps5_iface_value(PS5_FW_PS5_CONST_PAUSE_HARDCLOCK));
         }
         if (!exchange.caught)
             return IFACE_WORD(IFACE_STATUS_CALLBACK_TIMEOUT, 3, 1);

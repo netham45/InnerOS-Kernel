@@ -3,6 +3,7 @@
  * offsets, capstone via build/ps5core-work/kdis.py).  Position independent, no libc, no recursion, nothing sleeps except through the Sony entries themselves.
  */
 #include "ps5_ad_fdnet.h"
+#include "ps5_fw.h"
 #include "ps5_cfi.h"
 #include "lkl_kimports.h"
 #include "lkl_keep.h"
@@ -15,6 +16,14 @@ typedef ps5_u64 __attribute__((may_alias)) fdnet_u64a;
 
 static struct ps5_fdnet_raw raw;
 static struct ps5_fdnet_stats stats;
+/* Keep the freestanding adapter independent of libc memset. */
+static void fdnet_clear(ps5_u8 *bytes, ps5_u64 length)
+{
+    volatile ps5_u8 *dst = bytes;
+    ps5_u64 i;
+    for (i = 0; i < length; ++i)
+        dst[i] = 0;
+}
 
 #define E_BADF   9
 #define E_FAULT  14
@@ -23,71 +32,49 @@ static struct ps5_fdnet_stats stats;
 #define E_INTR   4
 #define E_AGAIN  35             /* EWOULDBLOCK */
 #define E_RESTART (-1)          /* ERESTART */
-#define E_SONY167 167           /* dis 0x558014-0x558039: kern_sendit's one Sony-specific errno; handled exactly like the Sony body */
+#define E_SONY167 ((int)ps5_fw(PS5_FW_PS5_CONST_KERN_SENDIT_SONY_ERRNO))
 
 #define UIO_USER 0
-#define SOCK_CLOEXEC_BIT   0x10000000u      /* dis 0x5558b9: cleared from the type and never turned into a descriptor flag (falloc gets 0) */
-#define SOCK_NONBLOCK_BIT  0x20000000u      /* dis 0x555843: the only type flag the Sony body honours */
-#define MSG_NOSIGNAL_BIT   0x00020000
-#define MSG_SONY_BIT       0x40000000       /* dis 0x557b28: a Sony-only message flag with its own validity mask */
-#define SO_NOSIGPIPE_BIT   0x800
-#define ACCEPT4_INHERIT    1                /* dis 0x556fbe (sys_accept passes 1) and 0x556c2c (bit 0: inherit the listener's file flags) */
-#define SIGPIPE_NO         13               /* dis 0x557fe8 */
+#define SOCK_CLOEXEC_BIT ps5_fw(PS5_FW_PS5_CONST_SOCK_CLOEXEC_BIT) /*  dis 0x5558b9: cleared from the type and never turned into a descriptor flag (falloc gets 0) */
+#define SOCK_NONBLOCK_BIT ps5_fw(PS5_FW_PS5_CONST_SOCK_NONBLOCK_BIT) /*  dis 0x555843: the only type flag the Sony body honours */
+#define MSG_NOSIGNAL_BIT ps5_fw(PS5_FW_PS5_CONST_MSG_NOSIGNAL_BIT)
+#define MSG_SONY_BIT ps5_fw(PS5_FW_PS5_CONST_MSG_SONY_BIT) /*  dis 0x557b28: a Sony-only message flag with its own validity mask */
+#define SO_NOSIGPIPE_BIT ps5_fw(PS5_FW_PS5_CONST_SO_NOSIGPIPE_BIT)
+#define ACCEPT4_INHERIT ps5_fw(PS5_FW_PS5_CONST_ACCEPT4_INHERIT) /*  dis 0x556fbe (sys_accept passes 1) and 0x556c2c (bit 0: inherit the listener's file flags) */
+#define SIGPIPE_NO ps5_fw(PS5_FW_PS5_CONST_SIGPIPE_NO) /*  dis 0x557fe8 */
 
-#define TD_RETVAL0   0x408
-#define TD_PROC      0x8
-#define PROC_MTX     0x148                  /* dis 0x557fd8-0x557fe0, 0x557ff2-0x558003: [td+8]+0x148 around tdsignal */
-#define FILE_DATA    0x0                    /* struct file: f_data, R:G Q34 / dis 0x7497fb.. and 0x5556ff-0x556716 */
-#define SO_OPTIONS   0x8                    /* dis 0x557fae-0x557fb6 */
-#define SO_FLAGS10   0x10                   /* dis 0x558016-0x558039 */
-#define SO_FLAGS12   0x12                   /* dis 0x557f97, 0x558052: bit 0x80 cleared after every sosend */
+#define TD_RETVAL0 ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_RETVAL)
+#define TD_PROC ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PROC)
+#define PROC_MTX ps5_fw(PS5_FW_PS5_OFF_PROC_LOCK_WORD) /*  dis 0x557fd8-0x557fe0, 0x557ff2-0x558003: [td+8]+0x148 around tdsignal */
+#define FILE_DATA ps5_fw(PS5_FW_KABI_OFFSET_FILE_F_DATA) /*  struct file: f_data, R:G Q34 / dis 0x7497fb.. and 0x5556ff-0x556716 */
+#define SO_OPTIONS ps5_fw(PS5_FW_PS5_OFF_SOCKET_SO_OPTIONS) /*  dis 0x557fae-0x557fb6 */
+#define SO_FLAGS10 ps5_fw(PS5_FW_PS5_OFF_SOCKET_FLAGS10) /*  dis 0x558016-0x558039 */
+#define SO_FLAGS12 ps5_fw(PS5_FW_PS5_OFF_SOCKET_FLAGS12) /*  dis 0x557f97, 0x558052: bit 0x80 cleared after every sosend */
 
 /* The empty rights set cap_rights_init(&r) writes (dis 0x3089fe-0x308a05) and the rights records of the syscall bodies (movabs operands, dis 0x558b7f,
  * 0x558cdf, 0x558a78, 0x557d4c): they are carried only so the lookups are called exactly as the bodies call them; 0x5556b0 / 0x746c50 never read them. */
-#define RIGHTS_W1 0x0400000000000000ull
-#define RIGHTS_EMPTY0 0x0200000000000000ull
-#define RIGHTS_SEND0 0x0200000000000002ull
-#define RIGHTS_SEND_NAME0 0x0200000080000002ull
-#define RIGHTS_SETSOCKOPT0 0x0200002000000000ull
-#define RIGHTS_GETSOCKOPT0 0x0200000400000000ull
-#define RIGHTS_SHUTDOWN0 0x0200004000000000ull
+#define RIGHTS_W1 ps5_fw(PS5_FW_PS5_CONST_RIGHTS_W1)
+#define RIGHTS_EMPTY0 ps5_fw(PS5_FW_PS5_CONST_RIGHTS_EMPTY0)
+#define RIGHTS_SEND0 ps5_fw(PS5_FW_PS5_CONST_RIGHTS_SEND0)
+#define RIGHTS_SEND_NAME0 ps5_fw(PS5_FW_PS5_CONST_RIGHTS_SEND_NAME0)
+#define RIGHTS_SETSOCKOPT0 ps5_fw(PS5_FW_PS5_CONST_RIGHTS_SETSOCKOPT0)
+#define RIGHTS_GETSOCKOPT0 ps5_fw(PS5_FW_PS5_CONST_RIGHTS_GETSOCKOPT0)
+#define RIGHTS_SHUTDOWN0 ps5_fw(PS5_FW_PS5_CONST_RIGHTS_SHUTDOWN0)
 
 /* struct sockbuf behind struct socket (dis 0x534cc0-0x534cf7, 0x9244c0-0x924577, 0x924444-0x92445e, 0x487880-0x48789e) */
-#define SB_RCV_OFF   0x88u
-#define SB_SND_OFF   0x1d0u
-#define SB_LOCK      0x68u                  /* mutex lock word of the sockbuf (rcv: so+0xf0, snd: so+0x238) */
-#define SB_FLAGS     0xf0u                  /* u16; SB_UPCALL 0x20 in the low byte */
-#define SB_UPCALL_FN 0x108u
-#define SB_UPCALL_AR 0x110u
-#define SB_UPCALL_BIT 0x20u
+#define SB_RCV_OFF ps5_fw(PS5_FW_PS5_OFF_SB_RCV_OFF)
+#define SB_SND_OFF ps5_fw(PS5_FW_PS5_OFF_SB_SND_OFF)
+#define SB_LOCK ps5_fw(PS5_FW_PS5_OFF_SOCKBUF_LOCK_WORD) /*  mutex lock word of the sockbuf (rcv: so+0xf0, snd: so+0x238) */
+#define SB_FLAGS ps5_fw(PS5_FW_PS5_OFF_SOCKBUF_FLAGS) /*  u16; SB_UPCALL 0x20 in the low byte */
+#define SB_UPCALL_FN ps5_fw(PS5_FW_PS5_OFF_SOCKBUF_UPCALL_FN)
+#define SB_UPCALL_AR ps5_fw(PS5_FW_PS5_OFF_SOCKBUF_UPCALL_ARG)
+#define SB_UPCALL_BIT ps5_fw(PS5_FW_PS5_CONST_SB_UPCALL_BIT)
 #define SO_SEL_RCV   1                      /* kabi SO_RCV */
 #define SO_SEL_SND   2                      /* kabi SO_SND */
 
-/* struct sockopt the option engines read (dis 0x558b48-0x558b5d for set, 0x558ca6-0x558cbd for get) */
-struct fdnet_sockopt {
-    ps5_u32 dir;                /* 0 = get, 1 = set */
-    ps5_u32 level;
-    ps5_u32 name;
-    ps5_u32 pad;
-    ps5_u64 val;
-    ps5_u64 valsize;
-    ps5_u64 td;                 /* NULL: val is a kernel pointer; a thread: val is a user pointer (the engine copies) */
-};
-_Static_assert(sizeof(struct fdnet_sockopt) == 0x28, "sockopt");
-_Static_assert(__builtin_offsetof(struct fdnet_sockopt, val) == 0x10 && __builtin_offsetof(struct fdnet_sockopt, valsize) == 0x18 &&
-                   __builtin_offsetof(struct fdnet_sockopt, td) == 0x20, "sockopt offsets");
-
-/* struct uio of the Sony kernel (kabi uio_*, dis 0x557e3e-0x557e69: iov 0, iovcnt 8, offset 0x10, resid 0x18, segflg 0x20, rw 0x24, td 0x28) */
-struct fdnet_uio {
-    ps5_u64 iov;
-    ps5_u64 iovcnt;
-    ps5_u64 offset;
-    ps5_u64 resid;
-    ps5_u32 segflg;
-    ps5_u32 rw;
-    ps5_u64 td;
-};
-_Static_assert(sizeof(struct fdnet_uio) == 0x30, "uio");
+/* Sony records are sized and addressed by the bound firmware table. */
+#define FIELD32(buf, id) (*(ps5_u32 *)((buf) + ps5_fw(id)))
+#define FIELD64(buf, id) (*(ps5_u64 *)((buf) + ps5_fw(id)))
 #define UIO_WRITE_RW 1
 
 /* struct msghdr / iovec (user-visible FreeBSD layout; kabi sizeof_msghdr 48, sizeof_iovec 16; dis 0x557e3a-0x557e53 reads iov +0x10, iovlen +0x18 and name +0) */
@@ -163,26 +150,26 @@ void ps5_ad_fdnet_bind(const struct ps5_bases *b)
 {
     struct ps5_fdnet_raw r;
 
-    r.fget = (int (*)(void *, int, void **, int))(b->text + PS5_FDNET_RAW_FGET);
-    r.fdrop = (int (*)(void *, void *))(b->text + PS5_FDNET_RAW_FDROP);
-    r.openat = (int (*)(void *, int, const char *, int, int, int, int))(b->text + PS5_FDNET_RAW_OPENAT);
-    r.fsync = (int (*)(void *, int, int))(b->text + PS5_FDNET_RAW_FSYNC);
-    r.socket_body = (int (*)(void *, const ps5_u64 *))(b->text + PS5_FDNET_RAW_SOCKET_BODY);
-    r.listen_body = (int (*)(void *, const ps5_u64 *))(b->text + PS5_FDNET_RAW_LISTEN_BODY);
-    r.accept4 = (int (*)(void *, int, void **, ps5_u32 *, int, void **))(b->text + PS5_FDNET_RAW_ACCEPT4);
-    r.getsock = (int (*)(void *, int, const ps5_u64 *, void **, ps5_u32 *, void *))(b->text + PS5_FDNET_RAW_GETSOCK);
-    r.soshutdown = (int (*)(void *, int))(b->text + PS5_FDNET_RAW_SOSHUTDOWN);
-    r.sosend = (int (*)(void *, void *, void *, void *, void *, int, void *))(b->text + PS5_FDNET_RAW_SOSEND);
-    r.sosetopt = (int (*)(void *, void *, void *))(b->text + PS5_FDNET_RAW_SOSETOPT);
-    r.sogetopt = (int (*)(void *, void *))(b->text + PS5_FDNET_RAW_SOGETOPT);
-    r.m_freem = (void (*)(void *))(b->text + PS5_FDNET_RAW_M_FREEM);
-    r.soupcall_clear = (void (*)(void *, int))(b->text + PS5_FDNET_RAW_SOUPCALL_CLEAR);
-    r.mtx_lock = (void (*)(void *, int, const char *, int))(b->text + PS5_FDNET_RAW_MTX_LOCK);
-    r.mtx_unlock = (void (*)(void *, int, const char *, int))(b->text + PS5_FDNET_RAW_MTX_UNLOCK);
-    r.tdsignal = (void (*)(void *, int))(b->text + PS5_FDNET_RAW_TDSIGNAL);
-    r.upcall_lo = b->text + PS5_FDNET_UPCALL_TABLE;
-    r.upcall_n = PS5_FDNET_UPCALL_THUNKS;
-    r.uio_sysspace = 1;
+    r.fget = (int (*)(void *, int, void **, int))(ps5_fw_text(PS5_FW_KIMPORTS_FGET, b));
+    r.fdrop = (int (*)(void *, void *))(ps5_fw_text(PS5_FW_KIMPORTS_FDROP, b));
+    r.openat = (int (*)(void *, int, const char *, int, int, int, int))(ps5_fw_text(PS5_FW_KIMPORTS_KERN_OPENAT, b));
+    r.fsync = (int (*)(void *, int, int))(ps5_fw_text(PS5_FW_KIMPORTS_KERN_FSYNC, b));
+    r.socket_body = (int (*)(void *, const ps5_u64 *))(ps5_fw_text(PS5_FW_KIMPORTS_KERN_SOCKET, b));
+    r.listen_body = (int (*)(void *, const ps5_u64 *))(ps5_fw_text(PS5_FW_KIMPORTS_KERN_LISTEN, b));
+    r.accept4 = (int (*)(void *, int, void **, ps5_u32 *, int, void **))(ps5_fw_text(PS5_FW_KIMPORTS_KERN_ACCEPT, b));
+    r.getsock = (int (*)(void *, int, const ps5_u64 *, void **, ps5_u32 *, void *))(ps5_fw_text(PS5_FW_PS5_FUNC_FDNET_GETSOCK, b));
+    r.soshutdown = (int (*)(void *, int))(ps5_fw_text(PS5_FW_PS5_FUNC_FDNET_SOSHUTDOWN, b));
+    r.sosend = (int (*)(void *, void *, void *, void *, void *, int, void *))(ps5_fw_text(PS5_FW_PS5_FUNC_FDNET_SOSEND, b));
+    r.sosetopt = (int (*)(void *, void *, void *))(ps5_fw_text(PS5_FW_PS5_FUNC_FDNET_SOSETOPT, b));
+    r.sogetopt = (int (*)(void *, void *))(ps5_fw_text(PS5_FW_PS5_FUNC_FDNET_SOGETOPT, b));
+    r.m_freem = (void (*)(void *))(ps5_fw_text(PS5_FW_KIMPORTS_M_FREEM, b));
+    r.soupcall_clear = (void (*)(void *, int))(ps5_fw_text(PS5_FW_KIMPORTS_SOUPCALL_CLEAR, b));
+    r.mtx_lock = (void (*)(void *, int, const char *, int))(ps5_fw_text(PS5_FW_KIMPORTS_MTX_LOCK_FLAGS_, b));
+    r.mtx_unlock = (void (*)(void *, int, const char *, int))(ps5_fw_text(PS5_FW_KIMPORTS_MTX_UNLOCK_FLAGS_, b));
+    r.tdsignal = (void (*)(void *, int))(ps5_fw_text(PS5_FW_KIMPORTS_TDSIGNAL, b));
+    r.upcall_lo = ps5_fw_text(PS5_FW_PS5_CFI_TABLE_UPCALL, b);
+    r.upcall_n = ps5_fw(PS5_FW_PS5_CONST_UPCALL_THUNKS);
+    r.uio_sysspace = ps5_fw(PS5_FW_KABI_CONSTANT_UIO_SYSSPACE);
     ps5_ad_fdnet_bind_raw(&r);
 }
 
@@ -323,7 +310,7 @@ int ps5_ki_kern_shutdown(void *td, int s, int how)
 
 int ps5_ki_kern_setsockopt(void *td, int s, int level, int name, const void *val, int valseg, unsigned int valsize)
 {
-    struct fdnet_sockopt sopt;
+    ps5_u8 sopt[ps5_fw(PS5_FW_PS5_SIZE_SOCKOPT)] __attribute__((aligned(8)));
     ps5_u64 rights[2];
     void *fp = 0;
     int e;
@@ -337,26 +324,26 @@ int ps5_ki_kern_setsockopt(void *td, int s, int level, int name, const void *val
         lkl_printf("ps5: fdnet kern_setsockopt refused: segment %d\n", valseg);
         return PS5_FDNET_ENOSYS;
     }
-    sopt.dir = 1;
-    sopt.level = (ps5_u32)level;
-    sopt.name = (ps5_u32)name;
-    sopt.pad = 0;
-    sopt.val = (ps5_u64)val;
-    sopt.valsize = valsize;
-    sopt.td = valseg == UIO_USER ? (ps5_u64)td : 0;
+    fdnet_clear(sopt, ps5_fw(PS5_FW_PS5_SIZE_SOCKOPT));
+    FIELD32(sopt, PS5_FW_PS5_OFF_SOCKOPT_DIR) = 1;
+    FIELD32(sopt, PS5_FW_PS5_OFF_SOCKOPT_LEVEL) = (ps5_u32)level;
+    FIELD32(sopt, PS5_FW_PS5_OFF_SOCKOPT_NAME) = (ps5_u32)name;
+    FIELD64(sopt, PS5_FW_PS5_OFF_SOCKOPT_VAL) = (ps5_u64)val;
+    FIELD64(sopt, PS5_FW_PS5_OFF_SOCKOPT_VALSIZE) = valsize;
+    FIELD64(sopt, PS5_FW_PS5_OFF_SOCKOPT_TD) = valseg == UIO_USER ? (ps5_u64)td : 0;
     rights[0] = RIGHTS_SETSOCKOPT0;
     rights[1] = RIGHTS_W1;
     e = raw.getsock(td, s, rights, &fp, 0, 0);
     if (e != 0)
         return e;
-    e = raw.sosetopt(file_so(fp), &sopt, td);
+    e = raw.sosetopt(file_so(fp), sopt, td);
     (void)raw.fdrop(fp, td);
     return e;
 }
 
 int ps5_ki_kern_getsockopt(void *td, int s, int level, int name, void *val, int valseg, unsigned int *valsize)
 {
-    struct fdnet_sockopt sopt;
+    ps5_u8 sopt[ps5_fw(PS5_FW_PS5_SIZE_SOCKOPT)] __attribute__((aligned(8)));
     ps5_u64 rights[2];
     ps5_u32 in = 0;
     void *fp = 0;
@@ -371,22 +358,22 @@ int ps5_ki_kern_getsockopt(void *td, int s, int level, int name, void *val, int 
         in = *valsize;
     if ((int)in < 0)
         return E_INVAL;                 /* dis 0x558c81-0x558c88 */
-    sopt.dir = 0;
-    sopt.level = (ps5_u32)level;
-    sopt.name = (ps5_u32)name;
-    sopt.pad = 0;
-    sopt.val = val != 0 ? (ps5_u64)val : 0;
-    sopt.valsize = in;
-    sopt.td = valseg == UIO_USER ? (ps5_u64)td : 0;
+    fdnet_clear(sopt, ps5_fw(PS5_FW_PS5_SIZE_SOCKOPT));
+    FIELD32(sopt, PS5_FW_PS5_OFF_SOCKOPT_DIR) = 0;
+    FIELD32(sopt, PS5_FW_PS5_OFF_SOCKOPT_LEVEL) = (ps5_u32)level;
+    FIELD32(sopt, PS5_FW_PS5_OFF_SOCKOPT_NAME) = (ps5_u32)name;
+    FIELD64(sopt, PS5_FW_PS5_OFF_SOCKOPT_VAL) = val != 0 ? (ps5_u64)val : 0;
+    FIELD64(sopt, PS5_FW_PS5_OFF_SOCKOPT_VALSIZE) = in;
+    FIELD64(sopt, PS5_FW_PS5_OFF_SOCKOPT_TD) = valseg == UIO_USER ? (ps5_u64)td : 0;
     rights[0] = RIGHTS_GETSOCKOPT0;
     rights[1] = RIGHTS_W1;
     e = raw.getsock(td, s, rights, &fp, 0, 0);
     if (e != 0)
         return e;
-    e = raw.sogetopt(file_so(fp), &sopt);
+    e = raw.sogetopt(file_so(fp), sopt);
     (void)raw.fdrop(fp, td);
     if (e == 0 && valsize != 0)
-        *valsize = (ps5_u32)sopt.valsize;       /* the Sony wrapper stores the low 32 bits (dis 0x558d20) */
+        *valsize = (ps5_u32)FIELD64(sopt, PS5_FW_PS5_OFF_SOCKOPT_VALSIZE);       /* the Sony wrapper stores the low 32 bits (dis 0x558d20) */
     return e;
 }
 
@@ -401,7 +388,7 @@ int ps5_ki_kern_sendit(void *td, int s, void *msghdr, int flags, void *control, 
 {
     const struct fdnet_msghdr *mp = (const struct fdnet_msghdr *)msghdr;
     const struct fdnet_iovec *iov;
-    struct fdnet_uio uio;
+    ps5_u8 uio[ps5_fw(PS5_FW_KABI_SIZE_UIO)] __attribute__((aligned(8)));
     ps5_u64 rights[2], len = 0;
     void *fp = 0, *so;
     int e, err, i, n;
@@ -433,24 +420,25 @@ int ps5_ki_kern_sendit(void *td, int s, void *msghdr, int flags, void *control, 
             return E_INVAL;                             /* dis 0x557e87, 0x557eea-0x557f0a */
         }
     }
-    uio.iov = mp->iov;
-    uio.iovcnt = (ps5_u32)mp->iovlen;
-    uio.offset = 0;
-    uio.resid = len;
-    uio.segflg = (ps5_u32)segflg;
-    uio.rw = UIO_WRITE_RW;
-    uio.td = (ps5_u64)td;
-    err = raw.sosend(so, (void *)mp->name, &uio, 0, control, flags, td);
+    fdnet_clear(uio, ps5_fw(PS5_FW_KABI_SIZE_UIO));
+    FIELD64(uio, PS5_FW_KABI_OFFSET_UIO_UIO_IOV) = mp->iov;
+    FIELD64(uio, PS5_FW_KABI_OFFSET_UIO_UIO_IOVCNT) = (ps5_u32)mp->iovlen;
+    FIELD64(uio, PS5_FW_KABI_OFFSET_UIO_UIO_OFFSET) = 0;
+    FIELD64(uio, PS5_FW_KABI_OFFSET_UIO_UIO_RESID) = len;
+    FIELD32(uio, PS5_FW_KABI_OFFSET_UIO_UIO_SEGFLG) = (ps5_u32)segflg;
+    FIELD32(uio, PS5_FW_KABI_OFFSET_UIO_UIO_RW) = UIO_WRITE_RW;
+    FIELD64(uio, PS5_FW_KABI_OFFSET_UIO_UIO_TD) = (ps5_u64)td;
+    err = raw.sosend(so, (void *)mp->name, uio, 0, control, flags, td);
     if (err != 0) {
-        int partial = uio.resid != len;
+        int partial = FIELD64(uio, PS5_FW_KABI_OFFSET_UIO_UIO_RESID) != len;
 
         if (partial && (err == E_RESTART || err == E_INTR || err == E_AGAIN)) {
             err = 0;                                    /* jump table 0x1589cb4: entries -1, 4, 35 -> 0x557f86 */
         } else if (partial && err == E_SONY167) {
             ps5_u32 f = *(volatile ps5_u32 *)((char *)so + SO_FLAGS10);
 
-            if ((f & 0x800000u) != 0)
-                *(volatile ps5_u32 *)((char *)so + SO_FLAGS10) = f | 0x10000u;      /* dis 0x558016-0x558039 */
+            if ((f & ps5_fw(PS5_FW_PS5_CONST_SOCKET_SEND_GATE)) != 0)
+                *(volatile ps5_u32 *)((char *)so + SO_FLAGS10) = f | ps5_fw(PS5_FW_PS5_CONST_SOCKET_SEND_SETFLAG);      /* dis 0x558016-0x558039 */
             err = 0;
         } else if (err == E_PIPE && (*(volatile ps5_u32 *)((char *)so + SO_OPTIONS) & SO_NOSIGPIPE_BIT) == 0 && (flags & MSG_NOSIGNAL_BIT) == 0) {
             char *proc = *(char *volatile *)((char *)td + TD_PROC);        /* dis 0x557fa7-0x558003 */
@@ -461,9 +449,9 @@ int ps5_ki_kern_sendit(void *td, int s, void *msghdr, int flags, void *control, 
             PS5_STAT_INC(stats.sigpipe);
         }
     }
-    *(volatile ps5_u8 *)((char *)so + SO_FLAGS12) &= 0x7f;              /* dis 0x557f97 (success) and 0x558052 (error): cleared on every path */
+    *(volatile ps5_u8 *)((char *)so + SO_FLAGS12) &= ps5_fw(PS5_FW_PS5_CONST_SOCKET_SEND_CLEAR_MASK);              /* dis 0x557f97 (success) and 0x558052 (error): cleared on every path */
     if (err == 0)
-        retval_set(td, len - uio.resid);
+        retval_set(td, len - FIELD64(uio, PS5_FW_KABI_OFFSET_UIO_UIO_RESID));
     (void)raw.fdrop(fp, td);
     return err;
 }

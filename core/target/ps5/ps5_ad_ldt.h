@@ -20,18 +20,6 @@
 
 struct lkl_kimports;
 
-#define PS5_LDT_RAW_ALLOC       0x4b9390ull   /* struct proc_ldt *(proc, force): dt_lock held */
-#define PS5_LDT_RAW_STORE       0x4b9620ull   /* int (td, start, num, kernel descs) */
-#define PS5_LDT_RAW_MTX_LOCK    0x4eec40ull   /* void (lock word, 0, 0, 0) */
-#define PS5_LDT_RAW_MTX_UNLOCK  0x4ef1d0ull
-#define PS5_LDT_RAW_DT_LOCK     0x3a1c2f0ull  /* data: the dt_lock mutex */
-#define PS5_LDT_RAW_MAX_LDT     0x1aa2018ull  /* data: int max_ldt_segment */
-
-#define PS5_LDT_TD_PROC         0x8u
-#define PS5_LDT_TD_PCB          0x3f8u
-#define PS5_LDT_PCB_FLAGS       0x100u
-#define PS5_LDT_PCBF_FULL_IRET  1u
-#define PS5_LDT_PROC_LDT        0xb48u        /* proc+0xb48: struct proc_ldt * (NULL = no private LDT) */
 
 #define PS5_LDT_CHUNK           64u           /* descriptors stored per raw call (a 512-byte private copy: the system-null fix-up edits it) */
 #define PS5_LDT_EINVAL          22
@@ -65,8 +53,5 @@ int ps5_ki_ldt_set(void *td, ps5_u32 start, ps5_u32 num, const ps5_u64 *descs);
 #define PS5_LDT_VERIFY_PROLOGUE 0
 #endif
 void ps5_ad_ldt_install(struct lkl_kimports *imp);
-#define PS5_LDT_ALLOC_PROLOGUE_BYTES { 0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56 }
-#define PS5_LDT_STORE_PROLOGUE_BYTES { 0x55, 0x48, 0x89, 0xe5, 0x48, 0x8b, 0x47, 0x08 }
-#define PS5_LDT_PROLOGUE_LEN 8u
 
 #endif

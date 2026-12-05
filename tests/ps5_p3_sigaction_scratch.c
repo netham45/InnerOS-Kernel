@@ -17,8 +17,8 @@
  *
  * Build and run (from the repository root):
  *   nice -n 19 gcc -O1 -std=gnu11 -Wall -Wextra -Werror -DPS5_HOST_TEST=1 -DLKL_TARGET_PS5=1 -fno-builtin-printf \
- *       -Icore/include -Icore/entry -Icore/host -Icore/target/ps5 -Ikernel/arch/lkl/include \
- *       core/target/ps5/ps5_ad_signal.c tests/ps5_p3_sigaction_scratch.c -o build/ps5core-p3/sigaction_scratch && build/ps5core-p3/sigaction_scratch
+ *       -Itests -Icore/include -Icore/entry -Icore/host -Icore/target/ps5 -Ikernel/arch/lkl/include \
+ *       core/target/ps5/ps5_ad_signal.c core/target/ps5/ps5_fw.c tests/ps5_p3_sigaction_scratch.c -o build/ps5core-p3/sigaction_scratch
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -26,6 +26,7 @@
 #include <string.h>
 #include "ps5_ad_signal.h"
 #include "lkl_keep.h"
+#include "ps5_fw_golden.h"
 
 int lkl_printf(const char *fmt, ...) { (void)fmt; return 0; }
 void *ps5_host_curthread;
@@ -45,7 +46,7 @@ static int model_sigaction(void *td, struct ps5_sig_uap *uap)
 static void model_tdsignal(void *td, int sig) { (void)td; (void)sig; }
 
 /* a model scratch: any 16 KiB page, same offset for kva and uva (what the adapter's geometry gate demands) */
-static unsigned char page[2 * PS5_SIG_PAGE] __attribute__((aligned(PS5_SIG_PAGE)));
+static unsigned char *page;
 static int maps, unmaps;
 static int m_map(void *ctx, void **kva, ps5_u64 *uva)
 {
@@ -127,6 +128,12 @@ int main(int argc, char **argv)
     struct ps5_sig_scratch sc = { m_map, m_unmap, 0 };
     char *tables = slurp("core/target/ps5/ps5_tables.c"), *start = slurp("core/proc/proc_start.c");
     int bind_null = 0, ep_start_propagates = 0, callers, err, sig = 0, bug, fixed_ok = 0;
+    if (ps5_fw_bind_golden() != 0 ||
+        posix_memalign((void **)&page, ps5_fw(PS5_FW_PS5_SIZE_SIG_PAGE),
+                       2 * ps5_fw(PS5_FW_PS5_SIZE_SIG_PAGE)) != 0) {
+        fprintf(stderr, "firmware golden table unavailable or scratch allocation failed\n");
+        return 2;
+    }
 
     if (!tables || !start) {
         printf("run from the repository root (core/target/ps5/ps5_tables.c, core/proc/proc_start.c not readable)\n");

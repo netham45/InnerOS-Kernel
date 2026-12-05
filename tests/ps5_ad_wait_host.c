@@ -13,6 +13,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include "ps5_ad_wait.h"
+#include "ps5_fw.h"
+#include "ps5_fw_golden.h"
+#define PS5_P_PID ((int)ps5_fw(PS5_FW_PS5_CONST_P_PID))
+#define PS5_P_ALL ((int)ps5_fw(PS5_FW_PS5_CONST_P_ALL))
+#define PS5_WEXITED ps5_fw(PS5_FW_PS5_CONST_WEXITED)
+#define PS5_WNOHANG ps5_fw(PS5_FW_PS5_CONST_WNOHANG)
+#define PS5_WNOWAIT ps5_fw(PS5_FW_PS5_CONST_WNOWAIT)
+#define PS5_ECHILD ((int)ps5_fw(PS5_FW_PS5_CONST_ECHILD))
+#define PS5_KERN_INVALID_ARGUMENT ((int)ps5_fw(PS5_FW_PS5_CONST_KERN_INVALID_ARGUMENT))
 #include "lkl_keep.h"
 
 static char ring_last[256];
@@ -227,9 +236,10 @@ static void test_install_bind(void)
     b.data = b.text;
     ps5_ad_wait_bind(&b);
     r = ps5_ad_wait_raw_get();
-    CHECK((unsigned long long)r->kern_wait6 == b.text + 0xbd90b0ull);
-    CHECK((unsigned long long)r->vm_map_remove == b.text + 0x31d7f0ull);
-    CHECK(PS5_RAW_KERN_WAIT6 == 0xbd90b0ull && PS5_RAW_VM_MAP_REMOVE == 0x31d7f0ull);
+    CHECK((unsigned long long)r->kern_wait6 == ps5_fw_text(PS5_FW_KIMPORTS_KERN_WAIT6, &b));
+    CHECK((unsigned long long)r->vm_map_remove == ps5_fw_text(PS5_FW_KIMPORTS_VM_MAP_REMOVE, &b));
+    CHECK(ps5_fw(PS5_FW_KIMPORTS_KERN_WAIT6) == 0xbd90b0ull &&
+          ps5_fw(PS5_FW_KIMPORTS_VM_MAP_REMOVE) == 0x31d7f0ull);
 }
 
 static void test_wait_basic(void)
@@ -298,7 +308,7 @@ static void test_wait_refusals(void)
     int status = 0x1234, rc, calls;
     struct ps5_ad_wait_stats a, b;
     unsigned char wr[0x120];
-    static const int bad_opts[] = { 0, PS5_WNOHANG, PS5_WNOWAIT, PS5_WNOHANG | PS5_WNOWAIT, 0x2, 0x4, 0x20, PS5_WEXITED | 0x2, PS5_WEXITED | 0x4, PS5_WEXITED | 0x20,
+    const int bad_opts[] = { 0, PS5_WNOHANG, PS5_WNOWAIT, PS5_WNOHANG | PS5_WNOWAIT, 0x2, 0x4, 0x20, PS5_WEXITED | 0x2, PS5_WEXITED | 0x4, PS5_WEXITED | 0x20,
                                     PS5_WEXITED | 0x40, PS5_WEXITED | 0x80, PS5_WEXITED | 0x40000000, (int)0x80000010, -1, 0x1000 | PS5_WEXITED, 0x2 | PS5_WNOHANG };
     static const int bad_types[] = { 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, -1, 0x100 };
     unsigned i;
@@ -471,6 +481,7 @@ static void test_vm_map_remove(void)
 
 int main(void)
 {
+    if (ps5_fw_bind_golden() != 0) return 2;
     test_install_bind();
     test_wait_basic();
     test_wait_refusals();

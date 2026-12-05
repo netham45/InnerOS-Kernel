@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "area": "distinct_facts",
+  "records": [],
+  "distinct": [
+    {"ids": ["kabi.offset.pmap.pm_stats", "ps5.off.pmap.resident_count"], "reason": "The statistics aggregate starts where its resident-count field starts."},
+    {"ids": ["kabi.offset.syscall_args.args", "loader.profile.router_uap_syscall_backoff"], "reason": "The syscall argument offset is positive; the router uses a negative backoff to the saved syscall number."},
+    {"ids": ["inline.struct.thread.td_intr_nesting_level", "ps5.off.thread.td_copy_gate_b"], "reason": "An inline thread field and the Sony copy-gate byte are independently evidenced interpretations of this slot."},
+    {"ids": ["inline.struct.thread.td_pinned", "ps5.off.thread.td_copy_gate_a"], "reason": "An inline thread field and the Sony copy-gate byte are independently evidenced interpretations of this slot."},
+    {"ids": ["inline.struct.thread.td_realucred", "kabi.offset.thread.td_ucred"], "reason": "The real credential and current credential are distinct fields even at this equal offset."},
+    {"ids": ["kabi.offset.thread.td_endzero", "kabi.offset.thread.td_sigmask", "kabi.offset.thread.td_startcopy"], "reason": "Copy/zero extent markers coincide with the beginning of a thread field; they encode different ABI facts."},
+    {"ids": ["kabi.offset.thread.td_endcopy", "kabi.offset.thread.td_pcb"], "reason": "The copy extent marker coincides with the beginning of the embedded PCB field."},
+    {"ids": ["inline.struct.thread.td_critnest", "ps5.off.thread.td_pending_interrupt"], "reason": "The inline critical-nesting field and Sony interrupt gate have independent evidence."},
+    {"ids": ["inline.struct.thread.td_md", "ps5.off.thread.td_pending_trap"], "reason": "The machine-dependent field and pending-trap gate are distinct semantics at this slot."},
+    {"ids": ["helpers.vm_page_allocator_zero_flags_field", "ps5.off.vm_page.flags"], "reason": "The ledger explicitly distinguishes the allocator's zero-flags operand from vm_page.flags."}
+  ]
+}

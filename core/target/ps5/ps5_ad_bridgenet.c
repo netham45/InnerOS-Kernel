@@ -4,6 +4,7 @@
  * themselves.
  */
 #include "ps5_ad_bridgenet.h"
+#include "ps5_fw.h"
 #include "lkl_kimports.h"
 #include "lkl_keep.h"
 
@@ -18,26 +19,26 @@ static struct ps5_bridgenet_stats stats;
 #define E_FAULT  14
 #define E_INVAL  22
 
-#define AF_UNIX_DOMAIN     1                /* dis 0x5558fe-0x55590f (kern_socket: domain 1 selects the DTYPE 0xf below) */
-#define SOCK_CLOEXEC_BIT   0x10000000u      /* dis 0x5576ba-0x5576c5: both type flag bits are removed from the type passed to socreate */
-#define SOCK_NONBLOCK_BIT  0x20000000u      /* dis 0x5576ad-0x5576b4, 0x5576c1: bit 29 -> fflag bit 2 (>> 27) */
-#define SOCK_DGRAM_TYPE    2                /* dis 0x557834 (cmp r12d, 2) */
-#define O_CLOEXEC_FLAG     0x100000         /* dis 0x7481eb-0x748210: finstall stores (flags >> 20) & 1 into the table entry's flag byte (+0x30), the byte FIOCLEX sets (0x5147df-0x5147f0) */
-#define FALLOC_TAG         0xb              /* dis 0x557718, 0x557742: r8d of both falloc calls of the socketpair body (kern_socket passes 6, 0x555894) */
-#define DTYPE_UNIX         0xf              /* dis 0x557882: edx of both finit calls */
-#define FFLAG_RW           3                /* dis 0x55787e: or r15d, 3 */
-#define FFLAG_NONBLOCK     4                /* dis 0x5576c1 (0x20000000 >> 27) and 0x51482a (FIONBIO sets f_flag |= 4) */
-#define PR_CONNREQUIRED    4                /* dis 0x557855: test byte [proto + 0x12], 4 */
-#define FIONBIO_COM        0x8004667eul     /* dis 0x5578fd, 0x557940 (the body's own ioctl) and 0x514817 (kern_ioctl's case) */
-#define FGET_READ          1                /* dis 0x7498b4-0x7498bd: fget_read = 0x749750 with ecx = 1 */
-#define FGET_WRITE         2                /* dis 0x7498d4-0x7498dd: fget_write = 0x749750 with ecx = 2 */
+#define AF_UNIX_DOMAIN ps5_fw(PS5_FW_PS5_CONST_AF_UNIX_DOMAIN) /*  dis 0x5558fe-0x55590f (kern_socket: domain 1 selects the DTYPE 0xf below) */
+#define SOCK_CLOEXEC_BIT ps5_fw(PS5_FW_PS5_CONST_SOCK_CLOEXEC_BIT) /*  dis 0x5576ba-0x5576c5: both type flag bits are removed from the type passed to socreate */
+#define SOCK_NONBLOCK_BIT ps5_fw(PS5_FW_PS5_CONST_SOCK_NONBLOCK_BIT) /*  dis 0x5576ad-0x5576b4, 0x5576c1: bit 29 -> fflag bit 2 (>> 27) */
+#define SOCK_DGRAM_TYPE ps5_fw(PS5_FW_PS5_CONST_SOCK_DGRAM_TYPE) /*  dis 0x557834 (cmp r12d, 2) */
+#define O_CLOEXEC_FLAG ps5_fw(PS5_FW_PS5_CONST_O_CLOEXEC_FLAG) /*  dis 0x7481eb-0x748210: finstall stores (flags >> 20) & 1 into the table entry's flag byte (+0x30), the byte FIOCLEX sets (0x5147df-0x5147f0) */
+#define FALLOC_TAG ps5_fw(PS5_FW_PS5_CONST_FALLOC_TAG) /*  dis 0x557718, 0x557742: r8d of both falloc calls of the socketpair body (kern_socket passes 6, 0x555894) */
+#define DTYPE_UNIX ps5_fw(PS5_FW_PS5_CONST_DTYPE_UNIX) /*  dis 0x557882: edx of both finit calls */
+#define FFLAG_RW ps5_fw(PS5_FW_PS5_CONST_FFLAG_RW) /*  dis 0x55787e: or r15d, 3 */
+#define FFLAG_NONBLOCK ps5_fw(PS5_FW_PS5_CONST_FFLAG_NONBLOCK) /*  dis 0x5576c1 (0x20000000 >> 27) and 0x51482a (FIONBIO sets f_flag |= 4) */
+#define PR_CONNREQUIRED ps5_fw(PS5_FW_PS5_CONST_PR_CONNREQUIRED) /*  dis 0x557855: test byte [proto + 0x12], 4 */
+#define FIONBIO_COM ps5_fw(PS5_FW_PS5_CONST_FIONBIO_COM) /*  dis 0x5578fd, 0x557940 (the body's own ioctl) and 0x514817 (kern_ioctl's case) */
+#define FGET_READ ps5_fw(PS5_FW_PS5_CONST_FGET_READ) /*  dis 0x7498b4-0x7498bd: fget_read = 0x749750 with ecx = 1 */
+#define FGET_WRITE ps5_fw(PS5_FW_PS5_CONST_FGET_WRITE) /*  dis 0x7498d4-0x7498dd: fget_write = 0x749750 with ecx = 2 */
 
-#define SO_PCB       0x18                   /* dis 0x55785f-0x557867: so->so_pcb */
-#define SO_PROTO     0x28                   /* dis 0x557851: so->so_proto */
-#define PROTO_FLAGS  0x12                   /* dis 0x557855: byte holding PR_CONNREQUIRED */
-#define FILE_DATA    0x0                    /* dis 0x55774e, 0x5577de: f_data */
-#define FILE_COUNT   0x28                   /* dis 0x557771-0x55777b: the inlined drop (lock xadd dword [fp+0x28], -1) */
-#define TD_UCRED     0x140                  /* dis 0x5576d3: socreate's fifth argument */
+#define SO_PCB ps5_fw(PS5_FW_PS5_OFF_SOCKET_SO_PCB) /*  dis 0x55785f-0x557867: so->so_pcb */
+#define SO_PROTO ps5_fw(PS5_FW_PS5_OFF_SOCKET_SO_PROTO) /*  dis 0x557851: so->so_proto */
+#define PROTO_FLAGS ps5_fw(PS5_FW_PS5_OFF_PROTOSW_FLAGS) /*  dis 0x557855: byte holding PR_CONNREQUIRED */
+#define FILE_DATA ps5_fw(PS5_FW_KABI_OFFSET_FILE_F_DATA) /*  dis 0x55774e, 0x5577de: f_data */
+#define FILE_COUNT ps5_fw(PS5_FW_PS5_OFF_FILE_F_COUNT) /*  dis 0x557771-0x55777b: the inlined drop (lock xadd dword [fp+0x28], -1) */
+#define TD_UCRED ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_UCRED) /*  dis 0x5576d3: socreate's fifth argument */
 
 #define SET_RAW(f) raw.f = r->f
 #define SET_RAW_TO(f) r->f = raw.f
@@ -84,21 +85,21 @@ void ps5_ad_bridgenet_bind(const struct ps5_bases *b)
 {
     struct ps5_bridgenet_raw r;
 
-    r.fget = (int (*)(void *, int, void **, int))(b->text + PS5_BRIDGENET_RAW_FGET);
-    r.fdrop_last = (int (*)(void *, void *))(b->text + PS5_BRIDGENET_RAW_FDROP_LAST);
-    r.dofileread = (int (*)(void *, int, void *, void *, long long, int))(b->text + PS5_BRIDGENET_RAW_DOFILEREAD);
-    r.dofilewrite = (int (*)(void *, int, void *, void *, long long, int))(b->text + PS5_BRIDGENET_RAW_DOFILEWRITE);
-    r.socreate = (int (*)(int, void **, int, int, void *, void *))(b->text + PS5_BRIDGENET_RAW_SOCREATE);
-    r.soclose = (int (*)(void *))(b->text + PS5_BRIDGENET_RAW_SOCLOSE);
-    r.soconnect2 = (int (*)(void *, void *))(b->text + PS5_BRIDGENET_RAW_SOCONNECT2);
-    r.falloc = (int (*)(void *, void **, int *, int, int, void *))(b->text + PS5_BRIDGENET_RAW_FALLOC);
-    r.fdclose = (int (*)(void *, void *, int))(b->text + PS5_BRIDGENET_RAW_FDCLOSE);
-    r.finit = (void (*)(void *, int, int, void *, void *))(b->text + PS5_BRIDGENET_RAW_FINIT);
-    r.unp_peercred = (void (*)(void *, void *, void *, void *))(b->text + PS5_BRIDGENET_RAW_UNP_PEERCRED);
-    r.kern_ioctl = (int (*)(void *, int, unsigned long, void *))(b->text + PS5_BRIDGENET_RAW_KERN_IOCTL);
-    r.kern_close = (int (*)(void *, int))(b->text + PS5_BRIDGENET_RAW_KERN_CLOSE);
-    r.m_get2 = (void *(*)(int, int, short, int))(b->text + PS5_BRIDGENET_RAW_M_GET2);
-    r.socketops = b->text + PS5_BRIDGENET_SOCKETOPS;
+    r.fget = (int (*)(void *, int, void **, int))(ps5_fw_text(PS5_FW_KIMPORTS_FGET, b));
+    r.fdrop_last = (int (*)(void *, void *))(ps5_fw_text(PS5_FW_PS5_FUNC_BRIDGENET_FDROP_LAST, b));
+    r.dofileread = (int (*)(void *, int, void *, void *, long long, int))(ps5_fw_text(PS5_FW_PS5_FUNC_BRIDGENET_DOFILEREAD, b));
+    r.dofilewrite = (int (*)(void *, int, void *, void *, long long, int))(ps5_fw_text(PS5_FW_PS5_FUNC_BRIDGENET_DOFILEWRITE, b));
+    r.socreate = (int (*)(int, void **, int, int, void *, void *))(ps5_fw_text(PS5_FW_PS5_FUNC_BRIDGENET_SOCREATE, b));
+    r.soclose = (int (*)(void *))(ps5_fw_text(PS5_FW_PS5_FUNC_BRIDGENET_SOCLOSE, b));
+    r.soconnect2 = (int (*)(void *, void *))(ps5_fw_text(PS5_FW_PS5_FUNC_BRIDGENET_SOCONNECT2, b));
+    r.falloc = (int (*)(void *, void **, int *, int, int, void *))(ps5_fw_text(PS5_FW_PS5_FUNC_BRIDGENET_FALLOC, b));
+    r.fdclose = (int (*)(void *, void *, int))(ps5_fw_text(PS5_FW_PS5_FUNC_BRIDGENET_FDCLOSE, b));
+    r.finit = (void (*)(void *, int, int, void *, void *))(ps5_fw_text(PS5_FW_PS5_FUNC_BRIDGENET_FINIT, b));
+    r.unp_peercred = (void (*)(void *, void *, void *, void *))(ps5_fw_text(PS5_FW_PS5_FUNC_BRIDGENET_UNP_PEERCRED, b));
+    r.kern_ioctl = (int (*)(void *, int, unsigned long, void *))(ps5_fw_text(PS5_FW_KIMPORTS_KERN_IOCTL, b));
+    r.kern_close = (int (*)(void *, int))(ps5_fw_text(PS5_FW_KIMPORTS_KERN_CLOSE, b));
+    r.m_get2 = (void *(*)(int, int, short, int))(ps5_fw_text(PS5_FW_PS5_FUNC_BRIDGENET_M_GET2, b));
+    r.socketops = ps5_fw_text(PS5_FW_PS5_DATA_BRIDGENET_SOCKETOPS, b);
     ps5_ad_bridgenet_bind_raw(&r);
 }
 
@@ -193,7 +194,7 @@ int ps5_ki_kern_socketpair(void *td, int domain, int type, int protocol, int *rs
 
     if (rsv == 0)
         return E_FAULT;
-    if (domain != AF_UNIX_DOMAIN) {
+    if (domain != (int)AF_UNIX_DOMAIN) {
         PS5_STAT_INC(stats.refused);
         lkl_printf("ps5: bridgenet kern_socketpair refused: domain %d (the Sony body hardcodes the AF_UNIX descriptor type)\n", domain);
         return PS5_BRIDGENET_ENOSYS;
@@ -217,7 +218,7 @@ int ps5_ki_kern_socketpair(void *td, int domain, int type, int protocol, int *rs
     *(void *volatile *)((char *)fp2 + FILE_DATA) = so2;
     e = raw.soconnect2(so1, so2);
     if (e == 0) {
-        if (st == SOCK_DGRAM_TYPE) {
+        if (st == (int)SOCK_DGRAM_TYPE) {
             e = raw.soconnect2(so2, so1);
         } else {
             char *proto = *(char *volatile *)((char *)so1 + SO_PROTO);

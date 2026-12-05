@@ -2,6 +2,7 @@
  * ps5_ad_signal.c - see ps5_ad_signal.h and docs/ps5_ad/signal.md.  Position independent, no libc, no kernel call except through `struct ps5_sig_raw`.
  */
 #include "ps5_ad_signal.h"
+#include "ps5_fw.h"
 #include "lkl_keep.h"
 
 extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
@@ -26,8 +27,8 @@ void ps5_ad_signal_bind(const struct ps5_bases *b, const struct ps5_sig_scratch 
 {
     struct ps5_sig_raw r;
 
-    r.tdsignal = (void (*)(void *, int))(b->text + PS5_RAW_TDSIGNAL);
-    r.sigaction = (int (*)(void *, struct ps5_sig_uap *))(b->text + PS5_RAW_SIGACTION);
+    r.tdsignal = (void (*)(void *, int))ps5_fw_text(PS5_FW_KIMPORTS_TDSIGNAL, b);
+    r.sigaction = (int (*)(void *, struct ps5_sig_uap *))ps5_fw_text(PS5_FW_PS5_FUNC_SIGACTION, b);
     ps5_ad_signal_bind_raw(&r, s);
 }
 
@@ -75,19 +76,19 @@ void ps5_ki_tdsignal(void *td, int sig)
     const char *p;
     const volatile sig_u64a *lock;
 
-    if (td == 0 || sig < 1 || (ps5_u32)sig > PS5_SIG_NSIG) {
+    if (td == 0 || sig < 1 || (ps5_u32)sig > ps5_fw(PS5_FW_PS5_CONST_SIG_NSIG)) {
         if (PS5_STAT_INC(stats.tdsignal_refused) < SIG_LOG_MAX)
             lkl_printf("ps5: tdsignal refused td=%p sig=%d\n", td, sig);
         return;
     }
-    p = *(const char *const volatile *)((const char *)td + PS5_TD_PROC);
+    p = *(const char *const volatile *)((const char *)td + ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PROC));
     if (p == 0) {
         if (PS5_STAT_INC(stats.tdsignal_refused) < SIG_LOG_MAX)
             lkl_printf("ps5: tdsignal refused td=%p has no proc\n", td);
         return;
     }
-    lock = (const volatile sig_u64a *)(p + PS5_PROC_LOCK_WORD);
-    if ((*lock & ~PS5_MTX_FLAGMASK) != (ps5_u64)curthread()) {
+    lock = (const volatile sig_u64a *)(p + ps5_fw(PS5_FW_PS5_OFF_PROC_LOCK_WORD));
+    if ((*lock & ~ps5_fw(PS5_FW_PS5_CONST_MTX_FLAGMASK)) != (ps5_u64)curthread()) {
         if (PS5_STAT_INC(stats.tdsignal_refused) < SIG_LOG_MAX)
             lkl_printf("ps5: tdsignal refused sig=%d: proc lock not held by curthread (word %llx) td=%p proc=%p curthread=%p\n", sig, (unsigned long long)*lock, td, (const void *)p, (void *)curthread());
         return;
@@ -109,7 +110,7 @@ static void copy_act(volatile unsigned char *dst, const volatile unsigned char *
 {
     ps5_u32 i;
 
-    for (i = 0; i < PS5_SIG_ACTSIZE; i++)
+    for (i = 0; i < ps5_fw(PS5_FW_KABI_SIZE_SIGACTION); i++)
         dst[i] = src[i];
 }
 
@@ -117,10 +118,12 @@ static void copy_act(volatile unsigned char *dst, const volatile unsigned char *
  * alignment, and the end of the user range below the limit its range check enforces. */
 static int geometry_ok(void *kva, ps5_u64 uva)
 {
-    ps5_u64 off = uva & (PS5_SIG_PAGE - 1);
+    ps5_u64 page = ps5_fw(PS5_FW_PS5_SIZE_SIG_PAGE);
+    ps5_u64 use = 2 * ps5_fw(PS5_FW_KABI_SIZE_SIGACTION);
+    ps5_u64 off = uva & (page - 1);
 
-    return kva != 0 && uva != 0 && ((ps5_u64)kva & (PS5_SIG_PAGE - 1)) == off && (off & 7) == 0 && off + PS5_SIG_SCRATCH_USE <= PS5_SIG_PAGE &&
-           uva + PS5_SIG_SCRATCH_USE <= PS5_SIG_USER_LIMIT && uva + PS5_SIG_SCRATCH_USE > uva;
+    return kva != 0 && uva != 0 && ((ps5_u64)kva & (page - 1)) == off && (off & 7) == 0 &&
+           off + use <= page && uva + use <= ps5_fw(PS5_FW_PS5_CONST_SIG_USER_LIMIT) && uva + use > uva;
 }
 
 /*
@@ -162,15 +165,16 @@ int ps5_ki_kern_sigaction(void *td, int sig, const void *act, void *oact, int fl
         return sigaction_refuse("scratch page geometry outside the copyin/copyout contract", sig);
     }
     if (act != 0) {
-        copy_act((volatile unsigned char *)kva + PS5_SIG_OFF_ACT, (const volatile unsigned char *)act);
-        uap.act = uva + PS5_SIG_OFF_ACT;
+        copy_act((volatile unsigned char *)kva, (const volatile unsigned char *)act);
+        uap.act = uva;
     }
     if (oact != 0)
-        uap.oact = uva + PS5_SIG_OFF_OLD;
+        uap.oact = uva + ps5_fw(PS5_FW_KABI_SIZE_SIGACTION);
     PS5_STAT_INC(stats.sigaction_calls);
     err = raw.sigaction(td, &uap);
     if (err == 0 && oact != 0)
-        copy_act((volatile unsigned char *)oact, (const volatile unsigned char *)kva + PS5_SIG_OFF_OLD);
+        copy_act((volatile unsigned char *)oact,
+                 (const volatile unsigned char *)kva + ps5_fw(PS5_FW_KABI_SIZE_SIGACTION));
     scratch.unmap(scratch.ctx);
     return err;
 }

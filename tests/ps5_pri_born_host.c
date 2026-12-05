@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include "ps5_fw_golden.h"
 #ifdef PS5_PRI_BORN_MUTANT
 static void split_born_increment(void);
 #endif
@@ -84,6 +85,8 @@ static void *worker(void *a)
 
 int main(void)
 {
+    if (ps5_fw_bind_golden() != 0)
+        return 2;
 #if LKL_PRI_BORN
     struct td *cr = mk(700, 700, 700), *c255 = mk(255, 255, 255), *ch = mk(0, 0, 0), *k68 = mk(68, 68, 700);
     unsigned i;

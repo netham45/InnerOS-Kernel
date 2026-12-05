@@ -48,6 +48,8 @@ class PS5GatewayTest(unittest.TestCase):
         if built.returncode:
             raise AssertionError(built.stderr)
         cls.module_build = json.loads((output / 'build.json').read_text())
+        cls.module_output = output
+
     def announce_catalog(self, wire, catalog):
         wire.write(b'IFACE_READY\n')
         self.assertEqual(wire.readline(),
@@ -104,9 +106,11 @@ class PS5GatewayTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'kimports.nanouptime'):
                 generate(typed=path)
 
-    def test_direct_bindings_compile_from_typed_records(self):
+    def test_direct_bindings_compile_as_registry_id_accessors(self):
         self.assertIsNotNone(self.module_build)
-        definitions = set(self.module_build['compile_definitions'])
+        definitions = self.module_build['compile_definitions']
+        self.assertFalse(any(value.startswith('-DPS5_BINDING_') for value in definitions))
+        bindings = (self.module_output / 'ps5_iface_bindings.generated.h').read_text()
         source = {case['inventory_id']: case['typed_binding']
                   for case in generate()['cases']}
         for ident in ('kimports.nanouptime', 'kimports.nanotime', 'kimports.arc4rand',
@@ -114,10 +118,30 @@ class PS5GatewayTest(unittest.TestCase):
                       'kimports.mp_ncpus', 'symbol.mp_ncpus'):
             proof = source[ident]
             stem = re.sub(r'[^A-Za-z0-9]+', '_', ident).strip('_').upper()
-            self.assertIn(f'-DPS5_BINDING_{stem}_{proof["address_space"].upper()}_OFFSET='
-                          f'{int(proof["address"], 16)}', definitions)
-        self.assertIn('-DPS5_IFACE_RETVAL0_OFFSET='
-                      f'{source["kabi.offset.thread.td_retval"]["offset"]}', definitions)
+            macro = f'PS5_BINDING_{stem}_{proof["address_space"].upper()}_OFFSET'
+            registry_stem = {'symbol.hz': 'KIMPORTS_HZ',
+                             'symbol.mp_ncpus': 'KIMPORTS_MP_NCPUS'}.get(ident, stem)
+            self.assertIn(f'#define {macro} ps5_iface_value(PS5_FW_{registry_stem})', bindings)
+        module = (ROOT / 'ps5/iface_module.c').read_text()
+        self.assertIn('ps5_iface_value(PS5_FW_KABI_OFFSET_THREAD_TD_RETVAL)', module)
+        ids = (ROOT / 'core/target/ps5/ps5_fw_ids.h').read_text()
+        digest = re.search(r'^#define PS5_FW_ID_SET_SHA256 "([0-9a-f]{64})"$',
+                           ids, re.MULTILINE).group(1)
+        self.assertEqual(self.module_build['fw_id_set_sha256'], digest)
+        self.assertEqual(self.module_build['fw_table_schema'], 1)
+
+    def test_static_receipt_rejects_unbound_firmware_contract(self):
+        catalog = generate()
+        for field, value in (
+            ('firmware', '10.60'),
+            ('fw_id_set_sha256', '0' * 64),
+            ('fw_table_schema', 0),
+        ):
+            receipt = dict(self.module_build, **{field: value})
+            with self.subTest(field=field), self.assertRaisesRegex(
+                    ValueError, 'matching compiled module and catalog receipts'):
+                run(None, Path('/unused'), 'invalid-receipt', catalog, receipt)
+
 
     def test_direct_builder_rejects_catalog_address_drift(self):
         catalog = generate()

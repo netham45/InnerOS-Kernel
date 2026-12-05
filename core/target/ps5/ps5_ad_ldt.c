@@ -3,6 +3,7 @@
  * May sleep (the allocator allocates with M_WAITOK; dt_lock is a sleep mutex): call from a thread context that may, as the import's contract says.
  */
 #include "ps5_ad_ldt.h"
+#include "ps5_fw.h"
 #include "lkl_kimports.h"
 #include "lkl_keep.h"
 
@@ -14,12 +15,12 @@ static struct ps5_ldt_stats stats;
 
 void ps5_ad_ldt_bind(const struct ps5_bases *b)
 {
-    raw.alloc = (void *(*)(void *, int))(b->text + PS5_LDT_RAW_ALLOC);
-    raw.store = (int (*)(void *, int, int, const void *))(b->text + PS5_LDT_RAW_STORE);
-    raw.mtx_lock = (void (*)(void *, int, const char *, int))(b->text + PS5_LDT_RAW_MTX_LOCK);
-    raw.mtx_unlock = (void (*)(void *, int, const char *, int))(b->text + PS5_LDT_RAW_MTX_UNLOCK);
-    raw.dt_lock = (void *)(b->data + PS5_LDT_RAW_DT_LOCK);
-    raw.max_ldt = (const volatile int *)(b->data + PS5_LDT_RAW_MAX_LDT);
+    raw.alloc = (void *(*)(void *, int))ps5_fw_text(PS5_FW_PS5_FUNC_LDT_ALLOC, b);
+    raw.store = (int (*)(void *, int, int, const void *))ps5_fw_text(PS5_FW_PS5_FUNC_LDT_STORE, b);
+    raw.mtx_lock = (void (*)(void *, int, const char *, int))ps5_fw_text(PS5_FW_KIMPORTS_MTX_LOCK_FLAGS_, b);
+    raw.mtx_unlock = (void (*)(void *, int, const char *, int))ps5_fw_text(PS5_FW_KIMPORTS_MTX_UNLOCK_FLAGS_, b);
+    raw.dt_lock = (void *)ps5_fw_text(PS5_FW_PS5_DATA_LDT_DT_LOCK, b);
+    raw.max_ldt = (const volatile int *)ps5_fw_text(PS5_FW_PS5_DATA_LDT_MAX_LDT, b);
 }
 
 void ps5_ad_ldt_bind_raw(const struct ps5_ldt_raw *r)
@@ -72,9 +73,10 @@ int ps5_ki_ldt_set(void *td, ps5_u32 start, ps5_u32 num, const ps5_u64 *descs)
             PS5_STAT_INC(stats.refused_access);
             return err;
         }
-    proc = *(void *const volatile *)((const char *)td + PS5_LDT_TD_PROC);
-    pcb = *(void *const volatile *)((const char *)td + PS5_LDT_TD_PCB);
-    __atomic_fetch_or((ps5_u32 *)((char *)pcb + PS5_LDT_PCB_FLAGS), PS5_LDT_PCBF_FULL_IRET, __ATOMIC_SEQ_CST);   /* amd64_set_ldt sets it first */
+    proc = *(void *const volatile *)((const char *)td + ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PROC));
+    pcb = *(void *const volatile *)((const char *)td + ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PCB));
+    __atomic_fetch_or((ps5_u32 *)((char *)pcb + ps5_fw(PS5_FW_KABI_OFFSET_PCB_PCB_FLAGS)),
+                      ps5_fw(PS5_FW_PS5_CONST_LDT_PCBF_FULL_IRET), __ATOMIC_SEQ_CST);
     raw.mtx_lock(raw.dt_lock, 0, 0, 0);
     if (raw.alloc(proc, 0) == 0) {                          /* dt_lock is held again on return, also on failure */
         raw.mtx_unlock(raw.dt_lock, 0, 0, 0);
@@ -100,12 +102,13 @@ int ps5_ki_ldt_set(void *td, ps5_u32 start, ps5_u32 num, const ps5_u64 *descs)
 }
 
 #if PS5_LDT_VERIFY_PROLOGUE
-static int prologue_ok(const void *fn, const ps5_u8 *want)
+static int prologue_ok(const void *fn, enum ps5_fw_id id)
 {
+    ps5_u32 len, i;
+    const ps5_u8 *want = ps5_fw_bytes(id, &len);
     const ps5_u8 *p = (const ps5_u8 *)fn;
-    ps5_u32 i;
 
-    for (i = 0; i < PS5_LDT_PROLOGUE_LEN; i++)
+    for (i = 0; i < len; i++)
         if (p[i] != want[i])
             return 0;
     return 1;
@@ -113,10 +116,8 @@ static int prologue_ok(const void *fn, const ps5_u8 *want)
 
 void ps5_ad_ldt_install(struct lkl_kimports *imp)
 {
-    static const ps5_u8 alloc_pro[PS5_LDT_PROLOGUE_LEN] = PS5_LDT_ALLOC_PROLOGUE_BYTES;
-    static const ps5_u8 store_pro[PS5_LDT_PROLOGUE_LEN] = PS5_LDT_STORE_PROLOGUE_BYTES;
-
-    if (prologue_ok((const void *)raw.alloc, alloc_pro) && prologue_ok((const void *)raw.store, store_pro))
+    if (prologue_ok((const void *)raw.alloc, PS5_FW_PS5_BYTES_LDT_ALLOC_PROLOGUE_BYTES) &&
+        prologue_ok((const void *)raw.store, PS5_FW_PS5_BYTES_LDT_STORE_PROLOGUE_BYTES))
         *(ps5_u64a *)&imp->ldt_set = (ps5_u64)ps5_ki_ldt_set;
 }
 #else

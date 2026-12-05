@@ -81,6 +81,19 @@ def shared_crash_cases(cases, ledger, plans, force):
         if call.get('defined_in_families') and call['callee'] in crashed
     }
 
+def _compiled_fw_table_contract():
+    root = Path(__file__).resolve().parents[2]
+    ids = (root / 'core/target/ps5/ps5_fw_ids.h').read_text()
+    wire = (root / 'ps5/fw/table/ps5_fw_table.h').read_text()
+    digest = re.search(r'^#define PS5_FW_ID_SET_SHA256 "([0-9a-f]{64})"$',
+                       ids, re.MULTILINE)
+    schema = re.search(r'^#define PS5_FW_TABLE_VERSION (\d+)u$',
+                       wire, re.MULTILINE)
+    if digest is None or schema is None:
+        raise ValueError('generated firmware table contract unavailable')
+    return digest.group(1), int(schema.group(1))
+
+
 def run(stream, root, run_id, catalog, module_build=None, ledger=None, force=(), case_delay=0.0, plans=None):
     cases = catalog['cases']
     if (catalog['target'] != 'ps5' or catalog['firmware'] != '10.60' or
@@ -92,14 +105,17 @@ def run(stream, root, run_id, catalog, module_build=None, ledger=None, force=(),
                  if case['binding'] and case['binding']['kind'] in
                  ('family_static', 'family_forbidden')}
     static_count = sum(kind == 'family_static' for kind in host_only.values())
-    if static_count and (
-            module_build is None or module_build.get('target') != 'ps5' or
-            module_build.get('firmware') != '10.60' or
-            module_build.get('static_case_count') != static_count or
-            module_build.get('catalog_sha256') != hashlib.sha256(
-                json.dumps(catalog, sort_keys=True, separators=(',', ':')).encode()).hexdigest() or
-            not module_build.get('sha256')):
-        raise ValueError('static-only results require matching compiled module and catalog receipts')
+    if static_count:
+        id_set_sha256, table_schema = _compiled_fw_table_contract()
+        if (module_build is None or module_build.get('target') != 'ps5' or
+                module_build.get('firmware') != 'runtime-table' or
+                module_build.get('fw_id_set_sha256') != id_set_sha256 or
+                module_build.get('fw_table_schema') != table_schema or
+                module_build.get('static_case_count') != static_count or
+                module_build.get('catalog_sha256') != hashlib.sha256(
+                    json.dumps(catalog, sort_keys=True, separators=(',', ':')).encode()).hexdigest() or
+                not module_build.get('sha256')):
+            raise ValueError('static-only results require matching compiled module and catalog receipts')
     carried, carried_indexes = [], set()
     if ledger is not None:
         ledger.recover_in_flight(run_id)

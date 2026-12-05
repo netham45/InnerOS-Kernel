@@ -19,14 +19,16 @@
 
 #include "ps5_abi.h"
 
-#define PS5_RAW_PT_POOL        0x39afd90ull   /* DATA offset of domain 0's pool struct; + domain * 0x68 */
-#define PS5_PT_POOL_STRIDE     0x68ull
-#define PS5_PT_POOL_LOCK       0x18u
-#define PS5_PT_POOL_HEAD       0x20u
-#define PS5_PT_POOL_NODES      0x28u
-#define PS5_PT_POOL_NODES_B    0x30u
-#define PS5_PT_POOL_COUNT      0x50u
-#define PS5_PT_NODE_BYTES      0x30u
+extern ps5_u64 ps5_pt_pool_raw, ps5_pt_pool_stride, ps5_pt_node_bytes;
+extern ps5_u32 ps5_pt_pool_lock, ps5_pt_pool_head, ps5_pt_pool_nodes, ps5_pt_pool_nodes_b, ps5_pt_pool_count;
+#define PS5_RAW_PT_POOL ps5_pt_pool_raw
+#define PS5_PT_POOL_STRIDE ps5_pt_pool_stride
+#define PS5_PT_POOL_LOCK ps5_pt_pool_lock
+#define PS5_PT_POOL_HEAD ps5_pt_pool_head
+#define PS5_PT_POOL_NODES ps5_pt_pool_nodes
+#define PS5_PT_POOL_NODES_B ps5_pt_pool_nodes_b
+#define PS5_PT_POOL_COUNT ps5_pt_pool_count
+#define PS5_PT_NODE_BYTES ps5_pt_node_bytes
 
 /* Pages kept for everybody else (other pmaps' growth, the foreground app, the kernel): the core refuses a mapping that would leave less.  12 % of domain 0's pool. */
 #define PS5_PTPOOL_FLOOR       1024u
@@ -60,12 +62,13 @@ struct ps5_ptpool_stats {
  * the record named by node[+0x2d].  No kernel patching, no quota games (the vm_map reservations of domain 0 are not touched).  Record fields (proven, docs section 3): +0x18 mutex, +0x20 head, +0x28 nodes,
  * +0x40 PA of page 0, +0x50 s32 count, +0x58 quota, +0x5c reserved, +0x60 enabled byte (the PA->node scans skip a record whose byte is 0).  Node: 0x30 bytes, next at +0, +0x2c zeroed flag (0 = the
  * allocator clears the page on demand), +0x2d domain.  Page n of the reserve is PA + n*4096. */
-#define PS5_PT_EXT_DOMAIN      9u
-#define PS5_PMAP_DOMAIN        0x280u    /* s8 in struct pmap: the pool domain of the table pages of this pmap */
-#define PS5_PT_POOL_ENABLED    0x60u
-#define PS5_PT_POOL_QUOTA      0x58u
-#define PS5_PT_POOL_RESERVED   0x5cu
-#define PS5_PT_POOL_PA         0x40u
+extern ps5_u32 ps5_pt_ext_domain, ps5_pmap_domain, ps5_pt_pool_enabled, ps5_pt_pool_quota, ps5_pt_pool_reserved, ps5_pt_pool_pa;
+#define PS5_PT_EXT_DOMAIN ps5_pt_ext_domain
+#define PS5_PMAP_DOMAIN ps5_pmap_domain
+#define PS5_PT_POOL_ENABLED ps5_pt_pool_enabled
+#define PS5_PT_POOL_QUOTA ps5_pt_pool_quota
+#define PS5_PT_POOL_RESERVED ps5_pt_pool_reserved
+#define PS5_PT_POOL_PA ps5_pt_pool_pa
 #define PS5_PTPOOL_FLOOR_EXT   512u      /* the floor of domain 0 while the reserve is installed: the guest then takes only PDP/PD pages from it (~5 per process; the four table-allocation sites hard-code domain 0 for pindex > 0x3ffffff, so those levels cannot be served by the reserve without patching kernel text) */
 #define PS5_PTRES_FLOOR_BYTES  (96ull << 20)    /* user decision: size the page tables for 32 GiB of 4 KiB mappings whatever the RAM size: 16384 PT pages + PD/PDP and headroom = 96 MiB (24.5k pages) */
 #define PS5_PTRES_SLACK        64u       /* pages the reserve keeps free: a guest MAP that would leave fewer asks for Sony's own pool instead */

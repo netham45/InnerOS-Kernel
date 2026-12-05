@@ -5,6 +5,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include "ps5_fw_golden.h"
 #include "ps5_pri.c"                           /* the file under test, statics included */
 
 int (*lkl_host_pri_hook)(void *td, int role);
@@ -60,6 +61,7 @@ int main(void)
     static struct lkl_kimports ki;
     struct td *t;
     int (*hook)(void *, int);
+    CHECK(ps5_fw_bind_golden() == 0);
 
     memset(&ki, 0, sizeof(ki));
     ki.thread_lock_flags_ = (void *)m_lock;

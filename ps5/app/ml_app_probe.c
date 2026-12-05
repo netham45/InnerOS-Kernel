@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * Q-L2 probe (docs/PS5_WAYLAND_VENUS_PULSE_PLAN.md 6.2): READ-ONLY kernel access from inside the hbldr-launched foreground app.
+ * Q-L2 10.60-only probe: READ-ONLY kernel access from inside the hbldr-launched foreground app.
+ * These historical data offsets have not been table-bound. Refuse another firmware before reading them.
  * Bounded diagnostic ELF for ps5_wayland's launcher (`launcher/test.sh --diagnostic-elf` flow, log on TCP 9530): no fork, no VideoOut,
- * no kernel write, no module; ends with sceSystemServiceLoadExec("exit") (the only legal foreground exit, PS5-DEV-GUIDE rule 3).
- * Same SDK calls and kernel offsets as the loader (~/ps5_module_loader util.c, paging.c, loader_core_mode1060.inc core_data_check). */
+ * no kernel write, no module; ends with sceSystemServiceLoadExec("exit") (the only legal foreground exit, PS5-DEV-GUIDE rule 3). */
 #include <stdint.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -25,6 +25,13 @@ int main(void)
   ps5log("ml-app-probe pid=%d uid=%u euid=%u", getpid(), getuid(), geteuid());
   const uint32_t fw = kernel_get_fw_version();
   ps5log("kernel_get_fw_version=0x%x (want 0x10600006)", fw);
+  if (fw != 0x10600006U) {
+    ps5log("Q-L2 UNSUPPORTED: this diagnostic uses only 10.60 data offsets");
+    ps5log("EXIT 1");
+    ps5log_flush_wait(3000);
+    sceSystemServiceLoadExec("exit", NULL);
+    for (;;) sleep(1);
+  }
   ps5log("KERNEL_ADDRESS_DATA_BASE=0x%lx ALLPROC=0x%lx (allproc-DATA_BASE=0x%lx, want 0x%lx)", (unsigned long)KERNEL_ADDRESS_DATA_BASE,
          (unsigned long)KERNEL_ADDRESS_ALLPROC, (unsigned long)(KERNEL_ADDRESS_ALLPROC - KERNEL_ADDRESS_DATA_BASE), ALLPROC_OFFSET);
   const intptr_t proc = kernel_get_proc(getpid());

@@ -34,7 +34,7 @@ def main():
     p.add_argument('--kcflags', default=os.environ.get('KCFLAGS', ''))
     p.add_argument('--version', default='')
     p.add_argument('--lkl-target', choices=('freebsd', 'ps5'), default='freebsd', help='make LKL_TARGET (core/include/lkl_target.h)')
-    p.add_argument('--ps5-stages', choices=('0', '1', '2'), default='0', help='PS5 only: 0 = M1 hello shims, 1 = M2a (through INIT), 2 = M3 (adds BOOT+HALT)')
+    p.add_argument('--ps5-stages', choices=('1', '2'), default='2', help='PS5 only: 1 = through INIT, 2 = release build through BOOT/HALT')
     p.add_argument('--ps5-extra-cflags', default='', help='PS5 host verification builds only (make PS5_EXTRA_CFLAGS)')
     p.add_argument('--containers', action='store_true', help='container kernel config (make CORE_CONTAINERS=1)')
     p.add_argument('--quartet', choices=('0', '1'), default='0', help='quartet kernel (make CORE_QUARTET; implied by --lkl-target ps5)')

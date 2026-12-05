@@ -4,6 +4,7 @@
  */
 #include "ps5_ad_shmmap.h"
 #include "lkl_kimports.h"
+#include "ps5_fw.h"
 #include "lkl_keep.h"
 #ifdef LKL_SMP
 #include "lkl_host.h"
@@ -18,37 +19,37 @@ static struct ps5_shmmap_raw raw;
 static struct ps5_shmmap_stats stats;
 
 /* struct file (dis 0x749730-0x749742 finit: f_data +0, f_type +0x20; 0x746399 cmp word [fp+0x20], 8; 0x818fdc mov edx, 8 before finit) */
-#define FILE_DATA      0x0
-#define FILE_TYPE      0x20
-#define DTYPE_SHM      8
+#define FILE_DATA ps5_fw(PS5_FW_KABI_OFFSET_FILE_F_DATA)
+#define FILE_TYPE ps5_fw(PS5_FW_PS5_OFF_FILE_F_TYPE)
+#define DTYPE_SHM ps5_fw(PS5_FW_PS5_CONST_DTYPE_SHM)
 
 /* struct shmfd: shm_size +0 (dis 0x818529 shm_dotruncate compares [shmfd] with the length), shm_object +8 (0x81794b mov rdi,[rbx+8] = the object handed to uiomove_object, 0x818ab6
  * mov [shmfd+8], obj in shm_alloc), shm_kmappings +0x20 (0x818563 cmp dword [shmfd+0x20], 0 under the object lock taken at 0x818524: EBUSY 0x10 at 0x818575) */
-#define SHMFD_SIZE     0x0
-#define SHMFD_OBJECT   0x8
-#define SHMFD_KMAP     0x20
+#define SHMFD_SIZE ps5_fw(PS5_FW_PS5_OFF_SHMFD_SIZE)
+#define SHMFD_OBJECT ps5_fw(PS5_FW_PS5_OFF_SHMFD_OBJECT)
+#define SHMFD_KMAP ps5_fw(PS5_FW_PS5_OFF_SHMFD_KMAPPINGS)
 
 /* struct vm_object: the rwlock at +0x18 (0x818519 lea r15,[obj+0x18]; call 0x7ecec0), the type byte at +0x9d (0x8180db movzx eax, byte [r14+0x9d]) */
-#define OBJ_LOCK       0x18
-#define OBJ_TYPE       0x9d
+#define OBJ_LOCK ps5_fw(PS5_FW_PS5_OFF_VM_OBJECT_LOCK_WORD)
+#define OBJ_TYPE ps5_fw(PS5_FW_PS5_OFF_VM_OBJECT_TYPE)
 /* struct pagerops: pgo_haspage +0x38 (0x8180fc), pgo_pageunswapped +0x40 (0x8182d8), called as (obj, pindex, 0, 0) / (m) */
-#define PGO_HASPAGE    0x38
-#define PGO_UNSWAPPED  0x40
+#define PGO_HASPAGE ps5_fw(PS5_FW_PS5_OFF_PAGEROPS_PGO_HASPAGE)
+#define PGO_UNSWAPPED ps5_fw(PS5_FW_PS5_OFF_PAGEROPS_PGO_PAGEUNSWAPPED)
 
 /* struct vm_page (0x78 bytes, one per 16 KiB page): phys_addr +0x30 (page lock stripe: 0x818457), busy_lock +0x5c (0x8181fb lock cmpxchg 2 -> 1, 0xb853b3 1 -> 2), valid +0x6c
  * (0x81815b cmp dword [m+0x6c], -1), dirty +0x70 (0x8182c2 mov dword [m+0x70], 0xffffffff) */
-#define PG_PHYS        0x30
-#define PG_BUSY        0x5c
-#define PG_VALID       0x6c
-#define PG_DIRTY       0x70
-#define PG_BUSY_EXCL   2u
-#define PG_BUSY_FREE   1u
-#define PG_BITS_ALL    0xffffffffu
-#define PG_SHIFT       14
-#define PG_SZ          0x4000ull
-#define PQ_INACTIVE    0                   /* dis 0xb84c01 (vm_page_deactivate stores queue 0), 0xb84aa0-0xb84aa2 (unwire: queue 0 clears the 0x40 flag) */
-#define LOCK_STRIPE    0x3fc0u             /* dis 0x818457-0x818462: ((u32)m->phys_addr >> 15) & 0x3fc0, + array base + 0x18 */
-#define LOCK_WORD_OFF  0x18
+#define PG_PHYS ps5_fw(PS5_FW_KABI_OFFSET_VM_PAGE_PHYS_ADDR)
+#define PG_BUSY ps5_fw(PS5_FW_PS5_OFF_VM_PAGE_BUSY)
+#define PG_VALID ps5_fw(PS5_FW_PS5_OFF_VM_PAGE_VALID)
+#define PG_DIRTY ps5_fw(PS5_FW_PS5_OFF_VM_PAGE_DIRTY)
+#define PG_BUSY_EXCL ps5_fw(PS5_FW_PS5_CONST_PG_BUSY_EXCL)
+#define PG_BUSY_FREE ps5_fw(PS5_FW_PS5_CONST_PG_BUSY_FREE)
+#define PG_BITS_ALL ps5_fw(PS5_FW_PS5_CONST_PG_BITS_ALL)
+#define PG_SHIFT ps5_fw(PS5_FW_PS5_CONST_PG_SHIFT)
+#define PG_SZ ps5_fw(PS5_FW_PS5_CONST_VM_PAGE_SIZE)
+#define PQ_INACTIVE ps5_fw(PS5_FW_PS5_CONST_PQ_INACTIVE) /*  dis 0xb84c01 (vm_page_deactivate stores queue 0), 0xb84aa0-0xb84aa2 (unwire: queue 0 clears the 0x40 flag) */
+#define LOCK_STRIPE ps5_fw(PS5_FW_PS5_CONST_LOCK_STRIPE) /*  dis 0x818457-0x818462: ((u32)m->phys_addr >> 15) & 0x3fc0, + array base + 0x18 */
+#define LOCK_WORD_OFF ps5_fw(PS5_FW_PS5_OFF_LOCK_WORD_OFF)
 
 #define QENTER_BATCH   32u
 
@@ -158,7 +159,7 @@ static void *page_lock_word(char *m)
 {
     ps5_u32 phys = *(volatile ps5_u32 *)(m + PG_PHYS);
 
-    return (void *)(raw.page_locks + ((phys >> 15) & LOCK_STRIPE) + LOCK_WORD_OFF);
+    return (void *)(raw.page_locks + ((phys >> ps5_fw(PS5_FW_PS5_CONST_PAGE_LOCK_STRIPE_SHIFT)) & LOCK_STRIPE) + LOCK_WORD_OFF);
 }
 
 static void page_lock(char *m)
@@ -457,29 +458,29 @@ void ps5_ad_shmmap_bind(const struct ps5_bases *b)
 {
     struct ps5_shmmap_raw r;
 
-    r.rw_wlock = (void (*)(void *, const char *, int))(b->text + PS5_SHMMAP_RAW_RW_WLOCK);
-    r.rw_wunlock = (void (*)(void *, const char *, int))(b->text + PS5_SHMMAP_RAW_RW_WUNLOCK);
-    r.mtx_lock = (void (*)(void *, int, const char *, int))(b->text + PS5_SHMMAP_RAW_MTX_LOCK);
-    r.mtx_unlock = (void (*)(void *, int, const char *, int))(b->text + PS5_SHMMAP_RAW_MTX_UNLOCK);
-    r.page_lookup = (void *(*)(void *, ps5_u64))(b->text + PS5_SHMMAP_RAW_PAGE_LOOKUP);
-    r.page_grab = (void *(*)(void *, ps5_u64, int))(b->text + PS5_SHMMAP_RAW_PAGE_GRAB);
-    r.page_wire = (void (*)(void *))(b->text + PS5_SHMMAP_RAW_PAGE_WIRE);
-    r.page_unwire = (int (*)(void *, int))(b->text + PS5_SHMMAP_RAW_PAGE_UNWIRE);
-    r.page_free = (void (*)(void *))(b->text + PS5_SHMMAP_RAW_PAGE_FREE);
-    r.page_xunbusy = (void (*)(void *))(b->text + PS5_SHMMAP_RAW_PAGE_XUNBUSY);
-    r.page_zero_invalid = (void (*)(void *, int))(b->text + PS5_SHMMAP_RAW_PAGE_ZERO_INV);
-    r.pager_getpages = (int (*)(void *, void **, int, void *, void *))(b->text + PS5_SHMMAP_RAW_PAGER_GETPAGES);
-    r.kva_alloc = (ps5_u64 (*)(ps5_u64))(b->text + PS5_SHMMAP_RAW_KVA_ALLOC);
-    r.kva_free = (void (*)(ps5_u64, ps5_u64))(b->text + PS5_SHMMAP_RAW_KVA_FREE);
-    r.qenter = (void (*)(ps5_u64, void **, int))(b->text + PS5_SHMMAP_RAW_PMAP_QENTER);
-    r.qremove = (void (*)(ps5_u64, int))(b->text + PS5_SHMMAP_RAW_PMAP_QREMOVE);
-    r.pmap_kextract = (ps5_u64 (*)(ps5_u64))(b->text + PS5_SHMMAP_RAW_PMAP_KEXTRACT);
-    r.pager_ops = b->data + PS5_SHMMAP_DATA_PAGER_OPS;
-    r.page_locks = b->data + PS5_SHMMAP_DATA_PAGE_LOCKS;
-    r.cfi_haspage_lo = b->text + PS5_SHMMAP_CFI_HASPAGE;
-    r.cfi_unswapped_lo = b->text + PS5_SHMMAP_CFI_UNSWAPPED;
-    r.cfi_haspage_n = PS5_SHMMAP_CFI_HASPAGE_N;
-    r.cfi_unswapped_n = PS5_SHMMAP_CFI_UNSWAPPED_N;
+    r.rw_wlock = (void (*)(void *, const char *, int))(ps5_fw_text(PS5_FW_PS5_FUNC_SHMMAP_RW_WLOCK, b));
+    r.rw_wunlock = (void (*)(void *, const char *, int))(ps5_fw_text(PS5_FW_PS5_FUNC_SHMMAP_RW_WUNLOCK, b));
+    r.mtx_lock = (void (*)(void *, int, const char *, int))(ps5_fw_text(PS5_FW_KIMPORTS_MTX_LOCK_FLAGS_, b));
+    r.mtx_unlock = (void (*)(void *, int, const char *, int))(ps5_fw_text(PS5_FW_KIMPORTS_MTX_UNLOCK_FLAGS_, b));
+    r.page_lookup = (void *(*)(void *, ps5_u64))(ps5_fw_text(PS5_FW_PS5_FUNC_SHMMAP_PAGE_LOOKUP, b));
+    r.page_grab = (void *(*)(void *, ps5_u64, int))(ps5_fw_text(PS5_FW_PS5_FUNC_SHMMAP_PAGE_GRAB, b));
+    r.page_wire = (void (*)(void *))(ps5_fw_text(PS5_FW_PS5_FUNC_SHMMAP_PAGE_WIRE, b));
+    r.page_unwire = (int (*)(void *, int))(ps5_fw_text(PS5_FW_PS5_FUNC_SHMMAP_PAGE_UNWIRE, b));
+    r.page_free = (void (*)(void *))(ps5_fw_text(PS5_FW_PS5_FUNC_SHMMAP_PAGE_FREE, b));
+    r.page_xunbusy = (void (*)(void *))(ps5_fw_text(PS5_FW_PS5_FUNC_SHMMAP_PAGE_XUNBUSY, b));
+    r.page_zero_invalid = (void (*)(void *, int))(ps5_fw_text(PS5_FW_PS5_FUNC_SHMMAP_PAGE_ZERO_INV, b));
+    r.pager_getpages = (int (*)(void *, void **, int, void *, void *))(ps5_fw_text(PS5_FW_PS5_FUNC_SHMMAP_PAGER_GETPAGES, b));
+    r.kva_alloc = (ps5_u64 (*)(ps5_u64))(ps5_fw_text(PS5_FW_KIMPORTS_KVA_ALLOC, b));
+    r.kva_free = (void (*)(ps5_u64, ps5_u64))(ps5_fw_text(PS5_FW_KIMPORTS_KVA_FREE, b));
+    r.qenter = (void (*)(ps5_u64, void **, int))(ps5_fw_text(PS5_FW_KIMPORTS_PMAP_QENTER, b));
+    r.qremove = (void (*)(ps5_u64, int))(ps5_fw_text(PS5_FW_KIMPORTS_PMAP_QREMOVE, b));
+    r.pmap_kextract = (ps5_u64 (*)(ps5_u64))(ps5_fw_text(PS5_FW_PS5_FUNC_SHMMAP_PMAP_KEXTRACT, b));
+    r.pager_ops = ps5_fw_text(PS5_FW_PS5_DATA_SHMMAP_DATA_PAGER_OPS, b);
+    r.page_locks = ps5_fw_text(PS5_FW_SYMBOL_PA_LOCK, b);
+    r.cfi_haspage_lo = ps5_fw_text(PS5_FW_PS5_CFI_TABLE_SHMMAP_CFI_HASPAGE, b);
+    r.cfi_unswapped_lo = ps5_fw_text(PS5_FW_PS5_CFI_TABLE_SHMMAP_CFI_UNSWAPPED, b);
+    r.cfi_haspage_n = ps5_fw(PS5_FW_PS5_CONST_SHMMAP_CFI_HASPAGE_N);
+    r.cfi_unswapped_n = ps5_fw(PS5_FW_PS5_CONST_SHMMAP_CFI_UNSWAPPED_N);
     ps5_ad_shmmap_bind_raw(&r);
 }
 

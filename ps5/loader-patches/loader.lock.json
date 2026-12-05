@@ -25,11 +25,11 @@
     "util.c": "84475f3f4579811d8825ddbbc1177bd4317f9f79832d264fceb016907eb41517"
   },
   "hello_blob_present_in_tree": true,
-  "loader": "standalone retail-10.60 module loader (user tree ~/ps5_module_loader; never modified here)",
+  "loader": "standalone retail-10.60 module loader (user tree ~/inneros/InnerOS-Loader; never modified here)",
   "phase3_hello_blob_sha256": "33599be13ec57c0cafbf21aa7a846004c5748055e25de9d1dcc127b56dc0f8ec",
   "readme": {
     "note": "documentation only; not built, not part of the source state",
-    "sha256_actual": "aa2f93cc4fe375c9c1d00a154bd1f83002268e0d46896c172fa64b735fb198d0",
+    "sha256_actual": "65fe1b1069c18733622a6746e4c804f803c81ffa7bf314fa471ea14821776a7c",
     "sha256_listed": "ac0c9a2e8fbc8d23901141b0cd9124feb68b97553a0367f9c4a983ce2e34b8eb"
   },
   "sha256sums_file_sha256": "cd753d4dbd176a20b216c57c29e2470179d9c701e2c69ba64927df5db84cb038",

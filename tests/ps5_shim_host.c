@@ -1,9 +1,9 @@
 /*
  * ps5_shim_host.c - host harness for the PS5 entry shims, the staged bring-up and the PS5 import/ABI tables.
  *
- * Built twice by tests/ps5_shim_host.py:
- *   -DPS5_SHIM_M1   only core/target/ps5/entry_ps5.S with PS5_CORE_STAGES=0: the hello shims of milestone M1.
- *   (default)       the staged build (PS5_CORE_STAGES=1): the REAL core/entry (entry.S, blob_header.c, keep.c, vec.c, ctl.c),
+ * Built for firmware-table-aware staged cores:
+ *   PS5_CORE_STAGES=1 validates through INIT; PS5_CORE_STAGES=2 covers BOOT/HALT.
+ *   Both variants compile the real core/entry (entry.S, blob_header.c, keep.c, vec.c, ctl.c),
  *                   the real vec_build.c, the real log ring (host_log.c, host_str.c), ps5_stage.c, ps5_tables.c and the shims,
  *                   over a fake kernel: td -> proc -> sysentvec -> table as plain structs, filled with the 10.60 offsets.
  * The rest of the core (BOOT, host layer, processes) is replaced by stubs that fail the test if they run.
@@ -25,62 +25,25 @@ int ps5_dispatch(const struct ps5_module_ctx *ctx, unsigned op, void *td, const 
 
 #define TD_BYTES 0x800
 
-#ifdef PS5_SHIM_M1
-/* ------------------------------------------------------------------------------------------ M1 */
-static unsigned char td[TD_BYTES];
-
-static void fill_td(void)
-{
-    memset(td, 0xA5, sizeof(td));
-}
-
-static void expect_only_retval0(unsigned long long value)
-{
-    unsigned i;
-
-    CHECK_EQ(*(unsigned long long *)(td + PS5_TD_RETVAL0), value);
-    for (i = 0; i < sizeof(td); i++)
-        if ((i < PS5_TD_RETVAL0 || i >= PS5_TD_RETVAL0 + 8) && td[i] != 0xA5) {
-            CHECK(0 && "dispatch stored outside td_retval[0]");
-            return;
-        }
-}
-
-int main(void)
-{
-    unsigned long long uap_garbage[6] = { 2, 0x1111, 0x2222, 0x3333, 0x4444, PS5_ARG_MAGIC };
-
-    /* init is the loader's proven stub: xor eax,eax; ret - it must not even read its arguments. */
-    CHECK_EQ(ps5_init(NULL, 0, 0), 0);
-    CHECK_EQ(ps5_init((const void *)1, 0, 0), 0);
-
-    fill_td();
-    CHECK_EQ(ps5_dispatch(NULL, PS5_OP_HELLO, td, NULL), 0);            /* uap and ctx are never read */
-    expect_only_retval0(PS5_HELLO_RESULT);
-    CHECK_EQ(PS5_HELLO_RESULT, 0x0301060a11ull);
-    fill_td();
-    CHECK_EQ(ps5_dispatch(NULL, PS5_OP_HELLO, td, uap_garbage), 0);     /* even the core-mode magic is ignored: no C stage in M1 */
-    expect_only_retval0(PS5_HELLO_RESULT);
-    fill_td();
-    CHECK_EQ(ps5_dispatch(NULL, PS5_OP_FINI, td, NULL), 0);
-    expect_only_retval0(PS5_FINI_RESULT);
-    CHECK_EQ(PS5_FINI_RESULT, 0x0301060a1full);
-    for (unsigned op = 0; op < 8; op++) {
-        if (op == PS5_OP_HELLO || op == PS5_OP_FINI)
-            continue;
-        fill_td();
-        CHECK_EQ(ps5_dispatch(NULL, op, td, NULL), 22);
-        CHECK_EQ(*(unsigned long long *)(td + PS5_TD_RETVAL0), 0xA5A5A5A5A5A5A5A5ull);   /* EINVAL path stores nothing */
-    }
-    printf("ps5_shim_host M1: %d checks, %d failures\n", checks, failures);
-    return failures != 0;
-}
-#else
-/* ------------------------------------------------------------------------------------ staged */
 #include "lkl_keep.h"
 #include "lkl_host.h"
 #include "ps5_tables.h"
-#include "ps5_bound_table.h"
+#include "ps5_fw_golden.h"
+
+#define PS5_TD_RETVAL0 ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_RETVAL)
+#define PS5_TD_RETVAL1 (PS5_TD_RETVAL0 + sizeof(unsigned long long))
+#define PS5_TD_PROC ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PROC)
+#define PS5_PROC_SYSENT ps5_fw(PS5_FW_KABI_OFFSET_PROC_P_SYSENT)
+#define PS5_SV_FETCH ps5_fw(PS5_FW_KABI_OFFSET_SYSENTVEC_SV_FETCH_SYSCALL_ARGS)
+#define PS5_TEXT_FETCH_RAW ps5_fw(PS5_FW_PS5_FUNC_FETCH_SYSCALL_ARGS)
+#define PS5_TEXT_FETCH_THUNK ps5_fw(PS5_FW_PS5_FUNC_FETCH_SYSCALL_ARGS_THUNK)
+#define PS5_RAW_DMEM_UNITS ps5_fw(PS5_FW_PS5_DATA_DMEM_UNITS)
+#define PS5_RAW_DMEM_AVAILABLE ps5_fw(PS5_FW_PS5_FUNC_DMEM_AVAILABLE)
+#define PS5_RAW_DMAP_PML4_IDX ps5_fw(PS5_FW_PS5_DATA_DMAP_PML4_IDX)
+#define PS5_RAW_DMAP_PDP_IDX ps5_fw(PS5_FW_PS5_DATA_DMAP_PDP_IDX)
+#define PS5_DMEM_UNIT_STRIDE ps5_fw(PS5_FW_PS5_CONST_DMEM_UNIT_STRIDE)
+#define PS5_DMEM_NUNITS ps5_fw(PS5_FW_PS5_CONST_DMEM_NUNITS)
+
 
 typedef lkl_u16 u16;
 typedef lkl_u64 u64;
@@ -237,6 +200,8 @@ static void fakes_reset(void)
 #define NSYSCALL   734
 #define SYSENT     48
 static unsigned char td[TD_BYTES], proc[0xc00], vec[0x120], table[NSYSCALL * SYSENT];
+static unsigned char scratch[0x1a000] __attribute__((aligned(4096)));
+
 static struct ps5_module_ctx ctx;
 static unsigned long long uap[8];
 
@@ -275,11 +240,13 @@ static void kernel_reset(void)
     ctx.generation = PS5_GENERATION;
     ctx.module_base = (unsigned long long)(unsigned long)&lkl_blob_header;
     ctx.image_size = 64ull << 20;
+    ctx.scratch_base = (unsigned long long)(unsigned long)scratch;
+    ctx.scratch_size = sizeof(scratch);
     ctx.allowed_operations = 1ull << PS5_OP_HELLO;
     uap[PS5_UAP_OP] = PS5_OP_HELLO;
     uap[PS5_UAP_TEXT] = TEXT_BASE;
     uap[PS5_UAP_STAGE] = 0;
-    uap[PS5_UAP_DATA] = DATA_BASE;
+    uap[PS5_UAP_FWTABLE] = (unsigned long long)(unsigned long)ps5_fw_golden_table();
     uap[PS5_UAP_PID] = 4242;
     uap[PS5_UAP_MAGIC] = PS5_ARG_MAGIC;
 }
@@ -316,10 +283,10 @@ static void test_args_stage(void)
 {
     core_reset();
     kernel_reset();
-    /* a loader that is not in core mode leaves r9 unspecified: no magic -> the plain hello, retval1 untouched */
+    /* The pre-table loader has no validated retval offset: reject without storing. */
     uap[PS5_UAP_MAGIC] = 0x1234;
-    CHECK_EQ(ps5_dispatch(&ctx, PS5_OP_HELLO, td, uap), 0);
-    CHECK_EQ(retval0(), PS5_HELLO_RESULT);
+    CHECK_EQ(ps5_dispatch(&ctx, PS5_OP_HELLO, td, uap), 22);
+    CHECK_EQ(retval0(), 0xA5A5A5A5A5A5A5A5ull);
     CHECK_EQ(retval1(), 0xA5A5A5A5A5A5A5A5ull);
     CHECK_EQ(lkl_keep.reloc_state, 2);                  /* nothing else changed */
     CHECK_EQ(lkl_keep.state, LKL_STATE_NONE);
@@ -336,7 +303,7 @@ static void test_args_stage(void)
     kernel_reset(); uap[PS5_UAP_STAGE] = 7;
     CHECK_EQ(ps5_dispatch(&ctx, PS5_OP_HELLO, td, uap), 0);
     CHECK_EQ(retval1(), ST(0, 7, PS5_E_STAGE));
-    kernel_reset(); ctx.abi_version = 2;
+    kernel_reset(); ctx.abi_version = PS5_CTX_ABI - 1;
     CHECK_EQ(run_stage(0), ST(0, 0, PS5_E_CTX));
     kernel_reset(); ctx.size = 39;
     CHECK_EQ(run_stage(0), ST(0, 0, PS5_E_CTX));
@@ -348,8 +315,19 @@ static void test_args_stage(void)
     CHECK_EQ(run_stage(0), ST(0, 0, PS5_E_BASES));
     kernel_reset(); uap[PS5_UAP_TEXT] = TEXT_BASE + 0x800;                 /* not page aligned */
     CHECK_EQ(run_stage(0), ST(0, 0, PS5_E_BASES));
-    kernel_reset(); uap[PS5_UAP_DATA] = TEXT_BASE;                         /* data must lie above text */
-    CHECK_EQ(run_stage(0), ST(0, 0, PS5_E_BASES));
+    kernel_reset(); uap[PS5_UAP_FWTABLE] = 0;
+    CHECK_EQ(ps5_dispatch(&ctx, PS5_OP_HELLO, td, uap), PS5_E_FWTABLE);
+    CHECK_EQ(retval1(), 0xA5A5A5A5A5A5A5A5ull);
+    {
+        unsigned char corrupted[PS5_FW_TABLE_MAX];
+        kernel_reset();
+        memcpy(corrupted, ps5_fw_golden_table(), (size_t)ps5_fw_golden_size());
+        corrupted[16] ^= 1; /* ID-set digest must match this core's generated header. */
+        uap[PS5_UAP_FWTABLE] = (unsigned long long)(unsigned long)corrupted;
+        CHECK_EQ(ps5_dispatch(&ctx, PS5_OP_HELLO, td, uap), PS5_E_FWTABLE);
+        CHECK_EQ(retval1(), 0xA5A5A5A5A5A5A5A5ull);
+        CHECK_EQ(lkl_core_imports.magic, 0);
+    }
     kernel_reset(); *(unsigned long long *)(td + PS5_TD_PROC) = 0;
     CHECK_EQ(run_stage(0), ST(0, 0, PS5_E_TD));
     kernel_reset(); *(unsigned long long *)(proc + PS5_PROC_SYSENT) = 0;
@@ -413,7 +391,7 @@ static void test_tables(void)
     struct ps5_table_stats st;
     const char *names[200];
     unsigned n, one_to_one_raw = 0, required = 0;
-    volatile int *stathz = (void *)(TEXT_BASE + PS5_BOUND_STATHZ);
+    volatile int *stathz = (void *)(TEXT_BASE + ps5_fw(PS5_FW_SYMBOL_STATHZ));
 
     core_reset();
     {   /* the i386 entries ps5_ad_gdt / ps5_ad_ldt bind only over their prologue bytes (docs/ps5_ad/gdt.md, ldt.md), and max_ldt_segment (data 0x1aa2018) which k_LDT_MAX reads */
@@ -443,26 +421,49 @@ static void test_tables(void)
     CHECK_EQ(imp.magic, LKL_KIMPORTS_MAGIC);
     CHECK_EQ(abi.magic, LKL_KABI_MAGIC);
     CHECK_EQ(abi.k_UTICK_NS, 1000000);
-    /* every survey one_to_one import without an adapter flag is exactly base + raw */
-#define X(f, sp, off, verdict, adapter) \
-    if ((verdict) == 1 && !(adapter) && imp.f && P(imp.f) < TEXT_BASE + 0x10000000ull && P(imp.f) >= TEXT_BASE) { expect_raw(#f, P(imp.f), #sp[0], off); one_to_one_raw++; }
-    PS5_BOUND_KIMPORTS(X)
+    /* Check every registry-backed raw import against the golden table. */
+    {
+        static const struct { const char *name; enum ps5_fw_id id; } ids[] = {
+#define X(id, name) { name, id },
+            PS5_FW_ID_NAMES(X)
 #undef X
-    printf("info: %u one_to_one raw imports checked\n", one_to_one_raw);
+        };
+        const struct { const char *name; unsigned long long value; } imports[] = {
+#define X(f) { #f, P(imp.f) },
+            LKL_KIMPORTS_REQUIRED(X)
+            LKL_KIMPORTS_OPTIONAL(X)
+#undef X
+        };
+        unsigned a, b;
+        for (a = 0; a < sizeof(imports) / sizeof(imports[0]); a++) {
+            if (!imports[a].value || imports[a].value < TEXT_BASE ||
+                imports[a].value >= TEXT_BASE + 0x10000000ull)
+                continue;
+            for (b = 0; b < sizeof(ids) / sizeof(ids[0]); b++) {
+                if (strncmp(ids[b].name, "kimports.", 9) ||
+                    strcmp(ids[b].name + 9, imports[a].name))
+                    continue;
+                expect_raw(imports[a].name, imports[a].value, 'T', ps5_fw(ids[b].id));
+                one_to_one_raw++;
+                break;
+            }
+        }
+    }
+    printf("info: %u golden raw imports checked\n", one_to_one_raw);
     CHECK(one_to_one_raw > 50);
     /* the reviewed present_different entries are raw too; they are listed with reasons in ps5_tables.c */
-    expect_raw("copyin", P(imp.copyin), 'T', 0x28e4d0);
-    expect_raw("_sleep", P(imp._sleep), 'T', 0xc020d0);
-    expect_raw("mtx_lock_flags_", P(imp.mtx_lock_flags_), 'T', 0x4eec40);
-    expect_raw("hz", P(imp.hz), 'D', 0x37a4030);
-    expect_raw("ticks", P(imp.ticks), 'D', 0x3c4b1b8);
-    expect_raw("mp_ncpus", P(imp.mp_ncpus), 'D', 0x3b73d1c);
-    expect_raw("kernel_arena", P(imp.kernel_arena), 'D', 0x1ac2b60);
-    expect_raw("m_lkl(M_TEMP)", P(imp.m_lkl), 'D', 0x2ad5670);
+    expect_raw("copyin", P(imp.copyin), 'T', ps5_fw(PS5_FW_KIMPORTS_COPYIN));
+    expect_raw("_sleep", P(imp._sleep), 'T', ps5_fw(PS5_FW_KIMPORTS__SLEEP));
+    expect_raw("mtx_lock_flags_", P(imp.mtx_lock_flags_), 'T', ps5_fw(PS5_FW_KIMPORTS_MTX_LOCK_FLAGS_));
+    expect_raw("hz", P(imp.hz), 'D', ps5_fw(PS5_FW_KIMPORTS_HZ));
+    expect_raw("ticks", P(imp.ticks), 'D', ps5_fw(PS5_FW_KIMPORTS_TICKS));
+    expect_raw("mp_ncpus", P(imp.mp_ncpus), 'D', ps5_fw(PS5_FW_KIMPORTS_MP_NCPUS));
+    expect_raw("kernel_arena", P(imp.kernel_arena), 'D', ps5_fw(PS5_FW_KIMPORTS_KERNEL_ARENA));
+    expect_raw("m_lkl(M_TEMP)", P(imp.m_lkl), 'D', ps5_fw(PS5_FW_PS5_DATA_M_TEMP));
     /* adapters and refusals live in the blob, far below the fake kernel bases; the survey's one_to_one pmap_qenter/qremove are NOT raw: they count 16 KiB groups */
     CHECK(P(imp.pmap_qenter) < TEXT_BASE && P(imp.pmap_qremove) < TEXT_BASE && P(imp.page_block_alloc) < TEXT_BASE &&
           P(imp.page_block_free) < TEXT_BASE && P(imp.pause_sbt) < TEXT_BASE && P(imp.thread_unwind_safe) != 0 && P(imp.thread_unwind_safe) < TEXT_BASE);
-    expect_raw("PHYS_TO_VM_PAGE", P(imp.PHYS_TO_VM_PAGE), 'T', 0x6346a0);
+    expect_raw("PHYS_TO_VM_PAGE", P(imp.PHYS_TO_VM_PAGE), 'T', ps5_fw(PS5_FW_KIMPORTS_PHYS_TO_VM_PAGE));
     CHECK(P(imp.pmap_qenter) != TEXT_BASE + 0x8e3da0 && P(imp.pmap_qremove) != TEXT_BASE + 0x8e3ed0);
     CHECK(P(imp.kmem_malloc) && P(imp.kmem_malloc) < TEXT_BASE);
     CHECK(P(imp.free_soname) && P(imp.free_soname) < TEXT_BASE);
@@ -548,7 +549,7 @@ static void test_bind_and_init(void)
     CHECK_EQ(lkl_keep.state, LKL_STATE_NONE);          /* BIND validates, it does not INIT */
     CHECK_EQ(lkl_keep.init_state, 0);
     read_ring();
-    CHECK(strstr(ring, "ps5: stage 1/" MAXS_STR " text=10000000 data=20000000"));
+    CHECK(strstr(ring, "ps5: stage 1/" MAXS_STR " text=10000000 base="));
     CHECK(strstr(ring, "ps5: tables raw="));
     CHECK(!strstr(ring, "UNADAPTED import"));           /* nothing called an import */
 
@@ -673,6 +674,25 @@ static void test_fini(void)
     CHECK_EQ(ps5_sealed, 1);
     CHECK_EQ(lkl_keep.state, LKL_STATE_NONE);
     CHECK_EQ(lkl_keep.reloc_state, 0);                  /* the core was never entered, never relocated */
+    /* FINI without a bound accessor still validates the loader's table before writing td_retval. */
+    core_reset();
+    kernel_reset();
+    uap[PS5_UAP_OP] = PS5_OP_FINI;
+    lkl_keep.reloc_state = 0;
+    uap[PS5_UAP_FWTABLE] = 0;
+    CHECK_EQ(ps5_dispatch(&ctx, PS5_OP_FINI, td, uap), PS5_E_FWTABLE);
+    CHECK_EQ(retval0(), 0xA5A5A5A5A5A5A5A5ull);
+    CHECK_EQ(ps5_sealed, 0);
+    {
+        unsigned char corrupted[PS5_FW_TABLE_MAX];
+        memcpy(corrupted, ps5_fw_golden_table(), (size_t)ps5_fw_golden_size());
+        corrupted[16] ^= 1;
+        uap[PS5_UAP_FWTABLE] = (unsigned long long)(unsigned long)corrupted;
+        CHECK_EQ(ps5_dispatch(&ctx, PS5_OP_FINI, td, uap), PS5_E_FWTABLE);
+        CHECK_EQ(retval0(), 0xA5A5A5A5A5A5A5A5ull);
+        CHECK_EQ(ps5_sealed, 0);
+    }
+    uap[PS5_UAP_FWTABLE] = (unsigned long long)(unsigned long)ps5_fw_golden_table();
     /* a bad td or uap[0] is a contract error, not a success */
     ps5_sealed = 0;
     CHECK_EQ(ps5_dispatch(&ctx, PS5_OP_FINI, NULL, uap), 22);
@@ -1891,7 +1911,11 @@ static void test_ladder_stage(void)
 
 int main(void)
 {
-    void *clock_page = (void *)(TEXT_BASE + (PS5_BOUND_STATHZ & ~0xfffull));
+    if (ps5_fw_bind_golden()) {
+        fprintf(stderr, "golden firmware table binding failed\n");
+        return 1;
+    }
+    void *clock_page = (void *)(TEXT_BASE + (ps5_fw(PS5_FW_SYMBOL_STATHZ) & ~0xfffull));
 
     if (mmap(clock_page, 0x1000, PROT_READ | PROT_WRITE,
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) == MAP_FAILED) {
@@ -1918,4 +1942,3 @@ int main(void)
     printf("ps5_shim_host staged: %d checks, %d failures\n", checks, failures);
     return failures != 0;
 }
-#endif

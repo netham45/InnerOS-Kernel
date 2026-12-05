@@ -16,19 +16,6 @@
 #include "ps5_abi.h"
 #include "lkl_kimports.h"
 
-/* Raw 10.60 entries (docs/ps5_ad/signal.md). */
-#define PS5_RAW_TDSIGNAL     0x5877a0ull   /* void tdsignal(td, sig): stack ksiginfo {signo, code = SI_KERNEL 0x10006} -> producer 0x586af0([td+8], td, sig, &ksi) */
-#define PS5_RAW_SIGACTION    0x583680ull   /* int sigaction(td, uap): uap = { int sig @0; user act* @8; user oact* @0x10 }; returns errno */
-
-#define PS5_SIG_NSIG         128u          /* signals 1..128: the producer and the sigaction body both reject sig-1 >= 0x80 (0x586b0b-0x586b1d, 0x583700-0x583707) */
-#define PS5_SIG_ACTSIZE      0x20u         /* sizeof(struct sigaction): copyin/copyout length (0x5836e3, 0x583b47); handler @0, flags @8, mask @0xc (16 bytes) */
-#define PS5_SIG_SCRATCH_USE  0x40u         /* bytes of the scratch page used: action in at +0, old action out at +0x20 */
-#define PS5_SIG_OFF_ACT      0u
-#define PS5_SIG_OFF_OLD      0x20u
-#define PS5_SIG_USER_LIMIT   0x800000000000ull  /* copyin/copyout reject a user range whose end exceeds this (0x28e51e-0x28e52b, 0x28e448-0x28e455) */
-#define PS5_SIG_PAGE         16384u        /* the scratch mapping is one 16 KiB page (PS5 granule): the used bytes must not leave it */
-#define PS5_PROC_LOCK_WORD   0x148u        /* proc + 0x148: p_mtx 0x130 + mtx_lock 0x18; what the Sony entries lock (0x58374c-0x58375a) */
-#define PS5_MTX_FLAGMASK     7ull          /* low three bits of a lock word are flags, the rest is the owner (0x4eed92-0x4eed99, unowned == 4 at 0x4eec70) */
 
 struct ps5_sig_uap {                       /* sigaction_args: amd64 syscall argument record, one register-sized slot per argument */
     ps5_u32 sig;
