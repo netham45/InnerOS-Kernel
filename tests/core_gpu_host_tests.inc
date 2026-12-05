@@ -1702,6 +1702,40 @@ static void test_long_wait(void)
     check_baseline("long-wait-handshake");
 }
 
+static void test_fixed_wait_checkpoints(void)
+{
+    struct gcfg gc = GC_DEFAULT;
+    u8 stream[16] = {0};
+
+    srv_reset();
+    gc.long_ms = 120000;
+    CHECK(gpu_up(&gc) == 0);
+    CHECK(c_ctx_create(1, 4) == VR_OK && c_ctx_create(2, 4) == VR_OK);
+
+    srv_misbehave(MB_DELAY, 23, 1);
+    struct vreq slow = c_submit_post(1, 0, VF_FENCE | VF_RING, 41, stream, 16, 16, 1);
+    CHECK(srv_wait_count(1, 23, 1, 200));  /* SYNC_WAIT is pending before advancing. */
+    /* The next reactor turn skips the 1s, 5s and 35s diagnostic checkpoints
+     * without reaching the actual 120s transport deadline. */
+    __atomic_store_n(&gpu_test_clock_offset_s, 50, __ATOMIC_RELAXED);
+    CHECK(c_submit(2, 0, 0, stream, sizeof(stream)) == VR_OK);
+    CHECK(vg_wait(&slow, NULL, 0) != 0 && gs().io_timeouts == 0 && gs().ctx_lost == 0);
+    srv_signal(1, 1, 1);
+    CHECK(vg_wait(&slow, NULL, 800) == 0 && expect_fence(&slow, VR_OK, 41, 1, 0));
+
+    srv_misbehave(MB_HANG, 23, 1);
+    struct vreq stuck = c_submit_post(1, 0, VF_FENCE | VF_RING, 42, stream, 16, 16, 1);
+    CHECK(srv_wait_count(1, 23, 2, 200));
+    __atomic_store_n(&gpu_test_clock_offset_s, 171, __ATOMIC_RELAXED);
+    CHECK(c_submit(2, 0, 0, stream, sizeof(stream)) == VR_OK);
+    CHECK(vg_wait(&stuck, NULL, 500) == 0 && expect_fence(&stuck, VR_UNSPEC, 42, 1, 0));
+    CHECK(gs().io_timeouts == 1 && gs().ctx_lost == 1 && gs().ctx_live == 1);
+    CHECK(c_ctx_destroy(1) == VR_OK && c_ctx_destroy(2) == VR_OK);
+    gpu_down();
+    __atomic_store_n(&gpu_test_clock_offset_s, 0, __ATOMIC_RELAXED);
+    check_baseline("fixed-wait-checkpoints");
+}
+
 /* CONTEXT_INIT and SUBMIT_CMD2 have no reply: the server dying there is noticed by the socket watch */
 static void test_silent_loss(void)
 {

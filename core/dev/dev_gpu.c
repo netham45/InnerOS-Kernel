@@ -2484,10 +2484,14 @@ vs_deadline_scan(struct gpu_dev *g)
 
         if (c->state != GC_LIVE || c->retire.job != NULL || !vt_fixed_active(&c->c))
             continue;
-        deadline = vt_fixed_next_check(g, &c->c);
-        if (now >= deadline)
+        /* A trace checkpoint only wakes the reactor to emit diagnostics.
+         * It is not the wire deadline, even if this worker woke late. */
+        if (now >= c->c.fixed.deadline_ms) {
             vs_status_fail(g, c, "event/fixed-timeout", GB_ETIMEDOUT);
-        else if (g->vs_deadline_ms == 0 || deadline < g->vs_deadline_ms)
+            continue;
+        }
+        deadline = vt_fixed_next_check(g, &c->c);
+        if (g->vs_deadline_ms == 0 || deadline < g->vs_deadline_ms)
             g->vs_deadline_ms = deadline;
     }
 }

@@ -162,8 +162,9 @@ static u64 vt_stall_delay(u32 stage)
     return stage == 0 ? 1000u : 5000u + (u64)(stage - 1) * 30000u;
 }
 
-/* A receive that waited >= 1 s, 5 s and every 30 s: one ring line with what the core sent on this connection.  The server's close line carries `commands=` / `recv_bytes=` of the same socket: bytes the core
- * wrote that the server never read (or a server that stopped reading) show as tx_bytes above its recv_bytes.  Bounded to 64 lines per boot. */
+/* Report at 1 s, 5 s and every 30 s thereafter, skipping missed checkpoints
+ * if the caller woke late. Byte totals can be matched to the server's close
+ * record. Bounded to 64 lines per boot. */
 static void
 vt_stall_note(struct gpu_dev *g, struct vt_conn *c, u64 start_ms, u32 *stage)
 {
@@ -173,7 +174,7 @@ vt_stall_note(struct gpu_dev *g, struct vt_conn *c, u64 start_ms, u32 *stage)
 
     if (waited < vt_stall_delay(*stage))
         return;
-    (*stage)++;
+    *stage = waited < 5000u ? 1 : 2 + (u32)((waited - 5000u) / 30000u);
     if (vt_stall_lines >= 64u)
         return;
     vt_stall_lines++;
