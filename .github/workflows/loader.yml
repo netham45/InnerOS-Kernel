@@ -2,6 +2,11 @@ name: InnerOS module loader
 
 on:
   workflow_call:
+    inputs:
+      kernel_ref:
+        description: Exact kernel source commit for the artifact-only build
+        type: string
+        required: false
     secrets:
       INNEROS_MODULE_LOADER_TOKEN:
         description: Optional read-only token if the module-loader repository is private
@@ -22,6 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          ref: ${{ inputs.kernel_ref || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/loader-source
         id: loader-source
