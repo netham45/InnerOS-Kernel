@@ -110,9 +110,12 @@ def load_inputs(args):
         raise Refused(f'ELF {elf_path} sha256 {elf_sha} differs from its build receipt {receipt["elf_sha256"]}')
     view = {}
     if blob is not None:
-        code, view = loader_blob.validate(blob)
+        table_loader = any(p.get('name') == 'standalone-9b-fw-table.patch'
+                           for p in receipt.get('patches', []))
+        code, view = loader_blob.validate(blob, require_table=table_loader)
         if code:
-            raise Refused(f'blob fails the loader validator port: {loader_blob.NAMES.get(code, code)}')
+            detail = ' (requires a blob built for the verified table ID set)' if table_loader and code == loader_blob.CAP_ERROR else ''
+            raise Refused(f'blob fails the loader validator port: {loader_blob.NAMES.get(code, code)}{detail}')
     for key in ('source_state', 'knobs', 'patches', 'toolchain'):
         if key not in receipt:
             raise Refused(f'build receipt lacks {key}: the ELF is not built from a recorded source state')

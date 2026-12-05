@@ -1,0 +1,1334 @@
+{
+  "schema": 1,
+  "family": "vm_pmap",
+  "helpers": [],
+  "recipes": [
+    {
+      "id": "kimports.PHYS_TO_VM_PAGE",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 48 8d 0d [rel32:target7] 48 8d 35 [rel32:target11] 31 d2 eb [rel8:target15] 66 2e 0f 1f 84 00 00 00 00 00 48 ff c2",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "5d c3 31 c0"
+        }
+      ],
+      "why": "Walks page domains with 0x8c0-byte records, checking the domain validity field at +0x8b4 before translating the physical address to vm_page. The masked instruction sequence includes interior field/branch/call instructions, not just a prologue."
+    },
+    {
+      "id": "kimports.kmem_free",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 57 41 56 41 54 53 49 89 ff 48 89 f7 48 89 d3 49 89 f6 e8 [rel32:target24] 48 89 c7",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "48 89 f7 48 89 d3 49 89 f6 e8 [rel32:target10]"
+        }
+      ],
+      "why": "Releases a kernel-arena allocation, moving its size/address operands before the freeing call and restoring the caller state. The masked instruction sequence includes interior field/branch/call instructions, not just a prologue."
+    },
+    {
+      "id": "kimports.kmem_malloc",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 83 ec 78 48 8d 1d [rel32:target20] 44 89 4d b8",
+          "take": "start"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "text"
+              },
+              "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 83 ec 78 4c 8d 2d [rel32:target20] 44 89 4d b8",
+              "take": "start"
+            }
+          ],
+          "added_for": "13.60",
+          "why": "10.60/13.60 masked-instruction diff shows recompilation of this entry; 10 decoded 13.60 instructions through the distinguishing interior identify the corresponding kimports.kmem_malloc function, cross-checked against neighboring VM routines and the original argument/field flow."
+        }
+      ],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "48 89 85 78 ff ff ff e8 [rel32:target8] 85 c0 74 [rel8:target12]"
+        }
+      ],
+      "why": "Allocates kernel virtual memory, distinguishing the kmem flag/size flow and page-rounding branches from similarly shaped allocation wrappers. The masked instruction sequence includes interior field/branch/call instructions, not just a prologue."
+    },
+    {
+      "id": "kimports.kva_alloc",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 53 48 83 ec 18 48 8d 1d [rel32:target12] 48 8d b7 ff 3f 00 00 48 8d 4d e8 ba 01 20 00 00",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "48 89 c6 48 8b 39 5d"
+        }
+      ],
+      "why": "Obtains kernel virtual address space through a RIP-relative reference to kernel_arena and the arena allocation call. The masked instruction sequence includes interior field/branch/call instructions, not just a prologue."
+    },
+    {
+      "id": "kimports.kva_free",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 48 8d 0d [rel32:target7] 48 89 f8 48 8d 96 ff 3f 00 00 48 81 e2 00 c0 ff ff 48 89 c6 48 8b 39",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "Releases the kernel-arena address range, loading the same RIP-relative arena object before its freeing call. The masked instruction sequence includes interior field/branch/call instructions, not just a prologue."
+    },
+    {
+      "id": "kimports.pmap_enter",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 83 ec 78 48 8d 1d [rel32:target20] 48 89 7d b8",
+          "take": "start"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "text"
+              },
+              "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 83 ec 78 48 8d 1d [rel32:target20] 48 89 7d c0",
+              "take": "start"
+            }
+          ],
+          "added_for": "13.60",
+          "why": "10.60/13.60 masked-instruction diff shows recompilation of this entry; 10 decoded 13.60 instructions through the distinguishing interior identify the corresponding kimports.pmap_enter function, cross-checked against neighboring VM routines and the original argument/field flow."
+        }
+      ],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "e8 [rel32:target1] 48 89 df e8 [rel32:target6]"
+        }
+      ],
+      "why": "Installs a physical page in a pmap; its page metadata [+0x6b], protection flag test 0x3c7, and physical mapping branch distinguish this entry. The masked instruction sequence includes interior field/branch/call instructions, not just a prologue."
+    },
+    {
+      "id": "kimports.pmap_protect",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 81 ec 98 00 00 00 48 8d 1d [rel32:target23] 41 89 cd 49 89 d4 49 89 f6",
+          "take": "start"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "text"
+              },
+              "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 81 ec 98 00 00 00 48 8d 1d [rel32:target23] 41 89 cd",
+              "take": "start"
+            }
+          ],
+          "added_for": "13.60",
+          "why": "10.60/13.60 masked-instruction diff shows recompilation of this entry; 10 decoded 13.60 instructions through the distinguishing interior identify the corresponding kimports.pmap_protect function, cross-checked against neighboring VM routines and the original argument/field flow."
+        }
+      ],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "31 d2 31 c9 48 89 bd 50 ff ff ff"
+        }
+      ],
+      "why": "Updates pmap permission bits; the DMAP-index references and address-range checks identify the protection walker, not the generic pmap entry prefix. The masked instruction sequence includes interior field/branch/call instructions, not just a prologue."
+    },
+    {
+      "id": "kimports.pmap_qenter",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 83 ec 18 8b 05 [rel32:target19] 48 89 f9",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "31 d2 41 8b 74 24 4c e8 [rel32:target8]"
+        }
+      ],
+      "why": "Maps a contiguous page array in the kernel pmap, reading the page-table slot index and mapping flags in the loop. The masked instruction sequence includes interior field/branch/call instructions, not just a prologue."
+    },
+    {
+      "id": "kimports.pmap_qremove",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "48 89 f8 48 89 fa 85 f6 7e [rel8:target9] 55 48 89 e5 8b 0d [rel32:target16] ff c6",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "48 8d 3d [rel32:target3] 48 89 c6 e9 [rel32:target8]"
+        }
+      ],
+      "why": "Unmaps a kernel pmap page range, loading the page-table slot index before walking the range. The masked instruction sequence includes interior field/branch/call instructions, not just a prologue."
+    },
+    {
+      "id": "kimports.pmap_remove",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 83 ec 48 48 8d 05 [rel32:target20] 48 89 d3",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "48 8d 0d [rel32:target3] 48 85 c0 48 0f 45 c8"
+        }
+      ],
+      "why": "Removes physical mappings across a virtual range; its adjoining DMAP PML4 and PDP index reads distinguish the removal walker. The masked instruction sequence includes interior field/branch/call instructions, not just a prologue."
+    },
+    {
+      "id": "kimports.vm_map_insert",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 0f b7 45 10 44 8b 55 18 48 83 ec 08 6a 00 6a 00 6a 00",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "48 83 c4 40 5d c3"
+        }
+      ],
+      "why": "The insertion wrapper reads its protection and flag arguments from stack slots and marshals them for the VM map entry insertion call. The masked instruction sequence includes interior field/branch/call instructions, not just a prologue."
+    },
+    {
+      "id": "kimports.vm_map_lock_",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 53 50 0f b6 87 44 02 00 00 89 d1 48 89 f2 48 89 fb a8 10 75 [rel8:target24] a8 08",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "5b 5d c3"
+        }
+      ],
+      "why": "The lock path examines vm_map +0x244 flags and enters the appropriate map lock, with the exclusive-lock conditional flow. The masked instruction sequence includes interior field/branch/call instructions, not just a prologue."
+    },
+    {
+      "id": "kimports.vm_map_remove",
+      "deps": [
+        "kimports.vmspace_free"
+      ],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "kimports.vmspace_free",
+            "len": 256
+          },
+          "bytes": "48 8b 73 20 48 8b 53 28 48 89 df e8 [rel32:target12]",
+          "take": "target12"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "48 89 fb a8 10 75 [rel8:target6] a8 08"
+        }
+      ],
+      "why": "vmspace_free reads its vm_map minimum and maximum at +0x20/+0x28, then passes that map and range directly to vm_map_remove; the captured uniquely matched call target identifies the callee by its argument semantics, not call position."
+    },
+    {
+      "id": "kimports.vm_map_unlock_",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 53 50 0f b6 87 44 02 00 00 89 d1 48 89 f2 48 89 fb a8 10 75 [rel8:target24] a8 20",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "48 89 df 48 83 c4 08 5b"
+        }
+      ],
+      "why": "The unlock path examines vm_map +0x244 flags and invokes the matching unlock operation, including its separate 0x20 flag branch. The masked instruction sequence includes interior field/branch/call instructions, not just a prologue."
+    },
+    {
+      "id": "kimports.vmspace_acquire_ref",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "48 8b 8f 00 02 00 00 48 85 c9 74 [rel8:target11] 55 48 89 e5 8b 81 e0 02 00 00 85 c0 7e [rel8:target25]",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "31 c9 48 89 c8 c3"
+        }
+      ],
+      "why": "Acquires the vmspace reference by conditionally incrementing its refcount with an atomic operation. The masked instruction sequence includes interior field/branch/call instructions, not just a prologue."
+    },
+    {
+      "id": "kimports.vmspace_exec",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 83 ec 28 4c 8d 35 [rel32:target20] 49 89 d4",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "4c 89 63 28 c6 83 ca 01 00 00 00 48 c7 83 d0 01 00 00 00 00 00 00"
+        }
+      ],
+      "why": "Constructs and installs a replacement address space for exec, including the VM map setup and vmspace transfer flow. The masked instruction sequence includes interior field/branch/call instructions, not just a prologue."
+    },
+    {
+      "id": "kimports.vmspace_free",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 53 50 83 bf e0 02 00 00 00 0f 84 [rel32:target15] 48 89 fb b8 ff ff ff ff",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "31 d2 48 8b 3d [rel32:target5] 48 83 c4 08"
+        }
+      ],
+      "why": "Decrements a vmspace reference and, on the last reference, calls vm_map_remove with its +0x20/+0x28 address limits. The masked instruction sequence includes interior field/branch/call instructions, not just a prologue."
+    },
+    {
+      "id": "ps5.func.all_core_instruction",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 65 48 8b 04 25 00 00 00 00 f0 83 80 a8 05 00 00 01 e8 [rel32:target22] 0f 09 e8 [rel32:target26] e8 [rel32:target28]",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "e9 [rel32:target1] 5d c3"
+        }
+      ],
+      "why": "The all-core instruction synchronization routine surrounds wbinvd with cross-core rendezvous calls and critical-section accounting. The masked instruction sequence includes interior field/branch/call instructions, not just a prologue."
+    },
+    {
+      "id": "ps5.func.page_zero",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 8b 05 [rel32:target6] 8b 0d [rel32:target9] 48 ba 00 00 00 00 00 80 ff ff 48 c1 e0 27 48 c1 e1 1e 48 09 c1",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "48 89 d7 5d e9 [rel32:target5]"
+        }
+      ],
+      "why": "Computes the DMAP address from the two index words and a vm_page physical field at +0x30, then tail-calls the zeroing primitive. The masked instruction sequence includes interior field/branch/call instructions, not just a prologue."
+    },
+    {
+      "id": "ps5.func.pmap_invalidate_4k",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 57 41 56 53 50 44 8b 7f 48 65 48 8b 04 25 00 00 00 00 f0 83 80 a8 05 00 00 01 48 89 f3 49 89 fe 41 83 c7 fd e8 [rel32:target42] 41 83 ff fe 73 [rel8:target48] 48 8d 05 [rel32:target52] 49 39 c6 74 [rel8:target57] 65 8b 04 25 34 00 00 00 65 48 8b 0c 25 88 07 00 00 4c 39 f1 74 [rel8:target79] 83 3d [rel32:target82@1] 00 0f 84 [rel32:target86] 89 c1 41 c7 84 ce 80 00 00 00 00 00 00 00 83 3d [rel32:target103@1] 00 75 [rel8:target106] e9 [rel32:target108] f0 49 83 46 70 01 41 0f b6 76 78 49 8b 7e 40 e8 [rel32:target125] e8 [rel32:target127] 65 48 8b 04 25 00 00 00 00 b9 ff ff ff ff f0 0f c1 88 a8 05 00 00 e9 [rel32:target151] 0f 01 3b 4c 8d 35 [rel32:target158] eb [rel8:target160]",
+          "take": "start"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "text"
+              },
+              "bytes": "55 48 89 e5 41 57 41 56 53 50 44 8b 7f 48 65 48 8b 04 25 00 00 00 00 f0 83 80 a8 05 00 00 01 48 89 f3 49 89 fe 41 83 c7 fd e8 [rel32:target42] 41 83 ff fe 73 [rel8:target48] 48 8d 05 [rel32:target52] 49 39 c6 74 [rel8:target57] 65 8b 04 25 34 00 00 00 65 48 8b 0c 25 88 07 00 00 49 39 ce 74 [rel8:target79] 83 3d [rel32:target82@1] 00 0f 84 [rel32:target86] 89 c1 41 c7 84 ce 80 00 00 00 00 00 00 00 83 3d [rel32:target103@1] 00 75 [rel8:target106] e9 [rel32:target108] f0 49 83 46 70 01 41 0f b6 76 78 49 8b 7e 40 e8 [rel32:target125] e8 [rel32:target127] 65 48 8b 04 25 00 00 00 00 b9 ff ff ff ff f0 0f c1 88 a8 05 00 00 e9 [rel32:target151] 0f 01 3b 4c 8d 35 [rel32:target158] eb [rel8:target160]",
+              "take": "start"
+            }
+          ],
+          "added_for": "13.60",
+          "why": "10.60/13.60 masked-instruction diff shows recompilation of this entry; 41 decoded 13.60 instructions through the distinguishing interior identify the corresponding ps5.func.pmap_invalidate_4k function, cross-checked against neighboring VM routines and the original argument/field flow."
+        }
+      ],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "The single-4K TLB invalidator checks the pmap active CPU mask, compares kernel_pmap, and includes its page-specific invalidation path distinguishing its neighboring page invalidator. The masked instruction sequence includes interior field/branch/call instructions, not just a prologue."
+    },
+    {
+      "id": "ps5.func.pmap_invalidate_all",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 57 41 56 53 48 83 ec 18 4c 8d 3d [rel32:target16] 48 89 fb 49 8b 07 48 89 45 e0 44 8b 77 48",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "48 8b 7b 40 e8 [rel32:target5] e8 [rel32:target7]"
+        }
+      ],
+      "why": "The all-core TLB invalidator checks the pmap active CPU mask and kernel_pmap before broad shootdown and rendezvous. The masked instruction sequence includes interior field/branch/call instructions, not just a prologue."
+    },
+    {
+      "id": "ps5.func.pmap_invalidate_pg",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 57 41 56 53 50 44 8b 7f 48 65 48 8b 04 25 00 00 00 00 f0 83 80 a8 05 00 00 01 48 89 f3 49 89 fe 41 83 c7 fd e8 [rel32:target42] 41 83 ff fe 73 [rel8:target48] 48 8d 05 [rel32:target52] 49 39 c6 74 [rel8:target57] 65 8b 04 25 34 00 00 00 65 48 8b 0c 25 88 07 00 00 4c 39 f1 74 [rel8:target79] 83 3d [rel32:target82@1] 00 0f 84 [rel32:target86] 89 c1 41 c7 84 ce 80 00 00 00 00 00 00 00 83 3d [rel32:target103@1] 00 75 [rel8:target106] e9 [rel32:target108] f0 49 83 46 70 01 41 0f b6 76 78 49 8b 7e 40 e8 [rel32:target125] e8 [rel32:target127] 65 48 8b 04 25 00 00 00 00 b9 ff ff ff ff f0 0f c1 88 a8 05 00 00 e9 [rel32:target151] 0f 01 3b 4c 8d 35 [rel32:target158] 0f 01 bb 00 10 00 00",
+          "take": "start"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "text"
+              },
+              "bytes": "55 48 89 e5 41 57 41 56 53 50 44 8b 7f 48 65 48 8b 04 25 00 00 00 00 f0 83 80 a8 05 00 00 01 48 89 f3 49 89 fe 41 83 c7 fd e8 [rel32:target42] 41 83 ff fe 73 [rel8:target48] 48 8d 05 [rel32:target52] 49 39 c6 74 [rel8:target57] 65 8b 04 25 34 00 00 00 65 48 8b 0c 25 88 07 00 00 49 39 ce 74 [rel8:target79] 83 3d [rel32:target82@1] 00 0f 84 [rel32:target86] 89 c1 41 c7 84 ce 80 00 00 00 00 00 00 00 83 3d [rel32:target103@1] 00 75 [rel8:target106] e9 [rel32:target108] f0 49 83 46 70 01 41 0f b6 76 78 49 8b 7e 40 e8 [rel32:target125] e8 [rel32:target127] 65 48 8b 04 25 00 00 00 00 b9 ff ff ff ff f0 0f c1 88 a8 05 00 00 e9 [rel32:target151] 0f 01 3b 4c 8d 35 [rel32:target158] 0f 01 bb 00 10 00 00",
+              "take": "start"
+            }
+          ],
+          "added_for": "13.60",
+          "why": "10.60/13.60 masked-instruction diff shows recompilation of this entry; 41 decoded 13.60 instructions through the distinguishing interior identify the corresponding ps5.func.pmap_invalidate_pg function, cross-checked against neighboring VM routines and the original argument/field flow."
+        }
+      ],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "49 8b 7e 40 e8 [rel32:target5] e8 [rel32:target7]"
+        }
+      ],
+      "why": "The page TLB invalidator checks the pmap active CPU mask and kernel_pmap, with the distinct page invalidation branch separating it from the 4K variant. The masked instruction sequence includes interior field/branch/call instructions, not just a prologue."
+    },
+    {
+      "id": "ps5.func.pmap_invalidate_range",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 57 41 56 41 54 53 48 89 d0 48 29 f0",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "4c 89 f2 0f 84 [rel32:target5] 83 3d [rel32:target8@1] 00"
+        }
+      ],
+      "why": "The range invalidator compares the span against 0x1000000 and tail-calls invalidate_all when the range is too large. The masked instruction sequence includes interior field/branch/call instructions, not just a prologue."
+    },
+    {
+      "id": "ps5.func.pmap_map_pa",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 83 ec 38 44 89 4d d4",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "74 [rel8:target1] 48 83 e3 fc 49 83 cc 07"
+        }
+      ],
+      "why": "Maps a physical address using pmap page-table walks and protection flags; its multiregister argument setup precedes the mapper call. The masked instruction sequence includes interior field/branch/call instructions, not just a prologue."
+    },
+    {
+      "id": "ps5.func.shmmap_page_free",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 80 67 62 f7 5d e9 [rel32:target10]",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "Clears the vm_page busy bit at +0x62 and tail-jumps to the underlying page-free operation. The masked instruction sequence includes interior field/branch/call instructions, not just a prologue."
+    },
+    {
+      "id": "ps5.func.shmmap_page_grab",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 50 41 89 d6 49 89 f7",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "e8 [rel32:target1] 48 85 c0 74 [rel8:target6]"
+        }
+      ],
+      "why": "Looks up or allocates a vm_page and coordinates busy/wait and lock stripes before returning the requested page. The masked instruction sequence includes interior field/branch/call instructions, not just a prologue."
+    },
+    {
+      "id": "ps5.func.shmmap_page_lookup",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 48 83 c7 78 5d e9 [rel32:target10]",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "Adds 0x78 to the VM object address and tail-jumps to the shared page-lookup implementation. The masked instruction sequence includes interior field/branch/call instructions, not just a prologue."
+    },
+    {
+      "id": "ps5.func.shmmap_page_unwire",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 50 31 c0 f6 47 62 04",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "44 0f b6 fe 4c 8d 35 [rel32:target7] 49 89 fc"
+        }
+      ],
+      "why": "Checks vm_page wire/busy state and updates its +0x58 count while releasing the page as needed. The masked instruction sequence includes interior field/branch/call instructions, not just a prologue."
+    },
+    {
+      "id": "ps5.func.shmmap_page_wire",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "f6 47 62 04 75 [rel8:target5] 8b 47 58 85 c0 75 [rel8:target12] 55 48 89 e5 53",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "ff c0 89 47 58 c3"
+        }
+      ],
+      "why": "Tests the vm_page +0x62 state and increments its +0x58 wire count; its interior count update distinguishes this routine. The masked instruction sequence includes interior field/branch/call instructions, not just a prologue."
+    },
+    {
+      "id": "ps5.func.shmmap_page_xunbusy",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 56 53 8b 47 30 4c 8d 35 [rel32:target13] 48 89 fb 31 f6 31 d2 31 c9 c1 e8 0f 25 c0 3f 00 00 4a 8d 7c 30 18 e8 [rel32:target37] 48 89 df",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "41 5e 5d e9 [rel32:target4]"
+        }
+      ],
+      "why": "Uses vm_page +0x30 identity to choose a RIP-relative page-lock stripe and clears the exclusive busy state. The masked instruction sequence includes interior field/branch/call instructions, not just a prologue."
+    },
+    {
+      "id": "ps5.func.shmmap_page_zero_inv",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 57 41 56 53 50 41 89 f6 48 89 fb 45 31 ff",
+          "take": "start"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "text"
+              },
+              "bytes": "55 48 89 e5 41 57 41 56 41 54 53 41 89 f6 48 89 fb 45 31 ff",
+              "take": "start"
+            }
+          ],
+          "added_for": "13.60",
+          "why": "10.60/13.60 masked-instruction diff shows recompilation of this entry; 9 decoded 13.60 instructions through the distinguishing interior identify the corresponding ps5.func.shmmap_page_zero_inv function, cross-checked against neighboring VM routines and the original argument/field flow."
+        }
+      ],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "41 83 ff 20 74 [rel8:target5] 8b 43 6c 44 0f a3 f8 73 [rel8:target14]"
+        }
+      ],
+      "why": "Scans the vm_page +0x6c valid mask in 512-byte units, zeroing invalid spans and checking the 0x20/0x21 chunk limits. The masked instruction sequence includes interior field/branch/call instructions, not just a prologue."
+    },
+    {
+      "id": "ps5.func.shmmap_pager_getpages",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 50 0f b6 87 9d 00 00 00",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "4a 8b 3c fb 83 7f 6c ff 74 [rel8:target9]"
+        }
+      ],
+      "why": "Indexes the RIP-relative pager-ops table using the object type byte at +0x9d and invokes its getpages operation. The masked instruction sequence includes interior field/branch/call instructions, not just a prologue."
+    },
+    {
+      "id": "ps5.func.shmmap_pmap_kextract",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "8b 35 [rel32:target2] 8b 0d [rel32:target5] 48 ba 00 00 00 00 00 80 ff ff 48 89 f0 48 c1 e1 1e 48 c1 e0 27 48 09 c1 48 89 f8",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "81 e7 ff 3f 00 00 c1 e9 09 81 e1 e0 0f 00 00"
+        }
+      ],
+      "why": "Converts a kernel virtual address via the pmap page-table slot and kextract walk. The masked instruction sequence includes interior field/branch/call instructions, not just a prologue."
+    },
+    {
+      "id": "ps5.func.vm_page_alloc_contig",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 83 ec 68 4d 89 cf",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "48 8d 3d [rel32:target3] 31 f6 31 d2"
+        }
+      ],
+      "why": "Allocates a physically contiguous vm_page run using the page-domain selection, page metadata and bounded allocation loop. The masked instruction sequence includes interior field/branch/call instructions, not just a prologue."
+    },
+    {
+      "id": "helpers.ptslot",
+      "deps": [
+        "kimports.pmap_qremove"
+      ],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "kimports.pmap_qremove",
+            "len": 512
+          },
+          "bytes": "8b 0d [rel32:target2] ff c6",
+          "take": "target2"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        }
+      ],
+      "why": "kimports.pmap_qremove accesses this data object through a RIP-relative instruction at a use site with distinctive neighboring instructions; the captured target, rather than a fixed image address, locates the ptslot object."
+    },
+    {
+      "id": "kimports.kernel_arena",
+      "deps": [
+        "kimports.kva_alloc"
+      ],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "kimports.kva_alloc",
+            "len": 512
+          },
+          "bytes": "48 8d 05 [rel32:target3] 48 8b 38 e8 [rel32:target8] 85 c0",
+          "take": "target3"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        }
+      ],
+      "why": "kimports.kva_alloc accesses this data object through a RIP-relative instruction at a use site with distinctive neighboring instructions; the captured target, rather than a fixed image address, locates the kernel_arena object."
+    },
+    {
+      "id": "ps5.data.dmap_pdp_idx",
+      "deps": [
+        "kimports.pmap_remove"
+      ],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "kimports.pmap_remove",
+            "len": 768
+          },
+          "bytes": "8b 0d [rel32:target2] 49 be 00 f0 ff ff ff ff 0f 00",
+          "take": "target2"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        }
+      ],
+      "why": "kimports.pmap_remove accesses this data object through a RIP-relative instruction at a use site with distinctive neighboring instructions; the captured target, rather than a fixed image address, locates the dmap_pdp_idx object."
+    },
+    {
+      "id": "ps5.data.dmap_pml4_idx",
+      "deps": [
+        "kimports.pmap_remove"
+      ],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "kimports.pmap_remove",
+            "len": 768
+          },
+          "bytes": "8b 15 [rel32:target2] 8b 0d [rel32:target5]",
+          "take": "target2"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        }
+      ],
+      "why": "kimports.pmap_remove accesses this data object through a RIP-relative instruction at a use site with distinctive neighboring instructions; the captured target, rather than a fixed image address, locates the dmap_pml4_idx object."
+    },
+    {
+      "id": "ps5.data.kernel_pmap",
+      "deps": [
+        "ps5.func.pmap_invalidate_all"
+      ],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "ps5.func.pmap_invalidate_all",
+            "len": 512
+          },
+          "bytes": "48 8d 05 [rel32:target3] 48 39 c3",
+          "take": "target3"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        }
+      ],
+      "why": "ps5.func.pmap_invalidate_all accesses this data object through a RIP-relative instruction at a use site with distinctive neighboring instructions; the captured target, rather than a fixed image address, locates the kernel_pmap object."
+    },
+    {
+      "id": "ps5.data.pt_pool",
+      "deps": [
+        "helpers.ptslot"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "helpers.ptslot"
+        },
+        {
+          "op": "add",
+          "n": "0x44"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "range",
+            "from": "$",
+            "len": 64
+          },
+          "bytes": "?? ?? ?? ?? ?? ?? ?? ?? 00 00 03 01 00 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00"
+        }
+      ],
+      "why": "The pmap page-table slot index word is followed 0x44 bytes later by the first pmap-container pool descriptor in both images; its descriptor starts with a pointer to the pmap container name and fixed initialization words. The relation to the independently RIP-resolved slot makes the pool location portable."
+    },
+    {
+      "id": "ps5.data.shmmap_data_pager_ops",
+      "deps": [
+        "ps5.func.shmmap_pager_getpages"
+      ],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "ps5.func.shmmap_pager_getpages",
+            "len": 512
+          },
+          "bytes": "48 8d 15 [rel32:target3] 48 89 f3",
+          "take": "target3"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        }
+      ],
+      "why": "ps5.func.shmmap_pager_getpages accesses this data object through a RIP-relative instruction at a use site with distinctive neighboring instructions; the captured target, rather than a fixed image address, locates the shmmap_data_pager_ops object."
+    },
+    {
+      "id": "symbol.pa_lock",
+      "deps": [
+        "ps5.func.shmmap_page_xunbusy"
+      ],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "ps5.func.shmmap_page_xunbusy",
+            "len": 256
+          },
+          "bytes": "4c 8d 35 [rel32:target3] 48 89 fb",
+          "take": "target3"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        }
+      ],
+      "why": "vm_page_xunbusy computes a stripe from the page identity then takes its striped lock through this RIP-relative base; its fixed instruction context identifies the page-lock array, not merely its boot contents."
+    },
+    {
+      "id": "helpers.pa_lock_identity_oracle",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "data"
+          },
+          "bytes": "76 6d 20 70 61 67 65 00 70 61 67 65 5f",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        }
+      ],
+      "why": "The exact unique 'vm page' label in the kernel data identifies the named lock/arena identity oracle, rather than matching its mutable lock or arena pointer."
+    },
+    {
+      "id": "helpers.kernel_arena_identity_oracle",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "data"
+          },
+          "bytes": "6b 65 72 6e 65 6c 20 61 72 65 6e 61 00 76 6d 73 61 76 65 00",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        }
+      ],
+      "why": "The arena name string adjacent to the distinctive vmsave instruction-name string identifies the actual kernel arena identity label; an embedded mutable arena object also contains the same name but not the following label."
+    }
+  ]
+}

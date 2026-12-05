@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from ps5_iface_fw_fixture import golden_preamble
 
 ROOT = Path(__file__).resolve().parents[1]
 FAMILY = 'function_sync'
@@ -132,7 +133,7 @@ class FamilyHostTest(unittest.TestCase):
                 definitions.append(f"#define {prefix}_FIELD_OFFSET {proof['offset']}u")
             elif isinstance(proof.get('value'), int):
                 definitions.append(f"#define {prefix}_VALUE {proof['value']}u")
-        source = '\n'.join(definitions) + '\n' + C_SOURCE.replace('__DISPATCH_ASSERTIONS__', '\n'.join(assertions))
+        source = golden_preamble() + '\n'.join(definitions) + '\n' + C_SOURCE.replace('__DISPATCH_ASSERTIONS__', '\n'.join(assertions))
         with tempfile.TemporaryDirectory(prefix=f'ps5-{FAMILY}-host-') as temporary:
             path = Path(temporary) / 'test.c'
             binary = Path(temporary) / 'test'

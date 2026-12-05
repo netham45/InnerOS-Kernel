@@ -28,8 +28,8 @@ static uint64_t ps5_layout_sync_case(const struct ps5_layout_sync_ops *ops,
         return result_from_checks(checks);
     ops->init(&m.word, name, NULL, 0);
     IFACE_SHARED_MUTEX_INIT(&checks,
-        (m.flags & 0x10000u) && m.word == 4 && m.name == name);
-    if ((m.flags & 0x10000u) && m.word == 4 && m.name == name) {
+        (m.flags & ps5_iface_value(PS5_FW_PS5_CONST_LOCK_INITIALIZED)) && m.word == 4 && m.name == name);
+    if ((m.flags & ps5_iface_value(PS5_FW_PS5_CONST_LOCK_INITIALIZED)) && m.word == 4 && m.name == name) {
         if (word) {
             iface_check(&checks, *(const volatile uintptr_t *)(bytes + offset) == 4,
                         "typed mutex word is not independently initialized");
@@ -44,18 +44,18 @@ static uint64_t ps5_layout_sync_case(const struct ps5_layout_sync_ops *ops,
         } else {
             iface_check(&checks, *(const uintptr_t *)(bytes + offset) == (uintptr_t)name,
                         "live lock_object name differs from caller-owned name");
-            iface_check(&checks, (*(const uint32_t *)(bytes + offset + 8) & 0x10000u) != 0,
+            iface_check(&checks, (*(const uint32_t *)(bytes + offset + 8) & ps5_iface_value(PS5_FW_PS5_CONST_LOCK_INITIALIZED)) != 0,
                         "live lock_object is not initialized");
         }
     }
-    if ((m.flags & 0x10000u) && m.word == 4) {
+    if ((m.flags & ps5_iface_value(PS5_FW_PS5_CONST_LOCK_INITIALIZED)) && m.word == 4) {
         ops->destroy(&m.word);
-        IFACE_SHARED_MUTEX_DESTROYED(&checks, !(m.flags & 0x10000u));
+        IFACE_SHARED_MUTEX_DESTROYED(&checks, !(m.flags & ps5_iface_value(PS5_FW_PS5_CONST_LOCK_INITIALIZED)));
         if (word)
             iface_check(&checks, *(const volatile uintptr_t *)(bytes + offset) == 6,
                         "typed mutex word did not observe real destruction");
         else
-            iface_check(&checks, !(*(const uint32_t *)(bytes + offset + 8) & 0x10000u),
+            iface_check(&checks, !(*(const uint32_t *)(bytes + offset + 8) & ps5_iface_value(PS5_FW_PS5_CONST_LOCK_INITIALIZED)),
                         "typed lock_object retained initialized flag");
     }
     return result_from_checks(checks);
@@ -76,7 +76,7 @@ static uint64_t ps5_iface_layout_sync(unsigned index, void *td,
     }
     if (!uap || !td || ((uintptr_t)td & 7) || ((uintptr_t)td >> 48) != 0xffff ||
         !uap[1] || (uap[1] & 0xfff) || (uap[1] >> 48) != 0xffff ||
-        uap[1] > UINT64_MAX - 0xcc0000u)
+        uap[1] > UINT64_MAX - ps5_iface_value(PS5_FW_PS5_CONST_KERNEL_TEXT_BYTES))
         return IFACE_WORD(IFACE_STATUS_FAIL, 1, 1);
     __asm__ volatile("movq %%gs:0, %0" : "=r"(current));
     if (current != (uintptr_t)td)

@@ -17,6 +17,7 @@ import threading
 import tempfile
 import time
 import unittest
+from ps5_iface_fw_fixture import golden_preamble
 
 ROOT = Path(__file__).resolve().parents[1]
 FAMILIES = ("function_file_vfs", "function_socket", "layout_file_net")
@@ -131,7 +132,7 @@ def compile_predicates(directory):
                            f"{proof['offset']}u")
         if proof.get("value") is not None:
             defines.append(f"#define PS5_BINDING_{stem}_VALUE {proof['value']}u")
-    source = "\n".join(defines) + r'''
+    source = golden_preamble() + "\n".join(defines) + r'''
 #define _POSIX_C_SOURCE 200809L
 #include <stddef.h>
 #include <stdint.h>

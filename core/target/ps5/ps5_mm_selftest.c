@@ -16,6 +16,7 @@
 #include "ps5_adapt.h"
 #include "ps5_ram.h"
 #include "ps5_ptpool.h"
+#include "ps5_fw.h"
 #include "lkl_keep.h"
 #include "lkl_mm.h"
 #include "lkl_host.h"
@@ -26,7 +27,7 @@
 extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
 
 #define TEST_VA   0x00003f0000000000ull     /* PML4 slot 126, far from stack/heap/text of the runtime process; verified unmapped before use */
-#define PM_RES    0x50u                     /* pmap + 0x50: pm_stats.resident_count (groups) */
+#define PM_RES ps5_fw(PS5_FW_PS5_OFF_PMAP_RESIDENT_COUNT)
 
 static unsigned checks, failed_first;
 
@@ -60,7 +61,7 @@ ps5_u32 ps5_mm_selftest(void *td, ps5_u32 proc_p_vmspace, ps5_u32 vmspace_vm_pma
 
     checks = 0;
     failed_first = 0;
-    proc = rd((const volatile ps5_u64 *)((char *)td + PS5_TD_PROC));
+    proc = rd((const volatile ps5_u64 *)((char *)td + ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PROC)));
     if (!PS5_KPTR_OK(proc))
         return PS5_MEMSELF_NOPMAP;
     vm = rd((const volatile ps5_u64 *)(proc + proc_p_vmspace));
@@ -77,7 +78,7 @@ ps5_u32 ps5_mm_selftest(void *td, ps5_u32 proc_p_vmspace, ps5_u32 vmspace_vm_pma
     desc = ps5_ki_page_block_alloc(4, PS5_GROUP_BYTES);
     if (desc == 0)
         return PS5_MEMSELF_ALLOC;
-    pa0 = rd((const volatile ps5_u64 *)((char *)desc + 0x30));
+    pa0 = rd((const volatile ps5_u64 *)((char *)desc + ps5_fw(PS5_FW_KABI_OFFSET_VM_PAGE_PHYS_ADDR)));
     res0 = rd((const volatile ps5_u64 *)(pmap + PM_RES));
 
     /* 2: enter */
@@ -198,7 +199,7 @@ ps5_u32 ps5_mm_projtest(void *td, ps5_u32 proc_p_vmspace, ps5_u32 vmspace_vm_pma
 
     checks = 0;
     failed_first = 0;
-    proc = rd((const volatile ps5_u64 *)((char *)td + PS5_TD_PROC));
+    proc = rd((const volatile ps5_u64 *)((char *)td + ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PROC)));
     if (!PS5_KPTR_OK(proc) || lkl_ram_frame == 0 || lkl_ram_nframes < 8)
         return PS5_MEMSELF_NOPMAP;
     vp = lkl_mm_vmproj_create((void *)(unsigned long)proc);
@@ -318,7 +319,7 @@ ps5_u32 ps5_mm_g0probe(void *td, ps5_u32 proc_p_vmspace, ps5_u32 vmspace_vm_pmap
     int dark_live = 0, rc = 0;
 
     checks = failed_first = 0;
-    proc = rd((const volatile ps5_u64 *)((char *)td + PS5_TD_PROC));
+    proc = rd((const volatile ps5_u64 *)((char *)td + ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PROC)));
     if (!PS5_KPTR_OK(proc))
         return PS5_MEMSELF_NOPMAP;
     vm = rd((const volatile ps5_u64 *)(proc + proc_p_vmspace));
@@ -338,7 +339,7 @@ ps5_u32 ps5_mm_g0probe(void *td, ps5_u32 proc_p_vmspace, ps5_u32 vmspace_vm_pmap
             rc = PS5_MEMSELF_ALLOC;
             goto out;
         }
-        pa[i] = rd((const volatile ps5_u64 *)((char *)desc[i] + 0x30));
+        pa[i] = rd((const volatile ps5_u64 *)((char *)desc[i] + ps5_fw(PS5_FW_KABI_OFFSET_VM_PAGE_PHYS_ADDR)));
 #ifndef MOCK_PS5
         *(volatile ps5_u64 *)r->dmap(pa[i]) = 0x47300000ull + i;
 #endif
@@ -352,7 +353,7 @@ ps5_u32 ps5_mm_g0probe(void *td, ps5_u32 proc_p_vmspace, ps5_u32 vmspace_vm_pmap
         large_desc = ps5_ki_page_block_alloc(512, PS5_GROUP_BYTES);
     }
     if (large_desc)
-        large_pa = rd((const volatile ps5_u64 *)((char *)large_desc + 0x30));
+        large_pa = rd((const volatile ps5_u64 *)((char *)large_desc + ps5_fw(PS5_FW_KABI_OFFSET_VM_PAGE_PHYS_ADDR)));
     else
         lkl_printf("ps5: G0 alloc contiguous 2MiB unavailable; using repeat 16KiB source for full PT\n");
 #ifndef MOCK_PS5

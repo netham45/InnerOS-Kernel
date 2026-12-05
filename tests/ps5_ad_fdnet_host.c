@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "ps5_ad_fdnet.h"
+#include "ps5_fw.h"
 #include "ps5_cfi.h"
 #include "lkl_keep.h"
 #include "lkl_kimports.h"
@@ -20,6 +21,20 @@ int lkl_printf(const char *fmt, ...) { (void)fmt; ring_lines++; return 0; }
 
 static int checks, failures;
 #define CHECK(c) do { checks++; if (!(c)) { failures++; printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
+static void bind_golden_table(const char *path)
+{
+    unsigned char *data;
+    long n;
+    FILE *file = fopen(path, "rb");
+    if (!file || fseek(file, 0, SEEK_END) != 0 || (n = ftell(file)) <= 0 || fseek(file, 0, SEEK_SET) != 0 ||
+        (data = malloc((size_t)n)) == NULL || fread(data, 1, (size_t)n, file) != (size_t)n ||
+        ps5_fw_bind(data, (ps5_u64)n) != 0) {
+        fprintf(stderr, "failed to bind golden firmware table: %s\n", path);
+        exit(2);
+    }
+    free(data);
+    fclose(file);
+}
 
 static int viol;                         /* model contract violations */
 #define VIOL_IF(c) do { if (c) { viol++; printf("VIOLATION %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
@@ -312,30 +327,30 @@ static void test_bind_install(void)
 
     ps5_ad_fdnet_bind(&b);
     ps5_ad_fdnet_raw_get(&r);
-    CHECK((unsigned long long)(void *)r.fget == b.text + 0x749750ull);
-    CHECK((unsigned long long)(void *)r.fdrop == b.text + 0x749240ull);
-    CHECK((unsigned long long)(void *)r.openat == b.text + 0x8fc610ull);
-    CHECK((unsigned long long)(void *)r.fsync == b.text + 0x9009c0ull);
-    CHECK((unsigned long long)(void *)r.socket_body == b.text + 0x5557f0ull);
-    CHECK((unsigned long long)(void *)r.listen_body == b.text + 0x5566f0ull);
-    CHECK((unsigned long long)(void *)r.accept4 == b.text + 0x5567c0ull);
-    CHECK((unsigned long long)(void *)r.getsock == b.text + 0x5556b0ull);
-    CHECK((unsigned long long)(void *)r.soshutdown == b.text + 0x5324c0ull);
-    CHECK((unsigned long long)(void *)r.sosend == b.text + 0x530ac0ull);
-    CHECK((unsigned long long)(void *)r.sosetopt == b.text + 0x532790ull);
-    CHECK((unsigned long long)(void *)r.sogetopt == b.text + 0x533780ull);
-    CHECK((unsigned long long)(void *)r.m_freem == b.text + 0x4689c0ull);
-    CHECK((unsigned long long)(void *)r.soupcall_clear == b.text + 0x534cc0ull);
-    CHECK((unsigned long long)(void *)r.mtx_lock == b.text + 0x4eec40ull);
-    CHECK((unsigned long long)(void *)r.mtx_unlock == b.text + 0x4ef1d0ull);
-    CHECK((unsigned long long)(void *)r.tdsignal == b.text + 0x5877a0ull);
-    CHECK(r.upcall_lo == b.text + 0x2b7670ull && r.upcall_n == 0xa5 && r.uio_sysspace == 1);
-    CHECK(ps5_ad_fdnet_upcall_ok(b.text + 0x2b7670ull));
-    CHECK(ps5_ad_fdnet_upcall_ok(b.text + 0x2b7b90ull));         /* the 0xa5th thunk */
-    CHECK(!ps5_ad_fdnet_upcall_ok(b.text + 0x2b7b98ull));        /* the ud2 right behind the table */
-    CHECK(!ps5_ad_fdnet_upcall_ok(b.text + 0x2b766full));
-    CHECK(!ps5_ad_fdnet_upcall_ok(b.text + 0x2b7671ull));        /* not 8-aligned: ror 3 pushes it out of range */
-    CHECK(!ps5_ad_fdnet_upcall_ok(b.text + 0x2b7674ull));
+    CHECK((unsigned long long)(void *)r.fget == ps5_fw_text(PS5_FW_KIMPORTS_FGET, &b));
+    CHECK((unsigned long long)(void *)r.fdrop == ps5_fw_text(PS5_FW_KIMPORTS_FDROP, &b));
+    CHECK((unsigned long long)(void *)r.openat == ps5_fw_text(PS5_FW_KIMPORTS_KERN_OPENAT, &b));
+    CHECK((unsigned long long)(void *)r.fsync == ps5_fw_text(PS5_FW_KIMPORTS_KERN_FSYNC, &b));
+    CHECK((unsigned long long)(void *)r.socket_body == ps5_fw_text(PS5_FW_KIMPORTS_KERN_SOCKET, &b));
+    CHECK((unsigned long long)(void *)r.listen_body == ps5_fw_text(PS5_FW_KIMPORTS_KERN_LISTEN, &b));
+    CHECK((unsigned long long)(void *)r.accept4 == ps5_fw_text(PS5_FW_KIMPORTS_KERN_ACCEPT, &b));
+    CHECK((unsigned long long)(void *)r.getsock == ps5_fw_text(PS5_FW_PS5_FUNC_FDNET_GETSOCK, &b));
+    CHECK((unsigned long long)(void *)r.soshutdown == ps5_fw_text(PS5_FW_PS5_FUNC_FDNET_SOSHUTDOWN, &b));
+    CHECK((unsigned long long)(void *)r.sosend == ps5_fw_text(PS5_FW_PS5_FUNC_FDNET_SOSEND, &b));
+    CHECK((unsigned long long)(void *)r.sosetopt == ps5_fw_text(PS5_FW_PS5_FUNC_FDNET_SOSETOPT, &b));
+    CHECK((unsigned long long)(void *)r.sogetopt == ps5_fw_text(PS5_FW_PS5_FUNC_FDNET_SOGETOPT, &b));
+    CHECK((unsigned long long)(void *)r.m_freem == ps5_fw_text(PS5_FW_KIMPORTS_M_FREEM, &b));
+    CHECK((unsigned long long)(void *)r.soupcall_clear == ps5_fw_text(PS5_FW_KIMPORTS_SOUPCALL_CLEAR, &b));
+    CHECK((unsigned long long)(void *)r.mtx_lock == ps5_fw_text(PS5_FW_KIMPORTS_MTX_LOCK_FLAGS_, &b));
+    CHECK((unsigned long long)(void *)r.mtx_unlock == ps5_fw_text(PS5_FW_KIMPORTS_MTX_UNLOCK_FLAGS_, &b));
+    CHECK((unsigned long long)(void *)r.tdsignal == ps5_fw_text(PS5_FW_KIMPORTS_TDSIGNAL, &b));
+    CHECK(r.upcall_lo == ps5_fw_text(PS5_FW_PS5_CFI_TABLE_UPCALL, &b) && r.upcall_n == ps5_fw(PS5_FW_PS5_CONST_UPCALL_THUNKS) && r.uio_sysspace == ps5_fw(PS5_FW_KABI_CONSTANT_UIO_SYSSPACE));
+    CHECK(ps5_ad_fdnet_upcall_ok(ps5_fw_text(PS5_FW_PS5_CFI_TABLE_UPCALL, &b) + 0));
+    CHECK(ps5_ad_fdnet_upcall_ok(ps5_fw_text(PS5_FW_PS5_CFI_TABLE_UPCALL, &b) + 1312));         /* the 0xa5th thunk */
+    CHECK(!ps5_ad_fdnet_upcall_ok(ps5_fw_text(PS5_FW_PS5_CFI_TABLE_UPCALL, &b) + 1320));        /* the ud2 right behind the table */
+    CHECK(!ps5_ad_fdnet_upcall_ok(ps5_fw_text(PS5_FW_PS5_CFI_TABLE_UPCALL, &b) + -1));
+    CHECK(!ps5_ad_fdnet_upcall_ok(ps5_fw_text(PS5_FW_PS5_CFI_TABLE_UPCALL, &b) + 1));        /* not 8-aligned: ror 3 pushes it out of range */
+    CHECK(!ps5_ad_fdnet_upcall_ok(ps5_fw_text(PS5_FW_PS5_CFI_TABLE_UPCALL, &b) + 4));
     CHECK(!ps5_ad_fdnet_upcall_ok(0));
     CHECK(!ps5_ad_fdnet_upcall_ok(b.text + 0x2b5a30ull));        /* the loader's own thunks lie outside the table */
     memset(&imp, 0, sizeof(imp));
@@ -1383,7 +1398,7 @@ static void bp_wire(void)
     bp_ki.fdrop = bp_fdrop; bp_ki.finstall = bp_finstall; bp_ki.kern_close = bp_close;
     bp_ki.kern_preadv = bp_preadv; bp_ki.kern_pwritev = bp_pwritev;
     bp_ki.cap_rights_init_ = (void *(*)(int, void *, ...))bp_cap_rights_init;
-    bp_kabi.uio_uio_iov = 0; bp_kabi.uio_uio_iovcnt = 8; bp_kabi.uio_uio_offset = 16; bp_kabi.uio_uio_resid = 24;       /* ps5_bound_table.h, console-proven by the fixtures */
+    bp_kabi.uio_uio_iov = 0; bp_kabi.uio_uio_iovcnt = 8; bp_kabi.uio_uio_offset = 16; bp_kabi.uio_uio_resid = 24;       /* 10.60 field offsets; compact test-only uio prefix */
     bp_kabi.uio_uio_segflg = 32; bp_kabi.uio_uio_td = 40; bp_kabi.uio_uio_rw = 36;
     bp_kabi.sizeof_uio = 48; bp_kabi.k_UIO_SYSSPACE = 1;
 }
@@ -1510,9 +1525,10 @@ static void test_blk_path(void)
     bind_mocks();
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
-    bind_mocks();
+    if (argc != 2) return 2;
+    bind_golden_table(argv[1]);
     test_bind_install();
     test_fget();
     test_files();

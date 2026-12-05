@@ -2,6 +2,7 @@
  * ps5_exit.c - see ps5_exit.h.  Position independent, no libc.
  */
 #include "ps5_exit.h"
+#include "ps5_fw.h"
 #include "lkl_keep.h"
 #include "lkl_host.h"
 #include "ps5_ram.h"
@@ -13,8 +14,6 @@ extern int ps5_halt_bounded(void *td, unsigned timeout_ms);          /* ps5_stag
 extern int ps5_exit_halt_needed(void);                                 /* ps5_stage.c: like ps5_halt_needed(), but a core that never booted stays as it is */
 extern volatile void *ps5_teardown_td;                                /* ps5_adapt.c: this thread's bounded sleeps are not interruptible */
 
-#define EH_RUNCOUNT_OFF 0xc
-#define EH_LOCK_OFF     0x28
 #define PS5_EXIT_RETRY_LOG 10u                  /* ring line on the first failed HALT and then every 10th retry (each retry is one bounded HALT: ~PS5_EXIT_HALT_MS) */
 static const char event_name[] = "process_exit";
 static const char event_meta[] = "lkl core";
@@ -38,23 +37,23 @@ static ps5_u64 text_base;
 
 static void *k_reg(const char *name, void (*fn)(void *, void *), const char *meta, void *arg, int prio)
 {
-    return ((reg_fn)(unsigned long)(text_base + PS5_RAW_EH_REGISTER))((void *)0, name, (void *)fn, meta, arg, prio);
+    return ((reg_fn)(unsigned long)(text_base + ps5_fw(PS5_FW_PS5_FUNC_EVENTHANDLER_REGISTER)))((void *)0, name, (void *)fn, meta, arg, prio);
 }
 static void *k_find(const char *name)
 {
-    return ((find_fn)(unsigned long)(text_base + PS5_RAW_EH_FIND))(name);
+    return ((find_fn)(unsigned long)(text_base + ps5_fw(PS5_FW_PS5_FUNC_EVENTHANDLER_FIND_LIST)))(name);
 }
 static void k_dereg(void *list, void *tag)
 {
-    ((dereg_fn)(unsigned long)(text_base + PS5_RAW_EH_DEREGISTER))(list, tag);
+    ((dereg_fn)(unsigned long)(text_base + ps5_fw(PS5_FW_PS5_FUNC_EVENTHANDLER_DEREGISTER)))(list, tag);
 }
 static unsigned k_runcount(void *list)
 {
-    return *(volatile unsigned *)((char *)list + EH_RUNCOUNT_OFF);
+    return *(volatile unsigned *)((char *)list + ps5_fw(PS5_FW_PS5_OFF_EH_RUNCOUNT_OFF));
 }
 static void k_unlock(void *list)
 {
-    lkl_core_imports.mtx_unlock_flags_((char *)list + EH_LOCK_OFF, 0, "lkl", 0);
+    lkl_core_imports.mtx_unlock_flags_((char *)list + ps5_fw(PS5_FW_PS5_OFF_EH_LOCK_OFF), 0, "lkl", 0);
 }
 static void k_pause(void)
 {
@@ -162,7 +161,7 @@ int ps5_exit_bind(const struct ps5_bases *b, void *td)
          * a new session after a clean Quit must not need the loader to re-finalize (g23 m3ap: `PS5_E_BIND detail 1` for the second app): take the registration over for the new process. */
         if (__atomic_load_n(&ex.controller, __ATOMIC_ACQUIRE) != NULL || __atomic_load_n(&ex.inside, __ATOMIC_SEQ_CST) != 0)
             return 1;
-        proc = *(void **)((char *)td + PS5_TD_PROC);
+        proc = *(void **)((char *)td + ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PROC));
         if (proc == NULL)
             return 2;
         ex.ran = 0;
@@ -172,7 +171,7 @@ int ps5_exit_bind(const struct ps5_bases *b, void *td)
         lkl_printf("ps5: process_exit handler re-bound to process %p (the previous controller exited)\n", proc);
         return 0;
     }
-    proc = *(void **)((char *)td + PS5_TD_PROC);
+    proc = *(void **)((char *)td + ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PROC));
     ex.controller = proc;
     ex.armed = 1;
     ex.ran = 0;

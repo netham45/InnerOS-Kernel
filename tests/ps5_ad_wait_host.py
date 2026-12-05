@@ -19,28 +19,28 @@ TEST = ROOT / 'tests/ps5_ad_wait_host.c'
 MUTANTS = [
     ('no curthread check', 'if (td == 0 || td != curthread())', 'if (td == 0 || (curthread() && 0))'),
     ('NULL td accepted', 'if (td == 0 || td != curthread())', 'if (td != curthread())'),
-    ('WEXITED not required', ' || (options & PS5_WEXITED) == 0)', ')'),
-    ('WUNTRACED allowed', '#define PS5_WAIT_OPTS_ALLOWED   (PS5_WNOHANG | PS5_WNOWAIT | PS5_WEXITED)', '#define PS5_WAIT_OPTS_ALLOWED   (PS5_WNOHANG | PS5_WNOWAIT | PS5_WEXITED | 0x2 | 0x4 | 0x20)'),   # lives in the header
-    ('other idtypes allowed', 'idtype != PS5_P_PID && idtype != PS5_P_ALL', 'idtype < 0'),
+    ('WEXITED not required', '(options & ps5_fw(PS5_FW_PS5_CONST_WEXITED)) == 0)', '(options & ps5_fw(PS5_FW_PS5_CONST_WEXITED)) != 0)'),
+    ('WUNTRACED allowed', 'ps5_fw(PS5_FW_PS5_CONST_WNOWAIT))) != 0', 'ps5_fw(PS5_FW_PS5_CONST_WNOWAIT) | 0x2 | 0x4 | 0x20)) != 0'),
+    ('other idtypes allowed', 'idtype != (int)ps5_fw(PS5_FW_PS5_CONST_P_PID) && idtype != (int)ps5_fw(PS5_FW_PS5_CONST_P_ALL)', 'idtype < 0'),
     ('P_PID id 0 allowed', '(id <= 0 || id > 0x7fffffffll)', '(id < 0 || id > 0x7fffffffll)'),
     ('P_PID id above int allowed', '(id <= 0 || id > 0x7fffffffll)', '(id <= 0)'),
     ('wrusage forwarded', 'else if (wrusage != 0)', 'else if (0)'),
     ('siginfo dropped', 'options, 0, siginfo)', 'options, 0, 0)'),
-    ('refusal answers ECHILD', 'return PS5_EINVAL;', 'return PS5_ECHILD;'),
+    ('refusal answers ECHILD', 'return PS5_EINVAL;', 'return ps5_fw(PS5_FW_PS5_CONST_ECHILD);'),
     ('refusal without ring line', ('lkl_printf("ps5: kern_wait6 refused', 'noprint("ps5: kern_wait6 refused'), ('extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;', 'extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;\nstatic inline int noprint(const char *f, ...) { (void)f; return 0; }')),
     ('id dropped', '(long long)id, status, options', '0, status, options'),
     ('status dropped', '(long long)id, status, options', '(long long)id, 0, options'),
-    ('options altered', 'return raw.kern_wait6(td, idtype, (long long)id, status, options,', 'return raw.kern_wait6(td, idtype, (long long)id, status, options | PS5_WNOHANG,'),
-    ('alignment mask 4 KiB', '(PS5_VM_GROUP_BYTES - 1)', '0xfffull'),
+    ('options altered', 'return raw.kern_wait6(td, idtype, (long long)id, status, options,', 'return raw.kern_wait6(td, idtype, (long long)id, status, options | ps5_fw(PS5_FW_PS5_CONST_WNOHANG),'),
+    ('alignment mask 4 KiB', '(ps5_fw(PS5_FW_PS5_SIZE_VM_GROUP_BYTES) - 1)', '0xfffull'),
     ('end bound unchecked', '((start | end) &', '((start) &'),
     ('start bound unchecked', '((start | end) &', '((end) &'),
     ('NULL map accepted', 'if (map == 0 || ((start', 'if (((start'),
     ('empty range enters Sony', 'if (start >= end)\n        return 0;', 'if (start > end)\n        return 0;'),
-    ('refusal value 0', 'return PS5_KERN_INVALID_ARGUMENT;', 'return 0;'),
+    ('refusal value 0', 'return ps5_fw(PS5_FW_PS5_CONST_KERN_INVALID_ARGUMENT);', 'return 0;'),
     ('vm refusal without ring line', ('lkl_printf("ps5: vm_map_remove refused', 'noprint("ps5: vm_map_remove refused'), ('extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;', 'extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;\nstatic inline int noprint(const char *f, ...) { (void)f; return 0; }')),
-    ('vm range altered', 'return raw.vm_map_remove(map, start, end);', 'return raw.vm_map_remove(map, start, end + PS5_VM_GROUP_BYTES);'),
-    ('wrong wait6 raw offset', 'b->text + PS5_RAW_KERN_WAIT6', 'b->text + PS5_RAW_KERN_WAIT6 + 0x10'),
-    ('wrong vm_map_remove raw offset', 'b->text + PS5_RAW_VM_MAP_REMOVE', 'b->text + PS5_RAW_VM_MAP_REMOVE + 0x10'),
+    ('vm range altered', 'return raw.vm_map_remove(map, start, end);', 'return raw.vm_map_remove(map, start, end + ps5_fw(PS5_FW_PS5_SIZE_VM_GROUP_BYTES));'),
+    ('wrong wait6 raw offset', 'ps5_fw_text(PS5_FW_KIMPORTS_KERN_WAIT6, b)', 'ps5_fw_text(PS5_FW_KIMPORTS_VM_MAP_REMOVE, b)'),
+    ('wrong vm_map_remove raw offset', 'ps5_fw_text(PS5_FW_KIMPORTS_VM_MAP_REMOVE, b)', 'ps5_fw_text(PS5_FW_KIMPORTS_KERN_WAIT6, b)'),
     ('install forgets vm_map_remove', '*(ps5_u64a *)&imp->vm_map_remove = (ps5_u64)ps5_ki_vm_map_remove;', ''),
     ('install forgets kern_wait6', '*(ps5_u64a *)&imp->kern_wait6 = (ps5_u64)ps5_ki_kern_wait6;', ''),
 ]
@@ -56,10 +56,12 @@ def build_and_run(tmp, name, src_text, hdr_text):
     (d / 'ps5_ad_wait.c').write_text(src_text)
     (d / 'ps5_ad_wait.h').write_text(hdr_text)
     exe = d / 'test'
-    b = run([CC, *FLAGS, '-I' + str(d), str(d / 'ps5_ad_wait.c'), str(TEST), '-o', str(exe)])
+    b = run([CC, *FLAGS, '-I' + str(d), str(d / 'ps5_ad_wait.c'),
+             str(ROOT / 'core/target/ps5/ps5_fw.c'), str(TEST), '-o', str(exe)])
     if b.returncode:
         return None, b.stderr
-    r = run([str(exe)], timeout=60)
+    r = run([str(exe)], timeout=60,
+            env={**os.environ, 'PS5_FW_GOLDEN_TABLE': str(tmp / 'golden.bin')})
     return r.returncode, r.stdout + r.stderr
 
 
@@ -69,6 +71,8 @@ def main():
     ok = True
     with tempfile.TemporaryDirectory(prefix='ps5-ad-wait-') as t:
         tmp = Path(t)
+        run([sys.executable, str(ROOT / 'tools/ps5-fw-table-gen.py'), '--check',
+             '--golden-table', str(tmp / 'golden.bin')], check=True)
         # the mutant copies include the header from their own directory first (-I d precedes the repo's core/target/ps5)
         rc, out = build_and_run(tmp, 'clean', src, hdr)
         print(out, end='')
@@ -76,7 +80,7 @@ def main():
             print('FAIL: clean build/run exit', rc)
             return 1
         killed = 0
-        for n, mut in enumerate(MUTANTS):
+        for n, mut in enumerate(MUTANTS if '--no-mutants' not in sys.argv else ()):
             name = mut[0]
             pairs = [(mut[1], mut[2])] if isinstance(mut[1], str) else [tuple(x) for x in mut[1:]]
             s, h = src, hdr

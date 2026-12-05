@@ -3,6 +3,7 @@
  * capstone via build/ps5core-work/kdis.py).  Position independent, no libc, no recursion, nothing sleeps except through the Sony entries themselves (kqueue_scan).
  */
 #include "ps5_ad_shmkq.h"
+#include "ps5_fw.h"
 #include "lkl_kimports.h"
 #include "lkl_keep.h"
 
@@ -20,57 +21,46 @@ static struct ps5_shmkq_stats stats;
 #define E_FAULT  14
 #define E_INVAL  22
 
-#define TD_RETVAL0   0x408                  /* dis 0x818ff1, 0x3614fe, 0x364b3f: the fd / event count the entries store */
+#define TD_RETVAL0 ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_RETVAL) /*  dis 0x818ff1, 0x3614fe, 0x364b3f: the fd / event count the entries store */
 
 /* struct file (dis 0x749730-0x749742 finit: f_data +0, f_ops +8, f_flag +0x24, f_type +0x20; 0x5143c3 f_flag, 0x746399 f_type) */
-#define FILE_DATA    0x0
-#define FILE_TYPE    0x20
-#define FILE_FLAG    0x24
-#define DTYPE_KQUEUE 5                      /* dis 0x361aec (cmp word [fp+0x20], 5), finit(.., 5, ..) 0x3614d2 */
-#define DTYPE_SHM    8                      /* dis 0x818fdc (mov edx, 8 before finit), 0x746399 */
-#define FWRITE       2                      /* dis 0x5143c6 (test al, 2 on f_flag in kern_ftruncate) */
+#define FILE_DATA ps5_fw(PS5_FW_KABI_OFFSET_FILE_F_DATA)
+#define FILE_TYPE ps5_fw(PS5_FW_PS5_OFF_FILE_F_TYPE)
+#define FILE_FLAG ps5_fw(PS5_FW_PS5_OFF_FILE_F_FLAG)
+#define DTYPE_KQUEUE ps5_fw(PS5_FW_PS5_CONST_DTYPE_KQUEUE) /*  dis 0x361aec (cmp word [fp+0x20], 5), finit(.., 5, ..) 0x3614d2 */
+#define DTYPE_SHM ps5_fw(PS5_FW_PS5_CONST_DTYPE_SHM) /*  dis 0x818fdc (mov edx, 8 before finit), 0x746399 */
+#define FWRITE ps5_fw(PS5_FW_PS5_CONST_FWRITE) /*  dis 0x5143c6 (test al, 2 on f_flag in kern_ftruncate) */
 
 /* struct shmfd: shm_size at +0 (dis 0x817a90-0x817ae3 shm_stat reads [shmfd] as st_size, 0x818529 shm_dotruncate compares it with the new length) */
-#define SHMFD_SIZE   0x0
+#define SHMFD_SIZE ps5_fw(PS5_FW_PS5_OFF_SHMFD_SIZE)
 
 /* shm_open(SHM_ANON, O_RDWR, 0600): args record of the syscall body (dis 0x818ebf r14d=[args+8] flags, 0x818ef7 r12=[args] path, 0x818efa movzx r15d,[args+0x10] mode) */
-#define SHM_ANON_PATH 1ull                  /* dis 0x818f3b cmp r12, 1 */
-#define O_RDWR_FLAG   2ull                  /* dis 0x818ec3-0x818ed0 (flags & 1 -> EINVAL, & 0xffcff1fc -> EINVAL), 0x818f9e-0x818fa0 (access mode 0 -> EINVAL) */
-#define SHM_MODE_0600 0x180ull
+#define SHM_ANON_PATH ps5_fw(PS5_FW_PS5_CONST_SHM_ANON_PATH) /*  dis 0x818f3b cmp r12, 1 */
+#define O_RDWR_FLAG ps5_fw(PS5_FW_PS5_CONST_O_RDWR_FLAG) /*  dis 0x818ec3-0x818ed0 (flags & 1 -> EINVAL, & 0xffcff1fc -> EINVAL), 0x818f9e-0x818fa0 (access mode 0 -> EINVAL) */
+#define SHM_MODE_0600 ps5_fw(PS5_FW_PS5_CONST_SHM_MODE_0600)
 
 /* struct kqueue (dis 0x361af7-0x361b52 acquire, 0x361d36-0x361d6f release) */
-#define KQ_LOCK      0x18u                  /* mutex word: 0x361b03 lea rbx,[kq+0x18]; call 0x4eec40 */
-#define KQ_REFCNT    0x20u                  /* 0x361b23 inc dword [kq+0x20]; 0x361d4f dec, wakeup when it reaches 1 (0x361d55-0x361d5a) */
-#define KQ_STATE     0xb0u                  /* 0x361b15 test byte [kq+0xb0], 0x10 -> release the lock, EBADF */
-#define KQ_CLOSING   0x10u
+#define KQ_LOCK ps5_fw(PS5_FW_PS5_OFF_KQUEUE_LOCK_WORD) /*  mutex word: 0x361b03 lea rbx,[kq+0x18]; call 0x4eec40 */
+#define KQ_REFCNT ps5_fw(PS5_FW_PS5_OFF_KQUEUE_REFCNT) /*  0x361b23 inc dword [kq+0x20]; 0x361d4f dec, wakeup when it reaches 1 (0x361d55-0x361d5a) */
+#define KQ_STATE ps5_fw(PS5_FW_PS5_OFF_KQUEUE_STATE) /*  0x361b15 test byte [kq+0xb0], 0x10 -> release the lock, EBADF */
+#define KQ_CLOSING ps5_fw(PS5_FW_PS5_CONST_KQ_CLOSING)
 #define KQ_NEVENTS   8                      /* 0x361bbc cmp r14d, 8 (chunk of the change loop); keva is 8 events (0x100 bytes, rbp-0x130..) */
 #define KQ_MAXEV     7                      /* we ask the scan for at most 7 events: the mid-scan flush (dis 0x3646e8 cmp eax, 8) can never trigger */
 
-/* struct kevent (dis 0x361c4e cmp word [kev+8],0 filter; 0x361c80 byte [kev+0xa] flags; 0x361c9a-0x361ca1 flags=EV_ERROR, data=[kev+0x10]; 0x360e49 fflags/data/udata 0xc/0x10/0x18) */
-struct shmkq_kevent {
-    ps5_u64 ident;
-    short filter;
-    ps5_u16 flags;
-    ps5_u32 fflags;
-    long long data;
-    ps5_u64 udata;
-};
-_Static_assert(sizeof(struct shmkq_kevent) == 0x20, "kevent");
-_Static_assert(__builtin_offsetof(struct shmkq_kevent, filter) == 8 && __builtin_offsetof(struct shmkq_kevent, flags) == 0xa &&
-                   __builtin_offsetof(struct shmkq_kevent, fflags) == 0xc && __builtin_offsetof(struct shmkq_kevent, data) == 0x10 &&
-                   __builtin_offsetof(struct shmkq_kevent, udata) == 0x18, "kevent offsets");
+/* Firmware-owned kevents use the bound size, stride and field offsets. */
+#define KEVENT_FIELD(type, buf, id) (*(type *)((buf) + ps5_fw(id)))
 
 /* filter / flag values (the sysfilt_ops table at 0x1a766a0, 16-byte entries indexed by ~filter: dis 0x360936-0x360959; entry 0 = file filterops = EVFILT_READ, entry 10 = 0x1a76628 = EVFILT_USER) */
 #define EVFILT_READ_V  (-1)
 #define EVFILT_WRITE_V (-2)
 #define EVFILT_USER_V  (-11)
-#define EV_ADD_V       0x0001u              /* dis 0x3609b7 test byte [kev+0xa], 1 */
-#define EV_DELETE_V    0x0002u              /* dis 0x360f51 test cl, 2 */
-#define EV_ONESHOT_V   0x0010u              /* dis 0x364115 / 0x3641e0: kn_flags & 0x10 deletes the knote after delivery */
-#define EV_CLEAR_V     0x0020u              /* dis 0x365773 test byte [kn+0x3a], 0x20: the user filter resets on delivery */
-#define EV_ERROR_V     0x4000u              /* dis 0x361c9a */
-#define EV_EOF_V       0x8000u
-#define NOTE_TRIGGER_V 0x01000000u          /* dis 0x365710-0x365718 (filt_usertouch) */
+#define EV_ADD_V ps5_fw(PS5_FW_PS5_CONST_EV_ADD_V) /*  dis 0x3609b7 test byte [kev+0xa], 1 */
+#define EV_DELETE_V ps5_fw(PS5_FW_PS5_CONST_EV_DELETE_V) /*  dis 0x360f51 test cl, 2 */
+#define EV_ONESHOT_V ps5_fw(PS5_FW_PS5_CONST_EV_ONESHOT) /*  dis 0x364115 / 0x3641e0: kn_flags & 0x10 deletes the knote after delivery */
+#define EV_CLEAR_V ps5_fw(PS5_FW_PS5_CONST_EV_CLEAR) /*  dis 0x365773 test byte [kn+0x3a], 0x20: the user filter resets on delivery */
+#define EV_ERROR_V ps5_fw(PS5_FW_PS5_CONST_EV_ERROR) /*  dis 0x361c9a */
+#define EV_EOF_V ps5_fw(PS5_FW_PS5_CONST_EV_EOF_V)
+#define NOTE_TRIGGER_V ps5_fw(PS5_FW_PS5_CONST_NOTE_TRIGGER) /*  dis 0x365710-0x365718 (filt_usertouch) */
 
 struct shmkq_timespec {
     long long sec;
@@ -84,8 +74,8 @@ struct shmkq_ops {
 };
 /* kevent_copyout (0x361e50) copies to [arg+0x18] (the eventlist of the syscall's argument record) with copyout; copyout refuses a destination above 0x800000000000 with
  * EFAULT before touching memory (dis 0x28e443-0x28e455, 0x28e4b0-0x28e4c7) and kevent_copyout then returns that error (0x361e91-0x361ea1). */
-#define COPYOUT_DST_OFF    0x18
-#define KERNEL_ONLY_ADDR   0x800000000000ull
+#define COPYOUT_DST_OFF ps5_fw(PS5_FW_PS5_OFF_COPYOUT_DST_OFF)
+#define KERNEL_ONLY_ADDR ps5_fw(PS5_FW_PS5_CONST_KERNEL_ONLY_ADDR)
 
 #define SET_RAW(f) raw.f = r->f
 #define SET_RAW_TO(f) r->f = raw.f
@@ -130,20 +120,20 @@ void ps5_ad_shmkq_bind(const struct ps5_bases *b)
 {
     struct ps5_shmkq_raw r;
 
-    r.ftruncate = (int (*)(void *, int, long long))(b->text + PS5_SHMKQ_RAW_FTRUNCATE);
-    r.shm_open_body = (int (*)(void *, const ps5_u64 *))(b->text + PS5_SHMKQ_RAW_SHM_OPEN_BODY);
-    r.kqueue_body = (int (*)(void *, const ps5_u64 *))(b->text + PS5_SHMKQ_RAW_KQUEUE_BODY);
-    r.kqueue_register = (int (*)(void *, void *, void *, int))(b->text + PS5_SHMKQ_RAW_KQUEUE_REGISTER);
-    r.kqueue_scan = (int (*)(void *, int, void *, const void *, void *, void *))(b->text + PS5_SHMKQ_RAW_KQUEUE_SCAN);
-    r.fget = (int (*)(void *, int, void **, int))(b->text + PS5_SHMKQ_RAW_FGET);
-    r.fdrop = (int (*)(void *, void *))(b->text + PS5_SHMKQ_RAW_FDROP);
-    r.close = (int (*)(void *, int))(b->text + PS5_SHMKQ_RAW_CLOSE);
-    r.mtx_lock = (void (*)(void *, int, const char *, int))(b->text + PS5_SHMKQ_RAW_MTX_LOCK);
-    r.mtx_unlock = (void (*)(void *, int, const char *, int))(b->text + PS5_SHMKQ_RAW_MTX_UNLOCK);
-    r.wakeup = (void (*)(void *))(b->text + PS5_SHMKQ_RAW_WAKEUP);
-    r.kevent_copyout = b->text + PS5_SHMKQ_THUNK_KEVENT_COPYOUT;
-    r.thunk_lo = b->text + PS5_SHMKQ_THUNK_TABLE;
-    r.thunk_n = PS5_SHMKQ_THUNKS;
+    r.ftruncate = (int (*)(void *, int, long long))(ps5_fw_text(PS5_FW_PS5_FUNC_SHMKQ_FTRUNCATE, b));
+    r.shm_open_body = (int (*)(void *, const ps5_u64 *))(ps5_fw_text(PS5_FW_PS5_FUNC_SHMKQ_SHM_OPEN_BODY, b));
+    r.kqueue_body = (int (*)(void *, const ps5_u64 *))(ps5_fw_text(PS5_FW_PS5_FUNC_SHMKQ_KQUEUE_BODY, b));
+    r.kqueue_register = (int (*)(void *, void *, void *, int))(ps5_fw_text(PS5_FW_PS5_FUNC_SHMKQ_KQUEUE_REGISTER, b));
+    r.kqueue_scan = (int (*)(void *, int, void *, const void *, void *, void *))(ps5_fw_text(PS5_FW_PS5_FUNC_SHMKQ_KQUEUE_SCAN, b));
+    r.fget = (int (*)(void *, int, void **, int))(ps5_fw_text(PS5_FW_KIMPORTS_FGET, b));
+    r.fdrop = (int (*)(void *, void *))(ps5_fw_text(PS5_FW_KIMPORTS_FDROP, b));
+    r.close = (int (*)(void *, int))(ps5_fw_text(PS5_FW_KIMPORTS_KERN_CLOSE, b));
+    r.mtx_lock = (void (*)(void *, int, const char *, int))(ps5_fw_text(PS5_FW_KIMPORTS_MTX_LOCK_FLAGS_, b));
+    r.mtx_unlock = (void (*)(void *, int, const char *, int))(ps5_fw_text(PS5_FW_KIMPORTS_MTX_UNLOCK_FLAGS_, b));
+    r.wakeup = (void (*)(void *))(ps5_fw_text(PS5_FW_KIMPORTS_WAKEUP, b));
+    r.kevent_copyout = ps5_fw_text(PS5_FW_PS5_FUNC_SHMKQ_THUNK_KEVENT_COPYOUT, b);
+    r.thunk_lo = ps5_fw_text(PS5_FW_PS5_CFI_TABLE_UPCALL, b);
+    r.thunk_n = ps5_fw(PS5_FW_PS5_CONST_UPCALL_THUNKS);
     r.pad = 0;
     ps5_ad_shmkq_bind_raw(&r);
 }
@@ -282,21 +272,21 @@ static void kq_release(void *td, void *fp, char *kq)
  * a non-zero result with no event room is the errno itself (0x361c87-0x361cdf).  Returns 0 or a positive errno. */
 static int kq_change(void *td, int kqfd, ps5_u64 ident, short filter, ps5_u16 flags, ps5_u32 fflags, void *udata)
 {
-    struct shmkq_kevent kev;
+    ps5_u8 kev[ps5_fw(PS5_FW_PS5_SIZE_KEVENT)] __attribute__((aligned(8)));
     void *fp = 0;
     char *kq = 0;
     int e;
 
-    zero(&kev, sizeof(kev));
-    kev.ident = ident;
-    kev.filter = filter;
-    kev.flags = flags;
-    kev.fflags = fflags;
-    kev.udata = (ps5_u64)udata;
+    zero(kev, (unsigned)ps5_fw(PS5_FW_PS5_SIZE_KEVENT));
+    KEVENT_FIELD(ps5_u64, kev, PS5_FW_PS5_OFF_KEVENT_IDENT) = ident;
+    KEVENT_FIELD(short, kev, PS5_FW_PS5_OFF_KEVENT_FILTER) = filter;
+    KEVENT_FIELD(ps5_u16, kev, PS5_FW_PS5_OFF_KEVENT_FLAGS) = flags;
+    KEVENT_FIELD(ps5_u32, kev, PS5_FW_PS5_OFF_KEVENT_FFLAGS) = fflags;
+    KEVENT_FIELD(ps5_u64, kev, PS5_FW_PS5_OFF_KEVENT_UDATA) = (ps5_u64)udata;
     e = kq_acquire(td, kqfd, &fp, &kq);
     if (e != 0)
         return e;
-    e = raw.kqueue_register(kq, &kev, td, 1);
+    e = raw.kqueue_register(kq, kev, td, 1);
     kq_release(td, fp, kq);
     return e;
 }
@@ -308,7 +298,7 @@ static int kq_neg(int e)
 
 static int kq_wait(void *td, int kqfd, struct lkl_kq_event *ready, int nready, int timeout_ms)
 {
-    struct shmkq_kevent keva[KQ_NEVENTS];
+    ps5_u8 keva[KQ_NEVENTS * ps5_fw(PS5_FW_PS5_SIZE_KEVENT)] __attribute__((aligned(8)));
     ps5_u64 arg[6];
     struct shmkq_ops ops;
     struct shmkq_timespec ts = { 0, 0 };
@@ -329,7 +319,7 @@ static int kq_wait(void *td, int kqfd, struct lkl_kq_event *ready, int nready, i
         lkl_printf("ps5: shmkq kq_op wait refused: k_copyout %llx is not a thunk of the table\n", raw.kevent_copyout);
         return -PS5_SHMKQ_ENOSYS;
     }
-    zero(keva, sizeof(keva));
+    zero(keva, (unsigned)(KQ_NEVENTS * ps5_fw(PS5_FW_PS5_SIZE_KEVENT)));
     zero(arg, sizeof(arg));
     arg[COPYOUT_DST_OFF / 8] = KERNEL_ONLY_ADDR;
     ops.arg = (ps5_u64)arg;
@@ -358,18 +348,18 @@ static int kq_wait(void *td, int kqfd, struct lkl_kq_event *ready, int nready, i
         return -PS5_SHMKQ_EIO;
     }
     for (i = 0; i < n; i++) {
-        if (keva[i].filter == 0) {
+        if (KEVENT_FIELD(short, keva + i * ps5_fw(PS5_FW_PS5_SIZE_KEVENT), PS5_FW_PS5_OFF_KEVENT_FILTER) == 0) {
             PS5_STAT_INC(stats.refused);
             lkl_printf("ps5: shmkq kq_op wait refused: staging slot %d empty (count %d)\n", i, n);
             return -PS5_SHMKQ_EIO;
         }
     }
     for (i = 0; i < n; i++) {
-        if (keva[i].filter == EVFILT_USER_V)
+        if (KEVENT_FIELD(short, keva + i * ps5_fw(PS5_FW_PS5_SIZE_KEVENT), PS5_FW_PS5_OFF_KEVENT_FILTER) == EVFILT_USER_V)
             continue;                           /* the wake-up: consumed, counts for nothing */
-        ready[stored].udata = (void *)keva[i].udata;
-        ready[stored].data = keva[i].data;
-        ready[stored].flags = ((keva[i].flags & EV_EOF_V) != 0 ? LKL_KQ_EV_EOF : 0u) | ((keva[i].flags & EV_ERROR_V) != 0 ? LKL_KQ_EV_ERROR : 0u);
+        ready[stored].udata = (void *)KEVENT_FIELD(ps5_u64, keva + i * ps5_fw(PS5_FW_PS5_SIZE_KEVENT), PS5_FW_PS5_OFF_KEVENT_UDATA);
+        ready[stored].data = KEVENT_FIELD(long long, keva + i * ps5_fw(PS5_FW_PS5_SIZE_KEVENT), PS5_FW_PS5_OFF_KEVENT_DATA);
+        ready[stored].flags = ((KEVENT_FIELD(ps5_u16, keva + i * ps5_fw(PS5_FW_PS5_SIZE_KEVENT), PS5_FW_PS5_OFF_KEVENT_FLAGS) & EV_EOF_V) != 0 ? LKL_KQ_EV_EOF : 0u) | ((KEVENT_FIELD(ps5_u16, keva + i * ps5_fw(PS5_FW_PS5_SIZE_KEVENT), PS5_FW_PS5_OFF_KEVENT_FLAGS) & EV_ERROR_V) != 0 ? LKL_KQ_EV_ERROR : 0u);
         ready[stored].pad = 0;
         stored++;
     }

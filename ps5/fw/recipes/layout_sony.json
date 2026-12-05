@@ -1,0 +1,445 @@
+{
+  "schema": 1,
+  "family": "layout_sony",
+  "helpers": [
+    {
+      "id": "h.layout_sony.eh_runcount_drain",
+      "deps": [
+        "ps5.func.eventhandler_deregister"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "ps5.func.eventhandler_deregister"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "83 7b [u8:field] 00 74 ?? 4c 8d 73 10",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Deregister separately tests the handler-list run count before draining its callback entries."
+    },
+    {"id":"h.layout_sony.dmem_area","deps":[],"trunk":[{"op":"pattern","scope":{"in":"text"},"bytes":"0f b6 8f [u32:areas] 84 c9 7e ?? c1 e1 05 31 d2 4c 8b 84 17 [u32:offset] 48 89 f0 4c 29 c0","take":"start"}],"alternates":[{"added_for":"13.60","why":"The 13.60 area translator sign-extends the signed unit area count and inserts an alignment NOP before the area load; the same area offset-to-physical computation follows.","steps":[{"op":"pattern","scope":{"in":"text"},"bytes":"48 0f be 8f [u32:areas] 48 85 c9 7e ?? 48 c1 e1 05 31 d2 66 66 66 66 2e 0f 1f 84 00 00 00 00 00 4c 8b 84 17 [u32:offset] 48 89 f0 4c 29 c0","take":"start"}]}],"validators":[{"v":"func_start"}],"why":"The dmem offset-to-PA translator first loads area count, scales it by 32, and subtracts an area's offset from the requested offset."},
+    {"id":"h.layout_sony.dmem_node_lookup","deps":[],"trunk":[{"op":"pattern","scope":{"in":"text"},"bytes":"55 48 89 e5 48 89 f0 31 c9 31 d2 48 39 78 [u8:start] 0f 8e [rel32:branch] 48 8b 70 38","take":"start"}],"alternates":[{"added_for":"13.60","why":"The 13.60 segment-tree comparison reverses operand order and uses JGE rather than JLE while still descending the left child.","steps":[{"op":"pattern","scope":{"in":"text"},"bytes":"55 48 89 e5 48 89 f0 31 c9 31 d2 48 3b 78 [u8:start] 0f 8d [rel32:branch] 48 8b 70 38","take":"start"}]}],"validators":[{"v":"func_start"}],"why":"The segment-tree lookup compares the requested dmem offset with node start before descending its left child."},
+    {"id":"h.layout_sony.pt_alloc","deps":["ps5.data.pt_pool"],"trunk":[{"op":"pattern","scope":{"in":"text"},"bytes":"55 48 89 e5 41 57 41 56 41 55 41 54 53 50 4c 63 f7 4c 8d 3d [rel32:pool] 89 75 d4 31 f6 31 d2 31 c9 4d 6b ee [u8:stride]","take":"start"}],"alternates":[{"added_for":"13.60","why":"The 13.60 PT allocator uses r14 for the pool base and r15 for the domain index; it still locks pool+0x18 and pops its free-list node.","steps":[{"op":"pattern","scope":{"in":"text"},"bytes":"55 48 89 e5 41 57 41 56 41 55 41 54 53 50 4c 63 ff 4c 8d 35 [rel32:pool] 89 75 d4 31 f6 31 d2 31 c9 4d 6b ef [u8:stride] 4f 8d 64 35 [u8:lock]","take":"start"}]}],"validators":[{"v":"func_start"}],"why":"Page-table-node allocation forms the per-domain pool pointer, takes its mutex and pops its free-list head."},
+    {"id":"h.layout_sony.pt_reserve","deps":["ps5.data.pt_pool"],"trunk":[{"op":"pattern","scope":{"in":"text"},"bytes":"55 48 89 e5 41 57 41 56 41 55 41 54 53 50 48 63 c7 4c 8d 2d [rel32:pool] 41 89 f6 31 f6 31 d2 31 c9 4c 6b e0 [u8:stride]","take":"start"}],"alternates":[{"added_for":"13.60","why":"The 13.60 reservation routine uses r12 as the pool base and r13 for the domain stride, retaining the quota-minus-reserved check.","steps":[{"op":"pattern","scope":{"in":"text"},"bytes":"55 48 89 e5 41 57 41 56 41 55 41 54 53 50 48 63 c7 4c 8d 25 [rel32:pool] 41 89 f6 31 f6 31 d2 31 c9 4c 6b e8 [u8:stride]","take":"start"}]}],"validators":[{"v":"func_start"}],"why":"The PT reservation routine subtracts the reserved-page count from quota and adds the requested reservation under the pool mutex."},
+    {"id":"h.layout_sony.pasid_alloc","deps":["ps5.data.el_g_pasid_state"],"trunk":[{"op":"pattern","scope":{"in":"text"},"bytes":"55 48 89 e5 41 57 41 56 41 55 41 54 53 50 4c 8b 2d [rel32:state] 49 89 ff 49 89 f6 31 f6 31 d2 31 c9 49 8d 9d [u32:mutex]","take":"start"}],"alternates":[],"validators":[{"v":"func_start"}],"why":"The PASID allocator loads its global IOMMU state, locks the state mutex, scans its bitmap, and binds enabled devices."},
+    {"id":"h.layout_sony.domain_init","deps":["ps5.data.vm_domains"],"trunk":[{"op":"pattern","scope":{"in":"text"},"bytes":"55 48 89 e5 41 57 41 56 41 55 41 54 53 48 83 ec 18 41 89 ff 48 63 ff 4c 8d 2d [rel32:domains] 89 4d d4 48 89 d3 49 89 f6 4c 69 e7 [u32:stride]","take":"start"}],"alternates":[],"validators":[{"v":"func_start"}],"why":"Domain initialization computes a record in the global VM-domain array from its domain index and writes validity, id and flags."}
+  ],
+  "recipes": [
+    {
+      "id": "ps5.off.vm_domains.valid",
+      "deps": [
+        "kimports.PHYS_TO_VM_PAGE"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.PHYS_TO_VM_PAGE"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "83 bc 30 [u32:field] 00",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Within the identified kimports.PHYS_TO_VM_PAGE body, the field-use instruction at the 0x37 region accesses ps5.off.vm_domains.valid; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "ps5.off.vm_domains.stride",
+      "deps": [
+        "kimports.PHYS_TO_VM_PAGE"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.PHYS_TO_VM_PAGE"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "48 81 c1 [u32:field]",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Within the identified kimports.PHYS_TO_VM_PAGE body, the field-use instruction at the 0x23 region accesses ps5.off.vm_domains.stride; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "ps5.size.domain_stride",
+      "deps": [
+        "kimports.PHYS_TO_VM_PAGE"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.PHYS_TO_VM_PAGE"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "48 69 c2 [u32:field]",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Within the identified kimports.PHYS_TO_VM_PAGE body, the field-use instruction at the 0x30 region accesses ps5.size.domain_stride; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "ps5.size.dmem_unit_stride",
+      "deps": [
+        "ps5.func.dmem_available"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "ps5.func.dmem_available"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "4c 69 e7 [u32:field]",
+          "take": "field"
+        }
+      ],
+      "alternates": [{"added_for":"13.60","why":"The 13.60 dmem availability query multiplies the unit index in rdi into rbx instead of r12.","steps":[{"op":"ref","id":"ps5.func.dmem_available"},{"op":"pattern","scope":{"in":"func","of":"$","len":110},"bytes":"48 69 df [u32:stride] 45 31 ff","take":"stride"}]}],
+      "validators": [],
+      "why": "Within the identified ps5.func.dmem_available body, the field-use instruction at the 0x4a region accesses ps5.size.dmem_unit_stride; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "ps5.off.eh_lock_off",
+      "deps": [
+        "ps5.func.eventhandler_find_list"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "ps5.func.eventhandler_find_list"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "49 8d 7f [u8:field]",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Within the identified ps5.func.eventhandler_find_list body, the field-use instruction at the 0x5e region accesses ps5.off.eh_lock_off; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "ps5.off.vm_counters.plus94",
+      "deps": [
+        "ps5.func.vm_page_alloc_contig"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "ps5.func.vm_page_alloc_contig"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "8b 84 16 [u32:field]",
+          "take": "field"
+        }
+      ],
+      "alternates": [
+        {
+          "added_for": "13.60",
+          "why": "13.60 allocator indexes the domain-counter array with rcx instead of rdx and reads the plus94 counter at +0xa3; the adjacent free-counter addition identifies this use.",
+          "steps": [
+            {
+              "op": "ref",
+              "id": "ps5.func.vm_page_alloc_contig"
+            },
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "func",
+                "of": "$",
+                "len": 512
+              },
+              "bytes": "8b 84 0e [u32:field] 03 84 0e",
+              "take": "field"
+            }
+          ]
+        }
+      ],
+      "validators": [],
+      "why": "Within the identified ps5.func.vm_page_alloc_contig body, the field-use instruction at the 0x96 region accesses ps5.off.vm_counters.plus94; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "ps5.off.vm_counters.reserve",
+      "deps": [
+        "ps5.func.vm_page_alloc_contig"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "ps5.func.vm_page_alloc_contig"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "8b 4c 16 [u8:field]",
+          "take": "field"
+        }
+      ],
+      "alternates": [
+        {
+          "added_for": "13.60",
+          "why": "13.60 reads reserve through edx from the same domain-counter entry after forming (index<<7)+(index<<3).",
+          "steps": [
+            {
+              "op": "ref",
+              "id": "ps5.func.vm_page_alloc_contig"
+            },
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "func",
+                "of": "$",
+                "len": 512
+              },
+              "bytes": "8b 54 0e [u8:field] 48 89 45 a8",
+              "take": "field"
+            }
+          ]
+        }
+      ],
+      "validators": [],
+      "why": "Within the identified ps5.func.vm_page_alloc_contig body, the field-use instruction at the 0x9d region accesses ps5.off.vm_counters.reserve; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "ps5.off.vm_counters.free",
+      "deps": [
+        "ps5.func.vm_page_alloc_contig"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "ps5.func.vm_page_alloc_contig"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "03 84 16 [u32:field]",
+          "take": "field"
+        }
+      ],
+      "alternates": [
+        {
+          "added_for": "13.60",
+          "why": "13.60 sums the free counter with the plus94 field using rcx as the array index; the subsequent addition of the allocation demand identifies the free operand.",
+          "steps": [
+            {
+              "op": "ref",
+              "id": "ps5.func.vm_page_alloc_contig"
+            },
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "func",
+                "of": "$",
+                "len": 512
+              },
+              "bytes": "03 84 0e [u32:field] 4c 01 f2",
+              "take": "field"
+            }
+          ]
+        }
+      ],
+      "validators": [],
+      "why": "Within the identified ps5.func.vm_page_alloc_contig body, the field-use instruction at the 0xa1 region accesses ps5.off.vm_counters.free; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "ps5.off.vm_counters.thresh",
+      "deps": [
+        "ps5.func.vm_page_alloc_contig"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "ps5.func.vm_page_alloc_contig"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "8b 8c 0e [u32:field]",
+          "take": "field"
+        }
+      ],
+      "alternates": [{"added_for":"13.60","why":"The 13.60 allocator first forms a pointer to counter-record +0x1c, then reads +0x80 from that pointer when testing the lower-class threshold; account for that pointer bias.","steps":[{"op":"ref","id":"ps5.func.vm_page_alloc_contig"},{"op":"pattern","scope":{"in":"func","of":"$","len":260},"bytes":"8b 89 [u32:from_bias] 4c 01 f1","take":"from_bias"},{"op":"add","n":"0x1c"}]}],
+      "validators": [],
+      "why": "Within the identified ps5.func.vm_page_alloc_contig body, the field-use instruction at the 0xc8 region accesses ps5.off.vm_counters.thresh; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "ps5.off.vm_domain.valid",
+      "deps": [
+        "kimports.PHYS_TO_VM_PAGE",
+        "ps5.off.vm_domains.valid"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.PHYS_TO_VM_PAGE"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "83 bc 30 [u32:field] 00",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "agree",
+          "id": "ps5.off.vm_domains.valid"
+        }
+      ],
+      "why": "PHYS_TO_VM_PAGE skips disabled VM domain records by testing their +valid dword; agree with array-domain validity offset."
+    },
+    {
+      "id": "ps5.off.vm_counters.stride",
+      "deps": [
+        "ps5.func.vm_page_alloc_contig"
+      ],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x88"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "ps5.func.vm_page_alloc_contig",
+            "len": 256
+          },
+          "bytes": "48 c1 e0 07 48 8d ?? c8"
+        }
+      ],
+      "why": "The domain-counter index is computed as (index<<7)+(index<<3), i.e. 0x88 bytes per record; the masked LEA-register byte captures the 10.60/13.60 register allocation without changing the arithmetic."
+    },
+    {
+      "id": "ps5.off.eh_runcount_off",
+      "deps": [
+        "ps5.func.eventhandler_deregister",
+        "h.layout_sony.eh_runcount_drain"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "ps5.func.eventhandler_deregister"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 128
+          },
+          "bytes": "50 8b 47 [u8:field] 48 89 fb",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "agree",
+          "id": "h.layout_sony.eh_runcount_drain"
+        }
+      ],
+      "why": "eventhandler_deregister reads the list run count at function entry and independently checks it before its drain loop."
+    },
+    {"id":"ps5.off.dmem_unit.areas","deps":["h.layout_sony.dmem_area"],"trunk":[{"op":"ref","id":"h.layout_sony.dmem_area"},{"op":"pattern","scope":{"in":"func","of":"$","len":80},"bytes":"0f b6 8f [u32:x] 84 c9 7e","take":"x"}],"alternates":[{"added_for":"13.60","why":"The new translator sign-extends the area count rather than zero-extending it.","steps":[{"op":"ref","id":"h.layout_sony.dmem_area"},{"op":"pattern","scope":{"in":"func","of":"$","len":80},"bytes":"48 0f be 8f [u32:x] 48 85 c9","take":"x"}]}],"validators":[{"v":"lt","n":"0x200"}],"why":"The dmem area translator reads the unit's area count before its 32-byte area loop."},
+    {"id":"ps5.off.dmem_unit.area_offset","deps":["h.layout_sony.dmem_area"],"trunk":[{"op":"ref","id":"h.layout_sony.dmem_area"},{"op":"pattern","scope":{"in":"func","of":"$","len":80},"bytes":"4c 8b 84 17 [u32:x] 48 89 f0 4c 29 c0","take":"x"}],"alternates":[],"validators":[{"v":"lt","n":"0x200"}],"why":"The translator subtracts the area's dmem offset from the requested offset before adding the physical base."},
+    {"id":"ps5.off.dmem_unit.area_len","deps":["h.layout_sony.dmem_area"],"trunk":[{"op":"ref","id":"h.layout_sony.dmem_area"},{"op":"pattern","scope":{"in":"func","of":"$","len":80},"bytes":"4c 03 84 17 [u32:x] 49 39 f0","take":"x"}],"alternates":[{"added_for":"13.60","why":"The 13.60 range check compares the requested offset to the computed area end with operands reversed.","steps":[{"op":"ref","id":"h.layout_sony.dmem_area"},{"op":"pattern","scope":{"in":"func","of":"$","len":80},"bytes":"4c 03 84 17 [u32:x] 4c 39 c6","take":"x"}]}],"validators":[{"v":"lt","n":"0x200"}],"why":"Adding the area length to the area's dmem offset establishes the exclusive end before the range test."},
+    {"id":"ps5.off.dmem_unit.area_pa","deps":["h.layout_sony.dmem_area"],"trunk":[{"op":"ref","id":"h.layout_sony.dmem_area"},{"op":"pattern","scope":{"in":"func","of":"$","len":160},"bytes":"48 03 84 17 [u32:x] c3","take":"x"}],"alternates":[],"validators":[{"v":"lt","n":"0x200"}],"why":"After the range test the translator adds the area's physical base to the relative offset and returns the PA."},
+    {"id":"ps5.off.dmem_unit.area_stride","deps":["h.layout_sony.dmem_area"],"trunk":[{"op":"ref","id":"h.layout_sony.dmem_area"},{"op":"pattern","scope":{"in":"func","of":"$","len":80},"bytes":"48 83 c2 [u8:x] 48 39 d1","take":"x"}],"alternates":[],"validators":[{"v":"lt","n":"0x100"}],"why":"The unit's area loop advances its area byte index after testing an area against the requested offset."},
+    {"id":"ps5.off.dmem_unit.root","deps":["ps5.func.dmem_available"],"trunk":[{"op":"ref","id":"ps5.func.dmem_available"},{"op":"pattern","scope":{"in":"func","of":"$","len":450},"bytes":"49 8b 74 04 [u8:x] 4c 89 ef e8 [rel32:lookup]","take":"x"}],"alternates":[{"added_for":"13.60","why":"The 13.60 availability query has already computed its unit pointer and reads its tree root before calling the lookup.","steps":[{"op":"ref","id":"ps5.func.dmem_available"},{"op":"pattern","scope":{"in":"func","of":"$","len":300},"bytes":"49 8b 75 [u8:x] 48 8b 00 4d 8d 66 ff","take":"x"}]}],"validators":[{"v":"lt","n":"0x100"}],"why":"dmem_available loads its unit's tree root immediately before calling the segment-tree lookup."},
+    {"id":"ps5.off.dmem_node.start","deps":["h.layout_sony.dmem_node_lookup"],"trunk":[{"op":"ref","id":"h.layout_sony.dmem_node_lookup"},{"op":"pattern","scope":{"in":"func","of":"$","len":24},"bytes":"48 39 78 [u8:x] 0f 8e","take":"x"}],"alternates":[{"added_for":"13.60","why":"The updated tree lookup reverses CMP operands but still tests the node start before branching.","steps":[{"op":"ref","id":"h.layout_sony.dmem_node_lookup"},{"op":"pattern","scope":{"in":"func","of":"$","len":24},"bytes":"48 3b 78 [u8:x] 0f 8d","take":"x"}]}],"validators":[{"v":"lt","n":"0x100"}],"why":"The tree lookup compares each node's start to the requested dmem offset to choose its branch."},
+    {"id":"ps5.off.dmem_node.end","deps":["h.layout_sony.dmem_node_lookup"],"trunk":[{"op":"ref","id":"h.layout_sony.dmem_node_lookup"},{"op":"pattern","scope":{"in":"func","of":"$","len":180},"bytes":"48 39 78 [u8:x] 7f","take":"x"}],"alternates":[],"validators":[{"v":"lt","n":"0x100"}],"why":"The tree lookup compares each node's exclusive end to the requested offset to reject out-of-range offsets."},
+    {"id":"ps5.off.dmem_node.type","deps":["ps5.off.dmem_node.start","ps5.off.dmem_node.end"],"trunk":[{"op":"pattern","scope":{"in":"text"},"bytes":"49 8b 76 48 e8 [rel32:lookup] 49 89 c4 49 89 46 48 48 3b 58 48 ?{0,25} 41 0f b6 7c 24 [u8:x] 40 84 ff","take":"x"}],"alternates":[{"added_for":"13.60","why":"The physical mapper checks a dmem object's page domain and reads the located segment's type byte; it checks the byte's sign before mapping.","steps":[{"op":"pattern","scope":{"in":"text"},"bytes":"48 83 7f 40 00 0f b6 46 6b 0f b6 5e [u8:x] 88 45 9e 0f 95 c0 84 db 0f 99 c1","take":"x"}]}],"validators":[{"v":"lt","n":"0x100"}],"why":"The dmem pmap mapper finds the tree node, checks start/end contain the offset and reads its type to reject non-CPU-mappable segments."},
+    {"id":"ps5.off.pasid.bitmap","deps":["h.layout_sony.pasid_alloc"],"trunk":[{"op":"ref","id":"h.layout_sony.pasid_alloc"},{"op":"pattern","scope":{"in":"func","of":"$","len":80},"bytes":"49 8d 8d [u32:x] 49 8d b5 [u32:last] b8 c0 ff ff ff","take":"x"}],"alternates":[],"validators":[{"v":"lt","n":"0x100000"}],"why":"The PASID allocator takes the address of the first bitmap word before scanning four 64-bit words."},
+    {"id":"ps5.off.pasid.devlist","deps":["h.layout_sony.pasid_alloc"],"trunk":[{"op":"ref","id":"h.layout_sony.pasid_alloc"},{"op":"pattern","scope":{"in":"func","of":"$","len":260},"bytes":"4d 8b ad [u32:x] eb ?? ?{0,18} 4d 8b 6d 00","take":"x"}],"alternates":[],"validators":[{"v":"lt","n":"0x1000"}],"why":"After reserving a bitmap bit the PASID allocator follows the device-list head and each device's next link."},
+    {"id":"ps5.off.pasid.devflag","deps":["h.layout_sony.pasid_alloc"],"trunk":[{"op":"ref","id":"h.layout_sony.pasid_alloc"},{"op":"pattern","scope":{"in":"func","of":"$","len":270},"bytes":"41 83 bd [u32:x] 00 74 ?? 49 8b 57 28","take":"x"}],"alternates":[],"validators":[{"v":"lt","n":"0x10000"}],"why":"The allocator binds a PASID only for a device whose per-device active flag is nonzero."},
+    {"id":"ps5.off.pt_pool_lock","deps":["h.layout_sony.pt_alloc"],"trunk":[{"op":"ref","id":"h.layout_sony.pt_alloc"},{"op":"pattern","scope":{"in":"func","of":"$","len":55},"bytes":"4f 8d 64 3d [u8:x] 4c 89 e7 e8 [rel32:lock]","take":"x"}],"alternates":[{"added_for":"13.60","why":"The PT allocator changes the pool base register to r14; it still forms the mutex pointer just before calling the mutex lock.","steps":[{"op":"ref","id":"h.layout_sony.pt_alloc"},{"op":"pattern","scope":{"in":"func","of":"$","len":55},"bytes":"4f 8d 64 35 [u8:x] 4c 89 e7 e8 [rel32:lock]","take":"x"}]}],"validators":[{"v":"lt","n":"0x68"}],"why":"The PT allocator forms the pool mutex address immediately before acquiring it."},
+    {"id":"ps5.off.pt_pool_head","deps":["h.layout_sony.pt_alloc"],"trunk":[{"op":"ref","id":"h.layout_sony.pt_alloc"},{"op":"pattern","scope":{"in":"func","of":"$","len":85},"bytes":"4b 8b 5c 3d [u8:x] 48 85 db","take":"x"}],"alternates":[{"added_for":"13.60","why":"The allocator switches from r15 to r14 as the pool base; it still loads and tests the free-list head before popping it.","steps":[{"op":"ref","id":"h.layout_sony.pt_alloc"},{"op":"pattern","scope":{"in":"func","of":"$","len":90},"bytes":"4b 8b 5c 35 [u8:x] 48 85 db","take":"x"}]}],"validators":[{"v":"lt","n":"0x68"}],"why":"The PT allocator pops the free-list head and panics if that pointer is null."},
+    {"id":"ps5.off.pt_pool_nodes","deps":["h.layout_sony.pt_alloc"],"trunk":[{"op":"ref","id":"h.layout_sony.pt_alloc"},{"op":"pattern","scope":{"in":"func","of":"$","len":155},"bytes":"4a 8b 4c 38 [u8:x] 48 39 d9","take":"x"}],"alternates":[{"added_for":"13.60","why":"The 13.60 node-to-PA converter loads the first array and compares its base against the popped node.","steps":[{"op":"ref","id":"h.layout_sony.pt_alloc"},{"op":"pattern","scope":{"in":"func","of":"$","len":145},"bytes":"4a 8b 4c 31 [u8:x] 48 39 d9","take":"x"}]}],"validators":[{"v":"lt","n":"0x68"}],"why":"PT node-to-PA translation compares the popped node to the beginning of the first node array."},
+    {"id":"ps5.off.pt_pool_nodes_b","deps":["h.layout_sony.pt_alloc"],"trunk":[{"op":"ref","id":"h.layout_sony.pt_alloc"},{"op":"pattern","scope":{"in":"func","of":"$","len":200},"bytes":"4a 2b 54 38 [u8:x] 4a 8b 4c 38 48","take":"x"}],"alternates":[{"added_for":"13.60","why":"With rax holding the selected pool record, 13.60 subtracts the second node-array pointer on the fallback branch.","steps":[{"op":"ref","id":"h.layout_sony.pt_alloc"},{"op":"pattern","scope":{"in":"func","of":"$","len":210},"bytes":"48 2b 50 [u8:x] 48 b9 00 b0 aa aa aa aa aa aa","take":"x"}]}],"validators":[{"v":"lt","n":"0x68"}],"why":"The allocator subtracts the second array's node base when the popped node is outside the first array."},
+    {"id":"ps5.off.pt_pool_pa","deps":["h.layout_sony.pt_alloc"],"trunk":[{"op":"ref","id":"h.layout_sony.pt_alloc"},{"op":"pattern","scope":{"in":"func","of":"$","len":200},"bytes":"4a 8b 44 38 [u8:x] 48 29 ca","take":"x"}],"alternates":[{"added_for":"13.60","why":"13.60 loads the first-array physical base from its selected pool record and adds the node index.","steps":[{"op":"ref","id":"h.layout_sony.pt_alloc"},{"op":"pattern","scope":{"in":"func","of":"$","len":220},"bytes":"48 03 48 [u8:x] eb ?? 48 89 da","take":"x"}]}],"validators":[{"v":"lt","n":"0x68"}],"why":"First-array node-to-PA translation loads the page physical base from the pool record."},
+    {"id":"ps5.off.pt_pool_count","deps":["h.layout_sony.pt_alloc"],"trunk":[{"op":"ref","id":"h.layout_sony.pt_alloc"},{"op":"pattern","scope":{"in":"func","of":"$","len":160},"bytes":"4a 63 54 38 [u8:x] 48 8d 14 52","take":"x"}],"alternates":[{"added_for":"13.60","why":"The 13.60 node-array membership test reads the count from the selected pool record and scales by 0x30.","steps":[{"op":"ref","id":"h.layout_sony.pt_alloc"},{"op":"pattern","scope":{"in":"func","of":"$","len":150},"bytes":"48 63 50 [u8:x] 48 8d 14 52","take":"x"}]}],"validators":[{"v":"lt","n":"0x68"}],"why":"The allocator reads the first node-array count to decide whether the popped node belongs to that array."},
+    {"id":"ps5.off.pt_pool.capacity_raw","deps":["ps5.off.pt_pool_count"],"trunk":[{"op":"ref","id":"ps5.off.pt_pool_count"}],"alternates":[],"validators":[],"why":"The diagnostic raw pool-capacity word is the same first-array count the PT allocator reads."},
+    {"id":"ps5.off.pt_pool_quota","deps":["h.layout_sony.pt_reserve"],"trunk":[{"op":"ref","id":"h.layout_sony.pt_reserve"},{"op":"pattern","scope":{"in":"func","of":"$","len":85},"bytes":"43 8b 4c 2c [u8:x] 43 8b 44 2c","take":"x"}],"alternates":[{"added_for":"13.60","why":"Reservation uses r12 as the base and r13 as the scaled domain; quota is loaded before the reserved count.","steps":[{"op":"ref","id":"h.layout_sony.pt_reserve"},{"op":"pattern","scope":{"in":"func","of":"$","len":85},"bytes":"43 8b 4c 25 [u8:x] 43 8b 44 25","take":"x"}]}],"validators":[{"v":"lt","n":"0x68"}],"why":"PT reservation reads quota then subtracts the existing reservation before checking available quota."},
+    {"id":"ps5.off.pt_pool_reserved","deps":["h.layout_sony.pt_reserve"],"trunk":[{"op":"ref","id":"h.layout_sony.pt_reserve"},{"op":"pattern","scope":{"in":"func","of":"$","len":90},"bytes":"43 8b 44 2c [u8:x] 41 bf 0c 00 00 00 29 c1","take":"x"}],"alternates":[{"added_for":"13.60","why":"Reservation still loads reserved immediately before quota-minus-reserved, but the indexed registers changed.","steps":[{"op":"ref","id":"h.layout_sony.pt_reserve"},{"op":"pattern","scope":{"in":"func","of":"$","len":95},"bytes":"43 8b 44 25 [u8:x] 41 bf 0c 00 00 00 29 c1","take":"x"}]}],"validators":[{"v":"lt","n":"0x68"}],"why":"PT reservation reads the reserved count and subtracts it from quota under the mutex."},
+    {"id":"ps5.off.pt_pool.free_raw","deps":["ps5.off.pt_pool_reserved"],"trunk":[{"op":"ref","id":"ps5.off.pt_pool_reserved"}],"alternates":[],"validators":[],"why":"The raw diagnostic +0x5c word is the same reserved-page count, not the allocator's free-list length."},
+    {"id":"ps5.off.pt_pool_enabled","deps":["ps5.data.pt_pool"],"trunk":[{"op":"pattern","scope":{"in":"text"},"bytes":"48 8d 0d [rel32:enabled] 31 c0 eb 18 ?{0,16} 48 83 c1 68 48 3d 88 fb ff ff","take":"enabled"},{"op":"add_ref","id":"ps5.data.pt_pool","neg":true}],"alternates":[{"added_for":"13.60","why":"The 13.60 PA-to-node walk loads the base pool and its +enabled field before iterating records and testing that byte.","steps":[{"op":"pattern","scope":{"in":"text"},"bytes":"48 8d 3d [rel32:pool] 48 21 c8 48 8d 0d [rel32:enabled] eb 09 0f 1f 44 00 00 48 83 c1 68 f6 01 01","take":"enabled"},{"op":"add_ref","id":"ps5.data.pt_pool","neg":true}]}],"validators":[{"v":"lt","n":"0x68"}],"why":"The PA-to-pool-node walk tests each record's enabled byte, advancing records by 0x68; subtract the resolved pool-array base."},
+    {"id":"ps5.off.pt_pool.stride","deps":["h.layout_sony.pt_alloc"],"trunk":[{"op":"ref","id":"h.layout_sony.pt_alloc"},{"op":"pattern","scope":{"in":"func","of":"$","len":55},"bytes":"4d 6b ee [u8:x] 4f 8d 64 3d","take":"x"}],"alternates":[{"added_for":"13.60","why":"The 13.60 allocator multiplies the domain index in r15 and forms its per-domain mutex from r14.","steps":[{"op":"ref","id":"h.layout_sony.pt_alloc"},{"op":"pattern","scope":{"in":"func","of":"$","len":55},"bytes":"4d 6b ef [u8:x] 4f 8d 64 35","take":"x"}]}],"validators":[{"v":"lt","n":"0x100"}],"why":"The PT allocator multiplies the domain index by the pool-record size before taking the pool mutex."},
+    {"id":"ps5.size.pt_pool_stride","deps":["ps5.off.pt_pool.stride"],"trunk":[{"op":"ref","id":"ps5.off.pt_pool.stride"}],"alternates":[],"validators":[],"why":"The pool-record size is the byte stride used by the per-domain PT allocator."},
+    {"id":"ps5.off.ptpool_node.domain","deps":["h.layout_sony.pt_alloc"],"trunk":[{"op":"ref","id":"h.layout_sony.pt_alloc"},{"op":"pattern","scope":{"in":"func","of":"$","len":145},"bytes":"48 0f be 43 [u8:field] 48 6b c0 68","take":"field"}],"alternates":[{"added_for":"13.60","why":"The 13.60 PT allocator still reads its popped node's signed domain byte, but scales that domain into rcx rather than rax.","steps":[{"op":"ref","id":"h.layout_sony.pt_alloc"},{"op":"pattern","scope":{"in":"func","of":"$","len":150},"bytes":"48 0f be 43 [u8:field] 48 6b c8 68","take":"field"}]}],"validators":[{"v":"lt","n":"0x30"}],"why":"The page-table-node allocator reads node+domain after popping the free list and uses it to select the pool record that owns the node's backing page."},
+    {"id":"ps5.off.vm_domains.id","deps":["h.layout_sony.domain_init"],"trunk":[{"op":"ref","id":"h.layout_sony.domain_init"},{"op":"pattern","scope":{"in":"func","of":"$","len":90},"bytes":"43 89 bc 2c [u32:x] 43 89 8c 2c","take":"x"}],"alternates":[],"validators":[{"v":"lt","n":"0x1000"}],"why":"VM-domain initialization stores the input domain index into its record's id field."},
+    {"id":"ps5.off.vm_domains.flags","deps":["h.layout_sony.domain_init"],"trunk":[{"op":"ref","id":"h.layout_sony.domain_init"},{"op":"pattern","scope":{"in":"func","of":"$","len":95},"bytes":"43 89 8c 2c [u32:x] 48 89 45 c8","take":"x"}],"alternates":[],"validators":[{"v":"lt","n":"0x1000"}],"why":"VM-domain initialization stores its flags argument next to the domain id and validity fields."},
+    {"id":"ps5.off.vm_domains.array","deps":["kimports.PHYS_TO_VM_PAGE","ps5.data.vm_domains"],"trunk":[{"op":"ref","id":"kimports.PHYS_TO_VM_PAGE"},{"op":"pattern","scope":{"in":"func","of":"$","len":20},"bytes":"48 8d 0d [rel32:array] 48 8d 35","take":"array"},{"op":"add_ref","id":"ps5.data.vm_domains","neg":true}],"alternates":[],"validators":[{"v":"lt","n":"0x100"}],"why":"PHYS_TO_VM_PAGE starts a domain-range walk with a RIP-relative pointer to the records' embedded page-array pointer; subtract the independently resolved domain base."},
+    {"id":"ps5.size.domain_recsz","deps":["kimports.PHYS_TO_VM_PAGE"],"trunk":[{"op":"ref","id":"kimports.PHYS_TO_VM_PAGE"},{"op":"pattern","scope":{"in":"func","of":"$","len":115},"bytes":"49 83 c0 [u8:x] 4c 39 c0","take":"x"}],"alternates":[],"validators":[{"v":"lt","n":"0x100"}],"why":"PHYS_TO_VM_PAGE advances by the domain's embedded physical-range record size before testing the next range."},
+    {"id":"ps5.off.vm_domain_record.end","deps":["kimports.PHYS_TO_VM_PAGE","ps5.off.vm_domains.array"],"trunk":[{"op":"ref","id":"kimports.PHYS_TO_VM_PAGE"},{"op":"pattern","scope":{"in":"func","of":"$","len":160},"bytes":"4e 2b 4c 01 [s8:start_disp] 72 ?? 4a 39 7c 01 [s8:end_disp] 76 ?? 49 c1 e9 0e","take":"end_disp"},{"op":"add_ref","id":"ps5.off.vm_domains.array"}],"alternates":[{"added_for":"13.60","why":"The 13.60 physical-range walker reverses the end comparison operands and branches JAE rather than JBE; its end field remains relative to the domain's array pointer.","steps":[{"op":"ref","id":"kimports.PHYS_TO_VM_PAGE"},{"op":"pattern","scope":{"in":"func","of":"$","len":160},"bytes":"4e 2b 4c 01 [s8:start_disp] 72 ?? 4a 3b 7c 01 [s8:end_disp] 73 ?? 49 c1 e9 0e","take":"end_disp"},{"op":"add_ref","id":"ps5.off.vm_domains.array"}]}],"validators":[{"v":"lt","n":"0x28"}],"why":"PHYS_TO_VM_PAGE loads the physical-range record's exclusive end when comparing PA against its start and end; its pointer is based at the independently located domain+array field, so adding that offset converts the signed addressing displacement to record-relative +end."}
+  ]
+}

@@ -3,6 +3,21 @@
  */
 #include "ps5_cfi.h"
 #include "ps5_cfi_route.h"
+#include "ps5_fw.h"
+
+struct ps5_cfi_route_spec ps5_cfi_route_specs[PS5_ROUTE_COUNT];
+
+void ps5_cfi_bind_specs(void)
+{
+    static const enum ps5_fw_id ids[PS5_ROUTE_COUNT] = {
+        PS5_FW_PS5_CFI_ROUTE_CORE_SYSCALL, PS5_FW_PS5_CFI_ROUTE_CORE_FETCH,
+        PS5_FW_PS5_CFI_ROUTE_CORE_TRAP, PS5_FW_PS5_CFI_ROUTE_CORE_RETVAL,
+        PS5_FW_PS5_CFI_ROUTE_CORE_SENDSIG, PS5_FW_PS5_CFI_ROUTE_CORE_DISPATCH,
+        PS5_FW_PS5_CFI_ROUTE_CORE_UPCALL,
+    };
+    for (unsigned i = 0; i < PS5_ROUTE_COUNT; ++i)
+        ps5_fw_route(ids[i], &ps5_cfi_route_specs[i]);
+}
 
 static struct ps5_cfi_route routes[PS5_ROUTE_COUNT];
 static unsigned routed_mask;
@@ -61,9 +76,10 @@ unsigned ps5_cfi_remove_all(const struct ps5_bases *b)
 int ps5_cfi_verify_landing(const struct ps5_bases *b, unsigned id, ps5_u64 handler, int routed)
 {
     const struct ps5_cfi_route_spec *sp;
-    uint8_t want[PS5_ROUTE_LANDING_BYTES];
+    uint8_t want[PS5_CFI_GATED_BYTES];
     unsigned i;
-    int32_t rel;
+    ps5_u32 length;
+    const ps5_u8 *stock;
 
     if (id >= PS5_ROUTE_COUNT)
         return 1;
@@ -71,23 +87,25 @@ int ps5_cfi_verify_landing(const struct ps5_bases *b, unsigned id, ps5_u64 handl
     if (!!(routed_mask & (1u << id)) != !!routed)
         return 2;
     if (routed) {
+        unsigned bytes = id == PS5_ROUTE_SENDSIG ? PS5_CFI_GATED_BYTES : PS5_ROUTE_LANDING_BYTES;
         /* the landing's mapping is open (writable, readable) while the route is installed */
-        ps5_route_landing_bytes(want, handler);
-        for (i = 0; i < PS5_ROUTE_LANDING_BYTES; i++)
+        if (id == PS5_ROUTE_SENDSIG) {
+            if (ps5_cfi_gated_bytes(want, b->text + sp->landing_offset, handler,
+                                    b->text + ps5_fw(PS5_FW_PS5_CFI_RETURN_CORE_SENDSIG_0),
+                                    b->text + ps5_fw(PS5_FW_PS5_CFI_RETURN_CORE_SENDSIG_1)))
+                return 3;
+        } else {
+            ps5_route_landing_bytes(want, handler);
+        }
+        for (i = 0; i < bytes; i++)
             if (env->rd8(b->text + sp->landing_offset + i) != want[i])
                 return 3;
         return 0;
     }
-    /* Removed: the landing page is not read here after the removal (the removal itself verified the 32 int3 before restoring the mapping).
-     * What can be read is the thunk: it was never written and must still be `e9 rel32 cc cc cc`. */
-    rel = (int32_t)(sp->landing_offset - (sp->thunk_offset + 5));
-    if (env->rd8(b->text + sp->thunk_offset) != 0xe9)
-        return 4;
-    for (i = 0; i < 4; i++)
-        if (env->rd8(b->text + sp->thunk_offset + 1 + i) != (uint8_t)((uint32_t)rel >> (8 * i)))
-            return 5;
-    for (i = 5; i < 8; i++)
-        if (env->rd8(b->text + sp->thunk_offset + i) != 0xcc)
-            return 6;
+    /* Removed: the landing mapping is execute-only; verify the stock thunk. */
+    stock = ps5_fw_bytes(ps5_cfi_thunk_bytes_id(id), &length);
+    for (i = 0; i < length; ++i)
+        if (env->rd8(b->text + sp->thunk_offset + i) != stock[i])
+            return i < 5 ? 5 : 6;
     return 0;
 }

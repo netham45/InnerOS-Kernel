@@ -43,7 +43,7 @@ ps5_iface_callback_wait(uint64_t text_base,
     for (unsigned elapsed = 0; elapsed < timeout_ms; ++elapsed) {
         if (ps5_iface_callback_count(completion))
             return 1;
-        (void)pause_sbt("iface cb", (int64_t)(UINT64_C(1) << 32) / 1000, 0, 0x100);
+        (void)pause_sbt("iface cb", (int64_t)(UINT64_C(1) << 32) / 1000, 0, ps5_iface_value(PS5_FW_PS5_CONST_PAUSE_HARDCLOCK));
     }
     return ps5_iface_callback_count(completion) != 0;
 }
@@ -62,6 +62,8 @@ ps5_iface_private_hook_enter(struct iface_clone_extension_v1 *extension)
 static inline void
 ps5_iface_private_hook_leave(struct iface_clone_extension_v1 *extension)
 {
+    if (!extension)
+        return;
     __atomic_sub_fetch(&extension->active, 1u, __ATOMIC_ACQ_REL);
 }
 
@@ -87,7 +89,7 @@ ps5_iface_private_hook_restore_and_drain(uint64_t text_base,
     for (unsigned elapsed = 0; elapsed < timeout_ms; ++elapsed) {
         if (__atomic_load_n(&extension->active, __ATOMIC_ACQUIRE) == 0)
             return 1;
-        (void)pause_sbt("iface hook", (int64_t)(UINT64_C(1) << 32) / 1000, 0, 0x100);
+        (void)pause_sbt("iface hook", (int64_t)(UINT64_C(1) << 32) / 1000, 0, ps5_iface_value(PS5_FW_PS5_CONST_PAUSE_HARDCLOCK));
     }
     return __atomic_load_n(&extension->active, __ATOMIC_ACQUIRE) == 0;
 }

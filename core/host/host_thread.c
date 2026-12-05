@@ -26,6 +26,9 @@
 #include "host_internal.h"
 #include "lkl_mw.h"
 #include "host_ops_decl.h"
+#if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5
+#include "ps5_fw.h"
+#endif
 
 #define LAUNCH_CANCELLED 3u
 #ifdef LKL_HOST_TEST
@@ -266,7 +269,6 @@ lkl_host_thread_runstate(void *td)
  * stack pointer that point into [lo, hi) (the blob's code: probable return addresses), innermost first, adjacent duplicates dropped.  Bounded by the thread's own kernel stack
  * [td_kstack, td_kstack + td_kstack_pages * LKL_TARGET_KSTACK_UNIT), so a wrong saved pointer reads nothing.  PS5 10.60 facts (kernel_1060.bin): cpu_switch at 0x24b3c0 loads pcb = [td + 0x3f8] and saves r15 r14 r13 r12 rbp rsp rbx rip at pcb + 0, 8, 0x10, 0x18, 0x20, 0x28, 0x30, 0x38; td_kstack at td + 0x470, td_kstack_pages (u32) at td + 0x478, one page = 16 KiB, pcb = kstack + (pages << 14) - round64(fpu area) - 0x1c0 (docs/ps5_ad/thread2.md).  The saved
  * context of a running thread is stale: refuse it.  pcb_rsp is at offset 0x28 of the amd64 struct pcb (r15 r14 r13 r12 rbp rsp rbx rip, 8 bytes each: FreeBSD 11 and 14). */
-#define HOST_PCB_RSP 0x28ul
 unsigned
 lkl_host_thread_stack_scan(void *td, lkl_u64 lo, lkl_u64 hi, lkl_u64 *out, unsigned max)
 {
@@ -276,7 +278,7 @@ lkl_host_thread_stack_scan(void *td, lkl_u64 lo, lkl_u64 hi, lkl_u64 *out, unsig
 
     if (td == NULL || host_kabi == NULL || ((unsigned long)td & 7ul) != 0 || max == 0 || lo >= hi || out == NULL)
         return 0;
-    if (H_LOAD((volatile u32 *)((char *)td + host_kabi->thread_td_state)) == 4u)
+    if (H_LOAD((volatile u32 *)((char *)td + host_kabi->thread_td_state)) == LKL_TARGET_TDS_RUNNING)
         return 0;
     pcb = H_LOAD((volatile unsigned long *)((char *)td + host_kabi->thread_td_pcb));
     kstack = H_LOAD((volatile unsigned long *)((char *)td + host_kabi->thread_td_kstack));
@@ -286,7 +288,7 @@ lkl_host_thread_stack_scan(void *td, lkl_u64 lo, lkl_u64 hi, lkl_u64 *out, unsig
     top = kstack + (unsigned long)pages * (unsigned long)LKL_TARGET_KSTACK_UNIT;      /* one kernel-stack 'page' is LKL_TARGET_KSTACK_UNIT bytes: 16 KiB on the PS5 (shift 14, docs/ps5_ad/thread2.md), 4 KiB on FreeBSD */
     if (pcb < kstack || pcb + 0x40ul > top || (pcb & 7ul) != 0)
         return 0;
-    rsp = H_LOAD((volatile unsigned long *)(pcb + HOST_PCB_RSP));
+    rsp = H_LOAD((volatile unsigned long *)(pcb + LKL_TARGET_PCB_RSP_OFF));
     if (rsp < kstack || rsp >= top || (rsp & 7ul) != 0)
         return 0;
     end = rsp + 4096ul < top ? rsp + 4096ul : top;

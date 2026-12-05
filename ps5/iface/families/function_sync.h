@@ -42,7 +42,7 @@ static uint64_t ps5_sync_mutex_case(const struct ps5_sync_mutex_ops *ops,
     const char name[] = "iface mutex";
     int initialized, owned;
     ops->init(&m.word, name, NULL, options); /* MTX_DEF=0 / MTX_SPIN=1 */
-    initialized = (m.flags & 0x10000u) != 0;
+    initialized = (m.flags & ps5_iface_value(PS5_FW_PS5_CONST_LOCK_INITIALIZED)) != 0;
     IFACE_SHARED_MUTEX_INIT(&checks,
         initialized && m.name == name && m.word == 4);
     if (initialized && m.name == name && m.word == 4) {
@@ -59,7 +59,7 @@ static uint64_t ps5_sync_mutex_case(const struct ps5_sync_mutex_ops *ops,
     }
     if (initialized && m.word == 4) {
         ops->destroy(&m.word);
-        IFACE_SHARED_MUTEX_DESTROYED(&checks, !(m.flags & 0x10000u));
+        IFACE_SHARED_MUTEX_DESTROYED(&checks, !(m.flags & ps5_iface_value(PS5_FW_PS5_CONST_LOCK_INITIALIZED)));
     }
     return result_from_checks(checks);
 }
@@ -81,8 +81,8 @@ static uint64_t ps5_sync_sleep_case(const struct ps5_sync_mutex_ops *ops,
     const char name[] = "iface sleep interlock";
     ops->init(&m.word, name, NULL, 0);
     IFACE_SHARED_MUTEX_INIT(&checks,
-        (m.flags & 0x10000u) && m.word == 4 && m.name == name);
-    if ((m.flags & 0x10000u) && m.word == 4 && m.name == name) {
+        (m.flags & ps5_iface_value(PS5_FW_PS5_CONST_LOCK_INITIALIZED)) && m.word == 4 && m.name == name);
+    if ((m.flags & ps5_iface_value(PS5_FW_PS5_CONST_LOCK_INITIALIZED)) && m.word == 4 && m.name == name) {
         ops->lock(&m.word, 0, __FILE__, __LINE__);
         IFACE_SHARED_MUTEX_OWNED(&checks, (m.word & ~(uintptr_t)7) == owner);
         if ((m.word & ~(uintptr_t)7) == owner) {
@@ -93,7 +93,7 @@ static uint64_t ps5_sync_sleep_case(const struct ps5_sync_mutex_ops *ops,
                             "independent sleep start clock failed")) {
                 /* PWAIT, no PCATCH or PDROP; genuine 1ms interlocked timeout. */
                 error = sleep_fn(&channel, (struct lock_object *)(void *)&m, 90,
-                                "ifaceslp", 4294967, 0, 0x100);
+                                "ifaceslp", 4294967, 0, ps5_iface_value(PS5_FW_PS5_CONST_PAUSE_HARDCLOCK));
                 last = clock_fn((struct thread *)td, 4,
                                 (struct timespec *)(void *)&after);
                 IFACE_SHARED_WAIT_RESULT(&checks, error == 35);
@@ -119,9 +119,9 @@ static uint64_t ps5_sync_sleep_case(const struct ps5_sync_mutex_ops *ops,
         if ((m.word & ~(uintptr_t)7) == owner)
             ops->cleanup_unlock(&m.word, 0, __FILE__, __LINE__);
     }
-    if ((m.flags & 0x10000u) && m.word == 4) {
+    if ((m.flags & ps5_iface_value(PS5_FW_PS5_CONST_LOCK_INITIALIZED)) && m.word == 4) {
         ops->destroy(&m.word);
-        IFACE_SHARED_MUTEX_DESTROYED(&checks, !(m.flags & 0x10000u));
+        IFACE_SHARED_MUTEX_DESTROYED(&checks, !(m.flags & ps5_iface_value(PS5_FW_PS5_CONST_LOCK_INITIALIZED)));
     }
     return result_from_checks(checks);
 }
@@ -150,8 +150,8 @@ static uint64_t ps5_sync_sx_case(const struct ps5_sync_sx_ops *ops,
     int error;
     ops->init(sx, name, 0);
     IFACE_SHARED_SX_INIT(&checks,
-        s.word == 1 && s.name == name && (s.flags & 0x10000u));
-    if (s.word == 1 && s.name == name && (s.flags & 0x10000u)) {
+        s.word == 1 && s.name == name && (s.flags & ps5_iface_value(PS5_FW_PS5_CONST_LOCK_INITIALIZED)));
+    if (s.word == 1 && s.name == name && (s.flags & ps5_iface_value(PS5_FW_PS5_CONST_LOCK_INITIALIZED))) {
         error = ops->xlock(sx, 0, __FILE__, __LINE__);
         iface_check(&checks, error == 0, "sx_xlock returned error");
         if (error == 0) {
@@ -165,15 +165,15 @@ static uint64_t ps5_sync_sx_case(const struct ps5_sync_sx_ops *ops,
             error = ops->slock(sx, 0, __FILE__, __LINE__);
             iface_check(&checks, error == 0, "sx_slock returned error");
             if (error == 0) {
-                IFACE_SHARED_SX_SOWNED(&checks, s.word == 0x11);
+                IFACE_SHARED_SX_SOWNED(&checks, s.word == ps5_iface_value(PS5_FW_PS5_CONST_SX_SHARED_WORD));
                 ops->sunlock(sx, __FILE__, __LINE__);
             }
             IFACE_SHARED_SX_SRELEASED(&checks, s.word == 1);
-            if (s.word == 0x11)
+            if (s.word == ps5_iface_value(PS5_FW_PS5_CONST_SX_SHARED_WORD))
                 ops->cleanup_sunlock(sx, __FILE__, __LINE__);
         }
     }
-    if ((s.flags & 0x10000u) && s.word == 1) {
+    if ((s.flags & ps5_iface_value(PS5_FW_PS5_CONST_LOCK_INITIALIZED)) && s.word == 1) {
         ops->destroy(sx);
         IFACE_SHARED_SX_DESTROYED(&checks, s.word == 6);
     }
@@ -257,13 +257,13 @@ static uint64_t ps5_sync_wake_case(const struct ps5_sync_wake_ops *ops,
     /* M_WAITOK|M_ZERO, <128 bytes, before acquiring the owned mutex.
      * Keep the timer, interlock and channel pinned after success: a fetched
      * callout may arrive late and still access all three. */
-    owner = ops->allocate(sizeof(*owner), ops->type, 0x102);
+    owner = ops->allocate(sizeof(*owner), ops->type, ps5_iface_value(PS5_FW_PS5_CONST_MALLOC_WAITOK_ZERO));
     if (!iface_check(&checks, owner != NULL, "owned wake state allocation failed"))
         return result_from_checks(checks);
     timer = (struct callout *)(void *)&owner->timer;
     owner->wake = ops->wake;
     ops->mutex.init(&owner->mutex.word, "iface wake", NULL, 0);
-    if (!iface_check(&checks, (owner->mutex.flags & 0x10000u) &&
+    if (!iface_check(&checks, (owner->mutex.flags & ps5_iface_value(PS5_FW_PS5_CONST_LOCK_INITIALIZED)) &&
         owner->mutex.word == 4, "private wake interlock not initialized"))
         return result_from_checks(checks);
     ops->init_lock(timer, (struct lock_object *)(void *)&owner->mutex, 0);
@@ -288,7 +288,7 @@ static uint64_t ps5_sync_wake_case(const struct ps5_sync_wake_ops *ops,
         return IFACE_WORD(IFACE_STATUS_CALLBACK_TIMEOUT, 1, 1);
     }
     for (attempt = 0; attempt < 16 && (owner->timer.flags & 2); ++attempt)
-        (void)ops->pause("ifwake", 4294967, 0, 0x100);
+        (void)ops->pause("ifwake", 4294967, 0, ps5_iface_value(PS5_FW_PS5_CONST_PAUSE_HARDCLOCK));
     if ((owner->timer.flags & 2) || (owner->timer.iflags & 4)) {
         const uint16_t seen_flags = owner->timer.flags, seen_iflags = owner->timer.iflags;
         (void)ops->stop(timer, 1, NULL);
@@ -366,11 +366,11 @@ static uint64_t ps5_sync_thread_lock_case(void *td, const uint64_t uap[6])
         (void *(*)(size_t, struct malloc_type *, int))(uintptr_t)
         (uap[1] + PS5_BINDING_KIMPORTS_MALLOC_TEXT_OFFSET);
     if (!uap[3] || (uap[3] & 0xfff) || (uap[3] >> 48) != 0xffff ||
-        uap[3] > UINT64_MAX - 0x3c8c000u)
+        uap[3] > UINT64_MAX - ps5_iface_value(PS5_FW_PS5_CONST_KERNEL_IMAGE_BYTES))
         return IFACE_WORD(IFACE_STATUS_FAIL, 1, 1);
     /* 192-byte lifecycle state plus four result bytes remain pinned even
      * after a successful dtor observation: a fetched callback may arrive. */
-    result = allocate(sizeof(*result), type, 0x102);
+    result = allocate(sizeof(*result), type, ps5_iface_value(PS5_FW_PS5_CONST_MALLOC_WAITOK_ZERO));
     if (!result)
         return IFACE_WORD(IFACE_STATUS_FAIL, 1, 1);
     args.lock = (void (*)(void *, int, const char *, int))(uintptr_t)
@@ -398,7 +398,7 @@ static int ps5_sync_context(void *td, uint64_t text)
     uintptr_t current;
     if (!td || ((uintptr_t)td & 7) || ((uintptr_t)td >> 48) != 0xffff ||
         !text || (text & 0xfff) || (text >> 48) != 0xffff ||
-        text > UINT64_MAX - 0xcc0000u)
+        text > UINT64_MAX - ps5_iface_value(PS5_FW_PS5_CONST_KERNEL_TEXT_BYTES))
         return 0;
     __asm__ volatile("movq %%gs:0, %0" : "=r"(current));
     return current == (uintptr_t)td &&
@@ -484,7 +484,7 @@ static uint64_t ps5_iface_function_sync(unsigned index, void *td,
     if (family == 5) {
         int64_t tick;
         if (!uap[3] || (uap[3] & 0xfff) || (uap[3] >> 48) != 0xffff ||
-            uap[3] > UINT64_MAX - 0x3c8c000u)
+            uap[3] > UINT64_MAX - ps5_iface_value(PS5_FW_PS5_CONST_KERNEL_IMAGE_BYTES))
             return IFACE_WORD(IFACE_STATUS_FAIL, 1, 1);
         tick = *(const volatile int64_t *)(uintptr_t)
             (uap[3] + PS5_BINDING_SYMBOL_TICK_SBT_DATA_OFFSET);
@@ -497,7 +497,7 @@ static uint64_t ps5_iface_function_sync(unsigned index, void *td,
         struct ps5_sync_wake_ops callback;
         int64_t tick;
         if (!uap[3] || (uap[3] & 0xfff) || (uap[3] >> 48) != 0xffff ||
-            uap[3] > UINT64_MAX - 0x3c8c000u)
+            uap[3] > UINT64_MAX - ps5_iface_value(PS5_FW_PS5_CONST_KERNEL_IMAGE_BYTES))
             return IFACE_WORD(IFACE_STATUS_FAIL, 1, 1);
         tick = *(const volatile int64_t *)(uintptr_t)
             (uap[3] + PS5_BINDING_SYMBOL_TICK_SBT_DATA_OFFSET);

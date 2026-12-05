@@ -19,6 +19,8 @@
  *   LKL_TARGET_KSTACK_UNIT   bytes of one `pages` unit of a kernel thread's stack (kproc_create/kproc_kthread_add `pages`, td_kstack_pages): 4 KiB on
  *                          FreeBSD, 16 KiB on the PS5 (vm_thread_new 0x560810: kva_alloc((pages << 14) + 0x4000)).
  *   LKL_TARGET_KTHREAD_PAGES `pages` of every LKL kthread: 32 x 4 KiB = 128 KiB on FreeBSD, 8 x 16 KiB = 128 KiB on the PS5 (the PS5 clamps `pages` to 32).
+ *   LKL_TARGET_PCB_RSP_OFF / LKL_TARGET_TDS_RUNNING  saved PCB stack-pointer offset and running-thread state used by the host stack sampler.
+ *                          Native FreeBSD keeps its existing values; PS5 resolves both from the bound firmware table (C use only).
  *   LKL_TARGET_VMALLOC_RESERVE bytes of KVA host_mem reserves behind the RAM for Linux's hosted vmalloc window: FreeBSD 4 GiB; PS5 256 MiB.
  *                          These sizes must match the target's LKL_VMALLOC_WINDOW: percpu areas are allocated from the TOP of Linux's window,
  *                          so a larger kernel range fails to map immediately even if ordinary bottom-up vmalloc appears to work. PS5 limits
@@ -49,6 +51,8 @@
 #define LKL_TARGET_PMAP_GRANULE 16384
 #define LKL_TARGET_STACK_GUARD  16384
 #define LKL_TARGET_KSTACK_UNIT  16384
+#define LKL_TARGET_PCB_RSP_OFF ps5_fw(PS5_FW_PS5_OFF_HOST_PCB_RSP)
+#define LKL_TARGET_TDS_RUNNING ps5_fw(PS5_FW_HELPERS_THREAD_RUNNING_STATE)
 #define LKL_TARGET_KTHREAD_PAGES 8
 #define LKL_TARGET_VMALLOC_RESERVE (256ull << 20)   /* PS5: every 2 MiB of new kernel KVA costs the kernel one page-table page from a ~8000-page pool for the whole OS (ps5_ptpool.h): 128 pages, not 256 */
 #define LKL_TARGET_TRACK_LEAVERS 1
@@ -125,6 +129,8 @@
 #define LKL_TARGET_PMAP_GRANULE 4096
 #define LKL_TARGET_STACK_GUARD  4096
 #define LKL_TARGET_KSTACK_UNIT  4096
+#define LKL_TARGET_PCB_RSP_OFF 0x28
+#define LKL_TARGET_TDS_RUNNING 4
 #define LKL_TARGET_KTHREAD_PAGES 32
 #define LKL_TARGET_VMALLOC_RESERVE (4ull << 30)
 #define LKL_TARGET_TRACK_LEAVERS 0

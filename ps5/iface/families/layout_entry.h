@@ -12,9 +12,9 @@ struct thread; struct syscall_args;
  * Console 2026-11-19 (diag-getpid-bytes `e9 f3 e1 03 00` at TEXT+0x2b6a38 -> TEXT+0x2f4c30 = typed sys_getpid):
  * the slot may equal the typed function OR its thunk. Thunk offsets are read-only observations of the live slots
  * (sysent[20].sy_call, sv_fetch_syscall_args, sv_set_syscall_retval); no kernel text byte is read here. */
-#define PS5_THUNK_SYS_GETPID_OFFSET 0x2b6a38ULL
-#define PS5_THUNK_FETCH_SYSCALL_ARGS_OFFSET 0x2b64c8ULL
-#define PS5_THUNK_SET_SYSCALL_RETVAL_OFFSET 0x2b3c40ULL
+#define PS5_THUNK_SYS_GETPID_OFFSET ps5_iface_value(PS5_FW_PS5_FUNC_THUNK_SYS_GETPID_OFFSET)
+#define PS5_THUNK_FETCH_SYSCALL_ARGS_OFFSET ps5_iface_value(PS5_FW_PS5_FUNC_FETCH_SYSCALL_ARGS_THUNK)
+#define PS5_THUNK_SET_SYSCALL_RETVAL_OFFSET ps5_iface_value(PS5_FW_PS5_FUNC_THUNK_SET_SYSCALL_RETVAL_OFFSET)
 static int
 ps5_entry_native_target(uintptr_t observed, uintptr_t expected)
 {
@@ -85,8 +85,6 @@ struct ps5_entry_output {
     uint64_t words[11];
     uint64_t after;
 };
-_Static_assert(sizeof(((struct ps5_entry_output *)0)->words) == PS5_BINDING_KABI_SIZE_SYSCALL_ARGS_VALUE,
-               "target syscall fetch output operational capacity");
 
 static int
 ps5_entry_fetch(struct iface_checks *checks, void *td, const uint64_t uap[6],
@@ -286,7 +284,7 @@ ps5_entry_probe(unsigned operation, unsigned field, void *td, const uint64_t uap
         }
     } else if (operation == 12) {
         uint32_t flags = *(const uint32_t *)(vector + field);
-        iface_check(&checks, (flags & 0xff) == 9 && (flags & 0x10000) != 0 &&
+        iface_check(&checks, (flags & 0xff) == 9 && (flags & ps5_iface_value(PS5_FW_PS5_CONST_LOCK_INITIALIZED)) != 0 &&
             *(const uint64_t *)(frame + PS5_BINDING_KABI_OFFSET_TRAPFRAME_TF_CS_FIELD_OFFSET) == PS5_BINDING_KABI_CONSTANT_UCODESEL_VALUE,
             "live vector advertises FreeBSD LP64 consistently with independent user execution selector");
     }

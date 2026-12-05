@@ -1,11 +1,11 @@
-"""Host port of the standalone module loader's blob validator (`phase3_blob_validate`).
+"""Host port of the standalone module loader's PS5BLB1 validator.
 
-Same checks, same order, same error codes (-1 .. -11) as `phase3_module1060.c` of the recorded loader
-copy (`ps5/loader-patches/loader.lock.json`).  Used by the console deploy path to refuse a blob offline
-that the loader would refuse on the console, and by `tests/ps5_loader_deploy_host.py`, which also
-cross-checks the port against the C validator.
+The release validator enforces the compiled firmware-table ID set; pinned tests of
+the original loader may explicitly pass ``require_table=False`` for its old format.
 """
 import hashlib
+from pathlib import Path
+import re
 import struct
 
 MAGIC = b'PS5BLB1\0'
@@ -19,7 +19,18 @@ TABLE_ERROR, SEGMENT_ERROR, ENTRY_ERROR, SYSCALL_ERROR, DIGEST_ERROR, LEAF_CONFL
 NAMES = {0: 'OK', -1: 'TRUNCATED', -2: 'MAGIC', -3: 'VERSION', -4: 'SIZE', -5: 'CAP', -6: 'TABLE',
          -7: 'SEGMENT', -8: 'ENTRY', -9: 'SYSCALL', -10: 'DIGEST', -11: 'LEAF_CONFLICT'}
 
-FIRMWARE_MASK_1060_REGULAR = 1
+
+def table_id_tag():
+    """ID-set SHA-256 fingerprint, namespaced by the wire-table schema version."""
+    root = Path(__file__).resolve().parents[1]
+    header = (root / 'core/target/ps5/ps5_fw_ids.h').read_text()
+    match = re.search(r'^#define PS5_FW_ID_SET_SHA256 "([0-9a-f]{64})"$', header, re.M)
+    schema = re.search(r'^#define PS5_FW_TABLE_VERSION (\d+)u$',
+                       (root / 'ps5/fw/table/ps5_fw_table.h').read_text(), re.M)
+    if not match or not schema or int(schema.group(1)) > 255:
+        raise ValueError('generated firmware-table ID-set digest or schema is missing')
+    return int.from_bytes(bytes.fromhex(match.group(1))[:8], 'little') ^ (int(schema.group(1)) << 56)
+
 MAX_SEGMENTS = 8
 INIT_SYSCALL, DISPATCH_SYSCALL = 500, 504
 SEG_R, SEG_W, SEG_X = 1, 2, 4
@@ -43,8 +54,8 @@ def _overlap(a, an, b, bn):
     return a < b + bn and b < a + an
 
 
-def validate(data):
-    """Return (code, view). code is 0 or the loader's negative error; view is a dict when decodable."""
+def validate(data, *, require_table=True):
+    """Return (code, view). Release blobs must carry the compiled table ID-set tag."""
     view = {}
     if len(data) < HEADER.size:
         return TRUNCATED, view
@@ -58,7 +69,7 @@ def validate(data):
         return VERSION_ERROR, view
     if file_size != len(data) or not image_size or image_size > U64:
         return SIZE_ERROR, view
-    if caps or fw_mask != FIRMWARE_MASK_1060_REGULAR or fini_offset:
+    if caps or fw_mask != (table_id_tag() if require_table else 1) or fini_offset:
         return CAP_ERROR, view
     if not segment_count or segment_count > MAX_SEGMENTS or syscall_count != 2:
         return TABLE_ERROR, view

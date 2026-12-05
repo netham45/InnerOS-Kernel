@@ -1,22 +1,32 @@
 #!/usr/bin/env python3
 """Host test of the default-off LKL_PRI_GUEST (born priority) and LKL_PRI_RESCUE (starved lease holder lent a priority) policies of core/target/ps5/ps5_pri.c; mutual exclusion; a default build has neither."""
+import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 INC = ['-Icore/include', '-Icore/dev', '-Icore/host', '-Icore/entry', '-Icore/mm', '-Icore/vec', '-Icore/bridge', '-Icore/target/ps5', '-Ikernel/arch/lkl/include']
 CC = ['gcc', '-std=gnu11', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unused-function', '-DLKL_TARGET_PS5=1', '-DPS5_PRI_HOST']
+FW = ROOT / 'core/target/ps5/ps5_fw.c'
+GEN = ROOT / 'tools/ps5-fw-table-gen.py'
+
+def golden(tmp):
+    path = Path(tmp) / 'golden.bin'
+    if not path.exists():
+        subprocess.run([sys.executable, str(GEN), '--check', '--golden-table', str(path)], check=True, cwd=ROOT)
+    return {**os.environ, 'PS5_FW_GOLDEN_TABLE': str(path)}
 
 
 class PriGuest(unittest.TestCase):
     def build_run(self, flags, name):
         with tempfile.TemporaryDirectory(dir=ROOT / 'build') as tmp:
             exe = Path(tmp) / name
-            r = subprocess.run(CC + flags + INC + [str(ROOT / 'tests/ps5_pri_guest_host.c'), '-o', str(exe)], capture_output=True, text=True, cwd=ROOT)
+            r = subprocess.run(CC + flags + ['-Itests'] + INC + [str(ROOT / 'tests/ps5_pri_guest_host.c'), str(FW), '-o', str(exe)], capture_output=True, text=True, cwd=ROOT)
             self.assertEqual(r.returncode, 0, r.stderr)
-            r = subprocess.run([str(exe)], capture_output=True, text=True)
+            r = subprocess.run([str(exe)], capture_output=True, text=True, env=golden(tmp))
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertIn('ps5_pri_guest_host: ok', r.stdout)
 
@@ -61,7 +71,7 @@ class PriGuest(unittest.TestCase):
             ('guest: capped thread not refused', ['-DLKL_PRI_GUEST=740', '-DGUEST_TEST'], '        if (n.flag < 0) {', '        if (0) {'),
             ('guest: a worse thread is improved', ['-DLKL_PRI_GUEST=740', '-DGUEST_TEST'], '} else if (n.base >= (unsigned)LKL_PRI_GUEST && n.user >= (unsigned)LKL_PRI_GUEST && n.pri >= (unsigned)LKL_PRI_GUEST) {', '} else if (0) {'),
             ('rescue: lend never ended', ['-DLKL_PRI_RESCUE=710', '-DRESCUE_TEST'], '            sched_unlend_fn(td, (unsigned)PS5_PRI_UNLEND_NONE);\n            __atomic_store_n(&rescued, NULL', '            __atomic_store_n(&rescued, NULL'),
-            ('rescue: no state re-check under the thread lock', ['-DLKL_PRI_RESCUE=710', '-DRESCUE_TEST'], '    if (st == 2u || st == 3u) {', '    if ((void)st, 1) {'),
+            ('rescue: no state re-check under the thread lock', ['-DLKL_PRI_RESCUE=710', '-DRESCUE_TEST'], '    if (st == PS5_RUNSTATE_CAN_RUN || st == PS5_RUNSTATE_RUNQ) {', '    if ((void)st, 1) {'),
             ('rescue: lends on the first Q tick', ['-DLKL_PRI_RESCUE=710', '-DRESCUE_TEST'], '    if (++rq.run < LKL_PRI_RESCUE_TICKS ||', '    if (++rq.run < 1 ||'),
             ('rescue: more than one lend at a time', ['-DLKL_PRI_RESCUE=710', '-DRESCUE_TEST'], '    if (__atomic_load_n(&rescued, __ATOMIC_ACQUIRE) != NULL) {   /* one lend', '    if (0) {   /* one lend'),
             ('rr: class never stored', ['-DLKL_PRI_GUEST=740', '-DLKL_PRI_GUEST_RR=1', '-DRR_TEST'], '            *(volatile unsigned short *)(b + PS5_TD_PRI_CLASS) = (unsigned short)PS5_CLASS_RT_RR;\n', ''),
@@ -70,17 +80,17 @@ class PriGuest(unittest.TestCase):
             ('rr: the priority is lowered with the class', ['-DLKL_PRI_GUEST=740', '-DLKL_PRI_GUEST_RR=1', '-DRR_TEST'], '            *(volatile unsigned short *)(b + PS5_TD_PRI_CLASS) = (unsigned short)PS5_CLASS_RT_RR;\n', '            *(volatile unsigned short *)(b + PS5_TD_PRI_CLASS) = (unsigned short)PS5_CLASS_RT_RR;\n            *(volatile unsigned short *)(b + PS5_TD_PRIORITY) = 600;\n'),
             ('halt: a better thread is lent', ['-DLKL_PRI_HALT_BOOST=710', '-DHALT_TEST'], '        } else if (p.pri <= (unsigned)LKL_PRI_HALT_BOOST) { /* already as good', '        } else if (0) { /* already as good'),
             ('halt: a capped thread is lent', ['-DLKL_PRI_HALT_BOOST=710', '-DHALT_TEST'], '        if ((unsigned)p.flag >> 31) {                       /* sched_lend_prio would cap it at 255: never over-boost */\n            __atomic_fetch_add(&hb.refused', '        if (0) {\n            __atomic_fetch_add(&hb.refused'),
-            ('halt: a kernel-lent thread is lent', ['-DLKL_PRI_HALT_BOOST=710', '-DHALT_TEST'], '        } else if (*(const volatile unsigned *)((const volatile unsigned char *)td + PS5_TD_FLAGS) & 1u) {     /* the kernel lends to it already */', '        } else if (0) {'),
+            ('halt: a kernel-lent thread is lent', ['-DLKL_PRI_HALT_BOOST=710', '-DHALT_TEST'], '        } else if (*(const volatile unsigned *)((const volatile unsigned char *)td + PS5_TD_FLAGS) & ps5_fw(PS5_FW_PS5_CONST_TD_FLAGS_LENT)) { /* the kernel lends to it already */', '        } else if (0) {'),
             ('halt: only the first thread', ['-DLKL_PRI_HALT_BOOST=710', '-DHALT_TEST'], '        td = *(void *volatile *)((unsigned char *)td + PS5_TD_PLIST_NEXT);', '        td = NULL;'),
             ('halt: unbounded walk', ['-DLKL_PRI_HALT_BOOST=710', '-DHALT_TEST'], 'while (td != NULL && n < PS5_HALT_BOOST_MAX) {', 'while (td != NULL && n < 100000u) {'),
             ('halt: thread not locked', ['-DLKL_PRI_HALT_BOOST=710', '-DHALT_TEST'], '            ki->thread_lock_flags_(td, 0, "lkl", 0);\n#endif\n            sched_lend_fn(td, (unsigned)LKL_PRI_HALT_BOOST);', '#endif\n            sched_lend_fn(td, (unsigned)LKL_PRI_HALT_BOOST);'),
             ('halt: role ignored', ['-DLKL_PRI_HALT_BOOST=710', '-DHALT_TEST'], '    if (role == LKL_PRI_ROLE_DYING) {\n        halt_boost(td);', '    if (0) {\n        halt_boost(td);'),
             ('rescue: no owner re-check before the thread lock', ['-DLKL_PRI_RESCUE=710', '-DRESCUE_TEST'], '    if (vec_ktask_of(td) == NULL || ps5_prof_owner_now() != td) {', '    if (0) {'),
-            ('rescue: no lock-free state check before the thread lock', ['-DLKL_PRI_RESCUE=710', '-DRESCUE_TEST'], '    if (st != 2u && st != 3u) {', '    if (0) {'),
+            ('rescue: no lock-free state check before the thread lock', ['-DLKL_PRI_RESCUE=710', '-DRESCUE_TEST'], '    if (st != PS5_RUNSTATE_CAN_RUN && st != PS5_RUNSTATE_RUNQ) {', '    if (0) {'),
             ('ceiling: never ended at LEAVE', ['-DLKL_PRI_CEILING=710', '-DCEILING_TEST'], '        sched_unlend_fn(td, (unsigned)PS5_PRI_UNLEND_NONE);\n        ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);\n        __atomic_store_n(&kt->pri_slept, 0u', '        ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);\n        __atomic_store_n(&kt->pri_slept, 0u'),
             ('ceiling: a better thread is lent', ['-DLKL_PRI_CEILING=710', '-DCEILING_TEST'], '    if (p.pri <= (unsigned)LKL_PRI_CEILING) {', '    if (0) {'),
             ('ceiling: a capped thread is lent', ['-DLKL_PRI_CEILING=710', '-DCEILING_TEST'], '    if ((unsigned)p.flag >> 31) {                           /* sched_lend_prio would cap it at 255: never over-boost */', '    if (0) {'),
-            ('ceiling: a kernel-lent thread is lent', ['-DLKL_PRI_CEILING=710', '-DCEILING_TEST'], '    if (*(const volatile unsigned *)((const volatile unsigned char *)td + PS5_TD_FLAGS) & 1u) {     /* the kernel lends to it right now: not ours to end */', '    if (0) {'),
+            ('ceiling: a kernel-lent thread is lent', ['-DLKL_PRI_CEILING=710', '-DCEILING_TEST'], '    if (*(const volatile unsigned *)((const volatile unsigned char *)td + PS5_TD_FLAGS) & ps5_fw(PS5_FW_PS5_CONST_TD_FLAGS_LENT)) { /* the kernel lends to it right now: not ours to end */', '    if (0) {'),
             ('ceiling: a non-endpoint thread is lent', ['-DLKL_PRI_CEILING=710', '-DCEILING_TEST'], '    if (kt == NULL) {                                       /* not an endpoint thread', '    if (0) {                                       /* not an endpoint thread'),
             ('ceiling: LEAK not counted as leaked', ['-DLKL_PRI_CEILING=710', '-DCEILING_TEST'], '    __atomic_fetch_add(leaked ? &ce.leaked : &ce.ended, 1, __ATOMIC_RELAXED);', '    __atomic_fetch_add(&ce.ended, 1, __ATOMIC_RELAXED);'),
             ('ceiling: leak not attributed to its site', ['-DLKL_PRI_CEILING=710', '-DCEILING_TEST'], '            __atomic_fetch_add(&ce.leak_site[site], 1, __ATOMIC_RELAXED);', '            __atomic_fetch_add(&ce.leak_site[site * 0u], 1, __ATOMIC_RELAXED);'),
@@ -96,9 +106,9 @@ class PriGuest(unittest.TestCase):
                 (Path(tmp) / ('p%d.c' % i)).write_text(src.replace(old, new, 1))
                 mut.write_text(test)
                 exe = Path(tmp) / ('m%d' % i)
-                r = subprocess.run(CC + flags + INC + ['-I' + str(ROOT / 'core/target/ps5'), str(mut), '-o', str(exe)], capture_output=True, text=True, cwd=ROOT)
+                r = subprocess.run(CC + flags + ['-Itests'] + INC + ['-I' + str(ROOT / 'core/target/ps5'), str(mut), str(FW), '-o', str(exe)], capture_output=True, text=True, cwd=ROOT)
                 self.assertEqual(r.returncode, 0, name + ': ' + r.stderr[-400:])
-                done = subprocess.run([str(exe)], capture_output=True, text=True)
+                done = subprocess.run([str(exe)], capture_output=True, text=True, env=golden(tmp))
                 self.assertNotEqual(done.returncode, 0, 'mutant survived: ' + name)
 
     def test_exclusive(self):

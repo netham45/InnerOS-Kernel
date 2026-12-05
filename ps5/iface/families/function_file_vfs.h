@@ -58,7 +58,7 @@ static uint64_t ps5_io_file(unsigned operation, void *td, const uint64_t uap[6])
         return ps5_io_result(checks);
     /* The same read/write null-device fixture as native ia_file; never a
      * user's path or data, never O_CREAT/TRUNC on an existing object. */
-    error = ps5_io_open(td, uap, "/dev/null", 2 | 4 | 0x100000);
+    error = ps5_io_open(td, uap, "/dev/null", 2 | 4 | ps5_iface_value(PS5_FW_PS5_CONST_OPENAT_KERNEL_FLAGS));
     if (!ps5_io_errno(&checks, error, 0, "open native null device without creating a file"))
         goto out;
     fd = (int)*(uint64_t *)((uint8_t *)td +
@@ -135,13 +135,13 @@ static uint64_t ps5_io_nameidata(void *td, const uint64_t uap[6])
         return ps5_io_result(checks);
     allocation = PS5_IO_FN(uap, PS5_IO_MALLOC,
         void *(*)(size_t, struct malloc_type *, int))
-        (4128, (void *)(uintptr_t)(uap[3] + PS5_IO_SONAME), 0x101);
+        (4128, (void *)(uintptr_t)(uap[3] + PS5_IO_SONAME), ps5_iface_value(PS5_FW_PS5_CONST_MALLOC_NOWAIT_ZERO));
     if (!iface_check(&checks, ps5_io_pointer((uintptr_t)allocation),
                      "allocate guarded target-owned nameidata"))
         return ps5_io_result(checks);
     nd = allocation + 16;
     *(uint64_t *)allocation = *(uint64_t *)(allocation + 8) = guard;
-    for (n = 0xe8; n < 4096; n++)
+    for (n = ps5_iface_value(PS5_FW_PS5_OFF_NAMEIDATA_GUARD_TAIL_START); n < 4096; n++)
         nd[n] = 0xa5;
     *(uint64_t *)(nd + 4096) = *(uint64_t *)(nd + 4104) = guard;
     PS5_IO_FN(uap, PS5_IO_CAP_INIT,
@@ -151,19 +151,21 @@ static uint64_t ps5_io_nameidata(void *td, const uint64_t uap[6])
      * the independently known null-device read invariant is EOF. */
     for (pass = 0; pass < 2; pass++) {
         const char *selected = pass ? "/dev/null/lkl-ifacetest-child" : path;
-        for (n = 0; n < 0xe8; n++)
+        for (n = 0; n < ps5_iface_value(PS5_FW_PS5_OFF_NAMEIDATA_GUARD_TAIL_START); n++)
             nd[n] = 0;
         PS5_IO_FN(uap, PS5_IO_NDINIT,
             void (*)(struct nameidata *, uint64_t, uint64_t, int, const char *, int,
                      struct vnode *, struct cap_rights *, struct thread *))
-            ((void *)nd, 0, 0x40, 1, selected, -100, NULL, NULL, td);
+            ((void *)nd, 0, ps5_iface_value(PS5_FW_PS5_CONST_NDINIT_FLAGS),
+             ps5_iface_value(PS5_FW_KABI_CONSTANT_UIO_SYSSPACE), selected, -100, NULL, NULL, td);
         iface_check(&checks, ps5_io_equal(nd +
             PS5_BINDING_HELPERS_NAMEIDATA_RIGHTS_FIELD_OFFSET,
             empty, sizeof(empty)),
                      "NDINIT initializes independently empty native rights");
         iface_check(&checks,
             *(const char **)(nd + PS5_BINDING_HELPERS_NAMEIDATA_PATH_FIELD_OFFSET) == selected &&
-            *(const uint32_t *)(nd + PS5_BINDING_HELPERS_NAMEIDATA_SEGMENT_FIELD_OFFSET) == 1 &&
+            *(const uint32_t *)(nd + PS5_BINDING_HELPERS_NAMEIDATA_SEGMENT_FIELD_OFFSET) ==
+                ps5_iface_value(PS5_FW_KABI_CONSTANT_UIO_SYSSPACE) &&
             *(const int32_t *)(nd + PS5_BINDING_HELPERS_NAMEIDATA_DIRFD_FIELD_OFFSET) == -100 &&
             *(void **)(nd + PS5_BINDING_HELPERS_NAMEIDATA_THREAD_FIELD_OFFSET) == td,
             "NDINIT preserves independent path/segment/dirfd/thread inputs");
@@ -187,19 +189,20 @@ static uint64_t ps5_io_nameidata(void *td, const uint64_t uap[6])
             /* 10.60: vn_open has already released the pathname buffer (cn_flags observed 0xc144, HASBUF 0x400 clear) */
             iface_check(&checks,
                 (*(uint64_t *)(nd + PS5_BINDING_HELPERS_NAMEIDATA_FLAGS_FIELD_OFFSET) &
-                    0x400) == 0,
+                    ps5_iface_value(PS5_FW_PS5_CONST_NAMEI_HASBUF)) == 0,
                          "successful vn_open has released the pathname buffer");
             PS5_IO_FN(uap, PS5_IO_NDFREE,
-                void (*)(struct nameidata *, uint32_t))((void *)nd, 0xffffffdfu);
+                void (*)(struct nameidata *, uint32_t))((void *)nd, ps5_iface_value(PS5_FW_LOADER_NDF_ONLY_PNBUF));
             iface_check(&checks,
                 (*(uint64_t *)(nd + PS5_BINDING_HELPERS_NAMEIDATA_FLAGS_FIELD_OFFSET) &
-                    0x400) == 0 &&
+                    ps5_iface_value(PS5_FW_PS5_CONST_NAMEI_HASBUF)) == 0 &&
                 *(struct vnode **)(nd +
                     PS5_BINDING_INLINE_STRUCT_NAMEIDATA_NI_VP_FIELD_OFFSET) == vp,
                 "NDFREE releases pathname buffer but preserves owned vnode");
             diag |= ((uint64_t)*(const uint32_t *)((uint8_t *)vp + PS5_BINDING_INLINE_STRUCT_VNODE_V_TYPE_FIELD_OFFSET) & 0xffu) << 16;
             iface_check(&checks, *(const int32_t *)((uint8_t *)vp +
-                PS5_BINDING_INLINE_STRUCT_VNODE_V_TYPE_FIELD_OFFSET) == 4,
+                PS5_BINDING_INLINE_STRUCT_VNODE_V_TYPE_FIELD_OFFSET) ==
+                    (int32_t)ps5_iface_value(PS5_FW_PS5_CONST_VCHR),
                          "owned null fixture is a character vnode");
             error = PS5_IO_FN(uap, PS5_BINDING_LOADER_VN_RDWR_TEXT_OFFSET,
                 int (*)(int, struct vnode *, void *, int, int64_t, int, int,
@@ -231,7 +234,7 @@ static uint64_t ps5_io_nameidata(void *td, const uint64_t uap[6])
             PS5_IO_FN(uap, PS5_IO_NDFREE,
                 void (*)(struct nameidata *, uint32_t))((void *)nd, 0);
         }
-        for (n = 0xe8; n < 4096 && nd[n] == 0xa5; n++)
+        for (n = ps5_iface_value(PS5_FW_PS5_OFF_NAMEIDATA_GUARD_TAIL_START); n < 4096 && nd[n] == 0xa5; n++)
             ;
         iface_check(&checks, n == 4096 && *(uint64_t *)allocation == guard &&
             *(uint64_t *)(allocation + 8) == guard &&

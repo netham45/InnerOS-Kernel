@@ -1,0 +1,54 @@
+{
+  "schema": 1,
+  "note": "Kernel images used by the offline discovery gate. Images stay outside git. Offsets are raw image offsets (text-relative, KNOWN_FACTS 55). text_end/data_start null = not yet determined (owner: tools/ps5-fw-author.py work, docs/PS5_FW_DISCOVERY_SPEC.md 5).",
+  "images": [
+    {
+      "name": "10.60",
+      "firmware": "0x10600006",
+      "path": "~/ps5_kernel/kernel_1060.bin",
+      "sha256": "fc93309f12ec9c271ee9284d69761514aa4790fea48ad6913a924543185eee01",
+      "size": 63488000,
+      "base": "0xffffffff9bc50000",
+      "text_end": "0xcc0000",
+      "data_start": "0xcc0000",
+      "golden": true,
+      "soc_id": "0x00840f80"
+    },
+    {
+      "name": "13.60",
+      "firmware": "0x13600000",
+      "path": "~/ps5_kernel/kernel-13.60-live.bin",
+      "sha256": "c3f745e25dc25ee7afef89eb418b295b6334bbefe8aa17e6886483c35d78cddd",
+      "size": 103546880,
+      "base": "0xffffffff9e3f0000",
+      "text_end": "0xcc0000",
+      "data_start": "0xcc0000",
+      "golden": false,
+      "soc_id": null
+    }
+  ],
+  "data_captures": [
+    {
+      "name": "10.60-data-a",
+      "of": "10.60",
+      "path": "~/ps5_kernel/kernel-10.60-data.bin",
+      "sha256": "f5ee2e76df046e274ccaaca218a390e788842d9853762cc9b86ce1c8f8cac147",
+      "pages": "~/ps5_kernel/kernel-10.60-data.bin.pages",
+      "pages_sha256": "2367d159463cd55583be618a359480af49414bac97399ae5177b14919b616728",
+      "capture_offset_origin": "0xcc0000",
+      "base": "0xffffffffa0710000",
+      "page_size": 4096
+    },
+    {
+      "name": "10.60-data-b",
+      "of": "10.60",
+      "path": "~/ps5_kernel/kernel-10.60-data-2.bin",
+      "sha256": "33b66d000276b90863729992b7b830a04f162c86c7401f6cc3f55d8b34da7cf9",
+      "pages": "~/ps5_kernel/kernel-10.60-data-2.bin.pages",
+      "pages_sha256": "7fc0148f0b731bf0343855b5c780b6279b24fe4747315d9ca6266f41263ba140",
+      "capture_offset_origin": "0xcc0000",
+      "base": "0xffffffff86ee0000",
+      "page_size": 4096
+    }
+  ]
+}

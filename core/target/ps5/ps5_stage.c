@@ -21,6 +21,8 @@
  */
 #include "ps5_abi.h"
 #include "ps5_tables.h"
+#include "ps5_fw.h"
+#include "../../../ps5/fw/table/ps5_fw_table.h"
 #include "lkl_keep.h"
 #include "lkl_target.h"
 #include "lkl_host.h"
@@ -90,33 +92,50 @@ static ps5_u64 rd64(ps5_u64 addr)
 
 /* The stock sv_fetch_syscall_args slot of the runtime process's vector: the function itself, or (10.60 retail, observed) its CFI thunk `jmp rel32` whose target is the
  * function.  The thunk is read only after the slot is exactly where the survey puts it, so the five bytes are kernel text. */
-static int fetch_slot_ok(ps5_u64 slot, ps5_u64 text)
+static int fetch_slot_ok(ps5_u64 slot, ps5_u64 text, const ps5_u8 *wire)
 {
+    size_t len;
     const volatile ps5_u8 *t;
-    int rel;
-
-    if (slot == text + PS5_TEXT_FETCH_RAW)
+    const ps5_u8 *stock;
+    if (slot == text + ps5_fw_table_scalar(wire, PS5_FW_PS5_FUNC_FETCH_SYSCALL_ARGS))
         return 1;
-    if (slot != text + PS5_TEXT_FETCH_THUNK)
+    if (slot != text + ps5_fw_table_scalar(wire, PS5_FW_PS5_FUNC_FETCH_SYSCALL_ARGS_THUNK))
         return 0;
     t = (const volatile ps5_u8 *)(unsigned long)slot;
-    if (t[0] != 0xe9)
-        return 0;
-    rel = (int)((ps5_u32)t[1] | (ps5_u32)t[2] << 8 | (ps5_u32)t[3] << 16 | (ps5_u32)t[4] << 24);
-    return slot + 5 + (ps5_u64)(long long)rel == text + PS5_TEXT_FETCH_RAW;
+    stock = ps5_fw_table_bytes(wire, PS5_FW_PS5_BYTES_STOCK_FETCH_THUNK, &len);
+    for (size_t i = 0; i < len; ++i)
+        if (t[i] != stock[i])
+            return 0;
+    return 1;
 }
 
 static void set_result(void *td, ps5_u64 value0, ps5_u64 status)
 {
-    *(volatile ps5_u64 *)((char *)td + PS5_TD_RETVAL0) = value0;
-    *(volatile ps5_u64 *)((char *)td + PS5_TD_RETVAL1) = status;
+    const ps5_u64 off = ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_RETVAL);
+    *(volatile ps5_u64 *)((char *)td + off) = value0;
+    *(volatile ps5_u64 *)((char *)td + off + sizeof(ps5_u64)) = status;
 }
 
+static void set_result_wire(const ps5_u8 *wire, void *td, ps5_u64 value0, ps5_u64 status)
+{
+    const ps5_u64 off = ps5_fw_table_scalar(wire, PS5_FW_KABI_OFFSET_THREAD_TD_RETVAL);
+    *(volatile ps5_u64 *)((char *)td + off) = value0;
+    *(volatile ps5_u64 *)((char *)td + off + sizeof(ps5_u64)) = status;
+}
+
+static int finish_wire(const ps5_u8 *wire, void *td, unsigned req, unsigned done, ps5_u64 code)
+{
+    set_result_wire(wire, td, PS5_HELLO_RESULT, PS5_STATUS(PS5_CORE_STAGE_MAX, done, req, code));
+    return 0;
+}
+
+#if PS5_CORE_STAGE_MAX >= PS5_STAGE_BOOT
 static int finish(void *td, unsigned req, unsigned done, ps5_u64 code)
 {
     set_result(td, PS5_HELLO_RESULT, PS5_STATUS(PS5_CORE_STAGE_MAX, done, req, code));
     return 0;
 }
+#endif
 
 /* The imports the BOOT path calls (grep of host_ki->/lki-> over core/host and core/entry; endpoint/process/vector/net/mm code is not reached by a BOOT
  * without a task).  Every one is now bound to a raw entry or an adapter; the check stays so that a future table change that returns one to a refusal thunk
@@ -179,8 +198,9 @@ static int boot_blockers(void)
 
 /* PS5_STAGE_F_MEMSURVEY: what the page allocator really hands out (the number that decides how big a guest fits).  Runs after INIT, before BOOT, at most 256 MiB of 1 MiB runs
  * and 256 MiB of single pages per class, never zeroes, gives everything back before it returns. */
-/* ROUTE: install every route (PS5_ROUTE_COUNT, seven today) with a probe handler (never called), check the landing bytes (movabs rax, handler; jmp rax; int3 x20) through the kernel's own mapping, remove them all and check the
- * stock 32 x int3.  The ring line per route shows the thunk the kernel would be handed.  Any refusal or mismatch ends the test (routes removed) with PS5_E_ROUTE. */
+/* ROUTE: install every route with a probe handler (never called), verify the
+ * plain or sendsig-gated landing bytes, remove all routes and verify the stock
+ * thunks. Any refusal or mismatch ends with PS5_E_ROUTE. */
 static int ps5_route_probe_handler(void)
 {
     return 0;
@@ -315,9 +335,11 @@ int ps5_attach_run(void *td, const struct ps5_bases *b, ps5_u64 *detail)
         const ps5_u32 thr = *(const volatile ps5_u32 *)(slot + ps5_kabi.sysent_sy_thrcnt);
         const ps5_u64 fetch = *(const volatile ps5_u64 *)(lkl_keep.ctl_mem.vec + ps5_kabi.sysentvec_sv_fetch_syscall_args);
         const ps5_u64 call = *(const volatile ps5_u64 *)(slot + ps5_kabi.sysent_sy_call);
-        const ps5_u64 fx = fetch - (b->text + PS5_CFI_TABLE_RAW), cx = call - (b->text + PS5_CFI_TABLE_RAW);
+        const ps5_u64 table = ps5_fw_text(PS5_FW_PS5_CFI_TABLE_SYSCALL, b);
+        const ps5_u64 fx = fetch - table, cx = call - table;
 
-        if (!(thr & 1) || ((fx >> 3) | (fx << 61)) > PS5_CFI_TABLE_LAST || ((cx >> 3) | (cx << 61)) > PS5_CFI_TABLE_LAST) {
+        if (!(thr & ps5_kabi.k_SY_THR_STATIC) || ((fx >> 3) | (fx << 61)) > ps5_fw(PS5_FW_PS5_CONST_CFI_TABLE_LAST) ||
+            ((cx >> 3) | (cx << 61)) > ps5_fw(PS5_FW_PS5_CONST_CFI_TABLE_LAST)) {
             lkl_printf("ps5: attach refused: slot %u thrcnt=%x fetch=%llx call=%llx (needs SY_THR_STATIC and both inside the CFI thunk table)\n", num, thr, fetch, call);
             (void)ps5_cfi_remove_all(b);
             *detail = 3 | ((ps5_u64)(thr & 0xff) << 8);
@@ -371,16 +393,29 @@ static void run_dmem_units(ps5_u64 text)
 {
     unsigned n;
 
-    lkl_printf("ps5: dmem pool globals: %llx(0x3a15fb8) %llx(0x3a1c0b8) %llx(0x3a1c0c0) %llx(0x3a1c208)\n", rd64(text + 0x3a15fb8ull), rd64(text + 0x3a1c0b8ull), rd64(text + 0x3a1c0c0ull),
-               rd64(text + 0x3a1c208ull));
-    lkl_printf("ps5: dmap idx pml4=%llx pdp=%llx (DMAP_BASE = ffff800000000000 | pml4<<39 | pdp<<30)\n", rd32s(text + PS5_RAW_DMAP_PML4_IDX), rd32s(text + PS5_RAW_DMAP_PDP_IDX));
-    for (n = 0; n < PS5_DMEM_NUNITS; n++) {
-        const ps5_u64 u = text + PS5_RAW_DMEM_UNITS + (ps5_u64)n * PS5_DMEM_UNIT_STRIDE;
-        int areas = *(const volatile signed char *)(unsigned long)(u + 0x8e), i;
-
-        lkl_printf("ps5: dmem unit %u at %llx: areas=%d root=%llx\n", n, u, areas, rd64(u + 0x48));
+    lkl_printf("ps5: dmem pool globals: %llx(%#llx) %llx(%#llx) %llx(%#llx) %llx(%#llx)\n",
+               rd64(text + ps5_fw(PS5_FW_PS5_DATA_DMEM_POOL_GLOBAL_0)),
+               ps5_fw(PS5_FW_PS5_DATA_DMEM_POOL_GLOBAL_0),
+               rd64(text + ps5_fw(PS5_FW_PS5_DATA_DMEM_POOL_GLOBAL_1)),
+               ps5_fw(PS5_FW_PS5_DATA_DMEM_POOL_GLOBAL_1),
+               rd64(text + ps5_fw(PS5_FW_PS5_DATA_DMEM_POOL_GLOBAL_2)),
+               ps5_fw(PS5_FW_PS5_DATA_DMEM_POOL_GLOBAL_2),
+               rd64(text + ps5_fw(PS5_FW_PS5_DATA_DMEM_POOL_GLOBAL_3)),
+               ps5_fw(PS5_FW_PS5_DATA_DMEM_POOL_GLOBAL_3));
+    lkl_printf("ps5: dmap idx pml4=%llx pdp=%llx\n",
+               rd32s(text + ps5_fw(PS5_FW_PS5_DATA_DMAP_PML4_IDX)),
+               rd32s(text + ps5_fw(PS5_FW_PS5_DATA_DMAP_PDP_IDX)));
+    for (n = 0; n < ps5_fw(PS5_FW_PS5_CONST_DMEM_NUNITS); n++) {
+        const ps5_u64 u = text + ps5_fw(PS5_FW_PS5_DATA_DMEM_UNITS) +
+                          (ps5_u64)n * ps5_fw(PS5_FW_PS5_CONST_DMEM_UNIT_STRIDE);
+        int areas = *(const volatile signed char *)(unsigned long)(u + ps5_fw(PS5_FW_PS5_OFF_DMEM_UNIT_AREAS)), i;
+        lkl_printf("ps5: dmem unit %u at %llx: areas=%d root=%llx\n", n, u, areas,
+                   rd64(u + ps5_fw(PS5_FW_PS5_OFF_DMEM_UNIT_ROOT)));
         for (i = 0; i < areas && i < 5; i++)
-            lkl_printf("ps5: dmem unit %u area %d: offset=%llx pa=%llx len=%llx\n", n, i, rd64(u + 0x98 + (ps5_u64)i * 0x20), rd64(u + 0xa0 + (ps5_u64)i * 0x20), rd64(u + 0xa8 + (ps5_u64)i * 0x20));
+            lkl_printf("ps5: dmem unit %u area %d: offset=%llx pa=%llx len=%llx\n", n, i,
+                       rd64(u + ps5_fw(PS5_FW_PS5_OFF_DMEM_UNIT_AREA_OFFSET) + (ps5_u64)i * ps5_fw(PS5_FW_PS5_OFF_DMEM_UNIT_AREA_STRIDE)),
+                       rd64(u + ps5_fw(PS5_FW_PS5_OFF_DMEM_UNIT_AREA_PA) + (ps5_u64)i * ps5_fw(PS5_FW_PS5_OFF_DMEM_UNIT_AREA_STRIDE)),
+                       rd64(u + ps5_fw(PS5_FW_PS5_OFF_DMEM_UNIT_AREA_LEN) + (ps5_u64)i * ps5_fw(PS5_FW_PS5_OFF_DMEM_UNIT_AREA_STRIDE)));
         dump_qwords("dmem unit raw", u, 40);
     }
 }
@@ -390,11 +425,11 @@ static void run_dmem_units(ps5_u64 text)
 static void run_dmem_available(ps5_u64 text)
 {
     typedef int (*avail_fn)(int, ps5_u64 *, ps5_u64, ps5_u64, ps5_u64 *);
-    const avail_fn avail = (avail_fn)(unsigned long)(text + PS5_RAW_DMEM_AVAILABLE);
+    const avail_fn avail = (avail_fn)(unsigned long)(text + ps5_fw(PS5_FW_PS5_FUNC_DMEM_AVAILABLE));
     const ps5_u64 end = 0x5000000000ull;
     unsigned n;
 
-    for (n = 0; n < PS5_DMEM_NUNITS; n++) {
+    for (n = 0; n < ps5_fw(PS5_FW_PS5_CONST_DMEM_NUNITS); n++) {
         ps5_u64 next = 0, total = 0, largest = 0, largest_off = 0, size, start;
         unsigned runs = 0, it;
         int rc = 0;
@@ -428,12 +463,13 @@ static void run_dmemwalk(ps5_u64 text)
 {
     unsigned n;
 
-    for (n = 0; n < PS5_DMEM_NUNITS; n++) {
-        const ps5_u64 u = text + PS5_RAW_DMEM_UNITS + (ps5_u64)n * PS5_DMEM_UNIT_STRIDE;
+    for (n = 0; n < ps5_fw(PS5_FW_PS5_CONST_DMEM_NUNITS); n++) {
+        const ps5_u64 u = text + ps5_fw(PS5_FW_PS5_DATA_DMEM_UNITS) +
+                          (ps5_u64)n * ps5_fw(PS5_FW_PS5_CONST_DMEM_UNIT_STRIDE);
         ps5_u64 queue[48];
         unsigned depth[48], head = 0, tail = 0, w;
 
-        queue[tail] = rd64(u + 0x48);
+        queue[tail] = rd64(u + ps5_fw(PS5_FW_PS5_OFF_DMEM_UNIT_ROOT));
         depth[tail++] = 0;
         if (!kptr(queue[0])) {
             lkl_printf("ps5: dmem walk unit %u: root %llx is not a kernel pointer, skipped\n", n, queue[0]);
@@ -470,36 +506,55 @@ static void dump_vm_counters(const char *when, ps5_u64 text)
     unsigned d;
 
     for (d = 0; d < 12; d++) {
-        const ps5_u64 b = text + 0x33e96a0ull + (ps5_u64)d * 0x88;
-        const ps5_u64 valid = rd32s(text + 0x3579a10ull + (ps5_u64)d * 0x8c0 + 0x8b4);
+        const ps5_u64 b = text + ps5_fw(PS5_FW_PS5_DATA_VM_COUNTERS) +
+                          (ps5_u64)d * ps5_fw(PS5_FW_PS5_OFF_VM_COUNTERS_STRIDE);
+        const ps5_u64 dom = text + ps5_fw(PS5_FW_PS5_DATA_VM_DOMAINS) +
+                            (ps5_u64)d * ps5_fw(PS5_FW_PS5_OFF_VM_DOMAINS_STRIDE);
+        const ps5_u64 valid = rd32s(dom + ps5_fw(PS5_FW_PS5_OFF_VM_DOMAINS_VALID));
 
-        const ps5_u64 dom = text + 0x3579a10ull + (ps5_u64)d * 0x8c0;
-
-        if (valid != 1 && rd32s(b + 0x80) == 0 && rd64(dom + 0x10) == 0)
+        if (valid != 1 && rd32s(b + ps5_fw(PS5_FW_PS5_OFF_VM_COUNTERS_FREE)) == 0 &&
+            rd64(dom + ps5_fw(PS5_FW_PS5_OFF_VM_DOMAINS_ARRAY)) == 0)
             continue;
-        lkl_printf("ps5: vm domain %u %s: valid=%llx reserve=%llx free=%llx +94=%llx thresh=%llx (16 KiB pages)\n", d, when, valid, rd32s(b + 0x74), rd32s(b + 0x80), rd32s(b + 0x94),
-                   rd32s(b + 0x9c));
-        if (*when == 'b') {             /* the domain struct itself, once: page array pointer (+0x10), valid (+0x8b4), id (+0x8b8), flags (+0x8bc), then the first 0x100 bytes */
-            lkl_printf("ps5: vm domain %u struct at %llx: array=%llx valid=%llx id=%llx flags=%llx\n", d, dom, rd64(dom + 0x10), rd32s(dom + 0x8b4), rd32s(dom + 0x8b8), rd32s(dom + 0x8bc));
+        lkl_printf("ps5: vm domain %u %s: valid=%llx reserve=%llx free=%llx +94=%llx thresh=%llx (16 KiB pages)\n",
+                   d, when, valid,
+                   rd32s(b + ps5_fw(PS5_FW_PS5_OFF_VM_COUNTERS_RESERVE)),
+                   rd32s(b + ps5_fw(PS5_FW_PS5_OFF_VM_COUNTERS_FREE)),
+                   rd32s(b + ps5_fw(PS5_FW_PS5_OFF_VM_COUNTERS_PLUS94)),
+                   rd32s(b + ps5_fw(PS5_FW_PS5_OFF_VM_COUNTERS_THRESH)));
+        if (*when == 'b') {
+            lkl_printf("ps5: vm domain %u struct at %llx: array=%llx valid=%llx id=%llx flags=%llx\n",
+                       d, dom,
+                       rd64(dom + ps5_fw(PS5_FW_PS5_OFF_VM_DOMAINS_ARRAY)),
+                       rd32s(dom + ps5_fw(PS5_FW_PS5_OFF_VM_DOMAINS_VALID)),
+                       rd32s(dom + ps5_fw(PS5_FW_PS5_OFF_VM_DOMAINS_ID)),
+                       rd32s(dom + ps5_fw(PS5_FW_PS5_OFF_VM_DOMAINS_FLAGS)));
             dump_qwords("vm domain struct", dom, 32);
-            /* the page-table-page pool of the domain (Ps5Mem: 0x39afd90 + d*0x68; +0x50 s32 = capacity), value only */
-            dump_qwords("vm pt pool", text + 0x39afd90ull + (ps5_u64)d * 0x68, 16);
+            dump_qwords("vm pt pool", text + ps5_fw(PS5_FW_PS5_DATA_PT_POOL) +
+                        (ps5_u64)d * ps5_fw(PS5_FW_PS5_OFF_PT_POOL_STRIDE), 16);
         }
     }
-    {   /* THE definition of the PT pool's free count: the guard's own free-list walk (ps5_ptpool_read), next to the raw words other readings use (+0x5c) */
+    {
         struct ps5_ptpool pw;
-
         if (ps5_ptpool_read(&pw) == 0)
-            lkl_printf("ps5: ptpool walk %s: free=%u capacity=%u unsure=%u raw[+0x5c]=%llu raw[+0x50]=%llu\n", when, pw.free, pw.capacity, pw.unsure,
-                       rd32s(text + 0x39afd90ull + 0x5c), rd32s(text + 0x39afd90ull + 0x50));
+            lkl_printf("ps5: ptpool walk %s: free=%u capacity=%u unsure=%u raw=%llu %llu\n",
+                       when, pw.free, pw.capacity, pw.unsure,
+                       rd32s(text + ps5_fw(PS5_FW_PS5_DATA_PT_POOL) +
+                             ps5_fw(PS5_FW_PS5_OFF_PT_POOL_FREE_RAW)),
+                       rd32s(text + ps5_fw(PS5_FW_PS5_DATA_PT_POOL) +
+                             ps5_fw(PS5_FW_PS5_OFF_PT_POOL_CAPACITY_RAW)));
     }
 }
 
 /* cap_single_mib comes from the stage argument's MiB field (0 = 256), at most 4096. */
 static void run_memsurvey(ps5_u64 text, unsigned flags, unsigned cap_single_mib)
 {
-    static const struct { const char *name; ps5_u32 req; } classes[] = { { "NORMAL", PS5_REQ_BLOCK }, { "SYSTEM", PS5_REQ_SYSTEM }, { "NORMAL+domain10", PS5_REQ_BLOCK | PS5_REQ_DOMAIN10 },
-                                                                     { "SYSTEM+domain10", PS5_REQ_SYSTEM | PS5_REQ_DOMAIN10 } };
+    const ps5_u32 normal = ps5_fw(PS5_FW_PS5_CONST_REQ_BLOCK);
+    const ps5_u32 system = ps5_fw(PS5_FW_PS5_CONST_REQ_SYSTEM);
+    const ps5_u32 domain10 = ps5_fw(PS5_FW_PS5_OFF_REQ_DOMAIN10);
+    const struct { const char *name; ps5_u32 req; } classes[] = {
+        { "NORMAL", normal }, { "SYSTEM", system },
+        { "NORMAL+domain10", normal | domain10 }, { "SYSTEM+domain10", system | domain10 },
+    };
     unsigned i;
 
     if (cap_single_mib == 0)
@@ -694,6 +749,9 @@ static int stage_boot(void *td, unsigned req, unsigned ram_mib, unsigned flags, 
 }
 #endif
 
+/* Stage 0 reads the loader-owned table without mutating the image. */
+#define finish(td, req, done, code) finish_wire(wire, td, req, done, code)
+
 #ifdef LKL_SMP
 static int stage_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, const ps5_u64 *uap)
 #else
@@ -705,6 +763,8 @@ int ps5_stage_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, cons
     const unsigned flag_arg = (unsigned)((uap[PS5_UAP_STAGE] >> PS5_STAGE_FLAG_SHIFT) & PS5_STAGE_FLAG_MASK);
     const ps5_u64 cpu_bits = uap[PS5_UAP_STAGE] & ~0xffffffffull;
     struct ps5_bases bases;
+    const ps5_u8 *wire;
+    ps5_u32 wire_size;
     ps5_u64 proc, vec, fetch;
     struct lkl_ctl_state_args st;
     struct lkl_ctl_init_args ia;
@@ -712,30 +772,38 @@ int ps5_stage_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, cons
     int e;
 
     (void)op;
+    if (!kptr(uap[PS5_UAP_FWTABLE]))
+        return PS5_E_FWTABLE;
+    wire = (const ps5_u8 *)(unsigned long)uap[PS5_UAP_FWTABLE];
+    wire_size = ps5_fw_le32(wire + 12);
+    if (ps5_fw_validate(wire, wire_size))
+        return PS5_E_FWTABLE;
     /* ---- stage 0: ARGS (loads only, from the loader's own state and the current thread) ---- */
     if (!kptr((ps5_u64)(unsigned long)ctx) || ctx->abi_version != PS5_CTX_ABI || ctx->size < PS5_CTX_SIZE ||
         ctx->generation != PS5_GENERATION || !(ctx->allowed_operations & (1ull << PS5_OP_HELLO)) ||
-        !ctx->module_base || (ctx->module_base & (LKL_TARGET_BLOB_ALIGN - 1)))
+        !ctx->module_base || (ctx->module_base & (LKL_TARGET_BLOB_ALIGN - 1)) ||
+        !kptr(ctx->scratch_base) || (ctx->scratch_base & 0xfff) ||
+        ctx->scratch_size < 0x1a000 || (ctx->scratch_size & 0xfff))
         return finish(td, req, 0, PS5_E_CTX);
     if (req > PS5_CORE_STAGE_MAX)
         return finish(td, req, 0, PS5_E_STAGE);
     if (cpu_bits && (cpu_bits != PS5_STAGE_CPUS_ALL || (req != PS5_STAGE_BOOT && req != PS5_STAGE_PROC)))
         return finish(td, req, 0, PS5_E_STAGE);
     bases.text = uap[PS5_UAP_TEXT];
-    if (!kptr(bases.text) || !kptr(uap[PS5_UAP_DATA]) || (bases.text & 0xfff) || (uap[PS5_UAP_DATA] & 0xfff) || uap[PS5_UAP_DATA] <= bases.text)
+    if (!kptr(bases.text) || (bases.text & 0xfff))
         return finish(td, req, 0, PS5_E_BASES);
-    bases.data = bases.text;            /* the loader's DATA_BASE was only validated: the survey's data offsets are relative to the image base (KNOWN_FACTS 55) */
-    ps5_saved_bases = bases;
+    bases.data = bases.text;
+    /* Wire values remain loader-owned until stage 1 has relocated the image. */
     if (!kptr((ps5_u64)(unsigned long)td))
         return finish(td, req, 0, PS5_E_TD);
-    proc = rd64((ps5_u64)(unsigned long)td + PS5_TD_PROC);
+    proc = rd64((ps5_u64)(unsigned long)td + ps5_fw_table_scalar(wire, PS5_FW_KABI_OFFSET_THREAD_TD_PROC));
     if (!kptr(proc))
         return finish(td, req, 0, PS5_E_TD);
-    vec = rd64(proc + PS5_PROC_SYSENT);
+    vec = rd64(proc + ps5_fw_table_scalar(wire, PS5_FW_KABI_OFFSET_PROC_P_SYSENT));
     if (!kptr(vec))
         return finish(td, req, 0, PS5_E_TD);
-    fetch = rd64(vec + PS5_SV_FETCH);
-    if (!fetch_slot_ok(fetch, bases.text))
+    fetch = rd64(vec + ps5_fw_table_scalar(wire, PS5_FW_KABI_OFFSET_SYSENTVEC_SV_FETCH_SYSCALL_ARGS));
+    if (!fetch_slot_ok(fetch, bases.text, wire))
         return finish(td, req, 0, PS5_E_DETAIL(PS5_E_FETCH, (fetch - bases.text) & 0xffff));
     if (ctx->module_base != (ps5_u64)(unsigned long)&lkl_blob_header)
         return finish(td, req, 0, PS5_E_ALIGN);
@@ -773,8 +841,12 @@ int ps5_stage_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, cons
     e = lkl_blob_ctl(td, LKL_CTL_STATE, &st, LKL_CALL_KERNEL);      /* first entry: relocates the image in place */
     if (e)
         return finish(td, req, PS5_STAGE_ARGS, PS5_E_DETAIL(PS5_E_RELOC, e));
-    lkl_printf("ps5: stage %u/%u text=%llx data=%llx base=%llx image=%llx state=%u\n", req, (unsigned)PS5_CORE_STAGE_MAX,
-               bases.text, uap[PS5_UAP_DATA], ctx->module_base, ctx->image_size, st.state);     /* data= is the loader's DATA_BASE, logged only */
+    if (ps5_fw_bind(wire, wire_size))
+        return finish(td, req, PS5_STAGE_ARGS, PS5_E_FWTABLE);
+    ps5_cfi_bind_specs();
+    ps5_saved_bases = bases;
+    lkl_printf("ps5: stage %u/%u text=%llx base=%llx image=%llx state=%u\n", req, (unsigned)PS5_CORE_STAGE_MAX,
+               bases.text, ctx->module_base, ctx->image_size, st.state);
     ps5_tables_build(&bases, &ps5_imports, &ps5_kabi, &ps5_stats);
     lkl_printf("ps5: tables raw=%u adapted=%u refused=%u optional=%u/%u\n", ps5_stats.raw, ps5_stats.adapted,
                ps5_stats.refused, ps5_stats.optional_bound, ps5_stats.optional_bound + ps5_stats.optional_null);
@@ -923,6 +995,8 @@ int ps5_stage_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, cons
     return finish(td, req, PS5_STAGE_INIT, PS5_E_OK);
 #endif
 }
+#undef finish
+
 
 #ifdef LKL_SMP
 int ps5_stage_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, const ps5_u64 *uap)
@@ -1021,19 +1095,28 @@ static int fini_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, co
     struct lkl_ctl_lifecycle_args lc;
     struct lkl_ctl_state_args st;
     int e;
+    const ps5_u8 *wire;
+    ps5_u32 wire_size;
 
     (void)op;
-    FINI_STEP(1);
+    /* The loader supplies the same wire pointer on HELLO and FINI. */
     if (!kptr((ps5_u64)(unsigned long)td) || !kptr((ps5_u64)(unsigned long)ctx) || uap[PS5_UAP_OP] != PS5_OP_FINI)
         return 22;
-    if (lkl_ld32(&lkl_keep.reloc_state) == 0) {
+    if (!kptr(uap[PS5_UAP_FWTABLE]))
+        return PS5_E_FWTABLE;
+    wire = (const ps5_u8 *)(unsigned long)uap[PS5_UAP_FWTABLE];
+    wire_size = ps5_fw_le32(wire + 12);
+    if (ps5_fw_validate(wire, wire_size))
+        return PS5_E_FWTABLE;
+    FINI_STEP(1);
+    if (lkl_ld32(&lkl_keep.reloc_state) == 0 || !ps5_saved_bases.text) {
         /* The core never ran (ARGS-only run, or a run that stopped before BIND): there is nothing to quiesce. */
 #ifdef LKL_SMP
         __atomic_store_n(&ps5_sealed, 1, __ATOMIC_RELEASE);
 #else
         ps5_sealed = 1;
 #endif
-        set_result(td, PS5_FINI_RESULT, PS5_STATUS(PS5_CORE_STAGE_MAX, 0, 0, PS5_E_OK));
+        set_result_wire(wire, td, PS5_FINI_RESULT, PS5_STATUS(PS5_CORE_STAGE_MAX, 0, 0, PS5_E_OK));
         return 0;
     }
     FINI_STEP(2);

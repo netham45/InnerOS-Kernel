@@ -1,9 +1,32 @@
-/* PS5 10.60 Phase 3 interface probe. Entire image remains RX. */
+/* Firmware-independent Phase 3 interface probe. Entire image remains RX. */
 #include <stddef.h>
 #include <stdint.h>
 #include "../kmod/lkl_ifacetest/iface_shared_cases.h"
 #include "iface/runtime_witness.h"
+#define PS5_IFACE_CLONE_FW_VALUE ps5_iface_value
 #include "iface/runtime/clone_extension.h"
+#include "fw/table/ps5_fw_table.h"
+
+/* Defined as external assembly data so C cannot fold pre-load zeros into
+ * reads. The loader fills this AX image region before sealing the image RX. */
+#define IFACE_STR_(x) #x
+#define IFACE_STR(x) IFACE_STR_(x)
+extern const uint8_t ps5_iface_fw_blob[PS5_IFACE_FW_BYTES];
+__asm__(".pushsection .text.ps5fw,\"ax\",@progbits\n"
+        ".balign 4096\n"
+        ".global ps5_iface_fw_blob\n"
+        ".type ps5_iface_fw_blob,@object\n"
+        "ps5_iface_fw_blob:\n"
+        ".zero " IFACE_STR(PS5_IFACE_FW_BYTES) "\n"
+        ".size ps5_iface_fw_blob, .-ps5_iface_fw_blob\n"
+        ".popsection\n");
+#define PS5_IFACE_FW_CAPACITY PS5_IFACE_FW_BYTES
+
+static inline uint64_t ps5_iface_value(enum ps5_fw_id id)
+{
+    return ps5_fw_table_scalar(ps5_iface_fw_blob, id);
+}
+#include "ps5_iface_bindings.generated.h"
 
 #define IFACE_ABI 1u
 #define IFACE_DETAIL_NONE 0xdead0de7a110deadULL
@@ -14,7 +37,7 @@
     !defined(PS5_KIMPORT_HZ_INDEX) || !defined(PS5_SYMBOL_TICK_SBT_INDEX) || \
     !defined(PS5_SYMBOL_STATHZ_INDEX) || !defined(PS5_KIMPORT_MP_NCPUS_INDEX) || \
     !defined(PS5_SYMBOL_MP_NCPUS_INDEX)
-#error PS5 binding indices must be generated from the native inventory
+#error PS5 catalog indices must be generated from the approved manifest
 #endif
 
 struct iface_context {
@@ -28,8 +51,8 @@ struct iface_context {
 struct iface_timespec { int64_t tv_sec, tv_nsec; };
 _Static_assert(sizeof(struct iface_context) == 40, "Phase 3 context ABI");
 
-/* Retval0 offset is emitted from the exact typed thread field binding. */
-#define IFACE_RETVAL0_OFFSET PS5_IFACE_RETVAL0_OFFSET
+/* Accessed only after iface_init has validated the embedded wire table. */
+#define IFACE_RETVAL0_OFFSET ps5_iface_value(PS5_FW_KABI_OFFSET_THREAD_TD_RETVAL)
 #define IFACE_MAGIC 0x4946410000000000ULL /* IFA + separate status octet */
 #define IFACE_STATUS_PASS 1u
 #define IFACE_STATUS_FAIL 2u
@@ -42,6 +65,10 @@ __attribute__((section(".text.iface_init"), used))
 int iface_init(struct iface_context *ctx, uintptr_t unused, void *thread)
 {
     (void)unused; (void)thread;
+    if (ps5_fw_le32(ps5_iface_fw_blob + 12) > PS5_IFACE_FW_CAPACITY ||
+        ps5_fw_table_validate(ps5_iface_fw_blob,
+                              ps5_fw_le32(ps5_iface_fw_blob + 12)))
+        return 22;
     return ctx && ctx->abi_version == IFACE_ABI &&
         ctx->size == sizeof(*ctx) && ctx->generation == IFACE_GENERATION ? 0 : 22;
 }
@@ -379,10 +406,8 @@ int iface_dispatch(struct iface_context *ctx, unsigned operation, void *td,
         ctx->abi_version != IFACE_ABI || ctx->size != sizeof(*ctx) ||
         ctx->generation != IFACE_GENERATION || uap[0] != IFACE_OP)
         return 22;
-    /* The 10.60 fetcher copies six register arguments even for narg=0
-     * (research/C1_syscall.md:47-65). RSI carries the TEXT base, RDX the
-     * catalog index, R10 the distinct DATA base. Witnessed family cases
-     * explicitly validate and copyin the user record carried by R9. */
+    /* RSI and R10 carry the image base. The image-resident table was
+     * validated at init and remains immutable even for kernel callbacks. */
     if (uap[2] == PS5_NANOUPTIME_INDEX || uap[2] == PS5_NANOTIME_INDEX ||
         uap[2] == PS5_ARC4RAND_INDEX) {
         if (!uap[1] || (uap[1] & 0xfff) || (uap[1] >> 48) != 0xffff)

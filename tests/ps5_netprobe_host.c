@@ -25,8 +25,23 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include "ps5_netprobe.h"
+#include "ps5_fw.h"
 #include "lkl_keep.h"
 #include "lkl_host.h"
+static void bind_golden_table(const char *path)
+{
+    unsigned char *data;
+    long n;
+    FILE *file = fopen(path, "rb");
+    if (!file || fseek(file, 0, SEEK_END) != 0 || (n = ftell(file)) <= 0 || fseek(file, 0, SEEK_SET) != 0 ||
+        (data = malloc((size_t)n)) == NULL || fread(data, 1, (size_t)n, file) != (size_t)n ||
+        ps5_fw_bind(data, (ps5_u64)n) != 0) {
+        fprintf(stderr, "failed to bind golden firmware table: %s\n", path);
+        exit(2);
+    }
+    free(data);
+    fclose(file);
+}
 
 struct lkl_keep lkl_keep;
 struct lkl_kimports lkl_core_imports;
@@ -1568,6 +1583,8 @@ static void test_table_and_signal(void)
 
 int main(int argc, char **argv)
 {
+    if (argc != 3) return 2;
+    bind_golden_table(argv[2]);
     if (argc > 1) {
         dump = fopen(argv[1], "w");
         if (!dump) {

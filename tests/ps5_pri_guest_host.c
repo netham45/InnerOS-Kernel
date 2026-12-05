@@ -4,6 +4,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include "ps5_fw_golden.h"
 #include "ps5_pri.c"                           /* the file under test, statics included */
 
 int (*lkl_host_pri_hook)(void *td, int role);
@@ -120,6 +121,7 @@ int main(void)
 {
     static struct lkl_kimports ki;
     int i = 0;
+    CHECK(ps5_fw_bind_golden() == 0);
 
     (void)i;
     memset(&ki, 0, sizeof(ki));

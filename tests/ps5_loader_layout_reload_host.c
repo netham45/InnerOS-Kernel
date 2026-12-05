@@ -11,6 +11,7 @@
 #include "runtime_exec1060.h"
 #include "loader_reinit1060.h"
 #include "loader_segment_perms1060.inc"
+#include "ps5/fw/table/ps5_fw_table.h"
 
 #define TEMP_HANDLER_MAX 192U
 #define KERNEL_ADDRESS_TEXT_BASE 0xffffffff80000000ULL
@@ -23,7 +24,23 @@ static const uint64_t journal_address = 0xffffffffb0000000ULL;
 static unsigned flush_count, run_count;
 static uint64_t flush_first, flush_last, expected_next;
 static const void *expected_pmap = (void *)0x12345000ULL;
-const fw1060_profile_t g_fw1060_profile = {.thread_retval0_offset = 0x398};
+fw1060_profile_t g_fw1060_profile;
+static uint8_t golden_table[PS5_FW_TABLE_BYTES_MAX];
+const void *g_loader_fw_table = golden_table;
+static void bind_golden(void)
+{
+  const char *path = getenv("PS5_FW_GOLDEN_TABLE");
+  FILE *file;
+  long length;
+  assert(path && (file = fopen(path, "rb")));
+  assert(!fseek(file, 0, SEEK_END) && (length = ftell(file)) > 0);
+  assert((size_t)length <= sizeof(golden_table));
+  rewind(file);
+  assert(fread(golden_table, 1, (size_t)length, file) == (size_t)length && !fclose(file));
+  assert(!ps5_fw_table_validate(golden_table, (size_t)length));
+  g_fw1060_profile.thread_retval0_offset =
+      (uint32_t)ps5_fw_table_scalar(g_loader_fw_table, PS5_FW_KABI_OFFSET_THREAD_TD_RETVAL);
+}
 static unsigned g_pad_kept;
 static uint64_t g_pad_first;
 
@@ -69,8 +86,9 @@ static void fake_invalidate(void *pmap, uint64_t va)
 static int rp_run_handler(reinit_prod_t *rp, const uint8_t *bytes, size_t n)
 {
   uint8_t *exec = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  uint8_t td[0x400];
-  const uint64_t kernel_target = KERNEL_ADDRESS_TEXT_BASE + RP_PMAP_INVALIDATE_4K_OFFSET;
+  uint8_t td[0x1000];
+  const uint64_t kernel_target = KERNEL_ADDRESS_TEXT_BASE +
+      ps5_fw_table_scalar(g_loader_fw_table, PS5_FW_PS5_FUNC_PMAP_INVALIDATE_4K);
   uint64_t host_target = (uint64_t)(uintptr_t)&fake_invalidate;
   size_t at;
   int (*handler)(void *);
@@ -154,6 +172,7 @@ static void transition(reinit_prod_t *rp, phase3_blob_view_t *v, uint64_t old, u
 }
 int main(void)
 {
+  bind_golden();
   const uint64_t m13 = 13ULL << 20, m16 = 16ULL << 20;
   phase3_blob_view_t a = layout(m13), b = layout(m16), c = layout(m13 + 0x3000), d = layout(m16 + 0x7000);
   phase3_blob_view_t ro = layout(m13), ro16 = layout(m16);

@@ -8,24 +8,25 @@
  * (the core ignores it: _fdrop may return the destructor's error for the LAST reference, the file is gone either way), an exact shm_unmap is retried once (the adapter answers EINVAL for an entry that is gone).
  */
 #include "ps5_netprobe.h"
+#include "ps5_fw.h"
 #include "lkl_keep.h"
 #include <stddef.h>
 
 extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
 
 /* ---- FreeBSD constants the core uses (core/bridge/bridge.c, core/net/net_xlate.h); every value is a FreeBSD ABI value, identical on the Sony 11 base ---- */
-#define NP_AF_UNIX       1
+#define NP_AF_UNIX ps5_fw(PS5_FW_PS5_CONST_AF_UNIX_DOMAIN)
 #define NP_SOCK_STREAM   1
-#define NP_SOCK_NONBLOCK 0x20000000
-#define NP_SOCK_CLOEXEC  0x10000000
+#define NP_SOCK_NONBLOCK ps5_fw(PS5_FW_PS5_CONST_SOCK_NONBLOCK_BIT)
+#define NP_SOCK_CLOEXEC ps5_fw(PS5_FW_PS5_CONST_SOCK_CLOEXEC_BIT)
 #define NP_SOL_SOCKET    0xffff
-#define NP_SO_NOSIGPIPE  0x0800
+#define NP_SO_NOSIGPIPE ps5_fw(PS5_FW_PS5_CONST_SO_NOSIGPIPE_BIT)
 #define NP_MSG_DONTWAIT  0x00000080
-#define NP_MSG_NOSIGNAL  0x00020000
-#define NP_M_WAITOK      0x0002
+#define NP_MSG_NOSIGNAL ps5_fw(PS5_FW_PS5_CONST_MSG_NOSIGNAL_BIT)
+#define NP_M_WAITOK ps5_fw(PS5_FW_PS5_CONST_M_WAITOK)
 #define NP_MT_CONTROL    14
 #define NP_SCM_RIGHTS    1
-#define NP_SIGPIPE       13
+#define NP_SIGPIPE ps5_fw(PS5_FW_PS5_CONST_SIGPIPE_NO)
 #define NP_EBUSY         16
 #define NP_EINVAL        22
 #define NP_EPIPE         32
@@ -33,12 +34,12 @@ extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
 #define NP_UIO_WRITE     1
 
 /* ---- Sony 10.60 descriptor table, as `fget` 0x749750 reads it (dis 0x749768-0x74979c) and `finstall` 0x748140 stores the close-on-exec byte (dis 0x7481eb-0x748210) ---- */
-#define NP_PROC_P_FD     0x48u   /* proc -> filedesc: `mov r13,[rax+0x48]` with rax = [td+8] */
-#define NP_FDT_STRIDE    0x30u   /* entry size: `lea r12,[rcx+rcx*2]; shl r12,4` */
-#define NP_FDT_FLAGS     0x30u   /* byte at fdt + fd * 0x30 + 0x30: `mov byte [rdx+rax+0x30], r15b` = (flags >> 20) & 1 (O_CLOEXEC) */
+#define NP_PROC_P_FD ps5_fw(PS5_FW_PS5_OFF_NP_PROC_P_FD) /*  proc -> filedesc: `mov r13,[rax+0x48]` with rax = [td+8] */
+#define NP_FDT_STRIDE ps5_fw(PS5_FW_PS5_SIZE_NP_FDT_STRIDE) /*  entry size: `lea r12,[rcx+rcx*2]; shl r12,4` */
+#define NP_FDT_FLAGS ps5_fw(PS5_FW_PS5_OFF_FILEDESC_TABLE_FLAGS) /*  byte at fdt + fd * 0x30 + 0x30: `mov byte [rdx+rax+0x30], r15b` = (flags >> 20) & 1 (O_CLOEXEC) */
 
 /* ---- the object and the buffers ---- */
-#define NP_PAGE          16384ull
+#define NP_PAGE ps5_fw(PS5_FW_PS5_CONST_VM_PAGE_SIZE)
 #define NP_OBJ           (16 * NP_PAGE)          /* 256 KiB */
 #define NP_OBJ_SHRUNK    (8 * NP_PAGE)           /* 128 KiB */
 #define NP_WORDS         (NP_PAGE / 8)
@@ -96,7 +97,7 @@ static long retval0(void *td)
 
 static void uio_init(lkl_u8 *uiob, struct np_iovec *iov, unsigned long len, int rw, void *td)
 {
-    lkl_zero(uiob, 160);
+    lkl_zero(uiob, ps5_fw(PS5_FW_KABI_SIZE_UIO));
     *(void **)(uiob + kab->uio_uio_iov) = iov;
     *(int *)(uiob + kab->uio_uio_iovcnt) = 1;
     *(long long *)(uiob + kab->uio_uio_offset) = 0;
@@ -109,7 +110,7 @@ static void uio_init(lkl_u8 *uiob, struct np_iovec *iov, unsigned long len, int 
 /* kern_writev / kern_readv of one kernel buffer; *resid = bytes NOT transferred */
 static int io_write(void *td, int fd, const void *buf, unsigned long len, long *resid)
 {
-    lkl_u8 uiob[160] __attribute__((aligned(8)));
+    lkl_u8 uiob[ps5_fw(PS5_FW_KABI_SIZE_UIO)] __attribute__((aligned(8)));
     struct np_iovec iov = { (void *)buf, len };
     int e;
 
@@ -121,7 +122,7 @@ static int io_write(void *td, int fd, const void *buf, unsigned long len, long *
 
 static int io_read(void *td, int fd, void *buf, unsigned long len, long *resid)
 {
-    lkl_u8 uiob[160] __attribute__((aligned(8)));
+    lkl_u8 uiob[ps5_fw(PS5_FW_KABI_SIZE_UIO)] __attribute__((aligned(8)));
     struct np_iovec iov = { buf, len };
     int e;
 
@@ -208,7 +209,7 @@ static const char *missing_import(void)
     if (kab->mbuf_m_next == LKL_KABI_ABSENT || kab->mbuf_m_data == LKL_KABI_ABSENT || kab->mbuf_m_len == LKL_KABI_ABSENT) return "kabi.mbuf";
     if (kab->uio_uio_iov == LKL_KABI_ABSENT || kab->uio_uio_iovcnt == LKL_KABI_ABSENT || kab->uio_uio_offset == LKL_KABI_ABSENT || kab->uio_uio_resid == LKL_KABI_ABSENT ||
         kab->uio_uio_segflg == LKL_KABI_ABSENT || kab->uio_uio_rw == LKL_KABI_ABSENT || kab->uio_uio_td == LKL_KABI_ABSENT) return "kabi.uio";
-    if (kab->sizeof_uio > 160) return "kabi.sizeof_uio";
+    if (kab->sizeof_uio > ps5_fw(PS5_FW_KABI_SIZE_UIO)) return "kabi.sizeof_uio";
     return NULL;
 }
 
@@ -471,11 +472,12 @@ static void copy_out(void *dst, const void *src, unsigned long n)
     lkl_copy(dst, src, n);
 }
 
-/* A control mbuf carrying SCM_RIGHTS for `fd` (FreeBSD layout: u32 len = 20, int level, int type, the int at offset 16; the mbuf holds CMSG_SPACE = 24 bytes): core/bridge/bridge.c rights_control */
+/* A control mbuf carrying SCM_RIGHTS for `fd`; the bound table supplies the Sony cmsghdr layout and CMSG_SPACE. */
 static void *rights_control(int fd)
 {
-    lkl_u32 len = 20, level = NP_SOL_SOCKET, type = NP_SCM_RIGHTS;
-    void *m = lki->m_get2(24, NP_M_WAITOK, NP_MT_CONTROL, 0);
+    const lkl_u32 space = (lkl_u32)ps5_fw(PS5_FW_PS5_SIZE_CMSGHDR_RIGHTS_SPACE);
+    lkl_u32 len = (lkl_u32)ps5_fw(PS5_FW_PS5_SIZE_CMSGHDR_RIGHTS), level = NP_SOL_SOCKET, type = NP_SCM_RIGHTS;
+    void *m = lki->m_get2((int)space, NP_M_WAITOK, NP_MT_CONTROL, 0);
     lkl_u8 *d;
 
     if (m == NULL)
@@ -483,12 +485,12 @@ static void *rights_control(int fd)
     d = *(lkl_u8 **)((lkl_u8 *)m + kab->mbuf_m_data);
     if (d == NULL)
         return m;                               /* the caller sees the missing data pointer and frees the mbuf */
-    lkl_zero(d, 24);
-    copy_out(d, &len, 4);
-    copy_out(d + 4, &level, 4);
-    copy_out(d + 8, &type, 4);
-    copy_out(d + 16, &fd, 4);
-    *(int *)((lkl_u8 *)m + kab->mbuf_m_len) = 24;
+    lkl_zero(d, space);
+    copy_out(d, &len, sizeof(len));
+    copy_out(d + ps5_fw(PS5_FW_PS5_OFF_CMSGHDR_LEVEL), &level, sizeof(level));
+    copy_out(d + ps5_fw(PS5_FW_PS5_OFF_CMSGHDR_TYPE), &type, sizeof(type));
+    copy_out(d + ps5_fw(PS5_FW_PS5_OFF_CMSGHDR_DATA), &fd, sizeof(fd));
+    *(int *)((lkl_u8 *)m + kab->mbuf_m_len) = (int)space;
     return m;
 }
 
@@ -497,6 +499,11 @@ static void *rights_control(int fd)
 static lkl_u32 rights_walk(void *td, void *chain, lkl_u32 *ncmsg, lkl_u32 *nrights)
 {
     void *m, *next;
+    const lkl_u32 header = (lkl_u32)ps5_fw(PS5_FW_PS5_SIZE_CMSGHDR_HEADER);
+    const lkl_u32 data_off = (lkl_u32)ps5_fw(PS5_FW_PS5_OFF_CMSGHDR_DATA);
+    const lkl_u32 level_off = (lkl_u32)ps5_fw(PS5_FW_PS5_OFF_CMSGHDR_LEVEL);
+    const lkl_u32 type_off = (lkl_u32)ps5_fw(PS5_FW_PS5_OFF_CMSGHDR_TYPE);
+    const lkl_u32 align_mask = (lkl_u32)ps5_fw(PS5_FW_PS5_CONST_CMSG_ALIGN_MASK);
     lkl_u32 nfd = 0;
 
     *ncmsg = *nrights = 0;
@@ -506,24 +513,24 @@ static lkl_u32 rights_walk(void *td, void *chain, lkl_u32 *ncmsg, lkl_u32 *nrigh
         long off = 0;
 
         next = *(void *const *)((const lkl_u8 *)m + kab->mbuf_m_next);
-        while (d != NULL && off + 12 <= len) {
+        while (d != NULL && off + (long)header <= len) {
             lkl_u32 clen;
             int level, type;
 
-            copy_out(&clen, d + off, 4);
-            copy_out(&level, d + off + 4, 4);
-            copy_out(&type, d + off + 8, 4);
-            if (clen < 12 || (long)clen > len - off)
+            copy_out(&clen, d + off, sizeof(clen));
+            copy_out(&level, d + off + level_off, sizeof(level));
+            copy_out(&type, d + off + type_off, sizeof(type));
+            if (clen < header || (long)clen > len - off)
                 break;
             (*ncmsg)++;
-            if (level == NP_SOL_SOCKET && type == NP_SCM_RIGHTS && clen > 16) {
-                lkl_u32 n = (clen - 16) / 4, i;
+            if (level == NP_SOL_SOCKET && type == NP_SCM_RIGHTS && clen > data_off) {
+                lkl_u32 n = (lkl_u32)((clen - data_off) / sizeof(int)), i;
 
                 (*nrights)++;
                 for (i = 0; i < n; i++) {
                     int fd;
 
-                    copy_out(&fd, d + off + 16 + 4 * i, 4);
+                    copy_out(&fd, d + off + data_off + sizeof(fd) * i, sizeof(fd));
                     if (nfd < NP_MAXFD)
                         np.s3_rfd[nfd] = fd;
                     else
@@ -531,7 +538,7 @@ static lkl_u32 rights_walk(void *td, void *chain, lkl_u32 *ncmsg, lkl_u32 *nrigh
                     nfd++;
                 }
             }
-            off += (long)((clen + 7u) & ~7u);
+            off += (long)((clen + align_mask) & ~align_mask);
         }
     }
     return nfd;
@@ -542,7 +549,7 @@ static lkl_u32 s3_body(void *td)
     lkl_u8 data = 0xa5, got = 0;
     struct np_iovec siov = { &data, 1 }, riov = { &got, 1 };
     struct np_msghdr mh;
-    lkl_u8 uiob[160] __attribute__((aligned(8)));
+    lkl_u8 uiob[ps5_fw(PS5_FW_KABI_SIZE_UIO)] __attribute__((aligned(8)));
     lkl_u64 size = 0;
     lkl_u32 flags = 0, nfd, ncmsg, nrights;
     void *control, *so, *ctl;
@@ -570,9 +577,9 @@ static lkl_u32 s3_body(void *td)
     ctl = rights_control(np.s3_obj);
     if (ctl == NULL || *(void **)((lkl_u8 *)ctl + kab->mbuf_m_data) == NULL) {
         np.s3_ctl = ctl;                        /* a data-less mbuf is freed by the release */
-        return BAD(3, PS5_NETPROBE_RIGHTS, "rights.control", 12, " m_get2(24) %s\n", ctl == NULL ? "NULL" : "no data");
+        return BAD(3, PS5_NETPROBE_RIGHTS, "rights.control", 12, " m_get2(%u) %s\n", (unsigned)ps5_fw(PS5_FW_PS5_SIZE_CMSGHDR_RIGHTS_SPACE), ctl == NULL ? "NULL" : "no data");
     }
-    OKL(3, "rights.control", " len=24\n");
+    OKL(3, "rights.control", " len=%u\n", (unsigned)ps5_fw(PS5_FW_PS5_SIZE_CMSGHDR_RIGHTS_SPACE));
     lkl_zero(&mh, sizeof(mh));
     mh.iov = &siov;
     mh.iovlen = 1;

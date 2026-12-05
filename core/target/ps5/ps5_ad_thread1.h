@@ -12,25 +12,6 @@
 
 #include "ps5_abi.h"
 
-/* Raw 10.60 entries (raw image offsets, text-relative; evidence per entry in docs/ps5_ad/thread1.md). */
-#define PS5_TH1_RAW_THREAD_ALLOC    0xb88bb0ull   /* td *thread_alloc(int pages16k): zone item + vm_thread_new + PCB; td or NULL; UNcharged (kthread_add's allocator) */
-#define PS5_TH1_RAW_THREAD_ALLOC_CHARGED 0xb88c20ull /* td *(int pages16k): the same, charged to the CURRENT process's uid (resource 10); td, NULL or (td *)-1 (charge refused) */
-#define PS5_TH1_RAW_THREAD_FREE     0xb88b10ull   /* void thread_free(td): needs td_proc (td+8); uncharges proc+0x5c4's uid unless td_pflags & TDP_KTHREAD */
-#define PS5_TH1_RAW_THREAD_LINK     0xb881d0ull   /* void thread_link(td, p): p's proc lock (p+0x148) held */
-#define PS5_TH1_RAW_THREAD_COW_GET  0xb88d50ull   /* void thread_cow_get(newtd, td): td_ucred +0x140, td_limit +0x148, td_cowgen +0x418 */
-#define PS5_TH1_RAW_THREAD_LOCK     0x4efaf0ull   /* void thread_lock_flags_(td, opts, file, line): opts/file/line are not read */
-#define PS5_TH1_RAW_MAX_THREADS     0x1a9e1b8ull  /* DATA (text-relative image offset): int max_threads_per_proc, read live (image 1500, 512 at runtime) */
-
-/* Kernel layout the adapters touch (every one proven in the doc). */
-#define PS5_TH1_TD_PROC             0x8u          /* struct thread.td_proc */
-#define PS5_TH1_TD_PFLAGS           0xecu         /* u32 td_pflags */
-#define PS5_TH1_TDP_KTHREAD         0x200000u     /* td_pflags bit that makes thread_free skip the uncharge (set by kthread_add: or [td+0xee], 0x20) */
-#define PS5_TH1_PROC_NUMTHREADS     0xb40u        /* int p_numthreads, bumped by thread_link */
-#define PS5_TH1_PROC_UIDCHARGE      0x5c4u        /* u32: the uid thread_alloc_charged charges and thread_free uncharges; 0xffffffff = none yet */
-#define PS5_TH1_PROC_INFO           0x578u        /* void *: per-process info object (NULL for most processes) the charge routines test */
-#define PS5_TH1_INFO_TYPE           0x60u         /* u32 type word of that object (0x9fe1e0: mov eax, [rdi+0x60]) */
-#define PS5_TH1_INFO_TYPE_SPECIAL   0x2000100u    /* a process with this type takes a special charge path (global 15-thread cap, kernel panic on an object-id mismatch) */
-#define PS5_TH1_EPROCLIM            67            /* Sony's thread_create returns 0x43 at the max_threads_per_proc limit (0x477bee) */
 
 struct ps5_thread1_raw {
     void *(*thread_alloc)(int pages);

@@ -2,6 +2,7 @@
  * ps5_ram.c - see ps5_ram.h.  Position independent, no libc; kernel calls only through ps5_mm_adapt (ps5_mm_raw_get) and ps5_adapt (page_block_alloc/free for the template).
  */
 #include "ps5_ram.h"
+#include "ps5_fw.h"
 #include "ps5_mm_adapt.h"
 #include "mm_pte.h"
 #include "ps5_adapt.h"
@@ -27,26 +28,29 @@ typedef ps5_u32 __attribute__((may_alias)) u32a;
 #define E_NOTSUP  95
 #define E_ACCES   13
 
-#define USER_END      0x0000800000000000ull
-#define PTE_PWT       (1ull << 3)
-#define PTE_PCD       (1ull << 4)
-#define PTE_PAT_4K    (1ull << 7)
-#define PTE_PAT_LARGE (1ull << 12)
-#define PTE_MANAGED   (1ull << 10)           /* Sony/FreeBSD software bit: the PTE belongs to a managed (pageable, pv-tracked) vm_page */
-#define LEAF_2M_FRAME 0x000fffffffe00000ull
-#define LEAF_1G_FRAME 0x000fffffc0000000ull
+#define USER_END ram_user_end
+#define PTE_PWT ram_pte_pwt
+#define PTE_PCD ram_pte_pcd
+#define PTE_PAT_4K ram_pte_pat_4k
+#define PTE_PAT_LARGE ram_pte_pat_large
+#define PTE_MANAGED ram_pte_managed
+#define LEAF_2M_FRAME ram_leaf_2m_frame
+#define LEAF_1G_FRAME ram_leaf_1g_frame
 #define LEAF_2M       (2ull << 20)
 #define LEAF_1G       (1ull << 30)
 #define CHUNK_GROUPS  256u
-#define PS5_NOLEAF_PIECE (1ull << 20)          /* piece size of kernel arena mappings when 2 MiB leaves are not allowed */                   /* groups walked per pmap-lock hold */
-
-/* the kernel image's domain structs (raw DATA offsets, TEXT-based like the other survey words): u32 valid at +0x8b4, records {start, end, pages, 0, backref} of 0x28 bytes from +0 */
-#define DOMAIN_BASE   0x3579a10ull
-#define DOMAIN_STRIDE 0x8c0ull
-#define DOMAIN_VALID  0x8b4ull
-#define DOMAIN_COUNT  12u
-#define DOMAIN_RECS   16u
-#define DOMAIN_RECSZ  0x28ull
+#define PS5_NOLEAF_PIECE ram_noleaf_piece
+static ps5_u64 ram_user_end, ram_leaf_2m_frame, ram_leaf_1g_frame, ram_noleaf_piece;
+static ps5_u64 domain_base, domain_stride, domain_valid, domain_recsz, domain_end_off;
+static ps5_u32 resident_count_off, phys_addr_off, desc_bytes;
+static ps5_u64 ram_pte_pwt, ram_pte_pcd, ram_pte_pat_4k, ram_pte_pat_large, ram_pte_managed;
+static ps5_u32 domain_count, domain_recs, resident_count_per_large_page;
+#define DOMAIN_BASE domain_base
+#define DOMAIN_STRIDE domain_stride
+#define DOMAIN_VALID domain_valid
+#define DOMAIN_COUNT domain_count
+#define DOMAIN_RECS domain_recs
+#define DOMAIN_RECSZ domain_recsz
 
 static struct {
     struct ps5_ram_run runs[PS5_RAM_MAX_RUNS];
@@ -65,6 +69,7 @@ static struct {
     void (*donor_free)(void);
     void *dproc;                             /* the process whose DMAP-mode donation this is: its process_exit handler must be bound (see donor_bound) */
 } S;
+ps5_u32 ps5_ram_desc_bytes(void) { return desc_bytes; }
 
 #define XHASH 16384u                                 /* buckets of the (pmap, va) -> slot index (a power of two) */
 static struct export_ent {
@@ -165,6 +170,26 @@ static void unlock(void)
 void ps5_ram_bind(ps5_u64 text_base)
 {
     S.text = text_base;
+    ram_user_end = ps5_fw(PS5_FW_PS5_CONST_USER_END);
+    ram_leaf_2m_frame = ps5_fw(PS5_FW_PS5_CONST_LEAF_2M_FRAME);
+    ram_leaf_1g_frame = ps5_fw(PS5_FW_PS5_CONST_LEAF_1G_FRAME);
+    ram_noleaf_piece = ps5_fw(PS5_FW_PS5_CONST_NOLEAF_PIECE);
+    domain_base = ps5_fw(PS5_FW_PS5_DATA_VM_DOMAINS);
+    domain_stride = ps5_fw(PS5_FW_PS5_SIZE_DOMAIN_STRIDE);
+    domain_valid = ps5_fw(PS5_FW_PS5_OFF_VM_DOMAIN_VALID);
+    domain_recsz = ps5_fw(PS5_FW_PS5_SIZE_DOMAIN_RECSZ);
+    domain_end_off = ps5_fw(PS5_FW_PS5_OFF_VM_DOMAIN_RECORD_END);
+    resident_count_off = (ps5_u32)ps5_fw(PS5_FW_PS5_OFF_PMAP_RESIDENT_COUNT);
+    phys_addr_off = (ps5_u32)ps5_fw(PS5_FW_KABI_OFFSET_VM_PAGE_PHYS_ADDR);
+    desc_bytes = (ps5_u32)ps5_fw(PS5_FW_KABI_SIZE_VM_PAGE);
+    ram_pte_pwt = ps5_fw(PS5_FW_PS5_CONST_PTE_PWT);
+    ram_pte_pcd = ps5_fw(PS5_FW_PS5_CONST_PTE_PCD);
+    ram_pte_pat_4k = ps5_fw(PS5_FW_PS5_CONST_PTE_PAT_4K);
+    ram_pte_pat_large = ps5_fw(PS5_FW_PS5_CONST_PTE_PAT_LARGE);
+    ram_pte_managed = ps5_fw(PS5_FW_PS5_CONST_PTE_MANAGED);
+    domain_count = (ps5_u32)ps5_fw(PS5_FW_PS5_CONST_DOMAIN_COUNT);
+    domain_recs = (ps5_u32)ps5_fw(PS5_FW_PS5_CONST_DOMAIN_RECS);
+    resident_count_per_large_page = (ps5_u32)ps5_fw(PS5_FW_PS5_CONST_RESIDENT_COUNT_PER_LARGE_PAGE);
 #ifndef PS5_HOST_TEST
     ps5_ptpool_bind(text_base);                 /* the host tests run on a scripted image: they bind the pool guard themselves when they model a pool */
 #endif
@@ -185,7 +210,7 @@ int ps5_ram_kernel_owns(ps5_u64 pa, ps5_u64 bytes)
             continue;
         for (r = 0; r < DOMAIN_RECS; r++) {
             const ps5_u64 s = *(const volatile u64a *)(dom + (ps5_u64)r * DOMAIN_RECSZ);
-            const ps5_u64 e = *(const volatile u64a *)(dom + (ps5_u64)r * DOMAIN_RECSZ + 8);
+            const ps5_u64 e = *(const volatile u64a *)(dom + (ps5_u64)r * DOMAIN_RECSZ + domain_end_off);
 
             if (e <= s)
                 break;
@@ -799,7 +824,7 @@ static int kleaf_remove(void *kpmap, ps5_u64 va)
          * has them).  Once the window is freed the kernel hands the range to anyone, and the first 4 KiB pmap_enter there on an EMPTY PDE is Sony's "pmap_enter: invalid page directory va=%#lx"
          * panic (0x8e7c50 -> 0x8e81ba, taken for every kernel VA, va >> 47 != 0).  So the original PDE goes back (the page is still empty: the leaf replaced it before anything was entered). */
         (void)__atomic_exchange_n((volatile u64a *)pde, kleaf_take(va), __ATOMIC_SEQ_CST);
-        __atomic_sub_fetch((volatile u64a *)((char *)kpmap + 0x50), 128, __ATOMIC_RELAXED);   /* pm_stats.resident_count, GROUPS: 128 per 2 MiB */
+        __atomic_sub_fetch((volatile u64a *)((char *)kpmap + resident_count_off), resident_count_per_large_page, __ATOMIC_RELAXED);
         r->invalidate_4k(kpmap, va);
         e = 0;
     }
@@ -1078,12 +1103,16 @@ static int template_ready(void)
             ;
         return __atomic_load_n(&S.tmpl_state, __ATOMIC_ACQUIRE) == 2;
     }
+    if (desc_bytes > PS5_DESC_BYTES || phys_addr_off + sizeof(ps5_u64) > desc_bytes) {
+        __atomic_store_n(&S.tmpl_state, -1, __ATOMIC_RELEASE);
+        return 0;
+    }
     m = ps5_ki_page_block_alloc(4, PS5_GROUP_BYTES);
     if (m == 0) {
         __atomic_store_n(&S.tmpl_state, -1, __ATOMIC_RELEASE);
         return 0;
     }
-    copy_bytes(S.tmpl, (const char *)m, PS5_DESC_BYTES);
+    copy_bytes(S.tmpl, (const char *)m, desc_bytes);
     ps5_ki_page_block_free(m, 4);
     __atomic_store_n(&S.tmpl_state, 2, __ATOMIC_RELEASE);
     return 1;
@@ -1093,8 +1122,8 @@ int ps5_ram_scratch_desc(void *out, ps5_u64 pa)
 {
     if (!template_ready())
         return E_NOMEM;
-    copy_bytes((char *)out, S.tmpl, PS5_DESC_BYTES);
-    *(u64a *)((char *)out + 0x30) = pa;
+    copy_bytes((char *)out, S.tmpl, desc_bytes);
+    *(u64a *)((char *)out + phys_addr_off) = pa;
     return 0;
 }
 
@@ -1265,7 +1294,7 @@ int lkl_target_ram_ctl(void *td, struct lkl_ctl_ram_args *a)
             ext[i].va = a->ext[i].va;
             ext[i].len = a->ext[i].len;
         }
-        proc = *(void *const *)((char *)td + PS5_TD_PROC);
+        proc = *(void *const *)((char *)td + ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PROC));
         if ((a->flags & LKL_RAM_F_DMAP) != 0 && !donor_bound(proc)) {
             lkl_printf("ps5: ram donate: DMAP mode refused: the donor is not BOUND (attach with FLAG_BIND: its process_exit handler restores the DMAP before the kernel frees the donated memory)\n");
             e = E_ACCES;
@@ -1292,7 +1321,7 @@ int lkl_target_ram_ctl(void *td, struct lkl_ctl_ram_args *a)
         void *vm, *proc;
         unsigned i;
 
-        proc = *(void *const *)((char *)td + PS5_TD_PROC);
+        proc = *(void *const *)((char *)td + ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PROC));
         vm = lkl_core_imports.vmspace_acquire_ref(proc);
         if (vm == 0) {
             e = LKL_EINVAL;
@@ -1810,7 +1839,7 @@ int lkl_target_rammap_ctl(void *td, struct lkl_ctl_rammap_args *a)
     case LKL_RAMMAP_QUIESCE_FAIL: {
         void *vm, *proc;
 
-        proc = *(void *const *)((char *)td + PS5_TD_PROC);
+        proc = *(void *const *)((char *)td + ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PROC));
         vm = lkl_core_imports.vmspace_acquire_ref(proc);
         if (vm == 0) {
             e = LKL_EINVAL;
@@ -1833,7 +1862,7 @@ int lkl_target_rammap_ctl(void *td, struct lkl_ctl_rammap_args *a)
     case LKL_RAMMAP_UNMAP: {
         void *vm, *proc, *pmap;
 
-        proc = *(void *const *)((char *)td + PS5_TD_PROC);
+        proc = *(void *const *)((char *)td + ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PROC));
         vm = lkl_core_imports.vmspace_acquire_ref(proc);
         if (vm == 0) {
             e = LKL_EINVAL;
@@ -2326,7 +2355,7 @@ void ps5_dmem_drop_all(void)
 int lkl_target_dmempool_ctl(void *td, struct lkl_ctl_dmempool_args *a)
 {
     int e = 0;
-    void *proc = *(void *const *)((char *)td + PS5_TD_PROC);
+    void *proc = *(void *const *)((char *)td + ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PROC));
 
     switch (a->cmd) {
     case LKL_DMEMPOOL_EXPORT_BO:
