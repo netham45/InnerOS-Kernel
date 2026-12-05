@@ -187,12 +187,21 @@ static atomic_long_t lkl_quartet_async_locked;
 static atomic_long_t lkl_quartet_async_writeback;
 static atomic_long_t lkl_quartet_async_pte_changed;
 static atomic_long_t lkl_quartet_async_lru_busy;
+static atomic_long_t lkl_quartet_async_lru_offlist;
 static atomic_long_t lkl_quartet_async_migrate_left;
 static atomic_long_t lkl_quartet_migrate_last_ref;
 static atomic_long_t lkl_quartet_migrate_last_expected;
 static atomic_long_t lkl_quartet_migrate_last_dirty;
 static atomic_long_t lkl_quartet_migrate_last_private;
 static atomic_long_t lkl_quartet_migrate_last_callback;
+static atomic_long_t lkl_quartet_migrate_ref_mismatch;
+static atomic_long_t lkl_quartet_migrate_last_unmapped_ref;
+static atomic_long_t lkl_quartet_migrate_last_unmapped_expected;
+static atomic_long_t lkl_quartet_migrate_last_unmapped_pfn;
+static atomic_long_t lkl_quartet_migrate_last_unmapped_index;
+static atomic_long_t lkl_quartet_migrate_still_mapped;
+static atomic_long_t lkl_quartet_migrate_last_mapcount;
+static atomic_long_t lkl_quartet_migrate_source_lock_busy;
 static atomic_long_t lkl_quartet_async_lru_drain_all;
 static atomic_long_t lkl_quartet_async_wait_locked;
 static atomic_long_t lkl_quartet_async_wait_writeback;
@@ -216,6 +225,26 @@ static void lkl_quartet_wait_on_folio(struct folio *folio, bool writeback)
 	current->thread.quartet_wait_folio = folio;
 	current->thread.quartet_wait_writeback = writeback;
 }
+void lkl_quartet_note_migrate_pinned(struct folio *folio, int expected)
+{
+	atomic_long_inc(&lkl_quartet_migrate_ref_mismatch);
+	atomic_long_set(&lkl_quartet_migrate_last_unmapped_ref, folio_ref_count(folio));
+	atomic_long_set(&lkl_quartet_migrate_last_unmapped_expected, expected);
+	atomic_long_set(&lkl_quartet_migrate_last_unmapped_pfn, page_to_pfn(&folio->page));
+	atomic_long_set(&lkl_quartet_migrate_last_unmapped_index, folio->index);
+}
+
+void lkl_quartet_note_migrate_mapped(struct folio *folio)
+{
+	atomic_long_inc(&lkl_quartet_migrate_still_mapped);
+	atomic_long_set(&lkl_quartet_migrate_last_mapcount, folio_mapcount(folio));
+}
+
+void lkl_quartet_note_migrate_lock_busy(void)
+{
+	atomic_long_inc(&lkl_quartet_migrate_source_lock_busy);
+}
+
 
 void lkl_quartet_trace_show(struct seq_file *m)
 {
@@ -247,7 +276,7 @@ void lkl_quartet_trace_show(struct seq_file *m)
 		seq_printf(m, "qstage_active stage=%s pid=%d mm=%llu va=%lx age_tsc=%llu locked=%u\n",
 			   lkl_quartet_stage_names[oldest.stage], oldest.pid, oldest.mm_id,
 			   oldest.base, lkl_cpu_acct_tsc() - oldest.entered, oldest.locked);
-	seq_printf(m, "qrehome_async locked=%ld writeback=%ld pte_changed=%ld lru_busy=%ld migrate_left=%ld last_ref=%ld last_expected=%ld last_dirty=%ld last_private=%ld last_callback=%ld drain_all=%ld wait_locked=%ld wait_writeback=%ld claim_wait=%ld\n",
+	seq_printf(m, "qrehome_async locked=%ld writeback=%ld pte_changed=%ld lru_busy=%ld migrate_left=%ld last_ref=%ld last_expected=%ld last_dirty=%ld last_private=%ld last_callback=%ld drain_all=%ld wait_locked=%ld wait_writeback=%ld claim_wait=%ld lru_offlist=%ld ref_mismatch=%ld last_unmapped_ref=%ld last_unmapped_expected=%ld last_unmapped_pfn=%ld last_unmapped_index=%ld still_mapped=%ld last_mapcount=%ld source_lock_busy=%ld\n",
 		   atomic_long_read(&lkl_quartet_async_locked),
 		   atomic_long_read(&lkl_quartet_async_writeback),
 		   atomic_long_read(&lkl_quartet_async_pte_changed),
@@ -261,7 +290,16 @@ void lkl_quartet_trace_show(struct seq_file *m)
 		   atomic_long_read(&lkl_quartet_async_lru_drain_all),
 		   atomic_long_read(&lkl_quartet_async_wait_locked),
 		   atomic_long_read(&lkl_quartet_async_wait_writeback),
-		   atomic_long_read(&lkl_quartet_claim_waits));
+		   atomic_long_read(&lkl_quartet_claim_waits),
+		   atomic_long_read(&lkl_quartet_async_lru_offlist),
+		   atomic_long_read(&lkl_quartet_migrate_ref_mismatch),
+		   atomic_long_read(&lkl_quartet_migrate_last_unmapped_ref),
+		   atomic_long_read(&lkl_quartet_migrate_last_unmapped_expected),
+		   atomic_long_read(&lkl_quartet_migrate_last_unmapped_pfn),
+		   atomic_long_read(&lkl_quartet_migrate_last_unmapped_index),
+		   atomic_long_read(&lkl_quartet_migrate_still_mapped),
+		   atomic_long_read(&lkl_quartet_migrate_last_mapcount),
+		   atomic_long_read(&lkl_quartet_migrate_source_lock_busy));
 }
 
 static atomic_long_t lkl_quartet_shared_unaligned;
@@ -663,6 +701,8 @@ static int lkl_quartet_recolour_shared(struct mm_struct *mm, unsigned long base,
 		if (!folio_isolate_lru(folio)) {
 			error = -EAGAIN;
 			atomic_long_inc(&lkl_quartet_async_lru_busy);
+			if (!folio_test_lru(folio))
+				atomic_long_inc(&lkl_quartet_async_lru_offlist);
 			if (!current->thread.quartet_lru_drain_done)
 				current->thread.quartet_lru_drain_pending = true;
 			break;

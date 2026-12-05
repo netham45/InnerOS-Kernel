@@ -75,6 +75,9 @@ void lkl_quartet_note_lru_drain(void);
 void lkl_quartet_note_folio_wait(bool writeback);
 void lkl_quartet_trace_show(struct seq_file *m);
 void lkl_quartet_trace_reclaim(void);
+void lkl_quartet_note_migrate_pinned(struct folio *folio, int expected);
+void lkl_quartet_note_migrate_mapped(struct folio *folio);
+void lkl_quartet_note_migrate_lock_busy(void);
 #endif
 
 #endif /* _ASM_LKL_QUARTET_H */

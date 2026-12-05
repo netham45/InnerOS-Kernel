@@ -46,6 +46,9 @@
 #include <linux/pagewalk.h>
 
 #include <asm/tlbflush.h>
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+#include <asm/lkl_quartet.h>
+#endif
 
 #include <trace/events/migrate.h>
 
@@ -613,8 +616,13 @@ int folio_migrate_mapping(struct address_space *mapping,
 {
 	int expected_count = folio_expected_refs(mapping, folio) + extra_count;
 
-	if (folio_ref_count(folio) != expected_count)
+	if (folio_ref_count(folio) != expected_count) {
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+		if (current_thread_info()->quartet_trace)
+			lkl_quartet_note_migrate_pinned(folio, expected_count);
+#endif
 		return -EAGAIN;
+	}
 
 	return __folio_migrate_mapping(mapping, newfolio, folio, expected_count);
 }
@@ -761,8 +769,13 @@ static int __migrate_folio(struct address_space *mapping, struct folio *dst,
 	int rc, expected_count = folio_expected_refs(mapping, src);
 
 	/* Check whether src does not have extra refs before we do more work */
-	if (folio_ref_count(src) != expected_count)
+	if (folio_ref_count(src) != expected_count) {
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+		if (current_thread_info()->quartet_trace)
+			lkl_quartet_note_migrate_pinned(src, expected_count);
+#endif
 		return -EAGAIN;
+	}
 
 	rc = folio_mc_copy(dst, src);
 	if (unlikely(rc))
@@ -1220,6 +1233,10 @@ static int migrate_folio_unmap(new_folio_t get_new_folio,
 	dst->private = NULL;
 
 	if (!folio_trylock(src)) {
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+		if (current_thread_info()->quartet_trace)
+			lkl_quartet_note_migrate_lock_busy();
+#endif
 		if (mode == MIGRATE_ASYNC)
 			goto out;
 
@@ -1333,6 +1350,10 @@ static int migrate_folio_unmap(new_folio_t get_new_folio,
 		__migrate_folio_record(dst, old_page_state, anon_vma);
 		return MIGRATEPAGE_UNMAP;
 	}
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+	if (current_thread_info()->quartet_trace)
+		lkl_quartet_note_migrate_mapped(src);
+#endif
 
 out:
 	/*
