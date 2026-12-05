@@ -385,15 +385,16 @@ static void test_scanout_overtakes_renderer(void)
     for (unsigned i = 0; i < sizeof(delayed) / sizeof(delayed[0]); i++) {
         int cmd = delayed[i], seen = srv_count(1, (u32)cmd);
         u64 frames = gs().sc_frames;
-        struct vreq render, flush;
+        struct vreq render, upload, flush;
 
         srv_misbehave(MB_DELAY, cmd, 1);
         render = c_submit_post(1, 0, VF_FENCE | VF_RING, i + 1u, stream, sizeof(stream), sizeof(stream), 1);
         CHECK(srv_wait_count(1, (u32)cmd, seen + 1, 100));
         sc_pixels(img, SC_W, full, i + 1u);
-        CHECK(sc_xfer(2, full, 0) == VR_OK);
+        upload = sc_xfer_post(2, full, 0, 0, 0);
         flush = sc_flush_post(2, full, VF_FENCE | VF_RING, 100u + i);
         CHECK(sc_wait(&flush, NULL, NULL, 200) == VR_OK);
+        CHECK(vg_wait(&upload, NULL, 0) == 0 && resp_type(&upload) == VR_OK);
         CHECK(gs().sc_frames == frames + 1 && gs().sc_crc == sc_hash(img, bytes));
         CHECK(vg_wait(&render, NULL, 0) != 0);
         CHECK(srv_wait_count(1, VT_CMD_SUBMIT_CMD2, (int)i + 1, 800));
