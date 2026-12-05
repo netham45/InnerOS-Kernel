@@ -100,7 +100,7 @@ class GameCores(unittest.TestCase):
         self.killed(mutated('(fl & PS5_CPUMODE_FLAG_SPECIAL) != 0 || sum > 0', '(fl & 0u) != 0 || sum > 0'))
 
     def test_mutant_pair_not_excluded(self):        # class 0 admitted on CPUs 4 and 6
-        self.killed(mutated('#define PS5_CPUMODE_PAIR_EXCLUDED ps5_fw(PS5_FW_PS5_CONST_CPUMODE_PAIR_EXCLUDED)', '#define PS5_CPUMODE_PAIR_EXCLUDED 0ull'))
+        self.killed(mutated('ps5_fw_cpumode_pair_mask(cpu_text_base)', '0ull'))
 
 if __name__ == '__main__':
     unittest.main()

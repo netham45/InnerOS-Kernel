@@ -1,4 +1,4 @@
-# Patches for the user's standalone module loader (retail 10.60)
+# Patches for the standalone module loader (firmware-table release)
 
 The user's loader tree (`~/inneros/InnerOS-Loader`, README there) is **never modified**. Our changes are patch files that
 `ps5/build_module_loader.py` applies to a build copy under `build/ps5loader-<label>/src`. The copy is staged only from
@@ -33,6 +33,13 @@ The loader reads `/data/inneros/core/fw/<identity-sha256>.json` only when its `s
 No fixed kernel DATA_CAVE remains. Before kernel malloc is available, a single 64-KiB write grows a separate pipe buffer; the loader reads the pipe's buffer pointer/capacity through table offsets, checks capacity and each page's writable mapping, and uses that buffer only for the temporary sysent/vector clone. Once malloc works, durable runtime/locator/clone storage moves into allocated mapped kernel scratch pages (`scratch_base`, `scratch_size` in module context ABI 2); no state remains in the pipe after bootstrap. A later process reads `/data/inneros/core/module.locator` only for the same `kern.boottime` and kernel text base and validates module magic/generation and pinned memory by `kernel_copyout`; a stale/unreadable locator never becomes an unverified kernel address. The locator is written by fsync + atomic rename. **UNPROVEN ON CONSOLE:** FreeBSD pipe's BIG_PIPE_SIZE growth and capacity, writable mapping continuity, the live kernel image build-string scan, kernel scratch's long-term lifetime, and the boot-keyed file's crash/reboot persistence.
 
 Foreground clients call `uint64_t ml_fw_table_kernel(void)` from `include/ml_lib.h` after successful `ml_attach()`. It reads the retained pointer slot in the live module state, requires a canonical aligned kernel address, and compares the kernel table bytes against the verified owned table; it returns zero on any failure (including an unattached client). Pass the nonzero result as the fourth argument (`a3`, syscall register `r10`) of each core `ml_dispatch` call, never `KERNEL_ADDRESS_DATA_BASE`.
+
+The PS5BLB1 header's historical `firmware_mask` slot now identifies the compiled table schema
+and ID set (the first eight SHA-256 bytes, little-endian, with the schema XORed into its top
+byte), not a firmware number or a permissive version mask. The loader accepts it only when
+it matches the generated ID-set compiled into its validator; the verified live table is
+separately checked against that same full SHA-256 and schema before any blob is examined.
+An old `firmware_mask=1` blob is refused and must be repackaged for the table-backed loader.
 
 Offline test: `python3 tests/ps5_fw_loader_host.py` stages the release patch chain into a private directory, generates the golden 10.60 wire table, runs the patched loader's `make host-smoke`, and compiles its cache/profile and atomic boot-keyed locator logic against a fake kernel. Cases cover absent/unverified/mismatched identity, 10.60 CFI/profile/struct values, a stale boot, invalid module generation and corrupt locator checksum. This does **not** execute kernel PTE transitions or prove pipe growth, real 504 invocation, on-console physical mappings or recovery after process death. Build the release ELF without launching it using `python3 ps5/build_module_loader.py --toolchain sdk-host --release ...` with `ps5/release/loader.json`'s patch/knob/define lists.
 

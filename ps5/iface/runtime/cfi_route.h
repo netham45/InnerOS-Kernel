@@ -3,11 +3,11 @@
 
 /* CFI-valid kernel->module callback routes, installed by the MODULE from its own entry point (no loader change).
  *
- * The 10.60 kernel range-checks the callee at several indirect-call sites (disassembly of kernel_1060.bin, see
- * ps5/iface/session2-soupcall-wedge.md): the target must be one of the 8-byte `jmp rel32` thunks of a jump table. A free thunk
- * is an entry `e9 rel32 cc cc cc` whose target (the "landing") is 32 bytes of int3. Routing a callback = rewriting that
- * landing to `movabs rax, handler; jmp rax` and handing the kernel the THUNK address instead of the handler. After the case the
- * landing is restored to 32 x int3.
+ * The kernel range-checks callbacks against eight-byte `e9 rel32 cc cc cc` thunks.
+ * Routing rewrites only a verified int3 landing, handing the kernel the unchanged thunk.
+ * The ext_free route uses a 64-byte gate admitting its two guarded dispatcher returns,
+ * trapping every other caller even when the thunk has direct code references. Other
+ * routes retain their original 32-byte movabs/jmp landing and unreferenced thunks.
  *
  * The text pages are not writable, so the landing's page-table entries are made writable and
  * NX/XOTEXT-free exactly as the loader does for its reserved pages, then restored: the tables are walked from kernel_pmap
@@ -17,6 +17,7 @@
 
 #include <stdint.h>
 #include "../../fw/table/ps5_fw_table.h"
+#include "../../fw/table/cfi_gated_landing.h"
 #ifndef PS5_IFACE_FW_TABLE_DECLARED
 extern const uint8_t ps5_iface_fw_blob[];
 #endif
@@ -31,7 +32,7 @@ static inline uint64_t ps5_iface_value(enum ps5_fw_id id);
 #define PS5_ROUTE_LANDING_BYTES           32u
 #define PS5_ROUTE_PFN_MASK                ps5_iface_value(PS5_FW_PS5_CONST_PFN_MASK)
 
-/* One free thunk per jump table (all unreferenced by any rip-relative/call reference in kernel_1060.bin). */
+/* The 10.60 choices are unreferenced; on 13.60 ext_free borrows a referenced thunk behind its gate. */
 struct ps5_cfi_route_spec {
     uint64_t table_base, table_entries;   /* the range the kernel checks */
     uint64_t thunk_offset, landing_offset;
@@ -79,7 +80,7 @@ struct ps5_route_entry { uint64_t address, original; };
 struct ps5_cfi_route {
     uint64_t thunk_va, landing_va;
     struct ps5_route_entry entries[4];               /* the page-table entries of the landing's mapping, as found */
-    unsigned entry_count;
+    unsigned entry_count, landing_bytes;
     int installed, mapping_changed;
 };
 
@@ -141,25 +142,29 @@ static inline void ps5_route_restore_mapping(const struct ps5_route_env *env, ui
 }
 
 #ifdef PS5_ROUTE_REAL
-/* Same sequence the loader uses for its reserved pages: make every level of the landing's mapping writable and clear NX/XOTEXT,
- * synchronize, then read/write the landing by its virtual address. Verify the stock thunk (e9 rel32 -> landing, three int3) and
- * the stock landing (32 x int3) FIRST; on any mismatch nothing is changed. Returns 0 and `route->thunk_va` is what the kernel is
- * given as the callback. Every failure restores the mapping. */
+/* Same mapping/synchronization sequence as the loader. Verify the thunk and
+ * all 32/64 stock int3 bytes (or our exact prior stub) before touching text. */
 static inline int ps5_cfi_route_install(const struct ps5_route_env *env, uint64_t text_base, unsigned spec_index,
                                         uint64_t handler, struct ps5_cfi_route *route)
 {
     struct ps5_cfi_route_spec route_spec;
     const struct ps5_cfi_route_spec *spec = &route_spec;
     uint64_t dmap, thunk, landing;
-    uint8_t want[PS5_ROUTE_LANDING_BYTES];
+    uint8_t want[PS5_CFI_GATED_BYTES], current[PS5_CFI_GATED_BYTES];
     int32_t rel;
-    unsigned i, levels;
+    unsigned i, levels, bytes;
+    int gated = spec_index == PS5_ROUTE_SPEC_EXT_FREE, own = 0;
     if (!route)
         return 1;
     route->installed = route->mapping_changed = 0;
     route->entry_count = 0;
     if (!handler || ps5_cfi_route_spec_get(spec_index, &route_spec))
         return 1;
+    bytes = gated ? PS5_CFI_GATED_BYTES : PS5_ROUTE_LANDING_BYTES;
+    if (gated && ps5_cfi_gated_bytes(want, text_base + spec->landing_offset, handler,
+                                     text_base + ps5_iface_value(PS5_FW_PS5_CFI_RETURN_IFACE_EXT_FREE_0),
+                                     text_base + ps5_iface_value(PS5_FW_PS5_CFI_RETURN_IFACE_EXT_FREE_1)))
+        return 2;
     if ((spec->thunk_offset - spec->table_base) % 8 || (spec->thunk_offset - spec->table_base) / 8 >= spec->table_entries)
         return 2;
     thunk = text_base + spec->thunk_offset;
@@ -188,30 +193,52 @@ static inline int ps5_cfi_route_install(const struct ps5_route_env *env, uint64_
         }
     }
     env->sync(text_base);
-    {   /* stock padding, or OUR OWN stub left by an earlier module instance (a timed-out case keeps its route and the landing
-         * outlives the module image): movabs rax, imm64; jmp rax; then int3. Anything else is refused. */
-        const int own = env->rd8(landing) == 0x48 && env->rd8(landing + 1) == 0xb8 && env->rd8(landing + 10) == 0xff &&
-                        env->rd8(landing + 11) == 0xe0;
-        for (i = own ? 12 : 0; i < PS5_ROUTE_LANDING_BYTES; ++i)
-            if (env->rd8(landing + i) != 0xcc) {
-                ps5_route_restore_mapping(env, text_base, route);
-                return 6;                                /* neither stock padding nor our stub: refuse */
-            }
+    for (i = 0; i < bytes; ++i)
+        current[i] = env->rd8(landing + i);
+    if (gated) {
+        own = ps5_cfi_gated_own(current, want);
+    } else {
+        own = current[0] == 0x48 && current[1] == 0xb8 &&
+              current[10] == 0xff && current[11] == 0xe0;
+        if (own)
+            for (i = 12; i < bytes; ++i)
+                if (current[i] != 0xcc) own = 0;
     }
-    ps5_route_landing_bytes(want, handler);
-    for (i = 0; i < PS5_ROUTE_LANDING_BYTES; ++i)
+    if (!own)
+        for (i = 0; i < bytes; ++i)
+            if (current[i] != 0xcc) {
+                ps5_route_restore_mapping(env, text_base, route);
+                return 6;
+            }
+    if (!gated)
+        ps5_route_landing_bytes(want, handler);
+    if (own)
+        env->wr8(landing, 0xcc);
+    for (i = 1; i < bytes; ++i)
         env->wr8(landing + i, want[i]);
-    for (i = 0; i < PS5_ROUTE_LANDING_BYTES; ++i)
-        if (env->rd8(landing + i) != want[i]) {
-            for (i = 0; i < PS5_ROUTE_LANDING_BYTES; ++i)
-                env->wr8(landing + i, 0xcc);
-            ps5_route_restore_mapping(env, text_base, route);
-            return 7;
-        }
+    for (i = 1; i < bytes; ++i)
+        if (env->rd8(landing + i) != want[i])
+            break;
+    if (i != bytes) {
+        env->wr8(landing, 0xcc);
+        for (i = 1; i < bytes; ++i)
+            env->wr8(landing + i, 0xcc);
+        ps5_route_restore_mapping(env, text_base, route);
+        return 7;
+    }
+    env->wr8(landing, want[0]);
+    if (env->rd8(landing) != want[0]) {
+        env->wr8(landing, 0xcc);
+        for (i = 1; i < bytes; ++i)
+            env->wr8(landing + i, 0xcc);
+        ps5_route_restore_mapping(env, text_base, route);
+        return 7;
+    }
     env->sync(text_base);
     route->thunk_va = thunk;
     route->landing_va = landing;
     route->installed = 1;
+    route->landing_bytes = bytes;
     return 0;
 }
 
@@ -222,9 +249,10 @@ static inline int ps5_cfi_route_remove(const struct ps5_route_env *env, uint64_t
     unsigned i;
     if (!route || !route->installed)
         return 0;
-    for (i = 0; i < PS5_ROUTE_LANDING_BYTES; ++i)
+    env->wr8(route->landing_va, 0xcc);
+    for (i = 1; i < route->landing_bytes; ++i)
         env->wr8(route->landing_va + i, 0xcc);
-    for (i = 0; i < PS5_ROUTE_LANDING_BYTES; ++i)
+    for (i = 0; i < route->landing_bytes; ++i)
         if (env->rd8(route->landing_va + i) != 0xcc)
             return 1;
     env->sync(text_base);

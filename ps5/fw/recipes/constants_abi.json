@@ -264,16 +264,16 @@
     },
     {
       "id": "helpers.sysent_vector_size_734",
-      "deps": [],
+      "deps": ["helpers.sysentvec.stock_734_alt"],
       "trunk": [
-        {
-          "op": "const",
-          "value": "0x2de"
-        }
+        {"op":"ref","id":"helpers.sysentvec.stock_734_alt"},
+        {"op":"read","width":4}
       ],
       "alternates": [],
-      "validators": [],
-      "why": "helpers.sysent_vector_size_734 is the 0x2de constant in the working 10.60 ABI contract; no unique portable kernel instruction in a resolved function has been established for this literal, so it is a bare ABI constant rather than an unsubstantiated image witness."
+      "validators": [
+        {"v":"lt","n":"0x400"}
+      ],
+      "why": "Despite its frozen 734 suffix, this is the actual sv_size of the structurally identified stock sysentvec: 734 on 10.60 and 735 on 13.60. Read the field rather than baking in the older firmware's count."
     },
     {
       "id": "helpers.thread.running_state",

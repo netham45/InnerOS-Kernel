@@ -11530,6 +11530,28 @@
       "origin": "fb",
       "boot_variant": false,
       "notes": ""
+    },
+    {
+      "id": "ps5.cfi.return.iface.ext_free_0",
+      "kind": "func",
+      "space": "text",
+      "value": "0x468167",
+      "struct": null,
+      "consumers": [{"path": "ps5/iface/runtime/cfi_route.h", "line": 165, "symbol": "ps5_cfi_gated_bytes"}],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "First mbuf ext_free guarded indirect-call return address (not a function entry)."
+    },
+    {
+      "id": "ps5.cfi.return.iface.ext_free_1",
+      "kind": "func",
+      "space": "text",
+      "value": "0x4681ae",
+      "struct": null,
+      "consumers": [{"path": "ps5/iface/runtime/cfi_route.h", "line": 166, "symbol": "ps5_cfi_gated_bytes"}],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "Second mbuf ext_free guarded indirect-call return address (not a function entry)."
     }
   ]
 }

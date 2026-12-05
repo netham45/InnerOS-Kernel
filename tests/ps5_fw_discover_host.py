@@ -144,7 +144,7 @@ class DiscoveryHost(unittest.TestCase):
         self.assertTrue(cache['resolution']['go'])
         self.assertEqual(cache['state'], 'verified')
         self.assertEqual(cache['results'][0]['result'], 'success')
-        self.assertIn('958/958 equal', cache['results'][0]['detail'])
+        self.assertIn('962/962 equal', cache['results'][0]['detail'])
         self.assertEqual(len(cache['test_order'][0]['ids']), len(cache['values']))
         self.assertEqual(set(cache['test_order'][0]['recipes']), set(cache['values']))
         for row in json.loads((self.source / 'ps5/fw/registry.json').read_text())['records']:
@@ -183,20 +183,24 @@ class DiscoveryHost(unittest.TestCase):
         self.assertEqual(host.returncode, 0, host.stderr)
         self.assertEqual(last_run(cache_dir)['state'], 'verified')
 
-    def test_1360_reports_required_unresolved_id(self):
+    def test_1360_discovers_runtime_pair(self):
         image = Path(CORPUS_1360['path']).expanduser()
         self.assertTrue(image.exists(), image)
         cache_dir = self.root / 'fw1360'
         host = call(self.exe, '--image', image, '--cache-dir', cache_dir,
                     '--base', CORPUS_1360['base'], '--firmware', CORPUS_1360['firmware'],
                     '--soc-id', '0', '--text-end', CORPUS_1360['text_end'], timeout=300)
-        self.assertEqual(host.returncode, 1, host.stderr)
         cache = json.loads(entries(cache_dir)[0].read_text())
-        self.assertEqual(cache['state'], 'failed:discovery')
-        self.assertIn('ps5.const.cpumode_pair_excluded', cache['report'])
+        pair = 'ps5.const.cpumode_pair_excluded'
+        self.assertEqual(cache['resolution']['ids'][pair]['status'], 'resolved')
+        self.assertEqual(cache['values'][pair], '0x821fb3cc013b9e10')
+        self.assertNotIn(pair, cache['report'])
         run = last_run(cache_dir)
-        self.assertEqual((run['exit'], run['state'], run['key']), (1, 'failed:discovery', entries(cache_dir)[0].stem))
-        self.assertIn('failed:discovery', run['error'])
+        expected = 'discovered' if cache['resolution']['go'] else 'failed:discovery'
+        self.assertEqual(cache['state'], expected)
+        self.assertEqual((run['exit'], run['state'], run['key']),
+                         (0 if expected == 'discovered' else 1, expected, entries(cache_dir)[0].stem))
+        self.assertEqual(host.returncode, run['exit'], host.stderr)
 
     def test_unfinished_previous_run_is_reported(self):
         # A wedged run leaves snapshot-progress but no matching last-run.json.

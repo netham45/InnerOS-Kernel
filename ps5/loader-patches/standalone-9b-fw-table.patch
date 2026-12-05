@@ -1730,3 +1730,79 @@ diff -r build/fw-cutover-loader-base/src/phase3_smoke.c build/fw-cutover-loader-
    assert(sizeof(blob_header_v1)==128&&sizeof(blob_segment_v1)==44&&sizeof(blob_syscall_v1)==16);
    assert(phase3_blob_validate(blob,size,&v)==0); assert(v.header.init_offset==0&&v.header.dispatch_offset==16);
    assert(size==64ULL*1024ULL*1024ULL);
+diff -r build/fw-cutover-loader-base/src/phase3_module1060.c build/fw-cutover-loader-stage/src/phase3_module1060.c
+--- a/phase3_module1060.c
++++ b/phase3_module1060.c
+@@ -3,6 +3,7 @@
+ #include <string.h>
+ 
+ #include "phase3_module1060.h"
++#include "ps5/fw/table/ps5_fw_table.h"
+ 
+ typedef struct {
+   uint32_t h[8];
+@@ -145,6 +146,13 @@
+   return 0;
+ }
+ 
++/* The historical firmware_mask slot is an ID-set fingerprint, not a firmware
++ * selector. The verified wire table carries and validates the complete digest. */
++static uint64_t phase3_table_id_tag(void) {
++  static const uint8_t id_set[32] = PS5_FW_ID_SET_SHA256_BYTES;
++  return le64(id_set) ^ ((uint64_t)PS5_FW_TABLE_VERSION << 56);
++}
++
+ int phase3_blob_validate(const void *bytes, size_t size, phase3_blob_view_t *v) {
+   const uint8_t *p=bytes; uint8_t digest[32]; uint64_t segbytes, sysbytes, meta_end=0;
+   if (!bytes || !v || size < sizeof(blob_header_v1)) return PHASE3_BLOB_TRUNCATED;
+@@ -155,7 +163,7 @@
+   if (v->header.file_size!=size || !v->header.image_size ||
+       v->header.image_size>SIZE_MAX)
+     return PHASE3_BLOB_SIZE_ERROR;
+-  if (v->header.required_caps || v->header.firmware_mask!=PHASE3_FIRMWARE_MASK_1060_REGULAR || v->header.fini_offset)
++  if (v->header.required_caps || v->header.firmware_mask!=phase3_table_id_tag() || v->header.fini_offset)
+     return PHASE3_BLOB_CAP_ERROR;
+   if (!v->header.segment_count || v->header.segment_count>PHASE3_BLOB_MAX_SEGMENTS ||
+       v->header.syscall_count!=2 || v->header.syscall_count>PHASE3_BLOB_MAX_SYSCALLS)
+diff -r build/fw-cutover-loader-base/src/build_phase3_blob.py build/fw-cutover-loader-stage/src/build_phase3_blob.py
+--- a/build_phase3_blob.py
++++ b/build_phase3_blob.py
+@@ -1,6 +1,7 @@
+ #!/usr/bin/env python3
+ import hashlib
+ import pathlib
++import re
+ import struct
+ import sys
+ 
+@@ -18,9 +19,18 @@
+ file_offset = 208
+ file_offset = (file_offset + 15) & ~15
+ image_size = blob_file_size
++ids_header = (pathlib.Path(__file__).resolve().parent / "core/target/ps5/ps5_fw_ids.h").read_text()
++id_set = re.search(r'^#define PS5_FW_ID_SET_SHA256 "([0-9a-f]{64})"$',
++                   ids_header, re.MULTILINE)
++if not id_set:
++    raise SystemExit("missing generated firmware table ID-set digest")
++schema_header = (pathlib.Path(__file__).resolve().parent / "ps5/fw/table/ps5_fw_table.h").read_text()
++schema = re.search(r'^#define PS5_FW_TABLE_VERSION (\d+)u$', schema_header, re.MULTILINE)
++if not schema or int(schema.group(1)) > 255:
++    raise SystemExit("missing or invalid firmware table schema")
+ header = struct.pack(
+     "<8sHHIQQQQIIQQQQQ32s",
+     b"PS5BLB1\0", 1, 1, header_size,
+-    blob_file_size, image_size, 0, 1,
++    blob_file_size, image_size, 0, int.from_bytes(bytes.fromhex(id_set.group(1))[:8], "little") ^ (int(schema.group(1)) << 56),
+     1, 2, segments_offset, syscalls_offset,
+     0, 0, 16, b"\0" * 32)
+diff -r build/fw-cutover-loader-base/src/phase3_smoke.c build/fw-cutover-loader-stage/src/phase3_smoke.c
+--- a/phase3_smoke.c
++++ b/phase3_smoke.c
+@@ -74,6 +101,6 @@
+   memcpy(copy,PHASE3_BLOB_MAGIC,8);put16(copy+8,1);put16(copy+10,1);
+   put32(copy+12,128);put64(copy+16,273);put64(copy+24,32);
+-  put64(copy+40,1);put32(copy+48,2);put32(copy+52,2);
++  put64(copy+40,v.header.firmware_mask);put32(copy+48,2);put32(copy+52,2);
+   put64(copy+56,128);put64(copy+64,216);put64(copy+72,0);
+   put64(copy+80,0);put64(copy+88,0);
+   put64(copy+128,256);put64(copy+136,0);put64(copy+144,1);

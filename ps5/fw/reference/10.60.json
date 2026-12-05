@@ -514,6 +514,10 @@
     "ps5.bytes.ldt_alloc_prologue_bytes": "554889e541574156",
     "ps5.bytes.ldt_store_prologue_bytes": "554889e5488b4708",
     "ps5.bytes.stock_fetch_thunk": "e9a3691700",
+    "ps5.cfi.return.core.sendsig_0": "0x5857dd",
+    "ps5.cfi.return.core.sendsig_1": "0x5867f3",
+    "ps5.cfi.return.iface.ext_free_0": "0x468167",
+    "ps5.cfi.return.iface.ext_free_1": "0x4681ae",
     "ps5.cfi.route.core.dispatch": {
       "entries": "0x39c",
       "landing": "0x3f9c0",

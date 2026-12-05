@@ -15,5 +15,7 @@ ps5_u64 ps5_fw(enum ps5_fw_id id);
 ps5_u64 ps5_fw_text(enum ps5_fw_id id, const struct ps5_bases *bases);
 const ps5_u8 *ps5_fw_bytes(enum ps5_fw_id id, ps5_u32 *len);
 void ps5_fw_route(enum ps5_fw_id id, struct ps5_cfi_route_spec *out);
+/* 10.60 is a scalar mask; 13.60 tags selector/table raw offsets in bit 63. */
+ps5_u64 ps5_fw_cpumode_pair_mask(ps5_u64 text_base);
 
 #endif

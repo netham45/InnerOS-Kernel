@@ -33,6 +33,12 @@ RECORD:
 `value` encoding: `func`/`data`/`cfi_table` → hex string offset; `off`/`size`/`const` → hex string; `bytes` → bare lowercase
 even-length hex of the bytes (no `0x`, no spaces); `cfi_route` → `{"table":"0x..","entries":"0x..","thunk":"0x..","landing":"0x.."}`;
 `var` → integer variant number (10.60 = 0 unless stated); `fw` → hex string.
+For `ps5.const.cpumode_pair_excluded` specifically, bit 63 tags a runtime-pair binding: bits
+62–32 hold the text-relative selector address, bits 31–0 the text-relative pair-table address.
+The untagged 10.60 value stays the working fixed mask `0x50`; the 13.60 tagged binding is
+discovered from code references and the mutable selector is read only by the core at run time.
+The tagged binding describes exactly two table entries, each a pair of adjacent u32 CPU indices;
+the core rejects selectors outside 0–1 and indices outside the registered all-CPU mask.
 
 ID naming: reuse ledger IDs from `ps5/iface/ps5_bindings.json` when the value is that ledger record
 (`kimports.<f>`, `kabi.offset.<struct>.<member>`, `kabi.size.<struct>`, `kabi.constant.<NAME>`, `symbol.<x>`, `loader.<x>`).
@@ -84,6 +90,7 @@ are raw offsets.
 | `{"op":"xref_u64","scope":SCOPE,"to":"$"}` | unique 8-byte-aligned u64 equal to `base + $` | its offset |
 | `{"op":"add","n":"0x.."}` | `$ + n`; `n` may be signed (`"-0x8"`), 64-bit two's-complement | value |
 | `{"op":"add_ref","id":ID,"neg":false}` | `$ + value(ID)` (or `$ - value(ID)` with `"neg":true`); ID must be resolved and integer-typed | value |
+| `{"op":"pack","high":STEP_LIST,"low":STEP_LIST}` | evaluate both integer step lists independently; each must resolve uniquely; high ≤ `0x7fffffff`, low ≤ `0xffffffff` (otherwise `nomatch`) | `0x8000000000000000 \| (high << 32) \| low`, tagged runtime-pair binding; scalar 10.60 masks have bit 63 clear |
 | `{"op":"const","value":"0x.."}` | fixed value (constants that are ABI facts); pair with a `pattern` validator proving a use site | value |
 | `{"op":"variant","variants":[{"n":0,"steps":STEP_LIST},...]}` | exactly one variant's step list must succeed | its `n` |
 | `{"op":"bytes","len":N}` | read N image bytes at `$` | bare lowercase hex string (value of a `bytes` ID) |
@@ -91,8 +98,35 @@ are raw offsets.
 | `{"op":"env","key":"firmware\|soc_id"}` | identity supplied by the caller (CLI `--env key=0x..`; the corpus `firmware`/`soc_id` fields; on the console `kernel_get_fw_version()` / SoC id); missing key → step fails | value |
 | `{"op":"image","key":"size\|text_end\|data_start"}` | the engine context's own image extent (offline: the image file / corpus envelopes; on the console: the extent discover.elf mapped) | value |
 | `{"op":"cfi_route","table":ID,"entries":ID,"rank":N,"exclude":[route IDs],"landing_len":32}` | candidates = 8-byte thunks `e9 rel32 cc cc cc` in `[table, table+8*entries)` whose landing is `landing_len` × `cc`, where neither the thunk nor the landing address is referenced by **code** anywhere in the image (rel32 call/jmp targets, RIP-relative operands) **except the candidate thunk's own `e9 rel32` edge to its landing**; this is the census criterion that chose the 10.60 routes (`ps5/iface/cfi_thunk_census.json` `criterion`). u64 data pointers to the thunk or landing do not disqualify unless `"forbid_data_refs":true`; the engine lists them per ID in `resolved.json` (`data_refs`) so every route with a data reference is visible for review (the 10.60 upcall route's d_read reference was accepted in `core/target/ps5/ps5_cfi_route.h:55-57`), excluding thunks/landings of the `exclude` routes (resolved earlier); sorted by thunk address; picks index `rank` (0-based); fails if fewer | object `{"table","entries","thunk","landing"}` (value of a `cfi_route` ID) |
+| `{"op":"cfi_return","table":ID,"scope":SCOPE,"bytes":".. [rel32:table] .. call"}` | match the checker-and-indirect-call byte pattern exactly once, require captured RIP-relative `table` to equal the resolved table ID, return the pattern end (the call return PC). If the pattern includes a following branch to distinguish two sites, an `add` step subtracts that branch's encoded width. This derives every admitted return PC from the same CFI checker whose table anchor identifies the class. | raw return-PC offset |
 | `{"op":"route","table":ID,"entries":ID,"thunk":ID,"landing":ID}` | assembles a route object from resolved scalar IDs (agreeing second list for `cfi_route` IDs); objects are equal when all four fields are equal | route object |
 | `{"op":"route_field","field":"table\|entries\|thunk\|landing"}` | `$` must be a route object | that field (integer) |
+
+For the sendsig class only, `cfi_route` specifies `"gated":true` and
+`"landing_len":64`, validating every byte that the gate overwrites. Code
+references remain disqualifying by default on every class. Only a gated
+route may additionally specify `"allow_code_refs":true`, and only the 13.60
+sendsig alternates do so; non-gated routes cannot use this override. The
+13.60 sendsig table has just one int3-landing thunk (`0x268578`), referenced
+by dormant direct calls. `core.sendsig` and `iface.ext_free` borrow that thunk
+in different module lifetimes; installing either route requires its own
+return-PC gate. The four `ps5.cfi.return.{core.sendsig,iface.ext_free}_{0,1}`
+IDs are text-relative guarded-call return PCs, never functions to call. The
+10.60 route thunks/landings remain unchanged and **also** use the gate.
+
+The sendsig landing's 64-byte image begins with `mov rax,[rsp]`, compares it
+against two `lea rcx,[rip+disp32]` return PCs, branches to `int3` for every
+other caller, then executes `movabs rax,handler; jmp rax`. Only the landing
+changes; the thunk and all callers remain stock. Installation verifies the
+stock thunk and all 64 bytes of padding before modifying the mapping, writes
+landing bytes 1–63 while byte 0 is `cc`, checks that tail, then publishes byte
+0 with one byte store; teardown stores `cc` at byte 0 before restoring the
+tail. Reinit accepts only the same instruction skeleton and matching
+return-PC displacements (the old handler address may differ). The existing
+mapping permission/synchronization path remains mandatory. The added IDs
+change `PS5_FW_ID_SET_SHA256`; an old loader/core/discover cannot accept this
+table because its ID-set digest fails validation, and a 10.60 console must
+rediscover under the new cache key.
 
 SCOPE: `{"in":"text"}`, `{"in":"data"}`, `{"in":"func","of":ID|"$","len":N}` (window `[f, f+N)`),
 `{"in":"range","from":ID|"$","len":N}`, `{"in":"all"}`.
