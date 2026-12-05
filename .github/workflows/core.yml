@@ -3,6 +3,7 @@ name: InnerOS core
 on:
   push:
     tags: ['v*']
+    branches: ['ci/winediag-v0.1.70']
 
 permissions:
   contents: read
@@ -110,7 +111,7 @@ jobs:
   release:
     needs: [core, loader]
     if: >-
-      always() && needs.core.result == 'success' &&
+      github.ref_type == 'tag' && always() && needs.core.result == 'success' &&
       (needs.loader.result == 'success' || needs.loader.result == 'skipped')
     runs-on: ubuntu-24.04
     permissions:
