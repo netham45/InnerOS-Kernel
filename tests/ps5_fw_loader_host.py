@@ -90,6 +90,7 @@ def main():
         ids = re.search(r'^#define PS5_FW_ID_SET_SHA256 "([a-f0-9]{64})"$',
                         (ROOT / 'core/target/ps5/ps5_fw_ids.h').read_text(), re.M).group(1)
         values = {r['id']: r['value'] for r in json.loads((ROOT / 'ps5/fw/registry.json').read_text())['records']}
+        assert 'loader.profile.soc_id' not in values
         identity = {'firmware': 0x10600006, 'soc_id': 0x840f80,
                     'build': 'r222754/releases/10.60 Jan 16 2025 02:17:16',
                     'masked_text_sha256': '0' * 64, 'recipes_sha256': '1' * 64,

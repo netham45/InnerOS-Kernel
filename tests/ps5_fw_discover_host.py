@@ -133,7 +133,7 @@ class DiscoveryHost(unittest.TestCase):
                    '--size-check', CORPUS['size'], '--text-end', CORPUS['text_end'],
                    '--data-start', CORPUS['data_start'], '--recipes', self.source / 'ps5/fw/recipes',
                    '--registry', self.source / 'ps5/fw/registry.json',
-                   '--env', 'firmware=' + CORPUS['firmware'], '--env', 'soc_id=' + CORPUS['soc_id'],
+                   '--env', 'firmware=' + CORPUS['firmware'],
                    '--out', output, timeout=300)
         self.assertEqual(cli.returncode, 0, cli.stderr)
         expected = json.loads(output.read_text())
@@ -144,7 +144,7 @@ class DiscoveryHost(unittest.TestCase):
         self.assertTrue(cache['resolution']['go'])
         self.assertEqual(cache['state'], 'verified')
         self.assertEqual(cache['results'][0]['result'], 'success')
-        self.assertIn('962/962 equal', cache['results'][0]['detail'])
+        self.assertIn(f'{len(cache["values"])}/{len(cache["values"])} equal', cache['results'][0]['detail'])
         self.assertEqual(len(cache['test_order'][0]['ids']), len(cache['values']))
         self.assertEqual(set(cache['test_order'][0]['recipes']), set(cache['values']))
         for row in json.loads((self.source / 'ps5/fw/registry.json').read_text())['records']:

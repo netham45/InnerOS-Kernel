@@ -55,6 +55,10 @@ envelopes (text `[0, text_end)`, data `[data_start, size)` of the golden image);
 Scope: **no optional IDs** — the registry is exactly what the working 10.60 code binds, in all its builds (i386,
 `LKL_PRI_ELEVATE`, `LKL_CORE_TEST`, diagnostics). Values the code deliberately leaves NULL/ABSENT are not IDs.
 
+The SoC identity is read live by `sceKernelGetMainSocId()` in both discover.elf and the loader. It is not
+a registry ID or a table value: it participates in the cache key and the loader checks the verified cache
+identity against the live SoC before binding the table. A 13.60 scan needs no supplied SoC to resolve all IDs.
+
 ## 2. Recipes
 
 Fragments `ps5/fw/recipes/<family>.json`:
@@ -95,7 +99,7 @@ are raw offsets.
 | `{"op":"variant","variants":[{"n":0,"steps":STEP_LIST},...]}` | exactly one variant's step list must succeed | its `n` |
 | `{"op":"bytes","len":N}` | read N image bytes at `$` | bare lowercase hex string (value of a `bytes` ID) |
 | `{"op":"bytes_const","value":"cc.."}` | fixed architectural byte pattern (pair with a `pattern` validator proving it in the image) | that hex string |
-| `{"op":"env","key":"firmware\|soc_id"}` | identity supplied by the caller (CLI `--env key=0x..`; the corpus `firmware`/`soc_id` fields; on the console `kernel_get_fw_version()` / SoC id); missing key → step fails | value |
+| `{"op":"env","key":"firmware"}` | firmware identity supplied by the caller (CLI `--env firmware=0x..`; corpus `firmware`; on the console `kernel_get_fw_version()`); missing key → step fails | value |
 | `{"op":"image","key":"size\|text_end\|data_start"}` | the engine context's own image extent (offline: the image file / corpus envelopes; on the console: the extent discover.elf mapped) | value |
 | `{"op":"cfi_route","table":ID,"entries":ID,"rank":N,"exclude":[route IDs],"landing_len":32}` | candidates = 8-byte thunks `e9 rel32 cc cc cc` in `[table, table+8*entries)` whose landing is `landing_len` × `cc`, where neither the thunk nor the landing address is referenced by **code** anywhere in the image (rel32 call/jmp targets, RIP-relative operands) **except the candidate thunk's own `e9 rel32` edge to its landing**; this is the census criterion that chose the 10.60 routes (`ps5/iface/cfi_thunk_census.json` `criterion`). u64 data pointers to the thunk or landing do not disqualify unless `"forbid_data_refs":true`; the engine lists them per ID in `resolved.json` (`data_refs`) so every route with a data reference is visible for review (the 10.60 upcall route's d_read reference was accepted in `core/target/ps5/ps5_cfi_route.h:55-57`), excluding thunks/landings of the `exclude` routes (resolved earlier); sorted by thunk address; picks index `rank` (0-based); fails if fewer | object `{"table","entries","thunk","landing"}` (value of a `cfi_route` ID) |
 | `{"op":"cfi_return","table":ID,"scope":SCOPE,"bytes":".. [rel32:table] .. call"}` | match the checker-and-indirect-call byte pattern exactly once, require captured RIP-relative `table` to equal the resolved table ID, return the pattern end (the call return PC). If the pattern includes a following branch to distinguish two sites, an `add` step subtracts that branch's encoded width. This derives every admitted return PC from the same CFI checker whose table anchor identifies the class. | raw return-PC offset |
@@ -222,7 +226,8 @@ text base they receive at run time.
 id_set_sha256, kimports_version, kabi_version, table_schema}, state, values:{ID: value in spec §1 encoding},
 resolution:{engine resolved.json}, test_order, results, next, active, report}`. `state` ∈ `discovering`, `discovered`,
 `failed:discovery`, `verifying`, `failed:verify:<k>`, `verified`. The loader uses an entry only when `state == verified`,
-the identity's `firmware`/`soc_id`/`build` match the live kernel, `id_set_sha256` matches its own compiled ID header and
+the identity's `firmware`/`soc_id`/`build` match the live kernel (including a fresh SoC read by
+`sceKernelGetMainSocId()` in the loader), `id_set_sha256` matches its own compiled ID header and
 every registry ID has a value; it then builds the §7 wire table from `values`. The verification suite appends to
 `results` and fsyncs after every test (plan §7.3).
 

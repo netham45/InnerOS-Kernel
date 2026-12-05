@@ -313,8 +313,8 @@ static int resolve(unsigned char *img,const unsigned char *pages,size_t size,siz
     fwscan_sha256(img,size,image_hash);
     fwscan *scan=fwscan_init(img,size,base,text,text);
     if(!scan){FAIL("invalid image envelope");return 1;}
-    if((pages&&fwscan_pages(scan,pages,(size+PAGE-1)/PAGE,PAGE))||fwscan_env(scan,"firmware",fw)||
-       fwscan_env(scan,"soc_id",soc)){FAIL("scanner setup: %s",fwscan_error(scan));fwscan_free(scan);return 1;}
+    if((pages&&fwscan_pages(scan,pages,(size+PAGE-1)/PAGE,PAGE))||fwscan_env(scan,"firmware",fw)){
+        FAIL("scanner setup: %s",fwscan_error(scan));fwscan_free(scan);return 1;}
     for(size_t i=0;i<fw_recipe_count;i++)if(fwscan_load(scan,(const char *)fw_recipes[i].json,fw_recipes[i].size)){
         FAIL("recipe %s: %s",fw_recipes[i].name,fwscan_error(scan));fwscan_free(scan);return 1;}
     if(fwscan_registry(scan,(const char *)fw_registry,fw_registry_size)||fwscan_resolve(scan)){

@@ -652,23 +652,6 @@
       "notes": ""
     },
     {
-      "id": "loader.profile.soc_id",
-      "kind": "fw",
-      "space": "none",
-      "value": "0x840f80",
-      "struct": null,
-      "consumers": [
-        {
-          "path": "InnerOS-Loader/include/firmware_profile1060.h",
-          "line": 10,
-          "symbol": "#define FW1060_SOC_ID "
-        }
-      ],
-      "origin": "sony",
-      "boot_variant": false,
-      "notes": ""
-    },
-    {
       "id": "loader.profile.syscall_count",
       "kind": "const",
       "space": "none",

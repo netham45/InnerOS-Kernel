@@ -471,7 +471,6 @@
     "loader.profile.router_path_2": "0x42d3f9",
     "loader.profile.router_path_3": "0x42d400",
     "loader.profile.router_uap_syscall_backoff": "0x10",
-    "loader.profile.soc_id": "0x840f80",
     "loader.profile.syscall_count": "0x2de",
     "loader.profile.sysent_offset": "0xe6d120",
     "loader.profile.sysentvec_offset": "0x1a7a6d8",

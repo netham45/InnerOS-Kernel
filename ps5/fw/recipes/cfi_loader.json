@@ -1069,19 +1069,6 @@
       "why": "Firmware identity comes from the loader-provided kernel_get_fw_version reading, never from a guessed image byte signature."
     },
     {
-      "id": "loader.profile.soc_id",
-      "deps": [],
-      "trunk": [
-        {
-          "op": "env",
-          "key": "soc_id"
-        }
-      ],
-      "alternates": [],
-      "validators": [],
-      "why": "The SoC identity is supplied by the live sceKernelGetMainSocId() reading and cannot be inferred from a kernel image; 13.60 corpus has no SoC measurement."
-    },
-    {
       "id": "loader.profile.sysentvec_size",
       "deps": [],
       "trunk": [
