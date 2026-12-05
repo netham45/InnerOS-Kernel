@@ -148,6 +148,13 @@ static void lease_token_stats(void)
             lkl_printf("ps5: lease: cpu=%u owner=%llx st=%d held_ms=%llu pid=%d handoffs=%llu sleepers=%llu irq=%x\n",
                        cpu, LU(p.owner), lkl_host_thread_runstate((void *)(unsigned long)p.owner), LU(p.held_ms),
                        (int)p.cur_pid, LU(p.handoffs), LU(p.sleepers), p.irq_flags);
+            if (p.owner) {
+                lkl_printf("ps5: lease2: cpu=%u pid=%d hint=%llx pc=%llx caller=%llx base=%llx state=%u comm=%s\n",
+                           cpu, (int)p.cur_pid, LU(p.hold_hint), LU(p.pc), LU(p.caller_pc),
+                           LU(lkl_blob_header.relocated_base), p.cur_state, p.cur_comm);
+                lkl_printf("ps5: lease2: cpu=%u hostop_ph=%llu hostop_ip=%llx hostop_ms=%llu\n",
+                           cpu, LU(p.hostop_ph), LU(p.hostop_ip), LU(p.hostop_ms));
+            }
         for (unsigned recent = 0; recent < 4; recent++) {
             unsigned long site, state;
             lkl_u64 count;
