@@ -1791,9 +1791,9 @@ static struct folio *shmem_alloc_folio(gfp_t gfp, int order,
 
 #ifdef CONFIG_LKL_EXT_USER_QUARTET
 /*
- * Shmem keeps independently reclaimable base folios.  Publish every valid
- * index of an empty four-index cache run from one physical owner; pages past
- * the current size are returned immediately.
+ * Publish every valid index of an empty four-index cache run from one
+ * physical owner. For a growing file, keep the whole large folio beyond
+ * the current end rather than discard slots needed by the next write.
  */
 static struct folio *lkl_shmem_alloc_quartet(gfp_t gfp,
 	struct inode *inode, pgoff_t index, pgoff_t limit,
@@ -1821,6 +1821,50 @@ static struct folio *lkl_shmem_alloc_quartet(gfp_t gfp,
 		    first + LKL_QUARTET_PAGES - 1, XA_PRESENT)) {
 		lkl_quartet_count_cache_fallback();
 		return NULL;
+	}
+	/*
+	 * A growing shared file may be mapped by many processes before its next
+	 * three indices exist. Keep the whole aligned folio in the cache instead
+	 * of freeing those physical slots and later migrating a hot, multiply
+	 * mapped page back into a new quartet. Shmem already handles a large
+	 * folio extending past i_size (including truncate and the shrinklist).
+	 * Fall back to base folios when four pages cannot be charged.
+	 */
+	if (eof - first < LKL_QUARTET_PAGES) {
+		struct folio *whole;
+
+		mpol = shmem_get_pgoff_policy(info, first, LKL_QUARTET_ORDER,
+					     &ilx);
+		whole = folio_alloc_mpol(gfp, LKL_QUARTET_ORDER, mpol, ilx,
+					numa_node_id());
+		mpol_cond_put(mpol);
+		if (whole) {
+			__folio_set_locked(whole);
+			__folio_set_swapbacked(whole);
+			error = mem_cgroup_charge(whole, fault_mm,
+						  gfp & GFP_RECLAIM_MASK);
+			if (error)
+				goto release_whole;
+			for (i = 0; i < LKL_QUARTET_PAGES; i++)
+				clear_highpage(folio_page(whole, i));
+			flush_dcache_folio(whole);
+			folio_mark_uptodate(whole);
+			error = shmem_inode_acct_blocks(inode, LKL_QUARTET_PAGES);
+			if (error)
+				goto release_whole;
+			error = shmem_add_to_page_cache(whole, mapping, first,
+							NULL, gfp & GFP_RECLAIM_MASK);
+			if (error) {
+				shmem_inode_unacct_blocks(inode, LKL_QUARTET_PAGES);
+				goto release_whole;
+			}
+			shmem_recalc_inode(inode, LKL_QUARTET_PAGES, 0);
+			folio_add_lru(whole);
+			return whole;
+release_whole:
+			folio_unlock(whole);
+			folio_put(whole);
+		}
 	}
 
 	mpol = shmem_get_pgoff_policy(info, first, LKL_QUARTET_ORDER, &ilx);
