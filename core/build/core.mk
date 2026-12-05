@@ -91,6 +91,7 @@ CORE_SOURCES += core/bridge/bridge.c core/bridge/window.c
 ifeq ($(LKL_TARGET),ps5)
 CORE_CFLAGS += -DLKL_TARGET_PS5=1 -DPS5_CORE_STAGES=$(PS5_CORE_STAGES) -Icore/target/ps5 -Icore/entry $(PS5_EXTRA_CFLAGS)
 CORE_SOURCES += core/target/ps5/entry_ps5.S
+CORE_SOURCES += core/target/ps5/ps5_fw.c
 # user-memory projection (WP-M2/M3, Ps5Mem): mm_proj.c includes core/target/ps5/mm_proj_target.inc; these two are its pmap adapter and PTE editor
 CORE_SOURCES += core/target/ps5/ps5_mm_adapt.c core/target/ps5/mm_pte.c core/target/ps5/ps5_mm_selftest.c core/target/ps5/ps5_ram.c core/target/ps5/ps5_ptpool.c core/target/ps5/ps5_lease_stats.c core/target/ps5/ps5_ram_selftest.c core/target/ps5/ps5_cfi.c core/target/ps5/ps5_exit.c core/target/ps5/ps5_blkprobe.c core/target/ps5/ps5_sig_scratch.c core/target/ps5/ps5_proctest.c core/target/ps5/ps5_ad_wait.c core/target/ps5/ps5_ad_thread2.c core/target/ps5/ps5_ad_thread1.c core/target/ps5/ps5_ad_fpu.c core/target/ps5/ps5_ad_signal.c core/target/ps5/ps5_ad_fdnet.c core/target/ps5/ps5_ad_bridgenet.c core/target/ps5/ps5_ad_shmkq.c
 CORE_SOURCES += core/target/ps5/ps5_ad_shmmap.c
