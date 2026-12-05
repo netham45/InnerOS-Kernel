@@ -233,7 +233,7 @@ void dev_virtio_registry_reset(void);
 /* PS5-only, per-disk diagnostics. Queue fields are protected by the disk's
  * host lock; file-backend call counters use relaxed atomics. */
 #include "lkl_target.h"
-#if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5 && LKL_TARGET_PROF_FT
+#if LKL_TARGET_PROF_BLK
 #define DEV_BLK_PROFILE 1
 struct dev_blk_queue_profile {
     u32 q_wt, q_wb, q_flush, q_read;

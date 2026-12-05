@@ -1105,7 +1105,7 @@ void ps5_prof_dump(void)
     dump_perf();
     if (LKL_TARGET_PROF_FT)
         ps5_ft_stats_line();
-    if (LKL_TARGET_PROF_FT)
+    if (LKL_TARGET_PROF_BLK)
         dev_blk_profile_line();
     if (LKL_TARGET_PROF_MW)
         ps5_mw_stats_line();

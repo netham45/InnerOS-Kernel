@@ -272,6 +272,8 @@ void lkl_host_mem_stat_get(struct lkl_host_mem_stat *o)
     for (op = 0; op < 3; op++) { o->bytes[op] = 987654321987ull * big; for (b = 0; b < 11; b++) o->calls[op][b] = 98765432198ull * (b + 1) * big; }
 }
 void ps5_ft_stats_line(void) {}
+static unsigned blk_dump_calls;
+void dev_blk_profile_line(void) { blk_dump_calls++; }
 void ps5_mw_stats_line(void) {}
 int lkl_futex_acct_snapshot(struct k_futex *o)
 {
@@ -390,6 +392,7 @@ int main(void)
         memset(&ss_prev, 0, sizeof(ss_prev)); memset(&ph_prev, 0, sizeof(ph_prev)); slow_sys_seen = slow_seg_seen = 0;
         records = longest = partial = 0; ring_entries = 0; ring[0] = 0;
         ps5_prof_dump();
+        CHECK(blk_dump_calls == (unsigned)pass + 1);
         printf("dump pass %d: %d records, %ld ring entries, longest line %d\n", pass, records, ring_entries, longest);
         CHECK(partial == 0 && longest < 199);
         CHECK(records > 10 && records <= 180);                                       /* + the ft / mw lines (stubbed here, ~40 real) stays within ~160 lines per 15 s dump */

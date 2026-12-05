@@ -2017,11 +2017,12 @@ static void test_virgl_async_readback(void)
 {
     struct gcfg gc = GC_DEFAULT;
     const struct srect full = {0, 0, 64, 48};
-    struct vreq first, second, lost;
+    struct { struct vh h; u32 id, pad; } unref;
+    struct vreq first, second, lost, drop;
     struct vh h;
     const struct srv_log *get;
     u32 words[4] = {1, 2, 3, 4};
-    long long start, latency;
+    u32 used;
     int i, count, conn;
 
     gc.flags = LKL_GPU_F_VIRGL | LKL_GPU_F_SCANOUT_CRC;
@@ -2034,42 +2035,42 @@ static void test_virgl_async_readback(void)
     CHECK(virgl_create(500, SF_XRGB, 64, 48) == VR_OK);
     CHECK(c_res(VC_ATTACH, 50, 500) == VR_OK);
     CHECK(sc_set_scanout(0, 500, full) == VR_OK);
-    __atomic_store_n(&S.rb_delay_ms, 500, __ATOMIC_SEQ_CST);
+    srv_rb_gate(3);
     first = sc_flush_post(500, full, VF_FENCE, 10);
-    for (i = 0; i < 200 && !__atomic_load_n(&S.rb_active, __ATOMIC_ACQUIRE); i++)
-        sleep_ms(5);
-    CHECK(__atomic_load_n(&S.rb_active, __ATOMIC_ACQUIRE) == 1);
+    CHECK(srv_rb_wait(1));
     get = srv_nth(-1, 4, 0);
     CHECK(get != NULL);
-    conn = get->conn;
-    CHECK(srv_nth_wait(-1, 17, 0) != NULL && conn != srv_nth_wait(-1, 17, 0)->conn); /* writer/reader sockets */
-    start = now_ns();
+    conn = get ? get->conn : -1;
+    get = srv_nth_wait(-1, 17, 0);
+    CHECK(get != NULL && conn != get->conn);       /* writer/reader sockets */
     CHECK(c_submit(50, 0, 0, words, sizeof(words)) == VR_OK);
-    latency = now_ns() - start;
-    CHECK(latency < 250ll * 1000000ll && !vq_done(0, first.head));
+    CHECK(!vq_done(0, first.head));                /* submit made progress while GET could not */
     second = sc_flush_post(500, full, VF_FENCE, 11);
     CHECK(!vq_done(0, second.head));
+    srv_rb_release(1);
     CHECK(sc_wait(&first, &h, NULL, 4000) == VR_OK && h.fence == 10);
+    CHECK(srv_rb_wait(2));                         /* second flush needs its own GET */
+    CHECK(!vq_done(0, second.head));
+    srv_rb_release(2);
     CHECK(sc_wait(&second, &h, NULL, 4000) == VR_OK && h.fence == 11);
     CHECK(srv_count(-1, 4) >= 2 && gs().fences_pending == 0);
-    fprintf(stderr, "[ ok ] async-readback submit while GET held: %lld us (server delay 500000 us)\n", latency / 1000);
 
-    /* Unref during a GET cancels the guest flush immediately.  The reader's
-     * ATTACH_GLOBAL reference keeps the server image alive until it finishes. */
-    count = srv_count(-1, 4);
+    /* UNREF cancels the guest flush before the renderer can prove retirement.
+     * Its used entry must wait for the reader's ATTACH_GLOBAL ref to go away. */
     lost = sc_flush_post(500, full, VF_FENCE, 12);
-    for (i = 0; i < 200 && srv_count(-1, 4) == count; i++)
-        sleep_ms(5);
-    for (i = 0; i < 200 && !__atomic_load_n(&S.rb_active, __ATOMIC_ACQUIRE); i++)
-        sleep_ms(5);
-    CHECK(srv_count(-1, 4) > count && __atomic_load_n(&S.rb_active, __ATOMIC_ACQUIRE) == 1);
-    start = now_ns();
-    CHECK(c_res(VC_UNREF, 0, 500) == VR_OK);
+    CHECK(srv_rb_wait(3));
+    mkh(&unref.h, VC_UNREF, 0, 0, 0, 0);
+    unref.id = 500; unref.pad = 0;
+    drop = vg_post(&unref, sizeof(unref), NULL, 0, 24);
+    CHECK(drop.head >= 0);
     CHECK(sc_wait(&lost, &h, NULL, 1000) == VR_OK && h.fence == 12);
-    CHECK(now_ns() - start < 250ll * 1000000ll);
+    CHECK(!vq_done(0, drop.head));
+    srv_rb_release(3);
+    CHECK(vg_wait(&drop, &used, 4000) == 0 && resp_type(&drop) == VR_OK);
     CHECK(c_ctx_destroy(50) == VR_OK);
 
     /* A server EOF mid-transfer must release the 3D flush with an error. */
+    __atomic_store_n(&S.rb_delay_ms, 500, __ATOMIC_SEQ_CST);
     CHECK(virgl_create(501, SF_XRGB, 64, 48) == VR_OK);
     CHECK(sc_set_scanout(0, 501, full) == VR_OK);
     count = srv_count(-1, 4);

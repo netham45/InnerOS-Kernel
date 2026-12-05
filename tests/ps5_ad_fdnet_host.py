@@ -120,17 +120,17 @@ MUTANTS = [
     # ---- block path (core/dev/dev_blk_file.c over the Sony file model) ----
     ('fget adapter drops its own reference (double drop later)', 'return raw.fget(td, fd, fpp, 0);', '{\n        int e = raw.fget(td, fd, fpp, 0);\n\n        if (e == 0)\n            (void)raw.fdrop(*fpp, td);\n        return e;\n    }'),
     ('fget adapter takes a second reference', 'return raw.fget(td, fd, fpp, 0);', '{\n        void *x;\n        int e = raw.fget(td, fd, fpp, 0);\n\n        if (e == 0)\n            (void)raw.fget(td, fd, &x, 0);\n        return e;\n    }'),
-    ('core file_open keeps the dropped fp (double drop at release)', '    (void)DK(fdrop)(c->fp, dev_curthread());\n    c->fp = NULL;\n    return 0;', '    (void)DK(fdrop)(c->fp, dev_curthread());\n    return 0;', DEVFILE),
-    ('core file_open forgets the fdrop (leak)', '    (void)DK(fdrop)(c->fp, dev_curthread());\n    c->fp = NULL;\n    return 0;', '    c->fp = NULL;\n    return 0;', DEVFILE),
-    ('core file_close never closes (leak)', '        (void)DK(kern_close)(dev_curthread(), c->kfd);\n', '        (void)c;\n', DEVFILE),
-    ('core file_close closes twice', '        (void)DK(kern_close)(dev_curthread(), c->kfd);\n', '        (void)DK(kern_close)(dev_curthread(), c->kfd);\n        (void)DK(kern_close)(dev_curthread(), c->kfd);\n', DEVFILE),
-    ('core release drops although installed', '    if (c->fp != NULL)\n        (void)DK(fdrop)(c->fp, dev_curthread());\n    dev_free(c);', '    (void)DK(fdrop)(c->fp, dev_curthread());\n    dev_free(c);', DEVFILE),
+    ('core file_open keeps the dropped fp (double drop at release)', '        (void)DK(fdrop)(c->part[i].fp, dev_curthread());\n        c->part[i].fp = NULL;', '        (void)DK(fdrop)(c->part[i].fp, dev_curthread());', DEVFILE),
+    ('core file_open forgets the fdrop (leak)', '        (void)DK(fdrop)(c->part[i].fp, dev_curthread());\n        c->part[i].fp = NULL;', '        c->part[i].fp = NULL;', DEVFILE),
+    ('core file_close never closes (leak)', '            (void)DK(kern_close)(dev_curthread(), c->part[i].kfd);\n', '', DEVFILE),
+    ('core file_close closes twice', '            (void)DK(kern_close)(dev_curthread(), c->part[i].kfd);\n', '            (void)DK(kern_close)(dev_curthread(), c->part[i].kfd);\n            (void)DK(kern_close)(dev_curthread(), c->part[i].kfd);\n', DEVFILE),
+    ('core release drops although installed', '    for (u32 i = 0; i < c->nparts; i++)\n        if (c->part[i].fp != NULL)\n            (void)DK(fdrop)(c->part[i].fp, dev_curthread());', '    for (u32 i = 0; i < c->nparts; i++)\n        (void)DK(fdrop)(c->part[i].fp, dev_curthread());', DEVFILE),
     ('core uio segment is the user value', 'uio_put_i32(uio, k->uio_uio_segflg, (int)k->k_UIO_SYSSPACE);', 'uio_put_i32(uio, k->uio_uio_segflg, 0);', DEVFILE),
     ('core uio resid not set', 'uio_put_i64(uio, k->uio_uio_resid, (lkl_s64)length);', '(void)length;', DEVFILE),
     ('core retries a no-progress EINTR forever-stop', '            if (resid == before)\n                continue;               /* interrupted, nothing moved: retry */', '            if (resid == before)\n                return error;', DEVFILE),
     ('core ignores the end-of-file zero transfer', '        if (resid == before)\n            return 5;                   /* EIO: zero-length transfer = end of file */', '        if (resid == before)\n            continue;', DEVFILE),
     ('core drops the capacity check', '    if (offset > c->capacity || length > c->capacity - offset) {', '    if (0) {', DEVFILE),
-    ('core installs through the BOOT thread', '    error = DK(finstall)(dev_curthread(), c->fp, &kfd, 0, NULL);', '    error = DK(finstall)(c->fp ? (void *)0 : dev_curthread(), c->fp, &kfd, 0, NULL);', DEVFILE),
+    ('core installs through the BOOT thread', 'int error = DK(finstall)(dev_curthread(), c->part[i].fp, &kfd, 0, NULL);', 'int error = DK(finstall)(NULL, c->part[i].fp, &kfd, 0, NULL);', DEVFILE),
     ('bind offset fget', '#define PS5_FDNET_RAW_FGET            0x749750ull', '#define PS5_FDNET_RAW_FGET            0x749760ull', HDR),
     ('bind offset sosend', '#define PS5_FDNET_RAW_SOSEND          0x530ac0ull', '#define PS5_FDNET_RAW_SOSEND          0x530ad0ull', HDR),
     ('bind upcall table', '#define PS5_FDNET_UPCALL_TABLE        0x2b7670ull', '#define PS5_FDNET_UPCALL_TABLE        0x2b7678ull', HDR),
@@ -273,7 +273,7 @@ def main():
                     survived.append(name)
             if survived:
                 errors.append('surviving mutants: %s' % survived)
-            else:
+            if not errors:
                 print('%d/%d mutants killed' % (len(MUTANTS), len(MUTANTS)))
     for e in errors:
         print('ERROR: ' + e)

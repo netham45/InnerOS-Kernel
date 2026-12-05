@@ -68,10 +68,13 @@ MUTANTS = [
     ('EV_CLEAR value', '#define EV_CLEAR_V     0x0020u', '#define EV_CLEAR_V     0x0010u'),
     ('NOTE_TRIGGER value', '#define NOTE_TRIGGER_V 0x01000000u', '#define NOTE_TRIGGER_V 0x00800000u'),
     ('add loses the cookie', 'EVFILT_READ_V, EV_ADD_V | EV_ONESHOT_V, 0, udata);', 'EVFILT_READ_V, EV_ADD_V | EV_ONESHOT_V, 0, (void *)((ps5_u64)udata & 0));'),
-    ('add without ONESHOT', 'EV_ADD_V | EV_ONESHOT_V, 0, udata);', 'EV_ADD_V, 0, udata);'),
+    ('add read without ONESHOT', 'EVFILT_READ_V, EV_ADD_V | EV_ONESHOT_V, 0, udata);', 'EVFILT_READ_V, EV_ADD_V, 0, udata);'),
+    ('add write without ONESHOT', 'EVFILT_WRITE_V, EV_ADD_V | EV_ONESHOT_V, 0, udata);', 'EVFILT_WRITE_V, EV_ADD_V, 0, udata);'),
     ('add zero-extends the descriptor', '(ps5_u64)(long long)fd, EVFILT_READ_V, EV_ADD_V', '(ps5_u64)(ps5_u32)fd, EVFILT_READ_V, EV_ADD_V'),
-    ('del keeps ENOENT as an error', '    case LKL_KQ_DEL:\n        e = kq_change(td, kqfd, (ps5_u64)(long long)fd, EVFILT_READ_V, EV_DELETE_V, 0, 0);\n        return e == E_NOENT ? 0 : -e;', '    case LKL_KQ_DEL:\n        e = kq_change(td, kqfd, (ps5_u64)(long long)fd, EVFILT_READ_V, EV_DELETE_V, 0, 0);\n        return -e;'),
-    ('del swallows every error', 'return e == E_NOENT ? 0 : -e;', 'return 0;'),
+    ('del read keeps ENOENT as an error', 'EVFILT_READ_V, EV_DELETE_V, 0, 0);\n        return e == E_NOENT ? 0 : -e;', 'EVFILT_READ_V, EV_DELETE_V, 0, 0);\n        return -e;'),
+    ('del read swallows every error', 'EVFILT_READ_V, EV_DELETE_V, 0, 0);\n        return e == E_NOENT ? 0 : -e;', 'EVFILT_READ_V, EV_DELETE_V, 0, 0);\n        return (void)e, 0;'),
+    ('del write keeps ENOENT as an error', 'EVFILT_WRITE_V, EV_DELETE_V, 0, 0);\n        return e == E_NOENT ? 0 : -e;', 'EVFILT_WRITE_V, EV_DELETE_V, 0, 0);\n        return -e;'),
+    ('del write swallows every error', 'EVFILT_WRITE_V, EV_DELETE_V, 0, 0);\n        return e == E_NOENT ? 0 : -e;', 'EVFILT_WRITE_V, EV_DELETE_V, 0, 0);\n        return (void)e, 0;'),
     ('wake without NOTE_TRIGGER', 'EVFILT_USER_V, 0, NOTE_TRIGGER_V, 0);', 'EVFILT_USER_V, 0, 0, 0);'),
     ('wake ident', 'e = kq_change(td, kqfd, LKL_KQ_WAKE_IDENT, EVFILT_USER_V, 0, NOTE_TRIGGER_V, 0);', 'e = kq_change(td, kqfd, 2, EVFILT_USER_V, 0, NOTE_TRIGGER_V, 0);'),
     ('create forgets the wake-up knote', '    e = kq_change(td, kq, LKL_KQ_WAKE_IDENT, EVFILT_USER_V, EV_ADD_V | EV_CLEAR_V, 0, 0);', '    e = 0;'),
@@ -230,7 +233,7 @@ def main():
                     survived.append(name)
             if survived:
                 errors.append('surviving mutants: %s' % survived)
-            else:
+            if not errors:
                 print('%d/%d mutants killed' % (len(MUTANTS), len(MUTANTS)))
     for e in errors:
         print('ERROR: ' + e)

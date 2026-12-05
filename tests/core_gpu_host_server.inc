@@ -96,11 +96,44 @@ static struct {
     int virgl_mode;                              /* fake vrend with global 3D ids and pixel transfers */
     int rb_delay_ms;                            /* hold only virgl GET after decoding, without blocking any other vtest socket */
     int rb_active;                              /* the delayed GET is inside the server */
+    int rb_gate, rb_arrived, rb_released;         /* gated GET replies, protected by mu */
     int virgl_cap_probe_fault;                  /* 1 = silent on id 1/2, 2 = close on id 1/2; Venus remains valid */
     u32 fake_draw_id, fake_draw_color;           /* 0 disables fake rendering outside the focused scanout tests */
     int pd_on, pd_submit_us;                     /* display-pipeline model (core_gpu_host_pipe.inc): the server's CPU path of one SUBMIT_CMD2 (the next command of the connection waits for it) and the modelled GPU: each fence retires pd_gpu_us[connection] after the GPU is free */
     int pd_gpu_us[16];
 } S = { .mu = PTHREAD_MUTEX_INITIALIZER, .mbmu = PTHREAD_MUTEX_INITIALIZER, .lfd = -1 };
+static pthread_cond_t rb_cv = PTHREAD_COND_INITIALIZER;
+
+/* Hold the next n GET replies until released by the guest-side test. */
+static void srv_rb_gate(int n)
+{
+    pthread_mutex_lock(&S.mu);
+    S.rb_gate = n;
+    pthread_mutex_unlock(&S.mu);
+}
+
+static int srv_rb_wait(int n)
+{
+    struct timespec deadline;
+    int reached, e = 0;
+
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += 4;                        /* failure bound, not a latency assertion */
+    pthread_mutex_lock(&S.mu);
+    while (S.rb_arrived < n && e == 0)
+        e = pthread_cond_timedwait(&rb_cv, &S.mu, &deadline);
+    reached = S.rb_arrived >= n;
+    pthread_mutex_unlock(&S.mu);
+    return reached;
+}
+
+static void srv_rb_release(int n)
+{
+    pthread_mutex_lock(&S.mu);
+    S.rb_released = n;
+    pthread_cond_broadcast(&rb_cv);
+    pthread_mutex_unlock(&S.mu);
+}
 
 static int keep_fds[512], nkeep;                 /* write ends kept alive on purpose */
 
@@ -923,6 +956,9 @@ static void srv_kill_all(void)
     for (i = 0; i < SRV_MAXCONN; i++)
         if (S.conns[i].used && S.conns[i].alive && S.conns[i].fd >= 0)
             shutdown(S.conns[i].fd, SHUT_RDWR);
+    S.rb_gate = 0;
+    S.rb_released = S.rb_arrived;
+    pthread_cond_broadcast(&rb_cv);
     pthread_mutex_unlock(&S.mu);
     for (i = 0; i < SRV_MAXCONN; i++)
         if (S.conns[i].used) {

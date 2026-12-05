@@ -837,7 +837,7 @@ static void test_boot_validation(void)
     BAD_BOOT(b.flags = LKL_BOOT_F_EARLY_MOUNTS, LKL_EINVAL);                                 /* API mounts need MOUNT_ROOT */
     BAD_BOOT(b.nmounts = 1, LKL_EINVAL);                                                   /* mounts need MOUNT_ROOT */
     BAD_BOOT(b.ndisks = 9, LKL_EINVAL);
-    BAD_BOOT(b.disks[1].flags = 0x8, LKL_EINVAL);
+    BAD_BOOT(b.disks[1].flags = 0x80000000u, LKL_EINVAL);                                 /* unknown per-disk flag */
     BAD_BOOT(b.netdev = 1; b.reserved_net_count = 1, LKL_EINVAL); /* stale port remap requests must not boot */
     BAD_BOOT(b.netdev = 2, LKL_EINVAL);
     BAD_BOOT(b.size = 8, LKL_EINVAL);

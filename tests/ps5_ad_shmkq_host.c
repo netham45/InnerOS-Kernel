@@ -357,19 +357,25 @@ static void test_kq_ops(void)
 {
     void *cookie = (void *)0x1234;
 
-    reset();
-    CHECK(ps5_ki_kq_op(TD, LKL_KQ_ADD_READ_ONESHOT, KQFD, 17, cookie, NULL, 0, 0) == 0);
-    CHECK(n_reg == 1 && last_reg[0].ident == 17 && last_reg[0].filter == -1 && last_reg[0].flags == 0x11 && last_reg[0].fflags == 0 && last_reg[0].udata == 0x1234 && balanced());
-    reg_ret[1] = 9;                      /* EBADF: the watched descriptor is not open */
-    CHECK(ps5_ki_kq_op(TD, LKL_KQ_ADD_READ_ONESHOT, KQFD, -1, cookie, NULL, 0, 0) == -9);
-    CHECK(last_reg[1].ident == 0xffffffffffffffffull && balanced());     /* sign-extended like (uintptr_t)fd; the kernel rejects > INT_MAX (0x360a40) */
-    reset();
-    CHECK(ps5_ki_kq_op(TD, LKL_KQ_DEL, KQFD, 17, NULL, NULL, 0, 0) == 0);
-    CHECK(last_reg[0].ident == 17 && last_reg[0].filter == -1 && last_reg[0].flags == 0x2 && last_reg[0].udata == 0 && last_reg[0].fflags == 0 && balanced());
-    reg_ret[1] = 2;                      /* ENOENT: already delivered = success */
-    CHECK(ps5_ki_kq_op(TD, LKL_KQ_DEL, KQFD, 17, NULL, NULL, 0, 0) == 0);
-    reg_ret[2] = 22;
-    CHECK(ps5_ki_kq_op(TD, LKL_KQ_DEL, KQFD, 17, NULL, NULL, 0, 0) == -22 && balanced());
+    for (int write = 0; write <= 1; write++) {
+        int add = write ? LKL_KQ_ADD_WRITE_ONESHOT : LKL_KQ_ADD_READ_ONESHOT;
+        int del = write ? LKL_KQ_DEL_WRITE : LKL_KQ_DEL;
+        short filter = write ? -2 : -1;
+
+        reset();
+        CHECK(ps5_ki_kq_op(TD, add, KQFD, 17, cookie, NULL, 0, 0) == 0);
+        CHECK(n_reg == 1 && last_reg[0].ident == 17 && last_reg[0].filter == filter && last_reg[0].flags == 0x11 && last_reg[0].fflags == 0 && last_reg[0].udata == 0x1234 && balanced());
+        reg_ret[1] = 9;                  /* EBADF: the watched descriptor is not open */
+        CHECK(ps5_ki_kq_op(TD, add, KQFD, -1, cookie, NULL, 0, 0) == -9);
+        CHECK(last_reg[1].ident == 0xffffffffffffffffull && balanced()); /* sign-extended like (uintptr_t)fd */
+        reset();
+        CHECK(ps5_ki_kq_op(TD, del, KQFD, 17, NULL, NULL, 0, 0) == 0);
+        CHECK(last_reg[0].ident == 17 && last_reg[0].filter == filter && last_reg[0].flags == 0x2 && last_reg[0].udata == 0 && last_reg[0].fflags == 0 && balanced());
+        reg_ret[1] = 2;                  /* ENOENT: already delivered = success */
+        CHECK(ps5_ki_kq_op(TD, del, KQFD, 17, NULL, NULL, 0, 0) == 0);
+        reg_ret[2] = 22;
+        CHECK(ps5_ki_kq_op(TD, del, KQFD, 17, NULL, NULL, 0, 0) == -22 && balanced());
+    }
     reset();
     CHECK(ps5_ki_kq_op(TD, LKL_KQ_WAKE, KQFD, 99, cookie, NULL, 0, 0) == 0);
     CHECK(last_reg[0].ident == 1 && last_reg[0].filter == -11 && last_reg[0].flags == 0 && last_reg[0].fflags == 0x01000000u && last_reg[0].udata == 0 && balanced());

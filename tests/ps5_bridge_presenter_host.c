@@ -9,6 +9,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "lkl_host.h"
+#include "lkl_keep.h"
 #include "lkl_bridge.h"
 #include "lkl_dev.h"
 #include "window.h"
@@ -20,6 +21,10 @@
 #include "ps5_ad_shmmap.h"
 #include "ps5_sony_mock.h"
 extern void *(*dev_test_curthread)(void);
+
+/* The entry layer is not linked in this fixture; the real PS5 RAM/window
+ * code still reads its lifecycle state. */
+struct lkl_keep lkl_keep;
 
 static int failures;
 static const char *stage = "TABLE";

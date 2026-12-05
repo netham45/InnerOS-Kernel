@@ -222,10 +222,12 @@
 #if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5
 #define LKL_TARGET_PROF_SEMUP LKL_TARGET_PROF_FT
 #define LKL_TARGET_PROF_MEM LKL_TARGET_PROF_FT      /* per-size-class counts of the guest kernel's memcpy/memset/memmove host ops (core/target/ps5/ps5_mem.c) */
+#define LKL_TARGET_PROF_BLK LKL_TARGET_PROF_FT      /* per-disk queue and host I/O timings use the PS5 TSC rate */
 #define LKL_TARGET_MEM_FAST 1                       /* size-dispatched memcpy/memset/memmove (core/target/ps5/ps5_mem.{h,c}); the FreeBSD tiers keep rep movsb / the byte loops */
 #else
 #define LKL_TARGET_PROF_SEMUP 0
 #define LKL_TARGET_PROF_MEM 0
+#define LKL_TARGET_PROF_BLK 0
 #define LKL_TARGET_MEM_FAST 0
 #endif
 #define LKL_TARGET_PROFILE_SAMPLE_MS 2u            /* the sampler's period (a sleeping timed wait, never a spin) */
