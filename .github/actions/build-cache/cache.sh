@@ -48,6 +48,20 @@ login() {
     printf '%s' "$CACHE_TOKEN" | oras login "${auth_args[@]}" --username "$GITHUB_ACTOR" --password-stdin ghcr.io
 }
 
+prune() {
+    local family versions owner package id
+    owner=${GITHUB_REPOSITORY_OWNER,,}
+    package=${registry##*/}
+    family=$(sed -E 's/-[a-f0-9]{64}(-[0-9]{4}-[0-9]{2}-[0-9]{2})?$//' <<< "$key")
+    [[ $family != "$key" ]] || return 0
+    local api="users/$owner/packages/container/$package/versions"
+    versions=$(GH_TOKEN=$CACHE_TOKEN gh api --paginate --slurp "$api?per_page=100" \
+        --jq "add | map(select((.metadata.container.tags | length) == 1 and (.metadata.container.tags[0] | startswith(\"$family-\")))) | sort_by(.created_at) | reverse | .[2:] | .[].id") || return
+    for id in $versions; do
+        GH_TOKEN=$CACHE_TOKEN gh api -X DELETE "$api/$id" || return
+    done
+}
+
 case "$mode" in
     restore)
         if [[ -n $CACHE_MATCHED && ( "$CACHE_MATCHED" == "$key" || ( -n $CACHE_SEED && "$CACHE_MATCHED" == "$CACHE_SEED"* ) ) ]]; then
@@ -73,7 +87,7 @@ case "$mode" in
         done
         report miss all "$key" 0
         ;;
-    save)
+    stage|save|save-staged)
         [[ ${GITHUB_EVENT_NAME} == push || ${GITHUB_EVENT_NAME} == workflow_dispatch ]] || exit 0
         [[ $GITHUB_REF == refs/heads/* || $GITHUB_REF == refs/tags/* ]] || exit 0
         for path in "${paths[@]}"; do [[ -e /$path ]] || exit 0; done
@@ -84,15 +98,25 @@ case "$mode" in
             # Each CI setup zeros counters after restore. Misses are the compiles that can add objects.
             grep -Eq '^ *Misses: +[1-9]' "$CACHE_STATS" || exit 0
         fi
-        tar --directory / --use-compress-program='zstd -T2 -1' --create --file payload.tar.zst -- "${paths[@]}"
+        if [[ $mode == save-staged ]]; then
+            [[ -f input.json && -f payload.tar.zst ]] || exit 0
+        else
+            rm -f -- input.json
+            tar --directory / --use-compress-program='zstd -T2 -1' --create --file payload.tar.zst -- "${paths[@]}"
+        fi
         bytes=$(stat -c %s payload.tar.zst)
         if (( bytes > CACHE_CAP )); then
             report over-cap local "$key" "$bytes"
             exit 0
         fi
         sha=$(sha256sum payload.tar.zst | cut -d' ' -f1)
-        jq -n --arg key "$key" --arg sha "$sha" '{key:$key,sha256:$sha}' > input.json
+        if [[ $mode == save-staged ]]; then
+            jq -e --arg key "$key" --arg sha "$sha" '. == {key:$key,sha256:$sha}' input.json >/dev/null
+        else
+            jq -n --arg key "$key" --arg sha "$sha" '{key:$key,sha256:$sha}' > input.json
+        fi
         report packed local "$key" "$bytes"
+        [[ $mode != stage ]] || exit 0
         echo 'packed=true' >> "$GITHUB_OUTPUT"
         # No registry authentication files are placed under a cached path.
         if ! login; then
@@ -110,6 +134,7 @@ case "$mode" in
             "$registry:$key" input.json:application/json payload.tar.zst:application/zstd; then
             SECONDS=$(( SECONDS - started ))
             report saved "$registry" "$key" "$bytes"
+            prune || echo "::warning::CI cache registry retention could not prune $key"
         else
             echo "::warning::CI cache registry upload failed for $key"
         fi
