@@ -74,6 +74,11 @@ The kernel and core projectors implement the following paths:
    (anonymous shared mappings use offset zero). Fixed page-aligned shared
    `mmap` and `mremap` may be incongruent, as the Linux ABI requires;
    MAP_SLOTS projects their real PTE frames without moving shared pages.
+   `arch_get_unmapped_area` and its top-down variant choose that preferred
+   colour with `lkl_quartet_file_pgoff`: regular files use the page-cache
+   offset, while device mmap keys such as DRM GEM offsets use object-relative
+   colour zero. Generic `do_mmap` and `mremap` do not enforce that preference:
+   rejecting an incongruent mapping would break valid fixed Wine layouts.
    Congruent private read-only mappings use their cache owner directly;
    mixed shared/private granules, including Wine's fixed memfd
    KUSER_SHARED_DATA next to an anonymous page, retain both original

@@ -54,10 +54,6 @@
 #include <asm/tlb.h>
 #include <asm/mmu_context.h>
 #include <asm/ext_user_mm.h>
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-#include <asm/lkl_quartet.h>
-#include <asm/lkl_quartet_place.h>
-#endif
 #line 57
 #include <asm/cpu_acct.h>
 #include <linux/ktime.h>

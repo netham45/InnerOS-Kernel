@@ -31,11 +31,6 @@
 #include <asm/pgalloc.h>
 #include <linux/sched/signal.h>
 #include <asm/hostshm.h>
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-#include <asm/ext_user_mm.h>
-#include <asm/lkl_quartet.h>
-#include <asm/lkl_quartet_place.h>
-#endif
 
 #include "internal.h"
 

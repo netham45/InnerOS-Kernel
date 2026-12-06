@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Compile kernel/arch/lkl/include/asm/lkl_quartet_place.h and check the quartet placement colour policy.
+"""Compile the quartet colour helper and check non-fixed mmap placement.
 
-A mapped page's VA slot ((va >> 12) & 3) must equal the colour of the page backing it.  Regular files back vma page k with page-cache index
-pgoff + k; a device node (DRM GEM, g23 Xorg SIGBUS) backs it with object page k after the driver rebases its fake mmap offset to 0, so it must
-start at colour 0.  Usage: tests/lkl_quartet_place_host.py"""
+Architecture mmap chooses a preferred colour for regular files and device
+objects. Fixed mmap/mremap must also accept incongruent layouts: MAP_SLOTS
+projects their Linux PTEs instead of rejecting them.
+"""
 import json
 import subprocess
 import tempfile
@@ -46,18 +47,15 @@ int main(void)
 	}
 	if (lkl_quartet_place_pgoff(false, false, 0x1234) != 0) { puts("anonymous shared must use colour 0"); fail = 1; }
 	if (lkl_quartet_place_pgoff(false, true, 0x1234) != 0) { puts("no file must use colour 0"); fail = 1; }
-	/* the shared-alignment tests in do_mmap / mremap use the same rule as the placement: what the placement returns must pass them */
+	/* Architecture mmap's preferred colour for regular cache pages and device objects. */
 	{
 		struct inode chr = { 0020000 | 0666 }, reg = { 0100000 | 0644 };
 		struct file devf = { &chr }, regf = { &reg };
 		for (i = 0; i < sizeof fake / sizeof fake[0]; i++) {
 			unsigned long dev_addr = place(0x7f0000001000UL, lkl_quartet_file_pgoff(&devf, fake[i]) << 12);
 			unsigned long reg_addr = place(0x7f0000001000UL, lkl_quartet_file_pgoff(&regf, fake[i]) << 12);
-			if (((dev_addr >> 12) - lkl_quartet_file_pgoff(&devf, fake[i])) & 3) { printf("do_mmap check rejects device placement %#lx\n", fake[i]); fail = 1; }
-			if (((reg_addr >> 12) - lkl_quartet_file_pgoff(&regf, fake[i])) & 3) { printf("do_mmap check rejects regular placement %#lx\n", fake[i]); fail = 1; }
-			/* a partial mremap move: object page 5 of a device mapping must land on colour 1, a regular file's on colour (pgoff + 5) */
-			if (((lkl_quartet_file_pgoff(&devf, fake[i]) + 5) & 3) != 1) { puts("device mremap colour"); fail = 1; }
-			if (((lkl_quartet_file_pgoff(&regf, fake[i]) + 5) & 3) != ((fake[i] + 5) & 3)) { puts("regular mremap colour"); fail = 1; }
+			if (((dev_addr >> 12) - lkl_quartet_file_pgoff(&devf, fake[i])) & 3) { printf("device preferred colour %#lx\n", fake[i]); fail = 1; }
+			if (((reg_addr >> 12) - lkl_quartet_file_pgoff(&regf, fake[i])) & 3) { printf("regular preferred colour %#lx\n", fake[i]); fail = 1; }
 		}
 		if (lkl_quartet_file_pgoff(0, 0x1234) != 0) { puts("null file"); fail = 1; }
 	}
@@ -113,14 +111,14 @@ int main(void)
 
 
 def check_sources():
-    """The three users of the rule must all go through lkl_quartet_file_pgoff (a bare `file ? pgoff : 0` / vm_pgoff was the m3av rejection)."""
+    """Prefer file colours in arch mmap; never reject incongruent mmap/mremap."""
     bad = []
-    for rel, must, never in (
-            ('kernel/mm/mmap.c', 'lkl_quartet_file_pgoff(file, pgoff)', '(file ? pgoff : 0)'),
-            ('kernel/mm/mremap.c', 'lkl_quartet_file_pgoff(vma->vm_file, vma->vm_pgoff)', '\tpgoff = vma->vm_pgoff +'),
-            ('kernel/arch/lkl/mm/mmap.c', 'lkl_quartet_file_pgoff(file, pgoff)', 'file ? pgoff : 0')):
+    arch = ROOT / 'kernel/arch/lkl/mm/mmap.c'
+    if arch.read_text().count('lkl_quartet_file_pgoff(file, pgoff)') != 2:
+        bad.append('kernel/arch/lkl/mm/mmap.c')
+    for rel in ('kernel/mm/mmap.c', 'kernel/mm/mremap.c'):
         text = (ROOT / rel).read_text()
-        if must not in text or never in text:
+        if 'lkl_quartet_file_pgoff(' in text or 'lkl_quartet_count_shared_unaligned()' in text:
             bad.append(rel)
     return bad
 
