@@ -10,6 +10,7 @@ Advance the published baselines and checks after the next release train.
 """
 
 import argparse
+import hashlib
 from pathlib import Path
 import re
 import subprocess
@@ -41,12 +42,21 @@ FRONTEND_PRODUCT = (
 SIGPIPE_ORIGINAL = '78a673028e15e36cbc2f762dea5f2af4fd26e231'
 SIGPIPE_PORT = '3f3c9824bf627ff6687aee710d41e4622b375cfa'
 
-KERNEL_CI_OVERLAY_FILES = {
-    b'core/build/core.mk', b'core/build/kernel.py', b'ps5/README.md',
-    b'ps5/env/Containerfile', b'ps5/install-sdk.sh', b'ps5/release/build-core.sh',
+KERNEL_CI_CACHE_BASE = '71e71aafc8eb8219db13e4d711430c1c12e87533'
+KERNEL_CI_BASE_FILES = {
+    b'.github/actions/build-cache/action.yml', b'.github/actions/build-cache/cache.sh',
+    b'.github/actions/lkl-source/action.yml', b'.github/actions/loader-source/action.yml',
+    b'.github/ci/core-build.sh', b'.github/git-sources.lock',
+    b'.github/workflows/tests.yml', b'core/build/core.mk',
+    b'core/build/kernel.py', b'ps5/README.md', b'ps5/env/Containerfile',
+    b'ps5/install-sdk.sh', b'ps5/release/build-core.sh',
     b'tools/checkout-mirrored-source.sh', b'tools/ps5-p3-rootfs.py',
-    b'tools/source_cache.py', b'tools/check-shipped-lineage.py',
+    b'tools/source_cache.py',
 }
+KERNEL_CI_OVERLAY_FILES = KERNEL_CI_BASE_FILES | {
+    b'.github/workflows/core.yml', b'tools/check-shipped-lineage.py',
+}
+CORE_WORKFLOW_REVIEWED_PATCH_SHA256 = '306123e6d97a8547201b18bcac3efee3ff9901a738e35f0f92ff130545e38348'
 
 
 def git(repo, *args, input=None):
@@ -117,11 +127,20 @@ def check_snapshot(repo, tip, snapshot, source_repo, source_ref, expected_kcflag
             errors.append(f'Kernel: unapproved ps5/release/core.env change; expected one explicit probe KCFLAGS addition')
     elif expected_kcflags:
         errors.append(f'Kernel: requested probe KCFLAGS {expected_kcflags} absent from CI overlay')
-    runtime = sorted(path for path in changed if path and path != probe and not (
-        path.startswith((b'.github/', b'docs/')) or path in KERNEL_CI_OVERLAY_FILES))
+    runtime = sorted(path for path in changed if path and path != probe
+                     and path not in KERNEL_CI_OVERLAY_FILES)
     if runtime:
         paths = ', '.join(path.decode(errors='replace') for path in runtime[:8])
         errors.append(f'Kernel: CI overlay changes {len(runtime)} source paths: {paths}')
+    for path in sorted(set(changed) & KERNEL_CI_BASE_FILES):
+        name = path.decode()
+        if git(repo, 'ls-tree', KERNEL_CI_CACHE_BASE, '--', name) != git(repo, 'ls-tree', tip, '--', name):
+            errors.append(f'Kernel: CI build recipe {name} differs from reviewed {KERNEL_CI_CACHE_BASE}')
+    if b'.github/workflows/core.yml' in changed:
+        patch = git(repo, 'diff', '--binary', '--no-ext-diff', '--abbrev=40',
+                    KERNEL_CI_CACHE_BASE, tip, '--', '.github/workflows/core.yml')
+        if hashlib.sha256(patch).hexdigest() != CORE_WORKFLOW_REVIEWED_PATCH_SHA256:
+            errors.append('Kernel: unreviewed .github/workflows/core.yml changes')
 
 
 def check_kernel(repo, ref, errors, lineage_repo=None, lineage_ref=None):
