@@ -9,7 +9,7 @@ import re
 import shutil
 import subprocess
 import tarfile
-from kernel_cache import KernelCache, digest, file_digest, identity
+from kernel_cache import KernelCache, content_key, digest, file_digest, identity
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -153,6 +153,7 @@ def export_builtin_metadata(entry, obj):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--output', type=Path, required=True)
+    p.add_argument('--identity', action='store_true', help='print the exact internal cache key without building')
     p.add_argument('--source', type=Path, default=ROOT / 'vendor/lkl')
     p.add_argument('--jobs', default=os.environ.get('LKL_JOBS', '2'))
     p.add_argument('--cc', default='gcc')
@@ -172,6 +173,9 @@ def main():
     commit, baseline = upstream_config(args.source, pin)
     toolchain, environment = toolchain_identity(args.cc), build_environment()
     inputs = identity(ROOT, commit, baseline, args.host_mode, args.kcflags, toolchain, environment, args.containers, args.quartet, args.thp, args.smp, args.diag)
+    if args.identity:
+        print(content_key(inputs))
+        return
     fragment = (ROOT / 'config/lkl-systemd.config').read_bytes()
     if digest(fragment) != inputs['config_fragment_sha256']:
         raise ValueError('kernel configuration changed while snapshotting')
@@ -211,6 +215,10 @@ def main():
         (obj / '.config').write_bytes(config)
         command = ['make', '-C', str(src), 'O=' + str(obj), 'ARCH=lkl', 'CC=' + args.cc,
                    'KCFLAGS=' + args.kcflags]
+        if compiler_cache := os.environ.get('CORE_COMPILER_CACHE'):
+            command[-2] = 'CC=' + compiler_cache + ' ' + args.cc
+            command.extend((f"HOSTCC={compiler_cache} {os.environ.get('HOSTCC', 'gcc')}",
+                            f"HOSTCXX={compiler_cache} {os.environ.get('HOSTCXX', 'g++')}"))
         run(*command, 'olddefconfig')
         required = (ROOT / 'config/required-kernel-options.txt').read_text()
         if args.host_mode == 'kernel':

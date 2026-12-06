@@ -22,14 +22,17 @@ import subprocess
 import sys
 import json
 import shlex
-from urllib.request import urlopen
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tools'))
+from source_cache import fetch
+
 EPOCH = 1700000000
 UUID = '50533350-3350-4533-8050-533350335033'     # fixed
 HASH_SEED = '50533351-3351-4533-8051-533350335033'
 LABEL = 'PS5P3'
+BUSYBOX_ASSET = 'busybox-1.35.0-x86_64-linux-musl'
 BUSYBOX_URL = 'https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox'
 BUSYBOX_SHA256 = '6e123e7f3202a8c1e9b1f94d8941580a25135382b99e8d3e34fb858bba311348'
 DYNAMIC_TRUE = {
@@ -160,12 +163,7 @@ def validate(img, size):
 
 def battery_busybox(out):
     path = out / 'battery-deps/busybox'
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if not path.is_file():
-        with urlopen(BUSYBOX_URL, timeout=30) as response, path.open('wb') as dst:
-            shutil.copyfileobj(response, dst)
-    if sha256(path) != BUSYBOX_SHA256:
-        raise ValueError('static BusyBox SHA-256 mismatch: ' + str(path))
+    fetch(path, BUSYBOX_ASSET, BUSYBOX_SHA256, BUSYBOX_URL)
     return path
 
 
