@@ -825,6 +825,31 @@ int lkl_ext_user_fault_log_snapshot(u64 *recorded, u64 *drops, u64 *suppressed)
 	return 0;
 }
 
+/* The deferred fault printer may not run before PID 1's fatal signal panics
+ * the kernel. Preserve its last recorded cause in the host panic report.
+ * A trylock avoids depending on another CPU while panic stops the guest.
+ */
+void lkl_ext_user_panic_fault_report(void (*emit)(const char *fmt, ...))
+{
+	struct lkl_fault_rec rec;
+	unsigned long flags;
+	bool have = false;
+
+	if (!raw_spin_trylock_irqsave(&lkl_fault_lock, flags))
+		return;
+	if (lkl_fault_ring.head) {
+		rec = lkl_fault_ring.rec[(lkl_fault_ring.head - 1) &
+					 (LKL_FAULT_LOG_SLOTS - 1u)];
+		have = true;
+	}
+	raw_spin_unlock_irqrestore(&lkl_fault_lock, flags);
+	if (have)
+		emit("lkl: last external-user fault pid=%u flags=%#x addr=%#llx cause=%d why=%u info=%#llx pfn=%#llx\n",
+		     rec.pid, rec.flags, (unsigned long long)rec.address,
+		     (int)rec.error, rec.trap, (unsigned long long)rec.ip,
+		     (unsigned long long)rec.sp);
+}
+
 void lkl_ext_user_set_sync_fault(struct lkl_external_task *task, int signal,
 				 int code, u64 address, u32 trap_number,
 				 u32 error_code)

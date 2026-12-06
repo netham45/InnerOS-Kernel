@@ -291,12 +291,16 @@ void __noreturn lkl_arch_bug(const char *file, int line, const char *func)
 }
 EXPORT_SYMBOL(lkl_arch_bug);
 
+void lkl_ext_user_panic_fault_report(void (*emit)(const char *fmt, ...));
+
 static int lkl_panic_report(struct notifier_block *nb, unsigned long event,
 			    void *msg)
 {
 	lkl_host_report("lkl: Kernel panic: %s task %d/%d %s\n",
 			(const char *)msg, task_tgid_nr(current),
 			task_pid_nr(current), current->comm);
+	if (task_tgid_nr(current) == 1)
+		lkl_ext_user_panic_fault_report(lkl_host_report);
 	return NOTIFY_DONE;
 }
 

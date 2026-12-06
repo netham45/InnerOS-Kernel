@@ -1,6 +1,6 @@
 # PS5 user memory: the quartet mechanism (WP-M1..M3) — design of record
 
-Status 2026-12-05: native contiguous-owner projection has run on the console (section 7); independent-frame projection and its `pmap_enter(prot=0)` scaffold pass the FreeBSD shim but still require the opt-in one-granule console gate before release.
+Status 2026-12-06: the first independent-frame console bundle exposed a Sony `pmap_enter(prot=0)` no-op and killed guest init with SIGBUS. The repaired, accounted-but-non-present scaffold and exact-slot projection require a new matched mainline console gate before release.
 Plan: `docs/PS5_PORT_PLAN.md` section 5. Facts about the Sony kernel: `docs/PS5_RESEARCH_ANSWERS.md` 2, `docs/PS5_FIRST_CORE_RUN.md` (Q1-Q6), and the
 disassembly notes in `core/target/ps5/ps5_mm_adapt.h`.
 
@@ -24,7 +24,7 @@ Sony's `pmap_enter` installs ONE 16 KiB descriptor as four contiguous 4 KiB PTEs
 |---|---|---|
 | attach | | the core reports the granule: 4096 (FreeBSD) or 16384 (PS5). The kernel accepts 16384 **only** with `CONFIG_LKL_EXT_USER_QUARTET`. |
 | MAP | 16 KiB aligned / 16384; `physical_offset` = byte offset of the owner's slot 0 in LKL RAM (16 KiB aligned) | `reserved` encodes each slot's R/W/X access nibble (`LKL_MM_SLOT_NIBBLE()`); zero nibble means a hole. `prot` is the union. The MAP describes the complete native state of a contiguous-owner granule. |
-| MAP_SLOTS | 16 KiB aligned / 16384; four appended page-aligned guest physical offsets, with `~0ULL` for holes | the same access nibbles describe four independently framed Linux PTEs, including mixed shared/private or RAM/hostshm granules. The PS5 core installs a dark `pmap_enter(prot=0)` scaffold for page-table and resident accounting, rewrites all PTE frames and permissions under the pmap lock, then invalidates the group. Replacing an existing frame first removes the whole old native group; no accessible intermediate mapping exposes another frame. |
+| MAP_SLOTS | 16 KiB aligned / 16384; four appended page-aligned guest physical offsets, with `~0ULL` for holes | the same access nibbles describe four independently framed Linux PTEs, including mixed shared/private or RAM/hostshm granules. Sony `pmap_enter` with firmware-backed dark protection creates an accounted group with four non-present PTEs; an outer pmap lock spans that enter and the core's exact-frame rewrite. The rewrite clears Sony's dark marker, sets the hardware Accessed bit and correct per-slot access, then invalidates the group. Replacing an existing frame first removes the old group; no accessible intermediate mapping exposes another frame. |
 | UNMAP | any 4 KiB-aligned range | turns the covered slots into holes; whole granules are removed (`pmap_remove`); a granule left with no accessible slot is removed |
 | PROTECT | any 4 KiB-aligned range, `prot` = what remains allowed | per slot `access &= prot` (no READ → hole); never an upgrade |
 
@@ -124,14 +124,17 @@ The 4-byte PID-file same-size truncate passed. With real swap, partial
 shmem swap-in retained its original PFN and whole-group swap-in received a
 fresh aligned owner. With 256 MiB and 8,192 sparse groups, the OOM killer
 killed only the fixture; the core remained healthy. The PS5 host projector
-model passed all 35 dark-scaffold, unrelated-slot, user-read, invalidation,
-remove and resident-accounting checks. These VM and host-model gates do not
-establish behaviour on Sony's pmap; the first console test remains necessary.
+model previously reported 35 checks on a stub that incorrectly modeled
+Sony's `prot=0` enter as allocating; that false assumption was exposed by
+the first fwdisc.9 console run (guest init SIGBUS at 0.177 s). The revised
+host model must pass with Sony's real no-op and accounted dark protection.
+VM gates alone do not establish Sony pmap behavior; the corrected console
+gate remains necessary.
 
 ## 6. Risks and current limits
 
 * Sony `pmap_enter` has no shortage path: page-table pages come from a preallocated per-domain pool and exhaustion panics. The pool size is unknown. MAP_SLOTS claims the same pool capacity as contiguous MAP.
-* The independent-frame dark scaffold (`pmap_enter(prot=0)`) has passed the FreeBSD 16 KiB shim, but not yet the console. A test build is authorized for the PS5 with panic/reboot risk; before production release, confirm its first mixed-granule mapping, shared/private visibility and resident accounting under the real Steam session. Sony `pmap_extract` computes a PA from slot 0 plus the VA's 16 KiB offset, not the independent hardware PTE PA; no Sony VM fault, extraction or physical pinning may operate on a Linux-owned endpoint address. The endpoint's Sony vm_map has only an objectless VM_PROT_NONE/maxNONE placeholder, and the core's own projector drives its native PTEs and revokes.
+* Sony's 10.60 `pmap_enter(prot=0)` returns success without walking or allocating a PT, writing a PTE or charging resident accounting. The initial fwdisc.9 console run on 2026-12-06 hit an init SIGBUS before Steam. Its deferred fault log did not flush before PID 1 panicked, so the exact fault VA is not observed; the nonexistent scaffold is a proven PS5 projector defect, while its direct responsibility for this particular SIGBUS remains an inference. Firmware-backed dark protection creates a genuine V=0 accounted group. The core holds Sony's recursive pmap lock across enter and all four rewrites, clears the software marker, sets Accessed and publishes V=1 on all slots. Sony removal uses V even without the dark marker and balances resident/PT accounting. The corrected path still needs a console gate. Sony `pmap_extract` computes a PA from slot 0 plus the VA's 16 KiB offset, not the independent hardware PTE PA; no Sony VM fault, extraction or physical pinning may operate on a Linux-owned endpoint address. The endpoint's Sony vm_map has only an objectless VM_PROT_NONE/maxNONE placeholder; its trap callback handles Linux faults and the core drives native PTEs and revocations.
 * Quartet cache allocation is attempted for every regular file and regular
   shmem inode, even before a managed mm maps the file. One partially resident
   group can reserve three extra charged physical frames. Under tight memory,

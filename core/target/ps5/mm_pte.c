@@ -5,7 +5,7 @@
 #include "ps5_fw.h"
 
 ps5_u64 ps5_pte_v, ps5_pte_rw, ps5_pte_u, ps5_pte_ps;
-ps5_u64 ps5_pte_nx, ps5_pte_frame, ps5_pte_seen;
+ps5_u64 ps5_pte_nx, ps5_pte_frame, ps5_pte_seen, ps5_pte_accessed;
 ps5_u64 ps5_leaf_2m_frame;
 
 void ps5_pte_fw_bind(void)
@@ -17,6 +17,7 @@ void ps5_pte_fw_bind(void)
     ps5_pte_nx = ps5_fw(PS5_FW_PS5_CONST_PTE_NX);
     ps5_pte_frame = ps5_fw(PS5_FW_PS5_CONST_PTE_FRAME);
     ps5_pte_seen = ps5_fw(PS5_FW_PS5_CONST_PTE_SEEN);
+    ps5_pte_accessed = ps5_fw(PS5_FW_PS5_CONST_PTE_ACCESSED);
     ps5_leaf_2m_frame = ps5_fw(PS5_FW_PS5_CONST_LEAF_2M_FRAME);
 }
 
@@ -97,6 +98,16 @@ static void unlock(void *pmap)
 
     r->mtx_unlock((char *)pmap + PS5_PMAP_LOCK_WORD, 0, 0, 0);
 }
+void ps5_pte_group_lock(void *pmap)
+{
+    lock(pmap);
+}
+
+void ps5_pte_group_unlock(void *pmap)
+{
+    unlock(pmap);
+}
+
 
 static unsigned accessible_mask(volatile ps5_u64 *g)
 {
@@ -155,8 +166,11 @@ int ps5_pte_set_frames(void *pmap, ps5_u64 va, const ps5_u64 pa[4],
         ps5_u64 n;
 
         for (;;) {
-            n = ps5_pte_with_access((old & ~PS5_PTE_FRAME) | pa[i],
-                                    want[i]);
+            /* The dark Sony entry leaves a b52/b54 software marker and no
+             * Accessed bit. Live unmanaged WB leaves have neither marker. */
+            n = ps5_pte_with_access(
+                ((old & ~(PS5_PTE_FRAME | (PS5_PTE_SEEN & ~PS5_PTE_V))) |
+                 pa[i] | PS5_PTE_ACCESSED), want[i]);
             if (n == old)
                 break;
             if (__atomic_compare_exchange_n((volatile pte_t_ *)&g[i],

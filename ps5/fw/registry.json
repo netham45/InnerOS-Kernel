@@ -15236,6 +15236,23 @@
       "notes": ""
     },
     {
+      "id": "ps5.const.pmap_dark_prot",
+      "kind": "const",
+      "space": "none",
+      "value": "0x40",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/mm_pte.c",
+          "line": 11,
+          "symbol": "ps5_pte_fw_bind"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "Sony pmap_enter's prot bit 0x40 passes the 0x3c7 entry gate; its 0xc0 mode test with the separate 0x80 sign branch selects the non-present, bit-54 accounted PTE quartet (10.60 0x8e7913, 0x8e7acf-0x8e7af4; 13.60 0x8e2783, 0x8e2927-0x8e294c)."
+    },
+    {
       "id": "ps5.const.pmap_enter_flags",
       "kind": "const",
       "space": "none",
@@ -15380,6 +15397,23 @@
       "origin": "sony",
       "boot_variant": false,
       "notes": ""
+    },
+    {
+      "id": "ps5.const.pte_accessed",
+      "kind": "const",
+      "space": "none",
+      "value": "0x20",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/mm_pte.c",
+          "line": 11,
+          "symbol": "ps5_pte_fw_bind"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "x86 PTE Accessed bit 5; 10.60 native pmap_enter user leaves for PA 0x140000000 include 0x20 (0x8000000140000025 / 0x8000000140000027; /tmp/mapslots_sigbus.md Follow-up 2)."
     },
     {
       "id": "ps5.const.pte_for_va_mask",

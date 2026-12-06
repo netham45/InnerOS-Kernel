@@ -88,6 +88,7 @@ static long v_leaf;                                  /* a user-pmap leaf misused
 static long n_enter, n_remove, n_inv4k, n_invpg, n_lock;
 static int allow_scratch;                            /* the projector may pass a stack descriptor (donated RAM has no vm_page) */
 static long n_scratch;
+static long n_dark_enter, n_dark_nested, n_zero_noop;
 
 /* the kernel pmap as a flat list of physical-range mappings (what pmap_map_pa builds); removal must cover whole entries */
 struct kent { unsigned long long sva, len, pa; unsigned prot, attr; };
@@ -208,7 +209,7 @@ static void m_lock(void *word, int o, const char *f, int l)
     (void)o; (void)f; (void)l;
     pthread_mutex_lock(&pm->mu);
     pm->holder = pthread_self();
-    pm->held = 1;
+    pm->held++;
     pm->lockword = 1;
     __atomic_add_fetch(&n_lock, 1, __ATOMIC_RELAXED);
 }
@@ -225,8 +226,8 @@ static void m_unlock(void *word, int o, const char *f, int l)
     struct spmap *pm = pm_of_word(word);
 
     (void)o; (void)f; (void)l;
-    pm->held = 0;
-    pm->lockword = 4;                               /* Sony's unowned word is 4 */
+    if (--pm->held == 0)
+        pm->lockword = 4;                           /* Sony's unowned word is 4 */
     pthread_mutex_unlock(&pm->mu);
 }
 static int holds(struct spmap *pm)
@@ -438,27 +439,44 @@ static int m_enter(void *pmap, unsigned long long va, void *m, unsigned prot, un
         v_enter_desc++;
     if (allow_scratch)
         n_scratch++;
-    /* prot=0 still allocates and accounts for an unmanaged dark group. */
-    pthread_mutex_lock(&pm->mu);                    /* pmap_enter takes the pmap lock itself */
-    if (pm->held && pthread_equal(pm->holder, pthread_self()))
-        v_recursive++;
+    /* On 10.60, Sony's prot=0 returns success without allocating anything.
+     * Dark firmware protection accounts the group with four V=0 PTEs. */
+    if (!prot) {
+        n_zero_noop++;
+        return 0;
+    }
+    pthread_mutex_lock(&pm->mu);                    /* same-owner recursive */
+    if (pm->held && pthread_equal(pm->holder, pthread_self())) {
+        if (prot == (unsigned)ps5_fw(PS5_FW_PS5_CONST_PMAP_DARK_PROT))
+            n_dark_nested++;
+        else
+            v_recursive++;
+    }
     if (leaf_pde(pm, base))
-        __atomic_add_fetch(&v_leaf, 1, __ATOMIC_RELAXED);        /* pmap_enter over a 2 MiB leaf demotes it inside Sony (a pool page, a panic when empty) */
+        __atomic_add_fetch(&v_leaf, 1, __ATOMIC_RELAXED);
     g = walk(pm, base, 1);
     if (!g) {
         pthread_mutex_unlock(&pm->mu);
         return 0;
     }
-    replacing = (g[0] & 0x0050000000000001ull) != 0;
+    replacing = (g[0] & PS5_PTE_SEEN) != 0;
     for (k = 0; k < 4; k++) {
-        unsigned long long p = (d->pa + (unsigned long long)k * 4096) | 0x20ull;
+        unsigned long long p;
 
-        if (prot & 7)
-            p |= 1ull | 4ull;
-        if (prot & 2)
-            p |= 2;
-        if (!(prot & 4))
-            p |= 1ull << 63;
+        if (prot == (unsigned)ps5_fw(PS5_FW_PS5_CONST_PMAP_DARK_PROT)) {
+            p = (d->pa + (unsigned long long)k * 4096) | PS5_PTE_U |
+                (1ull << 54); /* 10.60 dark-group software marker */
+            n_dark_enter++;
+            if (p & PS5_PTE_V)
+                v_bits++;
+        } else {
+            p = (d->pa + (unsigned long long)k * 4096) |
+                PS5_PTE_ACCESSED | PS5_PTE_V | PS5_PTE_U;
+            if (prot & 2)
+                p |= PS5_PTE_RW;
+            if (!(prot & 4))
+                p |= PS5_PTE_NX;
+        }
         g[k] = p;
     }
     if (!replacing)
@@ -657,9 +675,13 @@ static void mock_vmspace_free(void *p)
 static struct mvm *new_vm(void)
 {
     struct mvm *vm = calloc(1, sizeof(*vm));
+    pthread_mutexattr_t attr;
 
     vm->refs = 1;
-    pthread_mutex_init(&vm->pmap.mu, NULL);
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&vm->pmap.mu, &attr);
+    pthread_mutexattr_destroy(&attr);
     vm->pmap.lockword = 4;
     vm->pmap.pt_pool = PT_POOL;
     vm->pmap.arena = aligned_alloc(4096, (size_t)PT_POOL * 4096);
@@ -2049,6 +2071,10 @@ static void test_map_slots(void)
                                            hole, hole };
     const unsigned long long changed[4] = { 8ull * 4096, 31ull * 4096,
                                              hole, hole };
+    const unsigned long long four[4] = { 9ull * 4096, 30ull * 4096,
+                                          51ull * 4096, 67ull * 4096 };
+    const unsigned char four_access[4] = { R, R | W, R | X, R };
+    unsigned i;
     unsigned long long pte[4], value;
     long removed;
     struct ps5_raw rr = { ra_alloc, st_unwire, ra_free, st_zero,
@@ -2058,8 +2084,17 @@ static void test_map_slots(void)
     ps5_adapt_bind(&rr);
     bind_arena(vm[0]);
     allow_scratch = 1;
+    CHECK(m_enter(pm, GV(3), &descs[0], 0, 0, 0) == 0 &&
+          n_zero_noop > 0 && pm->resident == 0 &&
+          walk(pm, GV(3), 0) == NULL);
     CHECK(mm_map_slots(mm, 0, GV(3), first, NIB(R, R, 0, 0)) == 0);
     CHECK(pm->resident == 1 && lkl_mm_vmproj_resident(vp[0]) == 4);
+    CHECK(n_dark_enter >= 4 && n_dark_nested > 0);
+    CHECK(ps5_pte_read(pm, GV(3), pte, NULL) == 0 &&
+          (pte[0] & (PS5_PTE_SEEN & ~PS5_PTE_V)) == 0 &&
+          (pte[0] & PS5_PTE_ACCESSED) != 0 &&
+          (pte[1] & (PS5_PTE_SEEN & ~PS5_PTE_V)) == 0 &&
+          (pte[1] & PS5_PTE_ACCESSED) != 0);
     CHECK(hw_access(pm, SV(3, 0)) == R &&
           hw_pa(pm, SV(3, 0)) == RAM_PA + first[0]);
     CHECK(hw_access(pm, SV(3, 1)) == R &&
@@ -2087,6 +2122,17 @@ static void test_map_slots(void)
     CHECK(mm_revoke(mm, LKL_MM_PROJECT_UNMAP,
                     SV(3, 1), 4096, 0) == 0);
     CHECK(pm->resident == 0 && v_leak == 0);
+    CHECK(mm_map_slots(mm, 0, GV(7), four,
+                       NIB(R, R | W, R | X, R)) == 0);
+    CHECK(pm->resident == 1);
+    for (i = 0; i < 4; i++) {
+        CHECK(hw_pa(pm, SV(7, i)) == RAM_PA + four[i] &&
+              hw_access(pm, SV(7, i)) == four_access[i]);
+        CHECK(m_read_user(pm, SV(7, i), &value) == 0 &&
+              value == RAM_PA + four[i]);
+    }
+    CHECK(mm_revoke(mm, LKL_MM_PROJECT_UNMAP, GV(7), 16384, 0) == 0);
+    CHECK(pm->resident == 0);
     CHECK(VIOLATIONS() == 0);
     CHECK(pages_live == live0);
     allow_scratch = 0;

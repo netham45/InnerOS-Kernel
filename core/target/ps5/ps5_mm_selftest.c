@@ -400,23 +400,22 @@ ps5_u32 ps5_mm_g0probe(void *td, ps5_u32 proc_p_vmspace, ps5_u32 vmspace_vm_pmap
         g0_case("present PT dark PTE0 V=0", !(words[0] & PS5_PTE_V), words[0], 0);
         g0_case("present PT dark resident +1", rd((const volatile ps5_u64 *)(pmap + PM_RES)) == res0 + 2,
                 rd((const volatile ps5_u64 *)(pmap + PM_RES)), res0 + 2);
-        /* Probe the exact one-group fast path before rendering PTE0 valid.
-         * If Sony skips it, restore PTE0 so cleanup can remove the group. */
+        /* A real dark scaffold has V=0 but Sony's group marker is set:
+         * removal must restore its resident and PT accounting directly. */
         (void)ps5_mm_remove(pmap, G0_VA + PS5_GROUP_BYTES, G0_VA + 2 * PS5_GROUP_BYTES);
         g = ps5_pte_locate(pmap, G0_VA + PS5_GROUP_BYTES);
-        g0_case("dark one-group expected skip", g && (rd(&g[0]) | rd(&g[1]) | rd(&g[2]) | rd(&g[3])),
-                g ? rd(&g[0]) : 0, words[0]);
-        g0_case("dark one-group resident unchanged",
-                rd((const volatile ps5_u64 *)(pmap + PM_RES)) == res0 + 2,
-                rd((const volatile ps5_u64 *)(pmap + PM_RES)), res0 + 2);
+        g0_case("dark one-group removed", !g || !(rd(&g[0]) | rd(&g[1]) | rd(&g[2]) | rd(&g[3])),
+                g ? rd(&g[0]) : 0, 0);
+        g0_case("dark one-group resident restored",
+                rd((const volatile ps5_u64 *)(pmap + PM_RES)) == res0 + 1,
+                rd((const volatile ps5_u64 *)(pmap + PM_RES)), res0 + 1);
         if (g && (rd(&g[0]) | rd(&g[1]) | rd(&g[2]) | rd(&g[3]))) {
             ps5_u64 frames[4] = { pa[0], pa[0] + 4096, pa[0] + 8192, pa[0] + 12288 };
             g0_rewrite(pmap, G0_VA + PS5_GROUP_BYTES, frames);
             (void)ps5_mm_remove(pmap, G0_VA + PS5_GROUP_BYTES, G0_VA + 2 * PS5_GROUP_BYTES);
         }
         g = ps5_pte_locate(pmap, G0_VA + PS5_GROUP_BYTES);
-        g0_case("valid PTE0 one-group remove",
-                !g || !(rd(&g[0]) | rd(&g[1]) | rd(&g[2]) | rd(&g[3])),
+        g0_case("dark one-group cleanup", !g || !(rd(&g[0]) | rd(&g[1]) | rd(&g[2]) | rd(&g[3])),
                 g ? rd(&g[0]) : 0, 0);
         dark_live = 0;
     }

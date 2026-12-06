@@ -110,8 +110,12 @@ int ps5_mm_enter_dark(void *pmap, ps5_u64 va, void *descriptor)
         MM_ADD(refused, 1);
         return 22;
     }
+    /* Sony treats prot=0 as a successful no-op. The firmware's dark
+     * protection creates an accounted group with no present user PTEs. */
     MM_ADD(enters, 1);
-    return raw.pmap_enter(pmap, va, descriptor, 0, 0, 0) == 0 ? 0 : 12;
+    return raw.pmap_enter(pmap, va, descriptor,
+                          (ps5_u32)ps5_fw(PS5_FW_PS5_CONST_PMAP_DARK_PROT),
+                          0, 0) == 0 ? 0 : 12;
 }
 
 int ps5_mm_remove(void *pmap, ps5_u64 sva, ps5_u64 eva)

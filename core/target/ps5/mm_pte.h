@@ -1,10 +1,11 @@
 /*
  * mm_pte.h - core-owned 4 KiB protection of a 16 KiB-mapped user granule (docs/PS5_PORT_PLAN.md 5.4, WP-M3).  Owner: Ps5Mem.
  *
- * pmap_enter maps one 16 KiB descriptor as four 4 KiB PTEs; the pmap API cannot change one of them.  This module locates the four PTEs of a mapped
- * group (walk pmap+0x20 through the DMAP) and rewrites the protection bits of single slots under the pmap lock (pmap+0x18), invalidating each changed
- * slot with pmap_invalidate_4k (a group with several changes: pmap_invalidate_page).  Only bits V, U, RW and NX are ever written; the PA field, the accessed/dirty
- * bits, the wired/managed software bits and Sony's protection-code bits 52..55/58 are preserved (PTE bit semantics: B1_pmap.md Q7).
+ * Sony's pmap_enter maps one contiguous 16 KiB descriptor. This module locates
+ * its four PTEs through the DMAP, then edits slots under the pmap lock with
+ * TLB invalidation. Protection-only edits preserve PA, accessed/dirty, wired,
+ * managed, cache and Sony protection-code bits. The independent-frame install
+ * replaces PA and clears the accounted dark scaffold's software marker.
  *
  * Hole encoding (a slot Linux has no mapping for, or PROT_NONE): V stays SET, U and RW are clear, NX is set.  The user gets a protection fault
  * (error code P=1), never a mapping of whatever the owner frame holds, and Sony's own removal logic keeps seeing a live group: pmap_remove's one-group fast
@@ -19,7 +20,7 @@
 #include "ps5_mm_adapt.h"
 
 extern ps5_u64 ps5_pte_v, ps5_pte_rw, ps5_pte_u, ps5_pte_ps;
-extern ps5_u64 ps5_pte_nx, ps5_pte_frame, ps5_pte_seen;
+extern ps5_u64 ps5_pte_nx, ps5_pte_frame, ps5_pte_seen, ps5_pte_accessed;
 extern ps5_u64 ps5_leaf_2m_frame;
 #define PS5_PTE_V ps5_pte_v
 #define PS5_PTE_RW ps5_pte_rw
@@ -28,6 +29,7 @@ extern ps5_u64 ps5_leaf_2m_frame;
 #define PS5_PTE_NX ps5_pte_nx
 #define PS5_PTE_FRAME ps5_pte_frame
 #define PS5_PTE_SEEN ps5_pte_seen
+#define PS5_PTE_ACCESSED ps5_pte_accessed
 void ps5_pte_fw_bind(void);
 
 #define PS5_ACC_R 1u
@@ -43,9 +45,13 @@ volatile ps5_u64 *ps5_pte_locate(void *pmap, ps5_u64 va);
 
 /* Snapshot of the group under the pmap lock: pte[4] and the per-slot accessible mask (bit i = slot i grants user access).  0, or -ENOENT. */
 int ps5_pte_read(void *pmap, ps5_u64 va, ps5_u64 pte[4], unsigned *accessible);
-/* Replace all four frames and accesses in an already accounted 16 KiB
- * scaffold. The first edit may follow a prot=0 pmap_enter whose PTE0 is
- * invalid; all four PTEs become valid (holes remain supervisor-only). */
+/* Keep Sony's pmap lock across the dark enter and all four frame rewrites:
+ * another native pmap operation must not observe a partially installed group. */
+void ps5_pte_group_lock(void *pmap);
+void ps5_pte_group_unlock(void *pmap);
+/* Replace all four frames and accesses in an already accounted, initially
+ * inaccessible 16 KiB scaffold. Clear its Sony software marker, set the
+ * x86 Accessed bit, and keep every slot present (holes supervisor-only). */
 int ps5_pte_set_frames(void *pmap, ps5_u64 va, const ps5_u64 pa[4],
                        const unsigned char want[4]);
 

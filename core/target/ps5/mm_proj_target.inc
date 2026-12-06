@@ -17,9 +17,9 @@
  *
  *   MAP_SLOTS is the exceptional case where Linux has independent frames in a
  *             granule (for example Wine's shared KUSER_SHARED_DATA followed by
- *             a private page).  Sony installs an inaccessible scaffold for
- *             its PT/resident accounting; the core writes all four exact
- *             Linux frames into its unmanaged PTEs before exposing any slot.
+ *             a private page). Sony installs an accounted, non-present
+ *             scaffold; under the same pmap lock the core replaces its marker
+ *             and four frames with exact Linux PTEs before exposing any slot.
  *             Linux still owns faulting, revocation, and page lifetimes.
  *
  * Sony's pmap_enter has no shortage path (it panics when its preallocated page-table pool is empty), so there is no -EAGAIN here except the test injection.
@@ -29,6 +29,7 @@
 #include "ps5_ram.h"
 #include "ps5_ptpool.h"
 #include "ps5_adapt.h"
+#include "ps5_fw.h"
 
 #define MM_PROJ_GRANULE LKL_TARGET_PMAP_GRANULE
 /* The 2 MiB leaf capability is reported to Linux only by a build whose guest kernel has THP projection (LKL_PS5_MAP2M): an older kernel rejects a granule it does not know. */
@@ -578,6 +579,28 @@ granule_map(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
  * four user mappings are installed directly before the entry becomes live.
  * Replacing a live frame first removes its whole group, so no CPU can observe
  * a partially rewritten, accessible descriptor. */
+/* The outer pmap lock remains held across Sony's recursive pmap_enter and
+ * the exact-frame edit. The firmware's dark protection keeps all four
+ * scaffold PTEs non-present, and vp->lock serializes projector faults. */
+static int
+granule_enter_slots(void *pmap, lkl_u64 va, void *desc,
+                    const ps5_u64 pa[4], const unsigned char acc[4])
+{
+    int e;
+
+    ps5_pte_group_lock(pmap);
+    e = ps5_mm_enter_dark(pmap, va, desc);
+    if (!e) {
+        e = ps5_pte_set_frames(pmap, va, pa, acc);
+        if (e < 0)
+            (void)ps5_mm_remove(pmap, va, va + G_BYTES);
+        else
+            e = 0;
+    }
+    ps5_pte_group_unlock(pmap);
+    return e;
+}
+
 static int
 granule_map_slots(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
 {
@@ -629,9 +652,12 @@ granule_map_slots(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
         return -E_AGAIN;
     }
     if (ps5_pte_read(vp->pmap, va, old, NULL) == 0) {
+        const ps5_u64 managed = ps5_fw(PS5_FW_PS5_CONST_PTE_MANAGED);
+
         same = 1;
         for (i = 0; i < 4; i++)
-            if ((old[i] & PS5_PTE_FRAME) != pa[i])
+            if ((old[i] & PS5_PTE_FRAME) != pa[i] ||
+                (old[i] & managed)) /* no PV may describe independent frames */
                 same = 0;
         if (!same && ps5_mm_remove(vp->pmap, va, va + G_BYTES))
             return -E_INVAL;
@@ -657,7 +683,7 @@ granule_map_slots(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
         }
         if (private_pt)
             ptx_set_domain(vp->pmap, PS5_PT_EXT_DOMAIN);
-        e = ps5_mm_enter_dark(vp->pmap, va, desc);
+        e = granule_enter_slots(vp->pmap, va, desc, pa, acc);
         if (private_pt)
             ptx_set_domain(vp->pmap, 0);
         ps5_ptpool_drop(pool0);
@@ -674,13 +700,12 @@ granule_map_slots(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
             shortage_note();
             return -E_AGAIN;
         }
-        e = ps5_mm_enter_dark(vp->pmap, va, desc);
+        e = granule_enter_slots(vp->pmap, va, desc, pa, acc);
 #endif
         if (e)
             return -E_NOMEM;
     }
-    e = ps5_pte_set_frames(vp->pmap, va, pa, acc);
-    if (e < 0)
+    if (same && ps5_pte_set_frames(vp->pmap, va, pa, acc) < 0)
         return -E_NOMEM;
     if (any_w)
         STAT_ADD(map_rw, 1);
