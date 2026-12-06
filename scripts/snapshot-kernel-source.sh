@@ -20,4 +20,5 @@ trap 'rm -rf -- "$scratch"' EXIT
 
 git -C "$source_repo" archive "$source_rev" | tar -x -C "$scratch"
 rsync -a --delete --exclude='/.git/' --exclude='/build/' --exclude='/artifacts/' \
+    --exclude='/scripts/snapshot-kernel-source.sh' \
     "$scratch/" "$dest/"
