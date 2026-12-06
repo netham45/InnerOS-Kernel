@@ -26,9 +26,6 @@
 #include "host_internal.h"
 #include "lkl_mw.h"
 #include "host_ops_decl.h"
-#if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5
-#include "ps5_fw.h"
-#endif
 
 #define LAUNCH_CANCELLED 3u
 #ifdef LKL_HOST_TEST
