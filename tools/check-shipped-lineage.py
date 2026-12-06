@@ -33,6 +33,8 @@ GPU_FILES = (
     'core/dev/lkl_dev.h',
     'tests/core_gpu_host_scanout.inc',
 )
+GPU_EXIT_TRACE_SOURCE = '4e854eb32b0c9324039f15164bd74930c5f3f795'
+GPU_EXIT_TRACE_BASE = 'f11d92988959466b97cd1cf5d2bc4008e82140f6'
 FRONTEND_PRODUCT = (
     'v0.1.60',  # The pre-61 product, including the private-BO recovery.
     '706b6ec3bfd7569245595d7dfff0957da692ca1a',  # Long striped recipes.
@@ -139,7 +141,7 @@ def check_snapshot(repo, tip, snapshot, source_repo, source_ref, expected_kcflag
     if b'.github/workflows/core.yml' in changed:
         patch = git(repo, 'diff', '--binary', '--no-ext-diff', '--abbrev=40',
                     KERNEL_CI_CACHE_BASE, tip, '--', '.github/workflows/core.yml')
-        if hashlib.sha256(patch).hexdigest() != CORE_WORKFLOW_REVIEWED_PATCH_SHA256:
+        if patch and hashlib.sha256(patch).hexdigest() != CORE_WORKFLOW_REVIEWED_PATCH_SHA256:
             errors.append('Kernel: unreviewed .github/workflows/core.yml changes')
 
 
@@ -175,7 +177,18 @@ def check_kernel(repo, ref, errors, lineage_repo=None, lineage_ref=None):
     # v70/v71: these blobs contain the 40-context cap, shader/fence isolation,
     # hardened delayed-renderer test, and independent trace/wire checkpoints.
     for path in GPU_FILES:
-        if blob(repo, ref, path, errors) != blob(repo, 'v0.1.71', path, errors):
+        candidate = blob(repo, ref, path, errors)
+        published = blob(repo, 'v0.1.71', path, errors)
+        if candidate == published:
+            continue
+        # 4e854eb adds only forced-exit trace sites to this GPU file. The
+        # original f11 blob must still equal v71, and the candidate must
+        # equal that reviewed trace revision exactly.
+        traced = (path == 'core/dev/dev_gpu.c' and lineage_repo is not None
+                  and ancestor(lineage_repo, GPU_EXIT_TRACE_SOURCE, lineage_ref)
+                  and blob(lineage_repo, GPU_EXIT_TRACE_BASE, path, errors) == published
+                  and candidate == blob(lineage_repo, GPU_EXIT_TRACE_SOURCE, path, errors))
+        if not traced:
             errors.append(f'{ref}: {path} differs from shipped v71 GPU source; review any successor fix')
     for name in (b'test_blob_isolation', b'test_fixed_wait_checkpoints'):
         contains(repo, ref, 'tests/core_gpu_host_tests.inc', rb'void\s+' + name + rb'\s*\(', errors)
