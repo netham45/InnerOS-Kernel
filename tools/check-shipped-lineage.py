@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Fail a test bundle when its source drops fixes shipped through K71/F66/L142.
 
-Run against committed source revisions, not a dirty checkout. Exact GPU blob
-comparisons deliberately fail closed if a future GPU edit needs a new review.
+Run against committed revisions. For a flattened Kernel CI snapshot, supply
+the exact source commit and archive snapshot: every archived source blob must
+match, and later commits may touch build/CI plumbing only. GPU blob comparisons
+deliberately fail closed if a future GPU edit needs a new review.
 Advance the published baselines and checks after the next release train.
 """
 
@@ -39,6 +41,13 @@ FRONTEND_PRODUCT = (
 SIGPIPE_ORIGINAL = '78a673028e15e36cbc2f762dea5f2af4fd26e231'
 SIGPIPE_PORT = '3f3c9824bf627ff6687aee710d41e4622b375cfa'
 
+KERNEL_CI_OVERLAY_FILES = {
+    b'core/build/core.mk', b'core/build/kernel.py', b'ps5/README.md',
+    b'ps5/env/Containerfile', b'ps5/install-sdk.sh', b'ps5/release/build-core.sh',
+    b'tools/checkout-mirrored-source.sh', b'tools/ps5-p3-rootfs.py',
+    b'tools/source_cache.py', b'tools/check-shipped-lineage.py',
+}
+
 
 def git(repo, *args, input=None):
     return subprocess.run(['git', '-C', str(repo), *args], input=input,
@@ -73,11 +82,52 @@ def clone_with_source(published, source, ref, destination):
     git(destination, 'fetch', '--quiet', '--no-tags', str(source), commit)
     return commit
 
+def archived_tree(repo, ref):
+    result = {}
+    for row in git(repo, 'ls-tree', '-r', '-z', ref).split(b'\0'):
+        if not row:
+            continue
+        metadata, path = row.split(b'\t', 1)
+        if path.startswith((b'build/', b'artifacts/')) or path == b'scripts/snapshot-kernel-source.sh':
+            continue
+        result[path] = tuple(metadata.split())
+    return result
 
-def check_kernel(repo, ref, errors):
+
+def check_snapshot(repo, tip, snapshot, source_repo, source_ref, expected_kcflags, errors):
+    if not ancestor(repo, snapshot, tip):
+        errors.append(f'Kernel: archive snapshot {snapshot} is not an ancestor of CI tip {tip}')
+    source_tree = archived_tree(source_repo, source_ref)
+    snapshot_tree = archived_tree(repo, snapshot)
+    different = sorted(path for path in source_tree.keys() | snapshot_tree.keys()
+                       if source_tree.get(path) != snapshot_tree.get(path))
+    if different:
+        paths = ', '.join(path.decode(errors='replace') for path in different[:8])
+        errors.append(f'Kernel: snapshot {snapshot} differs from source {source_ref} '
+                      f'in {len(different)} tracked paths: {paths}')
+    changed = git(repo, 'diff', '--name-only', '-z', snapshot, tip).split(b'\0')
+    probe = b'ps5/release/core.env'
+    if probe in changed:
+        delta = git(repo, 'diff', '--unified=0', snapshot, tip, '--', probe.decode())
+        added = [line for line in delta.splitlines() if line.startswith(b'+') and not line.startswith(b'+++')]
+        removed = [line for line in delta.splitlines() if line.startswith(b'-') and not line.startswith(b'---')]
+        expected = (f'+KCFLAGS=\"$KCFLAGS {expected_kcflags}\"'.encode()
+                    if expected_kcflags else None)
+        if added != [expected] or removed:
+            errors.append(f'Kernel: unapproved ps5/release/core.env change; expected one explicit probe KCFLAGS addition')
+    elif expected_kcflags:
+        errors.append(f'Kernel: requested probe KCFLAGS {expected_kcflags} absent from CI overlay')
+    runtime = sorted(path for path in changed if path and path != probe and not (
+        path.startswith((b'.github/', b'docs/')) or path in KERNEL_CI_OVERLAY_FILES))
+    if runtime:
+        paths = ', '.join(path.decode(errors='replace') for path in runtime[:8])
+        errors.append(f'Kernel: CI overlay changes {len(runtime)} source paths: {paths}')
+
+
+def check_kernel(repo, ref, errors, lineage_repo=None, lineage_ref=None):
     for tag, source_commit in KERNEL_SOURCE_BASES.items():
-        if not ancestor(repo, source_commit, ref):
-            errors.append(f'Kernel {tag}: source commit {source_commit} not in {ref}')
+        if not ancestor(lineage_repo or repo, source_commit, lineage_ref or ref):
+            errors.append(f'Kernel {tag}: source commit {source_commit} not in {lineage_ref or ref}')
 
     # v68: a full 32-page swap write may exceed the virtqueue descriptor limit.
     contains(repo, ref, 'core/dev/dev_internal.h', rb'#define\s+DEV_BLK_SWAP_WB_MAXREQ\s+\(128u\s*<<\s*10\)', errors)
@@ -134,6 +184,10 @@ def main():
     parser.add_argument('--kernel-published', required=True, help='local InnerOS-Kernel checkout with v62-v71 tags')
     parser.add_argument('--kernel-source', required=True, help='local checkout of committed candidate source')
     parser.add_argument('--kernel-ref', required=True)
+    parser.add_argument('--kernel-provenance-source', help='original kernel-lkl checkout for a flattened snapshot')
+    parser.add_argument('--kernel-provenance-ref', help='exact source commit mirrored into the snapshot')
+    parser.add_argument('--kernel-snapshot-ref', help='exact pre-CI archive commit, ancestor of --kernel-ref')
+    parser.add_argument('--ci-probe-kcflags', help='exact single -D flag appended to ps5/release/core.env')
     parser.add_argument('--frontend-published', help='local InnerOS-Frontend checkout with v60-v66 tags')
     parser.add_argument('--frontend-source', help='local checkout of committed candidate source')
     parser.add_argument('--frontend-ref')
@@ -148,6 +202,11 @@ def main():
         parser.error('a bundle must provide all Frontend and Launcher published/source/ref arguments')
     if args.require_4k and not all(frontend):
         parser.error('--require-4k needs a complete bundle')
+    provenance = (args.kernel_provenance_source, args.kernel_provenance_ref, args.kernel_snapshot_ref)
+    if any(provenance) and not all(provenance):
+        parser.error('a flattened snapshot requires all three --kernel-provenance-source/ref and --kernel-snapshot-ref')
+    if args.ci_probe_kcflags and not all(provenance):
+        parser.error('--ci-probe-kcflags requires a flattened snapshot provenance check')
     errors = []
     try:
         with tempfile.TemporaryDirectory(prefix='inneros-shipped-lineage-') as scratch:
@@ -155,7 +214,15 @@ def main():
             kernel_repo = root / 'kernel'
             kernel_ref = clone_with_source(args.kernel_published, args.kernel_source,
                                            args.kernel_ref, kernel_repo)
-            check_kernel(kernel_repo, kernel_ref, errors)
+            if all(provenance):
+                lineage_repo = root / 'kernel-lineage'
+                lineage_ref = clone_with_source(args.kernel_published, args.kernel_provenance_source,
+                                                args.kernel_provenance_ref, lineage_repo)
+                check_snapshot(kernel_repo, kernel_ref, args.kernel_snapshot_ref,
+                               lineage_repo, lineage_ref, args.ci_probe_kcflags, errors)
+                check_kernel(kernel_repo, kernel_ref, errors, lineage_repo, lineage_ref)
+            else:
+                check_kernel(kernel_repo, kernel_ref, errors)
             if all(frontend):
                 frontend_repo = root / 'frontend'
                 frontend_ref = clone_with_source(args.frontend_published, args.frontend_source,
