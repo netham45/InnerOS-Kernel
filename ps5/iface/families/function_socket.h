@@ -114,7 +114,7 @@ static void ps5_io_close(struct iface_checks *checks, void *td,
 static int ps5_io_socket(struct iface_checks *checks, void *td,
                          const uint64_t uap[6], int type)
 {
-    uint64_t args[3] = {2, (uint64_t)(type | 0x20000000), 0};
+    uint64_t args[3] = {2, (uint64_t)(type | ps5_iface_value(PS5_FW_PS5_CONST_SOCKET_NONBLOCK_FLAG)), 0};
     struct file *fp = NULL;
     int fd, error;
     error = PS5_IO_FN(uap, PS5_IO_SOCKET,
@@ -134,7 +134,9 @@ static int ps5_io_socket(struct iface_checks *checks, void *td,
             *(const uint16_t *)((const uint8_t *)fp +
                 PS5_BINDING_HELPERS_FILE_F_TYPE_FIELD_OFFSET),
             *(const uint32_t *)((const uint8_t *)fp +
-                PS5_BINDING_HELPERS_FILE_F_FLAG_FIELD_OFFSET), 2, 4);
+                PS5_BINDING_HELPERS_FILE_F_FLAG_FIELD_OFFSET),
+            ps5_iface_value(PS5_FW_PS5_CONST_DTYPE_SOCKET),
+            ps5_iface_value(PS5_FW_PS5_CONST_FFLAG_NONBLOCK));
         ps5_io_errno(checks, ps5_io_drop(td, uap, fp), 0, "release socket lookup hold");
     }
     return fd;
@@ -151,7 +153,8 @@ static int ps5_io_held_socket(struct iface_checks *checks, void *td,
         return 22;
     if (!iface_check(checks,
         *(const uint16_t *)((const uint8_t *)*fp +
-            PS5_BINDING_HELPERS_FILE_F_TYPE_FIELD_OFFSET) == 2,
+            PS5_BINDING_HELPERS_FILE_F_TYPE_FIELD_OFFSET) ==
+                ps5_iface_value(PS5_FW_PS5_CONST_DTYPE_SOCKET),
         "held file is a socket")) {
         ps5_io_drop(td, uap, *fp);
         *fp = NULL;
@@ -253,7 +256,7 @@ static int ps5_io_send(struct iface_checks *checks, void *td,
     error = PS5_IO_FN(uap, PS5_IO_SEND,
         int (*)(struct socket *, struct sockaddr *, struct uio *, struct mbuf *,
                 struct mbuf *, int, struct thread *))
-        (so, NULL, (void *)&uio, NULL, NULL, 0x20080, td);
+        (so, NULL, (void *)&uio, NULL, NULL, ps5_iface_value(PS5_FW_PS5_CONST_SOSEND_KERNEL_FLAGS), td);
     if (error == 0)
         iface_check(checks, uio.resid == 0,
                      "kernel-space sosend consumed exact payload length");
@@ -305,7 +308,7 @@ static int ps5_io_wait_tick(struct iface_checks *checks, const uint64_t uap[6])
     /* No socket lock survives into this one-millisecond, user-origin sleep. */
     int error = PS5_IO_FN(uap, PS5_BINDING_KIMPORTS_PAUSE_SBT_TEXT_OFFSET,
         int (*)(const char *, int64_t, int64_t, int))
-        ("ifaceio", PS5_IO_READY_TICK_SBT, 0, 0x800);
+        ("ifaceio", PS5_IO_READY_TICK_SBT, 0, ps5_iface_value(PS5_FW_PS5_CONST_PAUSE_CATCH));
     return ps5_io_errno(checks, error, 35,
                        "bounded socket readiness pause must time out normally");
 }
@@ -432,7 +435,8 @@ static uint64_t ps5_io_network(unsigned operation, unsigned field, void *td,
                             "accept returns caller-owned native file hold"))
                 iface_check(&checks,
                     *(const uint16_t *)((const uint8_t *)accepted_file +
-                        PS5_BINDING_HELPERS_FILE_F_TYPE_FIELD_OFFSET) == 2,
+                        PS5_BINDING_HELPERS_FILE_F_TYPE_FIELD_OFFSET) ==
+                            ps5_iface_value(PS5_FW_PS5_CONST_DTYPE_SOCKET),
                     "accepted file is a socket");
         }
         goto out;
@@ -492,21 +496,21 @@ static uint64_t ps5_io_network(unsigned operation, unsigned field, void *td,
             goto out;
         events = PS5_IO_FN(uap, PS5_IO_POLL,
             int (*)(struct socket *, int, struct ucred *, struct thread *))
-            (so, 0x41, cred, td);
-        iface_check(&checks, (events & 0x41) == 0x41,
+            (so, ps5_iface_value(PS5_FW_PS5_CONST_POLL_READ_EVENTS), cred, td);
+        iface_check(&checks, (events & ps5_iface_value(PS5_FW_PS5_CONST_POLL_READ_EVENTS)) == ps5_iface_value(PS5_FW_PS5_CONST_POLL_READ_EVENTS),
                      "sopoll reports queued native datagram readable");
     }
     if (operation == PS5_IO_OP_IOCTL) {
         int observed = -1;
         error = PS5_IO_FN(uap, PS5_IO_IOCTL,
             int (*)(struct thread *, int, unsigned long, void *))
-            (td, other, 0x4004667f, &observed);
+            (td, other, ps5_iface_value(PS5_FW_PS5_CONST_FIONREAD), &observed);
         if (ps5_io_errno(&checks, error, 0, "FIONREAD reads native receive queue"))
             iface_check(&checks, observed == value && observed >= (int)sizeof(payload),
                          "FIONREAD disagrees with native receive accounting");
         ps5_io_errno(&checks, PS5_IO_FN(uap, PS5_IO_IOCTL,
             int (*)(struct thread *, int, unsigned long, void *))
-            (td, -1, 0x4004667f, &observed), 9,
+            (td, -1, ps5_iface_value(PS5_FW_PS5_CONST_FIONREAD), &observed), 9,
             "ioctl rejects invalid descriptor");
     }
     ps5_io_uio_init(&uio, &iov, got, sizeof(got), 0, td);
@@ -657,7 +661,7 @@ static uint64_t ps5_io_upcall_case(void *td, const uint64_t uap[6],
     if (!iface_check(&checks, ps5_io_context(td, uap),
                      "valid callback-phase socket context"))
         return ps5_io_result(checks);
-    state = ps5_iface_callback_alloc(uap[1], uap[3], sizeof(*state));
+    state = ps5_iface_callback_alloc(uap[3], uap[3], sizeof(*state));
     if (!iface_check(&checks, ps5_io_pointer((uintptr_t)state),
                      "allocate persistent socket callback state"))
         return ps5_io_result(checks);

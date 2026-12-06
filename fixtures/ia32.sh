@@ -17,6 +17,8 @@ build)
     ld -m elf_i386 -static "$out/exec64.o" -o "$out/exec64"
     as --32 "$src/ia32_signal.S" -o "$out/signal.o"
     ld -m elf_i386 -static "$out/signal.o" -o "$out/signal"
+    as --32 "$src/ia32_vdso_bridge.S" -o "$out/vdso-bridge.o"
+    ld -m elf_i386 -static "$out/vdso-bridge.o" -o "$out/vdso-bridge"
     "${CC:-gcc}" -m64 -O2 -g -Wall -Wextra -Werror -static \
         "$src/ia32_trace.c" -o "$out/ia32-trace"
     "${CC:-gcc}" -m64 -O2 -g -Wall -Wextra -Werror \
@@ -47,7 +49,7 @@ build)
         "${CC:-gcc}" -m$bits -O2 -g -Wall -Wextra -Werror \
             "$src/exec_txtbsy_leak.c" -o "$out/exec_txtbsy_leak${bits}d"
     done
-    rm -f "$out/hello.o" "$out/entry.o" "$out/signal.o" "$out/exec64.o"
+    rm -f "$out/hello.o" "$out/entry.o" "$out/exec64.o" "$out/signal.o" "$out/vdso-bridge.o"
     ;;
 build-windows)
     src=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -60,6 +62,7 @@ run)
     "$out/entry"
     "$out/process-static" exec-entry "$out/entry"
     "$out/signal"
+    "$out/vdso-bridge"
     "$out/exec64"
     "$out/ia32-trace" "$out/exec64"
     "$out/ia32-trace" --entry "$out/entry"
@@ -84,5 +87,11 @@ run)
         ${IA32_SUDO-sudo -n} "$out/exec_txtbsy_leak${bits}d"
     done
     ;;
-*) echo "usage: sh fixtures/ia32.sh build|build-windows|run [output-directory]" >&2; exit 2 ;;
+native-gs)
+    exec "$out/process-dynamic" native-gs-sigreturn
+    ;;
+bridge)
+    exec "$out/vdso-bridge"
+    ;;
+*) echo "usage: sh fixtures/ia32.sh build|build-windows|run|native-gs|bridge [output-directory]" >&2; exit 2 ;;
 esac

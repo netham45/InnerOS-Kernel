@@ -206,6 +206,14 @@ u32  dev_virtio_req_chain(struct dev_vreq *req, struct dev_iovec *iov, u8 *write
 struct dev_iovec dev_virtio_req_tail(struct dev_vreq *req);
 void dev_virtio_req_slice(struct dev_vreq *req, u32 first, struct dev_iovec *iov, u32 count);
 void dev_virtio_process_queue(struct dev_vdev *dev, u32 qidx);
+#if defined(LKL_SMP) && (LKL_CORE_TEST || defined(LKL_PROF_DETAIL))
+struct dev_vq_cursors {
+    u16 avail, last_avail, avail_event, used, used_event;
+    u32 irq_status;
+};
+/* Best-effort sample of a live queue, with qidx < dev->nqueues. Never waits for locks. */
+int dev_virtio_queue_cursors(struct dev_vdev *dev, u32 qidx, struct dev_vq_cursors *out);
+#endif
 struct dev_vdev *dev_virtio_first(void);
 int  dev_virtio_ndevices(void);
 void dev_virtio_registry_reset(void);
@@ -231,20 +239,59 @@ struct dev_blk_queue_profile {
     u64 enq_wt, enq_wb, enq_flush, enq_read;
     u64 take_wt, take_wb, take_flush;
     u64 cap_writers, cap_shared, cap_bytes, barrier, overlap, read_first;
+    u64 cap_part, read_part_first;
+    /* Attributed from the picker's rejection, for waits which both start
+     * and end with writes pending. All fields are protected by the disk lock. */
+    u64 idle_waits[8], idle_cycles[8];
+    u64 idle_ready_sum, idle_running_sum;
+    u64 pick_calls, pick_cycles, pick_max_cycles;
 };
 /* Timings are cycles of the PS5 1599 MHz TSC, sampled every 15 seconds.
  * The first read host call records queue and issue-to-host wait separately. */
 struct dev_blk_read_latency {
     u64 n, cycles, max_cycles;
     u64 over_1ms, over_10ms, over_100ms;
+    /* Lifetime histogram is never reset by the sampler: lost console lines
+     * cannot erase a burst. Buckets are powers of two microseconds. */
+    u64 lifetime_n, lifetime_us[32];
+
 };
+static inline void
+dev_blk_latency_record(struct dev_blk_read_latency *s, u64 cycles)
+{
+    u64 us = (cycles + 1598u) / 1599u;
+    u32 bucket = us > 1 ? 64u - (u32)__builtin_clzll(us - 1) : 0;
+    u64 prev = __atomic_load_n(&s->max_cycles, __ATOMIC_RELAXED);
+
+    if (bucket > 31)
+        bucket = 31;
+    __atomic_fetch_add(&s->n, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&s->cycles, cycles, __ATOMIC_RELAXED);
+    while (prev < cycles && !__atomic_compare_exchange_n(&s->max_cycles, &prev, cycles,
+                                                           0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        ;
+    if (cycles >= 1599000ull)
+        __atomic_fetch_add(&s->over_1ms, 1, __ATOMIC_RELAXED);
+    if (cycles >= 15990000ull)
+        __atomic_fetch_add(&s->over_10ms, 1, __ATOMIC_RELAXED);
+    if (cycles >= 159900000ull)
+        __atomic_fetch_add(&s->over_100ms, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&s->lifetime_us[bucket], 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&s->lifetime_n, 1, __ATOMIC_RELAXED);
+}
+struct dev_blk_part_write {
+    u64 calls, bytes, cycles, max_cycles;
+};
+
 
 struct dev_blk_profile {
     struct dev_blk_queue_profile queue;
     u64 host_calls, host_bytes;
     u64 host_le4k, host_le64k, host_le256k, host_gt256k;
     struct dev_blk_read_latency read_queue, read_start, host_read;
+    struct dev_blk_read_latency write_queue, host_write;
     u64 read_writers_at_issue, read_writers_at_take;
+    u64 swap_cache_full_reads, swap_cache_partial_reads;
 };
 #else
 #define DEV_BLK_PROFILE 0
@@ -268,11 +315,18 @@ struct dev_blk_backend {
     u64 capacity;                       /* bytes */
     int read_only;
     int write_through;                 /* do not acknowledge a write before the host I/O completes */
-    /* Run in a worker kthread.  Return a DEV_BLK_STATUS_*. */
+    int swap;                          /* volatile swap writes may use the bounded early-ack cache */
+    /* Optional file-backed stripe geometry. Called only under the block
+     * queue lock; returns the part containing offset and its remaining bytes
+     * before the next host-file boundary. Zero for unstriped backends. */
+    u32 stripe_parts;
+    u32 (*part_at)(void *ctx, u64 offset, u64 *remaining);
+    /* Run in a worker kthread. Return a DEV_BLK_STATUS_*. */
     int  (*request)(void *ctx, struct dev_blk_req *req);
 #if DEV_BLK_PROFILE
     /* Optional one-time link to per-disk counters for individual host calls. */
     void (*profile_bind)(void *ctx, struct dev_blk_profile *profile);
+    void (*parts_line)(void *ctx, u32 disk_unit);
 #endif
     /* Optional.  Called on the adding thread once the device is registered and the
      * workers run (the file backend installs its descriptor here).  Nonzero =
@@ -288,8 +342,10 @@ struct dev_blk_backend {
 };
 
 #define DEV_BLK_WORKERS 5               /* four bulk calls plus one reserved short-read worker */
+#define DEV_BLK_MAX_STRIPE_WORKERS 129u /* admitted writes cap at 128; one short-read lane */
 #define DEV_BLK_QUEUE_DEPTH 1024              /* ring entries; each indirect request uses one */
 #define DEV_BLK_WB_JOBS 128                    /* cached writes retained after their ring entries have been returned */
+#define DEV_BLK_SWAP_WB_JOBS 512              /* swap-only bound; root keeps the original 128 */
 #define DEV_BLK_WB_MAXREQ 65536u               /* the biggest write that is cached; bigger ones go through */
 #define DEV_BLK_BATCH_BYTES (4u << 20)         /* maximum gathered host write, using up to DEV_BLK_MAX_SEGMENTS vectors */
 

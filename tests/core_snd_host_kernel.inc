@@ -40,6 +40,8 @@ static struct mkq *kqs[MAXFD];
 static pthread_mutex_t kqmu = PTHREAD_MUTEX_INITIALIZER;
 static int kq_fail_wait;                            /* test: the next WAIT fails with this errno */
 static int kq_fail_add;                             /* test: the next ADD fails with this errno */
+static int kq_empty_storm;                          /* force alternating empty/interrupt returns */
+static unsigned kq_empty_hits;
 static long kq_waits, kq_adds, kq_dels, kq_wakes;
 
 static void kq_poke(struct mkq *q) { char c = 1; ssize_t r = write(q->wfd, &c, 1); (void)r; }
@@ -140,6 +142,8 @@ static int m_kq_op(void *td, int op, int kqfd, int fd, void *udata, struct lkl_k
         __atomic_add_fetch(&kq_waits, 1, __ATOMIC_RELAXED);
         if (e != 0)
             return -e;
+        if (__atomic_load_n(&kq_empty_storm, __ATOMIC_RELAXED))
+            return (__atomic_add_fetch(&kq_empty_hits, 1, __ATOMIC_RELAXED) & 1u) ? 0 : -SB_EINTR;
         for (;;) {
             struct pollfd pf[KQ_MAXREG + 1];
             int fds[KQ_MAXREG];

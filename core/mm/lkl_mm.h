@@ -33,6 +33,7 @@
 #define LKL_MM_PROJECT_PARK     4u      /* deleted: rejected */
 #define LKL_MM_PROJECT_MAP2M    5u      /* PS5 only: one 2 MiB leaf (docs/PS5_PT_CAPACITY_DESIGN.md L1): address and physical_offset 2 MiB aligned, length 2 MiB, prot uniform R/W/X, reserved = 0.  Not accepted on a target that did not report LKL_MM_GRANULE_F_2M. */
 #define LKL_MM_GRANULE_F_2M     (1ull << 32)    /* ORed into the granule reply of attach: this projector accepts MAP2M (Linux masks it off) */
+#define LKL_MM_PROJECT_MAP_SLOTS 6u      /* complete 16 KiB group, four independent 4 KiB guest physical offsets; see lkl_mm_projection_slots */
 #define LKL_MM_E_LEAF_INELIGIBLE 31             /* EMLINK: MAP2M refused for a PHYSICAL reason (PA run not 2 MiB aligned/contiguous, not donated RAM, the window could not be cleared); nothing installed, resend as 16 KiB groups */
 
 #define LKL_MM_PROT_READ        1u      /* == LKL_EXT_USER_PROT_* == VM_PROT_READ/WRITE/EXECUTE */
@@ -61,6 +62,13 @@ struct lkl_mm_projection {
     lkl_u64 mm_id;
 };
 _Static_assert(sizeof(struct lkl_mm_projection) == 48, "mirror of struct lkl_ext_user_projection");
+/* A single checked MAP_SLOTS transaction.  Inaccessible slots have offset
+ * UINT64_MAX; the header's reserved nibbles give the exact Linux PTE access. */
+struct lkl_mm_projection_slots {
+    struct lkl_mm_projection op;
+    lkl_u64 offsets[4];
+};
+_Static_assert(sizeof(struct lkl_mm_projection_slots) == 80, "mirror of struct lkl_ext_user_projection_slots");
 
 /* ---- ops table registered with Linux (4 slots, mirrored by ext_user.h) ---- */
 struct lkl_mm_ops {

@@ -896,24 +896,6 @@ static struct vm_area_struct *vma_to_resize(unsigned long addr,
 	return vma;
 }
 
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-static bool lkl_quartet_shared_move_aligned(struct vm_area_struct *vma,
-	unsigned long old_addr, unsigned long new_addr)
-{
-	pgoff_t pgoff;
-
-	if (!lkl_ext_user_mm_managed(vma->vm_mm) || !vma->vm_file ||
-	    !(vma->vm_flags & VM_MAYSHARE))
-		return true;
-	pgoff = lkl_quartet_file_pgoff(vma->vm_file, vma->vm_pgoff) +
-		((old_addr - vma->vm_start) >> PAGE_SHIFT);
-	if (!(((new_addr >> PAGE_SHIFT) - pgoff) &
-	      (LKL_QUARTET_PAGES - 1)))
-		return true;
-	lkl_quartet_count_shared_unaligned();
-	return false;
-}
-#endif
 
 static unsigned long mremap_to(unsigned long addr, unsigned long old_len,
 		unsigned long new_addr, unsigned long new_len, bool *locked,
@@ -952,15 +934,6 @@ static unsigned long mremap_to(unsigned long addr, unsigned long old_len,
 	 */
 	if ((mm->map_count + 2) >= sysctl_max_map_count - 3)
 		return -ENOMEM;
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	if (flags & MREMAP_FIXED) {
-		struct vm_area_struct *source = vma_lookup(mm, addr);
-
-		if (!source ||
-		    !lkl_quartet_shared_move_aligned(source, addr, new_addr))
-			return -EINVAL;
-	}
-#endif
 
 	if (flags & MREMAP_FIXED) {
 		/*
@@ -1004,12 +977,6 @@ static unsigned long mremap_to(unsigned long addr, unsigned long old_len,
 				map_flags);
 	if (IS_ERR_VALUE(ret))
 		goto out;
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	if (!lkl_quartet_shared_move_aligned(vma, addr, ret)) {
-		ret = -EINVAL;
-		goto out;
-	}
-#endif
 
 	/* We got a new mapping */
 	if (!(flags & MREMAP_FIXED))
@@ -1263,11 +1230,6 @@ SYSCALL_DEFINE5(mremap, unsigned long, addr, unsigned long, old_len,
 		}
 #ifdef CONFIG_LKL_EXT_USER_QUARTET
 		dbg_site = 5;
-		if (!lkl_quartet_shared_move_aligned(vma, addr, new_addr)) {
-			ret = -EINVAL;
-			goto out;
-		}
-		dbg_site = 6;
 #endif
 
 		ret = move_vma(vma, addr, old_len, new_len, new_addr,

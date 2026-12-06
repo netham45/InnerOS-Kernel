@@ -2,6 +2,7 @@
  * ps5_adapt.c - see ps5_adapt.h.  Position independent, no libc, no kernel call except through `struct ps5_raw`.
  */
 #include "ps5_adapt.h"
+#include "ps5_fw.h"
 #include "lkl_keep.h"
 
 extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
@@ -26,7 +27,7 @@ void ps5_adapt_stats(struct ps5_adapt_stats *out)
 
 static void *desc(void *first, ps5_u64 k)
 {
-    return (char *)first + k * PS5_DESC_STRIDE;
+    return (char *)first + k * ps5_fw(PS5_FW_KABI_SIZE_VM_PAGE);
 }
 
 /* Wired, zeroed, physically contiguous, align-aligned run of 4 KiB pages -> first descriptor of ceil(n/4) 16 KiB pages.  Whole groups only:
@@ -34,7 +35,8 @@ static void *desc(void *first, ps5_u64 k)
  * exactly as its contiguous step does, and BOOT fails cleanly).  The allocator never sleeps and zeroes nothing: Q1/Q4 of the BOOT answers. */
 void *ps5_ki_page_block_alloc(unsigned long npages4k, unsigned long align_bytes)
 {
-    ps5_u64 n16, align = align_bytes < PS5_GROUP ? PS5_GROUP : align_bytes, k;
+    ps5_u64 group = ps5_fw(PS5_FW_PS5_SIZE_GROUP);
+    ps5_u64 n16, align = align_bytes < group ? group : align_bytes, k;
     void *m;
 
     if (npages4k == 0 || (npages4k & 3) != 0 || (align & (align - 1)) != 0) {
@@ -42,7 +44,8 @@ void *ps5_ki_page_block_alloc(unsigned long npages4k, unsigned long align_bytes)
         return 0;
     }
     n16 = npages4k / 4;
-    m = raw.alloc_contig(0, 0, PS5_REQ_BLOCK, n16, 0, ~0ull, align, 0, PS5_MEMATTR_WB);
+    m = raw.alloc_contig(0, 0, ps5_fw(PS5_FW_PS5_CONST_REQ_BLOCK), n16, 0, ~0ull, align, 0,
+                         ps5_fw(PS5_FW_PS5_CONST_MEMATTR_WB));
     if (m == 0) {
         PS5_STAT_INC(stats.alloc_refused);
         return 0;
@@ -50,7 +53,8 @@ void *ps5_ki_page_block_alloc(unsigned long npages4k, unsigned long align_bytes)
     for (k = 0; k < n16; k++) {
         void *d = desc(m, k);
 
-        if (*(volatile ps5_u16 *)((char *)d + PS5_DESC_FLAGS) & PS5_DESC_PGZERO) {
+        if (*(volatile ps5_u16 *)((char *)d + ps5_fw(PS5_FW_PS5_OFF_VM_PAGE_FLAGS)) &
+            ps5_fw(PS5_FW_PS5_CONST_DESC_PGZERO)) {
             PS5_STAT_INC(stats.pages_prezeroed);
         } else {
             raw.page_zero(d);
@@ -74,7 +78,7 @@ void ps5_ki_page_block_free(void *first, unsigned long npages4k)
     for (k = 0; k < n16; k++) {
         void *d = desc(first, k);
 
-        (void)raw.unwire(d, PS5_PQ_NONE);
+        (void)raw.unwire(d, ps5_fw(PS5_FW_PS5_CONST_PQ_NONE));
         raw.page_free(d);
     }
 }
@@ -87,7 +91,7 @@ void ps5_ki_pmap_qenter(unsigned long long va, void **ma, int count4k)
     void *groups[32];
     int total, done = 0, i;
 
-    if (count4k <= 0 || (va & (PS5_GROUP - 1)) != 0 || (count4k & 3) != 0) {
+    if (count4k <= 0 || (va & (ps5_fw(PS5_FW_PS5_SIZE_GROUP) - 1)) != 0 || (count4k & 3) != 0) {
         PS5_STAT_INC(stats.map_refused);
         lkl_printf("ps5: pmap_qenter refused va=%llx count=%d\n", va, count4k);
         return;
@@ -104,14 +108,14 @@ void ps5_ki_pmap_qenter(unsigned long long va, void **ma, int count4k)
 
         for (j = 0; j < n; j++)
             groups[j] = ma[4 * (done + j)];
-        raw.qenter(va + (unsigned long long)done * PS5_GROUP, groups, n);
+        raw.qenter(va + (unsigned long long)done * ps5_fw(PS5_FW_PS5_SIZE_GROUP), groups, n);
         done += n;
     }
 }
 
 void ps5_ki_pmap_qremove(unsigned long long va, int count4k)
 {
-    if (count4k <= 0 || (va & (PS5_GROUP - 1)) != 0 || (count4k & 3) != 0) {
+    if (count4k <= 0 || (va & (ps5_fw(PS5_FW_PS5_SIZE_GROUP) - 1)) != 0 || (count4k & 3) != 0) {
         PS5_STAT_INC(stats.map_refused);
         lkl_printf("ps5: pmap_qremove refused va=%llx count=%d\n", va, count4k);
         return;
@@ -127,7 +131,8 @@ static void *curthread(void);
 
 int ps5_ki_pause_sbt(const char *wmesg, long long sbt, long long pr, int flags)
 {
-    const int pri = (ps5_teardown_td != 0 && ps5_teardown_td == (volatile void *)curthread()) ? 0 : PS5_PCATCH;
+    const int pri = (ps5_teardown_td != 0 && ps5_teardown_td == (volatile void *)curthread()) ?
+                    0 : ps5_fw(PS5_FW_PS5_CONST_PCATCH);
 
     return raw.sleep_((const void *)&pause_word, 0, pri, wmesg, sbt, pr, flags);
 }
@@ -149,8 +154,11 @@ int ps5_ki_thread_unwind_safe(void)
 {
     const char *td = curthread();
 
-    return td != 0 && *(const volatile ps5_u32 *)(td + 0x47c) == 0 && *(const volatile ps5_u32 *)(td + 0x480) == 0 &&
-           *(const volatile ps5_u32 *)(td + 0x13c) == 0 && *(const volatile ps5_u32 *)(td + 0x138) == 0;
+    return td != 0 &&
+           *(const volatile ps5_u32 *)(td + ps5_fw(PS5_FW_PS5_OFF_THREAD_TD_PENDING_INTERRUPT)) == 0 &&
+           *(const volatile ps5_u32 *)(td + ps5_fw(PS5_FW_PS5_OFF_THREAD_TD_PENDING_TRAP)) == 0 &&
+           *(const volatile ps5_u32 *)(td + ps5_fw(PS5_FW_PS5_OFF_THREAD_TD_COPY_GATE_A)) == 0 &&
+           *(const volatile ps5_u32 *)(td + ps5_fw(PS5_FW_PS5_OFF_THREAD_TD_COPY_GATE_B)) == 0;
 }
 
 /* ---- memory survey ---- */
@@ -166,7 +174,7 @@ static void survey_free(void *first, ps5_u64 n16)
     for (k = 0; k < n16; k++) {
         void *d = desc(first, k);
 
-        (void)raw.unwire(d, PS5_PQ_NONE);
+        (void)raw.unwire(d, ps5_fw(PS5_FW_PS5_CONST_PQ_NONE));
         raw.page_free(d);
     }
 }
@@ -174,7 +182,7 @@ static void survey_free(void *first, ps5_u64 n16)
 void ps5_adapt_survey(ps5_u32 req, ps5_u32 cap_mib, ps5_u32 cap_single_mib, struct ps5_survey *out)
 {
     ps5_u32 cap_blocks = cap_single_mib >= 4096 ? SURVEY_BLOCKS : cap_single_mib * 64;
-    const ps5_u32 per_chunk = 1024 * 1024 / PS5_GROUP;           /* 64 descriptors of 16 KiB */
+    const ps5_u32 per_chunk = 1024 * 1024 / ps5_fw(PS5_FW_PS5_SIZE_GROUP);
     ps5_u32 nc = 0, nb = 0, i;
 
     out->chunk_mib = out->block16k = out->capped = 0;
@@ -182,24 +190,26 @@ void ps5_adapt_survey(ps5_u32 req, ps5_u32 cap_mib, ps5_u32 cap_single_mib, stru
     if (cap_mib > SURVEY_CHUNKS)
         cap_mib = SURVEY_CHUNKS;
     while (nc < cap_mib) {
-        void *m = raw.alloc_contig(0, 0, (int)req, per_chunk, 0, ~0ull, PS5_GROUP, 0, PS5_MEMATTR_WB);
+        void *m = raw.alloc_contig(0, 0, (int)req, per_chunk, 0, ~0ull, ps5_fw(PS5_FW_PS5_SIZE_GROUP),
+                                   0, ps5_fw(PS5_FW_PS5_CONST_MEMATTR_WB));
 
         if (m == 0)
             break;
         if (nc == 0)
-            out->first_domain = *((volatile ps5_u8 *)m + 0x6b);
+            out->first_domain = *((volatile ps5_u8 *)m + ps5_fw(PS5_FW_PS5_OFF_VM_PAGE_DOMAIN));
         survey_chunk[nc++] = m;
     }
     if (nc >= cap_mib)
         out->capped = 1;
     else
         while (nb < cap_blocks) {
-            void *m = raw.alloc_contig(0, 0, (int)req, 1, 0, ~0ull, PS5_GROUP, 0, PS5_MEMATTR_WB);
+            void *m = raw.alloc_contig(0, 0, (int)req, 1, 0, ~0ull, ps5_fw(PS5_FW_PS5_SIZE_GROUP),
+                                       0, ps5_fw(PS5_FW_PS5_CONST_MEMATTR_WB));
 
             if (m == 0)
                 break;
             if (nc == 0 && nb == 0)
-                out->first_domain = *((volatile ps5_u8 *)m + 0x6b);
+                out->first_domain = *((volatile ps5_u8 *)m + ps5_fw(PS5_FW_PS5_OFF_VM_PAGE_DOMAIN));
             survey_block[nb++] = m;
         }
     if (nb >= cap_blocks)

@@ -9,6 +9,7 @@
  */
 
 #include <linux/dma-fence-unwrap.h>
+#include <linux/dma-resv.h>
 #include <linux/file.h>
 #include <linux/sync_file.h>
 #include <linux/uaccess.h>
@@ -470,6 +471,39 @@ static int virtio_gpu_lock_buflist(struct virtio_gpu_submit *submit)
 	return 0;
 }
 
+static int virtio_gpu_wait_shared_venus(struct virtio_gpu_submit *submit)
+{
+	struct virtio_gpu_object_array *objs = submit->buflist;
+	u32 i;
+
+	if (!objs)
+		return 0;
+
+	/* VirGL doesn't distinguish reads from writes. Order both usages
+	 * against Venus fences before publishing the consumer fence.
+	 * Holding reservations closes the wait-to-submit window. */
+	for (i = 0; i < objs->nents; i++) {
+		struct drm_gem_object *obj = objs->objs[i];
+		struct virtio_gpu_object *bo = gem_to_virtio_gpu_obj(obj);
+		struct dma_resv_iter cursor;
+		struct dma_fence *fence;
+		int ret;
+
+		if (!bo->host3d_blob || !(bo->srv_res_handle & BIT(31)) ||
+		    !(bo->blob_flags & VIRTGPU_BLOB_FLAG_USE_SHAREABLE))
+			continue;
+
+		dma_resv_for_each_fence(&cursor, obj->resv,
+				       DMA_RESV_USAGE_READ, fence) {
+			ret = virtio_gpu_dma_fence_wait(submit, fence);
+			if (ret)
+				return ret;
+		}
+	}
+
+	return 0;
+}
+
 int virtio_gpu_execbuffer_ioctl(struct drm_device *dev, void *data,
 				struct drm_file *file)
 {
@@ -546,6 +580,11 @@ int virtio_gpu_execbuffer_ioctl(struct drm_device *dev, void *data,
 	ret = virtio_gpu_lock_buflist(&submit);
 	if (ret)
 		goto cleanup;
+	ret = virtio_gpu_wait_shared_venus(&submit);
+	if (ret) {
+		virtio_gpu_array_unlock_resv(submit.buflist);
+		goto cleanup;
+	}
 
 	virtio_gpu_submit(&submit);
 

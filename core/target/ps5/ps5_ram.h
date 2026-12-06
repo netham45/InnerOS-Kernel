@@ -72,7 +72,8 @@ const struct ps5_ram_run *ps5_ram_runs(unsigned *n);
 int ps5_ram_kernel_owns(ps5_u64 pa, ps5_u64 bytes);
 
 /* The scratch descriptor for pmap_enter: a copy of a real, unmanaged domain-0 descriptor with +0x30 = pa, on the CALLER's stack (`out` = 0x78 bytes).  0, or 12 if no template could be made. */
-#define PS5_DESC_BYTES 0x78u
+#define PS5_DESC_BYTES 256u /* storage capacity, not a firmware descriptor size */
+ps5_u32 ps5_ram_desc_bytes(void);
 int ps5_ram_scratch_desc(void *out, ps5_u64 pa);
 /* pmap_enter of the 16 KiB group at physical `pa` into a user pmap through the scratch descriptor (same prot semantics as ps5_mm_enter). */
 int ps5_ram_enter_pa(void *pmap, ps5_u64 va, ps5_u64 pa, ps5_u32 prot, ps5_u32 flags);

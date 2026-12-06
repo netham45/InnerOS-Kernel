@@ -2870,7 +2870,8 @@ do_attach(struct gpu_dev *g, struct gpu_job *j, int attach)
         u32 status = 0, slot = ctx_slot(g, c);
         int e;
 
-        if (c->state != GC_LIVE || !c->can_import || r->state == GR_FREE || r->fd < 0) {
+        if (c->state != GC_LIVE || !c->can_import || r->state == GR_FREE ||
+            !(r->flags & VGPU_BLOB_FLAG_SHAREABLE) || r->fd < 0) {
             job_err(g, j, c->state != GC_LIVE ? VGPU_RESP_ERR_UNSPEC : VGPU_RESP_ERR_INVALID_RESOURCE_ID);
             return;
         }

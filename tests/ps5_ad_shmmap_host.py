@@ -11,6 +11,7 @@
 Usage: python3 tests/ps5_ad_shmmap_host.py [--no-mutation]
 """
 import os
+import json
 from pathlib import Path
 import re
 import struct
@@ -28,32 +29,34 @@ BLOB = ['-O2', '-std=gnu11', '-ffreestanding', '-fno-builtin', '-fno-tree-loop-d
 SRC = ROOT / 'core/target/ps5/ps5_ad_shmmap.c'
 HDR = ROOT / 'core/target/ps5/ps5_ad_shmmap.h'
 TEST = ROOT / 'tests/ps5_ad_shmmap_host.c'
+GEN = ROOT / "tools/ps5-fw-table-gen.py"
+REG = ROOT / "ps5/fw/registry.json"
 DOC = ROOT / 'docs/ps5_ad/shmmap.md'
 KERNEL = Path.home() / 'ps5_kernel/kernel_1060.bin'
 
 # (name, old text, new text[, file]): each must make the host test fail.
 MUTANTS = [
-    ('file type value', '#define DTYPE_SHM      8', '#define DTYPE_SHM      9'),
-    ('file type offset', '#define FILE_TYPE      0x20', '#define FILE_TYPE      0x22'),
-    ('file data offset', '#define FILE_DATA      0x0', '#define FILE_DATA      0x8'),
-    ('shm_size offset', '#define SHMFD_SIZE     0x0', '#define SHMFD_SIZE     0x8'),
-    ('shm_object offset', '#define SHMFD_OBJECT   0x8', '#define SHMFD_OBJECT   0x10'),
-    ('shm_kmappings offset', '#define SHMFD_KMAP     0x20', '#define SHMFD_KMAP     0x24'),
-    ('object lock offset', '#define OBJ_LOCK       0x18', '#define OBJ_LOCK       0x20'),
-    ('object type offset', '#define OBJ_TYPE       0x9d', '#define OBJ_TYPE       0x9c'),
-    ('pgo_haspage offset', '#define PGO_HASPAGE    0x38', '#define PGO_HASPAGE    0x30'),
-    ('pgo_pageunswapped offset', '#define PGO_UNSWAPPED  0x40', '#define PGO_UNSWAPPED  0x48'),
-    ('page phys offset', '#define PG_PHYS        0x30', '#define PG_PHYS        0x34'),
-    ('page busy offset', '#define PG_BUSY        0x5c', '#define PG_BUSY        0x58'),
-    ('page valid offset', '#define PG_VALID       0x6c', '#define PG_VALID       0x70'),
-    ('page dirty offset', '#define PG_DIRTY       0x70', '#define PG_DIRTY       0x6c'),
-    ('exclusive busy value', '#define PG_BUSY_EXCL   2u', '#define PG_BUSY_EXCL   3u'),
-    ('unbusied value', '#define PG_BUSY_FREE   1u', '#define PG_BUSY_FREE   0u'),
-    ('valid bits', '#define PG_BITS_ALL    0xffffffffu', '#define PG_BITS_ALL    0x0000ffffu'),
-    ('unwire queue', '#define PQ_INACTIVE    0 ', '#define PQ_INACTIVE    0xff '),
-    ('page lock stripe mask', '#define LOCK_STRIPE    0x3fc0u', '#define LOCK_STRIPE    0x7fc0u'),
-    ('page lock word offset', '#define LOCK_WORD_OFF  0x18', '#define LOCK_WORD_OFF  0x10'),
-    ('page lock stripe shift', '(phys >> 15) & LOCK_STRIPE', '(phys >> 16) & LOCK_STRIPE'),
+    ('file type value', '#define DTYPE_SHM ps5_fw(PS5_FW_PS5_CONST_DTYPE_SHM)', '#define DTYPE_SHM ps5_fw(PS5_FW_PS5_CONST_DTYPE_KQUEUE)'),
+    ('file type offset', '#define FILE_TYPE ps5_fw(PS5_FW_PS5_OFF_FILE_F_TYPE)', '#define FILE_TYPE ps5_fw(PS5_FW_HELPERS_IFACE_CLONE_OWNER_MAGIC_OFFSET)'),
+    ('file data offset', '#define FILE_DATA ps5_fw(PS5_FW_KABI_OFFSET_FILE_F_DATA)', '#define FILE_DATA ps5_fw(PS5_FW_HELPERS_IFACE_CLONE_OWNER_MAGIC_OFFSET)'),
+    ('shm_size offset', '#define SHMFD_SIZE ps5_fw(PS5_FW_PS5_OFF_SHMFD_SIZE)', '#define SHMFD_SIZE ps5_fw(PS5_FW_KABI_SIZE_CALLOUT)'),
+    ('shm_object offset', '#define SHMFD_OBJECT ps5_fw(PS5_FW_PS5_OFF_SHMFD_OBJECT)', '#define SHMFD_OBJECT ps5_fw(PS5_FW_HELPERS_IFACE_CLONE_OWNER_MAGIC_OFFSET)'),
+    ('shm_kmappings offset', '#define SHMFD_KMAP ps5_fw(PS5_FW_PS5_OFF_SHMFD_KMAPPINGS)', '#define SHMFD_KMAP ps5_fw(PS5_FW_HELPERS_IFACE_CLONE_OWNER_MAGIC_OFFSET)'),
+    ('object lock offset', '#define OBJ_LOCK ps5_fw(PS5_FW_PS5_OFF_VM_OBJECT_LOCK_WORD)', '#define OBJ_LOCK ps5_fw(PS5_FW_HELPERS_IFACE_CLONE_OWNER_MAGIC_OFFSET)'),
+    ('object type offset', '#define OBJ_TYPE ps5_fw(PS5_FW_PS5_OFF_VM_OBJECT_TYPE)', '#define OBJ_TYPE ps5_fw(PS5_FW_HELPERS_IFACE_CLONE_OWNER_MAGIC_OFFSET)'),
+    ('pgo_haspage offset', '#define PGO_HASPAGE ps5_fw(PS5_FW_PS5_OFF_PAGEROPS_PGO_HASPAGE)', '#define PGO_HASPAGE ps5_fw(PS5_FW_HELPERS_IFACE_CLONE_OWNER_MAGIC_OFFSET)'),
+    ('pgo_pageunswapped offset', '#define PGO_UNSWAPPED ps5_fw(PS5_FW_PS5_OFF_PAGEROPS_PGO_PAGEUNSWAPPED)', '#define PGO_UNSWAPPED ps5_fw(PS5_FW_HELPERS_IFACE_CLONE_OWNER_MAGIC_OFFSET)'),
+    ('page phys offset', '#define PG_PHYS ps5_fw(PS5_FW_KABI_OFFSET_VM_PAGE_PHYS_ADDR)', '#define PG_PHYS ps5_fw(PS5_FW_HELPERS_IFACE_CLONE_OWNER_MAGIC_OFFSET)'),
+    ('page busy offset', '#define PG_BUSY ps5_fw(PS5_FW_PS5_OFF_VM_PAGE_BUSY)', '#define PG_BUSY ps5_fw(PS5_FW_HELPERS_IFACE_CLONE_OWNER_MAGIC_OFFSET)'),
+    ('page valid offset', '#define PG_VALID ps5_fw(PS5_FW_PS5_OFF_VM_PAGE_VALID)', '#define PG_VALID ps5_fw(PS5_FW_HELPERS_IFACE_CLONE_OWNER_MAGIC_OFFSET)'),
+    ('page dirty offset', '#define PG_DIRTY ps5_fw(PS5_FW_PS5_OFF_VM_PAGE_DIRTY)', '#define PG_DIRTY ps5_fw(PS5_FW_HELPERS_IFACE_CLONE_OWNER_MAGIC_OFFSET)'),
+    ('exclusive busy value', '#define PG_BUSY_EXCL ps5_fw(PS5_FW_PS5_CONST_PG_BUSY_EXCL)', '#define PG_BUSY_EXCL ps5_fw(PS5_FW_HELPERS_IFACE_CLONE_OWNER_MAGIC)'),
+    ('unbusied value', '#define PG_BUSY_FREE ps5_fw(PS5_FW_PS5_CONST_PG_BUSY_FREE)', '#define PG_BUSY_FREE ps5_fw(PS5_FW_HELPERS_M_WAITOK)'),
+    ('valid bits', '#define PG_BITS_ALL ps5_fw(PS5_FW_PS5_CONST_PG_BITS_ALL)', '#define PG_BITS_ALL ps5_fw(PS5_FW_HELPERS_M_WAITOK)'),
+    ('unwire queue', '#define PQ_INACTIVE ps5_fw(PS5_FW_PS5_CONST_PQ_INACTIVE) ', '#define PQ_INACTIVE ps5_fw(PS5_FW_PS5_CONST_FFLAG_NONBLOCK) '),
+    ('page lock stripe mask', '#define LOCK_STRIPE ps5_fw(PS5_FW_PS5_CONST_LOCK_STRIPE)', '#define LOCK_STRIPE ps5_fw(PS5_FW_HELPERS_M_WAITOK)'),
+    ('page lock word offset', '#define LOCK_WORD_OFF ps5_fw(PS5_FW_PS5_OFF_LOCK_WORD_OFF)', '#define LOCK_WORD_OFF ps5_fw(PS5_FW_HELPERS_IFACE_CLONE_OWNER_MAGIC_OFFSET)'),
+    ('page lock stripe shift', 'phys >> ps5_fw(PS5_FW_PS5_CONST_PAGE_LOCK_STRIPE_SHIFT)', 'phys >> ps5_fw(PS5_FW_PS5_CONST_PG_BUSY_EXCL)'),
     ('qenter batch', '#define QENTER_BATCH   32u', '#define QENTER_BATCH   64u'),
     ('cfi range one too long', 'return rot < (ps5_u64)n;', 'return rot <= (ps5_u64)n;'),
     ('cfi alignment lost', 'ps5_u64 rot = (d >> 3) | (d << 61);', 'ps5_u64 rot = d >> 3;'),
@@ -164,10 +167,14 @@ ANCHORS = [
     (0x8e34df, 'and rax, qword ptr [rcx + rdx]'), (0x8e34e3, 'or rdi, rax'), (0x8e34e8, 'add rax, -0x1ff000'), (0x8e34ee, 'and edi, 0x1fffff'), (0x8e34fe, 'ret'),
     (0x8e3e63, 'mov qword ptr [r13], rax'), (0x8e3e67, 'lea rcx, [rax + 0x1000]'), (0x8e3e6e, 'lea rdx, [rax + 0x2000]'), (0x8e3e75, 'add rax, 0x3000'),
 ]
+def registry_value(record_id):
+    record = next(row for row in json.loads(REG.read_text())["records"] if row["id"] == record_id)
+    return int(record["value"], 16)
+
 # (address, expected target): rip-relative lea operands re-derived from the image bytes
-LEA_TARGETS = [(0x8180e3, 0x1aa04f0, 'pager table (uiomove_object)'), (0x49bcc8, 0x1aa04f0, 'pager table (vm_pager_get_pages)'),
-               (0x818210, 0x3bdc640, 'page locks (uiomove_object)'), (0xb852c9, 0x3bdc640, 'page locks (vm_page_grab)'), (0x560aeb, 0x3bdc640, 'page locks (vm_thread_dispose)'),
-               (0x8180f5, 0x2ac9e0, 'haspage CFI base'), (0x8182e8, 0x2b8120, 'pageunswapped CFI base')]
+LEA_TARGETS = [(0x8180e3, registry_value("ps5.data.shmmap_data_pager_ops"), 'pager table (uiomove_object)'), (0x49bcc8, registry_value("ps5.data.shmmap_data_pager_ops"), 'pager table (vm_pager_get_pages)'),
+               (0x818210, registry_value("symbol.pa_lock"), 'page locks (uiomove_object)'), (0xb852c9, registry_value("symbol.pa_lock"), 'page locks (vm_page_grab)'), (0x560aeb, registry_value("symbol.pa_lock"), 'page locks (vm_thread_dispose)'),
+               (0x8180f5, registry_value("ps5.cfi.table.shmmap_cfi_haspage"), 'haspage CFI base'), (0x8182e8, registry_value("ps5.cfi.table.shmmap_cfi_unswapped"), 'pageunswapped CFI base')]
 
 
 def run(cmd, **kw):
@@ -181,11 +188,11 @@ def build_and_run(tmp, src_text, hdr_text, name, *flags):
     (d / 'ps5_ad_shmmap.c').write_text(src_text)
     (d / 'ps5_ad_shmmap.h').write_text(hdr_text)
     exe = d / 'test'
-    cmd = [CC, '-I' + str(d), *FLAGS, *flags, str(d / 'ps5_ad_shmmap.c'), str(TEST), '-o', str(exe)]
+    cmd = [CC, '-I' + str(d), *FLAGS, *flags, str(d / 'ps5_ad_shmmap.c'), str(TEST), str(ROOT / "core/target/ps5/ps5_fw.c"), '-o', str(exe)]
     b = run(cmd)
     if b.returncode:
         return False, None, b.stderr
-    r = run([str(exe)], timeout=120)
+    r = run([str(exe), str(tmp / 'golden.bin')], timeout=120)
     return True, r.returncode, r.stdout + r.stderr
 
 
@@ -196,14 +203,21 @@ def check_blob(tmp):
         return ['blob-flag build failed: ' + b.stderr]
     nm = run(['nm', '-u', str(obj)]).stdout.split()
     undefined = [x for x in nm if x not in ('U',)]
-    return [] if undefined == ['lkl_printf'] else ['undefined symbols in the blob build: %s' % undefined]
+    return [] if set(undefined) == set(['lkl_printf', 'ps5_fw', 'ps5_fw_text']) else ['undefined symbols in the blob build: %s' % undefined]
 
+
+def bound_records():
+    rows = json.loads(REG.read_text())["records"]
+    prefix = "core/target/ps5/ps5_ad_shmmap."
+    return {r["id"]: int(r["value"], 16) for r in rows
+            if r["kind"] in ("func", "data", "cfi_table") and
+            any(c["path"].startswith(prefix) for c in r["consumers"])}
 
 def check_doc():
     errs = []
     doc = DOC.read_text() if DOC.exists() else ''
-    for name, off in re.findall(r'#define\s+(PS5_SHMMAP_(?:RAW|DATA|CFI)_\w+)\s+(0x[0-9a-f]+)ull', HDR.read_text()):
-        if off.lower() not in doc.lower():
+    for name, off in bound_records().items():
+        if hex(off).lower() not in doc.lower():
             errs.append('%s %s not in docs/ps5_ad/shmmap.md' % (name, off))
     return errs
 
@@ -213,13 +227,15 @@ def check_image():
         return [], 'skipped (no kernel image)'
     errs = []
     img = KERNEL.read_bytes()
-    hdr = HDR.read_text()
     for key, want in PROLOGUES.items():
-        m = re.search(r'#define\s+PS5_SHMMAP_RAW_%s\s+(0x[0-9a-f]+)ull' % key, hdr)
+        name = {"MTX_LOCK": "kimports.mtx_lock_flags_", "MTX_UNLOCK": "kimports.mtx_unlock_flags_",
+                "KVA_ALLOC": "kimports.kva_alloc", "KVA_FREE": "kimports.kva_free",
+                "PMAP_QENTER": "kimports.pmap_qenter", "PMAP_QREMOVE": "kimports.pmap_qremove"}.get(key, "ps5.func.shmmap_" + key.lower())
+        m = bound_records().get(name)
         if not m:
             errs.append('no raw offset %s in the header' % key)
             continue
-        o = int(m.group(1), 16)
+        o = m
         if img[o:o + 8].hex() != want:
             errs.append('%s at %#x starts %s, expected %s' % (key, o, img[o:o + 8].hex(), want))
     try:
@@ -246,7 +262,10 @@ def check_image():
         disp = struct.unpack_from('<i', img, a + i.size - 4)[0]
         if a + i.size + disp != want:
             errs.append('%#x (%s) resolves to %#x, expected %#x' % (a, what, a + i.size + disp, want))
-    for name, lo, n in (('haspage', 0x2ac9e0, 14), ('pageunswapped', 0x2b8120, 0x88a)):
+    for name, lo_id, n_id in (("haspage", "ps5.cfi.table.shmmap_cfi_haspage", "ps5.const.shmmap_cfi_haspage_n"),
+                              ("pageunswapped", "ps5.cfi.table.shmmap_cfi_unswapped", "ps5.const.shmmap_cfi_unswapped_n")):
+        values = {r["id"]: int(r["value"], 16) for r in json.loads(REG.read_text())["records"] if isinstance(r["value"], str)}
+        lo, n = values[lo_id], values[n_id]
         if img[lo + n * 8:lo + n * 8 + 2] != b'\x0f\x0b' or img[lo - 8:lo - 6] not in (b'\x0f\x0b', b'\x90\x90'):
             errs.append('%s CFI table is not bounded by ud2 / padding' % name)
         thunks = sum(1 for k in range(n) if img[lo + k * 8] == 0xe9)
@@ -261,6 +280,10 @@ def main():
     hdr = HDR.read_text()
     errors = []
     with tempfile.TemporaryDirectory() as t:
+        golden = Path(t) / "golden.bin"
+        generated = run([sys.executable, str(GEN), "--check", "--registry", str(REG), "--golden-table", str(golden)])
+        if generated.returncode:
+            raise AssertionError(generated.stderr)
         tmp = Path(t)
         ok, rc, out = build_and_run(tmp, src, hdr, 'base')
         print(out.strip())

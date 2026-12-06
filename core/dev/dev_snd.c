@@ -3,7 +3,7 @@
  * are in dev_snd.h (read it first), the PulseAudio client in dev_snd_pa.c.
  *
  * Threading: the LKL CPU-lease holder (guest QUEUE_NOTIFY -> dev_virtio.c process_one -> snd_enqueue) only appends to the inbox / holds an event buffer and wakes the worker.  The worker
- * (lkl-snd) owns the stream, both connections, every descriptor; the pump (lkl-snd-pump) only turns kq events into entries of the event queue.  Nothing here prints.
+ * (lkl-snd) owns the stream, both connections, every descriptor; the pump (lkl-snd-pump) only turns kqueue events into entries of the event queue.
  */
 #include "dev_snd.h"
 #include "lkl_ft.h"
@@ -969,6 +969,10 @@ do_set_params(struct snd_dev *d, struct snd_job *j)
     d->period_bytes = p.period_bytes;
     d->features = p.features;
     d->state = SS_PARAMS;
+#if defined(LKL_SMP) && (LKL_CORE_TEST || defined(LKL_PROF_DETAIL))
+    lkl_printf("snd: ctl seq=%llu SET_PARAMS period=%u buffer=%u fs=%x\n",
+               (unsigned long long)SST_GET(ctl_requests), d->period_bytes, d->buffer_bytes, d->features);
+#endif
     ctl_reply(d, j, VSND_S_OK);
 }
 
@@ -977,6 +981,9 @@ do_pcm_simple(struct snd_dev *d, struct snd_job *j, u32 code)
 {
     struct vsnd_pcm_hdr h;
     u32 status = VSND_S_OK;
+#if defined(LKL_SMP) && (LKL_CORE_TEST || defined(LKL_PROF_DETAIL))
+    const u32 previous_state = d->state;
+#endif
 
     if (code == VSND_R_PCM_PREPARE)
         SST_ADD(prepares, 1);
@@ -1069,6 +1076,11 @@ do_pcm_simple(struct snd_dev *d, struct snd_job *j, u32 code)
         d->state = SS_RELEASED;
         break;
     }
+#if defined(LKL_SMP) && (LKL_CORE_TEST || defined(LKL_PROF_DETAIL))
+    lkl_printf("snd: ctl seq=%llu op=%x state=%u->%u status=%x pa=%u xrun=%u\n",
+               (unsigned long long)SST_GET(ctl_requests), code, previous_state, d->state, status,
+               d->pa.stream, (unsigned)d->xrun_pending);
+#endif
     ctl_reply(d, j, status);
 }
 
@@ -1203,8 +1215,14 @@ handle_event(struct snd_dev *d, const struct snd_evt *ev)
     }
     if (e == 0 && kind == SND_CK_SOCK) {
         if ((events & SPA_EV_REQUEST) != 0) {
-            d->stall_since = snd_now_ms();
-            pl_classify_requests(d, d->stall_since);
+            const u64 now = snd_now_ms(), consumed = p->consumed_total;
+
+            pl_classify_requests(d, now);
+            /* A REQUEST is credit, not necessarily playback. Writes and
+             * completions refresh the deadline themselves; only evidence of
+             * newly consumed PCM can extend it while neither is possible. */
+            if (p->consumed_total > consumed && consumed < p->written_total)
+                d->stall_since = now;
             SND_TR_CODE(8);
             SND_TR_REQUEST_TIME();
         }
@@ -1285,23 +1303,37 @@ snd_pump_main(void *arg)
     struct snd_dev *d = arg;
     struct lkl_kq_event ev[8];
     void *td = dev_curthread();
+    unsigned empty = 0;
+
+    enum { EMPTY_LIMIT = 32, BACKOFF_MS = 10 };
 
     for (;;) {
         int n = DK(kq_op)(td, LKL_KQ_WAIT, d->kq, -1, NULL, ev, 8, -1), i;
 
         if (__atomic_load_n(&d->pump_stop, __ATOMIC_ACQUIRE))
             break;
+        if (n == 0 || n == -SB_EINTR) {
+            /* Repeated empty/interrupt returns from an infinite wait must
+             * not turn this real-time kthread into a polling loop. */
+            if (empty < EMPTY_LIMIT) {
+                if (++empty == EMPTY_LIMIT)
+                    lkl_printf("snd: kqueue returned %u times without an event; backing off %u ms\n", EMPTY_LIMIT, BACKOFF_MS);
+                else
+                    continue;
+            }
+            (void)lkl_host_wait_ms_teardown(&d->pump_stop, 0, BACKOFF_MS);
+            continue;
+        }
         if (n < 0) {
-            if (n == -SB_EINTR)
-                continue;
+            /* A hard error cannot recover by waiting again. */
             evq_push(d, SND_CK_MAKE(SND_CK_PUMP, 1), 0, 0);        /* the wait is broken: tell the worker, then stop */
             snd_kick(d);
             break;
         }
+        empty = 0;
         for (i = 0; i < n; i++)
             evq_push(d, (u64)(unsigned long)ev[i].udata, ev[i].data, ev[i].flags);
-        if (n > 0)
-            snd_kick(d);
+        snd_kick(d);
     }
 }
 
@@ -1371,6 +1403,7 @@ do_teardown(struct snd_dev *d)
     spa_close(d, &d->zpa);
     if (d->pump_up) {
         __atomic_store_n(&d->pump_stop, 1, __ATOMIC_RELEASE);
+        lkl_host_wake(&d->pump_stop);
         (void)DK(kq_op)(td, LKL_KQ_WAKE, d->kq, -1, NULL, NULL, 0, 0);
         dev_ops->thread_join(d->pump);
         d->pump_up = 0;
@@ -1443,6 +1476,27 @@ next_wait_ms(struct snd_dev *d)
         t = d->release_deadline_ms;
         best = t > now ? (t - now < best ? t - now : best) : 1;
     }
+#if defined(LKL_SMP) && (LKL_CORE_TEST || defined(LKL_PROF_DETAIL))
+    if (d->state == SS_RUNNING && d->traced_stall_since != d->stall_since && !lkl_host_is_dead()) {
+        const u64 due = d->stall_since + 250;
+        struct dev_vq_cursors tx;
+
+        /* Sample even an apparently empty inbox after audio stops making
+         * progress: a missed guest kick cannot wake the worker itself. */
+        if (due <= now && dev_virtio_queue_cursors(&d->dev, SND_Q_TX, &tx)) {
+            d->traced_stall_since = d->stall_since;
+            lkl_printf("snd: tx-vq age_ms=%llu avail=%u seen=%u arm=%u used=%u arm_irq=%u irq=%x tx=%u wb=%u credit=%llu\n",
+                       (unsigned long long)(now - d->stall_since), (unsigned)tx.avail, (unsigned)tx.last_avail,
+                       (unsigned)tx.avail_event, (unsigned)tx.used, (unsigned)tx.used_event, tx.irq_status,
+                       (unsigned)(d->tx_head != NULL), (unsigned)(d->wb_head != NULL), (unsigned long long)d->pa.credit);
+        } else {
+            const u64 wait = due > now ? due - now : 50;
+
+            if (wait < best)
+                best = wait;
+        }
+    }
+#endif
     return best < 1 ? 1 : (u32)best;
 }
 

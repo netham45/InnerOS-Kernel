@@ -14,6 +14,30 @@ FAMILY = 'function_misc'
 FUNCTIONS = ['ps5_misc_compare', 'ps5_misc_rights_state', 'ps5_misc_clone_extension_valid', 'ps5_misc_clone_location']
 C_MAIN = 'typedef struct cap_rights { uint64_t cr_rights[2]; } cap_rights_t;\ntypedef int (*ps5_misc_compare_fn)(const void *, const void *, size_t);\n__FUNCTION__\nstatic int wrong_cmp(const void *a, const void *b, size_t n) { (void)a; (void)b; (void)n; return 0; }\nint main(void) {\n    cap_rights_t rights = {{0x0200000000000003ULL,0x0400000000000000ULL}};\n    assert((ps5_misc_compare(memcmp)>>32) == 1);\n    assert((ps5_misc_compare(wrong_cmp)>>32) == 2);\n    assert((ps5_misc_rights_state(&rights,&rights,1)>>32) == 1);\n    assert(rights.cr_rights[0] == 0x0200000000000001ULL);\n    rights.cr_rights[0] = 0;\n    assert((ps5_misc_rights_state(&rights,&rights,0)>>32) == 2);\n    return 0;\n}'
 
+GOLDEN_SHIM = '''#include <stdio.h>
+#include "ps5/fw/table/ps5_fw_table.h"
+#define PS5_IFACE_FW_TABLE_DECLARED
+static uint8_t ps5_iface_fw_blob[PS5_FW_TABLE_BYTES_MAX];
+static uint64_t ps5_iface_value(enum ps5_fw_id id)
+{ return ps5_fw_table_scalar(ps5_iface_fw_blob, id); }
+#define PS5_IFACE_CLONE_FW_VALUE ps5_iface_value
+static void bind_golden(int argc, char **argv)
+{
+    assert(argc >= 2);
+    FILE *f = fopen(argv[1], "rb");
+    assert(f);
+    size_t size = fread(ps5_iface_fw_blob, 1, sizeof(ps5_iface_fw_blob), f);
+    assert(!ferror(f) && fgetc(f) == EOF);
+    fclose(f);
+    assert(ps5_fw_table_validate(ps5_iface_fw_blob, size) == 0);
+    if (argc == 3 && argv[2][0] == 'x') {
+        enum ps5_fw_id id = PS5_FW_HELPERS_PRIVATE_VECTOR_ORIGINAL_SET;
+        uint8_t *row = ps5_iface_fw_blob + PS5_FW_TABLE_HEADER_BYTES + 8u * (unsigned)id;
+        ps5_fw_put64(row, ps5_fw_le64(row) + 8);
+    }
+}
+'''
+
 
 class FamilyHostTests(unittest.TestCase):
     @classmethod
@@ -159,33 +183,26 @@ static void iface_observe(void *td, uint64_t value) __attribute__((unused)); sta
 static uint64_t result_from_checks(struct iface_checks x) { return IFACE_WORD(x.failed ? 2 : 1, x.count, x.failed); }
 #include "kmod/lkl_ifacetest/iface_shared_cases.h"
 '''
-        prefix += ('#include "ps5/iface/runtime_witness.h"\n'
+        prefix += (GOLDEN_SHIM +
+            '#include "ps5/iface/runtime_witness.h"\n'
             '#include "ps5/iface/runtime/clone_extension.h"\n'
-            f'#define PS5_BINDING_HELPERS_PRIVATE_VECTOR_CALLBACK_OWNER_FIELD_OFFSET '
-            f'{self.records["helpers.private_vector_callback_owner"]["offset"]}\n'
-            f'#define PS5_BINDING_HELPERS_PRIVATE_VECTOR_CALLBACK_ACTIVE_FIELD_OFFSET '
-            f'{self.records["helpers.private_vector_callback_active"]["offset"]}\n'
-            f'#define PS5_BINDING_HELPERS_IFACE_CLONE_OWNER_MAGIC_OFFSET_FIELD_OFFSET '
-            f'{self.records["helpers.iface_clone_owner_magic_offset"]["offset"]}\n'
-            f'#define PS5_BINDING_HELPERS_IFACE_CLONE_OWNER_MAGIC_VALUE '
-            f'{self.records["helpers.iface_clone_owner_magic"]["value"]}ULL\n'
-            f'#define PS5_BINDING_KABI_SIZE_SYSENT_VALUE '
-            f'{self.records["kabi.size.sysent"]["value"]}\n'
-            f'#define PS5_CASE_DATA_HOOK_SYSENT_SY_CALL_FIELD_OFFSET '
-            f'{self.records["hook.sysent.sy_call"]["offset"]}\n'
-            f'#define PS5_CASE_DATA_HOOK_SYSENTVEC_SV_TRAP_FIELD_OFFSET '
-            f'{self.records["hook.sysentvec.sv_trap"]["offset"]}\n')
+            '#define PS5_BINDING_HELPERS_PRIVATE_VECTOR_CALLBACK_OWNER_FIELD_OFFSET ps5_iface_value(PS5_FW_HELPERS_PRIVATE_VECTOR_CALLBACK_OWNER)\n'
+            '#define PS5_BINDING_HELPERS_PRIVATE_VECTOR_CALLBACK_ACTIVE_FIELD_OFFSET ps5_iface_value(PS5_FW_HELPERS_PRIVATE_VECTOR_CALLBACK_ACTIVE)\n'
+            '#define PS5_BINDING_HELPERS_IFACE_CLONE_OWNER_MAGIC_OFFSET_FIELD_OFFSET ps5_iface_value(PS5_FW_HELPERS_IFACE_CLONE_OWNER_MAGIC_OFFSET)\n'
+            '#define PS5_BINDING_HELPERS_IFACE_CLONE_OWNER_MAGIC_VALUE ps5_iface_value(PS5_FW_HELPERS_IFACE_CLONE_OWNER_MAGIC)\n'
+            '#define PS5_BINDING_KABI_SIZE_SYSENT_VALUE ps5_iface_value(PS5_FW_KABI_SIZE_SYSENT)\n'
+            '#define PS5_CASE_DATA_HOOK_SYSENT_SY_CALL_FIELD_OFFSET ps5_iface_value(PS5_FW_KABI_OFFSET_SYSENT_SY_CALL)\n'
+            '#define PS5_CASE_DATA_HOOK_SYSENTVEC_SV_TRAP_FIELD_OFFSET ps5_iface_value(PS5_FW_KABI_OFFSET_SYSENTVEC_SV_TRAP)\n')
         code = prefix + C_MAIN.replace('__FUNCTION__', '\n'.join(functions)).replace(
-            'int main(void) {', '''int main(void) {
+            'int main(void) {', '''int main(int argc, char **argv) {
+                bind_golden(argc, argv);
                 struct iface_runtime_callback_v2 clone = {
                     .clone_vector = 0xffff800000010000ULL,
                     .clone_table = 0xffff800000020000ULL,
                     .vector_bytes = 512,
                     .table_bytes = 65536
                 };
-                uint64_t extension[(IFACE_CLONE_EXTENSION_OFFSET +
-                    sizeof(struct iface_clone_extension_v1)) /
-                    sizeof(uint64_t)] = {0};
+                uint64_t extension[1024] = {0};
                 assert(!ps5_misc_clone_extension_valid((uintptr_t)extension,
                     sizeof(extension)));
                 *(uint64_t *)((uint8_t *)extension + IFACE_CLONE_EXTENSION_OFFSET) =
@@ -221,7 +238,10 @@ static uint64_t result_from_checks(struct iface_checks x) { return IFACE_WORD(x.
             cpath.write_text(code)
             subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror',
                             '-I', str(ROOT), str(cpath), '-o', str(executable)], check=True)
-            subprocess.run([str(executable)], check=True)
+            golden = Path(tmp) / 'golden.bin'
+            subprocess.run(['python3', str(ROOT / 'tools/ps5-fw-table-gen.py'),
+                            '--golden-table', str(golden)], check=True)
+            subprocess.run([str(executable), str(golden)], check=True)
 
 
     def test_invalid_owner_chains_all_four_saved_handlers(self):
@@ -252,27 +272,24 @@ static uint64_t result_from_checks(struct iface_checks x) { return IFACE_WORD(x.
                       'kabi.offset.thread.td_proc',
                       'kabi.offset.proc.p_sysent'):
             definitions['PS5_BINDING_' + ident.upper().replace('.', '_') +
-                        '_FIELD_OFFSET'] = self.records[ident]['offset']
+                        '_FIELD_OFFSET'] = 'PS5_FW_' + ident.upper().replace('.', '_')
         definitions['PS5_BINDING_HELPERS_IFACE_CLONE_OWNER_MAGIC_VALUE'] = (
-            self.records['helpers.iface_clone_owner_magic']['value'])
+            'PS5_FW_HELPERS_IFACE_CLONE_OWNER_MAGIC')
         definitions['PS5_BINDING_KIMPORTS_PAUSE_SBT_TEXT_OFFSET'] = (
-            int(self.records['kimports.pause_sbt']['address'], 16))
-        macros = '\n'.join(f'#define {key} {value}ULL'
+            'PS5_FW_KIMPORTS_PAUSE_SBT')
+        macros = '\n'.join(f'#define {key} ps5_iface_value({value})'
                            for key, value in definitions.items())
         owner = source[source.index('struct ps5_misc_clone_owner {'):
                        source.index('};', source.index('struct ps5_misc_clone_owner {')) + 2]
         dispatch = source[source.index('struct ps5_misc_clone_dispatch {'):
                           source.index('};', source.index('struct ps5_misc_clone_dispatch {')) + 2]
-        guard_start = source.index(
-            '_Static_assert(PS5_BINDING_HELPERS_PRIVATE_VECTOR_CALLBACK_OWNER')
-        typed_guard = source[guard_start:source.index(';', guard_start) + 1]
         code = ('#include <assert.h>\n#include <stdint.h>\n#include <stddef.h>\n'
-                '#include <stdlib.h>\n' + macros +
+                '#include <stdlib.h>\n' + GOLDEN_SHIM + macros +
                 '\n#include "ps5/iface/runtime/callback_wait.h"\n#include "ps5/iface/runtime/cfi_route.h"\n'
                 'struct thread { unsigned char bytes[16]; };\n'
                 'struct syscall_args { unsigned char bytes[8]; };\n'
                 'static int kernel_object(uintptr_t p) { return p != 0; }\n'
-                + typed_guard + '\n' + owner + '\n' + dispatch + '\n'
+                + owner + '\n' + dispatch + '\n'
                 + '\n'.join(functions) +
                 '''
 static int set_seen;
@@ -284,8 +301,12 @@ static void native_set(struct thread *td, int error)
 { (void)td; set_seen = error; }
 static int native_trap(struct thread *td)
 { (void)td; return 703; }
-int main(void)
+int main(int argc, char **argv)
 {
+    bind_golden(argc, argv);
+    assert(ps5_iface_value(PS5_FW_HELPERS_PRIVATE_VECTOR_ORIGINAL_SET) ==
+        IFACE_CLONE_EXTENSION_OFFSET +
+        offsetof(struct iface_clone_extension_v1, set_original));
     struct thread td = {0};
     unsigned char proc[4096] = {0};
     unsigned char *vector = aligned_alloc(4096, 4096);
@@ -338,18 +359,14 @@ int main(void)
             cpath.write_text(code)
             subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror',
                             '-I', str(ROOT), str(cpath), '-o', str(executable)], check=True)
-            subprocess.run([str(executable)], check=True)
-            field = 'PS5_BINDING_HELPERS_PRIVATE_VECTOR_ORIGINAL_SET_FIELD_OFFSET'
-            before = f'#define {field} {definitions[field]}ULL'
-            after = f'#define {field} {definitions[field] + 8}ULL'
-            self.assertIn(before, code)
-            cpath.write_text(code.replace(before, after))
-            rejected = subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra',
-                                       '-Werror', '-I', str(ROOT), str(cpath),
-                                       '-o', str(executable)], capture_output=True,
-                                      text=True)
+            golden = Path(tmp) / 'golden.bin'
+            subprocess.run(['python3', str(ROOT / 'tools/ps5-fw-table-gen.py'),
+                            '--golden-table', str(golden)], check=True)
+            subprocess.run([str(executable), str(golden)], check=True)
+            rejected = subprocess.run([str(executable), str(golden), 'x'],
+                                      capture_output=True, text=True)
             self.assertNotEqual(rejected.returncode, 0)
-            self.assertIn('typed private clone owner extension agrees',
+            self.assertIn('ps5_iface_value(PS5_FW_HELPERS_PRIVATE_VECTOR_ORIGINAL_SET)',
                           rejected.stderr)
 
 if __name__ == '__main__':

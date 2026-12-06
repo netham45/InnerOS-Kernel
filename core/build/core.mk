@@ -2,8 +2,8 @@
 CORE_VERSION ?=
 # Build target (core/include/lkl_target.h is the one selection point): freebsd (default, unchanged) or ps5.
 LKL_TARGET ?= freebsd
-# PS5 only: 0 = milestone M1 (hello shims, no C stage code), 1 = M2a staged bring-up through INIT (core/target/ps5/ps5_stage.c), 2 = M3: M2a plus stage 3 (BOOT + HALT).
-PS5_CORE_STAGES ?= 0
+# PS5 only: 1 = staged bring-up through INIT, 2 = release build through BOOT/HALT.
+PS5_CORE_STAGES ?= 2
 # PS5 only, host verification build ONLY (tests/ps5_blob_exec_host.py): -DPS5_HOST_TEST=1 accepts user-space pointers.  Never set for a console blob.
 PS5_EXTRA_CFLAGS ?=
 ifneq ($(filter $(LKL_TARGET),freebsd ps5),$(LKL_TARGET))
@@ -23,6 +23,7 @@ CORE_KERNEL_CACHE_GB ?= 12
 # Quartet kernel (docs/PS5_QUARTET_DESIGN.md): the 16 KiB-granule projection kernel.  Implied by LKL_TARGET=ps5.  CORE_QUARTET_SHIM=1 builds a TEST-ONLY FreeBSD-target
 # blob whose projector enforces the quartet invariant over the 4 KiB pmap (core/mm/mm_proj_quartet_shim.inc) so the FreeBSD VM tiers can run the quartet kernel.
 CORE_QUARTET_SHIM ?= 0
+CORE_MM_TRACE_OFF ?= 0             # 1: suppress the test-only shim's per-projection mmt log while measuring timing
 CORE_QUARTET ?= $(if $(or $(filter ps5,$(LKL_TARGET)),$(filter 1,$(CORE_QUARTET_SHIM))),1,0)
 # Opt-in PS5 guest THP (docs/PS5_PT_CAPACITY_DESIGN.md L1): the kernel gets config/lkl-ps5-thp.config AND the core defines LKL_PS5_MAP2M (2 MiB leaf capability); both or neither (pack.py enforces it). Default OFF.
 CORE_THP ?= 0
@@ -42,7 +43,7 @@ CORE_KCFLAGS = $(KCFLAGS)$(if $(and $(filter ps5,$(LKL_TARGET)),$(filter 1,$(COR
 LKL_CORE_TEST ?= 0
 # Keep debug symbols and assertions in test/diagnostic builds only.
 CORE_DEBUG_CFLAGS = $(if $(filter 1,$(LKL_CORE_TEST) $(CORE_DIAG)),-g,-g0 -DNDEBUG)
-CORE_CFLAGS = $(if $(filter 1,$(CORE_QUARTET_SHIM)),-DLKL_QUARTET_SHIM=1) -O2 $(CORE_DEBUG_CFLAGS) -std=gnu11 -ffreestanding -fno-builtin \
+CORE_CFLAGS = $(if $(filter 1,$(CORE_QUARTET_SHIM)),-DLKL_QUARTET_SHIM=1) $(if $(filter 1,$(CORE_MM_TRACE_OFF)),-DLKL_MM_TRACE_OFF=1) -O2 $(CORE_DEBUG_CFLAGS) -std=gnu11 -ffreestanding -fno-builtin \
 	-fno-tree-loop-distribute-patterns -fno-stack-protector -fvisibility=hidden \
 	-fPIC -mno-red-zone -mno-mmx -mno-sse -mno-sse2 -mno-avx \
 	-msoft-float -fno-asynchronous-unwind-tables -fno-unwind-tables \
@@ -89,8 +90,11 @@ CORE_SOURCES += core/net/net_xlate.c core/net/net_sock.c core/net/net_selftest.c
 CORE_SOURCES += core/frame/frame.c core/console/console.c
 CORE_SOURCES += core/bridge/bridge.c core/bridge/window.c
 ifeq ($(LKL_TARGET),ps5)
+ifeq ($(filter $(PS5_CORE_STAGES),1 2),)
+$(error PS5_CORE_STAGES must be 1 or 2; the firmware-independent blob cannot build the old stage-0 shim)
+endif
 CORE_CFLAGS += -DLKL_TARGET_PS5=1 -DPS5_CORE_STAGES=$(PS5_CORE_STAGES) -Icore/target/ps5 -Icore/entry $(PS5_EXTRA_CFLAGS)
-CORE_SOURCES += core/target/ps5/entry_ps5.S
+CORE_SOURCES += core/target/ps5/entry_ps5.S core/target/ps5/ps5_fw.c
 # user-memory projection (WP-M2/M3, Ps5Mem): mm_proj.c includes core/target/ps5/mm_proj_target.inc; these two are its pmap adapter and PTE editor
 CORE_SOURCES += core/target/ps5/ps5_mm_adapt.c core/target/ps5/mm_pte.c core/target/ps5/ps5_mm_selftest.c core/target/ps5/ps5_ram.c core/target/ps5/ps5_ptpool.c core/target/ps5/ps5_lease_stats.c core/target/ps5/ps5_ram_selftest.c core/target/ps5/ps5_cfi.c core/target/ps5/ps5_exit.c core/target/ps5/ps5_blkprobe.c core/target/ps5/ps5_sig_scratch.c core/target/ps5/ps5_proctest.c core/target/ps5/ps5_ad_wait.c core/target/ps5/ps5_ad_thread2.c core/target/ps5/ps5_ad_thread1.c core/target/ps5/ps5_ad_fpu.c core/target/ps5/ps5_ad_signal.c core/target/ps5/ps5_ad_fdnet.c core/target/ps5/ps5_ad_bridgenet.c core/target/ps5/ps5_ad_shmkq.c
 CORE_SOURCES += core/target/ps5/ps5_ad_shmmap.c
@@ -100,9 +104,7 @@ CORE_SOURCES += core/target/ps5/ps5_netprobe.c
 CORE_SOURCES += core/target/ps5/ps5_ft_stats.c
 CORE_SOURCES += core/target/ps5/ps5_mw_stats.c core/target/ps5/ps5_mem.c
 CORE_SOURCES += core/target/ps5/ps5_prof.c core/target/ps5/ps5_pri.c core/target/ps5/ps5_gtl.c core/target/ps5/ps5_ledger.c
-ifneq ($(filter 1 2,$(PS5_CORE_STAGES)),)
 CORE_SOURCES += core/target/ps5/ps5_stage.c core/target/ps5/ps5_tables.c core/target/ps5/ps5_adapt.c
-endif
 CORE_PS5_PACK = --ps5-container $(CORE_BUILD)/lkl-core-ps5.blob
 CORE_LDS = core/build/blob-ps5.lds
 endif

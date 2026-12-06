@@ -7,6 +7,7 @@
 #endif
 
 struct mm_struct;
+struct folio;
 #include <asm/ptrace.h>
 struct task_struct;
 

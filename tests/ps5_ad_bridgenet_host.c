@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "ps5_ad_bridgenet.h"
+#include "ps5_fw.h"
 #include "lkl_keep.h"
 #include "lkl_kimports.h"
 
@@ -19,6 +20,20 @@ static int ring_lines;
 int lkl_printf(const char *fmt, ...) { (void)fmt; ring_lines++; return 0; }
 
 static int checks, failures;
+static void bind_golden_table(const char *path)
+{
+    unsigned char *data;
+    long n;
+    FILE *file = fopen(path, "rb");
+    if (!file || fseek(file, 0, SEEK_END) != 0 || (n = ftell(file)) <= 0 || fseek(file, 0, SEEK_SET) != 0 ||
+        (data = malloc((size_t)n)) == NULL || fread(data, 1, (size_t)n, file) != (size_t)n ||
+        ps5_fw_bind(data, (ps5_u64)n) != 0) {
+        fprintf(stderr, "failed to bind golden firmware table: %s\n", path);
+        exit(2);
+    }
+    free(data);
+    fclose(file);
+}
 #define CHECK(c) do { checks++; if (!(c)) { failures++; printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
 
 static int viol;                         /* model contract violations */
@@ -368,21 +383,21 @@ static void test_bind_install(void)
 
     ps5_ad_bridgenet_bind(&b);
     ps5_ad_bridgenet_raw_get(&r);
-    CHECK((unsigned long long)(void *)r.fget == b.text + 0x749750ull);
-    CHECK((unsigned long long)(void *)r.fdrop_last == b.text + 0x746b00ull);
-    CHECK((unsigned long long)(void *)r.dofileread == b.text + 0x513a10ull);
-    CHECK((unsigned long long)(void *)r.dofilewrite == b.text + 0x514030ull);
-    CHECK((unsigned long long)(void *)r.socreate == b.text + 0x52e500ull);
-    CHECK((unsigned long long)(void *)r.soclose == b.text + 0x52f6f0ull);
-    CHECK((unsigned long long)(void *)r.soconnect2 == b.text + 0x52ffa0ull);
-    CHECK((unsigned long long)(void *)r.falloc == b.text + 0x7482b0ull);
-    CHECK((unsigned long long)(void *)r.fdclose == b.text + 0x749440ull);
-    CHECK((unsigned long long)(void *)r.finit == b.text + 0x749730ull);
-    CHECK((unsigned long long)(void *)r.unp_peercred == b.text + 0x98e3b0ull);
-    CHECK((unsigned long long)(void *)r.kern_ioctl == b.text + 0x514690ull);
-    CHECK((unsigned long long)(void *)r.kern_close == b.text + 0x7476a0ull);
-    CHECK((unsigned long long)(void *)r.m_get2 == b.text + 0x4683d0ull);
-    CHECK(r.socketops == b.text + 0x1a96688ull);
+    CHECK((unsigned long long)(void *)r.fget == ps5_fw_text(PS5_FW_KIMPORTS_FGET, &b));
+    CHECK((unsigned long long)(void *)r.fdrop_last == ps5_fw_text(PS5_FW_PS5_FUNC_BRIDGENET_FDROP_LAST, &b));
+    CHECK((unsigned long long)(void *)r.dofileread == ps5_fw_text(PS5_FW_PS5_FUNC_BRIDGENET_DOFILEREAD, &b));
+    CHECK((unsigned long long)(void *)r.dofilewrite == ps5_fw_text(PS5_FW_PS5_FUNC_BRIDGENET_DOFILEWRITE, &b));
+    CHECK((unsigned long long)(void *)r.socreate == ps5_fw_text(PS5_FW_PS5_FUNC_BRIDGENET_SOCREATE, &b));
+    CHECK((unsigned long long)(void *)r.soclose == ps5_fw_text(PS5_FW_PS5_FUNC_BRIDGENET_SOCLOSE, &b));
+    CHECK((unsigned long long)(void *)r.soconnect2 == ps5_fw_text(PS5_FW_PS5_FUNC_BRIDGENET_SOCONNECT2, &b));
+    CHECK((unsigned long long)(void *)r.falloc == ps5_fw_text(PS5_FW_PS5_FUNC_BRIDGENET_FALLOC, &b));
+    CHECK((unsigned long long)(void *)r.fdclose == ps5_fw_text(PS5_FW_PS5_FUNC_BRIDGENET_FDCLOSE, &b));
+    CHECK((unsigned long long)(void *)r.finit == ps5_fw_text(PS5_FW_PS5_FUNC_BRIDGENET_FINIT, &b));
+    CHECK((unsigned long long)(void *)r.unp_peercred == ps5_fw_text(PS5_FW_PS5_FUNC_BRIDGENET_UNP_PEERCRED, &b));
+    CHECK((unsigned long long)(void *)r.kern_ioctl == ps5_fw_text(PS5_FW_KIMPORTS_KERN_IOCTL, &b));
+    CHECK((unsigned long long)(void *)r.kern_close == ps5_fw_text(PS5_FW_KIMPORTS_KERN_CLOSE, &b));
+    CHECK((unsigned long long)(void *)r.m_get2 == ps5_fw_text(PS5_FW_PS5_FUNC_BRIDGENET_M_GET2, &b));
+    CHECK(r.socketops == ps5_fw_text(PS5_FW_PS5_DATA_BRIDGENET_SOCKETOPS, &b));
     memset(&imp, 0, sizeof(imp));
     ps5_ad_bridgenet_install(k);
     {
@@ -651,9 +666,10 @@ static void test_m_get2(void)
     CHECK(viol == 0);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
-    bind_mocks();
+    if (argc != 2) return 2;
+    bind_golden_table(argv[1]);
     test_bind_install();
     test_socketpair_ok();
     test_socketpair_failures();

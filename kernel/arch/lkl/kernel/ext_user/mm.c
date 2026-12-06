@@ -88,7 +88,6 @@ struct lkl_kernel_projector {
 struct lkl_ext_mm {
 	struct mutex projection_lock;
 #ifdef CONFIG_LKL_EXT_USER_QUARTET
-	struct lkl_quartet_serial quartet;
 	u64 projection_started, projection_wait;
 	pid_t projection_pid;
 	unsigned int projection_stage;

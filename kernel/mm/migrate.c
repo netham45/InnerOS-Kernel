@@ -46,6 +46,9 @@
 #include <linux/pagewalk.h>
 
 #include <asm/tlbflush.h>
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+#include <asm/lkl_quartet.h>
+#endif
 
 #include <trace/events/migrate.h>
 
@@ -613,8 +616,9 @@ int folio_migrate_mapping(struct address_space *mapping,
 {
 	int expected_count = folio_expected_refs(mapping, folio) + extra_count;
 
-	if (folio_ref_count(folio) != expected_count)
+	if (folio_ref_count(folio) != expected_count) {
 		return -EAGAIN;
+	}
 
 	return __folio_migrate_mapping(mapping, newfolio, folio, expected_count);
 }
@@ -761,8 +765,9 @@ static int __migrate_folio(struct address_space *mapping, struct folio *dst,
 	int rc, expected_count = folio_expected_refs(mapping, src);
 
 	/* Check whether src does not have extra refs before we do more work */
-	if (folio_ref_count(src) != expected_count)
+	if (folio_ref_count(src) != expected_count) {
 		return -EAGAIN;
+	}
 
 	rc = folio_mc_copy(dst, src);
 	if (unlikely(rc))
@@ -1211,6 +1216,14 @@ static int migrate_folio_unmap(new_folio_t get_new_folio,
 		migrate_folio_done(src, reason);
 		return MIGRATEPAGE_SUCCESS;
 	}
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+	/* The page cache owns this physical quartet slot until its group dies.
+	 * Moving one member would silently break every mapper's 16 KiB owner. */
+	if (PageLklQuartet(&src->page)) {
+		migrate_folio_undo_src(src, 0, NULL, false, ret);
+		return -EBUSY;
+	}
+#endif
 
 	dst = get_new_folio(src, private);
 	if (!dst)
@@ -1563,6 +1576,14 @@ static inline int try_split_folio(struct folio *folio, struct list_head *split_f
 				  enum migrate_mode mode)
 {
 	int rc;
+	/*
+	 * The retry of already split folios has no second split list. An
+	 * isolated folio cannot be split with a NULL list: its tails would be
+	 * treated as if the head were still on the LRU, and moving the head
+	 * to split_folios below would dereference NULL.
+	 */
+	if (!split_folios)
+		return -EOPNOTSUPP;
 
 	if (mode == MIGRATE_ASYNC) {
 		if (!folio_trylock(folio))

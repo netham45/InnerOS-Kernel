@@ -19,20 +19,6 @@ struct lkl_kimports;
 struct lkl_kq_event;
 
 /* Raw 10.60 entries (raw image offsets).  The proof of each is in docs/ps5_ad/shmkq.md. */
-#define PS5_SHMKQ_RAW_FTRUNCATE      0x514330ull   /* int (td, fd, off_t length): the syscall body 0x514480 jumps here with (td, [args], [args+8]) */
-#define PS5_SHMKQ_RAW_SHM_OPEN_BODY  0x818ea0ull   /* int (td, args *): args = {path, flags, mode} at +0/+8/+0x10; kern_shm_open is inlined into it; fd -> td+0x408 */
-#define PS5_SHMKQ_RAW_KQUEUE_BODY    0x3612b0ull   /* int (td, args *): args unused (kern_kqueue inlined); fd -> td+0x408 */
-#define PS5_SHMKQ_RAW_KQUEUE_REGISTER 0x3608f0ull  /* int (kq, struct kevent *kev, td, int waitok): kernel-memory kev */
-#define PS5_SHMKQ_RAW_KQUEUE_SCAN    0x363db0ull   /* int (kq, int maxevents, struct kevent_copyops *ops, const struct timespec *tsp, struct kevent *keva, td); count -> td+0x408 */
-#define PS5_SHMKQ_RAW_FGET           0x749750ull   /* int (td, fd, struct file **out, int mode) */
-#define PS5_SHMKQ_RAW_FDROP          0x749240ull   /* int (fp, td) */
-#define PS5_SHMKQ_RAW_CLOSE          0x7476a0ull   /* int (td, fd) */
-#define PS5_SHMKQ_RAW_MTX_LOCK       0x4eec40ull   /* void (lock word, opts, file, line) */
-#define PS5_SHMKQ_RAW_MTX_UNLOCK     0x4ef1d0ull   /* void (lock word, opts, file, line) */
-#define PS5_SHMKQ_RAW_WAKEUP         0xc02780ull   /* void (chan) */
-#define PS5_SHMKQ_THUNK_KEVENT_COPYOUT 0x2b7900ull /* CFI thunk of kevent_copyout (0x361e50), a member of the table below */
-#define PS5_SHMKQ_THUNK_TABLE        0x2b7670ull   /* first of the 0xa5 eight-byte CFI thunks the kqueue_scan flush may call */
-#define PS5_SHMKQ_THUNKS             0xa5u
 
 struct ps5_shmkq_raw {
     int (*ftruncate)(void *td, int fd, long long length);

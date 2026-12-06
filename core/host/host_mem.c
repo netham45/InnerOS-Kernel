@@ -54,7 +54,7 @@ static u32 ram_donated_v;                   /* the RAM is donated physical memor
 static u64 ram_kva;                         /* donated + DMAP view: the kernel address of RAM byte 0 (the DMAP address of the first donated frame); 0 otherwise */
 #define RAM_IN_RESV (LKL_TARGET_RAM_DONATION ? ram_in_resv : ram_size)
 static u64 ram_in_resv;                     /* bytes of RAM inside the KVA reservation: ram_size, or 0 when RAM is the DMAP */
-static u64 resv_raw;                        /* donated: the unaligned kva_alloc result (resv_base is its 2 MiB aligned base) */
+static u64 resv_raw;                        /* full kva_alloc range when RAM's mapped base must be aligned (donation or FreeBSD quartet shim) */
 static u32 ram_mapped, ram_failed;
 static unsigned long *map_bits;            /* 1 bit per page of the reservation: currently mapped */
 
@@ -392,7 +392,16 @@ ram_alloc(unsigned long size, int probe_headroom)
         }
         return 0;
     }
+#if defined(LKL_QUARTET_SHIM) && LKL_QUARTET_SHIM
+    /* mmap_pages_for_ptes() requires each 16 KiB physical offset to start
+     * at a 16 KiB boundary.  FreeBSD kva_alloc() only guarantees PAGE_SZ:
+     * if RAM byte zero is misaligned, an order-2 per-CPU page still appears
+     * misaligned relative to ARCH_PFN_OFFSET and faults on its vmalloc alias. */
+    resv_raw = HK(kva_alloc)(resv_size + BLOCK_SZ);
+    resv_base = (resv_raw + BLOCK_SZ - 1) & ~(BLOCK_SZ - 1);
+#else
     resv_base = HK(kva_alloc)(resv_size);
+#endif
     if (resv_base == 0) {
         diag_step = 4;
         diag_blocks_done = nblocks;
@@ -570,13 +579,16 @@ lkl_host_mem_release(void)
         ram_donated_v = 0;
         resv_raw = 0;
         ram_kva = 0;
-    } else if (resv_base != 0)
+    } else if (resv_raw != 0) {
+        HK(kva_free)(resv_raw, resv_size + BLOCK_SZ);
+    } else if (resv_base != 0) {
         HK(kva_free)(resv_base, resv_size);
+    }
     if (map_bits != NULL) {
         host_kfree(map_bits);
         map_bits = NULL;
     }
-    resv_base = resv_size = ram_size = 0;
+    resv_raw = resv_base = resv_size = ram_size = 0;
     ram_mapped = 0;
     ram_failed = 0;
 }

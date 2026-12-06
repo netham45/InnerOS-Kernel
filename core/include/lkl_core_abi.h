@@ -1076,6 +1076,7 @@ struct lkl_snap_irq_timer {
 #define LKL_SNAP_EXT_USER_V_FAULTSPLIT   0x100u /* fault_queue_* .. fault_handoff_* (the kernel's split of fault_wait_cycles; absent = zeros) */
 #define LKL_SNAP_EXT_USER_V_FAULTNATIVE  0x200u /* fault_native_* (native fault-entry aggregate stamps) */
 #define LKL_SNAP_EXT_USER_V_ENTRYDIAG    0x40u   /* entry_diag_* (the -EIO diagnostics of the entry path, counted instead of printed) */
+#define LKL_SNAP_EXT_USER_V_WINEPATCH    0x400u /* wine_patch_* (the stock-Wine transition patch, boot parameter lkl_wine_patch; docs/KERNEL_LKL_SEGMENT_ABI.md section 14) */
 struct lkl_snap_ext_user {
     lkl_u32 size, version, state;
     lkl_u32 valid;                  /* LKL_SNAP_EXT_USER_V_* */
@@ -1099,6 +1100,7 @@ struct lkl_snap_ext_user {
     lkl_u64 fault_queue_hist[24];                       /* fault_queue_cycles by significant bits of the per-fault value (bucket 23 = larger) */
     lkl_u64 fault_tail_cycles, fault_total_cycles;      /* the kernel fault function: after the lease release (resume) / entry -> return */
     lkl_u64 fault_native_calls, fault_native_pre_cycles, fault_native_ext_cycles, fault_native_post_cycles;   /* faults seen by the native hook: hook entry -> before the Linux call / the whole Linux call / after it -> before return to user mode */
+    lkl_u64 wine_patch_enabled, wine_patch_fs, wine_patch_cs, wine_patch_declined, wine_patch_failed, wine_tls_reserved;   /* lkl_wine_patch set / TEB DWORDs rewritten / code loads replaced / Wine-selector #GPs that matched no template or check / matched but not written / cleared TLS slots that kept their alias */
 };
 
 /* LKL_SNAP_CENSUS: every retained Linux guest task (runnable, sleeping, zombie) from the kernel's bounded census: state,

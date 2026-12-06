@@ -18,13 +18,17 @@
 
 #include "ps5_mm_adapt.h"
 
-#define PS5_PTE_V       (1ull << 0)
-#define PS5_PTE_RW      (1ull << 1)
-#define PS5_PTE_U       (1ull << 2)
-#define PS5_PTE_PS      (1ull << 7)
-#define PS5_PTE_NX      (1ull << 63)
-#define PS5_PTE_FRAME   0x000ffffffffff000ull
-#define PS5_PTE_SEEN    0x0050000000000001ull    /* the "entry present" mask Sony's walkers test (V | b52 | b54) */
+extern ps5_u64 ps5_pte_v, ps5_pte_rw, ps5_pte_u, ps5_pte_ps;
+extern ps5_u64 ps5_pte_nx, ps5_pte_frame, ps5_pte_seen;
+extern ps5_u64 ps5_leaf_2m_frame;
+#define PS5_PTE_V ps5_pte_v
+#define PS5_PTE_RW ps5_pte_rw
+#define PS5_PTE_U ps5_pte_u
+#define PS5_PTE_PS ps5_pte_ps
+#define PS5_PTE_NX ps5_pte_nx
+#define PS5_PTE_FRAME ps5_pte_frame
+#define PS5_PTE_SEEN ps5_pte_seen
+void ps5_pte_fw_bind(void);
 
 #define PS5_ACC_R 1u
 #define PS5_ACC_W 2u
@@ -39,6 +43,11 @@ volatile ps5_u64 *ps5_pte_locate(void *pmap, ps5_u64 va);
 
 /* Snapshot of the group under the pmap lock: pte[4] and the per-slot accessible mask (bit i = slot i grants user access).  0, or -ENOENT. */
 int ps5_pte_read(void *pmap, ps5_u64 va, ps5_u64 pte[4], unsigned *accessible);
+/* Replace all four frames and accesses in an already accounted 16 KiB
+ * scaffold. The first edit may follow a prot=0 pmap_enter whose PTE0 is
+ * invalid; all four PTEs become valid (holes remain supervisor-only). */
+int ps5_pte_set_frames(void *pmap, ps5_u64 va, const ps5_u64 pa[4],
+                       const unsigned char want[4]);
 
 /* Set slot i of the group to want[i] for every i in slot_mask.  Returns the number of PTEs changed (>= 0) or -ENOENT/-EINVAL; *accessible (optional) = the accessible
  * mask after the edit (0 means the group holds no accessible slot: the caller may remove it). */

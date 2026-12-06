@@ -221,6 +221,9 @@ enum lkl_ext_user_projection_kind {
 #ifdef CONFIG_LKL_EXT_USER_THP
 	LKL_EXT_USER_PROJECT_MAP2M = 5,	/* core/mm/lkl_mm.h: LKL_MM_PROJECT_MAP2M */
 #endif
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+	LKL_EXT_USER_PROJECT_MAP_SLOTS = 6, /* independent 4 KiB PTEs in one native granule */
+#endif
 };
 
 /* physical_offset is meaningful for MAP and MAP2M: byte offset into LKL
@@ -235,6 +238,15 @@ struct lkl_ext_user_projection {
 	u64 physical_offset;
 	u64 mm_id;
 };
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+/* MAP_SLOTS passes the four physical byte offsets after the ordinary header.
+ * A hole uses U64_MAX; the header's reserved nibbles retain per-slot access.
+ * This is one checked native operation, not four separately visible MAPs. */
+struct lkl_ext_user_projection_slots {
+	struct lkl_ext_user_projection op;
+	u64 offsets[4];
+};
+#endif
 
 /* Diagnostic PTE source: a ghost has a projected frame but no Linux PTE. */
 #define LKL_EXT_USER_PAGE_SOURCE_GHOST 0

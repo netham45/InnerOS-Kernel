@@ -33,9 +33,6 @@ struct thread_info {
 	unsigned long flags;
 	unsigned long syscall_work;
 	int preempt_count;
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	struct lkl_quartet_trace *quartet_trace;
-#endif
 #ifdef CONFIG_LKL_SMP
 	unsigned int cpu;
 	/* PREEMPT_NONE does not count held raw spinlocks. */

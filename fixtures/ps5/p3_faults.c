@@ -261,7 +261,7 @@ static const char *sig_name(long s)
 	return "SIG?";
 }
 
-/* The quartet kernel's SIGBUS cause counters (/proc/lkl_quartet: sigbus_erange/eopnotsupp/enomem/eio/vm_fault, last addr/cause, recoloured, shared_mixed, cache_alloc_fallback): one
+/* The quartet kernel's SIGBUS cause counters (/proc/lkl_quartet: sigbus_erange/eopnotsupp/enomem/eio/vm_fault, last addr/cause, shared_mixed, cache_alloc_fallback): one
  * `P3F: quartet <line>` per line, so a SIGBUS loop on the console names its cause.  Missing file (a non-quartet kernel, /proc not mounted) = one `P3F: quartet unavailable(errno)` line. */
 static void dump_quartet(void)
 {

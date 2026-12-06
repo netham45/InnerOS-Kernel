@@ -71,9 +71,9 @@ M = [
     ("vec_dispatch.c", "int80 not dispatched", "    if (TF64(tf, tf_cs) != VK->k_UCODESEL || vec_entry_is_int80(tf))\n        return vec_int80(td, kt, tf);", ""),
     ("vec_dispatch.c", "int80 number not masked to eax", "    u64 nr = TF64(tf, tf_rax) & 0xffffffffull;", "    u64 nr = TF64(tf, tf_rax);"),
     ("vec_dispatch.c", "int80 ABI tag missing", "    u64 priv = LKL_NR_IA32_TAG | nr;", "    u64 priv = nr;"),
-    ("vec_dispatch.c", "int80 served not counted", "    VEC_STAT(int80_served);\n", ""),
+    ("vec_dispatch.c", "int80 served not counted", "    if (!gate)\n        VEC_STAT(int80_served);\n", ""),
     ("vec_dispatch.c", "int80 image rax not the private number", "    c.regs.rax = priv;                          /*", "    /*"),
-    ("vec_dispatch.c", "int80 orig_rax", "lkl_vec_regs_from_tf(tf, TD_PCB(td), priv, &c.regs);\n    c.regs.rax = priv;", "lkl_vec_regs_from_tf(tf, TD_PCB(td), 0, &c.regs);\n    c.regs.rax = priv;"),
+    ("vec_dispatch.c", "int80 orig_rax", "lkl_vec_regs_from_tf(tf, TD_PCB(td), priv, &c.regs);", "lkl_vec_regs_from_tf(tf, TD_PCB(td), 0, &c.regs);"),
     ("vec_dispatch.c", "private numbers reachable by syscall", "    if (__builtin_expect(c.regs.rax >= LKL_NR_PRIVATE_BASE, 0))", "    if (0)"),
     ("vec_dispatch.c", "private base off by one", "c.regs.rax >= LKL_NR_PRIVATE_BASE, 0))", "c.regs.rax > LKL_NR_PRIVATE_BASE, 0))"),
     # ---- vec_syscall.c

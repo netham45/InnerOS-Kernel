@@ -109,6 +109,9 @@ int lkl_acct_snapshot_json(FILE *out, const struct lkl_ctl_snapshot_args *a)
         SNAP_FIELD(s, ldt_entries); SNAP_FIELD(s, ldt_tls_capacity); SNAP_FIELD(s, ldt_tls_exhausted); SNAP_FIELD(s, ldt_tls_exhausted_tgid); SNAP_FIELD(s, ldt_tls_exhausted_live); SNAP_FIELD(s, ldt_sync_errors);
         SNAP_FIELD(s, fault_log_recorded); SNAP_FIELD(s, fault_log_drops); SNAP_FIELD(s, fault_log_suppressed);
 #endif
+#ifdef LKL_SNAP_EXT_USER_V_WINEPATCH    /* older frozen bundles have no stock-Wine patch counters */
+        SNAP_FIELD(s, wine_patch_enabled); SNAP_FIELD(s, wine_patch_fs); SNAP_FIELD(s, wine_patch_cs); SNAP_FIELD(s, wine_patch_declined); SNAP_FIELD(s, wine_patch_failed); SNAP_FIELD(s, wine_tls_reserved);
+#endif
 #ifdef LKL_SNAP_EXT_USER_V_ENTRYDIAG    /* older frozen bundles have no entry-diag counters */
         fputs(",\"entry_diag_count\":[", out);
         for (i = 0; i < 4; i++) fprintf(out, "%s%llu", i ? "," : "", (unsigned long long)s->entry_diag_count[i]);

@@ -1,6 +1,7 @@
 /*
- * ps5_tables.h - building struct lkl_kimports / struct lkl_kabi inside the blob from the loader-provided bases.
- * Pure over (bases): no kernel call, no kernel read.  Host-tested (tests/ps5_shim_host.c).
+ * ps5_tables.h - build lkl_kimports / lkl_kabi from the validated,
+ * already-bound firmware table and the loader's kernel text base.
+ * No kernel call; optional stathz and i386 probes read kernel data.
  */
 #ifndef PS5_TABLES_H
 #define PS5_TABLES_H

@@ -31,15 +31,12 @@ KERNEL = Path.home() / 'ps5_kernel/kernel_1060.bin'
 
 # (name, which file, old text, new text): each `old` must occur exactly once.
 MUTANTS = [
-    ('alloc raw offset', 'h', '#define PS5_LDT_RAW_ALLOC       0x4b9390ull', '#define PS5_LDT_RAW_ALLOC       0x4b9391ull'),
-    ('store raw offset', 'h', '#define PS5_LDT_RAW_STORE       0x4b9620ull', '#define PS5_LDT_RAW_STORE       0x4b9628ull'),
-    ('dt_lock offset', 'h', '#define PS5_LDT_RAW_DT_LOCK     0x3a1c2f0ull', '#define PS5_LDT_RAW_DT_LOCK     0x3a1c2f8ull'),
-    ('max_ldt offset', 'h', '#define PS5_LDT_RAW_MAX_LDT     0x1aa2018ull', '#define PS5_LDT_RAW_MAX_LDT     0x1aa201cull'),
-    ('mutex swap', 'c', 'raw.mtx_lock = (void (*)(void *, int, const char *, int))(b->text + PS5_LDT_RAW_MTX_LOCK);', 'raw.mtx_lock = (void (*)(void *, int, const char *, int))(b->text + PS5_LDT_RAW_MTX_UNLOCK);'),
-    ('td->proc offset', 'h', '#define PS5_LDT_TD_PROC         0x8u', '#define PS5_LDT_TD_PROC         0x10u'),
-    ('pcb flag value', 'h', '#define PS5_LDT_PCBF_FULL_IRET  1u', '#define PS5_LDT_PCBF_FULL_IRET  2u'),
-    ('pcb flags offset', 'h', '#define PS5_LDT_PCB_FLAGS       0x100u', '#define PS5_LDT_PCB_FLAGS       0x104u'),
-    ('no FULL_IRET', 'c', '    __atomic_fetch_or((ps5_u32 *)((char *)pcb + PS5_LDT_PCB_FLAGS), PS5_LDT_PCBF_FULL_IRET, __ATOMIC_SEQ_CST);', '    (void)pcb;'),
+    ('alloc ID swap', 'c', 'ps5_fw_text(PS5_FW_PS5_FUNC_LDT_ALLOC, b)', 'ps5_fw_text(PS5_FW_PS5_FUNC_LDT_STORE, b)'),
+    ('store ID swap', 'c', 'ps5_fw_text(PS5_FW_PS5_FUNC_LDT_STORE, b)', 'ps5_fw_text(PS5_FW_PS5_FUNC_LDT_ALLOC, b)'),
+    ('dt_lock ID swap', 'c', 'ps5_fw_text(PS5_FW_PS5_DATA_LDT_DT_LOCK, b)', 'ps5_fw_text(PS5_FW_PS5_DATA_LDT_MAX_LDT, b)'),
+    ('max_ldt ID swap', 'c', 'ps5_fw_text(PS5_FW_PS5_DATA_LDT_MAX_LDT, b)', 'ps5_fw_text(PS5_FW_PS5_DATA_LDT_DT_LOCK, b)'),
+    ('mutex swap', 'c', 'ps5_fw_text(PS5_FW_KIMPORTS_MTX_LOCK_FLAGS_, b)', 'ps5_fw_text(PS5_FW_KIMPORTS_MTX_UNLOCK_FLAGS_, b)'),
+    ('no FULL_IRET', 'c', '    __atomic_fetch_or((ps5_u32 *)((char *)pcb + ps5_fw(PS5_FW_KABI_OFFSET_PCB_PCB_FLAGS)),', '    __atomic_fetch_or((ps5_u32 *)((char *)pcb + ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PROC)),'),
     ('no range check on start', 'c', 'start >= max || num > max - start', 'num > max - start'),
     ('no range check on num', 'c', '|| num > max - start', '|| 0'),
     ('empty range accepted', 'c', 'descs == 0 || num == 0 ||', 'descs == 0 ||'),
@@ -62,9 +59,9 @@ MUTANTS = [
     ('chunk copy from the wrong index', 'c', 'chunk[k] = descs[i + k];', 'chunk[k] = descs[k];'),
     ('store error ignored', 'c', '        if (err != 0)\n            break;', '        err = 0;'),
     ('unlock missing', 'c', '    raw.mtx_unlock(raw.dt_lock, 0, 0, 0);\n    return err;', '    return err;'),
-    ('install ignores the alloc prologue', 'c', 'if (prologue_ok((const void *)raw.alloc, alloc_pro) &&', 'if (1 &&'),
-    ('install ignores the store prologue', 'c', '&& prologue_ok((const void *)raw.store, store_pro))', '&& 1)'),
-    ('prologue check one byte short', 'c', 'for (i = 0; i < PS5_LDT_PROLOGUE_LEN; i++)', 'for (i = 0; i + 1 < PS5_LDT_PROLOGUE_LEN; i++)'),
+    ('install ignores the alloc prologue', 'c', 'prologue_ok((const void *)raw.alloc, PS5_FW_PS5_BYTES_LDT_ALLOC_PROLOGUE_BYTES)', '1'),
+    ('install ignores the store prologue', 'c', 'prologue_ok((const void *)raw.store, PS5_FW_PS5_BYTES_LDT_STORE_PROLOGUE_BYTES)', '1'),
+    ('prologue check one byte short', 'c', 'for (i = 0; i < len; i++)', 'for (i = 0; i + 1 < len; i++)'),
     ('EACCES value', 'h', '#define PS5_LDT_EACCES          13', '#define PS5_LDT_EACCES          1'),
     ('EINVAL value', 'h', '#define PS5_LDT_EINVAL          22', '#define PS5_LDT_EINVAL          21'),
 ]
@@ -92,11 +89,13 @@ DATA = [(0x1aa2018, bytes.fromhex('00040000')), (0x3a1c2f0, bytes.fromhex('04000
 def build_run(srcdir, tmp, tag, verify=True):
     """verify=True: the test-only prologue gate (-DPS5_LDT_VERIFY_PROLOGUE=1); False: no define = exactly what the blob build compiles (install unconditional, Sony text never read)."""
     exe = tmp / tag
-    cmd = [CC, *FLAGS, *(['-DPS5_LDT_VERIFY_PROLOGUE=1'] if verify else []), '-I' + str(srcdir), str(srcdir / 'ps5_ad_ldt.c'), str(TEST), '-o', str(exe)]
+    cmd = [CC, *FLAGS, *(['-DPS5_LDT_VERIFY_PROLOGUE=1'] if verify else []), '-I' + str(srcdir),
+           str(srcdir / 'ps5_ad_ldt.c'), str(ROOT / 'core/target/ps5/ps5_fw.c'), str(TEST), '-o', str(exe)]
     build = subprocess.run(cmd, capture_output=True, text=True)
     if build.returncode:
         return 'build', build.stderr
-    run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
+    run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60,
+                         env={**os.environ, 'PS5_FW_GOLDEN_TABLE': str(tmp / 'golden.bin')})
     return ('pass' if run.returncode == 0 else 'fail'), run.stdout + run.stderr
 
 
@@ -129,6 +128,8 @@ def main():
     mutate = '--no-mutation' not in sys.argv
     tmp = Path(tempfile.mkdtemp(prefix='ps5adldt-'))
     try:
+        subprocess.run([sys.executable, str(ROOT / 'tools/ps5-fw-table-gen.py'), '--check',
+                        '--golden-table', str(tmp / 'golden.bin')], check=True)
         state, out = build_run(SRC.parent, tmp, 'real')
         print('real adapter:', state)
         print(out.strip())
@@ -144,15 +145,15 @@ def main():
             print('blob flags: build FAILED\n' + b.stderr)
             return 1
         und = subprocess.run(['nm', '-u', str(tmp / 'blob.o')], capture_output=True, text=True).stdout.split()
-        und = [s for s in und if s not in ('U',)]
+        und = [s for s in und if s not in ('U', 'ps5_fw_text', 'ps5_fw', 'ps5_fw_bytes')]
         print('blob flags: undefined symbols:', und or 'none')
         if und:
             return 1
         doc = DOC.read_text()
         hdr = HDR.read_text()
         for off in ('0x4b9390', '0x4b9620', '0x3a1c2f0', '0x1aa2018'):
-            if off not in doc or off not in hdr:
-                print(f'doc: {off} missing from the header or docs/ps5_ad/ldt.md')
+            if off not in doc:
+                print(f'doc: {off} missing from docs/ps5_ad/ldt.md')
                 return 1
         print('doc: raw offsets present')
         if KERNEL.exists():

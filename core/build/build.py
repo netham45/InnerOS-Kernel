@@ -34,11 +34,13 @@ def main():
     p.add_argument('--kcflags', default=os.environ.get('KCFLAGS', ''))
     p.add_argument('--version', default='')
     p.add_argument('--lkl-target', choices=('freebsd', 'ps5'), default='freebsd', help='make LKL_TARGET (core/include/lkl_target.h)')
-    p.add_argument('--ps5-stages', choices=('0', '1', '2'), default='0', help='PS5 only: 0 = M1 hello shims, 1 = M2a (through INIT), 2 = M3 (adds BOOT+HALT)')
+    p.add_argument('--ps5-stages', choices=('1', '2'), default='2', help='PS5 only: 1 = through INIT, 2 = release build through BOOT/HALT')
     p.add_argument('--ps5-extra-cflags', default='', help='PS5 host verification builds only (make PS5_EXTRA_CFLAGS)')
     p.add_argument('--containers', action='store_true', help='container kernel config (make CORE_CONTAINERS=1)')
     p.add_argument('--quartet', choices=('0', '1'), default='0', help='quartet kernel (make CORE_QUARTET; implied by --lkl-target ps5)')
     p.add_argument('--quartet-shim', choices=('0', '1'), default='0', help='TEST-ONLY FreeBSD-target blob with the quartet-invariant shim projector (make CORE_QUARTET_SHIM)')
+    p.add_argument('--mm-trace-off', choices=('0', '1'), default='0',
+                   help='suppress verbose FreeBSD quartet-shim projection traces for timing runs')
     p.add_argument('--thp', choices=('0', '1'), default='0', help='opt-in PS5 guest THP: kernel fragment config/lkl-ps5-thp.config + core -DLKL_PS5_MAP2M (make CORE_THP; default 0)')
     p.add_argument('--smp', choices=('0', '1'), default='0', help='SMP kernel and core (make CORE_SMP=1)')
     p.add_argument('--diag', choices=('0', '1'), default='0', help='PS5 hung-task diagnostics (make CORE_DIAG=1)')
@@ -70,7 +72,9 @@ def main():
                'CORE_VERSION=' + args.version, 'CORE_KERNEL_CACHE=' + str(cache),
                'CORE_KERNEL_CACHE_GB=' + args.cache_gb,
                'CORE_CONTAINERS=' + ('1' if args.containers else '0'),
-               'CORE_QUARTET=' + args.quartet, 'CORE_QUARTET_SHIM=' + args.quartet_shim, 'CORE_THP=' + args.thp,
+               'CORE_QUARTET=' + args.quartet, 'CORE_QUARTET_SHIM=' + args.quartet_shim,
+               'CORE_THP=' + args.thp,
+               'CORE_MM_TRACE_OFF=' + args.mm_trace_off,
                'CORE_SMP=' + args.smp, 'CORE_DIAG=' + args.diag,
                'LKL_TARGET=' + args.lkl_target, 'PS5_CORE_STAGES=' + args.ps5_stages,
                'PS5_EXTRA_CFLAGS=' + args.ps5_extra_cflags]

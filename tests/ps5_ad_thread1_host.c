@@ -15,6 +15,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include "ps5_ad_thread1.h"
+#include "ps5_fw.h"
+#include "ps5_fw_golden.h"
+#define PS5_TH1_TD_PROC ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PROC)
+#define PS5_TH1_TD_PFLAGS ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PFLAGS)
+#define PS5_TH1_TDP_KTHREAD ps5_fw(PS5_FW_PS5_CONST_TH1_TDP_KTHREAD)
+#define PS5_TH1_PROC_NUMTHREADS ps5_fw(PS5_FW_PS5_OFF_TH1_PROC_NUMTHREADS)
+#define PS5_TH1_PROC_UIDCHARGE ps5_fw(PS5_FW_PS5_OFF_TH1_PROC_UIDCHARGE)
+#define PS5_TH1_PROC_INFO ps5_fw(PS5_FW_PS5_OFF_TH1_PROC_INFO)
+#define PS5_TH1_INFO_TYPE ps5_fw(PS5_FW_PS5_OFF_PROC_INFO_TYPE)
+#define PS5_TH1_INFO_TYPE_SPECIAL ps5_fw(PS5_FW_PS5_CONST_TH1_INFO_TYPE_SPECIAL)
+#define PS5_TH1_EPROCLIM ((int)ps5_fw(PS5_FW_PS5_CONST_TH1_EPROCLIM))
 #include "lkl_keep.h"
 
 static int checks, failures, printed;
@@ -27,7 +38,7 @@ void *ps5_host_curthread;
 #define TD_BYTES   0x800
 #define PROC_BYTES 0xc00
 #define NTD        12
-#define STALE_PFLAGS 0x200000u              /* a recycled zone item last used by a kernel thread: thread_ctor (0xb88330) never clears td_pflags */
+#define STALE_PFLAGS PS5_TH1_TDP_KTHREAD
 static unsigned char tds[NTD][TD_BYTES] __attribute__((aligned(16)));
 static unsigned char procs[4][PROC_BYTES] __attribute__((aligned(16)));
 static unsigned char td_locks[4][0x20] __attribute__((aligned(16)));   /* struct mtx, lock word at +0x18 */
@@ -189,8 +200,8 @@ static void setup(void)
     U32(PB, PS5_TH1_PROC_UIDCHARGE) = 0xffffffffu;
     U32(PC, PS5_TH1_PROC_UIDCHARGE) = 1001;
     U32(PD, PS5_TH1_PROC_UIDCHARGE) = 0xffffffffu;
-    U32(info_special, 0x60) = 0x2000100u; PTR(PD, 0x578) = info_special;
-    U32(info_plain, 0x60) = 0x1234u; PTR(PB, 0x578) = info_plain;          /* an info object of another type: the ordinary path */
+    U32(info_special, PS5_TH1_INFO_TYPE) = PS5_TH1_INFO_TYPE_SPECIAL; PTR(PD, PS5_TH1_PROC_INFO) = info_special;
+    U32(info_plain, PS5_TH1_INFO_TYPE) = 0x1234u; PTR(PB, PS5_TH1_PROC_INFO) = info_plain;
     I32(PA, PS5_TH1_PROC_NUMTHREADS) = 1;
     PTR(CURTD, PS5_TH1_TD_PROC) = PA;
     PTR(CURTD, 0x140) = the_cred; PTR(CURTD, 0x148) = the_limit; U32(CURTD, 0x418) = 77;
@@ -208,13 +219,18 @@ int main(void)
     struct lkl_kimports imp;
     void *td = NULL, *t2 = NULL;
     int r, before_print;
+    if (ps5_fw_bind_golden() != 0) return 2;
 
     /* ---- the proven constants, independent of the header's macros (a drifted macro would be followed by this model) ---- */
     CHECK(PS5_TH1_TD_PROC == 0x8 && PS5_TH1_TD_PFLAGS == 0xec && PS5_TH1_TDP_KTHREAD == 0x200000u);
     CHECK(PS5_TH1_PROC_NUMTHREADS == 0xb40 && PS5_TH1_PROC_UIDCHARGE == 0x5c4 && PS5_TH1_EPROCLIM == 67);
-    CHECK(PS5_TH1_RAW_THREAD_ALLOC == 0xb88bb0ull && PS5_TH1_RAW_THREAD_ALLOC_CHARGED == 0xb88c20ull && PS5_TH1_RAW_THREAD_FREE == 0xb88b10ull);
-    CHECK(PS5_TH1_RAW_THREAD_LINK == 0xb881d0ull && PS5_TH1_RAW_THREAD_COW_GET == 0xb88d50ull && PS5_TH1_RAW_THREAD_LOCK == 0x4efaf0ull);
-    CHECK(PS5_TH1_RAW_MAX_THREADS == 0x1a9e1b8ull);
+    CHECK(ps5_fw(PS5_FW_KIMPORTS_THREAD_ALLOC) == 0xb88bb0ull &&
+          ps5_fw(PS5_FW_KIMPORTS_KERN_THR_ALLOC) == 0xb88c20ull &&
+          ps5_fw(PS5_FW_KIMPORTS_THREAD_FREE) == 0xb88b10ull);
+    CHECK(ps5_fw(PS5_FW_KIMPORTS_THREAD_LINK) == 0xb881d0ull &&
+          ps5_fw(PS5_FW_KIMPORTS_THREAD_COW_GET) == 0xb88d50ull &&
+          ps5_fw(PS5_FW_KIMPORTS_THREAD_LOCK_FLAGS_) == 0x4efaf0ull);
+    CHECK(ps5_fw(PS5_FW_PS5_DATA_TH1_MAX_THREADS) == 0x1a9e1b8ull);
     CHECK(PS5_TH1_PROC_INFO == 0x578 && PS5_TH1_INFO_TYPE == 0x60 && PS5_TH1_INFO_TYPE_SPECIAL == 0x2000100u);
     {   /* bind: every entry is text base + raw offset; the data word is the same base (KNOWN_FACTS 55: data == text) */
         struct ps5_bases b = { 0xffffffff82200000ull, 0xffffffff82200000ull };
@@ -222,10 +238,13 @@ int main(void)
 
         ps5_ad_thread1_bind(&b);
         g = ps5_ad_thread1_raw_get();
-        CHECK((ps5_u64)g->thread_alloc == b.text + 0xb88bb0ull && (ps5_u64)g->thread_alloc_charged == b.text + 0xb88c20ull);
-        CHECK((ps5_u64)g->thread_free == b.text + 0xb88b10ull && (ps5_u64)g->thread_link == b.text + 0xb881d0ull);
-        CHECK((ps5_u64)g->thread_cow_get == b.text + 0xb88d50ull && (ps5_u64)g->thread_lock_flags == b.text + 0x4efaf0ull);
-        CHECK((ps5_u64)g->max_threads_per_proc == b.data + 0x1a9e1b8ull);
+        CHECK((ps5_u64)g->thread_alloc == ps5_fw_text(PS5_FW_KIMPORTS_THREAD_ALLOC, &b) &&
+              (ps5_u64)g->thread_alloc_charged == ps5_fw_text(PS5_FW_KIMPORTS_KERN_THR_ALLOC, &b));
+        CHECK((ps5_u64)g->thread_free == ps5_fw_text(PS5_FW_KIMPORTS_THREAD_FREE, &b) &&
+              (ps5_u64)g->thread_link == ps5_fw_text(PS5_FW_KIMPORTS_THREAD_LINK, &b));
+        CHECK((ps5_u64)g->thread_cow_get == ps5_fw_text(PS5_FW_KIMPORTS_THREAD_COW_GET, &b) &&
+              (ps5_u64)g->thread_lock_flags == ps5_fw_text(PS5_FW_KIMPORTS_THREAD_LOCK_FLAGS_, &b));
+        CHECK((ps5_u64)g->max_threads_per_proc == ps5_fw_text(PS5_FW_PS5_DATA_TH1_MAX_THREADS, &b));
     }
     bind();
 

@@ -2,6 +2,23 @@
  * mm_pte.c - see mm_pte.h.  Position independent, no libc; every kernel call goes through ps5_mm_raw_get().
  */
 #include "mm_pte.h"
+#include "ps5_fw.h"
+
+ps5_u64 ps5_pte_v, ps5_pte_rw, ps5_pte_u, ps5_pte_ps;
+ps5_u64 ps5_pte_nx, ps5_pte_frame, ps5_pte_seen;
+ps5_u64 ps5_leaf_2m_frame;
+
+void ps5_pte_fw_bind(void)
+{
+    ps5_pte_v = ps5_fw(PS5_FW_PS5_CONST_PTE_V);
+    ps5_pte_rw = ps5_fw(PS5_FW_PS5_CONST_PTE_RW);
+    ps5_pte_u = ps5_fw(PS5_FW_PS5_CONST_PTE_U);
+    ps5_pte_ps = ps5_fw(PS5_FW_PS5_CONST_PTE_PS);
+    ps5_pte_nx = ps5_fw(PS5_FW_PS5_CONST_PTE_NX);
+    ps5_pte_frame = ps5_fw(PS5_FW_PS5_CONST_PTE_FRAME);
+    ps5_pte_seen = ps5_fw(PS5_FW_PS5_CONST_PTE_SEEN);
+    ps5_leaf_2m_frame = ps5_fw(PS5_FW_PS5_CONST_LEAF_2M_FRAME);
+}
 
 #define E_NOENT 2
 #define E_INVAL 22
@@ -112,6 +129,53 @@ int ps5_pte_read(void *pmap, ps5_u64 va, ps5_u64 pte[4], unsigned *accessible)
     unlock(pmap);
     return err;
 }
+int ps5_pte_set_frames(void *pmap, ps5_u64 va, const ps5_u64 pa[4],
+                       const unsigned char want[4])
+{
+    const struct ps5_mm_raw *r = ps5_mm_raw_get();
+    volatile ps5_u64 *g;
+    unsigned i, changed = 0;
+
+    if (!pmap || !pa || !want || (va & (PS5_GROUP_BYTES - 1)))
+        return -E_INVAL;
+    for (i = 0; i < 4; i++)
+        if ((pa[i] & (PS5_SLOT_BYTES - 1)) ||
+            (pa[i] & ~PS5_PTE_FRAME) ||
+            (want[i] & ~7u) || (want[i] && !(want[i] & PS5_ACC_R)))
+            return -E_INVAL;
+    lock(pmap);
+    g = ps5_pte_locate(pmap, va);
+    if (!g) {
+        unlock(pmap);
+        return -E_NOENT;
+    }
+    for (i = 0; i < 4; i++) {
+        ps5_u64 old = __atomic_load_n((volatile pte_t_ *)&g[i],
+                                     __ATOMIC_RELAXED);
+        ps5_u64 n;
+
+        for (;;) {
+            n = ps5_pte_with_access((old & ~PS5_PTE_FRAME) | pa[i],
+                                    want[i]);
+            if (n == old)
+                break;
+            if (__atomic_compare_exchange_n((volatile pte_t_ *)&g[i],
+                                            &old, n, 0,
+                                            __ATOMIC_SEQ_CST,
+                                            __ATOMIC_RELAXED)) {
+                changed++;
+                break;
+            }
+        }
+    }
+    if (changed) {
+        r->invalidate_page(pmap, va);
+        ps5_mm_stat_edit(changed, 1);
+    }
+    unlock(pmap);
+    return (int)changed;
+}
+
 
 /* mode 0: access = want[i]; mode 1: access = old & want[0] */
 static int edit(void *pmap, ps5_u64 va, unsigned slot_mask, const unsigned char want[4], unsigned allowed, int mode, unsigned *accessible)

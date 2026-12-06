@@ -157,12 +157,6 @@ bool lkl_ext_user_mm_managed(struct mm_struct *mm)
 {
 	return mm && mm != &init_mm && mm->context.ext_user;
 }
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-struct lkl_quartet_serial *lkl_ext_user_quartet_serial(struct mm_struct *mm)
-{
-	return &mm->context.ext_user->quartet;
-}
-#endif
 
 #ifdef CONFIG_LKL_SMP
 static bool lkl_kernel_mm_has_projector(struct mm_struct *mm, bool live)
@@ -656,10 +650,6 @@ int lkl_ext_user_mm_init(struct task_struct *task, struct mm_struct *mm)
 	spin_lock_init(&context->pending_lock);
 	__atomic_store_n(&context->revoke_seq, 1, __ATOMIC_SEQ_CST);
 	init_waitqueue_head(&context->invalidate_wait);
-#endif
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	spin_lock_init(&context->quartet.lock);
-	INIT_LIST_HEAD(&context->quartet.claims);
 #endif
 	INIT_LIST_HEAD(&context->projectors);
 	atomic64_set(&context->uaccess_generation, 1);

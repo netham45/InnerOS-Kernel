@@ -23,12 +23,12 @@ static inline unsigned long lkl_quartet_place_pgoff(bool have_file, bool regular
 }
 
 /*
- * The VA a placement has to reserve so that no other mapping can share a granule with it.  A granule that mixes a hostshm window page (a FreeBSD
- * shared-memory object; never copied or migrated) with RAM pages of another mapping cannot be one native owner: the projection lookup answers -ERANGE and
- * the access dies with SIGBUS (g24 m3be/m3bf: Qt/KWin wl_shm pools, a 4 KiB..12 KiB tail or head left free next to the pool was filled by the next small
- * anonymous mmap).  So every placement of a managed mm takes whole granules: the mapping starts at slot `colour` (pgoff & (slots - 1)) of its first granule
- * and the head slots before it and the tail slots after its end stay unmapped AND unusable, because every other placement is also whole-granule.  `colour`
- * is the slot index (0..slots-1) of the first page; the result is the length of the gap to ask the allocator for (a gap start is granule-aligned).
+ * The gap the preferred quartet-coloured placement asks the allocator for.
+ * Reserving head and tail keeps unrelated mappings out of one native granule,
+ * so ordinary accesses take the contiguous-owner fast path. Linux still
+ * permits fixed shared mappings at arbitrary page-aligned addresses: if two
+ * mappings occupy one granule, MAP_SLOTS projects their actual frames without
+ * moving or copying either page. `colour_slot` is the first page's slot.
  */
 static inline unsigned long lkl_quartet_reserve_len(unsigned long len, unsigned long colour_slot,
 						    unsigned long page_size, unsigned long granule)
@@ -37,11 +37,8 @@ static inline unsigned long lkl_quartet_reserve_len(unsigned long len, unsigned 
 }
 
 #ifdef __KERNEL__
-/*
- * The same rule for every check that equates a shared mapping's VA colour with its file offset (arch_get_unmapped_area, do_mmap's shared-alignment
- * test, mremap's move test): they must agree, or the placement result is rejected by the check (g23 m3av: `shared_unaligned_mmap`, the cursor dumb
- * buffer's mmap failed with -EINVAL, Xorg SIGSEGV).
- */
+/* Match the file offset to the preferred VA colour for non-fixed mappings.
+ * A fixed mapping need not be congruent: MAP_SLOTS handles its PTEs. */
 struct file;
 static inline unsigned long lkl_quartet_file_pgoff(struct file *file, unsigned long pgoff)
 {

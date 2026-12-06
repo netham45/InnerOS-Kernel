@@ -41,15 +41,12 @@ class CloneExtensionHost(unittest.TestCase):
                         source.index('kernel_copyin(&cv,proc+g_fw1060_profile.proc_p_sysent_offset,8)'))
         self.assertLess(patch.index('kernel_copyin(&extension,cv+IFACE_CLONE_EXTENSION_OFFSET'),
                         patch.index('if(iface_result==1)'))
-        self.assertIn('#define IFACE_CLONE_EXTENSION_OFFSET 0x200u', header)
-        self.assertIn('#define IFACE_CLONE_OWNER_OFFSET 0x208u', header)
-        self.assertIn('#define IFACE_CLONE_ACTIVE_OFFSET 0x210u', header)
-        self.assertIn('#define IFACE_CLONE_SENDSIG_ORIGINAL_OFFSET 0x218u', header)
-        self.assertIn('#define IFACE_CLONE_NATIVE_SENDSIG_FIELD_OFFSET 0x30u', header)
-        self.assertIn('#define IFACE_CLONE_SYSCALL_ORIGINAL_OFFSET 0x220u', header)
-        self.assertIn('#define IFACE_CLONE_FETCH_ORIGINAL_OFFSET 0x228u', header)
-        self.assertIn('#define IFACE_CLONE_SET_ORIGINAL_OFFSET 0x230u', header)
-        self.assertIn('#define IFACE_CLONE_TRAP_ORIGINAL_OFFSET 0x238u', header)
+        self.assertIn('PS5_FW_LOADER_PROFILE_SYSENTVEC_SIZE', header)
+        self.assertIn('#define IFACE_CLONE_EXTENSION_OFFSET IFACE_CLONE_NATIVE_VECTOR_BYTES', header)
+        self.assertIn('PS5_FW_KABI_OFFSET_SYSENTVEC_SV_SENDSIG', header)
+        for field in ('OWNER', 'ACTIVE', 'SENDSIG_ORIGINAL', 'SYSCALL_ORIGINAL',
+                      'FETCH_ORIGINAL', 'SET_ORIGINAL', 'TRAP_ORIGINAL'):
+            self.assertIn(f'#define IFACE_CLONE_{field}_OFFSET (IFACE_CLONE_EXTENSION_OFFSET +', header)
         self.assertIn('sizeof(struct iface_clone_extension_v1) == 64', header)
         self.assertIn('g_fw1060_profile.sysentvec_size+sizeof(struct iface_clone_extension_v1)',
                       patch)

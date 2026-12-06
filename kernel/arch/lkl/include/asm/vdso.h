@@ -12,6 +12,7 @@
 #ifndef __ASSEMBLY__
 struct linux_binprm;
 struct vdso_data;
+struct lkl_external_task;
 struct vdso_image {
 	void *data;
 	unsigned long size;
@@ -37,6 +38,12 @@ extern const struct vdso_image vdso_image_32;
 int __init init_vdso_image(const struct vdso_image *image);
 int arch_setup_additional_pages(struct linux_binprm *bprm, int uses_interp);
 int __init lkl_vdso_time_init(void);
+#ifdef CONFIG_COMPAT
+void lkl_vdso32_set_native_cs(unsigned int selector);
+#endif
+/* Owner-only, lease-free. Zero when the task has no enabled bridge. */
+unsigned long lkl_ext_user_vdso32_entry(struct lkl_external_task *task,
+				      unsigned int *cs32);
 /* Host monotonic ns from the calibrated TSC; false before calibration. */
 bool lkl_tsc_time_ns(u64 *ns);
 u64 lkl_tsc_cycles_to_ns(u64 cycles);

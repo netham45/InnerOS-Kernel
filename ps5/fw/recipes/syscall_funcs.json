@@ -1,0 +1,1595 @@
+{
+  "schema": 1,
+  "family": "syscall_funcs",
+  "helpers": [],
+  "recipes": [
+    {
+      "id": "helpers.falloc_noinstall",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 57 41 56 41 54 53 48 63 05 ?? ?? ?? ?? 49 89 f6 8b 35 ?? ?? ?? ?? 48 89 fb 48 69 c8 99 99 99 99 48 89 ca 48 c1 f9 23 48 c1 ea 3f",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "49 89 f6 8b 35 ?? ?? ?? ?? 48 89 fb 48 69 c8 99 99 99 99 48 89 ca"
+        }
+      ],
+      "why": "Fourteen consecutive decoded instructions from the falloc_noinstall body include its argument and branch flow, with relative references masked; the complete sequence is unique in executable text, not a prologue-only identifier. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "helpers.native_set_syscall_retval",
+      "deps": [
+        "h.sysentvec_self"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.sysentvec_self"
+        },
+        {
+          "op": "read",
+          "width": 8,
+          "at_off": 168
+        },
+        {
+          "op": "thunk"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "75 ?? 48 8b 87 08 04 00 00 48 8b 8f 60 04 00 00 48 89 41 30 48 8b 87 10 04 00 00"
+        }
+      ],
+      "why": "The validated native sysentvec callback slot +0xa8 names the native return-value implementation. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "helpers.sys_getpid",
+      "deps": [
+        "h.sysent"
+      ],
+      "trunk": [
+        {
+          "op": "table",
+          "base": "h.sysent",
+          "stride": 48,
+          "index": 20,
+          "field": 8
+        },
+        {
+          "op": "thunk"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "SYS_getpid is syscall 20; its sysent sy_call CFI thunk jumps directly to the getpid body."
+    },
+    {
+      "id": "helpers.sysctl_kern_oid_identity_oracle",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "data"
+          },
+          "bytes": "00 6b 65 72 6e 00 42 30 0a 00 6c 65 67 61 63 79 5f 61 74 74 61 63 68 20 69 73 61 00",
+          "take": "start"
+        },
+        {
+          "op": "add",
+          "n": "0x1"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        }
+      ],
+      "why": "The unique NUL-delimited kern sysctl identity literal adjacent to the legacy_attach isa string identifies the data oracle, rather than the unrelated eap_kern text."
+    },
+    {
+      "id": "kimports.cap_rights_init_",
+      "deps": [
+        "h.sys_read"
+      ],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_read",
+            "len": 2048
+          },
+          "bytes": "31 c9 49 8b 45 00 48 89 45 d0 31 c0 e8 [rel32:target] 48 8d 4d b8 48 89 df",
+          "take": "target"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "4c 89 4d d8 48 bf 00 00 00 00 00 00 00 02 48 ba 00 00 00 00 00 00 00 04 4c 8d 45 10 48 8b 08"
+        }
+      ],
+      "why": "In h.sys_read, the unique call after the surrounding argument setup and result-use instructions targets cap_rights_init_; the call context distinguishes other callees in the same handler. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "kimports.copyin",
+      "deps": [
+        "h.sys_getsockopt"
+      ],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_getsockopt",
+            "len": 2048
+          },
+          "bytes": "e8 ?? ?? ?? ?? 48 8d 75 94 ba 04 00 00 00 4c 89 ff e8 [rel32:target] 85 c0 0f 85 ?? ?? ?? ??",
+          "take": "target"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "4c 8d 55 10 4c 39 d6 7d ?? 48 89 f7 48 89 d6"
+        }
+      ],
+      "why": "In h.sys_getsockopt, the unique call after the surrounding argument setup and result-use instructions targets copyin; the call context distinguishes other callees in the same handler. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "kimports.copyinstr",
+      "deps": [
+        "h.sys_thr_new"
+      ],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_thr_new",
+            "len": 2048
+          },
+          "bytes": "48 8d 75 b0 ba 20 00 00 00 4c 89 ff 31 c9 e8 [rel32:target] 85 c0 0f 85 ?? ?? ?? ??",
+          "take": "target"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "48 89 d6 e8 ?? ?? ?? ?? e8 ?? ?? ?? ?? 49 89 d0 49 89 c9"
+        }
+      ],
+      "why": "In h.sys_thr_new, the unique call after the surrounding argument setup and result-use instructions targets copyinstr; the call context distinguishes other callees in the same handler. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "kimports.copyout",
+      "deps": [
+        "h.sys_getsockopt"
+      ],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_getsockopt",
+            "len": 2048
+          },
+          "bytes": "e8 ?? ?? ?? ?? 48 8d 7d 94 ba 04 00 00 00 48 89 de e8 [rel32:target] 49 8b 0c 24 48 3b 4d d8",
+          "take": "target"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "48 89 f0 48 01 d0 72 ?? 48 b9 00 00 00 00 00 80 00 00 48 39 c8"
+        }
+      ],
+      "why": "In h.sys_getsockopt, the unique call after the surrounding argument setup and result-use instructions targets copyout; the call context distinguishes other callees in the same handler. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "kimports.exit1",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 83 ec 28 48 8b 5f 08 41 89 d4 41 89 f7 49 89 fe 48 3b 1d ?? ?? ?? ?? 75 ??",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "48 83 ec 28 48 8b 5f 08 41 89 d4 41 89 f7 49 89 fe"
+        }
+      ],
+      "why": "Fourteen consecutive decoded instructions from the exit1 body include its argument and branch flow, with relative references masked; the complete sequence is unique in executable text, not a prologue-only identifier. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "kimports.fdrop",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 83 ec 58 4c 8d 3d ?? ?? ?? ?? 48 89 f3 49 89 fe 49 8b 07 48 89 45 d0 48 85 f6",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "48 83 ec 58 4c 8d 3d ?? ?? ?? ?? 48 89 f3 49 89 fe 49 8b 07"
+        }
+      ],
+      "why": "Fourteen consecutive decoded instructions from the fdrop body include its argument and branch flow, with relative references masked; the complete sequence is unique in executable text, not a prologue-only identifier. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "kimports.fget",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 50 48 c7 02 00 00 00 00 49 89 d7 48 8b 47 08 4c 8b 68 48 b8 09 00 00 00 49 8b 55 00",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "50 48 c7 02 00 00 00 00 49 89 d7 48 8b 47 08 4c 8b 68 48"
+        }
+      ],
+      "why": "Fourteen consecutive decoded instructions from the fget body include its argument and branch flow, with relative references masked; the complete sequence is unique in executable text, not a prologue-only identifier. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "kimports.finstall",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 83 ec 48 48 8d 05 ?? ?? ?? ?? 48 89 75 a0 4c 89 45 98 49 89 fd 41 89 cf 49 89 d4",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "48 83 ec 48 48 8d 05 ?? ?? ?? ?? 48 89 75 a0 4c 89 45 98 49 89 fd"
+        }
+      ],
+      "why": "Fourteen consecutive decoded instructions from the finstall body include its argument and branch flow, with relative references masked; the complete sequence is unique in executable text, not a prologue-only identifier. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "kimports.fork1",
+      "deps": [
+        "h.sys_fork"
+      ],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_fork",
+            "len": 2048
+          },
+          "bytes": "48 89 df 4c 89 f6 c7 45 b0 14 00 00 00 48 89 45 b8 e8 [rel32:target] 85 c0 75 ??",
+          "take": "target"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "48 83 ec 38 4c 8d 2d ?? ?? ?? ?? 49 8b 45 00 48 89 45 d0 b8 16 00 00 00"
+        }
+      ],
+      "why": "In h.sys_fork, the unique call after the surrounding argument setup and result-use instructions targets fork1; the call context distinguishes other callees in the same handler. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "kimports.kern_accept",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 81 ec 98 00 00 00 48 8d 1d ?? ?? ?? ?? 4c 89 8d 60 ff ff ff 44 89 85 78 ff ff ff 48 89 8d 68 ff ff ff 49 89 d4 41 89 f6",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "48 81 ec 98 00 00 00 48 8d 1d ?? ?? ?? ?? 4c 89 8d 60 ff ff ff 44 89 85 78 ff ff ff 48 89 8d 68 ff ff ff"
+        }
+      ],
+      "why": "Fourteen consecutive decoded instructions from the kern_accept body include its argument and branch flow, with relative references masked; the complete sequence is unique in executable text, not a prologue-only identifier. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "kimports.kern_bindat",
+      "deps": [
+        "h.sys_bind"
+      ],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_bind",
+            "len": 2048
+          },
+          "bytes": "4c 89 ff be 9c ff ff ff 4c 89 f1 41 8b 55 00 e8 [rel32:target] 48 8d 35 ?? ?? ?? ?? 4c 89 f7",
+          "take": "target"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "48 83 ec 28 48 8d 05 ?? ?? ?? ?? 49 89 ce 41 89 d4 41 89 f7"
+        }
+      ],
+      "why": "In h.sys_bind, the unique call after the surrounding argument setup and result-use instructions targets kern_bindat; the call context distinguishes other callees in the same handler. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "kimports.kern_clock_gettime",
+      "deps": [
+        "h.sys_clock_gettime"
+      ],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_clock_gettime",
+            "len": 2048
+          },
+          "bytes": "48 8d 55 d8 49 8b 06 48 89 45 e8 8b 36 e8 [rel32:target] 85 c0 75 ??",
+          "take": "target"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "48 81 ec a8 00 00 00 4c 8d 2d ?? ?? ?? ?? 48 89 d3 49 8b 45 00 48 89 45 d0"
+        }
+      ],
+      "why": "In h.sys_clock_gettime, the unique call after the surrounding argument setup and result-use instructions targets kern_clock_gettime; the call context distinguishes other callees in the same handler. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "kimports.kern_close",
+      "deps": [
+        "h.sys_close"
+      ],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_close",
+            "len": 40
+          },
+          "bytes": "55 48 89 e5 8b 36 5d e9 [rel32:target]",
+          "take": "target"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "41 89 f6 48 89 fb 83 fe 02 77 ?? 48 8b bb 40 01 00 00"
+        }
+      ],
+      "why": "The h.sys_close syscall wrapper loads its arguments then tail-jumps to its close implementation; decode that jump instead of choosing a positional call. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "kimports.kern_connectat",
+      "deps": [
+        "h.sys_connect"
+      ],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_connect",
+            "len": 2048
+          },
+          "bytes": "4c 89 ff be 9c ff ff ff 4c 89 f1 41 8b 55 00 e8 [rel32:target] 48 8d 35 ?? ?? ?? ?? 4c 89 f7",
+          "take": "target"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "48 83 ec 48 48 8d 05 ?? ?? ?? ?? 49 89 cc 41 89 d6 41 89 f5"
+        }
+      ],
+      "why": "In h.sys_connect, the unique call after the surrounding argument setup and result-use instructions targets kern_connectat; the call context distinguishes other callees in the same handler. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "kimports.kern_fsync",
+      "deps": [
+        "h.sys_fsync"
+      ],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_fsync",
+            "len": 40
+          },
+          "bytes": "55 48 89 e5 8b 36 ba 01 00 00 00 5d e9 [rel32:target]",
+          "take": "target"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "func",
+                "of": "h.sys_fsync",
+                "len": 12
+              },
+              "bytes": "55 48 89 e5 8b 36 5d e9 [rel32:target]",
+              "take": "target"
+            }
+          ],
+          "added_for": "13.60",
+          "why": "The 13.60 fsync wrapper omits the `mov edx,1` before its tail jump (author diff of SYS_fsync wrappers); the same syscall still tail-jumps to the fsync body."
+        }
+      ],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "74 ?? 44 89 f7 e8 ?? ?? ?? ?? 48 8d 75 c0 48 ba 00 01 00 00 00 00 00 02"
+        }
+      ],
+      "why": "The h.sys_fsync syscall wrapper loads its arguments then tail-jumps to its fsync implementation; decode that jump instead of choosing a positional call. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "kimports.kern_getpeername",
+      "deps": [
+        "h.sys_getpeername"
+      ],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_getpeername",
+            "len": 2048
+          },
+          "bytes": "8b 33 48 8d 55 c8 48 8d 4d c4 4c 89 f7 e8 [rel32:target] 85 c0 0f 85 ?? ?? ?? ??",
+          "take": "target"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "48 83 ec 28 4c 8d 2d ?? ?? ?? ?? 49 89 cc 49 89 d6 41 89 f7"
+        }
+      ],
+      "why": "In h.sys_getpeername, the unique call after the surrounding argument setup and result-use instructions targets kern_getpeername; the call context distinguishes other callees in the same handler. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "kimports.kern_getsockname",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 83 ec 28 4c 8d 2d ?? ?? ?? ?? 49 89 cf 48 89 d3 41 89 f4 49 89 fe 49 8b 45 00",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "48 83 ec 28 4c 8d 2d ?? ?? ?? ?? 49 89 cf 48 89 d3 41 89 f4"
+        }
+      ],
+      "why": "Fourteen consecutive decoded instructions from the kern_getsockname body include its argument and branch flow, with relative references masked; the complete sequence is unique in executable text, not a prologue-only identifier. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "kimports.kern_getsockopt",
+      "deps": [
+        "h.sys_getsockopt"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.sys_getsockopt"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "4c 8d 25 ?? ?? ?? ?? 48 89 f3 49 89 fe 49 8b 04 24 48 89 45 d8"
+        }
+      ],
+      "why": "The h.sys_getsockopt handler itself is this complete syscall body, resolved through the structurally discovered sysent CFI thunk. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "kimports.kern_ioctl",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 83 ec 48 48 8d 05 ?? ?? ?? ?? 48 89 4d a8 49 89 d7 41 89 f5 49 89 fc 48 8b 00",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "48 83 ec 48 48 8d 05 ?? ?? ?? ?? 48 89 4d a8 49 89 d7 41 89 f5"
+        }
+      ],
+      "why": "Fourteen consecutive decoded instructions from the kern_ioctl body include its argument and branch flow, with relative references masked; the complete sequence is unique in executable text, not a prologue-only identifier. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "kimports.kern_listen",
+      "deps": [
+        "h.sys_listen"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.sys_listen"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "4c 8d 25 ?? ?? ?? ?? 48 89 fb 49 8b 04 24 48 89 45 d8 44 8b 3e"
+        }
+      ],
+      "why": "The h.sys_listen handler itself is this complete syscall body, resolved through the structurally discovered sysent CFI thunk. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "kimports.kern_openat",
+      "deps": [
+        "h.sys_openat"
+      ],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_openat",
+            "len": 2048
+          },
+          "bytes": "45 0f b7 4e 18 48 89 df 31 c9 c7 04 24 00 00 00 00 e8 [rel32:target] 48 83 c4 10 5b",
+          "take": "target"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "48 81 ec 48 01 00 00 48 8d 05 ?? ?? ?? ?? 89 8d a0 fe ff ff 89 b5 a4 fe ff ff 45 89 cc"
+        }
+      ],
+      "why": "In h.sys_openat, the unique call after the surrounding argument setup and result-use instructions targets kern_openat; the call context distinguishes other callees in the same handler. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "kimports.kern_preadv",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 83 ec 28 4c 8d 2d ?? ?? ?? ?? 49 89 d7 41 89 f4 48 8d 75 c0 48 ba 0d 00 00 00 00 00 00 02 49 89 ce",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "48 83 ec 28 4c 8d 2d ?? ?? ?? ?? 49 89 d7 41 89 f4 48 8d 75 c0"
+        }
+      ],
+      "why": "Fourteen consecutive decoded instructions from the kern_preadv body include its argument and branch flow, with relative references masked; the complete sequence is unique in executable text, not a prologue-only identifier. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "kimports.kern_pwritev",
+      "deps": [
+        "h.sys_write"
+      ],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_write",
+            "len": 2048
+          },
+          "bytes": "c7 45 e0 00 00 00 00 8b 06 48 8b 4e 18 89 c6 e8 [rel32:target] 48 8b 0b 48 3b 4d f0",
+          "take": "target"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "48 83 ec 28 4c 8d 2d ?? ?? ?? ?? 49 89 d7 41 89 f4 48 8d 75 c0"
+        }
+      ],
+      "why": "In h.sys_write, the unique call after the surrounding argument setup and result-use instructions targets kern_pwritev; the call context distinguishes other callees in the same handler. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "kimports.kern_recvit",
+      "deps": [
+        "h.sys_recvfrom"
+      ],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_recvfrom",
+            "len": 2048
+          },
+          "bytes": "48 89 45 98 41 8b 46 18 89 45 cc 41 8b 36 e8 [rel32:target] 85 c0 75 ??",
+          "take": "target"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "65 48 8b 1c 25 00 00 00 00 f6 83 ef 00 00 00 01 74 ?? 44 89 ef e8 ?? ?? ?? ??"
+        }
+      ],
+      "why": "In h.sys_recvfrom, the unique call after the surrounding argument setup and result-use instructions targets kern_recvit; the call context distinguishes other callees in the same handler. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "kimports.kern_sendit",
+      "deps": [
+        "h.sys_sendto"
+      ],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_sendto",
+            "len": 2048
+          },
+          "bytes": "48 89 45 b8 8b 06 8b 4e 18 89 c6 e8 [rel32:target] 48 8b 0b 48 3b 4d f0",
+          "take": "target"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "In h.sys_sendto, the unique call after loading sendto's buffer and flags and before consuming its result targets kern_sendit; the 13.60 callee rewrites its flag-check branch, so the independent evidence is the distinctive argument-flow context of the handler rather than a 10.60-only body sequence."
+    },
+    {
+      "id": "kimports.kern_setsockopt",
+      "deps": [
+        "h.sys_setsockopt"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.sys_setsockopt"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "48 89 5d c0 65 48 8b 04 25 00 00 00 00 f6 80 ef 00 00 00 01 74 ?? 44 89 f7"
+        }
+      ],
+      "why": "The h.sys_setsockopt handler itself is this complete syscall body, resolved through the structurally discovered sysent CFI thunk. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "kimports.kern_shutdown",
+      "deps": [
+        "h.sys_shutdown"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.sys_shutdown"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "48 83 ec 28 4c 8d 25 ?? ?? ?? ?? 48 89 fb 49 8b 04 24 48 89 45 d0"
+        }
+      ],
+      "why": "The h.sys_shutdown handler itself is this complete syscall body, resolved through the structurally discovered sysent CFI thunk. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "kimports.kern_socket",
+      "deps": [
+        "h.sys_socket"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.sys_socket"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "e8 ?? ?? ?? ?? 89 c1 b8 4e 00 00 00 85 c9 0f 85 ?? ?? ?? ??"
+        }
+      ],
+      "why": "The h.sys_socket handler itself is this complete syscall body, resolved through the structurally discovered sysent CFI thunk. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "kimports.kern_thr_alloc",
+      "deps": [
+        "h.sys_thr_new"
+      ],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_thr_new",
+            "len": 2048
+          },
+          "bytes": "3b 05 ?? ?? ?? ?? 0f 8d ?? ?? ?? ?? 31 ff e8 [rel32:target] 48 83 f8 ff 0f 84 ?? ?? ?? ?? 49 89 c4",
+          "take": "target"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "e8 ?? ?? ?? ?? 48 c7 c3 ff ff ff ff 85 c0 75 ?? e8 ?? ?? ?? ??"
+        }
+      ],
+      "why": "In h.sys_thr_new, the unique call after the surrounding argument setup and result-use instructions targets kern_thr_alloc; the call context distinguishes other callees in the same handler. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "kimports.kern_thr_exit",
+      "deps": [
+        "h.sys_thr_exit"
+      ],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_thr_exit",
+            "len": 2048
+          },
+          "bytes": "31 c9 45 31 c0 e8 ?? ?? ?? ?? 48 89 df e8 [rel32:target] 31 c0 5b",
+          "take": "target"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "48 89 fb 31 f6 31 d2 31 c9 4d 8d be 48 01 00 00"
+        }
+      ],
+      "why": "In h.sys_thr_exit, the unique call after the surrounding argument setup and result-use instructions targets kern_thr_exit; the call context distinguishes other callees in the same handler. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "kimports.kern_wait6",
+      "deps": [
+        "h.sys_wait4"
+      ],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_wait4",
+            "len": 2048
+          },
+          "bytes": "44 89 e6 48 c7 04 24 00 00 00 00 45 89 e8 4d 89 f9 e8 [rel32:target] 48 8d bd 20 fe ff ff ba 90 00 00 00",
+          "take": "target"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "65 48 8b 1c 25 00 00 00 00 f6 83 ef 00 00 00 01 74 ?? 49 63 fe e8 ?? ?? ?? ??"
+        }
+      ],
+      "why": "In h.sys_wait4, the unique call after the surrounding argument setup and result-use instructions targets kern_wait6; the call context distinguishes other callees in the same handler. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "kimports.kern_yield",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 50 65 48 8b 1c 25 00 00 00 00 4c 8b 2d ?? ?? ?? ?? 41 89 fe 45 31 e4 49 83 e5 f8 49 39 dd",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "50 65 48 8b 1c 25 00 00 00 00 4c 8b 2d ?? ?? ?? ?? 41 89 fe 45 31 e4"
+        }
+      ],
+      "why": "Fourteen consecutive decoded instructions from the kern_yield body include its argument and branch flow, with relative references masked; the complete sequence is unique in executable text, not a prologue-only identifier. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "ps5.func.bridgenet_dofileread",
+      "deps": [
+        "h.sys_read"
+      ],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_read",
+            "len": 2048
+          },
+          "bytes": "44 89 e6 4c 89 f9 4d 89 f0 41 b9 01 00 00 00 e8 [rel32:target] 48 8b 55 b8 b9 ff ff ff ff",
+          "take": "target"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "48 83 ec 18 48 83 79 18 00 48 89 fb 0f 84 ?? ?? ?? ?? c7 41 24 00 00 00 00"
+        }
+      ],
+      "why": "In h.sys_read, the unique call after the surrounding argument setup and result-use instructions targets bridgenet_dofileread; the call context distinguishes other callees in the same handler. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "ps5.func.bridgenet_dofilewrite",
+      "deps": [
+        "h.sys_write"
+      ],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_write",
+            "len": 2048
+          },
+          "bytes": "48 89 df 44 89 f6 49 c7 c0 ff ff ff ff 45 31 c9 e8 [rel32:target] 48 8b 4d c8 ba ff ff ff ff",
+          "take": "target"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "48 8b 00 48 89 45 d0 c7 41 24 01 00 00 00 48 89 79 28 4c 89 41 10"
+        }
+      ],
+      "why": "In h.sys_write, the unique call after the surrounding argument setup and result-use instructions targets bridgenet_dofilewrite; the call context distinguishes other callees in the same handler. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "ps5.func.bridgenet_falloc",
+      "deps": [
+        "h.sys_socketpair"
+      ],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_socketpair",
+            "len": 2048
+          },
+          "bytes": "41 b8 0b 00 00 00 31 c9 45 31 c9 e8 [rel32:target] 85 c0 75 ??",
+          "take": "target"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "48 83 ec 28 4c 8d 25 ?? ?? ?? ?? 4c 89 4d b8 49 89 d7 49 89 f5"
+        }
+      ],
+      "why": "In h.sys_socketpair, the unique call after the surrounding argument setup and result-use instructions targets bridgenet_falloc; the call context distinguishes other callees in the same handler. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "ps5.func.bridgenet_fdclose",
+      "deps": [
+        "h.sys_socket"
+      ],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_socket",
+            "len": 2048
+          },
+          "bytes": "85 c0 74 ?? 8b 55 bc 48 89 df e8 [rel32:target] e9 ?? ?? ?? ?? 48 8b 4d c8",
+          "take": "target"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "31 f6 31 d2 31 c9 4c 8b 68 48"
+        }
+      ],
+      "why": "In h.sys_socket, the unique call after the error test and socket-descriptor load targets bridgenet_fdclose; a separate interior sequence clearing the descriptor-close flags fingerprints the callee on both images."
+    },
+    {
+      "id": "ps5.func.bridgenet_fdrop_last",
+      "deps": [
+        "h.sys_read"
+      ],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_read",
+            "len": 2048
+          },
+          "bytes": "75 ?? 48 8b 7d b8 48 89 de 89 c3 e8 [rel32:target] 89 d8 49 8b 4d 00",
+          "take": "target"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "48 89 fb 0f 85 ?? ?? ?? ?? 48 8b 43 08 4c 8b 70 38 48 8d 05 ?? ?? ?? ??"
+        }
+      ],
+      "why": "In h.sys_read, the unique call after the surrounding argument setup and result-use instructions targets bridgenet_fdrop_last; the call context distinguishes other callees in the same handler. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "ps5.func.fdnet_getsock",
+      "deps": [
+        "h.sys_listen"
+      ],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_listen",
+            "len": 2048
+          },
+          "bytes": "44 89 fe 48 89 c2 45 31 c0 45 31 c9 e8 [rel32:target] 85 c0 75 ??",
+          "take": "target"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "48 83 ec 18 4c 8d 3d ?? ?? ?? ?? 49 8b 07 48 89 45 d0 48 8b 47 08"
+        }
+      ],
+      "why": "In h.sys_listen, the unique call after the surrounding argument setup and result-use instructions targets fdnet_getsock; the call context distinguishes other callees in the same handler. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "ps5.func.fetch_syscall_args",
+      "deps": [
+        "h.sysentvec_self"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.sysentvec_self"
+        },
+        {
+          "op": "read",
+          "width": 8,
+          "at_off": 176
+        },
+        {
+          "op": "thunk"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "50 4c 8b af 60 04 00 00 48 8b 57 08 49 89 f7 48 89 7d d0"
+        }
+      ],
+      "why": "The validated native sysentvec callback slot +0xb0 names the stock syscall-fetch thunk; following its e9 jump identifies the actual native fetch routine. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "ps5.func.fetch_syscall_args_thunk",
+      "deps": [
+        "h.sysentvec_self"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.sysentvec_self"
+        },
+        {
+          "op": "read",
+          "width": 8,
+          "at_off": 176
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_text"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 8
+          },
+          "bytes": "e9 [rel32:destination] cc cc cc"
+        }
+      ],
+      "why": "The validated native sysentvec callback slot +0xb0 names the stock syscall-fetch CFI thunk itself."
+    },
+    {
+      "id": "ps5.func.shmkq_ftruncate",
+      "deps": [
+        "h.sys_ftruncate"
+      ],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_ftruncate",
+            "len": 40
+          },
+          "bytes": "55 48 89 e5 8b 06 48 8b 56 08 89 c6 5d e9 [rel32:target]",
+          "take": "target"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "48 83 ec 28 4c 8d 25 ?? ?? ?? ?? 49 89 d6 41 89 f7 48 89 fb"
+        }
+      ],
+      "why": "The h.sys_ftruncate syscall wrapper loads its arguments then tail-jumps to its ftruncate implementation; decode that jump instead of choosing a positional call. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "ps5.func.shmkq_kqueue_body",
+      "deps": [
+        "h.sys_kqueue"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.sys_kqueue"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "48 83 ec 18 48 8d 05 ?? ?? ?? ?? be 0d 00 00 00 48 89 fb 48 8b 00"
+        }
+      ],
+      "why": "The h.sys_kqueue handler itself is this complete syscall body, resolved through the structurally discovered sysent CFI thunk. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "ps5.func.shmkq_shm_open_body",
+      "deps": [
+        "h.sys_shm_open"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.sys_shm_open"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "48 83 ec 38 48 8d 0d ?? ?? ?? ?? 48 8b 01 48 89 45 d0 44 8b 76 08"
+        }
+      ],
+      "why": "The h.sys_shm_open handler itself is this complete syscall body, resolved through the structurally discovered sysent CFI thunk. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    },
+    {
+      "id": "ps5.func.shmkq_thunk_kevent_copyout",
+      "deps": [
+        "h.sys_kevent"
+      ],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "h.sys_kevent",
+            "len": 2048
+          },
+          "bytes": "48 8b bd 30 fe ff ff 4c 89 f6 ba 01 00 00 00 e8 [rel32:target] 48 8b 85 08 fe ff ff",
+          "take": "target"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "pattern",
+              "scope": {
+                "in": "func",
+                "of": "h.sys_kevent",
+                "len": 2048
+              },
+              "bytes": "49 63 c5 4c 89 f6 ba 01 00 00 00 66 41 c7 46 0a 00 40 49 89 46 10 e8 [rel32:target] 48 8b 85 08 fe ff ff",
+              "take": "target"
+            }
+          ],
+          "added_for": "13.60",
+          "why": "The 13.60 kevent record-copyout path adds a 0x4000 flag and length store before calling the CFI thunk; identify the `mov edx,1` record copy, not the preceding multi-record copy thunk."
+        }
+      ],
+      "validators": [
+        {
+          "v": "in_text"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 8
+          },
+          "bytes": "e9 [rel32:destination] cc cc cc"
+        }
+      ],
+      "why": "The kevent record-copyout path passes a single record to a CFI e9 thunk; the adjacent loop counter update distinguishes this thunk from bulk kevent copyout."
+    },
+    {
+      "id": "ps5.func.sigaction",
+      "deps": [
+        "h.sys_sigaction"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "h.sys_sigaction"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        },
+        {
+          "v": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 800
+          },
+          "bytes": "48 83 ec 78 4c 8d 25 ?? ?? ?? ?? 48 89 f3 49 89 ff 48 8d 7d 90"
+        }
+      ],
+      "why": "The h.sys_sigaction handler itself is this complete syscall body, resolved through the structurally discovered sysent CFI thunk. A separate shared interior instruction sequence independently fingerprints the resolved callee."
+    }
+  ]
+}

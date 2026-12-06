@@ -1,0 +1,159 @@
+{
+  "schema": 1,
+  "note": "Owner family of every registry ID: first rule that matches (kind in kinds, struct matches struct_re if given, id matches id_re if given). Recipes for an ID live only in ps5/fw/recipes/<family>.json. IDs listed in an alias field are not owned separately. Anchors (sysent, sysentvec, h.sys_*, CFI tables) live in anchors.json.",
+  "rules": [
+    {
+      "family": "anchors",
+      "kinds": [
+        "cfi_table"
+      ]
+    },
+    {
+      "family": "cfi_loader",
+      "kinds": [
+        "cfi_route",
+        "bytes",
+        "fw"
+      ]
+    },
+    {
+      "family": "cfi_loader",
+      "kinds": [
+        "func",
+        "data",
+        "off",
+        "size"
+      ],
+      "id_re": "^loader\\.profile\\."
+    },
+    {
+      "family": "cfi_loader",
+      "kinds": ["func"],
+      "id_re": "^ps5\\.cfi\\.return\\."
+    },
+    {
+      "family": "constants_ps5",
+      "kinds": [
+        "const"
+      ],
+      "id_re": "^ps5\\."
+    },
+    {
+      "family": "constants_abi",
+      "kinds": [
+        "const"
+      ]
+    },
+    {
+      "family": "layout_thread",
+      "kinds": [
+        "off",
+        "size"
+      ],
+      "struct_re": "^(thread|pcb|pcpu|td_.*|fpu_.*|host_pcb.*|ldt_.*|t2_.*|th1_.*)$"
+    },
+    {
+      "family": "layout_proc_sys",
+      "kinds": [
+        "off",
+        "size"
+      ],
+      "struct_re": "^(proc|trapframe|sysentvec|sysent|syscall_args|sigacts|sigaction|ksiginfo|fork_req|ucred|p_.*|iface_clone|private_vector)$"
+    },
+    {
+      "family": "layout_thread",
+      "kinds": [
+        "off",
+        "size"
+      ],
+      "id_re": "\\.(thread|pcb|fpu|t2|th1|td|ldt)[._]"
+    },
+    {
+      "family": "layout_proc_sys",
+      "kinds": [
+        "off",
+        "size"
+      ],
+      "id_re": "\\.(proc|trapframe|sysentvec|sysent|syscall_args)[._]"
+    },
+    {
+      "family": "layout_sony",
+      "kinds": [
+        "off",
+        "size"
+      ],
+      "struct_re": "^(dmem.*|pt_pool.*|pasid.*|vm_domains?|vm_counters|domain.*|eh_.*|ptslot.*|desc.*)$"
+    },
+    {
+      "family": "layout_sony",
+      "kinds": [
+        "off",
+        "size"
+      ],
+      "id_re": "\\.(dmem|pt_pool|pasid|vm_domain|vm_counters|domain|ptpool)[._]"
+    },
+    {
+      "family": "layout_abi",
+      "kinds": [
+        "off",
+        "size"
+      ],
+      "id_re": "\\.(cmsghdr)[._]"
+    },
+    {
+      "family": "layout_other",
+      "kinds": [
+        "off",
+        "size"
+      ]
+    },
+    {
+      "family": "syscall_funcs",
+      "kinds": [
+        "func",
+        "data"
+      ],
+      "id_re": "(kern_|\\.sys_|copyin|copyout|copyinstr|fork1|exit1|cap_rights|\\.fget|fdrop|finstall|falloc|fdclose|\\.finit|_fnoop|getsock|dofile|shm_open|kqueue_body|ftruncate|sigaction|native_fetch|native_set|fetch_syscall|stock_fetch|socket_body|listen_body|accept4|openat|fsync)"
+    },
+    {
+      "family": "net_file",
+      "kinds": [
+        "func",
+        "data"
+      ],
+      "id_re": "(\\.so[a-z_]|fdnet_|bridgenet_|soupcall|solisten|m_get|m_freem|mbuf|unp_|socketops|socket|kqueue|kevent|VOP|vop_|namei|\\.vn_|nameidata|soname|sockbuf|shm_|kq_)"
+    },
+    {
+      "family": "vm_pmap",
+      "kinds": [
+        "func",
+        "data"
+      ],
+      "id_re": "(pmap|vm_map|vmspace|vm_page|kva_|kmem|kernel_arena|PHYS_TO_VM_PAGE|page_zero|pager|dmap|map_pa|kextract|invalidate|instruction|pt_pool|ptslot|page_lock|pagerops|pa_lock|alloc_contig|page_(alloc|free|grab|wire|unwire|lookup|xunbusy|zero)|all_core)"
+    },
+    {
+      "family": "sync_time",
+      "kinds": [
+        "func",
+        "data"
+      ],
+      "id_re": "(mtx|\\.sx_|_sx_|\\.rw_|critical|spinlock|sleep|wakeup|pause|yield|callout|nanotime|nanouptime|binuptime|clock|arc4rand|\\.hz$|ticks|stathz|mp_ncpus|sched_|thread_lock|printf|\\.malloc$|\\.free$|M_TEMP|M_SONAME|m_lkl|sysctl|eventhandler|_lock$|lock_identity|EH_)"
+    },
+    {
+      "family": "proc_thread",
+      "kinds": [
+        "func",
+        "data"
+      ],
+      "id_re": "(thread|kproc|kthread|tidhash|tdfind|cpu_copy|cpu_fork|fpu|cred|crhold|crfree|tdsignal|gdt|ldt|dt_lock|max_threads|ext_state|mxcsr|xsave|xcr0|save_cap|user_save|proc|allproc|FOREACH_PROC|dtor|cpuset)"
+    },
+    {
+      "family": "sony_misc",
+      "kinds": [
+        "func",
+        "data",
+        "var"
+      ]
+    }
+  ]
+}

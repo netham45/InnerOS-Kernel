@@ -21,11 +21,14 @@ def main():
     ap.add_argument("--ps5", action="store_true", help="MOCK_PS5 build: the PS5 projector (core/target/ps5) over a scripted Sony pmap model")
     ap.add_argument("--dmem", action="store_true", help="run only the PS5 Direct registration fixture")
     ap.add_argument("--rammap-quiesce", action="store_true", help="run only the PS5 RAMMAP HALT fixture")
+    ap.add_argument("--map-slots", action="store_true", help="run only the independent-frame PS5 granule fixture")
     a = ap.parse_args()
     if a.dmem and not a.ps5:
         ap.error("--dmem requires --ps5")
     if a.rammap_quiesce and (not a.ps5 or a.dmem):
         ap.error("--rammap-quiesce requires --ps5 without --dmem")
+    if a.map_slots and (not a.ps5 or a.dmem or a.rammap_quiesce):
+        ap.error("--map-slots requires --ps5 without another fixture selection")
     os.makedirs(OUT, exist_ok=True)
     exe = os.path.join(OUT, "core_mm_host" + ("_ps5" if a.ps5 else "") + ("_tsan" if a.tsan else ""))
     cc = ["gcc", "-O1", "-g", "-pthread", "-Wall", "-Wextra", "-DLKL_HOST_TEST", "-std=gnu11", "-I" + os.path.join(ROOT, "core", "mm"),
@@ -37,7 +40,12 @@ def main():
     if a.ps5:
         ps5 = os.path.join(ROOT, "core", "target", "ps5")
         cc += ["-DMOCK_PS5=1", "-DLKL_PS5_MAP2M=1", '-DROOT_DIR="' + ROOT + '"', "-DLKL_TARGET_PS5=1", "-DLKL_CORE_TEST=1", "-DPS5_HOST_TEST=1", "-I" + ps5, "-I" + os.path.join(ROOT, "core", "entry"), "-I" + os.path.join(ROOT, "tests")]
-        extra = [os.path.join(ps5, "ps5_mm_adapt.c"), os.path.join(ps5, "mm_pte.c"), os.path.join(ps5, "ps5_adapt.c"), os.path.join(ps5, "ps5_mm_selftest.c"), os.path.join(ps5, "ps5_ram.c"), os.path.join(ps5, "ps5_ptpool.c"), os.path.join(ps5, "ps5_ram_selftest.c"), os.path.join(ps5, "ps5_mem.c")]
+        table = os.path.join(OUT, "fw-golden.bin")
+        subprocess.run(["python3", os.path.join(ROOT, "tools", "ps5-fw-table-gen.py"),
+                        "--registry", os.path.join(ROOT, "ps5", "fw", "registry.json"),
+                        "--golden-table", table], check=True)
+        cc.append('-DPS5_TEST_FW_TABLE="' + table + '"')
+        extra = [os.path.join(ps5, "ps5_fw.c"), os.path.join(ps5, "ps5_mm_adapt.c"), os.path.join(ps5, "mm_pte.c"), os.path.join(ps5, "ps5_adapt.c"), os.path.join(ps5, "ps5_mm_selftest.c"), os.path.join(ps5, "ps5_ram.c"), os.path.join(ps5, "ps5_ptpool.c"), os.path.join(ps5, "ps5_ram_selftest.c"), os.path.join(ps5, "ps5_mem.c")]
     cc += [os.path.join(ROOT, "tests", "core_mm_host.c")] + [os.path.join(HOST, s) for s in SRC] + [os.path.join(ROOT, "core", "mm", "mm_proj.c"), os.path.join(ROOT, "core", "bridge", "window.c")] + extra + ["-o", exe]
     b = subprocess.run(cc, capture_output=True, text=True)
     runs = []
@@ -47,6 +55,8 @@ def main():
             cmd.append("--dmem")
         if a.rammap_quiesce:
             cmd.append("--rammap-quiesce")
+        if a.map_slots:
+            cmd.append("--map-slots")
         for _ in range(a.repeat):
             t0 = time.time()
             timed_out = False

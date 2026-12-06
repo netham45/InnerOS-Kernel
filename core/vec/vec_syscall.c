@@ -13,6 +13,8 @@
  * FreeBSD-ptraced, as with Linuxulator the second call is not supported.)
  */
 #include "vec_internal.h"
+#include "ext_user_if.h"
+#include <asm/lkl_vdso32_bridge.h>
 #include "../dev/lkl_dev.h"
 
 /*
@@ -36,6 +38,35 @@ vec_entry_is_int80(const void *tf)
         return 0;
     __builtin_memcpy(&rel, ra - 4, sizeof(rel));
     return (u64)(unsigned long)ra + (u64)(long long)rel == (u64)(unsigned long)VI->ia32_syscall;
+}
+
+void
+vec_vdso32_unwind(const void *tf, struct lkl_vec_regs *regs, u64 ip, u32 cs32)
+{
+    regs->cs = cs32;
+    regs->rip = ip;
+    regs->rsp = (u32)(regs->rsp + LKL_VDSO32_STACK);
+    /* Like a native compat entry, expose the actual selectors, not the
+     * base-driven aliases used for a 64-bit program. */
+    regs->fs = FLD16(tf, VK->trapframe_tf_fs);
+    regs->gs = FLD16(tf, VK->trapframe_tf_gs);
+}
+
+void
+vec_vdso32_signal(const struct lkl_ktask *kt, const void *tf, struct lkl_vec_regs *regs)
+{
+    u32 cs32;
+    u64 gate = lkl_ext_user_vdso32_entry(kt->handle, &cs32);
+
+    if (!gate)
+        return;
+    /* Before entering the kernel ECX still holds arg 2; on the way
+     * out vec_ia32 has already restored it. A signal frame never has
+     * to save long-mode scratch registers or the far-call frame. */
+    if (regs->rip == gate + LKL_VDSO32_LONG || regs->rip == gate + LKL_VDSO32_SYSCALL)
+        vec_vdso32_unwind(tf, regs, gate, cs32);
+    else if (regs->rip == gate + LKL_VDSO32_LRET)
+        vec_vdso32_unwind(tf, regs, gate + LKL_VDSO32_RETURN, cs32);
 }
 
 static int

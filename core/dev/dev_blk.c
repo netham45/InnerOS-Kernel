@@ -1,18 +1,22 @@
 /*
  * dev_blk.c - virtio-blk device over a pluggable backend.
  *
- * Ported from LKL tools/lkl/lib/virtio_blk.c: the pthread job queue becomes DEV_BLK_WORKERS LKL kthreads (host ops thread_create) woken through a kick word (lkl_host_wake).  Workers
- * never take the CPU lease: completion publishes the used ring under the queue's host mutex and raises the device irq source (lkl-irq takes the lease).
+ * Ported from LKL tools/lkl/lib/virtio_blk.c: host-op kthreads serve queued
+ * jobs without a CPU lease; completions publish used rings and raise irqs.
+ * Legacy disks keep five workers. Striped disks scale by host part (up to the
+ * 128 admitted-write limit) and retain a reserved short-read lane.
  *
  * Ordering: disjoint writes can run concurrently, overlapping writes keep issue order, and FLUSH is a write barrier in both directions. Reads can run alongside both, except that a
  * read never starts while an incomplete write overlaps its range.
  * Prefer eligible reads over queued bursts of writes, and leave a worker available to start them even at full write depth.
  *
- * Write-back cache (LKL_TARGET_BLK_WB_BYTES != 0; PS5 only, docs/PS5_BLK_WRITEBACK.md): directly admitted, cache-eligible writes of up to
- * DEV_BLK_WB_MAXREQ bytes are copied into a bounded ring and COMPLETED TO THE GUEST AT ONCE. Parked writes run write-through after admission.
- * Workers write cached data to the host file later, merging adjacent sectors. This models a volatile disk write cache (VIRTIO_BLK_F_FLUSH):
- * FLUSH completes only after earlier writes reach the host and fsync() returns; a deferred failure fails the next FLUSH.
- * HALT / DEAD drain the cache before the descriptor is closed. Write-through also batches adjacent queued writes, but without copying or completing them early.
+ * Write-back cache (LKL_TARGET_BLK_WB_BYTES != 0; PS5 only, docs/PS5_BLK_WRITEBACK.md):
+ * directly admitted writes up to DEV_BLK_WB_MAXREQ bytes are copied into a
+ * bounded ring and ACKed to the guest. Swap gets its own 32 MiB ring with at
+ * most 512 cached heads; old data is never returned on a cache hit or after
+ * a deferred host error. Root retains its 4 MiB cache and 128-head limit.
+ * Parked/oversize writes stay write-through, and overlap and FLUSH still
+ * order all requests. HALT / DEAD drain acknowledged bytes before close.
  */
 #include "dev_internal.h"
 #include "lkl_mw.h"
@@ -35,8 +39,16 @@ struct blk_outhdr {                     /* struct virtio_blk_outhdr, little endi
     u64 sector;
 };
 
+struct blk_job;
+struct blk_part_link {
+    struct blk_part_link *next;
+    struct blk_job *job;
+    u32 part;
+};
+
 struct blk_job {
     struct blk_job *next;               /* the queue (issue order) / the free list */
+    struct blk_job *write_prev;         /* O(1) removal from the ordered write list */
     struct dev_vreq *req;               /* NULL once the guest was answered (a cached write) */
     struct dev_blk_req io;
     u8 *status;
@@ -44,6 +56,8 @@ struct blk_job {
     u64 seq, epoch;                     /* cross-vq observation order and flush generation */
     struct blk_job *run_next;           /* writes and flushes a worker has taken and not completed */
     struct blk_job *batch_next;         /* the writes merged into this host call, in sector order (this job is the head) */
+    struct blk_part_link part_link[2];  /* ordinary <=two-stripe writes, no per-request allocation */
+    u8 part_links;                      /* wider requests retain the ordered-scan fallback */
     union {
         struct blk_job *wb_next;        /* cached write ring order */
         struct blk_job *park_next;      /* unadmitted write head per virtqueue */
@@ -53,6 +67,7 @@ struct blk_job {
     int admitted, publishing;           /* admitted write budget / WB producer still copying */
     int cached;                         /* a write whose data lives in the ring and whose request was already completed */
     int wb_done;                        /* host wrote it, but older writes may still pin its ring space */
+    u16 cache_readers;                  /* pinned read overlays keep an acknowledged WB entry in its ring slot */
     u32 qidx, wb_off, write_bytes, read_bytes; /* ring offset when cached; host-call byte budgets */
     u64 ft_enq;                         /* TSC when the lease holder queued it (function timers) */
     u8 ft_dirty;                        /* a read that was skipped at least once because a write touching its sectors was incomplete (function timers: where the read's queue wait went) */
@@ -65,16 +80,27 @@ struct blk_job {
 #define BLK_BULK_READ_BYTES (16u << 20)   /* host bulk-read calls, one oversize request alone */
 #define BLK_MIXED_BATCH_BYTES (256u << 10)
 #define BLK_ADMIT_WRITE_JOBS 128u       /* queued plus running, including acknowledged WB obligations */
+#define BLK_SWAP_ADMIT_WRITE_JOBS DEV_BLK_SWAP_WB_JOBS
+#define BLK_SWAP_ADMIT_WRITE_BYTES (32u << 20)
+#define BLK_SWAP_WB_MULTIPLIER 8u       /* 4 MiB root ring -> 32 MiB bounded volatile swap ring */
 #define BLK_ADMIT_WRITE_BYTES (8u << 20)
+#define BLK_STRIPE_BATCH_BYTES (64u << 10) /* no merged host call crosses a persisted stripe */
 
 struct blk_queue {
     struct blk_job *first, *last;
 };
+struct blk_part_queue {
+    struct blk_part_link *first, *last;
+    u32 ready_next;
+    int listed;
+};
+
 
 struct blk_worker {
     struct dev_blk *disk;
     lkl_thread_t thread;
     struct dev_iovec vec[DEV_BLK_MAX_SEGMENTS];
+    struct blk_job *cache_pins[DEV_BLK_SWAP_WB_JOBS]; /* persistent worker storage, not a kernel-thread stack array */
 };
 
 struct blk_parked {
@@ -95,10 +121,16 @@ struct dev_blk {
     struct blk_parked parked[LKL_BOOT_MAX_CPUS];
     u64 next_seq, epoch;
     u32 nqueues, next_parked_q, next_write_q, posted, parked_jobs, admitted_jobs, admitted_bytes;
+    u32 admit_job_limit, admit_byte_limit, wb_job_limit;
     u32 readers, bulk_readers, writers; /* active worker calls; one slot reserved for small reads */
+    u32 worker_limit, writer_limit;
+    struct blk_job **part_writer;         /* [be.stripe_parts], protected by lock */
+    struct blk_part_queue *part_queues;
+    u32 ready_part_first, ready_part_last, wide_queued;
     u32 active_read_bytes, active_write_bytes;
     u32 read_streak;                     /* priority reads selected while a writer was queued */
     int stopping;
+    int swap_cache, swap_err;           /* deferred swap loss is sticky for reads, even after a FLUSH */
     int close_req;                      /* 0 none, 1 requested, 2 running, 3 done */
     int open_req;                       /* same states: backend open() runs on a worker (its curthread is a thread of the kproc) */
     int open_err;
@@ -113,16 +145,29 @@ struct dev_blk {
     u32 wb_size, wb_head, wb_tail;      /* tail = ring offset of the oldest live cached write */
     u32 wb_live;                        /* cached writes not yet written to the host */
     struct blk_job *wb_first, *wb_last;
-    int wb_err;                         /* a deferred write failed: the next FLUSH answers IOERR */
+    int wb_err;                         /* deferred root write failure reaches FLUSH; swap also latches swap_err */
     u64 wb_cached_total, wb_cached_bytes, wb_written_bytes;     /* cached writes accepted / their bytes / bytes the host calls have written (the drain proof at teardown) */
     u32 wb_errs;                        /* deferred host writes that failed */
     u16 dirty[BLK_DIRTY_BUCKETS];
-    struct blk_worker workers[DEV_BLK_WORKERS];
+    struct blk_worker inline_workers[DEV_BLK_WORKERS];
+    struct blk_worker *workers;
     struct dev_blk *next_blk;
     struct blk_job jobs[];              /* one per possible live chain plus the independent write-back pool */
 };
 
 static struct dev_blk *blk_list;
+#if DEV_BLK_PROFILE
+enum blk_idle_reason {
+    BLK_IDLE_ADMISSION,
+    BLK_IDLE_WRITER_CAP,
+    BLK_IDLE_SHARED_CAP,
+    BLK_IDLE_BYTE_CAP,
+    BLK_IDLE_PART_BUSY,
+    BLK_IDLE_OVERLAP,
+    BLK_IDLE_BARRIER,
+    BLK_IDLE_UNEXPLAINED,
+};
+#endif
 #if DEV_BLK_PROFILE
 static u32 blk_disk_unit;
 
@@ -290,6 +335,205 @@ blk_write_blocked(const struct blk_job *running, const struct blk_job *older, co
     return 0;
 }
 
+/* All file-part ownership is acquired atomically under b->lock, before a
+ * worker calls the host. A request may span several stripes or grow sets;
+ * walking all of them preserves one active writer per physical file. A large
+ * request may revisit a part, in which case the same batch head owns it. */
+static int
+blk_part_access(struct dev_blk *b, const struct blk_job *j,
+                struct blk_job *owner, int action)
+{
+    u64 offset = j->sec_lo * 512, left = j->write_bytes;
+
+    if (b->part_writer == NULL || left == 0 ||
+        offset > b->be.capacity || left > b->be.capacity - offset)
+        return 1;                       /* invalid I/O is rejected by the backend */
+    while (left != 0) {
+        u64 available = 0;
+        u32 part = b->be.part_at(b->be.ctx, offset, &available);
+        struct blk_job **slot;
+
+        if (part >= b->be.stripe_parts || available == 0)
+            return 0;                   /* broken geometry must not reach host I/O */
+        slot = &b->part_writer[part];
+        if (action == 0) {
+            if (*slot != NULL && *slot != owner)
+                return 0;
+        } else if (action == 1) {
+            *slot = owner;
+        } else if (*slot == owner) {
+            *slot = NULL;
+        }
+        if (available > left)
+            available = left;
+        offset += available;
+        left -= available;
+    }
+    return 1;
+}
+
+static int
+blk_single_part(struct dev_blk *b, const struct blk_job *j, u32 *part)
+{
+    u64 available = 0;
+
+    if (b->part_writer == NULL || j->write_bytes == 0)
+        return 0;
+    *part = b->be.part_at(b->be.ctx, j->sec_lo * 512, &available);
+    return *part < b->be.stripe_parts && available >= j->write_bytes;
+}
+/* Ordinary swap writes touch at most two stripe files. Keep them in each
+ * file's issue-order queue; workers select idle files, not thousands of busy
+ * global heads. Oversized requests retain the existing ordered scan. */
+static void
+blk_part_ready(struct dev_blk *b, u32 part)
+{
+    struct blk_part_queue *q = &b->part_queues[part];
+    struct blk_job *j = q->first != NULL ? q->first->job : NULL;
+
+    if (q->listed || j == NULL || !j->admitted || j->publishing ||
+        b->part_writer[part] != NULL ||
+        (b->first_flush != NULL && j->seq >= b->first_flush->seq))
+        return;
+    q->listed = 1;
+    q->ready_next = ~0u;
+    if (b->ready_part_last != ~0u)
+        b->part_queues[b->ready_part_last].ready_next = part;
+    else
+        b->ready_part_first = part;
+    b->ready_part_last = part;
+}
+
+static void
+blk_parts_refresh(struct dev_blk *b)
+{
+    if (b->part_queues != NULL)
+        for (u32 part = 0; part < b->be.stripe_parts; part++)
+            blk_part_ready(b, part);
+}
+
+static void
+blk_parts_enqueue(struct dev_blk *b, struct blk_job *j)
+{
+    u64 off = j->sec_lo * 512, left = j->write_bytes;
+    u32 parts[2], n = 0;
+
+    if (b->part_queues == NULL)
+        return;
+    while (left != 0 && n < 2) {
+        u64 available = 0;
+        u32 part = b->be.part_at(b->be.ctx, off, &available);
+
+        if (part >= b->be.stripe_parts || available == 0 || (n != 0 && part == parts[0]))
+            break;
+        parts[n++] = part;
+        if (available > left)
+            available = left;
+        off += available;
+        left -= available;
+    }
+    if (left != 0 || n == 0) {
+        b->wide_queued++;
+        return;
+    }
+    j->part_links = (u8)n;
+    for (u32 i = 0; i < n; i++) {
+        struct blk_part_queue *q = &b->part_queues[parts[i]];
+        struct blk_part_link *link = &j->part_link[i];
+
+        link->next = NULL;
+        link->job = j;
+        link->part = parts[i];
+        if (q->last != NULL)
+            q->last->next = link;
+        else
+            q->first = link;
+        q->last = link;
+        blk_part_ready(b, parts[i]);
+    }
+}
+
+static void
+blk_parts_unlink(struct dev_blk *b, struct blk_job *j)
+{
+    if (b->part_queues == NULL)
+        return;
+    if (j->part_links == 0) {
+        b->wide_queued--;
+        return;
+    }
+    for (u32 i = 0; i < j->part_links; i++) {
+        struct blk_part_link *link = &j->part_link[i];
+        struct blk_part_queue *q = &b->part_queues[link->part];
+        struct blk_part_link **pp = &q->first, *prev = NULL;
+
+        while (*pp != link) {
+            prev = *pp;
+            pp = &prev->next;
+        }
+        *pp = link->next;
+        if (q->last == link)
+            q->last = prev;
+        blk_part_ready(b, link->part);
+    }
+    j->part_links = 0;
+}
+
+static u32
+blk_ready_pop(struct dev_blk *b)
+{
+    u32 part = b->ready_part_first;
+    struct blk_part_queue *q = &b->part_queues[part];
+
+    b->ready_part_first = q->ready_next;
+    if (b->ready_part_first == ~0u)
+        b->ready_part_last = ~0u;
+    q->listed = 0;
+    return part;
+}
+
+
+/* A host file with a short read already in progress must not start another
+ * write. The normal picker gives queued short reads first turn; this protects
+ * their host call from the next worker that becomes free. */
+static int
+blk_part_short_read_active(struct dev_blk *b, const struct blk_job *write)
+{
+    for (const struct blk_job *r = b->active_reads; r != NULL; r = r->read_next) {
+        u64 offset = r->sec_lo * 512, left = r->read_bytes;
+
+        if (left == 0 || left > BLK_SMALL_READ_BYTES ||
+            offset > b->be.capacity || left > b->be.capacity - offset)
+            continue;
+        while (left != 0) {
+            u64 available = 0;
+            u32 part = b->be.part_at(b->be.ctx, offset, &available);
+            u64 woff = write->sec_lo * 512, wleft = write->write_bytes;
+
+            if (part >= b->be.stripe_parts || available == 0)
+                break;
+            while (wleft != 0) {
+                u64 wavailable = 0;
+                u32 wpart = b->be.part_at(b->be.ctx, woff, &wavailable);
+
+                if (wpart == part)
+                    return 1;
+                if (wpart >= b->be.stripe_parts || wavailable == 0)
+                    break;
+                if (wavailable > wleft)
+                    wavailable = wleft;
+                woff += wavailable;
+                wleft -= wavailable;
+            }
+            if (available > left)
+                available = left;
+            offset += available;
+            left -= available;
+        }
+    }
+    return 0;
+}
+
 static int
 blk_read_blocked(const struct dev_blk *b, const struct blk_job *job)
 {
@@ -298,10 +542,12 @@ blk_read_blocked(const struct dev_blk *b, const struct blk_job *job)
     /* A bucket may be dirty anywhere within 64 KiB, or because of a 64 MiB alias.
      * Only actual overlap gates reads; a running FLUSH cannot change read data. */
     for (const struct blk_job *w = b->running; w != NULL; w = w->run_next)
-        if (!w->is_flush && w->seq < job->seq && blk_overlaps(w, job))
+        if (!w->is_flush && w->seq < job->seq && blk_overlaps(w, job) &&
+            (!b->swap_cache || !w->cached))
             return 1;
     for (const struct blk_job *w = b->writes.first; w != NULL; w = w->next)
-        if (!w->is_flush && w->seq < job->seq && blk_overlaps(w, job))
+        if (!w->is_flush && w->seq < job->seq && blk_overlaps(w, job) &&
+            (!b->swap_cache || !w->cached || w->publishing))
             return 1;
     return 0;
 }
@@ -326,10 +572,10 @@ blk_park(struct dev_blk *b, struct blk_job *j)
 static int
 blk_admission_fits(const struct dev_blk *b, const struct blk_job *j)
 {
-    return b->admitted_jobs < BLK_ADMIT_WRITE_JOBS &&
+    return b->admitted_jobs < b->admit_job_limit &&
            (b->admitted_jobs == 0 ||
-            (j->write_bytes <= BLK_ADMIT_WRITE_BYTES &&
-             b->admitted_bytes <= BLK_ADMIT_WRITE_BYTES - j->write_bytes));
+            (j->write_bytes <= b->admit_byte_limit &&
+             b->admitted_bytes <= b->admit_byte_limit - j->write_bytes));
 }
 
 static void
@@ -341,10 +587,27 @@ blk_admit(struct dev_blk *b, struct blk_job *j)
     b->parked[j->qidx].admitted_jobs++;
     b->parked[j->qidx].admitted_bytes += j->write_bytes;
     b->parked[j->qidx].ready_jobs++;
+    if (b->part_queues != NULL)
+        for (u32 i = 0; i < j->part_links; i++)
+            blk_part_ready(b, j->part_link[i].part);
 }
 
-/* Admit one head per queue in rotation. Before a flush, spend credits on
- * older heads only; otherwise a younger write can strand that epoch. */
+/* An admitted younger write cannot run past an older parked overlapping one.
+ * If the younger write consumes the last credit the older head needs, neither
+ * can ever run. Walk issue order, not per-vq heads: a parked predecessor may
+ * itself be behind another head on its virtqueue. */
+static int
+blk_older_parked_overlap(const struct dev_blk *b, const struct blk_job *j)
+{
+    for (const struct blk_job *w = b->writes.first; w != NULL && w != j; w = w->next)
+        if (!w->is_flush && !w->admitted && blk_overlaps(w, j))
+            return 1;
+    return 0;
+}
+
+/* Admit parked heads in rotation, but reserve enough credit for the oldest
+ * eligible head before admitting a younger disjoint head. Otherwise younger
+ * overlapping writes could fill the budget and deadlock behind that head. */
 static int
 blk_promote(struct dev_blk *b)
 {
@@ -370,8 +633,10 @@ blk_promote(struct dev_blk *b)
         }
         /* Only a single oversized job may be admitted. Stop taking smaller
          * successors until the existing host obligations have drained. */
-        if (oldest != NULL && oldest->write_bytes > BLK_ADMIT_WRITE_BYTES &&
+        if (oldest != NULL && oldest->write_bytes > b->admit_byte_limit &&
             b->admitted_jobs != 0)
+            break;
+        if (oldest != NULL && !blk_admission_fits(b, oldest))
             break;
         for (u32 n = 0; n < b->nqueues; n++) {
             u32 idx = (b->next_parked_q + n) % b->nqueues;
@@ -379,11 +644,12 @@ blk_promote(struct dev_blk *b)
             struct blk_job *j = q->first;
 
             if (j == NULL || (eligible != 0 && j->seq > fence) ||
-                !blk_admission_fits(b, j))
+                !blk_admission_fits(b, j) ||
+                (j != oldest && blk_older_parked_overlap(b, j)))
                 continue;
-            if (eligible > 1 && b->admitted_jobs != 0 &&
-                (q->admitted_jobs >= (BLK_ADMIT_WRITE_JOBS + b->nqueues - 1) / b->nqueues ||
-                 q->admitted_bytes >= (BLK_ADMIT_WRITE_BYTES + b->nqueues - 1) / b->nqueues))
+            if (eligible > 1 && j != oldest && b->admitted_jobs != 0 &&
+                (q->admitted_jobs >= (b->admit_job_limit + b->nqueues - 1) / b->nqueues ||
+                 q->admitted_bytes >= (b->admit_byte_limit + b->nqueues - 1) / b->nqueues))
                 continue;
             q->first = j->park_next;
             if (q->first == NULL)
@@ -435,6 +701,10 @@ blk_unlink(struct blk_queue *q, struct blk_job *prev, struct blk_job *job)
 static void
 blk_unlink_write(struct dev_blk *b, struct blk_job *prev, struct blk_job *job)
 {
+    if (b->part_queues != NULL)
+        blk_parts_unlink(b, job);
+    if (job->next != NULL)
+        job->next->write_prev = prev;
     blk_unlink(&b->writes, prev, job);
     if (!job->is_flush && job->admitted)
         b->parked[job->qidx].ready_jobs--;
@@ -449,6 +719,7 @@ blk_advance_flush(struct dev_blk *b)
             b->first_flush = j;
             break;
         }
+    blk_parts_refresh(b);
 }
 
 static void
@@ -475,12 +746,12 @@ blk_pick_read(struct dev_blk *b, int urgent_only)
     struct blk_queue *q = &b->small_reads;
     struct blk_job *prev, *j;
 
-    if (b->readers + b->writers == DEV_BLK_WORKERS)
+    if (b->readers + b->writers == b->worker_limit)
         return NULL;
     /* Avoid a full bulk-queue scan for every page fault while retaining FIFO
      * within each size class and reserving a worker for short reads. */
     for (int small = 1; small >= urgent_only; small--, q = &b->reads) {
-        if (!small && (b->bulk_readers + b->writers >= DEV_BLK_WORKERS - 1 ||
+        if (!small && (b->bulk_readers + b->writers >= b->worker_limit - 1 ||
                        b->active_read_bytes >= BLK_BULK_READ_BYTES))
             break;
         prev = NULL;
@@ -499,6 +770,8 @@ blk_pick_read(struct dev_blk *b, int urgent_only)
             blk_unlink(q, prev, j);
 #if DEV_BLK_PROFILE
             j->io.read_take_tsc = lkl_ft_tsc();
+            dev_blk_latency_record(&b->profile.read_queue,
+                                   j->io.read_take_tsc - j->io.read_issue_tsc);
             j->io.read_writers_at_take = (u8)b->writers;
             blk_profile_take(b, j);
 #endif
@@ -521,15 +794,16 @@ blk_pick_write(struct dev_blk *b, int dead)
     const int barrier = b->running != NULL && b->running->is_flush;
     u32 room, limit, preferred = 0;
     int fair = 0;
-    /* Preserve three active writers; bulk reads share four slots with them. */
-    if (b->writers >= 3) {
+    /* Striped disks use a writer per distinct part; legacy disks retain
+     * three active writers. The final worker is reserved for short reads. */
+    if (b->writers >= b->writer_limit) {
 #if DEV_BLK_PROFILE
         if (q->first != NULL)
             b->profile.queue.cap_writers++;
 #endif
         return NULL;
     }
-    if (b->writers + b->bulk_readers >= DEV_BLK_WORKERS - 1) {
+    if (b->writers + b->bulk_readers >= b->worker_limit - 1) {
 #if DEV_BLK_PROFILE
         if (q->first != NULL)
             b->profile.queue.cap_shared++;
@@ -547,6 +821,59 @@ blk_pick_write(struct dev_blk *b, int dead)
            DEV_BLK_BATCH_BYTES - b->active_write_bytes : 0;
     limit = (b->small_reads.first != NULL || b->reads.first != NULL || b->readers != 0) &&
             room > BLK_MIXED_BATCH_BYTES ? BLK_MIXED_BATCH_BYTES : room;
+    if (b->part_writer != NULL && limit > BLK_STRIPE_BATCH_BYTES)
+        limit = BLK_STRIPE_BATCH_BYTES;
+    /* Every ordinary write is indexed in every host part it touches. The
+     * head of each FIFO is oldest for that file, so a candidate that heads
+     * all its parts cannot pass an older overlapping write. FLUSH and wider
+     * writes use the original ordered scan until they leave the queue. */
+    if (!dead && b->part_queues != NULL && b->wide_queued == 0) {
+        for (u32 tried = 0; tried < b->be.stripe_parts &&
+             b->ready_part_first != ~0u; tried++) {
+            u32 part = blk_ready_pop(b);
+            struct blk_part_link *link = b->part_queues[part].first;
+            int all_heads = 1;
+
+            if (link == NULL || b->part_writer[part] != NULL)
+                continue;
+            j = link->job;
+            if (!j->admitted || j->publishing ||
+                (b->first_flush != NULL && j->seq >= b->first_flush->seq))
+                continue;
+            for (u32 i = 0; i < j->part_links; i++) {
+                struct blk_part_link *other = &j->part_link[i];
+
+                if (b->part_queues[other->part].first != other) {
+                    all_heads = 0;
+                    break;
+                }
+            }
+            if (!all_heads)
+                continue;
+            if (!blk_part_access(b, j, NULL, 0) || blk_part_short_read_active(b, j)) {
+#if DEV_BLK_PROFILE
+                b->profile.queue.cap_part++;
+#endif
+                continue;
+            }
+            if (blk_older_read_overlap(b, j)) {
+#if DEV_BLK_PROFILE
+                b->profile.queue.overlap++;
+#endif
+                continue;
+            }
+            if (b->active_write_bytes != 0 && j->write_bytes > room) {
+#if DEV_BLK_PROFILE
+                b->profile.queue.cap_bytes++;
+#endif
+                return NULL;            /* let the older head's byte budget drain */
+            }
+            prev = j->write_prev;
+            nx = j->next;
+            goto start_write;
+        }
+        return NULL;
+    }
     if (!dead && b->nqueues > 1) {
         for (u32 n = 0; n < b->nqueues; n++) {
             u32 idx = (b->next_write_q + n) % b->nqueues;
@@ -599,6 +926,15 @@ retry_without_queue:
                 older = j;
             goto skip;
         }
+        if (b->part_writer != NULL && !j->is_flush &&
+            (!blk_part_access(b, j, NULL, 0) || blk_part_short_read_active(b, j))) {
+#if DEV_BLK_PROFILE
+            b->profile.queue.cap_part++;
+#endif
+            if (older == NULL)
+                older = j;
+            goto skip;
+        }
         /* Don't let smaller successors starve a write that needs the budget to drain. */
         if (b->active_write_bytes != 0 && j->write_bytes > room) {
 #if DEV_BLK_PROFILE
@@ -606,6 +942,7 @@ retry_without_queue:
 #endif
             break;
         }
+start_write:
 #if DEV_BLK_PROFILE
         blk_profile_take(b, j);
 #endif
@@ -617,16 +954,23 @@ retry_without_queue:
         struct blk_job *tail = j;
         u32 bytes = j->write_bytes;
         unsigned n = j->cached ? 1 : (unsigned)j->io.count;
+        u32 batch_part = 0;
+        int single_part = blk_single_part(b, j, &batch_part);
 
         j->run_next = running;
         b->running = j;
         /* The mixed limit applies to merging, never to an individual guest request. */
-        while (bytes != 0 && bytes < limit && (nx = prev != NULL ? prev->next : q->first) != NULL &&
+        while (bytes != 0 && bytes < limit && (b->part_writer == NULL || single_part) &&
+               (nx = prev != NULL ? prev->next : q->first) != NULL &&
                nx->admitted && !nx->publishing && nx->write_bytes != 0 &&
                nx->cached == j->cached && nx->epoch == j->epoch &&
                nx->sec_lo == tail->sec_hi &&
                nx->io.prio == j->io.prio && nx->write_bytes <= limit - bytes) {
             const unsigned extra = !nx->cached ? (unsigned)nx->io.count : (tail->wb_off + tail->write_bytes != nx->wb_off);
+            u32 next_part = 0;
+            if (b->part_writer != NULL &&
+                (!blk_single_part(b, nx, &next_part) || next_part != batch_part))
+                break;
 
             /* The candidate is adjacent to, not overlapping, every member already batched. */
             if (n + extra > DEV_BLK_MAX_SEGMENTS || blk_write_blocked(running, older, nx) ||
@@ -644,6 +988,9 @@ retry_without_queue:
             bytes += nx->write_bytes;
             n += extra;
         }
+        if (b->part_writer != NULL)
+            for (struct blk_job *m = j; m != NULL; m = m->batch_next)
+                (void)blk_part_access(b, m, j, 1);
         b->read_streak = 0;
         b->writers++;
 #if DEV_BLK_PROFILE
@@ -673,9 +1020,12 @@ pick_runnable(struct dev_blk *b, int dead)
         blk_drop_queue(b, &b->reads);
         return blk_pick_write(b, 1);
     }
-    /* A swap-in cluster or executable refault must not join the write
-     * fairness rotation. Three write callers can run, but the remaining
-     * worker is always available for a non-overlapping short read. */
+    /* Short reads retain priority, but once eight have passed an eligible
+     * queued write (including FLUSH), give a free writer slot its turn. The
+     * final worker remains available for short reads while writers run. */
+    if (b->writes.first != NULL && b->read_streak >= BLK_READ_BURST &&
+        (j = blk_pick_write(b, 0)) != NULL)
+        return j;
     if (b->small_reads.first != NULL && (j = blk_pick_read(b, 1)) != NULL) {
 #if DEV_BLK_PROFILE
         if (b->writes.first != NULL)
@@ -691,8 +1041,7 @@ pick_runnable(struct dev_blk *b, int dead)
 #endif
         return j != NULL ? j : blk_pick_write(b, 0);
     }
-    j = blk_pick_write(b, 0);
-    return j != NULL ? j : blk_pick_read(b, 0);
+    return blk_pick_read(b, 0);
 }
 
 /* Under b->lock. Leave completed cache entries in the ring until its allocation-order prefix is done. */
@@ -721,7 +1070,7 @@ blk_wb_reap(struct dev_blk *b)
 {
     struct blk_job *job;
 
-    while ((job = b->wb_first) != NULL && job->wb_done) {
+    while ((job = b->wb_first) != NULL && job->wb_done && job->cache_readers == 0) {
         b->wb_first = job->wb_next;
         b->wb_live--;
         job->next = b->available;
@@ -745,6 +1094,111 @@ blk_done(struct dev_blk *b)
 {
     __atomic_add_fetch(&b->done, 1, __ATOMIC_SEQ_CST);
     lkl_host_wake(&b->done);
+}
+
+/* The swap cache can answer a complete read without touching the host file.
+ * For a partially cached read, overlay the pinned acknowledged writes onto
+ * the host result in issue order. A writer may finish meanwhile, but its
+ * ring slot cannot be reused until this reader drops its reference. */
+static void
+blk_cache_copy(struct dev_iovec *iov, int count, u64 dst_off, const u8 *src, u64 bytes)
+{
+    for (int i = 0; i < count && bytes != 0; i++) {
+        u64 take;
+
+        if (dst_off >= iov[i].iov_len) {
+            dst_off -= iov[i].iov_len;
+            continue;
+        }
+        take = iov[i].iov_len - dst_off;
+        if (take > bytes)
+            take = bytes;
+        dev_memcpy((u8 *)iov[i].iov_base + dst_off, src, take);
+        src += take;
+        bytes -= take;
+        dst_off = 0;
+    }
+}
+
+static int
+blk_swap_read(struct blk_worker *worker, struct blk_job *j)
+{
+    struct dev_blk *b = worker->disk;
+    struct blk_job **pinned = worker->cache_pins;
+    u64 covered[BLK_SMALL_READ_BYTES / 512 / 64] = {0};
+    u32 n = 0, sectors = j->read_bytes <= BLK_SMALL_READ_BYTES ?
+                       (j->read_bytes + 511) / 512 : 0;
+    int full = sectors != 0, st;
+    u32 live_before, live_after;
+
+    lkl_host_hlock_lock(b->lock);
+    if (b->swap_err) {
+        lkl_host_hlock_unlock(b->lock);
+        return DEV_BLK_STATUS_IOERR;
+    }
+    for (struct blk_job *w = b->wb_first; w != NULL; w = w->wb_next) {
+        if (w->seq >= j->seq || !blk_overlaps(w, j))
+            continue;
+        /* b->wb_live <= DEV_BLK_SWAP_WB_JOBS. Ring entries are not freed
+         * while pinned, so this bound also holds across a host preadv. */
+        w->cache_readers++;
+        pinned[n++] = w;
+        if (sectors != 0) {
+            u64 lo = w->sec_lo > j->sec_lo ? w->sec_lo : j->sec_lo;
+            u64 hi = w->sec_hi < j->sec_hi ? w->sec_hi : j->sec_hi;
+
+            for (u64 sec = lo; sec < hi && sec - j->sec_lo < sectors; sec++)
+                covered[(sec - j->sec_lo) / 64] |= 1ull << ((sec - j->sec_lo) % 64);
+        }
+    }
+    lkl_host_hlock_unlock(b->lock);
+    for (u32 sec = 0; sec < sectors; sec++)
+        if ((covered[sec / 64] & (1ull << (sec % 64))) == 0) {
+            full = 0;
+            break;
+        }
+
+    st = full ? DEV_BLK_STATUS_OK : b->be.request(b->be.ctx, &j->io);
+    if (st == DEV_BLK_STATUS_OK && n != 0) {
+        /* file_io consumes owned iovecs; reconstruct the guest destination
+         * after the host call before applying the most recent cached data. */
+        dev_virtio_req_slice(j->req, 1, worker->vec, (u32)j->io.count);
+        for (u32 i = 0; i < n; i++) {
+            struct blk_job *w = pinned[i];
+            u64 lo = w->sec_lo > j->sec_lo ? w->sec_lo : j->sec_lo;
+            u64 hi = w->sec_hi < j->sec_hi ? w->sec_hi : j->sec_hi;
+
+            blk_cache_copy(worker->vec, j->io.count, (lo - j->sec_lo) * 512,
+                           b->wb_buf + w->wb_off + (lo - w->sec_lo) * 512,
+                           (hi - lo) * 512);
+        }
+    }
+    lkl_host_hlock_lock(b->lock);
+    if (b->swap_err)
+        st = DEV_BLK_STATUS_IOERR;
+    live_before = b->wb_live;
+    if (st == DEV_BLK_STATUS_OK && full) {
+        DEV_ATOMIC_ADD(&dev_stats.blk_read_ops, 1);
+        DEV_ATOMIC_ADD(&dev_stats.blk_read_bytes, j->read_bytes);
+#if DEV_BLK_PROFILE
+        __atomic_fetch_add(&b->profile.swap_cache_full_reads, 1, __ATOMIC_RELAXED);
+#endif
+    }
+#if DEV_BLK_PROFILE
+    if (st == DEV_BLK_STATUS_OK && !full && n != 0)
+        __atomic_fetch_add(&b->profile.swap_cache_partial_reads, 1, __ATOMIC_RELAXED);
+#endif
+    for (u32 i = 0; i < n; i++)
+        pinned[i]->cache_readers--;
+    if (n != 0)
+        blk_wb_reap(b);
+    live_after = b->wb_live;
+    lkl_host_hlock_unlock(b->lock);
+    if (live_after != live_before)
+        blk_kick(b);
+    if (live_before != 0 && live_after == 0)
+        blk_done(b);
+    return st;
 }
 
 /* Wait (DEAD-agnostic) until *state reaches 3.  bound_ms 0 = until it does. */
@@ -818,6 +1272,10 @@ blk_complete(struct dev_blk *b, struct blk_job *job, int st, lkl_u64 take, lkl_u
     if (st != DEV_BLK_STATUS_OK)
         DEV_ATOMIC_ADD(&dev_stats.blk_errors, 1);
     *job->status = (u8)st;
+#if DEV_BLK_PROFILE
+    if (type == DEV_BLK_TYPE_WRITE)
+        dev_blk_latency_record(&b->profile.write_queue, take - enq);
+#endif
     lkl_host_hlock_lock(b->lock);
     if (ordered) {
         if (blk_unrun(b, job))
@@ -836,9 +1294,14 @@ blk_complete(struct dev_blk *b, struct blk_job *job, int st, lkl_u64 take, lkl_u
             b->active_read_bytes -= job->read_bytes;
         }
     }
+    if (b->part_queues != NULL && b->writes.first != NULL)
+        blk_parts_refresh(b);
     b->posted--;                       /* release the transport head only after completion */
-    if (!ordered && b->small_reads.first != NULL)
-        kick = 1;                       /* urgent reads can use the released slot */
+    if (!ordered && (b->small_reads.first != NULL ||
+        (b->writes.first != NULL &&
+         (b->part_queues == NULL || b->wide_queued != 0 ||
+          b->ready_part_first != ~0u))))
+        kick = 1;                       /* a read may have unblocked a popped part head */
     job->next = b->available;
     b->available = job;
     lkl_host_hlock_unlock(b->lock);
@@ -867,6 +1330,9 @@ blk_worker(void *arg)
     int st, stop;
     lkl_u64 ft_take, ft_done;
     struct lkl_mw_w mw = LKL_MW_W(LKL_MW_SITE("blk.worker"));
+#if DEV_BLK_PROFILE
+    struct dev_blk_queue_profile *p = &b->profile.queue;
+#endif
 
     for (;;) {
         u32 seen = __atomic_load_n(&b->kick, __ATOMIC_SEQ_CST);
@@ -897,13 +1363,68 @@ blk_worker(void *arg)
             blk_done(b);
             continue;
         }
+#if DEV_BLK_PROFILE
+        u64 before_writers = p->cap_writers, before_shared = p->cap_shared;
+        u64 before_bytes = p->cap_bytes, before_part = p->cap_part;
+        u64 before_overlap = p->overlap, before_barrier = p->barrier;
+        int pending_writes = b->writes.first != NULL;
+        lkl_u64 pick_start = lkl_ft_tsc(), pick_cycles;
+#endif
         job = pick_runnable(b, lkl_host_is_dead());
+#if DEV_BLK_PROFILE
+        pick_cycles = lkl_ft_tsc() - pick_start;
+        if (pending_writes) {
+            p->pick_calls++;
+            p->pick_cycles += pick_cycles;
+            if (p->pick_max_cycles < pick_cycles)
+                p->pick_max_cycles = pick_cycles;
+        }
+#endif
         if (job == NULL) {
             stop = b->stopping;
+#if DEV_BLK_PROFILE
+            int idle_reason = BLK_IDLE_UNEXPLAINED;
+            u64 idle_start = 0;
+            u32 ready = 0;
+
+            if (pending_writes && !stop && !lkl_host_is_dead()) {
+                for (u32 n = 0; n < b->nqueues; n++)
+                    ready += b->parked[n].ready_jobs;
+                if (ready == 0 && !b->writes.first->is_flush)
+                    idle_reason = BLK_IDLE_ADMISSION;
+                else if (p->cap_writers != before_writers)
+                    idle_reason = BLK_IDLE_WRITER_CAP;
+                else if (p->cap_shared != before_shared)
+                    idle_reason = BLK_IDLE_SHARED_CAP;
+                else if (p->barrier != before_barrier)
+                    idle_reason = BLK_IDLE_BARRIER;
+                else if (p->cap_bytes != before_bytes)
+                    idle_reason = BLK_IDLE_BYTE_CAP;
+                else if (p->cap_part != before_part)
+                    idle_reason = BLK_IDLE_PART_BUSY;
+                else if (p->overlap != before_overlap)
+                    idle_reason = BLK_IDLE_OVERLAP;
+                idle_start = lkl_ft_tsc();
+            }
+#endif
             lkl_host_hlock_unlock(b->lock);
             if (stop)
                 break;
             (void)lkl_mw_wait_ms_teardown(&mw, &b->kick, seen, BLK_IDLE_MS);
+#if DEV_BLK_PROFILE
+            if (idle_start != 0) {
+                u64 idle_cycles = lkl_ft_tsc() - idle_start;
+
+                lkl_host_hlock_lock(b->lock);
+                if (b->writes.first != NULL) {
+                    p->idle_waits[idle_reason]++;
+                    p->idle_cycles[idle_reason] += idle_cycles;
+                    p->idle_ready_sum += ready;
+                    p->idle_running_sum += b->writers;
+                }
+                lkl_host_hlock_unlock(b->lock);
+            }
+#endif
             continue;
         }
         lkl_mw_found(&mw, &b->kick);
@@ -922,9 +1443,14 @@ blk_worker(void *arg)
             if (flush_err)
                 DEV_ATOMIC_ADD(&dev_stats.blk_errors, 1);
             lkl_host_hlock_lock(b->lock);
+            if (b->part_writer != NULL)
+                for (m = job; m != NULL; m = m->batch_next)
+                    (void)blk_part_access(b, m, job, 2);
             if (flush_err) {
                 b->wb_err = 1;              /* the guest was told "written": the next FLUSH tells it otherwise */
                 b->wb_errs++;
+                if (b->swap_cache)
+                    b->swap_err = 1;        /* never return stale host data after losing an ACKed swap write */
             }
             for (m = job; m != NULL; m = m->batch_next) {
                 blk_unrun(b, m);
@@ -935,6 +1461,7 @@ blk_worker(void *arg)
             }
             b->writers--;
             blk_wb_reap(b);
+            blk_parts_refresh(b);
             k = b->wb_live;
             lkl_host_hlock_unlock(b->lock);
             __atomic_sub_fetch(&b->ft_inflight, n, __ATOMIC_RELAXED);
@@ -964,9 +1491,18 @@ blk_worker(void *arg)
                 job->io.buf = worker->vec;
                 job->io.buf_owned = 1;
             }
-            st = b->be.request(b->be.ctx, &job->io);
+            st = b->swap_cache && job->is_read ?
+                 blk_swap_read(worker, job) : b->be.request(b->be.ctx, &job->io);
         }
         ft_done = lkl_ft_tsc();
+        if (b->part_writer != NULL && !job->is_read && !job->is_flush) {
+            struct blk_job *m;
+
+            lkl_host_hlock_lock(b->lock);
+            for (m = job; m != NULL; m = m->batch_next)
+                (void)blk_part_access(b, m, job, 2);
+            lkl_host_hlock_unlock(b->lock);
+        }
         do {
             struct blk_job *next = job->batch_next;
 
@@ -987,6 +1523,9 @@ blk_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
     u8 *t;
     u32 type, ft_depth, bytes = 0, write_bytes = 0, i;
     u32 live = 0;
+#if DEV_BLK_PROFILE
+    lkl_u64 cached_enq = 0;
+#endif
     void *wb_submit_lock = NULL;
     long woff = -1;
 
@@ -1045,8 +1584,10 @@ blk_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
     job->wb_next = NULL;
     job->cached = 0;
     job->wb_done = 0;
+    job->cache_readers = 0;
     job->admitted = 0;
     job->publishing = 0;
+    job->part_links = 0;
     job->qidx = (u32)q;
     job->seq = ++b->next_seq;
     job->epoch = b->epoch;
@@ -1072,7 +1613,7 @@ blk_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
             if (b->wb_buf != NULL && !b->be.read_only && write_bytes != 0 &&
                 write_bytes <= DEV_BLK_WB_MAXREQ && req->buf_count <= DEV_VIRTIO_REQ_MAX_BUFS) {
                 job->publishing = 1;
-                if (b->wb_live < DEV_BLK_WB_JOBS)
+                if (b->wb_live < b->wb_job_limit)
                     woff = blk_wb_alloc(b, bytes);
             }
         } else {
@@ -1095,11 +1636,15 @@ blk_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
     if (woff < 0)
         blk_profile_enqueue(b, job, ft_depth);
 #endif
+    if (pending == &b->writes)
+        job->write_prev = pending->last;
     if (pending->last != NULL)
         pending->last->next = job;
     else
         pending->first = job;
     pending->last = job;
+    if (pending == &b->writes)
+        blk_parts_enqueue(b, job);
     if (job->is_flush && b->first_flush == NULL)
         b->first_flush = job;
     lkl_host_hlock_unlock(b->lock);
@@ -1130,12 +1675,19 @@ blk_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
         b->posted--;                   /* WB has copied the payload and returns its head */
 #if DEV_BLK_PROFILE
         blk_profile_enqueue(b, job, ft_depth);
+        cached_enq = job->ft_enq;
 #endif
         job->publishing = 0;
+        if (b->part_queues != NULL)
+            for (u32 n = 0; n < job->part_links; n++)
+                blk_part_ready(b, job->part_link[n].part);
         lkl_host_hlock_unlock(b->lock);
     } else if (job->publishing) {
         lkl_host_hlock_lock(b->lock);
         job->publishing = 0;
+        if (b->part_queues != NULL)
+            for (u32 n = 0; n < job->part_links; n++)
+                blk_part_ready(b, job->part_link[n].part);
         lkl_host_hlock_unlock(b->lock);
     }
     if (wb_submit_lock != NULL)
@@ -1143,6 +1695,10 @@ blk_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
     LKL_FT_VALUE("#blk.qdepth", ft_depth);
     if (woff >= 0) {
         LKL_FT_VALUE("#blk.wb_live", live);
+#if DEV_BLK_PROFILE
+        if (b->swap_cache)
+            dev_blk_latency_record(&b->profile.write_queue, lkl_ft_tsc() - cached_enq);
+#endif
         *t = DEV_BLK_STATUS_OK;
         dev_virtio_req_complete(req, 1);
     }
@@ -1204,7 +1760,7 @@ blk_shutdown(struct dev_vdev *dev)
             lkl_host_hlock_unlock(b->lock);
             lkl_printf("ps5: blk wb drain begin: live=%u cached_writes=%llu cached_bytes=%llu written_bytes=%llu dead=%d\n", live0, (unsigned long long)cached, (unsigned long long)cbytes,
                        (unsigned long long)wbytes0, lkl_host_is_dead() ? 1 : 0);
-            waited = blk_wb_drain(b, 10000);
+            waited = blk_wb_drain(b, b->swap_cache ? 30000u : 10000u);
             lkl_host_hlock_lock(b->lock);
             live1 = b->wb_live; errs = b->wb_errs; wbytes1 = b->wb_written_bytes;
             lkl_host_hlock_unlock(b->lock);
@@ -1244,6 +1800,12 @@ blk_release(struct dev_vdev *dev)
         lkl_host_hlock_free(b->wb_submit_lock);
     if (b->wb_buf != NULL)
         dev_free(b->wb_buf);
+    if (b->part_writer != NULL)
+        dev_free(b->part_writer);
+    if (b->part_queues != NULL)
+        dev_free(b->part_queues);
+    if (b->workers != NULL && b->workers != b->inline_workers)
+        dev_free(b->workers);
     dev_free(b);
 }
 
@@ -1272,12 +1834,16 @@ dev_blk_add(const struct dev_blk_backend *be, u32 nqueues, int *id_out)
     if (be == NULL)
         return LKL_EINVAL;
     if (be->request == NULL || be->capacity == 0 || (be->capacity & 511) != 0 ||
+        (be->stripe_parts != 0 && be->part_at == NULL) ||
+        (be->stripe_parts == 0 && be->part_at != NULL) ||
         nqueues == 0 || nqueues > LKL_BOOT_MAX_CPUS) {
         if (be->release != NULL)
             be->release(be->ctx);
         return LKL_EINVAL;
     }
-    njobs = nqueues * DEV_BLK_QUEUE_DEPTH + DEV_BLK_WB_JOBS;   /* indirect chains use one ring entry */
+    njobs = nqueues * DEV_BLK_QUEUE_DEPTH +
+            (be->swap && LKL_TARGET_BLK_WB_BYTES != 0 ?
+             DEV_BLK_SWAP_WB_JOBS : DEV_BLK_WB_JOBS);
     b = dev_alloc(sizeof(*b) + njobs * sizeof(b->jobs[0]));
     if (b == NULL) {
         if (be->release != NULL)
@@ -1286,6 +1852,39 @@ dev_blk_add(const struct dev_blk_backend *be, u32 nqueues, int *id_out)
     }
     b->be = *be;
     b->nqueues = nqueues;
+    b->worker_limit = DEV_BLK_WORKERS;
+    b->writer_limit = 3;
+    b->workers = b->inline_workers;
+    b->admit_job_limit = BLK_ADMIT_WRITE_JOBS;
+    b->admit_byte_limit = BLK_ADMIT_WRITE_BYTES;
+    b->wb_job_limit = DEV_BLK_WB_JOBS;
+    if (be->stripe_parts != 0) {
+        b->writer_limit = be->stripe_parts < DEV_BLK_MAX_STRIPE_WORKERS - 1 ?
+                          be->stripe_parts : DEV_BLK_MAX_STRIPE_WORKERS - 1;
+        b->worker_limit = b->writer_limit + 1;
+        b->part_writer = dev_alloc((unsigned long)be->stripe_parts * sizeof(*b->part_writer));
+        if (b->part_writer == NULL) {
+            blk_release(&b->dev);
+            return LKL_ENOMEM;
+        }
+        dev_memset(b->part_writer, 0,
+                   (unsigned long)be->stripe_parts * sizeof(*b->part_writer));
+        b->part_queues = dev_alloc((unsigned long)be->stripe_parts * sizeof(*b->part_queues));
+        if (b->part_queues == NULL) {
+            blk_release(&b->dev);
+            return LKL_ENOMEM;
+        }
+        dev_memset(b->part_queues, 0,
+                   (unsigned long)be->stripe_parts * sizeof(*b->part_queues));
+        b->ready_part_first = b->ready_part_last = ~0u;
+        if (b->worker_limit > DEV_BLK_WORKERS) {
+            b->workers = dev_alloc(b->worker_limit * sizeof(*b->workers));
+            if (b->workers == NULL) {
+                blk_release(&b->dev);
+                return LKL_ENOMEM;
+            }
+        }
+    }
 #if DEV_BLK_PROFILE
     b->disk_unit = blk_disk_unit++;
     if (b->be.profile_bind != NULL)
@@ -1314,8 +1913,17 @@ dev_blk_add(const struct dev_blk_backend *be, u32 nqueues, int *id_out)
         b->available = &b->jobs[j];
     }
     if (LKL_TARGET_BLK_WB_BYTES != 0 && !be->read_only && !be->write_through) {
-        b->wb_buf = dev_alloc(LKL_TARGET_BLK_WB_BYTES);
-        b->wb_size = b->wb_buf != NULL ? LKL_TARGET_BLK_WB_BYTES : 0;
+        b->swap_cache = be->swap;
+        b->wb_job_limit = be->swap ? DEV_BLK_SWAP_WB_JOBS : DEV_BLK_WB_JOBS;
+        b->admit_job_limit = be->swap ? BLK_SWAP_ADMIT_WRITE_JOBS : BLK_ADMIT_WRITE_JOBS;
+        b->admit_byte_limit = be->swap ? BLK_SWAP_ADMIT_WRITE_BYTES : BLK_ADMIT_WRITE_BYTES;
+        b->wb_size = be->swap ? LKL_TARGET_BLK_WB_BYTES * BLK_SWAP_WB_MULTIPLIER :
+                                LKL_TARGET_BLK_WB_BYTES;
+        b->wb_buf = dev_alloc(b->wb_size);
+        if (b->wb_buf == NULL) {
+            b->swap_cache = 0;
+            b->wb_size = 0;
+        }
         if (b->wb_buf != NULL && nqueues > 1) {
             b->wb_submit_lock = lkl_host_hlock_alloc();
             if (b->wb_submit_lock == NULL) {
@@ -1329,7 +1937,7 @@ dev_blk_add(const struct dev_blk_backend *be, u32 nqueues, int *id_out)
         blk_release(&b->dev);
         return LKL_ENOMEM;
     }
-    for (b->nworkers = 0; b->nworkers < DEV_BLK_WORKERS; b->nworkers++) {
+    for (b->nworkers = 0; b->nworkers < (int)b->worker_limit; b->nworkers++) {
         struct blk_worker *w = &b->workers[b->nworkers];
         lkl_thread_t t;
 
@@ -1380,15 +1988,38 @@ blk_latency_snapshot(struct dev_blk_read_latency *dst, struct dev_blk_read_laten
     dst->over_100ms = __atomic_exchange_n(&src->over_100ms, 0, __ATOMIC_RELAXED);
 }
 
-static void
-blk_latency_line(int disk, const char *site, const struct dev_blk_read_latency *s)
+/* Lifetime histograms are monotonically counted even when the logger drops
+ * a 15-second snapshot. The threshold is conservative (bucket upper bound). */
+static u64
+blk_latency_p99(const struct dev_blk_read_latency *src, u64 *total)
 {
-    lkl_printf("ps5: blkdiag disk=vd%c %s n=%llu avg_us=%llu max_us=%llu gt1ms=%llu gt10ms=%llu gt100ms=%llu\n",
+    u64 n = __atomic_load_n(&src->lifetime_n, __ATOMIC_RELAXED);
+    u64 target = n - n / 100, seen = 0;
+
+    *total = n;
+    if (n == 0)
+        return 0;
+    for (u32 bucket = 0; bucket < 32; bucket++) {
+        seen += __atomic_load_n(&src->lifetime_us[bucket], __ATOMIC_RELAXED);
+        if (seen >= target)
+            return 1ull << bucket;
+    }
+    return 1ull << 31;
+}
+
+static void
+blk_latency_line(int disk, const char *site, const struct dev_blk_read_latency *s,
+                 const struct dev_blk_read_latency *src)
+{
+    u64 total, p99_us = blk_latency_p99(src, &total);
+
+    lkl_printf("ps5: blkdiag disk=vd%c %s n=%llu avg_us=%llu max_us=%llu gt1ms=%llu gt10ms=%llu gt100ms=%llu lifetime_n=%llu p99_le_us=%llu\n",
                disk, site, (unsigned long long)s->n,
                (unsigned long long)(s->n ? s->cycles / s->n / 1599u : 0),
                (unsigned long long)(s->max_cycles / 1599u),
                (unsigned long long)s->over_1ms, (unsigned long long)s->over_10ms,
-               (unsigned long long)s->over_100ms);
+               (unsigned long long)s->over_100ms, (unsigned long long)total,
+               (unsigned long long)p99_us);
 }
 #endif
 
@@ -1402,7 +2033,7 @@ dev_blk_profile_line(void)
         struct dev_blk_queue_profile q;
         struct dev_blk_queue_profile *p = &b->profile.queue;
         u64 calls, bytes, s4k, s64k, s256k, big;
-        struct dev_blk_read_latency read_queue, read_start, host_read;
+        struct dev_blk_read_latency read_queue, read_start, host_read, write_queue, host_write;
         u64 writers_issue, writers_take;
         u32 posted, parked, admitted, admitted_bytes, running, acked, max_parked_q = 0;
 
@@ -1433,12 +2064,35 @@ dev_blk_profile_line(void)
         blk_latency_snapshot(&read_queue, &b->profile.read_queue);
         blk_latency_snapshot(&read_start, &b->profile.read_start);
         blk_latency_snapshot(&host_read, &b->profile.host_read);
+        blk_latency_snapshot(&write_queue, &b->profile.write_queue);
+        blk_latency_snapshot(&host_write, &b->profile.host_write);
         writers_issue = __atomic_exchange_n(&b->profile.read_writers_at_issue, 0, __ATOMIC_RELAXED);
         writers_take = __atomic_exchange_n(&b->profile.read_writers_at_take, 0, __ATOMIC_RELAXED);
         lkl_printf("ps5: blkdiag disk=vd%c swap=%d wb=%u q wt=%u wb=%u fl=%u rd=%u peak wt=%u wb=%u fl=%u all=%u wr=%u\n",
-                   (int)('a' + b->disk_unit), b->be.write_through, b->wb_size,
+                   (int)('a' + b->disk_unit), b->be.swap, b->wb_size,
                    q.q_wt, q.q_wb, q.q_flush, q.q_read,
                    q.peak_wt, q.peak_wb, q.peak_flush, q.peak_all, q.peak_writers);
+        {
+            u64 waits = 0;
+
+            for (u32 r = 0; r <= BLK_IDLE_UNEXPLAINED; r++)
+                waits += q.idle_waits[r];
+            lkl_printf("ps5: blkdiag disk=vd%c idle_queue n=%llu ready_avg=%llu running_avg=%llu wait_ms admission=%llu writers=%llu shared=%llu bytes=%llu part=%llu overlap=%llu barrier=%llu unexplained=%llu pick_n=%llu pick_avg_us=%llu pick_max_us=%llu\n",
+                       (int)('a' + b->disk_unit), (unsigned long long)waits,
+                       (unsigned long long)(waits ? q.idle_ready_sum / waits : 0),
+                       (unsigned long long)(waits ? q.idle_running_sum / waits : 0),
+                       (unsigned long long)(q.idle_cycles[BLK_IDLE_ADMISSION] / 1599000u),
+                       (unsigned long long)(q.idle_cycles[BLK_IDLE_WRITER_CAP] / 1599000u),
+                       (unsigned long long)(q.idle_cycles[BLK_IDLE_SHARED_CAP] / 1599000u),
+                       (unsigned long long)(q.idle_cycles[BLK_IDLE_BYTE_CAP] / 1599000u),
+                       (unsigned long long)(q.idle_cycles[BLK_IDLE_PART_BUSY] / 1599000u),
+                       (unsigned long long)(q.idle_cycles[BLK_IDLE_OVERLAP] / 1599000u),
+                       (unsigned long long)(q.idle_cycles[BLK_IDLE_BARRIER] / 1599000u),
+                       (unsigned long long)(q.idle_cycles[BLK_IDLE_UNEXPLAINED] / 1599000u),
+                       (unsigned long long)q.pick_calls,
+                       (unsigned long long)(q.pick_calls ? q.pick_cycles / q.pick_calls / 1599u : 0),
+                       (unsigned long long)(q.pick_max_cycles / 1599u));
+        }
         lkl_printf("ps5: blkdiag disk=vd%c enq wt=%llu wb=%llu fl=%llu rd=%llu take wt=%llu wb=%llu fl=%llu\n",
                    (int)('a' + b->disk_unit), (unsigned long long)q.enq_wt, (unsigned long long)q.enq_wb,
                    (unsigned long long)q.enq_flush, (unsigned long long)q.enq_read,
@@ -1447,17 +2101,27 @@ dev_blk_profile_line(void)
                    (int)('a' + b->disk_unit), (unsigned long long)q.cap_writers, (unsigned long long)q.cap_shared,
                    (unsigned long long)q.cap_bytes, (unsigned long long)q.overlap, (unsigned long long)q.barrier,
                    (unsigned long long)q.read_first);
+        if (b->part_writer != NULL)
+            lkl_printf("ps5: blkdiag disk=vd%c stripe parts=%u writer_cap=%u blocked_part=%llu\n",
+                       (int)('a' + b->disk_unit), b->be.stripe_parts, b->writer_limit,
+                       (unsigned long long)q.cap_part);
         lkl_printf("ps5: blkdiag disk=vd%c pwritev calls=%llu kib=%llu size_le4k=%llu le64k=%llu le256k=%llu gt256k=%llu\n",
                    (int)('a' + b->disk_unit), (unsigned long long)calls, (unsigned long long)(bytes >> 10),
                    (unsigned long long)s4k, (unsigned long long)s64k, (unsigned long long)s256k, (unsigned long long)big);
         lkl_printf("ps5: blkdiag disk=vd%c posted=%u deferred=%u max_vq_deferred=%u admitted_jobs=%u admitted_kib=%u running_calls=%u wb_ack_pending=%u\n",
                    (int)('a' + b->disk_unit), posted, parked, max_parked_q, admitted, admitted_bytes >> 10, running, acked);
-        blk_latency_line((int)('a' + b->disk_unit), "read_queue", &read_queue);
-        blk_latency_line((int)('a' + b->disk_unit), "read_to_host", &read_start);
-        blk_latency_line((int)('a' + b->disk_unit), "host_preadv", &host_read);
-        lkl_printf("ps5: blkdiag disk=vd%c read_writers issue=%llu dispatch=%llu\n",
+        blk_latency_line((int)('a' + b->disk_unit), "read_queue", &read_queue, &b->profile.read_queue);
+        blk_latency_line((int)('a' + b->disk_unit), "read_to_host", &read_start, &b->profile.read_start);
+        blk_latency_line((int)('a' + b->disk_unit), "host_preadv", &host_read, &b->profile.host_read);
+        blk_latency_line((int)('a' + b->disk_unit), "write_queue", &write_queue, &b->profile.write_queue);
+        blk_latency_line((int)('a' + b->disk_unit), "host_pwritev", &host_write, &b->profile.host_write);
+        lkl_printf("ps5: blkdiag disk=vd%c read_writers issue=%llu dispatch=%llu cache_full=%llu cache_partial=%llu\n",
                    (int)('a' + b->disk_unit), (unsigned long long)writers_issue,
-                   (unsigned long long)writers_take);
+                   (unsigned long long)writers_take,
+                   (unsigned long long)__atomic_load_n(&b->profile.swap_cache_full_reads, __ATOMIC_RELAXED),
+                   (unsigned long long)__atomic_load_n(&b->profile.swap_cache_partial_reads, __ATOMIC_RELAXED));
+        if (b->be.parts_line != NULL)
+            b->be.parts_line(b->be.ctx, b->disk_unit);
     }
 }
 #endif

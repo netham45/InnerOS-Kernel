@@ -1,0 +1,1021 @@
+{
+  "schema": 1,
+  "area": "loader",
+  "records": [
+    {
+      "id": "helpers.vm_map.pmap",
+      "kind": "off",
+      "space": "none",
+      "value": "0x1d8",
+      "struct": "vm_map",
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/include/paging.h",
+          "line": 45,
+          "symbol": "KERNEL_OFFSET_VMSPACE_VM_PMAP "
+        },
+        {
+          "path": "InnerOS-Loader/loader_runtime_support1060.inc",
+          "line": 252,
+          "symbol": "vmspace + 0x1d8"
+        },
+        {
+          "path": "InnerOS-Loader/loader_runtime_support1060.inc",
+          "line": 293,
+          "symbol": "vmspace + 0x1d8"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "vm_map is vmspace member 0; +0x1d8 is the pmap pointer, not embedded vmspace.vm_pmap +0x2e8 (docs/PS5_FW_DISCOVERY_PLAN.md:238)."
+    },
+    {
+      "id": "kabi.offset.proc.p_sysent",
+      "kind": "off",
+      "space": "none",
+      "value": "0xa00",
+      "struct": "proc",
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 16,
+          "symbol": "proc_p_sysent_offset"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kabi.offset.proc.p_vmspace",
+      "kind": "off",
+      "space": "none",
+      "value": "0x200",
+      "struct": "proc",
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/include/paging.h",
+          "line": 43,
+          "symbol": "KERNEL_OFFSET_PROC_P_VMSPACE "
+        },
+        {
+          "path": "InnerOS-Loader/loader_runtime_support1060.inc",
+          "line": 251,
+          "symbol": "proc0 + 0x200"
+        },
+        {
+          "path": "InnerOS-Loader/loader_runtime_support1060.inc",
+          "line": 292,
+          "symbol": "proc0 + 0x200"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kabi.offset.sysent.sy_call",
+      "kind": "off",
+      "space": "none",
+      "value": "0x8",
+      "struct": "sysent",
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 19,
+          "symbol": "sy_call_offset"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kabi.offset.sysentvec.sv_table",
+      "kind": "off",
+      "space": "none",
+      "value": "0x8",
+      "struct": "sysentvec",
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 22,
+          "symbol": "sysentvec_table_offset"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kabi.offset.thread.td_retval",
+      "kind": "off",
+      "space": "none",
+      "value": "0x408",
+      "struct": "thread",
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 70,
+          "symbol": "thread_retval0_offset"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kabi.size.sysent",
+      "kind": "size",
+      "space": "none",
+      "value": "0x30",
+      "struct": "sysent",
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 18,
+          "symbol": "sysent_size"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "kimports.free",
+      "kind": "func",
+      "space": "text",
+      "value": "0xc04cf0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 65,
+          "symbol": "free_offset"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "",
+      "aliases": [
+        "helpers.free",
+        "loader.free"
+      ]
+    },
+    {
+      "id": "kimports.hz",
+      "kind": "data",
+      "space": "data",
+      "value": "0x37a4030",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "ps5/loader-patches/standalone-40-core-mode.patch",
+          "line": 51,
+          "symbol": "CORE_DATA_HZ_OFFSET"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "",
+      "aliases": [
+        "symbol.hz"
+      ]
+    },
+    {
+      "id": "kimports.malloc",
+      "kind": "func",
+      "space": "text",
+      "value": "0xc04a50",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 64,
+          "symbol": "malloc_offset"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "",
+      "aliases": [
+        "helpers.malloc",
+        "loader.malloc"
+      ]
+    },
+    {
+      "id": "kimports.mp_ncpus",
+      "kind": "data",
+      "space": "data",
+      "value": "0x3b73d1c",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "ps5/loader-patches/standalone-40-core-mode.patch",
+          "line": 52,
+          "symbol": "CORE_DATA_MP_NCPUS_OFFSET"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "",
+      "aliases": [
+        "symbol.mp_ncpus"
+      ]
+    },
+    {
+      "id": "kimports.ticks",
+      "kind": "data",
+      "space": "data",
+      "value": "0x3c4b1b8",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "ps5/loader-patches/standalone-40-core-mode.patch",
+          "line": 53,
+          "symbol": "CORE_DATA_TICKS_OFFSET"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": true,
+      "notes": "",
+      "aliases": [
+        "symbol.ticks"
+      ]
+    },
+    {
+      "id": "loader.profile.cfi_pair_0_landing",
+      "kind": "func",
+      "space": "text",
+      "value": "0x1a7e0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 33,
+          "symbol": "landing"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "loader.profile.cfi_pair_0_landing_bytes",
+      "kind": "bytes",
+      "space": "none",
+      "value": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 36,
+          "symbol": "landing_bytes"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "CC32 defined at firmware_profile1060.c:5-9."
+    },
+    {
+      "id": "loader.profile.cfi_pair_0_thunk",
+      "kind": "func",
+      "space": "text",
+      "value": "0x2b5a30",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 32,
+          "symbol": "thunk"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "loader.profile.cfi_pair_0_thunk_bytes",
+      "kind": "bytes",
+      "space": "none",
+      "value": "e9ab4dd6ffcccccc",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 34,
+          "symbol": "thunk_bytes"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "loader.profile.cfi_pair_1_landing",
+      "kind": "func",
+      "space": "text",
+      "value": "0xddc70",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 41,
+          "symbol": "landing"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "loader.profile.cfi_pair_1_landing_bytes",
+      "kind": "bytes",
+      "space": "none",
+      "value": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 44,
+          "symbol": "landing_bytes"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "CC32 defined at firmware_profile1060.c:5-9."
+    },
+    {
+      "id": "loader.profile.cfi_pair_1_thunk",
+      "kind": "func",
+      "space": "text",
+      "value": "0x2b5d20",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 40,
+          "symbol": "thunk"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "loader.profile.cfi_pair_1_thunk_bytes",
+      "kind": "bytes",
+      "space": "none",
+      "value": "e94b7fe2ffcccccc",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 42,
+          "symbol": "thunk_bytes"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "loader.profile.cfi_pair_2_landing",
+      "kind": "func",
+      "space": "text",
+      "value": "0x60c80",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 49,
+          "symbol": "landing"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "loader.profile.cfi_pair_2_landing_bytes",
+      "kind": "bytes",
+      "space": "none",
+      "value": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 52,
+          "symbol": "landing_bytes"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "CC32 defined at firmware_profile1060.c:5-9."
+    },
+    {
+      "id": "loader.profile.cfi_pair_2_thunk",
+      "kind": "func",
+      "space": "text",
+      "value": "0x2b6e70",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 48,
+          "symbol": "thunk"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "loader.profile.cfi_pair_2_thunk_bytes",
+      "kind": "bytes",
+      "space": "none",
+      "value": "e90b9edaffcccccc",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 50,
+          "symbol": "thunk_bytes"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "loader.profile.cfi_pair_3_landing",
+      "kind": "func",
+      "space": "text",
+      "value": "0x90e50",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 57,
+          "symbol": "landing"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "loader.profile.cfi_pair_3_landing_bytes",
+      "kind": "bytes",
+      "space": "none",
+      "value": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 60,
+          "symbol": "landing_bytes"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "CC32 defined at firmware_profile1060.c:5-9."
+    },
+    {
+      "id": "loader.profile.cfi_pair_3_thunk",
+      "kind": "func",
+      "space": "text",
+      "value": "0x2b7318",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 56,
+          "symbol": "thunk"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "loader.profile.cfi_pair_3_thunk_bytes",
+      "kind": "bytes",
+      "space": "none",
+      "value": "e9339bddffcccccc",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 58,
+          "symbol": "thunk_bytes"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "loader.profile.cpu_count",
+      "kind": "const",
+      "space": "none",
+      "value": "0x10",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/include/firmware_profile1060.h",
+          "line": 11,
+          "symbol": "#define FW1060_CPU_COUNT "
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "loader.profile.firmware",
+      "kind": "fw",
+      "space": "none",
+      "value": "0x10600006",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/include/firmware_profile1060.h",
+          "line": 9,
+          "symbol": "#define FW1060_FIRMWARE "
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "loader.profile.pipe_buffer_capacity",
+      "kind": "off",
+      "space": "none",
+      "value": "0xc",
+      "struct": "pipe",
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/loader_bootstrap1060.inc",
+          "line": 283,
+          "symbol": "pipe_buffer.capacity"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "Capacity is inferred from the 10.60 image, not a pre-cutover literal: pipe resize at raw 0x80f4e1 stores buffer at +0x10, and 0x80f4e5 stores uint32 capacity at +0x0c; this source line consumes the same pipe object."
+    },
+    {
+      "id": "loader.profile.pipe_file_buffer",
+      "kind": "off",
+      "space": "none",
+      "value": "0x10",
+      "struct": "pipe",
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/loader_bootstrap1060.inc",
+          "line": 283,
+          "symbol": "file_data + 0x10"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "loader.profile.router_path_1",
+      "kind": "func",
+      "space": "text",
+      "value": "0x42cfb0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 24,
+          "symbol": "router_path_offsets"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "loader.profile.router_path_2",
+      "kind": "func",
+      "space": "text",
+      "value": "0x42d3f9",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 24,
+          "symbol": "router_path_offsets"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "loader.profile.router_path_3",
+      "kind": "func",
+      "space": "text",
+      "value": "0x42d400",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 25,
+          "symbol": "router_path_offsets"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "loader.profile.router_uap_syscall_backoff",
+      "kind": "off",
+      "space": "none",
+      "value": "0x10",
+      "struct": "syscall_args",
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 23,
+          "symbol": "router_uap_syscall_backoff"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "loader.profile.syscall_count",
+      "kind": "const",
+      "space": "none",
+      "value": "0x2de",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/include/firmware_profile1060.h",
+          "line": 12,
+          "symbol": "#define FW1060_SYSCALL_COUNT "
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "loader.profile.sysent_offset",
+      "kind": "data",
+      "space": "data",
+      "value": "0xe6d120",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 17,
+          "symbol": "sysent_offset"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "Profile is DATA_BASE-relative; add 0xcc0000 for raw image offset (ps5/KNOWN_FACTS.md:55)."
+    },
+    {
+      "id": "loader.profile.sysentvec_offset",
+      "kind": "data",
+      "space": "data",
+      "value": "0x1a7a6d8",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 20,
+          "symbol": "sysentvec_offset"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "Profile is DATA_BASE-relative; add 0xcc0000 for raw image offset (ps5/KNOWN_FACTS.md:55).",
+      "aliases": [
+        "helpers.sysentvec.stock_734"
+      ]
+    },
+    {
+      "id": "loader.profile.sysentvec_size",
+      "kind": "size",
+      "space": "none",
+      "value": "0x200",
+      "struct": "sysentvec",
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 21,
+          "symbol": "sysentvec_size"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "loader.profile.temporary_landing_bytes",
+      "kind": "bytes",
+      "space": "none",
+      "value": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 29,
+          "symbol": "landing_bytes"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "CC32 defined at firmware_profile1060.c:5-9."
+    },
+    {
+      "id": "loader.profile.temporary_landing_offset",
+      "kind": "func",
+      "space": "text",
+      "value": "0x3fa50",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 27,
+          "symbol": "temporary_landing_offset"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "loader.profile.temporary_thunk_bytes",
+      "kind": "bytes",
+      "space": "none",
+      "value": "e98ba0d8ff",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 28,
+          "symbol": "thunk_bytes"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "loader.profile.temporary_thunk_offset",
+      "kind": "func",
+      "space": "text",
+      "value": "0x2b59c0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 26,
+          "symbol": "temporary_thunk_offset"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.M_NOWAIT",
+      "kind": "const",
+      "space": "none",
+      "value": "0x1",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 67,
+          "symbol": "malloc_nowait"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.M_WAITOK",
+      "kind": "const",
+      "space": "none",
+      "value": "0x2",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 68,
+          "symbol": "malloc_waitok"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.M_ZERO",
+      "kind": "const",
+      "space": "none",
+      "value": "0x100",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 69,
+          "symbol": "malloc_zero"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.data.M_TEMP",
+      "kind": "data",
+      "space": "data",
+      "value": "0x2ad5670",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 66,
+          "symbol": "malloc_type_offset"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "",
+      "aliases": [
+        "helpers.M_TEMP"
+      ]
+    },
+    {
+      "id": "ps5.func.all_core_instruction",
+      "kind": "func",
+      "space": "text",
+      "value": "0x8e3140",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 72,
+          "symbol": "all_core_instruction_offset"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "",
+      "aliases": [
+        "loader.profile.all_core_instruction_offset"
+      ]
+    },
+    {
+      "id": "ps5.func.fetch_syscall_args",
+      "kind": "func",
+      "space": "text",
+      "value": "0x42ce70",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 24,
+          "symbol": "router_path_offsets"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "",
+      "aliases": [
+        "helpers.native_fetch_syscall_args",
+        "loader.profile.router_path_0"
+      ]
+    },
+    {
+      "id": "ps5.func.pmap_invalidate_4k",
+      "kind": "func",
+      "space": "text",
+      "value": "0x8e2a40",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "ps5/loader-patches/standalone-99zzzz-layout-reload.patch",
+          "line": 20,
+          "symbol": "RP_PMAP_INVALIDATE_4K_OFFSET"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "",
+      "aliases": [
+        "loader.profile.pmap_invalidate_4k"
+      ]
+    },
+    {
+      "id": "ps5.func.pmap_invalidate_all",
+      "kind": "func",
+      "space": "text",
+      "value": "0x8e2ef0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/firmware_profile1060.c",
+          "line": 71,
+          "symbol": "all_core_guest_tlb_offset"
+        },
+        {
+          "path": "ps5/loader-patches/standalone-92-sync-pmap-arg.patch",
+          "line": 78,
+          "symbol": "0x8e2ef0"
+        },
+        {
+          "path": "ps5/loader-patches/standalone-93-bootstrap-harden.patch",
+          "line": 9,
+          "symbol": "0x8e2ef0"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "",
+      "aliases": [
+        "loader.profile.all_core_guest_tlb_offset"
+      ]
+    },
+    {
+      "id": "ps5.off.pmap.pm_cr3",
+      "kind": "off",
+      "space": "none",
+      "value": "0x28",
+      "struct": "pmap",
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/loader_bootstrap1060.inc",
+          "line": 269,
+          "symbol": "pmap + 0x28"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.pmap.pm_pml4",
+      "kind": "off",
+      "space": "none",
+      "value": "0x20",
+      "struct": "pmap",
+      "consumers": [
+        {
+          "path": "InnerOS-Loader/include/paging.h",
+          "line": 46,
+          "symbol": "KERNEL_OFFSET_PMAP_PM_PML4 "
+        },
+        {
+          "path": "InnerOS-Loader/loader_bootstrap1060.inc",
+          "line": 268,
+          "symbol": "pmap + 0x20"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "symbol.allproc",
+      "kind": "data",
+      "space": "data",
+      "value": "0x3425d70",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "ps5/loader-patches/standalone-10-ack-channel.patch",
+          "line": 331,
+          "symbol": "0x3425d70"
+        },
+        {
+          "path": "ps5/loader-patches/standalone-10-ack-channel.patch",
+          "line": 332,
+          "symbol": "0x3425d70"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "",
+      "aliases": [
+        "loader.FOREACH_PROC_IN_SYSTEM",
+        "loader.profile.allproc"
+      ]
+    }
+  ]
+}

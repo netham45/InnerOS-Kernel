@@ -51,7 +51,28 @@ static uint64_t rd64(uint64_t va) { uint64_t v; memcpy(&v, at(va, 0), 8); return
 static uint32_t rd32(uint64_t va) { uint32_t v; memcpy(&v, at(va, 0), 4); return v; }
 static uint8_t rd8(uint64_t va) { return *at(va, 0); }
 static unsigned writes, syncs;
-static void wr8(uint64_t va, uint8_t v) { *at(va, 1) = v; ++writes; }
+static uint64_t observed_landing;
+static uint8_t observed_stub[PS5_CFI_GATED_BYTES];
+static unsigned observed_tail, observed_activation, observed_deactivation;
+static void wr8(uint64_t va, uint8_t v) {
+    *at(va, 1) = v;
+    ++writes;
+    if (observed_landing && va >= observed_landing && va < observed_landing + PS5_CFI_GATED_BYTES) {
+        uint8_t *landing = at(observed_landing, 0);
+        if (va == observed_landing) {
+            if (v == 0xcc) {
+                assert(landing[0] == 0xcc);
+                ++observed_deactivation;
+            } else {
+                assert(observed_tail == PS5_CFI_GATED_BYTES - 1);
+                ++observed_activation;
+            }
+        } else if (!observed_activation || observed_deactivation) {
+            ++observed_tail;
+        }
+        assert(landing[0] == 0xcc || memcmp(landing, observed_stub, PS5_CFI_GATED_BYTES) == 0);
+    }
+}
 static void wr64(uint64_t va, uint64_t v) { memcpy(at(va, 1), &v, 8); }
 static void sync_(uint64_t t) { (void)t; ++syncs; }
 static const struct ps5_route_env env = {rd64, rd32, rd8, wr8, wr64, sync_};
@@ -83,7 +104,7 @@ static void build(void) {
         int32_t rel = (int32_t)(s->landing_offset - (s->thunk_offset + 5));
         assert(s->thunk_offset >= 0x200000 && s->landing_offset < 0x200000);   /* thunk tables above, landings below, as in the kernel */
         th[0] = 0xe9; memcpy(th + 1, &rel, 4); th[5] = th[6] = th[7] = 0xcc;
-        memset(ld, 0xcc, 32);
+        memset(ld, 0xcc, i == PS5_ROUTE_SENDSIG ? PS5_CFI_GATED_BYTES : 32);
     }
     writes = syncs = 0;
 }

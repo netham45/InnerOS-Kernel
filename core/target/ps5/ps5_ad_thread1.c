@@ -3,6 +3,7 @@
  * Position independent, no libc, no kernel call except through `struct ps5_thread1_raw`.
  */
 #include "ps5_ad_thread1.h"
+#include "ps5_fw.h"
 #include "lkl_keep.h"
 
 extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
@@ -25,13 +26,13 @@ void ps5_ad_thread1_bind(const struct ps5_bases *b)
 {
     struct ps5_thread1_raw r;
 
-    r.thread_alloc = (void *(*)(int))(b->text + PS5_TH1_RAW_THREAD_ALLOC);
-    r.thread_alloc_charged = (void *(*)(int))(b->text + PS5_TH1_RAW_THREAD_ALLOC_CHARGED);
-    r.thread_free = (void (*)(void *))(b->text + PS5_TH1_RAW_THREAD_FREE);
-    r.thread_link = (void (*)(void *, void *))(b->text + PS5_TH1_RAW_THREAD_LINK);
-    r.thread_cow_get = (void (*)(void *, void *))(b->text + PS5_TH1_RAW_THREAD_COW_GET);
-    r.thread_lock_flags = (void (*)(void *, int, const char *, int))(b->text + PS5_TH1_RAW_THREAD_LOCK);
-    r.max_threads_per_proc = (const volatile int *)(b->data + PS5_TH1_RAW_MAX_THREADS);
+    r.thread_alloc = (void *(*)(int))ps5_fw_text(PS5_FW_KIMPORTS_THREAD_ALLOC, b);
+    r.thread_alloc_charged = (void *(*)(int))ps5_fw_text(PS5_FW_KIMPORTS_KERN_THR_ALLOC, b);
+    r.thread_free = (void (*)(void *))ps5_fw_text(PS5_FW_KIMPORTS_THREAD_FREE, b);
+    r.thread_link = (void (*)(void *, void *))ps5_fw_text(PS5_FW_KIMPORTS_THREAD_LINK, b);
+    r.thread_cow_get = (void (*)(void *, void *))ps5_fw_text(PS5_FW_KIMPORTS_THREAD_COW_GET, b);
+    r.thread_lock_flags = (void (*)(void *, int, const char *, int))ps5_fw_text(PS5_FW_KIMPORTS_THREAD_LOCK_FLAGS_, b);
+    r.max_threads_per_proc = (const volatile int *)ps5_fw_text(PS5_FW_PS5_DATA_TH1_MAX_THREADS, b);
     ps5_ad_thread1_set_raw(&r);
 }
 
@@ -75,7 +76,7 @@ static void *curthread(void)
 
 static void *td_proc(void *td)
 {
-    return *(void *volatile *)((char *)td + PS5_TH1_TD_PROC);
+    return *(void *volatile *)((char *)td + ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PROC));
 }
 
 /* Sony's charge (0x5ca5cd-0x5ca61c) and credit (0x5caa58-0x5caa8d) routines special-case a process whose info object (proc+0x578) has type 0x2000100:
@@ -83,9 +84,10 @@ static void *td_proc(void *td)
  * endpoint process can never be of that type, so such a process is never charged or credited from here. */
 static int special_charge_proc(void *p)
 {
-    void *info = *(void *volatile *)((char *)p + PS5_TH1_PROC_INFO);
+    void *info = *(void *volatile *)((char *)p + ps5_fw(PS5_FW_PS5_OFF_TH1_PROC_INFO));
 
-    return info != 0 && *(volatile ps5_u32 *)((char *)info + PS5_TH1_INFO_TYPE) == PS5_TH1_INFO_TYPE_SPECIAL;
+    return info != 0 && *(volatile ps5_u32 *)((char *)info + ps5_fw(PS5_FW_PS5_OFF_PROC_INFO_TYPE)) ==
+           ps5_fw(PS5_FW_PS5_CONST_TH1_INFO_TYPE_SPECIAL);
 }
 
 /* thread_alloc(pages): Sony's one-argument allocator, called unchanged.  `pages` is in 16 KiB units: <= 1 selects the default kstack_pages and
@@ -107,7 +109,8 @@ void ps5_ki_thread_free(void *td)
         lkl_printf("ps5: thread_free refused td=%p (no td_proc)\n", td);
         return;
     }
-    if (!(*(volatile ps5_u32 *)((char *)td + PS5_TH1_TD_PFLAGS) & PS5_TH1_TDP_KTHREAD) && special_charge_proc(p)) {
+    if (!(*(volatile ps5_u32 *)((char *)td + ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PFLAGS)) &
+          ps5_fw(PS5_FW_PS5_CONST_TH1_TDP_KTHREAD)) && special_charge_proc(p)) {
         PS5_STAT_INC(stats.free_refused);
         lkl_printf("ps5: thread_free refused td=%p: its process is of the special charge type\n", td);
         return;
@@ -141,7 +144,8 @@ int ps5_ki_kern_thr_alloc(void *p, int pages, void **newtd)
      * uid of td_proc (0xb88b71).  The two balance only when both processes carry the same uid word; a creator that is not that thread is refused. */
     cur = curthread();
     curp = cur != 0 ? td_proc(cur) : 0;
-    if (curp == 0 || *(volatile ps5_u32 *)((char *)curp + PS5_TH1_PROC_UIDCHARGE) != *(volatile ps5_u32 *)((char *)p + PS5_TH1_PROC_UIDCHARGE)) {
+    if (curp == 0 || *(volatile ps5_u32 *)((char *)curp + ps5_fw(PS5_FW_PS5_OFF_TH1_PROC_UIDCHARGE)) !=
+                     *(volatile ps5_u32 *)((char *)p + ps5_fw(PS5_FW_PS5_OFF_TH1_PROC_UIDCHARGE))) {
         PS5_STAT_INC(stats.kern_refused);
         lkl_printf("ps5: kern_thr_alloc refused: creator and target process are charged to different uids\n");
         return LKL_EINVAL;
@@ -151,9 +155,9 @@ int ps5_ki_kern_thr_alloc(void *p, int pages, void **newtd)
         lkl_printf("ps5: kern_thr_alloc refused: a process of the special charge type\n");
         return LKL_EINVAL;
     }
-    if (*(volatile int *)((char *)p + PS5_TH1_PROC_NUMTHREADS) >= *raw.max_threads_per_proc) {     /* 0x477afe-0x477b0b, 0x477bee-0x477bf4 */
+    if (*(volatile int *)((char *)p + ps5_fw(PS5_FW_PS5_OFF_TH1_PROC_NUMTHREADS)) >= *raw.max_threads_per_proc) {
         PS5_STAT_INC(stats.kern_proclim);
-        return PS5_TH1_EPROCLIM;
+        return ps5_fw(PS5_FW_PS5_CONST_TH1_EPROCLIM);
     }
     td = raw.thread_alloc_charged(pages);
     if (td == (void *)-1) {                                 /* 0x477b18-0x477b1c, 0x477bff: EPERM */
@@ -167,7 +171,8 @@ int ps5_ki_kern_thr_alloc(void *p, int pages, void **newtd)
     /* A charged thread must be uncharged by thread_free: TDP_KTHREAD (stale in the recycled zone item, never cleared by thread_ctor) would skip that.
      * Sony's thread_create zeroes td_startzero..td_endzero (which holds td_pflags) right after this allocation (0x477b3f-0x477b50); the one bit that
      * matters for the charge is cleared here so the guarantee does not depend on the caller doing the same zeroing before any failure path. */
-    *(volatile ps5_u32 *)((char *)td + PS5_TH1_TD_PFLAGS) &= ~PS5_TH1_TDP_KTHREAD;
+    *(volatile ps5_u32 *)((char *)td + ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PFLAGS)) &=
+        ~ps5_fw(PS5_FW_PS5_CONST_TH1_TDP_KTHREAD);
     *newtd = td;
     PS5_STAT_INC(stats.kern_alloc_ok);
     return 0;

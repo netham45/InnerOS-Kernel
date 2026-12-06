@@ -1,7 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /* Direct 4 KiB native fault service; included by mm_kernel.inc. */
 #include "mm_prot.h"
-#include <linux/delay.h>
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+#include <linux/pagemap.h>
+#include <linux/swap.h>
+#endif
 #include <asm/hostshm.h>
 #if defined(LKL_MM_DIAG) && LKL_MM_DIAG && defined(CONFIG_LKL_SMP)
 void lkl_cpu_relax_nap_sites(struct seq_file *m);
@@ -10,11 +13,6 @@ void lkl_cpu_relax_nap_sites(struct seq_file *m);
  * created, the task is resumed and simply faults again after the core's backoff outside the lease.  LKL_MAP_SHORTAGE_RETRIES consecutive refusals (about a minute of 5 ms naps) end in
  * SIGBUS like any MAP that cannot be installed. */
 #define LKL_MAP_SHORTAGE_RETRIES 12000
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-/* A quartet owner that cannot yet be stabilized is not a native allocator
- * shortage.  Let the contending fault/writeback complete before refaulting. */
-#define LKL_REHOME_RETRY	(-EINPROGRESS)
-#endif
 static atomic_long_t lkl_kernel_map_shortage;	/* faults resumed for a retry after -EAGAIN (counter) */
 static atomic_long_t lkl_kernel_map_refused;	/* MAP ops the core refused (answered with SIGBUS); a counter for the census/diagnostics */
 #ifdef CONFIG_LKL_SMP
@@ -232,14 +230,10 @@ static int lkl_kernel_lookup(struct mm_struct *mm, unsigned long address,
 }
 #ifdef CONFIG_LKL_EXT_USER_QUARTET
 static atomic_long_t lkl_kernel_quartet_range;
-static atomic_long_t lkl_kernel_quartet_rehome_failed;
-static atomic_long_t lkl_kernel_quartet_retry_exhausted;
 /* SIGBUS causes (read out of /proc/lkl_quartet; no printing from the fault path): by projection errno, and Linux's own VM_FAULT_SIGBUS; plus the last address/cause */
 static atomic_long_t lkl_kernel_sigbus_cause[5];	/* 0 ERANGE, 1 EOPNOTSUPP, 2 ENOMEM, 3 EIO, 4 handle_mm_fault VM_FAULT_SIGBUS/HWPOISON */
 static atomic_long_t lkl_kernel_sigbus_last_addr;
 static atomic_long_t lkl_kernel_sigbus_last_cause;
-static atomic_long_t lkl_kernel_rehome_eagain_retries;
-static atomic_long_t lkl_kernel_rehome_eagain_exhausted;
 #ifdef CONFIG_LKL_EXT_USER_THP
 enum lkl_map2m_ineligible_reason {
 	LKL_MAP2M_NO_CAP,
@@ -444,7 +438,7 @@ static int lkl_kernel_lookup_quartet(struct mm_struct *mm,
 	unsigned long address, bool write_fault,
 #endif
 	struct lkl_ext_user_projection *op,
-	struct page *pages[4])
+	struct page *pages[4], u64 slot_offsets[4])
 {
 	unsigned long base = ALIGN_DOWN(address, LKL_EXT_USER_PROJECT_GRANULE);
 	unsigned long owner = 0;
@@ -457,13 +451,15 @@ static int lkl_kernel_lookup_quartet(struct mm_struct *mm,
 	u32 access[4] = {};
 	u32 prot = 0;
 	unsigned int i, present = 0;
-	bool direct = true, window = false;
+	bool direct = true, window = false, shared = false, private = false;
 	int error = 0;
 
 #ifdef CONFIG_LKL_SMP
 	unsigned int fault_slot = (address - base) >> PAGE_SHIFT;
 	bool write_fault = flags & FAULT_FLAG_WRITE;
 #endif
+	for (i = 0; i < 4; i++)
+		slot_offsets[i] = U64_MAX;
 
 	memset(pages, 0, sizeof(struct page *) * 4);
 	if (pgd_none(*pgd) || pgd_bad(*pgd))
@@ -505,24 +501,22 @@ static int lkl_kernel_lookup_quartet(struct mm_struct *mm,
 			break;
 		}
 		pfn = pte_pfn(pte);
+		if (vma->vm_flags & VM_SHARED)
+			shared = true;
+		else
+			private = true;
 		physical = pfn << PAGE_SHIFT;
 		/*
-		 * A hostshm window (a FreeBSD shared-memory object mapped by the
-		 * core) is a valid owner too when every present slot of the granule
-		 * is a window page of consecutive frames: it is projected by its
-		 * window offset (physical - memory_start), exactly like the 4 KiB
-		 * path, and holds no struct page reference.  A granule that mixes
-		 * window and RAM pages cannot be one native owner.
+		 * Window and RAM pages may share a native granule. Their Linux
+		 * PTEs own the four independent frames; MAP_SLOTS projects each
+		 * slot directly when they cannot share a contiguous owner.
 		 */
 		slot_window = lkl_hostshm_pfn_window(pfn);
 		if (present == 1)
 			window = slot_window;
-		if (slot_window != window) {
-			lkl_quartet_note_lookup(9, i, pfn, vma->vm_flags);
-			error = -ERANGE;
-			break;
-		}
-		if (!window) {
+		if (slot_window != window)
+			direct = false;
+		if (!slot_window) {
 			if (!pfn_valid(pfn) || physical < memory_start ||
 			    physical >= memory_end ||
 			    memory_end - physical < PAGE_SIZE) {
@@ -530,10 +524,9 @@ static int lkl_kernel_lookup_quartet(struct mm_struct *mm,
 				error = -ERANGE;
 				break;
 			}
-			/* vm_insert_pages() marks its VMA MIXEDMAP. Only its
-			 * refcounted normal pages may use a direct owner; a
-			 * special PFN must not bypass the rehome refusal. VM_IO
-			 * window mappings retain their existing window path. */
+			/* vm_insert_pages() marks its VMA MIXEDMAP. A special
+			 * unowned PFN cannot safely outlive its mapping. VM_IO
+			 * window slots use the separately managed window path. */
 			if ((vma->vm_flags & VM_MIXEDMAP) &&
 			    !(vma->vm_flags & VM_IO) &&
 			    !vm_normal_page(vma, slot, pte)) {
@@ -543,6 +536,7 @@ static int lkl_kernel_lookup_quartet(struct mm_struct *mm,
 			pages[i] = pte_page(pte);
 			get_page(pages[i]);
 		}
+		slot_offsets[i] = physical - memory_start;
 		access[i] = lkl_kernel_fault_prot(lkl_kernel_pte_prot(pte),
 			vma->vm_flags & VM_READ, vma->vm_flags & VM_WRITE,
 			vma->vm_flags & VM_EXEC,
@@ -568,8 +562,18 @@ static int lkl_kernel_lookup_quartet(struct mm_struct *mm,
 		goto out_put;
 	}
 	if (!direct) {
-		error = -EXDEV;
-		goto out_put;
+		if (shared && private)
+			lkl_quartet_count_shared_mixed();
+		*op = (struct lkl_ext_user_projection) {
+			.kind = LKL_EXT_USER_PROJECT_MAP_SLOTS,
+			.prot = prot,
+			.reserved = LKL_EXT_USER_SLOT_NIBBLE(access[0],
+				access[1], access[2], access[3]),
+			.address = base,
+			.length = LKL_EXT_USER_PROJECT_GRANULE,
+			.mm_id = mm->context.ext_user->id,
+		};
+		return 0;
 	}
 	if (window ? (((owner << PAGE_SHIFT) - memory_start) &
 		      (LKL_EXT_USER_PROJECT_GRANULE - 1)) != 0 :
@@ -802,22 +806,17 @@ static int lkl_quartet_show(struct seq_file *m, void *v)
 	long refusal[6];
 
 	lkl_quartet_refusal_get(refusal);
-	seq_printf(m, "recolour_refused why %ld slot %ld pfn %lx order %ld index %ld flags %lx\n",
+	seq_printf(m, "projection_refused why %ld slot %ld pfn %lx order %ld index %ld flags %lx\n",
 		refusal[0], refusal[1], refusal[2], refusal[3], refusal[4], refusal[5]);
 	seq_printf(m,
-		"range %ld\nrehome_failed %ld\nretry_exhausted %ld\n"
-		"shared_unaligned_mmap %ld\nshared_mixed %ld\n"
+		"range %ld\nshared_mixed %ld\n"
 		"quartet_cache_orphans %ld\ncache_alloc_fallback %ld\n"
-		"recoloured %ld\nsigbus_erange %ld\nsigbus_eopnotsupp %ld\nsigbus_enomem %ld\nsigbus_eio %ld\nsigbus_vm_fault %ld\n"
+		"sigbus_erange %ld\nsigbus_eopnotsupp %ld\nsigbus_enomem %ld\nsigbus_eio %ld\nsigbus_vm_fault %ld\n"
 		"sigbus_last_addr %lx\nsigbus_last_cause %lx\n",
 		atomic_long_read(&lkl_kernel_quartet_range),
-		atomic_long_read(&lkl_kernel_quartet_rehome_failed),
-		atomic_long_read(&lkl_kernel_quartet_retry_exhausted),
-		lkl_quartet_shared_unaligned_count(),
 		lkl_quartet_shared_mixed_count(),
 		lkl_quartet_cache_orphans_count(),
 		lkl_quartet_cache_fallback_count(),
-		lkl_quartet_recoloured_count(),
 		atomic_long_read(&lkl_kernel_sigbus_cause[0]),
 		atomic_long_read(&lkl_kernel_sigbus_cause[1]),
 		atomic_long_read(&lkl_kernel_sigbus_cause[2]),
@@ -844,7 +843,6 @@ static int lkl_quartet_show(struct seq_file *m, void *v)
 				   lkl_pq_read(c, 2), lkl_pq_read(c, 3),
 				   lkl_pq_read(c, 4));
 	}
-	lkl_quartet_trace_show(m);
 	lkl_projection_trace_show(m);
 #if defined(LKL_MM_DIAG) && LKL_MM_DIAG
 	{
@@ -881,13 +879,6 @@ static int lkl_quartet_show(struct seq_file *m, void *v)
 #if defined(LKL_MM_DIAG) && LKL_MM_DIAG && defined(CONFIG_LKL_SMP)
 	lkl_cpu_relax_nap_sites(m);
 #endif
-	seq_printf(m,
-		"rehome_eagain_retries %ld\n"
-		"rehome_eagain_exhausted %ld\n"
-		"recolour_async_eagain %ld\n",
-		atomic_long_read(&lkl_kernel_rehome_eagain_retries),
-		atomic_long_read(&lkl_kernel_rehome_eagain_exhausted),
-		lkl_quartet_async_eagain_count());
 #ifdef CONFIG_LKL_EXT_USER_THP
 	seq_printf(m,
 		"map2m_capable_attaches %ld\nmap2m_sent %ld\n"
@@ -899,9 +890,7 @@ static int lkl_quartet_show(struct seq_file *m, void *v)
 		"map2m_ineligible_folio %ld\n"
 		"map2m_ineligible_offset %ld\n"
 		"map2m_ineligible_native %ld\n"
-		"map2m_ineligible_invalid %ld\n"
-		"recolour_large_split_ok %ld\n"
-		"recolour_large_split_fail %ld\n",
+		"map2m_ineligible_invalid %ld\n",
 		atomic_long_read(&lkl_kernel_map2m_capable_attaches),
 		atomic_long_read(&lkl_kernel_map2m_sent),
 		atomic_long_read(&lkl_kernel_map2m_split_fallbacks),
@@ -912,9 +901,7 @@ static int lkl_quartet_show(struct seq_file *m, void *v)
 		atomic_long_read(&lkl_kernel_map2m_ineligible[LKL_MAP2M_FOLIO]),
 		atomic_long_read(&lkl_kernel_map2m_ineligible[LKL_MAP2M_OFFSET]),
 		atomic_long_read(&lkl_kernel_map2m_ineligible[LKL_MAP2M_NATIVE]),
-		atomic_long_read(&lkl_kernel_map2m_ineligible[LKL_MAP2M_INVALID]),
-		lkl_quartet_recolour_large_split_ok_count(),
-		lkl_quartet_recolour_large_split_fail_count());
+		atomic_long_read(&lkl_kernel_map2m_ineligible[LKL_MAP2M_INVALID]));
 #endif
 	return 0;
 }
@@ -953,7 +940,13 @@ static int lkl_kernel_project_checked_page(struct mm_struct *mm,
 
 	for (attempt = 0; attempt < 3; attempt++) {
 		struct lkl_kernel_projector *target;
-		struct lkl_ext_user_projection op;
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+		struct lkl_ext_user_projection_slots group;
+		struct lkl_ext_user_projection *op = &group.op;
+#else
+		struct lkl_ext_user_projection single;
+		struct lkl_ext_user_projection *op = &single;
+#endif
 		u64 seq;
 		int error;
 		u64 t_start = lkl_cpu_acct_tsc(), t_sample;
@@ -976,11 +969,12 @@ static int lkl_kernel_project_checked_page(struct mm_struct *mm,
 			return -EBUSY;
 		}
 #ifdef CONFIG_LKL_EXT_USER_QUARTET
-		error = lkl_kernel_lookup_quartet(mm, address, flags, &op, pages);
+		error = lkl_kernel_lookup_quartet(mm, address, flags,
+						  op, pages, group.offsets);
 #else
 		error = lkl_kernel_lookup(mm, address, flags & FAULT_FLAG_WRITE,
-					  &op, &page, NULL);
-		if (!error && !lkl_kernel_projection_satisfies(op.prot, flags))
+					  op, &page, NULL);
+		if (!error && !lkl_kernel_projection_satisfies(op->prot, flags))
 			error = -EFAULT;
 #endif
 		t_sample = lkl_cpu_acct_tsc();
@@ -1005,7 +999,7 @@ static int lkl_kernel_project_checked_page(struct mm_struct *mm,
 		}
 		if (!error)
 			error = lkl_kernel_projection_ops->project_checked(
-				target->opaque, &op, 1, &context->revoke_seq, seq);
+				target->opaque, op, 1, &context->revoke_seq, seq);
 		lkl_kernel_projector_unpin(target);
 #ifdef CONFIG_LKL_EXT_USER_QUARTET
 		for (i = 0; i < 4; i++)
@@ -1018,7 +1012,7 @@ static int lkl_kernel_project_checked_page(struct mm_struct *mm,
 #if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
 		if (!error) {
 			lkl_projection_lock(context, P_AUDIT);
-			lkl_kernel_audit_record_locked(context, op.address, op.length);
+			lkl_kernel_audit_record_locked(context, op->address, op->length);
 			lkl_projection_unlock(context);
 		}
 #endif
@@ -1047,9 +1041,8 @@ stale:
 #endif
 			continue;
 		}
-		/* Quartet rehome and optional leaf split retain their locked
-		 * protocols; neither is a normal validated install. */
-		if (error == -EXDEV || error == -E2BIG
+		/* Optional THP leaf split needs the locked projection path. */
+		if (error == -E2BIG
 #ifdef CONFIG_LKL_EXT_USER_THP
 		    || error == -LKL_EXT_USER_E_LEAF_INELIGIBLE
 #endif
@@ -1059,7 +1052,7 @@ stale:
 			     error != -EBUSY && error != -ENODEV &&
 			     error != -EFAULT && error != -ERANGE)) {
 			atomic_long_inc(&lkl_kernel_map_refused);
-			lkl_ext_user_record_map_refused(error, op.prot, op.address);
+			lkl_ext_user_record_map_refused(error, op->prot, op->address);
 			return -EIO;
 		}
 		return error;
@@ -1076,150 +1069,120 @@ static int lkl_kernel_project_quartet(struct mm_struct *mm,
 #endif
 {
 	struct lkl_ext_mm *context = mm->context.ext_user;
-	struct lkl_ext_user_projection op;
-	unsigned int attempt, i;
+	struct lkl_ext_user_projection_slots group;
+	struct lkl_ext_user_projection *op = &group.op;
+	struct lkl_kernel_projector *projector, *target = NULL;
+	struct page *pages[4];
+	unsigned int i;
 	int error;
-	bool last_rehome_eagain = false;
 	u64 t_lock0, t_lock1, t_flush, t_lookup;
-
-	for (attempt = 0; attempt < 3; attempt++) {
-		struct lkl_kernel_projector *projector, *target = NULL;
-		struct page *pages[4];
 #ifdef CONFIG_LKL_EXT_USER_THP
-		bool leaf_fallback = false;
+	bool leaf_fallback = false;
 
 retry_after_split:
-		target = NULL;
-		leaf_fallback = false;
+	target = NULL;
+	leaf_fallback = false;
 #endif
-
-		t_lock0 = lkl_cpu_acct_tsc();
-		lkl_projection_lock(context, P_INSTALL);
-		t_lock1 = lkl_cpu_acct_tsc();
-		lkl_kernel_flush_locked(context);
-		t_flush = lkl_cpu_acct_tsc();
-		list_for_each_entry(projector, &context->projectors, link)
-			if (projector->tgid == task_tgid_nr(current)) {
-				target = projector;
-				break;
-			}
-		if (!target || context->dying) {
-			lkl_projection_unlock(context);
-			return -ENODEV;
+	t_lock0 = lkl_cpu_acct_tsc();
+	lkl_projection_lock(context, P_INSTALL);
+	t_lock1 = lkl_cpu_acct_tsc();
+	lkl_kernel_flush_locked(context);
+	t_flush = lkl_cpu_acct_tsc();
+	list_for_each_entry(projector, &context->projectors, link)
+		if (projector->tgid == task_tgid_nr(current)) {
+			target = projector;
+			break;
 		}
-#ifdef CONFIG_LKL_SMP
-		if (context->invalidations) {
-			lkl_projection_unlock(context);
-			return -EBUSY;
-		}
-		error = lkl_kernel_lookup_quartet(mm, address, flags,
-						 &op, pages);
-#else
-		error = lkl_kernel_lookup_quartet(mm, address, write_fault,
-						 &op, pages);
-#endif
-		t_lookup = lkl_cpu_acct_tsc();
-		if (error != -EXDEV) {
-			if (!error) {
-#ifdef CONFIG_LKL_EXT_USER_THP
-				if (op.kind == LKL_EXT_USER_PROJECT_MAP2M)
-					atomic_long_inc(&lkl_kernel_map2m_sent);
-#endif
-				error = lkl_kernel_projection_ops->project(
-					target->opaque, &op, 1);
-#if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
-				if (!error)
-					lkl_kernel_audit_record_locked(context, op.address, op.length);
-#endif
-				for (i = 0; i < 4; i++)
-					if (pages[i])
-						put_page(pages[i]);
-				if (!error) {
-					struct vm_area_struct *cvma = vma_lookup(mm, address);
-#ifdef CONFIG_LKL_SMP
-					unsigned int slot = lkl_mm_stats_slot();
-					u64 *c = lkl_fault_cpu[slot].pq[cvma ? lkl_kernel_fault_class(cvma) : 5];
-#else
-					u64 *c = lkl_kernel_pq_cost[cvma ? lkl_kernel_fault_class(cvma) : 5];
-#endif
-#ifdef CONFIG_LKL_SMP
-					if (slot == NR_CPUS) {
-						__atomic_fetch_add(&c[0], 1, __ATOMIC_RELAXED);
-						__atomic_fetch_add(&c[1], t_lock1 - t_lock0, __ATOMIC_RELAXED);
-						__atomic_fetch_add(&c[2], t_flush - t_lock1, __ATOMIC_RELAXED);
-						__atomic_fetch_add(&c[3], t_lookup - t_flush, __ATOMIC_RELAXED);
-						__atomic_fetch_add(&c[4], lkl_cpu_acct_tsc() - t_lookup, __ATOMIC_RELAXED);
-					} else
-#endif
-					{
-						c[0]++;
-						c[1] += t_lock1 - t_lock0;
-						c[2] += t_flush - t_lock1;
-						c[3] += t_lookup - t_flush;
-						c[4] += lkl_cpu_acct_tsc() - t_lookup;
-					}
-				}
-#ifdef CONFIG_LKL_EXT_USER_THP
-				if (op.kind == LKL_EXT_USER_PROJECT_MAP2M &&
-				    error == -LKL_EXT_USER_E_LEAF_INELIGIBLE) {
-					atomic_long_inc(&lkl_kernel_map2m_ineligible[LKL_MAP2M_NATIVE]);
-					leaf_fallback = true;
-				}
-#endif
-				if (unlikely(error && error != -ENOMEM &&
-					     error != -EAGAIN
-#ifdef CONFIG_LKL_EXT_USER_THP
-					     && !leaf_fallback
-#endif
-					     )) {
-					atomic_long_inc(&lkl_kernel_map_refused);
-					lkl_ext_user_record_map_refused(error,
-						op.prot, op.address);
-					error = -EIO;
-				}
-			} else if (error == -ERANGE) {
-				atomic_long_inc(&lkl_kernel_quartet_range);
-			}
-#ifdef CONFIG_LKL_EXT_USER_THP
-			else if (error == -E2BIG)
-				leaf_fallback = true;
-			if (leaf_fallback) {
-				/* Split outside projection_lock: notifier START must
-				 * synchronously revoke the old leaf before reuse. */
-				lkl_projection_unlock(context);
-				error = lkl_kernel_split_map2m(mm, address);
-				if (error == 1)
-					return 0; /* file/shmem: refault into PTE table */
-				if (error)
-					return error;
-				goto retry_after_split;
-			}
-#endif
-			lkl_projection_unlock(context);
-			return error;
-		}
+	if (!target || context->dying) {
 		lkl_projection_unlock(context);
-		if (attempt == 2) {
-			if (last_rehome_eagain)
-				atomic_long_inc(&lkl_kernel_rehome_eagain_exhausted);
-			else
-				atomic_long_inc(&lkl_kernel_quartet_retry_exhausted);
-			/* Another CPU can populate a neighbouring PTE after each
-			 * rehome; neither that race nor a locked/writeback folio
-			 * means the executable mapping is invalid. */
-			return LKL_REHOME_RETRY;
-		}
-		error = lkl_quartet_rehome(mm,
-			ALIGN_DOWN(address, LKL_EXT_USER_PROJECT_GRANULE));
-		last_rehome_eagain = error == -EAGAIN;
-		if (last_rehome_eagain)
-			atomic_long_inc(&lkl_kernel_rehome_eagain_retries);
-		if (error && error != -EAGAIN) {
-			atomic_long_inc(&lkl_kernel_quartet_rehome_failed);
-			return error;
-		}
+		return -ENODEV;
 	}
-	return LKL_REHOME_RETRY;
+#ifdef CONFIG_LKL_SMP
+	if (context->invalidations) {
+		lkl_projection_unlock(context);
+		return -EBUSY;
+	}
+	error = lkl_kernel_lookup_quartet(mm, address, flags,
+					 op, pages, group.offsets);
+#else
+	error = lkl_kernel_lookup_quartet(mm, address, write_fault,
+					 op, pages, group.offsets);
+#endif
+	t_lookup = lkl_cpu_acct_tsc();
+	if (!error) {
+#ifdef CONFIG_LKL_EXT_USER_THP
+		if (op->kind == LKL_EXT_USER_PROJECT_MAP2M)
+			atomic_long_inc(&lkl_kernel_map2m_sent);
+#endif
+		error = lkl_kernel_projection_ops->project(target->opaque, op, 1);
+#if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
+		if (!error)
+			lkl_kernel_audit_record_locked(context, op->address, op->length);
+#endif
+		for (i = 0; i < 4; i++)
+			if (pages[i])
+				put_page(pages[i]);
+		if (!error) {
+			struct vm_area_struct *cvma = vma_lookup(mm, address);
+#ifdef CONFIG_LKL_SMP
+			unsigned int slot = lkl_mm_stats_slot();
+			u64 *c = lkl_fault_cpu[slot].pq[cvma ? lkl_kernel_fault_class(cvma) : 5];
+#else
+			u64 *c = lkl_kernel_pq_cost[cvma ? lkl_kernel_fault_class(cvma) : 5];
+#endif
+#ifdef CONFIG_LKL_SMP
+			if (slot == NR_CPUS) {
+				__atomic_fetch_add(&c[0], 1, __ATOMIC_RELAXED);
+				__atomic_fetch_add(&c[1], t_lock1 - t_lock0, __ATOMIC_RELAXED);
+				__atomic_fetch_add(&c[2], t_flush - t_lock1, __ATOMIC_RELAXED);
+				__atomic_fetch_add(&c[3], t_lookup - t_flush, __ATOMIC_RELAXED);
+				__atomic_fetch_add(&c[4], lkl_cpu_acct_tsc() - t_lookup, __ATOMIC_RELAXED);
+			} else
+#endif
+			{
+				c[0]++;
+				c[1] += t_lock1 - t_lock0;
+				c[2] += t_flush - t_lock1;
+				c[3] += t_lookup - t_flush;
+				c[4] += lkl_cpu_acct_tsc() - t_lookup;
+			}
+		}
+#ifdef CONFIG_LKL_EXT_USER_THP
+		if (op->kind == LKL_EXT_USER_PROJECT_MAP2M &&
+		    error == -LKL_EXT_USER_E_LEAF_INELIGIBLE) {
+			atomic_long_inc(&lkl_kernel_map2m_ineligible[LKL_MAP2M_NATIVE]);
+			leaf_fallback = true;
+		}
+#endif
+		if (unlikely(error && error != -ENOMEM && error != -EAGAIN
+#ifdef CONFIG_LKL_EXT_USER_THP
+			     && !leaf_fallback
+#endif
+			     )) {
+			atomic_long_inc(&lkl_kernel_map_refused);
+			lkl_ext_user_record_map_refused(error, op->prot, op->address);
+			error = -EIO;
+		}
+	} else if (error == -ERANGE) {
+		atomic_long_inc(&lkl_kernel_quartet_range);
+	}
+#ifdef CONFIG_LKL_EXT_USER_THP
+	else if (error == -E2BIG)
+		leaf_fallback = true;
+	if (leaf_fallback) {
+		/* Split outside projection_lock: notifier START synchronously
+		 * revokes the old leaf before its frames can be reused. */
+		lkl_projection_unlock(context);
+		error = lkl_kernel_split_map2m(mm, address);
+		if (error == 1)
+			return 0; /* file/shmem: refault into PTE table */
+		if (error)
+			return error;
+		goto retry_after_split;
+	}
+#endif
+	lkl_projection_unlock(context);
+	return error;
 }
 #endif
 
@@ -1247,7 +1210,7 @@ static int lkl_kernel_project_page(struct mm_struct *mm, unsigned long address,
 #if defined(LKL_MM_DIAG) && LKL_MM_DIAG
 			LKL_DIAG_ADD(slow_installs, 1);
 #endif
-		} else if (error != -EXDEV && error != -E2BIG
+		} else if (error != -E2BIG
 #ifdef CONFIG_LKL_EXT_USER_THP
 			   && error != -LKL_EXT_USER_E_LEAF_INELIGIBLE
 #endif
@@ -1380,10 +1343,6 @@ retry:
 			goto retry;
 		return error;
 	}
-#endif
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	if (error == LKL_REHOME_RETRY)
-		return -ENOMEM;	/* explicit projections have no native trap to retry */
 #endif
 	return error == -EAGAIN ? -ENOMEM : error;	/* explicit projections cannot retry a host shortage */
 }
@@ -1628,17 +1587,6 @@ projected:
 		if (!lkl_kernel_wait_invalidation(mm->context.ext_user))
 			goto retry;
 		/* A fatal signal interrupted the wait; let the common tail deliver it. */
-		result = LKL_EXT_USER_RESUME;
-		goto out;
-	}
-#endif
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	if (error == LKL_REHOME_RETRY) {
-		/* The mmap and projection locks are gone.  Sleep through a
-		 * scheduler switch so a competing fault or the folio writer can
-		 * finish; the native fault will be retried, not signalled. */
-		if (!fatal_signal_pending(current))
-			msleep_interruptible(5);
 		result = LKL_EXT_USER_RESUME;
 		goto out;
 	}

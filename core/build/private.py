@@ -16,7 +16,7 @@ from includes import closure, controller_inputs, controller_roots
 # Everything used by the blob build and its sealed controller/header bundle.
 # The large upstream checkout is deliberately not copied: git archive uses its
 # immutable pinned commit through the ordinary read-only source mount.
-SCOPES = ('core', 'kernel', 'kmod', 'tools', 'include', 'config', 'Makefile', 'sources.lock.json')
+SCOPES = ('core', 'kernel', 'kmod', 'tools', 'include', 'config', 'ps5/fw/table', 'Makefile', 'sources.lock.json')
 # The loader's blob validator (host port): core/build/ps5_container.py checks every PS5 container against it.
 PS5_VALIDATOR = 'ps5/loader_blob.py'
 
@@ -101,7 +101,7 @@ def main():
     parser.add_argument('--containers', action='store_true', help='container kernel config (make CORE_CONTAINERS=1)')
     parser.add_argument('--core-test', choices=('0', '1', '2'), default='0')
     parser.add_argument('--target', choices=('freebsd', 'ps5'), default='freebsd', help='make LKL_TARGET')
-    parser.add_argument('--ps5-stages', choices=('0', '1', '2'), default='0', help='PS5 only: 0 = M1 hello shims, 1 = M2a (through INIT), 2 = M3 (adds BOOT+HALT)')
+    parser.add_argument('--ps5-stages', choices=('1', '2'), default='2', help='PS5 only: 1 = through INIT, 2 = release build through BOOT/HALT')
     parser.add_argument('--quartet-shim', choices=('0', '1'), default='0', help='TEST-ONLY FreeBSD-target blob with the quartet-invariant shim projector over the 4 KiB pmap (make CORE_QUARTET_SHIM=1; builds the quartet kernel)')
     parser.add_argument('--thp', choices=('0', '1'), default='0', help='opt-in quartet kernel THP + core 2 MiB leaf capability (make CORE_THP=1)')
     parser.add_argument('--smp', choices=('0', '1'), default='0', help='SMP kernel and core (make CORE_SMP=1)')

@@ -10,27 +10,6 @@
 
 #include "ps5_abi.h"
 
-/* Raw 10.60 entries (raw image offsets; every one is cited in docs/PS5_FIRST_CORE_RUN.md Q1-Q6). */
-#define PS5_RAW_VM_PAGE_ALLOC_CONTIG 0xb82ca0ull   /* (obj, pindex, req, npages16k, low, high, align, boundary, memattr) */
-#define PS5_RAW_VM_PAGE_UNWIRE       0xb84a30ull   /* (m, queue): queue 0xff = none; returns 1 on the last unwire */
-#define PS5_RAW_VM_PAGE_FREE         0xb812d0ull   /* (m) */
-#define PS5_RAW_PAGE_ZERO            0x8ece20ull   /* (m): zero one 16 KiB page through the DMAP */
-#define PS5_RAW_PMAP_QENTER          0x8e3da0ull   /* (va, descriptor_ptrs[], groups16k) */
-#define PS5_RAW_PMAP_QREMOVE         0x8e3ed0ull   /* (va, groups16k) */
-#define PS5_RAW_SLEEP                0xc020d0ull   /* _sleep (already the `_sleep` import; the pause adapter calls it with PCATCH) */
-
-#define PS5_DESC_STRIDE   0x78u     /* sizeof the Sony vm_page descriptor; one per 16 KiB page */
-#define PS5_DESC_FLAGS    0x62u     /* u16 flag word; bit 3 (8) = the page is known to be zero */
-#define PS5_DESC_PGZERO   0x8u
-#define PS5_GROUP         16384u    /* bytes mapped by one descriptor */
-#define PS5_REQ_BLOCK     0x260u    /* NOBUSY 0x200 | ZERO 0x40 | WIRED 0x20 | class NORMAL (0): exactly the request of the console-proven page fixtures (ps5/iface/families/function_vm.h).  The allocator never sleeps (it
-                                     * returns NULL); NORMAL is the class every ordinary kernel consumer uses, so a guest that fits is one that leaves the system what it needs (the class thresholds
-                                     * are read from 0xb82d1d-0xb82d88: NORMAL needs free >= reserve + n, SYSTEM (2) free >= a lower interrupt reserve + n, INTERRUPT (1) any free page) */
-#define PS5_REQ_DOMAIN10  0x10u     /* request bit 4: for an objectless request the allocator picks domain 10 (when valid) instead of 0 (0x4a324a-0x4a3280, Ps5Mem); survey only until the domain's size is known */
-#define PS5_REQ_SYSTEM    0x262u    /* the same in the SYSTEM class: used only by the memory survey, to show how much the class difference is worth */
-#define PS5_PQ_NONE       0xffu
-#define PS5_MEMATTR_WB    6
-#define PS5_PCATCH        0x1000
 
 struct ps5_raw {
     void *(*alloc_contig)(void *obj, ps5_u64 pindex, int req, ps5_u64 npages, ps5_u64 low, ps5_u64 high, ps5_u64 align, ps5_u64 boundary,

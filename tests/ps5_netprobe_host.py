@@ -28,16 +28,18 @@ BLOB = ['-O2', '-std=gnu11', '-ffreestanding', '-fno-builtin', '-fno-tree-loop-d
 SRC = ROOT / 'core/target/ps5/ps5_netprobe.c'
 HDR = ROOT / 'core/target/ps5/ps5_netprobe.h'
 TEST = ROOT / 'tests/ps5_netprobe_host.c'
+GEN = ROOT / 'tools/ps5-fw-table-gen.py'
+REG = ROOT / 'ps5/fw/registry.json'
 RING = ROOT / 'ps5/expected/netprobe.ring'
 DOC = ROOT / 'docs/ps5_ad/netprobe.md'
 
 # (name, file 'c'|'h', old text, new text): each must change the source exactly once and make the host test fail
 MUTANTS = [
     # ---- the descriptor table (Sony layout of fget / finstall) ----
-    ('flag byte offset +0x31', 'c', '#define NP_FDT_FLAGS     0x30u', '#define NP_FDT_FLAGS     0x31u'),
-    ('flag byte offset +0x2f', 'c', '#define NP_FDT_FLAGS     0x30u', '#define NP_FDT_FLAGS     0x2fu'),
-    ('entry stride 0x38', 'c', '#define NP_FDT_STRIDE    0x30u', '#define NP_FDT_STRIDE    0x38u'),
-    ('p_fd offset', 'c', '#define NP_PROC_P_FD     0x48u', '#define NP_PROC_P_FD     0x50u'),
+    ('flag byte offset +0x31', 'c', '#define NP_FDT_FLAGS ps5_fw(PS5_FW_PS5_OFF_FILEDESC_TABLE_FLAGS)', '#define NP_FDT_FLAGS (ps5_fw(PS5_FW_PS5_OFF_FILEDESC_TABLE_FLAGS) + 1)'),
+    ('flag byte offset +0x2f', 'c', '#define NP_FDT_FLAGS ps5_fw(PS5_FW_PS5_OFF_FILEDESC_TABLE_FLAGS)', '#define NP_FDT_FLAGS (ps5_fw(PS5_FW_PS5_OFF_FILEDESC_TABLE_FLAGS) - 1)'),
+    ('entry stride 0x38', 'c', '#define NP_FDT_STRIDE ps5_fw(PS5_FW_PS5_SIZE_NP_FDT_STRIDE)', '#define NP_FDT_STRIDE (ps5_fw(PS5_FW_PS5_SIZE_NP_FDT_STRIDE) + 8)'),
+    ('p_fd offset', 'c', '#define NP_PROC_P_FD ps5_fw(PS5_FW_PS5_OFF_NP_PROC_P_FD)', '#define NP_PROC_P_FD ps5_fw(PS5_FW_PS5_OFF_FILEDESC_TABLE_FLAGS)'),
     ('nfiles bound dropped', 'c', 'if (fdt == NULL || fd < 0 || (lkl_u32)fd >= *(const lkl_u32 *)fdt)', 'if (fdt == NULL || fd < 0)'),
     ('no table: not refused', 'c', '    if (fdp == NULL)\n        return -1;', ''),
     ('cloexec of one end only is enough', 'c', 'if (c0 != 1 || c1 != 1)', 'if (c0 != 1 && c1 != 1)'),
@@ -69,7 +71,7 @@ MUTANTS = [
     ('release ignores an unmap failure', 'c', 'if (eu != 0 || ec != 0)\n        return BAD(1, PS5_NETPROBE_SHM, "shm.release"', 'if (ec != 0)\n        return BAD(1, PS5_NETPROBE_SHM, "shm.release"'),
     # ---- pair ----
     ('socketpair without CLOEXEC', 'c', 'NP_SOCK_STREAM | NP_SOCK_NONBLOCK | NP_SOCK_CLOEXEC, 0, rsv)', 'NP_SOCK_STREAM | NP_SOCK_NONBLOCK, 0, rsv)'),
-    ('SO_NOSIGPIPE value', 'c', '#define NP_SO_NOSIGPIPE  0x0800', '#define NP_SO_NOSIGPIPE  0x1000'),
+    ('SO_NOSIGPIPE value', 'c', '#define NP_SO_NOSIGPIPE ps5_fw(PS5_FW_PS5_CONST_SO_NOSIGPIPE_BIT)', '#define NP_SO_NOSIGPIPE ps5_fw(PS5_FW_PS5_CONST_MSG_NOSIGNAL_BIT)'),
     ('SO_NOSIGPIPE on one end only', 'c', 'for (k = 0; k < 2; k++) {\n        e = lki->kern_setsockopt', 'for (k = 0; k < 1; k++) {\n        e = lki->kern_setsockopt'),
     ('writev resid not judged', 'c', 'if (e != 0 || resid != 0)\n        return BAD(2, PS5_NETPROBE_PAIR, "pair.write"', 'if (e != 0)\n        return BAD(2, PS5_NETPROBE_PAIR, "pair.write"'),
     ('read data not compared', 'c', 'if (e != 0 || resid != 0 || !lkl_equal(buf, msg, sizeof(msg)))', 'if (e != 0 || resid != 0)'),
@@ -82,11 +84,11 @@ MUTANTS = [
     ('siglist offset ignored', 'c', 'if (kab->thread_td_siglist == LKL_KABI_ABSENT)\n        return -1;\n    return (int)((__atomic_load_n((const lkl_u32 *)((const lkl_u8 *)td + kab->thread_td_siglist)', 'if (kab->thread_td_siglist == LKL_KABI_ABSENT)\n        return -1;\n    return (int)((__atomic_load_n((const lkl_u32 *)((const lkl_u8 *)td + 0xa8)'),
     ('release leaves the second end open', 'c', '    const int e1 = rel_close(td, &np.s2_fd[1]);\n\n    if (e0 != 0 || e1 != 0)\n        return BAD(2', '    const int e1 = 0;\n\n    if (e0 != 0 || e1 != 0)\n        return BAD(2'),
     # ---- rights ----
-    ('control mbuf size', 'c', 'void *m = lki->m_get2(24, NP_M_WAITOK, NP_MT_CONTROL, 0);', 'void *m = lki->m_get2(16, NP_M_WAITOK, NP_MT_CONTROL, 0);'),
+    ('control mbuf size', 'c', 'void *m = lki->m_get2((int)space, NP_M_WAITOK, NP_MT_CONTROL, 0);', 'void *m = lki->m_get2((int)space - 8, NP_M_WAITOK, NP_MT_CONTROL, 0);'),
     ('control type MT_DATA', 'c', '#define NP_MT_CONTROL    14', '#define NP_MT_CONTROL    1'),
-    ('cmsg_len 16', 'c', 'lkl_u32 len = 20, level', 'lkl_u32 len = 16, level'),
+    ('cmsg_len 16', 'c', 'lkl_u32 len = (lkl_u32)ps5_fw(PS5_FW_PS5_SIZE_CMSGHDR_RIGHTS), level', 'lkl_u32 len = (lkl_u32)ps5_fw(PS5_FW_PS5_OFF_CMSGHDR_DATA), level'),
     ('cmsg level 0', 'c', 'level = NP_SOL_SOCKET, type = NP_SCM_RIGHTS;\n    void *m', 'level = 0, type = NP_SCM_RIGHTS;\n    void *m'),
-    ('fd at offset 12', 'c', 'copy_out(d + 16, &fd, 4);', 'copy_out(d + 12, &fd, 4);'),
+    ('fd at offset 12', 'c', 'copy_out(d + ps5_fw(PS5_FW_PS5_OFF_CMSGHDR_DATA), &fd, sizeof(fd));', 'copy_out(d + ps5_fw(PS5_FW_PS5_SIZE_CMSGHDR_HEADER), &fd, sizeof(fd));'),
     ('sendit flags without NOSIGNAL', 'c', 'NP_MSG_DONTWAIT | NP_MSG_NOSIGNAL, ctl,', 'NP_MSG_DONTWAIT, ctl,'),
     ('sendit send retval not judged', 'c', 'if (e != 0 || retval0(td) != 1)\n        return BAD(3, PS5_NETPROBE_RIGHTS, "rights.send"', 'if (e != 0)\n        return BAD(3, PS5_NETPROBE_RIGHTS, "rights.send"'),
     ('sent byte not compared', 'c', 'if (e != 0 || resid != 0 || got != data || control == NULL)', 'if (e != 0 || resid != 0 || control == NULL)'),
@@ -94,7 +96,7 @@ MUTANTS = [
     ('receive does not start with a NULL control', 'c', '    control = NULL;\n    e = lki->soreceive', '    e = lki->soreceive'),
     ('received descriptors collected only after the checks', 'c', '    nfd = rights_walk(td, control, &ncmsg, &nrights);   /* soreceive', '    nfd = 1, ncmsg = 1, nrights = 1;   /* soreceive'),
     ('chain: two descriptors accepted', 'c', 'if (nfd != 1 || ncmsg != 1 || nrights != 1 || np.s3_rfd[0] < 0)', 'if (nfd < 1 || ncmsg != 1 || nrights != 1 || np.s3_rfd[0] < 0)'),
-    ('chain: foreign level accepted', 'c', 'if (level == NP_SOL_SOCKET && type == NP_SCM_RIGHTS && clen > 16)', 'if (type == NP_SCM_RIGHTS && clen > 16)'),
+    ('chain: foreign level accepted', 'c', 'if (level == NP_SOL_SOCKET && type == NP_SCM_RIGHTS && clen > data_off)', 'if (type == NP_SCM_RIGHTS && clen > data_off)'),
     ('chain: only the first mbuf is walked', 'c', '        next = *(void *const *)((const lkl_u8 *)m + kab->mbuf_m_next);', '        next = NULL;'),
     ('chain: extra descriptors not closed', 'c', '                    else\n                        (void)lki->kern_close(td, fd);\n                    nfd++;', '                    nfd++;'),
     ('received file not checked for DTYPE_SHM', 'c', '        e = lki->shm_file_info(np.s3_fpr, &size, &flags);\n    if (e != 0)\n        return BAD(3, PS5_NETPROBE_RIGHTS, "rights.file", e,', '        e = 0;\n    if (e != 0)\n        return BAD(3, PS5_NETPROBE_RIGHTS, "rights.file", e,'),
@@ -158,7 +160,7 @@ def build(workdir, out, src_text, hdr_text, strict=True):
     d = Path(workdir)
     (d / 'ps5_netprobe.c').write_text(src_text)
     (d / 'ps5_netprobe.h').write_text(hdr_text)
-    cmd = [CC, *flags, '-I' + str(d), *['-I' + str(ROOT / i) for i in INC], str(d / 'ps5_netprobe.c'), str(TEST), '-o', str(out)]
+    cmd = [CC, *flags, '-I' + str(d), *['-I' + str(ROOT / i) for i in INC], str(d / 'ps5_netprobe.c'), str(TEST), str(ROOT / 'core/target/ps5/ps5_fw.c'), '-o', str(out)]
     return run(cmd)
 
 
@@ -250,7 +252,7 @@ def check_blob(tmp):
         return ['blob-flag build failed: ' + b.stderr]
     nm = run(['nm', '-u', str(obj)]).stdout.split()
     undefined = sorted(x for x in nm if x != 'U')
-    errs = [] if undefined == ['lkl_core_imports', 'lkl_core_kabi', 'lkl_printf'] else ['undefined symbols in the blob build: %s' % undefined]
+    errs = [] if undefined == ['lkl_core_imports', 'lkl_core_kabi', 'lkl_printf', 'ps5_fw'] else ['undefined symbols in the blob build: %s' % undefined]
     size = run(['size', '-A', str(obj)]).stdout
     for name, nbytes in re.findall(r'^(\.\S+)\s+(\d+)\s+\d+\s*$', size, re.M):
         if name.startswith(('.data', '.init_array')) and int(nbytes):
@@ -283,13 +285,18 @@ def main():
     src, hdr = SRC.read_text(), HDR.read_text()
     with tempfile.TemporaryDirectory(prefix='ps5-netprobe-') as t:
         tmp = Path(t)
+        golden = tmp / 'golden.bin'
+        generated = run([sys.executable, str(GEN), '--check', '--registry', str(REG), '--golden-table', str(golden)])
+        if generated.returncode:
+            print('GOLDEN TABLE FAILED\n' + generated.stderr)
+            return 1
         (tmp / 'base').mkdir()
         b = build(tmp / 'base', tmp / 'test', src, hdr)
         if b.returncode:
             print('BUILD FAILED\n' + b.stderr)
             return 1
         dump = tmp / 'ring.dump'
-        r = run([str(tmp / 'test'), str(dump)], timeout=300)
+        r = run([str(tmp / 'test'), str(dump), str(golden)], timeout=300)
         print(r.stdout + r.stderr, end='')
         if r.returncode:
             print('host test FAILED')
@@ -317,7 +324,7 @@ def main():
                     continue                                                  # a build error kills the mutant
                 try:
                     dumpfile = d / 'ring.dump'
-                    rm = run([str(d / 'test'), str(dumpfile)], timeout=120)
+                    rm = run([str(d / 'test'), str(dumpfile), str(golden)], timeout=120)
                     killed = rm.returncode != 0 or (dumpfile.exists() and bool(clean_ring_errors(dumpfile.read_text())))     # a changed clean ring is a kill too
                 except subprocess.TimeoutExpired:
                     killed = True

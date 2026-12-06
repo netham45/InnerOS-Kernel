@@ -19,21 +19,6 @@
 struct lkl_kimports;
 
 /* Raw 10.60 entries (raw image offsets).  The proof of each is in docs/ps5_ad/bridgenet.md. */
-#define PS5_BRIDGENET_RAW_FGET        0x749750ull   /* int (td, fd, struct file **out, int mode): mode 1 = FREAD test, 2 = FWRITE test (the fget_read / fget_write wrappers 0x7498b0 / 0x7498d0 tail-jump here) */
-#define PS5_BRIDGENET_RAW_FDROP_LAST  0x746b00ull   /* int (fp, td): the destructor the inlined `lock xadd [fp+0x28],-1 == 1` drop of every syscall body calls (_fdrop) */
-#define PS5_BRIDGENET_RAW_DOFILEREAD  0x513a10ull   /* int (td, fd, fp, uio, off_t offset, int flags): the read dispatcher sys_readv / kern_preadv call; result count -> td+0x408 */
-#define PS5_BRIDGENET_RAW_DOFILEWRITE 0x514030ull   /* int (td, fd, fp, uio, off_t offset, int flags): the write dispatcher; SIGPIPE for non-socket files */
-#define PS5_BRIDGENET_RAW_SOCREATE    0x52e500ull   /* int (domain, struct socket **out, type, protocol, cred, td) */
-#define PS5_BRIDGENET_RAW_SOCLOSE     0x52f6f0ull   /* int (so) */
-#define PS5_BRIDGENET_RAW_SOCONNECT2  0x52ffa0ull   /* int (so1, so2) */
-#define PS5_BRIDGENET_RAW_FALLOC      0x7482b0ull   /* int (td, struct file **fpp, int *fdp, int flags, int tag, void *fcaps) */
-#define PS5_BRIDGENET_RAW_FDCLOSE     0x749440ull   /* int (td, fp, fd): removes the descriptor and drops the table's reference, not the caller's */
-#define PS5_BRIDGENET_RAW_FINIT       0x749730ull   /* void (fp, flags, type, data, ops) */
-#define PS5_BRIDGENET_RAW_UNP_PEERCRED 0x98e3b0ull  /* void (td, client_unp, server_unp, listen_unp) */
-#define PS5_BRIDGENET_RAW_KERN_IOCTL  0x514690ull   /* int (td, fd, com, kernel data): the survey's one_to_one kern_ioctl */
-#define PS5_BRIDGENET_RAW_KERN_CLOSE  0x7476a0ull   /* int (td, fd): the survey's one_to_one kern_close */
-#define PS5_BRIDGENET_RAW_M_GET2      0x4683d0ull   /* struct mbuf *(int size, int how, short type, int flags) */
-#define PS5_BRIDGENET_SOCKETOPS       0x1a96688ull  /* the socket fileops table finit receives (data space, text-relative like every survey offset) */
 
 struct ps5_bridgenet_raw {
     int (*fget)(void *td, int fd, void **out, int mode);

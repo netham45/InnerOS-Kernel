@@ -129,6 +129,7 @@
 #include <linux/fadvise.h>
 #include <linux/sched/mm.h>
 #ifdef CONFIG_LKL_EXT_USER_QUARTET
+#include <linux/memcontrol.h>
 #include <asm/lkl_quartet.h>
 #endif
 #line 131
@@ -205,7 +206,9 @@ static bool lkl_readahead_quartet(struct readahead_control *ractl,
 	struct address_space *mapping = ractl->mapping;
 	pgoff_t first = round_down(target, (pgoff_t)LKL_QUARTET_PAGES);
 	struct page *pages;
+	struct lkl_quartet_cache_group *group;
 	unsigned int inserted = 0;
+	unsigned int reserved = 0;
 	unsigned int i;
 	int error;
 
@@ -213,38 +216,46 @@ static bool lkl_readahead_quartet(struct readahead_control *ractl,
 	    mapping_min_folio_order(mapping) != 0)
 		return false;
 	for (i = 0; i < count; i++)
-		if (xa_load(&mapping->i_pages, target + i)) {
-			lkl_quartet_count_cache_fallback();
-			return false;
-		}
+		if (xa_load(&mapping->i_pages, target + i))
+			return true; /* demand fault resolves this partial group */
 
 	pages = lkl_quartet_cache_alloc(gfp);
-	if (!pages) {
-		lkl_quartet_count_cache_fallback();
-		return false;
+	if (!pages)
+		return true; /* do not insert an unaligned single-page fallback */
+	group = lkl_quartet_cache_begin(mapping, first, gfp);
+	if (IS_ERR(group)) {
+		error = PTR_ERR(group);
+		group = NULL;
+		goto rollback;
 	}
-	for (i = 0; i < LKL_QUARTET_PAGES; i++)
-		clear_highpage(pages + i);
 
 	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
 		struct folio *folio = page_folio(pages + i);
 		pgoff_t index = first + i;
 
-		if (index < target || index >= target + count)
+		if (index < target || index >= target + count) {
+			error = mem_cgroup_charge(folio, NULL, gfp);
+			if (error)
+				goto rollback;
+			lkl_quartet_cache_complete(mapping, index, folio, false);
+			reserved |= BIT(i);
 			continue;
+		}
 		error = filemap_add_folio(mapping, folio, index, gfp);
 		if (error)
 			goto rollback;
 		inserted |= BIT(i);
+		lkl_quartet_cache_added(group, i);
 		if (index - window_first == mark)
 			folio_set_readahead(folio);
 		ractl->_workingset |= folio_test_workingset(folio);
 	}
 
+	lkl_quartet_cache_finish(group);
 	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
 		struct folio *folio = page_folio(pages + i);
 
-		if (inserted & BIT(i))
+		if (inserted & BIT(i) || reserved & BIT(i))
 			continue;
 		ClearPageLklQuartet(pages + i);
 		folio_put(folio);
@@ -257,14 +268,18 @@ rollback:
 	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
 		struct folio *folio = page_folio(pages + i);
 
-		ClearPageLklQuartet(pages + i);
 		if (inserted & BIT(i)) {
 			filemap_remove_folio(folio);
 			folio_unlock(folio);
+			folio_put(folio);
+		} else if (!(reserved & BIT(i))) {
+			ClearPageLklQuartet(pages + i);
+			folio_put(folio);
 		}
-		folio_put(folio);
 	}
-	return false;
+	if (group)
+		lkl_quartet_cache_finish(group);
+	return true; /* demand fault retries any interrupted group creation */
 }
 #endif
 #line 191
@@ -347,9 +362,16 @@ void page_cache_ra_unbounded(struct readahead_control *ractl,
 				LKL_QUARTET_PAGES - ((index + i) &
 					(LKL_QUARTET_PAGES - 1)),
 				nr_to_read - i);
+			unsigned long previous_pages = ractl->_nr_pages;
 
 			if (lkl_readahead_quartet(ractl, index + i, grouped,
 						 mark, index, gfp_mask)) {
+				if (ractl->_nr_pages == previous_pages) {
+					/* No pages were queued: start the next batch
+					 * after this skipped partial group. */
+					read_pages(ractl);
+					ractl->_index = index + i + grouped;
+				}
 				i += grouped;
 				continue;
 			}

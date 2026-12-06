@@ -83,6 +83,47 @@ granule_op(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
             STAT_ADD(map_ro, 1);
         return 0;
     }
+    case LKL_MM_PROJECT_MAP_SLOTS: {
+        const struct lkl_mm_projection_slots *group = (const void *)o;
+        unsigned i, any = 0;
+
+        if ((o->address & (GS_BYTES - 1)) != 0 || o->length != GS_BYTES ||
+            o->address + GS_BYTES > USER_MAX || o->reserved == 0)
+            return -E_INVAL;
+        for (i = 0; i < GS_SLOTS; i++) {
+            unsigned access = LKL_MM_SLOT_ACCESS(o->reserved, i);
+            lkl_u64 offset = group->offsets[i], va = o->address + i * PAGE_SZ;
+            lkl_u64 idx;
+            void *page;
+
+            if (!access) {
+                KI->pmap_remove(vp->pmap, va, va + PAGE_SZ);
+                continue;
+            }
+            if (offset == ~(lkl_u64)0 || (offset & (PAGE_SZ - 1)) != 0)
+                return -E_RANGE;
+            idx = offset / PAGE_SZ;
+            if (idx < lkl_ram_nframes)
+                page = lkl_ram_frame[idx].page;
+            else if (lkl_win_page(lkl_host_ram_base() + offset, access, &page))
+                return -E_RANGE;
+            if (shortage_injected()) {
+                shortage_note();
+                return -E_AGAIN;
+            }
+            if (KI->pmap_enter(vp->pmap, va, page, (lkl_u8)access,
+                               access | PMAP_ENTER_NOSLEEP, 0))
+                return -E_NOMEM;
+            any |= access;
+        }
+        if (!any)
+            return -E_INVAL;
+        if (any & LKL_MM_PROT_WRITE)
+            STAT_ADD(map_rw, 1);
+        else
+            STAT_ADD(map_ro, 1);
+        return 0;
+    }
 #ifdef LKL_PS5_MAP2M
     case LKL_MM_PROJECT_MAP2M: {
         const lkl_u64 leaf = 2ull << 20;

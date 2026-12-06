@@ -514,6 +514,53 @@ static void test_stream_recovery(void)
     check_baseline("stream-recovery");
 }
 
+static void test_xrun_pending(void)
+{
+    enum { PERIOD = 1920, BUFFER = PERIOD * 16 };
+    u32 status, latency;
+    struct sreq submitted, pending;
+
+    struct vq *tx = &g_vq[Q_TX];
+
+    srv_reset();
+    srv_free_clock();
+    __atomic_store_n(&S.initial_missing, PERIOD, __ATOMIC_SEQ_CST);
+    CHECK(snd_up(&SC_DEFAULT) == 0);
+    tx->event_idx = 1;
+    CHECK(c_params(BUFFER, PERIOD, 1u << 4, 2, 5, 7) == VS_OK);
+    CHECK(c_prepare() == VS_OK && c_start() == VS_OK);
+    submitted = tx_post(PERIOD);
+    pending = tx_post(PERIOD);
+    CHECK(WAIT_STAT(tx_buffers, 2, 500));
+    CHECK(WAIT_COND(gs().pa_bytes_out == PERIOD, 500));
+    CHECK(srv_underflow(0));
+    CHECK(WAIT_STAT(pa_underflows, 1, 500));
+    CHECK(c_stop() == VS_OK && !is_done(&pending));
+    CHECK(c_release() == VS_OK);
+    CHECK(tx_wait(&submitted, &status, &latency, 500) == 0 && status == VS_OK);
+    CHECK(tx_wait(&pending, &status, &latency, 500) == 0 && status == VS_IOERR);
+    CHECK(c_prepare() == VS_OK && c_start() == VS_OK);
+    CHECK(srv_count(0, PA_CMD_DRAIN) == 0 && srv_total_conns() == 1);
+    CHECK(WAIT_COND(srv_count(0, PA_CMD_FLUSH) == 1, 500));
+
+    for (unsigned i = 0; i < 40; ++i) {
+        mmio_w(R_INT_ACK, 1);
+        __atomic_store_n(&tx->avail[2 + VQ_NUM], tx->last_used, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        submitted = tx_post(PERIOD);
+        CHECK(srv_request(0, PERIOD));
+        CHECK(WAIT_COND(mmio_r(R_INT_STATUS) == 1, 500));
+        CHECK(tx_wait(&submitted, &status, &latency, 500) == 0 && status == VS_OK);
+        CHECK(__atomic_load_n((u16 *)(tx->used + 4 + 8 * VQ_NUM), __ATOMIC_RELAXED) == tx->avail_idx);
+        CHECK(tx->last_used == tx->avail_idx);
+    }
+    CHECK(WAIT_COND(srv_info(0).received == 41 * PERIOD, 500));
+    CHECK(gs().pa_streams_created == 1 && gs().pa_streams_lost == 0);
+    CHECK(c_stop() == VS_OK && c_release() == VS_OK);
+    snd_down();
+    check_baseline("xrun-pending");
+}
+
 /* tx buffers are held until START, STOP holds them again, RELEASE fails them; out of state they are malformed */
 static void test_hold_states(void)
 {
@@ -1098,6 +1145,47 @@ static void test_hang(void)
     }
     snd_down();
     check_baseline("hang-c");
+}
+
+static void test_no_progress(void)
+{
+    struct scfg sc = { 400, 0, 1 };
+    u32 status, latency;
+
+    srv_reset();
+    __atomic_store_n(&S.initial_missing, 1, __ATOMIC_SEQ_CST);
+    CHECK(snd_up(&sc) == 0);
+    CHECK(up_running());
+    struct sreq buffer = tx_post(4096);
+    CHECK(WAIT_STAT(tx_buffers, 1, 200));
+    /* One initial byte plus two positive requests still cannot send one
+     * PCM frame. These requests used to keep the watchdog alive past 400 ms. */
+    for (unsigned i = 0; i < 2; ++i) {
+        sleep_ms(120);
+        CHECK(srv_request(0, 1));
+    }
+    CHECK(WAIT_COND(gs().streams_live == 0, 280));
+    CHECK(gs().streams_live == 0 && gs().io_timeouts == 1 && gs().pa_bytes_out == 0);
+    CHECK(gs().pa_requests == 2);
+    CHECK(tx_wait(&buffer, &status, &latency, 100) == 0 && status == VS_IOERR);
+    CHECK(c_stop() == VS_OK && c_release() == VS_OK);
+    snd_down();
+    check_baseline("no-progress-credit");
+
+    srv_reset();
+    __atomic_store_n(&kq_empty_hits, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&kq_empty_storm, 1, __ATOMIC_RELAXED);
+    CHECK(snd_up(&SC_DEFAULT) == 0);
+    CHECK(WAIT_COND(__atomic_load_n(&kq_empty_hits, __ATOMIC_RELAXED) >= 32, 500));
+    sleep_ms(75);
+    CHECK(__atomic_load_n(&kq_empty_hits, __ATOMIC_RELAXED) < 128);
+    __atomic_store_n(&kq_empty_storm, 0, __ATOMIC_RELAXED);
+    CHECK(up_running());
+    buffer = tx_post(4096);
+    CHECK(tx_wait(&buffer, &status, &latency, 3000) == 0 && status == VS_OK);
+    CHECK(c_stop() == VS_OK && c_release() == VS_OK);
+    snd_down();
+    check_baseline("no-progress-pump");
 }
 
 /* anything the server says wrong loses the stream; the device recovers */

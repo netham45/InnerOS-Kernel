@@ -109,8 +109,10 @@ class Quartet(base.Smoke):
         text = self.console_text[mark:]
         values = {name: int(value) for name, value in re.findall(r'(?m)^\s*([a-z_0-9]+)\s*[:=]?\s*(\d+)\s*$', text)}
         present = (row.get('status') == 0)
-        self.emit(dict(kind='quartet-counters', label=label, present=present, counters=values, raw=text[-2000:]))
-        return present, values
+        rehome = re.search(r'(?m)^qrehome_async\s+(.+)$', text)
+        reasons = {key: int(value) for key, value in re.findall(r'([a-z_]+)=(\d+)', rehome.group(1))} if rehome else {}
+        self.emit(dict(kind='quartet-counters', label=label, present=present, counters=values, rehome_reasons=reasons, raw=text[-2000:]))
+        return present, values, reasons
 
 
 def mounts(q):
@@ -124,12 +126,33 @@ def mounts(q):
 
 def quartet(q):
     q.gate('q-mounts', lambda: mounts(q))
+    def dirty_rehome():
+        _, before, _ = q.counters('before-dirty-rehome')
+        row = q.fixture('quartet_dirty_rehome', tolerant=True)
+        _, after, _ = q.counters('after-dirty-rehome')
+        migrated = after.get('recoloured', 0) - before.get('recoloured', 0)
+        q.check('q-dirty-rehome-migration-exercised', migrated > 0,
+                dict(recoloured_delta=migrated, before=before, after=after))
+        q.check('q-dirty-rehome-passed', row.get('passed') is True, row)
+        if row.get('passed') is not True or migrated <= 0:
+            raise common.Failure('quartet_dirty_rehome must migrate pre-existing file pages')
+    def shared_rehome():
+        _, before, _ = q.counters('before-shared-rehome')
+        row = q.fixture('quartet_shared_rehome', tolerant=True)
+        _, after, _ = q.counters('after-shared-rehome')
+        migrated = after.get('recoloured', 0) - before.get('recoloured', 0)
+        q.check('q-shared-growth-no-recolour', migrated == 0,
+                dict(recoloured_delta=migrated, before=before, after=after))
+        q.check('q-shared-growth-passed', row.get('passed') is True, row)
+        if row.get('passed') is not True or migrated:
+            raise common.Failure('growing cross-process shmem must retain its aligned quartet owner')
+    q.gate('q-shared-rehome', shared_rehome)
     for name, argv, _seconds in RUNS:
         expected = (9, 'quartet_probe: PASSED (0 failures)') if name == 'quartet_probe' else None
         q.gate('q-' + name, lambda name=name, argv=argv, expected=expected: q.fixture(name, argv, expected_lines=expected))
 
     def check_counters(label):
-        present, values = q.counters(label)
+        present, values, _reasons = q.counters(label)
         if present:
             bad = {key: values.get(key) for key in COUNTERS if values.get(key) != 0}
             q.check('quartet-counters-' + label, not bad, dict(counters=values, nonzero=bad))
@@ -151,7 +174,7 @@ def quartet(q):
 def main():
     q = Quartet()
     q.args_extra = dict(pagecache_cycles=0, k0_cycles=1)
-    q.planned = ['k0-loader'] + ['q-' + name for name, _, _ in RUNS] + ['q-counters', 'q-quartet_probe-shared', 'q-counters-after-shared', 'q-core-state']
+    q.planned = ['k0-loader', 'q-dirty-rehome', 'q-shared-rehome'] + ['q-' + name for name, _, _ in RUNS] + ['q-counters', 'q-quartet_probe-shared', 'q-counters-after-shared', 'q-core-state']
     return base.run_guarded(q, quartet)
 
 

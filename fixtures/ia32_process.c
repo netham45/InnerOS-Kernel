@@ -26,6 +26,7 @@
 
 static volatile sig_atomic_t delivered;
 static volatile sig_atomic_t bad_signal;
+static volatile sig_atomic_t native_gs_sigreturn;
 static _Thread_local unsigned tls_value;
 static pthread_barrier_t barrier;
 static uintptr_t thread_pointer[4];
@@ -52,6 +53,8 @@ static void handler(int signo, siginfo_t *info, void *context)
 	    (uc->uc_mcontext.gregs[REG_CS] & 3) != 3)
 		bad_signal = 1;
 	delivered++;
+	if (native_gs_sigreturn)
+		uc->uc_mcontext.gregs[REG_GS] = 0x1b; /* native flat GS: Wine's get_gs() */
 }
 
 static void signals(void)
@@ -72,6 +75,19 @@ static void signals(void)
 		fail("disable altstack");
 	free(stack.ss_sp);
 	puts("ia32 signals PASS");
+}
+
+static void native_gs_signal(void)
+{
+	uintptr_t tls = (uintptr_t)__builtin_thread_pointer();
+	unsigned short gs;
+
+	native_gs_sigreturn = 1;
+	signals();
+	__asm__ volatile("movw %%gs,%0" : "=rm"(gs));
+	require(gs == 0x1b && (uintptr_t)__builtin_thread_pointer() == tls,
+		"i386 sigreturn restores native flat GS without losing TLS base");
+	puts("ia32 native GS sigreturn PASS");
 }
 
 static void wine_fs(unsigned id)
@@ -230,7 +246,7 @@ static void exec_entry(const char *path)
 }
 
 /* Run on the dynamically linked fixture so glibc exposes the ELF32 vDSO
- * in its loader namespace. Test both clock widths and the int80 fallback. */
+ * in its loader namespace. Test both clock widths and the syscall fallback. */
 static void vdso_clock(void)
 {
 	struct { int64_t sec, nsec; } ts64;
@@ -264,7 +280,7 @@ static void vdso_clock(void)
 	require(ret == t && t >= tv.tv_sec, "i386 vDSO time");
 	require(clock32(CLOCK_THREAD_CPUTIME_ID, &now) == 0 &&
 		clock64(CLOCK_THREAD_CPUTIME_ID, &ts64) == 0 &&
-		clock32(-1, &now) == -EINVAL, "i386 vDSO int80 fallback");
+		clock32(-1, &now) == -EINVAL, "i386 vDSO syscall fallback");
 	dlclose(vdso);
 	puts("ia32 vDSO clocks PASS");
 }
@@ -286,6 +302,10 @@ int main(int argc, char **argv)
 	}
 	if (argc == 2 && !strcmp(argv[1], "vdso-clock")) {
 		vdso_clock();
+		return 0;
+	}
+	if (argc == 2 && !strcmp(argv[1], "native-gs-sigreturn")) {
+		native_gs_signal();
 		return 0;
 	}
 	require(sizeof(void *) == 4, "ELF32 process");

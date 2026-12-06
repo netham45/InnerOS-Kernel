@@ -45,7 +45,13 @@ int main(void)
   }
   uint64_t rdx = 0;
   unsigned char carry = 0;
-  uint64_t rax = ml_dispatch(2 /* hello */, (uint64_t)KERNEL_ADDRESS_TEXT_BASE, STAGE_CONTROL | ((uint64_t)STAGE_FLAG_ATTACH << 20), (uint64_t)KERNEL_ADDRESS_DATA_BASE,
+  uint64_t fw_table = ml_fw_table_kernel();
+  if (!fw_table) {
+    ps5log("Q-A FAIL: retained firmware table missing or mismatched");
+    fail = 1;
+    goto detach;
+  }
+  uint64_t rax = ml_dispatch(2 /* hello */, (uint64_t)KERNEL_ADDRESS_TEXT_BASE, STAGE_CONTROL | ((uint64_t)STAGE_FLAG_ATTACH << 20), fw_table,
                              (uint64_t)getpid(), CORE_ARG_MAGIC, &rdx, &carry);
   ps5log("504 core stage 5 (CONTROL) + ATTACH: rax=0x%llx rdx=0x%llx carry=%u", (unsigned long long)rax, (unsigned long long)rdx, carry);
   if (carry || (rdx >> 48) != 0x5035 || (rdx & 0xffffff))
@@ -70,6 +76,7 @@ int main(void)
     if (carry || e || !was)
       fail = 1;
   }
+detach:
   rc = ml_detach();
   ps5log("ml_detach rc=%d", rc);
   if (rc)

@@ -39,6 +39,7 @@ def main():
         cc.append("-DLKL_CURRENT_DIAG=1")
     if a.target == "ps5":
         cc += ["-DLKL_TARGET_PS5=1", "-DLKL_PROF_GROUPS=12"]       # 12 = FT + MW: the PS5 default (0) compiles the missed-wake counters out, which this file asserts on (the FreeBSD tier's default is 12)
+        cc += ["-I" + os.path.join(ROOT, "core", "target", "ps5"), "-I" + os.path.join(ROOT, "tests")]
     if a.tsan:
         cc.append("-fsanitize=thread")
     if a.asan:
@@ -46,16 +47,23 @@ def main():
     cc += [os.path.join(ROOT, "tests", "core_host_ops_host.c")] + [os.path.join(HOST, s) for s in SRC]
     if a.target == "ps5":
         cc.append(os.path.join(ROOT, "tests", "core_host_ops_ps5_stubs.c"))      # the lkl_target_* hooks of core/target/ps5, stubbed (see the file)
+        cc.append(os.path.join(ROOT, "core", "target", "ps5", "ps5_fw.c"))
     cc += ["-o", exe]
     b = subprocess.run(cc, capture_output=True, text=True)
     runs = []
     if b.returncode == 0:
         cmd = ["setarch", "-R", exe] if a.tsan else [exe]
+        golden = None
+        if a.target == "ps5":
+            golden = os.path.join(OUT, "golden.bin")
+            subprocess.run([sys.executable, os.path.join(ROOT, "tools", "ps5-fw-table-gen.py"),
+                            "--check", "--golden-table", golden], check=True)
         for _ in range(a.repeat):
             t0 = time.time()
             timed_out = False
             try:
-                r = subprocess.run(cmd, capture_output=True, text=True, timeout=a.timeout)
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=a.timeout,
+                                   env={**os.environ, "PS5_FW_GOLDEN_TABLE": golden} if golden else None)
                 rc, out, err = r.returncode, r.stdout, r.stderr
             except subprocess.TimeoutExpired as e:
                 rc, out, err, timed_out = -9, e.stdout or "", e.stderr or "", True

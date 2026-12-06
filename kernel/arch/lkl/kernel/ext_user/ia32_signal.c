@@ -49,8 +49,23 @@ static unsigned int lkl_ia32_get_segment(const char *name)
 static bool lkl_ia32_set_segment(const char *name, unsigned int sel)
 {
 	u64 base;
+
 	if (name[0] == 'd' || name[0] == 'e')
 		return sel == 0 || sel == 0x2b || sel == __USER_DS;
+	/*
+	 * The native GDT selectors stand in for the flat Linux FS/GS state.
+	 * Wine copies the actual selector read from %gs into its sigcontext;
+	 * it is not an LDT entry.  Keep the live base (glibc TLS / Wine's TEB)
+	 * when restoring that selector, just as a hardware reload does.
+	 */
+	if (name[0] == 'g' && sel == LKL_NATIVE_UGSSEL) {
+		current->thread.gs_sel = 0;
+		return true;
+	}
+	if (name[0] == 'f' && sel == LKL_NATIVE_UFSSEL) {
+		current->thread.fs_sel = sel;
+		return true;
+	}
 	if (lkl_ldt_sel_check(current, sel, LKL_SEG_DATA, &base))
 		return false;
 	if (name[0] == 'g') {

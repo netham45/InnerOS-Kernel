@@ -83,7 +83,7 @@ static uint64_t ps5_trap_fault_fixture(unsigned index, void *td,
     } else {
         offset = PS5_CASE_TRAPFRAME_TF_TRAPNO_FIELD_OFFSET; width = 4;
     }
-    if (!uap[1] || (uap[1] & 0xfff) || !uap[3] || (uap[3] & 0xfff) ||
+    if (!uap[3] || (uap[3] & 0xfff) || !uap[3] || (uap[3] & 0xfff) ||
         !ps5_proc_thread_valid(&checks, td))
         return IFACE_WORD(IFACE_STATUS_FAIL, 1, 1);
     proc = ps5_proc_current_proc(&checks, td, uap);
@@ -124,7 +124,7 @@ static uint64_t ps5_trap_fault_fixture(unsigned index, void *td,
         state = ((void *(*)(size_t, struct malloc_type *, int))(uintptr_t)
             (uap[1] + PS5_BINDING_HELPERS_MALLOC_TEXT_OFFSET))
             (sizeof(*state), (struct malloc_type *)(uintptr_t)
-            (uap[3] + PS5_BINDING_HELPERS_M_TEMP_DATA_OFFSET), 0x101);
+            (uap[3] + PS5_BINDING_HELPERS_M_TEMP_DATA_OFFSET), ps5_iface_value(PS5_FW_PS5_CONST_MALLOC_NOWAIT_ZERO));
         if (!iface_check(&checks, kernel_object((uintptr_t)state),
                          "persistent fault callback state allocation failed"))
             return result_from_checks(checks);
@@ -172,7 +172,8 @@ static uint64_t ps5_trap_fault_fixture(unsigned index, void *td,
             if (exchange.caught)
                 break;
             (void)pause_sbt("iface #pf",
-                (int64_t)(UINT64_C(1) << 32) / 1000, 0, 0x100);
+                (int64_t)(UINT64_C(1) << 32) / 1000, 0,
+                ps5_iface_value(PS5_FW_PS5_CONST_PAUSE_HARDCLOCK));
         }
         if (!exchange.caught)
             return IFACE_WORD(IFACE_STATUS_CALLBACK_TIMEOUT, 3, 1);

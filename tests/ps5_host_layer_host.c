@@ -26,6 +26,7 @@
 
 #include "lkl_host.h"
 #include "ps5_adapt.h"
+#include "ps5_fw_golden.h"
 
 static int g_checks, g_fail;
 #define CHECK(cond) do { g_checks++; if (!(cond)) { g_fail++; fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); } } while (0)
@@ -45,13 +46,16 @@ static long long now_ns(void)
 #define SG        16384ull
 #define NGROUPS   (1u << 15)            /* 512 MiB of physical space: the RAM (64 MiB), the 128 MiB headroom probe and the stacks fit with room to spare */
 #define S_PA_BASE SG                    /* group g lives at pa S_PA_BASE + g * SG (pa 0 stays unused) */
-static unsigned char sdesc[NGROUPS][PS5_DESC_STRIDE] __attribute__((aligned(16)));
+static unsigned char *sdesc;
+static size_t sdesc_stride;
+static size_t desc_flags, desc_phys_addr, desc_wire_count;
+static unsigned req_wired, req_nobusy, memattr_wb, pcatch;
 static unsigned char sused[NGROUPS];
 static long s_live, s_allocated, s_limit = -1;
 static int s_violations, s_alloc_calls, s_zero_calls, s_free_calls, s_qenter_calls, s_qremove_calls, s_sleep_calls, s_mapped_groups;
 static int s_sleep_pri_bad;
 
-static unsigned s_index(void *m) { return (unsigned)(((unsigned char *)m - &sdesc[0][0]) / PS5_DESC_STRIDE); }
+static unsigned s_index(void *m) { return (unsigned)(((unsigned char *)m - sdesc) / sdesc_stride); }
 static unsigned long long s_pa(unsigned g) { return S_PA_BASE + (unsigned long long)g * SG; }
 
 static void *s_alloc(void *obj, ps5_u64 pindex, int req, ps5_u64 npages, ps5_u64 low, ps5_u64 high, ps5_u64 align, ps5_u64 boundary, int memattr)
@@ -60,7 +64,8 @@ static void *s_alloc(void *obj, ps5_u64 pindex, int req, ps5_u64 npages, ps5_u64
 
     (void)pindex;
     s_alloc_calls++;
-    if (obj != NULL || (req & 0x20) == 0 || (req & 0x200) == 0 || (req & 3) != 0 || low != 0 || high != ~0ull || boundary != 0 || memattr != 6)
+    if (obj != NULL || (req & req_wired) == 0 || (req & req_nobusy) == 0 || (req & 3) != 0 ||
+        low != 0 || high != ~0ull || boundary != 0 || memattr != (int)memattr_wb)
         s_violations++;
     if (align < SG || (align & (align - 1)) || npages == 0)
         s_violations++;
@@ -76,17 +81,19 @@ static void *s_alloc(void *obj, ps5_u64 pindex, int req, ps5_u64 npages, ps5_u64
     if (g + npages > NGROUPS)
         return NULL;
     for (i = 0; i < npages; i++) {
-        memset(sdesc[g + i], 0xA5, PS5_DESC_STRIDE);
-        *(unsigned long long *)(sdesc[g + i] + 0x30) = s_pa(g + i);
-        *(unsigned *)(sdesc[g + i] + 0x58) = 1;         /* wired */
-        *(unsigned short *)(sdesc[g + i] + PS5_DESC_FLAGS) = 0;
+        unsigned char *d = sdesc + (g + i) * sdesc_stride;
+
+        memset(d, 0xA5, sdesc_stride);
+        *(unsigned long long *)(d + desc_phys_addr) = s_pa(g + i);
+        *(unsigned *)(d + desc_wire_count) = 1;         /* wired */
+        *(unsigned short *)(d + desc_flags) = 0;
         sused[g + i] = 1;
     }
     s_allocated += (long)npages;
     s_live += (long)npages;
     if (ftruncate(memfd, (off_t)(s_pa(g + (unsigned)npages) + SG)))
         abort();
-    return sdesc[g];
+    return sdesc + g * sdesc_stride;
 }
 static void s_zero(void *m)
 {
@@ -98,7 +105,7 @@ static void s_zero(void *m)
 }
 static int s_unwire(void *m, ps5_u32 q)
 {
-    unsigned *w = (unsigned *)((char *)m + 0x58);
+    unsigned *w = (unsigned *)((char *)m + desc_wire_count);
 
     if (q != 0xff || *w != 1)
         s_violations++;
@@ -110,7 +117,7 @@ static void s_free(void *m)
     unsigned g = s_index(m);
 
     s_free_calls++;
-    if (*(unsigned *)((char *)m + 0x58) != 0 || !sused[g])
+    if (*(unsigned *)((char *)m + desc_wire_count) != 0 || !sused[g])
         s_violations++;                                 /* freed while wired, or twice */
     sused[g] = 0;
     s_live--;
@@ -147,13 +154,13 @@ static void *s_phys_to_vm_page(unsigned long long pa)
 {
     if (pa < S_PA_BASE || pa >= S_PA_BASE + (unsigned long long)NGROUPS * SG)
         return NULL;
-    return sdesc[(pa - S_PA_BASE) / SG];                /* any of the four 4 KiB pages of a group returns the group's descriptor */
+    return sdesc + ((pa - S_PA_BASE) / SG) * sdesc_stride; /* each 4 KiB page of a group has one descriptor */
 }
 static int s_sleep(const void *chan, void *lock, int pri, const char *w, long long sbt, long long pr, int flags)
 {
     (void)chan; (void)lock; (void)w; (void)pr; (void)flags;
     s_sleep_calls++;
-    if (pri != PS5_PCATCH)
+    if (pri != (int)pcatch)
         s_sleep_pri_bad++;
     usleep((useconds_t)((sbt * 1000000ll) >> 32 ? (sbt * 1000000ll) >> 32 : 1));
     return 35;
@@ -170,7 +177,7 @@ static void bind_sony(void)
     ki.pmap_qenter = ps5_ki_pmap_qenter;
     ki.pmap_qremove = ps5_ki_pmap_qremove;
     ki.pause_sbt = ps5_ki_pause_sbt;
-    kabi.vm_page_phys_addr = 0x30;                      /* Sony: the physical address sits at +0x30 of the 0x78-byte descriptor */
+    kabi.vm_page_phys_addr = desc_phys_addr;
 }
 
 static struct lkl_host_operations *ops = &lkl_core_host_ops;
@@ -184,6 +191,21 @@ int main(void)
     void *base;
     unsigned long i;
 
+    if (ps5_fw_bind_golden()) {
+        fprintf(stderr, "cannot bind golden firmware table\n");
+        return 1;
+    }
+    sdesc_stride = (size_t)ps5_fw(PS5_FW_KABI_SIZE_VM_PAGE);
+    desc_flags = (size_t)ps5_fw(PS5_FW_PS5_OFF_VM_PAGE_FLAGS);
+    desc_phys_addr = (size_t)ps5_fw(PS5_FW_KABI_OFFSET_VM_PAGE_PHYS_ADDR);
+    desc_wire_count = (size_t)ps5_fw(PS5_FW_LOADER_VM_PAGE_WIRED);
+    req_wired = (unsigned)ps5_fw(PS5_FW_PS5_CONST_VM_ALLOC_WIRED);
+    req_nobusy = (unsigned)ps5_fw(PS5_FW_PS5_CONST_VM_ALLOC_NOBUSY);
+    memattr_wb = (unsigned)ps5_fw(PS5_FW_PS5_CONST_MEMATTR_WB);
+    pcatch = (unsigned)ps5_fw(PS5_FW_PS5_CONST_PCATCH);
+    sdesc = calloc(NGROUPS, sdesc_stride);
+    if (!sdesc)
+        return 1;
     setup_mock();
     bind_sony();
     CHECK(lkl_host_init(&ki, &kabi, &cfg) == 0);
@@ -258,6 +280,7 @@ int main(void)
 
     printf("{\"test\":\"ps5_host_layer_host\",\"checks\":%d,\"failures\":%d,\"model_violations\":%d,\"alloc_calls\":%d,\"qenter_calls\":%d}\n", g_checks, g_fail, s_violations,
            s_alloc_calls, s_qenter_calls);
+    free(sdesc);
     return g_fail != 0 || s_violations != 0;
 }
 

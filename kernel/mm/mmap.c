@@ -364,16 +364,6 @@ unsigned long do_mmap(struct file *file, unsigned long addr,
 	addr = __get_unmapped_area(file, addr, len, pgoff, flags, vm_flags);
 	if (IS_ERR_VALUE(addr))
 		return addr;
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	if (lkl_ext_user_mm_managed(mm) &&
-	    ((flags & MAP_TYPE) == MAP_SHARED ||
-	     (flags & MAP_TYPE) == MAP_SHARED_VALIDATE) &&
-	    (((addr >> PAGE_SHIFT) - lkl_quartet_file_pgoff(file, pgoff)) &
-	     (LKL_QUARTET_PAGES - 1))) {
-		lkl_quartet_count_shared_unaligned();
-		return -EINVAL;
-	}
-#endif
 #line 362
 
 

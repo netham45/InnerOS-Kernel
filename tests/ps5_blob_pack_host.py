@@ -5,16 +5,17 @@ Offline, no console.  Three layers:
   1. synthetic core images: the packer's segment plan, the loader validator rules (ps5/loader_blob.py = host port of
      phase3_blob_validate) on good and mutated containers, and the extra core rules (relocation targets only in writable
      segments, entries in executable segments, 64 MiB shape);
-  2. the same containers against the loader's REAL C validator and the REAL loader option-A permission function
-     (tests/ps5_loader_blob_ref.c, tests/ps5_loader_perm_ref.c compiled from the user's tree, read only);
-  3. a real packed core (`--container PATH`, default: the newest build/ps5core-*/lkl-core-ps5.blob): header, segments,
-     permission runs, shim bytes.  Absent = reported as skipped, never as passed.
+  2. the same containers against the release loader's REAL C validator and the REAL loader option-A
+     permission function (tests/ps5_loader_blob_ref.c, tests/ps5_loader_perm_ref.c);
+  3. a real packed core (`--container PATH`, default: the newest build/*/lkl-core-ps5.blob): header, segments,
+     permission runs, staged shim bytes.  Absent = reported as skipped, never as passed.
 Writes a JSON record when given an output path; exit 0 only when everything run passed.
 """
 import argparse
 import json
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -26,7 +27,7 @@ sys.path.insert(0, str(ROOT / 'ps5'))
 import loader_blob as lb  # noqa: E402
 import ps5_container as pc  # noqa: E402
 
-LOADER = Path.home() / 'ps5_module_loader'
+LOADER = Path.home() / 'inneros/InnerOS-Loader'
 PATCH30 = ROOT / 'ps5/loader-patches/standalone-30-segment-permissions.patch'
 
 FAILURES = []
@@ -127,16 +128,22 @@ def test_plan_and_validator():
 
 
 def build_refs(tmp):
-    """Compile the loader's REAL validator and the REAL option-A permission function from the user's tree (read only)."""
+    """Compile the release loader's validator and option-A permission function."""
     if not (LOADER / 'phase3_module1060.c').is_file():
         return None
+    import build_module_loader as builder
+    release = json.loads((ROOT / 'ps5/release/loader.json').read_text())
+    patches = ['00-build-knobs', *release['patches']]
+    source, _ = builder.stage_source(LOADER, tmp / 'loader-stage', patches)
+    builder.apply_patches(source, patches)
     text = PATCH30.read_text()
     start = text.index('diff --git a/loader_segment_perms1060.inc')
     end = text.index('diff --git a/phase3_runtime1060.c')
     inc = [line[1:] for line in text[start:end].splitlines() if line.startswith('+') and not line.startswith('+++')]
     (tmp / 'loader_segment_perms1060.inc').write_text('\n'.join(inc) + '\n')
-    sources = [str(LOADER / s) for s in ('phase3_module1060.c', 'phase2_router1060.c', 'firmware_profile1060.c')]
-    common = ['cc', '-std=c11', '-Wall', '-Werror', '-Wno-unused-variable', '-I' + str(LOADER / 'include'), '-I' + str(tmp)]
+    sources = [str(source / s) for s in ('phase3_module1060.c', 'phase2_router1060.c', 'firmware_profile1060.c')]
+    common = ['cc', '-std=c11', '-Wall', '-Werror', '-Wno-unused-variable',
+              '-I' + str(source / 'include'), '-I' + str(source), '-I' + str(tmp)]
     for name, main in (('blob_ref', 'ps5_loader_blob_ref.c'), ('perm_ref', 'ps5_loader_perm_ref.c')):
         subprocess.run([*common, '-o', str(tmp / name), str(ROOT / 'tests' / main), *sources], check=True, capture_output=True, text=True)
     return tmp / 'blob_ref', tmp / 'perm_ref'
@@ -206,22 +213,21 @@ def test_real(path, tmp, refs):
         check(view['init_offset'] == init and view['dispatch_offset'] == dispatch, 'container entries differ from the ELF symbols')
         check(any(s['permissions'] & 4 and s['image_offset'] <= init < s['image_offset'] + s['memory_size'] and
                   s['image_offset'] <= dispatch < s['image_offset'] + s['memory_size'] for s in segs), 'shims not in the RX segment')
-        # the shim bytes in the container are exactly the assembled entry_ps5.S of this build mode
-        stages = '1' if (path.with_name('lkl-core.map').is_file() and 'ps5_stage_main' in path.with_name('lkl-core.map').read_text()) else '0'
-        obj = tmp / 'entry_ps5.o'
-        subprocess.run(['cc', '-c', '-x', 'assembler-with-cpp', '-DPS5_CORE_STAGES=' + stages, '-I' + str(ROOT / 'core/target/ps5'),
-                        str(ROOT / 'core/target/ps5/entry_ps5.S'), '-o', str(obj)], check=True, capture_output=True)
-        raw = tmp / 'entry_ps5.bin'
-        subprocess.run(['objcopy', '-O', 'binary', '-j', '.text', str(obj), str(raw)], check=True)
-        want = raw.read_bytes()
-        got_bytes = container[pc.FILE_IMAGE_OFFSET + init:pc.FILE_IMAGE_OFFSET + init + len(want)]
-        gap = dispatch - init                       # ps5_init .. padding .. ps5_dispatch (padding bytes are the assembler's/linker's nops)
-        if stages == '0':
-            check(got_bytes[:3] == want[:3] and got_bytes[gap:] == want[gap:] and gap == 0x10,
-                  'M1 shim bytes in the container differ from the assembled entry_ps5.S')
-        else:
-            # staged shims carry rel32 fields into C (the ps5_sealed reference and the stage/fini jmps; their displacements depend on the final layout): every byte outside those
-            # fields must be exactly the assembled bytes, and each field must resolve to the relocation's symbol in the linked ELF
+        # The shim bytes in the container must match this firmware-table-aware entry source in its built stage mode.
+        flags_path = path.with_name('.flags')
+        flags = flags_path.read_text() if flags_path.is_file() else ''
+        stage_flag = re.search(r'(?<!\S)-DPS5_CORE_STAGES=([12])(?:\s|$)', flags)
+        check(stage_flag is not None, 'real container has no firmware-table-aware stage build flags')
+        if stage_flag:
+            obj = tmp / 'entry_ps5.o'
+            subprocess.run(['cc', '-c', '-x', 'assembler-with-cpp', '-DPS5_CORE_STAGES=' + stage_flag.group(1),
+                            '-I' + str(ROOT / 'core/target/ps5'), str(ROOT / 'core/target/ps5/entry_ps5.S'),
+                            '-o', str(obj)], check=True, capture_output=True)
+            raw = tmp / 'entry_ps5.bin'
+            subprocess.run(['objcopy', '-O', 'binary', '-j', '.text', str(obj), str(raw)], check=True)
+            want = raw.read_bytes()
+            got_bytes = container[pc.FILE_IMAGE_OFFSET + init:pc.FILE_IMAGE_OFFSET + init + len(want)]
+            # Each rel32 field must resolve to its symbol; all other bytes must match the assembled source.
             rel = subprocess.run(['readelf', '-rW', str(obj)], check=True, capture_output=True, text=True).stdout
             fields = []
             for line in rel.splitlines():
@@ -307,7 +313,7 @@ def main():
         if refs:
             fields, _blob, relocs = synthetic()
             test_against_c(container, fields, relocs, tmp, refs)
-        candidates = sorted(ROOT.glob('build/ps5core-*/lkl-core-ps5.blob'), key=lambda p: p.stat().st_mtime)
+        candidates = sorted(ROOT.glob('build/*/lkl-core-ps5.blob'), key=lambda p: p.stat().st_mtime)
         path = args.container or (candidates[-1] if candidates else None)
         if path and path.is_file():
             record['real_container'] = dict(path=str(path), **(test_real(path, tmp, refs) or {}))

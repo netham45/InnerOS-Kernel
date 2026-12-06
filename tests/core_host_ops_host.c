@@ -26,6 +26,10 @@
 
 #include "lkl_host.h"
 #include "lkl_host_selftest.h"
+#include "lkl_target.h"
+#if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5
+#include "ps5_fw_golden.h"
+#endif
 
 /* ---- test plumbing ------------------------------------------------------- */
 
@@ -3049,6 +3053,11 @@ int main(void)
     pthread_t wd;
     int rc;
     long live_before;
+#if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5
+    CHECK(ps5_fw_bind_golden() == 0);
+#endif
+    CHECK(LKL_TARGET_PCB_RSP_OFF == 0x28ul);
+    CHECK(LKL_TARGET_TDS_RUNNING == 4u);
 
     pthread_create(&wd, NULL, watchdog_fn, NULL);
     setup_mock();

@@ -22,6 +22,9 @@
 #endif
 
 struct ps5_route_env;
+/* Bind the seven route specifications from the already validated firmware table. */
+void ps5_cfi_bind_specs(void);
+
 
 /* Install route `id` (PS5_ROUTE_*) for `handler`.  0 = routed (ps5_cfi_thunk(id) is what the kernel gets), else the mechanism's refusal code (1..8, nothing changed).
  * An id that is routed already is refused (10): routes are removed newest first, as a stack. */

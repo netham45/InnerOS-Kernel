@@ -15,6 +15,13 @@
  *           covered slots into holes, and a granule left without an accessible slot is removed so its page-table accounting and resident count stay exact.
  *   PROTECT any 4 KiB range: access &= prot per slot (never an upgrade), no READ => hole; a granule left without an accessible slot is removed.
  *
+ *   MAP_SLOTS is the exceptional case where Linux has independent frames in a
+ *             granule (for example Wine's shared KUSER_SHARED_DATA followed by
+ *             a private page).  Sony installs an inaccessible scaffold for
+ *             its PT/resident accounting; the core writes all four exact
+ *             Linux frames into its unmanaged PTEs before exposing any slot.
+ *             Linux still owns faulting, revocation, and page lifetimes.
+ *
  * Sony's pmap_enter has no shortage path (it panics when its preallocated page-table pool is empty), so there is no -EAGAIN here except the test injection.
  */
 #include "ps5_mm_adapt.h"
@@ -380,7 +387,7 @@ leaf_map(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
     if (ps5_mm_map_pa(vp->pmap, va, LEAF_BYTES, pa0, prot, PS5_MEMATTR_WB) != 0)
         return -E_NOMEM;
 #endif
-    if (ps5_pde_probe(vp->pmap, va, &e) != 0 || (e & PS5_PTE_SEEN) == 0 || (e & PS5_PTE_PS) == 0 || (e & PS5_PTE_U) == 0 || (e & 0x000fffffffe00000ull) != pa0 ||
+    if (ps5_pde_probe(vp->pmap, va, &e) != 0 || (e & PS5_PTE_SEEN) == 0 || (e & PS5_PTE_PS) == 0 || (e & PS5_PTE_U) == 0 || (e & ps5_leaf_2m_frame) != pa0 ||
         ((e & PS5_PTE_RW) != 0) != ((prot & LKL_MM_PROT_WRITE) != 0) || ((e & PS5_PTE_NX) == 0) != ((prot & LKL_MM_PROT_EXEC) != 0)) {
         (void)ps5_mm_remove(vp->pmap, va, va + LEAF_BYTES);              /* not the entry we asked for: never leave it mapped */
         goto ineligible;
@@ -566,6 +573,122 @@ granule_map(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
     return 0;
 }
 
+/* The only projector path whose four Linux pages need not have one physical
+ * owner.  A dark Sony entry allocates and accounts the PT and the group; the
+ * four user mappings are installed directly before the entry becomes live.
+ * Replacing a live frame first removes its whole group, so no CPU can observe
+ * a partially rewritten, accessible descriptor. */
+static int
+granule_map_slots(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
+{
+    const struct lkl_mm_projection_slots *slots =
+        (const struct lkl_mm_projection_slots *)o;
+    const lkl_u64 va = o->address;
+    ps5_u64 pa[4], old[4], scaffold = 0;
+    unsigned char acc[4];
+    unsigned i, first = 4, any_w = 0, same = 0;
+    ps5_u32 upper, pt, pool0;
+#ifdef LKL_SMP
+    ps5_u32 private_pt = 0;
+#endif
+    int e;
+
+    if ((va & G_MASK) || o->length != G_BYTES ||
+        va + G_BYTES > USER_MAX || o->reserved == 0)
+        return -E_INVAL;
+    for (i = 0; i < 4; i++) {
+        const unsigned n = (o->reserved >> (4 * i)) & 0xfu;
+        const lkl_u64 off = slots->offsets[i];
+
+        if ((n & ~7u) || (n && !(n & LKL_MM_PROT_READ)) ||
+            (!!n != (off != ~(lkl_u64)0)) || (n && (off & (PAGE_SZ - 1))))
+            return -E_INVAL;
+        acc[i] = (unsigned char)n;
+        any_w |= n & LKL_MM_PROT_WRITE;
+        if (!n)
+            continue;
+        if (lkl_ram_frame && off / PAGE_SZ < lkl_ram_nframes)
+            pa[i] = lkl_ram_frame[off / PAGE_SZ].pa;
+        else if (lkl_win_pa(lkl_host_ram_base() + off, n, &pa[i]))
+            return -E_RANGE;
+        if (first == 4)
+            first = i;
+    }
+    if (first == 4)
+        return -E_INVAL;
+    scaffold = pa[first] & ~G_MASK;
+    for (i = 0; i < 4; i++)
+        if (!acc[i])
+            pa[i] = scaffold + (lkl_u64)i * PAGE_SZ;
+    if (vp->state == ST_RELEASED) {
+        STAT_ADD(stale_ops, 1);
+        return -E_NODEV;
+    }
+    if (shortage_injected()) {
+        shortage_note();
+        return -E_AGAIN;
+    }
+    if (ps5_pte_read(vp->pmap, va, old, NULL) == 0) {
+        same = 1;
+        for (i = 0; i < 4; i++)
+            if ((old[i] & PS5_PTE_FRAME) != pa[i])
+                same = 0;
+        if (!same && ps5_mm_remove(vp->pmap, va, va + G_BYTES))
+            return -E_INVAL;
+    } else {
+        drop_leaf_at(vp, va & ~(LEAF_BYTES - 1));
+    }
+    if (!same) {
+        char desc[PS5_DESC_BYTES] __attribute__((aligned(8)));
+
+        if (ps5_ram_scratch_desc(desc, scaffold))
+            return -E_NOMEM;
+        pt = ps5_pt_need_split(vp->pmap, va, G_BYTES, 0, &upper);
+        pool0 = pt + upper;
+#ifdef LKL_SMP
+        if (pt && vp->ptx_registered && ps5_ptres_claim(pt)) {
+            private_pt = pt;
+            pool0 = upper;
+        }
+        if (ps5_ptpool_claim(pool0)) {
+            ps5_ptres_drop(private_pt);
+            shortage_note();
+            return -E_AGAIN;
+        }
+        if (private_pt)
+            ptx_set_domain(vp->pmap, PS5_PT_EXT_DOMAIN);
+        e = ps5_mm_enter_dark(vp->pmap, va, desc);
+        if (private_pt)
+            ptx_set_domain(vp->pmap, 0);
+        ps5_ptpool_drop(pool0);
+        ps5_ptres_drop(private_pt);
+#else
+        if (pt && ps5_ptres_active()) {
+            const int ext = ps5_ptres_room(pt);
+
+            ptx_set_domain(vp->pmap, ext ? PS5_PT_EXT_DOMAIN : 0);
+            if (ext)
+                pool0 = upper;
+        }
+        if (ps5_ptpool_allow(pool0)) {
+            shortage_note();
+            return -E_AGAIN;
+        }
+        e = ps5_mm_enter_dark(vp->pmap, va, desc);
+#endif
+        if (e)
+            return -E_NOMEM;
+    }
+    e = ps5_pte_set_frames(vp->pmap, va, pa, acc);
+    if (e < 0)
+        return -E_NOMEM;
+    if (any_w)
+        STAT_ADD(map_rw, 1);
+    else
+        STAT_ADD(map_ro, 1);
+    return 0;
+}
+
 static int
 granule_unmap(struct lkl_vmproj *vp, lkl_u64 address, lkl_u64 length)
 {
@@ -659,6 +782,8 @@ granule_op(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
     switch (o->kind) {
     case LKL_MM_PROJECT_MAP:
         return granule_map(vp, o);
+    case LKL_MM_PROJECT_MAP_SLOTS:
+        return granule_map_slots(vp, o);
     case LKL_MM_PROJECT_MAP2M:
         return leaf_map(vp, o);
     case LKL_MM_PROJECT_UNMAP:

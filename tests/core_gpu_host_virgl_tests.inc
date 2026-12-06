@@ -2949,6 +2949,10 @@ static void test_virgl_venus_import(void)
     CHECK(gpu_up(&gc) == 0);
     CHECK(c_ctx_create(81, 4) == VR_OK && c_ctx_create(82, 2) == VR_OK &&
           c_ctx_create(83, 1) == VR_OK);
+    CHECK(blob_srv_id(81, 701, 1, 4096) >= 0x80000000u);
+    CHECK(c_res(VC_ATTACH, 82, 701) == VR_BAD_RES &&
+          srv_count(-1, 0x100) == 0 && gs().imports_live == 0);
+    CHECK(c_res(VC_UNREF, 0, 701) == VR_OK);
     id = blob_srv_id(81, 700, 7, 65536);
     CHECK(id >= 0x80000000u);
     CHECK(c_res(VC_ATTACH, 82, 700) == VR_OK);

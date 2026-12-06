@@ -21,24 +21,15 @@
 
 #include "ps5_abi.h"
 
-/* raw text offsets (kernel_1060.bin image offsets) */
-#define PS5_RAW_PMAP_ENTER          0x8e78f0ull   /* (pmap, va, m, prot, flags, psind) */
-#define PS5_RAW_PMAP_REMOVE         0x8e47e0ull   /* (pmap, sva, eva) */
-#define PS5_RAW_PMAP_INVALIDATE_RANGE 0x8e2d20ull /* (pmap, sva, eva) */
-#define PS5_RAW_PMAP_INVALIDATE_4K  0x8e2a40ull   /* (pmap, va) */
-#define PS5_RAW_PMAP_INVALIDATE_PG  0x8e2ba0ull   /* (pmap, va): the four leaves of the 16 KiB group at va */
-#define PS5_RAW_PMAP_INVALIDATE_CACHE 0x8e3140ull /* pmap_invalidate_cache(): wbinvd on this CPU + the broadcast 0x82a000; no arguments */
-#define PS5_RAW_PMAP_MAP_PA         0x8f2d80ull   /* (pmap, sva, eva, pa, prot, memattr): physical-range mapper, no vm_page; 2 MiB leaves where (sva - pa) is 2 MiB congruent; takes the pmap lock itself */
-/* raw DATA offsets */
-#define PS5_RAW_DMAP_IDX_PML4       0x39b1194ull  /* u32 */
-#define PS5_RAW_DMAP_IDX_PDP        0x39b1198ull  /* s32 */
-#define PS5_RAW_KERNEL_PMAP         0x39b0ef8ull  /* struct pmap of the kernel (kernel_pmap_store): the object pmap_qenter hands to pmap_cache_bits (0x8e3e20 lea) */
-
-/* struct pmap */
-#define PS5_PMAP_LOCK_WORD          0x18u         /* mtx_lock word of the pmap mutex (struct mtx at pmap+0, 0x20 bytes) */
-#define PS5_PMAP_PML4               0x20u         /* pml4_entry_t * (kernel VA) */
-#define PS5_GROUP_BYTES             16384ull
-#define PS5_SLOT_BYTES              4096ull
+/* Firmware-owned geometry and pmap layout are captured at bind. */
+extern ps5_u64 ps5_group_bytes, ps5_slot_bytes;
+extern ps5_u32 ps5_pmap_lock_word, ps5_pmap_pml4;
+#define PS5_GROUP_BYTES ps5_group_bytes
+#define PS5_SLOT_BYTES ps5_slot_bytes
+#define PS5_PMAP_LOCK_WORD ps5_pmap_lock_word
+#define PS5_PMAP_PML4 ps5_pmap_pml4
+extern ps5_u32 ps5_memattr_wb;
+#define PS5_MEMATTR_WB ps5_memattr_wb
 
 struct ps5_mm_raw {
     int  (*pmap_enter)(void *pmap, ps5_u64 va, void *m, ps5_u32 prot, ps5_u32 flags, ps5_u32 psind);

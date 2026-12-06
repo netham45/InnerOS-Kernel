@@ -10,6 +10,7 @@
 Usage: python3 tests/ps5_ad_shmkq_host.py [--no-mutation]
 """
 import os
+import json
 from pathlib import Path
 import re
 import struct
@@ -27,6 +28,8 @@ BLOB = ['-O2', '-std=gnu11', '-ffreestanding', '-fno-builtin', '-fno-tree-loop-d
 SRC = ROOT / 'core/target/ps5/ps5_ad_shmkq.c'
 HDR = ROOT / 'core/target/ps5/ps5_ad_shmkq.h'
 TEST = ROOT / 'tests/ps5_ad_shmkq_host.c'
+GEN = ROOT / "tools/ps5-fw-table-gen.py"
+REG = ROOT / "ps5/fw/registry.json"
 DOC = ROOT / 'docs/ps5_ad/shmkq.md'
 KERNEL = Path.home() / 'ps5_kernel/kernel_1060.bin'
 
@@ -34,44 +37,44 @@ KERNEL = Path.home() / 'ps5_kernel/kernel_1060.bin'
 MUTANTS = [
     ('ftruncate length off by one', 'return raw.ftruncate(td, fd, length);', 'return raw.ftruncate(td, fd, length + 1);'),
     ('ftruncate wrong descriptor', 'return raw.ftruncate(td, fd, length);', 'return raw.ftruncate(td, fd + 1, length);'),
-    ('shm_create path is not SHM_ANON', '#define SHM_ANON_PATH 1ull', '#define SHM_ANON_PATH 0ull'),
-    ('shm_create read-only', '#define O_RDWR_FLAG   2ull', '#define O_RDWR_FLAG   0ull'),
-    ('shm_create wrong mode', '#define SHM_MODE_0600 0x180ull', '#define SHM_MODE_0600 0x1a4ull'),
+    ('shm_create path is not SHM_ANON', '#define SHM_ANON_PATH ps5_fw(PS5_FW_PS5_CONST_SHM_ANON_PATH)', '#define SHM_ANON_PATH ps5_fw(PS5_FW_PS5_CONST_O_RDWR_FLAG)'),
+    ('shm_create read-only', '#define O_RDWR_FLAG ps5_fw(PS5_FW_PS5_CONST_O_RDWR_FLAG)', '#define O_RDWR_FLAG ps5_fw(PS5_FW_PS5_CONST_EV_ADD_V)'),
+    ('shm_create wrong mode', '#define SHM_MODE_0600 ps5_fw(PS5_FW_PS5_CONST_SHM_MODE_0600)', '#define SHM_MODE_0600 ps5_fw(PS5_FW_PS5_CONST_FWRITE)'),
     ('shm_create args order', 'args[1] = O_RDWR_FLAG;\n    args[2] = SHM_MODE_0600;', 'args[2] = O_RDWR_FLAG;\n    args[1] = SHM_MODE_0600;'),
     ('shm_create stores the descriptor on failure', '    if (e == 0)\n        *fdp = (int)(long long)retval_get(td);', '    *fdp = (int)(long long)retval_get(td);'),
     ('shm_create tolerates a NULL result slot', '    if (fdp == 0)\n        return E_INVAL;\n    args[0]', '    args[0]'),
-    ('shm_create reads the wrong retval', '#define TD_RETVAL0   0x408', '#define TD_RETVAL0   0x410'),
-    ('file_info wrong DTYPE_SHM', '#define DTYPE_SHM    8', '#define DTYPE_SHM    9'),
-    ('file_info FWRITE bit', '#define FWRITE       2 ', '#define FWRITE       1 '),
-    ('file_info f_flag offset', '#define FILE_FLAG    0x24', '#define FILE_FLAG    0x28'),
-    ('file_info f_type offset', '#define FILE_TYPE    0x20', '#define FILE_TYPE    0x22'),
-    ('file_info size offset', '#define SHMFD_SIZE   0x0', '#define SHMFD_SIZE   0x8'),
+    ('shm_create reads the wrong retval', '#define TD_RETVAL0 ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_RETVAL)', '#define TD_RETVAL0 ps5_fw(PS5_FW_HELPERS_IFACE_CLONE_OWNER_MAGIC_OFFSET)'),
+    ('file_info wrong DTYPE_SHM', '#define DTYPE_SHM ps5_fw(PS5_FW_PS5_CONST_DTYPE_SHM)', '#define DTYPE_SHM ps5_fw(PS5_FW_PS5_CONST_DTYPE_KQUEUE)'),
+    ('file_info FWRITE bit', '#define FWRITE ps5_fw(PS5_FW_PS5_CONST_FWRITE) ', '#define FWRITE ps5_fw(PS5_FW_PS5_CONST_EV_ADD_V) '),
+    ('file_info f_flag offset', '#define FILE_FLAG ps5_fw(PS5_FW_PS5_OFF_FILE_F_FLAG)', '#define FILE_FLAG ps5_fw(PS5_FW_HELPERS_IFACE_CLONE_OWNER_MAGIC_OFFSET)'),
+    ('file_info f_type offset', '#define FILE_TYPE ps5_fw(PS5_FW_PS5_OFF_FILE_F_TYPE)', '#define FILE_TYPE ps5_fw(PS5_FW_HELPERS_IFACE_CLONE_OWNER_MAGIC_OFFSET)'),
+    ('file_info size offset', '#define SHMFD_SIZE ps5_fw(PS5_FW_PS5_OFF_SHMFD_SIZE)', '#define SHMFD_SIZE ps5_fw(PS5_FW_KABI_SIZE_CALLOUT)'),
     ('file_info accepts a NULL shmfd', '    if (shmfd == 0)\n        return E_INVAL;\n    *size', '    *size'),
-    ('kqueue acquire wrong DTYPE_KQUEUE', '#define DTYPE_KQUEUE 5 ', '#define DTYPE_KQUEUE 6 '),
+    ('kqueue acquire wrong DTYPE_KQUEUE', '#define DTYPE_KQUEUE ps5_fw(PS5_FW_PS5_CONST_DTYPE_KQUEUE) ', '#define DTYPE_KQUEUE ps5_fw(PS5_FW_PS5_CONST_DTYPE_SHM) '),
     ('kqueue acquire ignores the closing state', '    if ((*(volatile ps5_u32 *)(kq + KQ_STATE) & KQ_CLOSING) != 0) {', '    if (0) {'),
-    ('kqueue closing bit', '#define KQ_CLOSING   0x10u', '#define KQ_CLOSING   0x20u'),
+    ('kqueue closing bit', '#define KQ_CLOSING ps5_fw(PS5_FW_PS5_CONST_KQ_CLOSING)', '#define KQ_CLOSING ps5_fw(PS5_FW_HELPERS_M_WAITOK)'),
     ('kqueue acquire does not count the reference', '    *(volatile int *)(kq + KQ_REFCNT) += 1;', '    (void)kq;'),
-    ('kqueue lock word offset', '#define KQ_LOCK      0x18u', '#define KQ_LOCK      0x10u'),
-    ('kqueue refcnt offset', '#define KQ_REFCNT    0x20u', '#define KQ_REFCNT    0x24u'),
-    ('kqueue state offset', '#define KQ_STATE     0xb0u', '#define KQ_STATE     0xb4u'),
+    ('kqueue lock word offset', '#define KQ_LOCK ps5_fw(PS5_FW_PS5_OFF_KQUEUE_LOCK_WORD)', '#define KQ_LOCK ps5_fw(PS5_FW_HELPERS_IFACE_CLONE_OWNER_MAGIC_OFFSET)'),
+    ('kqueue refcnt offset', '#define KQ_REFCNT ps5_fw(PS5_FW_PS5_OFF_KQUEUE_REFCNT)', '#define KQ_REFCNT ps5_fw(PS5_FW_HELPERS_IFACE_CLONE_OWNER_MAGIC_OFFSET)'),
+    ('kqueue state offset', '#define KQ_STATE ps5_fw(PS5_FW_PS5_OFF_KQUEUE_STATE)', '#define KQ_STATE ps5_fw(PS5_FW_HELPERS_IFACE_CLONE_OWNER_MAGIC_OFFSET)'),
     ('kqueue release never wakes', '    if (r == 1)\n        raw.wakeup(kq + KQ_REFCNT);', '    (void)r;'),
     ('kqueue release wakes outside the lock', '    if (r == 1)\n        raw.wakeup(kq + KQ_REFCNT);\n    raw.mtx_unlock(kq + KQ_LOCK, 0, 0, 0);', '    raw.mtx_unlock(kq + KQ_LOCK, 0, 0, 0);\n    if (r == 1)\n        raw.wakeup(kq + KQ_REFCNT);'),
     ('kqueue release does not drop the file', '    raw.mtx_unlock(kq + KQ_LOCK, 0, 0, 0);\n    (void)raw.fdrop(fp, td);\n}', '    raw.mtx_unlock(kq + KQ_LOCK, 0, 0, 0);\n    (void)fp;\n    (void)td;\n}'),
     ('kqueue acquire leaks the file when it is not a kqueue', '    if (kq == 0) {\n        (void)raw.fdrop(fp, td);\n        return E_BADF;', '    if (kq == 0) {\n        return E_BADF;'),
     ('kqueue acquire leaks the file when closing', '        raw.mtx_unlock(kq + KQ_LOCK, 0, 0, 0);\n        (void)raw.fdrop(fp, td);\n        return E_BADF;', '        raw.mtx_unlock(kq + KQ_LOCK, 0, 0, 0);\n        return E_BADF;'),
-    ('register waitok 0', 'e = raw.kqueue_register(kq, &kev, td, 1);', 'e = raw.kqueue_register(kq, &kev, td, 0);'),
-    ('register releases before registering', '    e = raw.kqueue_register(kq, &kev, td, 1);\n    kq_release(td, fp, kq);', '    kq_release(td, fp, kq);\n    e = raw.kqueue_register(kq, &kev, td, 1);'),
+    ('register waitok 0', 'e = raw.kqueue_register(kq, kev, td, 1);', 'e = raw.kqueue_register(kq, kev, td, 0);'),
+    ('register releases before registering', '    e = raw.kqueue_register(kq, kev, td, 1);\n    kq_release(td, fp, kq);', '    kq_release(td, fp, kq);\n    e = raw.kqueue_register(kq, kev, td, 1);'),
     ('EVFILT_READ value', '#define EVFILT_READ_V  (-1)', '#define EVFILT_READ_V  (-2)'),
     ('EVFILT_USER value', '#define EVFILT_USER_V  (-11)', '#define EVFILT_USER_V  (-10)'),
-    ('EV_ONESHOT value', '#define EV_ONESHOT_V   0x0010u', '#define EV_ONESHOT_V   0x0020u'),
-    ('EV_DELETE value', '#define EV_DELETE_V    0x0002u', '#define EV_DELETE_V    0x0004u'),
-    ('EV_CLEAR value', '#define EV_CLEAR_V     0x0020u', '#define EV_CLEAR_V     0x0010u'),
-    ('NOTE_TRIGGER value', '#define NOTE_TRIGGER_V 0x01000000u', '#define NOTE_TRIGGER_V 0x00800000u'),
+    ('EV_ONESHOT value', '#define EV_ONESHOT_V ps5_fw(PS5_FW_PS5_CONST_EV_ONESHOT)', '#define EV_ONESHOT_V ps5_fw(PS5_FW_HELPERS_M_WAITOK)'),
+    ('EV_DELETE value', '#define EV_DELETE_V ps5_fw(PS5_FW_PS5_CONST_EV_DELETE_V)', '#define EV_DELETE_V ps5_fw(PS5_FW_PS5_CONST_EV_ADD_V)'),
+    ('EV_CLEAR value', '#define EV_CLEAR_V ps5_fw(PS5_FW_PS5_CONST_EV_CLEAR)', '#define EV_CLEAR_V ps5_fw(PS5_FW_HELPERS_M_WAITOK)'),
+    ('NOTE_TRIGGER value', '#define NOTE_TRIGGER_V ps5_fw(PS5_FW_PS5_CONST_NOTE_TRIGGER)', '#define NOTE_TRIGGER_V ps5_fw(PS5_FW_HELPERS_M_WAITOK)'),
     ('add loses the cookie', 'EVFILT_READ_V, EV_ADD_V | EV_ONESHOT_V, 0, udata);', 'EVFILT_READ_V, EV_ADD_V | EV_ONESHOT_V, 0, (void *)((ps5_u64)udata & 0));'),
-    ('add without ONESHOT', 'EV_ADD_V | EV_ONESHOT_V, 0, udata);', 'EV_ADD_V, 0, udata);'),
+    ('add without ONESHOT', 'EVFILT_READ_V, EV_ADD_V | EV_ONESHOT_V, 0, udata);', 'EVFILT_READ_V, EV_ADD_V, 0, udata);'),
     ('add zero-extends the descriptor', '(ps5_u64)(long long)fd, EVFILT_READ_V, EV_ADD_V', '(ps5_u64)(ps5_u32)fd, EVFILT_READ_V, EV_ADD_V'),
     ('del keeps ENOENT as an error', '    case LKL_KQ_DEL:\n        e = kq_change(td, kqfd, (ps5_u64)(long long)fd, EVFILT_READ_V, EV_DELETE_V, 0, 0);\n        return e == E_NOENT ? 0 : -e;', '    case LKL_KQ_DEL:\n        e = kq_change(td, kqfd, (ps5_u64)(long long)fd, EVFILT_READ_V, EV_DELETE_V, 0, 0);\n        return -e;'),
-    ('del swallows every error', 'return e == E_NOENT ? 0 : -e;', 'return 0;'),
+    ('del swallows every error', 'case LKL_KQ_DEL:\n        e = kq_change(td, kqfd, (ps5_u64)(long long)fd, EVFILT_READ_V, EV_DELETE_V, 0, 0);\n        return e == E_NOENT ? 0 : -e;', 'case LKL_KQ_DEL:\n        e = kq_change(td, kqfd, (ps5_u64)(long long)fd, EVFILT_READ_V, EV_DELETE_V, 0, 0);\n        return 0;'),
     ('wake without NOTE_TRIGGER', 'EVFILT_USER_V, 0, NOTE_TRIGGER_V, 0);', 'EVFILT_USER_V, 0, 0, 0);'),
     ('wake ident', 'e = kq_change(td, kqfd, LKL_KQ_WAKE_IDENT, EVFILT_USER_V, 0, NOTE_TRIGGER_V, 0);', 'e = kq_change(td, kqfd, 2, EVFILT_USER_V, 0, NOTE_TRIGGER_V, 0);'),
     ('create forgets the wake-up knote', '    e = kq_change(td, kq, LKL_KQ_WAKE_IDENT, EVFILT_USER_V, EV_ADD_V | EV_CLEAR_V, 0, 0);', '    e = 0;'),
@@ -81,20 +84,20 @@ MUTANTS = [
     ('create ignores a failing kqueue body', '    e = raw.kqueue_body(td, args);\n    if (e != 0)\n        return -e;', '    e = raw.kqueue_body(td, args);'),
     ('wait cap 8', '#define KQ_MAXEV     7 ', '#define KQ_MAXEV     8 '),
     ('wait ignores nready', 'int maxev = nready < KQ_MAXEV ? nready : KQ_MAXEV;', 'int maxev = KQ_MAXEV;'),
-    ('wait destination is a user address', '#define KERNEL_ONLY_ADDR   0x800000000000ull', '#define KERNEL_ONLY_ADDR   0x7fff00000000ull'),
-    ('wait destination slot', '#define COPYOUT_DST_OFF    0x18', '#define COPYOUT_DST_OFF    0x10'),
+    ('wait destination is a user address', '#define KERNEL_ONLY_ADDR ps5_fw(PS5_FW_PS5_CONST_KERNEL_ONLY_ADDR)', '#define KERNEL_ONLY_ADDR ps5_fw(PS5_FW_HELPERS_M_WAITOK)'),
+    ('wait destination slot', '#define COPYOUT_DST_OFF ps5_fw(PS5_FW_PS5_OFF_COPYOUT_DST_OFF)', '#define COPYOUT_DST_OFF ps5_fw(PS5_FW_HELPERS_IFACE_CLONE_OWNER_MAGIC_OFFSET)'),
     ('wait hands the wrong copyout', 'ops.k_copyout = raw.kevent_copyout;', 'ops.k_copyout = 0;'),
     ('wait hands no ops arg', 'ops.arg = (ps5_u64)arg;', 'ops.arg = 0;'),
-    ('wait keeps the wake-up event', '        if (keva[i].filter == EVFILT_USER_V)\n            continue;', '        if (0)\n            continue;'),
+    ('wait keeps the wake-up event', '        if (KEVENT_FIELD(short, keva + i * ps5_fw(PS5_FW_PS5_SIZE_KEVENT), PS5_FW_PS5_OFF_KEVENT_FILTER) == EVFILT_USER_V)\n            continue;', '        if (0)\n            continue;'),
     ('wait does not tolerate the flush EFAULT', '    if (rc != 0 && rc != E_FAULT)\n        return kq_neg(rc);', '    if (rc != 0)\n        return kq_neg(rc);'),
     ('wait ERESTART is an error', '    return e < 0 ? -E_INTR : -e;', '    return -e;'),
-    ('wait swaps EOF and ERROR', '((keva[i].flags & EV_EOF_V) != 0 ? LKL_KQ_EV_EOF : 0u) | ((keva[i].flags & EV_ERROR_V) != 0 ? LKL_KQ_EV_ERROR : 0u)', '((keva[i].flags & EV_EOF_V) != 0 ? LKL_KQ_EV_ERROR : 0u) | ((keva[i].flags & EV_ERROR_V) != 0 ? LKL_KQ_EV_EOF : 0u)'),
-    ('wait EV_EOF value', '#define EV_EOF_V       0x8000u', '#define EV_EOF_V       0x4000u'),
-    ('wait data field', 'ready[stored].data = keva[i].data;', 'ready[stored].data = (long long)keva[i].udata;'),
-    ('wait udata field', 'ready[stored].udata = (void *)keva[i].udata;', 'ready[stored].udata = (void *)keva[i].ident;'),
+    ('wait swaps EOF and ERROR', '((KEVENT_FIELD(ps5_u16, keva + i * ps5_fw(PS5_FW_PS5_SIZE_KEVENT), PS5_FW_PS5_OFF_KEVENT_FLAGS) & EV_EOF_V) != 0 ? LKL_KQ_EV_EOF : 0u) | ((KEVENT_FIELD(ps5_u16, keva + i * ps5_fw(PS5_FW_PS5_SIZE_KEVENT), PS5_FW_PS5_OFF_KEVENT_FLAGS) & EV_ERROR_V) != 0 ? LKL_KQ_EV_ERROR : 0u)', '((KEVENT_FIELD(ps5_u16, keva + i * ps5_fw(PS5_FW_PS5_SIZE_KEVENT), PS5_FW_PS5_OFF_KEVENT_FLAGS) & EV_EOF_V) != 0 ? LKL_KQ_EV_ERROR : 0u) | ((KEVENT_FIELD(ps5_u16, keva + i * ps5_fw(PS5_FW_PS5_SIZE_KEVENT), PS5_FW_PS5_OFF_KEVENT_FLAGS) & EV_ERROR_V) != 0 ? LKL_KQ_EV_EOF : 0u)'),
+    ('wait EV_EOF value', '#define EV_EOF_V ps5_fw(PS5_FW_PS5_CONST_EV_EOF_V)', '#define EV_EOF_V ps5_fw(PS5_FW_PS5_CONST_EV_ERROR)'),
+    ('wait data field', 'ready[stored].data = KEVENT_FIELD(long long, keva + i * ps5_fw(PS5_FW_PS5_SIZE_KEVENT), PS5_FW_PS5_OFF_KEVENT_DATA);', 'ready[stored].data = (long long)KEVENT_FIELD(ps5_u64, keva + i * ps5_fw(PS5_FW_PS5_SIZE_KEVENT), PS5_FW_PS5_OFF_KEVENT_UDATA);'),
+    ('wait udata field', 'ready[stored].udata = (void *)KEVENT_FIELD(ps5_u64, keva + i * ps5_fw(PS5_FW_PS5_SIZE_KEVENT), PS5_FW_PS5_OFF_KEVENT_UDATA);', 'ready[stored].udata = (void *)KEVENT_FIELD(ps5_u64, keva + i * ps5_fw(PS5_FW_PS5_SIZE_KEVENT), PS5_FW_PS5_OFF_KEVENT_IDENT);'),
     ('wait never checks the count', '    if (n < 0 || n > maxev || (rc == E_FAULT && n == 0)) {', '    if (0) {'),
     ('wait accepts EFAULT without an event', '(rc == E_FAULT && n == 0)) {', '0) {'),
-    ('wait accepts an empty staging slot', '        if (keva[i].filter == 0) {', '        if (0) {'),
+    ('wait accepts an empty staging slot', '        if (KEVENT_FIELD(short, keva + i * ps5_fw(PS5_FW_PS5_SIZE_KEVENT), PS5_FW_PS5_OFF_KEVENT_FILTER) == 0) {', '        if (0) {'),
     ('wait ms to seconds', 'ts.sec = timeout_ms / 1000;', 'ts.sec = timeout_ms / 100;'),
     ('wait ms to nanoseconds', '(long long)(timeout_ms % 1000) * 1000000ll', '(long long)(timeout_ms % 1000) * 1000ll'),
     ('wait infinite timeout still passes a timespec', 'timeout_ms >= 0 ? (const void *)&ts : (const void *)0', '(const void *)&ts'),
@@ -107,10 +110,10 @@ MUTANTS = [
     ('op table: unknown op accepted', '    default:\n        return -E_INVAL;', '    default:\n        return 0;'),
     ('install forgets kq_op', 'U64(imp->kq_op) = (ps5_u64)ps5_ki_kq_op;', '(void)imp;'),
     ('install stores a shm_map stub', '    /* shm_map / shm_unmap: no Sony entry, left NULL on purpose (see the header). */', '    U64(imp->shm_map) = (ps5_u64)ps5_ki_kern_ftruncate;'),
-    ('bind offset kqueue_scan', '#define PS5_SHMKQ_RAW_KQUEUE_SCAN    0x363db0ull', '#define PS5_SHMKQ_RAW_KQUEUE_SCAN    0x363dc0ull', HDR),
-    ('bind offset shm_open', '#define PS5_SHMKQ_RAW_SHM_OPEN_BODY  0x818ea0ull', '#define PS5_SHMKQ_RAW_SHM_OPEN_BODY  0x818eb0ull', HDR),
-    ('bind offset copyout thunk', '#define PS5_SHMKQ_THUNK_KEVENT_COPYOUT 0x2b7900ull', '#define PS5_SHMKQ_THUNK_KEVENT_COPYOUT 0x2b7908ull', HDR),
-    ('bind offset ftruncate', '#define PS5_SHMKQ_RAW_FTRUNCATE      0x514330ull', '#define PS5_SHMKQ_RAW_FTRUNCATE      0x514480ull', HDR),
+    ('bind offset kqueue_scan', 'r.kqueue_scan = (int (*)(void *, int, void *, const void *, void *, void *))(ps5_fw_text(PS5_FW_PS5_FUNC_SHMKQ_KQUEUE_SCAN, b));', 'r.kqueue_scan = (int (*)(void *, int, void *, const void *, void *, void *))(ps5_fw_text(PS5_FW_KIMPORTS_FGET, b));'),
+    ('bind offset shm_open', 'r.shm_open_body = (int (*)(void *, const ps5_u64 *))(ps5_fw_text(PS5_FW_PS5_FUNC_SHMKQ_SHM_OPEN_BODY, b));', 'r.shm_open_body = (int (*)(void *, const ps5_u64 *))(ps5_fw_text(PS5_FW_KIMPORTS_FGET, b));'),
+    ('bind offset copyout thunk', 'r.kevent_copyout = ps5_fw_text(PS5_FW_PS5_FUNC_SHMKQ_THUNK_KEVENT_COPYOUT, b);', 'r.kevent_copyout = ps5_fw_text(PS5_FW_KIMPORTS_FGET, b);'),
+    ('bind offset ftruncate', 'r.ftruncate = (int (*)(void *, int, long long))(ps5_fw_text(PS5_FW_PS5_FUNC_SHMKQ_FTRUNCATE, b));', 'r.ftruncate = (int (*)(void *, int, long long))(ps5_fw_text(PS5_FW_KIMPORTS_FGET, b));'),
 ]
 
 
@@ -125,11 +128,11 @@ def build_and_run(tmp, src_text, hdr_text, name):
     (d / 'ps5_ad_shmkq.c').write_text(src_text)
     (d / 'ps5_ad_shmkq.h').write_text(hdr_text)
     exe = d / 'test'
-    cmd = [CC, '-I' + str(d), *FLAGS, str(d / 'ps5_ad_shmkq.c'), str(TEST), '-o', str(exe)]
+    cmd = [CC, '-I' + str(d), *FLAGS, str(d / 'ps5_ad_shmkq.c'), str(TEST), str(ROOT / "core/target/ps5/ps5_fw.c"), '-o', str(exe)]
     b = run(cmd)
     if b.returncode:
         return False, None, b.stderr
-    r = run([str(exe)], timeout=60)
+    r = run([str(exe), str(tmp / 'golden.bin')], timeout=60)
     return True, r.returncode, r.stdout + r.stderr
 
 
@@ -140,14 +143,21 @@ def check_blob(tmp):
         return ['blob-flag build failed: ' + b.stderr]
     nm = run(['nm', '-u', str(obj)]).stdout.split()
     undefined = [x for x in nm if x not in ('U',)]
-    return [] if undefined == ['lkl_printf'] else ['undefined symbols in the blob build: %s' % undefined]
+    return [] if set(undefined) == set(['lkl_printf', 'ps5_fw', 'ps5_fw_text']) else ['undefined symbols in the blob build: %s' % undefined]
 
+
+def bound_records():
+    rows = json.loads(REG.read_text())["records"]
+    prefix = "core/target/ps5/ps5_ad_shmkq."
+    return {r["id"]: int(r["value"], 16) for r in rows
+            if r["kind"] in ("func", "data", "cfi_table") and
+            any(c["path"].startswith(prefix) for c in r["consumers"])}
 
 def check_doc():
     errs = []
     doc = DOC.read_text() if DOC.exists() else ''
-    for name, off in re.findall(r'#define\s+(PS5_SHMKQ_(?:RAW|THUNK)_\w+)\s+(0x[0-9a-f]+)ull', HDR.read_text()):
-        if off.lower() not in doc.lower():
+    for name, off in bound_records().items():
+        if hex(off).lower() not in doc.lower():
             errs.append('%s %s not in docs/ps5_ad/shmkq.md' % (name, off))
     return errs
 
@@ -158,21 +168,26 @@ def check_image():
     errs = []
     img = KERNEL.read_bytes()
     n = 0
-    for name, off in re.findall(r'#define\s+(PS5_SHMKQ_RAW_\w+)\s+(0x[0-9a-f]+)ull', HDR.read_text()):
-        o = int(off, 16)
+    for name, off in bound_records().items():
+        if name == "ps5.func.shmkq_thunk_kevent_copyout" or not name.startswith(("ps5.func.", "kimports.")):
+            continue
+        o = off
         head = img[o:o + 4]
         # push rbp; mov rbp,rsp (every entry but the short leaves: mtx unlock/lock, wakeup, fdrop, close are checked by their own prologue below)
         if head != bytes.fromhex('554889e5'):
             errs.append('%s at %s does not start like a function: %s' % (name, off, head.hex()))
         n += 1
     # the CFI thunk: `e9 rel32` inside the table, landing on kevent_copyout 0x361e50 (dis 0x361e50: push rbp; mov rbp,rsp)
-    lo = 0x2b7670
-    th = 0x2b7900
+    values = {r["id"]: int(r["value"], 16) for r in json.loads(REG.read_text())["records"] if isinstance(r["value"], str)}
+    route = next(r["value"] for r in json.loads(REG.read_text())["records"] if r["id"] == "ps5.cfi.route.core.upcall")
+    lo = values["ps5.cfi.table.upcall"]
+    th = values["ps5.func.shmkq_thunk_kevent_copyout"]
+    count = int(route["entries"], 16)
     if img[th] != 0xe9 or th + 5 + struct.unpack_from('<i', img, th + 1)[0] != 0x361e50 or img[0x361e50:0x361e54] != bytes.fromhex('554889e5'):
         errs.append('copyout thunk 0x2b7900 does not jump to kevent_copyout 0x361e50')
-    if (th - lo) % 8 or not 0 <= (th - lo) // 8 <= 0xa4:
-        errs.append('copyout thunk is outside the table')
-    if img[lo + 0xa4 * 8] != 0xe9 or img[lo + 0xa5 * 8:lo + 0xa5 * 8 + 2] != b'\x0f\x0b':
+    if (th - lo) % 8 or not 0 <= (th - lo) // 8 < count:
+        errs.append("copyout thunk is outside the table")
+    if img[lo + (count - 1) * 8] != 0xe9 or img[lo + count * 8:lo + count * 8 + 2] != b"\x0f\x0b":
         errs.append('thunk table bounds do not match the survey')
     # the sysent bodies the raw entries come from (sy_call thunks of syscalls 480, 482, 362: see the doc)
     B = 0xffffffff9bc50000
@@ -199,6 +214,10 @@ def main():
     hdr = HDR.read_text()
     errors = []
     with tempfile.TemporaryDirectory() as t:
+        golden = Path(t) / "golden.bin"
+        generated = run([sys.executable, str(GEN), "--check", "--registry", str(REG), "--golden-table", str(golden)])
+        if generated.returncode:
+            raise AssertionError(generated.stderr)
         tmp = Path(t)
         ok, rc, out = build_and_run(tmp, src, hdr, 'base')
         print(out.strip())

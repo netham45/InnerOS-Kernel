@@ -355,6 +355,9 @@ test_mem(void)
     }
     base = OPS->shmem_mmap((void *)0x50000000, 0, size, LKL_PROT_READ | LKL_PROT_WRITE);
     CHECK(base != NULL && ((unsigned long)base & 4095) == 0);
+#if defined(LKL_QUARTET_SHIM) && LKL_QUARTET_SHIM
+    CHECK(((unsigned long)base & 16383) == 0);
+#endif
     if (base == NULL)
         return;
     CHECK(lkl_host_ram_base() == (unsigned long)base && lkl_host_ram_size() == size);
@@ -386,6 +389,9 @@ test_mem(void)
     OPS->shmem_init(size);                            /* a second boot after RESET works */
     base = OPS->shmem_mmap((void *)0x50000000, 0, size, LKL_PROT_READ | LKL_PROT_WRITE);
     CHECK(base != NULL);
+#if defined(LKL_QUARTET_SHIM) && LKL_QUARTET_SHIM
+    CHECK(((unsigned long)base & 16383) == 0);
+#endif
     if (base != NULL)
         CHECK(base[17] == 0 && base[size - 1] == 0);  /* fresh zeroed frames, not the old pattern */
     lkl_host_mem_release();
@@ -398,6 +404,9 @@ test_mem(void)
         OPS->shmem_init(big);
         b = OPS->shmem_mmap((void *)0x50000000, 0, big, LKL_PROT_READ | LKL_PROT_WRITE);
         CHECK(b != NULL);
+#if defined(LKL_QUARTET_SHIM) && LKL_QUARTET_SHIM
+        CHECK(((unsigned long)b & 16383) == 0);
+#endif
         if (b != NULL) {
             b[0] = 1;
             b[big - 1] = 2;

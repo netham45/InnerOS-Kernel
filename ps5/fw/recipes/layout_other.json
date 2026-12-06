@@ -1,0 +1,1197 @@
+{
+  "schema": 1,
+  "family": "layout_other",
+  "helpers": [
+    {
+      "id": "h.layout_other.vmspace_embedded_free",
+      "deps": [
+        "kimports.vmspace_free"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.vmspace_free"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 256
+          },
+          "bytes": "48 8d bb [u32:field]",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "vmspace_free independently uses the embedded pmap at +0x2e8 while dismantling the vmspace."
+    },
+    {
+      "id": "h.layout_other.vm_map_pointer_free",
+      "deps": [
+        "kimports.vmspace_free"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.vmspace_free"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 256
+          },
+          "bytes": "48 c7 83 [u32:field] 00 00 00 00",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "vmspace_free independently uses the map.pmap pointer at +0x1d8 while dismantling the vmspace."
+    },
+    {"id":"h.layout_other.kevent_dst_increment","deps":["ps5.func.shmkq_thunk_kevent_copyout"],"trunk":[{"op":"ref","id":"ps5.func.shmkq_thunk_kevent_copyout"},{"op":"thunk"},{"op":"pattern","scope":{"in":"func","of":"$","len":96},"bytes":"85 c0 75 ?? 4c 01 73 [u8:field]","take":"field"}],"alternates":[],"validators":[],"why":"After copyout succeeds, the kevent callback increments its private copyout destination pointer by the number of bytes written."},
+    {"id":"h.layout_other.sockbuf_lock_receiver","deps":["helpers.socket.so_rcv_lock","ps5.off.sb_rcv_off"],"trunk":[{"op":"ref","id":"helpers.socket.so_rcv_lock"},{"op":"add_ref","id":"ps5.off.sb_rcv_off","neg":true}],"alternates":[],"validators":[],"why":"The receive-side socket lock word minus the embedded receive sockbuf base independently locates the sockbuf-local lock word."},
+    {"id":"h.layout_other.lock_init","deps":["kimports.sx_init_flags"],"trunk":[{"op":"ref","id":"kimports.sx_init_flags"},{"op":"pattern","scope":{"in":"func","of":"$","len":160},"bytes":"41 81 f0 00 00 02 00 e8 [rel32:fn] 48 c7 43 18","take":"fn"}],"alternates":[],"validators":[{"v":"func_start"}],"why":"sx_init_flags calls lock_init after synthesizing lock flags and just before storing the sx lock's initialized word."},
+    {"id":"h.layout_other.pager_vector","deps":["ps5.func.shmmap_pager_getpages"],"trunk":[{"op":"ref","id":"ps5.func.shmmap_pager_getpages"},{"op":"pattern","scope":{"in":"func","of":"$","len":64},"bytes":"48 8d 15 [rel32:table] 48 89 f3 48 8b 04 c2","take":"table"}],"alternates":[],"validators":[{"v":"in_data"}],"why":"pager_getpages indexes the global pager-operation vector using the vm_object type before loading the getpages callback."},
+    {"id":"h.layout_other.unswapped_site","deps":["h.layout_other.pager_vector"],"trunk":[{"op":"pattern","scope":{"in":"text"},"bytes":"48 8d 15 [rel32:table] c7 47 [u8:dirty] ff ff ff ff 48 8b 47 20 0f b6 80 9d 00 00 00 48 8b 04 c2 48 8b 58 [u8:slot]","take":"start"}],"alternates":[{"added_for":"13.60","why":"13.60 uses rcx-indexed pager table and rax-based dirty store, and a second callback caller forces the unique post-call vm_page use as discriminator.","steps":[{"op":"pattern","scope":{"in":"text"},"bytes":"48 8d 0d [rel32:table] c7 40 [u8:dirty] ff ff ff ff 48 8b 7d c8 48 8b 47 20 0f b6 80 9d 00 00 00 48 8b 04 c1 48 8b 58 [u8:slot] 48 85 db ?{24,30} ff d3 49 8b 95 88 00 00 00","take":"start"}]}],"validators":[{"v":"in_text"}],"why":"vm_page pager unswapped handling resets the dirty mask, reads page.object.type, and dispatches the pageunswapped pager callback; distinct post-call page access disambiguates 13.60's duplicated body."},
+    {"id":"h.layout_other.unswapped_vector","deps":["h.layout_other.unswapped_site","h.layout_other.pager_vector"],"trunk":[{"op":"ref","id":"h.layout_other.unswapped_site"},{"op":"pattern","scope":{"in":"range","from":"$","len":24},"bytes":"48 8d ?? [rel32:table] c7 ?? [u8:dirty] ff ff ff ff","take":"table"}],"alternates":[],"validators":[{"v":"agree","id":"h.layout_other.pager_vector"}],"why":"The unswapped site's RIP-relative operation table must agree with pager_getpages' independently captured pager-vector address."},
+    {"id":"h.layout_other.haspage_vector","deps":["h.layout_other.pager_vector"],"trunk":[{"op":"pattern","scope":{"in":"text"},"bytes":"41 0f b6 86 9d 00 00 00 48 8d 0d [rel32:table] 4c 89 f3 48 8b 55 b0 48 8b 04 c1 48 8d 0d [rel32:guard] 4c 8b 70 [u8:field]","take":"table"}],"alternates":[{"added_for":"13.60","why":"13.60 rearranges the CFI-guard setup and keeps the vm_object type load before the haspage callback dispatch.","steps":[{"op":"pattern","scope":{"in":"text"},"bytes":"41 0f b6 86 9d 00 00 00 48 8d 0d [rel32:table] 4d 89 f4 48 8b 04 c1 4c 8b 70 [u8:field]","take":"table"}]}],"validators":[{"v":"agree","id":"h.layout_other.pager_vector"}],"why":"The vm_object type-indexed haspage dispatch uses the same global pager operation vector as pager_getpages, independently identifying its table."},
+    {"id":"h.layout_other.sockopt_stack_base","deps":["kimports.kern_setsockopt"],"trunk":[{"op":"ref","id":"kimports.kern_setsockopt"},{"op":"pattern","scope":{"in":"func","of":"$","len":240},"bytes":"48 8d 75 [s8:base] 48 89 da","take":"base"}],"alternates":[],"validators":[],"why":"kern_setsockopt passes the address of the constructed stack-local sockopt struct to fdnet_sosetopt; this captures its local base."},
+    {"id":"h.layout_other.kevent_copyout_body","deps":["ps5.func.shmkq_thunk_kevent_copyout"],"trunk":[{"op":"ref","id":"ps5.func.shmkq_thunk_kevent_copyout"},{"op":"thunk"}],"alternates":[],"validators":[{"v":"func_start"}],"why":"The named kevent copyout thunk jumps directly to the callback body that scales event counts and advances its private destination."},
+    {"id":"h.layout_other.shm_alloc","deps":["ps5.func.shmkq_shm_open_body"],"trunk":[{"op":"ref","id":"ps5.func.shmkq_shm_open_body"},{"op":"pattern","scope":{"in":"func","of":"$","len":400},"bytes":"0f 93 c1 e8 [rel32:fn] 48 89 c1 48 8b 75 b0 48 8b 7d c8","take":"fn"}],"alternates":[],"validators":[{"v":"func_start"}],"why":"shm_open calls shm_alloc while preparing the new shared-memory file, then passes its returned shmfd straight into finit."},
+    {"id":"h.layout_other.shm_dotruncate","deps":["ps5.func.shmkq_shm_open_body"],"trunk":[{"op":"ref","id":"ps5.func.shmkq_shm_open_body"},{"op":"pattern","scope":{"in":"func","of":"$","len":1200},"bytes":"e8 [rel32:fn] e9 b6 00 00 00 41 f7 c6 00 02 00 00","take":"fn"}],"alternates":[],"validators":[{"v":"func_start"}],"why":"shm_open calls shm_dotruncate to establish the requested initial size, followed by its common cleanup and a separate SHM flag branch."},
+    {"id":"h.layout_other.pt_allocator","deps":["kimports.pmap_enter"],"trunk":[{"op":"ref","id":"kimports.pmap_enter"},{"op":"pattern","scope":{"in":"func","of":"$","len":3000},"bytes":"41 0f be be [u32:domain] be 01 00 00 00 e8 [rel32:fn] 4c 89 78 20","take":"fn"}],"alternates":[{"added_for":"13.60","why":"13.60 extracts pmap_enter's PT allocation into a directly called helper, and the domain load changes from [r14+field] to [r12+field].","steps":[{"op":"ref","id":"kimports.pmap_enter"},{"op":"pattern","scope":{"in":"func","of":"$","len":1200},"bytes":"e8 [rel32:helper] 48 89 c6 e9 [rel32:jump]","take":"helper"},{"op":"pattern","scope":{"in":"func","of":"$","len":160},"bytes":"41 0f be bc 24 [u32:domain] be 01 00 00 00 e8 [rel32:fn] 4c 89 68 20","take":"fn"}]}],"validators":[{"v":"func_start"}],"why":"pmap_enter loads its pmap-private domain selector, passes it with zeroing flag one to the PT page allocator, then writes the allocated page's pindex and refcount."},
+    {"id":"h.layout_other.sosend_proto_off","deps":["ps5.func.fdnet_sosend","ps5.off.socket.so_proto"],"trunk":[{"op":"ref","id":"ps5.func.fdnet_sosend"},{"op":"pattern","scope":{"in":"func","of":"$","len":5000},"bytes":"49 8b 44 24 [u8:proto] 4c 8b 6d b0 f6 40 [u8:field] 01","take":"proto"}],"alternates":[{"added_for":"13.60","why":"13.60 sosend uses a different local stack layout between loading so_proto and testing the protocol flags byte.","steps":[{"op":"ref","id":"ps5.func.fdnet_sosend"},{"op":"pattern","scope":{"in":"func","of":"$","len":5000},"bytes":"49 8b 44 24 [u8:proto] 4c 8b 6d b8 48 8b 4d 98 f6 40 [u8:field] 01","take":"proto"}]}],"validators":[{"v":"agree","id":"ps5.off.socket.so_proto"}],"why":"sosend dereferences the socket's protocol pointer before testing the resulting protosw.flags byte; its pointer displacement must independently agree with sopoll."},
+    {"id":"h.layout_other.uma_badcanary_format","deps":[],"trunk":[{"op":"pattern","scope":{"in":"text"},"bytes":"48 8b 73 [u8:field] e8 [rel32:fn] 48 8b 53 48 48 8d 35 [rel32:fmt] bf 68 00 00 00","take":"fmt"}],"alternates":[],"validators":[{"v":"pattern","scope":{"in":"range","from":"$","len":16},"bytes":"62 61 64 20 63 61 6e 61 72 79 20 28 25 73 29 00"}],"why":"The UMA corruption path prints the zone's name twice before the literal 'bad canary (%s)' diagnostic; validate the RIP-referenced format string before trusting the field displacement."},
+    {"id":"h.layout_other.mbuf_get2_caller","deps":["ps5.func.bridgenet_m_get2"],"trunk":[{"op":"pattern","scope":{"in":"text"},"bytes":"e8 [rel32:fn] 44 89 60 [u8:field] 48 89 85 68 ff ff ff 48 8d 35 [rel32:fmt] 31 d2 48 8b 58 [u8:data]","take":"fn"}],"alternates":[],"validators":[{"v":"agree","id":"ps5.func.bridgenet_m_get2"}],"why":"The mbuf user calls the resolved m_get2 allocator, writes a byte length into the returned mbuf, then reads its data pointer before copyout."},
+    {"id":"h.layout_other.mbuf_data_from_caller","deps":["h.layout_other.mbuf_get2_caller","kabi.offset.mbuf.m_data"],"trunk":[{"op":"pattern","scope":{"in":"text"},"bytes":"e8 [rel32:fn] 44 89 60 [u8:field] 48 89 85 68 ff ff ff 48 8d 35 [rel32:fmt] 31 d2 48 8b 58 [u8:data]","take":"data"}],"alternates":[],"validators":[{"v":"agree","id":"kabi.offset.mbuf.m_data"}],"why":"The caller's mbuf data-pointer read after initializing m_len independently agrees with the separately resolved mbuf.m_data field."},
+    {"id":"h.layout_other.kernel_arena_struct","deps":["kimports.kernel_arena"],"trunk":[{"op":"ref","id":"kimports.kernel_arena"},{"op":"read","width":8}],"alternates":[],"validators":[{"v":"in_data"}],"why":"The kernel_arena symbol is a global pointer into the static VMEM object; follow that pointer to inspect its inline name field."},
+    {"id":"h.layout_other.rcv_state_flags","deps":["ps5.off.socket.flags12"],"trunk":[{"op":"pattern","scope":{"in":"text"},"bytes":"f6 82 [u32:state] 20 75 30 f6 42 [u8:flags] 04","take":"flags"}],"alternates":[],"validators":[{"v":"agree","id":"ps5.off.socket.flags12"}],"why":"The receiver-buffer state-bit test is followed by a test of the same socket's independently identified flags12 field."},
+    {"id":"h.layout_other.snd_state_flags","deps":["ps5.off.socket.flags10"],"trunk":[{"op":"pattern","scope":{"in":"text"},"bytes":"41 f6 87 [u32:state] 10 75 34 41 8b 47 [u8:flags] a9","take":"flags"}],"alternates":[],"validators":[{"v":"agree","id":"ps5.off.socket.flags10"}],"why":"The sender-buffer state-bit test is followed by a load of the same socket's independently identified flags10 word."},
+    {"id":"h.layout_other.rcv_state_from_sender","deps":["helpers.socket.so_snd_state","ps5.off.sb_snd_off","ps5.off.sb_rcv_off"],"trunk":[{"op":"ref","id":"helpers.socket.so_snd_state"},{"op":"add_ref","id":"ps5.off.sb_snd_off","neg":true},{"op":"add_ref","id":"ps5.off.sb_rcv_off"}],"alternates":[],"validators":[],"why":"The independently captured sender-state displacement minus sender sockbuf base gives the common sockbuf-local state field; add receiver sockbuf base for an agreeing second use site."},
+    {"id":"h.layout_other.socketpair_peer_pcb","deps":["h.sys_socketpair"],"trunk":[{"op":"ref","id":"h.sys_socketpair"},{"op":"pattern","scope":{"in":"func","of":"$","len":1024},"bytes":"48 8b 45 b0 48 8b 48 28 f6 41 12 04 74 18 48 8b 55 a8 48 8b 48 [u8:first] 48 8b 7d ?? 48 8b 52 [u8:field] 48 89 ce e8 [rel32:peer]","take":"field"}],"alternates":[],"validators":[],"why":"socketpair dereferences the second socket's PCB after testing the first socket's protocol; the paired first-socket PCB read independently identifies the same field."}
+  ],
+  "recipes": [
+    {
+      "id": "helpers.mbuf.m_flags",
+      "deps": [
+        "kimports.m_freem"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.m_freem"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "75 ?? 41 8b 47 [u8:field] 89 c1",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Within the identified kimports.m_freem body, the field-use instruction at the 0x70 region accesses helpers.mbuf.m_flags; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "ps5.off.sb_rcv_off",
+      "deps": [
+        "kimports.soupcall_clear"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.soupcall_clear"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "75 ?? 48 81 c7 [u32:field] eb 07",
+          "take": "field"
+        }
+      ],
+      "alternates": [{"added_for":"13.60","why":"The 13.60 soupcall_clear moves the receive sockbuf choice to a leading mov eax,0x88 before comparing the direction argument; this alternate captures that immediate.","steps":[{"op":"ref","id":"kimports.soupcall_clear"},{"op":"pattern","scope":{"in":"func","of":"$","len":128},"bytes":"b8 [u32:field] 83 fe 01 74 0a 83 fe 02","take":"field"}]}],
+      "validators": [],
+      "why": "Within the identified kimports.soupcall_clear body, the field-use instruction at the 0xa region accesses ps5.off.sb_rcv_off; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "ps5.off.sb_snd_off",
+      "deps": [
+        "kimports.soupcall_clear"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.soupcall_clear"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "eb ?? 48 81 c7 [u32:field] 48 c7 87 08 01 00 00 00 00 00 00",
+          "take": "field"
+        }
+      ],
+      "alternates": [{"added_for":"13.60","why":"The 13.60 direction switch loads 0x1d0 into eax for the sender after comparing esi with 2; the subsequent indexed callback clear verifies this is the sender sockbuf.","steps":[{"op":"ref","id":"kimports.soupcall_clear"},{"op":"pattern","scope":{"in":"func","of":"$","len":128},"bytes":"83 fe 02 75 26 b8 [u32:field] 48 c7 84 07","take":"field"}]}],
+      "validators": [],
+      "why": "Within the identified kimports.soupcall_clear body, the field-use instruction at the 0x13 region accesses ps5.off.sb_snd_off; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "ps5.off.vm_page.domain",
+      "deps": [
+        "kimports.pmap_enter"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.pmap_enter"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "44 0f b6 ?? [u8:field]",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Within the identified kimports.pmap_enter body, the field-use instruction at the 0x2f region accesses ps5.off.vm_page.domain; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "kabi.offset.vm_page.phys_addr",
+      "deps": [
+        "kimports.pmap_enter"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.pmap_enter"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "4d 8b ?? [u8:field]",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Within the identified kimports.pmap_enter body, the field-use instruction at the 0xad region accesses kabi.offset.vm_page.phys_addr; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "kabi.offset.pmap.pm_stats",
+      "deps": [
+        "kimports.pmap_remove"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.pmap_remove"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "49 83 7e [u8:field] 00",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Within the identified kimports.pmap_remove body, the field-use instruction at the 0x39 region accesses kabi.offset.pmap.pm_stats; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "ps5.off.pmap.resident_count",
+      "deps": [
+        "kimports.pmap_remove"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.pmap_remove"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "49 83 7e [u8:field] 00",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Within the identified kimports.pmap_remove body, the field-use instruction at the 0x39 region accesses ps5.off.pmap.resident_count; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "ps5.off.pmap.pm_pml4",
+      "deps": [
+        "kimports.pmap_remove"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.pmap_remove"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "48 8b 47 [u8:field]",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Within the identified kimports.pmap_remove body, the field-use instruction at the 0x104 region accesses ps5.off.pmap.pm_pml4; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "ps5.off.pmap_pml4",
+      "deps": [
+        "kimports.pmap_remove"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.pmap_remove"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "48 8b 47 [u8:field]",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Within the identified kimports.pmap_remove body, the field-use instruction at the 0x104 region accesses ps5.off.pmap_pml4; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "ps5.off.pmap_lock_word",
+      "deps": [
+        "kimports.pmap_remove"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.pmap_remove"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "48 8d 7b [u8:field]",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Within the identified kimports.pmap_remove body, the field-use instruction at the 0xe3 region accesses ps5.off.pmap_lock_word; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "ps5.off.lock_word_off",
+      "deps": [
+        "kimports.pmap_remove"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.pmap_remove"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "48 8d 7b [u8:field]",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Within the identified kimports.pmap_remove body, the field-use instruction at the 0xe3 region accesses ps5.off.lock_word_off; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "kabi.offset.mtx.mtx_lock",
+      "deps": [
+        "kimports.sx_init_flags"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.sx_init_flags"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "48 c7 43 [u8:field] 01 00 00 00",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Within the identified kimports.sx_init_flags body, the field-use instruction at the 0x7e region accesses kabi.offset.mtx.mtx_lock; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "kabi.size.vm_page",
+      "deps": [
+        "kimports.PHYS_TO_VM_PAGE"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.PHYS_TO_VM_PAGE"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "49 6b c1 [u8:field]",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Within the identified kimports.PHYS_TO_VM_PAGE body, the field-use instruction at the 0x7e region accesses kabi.size.vm_page; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "kabi.offset.mbuf.m_data",
+      "deps": [
+        "helpers.mbuf_external_init"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "helpers.mbuf_external_init"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "48 89 7a [u8:field]",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Within the identified helpers.mbuf_external_init body, the field-use instruction at the 0x12 region accesses kabi.offset.mbuf.m_data; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "helpers.mbuf_ext_refcnt",
+      "deps": [
+        "helpers.mbuf_external_init"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "helpers.mbuf_external_init"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "c7 43 [u8:field] 01 00 00 00",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Within the identified helpers.mbuf_external_init body, the field-use instruction at the 0x56 region accesses helpers.mbuf_ext_refcnt; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "helpers.nameidata.segment",
+      "deps": [
+        "loader.NDINIT"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "loader.NDINIT"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "44 89 63 [u8:field]",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Within the identified loader.NDINIT body, the field-use instruction at the 0x45 region accesses helpers.nameidata.segment; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "helpers.nameidata.dirfd",
+      "deps": [
+        "loader.NDINIT"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "loader.NDINIT"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "44 89 73 [u8:field]",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Within the identified loader.NDINIT body, the field-use instruction at the 0x4c region accesses helpers.nameidata.dirfd; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "helpers.nameidata.rights",
+      "deps": [
+        "loader.NDINIT"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "loader.NDINIT"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "48 8d 73 [u8:field]",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Within the identified loader.NDINIT body, the field-use instruction at the 0x41 region accesses helpers.nameidata.rights; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "inline.struct.vnode.v_type",
+      "deps": [
+        "loader.vn_rdwr"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "loader.vn_rdwr"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "79 ?? 83 bb [u32:field] 04 41 bc 16 00 00 00",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Within the identified loader.vn_rdwr body, the field-use instruction at the 0x30 region accesses inline.struct.vnode.v_type; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "kabi.offset.vmspace.vm_pmap",
+      "deps": [
+        "kimports.vmspace_exec",
+        "h.layout_other.vmspace_embedded_free"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.vmspace_exec"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "4c 8d b8 [u32:field]",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "agree",
+          "id": "h.layout_other.vmspace_embedded_free"
+        }
+      ],
+      "why": "Within the identified kimports.vmspace_exec body, the field-use instruction at the 0x47 region accesses kabi.offset.vmspace.vm_pmap; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "helpers.vm_map.pmap",
+      "deps": [
+        "kimports.vmspace_exec",
+        "h.layout_other.vm_map_pointer_free"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.vmspace_exec"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "4c 89 bb [u32:field]",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "agree",
+          "id": "h.layout_other.vm_map_pointer_free"
+        }
+      ],
+      "why": "Within the identified kimports.vmspace_exec body, the field-use instruction at the 0x8a region accesses helpers.vm_map.pmap; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "helpers.socket.so_snd_lock",
+      "deps": [
+        "kimports.soupcall_clear"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.soupcall_clear"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "e8 ?? ?? ?? ?? 48 8d bb [u32:field] 31 f6",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Within the identified kimports.soupcall_clear body, the field-use instruction at the 0x9f region accesses helpers.socket.so_snd_lock; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "helpers.socket.so_rcv_lock",
+      "deps": [
+        "kimports.soupcall_clear"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.soupcall_clear"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "50 48 89 fb 48 81 c7 [u32:field] 31 f6",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Within the identified kimports.soupcall_clear body, the field-use instruction at the 0x79 region accesses helpers.socket.so_rcv_lock; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "helpers.vm_page_allocator_zero_flags_field",
+      "deps": [
+        "ps5.func.shmmap_page_wire"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "ps5.func.shmmap_page_wire"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "f6 47 [u8:field] 04 75 ?? 8b 47 58",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Within the identified ps5.func.shmmap_page_wire body, the field-use instruction at the 0x0 region accesses helpers.vm_page_allocator_zero_flags_field; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "loader.vm_page_wired",
+      "deps": [
+        "ps5.func.shmmap_page_wire"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "ps5.func.shmmap_page_wire"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "75 ?? 8b 47 [u8:field] 85 c0",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Within the identified ps5.func.shmmap_page_wire body, the field-use instruction at the 0x6 region accesses loader.vm_page_wired; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "helpers.mbuf_ext_free",
+      "deps": [
+        "helpers.mbuf_external_init"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "helpers.mbuf_external_init"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "89 f7 48 c7 82 [u32:field] 00 00 00 00 48 c7 82 98 00 00 00 00 00 00 00",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Within the identified helpers.mbuf_external_init body, the field-use instruction at the 0x1c region accesses helpers.mbuf_ext_free; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "helpers.mbuf_ext_arg1",
+      "deps": [
+        "helpers.mbuf_external_init"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "helpers.mbuf_external_init"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "48 c7 82 90 00 00 00 00 00 00 00 48 c7 82 [u32:field] 00 00 00 00 48 c7 82 a0 00 00 00 00 00 00 00",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Within the identified helpers.mbuf_external_init body, the field-use instruction at the 0x27 region accesses helpers.mbuf_ext_arg1; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "helpers.mbuf_ext_arg2",
+      "deps": [
+        "helpers.mbuf_external_init"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "helpers.mbuf_external_init"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "48 c7 82 98 00 00 00 00 00 00 00 48 c7 82 [u32:field] 00 00 00 00 89 b2 88 00 00 00",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Within the identified helpers.mbuf_external_init body, the field-use instruction at the 0x32 region accesses helpers.mbuf_ext_arg2; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "helpers.mbuf_ext_type_flags",
+      "deps": [
+        "helpers.mbuf_external_init"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "helpers.mbuf_external_init"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "89 83 [u32:field]",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Within the identified helpers.mbuf_external_init body, the field-use instruction at the 0x50 region accesses helpers.mbuf_ext_type_flags; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "helpers.nameidata.flags",
+      "deps": [
+        "loader.NDINIT"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "loader.NDINIT"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "48 89 97 [u32:field]",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Within the identified loader.NDINIT body, the field-use instruction at the 0x1c region accesses helpers.nameidata.flags; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "helpers.nameidata.thread",
+      "deps": [
+        "loader.NDINIT"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "loader.NDINIT"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "48 89 83 [u32:field]",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Within the identified loader.NDINIT body, the field-use instruction at the 0x89 region accesses helpers.nameidata.thread; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {
+      "id": "kabi.size.callout",
+      "deps": [
+        "kimports.callout_init"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.callout_init"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "89 f3 be [u32:field] 49 89 fe",
+          "take": "field"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "Within the identified kimports.callout_init body, the field-use instruction at the 0x9 region accesses kabi.size.callout; the surrounding opcode/operand flow distinguishes this use rather than assuming a stable field offset."
+    },
+    {"id":"helpers.socket.so_rcv_upcall_function_field","deps":["ps5.off.sb_rcv_off","ps5.off.sockbuf.upcall_fn"],"trunk":[{"op":"ref","id":"ps5.off.sb_rcv_off"},{"op":"add_ref","id":"ps5.off.sockbuf.upcall_fn"}],"alternates":[],"validators":[],"why":"The receiver socket's upcall function slot is its discovered sockbuf base plus the independently captured sockbuf-local callback slot."},
+    {"id":"helpers.socket.so_rcv_upcall_argument_field","deps":["ps5.off.sb_rcv_off","ps5.off.sockbuf.upcall_arg"],"trunk":[{"op":"ref","id":"ps5.off.sb_rcv_off"},{"op":"add_ref","id":"ps5.off.sockbuf.upcall_arg"}],"alternates":[],"validators":[],"why":"The receiver socket's upcall argument slot is its discovered sockbuf base plus the independently captured sockbuf-local argument slot."},
+    {"id":"helpers.socket.so_rcv_upcall_state_field","deps":["ps5.off.sb_rcv_off","ps5.off.sockbuf.flags"],"trunk":[{"op":"ref","id":"ps5.off.sb_rcv_off"},{"op":"add_ref","id":"ps5.off.sockbuf.flags"}],"alternates":[],"validators":[],"why":"The receiver upcall-enabled state is the receiver sockbuf base plus the independently captured sockbuf-local flags byte cleared by soupcall_clear."},
+    {"id":"helpers.socket.so_rcv_state","deps":["h.layout_other.rcv_state_flags","h.layout_other.rcv_state_from_sender"],"trunk":[{"op":"pattern","scope":{"in":"text"},"bytes":"f6 82 [u32:state] 20 75 30 f6 42 [u8:flags] 04","take":"state"}],"alternates":[],"validators":[{"v":"agree","id":"h.layout_other.rcv_state_from_sender"}],"why":"The socket receiver-state bit check precedes the independently identified socket flags12 check; its displacement also agrees with sender-state minus sender-base plus receiver-base."},
+    {"id":"helpers.socket.so_snd_state","deps":["h.layout_other.snd_state_flags"],"trunk":[{"op":"pattern","scope":{"in":"text"},"bytes":"41 f6 87 [u32:state] 10 75 34 41 8b 47 [u8:flags] a9","take":"state"}],"alternates":[],"validators":[],"why":"The socket sender-state bit check directly precedes a load of the separately identified socket flags10 word from the same socket pointer."},
+    {
+      "id": "kabi.size.iovec",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x10"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "A POSIX iovec is a pointer plus a size_t (two 8-byte words) on the x86-64 ABI."
+    },
+    {
+      "id": "kabi.size.msghdr",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x30"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "The FreeBSD x86-64 msghdr fixed header occupies six 8-byte slots including alignment."
+    },
+    {
+      "id": "kabi.size.sockaddr_in",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x10"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "IPv4 sockaddr_in is the 16-byte BSD socket ABI structure."
+    },
+    {
+      "id": "kabi.size.sockaddr_in6",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x1c"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "IPv6 sockaddr_in6 occupies 28 ABI bytes including scope ID."
+    },
+    {
+      "id": "kabi.size.sockaddr_storage",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x80"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "The BSD sockaddr_storage ABI storage buffer is 128 bytes."
+    },
+    {
+      "id": "kabi.size.mtx",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x20"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "The base mutex and lock_object together occupy the FreeBSD 32-byte mtx ABI."
+    },
+    {
+      "id": "kabi.size.sx",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x20"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "The FreeBSD sx object occupies the same 32-byte lock-object ABI allocation."
+    },
+    {
+      "id": "kabi.size.uio",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x30"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "The x86-64 FreeBSD uio has seven aligned fields occupying 48 bytes."
+    },
+    {
+      "id": "kabi.offset.mtx.lock_object",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x0"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "FreeBSD embeds the lock_object as the first member of mtx."
+    },
+    {
+      "id": "kabi.offset.vmspace.vm_map",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x0"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "FreeBSD embeds vm_map as the first member of vmspace."
+    },
+    {
+      "id": "loader.LIST_FIRST",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x0"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "LIST_FIRST dereferences the first member of the LIST_HEAD structure."
+    },
+    {
+      "id": "loader.LIST_NEXT",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x0"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "LIST_NEXT dereferences the first member of the LIST_ENTRY next pointer."
+    },
+    {
+      "id": "kabi.offset.file.f_data",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x0"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "FreeBSD file begins with f_data, also verified by file users that dereference the first qword."
+    },
+    {
+      "id": "helpers.lock_object.lo_name",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x0"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "The lock_object name pointer is its first member."
+    },
+    {
+      "id": "kabi.offset.mbuf.m_next",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x0"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "The ABI m_next is the first mbuf member, accessed at [rbx] in m_freem."
+    },
+    {
+      "id": "helpers.nameidata.path",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x0"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "NDINIT writes the path pointer into the first nameidata member [rbx]."
+    },
+    {
+      "id": "helpers.sysctl_oid.first_child",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "const",
+          "value": "0x0"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "An oid-list head starts with the first child pointer at offset zero."
+    },
+    {"id":"ps5.off.vmspace.min","deps":["kimports.vmspace_exec"],"trunk":[{"op":"ref","id":"kimports.vmspace_exec"},{"op":"pattern","scope":{"in":"func","of":"$","len":512},"bytes":"4c 89 6b [u8:field]","take":"field"}],"alternates":[],"validators":[],"why":"vmspace_exec writes its minimum virtual address to the vmspace field from r13."},
+    {"id":"ps5.off.vmspace.max","deps":["kimports.vmspace_exec"],"trunk":[{"op":"ref","id":"kimports.vmspace_exec"},{"op":"pattern","scope":{"in":"func","of":"$","len":512},"bytes":"4c 89 63 [u8:field]","take":"field"}],"alternates":[],"validators":[],"why":"vmspace_exec writes its maximum virtual address to the adjacent vmspace field from r12."},
+    {"id":"ps5.off.vmspace.refcnt","deps":["kimports.vmspace_exec"],"trunk":[{"op":"ref","id":"kimports.vmspace_exec"},{"op":"pattern","scope":{"in":"func","of":"$","len":512},"bytes":"48 89 8b 50 02 00 00 c7 83 [u32:field] 01 00 00 00 48 c7 83 a0 02 00 00 00 00 00 00","take":"field"}],"alternates":[],"validators":[],"why":"vmspace_exec initializes the vmspace reference count to one between other vmspace initialization stores."},
+    {"id":"ps5.off.vm_page.busy","deps":["ps5.func.shmmap_page_grab"],"trunk":[{"op":"ref","id":"ps5.func.shmmap_page_grab"},{"op":"pattern","scope":{"in":"func","of":"$","len":512},"bytes":"8b 48 [u8:field]","take":"field"}],"alternates":[{"added_for":"13.60","why":"13.60 first saves the found page pointer in rbx, then reads busy state through eax before testing the requested wait mode.","steps":[{"op":"ref","id":"ps5.func.shmmap_page_grab"},{"op":"pattern","scope":{"in":"func","of":"$","len":512},"bytes":"48 89 c3 8b 40 [u8:field] 41 f7 c6 00 10 00 00","take":"field"}]}],"validators":[],"why":"The page-grab path reads vm_page busy state immediately after finding the page, to decide whether to wait."},
+    {"id":"ps5.off.vm_page.flags","deps":["ps5.func.shmmap_page_wire"],"trunk":[{"op":"ref","id":"ps5.func.shmmap_page_wire"},{"op":"pattern","scope":{"in":"func","of":"$","len":512},"bytes":"f6 47 [u8:field] 04 75 ?? 8b 47 58","take":"field"}],"alternates":[],"validators":[],"why":"Page wiring tests the flags byte for the fictitious bit before reading the wire count."},
+    {"id":"ps5.off.vm_object.lock_word","deps":["ps5.func.shmmap_page_grab"],"trunk":[{"op":"ref","id":"ps5.func.shmmap_page_grab"},{"op":"pattern","scope":{"in":"func","of":"$","len":512},"bytes":"4c 8d 67 [u8:field]","take":"field"}],"alternates":[],"validators":[],"why":"The page-grab path forms the vm_object lock address from the object pointer before its page lookup."},
+    {"id":"ps5.off.sockbuf.flags","deps":["kimports.soupcall_clear"],"trunk":[{"op":"ref","id":"kimports.soupcall_clear"},{"op":"pattern","scope":{"in":"func","of":"$","len":128},"bytes":"80 a7 [u32:field] df","take":"field"}],"alternates":[{"added_for":"13.60","why":"13.60 indexes socket with eax for the selected sockbuf; the and-byte clears the same upcall-enabled bit at sockbuf+0xf0.","steps":[{"op":"ref","id":"kimports.soupcall_clear"},{"op":"pattern","scope":{"in":"func","of":"$","len":128},"bytes":"80 a4 07 [u32:field] df","take":"field"}]}],"validators":[],"why":"soupcall_clear clears the upcall-enabled bit in sockbuf flags immediately after clearing the callback and argument."},
+    {"id":"ps5.off.socket.flags10","deps":["kimports.soupcall_clear"],"trunk":[{"op":"ref","id":"kimports.soupcall_clear"},{"op":"pattern","scope":{"in":"func","of":"$","len":256},"bytes":"8b 43 [u8:field]","take":"field"}],"alternates":[],"validators":[],"why":"The neighboring socket upcall lifecycle code reads socket flags before updating the upcall state."},
+    {"id":"ps5.off.file.f_type","deps":["ps5.func.fdnet_getsock"],"trunk":[{"op":"ref","id":"ps5.func.fdnet_getsock"},{"op":"pattern","scope":{"in":"func","of":"$","len":256},"bytes":"0f b7 48 [u8:field]","take":"field"}],"alternates":[],"validators":[],"why":"fdnet_getsock tests the file type of a retrieved descriptor before treating its f_data as a socket."},
+    {"id":"kabi.offset.uio.uio_iov","deps":["loader.vn_rdwr"],"trunk":[{"op":"ref","id":"loader.vn_rdwr"},{"op":"pattern","scope":{"in":"func","of":"$","len":256},"bytes":"48 89 85 [s32:stack] c7 85 68 ff ff ff 01 00 00 00","take":"stack"},{"op":"add","n":"0xa0"}],"alternates":[],"validators":[{"v":"lt","n":"0x30"}],"why":"vn_rdwr constructs uio at rbp-0xa0 and stores the iovec pointer in its first slot before setting iovcnt."},
+    {"id":"kabi.offset.uio.uio_iovcnt","deps":["loader.vn_rdwr"],"trunk":[{"op":"ref","id":"loader.vn_rdwr"},{"op":"pattern","scope":{"in":"func","of":"$","len":256},"bytes":"c7 85 [s32:stack] 01 00 00 00 48 89 95 78 ff ff ff","take":"stack"},{"op":"add","n":"0xa0"}],"alternates":[],"validators":[{"v":"lt","n":"0x30"}],"why":"vn_rdwr initializes the local uio iovcnt to one between its iov pointer and resid stores."},
+    {"id":"kabi.offset.uio.uio_resid","deps":["loader.vn_rdwr"],"trunk":[{"op":"ref","id":"loader.vn_rdwr"},{"op":"pattern","scope":{"in":"func","of":"$","len":256},"bytes":"48 89 95 [s32:stack] 4c 89 85 70 ff ff ff","take":"stack"},{"op":"add","n":"0xa0"}],"alternates":[],"validators":[{"v":"lt","n":"0x30"}],"why":"vn_rdwr stores the byte count (rdx) into its stack-local uio resid field immediately before storing the offset."},
+    {"id":"kabi.offset.uio.uio_offset","deps":["loader.vn_rdwr"],"trunk":[{"op":"ref","id":"loader.vn_rdwr"},{"op":"pattern","scope":{"in":"func","of":"$","len":256},"bytes":"4c 89 85 [s32:stack] 44 89 6d 80","take":"stack"},{"op":"add","n":"0xa0"}],"alternates":[],"validators":[{"v":"lt","n":"0x30"}],"why":"vn_rdwr stores the file offset (r8) into its local uio structure between resid and segment flag."},
+    {"id":"kabi.offset.uio.uio_segflg","deps":["loader.vn_rdwr"],"trunk":[{"op":"ref","id":"loader.vn_rdwr"},{"op":"pattern","scope":{"in":"func","of":"$","len":256},"bytes":"44 89 6d [s8:stack] 44 89 7d 84","take":"stack"},{"op":"add","n":"0xa0"}],"alternates":[],"validators":[{"v":"lt","n":"0x30"}],"why":"vn_rdwr stores the segment selector (r13d) after uio_offset in its stack-local uio."},
+    {"id":"kabi.offset.uio.uio_rw","deps":["loader.vn_rdwr"],"trunk":[{"op":"ref","id":"loader.vn_rdwr"},{"op":"pattern","scope":{"in":"func","of":"$","len":256},"bytes":"44 89 7d [s8:stack] 48 89 95 58 ff ff ff","take":"stack"},{"op":"add","n":"0xa0"}],"alternates":[],"validators":[{"v":"lt","n":"0x30"}],"why":"vn_rdwr stores read/write direction (r15d) after the segment selector in its stack-local uio."},
+    {"id":"kabi.offset.uio.uio_td","deps":["loader.vn_rdwr"],"trunk":[{"op":"ref","id":"loader.vn_rdwr"},{"op":"pattern","scope":{"in":"func","of":"$","len":256},"bytes":"48 89 75 [s8:stack] 41 f6 c4 08","take":"stack"},{"op":"add","n":"0xa0"}],"alternates":[],"validators":[{"v":"lt","n":"0x30"}],"why":"vn_rdwr writes the thread pointer (rsi) into the last stack-local uio field after building the iovec."},
+    {"id":"ps5.size.group","deps":["kimports.pmap_remove"],"trunk":[{"op":"ref","id":"kimports.pmap_remove"},{"op":"pattern","scope":{"in":"func","of":"$","len":512},"bytes":"49 8d 87 [u32:group] 48 3b 45 a8","take":"group"}],"alternates":[],"validators":[],"why":"pmap_remove advances the mapping end by one native page group before comparing its end address."},
+    {"id":"ps5.size.sig_page","deps":["ps5.size.group"],"trunk":[{"op":"ref","id":"ps5.size.group"}],"alternates":[],"validators":[],"why":"The signal-page mapping uses one native 16-KiB page group, also measured from pmap_remove's group step."},
+    {"id":"ps5.off.kqueue.lock_word","deps":["ps5.func.shmkq_kqueue_body"],"trunk":[{"op":"ref","id":"ps5.func.shmkq_kqueue_body"},{"op":"pattern","scope":{"in":"func","of":"$","len":256},"bytes":"48 8d 78 [u8:field] 48 8d 35 [rel32:name] b9 10 00 00 00","take":"field"}],"alternates":[],"validators":[],"why":"After allocating a new kqueue, kqueue_body forms its embedded lock address and passes its lock name and init flags to mtx_init."},
+    {"id":"ps5.off.copyout_dst_off","deps":["ps5.func.shmkq_thunk_kevent_copyout","h.layout_other.kevent_dst_increment"],"trunk":[{"op":"ref","id":"ps5.func.shmkq_thunk_kevent_copyout"},{"op":"thunk"},{"op":"pattern","scope":{"in":"func","of":"$","len":96},"bytes":"4c 8b 67 [u8:field] 65 48 8b 3c 25 00 00 00 00","take":"field"}],"alternates":[],"validators":[{"v":"agree","id":"h.layout_other.kevent_dst_increment"}],"why":"The kevent copyout thunk targets a callback that loads its destination from the private state, then advances that same slot only after successful copyout."},
+    {"id":"ps5.off.sockbuf.lock_word","deps":["helpers.socket.so_snd_lock","ps5.off.sb_snd_off","h.layout_other.sockbuf_lock_receiver"],"trunk":[{"op":"ref","id":"helpers.socket.so_snd_lock"},{"op":"add_ref","id":"ps5.off.sb_snd_off","neg":true}],"alternates":[],"validators":[{"v":"lt","n":"0x100"},{"v":"agree","id":"h.layout_other.sockbuf_lock_receiver"}],"why":"Subtract independently captured sender sockbuf base from sender lock address; receiver lock/base capture must independently agree."},
+    {"id":"ps5.off.pmap.pm_cr3","deps":["ps5.func.pmap_invalidate_all"],"trunk":[{"op":"ref","id":"ps5.func.pmap_invalidate_all"},{"op":"pattern","scope":{"in":"func","of":"$","len":512},"bytes":"48 8b 4b [u8:field] 65 8b 14 25 34 00 00 00","take":"field"}],"alternates":[],"validators":[],"why":"pmap_invalidate_all loads pmap.pm_cr3 into rcx immediately before OR-ing the CPU-local CR3 tag and issuing mov cr3."},
+    {"id":"helpers.malloc_type.ks_magic","deps":["loader.malloc_init"],"trunk":[{"op":"ref","id":"loader.malloc_init"},{"op":"pattern","scope":{"in":"func","of":"$","len":128},"bytes":"48 81 7f [u8:field] e9 f8 54 34","take":"field"}],"alternates":[],"validators":[],"why":"malloc_init validates the malloc_type magic before registering that allocation type."},
+    {"id":"helpers.malloc_type.ks_shortdesc","deps":["loader.malloc_uninit"],"trunk":[{"op":"ref","id":"loader.malloc_uninit"},{"op":"pattern","scope":{"in":"func","of":"$","len":256},"bytes":"49 8b 76 [u8:field] 48 8d 3d [rel32:fmt]","take":"field"}],"alternates":[],"validators":[],"why":"malloc_uninit reads malloc_type.ks_shortdesc to include the allocator name in its outstanding-allocation report."},
+    {"id":"inline.struct.nameidata.ni_vp","deps":["loader.NDFREE"],"trunk":[{"op":"ref","id":"loader.NDFREE"},{"op":"pattern","scope":{"in":"func","of":"$","len":256},"bytes":"48 83 7b [u8:field] 00 0f 94 c0","take":"field"}],"alternates":[],"validators":[],"why":"NDFREE tests the nameidata result vnode pointer before releasing it; the following set-equal distinguishes the check."},
+    {"id":"helpers.vnode.v_op","deps":["helpers.VOP_UNLOCK"],"trunk":[{"op":"ref","id":"helpers.VOP_UNLOCK"},{"op":"pattern","scope":{"in":"func","of":"$","len":256},"bytes":"48 83 7f [u8:field] 00","take":"field"}],"alternates":[],"validators":[],"why":"VOP_UNLOCK checks the vnode operation-vector pointer before dispatching the unlock operation."},
+    {"id":"ps5.off.vm_page.valid","deps":["ps5.func.shmmap_page_zero_inv"],"trunk":[{"op":"ref","id":"ps5.func.shmmap_page_zero_inv"},{"op":"pattern","scope":{"in":"func","of":"$","len":128},"bytes":"8b 43 [u8:field] 44 0f a3 f8","take":"field"}],"alternates":[],"validators":[],"why":"vm_page_zero_invalid reads the page validity bitmap and tests each candidate subpage bit before zeroing it."},
+    {"id":"ps5.off.vm_object.type","deps":["ps5.func.shmmap_pager_getpages"],"trunk":[{"op":"ref","id":"ps5.func.shmmap_pager_getpages"},{"op":"pattern","scope":{"in":"func","of":"$","len":96},"bytes":"0f b6 87 [u32:field] 41 89 d6","take":"field"}],"alternates":[],"validators":[],"why":"pager_getpages reads vm_object.type to index the pager-operation vector before asking for pages."},
+    {"id":"ps5.off.socket.flags12","deps":["ps5.func.fdnet_getsock"],"trunk":[{"op":"ref","id":"ps5.func.fdnet_getsock"},{"op":"pattern","scope":{"in":"func","of":"$","len":256},"bytes":"f6 41 [u8:field] 08 0f 85","take":"field"}],"alternates":[],"validators":[],"why":"fdnet_getsock loads file.f_data as the socket pointer, then tests the socket +0x12 flags byte before returning it."},
+    {"id":"ps5.off.filedesc_table.flags","deps":["kimports.finstall"],"trunk":[{"op":"ref","id":"kimports.finstall"},{"op":"pattern","scope":{"in":"func","of":"$","len":512},"bytes":"44 88 7c ?? [u8:field] 48 85 ff","take":"field"}],"alternates":[],"validators":[],"why":"finstall writes the O_CLOEXEC flag byte into the per-descriptor table entry at fd*stride+field; the SIB index register differs between 10.60 and 13.60."},
+    {"id":"ps5.off.np_proc_p_fd","deps":["kimports.fget"],"trunk":[{"op":"ref","id":"kimports.fget"},{"op":"pattern","scope":{"in":"func","of":"$","len":128},"bytes":"48 8b 47 08 4c 8b 68 [u8:field]","take":"field"}],"alternates":[],"validators":[],"why":"fget first loads td_proc, then proc.p_fd; this captures the latter displacement used by the netprobe."},
+    {"id":"ps5.size.np_fdt_stride","deps":["kimports.fget"],"trunk":[{"op":"const","value":"0x30"}],"alternates":[],"validators":[{"v":"pattern","scope":{"in":"func","of":"kimports.fget","len":160},"bytes":"4c 8d 24 49 49 c1 e4 04"}],"why":"fget indexes each descriptor slot by (fd+fd*2)<<4, exactly 0x30 bytes; the expression is proved at its use site."},
+    {"id":"ps5.off.file.f_flag","deps":["ps5.func.fdnet_getsock"],"trunk":[{"op":"ref","id":"ps5.func.fdnet_getsock"},{"op":"pattern","scope":{"in":"func","of":"$","len":512},"bytes":"8b 48 [u8:field]","take":"field"}],"alternates":[],"validators":[],"why":"fdnet_getsock returns file.f_flag for the socket descriptor after passing its type and socket-policy checks."},
+    {"id":"ps5.off.file.f_count","deps":["kimports.fget"],"trunk":[{"op":"ref","id":"kimports.fget"},{"op":"pattern","scope":{"in":"func","of":"$","len":512},"bytes":"0f 1f 00 8b 47 [u8:field] 85 c0","take":"field"}],"alternates":[],"validators":[],"why":"fget reads and atomically increments the file reference count before returning the descriptor."},
+    {"id":"ps5.off.socket.so_pcb","deps":["h.sys_socketpair","h.layout_other.socketpair_peer_pcb"],"trunk":[{"op":"ref","id":"h.sys_socketpair"},{"op":"pattern","scope":{"in":"func","of":"$","len":1024},"bytes":"48 8b 45 b0 48 8b 48 28 f6 41 12 04 74 18 48 8b 55 a8 48 8b 48 [u8:field] 48 8b 7d ?? 48 8b 52 [u8:second] 48 89 ce e8 [rel32:peer]","take":"field"}],"alternates":[],"validators":[{"v":"agree","id":"h.layout_other.socketpair_peer_pcb"}],"why":"The ordinal-135 socketpair handler reads socket PCB pointers from two socket objects before passing both to its peer setup call; both independently captured offsets must agree. The old kern_getsockopt pattern read a syscall argument record, not a socket."},
+    {"id":"ps5.off.socket.so_proto","deps":["kimports.sopoll"],"trunk":[{"op":"ref","id":"kimports.sopoll"},{"op":"pattern","scope":{"in":"func","of":"$","len":64},"bytes":"48 8b 47 [u8:field] 48 8b 40 58","take":"field"}],"alternates":[],"validators":[],"why":"sopoll dereferences socket.so_proto and its protocol-switch callback pointer; sopoll's two-instruction forwarding body is identical across images."},
+    {"id":"ps5.off.kqueue.state","deps":["ps5.func.shmkq_kqueue_register"],"trunk":[{"op":"ref","id":"ps5.func.shmkq_kqueue_register"},{"op":"pattern","scope":{"in":"func","of":"$","len":1700},"bytes":"80 8b [u32:field] 04","take":"field"}],"alternates":[],"validators":[],"why":"kqueue_register sets the bit-2 state flag on the queue after registering a knote; the state displacement is captured from its actual OR instruction on both images."},
+    {"id":"helpers.lock_object.lo_flags","deps":["h.layout_other.lock_init"],"trunk":[{"op":"ref","id":"h.layout_other.lock_init"},{"op":"pattern","scope":{"in":"func","of":"$","len":192},"bytes":"8b 47 [u8:field] eb 64","take":"field"}],"alternates":[],"validators":[],"why":"The shared mtx/sx lock_init routine reads lock_object.lo_flags while checking the lock's class; sx_init_flags identifies that initializer."},
+    {"id":"ps5.off.vm_page.dirty","deps":["h.layout_other.unswapped_site","h.layout_other.unswapped_vector"],"trunk":[{"op":"ref","id":"h.layout_other.unswapped_site"},{"op":"pattern","scope":{"in":"range","from":"$","len":24},"bytes":"c7 ?? [u8:field] ff ff ff ff 48 8b","take":"field"}],"alternates":[],"validators":[],"why":"Immediately before invoking the pageunswapped pager callback, vm_page handling sets this page's dirty mask to all ones; its pager table identity is separately checked."},
+    {"id":"ps5.off.pagerops.pgo_pageunswapped","deps":["h.layout_other.unswapped_site","h.layout_other.unswapped_vector"],"trunk":[{"op":"ref","id":"h.layout_other.unswapped_site"},{"op":"pattern","scope":{"in":"range","from":"$","len":56},"bytes":"48 8b 58 [u8:field] 48 85 db","take":"field"}],"alternates":[],"validators":[],"why":"After vm_page.object.type selects an operation table, unswapped handling loads and null-checks the pageunswapped callback slot."},
+    {"id":"ps5.off.pagerops.pgo_haspage","deps":["h.layout_other.haspage_vector"],"trunk":[{"op":"pattern","scope":{"in":"text"},"bytes":"41 0f b6 86 9d 00 00 00 48 8d 0d [rel32:table] 4c 89 f3 48 8b 55 b0 48 8b 04 c1 48 8d 0d [rel32:guard] 4c 8b 70 [u8:field]","take":"field"}],"alternates":[{"added_for":"13.60","why":"13.60 rearranges CFI-guard setup after loading the haspage callback; the vm_object type-indexed pager table remains the same.","steps":[{"op":"pattern","scope":{"in":"text"},"bytes":"41 0f b6 86 9d 00 00 00 48 8d 0d [rel32:table] 4d 89 f4 48 8b 04 c1 4c 8b 70 [u8:field]","take":"field"}]}],"validators":[],"why":"The page-object type-indexed pagerops table is independently checked against pager_getpages, then the haspage operation callback slot is loaded at this captured displacement."},
+    {"id":"ps5.off.kevent.ident","deps":["ps5.func.shmkq_kqueue_register"],"trunk":[{"op":"const","value":"0x0"}],"alternates":[],"validators":[{"v":"pattern","scope":{"in":"func","of":"ps5.func.shmkq_kqueue_register","len":450},"bytes":"49 8b 14 24 e8 [rel32:fn] 85 c0"}],"why":"The first member of the kevent ABI record is its identifier; kqueue_register directly reads [r12] as ident and passes it to the knote lookup before testing the result."},
+    {"id":"ps5.off.kevent.filter","deps":["ps5.func.shmkq_kqueue_register"],"trunk":[{"op":"ref","id":"ps5.func.shmkq_kqueue_register"},{"op":"pattern","scope":{"in":"func","of":"$","len":200},"bytes":"0f bf 46 [u8:field] 8d 48 ff","take":"field"}],"alternates":[],"validators":[],"why":"kqueue_register sign-extends the input kevent filter index and checks its bounds before selecting a filter operation."},
+    {"id":"ps5.off.kevent.flags","deps":["ps5.func.shmkq_kqueue_register"],"trunk":[{"op":"ref","id":"ps5.func.shmkq_kqueue_register"},{"op":"pattern","scope":{"in":"func","of":"$","len":120},"bytes":"0f b7 46 [u8:field] f7 d0 a8 0c","take":"field"}],"alternates":[],"validators":[],"why":"kqueue_register loads the input kevent flags halfword and rejects entries lacking its registration flags."},
+    {"id":"ps5.off.kevent.fflags","deps":["ps5.func.shmkq_kqueue_register"],"trunk":[{"op":"ref","id":"ps5.func.shmkq_kqueue_register"},{"op":"pattern","scope":{"in":"func","of":"$","len":2000},"bytes":"41 8b 44 24 [u8:field] 89 43 54","take":"field"}],"alternates":[],"validators":[],"why":"kqueue_register copies the kevent filter-flags word into the knote's filter flags, immediately before copying event data."},
+    {"id":"ps5.off.kevent.data","deps":["ps5.func.shmkq_kqueue_register"],"trunk":[{"op":"ref","id":"ps5.func.shmkq_kqueue_register"},{"op":"pattern","scope":{"in":"func","of":"$","len":2000},"bytes":"49 8b 44 24 [u8:field] 48 89 43 58","take":"field"}],"alternates":[],"validators":[],"why":"kqueue_register copies the kevent data qword into the knote's data slot immediately after filter flags."},
+    {"id":"ps5.off.kevent.udata","deps":["ps5.func.shmkq_kqueue_register"],"trunk":[{"op":"ref","id":"ps5.func.shmkq_kqueue_register"},{"op":"pattern","scope":{"in":"func","of":"$","len":2000},"bytes":"49 8b 4c 24 [u8:field] 48 c7 43 40","take":"field"}],"alternates":[],"validators":[],"why":"kqueue_register copies the kevent user-data pointer into its knote immediately after loading the event identifier."},
+    {"id":"ps5.size.kevent","deps":["h.layout_other.kevent_copyout_body"],"trunk":[{"op":"const","value":"0x20"}],"alternates":[],"validators":[{"v":"pattern","scope":{"in":"func","of":"h.layout_other.kevent_copyout_body","len":96},"bytes":"49 c1 e6 05 e8 [rel32:fn]"}],"why":"The native kevent record is 32 bytes: the kevent copyout callback multiplies event count by 2^5 immediately before copyout."},
+    {"id":"ps5.off.sockopt.dir","deps":["kimports.kern_setsockopt","h.layout_other.sockopt_stack_base"],"trunk":[{"op":"ref","id":"kimports.kern_setsockopt"},{"op":"pattern","scope":{"in":"func","of":"$","len":128},"bytes":"c7 45 [s8:field] 01 00 00 00 89 ?? a4","take":"field"},{"op":"add_ref","id":"h.layout_other.sockopt_stack_base","neg":true}],"alternates":[],"validators":[],"why":"kern_setsockopt writes direction 1 to the first member of its stack-local sockopt and then passes that local struct to sosetopt; subtract the independently captured struct base."},
+    {"id":"ps5.off.sockopt.level","deps":["ps5.func.fdnet_sogetopt"],"trunk":[{"op":"ref","id":"ps5.func.fdnet_sogetopt"},{"op":"pattern","scope":{"in":"func","of":"$","len":350},"bytes":"41 83 7e [u8:field] 06 75 ?? 41 81 7e 08","take":"field"}],"alternates":[],"validators":[],"why":"fdnet_sogetopt checks the socket-option level for the TCP special-case before inspecting its option name."},
+    {"id":"ps5.off.sockopt.name","deps":["ps5.func.fdnet_sogetopt"],"trunk":[{"op":"ref","id":"ps5.func.fdnet_sogetopt"},{"op":"pattern","scope":{"in":"func","of":"$","len":350},"bytes":"41 81 7e [u8:field] 82 00 00 00 75 08 41 c7 46 08","take":"field"}],"alternates":[],"validators":[],"why":"fdnet_sogetopt translates TCP option name 0x82 to 0x84 in the sockopt argument, capturing the tested name displacement."},
+    {"id":"ps5.off.sockopt.td","deps":["ps5.func.fdnet_sogetopt"],"trunk":[{"op":"ref","id":"ps5.func.fdnet_sogetopt"},{"op":"pattern","scope":{"in":"func","of":"$","len":150},"bytes":"49 8b 46 [u8:field] 48 85 c0 74 26","take":"field"}],"alternates":[],"validators":[],"why":"fdnet_sogetopt first checks the sockopt's thread pointer before applying its thread-specific option translation."},
+    {"id":"ps5.off.sockopt.val","deps":["ps5.func.fdnet_sogetopt"],"trunk":[{"op":"ref","id":"ps5.func.fdnet_sogetopt"},{"op":"pattern","scope":{"in":"func","of":"$","len":350},"bytes":"4d 8b 6e [u8:field] 4d 85 ed","take":"field"}],"alternates":[],"validators":[],"why":"fdnet_sogetopt fetches and null-checks the sockopt's value pointer before writing its selected option."},
+    {"id":"ps5.off.sockopt.valsize","deps":["ps5.func.fdnet_sogetopt"],"trunk":[{"op":"ref","id":"ps5.func.fdnet_sogetopt"},{"op":"pattern","scope":{"in":"func","of":"$","len":350},"bytes":"41 8b 46 [u8:field] 41 bc 04 00 00 00","take":"field"}],"alternates":[],"validators":[],"why":"fdnet_sogetopt reads the available sockopt value size and caps its four-byte integer reply accordingly."},
+    {"id":"ps5.size.sockopt","deps":["ps5.off.sockopt.td","kimports.kern_setsockopt"],"trunk":[{"op":"ref","id":"ps5.off.sockopt.td"},{"op":"add","n":"0x8"}],"alternates":[],"validators":[{"v":"pattern","scope":{"in":"func","of":"kimports.kern_setsockopt","len":180},"bytes":"48 89 5d c0 65 48"}],"why":"The last sockopt field is the eight-byte thread pointer; kern_setsockopt initializes that final qword at local offset 0x20, giving a 0x28-byte record."},
+    {"id":"ps5.off.socket.so_options","deps":["ps5.func.fdnet_sogetopt"],"trunk":[{"op":"ref","id":"ps5.func.fdnet_sogetopt"},{"op":"pattern","scope":{"in":"func","of":"$","len":800},"bytes":"23 43 [u8:field] 89 45 cc e9 [rel32:branch] 3d 80 00 00 00","take":"field"}],"alternates":[],"validators":[],"why":"fdnet_sogetopt masks the socket's options dword against the requested option bits before returning it."},
+    {"id":"ps5.off.shmfd.object","deps":["h.layout_other.shm_alloc"],"trunk":[{"op":"ref","id":"h.layout_other.shm_alloc"},{"op":"pattern","scope":{"in":"func","of":"$","len":200},"bytes":"4c 89 68 [u8:field] 49 89 c6 31 f6","take":"field"}],"alternates":[],"validators":[],"why":"shm_alloc stores the newly allocated VM object into shmfd immediately before retaining the shmfd pointer for file initialization."},
+    {"id":"ps5.off.shmfd.kmappings","deps":["h.layout_other.shm_dotruncate"],"trunk":[{"op":"ref","id":"h.layout_other.shm_dotruncate"},{"op":"pattern","scope":{"in":"func","of":"$","len":350},"bytes":"83 78 [u8:field] 00 7e","take":"field"}],"alternates":[{"added_for":"13.60","why":"13.60 carries shmfd in r15 instead of rax when shrink checks for active kernel mappings.","steps":[{"op":"ref","id":"h.layout_other.shm_dotruncate"},{"op":"pattern","scope":{"in":"func","of":"$","len":350},"bytes":"41 83 7f [u8:field] 00 7e","take":"field"}]}],"validators":[],"why":"shm_dotruncate refuses shrinking a shared-memory object with active kernel mappings, testing the shmfd map count before returning EBUSY."},
+    {"id":"ps5.off.shmfd.size","deps":["h.layout_other.shm_dotruncate"],"trunk":[{"op":"ref","id":"h.layout_other.shm_dotruncate"},{"op":"pattern","scope":{"in":"func","of":"$","len":200},"bytes":"49 8b 45 [u8:field] 4c 89 6d 88 4c 39 f0","take":"field"}],"alternates":[{"added_for":"13.60","why":"13.60's shrink path loads the same first shmfd member by implicit [r15] addressing, which encodes no displacement.","steps":[{"op":"ref","id":"h.layout_other.shm_dotruncate"},{"op":"pattern","scope":{"in":"func","of":"$","len":200},"bytes":"49 8b 07 49 39 c5 0f 84","take":"start"},{"op":"const","value":"0x0"}]}],"validators":[],"why":"shm_dotruncate reads shmfd's size as its first qword and compares it to the requested new size under the VM-object lock."},
+    {"id":"ps5.off.pmap_domain","deps":["kimports.pmap_enter"],"trunk":[{"op":"ref","id":"kimports.pmap_enter"},{"op":"pattern","scope":{"in":"func","of":"$","len":3000},"bytes":"41 0f be be [u32:field] be 01 00 00 00 e8 [rel32:allocator] 4c 89 78 20","take":"field"}],"alternates":[{"added_for":"13.60","why":"13.60 extracts the domain-loading table-allocator path into a helper called by pmap_enter and changes the pmap base register.","steps":[{"op":"ref","id":"kimports.pmap_enter"},{"op":"pattern","scope":{"in":"func","of":"$","len":1200},"bytes":"e8 [rel32:helper] 48 89 c6 e9 [rel32:jump]","take":"helper"},{"op":"pattern","scope":{"in":"func","of":"$","len":160},"bytes":"41 0f be bc 24 [u32:field] be 01 00 00 00 e8 [rel32:allocator] 4c 89 68 20","take":"field"}]}],"validators":[],"why":"At the PT-level allocation site, pmap_enter loads the per-pmap domain selector and passes it to the domain-specific PT allocator before initializing the new table page."},
+    {"id":"ps5.size.pt_node_bytes","deps":["h.layout_other.pt_allocator"],"trunk":[{"op":"const","value":"0x30"}],"alternates":[],"validators":[{"v":"pattern","scope":{"in":"func","of":"h.layout_other.pt_allocator","len":190},"bytes":"48 8d 14 52 48 c1 e2 04"}],"why":"The PT allocator computes node-array displacement as index*3 followed by a shift of four, proving each PT node occupies 0x30 bytes."},
+    {"id":"helpers.sysctl_oid.oid_number","deps":["symbol.sysctl___kern"],"trunk":[{"op":"ref","id":"symbol.sysctl___kern"},{"op":"pattern","scope":{"in":"range","from":"$","len":48},"bytes":"01 00 00 00 01 80 00 c0","take":"start"},{"op":"add_ref","id":"symbol.sysctl___kern","neg":true}],"alternates":[],"validators":[],"why":"The identified kern sysctl OID descriptor contains oid_number=1 directly before the packed oid_kind=0xc0008001; locate this unique adjacent pair within that descriptor."},
+    {"id":"helpers.sysctl_oid.oid_kind","deps":["symbol.sysctl___kern"],"trunk":[{"op":"ref","id":"symbol.sysctl___kern"},{"op":"pattern","scope":{"in":"range","from":"$","len":48},"bytes":"01 00 00 00 01 80 00 c0","take":"end"},{"op":"add","n":"-0x4"},{"op":"add_ref","id":"symbol.sysctl___kern","neg":true}],"alternates":[],"validators":[],"why":"The kern sysctl OID descriptor's unique packed number/type pair identifies oid_kind as the 32-bit half following oid_number."},
+    {"id":"helpers.sysctl_oid.oid_name","deps":["symbol.sysctl___kern","helpers.sysctl_kern_oid_identity_oracle"],"trunk":[{"op":"ref","id":"helpers.sysctl_kern_oid_identity_oracle"},{"op":"xref_u64","scope":{"in":"range","from":"symbol.sysctl___kern","len":80},"to":"$"},{"op":"add_ref","id":"symbol.sysctl___kern","neg":true}],"alternates":[],"validators":[],"why":"The anchored kern OID descriptor stores exactly one pointer to its separately identified kern name string; its position gives the descriptor-local oid_name offset."},
+    {"id":"helpers.socket.so_rcv_cc","deps":["ps5.func.fdnet_sosend"],"trunk":[{"op":"ref","id":"ps5.func.fdnet_sosend"},{"op":"pattern","scope":{"in":"func","of":"$","len":3400},"bytes":"41 8b 8c 24 [u32:field] 48 8b 55 a0 48 39 4a 18","take":"field"}],"alternates":[],"validators":[],"why":"sosend loads the socket receive sockbuf's current byte count and compares it with a pending uio residual before checking its high-water threshold."},
+    {"id":"ps5.off.kqueue.refcnt","deps":["h.sys_kevent"],"trunk":[{"op":"ref","id":"h.sys_kevent"},{"op":"pattern","scope":{"in":"func","of":"$","len":800},"bytes":"41 ff 46 [u8:field]","take":"field"}],"alternates":[],"validators":[],"why":"The sysent-identified kevent syscall checks the kqueue closing flag under its lock, then increments this same queue's reference counter before scanning events."},
+    {"id":"ps5.off.protosw.flags","deps":["ps5.func.fdnet_sosend","h.layout_other.sosend_proto_off"],"trunk":[{"op":"ref","id":"ps5.func.fdnet_sosend"},{"op":"pattern","scope":{"in":"func","of":"$","len":5000},"bytes":"49 8b 44 24 [u8:proto] 4c 8b 6d b0 f6 40 [u8:field] 01","take":"field"}],"alternates":[{"added_for":"13.60","why":"13.60 rearranges local stack accesses between the so_proto dereference and protosw flags test, while the semantic dependency on the pointer remains unchanged.","steps":[{"op":"ref","id":"ps5.func.fdnet_sosend"},{"op":"pattern","scope":{"in":"func","of":"$","len":5000},"bytes":"49 8b 44 24 [u8:proto] 4c 8b 6d b8 48 8b 4d 98 f6 40 [u8:field] 01","take":"field"}]}],"validators":[],"why":"sosend first reads socket.so_proto at its independently checked offset and then tests a bit in the pointed-to protosw flags byte, distinct from socket.flags12."},
+    {"id":"helpers.uma_zone.uz_name","deps":["h.layout_other.uma_badcanary_format"],"trunk":[{"op":"pattern","scope":{"in":"text"},"bytes":"48 8b 73 [u8:field] e8 [rel32:fn] 48 8b 53 48 48 8d 35 [rel32:fmt] bf 68 00 00 00","take":"field"}],"alternates":[],"validators":[],"why":"The UMA bad-canary diagnostic passes [zone+field] as its zone-name string and repeats the same load before the validated 'bad canary (%s)' format, proving uz_name independent of live zone addresses."},
+    {"id":"helpers.vmem.vm_name","deps":["h.layout_other.kernel_arena_struct","helpers.kernel_arena_identity_oracle"],"trunk":[{"op":"ref","id":"h.layout_other.kernel_arena_struct"},{"op":"pattern","scope":{"in":"range","from":"$","len":128},"bytes":"6b 65 72 6e 65 6c 20 61 72 65 6e 61 00","take":"start"},{"op":"add_ref","id":"h.layout_other.kernel_arena_struct","neg":true}],"alternates":[],"validators":[{"v":"pattern","scope":{"in":"range","from":"helpers.kernel_arena_identity_oracle","len":13},"bytes":"6b 65 72 6e 65 6c 20 61 72 65 6e 61 00"}],"why":"The static kernel_arena VMEM object contains its inline 'kernel arena' name, checked against the independently resolved identity string; subtract the resolved object base to obtain vm_name."},
+    {"id":"kabi.offset.mbuf.m_len","deps":["h.layout_other.mbuf_get2_caller","h.layout_other.mbuf_data_from_caller"],"trunk":[{"op":"pattern","scope":{"in":"text"},"bytes":"e8 [rel32:fn] 44 89 60 [u8:field] 48 89 85 68 ff ff ff 48 8d 35 [rel32:fmt] 31 d2 48 8b 58 [u8:data]","take":"field"}],"alternates":[],"validators":[],"why":"The caller of the resolved m_get2 allocator writes the requested length to the returned mbuf immediately before reading its independently checked data pointer for copyout."},
+    {"id":"ps5.off.nameidata.guard_tail_start","deps":[],"trunk":[{"op":"const","value":"0xe8"}],"alternates":[],"validators":[],"why":"Fixture-owned canary boundary: the host test reserves the initial 0xe8 bytes for native nameidata and fills every byte thereafter with a guard. This is a fixed test-record ABI policy, not a field accessed by the stripped kernel."},
+    {"id":"ps5.off.pt_ext_domain","deps":[],"trunk":[{"op":"const","value":"0x9"}],"alternates":[],"validators":[],"why":"Core-owned private PT pool policy chooses spare Sony pool domain 9; its node arrays and counts are empty in both examined firmware images. The number selects a reserved pool record, not a kernel struct displacement."},
+    {"id":"ps5.off.req_domain10","deps":[],"trunk":[{"op":"const","value":"0x10"}],"alternates":[],"validators":[],"why":"The Sony direct-memory request ABI bit 4 selects domain 10. This is a request flag constant used by the core, not a struct offset or a kernel instruction displacement."},
+    {"id":"ps5.size.group_bytes","deps":["ps5.size.group"],"trunk":[{"op":"ref","id":"ps5.size.group"}],"alternates":[],"validators":[],"why":"Group bytes and native page-group size refer to the same pmap_remove 16-KiB increment."},
+    {"id":"ps5.size.vm_group_bytes","deps":["ps5.size.group"],"trunk":[{"op":"ref","id":"ps5.size.group"}],"alternates":[],"validators":[],"why":"VM group geometry is the 16-KiB native group increment captured from pmap_remove."},
+    {"id":"ps5.size.slot_bytes","deps":[],"trunk":[{"op":"const","value":"0x1000"}],"alternates":[],"validators":[],"why":"Architectural 4-KiB x86 page-table slot size, independent of firmware; four such slots make one 16-KiB native VM group."},
+    {"id":"ps5.off.sockbuf.upcall_fn","deps":["kimports.soupcall_clear"],"trunk":[{"op":"ref","id":"kimports.soupcall_clear"},{"op":"pattern","scope":{"in":"func","of":"$","len":96},"bytes":"48 c7 87 [u32:field] 00 00 00 00 48 c7 87 10 01 00 00","take":"field"}],"alternates":[{"added_for":"13.60","why":"Clang changes separate rdi+field addressing to rdi+rax+field; the callback clears remain adjacent and both values are unchanged.","steps":[{"op":"ref","id":"kimports.soupcall_clear"},{"op":"pattern","scope":{"in":"func","of":"$","len":96},"bytes":"48 c7 84 07 [u32:field] 00 00 00 00 48 c7 84 07 10 01 00 00","take":"field"}]}],"validators":[],"why":"soupcall_clear clears the first sockbuf upcall slot immediately before the upcall argument, proving its sockbuf-local displacement; the indexed-addressing form is required on 13.60."},
+    {"id":"ps5.off.sockbuf.upcall_arg","deps":["kimports.soupcall_clear"],"trunk":[{"op":"ref","id":"kimports.soupcall_clear"},{"op":"pattern","scope":{"in":"func","of":"$","len":96},"bytes":"48 c7 87 08 01 00 00 00 00 00 00 48 c7 87 [u32:field] 00 00 00 00","take":"field"}],"alternates":[{"added_for":"13.60","why":"Clang changes separate rdi+field addressing to rdi+rax+field while retaining the adjacent upcall pair.","steps":[{"op":"ref","id":"kimports.soupcall_clear"},{"op":"pattern","scope":{"in":"func","of":"$","len":96},"bytes":"48 c7 84 07 08 01 00 00 00 00 00 00 48 c7 84 07 [u32:field] 00 00 00 00","take":"field"}]}],"validators":[],"why":"soupcall_clear clears the second sockbuf upcall slot immediately after the callback function; capture its displacement independently of fixed socket base addresses."},
+    {"id":"helpers.mbuf.alloc_args_flags","deps":["ps5.func.bridgenet_m_get2"],"trunk":[{"op":"ref","id":"ps5.func.bridgenet_m_get2"},{"op":"pattern","scope":{"in":"func","of":"$","len":128},"bytes":"89 4d [s8:stack] 66 89 55 dc","take":"stack"},{"op":"add","n":"0x28"}],"alternates":[],"validators":[{"v":"lt","n":"0x8"}],"why":"m_get2 builds a stack-local allocation-argument struct at rbp-0x28, first writing the flags word from ecx."},
+    {"id":"helpers.mbuf.alloc_args_type","deps":["ps5.func.bridgenet_m_get2"],"trunk":[{"op":"ref","id":"ps5.func.bridgenet_m_get2"},{"op":"pattern","scope":{"in":"func","of":"$","len":128},"bytes":"66 89 55 [s8:stack] 81 ff 89 00 00 00","take":"stack"},{"op":"add","n":"0x28"}],"alternates":[],"validators":[{"v":"lt","n":"0x8"}],"why":"m_get2 writes its mbuf type halfword immediately after the flags field in the same stack-local allocation-argument struct."}
+  ]
+}

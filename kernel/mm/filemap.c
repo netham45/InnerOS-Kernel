@@ -1893,6 +1893,25 @@ out:
  * Return: The found folio or an ERR_PTR() otherwise.
  */
 #ifdef CONFIG_LKL_EXT_USER_QUARTET
+/* A reserved cache slot remains memcg-charged outside the xarray; do not
+ * charge the same physical frame a second time when it is reinserted. */
+static int lkl_filemap_add_reserved(struct address_space *mapping,
+				   struct folio *folio, pgoff_t index, gfp_t gfp,
+				   bool lru_enqueued)
+{
+	void *shadow = NULL;
+	int error;
+
+	error = __filemap_add_folio(mapping, folio, index, gfp, &shadow);
+	if (!error && !(gfp & __GFP_WRITE) && shadow)
+		workingset_refault(folio, shadow);
+	if (!error && !lru_enqueued)
+		folio_add_lru(folio);
+	return error;
+}
+#endif
+
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
 /*
  * Keep regular-file cache entries as base folios while deriving every index
  * colour from one aligned order-2 owner.  Slots outside the current file are
@@ -1904,12 +1923,35 @@ static struct folio *lkl_filemap_alloc_quartet(
 	pgoff_t first = round_down(index, (pgoff_t)LKL_QUARTET_PAGES);
 	pgoff_t eof = DIV_ROUND_UP(i_size_read(mapping->host), PAGE_SIZE);
 	struct folio *folios[LKL_QUARTET_PAGES];
+	struct lkl_quartet_cache_group *group = NULL;
+	struct folio *reserved;
 	bool keep[LKL_QUARTET_PAGES] = {};
 	struct page *pages;
 	unsigned int inserted = 0;
+	bool lru_enqueued = false;
 	unsigned int target = index - first;
 	unsigned int i;
 	int err = -ENOMEM;
+	unsigned int reserved_mask = 0;
+
+	reserved = lkl_quartet_cache_take(mapping, index, &lru_enqueued);
+	if (IS_ERR(reserved))
+		return reserved;
+	if (reserved) {
+		/* An evicted file page has no valid file contents. Keep its
+		 * original frame and let the filesystem read it normally. */
+		folio_clear_uptodate(reserved);
+		err = lkl_filemap_add_reserved(mapping, reserved, index,
+					       gfp, lru_enqueued);
+		lkl_quartet_cache_complete(mapping, index, reserved, !err);
+		if (!err) {
+			if (fgp_flags & FGP_FOR_MMAP)
+				folio_unlock(reserved);
+			return reserved;
+		}
+		folio_unlock(reserved);
+		return ERR_PTR(err);
+	}
 
 	if (!S_ISREG(mapping->host->i_mode) ||
 	    mapping_min_folio_order(mapping) != 0)
@@ -1918,30 +1960,42 @@ static struct folio *lkl_filemap_alloc_quartet(
 	pages = lkl_quartet_cache_alloc(gfp);
 	if (!pages) {
 		lkl_quartet_count_cache_fallback();
-		return NULL;
+		return ERR_PTR(-ENOMEM);
 	}
 	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
 		folios[i] = page_folio(pages + i);
 		keep[i] = first + i < eof || i == target;
 	}
+	group = lkl_quartet_cache_begin(mapping, first, gfp);
+	if (IS_ERR(group)) {
+		err = PTR_ERR(group);
+		group = NULL;
+		goto rollback;
+	}
 
 	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
-		if (!keep[i])
+		if (!keep[i]) {
+			err = mem_cgroup_charge(folios[i], NULL, gfp);
+			if (err)
+				goto rollback;
+			lkl_quartet_cache_complete(mapping, first + i,
+						  folios[i], false);
+			reserved_mask |= BIT(i);
 			continue;
+		}
 		if (fgp_flags & FGP_ACCESSED)
 			__folio_set_referenced(folios[i]);
 		err = filemap_add_folio(mapping, folios[i], first + i, gfp);
 		if (err)
 			goto rollback;
 		inserted |= BIT(i);
+		lkl_quartet_cache_added(group, i);
 	}
+	lkl_quartet_cache_finish(group);
 
 	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
-		if (!keep[i]) {
-			ClearPageLklQuartet(pages + i);
-			folio_put(folios[i]);
+		if (!keep[i])
 			continue;
-		}
 		if (i == target) {
 			if (fgp_flags & FGP_FOR_MMAP)
 				folio_unlock(folios[i]);
@@ -1955,14 +2009,18 @@ static struct folio *lkl_filemap_alloc_quartet(
 rollback:
 	lkl_quartet_count_cache_fallback();
 	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
-		ClearPageLklQuartet(pages + i);
 		if (inserted & BIT(i)) {
 			filemap_remove_folio(folios[i]);
 			folio_unlock(folios[i]);
+			folio_put(folios[i]);
+		} else if (!(reserved_mask & BIT(i))) {
+			ClearPageLklQuartet(pages + i);
+			folio_put(folios[i]);
 		}
-		folio_put(folios[i]);
 	}
-	return NULL;
+	if (group)
+		lkl_quartet_cache_finish(group);
+	return ERR_PTR(err);
 }
 #endif
 
@@ -2035,6 +2093,15 @@ no_page:
 		if (order == 0) {
 			folio = lkl_filemap_alloc_quartet(mapping, index,
 							 fgp_flags, gfp);
+			if (IS_ERR(folio)) {
+				if ((PTR_ERR(folio) == -EAGAIN ||
+				     PTR_ERR(folio) == -EEXIST) &&
+				    !(fgp_flags & FGP_NOWAIT)) {
+					cond_resched();
+					goto repeat;
+				}
+				return folio;
+			}
 			if (folio)
 				goto created;
 		}
@@ -2577,6 +2644,14 @@ static int filemap_create_folio(struct file *file,
 		filemap_invalidate_lock_shared(mapping);
 		folio = lkl_filemap_alloc_quartet(mapping, pos >> PAGE_SHIFT, 0,
 				mapping_gfp_constraint(mapping, GFP_KERNEL));
+		if (IS_ERR(folio)) {
+			int ret = PTR_ERR(folio);
+
+			filemap_invalidate_unlock_shared(mapping);
+			if (ret == -EEXIST || ret == -EAGAIN)
+				return AOP_TRUNCATED_PAGE;
+			return ret;
+		}
 		if (folio)
 			goto quartet_added;
 		filemap_invalidate_unlock_shared(mapping);
@@ -3926,6 +4001,22 @@ static struct folio *do_read_cache_folio(struct address_space *mapping,
 	if (!filler)
 		filler = mapping->a_ops->read_folio;
 repeat:
+#ifdef CONFIG_LKL_EXT_USER_QUARTET
+	if (S_ISREG(mapping->host->i_mode) &&
+	    mapping_min_folio_order(mapping) == 0) {
+		folio = __filemap_get_folio(mapping, index,
+					   FGP_CREAT | FGP_LOCK, gfp);
+		if (IS_ERR(folio)) {
+			if (PTR_ERR(folio) == -EEXIST)
+				goto repeat;
+			return folio;
+		}
+		if (!folio_test_uptodate(folio))
+			goto filler;
+		folio_unlock(folio);
+		goto out;
+	}
+#endif
 	folio = filemap_get_folio(mapping, index);
 	if (IS_ERR(folio)) {
 		folio = filemap_alloc_folio(gfp,

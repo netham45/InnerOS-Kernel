@@ -1133,14 +1133,19 @@ static int sync_ptr(int fd, int publish_appl, unsigned long appl, unsigned avail
 
 static void mode_mmap_timed(int argc, char **argv)
 {
-    u64 frames_total = 96000, t0, t_start_ms, t_drain;
-    unsigned period = 512, buffer = 8192, ahead = 8, a, tick = 0;
+    u64 frames_total = 96000, t0, t_start_ms, t_drain, last_progress;
+    unsigned period = 512, buffer = 8192, ahead = 8, chunk = 0, restart_count = 1, a, tick = 0;
     int fd, e, state = 0, sync_err = 0;
     struct cfg c;
     unsigned long appl = 0, hw = 0, boundary;
     u64 written = 0, ticks = 0, short_avail = 0, xruns = 0, first_fail_tick = 0, first_fail_ms = 0, max_late_us = 0;
+    unsigned long last_hw = 0;
+    int stalled = 0;
     long min_avail = 1l << 30;
     int first_fail_state = 0, failed_state = 0;
+    enum { NO_RESTART, DROP_RESTART, XRUN_RESTART } restart = NO_RESTART;
+    unsigned long restart_pending = 0;
+    u64 restart_periods = 0, restart_partial = 0;
     u8 *map, tmp[4096 * 4];
     long long period_ns, t_start_ns;
     struct timespec ts;
@@ -1154,9 +1159,21 @@ static void mode_mmap_timed(int argc, char **argv)
             buffer = (unsigned)strtoul(argv[++a], NULL, 0);
         else if ((int)a + 1 < argc && !strcmp(argv[a], "--ahead"))
             ahead = (unsigned)strtoul(argv[++a], NULL, 0);
+        else if ((int)a + 1 < argc && !strcmp(argv[a], "--chunk-frames"))
+            chunk = (unsigned)strtoul(argv[++a], NULL, 0);
+        else if (!strcmp(argv[a], "--restart-drop"))
+            restart = DROP_RESTART;
+        else if (!strcmp(argv[a], "--restart-xrun"))
+            restart = XRUN_RESTART;
+        else if ((int)a + 1 < argc && !strcmp(argv[a], "--restart-count"))
+            restart_count = (unsigned)strtoul(argv[++a], NULL, 0);
     }
-    if (period == 0 || period > 4096 || buffer < 2 * period || ahead == 0)
+    if (period == 0 || period > 4096 || buffer < 2 * period || ahead == 0 || restart_count == 0 || restart_count > 8)
         period = 512, buffer = 8192, ahead = 8;
+    if (chunk > 4096) {
+        chk(0, "chunk-size");
+        return;
+    }
     t0 = now_ms();
     hw_access = SNDRV_PCM_ACCESS_MMAP_INTERLEAVED;
     fd = open_dev(O_RDWR);
@@ -1175,6 +1192,8 @@ static void mode_mmap_timed(int argc, char **argv)
     chk(c.period_frames == period && c.buffer_frames == buffer, "geometry");
     period = c.period_frames;
     buffer = c.buffer_frames;
+    if (chunk == 0)
+        chunk = period;
     e = set_sw(fd, &c, buffer);                         /* no automatic start: the probe starts explicitly; stop_threshold = buffer_size, the ALSA default */
     JI("sw_params_errno", -e);
     chk(e == 0, "sw-params");
@@ -1200,30 +1219,58 @@ static void mode_mmap_timed(int argc, char **argv)
         appl = (appl + k_) % boundary; written += k_; \
         sync_err = sync_ptr(fd, 1, appl, period, &hw, NULL, &state); \
     } while (0)
-    /* prefill `ahead` periods (a driver that wants more space than there is cannot happen: ahead < buffer / period is the caller's business) */
-    for (a = 0; a < ahead && written + period <= frames_total && (unsigned long)(a + 1) * period <= buffer; a++) {
-        COMMIT(period);
+    for (unsigned int run = 0; ; ++run) {
+        /* A 512-frame write into 480-frame periods leaves a short old-stream
+         * tail at every restart. The stock driver's XRUN ioctl forces the
+         * stop on the retained descriptor even though that tail cannot drain. */
+        const unsigned prefill = restart != NO_RESTART ? chunk : period;
+        for (a = 0; a < ahead && written + prefill <= frames_total && written + prefill <= buffer; a++) {
+            COMMIT(prefill);
+            if (sync_err)
+                break;
+        }
+        chk(sync_err == 0, "prefill");
+        unsigned long kappl = ~0ul;
+        if (sync_ptr(fd, 0, appl, period, &hw, &kappl, &state) == 0)
+            chk(kappl == appl, "appl-ptr-published");
+        e = ioc(fd, SNDRV_PCM_IOCTL_START, NULL);
+        chk(e == 0, "start");
+        if (run == restart_count || restart == NO_RESTART || e || sync_err)
+            break;
+        restart_periods = written / period;
+        restart_partial = written % period;
+        sync_err = sync_ptr(fd, 0, appl, period, &hw, NULL, &state);
         if (sync_err)
             break;
-    }
-    JI("sync_errno_prefill", -sync_err);
-    chk(sync_err == 0, "prefill");
-    {
-        unsigned long kappl = ~0ul;
-
-        if (sync_ptr(fd, 0, appl, period, NULL, &kappl, NULL) == 0) {        /* what the kernel holds now: the prefill must have taken effect */
-            JI("appl_ptr_after_prefill", kappl);
-            chk(kappl == appl, "appl-ptr-published");
+        restart_pending = appl - hw;
+        chk(state == SNDRV_PCM_STATE_RUNNING && restart_pending >= period && restart_pending <= buffer,
+                "restart-with-pending-periods");
+        if (restart == DROP_RESTART) {
+            e = ioc_t(fd, SNDRV_PCM_IOCTL_DROP, NULL, 1000);
+            chk(!e, "restart-drop");
+        } else {
+            e = ioc_t(fd, SNDRV_PCM_IOCTL_XRUN, NULL, 1000);
+            chk(!e && pcm_state(fd) == SNDRV_PCM_STATE_XRUN, "restart-xrun");
         }
+        if (e)
+            break;
+        e = ioc_t(fd, SNDRV_PCM_IOCTL_PREPARE, NULL, 1000);
+        chk(!e, "restart-prepare");
+        if (e)
+            break;
+        appl = hw = written = 0;
     }
-    e = ioc(fd, SNDRV_PCM_IOCTL_START, NULL);
     JI("start_errno", -e);
-    chk(e == 0 || e == -EBADFD, "start");
+    JI("restart_periods", restart_periods);
+    JI("restart_partial_frames", restart_partial);
+    JI("restart_pending_frames", restart_pending);
+    JI("restart_count", restart == NO_RESTART ? 0 : restart_count);
     clock_gettime(CLOCK_MONOTONIC, &ts);
     t_start_ns = (long long)ts.tv_sec * 1000000000ll + ts.tv_nsec;
     t_start_ms = now_ms();
-    period_ns = (long long)period * 1000000000ll / (long long)RATE;
-    while (sync_err == 0 && (e == 0 || e == -EBADFD) && written < frames_total) {
+    last_progress = t_start_ms;
+    period_ns = (long long)chunk * 1000000000ll / (long long)RATE;
+    while (sync_err == 0 && e == 0 && written < frames_total) {
         long long deadline = t_start_ns + (long long)(++tick) * period_ns, nowns;
         unsigned long avail_f;
         long av;
@@ -1240,6 +1287,15 @@ static void mode_mmap_timed(int argc, char **argv)
         sync_err = sync_ptr(fd, 0, appl, period, &hw, NULL, &state);
         if (sync_err)
             break;
+        if (last_hw != hw) {
+            last_hw = hw;
+            last_progress = now_ms();
+        } else if (now_ms() - last_progress >= 600) {
+            /* Stay RUNNING long enough for the native TX ring snapshot, but
+             * return the PCM cursors rather than being killed by timeout(1). */
+            stalled = 1;
+            break;
+        }
         av = (long)hw + (long)buffer - (long)appl;                    /* playback avail, modulo the boundary */
         if (av < 0)
             av += (long)boundary;
@@ -1258,7 +1314,7 @@ static void mode_mmap_timed(int argc, char **argv)
         }
         if ((long)avail_f < min_avail)
             min_avail = (long)avail_f;
-        n = frames_total - written < period ? frames_total - written : period;
+        n = frames_total - written < chunk ? frames_total - written : chunk;
         if (avail_f < n) {                                            /* no room: the application would have waited */
             short_avail++;
             continue;
@@ -1289,7 +1345,7 @@ static void mode_mmap_timed(int argc, char **argv)
     {
         unsigned long pad = 0;
 
-        if (sync_err == 0 && xruns == 0 && written == frames_total && written % period != 0) {
+        if (!stalled && sync_err == 0 && xruns == 0 && written == frames_total && written % period != 0) {
             unsigned long off_ = appl % buffer, part_;
 
             pad = period - written % period;
@@ -1308,27 +1364,36 @@ static void mode_mmap_timed(int argc, char **argv)
     JI("ticks", ticks);
     JI("short_avail", short_avail);
     JI("xruns", xruns);
+    JI("stalled", stalled);
+    JI("appl_ptr_before_drain", appl);
+    JI("hw_ptr_before_drain", hw);
     JI("first_fail_tick", first_fail_tick);
     JI("first_fail_ms", first_fail_ms);
     JI("first_fail_state", first_fail_state);
     JI("fail_state", failed_state);
     JI("min_avail_frames", min_avail == (1l << 30) ? -1 : min_avail);
     JI("max_late_us", max_late_us);
+    JI("periods_played_before_drain", hw / period);
     JI("write_ms", now_ms() - t_start_ms);
     chk(sync_err == 0, "sync-ptr");
     chk(xruns == 0, "no-xruns");
+    chk(!stalled, "hw-ptr-progress");
     chk(written == frames_total, "all-frames-written");
-    if (sync_err == 0 && xruns == 0 && (e == 0 || e == -EBADFD)) {                   /* a failed START must not be drained: DRAIN of a PREPARED stream moves it to SETUP */
+    if (!stalled && sync_err == 0 && xruns == 0 && e == 0 && written == frames_total) {
+        const unsigned int drain_ms = restart == NO_RESTART ? (unsigned int)(buffer * 1000ull / RATE) + 20000 : 1000;
+
         t_drain = now_ms();
-        e = ioc_t(fd, SNDRV_PCM_IOCTL_DRAIN, NULL, (unsigned)(buffer * 1000ull / RATE) + 20000);
+        e = ioc_t(fd, SNDRV_PCM_IOCTL_DRAIN, NULL, drain_ms);
         JI("drain_errno", -e);
         JI("drain_ms", now_ms() - t_drain);
         chk(e == 0, "drain");
     }
     JI("wall_ms", now_ms() - t0);
     JI("state_end", pcm_state(fd));
+    if (stalled || nfailed)
+        (void)ioc_t(fd, SNDRV_PCM_IOCTL_DROP, NULL, 1000);
     munmap(map, (size_t)buffer * 4u);
-    e = ioc(fd, SNDRV_PCM_IOCTL_HW_FREE, NULL);
+    e = ioc_t(fd, SNDRV_PCM_IOCTL_HW_FREE, NULL, 1000);
     chk(e == 0 || e == -EBADFD, "hw-free");
     close(fd);
 }

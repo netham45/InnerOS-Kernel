@@ -10,6 +10,7 @@
 #include <string.h>
 #include "ps5_adapt.h"
 #include "lkl_keep.h"
+#include "ps5_fw_golden.h"
 
 int lkl_printf(const char *fmt, ...) { (void)fmt; return 0; }
 void *ps5_host_curthread;
@@ -19,7 +20,8 @@ static int checks, failures;
 
 /* ---- the model ---- */
 #define NDESC 256
-static unsigned char descs[NDESC][PS5_DESC_STRIDE] __attribute__((aligned(16)));
+static unsigned char *descs;
+#define DESC(i) (descs + (i) * ps5_fw(PS5_FW_KABI_SIZE_VM_PAGE))
 static int live[NDESC];                 /* 1 = allocated and wired */
 static int model_violations, zero_calls, free_calls, unwire_calls, qenter_calls, qremove_calls, sleep_calls;
 static unsigned zero_log[NDESC];
@@ -32,27 +34,27 @@ static int alloc_fail;
 static int desc_limit = 64;               /* descriptors the model can hand out in total (NDESC) */
 static int last_req;
 
-static int index_of(void *m) { return (int)(((unsigned char *)m - &descs[0][0]) / PS5_DESC_STRIDE); }
+static int index_of(void *m) { return (int)(((unsigned char *)m - descs) / ps5_fw(PS5_FW_KABI_SIZE_VM_PAGE)); }
 
 static void *m_alloc(void *obj, ps5_u64 pindex, int req, ps5_u64 npages, ps5_u64 low, ps5_u64 high, ps5_u64 align, ps5_u64 boundary, int memattr)
 {
     int i;
 
     (void)pindex;
-    if (obj != NULL || (req != (int)PS5_REQ_BLOCK && req != (int)PS5_REQ_SYSTEM) || (req & 0x20) == 0 || (req & 0x200) == 0 || (req & 3) == 1) model_violations++;       /* objectless, WIRED, NOBUSY, class NORMAL (or SYSTEM for the survey) */
+    if (obj != NULL || (req != (int)ps5_fw(PS5_FW_PS5_CONST_REQ_BLOCK) && req != (int)ps5_fw(PS5_FW_PS5_CONST_REQ_SYSTEM)) || (req & 0x20) == 0 || (req & 0x200) == 0 || (req & 3) == 1) model_violations++;
     last_req = req;
-    if (low != 0 || high != ~0ull || boundary != 0 || memattr != 6) model_violations++;
-    if (align < 0x4000 || (align & (align - 1))) model_violations++;
+    if (low != 0 || high != ~0ull || boundary != 0 || memattr != (int)ps5_fw(PS5_FW_PS5_CONST_MEMATTR_WB)) model_violations++;
+    if (align < ps5_fw(PS5_FW_PS5_SIZE_GROUP) || (align & (align - 1))) model_violations++;
     if (npages == 0 || npages > 64) model_violations++;
     if (alloc_fail || next_free + (int)npages > desc_limit) return NULL;
     for (i = 0; i < (int)npages; i++) {
-        memset(descs[next_free + i], 0xA5, PS5_DESC_STRIDE);          /* NOT zeroed content; flag word set below */
-        *(unsigned short *)(descs[next_free + i] + PS5_DESC_FLAGS) = (next_free + i) % 3 == 0 ? PS5_DESC_PGZERO : 0;
-        *(unsigned int *)(descs[next_free + i] + 0x58) = 1;           /* wire count */
+        memset(DESC(next_free + i), 0xA5, ps5_fw(PS5_FW_KABI_SIZE_VM_PAGE));
+        *(unsigned short *)(DESC(next_free + i) + ps5_fw(PS5_FW_PS5_OFF_VM_PAGE_FLAGS)) = (next_free + i) % 3 == 0 ? ps5_fw(PS5_FW_PS5_CONST_DESC_PGZERO) : 0;
+        *(unsigned int *)(DESC(next_free + i) + 0x58) = 1;
         live[next_free + i] = 1;
     }
     next_free += (int)npages;
-    return descs[next_free - (int)npages];
+    return DESC(next_free - (int)npages);
 }
 static void m_zero(void *m) { zero_calls++; zero_log[index_of(m)]++; memset((char *)m + 0x70, 0, 8); }
 static int m_unwire(void *m, ps5_u32 q)
@@ -60,7 +62,7 @@ static int m_unwire(void *m, ps5_u32 q)
     unsigned *w = (unsigned *)((char *)m + 0x58);
 
     unwire_calls++;
-    if (q != 0xff || *w != 1) model_violations++;
+    if (q != ps5_fw(PS5_FW_PS5_CONST_PQ_NONE) || *w != 1) model_violations++;
     *w = 0;
     return 1;
 }
@@ -106,10 +108,13 @@ int main(void)
     void *m, *ma[64];
     int i;
 
+    CHECK(ps5_fw_bind_golden() == 0);
+    descs = calloc(NDESC, ps5_fw(PS5_FW_KABI_SIZE_VM_PAGE));
+    CHECK(descs != NULL);
     bind();
     /* ---- page_block_alloc ---- */
     m = ps5_ki_page_block_alloc(4, 16384);                       /* one 16 KiB group */
-    CHECK(m == descs[0] && model_violations == 0);
+    CHECK(m == DESC(0) && model_violations == 0);
     CHECK(zero_calls == 0);                                      /* descriptor 0 reports PG_ZERO: not zeroed again */
     m = ps5_ki_page_block_alloc(64 * 4, 16384);                  /* 64 groups = 1 MiB chunk: only 8 fit in the model... */
     CHECK(m == NULL);                                            /* model refuses > 8 pages: counted, no zero, no leak */
@@ -117,7 +122,7 @@ int main(void)
     memset(live, 0, sizeof(live));
     zero_calls = 0; model_violations = 0;
     m = ps5_ki_page_block_alloc(8 * 4, 65536);                   /* 8 groups, 64 KiB alignment is passed through */
-    CHECK(m == descs[0] && model_violations == 0);
+    CHECK(m == DESC(0) && model_violations == 0);
     for (i = 0; i < 8; i++)
         CHECK(zero_log[i] == (i % 3 == 0 ? 0u : 1u));            /* every descriptor not already zero was zeroed exactly once */
     CHECK(zero_calls == 5);
@@ -140,21 +145,21 @@ int main(void)
     CHECK(st.alloc_refused >= 5);
 
     /* ---- page_block_free ---- */
-    ps5_ki_page_block_free(descs[0], 8 * 4);
+    ps5_ki_page_block_free(DESC(0), 8 * 4);
     CHECK(unwire_calls == 8 && free_calls == 8 && model_violations == 0);
     for (i = 0; i < 8; i++)
         CHECK(!live[i]);
-    ps5_ki_page_block_free(descs[0], 3);                         /* not whole groups: refused, calls nothing */
+    ps5_ki_page_block_free(DESC(0), 3);
     ps5_ki_page_block_free(NULL, 4);
     CHECK(unwire_calls == 8 && free_calls == 8);
 
     /* ---- pmap_qenter / qremove ---- */
     for (i = 0; i < 64; i++)
-        ma[i] = descs[i / 4];                                    /* the four frames of a group share one descriptor (PHYS_TO_VM_PAGE) */
+        ma[i] = DESC(i / 4);
     ps5_ki_pmap_qenter(0x100000, ma, 32);                        /* 8 groups */
     CHECK(qenter_calls == 1 && last_va_enter == 0x100000 && last_count_enter == 8 && model_violations == 0);
     for (i = 0; i < 8; i++)
-        CHECK(last_groups[i] == descs[i]);                       /* one pointer per group, the first of its four frames */
+        CHECK(last_groups[i] == DESC(i));
     qenter_calls = 0;
     ps5_ki_pmap_qenter(0x200000, ma, 64);                        /* 16 groups, still one raw call */
     CHECK(qenter_calls == 1 && last_count_enter == 16);
@@ -162,7 +167,7 @@ int main(void)
         void *big[4 * 80];
 
         for (i = 0; i < 4 * 80; i++)
-            big[i] = descs[(i / 4) % NDESC];
+            big[i] = DESC((i / 4) % NDESC);
         qenter_calls = 0;
         ps5_ki_pmap_qenter(0x400000, big, 4 * 80);               /* 80 groups: split into batches of 32 at consecutive VAs */
         CHECK(qenter_calls == 3 && last_va_enter == 0x400000 + 64ull * 16384 && last_count_enter == 16);
@@ -171,7 +176,7 @@ int main(void)
     ps5_ki_pmap_qenter(0x100000 + 4096, ma, 4);                  /* VA not 16 KiB aligned */
     ps5_ki_pmap_qenter(0x100000, ma, 3);                         /* ragged count */
     ps5_ki_pmap_qenter(0x100000, ma, 0);
-    ma[5] = descs[40];
+    ma[5] = DESC(40);
     ps5_ki_pmap_qenter(0x100000, ma, 8);                         /* group 1's frames are two different descriptors */
     CHECK(qenter_calls == 0 && model_violations == 0);
     ps5_ki_pmap_qremove(0x100000, 32);
@@ -184,7 +189,7 @@ int main(void)
 
     /* ---- pause_sbt ---- */
     CHECK(ps5_ki_pause_sbt("lklpause", 4294967ll, 0, 0) == 35);
-    CHECK(sleep_calls == 1 && (last_sleep_pri & PS5_PCATCH) && last_sleep_lock == NULL && last_sleep_sbt == 4294967ll && last_sleep_chan != NULL);
+    CHECK(sleep_calls == 1 && (last_sleep_pri & ps5_fw(PS5_FW_PS5_CONST_PCATCH)) && last_sleep_lock == NULL && last_sleep_sbt == 4294967ll && last_sleep_chan != NULL);
     {
         const void *first = last_sleep_chan;
 
@@ -199,14 +204,14 @@ int main(void)
         ps5_host_curthread = exiting;
         ps5_teardown_td = exiting;
         (void)ps5_ki_pause_sbt("x", 1, 0, 0);
-        CHECK(!(last_sleep_pri & PS5_PCATCH));
+        CHECK(!(last_sleep_pri & ps5_fw(PS5_FW_PS5_CONST_PCATCH)));
         ps5_host_curthread = NULL;
         (void)ps5_ki_pause_sbt("x", 1, 0, 0);
-        CHECK(last_sleep_pri & PS5_PCATCH);
+        CHECK(last_sleep_pri & ps5_fw(PS5_FW_PS5_CONST_PCATCH));
         ps5_teardown_td = NULL;
         ps5_host_curthread = exiting;
         (void)ps5_ki_pause_sbt("x", 1, 0, 0);
-        CHECK(last_sleep_pri & PS5_PCATCH);
+        CHECK(last_sleep_pri & ps5_fw(PS5_FW_PS5_CONST_PCATCH));
         ps5_host_curthread = NULL;
     }
 
@@ -232,18 +237,18 @@ int main(void)
         memset(live, 0, sizeof(live));
         next_free = 0;
         desc_limit = 2 * 64 + 8;                                 /* two 1 MiB runs fit (128), the third does not, then 8 single pages */
-        ps5_adapt_survey(PS5_REQ_BLOCK, 256, 64, &sv);
+        ps5_adapt_survey(ps5_fw(PS5_FW_PS5_CONST_REQ_BLOCK), 256, 64, &sv);
         CHECK(sv.chunk_mib == 2 && sv.block16k == 8 && sv.capped == 0);
         CHECK(zero_calls == zeros0);                             /* a survey never zeroes */
         for (n = 0; n < NDESC; n++)
             wired += live[n];
         CHECK(wired == 0);                                       /* all given back */
-        CHECK(last_req == (int)PS5_REQ_BLOCK);
+        CHECK(last_req == (int)ps5_fw(PS5_FW_PS5_CONST_REQ_BLOCK));
         memset(live, 0, sizeof(live));
         next_free = 0;
         desc_limit = NDESC;
-        ps5_adapt_survey(PS5_REQ_SYSTEM, 3, 64, &sv);                /* capped at 3 MiB before any refusal: no single-page phase */
-        CHECK(sv.chunk_mib == 3 && sv.block16k == 0 && sv.capped == 1 && last_req == (int)PS5_REQ_SYSTEM);
+        ps5_adapt_survey(ps5_fw(PS5_FW_PS5_CONST_REQ_SYSTEM), 3, 64, &sv);
+        CHECK(sv.chunk_mib == 3 && sv.block16k == 0 && sv.capped == 1 && last_req == (int)ps5_fw(PS5_FW_PS5_CONST_REQ_SYSTEM));
         desc_limit = NDESC;
     }
     CHECK(model_violations == 0);

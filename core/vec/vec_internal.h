@@ -159,6 +159,9 @@ int vec_int80_trap_try(void *td, struct lkl_ktask *kt, void *tf) VEC_HIDDEN;
 int vec_int80(void *td, struct lkl_ktask *kt, void *tf) VEC_HIDDEN;
 /* The syscall entered through the `int $0x80` stub (needs the ia32_syscall kimport; 0 without it).  vec_syscall.c. */
 int vec_entry_is_int80(const void *tf) VEC_HIDDEN;
+void vec_vdso32_unwind(const void *tf, struct lkl_vec_regs *regs, u64 ip, u32 cs32) VEC_HIDDEN;
+/* For a long-mode trap in an ELF32 task, recover the i386 vDSO context. */
+void vec_vdso32_signal(const struct lkl_ktask *kt, const void *tf, struct lkl_vec_regs *regs) VEC_HIDDEN;
 void vec_note_user_time(void *td, struct lkl_ktask *kt) VEC_HIDDEN;   /* native user ticks -> noted ns for the next entry */
 int vec_user_time_due(void *td, struct lkl_ktask *kt) VEC_HIDDEN;       /* ordinary entry must sample its baseline or charge new ticks */
 

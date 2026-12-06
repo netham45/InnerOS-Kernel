@@ -165,7 +165,7 @@ static uint64_t ps5_time_callout_case(const struct ps5_time_callout_ops *ops,
     /* M_WAITOK|M_ZERO, 72 bytes, outside every lock and critical section.
      * Keep the typed heap owner pinned even after successful drain: a
      * callback already fetched on another CPU may still reach its argument. */
-    owner = ops->allocate(sizeof(*owner), ops->type, 0x102);
+    owner = ops->allocate(sizeof(*owner), ops->type, ps5_iface_value(PS5_FW_PS5_CONST_MALLOC_WAITOK_ZERO));
     if (!iface_check(&checks, owner != NULL, "owned callback allocation failed"))
         return result_from_checks(checks);
     c = (struct callout *)(void *)&owner->timer;
@@ -196,7 +196,7 @@ static uint64_t ps5_time_callout_case(const struct ps5_time_callout_ops *ops,
         fired = ps5_iface_callback_count(&owner->completion);
         if ((fired && !(owner->timer.flags & 2)) || elapsed >= 99000000)
             break;
-        (void)ops->pause("ifcb", 4294967, 0, 0x100);
+        (void)ops->pause("ifcb", 4294967, 0, ps5_iface_value(PS5_FW_PS5_CONST_PAUSE_HARDCLOCK));
     }
     fired = ps5_iface_callback_count(&owner->completion);
     if (!fired || !valid) {
@@ -242,7 +242,7 @@ static int ps5_time_context(void *td, uint64_t text)
     uintptr_t current;
     if (!td || ((uintptr_t)td & 7) || ((uintptr_t)td >> 48) != 0xffff ||
         !text || (text & 0xfff) || (text >> 48) != 0xffff ||
-        text > UINT64_MAX - 0xcc0000u)
+        text > UINT64_MAX - ps5_iface_value(PS5_FW_PS5_CONST_KERNEL_TEXT_BYTES))
         return 0;
     __asm__ volatile("movq %%gs:0, %0" : "=r"(current));
     return current == (uintptr_t)td &&
@@ -308,7 +308,7 @@ static uint64_t ps5_iface_function_time(unsigned index, void *td,
                 (uap[3] + PS5_BINDING_HELPERS_M_TEMP_DATA_OFFSET)
         };
         if (!uap[3] || (uap[3] & 0xfff) || (uap[3] >> 48) != 0xffff ||
-            uap[3] > UINT64_MAX - 0x3c8c000u)
+            uap[3] > UINT64_MAX - ps5_iface_value(PS5_FW_PS5_CONST_KERNEL_IMAGE_BYTES))
             return IFACE_WORD(IFACE_STATUS_FAIL, 1, 1);
         tick = *(const volatile int64_t *)(uintptr_t)
             (uap[3] + PS5_BINDING_SYMBOL_TICK_SBT_DATA_OFFSET);
@@ -322,7 +322,7 @@ static uint64_t ps5_iface_function_time(unsigned index, void *td,
         int64_t interval = 4294967; /* native SBT_1MS */
         int64_t tick;
         if (!uap[3] || (uap[3] & 0xfff) || (uap[3] >> 48) != 0xffff ||
-            uap[3] > UINT64_MAX - 0x3c8c000u)
+            uap[3] > UINT64_MAX - ps5_iface_value(PS5_FW_PS5_CONST_KERNEL_IMAGE_BYTES))
             return IFACE_WORD(IFACE_STATUS_FAIL, 1, 1);
         tick = *(const volatile int64_t *)(uintptr_t)
             (uap[3] + PS5_BINDING_SYMBOL_TICK_SBT_DATA_OFFSET);
@@ -333,7 +333,8 @@ static uint64_t ps5_iface_function_time(unsigned index, void *td,
         return ps5_time_pause_case(&ops,
             (int (*)(const char *, int64_t, int64_t, int))(uintptr_t)
                 (uap[1] + PS5_CASE_KIMPORTS_PAUSE_SBT_TEXT_OFFSET),
-            td, interval, wall == 3 ? 0x100 : 0x800);
+            td, interval, wall == 3 ? ps5_iface_value(PS5_FW_PS5_CONST_PAUSE_HARDCLOCK) :
+                ps5_iface_value(PS5_FW_PS5_CONST_PAUSE_CATCH));
     }
     return wall ? ps5_time_wall_case(&ops, td) : ps5_time_clock_case(&ops, td);
 }

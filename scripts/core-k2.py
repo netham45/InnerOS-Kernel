@@ -350,7 +350,7 @@ class Qualification:
             'k4': ('kmod_init', 'kmod_fork_provenance', 'kmod_mm_revoke', 'kmod_mm_dirty', 'reap_exit'),
             'k5': ('kmod_init', 'k5_setup', 'desktop_guest'),
             'smoke': ('kmod_init', 'kmod_endpoint_probe', 'kmod_threads', 'kmod_fork_provenance', 'reap_exit', 'k5_setup'),
-            'quartet': ('kmod_init', 'quartet_probe', 'cow_stress', 'fork_race', 'fault_loop', 'guard_grow', 'file_map', 'futex_mmap_race', 'shared_dirty_race'),
+            'quartet': ('kmod_init', 'quartet_probe', 'cow_stress', 'fork_race', 'fault_loop', 'guard_grow', 'file_map', 'futex_mmap_race', 'shared_dirty_race', 'quartet_dirty_rehome', 'quartet_shared_rehome'),
         }.get(self.stage.lower(), C_FIXTURES)
         # Per-run directory: concurrent qualification runs (other slots/agents, other stages) must never share the fixture
         # binaries or fixtures.ext4 (one run's rebuild raced another's sync: every SPAWN then failed ENOENT).  Removed at exit.
@@ -362,8 +362,9 @@ class Qualification:
         tools = {'cc': cc, 'mke2fs': formatter}
         if asm_names:
             clang = shutil.which('clang') or shutil.which('clang-18')
-            linker = shutil.which('ld.lld') or shutil.which('ld.lld-18')
-            tools.update(clang=clang, linker=linker)
+            assembler = clang or cc
+            linker = shutil.which('ld.lld') or shutil.which('ld.lld-18') or shutil.which('ld')
+            tools.update(assembler=assembler, linker=linker)
         self.check('fixture-build-tools', all(tools.values()), tools, blocked=True)
         provenance = dict(fixtures={}, toolchain={})
         for name, tool in tools.items():
@@ -379,12 +380,14 @@ class Qualification:
                 output = directory / (name + '-linux')
                 if suffix == '.S':
                     obj = directory / (name + '.o')
-                    self.local('compile-' + name, [clang, '--target=x86_64-unknown-linux-gnu', '-c', str(source), '-o', str(obj)])
+                    asm_flags = ['--target=x86_64-unknown-linux-gnu'] if clang else []
+                    self.local('compile-' + name, [assembler, *asm_flags, '-c', str(source), '-o', str(obj)])
                     self.local('link-' + name, [linker, '-m', 'elf_x86_64', '-static', '--build-id=none', '-e', '_start', '-z', 'noexecstack', str(obj), '-o', str(output)])
                 else:
                     command = [cc, '-std=gnu11', '-O2', '-g', '-static', '-pthread', '-fno-pie', '-no-pie', '-Wall', '-Wextra']
                     if name == 'kmod_threads': command += ['-mavx2']
                     if name == 'desktop_guest': command += ['-I', str(ROOT / 'src/lkl')]
+                    if name == 'wine32_sim': command += ['-fno-stack-protector', '-fcf-protection=none']   # its signal handler runs before libc's FS base is back
                     self.local('build-' + name, [*command, str(source), '-o', str(output)])
                 output.chmod(0o755)
                 shutil.copy2(output, fixture_root / output.name)

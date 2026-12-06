@@ -191,6 +191,7 @@ int main(int argc, char **argv)
     TEST("state_machine", test_state_machine);
     TEST("stream_basic", test_stream_basic);
     TEST("stream_recovery", test_stream_recovery);
+    TEST("xrun_pending", test_xrun_pending);
     TEST("hold_states", test_hold_states);
     TEST("flow_exact", test_flow_exact);
     TEST("pacing", test_pacing);
@@ -199,6 +200,7 @@ int main(int argc, char **argv)
     TEST("lost", test_lost);
     TEST("reconnect", test_reconnect);
     TEST("hang", test_hang);
+    TEST("no_progress", test_no_progress);
     TEST("garbage", test_garbage);
     TEST("notifications", test_notifications);
     TEST("server_variants", test_server_variants);

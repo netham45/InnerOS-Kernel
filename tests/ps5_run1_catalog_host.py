@@ -15,7 +15,7 @@ import ps5_run1_catalog as run1  # noqa: E402
 import loader_blob  # noqa: E402
 
 RULES = json.loads((ROOT / 'ps5/iface/run1-exclusions.json').read_text())
-WORK = ROOT / 'build/ps5loader-tests'
+WORK = ROOT / 'build/fw-cutover-iface-host'
 
 
 class Run1Catalog(unittest.TestCase):
@@ -126,6 +126,15 @@ class Run1Catalog(unittest.TestCase):
         blob = builder.build(out, catalog, 64 * 1024 * 1024)
         self.assertEqual(loader_blob.validate(blob.read_bytes())[0], 0)
         build = json.loads((out / 'build.json').read_text())
+        marker, table_offset, capacity = builder.FW_DESCRIPTOR.unpack_from(
+            blob.read_bytes(), 208)
+        self.assertEqual(marker, b'PS5FWS1\0')
+        self.assertEqual((table_offset, capacity),
+                         (build['fw_table_offset'], build['fw_table_capacity']))
+        self.assertEqual(table_offset % 4096, 0)
+        self.assertGreater(capacity, 0)
+        self.assertFalse(any(name.startswith(('-DPS5_BINDING_', '-DPS5_IFACE_RETVAL0_OFFSET='))
+                             for name in build['compile_definitions']))
         self.assertEqual(build['run_excluded_case_count'], len(self.excluded))
         generated = (out / 'ps5_iface_families.generated.h').read_text()
         dispatched = {token for line in generated.splitlines() if line.startswith('    if (index ==')
@@ -142,12 +151,21 @@ class Run1Catalog(unittest.TestCase):
         for case in kept:
             self.assertIn(case['binding']['macro'] + '_INDEX', dispatched, case['inventory_id'])
         # the same real module object answers the trivial FINI op (loader patch 60) and nothing else on op 3
+        import os
         import subprocess
+        golden = WORK / 'golden.bin'
+        subprocess.run([sys.executable, str(ROOT / 'tools/ps5-fw-table-gen.py'),
+                        '--golden-table', str(golden)],
+                       check=True, capture_output=True, text=True)
         binary = WORK / 'iface_fini_host'
-        subprocess.run(['cc', '-std=c11', '-Wall', '-Werror', '-o', str(binary), str(ROOT / 'tests/ps5_iface_fini_host.c'),
-                        str(out / 'iface-module.o')], check=True, capture_output=True, text=True)
-        done = subprocess.run([str(binary)], capture_output=True, text=True)
-        self.assertEqual((done.returncode, done.stdout.strip()), (0, 'iface-fini-host: PASS'))
+        subprocess.run(['cc', '-std=c11', '-Wall', '-Werror', '-o', str(binary),
+                        str(ROOT / 'tests/ps5_iface_fini_host.c'),
+                        str(out / 'iface-module.o')],
+                       check=True, capture_output=True, text=True)
+        done = subprocess.run([str(binary)], capture_output=True, text=True,
+                              env={**os.environ, 'PS5_FW_GOLDEN_TABLE': str(golden)})
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, 'iface-fini-host: PASS'),
+                         done.stderr)
 
 
 class WideningBatches(unittest.TestCase):
