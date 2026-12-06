@@ -32,29 +32,8 @@ runs:
         if [[ -n "$LOADER_TOKEN" ]]; then
           echo 'authenticated=true' >> "$GITHUB_OUTPUT"
         fi
-    - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-      id: archives
-      with:
-        path: |
-          .cache/ci-sources/loader-*.git.tar.gz
-          .cache/ci-sources/ps5-payload-sdk-*.zip
-        key: kernel-loader-src-v2-${{ steps.pin.outputs.repository }}-${{ steps.pin.outputs.commit }}-${{ hashFiles('.github/git-sources.lock', 'ps5/sdk.lock.json') }}
-    - name: Restore the locked public loader source
-      id: mirror
-      env:
-        LOADER_REPO: ${{ steps.pin.outputs.repository }}
-        LOADER_COMMIT: ${{ steps.pin.outputs.commit }}
-      shell: bash
-      run: |
-        if tools/checkout-mirrored-source.sh "https://github.com/$LOADER_REPO@$LOADER_COMMIT" loader-source; then
-          echo 'restored=true' >> "$GITHUB_OUTPUT"
-        else
-          status=$?
-          [[ "$status" == 44 ]] || exit "$status"
-          echo 'No public mirror snapshot for this loader pin; using the pinned checkout'
-        fi
     - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      if: steps.mirror.outputs.restored != 'true' && steps.pin.outputs.authenticated == 'true'
+      if: steps.pin.outputs.authenticated == 'true'
       with:
         repository: ${{ steps.pin.outputs.repository }}
         ref: ${{ steps.pin.outputs.commit }}
@@ -62,7 +41,7 @@ runs:
         path: loader-source
         persist-credentials: false
     - name: Fetch the pinned public module-loader source anonymously
-      if: steps.mirror.outputs.restored != 'true' && steps.pin.outputs.authenticated != 'true'
+      if: steps.pin.outputs.authenticated != 'true'
       env:
         LOADER_REPO: ${{ steps.pin.outputs.repository }}
         LOADER_COMMIT: ${{ steps.pin.outputs.commit }}
@@ -81,12 +60,3 @@ runs:
         [[ "$(ld.lld-18 --version)" == 'Ubuntu LLD 18.1.3 '* ]]
         LKLFB_PS5_BUILD_ENV=1 ps5/install-sdk.sh
         test "$(.sdk/bin/prospero-clang -dumpversion)" = 18.1.3
-        test "$(clang-18 -dumpversion)" = 18.1.3
-        test "$(llvm-config-18 --version)" = 18.1.3
-    - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-      if: steps.archives.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-      with:
-        path: |
-          .cache/ci-sources/loader-*.git.tar.gz
-          .cache/ci-sources/ps5-payload-sdk-*.zip
-        key: ${{ steps.archives.outputs.cache-primary-key }}

@@ -119,7 +119,7 @@ def main():
             sys.argv.extend([flag, str(value)])
     default('--output', ROOT / 'artifacts/core-segemu-wine.jsonl')
     default('--ram-mib', 2048)
-    default('--cmdline', k5.KERNEL_CMDLINE + (' lkl_wine_patch=1' if WINE_PATCH else ''))
+    default('--cmdline', k5.KERNEL_CMDLINE + ('' if WINE_PATCH else ' lkl_wine_patch=0'))
     q = WineGate('segemu-wine')
     q.planned = ['segemu-wine-root-grown', 'segemu-wine-prefix-created', 'segemu-wine-32bit-runs'] + \
         (['segemu-wine-patched-sites', 'segemu-wine-syscalls-not-emulated'] if WINE_PATCH else ['segemu-wine-syscalls-emulated'])

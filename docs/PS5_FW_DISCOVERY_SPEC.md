@@ -276,32 +276,41 @@ is null unless this run fsynced `last-snapshot.json`, whose `runs` are
 actually names the mapped extent, **not** the preload_metadata image end.
 `pid` and `written_unix` are JSON integers.
 
-The launcher must match live firmware, SoC and (when both available) build
-before trusting this record. With a valid image_end it bounds the kernel
-dump to that image, never to mapped_end. If image_end is null, it may use
-the page-table-derived first unmapped page **after the text**, bounded by
-128 MiB, while documenting the uncertain data extent. With no usable
-record it dumps only text up to its first unmapped page (also bounded by
-128 MiB) and writes `kernel/error.json` saying to run discover first.
+The launcher exports `core/fw/*` as individual archive files and, by
+default, a live raw text-base-relative image at `kernel/kernel.bin`. Its
+`kernel/layout.json` records `schema`, `firmware`, `soc_id`, `text_base`,
+`data_base`, `allproc`, `ksize`, `module_info` (the preload record VA),
+`bytes_written`, `complete`, and `method: "preload-modinfo"`. The launcher
+finds the preload module-info record by bounded page scanning, then dumps
+`ksize` bytes from `text_base`; failures and short reads also produce
+`kernel/error.json`. `kernel/README.txt` names the importer.
 
 After downloading diagnostics, run:
 
 ```
-tools/ps5-fw-import-diag.py inneros-diagnostics.tar.gz [--name NEW_FW] [--write-corpus]
+tools/ps5-fw-import-diag.py inneros-diagnostics.tar.gz [--name NEW_FW] [--text-end BYTES] [--write-corpus]
 ```
 
-The tool validates `kernel/kernel.elf` against `kernel/layout.json`, saves
-the raw text-base-relative image in `~/ps5_kernel/`, preserves every
-`core/fw/` regular member alongside it, creates a `.bin.pages` bitmap
-when the ELF has missing pages, and runs `tools/ps5-fwscan` with the same
-bitmap. It prints the candidate corpus entry (only `--write-corpus` appends
-it to `ps5/fw/corpus.json`), a per-family resolved/unresolved/conflict
-summary, every unresolved offline ID with its console report, and a
-console/offline per-ID diff. The saved worksheet lists every unresolved or
-conflicting ID's full recipe and golden 10.60 value. The author tool has
-no nearest-match mode; use its `sig`, `diff`, `callers` and `datarefs`
-commands manually. An archive with `kernel/error.json` means the image is
-invalid/incomplete and is rejected, rather than silently scanned.
+The importer accepts complete `kernel/kernel.bin` dumps and older
+`kernel/kernel.elf`/segment layouts. It validates the raw dump's size,
+then independently verifies `text_base` from the unique `hammer_time`
+preload_metadata store in text: the metadata pointer minus the dump size
+must equal `kernel/layout.json`'s `text_base`. The offline image cannot
+reveal the NX transition. A firmware-specific corpus entry supplies
+`text_end` when available; otherwise a `core/fw/last-layout.json` can
+supply it only when the archive layout also includes a matching build.
+For new firmwares without that build identity, specify `--text-end`
+explicitly. `--text-end` overrides the inferred value.
+
+The tool saves the raw image in `~/ps5_kernel/`, preserves every `core/fw/`
+regular member beside it, and runs `tools/ps5-fwscan`. Older sparse ELF
+dumps additionally produce a `.bin.pages` bitmap for unavailable pages.
+It prints the candidate corpus entry (only `--write-corpus` appends it
+to `ps5/fw/corpus.json`), a per-family resolution summary, unresolved
+offline IDs, and the console/offline diff. The worksheet lists unresolved
+or conflicting IDs with recipes and golden values. Use the author tool's
+`sig`, `diff`, `callers`, and `datarefs` commands manually. A new-style
+archive with `kernel/error.json` is rejected as incomplete, not scanned.
 
 ## 9. Core consumption (P2 cutover)
 

@@ -70,7 +70,7 @@ int  lkl_dev_net_add_nat(const lkl_u8 *guest_ipv4, int *id_out);
 #define LKL_GPU_F_SCANOUT_CRC      0x2u   /* with a scanout: crc64 every presented frame (lkl_gpu_stats.sc_crc; tests; costs a pass over the frame) */
 #define LKL_GPU_F_VIRGL            0x4u   /* explicitly enable host vrend GL; no virgl capset probing/advertising when unset */
 #define LKL_GPU_MAX_CONTEXTS       64u    /* upper bound of cfg.max_contexts; one vtest connection per live GL/Vulkan context */
-#define LKL_GPU_DEFAULT_CONTEXTS   32u    /* a complete graphical login plus concurrently running clients */
+#define LKL_GPU_DEFAULT_CONTEXTS   40u    /* desktop + full guest shader replay burst; leave space for vtest anchors and draining peers */
 #define LKL_GPU_DEFAULT_REGION     (1ull << 30)      /* = the window's default wired-byte budget; BOOT raises the window's budget to an explicit cfg.region_bytes (lkl_win_budget_raise, at most 8 GiB) */
 #define LKL_GPU_DEFAULT_IO_MS      10000u
 /* Where the Linux-visible host-visible blob region (virtio shared memory region id 1) lives: a window outside LKL RAM and outside the FreeBSD kernel address

@@ -1080,6 +1080,7 @@ res_forget_imports(struct gpu_dev *g, struct gpu_ctx *c)
 
 /* Release everything a context holds (not its table entry): doorbells, socket, rings.  Pending fences complete with ERR_UNSPEC unless the device is stopping. */
 static void job_err(struct gpu_dev *g, struct gpu_job *j, u32 type);
+static void vs_pending_set(struct gpu_dev *g, struct gpu_ctx *c);
 static void vs_pending_clear(struct gpu_dev *g, struct gpu_ctx *c);
 static void ctx_replay_deferred(struct gpu_dev *g, struct gpu_ctx *c);
 static int lifetime_job(const struct gpu_job *j);
@@ -1130,6 +1131,21 @@ ctx_release(struct gpu_dev *g, struct gpu_ctx *c)
             job_put(g, j);
         else
             job_err(g, j, VGPU_RESP_ERR_UNSPEC);
+    }
+    if (c->blob.job != NULL) {
+        struct gpu_job *j = c->blob.job;
+
+        gpu_res_put(g, c->blob.res);
+        c->blob.job = NULL;
+        g->pending_blobs--;
+        if (__atomic_load_n(&g->stopping, __ATOMIC_ACQUIRE))
+            job_put(g, j);
+        else
+            job_err(g, j, VGPU_RESP_ERR_UNSPEC);
+    }
+    if (c->pending_wait_ring != 0) {
+        c->pending_wait_ring = 0;
+        g->pending_sync_waits--;
     }
     c->rewait_rings = 0;
     if (c->dq_head != NULL) {                   /* jobs that waited for it: handled again, they find a lost context and fail like any other job of one */
@@ -1234,33 +1250,54 @@ ctx_free(struct gpu_dev *g, struct gpu_ctx *c)
     c->state = GC_FREE;
 }
 
-/* Issue the next SYNC_WAIT of a ring that has pending fences and none outstanding.  A transaction: the caller paused the socket watch.  0 or a FreeBSD errno. */
+/* Receive the fd, then arm the fence. Neither event alone proves the
+ * other happened, and unrelated contexts can use the worker in between. */
 static int
-ring_wait(struct gpu_dev *g, struct gpu_ctx *c, u32 ring)
+ring_wait_progress(struct gpu_dev *g, struct gpu_ctx *c)
 {
+    u32 ring = c->pending_wait_ring - 1u;
     struct gpu_ring *r = &c->rings[ring];
-    int fd = -1, e;
+    int fd, e = vt_sync_wait_step(g, &c->c, &fd);
     u32 gen;
-    u64 target;
 
-    if (r->bell_fd >= 0 || r->head == NULL)
-        return 0;
-    /* The wait is for the OLDEST pending fence: every fence completes as soon as its own sync point is reached, never together with (= after) later work, which
-     * a guest that signals a CPU-side dependency of that later work after it saw the earlier fence would deadlock on.  Fences that are already signalled give
-     * an immediately readable doorbell, so a backlog drains in a short chain of round trips. */
-    target = r->head->seq;
-    e = vt_sync_wait(g, &c->c, r->sync_id, target, &fd);
     if (e != 0)
         return e;
     gen = gpu_next_gen(g);
     r->bell_fd = fd;
-    r->bell_seq = target;
     r->bell_gen = gen;
     e = kq_add(g, fd, GPU_CK_MAKE(GPU_CK_BELL, ctx_slot(g, c), ring, gen));
     if (e != 0)
         return e;
     GST_ADD(g, waits_armed, 1);
+    c->pending_wait_ring = 0;
+    g->pending_sync_waits--;
+    vs_pending_clear(g, c);
     return 0;
+}
+
+/* Wait for the oldest fence, not the newest: later work can depend on
+ * the guest waking up for the first fence. The caller owns the watch. */
+static int
+ring_wait(struct gpu_dev *g, struct gpu_ctx *c, u32 ring)
+{
+    struct gpu_ring *r = &c->rings[ring];
+    int e;
+
+    if (r->bell_fd >= 0 || r->head == NULL)
+        return 0;
+    if (vt_fixed_active(&c->c)) {
+        c->rewait_rings |= 1ull << ring;
+        return 0;
+    }
+    r->bell_seq = r->head->seq;
+    e = vt_sync_wait_start(g, &c->c, r->sync_id, r->bell_seq);
+    if (e != 0)
+        return e;
+    c->pending_wait_ring = ring + 1u;
+    g->pending_sync_waits++;
+    vs_pending_set(g, c);
+    e = ring_wait_progress(g, c);
+    return e == GB_EAGAIN ? 0 : e;
 }
 
 /* ---- capset cache ------------------------------------------------------------------------------------------------------------------------------ */
@@ -1704,12 +1741,15 @@ static int virgl_status_apply(struct gpu_dev *g, struct gpu_ctx *c, u32 status);
 /* Register the single worker-owned continuation and its absolute deadline. */
 static int ctx_settle_status(struct gpu_dev *g, struct vt_conn *vc);
 static void vs_status_fail(struct gpu_dev *g, struct gpu_ctx *c, const char *phase, int err);
+static void blob_status_step(struct gpu_dev *g, struct gpu_ctx *c);
 static void
 vs_pending_set(struct gpu_dev *g, struct gpu_ctx *c)
 {
+    const u64 check = vt_fixed_next_check(g, &c->c);
+
     __atomic_add_fetch(&g->vs_pending, 1, __ATOMIC_ACQ_REL);
-    if (g->vs_deadline_ms == 0 || c->c.fixed.deadline_ms < g->vs_deadline_ms)
-        g->vs_deadline_ms = c->c.fixed.deadline_ms;
+    if (g->vs_deadline_ms == 0 || check < g->vs_deadline_ms)
+        g->vs_deadline_ms = check;
     c->c.settle = ctx_settle_status;
 }
 
@@ -1899,27 +1939,23 @@ submit_finish_inner(struct gpu_dev *g, struct gpu_ctx *c, int e)
 static void
 ctx_reply_resumed(struct gpu_dev *g, struct gpu_ctx *c)
 {
-    if (c->state == GC_LIVE && c->rewait_rings != 0) {   /* doorbells that fired while the status was pending: their next SYNC_WAIT goes out now */
-        u64 m = c->rewait_rings;
-        u32 ri;
+    while (c->state == GC_LIVE && c->rewait_rings != 0 && !vt_fixed_active(&c->c)) {
+        u32 ring = (u32)__builtin_ctzll(c->rewait_rings);
+        int e;
 
-        c->rewait_rings = 0;
-        for (ri = 0; ri < c->max_rings && ri < 64u && c->state == GC_LIVE; ri++)
-            if ((m >> ri & 1u) != 0 && c->rings[ri].head != NULL && c->rings[ri].bell_fd < 0) {
-                int we;
-
-                watch_pause(g, c);
-                we = ring_wait(g, c, ri);
-                if (we == 0)
-                    we = watch_arm(g, c);
-                if (we != 0) {
-                    if (we != GB_ECANCELED)
-                        GPU_IO_ERR(g);
-                    ctx_lose(g, c);
-                }
-            }
+        c->rewait_rings &= c->rewait_rings - 1u;
+        watch_pause(g, c);
+        e = ring_wait(g, c, ring);
+        if (e == 0)
+            e = watch_arm(g, c);
+        if (e != 0) {
+            if (e != GB_ECANCELED)
+                GPU_IO_ERR(g);
+            ctx_lose(g, c);
+        }
     }
-    ctx_replay_deferred(g, c);                      /* the jobs that waited for this status go first, in order */
+    if (!vt_fixed_active(&c->c))
+        ctx_replay_deferred(g, c);
 }
 
 static void
@@ -1933,6 +1969,8 @@ submit_finish(struct gpu_dev *g, struct gpu_ctx *c, int e)
     ctx_reply_resumed(g, c);
 }
 
+static void submit_dispatch(struct gpu_dev *g, struct gpu_ctx *c);
+
 /* Resume the fixed wire transaction, then release its guest continuation.
  * A legacy synchronous operation on this same socket can drain it in place. */
 static int
@@ -1945,6 +1983,25 @@ vs_status_step(struct gpu_dev *g, struct gpu_ctx *c, int block)
         if (!vt_fixed_active(&c->c))
             return 0;
         watch_pause(g, c);
+        if (c->c.fixed.tx[1] == VT_CMD_SYNC_CREATE) {
+            struct gpu_ring *r = &c->rings[c->vs.ring];
+
+            e = vt_sync_create_step(g, &c->c, &r->sync_id);
+            if (e == GB_EAGAIN) {
+                e = watch_arm(g, c);
+                if (e != 0)
+                    vs_status_fail(g, c, "fence/create-watch", e);
+                return e;
+            }
+            if (e != 0) {
+                vs_status_fail(g, c, "fence/create-reply", e);
+                return e;
+            }
+            vs_pending_clear(g, c);
+            c->vs.sync_id = r->sync_id;
+            submit_dispatch(g, c);
+            return c->state == GC_LIVE ? 0 : GB_ECONNRESET;
+        }
         e = vt_fixed_step(g, &c->c, block, &status);
         if (e != 0) {
             if (e == GB_EAGAIN)
@@ -2038,6 +2095,32 @@ job_resource(const struct gpu_job *j)
         return 0;
     }
     return jr(j, off, &id, sizeof(id)) == sizeof(id) ? id : 0;
+}
+
+/* MAP and other resource-local work can arrive without a context ID before
+ * the full blob reply. UNREF also writes to the owner and its importers. */
+static struct gpu_ctx *
+fixed_resource_dependency(struct gpu_dev *g, const struct gpu_job *j)
+{
+    u32 rid = job_resource(j);
+    struct gpu_res *r;
+
+    if (rid == 0)
+        return NULL;
+    r = j->hdr.type == VGPU_CMD_RESOURCE_UNREF ? res_find(g, rid) : NULL;
+    if (g->pending_blobs == 0 && (r == NULL || r->kind != GRK_BLOB))
+        return NULL;
+    for (u32 i = 0; i < GPU_CTX_TABLE; i++) {
+        struct gpu_ctx *q = &g->ctx[i];
+
+        if ((q->blob.job != NULL && q->blob.job->order < j->order &&
+             q->blob.res->id == rid) ||
+            ((q->blob.job != NULL || q->pending_wait_ring != 0) &&
+             r != NULL && r->kind == GRK_BLOB &&
+             ((r->ctx_slot == i && r->ctx_gen == q->gen) || res_has_import(r, i))))
+            return q;
+    }
+    return NULL;
 }
 
 /* A lifetime change must follow earlier uses of that resource, including an
@@ -2145,6 +2228,11 @@ ctx_settle_status(struct gpu_dev *g, struct vt_conn *vc)
 {
     struct gpu_ctx *c = (struct gpu_ctx *)((char *)vc - __builtin_offsetof(struct gpu_ctx, c));
 
+    /* Resource and context dependencies are parked by the reactor.
+     * Do not drain a potentially slow reply on the main worker. */
+    if (c->blob.job != NULL || c->pending_wait_ring != 0 || c->c.fixed.tx[1] == VT_CMD_SYNC_CREATE)
+        return GB_EPROTO;
+
     GPU_AS_NOTE(g, drained);
     return vs_status_step(g, c, 1);
 }
@@ -2162,9 +2250,11 @@ vs_status_fail(struct gpu_dev *g, struct gpu_ctx *c, const char *phase, int err)
     watch_pause(g, c);
     if (err == GB_ETIMEDOUT)
         GST_ADD(g, io_timeouts, 1);
-    else if (err != GB_ECANCELED && c->attach_job != NULL)
+    else if (err != GB_ECANCELED && (c->attach_job != NULL || c->blob.job != NULL || c->pending_wait_ring != 0))
         GPU_IO_ERR(g);
-    if (c->attach_job != NULL)
+    if (c->blob.job != NULL)
+        GST_ADD(g, blob_errors, 1);
+    if (c->attach_job != NULL || c->blob.job != NULL || c->pending_wait_ring != 0)
         ctx_lose(g, c);
     else
         submit_finish(g, c, err);
@@ -2323,14 +2413,10 @@ do_submit(struct gpu_dev *g, struct gpu_job *j)
                 vs->nfence++;
         fenced = vs->nfence != 0;
     }
-    if (!fenced && c->capset_id != GPU_CAPSET_ID)
-        watch_pause(g, c);                           /* staging PUSH/PULL replies share the context socket */
-    if (fenced) {
-        watch_pause(g, c);                          /* SYNC_CREATE / SYNC_WAIT are transactions with replies */
-        if (r->sync_id == 0)
-            e = vt_sync_create(g, &c->c, &r->sync_id);
+    if (fenced || c->capset_id != GPU_CAPSET_ID)
+        watch_pause(g, c);
+    if (fenced)
         seq = r->seq_sub + vs->nfence;
-    }
     vs->job = j;
     vs->seg = seg;
     vs->nseg = nseg;
@@ -2341,22 +2427,38 @@ do_submit(struct gpu_dev *g, struct gpu_job *j)
     vs->sync_id = fenced ? r->sync_id : 0;
     vs->sync_value = seq;
     vs->started_ms = gpu_now_ms();
-    if (e == 0) {
-        if (c->capset_id == GPU_CAPSET_ID) {
-            e = vt_submit(g, &c->c, ring, seg, nseg, cmd.size, vs->sync_id, seq);
-        } else {
-            e = virgl_submit_run(g, c);
-            if (e == GPU_VIRGL_SUBMIT_PENDING) {
-                /* The reactor owns the ordered query through its complete reply. */
-                GPU_AS_NOTE(g, started);
+    if (fenced && r->sync_id == 0) {
+        e = vt_sync_create_start(g, &c->c);
+        if (e != 0) {
+            submit_finish(g, c, e);
+            return;
+        }
+        vs_pending_set(g, c);
+        (void)vs_status_step(g, c, 0);
+        return;
+    }
+    submit_dispatch(g, c);
+}
+
+static void
+submit_dispatch(struct gpu_dev *g, struct gpu_ctx *c)
+{
+    struct gpu_vsub *vs = &c->vs;
+    int e;
+
+    if (c->capset_id == GPU_CAPSET_ID) {
+        e = vt_submit(g, &c->c, vs->ring, vs->seg, vs->nseg, vs->cmd_bytes, vs->sync_id, vs->sync_value);
+    } else {
+        e = virgl_submit_run(g, c);
+        if (e == GPU_VIRGL_SUBMIT_PENDING) {
+            GPU_AS_NOTE(g, started);
 #if LKL_TARGET_GPU_PIPE
-                vs->pp_sent = gpu_now_ns();
+            vs->pp_sent = gpu_now_ns();
 #endif
-                e = watch_arm(g, c);
-                if (e != 0)
-                    vs_status_fail(g, c, "event/fixed-watch", e);
-                return;
-            }
+            e = watch_arm(g, c);
+            if (e != 0)
+                vs_status_fail(g, c, "event/fixed-watch", e);
+            return;
         }
     }
     submit_finish(g, c, e);
@@ -2382,10 +2484,14 @@ vs_deadline_scan(struct gpu_dev *g)
 
         if (c->state != GC_LIVE || c->retire.job != NULL || !vt_fixed_active(&c->c))
             continue;
-        deadline = c->c.fixed.deadline_ms;
-        if (now >= deadline)
+        /* A trace checkpoint only wakes the reactor to emit diagnostics.
+         * It is not the wire deadline, even if this worker woke late. */
+        if (now >= c->c.fixed.deadline_ms) {
             vs_status_fail(g, c, "event/fixed-timeout", GB_ETIMEDOUT);
-        else if (g->vs_deadline_ms == 0 || deadline < g->vs_deadline_ms)
+            continue;
+        }
+        deadline = vt_fixed_next_check(g, &c->c);
+        if (g->vs_deadline_ms == 0 || deadline < g->vs_deadline_ms)
             g->vs_deadline_ms = deadline;
     }
 }
@@ -2522,13 +2628,8 @@ do_blob_create(struct gpu_dev *g, struct gpu_job *j)
 {
     struct vgpu_res_create_blob cmd;
     struct gpu_ctx *c;
-    struct gpu_res *r = NULL;
-    void *td = dev_curthread(), *fp = NULL;
-    lkl_u64 osize = 0;
-    lkl_u32 oflags = 0;
-    u32 srv = 0, peer_errno = 0, virgl_id;
-    u64 pool = 0, pool_off = 0;
-    int e, fd = -1, report;
+    u32 virgl_id;
+    int e, report;
 
     LKL_FT_SPAN("gpu.blob_wait", j->ft_enq, lkl_ft_tsc());     /* the guest's synchronous CREATE_BLOB wait (10 s in virtgpu_vq.c) includes this queue time */
     if (jr(j, 0, &cmd, sizeof(cmd)) < sizeof(cmd)) {
@@ -2576,86 +2677,109 @@ do_blob_create(struct gpu_dev *g, struct gpu_job *j)
         job_err(g, j, VGPU_RESP_ERR_INVALID_RESOURCE_ID);
         return;
     }
-    if (g->res_nfree == 0) {
+    c->blob.res = gpu_res_get(g);
+    if (c->blob.res == NULL) {
         GST_ADD(g, blob_errors, 1);
         job_err(g, j, VGPU_RESP_ERR_OUT_OF_MEMORY);
         return;
     }
+    c->blob.job = j;
+    c->blob.res->id = cmd.resource_id;
+    c->blob.res->size = cmd.size;
+    c->blob.res->flags = cmd.blob_flags;
+    c->blob.report = report;
+    g->pending_blobs++;
     watch_pause(g, c);
-    e = vt_blob_create(g, &c->c, cmd.blob_flags, cmd.size, cmd.blob_id,
-                       virgl_id, &srv, &fd, &peer_errno, c->can_dmem, &pool, &pool_off);
+    e = vt_blob_start(g, &c->c, cmd.blob_flags, cmd.size, cmd.blob_id, virgl_id);
     if (e != 0) {
-        if (e != GB_ECANCELED)
-            GPU_IO_ERR(g);
-        GST_ADD(g, blob_errors, 1);
-        GPU_BLOB_LOG("ps5: gpu blob wire error ctx=%u res=%u v=%u size=%llx fl=%x err=%d: ctx lost\n", j->hdr.ctx_id, cmd.resource_id, virgl_id,
-                    (unsigned long long)cmd.size, cmd.blob_flags, e);
-        ctx_lose(g, c);
-        job_err(g, j, VGPU_RESP_ERR_UNSPEC);
+        vs_status_fail(g, c, "blob/start", e);
         return;
     }
-    if (peer_errno != 0) {
+    vs_pending_set(g, c);
+    blob_status_step(g, c);
+}
+
+static void
+blob_status_step(struct gpu_dev *g, struct gpu_ctx *c)
+{
+    struct gpu_job *j = c->blob.job;
+    struct gpu_res *r = c->blob.res;
+    struct vt_blob_reply reply;
+    int e;
+
+    watch_pause(g, c);
+    e = vt_blob_step(g, &c->c, c->can_dmem, &reply);
+    if (e != 0) {
+        if (e == GB_EAGAIN)
+            e = watch_arm(g, c);
+        if (e != 0)
+            vs_status_fail(g, c, "blob/reply", e);
+        return;
+    }
+    vs_pending_clear(g, c);
+    c->blob.job = NULL;
+    g->pending_blobs--;
+    if (reply.peer_errno != 0) {
         GST_ADD(g, blob_errors, 1);
-        GPU_BLOB_LOG("ps5: gpu blob refused by server ctx=%u res=%u v=%u size=%llx fl=%x mem=%u id=%llx errno=%u\n", j->hdr.ctx_id, cmd.resource_id,
-                    virgl_id, (unsigned long long)cmd.size, cmd.blob_flags, cmd.blob_mem, (unsigned long long)cmd.blob_id, peer_errno);
+        GPU_BLOB_LOG("ps5: gpu blob refused by server ctx=%u res=%u size=%llx flags=%x errno=%u\n",
+                     c->id, r->id, (unsigned long long)r->size, r->flags, reply.peer_errno);
+        gpu_res_put(g, r);
         if (watch_arm(g, c) != 0)
             ctx_lose(g, c);
-        job_err(g, j, peer_errno == (u32)GB_ENOMEM ?
-                VGPU_RESP_ERR_OUT_OF_MEMORY : VGPU_RESP_ERR_INVALID_PARAMETER);
+        job_err(g, j, reply.peer_errno == GB_ENOMEM ? VGPU_RESP_ERR_OUT_OF_MEMORY : VGPU_RESP_ERR_INVALID_PARAMETER);
+        ctx_reply_resumed(g, c);
         return;
     }
-    /* the descriptor must be a FreeBSD shared-memory object at least `size` bytes large (anything else cannot be projected into the guest); a pool slice (kind 1) has none: the pool table validates it at MAP */
-    if (pool != 0) {
-        e = 0;
-    } else {
-        e = DK(fget)(td, fd, NULL, &fp);
+    if (reply.pool == 0) {
+        void *td = dev_curthread(), *fp;
+        lkl_u64 osize;
+        lkl_u32 oflags;
+
+        e = DK(fget)(td, reply.fd, NULL, &fp);
         if (e == 0) {
             e = DK(shm_file_info)(fp, &osize, &oflags);
             (void)DK(fdrop)(fp, td);
-            if (e == 0 && osize < cmd.size)
+            if (e == 0 && osize < r->size)
                 e = GB_EINVAL;
         }
+        if (e != 0) {
+            GST_ADD(g, blob_errors, 1);
+            vt_fd_close(g, reply.fd);
+            gpu_res_put(g, r);
+            if (vt_res_unref(g, &c->c, reply.res_id) != 0 || watch_arm(g, c) != 0)
+                ctx_lose(g, c);
+            job_err(g, j, VGPU_RESP_ERR_UNSPEC);
+            ctx_reply_resumed(g, c);
+            return;
+        }
     }
-    if (e != 0) {
-        GST_ADD(g, blob_errors, 1);
-        vt_fd_close(g, fd);
-        if (vt_res_unref(g, &c->c, srv) != 0)
-            ctx_lose(g, c);
-        else if (watch_arm(g, c) != 0)
-            ctx_lose(g, c);
-        job_err(g, j, VGPU_RESP_ERR_UNSPEC);
-        return;
-    }
-    r = gpu_res_get(g);                             /* a free entry existed above and nothing else takes entries meanwhile (worker only) */
     r->state = GR_CREATED;
-    r->id = cmd.resource_id;
-    gpu_res_publish(g, r);
-    r->srv_id = srv;
-    r->flags = cmd.blob_flags;
+    r->srv_id = reply.res_id;
     r->ctx_slot = ctx_slot(g, c);
     r->ctx_gen = c->gen;
-    r->virgl_blob = virgl_id != 0;
+    r->virgl_blob = c->capset_id != GPU_CAPSET_ID;
     r->attached = 1;
-    r->size = cmd.size;
-    r->fd = fd;
-    r->pool = pool;
-    r->pool_off = pool_off;
-    if (fd >= 0)
-        gx_publish((u32)(r - g->res), r->id, fd);       /* a pool slice has no descriptor: the S2 export finds nothing (ENOENT) */
+    r->fd = reply.fd;
+    r->pool = reply.pool;
+    r->pool_off = reply.pool_off;
+    gpu_res_publish(g, r);
+    if (r->fd >= 0)
+        gx_publish((u32)(r - g->res), r->id, r->fd);
     GST_ADD(g, blobs_created, 1);
     GST_ADD(g, blobs_live, 1);
-    GST_ADD(g, blob_bytes_live, cmd.size);
+    GST_ADD(g, blob_bytes_live, r->size);
     HV_ADD(g, r);
     if (watch_arm(g, c) != 0) {
         ctx_lose(g, c);                             /* the blob itself stays: it is valid but stale */
     }
-    if (report) {
-        u32 ids[2] = { srv, 0 };
+    if (c->blob.report) {
+        u32 ids[2] = { reply.res_id, 0 };
 
         job_reply(g, j, VGPU_RESP_OK_NODATA, ids, sizeof(ids));
     } else {
         job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
     }
+    ctx_reply_resumed(g, c);
 }
 
 static void
@@ -3086,6 +3210,16 @@ recheck:
         return;
     if (vt_fixed_active(&g->virgl_anchor) && retire_anchor_busy(g, j))
         return;
+    if (g->pending_blobs != 0 || g->pending_sync_waits != 0) {
+        struct gpu_ctx *q = fixed_resource_dependency(g, j);
+
+        if (q != NULL) {
+            if (j->hdr.type == VGPU_CMD_RESOURCE_FLUSH)
+                sc_flush_enter_tl0(g, j);
+            ctx_park_job(g, q, j);
+            return;
+        }
+    }
     if (g->parked_lifetimes != 0) {
         struct gpu_ctx *q = parked_lifetime_dependency(g, j);
 
@@ -3328,7 +3462,25 @@ handle_event(struct gpu_dev *g, const struct gpu_evt *ev)
                 vs_status_fail(g, c, "event/fixed-EOF", GB_ECONNRESET);
                 return;
             }
-            (void)vs_status_step(g, c, 0);
+            if (c->blob.job != NULL)
+                blob_status_step(g, c);
+            else if (c->pending_wait_ring != 0) {
+                int e = ring_wait_progress(g, c);
+
+                if (e == GB_EAGAIN) {
+                    e = watch_arm(g, c);
+                    if (e != 0)
+                        vs_status_fail(g, c, "fence/watch", e);
+                } else if (e != 0) {
+                    vs_status_fail(g, c, "fence/reply", e);
+                } else if (watch_arm(g, c) != 0) {
+                    ctx_lose(g, c);
+                } else {
+                    ctx_reply_resumed(g, c);
+                }
+            } else {
+                (void)vs_status_step(g, c, 0);
+            }
             return;
         }
         if (broken || eof)

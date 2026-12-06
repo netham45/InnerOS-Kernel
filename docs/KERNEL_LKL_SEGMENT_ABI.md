@@ -282,7 +282,7 @@ process-wide, used by every thread it starts) pass that value's index back as th
 12..14 that is the index of the flat FS / GS stand-in (2 / 3) or of the register's current native selector to the slot that register holds in the calling thread; otherwise EINVAL as on
 Linux.  `lkl_ldt_import` keeps a thread's slot when the program reloads the flat stand-in it read (the stand-in's base is exported equal to the slot's, whatever the limit).
 
-## 14. Stock-Wine transition patch (user ruling 2026-12-04; boot parameter `lkl_wine_patch=1`, default off)
+## 14. Stock-Wine transition patch (user ruling 2026-12-04; enabled by default, `lkl_wine_patch=0` opts out)
 
 **Why.** Under stock WoW64 Wine every 32-bit NT syscall and every 32-bit unix call (each GL / Vulkan thunk) pays two emulated `#GP`s on its normal path: the dispatcher's
 `movw %dx,%fs` with 0x63 (`dlls/ntdll/unix/signal_x86_64.c:3176-3180`, `:3444-3448`; the callback entry `:1805-1809` with `%ax`) and wow64cpu's `ljmp *(%r14)` to 0x23
@@ -307,7 +307,7 @@ The review behind this design: the selector is never in the faulting instruction
   its lifetime (fork copies the table and page; exec drops both).
 - **Linux's view stays Linux's.** A native load of a thread's own TLS alias maps back to the slot's selector (0x63) in `lkl_ldt_import` (`lkl_wine_alias_slot`), exactly
   as after an emulated load; signal frames / ptrace keep showing cs 0x23 (`lkl_cs_to_linux`).
-- **Stale-copy guard.** With the parameter, a cleared TLS slot keeps its (now null) alias index until the thread exits or execs (`lkl_tls_install`), so a stale copy of
+- **Stale-copy guard.** When enabled, a cleared TLS slot keeps its (now null) alias index until the thread exits or execs (`lkl_tls_install`), so a stale copy of
   the alias selector faults like Linux's cleared GDT slot instead of reaching a descriptor another thread was given later (`wine32_sim w11stale`).
 
 **Not patched:** the RESET_STATE `iretq` (`cpu.c:225-233`: its CS legitimately varies, e.g. Win16 selectors), `leave_handler`'s `mov fs32_sel,%fs` (one process-wide global,

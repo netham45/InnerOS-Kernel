@@ -8,7 +8,7 @@ ARG LLVM_VERSION
 RUN printf 'Server = https://archive.archlinux.org/repos/%s/$repo/os/$arch\n' "$ARCHIVE_DATE" > /etc/pacman.d/mirrorlist \
  && pacman -Syyuu --noconfirm \
  && pacman -S --needed --noconfirm base-devel bc clang llvm lld meson ninja cmake \
-      python pkgconf git curl unzip e2fsprogs fakeroot ccache \
+      python pkgconf git curl unzip e2fsprogs fakeroot \
  && test "$(clang -dumpversion)" = "$LLVM_VERSION" \
  && test "$(llvm-config --version)" = "$LLVM_VERSION" \
  && pacman -Scc --noconfirm \

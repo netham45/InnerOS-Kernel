@@ -13,7 +13,7 @@ The GPU worker uses one bounded fixed transaction per connection for SUBMIT_STAT
 - `struct gpu_vsub` retains the split-stream cursor, guest jobs and fence state across SUBMIT_STATUS; an attach retains the guest job, resource ID and creation sequence until its reply. The worker owns all continuation and resource state; the kqueue pump only reports events. Each watch registration gets a distinct cookie so a late event from a closed socket cannot resume a reused context slot.
 - A synchronous operation that still uses that same socket must settle its ordered fixed transaction before sending. A loader without the additive write-watch operations returns `EINVAL` or `ENOSYS`; only that pairing may fall back to a bounded blocking write, starting at the recorded unsent byte. No change to the default for legacy synchronous status.
 - The dispatcher (`handle_job`) **defers** every job that names a context whose status is pending into the context's FIFO (`dq`) and the worker goes on with the other contexts; `submit_finish` replays them to the FRONT of the inbox in arrival order. A doorbell that fires while the status is pending completes its fences at once (no socket needed) and its next SYNC_WAIT (a transaction) is remembered (`rewait_rings`) and issued by `submit_finish`.
-- The socket event advances at most one write and one read, and keeps partial bytes. Only a validated full reply releases the job. EOF at either phase, invalid payload or descriptor, and absolute timeout lose that context. The next worker sleep ends at the earliest pending deadline without a guest kick. Teardown drops held work without completing guest requests after DEAD.
+- The socket event advances at most one write and one read, and keeps partial bytes. Only a validated full reply releases the job. EOF at either phase, invalid payload or descriptor, and absolute timeout lose that context. The reactor wakes at the earliest deadline or trace checkpoint without a guest kick. If a wake misses several trace checkpoints, it logs once and schedules the next future checkpoint; only the actual wire deadline can time out the exchange. Teardown drops held work without completing guest requests after DEAD.
 - The reply's renderer status is distinct from a transport error: `GPU_VIRGL_SUBMIT_REJECTED` gives that stream ERR_INVALID_PARAMETER and leaves the connection alive.
 
 Everything stays single-threaded on the worker: no new threads, no new locks (the inbox lock is the only shared one), so the TSAN host run is the same as before.
@@ -23,7 +23,7 @@ Everything stays single-threaded on the worker: no new threads, no new locks (th
 - Contexts still serialize at the SERVER when gpud holds a global lock around virgl execution (WineVenus): this removes the core-side head-of-line blocking (flips, scanout, other contexts' blob / transfer / ctx jobs, events), not the server's own serialization.
 - The guest's own submits on the SAME context still run in order behind each other (a stream waits for the previous one in the guest's EXECBUFFER, and the server executes a connection's commands in order).
 - Transfer-FROM-host (the guest reads pixels), the to-host staging push and the staging release still wait for the renderer by nature.
-- The Venus path was never blocked (one-way SUBMIT_CMD2 + async doorbell).
+- Venus SUBMIT_CMD2 is one-way. Its fence setup and ring doorbell exchange, and Venus or VirGL blob creation, can still wait on the renderer. Those replies now use per-context continuations (below).
 
 ## Tests (`tests/core_gpu_host_virgl_tests.inc`)
 
@@ -33,6 +33,7 @@ Everything stays single-threaded on the worker: no new threads, no new locks (th
 - `test_async_status_deferred_order`: four submits of one context, the first with a late status: they are deferred, replayed in order (the server sees the four SUBMIT_CMD2 streams in the posted order), all OK.
 - `test_async_status_failures`: an error status fails that stream only (context lives); a status that never comes loses ONLY that context after the step bound while another context is served meanwhile, the deferred job fails; the server closing the connection with a status pending fails the held and the deferred job.
 - `async_fixed_reactor`: break a write after three bytes, defer it through `EAGAIN` and split the reply across header and body. Check independent display/fence progress, same-context order, TX deadline with no kick, mid-reply EOF, reused-slot stale event, and legacy-loader fallback.
+- `fixed_wait_checkpoints` (`--ctx-trace`): jump the device clock past several trace checkpoints while a Venus `SYNC_WAIT` reply is pending. The fence still succeeds, an unrelated context continues, and a separate wait with no reply fails only at its actual deadline.
 - `test_async_status_settle_and_teardown`: the unref of a resource attached to a pending context settles the status first (`drained`); a teardown with a pending status and a deferred job leaks nothing (`check_baseline`).
 - Mutation checked: no async send (overtake fails), no deferral (deferred_order fails), no deadline scan (failures fails).
 
@@ -79,3 +80,31 @@ Ship the core and gpud together. For both PS5 and native test tiers, if BOOT fin
 `RESOURCE_RETIRE(0x110)` carries `[kind, id, nonce_lo, nonce_hi]` and receives `[result, kind, id, nonce_lo, nonce_hi]`. A context drops its importer reference on the same ordered stream; the owner only certifies last-reference release when all importers actually detached and the relevant native fence, iov and scanout/readback aliases are retired. `DETACH_BACKING` releases storage without discarding the renderer ID. A dumb export additionally carries the Linux resource ID so its independent compositor and reaper references can be accounted for even after cache eviction. A `CLOSE` certificate proves the context and its references were retired.
 
 The core keeps one fixed exchange per connection, an absolute deadline, full echo validation and fresh readiness generations. `PENDING` yields the wire until a bounded retry; unrelated CREATE can then use the anchor. An in-flight frame parks only work that needs that wire or a real resource/ordering dependency. Deferral does not bypass writer fences. The same numeric ID may not be reused while unresolved. `REFUSED`, malformed echo, unexpected EOF or timeout alone cannot return a descriptor (even an error lets the guest free pages). Outstanding unsafe descriptors are discarded only on guest teardown, not completed. A lost anchor's RAMMAP can separately be cleared by a known-zero native export count, but that count cannot certify the GPU/compositor's scanout aliases. The server checks ordered native completion before dropping a disconnected producer's references; unresolved work cannot satisfy a later resource proof.
+
+## Keep unrelated work running during Venus shader replay
+
+`RESOURCE_CREATE_BLOB`, render-submit `SYNC_CREATE`, and ring `SYNC_WAIT`
+use nonblocking socket continuations. Wire formats, the long renderer
+deadline, and submission/fence order are unchanged. The GPU worker
+continues servicing other contexts and scanout; it never waits for the
+first byte, the remaining header/body bytes, or the descriptor. A
+timed-out or malformed reply invalidates only its owning socket.
+
+Blob creation holds a resource-table slot but publishes no ID or backing
+until validation finishes. Commands naming that ID, and UNREFs that must
+write to the busy owner/importer socket, stay in guest FIFO order. Fence
+retirement requires the actual doorbell event, not merely a successful
+`SYNC_WAIT` response. A doorbell already armed can fire even while that
+socket has another outstanding request. The existing scanout writer
+dependencies still apply.
+
+The default core admission limit is 40 live contexts rather than 32.
+The observed Steam replay burst began with 21 live contexts and hit the
+old cap with 11 workers. Forty leaves 24 of gpud's 64 client slots for
+its anchor, probes and sockets retiring. A quota refusal doesn't open a
+socket or wait on another context. Smaller explicit limits still work.
+
+Focused host checks: `quota`, `blob_isolation`, and
+`scanout_overtakes_renderer`. The last renders two distinct headless
+frames while renderer sync replies are delayed, and checks the pixels
+and fence ordering.

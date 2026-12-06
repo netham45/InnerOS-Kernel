@@ -143,6 +143,13 @@ struct thread_struct {
 	bool ext_user_uaccess;
 	bool lkl_hostcall;	/* inside lkl_syscall(): the host passes kernel/host pointers (kernel/arch/lkl/kernel/ext_user/uaccess_policy.h) */
 	struct mm_struct *ext_user_atomic_miss_mm;	/* identity token (never dereferenced): the mm of this task's last failed atomic user access; its next sleeping access on that mm passes the barrier (uaccess_fair.h) */
+#ifdef LKL_FUTEX_WORD_PROBE
+	/* Exact atomic get_user() value during one sampled futex_waitv. */
+	unsigned long futex_probe_addr;
+	u32 futex_probe_word;
+	u64 futex_probe_waits, futex_probe_eagain;
+	bool futex_probe_active, futex_probe_seen;
+#endif
 #ifdef CONFIG_LKL_SMP
 	u64 detached_since_ns;
 	atomic64_t pending_user_ns;

@@ -1,6 +1,5 @@
-/* A tiny tmpfs pidfile uses a cache quartet even though it is only four
- * bytes long. Same-size truncation must free the extra base pages and
- * partial truncation must preserve the remaining data without looping. */
+/* A tiny tmpfs pidfile uses one ordinary order-0 cache page. Same-size and
+ * partial truncation must preserve its data and complete without looping. */
 #define _GNU_SOURCE
 #include <signal.h>
 #include <stdio.h>

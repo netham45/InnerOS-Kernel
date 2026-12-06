@@ -98,11 +98,11 @@ int lkl_ext_user_ldt_snapshot(u64 *out)
 
 /*
  * Stock-Wine transition patch (docs/KERNEL_LKL_SEGMENT_ABI.md section 14; user ruling 2026-12-04, AGENTS.md "Wine WoW64 selector-transition patch").
- * Boot parameter lkl_wine_patch=1, default off: without it nothing below runs and the emulation alone serves every transition.  Counted, never printed:
+ * Enabled by default; lkl_wine_patch=0 restores emulation-only transitions. Counted, never printed:
  * fs = TEB DWORDs rewritten, cs = code loads replaced, declined = an emulated Wine-selector #GP that did not match a template or a check, failed = a
  * template matched but the write did not happen, tls_reserved = a cleared TLS slot that kept its alias index (so a stale copy of it faults).
  */
-bool lkl_wine_patch __read_mostly;
+bool lkl_wine_patch __read_mostly = true;
 
 static int __init lkl_wine_patch_setup(char *str)
 {

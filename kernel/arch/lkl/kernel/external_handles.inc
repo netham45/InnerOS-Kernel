@@ -741,6 +741,9 @@ static void free_handle(struct lkl_external_task *handle)
 		external_file_put(handle->executable);
 	}
 #ifdef CONFIG_LKL_SMP
+	/* The native endpoint is already reaped; RCU readers may still retain
+	 * its task_struct, but no longer hold its native thread budget. */
+	lkl_thread_cap_release(handle->task);
 	/*
 	 * RCU walks of the registry may still read the handle and its task.
 	 * Never sleep a grace period here: a release holds the one control

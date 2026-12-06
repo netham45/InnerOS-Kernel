@@ -255,6 +255,19 @@ static bool lkl_thread_cap_reserve(struct task_struct *p, u64 clone_flags)
 	p->lkl_cap_reserved = true;
 	return true;
 }
+/*
+ * A native endpoint no longer consumes the admission budget once its host
+ * process has been reaped and its external handle destroyed. Keep free_task()
+ * as the fallback for failed forks and tasks without an external handle;
+ * the handle still owns a task reference, so the two paths cannot race.
+ */
+void lkl_thread_cap_release(struct task_struct *tsk)
+{
+	if (!tsk->lkl_cap_reserved)
+		return;
+	tsk->lkl_cap_reserved = false;
+	atomic_dec(&lkl_thread_cap_reserved);
+}
 
 #define NAMED_ARRAY_INDEX(x)	[x] = __stringify(x)
 
@@ -749,10 +762,7 @@ void free_task(struct task_struct *tsk)
 	arch_release_task_struct(tsk);
 	/* Includes failed-copy_process cleanup, after LKL native stack teardown.
 	 * Supervisor-owned kernel_driver joins happen later and are not covered. */
-	if (tsk->lkl_cap_reserved) {
-		tsk->lkl_cap_reserved = false;
-		atomic_dec(&lkl_thread_cap_reserved);
-	}
+	lkl_thread_cap_release(tsk);
 	if (tsk->flags & PF_KTHREAD)
 		free_kthread_struct(tsk);
 	bpf_task_storage_free(tsk);

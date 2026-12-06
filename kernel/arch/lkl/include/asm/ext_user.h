@@ -380,6 +380,11 @@ long lkl_ext_user_syscall_fused(struct lkl_external_task *task,
 		       int *projection_pending, int *bind_result);
 u64 lkl_ext_user_uaccess_generation(struct mm_struct *mm);
 void lkl_ext_user_uaccess_reset(void);
+#ifdef LKL_FUTEX_WORD_PROBE
+int lkl_ext_user_probe_word(unsigned long address, u32 *word,
+			    unsigned long *pfn);
+#endif
+void lkl_thread_cap_release(struct task_struct *task);
 int lkl_ext_user_uaccess_profile_snapshot(u64 *bytes, u64 *pages);
 /* Lockless atomic-access window counters (always counted): maps used it, violations = context switches seen inside it (must stay 0). */
 int lkl_ext_user_lockless_profile_snapshot(u64 *maps, u64 *violations);

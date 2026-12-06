@@ -174,14 +174,8 @@ $(CORE_OBJECTS): $(CORE_BUILD)/.flags
 core-kernel:
 	$(CORE_BUILDER) --target core-kernel-native
 
-core-kernel-args = --output $(CORE_KERNEL_BUILD) --source $(CORE_LKL_SOURCE) --jobs $(CORE_JOBS) --cc $(CORE_CC) --kcflags='$(CORE_KCFLAGS)' $(if $(filter 1,$(CORE_CONTAINERS)),--containers) $(if $(filter 1,$(CORE_QUARTET)),--quartet) $(if $(filter 1,$(CORE_THP)),--thp) $(if $(filter 1,$(CORE_SMP)),--smp) $(if $(filter 1,$(CORE_DIAG)),--diag) --cache '$(CORE_KERNEL_CACHE)' --cache-gb '$(CORE_KERNEL_CACHE_GB)'
-
-.PHONY: core-kernel-identity
-core-kernel-identity:
-	@python3 core/build/kernel.py $(core-kernel-args) --identity
-
 core-kernel-native: $(CORE_BUILD)/source-inputs.json
-	python3 core/build/kernel.py $(core-kernel-args)
+	python3 core/build/kernel.py --output $(CORE_KERNEL_BUILD) --source $(CORE_LKL_SOURCE) --jobs $(CORE_JOBS) --cc $(CORE_CC) --kcflags='$(CORE_KCFLAGS)' $(if $(filter 1,$(CORE_CONTAINERS)),--containers) $(if $(filter 1,$(CORE_QUARTET)),--quartet) $(if $(filter 1,$(CORE_THP)),--thp) $(if $(filter 1,$(CORE_SMP)),--smp) $(if $(filter 1,$(CORE_DIAG)),--diag) --cache '$(CORE_KERNEL_CACHE)' --cache-gb '$(CORE_KERNEL_CACHE_GB)'
 
 $(CORE_KERNEL_BUILD)/kernel/lkl.o: core-kernel-native
 	@test -s $@
@@ -190,11 +184,11 @@ $(CORE_BUILD)/obj/core/entry/module_meta.o: $(CORE_KERNEL_BUILD)/kernel/lkl.o
 
 $(CORE_BUILD)/obj/%.o: %.c
 	@mkdir -p $(dir $@)
-	$(CORE_COMPILER_CACHE) $(CORE_CC) $(CORE_CFLAGS) -c $< -o $@
+	$(CORE_CC) $(CORE_CFLAGS) -c $< -o $@
 
 $(CORE_BUILD)/obj/%.o: %.S
 	@mkdir -p $(dir $@)
-	$(CORE_COMPILER_CACHE) $(CORE_CC) $(CORE_CFLAGS) -c $< -o $@
+	$(CORE_CC) $(CORE_CFLAGS) -c $< -o $@
 
 # GNU ld's GOTPCRELX relaxation can turn a function-pointer PUSH in the
 # partially linked LKL object into CALL. Preserve the original PIC opcodes.

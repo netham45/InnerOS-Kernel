@@ -46,9 +46,6 @@
 #include <linux/pagewalk.h>
 
 #include <asm/tlbflush.h>
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-#include <asm/lkl_quartet.h>
-#endif
 
 #include <trace/events/migrate.h>
 
@@ -1216,14 +1213,6 @@ static int migrate_folio_unmap(new_folio_t get_new_folio,
 		migrate_folio_done(src, reason);
 		return MIGRATEPAGE_SUCCESS;
 	}
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	/* The page cache owns this physical quartet slot until its group dies.
-	 * Moving one member would silently break every mapper's 16 KiB owner. */
-	if (PageLklQuartet(&src->page)) {
-		migrate_folio_undo_src(src, 0, NULL, false, ret);
-		return -EBUSY;
-	}
-#endif
 
 	dst = get_new_folio(src, private);
 	if (!dst)

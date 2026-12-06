@@ -56,12 +56,16 @@ case "$url" in
     *) echo "SDK URL is not the official ps5-payload-dev release host: $url" >&2; exit 1 ;;
 esac
 
-asset=$name-$tag.zip
-archive=$root/.cache/ci-sources/$asset
-python3 "$root/tools/source_cache.py" "$archive" "$asset" "$checksum" "$url"
+archive=$work/$name-$tag.zip
 stage=$(mktemp -d "$work/stage.XXXXXX")
-trap 'rm -rf -- "$stage"' EXIT
+trap 'rm -rf -- "$stage" "$archive.part"' EXIT
+curl --fail --location --retry 3 "$url" --output "$archive.part"
+printf '%s  %s\n' "$checksum" "$archive.part" | sha256sum --check --status || {
+    echo "SDK checksum mismatch: $archive.part" >&2
+    exit 1
+}
 printf 'PS5_SDK_VERIFIED tag=%s sha256=%s\n' "$tag" "$checksum"
+mv -- "$archive.part" "$archive"
 unzip -q "$archive" -d "$stage"
 for file in "${required[@]}"; do
     [[ -e $stage/$name/$file ]] || {
@@ -71,5 +75,6 @@ for file in "${required[@]}"; do
 done
 printf '%s\n' "$checksum" > "$stage/$name/.ps5-sdk-sha256"
 mv -- "$stage/$name" "$sdk"
+rm -f -- "$archive"
 printf 'PS5_SDK_INSTALLED tag=%s sha256=%s path=%s\n' "$tag" "$checksum" "$sdk"
 "$sdk/bin/prospero-clang" --version

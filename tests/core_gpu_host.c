@@ -68,6 +68,14 @@ static int wait_for(int (*pred)(void), int timeout_ms)
 
 #include "core_host_mock.h"
 
+/* Advance only the device clock, not the fixture waits or renderer. */
+static long long gpu_test_clock_offset_s;
+static void gpu_test_nanouptime(void *ts)
+{
+    mock_nanouptime(ts);
+    ((long long *)ts)[0] += __atomic_load_n(&gpu_test_clock_offset_s, __ATOMIC_RELAXED);
+}
+
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
@@ -146,6 +154,7 @@ int main(int argc, char **argv)
 
     CHECK(lkl_host_init(&ki, &kabi, &cfg) == 0);
     ki2 = ki;                                          /* what the device and the window see: the host layer keeps the mock page table */
+    ki2.nanouptime = gpu_test_nanouptime;
     ki2.kern_socket = (void *)m_kern_socket; ki2.kern_close = (void *)m_kern_close; ki2.kern_shutdown = (void *)m_kern_shutdown; ki2.kern_connectat = (void *)m_kern_connectat;
     ki2.kern_sendit = (void *)m_kern_sendit; ki2.soreceive = (void *)m_soreceive; ki2.m_freem = (void *)m_m_freem; ki2.m_get2 = (void *)m_m_get2;
     ki2.kern_setsockopt = (void *)m_kern_setsockopt; ki2.fget = (void *)m_fget; ki2.fdrop = (void *)m_fdrop; ki2.finstall = (void *)m_finstall;
@@ -211,6 +220,8 @@ int main(int argc, char **argv)
     if (only == NULL || strcmp(only, "blob_budget") == 0) RUN(test_blob_budget);
     if (only == NULL || strcmp(only, "blob_budget_after_lost") == 0) RUN(test_blob_budget_after_lost);
     if (only == NULL || strcmp(only, "blob_report_id") == 0) RUN(test_blob_report_id);
+    if (only == NULL || strcmp(only, "blob_isolation") == 0) RUN(test_blob_isolation);
+    if (only == NULL || strcmp(only, "scanout_overtakes_renderer") == 0) RUN(test_scanout_overtakes_renderer);
     if (only == NULL || strcmp(only, "import") == 0) RUN(test_import);
     if (only == NULL || strcmp(only, "import_upper_slots") == 0) RUN(test_import_upper_slots);
     if (only == NULL || strcmp(only, "blob_export") == 0) RUN(test_blob_export);
@@ -218,6 +229,7 @@ int main(int argc, char **argv)
     if (only == NULL || strcmp(only, "server_fails") == 0) RUN(test_server_fails);
     if (only == NULL || strcmp(only, "server_hang") == 0) RUN(test_server_hang);
     if (only == NULL || strcmp(only, "long_wait") == 0) RUN(test_long_wait);
+    if (only == NULL || strcmp(only, "fixed_wait_checkpoints") == 0) RUN(test_fixed_wait_checkpoints);
     if (only == NULL || strcmp(only, "venus_blob_refusal") == 0) RUN(test_venus_blob_refusal);
     if (only == NULL || strcmp(only, "silent_loss") == 0) RUN(test_silent_loss);
     if (only == NULL || strcmp(only, "reconnect") == 0) RUN(test_reconnect);

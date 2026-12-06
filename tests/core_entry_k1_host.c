@@ -1869,13 +1869,14 @@ static void test_k6_orderly_stop(void)
     struct lkl_ctl_reset_args r = { sizeof(r) };
     struct lkl_proc_pid1_exit ox = { 1, 0, 0, 0 };
 
-    /* poweroff inside the guest: PID 1 exits orderly and nothing is left -> HALT halts Linux normally (linux_halted 1) */
+    /* PID 1 exited orderly with no live processes, but endpoint/kthreads
+     * remain: HALT must drain them without freeing their sched semaphores. */
     k1_fresh(); mocks_reset(); b = good_boot(); b.init_path = "/sbin/init";
     CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), 0);
     m_pcfg.on_pid1_exit(&ox); m_proc_live = 0; m_nkthread = 1;
     CHECK_EQ(ctlk(LKL_CTL_HALT, &h), 0);
-    CHECK(strstr(trace, "halt,") != NULL);
-    CHECK(strstr(m_ringcat, "\"event\":\"core_halt\",\"result\":0,\"teardown\":0,\"linux_halted\":1}") != NULL);
+    CHECK(strstr(trace, "halt,") == NULL);
+    CHECK(strstr(m_ringcat, "\"event\":\"core_halt\",\"result\":0,\"teardown\":0,\"linux_halted\":0}") != NULL);
     CHECK_EQ(ctlk(LKL_CTL_RESET, &r), 0);
     /* orderly PID 1 exit but a service survives: forced drain, Linux is not halted */
     k1_fresh(); mocks_reset(); b = good_boot(); b.init_path = "/sbin/init";

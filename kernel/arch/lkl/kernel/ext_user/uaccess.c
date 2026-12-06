@@ -1246,6 +1246,31 @@ unsigned long __clear_user(void __user *to, unsigned long n)
 }
 EXPORT_SYMBOL(__clear_user);
 
+#ifdef LKL_FUTEX_WORD_PROBE
+/* Later independent read through the authoritative Linux PTE, never the
+ * per-task cache or native projection. Concurrent writers may change it. */
+int lkl_ext_user_probe_word(unsigned long address, u32 *word,
+			    unsigned long *pfn)
+{
+	struct lkl_ext_user_page mapped;
+	int error;
+
+	if (!word || !pfn || !current->mm ||
+	    (address & (sizeof(*word) - 1)) ||
+	    !lkl_ext_user_range_ok(current->mm, address, sizeof(*word)))
+		return -EINVAL;
+	error = lkl_ext_user_map_page(current->mm, address, false, false,
+				      true, false, true, &mapped);
+	if (error)
+		return error;
+	*word = READ_ONCE(*(u32 *)((char *)mapped.address +
+				   offset_in_page(address)));
+	*pfn = mapped.page ? page_to_pfn(mapped.page) : 0;
+	lkl_ext_user_unmap_page(&mapped, false);
+	return 0;
+}
+#endif
+
 int lkl_get_user_fn(size_t size, const void __user *from, void *to)
 {
 	if (size != 1 && size != 2 && size != 4 && size != 8)
@@ -1254,6 +1279,14 @@ int lkl_get_user_fn(size_t size, const void __user *from, void *to)
 		memset(to, 0, size);
 		return -EFAULT;
 	}
+#ifdef LKL_FUTEX_WORD_PROBE
+	if (unlikely(size == sizeof(u32) && pagefault_disabled() &&
+		     current->thread.futex_probe_active)) {
+		current->thread.futex_probe_addr = (unsigned long)from;
+		current->thread.futex_probe_word = *(u32 *)to;
+		current->thread.futex_probe_seen = true;
+	}
+#endif
 	return 0;
 }
 EXPORT_SYMBOL(lkl_get_user_fn);

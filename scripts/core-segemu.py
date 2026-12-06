@@ -5,7 +5,7 @@ row carries the core's emulation counters (vec_segemu_done, vec_segemu_redirect_
 
   core-segemu.py --slot N --tier 14|11 --blob BLOB [--wine-patch] [--fastcall] [--output F]
 
---wine-patch boots with the kernel parameter lkl_wine_patch=1 (default off: the emulation alone serves every transition).  --fastcall sets the core's
+--wine-patch tests the enabled default without a boot override; without it the fixture explicitly boots lkl_wine_patch=0 to test emulation-only transitions. --fastcall sets the core's
 opt-in raw-syscall fast table (BOOT flag LKL_BOOT_F_FASTCALL).  SEGEMU_MODES (comma list of the names below) selects modes; SEGEMU_LOAD_THREADS sizes
 the lease load of the benchload rows.  Blobs without the patch counters (older blobs) record the patch gates as not applicable, never as passed.
 
@@ -38,8 +38,8 @@ WINE_PATCH = take_flag('--wine-patch')
 FASTCALL = take_flag('--fastcall')
 if FASTCALL:
     os.environ['K2_BOOT_EXTRA'] = (os.environ.get('K2_BOOT_EXTRA', '') + ' --fastcall').strip()
-if WINE_PATCH and not any(arg == '--cmdline' or arg.startswith('--cmdline=') for arg in sys.argv[1:]):
-    sys.argv += ['--cmdline', 'loglevel=7 lkl_wine_patch=1']
+if not any(arg == '--cmdline' or arg.startswith('--cmdline=') for arg in sys.argv[1:]):
+    sys.argv += ['--cmdline', 'loglevel=7' if WINE_PATCH else 'loglevel=7 lkl_wine_patch=0']
 
 LOAD = os.environ.get('SEGEMU_LOAD_THREADS', '4')
 BENCH_CALLS = int(os.environ.get('SEGEMU_BENCH_CALLS', '20000'))

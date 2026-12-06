@@ -60,9 +60,6 @@
 
 #include <asm/tlbflush.h>
 #include <asm/div64.h>
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-#include <asm/lkl_quartet.h>
-#endif
 
 #include <linux/swapops.h>
 #include <linux/balloon_compaction.h>
@@ -709,16 +706,11 @@ static pageout_t pageout(struct folio *folio, struct address_space *mapping,
 	return PAGE_CLEAN;
 }
 
-/*
- * Remove a folio with its reference count frozen. Return 0 on failure, 1
- * when the caller must free it, or 2 when a quartet cache group took its
- * frozen reference as a physical-slot reservation.
- */
+/* Remove a folio with its reference count frozen; return 0 on failure. */
 static int __remove_mapping(struct address_space *mapping, struct folio *folio,
 			    bool reclaimed, struct mem_cgroup *target_memcg)
 {
 	int refcount;
-	int retained = 0;
 	void *shadow = NULL;
 
 	BUG_ON(!folio_test_locked(folio));
@@ -794,12 +786,6 @@ static int __remove_mapping(struct address_space *mapping, struct folio *folio,
 		    !mapping_exiting(mapping) && !dax_mapping(mapping))
 			shadow = workingset_eviction(folio, target_memcg);
 		__filemap_remove_folio(folio, shadow);
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-		/* The removal hook cannot folio_get() while the ref is frozen
-		 * at zero. Its pending slot becomes usable only after the
-		 * caller unfreezes the reservation reference. */
-		retained = PageLklQuartet(&folio->page);
-#endif
 		xa_unlock_irq(&mapping->i_pages);
 		if (mapping_shrinkable(mapping))
 			inode_add_lru(mapping->host);
@@ -809,7 +795,7 @@ static int __remove_mapping(struct address_space *mapping, struct folio *folio,
 			free_folio(folio);
 	}
 
-	return retained ? 2 : 1;
+	return 1;
 
 cannot_free:
 	xa_unlock_irq(&mapping->i_pages);
@@ -836,17 +822,6 @@ long remove_mapping(struct address_space *mapping, struct folio *folio)
 
 	if (!removed)
 		return 0;
-	/*
-	 * The caller still owns its isolation reference. The extra
-	 * reference belongs to the quartet group until every member leaves.
-	 */
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	if (removed == 2) {
-		folio_ref_unfreeze(folio, 2);
-		lkl_quartet_cache_publish_reclaim(mapping, folio);
-		return folio_nr_pages(folio);
-	}
-#endif
 	/* Drop the page-cache reference without another atomic operation. */
 	folio_ref_unfreeze(folio, 1);
 	return folio_nr_pages(folio);
@@ -1489,20 +1464,6 @@ retry:
 						  sc->target_mem_cgroup)))
 			goto keep_locked;
 
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-		if (removed == 2) {
-			/*
-			 * The cache group keeps this frame for its surviving
-			 * siblings. It is not physically reclaimed, and the
-			 * reclaim batch must not free it despite the frozen ref.
-			 * Unlock before the last group's release may drop it.
-			 */
-			folio_ref_unfreeze(folio, 1);
-			folio_unlock(folio);
-			lkl_quartet_cache_publish_reclaim(mapping, folio);
-			continue;
-		}
-#endif
 
 		folio_unlock(folio);
 free_it:

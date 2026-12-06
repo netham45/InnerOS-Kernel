@@ -1856,6 +1856,37 @@ static void t_swap_write_back(void)
     free(got);
     end();
 }
+/* A full swap cluster stays early-ack eligible even though the host keeps
+ * its write blocked. The returned guest buffer may be reused immediately. */
+static void t_swap_cluster_write_back(void)
+{
+    enum { SECTOR = 512, PAGES = 32, BYTES = PAGES * 4096 };
+    struct drv d;
+    uint32_t len = BYTES;
+    void *src, *readback;
+
+    CHECK_EQ(begin(LKL_BOOT_F_DISK_SWAP, (size_t)CAP_SECTORS * 512, &d), 0);
+    src = arena_alloc(len);
+    readback = arena_alloc(len);
+    for (uint32_t i = 0; i < len; i++)
+        ((uint8_t *)src)[i] = pat(i);
+    atomic_store(&g_write_gate_off, SECTOR * 512);
+    struct blkreq wr = submit_wide(&d, src, 0, 1, PAGES, SECTOR);
+    drv_notify(&d, 0);
+    CHECK(drv_wait_used(&d, 0, 1, 1000));
+    CHECK_EQ(*wr.status, 0);
+    memset(src, 0x11, len);
+    CHECK_EQ(blk_do(&d, 0, SECTOR, 1, &readback, &len, 1, NULL), 0);
+    for (uint32_t i = 0; i < len; i++)
+        CHECK_EQ(((uint8_t *)readback)[i], pat(i));
+    atomic_store(&g_write_gate_off, -1);
+    CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, NULL), 0);
+    uint8_t *got = file_bytes(SECTOR * 512, len);
+    CHECK(memcmp(readback, got, len) == 0);
+    free(got);
+    end();
+}
+
 
 /* Swap still merges adjacent writes and a FLUSH waits for all acknowledged writes. */
 static void t_swap_coalesce(void)
@@ -1880,8 +1911,12 @@ static void t_swap_coalesce(void)
     CHECK(drv_wait_used(&d, 0, base + 10, 5000));
     CHECK_EQ(*held.status, 0);
     CHECK_EQ(*barrier.status, 0);
-    CHECK_EQ(g_write_calls, 2);
     CHECK_EQ(g_fsync_calls, 1);
+    /* The first barrier preceded r[]. Their early ACK and the host's call
+     * entering pwritev do not prove those bytes are in the backing yet. */
+    CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, NULL), 0);
+    CHECK_EQ(g_write_calls, 2);
+    CHECK_EQ(g_fsync_calls, 2);
     uint8_t *got = file_bytes(720 * 512, 8 * 4096);
     for (int i = 0; i < 8; i++) {
         CHECK_EQ(*r[i].status, 0);
@@ -2701,6 +2736,7 @@ int main(void)
     t_eof_and_range();
     t_wb_acks_before_host();
     t_swap_write_back();
+    t_swap_cluster_write_back();
     t_swap_coalesce();
     t_swap_cached_read_overlay();
     t_swap_deferred_error_fails_read();

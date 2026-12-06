@@ -4216,27 +4216,30 @@ static void test_region_stats(void)
 }
 #endif
 #if LKL_GPU_SLOW_JOB
-/* -DLKL_GPU_SLOW_JOB=1 -DLKL_GPU_SLOW_JOB_MS=100: a CREATE_BLOB queued behind a slow one is reported with the job that held the worker, and the age FT sites exist. */
+/* A new client's delayed handshake is reported as the job that held the
+ * worker; blob replies no longer hold it. */
 static void test_slow_job(void)
 {
     struct gcfg gc = GC_DEFAULT;
-    struct { struct vh h; u32 res, mem, flags, nr; u64 blob_id, size; } b1, b2;
+    struct { struct vh h; u32 nlen, init; char name[64]; } create;
+    struct { struct vh h; u32 res, mem, flags, nr; u64 blob_id, size; } blob;
     struct vreq r1, r2;
 
     gc.region = 256ull << 20;
     srv_reset();
     CHECK(gpu_up(&gc) == 0 && c_ctx_create(1, 4) == VR_OK);
-    mkh(&b1.h, VC_BLOB, 0, 0, 1, 0);
-    b1.res = 200; b1.mem = 2; b1.flags = 1; b1.nr = 0; b1.blob_id = 2000; b1.size = 0x4000;
-    b2 = b1;
-    b2.res = 201; b2.blob_id = 2001;
-    srv_misbehave(MB_DELAY, 18, 1);                                                         /* the first CREATE_BLOB is answered 300 ms late */
-    r1 = vg_post(&b1, sizeof(b1), NULL, 0, 24);
-    r2 = vg_post(&b2, sizeof(b2), NULL, 0, 24);
+    memset(&create, 0, sizeof(create));
+    mkh(&create.h, VC_CTX_CREATE, 0, 0, 2, 0);
+    create.init = 4;
+    mkh(&blob.h, VC_BLOB, 0, 0, 1, 0);
+    blob.res = 200; blob.mem = 2; blob.flags = 1; blob.nr = 0; blob.blob_id = 2000; blob.size = 0x4000;
+    srv_misbehave(MB_DELAY, 11, 1);
+    r1 = vg_post(&create, sizeof(create), NULL, 0, 24);
+    r2 = vg_post(&blob, sizeof(blob), NULL, 0, 24);
     CHECK(vg_wait(&r1, NULL, 5000) == 0 && vg_wait(&r2, NULL, 5000) == 0);
-    CHECK(blob_log_has("ps5: gpu slow job type=0x10c ctx=1 age="));                        /* the second one waited behind the first */
-    CHECK(blob_log_has("blocked_by type=0x10c ctx=1 for="));
-    CHECK(c_res(VC_UNREF, 0, 200) == VR_OK && c_res(VC_UNREF, 0, 201) == VR_OK);
+    CHECK(blob_log_has("ps5: gpu slow job type=0x10c ctx=1 age="));
+    CHECK(blob_log_has("blocked_by type=0x200 ctx=2 for="));
+    CHECK(c_res(VC_UNREF, 0, 200) == VR_OK);
     gpu_down();
     check_baseline("slow-job");
 }
@@ -4276,17 +4279,20 @@ static void test_ctx_cancel_labels(void)
 {
     struct gcfg gc = GC_DEFAULT;
     u8 d[16] = { 0 };
+    struct { struct vh h; u32 nlen, init; char name[64]; } create = {0};
     u8 *big = calloc(1, 4u << 20);
     struct vreq q;
 
     CHECK(big != NULL);
-    /* receive: the fenced submit's SYNC_CREATE is never answered; the stop cancels the wait */
+    /* Receive cancellation in the still-synchronous context handshake. */
     srv_reset();
     gc.long_ms = 60000;
-    CHECK(gpu_up(&gc) == 0 && c_ctx_create(901, 4) == VR_OK);
-    srv_misbehave(MB_HANG, 23, 1);
-    q = c_submit_post(901, 0, VF_FENCE | VF_RING, 5, d, 16, 16, 1);
-    usleep(300000);
+    CHECK(gpu_up(&gc) == 0);
+    srv_misbehave(MB_HANG, 11, 1);
+    mkh(&create.h, VC_CTX_CREATE, 0, 0, 901, 0);
+    create.init = 4;
+    q = vg_post(&create, sizeof(create), NULL, 0, 24);
+    CHECK(srv_wait_count(1, 11, 1, 300));
     gpu_down();
     CHECK(lost_line_has(901, "phase=receive/cancel err=85"));
     CHECK(!lost_line_has(901, "phase=receive/timeout"));
@@ -4309,7 +4315,7 @@ static void test_ctx_cancel_labels(void)
 }
 
 /* A receive that waits >= 1 s leaves one ring line with what the core sent on that connection (compare with the server's own close line: `commands=` / `recv_bytes=`), and the close of a connection that stalled
- * says what it sent and read in total.  The server never answers the fenced submit's SYNC_CREATE; the stall line names the context, the opcode and a non-zero tx count. */
+ * says what it sent and read in total.  The server never answers the fenced submit's SYNC_WAIT; the asynchronous stall line names the context, the opcode and a non-zero tx count. */
 static void test_vtest_stall_line(void)
 {
     struct gcfg gc = GC_DEFAULT;

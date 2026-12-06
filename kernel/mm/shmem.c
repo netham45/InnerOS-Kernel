@@ -83,7 +83,6 @@ static struct vfsmount *shm_mnt __ro_after_init;
 
 #include <linux/uaccess.h>
 #ifdef CONFIG_LKL_EXT_USER_QUARTET
-#include <asm/lkl_quartet.h>
 #include <asm/lkl_shmem_stats.h>
 #endif
 #ifdef CONFIG_LKL_EXT_USER_THP
@@ -858,9 +857,6 @@ static void shmem_delete_from_page_cache(struct folio *folio, void *radswap)
 	int error;
 
 	xa_lock_irq(&mapping->i_pages);
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	lkl_quartet_cache_swapout(folio);
-#endif
 	error = shmem_replace_entry(mapping, folio->index, folio, radswap);
 	folio->mapping = NULL;
 	mapping->nrpages -= nr;
@@ -1792,237 +1788,11 @@ static struct folio *shmem_alloc_folio(gfp_t gfp, int order,
 	return folio;
 }
 
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-/*
- * Keep the four order-0 shmem folios of an aligned physical quartet in the
- * cache together, including zeroed indices past EOF. A growing shared file
- * can then reuse those physical slots without migrating its mapped pages.
- * Truncate and reclaim handle each base folio independently without THP.
- */
-static struct folio *lkl_shmem_alloc_quartet(gfp_t gfp,
-	struct inode *inode, pgoff_t index, struct mm_struct *fault_mm)
-{
-	struct address_space *mapping = inode->i_mapping;
-	struct shmem_inode_info *info = SHMEM_I(inode);
-	pgoff_t first = round_down(index, (pgoff_t)LKL_QUARTET_PAGES);
-	struct folio *folios[LKL_QUARTET_PAGES];
-	struct lkl_quartet_cache_group *group = NULL;
-	struct folio *reserved;
-	struct mempolicy *mpol;
-	struct page *pages;
-	pgoff_t found = first;
-	pgoff_t ilx;
-	unsigned int inserted = 0;
-	unsigned int target = index - first;
-	unsigned int i;
-	bool lru_enqueued = false;
-	int error = -ENOMEM;
-
-	/* A truncated or punched member retains its aligned frame until its
-	 * siblings leave the cache. Reuse it before considering new allocation
-	 * or the ordinary one-page fallback. The reservation is memcg-charged
-	 * through its retained folio ref, but is no longer counted as a block. */
-	reserved = lkl_quartet_cache_take(mapping, index, &lru_enqueued);
-	if (IS_ERR(reserved))
-		return ERR_PTR(-EEXIST);
-	if (reserved) {
-		/* lkl_quartet_cache_take() returns the folio locked. Unlike
-		 * free_swap_cache(), folio_free_swap() works under that lock. */
-		if (folio_test_swapcache(reserved)) {
-			folio_free_swap(reserved);
-			if (folio_test_swapcache(reserved)) {
-				lkl_quartet_cache_complete(mapping, index,
-							  reserved, false);
-				folio_unlock(reserved);
-				return ERR_PTR(-EEXIST);
-			}
-		}
-		clear_highpage(&reserved->page);
-		flush_dcache_folio(reserved);
-		folio_mark_uptodate(reserved);
-		error = shmem_inode_acct_blocks(inode, 1);
-		if (!error) {
-			error = shmem_add_to_page_cache(reserved, mapping, index,
-							NULL, gfp & GFP_RECLAIM_MASK);
-			if (error)
-				shmem_inode_unacct_blocks(inode, 1);
-		}
-		lkl_quartet_cache_complete(mapping, index, reserved, !error);
-		if (!error) {
-			shmem_recalc_inode(inode, 1, 0);
-			if (!lru_enqueued)
-				folio_add_lru(reserved);
-			return reserved;
-		}
-		folio_unlock(reserved);
-		return ERR_PTR(error);
-	}
-	if (!S_ISREG(inode->i_mode))
-		return NULL;
-	if (xa_find(&mapping->i_pages, &found,
-		    first + LKL_QUARTET_PAGES - 1, XA_PRESENT))
-		return ERR_PTR(-EEXIST);
-	mpol = shmem_get_pgoff_policy(info, first, LKL_QUARTET_ORDER, &ilx);
-	pages = lkl_quartet_cache_alloc_mpol(gfp, mpol, ilx,
-					     numa_node_id());
-	mpol_cond_put(mpol);
-	if (!pages) {
-		lkl_quartet_count_cache_fallback();
-		return ERR_PTR(-ENOMEM);
-	}
-
-	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
-		folios[i] = page_folio(pages + i);
-		__folio_set_locked(folios[i]);
-		__folio_set_swapbacked(folios[i]);
-	}
-	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
-		error = mem_cgroup_charge(folios[i], fault_mm,
-					  gfp & GFP_RECLAIM_MASK);
-		if (error)
-			goto release;
-		clear_highpage(pages + i);
-		flush_dcache_folio(folios[i]);
-		folio_mark_uptodate(folios[i]);
-	}
-
-	error = shmem_inode_acct_blocks(inode, LKL_QUARTET_PAGES);
-	if (error)
-		goto release;
-	group = lkl_quartet_cache_begin(mapping, first, gfp & GFP_RECLAIM_MASK);
-	if (IS_ERR(group)) {
-		error = PTR_ERR(group);
-		group = NULL;
-		goto rollback;
-	}
-	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
-		error = shmem_add_to_page_cache(folios[i], mapping, first + i,
-						NULL, gfp & GFP_RECLAIM_MASK);
-		if (error)
-			goto rollback;
-		inserted |= BIT(i);
-		lkl_quartet_cache_added(group, i);
-	}
-	lkl_quartet_cache_finish(group);
-
-	shmem_recalc_inode(inode, LKL_QUARTET_PAGES, 0);
-	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
-		folio_add_lru(folios[i]);
-		if (i == target)
-			continue;
-		folio_unlock(folios[i]);
-		folio_put(folios[i]);
-	}
-	return folios[target];
-
-rollback:
-	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
-		if (!(inserted & BIT(i)))
-			continue;
-		filemap_remove_folio(folios[i]);
-	}
-	if (group)
-		lkl_quartet_cache_finish(group);
-	shmem_inode_unacct_blocks(inode, LKL_QUARTET_PAGES);
-release:
-	lkl_quartet_count_cache_fallback();
-	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
-		if (!group || !(inserted & BIT(i)))
-			ClearPageLklQuartet(pages + i);
-		folio_unlock(folios[i]);
-		folio_put(folios[i]);
-	}
-	return ERR_PTR(error);
-}
-/*
- * The last shmem member can swap out and release its owner entirely. On the
- * first swap-in, allocate a new aligned group before handing any page to a
- * mapper. Other swapped entries retain their swap slots; their destination
- * frames are charged and reserved until each is faulted back.
- */
-static struct folio *lkl_shmem_swapin_slot(struct inode *inode, pgoff_t index,
-	gfp_t gfp, struct mm_struct *fault_mm,
-	struct lkl_quartet_cache_group **builder, bool *lru_enqueued)
-{
-	struct address_space *mapping = inode->i_mapping;
-	struct shmem_inode_info *info = SHMEM_I(inode);
-	pgoff_t first = round_down(index, (pgoff_t)LKL_QUARTET_PAGES);
-	struct folio *folios[LKL_QUARTET_PAGES], *reserved;
-	struct lkl_quartet_cache_group *group;
-	struct mempolicy *mpol;
-	struct page *pages;
-	pgoff_t position = first, ilx;
-	unsigned int target = index - first, i;
-	void *entry;
-	int error;
-
-	*builder = NULL;
-	*lru_enqueued = false;
-	reserved = lkl_quartet_cache_take(mapping, index, lru_enqueued);
-	if (IS_ERR(reserved))
-		return ERR_PTR(-EEXIST);
-	if (reserved) {
-		if (folio_test_swapcache(reserved)) {
-			lkl_quartet_cache_complete(mapping, index, reserved, false);
-			folio_unlock(reserved);
-			return ERR_PTR(-EEXIST);
-		}
-		folio_get(reserved); /* retained if swapcache replacement fails */
-		return reserved;
-	}
-	while ((entry = xa_find(&mapping->i_pages, &position,
-				first + LKL_QUARTET_PAGES - 1, XA_PRESENT))) {
-		if (!xa_is_value(entry))
-			return ERR_PTR(-EEXIST);
-		position++;
-	}
-	mpol = shmem_get_pgoff_policy(info, first, LKL_QUARTET_ORDER, &ilx);
-	pages = lkl_quartet_cache_alloc_mpol(gfp, mpol, ilx,
-					     numa_node_id());
-	mpol_cond_put(mpol);
-	if (!pages)
-		return ERR_PTR(-ENOMEM);
-	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
-		folios[i] = page_folio(pages + i);
-		__folio_set_swapbacked(folios[i]);
-	}
-	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
-		error = mem_cgroup_charge(folios[i], fault_mm,
-					  gfp & GFP_RECLAIM_MASK);
-		if (error)
-			goto release;
-	}
-	group = lkl_quartet_cache_begin(mapping, first, gfp);
-	if (IS_ERR(group)) {
-		error = PTR_ERR(group);
-		goto release;
-	}
-	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
-		if (i == target)
-			continue;
-		lkl_quartet_cache_complete(mapping, first + i,
-					  folios[i], false);
-	}
-	*builder = group;
-	folio_get(folios[target]); /* backup for a failed swapcache exchange */
-	return folios[target];
-
-release:
-	for (i = 0; i < LKL_QUARTET_PAGES; i++) {
-		ClearPageLklQuartet(pages + i);
-		folio_put(folios[i]);
-	}
-	return ERR_PTR(error);
-}
-
-#endif
-
-#line 1775
 static struct folio *shmem_alloc_and_add_folio(struct vm_fault *vmf,
 		gfp_t gfp, struct inode *inode, pgoff_t index,
 		struct mm_struct *fault_mm, unsigned long orders
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-		, pgoff_t quartet_limit
+#ifdef CONFIG_LKL_EXT_USER_THP
+		, pgoff_t file_limit
 #endif
 		)
 #line 1778
@@ -2034,40 +1804,18 @@ static struct folio *shmem_alloc_and_add_folio(struct vm_fault *vmf,
 	long pages;
 	int error, order;
 #ifdef CONFIG_LKL_EXT_USER_THP
-	bool prefer_pmd = false;
-#endif
-#ifdef CONFIG_LKL_EXT_USER_THP
 	/*
-	 * The projector can use a PMD leaf only if the entire cache folio is
-	 * backed by the object.  Keep sub-PMD shmem folios out of managed mms:
-	 * an order-1 folio need not have the quartet owner's PFN colour.
+	 * A PMD leaf requires a complete folio inside the mapped object.
+	 * Managed mms do not use intermediate shmem folio orders.
 	 */
 	if (vmf && fault_mm && lkl_ext_user_mm_managed(fault_mm)) {
 		orders &= BIT(HPAGE_PMD_ORDER);
-		if (quartet_limit < HPAGE_PMD_NR ||
+		if (file_limit < HPAGE_PMD_NR ||
 		    round_down(index, (pgoff_t)HPAGE_PMD_NR) >
-					quartet_limit - HPAGE_PMD_NR)
+					file_limit - HPAGE_PMD_NR)
 			orders = 0;
-		prefer_pmd = !!orders;
 	}
 #endif
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	/*
-	 * Try an eligible PMD folio before populating its cache indices with
-	 * quartets.  On allocation/charge failure shmem_get_folio_gfp() retries
-	 * this function with orders=0, preserving the quartet fallback.
-	 */
-#ifdef CONFIG_LKL_EXT_USER_THP
-	if (!prefer_pmd)
-#endif
-	{
-		folio = lkl_shmem_alloc_quartet(gfp, inode, index, fault_mm);
-		if (folio)
-			return folio;
-	}
-#endif
-
-#line 1785
 
 	if (!IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE))
 		orders = 0;
@@ -2189,8 +1937,7 @@ static bool shmem_should_replace_folio(struct folio *folio, gfp_t gfp)
 
 static int shmem_replace_folio(struct folio **foliop, gfp_t gfp,
 				struct shmem_inode_info *info, pgoff_t index,
-				struct vm_area_struct *vma, struct folio *prepared,
-				bool already_lru)
+				struct vm_area_struct *vma)
 {
 	struct folio *new, *old = *foliop;
 	swp_entry_t entry = old->swap;
@@ -2213,8 +1960,7 @@ static int shmem_replace_folio(struct folio **foliop, gfp_t gfp,
 	}
 #endif
 
-	new = prepared ? prepared :
-		shmem_alloc_folio(gfp, folio_order(old), info, index);
+	new = shmem_alloc_folio(gfp, folio_order(old), info, index);
 	if (!new)
 		return -ENOMEM;
 
@@ -2242,8 +1988,6 @@ static int shmem_replace_folio(struct folio **foliop, gfp_t gfp,
 		xas_next(&xas);
 	}
 	if (!error) {
-		if (prepared)
-			mem_cgroup_uncharge(new);
 		mem_cgroup_replace_folio(old, new);
 		__lruvec_stat_mod_folio(new, NR_FILE_PAGES, nr_pages);
 		__lruvec_stat_mod_folio(new, NR_SHMEM, nr_pages);
@@ -2261,8 +2005,7 @@ static int shmem_replace_folio(struct folio **foliop, gfp_t gfp,
 		 */
 		old = new;
 	} else {
-		if (!already_lru)
-			folio_add_lru(new);
+		folio_add_lru(new);
 		*foliop = new;
 	}
 
@@ -2402,12 +2145,6 @@ static int shmem_swapin_folio(struct inode *inode, pgoff_t index,
 	struct folio *folio = NULL;
 	swp_entry_t swap;
 	int error, nr_pages;
-	struct folio *prepared = NULL;
-	bool prepared_lru_enqueued = false;
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	struct lkl_quartet_cache_group *builder = NULL;
-	bool reserved_owner = false;
-#endif
 
 	VM_BUG_ON(!*foliop || !xa_is_value(*foliop));
 	swap = radix_to_swp_entry(*foliop);
@@ -2487,29 +2224,8 @@ static int shmem_swapin_folio(struct inode *inode, pgoff_t index,
 	 */
 	arch_swap_restore(folio_swap(swap, folio), folio);
 
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	if (nr_pages == 1 && S_ISREG(inode->i_mode)) {
-		reserved_owner = lkl_quartet_cache_is_swap_owner(
-			mapping, index, folio);
-		if (!reserved_owner) {
-			prepared = lkl_shmem_swapin_slot(inode, index, gfp,
-							fault_mm, &builder,
-							&prepared_lru_enqueued);
-			if (IS_ERR(prepared)) {
-				error = PTR_ERR(prepared);
-				prepared = NULL;
-				goto failed;
-			}
-		}
-	}
-	if (reserved_owner && shmem_should_replace_folio(folio, gfp)) {
-		error = -ENOMEM; /* do not displace the shared owner */
-		goto failed;
-	}
-#endif
-	if (prepared || shmem_should_replace_folio(folio, gfp)) {
-		error = shmem_replace_folio(&folio, gfp, info, index, vma,
-					   prepared, prepared_lru_enqueued);
+	if (shmem_should_replace_folio(folio, gfp)) {
+		error = shmem_replace_folio(&folio, gfp, info, index, vma);
 		if (error)
 			goto failed;
 	}
@@ -2519,16 +2235,6 @@ static int shmem_swapin_folio(struct inode *inode, pgoff_t index,
 					swp_to_radix_entry(swap), gfp);
 	if (error)
 		goto failed;
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	if (prepared) {
-		lkl_quartet_cache_complete(mapping, index, prepared, true);
-		if (builder)
-			lkl_quartet_cache_finish(builder);
-		folio_put(prepared); /* group backup, cache now owns the page */
-	} else {
-		lkl_quartet_cache_swapin(mapping, index, folio);
-	}
-#endif
 
 	shmem_recalc_inode(inode, 0, -nr_pages);
 
@@ -2543,13 +2249,6 @@ static int shmem_swapin_folio(struct inode *inode, pgoff_t index,
 	*foliop = folio;
 	return 0;
 failed:
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	if (prepared) {
-		lkl_quartet_cache_complete(mapping, index, prepared, false);
-		if (builder)
-			lkl_quartet_cache_finish(builder);
-	}
-#endif
 	if (!shmem_confirm_swap(mapping, index, swap))
 		error = -EEXIST;
 	if (error == -EIO)
@@ -2667,7 +2366,7 @@ repeat:
 		huge_gfp = limit_gfp_mask(huge_gfp, gfp);
 		folio = shmem_alloc_and_add_folio(vmf, huge_gfp,
 				inode, index, fault_mm, orders
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
+#ifdef CONFIG_LKL_EXT_USER_THP
 				, max_t(pgoff_t,
 					DIV_ROUND_UP_ULL(max_t(loff_t,
 						i_size_read(inode), write_end),
@@ -2686,7 +2385,7 @@ repeat:
 	}
 
 	folio = shmem_alloc_and_add_folio(vmf, gfp, inode, index, fault_mm, 0
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
+#ifdef CONFIG_LKL_EXT_USER_THP
 			, max_t(pgoff_t,
 				DIV_ROUND_UP_ULL(max_t(loff_t,
 					i_size_read(inode), write_end), PAGE_SIZE),

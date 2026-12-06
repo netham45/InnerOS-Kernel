@@ -1,8 +1,7 @@
-/* Fragment shared shmem owners, then grow another shmem file one quartet at a
- * time under pressure. With a 256-MiB LKL guest, 6000 groups should complete;
- * 8192 groups can be OOM-killed but must leave the kernel running. The
- * 32768-group non-quartet control applies the same 256 MiB pressure. The
- * caller checks the core state after the process exits to catch crashes. */
+/* Fragment shared shmem cache, then grow a second shmem file under pressure.
+ * With a 256-MiB LKL guest, 8192 groups must complete and a 32768-group
+ * run may be OOM-killed, but must leave the core healthy. The caller checks
+ * the core state after either outcome. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -79,8 +78,8 @@ int main(int argc, char **argv)
     }
     for (size_t i = 0; i < groups; i++)
         view[i * QUARTET] = (unsigned char)i;
-    /* The no-punch control has the same memory pressure without invoking
-     * reserved-slot removal while the source file is still mapped. */
+    /* The no-punch control stresses reclaim with the same live mappings
+     * but without punching holes in the sparse file cache. */
     if (!getenv("QUARTET_SKIP_PUNCH"))
         for (size_t i = 0; i < groups; i++)
             if (fallocate(source, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,

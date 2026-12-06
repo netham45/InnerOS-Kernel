@@ -452,6 +452,32 @@ dev_virtio_req_slice(struct dev_vreq *req, u32 first, struct dev_iovec *iov, u32
 {
     req_slice(req, first, iov, NULL, count);
 }
+void
+dev_virtio_req_read(struct dev_vreq *req, u32 first, u32 count, void *dest, u32 bytes)
+{
+    struct dev_vreq_item *item = DEV_CONTAINER_OF(req, struct dev_vreq_item, req);
+    const struct vring_desc *desc = &item->chain[item->first];
+    u8 *dst = dest;
+
+    /* With the head outstanding, the same descriptor-lifetime rule as
+     * req_slice applies. Read the payload directly, without an iovec copy. */
+    while (first--)
+        desc = &item->chain[desc->next];
+    for (u32 n = 0; n < count; n++) {
+        u32 len = desc->len;
+
+        if (len > bytes)
+            VIRTIO_PANIC();
+        dev_memcpy(dst, (const void *)(unsigned long)desc->addr, len);
+        dst += len;
+        bytes -= len;
+        if (n + 1 != count)
+            desc = &item->chain[desc->next];
+    }
+    if (bytes != 0)
+        VIRTIO_PANIC();
+}
+
 
 u32
 dev_virtio_req_chain(struct dev_vreq *req, struct dev_iovec *iov, u8 *write, u32 max)

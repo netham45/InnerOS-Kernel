@@ -3,11 +3,12 @@
  * uaccess.c; tests/uaccess_fair_host.c compiles THIS file against an rwsem simulator, so it may use only the names the test stubs: mmap_*lock,
  * atomic_long_read, READ_ONCE/WRITE_ONCE, likely, current->nvcsw/nivcsw, IS_ENABLED, BUILD_BUG_ON, u64).
  *
- * SMP cannot use the UP lockless walk. A queued mmap writer can still be
- * starved on SMP if its wake targets the same CPU as a futex retry loop:
- * the other CPU may be idle, and PREEMPT_NONE does not schedule the holder.
- * After a failed atomic trylock, the sleeping retry must hand the CPU to a
- * queued writer if its read-lock barrier did not already switch tasks.
+ * SMP cannot walk a changing VMA without mmap_lock. A queued writer makes
+ * mmap_read_trylock() fail, but mmap_read_lock() can steal the lock ahead of
+ * that writer. schedule() on a TASK_RUNNING futex caller does not necessarily
+ * give up its native CPU lease: a parked writer waiting for that lease never
+ * gets to acquire mmap_lock. Pass the lease to a native waiter, then rebind
+ * this endpoint before retrying the atomic access.
  *
  * The livelock (slot3 Chrome wedge: futex_wait_setup() spinning 1000+ s with the single LKL CPU lease held):
  *   - Linux's atomic user access (pagefault_disable) used mmap_read_trylock().  rwsem_read_trylock() FAILS whenever ANY waiter is queued
@@ -133,11 +134,10 @@ static inline int lkl_ext_user_rwsem_selftest(struct mm_struct *mm)
 }
 
 #ifdef CONFIG_LKL_SMP
-/* mmap_read_lock may steal a free lock ahead of a queued writer. Its unlock
- * wakes that writer; schedule if the read lock did not already switch tasks,
- * so the writer runs even when it was placed on this non-preemptible CPU.
- * Test contention while holding the read lock, as rwsem_is_contended()
- * requires. The mm slot is an identity token, not a retained reference.
+/* mmap_read_lock() can steal past a queued writer. If the atomic access
+ * failed and the sleeping read did not switch tasks, hand off the native
+ * lease: schedule() on a runnable task alone need not give a parked writer
+ * a CPU. The paired get rebinds this endpoint before its next user access.
  */
 static inline void lkl_ext_user_atomic_miss_barrier_task(struct mm_struct *mm,
 						 struct mm_struct **slot)
@@ -152,8 +152,13 @@ static inline void lkl_ext_user_atomic_miss_barrier_task(struct mm_struct *mm,
 	mmap_read_lock(mm);
 	contended = rwsem_is_contended(&mm->mmap_lock);
 	mmap_read_unlock(mm);
-	if (contended && switches == current->nvcsw + current->nivcsw)
-		schedule();
+	if (contended && switches == current->nvcsw + current->nivcsw) {
+		lkl_cpu_put_for_bind();
+		if (unlikely(lkl_cpu_get() < 0)) {
+			lkl_ops->thread_exit();
+			unreachable();
+		}
+	}
 }
 #else
 /* Remember (per task, keyed by the mm the failed access used) that an atomic access failed.  The key is an identity token, never dereferenced:

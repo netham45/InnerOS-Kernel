@@ -154,8 +154,8 @@ How a selector the hardware cannot resolve (FreeBSD's GDT stops at entry 12) rea
 
 ## Native syscall transport for the i386 vDSO
 
-Boot with `--cmdline 'lkl_ia32_vdso_syscall=1'` to enable the bridge (default
-off). `AT_SYSINFO`, the i386 vDSO time fallbacks, and the vDSO's two signal
+The i386 vDSO syscall bridge is enabled by default; boot with
+`--cmdline 'lkl_ia32_vdso_syscall=0'` to disable it. `AT_SYSINFO`, the i386 vDSO time fallbacks, and the vDSO's two signal
 restorers use a far call to the host's native 64-bit user selector and execute
 `syscall`. The core recognizes the exact return IP in the current ELF32
 task's vDSO and dispatches Linux's i386 syscall table without decoding user

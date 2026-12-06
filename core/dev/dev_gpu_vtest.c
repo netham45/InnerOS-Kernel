@@ -156,8 +156,15 @@ vt_conn_name(struct gpu_dev *g, const struct vt_conn *c, u32 *id)
 }
 
 static u32 vt_stall_lines;
-/* A receive that waited >= 1 s, 5 s and every 30 s: one ring line with what the core sent on this connection.  The server's close line carries `commands=` / `recv_bytes=` of the same socket: bytes the core
- * wrote that the server never read (or a server that stopped reading) show as tx_bytes above its recv_bytes.  Bounded to 64 lines per boot. */
+
+static u64 vt_stall_delay(u32 stage)
+{
+    return stage == 0 ? 1000u : 5000u + (u64)(stage - 1) * 30000u;
+}
+
+/* Report at 1 s, 5 s and every 30 s thereafter, skipping missed checkpoints
+ * if the caller woke late. Byte totals can be matched to the server's close
+ * record. Bounded to 64 lines per boot. */
 static void
 vt_stall_note(struct gpu_dev *g, struct vt_conn *c, u64 start_ms, u32 *stage)
 {
@@ -165,9 +172,9 @@ vt_stall_note(struct gpu_dev *g, struct vt_conn *c, u64 start_ms, u32 *stage)
     u32 id;
     const char *nm;
 
-    if (*stage == 0 ? waited < 1000u : *stage == 1 ? waited < 5000u : waited < 5000u + (u64)(*stage - 1) * 30000u)
+    if (waited < vt_stall_delay(*stage))
         return;
-    (*stage)++;
+    *stage = waited < 5000u ? 1 : 2 + (u32)((waited - 5000u) / 30000u);
     if (vt_stall_lines >= 64u)
         return;
     vt_stall_lines++;
@@ -717,73 +724,6 @@ vt_sync_wait(struct gpu_dev *g, struct vt_conn *c, u32 sync_id, u64 value, int *
     return e;
 }
 
-int
-vt_blob_create(struct gpu_dev *g, struct vt_conn *c, u32 flags, u64 size, u64 blob_id,
-               u32 virgl_res_id, u32 *res_id, int *fd, u32 *peer_errno,
-               int dmem, u64 *pool, u64 *pool_off)
-{
-    u32 req[7], reply[2] = {0, 0}, words = 0;
-    int e;
-
-    *peer_errno = 0;
-    *fd = -1;
-    *pool = 0;
-    *pool_off = 0;
-    req[0] = VT_BLOB_TYPE_HOST3D;
-    req[1] = flags;
-    req[2] = (u32)size;
-    req[3] = (u32)(size >> 32);
-    req[4] = (u32)blob_id;
-    req[5] = (u32)(blob_id >> 32);
-    req[6] = virgl_res_id;
-    e = vt_send_cmd(g, c, VT_CMD_RESOURCE_CREATE_BLOB, req, virgl_res_id ? 7 : 6);
-    if (e == 0)
-        e = vt_reply(g, c, VT_CMD_RESOURCE_CREATE_BLOB, 2, &words);
-    if (e == 0 && words != 1 && words != 2)
-        e = GB_EPROTO;
-    if (e == 0)
-        e = vt_recv(g, c, reply, words * 4u);
-    if (e != 0)
-        return e;
-    if (words == 2 && reply[0] == 0 &&          /* a refusal [0, errno] on the virgl AND the Venus wire (a Venus server used to close the connection instead: the guest lost the context) */
-        (reply[1] == (u32)GB_ENOMEM || reply[1] == (u32)GB_EINVAL)) {
-        *peer_errno = reply[1];                 /* refusal has no descriptor; keep the live connection */
-        return 0;
-    }
-    if (words != 1 || reply[0] == 0 ||
-        (virgl_res_id && reply[0] != virgl_res_id))
-        return GB_EPROTO;
-#if LKL_TARGET_DMEM_POOL
-    if (dmem) {
-        u32 rec[6];                                      /* kind, reserved, pool lo/hi, offset lo/hi */
-
-        e = vt_recv(g, c, rec, sizeof(rec));
-        if (e != 0)
-            return e;
-        if (rec[1] != 0)
-            return GB_EPROTO;
-        if (rec[0] == VT_DMEM_KIND_POOL) {
-            const u64 h = (u64)rec[2] | ((u64)rec[3] << 32), off = (u64)rec[4] | ((u64)rec[5] << 32);
-
-            /* the contract: only a MAPPABLE blob without SHAREABLE / CROSS_DEVICE may be a pool slice, the slice starts on a 16 KiB boundary */
-            if (h == 0 || (off & 16383ull) != 0 || (flags & (VGPU_BLOB_FLAG_SHAREABLE | VGPU_BLOB_FLAG_CROSS_DEVICE)) != 0 || (flags & VGPU_BLOB_FLAG_MAPPABLE) == 0)
-                return GB_EPROTO;
-            *pool = h;
-            *pool_off = off;
-            *res_id = reply[0];
-            return 0;
-        }
-        if (rec[0] != VT_DMEM_KIND_FD || (rec[2] | rec[3] | rec[4] | rec[5]) != 0)
-            return GB_EPROTO;
-    }
-#else
-    (void)dmem;
-#endif
-    e = vt_take_fd(g, c, fd);
-    if (e == 0)
-        *res_id = reply[0];
-    return e;
-}
 
 #if LKL_TARGET_DMEM_POOL
 int
@@ -1354,12 +1294,186 @@ vt_fixed_request(struct gpu_dev *g, struct vt_conn *c, u32 op, const u32 *args,
     x->rx_len = (u8)((2u + nreply) * sizeof(u32));
     x->sent = x->received = 0;
     x->deadline_ms = deadline_ms;
+#if LKL_TARGET_GPU_CTX_TRACE
+    x->started_ms = vt_now_ms();
+    x->stall_stage = 0;
+#endif
     e = vt_fixed_send_step(g, c, 0);
     if (e != 0 && e != GB_EAGAIN) {
         x->len = 0;
         return e == GB_EINVAL ? GB_EPROTO : e;
     }
     return 0;
+}
+
+u64
+vt_fixed_next_check(struct gpu_dev *g, struct vt_conn *c)
+{
+    struct vt_fixed *x = &c->fixed;
+
+#if LKL_TARGET_GPU_CTX_TRACE
+    u64 note;
+
+    vt_stall_note(g, c, x->started_ms, &x->stall_stage);
+    note = x->started_ms + vt_stall_delay(x->stall_stage);
+    if (note < x->deadline_ms && vt_stall_lines < 64u)
+        return note;
+#else
+    (void)g;
+#endif
+    return x->deadline_ms;
+}
+
+int
+vt_blob_start(struct gpu_dev *g, struct vt_conn *c, u32 flags, u64 size, u64 blob_id, u32 virgl_res_id)
+{
+    const u32 req[7] = { VT_BLOB_TYPE_HOST3D, flags, (u32)size, (u32)(size >> 32),
+                         (u32)blob_id, (u32)(blob_id >> 32), virgl_res_id };
+
+    return vt_fixed_request(g, c, VT_CMD_RESOURCE_CREATE_BLOB, req, virgl_res_id ? 7 : 6, 0, vt_deadline(g, c));
+}
+
+/* The host can split any field, including the data byte that carries the
+ * descriptor. Read only up to the next known boundary on the stream. */
+static int
+fixed_read_until(struct gpu_dev *g, struct vt_conn *c, u32 end)
+{
+    struct vt_fixed *x = &c->fixed;
+
+    while (x->received < end) {
+        u32 got;
+        int e;
+
+        if (gpu_should_abort(g))
+            return GB_ECANCELED;
+        if (vt_now_ms() >= x->deadline_ms)
+            return GB_ETIMEDOUT;
+        e = vt_recv_some_flags(g, c, (u8 *)x->rx + x->received, end - x->received, &got, GB_MSG_DONTWAIT);
+        if (e == GB_EINTR || e == DEV_B_ERESTART)
+            return GB_EAGAIN;
+        if (e != 0)
+            return e;
+        if (c->violation)
+            return GB_EPROTO;
+        x->received += got;
+    }
+    return 0;
+}
+
+int
+vt_sync_create_start(struct gpu_dev *g, struct vt_conn *c)
+{
+    const u32 req[2] = {0, 0};
+
+    return vt_fixed_request(g, c, VT_CMD_SYNC_CREATE, req, 2, 1, vt_deadline(g, c));
+}
+
+int
+vt_sync_create_step(struct gpu_dev *g, struct vt_conn *c, u32 *id)
+{
+    const u32 *r = c->fixed.rx;
+    int e = vt_fixed_send_step(g, c, 0);
+
+    if (e == 0)
+        e = fixed_read_until(g, c, 12);
+    if (e != 0)
+        return e;
+    if (r[0] != 1 || r[1] != VT_CMD_SYNC_CREATE || r[2] == 0 || c->nfds != 0)
+        return GB_EPROTO;
+    *id = r[2];
+    return 0;
+}
+
+static int
+fixed_read_fd(struct gpu_dev *g, struct vt_conn *c, u32 end, int *fd)
+{
+    int e = fixed_read_until(g, c, end + 1u);
+
+    if (e != 0)
+        return e;
+    if (c->nfds != 1)
+        return GB_EPROTO;
+    *fd = c->fds[0];
+    c->nfds = 0;
+    return 0;
+}
+
+int
+vt_sync_wait_start(struct gpu_dev *g, struct vt_conn *c, u32 sync_id, u64 value)
+{
+    const u32 req[] = {0, VT_WAIT_INFINITE, sync_id, (u32)value, (u32)(value >> 32)};
+
+    return vt_fixed_request(g, c, VT_CMD_SYNC_WAIT, req, 5, 0, vt_deadline(g, c));
+}
+
+int
+vt_sync_wait_step(struct gpu_dev *g, struct vt_conn *c, int *fd)
+{
+    int e = vt_fixed_send_step(g, c, 0);
+
+    if (e == 0)
+        e = fixed_read_until(g, c, 8);
+    if (e != 0)
+        return e;
+    if (c->fixed.rx[0] != 0 || c->fixed.rx[1] != VT_CMD_SYNC_WAIT)
+        return GB_EPROTO;
+    return fixed_read_fd(g, c, 8, fd);
+}
+
+int
+vt_blob_step(struct gpu_dev *g, struct vt_conn *c, int dmem, struct vt_blob_reply *out)
+{
+    struct vt_fixed *x = &c->fixed;
+    u32 *r = x->rx;
+    u32 end = 12, wanted = x->tx[0] == 7 ? x->tx[8] : 0;
+    int e = vt_fixed_send_step(g, c, 0);
+
+    if (e != 0)
+        return e;
+    e = fixed_read_until(g, c, 8);
+    if (e != 0)
+        return e;
+    if (r[1] != VT_CMD_RESOURCE_CREATE_BLOB || (r[0] != 1 && r[0] != 2))
+        return GB_EPROTO;
+    e = fixed_read_until(g, c, (2u + r[0]) * 4u);
+    if (e != 0)
+        return e;
+    *out = (struct vt_blob_reply){ .fd = -1 };
+    if (r[0] == 2) {
+        if (c->nfds != 0 || r[2] != 0 || (r[3] != GB_ENOMEM && r[3] != GB_EINVAL))
+            return GB_EPROTO;
+        out->peer_errno = r[3];
+        return 0;
+    }
+    if (r[2] == 0 || (wanted != 0 && r[2] != wanted))
+        return GB_EPROTO;
+    out->res_id = r[2];
+#if LKL_TARGET_DMEM_POOL
+    if (dmem) {
+        end += 24;
+        e = fixed_read_until(g, c, end);
+        if (e != 0)
+            return e;
+        if (r[4] != 0)
+            return GB_EPROTO;
+        if (r[3] == VT_DMEM_KIND_POOL) {
+            u32 flags = x->tx[3];
+            u64 handle = (u64)r[5] | ((u64)r[6] << 32), off = (u64)r[7] | ((u64)r[8] << 32);
+
+            if (c->nfds != 0 || handle == 0 || (off & 16383ull) != 0 ||
+                flags != VGPU_BLOB_FLAG_MAPPABLE)
+                return GB_EPROTO;
+            out->pool = handle;
+            out->pool_off = off;
+            return 0;
+        }
+        if (r[3] != VT_DMEM_KIND_FD || (r[5] | r[6] | r[7] | r[8]) != 0)
+            return GB_EPROTO;
+    }
+#else
+    (void)dmem;
+#endif
+    return fixed_read_fd(g, c, end, &out->fd);
 }
 
 int

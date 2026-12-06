@@ -1746,22 +1746,15 @@ int lkl_core_halt(void *td, lkl_u32 timeout_ms)
     if (lkl_ld32(&lkl_keep.proc_up))
         lkl_proc_wake_waiters();      /* WAIT sleepers re-check state and leave */
     /*
-     * With processes (proc_up) the guest's endpoint threads are FreeBSD threads parked inside LKL entries (PID 1, services,
-     * the launcher): lkl_sys_halt() would run threads_cleanup() and free every task's sched_sem while those threads are
-     * still blocked on it (memguard trap: host_op_sem_down on a freed sem from __switch_to).  LKL assumes no user task is
-     * running at that point, so with processes the Linux halt is NOT run at all: the filesystems are synced and unmounted
-     * (ring events) under the launcher, then the endpoints and kthreads are drained exactly like a DEAD core (the path RESET
-     * takes after a fault), and every LKL object is discarded with the blob state at RESET.  A bare boot (no processes) still
-     * halts Linux normally; so does a stop after an orderly PID 1 exit with no process left (poweroff inside the guest).
+     * A process-capable kernel still has endpoint and kernel threads after
+     * PID 1 exits, even if the proc layer reports no live processes. Linux
+     * threads_cleanup() frees their scheduling semaphores while those native
+     * threads can still be waiting on them. Never call lkl_sys_halt() on
+     * this path: unmount under the launcher if it is present, quiesce Linux,
+     * then wake and drain the endpoints as for a DEAD core. A bare K1 boot
+     * (no proc layer or endpoints) can use Linux's normal halt.
      */
     linux_halt = lkl_ld32(&lkl_keep.proc_up) == 0;
-    if (!linux_halt && lkl_ld32(&lkl_keep.pid1_orderly)) {
-        struct lkl_proc_stats ps;
-
-        /* PID 1 already left through reboot/poweroff and nothing else is alive: Linux shut itself down, the orderly stop. */
-        lkl_proc_stats_get(&ps);
-        linux_halt = ps.live == 0;
-    }
     if (start_ns && timeout_ms && !teardown_left(start_ns, timeout_ms)) {
         lkl_core_set_dead(LKL_HOST_DEAD_INTERNAL);
         return LKL_EBUSY;

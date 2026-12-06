@@ -556,6 +556,15 @@ static void exit_mm(void)
 	struct mm_struct *mm = current->mm;
 
 	exit_mm_release(current, mm);
+#ifdef CONFIG_LKL_SMP
+	/*
+	 * futex_exit_release() reads the robust list and mm_release() may
+	 * clear_child_tid, both through external-user uaccess. Drop the last
+	 * task-owned page pin after those reads, before mmput() tears down the
+	 * address space. This also covers direct external PID 1 exit_mm().
+	 */
+	lkl_ext_user_uaccess_reset();
+#endif
 	if (!mm)
 		return;
 	mmap_read_lock(mm);
@@ -979,9 +988,6 @@ void __noreturn do_exit(long code)
 	if (acct)
 		LKL_ACCT_PH_LAP(LKL_CPU_ACCT_PH_EXIT_PRE, acct_pt, acct_po);
 	lkl_exit_stage(4);
-#ifdef CONFIG_LKL_SMP
-	lkl_ext_user_uaccess_reset();
-#endif
 	exit_mm();
 	if (acct)
 		LKL_ACCT_PH_LAP(LKL_CPU_ACCT_PH_EXIT_MM, acct_pt, acct_po);

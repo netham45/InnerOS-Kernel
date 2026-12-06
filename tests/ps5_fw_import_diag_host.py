@@ -93,6 +93,103 @@ class ImportDiagnostics(unittest.TestCase):
                 add_bytes(archive, 'kernel/error.json', json.dumps({'error': reason}).encode())
         return name
 
+    def raw_archive(self, image, *, firmware=None, base=None, size=None, complete=True, error=False,
+                    build=None, discovery_build=None):
+        firmware = firmware or CORPUS['firmware']
+        base = base or CORPUS['base']
+        size = image.stat().st_size if size is None else size
+        layout = {'schema': 1, 'firmware': firmware, 'soc_id': CORPUS['soc_id'],
+                  'text_base': base, 'data_base': hex(int(base, 16) + 0x1000000),
+                  'allproc': hex(int(base, 16) + 0x2000000),
+                  'ksize': size, 'module_info': hex(int(base, 16) + size - PAGE),
+                  'bytes_written': image.stat().st_size, 'complete': complete,
+                  'method': 'preload-modinfo'}
+        if build:
+            layout['build'] = build
+        discovery = {'schema': 1, 'firmware': firmware, 'soc_id': CORPUS['soc_id'],
+                     'text_base': base, 'text_end': hex(min(2 * PAGE, int(CORPUS['text_end'], 16)))
+                     if image.stat().st_size < int(CORPUS['text_end'], 16) else CORPUS['text_end'],
+                     'build': discovery_build or build}
+        archive_path = self.work / 'diagnostics-raw.tar.gz'
+        with tarfile.open(archive_path, 'w:gz') as archive:
+            info = tarfile.TarInfo('kernel/kernel.bin')
+            info.size = image.stat().st_size
+            with image.open('rb') as stream:
+                archive.addfile(info, stream)
+            add_bytes(archive, 'kernel/layout.json', json.dumps(layout).encode())
+            add_bytes(archive, 'kernel/README.txt', b'Import with tools/ps5-fw-import-diag.py\n')
+            add_bytes(archive, 'core/fw/last-layout.json', json.dumps(discovery).encode())
+            add_bytes(archive, 'core/fw/snapshot-progress', b'pid 123 reading raw 0x0 of 0x0\n')
+            if error:
+                add_bytes(archive, 'kernel/error.json', b'{"error":"kernel read failed"}')
+        return archive_path
+
+    def small_raw_image(self):
+        """Small valid image; hammer_time stores a pointer to its end in data."""
+        base = int(CORPUS['base'], 16)
+        image = bytearray(3 * PAGE)
+        pattern = bytes.fromhex('48 c1 e0 1e 48 01 c7 48 89 3d')
+        image[0x100:0x10a] = pattern
+        struct.pack_into('<i', image, 0x10a, 2 * PAGE - 0x10e)
+        struct.pack_into('<Q', image, 2 * PAGE, base + len(image))
+        path = self.work / 'small-raw.bin'
+        path.write_bytes(image)
+        return path
+
+    def test_raw_golden_archive(self):
+        archive = self.raw_archive(require_image('10.60')[1])
+        result = self.run_import(archive, name='raw-golden')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        image = self.work / 'import/raw-golden.bin'
+        with image.open('rb') as stream:
+            self.assertEqual(hashlib.file_digest(stream, 'sha256').hexdigest(), CORPUS['sha256'])
+        self.assertFalse(image.with_suffix('.bin.pages').exists())
+        self.assertTrue((self.work / 'import/raw-golden.fw/snapshot-progress').exists())
+        self.assertTrue(json.loads((self.work / 'import/raw-golden-resolved.json').read_text())['go'])
+
+    def test_raw_incomplete_and_invalid_size_are_rejected(self):
+        image = self.small_raw_image()
+        for name, options in [('read-failed', {'error': True, 'complete': False}),
+                              ('size-mismatch', {'size': image.stat().st_size + PAGE}),
+                              ('no-completion', {'complete': False})]:
+            with self.subTest(name=name):
+                result = self.run_import(self.raw_archive(image, **options), name=name,
+                                         extra=['--text-end', hex(2 * PAGE)])
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertFalse((self.work / f'import/{name}.bin').exists())
+
+    def test_raw_preload_base_mismatch_is_rejected(self):
+        image = self.small_raw_image()
+        # Both layout records agree, but the image's own pointer reveals the real base.
+        archive = self.raw_archive(image, base=hex(int(CORPUS['base'], 16) + PAGE))
+        result = self.run_import(archive, name='wrong-base', extra=['--text-end', hex(2 * PAGE)])
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('preload_metadata-derived text_base differs', result.stderr)
+        self.assertFalse((self.work / 'import/wrong-base.bin').exists())
+
+    def test_raw_unknown_firmware_needs_text_end(self):
+        image = self.small_raw_image()
+        archive = self.raw_archive(image, firmware='0x99990000')
+        result = self.run_import(archive, name='no-envelope')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('supply --text-end', result.stderr)
+        accepted = self.run_import(archive, name='explicit-envelope', extra=['--text-end', hex(2 * PAGE)])
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+
+    def test_raw_build_mismatch_needs_text_end(self):
+        image = self.small_raw_image()
+        archive = self.raw_archive(image, firmware='0x99990000', build='build-A',
+                                   discovery_build='build-B')
+        result = self.run_import(archive, name='wrong-build')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('identity differs', result.stderr)
+
+    def test_raw_build_matched_layout_provides_text_end(self):
+        image = self.small_raw_image()
+        archive = self.raw_archive(image, firmware='0x99990000', build='build-A')
+        result = self.run_import(archive, name='matching-build')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def run_import(self, archive, name='test-golden', extra=()):
         return subprocess.run(['python3', str(TOOL), str(archive), '--name', name,
                                '--output-dir', str(self.work / 'import'), *extra],

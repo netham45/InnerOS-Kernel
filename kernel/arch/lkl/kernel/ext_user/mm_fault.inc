@@ -810,13 +810,10 @@ static int lkl_quartet_show(struct seq_file *m, void *v)
 		refusal[0], refusal[1], refusal[2], refusal[3], refusal[4], refusal[5]);
 	seq_printf(m,
 		"range %ld\nshared_mixed %ld\n"
-		"quartet_cache_orphans %ld\ncache_alloc_fallback %ld\n"
 		"sigbus_erange %ld\nsigbus_eopnotsupp %ld\nsigbus_enomem %ld\nsigbus_eio %ld\nsigbus_vm_fault %ld\n"
 		"sigbus_last_addr %lx\nsigbus_last_cause %lx\n",
 		atomic_long_read(&lkl_kernel_quartet_range),
 		lkl_quartet_shared_mixed_count(),
-		lkl_quartet_cache_orphans_count(),
-		lkl_quartet_cache_fallback_count(),
 		atomic_long_read(&lkl_kernel_sigbus_cause[0]),
 		atomic_long_read(&lkl_kernel_sigbus_cause[1]),
 		atomic_long_read(&lkl_kernel_sigbus_cause[2]),

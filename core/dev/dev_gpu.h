@@ -311,8 +311,12 @@ struct gpu_dev;
  * the guest job and retains the expected context/resource generations. */
 struct vt_fixed {
     u64 deadline_ms;
-    u32 tx[6], rx[7];                /* bounded header and typed reply */
+    u32 tx[9], rx[10];               /* blob can send 7 words and receive header, id, kind record and fd byte */
     u8 len, sent, received, rx_len;  /* byte cursors; len == 0 means idle */
+#if LKL_TARGET_GPU_CTX_TRACE
+    u32 stall_stage;
+    u64 started_ms;
+#endif
 };
 
 struct vt_conn {
@@ -374,14 +378,23 @@ int  vt_get_timelines(struct gpu_dev *g, struct vt_conn *c, u32 *count);   /* GE
 int  vt_context_init(struct gpu_dev *g, struct vt_conn *c);                /* CONTEXT_INIT(4) */
 int  vt_context_init_id(struct gpu_dev *g, struct vt_conn *c, u32 id);
 int  vt_sync_create(struct gpu_dev *g, struct vt_conn *c, u32 *id);
+int  vt_sync_create_start(struct gpu_dev *g, struct vt_conn *c);
+int  vt_sync_create_step(struct gpu_dev *g, struct vt_conn *c, u32 *id);
 struct vt_seg_cursor { u32 seg, off; };
 /* SUBMIT_CMD2: one batch, ring, `nseg` segments of guest memory holding `cmd_bytes` (a multiple of 4) of command bytes, optional sync point (sync_id != 0). */
 int  vt_submit(struct gpu_dev *g, struct vt_conn *c, u32 ring, const struct dev_iovec *seg, u32 nseg, u32 cmd_bytes, u32 sync_id, u64 sync_value);
 int  vt_submit_next(struct gpu_dev *g, struct vt_conn *c, u32 ring, const struct dev_iovec *seg, u32 nseg, struct vt_seg_cursor *cur, u32 cmd_bytes, u32 sync_id, u64 sync_value);
 int  vt_sync_wait(struct gpu_dev *g, struct vt_conn *c, u32 sync_id, u64 value, int *doorbell_fd);   /* *doorbell_fd: a descriptor in the kproc table */
-int  vt_blob_create(struct gpu_dev *g, struct vt_conn *c, u32 flags, u64 size, u64 blob_id,
-                    u32 virgl_res_id, u32 *res_id, int *fd, u32 *peer_errno,
-                    int dmem, u64 *pool, u64 *pool_off); /* virgl_res_id=0 keeps Venus six-word wire; *fd belongs to the kproc table, or -1 with *pool and *pool_off set (dmem: the Venus server answered kind 1) */
+int  vt_sync_wait_start(struct gpu_dev *g, struct vt_conn *c, u32 sync_id, u64 value);
+int  vt_sync_wait_step(struct gpu_dev *g, struct vt_conn *c, int *fd);
+int  vt_blob_start(struct gpu_dev *g, struct vt_conn *c, u32 flags, u64 size, u64 blob_id, u32 virgl_res_id);
+struct vt_blob_reply {
+    u32 res_id, peer_errno;
+    int fd;                         /* kproc descriptor, or -1 for a refusal or a direct-memory slice */
+    u64 pool, pool_off;
+};
+int  vt_blob_step(struct gpu_dev *g, struct vt_conn *c, int dmem, struct vt_blob_reply *out);
+u64 vt_fixed_next_check(struct gpu_dev *g, struct vt_conn *c);
 int  vt_probe_dmem(struct gpu_dev *g, struct vt_conn *c, int *supported);    /* GET_PARAM(VT_PARAM_DMEM_BLOB): *supported = 1 only when the server says valid=1 value=1 on a LKL_TARGET_DMEM_POOL target */
 int  vt_res_unref(struct gpu_dev *g, struct vt_conn *c, u32 res_id);
 int  vt_ping(struct gpu_dev *g, struct vt_conn *c);
@@ -613,6 +626,12 @@ struct gpu_ctx {
     u32 watch_gen;
     struct gpu_retire_lane retire;
     struct gpu_vsub vs;             /* the virgl SUBMIT_3D whose status is pending (vs.job != NULL), see above */
+    u32 pending_wait_ring;          /* ring + 1 while SYNC_WAIT's doorbell descriptor is pending */
+    struct {
+        struct gpu_job *job;
+        struct gpu_res *res;        /* reserved, not visible in the resource hash until a complete reply */
+        u32 report;
+    } blob;
     struct gpu_job *attach_job;      /* outstanding RESOURCE_ATTACH_GLOBAL reply */
     u32 attach_id, attach_vseq;
     struct gpu_job *dq_head, *dq_tail;  /* jobs of this context that arrived while its status was pending, in arrival order (and, behind them, the jobs of contexts that SHARE a resource with it: see `share`) */
@@ -798,6 +817,8 @@ struct gpu_dev {
     /* worker-only state from here on */
     u32 parked_lifetimes;           /* lifetime barriers currently in context FIFOs */
     u32 pending_attaches;           /* worker-owned count of outstanding attach replies */
+    u32 pending_blobs;              /* skip resource-order scans when no blob replies are pending */
+    u32 pending_sync_waits;         /* outstanding doorbell-descriptor replies */
     u8 capset[GPU_CAPSET_MAX];
     u32 capset_len;                 /* 0 = not read yet (atomic: the stats reader looks at it) */
     struct gpu_ctx ctx[GPU_CTX_TABLE];

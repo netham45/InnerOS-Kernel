@@ -52,23 +52,13 @@ The kernel and core projectors implement the following paths:
 1. **Projection (K1).** With quartets on, `LKL_EXT_USER_PROJECT_GRANULE` is 16 KiB. A fault holds `mmap_lock` read and `projection_lock`, samples four PTEs under one PTL, computes access from each PTE/VMA and pins present RAM pages through the native call. A contiguous, aligned group emits the 48-byte MAP fast path; any other layout emits MAP_SLOTS with four offsets and exact per-slot access. The core's native editor cannot expose a stale PA because PTE/notifier revocations run synchronously before Linux replaces or frees its frame. No shared folio moves to repair a granule. Fault-around and sequential prefault are disabled for quartets.
 2. **Anonymous placement (K2).** Before an ordinary anonymous fault allocates a page, a managed private-anonymous, non-uffd VMA whose whole granule is `pte_none` gets one zeroed order-2 buddy allocation. It is split into four independent base folios; each slot of that same VMA is charged and mapped, and unused slots are freed immediately. A failed group allocation or a racing neighbour uses Linux's ordinary one-page path, then MAP_SLOTS if needed. Managed quartet mms never install the shared zero page.
 3. **Special mappings (K6).** The canonical vvar page occupies slot 0 of a split aligned order-2 allocation. Initial vvar/vDSO VMAs use 16 KiB-congruent addresses and physically aligned image storage. Relocated normal RAM pages can use MAP_SLOTS; unowned special PFNs without managed lifetime remain unsupported.
-4. **Diagnostics.** `/proc/lkl_quartet` records classification and projection counters. `shared_mixed` counts projections that actually encounter both shared and private Linux PTEs in a granule; it is not a SIGBUS count. `quartet_shared_rehome` exercises 13 address spaces and 26 fault workers on a growing shared cache file. Its fragmented mode punches/refills a mapped sibling and checks both data visibility and, with `QUARTET_ASSERT_PFN=1`, frame identity. `QUARTET_FILE_CACHE=1` covers ordinary file-cache readahead; `QUARTET_SHARED_SWAP=1` covers partial and whole-group shmem swap-in; the mixed shared/private fixed-address fixture covers the Wine KUSER_SHARED_DATA layout. `projection_lock` serializes native installs/revokes, and detach drains checked installs before native vmspace teardown.
-5. **Shared mappings (tier 2).** The page-cache, regular-file readahead and shmem/tmpfs/memfd paths allocate four ordinary order-0 folios from
-   one aligned physical order-2 block, keyed by the quartet-aligned file offset. A group holds up to three physical holes outside the file or
-   removed by truncate, punch-hole, reclaim or swap-out while any sibling remains in the cache. Each reserved page retains its memcg charge;
-   the last cached member releases the group. Refill and partial swap-in reuse the reserved frame. If the whole group swapped out, the first
-   swap-in allocates a fresh aligned owner and copies the swap-cache content before any page is mapped. No live shared folio migrates.
-   Linux reclaim first freezes a cache folio's reference count at zero; the
-   removal hook records its slot as pending without calling `folio_get()`.
-   Reclaim then unfreezes a reservation reference, skips the physical free,
-   and publishes the slot for reuse. The last member releases all held frames.
-   Those are independent base folios, never compound shmem folios: `CONFIG_TRANSPARENT_HUGEPAGE=n` cannot split compound shmem folios on partial
-   truncation. Failed group allocation returns its real error instead of inserting a single unaligned fallback that native 16 KiB projection cannot
-   represent. This applies before a managed process maps the file because `write(2)` or readahead may instantiate its cache first.
-   Under compaction pressure, Linux's retry of already-split folios has no second split list; a further split attempt must fail cleanly rather than
-   using the absent list as its destination.
-   Generic compaction refuses to migrate a marked cache folio: moving one
-   member to an arbitrary PFN would break every mapper's shared owner.
+4. **Diagnostics.** `/proc/lkl_quartet` records classification and projection counters. `shared_mixed` counts projections that actually encounter both shared and private Linux PTEs in a granule; it is not a SIGBUS count. `quartet_shared_rehome` exercises 13 address spaces and 26 fault workers on a growing shared cache file. Its fragmented mode punches/refills a mapped sibling and checks data visibility through every process; physical frame identity is deliberately not required for independent MAP_SLOTS entries. `QUARTET_FILE_CACHE=1` covers ordinary file-cache readahead; `QUARTET_SHARED_SWAP=1` covers partial and whole-file shmem swap-in; the mixed shared/private fixed-address fixture covers the Wine KUSER_SHARED_DATA layout. `projection_lock` serializes native installs/revokes, and detach drains checked installs before native vmspace teardown.
+5. **Shared mappings (tier 2).** Regular-file page cache, readahead,
+   tmpfs/memfd and swap-in use ordinary Linux order-0 folios. All mapping
+   aliases keep the frame selected by Linux; MAP_SLOTS projects unrelated
+   physical frames in a single native granule without copying or migrating
+   shared pages. Reclaim, compaction, truncate and swap follow Linux's
+   existing per-folio paths without a separate owner registry or reservations.
 6. **Shared layout and faults.** Non-fixed file mappings and shared
    anonymous mappings in managed mms prefer `(VA/PAGE_SIZE - pgoff) & 3 == 0`
    (anonymous shared mappings use offset zero). Fixed page-aligned shared
@@ -88,11 +78,10 @@ The kernel and core projectors implement the following paths:
    grants native write only for that dirty writable PTE.  Writeback
    write-protection is synchronously revoked by the existing PTE/notifier
    path, so the next native write faults through Linux again.
-7. **Tier-2 diagnostics.** `/proc/lkl_quartet` exposes `shared_mixed`,
-   `quartet_cache_orphans` and `cache_alloc_fallback`. A removed quartet
-   member retains its frame and memcg charge while any sibling remains;
-   a nonzero orphan count means a marked cache page could not be matched
-   to its owner registry rather than a normal reclaim or hole punch.
+7. **Tier-2 diagnostics.** `/proc/lkl_quartet` exposes `shared_mixed`
+   for independently projected shared/private granules, the native fault
+   classes and SIGBUS causes. Memory accounting follows Linux's ordinary
+   page-cache, shmem and swap counters; there are no retained cache slots.
 
 
 The generic mutation paths need no quartet-specific reconciliation.  `move_page_tables()` starts an old-range notifier before clearing/moving PTEs;
@@ -140,19 +129,11 @@ gate remains necessary.
 
 * Sony `pmap_enter` has no shortage path: page-table pages come from a preallocated per-domain pool and exhaustion panics. The pool size is unknown. MAP_SLOTS claims the same pool capacity as contiguous MAP.
 * Sony's 10.60 `pmap_enter(prot=0)` returns success without walking or allocating a PT, writing a PTE or charging resident accounting. The initial fwdisc.9 console run on 2026-12-06 hit an init SIGBUS before Steam. Its deferred fault log did not flush before PID 1 panicked, so the exact fault VA is not observed; the nonexistent scaffold is a proven PS5 projector defect, while its direct responsibility for this particular SIGBUS remains an inference. Firmware-backed dark protection creates a genuine V=0 accounted group. The core holds Sony's recursive pmap lock across enter and all four rewrites, clears the software marker, sets Accessed and publishes V=1 on all slots. Sony removal uses V even without the dark marker and balances resident/PT accounting. The corrected path still needs a console gate. Sony `pmap_extract` computes a PA from slot 0 plus the VA's 16 KiB offset, not the independent hardware PTE PA; no Sony VM fault, extraction or physical pinning may operate on a Linux-owned endpoint address. The endpoint's Sony vm_map has only an objectless VM_PROT_NONE/maxNONE placeholder; its trap callback handles Linux faults and the core drives native PTEs and revocations.
-* Quartet cache allocation is attempted for every regular file and regular
-  shmem inode, even before a managed mm maps the file. One partially resident
-  group can reserve three extra charged physical frames. Under tight memory,
-  this costs up to four times the base-page cache footprint per sparse group;
-  reclaiming its last cached member releases all its reservations. There is
-  no unaligned one-page fallback for cache pages that could later be shared.
-* Truncate, hole punch, swap-out and reclaim may remove individual members,
-  but they retain their physical slots while siblings remain. Refill and
-  partial swap-in reuse those slots; after the entire group is gone, swap-in
-  first allocates a fresh owner. Generic compaction declines to move a marked
-  member. `quartet_cache_orphans` indicates an owner-registry mismatch.
-  `shared_mixed` counts independently projected shared/private granules;
-  `cache_alloc_fallback` counts allocation failure or a concurrent builder.
+* MAP_SLOTS must synchronously revoke a native mapping before Linux replaces
+  or frees any of its independent frames. The existing PTE/notifier paths
+  enforce this for reclaim, migration, truncate, hole punch, swap and COW.
+  Ordinary order-0 page-cache folios have no separate quartet reservations,
+  refcount transfer, allocation retry or memcg charge.
 * Special unowned PFNs without managed lifetime (for example an unrelated
   `VM_MIXEDMAP` insertion) remain unsupported. Ordinary RAM and managed
   hostshm slots can coexist in MAP_SLOTS.
