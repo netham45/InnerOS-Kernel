@@ -9,6 +9,10 @@
 #include "window.h"
 #include "lkl_mw.h"
 #include "lkl_ft.h"
+#include "lkl_exit_trace.h"
+
+extern void ps5_exit_trace_step(unsigned step, int detail) __attribute__((weak));
+#define GPU_EXIT_TRACE(step, detail) do { if (ps5_exit_trace_step != NULL) ps5_exit_trace_step((step), (detail)); } while (0)
 
 #define KB (dev_kabi)
 
@@ -3718,6 +3722,7 @@ do_teardown(struct gpu_dev *g)
     void *td = dev_curthread();
     u32 i;
 
+    GPU_EXIT_TRACE(PS5_EX_GPU_TEARDOWN, 0);
     sc_stop(g);                                     /* held flushes complete (their fences signal), the presenter goes, before the resources they read */
     __atomic_store_n(&gx.up, 0, __ATOMIC_SEQ_CST);  /* no new export; the ones in flight finish before the blobs go */
     while (__atomic_load_n(&gx.users, __ATOMIC_SEQ_CST) != 0)
@@ -3730,9 +3735,11 @@ do_teardown(struct gpu_dev *g)
         job_put(g, j);
     }
     g->anchor_tail = NULL;
+    GPU_EXIT_TRACE(PS5_EX_GPU_CONTEXTS, 0);
     for (i = 0; i < GPU_CTX_TABLE; i++)
         if (g->ctx[i].state != GC_FREE)
             ctx_free(g, &g->ctx[i]);
+    GPU_EXIT_TRACE(PS5_EX_GPU_RESOURCES, 0);
     for (i = 0; g->res != NULL && i < GPU_RES_MAX; i++)
         if (g->res[i].state != GR_FREE)
             res_free(g, &g->res[i]);
@@ -3749,6 +3756,7 @@ do_teardown(struct gpu_dev *g)
         }
         job_put(g, j);                            /* no used entry without terminal proof */
     }
+    GPU_EXIT_TRACE(PS5_EX_GPU_BELL_JOIN, 0);
     if (g->bell_up) {
         __atomic_store_n(&g->bell_stop, 1, __ATOMIC_RELEASE);
         (void)DK(kq_op)(td, LKL_KQ_WAKE, g->kq, -1, NULL, NULL, 0, 0);
@@ -3777,6 +3785,7 @@ do_teardown(struct gpu_dev *g)
         g->wl_dir_fd = -1;
         GST_SUB(g, native_fds, 1);
     }
+    GPU_EXIT_TRACE(PS5_EX_GPU_TEARDOWN_END, 0);
 }
 
 /* The worker's idle wait is DEAD-agnostic (HALT flags the core DEAD before the devices go): under DEAD it takes no more guest work (completing a request would run
@@ -3953,6 +3962,7 @@ gpu_shutdown(struct dev_vdev *dev)
 {
     struct gpu_dev *g = (struct gpu_dev *)dev;
     struct gpu_job *j;
+    GPU_EXIT_TRACE(PS5_EX_GPU_STOP, 0);
 
 #if LKL_GPU_REGION_STATS
     hv_line(g, "end");
@@ -3968,6 +3978,7 @@ gpu_shutdown(struct dev_vdev *dev)
     lkl_host_hlock_unlock(g->lock);
     gpu_kick(g);
     if (g->worker_up) {
+        GPU_EXIT_TRACE(PS5_EX_GPU_WORKER_JOIN, 0);
         dev_ops->thread_join(g->worker);
         g->worker_up = 0;
         GST_SUB(g, nthreads, 1);
@@ -3979,6 +3990,7 @@ static void
 gpu_release(struct dev_vdev *dev)
 {
     struct gpu_dev *g = (struct gpu_dev *)dev;
+    GPU_EXIT_TRACE(PS5_EX_GPU_RELEASE, 0);
 
     if (g->dir_fp != NULL)
         (void)DK(fdrop)(g->dir_fp, dev_curthread());

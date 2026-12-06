@@ -23,6 +23,7 @@
 #define PS5_EXIT_H
 
 #include "ps5_abi.h"
+#include "lkl_exit_trace.h"
 
 struct ps5_exit_env {
     /* eventhandler_register(NULL, name, fn, meta, arg, prio): the tag, or NULL */
@@ -47,5 +48,9 @@ int ps5_exit_teardown(void *td);
 /* Result of the last handler run: 0 = never ran, 1 = ran and HALT finished, 2 = ran and HALT returned errno (stored in ps5_exit_last_errno). */
 unsigned ps5_exit_ran(void);
 int ps5_exit_last_errno(void);
+
+/* The controller exit handler is the only trace owner.  Other teardown
+ * threads call this while the handler is active; otherwise it is a no-op. */
+void ps5_exit_trace_step(unsigned step, int detail);
 
 #endif

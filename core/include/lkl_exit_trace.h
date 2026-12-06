@@ -1,0 +1,18 @@
+/* Durable PS5 forced-exit trace stage numbers.  Each 32-byte record in
+ * /data/inneros/native/log/exit-steps.bin is fsynced before the next stage. */
+#ifndef LKL_EXIT_TRACE_H
+#define LKL_EXIT_TRACE_H
+
+enum ps5_exit_step {
+    PS5_EX_ENTRY = 1, PS5_EX_DEAD, PS5_EX_HALT_BEGIN, PS5_EX_HALT_END,
+    PS5_EX_HALT_RETRY, PS5_EX_PTRES_BEGIN, PS5_EX_PTRES_END,
+    PS5_EX_RAM_BEGIN, PS5_EX_EXPORTS_END, PS5_EX_DMEM_END,
+    PS5_EX_DMAP_END, PS5_EX_RAM_END, PS5_EX_EXIT_DONE,
+    PS5_EX_PROC_BEGIN, PS5_EX_PROC_END, PS5_EX_NET_END,
+    PS5_EX_DEV_BEGIN, PS5_EX_DEV_END, PS5_EX_HOST_END,
+    PS5_EX_GPU_STOP, PS5_EX_GPU_WORKER_JOIN, PS5_EX_GPU_TEARDOWN,
+    PS5_EX_GPU_CONTEXTS, PS5_EX_GPU_RESOURCES, PS5_EX_GPU_BELL_JOIN,
+    PS5_EX_GPU_TEARDOWN_END, PS5_EX_GPU_RELEASE,
+};
+
+#endif

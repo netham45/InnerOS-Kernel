@@ -2,6 +2,7 @@
  * ps5_ram.c - see ps5_ram.h.  Position independent, no libc; kernel calls only through ps5_mm_adapt (ps5_mm_raw_get) and ps5_adapt (page_block_alloc/free for the template).
  */
 #include "ps5_ram.h"
+#include "ps5_exit.h"
 #include "ps5_fw.h"
 #include "ps5_mm_adapt.h"
 #include "mm_pte.h"
@@ -1968,9 +1969,12 @@ int ps5_ram_audit(void)
 void ps5_ram_exit_cleanup(int halt_errno)
 {
     ps5_ram_revoke_exports();
+    ps5_exit_trace_step(PS5_EX_EXPORTS_END, 0);
     ps5_ram_quiesce_reset();
     ps5_dmem_drop_all();                     /* the controller is gone: the kernel frees its direct memory right after this handler */
+    ps5_exit_trace_step(PS5_EX_DMEM_END, 0);
     dmap_wb_restore();                       /* a crash or kill: the kernel frees the donor's direct memory right after this handler whatever HALT said, so the DMAP alias goes back to UC NOW (a guest that did not stop is already declared DEAD); the TABLE stays when HALT failed */
+    ps5_exit_trace_step(PS5_EX_DMAP_END, 0);
     if (AR.mapped)
         (void)ram_arena_step(LKL_RAM_ARENA_UNMAP);                      /* a self-test arena left behind by a dying donor */
     if (halt_errno == 0) {
@@ -1983,6 +1987,7 @@ void ps5_ram_exit_cleanup(int halt_errno)
         lkl_printf("ps5: ram exit cleanup: HALT failed (errno %d): donated RAM and pages stay as they are\n", halt_errno);
     }
     (void)ps5_ram_audit();
+    ps5_exit_trace_step(PS5_EX_RAM_END, 0);
 }
 
 /* ---- direct-memory pools (LKL_CTL_DMEMPOOL) ---------------------------------------------------------------------------------------------------------- */

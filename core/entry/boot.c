@@ -33,6 +33,10 @@
 #include "vec_fast.h"
 #include "vec_trace.h"
 #include "host_internal.h"
+#include "lkl_exit_trace.h"
+
+extern void ps5_exit_trace_step(unsigned step, int detail) __attribute__((weak));
+#define EXIT_TRACE(step, detail) do { if (ps5_exit_trace_step != NULL) ps5_exit_trace_step((step), (detail)); } while (0)
 
 /* Lease-owner check (kernel irq.c): armed after BOOT in test blobs only, see struct lkl_snap_core irq_lease_*. */
 extern void lkl_irq_lease_check_enable(_Bool on);
@@ -391,7 +395,9 @@ extern int lkl_target_prof_stop(void);
 static void dev_fini_worker(void *unused)
 {
     (void)unused;
+    EXIT_TRACE(PS5_EX_DEV_BEGIN, 0);
     lkl_dev_fini();
+    EXIT_TRACE(PS5_EX_DEV_END, 0);
     lkl_core_host_ops.thread_detach();
     lkl_st32(&lkl_keep.dev_up, 0);
     __atomic_store_n(&dev_worker_done, 1, __ATOMIC_RELEASE);
@@ -449,6 +455,7 @@ int lkl_core_teardown(lkl_u32 timeout_ms)
         TEARDOWN_BUSY("frame", 0, 0);
         return LKL_EBUSY;
     }
+    EXIT_TRACE(PS5_EX_PROC_BEGIN, 0);
     while (lkl_ld32(&lkl_keep.proc_up)) {
         /* endpoints must be gone (Linux killed them / DEAD exit1'd them) before LKL memory is freed */
         lkl_proc_wake_waiters();
@@ -462,6 +469,7 @@ int lkl_core_teardown(lkl_u32 timeout_ms)
         }
         lki->pause_sbt("lklproc", SBT_10MS, 0, 0);
     }
+    EXIT_TRACE(PS5_EX_PROC_END, 0);
     if (lkl_ld32(&lkl_keep.net_up)) {
         lkl_net_stats(&net_saved);          /* counters die with the fini: kept for the closing ring events */
         net_saved_valid = 1;
@@ -478,6 +486,7 @@ int lkl_core_teardown(lkl_u32 timeout_ms)
         }
         lki->pause_sbt("lklnet", SBT_10MS, 0, 0);
     }
+    EXIT_TRACE(PS5_EX_NET_END, 0);
     while (lkl_bridge_fini() != 0) {    /* closes every native bridge socket and stops the lkl-bridge kthread; withdraws the op table */
         if (!teardown_left(start_ns, timeout_ms)) {
             TEARDOWN_BUSY("bridge", 0, 0);
@@ -586,6 +595,7 @@ int lkl_core_teardown(lkl_u32 timeout_ms)
         }
         lkl_st32(&lkl_keep.host_up, 0);
         lkl_st32(&lkl_keep.prepared, 0);
+        EXIT_TRACE(PS5_EX_HOST_END, 0);
     }
     td_last_what = (const char *)0;     /* the next session's first refusal is a change again */
     return 0;

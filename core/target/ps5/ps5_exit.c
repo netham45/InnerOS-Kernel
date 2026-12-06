@@ -4,12 +4,15 @@
 #include "ps5_exit.h"
 #include "ps5_fw.h"
 #include "lkl_keep.h"
+#include "lkl_kabi.h"
+#include "lkl_kimports.h"
 #include "lkl_host.h"
 #include "ps5_ram.h"
 #include "ps5_pri.h"
 #include <stddef.h>
 
 extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
+extern struct lkl_kabi lkl_core_kabi;
 extern int ps5_halt_bounded(void *td, unsigned timeout_ms);          /* ps5_stage.c, shared with FINI */
 extern int ps5_exit_halt_needed(void);                                 /* ps5_stage.c: like ps5_halt_needed(), but a core that never booted stays as it is */
 extern volatile void *ps5_teardown_td;                                /* ps5_adapt.c: this thread's bounded sleeps are not interruptible */
@@ -23,6 +26,8 @@ static struct {
     void *controller;                   /* struct proc * of the bound process; NULL once the handler has fired */
     unsigned bound;
     unsigned armed;
+    unsigned trace_seq;
+    unsigned trace_error;
     unsigned inside;                    /* threads currently inside the handler body */
     unsigned ran;
     int last_errno;
@@ -87,12 +92,85 @@ static void *curthread(void)
 #endif
 }
 
+/* A separate kernel open for every stage works on both the exiting controller's
+ * thread and the device-finalizer's kproc thread (their fd tables differ).
+ * Never hold a descriptor across a teardown boundary.  A failed trace is
+ * diagnostic only: it must not strand the donor's process_exit handler. */
+void ps5_exit_trace_step(unsigned step, int detail)
+{
+#ifndef PS5_HOST_TEST
+    static const char path[] = "/data/inneros/native/log/exit-steps.bin";
+    struct {
+        unsigned magic, sequence, stage;
+        int detail;
+        unsigned state, reserved;
+        ps5_u64 tsc;
+    } record;
+    struct { const void *base; unsigned long len; } iov;
+    unsigned long long uio[16] = {0};
+    const struct lkl_kabi *k = &lkl_core_kabi;
+    void *td;
+    unsigned seq;
+    int fd, e;
+
+    if (!__atomic_load_n(&ex.inside, __ATOMIC_ACQUIRE))
+        return;
+    seq = __atomic_fetch_add(&ex.trace_seq, 1u, __ATOMIC_RELAXED);
+    td = curthread();
+    if (td == NULL || k->sizeof_uio == 0 || k->sizeof_uio > sizeof(uio) ||
+        k->uio_uio_iov == LKL_KABI_ABSENT || k->uio_uio_iovcnt == LKL_KABI_ABSENT ||
+        k->uio_uio_offset == LKL_KABI_ABSENT || k->uio_uio_resid == LKL_KABI_ABSENT ||
+        k->uio_uio_segflg == LKL_KABI_ABSENT || k->uio_uio_td == LKL_KABI_ABSENT ||
+        lkl_core_imports.kern_openat == NULL || lkl_core_imports.kern_pwritev == NULL ||
+        lkl_core_imports.kern_fsync == NULL || lkl_core_imports.kern_close == NULL)
+        return;
+    e = lkl_core_imports.kern_openat(td, -100, path, (int)k->k_UIO_SYSSPACE,
+                                     seq == 0 ? 0x601 : 0x201, 0600); /* O_WRONLY|O_CREAT, first record O_TRUNC */
+    if (e != 0)
+        goto failed;
+    fd = (int)*(const long *)((const char *)td + k->thread_td_retval);
+    record.magic = 0x58454b4c;       /* "LKEX" in little endian */
+    record.sequence = seq;
+    record.stage = step;
+    record.detail = detail;
+    record.state = lkl_ld32(&lkl_keep.state);
+    record.reserved = 0;
+    record.tsc = __builtin_ia32_rdtsc();
+    iov.base = &record;
+    iov.len = sizeof(record);
+    *(const void **)((char *)uio + k->uio_uio_iov) = &iov;
+    *(int *)((char *)uio + k->uio_uio_iovcnt) = 1;
+    *(ps5_u64 *)((char *)uio + k->uio_uio_offset) = (ps5_u64)seq * sizeof(record);
+    *(ps5_u64 *)((char *)uio + k->uio_uio_resid) = sizeof(record);
+    *(int *)((char *)uio + k->uio_uio_segflg) = (int)k->k_UIO_SYSSPACE;
+    *(void **)((char *)uio + k->uio_uio_td) = td;
+    e = lkl_core_imports.kern_pwritev(td, fd, uio, (ps5_u64)seq * sizeof(record));
+    if (e == 0 && *(ps5_u64 *)((char *)uio + k->uio_uio_resid) != 0)
+        e = 5;                      /* EIO: never claim a partial record was flushed */
+    if (e == 0)
+        e = lkl_core_imports.kern_fsync(td, fd, 0);
+    (void)lkl_core_imports.kern_close(td, fd);
+failed:
+    if (e != 0 && __atomic_exchange_n(&ex.trace_error, 1u, __ATOMIC_RELAXED) == 0)
+        lkl_printf("ps5: process_exit: durable trace failed at step %u errno %d\n", step, e);
+#else
+    (void)step;
+    (void)detail;
+#endif
+}
+
 int ps5_exit_teardown(void *td)
 {
     if (!ps5_exit_halt_needed())
         return 0;                                                   /* INIT only or a BOOT that never started: nothing runs, nothing maps guest memory */
+    ps5_exit_trace_step(PS5_EX_DEAD, 0);
     lkl_core_set_dead(LKL_HOST_DEAD_CONTROLLER);
-    return ps5_halt_bounded(td, PS5_EXIT_HALT_MS);
+    ps5_exit_trace_step(PS5_EX_HALT_BEGIN, 0);
+    {
+        int e = ps5_halt_bounded(td, PS5_EXIT_HALT_MS);
+        ps5_exit_trace_step(PS5_EX_HALT_END, e);
+        return e;
+    }
 }
 
 static int ps5_exit_is_controller(void *proc)
@@ -112,6 +190,7 @@ static void ps5_exit_handler(void *arg, void *proc)
     if (!__atomic_compare_exchange_n(&ex.armed, &expect, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return;                                                     /* another thread of the process got here first */
     __atomic_add_fetch(&ex.inside, 1, __ATOMIC_SEQ_CST);
+    ps5_exit_trace_step(PS5_EX_ENTRY, 0);
     td = curthread();
     lkl_printf("ps5: process_exit: the controller process %p exited (core state %u): DEAD + bounded HALT\n", proc, lkl_ld32(&lkl_keep.state));
     ps5_teardown_td = td;
@@ -123,6 +202,7 @@ static void ps5_exit_handler(void *arg, void *proc)
      * returned, the app's watchdog exited it, the console was gone).  A stuck exiting process is the lesser evil: retry the (idempotent, DEAD-state) drain until it succeeds, one bounded HALT at a time.
      */
     for (tries = 0; e != 0; ) {
+        ps5_exit_trace_step(PS5_EX_HALT_RETRY, (int)(tries + 1u));
         tries++;
         if (tries == 1 || tries % PS5_EXIT_RETRY_LOG == 0)
             lkl_printf("ps5: process_exit: HALT returned errno %d (state %u), try %u: the core is not quiescent, this exit WAITS (the donor's memory must not go back while a guest may run)\n", e,
@@ -133,13 +213,17 @@ static void ps5_exit_handler(void *arg, void *proc)
         e = ps5_exit_teardown(td);
     }
     ps5_teardown_td = NULL;
+    ps5_exit_trace_step(PS5_EX_PTRES_BEGIN, 0);
     for (tries = 0; ps5_ram_ptres_release() != 0; ) {                /* the guest's page-table reserve is donated memory: Sony's pool must not list it when the kernel frees the donor's direct memory (stuck, memory-safe: same rule as HALT) */
         if (++tries == 1 || tries % PS5_EXIT_RETRY_LOG == 0)
             lkl_printf("ps5: process_exit: the page-table reserve still has pages in use, try %u: this exit WAITS\n", tries);
         env->pause();
     }
+    ps5_exit_trace_step(PS5_EX_PTRES_END, 0);
     ps5_pri_exit_dump();                                            /* the policy counters of the session (HALT boost outcome, ceiling leaks by site) into the ring the next loader session reads */
+    ps5_exit_trace_step(PS5_EX_RAM_BEGIN, 0);
     ps5_ram_exit_cleanup(e);                                        /* donated RAM, exports and a self-donor's pages: before the kernel frees the process's memory (docs/PS5_FULL_SYSTEM_RAM_DESIGN.md 4) */
+    ps5_exit_trace_step(PS5_EX_EXIT_DONE, e);
     ex.last_errno = e;
     lkl_printf("ps5: process_exit: HALT returned errno %d (state %u)\n", e, lkl_ld32(&lkl_keep.state));
     __atomic_store_n(&ex.controller, NULL, __ATOMIC_RELEASE);
@@ -165,6 +249,8 @@ int ps5_exit_bind(const struct ps5_bases *b, void *td)
         if (proc == NULL)
             return 2;
         ex.ran = 0;
+        ex.trace_seq = 0;
+        ex.trace_error = 0;
         ex.last_errno = 0;
         __atomic_store_n(&ex.armed, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&ex.controller, proc, __ATOMIC_RELEASE);
@@ -176,6 +262,8 @@ int ps5_exit_bind(const struct ps5_bases *b, void *td)
     ex.armed = 1;
     ex.ran = 0;
     ex.last_errno = 0;
+    ex.trace_seq = 0;
+    ex.trace_error = 0;
     tag = env->reg(event_name, ps5_exit_handler, event_meta, &ex, PS5_EXIT_PRIORITY);
     if (tag == NULL) {
         ex.controller = NULL;
