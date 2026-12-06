@@ -65,7 +65,7 @@ jobs:
         uses: ./.github/actions/build-cache
         with:
           mode: restore
-          paths: ${{ steps.kernel.outputs.path }}
+          paths: ${{ steps.kernel.outputs.paths }}
           key: kernel-lkl-v2-ubuntu24-${{ steps.kernel.outputs.key }}
           cap: 450000000
       - name: Restore the PS5 compiler seed on an LKL miss
@@ -112,7 +112,7 @@ jobs:
         uses: ./.github/actions/build-cache
         with:
           mode: save
-          paths: ${{ steps.kernel.outputs.path }}
+          paths: ${{ steps.kernel.outputs.paths }}
           key: kernel-lkl-v2-ubuntu24-${{ steps.kernel.outputs.key }}
           cap: 450000000
       - name: Save the PS5 compiler seed

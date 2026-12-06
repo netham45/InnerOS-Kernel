@@ -29,7 +29,12 @@ case "$mode" in
     identity)
         key=$(run ps5/release/build-core.sh "$CORE_BUILD_NAME" core-kernel-identity)
         [[ $key =~ ^[a-f0-9]{64}$ ]]
-        printf 'key=%s\npath=%s/kernel-v1/entries/%s\n' "$key" "$cache" "$key" >> "$GITHUB_OUTPUT"
+        entry="$cache/kernel-v1/entries/$key"
+        {
+            printf 'key=%s\npaths<<CI_KERNEL_OUTPUTS\n%s/complete.json\n' "$key" "$entry"
+            PYTHONPATH=core/build python3 -c 'import sys; from kernel_cache import OUTPUTS; print(*(sys.argv[1] + "/kernel/" + name for name in OUTPUTS), sep="\n")' "$entry"
+            printf 'CI_KERNEL_OUTPUTS\n'
+        } >> "$GITHUB_OUTPUT"
         printf 'INNEROS_KERNEL_IMAGE id=%s kernel=%s\n' "$image_id" "$key"
         printf 'toolchain=%s\n' "$( { printf '%s\n' "$image_id"; run ccache --version; } | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
         ;;
