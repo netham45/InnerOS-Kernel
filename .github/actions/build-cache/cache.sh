@@ -34,8 +34,19 @@ unpack() {
     echo 'hit=true' >> "$GITHUB_OUTPUT"
 }
 
-resolve() {
-    oras resolve "${auth_args[@]}" "$1:$2" 2>/dev/null
+tags_for() {
+    oras repo tags "${source_auth[@]}" "$1" 2>/dev/null
+}
+
+published_tag() {
+    local input=$1 tag
+    while IFS= read -r tag; do
+        if [[ $tag == "$input" || ( $tag == "$input."* && ${tag#"$input."} =~ ^[a-f0-9]{16}$ ) ]]; then
+            printf '%s\n' "$tag"
+            return 0
+        fi
+    done < <(LC_ALL=C sort <<< "$2")
+    return 1
 }
 
 auth_args=()
@@ -55,8 +66,13 @@ prune() {
     family=$(sed -E 's/-[a-f0-9]{64}(-[0-9]{4}-[0-9]{2}-[0-9]{2})?$//' <<< "$key")
     [[ $family != "$key" ]] || return 0
     local api="users/$owner/packages/container/$package/versions"
-    versions=$(GH_TOKEN=$CACHE_TOKEN gh api --paginate --slurp "$api?per_page=100" \
-        --jq "add | map(select((.metadata.container.tags | length) == 1 and (.metadata.container.tags[0] | startswith(\"$family-\")))) | sort_by(.created_at) | reverse | .[2:] | .[].id") || return
+    versions=$(GH_TOKEN=$CACHE_TOKEN gh api --paginate --slurp "$api?per_page=100" | jq -r --arg family "$family-" '
+        add | map(select((.metadata.container.tags | length) == 1)
+        | .tag = .metadata.container.tags[0] | select(.tag | startswith($family))
+        | .key = (.tag | sub("\\.[a-f0-9]{16}$"; "")))
+        | group_by(.key) | map(sort_by(.tag))
+        | sort_by(.[0].created_at) | reverse | to_entries[]
+        | (if .key < 2 then .value[1:] else .value end)[] | .id') || return
     for id in $versions; do
         GH_TOKEN=$CACHE_TOKEN gh api -X DELETE "$api/$id" || return
     done
@@ -64,7 +80,7 @@ prune() {
 
 case "$mode" in
     restore)
-        if [[ -n $CACHE_MATCHED && ( "$CACHE_MATCHED" == "$key" || ( -n $CACHE_SEED && "$CACHE_MATCHED" == "$CACHE_SEED"* ) ) ]]; then
+        if [[ $CACHE_MATCHED == "$key" ]]; then
             unpack "$CACHE_MATCHED" actions
             exit
         fi
@@ -73,16 +89,32 @@ case "$mode" in
         if [[ -n $CACHE_SEED ]]; then
             for i in {1..7}; do candidates+=("$CACHE_SEED$(date -u -d "$i days ago" +%F)"); done
         fi
+        sources=("$registry")
+        [[ -z $CACHE_FALLBACK ]] || sources+=("ghcr.io/$CACHE_FALLBACK")
+        declare -A tags
+        for source in "${sources[@]}"; do
+            source_auth=()
+            if [[ $source == "$registry" ]]; then source_auth=("${auth_args[@]}"); fi
+            tags[$source]=$(tags_for "$source") || tags[$source]=''
+        done
+        download="$stage/registry"
         for matched in "${candidates[@]}"; do
-            for source in "$registry" ${CACHE_FALLBACK:+"ghcr.io/$CACHE_FALLBACK"}; do
-                digest=$(resolve "$source" "$matched") || continue
+            if [[ $CACHE_MATCHED == "$matched" ]]; then
+                unpack "$matched" actions
+                exit
+            fi
+            for source in "${sources[@]}"; do
+                tag=$(published_tag "$matched" "${tags[$source]}") || continue
+                source_auth=()
+                if [[ $source == "$registry" ]]; then source_auth=("${auth_args[@]}"); fi
+                digest=$(oras resolve "${source_auth[@]}" "$source:$tag" 2>/dev/null) || continue
                 [[ $digest =~ ^sha256:[a-f0-9]{64}$ ]] || continue
                 echo "INNEROS_CACHE manifest=$source@$digest"
-                if oras pull "${auth_args[@]}" --no-tty --output "$stage" "$source@$digest"; then
-                    unpack "$matched" "$source"
+                if oras pull "${source_auth[@]}" --no-tty --output "$download" "$source@$digest"; then
+                    stage=$download unpack "$matched" "$source"
                     exit
                 fi
-                rm -f -- "$stage/input.json" "$stage/payload.tar.zst"
+                rm -f -- "$download/input.json" "$download/payload.tar.zst"
             done
         done
         report miss all "$key" 0
@@ -123,15 +155,21 @@ case "$mode" in
             echo '::warning::CI cache registry authentication failed'
             exit 0
         fi
-        if resolve "$registry" "$key" >/dev/null; then
+        source_auth=("${auth_args[@]}")
+        if published_tag "$key" "$(tags_for "$registry")" >/dev/null; then
             report already-present "$registry" "$key" "$bytes"
             exit 0
         fi
+        # Tags include the writer ID so simultaneous misses never overwrite
+        # an existing archive. Readers deterministically prefer the first
+        # run; retention removes duplicate versions of the same input.
+        tag="$key.$(printf '%012x%04x' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT")"
+        [[ ${#tag} -le 128 ]]
         started=$SECONDS
         if oras push "${auth_args[@]}" --no-tty \
             --artifact-type application/vnd.inneros.ci-cache.v2 \
             --annotation "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-            "$registry:$key" input.json:application/json payload.tar.zst:application/zstd; then
+            "$registry:$tag" input.json:application/json payload.tar.zst:application/zstd; then
             SECONDS=$(( SECONDS - started ))
             report saved "$registry" "$key" "$bytes"
             prune || echo "::warning::CI cache registry retention could not prune $key"
