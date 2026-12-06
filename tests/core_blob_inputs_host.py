@@ -97,6 +97,19 @@ class ControllerInputsTests(unittest.TestCase):
         self.assertIn(Path('vendor/xterm/main.js'), self.selected())
         self.assertEqual(includes.controller_roots(self.root), ['include', 'host/freebsd'])
 
+    def test_ps5_target_header_closure_includes_firmware_inputs(self):
+        self.file('core/include/lkl_target.h', '#include "ps5_fw.h"\n')
+        self.file('core/target/ps5/ps5_fw.h',
+                  '#include "ps5_abi.h"\n#include "ps5_fw_ids.h"\n')
+        self.file('core/target/ps5/ps5_abi.h', 'typedef unsigned long ps5_u64;\n')
+        self.file('core/target/ps5/ps5_fw_ids.h', '#define PS5_FW_COUNT 2\n')
+        selected, _ = includes.closure(
+            self.root, [Path('core/include/lkl_target.h')],
+            includes.controller_roots(self.root) + ['core/target/ps5'])
+        self.assertEqual(set(selected), {Path(name) for name in (
+            'core/include/lkl_target.h', 'core/target/ps5/ps5_fw.h',
+            'core/target/ps5/ps5_abi.h', 'core/target/ps5/ps5_fw_ids.h')})
+
     def test_private_copy_contains_and_hashes_every_external_build_input(self):
         def git(*args):
             if args == ('rev-parse', 'HEAD'):

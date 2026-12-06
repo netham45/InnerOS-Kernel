@@ -13,7 +13,7 @@ def snapshot(output, elf_path, blob, contract, provenance, config):
     if temporary.exists():
         shutil.rmtree(temporary)
     temporary.mkdir()
-    roots = controller_roots(ROOT)
+    roots = controller_roots(ROOT) + ['core/target/ps5']
     entries = sorted(path.relative_to(ROOT) for path in (ROOT / 'core/include').glob('*.h'))
     entries += controller_inputs(ROOT)
     selected, system_headers = closure(ROOT, entries, roots)
