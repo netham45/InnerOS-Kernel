@@ -39,6 +39,6 @@ def layout(cc=None, include_dir=None):
     code += 'printf("header_size %zu\\n", sizeof(struct lkl_blob_header));\nreturn 0; }\n'
     with tempfile.TemporaryDirectory(prefix='lkl-layout-') as tmp:
         exe = str(Path(tmp) / 'layout')
-        subprocess.run([cc or os.environ.get('CORE_CC', 'gcc'), *target_defines(), '-I' + str(include_dir), '-I' + str(ROOT / 'core/entry'), '-x', 'c', '-', '-o', exe], input=code, text=True, check=True)
+        subprocess.run([cc or os.environ.get('CORE_CC', 'gcc'), *target_defines(), '-I' + str(include_dir), '-I' + str(ROOT / 'core/entry'), '-I' + str(ROOT / 'core/target/ps5'), '-x', 'c', '-', '-o', exe], input=code, text=True, check=True)
         text = subprocess.check_output([exe], text=True)
     return {parts[0]: tuple(map(int, parts[1:])) for line in text.splitlines() if (parts := line.split())}
