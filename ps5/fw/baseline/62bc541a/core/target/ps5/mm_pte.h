@@ -1,0 +1,67 @@
+/*
+ * mm_pte.h - core-owned 4 KiB protection of a 16 KiB-mapped user granule (docs/PS5_PORT_PLAN.md 5.4, WP-M3).  Owner: Ps5Mem.
+ *
+ * pmap_enter maps one 16 KiB descriptor as four 4 KiB PTEs; the pmap API cannot change one of them.  This module locates the four PTEs of a mapped
+ * group (walk pmap+0x20 through the DMAP) and rewrites the protection bits of single slots under the pmap lock (pmap+0x18), invalidating each changed
+ * slot with pmap_invalidate_4k (a group with several changes: pmap_invalidate_page).  Only bits V, U, RW and NX are ever written; the PA field, the accessed/dirty
+ * bits, the wired/managed software bits and Sony's protection-code bits 52..55/58 are preserved (PTE bit semantics: B1_pmap.md Q7).
+ *
+ * Hole encoding (a slot Linux has no mapping for, or PROT_NONE): V stays SET, U and RW are clear, NX is set.  The user gets a protection fault
+ * (error code P=1), never a mapping of whatever the owner frame holds, and Sony's own removal logic keeps seeing a live group: pmap_remove's one-group fast
+ * path tests PTE0 & (V | b52 | b54) and would skip the whole group if slot 0 were a V=0 hole (ps5_mm_adapt.h).
+ *
+ * Access encoding: LKL_MM_PROT_READ 1 | WRITE 2 | EXEC 4; x86 has no write-only or execute-only mapping, so a nonzero access always includes READ.
+ * Return values are negative errnos (-2 ENOENT: the group has no page-table path or PTE0 is not valid: nothing is mapped there; -22 EINVAL).
+ */
+#ifndef PS5_MM_PTE_H
+#define PS5_MM_PTE_H
+
+#include "ps5_mm_adapt.h"
+
+#define PS5_PTE_V       (1ull << 0)
+#define PS5_PTE_RW      (1ull << 1)
+#define PS5_PTE_U       (1ull << 2)
+#define PS5_PTE_PS      (1ull << 7)
+#define PS5_PTE_NX      (1ull << 63)
+#define PS5_PTE_FRAME   0x000ffffffffff000ull
+#define PS5_PTE_SEEN    0x0050000000000001ull    /* the "entry present" mask Sony's walkers test (V | b52 | b54) */
+
+#define PS5_ACC_R 1u
+#define PS5_ACC_W 2u
+#define PS5_ACC_X 4u
+
+/* Pure encoders (host-tested without a kernel). */
+unsigned ps5_pte_access(ps5_u64 pte);                         /* user access a PTE grants: 0 for V=0 or U=0 */
+ps5_u64 ps5_pte_with_access(ps5_u64 pte, unsigned access);    /* the PTE with exactly that access; 0 => hole encoding */
+
+/* Locate the four PTEs of the group at va (16 KiB aligned) WITHOUT locking: for the caller that already holds the pmap lock.  NULL when no leaf path exists. */
+volatile ps5_u64 *ps5_pte_locate(void *pmap, ps5_u64 va);
+
+/* Snapshot of the group under the pmap lock: pte[4] and the per-slot accessible mask (bit i = slot i grants user access).  0, or -ENOENT. */
+int ps5_pte_read(void *pmap, ps5_u64 va, ps5_u64 pte[4], unsigned *accessible);
+
+/* Set slot i of the group to want[i] for every i in slot_mask.  Returns the number of PTEs changed (>= 0) or -ENOENT/-EINVAL; *accessible (optional) = the accessible
+ * mask after the edit (0 means the group holds no accessible slot: the caller may remove it). */
+int ps5_pte_set(void *pmap, ps5_u64 va, unsigned slot_mask, const unsigned char want[4], unsigned *accessible);
+
+/* For every i in slot_mask: access(i) &= allowed (never an upgrade); a result without READ becomes a hole. Same returns as ps5_pte_set. */
+int ps5_pte_restrict(void *pmap, ps5_u64 va, unsigned slot_mask, unsigned allowed, unsigned *accessible);
+
+
+/* ---- 2 MiB leaves in a user pmap (docs/PS5_PT_CAPACITY_DESIGN.md L1) ---------------------------------------------------------------------------------------
+ * The physical-range mapper (0x8f2d80) installs unmanaged 2 MiB PDE leaves into an ABSENT PDE; pmap_remove of a WHOLE leaf is clean; a partial range or a pmap_enter into a leaf makes Sony demote (a PT page
+ * from the pool: a panic when it is empty).  The core therefore never hands Sony a partial leaf: it drops the whole leaf itself (ps5_pde_drop_leaves) before any operation that touches part of one. */
+#define PS5_WINDOW_BYTES (2ull << 20)
+#define PS5_WINDOW_NONE  (~0ull)
+
+/* The page-directory entry of the 2 MiB window containing va: 0 with *e = the raw entry (0 = empty) when a PD page exists, -ENOENT when the PML4/PDP level is absent. */
+int ps5_pde_probe(void *pmap, ps5_u64 va, ps5_u64 *e);
+/* Base of the first window in [sva, eva) whose PDE is a PS (2 MiB leaf) entry, PS5_WINDOW_NONE when there is none.  Absent upper levels are skipped (cheap on a sparse address space). */
+ps5_u64 ps5_pde_next_leaf(void *pmap, ps5_u64 sva, ps5_u64 eva);
+/* The first run of consecutive present PDE windows (page table or 2 MiB leaf) in [sva, eva): its base (>= the window of sva), *run_end its end (a window multiple, not clipped to eva); PS5_WINDOW_NONE when
+ * none.  Lets UNMAP/PROTECT skip the (usually huge) never-projected parts of a range without a pmap call or a per-granule walk. */
+ps5_u64 ps5_pde_next_run(void *pmap, ps5_u64 sva, ps5_u64 eva, ps5_u64 *run_end);
+/* Remove every leaf window intersecting [sva, eva) whole (pmap_remove of the full 2 MiB range each).  Returns how many were dropped. */
+unsigned ps5_pde_drop_leaves(void *pmap, ps5_u64 sva, ps5_u64 eva);
+
+#endif

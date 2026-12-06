@@ -1,0 +1,206 @@
+diff --git a/loader_core_mode1060.inc b/loader_core_mode1060.inc
+new file mode 100644
+index 000000000000..ac14f90b9e17
+--- /dev/null
++++ b/loader_core_mode1060.inc
+@@ -0,0 +1,150 @@
++/*
++ * Core mode (PHASE3_CORE_MODE, default off; needs PHASE3_ACK_CHANNEL).
++ *
++ * Replaces the single hello call by the core's staged 504 call and reads the core's log ring out of the module image
++ * over the ack channel, on success AND on every failure, before any cleanup. Read-only: nothing is written into the
++ * image. Register convention of the 504 call (same as the interface mode):
++ *   rax=504 rdi=2 (op HELLO, required by the hello router) rsi=KERNEL_ADDRESS_TEXT_BASE rdx=stage
++ *   r10=KERNEL_ADDRESS_DATA_BASE r8=getpid() r9=PS5_ARG_MAGIC "LKLCORE1" (without it the core answers a plain hello)
++ * Results: rax (must be PHASE3_HELLO_RESULT), rdx (the core's stage status word, td_retval[1]) and carry. Status word:
++ *   63..48 tag 0x5035, 47..40 build max stage, 39..32 highest completed stage, 31..24 requested stage, 23..0 failure
++ *   code (0 = ok). A failing stage still returns errno 0 and the hello value, so success is decided from rdx.
++ * Before the call (read-only) the data base is checked: u32 hz, mp_ncpus and ticks are read at fixed DATA_BASE offsets
++ * and acknowledged as markers core-data-hz/-mp-ncpus/-ticks (a=value b=copyout status); a failed read aborts the run
++ * before the core executes (the core itself cannot read data pages without risking a fault).
++ *
++ * Ring read-out lines (each acknowledged with K by the collector):
++ *   PHASE3_ACK ring-header off=0000000000000000 len=0130 <hex>
++ *   PHASE3_ACK ring off=<16 hex> len=<4 hex> <2*len hex>       (len <= 0x1000, offsets relative to the image base)
++ * plus markers ring-bad-magic / ring-bounds / ring-read-failed / ring-done.
++ */
++#ifndef LOADER_CORE_MODE1060_INC
++#define LOADER_CORE_MODE1060_INC
++
++#ifdef PHASE3_CORE_MODE
++#ifndef PHASE3_ACK_CHANNEL
++#error "PHASE3_CORE_MODE requires PHASE3_ACK_CHANNEL"
++#endif
++#ifdef PHASE3_IFACE_MODE
++#error "PHASE3_CORE_MODE and PHASE3_IFACE_MODE are mutually exclusive (both own the 504 call)"
++#endif
++#ifndef PHASE3_CORE_STAGE
++#define PHASE3_CORE_STAGE 0
++#endif
++
++/* struct lkl_blob_header (core/include/lkl_core_abi.h), checked against ps5/core_ring_layout.h by the host test. */
++#define CORE_HDR_MAGIC 0x0045524F434C4B4CULL
++#define CORE_HDR_MAGIC_OFFSET 0x00U
++#define CORE_HDR_LOG_OFF_OFFSET 0xc0U
++#define CORE_HDR_LOG_SIZE_OFFSET 0xc8U
++#define CORE_HDR_BYTES 0x130U
++#define CORE_RING_CHUNK 0x1000U
++#define CORE_RING_MAX 0x100000ULL
++#define CORE_ARG_MAGIC 0x3145524f434c4b4cULL
++#define CORE_STATUS_TAG 0x5035U
++#define CORE_DATA_HZ_OFFSET 0x37a4030ULL
++#define CORE_DATA_MP_NCPUS_OFFSET 0x3b73d1cULL
++#define CORE_DATA_TICKS_OFFSET 0x3c4b1b8ULL
++
++static int core_call_504(uint64_t stage, uint64_t *rax_out, uint64_t *rdx_out, unsigned char *carry)
++{
++  register uint64_t rax __asm__("rax") = PHASE3_HELLO_SYSCALL;
++  register uint64_t rdi __asm__("rdi") = PHASE3_OPERATION_HELLO;
++  register uint64_t rsi __asm__("rsi") = KERNEL_ADDRESS_TEXT_BASE;
++  register uint64_t rdx __asm__("rdx") = stage;
++  register uint64_t r10 __asm__("r10") = KERNEL_ADDRESS_DATA_BASE;
++  register uint64_t r8 __asm__("r8") = (uint32_t)getpid();
++  register uint64_t r9 __asm__("r9") = CORE_ARG_MAGIC;
++  unsigned char cf;
++  __asm__ volatile("syscall\n\tsetc %[cf]"
++                   : "+a"(rax), "+D"(rdi), "+S"(rsi), "+d"(rdx), "+r"(r10), "+r"(r8), "+r"(r9), [cf] "=qm"(cf)
++                   : : "rcx", "r11", "memory", "cc");
++  *rax_out = rax;
++  *rdx_out = rdx;
++  *carry = cf;
++  return 0;
++}
++
++/* The stage ran to completion: tag ok, failure code 0, highest completed == requested stage. */
++static int core_status_ok(uint64_t status, uint64_t requested)
++{
++  return (uint32_t)(status >> 48) == CORE_STATUS_TAG && (status & 0xffffffULL) == 0 &&
++         ((status >> 24) & 0xff) == requested && ((status >> 32) & 0xff) == requested;
++}
++
++/* What the loader accepts as the core's status word; the session patch (70) replaces it (plain-hello milestone M1). */
++#ifndef CORE_STATUS_ACCEPT
++#define CORE_STATUS_ACCEPT(status) core_status_ok((status), PHASE3_CORE_STAGE)
++#endif
++
++/* Read-only sanity check of the data base before the core runs. Returns nonzero to abort. */
++static int core_data_check(int client)
++{
++  static const struct { const char *name; uint64_t offset; } items[] = {
++    {"core-data-hz", CORE_DATA_HZ_OFFSET},
++    {"core-data-mp-ncpus", CORE_DATA_MP_NCPUS_OFFSET},
++    {"core-data-ticks", CORE_DATA_TICKS_OFFSET},
++  };
++  int failed = 0;
++  for (unsigned i = 0; i < sizeof(items) / sizeof(items[0]); ++i) {
++    uint32_t value = 0;
++    int status = kernel_copyout(KERNEL_ADDRESS_DATA_BASE + items[i].offset, &value, sizeof(value));
++    (void)loader_ack(client, items[i].name, value, (uint64_t)(int64_t)status);
++    failed |= status != 0;
++  }
++  return failed;
++}
++
++/* Before the 504 call: where the ring will be (kernel address + size) so a kernel crash dump can be searched for it. */
++static void core_ring_locate(int client, uint64_t image, uint64_t image_size)
++{
++  uint8_t header[CORE_HDR_BYTES];
++  uint64_t log_off, log_size;
++  if (!image || image_size < CORE_HDR_BYTES || kernel_copyout(image, header, sizeof(header))) {
++    (void)loader_ack(client, "core-ring-location-unreadable", image, image_size);
++    return;
++  }
++  memcpy(&log_off, header + CORE_HDR_LOG_OFF_OFFSET, 8);
++  memcpy(&log_size, header + CORE_HDR_LOG_SIZE_OFFSET, 8);
++  (void)loader_ack(client, "core-image", image, image_size);
++  (void)loader_ack(client, "core-ring-location", image + log_off, log_size);
++}
++
++/* Read-only copy of the core's header and log ring out of the retained module image. */
++static void core_ring_readout(int client, uint64_t image, uint64_t image_size)
++{
++  uint8_t header[CORE_HDR_BYTES], chunk[CORE_RING_CHUNK];
++  uint64_t magic, log_off, log_size, done = 0, chunks = 0;
++  if (!image || image_size < CORE_HDR_BYTES || kernel_copyout(image, header, sizeof(header))) {
++    (void)loader_ack(client, "ring-read-failed", image, image_size);
++    return;
++  }
++  (void)loader_ack_data(client, "ring-header", 0, header, sizeof(header));
++  memcpy(&magic, header + CORE_HDR_MAGIC_OFFSET, 8);
++  memcpy(&log_off, header + CORE_HDR_LOG_OFF_OFFSET, 8);
++  memcpy(&log_size, header + CORE_HDR_LOG_SIZE_OFFSET, 8);
++  if (magic != CORE_HDR_MAGIC) {
++    (void)loader_ack(client, "ring-bad-magic", magic, image_size);
++    return;
++  }
++  if (!log_size || log_size > CORE_RING_MAX || log_off < CORE_HDR_BYTES || log_off > image_size ||
++      log_size > image_size - log_off) {
++    (void)loader_ack(client, "ring-bounds", log_off, log_size);
++    return;
++  }
++  while (done < log_size) {
++    size_t count = log_size - done < sizeof(chunk) ? (size_t)(log_size - done) : sizeof(chunk);
++    if (kernel_copyout(image + log_off + done, chunk, count)) {
++      (void)loader_ack(client, "ring-read-failed", log_off + done, count);
++      return;
++    }
++    if (loader_ack_data(client, "ring", log_off + done, chunk, count))
++      return; /* collector gone: stop reading, the run continues to its own cleanup */
++    done += count;
++    ++chunks;
++  }
++  (void)loader_ack(client, "ring-done", log_size, chunks);
++}
++#endif
++
++#endif
+diff --git a/phase3_runtime1060.c b/phase3_runtime1060.c
+index 739d416bf273..86c3af5b1926 100644
+--- a/phase3_runtime1060.c
++++ b/phase3_runtime1060.c
+@@ -12,6 +12,9 @@ _Static_assert(offsetof(struct sysent, sy_thrcnt) == 44, "firmware sy_thrcnt off
+ 
+ #include "phase3_module1060.h"
+ #include "util.h"
++#ifdef PHASE3_CORE_MODE
++#include "loader_core_mode1060.inc"
++#endif
+ 
+ 
+ #define PHASE3_MODULE_OFFSET 0x600ULL
+@@ -342,6 +345,27 @@ static int p3_attach_and_run(int client,phase2_router_global_t *g,uint64_t ga,
+   if(restore_stock_entry(ct,PHASE3_INIT_SYSCALL,entry_init)||write_route_entry(ct,PHASE3_HELLO_SYSCALL,entry_hello,g->cfi[1].thunk,&rb)||verify_p3_clone(ov,ot,cv,ct,0,1,0,g->cfi[1].thunk)||p3phase(client,"hello-route-pre-active",rb,m->state))goto out;
+   m->state=PHASE3_MODULE_ACTIVE;if(write_module(ma,m)||p3phase(client,"ACTIVE-commit",m->generation,m->state))goto out;
+   result=raw_syscall(PHASE3_INIT_SYSCALL,PHASE3_OPERATION_INIT,&carry);if(p3phase(client,"post-one-shot-init",result,carry)||!carry||result!=PHASE3_ENOSYS)goto out;
++#ifdef PHASE3_CORE_MODE
++  {
++    uint64_t core_rax=0,core_rdx=0;unsigned char core_carry=0;int core_ok;
++    /* Read-only data-base check first: a failed read aborts before the core executes anything. */
++    if(core_data_check(client)){(void)p3phase(client,"core-data-base-unreadable",0,0);goto out;}
++    core_ring_locate(client,m->image_address,m->image_size);
++    if(p3phase(client,"core-504-before",PHASE3_CORE_STAGE,(uint64_t)getpid()))goto out;
++    core_call_504(PHASE3_CORE_STAGE,&core_rax,&core_rdx,&core_carry);
++    /* Everything below runs on success and on every mismatch; nothing here writes into the image. */
++    (void)p3phase(client,"core-504-after",core_rax,core_rdx);
++    (void)p3phase(client,"core-504-carry",core_carry,0);
++    core_ok=!kernel_copyout(ma,m,sizeof(*m));
++    (void)p3phase(client,"core-module-state",((uint64_t)m->state<<32)|m->reserved,(m->hello_calls<<32)|m->inflight);
++    if(core_ok)core_ring_readout(client,m->image_address,m->image_size);
++    core_ok=core_ok&&!core_carry&&core_rax==PHASE3_HELLO_RESULT&&m->hello_calls==1&&m->init_calls==1&&!m->inflight&&
++            CORE_STATUS_ACCEPT(core_rdx);
++    (void)p3phase(client,"core-result",core_ok,core_rdx);
++    if(!core_ok)goto out;
++    notifyf("LKL core stage %u answered\nstatus word=0x%llx pid=%d",(unsigned)PHASE3_CORE_STAGE,(unsigned long long)core_rdx,getpid());
++  }
++#else
+   if(p3phase(client,"hello-identity",m->generation,g->generation)||
+      p3phase(client,"hello-call-before",((uint64_t)PHASE3_HELLO_SYSCALL<<32)|PHASE3_OPERATION_HELLO,(uint64_t)getpid()))goto out;
+   result=raw_syscall(PHASE3_HELLO_SYSCALL,PHASE3_OPERATION_HELLO,&carry);
+@@ -353,6 +377,7 @@ static int p3_attach_and_run(int client,phase2_router_global_t *g,uint64_t ga,
+      m->init_calls!=1||m->inflight)goto out;
+   notifyf("Phase 3 PIC blob says hello!\nvalue=0x%llx pid=%d",(unsigned long long)result,getpid());
+   if(p3phase(client,"notification-displayed",result,getpid()))goto out;
++#endif
+   result=raw_syscall(SYS_getpid,0,&carry);if(carry||result!=(uint64_t)getpid()||p3phase(client,"preserved-stock-getpid",result,carry))goto out;
+   status=0;
+ out:

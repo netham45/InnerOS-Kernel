@@ -1,0 +1,119 @@
+diff -r a/loader_reinit1060.inc b/loader_reinit1060.inc
+--- a/loader_reinit1060.inc	2026-11-20 16:53:35.482894886 -0700
++++ b/loader_reinit1060.inc	2026-11-20 16:56:54.247355250 -0700
+@@ -73,7 +73,13 @@
+ static int rp_sync(reinit_prod_t *rp)
+ {
+   uint8_t handler[TEMP_HANDLER_MAX] = {0};
++#ifdef PHASE3_SYNC_PMAP
++  size_t size = build_visibility_handler(handler, rp->pmap);
++  if (!size)
++    return -1;
++#else
+   size_t size = build_visibility_handler(handler);
++#endif
+   return rp_run_handler(rp, handler, size);
+ }
+ 
+diff -r a/loader_runtime_support1060.inc b/loader_runtime_support1060.inc
+--- a/loader_runtime_support1060.inc	2026-11-20 16:53:35.482894886 -0700
++++ b/loader_runtime_support1060.inc	2026-11-20 16:56:54.247355250 -0700
+@@ -71,7 +71,11 @@
+ 
+ static size_t build_permission_handler(uint8_t out[TEMP_HANDLER_MAX],
+                                        uint64_t leaf_address,
+-                                       uint64_t leaf_value)
++                                       uint64_t leaf_value
++#ifdef PHASE3_SYNC_PMAP
++                                       , uint64_t kpmap
++#endif
++                                       )
+ {
+   static const uint8_t push_save[] = {0x53, 0x48, 0x89, 0xfb};
+   static const uint8_t mov_rdi[] = {0x48, 0xbf};
+@@ -87,13 +91,22 @@
+                   g_fw1060_profile.all_core_instruction_offset;
+   uint32_t retval = g_fw1060_profile.thread_retval0_offset;
+   size_t at = 0;
++#ifdef PHASE3_SYNC_PMAP
++  if (!kpmap)           /* pmap_invalidate_all(pmap_t) takes a pmap, not the td this handler is entered with (see build_visibility_handler) */
++    return 0;
++#endif
+   at = append(out, at, push_save, sizeof(push_save));
+   at = append(out, at, mov_rdi, sizeof(mov_rdi));
+   at = append(out, at, &leaf_address, 8);
+   at = append(out, at, mov_rax, sizeof(mov_rax));
+   at = append(out, at, &leaf_value, 8);
+   at = append(out, at, store, sizeof(store));
++#ifdef PHASE3_SYNC_PMAP
++  at = append(out, at, mov_rdi, sizeof(mov_rdi));
++  at = append(out, at, &kpmap, 8);
++#else
+   at = append(out, at, restore_rdi, sizeof(restore_rdi));
++#endif
+   at = append(out, at, mov_rax, sizeof(mov_rax));
+   at = append(out, at, &tlb, 8);
+   at = append(out, at, call_rax, sizeof(call_rax));
+diff -r a/phase3_runtime1060.c b/phase3_runtime1060.c
+--- a/phase3_runtime1060.c	2026-11-20 16:53:35.482894886 -0700
++++ b/phase3_runtime1060.c	2026-11-20 16:56:54.247355250 -0700
+@@ -149,7 +149,11 @@
+   }
+   return 0;
+ }
++#ifdef PHASE3_SYNC_PMAP
++static size_t build_visibility_handler(uint8_t out[TEMP_HANDLER_MAX],uint64_t kpmap){
++#else
+ static size_t build_visibility_handler(uint8_t out[TEMP_HANDLER_MAX]){
++#endif
+   static const uint8_t save[]={0x53,0x48,0x89,0xfb};
+   static const uint8_t restore_rdi[]={0x48,0x89,0xdf},mov_rax[]={0x48,0xb8};
+   static const uint8_t call_rax[]={0xff,0xd0},store_zero[]={0x48,0xc7,0x83};
+@@ -157,7 +161,20 @@
+   uint64_t tlb=KERNEL_ADDRESS_TEXT_BASE+g_fw1060_profile.all_core_guest_tlb_offset;
+   uint64_t insn=KERNEL_ADDRESS_TEXT_BASE+g_fw1060_profile.all_core_instruction_offset;
+   uint32_t retval=g_fw1060_profile.thread_retval0_offset;size_t at=0;
+-  at=append(out,at,save,sizeof(save));at=append(out,at,restore_rdi,sizeof(restore_rdi));
++#ifdef PHASE3_SYNC_PMAP
++  /* 0x8e2ef0 is pmap_invalidate_all(pmap_t) (its 7 kernel callers pass a pmap in rdi; ps5/open-issue-bootstrap-repeat-freeze.md): the temporary route
++   * enters this handler with rdi = td, so the stock bytes handed the THREAD to it as the pmap, and the IPI mask / pm_type it read at td+0x40/+0x48
++   * (stale td_lockq) was garbage: smp_masked_invltlb then waits for CPUs that never answer. Pass the real kernel_pmap (resolved once by the caller:
++   * no kernel read happens while the temporary route is live). */
++  static const uint8_t mov_rdi[]={0x48,0xbf};
++  if(!kpmap)return 0;
++#endif
++  at=append(out,at,save,sizeof(save));
++#ifdef PHASE3_SYNC_PMAP
++  at=append(out,at,mov_rdi,sizeof(mov_rdi));at=append(out,at,&kpmap,8);
++#else
++  at=append(out,at,restore_rdi,sizeof(restore_rdi));
++#endif
+   at=append(out,at,mov_rax,sizeof(mov_rax));at=append(out,at,&tlb,8);
+   at=append(out,at,call_rax,sizeof(call_rax));at=append(out,at,restore_rdi,sizeof(restore_rdi));
+   at=append(out,at,mov_rax,sizeof(mov_rax));at=append(out,at,&insn,8);
+@@ -591,7 +608,12 @@
+      p3phase(client,"permission-write-leaf",g.code_leaf_address,current)||
+      carry||result||!runtime_exec1060_pte_invariant_equal(current,g.code_leaf_final))
+     goto rollback;
++#ifdef PHASE3_SYNC_PMAP
++  memset(handler,0,sizeof(handler));handler_size=build_visibility_handler(handler,pmap);
++  if(p3phase(client,"visibility-handler-built",handler_size,pmap)||!handler_size)goto rollback;
++#else
+   memset(handler,0,sizeof(handler));handler_size=build_visibility_handler(handler);
++#endif
+   if(kernel_copyin(handler,route.target,handler_size)||
+      kernel_copyout(route.target,verify,handler_size)||
+      memcmp(handler,verify,handler_size)||
+@@ -627,7 +649,12 @@
+     if(kernel_copyin(handler,route.target,handler_size)){route.quarantined=1;}else{
+       result=raw_syscall(TEMP_SYSCALL,0,&carry);
+       if(carry||result){route.quarantined=1;}else{
++#ifdef PHASE3_SYNC_PMAP
++        memset(handler,0,sizeof(handler));handler_size=build_visibility_handler(handler,pmap);
++        if(!handler_size){route.quarantined=1;}else
++#else
+         memset(handler,0,sizeof(handler));handler_size=build_visibility_handler(handler);
++#endif
+         if(kernel_copyin(handler,route.target,handler_size)){route.quarantined=1;}else{
+           result=raw_syscall(TEMP_SYSCALL,0,&carry);
+           if(carry||result||

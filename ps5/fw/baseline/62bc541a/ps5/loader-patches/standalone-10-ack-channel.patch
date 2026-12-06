@@ -1,0 +1,348 @@
+diff --git a/loader_ack_channel1060.inc b/loader_ack_channel1060.inc
+new file mode 100644
+index 000000000000..6380eb2c6eb4
+--- /dev/null
++++ b/loader_ack_channel1060.inc
+@@ -0,0 +1,174 @@
++/*
++ * Host-acknowledged marker channel (PHASE3_ACK_CHANNEL, default off).
++ *
++ * The standalone loader has no remote protocol.  With the knob on, the loader
++ * listens on TCP 9634 BEFORE touching the kernel, waits (bounded, poll-based,
++ * no spinning) for the host collector, and then sends one
++ * "PHASE3_ACK <name> a=<hex16> b=<hex16>\n" line per phase marker and waits
++ * for the one-byte reply 'K'.  The collector fsyncs each line before replying,
++ * so the last durable marker names the last step reached if the console is
++ * lost.  Any send/receive failure (collector gone, 30 s without a reply) makes
++ * the marker fail; callers that can still unwind abort and roll back.
++ *
++ * Knob off: only the two no-op macros below exist and no code is generated.
++ */
++#ifndef LOADER_ACK_CHANNEL1060_INC
++#define LOADER_ACK_CHANNEL1060_INC
++
++#ifdef PHASE3_ACK_CHANNEL
++#include <errno.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <arpa/inet.h>
++#include <netinet/in.h>
++#include <netinet/tcp.h>
++#include <poll.h>
++#include <signal.h>
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <time.h>
++#include <unistd.h>
++
++#ifndef LOADER_ACK_PORT
++#define LOADER_ACK_PORT 9634
++#endif
++#ifndef LOADER_ACK_ACCEPT_MS
++#define LOADER_ACK_ACCEPT_MS 150000
++#endif
++#define LOADER_ACK_IO_SECONDS 30
++
++static int g_loader_ack_client = -1;
++
++static int loader_ack_send_all(int client, const char *text)
++{
++  size_t at = 0, size = strlen(text);
++  while (at < size) {
++    ssize_t sent = send(client, text + at, size - at, 0);
++    if (sent <= 0)
++      return -1;
++    at += (size_t)sent;
++  }
++  return 0;
++}
++
++/* Listen, accept exactly one collector connection within the bound. */
++static int loader_ack_open(void)
++{
++  struct sockaddr_in address;
++  struct timespec now;
++  struct timeval timeout = {.tv_sec = LOADER_ACK_IO_SECONDS, .tv_usec = 0};
++  int listener, client = -1, on = 1;
++  uint64_t deadline;
++  signal(SIGPIPE, SIG_IGN);
++  listener = socket(AF_INET, SOCK_STREAM, 0);
++  if (listener < 0)
++    return -1;
++  memset(&address, 0, sizeof(address));
++  address.sin_family = AF_INET;
++  address.sin_addr.s_addr = htonl(INADDR_ANY);
++  address.sin_port = htons(LOADER_ACK_PORT);
++  setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
++  if (bind(listener, (struct sockaddr *)&address, sizeof(address)) ||
++      listen(listener, 1))
++    goto out;
++  if (clock_gettime(CLOCK_MONOTONIC, &now))
++    goto out;
++  deadline = (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000 +
++             LOADER_ACK_ACCEPT_MS;
++  for (;;) {
++    struct pollfd wait = {.fd = listener, .events = POLLIN};
++    uint64_t current;
++    int ready;
++    if (clock_gettime(CLOCK_MONOTONIC, &now))
++      goto out;
++    current = (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
++    if (current >= deadline)
++      goto out;
++    ready = poll(&wait, 1, current + 1000 < deadline ? 1000 : (int)(deadline - current));
++    if (ready < 0 && errno != EINTR)
++      goto out;
++    if (ready > 0) {
++      client = accept(listener, NULL, NULL);
++      break;
++    }
++  }
++  if (client >= 0) {
++    setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
++    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
++    setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
++  }
++out:
++  close(listener);
++  return client;
++}
++
++static int loader_ack(int client, const char *name, uint64_t a, uint64_t b)
++{
++  char line[160];
++  unsigned char reply;
++  int n;
++  if (client < 0)
++    return 0;
++  n = snprintf(line, sizeof(line), "PHASE3_ACK %s a=%016llx b=%016llx\n", name,
++               (unsigned long long)a, (unsigned long long)b);
++  if (n <= 0 || n >= (int)sizeof(line) || loader_ack_send_all(client, line))
++    return -1;
++  return recv(client, &reply, 1, 0) == 1 && reply == 'K' ? 0 : -1;
++}
++
++/* Terminal line: best effort, no reply expected. */
++static void loader_ack_final(int client, const char *line)
++{
++  if (client >= 0)
++    (void)loader_ack_send_all(client, line);
++}
++
++/* One acknowledged data line: "PHASE3_ACK <tag> off=<16 hex> len=<4 hex> <2*len hex>\n" (len <= 0x1000). */
++static int loader_ack_data(int client, const char *tag, uint64_t off, const uint8_t *data, size_t length)
++{
++  static const char digits[] = "0123456789abcdef";
++  char head[96];
++  char *line;
++  unsigned char reply;
++  size_t at;
++  int n = snprintf(head, sizeof(head), "PHASE3_ACK %s off=%016llx len=%04zx ", tag, (unsigned long long)off, length);
++  if (client < 0 || length > 0x1000 || n <= 0 || n >= (int)sizeof(head))
++    return -1;
++  line = malloc((size_t)n + length * 2 + 2);
++  if (!line)
++    return -1;
++  memcpy(line, head, (size_t)n);
++  at = (size_t)n;
++  for (size_t i = 0; i < length; ++i) {
++    line[at++] = digits[data[i] >> 4];
++    line[at++] = digits[data[i] & 15];
++  }
++  line[at++] = '\n';
++  line[at] = '\0';
++  n = loader_ack_send_all(client, line);
++  free(line);
++  return n || recv(client, &reply, 1, 0) != 1 || reply != 'K' ? -1 : 0;
++}
++
++/* LOADER_MARK never changes control flow; LOADER_GATE fails when the host is gone. */
++#define LOADER_MARK(name, a, b) \
++  ((void)loader_ack(g_loader_ack_client, (name), (uint64_t)(a), (uint64_t)(b)))
++#define LOADER_GATE(name, a, b) \
++  loader_ack(g_loader_ack_client, (name), (uint64_t)(a), (uint64_t)(b))
++
++/* Optional bounded /dev/klog capture before and after the run (patch 50, knob PHASE3_KLOG_CAPTURE). */
++#ifdef PHASE3_KLOG_CAPTURE
++#include "loader_klog_capture1060.inc"
++#define LOADER_KLOG(client, tag) loader_klog_capture((client), (tag))
++#else
++#define LOADER_KLOG(client, tag) ((void)0)
++#endif
++#else
++#define LOADER_MARK(name, a, b) ((void)0)
++#define LOADER_GATE(name, a, b) 0
++#define LOADER_KLOG(client, tag) ((void)0)
++#endif
++
++#endif
+diff --git a/loader_bootstrap1060.inc b/loader_bootstrap1060.inc
+index de6618218f42..c3285e3d7fc4 100644
+--- a/loader_bootstrap1060.inc
++++ b/loader_bootstrap1060.inc
+@@ -247,8 +247,10 @@ static int loader_sync_before_first_exec(uint64_t cave)
+     else
+       patched = 0;
+   }
+-  if (switched || patched)
++  if (switched || patched) {
++    LOADER_MARK("bootstrap-cfi-cleanup-incomplete", switched, patched);
+     fprintf(stderr, "module-loader: bootstrap CFI cleanup incomplete; reboot required\n");
++  }
+   return failed ? -1 : 0;
+ }
+ 
+@@ -270,6 +272,7 @@ static int loader_prepare_exec_page(uint64_t cave, loader_bootstrap_t *boot)
+     return -1;
+   kdset_dmap_1060(pml4 - cr3);
+   boot->pmap = pmap;
++  LOADER_MARK("bootstrap-pmap", pmap, pml4 - cr3);
+ 
+   /* The pipe's kernel buffer is temporary executable scratch for syscalls. */
+   if (pipe2(fds, O_NONBLOCK))
+@@ -301,6 +304,9 @@ static int loader_prepare_exec_page(uint64_t cave, loader_bootstrap_t *boot)
+                         3, changes, &count))
+       goto fail;
+   }
++  /* Plan complete, nothing written yet: a vanished collector aborts here. */
++  if (LOADER_GATE("bootstrap-plan", count, boot->page.address))
++    goto fail;
+ 
+   /* A live kernel R/W primitive plus defeated hypervisor is required here. */
+   for (size_t i = 0; i < count; ++i) {
+@@ -335,8 +341,10 @@ static int loader_prepare_exec_page(uint64_t cave, loader_bootstrap_t *boot)
+       boot->page.reservation_levels[i][side] = (uint8_t)levels;
+     }
+   }
++  LOADER_MARK("bootstrap-ptes-applied", count, boot->page.pte_value);
+   if (loader_sync_before_first_exec(cave))
+     goto rollback;
++  LOADER_MARK("bootstrap-sync-done", boot->page.address, 0);
+   boot->page.magic = RUNTIME_EXEC1060_MAGIC;
+   boot->page.post_resume_state = RUNTIME_EXEC1060_POST_RESUME_VERIFIED;
+   boot->exec_pipe_read = fds[0];
+@@ -348,8 +356,10 @@ rollback:
+     if (loader_writeq(change->address, change->original))
+       rollback_failed = 1;
+   }
+-  if (rollback_failed)
++  if (rollback_failed) {
++    LOADER_MARK("bootstrap-pte-rollback-failed", count, 0);
+     fprintf(stderr, "module-loader: bootstrap PTE rollback failed; reboot required\n");
++  }
+ fail:
+   if (fds[0] >= 0) close(fds[0]);
+   if (fds[1] >= 0) close(fds[1]);
+@@ -497,8 +507,10 @@ static int loader_run_allocations(int client, uint64_t cave,
+     failed = 1;
+   if (failed) {
+     /* Do not free an uncertain allocation or reuse an uncertain scratch route. */
+-    if (replacement)
++    if (replacement) {
++      LOADER_MARK("allocation-replacement-incomplete", replacement, 0);
+       fprintf(stderr, "module-loader: allocation replacement incomplete; reboot advised\n");
++    }
+     return -1;
+   }
+   return 0;
+@@ -604,8 +616,10 @@ rollback:
+       const phase3_code_page_entry_t *e = &journal->entries[--prepared];
+       if (loader_writeq(e->leaf_address, e->original)) failed = 1;
+     }
+-    if (failed)
++    if (failed) {
++      LOADER_MARK("code-pte-rollback-incomplete", prepared, 0);
+       fprintf(stderr, "module-loader: code PTE rollback incomplete; reboot required\n");
++    }
+   }
+   free(journal);
+   return -1;
+@@ -629,6 +643,7 @@ static int loader_prepare_preallocation(int client, uint64_t cave,
+   pre->state = PHASE2_PREALLOC_FIRED;
+   if (phase2_prealloc_fired_validate(pre, type, flags))
+     return -1;
++  LOADER_MARK("prealloc-fired", pre->addresses[0], pre->addresses[1]);
+ 
+   result = loader_journal_allocations(boot->pmap, pre);
+   while (result <= -2 && result >= -4) {
+@@ -641,6 +656,7 @@ static int loader_prepare_preallocation(int client, uint64_t cave,
+   }
+   if (result)
+     return -1;
++  LOADER_MARK("prealloc-journaled", pre->addresses[2], pre->code_page_count);
+   pre->state = PHASE2_PREALLOC_VERIFIED;
+   pre->result_checksum = phase2_prealloc_result_checksum(pre);
+   if (phase2_prealloc_validate(pre, type, flags) ||
+diff --git a/loader_runtime_support1060.inc b/loader_runtime_support1060.inc
+index ff0aad0af60d..47d4589b2195 100644
+--- a/loader_runtime_support1060.inc
++++ b/loader_runtime_support1060.inc
+@@ -15,6 +15,7 @@
+ #include "phase2_router1060.h"
+ #include "runtime_exec1060.h"
+ #include "util.h"
++#include "loader_ack_channel1060.inc"
+ 
+ #define TEMP_SYSCALL 20U
+ #define TEMP_TABLE_OFFSET 0x10000ULL
+@@ -25,8 +26,12 @@
+ 
+ static int phase(int client, const char *name, uint64_t a, uint64_t b)
+ {
++#ifdef PHASE3_ACK_CHANNEL
++  return loader_ack(client, name, a, b);
++#else
+   (void)client; (void)name; (void)a; (void)b;
+   return 0;
++#endif
+ }
+ 
+ static int copy_kernel_region(uint64_t destination, uint64_t source,
+diff --git a/phase3_runtime1060.c b/phase3_runtime1060.c
+index 0c1dbf59857b..00c307b4c4fc 100644
+--- a/phase3_runtime1060.c
++++ b/phase3_runtime1060.c
+@@ -20,9 +20,13 @@ _Static_assert(offsetof(struct sysent, sy_thrcnt) == 44, "firmware sy_thrcnt off
+ 
+ static int p3phase(int client, const char *name, uint64_t a, uint64_t b)
+ {
++#ifdef PHASE3_ACK_CHANNEL
++  return loader_ack(client, name, a, b);
++#else
+   /* This is a standalone, unattended loader: no remote ACK protocol. */
+   (void)client; (void)name; (void)a; (void)b;
+   return 0;
++#endif
+ }
+ 
+ static size_t build_leaf_write_handler(uint8_t out[TEMP_HANDLER_MAX],
+@@ -569,6 +573,16 @@ int main(void){
+   int client=-1,status=1,blob_fd=-1;
+   uint64_t cave;runtime_exec1060_page_t page;phase2_prealloc_record_t pre;phase2_locator_t locator;phase2_router_global_t g;phase3_module_state_t m;char line[640];struct stat blob_stat;uint8_t *flat=MAP_FAILED;size_t flat_size=0;
+   memset(&page,0,sizeof(page));memset(&pre,0,sizeof(pre));memset(&locator,0,sizeof(locator));memset(&g,0,sizeof(g));memset(&m,0,sizeof(m));cave=kdlsym(KERNEL_SYM_DATA_CAVE);
++#ifdef PHASE3_ACK_CHANNEL
++  /* Listen and accept the host collector before any kernel access; bounded, no spinning. */
++  client=loader_ack_open();g_loader_ack_client=client;
++  if(client<0){status=20;goto report;}
++  /* Addresses a kernel crash dump needs to be read, and the optional pre-run /dev/klog backlog (patch 50). */
++  LOADER_MARK("kernel-bases",KERNEL_ADDRESS_TEXT_BASE,KERNEL_ADDRESS_DATA_BASE);
++  /* Calibrates the data-offset convention: allproc vs the survey offset 0x3425d70 from either base (read-only, userland values). */
++  LOADER_MARK("kernel-allproc",KERNEL_ADDRESS_ALLPROC,0x3425d70);
++  LOADER_KLOG(client,"klog-pre");
++#endif
+   if(fw1060_identity_validate(kernel_get_fw_version(),sceKernelGetMainSocId(),FW1060_CPU_COUNT)||!cave||p3phase(client,"profile-preflight",g_fw1060_profile.firmware,((uint64_t)PHASE3_INIT_SYSCALL<<32)|PHASE3_HELLO_SYSCALL)){status=10;goto report;}
+   if(p3_stock_preflight(client)){status=13;goto report;}
+   blob_fd=open(PHASE3_BLOB_PATH,O_RDONLY);
+@@ -615,5 +629,10 @@ report:
+   if(cave&&!kernel_copyout(cave+PHASE2_LOCATOR_OFFSET,&locator,sizeof(locator))&&!phase2_locator_validate(&locator)){kernel_copyout(locator.global_address,&g,sizeof(g));kernel_copyout(locator.global_address+PHASE3_MODULE_OFFSET,&m,sizeof(m));}
+   snprintf(line,sizeof(line),"PHASE3_RESULT status=%d pid=%d generation=%016llx router_state=%u module_state=%u init_calls=%llu hello_calls=%llu attachments=%u router_inflight=%u module_inflight=%u quarantined=%u retained=%016llx locator=%016llx last=terminal\n",status,getpid(),(unsigned long long)m.generation,g.state,m.state,(unsigned long long)m.init_calls,(unsigned long long)m.hello_calls,g.attachment_count,g.inflight,m.inflight,g.quarantined||m.quarantined,(unsigned long long)m.image_address,(unsigned long long)locator.global_address);
+   printf("%s",line);
++#ifdef PHASE3_ACK_CHANNEL
++  LOADER_KLOG(client,"klog-post");
++  loader_ack_final(client,line);
++  if(client>=0)close(client);
++#endif
+   return status;
+ }

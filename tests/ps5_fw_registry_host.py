@@ -6,24 +6,22 @@ import json
 from pathlib import Path
 import re
 import sys
-import subprocess
 from functools import cache
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tools'))
+from ps5_fw_baseline import lines as baseline_lines
 SPEC = importlib.util.spec_from_file_location('ps5_fw_registry', ROOT / 'tools/ps5-fw-registry.py')
 registry = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(registry)
 FRAGMENT = ROOT / 'ps5/fw/registry.d/core_bound.json'
-BASELINE = '62bc541a997d7ccd7a31bf27dc291d261209c683'
 
 
 @cache
 def baseline_source(path):
-    """Read the pinned pre-cutover C and ledger independently of the extractor."""
-    result = subprocess.run(['git', 'show', f'{BASELINE}:{path}'], cwd=ROOT,
-                            check=True, capture_output=True, text=True)
-    return tuple(result.stdout.splitlines())
+    """Independently parse checksum-verified frozen sources, not extractor output."""
+    return tuple(baseline_lines(path))
 
 
 def source_record_checks(records):

@@ -5,11 +5,11 @@ import hashlib
 import json
 import pathlib
 import re
-import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-BASELINE = '62bc541a997d7ccd7a31bf27dc291d261209c683'
+sys.path.insert(0, str(ROOT / 'tools'))
+from ps5_fw_baseline import files as baseline_files, read_bytes as baseline_bytes
 ALLOWLIST = ROOT / 'ps5/fw/literal_allowlist.json'
 NUMBER = re.compile(r'(?<![\w.])(?:0[xX][\da-fA-F]+|\d+)(?:ULL|UL|LL|U|L|ull|ul|ll|u|l)?\b')
 
@@ -25,13 +25,25 @@ def sources(paths):
     return sorted(p for p in files if p.name != 'ps5_fw_ids.h')
 
 
+def baseline_sources(paths):
+    """Select the same C sources from the frozen tree, including removed files."""
+    import fnmatch
+    result = []
+    for path in baseline_files():
+        if pathlib.PurePosixPath(path).name == 'ps5_fw_ids.h':
+            continue
+        if any(fnmatch.fnmatchcase(path, pattern) if any(c in pattern for c in '*?[')
+               else path == pattern or (path.startswith(pattern.rstrip('/') + '/')
+                                        and pathlib.PurePosixPath(path).suffix in ('.c', '.h', '.inc', '.S'))
+               for pattern in paths):
+            result.append(ROOT / path)
+    return result
+
+
 def source_text(file, baseline):
     if not baseline:
         return file.read_text()
-    path = file.relative_to(ROOT).as_posix()
-    result = subprocess.run(['git', 'show', f'{BASELINE}:{path}'], cwd=ROOT, text=True,
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    return result.stdout if result.returncode == 0 else file.read_text()
+    return baseline_bytes(file.relative_to(ROOT).as_posix()).decode()
 
 def sanitized(source):
     """Blank C comments and strings, retaining newlines and character columns."""
@@ -68,7 +80,7 @@ def key(path, line, literal):
 
 
 def literals(paths, baseline=False):
-    for file in sources(paths):
+    for file in baseline_sources(paths) if baseline else sources(paths):
         path = file.relative_to(ROOT).as_posix()
         original = source_text(file, baseline)
         clean = sanitized(original).splitlines()
@@ -99,6 +111,8 @@ def main():
     if allow.get('schema') != 1:
         raise ValueError('unsupported allowlist schema')
     entries = allow['entries' if args.baseline else 'live_entries']
+    baseline_paths = ({file.relative_to(ROOT).as_posix() for file in baseline_sources(allow['paths'])}
+                      if args.baseline else set())
     consumers = set()
     compound_lines = set()
     shift_lines = set()
@@ -109,7 +123,7 @@ def main():
                      for consumer in row['consumers']}
         compound_lines = {(consumer['path'], consumer['line']) for row in records
                           if row['kind'] in ('bytes', 'cfi_route') for consumer in row['consumers']}
-        for file in sources(allow['paths']):
+        for file in baseline_sources(allow['paths']):
             path = file.relative_to(ROOT).as_posix()
             for line, text in enumerate(source_text(file, True).splitlines(), 1):
                 match = re.match(r'^\s*#define\s+\w+\s+\(?\s*(\d+)(?:ULL|UL|LL|U|L|ull|ul|ll|u|l)?\s*<<\s*(\d+)\s*\)?', text)
@@ -132,6 +146,8 @@ def main():
         else:
             used.add(item)
     for item in sorted(set(entries) - (present if args.baseline else used)):
+        if args.baseline and item.split(':', 1)[0] not in baseline_paths:
+            continue  # Post-cutover files have no frozen source to audit.
         failures.append(f'stale allowlist entry: {item}')
     if failures:
         print('\n'.join(failures))

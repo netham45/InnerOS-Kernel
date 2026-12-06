@@ -1,0 +1,771 @@
+/*
+ * host_thread.c - lkl_host_operations.thread_* and kproc "lkl".
+ *
+ * Plan 2.3: Linux kernel threads (and the external-task bring-up threads) are
+ * FreeBSD kthreads created with kproc_kthread_add() into the one kproc "lkl",
+ * with large kernel stacks (cfg.kthread_pages).  thread_self() is the thread
+ * pointer (curthread), so it equals the handle thread_create() returns.
+ *
+ * Handle / join.  A joinable thread that finished fn lingers (asleep, with its
+ * struct thread still valid) until thread_join() or thread_detach(); that
+ * keeps the handle (== td address) unique for as long as it can be joined,
+ * like a pthread zombie.  thread_create() returns only after the new thread
+ * published its record, so join/detach/self-detach never race thread start.
+ *
+ * Every kthread runs fn inside an entry frame: lkl_bug()/DEAD and the
+ * thread_exit op unwind to the trampoline, which runs tls destructors (not
+ * after DEAD), lingers if joinable, releases the record and kthread_exit()s.
+ *
+ * kproc lifetime.  The first thread created (the anchor "lkl-irq", made by
+ * lkl_host_init) creates the kproc; it is also the last to go (fini joins it
+ * after everything else is gone), so the kproc exists exactly while the host
+ * is initialized.  Native unload must wait for the kproc itself to vanish:
+ * the anchor's final instruction sequence (decrement, kthread_exit call) runs
+ * in blob text.
+ */
+#include "host_internal.h"
+#include "lkl_mw.h"
+#include "host_ops_decl.h"
+
+#define LAUNCH_CANCELLED 3u
+#ifdef LKL_HOST_TEST
+void (*host_test_join_hook)(u32 *flags);
+static void host_test_join_race(struct host_rec *r) { if (host_test_join_hook != NULL) host_test_join_hook(&r->flags); }
+u32 host_test_create_bound_ms = 60000;      /* tests/core_host_ops_host.c shortens the creator's wait for a late thread */
+#define CREATE_BOUND_MS host_test_create_bound_ms
+#else
+#define CREATE_BOUND_MS 60000u
+#endif
+
+struct host_launch {
+    void (*fn)(void *);
+    void *arg;
+    const char *name;
+    u32 started;                /* 0 pending, 1 ok, 2 failed, LAUNCH_CANCELLED creator gave up (thread must exit without running fn) */
+    u32 refs;                   /* creator + the new thread; whoever drops the last one frees (the creator may give up on DEAD
+                                 * while the thread has not run yet: it must not free, and must not leak either) */
+};
+
+static void
+launch_put(struct host_launch *l)
+{
+    if (H_SUB(&l->refs, 1) == 1)
+        host_kfree(l);
+}
+
+struct body_arg {
+    void (*fn)(void *);
+    void *arg;
+};
+
+static void *g_kproc;
+static void *g_anchor_td;
+static unsigned long g_anchor_tid;
+static u32 g_nkthread;
+static unsigned long g_hw_max;          /* deepest stack use of exited kthreads */
+
+/*
+ * Leavers (LKL_TARGET_TRACK_LEAVERS; the PS5 finalizer).  A kthread's last instructions in blob text are "decrement g_nkthread, call kthread_exit": after the
+ * decrement the host layer may be torn down and nothing else says the thread is gone from our code.  Where the image is overwritten right after the
+ * finalizer returns (PS5 re-init) that window must be closed explicitly: each kthread publishes (td, tid) in this ring BEFORE its final decrement, and
+ * lkl_host_leavers_gone() waits until every published thread is off the CPUs for good (td_state TDS_INACTIVE = 0, which thread_exit sets right before
+ * cpu_throw) or its struct thread was recycled for another thread (td_tid changed; struct thread is UMA NOFREE, so the reads are always mapped).  The ring keeps the
+ * last LEAVE_RING leavers of the host layer's life: a thread that left before that many others has had them all to finish three instructions.  The imports and
+ * offsets the wait needs are copied here at host init, because the host layer (host_ki/host_kabi) is gone by the time the finalizer looks.
+ */
+#ifndef LKL_HOST_TRACK_LEAVERS
+#define LKL_HOST_TRACK_LEAVERS LKL_TARGET_TRACK_LEAVERS     /* tests/core_host_ops_host.c forces 1 to exercise the ring on the FreeBSD target */
+#endif
+#define LEAVE_RING 256u
+struct leaver {
+    u64 td;
+    u32 tid;
+    u32 pad;
+};
+static struct leaver g_leave[LEAVE_RING];
+static u32 g_nleave;
+static int (*g_leave_pause)(const char *, lki_sbt, lki_sbt, int);
+static unsigned g_leave_off_tid, g_leave_off_state;
+
+static void
+leave_note(void)
+{
+    char *td;
+    u32 slot;
+
+    if (!LKL_HOST_TRACK_LEAVERS)
+        return;
+    td = (char *)host_curthread();
+    slot = H_ADD(&g_nleave, 1) % LEAVE_RING;
+    H_STORE(&g_leave[slot].tid, (u32)*(volatile int *)(td + g_leave_off_tid));
+    H_STORE(&g_leave[slot].td, (u64)(unsigned long)td);
+}
+
+static void
+leave_reset(void)
+{
+    u32 i;
+
+    if (!LKL_HOST_TRACK_LEAVERS)
+        return;
+    for (i = 0; i < LEAVE_RING; i++)
+        H_STORE(&g_leave[i].td, 0);
+    H_STORE(&g_nleave, 0);
+    g_leave_pause = host_ki->pause_sbt;
+    g_leave_off_tid = (unsigned)host_kabi->thread_td_tid;
+    g_leave_off_state = (unsigned)host_kabi->thread_td_state;
+}
+
+int
+lkl_host_leavers_gone(lkl_u32 timeout_ms)
+{
+    lkl_u32 waited = 0;
+
+    if (!LKL_HOST_TRACK_LEAVERS || g_leave_pause == NULL)
+        return 0;
+    for (;;) {
+        u32 i, alive = 0;
+
+        for (i = 0; i < LEAVE_RING; i++) {
+            char *td = (char *)(unsigned long)H_LOAD(&g_leave[i].td);
+
+            if (td == NULL)
+                continue;
+            if (H_LOAD((volatile u32 *)(td + g_leave_off_tid)) != H_LOAD(&g_leave[i].tid))
+                continue;                       /* the struct thread now belongs to another thread */
+            if (H_LOAD((volatile u32 *)(td + g_leave_off_state)) != 0)
+                alive++;                        /* not TDS_INACTIVE: still on a CPU or runnable */
+        }
+        if (alive == 0)
+            return 0;
+        if (waited >= timeout_ms)
+            return LKL_EBUSY;
+        (void)g_leave_pause("lklleave", 4294967ll /* 1 ms */, 0, 0);
+        waited++;
+    }
+}
+
+void
+host_stack_hw_reset(void)
+{
+    H_STORE(&g_hw_max, 0);
+}
+
+static unsigned long
+stack_total(void)
+{
+    u32 pages = host_cfg.kthread_pages ? host_cfg.kthread_pages : LKL_HOST_KTHREAD_PAGES;
+
+    return (unsigned long)pages * LKL_HOST_KSTACK_UNIT;
+}
+
+/*
+ * Paint the not-yet-used part of this kthread's kernel stack.
+ *
+ * The thread is running while it paints, so an interrupt can push its trap
+ * frame and run its handler BELOW our rsp while the (many microseconds long)
+ * fill is still going: the fill must never reach that region.  Keep
+ * PAINT_MARGIN between the fill and the current frame; that top slice stays
+ * unpainted and counts as "used" in the watermark (a constant floor).  The
+ * margin is EMPIRICAL, not a proof that it exceeds every interrupt handler's
+ * stack depth: painting up to sp-512 corrupted the interrupted handler's own
+ * stack (kernel panic in __mtx_unlock_sleep on the first interrupt that landed
+ * in the fill); with 8 KiB no failure was seen in 20 x 871-check native runs.
+ * Residual risk: an ISR path deeper than the margin during the fill.  Painting
+ * is a test/measurement knob (LKL_HOST_CFG_STACK_PAINT), off by default.
+ */
+#define PAINT_MARGIN 8192ul
+
+static void
+stack_paint_self(struct host_rec *r)
+{
+    char *td = host_curthread();
+    unsigned long base = *(u64 *)(td + host_kabi->thread_td_kstack);
+    int pages = *(int *)(td + host_kabi->thread_td_kstack_pages);
+    unsigned long sp = (unsigned long)__builtin_frame_address(0);
+    unsigned long total = (unsigned long)pages * LKL_HOST_KSTACK_UNIT;
+
+    if (base == 0 || pages <= 0 || sp <= base || sp >= base + total)
+        return;
+    if (sp <= base + PAINT_MARGIN)
+        return;
+    sp -= PAINT_MARGIN;
+    lkl_host_stack_paint((void *)base, sp - base);
+    r->paint_base = base;
+    r->paint_size = total;
+}
+
+static unsigned long
+stack_used(const struct host_rec *r)
+{
+    if (r->paint_size == 0)
+        return 0;
+    return r->paint_size - lkl_host_stack_untouched((const void *)r->paint_base, r->paint_size);
+}
+
+static void
+hw_note(unsigned long used)
+{
+    unsigned long cur = H_LOAD(&g_hw_max);
+
+    while (used > cur)
+        if (__atomic_compare_exchange_n(&g_hw_max, &cur, used, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+            break;
+}
+
+static void
+hw_scan(struct host_rec *r, void *unused)
+{
+    (void)unused;
+    if ((H_LOAD(&r->flags) & HOST_REC_KTHREAD) && H_LOAD(&r->td) != NULL)
+        hw_note(stack_used(r));
+}
+
+unsigned long
+lkl_host_stack_high_water(unsigned long *stack_bytes)
+{
+    if (stack_bytes != NULL)
+        *stack_bytes = stack_total();
+    host_rec_for_each(hw_scan, NULL);
+    return H_LOAD(&g_hw_max);
+}
+
+u32
+host_nkthread(void)
+{
+    return H_LOAD(&g_nkthread);
+}
+
+void *
+lkl_host_curthread(void)
+{
+    return host_cold() ? NULL : host_curthread();
+}
+
+void *
+lkl_host_kproc(void)
+{
+    return g_kproc;
+}
+
+void *
+lkl_host_anchor_td(void)
+{
+    return g_anchor_td;
+}
+
+int
+lkl_host_thread_runstate(void *td)
+{
+    if (td == NULL || host_kabi == NULL || ((unsigned long)td & 7ul) != 0)
+        return -1;
+    return (int)H_LOAD((volatile u32 *)((char *)td + host_kabi->thread_td_state));
+}
+
+/* The saved kernel stack of a thread that is NOT running (the profiler's view of a blocked or preempted lease holder): up to `max` words of the first 4 KiB above the saved
+ * stack pointer that point into [lo, hi) (the blob's code: probable return addresses), innermost first, adjacent duplicates dropped.  Bounded by the thread's own kernel stack
+ * [td_kstack, td_kstack + td_kstack_pages * LKL_TARGET_KSTACK_UNIT), so a wrong saved pointer reads nothing.  PS5 10.60 facts (kernel_1060.bin): cpu_switch at 0x24b3c0 loads pcb = [td + 0x3f8] and saves r15 r14 r13 r12 rbp rsp rbx rip at pcb + 0, 8, 0x10, 0x18, 0x20, 0x28, 0x30, 0x38; td_kstack at td + 0x470, td_kstack_pages (u32) at td + 0x478, one page = 16 KiB, pcb = kstack + (pages << 14) - round64(fpu area) - 0x1c0 (docs/ps5_ad/thread2.md).  The saved
+ * context of a running thread is stale: refuse it.  pcb_rsp is at offset 0x28 of the amd64 struct pcb (r15 r14 r13 r12 rbp rsp rbx rip, 8 bytes each: FreeBSD 11 and 14). */
+#define HOST_PCB_RSP 0x28ul
+unsigned
+lkl_host_thread_stack_scan(void *td, lkl_u64 lo, lkl_u64 hi, lkl_u64 *out, unsigned max)
+{
+    unsigned long pcb, kstack, top, rsp, end, w;
+    u32 pages;
+    unsigned n = 0;
+
+    if (td == NULL || host_kabi == NULL || ((unsigned long)td & 7ul) != 0 || max == 0 || lo >= hi || out == NULL)
+        return 0;
+    if (H_LOAD((volatile u32 *)((char *)td + host_kabi->thread_td_state)) == 4u)
+        return 0;
+    pcb = H_LOAD((volatile unsigned long *)((char *)td + host_kabi->thread_td_pcb));
+    kstack = H_LOAD((volatile unsigned long *)((char *)td + host_kabi->thread_td_kstack));
+    pages = H_LOAD((volatile u32 *)((char *)td + host_kabi->thread_td_kstack_pages));
+    if (pcb == 0 || kstack == 0 || (kstack & 7ul) != 0 || pages == 0 || pages > 64)
+        return 0;
+    top = kstack + (unsigned long)pages * (unsigned long)LKL_TARGET_KSTACK_UNIT;      /* one kernel-stack 'page' is LKL_TARGET_KSTACK_UNIT bytes: 16 KiB on the PS5 (shift 14, docs/ps5_ad/thread2.md), 4 KiB on FreeBSD */
+    if (pcb < kstack || pcb + 0x40ul > top || (pcb & 7ul) != 0)
+        return 0;
+    rsp = H_LOAD((volatile unsigned long *)(pcb + HOST_PCB_RSP));
+    if (rsp < kstack || rsp >= top || (rsp & 7ul) != 0)
+        return 0;
+    end = rsp + 4096ul < top ? rsp + 4096ul : top;
+    for (w = rsp; w + 8ul <= end && n < max; w += 8ul) {
+        unsigned long v = H_LOAD((volatile unsigned long *)w);
+
+        if (v >= lo && v < hi && (n == 0 || out[n - 1] != v))
+            out[n++] = v;
+    }
+    return n;
+}
+
+static void
+run_body(void *p)
+{
+    struct body_arg *b = p;
+
+    b->fn(b->arg);
+}
+
+/* LKL_BOOT_F_ONE_HOST_CPU: restrict the calling kthread to the one host CPU of this BOOT.  kthread_add() gave it the kernel cpuset (every CPU) - a mask set on the
+ * kproc later would not reach threads created after it - so every LKL kthread asks for it itself, first thing it runs.  The mask is a 256-byte buffer, zero but one bit:
+ * the kernel reads its own sizeof(cpuset_t) (<= 256 bytes on 11.4 and 14.4).  Returns 0 or the FreeBSD errno. */
+static int
+pin_self(void)
+{
+    u64 mask[32];
+    unsigned cpu = host_cfg.one_cpu_plus1 - 1;
+    unsigned i;
+    char *td;
+
+    for (i = 0; i < 32; i++)
+        mask[i] = 0;
+    mask[cpu / 64] = 1ull << (cpu % 64);
+    td = host_curthread();
+    return host_ki->cpuset_setthread(*(int *)(td + host_kabi->thread_td_tid), mask);
+}
+
+static void
+kthread_main(void *larg)
+{
+    struct host_launch *l = larg;
+    struct body_arg body = { l->fn, l->arg };
+    struct lkl_host_entry e;
+    struct host_rec *r;
+    /* Fetched now: after the final g_nkthread decrement fini may tear the
+     * import pointer down, and the exit call is all that is left to run. */
+    void (*kexit)(void) = HK(kthread_exit);
+    int rc;
+    u32 f;
+
+    /* g_nkthread was raised by the creator (host_thread_create_named) and is dropped here on EVERY exit path, LAST: the creator that sees this thread fail
+     * (started 2) or gives up (cancelled) may roll the host layer back at once (host_wait_fini, the audit table, host_ki / host_kabi); host_thread_init
+     * waits for the count first - the failing thread is still inside host_wake_all / launch_put after it published the failure (TSAN: a one_cpu init
+     * failure raced the anchor with the rollback). */
+    r = host_rec_self();
+    if (r == NULL) {
+        H_STORE(&l->started, 2);
+        host_wake_all(&l->started);
+        launch_put(l);
+        leave_note();
+        H_SUB(&g_nkthread, 1);          /* LAST */
+        kexit();
+        return;
+    }
+    host_current_audit(r->td, &r->current, "kthread-create", 1);
+    if (host_cfg.one_cpu_plus1 != 0 && pin_self() != 0) {      /* confinement was asked for and cannot be had: the thread must not run unconfined */
+        host_rec_release(r);
+        H_STORE(&l->started, 2);
+        host_wake_all(&l->started);
+        launch_put(l);
+        leave_note();
+        H_SUB(&g_nkthread, 1);          /* LAST */
+        kexit();
+        return;
+    }
+    H_STORE(&r->fn, l->fn);
+    H_STORE(&r->name, l->name);
+    H_STORE(&r->flags, HOST_REC_KTHREAD);
+#ifdef LKL_SMP
+    *host_td_emuldata(r->td) = &r->current;
+    host_current_shadow_set(r, &r->current);
+#endif
+    if (lkl_host_cpu_hook != NULL)
+        (void)lkl_host_cpu_hook(LKL_CPU_ROLE_KTHREAD, host_curthread(), l->name);     /* PS5 BOOT affinity: the thread's own CPU set, soft */
+    if (lkl_host_pri_hook != NULL)
+        lkl_host_pri_hook(host_curthread(), LKL_PRI_ROLE_KTHREAD);
+    if (host_cfg.flags & LKL_HOST_CFG_STACK_PAINT)
+        stack_paint_self(r);
+    {
+        u32 pending = 0;
+
+        /* Cancel handshake: the creator gives up after its bound (started 0 -> LAUNCH_CANCELLED) and reports failure; a thread that only
+         * now gets to run must then leave WITHOUT running fn (the creator freed what fn would use). */
+        if (!h_cas32(&l->started, &pending, 1)) {
+#ifdef LKL_SMP
+            host_current_audit(r->td, &r->current, "kthread-cancel", 0);
+            *host_td_emuldata(r->td) = NULL;
+#endif
+            host_rec_release(r);
+            host_wake_all(&r->flags);
+            launch_put(l);
+            leave_note();
+            H_SUB(&g_nkthread, 1);      /* LAST: fini may tear the host layer down the moment the count drops (the wait buckets, the allocator) */
+            kexit();
+            return;
+        }
+    }
+    host_wake_all(&l->started);         /* the thread is done with l: its reference goes, the creator's may be the last */
+    launch_put(l);
+
+    host_current_audit(r->td, &r->current, "kthread-bind", 0);
+    rc = lkl_host_entry_run(&e, run_body, &body);
+    host_current_audit(r->td, &r->current, "kthread-return", 0);
+    if (rc != LKL_HOST_ENTRY_DEAD)
+        host_tls_thread_exit(r);
+
+    if (rc != LKL_HOST_ENTRY_DEAD) {
+        H_OR(&r->flags, HOST_REC_DONE);
+        host_wake_all(&r->flags);
+        for (;;) {
+            f = H_LOAD(&r->flags);
+            if (f & (HOST_REC_JOINED | HOST_REC_DETACHED))
+                break;
+            if (host_wait_ne(&r->flags, f))
+                break;                  /* DEAD: nobody will join */
+        }
+    }
+    hw_note(stack_used(r));
+#ifdef LKL_SMP
+    host_current_audit(r->td, &r->current, "kthread-exit", 0);
+    *host_td_emuldata(r->td) = NULL;     /* no more Linux or current reads before native exit */
+#endif
+    host_rec_release(r);
+    host_wake_all(&r->flags);           /* a joiner waiting for this (DEAD-unwound) thread re-checks r->td */
+    leave_note();
+    H_SUB(&g_nkthread, 1);
+    kexit();                            /* nothing below may touch host state */
+}
+
+static unsigned long
+host_thread_create_named_budget(void (*fn)(void *), void *arg,
+                                const char *name, u32 budget_ms)
+{
+    struct host_launch *l;
+    void *td = NULL;
+    unsigned long tid;
+    u32 pages = host_cfg.kthread_pages ? host_cfg.kthread_pages : LKL_HOST_KTHREAD_PAGES;
+    u64 deadline = budget_ms ? host_op_time() + (u64)budget_ms * 1000000ull : 0;
+    int err, tries;
+
+    l = host_kmalloc(sizeof(*l), 1);
+    if (l == NULL)
+        return 0;
+    l->fn = fn;
+    l->arg = arg;
+    l->name = name;
+    l->refs = 2;
+    /* kthread_add() returns ENOMEM (no sleep) when the kernel stack cannot be allocated, which happens under memory
+     * pressure (free pages below the reserve until the page daemon catches up).  LKL treats a failed thread_create as
+     * fatal, so wait for the page daemon instead: 10 ms pauses, at most 5 s. */
+    /* Counted before the thread can run (it may finish before kproc_kthread_add returns) and dropped by the thread as its LAST host action: a launch
+     * whose creator gave up (cancelled, never started) stays counted until the late thread has left, so a rollback can wait for it. */
+    H_ADD(&g_nkthread, 1);
+    for (tries = 0;; tries++) {
+        err = HK(kproc_kthread_add)(kthread_main, l, &g_kproc, &td, 0, (int)pages, "lkl", "%s", name);
+        if (err != 12 /* ENOMEM */ || tries >= 500 ||
+            (deadline && host_op_time() >= deadline))
+            break;
+        (void)HK(pause_sbt)("lklthr", 42949673ll /* 10 ms */, 0, 0);
+    }
+    if (err != 0) {
+        H_SUB(&g_nkthread, 1);          /* no thread was created */
+        host_kfree(l);                  /* nobody else holds l */
+        return 0;
+    }
+    /*
+     * A newly created thread must either start or be cancelled before the
+     * creator can release its arguments. The ordinary launch allows 60 s;
+     * HALT uses its remaining deadline. The late cancelled starter retains
+     * the launch record until it exits and never calls fn.
+     */
+    {
+        u32 waited_ms = 0;
+        struct lkl_mw_w mw = LKL_MW_W(LKL_MW_SITE("host.thread_start"));
+
+        while (H_LOAD(&l->started) == 0) {
+            u32 slice = 100;
+
+            if (deadline) {
+                u64 now = host_op_time();
+                u64 left = now < deadline ? (deadline - now) / 1000000ull : 0;
+
+                if (!left)
+                    break;
+                if (slice > left)
+                    slice = (u32)left;
+            } else if (waited_ms >= CREATE_BOUND_MS) {
+                break;
+            }
+            if (lkl_mw_wait_ms_teardown(&mw, &l->started, 0, slice) != 2)
+                break;
+            waited_ms += slice;
+        }
+        if (H_LOAD(&l->started) == 0) {
+            u32 pending = 0;
+
+            if (h_cas32(&l->started, &pending, LAUNCH_CANCELLED)) {
+                launch_put(l);      /* the late thread exits without running fn */
+                return 0;
+            }
+        }
+    }
+    if (H_LOAD(&l->started) != 1) {
+        launch_put(l);
+        return 0;
+    }
+    tid = (unsigned long)td;
+    launch_put(l);
+    return tid;
+}
+
+unsigned long
+host_thread_create_named(void (*fn)(void *), void *arg, const char *name)
+{
+    return host_thread_create_named_budget(fn, arg, name, 0);
+}
+
+lkl_thread_t
+lkl_host_thread_create_bounded(void (*fn)(void *), void *arg, lkl_u32 timeout_ms)
+{
+    return (lkl_thread_t)host_thread_create_named_budget(fn, arg, "lkl-halt", timeout_ms);
+}
+
+static int
+host_thread_join_budget(unsigned long tid, u32 budget_ms)
+{
+    struct host_rec *r = host_rec_find_kthread((void *)tid);
+    void *td = (void *)tid;
+    u32 f;
+    u64 deadline = host_op_time() + (u64)budget_ms * 1000000ull;
+    struct lkl_mw_w mw = LKL_MW_W_QUIET(LKL_MW_SITE("host.thread_join"));      /* flags also carry bits (PARKED...) set without a wake: only DONE / the record release wake */
+
+    f = r != NULL ? H_LOAD(&r->flags) : 0;      /* ONE snapshot: a thread unwinding through DEAD releases its record (flags 0) at any moment, and a second read of the flags below took that for "not a kthread" (-1) instead of "gone" (0) */
+    if (r == NULL || f == 0)
+        /* No record: never a thread, already joined... or, under DEAD, a thread that unwound and released its record before this
+         * join got here (the join of a unwound thread is a success: it has left LKL, which is all a joiner needs). */
+        return lkl_host_is_dead() ? 0 : -1;
+#ifdef LKL_HOST_TEST
+    host_test_join_race(r);                     /* tests: the thread releases its record exactly here */
+#endif
+    if (!(f & HOST_REC_KTHREAD) || (f & (HOST_REC_JOINED | HOST_REC_DETACHED)))
+        return -1;
+    /* The join must wait for the thread to finish with LKL memory EVEN WHEN THE CORE IS DEAD: HALT flags the core DEAD before
+     * teardown joins the device workers, and the caller frees the objects the worker uses (semaphores, mutexes) as soon as
+     * the join returns.  A normal exit sets DONE; a thread that unwinds through DEAD releases its record instead
+     * (td cleared, flags 0, joiners woken).  Records are never freed before fini, so reading them here is safe. */
+    for (;;) {
+        f = H_LOAD(&r->flags);
+        if (f & HOST_REC_DONE)
+            break;
+        if (H_LOAD(&r->td) != td)
+            return 0;                   /* unwound through DEAD and released its record: it is gone */
+        u64 now = host_op_time();
+        u64 left = now < deadline ? (deadline - now) / 1000000ull : 0;
+        u32 slice = left < 100 ? (u32)left : 100;
+
+        if (!slice)
+            return -1;              /* caller must not free objects this thread uses */
+        (void)lkl_mw_wait_ms_teardown(&mw, &r->flags, f, slice);
+    }
+    H_OR(&r->flags, HOST_REC_JOINED);
+    host_wake_all(&r->flags);
+    return 0;
+}
+
+int
+host_thread_join_handle(unsigned long tid)
+{
+    return host_thread_join_budget(tid, 60000);
+}
+
+int
+lkl_host_thread_join_bounded(lkl_thread_t tid, lkl_u32 timeout_ms)
+{
+    return host_thread_join_budget((unsigned long)tid, timeout_ms);
+}
+
+void
+host_thread_exit_self(void)
+{
+    struct host_rec *r = host_rec_find(host_curthread());
+
+    if (r != NULL && r->entry != NULL)
+        host_unwind_to(r, LKL_HOST_ENTRY_EXIT);
+    lkl_host_dead(LKL_HOST_DEAD_INTERNAL);
+}
+
+/* ---- ops ------------------------------------------------------------------- */
+
+lkl_thread_t
+host_op_thread_create(void (*f)(void *), void *arg)
+{
+    return (lkl_thread_t)host_thread_create_named(f, arg, "lkl-task");
+}
+
+void
+host_op_thread_detach(void)
+{
+    struct host_rec *r = host_rec_find(host_curthread());
+
+    if (r == NULL)
+        return;
+    H_OR(&r->flags, HOST_REC_DETACHED);
+    host_wake_all(&r->flags);
+}
+
+void
+host_op_thread_exit(void)
+{
+    host_thread_exit_self();
+}
+
+int
+host_op_thread_join(lkl_thread_t tid)
+{
+    return host_thread_join_handle((unsigned long)tid);
+}
+
+lkl_thread_t
+host_op_thread_self(void)
+{
+    return (lkl_thread_t)(unsigned long)host_curthread();
+}
+
+int
+host_op_thread_equal(lkl_thread_t a, lkl_thread_t b)
+{
+    return a == b;
+}
+
+void *
+host_op_thread_stack(unsigned long *size)
+{
+    struct host_rec *r = host_rec_find(host_curthread());
+    char *td;
+    u64 kstack;
+    int pages;
+
+    if (r != NULL && r->stack_base != 0) {
+        if (size != NULL)
+            *size = r->stack_size;
+        return (void *)r->stack_base;
+    }
+    td = host_curthread();
+    kstack = *(u64 *)(td + host_kabi->thread_td_kstack);
+    pages = *(int *)(td + host_kabi->thread_td_kstack_pages);
+    if (kstack == 0 || pages <= 0)
+        return NULL;
+    if (size != NULL)
+        *size = (unsigned long)pages * LKL_HOST_KSTACK_UNIT;
+    return (void *)(unsigned long)kstack;
+}
+
+/* ---- init / fini ----------------------------------------------------------- */
+
+/* 1 ms in sbintime_t (SBT_1S = 1 << 32). */
+#define HOST_SBT_1MS 4294967ll
+
+int
+host_thread_init(void)
+{
+    g_kproc = NULL;
+    g_nkthread = 0;
+    leave_reset();
+    g_anchor_tid = host_thread_create_named(host_irq_main, NULL, "lkl-irq");
+    if (g_anchor_tid == 0) {
+        u32 waited_ms;
+
+        /* A launch that failed (record, CPU confinement) or was cancelled leaves its thread finishing the failure path: the caller rolls the host layer
+         * back as soon as this returns, so wait for the thread to be gone (the bound of a thread's first run again; one that still has not started after
+         * that is reported as LKL_EBUSY and keeps the host layer pinned). */
+        for (waited_ms = 0; H_LOAD(&g_nkthread) != 0 && waited_ms < CREATE_BOUND_MS; waited_ms++)
+            (void)HK(pause_sbt)("lklinit", HOST_SBT_1MS, 0, 0);
+        if (H_LOAD(&g_nkthread) != 0)
+            return LKL_EBUSY;           /* it has not even started: the host layer stays up for it (lkl_host_init pins it; the next init/fini releases it) */
+        return LKL_ENOMEM;
+    }
+    g_anchor_td = (void *)g_anchor_tid;
+    return 0;
+}
+
+
+int
+host_thread_fini(void)
+{
+    int n;
+
+    if (g_anchor_tid == 0)
+        return 0;
+    /* A thread that was just joined still has to release its record and leave
+     * (nkthread drops after the join returns): give those transients a moment. */
+    for (n = 0; n < 100 && H_LOAD(&g_nkthread) > 1; n++)
+        (void)HK(pause_sbt)("lklfini", HOST_SBT_1MS, 0, 0);
+    if (H_LOAD(&g_nkthread) > 1)
+        return LKL_EBUSY;
+    host_timers_free_all();             /* HALT/DEAD may leave armed clock events behind */
+    host_irq_stop();
+    /* The detached anchor drops nkthread after releasing its record. If it
+     * cannot leave, keep the host layer pinned and let DEAD HALT retry. */
+    for (n = 0; n < 100 && H_LOAD(&g_nkthread) != 0; n++)
+        (void)HK(pause_sbt)("lklfini", HOST_SBT_1MS, 0, 0);
+    if (H_LOAD(&g_nkthread) != 0)
+        return LKL_EBUSY;
+    g_anchor_tid = 0;
+    g_anchor_td = NULL;
+    g_kproc = NULL;
+    return 0;
+}
+
+
+/* ---- diagnostics ------------------------------------------------------------------- */
+
+static void
+dump_one(struct host_rec *r, void *arg)
+{
+    unsigned long base = (unsigned long)arg, fn, chan;
+    char line[128];
+    int n;
+    u32 f = H_LOAD(&r->flags);
+    const void *w = H_LOAD(&r->waiting);
+    void *td = H_LOAD(&r->td);                  /* a record being released concurrently: td, fn and name are published/cleared atomically (TSAN) */
+    const char *name = H_LOAD(&r->name);
+
+    if (td == NULL)
+        return;
+    fn = (unsigned long)H_LOAD(&r->fn);
+    chan = (unsigned long)w;
+    /* "thr" = an LKL kthread, "ept" = any other thread that has used LKL (endpoint / ctl threads: a thread of the guest, a launcher ...). */
+    n = host_snprintf(line, sizeof(line), "%s td=%lx %s fn=%lx wait=%s%lx %s%s%s%s%s\n", (f & HOST_REC_KTHREAD) ? "thr" : "ept", (unsigned long)td,
+        name != NULL ? name : "?", fn != 0 ? fn - base : 0ul, chan != 0 ? "" : "none:", chan != 0 ? chan - base : 0ul,
+        (f & HOST_REC_DONE) ? "DONE " : "", (f & HOST_REC_DETACHED) ? "DETACHED " : "", (f & HOST_REC_JOINED) ? "JOINED " : "",
+        (f & HOST_REC_PARKED) ? "PARKED " : "", r->entry != NULL ? "entry" : "noentry");
+    if (n > 0)
+        lkl_host_log_write(line, n < (int)sizeof(line) ? n : (int)sizeof(line) - 1);
+}
+
+struct each_arg {
+    void (*fn)(void *td, const char *name, int kthread, void *arg);
+    void *arg;
+};
+
+static void
+each_one(struct host_rec *r, void *a)
+{
+    const struct each_arg *e = a;
+    void *td = H_LOAD(&r->td);
+
+    if (td != NULL)
+        e->fn(td, H_LOAD(&r->name), (H_LOAD(&r->flags) & HOST_REC_KTHREAD) != 0, e->arg);
+}
+
+void
+lkl_host_threads_each(void (*fn)(void *td, const char *name, int kthread, void *arg), void *arg)
+{
+    struct each_arg e;
+
+    if (host_cold())
+        return;
+    e.fn = fn;
+    e.arg = arg;
+    host_rec_for_each(each_one, &e);
+}
+
+void
+lkl_host_threads_dump(unsigned long base)
+{
+    if (host_cold())
+        return;
+    host_rec_for_each(dump_one, (void *)base);
+    host_timers_dump();
+}

@@ -1,0 +1,1067 @@
+/*
+ * ps5_pri.c - thread priority on the PS5 (docs/PS5_LEASE_HOLDER_PREEMPTION.md section 5).
+ *
+ * 1. Snapshot (always on in the profiling blob, read-only): the scheduler fields (td_priority, td_base_pri, td_pri_class, td_user_pri, the 0x5a8 word) of
+ *      - every LKL kthread, one `ps5: pri thr` line each (every 60 s),
+ *      - the endpoint threads that used LKL, a tuple histogram `ps5: pri ept`,
+ *      - the lease owner at every sampler tick, by sample class (`ps5: pri own`: which priority the holder had while running / preempted / blocked).
+ *    Plain loads of struct thread memory (UMA_ZONE_NOFREE: a thread that exits meanwhile is still readable); no kernel call, no lock.
+ *
+ * 2. Policy (default off, -DLKL_PRI_ELEVATE=<prio>, e.g. 400; the PS5 user scale is 256 best .. 767, default 700; lower is better) through Sony's own entries, the caller holding
+ *    thread_lock(td): lkl_host_pri_hook applies
+ *      LKL_PRI_ROLE_KTHREAD  every LKL kthread once at its start: sched_prio (raw 0x6d0610; td_base_pri + td_priority).  A kthread is created by kproc_create from the global proc0
+ *                            thread (kthread_add copies the creator's priority through sched_fork_thread), so it starts at proc0's priority, not the BOOT caller's;
+ *      LKL_PRI_ROLE_ENTRY    the endpoint thread at every syscall / fault entry that runs Linux: sched_lend_prio (raw 0x6d03a0: the borrowing flag + td_priority, td_base_pri untouched, the
+ *                            entry the turnstiles use) - "lend while holding";
+ *      LKL_PRI_ROLE_LEAVE    after the entry frame returned (every path, DEAD / EXIT unwinds included): sched_unlend_prio(td, 0x3ff) (raw 0x6d1480: clears the flag, td_priority back to the
+ *                            base) so sched_userret finds an unborrowed thread at td_user_pri and has nothing to reset.  Only when ENTRY lent (the caller's flag), never for a thread the
+ *                            kernel was already lending to (td_flags bit 0 set: counted `borrowed`).
+ *    A thread already at or better than <prio> is left alone; a thread whose 0x5a8 word is negative (sched_prio / sched_lend_prio would cap it at 255) is refused and counted; the three
+ *    functions are bound from their raw offsets WITHOUT reading kernel text (R3b does not need one; the loader validates the firmware).  Cycles per ENTRY and per LEAVE are measured (`ps5: pri entry|leave`).
+ */
+#include "lkl_keep.h"
+#include "lkl_host.h"
+#include "lkl_target.h"
+#include "ps5_pri.h"
+#include "lkl_vec.h"
+
+extern struct lkl_ktask *vec_ktask_of(void *td);      /* core/vec/vec_dispatch.c: the registered endpoint record of a td, NULL for any other thread */
+
+#ifndef LKL_PRI_ELEVATE
+#define LKL_PRI_ELEVATE 0
+#endif
+/* -DLKL_PRI_CLAMP=<prio> (default 0 = off, mutually exclusive with LKL_PRI_ELEVATE): a guest ENDPOINT thread entering Linux whose priority is BETTER than <prio> (the K/L/M rings show ~85 endpoint-class
+ * threads at 255, the best user priority, next to the compositor/gpud workers at 700) is set back to <prio> through Sony's own entries (sched_user_prio, then sched_prio, thread locked): the guest must
+ * never outrank the host threads that serve it.  Use a value WORSE than 700 (e.g. 720) so a guest thread can not even tie with gpud / the compositor (FIFO class: no time slice among equals).  Threads the
+ * kernel lends to (turnstile) and threads with the 0x5a8 cap are left alone and counted.  docs/PS5_LEASE_HOLDER_PREEMPTION.md section 8. */
+#ifndef LKL_PRI_CLAMP
+#define LKL_PRI_CLAMP 0
+#endif
+/* -DLKL_PRI_BORN=1 (default OFF): where do the 255-priority endpoint threads come from?  The proc layer's creation observer (lkl_host_born_hook) records, for every new guest thread, the CREATING thread's (base,user)
+ * priority, the new thread's tuple right after it took its fields (copy for a clone thread, fork1 for a process main thread) and again after the scheduler was told (sched_fork_thread), as a bounded lock-free histogram
+ * printed with the pri dump: `ps5: pri born path=fork1|thr creator=B/U t0=B/U t1=B/U n=`.  Plain td u16 reads only (the same ones the snapshot makes); the hook sets nothing and calls nothing. */
+/* -DLKL_PRI_GUEST=<prio> (default 0 = off): every NEW guest endpoint thread (fork1 child or clone thread) is born at <prio> unless it is already worse: at the creation observer's stage 1, after sched_fork_thread and
+ * before sched_add (the child is on no run queue and visible to nobody), td_base_pri / td_priority / td_user_pri / td_base_user_pri are stored directly (plain u16 stores into a thread nobody else can see: no
+ * scheduler call, no lock).  Use a value WORSE than the default 700 (740): a guest thread can then neither outrank nor tie with Sony's default-priority threads, the compositor, gpud or the core's own workers (kthreads at
+ * 68) however long it spins.  A thread whose 0x5a8 word is negative (sched_prio would cap it at 255) is left alone and counted.  docs/PS5_GUEST_PRIORITY.md. */
+#ifndef LKL_PRI_GUEST
+#define LKL_PRI_GUEST 0
+#endif
+/* -DLKL_PRI_GUEST_RR=1 (default 0 = off; needs LKL_PRI_GUEST): every new guest endpoint thread that is born in the realtime FIFO class (td_pri_class 0xa = 2 | 8, what every guest thread inherits) is born in the realtime
+ * ROUND-ROBIN class (2) instead.  Sony's scheduler (docs/PS5_SCHEDULER_RE.md section 3: sched_clock 0x6d1bf4 `test al,8; jne return`) never accounts a time slice to a FIFO thread: equal-priority FIFO threads never rotate, so
+ * 16 CPU-bound guest threads at one priority on 2-3 CPUs keep their CPUs for ever and any other guest thread at that priority (the lease holder, the thread that wants the lease) is runnable-never-running.  A class-2
+ * thread rotates every four statistical ticks (4 ms nominal) and is appended to the tail of its priority list.  The priority is untouched (740: inside the accepted realtime range 256..767), the class is a plain u16 store into
+ * the unborn child at the same stage as the priority stores (no scheduler call, no lock).  Timeshare (class 3) is NOT used: it recomputes td_priority from the interactivity score.  docs/PS5_GUEST_PRIORITY.md. */
+#ifndef LKL_PRI_GUEST_RR
+#define LKL_PRI_GUEST_RR 0
+#endif
+#if LKL_PRI_GUEST_RR != 0 && LKL_PRI_GUEST == 0
+#error "LKL_PRI_GUEST_RR needs LKL_PRI_GUEST"
+#endif
+/* -DLKL_PRI_RESCUE=<prio> (default 0 = off, needs imports; excludes LKL_PRI_ELEVATE / LKL_PRI_CLAMP): the lease holder that stays runnable-but-not-running (class Q at the sampler) for LKL_PRI_RESCUE_TICKS consecutive 20 ms
+ * ticks is lent <prio> (the kernel's own sched_lend_prio, thread locked, only while its td_state still says runnable) so it gets a CPU over the guest threads (at LKL_PRI_GUEST, worse than <prio>); the holder ends the lend
+ * itself (sched_unlend_prio) when it leaves the entry that holds the lease.  Rare by construction: the common entry costs a compare. */
+#ifndef LKL_PRI_RESCUE
+#define LKL_PRI_RESCUE 0
+#endif
+/* -DLKL_PRI_CEILING=<prio> (default 0 = off, needs imports; excludes LKL_PRI_ELEVATE / LKL_PRI_CLAMP, combines with LKL_PRI_RESCUE): a guest thread lends ITSELF <prio> (the kernel's sched_lend_prio, thread locked,
+ * on its own td only) right before it sleeps on a lease hand-off semaphore inside the core (lkl_core_host_ops.sleep_pri, called by the kernel's lkl_cpu_get slow path, __switch_to and the task bind wait), so
+ * the thread that is handed the lease while it sleeps wakes ahead of the guest threads (at LKL_PRI_GUEST, worse than <prio>).  The lend ends at the entry's LEAVE (vec_dispatch calls it on every path that returns,
+ * DEAD / EXIT unwinds included, when kt->pri_slept is set); a lend still set at the next entry is ended there and counted `leaked`.  A thread only ever unlends itself.  docs/PS5_LEASE_PRIORITY_CEILING.md. */
+#ifndef LKL_PRI_CEILING
+#define LKL_PRI_CEILING 0
+#endif
+#if LKL_PRI_CEILING != 0 && (LKL_PRI_ELEVATE != 0 || LKL_PRI_CLAMP != 0)
+#error "LKL_PRI_CEILING is mutually exclusive with LKL_PRI_ELEVATE and LKL_PRI_CLAMP"
+#endif
+/* -DLKL_PRI_HALT_BOOST=<prio> (default 0 = off, needs imports; excludes LKL_PRI_ELEVATE / LKL_PRI_CLAMP, combines with the others): HALT-time boost.  When HALT / DEAD kills the guest (proc_dead_sweep: SIGKILL of every live
+ * endpoint process, process lock held) every thread of the process must RUN to die (a sleeping one is woken, a runnable one needs a CPU, a thread in user mode gets its AST).  A guest thread runnable-but-not-running at
+ * the guest priority behind CPU-bound guest threads never gets that CPU (FIFO class: no rotation), the drain returns EBUSY for ever and the exiting controller waits (R20i: the compositor stayed in process_exit).  The
+ * hook is called with the process's FIRST thread under the process lock; every thread of the process (the td_plist chain, at most PS5_HALT_BOOST_MAX) whose priority is worse than <prio> is lent <prio> (the kernel's
+ * own sched_lend_prio, thread locked, caps/kernel-lent threads left alone) and is never unlent: it is being killed.  <prio> must be worse than Sony's default 700 (710): a dying guest thread never outranks a host
+ * thread.  docs/PS5_GUEST_PRIORITY.md. */
+#ifndef LKL_PRI_HALT_BOOST
+#define LKL_PRI_HALT_BOOST 0
+#endif
+#if LKL_PRI_HALT_BOOST != 0 && (LKL_PRI_ELEVATE != 0 || LKL_PRI_CLAMP != 0)
+#error "LKL_PRI_HALT_BOOST is mutually exclusive with LKL_PRI_ELEVATE and LKL_PRI_CLAMP"
+#endif
+#if LKL_PRI_HALT_BOOST != 0 && LKL_PRI_HALT_BOOST < 701
+#error "LKL_PRI_HALT_BOOST must be worse than 700: a dying guest thread must not outrank a host thread"
+#endif
+#ifndef LKL_PRI_RESCUE_TICKS
+#define LKL_PRI_RESCUE_TICKS 5u
+#endif
+#if LKL_PRI_RESCUE != 0 && (LKL_PRI_ELEVATE != 0 || LKL_PRI_CLAMP != 0)
+#error "LKL_PRI_RESCUE is mutually exclusive with LKL_PRI_ELEVATE and LKL_PRI_CLAMP"
+#endif
+#ifndef LKL_PRI_BORN
+#define LKL_PRI_BORN 0
+#endif
+/* -DLKL_PRI_EPT_NAMES=1 (default OFF): up to 32 `ps5: pri ept1 tid= name= ...` lines per snapshot naming the endpoint-class threads that are not at the default priority 700 (td fields only). */
+#ifndef LKL_PRI_EPT_NAMES
+#define LKL_PRI_EPT_NAMES 0
+#endif
+#if LKL_PRI_ELEVATE != 0 && LKL_PRI_CLAMP != 0
+#error "LKL_PRI_ELEVATE and LKL_PRI_CLAMP are mutually exclusive"
+#endif
+
+#ifndef NULL
+#define NULL ((void *)0)
+#endif
+#define LU(x) ((unsigned long long)(x))
+#define NAME_MAX_SHOWN 15
+
+extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
+
+#include "ps5_cpu.inc"                          /* PS5 BOOT affinity: cpu_bind_text / cpu_dump */
+
+static const struct lkl_kimports *ki;
+static void (*sched_prio_fn)(void *td, unsigned prio);
+static void (*sched_lend_fn)(void *td, unsigned prio);
+static void (*sched_unlend_fn)(void *td, unsigned prio);
+static void (*sched_user_fn)(void *td, unsigned prio);
+#ifdef PS5_PRI_HOST
+void (*ps5_pri_sched_override)(void *td, unsigned prio);
+void (*ps5_pri_lend_override)(void *td, unsigned prio);
+void (*ps5_pri_unlend_override)(void *td, unsigned prio);
+void (*ps5_pri_user_override)(void *td, unsigned prio);
+#endif
+static const char *state = "off";               /* off, armed, sig-mismatch, no-imports */
+
+static struct {
+    unsigned long long n[2], cyc[2], max[2], better[2], refused[2];
+    unsigned long long borrowed;                /* an entry whose thread the kernel was already lending to (turnstile): left alone */
+    unsigned long long leave_n, leave_cyc, leave_max;
+} el;
+
+void
+ps5_pri_read(void *td, struct ps5_pri *o)
+{
+    const volatile unsigned char *b = (const volatile unsigned char *)td;
+
+    o->pri = *(const volatile unsigned short *)(b + PS5_TD_PRIORITY);
+    o->base = *(const volatile unsigned short *)(b + PS5_TD_BASE_PRI);
+    o->cls = *(const volatile unsigned short *)(b + PS5_TD_PRI_CLASS);
+    o->user = *(const volatile unsigned short *)(b + PS5_TD_USER_PRI);
+    o->flag = *(const volatile int *)(b + PS5_TD_FLAG5A8);
+}
+
+#if LKL_PRI_ELEVATE != 0 || LKL_PRI_CLAMP != 0 || LKL_PRI_RESCUE != 0 || LKL_PRI_CEILING != 0 || LKL_PRI_HALT_BOOST != 0 || LKL_PRI_GUEST != 0
+/* The unlock word of thread_lock(td): td_lock (offset 0, read NOW: sched_prio / lend may have switched the thread lock) + mtx_mtx_lock.  Passing the mutex itself unlocks the wrong word. */
+static void *
+td_lockword(void *td)
+{
+    return (void *)((unsigned char *)*(void *volatile *)td + PS5_MTX_LOCK_OFF);
+}
+#endif
+
+#if LKL_PRI_ELEVATE != 0 || LKL_PRI_CLAMP != 0 || LKL_PRI_RESCUE != 0 || LKL_PRI_CEILING != 0 || LKL_PRI_HALT_BOOST != 0
+static void
+max_cyc(unsigned long long *m, unsigned long long dt)
+{
+    unsigned long long o = __atomic_load_n(m, __ATOMIC_RELAXED);
+
+    while (dt > o && !__atomic_compare_exchange_n(m, &o, dt, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        ;
+}
+
+#if LKL_PRI_CLAMP != 0
+static struct { unsigned long long n, refused, borrowed; } cl;
+
+static int
+pri_hook(void *td, int role)
+{
+    struct ps5_pri p;
+
+    if (role != LKL_PRI_ROLE_ENTRY)                         /* kthreads and LEAVE: nothing to do (no lend is ever started) */
+        return 0;
+    ps5_pri_read(td, &p);
+    if (p.base >= (unsigned)LKL_PRI_CLAMP && p.user >= (unsigned)LKL_PRI_CLAMP && p.pri >= (unsigned)LKL_PRI_CLAMP)
+        return 0;                                           /* already as bad as the clamp (or worse): the common case after the first entry */
+    if ((int)p.flag < 0) {                                  /* sched_prio would cap this thread at 255: it cannot be worsened */
+        __atomic_fetch_add(&cl.refused, 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    if (*(const volatile unsigned *)((const volatile unsigned char *)td + PS5_TD_FLAGS) & 1u) {     /* the kernel lends to this thread right now: not ours to change */
+        __atomic_fetch_add(&cl.borrowed, 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    ki->thread_lock_flags_(td, 0, "lkl", 0);
+    sched_user_fn(td, (unsigned)LKL_PRI_CLAMP);             /* td_user_pri / td_base_user_pri: what sched_userret restores at every return to user mode */
+    sched_prio_fn(td, (unsigned)LKL_PRI_CLAMP);             /* td_base_pri + td_priority now */
+    ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
+    __atomic_fetch_add(&cl.n, 1, __ATOMIC_RELAXED);
+    return 0;
+}
+#elif LKL_PRI_RESCUE != 0 || LKL_PRI_CEILING != 0 || LKL_PRI_HALT_BOOST != 0
+#if LKL_PRI_RESCUE != 0
+#ifdef LKL_SMP
+static void *volatile rescued[LKL_BOOT_MAX_CPUS];
+
+static int rescue_slot(void *td)
+{
+    for (unsigned cpu = 0; cpu < LKL_BOOT_MAX_CPUS; cpu++)
+        if (__atomic_load_n(&rescued[cpu], __ATOMIC_ACQUIRE) == td)
+            return (int)cpu;
+    return -1;
+}
+#else
+static void *volatile rescued;                              /* the holder the sampler lent a priority (it ends the lend at its LEAVE) */
+#endif
+static struct { unsigned long long lent, ended, better, refused, borrowed, running, busy, stale; } rs;
+
+#endif
+#if LKL_PRI_CEILING != 0
+static struct { unsigned long long sleeps, lent, ended, leaked, better, refused, borrowed, foreign, leak_site[4]; } ce;
+/* The first leaks, WHO they were (tid + comm + site): the next entry of a thread found its own lend still set.  Written by the leaking thread (slot claimed with an atomic add), printed by the stats snapshot. */
+#define CE_LEAKS 6
+static struct { int tid; unsigned char site, ok; char name[16]; } ce_leak[CE_LEAKS];
+static unsigned long long ce_leak_n;
+
+/* lkl_core_host_ops.sleep_pri: on the sleeping thread itself, before sem_down.  Lends the thread's own td; nothing else is touched. */
+static void
+ceiling_sleep(int site)
+{
+    void *td = lkl_host_curthread();
+    struct lkl_ktask *kt;
+    struct ps5_pri p;
+
+    __atomic_fetch_add(&ce.sleeps, 1, __ATOMIC_RELAXED);
+    if (td == NULL)
+        return;
+#ifdef LKL_SMP
+    kt = vec_ktask_of(td);
+    if (kt == NULL) {
+        __atomic_fetch_add(&ce.foreign, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    /* The sampler may lend to a different token's holder concurrently.
+     * Inspect and publish the lend under the same native thread lock. */
+    ki->thread_lock_flags_(td, 0, "lkl", 0);
+#endif
+#if defined(LKL_SMP) && LKL_PRI_RESCUE != 0
+    if (rescue_slot(td) >= 0) {
+        __atomic_fetch_add(&ce.borrowed, 1, __ATOMIC_RELAXED);
+        goto unlock;
+    }
+#endif
+    ps5_pri_read(td, &p);
+#ifdef LKL_SMP
+    if (__atomic_load_n(&kt->pri_slept, __ATOMIC_RELAXED)) {
+        __atomic_fetch_add(&ce.better, 1, __ATOMIC_RELAXED);
+        goto unlock;
+    }
+#endif
+    if ((unsigned)p.flag >> 31) {                           /* sched_lend_prio would cap it at 255: never over-boost */
+        __atomic_fetch_add(&ce.refused, 1, __ATOMIC_RELAXED);
+#ifdef LKL_SMP
+        goto unlock;
+#else
+        return;
+#endif
+    }
+    if (p.pri <= (unsigned)LKL_PRI_CEILING) {               /* already as good (a kthread at 68, a thread the rescue lent): nothing to end later */
+        __atomic_fetch_add(&ce.better, 1, __ATOMIC_RELAXED);
+#ifdef LKL_SMP
+        goto unlock;
+#else
+        return;
+#endif
+    }
+    if (*(const volatile unsigned *)((const volatile unsigned char *)td + PS5_TD_FLAGS) & 1u) {     /* the kernel lends to it right now: not ours to end */
+        __atomic_fetch_add(&ce.borrowed, 1, __ATOMIC_RELAXED);
+#ifdef LKL_SMP
+        goto unlock;
+#else
+        return;
+#endif
+    }
+#ifndef LKL_SMP
+    kt = vec_ktask_of(td);
+    if (kt == NULL) {                                       /* not an endpoint thread: no LEAVE would ever end a lend */
+        __atomic_fetch_add(&ce.foreign, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    ki->thread_lock_flags_(td, 0, "lkl", 0);
+#endif
+    sched_lend_fn(td, (unsigned)LKL_PRI_CEILING);
+#ifndef LKL_SMP
+    ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
+#endif
+    __atomic_store_n(&kt->pri_slept, (unsigned)(site >= 1 && site <= 3 ? site : 0) | 4u, __ATOMIC_RELEASE);   /* bit 2 = lent; low bits = the sleep site (1 cpu.sem, 2 switch, 3 bind) */
+    __atomic_fetch_add(&ce.lent, 1, __ATOMIC_RELAXED);
+#ifdef LKL_SMP
+unlock:
+    ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
+#endif
+}
+
+/* LEAVE (end of the entry) or LEAK (start of the next one): the thread ends its own self-lend. */
+static void
+ceiling_end(void *td, int leaked)
+{
+    struct lkl_ktask *kt;
+
+    if (td != lkl_host_curthread())
+        return;
+    kt = vec_ktask_of(td);
+
+    if (kt == NULL || !__atomic_load_n(&kt->pri_slept, __ATOMIC_ACQUIRE))
+        return;
+    {
+        const unsigned site = __atomic_load_n(&kt->pri_slept, __ATOMIC_ACQUIRE) & 3u;
+
+        ki->thread_lock_flags_(td, 0, "lkl", 0);
+#ifdef LKL_SMP
+        if (*(const volatile unsigned short *)((const volatile char *)td + PS5_TD_PRIORITY) == LKL_PRI_CEILING)
+            sched_unlend_fn(td, PS5_PRI_UNLEND_NONE);
+        __atomic_store_n(&kt->pri_slept, 0u, __ATOMIC_RELEASE);
+        ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
+#else
+        sched_unlend_fn(td, (unsigned)PS5_PRI_UNLEND_NONE);
+        ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
+        __atomic_store_n(&kt->pri_slept, 0u, __ATOMIC_RELEASE);
+#endif
+        __atomic_fetch_add(leaked ? &ce.leaked : &ce.ended, 1, __ATOMIC_RELAXED);
+        if (leaked) {
+            unsigned long long slot = __atomic_fetch_add(&ce_leak_n, 1, __ATOMIC_RELAXED);
+
+            __atomic_fetch_add(&ce.leak_site[site], 1, __ATOMIC_RELAXED);
+            if (slot < CE_LEAKS) {
+                const volatile char *nm = (const volatile char *)td + PS5_TD_NAME;
+                unsigned k;
+
+                for (k = 0; k < 15u && nm[k] != 0; k++)
+                    ce_leak[slot].name[k] = nm[k] >= 32 && nm[k] < 127 ? nm[k] : '?';
+                ce_leak[slot].name[k] = 0;
+                ce_leak[slot].site = (unsigned char)site;
+                ce_leak[slot].tid = *(const volatile int *)((const volatile unsigned char *)td + PS5_TD_TID);
+                __atomic_store_n(&ce_leak[slot].ok, 1, __ATOMIC_RELEASE);                               /* last: the slot is complete */
+            }
+        }
+    }
+}
+
+static void
+ceiling_leaks_print(const char *tag)
+{
+    unsigned k;
+
+    for (k = 0; k < CE_LEAKS; k++) {
+        if (__atomic_load_n(&ce_leak[k].ok, __ATOMIC_ACQUIRE))
+            lkl_printf("ps5: pri %sleak #%u tid=%d name=%s site=%u\n", tag, k + 1u, ce_leak[k].tid, ce_leak[k].name, (unsigned)ce_leak[k].site);
+    }
+}
+#endif
+
+#if LKL_PRI_HALT_BOOST != 0
+static struct { unsigned long long procs, threads, lent, better, refused, borrowed, bounded; } hb;
+
+/* LKL_PRI_ROLE_DYING: `first` = the first thread of a process HALT / DEAD is about to SIGKILL, the process lock held by the caller (the thread list cannot change under it).  Every thread of the process that is worse
+ * than the boost priority is lent it (own thread lock per thread; the lock order process lock -> thread lock is the kernel's own, tdsignal takes the same locks) and stays lent: it is being killed. */
+static void
+halt_boost(void *first)
+{
+    void *td = first;
+    unsigned n = 0;
+
+    __atomic_fetch_add(&hb.procs, 1, __ATOMIC_RELAXED);
+    while (td != NULL && n < PS5_HALT_BOOST_MAX) {
+        struct ps5_pri p;
+
+        n++;
+#ifdef LKL_SMP
+        ki->thread_lock_flags_(td, 0, "lkl", 0);
+#endif
+        ps5_pri_read(td, &p);
+        if ((unsigned)p.flag >> 31) {                       /* sched_lend_prio would cap it at 255: never over-boost */
+            __atomic_fetch_add(&hb.refused, 1, __ATOMIC_RELAXED);
+        } else if (p.pri <= (unsigned)LKL_PRI_HALT_BOOST) { /* already as good (or better): it can run */
+            __atomic_fetch_add(&hb.better, 1, __ATOMIC_RELAXED);
+        } else if (*(const volatile unsigned *)((const volatile unsigned char *)td + PS5_TD_FLAGS) & 1u) {     /* the kernel lends to it already */
+            __atomic_fetch_add(&hb.borrowed, 1, __ATOMIC_RELAXED);
+        } else {
+#ifndef LKL_SMP
+            ki->thread_lock_flags_(td, 0, "lkl", 0);
+#endif
+            sched_lend_fn(td, (unsigned)LKL_PRI_HALT_BOOST);
+#ifndef LKL_SMP
+            ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
+#endif
+            __atomic_fetch_add(&hb.lent, 1, __ATOMIC_RELAXED);
+        }
+#ifdef LKL_SMP
+        ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
+#endif
+        td = *(void *volatile *)((unsigned char *)td + PS5_TD_PLIST_NEXT);
+    }
+    __atomic_fetch_add(&hb.threads, n, __ATOMIC_RELAXED);
+    if (td != NULL)
+        __atomic_fetch_add(&hb.bounded, 1, __ATOMIC_RELAXED);
+}
+#endif
+
+/* ENTRY: with the rescue, ask for the LEAVE call (one compare there); LEAVE: end a lend made during this entry (the sampler's rescue, the thread's own lease-sleep lend). */
+static int
+pri_hook(void *td, int role)
+{
+#if LKL_PRI_HALT_BOOST != 0
+    if (role == LKL_PRI_ROLE_DYING) {
+        halt_boost(td);
+        return 0;
+    }
+#endif
+#if LKL_PRI_CEILING != 0
+    if (role == LKL_PRI_ROLE_LEAK) {
+        ceiling_end(td, 1);
+        return 0;
+    }
+    if (role == LKL_PRI_ROLE_LEAVE)
+        ceiling_end(td, 0);
+#endif
+#if LKL_PRI_RESCUE != 0
+    if (role == LKL_PRI_ROLE_ENTRY)
+        return 1;
+#ifdef LKL_SMP
+    if (role == LKL_PRI_ROLE_LEAVE) {
+        int cpu = rescue_slot(td);
+
+        /* A split syscall can go to sleep and resume on another token. */
+        if (cpu >= 0) {
+            ki->thread_lock_flags_(td, 0, "lkl", 0);
+            if (*(const volatile unsigned short *)((const volatile char *)td + PS5_TD_PRIORITY) == LKL_PRI_RESCUE)
+                sched_unlend_fn(td, PS5_PRI_UNLEND_NONE);
+            __atomic_store_n(&rescued[cpu], NULL, __ATOMIC_RELEASE);
+            ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
+            __atomic_fetch_add(&rs.ended, 1, __ATOMIC_RELAXED);
+        }
+    }
+#else
+    if (role == LKL_PRI_ROLE_LEAVE && __atomic_load_n(&rescued, __ATOMIC_ACQUIRE) == td) {
+        ki->thread_lock_flags_(td, 0, "lkl", 0);
+        if (__atomic_load_n(&rescued, __ATOMIC_ACQUIRE) == td) {
+            sched_unlend_fn(td, (unsigned)PS5_PRI_UNLEND_NONE);
+            __atomic_store_n(&rescued, NULL, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&rs.ended, 1, __ATOMIC_RELAXED);
+        }
+        ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
+    }
+#endif
+#else
+    (void)td;
+    (void)role;
+#endif
+    return 0;
+}
+
+#if LKL_PRI_RESCUE != 0
+#ifdef LKL_SMP
+static struct { void *prev; unsigned run; } rq[LKL_BOOT_MAX_CPUS];    /* sampler thread only */
+
+void
+ps5_pri_rescue_tick_cpu(unsigned cpu, void *td, char cls, unsigned long long held_ms)
+{
+    struct ps5_pri p;
+    unsigned st;
+    struct lkl_ktask *kt;
+    unsigned long long *counter;
+    const volatile unsigned char *t = td;
+
+    (void)held_ms;
+    if (cls != 'Q' || td == NULL || sched_lend_fn == NULL) {
+        rq[cpu].prev = NULL;
+        rq[cpu].run = 0;
+        return;
+    }
+    if (td != rq[cpu].prev) {
+        rq[cpu].prev = td;
+        rq[cpu].run = 1;
+        return;
+    }
+    if (++rq[cpu].run < LKL_PRI_RESCUE_TICKS || __atomic_load_n(&rescued[cpu], __ATOMIC_ACQUIRE) == td)
+        return;
+    rq[cpu].run = 0;
+    if (__atomic_load_n(&rescued[cpu], __ATOMIC_ACQUIRE) != NULL) {
+        __atomic_fetch_add(&rs.busy, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    if (vec_ktask_of(td) == NULL || ps5_prof_owner_now_cpu(cpu) != td) {
+        __atomic_fetch_add(&rs.stale, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    st = *(const volatile unsigned *)(t + PS5_TD_STATE);
+    if (st < 2u || st > 3u) {
+        __atomic_fetch_add(&rs.running, 1, __ATOMIC_RELAXED);
+        return;
+    }
+
+    ki->thread_lock_flags_(td, 0, "lkl", 0);
+    st = *(const volatile unsigned *)(t + PS5_TD_STATE);
+    ps5_pri_read(td, &p);
+    if (st != 2u && st != 3u)
+        counter = &rs.running;
+    else if (ps5_prof_owner_now_cpu(cpu) != td)
+        counter = &rs.stale;
+    else if (p.flag < 0)
+        counter = &rs.refused;
+    else if (p.pri <= (unsigned)LKL_PRI_RESCUE)
+        counter = &rs.better;
+    else if (rescue_slot(td) >= 0 ||
+             ((kt = vec_ktask_of(td)) != NULL && __atomic_load_n(&kt->pri_slept, __ATOMIC_RELAXED)))
+        counter = &rs.borrowed;
+    else if (kt == NULL)
+        counter = &rs.stale;
+    else if (*(const volatile unsigned *)(t + PS5_TD_FLAGS) & 1u)
+        counter = &rs.borrowed;
+    else {
+        sched_lend_fn(td, (unsigned)LKL_PRI_RESCUE);
+        __atomic_store_n(&rescued[cpu], td, __ATOMIC_RELEASE);
+        counter = &rs.lent;
+    }
+    ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
+    __atomic_fetch_add(counter, 1, __ATOMIC_RELAXED);
+}
+#else
+static struct { void *prev; unsigned run; } rq;             /* sampler thread only */
+
+void
+ps5_pri_rescue_tick(void *td, char cls, unsigned long long held_ms)
+{
+    struct ps5_pri p;
+    unsigned st;
+
+    (void)held_ms;
+    if (cls != 'Q' || td == NULL || sched_lend_fn == NULL) {
+        rq.prev = NULL;
+        rq.run = 0;
+        return;
+    }
+    if (td != rq.prev) {
+        rq.prev = td;
+        rq.run = 1;
+        return;
+    }
+    if (++rq.run < LKL_PRI_RESCUE_TICKS || __atomic_load_n(&rescued, __ATOMIC_ACQUIRE) == td)
+        return;
+    if (__atomic_load_n(&rescued, __ATOMIC_ACQUIRE) != NULL) {   /* one lend at a time: the previous holder has not left its entry yet */
+        __atomic_fetch_add(&rs.busy, 1, __ATOMIC_RELAXED);
+        rq.run = 0;                                              /* counted once per RESCUE_TICKS of the same holder */
+        return;
+    }
+    ps5_pri_read(td, &p);
+    if ((unsigned)p.flag >> 31) {
+        __atomic_fetch_add(&rs.refused, 1, __ATOMIC_RELAXED);
+        rq.run = 0;                                              /* counted once per RESCUE_TICKS of the same holder */
+        return;
+    }
+    if (p.pri <= (unsigned)LKL_PRI_RESCUE) {
+        __atomic_fetch_add(&rs.better, 1, __ATOMIC_RELAXED);
+        rq.run = 0;                                              /* counted once per RESCUE_TICKS of the same holder */
+        return;
+    }
+    if (*(const volatile unsigned *)((const volatile unsigned char *)td + PS5_TD_FLAGS) & 1u) {     /* the kernel lends to it already (turnstile) */
+        __atomic_fetch_add(&rs.borrowed, 1, __ATOMIC_RELAXED);
+        rq.run = 0;                                              /* counted once per RESCUE_TICKS of the same holder */
+        return;
+    }
+    /* Lifetime (FableReview-2 B6): td was sampled up to 100 ms ago.  Before the thread lock is taken it must still be a registered endpoint, still the lease owner right now, and (lock-free) still runnable: a thread
+     * that exited meanwhile is none of these, and thread_lock on a dead td could spin on a lock that is never released.  The state is checked again under the lock. */
+    if (vec_ktask_of(td) == NULL || ps5_prof_owner_now() != td) {
+        __atomic_fetch_add(&rs.stale, 1, __ATOMIC_RELAXED);
+        rq.run = 0;
+        return;
+    }
+    st = *(const volatile unsigned *)((const volatile unsigned char *)td + PS5_TD_STATE);
+    if (st != 2u && st != 3u) {
+        __atomic_fetch_add(&rs.running, 1, __ATOMIC_RELAXED);
+        rq.run = 0;
+        return;
+    }
+    ki->thread_lock_flags_(td, 0, "lkl", 0);
+    st = *(const volatile unsigned *)((const volatile unsigned char *)td + PS5_TD_STATE);
+    if (st == 2u || st == 3u) {                              /* still runnable and not on a CPU, now that the thread is locked */
+        sched_lend_fn(td, (unsigned)LKL_PRI_RESCUE);
+        __atomic_store_n(&rescued, td, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&rs.lent, 1, __ATOMIC_RELAXED);
+    } else {
+        __atomic_fetch_add(&rs.running, 1, __ATOMIC_RELAXED);
+    }
+    ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
+    rq.run = 0;
+}
+#endif
+#endif
+#else
+static int
+pri_hook(void *td, int role)
+{
+    unsigned long long t0 = __builtin_ia32_rdtsc(), dt;
+    struct ps5_pri p;
+    const unsigned r = role == LKL_PRI_ROLE_ENTRY;
+
+    if (role == LKL_PRI_ROLE_LEAVE) {
+        ki->thread_lock_flags_(td, 0, "lkl", 0);
+        sched_unlend_fn(td, PS5_PRI_UNLEND_NONE);
+        ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
+        dt = __builtin_ia32_rdtsc() - t0;
+        __atomic_fetch_add(&el.leave_n, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&el.leave_cyc, dt, __ATOMIC_RELAXED);
+        max_cyc(&el.leave_max, dt);
+        return 0;
+    }
+    ps5_pri_read(td, &p);
+    if (p.flag < 0) {                           /* sched_prio / sched_lend_prio would cap this thread at 255: never over-boost */
+        __atomic_fetch_add(&el.refused[r], 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    if (p.pri <= (unsigned)LKL_PRI_ELEVATE) {   /* already as good or better */
+        __atomic_fetch_add(&el.better[r], 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    if (r && (*(const volatile unsigned *)((const volatile unsigned char *)td + PS5_TD_FLAGS) & 1u)) {     /* the kernel lends to this thread already: not ours to end */
+        __atomic_fetch_add(&el.borrowed, 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    ki->thread_lock_flags_(td, 0, "lkl", 0);
+    if (r)
+        sched_lend_fn(td, (unsigned)LKL_PRI_ELEVATE);
+    else
+        sched_prio_fn(td, (unsigned)LKL_PRI_ELEVATE);
+    ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);     /* td_lock (offset 0) as it is NOW: the thread lock may have been switched */
+    dt = __builtin_ia32_rdtsc() - t0;
+    __atomic_fetch_add(&el.n[r], 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&el.cyc[r], dt, __ATOMIC_RELAXED);
+    max_cyc(&el.max[r], dt);
+    return r;
+}
+#endif
+#endif
+
+#if LKL_PRI_BORN || LKL_PRI_GUEST != 0
+#define BORN_N 16u
+static struct { unsigned long long key, n; } born_tab[BORN_N];
+static unsigned long long born_other, born_calls;
+#if LKL_PRI_GUEST != 0
+static struct { unsigned long long set, worse, refused, rr, rr_other; } gp;
+#endif
+
+static unsigned long long
+born_pack(const struct ps5_pri *p)
+{
+    return (unsigned long long)p->pri | (unsigned long long)p->base << 16 | (unsigned long long)p->cls << 32 | (unsigned long long)p->user << 48;
+}
+
+static unsigned
+born_v(unsigned v)
+{
+    return v > 1023u ? 1023u : v;
+}
+
+static unsigned long long
+born_hook(int path, void *creator_td, void *child_td, unsigned long long cookie)
+{
+    struct ps5_pri c, n;
+    unsigned long long t0, key;
+    unsigned i;
+
+    ps5_pri_read(child_td, &n);
+    if (cookie == 0)
+        return born_pack(&n) | (1ull << 63);                     /* the cookie is never 0 (the top bit: user <= 1023 leaves bit 63 free) */
+#if LKL_PRI_GUEST != 0
+    {   /* stage 1: the creator holds the process and scheduler locks on an INACTIVE child. */
+        volatile unsigned char *b = (volatile unsigned char *)child_td;
+
+        if (n.flag < 0) {
+            __atomic_fetch_add(&gp.refused, 1, __ATOMIC_RELAXED);
+        } else if (n.base >= (unsigned)LKL_PRI_GUEST && n.user >= (unsigned)LKL_PRI_GUEST && n.pri >= (unsigned)LKL_PRI_GUEST) {
+            __atomic_fetch_add(&gp.worse, 1, __ATOMIC_RELAXED);
+        } else {
+            *(volatile unsigned short *)(b + PS5_TD_BASE_PRI) = (unsigned short)LKL_PRI_GUEST;
+            *(volatile unsigned short *)(b + PS5_TD_PRIORITY) = (unsigned short)LKL_PRI_GUEST;
+            *(volatile unsigned short *)(b + PS5_TD_USER_PRI) = (unsigned short)LKL_PRI_GUEST;
+            *(volatile unsigned short *)(b + PS5_TD_BASE_USER_PRI) = (unsigned short)LKL_PRI_GUEST;
+            __atomic_fetch_add(&gp.set, 1, __ATOMIC_RELAXED);
+        }
+#if LKL_PRI_GUEST_RR != 0
+        if (n.cls == PS5_CLASS_RT_FIFO) {
+            *(volatile unsigned short *)(b + PS5_TD_PRI_CLASS) = (unsigned short)PS5_CLASS_RT_RR;
+            __atomic_fetch_add(&gp.rr, 1, __ATOMIC_RELAXED);
+        } else if (n.cls != PS5_CLASS_RT_RR) {
+            __atomic_fetch_add(&gp.rr_other, 1, __ATOMIC_RELAXED);        /* timeshare / idle / already RR: left alone */
+        }
+#endif
+    }
+#endif
+    t0 = cookie;
+    ps5_pri_read(creator_td, &c);
+    __atomic_add_fetch(&born_calls, 1, __ATOMIC_RELAXED);
+    key = (unsigned long long)(path & 3) | (unsigned long long)born_v(c.base) << 2 | (unsigned long long)born_v(c.user) << 12 |
+          (unsigned long long)born_v((unsigned)(t0 >> 16 & 0xffffu)) << 22 | (unsigned long long)born_v((unsigned)(t0 >> 48 & 0x7fffu)) << 32 |
+          (unsigned long long)born_v(n.base) << 42 | (unsigned long long)born_v(n.user) << 52;
+    for (i = 0; i < BORN_N; i++) {
+        unsigned long long k = __atomic_load_n(&born_tab[i].key, __ATOMIC_ACQUIRE);
+
+        if (k == 0) {
+            unsigned long long z = 0;
+
+            if (__atomic_compare_exchange_n(&born_tab[i].key, &z, key, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                __atomic_add_fetch(&born_tab[i].n, 1, __ATOMIC_RELAXED);
+                return 0;
+            }
+            k = z;
+        }
+        if (k == key) {
+            __atomic_add_fetch(&born_tab[i].n, 1, __ATOMIC_RELAXED);
+            return 0;
+        }
+    }
+    __atomic_add_fetch(&born_other, 1, __ATOMIC_RELAXED);
+    return 0;
+}
+
+static void
+born_dump(void)
+{
+    unsigned i;
+
+    for (i = 0; i < BORN_N; i++) {
+        unsigned long long k = __atomic_load_n(&born_tab[i].key, __ATOMIC_ACQUIRE);
+
+        if (k == 0)
+            break;
+        lkl_printf("ps5: pri born path=%s creator=%llu/%llu t0=%llu/%llu t1=%llu/%llu n=%llu\n", (k & 3u) == LKL_BORN_FORK1 ? "fork1" : "thr",
+                   LU(k >> 2 & 1023u), LU(k >> 12 & 1023u), LU(k >> 22 & 1023u), LU(k >> 32 & 1023u), LU(k >> 42 & 1023u), LU(k >> 52 & 1023u),
+                   LU(__atomic_load_n(&born_tab[i].n, __ATOMIC_RELAXED)));
+    }
+    lkl_printf("ps5: pri born calls=%llu other=%llu\n", LU(__atomic_load_n(&born_calls, __ATOMIC_RELAXED)), LU(__atomic_load_n(&born_other, __ATOMIC_RELAXED)));
+}
+#endif
+
+#if LKL_PRI_GUEST != 0
+/* The safe guest RR band is below Sony's 700 and the core's 710 handoff
+ * ceiling.  The only knob for moving the Linux nice band is its base. */
+#ifndef LKL_PRI_HOST_NICE_BASE
+#define LKL_PRI_HOST_NICE_BASE 740u
+#endif
+#if LKL_PRI_HOST_NICE_BASE < 731 || LKL_PRI_HOST_NICE_BASE > 748
+#error "The guest nice band must stay below Sony (700), the ceiling (710), and inside the RR user range"
+#endif
+static unsigned
+ps5_guest_prio(unsigned guest)
+{
+    static const struct {
+        unsigned first, last, best, worst;
+    } map[] = {
+        { 1, 101, 719, 711 },                  /* FIFO/RR, PI and deadline */
+        { 200, 239, LKL_PRI_HOST_NICE_BASE - 20, LKL_PRI_HOST_NICE_BASE + 19 },
+        { 240, 240, 765, 765 },                   /* SCHED_IDLE */
+    };
+    unsigned i;
+
+    for (i = 0; i < sizeof(map) / sizeof(map[0]); ++i)
+        if (guest >= map[i].first && guest <= map[i].last)
+            return map[i].first == map[i].last ? map[i].best :
+                (unsigned)((int)map[i].best +
+                (int)(guest - map[i].first) *
+                ((int)map[i].worst - (int)map[i].best) /
+                (int)(map[i].last - map[i].first));
+    return 0;
+}
+
+static unsigned int
+ps5_guest_priority_apply(void *td, lkl_u32 native_tid, lkl_s32 native_pid,
+                         struct lkl_host_priority *wanted)
+{
+    unsigned guest, priority;
+    volatile unsigned char *b = (volatile unsigned char *)td;
+
+    (void)native_pid;
+    /* The PS5 imports cannot pin a remote native thread against exit.
+     * Its own thread is pinned by the caller; a stale endpoint is never
+     * dereferenced.  A remote PI change stays pending until its next
+     * kernel entry or return to user. */
+    if (td != lkl_host_curthread() || native_tid == 0 ||
+        (lkl_u32)*(volatile int *)(b + PS5_TD_TID) != native_tid ||
+        ki == NULL || sched_user_fn == NULL || sched_prio_fn == NULL ||
+        *(volatile int *)(b + PS5_TD_FLAG5A8) < 0)
+        return 0;
+    ki->thread_lock_flags_(td, 0, "lkl", 0);
+    guest = __atomic_load_n(&wanted->requested, __ATOMIC_ACQUIRE);
+    if (guest == __atomic_load_n(&wanted->applied, __ATOMIC_ACQUIRE)) {
+        ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
+        return guest;
+    }
+    priority = ps5_guest_prio(guest);
+    if (priority != 0) {
+        sched_user_fn(td, priority);
+        if ((*(volatile unsigned *)(b + PS5_TD_FLAGS) & 1u) == 0)
+            sched_prio_fn(td, priority);
+    }
+    if (priority != 0)
+        __atomic_store_n(&wanted->applied, guest, __ATOMIC_RELEASE);
+    ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
+    return priority != 0 ? guest : 0;
+}
+#endif
+
+void
+ps5_pri_bind(unsigned long long text_base, const struct lkl_kimports *imp)
+{
+    cpu_bind_text(text_base);
+#if LKL_PRI_BORN || LKL_PRI_GUEST != 0
+    lkl_host_born_hook = born_hook;
+#endif
+#if LKL_PRI_ELEVATE != 0 || LKL_PRI_CLAMP != 0 || LKL_PRI_RESCUE != 0 || LKL_PRI_CEILING != 0 || LKL_PRI_HALT_BOOST != 0 || LKL_PRI_GUEST != 0
+    /* No read of Sony kernel text in this function (the R2 build, which loaded 24 bytes at each of the three text addresses here, never returned from stage 2: 2 of 2 blobs that load text-VA bytes hung there, 0 of 12 that do not; docs/PS5_FIRST_CORE_RUN.md, tests/ps5_text_noread_guard.py).  The addresses are
+     * the raw offsets of the 10.60 image (disassembled offline from kernel_1060.bin; the loader refuses any other firmware before the blob runs), bound exactly like every other raw
+     * import in ps5_bound_table.h, none of which is verified by a read either. */
+    ki = imp;
+    lkl_printf("ps5: pri bind text=%llx prio=%llx lend=%llx unlend=%llx (no text read)\n", LU(text_base), LU(text_base + PS5_SCHED_PRIO_RAW), LU(text_base + PS5_SCHED_LEND_RAW),
+               LU(text_base + PS5_SCHED_UNLEND_RAW));
+    if (imp == NULL || imp->thread_lock_flags_ == NULL || imp->mtx_unlock_spin_flags_ == NULL) {
+        state = "no-imports";
+        return;
+    }
+    sched_prio_fn = (void (*)(void *, unsigned))(unsigned long)(text_base + PS5_SCHED_PRIO_RAW);
+    sched_lend_fn = (void (*)(void *, unsigned))(unsigned long)(text_base + PS5_SCHED_LEND_RAW);
+    sched_unlend_fn = (void (*)(void *, unsigned))(unsigned long)(text_base + PS5_SCHED_UNLEND_RAW);
+    sched_user_fn = (void (*)(void *, unsigned))(unsigned long)(text_base + PS5_SCHED_USER_PRIO_RAW);
+#ifdef PS5_PRI_HOST
+    if (ps5_pri_sched_override != NULL)
+        sched_prio_fn = ps5_pri_sched_override;
+    if (ps5_pri_lend_override != NULL)
+        sched_lend_fn = ps5_pri_lend_override;
+    if (ps5_pri_unlend_override != NULL)
+        sched_unlend_fn = ps5_pri_unlend_override;
+    if (ps5_pri_user_override != NULL)
+        sched_user_fn = ps5_pri_user_override;
+#endif
+    state = "armed";
+#if LKL_PRI_GUEST != 0
+    lkl_host_pri_apply = ps5_guest_priority_apply;
+#endif
+#if LKL_PRI_ELEVATE != 0 || LKL_PRI_CLAMP != 0 || LKL_PRI_RESCUE != 0 || LKL_PRI_CEILING != 0 || LKL_PRI_HALT_BOOST != 0
+    lkl_host_pri_hook = pri_hook;
+#endif
+#if LKL_PRI_CEILING != 0
+    lkl_core_host_ops.sleep_pri = ceiling_sleep;        /* the kernel's three lease-sleep sites call it (NULL on every other tier) */
+#endif
+#else
+    (void)text_base;
+    (void)imp;
+    (void)ki;
+    (void)sched_prio_fn;
+    (void)sched_lend_fn;
+    (void)sched_unlend_fn;
+    (void)sched_user_fn;
+#endif
+}
+
+#if LKL_PRI_RESCUE == 0
+#ifdef LKL_SMP
+void
+ps5_pri_rescue_tick_cpu(unsigned cpu, void *td, char cls, unsigned long long held_ms)
+{
+    (void)cpu;
+    (void)td;
+    (void)cls;
+    (void)held_ms;
+}
+#else
+void
+ps5_pri_rescue_tick(void *td, char cls, unsigned long long held_ms)
+{
+    (void)td;
+    (void)cls;
+    (void)held_ms;
+}
+#endif
+#endif
+
+/* ---- the lease owner at the sampler's ticks ---- */
+
+#define OWN 8u
+static struct own {
+    unsigned short pri, base, cls;
+    unsigned r, q, b, o;
+} own[OWN];
+static unsigned own_other;                      /* samples whose tuple did not fit the table */
+
+void
+ps5_pri_note_owner(void *td, char cls)
+{
+    struct ps5_pri p;
+    unsigned i;
+
+    ps5_pri_read(td, &p);
+    for (i = 0; i < OWN; i++)
+        if ((own[i].r | own[i].q | own[i].b | own[i].o) == 0 || (own[i].pri == p.pri && own[i].base == p.base && own[i].cls == p.cls))
+            break;
+    if (i == OWN) {
+        own_other++;
+        return;
+    }
+    own[i].pri = p.pri;
+    own[i].base = p.base;
+    own[i].cls = p.cls;
+    if (cls == 'R')
+        own[i].r++;
+    else if (cls == 'Q')
+        own[i].q++;
+    else if (cls == 'B')
+        own[i].b++;
+    else
+        own[i].o++;
+}
+
+/* ---- the thread snapshot ---- */
+
+#define TUP 6u
+struct snap {
+    unsigned thr_shown, thr_total;
+    unsigned ept_total;
+#if LKL_PRI_EPT_NAMES
+    unsigned ept_named;
+#endif
+    struct { unsigned short pri, base, cls, user; int neg; unsigned n; } t[TUP];
+    unsigned ept_other;
+};
+
+static void
+snap_one(void *td, const char *name, int kthread, void *arg)
+{
+    struct snap *s = arg;
+    struct ps5_pri p;
+    unsigned i;
+
+    ps5_pri_read(td, &p);
+    if (kthread) {
+        s->thr_total++;
+        if (s->thr_shown < 24u) {
+            s->thr_shown++;
+            lkl_printf("ps5: pri thr %.15s pri=%u base=%u cls=%u user=%u f=%x\n", name != NULL ? name : "?", p.pri, p.base, p.cls, p.user, (unsigned)p.flag);
+        }
+        return;
+    }
+    s->ept_total++;
+#if LKL_PRI_EPT_NAMES
+    if ((p.base != 700 || p.user != 700 || p.pri != 700) && s->ept_named < 32u) {      /* WHICH threads are not at the default user priority (the 255 group of the K/L/M rings): tid + name (td fields only, like the rest of the snapshot) */
+        const volatile char *nm = (const volatile char *)td + PS5_TD_NAME;
+        char buf[16];
+        unsigned k;
+
+        for (k = 0; k < 15u && nm[k] != 0; k++)
+            buf[k] = nm[k] >= 32 && nm[k] < 127 ? nm[k] : '?';
+        buf[k] = 0;
+        s->ept_named++;
+        lkl_printf("ps5: pri ept1 tid=%d name=%s pri=%u base=%u cls=%u user=%u f=%x\n", *(const volatile int *)((const volatile unsigned char *)td + PS5_TD_TID), buf, p.pri, p.base, p.cls, p.user,
+                   (unsigned)p.flag);
+    }
+#endif
+    for (i = 0; i < TUP; i++)
+        if (s->t[i].n == 0 || (s->t[i].pri == p.pri && s->t[i].base == p.base && s->t[i].cls == p.cls && s->t[i].user == p.user && s->t[i].neg == (p.flag < 0)))
+            break;
+    if (i == TUP) {
+        s->ept_other++;
+        return;
+    }
+    s->t[i].pri = p.pri;
+    s->t[i].base = p.base;
+    s->t[i].cls = p.cls;
+    s->t[i].user = p.user;
+    s->t[i].neg = p.flag < 0;
+    s->t[i].n++;
+}
+
+static unsigned dump_calls;
+
+/* The exit-outcome channel: the process_exit handler (ps5_exit.c) prints the policy counters AFTER the HALT it runs, into the core ring; the compositor's 9530 forwarder dies with the controller, the ring stays in the
+ * module image and the next loader session reads it out (ps5/core_ring.py).  Only the counters that a teardown can change or that explain it: the HALT boost, the ceiling (leaks by site), the guest / rescue counts. */
+void
+ps5_pri_exit_dump(void)
+{
+    cpu_dump();
+    lkl_printf("ps5: pri exit cfg elev=%d clamp=%d state=%s guest=%d rescue=%d ceiling=%d rr=%d haltboost=%d\n", (int)LKL_PRI_ELEVATE, (int)LKL_PRI_CLAMP, state, (int)LKL_PRI_GUEST, (int)LKL_PRI_RESCUE,
+               (int)LKL_PRI_CEILING, (int)LKL_PRI_GUEST_RR, (int)LKL_PRI_HALT_BOOST);
+#if LKL_PRI_HALT_BOOST != 0
+    lkl_printf("ps5: pri exit halt boost to=%d procs=%llu threads=%llu lent=%llu better=%llu refused=%llu borrowed=%llu bounded=%llu\n", (int)LKL_PRI_HALT_BOOST, LU(hb.procs), LU(hb.threads), LU(hb.lent), LU(hb.better),
+               LU(hb.refused), LU(hb.borrowed), LU(hb.bounded));
+#endif
+#if LKL_PRI_CEILING != 0
+    lkl_printf("ps5: pri exit ceiling to=%d sleeps=%llu lent=%llu ended=%llu leaked=%llu leak_by_site=%llu/%llu/%llu/%llu\n", (int)LKL_PRI_CEILING, LU(ce.sleeps), LU(ce.lent), LU(ce.ended), LU(ce.leaked),
+               LU(ce.leak_site[0]), LU(ce.leak_site[1]), LU(ce.leak_site[2]), LU(ce.leak_site[3]));
+    ceiling_leaks_print("exit ");
+#endif
+#if LKL_PRI_GUEST != 0
+    lkl_printf("ps5: pri exit guest to=%d set=%llu worse=%llu refused=%llu rr=%llu rr_other=%llu\n", (int)LKL_PRI_GUEST, LU(gp.set), LU(gp.worse), LU(gp.refused), LU(gp.rr), LU(gp.rr_other));
+#endif
+#if LKL_PRI_RESCUE != 0
+    lkl_printf("ps5: pri exit rescue to=%d lent=%llu ended=%llu running=%llu better=%llu refused=%llu borrowed=%llu busy=%llu stale=%llu\n", (int)LKL_PRI_RESCUE, LU(rs.lent), LU(rs.ended), LU(rs.running), LU(rs.better),
+               LU(rs.refused), LU(rs.borrowed), LU(rs.busy), LU(rs.stale));
+#endif
+}
+
+void
+ps5_pri_dump(void)
+{
+    unsigned i;
+
+    cpu_dump();
+    lkl_printf("ps5: pri cfg elev=%d clamp=%d state=%s guest=%d rescue=%d ceiling=%d rr=%d haltboost=%d\n", (int)LKL_PRI_ELEVATE, (int)LKL_PRI_CLAMP, state, (int)LKL_PRI_GUEST, (int)LKL_PRI_RESCUE, (int)LKL_PRI_CEILING, (int)LKL_PRI_GUEST_RR, (int)LKL_PRI_HALT_BOOST);
+#if LKL_PRI_BORN
+    born_dump();
+#endif
+#if LKL_PRI_GUEST != 0
+    lkl_printf("ps5: pri guest to=%d set=%llu worse=%llu refused=%llu rr=%llu rr_other=%llu\n", (int)LKL_PRI_GUEST, LU(gp.set), LU(gp.worse), LU(gp.refused), LU(gp.rr), LU(gp.rr_other));
+#endif
+#if LKL_PRI_RESCUE != 0
+    lkl_printf("ps5: pri rescue to=%d lent=%llu ended=%llu running=%llu better=%llu refused=%llu borrowed=%llu busy=%llu stale=%llu\n", (int)LKL_PRI_RESCUE, LU(rs.lent), LU(rs.ended), LU(rs.running), LU(rs.better),
+               LU(rs.refused), LU(rs.borrowed), LU(rs.busy), LU(rs.stale));
+#endif
+#if LKL_PRI_CEILING != 0
+    lkl_printf("ps5: pri ceiling to=%d sleeps=%llu lent=%llu ended=%llu leaked=%llu better=%llu refused=%llu borrowed=%llu foreign=%llu leak_by_site=%llu/%llu/%llu/%llu\n", (int)LKL_PRI_CEILING, LU(ce.sleeps), LU(ce.lent), LU(ce.ended),
+               LU(ce.leaked), LU(ce.better), LU(ce.refused), LU(ce.borrowed), LU(ce.foreign), LU(ce.leak_site[0]), LU(ce.leak_site[1]), LU(ce.leak_site[2]), LU(ce.leak_site[3]));
+    ceiling_leaks_print("");
+#endif
+#if LKL_PRI_HALT_BOOST != 0
+    lkl_printf("ps5: pri halt boost to=%d procs=%llu threads=%llu lent=%llu better=%llu refused=%llu borrowed=%llu bounded=%llu\n", (int)LKL_PRI_HALT_BOOST, LU(hb.procs), LU(hb.threads), LU(hb.lent), LU(hb.better),
+               LU(hb.refused), LU(hb.borrowed), LU(hb.bounded));
+#endif
+#if LKL_PRI_CLAMP != 0
+    lkl_printf("ps5: pri clamp to=%d n=%llu refused=%llu borrowed=%llu\n", (int)LKL_PRI_CLAMP, LU(cl.n), LU(cl.refused), LU(cl.borrowed));
+#endif
+    if (LKL_PRI_ELEVATE != 0) {
+        lkl_printf("ps5: pri entry lend n=%llu avg_cyc=%llu max_cyc=%llu better=%llu refused=%llu borrowed=%llu\n", LU(el.n[1]), LU(el.n[1] ? el.cyc[1] / el.n[1] : 0), LU(el.max[1]),
+                   LU(el.better[1]), LU(el.refused[1]), LU(el.borrowed));
+        lkl_printf("ps5: pri entry unlend n=%llu avg_cyc=%llu max_cyc=%llu\n", LU(el.leave_n), LU(el.leave_n ? el.leave_cyc / el.leave_n : 0), LU(el.leave_max));
+        lkl_printf("ps5: pri kthr n=%llu avg_cyc=%llu better=%llu refused=%llu\n", LU(el.n[0]), LU(el.n[0] ? el.cyc[0] / el.n[0] : 0), LU(el.better[0]), LU(el.refused[0]));
+    }
+    for (i = 0; i < OWN; i += 2) {              /* pri/base/cls: r=running q=runnable-not-running b=blocked o=other, the lease owner at the sampler's ticks of the last 15 s */
+        const unsigned j = i + 1;
+
+        if ((own[i].r | own[i].q | own[i].b | own[i].o) == 0)
+            break;
+        lkl_printf("ps5: pri own %u/%u/%u r=%u q=%u b=%u o=%u | %u/%u/%u r=%u q=%u b=%u o=%u\n", own[i].pri, own[i].base, own[i].cls, own[i].r, own[i].q, own[i].b, own[i].o,
+                   own[j].pri, own[j].base, own[j].cls, own[j].r, own[j].q, own[j].b, own[j].o);
+    }
+    if (own_other)
+        lkl_printf("ps5: pri own other=%u\n", own_other);
+    for (i = 0; i < OWN; i++)
+        own[i].pri = own[i].base = own[i].cls = 0, own[i].r = own[i].q = own[i].b = own[i].o = 0;
+    own_other = 0;
+    if ((dump_calls++ & 3u) == 0) {
+        struct snap s;
+
+        for (i = 0; i < sizeof(s); i++)
+            ((char *)&s)[i] = 0;
+        lkl_host_threads_each(snap_one, &s);
+        lkl_printf("ps5: pri thr total=%u shown=%u ept total=%u\n", s.thr_total, s.thr_shown, s.ept_total);
+        for (i = 0; i < TUP && s.t[i].n != 0; i++) {
+            /* one ept tuple per line: pri/base/cls/user[neg]: n */
+            lkl_printf("ps5: pri ept %u/%u/%u/%u%s n=%u\n", s.t[i].pri, s.t[i].base, s.t[i].cls, s.t[i].user, s.t[i].neg ? " neg5a8" : "", s.t[i].n);
+        }
+        if (s.ept_other)
+            lkl_printf("ps5: pri ept other=%u\n", s.ept_other);
+    }
+}

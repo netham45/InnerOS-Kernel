@@ -4,13 +4,13 @@ import argparse
 import collections
 import json
 import re
-import subprocess
 from pathlib import Path
+from ps5_fw_baseline import lines as baseline_lines, read_bytes as baseline_bytes
 
 ROOT = Path(__file__).resolve().parents[1]
 LOADER = Path.home() / 'inneros/InnerOS-Loader'
 HEX = re.compile(r'0x[0-9a-fA-F]+')
-LEDGER = json.loads((ROOT / 'ps5/iface/ps5_bindings.json').read_text())
+LEDGER = json.loads(baseline_bytes('ps5/iface/ps5_bindings.json'))
 BY_VALUE = collections.defaultdict(list)
 for row in LEDGER['records']:
     number = row.get('address') or row.get('offset') or row.get('value')
@@ -24,9 +24,8 @@ def lines(path):
         relative = path.relative_to(ROOT).as_posix()
     except ValueError:
         return path.read_text().splitlines()
-    if relative.startswith(('ps5/iface/', 'ps5/loader-patches/')):
-        return subprocess.run(['git', 'show', '62bc541a997d7ccd7a31bf27dc291d261209c683:' + relative], cwd=ROOT,
-                              check=True, capture_output=True, text=True).stdout.splitlines()
+    if relative == 'ps5/iface_module.c' or relative.startswith(('ps5/iface/', 'ps5/loader-patches/')):
+        return baseline_lines(relative)
     return path.read_text().splitlines()
 
 

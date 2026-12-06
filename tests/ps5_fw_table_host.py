@@ -12,13 +12,15 @@ import struct
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tools'))
+from ps5_fw_baseline import BASELINE as BASELINE_COMMIT, files as baseline_files, read_bytes as baseline_bytes
 sys.path.insert(0, str(ROOT / 'tests'))
 from ps5_shim_host import COMMON, STAGED_SOURCES  # reuse the existing staged host compiler recipe
 CC = os.environ.get('CORE_CC', 'gcc')
 GEN = ROOT / 'tools/ps5-fw-table-gen.py'
 REG = ROOT / 'ps5/fw/registry.json'
 REF = ROOT / 'ps5/fw/filled_state_1060.json'
-BASELINE_COMMIT = '62bc541a997d7ccd7a31bf27dc291d261209c683'
+
 
 
 def run(*args, env=None):
@@ -37,19 +39,14 @@ def symbol_map(exe, out):
 
 
 def regenerate_baseline(tmp):
-    # Read-only pinned archive; never derive the reference from the cutover tree.
+    # Assemble the pinned sources without relying on Git history.
     with tempfile.TemporaryDirectory(prefix='fw-baseline-', dir='/tmp') as td:
         root = Path(td)
-        archive = subprocess.Popen(['git', 'archive', BASELINE_COMMIT], cwd=ROOT,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        extracted = subprocess.run(['tar', '-x', '-C', str(root)], stdin=archive.stdout,
-                                   capture_output=True, text=True)
-        archive.stdout.close()
-        archive_err = archive.stderr.read().decode()
-        archive_status = archive.wait()
-        if archive_status or extracted.returncode:
-            raise AssertionError(f'baseline archive failed: git {archive_status}: {archive_err}; '
-                                 f'tar {extracted.returncode}: {extracted.stderr}')
+        for path in baseline_files():
+            dest = root / path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(baseline_bytes(path))
+        (root / 'tests').mkdir(exist_ok=True)
         shutil.copyfile(ROOT/'tests/ps5_fw_filled_state_host.c',
                         root/'tests/ps5_fw_filled_state_host.c')
         old_sources = [s for s in STAGED_SOURCES if s != 'core/target/ps5/ps5_ad_signal.c' and (

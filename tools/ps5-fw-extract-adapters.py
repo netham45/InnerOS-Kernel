@@ -8,19 +8,17 @@ import collections
 import json
 import pathlib
 import re
-import subprocess
 import sys
+from ps5_fw_baseline import files as baseline_files, lines as baseline_lines
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-BASELINE = '62bc541a997d7ccd7a31bf27dc291d261209c683'
+
 OUT = ROOT / 'ps5/fw/registry.d/core_adapters.json'
 TARGET = ROOT / 'core/target/ps5'
-LEDGER = ROOT / 'ps5/iface/ps5_bindings.json'
 
 
 def source_lines(file):
-    path = file.relative_to(ROOT).as_posix()
-    return subprocess.check_output(['git', 'show', f'{BASELINE}:{path}'], cwd=ROOT, text=True).splitlines()
+    return baseline_lines(file.relative_to(ROOT).as_posix())
 
 
 def struct_layout(lines, tag):
@@ -48,7 +46,8 @@ def struct_layout(lines, tag):
 DEFINE = re.compile(r'^\s*#define\s+(\w+)\s+(.+?)\s*(?:/\*|$)')
 NUMBER = re.compile(r'^(0x[0-9a-fA-F]+|[0-9]+)(?:ull|ul|u|ll|l)?$', re.I)
 BYTES = re.compile(r'^\{\s*((?:0x[0-9a-fA-F]{2}\s*,?\s*)+)\}$')
-FILES = sorted(set(TARGET.glob('ps5_ad_*.h')) | {
+FILES = sorted({ROOT / p for p in baseline_files() if
+                p.startswith('core/target/ps5/ps5_ad_') and p.endswith('.h')} | {
     TARGET / p for p in ('ps5_abi.h', 'ps5_adapt.h', 'ps5_adapt.c', 'ps5_mm_adapt.h',
                          'ps5_pri.h', 'ps5_ptpool.h', 'ps5_cpu.inc',
                          'ps5_ram.c', 'mm_pte.h', 'ps5_exit.c',
@@ -246,7 +245,7 @@ INLINE_CONST = {
 
 
 def extract():
-    ledger = json.loads(LEDGER.read_text())['records']
+    ledger = json.loads('\n'.join(baseline_lines('ps5/iface/ps5_bindings.json')))['records']
     by_value = collections.defaultdict(list)
     for row in ledger:
         if row.get('status') == 'proven':

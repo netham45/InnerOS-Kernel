@@ -6,8 +6,8 @@ import json
 from pathlib import Path
 import re
 import sys
-import subprocess
 from functools import cache
+from ps5_fw_baseline import lines as baseline_lines
 
 ROOT = Path(__file__).resolve().parents[1]
 FRAGMENTS = ROOT / 'ps5/fw/registry.d'
@@ -25,15 +25,11 @@ ABI_NAMES = ('PS5_TD_PROC PS5_TD_RETVAL0 PS5_TD_RETVAL1 PS5_PROC_SYSENT '
 ROUTES = 'syscall fetch trap retval sendsig dispatch upcall'.split()
 
 
-BASELINE = '62bc541a997d7ccd7a31bf27dc291d261209c683'
-
 
 @cache
 def source(path):
-    """Read the pinned working 10.60 sources, never the mid-cutover worktree."""
-    result = subprocess.run(['git', 'show', f'{BASELINE}:{path}'], cwd=ROOT,
-                            check=True, capture_output=True, text=True)
-    return tuple(result.stdout.splitlines())
+    """Read and verify the frozen 10.60 source, independent of Git history."""
+    return tuple(baseline_lines(path))
 
 
 def number(text):
