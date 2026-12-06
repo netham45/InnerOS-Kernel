@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from ps5_fw_corpus import require_image
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BIN = ROOT / "ps5/fwscan/build/ps5-fwscan"
@@ -200,6 +201,32 @@ class Engine(unittest.TestCase):
         self.assertEqual(report["ids"]["r"]["value"]["thunk"], "0x108")
         _, report = self.run_scan(image, self.route_records(rank=1))
         self.assertEqual(report["ids"]["r"]["value"]["thunk"], "0x108")
+
+    def test_gated_cfi_route_and_checker_return(self):
+        image = self.route_image()
+        image[0x200:0x240] = b"\xcc" * 64
+        image[0x40:0x45] = b"\xe8" + struct.pack("<i", 0x100 - 0x45)
+        checker = b"\x48\x8d\x05" + struct.pack("<i", 0x100 - 0x67) + b"\x48\x83\xf8\x42\xff\xd0"
+        image[0x60:0x60 + len(checker)] = checker
+        ret = dict(op="cfi_return", table="h.table", scope={"in": "text"},
+                   bytes="48 8d 05 [rel32:table] 48 83 f8 42 ff d0")
+        route = dict(op="cfi_route", table="h.table", entries="h.entries",
+                     rank=0, exclude=[], landing_len=64, gated=True, allow_code_refs=True)
+        records = [recipe("return", [ret], deps=["h.table"]),
+                   recipe("gated", [route], deps=["h.table", "h.entries"]),
+                   recipe("ungated", [{**route, "gated": False, "allow_code_refs": False}],
+                          deps=["h.table", "h.entries"]),
+                   recipe("bad_bypass", [{**route, "gated": False}],
+                          deps=["h.table", "h.entries"]),
+                   recipe("h.table", [c(0x100)]), recipe("h.entries", [c(1)])]
+        _, report = self.run_scan(image, records)
+        self.assertEqual(report["ids"]["return"]["value"], hex(0x60 + len(checker)))
+        self.assertEqual(report["ids"]["gated"]["value"]["thunk"], "0x100")
+        self.assertEqual(report["ids"]["ungated"]["status"], "unresolved")
+        self.assertEqual(report["ids"]["bad_bypass"]["status"], "unresolved")
+        image[0x63] ^= 1
+        _, report = self.run_scan(image, records)
+        self.assertEqual(report["ids"]["return"]["status"], "unresolved")
 
     def test_cfi_route_exclude_and_code_xrefs(self):
         image = self.route_image()
@@ -553,8 +580,7 @@ class Engine(unittest.TestCase):
         self.assertEqual(missing["ids"]["r"]["status"], "unresolved")
         self.assertLess(time.monotonic() - start, 15, "100 MB full-text scan took too long")
     def test_real_cfi_route_1060(self):
-        path = pathlib.Path.home() / "ps5_kernel/kernel_1060.bin"
-        self.assertTrue(path.is_file(), f"required image missing: {path}")
+        _, path = require_image("10.60")
         records = [recipe("r", [dict(op="cfi_route", table="h.table", entries="h.entries",
                   rank=0, exclude=[], landing_len=32)], deps=["h.table", "h.entries"]),
                   recipe("h.table", [c(0x2ae950)]), recipe("h.entries", [c(0x41)])]
@@ -562,6 +588,16 @@ class Engine(unittest.TestCase):
         self.assertEqual(report["ids"]["r"]["value"]["thunk"], "0x2ae988")
         self.assertEqual(report["ids"]["r"]["value"]["landing"], "0x1624d0")
 
+
+    def test_real_gated_sendsig_thunk_1360(self):
+        _, path = require_image("13.60")
+        records = [recipe("r", [dict(op="cfi_route", table="h.table", entries="h.entries",
+                  rank=0, exclude=[], landing_len=64, gated=True, allow_code_refs=True)], deps=["h.table", "h.entries"]),
+                  recipe("h.table", [c(0x268440)]), recipe("h.entries", [c(0x43)])]
+        _, report = self.run_scan(path, records, base=0xffffffff9e3f0000,
+                                  text_end=0xcc0000, data_start=0xcc0000)
+        self.assertEqual(report["ids"]["r"]["value"]["thunk"], "0x268578")
+        self.assertEqual(report["ids"]["r"]["value"]["landing"], "0x3bb0")
 
     def test_real_kernel_sysent_1060_and_1360(self):
         values = [0, 1, 0, 3, 3, 3, 1, 4, 0, 2, 1, 0, 1, 1, 3, 2, 3, 0, 0, 0, 0, 4, 2, 1]
@@ -571,8 +607,7 @@ class Engine(unittest.TestCase):
                  ("kernel-13.60-live.bin", 0xffffffff9e3f0000, 0, 0xe76e50)]
         for name, base, data_start, result in cases:
             with self.subTest(image=name):
-                path = pathlib.Path.home() / "ps5_kernel" / name
-                self.assertTrue(path.is_file(), f"required image missing: {path}")
+                path = require_image("10.60" if name == "kernel_1060.bin" else "13.60")[1]
                 self.good(path, [recipe("r", [step])], base=base,
                           text_end=data_start, data_start=data_start, value=result)
 

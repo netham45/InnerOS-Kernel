@@ -731,6 +731,14 @@ static int srv_virgl_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
                 else
                     memcpy(line, src, l[2]);
             }
+        if (cmd == 4 && S.rb_gate != 0) {
+            int ticket = ++S.rb_arrived;
+
+            --S.rb_gate;
+            pthread_cond_broadcast(&rb_cv);
+            while (S.rb_released < ticket)
+                pthread_cond_wait(&rb_cv, &S.mu);
+        }
         pthread_mutex_unlock(&S.mu);
         if (cmd == 4 && __atomic_load_n(&S.rb_delay_ms, __ATOMIC_ACQUIRE) != 0) {
             __atomic_add_fetch(&S.rb_active, 1, __ATOMIC_RELEASE);

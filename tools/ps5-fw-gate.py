@@ -132,10 +132,12 @@ def run(names=None, root=ROOT):
             raise ValueError(f'unknown corpus image(s): {", ".join(sorted(unknown))}')
         images = [image for image in images if image['name'] in names]
     result = {'schema': 1, 'structure_errors': structure_errors, 'images': {},
-              'ok': not structure_errors}
+              'missing_images': [], 'ok': not structure_errors}
     for image in images:
         name = image['name']
         report, error = scan_image(image, root)
+        if error and error.startswith(f'{name}: missing image '):
+            result['missing_images'].append(name)
         families = defaultdict(lambda: {column: 0 for column in COLUMNS})
         details = {'mismatched': {}, 'unresolved': {}, 'conflict': {}, 'norecipe': {}}
         norecipe_by_family = defaultdict(list)
@@ -190,7 +192,8 @@ def print_table(summary, stream=sys.stdout):
     for name, image in summary['images'].items():
         print(f'{name} ({"golden" if image["golden"] else "comparison only"})', file=stream)
         if image['error']:
-            print(f'  FAILURE: {image["error"]}', file=stream)
+            label = 'IMAGES UNAVAILABLE' if name in summary.get('missing_images', []) else 'FAILURE'
+            print(f'  {label}: {image["error"]}', file=stream)
         print(f'{"family":20} ' + ' '.join(f'{column:>11}' for column in COLUMNS), file=stream)
         for family, counts in image['families'].items():
             print(f'{family:20} ' + ' '.join(f'{counts[column]:>11}' for column in COLUMNS), file=stream)
@@ -216,7 +219,16 @@ def main(argv=None):
             sys.stdout.write(payload)
         else:
             Path(args.json).write_text(payload)
-    return 0 if summary['ok'] else 1
+    if summary['ok']:
+        return 0
+    failures = summary['structure_errors'] or any(
+        image['error'] and name not in summary['missing_images']
+        or any(counts['conflict'] for counts in image['families'].values())
+        or (image['golden'] and not image['error'] and any(
+            counts['resolved'] != counts['owned'] or counts['mismatched']
+            for counts in image['families'].values()))
+        for name, image in summary['images'].items())
+    return 1 if failures else 2
 
 
 if __name__ == '__main__':

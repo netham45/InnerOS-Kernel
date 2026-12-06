@@ -11,6 +11,7 @@ import signal
 import subprocess
 import tempfile
 import unittest
+from ps5_fw_corpus import require_image
 
 ROOT = Path(__file__).resolve().parents[1]
 CORPUS = json.loads((ROOT / 'ps5/fw/corpus.json').read_text())['images'][0]
@@ -39,10 +40,16 @@ def snapshot_sources():
     shutil.copytree(ROOT / 'ps5/fw/recipes', root / 'ps5/fw/recipes')
     shutil.copy2(ROOT / 'ps5/fw/registry.json', root / 'ps5/fw/registry.json')
     reference = root / 'ps5/fw/reference/10.60.json'
-    generated_ref = call('python3', ROOT / 'ps5/fw/discover/generate_reference.py',
-                         '--registry', root / 'ps5/fw/registry.json', '--output', reference)
-    if generated_ref.returncode:
-        raise AssertionError(f'reference generation exit {generated_ref.returncode}: {generated_ref.stderr}')
+    reference.parent.mkdir(parents=True)
+    try:
+        require_image('10.60')
+    except unittest.SkipTest:
+        shutil.copy2(ROOT / 'ps5/fw/reference/10.60.json', reference)
+    else:
+        generated_ref = call('python3', ROOT / 'ps5/fw/discover/generate_reference.py',
+                             '--registry', root / 'ps5/fw/registry.json', '--output', reference)
+        if generated_ref.returncode:
+            raise AssertionError(f'reference generation exit {generated_ref.returncode}: {generated_ref.stderr}')
     header = root / 'core/target/ps5/ps5_fw_ids.h'
     generated = call('python3', ROOT / 'tools/ps5-fw-table-gen.py',
                      '--registry', root / 'ps5/fw/registry.json', '--header', header)
@@ -118,8 +125,7 @@ class DiscoveryHost(unittest.TestCase):
         cls.work.cleanup()
 
     def test_golden_engine_cli_values(self):
-        image = Path(CORPUS['path']).expanduser()
-        self.assertTrue(image.exists(), image)
+        _, image = require_image('10.60')
         cache_dir = self.root / 'golden'
         host = call(self.exe, '--image', image, '--cache-dir', cache_dir,
                     '--base', CORPUS['base'], '--firmware', CORPUS['firmware'],
@@ -176,7 +182,8 @@ class DiscoveryHost(unittest.TestCase):
         import resource
         cache_dir = self.root / 'bounded'
         limit = lambda: resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30))
-        host = subprocess.run([str(x) for x in (self.exe, '--image', Path(CORPUS['path']).expanduser(),
+        image = require_image('10.60')[1]
+        host = subprocess.run([str(x) for x in (self.exe, '--image', image,
                                '--cache-dir', cache_dir, '--base', CORPUS['base'], '--firmware', CORPUS['firmware'],
                                '--soc-id', CORPUS['soc_id'], '--text-end', CORPUS['text_end'])],
                               cwd=ROOT, capture_output=True, text=True, timeout=300, preexec_fn=limit)
@@ -184,8 +191,7 @@ class DiscoveryHost(unittest.TestCase):
         self.assertEqual(last_run(cache_dir)['state'], 'verified')
 
     def test_1360_discovers_runtime_pair(self):
-        image = Path(CORPUS_1360['path']).expanduser()
-        self.assertTrue(image.exists(), image)
+        _, image = require_image('13.60')
         cache_dir = self.root / 'fw1360'
         host = call(self.exe, '--image', image, '--cache-dir', cache_dir,
                     '--base', CORPUS_1360['base'], '--firmware', CORPUS_1360['firmware'],
@@ -237,6 +243,7 @@ class DiscoveryHost(unittest.TestCase):
         self.assertIn('no build string', run['error'])
 
     def test_unmatched_reference_stays_discovered_and_loader_refuses(self):
+        image = require_image('10.60')[1]
         references = self.root / 'nonmatching-references'
         shutil.copytree(self.source / 'ps5/fw/reference', references)
         path = references / '10.60.json'
@@ -251,7 +258,7 @@ class DiscoveryHost(unittest.TestCase):
                      '--references-dir', references)
         self.assertEqual(built.returncode, 0, built.stderr)
         cache_dir = self.root / 'unmatched'
-        host = call(build_dir / 'discover-host', '--image', Path(CORPUS['path']).expanduser(),
+        host = call(build_dir / 'discover-host', '--image', image,
                     '--cache-dir', cache_dir, '--base', CORPUS['base'], '--firmware', CORPUS['firmware'],
                     '--soc-id', CORPUS['soc_id'], '--text-end', CORPUS['text_end'], timeout=300)
         self.assertEqual(host.returncode, 0, host.stderr)
@@ -264,6 +271,7 @@ class DiscoveryHost(unittest.TestCase):
         self.assertIn('not applied', json.loads(entry)['report'])
 
     def test_reference_applies_despite_text_digest_difference(self):
+        image = require_image('10.60')[1]
         # Live text can differ from the reference dump (runtime patches); the
         # value comparison, not the digest, decides verification.
         references = self.root / 'digest-references'
@@ -280,7 +288,7 @@ class DiscoveryHost(unittest.TestCase):
                      '--references-dir', references)
         self.assertEqual(built.returncode, 0, built.stderr)
         cache_dir = self.root / 'digest'
-        host = call(build_dir / 'discover-host', '--image', Path(CORPUS['path']).expanduser(),
+        host = call(build_dir / 'discover-host', '--image', image,
                     '--cache-dir', cache_dir, '--base', CORPUS['base'], '--firmware', CORPUS['firmware'],
                     '--soc-id', CORPUS['soc_id'], '--text-end', CORPUS['text_end'], timeout=300)
         self.assertEqual(host.returncode, 0, host.stderr)
@@ -290,6 +298,7 @@ class DiscoveryHost(unittest.TestCase):
         self.assertIsNone(last_run(cache_dir)['error'])
 
     def test_discovered_entry_upgrades_to_verified_on_rerun(self):
+        image = require_image('10.60')[1]
         # The console already holds a `discovered` entry from fwdisc.3; the next
         # run with an applicable reference must verify that same entry.
         references = self.root / 'none-references'
@@ -306,7 +315,7 @@ class DiscoveryHost(unittest.TestCase):
                      '--references-dir', references)
         self.assertEqual(built.returncode, 0, built.stderr)
         cache_dir = self.root / 'upgrade'
-        args = ('--image', Path(CORPUS['path']).expanduser(), '--cache-dir', cache_dir, '--base', CORPUS['base'],
+        args = ('--image', image, '--cache-dir', cache_dir, '--base', CORPUS['base'],
                 '--firmware', CORPUS['firmware'], '--soc-id', CORPUS['soc_id'], '--text-end', CORPUS['text_end'])
         self.assertEqual(call(first / 'discover-host', *args, timeout=300).returncode, 0)
         before = entries(cache_dir)
@@ -317,8 +326,9 @@ class DiscoveryHost(unittest.TestCase):
         self.assertEqual(json.loads(before[0].read_text())['state'], 'verified')
 
     def test_data_mutation_fails_reference_with_id_report(self):
+        source_image = require_image('10.60')[1]
         image = self.root / 'mutated-1060.bin'
-        shutil.copyfile(Path(CORPUS['path']).expanduser(), image)
+        shutil.copyfile(source_image, image)
         records = {r['id']: r for r in json.loads((self.source / 'ps5/fw/registry.json').read_text())['records']}
         sysent = int(records['loader.profile.sysent_offset']['value'], 16)
         stride = int(records['kabi.size.sysent']['value'], 16)

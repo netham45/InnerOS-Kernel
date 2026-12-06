@@ -29,9 +29,13 @@ def main():
     spec.loader.exec_module(module)
     release = json.loads((ROOT / 'ps5/release/loader.json').read_text())
     assert release['patches'][-1] == '9b-fw-table'
-    with tempfile.TemporaryDirectory(prefix='fw-cutover-loader-host-', dir=ROOT / 'build') as tmp:
+    loader_source = Path.home() / 'inneros/InnerOS-Loader'
+    if not loader_source.is_dir():
+        print(f'SKIP loader source unavailable: {loader_source}')
+        return
+    with tempfile.TemporaryDirectory(prefix='fw-cutover-loader-host-') as tmp:
         tmp = Path(tmp)
-        source, _ = module.stage_source(Path.home() / 'inneros/InnerOS-Loader', tmp,
+        source, _ = module.stage_source(loader_source, tmp,
                                         ['00-build-knobs', *release['patches']])
         module.apply_patches(source, ['00-build-knobs', *release['patches']])
         header = (source / 'include/ml_lib.h').read_text()

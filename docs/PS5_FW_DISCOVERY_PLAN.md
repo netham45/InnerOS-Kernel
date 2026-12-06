@@ -543,6 +543,12 @@ Contracts: `docs/PS5_FW_DISCOVERY_SPEC.md`. Rule: `AGENTS.md` "Kernel-image disc
 **Verification path today:** 10.60 is verified by exact equality with `ps5/fw/reference/10.60.json` (958/958 on the
 host); any other firmware stays `discovered` until the verification suite (§7.3; launcher integration, P5) exists.
 
+`tools/ps5-fw-gate.py` is strict by default: exit 0 means all selected images
+passed, exit 1 means a scanner/structure/integrity failure (including a
+SHA-256 mismatch), and exit 2 means only corpus images are unavailable. Host
+image-backed tests skip missing corpus images by name, but fail on mismatched
+image size or SHA-256; synthetic and source-contract tests still run.
+
 **Offline/host results (executed)**
 - Gate, 10.60: every ID resolved and equal to the working code's value (957/957 at last full gate). 13.60: all but two
   resolved — `loader.profile.soc_id` (supplied by the console at run time; the corpus has no 13.60 value) and

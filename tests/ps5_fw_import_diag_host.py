@@ -10,6 +10,7 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+from ps5_fw_corpus import require_image
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / 'tools/ps5-fw-import-diag.py'
@@ -98,7 +99,7 @@ class ImportDiagnostics(unittest.TestCase):
                               cwd=ROOT, capture_output=True, text=True, timeout=300)
 
     def test_golden_archive_and_corpus_entry(self):
-        archive = self.archive(Path(CORPUS['path']).expanduser())
+        archive = self.archive(require_image('10.60')[1])
         corpus = self.work / 'corpus.json'
         corpus.write_text('{"schema":1,"images":[]}\n')
         result = self.run_import(archive, extra=['--write-corpus', '--corpus', str(corpus)])

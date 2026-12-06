@@ -46,6 +46,9 @@
 #define LKL_TARGET_H
 
 #if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5
+#ifndef __ASSEMBLER__
+#include "ps5_fw.h"
+#endif
 #define LKL_TARGET_ID          2
 #define LKL_TARGET_BLOB_ALIGN  4096
 #define LKL_TARGET_PMAP_GRANULE 16384

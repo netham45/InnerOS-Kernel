@@ -21,11 +21,12 @@ class ControllerInputsTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix='core-sdk-inputs-')
         self.root = Path(self.directory.name) / 'project'
-        for name in ('core', 'kernel', 'kmod', 'include', 'config'):
+        for name in ('core', 'kernel', 'kmod', 'include', 'config', 'ps5/fw/table'):
             (self.root / name).mkdir(parents=True, exist_ok=True)
         self.file('Makefile', 'all: core-blobs\n')
         self.file('sources.lock.json', '{}\n')
         self.file('include/abi.h', 'struct sample { int value; };\n')
+        self.file('ps5/fw/table/ps5_fw_table.h', '/* firmware table input */\n')
         self.file('tools/lklctl/main.c', '#include "abi.h"\nint main(void) { return 0; }\n')
         self.file('host/freebsd/presenter.c', '#include "presenter.h"\nint present(void) { return 1; }\n')
         self.file('host/freebsd/presenter.h', 'int present(void);\n')
@@ -110,10 +111,13 @@ class ControllerInputsTests(unittest.TestCase):
         with mock.patch.object(private, 'ROOT', self.root), mock.patch.object(private, 'git', git):
             record = private.snapshot(destination)
         frozen = json.loads((destination / '.private-source.json').read_text())
+        self.assertIn('ps5/fw/table', record['scopes'])
         self.assertEqual(record, frozen)
-        for name in ('host/freebsd/presenter.c', 'host/freebsd/presenter.h',
-                     'host/freebsd/assets.S', 'vendor/xterm/main.js'):
-            self.assertIn(name, record['scopes'])
+        for name in ('ps5/fw/table/ps5_fw_table.h', 'host/freebsd/presenter.c',
+                     'host/freebsd/presenter.h', 'host/freebsd/assets.S',
+                     'vendor/xterm/main.js'):
+            if not name.startswith('ps5/fw/table/'):
+                self.assertIn(name, record['scopes'])
             self.assertEqual((destination / name).read_bytes(), (self.root / name).read_bytes())
             self.assertTrue(any(row['path'] == name and row['copy_sha256']
                                 for row in record['changes']))

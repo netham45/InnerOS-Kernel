@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest import mock
+from ps5_fw_corpus import IMAGES, require_image
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('ps5_fw_gate', ROOT / 'tools/ps5-fw-gate.py')
@@ -106,7 +107,31 @@ class GoldenGate(unittest.TestCase):
         self.assertIn('example.09 (+2 more)', output.getvalue())
         self.assertNotIn('example.10', output.getvalue())
 
+    def test_corpus_image_availability_and_integrity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'kernel.bin'
+            image = {'name': 'fixture', 'path': str(path), 'size': 3,
+                     'sha256': hashlib.sha256(b'abc').hexdigest()}
+            with mock.patch.dict(IMAGES, {'fixture': image}):
+                with self.assertRaisesRegex(unittest.SkipTest, 'image unavailable'):
+                    require_image('fixture')
+                path.write_bytes(b'abd')
+                with self.assertRaisesRegex(AssertionError, 'sha256 mismatch'):
+                    require_image('fixture')
+                path.write_bytes(b'abc')
+                self.assertEqual(require_image('fixture'), (image, path))
+
+    def test_missing_image_exit_is_distinct(self):
+        summary = {'ok': False, 'structure_errors': [], 'missing_images': ['10.60'],
+                   'images': {'10.60': {'golden': True, 'error': '10.60: missing image /missing',
+                                        'families': {}, 'boot_variant': {}, 'norecipe_by_family': {}}}}
+        with mock.patch.object(gate, 'run', return_value=summary):
+            self.assertEqual(gate.main([]), 2)
+            summary['structure_errors'] = ['bad ownership']
+            self.assertEqual(gate.main([]), 1)
+
     def test_1060_one_to_one(self):
+        require_image('10.60')
         summary = gate.run(names={'10.60'})
         self.assertFalse(summary['structure_errors'], '\n'.join(summary['structure_errors']))
         image = summary['images']['10.60']
@@ -123,6 +148,7 @@ class GoldenGate(unittest.TestCase):
                 self.assertEqual(counts['==golden'], counts['owned'])
 
     def test_1360_report(self):
+        require_image('13.60')
         summary = gate.run(names={'13.60'})
         image = summary['images']['13.60']
         gate.print_table(summary)
