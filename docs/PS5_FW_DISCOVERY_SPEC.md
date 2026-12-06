@@ -157,7 +157,7 @@ beyond libc. Host CLI:
 
 ```
 ps5-fwscan --image PATH --base 0x.. --size-check N --text-end 0x.. --data-start 0x.. \
-           --recipes DIR [--registry ps5/fw/registry.json] --out resolved.json
+           --recipes DIR [--registry ps5/fw/registry.json] [--page-sidecar PATH] --out resolved.json
 ```
 
 `resolved.json`:
@@ -165,6 +165,12 @@ ps5-fwscan --image PATH --base 0x.. --size-check N --text-end 0x.. --data-start 
 "lists":[{"which":"trunk|alt0..","status":"match|nomatch|ambiguous|validator|dep","matches":n,"value","unchecked":n}]}}}`.
 Route IDs (`cfi_route` results) additionally carry `"data_refs":["0x..",...]`: raw offsets of u64 pointers to the chosen thunk or landing.
 With `--registry`, every registry ID with no recipe is `unresolved` (reason `norecipe`); `go` follows 2.4.
+`--page-sidecar` is one byte per 4096-byte raw-image page (zero = absent,
+nonzero = present). It accepts either the whole image's bitmap or a data-only
+bitmap (prefixing all text pages as present when `text_end` is page-aligned).
+Absent pages prevent patterns and reads from manufacturing matches; a value
+validator touching one is recorded as `unchecked`.
+
 
 ## 4. Gates
 
@@ -230,6 +236,72 @@ the identity's `firmware`/`soc_id`/`build` match the live kernel (including a fr
 `sceKernelGetMainSocId()` in the loader), `id_set_sha256` matches its own compiled ID header and
 every registry ID has a value; it then builds the §7 wire table from `values`. The verification suite appends to
 `results` and fsyncs after every test (plan §7.3).
+
+## 8a. Console image layout record and diagnostic import
+
+`discover.elf` atomically rewrites `/data/inneros/core/fw/last-layout.json`
+with `write_atomic` in the snapshot path after the preload_metadata image
+bound is found, **before any data-page read**. It rewrites the record with
+the live build when the image has been read. Failures while copying data,
+running recipes or resolving IDs do not remove the record. If the
+preload_metadata pattern/metadata value cannot be resolved, it writes the
+same record with `image_end: null` and a diagnostic `image_end_reason`.
+Early bootstrap failures write whatever fields are known, with null bounds.
+
+Exact schema (`schema: 1`):
+
+```json
+{
+  \"schema\": 1, \"firmware\": \"0x10600006\", \"soc_id\": \"0x00840f80\",
+  \"build\": \"r222754/releases/10.60 Jan 16 2025 02:17:16\",
+  \"text_base\": \"0xffffffff9bc50000\", \"text_end\": \"0xcc0000\",
+  \"image_end\": \"0x3c8c000\", \"image_end_reason\": null,
+  \"mapped_end\": \"0x5fb0000\", \"masked_text_sha256\": \"<64 lowercase hex digits>\",
+  \"recipes_sha256\": \"<64 lowercase hex digits>\",
+  \"id_set_sha256\": \"<64 lowercase hex digits>\",
+  \"snapshot\": \"last-snapshot.json\", \"pid\": 123, \"written_unix\": 1733000000
+}
+```
+
+All extents are **raw offsets** from `text_base` (not VAs), page-aligned
+lowercase hexadecimal strings. `text_base` is the live SDK base, `firmware`
+and `soc_id` are lowercase eight-digit hex strings. `build` is the image's
+`rNNNNNN/releases/...` build string, or null until it can be read.
+`masked_text_sha256` is null when a valid image bound/full text snapshot
+does not exist. `text_end`/`mapped_end` are null if the corresponding
+page-table facts could not be established. `image_end_reason` is null
+when `image_end` is known; otherwise it explains the failure. `snapshot`
+is null unless this run fsynced `last-snapshot.json`, whose `runs` are
+`[first_raw, end_raw, \"x|nx[-uc]\"]` and whose historical `image_end`
+actually names the mapped extent, **not** the preload_metadata image end.
+`pid` and `written_unix` are JSON integers.
+
+The launcher must match live firmware, SoC and (when both available) build
+before trusting this record. With a valid image_end it bounds the kernel
+dump to that image, never to mapped_end. If image_end is null, it may use
+the page-table-derived first unmapped page **after the text**, bounded by
+128 MiB, while documenting the uncertain data extent. With no usable
+record it dumps only text up to its first unmapped page (also bounded by
+128 MiB) and writes `kernel/error.json` saying to run discover first.
+
+After downloading diagnostics, run:
+
+```
+tools/ps5-fw-import-diag.py inneros-diagnostics.tar.gz [--name NEW_FW] [--write-corpus]
+```
+
+The tool validates `kernel/kernel.elf` against `kernel/layout.json`, saves
+the raw text-base-relative image in `~/ps5_kernel/`, preserves every
+`core/fw/` regular member alongside it, creates a `.bin.pages` bitmap
+when the ELF has missing pages, and runs `tools/ps5-fwscan` with the same
+bitmap. It prints the candidate corpus entry (only `--write-corpus` appends
+it to `ps5/fw/corpus.json`), a per-family resolved/unresolved/conflict
+summary, every unresolved offline ID with its console report, and a
+console/offline per-ID diff. The saved worksheet lists every unresolved or
+conflicting ID's full recipe and golden 10.60 value. The author tool has
+no nearest-match mode; use its `sig`, `diff`, `callers` and `datarefs`
+commands manually. An archive with `kernel/error.json` means the image is
+invalid/incomplete and is rejected, rather than silently scanned.
 
 ## 9. Core consumption (P2 cutover)
 

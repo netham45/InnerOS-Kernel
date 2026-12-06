@@ -41,7 +41,7 @@ class Engine(unittest.TestCase):
         self.work = pathlib.Path(self.temp.name)
 
     def run_scan(self, image=None, records=None, *, registry=None, base=BASE,
-                 text_end=0x400, data_start=0x400, expected=None, env=None):
+                 text_end=0x400, data_start=0x400, expected=None, env=None, pages=None):
         recipes = self.work / "recipes"
         recipes.mkdir(exist_ok=True)
         (recipes / "first.json").write_text(json.dumps(dict(schema=1, family="first",
@@ -66,6 +66,10 @@ class Engine(unittest.TestCase):
             registry_path = self.work / "registry.json"
             registry_path.write_text(json.dumps(dict(schema=1, records=[{"id": i} for i in registry])))
             cmd += ["--registry", str(registry_path)]
+        if pages is not None:
+            sidecar = self.work / "image.pages"
+            sidecar.write_bytes(pages)
+            cmd += ["--page-sidecar", str(sidecar)]
         for key, value in (env or {}).items():
             cmd += ["--env", f"{key}={hex(value)}"]
         result = subprocess.run(cmd, capture_output=True, text=True)
@@ -330,6 +334,24 @@ class Engine(unittest.TestCase):
         _, report = self.run_scan(image, [recipe("r", [c(0x410)],
                                      validators=[dict(v="value", width=4, max="0x1200")])])
         self.assertEqual(report["ids"]["r"]["lists"][0]["status"], "validator")
+    def test_cli_page_sidecar_full_and_data_only(self):
+        image = bytes(3 * 4096)
+        records = [recipe("r", [c(0x2000)], validators=[
+            dict(v="value", width=4, eq="0x1234")])]
+        for bitmap in (b"\x01\x00\x01", b"\x00\x01"):
+            proc, report = self.run_scan(image, records, text_end=4096,
+                                         data_start=4096, pages=bitmap)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(report["ids"]["r"]["status"], "unresolved")
+        proc, report = self.run_scan(image, records, text_end=4096,
+                                     data_start=4096, pages=b"\x01\x01\x00")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(report["ids"]["r"]["status"], "resolved")
+        self.assertEqual(report["ids"]["r"]["lists"][0]["unchecked"], 1)
+        proc, _ = self.run_scan(image, records, text_end=4096,
+                                data_start=4096, pages=b"\x01")
+        self.assertNotEqual(proc.returncode, 0)
+
     def test_value_absent_page_is_unchecked(self):
         shared = self.work / "libfwscan.so"
         subprocess.run(["cc", "-shared", "-fPIC", "-std=c11", "-O2",

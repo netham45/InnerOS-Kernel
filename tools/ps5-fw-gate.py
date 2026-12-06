@@ -100,6 +100,8 @@ def scan_image(image, root=ROOT):
                    '--text-end', image['text_end'], '--data-start', image['data_start'],
                    '--recipes', str(root / 'ps5/fw/recipes'),
                    '--registry', str(root / 'ps5/fw/registry.json'), '--out', str(output)]
+        if image.get('pages'):
+            command.extend(('--page-sidecar', str(Path(image['pages']).expanduser())))
         for key in ('firmware', 'soc_id'):
             if image.get(key) is not None:
                 command.extend(('--env', f'{key}={image[key]}'))
