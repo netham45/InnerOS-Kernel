@@ -7,13 +7,17 @@ from provenance import build_id, sha256, source_identity, same_build_inputs
 from includes import closure, controller_roots, controller_inputs
 
 
+def include_roots(root):
+    return controller_roots(root) + ['core/target/ps5']
+
+
 def snapshot(output, elf_path, blob, contract, provenance, config):
     destination = output.parent / 'bundle'
     temporary = output.parent / '.bundle.new'
     if temporary.exists():
         shutil.rmtree(temporary)
     temporary.mkdir()
-    roots = controller_roots(ROOT) + ['core/target/ps5']
+    roots = include_roots(ROOT)
     entries = sorted(path.relative_to(ROOT) for path in (ROOT / 'core/include').glob('*.h'))
     entries += controller_inputs(ROOT)
     selected, system_headers = closure(ROOT, entries, roots)
@@ -122,7 +126,7 @@ def validate_snapshot(blob_path, elf_path, contract):
     for path in controller_inputs(destination):
         if str(path) not in manifest['files']:
             errors.append('unsealed native controller build input: ' + str(path))
-    if controller_roots(destination) != manifest['include_roots']:
+    if include_roots(destination) != manifest['include_roots']:
         errors.append('native controller include roots do not match sealed Makefile')
     selected, system_headers = closure(destination, manifest['include_entries'],
                                        manifest['include_roots'], manifest['system_headers'])
