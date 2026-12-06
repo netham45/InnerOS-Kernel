@@ -1,0 +1,82 @@
+name: Restore or save a build cache
+description: Transport verified, capped dependency and compiler snapshots between trusted builds.
+inputs:
+  mode:
+    description: restore, stage, save or save-staged (stage never uploads)
+    required: true
+  key:
+    description: Exact input key, or a compatible seed prefix ending in a hyphen
+    required: true
+  paths:
+    description: Newline-separated paths in the workspace, runner temp or user cache
+    required: true
+  cap:
+    description: Compressed byte cap
+    required: true
+  seed:
+    description: Append UTC date and allow compatible seeds up to seven days old
+    default: 'false'
+  stats:
+    description: Path to ccache statistics collected after the build for a seed save
+    default: ''
+  fallback:
+    description: Optional public registry namespace, without ghcr.io, to read
+    default: ''
+outputs:
+  hit:
+    description: Whether a verified snapshot was restored
+    value: ${{ steps.restore.outputs.hit }}
+runs:
+  using: composite
+  steps:
+    - id: input
+      shell: bash
+      env:
+        CACHE_KEY: ${{ inputs.key }}
+        SEED: ${{ inputs.seed }}
+      run: |
+        [[ $CACHE_KEY =~ ^[a-z0-9][a-z0-9_.-]{0,116}$ ]]
+        key=$CACHE_KEY
+        if [[ "$SEED" == true ]]; then
+          key+=$(date -u +%F)
+          printf 'seed=%s\n' "$CACHE_KEY" >> "$GITHUB_OUTPUT"
+        fi
+        printf 'key=%s\nstage=%s/ci-build-cache/%s\n' "$key" "$RUNNER_TEMP" "$CACHE_KEY" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      if: inputs.mode == 'restore'
+      id: actions
+      with:
+        path: ${{ steps.input.outputs.stage }}
+        key: ${{ steps.input.outputs.key }}
+        restore-keys: ${{ steps.input.outputs.seed }}
+    - id: restore
+      if: inputs.mode == 'restore'
+      shell: bash
+      env:
+        CACHE_KEY: ${{ steps.input.outputs.key }}
+        CACHE_STAGE: ${{ steps.input.outputs.stage }}
+        CACHE_SEED: ${{ steps.input.outputs.seed }}
+        CACHE_MATCHED: ${{ steps.actions.outputs.cache-matched-key }}
+        CACHE_PATHS: ${{ inputs.paths }}
+        CACHE_CAP: ${{ inputs.cap }}
+        CACHE_FALLBACK: ${{ inputs.fallback }}
+        CACHE_TOKEN: ${{ github.token }}
+      run: bash "$GITHUB_ACTION_PATH/cache.sh" restore
+    - id: save
+      if: inputs.mode != 'restore' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+      shell: bash
+      env:
+        CACHE_MODE: ${{ inputs.mode }}
+        CACHE_KEY: ${{ steps.input.outputs.key }}
+        CACHE_STAGE: ${{ steps.input.outputs.stage }}
+        CACHE_SEED: ${{ steps.input.outputs.seed }}
+        CACHE_PATHS: ${{ inputs.paths }}
+        CACHE_CAP: ${{ inputs.cap }}
+        CACHE_STATS: ${{ inputs.stats }}
+        CACHE_TOKEN: ${{ github.token }}
+      run: bash "$GITHUB_ACTION_PATH/cache.sh" "$CACHE_MODE"
+    - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      if: steps.save.outputs.packed == 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      with:
+        path: ${{ steps.input.outputs.stage }}
+        key: ${{ steps.input.outputs.key }}

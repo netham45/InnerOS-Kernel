@@ -17,6 +17,21 @@ projection) and its console build scripts were retired.
   `run-probe.py`, `run-ubuntu.py`, `provision-*`, `ps5/launcher`, `ps5/native`, `ps5/stages`, `ps5/from-ps5_wayland`, the `ps5/live` scripts and `baseline.json`,
   the standalone probes and guest scripts of `ps5/probes`, and the receivers/builders of `ps5/storage`. Their history is in git and `ps5/history/`.
 
+GitHub builds restore public LKL and loader shallow checkouts from the
+`deps-cache` pre-release, using `.github/git-sources.lock` to verify their
+SHA-256 and checking out the exact pinned commit. Only unmirrored pins use
+the normal Git checkout (with the existing token for private loader sources).
+The SDK and BusyBox fixture are also verified from the same mirror before
+use. Publish new versioned assets and update `SHA256SUMS` when rotating a pin;
+never upload private sources or remove assets used by older builds.
+
+CI shares the pinned Core build image and completed LKL intermediate in
+`ghcr.io/netham45/inneros-kernel-ci-cache`; the image and internal LKL input
+identity are part of the cache keys. The native cache still checks its output
+hashes, and CI links, validates and seals a new Core blob on every run.
+Compiler seed snapshots never skip the build or host tests. The `INNEROS_CACHE`
+lines identify the store, key, compressed bytes and timing.
+
 `ps5/env/run make -C ps5/probes host-bfs-probe` builds an opt-in native `pwritev` diagnostic for the storage audit. The coordinator must use the approved, idle-console payload route; no core or guest image is needed. Attach the `ps5log` collector to TCP **9642** before the probe begins: it seeds two anonymous-by-unlink 32 MiB scratch files under `/data/inneros`, times equal-duration 4/64 KiB random positioned writes on one vs two vnodes with buffered vs explicitly requested direct fds, and checks post-`fsync` readback. The 52-second watchdog bounds the file workload. Unsupported direct calls are printed as such, not retried via the buffered path. Successful `O_DIRECT` flags and writes do not alone prove that BFS bypassed every cache. This observes userspace PS5 VFS service, not raw NVMe speed or the exact in-core `UIO_SYSSPACE` path.
 
 ## Native interface-test module (10.60)
