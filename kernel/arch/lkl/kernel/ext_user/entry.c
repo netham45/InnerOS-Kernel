@@ -868,8 +868,9 @@ static void lkl_futex_note(int group, unsigned long op, long r, u64 cycles)
 
 #ifdef LKL_FUTEX_WORD_PROBE
 /* KCFLAGS=-DLKL_FUTEX_WORD_PROBE=1, then echo 1 > /proc/lkl_futex_word_probe.
- * Bounded and disabled by default. A later backing read that differs is a
- * lead, not by itself proof of a stale page or missed wakeup. */
+ * Disabled by default; retain the latest 128 samples across an entire load.
+ * A later backing read that differs is a lead, not by itself proof of a stale
+ * page or missed wakeup. */
 #define FUTEX_WORD_SAMPLES 128
 #define FUTEX_WORD_PERIOD 8192
 static bool futex_word_probe_on;
@@ -883,11 +884,12 @@ static atomic64_t futex_word_nr_eagain[3] = {
 };
 static atomic_t futex_word_inflight = ATOMIC_INIT(0);
 static atomic_t futex_word_sample_count = ATOMIC_INIT(0);
+static DEFINE_SPINLOCK(futex_word_sample_lock);
 static struct futex_word_sample {
 	u64 time_ns, duration_cycles, waits, eagain;
 	unsigned long address, pfn;
 	u32 expected, observed, later, flags, nr;
-	int pid, tid, index, reread_error;
+	int pid, tid, index, reread_error, sequence;
 	char comm[TASK_COMM_LEN];
 	u32 ready;
 } futex_word_samples[FUTEX_WORD_SAMPLES];
@@ -895,12 +897,12 @@ static struct futex_word_sample {
 static void futex_word_record(const struct pt_regs *regs, unsigned long nr,
 			      u64 duration)
 {
-	struct futex_word_sample *s;
+	struct futex_word_sample sample = { };
 	struct futex_waitv v;
 	unsigned long address = current->thread.futex_probe_addr;
-	unsigned long pfn = 0;
+	unsigned long flags, pfn = 0;
 	u32 later = 0;
-	int i = 0, slot;
+	int i = 0, sequence;
 
 	if (!current->thread.futex_probe_seen)
 		return;
@@ -922,38 +924,41 @@ static void futex_word_record(const struct pt_regs *regs, unsigned long nr,
 		v.val = nr == 202 ? regs->dx : regs->si;
 		v.flags = nr == 202 ? regs->si : regs->r10;
 	}
-	slot = atomic_inc_return(&futex_word_sample_count) - 1;
-	if (slot >= FUTEX_WORD_SAMPLES)
-		return;
-	s = &futex_word_samples[slot];
-	s->reread_error = lkl_ext_user_probe_word(address, &later, &pfn);
-	s->time_ns = ktime_get_ns();
-	s->duration_cycles = duration;
-	s->waits = current->thread.futex_probe_waits;
-	s->eagain = current->thread.futex_probe_eagain;
-	s->address = address;
-	s->pfn = pfn;
-	s->expected = (u32)v.val;
-	s->nr = nr;
-	s->observed = current->thread.futex_probe_word;
-	s->later = later;
-	s->flags = v.flags;
-	s->pid = task_tgid_nr(current);
-	s->tid = task_pid_nr(current);
-	s->index = i;
-	memcpy(s->comm, current->comm, sizeof(s->comm));
-	smp_store_release(&s->ready, 1);
+	sample.reread_error = lkl_ext_user_probe_word(address, &later, &pfn);
+	sample.time_ns = ktime_get_ns();
+	sample.duration_cycles = duration;
+	sample.waits = current->thread.futex_probe_waits;
+	sample.eagain = current->thread.futex_probe_eagain;
+	sample.address = address;
+	sample.pfn = pfn;
+	sample.expected = (u32)v.val;
+	sample.nr = nr;
+	sample.observed = current->thread.futex_probe_word;
+	sample.later = later;
+	sample.flags = v.flags;
+	sample.pid = task_tgid_nr(current);
+	sample.tid = task_pid_nr(current);
+	sample.index = i;
+	memcpy(sample.comm, current->comm, sizeof(sample.comm));
+	sample.ready = 1;
+	spin_lock_irqsave(&futex_word_sample_lock, flags);
+	sequence = atomic_inc_return(&futex_word_sample_count) - 1;
+	sample.sequence = sequence;
+	futex_word_samples[sequence % FUTEX_WORD_SAMPLES] = sample;
+	spin_unlock_irqrestore(&futex_word_sample_lock, flags);
 }
 
 static int futex_word_show(struct seq_file *m, void *unused)
 {
-	int i, n = min(atomic_read(&futex_word_sample_count),
-		       FUTEX_WORD_SAMPLES);
+	unsigned long flags;
+	int i, total, n;
 
-	seq_printf(m, "on=%d calls=%lld samples=%d period=%u duration=tsc_cycles "
+	total = atomic_read(&futex_word_sample_count);
+	n = min(total, FUTEX_WORD_SAMPLES);
+	seq_printf(m, "on=%d calls=%lld samples=%d total=%d period=%u duration=tsc_cycles "
 		   "futex202=%lld/%lld waitv449=%lld/%lld wait455=%lld/%lld (calls/eagain)\n",
 		   READ_ONCE(futex_word_probe_on),
-		   (long long)atomic64_read(&futex_word_calls), n,
+		   (long long)atomic64_read(&futex_word_calls), n, total,
 		   FUTEX_WORD_PERIOD,
 		   (long long)atomic64_read(&futex_word_nr_calls[0]),
 		   (long long)atomic64_read(&futex_word_nr_eagain[0]),
@@ -961,16 +966,21 @@ static int futex_word_show(struct seq_file *m, void *unused)
 		   (long long)atomic64_read(&futex_word_nr_eagain[1]),
 		   (long long)atomic64_read(&futex_word_nr_calls[2]),
 		   (long long)atomic64_read(&futex_word_nr_eagain[2]));
-	for (i = 0; i < n; i++) {
-		struct futex_word_sample *s = &futex_word_samples[i];
+	for (i = total - n; i < total; i++) {
+		struct futex_word_sample sample;
 
-		if (!smp_load_acquire(&s->ready))
+		spin_lock_irqsave(&futex_word_sample_lock, flags);
+		sample = futex_word_samples[i % FUTEX_WORD_SAMPLES];
+		spin_unlock_irqrestore(&futex_word_sample_lock, flags);
+		if (!sample.ready || sample.sequence != i)
 			continue;
-		seq_printf(m, "pid=%d tid=%d comm=%.16s nr=%u index=%d addr=%lx flags=%x expected=%08x observed=%08x later=%08x pfn=%lx later_error=%d waits=%llu eagain=%llu t_ns=%llu cycles=%llu\n",
-			   s->pid, s->tid, s->comm, s->nr, s->index,
-			   s->address, s->flags, s->expected, s->observed,
-			   s->later, s->pfn, s->reread_error, s->waits,
-			   s->eagain, s->time_ns, s->duration_cycles);
+		seq_printf(m, "pid=%d tid=%d comm=%.16s nr=%u index=%d addr=%lx flags=%x expected=%08x observed=%08x later=%08x pfn=%lx later_error=%d waits=%llu eagain=%llu t_ns=%llu cycles=%llu sequence=%d\n",
+			   sample.pid, sample.tid, sample.comm, sample.nr,
+			   sample.index, sample.address, sample.flags,
+			   sample.expected, sample.observed, sample.later,
+			   sample.pfn, sample.reread_error, sample.waits,
+			   sample.eagain, sample.time_ns, sample.duration_cycles,
+			   sample.sequence);
 	}
 	return 0;
 }
@@ -984,6 +994,7 @@ static ssize_t futex_word_write(struct file *file, const char __user *buffer,
 				size_t count, loff_t *pos)
 {
 	char cmd;
+	unsigned long flags;
 	int i;
 
 	if (count != 1 && count != 2)
@@ -1004,8 +1015,10 @@ static ssize_t futex_word_write(struct file *file, const char __user *buffer,
 		atomic64_set(&futex_word_nr_calls[i], 0);
 		atomic64_set(&futex_word_nr_eagain[i], 0);
 	}
+	spin_lock_irqsave(&futex_word_sample_lock, flags);
 	atomic_set(&futex_word_sample_count, 0);
 	memset(futex_word_samples, 0, sizeof(futex_word_samples));
+	spin_unlock_irqrestore(&futex_word_sample_lock, flags);
 	WRITE_ONCE(futex_word_probe_on, true);
 	return count;
 }

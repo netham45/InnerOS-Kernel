@@ -18,14 +18,23 @@
 #error "futex_waitv is required"
 #endif
 
-int main(void)
+int main(int argc, char **argv)
 {
     const char *probe = "/proc/lkl_futex_word_probe";
     _Atomic uint32_t *word;
     struct futex_waitv waiter;
     FILE *stream;
     int fd, control, waitv_matched = 0, legacy_matched = 0;
+    int repeats = 16384, total = 0, recent = 0, ring = 0;
     char line[512];
+
+    if (argc == 2 && strcmp(argv[1], "--ring") == 0) {
+        ring = 1;
+        repeats = 655360; /* 160 sample periods across both futex paths. */
+    } else if (argc != 1) {
+        fprintf(stderr, "usage: %s [--ring]\n", argv[0]);
+        return 2;
+    }
 
     fd = (int)syscall(SYS_memfd_create, "futex-waitv-words", 0);
     if (fd < 0 || ftruncate(fd, 4096) < 0) {
@@ -54,7 +63,7 @@ int main(void)
         }
         close(control);
     }
-    for (int i = 0; i < 16384; i++) {
+    for (int i = 0; i < repeats; i++) {
         if (syscall(SYS_futex_waitv, &waiter, 1, 0, NULL,
                     CLOCK_MONOTONIC) != -1 || errno != EAGAIN) {
             fprintf(stderr, "waitv mismatch at %d: errno=%d, word=%u\n",
@@ -62,7 +71,7 @@ int main(void)
             return 1;
         }
     }
-    for (int i = 0; i < 16384; i++) {
+    for (int i = 0; i < repeats; i++) {
         if (syscall(SYS_futex, word, FUTEX_WAIT, 0, NULL, NULL, 0) != -1 ||
             errno != EAGAIN) {
             fprintf(stderr, "legacy futex mismatch at %d: errno=%d, word=%u\n",
@@ -83,6 +92,13 @@ int main(void)
             return 1;
         }
         while (fgets(line, sizeof(line), stream)) {
+            char *pos;
+
+            if (ring && (pos = strstr(line, " total=")))
+                total = atoi(pos + strlen(" total="));
+            if (ring && (pos = strstr(line, " sequence=")) &&
+                atoi(pos + strlen(" sequence=")) >= 128)
+                recent++;
             char pid[32];
             snprintf(pid, sizeof(pid), "pid=%ld ", (long)getpid());
             if (strstr(line, pid) &&
@@ -100,9 +116,15 @@ int main(void)
                     waitv_matched, legacy_matched);
             return 1;
         }
+        if (ring && (total <= 128 || !recent)) {
+            fprintf(stderr, "probe ring did not retain recent samples: total=%d recent=%d\n",
+                    total, recent);
+            return 1;
+        }
     }
-    printf("futex_waitv mismatches=16384 legacy_futex mismatches=16384 matched_probe_samples=%d/%d\n",
-           waitv_matched, legacy_matched);
+    printf("futex_waitv mismatches=%d legacy_futex mismatches=%d matched_probe_samples=%d/%d%s\n",
+           repeats, repeats, waitv_matched, legacy_matched,
+           ring ? " ring verified" : "");
     munmap(word, 4096);
     close(fd);
     return 0;
