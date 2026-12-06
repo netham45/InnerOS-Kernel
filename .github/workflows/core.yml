@@ -3,6 +3,7 @@ name: InnerOS core
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -89,6 +90,11 @@ jobs:
           python3 ps5/release/stage-core-ci.py "$output" "$RUNNER_TEMP/core-release"
           # Include the exact ELF and map used to build this release.
           cp "$output"/lkl-core.{elf,map} "$RUNNER_TEMP/core-release/"
+      - name: Verify audited GPU and Wine source retains compiled futex probe and safe shutdown
+        run: |
+          jq -e '.build_inputs.kcflags | contains("-DLKL_FUTEX_WORD_PROBE=1")' \
+            "$RUNNER_TEMP/core-release/core.manifest.json" >/dev/null
+          grep -a -F -q lkl_futex_word_probe "$RUNNER_TEMP/core-release/lkl-core.elf"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: inneros-core
@@ -135,7 +141,7 @@ jobs:
   release:
     needs: [core, loader]
     if: >-
-      always() && needs.core.result == 'success' &&
+      github.ref_type == 'tag' && always() && needs.core.result == 'success' &&
       (needs.loader.result == 'success' || needs.loader.result == 'skipped')
     runs-on: ubuntu-24.04
     permissions:
