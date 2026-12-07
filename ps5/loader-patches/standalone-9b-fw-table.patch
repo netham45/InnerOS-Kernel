@@ -750,7 +750,7 @@ diff -r build/fw-cutover-loader-base/src/loader_fw_locator1060.inc build/fw-cuto
 diff -r build/fw-cutover-loader-base/src/loader_fw_table.c build/fw-cutover-loader-stage/src/loader_fw_table.c
 --- a/loader_fw_table.c	1969-12-31 17:00:00.000000000 -0700
 +++ b/loader_fw_table.c	2026-12-03 07:20:53.140171014 -0700
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,155 @@
 +/* Verified firmware cache -> wire table; this TU shares the builder's JSON parser. */
 +#include <dirent.h>
 +#include <fcntl.h>
@@ -767,6 +767,31 @@ diff -r build/fw-cutover-loader-base/src/loader_fw_table.c build/fw-cutover-load
 +#ifndef PHASE3_FW_CACHE_DIR
 +#define PHASE3_FW_CACHE_DIR "/data/inneros/core/fw"
 +#endif
++/* The compositor's flight.bin does not exist until after the loader runs.
++ * Keep an append-only, fsynced pre-blob flight in the already-present core
++ * directory; a kernel panic cannot erase the last completed step. */
++void loader_preblob_flight(const char *stage, uint64_t detail)
++{
++  static const char path[] = "/data/inneros/core/loader-preblob.log";
++  static int dir_synced;
++  char line[160];
++  int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0600);
++  int n;
++  if (fd < 0) return;
++  n = snprintf(line, sizeof(line), "pid=%ld %s %016llx\n",
++               (long)getpid(), stage, (unsigned long long)detail);
++  if (n > 0 && n < (int)sizeof(line) && write(fd, line, (size_t)n) == n) {
++    (void)fsync(fd);
++    if (!dir_synced) {
++      int dir = open("/data/inneros/core", O_RDONLY);
++      if (dir >= 0) {
++        if (!fsync(dir)) dir_synced = 1;
++        (void)close(dir);
++      }
++    }
++  }
++  (void)close(fd);
++}
 +#define FW_CACHE_FILE_MAX (16u * 1024u * 1024u)
 +#define FW_BUILD_SCAN_LIMIT (128u * 1024u * 1024u)
 +/* The discover ELF extracts the first printable r<digits>/releases/... in
@@ -775,19 +800,27 @@ diff -r build/fw-cutover-loader-base/src/loader_fw_table.c build/fw-cutover-load
 +{
 +  uint64_t proc = (uint64_t)kernel_get_proc(0), vmspace = 0, pmap = 0;
 +  uint64_t pml4 = 0, cr3 = 0;
++  uint64_t image_bytes = ps5_fw_table_scalar(table, PS5_FW_PS5_CONST_KERNEL_IMAGE_BYTES);
 +  uint8_t page[4096 + 160];
 +  size_t carry = 0;
++  if (!image_bytes || image_bytes > FW_BUILD_SCAN_LIMIT || (image_bytes & 4095) ||
++      (uint64_t)KERNEL_ADDRESS_TEXT_BASE > UINT64_MAX - image_bytes) return 0;
 +  if (!proc || kernel_copyout(proc + ps5_fw_table_scalar(table, PS5_FW_KABI_OFFSET_PROC_P_VMSPACE), &vmspace, 8) || !vmspace ||
 +      kernel_copyout(vmspace + ps5_fw_table_scalar(table, PS5_FW_HELPERS_VM_MAP_PMAP), &pmap, 8) || !pmap ||
 +      kernel_copyout(pmap + ps5_fw_table_scalar(table, PS5_FW_PS5_OFF_PMAP_PM_PML4), &pml4, 8) ||
 +      kernel_copyout(pmap + ps5_fw_table_scalar(table, PS5_FW_PS5_OFF_PMAP_PM_CR3), &cr3, 8) ||
 +      !pml4 || !cr3 || pml4 < cr3) return 0;
 +  kdset_dmap_1060(pml4 - cr3);
-+  for (size_t offset = 0; offset < FW_BUILD_SCAN_LIMIT; offset += 4096) {
++  loader_preblob_flight("fw-scan-begin", image_bytes);
++  for (size_t offset = 0; offset < image_bytes; offset += 4096) {
++    if ((offset & ((8u << 20) - 1u)) == 0)
++      loader_preblob_flight("fw-scan-offset", offset);
 +    uint64_t leaf_address, leaf;
 +    unsigned levels;
 +    uint64_t at = (uint64_t)KERNEL_ADDRESS_TEXT_BASE + offset;
 +    if (find_mapping_leaf(pmap, at, &leaf_address, &leaf, &levels) ||
++        !(leaf & FW1060_PAGE_PRESENT) || !(leaf & FW1060_PAGE_NX) ||
++        (leaf & FW1060_PAGE_XOTEXT) ||
 +        kernel_copyout(at, page + carry, 4096)) {
 +      carry = 0;
 +      continue;
@@ -822,6 +855,7 @@ diff -r build/fw-cutover-loader-base/src/loader_fw_table.c build/fw-cutover-load
 +  if (strlen(name) != 69 || strcmp(name + 64, ".json") ||
 +      snprintf(path, sizeof(path), "%s/%s", PHASE3_FW_CACHE_DIR, name) >= (int)sizeof(path))
 +    return -1;
++  loader_preblob_flight(name, 0);
 +  fd = open(path, O_RDONLY);
 +  if (fd < 0 || fstat(fd, &st) || st.st_size <= 0 || st.st_size > FW_CACHE_FILE_MAX) goto out;
 +  json = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
@@ -839,8 +873,11 @@ diff -r build/fw-cutover-loader-base/src/loader_fw_table.c build/fw-cutover-load
 +      ps5_fw_le32(candidate + 48) != fw || ps5_fw_le32(candidate + 52) != soc ||
 +      fw1060_profile_bind(candidate, (uint64_t)KERNEL_ADDRESS_TEXT_BASE,
 +                          (uint64_t)KERNEL_ADDRESS_DATA_BASE)) goto out;
++  loader_preblob_flight("fw-table-built", candidate_size);
 +  g_loader_fw_table = candidate;
++  loader_preblob_flight("fw-build-match-begin", 0);
 +  if (!fw_build_match(candidate, d.t[build].p + 1, d.t[build].n - 2)) goto out;
++  loader_preblob_flight("fw-build-match-done", 1);
 +  *table = candidate; *table_size = candidate_size;
 +  candidate = NULL; result = 0;
 +  g_loader_fw_table = *table;
@@ -856,14 +893,17 @@ diff -r build/fw-cutover-loader-base/src/loader_fw_table.c build/fw-cutover-load
 +int loader_fw_table_open(uint32_t firmware, uint32_t soc,
 +                         uint8_t **table, size_t *size)
 +{
++  loader_preblob_flight("fw-cache-open", firmware);
 +  DIR *dir = opendir(PHASE3_FW_CACHE_DIR);
 +  struct dirent *entry;
 +  if (!dir) return -1;
++  loader_preblob_flight("fw-cache-dir-open", 0);
 +  *table = NULL; *size = 0;
 +  while ((entry = readdir(dir))) {
 +    if (!fw_cache_candidate(entry->d_name, firmware, soc, table, size)) break;
 +  }
 +  closedir(dir);
++  loader_preblob_flight("fw-cache-dir-close", *table != NULL);
 +  return *table ? 0 : -1;
 +}
 diff -r build/fw-cutover-loader-base/src/loader_reinit1060.inc build/fw-cutover-loader-stage/src/loader_reinit1060.inc
@@ -1221,7 +1261,7 @@ diff -r build/fw-cutover-loader-base/src/phase3_runtime1060.c build/fw-cutover-l
  
  #include "loader_runtime_support1060.inc"
  
-@@ -21,7 +18,15 @@
+@@ -21,7 +18,16 @@
  
  
  #define PHASE3_MODULE_OFFSET 0x600ULL
@@ -1232,6 +1272,7 @@ diff -r build/fw-cutover-loader-base/src/phase3_runtime1060.c build/fw-cutover-l
 +static uint8_t *g_loader_fw_table_owned;
 +static size_t g_loader_fw_table_size;
 +extern int loader_fw_table_open(uint32_t, uint32_t, uint8_t **, size_t *);
++extern void loader_preblob_flight(const char *, uint64_t);
  #define PHASE3_INIT_ROUTER_OFFSET 0x000ULL
 +#include "loader_fw_locator1060.inc"
  #define PHASE3_HELLO_ROUTER_OFFSET 0x200ULL
@@ -1581,7 +1622,7 @@ diff -r build/fw-cutover-loader-base/src/phase3_runtime1060.c build/fw-cutover-l
    if(p3_attach_and_run(client,&g,g.state_address,&m,ma,&blob))return 46;
    if(kernel_copyout(g.state_address,&readback,sizeof(readback))||kernel_copyout(ma,&m,sizeof(m))||readback.attachment_count||readback.inflight||m.attached_proc||m.inflight||m.quarantined||p3phase(client,"retained-pinned",m.image_address,readback.clone_address))return 47;
    return 0;
-@@ -803,19 +901,35 @@
+@@ -803,19 +901,58 @@
  int main(void){
  #endif
    int client=-1,status=1,blob_fd=-1;
@@ -1595,20 +1636,33 @@ diff -r build/fw-cutover-loader-base/src/phase3_runtime1060.c build/fw-cutover-l
    if(client<0){status=20;goto report;}
    /* Addresses a kernel crash dump needs to be read, and the optional pre-run /dev/klog backlog (patch 50). */
    LOADER_MARK("kernel-bases",KERNEL_ADDRESS_TEXT_BASE,KERNEL_ADDRESS_DATA_BASE);
++  loader_preblob_flight("klog-pre-begin", 0);
++  LOADER_MARK("klog-pre-begin", 0, 0);
 -  /* Calibrates the data-offset convention: allproc vs the survey offset 0x3425d70 from either base (read-only, userland values). */
 -  LOADER_MARK("kernel-allproc",KERNEL_ADDRESS_ALLPROC,0x3425d70);
    LOADER_KLOG(client,"klog-pre");
++  loader_preblob_flight("klog-pre-end", 0);
++  LOADER_MARK("klog-pre-end", 0, 0);
  #endif
 -  if(fw1060_identity_validate(kernel_get_fw_version(),sceKernelGetMainSocId(),FW1060_CPU_COUNT)||!cave||p3phase(client,"profile-preflight",g_fw1060_profile.firmware,((uint64_t)PHASE3_INIT_SYSCALL<<32)|PHASE3_HELLO_SYSCALL)){status=10;goto report;}
-+  if (loader_fw_table_open(kernel_get_fw_version(), sceKernelGetMainSocId(),
-+                           &g_loader_fw_table_owned, &g_loader_fw_table_size)) {
++  loader_preblob_flight("fw-table-open-begin", 0);
++  LOADER_MARK("fw-table-open-begin", 0, 0);
++  int fw_open_rc = loader_fw_table_open(kernel_get_fw_version(), sceKernelGetMainSocId(),
++                                        &g_loader_fw_table_owned, &g_loader_fw_table_size);
++  loader_preblob_flight("fw-table-open-end", (uint64_t)(int64_t)fw_open_rc);
++  LOADER_MARK("fw-table-open-end", fw_open_rc, g_loader_fw_table_size);
++  if (fw_open_rc) {
 +    fprintf(stderr, "module-loader: no verified firmware cache matching live firmware, SoC, build and ID set\n");
 +    status=71;goto report;
 +  }
 +  g_loader_fw_table=g_loader_fw_table_owned;
++  loader_preblob_flight("kernel-allproc-begin", 0);
 +  LOADER_MARK("kernel-allproc",KERNEL_ADDRESS_ALLPROC,
 +              ps5_fw_table_scalar(g_loader_fw_table, PS5_FW_SYMBOL_ALLPROC));
++  loader_preblob_flight("kernel-allproc-end", 0);
 +  {
++    loader_preblob_flight("profile-preflight-begin", 0);
++    LOADER_MARK("profile-preflight-begin", 0, 0);
 +    uint32_t live_cpus=0;
 +    if (kernel_copyout(KERNEL_ADDRESS_TEXT_BASE +
 +          ps5_fw_table_scalar(g_loader_fw_table, PS5_FW_KIMPORTS_MP_NCPUS),
@@ -1619,8 +1673,18 @@ diff -r build/fw-cutover-loader-base/src/phase3_runtime1060.c build/fw-cutover-l
 +      status=10;goto report;
 +    }
 +  }
++  loader_preblob_flight("profile-preflight-end", 0);
++  LOADER_MARK("profile-preflight-end", 0, 0);
++  loader_preblob_flight("stock-preflight-begin", 0);
++  LOADER_MARK("stock-preflight-begin", 0, 0);
    if(p3_stock_preflight(client)){status=13;goto report;}
++  loader_preblob_flight("stock-preflight-end", 0);
++  LOADER_MARK("stock-preflight-end", 0, 0);
++  loader_preblob_flight("blob-open-begin", 0);
++  LOADER_MARK("blob-open-begin", 0, 0);
    blob_fd=open(PHASE3_BLOB_PATH,O_RDONLY);
++  loader_preblob_flight("blob-open-end", (uint64_t)(int64_t)blob_fd);
++  LOADER_MARK("blob-open-end", blob_fd, 0);
    if(blob_fd<0||fstat(blob_fd,&blob_stat)||blob_stat.st_size<=0||
 @@ -855,8 +969,13 @@
  #endif
