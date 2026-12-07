@@ -18,14 +18,18 @@ static const uint64_t VM = UINT64_C(0xffff800000020000);
 static const uint64_t PMAP = UINT64_C(0xffff800000030000);
 static const char build[] = "r222754/releases/10.60 Jan 16 2025 02:17:16";
 static int corrupt_build;
+static int executable_page, outside_image, kernel_page_reads;
 uint32_t kernel_get_fw_version(void) { return UINT32_C(0x10600006); }
 intptr_t kernel_get_proc(pid_t pid) { return pid == 0 ? (intptr_t)PROC : 0; }
 int find_mapping_leaf(uint64_t pmap, uint64_t address, uint64_t *leaf_address,
                       uint64_t *leaf, unsigned *levels)
 {
-    if (pmap != PMAP || address != (uint64_t)KERNEL_ADDRESS_TEXT_BASE + 0x8000)
+    if (pmap != PMAP || address != (uint64_t)KERNEL_ADDRESS_TEXT_BASE +
+            (outside_image ? 0x5000000 : 0x8000))
         return -1;
-    *leaf_address = address; *leaf = 3; *levels = 4;
+    *leaf_address = address;
+    *leaf = 3 | (executable_page ? 0 : FW1060_PAGE_NX);
+    *levels = 4;
     return 0;
 }
 int32_t kernel_copyout(intptr_t source, void *destination, size_t count)
@@ -35,7 +39,10 @@ int32_t kernel_copyout(intptr_t source, void *destination, size_t count)
     else if (addr == VM + (uint64_t)KERNEL_OFFSET_VMSPACE_VM_PMAP) value = PMAP;
     else if (addr == PMAP + 0x20) value = UINT64_C(0xffff800000100000);
     else if (addr == PMAP + 0x28) value = UINT64_C(0x100000);
-    else if (addr == (uint64_t)KERNEL_ADDRESS_TEXT_BASE + 0x8000 && count == 4096) {
+    else if (addr == (uint64_t)KERNEL_ADDRESS_TEXT_BASE +
+                     (outside_image ? 0x5000000 : 0x8000) && count == 4096) {
+        kernel_page_reads++;
+        if (executable_page) return -1; /* an XO text read must never be attempted */
         memset(destination, 0, count);
         memcpy((uint8_t *)destination + 32, build, sizeof(build));
         if (corrupt_build) ((uint8_t *)destination)[32] = 'x';
@@ -53,6 +60,8 @@ int main(int argc, char **argv)
     int result;
     assert(argc == 2);
     corrupt_build = !strcmp(argv[1], "wrong-kernel-build");
+    executable_page = !strcmp(argv[1], "exec-only");
+    outside_image = !strcmp(argv[1], "outside-image");
     result = loader_fw_table_open(kernel_get_fw_version(), UINT32_C(0x840f80), &table, &size);
     if (strcmp(argv[1], "valid") == 0) {
         assert(!result && table && size <= PS5_FW_TABLE_BYTES_MAX);
@@ -71,6 +80,7 @@ int main(int argc, char **argv)
                   g_fw1060_profile.cfi_pairs[i].landing_bytes));
         free(table);
     } else assert(result && !table);
+    if (executable_page || outside_image) assert(kernel_page_reads == 0);
     puts("ps5-fw-loader-host: PASS");
     return 0;
 }

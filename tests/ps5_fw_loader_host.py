@@ -104,7 +104,8 @@ def main():
         cache_dir = tmp / 'fw'
         cache_dir.mkdir()
         run(fake, 'absent')
-        for case in ('valid', 'not-verified', 'wrong-id-set', 'wrong-build', 'wrong-kernel-build', 'wrong-soc'):
+        for case in ('valid', 'exec-only', 'outside-image', 'not-verified',
+                     'wrong-id-set', 'wrong-build', 'wrong-kernel-build', 'wrong-soc'):
             entry_identity = dict(identity)
             if case == 'wrong-id-set':
                 entry_identity['id_set_sha256'] = 'f' * 64

@@ -567,16 +567,71 @@ diff -r build/fw-cutover-loader-base/src/loader_bootstrap1060.inc build/fw-cutov
    if (temporary_route_close(&route))
      failed = 1;
    if (failed) {
-@@ -713,7 +764,7 @@
+@@ -619,2 +670,5 @@
+-    if (levels != 4)
+-      return levels == 3 ? -2 : -1;
++    if (levels != 4) {
++      LOADER_MARK("prealloc-code-leaf", pre->addresses[0] + i * 0x1000, levels);
++      loader_preblob_flight("prealloc-code-leaf", pre->addresses[0] + i * 0x1000);
++      return levels == 3 ? -2 : -1;
++    }
+@@ -625,2 +679,5 @@
+-  if (levels != 4)
+-    return levels == 3 ? -3 : -1;
++  if (levels != 4) {
++    LOADER_MARK("prealloc-state-leaf", pre->addresses[1], levels);
++    loader_preblob_flight("prealloc-state-leaf", pre->addresses[1]);
++    return levels == 3 ? -3 : -1;
++  }
+@@ -635,2 +692,5 @@
+-    if (levels != 4)
+-      return levels == 3 ? -4 : -1;
++    if (levels != 4) {
++      LOADER_MARK("prealloc-clone-leaf", pre->addresses[2] + (uint64_t)i * 0x1000, levels);
++      loader_preblob_flight("prealloc-clone-leaf", pre->addresses[2] + (uint64_t)i * 0x1000);
++      return levels == 3 ? -4 : -1;
++    }
+@@ -713,7 +773,38 @@
  }
  
++/* A broad leaf was rejected before any PTE mutation; release all fresh blocks. */
++static int loader_discard_preallocation(int client, uint64_t cave,
++                                        loader_bootstrap_t *boot,
++                                        phase2_prealloc_record_t *pre)
++{
++  temporary_route_t route = {.client = client, .cave = cave};
++  uint8_t handler[TEMP_HANDLER_MAX] = {0};
++  size_t length = loader_build_free_handler(handler, pre->addresses[0], pre->malloc_type);
++  int failed = 0;
++  if (temporary_route_open(&route, &boot->page, handler, length)) {
++    (void)temporary_route_close(&route);
++    return -1;
++  }
++  for (unsigned i = PHASE2_ALLOCATION_COUNT; i-- > 0;) {
++    if (pre->addresses[i] && loader_free_call(&route, pre->addresses[i], pre->malloc_type)) {
++      failed = 1;
++      break;
++    }
++    pre->addresses[i] = 0;
++  }
++  if (!failed && boot->scratch_address) {
++    if (loader_free_call(&route, boot->scratch_address, pre->malloc_type))
++      failed = 1;
++    else
++      boot->scratch_address = 0;
++  }
++  if (temporary_route_close(&route))
++    failed = 1;
++  return failed ? -1 : 0;
++}
++
  static int loader_prepare_preallocation(int client, uint64_t cave,
 -                                         const loader_bootstrap_t *boot,
 +                                         loader_bootstrap_t *boot,
                                           uint64_t image_size,
                                           phase2_prealloc_record_t *pre)
  {
-@@ -725,7 +776,7 @@
+@@ -725,7 +816,7 @@
    int result;
    unsigned attempts[PHASE2_ALLOCATION_COUNT] = {0};
    if (phase3_prealloc_prepare(pre, type, flags, image_size) ||
@@ -585,16 +640,29 @@ diff -r build/fw-cutover-loader-base/src/loader_bootstrap1060.inc build/fw-cutov
      return -1;
    pre->state = PHASE2_PREALLOC_FIRED;
    if (phase2_prealloc_fired_validate(pre, type, flags))
-@@ -736,7 +787,7 @@
+@@ -736,7 +827,18 @@
    while (result <= -2 && result >= -4) {
      unsigned index = (unsigned)(-result - 2);
-     if (++attempts[index] > LOADER_ALLOC_RETRIES ||
+-    if (++attempts[index] > LOADER_ALLOC_RETRIES ||
 -        loader_run_allocations(client, cave, &boot->page, pre, (int)index) ||
-+        loader_run_allocations(client, cave, boot, pre, (int)index) ||
-         phase2_prealloc_fired_validate(pre, type, flags))
+-        phase2_prealloc_fired_validate(pre, type, flags))
++    uint64_t detail = ((uint64_t)++attempts[index] << 32) | index;
++    LOADER_MARK("prealloc-retry", detail, pre->addresses[index]);
++    loader_preblob_flight("prealloc-retry", detail);
++    loader_preblob_flight("prealloc-retry-address", pre->addresses[index]);
++    if (attempts[index] > LOADER_ALLOC_RETRIES) {
++      LOADER_MARK("prealloc-retries-exhausted", detail, pre->addresses[index]);
++      loader_preblob_flight("prealloc-retries-exhausted", detail);
++      int discard_failed = loader_discard_preallocation(client, cave, boot, pre);
++      LOADER_MARK("prealloc-discard-result", detail, discard_failed);
++      loader_preblob_flight("prealloc-discard-result", discard_failed);
++      return -1;
++    }
++    if (loader_run_allocations(client, cave, boot, pre, (int)index) ||
++        phase2_prealloc_fired_validate(pre, type, flags))
        return -1;
      result = loader_journal_allocations(boot->pmap, pre);
-@@ -747,8 +798,8 @@
+@@ -747,8 +849,8 @@
    pre->state = PHASE2_PREALLOC_VERIFIED;
    pre->result_checksum = phase2_prealloc_result_checksum(pre);
    if (phase2_prealloc_validate(pre, type, flags) ||
