@@ -116,6 +116,9 @@ struct thread_struct {
 	 * cycles this task has spent switched out. */
 	u16 acct_key;
 	u64 acct_off_start, acct_off_total;
+#if defined(LKL_PF) && LKL_PF
+	u64 pf_seen_window;	/* +1 so zero means no recorded identity */
+#endif
 	u32 map_shortage_retries;	/* consecutive page faults of this task answered -EAGAIN (the host had no page for the native mapping): bounded, then SIGBUS */
 	/* Patch 0338: do_exit step being executed (1..20, see kernel/exit.c;
 	 * 0 = not exiting) and the three innermost return addresses of the

@@ -272,6 +272,67 @@ ram_ok(u64 addr, u64 len)
 
 /* ---- the flush pipeline -------------------------------------------------------------------------------------------------------------------------------- */
 
+#if LKL_PF
+/* Gate intervals follow the head of the merging flush FIFO. Independent
+ * bits may overlap (readback and a previous frame can both block launch). */
+static void
+sc_pf_gates(struct gpu_scanout *sc, u32 mask)
+{
+    u64 now = gpu_pf_stamp();
+    u64 job = sc->wait_head != NULL ? sc->wait_head->pf_id : 0;
+
+    if (sc->pf_gate_job != job) {
+        for (u32 i = 0; now && i < 5; ++i)
+            if (sc->pf_gates & (1u << i))
+                lkl_pf_rec(GPU_FRAME_GATE, gpu_pf_tid(), gpu_pf_start(sc->pf_gate_at[i], now),
+                           now, sc->pf_gate_job, 1u << i, sc->pf_gate_resource);
+        sc->pf_gates = 0;
+    }
+    for (u32 i = 0; i < 5; ++i) {
+        u32 bit = 1u << i;
+
+        if ((mask & bit) && !(sc->pf_gates & bit)) {
+            sc->pf_gate_at[i] = now;
+            if (now)
+                GPU_PF_REC(GPU_FRAME_GATE_BEGIN, now, job, bit, sc->bound);
+        } else if (now && !(mask & bit) && (sc->pf_gates & bit))
+            lkl_pf_rec(GPU_FRAME_GATE, gpu_pf_tid(), gpu_pf_start(sc->pf_gate_at[i], now),
+                       now, sc->pf_gate_job, bit, sc->pf_gate_resource);
+    }
+    sc->pf_gate_job = job;
+    sc->pf_gates = mask;
+    sc->pf_gate_resource = sc->bound;
+}
+
+static void
+sc_pf_launch(struct gpu_scanout *sc, u32 route, u32 seq)
+{
+    struct gpu_job *j = sc->wait_head;
+    u64 now = gpu_pf_stamp();
+    u64 id = j->pf_frame != 0 ? j->pf_frame : ++sc->pf_next_frame;
+
+    sc_pf_gates(sc, 0);
+    sc->pf_frame = id;
+    if (now)
+        GPU_PF_REC(GPU_FRAME_LAUNCH, now, id, gpu_pf_pair(sc->bound, route), seq);
+    for (; j != NULL; j = j->snext) {
+        j->pf_frame = id;
+        if (now)
+            GPU_PF_REC(GPU_FRAME_MEMBER, now, id, j->pf_id, j->hdr.fence_id);
+        gpu_pf_wait_begin(j, GPF_WAIT_FRAME_RESULT, id, now);
+    }
+}
+
+static void
+sc_pf_end(struct gpu_scanout *sc, u32 stage)
+{
+    if (!sc->pf_frame)
+        return;
+    GPU_PF_POINT(GPU_FRAME_STAGE, sc->pf_frame, stage, 0);
+    sc->pf_frame = 0;
+}
+#endif
+
 /* The guest kernel's flip (flush) fence is on the device-wide dma-fence context in older guests (no ring info): every later fenced answer of that context is held behind it (the driver signals every smaller fence of the
  * context).  With ring info (INFO_RING_IDX: the flush fence has its OWN context, docs/PS5_FENCE_TIMELINES.md) the flush is a timeline of its own: it is answered when its frame was shown and holds nothing. */
 static int
@@ -350,6 +411,8 @@ sc_defer_fenced(struct gpu_dev *g, struct gpu_job *j, u32 type, const void *payl
         j->plen = plen;
         if (plen != 0)
             dev_memcpy(j->payload, payload, plen);
+        GPU_PF_DO(if (sc->tl0_head != NULL && sc->tl0_head != j)
+            GPU_PF_WAIT(j, GPF_WAIT_TL0_ORDER, sc->tl0_head->pf_id));
         j->tl0_ready = 1;
         tl0_drain(g);
         return 1;
@@ -361,6 +424,7 @@ sc_defer_fenced(struct gpu_dev *g, struct gpu_job *j, u32 type, const void *payl
     if (plen != 0)
         dev_memcpy(j->payload, payload, plen);
     j->tl0_ready = 1;
+    GPU_PF_WAIT(j, GPF_WAIT_TL0_ORDER, sc->tl0_head->pf_id);
     tl0_append(sc, j);
     return 1;
 }
@@ -370,7 +434,10 @@ static void
 flush_complete(struct gpu_dev *g, struct gpu_job *j)
 {
     GPIPE_RESULT(j);
+    GPU_PF_RESULT(j, j->resp_type);
     if (j->tl0_ready == 0 && sc_flush_on_tl0(j)) {                     /* a fenced flush of the device-wide timeline sits in the timeline list */
+        GPU_PF_DO(if (g->sc.tl0_head != NULL && g->sc.tl0_head != j)
+            GPU_PF_WAIT(j, GPF_WAIT_TL0_ORDER, g->sc.tl0_head->pf_id));
         j->tl0_ready = 1;
         tl0_drain(g);
     } else {
@@ -399,6 +466,7 @@ sc_complete_all(struct gpu_dev *g)
 {
     struct gpu_scanout *sc = &g->sc;
 
+    GPU_PF_DO(sc_pf_gates(sc, 0); sc_pf_end(sc, GPF_FRAME_DROP));
     list_complete(g, &sc->infl_head, &sc->infl_tail);
     list_complete(g, &sc->rb_head, &sc->rb_tail);
     list_complete(g, &sc->wait_head, &sc->wait_tail);
@@ -531,10 +599,13 @@ sc_readback_main(void *arg)
 
             GTL(GTL_RB_BEGIN, 0);
             GPIPE_EV(GPE_RB_BEGIN);
+            GPU_PF_POINT(GPU_FRAME_STAGE, sc->pf_rb_frame, GPF_FRAME_RB_BEGIN,
+                         (u64)cmd->box.w * cmd->box.h * 4u);
             sc->rb_error = vt_virgl_xfer(g, &sc->rb_conn, cmd, sc->rb_res,
                                         sc->rb_pixels, cmd->box.w * cmd->box.h * 4u, 1);
             GTL(GTL_RB_END, 0);
             GPIPE_EV(GPE_RB_END);
+            GPU_PF_POINT(GPU_FRAME_STAGE, sc->pf_rb_frame, GPF_FRAME_RB_END, (u32)sc->rb_error);
             __atomic_store_n(&sc->rb_state, 2, __ATOMIC_RELEASE);
             __atomic_add_fetch(&g->kick, 1, __ATOMIC_SEQ_CST);
             lkl_host_wake(&g->kick);
@@ -607,20 +678,25 @@ sc_present(struct gpu_dev *g, int idx, const struct vgpu_rect *dmg,
     u32 i;
     lkl_u64 ft;
     int ftp;
+    GPU_PF_VAR(pf_frame, sc->pf_frame);
 
     GST_ADD(g, sc_copy_bytes, 4ull * copy->w * copy->h);
     __atomic_store_n(&gpu_st.sc_last_copy, (u64)(copy->x & 0xffff) | (u64)(copy->y & 0xffff) << 16 |
                      (u64)(copy->w & 0xffff) << 32 | (u64)(copy->h & 0xffff) << 48, __ATOMIC_RELAXED);
     GTL(GTL_COPY_DONE, 0);
     GPIPE_EV(GPE_COPY_DONE);
+    GPU_PF_POINT(GPU_FRAME_STAGE, pf_frame, GPF_FRAME_COPY_DONE, 4ull * copy->w * copy->h);
     GTL(GTL_PR0, 0);
     GPIPE_EV(GPE_PR0);
+    GPU_PF_POINT(GPU_FRAME_STAGE, pf_frame, GPF_FRAME_PRESENT_BEGIN, 0);
     ft = lkl_ft_tsc();
     ftp = sc->pres->present(sc, (u32)idx, copy);
     GTL(GTL_PR1, 0);
+    GPU_PF_POINT(GPU_FRAME_STAGE, pf_frame, GPF_FRAME_PRESENT_RETURN, (u32)ftp);
     LKL_FT_END("gpu.present", ft); /* Wayland commit, whether sync or async readback */
     if (ftp != 0) {
         GPU_IO_ERR(g);
+        GPU_PF_DO(sc_pf_end(sc, GPF_FRAME_DROP));
         GPIPE_NOTE(GPN_DROPPED);
         sc->owed_full[idx] = 1;
         if (readback)
@@ -673,6 +749,7 @@ sc_readback_done(struct gpu_dev *g)
         return;
     GTL(GTL_PICK, 0);
     GPIPE_EV(GPE_PICK);
+    GPU_PF_POINT(GPU_FRAME_STAGE, sc->pf_rb_frame, GPF_FRAME_PICKUP, 0);
     e = sc->rb_error;
     if (e == 0 && sc->rb_keep && !sc->rb_close_after && vt_res_unref(g, &sc->rb_conn, sc->rb_res) == 0) {
         /* the connection and its context stay; only the resource reference ends, in order on this connection (the next frame's ATTACH_GLOBAL follows it) */
@@ -694,6 +771,7 @@ sc_readback_done(struct gpu_dev *g)
     if (valid && e == 0 && g->virgl_anchor.fd >= 0 &&
         sc->rb_gen == g->virgl_anchor_gen) {
         dst = sc->pres->buf(sc, (u32)sc->rb_idx);
+        GPU_PF_POINT(GPU_FRAME_STAGE, sc->pf_rb_frame, GPF_FRAME_COPY_BEGIN, 0);
         for (row = 0; row < sc->rb_copy.h; row++)
             sc_copy_pixel_row(dst + ((u64)(sc->rb_copy.y + row) * sc->w + sc->rb_copy.x) * 4,
                               sc->rb_pixels + (u64)(sc->rb_flip ? sc->rb_copy.h - 1 - row : row) * sc->rb_copy.w * 4,
@@ -701,6 +779,7 @@ sc_readback_done(struct gpu_dev *g)
         sc_present(g, sc->rb_idx, &sc->rb_damage, &sc->rb_copy, 1);
     } else if (valid) {
         GPU_IO_ERR(g);
+        GPU_PF_POINT(GPU_FRAME_STAGE, sc->pf_rb_frame, GPF_FRAME_RB_FAIL, (u32)e);
         if (r->kind == GRK_2D && r->nents != 0) {
             struct bk_cur cur;
             u8 *line;
@@ -720,6 +799,8 @@ sc_readback_done(struct gpu_dev *g)
             if (valid) {
                 dst = sc->pres->buf(sc, (u32)sc->rb_idx);
                 bk_init(&cur, r);
+                GPU_PF_POINT(GPU_FRAME_ROUTE, sc->pf_rb_frame, gpu_pf_pair(sc->bound, GPR_COPY2D), 0);
+                GPU_PF_POINT(GPU_FRAME_STAGE, sc->pf_rb_frame, GPF_FRAME_COPY_BEGIN, 0);
                 for (row = 0; row < sc->rb_copy.h; row++) {
                     u64 off = ((u64)(sc->r.y + sc->rb_copy.y + row) * r->w +
                                sc->r.x + sc->rb_copy.x) * 4;
@@ -738,6 +819,7 @@ sc_readback_done(struct gpu_dev *g)
         } else
             valid = 0;
         if (!valid) {
+            GPU_PF_DO(sc_pf_end(sc, GPF_FRAME_DROP));
             struct gpu_job *j;
 
             for (j = sc->rb_head; j != NULL; j = j->snext)
@@ -746,6 +828,7 @@ sc_readback_done(struct gpu_dev *g)
         }
     }
     if (sc->rb_head != NULL) {                     /* cancellation without sc_complete_all must not strand a timeline */
+        GPU_PF_DO(sc_pf_end(sc, GPF_FRAME_DROP));
         struct gpu_job *j;
 
         for (j = sc->rb_head; j != NULL; j = j->snext)
@@ -947,6 +1030,7 @@ sc_zc_fail(struct gpu_dev *g)
     struct gpu_job *j;
 
     GPU_IO_ERR(g);
+    GPU_PF_DO(sc_pf_gates(sc, 0); sc_pf_end(sc, GPF_FRAME_DROP));
     GPIPE_NOTE(GPN_DROPPED);
     for (j = sc->wait_head; j != NULL; j = j->snext)
         j->resp_type = VGPU_RESP_ERR_UNSPEC;
@@ -973,12 +1057,19 @@ sc_zc_pump(struct gpu_dev *g, struct gpu_res *r, int src_ok)
     if (sc->img_seq == 0)
         sc->img_seq++;
     GTL(GTL_START, 0);                                 /* the writers' fences retired: this flush batch is the frame in the pipeline (wait = first arrival -> here) */
+    GPU_PF_DO(sc_pf_launch(sc, r->kind == GRK_2D ? GPR_ZCDUMB : GPR_ZC3D, sc->img_seq));
+    GPU_PF_VAR(pf_frame, sc->pf_frame);
     GPIPE_LAUNCH(g, r->kind == GRK_2D ? GPR_ZCDUMB : GPR_ZC3D, sc->img_seq);
     GTL(GTL_PR0, 0);
     GPIPE_EV(GPE_PR0);
+    GPU_PF_POINT(GPU_FRAME_STAGE, pf_frame, GPF_FRAME_PRESENT_BEGIN, 0);
     e = sc->pres->img_ready(sc, sc->img_handle, sc->img_seq, &dmg);
+    GPU_PF_POINT(GPU_FRAME_STAGE, pf_frame, GPF_FRAME_PRESENT_RETURN, (u32)e);
     if (e == GB_EAGAIN) {                              /* this IMAGE still has a present the compositor has not answered: the flushes stay queued, gpu_sc_img_idle() presents them */
         GPIPE_BLOCK(GPB_IMG);
+        GPU_PF_DO(sc_pf_gates(sc, GPB_IMG));
+        GPU_PF_DO(for (struct gpu_job *j = sc->wait_head; j != NULL; j = j->snext)
+            GPU_PF_WAIT(j, GPF_WAIT_FRAME_QUEUE, sc->bound));
         sc->img_seq--;
         return;
     }
@@ -1005,6 +1096,7 @@ gpu_sc_img_done(struct gpu_dev *g, u64 handle, u32 seq)
     if (!sc->zc || handle != sc->img_handle || seq != sc->img_seq || sc->infl_idx < 0)
         return;                                         /* a stale answer (rebound / replaced image) */
     GTL(GTL_FRAME_DONE, 0);
+    GPU_PF_DO(sc_pf_end(sc, GPF_FRAME_CALLBACK));
     GPIPE_DONE(g);
     sc->infl_idx = -1;
     list_complete(g, &sc->infl_head, &sc->infl_tail);
@@ -1067,12 +1159,15 @@ sc_pump(struct gpu_dev *g)
         if (sc->wait_head != NULL && sc->connected) {
             GTL(GTL_BLOCK, (__atomic_load_n(&sc->rb_state, __ATOMIC_ACQUIRE) != 0 ? 1 : 0) | (sc->infl_idx >= 0 ? 2 : 0));
             GPIPE_BLOCK((__atomic_load_n(&sc->rb_state, __ATOMIC_ACQUIRE) != 0 ? GPB_RB : 0) | (sc->infl_idx >= 0 ? GPB_INFL : 0));
+            GPU_PF_DO(sc_pf_gates(sc, (__atomic_load_n(&sc->rb_state, __ATOMIC_ACQUIRE) != 0 ? GPB_RB : 0) |
+                                      (sc->infl_idx >= 0 ? GPB_INFL : 0)));
         }
         return;
     }
     if (sc_wait_writers(g)) {
         GTL(GTL_BLOCK, 4);
         GPIPE_BLOCK(GPB_WRIT);
+        GPU_PF_DO(sc_pf_gates(sc, sc->wait_head != NULL ? GPB_WRIT : 0));
         return;                                     /* doorbell retirement re-enters the pump */
     }
     for (i = 0; i < GPU_SC_NBUF; i++)
@@ -1083,6 +1178,7 @@ sc_pump(struct gpu_dev *g)
     if (idx < 0) {
         GTL(GTL_BLOCK, 8);
         GPIPE_BLOCK(GPB_NOBUF);
+        GPU_PF_DO(sc_pf_gates(sc, GPB_NOBUF));
         return;                                     /* every buffer is on screen or committed: backpressure, the release event pumps again */
     }
     r = sc->src_blob ? NULL : sc_res(g, sc->bound);
@@ -1115,6 +1211,7 @@ sc_pump(struct gpu_dev *g)
     if (!src_ok || !rect_inside(&copy, sc->w, sc->h)) {
         /* the resource vanished or lost its backing since the flush was queued: nothing can be shown */
         GPU_IO_ERR(g);
+        GPU_PF_DO(sc_pf_gates(sc, 0); sc_pf_end(sc, GPF_FRAME_DROP));
         list_complete(g, &sc->wait_head, &sc->wait_tail);
         dev_memset(&sc->wait_dmg, 0, sizeof(sc->wait_dmg));
         return;
@@ -1124,6 +1221,8 @@ sc_pump(struct gpu_dev *g)
     dst = sc->pres->buf(sc, (u32)idx);
     if (sc->src_blob) {
         GPIPE_LAUNCH(g, GPR_BLOB, 0);
+        GPU_PF_DO(sc_pf_launch(sc, GPR_BLOB, 0));
+        GPU_PF_POINT(GPU_FRAME_STAGE, sc->pf_frame, GPF_FRAME_COPY_BEGIN, 0);
         for (row = 0; row < copy.h; row++) {
             u64 off = (u64)sc->blob_off + (u64)(sc->r.y + copy.y + row) * sc->blob_stride + 4ull * (sc->r.x + copy.x);
 
@@ -1139,6 +1238,7 @@ sc_pump(struct gpu_dev *g)
             int readback_error;
 
             GPIPE_LAUNCH(g, GPR_RB3D, 0);
+            GPU_PF_DO(sc_pf_launch(sc, GPR_RB3D, 0));
             if (flip)
                 box.y = r->h - box.y - box.h;
             if (sc->rb_capacity < n) {
@@ -1146,6 +1246,7 @@ sc_pump(struct gpu_dev *g)
 
                 if (tmp == NULL) {
                     GPU_IO_ERR(g);
+                    GPU_PF_DO(sc_pf_end(sc, GPF_FRAME_DROP));
                     list_complete(g, &sc->wait_head, &sc->wait_tail);
                     dev_memset(&sc->wait_dmg, 0, sizeof(sc->wait_dmg));
                     return;
@@ -1182,6 +1283,7 @@ sc_pump(struct gpu_dev *g)
                 dev_memset(&sc->wait_dmg, 0, sizeof(sc->wait_dmg));
                 sc->wait_writers = 0;
                 sc->guest_fallback = 0;
+                GPU_PF_DO(sc->pf_rb_frame = sc->pf_frame);
                 __atomic_store_n(&sc->rb_state, 1, __ATOMIC_RELEASE);
                 __atomic_add_fetch(&sc->rb_kick, 1, __ATOMIC_SEQ_CST);
                 lkl_host_wake(&sc->rb_kick);
@@ -1189,9 +1291,11 @@ sc_pump(struct gpu_dev *g)
             }
             GPU_IO_ERR(g);
             GPIPE_NOTE(GPN_RB_FAIL);
+            GPU_PF_POINT(GPU_FRAME_STAGE, sc->pf_frame, GPF_FRAME_RB_FAIL, (u32)readback_error);
             if (r->kind == GRK_3D || r->nents == 0) {
                 struct gpu_job *j;
 
+                GPU_PF_DO(sc_pf_end(sc, GPF_FRAME_DROP));
                 for (j = sc->wait_head; j != NULL; j = j->snext)
                     j->resp_type = VGPU_RESP_ERR_UNSPEC;
                 list_complete(g, &sc->wait_head, &sc->wait_tail);
@@ -1205,12 +1309,14 @@ sc_pump(struct gpu_dev *g)
                        r->fmt != VGPU_FMT_B8G8R8X8_UNORM;
 
             GPIPE_LAUNCH(g, GPR_COPY2D, 0);
+            GPU_PF_DO(sc_pf_launch(sc, GPR_COPY2D, 0));
             if (swap && sc->virgl_tmp_bytes < copy.w * 4u) {
                 u8 *tmp = dev_alloc(copy.w * 4u);
 
                 if (tmp == NULL) {
                     GPU_IO_ERR(g);
                     list_complete(g, &sc->wait_head, &sc->wait_tail);
+                    GPU_PF_DO(sc_pf_end(sc, GPF_FRAME_DROP));
                     dev_memset(&sc->wait_dmg, 0, sizeof(sc->wait_dmg));
                     return;
                 }
@@ -1220,6 +1326,7 @@ sc_pump(struct gpu_dev *g)
             }
             res_stride = 4ull * r->w;
             bk_init(&cur, r);
+            GPU_PF_POINT(GPU_FRAME_STAGE, sc->pf_frame, GPF_FRAME_COPY_BEGIN, 0);
             for (row = 0; row < copy.h; row++) {
                 u64 off = (u64)(sc->r.y + copy.y + row) * res_stride + 4ull * (sc->r.x + copy.x);
                 u8 *line = dst + ((u64)(copy.y + row) * sc->w + copy.x) * 4;
@@ -1255,6 +1362,7 @@ gpu_sc_frame_done(struct gpu_dev *g)
     if (sc->infl_idx < 0)
         return;
     GTL(GTL_FRAME_DONE, 0);
+    GPU_PF_DO(sc_pf_end(sc, GPF_FRAME_CALLBACK));
     GPIPE_DONE(g);
     sc->shown = sc->infl_idx;
     sc->infl_idx = -1;
@@ -1314,6 +1422,7 @@ static void
 reply(struct gpu_dev *g, struct gpu_job *j, u32 type)
 {
     GPIPE_RESULT(j);
+    GPU_PF_RESULT(j, type);
     if ((j->hdr.flags & VGPU_FLAG_FENCE) && !(j->hdr.flags & VGPU_FLAG_INFO_RING_IDX) && sc_defer_fenced(g, j, type, NULL, 0))
         return;
     job_resp(g, j, type, NULL, 0);
@@ -1749,6 +1858,7 @@ do_flush(struct gpu_dev *g, struct gpu_job *j)
         reply(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
         return;
     }
+    GPU_PF_POINT(GPU_FRAME_ARRIVE, j->pf_id, c.resource_id, 0);
     r = sc_res(g, c.resource_id);
     if (r == NULL) {
         r = gpu_res_find(g, c.resource_id);
@@ -1811,6 +1921,7 @@ do_flush(struct gpu_dev *g, struct gpu_job *j)
     }
     GTL(GTL_ARRIVE, (sc->infl_idx >= 0 ? 1 : 0) | (__atomic_load_n(&sc->rb_state, __ATOMIC_ACQUIRE) != 0 ? 2 : 0) | (sc->wait_head != NULL ? 4 : 0));
     GPIPE_FLUSH_PARK(g, j);
+    GPU_PF_WAIT(j, GPF_WAIT_FRAME_QUEUE, r->id);
     j->snext = NULL;
     if (sc->wait_tail != NULL)
         sc->wait_tail->snext = j;
@@ -1839,6 +1950,7 @@ do_flush(struct gpu_dev *g, struct gpu_job *j)
                 seq = writer->vs.sync_value;                 /* the writer's last stream is still in flight (its status is pending): its fence joins the ring only when the status is answered, but the frame it draws is already owed */
             if (seq == 0)
                 continue;
+            GPU_PF_POINT(GPU_FRAME_WRITER, j->pf_id, writer->id, seq);
             sc->wait_writer_seq[slot] = seq;
             sc->wait_writer_gen[slot] = writer->gen;
             sc->wait_writers = 1;

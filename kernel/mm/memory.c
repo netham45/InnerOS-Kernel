@@ -98,6 +98,15 @@
 #include "internal.h"
 #include "swap.h"
 
+#if defined(LKL_PF) && LKL_PF
+#include <asm/lkl_pf.h>
+enum {
+#define PF_KIND(name, value, fields) name = value,
+#include <lkl_pf_kinds_mem.h>
+#undef PF_KIND
+};
+#endif
+
 #if defined(LAST_CPUPID_NOT_IN_PAGE_FLAGS) && !defined(CONFIG_COMPILE_TEST)
 #warning Unfortunate NUMA and NUMA Balancing config, growing page-frame for last_cpupid.
 #endif
@@ -4289,6 +4298,9 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 	unsigned long page_idx;
 	unsigned long address;
 	pte_t *ptep;
+#if defined(LKL_PF) && LKL_PF
+	u64 pf_start = 0, pf_wait, pf_entry = 0;
+#endif
 
 	if (!pte_unmap_same(vmf))
 		goto out;
@@ -4343,6 +4355,13 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 	si = get_swap_device(entry);
 	if (unlikely(!si))
 		goto out;
+#if defined(LKL_PF) && LKL_PF
+	pf_start = lkl_pf_now_ns();
+	if (lkl_pf_on(pf_start))
+		pf_entry = entry.val;
+	else
+		pf_start = 0;
+#endif
 
 	folio = swap_cache_get_folio(entry, vma, vmf->address);
 	if (folio)
@@ -4427,7 +4446,15 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 		goto out_release;
 	}
 
+#if defined(LKL_PF) && LKL_PF
+	pf_wait = pf_start ? lkl_pf_now_ns() : 0;
+#endif
 	ret |= folio_lock_or_retry(folio, vmf);
+#if defined(LKL_PF) && LKL_PF
+	if (pf_wait)
+		lkl_pf_rec(MEM_SWAP_WAIT, lkl_pf_gtid(), pf_wait, lkl_pf_now_ns(),
+			   vmf->address, pf_entry, 0);
+#endif
 	if (ret & VM_FAULT_RETRY)
 		goto out_release;
 
@@ -4690,6 +4717,11 @@ out:
 	}
 	if (si)
 		put_swap_device(si);
+#if defined(LKL_PF) && LKL_PF
+	if (pf_start)
+		lkl_pf_rec(MEM_SWAP_FAULT, lkl_pf_gtid(), pf_start, lkl_pf_now_ns(),
+			   vmf->address, pf_entry, ret);
+#endif
 	return ret;
 out_nomap:
 	if (vmf->pte)
@@ -4709,6 +4741,11 @@ out_release:
 	}
 	if (si)
 		put_swap_device(si);
+#if defined(LKL_PF) && LKL_PF
+	if (pf_start)
+		lkl_pf_rec(MEM_SWAP_FAULT, lkl_pf_gtid(), pf_start, lkl_pf_now_ns(),
+			   vmf->address, pf_entry, ret);
+#endif
 	return ret;
 }
 

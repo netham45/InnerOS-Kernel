@@ -4,6 +4,37 @@
  * not compiled on its own.
  */
 
+#if defined(LKL_PF) && LKL_PF
+#include <asm/lkl_pf.h>
+enum {
+#define PF_KIND(name, value, desc) name = value,
+#include <lkl_pf_kinds_sys.h>
+#undef PF_KIND
+};
+
+static void pf_token_kthread_slice(struct task_struct *task, int cpu,
+				   unsigned int key, u64 from, u64 to)
+{
+	u64 end = lkl_pf_tsc_ns(to), start, group;
+	struct work_struct *work = NULL;
+
+	if (!lkl_pf_on(end))
+		return;
+	start = lkl_pf_tsc_ns(from);
+	if (!start || start > end)
+		return;
+	group = key;
+	if (task->flags & PF_WQ_WORKER) {
+		group |= 1ULL << 32;
+		if (task == current)
+			work = current_work();
+	}
+	/* A callback may already have freed its work item. Use only its ID. */
+	lkl_pf_rec(TOKEN_SLICE, task->pid, start, end, cpu, group,
+		   (unsigned long)work);
+}
+#endif
+
 /* waiters 0,1,2,3-4,5-8,9-16,17-32,33+ */
 static unsigned int lkl_cpu_acct_wait_bucket(unsigned int waiters)
 {
@@ -230,6 +261,10 @@ static void lkl_cpu_acct_seg_close_key(struct lkl_cpu *cpu,
 	if (acct->seg_start && now > acct->seg_start) {
 		u64 delta = now - acct->seg_start;
 
+#if defined(LKL_PF) && LKL_PF
+		if (task->flags & PF_KTHREAD)
+			pf_token_kthread_slice(task, cpu->id, key, acct->seg_start, now);
+#endif
 		lkl_cpu_acct_slice_close(acct, key, now, acct->seg_start);
 
 		acct->runs.run_tsc[key] += delta;
@@ -1068,6 +1103,10 @@ static void lkl_cpu_acct_seg_close_key(struct task_struct *task,
 	if (cpu_acct_seg_start && now > cpu_acct_seg_start) {
 		u64 delta = now - cpu_acct_seg_start;
 
+#if defined(LKL_PF) && LKL_PF
+		if (task->flags & PF_KTHREAD)
+			pf_token_kthread_slice(task, 0, key, cpu_acct_seg_start, now);
+#endif
 		lkl_cpu_acct_slice_close(key, now, cpu_acct_seg_start);
 
 		cpu_acct_runs.run_tsc[key] += delta;

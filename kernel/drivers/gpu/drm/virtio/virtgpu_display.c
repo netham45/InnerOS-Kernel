@@ -37,6 +37,11 @@
 #include <linux/moduleparam.h>
 
 #include "virtgpu_drv.h"
+#include "virtgpu_pf.h"
+
+#if defined(LKL_PF) && LKL_PF
+#include <linux/hash.h>
+#endif
 
 #define XRES_MIN    32
 #define YRES_MIN    32
@@ -119,10 +124,35 @@ static const struct drm_crtc_funcs virtio_gpu_crtc_funcs = {
 	.get_vblank_timestamp   = virtio_gpu_get_vblank_timestamp,
 };
 
+#if defined(LKL_PF) && LKL_PF
+static u32 pf_fb_resource(const struct drm_framebuffer *fb)
+{
+	return fb ? gem_to_virtio_gpu_obj(fb->obj[0])->hw_res_handle : 0;
+}
+
+static int virtio_gpu_pf_dirtyfb(struct drm_framebuffer *fb,
+				 struct drm_file *file, unsigned int flags,
+				 unsigned int color, struct drm_clip_rect *clips,
+				 unsigned int num_clips)
+{
+	u64 start = pf_drm_start();
+	int ret = drm_atomic_helper_dirtyfb(fb, file, flags, color, clips, num_clips);
+
+	if (start)
+		pf_drm_end(LKL_PF_DRM_FB_DIRTY, start, pf_fb_resource(fb),
+			   fb->base.id, num_clips);
+	return ret;
+}
+#endif
+
 static const struct drm_framebuffer_funcs virtio_gpu_fb_funcs = {
 	.create_handle = drm_gem_fb_create_handle,
 	.destroy = drm_gem_fb_destroy,
+#if defined(LKL_PF) && LKL_PF
+	.dirty = virtio_gpu_pf_dirtyfb,
+#else
 	.dirty = drm_atomic_helper_dirtyfb,
+#endif
 };
 
 static int
@@ -459,6 +489,9 @@ virtio_gpu_user_framebuffer_create(struct drm_device *dev,
 static void virtio_gpu_commit_tail(struct drm_atomic_state *state)
 {
 	struct drm_device *dev = state->dev;
+#if defined(LKL_PF) && LKL_PF
+	u64 start = pf_drm_start();
+#endif
 
 	drm_atomic_helper_commit_modeset_disables(dev, state);
 	drm_atomic_helper_commit_planes(dev, state, 0);
@@ -467,7 +500,40 @@ static void virtio_gpu_commit_tail(struct drm_atomic_state *state)
 	drm_atomic_helper_commit_hw_done(state);
 	drm_atomic_helper_wait_for_flip_done(dev, state);
 	drm_atomic_helper_cleanup_planes(dev, state);
+#if defined(LKL_PF) && LKL_PF
+	if (start)
+		pf_drm_end(LKL_PF_DRM_ATOMIC_TAIL, start, hash_ptr(state, 32), 0, 0);
+#endif
 }
+
+#if defined(LKL_PF) && LKL_PF
+static int virtio_gpu_pf_commit(struct drm_device *dev, struct drm_atomic_state *state,
+				bool nonblock)
+{
+	u64 start = pf_drm_start();
+	u32 cookie = 0;
+	int ret;
+
+	if (start) {
+		struct drm_plane_state *old, *new;
+		struct drm_plane *plane;
+		u32 tid = lkl_pf_gtid();
+		int i;
+
+		cookie = hash_ptr(state, 32);
+		for_each_oldnew_plane_in_state(state, plane, old, new, i)
+			lkl_pf_rec(LKL_PF_DRM_ATOMIC_PLANE, tid, start, start,
+				   cookie, plane->base.id,
+				   ((u64)pf_fb_resource(old->fb) << 32) |
+				   pf_fb_resource(new->fb));
+	}
+
+	ret = drm_atomic_helper_commit(dev, state, nonblock);
+	if (start)
+		pf_drm_end(LKL_PF_DRM_ATOMIC, start, cookie, nonblock, ret);
+	return ret;
+}
+#endif
 
 static const struct drm_mode_config_helper_funcs virtio_gpu_mode_config_helpers = {
 	.atomic_commit_tail = virtio_gpu_commit_tail,
@@ -476,7 +542,11 @@ static const struct drm_mode_config_helper_funcs virtio_gpu_mode_config_helpers 
 static const struct drm_mode_config_funcs virtio_gpu_mode_funcs = {
 	.fb_create = virtio_gpu_user_framebuffer_create,
 	.atomic_check = drm_atomic_helper_check,
+#if defined(LKL_PF) && LKL_PF
+	.atomic_commit = virtio_gpu_pf_commit,
+#else
 	.atomic_commit = drm_atomic_helper_commit,
+#endif
 };
 
 int virtio_gpu_modeset_init(struct virtio_gpu_device *vgdev)

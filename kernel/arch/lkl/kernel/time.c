@@ -14,6 +14,90 @@
 #include <asm/cpu_acct.h>
 #include <asm/vdso.h>
 #include <asm/cpu.h>
+#if defined(LKL_PF) && LKL_PF
+#include <linux/sched.h>
+#include <asm/lkl_pf.h>
+
+u32 lkl_pf_gtid(void)
+{
+	return current->pid;
+}
+
+enum {
+#define PF_KIND(name, value, fields) PF_ID_##name = value,
+#include <lkl_pf_kinds_infra.h>
+#undef PF_KIND
+};
+
+/* A host-only guest helper may record with no guest current. The native
+ * current accessors intentionally assert that callers already have one. */
+static struct task_struct *pf_bound_task(void)
+{
+	struct thread_info *ti;
+	lkl_thread_t td = lkl_ops->thread_self();
+
+#if defined(CONFIG_LKL_SMP) && defined(CONFIG_LKL_HOST_FREEBSD_KERNEL)
+	struct lkl_td_rec *r;
+
+	if (!td)
+		return NULL;
+	r = READ_ONCE(*(struct lkl_td_rec **)(td + lkl_smp_ops.td_emuldata_off));
+	ti = r ? READ_ONCE(r->ti) : NULL;
+#else
+#ifndef CONFIG_LKL_SMP
+	/* UP current is global, not pinned by reading the pointer. */
+	if (!lkl_cpu_held_by_self())
+		return NULL;
+#endif
+	ti = current_thread_info();
+	if (ti && READ_ONCE(ti->tid) != td)
+		return NULL;
+#endif
+	return ti ? READ_ONCE(ti->task) : NULL;
+}
+
+static void pf_note_current(u32 tid, u64 t0, u64 t1)
+{
+	struct task_struct *task = pf_bound_task();
+	u64 stamp = t0, w = lkl_pf_window(t0);
+	u64 name0 = 0, name1 = 0;
+
+	if (!task || task->pid != tid)
+		return;
+	if (!t0 || t0 - w * PF_PERIOD_NS >= PF_WINDOW_NS ||
+	    (t1 > t0 && lkl_pf_window(t1) != w && lkl_pf_on(t1))) {
+		stamp = t1;
+		w = lkl_pf_window(t1);
+	}
+	if (READ_ONCE(task->thread.pf_seen_window) == w + 1 || !lkl_pf_on(stamp))
+		return;
+	WRITE_ONCE(task->thread.pf_seen_window, w + 1);
+	for (unsigned int i = 0; i < 8; ++i) {
+		name0 |= (u64)(u8)READ_ONCE(task->comm[i]) << (8 * i);
+		name1 |= (u64)(u8)READ_ONCE(task->comm[i + 8]) << (8 * i);
+	}
+	lkl_ops->pf_rec(PF_ID_THR, tid, stamp, stamp,
+			(u32)task->tgid | ((u64)lkl_pf_btid() << 32), name0, name1);
+}
+
+void lkl_pf_guest_rec(u32 kind, u32 tid, u64 t0, u64 t1, u64 a, u64 b, u64 c)
+{
+	if (!lkl_ops || !lkl_ops->pf_rec)
+		return;
+	if (tid)
+		pf_note_current(tid, t0, t1);
+	lkl_ops->pf_rec(kind, tid, t0, t1, a, b, c);
+}
+
+/* As with lkl_guest_clock_origin_ns(), the caller has no guest CPU lease.
+ * The timekeeper readers must not look at current or change IRQ state. */
+void lkl_pf_guest_clocks(u64 out[2]);
+void lkl_pf_guest_clocks(u64 out[2])
+{
+	out[0] = ktime_get_ns();
+	out[1] = ktime_get_real_ns();
+}
+#endif
 
 static unsigned long long boot_time;
 

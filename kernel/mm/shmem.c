@@ -92,6 +92,15 @@ static struct vfsmount *shm_mnt __ro_after_init;
 
 #include "internal.h"
 
+#if defined(LKL_PF) && LKL_PF
+#include <asm/lkl_pf.h>
+enum {
+#define PF_KIND(name, value, fields) name = value,
+#include <lkl_pf_kinds_mem.h>
+#undef PF_KIND
+};
+#endif
+
 #define BLOCKS_PER_PAGE  (PAGE_SIZE/512)
 #define VM_ACCT(size)    (PAGE_ALIGN(size) >> PAGE_SHIFT)
 
@@ -2145,6 +2154,10 @@ static int shmem_swapin_folio(struct inode *inode, pgoff_t index,
 	struct folio *folio = NULL;
 	swp_entry_t swap;
 	int error, nr_pages;
+#if defined(LKL_PF) && LKL_PF
+	u64 pf_start, pf_wait;
+	unsigned long pf_addr = 0;
+#endif
 
 	VM_BUG_ON(!*foliop || !xa_is_value(*foliop));
 	swap = radix_to_swp_entry(*foliop);
@@ -2160,6 +2173,15 @@ static int shmem_swapin_folio(struct inode *inode, pgoff_t index,
 		else
 			return -EINVAL;
 	}
+#if defined(LKL_PF) && LKL_PF
+	pf_start = lkl_pf_now_ns();
+	if (!lkl_pf_on(pf_start)) {
+		pf_start = 0;
+	} else if (vma && index >= vma->vm_pgoff &&
+		   index - vma->vm_pgoff < vma_pages(vma)) {
+		pf_addr = vma->vm_start + ((index - vma->vm_pgoff) << PAGE_SHIFT);
+	}
+#endif
 
 	/* Look it up and read it in.. */
 	folio = swap_cache_get_folio(swap, NULL, 0);
@@ -2204,7 +2226,15 @@ static int shmem_swapin_folio(struct inode *inode, pgoff_t index,
 	}
 
 	/* We have to do this with folio locked to prevent races */
+#if defined(LKL_PF) && LKL_PF
+	pf_wait = pf_start ? lkl_pf_now_ns() : 0;
+#endif
 	folio_lock(folio);
+#if defined(LKL_PF) && LKL_PF
+	if (pf_wait)
+		lkl_pf_rec(MEM_SWAP_WAIT, lkl_pf_gtid(), pf_wait, lkl_pf_now_ns(),
+			   pf_addr, swap.val, 1);
+#endif
 	if (!folio_test_swapcache(folio) ||
 	    folio->swap.val != swap.val ||
 	    !shmem_confirm_swap(mapping, index, swap)) {
@@ -2215,7 +2245,15 @@ static int shmem_swapin_folio(struct inode *inode, pgoff_t index,
 		error = -EIO;
 		goto failed;
 	}
+#if defined(LKL_PF) && LKL_PF
+	pf_wait = pf_start ? lkl_pf_now_ns() : 0;
+#endif
 	folio_wait_writeback(folio);
+#if defined(LKL_PF) && LKL_PF
+	if (pf_wait)
+		lkl_pf_rec(MEM_SWAP_WAIT, lkl_pf_gtid(), pf_wait, lkl_pf_now_ns(),
+			   pf_addr, swap.val, 2);
+#endif
 	nr_pages = folio_nr_pages(folio);
 
 	/*
@@ -2247,6 +2285,11 @@ static int shmem_swapin_folio(struct inode *inode, pgoff_t index,
 	put_swap_device(si);
 
 	*foliop = folio;
+#if defined(LKL_PF) && LKL_PF
+	if (pf_start)
+		lkl_pf_rec(MEM_SHMEM_SWAP_FAULT, lkl_pf_gtid(), pf_start,
+			   lkl_pf_now_ns(), pf_addr, swap.val, 0);
+#endif
 	return 0;
 failed:
 	if (!shmem_confirm_swap(mapping, index, swap))
@@ -2260,6 +2303,11 @@ unlock:
 	}
 	put_swap_device(si);
 
+#if defined(LKL_PF) && LKL_PF
+	if (pf_start)
+		lkl_pf_rec(MEM_SHMEM_SWAP_FAULT, lkl_pf_gtid(), pf_start,
+			   lkl_pf_now_ns(), pf_addr, swap.val, (u64)(s64)error);
+#endif
 	return error;
 }
 

@@ -21,6 +21,12 @@
 #endif
 #include "lkl_ft.h"
 #include "lkl_mw.h"
+#ifndef LKL_PF
+#define LKL_PF 0
+#endif
+#if LKL_PF
+#include "dev_gpu.h"
+#endif
 
 int  lkl_get_free_irq(const char *user);
 void lkl_put_irq(int irq, const char *user);
@@ -113,6 +119,9 @@ struct dev_vreq_item {
     u16 idx;
     u16 head;
     u16 first;
+#if LKL_PF
+    u64 pf_job, pf_metadata_window;
+#endif
     struct vring_desc *chain;
     struct vring_desc *tail;
 };
@@ -123,6 +132,38 @@ struct dev_vreq_item {
 static struct dev_vdev *dev_list;
 static u32 nboot_devs;
 
+#if LKL_PF
+/* One GPU PCI function; the existing IRQ latch lock serializes its epoch. */
+static u64 pf_gpu_irq_start;
+static u64 pf_next_gpu_job;
+
+static u64
+pf_vq_key(const struct dev_vreq_item *item)
+{
+    return gpu_pf_pair((u32)(item->q - item->dev->queue), (u32)item->idx << 16 | item->head);
+}
+
+u64
+dev_virtio_pf_job(const struct dev_vreq *req, u64 *vq_key, u64 *metadata_window)
+{
+    const struct dev_vreq_item *item = DEV_CONTAINER_OF(req, const struct dev_vreq_item, req);
+
+    *vq_key = pf_vq_key(item);
+    if (metadata_window != NULL)
+        *metadata_window = item->pf_metadata_window;
+    return item->pf_job;
+}
+
+static void
+pf_irq_ack(struct dev_vdev *dev, u32 old, u32 bits)
+{
+    if (dev->device_id == DEV_VIRTIO_ID_GPU) {
+        u64 start = __atomic_exchange_n(&pf_gpu_irq_start, 0, __ATOMIC_RELAXED);
+
+        GPU_PF_SPAN(GPU_IRQ_ACK, start, (u32)__atomic_load_n(&dev->irq, __ATOMIC_RELAXED), old, bits);
+    }
+}
+#endif
 #define VIRTIO_PANIC() dev_ops->panic()
 
 /* ---- ring helpers ----------------------------------------------------------- */
@@ -171,6 +212,17 @@ deliver_irq_bits(struct dev_vdev *dev, u32 bits)
 #ifdef LKL_SMP
     dev_ops->mutex_lock(dev->irq_lock);
 #endif
+#if LKL_PF
+    if (dev->device_id == DEV_VIRTIO_ID_GPU) {
+        u64 t = gpu_pf_stamp();
+        u32 old = __atomic_load_n(&dev->int_status, __ATOMIC_RELAXED);
+
+        if (old == 0)
+            __atomic_store_n(&pf_gpu_irq_start, t, __ATOMIC_RELAXED);
+        if (t)
+            GPU_PF_REC(GPU_IRQ_RAISE, t, (u32)__atomic_load_n(&dev->irq, __ATOMIC_RELAXED), bits, old);
+    }
+#endif
     if (__atomic_load_n(&dev->int_status, __ATOMIC_RELAXED) == 0) {    /* the first raise since the guest's last acknowledgement: the clock of the delivery latency */
         lkl_u64 now = lkl_mw_now();
 
@@ -205,6 +257,7 @@ dev_virtio_irq_ack(struct dev_vdev *dev, u32 bits)
 
     old = __atomic_fetch_and(&dev->int_status, ~bits, __ATOMIC_ACQ_REL);
     if ((old & bits) != 0 && (old & ~bits) == 0) {
+        GPU_PF_DO(pf_irq_ack(dev, old, bits));
         t0 = __atomic_exchange_n(&dev->irq_t0, 0, __ATOMIC_RELAXED);
         site = irq_site(dev);
         lkl_mw_pend_clear(site);
@@ -224,6 +277,7 @@ dev_virtio_irq_acked(struct dev_vdev *dev, u32 old, u32 cleared)
 
     if ((old & cleared) == 0 || (old & ~cleared) != 0)
         return;
+    GPU_PF_DO(pf_irq_ack(dev, old, cleared));
     t0 = __atomic_exchange_n(&dev->irq_t0, 0, __ATOMIC_RELAXED);
     site = irq_site(dev);
     lkl_mw_pend_clear(site);
@@ -265,7 +319,13 @@ irq_fire(void *arg)
     if (dev->transport == DEV_VIRTIO_PCI && irq <= 0)
         return;                         /* the kernel has not bound the PCI function's irq yet (irq_init) */
     ft0 = lkl_ft_tsc();
-    (void)lkl_trigger_irq(irq);
+    {
+        GPU_PF_VAR(pf_t, dev->device_id == DEV_VIRTIO_ID_GPU ? gpu_pf_stamp() : 0);
+
+        (void)lkl_trigger_irq(irq);
+        GPU_PF_DO(if (dev->device_id == DEV_VIRTIO_ID_GPU)
+            GPU_PF_SPAN(GPU_IRQ_DISPATCH, pf_t, (u32)irq, 0, 0));
+    }
     irq_ft_end(dev->device_id, ft0);
 }
 
@@ -305,9 +365,18 @@ dev_virtio_req_complete(struct dev_vreq *req, u32 len)
     int async = q->used_lock != NULL;
     int send_irq = 0;
     lkl_u64 ft0 = lkl_ft_tsc();
+#if LKL_PF
+    const int pf_gpu = dev->device_id == DEV_VIRTIO_ID_GPU;
+    const u64 pf_job = pf_gpu ? item->pf_job : 0;
+    const u64 pf_key = pf_gpu ? pf_vq_key(item) : 0;
+    const u64 pf_lock = pf_gpu && async ? gpu_pf_stamp() : 0;
+    u64 pf_used;
+#endif
 
-    if (async)
+    if (async) {
         dev_ops->mutex_lock(q->used_lock);
+        GPU_PF_DO(if (pf_gpu) GPU_PF_SPAN(GPU_VQ_LOCK, pf_lock, pf_key >> 32, pf_job, 2));
+    }
     used_idx = get_used_idx(q);
     head = async ? item->head : q->avail->ring[avail_idx & (q->num - 1)];
     q->used->ring[used_idx & (q->num - 1)].id = head;
@@ -319,6 +388,7 @@ dev_virtio_req_complete(struct dev_vreq *req, u32 len)
      * element before the index; without one HERE the load of used_event may be satisfied before the index store is visible (x86 store buffer), the
      * device reads a stale used_event and suppresses the interrupt the driver (which published used_event and re-tests used idx) is waiting for. */
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    GPU_PF_DO(pf_used = pf_gpu ? gpu_pf_stamp() : 0);
     if (!async)
         SET_LAST_AVAIL(q, avail_idx + 1);
 
@@ -334,8 +404,15 @@ dev_virtio_req_complete(struct dev_vreq *req, u32 len)
     }
     if (async)
         dev_ops->mutex_unlock(q->used_lock);
-    if (send_irq)
+    GPU_PF_DO(if (pf_used) GPU_PF_REC(GPU_JOB_USED, pf_used, pf_job, pf_key,
+                  gpu_pf_pair(len, (u32)used_idx | (u32)send_irq << 16)));
+    if (send_irq) {
+        GPU_PF_VAR(pf_notify, pf_gpu ? gpu_pf_stamp() : 0);
+
         deliver_irq(dev);
+        GPU_PF_DO(if (pf_gpu) GPU_PF_SPAN(GPU_JOB_NOTIFY, pf_notify, pf_job, pf_key,
+                          (u32)__atomic_load_n(&dev->irq, __ATOMIC_RELAXED)));
+    }
     LKL_FT_END("virtio.complete", ft0);
 }
 
@@ -368,6 +445,11 @@ process_one(struct dev_vdev *dev, int qidx)
     struct vring_desc *desc;
     u32 table_count = q->num, limit;
     int result;
+#if LKL_PF
+    struct vgpu_hdr pf_header;
+    u32 pf_got = 0, pf_writable = 0;
+    u64 pf_t = dev->device_id == DEV_VIRTIO_ID_GPU ? gpu_pf_stamp() : 0;
+#endif
 
     if (head >= q->num)
         VIRTIO_PANIC();
@@ -386,6 +468,10 @@ process_one(struct dev_vdev *dev, int qidx)
     item->dev = dev;
     item->q = q;
     item->idx = idx;
+    GPU_PF_DO(if (dev->device_id == DEV_VIRTIO_ID_GPU) {
+        item->pf_job = __atomic_add_fetch(&pf_next_gpu_job, 1u, __ATOMIC_RELAXED);
+        item->pf_metadata_window = pf_t ? lkl_pf_window(pf_t) + 1 : 0;
+    });
     item->chain = q->desc;
     item->first = head;
     desc = &q->desc[head];
@@ -403,6 +489,18 @@ process_one(struct dev_vdev *dev, int qidx)
     }
     for (;;) {
         add_buf(&item->req, desc);
+        GPU_PF_DO(if (pf_t) {
+            if (desc->flags & VRING_DESC_F_WRITE) {
+                pf_writable += desc->len;
+            } else if (pf_got < sizeof(pf_header)) {
+                u32 n = sizeof(pf_header) - pf_got;
+
+                if (n > desc->len)
+                    n = desc->len;
+                dev_memcpy((u8 *)&pf_header + pf_got, (const void *)(unsigned long)desc->addr, n);
+                pf_got += n;
+            }
+        });
         if (!(desc->flags & VRING_DESC_F_NEXT))
             break;
         if (item->req.buf_count >= limit || item->req.buf_count >= table_count || desc->next >= table_count)
@@ -410,6 +508,15 @@ process_one(struct dev_vdev *dev, int qidx)
         desc = &item->chain[desc->next];
     }
     item->tail = desc;
+    GPU_PF_DO(if (pf_t) {
+        if (pf_got != sizeof(pf_header))
+            dev_memset(&pf_header, 0, sizeof(pf_header));
+        GPU_PF_REC(GPU_JOB_HEADER, pf_t, item->pf_job,
+                   gpu_pf_pair(pf_header.ctx_id, pf_header.type), pf_header.fence_id);
+        GPU_PF_REC(GPU_JOB_BYTES, pf_t, item->pf_job,
+                   gpu_pf_pair(item->req.total_len - pf_writable, pf_writable),
+                   gpu_pf_pair(pf_header.flags, pf_header.ring_idx));
+    });
     /* Only the block device owns asynchronous requests.  Reserve the head
      * before publishing the job: a worker may complete it immediately. */
     if (q->used_lock != NULL)
@@ -513,14 +620,20 @@ void
 dev_virtio_process_queue(struct dev_vdev *dev, u32 qidx)
 {
     lkl_u64 ft0 = lkl_ft_tsc();
+    GPU_PF_VAR(pf_t, dev->device_id == DEV_VIRTIO_ID_GPU ? gpu_pf_stamp() : 0);
 
 #ifdef LKL_SMP
     /* Two Linux CPUs may notify the same queue concurrently.  The avail
      * cursor, pending request slots, and block write-back reservations must
      * have exactly one producer; used_lock only serializes completions. */
     dev_ops->mutex_lock(dev->queue[qidx].process_lock);
+    GPU_PF_DO(if (dev->device_id == DEV_VIRTIO_ID_GPU)
+        GPU_PF_SPAN(GPU_VQ_LOCK, pf_t, qidx, 0, 1));
 #endif
     process_queue_run(dev, qidx);
+    GPU_PF_DO(if (dev->device_id == DEV_VIRTIO_ID_GPU && dev->queue[qidx].ready)
+        GPU_PF_SPAN(GPU_VQ_PROCESS, pf_t, qidx,
+                    gpu_pf_pair(get_avail_idx(&dev->queue[qidx]), LAST_AVAIL(&dev->queue[qidx])), 0));
 #ifdef LKL_SMP
     dev_ops->mutex_unlock(dev->queue[qidx].process_lock);
 #endif
@@ -890,6 +1003,8 @@ dev_virtio_reset(struct dev_vdev *dev)
 #ifdef LKL_SMP
     dev_ops->mutex_lock(dev->irq_lock);
 #endif
+    GPU_PF_DO(if (dev->device_id == DEV_VIRTIO_ID_GPU)
+        __atomic_store_n(&pf_gpu_irq_start, 0, __ATOMIC_RELAXED));
     __atomic_store_n(&dev->int_status, 0, __ATOMIC_RELEASE);
 #ifdef LKL_SMP
     __atomic_store_n(&dev->irq_t0, 0, __ATOMIC_RELAXED);

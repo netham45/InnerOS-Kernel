@@ -104,6 +104,9 @@ CORE_SOURCES += core/target/ps5/ps5_netprobe.c
 CORE_SOURCES += core/target/ps5/ps5_ft_stats.c
 CORE_SOURCES += core/target/ps5/ps5_mw_stats.c core/target/ps5/ps5_mem.c
 CORE_SOURCES += core/target/ps5/ps5_prof.c core/target/ps5/ps5_pri.c core/target/ps5/ps5_gtl.c core/target/ps5/ps5_ledger.c
+ifneq ($(findstring -DLKL_PF=1,$(PS5_EXTRA_CFLAGS)),)
+CORE_SOURCES += core/target/ps5/ps5_pf.c
+endif
 CORE_SOURCES += core/target/ps5/ps5_stage.c core/target/ps5/ps5_tables.c core/target/ps5/ps5_adapt.c
 CORE_PS5_PACK = --ps5-container $(CORE_BUILD)/lkl-core-ps5.blob
 CORE_LDS = core/build/blob-ps5.lds

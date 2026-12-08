@@ -25,6 +25,15 @@
 #include "vec_fast_calc.h"
 #include "lkl_host.h"
 
+#if defined(LKL_PF) && LKL_PF
+#include "lkl_pf.h"
+enum {
+#define PF_KIND(name, value, desc) name = value,
+#include "lkl_pf_kinds_wait.h"
+#undef PF_KIND
+};
+#endif
+
 /* The kernel entry points (kernel/arch/lkl/kernel/external_handles.inc), lease-free, callable on the endpoint thread. */
 int lkl_external_task_fast_bind(void *task, struct lkl_fast_bind *out);       /* 0 = admitted */
 int lkl_external_task_fast_recheck(void *task);                              /* 0 = still admitted */
@@ -398,6 +407,23 @@ futex_frame(void *arg)
 
 #define FFXS(f) __atomic_add_fetch(&ffx.f, 1, __ATOMIC_RELAXED)
 
+#if defined(LKL_PF) && LKL_PF
+static void
+vec_pf_fast_futex(u32 tid, u64 start, u64 addr, u64 op, u32 outcome)
+{
+    if (start) {
+        u64 end = lkl_pf_now_ns();
+
+        if (lkl_pf_on(end) && lkl_pf_window(start) == lkl_pf_window(end))
+            lkl_pf_rec(FUTEX_FAST, tid, start, end, addr, op, outcome);
+    }
+}
+#define PF_FAST_FUTEX(outcome) vec_pf_fast_futex(kt->linux_tid, pf_start, \
+                                               ia32 ? (u32)regs->rbx : regs->rdi, op, outcome)
+#else
+#define PF_FAST_FUTEX(outcome) do { } while (0)
+#endif
+
 /*
  * futex(uaddr, op, val, ...) with op exactly FUTEX_WAKE_PRIVATE (0x81) or FUTEX_WAKE_BITSET_PRIVATE (0x8a, val3 != 0; the ordinary entry answers -EINVAL for 0): when the futex's hash
  * bucket has no waiter the answer is 0 and nothing else happens in the kernel.  Everything else (shared futexes, other ops, FUTEX_CLOCK_REALTIME, REQUEUE, WAKE_OP, PI, a bucket with a
@@ -411,6 +437,9 @@ fast_futex(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int ia32)
     int r;
     u64 op = ia32 ? (u32)regs->rcx : regs->rsi;
     u32 bitset = ia32 ? (u32)regs->rbp : (u32)regs->r9;
+#if defined(LKL_PF) && LKL_PF
+    u64 pf_start;
+#endif
 
     if (!(__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_FUTEX))
         return VF_NORMAL;
@@ -418,17 +447,24 @@ fast_futex(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int ia32)
         return VF_NORMAL;
     if (!(op == 0x81 || (op == 0x8a && bitset != 0)))
         return VF_NORMAL;
+#if defined(LKL_PF) && LKL_PF
+    pf_start = lkl_pf_now_ns();
+    if (!lkl_pf_on(pf_start))
+        pf_start = 0;
+#endif
     FFXS(attempts);
     __atomic_add_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
     if (!(__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_FUTEX) || !fast_quiet(td, kt)) {     /* Dekker with quiesce, as above */
         __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
         FFXS(refused);
+        PF_FAST_FUTEX(5);
         return VF_NORMAL;
     }
     if (vec_user_time_due(td, kt)) {
         __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
         FFXS(refused);
         FFXS(acct);
+        PF_FAST_FUTEX(3);
         return VF_NORMAL;
     }
     c.task = kt->handle;
@@ -439,6 +475,7 @@ fast_futex(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int ia32)
     __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);    /* the kernel structures are not touched again */
     if (r != LKL_HOST_ENTRY_NORMAL) {
         FFXS(refused);
+        PF_FAST_FUTEX(6);
         return r == LKL_HOST_ENTRY_DEAD ? VF_DEAD : VF_NORMAL;
     }
     if (c.rc != FFX_OK) {
@@ -449,23 +486,29 @@ fast_futex(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int ia32)
         case FFX_ARGS: FFXS(args); break;
         default: FFXS(policy); break;
         }
+        PF_FAST_FUTEX(c.rc == FFX_NONEMPTY ? 2 : c.rc == FFX_ACCT ? 3 :
+                      c.rc == FFX_ARGS ? 4 : 1);
         return VF_NORMAL;
     }
     if (!fast_quiet(td, kt)) {                  /* a kick / signal / kill arrived during the attempt: the ordinary entry sees it first */
         FFXS(refused);
+        PF_FAST_FUTEX(5);
         return VF_NORMAL;
     }
     if (vec_user_time_due(td, kt)) {
         FFXS(refused);
         FFXS(acct);
+        PF_FAST_FUTEX(3);
         return VF_NORMAL;
     }
     regs->rax = c.ret;
     FFXS(hits);
     if (op == 0x8a)
         FFXS(bitset_hits);
+    PF_FAST_FUTEX(0);
     return VF_DONE;
 }
+#undef PF_FAST_FUTEX
 
 static int
 fast_try_abi(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs,

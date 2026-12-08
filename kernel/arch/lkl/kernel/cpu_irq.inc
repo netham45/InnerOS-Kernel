@@ -269,6 +269,41 @@ bool lkl_cpu_ready(void)
 
 #endif
 
+#if defined(LKL_PF) && LKL_PF
+#include <asm/lkl_pf.h>
+enum {
+#define PF_KIND(name, value, desc) LKL_PF_CPU_##name = value,
+#include <lkl_pf_kinds_cpu.h>
+#undef PF_KIND
+};
+
+static unsigned long pf_poll_owner[NR_CPUS];
+
+void lkl_pf_kpc_request(unsigned int nr, unsigned long owner);
+void lkl_pf_kpc_request(unsigned int nr, unsigned long owner)
+{
+	if (nr < ARRAY_SIZE(pf_poll_owner))
+		WRITE_ONCE(pf_poll_owner[nr], owner);
+}
+
+/* A cooperative sample: the poll caller is a real kernel text PC,
+ * but this does not interrupt code that never reaches a poll. */
+static void pf_poll_sample(unsigned int nr, unsigned long pc)
+{
+	unsigned long owner = READ_ONCE(pf_poll_owner[nr]);
+	u64 now;
+
+	if (likely(!owner) || owner != lkl_ops->thread_self())
+		return;
+	now = lkl_pf_now_ns();
+	if (!lkl_pf_on(now) ||
+	    cmpxchg_relaxed(&pf_poll_owner[nr], owner, 0) != owner)
+		return;
+	lkl_pf_rec(LKL_PF_CPU_KPC, lkl_pf_gtid(), now, now, pc, 1,
+		   (unsigned long)&lkl_cpu_get);
+}
+#endif
+
 /* ---- holder stack samples (see struct lkl_cpu_samples) ---- */
 #if defined(CONFIG_LKL_SMP) && defined(LKL_PS5_TOKEN_SAMPLER)
 /* A token's sampler and poller share this slot, never another token's.
@@ -469,6 +504,9 @@ void lkl_cpu_poll_irqs(void)
 	cpu = lkl_cpu_this();
 	if (!cpu)
 		return;
+#if defined(LKL_PF) && LKL_PF
+	pf_poll_sample(cpu->id, (unsigned long)__builtin_return_address(0));
+#endif
 #if defined(LKL_PS5_TOKEN_SAMPLER)
 	if (unlikely(READ_ONCE(cpu_sample_slots[cpu->id].req) == 1) && !in_interrupt())
 		lkl_cpu_sample_take(cpu);
@@ -482,6 +520,9 @@ void lkl_cpu_poll_irqs(void)
 void lkl_cpu_poll_irqs(void)
 {
 	lkl_cpu_dead_check();
+#if defined(LKL_PF) && LKL_PF
+	pf_poll_sample(0, (unsigned long)__builtin_return_address(0));
+#endif
 	if (unlikely(READ_ONCE(cpu_sample_req)) && !in_interrupt())
 		lkl_cpu_sample_take();
 	if (likely(!READ_ONCE(cpu.irqs_pending)) || irqs_disabled() ||
@@ -662,6 +703,7 @@ int lkl_cpu_try_run_irq(int irq)
 	int ret;
 
 	/* A free CPU0 or a recursive CPU0 entry can deliver directly. */
+	pf_token_event(TOKEN_REQUEST, 0, PF_TOKEN_TRY, NULL);
 	ret = __cpu_try_get_lock(1, LKL_CPU_PROBE, 0, true, 0, &cpu);
 	if (!ret || ret == -EAGAIN) {
 		__cpu_try_get_unlock(ret, 1);
@@ -670,6 +712,8 @@ int lkl_cpu_try_run_irq(int irq)
 	}
 	if (ret == 1 && cpu->count == 1)
 		cpu->acct_hint = LKL_CPU_ACCT_HOLD_IRQ + 1;
+	if (ret > 0)
+		pf_token_acquired(0, cpu->count, PF_TOKEN_TRY, 0, cpu->acct_start);
 	__cpu_try_get_unlock(ret, 1);
 	if (ret > 0 && cpu->count == 1)
 		lkl_cpu_enter(cpu);
@@ -997,8 +1041,11 @@ void lkl_cpu_idle_release(int nr)
 	lkl_cpu_release_locked(cpu);
 
 	for (;;) {
-		unsigned int wake = lkl_cpu_carrier_wait(cpu, sem);
-		unsigned int gate;
+		unsigned int wake, gate;
+
+		pf_token_event(TOKEN_REQUEST, nr, PF_TOKEN_IDLE, NULL);
+		pf_token_event(TOKEN_ENQUEUE, nr, PF_TOKEN_CARRIER, sem);
+		wake = lkl_cpu_carrier_wait(cpu, sem);
 
 		/* Inherited ownership keeps the CPU live even after close. */
 		if (wake & LKL_IDLE_READY)
@@ -1022,6 +1069,7 @@ void lkl_cpu_idle_release(int nr)
 		__atomic_fetch_and(&cpu->carrier_wake, ~LKL_IDLE_WAITING,
 				   __ATOMIC_RELEASE);
 		lkl_cpu_commit_hold(cpu, self, false);
+		pf_token_acquired(nr, cpu->count, PF_TOKEN_IDLE, PF_TOKEN_CARRIER, cpu->acct_start);
 		lkl_cpu_clear_slow_locked(cpu);
 		lkl_ops->mutex_unlock(cpu_lock);
 		__sync_fetch_and_sub(&cpu_shutdown_gate, 1);
@@ -1068,7 +1116,10 @@ int lkl_cpu_try_run_irq(int irq)
 {
 	int ret;
 
+	pf_token_event(TOKEN_REQUEST, 0, PF_TOKEN_TRY, NULL);
 	ret = __cpu_try_get_lock(1, false);
+	if (ret > 0)
+		pf_token_acquired(0, cpu.count, PF_TOKEN_TRY, 0, lkl_cpu_acct_acquired_tsc());
 	if (ret == 1 && cpu.count == 1)
 		cpu.acct_hint = LKL_CPU_ACCT_HOLD_IRQ + 1;
 	if (!ret) {

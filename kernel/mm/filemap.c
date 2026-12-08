@@ -3310,6 +3310,43 @@ static vm_fault_t filemap_fault_recheck_pte_none(struct vm_fault *vmf)
 				    lkl_cpu_acct_tsc() - _t0, 0); \
 	_r; })
 
+#if defined(LKL_PF) && LKL_PF
+#include <asm/lkl_pf.h>
+enum {
+#define PF_KIND(name, value, fields) name = value,
+#include <lkl_pf_kinds_mem.h>
+#undef PF_KIND
+};
+
+/* The VM may drop mmap_lock in these calls, so get the file/offset before
+ * entering them. For folio operations record the physical address of the
+ * requested page; the virtio read destinations identify its exact request
+ * even when readahead or I/O on another task supplied the data. */
+#define LKL_PF_FILE_IO(expr, stage) ({					\
+	u64 __pf_t = lkl_pf_now_ns();					\
+	u64 __pf_addr = 0, __pf_target = 0, __pf_key = 0;			\
+	if (lkl_pf_on(__pf_t)) {						\
+		__pf_addr = vmf->address;				\
+		__pf_target = vmf->pgoff;				\
+		__pf_key = ((u64)inode->i_sb->s_dev << 32) | (stage);	\
+		if ((stage) >= 2) {					\
+			__pf_target = (u64)page_to_pfn(			\
+				folio_file_page(folio, vmf->pgoff)) << PAGE_SHIFT; \
+			__pf_key |= folio_test_uptodate(folio) ? 1u << 8 : 0; \
+		}							\
+	} else {							\
+		__pf_t = 0;						\
+	}								\
+	typeof(expr) __pf_result = (expr);				\
+	if (__pf_t)							\
+		lkl_pf_rec(MEM_FILE_FAULT_IO, lkl_pf_gtid(), __pf_t,	\
+			   lkl_pf_now_ns(), __pf_addr, __pf_target, __pf_key); \
+	__pf_result;							\
+})
+#else
+#define LKL_PF_FILE_IO(expr, stage) (expr)
+#endif
+
 static vm_fault_t __filemap_fault(struct vm_fault *vmf);
 
 vm_fault_t filemap_fault(struct vm_fault *vmf)
@@ -3354,8 +3391,8 @@ static vm_fault_t __filemap_fault(struct vm_fault *vmf)
 		 * the lock.
 		 */
 		if (!(vmf->flags & FAULT_FLAG_TRIED))
-			fpin = LKL_ACCT_FILEMAP_RA(vmf,
-				do_async_mmap_readahead(vmf, folio));
+			fpin = LKL_PF_FILE_IO(LKL_ACCT_FILEMAP_RA(vmf,
+				do_async_mmap_readahead(vmf, folio)), 0);
 		if (unlikely(!folio_test_uptodate(folio))) {
 			filemap_invalidate_lock_shared(mapping);
 			mapping_locked = true;
@@ -3369,7 +3406,7 @@ static vm_fault_t __filemap_fault(struct vm_fault *vmf)
 		count_vm_event(PGMAJFAULT);
 		count_memcg_event_mm(vmf->vma->vm_mm, PGMAJFAULT);
 		ret = VM_FAULT_MAJOR;
-		fpin = LKL_ACCT_FILEMAP_RA(vmf, do_sync_mmap_readahead(vmf));
+		fpin = LKL_PF_FILE_IO(LKL_ACCT_FILEMAP_RA(vmf, do_sync_mmap_readahead(vmf)), 1);
 retry_find:
 		/*
 		 * See comment in filemap_create_folio() why we need
@@ -3390,7 +3427,7 @@ retry_find:
 		}
 	}
 
-	if (!lock_folio_maybe_drop_mmap(vmf, folio, &fpin))
+	if (!LKL_PF_FILE_IO(lock_folio_maybe_drop_mmap(vmf, folio, &fpin), 2))
 		goto out_retry;
 
 	/* Did it get truncated? */
@@ -3461,7 +3498,7 @@ page_not_uptodate:
 	 * and we need to check for errors.
 	 */
 	fpin = maybe_unlock_mmap_for_io(vmf, fpin);
-	error = filemap_read_folio(file, mapping->a_ops->read_folio, folio);
+	error = LKL_PF_FILE_IO(filemap_read_folio(file, mapping->a_ops->read_folio, folio), 3);
 	if (fpin)
 		goto out_retry;
 	folio_put(folio);

@@ -37,6 +37,9 @@ struct ps5_pri {
  * firmware table without reading kernel text, and installs lkl_host_pri_hook if imports permit. */
 void ps5_pri_bind(unsigned long long text_base, const struct lkl_kimports *imp);
 void ps5_pri_read(void *td, struct ps5_pri *o);
+#if defined(LKL_PF) && LKL_PF
+void ps5_pf_background(void);   /* lower the calling printer's native priority */
+#endif
 /* The sampler's note of the lease owner it just classified (cls 'R' running, 'Q' runnable, 'B' blocked, 'O' other); single writer: the sampler thread. */
 void ps5_pri_note_owner(void *td, char cls);
 /* The sampler's hook for the holder-rescue policy (LKL_PRI_RESCUE, default off): called with the lease owner of every sample that found one (cls as above, held_ms the age of the hold). */

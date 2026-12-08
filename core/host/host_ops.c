@@ -20,6 +20,7 @@
 #include "host_ops_decl.h"
 #include "lkl_prof.h"
 #include "lkl_ft.h"
+#include "lkl_pf.h"
 
 /* The jmp_buf ops. */
 void
@@ -245,4 +246,13 @@ struct lkl_host_operations lkl_core_host_ops = {
     .vmalloc_base = LKL_TARGET_RAM_DONATION ? host_op_vmalloc_base : 0,
 
     .host_page_size = host_op_host_page_size,
+#if LKL_TARGET_PF
+    .pf_now_ns = lkl_pf_now_ns,
+    .pf_tsc_ns = lkl_pf_tsc_ns,
+    .pf_on = lkl_pf_on,
+    .pf_rec = lkl_pf_rec,
+    .pf_path = lkl_pf_path,
+    .pf_btid = lkl_pf_btid,
+    .pf_td_tid = lkl_pf_td_tid,
+#endif
 };

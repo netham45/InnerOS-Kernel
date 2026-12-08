@@ -644,6 +644,10 @@ job_get(struct gpu_dev *g)
 static void
 job_put(struct gpu_dev *g, struct gpu_job *j)
 {
+    GPU_PF_DO(if (j->pf_id && !j->pf_answered) {
+        GPU_PF_UNWAIT(j);
+        GPU_PF_POINT(GPU_JOB_CANCEL, j->pf_id, 0, 0);
+    });
     if (j->tl0_in)
         sc_tl0_forget(g, j);                        /* dropped without an answer (the device stops): never left in the fence-order list */
     if (j->heap)
@@ -766,6 +770,112 @@ jslice(const struct gpu_job *j, u64 off, u64 len, struct dev_iovec *out, u32 max
     return cur == end ? n : 0;
 }
 
+#if LKL_PF
+static void
+gpu_pf_header(struct gpu_job *j, u64 t)
+{
+    u64 window = lkl_pf_window(t) + 1;
+
+    if (!t || j->pf_metadata_window == window)
+        return;
+    j->pf_metadata_window = window;
+    GPU_PF_REC(GPU_JOB_HEADER, t, j->pf_id, gpu_pf_pair(j->hdr.ctx_id, j->hdr.type), j->hdr.fence_id);
+    GPU_PF_REC(GPU_JOB_BYTES, t, j->pf_id, gpu_pf_pair(j->out_bytes, j->in_bytes),
+               gpu_pf_pair(j->hdr.flags, j->hdr.ring_idx));
+}
+
+/* Call under g->lock after unlinking; the depth/oldest snapshot is O(1). */
+static void
+gpu_pf_take(struct gpu_dev *g, struct gpu_job *j)
+{
+    u64 t = gpu_pf_stamp(), oldest = g->in_head != NULL ? g->in_head->pf_inbox_at : 0;
+
+    --g->pf_inbox_depth;
+    j->pf_take_at = t;
+    if (t) {
+        u64 age = t - gpu_pf_start(oldest, t);
+
+        lkl_pf_rec(GPU_JOB_TAKE, gpu_pf_tid(), gpu_pf_start(j->pf_inbox_at, t), t,
+                   j->pf_id, j->pf_vq, gpu_pf_pair(g->pf_inbox_depth, age > UINT32_MAX ? UINT32_MAX : (u32)age));
+    }
+    gpu_pf_wait_end(j, t);
+}
+
+static u64
+gpu_pf_bypass(struct dev_vreq *req, u32 reason)
+{
+    u64 t = gpu_pf_stamp();
+    u64 key, id;
+
+    id = dev_virtio_pf_job(req, &key, NULL);
+    if (!t)
+        return id;
+    GPU_PF_REC(GPU_JOB_ENQUEUE, t, id, key, 0);
+    GPU_PF_REC(GPU_JOB_BYPASS, t, id, reason, req->total_len);
+    GPU_PF_REC(GPU_JOB_RESULT, t, id, 0, 0);
+    return id;
+}
+
+static void
+gpu_pf_context(struct gpu_ctx *c)
+{
+    u64 t = gpu_pf_stamp(), window = lkl_pf_window(t) + 1;
+
+    if (!t || c->c.pf_context_window == window)
+        return;
+    c->c.pf_context_window = window;
+    GPU_PF_REC(GPU_CONTEXT, t, c->id, c->capset_id, c->c.pf_conn);
+}
+
+/* Venus protocol's leading command is type:u32, flags:u32. Read only the
+ * prefix: the rest of the stream has no generic command length, and some
+ * VFIFO packets point at streams in shared resources rather than this SG. */
+static void
+gpu_pf_venus(struct gpu_job *j, u32 bytes)
+{
+    enum { CREATE_RING = 188, DESTROY_RING, NOTIFY_RING, WRITE_RING_EXTRA,
+           SUBMIT_VQ_SEQ = 251, WAIT_VQ_SEQ, WAIT_RING_SEQ };
+    u32 word[6];
+    u64 t = gpu_pf_stamp(), ring = 0, seq = 0;
+    u32 n;
+    int has_seq = 0;
+
+    if (!t || bytes < 2 * sizeof(u32))
+        return;
+    n = jr(j, sizeof(struct vgpu_cmd_submit), word, bytes < sizeof(word) ? bytes : sizeof(word));
+    if (n < 2 * sizeof(u32))
+        return;
+    switch (word[0]) {
+    case CREATE_RING:
+    case DESTROY_RING:
+    case NOTIFY_RING:
+    case WRITE_RING_EXTRA:
+    case SUBMIT_VQ_SEQ:
+    case WAIT_RING_SEQ:
+        if (n >= 4 * sizeof(u32))
+            ring = gpu_pf_pair(word[3], word[2]);
+        if (word[0] == NOTIFY_RING && n >= 5 * sizeof(u32)) {
+            seq = word[4];
+            has_seq = 1;
+        } else if ((word[0] == WAIT_RING_SEQ || word[0] == SUBMIT_VQ_SEQ) && n >= sizeof(word)) {
+            seq = gpu_pf_pair(word[5], word[4]);
+            has_seq = 1;
+        }
+        break;
+    case WAIT_VQ_SEQ:
+        if (n >= 4 * sizeof(u32)) {
+            seq = gpu_pf_pair(word[3], word[2]);
+            has_seq = 1;
+        }
+        break;
+    }
+    GPU_PF_REC(GPU_VENUS_CMD, t, j->pf_id, gpu_pf_pair(word[0], word[1]), ring);
+    if (has_seq)
+        GPU_PF_REC(GPU_VENUS_SEQ, t, j->pf_id, word[0], seq);
+}
+
+#endif
+
 /* Function timers (docs/PS5_FN_TIMERS.md): the guest-visible latency of the two commands whose answer comes late, queued -> answered (fence signalled / frame shown). */
 static void
 gpu_ft_done(u32 type, lkl_u64 enq)
@@ -796,7 +906,17 @@ job_finish(struct gpu_dev *g, struct gpu_job *j, u32 used)
 
     if (!gpu_should_abort(g)) {
         GPIPE_RESULT(j);                           /* direct completions, including cursorq */
+        GPU_PF_RESULT(j, 0);
         dev_virtio_req_complete(req, used);
+        GPU_PF_DO({
+            u64 t = gpu_pf_stamp();
+
+            if (t) {
+                gpu_pf_header(j, t);
+                GPU_PF_REC(GPU_JOB_ANSWER, t, j->pf_id, j->pf_frame, used);
+            }
+            j->pf_answered = 1;
+        });
         GPIPE_NOTIFIED(j);
     }
     GPIPE_JOB_DONE(g, j);
@@ -812,6 +932,7 @@ job_resp(struct gpu_dev *g, struct gpu_job *j, u32 type, const void *payload, u3
     u32 w = 0;
 
     GPIPE_RESULT(j);
+    GPU_PF_RESULT(j, type);
     dev_memset(&r, 0, sizeof(r));
     r.type = type;
     if (j->hdr.flags & VGPU_FLAG_FENCE) {
@@ -976,6 +1097,13 @@ ring_complete_upto(struct gpu_dev *g, struct gpu_ctx *c, struct gpu_ring *r, u64
             r->tail = NULL;
         /* Other jobs held behind the same ring already had a result. */
         GPIPE_FENCE_DONE(j, j->pp_done != 0 ? j->pp_done : bell_tsc);
+        GPU_PF_DO({
+            u64 t = gpu_pf_stamp();
+
+            if (t && !j->pf_result && r->pf_observed >= j->pf_wait_at)
+                t = gpu_pf_start(r->pf_observed, t);
+            gpu_pf_result(j, j->resp_type, t);
+        });
         GST_SUB(g, fences_pending, 1);
         GST_ADD(g, fences_completed, 1);
         if (c->capset_id != GPU_CAPSET_ID && (j->hdr.flags & VGPU_FLAG_FENCE)) {
@@ -1151,6 +1279,13 @@ ctx_release(struct gpu_dev *g, struct gpu_ctx *c)
         c->pending_wait_ring = 0;
         g->pending_sync_waits--;
     }
+    GPU_PF_DO(for (u64 mask = c->rewait_rings; mask != 0; mask &= mask - 1) {
+        struct gpu_ring *r = &c->rings[__builtin_ctzll(mask)];
+
+        if (r->head != NULL)
+            GPU_PF_SPAN(GPU_BELL_REWAIT, r->pf_rewait_at, r->head->pf_id,
+                        gpu_pf_pair(c->id, r->sync_id), r->head->seq);
+    });
     c->rewait_rings = 0;
     if (c->dq_head != NULL) {                   /* jobs that waited for it: handled again, they find a lost context and fail like any other job of one */
         if (__atomic_load_n(&g->stopping, __ATOMIC_ACQUIRE)) {
@@ -1254,6 +1389,21 @@ ctx_free(struct gpu_dev *g, struct gpu_ctx *c)
     c->state = GC_FREE;
 }
 
+#if LKL_PF
+static void
+gpu_pf_rewait_start(struct gpu_ctx *c, u32 ring)
+{
+    struct gpu_ring *r = &c->rings[ring];
+
+    if ((c->rewait_rings & (1ull << ring)) != 0)
+        return;
+    r->pf_rewait_at = gpu_pf_stamp();
+    if (r->pf_rewait_at)
+        GPU_PF_REC(GPU_BELL_REWAIT_BEGIN, r->pf_rewait_at, r->head->pf_id,
+                   gpu_pf_pair(c->id, r->sync_id), r->head->seq);
+}
+#endif
+
 /* Receive the fd, then arm the fence. Neither event alone proves the
  * other happened, and unrelated contexts can use the worker in between. */
 static int
@@ -1266,12 +1416,15 @@ ring_wait_progress(struct gpu_dev *g, struct gpu_ctx *c)
 
     if (e != 0)
         return e;
+    GPU_PF_SPAN(GPU_BELL_FD, r->pf_wait_at, r->head->pf_id, gpu_pf_pair(c->id, r->sync_id), r->bell_seq);
     gen = gpu_next_gen(g);
     r->bell_fd = fd;
     r->bell_gen = gen;
     e = kq_add(g, fd, GPU_CK_MAKE(GPU_CK_BELL, ctx_slot(g, c), ring, gen));
     if (e != 0)
         return e;
+    GPU_PF_POINT(GPU_BELL_ARM, GPU_CK_MAKE(GPU_CK_BELL, ctx_slot(g, c), ring, gen),
+                 gpu_pf_pair(c->id, r->sync_id), r->bell_seq);
     GST_ADD(g, waits_armed, 1);
     c->pending_wait_ring = 0;
     g->pending_sync_waits--;
@@ -1290,11 +1443,17 @@ ring_wait(struct gpu_dev *g, struct gpu_ctx *c, u32 ring)
     if (r->bell_fd >= 0 || r->head == NULL)
         return 0;
     if (vt_fixed_active(&c->c)) {
+        GPU_PF_DO(gpu_pf_rewait_start(c, ring));
         c->rewait_rings |= 1ull << ring;
         return 0;
     }
     r->bell_seq = r->head->seq;
+    GPU_PF_DO(r->pf_wait_at = gpu_pf_stamp();
+        if (r->pf_wait_at) GPU_PF_REC(GPU_BELL_WAIT, r->pf_wait_at, r->head->pf_id,
+                         gpu_pf_pair(c->id, r->sync_id), r->bell_seq));
+    GPU_PF_DO(c->c.pf_job = r->head->pf_id);
     e = vt_sync_wait_start(g, &c->c, r->sync_id, r->bell_seq);
+    GPU_PF_DO(c->c.pf_job = 0);
     if (e != 0)
         return e;
     c->pending_wait_ring = ring + 1u;
@@ -1399,6 +1558,7 @@ static void
 job_reply(struct gpu_dev *g, struct gpu_job *j, u32 type, const void *payload, u32 plen)
 {
     GPIPE_RESULT(j);
+    GPU_PF_RESULT(j, type);
     if ((j->hdr.flags & VGPU_FLAG_FENCE) && !(j->hdr.flags & VGPU_FLAG_INFO_RING_IDX) && plen <= sizeof(j->payload) && sc_defer_fenced(g, j, type, payload, plen))
         return;                                     /* behind a fenced flush still waiting for its frame: the driver signals every smaller fence of the timeline */
     if ((j->hdr.flags & VGPU_FLAG_FENCE) && plen <= sizeof(j->payload)) {
@@ -1406,6 +1566,7 @@ job_reply(struct gpu_dev *g, struct gpu_job *j, u32 type, const void *payload, u
         u32 ring = (j->hdr.flags & VGPU_FLAG_INFO_RING_IDX) ? j->hdr.ring_idx : 0;
 
         if (c != NULL && c->state == GC_LIVE && ring < c->max_rings && c->rings[ring].head != NULL) {
+            GPU_PF_WAIT(j, GPF_WAIT_RING_ORDER, c->rings[ring].seq_sub);
             ring_append(g, &c->rings[ring], j, c->rings[ring].seq_sub, type, payload, plen);
             return;
         }
@@ -1606,6 +1767,7 @@ do_ctx_create(struct gpu_dev *g, struct gpu_job *j)
     }
     GST_ADD(g, connects, 1);
     c->c = conn;
+    GPU_PF_DO(c->c.pf_ctx = c->id; c->c.pf_job = j->pf_id);
     GPU_CREATE_STAGE(handshake);
     e = vt_handshake(g, &c->c);
     if (e == 0 && c->capset_id != GPU_CAPSET_ID)
@@ -1670,6 +1832,8 @@ do_ctx_create(struct gpu_dev *g, struct gpu_job *j)
     if (e != 0)
         goto lost;
     c->state = GC_LIVE;
+    GPU_PF_DO(c->c.pf_job = 0);
+    GPU_PF_DO(gpu_pf_context(c));
     GST_ADD(g, ctx_live, 1);
     GST_ADD(g, ctx_created, 1);
     GPIPE_CTX_CREATE(g, ctx_slot(g, c), c->id, cmd.debug_name);
@@ -1773,7 +1937,18 @@ static int virgl_submit_run(struct gpu_dev *g, struct gpu_ctx *c);
 static void
 replay_jobs(struct gpu_dev *g, struct gpu_job *h, struct gpu_job *t)
 {
+#if LKL_PF
+    u32 added = 0;
+    u64 now = gpu_pf_stamp();
+
+    for (struct gpu_job *j = h; j != NULL; j = j->next) {
+        gpu_pf_wait_begin(j, GPF_WAIT_REPLAY, 0, now);
+        j->pf_inbox_at = now;
+        added++;
+    }
+#endif
     lkl_host_hlock_lock(g->lock);
+    GPU_PF_DO(g->pf_inbox_depth += added);
     if (g->in_head == NULL || t->order < g->in_head->order) {
         t->next = g->in_head;
         g->in_head = h;
@@ -1914,6 +2089,7 @@ submit_finish_inner(struct gpu_dev *g, struct gpu_ctx *c, int e)
             for (k = 0; k < n; k++)
                 if ((jobs[k]->hdr.flags & VGPU_FLAG_FENCE) != 0) {
                     GPIPE_FENCE_ARM(jobs[k]);
+                    GPU_PF_WAIT(jobs[k], GPF_WAIT_GPU, base + nf + 1u);
                     ring_append(g, r, jobs[k], base + ++nf, VGPU_RESP_OK_NODATA, NULL, 0);    /* in arrival order: the ring answers them in order when the one sync of the submit signals */
                     queued[k] = 1;
                     GST_ADD(g, fences_submitted, 1);
@@ -1947,6 +2123,13 @@ ctx_reply_resumed(struct gpu_dev *g, struct gpu_ctx *c)
         u32 ring = (u32)__builtin_ctzll(c->rewait_rings);
         int e;
 
+        GPU_PF_DO({
+            struct gpu_ring *r = &c->rings[ring];
+
+            if (r->head != NULL)
+                GPU_PF_SPAN(GPU_BELL_REWAIT, r->pf_rewait_at, r->head->pf_id,
+                            gpu_pf_pair(c->id, r->sync_id), r->head->seq);
+        });
         c->rewait_rings &= c->rewait_rings - 1u;
         watch_pause(g, c);
         e = ring_wait(g, c, ring);
@@ -1975,6 +2158,27 @@ submit_finish(struct gpu_dev *g, struct gpu_ctx *c, int e)
 
 static void submit_dispatch(struct gpu_dev *g, struct gpu_ctx *c);
 
+#if LKL_PF
+static void
+gpu_pf_submit_wait(struct gpu_vsub *vs, u32 reason, u32 ctx)
+{
+    u64 t = gpu_pf_stamp();
+
+    if (vs->job == NULL)
+        return;
+    if (reason)
+        gpu_pf_wait_begin(vs->job, reason, ctx, t);
+    else
+        gpu_pf_wait_end(vs->job, t);
+    for (u32 i = 0; i < vs->nmore; ++i) {
+        if (reason)
+            gpu_pf_wait_begin(vs->more[i], reason, ctx, t);
+        else
+            gpu_pf_wait_end(vs->more[i], t);
+    }
+}
+#endif
+
 /* Resume the fixed wire transaction, then release its guest continuation.
  * A legacy synchronous operation on this same socket can drain it in place. */
 static int
@@ -2002,6 +2206,7 @@ vs_status_step(struct gpu_dev *g, struct gpu_ctx *c, int block)
                 return e;
             }
             vs_pending_clear(g, c);
+            GPU_PF_DO(gpu_pf_submit_wait(&c->vs, 0, c->id));
             c->vs.sync_id = r->sync_id;
             submit_dispatch(g, c);
             return c->state == GC_LIVE ? 0 : GB_ECONNRESET;
@@ -2018,6 +2223,7 @@ vs_status_step(struct gpu_dev *g, struct gpu_ctx *c, int block)
         if (c->attach_job != NULL) {
             struct gpu_job *j = c->attach_job;
             struct gpu_res *r = res_find(g, c->attach_id);
+            GPU_PF_UNWAIT(j);
 
             c->attach_job = NULL;
             g->pending_attaches--;
@@ -2027,10 +2233,14 @@ vs_status_step(struct gpu_dev *g, struct gpu_ctx *c, int block)
             ctx_reply_resumed(g, c);
             return c->state == GC_LIVE ? 0 : GB_ECONNRESET;
         }
+        GPU_PF_DO(gpu_pf_submit_wait(&c->vs, 0, c->id));
+        GPU_PF_DO(c->c.pf_job = c->vs.job != NULL ? c->vs.job->pf_id : 0);
         e = virgl_status_apply(g, c, status);
         if (e == 0)
             e = virgl_submit_run(g, c);             /* the rest of the stream: it may send more and pend again */
+        GPU_PF_DO(c->c.pf_job = 0);
         if (e == GPU_VIRGL_SUBMIT_PENDING) {
+            GPU_PF_DO(gpu_pf_submit_wait(&c->vs, GPF_WAIT_SUBMIT_STATUS, c->id));
             GPU_AS_NOTE(g, pend_again);
 #if LKL_TARGET_GPU_PIPE
             c->vs.pp_sent = gpu_now_ns();
@@ -2264,6 +2474,22 @@ vs_status_fail(struct gpu_dev *g, struct gpu_ctx *c, const char *phase, int err)
         submit_finish(g, c, err);
 }
 
+#if LKL_PF
+static u32
+gpu_pf_fixed_reason(const struct gpu_ctx *c, u32 otherwise)
+{
+    if (c->blob.job != NULL)
+        return GPF_WAIT_BLOB;
+    if (c->pending_wait_ring != 0)
+        return GPF_WAIT_SYNC;
+    if (c->attach_job != NULL)
+        return GPF_WAIT_CTX_IMPORT;
+    if (c->c.fixed.tx[1] == VT_CMD_SYNC_CREATE)
+        return GPF_WAIT_CTX_SYNC_CREATE;
+    return otherwise;
+}
+#endif
+
 static void
 do_submit(struct gpu_dev *g, struct gpu_job *j)
 {
@@ -2291,6 +2517,8 @@ do_submit(struct gpu_dev *g, struct gpu_job *j)
         job_err(g, j, VGPU_RESP_ERR_UNSPEC);
         return;
     }
+    GPU_PF_DO(gpu_pf_context(c));
+    GPU_PF_DO(if (c->capset_id == GPU_CAPSET_ID) gpu_pf_venus(j, cmd.size));
     ring = (j->hdr.flags & VGPU_FLAG_INFO_RING_IDX) ? j->hdr.ring_idx : 0;
     if (ring >= c->max_rings) {
         job_err(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
@@ -2306,6 +2534,7 @@ do_submit(struct gpu_dev *g, struct gpu_job *j)
         return;
     }
     if (vt_fixed_active(&c->c)) {
+        GPU_PF_WAIT(j, gpu_pf_fixed_reason(c, GPF_WAIT_CTX_STATUS), c->id);
         ctx_park_job(g, c, j);
         return;
     }
@@ -2336,6 +2565,7 @@ do_submit(struct gpu_dev *g, struct gpu_job *j)
                     g->in_tail = NULL;
                 f->next = NULL;
                 f->deferred = 0;
+                GPU_PF_DO(gpu_pf_take(g, f));
                 vs->more[vs->nmore++] = f;
                 total += fc.size;
                 niov += f->niov;
@@ -2360,6 +2590,8 @@ do_submit(struct gpu_dev *g, struct gpu_job *j)
                     g->in_head = f;
                     if (g->in_tail == NULL)
                         g->in_tail = f;
+                    GPU_PF_DO(++g->pf_inbox_depth; f->pf_inbox_at = gpu_pf_stamp());
+                    GPU_PF_WAIT(f, GPF_WAIT_REPLAY, 0);
                 }
                 lkl_host_hlock_unlock(g->lock);
                 job_err(g, j, VGPU_RESP_ERR_OUT_OF_MEMORY);
@@ -2367,6 +2599,8 @@ do_submit(struct gpu_dev *g, struct gpu_job *j)
             }
             heap = 1;
         }
+        GPU_PF_DO(for (u32 k = 0; k < vs->nmore; k++)
+            GPU_PF_POINT(GPU_JOB_DISPATCH, vs->more[k]->pf_id, j->pf_id, 0));
 #if LKL_TARGET_GPU_PIPE
         for (u32 k = 0; k < vs->nmore; k++)
             GPIPE_BATCH_START(vs->more[k], j);
@@ -2432,7 +2666,10 @@ do_submit(struct gpu_dev *g, struct gpu_job *j)
     vs->sync_value = seq;
     vs->started_ms = gpu_now_ms();
     if (fenced && r->sync_id == 0) {
+        GPU_PF_DO(gpu_pf_submit_wait(vs, GPF_WAIT_SYNC_CREATE, c->id));
+        GPU_PF_DO(c->c.pf_job = j->pf_id);
         e = vt_sync_create_start(g, &c->c);
+        GPU_PF_DO(c->c.pf_job = 0);
         if (e != 0) {
             submit_finish(g, c, e);
             return;
@@ -2450,11 +2687,15 @@ submit_dispatch(struct gpu_dev *g, struct gpu_ctx *c)
     struct gpu_vsub *vs = &c->vs;
     int e;
 
+    GPU_PF_DO(c->c.pf_job = vs->job->pf_id);
     if (c->capset_id == GPU_CAPSET_ID) {
         e = vt_submit(g, &c->c, vs->ring, vs->seg, vs->nseg, vs->cmd_bytes, vs->sync_id, vs->sync_value);
+        GPU_PF_DO(c->c.pf_job = 0);
     } else {
         e = virgl_submit_run(g, c);
+        GPU_PF_DO(c->c.pf_job = 0);
         if (e == GPU_VIRGL_SUBMIT_PENDING) {
+            GPU_PF_DO(gpu_pf_submit_wait(vs, GPF_WAIT_SUBMIT_STATUS, c->id));
             GPU_AS_NOTE(g, started);
 #if LKL_TARGET_GPU_PIPE
             vs->pp_sent = gpu_now_ns();
@@ -2481,6 +2722,7 @@ vs_deadline_scan(struct gpu_dev *g)
     now = gpu_now_ms();
     if (now < g->vs_deadline_ms)
         return;
+    GPU_PF_VAR(pf_t, gpu_pf_stamp());
     g->vs_deadline_ms = 0;
     for (i = 0; i < GPU_CTX_TABLE; i++) {
         struct gpu_ctx *c = &g->ctx[i];
@@ -2498,6 +2740,7 @@ vs_deadline_scan(struct gpu_dev *g)
         if (g->vs_deadline_ms == 0 || deadline < g->vs_deadline_ms)
             g->vs_deadline_ms = deadline;
     }
+    GPU_PF_SPAN(GPU_WORKER, pf_t, GPF_WORK_DEADLINE, 0, 0);
 }
 
 /* ---- blobs ------------------------------------------------------------------------------------------------------------------------------------- */
@@ -2694,7 +2937,10 @@ do_blob_create(struct gpu_dev *g, struct gpu_job *j)
     c->blob.report = report;
     g->pending_blobs++;
     watch_pause(g, c);
+    GPU_PF_WAIT(j, GPF_WAIT_BLOB_REPLY, cmd.resource_id);
+    GPU_PF_DO(c->c.pf_job = j->pf_id);
     e = vt_blob_start(g, &c->c, cmd.blob_flags, cmd.size, cmd.blob_id, virgl_id);
+    GPU_PF_DO(c->c.pf_job = 0);
     if (e != 0) {
         vs_status_fail(g, c, "blob/start", e);
         return;
@@ -2721,6 +2967,7 @@ blob_status_step(struct gpu_dev *g, struct gpu_ctx *c)
         return;
     }
     vs_pending_clear(g, c);
+    GPU_PF_UNWAIT(j);
     c->blob.job = NULL;
     g->pending_blobs--;
     if (reply.peer_errno != 0) {
@@ -3023,7 +3270,9 @@ do_attach(struct gpu_dev *g, struct gpu_job *j, int attach)
             return;
         }
         watch_pause(g, c);
+        GPU_PF_WAIT(j, GPF_WAIT_IMPORT_REPLY, r->id);
         e = vt_res_import(g, &c->c, r->srv_id, r->size, r->fd, &status);
+        GPU_PF_UNWAIT(j);
         if (e != 0) {
             if (e != GB_ECANCELED)
                 GPU_IO_ERR(g);
@@ -3150,7 +3399,9 @@ handle_job(struct gpu_dev *g, struct gpu_job *j)
     u32 pp_type = 0, pp_ctx = 0;
 #endif
 
+    GPU_PF_VAR(pf_take, j->pf_take_at ? j->pf_take_at : gpu_pf_stamp());
     if (j->deferred) {                              /* handled again after the pending status of its context: counted, chained and parsed the first time */
+        GPU_PF_DO(gpu_pf_header(j, pf_take));
         j->deferred = 0;
         goto recheck;
     }
@@ -3160,11 +3411,13 @@ handle_job(struct gpu_dev *g, struct gpu_job *j)
     if (j->cursor)
         GST_ADD(g, cursor_requests, 1);
     if (job_chain(j) != 0) {
+        GPU_PF_DO(gpu_pf_header(j, pf_take));
         job_finish(g, j, 0);                        /* no memory for the chain: nothing to answer into */
         return;
     }
     if (jr(j, 0, &j->hdr, sizeof(j->hdr)) < sizeof(j->hdr)) {
         dev_memset(&j->hdr, 0, sizeof(j->hdr));
+        GPU_PF_DO(gpu_pf_header(j, pf_take));
         GST_ADD(g, malformed, 1);
         if (j->cursor)
             job_finish(g, j, 0);
@@ -3172,6 +3425,7 @@ handle_job(struct gpu_dev *g, struct gpu_job *j)
             job_resp(g, j, VGPU_RESP_ERR_UNSPEC, NULL, 0);
         return;
     }
+    GPU_PF_DO(gpu_pf_header(j, pf_take));
     GPIPE_TAKE(g, j);
 #if LKL_TARGET_GPU_PIPE
     pp_type = j->hdr.type;
@@ -3179,6 +3433,7 @@ handle_job(struct gpu_dev *g, struct gpu_job *j)
 #endif
     if (j->cursor) {                                /* cursorq: nothing is answered */
         GPIPE_START(j);
+        GPU_PF_POINT(GPU_JOB_DISPATCH, j->pf_id, 0, 0);
         if (!sc_handle(g, j))
             job_finish(g, j, 0);
         LKL_FT_END("gpu.cursor", ft0);
@@ -3220,6 +3475,7 @@ recheck:
         if (q != NULL) {
             if (j->hdr.type == VGPU_CMD_RESOURCE_FLUSH)
                 sc_flush_enter_tl0(g, j);
+            GPU_PF_WAIT(j, q->blob.job != NULL ? GPF_WAIT_BLOB : GPF_WAIT_SYNC, q->id);
             ctx_park_job(g, q, j);
             return;
         }
@@ -3230,6 +3486,7 @@ recheck:
         if (q != NULL) {
             if (j->hdr.type == VGPU_CMD_RESOURCE_FLUSH)
                 sc_flush_enter_tl0(g, j);
+            GPU_PF_WAIT(j, GPF_WAIT_LIFETIME_ORDER, q->id);
             ctx_park_job(g, q, j);
             return;
         }
@@ -3238,6 +3495,7 @@ recheck:
         struct gpu_ctx *q = lifetime_dependency(g, j);
 
         if (q != NULL) {
+            GPU_PF_WAIT(j, GPF_WAIT_LIFETIME_WRITER, q->id);
             ctx_park_job(g, q, j);
             GPU_AS_NOTE(g, drained);
             return;
@@ -3248,6 +3506,7 @@ recheck:
 
         if (hc != NULL) {
             sc_flush_enter_tl0(g, j);
+            GPU_PF_WAIT(j, GPF_WAIT_FLUSH_WRITER, hc->id);
             ctx_park_job(g, hc, j);
             GPU_AS_NOTE(g, flush_deferred);
             return;
@@ -3263,12 +3522,14 @@ recheck:
             struct gpu_ctx *fq = ctx_parked_queue(g, j);
 
             if (fq != NULL) {
+                GPU_PF_WAIT(j, GPF_WAIT_CTX_ORDER, fq->id);
                 ctx_park_job(g, fq, j);
                 GPU_AS_NOTE(g, fifo_followed);
                 GPU_RT('F', j->hdr.ctx_id, j->hdr.type & 0xffu, fq->id);     /* behind the same context's parked jobs */
                 return;
             }
             if (g->pending_attaches != 0 && (fq = pending_import_writer(g, j, pc)) != NULL) {
+                GPU_PF_WAIT(j, GPF_WAIT_PEER_IMPORT, fq->id);
                 ctx_park_job(g, fq, j);
                 GPU_AS_NOTE(g, peer_deferred);
                 return;
@@ -3277,6 +3538,7 @@ recheck:
         if (pc != NULL && pc->state == GC_LIVE && vt_fixed_active(&pc->c)) {
             /* This context's connection still owes the reply of its last submit: whatever this job sends would be answered behind it.  It waits in the context's queue (arrival order) and the worker goes on with the
              * other contexts' jobs, the scanout and the events; vs_status_step replays it when the status is done. */
+            GPU_PF_WAIT(j, gpu_pf_fixed_reason(pc, GPF_WAIT_CTX_STATUS), pc->id);
             ctx_park_job(g, pc, j);
             GPU_AS_NOTE(g, deferred);
             GPU_RT('p', j->hdr.ctx_id, j->hdr.type & 0xffu, pc->id);        /* parked in its own context's queue */
@@ -3299,6 +3561,7 @@ recheck:
                     peer = &g->ctx[s];
                     if (peer->state != GC_LIVE || peer->retire.job != NULL || !vt_fixed_active(&peer->c))
                         continue;
+                    GPU_PF_WAIT(j, gpu_pf_fixed_reason(peer, GPF_WAIT_PEER_STATUS), peer->id);
                     ctx_park_job(g, peer, j);
                     GPU_AS_NOTE(g, peer_deferred);
                     GPU_RT('q', j->hdr.ctx_id, j->hdr.type & 0xffu, peer->id);     /* parked in a PEER's queue */
@@ -3308,6 +3571,19 @@ recheck:
         }
     }
     GPIPE_START(j);
+    GPU_PF_DO({
+        u64 t = gpu_pf_stamp();
+
+        if (t) {
+            u32 res;
+
+            GPU_PF_REC(GPU_JOB_DISPATCH, t, j->pf_id, 0, 0);
+            res = job_resource(j);
+
+            if (res)
+                GPU_PF_REC(GPU_JOB_RESOURCE, t, j->pf_id, res, j->hdr.type);
+        }
+    });
     ft_type = j->hdr.type;                          /* the job may be recycled once answered */
     switch (j->hdr.type) {
     case VGPU_CMD_GET_DISPLAY_INFO:   do_display_info(g, j); break;
@@ -3421,6 +3697,7 @@ handle_event(struct gpu_dev *g, const struct gpu_evt *ev)
         vt_fd_close(g, r->bell_fd);
         r->bell_fd = -1;
         r->bell_gen = 0;
+        GPU_PF_DO(r->pf_observed = ev->pf_observed);
         ring_complete_upto(g, c, r, r->bell_seq,
 #if LKL_TARGET_GPU_PIPE
                            ev->bell_tsc
@@ -3429,6 +3706,7 @@ handle_event(struct gpu_dev *g, const struct gpu_evt *ev)
 #endif
         );
         if (r->head != NULL && (c->retire.job != NULL || vt_fixed_active(&c->c))) {
+            GPU_PF_DO(gpu_pf_rewait_start(c, ring));
             c->rewait_rings |= 1ull << ring;        /* the next SYNC_WAIT shares the owned socket */
             return;
         }
@@ -3503,6 +3781,8 @@ handle_event(struct gpu_dev *g, const struct gpu_evt *ev)
 static void
 evq_push(struct gpu_dev *g, u64 cookie, lkl_s64 data, u32 flags, u64 bell_tsc)
 {
+    GPU_PF_VAR(pf_now, bell_tsc && GPU_CK_KIND(cookie) == GPU_CK_BELL ? lkl_pf_tsc_ns(bell_tsc) : 0);
+    GPU_PF_VAR(pf_observed, pf_now ? gpu_pf_sample(pf_now) : gpu_pf_stamp());
     (void)bell_tsc;
     lkl_host_hlock_lock(g->lock);
     if (g->evq_tail - g->evq_head < g->evq_cap) {
@@ -3511,10 +3791,13 @@ evq_push(struct gpu_dev *g, u64 cookie, lkl_s64 data, u32 flags, u64 bell_tsc)
         e->cookie = cookie;
         e->data = data;
         e->flags = flags;
+        GPU_PF_DO(e->pf_observed = pf_observed);
 #if LKL_TARGET_GPU_PIPE
         e->bell_tsc = bell_tsc;
 #endif
         g->evq_tail++;
+        GPU_PF_DO(if (pf_observed) GPU_PF_REC(GPU_EVENT_OBSERVE, pf_observed,
+                      cookie, flags, g->evq_tail - g->evq_head));
     } else {
         g->evq_dropped++;                           /* cannot happen: at most one armed registration per ring and per context */
     }
@@ -3530,6 +3813,7 @@ evq_pop(struct gpu_dev *g, struct gpu_evt *out)
     if (g->evq_tail != g->evq_head) {
         *out = g->evq[g->evq_head % g->evq_cap];
         g->evq_head++;
+        GPU_PF_SPAN(GPU_EVENT_TAKE, out->pf_observed, out->cookie, out->flags, g->evq_tail - g->evq_head);
         have = 1;
     }
     lkl_host_hlock_unlock(g->lock);
@@ -3555,6 +3839,7 @@ inbox_pop(struct gpu_dev *g)
                     g->in_tail = prev;
                 p->next = NULL;
                 g->lane_skips++;
+                GPU_PF_DO(gpu_pf_take(g, p));
                 GPU_AS_NOTE(g, cursor_first);
                 lkl_host_hlock_unlock(g->lock);
                 return p;
@@ -3566,6 +3851,7 @@ inbox_pop(struct gpu_dev *g)
         if (g->in_head == NULL)
             g->in_tail = NULL;
         j->next = NULL;
+        GPU_PF_DO(gpu_pf_take(g, j));
     }
     lkl_host_hlock_unlock(g->lock);
     return j;
@@ -3588,6 +3874,7 @@ inbox_pop_cursor(struct gpu_dev *g)
             if (g->in_tail == p)
                 g->in_tail = prev;
             p->next = NULL;
+            GPU_PF_DO(gpu_pf_take(g, p));
             lkl_host_hlock_unlock(g->lock);
             return p;
         }
@@ -3612,7 +3899,11 @@ gpu_wait_service(struct gpu_dev *g)
         return;
     g->in_service = 1;
     while (served < 64u && (j = inbox_pop_cursor(g)) != NULL) {
-        handle_job(g, j);
+        GPU_PF_VAR(pf_outer_job, g->pf_worker_job);
+
+        GPU_PF_DO(g->pf_worker_job = j->pf_id);
+        GPU_PF_WORK(GPF_WORK_CURSOR_IN_WAIT, j->pf_id, handle_job(g, j));
+        GPU_PF_DO(g->pf_worker_job = pf_outer_job);
         served++;
         GPU_AS_NOTE(g, cursor_in_wait);
     }
@@ -3825,17 +4116,23 @@ gpu_worker(void *arg)
             gpu_trace_window(g);
             vs_deadline_scan(g);
             if (g->nscanout_releases != 0 && !vt_fixed_active(&g->virgl_anchor))
-                gpu_virgl_scanout_release(g, g->scanout_releases[--g->nscanout_releases]);
-            GPIPE_BUSY(GPW_RB, sc_readback_done(g));     /* async GET completion commits only on this worker */
+                GPU_PF_WORK(GPF_WORK_RELEASE, 0,
+                    gpu_virgl_scanout_release(g, g->scanout_releases[--g->nscanout_releases]));
+#if LKL_PF
+            if (__atomic_load_n(&g->sc.rb_state, __ATOMIC_ACQUIRE) == 2)
+                GPU_PF_BUSY(GPW_RB, GPF_WORK_RB, g->sc.pf_rb_frame, sc_readback_done(g));
+            else
+#endif
+                GPIPE_BUSY(GPW_RB, sc_readback_done(g));
             retire_tick(g);
-            GPIPE_BUSY(GPW_TICK, sc_tick(g));
+            GPU_PF_BUSY(GPW_TICK, GPF_WORK_TICK, 0, sc_tick(g));
             if (event_burst < 8 && evq_pop(g, &ev)) {
                 event_burst++;
                 lkl_mw_found(&mw, &g->kick);
                 {
                     lkl_u64 ft0 = lkl_ft_tsc();
 
-                    GPIPE_BUSY(GPW_EVENT, handle_event(g, &ev));
+                    GPU_PF_BUSY(GPW_EVENT, GPF_WORK_EVENT, ev.cookie, handle_event(g, &ev));
                     LKL_FT_END("gpu.event", ft0);
                 }
                 continue;
@@ -3845,7 +4142,9 @@ gpu_worker(void *arg)
                 event_burst = 0;
                 lkl_mw_found(&mw, &g->kick);
                 GPIPE_POP(g);
-                GPIPE_BUSY(GPW_JOB, handle_job(g, j));
+                GPU_PF_DO(g->pf_worker_job = j->pf_id);
+                GPU_PF_BUSY(GPW_JOB, GPF_WORK_JOB, j->pf_id, handle_job(g, j));
+                GPU_PF_DO(g->pf_worker_job = 0);
                 continue;
             }
             if (event_burst == 8) {
@@ -3870,7 +4169,7 @@ gpu_worker(void *arg)
                 if (d < ms)
                     ms = (u32)d;
             }
-            GPIPE_IDLE((void)lkl_mw_wait_ms_teardown(&mw, &g->kick, seen, ms));
+            GPU_PF_IDLE((void)lkl_mw_wait_ms_teardown(&mw, &g->kick, seen, ms));
         }
     }
     __atomic_store_n(&g->worker_td, NULL, __ATOMIC_RELEASE);
@@ -3894,20 +4193,27 @@ gpu_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
 
     if (q != 0 && g->sc.cfg_w == 0) {               /* cursorq without a scanout: no cursors exist; nothing to answer */
         GST_ADD(g, cursor_requests, 1);
+        GPU_PF_VAR(pf_id, gpu_pf_bypass(req, 1));
         dev_virtio_req_complete(req, 0);
+        GPU_PF_POINT(GPU_JOB_ANSWER, pf_id, 0, 0);
         return 0;
     }
+    GPU_PF_VAR(pf_inbox_at, gpu_pf_stamp());
     j = job_get(g);
     if (j == NULL || __atomic_load_n(&g->stopping, __ATOMIC_ACQUIRE)) {
         if (j != NULL)
             job_put(g, j);
+        GPU_PF_VAR(pf_id, gpu_pf_bypass(req, j == NULL ? 2 : 3));
         dev_virtio_req_complete(req, 0);
+        GPU_PF_POINT(GPU_JOB_ANSWER, pf_id, 0, 0);
         return 0;
     }
     j->req = req;
+    GPU_PF_DO(j->pf_id = dev_virtio_pf_job(req, &j->pf_vq, &j->pf_metadata_window));
     j->cursor = q != 0;
     j->ft_enq = lkl_ft_tsc();
     GPIPE_ENQ(j);
+    GPU_PF_DO(j->pf_inbox_at = pf_inbox_at);
     SJ_ENQ(j);
 #if LKL_GPU_FENCE_TRACE
     j->rx_ns = gpu_now_ns();
@@ -3919,6 +4225,9 @@ gpu_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
     else
         g->in_head = j;
     g->in_tail = j;
+    GPU_PF_DO(++g->pf_inbox_depth);
+    GPU_PF_DO(if (pf_inbox_at) GPU_PF_REC(GPU_JOB_ENQUEUE, pf_inbox_at,
+                  j->pf_id, j->pf_vq, g->pf_inbox_depth));
     lkl_host_hlock_unlock(g->lock);
     gpu_kick(g);
     return 0;
@@ -3971,10 +4280,13 @@ gpu_shutdown(struct dev_vdev *dev)
     __atomic_store_n(&g->stopping, 1, __ATOMIC_RELEASE);
     while ((j = g->in_head) != NULL) {              /* queued work is dropped: the guest is gone */
         g->in_head = j->next;
+        GPU_PF_UNWAIT(j);
+        GPU_PF_POINT(GPU_JOB_CANCEL, j->pf_id, 0, 0);
         j->next = g->free_jobs;
         g->free_jobs = j;
     }
     g->in_tail = NULL;
+    GPU_PF_DO(g->pf_inbox_depth = 0);
     lkl_host_hlock_unlock(g->lock);
     gpu_kick(g);
     if (g->worker_up) {

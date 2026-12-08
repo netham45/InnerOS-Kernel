@@ -16,6 +16,26 @@
 #include "lkl_prof.h"
 #include <asm/lkl_vdso32_bridge.h>
 
+#if defined(LKL_PF) && LKL_PF
+#include "lkl_pf.h"
+enum {
+#define PF_KIND(name, value, desc) name = value,
+#include "lkl_pf_kinds_sys.h"
+#undef PF_KIND
+};
+
+struct vec_pf_call {
+    u64 enter, ext_end, nr;
+    u32 tid, flags;
+    int done;
+};
+
+void vec_pf_trace_syscall(u32 tid, u64 enter, u64 end, u64 nr, u64 result, u32 flags);
+void vec_pf_fetch(void *td);
+void vec_pf_retval(void *td);
+static void vec_pf_ext_edge(struct lkl_ktask *kt, int returning);
+#endif
+
 int lkl_call_on_stack(void *top, int (*fn)(void *), void *arg);      /* core/entry/fault.c */
 
 struct lkl_vec_stats vec_stats;
@@ -233,7 +253,13 @@ vec_stack_fn(void *arg)
     lkl_prof(LKL_PROF_LINUX_BEGIN, (u64)(unsigned long)r->kt, c->kind);
     switch (c->kind) {
     case VC_SYSCALL:
+#if defined(LKL_PF) && LKL_PF
+        vec_pf_ext_edge(r->kt, 0);
+#endif
         c->action = lkl_ext_user_syscall(task, &c->regs);
+#if defined(LKL_PF) && LKL_PF
+        vec_pf_ext_edge(r->kt, 1);
+#endif
         break;
     case VC_PFAULT:
         c->action = lkl_ext_user_page_fault(task, c->address, c->error_code, &c->regs);
@@ -301,6 +327,12 @@ vec_frame_entry(void *arg)
 static struct kt_slot {
     struct lkl_ktask *kt;
     u32 tid;
+#if defined(LKL_PF) && LKL_PF
+    /* Only the owning native thread touches these while the endpoint is live. */
+    struct vec_pf_call *pf_call;
+    u64 pf_fetch, pf_vec_exit, pf_user;
+    u32 pf_uticks;
+#endif
 } kt_table[KT_SLOTS];                                   /* pointer and published TID, read atomically */
 
 static unsigned
@@ -356,8 +388,13 @@ lkl_vec_ktask_set_native(struct lkl_ktask *kt, void *td, void *proc)
     kt->native.tid = FLD32(td, VK->thread_td_tid);
     kt->native.pid = (s32)FLD32(proc, VK->proc_p_pid);
     kt->native.cookie = kt;
-    if (slot != NULL)
+    if (slot != NULL) {
+#if defined(LKL_PF) && LKL_PF
+        slot->pf_call = NULL;
+        slot->pf_fetch = slot->pf_vec_exit = slot->pf_user = 0;
+#endif
         __atomic_store_n(&slot->tid, kt->native.tid, __ATOMIC_RELEASE);
+    }
 }
 
 void
@@ -389,6 +426,172 @@ vec_ktask_of(void *td)
         return NULL;                                   /* do not dereference a stale endpoint */
     return kt->native.td == td ? kt : NULL;
 }
+
+#if defined(LKL_PF) && LKL_PF
+static int
+vec_pf_same_window(u64 start, u64 end)
+{
+    return start && start <= end && lkl_pf_window(start) == lkl_pf_window(end);
+}
+
+static void
+vec_pf_user_enter(struct kt_slot *slot, void *td, void *tf, u32 tid, u64 now)
+{
+    u64 start = slot->pf_user, user_ns = ~(u64)0;
+
+    slot->pf_user = 0;
+    if (!vec_pf_same_window(start, now))
+        return;
+    if (VK->thread_td_uticks != LKL_KABI_ABSENT && VK->k_UTICK_NS)
+        user_ns = (u64)(u32)(FLD32(td, VK->thread_td_uticks) - slot->pf_uticks) * VK->k_UTICK_NS;
+    lkl_pf_rec(SYS_USER, tid, start, now, slot->tid, user_ns, TF64(tf, tf_rip));
+}
+
+static void
+vec_pf_user_leave(struct kt_slot *slot, void *td, u64 now)
+{
+    if (VK->thread_td_uticks != LKL_KABI_ABSENT && VK->k_UTICK_NS)
+        slot->pf_uticks = FLD32(td, VK->thread_td_uticks);
+    slot->pf_user = now;
+}
+
+void
+vec_pf_fetch(void *td)
+{
+    u64 now = lkl_pf_now_ns();
+    struct lkl_ktask *kt;
+    struct kt_slot *slot;
+
+    if (!lkl_pf_on(now))
+        return;
+    kt = vec_ktask_of(td);
+    if (!kt || !(slot = kt_find(kt)))
+        return;
+    vec_pf_user_enter(slot, td, TD_FRAME(td), kt->linux_tid, now);
+    slot->pf_fetch = now;
+}
+
+void
+vec_pf_retval(void *td)
+{
+    u64 now = lkl_pf_now_ns();
+    struct lkl_ktask *kt;
+    struct kt_slot *slot;
+
+    if (!lkl_pf_on(now))
+        return;
+    kt = vec_ktask_of(td);
+    if (!kt || !(slot = kt_find(kt)))
+        return;
+    if (vec_pf_same_window(slot->pf_vec_exit, now))
+        lkl_pf_rec(SYS_NATIVE, kt->linux_tid, slot->pf_vec_exit, now, 1, slot->tid, 0);
+    slot->pf_vec_exit = slot->pf_fetch = 0;
+    vec_pf_user_leave(slot, td, now);
+}
+
+static void
+vec_pf_begin(struct vec_pf_call *p, struct lkl_ktask *kt, void *td,
+             u64 now, u64 nr, const struct lkl_vec_regs *regs, u32 flags)
+{
+    struct kt_slot *slot;
+
+    p->tid = kt->linux_tid;
+    p->nr = nr;
+    p->flags = flags;
+    if (!lkl_pf_on(now))
+        return;
+    p->enter = now;
+    slot = kt_find(kt);
+    if (slot) {
+        if (vec_pf_same_window(slot->pf_fetch, now))
+            lkl_pf_rec(SYS_NATIVE, p->tid, slot->pf_fetch, now, 0, slot->tid, 0);
+        else
+            vec_pf_user_enter(slot, td, TD_FRAME(td), p->tid, now);
+        slot->pf_fetch = 0;
+        slot->pf_call = p;
+    }
+    lkl_pf_rec(SYS_ENTER, p->tid, now, now, nr, kt->native.tid, flags);
+    if (flags & LKL_TRACE_FLAG_IA32)
+        lkl_pf_rec(SYS_ARGS, p->tid, now, now, (u32)regs->rbx, (u32)regs->rcx, (u32)regs->rdx);
+    else
+        lkl_pf_rec(SYS_ARGS, p->tid, now, now, regs->rdi, regs->rsi, regs->rdx);
+}
+
+static void
+vec_pf_ext_edge(struct lkl_ktask *kt, int returning)
+{
+    u64 now = lkl_pf_now_ns();
+    struct kt_slot *slot;
+    struct vec_pf_call *p;
+
+    if (!lkl_pf_on(now))
+        return;
+    slot = kt_find(kt);
+    if (!slot || !(p = slot->pf_call) || !vec_pf_same_window(p->enter, now))
+        return;
+    if (returning)
+        p->ext_end = now;
+    else
+        lkl_pf_rec(SYS_STAGE, p->tid, p->enter, now, 9, p->nr, 0);
+}
+
+static void
+vec_pf_complete(struct vec_pf_call *p, void *td, u64 result, u32 flags, int left)
+{
+    u64 now;
+    struct lkl_ktask *kt;
+    struct kt_slot *slot;
+    int active;
+
+    if (p->done)
+        return;
+    now = lkl_pf_now_ns();
+    active = lkl_pf_on(now);
+    if (!p->enter && !active)
+        return;
+    p->done = 1;
+    /* A lifecycle hook may have replaced or detached the endpoint. */
+    kt = vec_ktask_of(td);
+    slot = kt ? kt_find(kt) : NULL;
+    if (slot && slot->pf_call == p)
+        slot->pf_call = NULL;
+    if (active) {
+        if (vec_pf_same_window(p->ext_end, now))
+            lkl_pf_rec(SYS_STAGE, p->tid, p->ext_end, now, 10, p->nr, 0);
+        vec_pf_trace_syscall(p->tid, p->enter, now, p->nr, result, p->flags | flags);
+        if (!left && slot) {
+            slot->pf_vec_exit = now;
+            vec_pf_user_leave(slot, td, now);
+        }
+    }
+}
+
+static void
+vec_pf_terminal(void *td, struct lkl_ktask *kt)
+{
+    struct kt_slot *slot = kt_find(kt);
+
+    if (slot && slot->pf_call)
+        vec_pf_complete(slot->pf_call, td, 0, LKL_TRACE_FLAG_NORETURN, 1);
+}
+
+static void
+vec_pf_other_boundary(void *td, struct lkl_ktask *kt, int returning)
+{
+    u64 now = lkl_pf_now_ns();
+    struct kt_slot *slot;
+
+    if (!lkl_pf_on(now))
+        return;
+    slot = kt_find(kt);
+    if (!slot || slot->pf_call)
+        return;
+    if (returning)
+        vec_pf_user_leave(slot, td, now);
+    else
+        vec_pf_user_enter(slot, td, TD_FRAME(td), kt->linux_tid, now);
+}
+#endif
 
 void
 lkl_vec_pri_end(struct lkl_ktask *kt)
@@ -423,6 +626,10 @@ static void
 leave_dead(void *td)
 {
     struct lkl_ktask *kt = vec_ktask_of(td);
+#if defined(LKL_PF) && LKL_PF
+    if (kt != NULL)
+        vec_pf_terminal(td, kt);
+#endif
 
     VEC_STAT(dead_exits);
     if (kt != NULL && vec_ops != NULL && vec_ops->dead_exit != NULL)
@@ -781,6 +988,10 @@ vec_handle(void *td, struct lkl_ktask *kt, struct vec_call *c)
     int pri_lent = 0;
     long action;
     u64 linux_result;
+#if defined(LKL_PF) && LKL_PF
+    if (c->kind != VC_SYSCALL)
+        vec_pf_other_boundary(td, kt, 0);
+#endif
 
     if (lkl_host_is_dead()) {
         leave_dead(td);
@@ -873,6 +1084,10 @@ vec_handle(void *td, struct lkl_ktask *kt, struct vec_call *c)
         VEC_STAT(ext_errors);
         c->regs.rax = (u64)action;
     } else if (action > 0) {
+#if defined(LKL_PF) && LKL_PF
+        if (action == LKL_EXT_USER_EXIT)
+            vec_pf_terminal(td, kt);
+#endif
         if (action > LKL_EXT_USER_FORK_CHILD) {
             VEC_STAT(ext_errors);           /* DEFER_* never occur with synchronous projection */
             c->regs.rax = (u64)(-(long long)LKL_VEC_ENOSYS_LINUX);
@@ -918,6 +1133,10 @@ vec_handle(void *td, struct lkl_ktask *kt, struct vec_call *c)
      * Linux run its exit-to-user work, which ends in the EXIT lifecycle action. */
     if (vec_dying(td) && !__atomic_load_n(&kt->killed, __ATOMIC_ACQUIRE))
         return vec_kill_resume(td, kt);
+#if defined(LKL_PF) && LKL_PF
+    if (c->kind != VC_SYSCALL)
+        vec_pf_other_boundary(td, kt, 1);
+#endif
     return 0;
 }
 
@@ -949,6 +1168,10 @@ vec_ia32(void *td, struct lkl_ktask *kt, void *tf, u64 gate, u32 cs32)
     u64 trace_t0 = 0;
     u64 native_rsp = 0;
     int left;
+#if defined(LKL_PF) && LKL_PF
+    struct vec_pf_call pf = { 0 };
+    u64 pf_enter = lkl_pf_now_ns();
+#endif
     if (!gate)
         VEC_STAT(int80_served);
     if (gate || TF64(tf, tf_cs) != VK->k_UCODESEL)
@@ -963,6 +1186,9 @@ vec_ia32(void *td, struct lkl_ktask *kt, void *tf, u64 gate, u32 cs32)
         vec_vdso32_unwind(tf, &c.regs, gate + LKL_VDSO32_RETURN, cs32);
     }
     c.regs.rax = priv;                          /* the image's rax is the number Linux runs; the arguments stay in ebx/ecx/edx where Linux reads them */
+#if defined(LKL_PF) && LKL_PF
+    vec_pf_begin(&pf, kt, td, pf_enter, nr, &c.regs, LKL_TRACE_FLAG_IA32);
+#endif
     if (vec_trace_on()) {
         trace_t0 = vec_trace_tsc();
         kt->fault_valid = 0;
@@ -974,6 +1200,9 @@ vec_ia32(void *td, struct lkl_ktask *kt, void *tf, u64 gate, u32 cs32)
             vec_vdso32_return(tf, gate, cs32, native_rsp);
         if (trace_t0 != 0)
             vec_trace_syscall(kt, (u32)nr, trace_t0, (s32)c.regs.rax, LKL_TRACE_FLAG_IA32 | LKL_TRACE_FLAG_FAST);
+#if defined(LKL_PF) && LKL_PF
+        vec_pf_complete(&pf, td, (u64)(long long)(s32)c.regs.rax, LKL_TRACE_FLAG_FAST, 0);
+#endif
         return LKL_VEC_EJUSTRETURN;
     case VF_DEAD:
         leave_dead(td);
@@ -986,6 +1215,11 @@ vec_ia32(void *td, struct lkl_ktask *kt, void *tf, u64 gate, u32 cs32)
         vec_vdso32_return(tf, gate, cs32, native_rsp);
     if (!left && !gate && (u32)c.regs.rax == (u32)-LKL_VEC_ENOSYS_LINUX)
         VEC_STAT(int80_enosys);
+#if defined(LKL_PF) && LKL_PF
+    vec_pf_complete(&pf, td, (u64)(long long)(s32)c.regs.rax,
+                    left || ((nr == 11 || nr == 358) && (s32)c.regs.rax >= 0) ?
+                    LKL_TRACE_FLAG_NORETURN : 0, left);
+#endif
     if (trace_t0 != 0) {
         int noret = left || ((nr == 11 || nr == 358) && (s32)c.regs.rax >= 0);
         vec_trace_syscall(kt, (u32)nr, trace_t0,
@@ -1035,6 +1269,10 @@ lkl_dispatch(void *td, void *uap)
     struct vec_call c;
     void *tf = TD_FRAME(td);
     u64 t_trace = 0, nr_trace = 0;
+#if defined(LKL_PF) && LKL_PF
+    struct vec_pf_call pf = { 0 };
+    u64 pf_enter = lkl_pf_now_ns();
+#endif
 
     (void)uap;
     VEC_STAT(syscalls);
@@ -1044,6 +1282,9 @@ lkl_dispatch(void *td, void *uap)
         __atomic_fetch_or(&FLD32(TD_PCB(td), VK->pcb_pcb_flags), VK->k_PCB_FULL_IRET, __ATOMIC_RELAXED);
         return LKL_VEC_EJUSTRETURN;
     }
+#if defined(LKL_PF) && LKL_PF
+    vec_pf_entry(kt, tf, LKL_PF_CPU_PC_ENTRY);
+#endif
     if (TF64(tf, tf_cs) != VK->k_UCODESEL || vec_entry_is_int80(tf))
         return vec_int80(td, kt, tf);
     if (kt->ia32_process) {
@@ -1056,6 +1297,9 @@ lkl_dispatch(void *td, void *uap)
     c.kind = VC_SYSCALL;
     c.t0 = lkl_vec_perf_on() ? perf_tsc() : 0;
     lkl_vec_regs_from_tf(tf, TD_PCB(td), TF64(tf, tf_rax), &c.regs);
+#if defined(LKL_PF) && LKL_PF
+    vec_pf_begin(&pf, kt, td, pf_enter, c.regs.orig_rax, &c.regs, 0);
+#endif
     if (__builtin_expect(__atomic_load_n(&ept_track, __ATOMIC_RELAXED), 0))
         ept_begin(kt, &c.regs);
     lkl_prof(LKL_PROF_SYS_ENTER, (u64)(unsigned long)kt, c.regs.orig_rax | ((c.regs.rsi & 0xffff) << 16));      /* arg: nr | (rsi << 16): the futex op */
@@ -1081,6 +1325,9 @@ lkl_dispatch(void *td, void *uap)
             ept_end(kt, 1);
         if (t_trace != 0)
             vec_trace_syscall(kt, (lkl_u32)nr_trace, t_trace, (lkl_s64)c.regs.rax, LKL_TRACE_FLAG_FAST);
+#if defined(LKL_PF) && LKL_PF
+        vec_pf_complete(&pf, td, c.regs.rax, LKL_TRACE_FLAG_FAST, 0);
+#endif
         return LKL_VEC_EJUSTRETURN;
     case VF_DEAD:
         leave_dead(td);                 /* does not return in the kernel */
@@ -1099,6 +1346,11 @@ lkl_dispatch(void *td, void *uap)
 
             vec_trace_syscall(kt, (lkl_u32)nr, t_trace, nret ? 0 : (lkl_s64)c.regs.rax, nret ? LKL_TRACE_FLAG_NORETURN : 0);
         }
+#if defined(LKL_PF) && LKL_PF
+        vec_pf_complete(&pf, td, c.regs.rax,
+                        left || ((pf.nr == 59 || pf.nr == 322) && (long long)c.regs.rax >= 0) ?
+                        LKL_TRACE_FLAG_NORETURN : 0, left);
+#endif
     }
     if (__builtin_expect(__atomic_load_n(&ept_track, __ATOMIC_RELAXED), 0))
         ept_end(kt, 0);

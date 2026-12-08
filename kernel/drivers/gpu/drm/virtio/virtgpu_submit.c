@@ -19,6 +19,7 @@
 #include <drm/virtgpu_drm.h>
 
 #include "virtgpu_drv.h"
+#include "virtgpu_pf.h"
 
 struct virtio_gpu_submit_post_dep {
 	struct drm_syncobj *syncobj;
@@ -45,6 +46,23 @@ struct virtio_gpu_submit {
 	u32 ring_idx;
 	void *buf;
 };
+
+#if defined(LKL_PF) && LKL_PF
+static int pf_exec_phase_end(struct virtio_gpu_submit *submit, u64 start,
+			     unsigned int phase, int ret)
+{
+	if (start)
+		pf_drm_end(LKL_PF_DRM_EXEC_WAIT, start, submit->vfpriv->ctx_id, phase, ret);
+	return ret;
+}
+
+#define VIRTGPU_EXEC_PHASE(submit, phase, has_wait, expr) ({		\
+	u64 __pf_start = (has_wait) ? pf_drm_start() : 0;			\
+	pf_exec_phase_end(submit, __pf_start, phase, (expr));		\
+})
+#else
+#define VIRTGPU_EXEC_PHASE(submit, phase, has_wait, expr) (expr)
+#endif
 
 static int virtio_gpu_do_fence_wait(struct virtio_gpu_submit *submit,
 				    struct dma_fence *in_fence)
@@ -514,19 +532,25 @@ int virtio_gpu_execbuffer_ioctl(struct drm_device *dev, void *data,
 	struct virtio_gpu_submit submit;
 	u32 ring_idx = 0;
 	int ret = -EINVAL;
+#if defined(LKL_PF) && LKL_PF
+	u64 pf_start = pf_drm_start();
+	u64 pf_out_fence = 0;
+#endif
 
-	if (!vgdev->has_virgl_3d)
-		return -ENOSYS;
+	if (!vgdev->has_virgl_3d) {
+		ret = -ENOSYS;
+		goto out;
+	}
 
 	if (exbuf->flags & ~VIRTGPU_EXECBUF_FLAGS)
-		return ret;
+		goto out;
 
 	if (exbuf->flags & VIRTGPU_EXECBUF_RING_IDX) {
 		if (exbuf->ring_idx >= vfpriv->num_rings)
-			return ret;
+			goto out;
 
 		if (!vfpriv->base_fence_ctx)
-			return ret;
+			goto out;
 
 		fence_ctx = vfpriv->base_fence_ctx;
 		ring_idx = exbuf->ring_idx;
@@ -564,7 +588,8 @@ int virtio_gpu_execbuffer_ioctl(struct drm_device *dev, void *data,
 	if (ret)
 		goto cleanup;
 
-	ret = virtio_gpu_parse_deps(&submit);
+	ret = VIRTGPU_EXEC_PHASE(&submit, 1, exbuf->num_in_syncobjs,
+				 virtio_gpu_parse_deps(&submit));
 	if (ret)
 		goto cleanup;
 
@@ -573,20 +598,25 @@ int virtio_gpu_execbuffer_ioctl(struct drm_device *dev, void *data,
 	 * optimize the path by proceeding directly to the submission
 	 * to virtio after the waits.
 	 */
-	ret = virtio_gpu_wait_in_fence(&submit);
+	ret = VIRTGPU_EXEC_PHASE(&submit, 2, exbuf->flags & VIRTGPU_EXECBUF_FENCE_FD_IN,
+				 virtio_gpu_wait_in_fence(&submit));
 	if (ret)
 		goto cleanup;
 
-	ret = virtio_gpu_lock_buflist(&submit);
+	ret = VIRTGPU_EXEC_PHASE(&submit, 3, submit.buflist, virtio_gpu_lock_buflist(&submit));
 	if (ret)
 		goto cleanup;
-	ret = virtio_gpu_wait_shared_venus(&submit);
+	ret = VIRTGPU_EXEC_PHASE(&submit, 4, submit.buflist, virtio_gpu_wait_shared_venus(&submit));
 	if (ret) {
 		virtio_gpu_array_unlock_resv(submit.buflist);
 		goto cleanup;
 	}
 
 	virtio_gpu_submit(&submit);
+#if defined(LKL_PF) && LKL_PF
+	if (pf_start && submit.out_fence)
+		pf_out_fence = READ_ONCE(submit.out_fence->fence_id);
+#endif
 
 	/*
 	 * Set up user-out data after submitting the job to optimize
@@ -598,5 +628,12 @@ int virtio_gpu_execbuffer_ioctl(struct drm_device *dev, void *data,
 cleanup:
 	virtio_gpu_cleanup_submit(&submit);
 
+out:
+#if defined(LKL_PF) && LKL_PF
+	if (pf_start)
+		pf_drm_end(LKL_PF_DRM_EXEC, pf_start,
+			   ((u64)(vfpriv ? vfpriv->ctx_id : 0) << 32) | ring_idx,
+			   exbuf->size, pf_out_fence);
+#endif
 	return ret;
 }

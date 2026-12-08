@@ -22,6 +22,15 @@
 #include "lkl_mw.h"
 #include "lkl_ft.h"
 #include "lkl_target.h"
+#if defined(LKL_PF) && LKL_PF
+#include "lkl_pf.h"
+extern u32 lkl_pf_blk_gtid(void);        /* valid on this synchronous virtio notify path */
+enum {
+#define PF_KIND(name, value, fields) name = value,
+#include "lkl_pf_kinds_mem.h"
+#undef PF_KIND
+};
+#endif
 
 extern int lkl_printf(const char *fmt, ...);        /* the core log ring (host_log.c); mocked by the host tests */
 
@@ -136,8 +145,10 @@ struct dev_blk {
     int open_err;
     int nworkers;
     u32 ft_inflight;                    /* queued + in service, for the "#blk.qdepth" value site */
-#if DEV_BLK_PROFILE
+#if DEV_BLK_PROFILE || (defined(LKL_PF) && LKL_PF)
     u32 disk_unit;                       /* block registration order: vda, vdb, ... */
+#endif
+#if DEV_BLK_PROFILE
     struct dev_blk_profile profile;
 #endif
     /* write-back cache (all under lock) */
@@ -168,8 +179,63 @@ enum blk_idle_reason {
     BLK_IDLE_UNEXPLAINED,
 };
 #endif
-#if DEV_BLK_PROFILE
+#if DEV_BLK_PROFILE || (defined(LKL_PF) && LKL_PF)
 static u32 blk_disk_unit;
+#endif
+#if defined(LKL_PF) && LKL_PF
+
+static inline u64
+blk_pf_time(u64 tsc)
+{
+    return tsc ? lkl_pf_tsc_ns(tsc) : lkl_pf_now_ns();
+}
+
+static inline u32
+blk_pf_tid(u32 gtid)
+{
+    return gtid ? gtid : lkl_pf_btid();
+}
+
+static void
+blk_pf_complete(const struct dev_blk *b, u64 seq, u32 gtid, u64 tsc, unsigned status)
+{
+    u64 t = blk_pf_time(tsc);
+
+    if (lkl_pf_on(t))
+        lkl_pf_rec(MEM_BLK_COMPLETE, blk_pf_tid(gtid), t, t, seq, b->disk_unit, status);
+}
+
+/* The backend span is common to each request in a merged write. True
+ * kern_preadv spans are nested in it, and a swap cache hit never enters it. */
+static inline int
+blk_backend_request(struct dev_blk *b, const struct blk_job *first, struct dev_blk_req *io)
+{
+    u64 t0 = lkl_pf_now_ns();
+    int sample = lkl_pf_on(t0);
+    int result = b->be.request(b->be.ctx, io);
+
+    if (sample) {
+        u64 t1 = lkl_pf_now_ns();
+
+        for (const struct blk_job *j = first; j; j = j->batch_next)
+            lkl_pf_rec(MEM_BLK_BACKEND, blk_pf_tid(j->io.pf_gtid), t0, t1,
+                       j->seq, b->disk_unit, (u32)result);
+    }
+    return result;
+}
+
+static void
+blk_pf_abort(const struct dev_blk *b, u64 seq, u32 gtid, unsigned status)
+{
+    u64 t = lkl_pf_now_ns();
+
+    if (lkl_pf_on(t))
+        lkl_pf_rec(MEM_BLK_ABORT, blk_pf_tid(gtid), t, t, seq, b->disk_unit, status);
+}
+#else
+#define blk_backend_request(b, first, io) ((b)->be.request((b)->be.ctx, (io)))
+#endif
+#if DEV_BLK_PROFILE
 
 /* Called only with b->lock held. Count individual requests, not host batches. */
 static void
@@ -729,6 +795,9 @@ blk_drop_queue(struct dev_blk *b, struct blk_queue *q)
 
     while ((job = q->first) != NULL) {
         q->first = job->next;
+#if defined(LKL_PF) && LKL_PF
+        blk_pf_abort(b, job->seq, job->io.pf_gtid, DEV_BLK_STATUS_IOERR);
+#endif
         job->next = b->available;
         b->available = job;
     }
@@ -895,6 +964,9 @@ retry_without_queue:
                 blk_advance_flush(b);
             if (!j->is_flush)
                 blk_dirty_add(b, j->sec_lo, j->sec_hi, -1);
+#if defined(LKL_PF) && LKL_PF
+            blk_pf_abort(b, j->seq, j->io.pf_gtid, DEV_BLK_STATUS_IOERR);
+#endif
             j->next = b->available;
             b->available = j;
             continue;
@@ -1158,7 +1230,7 @@ blk_swap_read(struct blk_worker *worker, struct blk_job *j)
             break;
         }
 
-    st = full ? DEV_BLK_STATUS_OK : b->be.request(b->be.ctx, &j->io);
+    st = full ? DEV_BLK_STATUS_OK : blk_backend_request(b, j, &j->io);
     if (st == DEV_BLK_STATUS_OK && n != 0) {
         /* file_io consumes owned iovecs; reconstruct the guest destination
          * after the host call before applying the most recent cached data. */
@@ -1255,7 +1327,7 @@ blk_write_batch(struct blk_worker *worker, struct blk_job *first, unsigned *requ
         }
         prev = m;
     }
-    return b->be.request(b->be.ctx, &io);
+    return blk_backend_request(b, first, &io);
 }
 
 static void
@@ -1268,6 +1340,10 @@ blk_complete(struct dev_blk *b, struct blk_job *job, int st, lkl_u64 take, lkl_u
     const u32 bytes = job->is_flush ? 0 : req->total_len - (u32)sizeof(struct blk_outhdr) - 1;
     const u32 len = 1 + (st == DEV_BLK_STATUS_OK && job->is_read ? bytes : 0);
     int kick = ordered && job->batch_next == NULL;
+#if defined(LKL_PF) && LKL_PF
+    const u64 pf_seq = job->seq;
+    const u32 pf_gtid = job->io.pf_gtid;
+#endif
 
     if (st != DEV_BLK_STATUS_OK)
         DEV_ATOMIC_ADD(&dev_stats.blk_errors, 1);
@@ -1308,7 +1384,11 @@ blk_complete(struct dev_blk *b, struct blk_job *job, int st, lkl_u64 take, lkl_u
     if (kick)
         blk_kick(b);                    /* an ordered write or urgent read made progress */
     dev_virtio_req_complete(req, len);
-    blk_ft_end(type, bytes, enq, take, done, lkl_ft_tsc(), dirty);
+    const lkl_u64 end = lkl_ft_tsc();
+#if defined(LKL_PF) && LKL_PF
+    blk_pf_complete(b, pf_seq, pf_gtid, end, (u32)st);
+#endif
+    blk_ft_end(type, bytes, enq, take, done, end, dirty);
     __atomic_sub_fetch(&b->ft_inflight, 1, __ATOMIC_RELAXED);
 }
 
@@ -1329,6 +1409,10 @@ blk_worker(void *arg)
     struct blk_job *job;
     int st, stop;
     lkl_u64 ft_take, ft_done;
+#if defined(LKL_PF) && LKL_PF
+    u64 pf_take;
+    int pf_sample;
+#endif
     struct lkl_mw_w mw = LKL_MW_W(LKL_MW_SITE("blk.worker"));
 #if DEV_BLK_PROFILE
     struct dev_blk_queue_profile *p = &b->profile.queue;
@@ -1430,6 +1514,18 @@ blk_worker(void *arg)
         lkl_mw_found(&mw, &b->kick);
         lkl_host_hlock_unlock(b->lock);
         ft_take = lkl_ft_tsc();
+#if defined(LKL_PF) && LKL_PF
+        pf_take = blk_pf_time(ft_take);
+        pf_sample = lkl_pf_on(pf_take);
+        if (pf_sample) {
+            u32 btid = lkl_pf_btid();
+
+            for (const struct blk_job *j = job; j; j = j->batch_next)
+                lkl_pf_rec(MEM_BLK_ISSUE, j->io.pf_gtid ? j->io.pf_gtid : btid,
+                           pf_take, pf_take, j->seq, b->disk_unit,
+                           ((u64)btid << 32) | (u32)j->cached);
+        }
+#endif
         if (job->cached) {
             struct blk_job *m;
             unsigned n, k;
@@ -1477,7 +1573,7 @@ blk_worker(void *arg)
             werr = b->wb_err;
             b->wb_err = 0;
             lkl_host_hlock_unlock(b->lock);
-            st = b->be.request(b->be.ctx, &job->io);
+            st = blk_backend_request(b, job, &job->io);
             if (werr && st == DEV_BLK_STATUS_OK)
                 st = DEV_BLK_STATUS_IOERR;  /* a deferred write was lost: do not claim durability */
         } else if (job->batch_next != NULL) {
@@ -1491,8 +1587,23 @@ blk_worker(void *arg)
                 job->io.buf = worker->vec;
                 job->io.buf_owned = 1;
             }
+#if defined(LKL_PF) && LKL_PF
+            /* Match a blocked file-cache folio by the actual DMA destination,
+             * not by the notifier TID. Swap already has a whole-disk sector key. */
+            if (pf_sample && job->is_read && !b->be.swap) {
+                u32 tid = blk_pf_tid(job->io.pf_gtid);
+
+                for (int i = 0; i < job->io.count; i++) {
+                    const struct dev_iovec *buf = &job->io.buf[i];
+
+                    lkl_pf_rec(MEM_BLK_READ_DST, tid, pf_take, pf_take, job->seq,
+                               (u64)(unsigned long)buf->iov_base,
+                               ((u64)b->disk_unit << 32) | (u32)buf->iov_len);
+                }
+            }
+#endif
             st = b->swap_cache && job->is_read ?
-                 blk_swap_read(worker, job) : b->be.request(b->be.ctx, &job->io);
+                 blk_swap_read(worker, job) : blk_backend_request(b, job, &job->io);
         }
         ft_done = lkl_ft_tsc();
         if (b->part_writer != NULL && !job->is_read && !job->is_flush) {
@@ -1529,6 +1640,10 @@ blk_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
 #endif
     void *wb_submit_lock = NULL;
     long woff = -1;
+#if defined(LKL_PF) && LKL_PF
+    u64 pf_seq;
+    u32 pf_gtid;
+#endif
 
     if (req->buf_count < 2)
         goto out;                       /* no status buffer: nothing to report into */
@@ -1623,6 +1738,25 @@ blk_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
         }
     }
     job->ft_enq = lkl_ft_tsc();
+#if defined(LKL_PF) && LKL_PF
+    {
+        u64 pf_enq = blk_pf_time(job->ft_enq);
+
+        job->io.pf_seq = pf_seq = job->seq;
+        job->io.pf_disk = b->disk_unit;
+        job->io.pf_gtid = pf_gtid = 0;
+        if (lkl_pf_on(pf_enq)) {
+            u32 length = job->is_flush ? 0 :
+                req->total_len - (u32)sizeof(struct blk_outhdr) - 1;
+
+            job->io.pf_gtid = pf_gtid = lkl_pf_blk_gtid();
+            lkl_pf_rec(MEM_BLK_QUEUE, pf_gtid, pf_enq, pf_enq,
+                       pf_seq, h->sector,
+                       ((u64)length << 32) | ((u64)b->disk_unit << 16) |
+                       ((u32)q << 8) | ((u32)!!b->be.swap << 7) | type);
+        }
+    }
+#endif
 #if DEV_BLK_PROFILE
     if (job->is_read) {
         job->io.read_issue_tsc = job->ft_enq;
@@ -1707,6 +1841,9 @@ blk_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
 #endif
         *t = DEV_BLK_STATUS_OK;
         dev_virtio_req_complete(req, 1);
+#if defined(LKL_PF) && LKL_PF
+        blk_pf_complete(b, pf_seq, pf_gtid, 0, DEV_BLK_STATUS_OK | (1u << 8));
+#endif
     }
     blk_kick(b);
     return 0;
@@ -1714,10 +1851,16 @@ out:
     if (req->buf_count >= 2)
         *t = DEV_BLK_STATUS_IOERR;
     dev_virtio_req_complete(req, req->buf_count >= 2 ? 1 : 0);
+#if defined(LKL_PF) && LKL_PF
+    blk_pf_abort(b, 0, 0, DEV_BLK_STATUS_IOERR);
+#endif
     return 0;
 unsupported:
     *t = DEV_BLK_STATUS_UNSUP;
     dev_virtio_req_complete(req, 1);
+#if defined(LKL_PF) && LKL_PF
+    blk_pf_abort(b, 0, 0, DEV_BLK_STATUS_UNSUP);
+#endif
     return 0;
 }
 
@@ -1891,8 +2034,10 @@ dev_blk_add(const struct dev_blk_backend *be, u32 nqueues, int *id_out)
             }
         }
     }
-#if DEV_BLK_PROFILE
+#if DEV_BLK_PROFILE || (defined(LKL_PF) && LKL_PF)
     b->disk_unit = blk_disk_unit++;
+#endif
+#if DEV_BLK_PROFILE
     if (b->be.profile_bind != NULL)
         b->be.profile_bind(b->be.ctx, &b->profile);
 #endif

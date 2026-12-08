@@ -13,6 +13,14 @@
  */
 #include "dev_internal.h"
 #include "lkl_ft.h"
+#if defined(LKL_PF) && LKL_PF
+#include "lkl_pf.h"
+enum {
+#define PF_KIND(name, value, fields) name = value,
+#include "lkl_pf_kinds_mem.h"
+#undef PF_KIND
+};
+#endif
 #if DEV_BLK_PROFILE
 extern int lkl_printf(const char *fmt, ...);
 #endif
@@ -186,8 +194,19 @@ file_io(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length, u64 off
                         LKL_FT_SPAN("blk.host_pw1m", ft0, ft1);
                 }
             } else {
+#if defined(LKL_PF) && LKL_PF
+                u64 pf_start = ft0 ? lkl_pf_tsc_ns(ft0) : lkl_pf_now_ns();
+                int pf_sample = lkl_pf_on(pf_start);
+#endif
                 error = DK(kern_preadv)(td, c->part[part].kfd, uio, (lkl_s64)(offset + done));
                 const lkl_u64 ft1 = lkl_ft_tsc();
+#if defined(LKL_PF) && LKL_PF
+                if (pf_sample)
+                    lkl_pf_rec(MEM_BLK_HOST_READ,
+                               r->pf_gtid ? r->pf_gtid : lkl_pf_btid(),
+                               pf_start, ft1 ? lkl_pf_tsc_ns(ft1) : lkl_pf_now_ns(),
+                               r->pf_seq, r->pf_disk, ((u64)(u32)error << 32) | (u32)before);
+#endif
 
                 LKL_FT_SPAN("blk.host_preadv", ft0, ft1);
 #if DEV_BLK_PROFILE

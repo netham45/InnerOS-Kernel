@@ -59,6 +59,9 @@ lkl_sv_sendsig(void *catcher, void *ksi, void *mask)
         VEC_STAT(no_task);
         return;                                 /* nothing can deliver it: the signal is consumed */
     }
+#if defined(LKL_PF) && LKL_PF
+    vec_pf_entry(kt, tf, is_hardware(signo, code) ? LKL_PF_CPU_PC_TRAP : LKL_PF_CPU_PC_ENTRY);
+#endif
     if (signo == (int)VK->k_LKL_KICK_SIG) {
         __atomic_store_n(&kt->kick_pending, 0, __ATOMIC_SEQ_CST);     /* this delivery is the wake */
         c.kind = VC_RESUME;

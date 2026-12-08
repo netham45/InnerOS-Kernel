@@ -111,6 +111,9 @@ struct lkl_ktask {
      * native fault delivered to Linux (address, Linux trap number), kept for the FAULT record if the task then dies of a fault signal.
      * Written only while tracing, by the task's own thread. */
     lkl_s32 linux_tgid, linux_tid;
+#if defined(LKL_PF) && LKL_PF
+    lkl_u64 pf_entry_stamp, pf_entry_rip, pf_entry_rsp;   /* own endpoint writes; sampled remotely */
+#endif
     lkl_u64 fault_addr;
     lkl_u32 fault_trap, fault_valid;
     /* Last-entry record (default off: lkl_vec_ept_track_enable, LKL_EPT_PROBE; docs/PS5_SYSCALL_TIMING.md section 10): written by lkl_dispatch for EVERY syscall the thread issues, the

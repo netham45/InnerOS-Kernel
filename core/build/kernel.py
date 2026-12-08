@@ -117,6 +117,11 @@ def materialize(entry, source, commit, overlay, inputs):
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(captured(name))
         destination.chmod(recorded['mode'])
+    for name, expected in inputs.get('pf_headers', {}).items():
+        data = (ROOT / 'core/include' / name).read_bytes()
+        if digest(data) != expected:
+            raise ValueError('PF header changed while snapshotting: ' + name)
+        (src / 'arch/lkl/include' / name).write_bytes(data)
     return src
 
 def export_builtin_metadata(entry, obj):

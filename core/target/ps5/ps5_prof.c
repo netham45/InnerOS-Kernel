@@ -32,6 +32,19 @@
 #include "vec_fast.h"
 #include "ps5_pri.h"
 
+#if defined(LKL_PF) && LKL_PF
+#include "lkl_pf.h"
+enum {
+#define PF_KIND(name, value, desc) LKL_PF_CPU_##name = value,
+#include "lkl_pf_kinds_cpu.h"
+#undef PF_KIND
+};
+extern void lkl_proc_pf_sample(uint64_t tick);
+extern void lkl_pf_kpc_request(unsigned int nr, unsigned long owner);
+extern int lkl_pf_resolve_user_pc(lkl_u32 tid, unsigned long pc, char *buf,
+                                  unsigned int len, lkl_u64 out[3]);
+#endif
+
 #define OPS (&lkl_core_host_ops)
 #define LU(x) ((unsigned long long)(x))
 
@@ -1111,9 +1124,82 @@ void ps5_prof_dump(void)
         ps5_mw_stats_line();
 }
 
+#if defined(LKL_PF) && LKL_PF
+/* Run in the PF printer after the window closes, so VMA, file and path
+ * traversal never run on the vector or guest-kernel poll paths. */
+void lkl_pf_cpu_closed(uint64_t w, const struct lkl_pf_record *rows, unsigned count)
+{
+    static char path[PF_PATH_MAX];
+    static struct {
+        uint64_t start, end;
+        uint32_t tgid;
+    } seen[PF_MAX_LINES];
+    unsigned int i, n = 0;
+
+    (void)w;
+    for (i = 0; i < count && n < PF_MAX_LINES; i++) {
+        const struct lkl_pf_record *r = &rows[i];
+        uint32_t tgid = (uint32_t)r->c;
+        lkl_u64 vma[3];
+        uint64_t hash;
+        unsigned int j;
+
+        if ((r->kind != LKL_PF_CPU_PC_ENTRY && r->kind != LKL_PF_CPU_PC_TRAP &&
+             (r->kind != LKL_PF_CPU_PC || !(r->b & 1))) || !tgid || !r->a)
+            continue;
+        for (j = 0; j < n; j++)
+            if (seen[j].tgid == tgid && r->a >= seen[j].start && r->a < seen[j].end)
+                break;
+        if (j != n || lkl_pf_resolve_user_pc(r->tid, (unsigned long)r->a,
+                                             path, sizeof(path), vma))
+            continue;
+        hash = path[0] ? lkl_pf_closed_path(r->t0, path) : 0;
+        lkl_pf_closed_rec(LKL_PF_CPU_VMA, tgid, r->t0, r->t0, vma[0], vma[1], vma[2]);
+        if (hash)
+            lkl_pf_closed_rec(LKL_PF_CPU_VMA_PATH, tgid, r->t0, r->t0, vma[0], vma[1], hash);
+        seen[n].start = vma[0];
+        seen[n].end = vma[1];
+        seen[n++].tgid = tgid;
+    }
+}
+
+/* Nominal 1 kHz during PF windows; request the kernel poll before
+ * walking native endpoints so the holder can answer concurrently. */
+static void pf_sample(uint64_t tick, int active)
+{
+#ifdef LKL_SMP
+    unsigned int cpu, ncpus = lkl_ncpus();
+
+    for (cpu = 0; cpu < ncpus; cpu++) {
+        struct k_peek p;
+        unsigned long owner = 0;
+
+        if (active && lkl_cpu_lease_peek_cpu((int)cpu, &p) == 0 && p.owner &&
+            lkl_host_thread_runstate((void *)(unsigned long)p.owner) == RUNSTATE_RUNNING)
+            owner = (unsigned long)p.owner;
+        lkl_pf_kpc_request(cpu, owner);
+    }
+#else
+    struct k_peek p;
+    unsigned long owner = 0;
+
+    if (active && lkl_cpu_lease_peek(&p) == 0 && p.owner &&
+        lkl_host_thread_runstate((void *)(unsigned long)p.owner) == RUNSTATE_RUNNING)
+        owner = (unsigned long)p.owner;
+    lkl_pf_kpc_request(0, owner);
+#endif
+    if (active)
+        lkl_proc_pf_sample(tick);
+}
+#endif
+
 static void sampler(void *unused)
 {
     lkl_u32 wait_ms = LKL_TARGET_PROFILE_SAMPLE_MS ? LKL_TARGET_PROFILE_SAMPLE_MS : 2u;
+#if defined(LKL_PF) && LKL_PF
+    uint64_t legacy_next = 0, pf_next = 0;
+    int pf_active = 0;
+#endif
 
     (void)unused;
     P.last_ns = OPS->time();
@@ -1122,12 +1208,39 @@ static void sampler(void *unused)
     win.start_ns = P.last_ns;
     while (!__atomic_load_n(&P.stop, __ATOMIC_ACQUIRE)) {
         lkl_u64 now;
+#if defined(LKL_PF) && LKL_PF
+        int r;
+
+        if (pf_active) {
+            uint64_t t = lkl_pf_now_ns();
+
+            r = host_wait_ne_timed(&P.stop, 0, t < pf_next ? pf_next - t : 0);
+        } else {
+            r = lkl_host_wait_ms(&P.stop, 0, wait_ms);
+        }
+#else
         int r = lkl_host_wait_ms(&P.stop, 0, wait_ms);
+#endif
 
         if (r != 2)                         /* stop requested, or the core is DEAD */
             break;
         if (lkl_ld32(&lkl_keep.state) != LKL_STATE_RUNNING)
             continue;
+#if defined(LKL_PF) && LKL_PF
+        {
+            uint64_t tick = lkl_pf_now_ns();
+            int active = lkl_pf_on(tick);
+
+            if (active || pf_active) {
+                pf_next = tick + 1000000;
+                pf_sample(tick, active);
+            }
+            pf_active = active;
+            if (!LKL_TARGET_PROF_SAMPLER || tick < legacy_next)
+                continue;
+            legacy_next = tick + (uint64_t)wait_ms * 1000000;
+        }
+#endif
 #ifdef LKL_SMP
         {
             unsigned cpu, ncpus = lkl_ncpus();
@@ -1144,6 +1257,11 @@ static void sampler(void *unused)
         take_sample();
 #endif
         now = OPS->time();
+#if defined(LKL_PF) && LKL_PF
+        /* Don't let legacy text dumps delay the timed PC work. */
+        if (pf_active)
+            continue;
+#endif
         if (now - P.last_dump_ns >= LKL_TARGET_STATS_PERIOD_NS) {
             lkl_u64 tsc = prof_tsc(), dns = now - P.last_ns;
 

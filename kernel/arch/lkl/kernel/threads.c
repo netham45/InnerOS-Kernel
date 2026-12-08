@@ -17,6 +17,66 @@
 #include <asm/sched.h>
 #include <asm/switch_to.h>
 
+#if defined(LKL_PF) && LKL_PF
+#include <asm/lkl_pf.h>
+#include <asm/external_tasks.h>
+
+/* The host can call this even when it has no guest current record. A native
+ * binding pins the guest task while a thread is outside the token.
+ */
+u32 lkl_pf_host_gtid(void);
+u32 lkl_pf_host_gtid(void)
+{
+	if (!READ_ONCE(lkl_ops))
+		return 0;
+#ifdef CONFIG_LKL_SMP
+	{
+		struct task_struct *p = lkl_host_bound_task();
+		struct thread_info *ti;
+
+		if (p)
+			return p->pid;
+		if (lkl_cpu_self_host() < 0)
+			return 0;
+		ti = current_thread_info();
+		if (!ti || READ_ONCE(ti->tid) != lkl_ops->thread_self())
+			return 0;	/* a borrowed carrier is not the caller's task */
+		return ti->task->pid;
+	}
+#else
+	return lkl_cpu_held_by_self() ? current->pid : 0;
+#endif
+}
+
+#define PF_KIND(name, id, desc) PF_##name = id,
+enum {
+#include <lkl_pf_kinds_wait.h>
+};
+#undef PF_KIND
+
+static __always_inline void lkl_pf_handoff(struct task_struct *next,
+					  u64 now, u32 from_tid, unsigned int cpu)
+{
+	if (lkl_pf_on(now) && next->pid)
+		lkl_pf_rec(PF_WAIT_HANDOFF, next->pid, now, now,
+			   (unsigned long)task_thread_info(next)->sched_sem, from_tid, cpu);
+}
+
+/* The direct wait has no guest current between dropping and resuming a token.
+ * Use the pinned waiter identity, and read the guest CPU only after resume.
+ */
+static __always_inline void lkl_pf_wait_thread(struct task_struct *p,
+					      struct lkl_sem *sem, u32 kind,
+					      unsigned int path)
+{
+	u64 now = lkl_pf_now_ns();
+
+	if (lkl_pf_on(now) && p->pid)
+		lkl_pf_rec(kind, p->pid, now, now, (unsigned long)sem, path,
+			   kind == PF_WAIT_SEM ? 0 : raw_smp_processor_id());
+}
+#endif
+
 #ifdef CONFIG_LKL_SMP
 #include <linux/sched/clock.h>
 #include <linux/sched/mm.h>
@@ -368,10 +428,16 @@ void lkl_thread_wait_blocked(struct task_struct *p, int pinned_cpu)
 
 	lkl_cpu_put_blocked();
 	lkl_ops->sem_down(sem);
+#if defined(LKL_PF) && LKL_PF
+	lkl_pf_wait_thread(p, sem, PF_WAIT_SEM, 1);
+#endif
 	if (lkl_cpu_resume_detached(p, pinned_cpu) < 0) {
 		lkl_ops->thread_exit();
 		unreachable();
 	}
+#if defined(LKL_PF) && LKL_PF
+	lkl_pf_wait_thread(p, sem, PF_WAIT_TOKEN, 1);
+#endif
 	lkl_cpu_acct_hint(kind);
 	p->thread.acct_key = key;
 }
@@ -382,6 +448,16 @@ void lkl_thread_wake_blocked(struct task_struct *p)
 	 * boosts the native endpoint before posting; PS5 has no safe remote
 	 * td lookup, so its target applies the pending boost on user return. */
 	lkl_sched_host_priority_apply(p);
+#if defined(LKL_PF) && LKL_PF
+	{
+		u64 now = lkl_pf_now_ns();
+
+		if (lkl_pf_on(now) && p->pid)
+			lkl_pf_rec(PF_WAIT_HANDOFF, p->pid, now, now,
+				   (unsigned long)task_thread_info(p)->sched_sem,
+				   in_task() ? lkl_pf_gtid() : 0, raw_smp_processor_id());
+	}
+#endif
 	lkl_ops->sem_up(task_thread_info(p)->sched_sem);
 }
 
@@ -565,6 +641,9 @@ struct task_struct *__switch_to(struct task_struct *prev,
 	struct lkl_jmp_buf _prev_jb;
 	bool clear_current = false;
 	struct lkl_sem *prev_sem;
+#if defined(LKL_PF) && LKL_PF
+	u32 pf_prev_tid;
+#endif
 	bool host_thread = test_ti_thread_flag(_prev, TIF_HOST_THREAD);
 	bool idle_carrier = host_thread && lkl_cpu_is_idle_host(prev);
 	bool next_carrier = lkl_cpu_is_idle_host(next);
@@ -633,12 +712,19 @@ struct task_struct *__switch_to(struct task_struct *prev,
 	 * thread resumes: clearing on_cpu lets an early wake migrate it.
 	 */
 	prev_sem = _prev->sched_sem;
+#if defined(LKL_PF) && LKL_PF
+	/* prev is no longer safe to dereference after the rq unlock. */
+	pf_prev_tid = prev->pid;
+#endif
 	lkl_sched_handoff_release(prev, next);
 	/* The next owner can run before sem_up returns. Do not write its
 	 * switch state after publishing the wakeup.
 	 */
 	state->borrowed = false;
 	state->sw_exit = state->window_start = lkl_cpu_acct_tsc();
+#if defined(LKL_PF) && LKL_PF
+	lkl_pf_handoff(next, lkl_pf_tsc_ns(state->sw_exit), pf_prev_tid, cpu);
+#endif
 	if (next_carrier)
 		lkl_cpu_carrier_ready(cpu, _next->sched_sem);
 	else
@@ -652,9 +738,15 @@ struct task_struct *__switch_to(struct task_struct *prev,
 		lkl_ops->sleep_pri(2);	/* after the hand-off: off the next owner's critical path; we wake at the priority we have now */
 	if (idle_carrier) {
 		lkl_cpu_carrier_switch_wait(cpu, prev_sem);
+#if defined(LKL_PF) && LKL_PF
+		lkl_pf_wait_thread(_prev->task, prev_sem, PF_WAIT_SEM, 0);
+#endif
 		goto resume;
 	}
 	lkl_ops->sem_down(prev_sem);
+#if defined(LKL_PF) && LKL_PF
+	lkl_pf_wait_thread(_prev->task, prev_sem, PF_WAIT_SEM, 0);
+#endif
 	/*
 	 * A counted notification can precede this hand-off, so a live task
 	 * resumes its Linux switch frame only after it owns a CPU token.
@@ -682,9 +774,15 @@ struct task_struct *__switch_to(struct task_struct *prev,
 			unreachable();
 		}
 		lkl_ops->sem_down(prev_sem);
+#if defined(LKL_PF) && LKL_PF
+		lkl_pf_wait_thread(_prev->task, prev_sem, PF_WAIT_SEM, 0);
+#endif
 	}
 
 resume:
+#if defined(LKL_PF) && LKL_PF
+	lkl_pf_wait_thread(_prev->task, prev_sem, PF_WAIT_TOKEN, 0);
+#endif
 	lkl_cpu_acct_slice_resume();
 	return lkl_thread_switch_resume(_prev);
 }
@@ -751,6 +849,9 @@ struct task_struct *__switch_to(struct task_struct *prev,
 		lkl_sched_profile_event(LKL_SCHED_PROFILE_NON_JUMP_SWITCH);
 	}
 
+#if defined(LKL_PF) && LKL_PF
+	lkl_pf_handoff(next, lkl_pf_now_ns(), prev->pid, 0);
+#endif
 	lkl_ops->sem_up(_next->sched_sem);
 	acct_sw_exit = lkl_cpu_acct_tsc();
 	if (jump)
@@ -758,6 +859,10 @@ struct task_struct *__switch_to(struct task_struct *prev,
 	if (lkl_ops->sleep_pri)
 		lkl_ops->sleep_pri(2);	/* after the hand-off: off the next owner's critical path; we wake at the priority we have now */
 	lkl_ops->sem_down(_prev->sched_sem);
+#if defined(LKL_PF) && LKL_PF
+	lkl_pf_wait_thread(_prev->task, _prev->sched_sem, PF_WAIT_SEM, 0);
+	lkl_pf_wait_thread(_prev->task, _prev->sched_sem, PF_WAIT_TOKEN, 0);
+#endif
 	lkl_cpu_acct_slice_resume();
 
 	if (_prev->dead) {
@@ -1211,19 +1316,38 @@ retry:
 	if (!attach && !lkl_sched_wake_host(task, tid))
 		goto retry_on_source;
 	woke = lkl_cpu_acct_tsc();
+#if defined(LKL_PF) && LKL_PF
+	{
+		u64 now = lkl_pf_tsc_ns(woke);
+
+		if (lkl_pf_on(now))
+			lkl_pf_rec(PF_WAIT_BIND, task->pid, now, now,
+				   (unsigned long)ti->sched_sem, cpu, fresh_child);
+	}
+#endif
 	preempt_enable_no_resched();
 	lkl_thread_sched_jb();
 	if (lkl_ops->sleep_pri)
 		lkl_ops->sleep_pri(3);
 	lkl_ops->sem_down(ti->sched_sem);
+#if defined(LKL_PF) && LKL_PF
+	lkl_pf_wait_thread(task, ti->sched_sem, PF_WAIT_SEM, 2);
+#endif
 	/*
 	 * A counted notification may precede this bind's hand-off. Do not
 	 * resume the switch or acquire its rq lock until this native thread
 	 * actually owns the token, as in __switch_to's semaphore wait.
 	 */
-	while (!lkl_cpu_held_by_self())
+	while (!lkl_cpu_held_by_self()) {
 		lkl_ops->sem_down(ti->sched_sem);
+#if defined(LKL_PF) && LKL_PF
+		lkl_pf_wait_thread(task, ti->sched_sem, PF_WAIT_SEM, 2);
+#endif
+	}
 	lkl_thread_set_current(ti);
+#if defined(LKL_PF) && LKL_PF
+	lkl_pf_wait_thread(task, ti->sched_sem, PF_WAIT_TOKEN, 2);
+#endif
 	prev = lkl_thread_switch_resume(ti);
 	lkl_cpu_acct_slice_resume();
 	scheduled = lkl_cpu_acct_tsc();
@@ -1247,6 +1371,9 @@ retry:
 		schedule_tail(prev);
 	else
 		lkl_sched_finish_bind(prev, kind != LKL_HOST_BIND_EXIT);
+#if defined(LKL_PF) && LKL_PF
+	lkl_pf_wait_thread(task, ti->sched_sem, PF_WAIT_CONTINUE, 2);
+#endif
 	if (profile) {
 		u64 nsw = prof_nsw;
 		unsigned int b = nsw <= 1 ? 0 : nsw == 2 ? 1 :
@@ -1388,10 +1515,24 @@ void switch_to_host_task(struct task_struct *task)
 	}
 	woke = lkl_cpu_acct_tsc();
 	path = 1;
+#if defined(LKL_PF) && LKL_PF
+	{
+		u64 now = lkl_pf_tsc_ns(woke);
+
+		if (lkl_pf_on(now))
+			lkl_pf_rec(PF_WAIT_BIND, task->pid, now, now,
+				   (unsigned long)task_thread_info(task)->sched_sem,
+				   0, fresh_child);
+	}
+#endif
 	thread_sched_jb();
 	if (lkl_ops->sleep_pri)
 		lkl_ops->sleep_pri(3);
 	lkl_ops->sem_down(task_thread_info(task)->sched_sem);
+#if defined(LKL_PF) && LKL_PF
+	lkl_pf_wait_thread(task, task_thread_info(task)->sched_sem, PF_WAIT_SEM, 2);
+	lkl_pf_wait_thread(task, task_thread_info(task)->sched_sem, PF_WAIT_TOKEN, 2);
+#endif
 	lkl_cpu_acct_slice_resume();
 	scheduled = lkl_cpu_acct_tsc();
 	/* First bind of a deferred fork/clone child: wake_up_new_task through
@@ -1404,6 +1545,9 @@ void switch_to_host_task(struct task_struct *task)
 	if (entry)
 		task->thread.acct_key = LKL_CPU_ACCT_KEY_BIND + 1;
 	schedule_tail(abs_prev);
+#if defined(LKL_PF) && LKL_PF
+	lkl_pf_wait_thread(task, task_thread_info(task)->sched_sem, PF_WAIT_CONTINUE, 2);
+#endif
 	if (unlikely(READ_ONCE(lkl_bindprof_on))) {
 		const u64 nsw = nr_context_switches_cpu(0) - prof_nsw;
 		const unsigned int b = nsw <= 1 ? 0 : nsw == 2 ? 1 : nsw == 3 ? 2 : nsw < 8 ? 3 : 4;
@@ -1490,6 +1634,9 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
 	p->thread.acct_key = 0;
 	p->thread.acct_off_start = 0;
 	p->thread.acct_off_total = 0;
+#if defined(LKL_PF) && LKL_PF
+	p->thread.pf_seen_window = 0;
+#endif
 #ifdef CONFIG_LKL_SMP
 	p->thread.ext_user_parked = false;
 	p->thread.detached_since_ns = 0;

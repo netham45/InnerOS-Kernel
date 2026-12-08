@@ -202,6 +202,32 @@ vt_close_note(struct gpu_dev *g, struct vt_conn *c)
 #define VT_RX_ADD(c, n) ((void)0)
 #endif
 
+#if LKL_PF
+static u32 vt_pf_serial;
+
+static void
+vt_pf_cmd(struct gpu_dev *g, struct vt_conn *c, u32 op)
+{
+    u64 t = gpu_pf_stamp(), job;
+
+    c->pf_op = op;
+    ++c->pf_ordinal;
+    if (!t)
+        return;
+    job = c->pf_job;
+    if (job == 0 && dev_curthread() == __atomic_load_n(&g->worker_td, __ATOMIC_ACQUIRE))
+        job = g->pf_worker_job;
+    if (job)
+        GPU_PF_REC(GPU_JOB_VTEST, t, job, gpu_pf_pair(c->pf_conn, c->pf_ordinal), 0);
+}
+
+#define VT_PF_IO(kind, c, t, e, bytes) \
+    do { if ((c)->pf_op) GPU_PF_SPAN((kind), (t), gpu_pf_pair((c)->pf_conn, (c)->pf_ordinal), \
+                gpu_pf_pair((c)->pf_ctx, (c)->pf_op), gpu_pf_pair((u32)(e), (u32)(bytes))); } while (0)
+#else
+#define VT_PF_IO(kind, c, t, e, bytes) ((void)0)
+#endif
+
 /* One send system call; kernel sendit sets retval for a partial success. */
 static int
 vt_send_some(struct vt_conn *c, const void *buf, u32 len, u32 *sent, int flags)
@@ -209,14 +235,18 @@ vt_send_some(struct vt_conn *c, const void *buf, u32 len, u32 *sent, int flags)
     struct fb_iovec iov = { .base = (void *)buf, .len = len };
     struct fb_msghdr mh = { .iov = &iov, .iovlen = 1 };
     void *td = dev_curthread();
+    GPU_PF_VAR(pf_t, c->pf_op ? gpu_pf_stamp() : 0);
     int e = DK(kern_sendit)(td, c->fd, &mh, GB_MSG_NOSIGNAL | flags, NULL, (int)KB->k_UIO_SYSSPACE);
     long n;
 
+    if (e == 0) {
+        n = td_rv0(td);
+        if (n <= 0 || (u64)n > len)
+            e = GB_EPIPE;
+    }
+    VT_PF_IO(GPU_VTEST_SEND, c, pf_t, e, e == 0 ? n : 0);
     if (e != 0)
         return e;
-    n = td_rv0(td);
-    if (n <= 0 || (u64)n > len)
-        return GB_EPIPE;
     *sent = (u32)n;
     VT_TX_ADD(c, n);
     return 0;
@@ -300,9 +330,12 @@ vt_recv_some_flags(struct gpu_dev *g, struct vt_conn *c, void *buf, u32 want, u3
     *(void **)(uiob + KB->uio_uio_td) = td;
     {   /* a blocking receive of the vtest socket (SO_RCVTIMEO = one slice): the time it slept, and whether the slice ran out (EAGAIN); the kernel's sbwait owns the wake, so no missed wake is claimed */
         lkl_u64 w0 = lkl_mw_now(), w1;
+        GPU_PF_VAR(pf_t, c->pf_op ? gpu_pf_stamp() : 0);
 
         e = DK(soreceive)(c->so, NULL, uiob, NULL, &control, &flags);
         w1 = lkl_mw_now();
+        VT_PF_IO(GPU_VTEST_RECV, c, pf_t, e,
+                 e == 0 ? want - (u32)*(long *)(uiob + KB->uio_uio_resid) : 0);
         lkl_mw_wait_done(LKL_MW_SITE("gpu.vtest_recv"), w1 >= w0 ? w1 - w0 : 0, e == GB_EAGAIN);
     }
     if (control != NULL)
@@ -487,6 +520,7 @@ vt_connect_at(struct gpu_dev *g, struct vt_conn *c, int dirfd, const char *name)
         goto fail;
     }
     c->so = *(void **)((char *)c->fp + KB->file_f_data);
+    GPU_PF_DO(c->pf_conn = __atomic_add_fetch(&vt_pf_serial, 1u, __ATOMIC_RELAXED));
     return 0;
 fail:
     vt_close(g, c);
@@ -662,6 +696,8 @@ vt_submit_next(struct gpu_dev *g, struct vt_conn *c, u32 ring, const struct dev_
     pre[9] = 0;
     pre[10] = 0;
     VT_TRACE_CMD(c, VT_CMD_SUBMIT_CMD2);
+    GPU_PF_POINT(GPU_VTEST_SUBMIT, gpu_pf_pair(c->pf_conn, c->pf_ordinal),
+                 gpu_pf_pair(sync_id, ring), sync_value);
     e = vt_send(g, c, pre, sizeof(pre));
     while (e == 0 && left != 0 && cur->seg < nseg) {
         const struct dev_iovec *s = &seg[cur->seg];
@@ -805,9 +841,13 @@ vt_probe_submit_status(struct gpu_dev *g, struct vt_conn *c)
     if (e == 0)
         c->submit_status_supported = r[0] == 1 && r[1] == 1;
     if (e == GB_EPIPE || e == GB_ECONNRESET || e == GB_ETIMEDOUT) {
+        GPU_PF_VAR(pf_ctx, c->pf_ctx);
+        GPU_PF_VAR(pf_job, c->pf_job);
+
         vt_close(g, c);                 /* probe socket cannot be reused */
         e = vt_connect(g, c);
         if (e == 0) {
+            GPU_PF_DO(c->pf_ctx = (u32)pf_ctx; c->pf_job = pf_job);
             GST_ADD(g, connects, 1);
             e = vt_handshake(g, c);     /* no second probe on this fallback socket */
         }
@@ -848,7 +888,9 @@ vt_send_fd(struct gpu_dev *g, struct vt_conn *c, int fd)
         dev_memset(&mh, 0, sizeof(mh));
         mh.iov = &iov;
         mh.iovlen = 1;
+        GPU_PF_VAR(pf_t, gpu_pf_stamp());
         e = DK(kern_sendit)(td, c->fd, &mh, GB_MSG_NOSIGNAL, m, (int)KB->k_UIO_SYSSPACE);
+        VT_PF_IO(GPU_VTEST_SEND, c, pf_t, e, e == 0 && td_rv0(td) == 1 ? 1 : 0);
         if (e == 0) {
             long n = td_rv0(td);
 

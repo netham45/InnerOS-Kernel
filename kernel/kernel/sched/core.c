@@ -81,6 +81,72 @@
 #include <asm/tlb.h>
 #include <asm/cpu_acct.h>
 
+#if defined(LKL_PF) && LKL_PF
+#include <asm/lkl_pf.h>
+#include <asm/syscall.h>
+#endif
+
+#if defined(LKL_PF) && LKL_PF
+#define PF_KIND(name, id, desc) PF_##name = id,
+enum {
+#include <lkl_pf_kinds_wait.h>
+};
+#undef PF_KIND
+#define PF_SITE_DECL , unsigned long pf_site
+#define PF_SITE(site) , (site)
+
+static __always_inline void lkl_pf_sched_wake(struct task_struct *p,
+					     unsigned int path, int flags)
+{
+	u64 now = lkl_pf_now_ns();
+
+	if (lkl_pf_on(now) && p->pid)
+		lkl_pf_rec(PF_WAIT_WAKE, p->pid, now, now,
+			   in_task() ? lkl_pf_gtid() : 0,
+			   ((u64)path << 32) | (u32)flags, raw_smp_processor_id());
+}
+
+static __always_inline void lkl_pf_sched_out(struct task_struct *p, u64 now,
+					    unsigned long site, unsigned int state,
+					    unsigned int path, unsigned int cpu)
+{
+	unsigned long args[6];
+	struct pt_regs *regs;
+	int nr;
+
+	if (!lkl_pf_on(now) || !p->pid)
+		return;
+	lkl_pf_rec(PF_WAIT_OUT, p->pid, now, now, ((u64)path << 32) | state,
+		   site, cpu);
+	if (!p->thread.ext_user_active || !p->thread.ext_user_is_syscall ||
+	    !test_tsk_thread_flag(p, TIF_EXT_USER_EXIT_JB))
+		return;
+	regs = task_pt_regs(p);
+	nr = syscall_get_nr(p, regs);
+	if (nr < 0)
+		return;
+	lkl_pf_rec(PF_WAIT_SYSCALL, p->pid, now, now, nr, p->thread.ia32_syscall, 0);
+	if (path != 2) {
+		syscall_get_arguments(p, regs, args);
+		lkl_pf_rec(PF_WAIT_ARGS, p->pid, now, now, args[0], args[1], args[2]);
+	}
+}
+
+static __always_inline void lkl_pf_sched_continue(struct task_struct *p,
+						 unsigned int path)
+{
+	u64 now = lkl_pf_now_ns();
+
+	if (lkl_pf_on(now) && p->pid)
+		lkl_pf_rec(PF_WAIT_CONTINUE, p->pid, now, now,
+			   (unsigned long)task_thread_info(p)->sched_sem, path,
+			   raw_smp_processor_id());
+}
+#else
+#define PF_SITE_DECL
+#define PF_SITE(site)
+#endif
+
 #define CREATE_TRACE_POINTS
 #include <linux/sched/rseq_api.h>
 #include <trace/events/sched.h>
@@ -3789,6 +3855,10 @@ static int ttwu_runnable(struct task_struct *p, int wake_flags)
 
 	rq = __task_rq_lock(p, &rf);
 	if (task_on_rq_queued(p)) {
+#if defined(LKL_PF) && LKL_PF
+		if (p->se.sched_delayed || !task_on_cpu(rq, p))
+			lkl_pf_sched_wake(p, 2, wake_flags);
+#endif
 		update_rq_clock(rq);
 		if (p->se.sched_delayed)
 			enqueue_task(rq, p, ENQUEUE_NOCLOCK | ENQUEUE_DELAYED);
@@ -4269,6 +4339,9 @@ int try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 			lkl_sched_mark_parked(rq, p);
 			p->thread.ext_direct_blocked = false;
 			trace_sched_waking(p);
+#if defined(LKL_PF) && LKL_PF
+			lkl_pf_sched_wake(p, 1, wake_flags);
+#endif
 			ttwu_do_wakeup(p);
 			__task_rq_unlock(rq, &rf);
 			wake_direct = true;
@@ -4334,6 +4407,9 @@ int try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 		 * care about it's own p->state. See the comment in __schedule().
 		 */
 		smp_acquire__after_ctrl_dep();
+#if defined(LKL_PF) && LKL_PF
+		lkl_pf_sched_wake(p, 0, wake_flags);
+#endif
 
 		/*
 		 * We're doing the wakeup (@success == 1), they did a dequeue (p->on_rq
@@ -4389,6 +4465,9 @@ int try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 			set_task_cpu(p, cpu);
 		}
 #else
+#if defined(LKL_PF) && LKL_PF
+		lkl_pf_sched_wake(p, 0, wake_flags);
+#endif
 		cpu = task_cpu(p);
 #endif /* CONFIG_SMP */
 
@@ -7203,7 +7282,7 @@ u64 lkl_bindprof_t[2];
 #endif
 bool lkl_bindprof_on;
 
-static void __sched notrace __schedule(int sched_mode)
+static void __sched notrace __schedule(int sched_mode PF_SITE_DECL)
 {
 	struct task_struct *prev, *next;
 	/*
@@ -7217,6 +7296,9 @@ static void __sched notrace __schedule(int sched_mode)
 	struct rq_flags rf;
 	struct rq *rq;
 	int cpu;
+#if defined(LKL_PF) && LKL_PF
+	u64 pf_block_t = 0;
+#endif
 
 	cpu = smp_processor_id();
 	rq = cpu_rq(cpu);
@@ -7320,6 +7402,10 @@ static void __sched notrace __schedule(int sched_mode)
 			 *
 			 * After this, schedule() must not care about p->state any more.
 			 */
+#if defined(LKL_PF) && LKL_PF
+			/* Stamp before publishing the dequeue to a remote waker. */
+			pf_block_t = lkl_pf_now_ns();
+#endif
 			block_task(rq, prev, flags);
 			block = true;
 		}
@@ -7342,6 +7428,14 @@ picked:
 #endif
 
 	if (likely(prev != next)) {
+#if defined(LKL_PF) && LKL_PF
+		/* A jump parks a native endpoint back in runnable userspace or
+		 * returns to a bind caller, not a sleeping continuation.
+		 */
+		if (prev_state != TASK_DEAD && !test_tsk_thread_flag(prev, TIF_SCHED_JB))
+			lkl_pf_sched_out(prev, block ? pf_block_t : lkl_pf_now_ns(),
+					 pf_site, prev_state, block ? 0 : 2, cpu);
+#endif
 		rq->nr_switches++;
 		/*
 		 * RCU users of rcu_dereference(rq->curr) may not see
@@ -7380,6 +7474,9 @@ picked:
 
 		/* Also unlocks the rq: */
 		rq = context_switch(rq, prev, next, &rf);
+#if defined(LKL_PF) && LKL_PF
+		lkl_pf_sched_continue(current, 0);
+#endif
 	} else {
 		rq_unpin_lock(rq, &rf);
 		__balance_callbacks(rq);
@@ -7412,7 +7509,7 @@ void __noreturn do_task_dead(void)
 	/* Tell freezer to ignore us: */
 	current->flags |= PF_NOFREEZE;
 
-	__schedule(SM_NONE);
+	__schedule(SM_NONE PF_SITE(0));
 	BUG();
 
 	/* Avoid "noreturn function does return" - but don't continue if BUG() is a NOP: */
@@ -7470,7 +7567,7 @@ static void sched_update_worker(struct task_struct *tsk)
 }
 
 #ifdef CONFIG_LKL_SMP
-static bool __sched lkl_schedule_detached(struct task_struct *tsk);
+static bool __sched lkl_schedule_detached(struct task_struct *tsk PF_SITE_DECL);
 #endif
 
 static __always_inline void __schedule_loop(int sched_mode)
@@ -7479,12 +7576,12 @@ static __always_inline void __schedule_loop(int sched_mode)
 	/* rt_mutex_schedule() and schedule_rtlock() bypass schedule(). A
 	 * parked external endpoint must bind or block before touching the
 	 * runqueue carrier's scheduling context. */
-	if (unlikely(lkl_schedule_detached(current)))
+	if (unlikely(lkl_schedule_detached(current PF_SITE(_RET_IP_))))
 		return;
 #endif
 	do {
 		preempt_disable();
-		__schedule(sched_mode);
+		__schedule(sched_mode PF_SITE(_RET_IP_));
 		sched_preempt_enable_no_resched();
 #ifdef CONFIG_LKL_SMP
 		/*
@@ -7553,7 +7650,7 @@ static __always_inline void lkl_note_sleep_site(struct task_struct *tsk)
 
 #ifdef CONFIG_LKL_SMP
 /* False only when there is no outer token to drop or this is terminal. */
-static bool __sched lkl_try_direct_block(struct task_struct *p)
+static bool __sched lkl_try_direct_block(struct task_struct *p PF_SITE_DECL)
 {
 	struct rq_flags rf;
 	struct rq *rq;
@@ -7603,6 +7700,9 @@ static bool __sched lkl_try_direct_block(struct task_struct *p)
 		lkl_capture_sleep_stack(p, (unsigned long)__builtin_frame_address(0));
 #endif
 	pinned_cpu = is_migration_disabled(p) ? cpu_of(rq) : -1;
+#if defined(LKL_PF) && LKL_PF
+	lkl_pf_sched_out(p, lkl_pf_now_ns(), pf_site, state, 1, cpu_of(rq));
+#endif
 	p->thread.ext_direct_blocked = true;
 	lkl_thread_clear_detached(cpu_of(rq));
 	lkl_flush_native_time_locked(p);
@@ -7614,10 +7714,13 @@ static bool __sched lkl_try_direct_block(struct task_struct *p)
 	 * Leave IRQs disabled through the host-only transition to no owner.
 	 */
 	lkl_thread_wait_blocked(p, pinned_cpu);
+#if defined(LKL_PF) && LKL_PF
+	lkl_pf_sched_continue(p, 1);
+#endif
 	return true;
 }
 
-static bool __sched lkl_schedule_detached(struct task_struct *tsk)
+static bool __sched lkl_schedule_detached(struct task_struct *tsk PF_SITE_DECL)
 {
 	if (!READ_ONCE(tsk->thread.ext_user_parked))
 		return false;
@@ -7631,7 +7734,7 @@ static bool __sched lkl_schedule_detached(struct task_struct *tsk)
 		}
 		lkl_thread_attach(LKL_HOST_BIND_KERNEL_WORK);
 	} else {
-		if (lkl_try_direct_block(tsk))
+		if (lkl_try_direct_block(tsk PF_SITE(pf_site)))
 			return true;
 		lkl_thread_attach(LKL_HOST_BIND_SLEEP);
 	}
@@ -7680,7 +7783,7 @@ void __sched schedule_idle(void)
 	 */
 	WARN_ON_ONCE(current->__state);
 	do {
-		__schedule(SM_IDLE);
+		__schedule(SM_IDLE PF_SITE(0));
 	} while (need_resched());
 }
 
@@ -7726,7 +7829,7 @@ NOKPROBE_SYMBOL(schedule_rtlock);
 static void __sched notrace preempt_schedule_common(void)
 {
 #ifdef CONFIG_LKL_SMP
-	if (unlikely(lkl_schedule_detached(current)))
+	if (unlikely(lkl_schedule_detached(current PF_SITE(_RET_IP_))))
 		return;
 #endif
 	do {
@@ -7745,7 +7848,7 @@ static void __sched notrace preempt_schedule_common(void)
 		 */
 		preempt_disable_notrace();
 		preempt_latency_start(1);
-		__schedule(SM_PREEMPT);
+		__schedule(SM_PREEMPT PF_SITE(_RET_IP_));
 		preempt_latency_stop(1);
 		preempt_enable_no_resched_notrace();
 
@@ -7816,7 +7919,7 @@ asmlinkage __visible void __sched notrace preempt_schedule_notrace(void)
 	if (likely(!preemptible()))
 		return;
 #ifdef CONFIG_LKL_SMP
-	if (unlikely(lkl_schedule_detached(current)))
+	if (unlikely(lkl_schedule_detached(current PF_SITE(_RET_IP_))))
 		return;
 #endif
 
@@ -7842,7 +7945,7 @@ asmlinkage __visible void __sched notrace preempt_schedule_notrace(void)
 		 * an infinite recursion.
 		 */
 		prev_ctx = exception_enter();
-		__schedule(SM_PREEMPT);
+		__schedule(SM_PREEMPT PF_SITE(_RET_IP_));
 		exception_exit(prev_ctx);
 
 		preempt_latency_stop(1);
@@ -7896,7 +7999,7 @@ asmlinkage __visible void __sched preempt_schedule_irq(void)
 		bool handled;
 
 		local_irq_enable();
-		handled = lkl_schedule_detached(current);
+		handled = lkl_schedule_detached(current PF_SITE(_RET_IP_));
 		local_irq_disable();
 		if (handled) {
 			exception_exit(prev_state);
@@ -7908,7 +8011,7 @@ asmlinkage __visible void __sched preempt_schedule_irq(void)
 	do {
 		preempt_disable();
 		local_irq_enable();
-		__schedule(SM_PREEMPT);
+		__schedule(SM_PREEMPT PF_SITE(_RET_IP_));
 		local_irq_disable();
 		sched_preempt_enable_no_resched();
 	} while (need_resched());

@@ -1,0 +1,1079 @@
+/* PS5 per-frame capture: one boundary coordinator, one low-priority printer. */
+#include "host_internal.h"
+#include "host_ops_decl.h"
+#include "lkl_keep.h"
+#include "lkl_pf.h"
+#include "lkl_proc.h"
+#include "ps5_pri.h"
+
+#if LKL_TARGET_PF
+
+#define PF_RECORDS 131072u
+#define PF_BANKS 2u
+#define PF_PATHS 256u
+#define PF_TASKS 4096u
+#define PF_TID_SLOTS (2u * (PF_RECORDS + (unsigned)PF_MAX_LINES))
+#define PF_BATCH_LINES 25u
+#define PF_BATCH_MS 20u
+#define PF_LINE_BARE 960u
+#define PF_LINE_SIZE (PF_LINE_BARE + 3u) /* separator, text, LF, NUL */
+/* Leave room for the largest decimal window number, count and envelope. */
+#define PF_PACK_RAW ((PF_LINE_BARE - 40u) / 4u * 3u)
+#define PF_PATH_PART ((PF_LINE_BARE - 96u) / 3u)
+#define PF_KIND_LIMIT 0x700u
+#define PF_DROP_FIRST (PF_LINE_BARE - 190u)
+#define PF_DROP_NEXT (PF_LINE_BARE - 56u)
+#define NS_PER_MS 1000000ULL
+#define LU(x) ((unsigned long long)(x))
+
+_Static_assert(PF_WINDOW_NS > 0 && PF_WINDOW_NS < PF_PERIOD_NS, "PF window geometry");
+_Static_assert(PF_MAX_LINES >= 2, "PF needs room for win and clock metadata");
+
+extern unsigned long long lkl_pf_guest_tsc_ns(unsigned long long tsc);
+extern void lkl_pf_guest_clocks(unsigned long long out[2]);
+extern void lkl_pf_mem_window(uint32_t btid);
+
+enum {
+#define PF_KIND(name, value, fields) PF_ID_##name = value,
+#include "lkl_pf_kinds_infra.h"
+#if __has_include("lkl_pf_kinds_cpu.h")
+#include "lkl_pf_kinds_cpu.h"
+#endif
+#if __has_include("lkl_pf_kinds_wait.h")
+#include "lkl_pf_kinds_wait.h"
+#endif
+#if __has_include("lkl_pf_kinds_sys.h")
+#include "lkl_pf_kinds_sys.h"
+#endif
+#if __has_include("lkl_pf_kinds_gpu.h")
+#include "lkl_pf_kinds_gpu.h"
+#endif
+#if __has_include("lkl_pf_kinds_drm.h")
+#include "lkl_pf_kinds_drm.h"
+#endif
+#if __has_include("lkl_pf_kinds_mem.h")
+#include "lkl_pf_kinds_mem.h"
+#endif
+#undef PF_KIND
+};
+
+/* In one atomic word, admission and slot reservation share the same window
+ * generation. A writer preempted before its CAS cannot reserve in a later
+ * window. At close, no producer can claim another slot in this window. */
+#define PF_CLOSED (UINT64_C(1) << 31)
+#define PF_COUNT_MASK (PF_CLOSED - 1)
+#define PF_EPOCH(w) (((w) + 1) << 32)
+
+struct pf_admission {
+    uint64_t tickets;
+    unsigned finished;
+};
+
+struct pf_path {
+    uint64_t hash;
+    unsigned len;  /* release-published byte count including NUL, 0 while copied */
+    char bytes[PF_PATH_MAX];
+};
+
+enum {
+    PF_BANK_FREE, PF_BANK_OPEN, PF_BANK_READY, PF_BANK_DRAINING, PF_BANK_PRINTED,
+};
+
+struct pf_bank {
+    struct pf_admission records, paths;
+    struct lkl_pf_record *row;
+    unsigned char ready[PF_RECORDS];
+    unsigned overflow[PF_KIND_LIMIT];
+    struct pf_path path[PF_PATHS];
+    uint64_t w, released_ns, clock_host_ns, clock_tsc;
+    unsigned long long clocks[2];
+    unsigned phase, total, path_total, prefix;
+};
+
+static struct {
+    struct pf_bank bank[PF_BANKS];
+    struct lkl_pf_record *allocation;
+    uint64_t tsc_adjust, skipped;
+    unsigned stop, wake;
+    lkl_thread_t coordinator, printer;
+} pf;
+
+/* Reader-only state; the resolver can add metadata but cannot touch or
+ * reorder the input rows. It runs after admission to the window is sealed. */
+static struct {
+    struct pf_bank *bank;
+    uint64_t w, base;
+    unsigned n, path_safe;
+    struct lkl_pf_record row[PF_MAX_LINES];
+    struct lkl_snap_task tasks[PF_TASKS];
+    struct pf_tid {
+        uint32_t tid, task, identity;
+    } tids[PF_TID_SLOTS];
+    unsigned tid_order[PF_RECORDS + PF_MAX_LINES];
+    unsigned ntids;
+    unsigned base_drops[PF_KIND_LIMIT], drops[PF_KIND_LIMIT];
+    unsigned order[2][PF_RECORDS + PF_MAX_LINES];
+    unsigned line_end[PF_MAX_LINES];
+    unsigned char packed[PF_PACK_RAW];
+    char line[PF_LINE_SIZE];
+} dump;
+
+static uint64_t
+pf_tsc(void)
+{
+    uint32_t lo, hi;
+
+    __asm__ volatile("lfence; rdtsc" : "=a"(lo), "=d"(hi) :: "memory");
+    return ((uint64_t)hi << 32) | lo;
+}
+
+uint64_t
+lkl_pf_now_ns(void)
+{
+    /* Native nanouptime(), as used by host CLOCK_MONOTONIC. The core calls
+     * it directly in kernel context, not through clock_gettime/syscall. */
+    return host_cold() ? 0 : host_op_time();
+}
+
+uint64_t
+lkl_pf_tsc_ns(uint64_t tsc)
+{
+    uint64_t ns = lkl_pf_guest_tsc_ns(tsc);
+
+    return ns ? ns + __atomic_load_n(&pf.tsc_adjust, __ATOMIC_RELAXED) : 0;
+}
+
+uint32_t
+lkl_pf_td_tid(unsigned long td)
+{
+    return !td || host_cold() ? 0 :
+        *(const uint32_t *)(td + host_kabi->thread_td_tid);
+}
+
+uint32_t
+lkl_pf_btid(void)
+{
+    return host_cold() ? 0 : lkl_pf_td_tid((unsigned long)host_curthread());
+}
+
+static inline struct pf_bank *
+pf_bank_for(uint64_t w)
+{
+    return &pf.bank[w % PF_BANKS];
+}
+
+int
+lkl_pf_on(uint64_t t)
+{
+    uint64_t w = lkl_pf_window(t);
+
+    return t != 0 && t - w * PF_PERIOD_NS < PF_WINDOW_NS &&
+        (__atomic_load_n(&pf_bank_for(w)->records.tickets, __ATOMIC_RELAXED) &
+         ~PF_COUNT_MASK) == PF_EPOCH(w);
+}
+
+static int
+pf_claim(struct pf_admission *a, uint64_t t)
+{
+    const uint64_t epoch = PF_EPOCH(lkl_pf_window(t));
+    uint64_t state = __atomic_load_n(&a->tickets, __ATOMIC_RELAXED);
+
+    if (!t || t % PF_PERIOD_NS >= PF_WINDOW_NS)
+        return -1;
+    do {
+        if ((state & ~PF_COUNT_MASK) != epoch || (state & PF_COUNT_MASK) == PF_COUNT_MASK)
+            return -1;
+    } while (!__atomic_compare_exchange_n(&a->tickets, &state, state + 1, 1,
+                                          __ATOMIC_ACQUIRE, __ATOMIC_RELAXED));
+    return (int)(state & PF_COUNT_MASK);
+}
+
+void
+lkl_pf_rec(uint32_t kind, uint32_t tid, uint64_t t0, uint64_t t1,
+           uint64_t a, uint64_t b, uint64_t c)
+{
+    struct pf_bank *bank = pf_bank_for(lkl_pf_window(t0));
+    int i = pf_claim(&bank->records, t0);
+
+    if (i < 0 && t1 > t0) {
+        bank = pf_bank_for(lkl_pf_window(t1));
+        i = pf_claim(&bank->records, t1);
+        if (!t0)
+            t0 = t1;
+    }
+    if (i < 0)
+        return;
+    if ((unsigned)i >= PF_RECORDS) {
+        __atomic_fetch_add(&bank->overflow[kind < PF_KIND_LIMIT ? kind : 0], 1,
+                           __ATOMIC_RELAXED);
+        __atomic_fetch_add(&bank->records.finished, 1, __ATOMIC_RELEASE);
+        return;
+    }
+    bank->row[i] = (struct lkl_pf_record){t0, t1 < t0 ? t0 : t1, kind, tid, a, b, c};
+    __atomic_store_n(&bank->ready[i], 1, __ATOMIC_RELEASE);
+}
+
+static uint64_t
+pf_intern_path(struct pf_bank *bank, const char *path)
+{
+    uint64_t hash = UINT64_C(14695981039346656037);
+    unsigned len = 0;
+
+    if (!path || !*path)
+        return 0;
+    do {
+        hash = (hash ^ (unsigned char)path[len++]) * UINT64_C(1099511628211);
+    } while (len < PF_PATH_MAX && path[len - 1]);
+    if (path[len - 1])
+        return 0;
+    if (!hash)
+        hash = 1;
+    for (unsigned i = 0; i < PF_PATHS; ++i) {
+        struct pf_path *p = &bank->path[(hash + i) % PF_PATHS];
+        uint64_t old = __atomic_load_n(&p->hash, __ATOMIC_RELAXED);
+        unsigned n;
+
+        if (!old && __atomic_compare_exchange_n(&p->hash, &old, hash, 0,
+                                                 __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            for (unsigned j = 0; j < len; ++j)
+                p->bytes[j] = path[j];
+            __atomic_store_n(&p->len, len, __ATOMIC_RELEASE);
+            return hash;
+        }
+        if (old != hash)
+            continue;
+        n = __atomic_load_n(&p->len, __ATOMIC_ACQUIRE);
+        if (!n)  /* another writer publishes this path; don't spin in the guest */
+            return hash;
+        if (n != len)
+            return 0;
+        for (unsigned j = 0; j < len; ++j)
+            if (p->bytes[j] != path[j])
+                return 0;
+        return hash;
+    }
+    return 0;
+}
+
+uint64_t
+lkl_pf_path(uint64_t t, const char *path)
+{
+    struct pf_bank *bank = pf_bank_for(lkl_pf_window(t));
+    uint64_t hash;
+
+    if (pf_claim(&bank->paths, t) < 0)
+        return 0;
+    hash = pf_intern_path(bank, path);
+    __atomic_fetch_add(&bank->paths.finished, 1, __ATOMIC_RELEASE);
+    return hash;
+}
+
+void
+lkl_pf_closed_rec(uint32_t kind, uint32_t tid, uint64_t t0, uint64_t t1,
+                  uint64_t a, uint64_t b, uint64_t c)
+{
+    if (dump.n == PF_MAX_LINES) {
+        dump.base_drops[kind < PF_KIND_LIMIT ? kind : 0]++;
+        return;
+    }
+    dump.row[dump.n++] = (struct lkl_pf_record){t0, t1 < t0 ? t0 : t1, kind, tid, a, b, c};
+}
+
+uint64_t
+lkl_pf_closed_path(uint64_t t, const char *path)
+{
+    return dump.path_safe && lkl_pf_window(t) == dump.w ? pf_intern_path(dump.bank, path) : 0;
+}
+
+static inline const struct lkl_pf_record *
+pf_row_at(unsigned index)
+{
+    return index < PF_RECORDS ? &dump.bank->row[index] : &dump.row[index - PF_RECORDS];
+}
+
+static unsigned
+pf_tid_slot(unsigned tid)
+{
+    unsigned i = (tid * 2654435761u) % PF_TID_SLOTS;
+
+    while (dump.tids[i].tid && dump.tids[i].tid != tid)
+        if (++i == PF_TID_SLOTS)
+            i = 0;
+    return i;
+}
+
+static void
+pf_note_tid(unsigned tid)
+{
+    unsigned i;
+
+    if (!tid)
+        return;
+    i = pf_tid_slot(tid);
+    if (!dump.tids[i].tid) {
+        dump.tids[i].tid = tid;
+        dump.tid_order[dump.ntids++] = i;
+    }
+}
+
+static void
+pf_note_task(unsigned tid, unsigned task)
+{
+    unsigned i;
+
+    if (!tid)
+        return;
+    i = pf_tid_slot(tid);
+    if (dump.tids[i].tid)
+        dump.tids[i].task = task + 1;
+}
+
+static void
+pf_thread_snapshot(const unsigned *order, unsigned count)
+{
+    unsigned n;
+
+    dump.ntids = 0;
+    lkl_zero(dump.tids, sizeof(dump.tids));
+    for (unsigned i = 0; i < count; ++i)
+        pf_note_tid(pf_row_at(order[i])->tid);
+    if (!dump.ntids)
+        return;
+
+    for (unsigned i = 0; i < count; ++i) {
+        const struct lkl_pf_record *r = pf_row_at(order[i]);
+        unsigned btid;
+
+        if (r->kind != PF_ID_THR || !r->tid)
+            continue;
+        dump.tids[pf_tid_slot(r->tid)].identity = order[i] + 1;
+        btid = pf_tid_slot((unsigned)(r->a >> 32));
+        if (dump.tids[btid].tid)
+            dump.tids[btid].identity = order[i] + 1;
+    }
+    /* Supplement capture-time identities with the live endpoint snapshot. */
+    lkl_zero(dump.tasks, sizeof(dump.tasks));
+    n = lkl_proc_snapshot_tasks(dump.tasks, PF_TASKS);
+    if (n > PF_TASKS)
+        n = PF_TASKS;
+    for (unsigned i = 0; i < n; ++i) {
+        pf_note_task((unsigned)dump.tasks[i].linux_tid, i);
+        pf_note_task(dump.tasks[i].bsd_tid, i);
+    }
+}
+
+static int
+pf_wait(unsigned ms)
+{
+    return lkl_host_wait_ms(&pf.stop, 0, ms) == 2;
+}
+
+static int pf_wait_until(uint64_t until);
+
+static inline int
+pf_can_log(uint64_t now)
+{
+    uint64_t phase = now % PF_PERIOD_NS;
+    const uint64_t idle = PF_PERIOD_NS - PF_WINDOW_NS;
+    const uint64_t guard = idle < 2 * NS_PER_MS ? idle / 2 : NS_PER_MS;
+
+    return phase >= PF_WINDOW_NS && PF_PERIOD_NS - phase > guard;
+}
+
+static int
+pf_running(void)
+{
+    return !__atomic_load_n(&pf.stop, __ATOMIC_ACQUIRE) &&
+        lkl_ld32(&lkl_keep.state) == LKL_STATE_RUNNING;
+}
+
+static int
+pf_wait_inactive(void)
+{
+    while (pf_running()) {
+        uint64_t now = lkl_pf_now_ns();
+        uint64_t start = lkl_pf_window(now) * PF_PERIOD_NS;
+
+        if (pf_can_log(now))
+            return 1;
+        if (now - start >= PF_WINDOW_NS)
+            start += PF_PERIOD_NS;
+        if (!pf_wait_until(start + PF_WINDOW_NS))
+            break;
+    }
+    return 0;
+}
+
+struct pf_output {
+    unsigned lines;
+};
+
+static int
+pf_line(struct pf_output *out, unsigned n)
+{
+    if (out->lines == PF_BATCH_LINES) {
+        if (!pf_wait(PF_BATCH_MS))
+            return 0;
+        out->lines = 0;
+    }
+    if (n > PF_LINE_BARE + 2)
+        return 0;
+    while (pf_wait_inactive()) {
+        int wrote;
+        int critical = HK(critical_enter) && HK(critical_exit);
+
+        /* Don't let a deschedule between the idle check and the ring write
+         * carry a line over the active boundary. No sleep under critical. */
+        if (critical)
+            HK(critical_enter)();
+        wrote = pf_running() && pf_can_log(lkl_pf_now_ns());
+        if (wrote)
+            lkl_host_log_write(dump.line, (int)n);
+        if (critical)
+            HK(critical_exit)();
+        if (wrote) {
+            out->lines++;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int
+pf_print(struct pf_output *out, const char *fmt, ...)
+{
+    va_list ap;
+    int n;
+
+    /* LOG_READ has no message boundaries; terminate any ordinary partial
+     * line before each PF line, in the same ring reservation. */
+    dump.line[0] = '\n';
+    va_start(ap, fmt);
+    n = host_vsnprintf(dump.line + 1, sizeof(dump.line) - 1, fmt, ap);
+    va_end(ap);
+    return n > 0 && (unsigned)n < sizeof(dump.line) - 1 && pf_line(out, (unsigned)n + 1);
+}
+
+static unsigned
+pf_escape_size(unsigned char c)
+{
+    return c >= ' ' && c < 127 && c != '%' ? 1 : 3;
+}
+
+static unsigned
+pf_escape_byte(char *dst, unsigned char c)
+{
+    static const char hex[] = "0123456789abcdef";
+
+    if (pf_escape_size(c) == 1) {
+        *dst = (char)c;
+        return 1;
+    }
+    dst[0] = '%';
+    dst[1] = hex[c >> 4];
+    dst[2] = hex[c & 15];
+    return 3;
+}
+
+static unsigned
+pf_path_parts(const struct pf_path *path, unsigned len)
+{
+    unsigned encoded = 0;
+
+    if (len <= PF_PATH_PART)
+        return 1;
+    for (unsigned i = 0; i < len; ++i)
+        encoded += pf_escape_size((unsigned char)path->bytes[i]);
+    return encoded <= PF_LINE_BARE - 96 ? 1 : (len + PF_PATH_PART - 1) / PF_PATH_PART;
+}
+
+static int
+pf_print_path(struct pf_output *out, const struct pf_path *path, unsigned len, unsigned parts)
+{
+    unsigned pos = 0;
+
+    for (unsigned part = 1; part <= parts; ++part) {
+        unsigned end = parts > 1 && len - pos > PF_PATH_PART ? pos + PF_PATH_PART : len;
+        unsigned n;
+
+        if (parts == 1)
+            n = (unsigned)host_snprintf(dump.line, sizeof(dump.line),
+                    "\npf core path w=%llu hash=%llu path=", LU(dump.w), LU(path->hash));
+        else
+            n = (unsigned)host_snprintf(dump.line, sizeof(dump.line),
+                    "\npf core path w=%llu hash=%llu part=%u/%u path=",
+                    LU(dump.w), LU(path->hash), part, parts);
+        while (pos < end) {
+            n += pf_escape_byte(dump.line + n, (unsigned char)path->bytes[pos]);
+            pos++;
+        }
+        dump.line[n++] = '\n';
+        if (!pf_line(out, n))
+            return 0;
+    }
+    return 1;
+}
+
+static int
+pf_print_tid(struct pf_output *out, const struct pf_tid *e)
+{
+    char comm[3u * sizeof(dump.tasks[0].comm) + 1];
+    unsigned n = 0, gtid, btid, tgid;
+
+    if (e->identity) {
+        const struct lkl_pf_record *r = pf_row_at(e->identity - 1);
+
+        gtid = r->tid;
+        btid = (unsigned)(r->a >> 32);
+        tgid = (unsigned)r->a;
+        for (unsigned i = 0; i < 16; ++i) {
+            unsigned char ch = (unsigned char)((i < 8 ? r->b : r->c) >> (8 * (i % 8)));
+
+            if (!ch)
+                break;
+            n += pf_escape_byte(comm + n, ch);
+        }
+    } else if (e->task) {
+        const struct lkl_snap_task *t = &dump.tasks[e->task - 1];
+
+        gtid = (unsigned)t->linux_tid;
+        btid = t->bsd_tid;
+        tgid = (unsigned)t->linux_tgid;
+        for (unsigned i = 0; i < sizeof(t->comm) && t->comm[i]; ++i)
+            n += pf_escape_byte(comm + n, (unsigned char)t->comm[i]);
+    } else {
+        /* Native thread IDs start at 100000. Unresolved IDs have no
+         * verified peer ID or TGID (guest large PIDs may overlap). */
+        unsigned native = e->tid >= 100000u;
+
+        gtid = native ? 0 : e->tid;
+        btid = native ? e->tid : 0;
+        tgid = 0;
+    }
+    if (!n)
+        comm[n++] = '?';
+    comm[n] = 0;
+    return pf_print(out, "pf core thr w=%llu gtid=%u btid=%u tgid=%u comm=%s\n",
+                    LU(dump.w), gtid, btid, tgid, comm);
+}
+
+static const unsigned *
+pf_sort(unsigned n, uint64_t nominal_start)
+{
+    unsigned *src = dump.order[0], *dst = dump.order[1];
+    uint64_t last;
+
+    if (!n) {
+        dump.base = nominal_start;
+        return src;
+    }
+    last = dump.base = pf_row_at(src[0])->t0;
+    for (unsigned i = 1; i < n; ++i) {
+        uint64_t t = pf_row_at(src[i])->t0;
+
+        if (t < dump.base)
+            dump.base = t;
+        if (t > last)
+            last = t;
+    }
+    /* Stable radix sort of indices, not 48-byte records. Only visit bytes
+     * that vary after rebasing on the oldest start stamp. */
+    for (unsigned shift = 0; shift < 64 && (last - dump.base) >> shift; shift += 8) {
+        unsigned buckets[256] = {0}, pos = 0;
+        unsigned *tmp;
+
+        for (unsigned i = 0; i < n; ++i)
+            buckets[(unsigned char)((pf_row_at(src[i])->t0 - dump.base) >> shift)]++;
+        for (unsigned i = 0; i < 256; ++i) {
+            unsigned count = buckets[i];
+
+            buckets[i] = pos;
+            pos += count;
+        }
+        for (unsigned i = 0; i < n; ++i)
+            dst[buckets[(unsigned char)((pf_row_at(src[i])->t0 - dump.base) >> shift)]++] = src[i];
+        tmp = src;
+        src = dst;
+        dst = tmp;
+    }
+    return src;
+}
+
+static unsigned
+pf_vlen(uint64_t value)
+{
+    return (63u - (unsigned)__builtin_clzll(value | 1)) / 7 + 1;
+}
+
+static unsigned
+pf_pack_plan(const unsigned *order, unsigned rows, unsigned budget, unsigned *lines)
+{
+    unsigned pos = 0;
+
+    *lines = 0;
+    while (pos < rows && *lines < budget) {
+        uint64_t last = dump.base;
+        unsigned bytes = 0;
+
+        while (pos < rows) {
+            const struct lkl_pf_record *r = pf_row_at(order[pos]);
+            unsigned len = pf_vlen(r->t0 - last) + pf_vlen(r->t1 - r->t0) +
+                pf_vlen(r->kind) + pf_vlen(r->tid) + pf_vlen(r->a) + pf_vlen(r->b) + pf_vlen(r->c);
+
+            if (bytes + len > PF_PACK_RAW)
+                break;
+            pos++;
+            bytes += len;
+            last = r->t0;
+        }
+        dump.line_end[(*lines)++] = pos;
+    }
+    return pos;
+}
+
+static unsigned char *
+pf_put_varint(unsigned char *p, uint64_t value)
+{
+    while (value >= 128) {
+        *p++ = (unsigned char)(value | 128u);
+        value >>= 7;
+    }
+    *p++ = (unsigned char)value;
+    return p;
+}
+
+static unsigned
+pf_base64(char *dst, const unsigned char *src, unsigned len)
+{
+    static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    unsigned n = 0, i = 0;
+
+    while (i < len) {
+        unsigned a = src[i++], more = len - i;
+        unsigned b = more ? src[i++] : 0;
+        unsigned c = more > 1 ? src[i++] : 0;
+
+        dst[n++] = alphabet[a >> 2];
+        dst[n++] = alphabet[((a & 3u) << 4) | (b >> 4)];
+        dst[n++] = more ? alphabet[((b & 15u) << 2) | (c >> 6)] : '=';
+        dst[n++] = more > 1 ? alphabet[c & 63u] : '=';
+    }
+    return n;
+}
+
+static int
+pf_print_pack(struct pf_output *out, const unsigned *order, unsigned first, unsigned end)
+{
+    uint64_t last = dump.base;
+    unsigned char *p = dump.packed;
+    unsigned n;
+
+    for (unsigned i = first; i < end; ++i) {
+        const struct lkl_pf_record *r = pf_row_at(order[i]);
+
+        p = pf_put_varint(p, r->t0 - last);
+        p = pf_put_varint(p, r->t1 - r->t0);
+        p = pf_put_varint(p, r->kind);
+        p = pf_put_varint(p, r->tid);
+        p = pf_put_varint(p, r->a);
+        p = pf_put_varint(p, r->b);
+        p = pf_put_varint(p, r->c);
+        last = r->t0;
+    }
+    n = (unsigned)host_snprintf(dump.line, sizeof(dump.line),
+            "\npfb core w=%llu n=%u ", LU(dump.w), end - first);
+    n += pf_base64(dump.line + n, dump.packed, (unsigned)(p - dump.packed));
+    dump.line[n++] = '\n';
+    return pf_line(out, n);
+}
+
+static unsigned
+pf_drop_chunk(char *dst, unsigned limit, unsigned *kind)
+{
+    unsigned bytes = 0;
+
+    for (; *kind < PF_KIND_LIMIT; ++*kind) {
+        char entry[24];
+        unsigned len;
+
+        if (!dump.drops[*kind])
+            continue;
+        len = (unsigned)host_snprintf(entry, sizeof(entry), "%s%u:%u",
+                    bytes ? "," : "", *kind, dump.drops[*kind]);
+        if (bytes + len > limit)
+            break;
+        if (dst)
+            for (unsigned j = 0; j < len; ++j)
+                dst[bytes + j] = entry[j];
+        bytes += len;
+    }
+    return bytes;
+}
+
+static unsigned
+pf_drop_size(void)
+{
+    unsigned kind = 0, more = 0;
+
+    (void)pf_drop_chunk(NULL, PF_DROP_FIRST, &kind);
+    while (kind < PF_KIND_LIMIT) {
+        (void)pf_drop_chunk(NULL, PF_DROP_NEXT, &kind);
+        more++;
+    }
+    return more;
+}
+
+static int
+pf_print_summary(struct pf_output *out, uint64_t t0, unsigned kept,
+                 unsigned dropped, unsigned extra)
+{
+    unsigned kind = 0;
+    uint64_t skipped = __atomic_exchange_n(&pf.skipped, 0, __ATOMIC_RELAXED);
+    unsigned n = (unsigned)host_snprintf(dump.line, sizeof(dump.line),
+            "\npf core win w=%llu t0=%llu t1=%llu base=%llu recs=%u dropped=%u skipped=%llu drop=",
+            LU(dump.w), LU(t0), LU(t0 + PF_WINDOW_NS), LU(dump.base), kept, dropped, LU(skipped));
+
+    n += pf_drop_chunk(dump.line + n, PF_DROP_FIRST, &kind);
+    dump.line[n++] = '\n';
+    if (!pf_line(out, n))
+        return 0;
+    while (extra-- && kind < PF_KIND_LIMIT) {
+        n = (unsigned)host_snprintf(dump.line, sizeof(dump.line),
+                    "\npf core drop w=%llu drop=", LU(dump.w));
+        n += pf_drop_chunk(dump.line + n, PF_DROP_NEXT, &kind);
+        dump.line[n++] = '\n';
+        if (!pf_line(out, n))
+            return 0;
+    }
+    return 1;
+}
+
+static unsigned
+pf_collect(struct pf_bank *bank)
+{
+    unsigned total = bank->total;
+    unsigned limit = total < PF_RECORDS ? total : PF_RECORDS, n = 0, named = 0;
+
+    lkl_zero(dump.base_drops, sizeof(dump.base_drops));
+    bank->prefix = 0;
+    for (unsigned i = 0; i < limit; ++i) {
+        if (__atomic_load_n(&bank->ready[i], __ATOMIC_ACQUIRE)) {
+            dump.order[0][n++] = i;
+            if (bank->prefix == i)
+                bank->prefix++;
+        }
+    }
+    if (total > limit)
+        for (unsigned i = 0; i < PF_KIND_LIMIT; ++i) {
+            dump.base_drops[i] = __atomic_load_n(&bank->overflow[i], __ATOMIC_RELAXED);
+            named += dump.base_drops[i];
+        }
+    /* Delayed producers have no readable kind until they publish. */
+    dump.base_drops[PF_ID_INFRA_UNKNOWN] += total - n - named;
+    return n;
+}
+
+static void
+pf_dump(struct pf_bank *bank, struct pf_output *out)
+{
+    unsigned path_len[PF_PATHS], path_parts[PF_PATHS];
+    unsigned nrows, path_end, nthr, nprint, nlines, extra = 0, dropped;
+    const unsigned budget = PF_MAX_LINES;
+    uint64_t t0 = bank->w * PF_PERIOD_NS;
+    const unsigned *order;
+
+    if (!pf_wait_inactive())
+        return;
+
+    dump.bank = bank;
+    dump.w = bank->w;
+    dump.n = 0;
+    nrows = pf_collect(bank);
+    dump.path_safe = __atomic_load_n(&bank->paths.finished, __ATOMIC_ACQUIRE) == bank->path_total;
+    lkl_pf_cpu_closed(bank->w, bank->row, bank->prefix);
+    for (unsigned i = 0; i < dump.n; ++i)
+        dump.order[0][nrows++] = PF_RECORDS + i;
+    order = pf_sort(nrows, t0);
+    pf_thread_snapshot(order, nrows);
+    for (unsigned i = 0; i < PF_PATHS; ++i) {
+        unsigned len = __atomic_load_n(&bank->path[i].len, __ATOMIC_ACQUIRE);
+
+        path_len[i] = len ? len - 1 : 0;
+        path_parts[i] = len ? pf_path_parts(&bank->path[i], len - 1) : 0;
+    }
+
+    /* Bound the total lines, including all metadata. Count records before
+     * printing the summary, then write each pack once. */
+    for (;;) {
+        unsigned room = budget - 2 - extra, more;
+        /* At most ten bytes per varint and seven varints per record. Keep
+         * up to a quarter of the budget for data even in metadata-heavy
+         * windows, but don't reserve more lines than the data can use. */
+        const unsigned max_rows_per_line = PF_PACK_RAW / (7u * 10u);
+        unsigned reserve = (nrows + max_rows_per_line - 1) / max_rows_per_line;
+        unsigned metadata;
+
+        if (reserve > (room + 3) / 4)
+            reserve = (room + 3) / 4;
+        metadata = room - reserve;
+        for (path_end = 0; path_end < PF_PATHS && path_parts[path_end] <= metadata; ++path_end)
+            metadata -= path_parts[path_end];
+        nthr = dump.ntids < metadata ? dump.ntids : metadata;
+        nprint = pf_pack_plan(order, nrows, metadata - nthr + reserve, &nlines);
+        for (unsigned i = 0; i < PF_KIND_LIMIT; ++i)
+            dump.drops[i] = dump.base_drops[i];
+        for (unsigned i = nprint; i < nrows; ++i) {
+            unsigned kind = pf_row_at(order[i])->kind;
+
+            dump.drops[kind < PF_KIND_LIMIT ? kind : 0]++;
+        }
+        more = pf_drop_size();
+        if (more <= extra || extra == budget - 2)
+            break;
+        extra = more < budget - 2 ? more : budget - 2;
+    }
+    dropped = 0;
+    for (unsigned i = 0; i < PF_KIND_LIMIT; ++i)
+        dropped += dump.drops[i];
+    if (!pf_print_summary(out, t0, nprint, dropped, extra) ||
+        !pf_print(out, "pf core clock w=%llu host_ns=%llu tsc=%llu guest_mono_ns=%llu guest_real_ns=%llu\n",
+                  LU(bank->w), LU(bank->clock_host_ns), LU(bank->clock_tsc), bank->clocks[0], bank->clocks[1]))
+        return;
+    for (unsigned i = 0; i < nthr; ++i)
+        if (!pf_print_tid(out, &dump.tids[dump.tid_order[i]]))
+            return;
+    for (unsigned i = 0; i < path_end; ++i)
+        if (path_parts[i] && !pf_print_path(out, &bank->path[i], path_len[i], path_parts[i]))
+            return;
+    for (unsigned i = 0, first = 0; i < nlines; ++i) {
+        if (!pf_print_pack(out, order, first, dump.line_end[i]))
+            return;
+        first = dump.line_end[i];
+    }
+}
+
+static void
+pf_open(struct pf_bank *bank, uint64_t w)
+{
+    uint64_t t0 = pf_tsc(), ns = lkl_pf_now_ns(), t1 = pf_tsc();
+    uint64_t calibrated = lkl_pf_guest_tsc_ns(t0 + (t1 - t0) / 2);
+
+    /* Keep the guest's measured slope but re-anchor it to the real host
+     * clock between windows, so calibration error can't accumulate across
+     * a long session or shift sampling relative to gpud/comp. */
+    __atomic_store_n(&pf.tsc_adjust, calibrated ? ns - calibrated : 0, __ATOMIC_RELAXED);
+    lkl_zero(bank->ready, sizeof(bank->ready));
+    lkl_zero(bank->overflow, sizeof(bank->overflow));
+    for (unsigned i = 0; i < PF_PATHS; ++i) {
+        bank->path[i].hash = 0;
+        bank->path[i].len = 0;
+    }
+    bank->w = w;
+    bank->prefix = 0;
+    __atomic_store_n(&bank->phase, PF_BANK_OPEN, __ATOMIC_RELAXED);
+    __atomic_store_n(&bank->records.finished, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&bank->paths.finished, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&bank->paths.tickets, PF_EPOCH(w), __ATOMIC_RELEASE);
+    __atomic_store_n(&bank->records.tickets, PF_EPOCH(w), __ATOMIC_RELEASE);
+}
+
+static unsigned
+pf_seal(struct pf_admission *a)
+{
+    return (unsigned)(__atomic_fetch_or(&a->tickets, PF_CLOSED, __ATOMIC_ACQ_REL) & PF_COUNT_MASK);
+}
+
+static void
+pf_signal_printer(void)
+{
+    __atomic_fetch_add(&pf.wake, 1, __ATOMIC_RELEASE);
+    lkl_host_wake(&pf.wake);
+}
+
+static void
+pf_close(struct pf_bank *bank)
+{
+    uint64_t h0, h1, tsc0, tsc1;
+
+    bank->total = pf_seal(&bank->records);
+    bank->path_total = pf_seal(&bank->paths);
+    h0 = lkl_pf_now_ns();
+    tsc0 = pf_tsc();
+    lkl_pf_guest_clocks(bank->clocks);
+    tsc1 = pf_tsc();
+    h1 = lkl_pf_now_ns();
+    bank->clock_host_ns = h0 + (h1 - h0) / 2;
+    bank->clock_tsc = tsc0 + (tsc1 - tsc0) / 2;
+    __atomic_store_n(&bank->phase, PF_BANK_READY, __ATOMIC_RELEASE);
+    pf_signal_printer();
+}
+
+static int
+pf_drained(struct pf_bank *bank)
+{
+    unsigned limit = bank->total < PF_RECORDS ? bank->total : PF_RECORDS;
+
+    while (bank->prefix < limit && __atomic_load_n(&bank->ready[bank->prefix], __ATOMIC_ACQUIRE))
+        bank->prefix++;
+    return bank->prefix == limit &&
+        __atomic_load_n(&bank->records.finished, __ATOMIC_ACQUIRE) == bank->total - limit &&
+        __atomic_load_n(&bank->paths.finished, __ATOMIC_ACQUIRE) == bank->path_total;
+}
+
+static int
+pf_bank_available(struct pf_bank *bank, uint64_t start)
+{
+    unsigned phase = __atomic_load_n(&bank->phase, __ATOMIC_ACQUIRE);
+
+    return phase == PF_BANK_FREE ||
+        (phase == PF_BANK_PRINTED && bank->released_ns <= start && pf_drained(bank));
+}
+
+static int
+pf_wait_until(uint64_t until)
+{
+    uint64_t now;
+
+    while ((now = lkl_pf_now_ns()) < until) {
+        uint64_t ms = (until - now + NS_PER_MS - 1) / NS_PER_MS;
+
+        if (!pf_wait(ms < 1000 ? (unsigned)ms : 1000))
+            return 0;
+    }
+    return !__atomic_load_n(&pf.stop, __ATOMIC_ACQUIRE);
+}
+
+static void
+pf_coordinator(void *unused)
+{
+    uint64_t now, w;
+
+    (void)unused;
+    while (lkl_ld32(&lkl_keep.state) == LKL_STATE_BOOTING)
+        if (!pf_wait(1))
+            return;
+    now = lkl_pf_now_ns();
+    w = lkl_pf_window(now) + (now % PF_PERIOD_NS >= PF_WINDOW_NS);
+    while (pf_running()) {
+        struct pf_bank *bank;
+        uint64_t actual = lkl_pf_window(lkl_pf_now_ns()), start, end;
+
+        if (actual > w) {
+            __atomic_fetch_add(&pf.skipped, actual - w, __ATOMIC_RELAXED);
+            w = actual;
+        }
+        start = w * PF_PERIOD_NS;
+        end = start + PF_WINDOW_NS;
+        bank = pf_bank_for(w);
+        /* Pre-arm if possible. Otherwise recheck at the boundary, but
+         * never let a late printer release turn a skip into a partial lap. */
+        if (!pf_bank_available(bank, start) && !pf_wait_until(start))
+            return;
+        if (!pf_bank_available(bank, start) || lkl_pf_now_ns() >= end) {
+            __atomic_fetch_add(&pf.skipped, 1, __ATOMIC_RELAXED);
+            ++w;
+            continue;
+        }
+        pf_open(bank, w);
+        if (!pf_wait_until(start) || !pf_running())
+            return;
+        now = lkl_pf_now_ns();
+        if (now < end)
+            lkl_pf_mem_window(lkl_pf_btid());
+        if (!pf_wait_until(end) || !pf_running())
+            return;
+        pf_close(bank);
+        ++w;
+    }
+}
+
+static void
+pf_printer(void *unused)
+{
+    struct pf_output out = {0};
+
+    (void)unused;
+    ps5_pf_background();
+    while (!__atomic_load_n(&pf.stop, __ATOMIC_ACQUIRE)) {
+        unsigned wake = __atomic_load_n(&pf.wake, __ATOMIC_ACQUIRE);
+        struct pf_bank *next = NULL;
+
+        for (unsigned i = 0; i < PF_BANKS; ++i) {
+            struct pf_bank *bank = &pf.bank[i];
+
+            if (__atomic_load_n(&bank->phase, __ATOMIC_ACQUIRE) == PF_BANK_READY &&
+                (!next || bank->w < next->w))
+                next = bank;
+        }
+        if (!next) {
+            if (lkl_host_wait_ms(&pf.wake, wake, 1000) == 1)
+                return;
+            continue;
+        }
+        __atomic_store_n(&next->phase, PF_BANK_DRAINING, __ATOMIC_RELAXED);
+        pf_dump(next, &out);
+        next->released_ns = lkl_pf_now_ns();
+        __atomic_store_n(&next->phase, PF_BANK_PRINTED, __ATOMIC_RELEASE);
+    }
+}
+
+int
+lkl_pf_stop(void)
+{
+    if (!pf.allocation)
+        return 0;
+    __atomic_store_n(&pf.stop, 1, __ATOMIC_RELEASE);
+    lkl_host_wake(&pf.stop);
+    pf_signal_printer();
+    if (pf.coordinator) {
+        if (lkl_host_thread_join_bounded(pf.coordinator, 100) != 0)
+            return LKL_EBUSY;
+        pf.coordinator = 0;
+    }
+    if (pf.printer) {
+        if (lkl_host_thread_join_bounded(pf.printer, 100) != 0)
+            return LKL_EBUSY;
+        pf.printer = 0;
+    }
+    /* DEAD can unwind before the coordinator's seal. Free only after the
+     * join and after all producer reservations in both banks retire. */
+    for (unsigned i = 0; i < PF_BANKS; ++i) {
+        struct pf_bank *bank = &pf.bank[i];
+
+        bank->total = pf_seal(&bank->records);
+        bank->path_total = pf_seal(&bank->paths);
+    }
+    for (unsigned i = 0; i < PF_BANKS; ++i)
+        if (!pf_drained(&pf.bank[i]))
+            return LKL_EBUSY;
+    host_kfree(pf.allocation);
+    pf.allocation = NULL;
+    for (unsigned i = 0; i < PF_BANKS; ++i)
+        __atomic_store_n(&pf.bank[i].phase, PF_BANK_FREE, __ATOMIC_RELAXED);
+    return 0;
+}
+
+int
+lkl_pf_start(void)
+{
+    if (pf.coordinator && pf.printer)
+        return 0;
+    if (pf.allocation)
+        return LKL_EBUSY;
+    pf.allocation = host_kmalloc(PF_BANKS * PF_RECORDS * sizeof(*pf.allocation), 0);
+    if (!pf.allocation)
+        return LKL_ENOMEM;
+    for (unsigned i = 0; i < PF_BANKS; ++i)
+        pf.bank[i].row = pf.allocation + i * PF_RECORDS;
+    __atomic_store_n(&pf.stop, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&pf.skipped, 0, __ATOMIC_RELAXED);
+    pf.printer = host_thread_create_named(pf_printer, NULL, "lkl-pf");
+    if (pf.printer)
+        pf.coordinator = host_thread_create_named(pf_coordinator, NULL, "lkl-pf-clock");
+    if (pf.coordinator)
+        return 0;
+    (void)lkl_pf_stop();
+    return LKL_ENOMEM;
+}
+
+#endif /* LKL_TARGET_PF */

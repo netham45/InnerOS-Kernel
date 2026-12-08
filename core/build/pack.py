@@ -24,6 +24,20 @@ def check_mm_diag_flags(kernel_flags, core_flags):
         raise SystemExit('kernel/blob mismatch: LKL_MM_DIAG must agree in KCFLAGS and PS5_EXTRA_CFLAGS')
 
 
+def check_pf_flags(kernel_flags, core_flags, is_ps5):
+    """The guest reads PF callbacks past the end of the ordinary host-op table."""
+    def enabled(flags):
+        definitions = [flag for flag in flags.split()
+                       if flag in ('-DLKL_PF', '-ULKL_PF') or flag.startswith('-DLKL_PF=')]
+        return bool(definitions) and definitions[-1] not in ('-DLKL_PF=0', '-ULKL_PF')
+
+    kernel_pf, core_pf = enabled(kernel_flags), enabled(core_flags)
+    if kernel_pf != core_pf:
+        raise SystemExit('kernel/blob mismatch: LKL_PF must agree in KCFLAGS and PS5_EXTRA_CFLAGS')
+    if kernel_pf and not is_ps5:
+        raise SystemExit('LKL_PF requires a PS5 core')
+
+
 def symbols(elf):
     return {name: (value, size) for name, info, shndx, value, size in elf.symbols() if shndx}
 
@@ -142,8 +156,10 @@ def main():
     smp_core = any(flag == '-DLKL_SMP' or flag.startswith('-DLKL_SMP=') for flag in flags.split())
     if smp_core != smp_kernel:
         raise SystemExit('kernel/blob mismatch: CONFIG_LKL_SMP and the core -DLKL_SMP define must agree (make CORE_SMP=1)')
+    kernel_flags = args.config.with_name('.lkl-kcflags').read_text()
+    check_pf_flags(kernel_flags, flags, is_ps5)
     if is_ps5:
-        check_mm_diag_flags(args.config.with_name('.lkl-kcflags').read_text(), flags)
+        check_mm_diag_flags(kernel_flags, flags)
     # A profiling build (-DLKL_PROF_GROUPS=N, PS5) must really contain the profiler: the sampler group (16) needs core/target/ps5/ps5_prof.c in the link.  boot.c references it strongly, so a
     # missing file already fails the link; this names the cause (the m3bint10 blobs once shipped without it because core.mk lost the source entry).
     import re

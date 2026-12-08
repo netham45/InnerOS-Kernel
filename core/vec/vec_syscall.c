@@ -17,6 +17,11 @@
 #include <asm/lkl_vdso32_bridge.h>
 #include "../dev/lkl_dev.h"
 
+#if defined(LKL_PF) && LKL_PF
+void vec_pf_fetch(void *td);
+void vec_pf_retval(void *td);
+#endif
+
 /*
  * Which stub did this syscall enter through?  `syscall` -> fast_syscall -> `call amd64_syscall`; `int $0x80` -> int0x80_syscall -> `call ia32_syscall`.  Both stubs
  * call their C handler with the trapframe at the stack pointer, so the return address is the qword at tf - 8, and the instruction before it is `e8 rel32`: the
@@ -77,6 +82,9 @@ vec_fetch_syscall_args(void *td, u8 *sa)
     u64 *retval = (u64 *)((u8 *)td + VK->thread_td_retval);
     u8 *table;
     u64 code;
+#if defined(LKL_PF) && LKL_PF
+    vec_pf_fetch(td);
+#endif
 
     /* `syscall` entry only: an `int $0x80` frame holds the user's real rcx/r10/r11 (and lkl_dispatch serves it as the i386 ABI, vec_int80). */
     if (TF64(tf, tf_cs) == VK->k_UCODESEL && !vec_entry_is_int80(tf)) {
@@ -130,6 +138,9 @@ void
 lkl_set_syscall_retval(void *td, int error)
 {
     void *tf = TD_FRAME(td);
+#if defined(LKL_PF) && LKL_PF
+    vec_pf_retval(td);
+#endif
 
     switch (error) {
     case 0:

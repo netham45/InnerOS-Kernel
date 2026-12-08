@@ -45,6 +45,10 @@ def identity(root, upstream_commit, base_config, host_mode, kcflags, toolchain, 
                 toolchain=toolchain, build_environment=environment,
                 builder={name: file_digest(Path(__file__).with_name(name))
                          for name in ('kernel.py', 'kernel_cache.py')})
+    if '-DLKL_PF=1' in kcflags.split():
+        include = root / 'core/include'
+        paths = (include / 'lkl_pf.h', *sorted(include.glob('lkl_pf_kinds_*.h')))
+        inputs['pf_headers'] = {path.name: file_digest(path) for path in paths}
     if containers:                       # absent otherwise, so default-build cache keys are unchanged
         inputs['containers_fragment_sha256'] = file_digest(root / 'config/lkl-containers.fragment')
     if quartet:                          # PS5 / quartet-shim kernels (docs/PS5_QUARTET_DESIGN.md): absent otherwise

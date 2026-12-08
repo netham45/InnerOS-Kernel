@@ -2,6 +2,26 @@
 #include "vec_internal.h"
 #include "vec_trace.h"
 
+#if defined(LKL_PF) && LKL_PF
+#include "lkl_pf.h"
+enum {
+#define PF_KIND(name, value, desc) name = value,
+#include "lkl_pf_kinds_sys.h"
+#undef PF_KIND
+};
+
+void
+vec_pf_trace_syscall(u32 tid, u64 enter, u64 end, u64 nr, u64 result, u32 flags)
+{
+    if (!enter || end < enter || lkl_pf_window(enter) != lkl_pf_window(end)) {
+        enter = end;
+        flags |= 0x20;                  /* completion of a call whose entry was not sampled */
+    }
+    lkl_pf_rec(SYS_CALL, tid, enter, end, nr,
+               flags & LKL_TRACE_FLAG_NORETURN ? 0 : result, flags);
+}
+#endif
+
 lkl_u32 vec_trace_enabled;
 
 static struct {

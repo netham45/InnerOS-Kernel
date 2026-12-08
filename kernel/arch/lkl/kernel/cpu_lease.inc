@@ -6,6 +6,78 @@
 
 #include "ident_gate.h"
 
+#if defined(LKL_PF) && LKL_PF
+enum pf_token_origin { PF_TOKEN_NEW, PF_TOKEN_RESUME, PF_TOKEN_TRY, PF_TOKEN_BOOT, PF_TOKEN_IDLE };
+enum pf_token_queue { PF_TOKEN_ANY = 1, PF_TOKEN_TARGET, PF_TOKEN_ADVISORY, PF_TOKEN_CTL, PF_TOKEN_CARRIER };
+enum pf_token_release { PF_TOKEN_FINAL, PF_TOKEN_BLOCK, PF_TOKEN_SWITCH, PF_TOKEN_NESTED, PF_TOKEN_STOP };
+
+/* In SMP the caller can be between guest contexts before acquiring a token.
+ * Only the binding or an explicitly owned current is safe to attribute. */
+static u32 pf_token_tid(u32 btid)
+{
+#ifdef CONFIG_LKL_SMP
+	struct task_struct *p = lkl_host_bound_task();
+
+	if (!p) {
+		struct thread_info *ti;
+
+#ifdef CONFIG_LKL_HOST_FREEBSD_KERNEL
+		/* First acquisition is traced before lkl_cpu_enter() establishes
+		 * guest current. The native caller may have no record yet. */
+		unsigned long self = lkl_ops->thread_self();
+		struct lkl_td_rec *r = self ?
+			READ_ONCE(*(struct lkl_td_rec **)(self + lkl_smp_ops.td_emuldata_off)) : NULL;
+
+		ti = r ? READ_ONCE(r->ti) : NULL;
+#else
+		ti = current_thread_info();
+#endif
+
+		if (ti && lkl_cpu_self_host() >= 0)
+			p = ti->task;
+	}
+	return p && p->pid ? (u32)p->pid : btid;
+#else
+	return lkl_cpu_held_by_self() && current->pid ? (u32)current->pid : btid;
+#endif
+}
+
+static void pf_token_event(u32 kind, int nr, u64 flags, const void *sem)
+{
+	u64 now = lkl_pf_tsc_ns(lkl_cpu_acct_tsc());
+	u32 btid;
+
+	if (!lkl_pf_on(now))
+		return;
+	btid = lkl_pf_btid();
+	lkl_pf_rec(kind, pf_token_tid(btid), now, now, (u64)(s64)nr,
+		   flags, sem ? (unsigned long)sem :
+		   (kind == TOKEN_ENQUEUE || kind == TOKEN_GRANT ? 0 : btid));
+}
+
+static void pf_token_acquired(int nr, unsigned int count, unsigned int origin,
+			      unsigned int queue, u64 start)
+{
+	u64 now = lkl_pf_tsc_ns(lkl_cpu_acct_tsc());
+	u32 btid;
+
+	if (!lkl_pf_on(now))
+		return;
+	if (count == 1) {
+		u64 held = lkl_pf_tsc_ns(start);
+
+		if (held && held <= now && lkl_pf_window(held) == lkl_pf_window(now))
+			now = held;
+	}
+	btid = lkl_pf_btid();
+	lkl_pf_rec(TOKEN_ACQUIRE, pf_token_tid(btid), now, now, nr,
+		   (u64)count << 32 | queue << 8 | origin, btid);
+}
+#else
+#define pf_token_event(kind, nr, flags, sem) do { } while (0)
+#define pf_token_acquired(nr, count, origin, queue, start) do { } while (0)
+#endif
+
 /*
  * Identity fast path gate (ident_gate.h).  Written only by the lease owner under cpu.lock; read lock-free by the core's fast reader.
  * lkl_ident_on is the boot knob (lkl_external_ident_enable); lkl_ident_open remembers that THIS hold opened the interval, so enabling
@@ -363,6 +435,7 @@ int lkl_cpu_boot_get(int nr)
 
 	if (!lkl_cpu_valid(nr))
 		return -EINVAL;
+	pf_token_event(TOKEN_REQUEST, nr, PF_TOKEN_BOOT, NULL);
 	if (__sync_fetch_and_add(&cpu_shutdown_gate, 1) >= MAX_THREADS)
 		goto out;
 	/* This CPU's targeted queue is allocated before running its Linux task. */
@@ -386,6 +459,8 @@ int lkl_cpu_boot_get(int nr)
 		}
 	}
 	lkl_ops->mutex_unlock(cpu_lock);
+	if (!ret)
+		pf_token_acquired(nr, cpu->count, PF_TOKEN_BOOT, 0, cpu->acct_start);
 	if (sem)
 		lkl_ops->sem_free(sem);
 out:
@@ -416,6 +491,23 @@ void lkl_cpu_switch_owner(lkl_thread_t owner, bool carrier)
 	lkl_ops->mutex_lock(cpu_lock);
 	if (cpu->count > 1)
 		LKL_CPU_PROTOCOL_BUG_LOCKED("bad count while changing owner\n");
+#if defined(LKL_PF) && LKL_PF
+	if (!lkl_cpu_thread_equal(lkl_cpu_owner_tid(cpu), owner)) {
+		u64 now = lkl_pf_tsc_ns(lkl_cpu_acct_tsc());
+
+		if (lkl_pf_on(now)) {
+			struct task_struct *prior = current;
+			struct task_struct *next = lkl_sched_token_current(cpu->id);
+			u32 btid = lkl_pf_btid();
+			u32 next_btid = lkl_pf_td_tid(owner);
+
+			lkl_pf_rec(TOKEN_RELEASE, prior->pid ?: btid, now, now,
+				   cpu->id, PF_TOKEN_SWITCH, btid);
+			lkl_pf_rec(TOKEN_HANDOFF, next->pid ?: next_btid, now, now,
+				   cpu->id, btid, next_btid);
+		}
+	}
+#endif
 	LKL_CPU_TRACE(cpu, 2, lkl_cpu_owner_tid(cpu));
 	lkl_cpu_note_owner(cpu, lkl_sched_token_current(cpu->id));
 #if defined(PS5_HOTPATH) && PS5_HOTPATH
@@ -443,17 +535,22 @@ void lkl_cpu_change_owner(lkl_thread_t owner)
 static void lkl_cpu_acquire_cancel(void);
 
 static __always_inline int lkl_cpu_get_on(int requested, unsigned long caller,
-					 bool budgeted)
+					 bool budgeted, bool resuming)
 {
 	struct lkl_cpu *cpu = NULL;
 	int ret;
 	bool blocked = false;
 	u64 wait_start = 0;
 	unsigned int advisory_losses = 0;
+#if defined(LKL_PF) && LKL_PF
+	unsigned int pf_queue = 0;
+	unsigned int pf_origin = resuming ? PF_TOKEN_RESUME : PF_TOKEN_NEW;
+#endif
 #if defined(PS5_HOTPATH) && PS5_HOTPATH
 	u64 started_ns = lkl_ops->time();
 #endif
 
+	pf_token_event(TOKEN_REQUEST, requested, pf_origin, NULL);
 	if (lkl_ops->cpu_acquire)
 		lkl_ops->cpu_acquire();
 
@@ -467,6 +564,10 @@ static __always_inline int lkl_cpu_get_on(int requested, unsigned long caller,
 			bool gave_up = false;
 
 			__cpu_try_get_unlock(ret, 1);	/* drop the lock and the gate count of the first probe */
+#if defined(LKL_PF) && LKL_PF
+			pf_queue = PF_TOKEN_CTL;
+			pf_token_event(TOKEN_ENQUEUE, requested, pf_queue, NULL);
+#endif
 			__sync_fetch_and_add(&cpu_ctl_waiters, 1);
 			for (;;) {
 				unsigned int seen = READ_ONCE(cpu_ctl_seen)();
@@ -530,6 +631,11 @@ static __always_inline int lkl_cpu_get_on(int requested, unsigned long caller,
 			cpu_sleepers++;
 			sem = cpu_sem;
 		}
+#if defined(LKL_PF) && LKL_PF
+		pf_queue = requested >= 0 ? PF_TOKEN_TARGET :
+			wake == LKL_CPU_ADVISORY_WAKE ? PF_TOKEN_ADVISORY : PF_TOKEN_ANY;
+		pf_token_event(TOKEN_ENQUEUE, requested, pf_queue, sem);
+#endif
 		cpu_waiters_total++;
 		waiters = lkl_cpu_waiters();
 		if (waiters > cpu_max_waiters)
@@ -561,6 +667,8 @@ got:
 		cpu->acct_pc = caller;
 		cpu->acct_caller_pc = 0;
 	}
+	if (ret > 0)
+		pf_token_acquired(cpu->id, cpu->count, pf_origin, pf_queue, cpu->acct_start);
 	if (blocked && ret > 0) {
 		struct lkl_cpu_account *acct = lkl_cpu_stats(cpu);
 		u64 cycles = lkl_cpu_acct_tsc() - wait_start;
@@ -600,6 +708,18 @@ static void lkl_cpu_release_control(void)
 	lkl_host_control_unlock();
 }
 
+static __always_inline int lkl_cpu_get_for_origin(int nr, bool resuming,
+						 unsigned long caller)
+{
+	int held = lkl_cpu_self();
+
+	if (!lkl_cpu_valid(nr))
+		return -EINVAL;
+	if (held >= 0 && held != nr)
+		return -EDEADLK;
+	return lkl_cpu_get_on(nr, caller, false, resuming);
+}
+
 static int lkl_cpu_retry_parked(struct task_struct *p)
 {
 	int cpu = READ_ONCE(p->migration_disabled) ? task_cpu(p) :
@@ -607,7 +727,11 @@ static int lkl_cpu_retry_parked(struct task_struct *p)
 
 	/* TLS is still the idle carrier; no Linux continuation is dropped. */
 	lkl_cpu_put_for_bind();
+#if defined(LKL_PF) && LKL_PF
+	return lkl_cpu_get_for_origin(cpu, true, (unsigned long)__builtin_return_address(0));
+#else
 	return lkl_cpu_get_for(cpu);
+#endif
 }
 
 static __always_inline int lkl_cpu_get_as(unsigned long caller, bool need_task)
@@ -630,7 +754,7 @@ static __always_inline int lkl_cpu_get_as(unsigned long caller, bool need_task)
 			task = control;
 		}
 	}
-	ret = lkl_cpu_get_on(-1, caller, true);
+	ret = lkl_cpu_get_on(-1, caller, true, false);
 	if (ret > 0 && task) {
 		while (!control && READ_ONCE(task->thread.ext_user_parked)) {
 			if (lkl_thread_enter_detached(task)) {
@@ -664,13 +788,18 @@ int lkl_cpu_get_task(unsigned long site)
 int lkl_cpu_get_borrowed(void)
 {
 	return lkl_cpu_get_on(-1, (unsigned long)__builtin_return_address(0),
-			      false);
+			      false, false);
 }
 
 int lkl_cpu_try_get_borrowed(void)
 {
 	struct lkl_cpu *cpu;
-	int ret = __cpu_try_get_lock(1, LKL_CPU_PROBE, -1, true, 0, &cpu);
+	int ret;
+
+	pf_token_event(TOKEN_REQUEST, -1, PF_TOKEN_TRY, NULL);
+	ret = __cpu_try_get_lock(1, LKL_CPU_PROBE, -1, true, 0, &cpu);
+	if (ret > 0)
+		pf_token_acquired(cpu->id, cpu->count, PF_TOKEN_TRY, 0, cpu->acct_start);
 
 	__cpu_try_get_unlock(ret, 1);
 	if (ret > 0 && cpu->count == 1)
@@ -680,13 +809,7 @@ int lkl_cpu_try_get_borrowed(void)
 
 int lkl_cpu_get_for(int nr)
 {
-	int held = lkl_cpu_self();
-
-	if (!lkl_cpu_valid(nr))
-		return -EINVAL;
-	if (held >= 0 && held != nr)
-		return -EDEADLK;
-	return lkl_cpu_get_on(nr, (unsigned long)__builtin_return_address(0), false);
+	return lkl_cpu_get_for_origin(nr, false, (unsigned long)__builtin_return_address(0));
 }
 
 int lkl_cpu_try_get(void)
@@ -702,7 +825,10 @@ int lkl_cpu_try_get(void)
 			return 0;
 	}
 
+	pf_token_event(TOKEN_REQUEST, -1, PF_TOKEN_TRY, NULL);
 	ret = __cpu_try_get_lock(1, LKL_CPU_PROBE, -1, true, 0, &cpu);
+	if (ret > 0)
+		pf_token_acquired(cpu->id, cpu->count, PF_TOKEN_TRY, 0, cpu->acct_start);
 	__cpu_try_get_unlock(ret, 1);
 	if (ret > 0 && cpu->count == 1)
 		lkl_cpu_enter(cpu);
@@ -820,8 +946,10 @@ static void lkl_cpu_carrier_post(struct lkl_cpu *cpu, struct lkl_sem *sem,
 			return;
 	} while (!try_cmpxchg(&cpu->carrier_wake, &old,
 			      old | LKL_IDLE_CREDIT | reason));
-	if (!(old & LKL_IDLE_CREDIT))
+	if (!(old & LKL_IDLE_CREDIT)) {
+		pf_token_event(TOKEN_GRANT, cpu->id, PF_TOKEN_CARRIER, sem);
 		lkl_ops->sem_up(sem);
+	}
 }
 
 /* Event publication and owner clear are ordered against one another. A
@@ -913,7 +1041,11 @@ static struct lkl_cpu_posts lkl_cpu_clear_owner_locked(struct lkl_cpu *cpu,
 	if (posts.hard) {
 		cpu->handoff_tsc = stamp;
 		lkl_sched_profile_event(LKL_SCHED_PROFILE_CPU_SEM_POST);
+		pf_token_event(TOKEN_GRANT, cpu->id,
+			       posts.hard == cpu_sem ? PF_TOKEN_ANY : PF_TOKEN_TARGET, posts.hard);
 	}
+	if (posts.advisory)
+		pf_token_event(TOKEN_GRANT, cpu->id, PF_TOKEN_ADVISORY, cpu_advisory_sem);
 	if (!reservation || posts.hard)
 		acct->idle_since = stamp;
 	old = READ_ONCE(cpu->owner_word);
@@ -947,6 +1079,7 @@ static void lkl_cpu_release_notify(struct lkl_cpu *cpu, struct lkl_cpu_posts pos
 			notify();
 	}
 	if (unlikely(READ_ONCE(cpu_ctl_waiters))) {
+		pf_token_event(TOKEN_GRANT, cpu->id, PF_TOKEN_CTL, NULL);
 		notify = READ_ONCE(cpu_ctl_notify);
 		if (notify)
 			notify();
@@ -996,6 +1129,7 @@ static void lkl_cpu_release_locked(struct lkl_cpu *cpu)
 {
 	struct lkl_cpu_posts posts;
 
+	pf_token_event(TOKEN_RELEASE, cpu->id, PF_TOKEN_STOP, NULL);
 	lkl_cpu_trace_release(cpu, lkl_cpu_owner_tid(cpu));
 	__sync_fetch_and_add(&cpu_shutdown_gate, 1);
 	posts = lkl_cpu_clear_owner_locked(cpu, false);
@@ -1071,12 +1205,14 @@ static void lkl_cpu_put_internal(bool release_control)
 		return;
 	}
 	if (cpu->count > 1) {
+		pf_token_event(TOKEN_RELEASE, cpu->id, PF_TOKEN_NESTED, NULL);
 		cpu->count--;
 		LKL_CPU_TRACE(cpu, 4, lkl_cpu_owner_tid(cpu));
 		return;
 	}
 	lkl_cpu_check_carrier(cpu);
 	lkl_cpu_acct_hold_end(cpu);
+	pf_token_event(TOKEN_RELEASE, cpu->id, PF_TOKEN_FINAL, NULL);
 	lkl_thread_token_leave();
 	lkl_cpu_release(cpu, detached);
 	if (drop_control)
@@ -1107,6 +1243,7 @@ void lkl_cpu_put_blocked(void)
 
 	lkl_cpu_check_carrier(cpu);
 	lkl_cpu_acct_hold_end(cpu);
+	pf_token_event(TOKEN_RELEASE, cpu->id, PF_TOKEN_BLOCK, NULL);
 	lkl_cpu_flush_idle_wakes(cpu->id);
 	lkl_irq_enable_for_release(cpu->id);
 	lkl_thread_set_current(NULL);
@@ -1121,11 +1258,16 @@ int lkl_cpu_resume_detached(struct task_struct *p, int pinned_cpu)
 
 	if (cpu < 0 && !cpumask_test_cpu(task_cpu(p), p->cpus_ptr))
 		cpu = cpumask_any_and(p->cpus_ptr, cpu_online_mask);
-	if (cpu >= 0)
+	if (cpu >= 0) {
+#if defined(LKL_PF) && LKL_PF
+		ret = lkl_cpu_get_for_origin(cpu, true, (unsigned long)__builtin_return_address(0));
+#else
 		ret = lkl_cpu_get_for(cpu);
-	else
+#endif
+	} else {
 		ret = lkl_cpu_get_on(-1, (unsigned long)__builtin_return_address(0),
-				     false);
+				     false, true);
+	}
 	while (ret > 0 && !lkl_thread_enter_detached(p))
 		ret = lkl_cpu_retry_parked(p);
 	if (ret > 0)
@@ -1240,6 +1382,19 @@ void lkl_cpu_change_owner(lkl_thread_t owner)
 	lkl_ops->mutex_lock(cpu.lock);
 	if (cpu.count > 1)
 		lkl_bug("bad count while changing owner\n");
+#if defined(LKL_PF) && LKL_PF
+	if (!lkl_ops->thread_equal(cpu.owner, owner)) {
+		u64 now = lkl_pf_tsc_ns(lkl_cpu_acct_tsc());
+
+		if (lkl_pf_on(now)) {
+			u32 btid = lkl_pf_btid(), next_btid = lkl_pf_td_tid(owner);
+
+			lkl_pf_rec(TOKEN_RELEASE, pf_token_tid(btid), now, now,
+				   0, PF_TOKEN_SWITCH, btid);
+			lkl_pf_rec(TOKEN_HANDOFF, next_btid, now, now, 0, btid, next_btid);
+		}
+	}
+#endif
 	LKL_CPU_TRACE(2, cpu.owner);
 #if LKL_CPU_OWNER_TRACE
 	if (lkl_ops->cpu_lease_trace)
@@ -1263,10 +1418,14 @@ int lkl_cpu_get(void)
 	int ret;
 	bool blocked = false;
 	u64 wait_start = 0;
+#if defined(LKL_PF) && LKL_PF
+	unsigned int pf_queue = 0;
+#endif
 #if defined(PS5_HOTPATH) && PS5_HOTPATH
 	u64 started_ns = lkl_ops->time();
 #endif
 
+	pf_token_event(TOKEN_REQUEST, -1, PF_TOKEN_NEW, NULL);
 	if (lkl_ops->cpu_acquire)
 		lkl_ops->cpu_acquire();
 
@@ -1280,6 +1439,10 @@ int lkl_cpu_get(void)
 			bool gave_up = false;
 
 			__cpu_try_get_unlock(ret, 1);	/* drop the lock and the gate count of the first probe */
+#if defined(LKL_PF) && LKL_PF
+			pf_queue = PF_TOKEN_CTL;
+			pf_token_event(TOKEN_ENQUEUE, -1, pf_queue, NULL);
+#endif
 			__sync_fetch_and_add(&cpu_ctl_waiters, 1);
 			for (;;) {
 				unsigned int seen = READ_ONCE(cpu_ctl_seen)();
@@ -1321,6 +1484,10 @@ int lkl_cpu_get(void)
 		waiters = cpu.sleepers + cpu.handoffs;
 		if (waiters > cpu_acct.max_waiters)
 			cpu_acct.max_waiters = waiters;
+#if defined(LKL_PF) && LKL_PF
+		pf_queue = PF_TOKEN_ANY;
+		pf_token_event(TOKEN_ENQUEUE, -1, pf_queue, cpu.sem);
+#endif
 		__cpu_try_get_unlock(ret, 0);
 		if (!blocked) {
 			blocked = true;
@@ -1346,6 +1513,8 @@ got:
 		cpu.acct_pc = (unsigned long)__builtin_return_address(0);
 		cpu.acct_caller_pc = 0;
 	}
+	if (ret > 0)
+		pf_token_acquired(0, cpu.count, PF_TOKEN_NEW, pf_queue, lkl_cpu_acct_acquired_tsc());
 	if (blocked && ret > 0) {
 		cpu_acct.waits++;
 		cpu_acct.wait_tsc += lkl_cpu_acct_tsc() - wait_start;
@@ -1366,8 +1535,11 @@ got:
 int lkl_cpu_try_get(void)
 {
 	int ret;
+	pf_token_event(TOKEN_REQUEST, -1, PF_TOKEN_TRY, NULL);
 
 	ret = __cpu_try_get_lock(1, false);
+	if (ret > 0)
+		pf_token_acquired(0, cpu.count, PF_TOKEN_TRY, 0, lkl_cpu_acct_acquired_tsc());
 	__cpu_try_get_unlock(ret, 1);
 
 	return ret;
@@ -1406,18 +1578,21 @@ void lkl_cpu_put(void)
 	}
 
 	if (--cpu.count > 0) {
+		pf_token_event(TOKEN_RELEASE, 0, PF_TOKEN_NESTED, NULL);
 		LKL_CPU_TRACE(4, cpu.owner);
 		lkl_ops->mutex_unlock(cpu.lock);
 		return;
 	}
 
 	lkl_cpu_acct_hold_end();
+	pf_token_event(TOKEN_RELEASE, 0, PF_TOKEN_FINAL, NULL);
 
 	if (cpu.sleepers) {
 		cpu.sleepers--;
 		cpu.handoffs++;
 		cpu.handoff_tsc = cpu_acct_hold_end_tsc;
 		lkl_sched_profile_event(LKL_SCHED_PROFILE_CPU_SEM_POST);
+		pf_token_event(TOKEN_GRANT, 0, PF_TOKEN_ANY, cpu.sem);
 		post = true;
 	}
 	cpu_acct_idle_since = (cpu.sleepers || cpu.handoffs) ?

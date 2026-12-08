@@ -148,12 +148,33 @@ ps5_pri_read(void *td, struct ps5_pri *o)
     o->flag = *(const volatile int *)(b + PS5_TD_FLAG5A8);
 }
 
-#if LKL_PRI_ELEVATE != 0 || LKL_PRI_CLAMP != 0 || LKL_PRI_RESCUE != 0 || LKL_PRI_CEILING != 0 || LKL_PRI_HALT_BOOST != 0 || LKL_PRI_GUEST != 0
+#if LKL_PRI_ELEVATE != 0 || LKL_PRI_CLAMP != 0 || LKL_PRI_RESCUE != 0 || LKL_PRI_CEILING != 0 || LKL_PRI_HALT_BOOST != 0 || LKL_PRI_GUEST != 0 || LKL_TARGET_PF
 /* The unlock word of thread_lock(td): td_lock (offset 0, read NOW: sched_prio / lend may have switched the thread lock) + mtx_mtx_lock.  Passing the mutex itself unlocks the wrong word. */
 static void *
 td_lockword(void *td)
 {
     return (void *)((unsigned char *)*(void *volatile *)td + PS5_MTX_LOCK_OFF);
+}
+#endif
+
+#if LKL_TARGET_PF
+void
+ps5_pf_background(void)
+{
+    void *td = lkl_host_curthread();
+    struct ps5_pri p;
+
+    if (td == NULL || sched_prio_fn == NULL || !ps5_fw(PS5_FW_PS5_FUNC_SCHED_PRIO))
+        return;
+    ki->thread_lock_flags_(td, 0, "lkl-pf", 0);
+    ps5_pri_read(td, &p);
+    /* 767 is the lowest accepted PS5 RT priority, below the release's
+     * guest threads at 740. Don't alter priorities lent by the host. */
+    if (p.flag >= 0 && p.base < 767 &&
+        !(*(const volatile unsigned *)((const char *)td + PS5_TD_FLAGS) &
+          ps5_fw(PS5_FW_PS5_CONST_TD_FLAGS_LENT)))
+        sched_prio_fn(td, 767);
+    ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl-pf", 0);
 }
 #endif
 
@@ -813,7 +834,7 @@ ps5_pri_bind(unsigned long long text_base, const struct lkl_kimports *imp)
 #if LKL_PRI_BORN || LKL_PRI_GUEST != 0
     lkl_host_born_hook = born_hook;
 #endif
-#if LKL_PRI_ELEVATE != 0 || LKL_PRI_CLAMP != 0 || LKL_PRI_RESCUE != 0 || LKL_PRI_CEILING != 0 || LKL_PRI_HALT_BOOST != 0 || LKL_PRI_GUEST != 0
+#if LKL_PRI_ELEVATE != 0 || LKL_PRI_CLAMP != 0 || LKL_PRI_RESCUE != 0 || LKL_PRI_CEILING != 0 || LKL_PRI_HALT_BOOST != 0 || LKL_PRI_GUEST != 0 || LKL_TARGET_PF
     /* Binding addresses never reads the kernel's text. */
     ki = imp;
     lkl_printf("ps5: pri bind text=%llx prio=%llx lend=%llx unlend=%llx (no text read)\n", LU(text_base), LU(text_base + ps5_fw(PS5_FW_PS5_FUNC_SCHED_PRIO)),

@@ -311,6 +311,10 @@ struct dev_blk_req {
     u64 read_issue_tsc, read_take_tsc;
     u8 read_writers_at_issue, read_writers_at_take;
 #endif
+#if defined(LKL_PF) && LKL_PF
+    u64 pf_seq;
+    u32 pf_disk, pf_gtid;                /* immutable virtio request correlation through the file backend */
+#endif
 };
 
 struct dev_blk_backend {

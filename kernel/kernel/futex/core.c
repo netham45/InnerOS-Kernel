@@ -44,6 +44,16 @@
 #include "futex.h"
 #include "../locking/rtmutex_common.h"
 
+#if defined(LKL_PF) && LKL_PF
+#include <asm/lkl_pf.h>
+
+#define PF_KIND(name, id, desc) PF_##name = id,
+enum {
+#include <lkl_pf_kinds_wait.h>
+};
+#undef PF_KIND
+#endif
+
 /*
  * The base of the bucket array and its size are always used together
  * (after initialization only in futex_hash()), so ensure that they
@@ -259,6 +269,13 @@ int get_futex_key(u32 __user *uaddr, unsigned int flags, union futex_key *key,
 	struct address_space *mapping;
 	int err, ro = 0;
 	bool fshared;
+#if defined(LKL_PF) && LKL_PF
+	u64 pf_t = lkl_pf_now_ns();
+
+	/* Also sees individual words of vector waits, after their ABI parsing. */
+	if (lkl_pf_on(pf_t))
+		lkl_pf_rec(PF_FUTEX_KEY, lkl_pf_gtid(), pf_t, pf_t, address, flags, rw);
+#endif
 
 	fshared = flags & FLAGS_SHARED;
 

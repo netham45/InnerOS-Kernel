@@ -176,6 +176,16 @@
 #endif
 #endif
 
+/* -DLKL_PF=1 enables the PS5 sampled per-frame capture recorder. */
+#ifndef LKL_PF
+#define LKL_PF 0
+#endif
+#if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5
+#define LKL_TARGET_PF (LKL_PF != 0)
+#else
+#define LKL_TARGET_PF 0
+#endif
+
 /*
  * Profiling groups (docs/PS5_FIRST_CORE_RUN.md "Profiling groups").  The profiling work is split into independent groups so the console can enable them one at a time: a bit mask
  * LKL_PROF_GROUPS (-DLKL_PROF_GROUPS=n, e.g. through PS5_EXTRA_CFLAGS).  PS5 default 0 = none of it is compiled in as active code (new diagnostics are default-off); the FreeBSD tier keeps

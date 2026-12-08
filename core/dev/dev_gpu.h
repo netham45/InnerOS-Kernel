@@ -93,6 +93,100 @@
 #include "lkl_target.h"
 #include "dev_gpu_pipe.h"
 
+#ifndef LKL_PF
+#define LKL_PF 0
+#endif
+
+#if LKL_PF
+#include "lkl_pf.h"
+
+enum {
+#define PF_KIND(name, value, fields) name = value,
+#include "lkl_pf_kinds_gpu.h"
+#undef PF_KIND
+};
+
+static inline u32 gpu_pf_tid(void)
+{
+    return lkl_pf_btid();
+}
+
+static inline u64 gpu_pf_pair(u32 hi, u32 lo) { return ((u64)hi << 32) | lo; }
+static inline u64 gpu_pf_sample(u64 now) { return lkl_pf_on(now) ? now : 0; }
+static inline u64 gpu_pf_stamp(void) { return gpu_pf_sample(lkl_pf_now_ns()); }
+
+static inline u64 gpu_pf_start(u64 start, u64 end)
+{
+    return start != 0 && start <= end && lkl_pf_window(start) == lkl_pf_window(end) ? start : end;
+}
+
+#define GPU_PF_REC(kind, t, a, b, c) \
+    lkl_pf_rec((kind), gpu_pf_tid(), (t), (t), (a), (b), (c))
+#define GPU_PF_POINT(kind, a, b, c) \
+    do { u64 pf_t_ = gpu_pf_stamp(); if (pf_t_) GPU_PF_REC((kind), pf_t_, (a), (b), (c)); } while (0)
+#define GPU_PF_SPAN(kind, start, a, b, c) \
+    do { u64 pf_t_ = gpu_pf_stamp(); if (pf_t_) \
+        lkl_pf_rec((kind), gpu_pf_tid(), gpu_pf_start((start), pf_t_), pf_t_, (a), (b), (c)); } while (0)
+#define GPU_PF_VAR(v, x) u64 v = (x)
+#define GPU_PF_DO(stmt) do { stmt; } while (0)
+#else
+#define GPU_PF_POINT(kind, a, b, c) ((void)0)
+#define GPU_PF_SPAN(kind, start, a, b, c) ((void)0)
+#define GPU_PF_VAR(v, x)
+#define GPU_PF_DO(stmt) ((void)0)
+#endif
+
+enum {
+    GPF_WAIT_BLOB = 1, GPF_WAIT_SYNC, GPF_WAIT_LIFETIME_ORDER, GPF_WAIT_LIFETIME_WRITER,
+    GPF_WAIT_FLUSH_WRITER, GPF_WAIT_CTX_ORDER, GPF_WAIT_PEER_IMPORT, GPF_WAIT_CTX_STATUS,
+    GPF_WAIT_PEER_STATUS, GPF_WAIT_RETIRE_BARRIER, GPF_WAIT_ANCHOR, GPF_WAIT_REPLAY,
+    GPF_WAIT_GPU, GPF_WAIT_RING_ORDER, GPF_WAIT_TL0_ORDER, GPF_WAIT_SYNC_CREATE,
+    GPF_WAIT_SUBMIT_STATUS, GPF_WAIT_BLOB_REPLY, GPF_WAIT_IMPORT_REPLY, GPF_WAIT_RETIRE_PROOF,
+    GPF_WAIT_FRAME_QUEUE, GPF_WAIT_FRAME_RESULT, GPF_WAIT_RETIRE_RB, GPF_WAIT_RETIRE_RAMMAP,
+    GPF_WAIT_CTX_IMPORT, GPF_WAIT_CTX_SYNC_CREATE,
+};
+
+enum {
+    GPF_WORK_JOB = 1, GPF_WORK_EVENT, GPF_WORK_RB, GPF_WORK_TICK, GPF_WORK_IDLE,
+    GPF_WORK_RETIRE, GPF_WORK_DEADLINE, GPF_WORK_RELEASE, GPF_WORK_CURSOR_IN_WAIT,
+};
+
+enum {
+    GPF_FRAME_RB_BEGIN = 1, GPF_FRAME_RB_END, GPF_FRAME_PICKUP, GPF_FRAME_COPY_DONE,
+    GPF_FRAME_PRESENT_BEGIN, GPF_FRAME_PRESENT_RETURN, GPF_FRAME_CALLBACK, GPF_FRAME_DROP,
+    GPF_FRAME_TIMEOUT, GPF_FRAME_RB_FAIL, GPF_FRAME_COPY_BEGIN,
+};
+
+#if LKL_PF
+u64 dev_virtio_pf_job(const struct dev_vreq *req, u64 *vq_key, u64 *metadata_window);
+#endif
+
+#define GPU_PF_WORK(what, key, stmt) do { \
+    GPU_PF_VAR(pf_work_key_, (key)); \
+    GPU_PF_VAR(pf_work_t_, gpu_pf_stamp()); \
+    stmt; \
+    GPU_PF_SPAN(GPU_WORKER, pf_work_t_, (what), pf_work_key_, 0); \
+} while (0)
+
+#if LKL_PF && LKL_TARGET_GPU_PIPE
+/* Both profilers use native nanouptime for worker wall occupancy. */
+#define GPU_PF_GPIPE(what, key, aggregate, stmt) do { \
+    u64 pt0_ = gpu_now_ns(), id_ = (key), pt1_; \
+    stmt; \
+    pt1_ = gpu_now_ns(); \
+    aggregate; \
+    if (lkl_pf_on(pt1_)) \
+        lkl_pf_rec(GPU_WORKER, gpu_pf_tid(), gpu_pf_start(pt0_, pt1_), pt1_, (what), id_, 0); \
+} while (0)
+#define GPU_PF_BUSY(gp, what, key, stmt) \
+    GPU_PF_GPIPE(what, key, gpu_pipe_busy((gp), pt1_ - pt0_), stmt)
+#define GPU_PF_IDLE(stmt) \
+    GPU_PF_GPIPE(GPF_WORK_IDLE, 0, gpu_pipe_idle(pt1_ - pt0_), stmt)
+#else
+#define GPU_PF_BUSY(gp, what, key, stmt) GPU_PF_WORK(what, key, GPIPE_BUSY(gp, stmt))
+#define GPU_PF_IDLE(stmt) GPU_PF_WORK(GPF_WORK_IDLE, 0, GPIPE_IDLE(stmt))
+#endif
+
 /* ---- virtio-gpu wire format (virtio_gpu.h, little endian) ------------------------------------------------------------------------------------------ */
 #define VGPU_F_VIRGL            0
 #define VGPU_F_EDID             1
@@ -330,6 +424,10 @@ struct vt_conn {
     int submit_status_supported;    /* opt-in 0x109: probed once after handshake on a virgl connection */
     struct vt_fixed fixed;
     int (*settle)(struct gpu_dev *g, struct vt_conn *c);     /* legacy synchronous caller: finish the ordered transaction before touching its wire */
+#if LKL_PF
+    u32 pf_conn, pf_ctx, pf_op, pf_ordinal;
+    u64 pf_job, pf_context_window;
+#endif
 #if LKL_TARGET_GPU_CTX_TRACE
     u32 trace_cmd;                  /* current vtest opcode, including direct-send commands */
     int trace_error;                /* first transport/protocol failure on this transaction */
@@ -341,12 +439,16 @@ struct vt_conn {
 static inline int vt_fixed_active(const struct vt_conn *c) { return c->fixed.len != 0; }
 static inline int vt_fixed_writing(const struct vt_conn *c) { return c->fixed.sent < c->fixed.len; }
 #if LKL_TARGET_GPU_CTX_TRACE
-#define VT_TRACE_CMD(c, op) do { (c)->trace_cmd = (op); (c)->trace_error = 0; (c)->trace_phase = NULL; (c)->tx_cmds++; } while (0)
+#define VT_CTX_TRACE_CMD(c, op) do { (c)->trace_cmd = (op); (c)->trace_error = 0; (c)->trace_phase = NULL; (c)->tx_cmds++; } while (0)
 #define VT_TRACE_FAIL(c, phase, err) do { if ((c)->trace_error == 0) { (c)->trace_error = (err); (c)->trace_phase = (phase); } } while (0)
 #else
-#define VT_TRACE_CMD(c, op) ((void)0)
+#define VT_CTX_TRACE_CMD(c, op) ((void)0)
 #define VT_TRACE_FAIL(c, phase, err) ((void)0)
 #endif
+#define VT_TRACE_CMD(c, op) do { \
+    VT_CTX_TRACE_CMD(c, op); \
+    GPU_PF_DO(vt_pf_cmd(g, (c), (op))); \
+} while (0)
 
 
 /* How long a step on a CONTEXT-INITIALISED connection (replies of SUBMIT_STATUS / transfers / blob creates / resource commands, and the sends of big submits) may wait for the render server while the connection
@@ -472,6 +574,9 @@ struct gpu_evt {
     u64 cookie;
     lkl_s64 data;
     u32 flags;
+#if LKL_PF
+    u64 pf_observed;                /* sampled host time of kqueue observation */
+#endif
 #if LKL_TARGET_GPU_PIPE
     u64 bell_tsc;                   /* kqueue observed this renderer fence */
 #endif
@@ -509,6 +614,12 @@ struct gpu_job {
     u64 ret_deadline;
     u32 ret_kind, ret_slot, ret_gen, ret_ops;
     int ret_failed, ret_done;
+#if LKL_PF
+    u64 pf_id, pf_vq, pf_inbox_at, pf_wait_at, pf_wait_key, pf_frame;
+    u64 pf_take_at, pf_metadata_window;
+    u32 pf_wait;
+    u8 pf_result, pf_answered;
+#endif
 #if LKL_TARGET_GPU_PIPE
     u64 pp_enq, pp_take, pp_park;   /* LKL_GPU_PIPE: gpu_now_ns() when the lease holder queued it / the worker took it / the flush was parked for the next frame */
     u64 pp_enq_tsc, pp_start, pp_done, pp_fence;
@@ -516,12 +627,50 @@ struct gpu_job {
 #endif
 };
 
+#if LKL_PF
+static inline void gpu_pf_wait_end(struct gpu_job *j, u64 now)
+{
+    if (j->pf_wait == 0)
+        return;
+    if (now)
+        lkl_pf_rec(GPU_JOB_WAIT, gpu_pf_tid(), gpu_pf_start(j->pf_wait_at, now), now,
+                   j->pf_id, j->pf_wait, j->pf_wait_key);
+    j->pf_wait = 0;
+}
+
+static inline void gpu_pf_wait_begin(struct gpu_job *j, u32 why, u64 key, u64 now)
+{
+    gpu_pf_wait_end(j, now);
+    j->pf_wait = why;
+    j->pf_wait_key = key;
+    j->pf_wait_at = now;
+    if (now)
+        GPU_PF_REC(GPU_JOB_WAIT_BEGIN, now, j->pf_id, why, key);
+}
+
+static inline void gpu_pf_result(struct gpu_job *j, u32 resp, u64 now)
+{
+    gpu_pf_wait_end(j, now);
+    if (!j->pf_result && now)
+        GPU_PF_REC(GPU_JOB_RESULT, now, j->pf_id, resp, j->seq);
+    j->pf_result = 1;
+}
+#endif
+
+#define GPU_PF_WAIT(j, why, key) GPU_PF_DO(gpu_pf_wait_begin((j), (why), (key), gpu_pf_stamp()))
+#define GPU_PF_UNWAIT(j) GPU_PF_DO(gpu_pf_wait_end((j), gpu_pf_stamp()))
+#define GPU_PF_RESULT(j, resp) GPU_PF_DO(if (!(j)->pf_result || (j)->pf_wait) \
+    gpu_pf_result((j), (resp), gpu_pf_stamp()))
+
 struct gpu_ring {
     u32 sync_id;                    /* vtest sync object of this ring, 0 = not created yet */
     u64 seq_sub;                    /* newest sequence handed to the server on this ring */
     struct gpu_job *head, *tail;    /* pending fences, ascending seq */
     int bell_fd;                    /* the doorbell of the outstanding SYNC_WAIT, -1 = none */
     u64 bell_seq;                   /* the value that wait asks for */
+#if LKL_PF
+    u64 pf_observed, pf_wait_at, pf_rewait_at;
+#endif
     u32 bell_gen;                   /* generation of the armed doorbell (cookie) */
 };
 
@@ -711,6 +860,11 @@ struct gpu_scanout {
     int zc;                         /* the bound resource is presented as the server's image (zero-copy route) */
     u64 img_handle;                 /* the CURRENT scanout image's handle (0 = none): a mirror of zc_ent[img_cur] */
     u32 img_res, img_seq, img_n;
+#if LKL_PF
+    u64 pf_next_frame, pf_frame, pf_rb_frame, pf_gate_job;
+    u64 pf_gate_at[5];
+    u32 pf_gates, pf_gate_resource;
+#endif
     int img_cur;                    /* index into zc_ent of the bound resource's image, -1 none */
     /* The export cache (docs/PS5_ZERO_COPY_PRESENT.md): up to gpu_zc_cache_max exported + imported scanout images stay alive across SET_SCANOUT rebinds (a guest page-flips between 2-3 framebuffers:
      * one export + one compositor import per flip was ~22 per second), released on the resource's UNREF / DETACH, an anchor loss, a presenter that failed the image, and LRU eviction. */
@@ -801,6 +955,10 @@ struct gpu_dev {
     u32 cookie_seq;                 /* worker-only: generation source of the cookies */
     struct gpu_job *in_head, *in_tail, *free_jobs, *jobs;
     u64 next_order;                 /* assigned under lock at enqueue */
+#if LKL_PF
+    u32 pf_inbox_depth;             /* g->lock */
+    u64 pf_worker_job;              /* only the GPU worker reads or writes this */
+#endif
     u32 lane_skips;                 /* worker only: cursor requests served in a row before the head job (GPU_LANE_MAX_SKIP) */
     u32 vs_pending;                 /* contexts with pending VirGL replies (worker deadline scan and idle cap) */
     u64 vs_deadline_ms;              /* earliest pending fixed transaction deadline; removal can leave an earlier wake */

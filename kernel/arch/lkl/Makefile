@@ -141,6 +141,11 @@ LKL_ENTRY_POINTS += lkl_cpu_sample_request_cpu lkl_cpu_sample_missed_cpu lkl_cpu
 else
 LKL_ENTRY_POINTS += lkl_cpu_sample_request lkl_cpu_sample_missed lkl_cpu_samples_snapshot
 endif
+ifneq ($(findstring -DLKL_PF=1,$(KCFLAGS)),)
+LKL_ENTRY_POINTS += lkl_pf_guest_clocks lkl_pf_guest_tsc_ns \
+	lkl_pf_mem_window lkl_pf_blk_gtid lkl_pf_resolve_user_pc lkl_pf_kpc_request \
+	lkl_pf_host_gtid
+endif
 
 ifeq ($(CONFIG_LKL_SMP),y)
 LKL_ENTRY_POINTS += lkl_external_task_handle_generation \

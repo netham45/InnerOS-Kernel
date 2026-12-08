@@ -40,6 +40,36 @@ extern struct lkl_kabi lkl_core_kabi VEC_HIDDEN;
 #define TD_FRAME(td) FLDPTR((td), VK->thread_td_frame)
 #define TD_PCB(td)   FLDPTR((td), VK->thread_td_pcb)
 #define TD_PROC(td)  FLDPTR((td), VK->thread_td_proc)
+
+#if defined(LKL_PF) && LKL_PF
+#include "lkl_pf.h"
+enum {
+#define PF_KIND(name, value, desc) LKL_PF_CPU_##name = value,
+#include "lkl_pf_kinds_cpu.h"
+#undef PF_KIND
+};
+
+static inline void vec_pf_entry(struct lkl_ktask *kt, const void *tf, uint32_t kind)
+{
+    uint64_t t = lkl_pf_now_ns();
+    u64 rip, rsp;
+
+    if (!lkl_pf_on(t) || kt->linux_tid <= 0)
+        return;
+    rip = TF64(tf, tf_rip);
+    if ((TF64(tf, tf_cs) & 3) != 3 || !rip || rip >= LKL_VEC_TASK_SIZE)
+        return;
+    rsp = TF64(tf, tf_rsp);
+    /* Clear the publication stamp before replacing its two coordinates. */
+    __atomic_store_n(&kt->pf_entry_stamp, 0, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&kt->pf_entry_rip, rip, __ATOMIC_RELAXED);
+    __atomic_store_n(&kt->pf_entry_rsp, rsp, __ATOMIC_RELAXED);
+    __atomic_store_n(&kt->pf_entry_stamp, t, __ATOMIC_RELEASE);
+    lkl_pf_rec(kind, (u32)kt->linux_tid, t, t, rip, rsp,
+               (u64)kt->native.tid << 32 | (u32)kt->linux_tgid);
+}
+#endif
 /* Only for curthread or a td already pinned against native exit. Verify
  * the host TID in the registry before dereferencing recycled emuldata. */
 struct lkl_ktask *vec_ktask_of(void *td) VEC_HIDDEN;

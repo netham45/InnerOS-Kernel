@@ -391,6 +391,10 @@ extern void lkl_cpu_prof_configure(unsigned int flags);
 extern unsigned long long lkl_guest_clock_origin_ns(void);      /* kernel time.c: host clock at the guest's CLOCK_MONOTONIC 0 */
 extern int lkl_target_prof_start(void);       /* LKL_TARGET_PROF_SAMPLER: core/target/ps5/ps5_prof.c (strong: a build with the group on and the file missing must fail to link) */
 extern int lkl_target_prof_stop(void);
+#if LKL_TARGET_PF
+extern int lkl_pf_start(void);
+extern int lkl_pf_stop(void);
+#endif
 
 static void dev_fini_worker(void *unused)
 {
@@ -438,10 +442,16 @@ int lkl_core_teardown(lkl_u32 timeout_ms)
         TEARDOWN_BUSY("lease-sampler", 0, 0);
         return LKL_EBUSY;
     }
-    if (LKL_TARGET_PROF_SAMPLER && lkl_target_prof_stop() != 0) {
+    if ((LKL_TARGET_PROF_SAMPLER || LKL_TARGET_PF) && lkl_target_prof_stop() != 0) {
         TEARDOWN_BUSY("profile-sampler", 0, 0);
         return LKL_EBUSY;
     }
+#if LKL_TARGET_PF
+    if (lkl_pf_stop() != 0) {
+        TEARDOWN_BUSY("pf-printer", 0, 0);
+        return LKL_EBUSY;
+    }
+#endif
     lkl_vec_perf_enable(0);             /* stop stamping; the counters stay readable until the next BOOT */
     {   /* the trace ring is host memory: gone with the teardown (read it with `lklctl trace` before HALT) */
         void *tb = lkl_vec_trace_stop();
@@ -1536,8 +1546,13 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
         lkl_core_set_dead(LKL_HOST_DEAD_INTERNAL);
         return e;
     }
-    if (LKL_TARGET_PROF_SAMPLER)
+    if (LKL_TARGET_PROF_SAMPLER || LKL_TARGET_PF)
         (void)lkl_target_prof_start();                          /* the profile sampler thread (PS5: core/target/ps5/ps5_prof.c); failing to start it is not a BOOT failure */
+#if LKL_TARGET_PF
+    e = lkl_pf_start();
+    if (e)
+        host_log_printf("core: PF printer unavailable err=%d\n", e);
+#endif
     if (!lkl_state_cas(LKL_STATE_BOOTING, LKL_STATE_RUNNING))
         return LKL_EOWNERDEAD;
     lkl_core_ctl_lease_arm(1);          /* ctl ops: a contended lease wait is bounded (EBUSY) and interruptible (EINTR) from now on */

@@ -361,6 +361,12 @@ retire_hold(struct gpu_job *j, const char *why)
     j->ret_failed = 1;
 }
 
+#define RETIRE_HOLD(j, code, why) do { \
+    GPU_PF_DO(if (!(j)->ret_failed) GPU_PF_POINT(GPU_RETIRE_HELD, (j)->pf_id, \
+        gpu_pf_pair((j)->ret_kind, (code)), (j)->ret_res != NULL ? (j)->ret_res->id : 0)); \
+    retire_hold((j), (why)); \
+} while (0)
+
 static void
 retire_connection_lost(struct gpu_dev *g, struct gpu_ctx *c)
 {
@@ -373,7 +379,7 @@ retire_connection_lost(struct gpu_dev *g, struct gpu_ctx *c)
         /* A lost importer is NOT an unmap or a ref-drop proof. Only the
          * last-owner result can now certify all the refs really went. */
         if (lane->kind != VT_RET_REF || j->ret_kind == VT_RET_REF)
-            retire_hold(j, "renderer stream lost");
+            RETIRE_HOLD(j, 1, "renderer stream lost");
         retire_resume(g);
     }
     if (c == NULL)
@@ -388,6 +394,7 @@ retire_start_job(struct gpu_dev *g, struct gpu_job *j, struct gpu_res *r,
         g->retire_tail = &g->retire_head;
 
     j->ret_kind = kind;
+    GPU_PF_WAIT(j, GPF_WAIT_RETIRE_PROOF, r != NULL ? r->id : 0);
     j->ret_res = r;
     j->ret_slot = c != NULL ? ctx_slot(g, c) : GPU_CTX_TABLE;
     j->ret_gen = c != NULL ? c->gen : g->virgl_anchor_gen;
@@ -443,7 +450,7 @@ retire_io(struct gpu_dev *g, struct gpu_ctx *c, int e)
             lane->retry = gpu_now_ms() + (1u << shift); /* fast normal completions, bounded poll under contention */
         } else {
             if (status == VT_PROOF_REFUSED) {
-                retire_hold(j, "renderer refused proof");
+                RETIRE_HOLD(j, 2, "renderer refused proof");
             } else if (lane->kind == VT_RET_REF) {
                 GPU_RT('D', c->id, r->id, 0);
                 res_clear_import(r, ctx_slot(g, c));
@@ -507,7 +514,9 @@ retire_send(struct gpu_dev *g, struct gpu_job *j, struct gpu_ctx *c,
         watch_pause(g, c);
     else
         virgl_anchor_pause(g);
+    GPU_PF_DO(vc->pf_job = j->pf_id);
     e = vt_retire_start(g, vc, lane->kind, lane->id, lane->nonce, j->ret_deadline);
+    GPU_PF_DO(vc->pf_job = 0);
     retire_io(g, c, e);
 }
 
@@ -564,7 +573,7 @@ retire_advance(struct gpu_dev *g, struct gpu_job *j, u64 now, u32 *budget)
     u32 kind = j->ret_kind;
 
     if (now >= j->ret_deadline) {
-        retire_hold(j, "proof deadline");
+        RETIRE_HOLD(j, 3, "proof deadline");
         if (g->anchor_retire.job == j)
             virgl_anchor_drop(g);
         for (u32 s = 0; s < GPU_CTX_TABLE; s++)
@@ -588,19 +597,22 @@ retire_advance(struct gpu_dev *g, struct gpu_job *j, u64 now, u32 *budget)
         struct gpu_ctx *c = &g->ctx[j->ret_slot];
 
         if (c->state != GC_LIVE || c->gen != j->ret_gen)
-            retire_hold(j, "context generation lost");
+            RETIRE_HOLD(j, 4, "context generation lost");
         else
             retire_send(g, j, c, kind, r != NULL ? r->id : 0, now, budget);
         return;
     }
-    if (g->sc.rb_res == r->id && __atomic_load_n(&g->sc.rb_state, __ATOMIC_ACQUIRE) != 0)
+    if (g->sc.rb_res == r->id && __atomic_load_n(&g->sc.rb_state, __ATOMIC_ACQUIRE) != 0) {
+        GPU_PF_DO(if (j->pf_wait != GPF_WAIT_RETIRE_RB) GPU_PF_WAIT(j, GPF_WAIT_RETIRE_RB, r->id));
         return;
+    }
+    GPU_PF_DO(if (j->pf_wait == GPF_WAIT_RETIRE_RB) GPU_PF_WAIT(j, GPF_WAIT_RETIRE_PROOF, r->id));
     if (r->kind == GRK_2D && r->alias_gen != 0) {
         if (g->virgl_anchor.fd >= 0 && r->alias_gen == g->virgl_anchor_gen) {
             retire_send(g, j, NULL, VT_RET_DUMB, r->id, now, budget);
             return;
         }
-        retire_hold(j, "dumb alias lost its owner stream");
+        RETIRE_HOLD(j, 5, "dumb alias lost its owner stream");
         return;                                  /* SDK direct views are not counted by RAMMAP */
     }
     if (kind == VT_RET_DUMB) {
@@ -610,18 +622,20 @@ retire_advance(struct gpu_dev *g, struct gpu_job *j, u64 now, u32 *budget)
     if (r->virgl_blob) {
         owner = res_owner(g, r);
         if (owner == NULL && !r->owner_closed) {
-            retire_hold(j, "blob owner vanished without proof");
+            RETIRE_HOLD(j, 6, "blob owner vanished without proof");
             return;
         }
     } else if (g->virgl_anchor.fd < 0 || r->ctx_gen != g->virgl_anchor_gen) {
         if (r->alias_gen != 0) {
-            retire_hold(j, "scanout alias lost its owner stream");
+            RETIRE_HOLD(j, 7, "scanout alias lost its owner stream");
             return;                              /* export count does not prove presenter sample-done */
         }
         /* Reaping a lost renderer's RAM window can only be established by
          * the kernel. Staging and an unmirrored dumb resource own no alias. */
-        if (r->inplace && (lkl_host_ram_exports_live == NULL || lkl_host_ram_exports_live() != 0))
+        if (r->inplace && (lkl_host_ram_exports_live == NULL || lkl_host_ram_exports_live() != 0)) {
+            GPU_PF_DO(if (j->pf_wait != GPF_WAIT_RETIRE_RAMMAP) GPU_PF_WAIT(j, GPF_WAIT_RETIRE_RAMMAP, r->id));
             return;
+        }
         j->ret_done = 1;
         return;
     }
@@ -660,9 +674,11 @@ retire_tick(struct gpu_dev *g)
     u32 budget = 8;
     u64 now;
     struct gpu_job **at;
+    GPU_PF_VAR(pf_t, 0);
 
     if (g->retire_due == 0 || g->retire_due > (now = gpu_now_ms()))
         return;
+    GPU_PF_DO(pf_t = gpu_pf_stamp());
     g->retire_due = 0;
     for (at = &g->retire_head; *at != NULL;) {
         struct gpu_job *j = *at;
@@ -682,6 +698,7 @@ retire_tick(struct gpu_dev *g)
     }
     if (g->retire_head == NULL)
         g->retire_due = 0;
+    GPU_PF_SPAN(GPU_WORKER, pf_t, GPF_WORK_RETIRE, 0, 0);
 }
 
 static void
@@ -782,6 +799,7 @@ retire_depends(struct gpu_dev *g, struct gpu_job *j)
     if (dep != NULL) {
         if (j->hdr.type == VGPU_CMD_RESOURCE_FLUSH)
             sc_flush_enter_tl0(g, j);
+        GPU_PF_WAIT(j, GPF_WAIT_RETIRE_BARRIER, dep->pf_id);
         retire_park(j, &dep->ret_head, &dep->ret_tail);
         return 1;
     }
@@ -837,6 +855,7 @@ retire_anchor_busy(struct gpu_dev *g, struct gpu_job *j)
     }
     if (needs_anchor && j->hdr.type == VGPU_CMD_RESOURCE_FLUSH)
         sc_flush_enter_tl0(g, j);
+    GPU_PF_DO(if (needs_anchor) GPU_PF_WAIT(j, GPF_WAIT_ANCHOR, id));
     if (needs_anchor)
         retire_park(j, &g->anchor_head, &g->anchor_tail);
     return needs_anchor;
@@ -1115,6 +1134,7 @@ virgl_attach(struct gpu_dev *g, struct gpu_job *j, struct gpu_ctx *c,
         e = vt_fixed_start(g, &c->c, VT_CMD_RESOURCE_ATTACH_GLOBAL, &r->id);
         if (e == 0) {
             c->attach_job = j;
+            GPU_PF_WAIT(j, GPF_WAIT_IMPORT_REPLY, r->id);
             g->pending_attaches++;
             c->attach_id = r->id;
             c->attach_vseq = r->vseq;
@@ -1125,7 +1145,9 @@ virgl_attach(struct gpu_dev *g, struct gpu_job *j, struct gpu_ctx *c,
             return;
         }
     } else {
+        GPU_PF_WAIT(j, GPF_WAIT_IMPORT_REPLY, r->id);
         e = vt_virgl_attach(g, &c->c, r->id, &status);
+        GPU_PF_UNWAIT(j);
     }
     virgl_attach_finish(g, j, c, r, e, status);
 }

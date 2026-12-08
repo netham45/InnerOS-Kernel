@@ -68,6 +68,54 @@
 #include "internal.h"
 #include "swap.h"
 
+#if defined(LKL_PF) && LKL_PF
+#include <asm/lkl_pf.h>
+enum {
+#define PF_KIND(name, value, fields) name = value,
+#include <lkl_pf_kinds_mem.h>
+#undef PF_KIND
+};
+
+void lkl_pf_mem_window(u32 btid);
+u32 lkl_pf_blk_gtid(void);
+
+/* Called by the core sampler without binding a guest task. Do not use
+ * si_swapinfo() or nr_blockdev_pages(): both take guest locks. */
+void lkl_pf_mem_window(u32 btid)
+{
+	u64 t = lkl_pf_now_ns();
+	long swap, cached;
+
+	if (!lkl_pf_on(t))
+		return;
+#ifdef CONFIG_SWAP
+	swap = READ_ONCE(total_swap_pages) - get_nr_swap_pages();
+#else
+	swap = 0;
+#endif
+	cached = (long)global_node_page_state(NR_FILE_PAGES) -
+		 (long)total_swapcache_pages();
+	lkl_pf_rec(MEM_COUNTERS, btid, t, t,
+		   (u64)global_zone_page_state(NR_FREE_PAGES) << PAGE_SHIFT,
+		   (u64)max(0L, swap) << PAGE_SHIFT,
+		   (u64)max(0L, cached) << PAGE_SHIFT);
+}
+
+/* Queue notification enters the core synchronously from the guest.
+ * This is the notifier, not necessarily the origin of every merged bio. */
+u32 lkl_pf_blk_gtid(void)
+{
+	return lkl_pf_gtid();
+}
+
+static inline u64 lkl_pf_reclaim_start(void)
+{
+	u64 t = lkl_pf_now_ns();
+
+	return lkl_pf_on(t) ? t : 0;
+}
+#endif
+
 #define CREATE_TRACE_POINTS
 #include <trace/events/vmscan.h>
 
@@ -6246,6 +6294,18 @@ static unsigned long do_try_to_free_pages(struct zonelist *zonelist,
 	pg_data_t *last_pgdat;
 	struct zoneref *z;
 	struct zone *zone;
+#if defined(LKL_PF) && LKL_PF
+	u64 pf_start = lkl_pf_reclaim_start(), pf_scanned = 0;
+#define LKL_PF_RECLAIM_DONE() do {						\
+	if (pf_start)								\
+		lkl_pf_rec(MEM_RECLAIM, lkl_pf_gtid(), pf_start,			\
+			   lkl_pf_now_ns(), pf_scanned, sc->nr_reclaimed,	\
+			   (u8)sc->order | (cgroup_reclaim(sc) << 8) |		\
+			   (sc->compaction_ready << 9));				\
+} while (0)
+#else
+#define LKL_PF_RECLAIM_DONE() do { } while (0)
+#endif
 retry:
 	delayacct_freepages_start();
 
@@ -6258,6 +6318,10 @@ retry:
 					sc->priority);
 		sc->nr_scanned = 0;
 		shrink_zones(zonelist, sc);
+#if defined(LKL_PF) && LKL_PF
+		if (pf_start)
+			pf_scanned += sc->nr_scanned;
+#endif
 
 		if (sc->nr_reclaimed >= sc->nr_to_reclaim)
 			break;
@@ -6293,12 +6357,16 @@ retry:
 
 	delayacct_freepages_end();
 
-	if (sc->nr_reclaimed)
+	if (sc->nr_reclaimed) {
+		LKL_PF_RECLAIM_DONE();
 		return sc->nr_reclaimed;
+	}
 
 	/* Aborted reclaim to try compaction? don't OOM, then */
-	if (sc->compaction_ready)
+	if (sc->compaction_ready) {
+		LKL_PF_RECLAIM_DONE();
 		return 1;
+	}
 
 	/*
 	 * In most cases, direct reclaimers can do partial walks
@@ -6340,6 +6408,8 @@ retry:
 		goto retry;
 	}
 
+	LKL_PF_RECLAIM_DONE();
+#undef LKL_PF_RECLAIM_DONE
 	return 0;
 }
 
@@ -6398,6 +6468,9 @@ static bool throttle_direct_reclaim(gfp_t gfp_mask, struct zonelist *zonelist,
 	struct zoneref *z;
 	struct zone *zone;
 	pg_data_t *pgdat = NULL;
+#if defined(LKL_PF) && LKL_PF
+	u64 pf_start;
+#endif
 
 	/*
 	 * Kernel threads should not be throttled as they may be indirectly
@@ -6457,6 +6530,9 @@ static bool throttle_direct_reclaim(gfp_t gfp_mask, struct zonelist *zonelist,
 	 * blocked waiting on the same lock. Instead, throttle for up to a
 	 * second before continuing.
 	 */
+#if defined(LKL_PF) && LKL_PF
+	pf_start = lkl_pf_reclaim_start();
+#endif
 	if (!(gfp_mask & __GFP_FS))
 		wait_event_interruptible_timeout(pgdat->pfmemalloc_wait,
 			allow_direct_reclaim(pgdat), HZ);
@@ -6465,6 +6541,12 @@ static bool throttle_direct_reclaim(gfp_t gfp_mask, struct zonelist *zonelist,
 		wait_event_killable(zone->zone_pgdat->pfmemalloc_wait,
 			allow_direct_reclaim(pgdat));
 
+#if defined(LKL_PF) && LKL_PF
+	if (pf_start)
+		lkl_pf_rec(MEM_RECLAIM_THROTTLE, lkl_pf_gtid(), pf_start,
+			   lkl_pf_now_ns(), pgdat->node_id, (__force u32)gfp_mask,
+			   !!fatal_signal_pending(current));
+#endif
 	if (fatal_signal_pending(current))
 		return true;
 
@@ -6532,6 +6614,9 @@ unsigned long mem_cgroup_shrink_node(struct mem_cgroup *memcg,
 		.reclaim_idx = MAX_NR_ZONES - 1,
 		.may_swap = !noswap,
 	};
+#if defined(LKL_PF) && LKL_PF
+	u64 pf_start = lkl_pf_reclaim_start();
+#endif
 
 	WARN_ON_ONCE(!current->reclaim_state);
 
@@ -6553,6 +6638,11 @@ unsigned long mem_cgroup_shrink_node(struct mem_cgroup *memcg,
 	trace_mm_vmscan_memcg_softlimit_reclaim_end(sc.nr_reclaimed);
 
 	*nr_scanned = sc.nr_scanned;
+#if defined(LKL_PF) && LKL_PF
+	if (pf_start)
+		lkl_pf_rec(MEM_RECLAIM, lkl_pf_gtid(), pf_start, lkl_pf_now_ns(),
+			   sc.nr_scanned, sc.nr_reclaimed, (u8)sc.order | (1u << 8) | (1u << 10));
+#endif
 
 	return sc.nr_reclaimed;
 }
@@ -6841,6 +6931,9 @@ static int balance_pgdat(pg_data_t *pgdat, int order, int highest_zoneidx)
 		.order = order,
 		.may_unmap = 1,
 	};
+#if defined(LKL_PF) && LKL_PF
+	u64 pf_start = lkl_pf_reclaim_start(), pf_scanned = 0;
+#endif
 
 	set_task_reclaim_state(current, &sc.reclaim_state);
 	psi_memstall_enter(&pflags);
@@ -6959,6 +7052,10 @@ restart:
 		 */
 		if (kswapd_shrink_node(pgdat, &sc))
 			raise_priority = false;
+#if defined(LKL_PF) && LKL_PF
+		if (pf_start)
+			pf_scanned += sc.nr_scanned + nr_soft_scanned;
+#endif
 
 		/*
 		 * If the low watermark is met there is no need for processes
@@ -7037,6 +7134,13 @@ out:
 	__fs_reclaim_release(_THIS_IP_);
 	psi_memstall_leave(&pflags);
 	set_task_reclaim_state(current, NULL);
+#if defined(LKL_PF) && LKL_PF
+	if (pf_start)
+		lkl_pf_rec(MEM_KSWAPD, lkl_pf_gtid(), pf_start, lkl_pf_now_ns(),
+			   pf_scanned, sc.nr_reclaimed,
+			   ((u64)(u32)pgdat->node_id << 32) | ((u64)(u8)sc.order << 16) |
+			   ((u32)(u8)order << 8) | (u8)highest_zoneidx);
+#endif
 
 	/*
 	 * Return the order kswapd stopped reclaiming at as
@@ -7469,6 +7573,9 @@ static int __node_reclaim(struct pglist_data *pgdat, gfp_t gfp_mask, unsigned in
 		.reclaim_idx = gfp_zone(gfp_mask),
 	};
 	unsigned long pflags;
+#if defined(LKL_PF) && LKL_PF
+	u64 pf_start = lkl_pf_reclaim_start();
+#endif
 
 	trace_mm_vmscan_node_reclaim_begin(pgdat->node_id, order,
 					   sc.gfp_mask);
@@ -7501,6 +7608,11 @@ static int __node_reclaim(struct pglist_data *pgdat, gfp_t gfp_mask, unsigned in
 	delayacct_freepages_end();
 
 	trace_mm_vmscan_node_reclaim_end(sc.nr_reclaimed);
+#if defined(LKL_PF) && LKL_PF
+	if (pf_start)
+		lkl_pf_rec(MEM_RECLAIM, lkl_pf_gtid(), pf_start, lkl_pf_now_ns(),
+			   sc.nr_scanned, sc.nr_reclaimed, (u8)order | (1u << 11));
+#endif
 
 	return sc.nr_reclaimed >= nr_pages;
 }

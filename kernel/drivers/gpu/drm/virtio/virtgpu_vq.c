@@ -34,6 +34,7 @@
 #include <drm/drm_edid.h>
 
 #include "virtgpu_drv.h"
+#include "virtgpu_pf.h"
 #include "virtgpu_trace.h"
 
 #define MAX_INLINE_CMD_SIZE   96
@@ -41,6 +42,87 @@
 #define VBUFFER_SIZE          (sizeof(struct virtio_gpu_vbuffer) \
 			       + MAX_INLINE_CMD_SIZE		 \
 			       + MAX_INLINE_RESP_SIZE)
+
+#if defined(LKL_PF) && LKL_PF
+static u64 pf_vq_key(const struct virtqueue *vq, u32 sequence, u32 opcode,
+		     const struct virtio_gpu_ctrl_hdr *hdr)
+{
+	u32 flags = le32_to_cpu(hdr->flags);
+	bool has_ring = flags & VIRTIO_GPU_FLAG_INFO_RING_IDX;
+
+	return sequence | ((u64)vq->index << 32) | ((u64)has_ring << 39) |
+	       ((u64)opcode << 40) | ((u64)(has_ring ? hdr->ring_idx : 0) << 56);
+}
+
+static void pf_vq_queued(const struct virtqueue *vq,
+			 const struct virtio_gpu_vbuffer *vbuf,
+			 const struct virtio_gpu_ctrl_hdr *hdr)
+{
+	u64 now = pf_drm_start();
+	u32 opcode, tid;
+	u64 id;
+
+	if (!now)
+		return;
+
+	tid = lkl_pf_gtid();
+	opcode = le32_to_cpu(hdr->type);
+	id = hdr->flags & cpu_to_le32(VIRTIO_GPU_FLAG_FENCE) ?
+		le64_to_cpu(hdr->fence_id) : 0;
+	lkl_pf_rec(LKL_PF_DRM_VQ_QUEUED, tid, now, now,
+		   pf_vq_key(vq, vbuf->seqno, opcode, hdr), id,
+		   ((u64)le32_to_cpu(hdr->ctx_id) << 32) | vbuf->data_size);
+
+	switch (opcode) {
+	case VIRTIO_GPU_CMD_RESOURCE_FLUSH: {
+		const struct virtio_gpu_resource_flush *cmd = (const void *)vbuf->buf;
+
+		lkl_pf_rec(LKL_PF_DRM_RESOURCE_FLUSH, tid, now, now,
+			   le32_to_cpu(cmd->resource_id), vbuf->seqno, id);
+		break;
+	}
+	case VIRTIO_GPU_CMD_SET_SCANOUT: {
+		const struct virtio_gpu_set_scanout *cmd = (const void *)vbuf->buf;
+
+		lkl_pf_rec(LKL_PF_DRM_SCANOUT, tid, now, now,
+			   le32_to_cpu(cmd->resource_id), vbuf->seqno,
+			   le32_to_cpu(cmd->scanout_id));
+		break;
+	}
+	case VIRTIO_GPU_CMD_SET_SCANOUT_BLOB: {
+		const struct virtio_gpu_set_scanout_blob *cmd = (const void *)vbuf->buf;
+
+		lkl_pf_rec(LKL_PF_DRM_SCANOUT, tid, now, now,
+			   le32_to_cpu(cmd->resource_id), vbuf->seqno,
+			   le32_to_cpu(cmd->scanout_id));
+		break;
+	}
+	}
+}
+
+static void pf_vq_response(const struct virtqueue *vq, u32 sequence,
+			   const struct virtio_gpu_ctrl_hdr *hdr, bool cursor)
+{
+	u64 now = pf_drm_start();
+
+	if (now) {
+		u64 id = hdr->flags & cpu_to_le32(VIRTIO_GPU_FLAG_FENCE) ?
+			le64_to_cpu(hdr->fence_id) : 0;
+		u32 opcode = cursor ? 0 : le32_to_cpu(hdr->type);
+
+		lkl_pf_rec(LKL_PF_DRM_VQ_RESPONSE, lkl_pf_gtid(), now, now,
+			   pf_vq_key(vq, sequence, opcode, hdr), id, le32_to_cpu(hdr->ctx_id));
+	}
+}
+
+static void pf_vq_desc_wait(u64 start, const struct virtqueue *vq,
+			    unsigned int needed, const struct virtio_gpu_ctrl_hdr *hdr)
+{
+	if (start)
+		pf_drm_end(LKL_PF_DRM_DESC_WAIT, start, vq->index, needed,
+			   ((u64)le32_to_cpu(hdr->ctx_id) << 32) | le32_to_cpu(hdr->type));
+}
+#endif
 
 static void convert_to_hw_box(struct virtio_gpu_box *dst,
 			      const struct drm_virtgpu_3d_box *src)
@@ -58,6 +140,9 @@ void virtio_gpu_ctrl_ack(struct virtqueue *vq)
 	struct drm_device *dev = vq->vdev->priv;
 	struct virtio_gpu_device *vgdev = dev->dev_private;
 
+#if defined(LKL_PF) && LKL_PF
+	pf_drm_mark(LKL_PF_DRM_VQ_ACK, vq->index, 0, 0);
+#endif
 	schedule_work(&vgdev->ctrlq.dequeue_work);
 }
 
@@ -66,6 +151,9 @@ void virtio_gpu_cursor_ack(struct virtqueue *vq)
 	struct drm_device *dev = vq->vdev->priv;
 	struct virtio_gpu_device *vgdev = dev->dev_private;
 
+#if defined(LKL_PF) && LKL_PF
+	pf_drm_mark(LKL_PF_DRM_VQ_ACK, vq->index, 0, 0);
+#endif
 	schedule_work(&vgdev->cursorq.dequeue_work);
 }
 
@@ -202,6 +290,9 @@ void virtio_gpu_dequeue_ctrl_func(struct work_struct *work)
 	struct virtio_gpu_vbuffer *entry, *tmp;
 	struct virtio_gpu_ctrl_hdr *resp;
 	u64 fence_id;
+#if defined(LKL_PF) && LKL_PF
+	u64 pf_start = pf_drm_start();
+#endif
 
 	INIT_LIST_HEAD(&reclaim_list);
 	spin_lock(&vgdev->ctrlq.qlock);
@@ -216,6 +307,9 @@ void virtio_gpu_dequeue_ctrl_func(struct work_struct *work)
 		resp = (struct virtio_gpu_ctrl_hdr *)entry->resp_buf;
 
 		trace_virtio_gpu_cmd_response(vgdev->ctrlq.vq, resp, entry->seqno);
+#if defined(LKL_PF) && LKL_PF
+		pf_vq_response(vgdev->ctrlq.vq, entry->seqno, resp, false);
+#endif
 
 		if (resp->type != cpu_to_le32(VIRTIO_GPU_RESP_OK_NODATA)) {
 			if (le32_to_cpu(resp->type) >= VIRTIO_GPU_RESP_ERR_UNSPEC) {
@@ -242,6 +336,10 @@ void virtio_gpu_dequeue_ctrl_func(struct work_struct *work)
 		list_del(&entry->list);
 		free_vbuf(vgdev, entry);
 	}
+#if defined(LKL_PF) && LKL_PF
+	if (pf_start)
+		pf_drm_end(LKL_PF_DRM_VQ_DEQUEUE, pf_start, vgdev->ctrlq.vq->index, 0, 0);
+#endif
 }
 
 void virtio_gpu_dequeue_cursor_func(struct work_struct *work)
@@ -251,6 +349,9 @@ void virtio_gpu_dequeue_cursor_func(struct work_struct *work)
 			     cursorq.dequeue_work);
 	struct list_head reclaim_list;
 	struct virtio_gpu_vbuffer *entry, *tmp;
+#if defined(LKL_PF) && LKL_PF
+	u64 pf_start = pf_drm_start();
+#endif
 
 	INIT_LIST_HEAD(&reclaim_list);
 	spin_lock(&vgdev->cursorq.qlock);
@@ -265,10 +366,19 @@ void virtio_gpu_dequeue_cursor_func(struct work_struct *work)
 			(struct virtio_gpu_ctrl_hdr *)entry->resp_buf;
 
 		trace_virtio_gpu_cmd_response(vgdev->cursorq.vq, resp, entry->seqno);
+#if defined(LKL_PF) && LKL_PF
+		/* The cursor queue has no device response buffer. */
+		pf_vq_response(vgdev->cursorq.vq, entry->seqno,
+			       virtio_gpu_vbuf_ctrl_hdr(entry), true);
+#endif
 		list_del(&entry->list);
 		free_vbuf(vgdev, entry);
 	}
 	wake_up(&vgdev->cursorq.ack_queue);
+#if defined(LKL_PF) && LKL_PF
+	if (pf_start)
+		pf_drm_end(LKL_PF_DRM_VQ_DEQUEUE, pf_start, vgdev->cursorq.vq->index, 0, 0);
+#endif
 }
 
 /* Create sg_table from a vmalloc'd buffer. */
@@ -336,9 +446,19 @@ again:
 	spin_lock(&vgdev->ctrlq.qlock);
 
 	if (vq->num_free < elemcnt) {
+#if defined(LKL_PF) && LKL_PF
+		u64 pf_start;
+#endif
+
 		spin_unlock(&vgdev->ctrlq.qlock);
 		virtio_gpu_notify(vgdev);
+#if defined(LKL_PF) && LKL_PF
+		pf_start = pf_drm_start();
+#endif
 		wait_event(vgdev->ctrlq.ack_queue, vq->num_free >= elemcnt);
+#if defined(LKL_PF) && LKL_PF
+		pf_vq_desc_wait(pf_start, vq, elemcnt, virtio_gpu_vbuf_ctrl_hdr(vbuf));
+#endif
 		goto again;
 	}
 
@@ -359,6 +479,10 @@ again:
 
 	vbuf->seqno = ++vgdev->ctrlq.seqno;
 	trace_virtio_gpu_cmd_queue(vq, virtio_gpu_vbuf_ctrl_hdr(vbuf), vbuf->seqno);
+#if defined(LKL_PF) && LKL_PF
+	if (!ret)
+		pf_vq_queued(vq, vbuf, virtio_gpu_vbuf_ctrl_hdr(vbuf));
+#endif
 
 	atomic_inc(&vgdev->pending_commands);
 
@@ -465,8 +589,18 @@ static void virtio_gpu_queue_cursor(struct virtio_gpu_device *vgdev,
 retry:
 	ret = virtqueue_add_sgs(vq, sgs, outcnt, 0, vbuf, GFP_ATOMIC);
 	if (ret == -ENOSPC) {
+#if defined(LKL_PF) && LKL_PF
+		u64 pf_start;
+#endif
+
 		spin_unlock(&vgdev->cursorq.qlock);
+#if defined(LKL_PF) && LKL_PF
+		pf_start = pf_drm_start();
+#endif
 		wait_event(vgdev->cursorq.ack_queue, vq->num_free >= outcnt);
+#if defined(LKL_PF) && LKL_PF
+		pf_vq_desc_wait(pf_start, vq, outcnt, virtio_gpu_vbuf_ctrl_hdr(vbuf));
+#endif
 		spin_lock(&vgdev->cursorq.qlock);
 		goto retry;
 	} else {
@@ -474,6 +608,10 @@ retry:
 		trace_virtio_gpu_cmd_queue(vq,
 			virtio_gpu_vbuf_ctrl_hdr(vbuf),
 			vbuf->seqno);
+#if defined(LKL_PF) && LKL_PF
+		if (!ret)
+			pf_vq_queued(vq, vbuf, virtio_gpu_vbuf_ctrl_hdr(vbuf));
+#endif
 
 		notify = virtqueue_kick_prepare(vq);
 	}

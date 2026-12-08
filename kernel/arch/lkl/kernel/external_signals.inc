@@ -494,6 +494,82 @@ int lkl_external_guest_census_snapshot(struct lkl_external_guest_census *out)
 	return 0;
 }
 
+#if defined(LKL_PF) && LKL_PF
+/*
+ * The host PF printer calls this after sealing a window, not on the
+ * sampled thread. Read the guest's VMA and root rather than the native
+ * shadow map, which has no Linux file names. All references are scoped
+ * to this lookup. A contended/retired address space is left unresolved.
+ */
+int lkl_pf_resolve_user_pc(u32 tid, unsigned long pc, char *buf,
+			  unsigned int len, u64 out[3]);
+int lkl_pf_resolve_user_pc(u32 tid, unsigned long pc, char *buf,
+			  unsigned int len, u64 out[3])
+{
+	struct task_struct *task;
+	struct mm_struct *mm = NULL;
+	struct path root = { };
+	struct vm_area_struct *vma;
+	const char *name;
+	int ret = -ESRCH;
+
+	if (!lkl_cpu_ready() || READ_ONCE(system_state) < SYSTEM_SCHEDULING ||
+	    !lkl_cpu_try_get_nowait())
+		return -EAGAIN;
+	rcu_read_lock();
+	task = find_task_by_pid_ns(tid, &init_pid_ns);
+	if (task && spin_trylock(&task->alloc_lock)) {
+		mm = task->mm;
+		if (mm)
+			mmget(mm);
+		if (mm && task->fs)
+			get_fs_root(task->fs, &root);
+		task_unlock(task);
+	}
+	rcu_read_unlock();
+	if (!mm)
+		goto put_cpu;
+	ret = -EAGAIN;
+	if (!mmap_read_trylock(mm))
+		goto put_mm;
+	vma = vma_lookup(mm, pc);
+	if (!vma) {
+		ret = -ENOENT;
+		goto unlock_mm;
+	}
+	out[0] = vma->vm_start;
+	out[1] = vma->vm_end;
+	out[2] = (u64)vma->vm_pgoff << PAGE_SHIFT;
+	if (vma->vm_file) {
+		name = root.mnt ? __d_path(&vma->vm_file->f_path, &root, buf, len) : NULL;
+		if (!name || IS_ERR(name))
+			name = file_path(vma->vm_file, buf, len);
+	} else {
+		name = vma->vm_ops && vma->vm_ops->name ? vma->vm_ops->name(vma) : NULL;
+		if (!name)
+			name = "[anon]";
+	}
+	if (IS_ERR(name)) {
+		buf[0] = '\0';
+	} else {
+		size_t n = strnlen(name, len - 1);
+
+		memmove(buf, name, n);
+		buf[n] = '\0';
+	}
+	ret = 0;
+unlock_mm:
+	mmap_read_unlock(mm);
+put_mm:
+	if (root.mnt)
+		path_put(&root);
+	mmput_async(mm);
+put_cpu:
+	lkl_cpu_put();
+	return ret;
+}
+#endif
+
 void lkl_external_signal_wake(struct task_struct *task)
 {
 	struct lkl_external_task *handle;

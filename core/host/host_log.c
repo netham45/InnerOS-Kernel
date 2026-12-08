@@ -30,9 +30,22 @@ struct lkl_log_ring lkl_core_log;
 void
 lkl_host_log_write(const char *s, int len)
 {
+#if LKL_TARGET_PF
+    /* A PF line can span entries; reserve the whole line before publishing
+     * the first fragment so an ordinary log writer cannot split it. */
+    u64 idx;
+
+    if (len <= 0)
+        return;
+    idx = __atomic_fetch_add(&lkl_core_log.head,
+                             ((u32)len + LKL_LOG_PAYLOAD - 1) / LKL_LOG_PAYLOAD,
+                             __ATOMIC_RELAXED);
+#endif
     while (len > 0) {
         u32 n = (u32)len > LKL_LOG_PAYLOAD ? LKL_LOG_PAYLOAD : (u32)len;
+#if !LKL_TARGET_PF
         u64 idx = __atomic_fetch_add(&lkl_core_log.head, 1, __ATOMIC_RELAXED);
+#endif
         struct lkl_log_entry *e = &lkl_core_log.e[idx % LKL_LOG_ENTRIES];
         u32 i;
 
@@ -44,6 +57,9 @@ lkl_host_log_write(const char *s, int len)
         __atomic_store_n(&e->seq, idx + 1, __ATOMIC_RELEASE);
         s += n;
         len -= (int)n;
+#if LKL_TARGET_PF
+        idx++;
+#endif
     }
 }
 

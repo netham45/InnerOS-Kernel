@@ -459,6 +459,18 @@ struct lkl_host_operations {
 	 * from bootmem_init() after RAM is mapped; 0 or no op = RAM end + 8 MiB.
 	 */
 	unsigned long (*vmalloc_base)(unsigned long ram_end);
+#if defined(LKL_PF) && LKL_PF
+	/* In-image PS5 profiling callbacks; both sides are built with LKL_PF. */
+	__UINT64_TYPE__ (*pf_now_ns)(void);
+	__UINT64_TYPE__ (*pf_tsc_ns)(__UINT64_TYPE__ tsc);
+	int (*pf_on)(__UINT64_TYPE__ t);
+	void (*pf_rec)(unsigned int kind, unsigned int tid, __UINT64_TYPE__ t0,
+		       __UINT64_TYPE__ t1, __UINT64_TYPE__ a, __UINT64_TYPE__ b,
+		       __UINT64_TYPE__ c);
+	__UINT64_TYPE__ (*pf_path)(__UINT64_TYPE__ t, const char *path);
+	unsigned int (*pf_btid)(void);
+	unsigned int (*pf_td_tid)(unsigned long td);
+#endif
 };
 
 #define LKL_SMP_HOST_OPS_VERSION 9U

@@ -34,6 +34,14 @@
 #define CREATE_TRACE_POINTS
 #include <trace/events/irq.h>
 #include <asm/cpu_acct.h>
+#if defined(LKL_PF) && LKL_PF
+#include <asm/lkl_pf.h>
+enum {
+#define PF_KIND(name, value, desc) name = value,
+#include <lkl_pf_kinds_sys.h>
+#undef PF_KIND
+};
+#endif
 
 /*
    - No shared variables, all the data are CPU local.
@@ -553,11 +561,25 @@ restart:
 
 		trace_softirq_entry(vec_nr);
 		{
-			u64 acct_t0 = lkl_cpu_acct_tsc();
+			u64 acct_t0 = lkl_cpu_acct_tsc(), acct_t1;
 
 			h->action();
-			lkl_cpu_acct_sirq_add(vec_nr,
-					      lkl_cpu_acct_tsc() - acct_t0);
+			acct_t1 = lkl_cpu_acct_tsc();
+			lkl_cpu_acct_sirq_add(vec_nr, acct_t1 - acct_t0);
+#if defined(LKL_PF) && LKL_PF
+			{
+				u64 end = lkl_pf_tsc_ns(acct_t1);
+
+				if (lkl_pf_on(end)) {
+					u64 start = lkl_pf_tsc_ns(acct_t0);
+					u32 btid = lkl_pf_btid();
+
+					lkl_pf_rec(TOKEN_SOFTIRQ, lkl_pf_gtid() ?: btid,
+						   start && start <= end ? start : end, end,
+						   raw_smp_processor_id(), vec_nr, btid);
+				}
+			}
+#endif
 		}
 		trace_softirq_exit(vec_nr);
 		if (unlikely(prev_count != preempt_count())) {

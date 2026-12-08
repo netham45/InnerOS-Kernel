@@ -245,6 +245,26 @@ bool lkl_tsc_time_ns(u64 *ns)
 	return true;
 }
 
+#if defined(LKL_PF) && LKL_PF
+/* Like lkl_tsc_time_ns(), but never drives calibration from a hot capture
+ * site, and also accepts a saved point before the calibration anchor. */
+u64 lkl_pf_guest_tsc_ns(u64 tsc);
+u64 lkl_pf_guest_tsc_ns(u64 tsc)
+{
+	u64 base, ns, delta;
+
+	if (!tsc || !smp_load_acquire(&lkl_fast_ready))
+		return 0;
+	base = lkl_fast_tsc_base;
+	ns = lkl_fast_ns_base;
+	if (tsc >= base)
+		return ns + mul_u64_u32_shr(tsc - base, lkl_fast_mult,
+					    LKL_TSC_SHIFT);
+	delta = mul_u64_u32_shr(base - tsc, lkl_fast_mult, LKL_TSC_SHIFT);
+	return delta < ns ? ns - delta : 0;
+}
+#endif
+
 /* TSC cycles to nanoseconds on the calibrated line; 0 before calibration. */
 u64 lkl_tsc_cycles_to_ns(u64 cycles)
 {

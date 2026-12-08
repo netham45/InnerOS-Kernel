@@ -36,6 +36,56 @@ struct lkl_mutex {
 #endif
 };
 
+#if defined(LKL_PF) && LKL_PF
+#include "lkl_pf.h"
+
+extern u32 lkl_pf_host_gtid(void);
+#define PF_KIND(name, id, desc) PF_##name = id,
+enum {
+#include "lkl_pf_kinds_wait.h"
+};
+#undef PF_KIND
+
+struct pf_mutex_wait {
+    u64 start;
+    uintptr_t owner;
+};
+
+static inline void
+pf_mutex_start(struct pf_mutex_wait *pf, const struct lkl_mutex *m, u64 now)
+{
+    if (!pf->start) {
+        pf->start = now;
+        /* The owner may have released by the time we observe it. Do not
+         * dereference its native td, which we have no reference to.
+         */
+        pf->owner = (uintptr_t)H_LOAD(&m->owner);
+    }
+}
+
+static inline void
+pf_mutex_end(const struct pf_mutex_wait *pf, const struct lkl_mutex *m, u32 result)
+{
+    u64 now;
+    u32 gtid;
+
+    if (!pf->start)
+        return;
+    now = lkl_pf_now_ns();
+    if (!now || (!lkl_pf_on(pf->start) && !lkl_pf_on(now)))
+        return;
+    gtid = lkl_pf_host_gtid();
+    if (gtid)
+        lkl_pf_rec(PF_HOST_MUTEX_WAIT, gtid, pf->start, now, (uintptr_t)m,
+                   (u64)lkl_pf_btid() << 32 | result, pf->owner);
+}
+#define PF_MUTEX_DECL , struct pf_mutex_wait *pf
+#define PF_MUTEX_ARG , &pf
+#else
+#define PF_MUTEX_DECL
+#define PF_MUTEX_ARG
+#endif
+
 struct lkl_mutex *
 host_op_mutex_alloc(int mode)
 {
@@ -59,7 +109,7 @@ host_op_mutex_free(struct lkl_mutex *m)
 }
 
 static void
-mutex_wait2(struct lkl_mutex *m, struct host_rec *r)
+mutex_wait2(struct lkl_mutex *m, struct host_rec *r PF_MUTEX_DECL)
 {
     struct host_wb *b = host_wb_for(m);
 
@@ -74,24 +124,41 @@ mutex_wait2(struct lkl_mutex *m, struct host_rec *r)
     if (H_LOAD(&m->state) == 2) {
         if (unwind && host_is_dead()) {
             host_wb_leave(b, r);
+#if defined(LKL_PF) && LKL_PF
+            pf_mutex_end(pf, m, 1);
+#endif
             host_dead_unwind();
         }
         if (LKL_TARGET_PROF_MW) {
             unsigned site = LKL_MW_SITE("host.mutex_wait");
             u64 t0 = host_op_time(), dt;
-            int sig = host_wb_sleep_sig(b, m);
+            int sig;
+
+#if defined(LKL_PF) && LKL_PF
+            pf_mutex_start(pf, m, t0);
+#endif
+            sig = host_wb_sleep_sig(b, m);
 
             dt = host_op_time() - t0;
             lkl_mw_wait_done(site, dt, 0);
             if (sig && H_LOAD(&m->state) == 0)      /* a signal ended the sleep and the mutex had been released already: the unlock's wake did not reach us */
                 lkl_mw_missed_sig(site, dt);
         }
-        else
+        else {
+#if defined(LKL_PF) && LKL_PF
+            if (!pf->start)
+                pf_mutex_start(pf, m, lkl_pf_now_ns());
+#endif
             host_wb_sleep(b, m);
+        }
     }
     host_wb_leave(b, r);
-    if (unwind && host_is_dead() && H_LOAD(&m->state) != 0)
+    if (unwind && host_is_dead() && H_LOAD(&m->state) != 0) {
+#if defined(LKL_PF) && LKL_PF
+        pf_mutex_end(pf, m, 1);
+#endif
         host_dead_unwind();
+    }
 }
 
 void
@@ -109,6 +176,9 @@ host_op_mutex_lock(struct lkl_mutex *m)
     }
     if (!h_cas32(&m->state, &c, 1)) {
         struct host_rec *r;
+#if defined(LKL_PF) && LKL_PF
+        struct pf_mutex_wait pf = { 0 };
+#endif
 
 #ifdef LKL_SMP
         r = m->nounwind ? NULL : host_rec_self();
@@ -121,9 +191,12 @@ host_op_mutex_lock(struct lkl_mutex *m)
             u32 one = 1;
 
             if (c == 2 || h_cas32(&m->state, &one, 2) || one == 2)
-                mutex_wait2(m, r);
+                mutex_wait2(m, r PF_MUTEX_ARG);
             c = 0;
         } while (!h_cas32(&m->state, &c, 2));
+#if defined(LKL_PF) && LKL_PF
+        pf_mutex_end(&pf, m, 0);
+#endif
     }
     if (m->recursive) {
         H_STORE(&m->owner, self);

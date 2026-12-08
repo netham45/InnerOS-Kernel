@@ -138,7 +138,15 @@ struct wl_pres {
     u32 hint;                       /* id allocation cursor */
     u32 id_registry, id_compositor, id_shm, id_wm_base, id_seat, id_output, id_surface, id_xdg, id_toplevel, id_pointer, id_keyboard;
     u32 id_zc_mgr;                  /* ps5_zc_scanout global (zero-copy presentation; 0 = none) */
-    struct wl_zc_slot { u64 handle; u32 id, seq, tries; u64 deadline, retry_at; struct vgpu_rect dmg; } zc[GPU_ZC_CACHE];   /* one per live image: handle 0 = free; id 0 = object gone (transient refusal, retried); seq = the present not yet answered */
+    struct wl_zc_slot {
+        u64 handle;
+        u32 id, seq, tries;
+        u64 deadline, retry_at;
+        struct vgpu_rect dmg;
+#if LKL_PF
+        u64 pf_frame;
+#endif
+    } zc[GPU_ZC_CACHE];             /* handle 0 = free; id 0 = retrying import; seq = unanswered present */
     u32 id_vptr_mgr, id_vptr;       /* zwlr_virtual_pointer_manager_v1 / the virtual pointer made from it (LKL_TARGET_GUEST_POINTER only; 0 = none) */
     u32 gcur_x, gcur_y;             /* the pointer position last sent to the compositor (the guest's cursor-plane position + the image's hotspot), resent to a new virtual pointer */
     int gcur_known;
@@ -1535,12 +1543,14 @@ wlp_present(struct gpu_scanout *sc, u32 idx, const struct vgpu_rect *dmg)
     tx_end(t);
     tx_begin(t, w->id_surface, WLS_COMMIT);
     tx_end(t);
+    GPU_PF_VAR(pf_t, gpu_pf_stamp());
     e = wl_flush(g, w, t);
     dev_free(t);
     if (e != 0) {
         wl_down(g, w);                              /* the frame is lost with the connection (held flushes completed there) */
         return e;
     }
+    GPU_PF_SPAN(GPU_FRAME_WL, pf_t, sc->pf_frame, w->id_surface, cb);
     w->frame_id = cb;
     w->frame_deadline = gpu_now_ms() + WL_FRAME_TIMEOUT_MS;
     WL_TRACE("gpu-wl: present idx=%u cb=%u damage=%ux%u t=%llu\n", (unsigned)idx, (unsigned)cb, (unsigned)dmg->w, (unsigned)dmg->h, (unsigned long long)gpu_now_ms());
@@ -1616,10 +1626,13 @@ wl_zc_send_present(struct gpu_dev *g, struct wl_pres *w, struct wl_zc_slot *z)
     tx_end(t);
     tx_begin(t, w->id_surface, WLS_COMMIT);
     tx_end(t);
+    GPU_PF_VAR(pf_t, gpu_pf_stamp());
     e = wl_flush(g, w, t);
     dev_free(t);
     if (e != 0)
         wl_down(g, w);
+    GPU_PF_DO(if (e == 0)
+        GPU_PF_SPAN(GPU_FRAME_IMAGE, pf_t, z->pf_frame, z->handle, z->seq));
     return e;
 }
 
@@ -1657,6 +1670,7 @@ wlp_img_ready(struct gpu_scanout *sc, u64 handle, u32 seq, const struct vgpu_rec
     if (z->seq != 0)
         return GB_EAGAIN;                           /* one frame in flight PER IMAGE: this image's last present is not answered yet */
     z->seq = seq;
+    GPU_PF_DO(z->pf_frame = sc->pf_frame);
     z->dmg = *dmg;
     z->tries = 0;
     z->deadline = gpu_now_ms() + WL_ZC_TIMEOUT_MS;
@@ -1716,6 +1730,7 @@ wl_zc_tick(struct gpu_dev *g, struct wl_pres *w, u64 now)
             lkl_printf("ps5: gpu scanout: the compositor did not complete frame %u within %u ms: scanout image lost\n", z->seq, (unsigned)WL_ZC_TIMEOUT_MS);
             GPU_IO_ERR(g);
             GPIPE_NOTE(GPN_ZC_TIMEOUT);
+            GPU_PF_POINT(GPU_FRAME_STAGE, z->pf_frame, GPF_FRAME_TIMEOUT, z->seq);
             z->seq = 0;
             gpu_sc_img_lost(g, h);
             continue;
@@ -1843,6 +1858,8 @@ wlp_tick(struct gpu_scanout *sc, u64 now)
     wl_zc_tick(g, w, now);
     if (w->frame_id != 0 && now >= w->frame_deadline) {
         WL_TRACE("gpu-wl: frame TIMEOUT cb=%u t=%llu\n", (unsigned)w->frame_id, (unsigned long long)now);
+        GPU_PF_POINT(GPU_FRAME_STAGE, sc->pf_frame, GPF_FRAME_TIMEOUT, w->frame_id);
+        GPU_PF_DO(sc->pf_frame = 0);                 /* synthetic retirement, not a callback */
         w->frame_id = 0;                            /* the callback id stays reserved until the compositor's delete_id; a late done is ignored */
         GPIPE_NOTE(GPN_FRAME_TIMEOUT);
         gpu_sc_frame_done(g);
