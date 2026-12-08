@@ -393,6 +393,7 @@ extern int lkl_target_prof_start(void);       /* LKL_TARGET_PROF_SAMPLER: core/t
 extern int lkl_target_prof_stop(void);
 #if LKL_TARGET_PF
 extern int lkl_pf_start(void);
+extern int lkl_pf_quiesce(void);
 extern int lkl_pf_stop(void);
 #endif
 
@@ -1764,6 +1765,14 @@ int lkl_core_halt(void *td, lkl_u32 timeout_ms)
         lkl_core_set_dead(LKL_HOST_DEAD_INTERNAL);
         return LKL_EBUSY;              /* a fast attempt owns Linux data */
     }
+#if LKL_TARGET_PF
+    /* Stop PF's native threads before Linux quiesces; retain their host-heap
+     * banks until teardown has drained all producers. */
+    if (lkl_pf_quiesce() != 0) {
+        lkl_core_set_dead(LKL_HOST_DEAD_INTERNAL);
+        return LKL_EBUSY;
+    }
+#endif
 #if LKL_CORE_TEST
     lkl_irq_lease_check_enable(0);      /* teardown legitimately runs Linux-adjacent code without the lease; the counters keep their values */
     lkl_sched_stale_check_enable(0);

@@ -1130,7 +1130,7 @@ pf_printer(void *unused)
 }
 
 int
-lkl_pf_stop(void)
+lkl_pf_quiesce(void)
 {
     if (!pf.allocation)
         return 0;
@@ -1148,6 +1148,16 @@ lkl_pf_stop(void)
             return LKL_EBUSY;
         pf.printer = 0;
     }
+    return 0;
+}
+
+int
+lkl_pf_stop(void)
+{
+    if (!pf.allocation)
+        return 0;
+    if (lkl_pf_quiesce() != 0)
+        return LKL_EBUSY;
     /* DEAD can unwind before the coordinator's seal. Free only after the
      * join and after all producer reservations in both banks retire. */
     for (unsigned i = 0; i < PF_BANKS; ++i) {
