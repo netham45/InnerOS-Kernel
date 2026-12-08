@@ -2,6 +2,7 @@ name: InnerOS core
 
 on:
   push:
+    branches: ['ci/release-v0.1.72-high-donor-kernel']
     tags: ['v*']
   workflow_dispatch:
 
@@ -101,12 +102,12 @@ jobs:
           path: ${{ runner.temp }}/core-release/
           if-no-files-found: error
       - name: Materialize the pinned image archive
-        if: steps.image-cache.outputs.hit != 'true'
+        if: steps.image-cache.outputs.hit != 'true' && !startsWith(github.ref, 'refs/heads/ci/')
         run: |
           image=$(jq -r .image ps5/env/env.lock.json)
           podman save --format oci-archive --output "$IMAGE_ARCHIVE" "$image"
       - name: Save the validated build image
-        if: steps.image-cache.outputs.hit != 'true'
+        if: steps.image-cache.outputs.hit != 'true' && !startsWith(github.ref, 'refs/heads/ci/')
         uses: ./.github/actions/build-cache
         with:
           mode: save
@@ -114,7 +115,7 @@ jobs:
           key: ${{ env.IMAGE_KEY }}
           cap: 650000000
       - name: Save the validated LKL entry
-        if: steps.kernel-cache.outputs.hit != 'true'
+        if: steps.kernel-cache.outputs.hit != 'true' && !startsWith(github.ref, 'refs/heads/ci/')
         uses: ./.github/actions/build-cache
         with:
           mode: save
@@ -122,7 +123,7 @@ jobs:
           key: kernel-lkl-v2-ubuntu24-${{ steps.kernel.outputs.key }}
           cap: 450000000
       - name: Save the PS5 compiler seed
-        if: steps.kernel-cache.outputs.hit != 'true'
+        if: steps.kernel-cache.outputs.hit != 'true' && !startsWith(github.ref, 'refs/heads/ci/')
         uses: ./.github/actions/build-cache
         with:
           mode: save
