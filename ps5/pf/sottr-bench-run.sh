@@ -317,6 +317,7 @@ JS
             cp -- "$score" "$artifacts/score.txt"
             local frametimes=${score%/*}/SOTTR_INNEROS_frametimes_${score##*SOTTR_INNEROS_}
             if [[ -s "$frametimes" ]]; then cp -- "$frametimes" "$artifacts/frametimes.txt"; fi
+            shot results || log 'Results screenshot unavailable; see spectacle.log'
             log "SCORE_FILE $score"
             printf 'FPS=%s\n' "$fps"
             capture_stop || log 'Capture stopped with an error; retaining existing evidence'
