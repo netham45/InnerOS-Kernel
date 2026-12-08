@@ -42,18 +42,43 @@ enum {
 };
 #undef PF_KIND
 
-static inline void
-pf_sem_event(u32 kind, u64 now, uintptr_t sem_id, u64 detail)
-{
-    if (lkl_pf_on(now))
-        lkl_pf_rec(kind, lkl_pf_btid(), now, now, sem_id, detail, 0);
-}
+int host_wb_sleep_sem_sig(struct host_wb *b, const void *chan);
+#else
+#define host_wb_sleep_sem_sig host_wb_sleep_sig
 #endif
 
 struct lkl_sem {
     u64 state;
     struct host_rec *qhead, *qtail;     /* FIFO of waiters, under the wait bucket of the sem */
+#if defined(LKL_PF) && LKL_PF
+    unsigned long long *pf_post_ns;      /* guest scheduler semaphore */
+    int pf_token;                        /* native token queue, not a task semaphore */
+#endif
 };
+
+#if defined(LKL_PF) && LKL_PF
+void
+host_op_pf_sem_bind(struct lkl_sem *s, unsigned long long *post_ns)
+{
+    /* The creating guest sets the role before publishing the semaphore. */
+    s->pf_post_ns = post_ns;
+    s->pf_token = post_ns == NULL;
+}
+
+static inline void
+pf_sem_post(const struct lkl_sem *s)
+{
+    unsigned long long *cell = s->pf_post_ns;
+    unsigned long long old;
+
+    /* Write before the unit can be consumed, but do not rearm a completed
+     * wait if another notification races it.
+     */
+    if (cell && (old = H_LOAD(cell)) != 0)
+        (void)__atomic_compare_exchange_n(cell, &old, lkl_pf_now_ns(), 0,
+                                          __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
+#endif
 
 #define SEM_COUNT_MASK 0xffffffffull
 #define SEM_WAITER     (1ull << 32)
@@ -70,6 +95,10 @@ host_op_sem_alloc(int count)
         return NULL;
     s->state = (u64)(unsigned int)count;
     s->qhead = s->qtail = NULL;
+#if defined(LKL_PF) && LKL_PF
+    s->pf_post_ns = NULL;
+    s->pf_token = 0;
+#endif
     return s;
 }
 
@@ -121,10 +150,10 @@ sem_dispatch(struct lkl_sem *s)
         sem_dequeue(s, h);
         H_STORE(&h->granted, 1);
 #if defined(LKL_PF) && LKL_PF
-        {
+        if (s->pf_token) {
             u64 now = lkl_pf_now_ns();
 
-            if (lkl_pf_on(now))
+            if (lkl_pf_on(now) && lkl_pf_target_td(H_LOAD(&h->td)))
                 lkl_pf_rec(PF_SEM_GRANT, H_LOAD(&h->tid), now, now,
                            (uintptr_t)s, lkl_pf_btid(), 0);
         }
@@ -160,15 +189,10 @@ host_op_sem_up(struct lkl_sem *s)
         if (__builtin_expect((state & SEM_COUNT_MASK) == SEM_COUNT_MASK, 0))
             lkl_host_dead(LKL_HOST_DEAD_INTERNAL);
 #if defined(LKL_PF) && LKL_PF
-        u64 pf_t = lkl_pf_now_ns();
-        uintptr_t sem_id = (uintptr_t)s;
+        pf_sem_post(s);
 #endif
-        if (h_cas64(&s->state, &state, state + 1)) {
-#if defined(LKL_PF) && LKL_PF
-            pf_sem_event(PF_SEM_POST, pf_t, sem_id, 0);
-#endif
+        if (h_cas64(&s->state, &state, state + 1))
             return;
-        }
     }
     {
         const lkl_u64 t0 = LKL_TARGET_PROF_SEMUP ? lkl_ft_tsc() : 0;
@@ -176,7 +200,7 @@ host_op_sem_up(struct lkl_sem *s)
         b = host_wb_for(s);
         host_wb_lock(b);
 #if defined(LKL_PF) && LKL_PF
-        pf_sem_event(PF_SEM_POST, lkl_pf_now_ns(), (uintptr_t)s, 1);
+        pf_sem_post(s);
 #endif
         old = H_ADD(&s->state, 1);
         if (__builtin_expect((old & SEM_COUNT_MASK) == SEM_COUNT_MASK, 0))
@@ -215,12 +239,8 @@ host_op_sem_down(struct lkl_sem *s)
     unsigned site = ~0u;
 
     lkl_prof(LKL_PROF_DOWN_BEGIN, (u64)(unsigned long)s, state);
-    if (sem_try_fast(s, &state)) {
-#if defined(LKL_PF) && LKL_PF
-        pf_sem_event(PF_SEM_RETURN, lkl_pf_now_ns(), (uintptr_t)s, 0);
-#endif
+    if (sem_try_fast(s, &state))
         return;
-    }
     b = host_wb_for(s);
     r = host_rec_self();
     host_wb_enter(b, r, s);             /* L held; r->waiting = s (the DEAD walker's key) */
@@ -229,16 +249,10 @@ host_op_sem_down(struct lkl_sem *s)
     if (sem_try_fast(s, &state)) {
         r->wchan = NULL;
         host_wb_leave(b, r);
-#if defined(LKL_PF) && LKL_PF
-        pf_sem_event(PF_SEM_RETURN, lkl_pf_now_ns(), (uintptr_t)s, 1);
-#endif
         return;
     }
     H_STORE(&r->granted, 0);
     sem_enqueue(s, r);
-#if defined(LKL_PF) && LKL_PF
-    pf_sem_event(PF_SEM_WAIT, lkl_pf_now_ns(), (uintptr_t)s, 0);
-#endif
     H_ADD(&s->state, SEM_WAITER);
     sem_dispatch(s);                    /* a unit may have been added before we registered; we may be the head */
     if (LKL_TARGET_PROF_MW && !H_LOAD(&r->granted)) {
@@ -262,7 +276,7 @@ host_op_sem_down(struct lkl_sem *s)
             host_dead_unwind();
         }
         lkl_prof(LKL_PROF_DOWN_SLEEP, (u64)(unsigned long)s, 0);
-        sig = host_wb_sleep_sig(b, &r->granted);
+        sig = host_wb_sleep_sem_sig(b, &r->granted);
         lkl_prof(LKL_PROF_DOWN_WOKE, (u64)(unsigned long)s, 0);
         if (site != ~0u && sig && H_LOAD(&r->granted))         /* a signal ended the sleep and the unit had already been handed over: the grant's wakeup did not reach us */
             lkl_mw_missed_sig(site, host_op_time() - t0);
@@ -273,9 +287,6 @@ host_op_sem_down(struct lkl_sem *s)
     r->wchan = NULL;
     host_wb_leave(b, r);
     lkl_prof(LKL_PROF_DOWN_END, (u64)(unsigned long)s, 0);
-#if defined(LKL_PF) && LKL_PF
-    pf_sem_event(PF_SEM_RETURN, lkl_pf_now_ns(), (uintptr_t)s, 2);
-#endif
 }
 
 #ifdef LKL_SMP
@@ -288,21 +299,14 @@ host_op_sem_down_carrier(struct lkl_sem *s, enum lkl_carrier_wait mode)
     struct host_wb *b;
     int granted;
 
-    if (sem_try_fast(s, &state)) {
-#if defined(LKL_PF) && LKL_PF
-        pf_sem_event(PF_SEM_RETURN, lkl_pf_now_ns(), (uintptr_t)s, 3);
-#endif
+    if (sem_try_fast(s, &state))
         return 1;
-    }
     b = host_wb_for(s);
     r = host_rec_self();
     host_wb_enter(b, r, s);
     r->wchan = &r->granted;
     H_STORE(&r->granted, 0);
     sem_enqueue(s, r);
-#if defined(LKL_PF) && LKL_PF
-    pf_sem_event(PF_SEM_WAIT, lkl_pf_now_ns(), (uintptr_t)s, 1);
-#endif
     H_ADD(&s->state, SEM_WAITER);
     sem_dispatch(s);
     if (mode == LKL_CARRIER_SLICE) {
@@ -322,9 +326,6 @@ host_op_sem_down_carrier(struct lkl_sem *s, enum lkl_carrier_wait mode)
     }
     r->wchan = NULL;
     host_wb_leave(b, r);
-#if defined(LKL_PF) && LKL_PF
-    pf_sem_event(PF_SEM_RETURN, lkl_pf_now_ns(), (uintptr_t)s, granted ? 4 : 5);
-#endif
     return granted;
 }
 

@@ -570,7 +570,7 @@ restart:
 			{
 				u64 end = lkl_pf_tsc_ns(acct_t1);
 
-				if (lkl_pf_on(end)) {
+				if (lkl_pf_on(end) && lkl_pf_target()) {
 					u64 start = lkl_pf_tsc_ns(acct_t0);
 					u32 btid = lkl_pf_btid();
 

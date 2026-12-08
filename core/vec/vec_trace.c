@@ -11,14 +11,19 @@ enum {
 };
 
 void
-vec_pf_trace_syscall(u32 tid, u64 enter, u64 end, u64 nr, u64 result, u32 flags)
+vec_pf_trace_syscall(u32 tid, u64 enter, u64 end, u32 nr, u64 result,
+                     u32 flags, u32 pre, u32 post)
 {
-    if (!enter || end < enter || lkl_pf_window(enter) != lkl_pf_window(end)) {
+    if (!enter || end < enter) {
         enter = end;
         flags |= 0x20;                  /* completion of a call whose entry was not sampled */
     }
-    lkl_pf_rec(SYS_CALL, tid, enter, end, nr,
-               flags & LKL_TRACE_FLAG_NORETURN ? 0 : result, flags);
+    if (post != ~0u)
+        flags |= 0x80;
+    if (pre == 0xfffffffeu || post == 0xfffffffeu)
+        flags |= 1u << 13;
+    lkl_pf_rec(SYS_CALL, tid, enter, end, (u64)flags << 32 | nr,
+               flags & LKL_TRACE_FLAG_NORETURN ? 0 : result, (u64)post << 32 | pre);
 }
 #endif
 

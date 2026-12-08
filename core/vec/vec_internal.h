@@ -49,7 +49,7 @@ enum {
 #undef PF_KIND
 };
 
-static inline void vec_pf_entry(struct lkl_ktask *kt, const void *tf, uint32_t kind)
+static inline void vec_pf_entry(struct lkl_ktask *kt, const void *tf, uint32_t kind, int syscall)
 {
     uint64_t t = lkl_pf_now_ns();
     u64 rip, rsp;
@@ -66,6 +66,9 @@ static inline void vec_pf_entry(struct lkl_ktask *kt, const void *tf, uint32_t k
     __atomic_store_n(&kt->pf_entry_rip, rip, __ATOMIC_RELAXED);
     __atomic_store_n(&kt->pf_entry_rsp, rsp, __ATOMIC_RELAXED);
     __atomic_store_n(&kt->pf_entry_stamp, t, __ATOMIC_RELEASE);
+    /* Filter the emitted events, not the baseline used by all-thread PC sampling. */
+    if ((syscall && (++kt->pf_syscall_count & 7u)) || !lkl_pf_target_for(kt))
+        return;
     lkl_pf_rec(kind, (u32)kt->linux_tid, t, t, rip, rsp,
                (u64)kt->native.tid << 32 | (u32)kt->linux_tgid);
 }
@@ -175,7 +178,15 @@ struct vec_call {
     struct lkl_vec_segemu segemu;   /* VC_SEGEMU */
     long action;                    /* result of the ext_user call */
     u64 t0;                         /* LKL_BOOT_F_PERF: TSC at lkl_dispatch entry (VC_SYSCALL only; other kinds stamp in vec_handle) */
+#if defined(LKL_PF) && LKL_PF
+    struct lkl_pf_fault *pf_fault;   /* VC_PFAULT only; NULL when not sampled */
+#endif
 };
+#if defined(LKL_PF) && LKL_PF
+void vec_pf_fault_begin(struct vec_call *c, struct lkl_pf_fault *pf,
+                        const struct lkl_ktask *kt) VEC_HIDDEN;
+void vec_pf_fault_end(struct vec_call *c, long action) VEC_HIDDEN;
+#endif
 /* Run the call on the task's LKL stack inside an entry frame, then apply the action and write the regs
  * back to td's trapframe.  Returns 0 = resume user mode, 1 = the thread left (exit1/hook took it; in the
  * kernel this never returns, the host test returns). */

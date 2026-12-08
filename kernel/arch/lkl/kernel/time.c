@@ -15,12 +15,76 @@
 #include <asm/vdso.h>
 #include <asm/cpu.h>
 #if defined(LKL_PF) && LKL_PF
+#include <linux/bitmap.h>
+#include <linux/threads.h>
 #include <linux/sched.h>
 #include <asm/lkl_pf.h>
 
 u32 lkl_pf_gtid(void)
 {
 	return current->pid;
+}
+
+/* Cache the leader's classification at fork/rename, indexed by global
+ * TGID. Native entry code can read it without a lease or task reference. */
+static DECLARE_BITMAP(pf_target_groups, PID_MAX_LIMIT);
+
+static bool pf_target_comm(const char *comm)
+{
+	const char *name = PF_TARGET_COMMS;
+
+	while (*name) {
+		const char *p = name, *c = comm;
+
+		while (*p && *p != ',' && *p == *c) {
+			p++;
+			c++;
+		}
+		if (p != name && !*c && (!*p || *p == ','))
+			return true;
+		while (*p && *p != ',')
+			p++;
+		name = p + (*p != 0);
+	}
+	return false;
+}
+
+void lkl_pf_target_comm_changed(struct task_struct *task)
+{
+	u32 tgid = task->tgid;
+	bool target;
+
+	if (task->group_leader != task || !tgid || tgid >= PID_MAX_LIMIT)
+		return;
+	target = pf_target_comm(task->comm);
+	if (target)
+		set_bit(tgid, pf_target_groups);
+	else
+		clear_bit(tgid, pf_target_groups);
+	WRITE_ONCE(task->thread.pf_target, target);
+}
+
+int lkl_pf_group_target(u32 tgid);
+int lkl_pf_group_target(u32 tgid)
+{
+	return tgid && tgid < PID_MAX_LIMIT && test_bit(tgid, pf_target_groups);
+}
+
+int lkl_pf_target_task(struct task_struct *task)
+{
+	bool target;
+
+	if (!task)
+		return 0;
+	target = lkl_pf_group_target(READ_ONCE(task->tgid));
+	if (READ_ONCE(task->thread.pf_target) != target)
+		WRITE_ONCE(task->thread.pf_target, target);
+	return target;
+}
+
+int lkl_pf_target(void)
+{
+	return lkl_pf_target_task(current);
 }
 
 enum {
@@ -64,8 +128,7 @@ static void pf_note_current(u32 tid, u64 t0, u64 t1)
 
 	if (!task || task->pid != tid)
 		return;
-	if (!t0 || t0 - w * PF_PERIOD_NS >= PF_WINDOW_NS ||
-	    (t1 > t0 && lkl_pf_window(t1) != w && lkl_pf_on(t1))) {
+	if (!t0 || (t1 > t0 && lkl_pf_window(t1) != w && lkl_pf_on(t1))) {
 		stamp = t1;
 		w = lkl_pf_window(t1);
 	}

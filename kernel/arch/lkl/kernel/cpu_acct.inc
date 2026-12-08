@@ -18,7 +18,7 @@ static void pf_token_kthread_slice(struct task_struct *task, int cpu,
 	u64 end = lkl_pf_tsc_ns(to), start, group;
 	struct work_struct *work = NULL;
 
-	if (!lkl_pf_on(end))
+	if (!lkl_pf_on(end) || !lkl_pf_target_task(task))
 		return;
 	start = lkl_pf_tsc_ns(from);
 	if (!start || start > end)

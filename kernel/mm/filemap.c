@@ -3325,7 +3325,7 @@ enum {
 #define LKL_PF_FILE_IO(expr, stage) ({					\
 	u64 __pf_t = lkl_pf_now_ns();					\
 	u64 __pf_addr = 0, __pf_target = 0, __pf_key = 0;			\
-	if (lkl_pf_on(__pf_t)) {						\
+	if (lkl_pf_on(__pf_t) && lkl_pf_target()) {			\
 		__pf_addr = vmf->address;				\
 		__pf_target = vmf->pgoff;				\
 		__pf_key = ((u64)inode->i_sb->s_dev << 32) | (stage);	\

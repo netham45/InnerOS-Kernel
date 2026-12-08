@@ -45,7 +45,8 @@ pf_host_wait_span(u32 kind, u64 start, const void *obj, u32 result, u64 detail)
     if (!start)
         return;
     now = lkl_pf_now_ns();
-    if (!now || (!lkl_pf_on(start) && !lkl_pf_on(now)))
+    if (!now || (!lkl_pf_on(start) && !lkl_pf_on(now)) ||
+        !lkl_pf_current_target())
         return;
     gtid = lkl_pf_host_gtid();
     if (gtid)
@@ -66,13 +67,47 @@ pf_bsd_lock(void *lockword, const char *site)
     pf_host_wait_span(PF_HOST_BSD_MUTEX, start, lockword, 0, owner);
 }
 
+/* Stack-owned registrations, protected by the existing BSD sleep bucket.
+ * A non-target producer is still relevant if it wakes a target waiter.
+ */
+struct pf_wb_wait {
+    const void *chan;
+    struct pf_wb_wait *next, **prev;
+};
+
 static inline void
-pf_wait_wake(const void *chan, unsigned mode)
+pf_wb_wait_link(struct pf_wb_wait *w, struct pf_wb_wait **head, const void *chan)
 {
-    u64 now = lkl_pf_now_ns();
+    w->chan = chan;
+    w->next = *head;
+    w->prev = head;
+    if (w->next)
+        w->next->prev = &w->next;
+    *head = w;
+}
+
+static inline void
+pf_wb_wait_unlink(struct pf_wb_wait *w)
+{
+    *w->prev = w->next;
+    if (w->next)
+        w->next->prev = w->prev;
+}
+
+static inline void
+pf_wait_wake(const struct pf_wb_wait *waiters, const void *chan, unsigned mode)
+{
+    u64 now;
     u32 gtid, btid;
 
+    if (!waiters)
+        return;
+    now = lkl_pf_now_ns();
     if (!lkl_pf_on(now))
+        return;
+    while (waiters && waiters->chan != chan)
+        waiters = waiters->next;
+    if (!waiters)
         return;
     gtid = lkl_pf_host_gtid();
     btid = lkl_pf_btid();
@@ -83,17 +118,24 @@ pf_wait_wake(const void *chan, unsigned mode)
 #define PF_WORD_DECLARE u64 pf_word_start = 0
 #define PF_WORD_START(t) do { if (!pf_word_start) pf_word_start = (t); } while (0)
 #define PF_WORD_END(result) pf_host_wait_span(PF_HOST_WORD_WAIT, pf_word_start, word, (result), val)
+#define WB_PF_DECL , int profile
+#define WB_PF_ARG(track) , (track)
 #else
 #define pf_bsd_lock(lockword, site) HK(mtx_lock_flags_)((lockword), 0, (site), 0)
 #define PF_WORD_DECLARE
 #define PF_WORD_START(t) do {} while (0)
 #define PF_WORD_END(result) do {} while (0)
+#define WB_PF_DECL
+#define WB_PF_ARG(track)
 #endif
 
 #define NBUCKET 256u
 
 struct host_wb {
     char *mtx;                  /* struct mtx storage (sizeof_mtx bytes) */
+#if defined(LKL_PF) && LKL_PF
+    struct pf_wb_wait *pf_waiters;
+#endif
 };
 
 static struct host_wb wb_tab[NBUCKET];
@@ -195,22 +237,30 @@ host_wb_leave(struct host_wb *b, struct host_rec *r)
 #define WB_EXPIRED   1
 #define WB_SIGNALLED 2
 static int
-wb_sleep(struct host_wb *b, const void *chan, long long sbt)
+wb_sleep(struct host_wb *b, const void *chan, long long sbt WB_PF_DECL)
 {
     int err;
 #if defined(LKL_PF) && LKL_PF
-    u64 pf_start;
+    struct pf_wb_wait pf_wait;
+    int target = profile && lkl_pf_current_target();
+    u64 pf_start = 0;
 #endif
 
     H_ADD(&wb_nwaiters, 1);
     /* lock_object is the first member of struct mtx on 11.4 and 14.4. */
 #if defined(LKL_PF) && LKL_PF
-    pf_start = lkl_pf_now_ns();
+    if (target) {
+        pf_wb_wait_link(&pf_wait, &b->pf_waiters, chan);
+        pf_start = lkl_pf_now_ns();
+    }
 #endif
     err = HK(_sleep)(chan, b->mtx, lkl_vec_sleep_priority(), "lklwait", sbt, 0, 0);
     H_SUB(&wb_nwaiters, 1);
 #if defined(LKL_PF) && LKL_PF
-    pf_host_wait_span(PF_HOST_SLEEP, pf_start, chan, (u32)err, (uintptr_t)b->mtx);
+    if (target) {
+        pf_wb_wait_unlink(&pf_wait);
+        pf_host_wait_span(PF_HOST_SLEEP, pf_start, chan, (u32)err, (uintptr_t)b->mtx);
+    }
 #endif
     if (err == 35)                      /* EWOULDBLOCK == EAGAIN on 11.4 and 14.4: the timeout expired */
         return WB_EXPIRED;
@@ -226,27 +276,37 @@ wb_sleep(struct host_wb *b, const void *chan, long long sbt)
 void
 host_wb_sleep(struct host_wb *b, const void *chan)
 {
-    (void)wb_sleep(b, chan, 0);
+    (void)wb_sleep(b, chan, 0 WB_PF_ARG(1));
 }
 
 void
 host_wb_sleep_chan(struct host_wb *b, const void *chan)
 {
-    (void)wb_sleep(b, chan, 0);
+    (void)wb_sleep(b, chan, 0 WB_PF_ARG(0));
 }
 
 /* host_wb_sleep_chan that tells whether a signal ended the sleep (missed-wake accounting of the untimed waits: host_sem.c, host_mutex.c). */
 int
 host_wb_sleep_sig(struct host_wb *b, const void *chan)
 {
-    return wb_sleep(b, chan, 0) == WB_SIGNALLED;
+    return wb_sleep(b, chan, 0 WB_PF_ARG(1)) == WB_SIGNALLED;
 }
+
+#if defined(LKL_PF) && LKL_PF
+/* Scheduler and token semaphore waits already have packed wait records. */
+int host_wb_sleep_sem_sig(struct host_wb *b, const void *chan);
+int
+host_wb_sleep_sem_sig(struct host_wb *b, const void *chan)
+{
+    return wb_sleep(b, chan, 0 WB_PF_ARG(0)) == WB_SIGNALLED;
+}
+#endif
 
 #ifdef LKL_SMP
 void
 host_wb_sleep_slice(struct host_wb *b, const void *chan)
 {
-    (void)wb_sleep(b, chan, (1LL << 32) / 20); /* 50 ms */
+    (void)wb_sleep(b, chan, (1LL << 32) / 20 WB_PF_ARG(0)); /* 50 ms */
 }
 #endif
 
@@ -267,8 +327,7 @@ host_wake_one(const void *chan)
 
     host_wb_lock(b);
 #if defined(LKL_PF) && LKL_PF
-    if (H_LOAD(&wb_nwaiters))
-        pf_wait_wake(chan, 0);
+    pf_wait_wake(b->pf_waiters, chan, 0);
 #endif
     HK(wakeup_one)(chan);
     host_wb_unlock(b);
@@ -285,8 +344,7 @@ host_wake_all(const void *chan)
 
     host_wb_lock(b);
 #if defined(LKL_PF) && LKL_PF
-    if (H_LOAD(&wb_nwaiters))
-        pf_wait_wake(chan, 1);
+    pf_wait_wake(b->pf_waiters, chan, 1);
 #endif
     HK(wakeup)(chan);
     host_wb_unlock(b);
@@ -511,7 +569,7 @@ wait_ne_timed(u32 *word, u32 val, u64 timeout_ns, int ignore_dead, struct lkl_mw
         if (sbt == 0)
             sbt = 1;
         PF_WORD_START(now);
-        how = wb_sleep(b, word, sbt);
+        how = wb_sleep(b, word, sbt WB_PF_ARG(1));
         host_wb_leave(b, r);                            /* the loop re-tests the word and the deadline */
     }
 }
@@ -541,8 +599,7 @@ wake_rec(struct host_rec *r, void *unused)
 
         host_wb_lock(b);
 #if defined(LKL_PF) && LKL_PF
-        if (H_LOAD(&wb_nwaiters))
-            pf_wait_wake(r->wchan != NULL ? r->wchan : chan, 2);
+        pf_wait_wake(b->pf_waiters, r->wchan != NULL ? r->wchan : chan, 2);
 #endif
         HK(wakeup)(r->wchan != NULL ? r->wchan : chan);
         host_wb_unlock(b);
@@ -580,6 +637,10 @@ wait_ms_intr(struct lkl_mw_w *w, lkl_u32 *word, lkl_u32 val, lkl_u32 timeout_ms)
         u64 now, left;
         long long sbt;
         int err;
+#if defined(LKL_PF) && LKL_PF
+        struct pf_wb_wait pf_wait;
+        int target;
+#endif
 
         host_wb_enter(b, r, word);
         if (H_LOAD(word) != val) {
@@ -606,10 +667,18 @@ wait_ms_intr(struct lkl_mw_w *w, lkl_u32 *word, lkl_u32 val, lkl_u32 timeout_ms)
             sbt = 1;
         H_ADD(&wb_nwaiters, 1);
         PF_WORD_START(now);
+#if defined(LKL_PF) && LKL_PF
+        target = lkl_pf_current_target();
+        if (target)
+            pf_wb_wait_link(&pf_wait, &b->pf_waiters, word);
+#endif
         err = HK(_sleep)(word, b->mtx, (int)host_kabi->k_PCATCH, "lklwait", sbt, 0, 0);
         H_SUB(&wb_nwaiters, 1);
 #if defined(LKL_PF) && LKL_PF
-        pf_host_wait_span(PF_HOST_SLEEP, now, word, (u32)err, (uintptr_t)b->mtx);
+        if (target) {
+            pf_wb_wait_unlink(&pf_wait);
+            pf_host_wait_span(PF_HOST_SLEEP, now, word, (u32)err, (uintptr_t)b->mtx);
+        }
 #endif
         host_wb_leave(b, r);
         if (err == 4 || err == -1) {    /* EINTR / ERESTART: a signal is pending for this thread */

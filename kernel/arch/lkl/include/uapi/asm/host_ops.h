@@ -470,6 +470,8 @@ struct lkl_host_operations {
 	__UINT64_TYPE__ (*pf_path)(__UINT64_TYPE__ t, const char *path);
 	unsigned int (*pf_btid)(void);
 	unsigned int (*pf_td_tid)(unsigned long td);
+	__UINT64_TYPE__ (*pf_window)(__UINT64_TYPE__ t);
+	void (*pf_sem_bind)(struct lkl_sem *, unsigned long long *post_ns);
 #endif
 };
 

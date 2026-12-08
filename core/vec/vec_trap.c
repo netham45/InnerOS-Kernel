@@ -10,12 +10,56 @@
  */
 #include "vec_internal.h"
 #if defined(LKL_PF) && LKL_PF
-#include "lkl_pf.h"
 enum {
 #define PF_KIND(name, value, fields) name = value,
 #include "lkl_pf_kinds_mem.h"
 #undef PF_KIND
 };
+
+void
+vec_pf_fault_begin(struct vec_call *c, struct lkl_pf_fault *pf, const struct lkl_ktask *kt)
+{
+    u64 t = lkl_pf_now_ns();
+
+    c->pf_fault = NULL;
+    if (!lkl_pf_on(t) || kt->linux_tid <= 0 || !lkl_pf_target_for(kt))
+        return;
+    *pf = (struct lkl_pf_fault) {
+        .start = t, .gtid = (u32)kt->linux_tid, .btid = kt->native.tid,
+    };
+    c->pf_fault = pf;
+}
+
+void
+vec_pf_fault_end(struct vec_call *c, long action)
+{
+    const struct lkl_pf_fault *pf = c->pf_fault;
+    const u64 limit = (1u << 19) - 1;
+    u64 words[3] = { 0, 0, 0 }, end, detail;
+
+    if (!pf)
+        return;
+    c->pf_fault = NULL;   /* a lifecycle disposition can fall through to register writeback */
+    end = lkl_pf_now_ns();
+    detail = c->error_code | ((u64)pf->vma_class << 32) |
+             (((u64)pf->vm_fault & 0x7fffffu) << 40) |
+             ((u64)pf->map_shortage << 63);
+    lkl_pf_rec(MEM_FAULT, pf->gtid, pf->start, end, c->address, detail,
+               ((u64)pf->btid << 32) | (u32)action);
+    for (unsigned int i = 0; i < LKL_PF_FAULT_STAGE_COUNT; i++) {
+        u64 ns = pf->ns[i], units = (ns >> 6) + ((ns & 63) >= 32);
+        unsigned int bit = i * 19, shift = bit & 63;
+
+        if (units > limit) {
+            words[2] |= 1ull << 63;
+            units = limit;
+        }
+        words[bit >> 6] |= units << shift;
+        if (shift > 64 - 19)
+            words[(bit >> 6) + 1] |= units >> (64 - shift);
+    }
+    lkl_pf_rec(MEM_FAULT_STAGES, pf->gtid, pf->start, end, words[0], words[1], words[2]);
+}
 #endif
 
 unsigned lkl_mm_shortage_backoff(void);        /* core/mm/mm_proj.c: nap outside the lease while the host is short of page-table pages */
@@ -27,8 +71,8 @@ lkl_sv_trap(void *td)
     struct vec_call c;
     void *tf = TD_FRAME(td);
 #if defined(LKL_PF) && LKL_PF
-    u64 t0, backoff;
-    u32 tid, btid;
+    struct lkl_pf_fault pf;
+    u64 backoff;
     unsigned naps;
 #endif
 
@@ -37,10 +81,8 @@ lkl_sv_trap(void *td)
         return 1;
     }
 #if defined(LKL_PF) && LKL_PF
-    t0 = lkl_pf_now_ns();
-    tid = lkl_pf_on(t0) ? (u32)kt->linux_tid : 0;
-    btid = tid ? kt->native.tid : 0;
-    vec_pf_entry(kt, tf, LKL_PF_CPU_PC_TRAP);
+    vec_pf_fault_begin(&c, &pf, kt);
+    vec_pf_entry(kt, tf, LKL_PF_CPU_PC_TRAP, 0);
 #endif
     VEC_STAT(page_faults);
     c.kind = VC_PFAULT;
@@ -51,19 +93,13 @@ lkl_sv_trap(void *td)
     c.error_code = (u32)TF64(tf, tf_err);
     c.action = 0;
 #if defined(LKL_PF) && LKL_PF
-    backoff = tid ? lkl_pf_now_ns() : 0;
+    backoff = c.pf_fault ? lkl_pf_now_ns() : 0;
     naps = lkl_mm_shortage_backoff();
-
-    if (tid && naps)
-        lkl_pf_rec(MEM_FAULT_BACKOFF, tid, backoff, lkl_pf_now_ns(),
-                   c.address, c.error_code, naps);
+    if (c.pf_fault && naps)
+        lkl_pf_fault_add(&pf, LKL_PF_FAULT_BACKOFF, backoff, lkl_pf_now_ns());
 #else
     (void)lkl_mm_shortage_backoff();            /* outside the lease: a host short of memory gets its page daemon scheduled instead of a refault storm */
 #endif
     (void)vec_handle(td, kt, &c);
-#if defined(LKL_PF) && LKL_PF
-    if (tid)
-        lkl_pf_rec(MEM_FAULT, tid, t0, lkl_pf_now_ns(), c.address, c.error_code, btid);
-#endif
     return 0;
 }

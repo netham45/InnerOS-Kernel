@@ -1353,7 +1353,7 @@ static int ep_poll_callback(wait_queue_entry_t *wait, unsigned mode, int sync, v
 	{
 		u64 now = lkl_pf_now_ns();
 
-		if (lkl_pf_on(now)) {
+		if (lkl_pf_on(now) && lkl_pf_target()) {
 			u32 tid = lkl_pf_gtid();
 			struct file *file = epi->ffd.file;
 
@@ -1915,7 +1915,7 @@ static int ep_send_events(struct eventpoll *ep,
 		{
 			u64 now = lkl_pf_now_ns();
 
-			if (lkl_pf_on(now)) {
+			if (lkl_pf_on(now) && lkl_pf_target()) {
 				u32 tid = lkl_pf_gtid();
 
 				lkl_pf_rec(SYS_FD_READY, tid, now, now, epi->ffd.fd, revents, 2);
@@ -1983,12 +1983,13 @@ static int ep_autoremove_wake_function(struct wait_queue_entry *wq_entry,
 	if (ret > 0) {
 		u64 now = lkl_pf_now_ns();
 
-		if (lkl_pf_on(now)) {
+		if (lkl_pf_on(now) && lkl_pf_target()) {
 			struct ep_pf_wait *pf = container_of(wq_entry, struct ep_pf_wait, entry);
 			struct task_struct *target = wq_entry->private;
 
-			lkl_pf_rec(SYS_EPOLL_WAKE, target->pid, now, now,
-				   (unsigned long)pf->ep, lkl_pf_gtid(), lkl_pf_btid());
+			if (lkl_pf_target_task(target))
+				lkl_pf_rec(SYS_EPOLL_WAKE, target->pid, now, now,
+					   (unsigned long)pf->ep, lkl_pf_gtid(), lkl_pf_btid());
 		}
 	}
 #endif

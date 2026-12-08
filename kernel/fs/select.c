@@ -55,7 +55,7 @@ static void pf_select_fds(unsigned int nfds, const unsigned long *in,
 	unsigned int word;
 	u32 tid;
 
-	if (!lkl_pf_on(now))
+	if (!lkl_pf_on(now) || !lkl_pf_target())
 		return;
 
 	tid = lkl_pf_gtid();
@@ -1041,7 +1041,7 @@ static void pf_poll_fds(const struct poll_list *list, bool ready)
 	u64 now = lkl_pf_now_ns();
 	u32 tid;
 
-	if (!lkl_pf_on(now))
+	if (!lkl_pf_on(now) || !lkl_pf_target())
 		return;
 
 	tid = lkl_pf_gtid();

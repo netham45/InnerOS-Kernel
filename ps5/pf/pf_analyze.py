@@ -3,6 +3,9 @@
 
 Run with Python 3.10+: python3 ps5/pf/pf_analyze.py RUN.log frametimes.txt
 Frontend kinds are read from the sibling InnerOS-Frontend checkout by default.
+The 125 ms shared-TSC windows are reported on the core MONOTONIC ns timeline;
+older logs can be read without game timing, but independently phased windows
+are not paired across layers.
 All interval arithmetic stays in integer ns until output. Missing observations
 are never interpreted as zero, and event spans are not presumed to be CPU time.
 """
@@ -13,7 +16,7 @@ import binascii
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 import csv
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 import json
 from math import ceil, inf, isfinite
@@ -32,6 +35,7 @@ U32 = (1 << 32) - 1
 U64 = (1 << 64) - 1
 LAYERS = ('core', 'gpud', 'comp')
 WINDOW_GEOMETRY_TOLERANCE_NS = NS_US
+TSC_HZ = 1_596_300_000
 PF_ENVELOPE = re.compile(r'(?:^|\s)(pfb?) (core|gpud|comp)(?:[ \t]+|$)')
 PFB_BODY = re.compile(r'w=(\d+) n=(\d+) ([A-Za-z0-9+/=]+)')
 PF_FIELD = re.compile(r'(?:^|\s)([a-z][a-z_0-9]*)=')
@@ -76,7 +80,7 @@ def number(value):
     return int(value, 16 if value.lower().startswith('0x') else 10)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Record:
     layer: str
     kind: str
@@ -104,18 +108,30 @@ class Window:
     clocks: list = field(default_factory=list)
     host_clocks: dict = field(default_factory=lambda: defaultdict(list))
     drops: dict = field(default_factory=lambda: defaultdict(Counter))
+    unanchored: bool = False
 
     @property
     def core_bounds(self):
         header = self.layer_headers.get('core')
         return (header['t0'], header['t1']) if header is not None else None
 
+    @property
+    def budget_end(self):
+        return min((h['retained_t1'] for h in self.layer_headers.values()), default=0)
+
     def quality(self):
         counts = Counter(r.layer for r in self.records)
         return {layer: dict(declared=h['recs'], received=counts[layer], dropped=h['dropped'],
                             mismatch=h['recs'] != counts[layer], t0=h['t0'], t1=h['t1'],
-                            skipped=h['skipped'], drops_by_kind=dict(self.drops[layer]))
+                            tsc0=h.get('tsc0'), tsc1=h.get('tsc1'),
+                            aligned_t0=h['aligned_t0'], aligned_t1=h['aligned_t1'],
+                            retained_t1=h['retained_t1'], skipped=h['skipped'],
+                            drops_by_kind=dict(self.drops[layer]))
                 for layer, h in sorted(self.layer_headers.items())}
+
+    @property
+    def packed_core(self):
+        return 'tsc0' in self.layer_headers.get('core', {})
 
 
 def unpack_varint(data, pos):
@@ -181,12 +197,31 @@ def thread_name(lo, hi, tail=b''):
         b'\0', 1)[0].decode(errors='replace')
 
 
+# Round-one captures predate the shared TSC grid. These IDs have been retired
+# or reassigned by the packed core record revision.
+CORE_LEGACY_KINDS = {
+    **dict(enumerate(('WAIT_OUT', 'WAIT_SYSCALL', 'WAIT_ARGS', 'WAIT_WAKE',
+                     'WAIT_HANDOFF', 'WAIT_SEM', 'WAIT_TOKEN', 'WAIT_CONTINUE',
+                     'FUTEX_CALL', 'FUTEX_FAST', 'SEM_POST', 'SEM_GRANT',
+                     'SEM_RETURN', 'FUTEX_KEY', 'SEM_WAIT', 'WAIT_BIND'), 0x200)),
+    **dict(enumerate(('SYS_ENTER', 'SYS_ARGS', 'SYS_CALL', 'SYS_USER', 'SYS_STAGE',
+                     'SYS_SECCOMP_SPAN', 'SYS_NATIVE', 'TOKEN_REQUEST', 'TOKEN_ENQUEUE',
+                     'TOKEN_GRANT', 'TOKEN_ACQUIRE', 'TOKEN_RELEASE', 'TOKEN_HANDOFF'), 0x300)),
+    **dict(enumerate(('MEM_FAULT', 'MEM_FAULT_GUEST', 'MEM_FAULT_TOKEN', 'MEM_FAULT_BIND',
+                     'MEM_FAULT_MMAP', 'MEM_FAULT_PROJ_LOCK', 'MEM_FAULT_MM',
+                     'MEM_FAULT_PROJECT', 'MEM_FAULT_BACKOFF', 'MEM_FAULT_INVALIDATE',
+                     'MEM_FAULT_PREFAULT', 'MEM_FAULT_TAIL'), 0x600)),
+}
+
+
 def read_run(path, kinds, numbers):
     windows = {}
     warnings = Counter()
     latest = {}
     packed = []
     path_parts = defaultdict(dict)
+    legacy_core = numbers['core'] | CORE_LEGACY_KINDS
+    legacy_names = set(CORE_LEGACY_KINDS.values())
     with path.open(encoding='utf-8', errors='replace') as src:
         for lineno, line in enumerate(src, 1):
             # One search finds the first envelope even in a prefixed log.
@@ -232,11 +267,17 @@ def read_run(path, kinds, numbers):
                     header['skipped'] = number(kv.get('skipped', '0'))
                     if not 0 <= header['base'] <= U64 or header['skipped'] < 0:
                         raise ValueError('invalid window base/skip count')
-                    win.drops[layer].update(drop_counts(kv.get('drop', '-'), numbers[layer]))
+                    if 'tsc0' in kv or 'tsc1' in kv:
+                        header.update({k: number(kv[k]) for k in ('tsc0', 'tsc1')})
+                        if not 0 <= header['tsc0'] < header['tsc1'] <= U64:
+                            raise ValueError('invalid TSC window bounds')
+                    schema = legacy_core if layer == 'core' and 'tsc0' not in header else numbers[layer]
+                    win.drops[layer].update(drop_counts(kv.get('drop', '-'), schema))
                     win.layer_headers[layer] = header
                     latest[layer] = wid
                 elif kind == 'drop':
-                    win.drops[layer].update(drop_counts(kv['drop'], numbers[layer]))
+                    schema = legacy_core if layer == 'core' and not win.packed_core else numbers[layer]
+                    win.drops[layer].update(drop_counts(kv['drop'], schema))
                 elif layer == 'core' and kind == 'thr':
                     guest, host, process = (number(kv[k]) for k in ('gtid', 'btid', 'tgid'))
                     if guest:
@@ -262,7 +303,8 @@ def read_run(path, kinds, numbers):
                 else:
                     if kind[0].isdigit():
                         val = number(kind)
-                        kind = numbers[layer].get(val, f'UNKNOWN_{val:#x}')
+                        schema = legacy_core if layer == 'core' and not win.packed_core else numbers[layer]
+                        kind = schema.get(val, f'UNKNOWN_{val:#x}')
                     t, d, tid, a, b, c = (number(kv[k]) for k in ('t', 'd', 'tid', 'a', 'b', 'c'))
                     if min(t, d, tid, a, b, c) < 0 or tid > U32 or max(a, b, c, t + d) > U64:
                         raise ValueError('record outside unsigned wire range')
@@ -283,19 +325,122 @@ def read_run(path, kinds, numbers):
             warnings[f'{layer} pfb without matching window header'] += 1
             continue
         try:
-            win.records.extend(decode_packed(layer, wid, n, payload, header['base'], numbers[layer]))
+            schema = legacy_core if layer == 'core' and not win.packed_core else numbers[layer]
+            win.records.extend(decode_packed(layer, wid, n, payload, header['base'], schema))
         except ValueError as exc:
             warnings[f'invalid {layer} pfb: {exc}'] += 1
     for win in windows.values():
         win.records.sort(key=lambda r: (r.t, r.end))
         for r in win.records:
-            if r.kind not in kinds[r.layer]:
+            if r.kind not in kinds[r.layer] and not (
+                    r.layer == 'core' and not win.packed_core and r.kind in legacy_names):
                 warnings[f'unknown {r.layer} kind {r.kind} (use matching source checkouts)'] += 1
             if r.layer == 'core' and r.kind == 'THR' and r.tid:
                 win.threads[r.tid] = dict(tgid=r.a & U32, btid=r.a >> 32, comm=thread_name(r.b, r.c))
     if not any(win.records for win in windows.values()):
         raise ValueError(f'{path}: no frame profiler records found')
     return windows, warnings
+
+
+def clock_transform(pairs, from_key, to_key, numerator, denominator):
+    """Interpolate synchronized anchors; extrapolate at the declared rate."""
+    by_source = {pair[from_key]: pair[to_key] for pair in pairs
+                 if pair[from_key] > 0 and pair[to_key] > 0}
+    anchors = []
+    for source, target in sorted(by_source.items()):
+        if not anchors or target > anchors[-1][1]:
+            anchors.append((source, target))
+    if not anchors:
+        return None
+    sources = [source for source, _ in anchors]
+
+    def convert(value):
+        i = bisect_right(sources, value)
+        a, b = anchors[max(0, i - 1)]
+        if i == 0 or i == len(anchors):
+            return b + ((value - a) * numerator) // denominator
+        c, d = anchors[i]
+        return b + ((value - a) * (d - b)) // (c - a)
+
+    return convert
+
+
+# Preserve IDs, counters and thread CPU clocks. Only explicitly absolute
+# frontend MONOTONIC payload fields follow the envelope timestamps.
+FRONTEND_NS_FIELDS = {
+    'GPUD_LOCK': ('c',), 'GPUD_VTEST_READ': ('b',), 'RADV_GPU_LATE': ('b', 'c'),
+    'RADV_KICK': ('b',), 'RADV_CALIBRATE': ('b',),
+}
+
+
+def normalize_record(record, convert):
+    start, end = convert(record.t), convert(record.end)
+    payload = {k: convert(getattr(record, k)) for k in FRONTEND_NS_FIELDS.get(record.kind, ())
+               if getattr(record, k) not in (0, U64)}
+    if record.kind == 'HCPU_TICKS':
+        # Preserve exact equality with individual HCPU_PACK/RUN timestamps.
+        for key in ('a', 'b', 'c'):
+            word = getattr(record, key)
+            lo, hi = word & U32, word >> 32
+            lo = convert(record.t + lo) - start if lo else 0
+            hi = convert(record.t + hi) - start if hi else 0
+            payload[key] = lo | (hi << 32)
+    return replace(record, t=start, end=end, **payload)
+
+
+def normalize_windows(windows, warnings):
+    """Normalize all event times to core MONOTONIC through the shared TSC."""
+    def rate(layer):
+        for window in windows:
+            header = window.layer_headers.get(layer, {})
+            if 'tsc0' in header:
+                return header['tsc1'] - header['tsc0'], header['t1'] - header['t0']
+        return TSC_HZ, NS_S
+
+    core_clocks = [c for window in windows for c in window.clocks]
+    cycles, ns = rate('core')
+    to_core = clock_transform(core_clocks, 'tsc', 'host_ns', ns, cycles)
+    transforms = {}
+    for layer in LAYERS[1:]:
+        clocks = [c for window in windows for c in window.host_clocks.get(layer, ())]
+        cycles, ns = rate(layer)
+        to_tsc = clock_transform(clocks, 'mono_ns', 'tsc', cycles, ns)
+        if to_core and to_tsc:
+            transforms[layer] = lambda t, lift=to_tsc: to_core(lift(t))
+    for window in windows:
+        headers = window.layer_headers
+        core = headers.get('core', {})
+        for layer, h in headers.items():
+            convert = transforms.get(layer)
+            if layer != 'core' and core and 'tsc0' in h and not convert:
+                warnings[f'{layer} missing shared TSC clock anchors'] += 1
+                window.unanchored = True
+            if layer != 'core' and 'tsc0' in h and (h['tsc0'], h['tsc1']) == (
+                    core.get('tsc0'), core.get('tsc1')):
+                bounds = core['t0'], core['t1']
+            else:
+                bounds = (convert(h['t0']), convert(h['t1'])) if convert else (h['t0'], h['t1'])
+            h['aligned_t0'], h['aligned_t1'] = bounds
+        window.records = [normalize_record(r, transforms[r.layer]) if r.layer in transforms else r
+                          for r in window.records]
+        window.records.sort(key=lambda r: (r.t, r.end))
+        frontier = {r.layer: r.t for r in window.records}
+        for layer, h in headers.items():
+            start, end = h['aligned_t0'], h['aligned_t1']
+            h['retained_t1'] = min(end, max(start, frontier.get(layer, start))) if h['dropped'] else end
+
+
+def geometry_mismatch(quality):
+    if len(quality) < 2:
+        return False
+    if any(layer['tsc0'] is not None for layer in quality.values()):
+        pairs = {(layer['tsc0'], layer['tsc1']) for layer in quality.values()}
+        return len(pairs) != 1
+    for key in ('aligned_t0', 'aligned_t1'):
+        values = [layer[key] for layer in quality.values()]
+        if max(values) - min(values) > WINDOW_GEOMETRY_TOLERANCE_NS:
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -733,6 +878,13 @@ class WindowIndex:
                                 if r.kind == 'SYS_ENTER' and r.b and r.tid)
         self.tid_by_host.update((r.c >> 32, r.tid) for r in win.records if
                                 r.kind in ('PC', 'PC_ENTRY', 'PC_TRAP') and r.c >> 32 and r.tid)
+        self.tid_by_host.update((r.a, r.tid) for r in win.records
+                                if r.kind == 'SYS_USER' and r.a and r.tid)
+        if win.packed_core:
+            self.tid_by_host.update((r.a >> 32, r.tid) for r in win.records
+                                    if r.kind == 'TOKEN_SPAN' and r.a >> 32 and r.tid)
+            self.tid_by_host.update((r.c >> 32, r.tid) for r in win.records
+                                    if r.kind == 'MEM_FAULT' and r.c >> 32 and r.tid)
         maps = {}
         paths = {}
         for r in win.records:
@@ -776,7 +928,12 @@ def sampled_frames(index):
     if bounds is None:
         return []
     lo, hi = bounds
-    callbacks = [r for r in index.kind['GPU_FRAME_STAGE'] if r.b == 7 and lo <= r.t < hi]
+    headers = index.win.layer_headers.values()
+    lo = max(lo, max(h['aligned_t0'] for h in headers))
+    hi = min(hi, min(h['aligned_t1'] for h in headers))
+    retained = index.win.budget_end
+    callbacks = [r for r in index.kind['GPU_FRAME_STAGE'] if r.b == 7 and
+                 lo <= r.t < hi and r.t <= retained]
     # A callback can complete a frame that started before the active window.
     # It is a usable left boundary, but not a full measured interval itself.
     ids = Counter(r.a for r in callbacks)
@@ -847,6 +1004,13 @@ FD_TYPES = {0o010000: 'pipe', 0o020000: 'character', 0o040000: 'directory',
 SYS_STAGES = ('unknown', 'wait', 'bind', 'import', 'prebody', 'handler', 'export',
               'unbind', 'release', 'vec_pre', 'vec_post')
 HOST_STATES = ('unknown', 'idle', 'runnable', 'sleep', 'stop', 'zombie', 'wait', 'lock')
+FUTEX_OPS = {
+    0: 'wait', 1: 'wake', 2: 'fd', 3: 'requeue', 4: 'cmp_requeue', 5: 'wake_op',
+    6: 'lock_pi', 7: 'unlock_pi', 8: 'trylock_pi', 9: 'wait_bitset',
+    10: 'wake_bitset', 11: 'wait_requeue_pi', 12: 'cmp_requeue_pi', 13: 'lock_pi2',
+}
+FUTEX_FAST_OUTCOMES = ('hit', 'policy', 'nonempty', 'accounting', 'arguments',
+                       'native_gate', 'host_unwind')
 
 
 def enum(labels, code):
@@ -859,7 +1023,162 @@ def in_range(value, lo, hi):
     return None
 
 
+def duration_fields(words, specs):
+    values, saturated = {}, []
+    for (label, bits, scale), code in zip(specs, words):
+        missing = (1 << bits) - 1
+        values[label] = None if code == missing else code * scale
+        if code == missing - 1:
+            saturated.append(label)
+    return values, saturated
+
+
+def futex_details(name, params, flags, retval):
+    if name not in ('futex', 'futex_waitv', 'futex_wait', 'futex_wake', 'futex_requeue'):
+        return None
+    operation = name.removeprefix('futex_') if name != 'futex' else 'unknown'
+    result = dict(fast=bool(flags & 1), disposition=None, result=retval,
+                  eagain=retval == -11)
+    if flags & (1 << 9):
+        result['disposition'] = enum(FUTEX_FAST_OUTCOMES, (flags >> 10) & 7)
+    if params is not None:
+        arg0, arg1, arg2 = params
+        if name == 'futex':
+            raw_op = arg1 & U32
+            op = raw_op & ~(128 | 256)
+            operation = FUTEX_OPS.get(op, f'op_{op}')
+            result.update(uaddr=arg0, raw_op=raw_op, op=op, val=arg2 & U32,
+                          private=bool(raw_op & 128), clock_realtime=bool(raw_op & 256))
+        elif name == 'futex_waitv':
+            result.update(waiters=arg0, waiter_count=arg1 & U32, flags=arg2 & U32)
+        elif name == 'futex_wait':
+            result.update(uaddr=arg0, val=arg1, mask=arg2)
+        elif name == 'futex_wake':
+            result.update(uaddr=arg0, mask=arg1, requested_wakes=arg2 & U32)
+        else:  # futex_requeue's first argument also points to a futex_waitv array.
+            result.update(waiters=arg0, flags=arg1 & U32, requested_wakes=arg2 & U32)
+    if retval is not None and retval >= 0:
+        if operation in ('wake', 'wake_bitset', 'wake_op'):
+            result['wake_count'] = retval
+        elif operation in ('requeue', 'cmp_requeue', 'cmp_requeue_pi'):
+            result['affected_count'] = retval
+        elif operation == 'waitv':
+            result['waiter_index'] = retval
+    result['operation'] = operation
+    return result
+
+
+def sys_call_details(r, stages, args):
+    flags, nr = r.a >> 32, r.a & U32
+    bits = (('fast', 1), ('no_return', 2), ('ia32', 16), ('unsampled_entry', 32),
+            ('native_pre_valid', 64), ('native_post_valid', 128), ('seccomp_refused', 256),
+            ('fast_futex_valid', 512))
+    name = (WAIT_COMPAT if flags & 16 else WAIT_NATIVE).get(nr, f'syscall_{nr}')
+    timings, saturated = duration_fields((r.c & U32, r.c >> 32),
+                                         [('native_pre', 32, 1), ('native_post', 32, 1)])
+    params = [args.a, args.b, args.c] if args else None
+    result = dict(t=r.t, end=r.end, nr=nr, name=name, flags=[key for key, bit in bits if flags & bit],
+                  result=None if flags & 2 else signed64(r.b), args=params)
+    futex = futex_details(name, params, flags, result['result'])
+    if futex is not None:
+        result['futex'] = futex
+    if stages:
+        words = [(word >> shift) & 0xffff for word in (stages.a, stages.b, stages.c)
+                 for shift in range(0, 64, 16)]
+        specs = [(key, 16, 128 if key in ('wait', 'handler', 'handler_running') else 32)
+                 for key in SYS_STAGES[1:] + ('seccomp', 'handler_running')]
+        packed_timings, clipped_ = duration_fields(words, specs)
+        timings.update(packed_timings)
+        saturated.extend(clipped_)
+    result.update(timings_ns=timings, saturated=saturated)
+    return result
+
+
+FAULT_STAGES = ('token', 'bind', 'mmap', 'proj_lock', 'mm', 'project', 'backoff',
+                'invalidate', 'prefault', 'tail')
+
+
+def mem_fault_details(r, stages):
+    result = dict(t=r.t, end=r.end, address=r.a, error=r.b & U32,
+                  vma_class=(r.b >> 32) & 0xff, vm_fault=(r.b >> 40) & 0x7fffff,
+                  map_shortage=bool(r.b >> 63), result=(r.c & U32) - (r.c & (1 << 31)) * 2,
+                  btid=r.c >> 32, timings_ns={}, saturated=[])
+    if stages:
+        bits = stages.a | (stages.b << 64) | (stages.c << 128)
+        fields_ = [(bits >> (19*i)) & 0x7ffff for i in range(len(FAULT_STAGES))]
+        result['timings_ns'] = {name: units * 64 for name, units in zip(FAULT_STAGES, fields_)}
+        if bits >> 191:
+            result['saturated'] = [name for name, units in zip(FAULT_STAGES, fields_) if units == 0x7ffff]
+    return result
+
+
+def collect_packed_waits(index):
+    waits = defaultdict(list)
+    paths = {(r.tid, r.t, r.end): r for r in index.kind['WAIT_PATH']}
+    args = {(r.tid, r.t): r for r in index.kind['SYS_ARGS']}
+    for tid, rows in index.stages.items():
+        if not any(r.kind == 'WAIT_OUT' for r in rows):
+            continue
+        calls = [r for r in rows if r.kind == 'SYS_CALL']
+        starts = [r.t for r in calls]
+        fds = defaultdict(list)
+        for r in rows:
+            if r.kind == 'SYS_FD':
+                fds[r.a & U32].append(r)
+        for r in rows:
+            if r.kind != 'WAIT_OUT':
+                continue
+            nr, ia32 = r.a >> 49, bool(r.a & (1 << 48))
+            path_code = (r.a >> 32) & 0xff
+            nr = None if nr == 0x7fff else nr
+            name = (WAIT_COMPAT if ia32 else WAIT_NATIVE).get(nr, f'syscall_{nr}')
+            klass = ('guest_runnable' if path_code == 2 else 'bind' if path_code == 3
+                     else name if nr is not None else 'kernel_sleep')
+            pos = bisect_right(starts, r.t) - 1
+            call = calls[pos] if pos >= 0 and r.end <= calls[pos].end and calls[pos].a & U32 == nr else None
+            params = args.get((tid, call.t)) if call else None
+            obj = dict(arg0=r.c, args=[params.a, params.b, params.c] if params else None)
+            if name == 'futex':
+                obj.update(arg0=r.c & ((1 << 48) - 1), futex_op=r.c >> 48)
+            elif name not in ('futex_waitv', 'futex_wait', 'futex_requeue', 'poll', 'ppoll',
+                              'select', 'pselect') and nr is not None:
+                fd = next((f for f in reversed(fds[r.c & U32]) if call and call.t <= f.t <= r.t),
+                          None)
+                if name == 'ioctl':
+                    obj.update(ioctl_request=r.c >> 32, fd=r.c & U32)
+                if fd:
+                    fd_class = {1: 'pipe', 2: 'socket', 3: 'eventfd', 4: 'drm', 5: 'epoll'}.get(
+                        fd.a >> 48, FD_TYPES.get((fd.a >> 32) & 0xffff))
+                    if fd_class:
+                        klass += f':{fd_class}'
+                    obj.update(fd=fd.a & U32, inode=fd.b, file_object=fd.c)
+            wait = dict(start=r.t, state=r.a & U32, path=path_code, pc=r.b,
+                        cpu=(r.a >> 40) & 0xff, klass=klass, syscall=nr, obj=obj)
+            if r.end > r.t:
+                wait['continue'] = r.end
+            if (p := paths.get((tid, r.t, r.end))) is not None:
+                spans, saturated = duration_fields((p.a & U32, p.b & U32, p.b >> 32, p.c >> 40),
+                                                   [('wake',32,1), ('post',32,1), ('sem_return',32,1),
+                                                    ('token',24,16)])
+                # Saturated values are lower bounds, not exact endpoints.
+                usable = {k: v for k, v in spans.items() if v is not None and k not in saturated}
+                wait.update(wake_path=(p.c >> 36) & 0xf, wake_flags=(p.c >> 24) & 0xfff,
+                            sem_low24=p.c & 0xffffff, durations_ns=spans, saturated=saturated)
+                if 'wake' in usable and r.t + usable['wake'] <= r.end:
+                    wait.update(wake=r.t + usable['wake'], waker=p.a >> 32)
+                end = r.end
+                for key in ('token', 'sem_return', 'post'):
+                    if key not in usable or end - usable[key] < r.t:
+                        break
+                    end -= usable[key]
+                    wait[key] = end
+            waits[tid].append(wait)
+    return waits
+
+
 def collect_waits(index):
+    if index.win.packed_core:
+        return collect_packed_waits(index)
     metadata = {(r.kind, r.tid, r.t): r for kind in ('WAIT_SYSCALL', 'WAIT_ARGS')
                 for r in index.kind[kind]}
     posts = defaultdict(list)
@@ -946,6 +1265,33 @@ def collect_tokens(index):
     token_offers = defaultdict(list)
     for r in index.kind['SEM_GRANT']:
         native_grants[r.tid, r.a].append(r)
+    if index.win.packed_core:
+        result = {}
+        for r in index.kind['TOKEN_SPAN']:
+            if not r.tid:
+                continue
+            waits, owned = result.setdefault(r.tid, ([], []))
+            durations, saturated = duration_fields((r.b & U32, r.b >> 32),
+                                                   [('grant',32,1), ('acquire',32,1)])
+            acq = durations['acquire']
+            acquire = (r.t + acq if acq is not None and 'acquire' not in saturated and
+                       acq <= r.end - r.t else None)
+            granted = durations['grant']
+            stop = r.end if acquire is None else acquire
+            grant = (r.t + granted if granted is not None and 'grant' not in saturated and
+                     r.t + granted <= stop else None)
+            if grant is None and r.c and acquire is not None:
+                candidates = [g.t for g in native_grants[r.a >> 32, r.c] if r.t <= g.t <= acquire]
+                if len(candidates) == 1:
+                    grant = candidates[0]
+            waits.append(dict(start=r.t, end=acquire, origin=(r.a >> 16) & 0xf,
+                              queue=(r.a >> 20) & 0xf, token=r.a & 0xffff,
+                              reason=(r.a >> 24) & 0xf, btid=r.a >> 32,
+                              enqueue=None, grant=grant, release=r.end, sem=r.c,
+                              durations_ns=durations, saturated=saturated))
+            if acquire is not None and acquire < r.end:
+                owned.append((acquire, r.end))
+        return result
     for r in index.kind['TOKEN_GRANT']:
         token_offers[r.c].append(r)
     for label in ('TOKEN_REQUEST', 'TOKEN_ENQUEUE', 'TOKEN_ACQUIRE', 'TOKEN_RELEASE'):
@@ -1096,6 +1442,22 @@ def event_group(groups, kind):
         groups.add('syscall')
 
 
+def frame_stage_totals(frame, syscalls, faults):
+    totals = defaultdict(int)
+    for prefix, groups in (('sys', syscalls), ('mem.fault', faults)):
+        for row in groups:
+            start, end = row['t'], row['end']
+            lo, hi = clipped(start, end, frame)
+            for name, duration in row['timings_ns'].items():
+                if duration is None:
+                    continue
+                # Stage positions are not on the wire. At frame boundaries
+                # prorate the inclusive duration instead of inventing a span.
+                value = duration * (hi - lo) // (end - start) if end > start else duration
+                totals[f'{prefix}.{name}'] += value
+    return {key: milliseconds(value) for key, value in sorted(totals.items())}
+
+
 def guest_frame(index, frame, waits, tokens, host, symbolizer):
     by_guest = {data['gtid']: data for data in host['threads'].values() if data['gtid']}
     wakes = defaultdict(list)
@@ -1106,6 +1468,10 @@ def guest_frame(index, frame, waits, tokens, host, symbolizer):
     seen_frames = set()
     state = {(r.tid, r.t): r for r in index.kind['PC_STATE']}
     entries = defaultdict(list)
+    packed = index.win.packed_core
+    syscall_stages = {(r.tid, r.t): r for r in index.kind['SYS_STAGES']}
+    syscall_args = {(r.tid, r.t): r for r in index.kind['SYS_ARGS']} if packed else {}
+    fault_stages = {(r.tid, r.t, r.end): r for r in index.kind['MEM_FAULT_STAGES']}
     for r in sorted(index.kind['PC_ENTRY'] + index.kind['PC_TRAP'], key=lambda r: r.t):
         entries[r.tid].append(r.t)
     for tid, records in index.stages.items():
@@ -1118,6 +1484,10 @@ def guest_frame(index, frame, waits, tokens, host, symbolizer):
         user_observed = handler_observed = False
         waits_out, token_out = [], []
         native_waits = []
+        syscalls, faults = [], []
+        futex_calls, futex_keys = Counter(), []
+        key_records = [r for r in records if r.layer == 'core' and r.kind == 'FUTEX_KEY'] if packed else []
+        key_times = [r.t for r in key_records]
         zero_or_missing = set()
         for r in records:
             if r.layer != 'core' or not overlaps(r, frame):
@@ -1162,6 +1532,38 @@ def guest_frame(index, frame, waits, tokens, host, symbolizer):
                               for w in wakes[r.a] if r.t <= w.t <= r.end]
                 native_waits.append(dict(record=r.json(), waiter_btid=r.b >> 32,
                                          wake_candidates=candidates))
+            elif packed and r.kind == 'SYS_CALL':
+                counts[r.kind] += 1
+                call = sys_call_details(r, syscall_stages.get((tid, r.t)), syscall_args.get((tid, r.t)))
+                syscalls.append(call)
+                add_span(spans, 'syscall', r.t, r.end, r.kind)
+                if (futex := call.get('futex')) is not None:
+                    lo, hi = bisect_left(key_times, r.t), bisect_right(key_times, r.end)
+                    futex['keys'] = [key.json() for key in key_records[lo:hi]]
+                    add_span(spans, 'futex', r.t, r.end, r.kind)
+                    add_span(spans, 'futex.' + futex['operation'], r.t, r.end, r.kind)
+                    if frame.start < r.end <= frame.end:
+                        futex_calls[f"{call['name']}:{futex['operation']}"] += 1
+                        if futex['eagain']:
+                            futex_calls['result:EAGAIN'] += 1
+                        if futex['disposition'] is not None:
+                            futex_calls['fast:' + futex['disposition']] += 1
+                        if 'wake_count' in futex:
+                            futex_calls['waiters_woken'] += futex['wake_count']
+                running = call['timings_ns'].get('handler_running')
+                if running is not None and r.end > r.t:
+                    lo, hi = clipped(r.t, r.end, frame)
+                    handler_ns += running * (hi - lo) // (r.end - r.t)
+                    handler_observed = True
+            elif r.kind == 'FUTEX_KEY':
+                counts[r.kind] += 1
+                futex_keys.append(r.json())
+            elif packed and r.kind == 'MEM_FAULT':
+                counts[r.kind] += 1
+                faults.append(mem_fault_details(r, fault_stages.get((tid, r.t, r.end))))
+                add_span(spans, 'fault', r.t, r.end, r.kind)
+            elif packed and r.kind in ('SYS_STAGES', 'SYS_ARGS', 'MEM_FAULT_STAGES'):
+                continue
             else:
                 groups = set()
                 event_group(groups, r.kind)
@@ -1182,7 +1584,11 @@ def guest_frame(index, frame, waits, tokens, host, symbolizer):
                     if r.end == r.t:
                         zero_or_missing.add(label)
         for wait in waits.get(tid, ()):
-            if not frame.start < (wait.get('continue') or wait.get('wake') or wait['start']) or wait['start'] >= frame.end:
+            end = wait.get('continue', wait.get('wake', wait['start']))
+            if end > wait['start']:
+                if end <= frame.start or wait['start'] >= frame.end:
+                    continue
+            elif not frame.start < wait['start'] <= frame.end:
                 continue
             keys = [k for k in ('wake', 'post', 'handoff', 'sem_return', 'token', 'continue') if k in wait]
             blocked = wait.get('wake')
@@ -1200,13 +1606,20 @@ def guest_frame(index, frame, waits, tokens, host, symbolizer):
             waits_out.append(dict(**wait, sleep_site=site,
                                   incomplete='continue' not in keys or (wait['path'] != 2 and 'wake' not in keys)))
         for token in tokens.get(tid, ((), ()))[0]:
-            if token['start'] >= frame.end or token['end'] <= frame.start:
+            end = token.get('release', token['end']) if token['end'] is None else token['end']
+            if end > token['start']:
+                if token['start'] >= frame.end or end <= frame.start:
+                    continue
+            elif not frame.start < token['start'] <= frame.end:
                 continue
             token_out.append(token)
             label = 'token_resume' if token['origin'] == 1 else 'token_initial'
             add_span(spans, label, token['start'], token['end'], 'TOKEN_ACQUIRE')
-            add_span(spans, label + '.occupied_queue_inferred', token['enqueue'], token['grant'],
-                     'TOKEN_ENQUEUE')
+            if packed:
+                add_span(spans, label + '.request_to_grant', token['start'], token['grant'], 'TOKEN_SPAN')
+            else:
+                add_span(spans, label + '.occupied_queue_inferred', token['enqueue'], token['grant'],
+                         'TOKEN_ENQUEUE')
             add_span(spans, label + '.grant_to_acquire', token['grant'], token['end'], 'TOKEN_GRANT')
         if (not counts and not hist_user and not hist_kernel and not hist_entry
                 and not waits_out and not token_out and tid not in by_guest and not pc_quality):
@@ -1219,6 +1632,8 @@ def guest_frame(index, frame, waits, tokens, host, symbolizer):
                    event_counts=dict(counts), point_observations=sorted(zero_or_missing),
                    waits=waits_out, token_waits=token_out, user_pc=dict(hist_user.most_common()),
                    native_waits=native_waits,
+                   futex_completions=dict(futex_calls), futex_keys=futex_keys,
+                   syscalls=syscalls, faults=faults, packed_stage_ms=frame_stage_totals(frame, syscalls, faults),
                    kernel_pc=dict(hist_kernel.most_common()), pc_quality=dict(pc_quality),
                    entry_or_trap_pc=dict(hist_entry.most_common()), host_cpu=by_guest.get(tid),
                    user_statclock_ms=milliseconds(user_ns) if user_observed else None,
@@ -1495,9 +1910,10 @@ class GpuIndex:
                   if r.kind == 'RADV_AGC' and r.c}
         missing = self.index.kind['RADV_GPU_MISSING']
         valid = [k for k in ('gpud', 'comp') if k in layers]
-        covered = (len(valid) == 2 and all(not layers[k]['mismatch'] and not layers[k]['dropped']
-                                           and layers[k]['t0'] <= frame.start < frame.end <= layers[k]['t1']
-                                           for k in valid) and not missing and not (needed - observed_parts))
+        covered = (len(valid) == 2 and all(not layers[k]['mismatch'] and
+                                           layers[k]['aligned_t0'] <= frame.start < frame.end <=
+                                           layers[k]['retained_t1'] for k in valid)
+                   and not missing and not (needed - observed_parts))
         from_, to = clipped(first, last, frame)
         internal_idle = max(0, to - from_ - busy) if covered and to > from_ else None
         return dict(observed_busy_ms=milliseconds(busy)
@@ -1507,7 +1923,7 @@ class GpuIndex:
                     physical_queue=0, missing_parts=len(needed - observed_parts),
                     missing_reports=len(missing), interval_count=len(intervals),
                     note='Hardware interval union; idle inferred inside the timestamp frontier only, '
-                         'when both layers have loss-free coverage and recorded AGC parts have timestamps.')
+                         'when frontend coverage is retained and recorded AGC parts have timestamps.')
 
 
 def block_frame(index, frame):
@@ -2054,7 +2470,7 @@ def per_frame(index, gpu, host_data, waits, tokens, frame, game, symbolizer):
                                                       'TOKEN_', 'HOST_', 'GPU_IRQ_', 'GPU_WORKER'))]
     scope_spans = []
     for r in scoped:
-        if r.kind in ('SYS_ARGS', 'WAIT_ARGS'):
+        if r.kind in ('SYS_ARGS', 'WAIT_ARGS', 'SYS_STAGES', 'MEM_FAULT_STAGES', 'WAIT_PATH'):
             continue
         if r.kind == 'SYS_STAGE':
             label = 'sys.' + enum(SYS_STAGES, r.a)
@@ -2080,6 +2496,9 @@ def per_frame(index, gpu, host_data, waits, tokens, frame, game, symbolizer):
             pair(scope_spans, 'core.irq_raise_to_dispatch', raised[r.a], r, f'IRQ {r.a}')
     metrics = span_ms(scope_spans + command_spans + block_spans + present_spans +
                       guest_vq_spans + frontend_intervals, frame)
+    for key in {key for row in guest.values() for key in row.get('packed_stage_ms', {})}:
+        metrics['guest.max_thread.packed.' + key] = max(
+            row.get('packed_stage_ms', {}).get(key, 0) for row in guest.values())
     metrics['scanout.interval'] = milliseconds(elapsed)
     utilization = gpu.utilization(frame)
     for key in ('observed_busy_ms', 'internal_idle_ms_inferred', 'unknown_ms'):
@@ -2178,14 +2597,19 @@ def print_text(report):
     for window in report['windows']:
         wid = window['window']
         for layer, h in window['quality'].items():
+            cycles = f"; TSC [{h['tsc0']},{h['tsc1']})" if h['tsc0'] is not None else ''
             print(f"Window {wid} {layer}: {h['received']}/{h['declared']} records, "
                   f"{h['dropped']} dropped, {h['skipped']} skipped windows; [{h['t0']},{h['t1']}) ns"
+                  + cycles
                   + (f"; drops by kind {h['drops_by_kind']}" if h['drops_by_kind'] else ''))
+            if h['dropped']:
+                print(f"  {layer} retained analysis only through {h['retained_t1']} ns (core timeline)")
         if window['delivery_incomplete']:
             print(f'Window {wid}: excluded from frame budgets (incomplete delivery)')
         if window['geometry_mismatch']:
-            print(f'Window {wid}: excluded from frame budgets '
-                  f'(layer t0/t1 differ by more than {WINDOW_GEOMETRY_TOLERANCE_NS} ns)')
+            print(f'Window {wid}: excluded from frame budgets (layer window geometry disagrees)')
+        if window['clock_unavailable']:
+            print(f'Window {wid}: excluded from frame budgets (missing shared clock anchors)')
     for frame in report['frames']:
         wid = frame['window']
         game = (f"game #{frame['game_frame']} {frame['game_ms']:.3f} ms"
@@ -2203,6 +2627,12 @@ def print_text(report):
             if row.get('event_counts'):
                 print('    Calls/events: ' + ', '.join(f'{k}={v}' for k, v in
                                                       sorted(row['event_counts'].items())))
+            if row.get('futex_completions'):
+                print('    Futex completions: ' + ', '.join(f'{k}={v}' for k, v in
+                                                            sorted(row['futex_completions'].items())))
+            if row.get('packed_stage_ms'):
+                print('    Packed stages (inclusive; prorated at frame edges; saturated values are lower bounds): '
+                      + ms_text(row['packed_stage_ms']))
             if row.get('user_pc') or row.get('kernel_pc') or row.get('pc_quality'):
                 print(f"    PCs: {short_hist(row['user_pc'])}; kernel: {short_hist(row['kernel_pc'])}; "
                       f"quality={row['pc_quality']}")
@@ -2266,7 +2696,7 @@ def main():
     kernel = Path(__file__).resolve().parents[2]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('run_log', type=Path)
-    parser.add_argument('frametimes', type=Path)
+    parser.add_argument('frametimes', type=Path, nargs='?', help='omit for a scanout-only report')
     parser.add_argument('--kernel', type=Path, default=kernel, help='matching kernel source checkout')
     parser.add_argument('--frontend', type=Path, default=kernel.parent / 'InnerOS-Frontend',
                         help='matching frontend source checkout')
@@ -2293,28 +2723,28 @@ def main():
     try:
         names, numbers = read_kinds(args.kernel, args.frontend)
         windows, warnings = read_run(args.run_log, names, numbers)
-        game, absolute = read_frametimes(args.frametimes, args.game_unit)
+        game, absolute = read_frametimes(args.frametimes, args.game_unit) if args.frametimes else ([], False)
         if args.game_clock not in ('auto', 'relative') and not absolute:
             raise ValueError('--game-clock requires a timestamp column (or use relative)')
         ordered = [windows[k] for k in sorted(windows)]
+        normalize_windows(ordered, warnings)
         qualities = [win.quality() for win in ordered]
         incomplete = [any(layer['mismatch'] for layer in quality.values()) for quality in qualities]
-        geometry = [
-            any(max(h[key] for h in quality.values()) - min(h[key] for h in quality.values())
-                > WINDOW_GEOMETRY_TOLERANCE_NS for key in ('t0', 't1'))
-            if len(quality) > 1 else False for quality in qualities
-        ]
-        indexes = [None if missing or mismatched else WindowIndex(win)
+        geometry = [geometry_mismatch(quality) for quality in qualities]
+        indexes = [None if missing or mismatched or win.unanchored else WindowIndex(win)
                    for win, missing, mismatched in zip(ordered, incomplete, geometry)]
         cuts = [sampled_frames(index) if index is not None else [] for index in indexes]
         if not any(cuts):
             warnings['no complete sampled scanout interval in a fully delivered window'] += 1
         symbols = Symbolizer(args.symbols, args.kernel_symbols, warnings)
         clocks = [clock for win in ordered for clock in win.clocks]
-        aligned, alignment = align_frames(cuts, game, absolute, clocks, args.game_clock,
-                                          int(args.game_delay_ms * NS_MS),
-                                          int(args.match_tolerance_ms * NS_MS))
-        if not aligned:
+        if game:
+            aligned, alignment = align_frames(cuts, game, absolute, clocks, args.game_clock,
+                                              int(args.game_delay_ms * NS_MS),
+                                              int(args.match_tolerance_ms * NS_MS))
+        else:
+            aligned, alignment = {}, dict(clock='none', candidates=[], windows=[], matched=0)
+        if game and not aligned:
             warnings['no unambiguous game-frame alignment; report uses scanout intervals only'] += 1
         frames = []
         window_info = []
@@ -2328,7 +2758,9 @@ def main():
                 elif quality[layer]['mismatch']:
                     warnings[f'{layer} window record count mismatch'] += 1
             data = dict(window=win.id, quality=quality, clocks=win.clocks,
+                        core_schema='packed' if win.packed_core else 'legacy' if 'core' in quality else None,
                         delivery_incomplete=missing, geometry_mismatch=mismatched,
+                        clock_unavailable=win.unanchored,
                         host_clocks=win.host_clocks, paths=win.paths, threads=win.threads,
                         native_threads=win.host_threads,
                         host_telemetry=host_telemetry(win.records))

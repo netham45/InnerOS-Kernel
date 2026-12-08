@@ -11,6 +11,9 @@ struct lkl_sem *host_op_sem_alloc(int count);
 void host_op_sem_free(struct lkl_sem *sem);
 void host_op_sem_up(struct lkl_sem *sem);
 void host_op_sem_down(struct lkl_sem *sem);
+#if LKL_TARGET_PF
+void host_op_pf_sem_bind(struct lkl_sem *, unsigned long long *);
+#endif
 #ifdef LKL_SMP
 void host_op_sem_down_cleanup(struct lkl_sem *sem, void (*cancel)(void));
 int host_op_sem_down_carrier(struct lkl_sem *sem, enum lkl_carrier_wait mode);

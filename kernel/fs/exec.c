@@ -74,6 +74,7 @@
 #include <asm/tlb.h>
 #include <asm/ext_user.h>
 #include <asm/cpu_acct.h>
+#include <asm/lkl_pf.h>
 #include <linux/ktime.h>
 #include <linux/ratelimit.h>
 
@@ -1243,6 +1244,7 @@ void __set_task_comm(struct task_struct *tsk, const char *buf, bool exec)
 	task_lock(tsk);
 	trace_task_rename(tsk, buf);
 	strscpy_pad(tsk->comm, buf, sizeof(tsk->comm));
+	lkl_pf_target_comm_changed(tsk);
 	task_unlock(tsk);
 	perf_event_comm(tsk, exec);
 }

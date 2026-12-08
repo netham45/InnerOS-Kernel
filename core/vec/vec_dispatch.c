@@ -25,15 +25,27 @@ enum {
 };
 
 struct vec_pf_call {
-    u64 enter, ext_end, nr;
-    u32 tid, flags;
+    struct lkl_pf_sys_stages stages;
+    u64 enter, call_enter, ext_end;
+    u32 nr, tid, flags;
     int done;
 };
 
-void vec_pf_trace_syscall(u32 tid, u64 enter, u64 end, u64 nr, u64 result, u32 flags);
+struct vec_pf_result {
+    u64 enter, vec_exit, result;
+    u32 tid, nr, flags, native_pre;
+};
+
+void vec_pf_trace_syscall(u32 tid, u64 enter, u64 end, u32 nr, u64 result,
+                          u32 flags, u32 pre, u32 post);
 void vec_pf_fetch(void *td);
 void vec_pf_retval(void *td);
-static void vec_pf_ext_edge(struct lkl_ktask *kt, int returning);
+void vec_pf_fast_futex_outcome(struct lkl_ktask *kt, u32 outcome);
+long lkl_ext_user_syscall_pf(void *task, struct lkl_vec_regs *regs, struct lkl_pf_sys_stages *pf);
+struct vec_run;
+static long vec_pf_guest_syscall(struct vec_run *r);
+extern long lkl_ext_user_page_fault_pf(void *task, u64 address, u32 error_code,
+                                      struct lkl_vec_regs *regs, struct lkl_pf_fault *pf);
 #endif
 
 int lkl_call_on_stack(void *top, int (*fn)(void *), void *arg);      /* core/entry/fault.c */
@@ -254,14 +266,19 @@ vec_stack_fn(void *arg)
     switch (c->kind) {
     case VC_SYSCALL:
 #if defined(LKL_PF) && LKL_PF
-        vec_pf_ext_edge(r->kt, 0);
-#endif
+        c->action = vec_pf_guest_syscall(r);
+#else
         c->action = lkl_ext_user_syscall(task, &c->regs);
-#if defined(LKL_PF) && LKL_PF
-        vec_pf_ext_edge(r->kt, 1);
 #endif
         break;
     case VC_PFAULT:
+#if defined(LKL_PF) && LKL_PF
+        if (c->pf_fault) {
+            c->action = lkl_ext_user_page_fault_pf(task, c->address, c->error_code,
+                                                   &c->regs, c->pf_fault);
+            break;
+        }
+#endif
         c->action = lkl_ext_user_page_fault(task, c->address, c->error_code, &c->regs);
         break;
     case VC_FAULT:
@@ -330,7 +347,8 @@ static struct kt_slot {
 #if defined(LKL_PF) && LKL_PF
     /* Only the owning native thread touches these while the endpoint is live. */
     struct vec_pf_call *pf_call;
-    u64 pf_fetch, pf_vec_exit, pf_user;
+    struct vec_pf_result pf_done;
+    u64 pf_fetch, pf_user;
     u32 pf_uticks;
 #endif
 } kt_table[KT_SLOTS];                                   /* pointer and published TID, read atomically */
@@ -391,7 +409,7 @@ lkl_vec_ktask_set_native(struct lkl_ktask *kt, void *td, void *proc)
     if (slot != NULL) {
 #if defined(LKL_PF) && LKL_PF
         slot->pf_call = NULL;
-        slot->pf_fetch = slot->pf_vec_exit = slot->pf_user = 0;
+        slot->pf_done.vec_exit = slot->pf_fetch = slot->pf_user = 0;
 #endif
         __atomic_store_n(&slot->tid, kt->native.tid, __ATOMIC_RELEASE);
     }
@@ -455,6 +473,30 @@ vec_pf_user_leave(struct kt_slot *slot, void *td, u64 now)
     slot->pf_user = now;
 }
 
+static u32
+vec_pf_ns32(u64 ns)
+{
+    return ns >= 0xfffffffeULL ? 0xfffffffeu : (u32)ns;
+}
+
+static void
+vec_pf_flush_syscall(struct kt_slot *slot, u64 retval)
+{
+    struct vec_pf_result *p = &slot->pf_done;
+    u32 post = ~0u;
+    u64 end = p->vec_exit;
+
+    if (!end)
+        return;
+    if (retval >= end) {
+        post = vec_pf_ns32(retval - end);
+        end = retval;
+    }
+    vec_pf_trace_syscall(p->tid, p->enter, end, p->nr, p->result, p->flags,
+                         p->native_pre, post);
+    p->vec_exit = 0;
+}
+
 void
 vec_pf_fetch(void *td)
 {
@@ -465,8 +507,9 @@ vec_pf_fetch(void *td)
     if (!lkl_pf_on(now))
         return;
     kt = vec_ktask_of(td);
-    if (!kt || !(slot = kt_find(kt)))
+    if (!kt || !lkl_pf_target_for(kt) || !(slot = kt_find(kt)))
         return;
+    vec_pf_flush_syscall(slot, 0);
     vec_pf_user_enter(slot, td, TD_FRAME(td), kt->linux_tid, now);
     slot->pf_fetch = now;
 }
@@ -481,11 +524,10 @@ vec_pf_retval(void *td)
     if (!lkl_pf_on(now))
         return;
     kt = vec_ktask_of(td);
-    if (!kt || !(slot = kt_find(kt)))
+    if (!kt || !lkl_pf_target_for(kt) || !(slot = kt_find(kt)))
         return;
-    if (vec_pf_same_window(slot->pf_vec_exit, now))
-        lkl_pf_rec(SYS_NATIVE, kt->linux_tid, slot->pf_vec_exit, now, 1, slot->tid, 0);
-    slot->pf_vec_exit = slot->pf_fetch = 0;
+    vec_pf_flush_syscall(slot, now);
+    slot->pf_fetch = 0;
     vec_pf_user_leave(slot, td, now);
 }
 
@@ -497,45 +539,60 @@ vec_pf_begin(struct vec_pf_call *p, struct lkl_ktask *kt, void *td,
 
     p->enter = 0;
     p->ext_end = 0;
-    p->done = 0;
+    p->done = !lkl_pf_target_for(kt);
     p->tid = kt->linux_tid;
     p->nr = nr;
     p->flags = flags;
-    if (!lkl_pf_on(now))
+    if (p->done || !lkl_pf_on(now))
         return;
     p->enter = now;
+    p->call_enter = now;
+    p->stages = (struct lkl_pf_sys_stages) { .words = { ~0ULL, ~0ULL, ~0ULL } };
     slot = kt_find(kt);
     if (slot) {
-        if (vec_pf_same_window(slot->pf_fetch, now))
-            lkl_pf_rec(SYS_NATIVE, p->tid, slot->pf_fetch, now, 0, slot->tid, 0);
-        else
+        vec_pf_flush_syscall(slot, 0);
+        if (vec_pf_same_window(slot->pf_fetch, now)) {
+            p->call_enter = slot->pf_fetch;
+            p->flags |= 0x40;
+        } else {
             vec_pf_user_enter(slot, td, TD_FRAME(td), p->tid, now);
+        }
         slot->pf_fetch = 0;
         slot->pf_call = p;
     }
-    lkl_pf_rec(SYS_ENTER, p->tid, now, now, nr, kt->native.tid, flags);
+    now = p->call_enter;
     if (flags & LKL_TRACE_FLAG_IA32)
         lkl_pf_rec(SYS_ARGS, p->tid, now, now, (u32)regs->rbx, (u32)regs->rcx, (u32)regs->rdx);
     else
         lkl_pf_rec(SYS_ARGS, p->tid, now, now, regs->rdi, regs->rsi, regs->rdx);
 }
 
-static void
-vec_pf_ext_edge(struct lkl_ktask *kt, int returning)
+static long
+vec_pf_guest_syscall(struct vec_run *r)
 {
-    u64 now = lkl_pf_now_ns();
+    struct lkl_ktask *kt = r->kt;
     struct kt_slot *slot;
     struct vec_pf_call *p;
+    long action;
+    u64 now;
 
-    if (!lkl_pf_on(now))
-        return;
-    slot = kt_find(kt);
-    if (!slot || !(p = slot->pf_call) || !vec_pf_same_window(p->enter, now))
-        return;
-    if (returning)
-        p->ext_end = now;
-    else
-        lkl_pf_rec(SYS_STAGE, p->tid, p->enter, now, 9, p->nr, 0);
+    if (!lkl_pf_target_for(kt) || !(slot = kt_find(kt)) || !(p = slot->pf_call))
+        return lkl_ext_user_syscall(kt->handle, &r->c->regs);
+    now = lkl_pf_now_ns();
+    if (now >= p->enter)
+        lkl_pf_sys_duration(&p->stages, LKL_PF_SYS_VEC_PRE, now - p->enter);
+    action = lkl_ext_user_syscall_pf(kt->handle, &r->c->regs, &p->stages);
+    p->ext_end = lkl_pf_now_ns();
+    return action;
+}
+
+void
+vec_pf_fast_futex_outcome(struct lkl_ktask *kt, u32 outcome)
+{
+    struct kt_slot *slot;
+
+    if (lkl_pf_target_for(kt) && (slot = kt_find(kt)) && slot->pf_call)
+        slot->pf_call->flags |= LKL_TRACE_FLAG_FAST | 0x200u | outcome << 10;
 }
 
 static void
@@ -559,13 +616,30 @@ vec_pf_complete(struct vec_pf_call *p, void *td, u64 result, u32 flags, int left
     if (slot && slot->pf_call == p)
         slot->pf_call = NULL;
     if (active) {
-        if (vec_pf_same_window(p->ext_end, now))
-            lkl_pf_rec(SYS_STAGE, p->tid, p->ext_end, now, 10, p->nr, 0);
-        vec_pf_trace_syscall(p->tid, p->enter, now, p->nr, result, p->flags | flags);
-        if (!left && slot) {
-            slot->pf_vec_exit = now;
-            vec_pf_user_leave(slot, td, now);
+        u64 enter = p->enter ? p->call_enter : 0;
+        u32 pre = p->flags & 0x40 ? vec_pf_ns32(p->enter - enter) : ~0u;
+        u32 result_flags = p->flags | flags;
+
+        if (p->enter) {
+            if (p->ext_end && p->ext_end <= now)
+                lkl_pf_sys_duration(&p->stages, LKL_PF_SYS_VEC_POST, now - p->ext_end);
+            result_flags |= p->stages.flags;
+            if (p->ext_end)
+                lkl_pf_rec(SYS_STAGES, p->tid, enter, now, p->stages.words[0],
+                           p->stages.words[1], p->stages.words[2]);
         }
+        /* The paired retval callback can refine the end on native fetch
+         * routes. Trap routes without native fetch publish here. */
+        if (!left && slot && (p->flags & 0x40) && lkl_pf_target_for(kt)) {
+            slot->pf_done = (struct vec_pf_result) {
+                .enter = enter, .vec_exit = now, .result = result,
+                .tid = p->tid, .nr = p->nr, .flags = result_flags, .native_pre = pre,
+            };
+        } else {
+            vec_pf_trace_syscall(p->tid, enter, now, p->nr, result, result_flags, pre, ~0u);
+        }
+        if (!left && slot)
+            vec_pf_user_leave(slot, td, now);
     }
 }
 
@@ -584,7 +658,7 @@ vec_pf_other_boundary(void *td, struct lkl_ktask *kt, int returning)
     u64 now = lkl_pf_now_ns();
     struct kt_slot *slot;
 
-    if (!lkl_pf_on(now))
+    if (!lkl_pf_on(now) || !lkl_pf_target_for(kt))
         return;
     slot = kt_find(kt);
     if (!slot || slot->pf_call)
@@ -997,6 +1071,10 @@ vec_handle(void *td, struct lkl_ktask *kt, struct vec_call *c)
 #endif
 
     if (lkl_host_is_dead()) {
+#if defined(LKL_PF) && LKL_PF
+        if (c->kind == VC_PFAULT)
+            vec_pf_fault_end(c, -LKL_EPERM);
+#endif
         leave_dead(td);
         return 1;
     }
@@ -1046,6 +1124,10 @@ vec_handle(void *td, struct lkl_ktask *kt, struct vec_call *c)
     if (__atomic_exchange_n(&kt->kick_pending, 0, __ATOMIC_SEQ_CST))
         vec_send_kick(&kt->native);
     if (r == LKL_HOST_ENTRY_DEAD) {
+#if defined(LKL_PF) && LKL_PF
+        if (c->kind == VC_PFAULT)
+            vec_pf_fault_end(c, -LKL_EPERM);
+#endif
         leave_dead(td);
         return 1;
     }
@@ -1056,6 +1138,10 @@ vec_handle(void *td, struct lkl_ktask *kt, struct vec_call *c)
      * (no SIGKILL queued into a stopped Linux, no resume of a user image).  Seen in the ring of the m3bint11 Wayland run as
      * "vec unresumable fault ... pf err=4 action=-1" right after process_exit. */
     if (action < 0 && lkl_host_is_dead()) {
+#if defined(LKL_PF) && LKL_PF
+        if (c->kind == VC_PFAULT)
+            vec_pf_fault_end(c, action);
+#endif
         leave_dead(td);
         return 1;
     }
@@ -1076,6 +1162,10 @@ vec_handle(void *td, struct lkl_ktask *kt, struct vec_call *c)
          * of an exec failed).  Resuming user mode at the same rip refaults at once, for ever (186k faults/s on the slot2 snap hook).  There is no
          * user image to run: end the task the Linux way - queue SIGKILL, let Linux run its exit-to-user work, which ends in the EXIT lifecycle
          * action (vec_kill_resume).  If that already happened and the thread still cannot make progress, end the FreeBSD process. */
+#if defined(LKL_PF) && LKL_PF
+        if (c->kind == VC_PFAULT)
+            vec_pf_fault_end(c, action);
+#endif
         VEC_STAT(ext_errors);
         vec_log_unresumable(td, kt, c, action);
         if (!__atomic_load_n(&kt->killed, __ATOMIC_ACQUIRE))
@@ -1088,6 +1178,8 @@ vec_handle(void *td, struct lkl_ktask *kt, struct vec_call *c)
         c->regs.rax = (u64)action;
     } else if (action > 0) {
 #if defined(LKL_PF) && LKL_PF
+        if (c->kind == VC_PFAULT)
+            vec_pf_fault_end(c, action);
         if (action == LKL_EXT_USER_EXIT)
             vec_pf_terminal(td, kt);
 #endif
@@ -1131,6 +1223,10 @@ vec_handle(void *td, struct lkl_ktask *kt, struct vec_call *c)
     (void)lkl_vec_regs_to_tf(tf, pcb, &c->regs, kt->ia32_process);
     if (run.t2 != 0)
         vec_profile_entry(kt, c, &run);
+#if defined(LKL_PF) && LKL_PF
+    if (c->kind == VC_PFAULT)
+        vec_pf_fault_end(c, action);
+#endif
     /* FreeBSD SIGKILL arrived while Linux ran this task but not while it slept (the sleep hook saw nothing): left alone the
      * user boundary would sigexit the BSD process with the Linux task still alive.  Queue the Linux SIGKILL now and let
      * Linux run its exit-to-user work, which ends in the EXIT lifecycle action. */
@@ -1286,7 +1382,7 @@ lkl_dispatch(void *td, void *uap)
         return LKL_VEC_EJUSTRETURN;
     }
 #if defined(LKL_PF) && LKL_PF
-    vec_pf_entry(kt, tf, LKL_PF_CPU_PC_ENTRY);
+    vec_pf_entry(kt, tf, LKL_PF_CPU_PC_ENTRY, 1);
 #endif
     if (TF64(tf, tf_cs) != VK->k_UCODESEL || vec_entry_is_int80(tf))
         return vec_int80(td, kt, tf);

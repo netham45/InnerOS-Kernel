@@ -72,7 +72,8 @@ pf_mutex_end(const struct pf_mutex_wait *pf, const struct lkl_mutex *m, u32 resu
     if (!pf->start)
         return;
     now = lkl_pf_now_ns();
-    if (!now || (!lkl_pf_on(pf->start) && !lkl_pf_on(now)))
+    if (!now || (!lkl_pf_on(pf->start) && !lkl_pf_on(now)) ||
+        !lkl_pf_current_target())
         return;
     gtid = lkl_pf_host_gtid();
     if (gtid)

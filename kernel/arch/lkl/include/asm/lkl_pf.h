@@ -4,6 +4,8 @@
 
 #include <linux/types.h>
 
+struct task_struct;
+
 #if defined(LKL_PF) && LKL_PF
 #include <asm/host_ops.h>
 #include <lkl_pf.h>
@@ -25,7 +27,7 @@ static inline int lkl_pf_on(u64 t)
 
 static inline u64 lkl_pf_window(u64 t)
 {
-	return t / PF_PERIOD_NS;
+	return t && lkl_ops && lkl_ops->pf_window ? lkl_ops->pf_window(t) : 0;
 }
 
 static inline u32 lkl_pf_btid(void)
@@ -52,6 +54,9 @@ static inline u64 lkl_pf_path(u64 t, const char *path)
 }
 
 u32 lkl_pf_gtid(void);
+int lkl_pf_target(void);
+int lkl_pf_target_task(struct task_struct *task);
+void lkl_pf_target_comm_changed(struct task_struct *task);
 #else
 static inline u64 lkl_pf_now_ns(void) { return 0; }
 static inline u64 lkl_pf_tsc_ns(u64 tsc) { return 0; }
@@ -63,6 +68,9 @@ static inline void lkl_pf_rec(u32 kind, u32 tid, u64 t0, u64 t1,
 static inline u64 lkl_pf_path(u64 t, const char *path) { return 0; }
 static inline u32 lkl_pf_gtid(void) { return 0; }
 static inline u32 lkl_pf_td_tid(unsigned long td) { return 0; }
+static inline int lkl_pf_target(void) { return 0; }
+static inline int lkl_pf_target_task(struct task_struct *task) { return 0; }
+static inline void lkl_pf_target_comm_changed(struct task_struct *task) {}
 #endif
 
 #endif /* _ASM_LKL_PF_H */

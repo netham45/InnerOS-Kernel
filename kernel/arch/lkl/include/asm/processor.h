@@ -110,6 +110,9 @@ struct thread_struct {
 	long ext_user_action;
 	struct lkl_ext_user_regs *ext_user_regs;
 	bool ext_user_is_syscall;
+#if defined(LKL_PF) && LKL_PF
+	struct lkl_pf_sys_stages *pf_sys;	/* owned by this native syscall frame */
+#endif
 	bool lkl_umh_exec;	/* this task is the core's usermode-helper child between lkl_umh_child_prepare() and the end of its exec: a helper it requests fails fast (umh.c) */
 	const struct lkl_ext_user_segemu *ext_user_segemu;	/* set for one lkl_ext_run: a decoded #GP to complete (ldt.c lkl_segemu_apply) */
 	/* Lease accounting (cpu_acct.h): task key + 1 (0 = none) and the
@@ -118,6 +121,7 @@ struct thread_struct {
 	u64 acct_off_start, acct_off_total;
 #if defined(LKL_PF) && LKL_PF
 	u64 pf_seen_window;	/* +1 so zero means no recorded identity */
+	bool pf_target;
 #endif
 	u32 map_shortage_retries;	/* consecutive page faults of this task answered -EAGAIN (the host had no page for the native mapping): bounded, then SIGBUS */
 	/* Patch 0338: do_exit step being executed (1..20, see kernel/exit.c;

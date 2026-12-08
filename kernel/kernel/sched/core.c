@@ -95,52 +95,116 @@ enum {
 #define PF_SITE_DECL , unsigned long pf_site
 #define PF_SITE(site) , (site)
 
+void lkl_pf_wait_wake(struct task_struct *p, u64 now, unsigned int path,
+		      unsigned int flags, u32 waker)
+{
+	struct lkl_pf_wait *w = &task_thread_info(p)->pf_wait;
+
+	if (!smp_load_acquire(&w->start) || READ_ONCE(w->wake))
+		return;
+	if (!now)
+		now = lkl_pf_now_ns();
+	w->waker = waker;
+	w->wake_path = path;
+	w->wake_flags = flags;
+	smp_store_release(&w->wake, now);
+}
+
 static __always_inline void lkl_pf_sched_wake(struct task_struct *p,
 					     unsigned int path, int flags)
 {
-	u64 now = lkl_pf_now_ns();
-
-	if (lkl_pf_on(now) && p->pid)
-		lkl_pf_rec(PF_WAIT_WAKE, p->pid, now, now,
-			   in_task() ? lkl_pf_gtid() : 0,
-			   ((u64)path << 32) | (u32)flags, raw_smp_processor_id());
+	lkl_pf_wait_wake(p, 0, path, flags, in_task() ? current->pid : 0);
 }
 
-static __always_inline void lkl_pf_sched_out(struct task_struct *p, u64 now,
-					    unsigned long site, unsigned int state,
-					    unsigned int path, unsigned int cpu)
+void lkl_pf_wait_begin(struct task_struct *p, u64 start_tsc, unsigned long site,
+		       unsigned int state, unsigned int class, unsigned int cpu)
 {
-	unsigned long args[6];
-	struct pt_regs *regs;
-	int nr;
+	struct thread_info *ti = task_thread_info(p);
+	struct lkl_pf_wait *w = &ti->pf_wait;
+	unsigned int nr = 0x7fff;
+	u64 object = 0, start;
+	bool ia32 = false;
 
-	if (!lkl_pf_on(now) || !p->pid)
+	if (!p->pid || READ_ONCE(w->start) || !lkl_pf_target_task(p))
 		return;
-	lkl_pf_rec(PF_WAIT_OUT, p->pid, now, now, ((u64)path << 32) | state,
-		   site, cpu);
-	if (!p->thread.ext_user_active || !p->thread.ext_user_is_syscall ||
-	    !test_tsk_thread_flag(p, TIF_EXT_USER_EXIT_JB))
+	start = start_tsc ? lkl_pf_tsc_ns(start_tsc) : 0;
+	if (!start)
+		start = lkl_pf_now_ns();
+	if (!start)
 		return;
-	regs = task_pt_regs(p);
-	nr = syscall_get_nr(p, regs);
-	if (nr < 0)
-		return;
-	lkl_pf_rec(PF_WAIT_SYSCALL, p->pid, now, now, nr, p->thread.ia32_syscall, 0);
-	if (path != 2) {
-		syscall_get_arguments(p, regs, args);
-		lkl_pf_rec(PF_WAIT_ARGS, p->pid, now, now, args[0], args[1], args[2]);
+	if (p->thread.ext_user_active && p->thread.ext_user_is_syscall &&
+	    test_tsk_thread_flag(p, TIF_EXT_USER_EXIT_JB)) {
+		struct pt_regs *regs = task_pt_regs(p);
+		unsigned int syscall = syscall_get_nr(p, regs);
+
+		if (syscall < nr) {
+			unsigned long args[6];
+
+			nr = syscall;
+			ia32 = p->thread.ia32_syscall;
+			syscall_get_arguments(p, regs, args);
+			object = args[0];
+			/* Preserve both object coordinates for fd ioctls and futex. */
+			if (nr == (ia32 ? 54 : 16))
+				object = (u64)(u32)args[1] << 32 | (u32)args[0];
+			else if ((!ia32 && nr == 202) ||
+				 (ia32 && (nr == 240 || nr == 422)))
+				object = (u64)(u16)args[1] << 48 |
+					 (args[0] & ((1ULL << 48) - 1));
+		}
 	}
+	w->attrs = state | (u64)class << 32 | (u64)cpu << 40 |
+		   (u64)ia32 << 48 | (u64)nr << 49;
+	w->site = site;
+	w->object = object;
+	w->post = 0;
+	w->sem_return = 0;
+	w->token = 0;
+	w->waker = 0;
+	w->wake_flags = 0;
+	w->wake_path = 15;
+	WRITE_ONCE(w->wake, 0);
+	WRITE_ONCE(ti->pf_sched_post, 1); /* armed; not a post timestamp */
+	/* Wake can race the dequeue on another CPU. Publish all state first. */
+	smp_store_release(&w->start, start);
 }
 
-static __always_inline void lkl_pf_sched_continue(struct task_struct *p,
-						 unsigned int path)
+static __always_inline u32 lkl_pf_wait_delta(u64 from, u64 to, u32 mask,
+					   unsigned int shift)
 {
-	u64 now = lkl_pf_now_ns();
+	u64 delta;
 
-	if (lkl_pf_on(now) && p->pid)
-		lkl_pf_rec(PF_WAIT_CONTINUE, p->pid, now, now,
-			   (unsigned long)task_thread_info(p)->sched_sem, path,
-			   raw_smp_processor_id());
+	if (!from || to < from)
+		return mask;
+	delta = (to - from) >> shift;
+	return delta < mask ? delta : mask - 1;
+}
+
+void lkl_pf_wait_finish(struct task_struct *p)
+{
+	struct thread_info *ti = task_thread_info(p);
+	struct lkl_pf_wait *w = &ti->pf_wait;
+	u64 start = READ_ONCE(w->start), now, wake;
+	u32 tail;
+
+	if (!start)
+		return;
+	WRITE_ONCE(w->start, 0);
+	WRITE_ONCE(ti->pf_sched_post, 0);
+	now = lkl_pf_now_ns();
+	if (now < start || (!lkl_pf_on(start) && !lkl_pf_on(now)))
+		return;
+
+	wake = smp_load_acquire(&w->wake);
+	tail = lkl_pf_wait_delta(w->token, now, 0xffffff, 4);
+	lkl_pf_rec(PF_WAIT_OUT, p->pid, start, now, w->attrs, w->site, w->object);
+	lkl_pf_rec(PF_WAIT_PATH, p->pid, start, now,
+		   (u64)w->waker << 32 | lkl_pf_wait_delta(start, wake, U32_MAX, 0),
+		   (u64)lkl_pf_wait_delta(w->sem_return, w->token, U32_MAX, 0) << 32 |
+			   lkl_pf_wait_delta(w->post, w->sem_return, U32_MAX, 0),
+		   (u64)tail << 40 | (u64)w->wake_path << 36 |
+			   (u64)(w->wake_flags & 0xfff) << 24 |
+			   ((unsigned long)ti->sched_sem & 0xffffff));
 }
 #else
 #define PF_SITE_DECL
@@ -5688,6 +5752,10 @@ context_switch(struct rq *rq, struct task_struct *prev,
 	switch_to(prev, next, prev);
 	barrier();
 
+#if defined(LKL_PF) && LKL_PF
+	/* We are back on the waiter stack; finish_task_switch may nest waits. */
+	lkl_pf_wait_finish(current);
+#endif
 	return finish_task_switch(prev);
 }
 
@@ -7296,9 +7364,6 @@ static void __sched notrace __schedule(int sched_mode PF_SITE_DECL)
 	struct rq_flags rf;
 	struct rq *rq;
 	int cpu;
-#if defined(LKL_PF) && LKL_PF
-	u64 pf_block_t = 0;
-#endif
 
 	cpu = smp_processor_id();
 	rq = cpu_rq(cpu);
@@ -7403,8 +7468,9 @@ static void __sched notrace __schedule(int sched_mode PF_SITE_DECL)
 			 * After this, schedule() must not care about p->state any more.
 			 */
 #if defined(LKL_PF) && LKL_PF
-			/* Stamp before publishing the dequeue to a remote waker. */
-			pf_block_t = lkl_pf_now_ns();
+			if (prev_state != TASK_DEAD &&
+			    !test_tsk_thread_flag(prev, TIF_SCHED_JB))
+				lkl_pf_wait_begin(prev, 0, pf_site, prev_state, 0, cpu);
 #endif
 			block_task(rq, prev, flags);
 			block = true;
@@ -7432,9 +7498,9 @@ picked:
 		/* A jump parks a native endpoint back in runnable userspace or
 		 * returns to a bind caller, not a sleeping continuation.
 		 */
-		if (prev_state != TASK_DEAD && !test_tsk_thread_flag(prev, TIF_SCHED_JB))
-			lkl_pf_sched_out(prev, block ? pf_block_t : lkl_pf_now_ns(),
-					 pf_site, prev_state, block ? 0 : 2, cpu);
+		if (!block && prev_state != TASK_DEAD &&
+		    !test_tsk_thread_flag(prev, TIF_SCHED_JB))
+			lkl_pf_wait_begin(prev, 0, pf_site, prev_state, 2, cpu);
 #endif
 		rq->nr_switches++;
 		/*
@@ -7474,10 +7540,15 @@ picked:
 
 		/* Also unlocks the rq: */
 		rq = context_switch(rq, prev, next, &rf);
-#if defined(LKL_PF) && LKL_PF
-		lkl_pf_sched_continue(current, 0);
-#endif
 	} else {
+#if defined(LKL_PF) && LKL_PF
+		if (block) {
+			struct thread_info *ti = task_thread_info(prev);
+
+			WRITE_ONCE(ti->pf_wait.start, 0);
+			WRITE_ONCE(ti->pf_sched_post, 0);
+		}
+#endif
 		rq_unpin_lock(rq, &rf);
 		__balance_callbacks(rq);
 		raw_spin_rq_unlock_irq(rq);
@@ -7701,7 +7772,7 @@ static bool __sched lkl_try_direct_block(struct task_struct *p PF_SITE_DECL)
 #endif
 	pinned_cpu = is_migration_disabled(p) ? cpu_of(rq) : -1;
 #if defined(LKL_PF) && LKL_PF
-	lkl_pf_sched_out(p, lkl_pf_now_ns(), pf_site, state, 1, cpu_of(rq));
+	lkl_pf_wait_begin(p, 0, pf_site, state, 1, cpu_of(rq));
 #endif
 	p->thread.ext_direct_blocked = true;
 	lkl_thread_clear_detached(cpu_of(rq));
@@ -7715,7 +7786,7 @@ static bool __sched lkl_try_direct_block(struct task_struct *p PF_SITE_DECL)
 	 */
 	lkl_thread_wait_blocked(p, pinned_cpu);
 #if defined(LKL_PF) && LKL_PF
-	lkl_pf_sched_continue(p, 1);
+	lkl_pf_wait_finish(p);
 #endif
 	return true;
 }

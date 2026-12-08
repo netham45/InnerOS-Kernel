@@ -5,14 +5,78 @@
 #define PF_PERIOD_MS 4000
 #endif
 #ifndef PF_WINDOW_MS
-#define PF_WINDOW_MS 250
+#define PF_WINDOW_MS 125
 #endif
 #ifndef PF_MAX_LINES
 #define PF_MAX_LINES 4000
 #endif
-#define PF_PERIOD_NS (PF_PERIOD_MS * 1000000ULL)
-#define PF_WINDOW_NS (PF_WINDOW_MS * 1000000ULL)
+#ifndef PF_TSC_KHZ
+#define PF_TSC_KHZ 1596300
+#endif
+#define PF_PERIOD_TSC (PF_PERIOD_MS * 1ULL * PF_TSC_KHZ)
+#define PF_WINDOW_TSC (PF_WINDOW_MS * 1ULL * PF_TSC_KHZ)
 #define PF_PATH_MAX 4096 /* bytes including NUL */
+
+#ifndef PF_TARGET_COMMS
+#define PF_TARGET_COMMS "SOTTR.exe,wineserver,Xwayland,kwin_wayland"
+#endif
+
+#if defined(LKL_PF) && LKL_PF
+/* Packed bridge between the guest syscall entry and its owning native vec. */
+enum lkl_pf_sys_stage {
+    LKL_PF_SYS_WAIT, LKL_PF_SYS_BIND, LKL_PF_SYS_IMPORT, LKL_PF_SYS_PREBODY,
+    LKL_PF_SYS_HANDLER, LKL_PF_SYS_EXPORT, LKL_PF_SYS_UNBIND, LKL_PF_SYS_RELEASE,
+    LKL_PF_SYS_VEC_PRE, LKL_PF_SYS_VEC_POST, LKL_PF_SYS_SECCOMP, LKL_PF_SYS_RUNNING,
+};
+
+struct lkl_pf_sys_stages {
+    unsigned long long words[3];
+    unsigned int flags;
+};
+
+static inline void lkl_pf_sys_duration(struct lkl_pf_sys_stages *out,
+                                       enum lkl_pf_sys_stage stage,
+                                       unsigned long long ns)
+{
+    unsigned int unit_shift = stage == LKL_PF_SYS_WAIT ||
+        stage == LKL_PF_SYS_HANDLER || stage == LKL_PF_SYS_RUNNING ? 7 : 5;
+    unsigned int shift = (stage & 3) * 16;
+    unsigned long long half = 1ULL << (unit_shift - 1);
+    unsigned long long value = ns > (0xfffeULL << unit_shift) - half ?
+        0xfffe : (ns + half) >> unit_shift;
+    unsigned long long *word = &out->words[stage >> 2];
+
+    *word = (*word & ~(0xffffULL << shift)) | (value << shift);
+    if (value == 0xfffe)
+        out->flags |= 1u << 13;
+}
+#endif
+
+#if defined(LKL_PF) && LKL_PF
+enum lkl_pf_fault_stage {
+    LKL_PF_FAULT_TOKEN, LKL_PF_FAULT_BIND, LKL_PF_FAULT_MMAP,
+    LKL_PF_FAULT_PROJ_LOCK, LKL_PF_FAULT_MM, LKL_PF_FAULT_PROJECT,
+    LKL_PF_FAULT_BACKOFF, LKL_PF_FAULT_INVALIDATE, LKL_PF_FAULT_PREFAULT,
+    LKL_PF_FAULT_TAIL, LKL_PF_FAULT_STAGE_COUNT,
+};
+
+/* Host stack storage lent to the synchronous guest fault entry. Each leg
+ * accumulates exact ns across retries; quantize once when emitting. */
+struct lkl_pf_fault {
+    unsigned long long ns[LKL_PF_FAULT_STAGE_COUNT], start;
+    unsigned int gtid, btid, vm_fault;
+    unsigned char vma_class, map_shortage;
+};
+
+static inline void lkl_pf_fault_add(struct lkl_pf_fault *pf,
+                                   enum lkl_pf_fault_stage stage,
+                                   unsigned long long start,
+                                   unsigned long long end)
+{
+    if (start && end >= start)
+        pf->ns[stage] += end - start;
+}
+#endif
 
 /* Also staged into the guest kernel to share the window configuration.
  * Guest callers use the host-op wrappers in <asm/lkl_pf.h>. */
@@ -26,6 +90,8 @@ struct lkl_pf_record {
 };
 _Static_assert(sizeof(struct lkl_pf_record) == 48, "PF record layout");
 
+struct lkl_ktask;
+
 #if defined(LKL_PF) && LKL_PF
 uint64_t lkl_pf_now_ns(void);
 uint64_t lkl_pf_tsc_ns(uint64_t tsc);
@@ -33,7 +99,12 @@ uint32_t lkl_pf_btid(void);
 /* The caller must pin td, or otherwise know that it is still live. */
 uint32_t lkl_pf_td_tid(unsigned long td);
 int lkl_pf_on(uint64_t t);
-static inline uint64_t lkl_pf_window(uint64_t t) { return t / PF_PERIOD_NS; }
+/* Resolve a saved host-ns stamp to its TSC-domain window. */
+uint64_t lkl_pf_window(uint64_t t);
+/* The supplied endpoint or native thread must remain live through the read. */
+int lkl_pf_target_for(const struct lkl_ktask *kt);
+int lkl_pf_target_td(void *td);
+int lkl_pf_current_target(void);
 /* t0 selects the window, or t1 if t0's window is not accepting records.
  * A sampled span may begin before the window or end after it. */
 void lkl_pf_rec(uint32_t kind, uint32_t tid, uint64_t t0, uint64_t t1,
@@ -53,6 +124,9 @@ static inline uint32_t lkl_pf_btid(void) { return 0; }
 static inline uint32_t lkl_pf_td_tid(unsigned long td) { return 0; }
 static inline int lkl_pf_on(uint64_t t) { return 0; }
 static inline uint64_t lkl_pf_window(uint64_t t) { return 0; }
+static inline int lkl_pf_target_for(const struct lkl_ktask *kt) { return 0; }
+static inline int lkl_pf_target_td(void *td) { return 0; }
+static inline int lkl_pf_current_target(void) { return 0; }
 static inline void lkl_pf_rec(uint32_t kind, uint32_t tid, uint64_t t0, uint64_t t1,
                               uint64_t a, uint64_t b, uint64_t c) {}
 static inline uint64_t lkl_pf_path(uint64_t t, const char *path) { return 0; }

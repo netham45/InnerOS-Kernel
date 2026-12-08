@@ -52,6 +52,9 @@ lkl_sv_sendsig(void *catcher, void *ksi, void *mask)
     void *tf = TD_FRAME(td);
     struct vec_call c;
     int forward = 0;
+#if defined(LKL_PF) && LKL_PF
+    struct lkl_pf_fault pf;
+#endif
 
     (void)catcher;
     (void)mask;
@@ -60,7 +63,7 @@ lkl_sv_sendsig(void *catcher, void *ksi, void *mask)
         return;                                 /* nothing can deliver it: the signal is consumed */
     }
 #if defined(LKL_PF) && LKL_PF
-    vec_pf_entry(kt, tf, is_hardware(signo, code) ? LKL_PF_CPU_PC_TRAP : LKL_PF_CPU_PC_ENTRY);
+    vec_pf_entry(kt, tf, is_hardware(signo, code) ? LKL_PF_CPU_PC_TRAP : LKL_PF_CPU_PC_ENTRY, 0);
 #endif
     if (signo == (int)VK->k_LKL_KICK_SIG) {
         __atomic_store_n(&kt->kick_pending, 0, __ATOMIC_SEQ_CST);     /* this delivery is the wake */
@@ -69,6 +72,9 @@ lkl_sv_sendsig(void *catcher, void *ksi, void *mask)
     } else if (is_hardware(signo, code) && trapno == (int)VK->k_T_PAGEFLT &&
                (signo == BSD_SIGSEGV || signo == BSD_SIGBUS)) {
         c.kind = VC_PFAULT;
+#if defined(LKL_PF) && LKL_PF
+        vec_pf_fault_begin(&c, &pf, kt);
+#endif
         c.address = addr;
         c.error_code = (u32)TF64(tf, tf_err);
         VEC_STAT(page_faults);

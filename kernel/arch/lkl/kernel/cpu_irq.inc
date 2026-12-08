@@ -703,7 +703,7 @@ int lkl_cpu_try_run_irq(int irq)
 	int ret;
 
 	/* A free CPU0 or a recursive CPU0 entry can deliver directly. */
-	pf_token_event(TOKEN_REQUEST, 0, PF_TOKEN_TRY, NULL);
+	PF_TOKEN_STAMP(pf_request);
 	ret = __cpu_try_get_lock(1, LKL_CPU_PROBE, 0, true, 0, &cpu);
 	if (!ret || ret == -EAGAIN) {
 		__cpu_try_get_unlock(ret, 1);
@@ -713,7 +713,8 @@ int lkl_cpu_try_run_irq(int irq)
 	if (ret == 1 && cpu->count == 1)
 		cpu->acct_hint = LKL_CPU_ACCT_HOLD_IRQ + 1;
 	if (ret > 0)
-		pf_token_acquired(0, cpu->count, PF_TOKEN_TRY, 0, cpu->acct_start);
+		pf_token_acquired(0, cpu->count, PF_TOKEN_TRY, 0, NULL,
+				  pf_request, cpu->acct_start);
 	__cpu_try_get_unlock(ret, 1);
 	if (ret > 0 && cpu->count == 1)
 		lkl_cpu_enter(cpu);
@@ -1043,8 +1044,7 @@ void lkl_cpu_idle_release(int nr)
 	for (;;) {
 		unsigned int wake, gate;
 
-		pf_token_event(TOKEN_REQUEST, nr, PF_TOKEN_IDLE, NULL);
-		pf_token_event(TOKEN_ENQUEUE, nr, PF_TOKEN_CARRIER, sem);
+		PF_TOKEN_STAMP(pf_request);
 		wake = lkl_cpu_carrier_wait(cpu, sem);
 
 		/* Inherited ownership keeps the CPU live even after close. */
@@ -1069,7 +1069,8 @@ void lkl_cpu_idle_release(int nr)
 		__atomic_fetch_and(&cpu->carrier_wake, ~LKL_IDLE_WAITING,
 				   __ATOMIC_RELEASE);
 		lkl_cpu_commit_hold(cpu, self, false);
-		pf_token_acquired(nr, cpu->count, PF_TOKEN_IDLE, PF_TOKEN_CARRIER, cpu->acct_start);
+		pf_token_acquired(nr, cpu->count, PF_TOKEN_IDLE, PF_TOKEN_CARRIER, sem,
+				  pf_request, cpu->acct_start);
 		lkl_cpu_clear_slow_locked(cpu);
 		lkl_ops->mutex_unlock(cpu_lock);
 		__sync_fetch_and_sub(&cpu_shutdown_gate, 1);
@@ -1100,6 +1101,8 @@ int lkl_cpu_init(void)
 	cpu_lock = lkl_ops->mutex_alloc(LKL_MUTEX_NOUNWIND);
 	cpu_sem = lkl_ops->sem_alloc(0);
 	cpu_advisory_sem = lkl_ops->sem_alloc(0);
+	pf_token_tag_sem(cpu_sem);
+	pf_token_tag_sem(cpu_advisory_sem);
 	cpu_shutdown_sem = lkl_ops->sem_alloc(0);
 
 	if (!cpu_lock || !cpu_sem || !cpu_advisory_sem || !cpu_shutdown_sem) {
@@ -1116,10 +1119,11 @@ int lkl_cpu_try_run_irq(int irq)
 {
 	int ret;
 
-	pf_token_event(TOKEN_REQUEST, 0, PF_TOKEN_TRY, NULL);
+	PF_TOKEN_STAMP(pf_request);
 	ret = __cpu_try_get_lock(1, false);
 	if (ret > 0)
-		pf_token_acquired(0, cpu.count, PF_TOKEN_TRY, 0, lkl_cpu_acct_acquired_tsc());
+		pf_token_acquired(0, cpu.count, PF_TOKEN_TRY, 0, NULL,
+				  pf_request, lkl_cpu_acct_acquired_tsc());
 	if (ret == 1 && cpu.count == 1)
 		cpu.acct_hint = LKL_CPU_ACCT_HOLD_IRQ + 1;
 	if (!ret) {
@@ -1247,6 +1251,7 @@ int lkl_cpu_init(void)
 {
 	cpu.lock = lkl_ops->mutex_alloc(0);
 	cpu.sem = lkl_ops->sem_alloc(0);
+	pf_token_tag_sem(cpu.sem);
 	cpu.shutdown_sem = lkl_ops->sem_alloc(0);
 
 	if (!cpu.lock || !cpu.sem || !cpu.shutdown_sem) {

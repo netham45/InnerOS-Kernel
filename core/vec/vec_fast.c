@@ -26,12 +26,7 @@
 #include "lkl_host.h"
 
 #if defined(LKL_PF) && LKL_PF
-#include "lkl_pf.h"
-enum {
-#define PF_KIND(name, value, desc) name = value,
-#include "lkl_pf_kinds_wait.h"
-#undef PF_KIND
-};
+void vec_pf_fast_futex_outcome(struct lkl_ktask *kt, u32 outcome);
 #endif
 
 /* The kernel entry points (kernel/arch/lkl/kernel/external_handles.inc), lease-free, callable on the endpoint thread. */
@@ -408,18 +403,7 @@ futex_frame(void *arg)
 #define FFXS(f) __atomic_add_fetch(&ffx.f, 1, __ATOMIC_RELAXED)
 
 #if defined(LKL_PF) && LKL_PF
-static void
-vec_pf_fast_futex(u32 tid, u64 start, u64 addr, u64 op, u32 outcome)
-{
-    if (start) {
-        u64 end = lkl_pf_now_ns();
-
-        if (lkl_pf_on(end) && lkl_pf_window(start) == lkl_pf_window(end))
-            lkl_pf_rec(FUTEX_FAST, tid, start, end, addr, op, outcome);
-    }
-}
-#define PF_FAST_FUTEX(outcome) vec_pf_fast_futex(kt->linux_tid, pf_start, \
-                                               ia32 ? (u32)regs->rbx : regs->rdi, op, outcome)
+#define PF_FAST_FUTEX(outcome) vec_pf_fast_futex_outcome(kt, outcome)
 #else
 #define PF_FAST_FUTEX(outcome) do { } while (0)
 #endif
@@ -437,9 +421,6 @@ fast_futex(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int ia32)
     int r;
     u64 op = ia32 ? (u32)regs->rcx : regs->rsi;
     u32 bitset = ia32 ? (u32)regs->rbp : (u32)regs->r9;
-#if defined(LKL_PF) && LKL_PF
-    u64 pf_start;
-#endif
 
     if (!(__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_FUTEX))
         return VF_NORMAL;
@@ -447,11 +428,6 @@ fast_futex(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int ia32)
         return VF_NORMAL;
     if (!(op == 0x81 || (op == 0x8a && bitset != 0)))
         return VF_NORMAL;
-#if defined(LKL_PF) && LKL_PF
-    pf_start = lkl_pf_now_ns();
-    if (!lkl_pf_on(pf_start))
-        pf_start = 0;
-#endif
     FFXS(attempts);
     __atomic_add_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
     if (!(__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_FUTEX) || !fast_quiet(td, kt)) {     /* Dekker with quiesce, as above */

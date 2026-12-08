@@ -52,16 +52,11 @@
 #include <linux/magic.h>
 #include <linux/sched/clock.h>
 #include <asm/lkl_pf.h>
+#include <asm/vdso.h>
 enum {
 #define PF_KIND(name, value, desc) name = value,
 #include <lkl_pf_kinds_sys.h>
-#include <lkl_pf_kinds_wait.h>
 #undef PF_KIND
-};
-
-enum sys_pf_stage {
-	PF_SYS_WAIT = 1, PF_SYS_BIND, PF_SYS_IMPORT, PF_SYS_PREBODY,
-	PF_SYS_HANDLER, PF_SYS_EXPORT, PF_SYS_UNBIND, PF_SYS_RELEASE,
 };
 
 static u64 sys_pf_active_stamp(u64 cycles)
@@ -71,19 +66,11 @@ static u64 sys_pf_active_stamp(u64 cycles)
 	return lkl_pf_on(now) ? now : 0;
 }
 
-static u64 sys_pf_start(u64 cycles, u64 end)
+static void sys_pf_cycles(struct lkl_pf_sys_stages *pf, enum lkl_pf_sys_stage stage,
+			  u64 start, u64 end)
 {
-	u64 start = lkl_pf_tsc_ns(cycles);
-
-	return start && start <= end ? start : end;
-}
-
-static void sys_pf_stage(u32 tid, unsigned long nr, unsigned int stage,
-			 u64 start, u64 end, u64 runtime)
-{
-	if (end)
-		lkl_pf_rec(SYS_STAGE, tid, sys_pf_start(start, end), end,
-			   stage, nr, runtime);
+	if (pf && start && start <= end)
+		lkl_pf_sys_duration(pf, stage, lkl_tsc_cycles_to_ns(end - start));
 }
 
 /* Same charge as the detached scheduler, but read-only: no rq lock or
@@ -186,12 +173,6 @@ static bool sys_pf_scalar_fd(unsigned long nr, bool ia32)
 	default:
 		return false;
 	}
-}
-
-static bool sys_pf_futex(unsigned long nr, bool ia32)
-{
-	return nr == 449 || (nr >= 454 && nr <= 456) ||
-		(ia32 ? nr == 240 || nr == 422 : nr == 202);
 }
 #endif
 
@@ -838,18 +819,16 @@ static long lkl_ext_ptrace_seccomp_audit_enter(struct pt_regs *regs)
 		return -1;
 	if (test_thread_flag(TIF_SECCOMP)) {
 #if defined(LKL_PF) && LKL_PF
-		u64 start = lkl_pf_now_ns();
+		struct lkl_pf_sys_stages *pf = current->thread.pf_sys;
+		u64 start = pf ? lkl_cpu_acct_tsc() : 0;
 #endif
 		int decision = __secure_computing(NULL);
 
 #if defined(LKL_PF) && LKL_PF
-		u64 end = lkl_pf_now_ns();
-
-		if (lkl_pf_on(end)) {
-			if (!start || lkl_pf_window(start) != lkl_pf_window(end))
-				start = end;
-			lkl_pf_rec(SYS_SECCOMP_SPAN, current->pid, start, end,
-				   nr, (u64)(s64)decision, 0);
+		if (pf) {
+			sys_pf_cycles(pf, LKL_PF_SYS_SECCOMP, start, lkl_cpu_acct_tsc());
+			if (decision == -1)
+				pf->flags |= 0x100;
 		}
 #endif
 		if (decision == -1)
@@ -1432,9 +1411,8 @@ static void lkl_ext_run_guarded(void)
 	unsigned int acct_nr;
 	long action;
 #if defined(LKL_PF) && LKL_PF
+	struct lkl_pf_sys_stages *pf = thread->pf_sys;
 	u64 pf_export = 0;
-	unsigned long pf_nr = 0;
-	u32 pf_tid = 0;
 #endif
 
 	u64 *step = thread->ext_user_is_syscall ?
@@ -1463,13 +1441,8 @@ static void lkl_ext_run_guarded(void)
 		nr = thread->ia32_syscall ? (u32)regs->rax : regs->rax;
 		acct_nr = nr < 512 ? (unsigned int)nr : 511U;
 #if defined(LKL_PF) && LKL_PF
-		pf_nr = nr;
-		pf_tid = current->pid;
-		if (step) {
-			u64 now = sys_pf_active_stamp(step[2]);
-
-			sys_pf_stage(pf_tid, pf_nr, PF_SYS_IMPORT, step[1], now, 0);
-		}
+		if (pf && step)
+			sys_pf_cycles(pf, LKL_PF_SYS_IMPORT, step[1], step[2]);
 #endif
 		ptregs->orig_ax = nr;
 		lkl_kobs_syscall_attempt(ptregs->orig_ax);
@@ -1478,25 +1451,20 @@ static void lkl_ext_run_guarded(void)
 		if ((long)nr != -1) {
 #if defined(LKL_PF) && LKL_PF
 			bool ia32 = thread->ia32_syscall;
-			u64 pf_body_start, pf_runtime0 = U64_MAX, pf_arg0 = 0, pf_op = 0;
-			u64 pf_prebody_end = lkl_cpu_acct_tsc();
-			u64 now = sys_pf_active_stamp(pf_prebody_end);
-			bool futex = sys_pf_futex(nr, ia32);
+			u64 pf_runtime0 = U64_MAX;
 
-			if (step)
-				sys_pf_stage(pf_tid, pf_nr, PF_SYS_PREBODY, step[2], now, 0);
-			if (now && sys_pf_scalar_fd(nr, ia32)) {
-				lkl_pf_fd(ia32 ? ptregs->bx : ptregs->di, now, pf_tid);
-				if (nr == (ia32 ? 255 : 233))
-					lkl_pf_fd(ptregs->dx, now, pf_tid);
+			if (sys_pf_scalar_fd(nr, ia32) && lkl_pf_target()) {
+				u64 now = sys_pf_active_stamp(lkl_cpu_acct_tsc());
+
+				if (now) {
+					u32 tid = current->pid;
+
+					lkl_pf_fd(ia32 ? ptregs->bx : ptregs->di, now, tid);
+					if (nr == (ia32 ? 255 : 233))
+						lkl_pf_fd(ptregs->dx, now, tid);
+				}
 			}
-			/* Capture arguments before handlers can overwrite the regs. */
-			if (futex) {
-				pf_arg0 = ia32 ? (u32)ptregs->bx : ptregs->di;
-				if (nr != 449 && nr < 454)
-					pf_op = (u32)(ia32 ? ptregs->cx : ptregs->si);
-			}
-			if (now)
+			if (pf)
 				pf_runtime0 = sys_pf_guest_runtime(current);
 #endif
 			if (step) {
@@ -1504,7 +1472,8 @@ static void lkl_ext_run_guarded(void)
 				lkl_cpu_acct_stage(current, acct_nr, step[3]);
 			}
 #if defined(LKL_PF) && LKL_PF
-			pf_body_start = step ? step[3] : lkl_cpu_acct_tsc();
+			if (pf && step)
+				sys_pf_cycles(pf, LKL_PF_SYS_PREBODY, step[2], step[3]);
 #endif
 			ptregs->ax = lkl_ext_invoke(ptregs, nr);
 			if (step) {
@@ -1513,29 +1482,26 @@ static void lkl_ext_run_guarded(void)
 					LKL_CPU_ACCT_KEY_EXPORT, step[4]);
 			}
 #if defined(LKL_PF) && LKL_PF
-			pf_export = step ? step[4] : lkl_cpu_acct_tsc();
-			now = sys_pf_active_stamp(pf_export);
-			if (now) {
-				u64 runtime = U64_MAX;
-
+			if (pf) {
+				pf_export = step ? step[4] : lkl_cpu_acct_tsc();
+				if (step)
+					sys_pf_cycles(pf, LKL_PF_SYS_HANDLER, step[3], pf_export);
 				if (pf_runtime0 != U64_MAX) {
 					u64 end_runtime = sys_pf_guest_runtime(current);
 
 					if (end_runtime != U64_MAX && end_runtime >= pf_runtime0)
-						runtime = end_runtime - pf_runtime0;
+						lkl_pf_sys_duration(pf, LKL_PF_SYS_RUNNING,
+								    end_runtime - pf_runtime0);
 				}
-				sys_pf_stage(pf_tid, nr, PF_SYS_HANDLER, pf_body_start, now, runtime);
-				if (futex)
-					lkl_pf_rec(FUTEX_CALL, pf_tid, sys_pf_start(pf_body_start, now),
-						   now, pf_arg0, (u64)nr << 32 | pf_op, ptregs->ax);
 			}
 #endif
 		} else {
 #if defined(LKL_PF) && LKL_PF
-			pf_export = lkl_cpu_acct_tsc();
-			if (step)
-				sys_pf_stage(pf_tid, pf_nr, PF_SYS_PREBODY, step[2],
-					     sys_pf_active_stamp(pf_export), 0);
+			if (pf) {
+				pf_export = lkl_cpu_acct_tsc();
+				if (step)
+					sys_pf_cycles(pf, LKL_PF_SYS_PREBODY, step[2], pf_export);
+			}
 #endif
 			lkl_kobs_syscall_rejected();
 		}
@@ -1544,8 +1510,7 @@ static void lkl_ext_run_guarded(void)
 	action = lkl_ext_finish_user(handle, current, regs);
 #if defined(LKL_PF) && LKL_PF
 	if (pf_export)
-		sys_pf_stage(pf_tid, pf_nr, PF_SYS_EXPORT, pf_export,
-			     sys_pf_active_stamp(lkl_cpu_acct_tsc()), 0);
+		sys_pf_cycles(pf, LKL_PF_SYS_EXPORT, pf_export, lkl_cpu_acct_tsc());
 #endif
 	thread->ext_user_action = action;
 	clear_thread_flag(TIF_EXT_USER_EXIT_JB);
@@ -1553,8 +1518,14 @@ static void lkl_ext_run_guarded(void)
 	BUG();
 }
 
+#if defined(LKL_PF) && LKL_PF
+static long lkl_ext_run_measured(struct lkl_external_task *handle,
+				struct lkl_ext_user_regs *regs, bool syscall,
+				struct lkl_pf_sys_stages *pf)
+#else
 static long lkl_ext_run(struct lkl_external_task *handle,
 			struct lkl_ext_user_regs *regs, bool syscall)
+#endif
 {
 	struct task_struct *task = lkl_ext_user_task_struct(handle);
 	struct thread_info *ti = task_thread_info(task);
@@ -1562,17 +1533,22 @@ static long lkl_ext_run(struct lkl_external_task *handle,
 
 	task->thread.ext_user_regs = regs;
 	task->thread.ext_user_is_syscall = syscall;
+#if defined(LKL_PF) && LKL_PF
+	task->thread.pf_sys = pf;
+#endif
 	set_ti_thread_flag(ti, TIF_EXT_USER_EXIT_JB);
 	lkl_ops->jmp_buf_set(&ti->ext_user_exit_jb, lkl_ext_run_guarded);
+#if defined(LKL_PF) && LKL_PF
+	task->thread.pf_sys = NULL;
+#endif
 	if (READ_ONCE(task->exit_state)) {
 		u64 acct_t0 = lkl_cpu_acct_tsc(), acct_t1;
 #if defined(LKL_PF) && LKL_PF
-		if (syscall && task->thread.ext_user_is_syscall) {
+		if (pf) {
 			u64 *step = lkl_external_task_acct_steps_slot(handle);
 
 			if (step && step[3] && !step[4])
-				sys_pf_stage(task->pid, (u32)task->thread.regs.orig_ax,
-					     PF_SYS_HANDLER, step[3], sys_pf_active_stamp(acct_t0), U64_MAX);
+				sys_pf_cycles(pf, LKL_PF_SYS_HANDLER, step[3], acct_t0);
 		}
 #endif
 
@@ -1593,17 +1569,27 @@ static long lkl_ext_run(struct lkl_external_task *handle,
 	return task->thread.ext_user_action;
 }
 
+#if defined(LKL_PF) && LKL_PF
+static long lkl_ext_run(struct lkl_external_task *handle,
+			struct lkl_ext_user_regs *regs, bool syscall)
+{
+	return lkl_ext_run_measured(handle, regs, syscall, NULL);
+}
+
+static long lkl_ext_user_syscall_measured(struct lkl_external_task *handle,
+					 struct lkl_ext_user_regs *regs,
+					 struct lkl_pf_sys_stages *pf)
+#else
 long lkl_ext_user_syscall(struct lkl_external_task *handle,
 			  struct lkl_ext_user_regs *regs)
+#endif
 {
 	long ret;
 	u64 *step;
 	struct task_struct *held_task = NULL;
 	u64 held0 = 0;
 #if defined(LKL_PF) && LKL_PF
-	struct lkl_ext_acct_stamps *pf_stamps;
-	unsigned long pf_nr;
-	u32 pf_tid;
+	struct lkl_ext_acct_stamps *pf_stamps = NULL;
 #endif
 
 	if (!handle || !regs)
@@ -1615,22 +1601,25 @@ long lkl_ext_user_syscall(struct lkl_external_task *handle,
 		return ret;
 	}
 #if defined(LKL_PF) && LKL_PF
-	pf_stamps = lkl_external_task_acct_slot(handle);
-	pf_nr = regs->rax & LKL_NR_IA32_TAG ? (u32)regs->rax : regs->rax;
-	pf_tid = current->pid;
-	step = lkl_external_task_acct_steps_slot(handle);
-	if (step && pf_stamps) {
-		sys_pf_stage(pf_tid, pf_nr, PF_SYS_WAIT, pf_stamps->enter_tsc,
-			     sys_pf_active_stamp(pf_stamps->acquired_tsc), 0);
-		sys_pf_stage(pf_tid, pf_nr, PF_SYS_BIND, step[0],
-			     sys_pf_active_stamp(step[1]), 0);
+	if (pf) {
+		pf_stamps = lkl_external_task_acct_slot(handle);
+		step = lkl_external_task_acct_steps_slot(handle);
+		if (step && pf_stamps) {
+			sys_pf_cycles(pf, LKL_PF_SYS_WAIT, pf_stamps->enter_tsc,
+				      pf_stamps->acquired_tsc);
+			sys_pf_cycles(pf, LKL_PF_SYS_BIND, step[0], step[1]);
+		}
 	}
 #endif
 	if (unlikely(READ_ONCE(sclat_on))) {
 		held_task = current;
 		held0 = held_task->se.sum_exec_runtime;
 	}
+#if defined(LKL_PF) && LKL_PF
+	ret = lkl_ext_run_measured(handle, regs, true, pf);
+#else
 	ret = lkl_ext_run(handle, regs, true);
+#endif
 	lkl_sigstat_syscall_exit(current, (long)(regs->orig_rax & 0xffff), (long)regs->rax);
 	step = lkl_external_task_acct_steps_slot(handle);
 	if (step) {
@@ -1642,14 +1631,10 @@ long lkl_ext_user_syscall(struct lkl_external_task *handle,
 	}
 	lkl_ext_user_end_acct(handle);
 #if defined(LKL_PF) && LKL_PF
-	if (step && pf_stamps) {
-		u64 now = lkl_pf_now_ns();
-
-		if (lkl_pf_on(now)) {
-			sys_pf_stage(pf_tid, pf_nr, PF_SYS_UNBIND, step[5],
-				     sys_pf_active_stamp(pf_stamps->released_tsc), 0);
-			sys_pf_stage(pf_tid, pf_nr, PF_SYS_RELEASE, pf_stamps->released_tsc, now, 0);
-		}
+	if (pf_stamps && step) {
+		sys_pf_cycles(pf, LKL_PF_SYS_UNBIND, step[5], pf_stamps->released_tsc);
+		sys_pf_cycles(pf, LKL_PF_SYS_RELEASE, pf_stamps->released_tsc,
+			      lkl_cpu_acct_tsc());
 	}
 #endif
 	if (unlikely(held_task)) {
@@ -1660,6 +1645,22 @@ long lkl_ext_user_syscall(struct lkl_external_task *handle,
 		lkl_ext_diag_count(LKL_DIAG_STAGE_SYSCALL_RESULT, regs->rax, ret);
 	return ret;
 }
+
+#if defined(LKL_PF) && LKL_PF
+long lkl_ext_user_syscall_pf(struct lkl_external_task *handle,
+			    struct lkl_ext_user_regs *regs, struct lkl_pf_sys_stages *pf);
+long lkl_ext_user_syscall_pf(struct lkl_external_task *handle,
+			    struct lkl_ext_user_regs *regs, struct lkl_pf_sys_stages *pf)
+{
+	return lkl_ext_user_syscall_measured(handle, regs, pf);
+}
+
+long lkl_ext_user_syscall(struct lkl_external_task *handle,
+			  struct lkl_ext_user_regs *regs)
+{
+	return lkl_ext_user_syscall_measured(handle, regs, NULL);
+}
+#endif
 
 long lkl_ext_user_resume(struct lkl_external_task *handle,
 			 struct lkl_ext_user_regs *regs)

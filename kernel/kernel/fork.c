@@ -89,6 +89,7 @@
 #include <asm/ext_user.h>
 #include <asm/ext_user_mm.h>
 #include <asm/cpu_acct.h>
+#include <asm/lkl_pf.h>
 #include <linux/signalfd.h>
 #include <linux/uprobes.h>
 #include <linux/aio.h>
@@ -2757,6 +2758,7 @@ static __latent_entropy struct task_struct *__copy_process(
 	} else {
 		p->group_leader = p;
 		p->tgid = p->pid;
+		lkl_pf_target_comm_changed(p);
 	}
 
 	p->nr_dirtied = 0;

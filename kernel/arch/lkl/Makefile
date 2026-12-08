@@ -145,6 +145,9 @@ ifneq ($(findstring -DLKL_PF=1,$(KCFLAGS)),)
 LKL_ENTRY_POINTS += lkl_pf_guest_clocks lkl_pf_guest_tsc_ns \
 	lkl_pf_mem_window lkl_pf_blk_gtid lkl_pf_resolve_user_pc lkl_pf_kpc_request \
 	lkl_pf_host_gtid
+LKL_ENTRY_POINTS += lkl_ext_user_syscall_pf
+LKL_ENTRY_POINTS += lkl_ext_user_page_fault_pf
+LKL_ENTRY_POINTS += lkl_pf_group_target
 endif
 
 ifeq ($(CONFIG_LKL_SMP),y)

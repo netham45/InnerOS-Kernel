@@ -2,6 +2,6 @@ PF_KIND(PC, 0x100, "a=remote user RIP; b=flags (1=valid,2=irq_sample inference,4
 PF_KIND(VMA, 0x101, "a=VMA start; b=VMA end exclusive; c=file offset in bytes; tid=guest TGID")
 PF_KIND(VMA_PATH, 0x102, "a=VMA start; b=VMA end exclusive; c=path hash; tid=guest TGID")
 PF_KIND(KPC, 0x103, "a=guest-kernel poll caller PC; b=PC valid; c=runtime lkl_cpu_get address")
-PF_KIND(PC_ENTRY, 0x104, "a=user RIP at native syscall or signal entry; b=user RSP; c=BSD TID:guest TGID (32 bits each)")
+PF_KIND(PC_ENTRY, 0x104, "a=target user RIP at every 8th native syscall per thread or every signal entry during capture windows; b=user RSP; c=BSD TID:guest TGID (32 bits each)")
 PF_KIND(PC_STATE, 0x105, "a=remote user RSP; b=last window-local core entry RIP; c=last window-local core entry RSP; t=same tick as PC")
-PF_KIND(PC_TRAP, 0x106, "a=user RIP at native fault/trap; b=user RSP; c=BSD TID:guest TGID (32 bits each)")
+PF_KIND(PC_TRAP, 0x106, "a=target user RIP at native fault/trap; b=user RSP; c=BSD TID:guest TGID (32 bits each)")

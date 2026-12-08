@@ -1,16 +1,16 @@
 /* X-macro records for native faults, storage and guest memory pressure. */
-PF_KIND(MEM_FAULT, 0x600, "a=fault virtual address; b=x86 PF error bits; c=BSD tid")
-PF_KIND(MEM_FAULT_GUEST, 0x601, "a=fault virtual address; b=x86 PF error bits; c=signed guest resume result")
-PF_KIND(MEM_FAULT_TOKEN, 0x602, "a=fault virtual address; b=x86 PF error bits; c=0")
-PF_KIND(MEM_FAULT_BIND, 0x603, "a=fault virtual address; b=x86 PF error bits; c=0")
-PF_KIND(MEM_FAULT_MMAP, 0x604, "a=fault virtual address; b=x86 PF error bits; c=0 mmap read lock, 1 stack expansion including mmap write acquisition")
-PF_KIND(MEM_FAULT_PROJ_LOCK, 0x605, "a=fault virtual address; b=Linux FAULT_FLAG bits; c=projection lock stage")
-PF_KIND(MEM_FAULT_MM, 0x606, "a=fault virtual address; b=x86 PF error bits; c=Linux VM_FAULT result bits")
-PF_KIND(MEM_FAULT_PROJECT, 0x607, "a=fault virtual address; b=x86 PF error bits; c=signed projection result")
-PF_KIND(MEM_FAULT_BACKOFF, 0x608, "a=fault virtual address; b=x86 PF error bits; c=host shortage nap count")
-PF_KIND(MEM_FAULT_INVALIDATE, 0x609, "a=fault virtual address; b=x86 PF error bits; c=signed invalidation wait result")
-PF_KIND(MEM_FAULT_PREFAULT, 0x60a, "a=fault virtual address; b=x86 PF write bit; c=end address of speculative range or 0")
-PF_KIND(MEM_FAULT_TAIL, 0x60b, "a=fault virtual address; b=x86 PF error bits; c=1 same lease 2 reacquired lease")
+PF_KIND(MEM_FAULT, 0x600, "a=fault virtual address; b=x86 PF error bits0-31 | VMA class bits32-39 | ORed VM_FAULT bits40-62 | host MAP shortage bit63; c=signed guest disposition low32 | BSD TID high32")
+PF_KIND(MEM_FAULT_STAGES, 0x601, "a,b,c=192-bit low-word-first packed leg durations, rounded to nearest 64 ns and saturated to 19 bits each; bit190 reserved, bit191 overflow")
+/* MEM_FAULT VMA class: 0 unknown, 1 anon W, 2 anon RO, 3 private file X,
+ * 4 private file RO, 5 private file W, 6 shared or special.
+ *
+ * MEM_FAULT_STAGES shares MEM_FAULT's window, TID, t0 and t1. From the
+ * least significant bit of a, field offsets 0/19/38/57/76/95/114/133/152/171
+ * hold token queue, bind, mmap/stack expansion, projection lock, MM,
+ * projection, pre-token backoff, invalidation, prefault and tail. Retries
+ * accumulate before quantizing. Independent stages can be nested: projection
+ * includes its locks; MM includes reclaim and synchronous swap/file service.
+ */
 PF_KIND(MEM_FILE_FAULT_IO, 0x60c, "a=fault virtual address; b=file page index (readahead) or guest physical page (folio); c=dev_t high32 | uptodate bit8 | stage low8 (0 async readahead, 1 sync readahead, 2 folio lock, 3 read+wait)")
 PF_KIND(MEM_SWAP_FAULT, 0x60d, "a=fault page virtual address; b=Linux swap entry; c=VM_FAULT result bits")
 PF_KIND(MEM_SWAP_WAIT, 0x60e, "a=fault page virtual address; b=Linux swap entry; c=0 anon folio lock, 1 shmem folio lock, 2 shmem writeback")

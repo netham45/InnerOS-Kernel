@@ -28,6 +28,22 @@ static inline int arch_object_is_on_stack(const void *obj)
 	return addr >= stack && addr - stack < stack_size;
 }
 
+#if defined(LKL_PF) && LKL_PF
+struct lkl_pf_wait {
+	u64 start, wake, post, sem_return, token;
+	u64 attrs, site, object;
+	u32 waker;
+	u16 wake_flags;
+	u8 wake_path;
+};
+
+void lkl_pf_wait_begin(struct task_struct *p, u64 start_tsc, unsigned long site,
+		       unsigned int state, unsigned int class, unsigned int cpu);
+void lkl_pf_wait_wake(struct task_struct *p, u64 now, unsigned int path,
+		      unsigned int flags, u32 waker);
+void lkl_pf_wait_finish(struct task_struct *p);
+#endif
+
 struct thread_info {
 	struct task_struct *task;
 	unsigned long flags;
@@ -44,6 +60,10 @@ struct thread_info {
 #endif
 #endif
 	struct lkl_sem *sched_sem;
+#if defined(LKL_PF) && LKL_PF
+	struct lkl_pf_wait pf_wait;
+	unsigned long long pf_sched_post;	/* native sem_up stamps before publication */
+#endif
 	struct lkl_jmp_buf sched_jb;
 	struct lkl_jmp_buf ext_user_exit_jb;
 	bool dead;

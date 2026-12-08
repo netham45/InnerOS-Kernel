@@ -273,7 +273,7 @@ int get_futex_key(u32 __user *uaddr, unsigned int flags, union futex_key *key,
 	u64 pf_t = lkl_pf_now_ns();
 
 	/* Also sees individual words of vector waits, after their ABI parsing. */
-	if (lkl_pf_on(pf_t))
+	if (lkl_pf_on(pf_t) && lkl_pf_target())
 		lkl_pf_rec(PF_FUTEX_KEY, lkl_pf_gtid(), pf_t, pf_t, address, flags, rw);
 #endif
 

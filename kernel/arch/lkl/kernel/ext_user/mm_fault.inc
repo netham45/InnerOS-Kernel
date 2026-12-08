@@ -8,46 +8,33 @@
 #include <asm/hostshm.h>
 #if defined(LKL_PF) && LKL_PF
 #include <asm/lkl_pf.h>
-enum {
-#define PF_KIND(name, value, fields) name = value,
-#include <lkl_pf_kinds_mem.h>
-#undef PF_KIND
-};
+#include <lkl_pf.h>
 
-/* The guest's fault is sampled at entry; all its legs share this decision. */
-#define LKL_MEM_STAMP() (pf_t0 ? lkl_pf_now_ns() : 0)
-#define LKL_MEM_LEG(kind, start_ns, extra) do {				\
-	u64 __start = (start_ns);					\
-	if (__start)							\
-		lkl_pf_rec((kind), pf_tid, __start, lkl_pf_now_ns(),	\
-			   address, error_code, (extra));		\
+/* Only a sampled native entry lends an accumulator. All retries contribute
+ * to the same durations, including sleeps that release or migrate the lease. */
+#define LKL_MEM_PARAM , struct lkl_pf_fault *pf
+#define LKL_MEM_PASS(value) , (value)
+#define LKL_MEM_STAMP() (pf ? lkl_pf_now_ns() : 0)
+#define LKL_MEM_LEG(stage, start) do {					\
+	if (start)							\
+		lkl_pf_fault_add(pf, (stage), (start), lkl_pf_now_ns());	\
 } while (0)
-
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-static void lkl_pf_projection_locked(u64 start, u64 end, unsigned long address,
-				    unsigned int flags,
-				    enum lkl_projection_stage stage)
-{
-	u64 t0 = lkl_pf_tsc_ns(start);
-
-	if (lkl_pf_on(t0))
-		lkl_pf_rec(MEM_FAULT_PROJ_LOCK, lkl_pf_gtid(), t0,
-			   lkl_pf_tsc_ns(end), address, flags, stage);
-}
-#endif
-
-#define LKL_MEM_PROJECT_LOCK(ctx, stage, address, flags) do {		\
-	u64 __start = lkl_pf_now_ns();					\
-	bool __sample = lkl_pf_on(__start);				\
+#define LKL_MEM_TSC(stage, start, end) do {				\
+	if (pf)								\
+		lkl_pf_fault_add(pf, (stage), lkl_pf_tsc_ns(start),	\
+				 lkl_pf_tsc_ns(end));			\
+} while (0)
+#define LKL_MEM_PROJECT_LOCK(ctx, stage) do {				\
+	u64 __start = LKL_MEM_STAMP();					\
 	lkl_projection_lock((ctx), (stage));				\
-	if (__sample)							\
-		lkl_pf_rec(MEM_FAULT_PROJ_LOCK, lkl_pf_gtid(), __start,	\
-			   lkl_pf_now_ns(), (address), (flags), (stage));	\
+	LKL_MEM_LEG(LKL_PF_FAULT_PROJ_LOCK, __start);			\
 } while (0)
 #else
-#define LKL_MEM_LEG(kind, start_ns, extra) do { } while (0)
-#define LKL_MEM_PROJECT_LOCK(ctx, stage, address, flags) \
-	lkl_projection_lock((ctx), (stage))
+#define LKL_MEM_PARAM
+#define LKL_MEM_PASS(value)
+#define LKL_MEM_LEG(stage, start) do { } while (0)
+#define LKL_MEM_TSC(stage, start, end) do { } while (0)
+#define LKL_MEM_PROJECT_LOCK(ctx, stage) lkl_projection_lock((ctx), (stage))
 #endif
 #if defined(LKL_MM_DIAG) && LKL_MM_DIAG && defined(CONFIG_LKL_SMP)
 void lkl_cpu_relax_nap_sites(struct seq_file *m);
@@ -746,7 +733,8 @@ static bool lkl_kernel_prefault_memcg_ok(void) { return true; }
 #endif
 
 /* mmap_lock held for read.  Returns the end of the range this fault populated (0 = nothing); pages populated here may be projected writable. */
-static unsigned long lkl_kernel_prefault(struct vm_area_struct *vma, unsigned long address)
+static unsigned long lkl_kernel_prefault(struct vm_area_struct *vma,
+					 unsigned long address LKL_MEM_PARAM)
 {
 	struct thread_struct *t = &current->thread;
 	unsigned long page = address >> PAGE_SHIFT, a, end, window = (unsigned long)LKL_FAULT_AROUND_PAGES * PAGE_SIZE;
@@ -788,23 +776,16 @@ static unsigned long lkl_kernel_prefault(struct vm_area_struct *vma, unsigned lo
 		LKL_FAULT_ADD(class_blocks[7], (a - (address & PAGE_MASK)) / PAGE_SIZE - 1);
 		LKL_FAULT_ADD(class_cycles[7], lkl_cpu_acct_tsc() - start);
 	}
-#if defined(LKL_PF) && LKL_PF
-	{
-		u64 pf_start = lkl_pf_tsc_ns(start);
-
-		if (lkl_pf_on(pf_start))
-			lkl_pf_rec(MEM_FAULT_PREFAULT, lkl_pf_gtid(), pf_start,
-				   lkl_pf_now_ns(), address, LKL_EXT_USER_PF_WRITE,
-				   a > (address & PAGE_MASK) + PAGE_SIZE ? a : 0);
-	}
-#endif
+	LKL_MEM_TSC(LKL_PF_FAULT_PREFAULT, start, lkl_cpu_acct_tsc());
 	t->pf_last = (a - PAGE_SIZE) >> PAGE_SHIFT;	/* the next fault of a continuing run is the first page not populated */
 	return a > (address & PAGE_MASK) + PAGE_SIZE ? a : 0;
 }
 
 
 /* mmap_lock held for read.  End of the range (forward of the faulting page) this fault projects beyond the page itself; 0 = just the page. */
-static unsigned long lkl_kernel_fault_range(struct vm_area_struct *vma, unsigned long address, unsigned int flags)
+static unsigned long lkl_kernel_fault_range(struct vm_area_struct *vma,
+					    unsigned long address,
+					    unsigned int flags LKL_MEM_PARAM)
 {
 	unsigned long window = (unsigned long)LKL_FAULT_AROUND_PAGES * PAGE_SIZE;
 #ifdef CONFIG_LKL_EXT_USER_QUARTET
@@ -813,7 +794,7 @@ static unsigned long lkl_kernel_fault_range(struct vm_area_struct *vma, unsigned
 
 
 	if (flags & FAULT_FLAG_WRITE)
-		return lkl_kernel_prefault(vma, address);
+		return lkl_kernel_prefault(vma, address LKL_MEM_PASS(pf));
 #ifdef CONFIG_LKL_SMP
 	if ((READ_ONCE(lkl_kernel_faultaround_mode) & 1) && vma->vm_file &&
 	    !(vma->vm_flags & (VM_IO | VM_PFNMAP | VM_MIXEDMAP | VM_HUGETLB)))
@@ -983,7 +964,7 @@ late_initcall(lkl_faultaround_init);
  * -ESTALE asks the caller to use the original locked path after three races. */
 static int lkl_kernel_project_checked_page(struct mm_struct *mm,
 					    unsigned long address,
-					    unsigned int flags)
+					    unsigned int flags LKL_MEM_PARAM)
 {
 	struct lkl_ext_mm *context = mm->context.ext_user;
 	unsigned int attempt;
@@ -1042,7 +1023,7 @@ static int lkl_kernel_project_checked_page(struct mm_struct *mm,
 			if (page)
 				put_page(page);
 #endif
-			LKL_MEM_PROJECT_LOCK(context, P_FLUSH, address, flags);
+			LKL_MEM_PROJECT_LOCK(context, P_FLUSH);
 			lkl_kernel_flush_locked(context);
 			lkl_projection_unlock(context);
 			goto stale;
@@ -1061,7 +1042,7 @@ static int lkl_kernel_project_checked_page(struct mm_struct *mm,
 #endif
 #if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
 		if (!error) {
-			LKL_MEM_PROJECT_LOCK(context, P_AUDIT, address, flags);
+			LKL_MEM_PROJECT_LOCK(context, P_AUDIT);
 			lkl_kernel_audit_record_locked(context, op->address, op->length);
 			lkl_projection_unlock(context);
 		}
@@ -1113,10 +1094,11 @@ stale:
 #ifdef CONFIG_LKL_EXT_USER_QUARTET
 static int lkl_kernel_project_quartet(struct mm_struct *mm,
 #ifdef CONFIG_LKL_SMP
-	unsigned long address, unsigned int flags)
+	unsigned long address, unsigned int flags
 #else
-	unsigned long address, bool write_fault)
+	unsigned long address, bool write_fault
 #endif
+	LKL_MEM_PARAM)
 {
 	struct lkl_ext_mm *context = mm->context.ext_user;
 	struct lkl_ext_user_projection_slots group;
@@ -1136,15 +1118,7 @@ retry_after_split:
 	t_lock0 = lkl_cpu_acct_tsc();
 	lkl_projection_lock(context, P_INSTALL);
 	t_lock1 = lkl_cpu_acct_tsc();
-#if defined(LKL_PF) && LKL_PF
-	lkl_pf_projection_locked(t_lock0, t_lock1, address,
-#ifdef CONFIG_LKL_SMP
-				 flags,
-#else
-				 write_fault ? FAULT_FLAG_WRITE : 0,
-#endif
-				 P_INSTALL);
-#endif
+	LKL_MEM_TSC(LKL_PF_FAULT_PROJ_LOCK, t_lock0, t_lock1);
 	lkl_kernel_flush_locked(context);
 	t_flush = lkl_cpu_acct_tsc();
 	list_for_each_entry(projector, &context->projectors, link)
@@ -1250,10 +1224,11 @@ retry_after_split:
  * installation with notifier START and with queued revocations. */
 static int lkl_kernel_project_page(struct mm_struct *mm, unsigned long address,
 #ifdef CONFIG_LKL_SMP
-	unsigned int flags, unsigned long range_end)
+	unsigned int flags, unsigned long range_end
 #else
-	bool write_fault, unsigned long range_end)
+	bool write_fault, unsigned long range_end
 #endif
+	LKL_MEM_PARAM)
 {
 	struct lkl_ext_mm *context = mm->context.ext_user;
 	struct lkl_kernel_projector *projector, *target = NULL;
@@ -1264,7 +1239,7 @@ static int lkl_kernel_project_page(struct mm_struct *mm, unsigned long address,
 #ifndef CONFIG_LKL_EXT_USER_QUARTET
 	if (range_end <= (address & PAGE_MASK) + PAGE_SIZE) {
 #endif
-		error = lkl_kernel_project_checked_page(mm, address, flags);
+		error = lkl_kernel_project_checked_page(mm, address, flags LKL_MEM_PASS(pf));
 		if (error == -ESTALE) {
 #if defined(LKL_MM_DIAG) && LKL_MM_DIAG
 			LKL_DIAG_ADD(slow_installs, 1);
@@ -1282,19 +1257,14 @@ static int lkl_kernel_project_page(struct mm_struct *mm, unsigned long address,
 #endif
 #ifdef CONFIG_LKL_EXT_USER_QUARTET
 #ifdef CONFIG_LKL_SMP
-	return lkl_kernel_project_quartet(mm, address, flags);
+	return lkl_kernel_project_quartet(mm, address, flags LKL_MEM_PASS(pf));
 #else
-	return lkl_kernel_project_quartet(mm, address, write_fault);
+	return lkl_kernel_project_quartet(mm, address, write_fault LKL_MEM_PASS(pf));
 #endif
 #endif
 
 
-#ifdef CONFIG_LKL_SMP
-	LKL_MEM_PROJECT_LOCK(context, P_INSTALL, address, flags);
-#else
-	LKL_MEM_PROJECT_LOCK(context, P_INSTALL, address,
-			     write_fault ? FAULT_FLAG_WRITE : 0);
-#endif
+	LKL_MEM_PROJECT_LOCK(context, P_INSTALL);
 	lkl_kernel_flush_locked(context);
 	list_for_each_entry(projector, &context->projectors, link)
 		if (projector->tgid == task_tgid_nr(current)) {
@@ -1395,9 +1365,9 @@ retry:
 #endif
 	mmap_read_lock(mm);
 #ifdef CONFIG_LKL_SMP
-	error = lkl_kernel_project_page(mm, address, 0, 0);
+	error = lkl_kernel_project_page(mm, address, 0, 0 LKL_MEM_PASS(NULL));
 #else
-	error = lkl_kernel_project_page(mm, address, false, 0);
+	error = lkl_kernel_project_page(mm, address, false, 0 LKL_MEM_PASS(NULL));
 #endif
 	mmap_read_unlock(mm);
 #ifdef CONFIG_LKL_SMP
@@ -1442,7 +1412,7 @@ static long lkl_kernel_fault_signal(struct lkl_external_task *handle,
 }
 
 static long lkl_kernel_page_fault(struct lkl_external_task *handle, u64 address,
-	u32 error_code, struct lkl_ext_user_regs *regs, bool cpu_held)
+	u32 error_code, struct lkl_ext_user_regs *regs, bool cpu_held LKL_MEM_PARAM)
 {
 	unsigned int flags = FAULT_FLAG_DEFAULT | FAULT_FLAG_USER;
 	struct mm_struct *mm;
@@ -1453,11 +1423,7 @@ static long lkl_kernel_page_fault(struct lkl_external_task *handle, u64 address,
 	long result;
 	int error, code = SEGV_MAPERR;
 #if defined(LKL_PF) && LKL_PF
-	u64 pf_t0 = lkl_pf_tsc_ns(start), pf_leg, pf_tail;
-	u32 pf_tid = 0;
-
-	if (!lkl_pf_on(pf_t0))
-		pf_t0 = 0;
+	u64 pf_leg;
 #endif
 
 	if (!handle || !regs || error_code & ~(LKL_EXT_USER_PF_PRESENT |
@@ -1469,10 +1435,6 @@ static long lkl_kernel_page_fault(struct lkl_external_task *handle, u64 address,
 	if (error)
 		return error;
 	lease = lkl_cpu_acct_tsc();
-#if defined(LKL_PF) && LKL_PF
-	if (pf_t0)
-		pf_tid = lkl_pf_gtid();
-#endif
 	LKL_FAULT_ADD(calls, 1);
 	LKL_FAULT_ADD(wait_cycles, lease - start);
 	{
@@ -1482,14 +1444,13 @@ static long lkl_kernel_page_fault(struct lkl_external_task *handle, u64 address,
 
 		if (acquired >= start && lease >= acquired) {
 #if defined(LKL_PF) && LKL_PF
-			if (pf_t0 && !cpu_held) {
+			if (pf && !cpu_held) {
 				u64 pf_acquired = lkl_pf_tsc_ns(acquired);
-				u64 pf_lease = lkl_pf_tsc_ns(lease);
 
-				lkl_pf_rec(MEM_FAULT_TOKEN, pf_tid, pf_t0,
-					   pf_acquired, address, error_code, 0);
-				lkl_pf_rec(MEM_FAULT_BIND, pf_tid, pf_acquired,
-					   pf_lease, address, error_code, 0);
+				lkl_pf_fault_add(pf, LKL_PF_FAULT_TOKEN,
+						 lkl_pf_tsc_ns(start), pf_acquired);
+				lkl_pf_fault_add(pf, LKL_PF_FAULT_BIND,
+						 pf_acquired, lkl_pf_tsc_ns(lease));
 			}
 #endif
 			queue = acquired - start;
@@ -1540,7 +1501,7 @@ retry:
 	pf_leg = LKL_MEM_STAMP();
 #endif
 	mmap_read_lock(mm);
-	LKL_MEM_LEG(MEM_FAULT_MMAP, pf_leg, 0);
+	LKL_MEM_LEG(LKL_PF_FAULT_MMAP, pf_leg);
 	vma = find_vma(mm, address);
 	if (!vma)
 		goto bad_area;
@@ -1551,10 +1512,14 @@ retry:
 		pf_leg = LKL_MEM_STAMP();
 #endif
 		vma = expand_stack(mm, address);
-		LKL_MEM_LEG(MEM_FAULT_MMAP, pf_leg, 1);
+		LKL_MEM_LEG(LKL_PF_FAULT_MMAP, pf_leg);
 		if (!vma)
 			goto bad_area_unlocked;
 	}
+#if defined(LKL_PF) && LKL_PF
+	if (pf)
+		pf->vma_class = lkl_kernel_fault_class(vma) + 1;
+#endif
 	code = SEGV_ACCERR;
 	if (((flags & FAULT_FLAG_WRITE) && !(vma->vm_flags & VM_WRITE)) ||
 	    ((flags & FAULT_FLAG_INSTRUCTION) && !(vma->vm_flags & VM_EXEC)) ||
@@ -1585,10 +1550,10 @@ retry:
 	{
 		u64 end = lkl_cpu_acct_tsc();
 
+		LKL_MEM_TSC(LKL_PF_FAULT_MM, before, end);
 #if defined(LKL_PF) && LKL_PF
-		if (pf_t0)
-			lkl_pf_rec(MEM_FAULT_MM, pf_tid, lkl_pf_tsc_ns(before),
-				   lkl_pf_tsc_ns(end), address, error_code, fault);
+		if (pf)
+			pf->vm_fault |= (__force unsigned int)fault;
 #endif
 		before = end - before;
 	}
@@ -1629,7 +1594,7 @@ retry:
 		}
 		goto out;
 	}
-	range_end = lkl_kernel_fault_range(vma, address, flags);
+	range_end = lkl_kernel_fault_range(vma, address, flags LKL_MEM_PASS(pf));
 	before = lkl_cpu_acct_tsc();
 	{
 		const unsigned int fclass = lkl_kernel_fault_class(vma);
@@ -1637,9 +1602,10 @@ retry:
 		if (fclass == 0 && (address & PMD_MASK) >= vma->vm_start && (address & PMD_MASK) + PMD_SIZE <= vma->vm_end)
 			atomic_long_inc(&lkl_kernel_anon_w_2m);
 #ifdef CONFIG_LKL_SMP
-		error = lkl_kernel_project_page(mm, address, flags, range_end);
+		error = lkl_kernel_project_page(mm, address, flags, range_end LKL_MEM_PASS(pf));
 #else
-		error = lkl_kernel_project_page(mm, address, flags & FAULT_FLAG_WRITE, range_end);
+		error = lkl_kernel_project_page(mm, address, flags & FAULT_FLAG_WRITE,
+						range_end LKL_MEM_PASS(pf));
 #endif
 		LKL_FAULT_ADD(class_calls[fclass], 1);
 		LKL_FAULT_ADD(class_cycles[fclass], lkl_cpu_acct_tsc() - before);
@@ -1651,9 +1617,9 @@ project_unlocked:
 	pf_leg = LKL_MEM_STAMP();
 #endif
 	mmap_read_lock(mm);
-	LKL_MEM_LEG(MEM_FAULT_MMAP, pf_leg, 0);
+	LKL_MEM_LEG(LKL_PF_FAULT_MMAP, pf_leg);
 	vma = vma_lookup(mm, address);
-	range_end = vma ? lkl_kernel_fault_range(vma, address, flags) : 0;
+	range_end = vma ? lkl_kernel_fault_range(vma, address, flags LKL_MEM_PASS(pf)) : 0;
 	before = lkl_cpu_acct_tsc();
 	{
 		const unsigned int fclass = vma ? lkl_kernel_fault_class(vma) : 5;
@@ -1661,9 +1627,10 @@ project_unlocked:
 		if (vma && fclass == 0 && (address & PMD_MASK) >= vma->vm_start && (address & PMD_MASK) + PMD_SIZE <= vma->vm_end)
 			atomic_long_inc(&lkl_kernel_anon_w_2m);
 #ifdef CONFIG_LKL_SMP
-		error = lkl_kernel_project_page(mm, address, flags, range_end);
+		error = lkl_kernel_project_page(mm, address, flags, range_end LKL_MEM_PASS(pf));
 #else
-		error = lkl_kernel_project_page(mm, address, flags & FAULT_FLAG_WRITE, range_end);
+		error = lkl_kernel_project_page(mm, address, flags & FAULT_FLAG_WRITE,
+						range_end LKL_MEM_PASS(pf));
 #endif
 		LKL_FAULT_ADD(class_calls[fclass], 1);
 		LKL_FAULT_ADD(class_cycles[fclass], lkl_cpu_acct_tsc() - before);
@@ -1672,7 +1639,7 @@ project_unlocked:
 projected:
 	LKL_FAULT_ADD(project_calls, 1);
 	LKL_FAULT_ADD(project_cycles, lkl_cpu_acct_tsc() - before);
-	LKL_MEM_LEG(MEM_FAULT_PROJECT, pf_t0 ? lkl_pf_tsc_ns(before) : 0, (u64)(s64)error);
+	LKL_MEM_TSC(LKL_PF_FAULT_PROJECT, before, lkl_cpu_acct_tsc());
 #ifdef CONFIG_LKL_SMP
 	if (error == -EFAULT) {
 		/* A zap or permission change can race handle_mm_fault even while
@@ -1696,7 +1663,7 @@ projected:
 		pf_leg = LKL_MEM_STAMP();
 #endif
 		error = lkl_kernel_wait_invalidation(mm->context.ext_user);
-		LKL_MEM_LEG(MEM_FAULT_INVALIDATE, pf_leg, (u64)(s64)error);
+		LKL_MEM_LEG(LKL_PF_FAULT_INVALIDATE, pf_leg);
 		if (!error)
 			goto retry;
 		/* A fatal signal interrupted the wait; let the common tail deliver it. */
@@ -1705,6 +1672,10 @@ projected:
 	}
 #endif
 	if (error == -EAGAIN) {
+#if defined(LKL_PF) && LKL_PF
+		if (pf)
+			pf->map_shortage = 1;
+#endif
 		/* host short of memory: retry by re-faulting, the core naps outside the lease first; bounded */
 		if (++current->thread.map_shortage_retries <= LKL_MAP_SHORTAGE_RETRIES) {
 			atomic_long_inc(&lkl_kernel_map_shortage);
@@ -1754,11 +1725,11 @@ out:
 #endif
 		/* Single hold: the return-to-user work runs in the hold that served the fault (one lease acquisition and one bind per fault, not two). */
 #if defined(LKL_PF) && LKL_PF
-		pf_tail = LKL_MEM_STAMP();
+		pf_leg = LKL_MEM_STAMP();
 #endif
 		before = LKL_FS_STAMP();
 		result = lkl_ext_user_resume_in_hold(handle, regs);
-		LKL_MEM_LEG(MEM_FAULT_TAIL, pf_tail, 1);
+		LKL_MEM_LEG(LKL_PF_FAULT_TAIL, pf_leg);
 		LKL_FS_ADD(tail_cycles, before);
 		before = LKL_FS_STAMP();
 		if (cpu_held)
@@ -1767,7 +1738,6 @@ out:
 			lkl_ext_user_end_acct(handle);
 		LKL_FS_ADD(release_cycles, before);
 		LKL_FS_ADD(total_cycles, start);
-		LKL_MEM_LEG(MEM_FAULT_GUEST, pf_t0, (u64)(s64)result);
 		return result;
 	}
 	before = LKL_FS_STAMP();
@@ -1780,33 +1750,51 @@ out:
 		long resumed;
 
 #if defined(LKL_PF) && LKL_PF
-		pf_tail = LKL_MEM_STAMP();
+		pf_leg = LKL_MEM_STAMP();
 #endif
 		before = LKL_FS_STAMP();
 		resumed = cpu_held ? lkl_ext_user_resume_chained_cpu_held(handle, regs) :
 			lkl_ext_user_resume_chained(handle, regs);
-		LKL_MEM_LEG(MEM_FAULT_TAIL, pf_tail, cpu_held ? 1 : 2);
+		LKL_MEM_LEG(LKL_PF_FAULT_TAIL, pf_leg);
 		LKL_FS_ADD(tail_cycles, before);
 		LKL_FS_ADD(total_cycles, start);
-		LKL_MEM_LEG(MEM_FAULT_GUEST, pf_t0, (u64)(s64)resumed);
 		return resumed;
 	}
 	LKL_FS_ADD(total_cycles, start);
-	LKL_MEM_LEG(MEM_FAULT_GUEST, pf_t0, (u64)(s64)result);
 	return result;
 }
 
 long lkl_ext_user_page_fault(struct lkl_external_task *handle, u64 address,
 	u32 error_code, struct lkl_ext_user_regs *regs)
 {
-	return lkl_kernel_page_fault(handle, address, error_code, regs, false);
+	return lkl_kernel_page_fault(handle, address, error_code, regs, false LKL_MEM_PASS(NULL));
 }
 
 long lkl_ext_user_page_fault_cpu_held(struct lkl_external_task *handle,
 	u64 address, u32 error_code, struct lkl_ext_user_regs *regs)
 {
-	return lkl_kernel_page_fault(handle, address, error_code, regs, true);
+	return lkl_kernel_page_fault(handle, address, error_code, regs, true LKL_MEM_PASS(NULL));
 }
+
+#if defined(LKL_PF) && LKL_PF
+long lkl_ext_user_page_fault_pf(struct lkl_external_task *handle, u64 address,
+			      u32 error_code, struct lkl_ext_user_regs *regs,
+			      struct lkl_pf_fault *pf);
+
+long lkl_ext_user_page_fault_pf(struct lkl_external_task *handle, u64 address,
+			      u32 error_code, struct lkl_ext_user_regs *regs,
+			      struct lkl_pf_fault *pf)
+{
+	return lkl_kernel_page_fault(handle, address, error_code, regs, false, pf);
+}
+#endif
+
+#undef LKL_MEM_PARAM
+#undef LKL_MEM_PASS
+#undef LKL_MEM_STAMP
+#undef LKL_MEM_LEG
+#undef LKL_MEM_TSC
+#undef LKL_MEM_PROJECT_LOCK
 
 int lkl_ext_user_page_backing(struct lkl_external_task *handle, u64 address,
 	u64 *physical_offset)

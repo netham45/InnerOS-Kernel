@@ -571,6 +571,9 @@ proc_ep_new(void *handle, void *owner, int action, const struct lkl_vec_regs *re
     /* Trace identity: the caller-visible (namespace-relative) thread-group id, which is what a guest's $$ shows, and the task id. */
     ep->kt.linux_tgid = ep->linux_pid != 0 ? (id.ns_pid > 0 ? id.ns_pid : id.thread_group_id) : 0;
     ep->kt.linux_tid = ep->linux_pid != 0 ? id.tid : 0;
+#if defined(LKL_PF) && LKL_PF
+    ep->kt.pf_global_tgid = ep->linux_pid != 0 ? (u32)id.thread_group_id : 0;
+#endif
     if (lkl_host_stack_alloc(&ep->stack) != 0) {
         proc_step_note(PS_EP_STACK, LKL_ENOMEM);
         PHOST->sem_free(ep->done);
