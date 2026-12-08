@@ -24,7 +24,7 @@ runs:
         git -C "$source" fetch --depth=1 "$url.git" "$pin"
         git -C "$source" checkout --detach "$pin"
     - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-      if: steps.archive.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && hashFiles('.cache/ci-sources/lkl-*.git.tar.gz') != ''
+      if: steps.archive.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && !startsWith(github.ref, 'refs/heads/ci/') && hashFiles('.cache/ci-sources/lkl-*.git.tar.gz') != ''
       with:
         path: .cache/ci-sources/lkl-*.git.tar.gz
         key: ${{ steps.archive.outputs.cache-primary-key }}
