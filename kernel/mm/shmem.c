@@ -2174,8 +2174,8 @@ static int shmem_swapin_folio(struct inode *inode, pgoff_t index,
 			return -EINVAL;
 	}
 #if defined(LKL_PF) && LKL_PF
-	pf_start = lkl_pf_now_ns();
-	if (!lkl_pf_on(pf_start) || !lkl_pf_target()) {
+	pf_start = lkl_pf_active() && lkl_pf_target() ? lkl_pf_now_ns() : 0;
+	if (!lkl_pf_on(pf_start)) {
 		pf_start = 0;
 	} else if (vma && index >= vma->vm_pgoff &&
 		   index - vma->vm_pgoff < vma_pages(vma)) {

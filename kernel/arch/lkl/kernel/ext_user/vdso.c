@@ -246,22 +246,14 @@ bool lkl_tsc_time_ns(u64 *ns)
 }
 
 #if defined(LKL_PF) && LKL_PF
-/* Like lkl_tsc_time_ns(), but never drives calibration from a hot capture
- * site, and also accepts a saved point before the calibration anchor. */
-u64 lkl_pf_guest_tsc_ns(u64 tsc);
-u64 lkl_pf_guest_tsc_ns(u64 tsc)
+/* PF uses the calibrated slope in both directions, with its own native
+ * nanouptime intercept. Never drive calibration from a capture site. */
+u64 lkl_pf_guest_tsc_mult(void);
+u64 lkl_pf_guest_tsc_mult(void)
 {
-	u64 base, ns, delta;
-
-	if (!tsc || !smp_load_acquire(&lkl_fast_ready))
+	if (!smp_load_acquire(&lkl_fast_ready))
 		return 0;
-	base = lkl_fast_tsc_base;
-	ns = lkl_fast_ns_base;
-	if (tsc >= base)
-		return ns + mul_u64_u32_shr(tsc - base, lkl_fast_mult,
-					    LKL_TSC_SHIFT);
-	delta = mul_u64_u32_shr(base - tsc, lkl_fast_mult, LKL_TSC_SHIFT);
-	return delta < ns ? ns - delta : 0;
+	return (u64)lkl_fast_mult << (32 - LKL_TSC_SHIFT);
 }
 #endif
 

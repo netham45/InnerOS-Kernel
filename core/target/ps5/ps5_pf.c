@@ -30,7 +30,7 @@
 _Static_assert(PF_WINDOW_TSC > 0 && PF_WINDOW_TSC < PF_PERIOD_TSC, "PF window geometry");
 _Static_assert(PF_MAX_LINES >= 2, "PF needs room for win and clock metadata");
 
-extern unsigned long long lkl_pf_guest_tsc_ns(unsigned long long tsc);
+extern unsigned long long lkl_pf_guest_tsc_mult(void);
 extern void lkl_pf_guest_clocks(unsigned long long out[2]);
 extern int lkl_pf_group_target(uint32_t tgid);
 extern struct lkl_ktask *vec_ktask_of(void *td);
@@ -88,7 +88,7 @@ struct pf_bank {
     unsigned char ready[PF_RECORDS];
     unsigned overflow[PF_KIND_LIMIT];
     struct pf_path path[PF_PATHS];
-    uint64_t w, start_ns, released_tsc, clock_host_ns, clock_tsc;
+    uint64_t w, start_ns, end_ns, released_tsc, clock_host_ns, clock_tsc;
     unsigned long long clocks[2];
     unsigned phase, total, path_total, prefix;
 };
@@ -96,7 +96,8 @@ struct pf_bank {
 static struct {
     struct pf_bank bank[PF_BANKS];
     struct lkl_pf_record *allocation;
-    uint64_t tsc_adjust, tsc_bias, skipped;
+    uint64_t ns_mult_q32, tsc_mult_q40, ns_bias, skipped;
+    uint64_t armed_start_plus1; /* sole coordinator writer until teardown joins it */
     unsigned stop, wake;
     lkl_thread_t coordinator, printer;
 } pf;
@@ -138,12 +139,38 @@ lkl_pf_now_ns(void)
     return host_cold() ? 0 : host_op_time();
 }
 
+static inline uint64_t
+pf_scale_ns(uint64_t tsc, uint64_t mult)
+{
+    return (uint64_t)(((__uint128_t)tsc * mult) >> 32);
+}
+
+static void
+pf_init_clock(void)
+{
+    uint64_t mult = lkl_pf_guest_tsc_mult();
+    uint64_t quot, rem;
+
+    if (!mult)
+        mult = ((NS_PER_MS << 32) + PF_TSC_KHZ / 2) / PF_TSC_KHZ;
+
+    /* Rounded Q40 reciprocal of the Q32 forward scale, without 128-bit
+     * division: split 2^72 as (UINT64_MAX + 1) << 8. */
+    quot = UINT64_MAX / mult;
+    rem = UINT64_MAX % mult;
+    __atomic_store_n(&pf.ns_mult_q32, mult, __ATOMIC_RELAXED);
+    __atomic_store_n(&pf.tsc_mult_q40,
+                     (quot << 8) + (((rem + 1) << 8) + mult / 2) / mult,
+                     __ATOMIC_RELAXED);
+}
+
 uint64_t
 lkl_pf_tsc_ns(uint64_t tsc)
 {
-    uint64_t ns = lkl_pf_guest_tsc_ns(tsc);
+    uint64_t mult = __atomic_load_n(&pf.ns_mult_q32, __ATOMIC_RELAXED);
 
-    return ns ? ns + __atomic_load_n(&pf.tsc_adjust, __ATOMIC_RELAXED) : 0;
+    return tsc && mult ? pf_scale_ns(tsc, mult) +
+        __atomic_load_n(&pf.ns_bias, __ATOMIC_RELAXED) : 0;
 }
 
 uint32_t
@@ -184,17 +211,13 @@ pf_bank_for(uint64_t w)
     return &pf.bank[w % PF_BANKS];
 }
 
-/* Split the product at milliseconds to avoid 128-bit arithmetic. */
-static inline uint64_t
-pf_ns_cycles(uint64_t ns)
-{
-    return (ns / NS_PER_MS) * PF_TSC_KHZ + (ns % NS_PER_MS) * PF_TSC_KHZ / NS_PER_MS;
-}
-
 static inline uint64_t
 pf_ns_tsc(uint64_t ns)
 {
-    return pf_ns_cycles(ns) + __atomic_load_n(&pf.tsc_bias, __ATOMIC_RELAXED);
+    uint64_t unbiased = ns - __atomic_load_n(&pf.ns_bias, __ATOMIC_RELAXED);
+    uint64_t mult = __atomic_load_n(&pf.tsc_mult_q40, __ATOMIC_RELAXED);
+
+    return (uint64_t)(((__uint128_t)unbiased * mult) >> 40);
 }
 
 uint64_t
@@ -204,27 +227,41 @@ lkl_pf_window(uint64_t t)
 }
 
 int
-lkl_pf_on(uint64_t t)
+lkl_pf_active(void)
 {
-    uint64_t tsc, w;
+    uint64_t armed = __atomic_load_n(&pf.armed_start_plus1, __ATOMIC_ACQUIRE);
+
+    return armed && __builtin_ia32_rdtsc() - (armed - 1) < PF_WINDOW_TSC;
+}
+
+static inline int
+pf_sample_window(uint64_t t, uint64_t *w)
+{
+    uint64_t tsc;
 
     if (!t)
         return 0;
-    tsc = __builtin_ia32_rdtsc();
-    w = tsc / PF_PERIOD_TSC;
-    return tsc - w * PF_PERIOD_TSC < PF_WINDOW_TSC &&
+    tsc = pf_ns_tsc(t);
+    *w = tsc / PF_PERIOD_TSC;
+    return tsc - *w * PF_PERIOD_TSC < PF_WINDOW_TSC;
+}
+
+int
+lkl_pf_on(uint64_t t)
+{
+    uint64_t w;
+
+    return pf_sample_window(t, &w) &&
         (__atomic_load_n(&pf_bank_for(w)->records.tickets, __ATOMIC_RELAXED) &
          ~PF_COUNT_MASK) == PF_EPOCH(w);
 }
 
 static int
-pf_claim(struct pf_admission *a, uint64_t tsc)
+pf_claim(struct pf_admission *a, uint64_t w)
 {
-    const uint64_t w = tsc / PF_PERIOD_TSC, epoch = PF_EPOCH(w);
+    const uint64_t epoch = PF_EPOCH(w);
     uint64_t state = __atomic_load_n(&a->tickets, __ATOMIC_RELAXED);
 
-    if (tsc - w * PF_PERIOD_TSC >= PF_WINDOW_TSC)
-        return -1;
     do {
         if ((state & ~PF_COUNT_MASK) != epoch || (state & PF_COUNT_MASK) == PF_COUNT_MASK)
             return -1;
@@ -250,21 +287,19 @@ void
 lkl_pf_rec(uint32_t kind, uint32_t tid, uint64_t t0, uint64_t t1,
            uint64_t a, uint64_t b, uint64_t c)
 {
-    struct pf_bank *bank;
-    uint64_t tsc;
-    int i;
+    struct pf_bank *bank = NULL;
+    uint64_t w;
+    int i = -1;
 
     if (!t0)
         t0 = t1;
-    if (!t0)
-        return;
-    tsc = pf_ns_tsc(t0);
-    bank = pf_bank_for(tsc / PF_PERIOD_TSC);
-    i = pf_claim(&bank->records, tsc);
-    if (i < 0 && t1 > t0) {
-        tsc = pf_ns_tsc(t1);
-        bank = pf_bank_for(tsc / PF_PERIOD_TSC);
-        i = pf_claim(&bank->records, tsc);
+    if (pf_sample_window(t0, &w)) {
+        bank = pf_bank_for(w);
+        i = pf_claim(&bank->records, w);
+    }
+    if (i < 0 && t1 > t0 && pf_sample_window(t1, &w)) {
+        bank = pf_bank_for(w);
+        i = pf_claim(&bank->records, w);
     }
     if (i < 0)
         return;
@@ -323,13 +358,12 @@ uint64_t
 lkl_pf_path(uint64_t t, const char *path)
 {
     struct pf_bank *bank;
-    uint64_t tsc, hash;
+    uint64_t w, hash;
 
-    if (!t)
+    if (!pf_sample_window(t, &w))
         return 0;
-    tsc = pf_ns_tsc(t);
-    bank = pf_bank_for(tsc / PF_PERIOD_TSC);
-    if (pf_claim(&bank->paths, tsc) < 0)
+    bank = pf_bank_for(w);
+    if (pf_claim(&bank->paths, w) < 0)
         return 0;
     hash = pf_intern_path(bank, path);
     __atomic_fetch_add(&bank->paths.finished, 1, __ATOMIC_RELEASE);
@@ -801,7 +835,7 @@ pf_print_summary(struct pf_output *out, const struct pf_bank *bank, unsigned kep
     uint64_t tsc0 = bank->w * PF_PERIOD_TSC;
     unsigned n = (unsigned)host_snprintf(dump.line, sizeof(dump.line),
             "\npf core win w=%llu t0=%llu t1=%llu tsc0=%llu tsc1=%llu base=%llu recs=%u dropped=%u skipped=%llu drop=",
-            LU(bank->w), LU(bank->start_ns), LU(bank->start_ns + PF_WINDOW_MS * NS_PER_MS),
+            LU(bank->w), LU(bank->start_ns), LU(bank->end_ns),
             LU(tsc0), LU(tsc0 + PF_WINDOW_TSC), LU(dump.base), kept, dropped, LU(skipped));
 
     n += pf_drop_chunk(dump.line + n, PF_DROP_FIRST, &kind);
@@ -927,16 +961,15 @@ pf_open(struct pf_bank *bank, uint64_t w)
 {
     uint64_t t0 = pf_tsc(), ns = lkl_pf_now_ns(), t1 = pf_tsc();
     uint64_t mid = t0 + (t1 - t0) / 2;
-    uint64_t calibrated = lkl_pf_guest_tsc_ns(mid);
-    int64_t delta = (int64_t)(w * PF_PERIOD_TSC - mid);
-    const int64_t ns_per_ms = NS_PER_MS, khz = PF_TSC_KHZ;
+    uint64_t start = w * PF_PERIOD_TSC;
+    uint64_t mult = __atomic_load_n(&pf.ns_mult_q32, __ATOMIC_RELAXED);
+    uint64_t bias = ns - pf_scale_ns(mid, mult);
 
-    /* Keep the guest's measured slope but re-anchor it to the real host
-     * clock between windows, so calibration error can't accumulate across
-     * a long session or shift sampling relative to gpud/comp. */
-    __atomic_store_n(&pf.tsc_adjust, calibrated ? ns - calibrated : 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&pf.tsc_bias, mid - pf_ns_cycles(ns), __ATOMIC_RELAXED);
-    bank->start_ns = ns + (delta / khz) * ns_per_ms + (delta % khz) * ns_per_ms / khz;
+    /* Use the same scale in both directions. Re-anchor to native
+     * nanouptime between windows without moving the raw TSC grid. */
+    __atomic_store_n(&pf.ns_bias, bias, __ATOMIC_RELAXED);
+    bank->start_ns = pf_scale_ns(start, mult) + bias;
+    bank->end_ns = pf_scale_ns(start + PF_WINDOW_TSC, mult) + bias;
     lkl_host_memset(bank->ready, 0, sizeof(bank->ready));
     lkl_host_memset(bank->overflow, 0, sizeof(bank->overflow));
     for (unsigned i = 0; i < PF_PATHS; ++i) {
@@ -950,6 +983,7 @@ pf_open(struct pf_bank *bank, uint64_t w)
     __atomic_store_n(&bank->paths.finished, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&bank->paths.tickets, PF_EPOCH(w), __ATOMIC_RELEASE);
     __atomic_store_n(&bank->records.tickets, PF_EPOCH(w), __ATOMIC_RELEASE);
+    __atomic_store_n(&pf.armed_start_plus1, start + 1, __ATOMIC_RELEASE);
 }
 
 static unsigned
@@ -970,6 +1004,7 @@ pf_close(struct pf_bank *bank)
 {
     uint64_t h0, h1, tsc0, tsc1;
 
+    __atomic_store_n(&pf.armed_start_plus1, 0, __ATOMIC_RELEASE);
     bank->total = pf_seal(&bank->records);
     bank->path_total = pf_seal(&bank->paths);
     h0 = lkl_pf_now_ns();
@@ -1027,6 +1062,7 @@ pf_coordinator(void *unused)
     while (lkl_ld32(&lkl_keep.state) == LKL_STATE_BOOTING)
         if (!pf_wait(1))
             return;
+    pf_init_clock();
     now = pf_tsc();
     w = now / PF_PERIOD_TSC + (now % PF_PERIOD_TSC >= PF_WINDOW_TSC);
     while (pf_running()) {
@@ -1106,6 +1142,7 @@ lkl_pf_stop(void)
             return LKL_EBUSY;
         pf.coordinator = 0;
     }
+    __atomic_store_n(&pf.armed_start_plus1, 0, __ATOMIC_RELEASE);
     if (pf.printer) {
         if (lkl_host_thread_join_bounded(pf.printer, 100) != 0)
             return LKL_EBUSY;

@@ -270,11 +270,12 @@ int get_futex_key(u32 __user *uaddr, unsigned int flags, union futex_key *key,
 	int err, ro = 0;
 	bool fshared;
 #if defined(LKL_PF) && LKL_PF
-	u64 pf_t = lkl_pf_now_ns();
-
 	/* Also sees individual words of vector waits, after their ABI parsing. */
-	if (lkl_pf_on(pf_t) && lkl_pf_target())
+	if (lkl_pf_active() && lkl_pf_target()) {
+		u64 pf_t = lkl_pf_now_ns();
+
 		lkl_pf_rec(PF_FUTEX_KEY, lkl_pf_gtid(), pf_t, pf_t, address, flags, rw);
+	}
 #endif
 
 	fshared = flags & FLAGS_SHARED;

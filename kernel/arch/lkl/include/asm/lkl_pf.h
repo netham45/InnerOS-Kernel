@@ -20,6 +20,11 @@ static inline u64 lkl_pf_tsc_ns(u64 tsc)
 	return lkl_ops && lkl_ops->pf_tsc_ns ? lkl_ops->pf_tsc_ns(tsc) : 0;
 }
 
+static inline int lkl_pf_active(void)
+{
+	return lkl_ops && lkl_ops->pf_active && lkl_ops->pf_active();
+}
+
 static inline int lkl_pf_on(u64 t)
 {
 	return t && lkl_ops && lkl_ops->pf_on && lkl_ops->pf_on(t);
@@ -60,6 +65,7 @@ void lkl_pf_target_comm_changed(struct task_struct *task);
 #else
 static inline u64 lkl_pf_now_ns(void) { return 0; }
 static inline u64 lkl_pf_tsc_ns(u64 tsc) { return 0; }
+static inline int lkl_pf_active(void) { return 0; }
 static inline int lkl_pf_on(u64 t) { return 0; }
 static inline u64 lkl_pf_window(u64 t) { return 0; }
 static inline u32 lkl_pf_btid(void) { return 0; }

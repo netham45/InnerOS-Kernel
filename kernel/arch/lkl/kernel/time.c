@@ -52,16 +52,13 @@ static bool pf_target_comm(const char *comm)
 void lkl_pf_target_comm_changed(struct task_struct *task)
 {
 	u32 tgid = task->tgid;
-	bool target;
 
 	if (task->group_leader != task || !tgid || tgid >= PID_MAX_LIMIT)
 		return;
-	target = pf_target_comm(task->comm);
-	if (target)
+	if (pf_target_comm(task->comm))
 		set_bit(tgid, pf_target_groups);
 	else
 		clear_bit(tgid, pf_target_groups);
-	WRITE_ONCE(task->thread.pf_target, target);
 }
 
 int lkl_pf_group_target(u32 tgid);
@@ -72,14 +69,7 @@ int lkl_pf_group_target(u32 tgid)
 
 int lkl_pf_target_task(struct task_struct *task)
 {
-	bool target;
-
-	if (!task)
-		return 0;
-	target = lkl_pf_group_target(READ_ONCE(task->tgid));
-	if (READ_ONCE(task->thread.pf_target) != target)
-		WRITE_ONCE(task->thread.pf_target, target);
-	return target;
+	return task ? lkl_pf_group_target(READ_ONCE(task->tgid)) : 0;
 }
 
 int lkl_pf_target(void)
@@ -132,8 +122,16 @@ static void pf_note_current(u32 tid, u64 t0, u64 t1)
 		stamp = t1;
 		w = lkl_pf_window(t1);
 	}
-	if (READ_ONCE(task->thread.pf_seen_window) == w + 1 || !lkl_pf_on(stamp))
+	if (READ_ONCE(task->thread.pf_seen_window) == w + 1)
 		return;
+	if (!lkl_pf_on(stamp)) {
+		if (t1 == stamp || !lkl_pf_on(t1))
+			return;
+		stamp = t1;
+		w = lkl_pf_window(t1);
+		if (READ_ONCE(task->thread.pf_seen_window) == w + 1)
+			return;
+	}
 	WRITE_ONCE(task->thread.pf_seen_window, w + 1);
 	for (unsigned int i = 0; i < 8; ++i) {
 		name0 |= (u64)(u8)READ_ONCE(task->comm[i]) << (8 * i);

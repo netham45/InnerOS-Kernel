@@ -69,8 +69,16 @@ static u64 sys_pf_active_stamp(u64 cycles)
 static void sys_pf_cycles(struct lkl_pf_sys_stages *pf, enum lkl_pf_sys_stage stage,
 			  u64 start, u64 end)
 {
-	if (pf && start && start <= end)
-		lkl_pf_sys_duration(pf, stage, lkl_tsc_cycles_to_ns(end - start));
+	u64 ns;
+
+	if (!pf || !start || start > end)
+		return;
+	ns = lkl_tsc_cycles_to_ns(end - start);
+	/* A real sub-ns interval may round to zero. Check a nonzero
+	 * reference duration before replacing the unavailable slot. */
+	if (!ns && !lkl_tsc_cycles_to_ns(PF_TSC_KHZ))
+		return;
+	lkl_pf_sys_duration(pf, stage, ns);
 }
 
 /* Same charge as the detached scheduler, but read-only: no rq lock or
@@ -1453,7 +1461,7 @@ static void lkl_ext_run_guarded(void)
 			bool ia32 = thread->ia32_syscall;
 			u64 pf_runtime0 = U64_MAX;
 
-			if (sys_pf_scalar_fd(nr, ia32) && lkl_pf_target()) {
+			if (sys_pf_scalar_fd(nr, ia32) && lkl_pf_active() && lkl_pf_target()) {
 				u64 now = sys_pf_active_stamp(lkl_cpu_acct_tsc());
 
 				if (now) {

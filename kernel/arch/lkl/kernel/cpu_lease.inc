@@ -82,6 +82,10 @@ static void pf_token_acquired(int nr, unsigned int count, unsigned int origin,
 
 	if (count != 1)
 		return;
+	if (!lkl_pf_active()) {
+		pf_tokens[nr].acquire = 0;
+		return;
+	}
 	acquire = lkl_pf_tsc_ns(acquire_tsc);
 	if (!lkl_pf_on(acquire)) {
 		pf_tokens[nr].acquire = 0;
@@ -102,7 +106,7 @@ static void pf_token_end(int nr, unsigned int reason, u64 end)
 	/* Unqueued requests are granted at claim. Queued grants belong to the
 	 * recipient's SEM_GRANT; a shared sem credit cannot identify a token. */
 	grant = s->queue ? 0xffffffffULL : waited;
-	if (end >= s->acquire && lkl_pf_on(end))
+	if (end >= s->acquire)
 		lkl_pf_rec(TOKEN_SPAN, s->tid, s->request, end,
 			   (u64)s->btid << 32 | (u64)(waited == 0xfffffffeULL) << 28 |
 			   reason << 24 | s->queue << 20 | s->origin << 16 | nr,
@@ -119,7 +123,11 @@ static void pf_token_release(int nr, unsigned int reason)
 
 static void pf_token_handoff(int nr, struct task_struct *next, lkl_thread_t owner)
 {
-	u64 now = lkl_pf_tsc_ns(lkl_cpu_acct_tsc());
+	u64 now;
+
+	if (!pf_tokens[nr].acquire && !lkl_pf_active())
+		return;
+	now = lkl_pf_tsc_ns(lkl_cpu_acct_tsc());
 
 	pf_token_end(nr, PF_TOKEN_SWITCH, now);
 	if (lkl_pf_on(now))

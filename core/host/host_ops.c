@@ -256,5 +256,6 @@ struct lkl_host_operations lkl_core_host_ops = {
     .pf_td_tid = lkl_pf_td_tid,
     .pf_window = lkl_pf_window,
     .pf_sem_bind = host_op_pf_sem_bind,
+    .pf_active = lkl_pf_active,
 #endif
 };

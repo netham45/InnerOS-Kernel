@@ -31,9 +31,7 @@ void lkl_pf_sync_file_poll_wake(struct file *file, struct task_struct *task);
 
 static inline u64 pf_drm_start(void)
 {
-	u64 now = lkl_pf_now_ns();
-
-	return lkl_pf_on(now) ? now : 0;
+	return lkl_pf_active() ? lkl_pf_now_ns() : 0;
 }
 
 static inline void pf_drm_mark(u32 kind, u64 a, u64 b, u64 c)

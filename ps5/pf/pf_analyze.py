@@ -1037,10 +1037,11 @@ def futex_details(name, params, flags, retval):
     if name not in ('futex', 'futex_waitv', 'futex_wait', 'futex_wake', 'futex_requeue'):
         return None
     operation = name.removeprefix('futex_') if name != 'futex' else 'unknown'
-    result = dict(fast=bool(flags & 1), disposition=None, result=retval,
-                  eagain=retval == -11)
-    if flags & (1 << 9):
-        result['disposition'] = enum(FUTEX_FAST_OUTCOMES, (flags >> 10) & 7)
+    attempted = bool(flags & (1 << 9))
+    code = (flags >> 10) & 7
+    result = dict(fast_attempted=attempted, fast_hit=code == 0 if attempted else None,
+                  disposition=enum(FUTEX_FAST_OUTCOMES, code) if attempted else None,
+                  result=retval, eagain=retval == -11)
     if params is not None:
         arg0, arg1, arg2 = params
         if name == 'futex':
@@ -1070,9 +1071,9 @@ def futex_details(name, params, flags, retval):
 
 def sys_call_details(r, stages, args):
     flags, nr = r.a >> 32, r.a & U32
-    bits = (('fast', 1), ('no_return', 2), ('ia32', 16), ('unsampled_entry', 32),
+    bits = (('fast_or_attempted', 1), ('no_return', 2), ('ia32', 16), ('unsampled_entry', 32),
             ('native_pre_valid', 64), ('native_post_valid', 128), ('seccomp_refused', 256),
-            ('fast_futex_valid', 512))
+            ('fast_futex_valid', 512), ('duration_saturated', 1 << 13))
     name = (WAIT_COMPAT if flags & 16 else WAIT_NATIVE).get(nr, f'syscall_{nr}')
     timings, saturated = duration_fields((r.c & U32, r.c >> 32),
                                          [('native_pre', 32, 1), ('native_post', 32, 1)])
@@ -1116,6 +1117,9 @@ def collect_packed_waits(index):
     waits = defaultdict(list)
     paths = {(r.tid, r.t, r.end): r for r in index.kind['WAIT_PATH']}
     args = {(r.tid, r.t): r for r in index.kind['SYS_ARGS']}
+    epoll_by_tid = defaultdict(list)
+    for r in index.kind['SYS_EPOLL_WAKE']:
+        epoll_by_tid[r.tid].append(r)
     for tid, rows in index.stages.items():
         if not any(r.kind == 'WAIT_OUT' for r in rows):
             continue
@@ -1125,6 +1129,8 @@ def collect_packed_waits(index):
         for r in rows:
             if r.kind == 'SYS_FD':
                 fds[r.a & U32].append(r)
+        epoll_wakes = epoll_by_tid.get(tid, ())
+        epoll_times = [r.t for r in epoll_wakes]
         for r in rows:
             if r.kind != 'WAIT_OUT':
                 continue
@@ -1172,6 +1178,16 @@ def collect_packed_waits(index):
                         break
                     end -= usable[key]
                     wait[key] = end
+            if epoll_wakes and r.end > r.t:
+                lo = bisect_left(epoll_times, r.t)
+                hi = bisect_right(epoll_times, r.end)
+                instance = obj.get('file_object') if klass.endswith(':epoll') else None
+                matches = [dict(t=w.t, instance=w.a, gtid=w.b, btid=w.c)
+                           for w in epoll_wakes[lo:hi] if not instance or w.a == instance]
+                if matches:
+                    # This is the callback's exact target, not necessarily
+                    # the actor or instant that performed the scheduler wake.
+                    wait['epoll_wakes'] = matches
             waits[tid].append(wait)
     return waits
 
@@ -1226,7 +1242,7 @@ def collect_waits(index):
                 if 'wake' not in active:
                     active.update(wake=r.t, waker=r.a, wake_path=r.b >> 32)
             elif active is not None and r.kind == 'SYS_EPOLL_WAKE':
-                active.setdefault('epoll_wake', dict(t=r.t, instance=r.a, gtid=r.b, btid=r.c))
+                active.setdefault('epoll_wakes', []).append(dict(t=r.t, instance=r.a, gtid=r.b, btid=r.c))
             elif active is not None and r.kind in ('WAIT_HANDOFF', 'WAIT_SEM', 'WAIT_TOKEN',
                                                    'WAIT_CONTINUE'):
                 key = {'WAIT_HANDOFF': 'handoff', 'WAIT_SEM': 'sem_return',
@@ -1288,7 +1304,8 @@ def collect_tokens(index):
                               queue=(r.a >> 20) & 0xf, token=r.a & 0xffff,
                               reason=(r.a >> 24) & 0xf, btid=r.a >> 32,
                               enqueue=None, grant=grant, release=r.end, sem=r.c,
-                              durations_ns=durations, saturated=saturated))
+                              durations_ns=durations, saturated=saturated,
+                              wait_saturated=bool(r.a & (1 << 28))))
             if acquire is not None and acquire < r.end:
                 owned.append((acquire, r.end))
         return result

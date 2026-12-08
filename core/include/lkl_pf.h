@@ -98,6 +98,9 @@ uint64_t lkl_pf_tsc_ns(uint64_t tsc);
 uint32_t lkl_pf_btid(void);
 /* The caller must pin td, or otherwise know that it is still live. */
 uint32_t lkl_pf_td_tid(unsigned long td);
+/* Current raw-TSC gate; use before taking a fresh nanosecond stamp. */
+int lkl_pf_active(void);
+/* Saved host-ns timestamp membership in an armed capture window. */
 int lkl_pf_on(uint64_t t);
 /* Resolve a saved host-ns stamp to its TSC-domain window. */
 uint64_t lkl_pf_window(uint64_t t);
@@ -122,6 +125,7 @@ static inline uint64_t lkl_pf_now_ns(void) { return 0; }
 static inline uint64_t lkl_pf_tsc_ns(uint64_t tsc) { return 0; }
 static inline uint32_t lkl_pf_btid(void) { return 0; }
 static inline uint32_t lkl_pf_td_tid(unsigned long td) { return 0; }
+static inline int lkl_pf_active(void) { return 0; }
 static inline int lkl_pf_on(uint64_t t) { return 0; }
 static inline uint64_t lkl_pf_window(uint64_t t) { return 0; }
 static inline int lkl_pf_target_for(const struct lkl_ktask *kt) { return 0; }

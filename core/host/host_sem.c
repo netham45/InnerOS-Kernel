@@ -150,12 +150,11 @@ sem_dispatch(struct lkl_sem *s)
         sem_dequeue(s, h);
         H_STORE(&h->granted, 1);
 #if defined(LKL_PF) && LKL_PF
-        if (s->pf_token) {
+        if (s->pf_token && lkl_pf_active() && lkl_pf_target_td(H_LOAD(&h->td))) {
             u64 now = lkl_pf_now_ns();
 
-            if (lkl_pf_on(now) && lkl_pf_target_td(H_LOAD(&h->td)))
-                lkl_pf_rec(PF_SEM_GRANT, H_LOAD(&h->tid), now, now,
-                           (uintptr_t)s, lkl_pf_btid(), 0);
+            lkl_pf_rec(PF_SEM_GRANT, H_LOAD(&h->tid), now, now,
+                       (uintptr_t)s, lkl_pf_btid(), 0);
         }
 #endif
         lkl_prof(LKL_PROF_UP_WAKE0, (u64)(unsigned long)s, state);

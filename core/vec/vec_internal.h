@@ -51,10 +51,13 @@ enum {
 
 static inline void vec_pf_entry(struct lkl_ktask *kt, const void *tf, uint32_t kind, int syscall)
 {
-    uint64_t t = lkl_pf_now_ns();
+    uint64_t t;
     u64 rip, rsp;
 
-    if (!lkl_pf_on(t) || kt->linux_tid <= 0)
+    if (!lkl_pf_active() || kt->linux_tid <= 0)
+        return;
+    t = lkl_pf_now_ns();
+    if (!lkl_pf_on(t))
         return;
     rip = TF64(tf, tf_rip);
     if ((TF64(tf, tf_cs) & 3) != 3 || !rip || rip >= LKL_VEC_TASK_SIZE)

@@ -110,7 +110,11 @@ u32 lkl_pf_blk_gtid(void)
 
 static inline u64 lkl_pf_reclaim_start(void)
 {
-	u64 t = lkl_pf_now_ns();
+	u64 t;
+
+	if (!lkl_pf_active())
+		return 0;
+	t = lkl_pf_now_ns();
 
 	return lkl_pf_on(t) ? t : 0;
 }

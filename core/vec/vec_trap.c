@@ -19,10 +19,13 @@ enum {
 void
 vec_pf_fault_begin(struct vec_call *c, struct lkl_pf_fault *pf, const struct lkl_ktask *kt)
 {
-    u64 t = lkl_pf_now_ns();
+    u64 t;
 
     c->pf_fault = NULL;
-    if (!lkl_pf_on(t) || kt->linux_tid <= 0 || !lkl_pf_target_for(kt))
+    if (!lkl_pf_active() || kt->linux_tid <= 0 || !lkl_pf_target_for(kt))
+        return;
+    t = lkl_pf_now_ns();
+    if (!lkl_pf_on(t))
         return;
     *pf = (struct lkl_pf_fault) {
         .start = t, .gtid = (u32)kt->linux_tid, .btid = kt->native.tid,

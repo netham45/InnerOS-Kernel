@@ -1350,18 +1350,15 @@ static int ep_poll_callback(wait_queue_entry_t *wait, unsigned mode, int sync, v
 	if (pollflags && !(pollflags & epi->event.events))
 		goto out_unlock;
 #if defined(LKL_PF) && LKL_PF
-	{
+	if (lkl_pf_active() && lkl_pf_target()) {
 		u64 now = lkl_pf_now_ns();
+		u32 tid = lkl_pf_gtid();
+		struct file *file = epi->ffd.file;
 
-		if (lkl_pf_on(now) && lkl_pf_target()) {
-			u32 tid = lkl_pf_gtid();
-			struct file *file = epi->ffd.file;
-
-			lkl_pf_rec(SYS_EPOLL_CALLBACK, tid, now, now,
-				   (unsigned long)file, (unsigned long)ep, pollflags);
-			lkl_pf_rec(SYS_EPOLL_INODE, tid, now, now,
-				   (unsigned long)file, file_inode(file)->i_ino, epi->ffd.fd);
-		}
+		lkl_pf_rec(SYS_EPOLL_CALLBACK, tid, now, now,
+			   (unsigned long)file, (unsigned long)ep, pollflags);
+		lkl_pf_rec(SYS_EPOLL_INODE, tid, now, now,
+			   (unsigned long)file, file_inode(file)->i_ino, epi->ffd.fd);
 	}
 #endif
 
@@ -1912,16 +1909,13 @@ static int ep_send_events(struct eventpoll *ep,
 		}
 		res++;
 #if defined(LKL_PF) && LKL_PF
-		{
+		if (lkl_pf_active() && lkl_pf_target()) {
 			u64 now = lkl_pf_now_ns();
+			u32 tid = lkl_pf_gtid();
 
-			if (lkl_pf_on(now) && lkl_pf_target()) {
-				u32 tid = lkl_pf_gtid();
-
-				lkl_pf_rec(SYS_FD_READY, tid, now, now, epi->ffd.fd, revents, 2);
-				lkl_pf_rec(SYS_EPOLL_DELIVERY, tid, now, now,
-					   (unsigned long)epi->ffd.file, (unsigned long)ep, epi->event.data);
-			}
+			lkl_pf_rec(SYS_FD_READY, tid, now, now, epi->ffd.fd, revents, 2);
+			lkl_pf_rec(SYS_EPOLL_DELIVERY, tid, now, now,
+				   (unsigned long)epi->ffd.file, (unsigned long)ep, epi->event.data);
 		}
 #endif
 		if (epi->event.events & EPOLLONESHOT)
@@ -1980,16 +1974,15 @@ static int ep_autoremove_wake_function(struct wait_queue_entry *wq_entry,
 {
 	int ret = default_wake_function(wq_entry, mode, sync, key);
 #if defined(LKL_PF) && LKL_PF
-	if (ret > 0) {
-		u64 now = lkl_pf_now_ns();
+	if (ret > 0 && lkl_pf_active()) {
+		struct task_struct *target = wq_entry->private;
 
-		if (lkl_pf_on(now) && lkl_pf_target()) {
+		if (lkl_pf_target_task(target)) {
 			struct ep_pf_wait *pf = container_of(wq_entry, struct ep_pf_wait, entry);
-			struct task_struct *target = wq_entry->private;
+			u64 now = lkl_pf_now_ns();
 
-			if (lkl_pf_target_task(target))
-				lkl_pf_rec(SYS_EPOLL_WAKE, target->pid, now, now,
-					   (unsigned long)pf->ep, lkl_pf_gtid(), lkl_pf_btid());
+			lkl_pf_rec(SYS_EPOLL_WAKE, target->pid, now, now,
+				   (unsigned long)pf->ep, lkl_pf_gtid(), lkl_pf_btid());
 		}
 	}
 #endif

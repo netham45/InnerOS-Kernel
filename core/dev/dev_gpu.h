@@ -113,7 +113,10 @@ static inline u32 gpu_pf_tid(void)
 
 static inline u64 gpu_pf_pair(u32 hi, u32 lo) { return ((u64)hi << 32) | lo; }
 static inline u64 gpu_pf_sample(u64 now) { return lkl_pf_on(now) ? now : 0; }
-static inline u64 gpu_pf_stamp(void) { return gpu_pf_sample(lkl_pf_now_ns()); }
+static inline u64 gpu_pf_stamp(void)
+{
+    return lkl_pf_active() ? gpu_pf_sample(lkl_pf_now_ns()) : 0;
+}
 
 static inline u64 gpu_pf_start(u64 start, u64 end)
 {

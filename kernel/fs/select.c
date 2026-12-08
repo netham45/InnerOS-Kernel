@@ -51,11 +51,14 @@ static void pf_select_fds(unsigned int nfds, const unsigned long *in,
 			  const unsigned long *out, const unsigned long *ex,
 			  bool ready)
 {
-	u64 now = lkl_pf_now_ns();
+	u64 now;
 	unsigned int word;
 	u32 tid;
 
-	if (!lkl_pf_on(now) || !lkl_pf_target())
+	if (!lkl_pf_active() || !lkl_pf_target())
+		return;
+	now = lkl_pf_now_ns();
+	if (!now)
 		return;
 
 	tid = lkl_pf_gtid();
@@ -1038,10 +1041,13 @@ static int do_poll(struct poll_list *list, struct poll_wqueues *wait,
 #if defined(LKL_PF) && LKL_PF
 static void pf_poll_fds(const struct poll_list *list, bool ready)
 {
-	u64 now = lkl_pf_now_ns();
+	u64 now;
 	u32 tid;
 
-	if (!lkl_pf_on(now) || !lkl_pf_target())
+	if (!lkl_pf_active() || !lkl_pf_target())
+		return;
+	now = lkl_pf_now_ns();
+	if (!now)
 		return;
 
 	tid = lkl_pf_gtid();

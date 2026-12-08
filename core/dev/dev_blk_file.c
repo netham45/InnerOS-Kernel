@@ -195,8 +195,10 @@ file_io(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length, u64 off
                 }
             } else {
 #if defined(LKL_PF) && LKL_PF
-                u64 pf_start = ft0 ? lkl_pf_tsc_ns(ft0) : lkl_pf_now_ns();
-                int pf_sample = lkl_pf_on(pf_start);
+                u64 pf_start = 0;
+                if (lkl_pf_active())
+                    pf_start = ft0 ? lkl_pf_tsc_ns(ft0) : lkl_pf_now_ns();
+                int pf_sample = pf_start && lkl_pf_on(pf_start);
 #endif
                 error = DK(kern_preadv)(td, c->part[part].kfd, uio, (lkl_s64)(offset + done));
                 const lkl_u64 ft1 = lkl_ft_tsc();

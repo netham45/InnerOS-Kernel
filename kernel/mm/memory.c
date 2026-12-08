@@ -4356,8 +4356,8 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 	if (unlikely(!si))
 		goto out;
 #if defined(LKL_PF) && LKL_PF
-	pf_start = lkl_pf_now_ns();
-	if (lkl_pf_on(pf_start) && lkl_pf_target())
+	pf_start = lkl_pf_active() && lkl_pf_target() ? lkl_pf_now_ns() : 0;
+	if (lkl_pf_on(pf_start))
 		pf_entry = entry.val;
 	else
 		pf_start = 0;

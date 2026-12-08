@@ -185,9 +185,14 @@ static u32 blk_disk_unit;
 #if defined(LKL_PF) && LKL_PF
 
 static inline u64
-blk_pf_time(u64 tsc)
+blk_pf_start(u64 tsc)
 {
-    return tsc ? lkl_pf_tsc_ns(tsc) : lkl_pf_now_ns();
+    u64 t;
+
+    if (!lkl_pf_active())
+        return 0;
+    t = tsc ? lkl_pf_tsc_ns(tsc) : lkl_pf_now_ns();
+    return t && lkl_pf_on(t) ? t : 0;
 }
 
 static inline u32
@@ -199,9 +204,9 @@ blk_pf_tid(u32 gtid)
 static void
 blk_pf_complete(const struct dev_blk *b, u64 seq, u32 gtid, u64 tsc, unsigned status)
 {
-    u64 t = blk_pf_time(tsc);
+    u64 t = blk_pf_start(tsc);
 
-    if (lkl_pf_on(t))
+    if (t)
         lkl_pf_rec(MEM_BLK_COMPLETE, blk_pf_tid(gtid), t, t, seq, b->disk_unit, status);
 }
 
@@ -210,11 +215,10 @@ blk_pf_complete(const struct dev_blk *b, u64 seq, u32 gtid, u64 tsc, unsigned st
 static inline int
 blk_backend_request(struct dev_blk *b, const struct blk_job *first, struct dev_blk_req *io)
 {
-    u64 t0 = lkl_pf_now_ns();
-    int sample = lkl_pf_on(t0);
+    u64 t0 = blk_pf_start(0);
     int result = b->be.request(b->be.ctx, io);
 
-    if (sample) {
+    if (t0) {
         u64 t1 = lkl_pf_now_ns();
 
         for (const struct blk_job *j = first; j; j = j->batch_next)
@@ -227,9 +231,9 @@ blk_backend_request(struct dev_blk *b, const struct blk_job *first, struct dev_b
 static void
 blk_pf_abort(const struct dev_blk *b, u64 seq, u32 gtid, unsigned status)
 {
-    u64 t = lkl_pf_now_ns();
+    u64 t = blk_pf_start(0);
 
-    if (lkl_pf_on(t))
+    if (t)
         lkl_pf_rec(MEM_BLK_ABORT, blk_pf_tid(gtid), t, t, seq, b->disk_unit, status);
 }
 #else
@@ -1411,7 +1415,6 @@ blk_worker(void *arg)
     lkl_u64 ft_take, ft_done;
 #if defined(LKL_PF) && LKL_PF
     u64 pf_take;
-    int pf_sample;
 #endif
     struct lkl_mw_w mw = LKL_MW_W(LKL_MW_SITE("blk.worker"));
 #if DEV_BLK_PROFILE
@@ -1515,9 +1518,8 @@ blk_worker(void *arg)
         lkl_host_hlock_unlock(b->lock);
         ft_take = lkl_ft_tsc();
 #if defined(LKL_PF) && LKL_PF
-        pf_take = blk_pf_time(ft_take);
-        pf_sample = lkl_pf_on(pf_take);
-        if (pf_sample) {
+        pf_take = blk_pf_start(ft_take);
+        if (pf_take) {
             u32 btid = lkl_pf_btid();
 
             for (const struct blk_job *j = job; j; j = j->batch_next)
@@ -1590,7 +1592,7 @@ blk_worker(void *arg)
 #if defined(LKL_PF) && LKL_PF
             /* Match a blocked file-cache folio by the actual DMA destination,
              * not by the notifier TID. Swap already has a whole-disk sector key. */
-            if (pf_sample && job->is_read && !b->be.swap) {
+            if (pf_take && job->is_read && !b->be.swap) {
                 u32 tid = blk_pf_tid(job->io.pf_gtid);
 
                 for (int i = 0; i < job->io.count; i++) {
@@ -1740,12 +1742,12 @@ blk_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
     job->ft_enq = lkl_ft_tsc();
 #if defined(LKL_PF) && LKL_PF
     {
-        u64 pf_enq = blk_pf_time(job->ft_enq);
+        u64 pf_enq = blk_pf_start(job->ft_enq);
 
         job->io.pf_seq = pf_seq = job->seq;
         job->io.pf_disk = b->disk_unit;
         job->io.pf_gtid = pf_gtid = 0;
-        if (lkl_pf_on(pf_enq)) {
+        if (pf_enq) {
             u32 length = job->is_flush ? 0 :
                 req->total_len - (u32)sizeof(struct blk_outhdr) - 1;
 

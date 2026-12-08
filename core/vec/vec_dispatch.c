@@ -500,9 +500,13 @@ vec_pf_flush_syscall(struct kt_slot *slot, u64 retval)
 void
 vec_pf_fetch(void *td)
 {
-    u64 now = lkl_pf_now_ns();
+    u64 now;
     struct lkl_ktask *kt;
     struct kt_slot *slot;
+
+    if (!lkl_pf_active())
+        return;
+    now = lkl_pf_now_ns();
 
     if (!lkl_pf_on(now))
         return;
@@ -517,9 +521,13 @@ vec_pf_fetch(void *td)
 void
 vec_pf_retval(void *td)
 {
-    u64 now = lkl_pf_now_ns();
+    u64 now;
     struct lkl_ktask *kt;
     struct kt_slot *slot;
+
+    if (!lkl_pf_active())
+        return;
+    now = lkl_pf_now_ns();
 
     if (!lkl_pf_on(now))
         return;
@@ -539,12 +547,16 @@ vec_pf_begin(struct vec_pf_call *p, struct lkl_ktask *kt, void *td,
 
     p->enter = 0;
     p->ext_end = 0;
-    p->done = !lkl_pf_target_for(kt);
+    p->done = 0;
     p->tid = kt->linux_tid;
     p->nr = nr;
     p->flags = flags;
-    if (p->done || !lkl_pf_on(now))
+    if (!now || !lkl_pf_on(now))
         return;
+    if (!lkl_pf_target_for(kt)) {
+        p->done = 1;
+        return;
+    }
     p->enter = now;
     p->call_enter = now;
     p->stages = (struct lkl_pf_sys_stages) { .words = { ~0ULL, ~0ULL, ~0ULL } };
@@ -576,7 +588,8 @@ vec_pf_guest_syscall(struct vec_run *r)
     long action;
     u64 now;
 
-    if (!lkl_pf_target_for(kt) || !(slot = kt_find(kt)) || !(p = slot->pf_call))
+    if (!lkl_pf_active() || !lkl_pf_target_for(kt) ||
+        !(slot = kt_find(kt)) || !(p = slot->pf_call))
         return lkl_ext_user_syscall(kt->handle, &r->c->regs);
     now = lkl_pf_now_ns();
     if (now >= p->enter)
@@ -591,7 +604,8 @@ vec_pf_fast_futex_outcome(struct lkl_ktask *kt, u32 outcome)
 {
     struct kt_slot *slot;
 
-    if (lkl_pf_target_for(kt) && (slot = kt_find(kt)) && slot->pf_call)
+    if (lkl_pf_active() && lkl_pf_target_for(kt) &&
+        (slot = kt_find(kt)) && slot->pf_call)
         slot->pf_call->flags |= LKL_TRACE_FLAG_FAST | 0x200u | outcome << 10;
 }
 
@@ -603,7 +617,7 @@ vec_pf_complete(struct vec_pf_call *p, void *td, u64 result, u32 flags, int left
     struct kt_slot *slot;
     int active;
 
-    if (p->done)
+    if (p->done || (!p->enter && !lkl_pf_active()))
         return;
     now = lkl_pf_now_ns();
     active = lkl_pf_on(now);
@@ -612,10 +626,12 @@ vec_pf_complete(struct vec_pf_call *p, void *td, u64 result, u32 flags, int left
     p->done = 1;
     /* A lifecycle hook may have replaced or detached the endpoint. */
     kt = vec_ktask_of(td);
+    if (!p->enter && !lkl_pf_target_for(kt))
+        return;
     slot = kt ? kt_find(kt) : NULL;
     if (slot && slot->pf_call == p)
         slot->pf_call = NULL;
-    if (active) {
+    {
         u64 enter = p->enter ? p->call_enter : 0;
         u32 pre = p->flags & 0x40 ? vec_pf_ns32(p->enter - enter) : ~0u;
         u32 result_flags = p->flags | flags;
@@ -630,7 +646,7 @@ vec_pf_complete(struct vec_pf_call *p, void *td, u64 result, u32 flags, int left
         }
         /* The paired retval callback can refine the end on native fetch
          * routes. Trap routes without native fetch publish here. */
-        if (!left && slot && (p->flags & 0x40) && lkl_pf_target_for(kt)) {
+        if (active && !left && slot && (p->flags & 0x40) && lkl_pf_target_for(kt)) {
             slot->pf_done = (struct vec_pf_result) {
                 .enter = enter, .vec_exit = now, .result = result,
                 .tid = p->tid, .nr = p->nr, .flags = result_flags, .native_pre = pre,
@@ -638,7 +654,7 @@ vec_pf_complete(struct vec_pf_call *p, void *td, u64 result, u32 flags, int left
         } else {
             vec_pf_trace_syscall(p->tid, enter, now, p->nr, result, result_flags, pre, ~0u);
         }
-        if (!left && slot)
+        if (active && !left && slot)
             vec_pf_user_leave(slot, td, now);
     }
 }
@@ -655,8 +671,12 @@ vec_pf_terminal(void *td, struct lkl_ktask *kt)
 static void
 vec_pf_other_boundary(void *td, struct lkl_ktask *kt, int returning)
 {
-    u64 now = lkl_pf_now_ns();
+    u64 now;
     struct kt_slot *slot;
+
+    if (!lkl_pf_active())
+        return;
+    now = lkl_pf_now_ns();
 
     if (!lkl_pf_on(now) || !lkl_pf_target_for(kt))
         return;
@@ -1269,7 +1289,7 @@ vec_ia32(void *td, struct lkl_ktask *kt, void *tf, u64 gate, u32 cs32)
     int left;
 #if defined(LKL_PF) && LKL_PF
     struct vec_pf_call pf;
-    u64 pf_enter = lkl_pf_now_ns();
+    u64 pf_enter = lkl_pf_active() ? lkl_pf_now_ns() : 0;
 #endif
     if (!gate)
         VEC_STAT(int80_served);
@@ -1370,7 +1390,7 @@ lkl_dispatch(void *td, void *uap)
     u64 t_trace = 0, nr_trace = 0;
 #if defined(LKL_PF) && LKL_PF
     struct vec_pf_call pf;
-    u64 pf_enter = lkl_pf_now_ns();
+    u64 pf_enter = lkl_pf_active() ? lkl_pf_now_ns() : 0;
 #endif
 
     (void)uap;

@@ -100,15 +100,13 @@ pf_wait_wake(const struct pf_wb_wait *waiters, const void *chan, unsigned mode)
     u64 now;
     u32 gtid, btid;
 
-    if (!waiters)
-        return;
-    now = lkl_pf_now_ns();
-    if (!lkl_pf_on(now))
+    if (!waiters || !lkl_pf_active())
         return;
     while (waiters && waiters->chan != chan)
         waiters = waiters->next;
     if (!waiters)
         return;
+    now = lkl_pf_now_ns();
     gtid = lkl_pf_host_gtid();
     btid = lkl_pf_btid();
     lkl_pf_rec(PF_HOST_WAIT_WAKE, gtid ? gtid : btid, now, now,

@@ -3781,8 +3781,9 @@ handle_event(struct gpu_dev *g, const struct gpu_evt *ev)
 static void
 evq_push(struct gpu_dev *g, u64 cookie, lkl_s64 data, u32 flags, u64 bell_tsc)
 {
-    GPU_PF_VAR(pf_now, bell_tsc && GPU_CK_KIND(cookie) == GPU_CK_BELL ? lkl_pf_tsc_ns(bell_tsc) : 0);
-    GPU_PF_VAR(pf_observed, pf_now ? gpu_pf_sample(pf_now) : gpu_pf_stamp());
+    GPU_PF_VAR(pf_active, lkl_pf_active());
+    GPU_PF_VAR(pf_now, pf_active && bell_tsc && GPU_CK_KIND(cookie) == GPU_CK_BELL ? lkl_pf_tsc_ns(bell_tsc) : 0);
+    GPU_PF_VAR(pf_observed, pf_active ? gpu_pf_sample(pf_now ? pf_now : lkl_pf_now_ns()) : 0);
     (void)bell_tsc;
     lkl_host_hlock_lock(g->lock);
     if (g->evq_tail - g->evq_head < g->evq_cap) {
