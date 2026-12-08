@@ -188,6 +188,19 @@ pf_claim(struct pf_admission *a, uint64_t t)
     return (int)(state & PF_COUNT_MASK);
 }
 
+static inline __attribute__((always_inline)) void
+pf_store_row(struct lkl_pf_record *row, uint32_t kind, uint32_t tid, uint64_t t0,
+             uint64_t t1, uint64_t a, uint64_t b, uint64_t c)
+{
+    row->t0 = t0;
+    row->t1 = t1 < t0 ? t0 : t1;
+    row->kind = kind;
+    row->tid = tid;
+    row->a = a;
+    row->b = b;
+    row->c = c;
+}
+
 void
 lkl_pf_rec(uint32_t kind, uint32_t tid, uint64_t t0, uint64_t t1,
            uint64_t a, uint64_t b, uint64_t c)
@@ -209,7 +222,7 @@ lkl_pf_rec(uint32_t kind, uint32_t tid, uint64_t t0, uint64_t t1,
         __atomic_fetch_add(&bank->records.finished, 1, __ATOMIC_RELEASE);
         return;
     }
-    bank->row[i] = (struct lkl_pf_record){t0, t1 < t0 ? t0 : t1, kind, tid, a, b, c};
+    pf_store_row(&bank->row[i], kind, tid, t0, t1, a, b, c);
     __atomic_store_n(&bank->ready[i], 1, __ATOMIC_RELEASE);
 }
 
@@ -235,8 +248,7 @@ pf_intern_path(struct pf_bank *bank, const char *path)
 
         if (!old && __atomic_compare_exchange_n(&p->hash, &old, hash, 0,
                                                  __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-            for (unsigned j = 0; j < len; ++j)
-                p->bytes[j] = path[j];
+            lkl_host_memcpy(p->bytes, path, len);
             __atomic_store_n(&p->len, len, __ATOMIC_RELEASE);
             return hash;
         }
@@ -276,7 +288,7 @@ lkl_pf_closed_rec(uint32_t kind, uint32_t tid, uint64_t t0, uint64_t t1,
         dump.base_drops[kind < PF_KIND_LIMIT ? kind : 0]++;
         return;
     }
-    dump.row[dump.n++] = (struct lkl_pf_record){t0, t1 < t0 ? t0 : t1, kind, tid, a, b, c};
+    pf_store_row(&dump.row[dump.n++], kind, tid, t0, t1, a, b, c);
 }
 
 uint64_t
@@ -334,7 +346,7 @@ pf_thread_snapshot(const unsigned *order, unsigned count)
     unsigned n;
 
     dump.ntids = 0;
-    lkl_zero(dump.tids, sizeof(dump.tids));
+    lkl_host_memset(dump.tids, 0, sizeof(dump.tids));
     for (unsigned i = 0; i < count; ++i)
         pf_note_tid(pf_row_at(order[i])->tid);
     if (!dump.ntids)
@@ -352,7 +364,7 @@ pf_thread_snapshot(const unsigned *order, unsigned count)
             dump.tids[btid].identity = order[i] + 1;
     }
     /* Supplement capture-time identities with the live endpoint snapshot. */
-    lkl_zero(dump.tasks, sizeof(dump.tasks));
+    lkl_host_memset(dump.tasks, 0, sizeof(dump.tasks));
     n = lkl_proc_snapshot_tasks(dump.tasks, PF_TASKS);
     if (n > PF_TASKS)
         n = PF_TASKS;
@@ -579,9 +591,10 @@ pf_sort(unsigned n, uint64_t nominal_start)
     /* Stable radix sort of indices, not 48-byte records. Only visit bytes
      * that vary after rebasing on the oldest start stamp. */
     for (unsigned shift = 0; shift < 64 && (last - dump.base) >> shift; shift += 8) {
-        unsigned buckets[256] = {0}, pos = 0;
+        unsigned buckets[256], pos = 0;
         unsigned *tmp;
 
+        lkl_host_memset(buckets, 0, sizeof(buckets));
         for (unsigned i = 0; i < n; ++i)
             buckets[(unsigned char)((pf_row_at(src[i])->t0 - dump.base) >> shift)]++;
         for (unsigned i = 0; i < 256; ++i) {
@@ -703,8 +716,7 @@ pf_drop_chunk(char *dst, unsigned limit, unsigned *kind)
         if (bytes + len > limit)
             break;
         if (dst)
-            for (unsigned j = 0; j < len; ++j)
-                dst[bytes + j] = entry[j];
+            lkl_host_memcpy(dst + bytes, entry, len);
         bytes += len;
     }
     return bytes;
@@ -754,7 +766,7 @@ pf_collect(struct pf_bank *bank)
     unsigned total = bank->total;
     unsigned limit = total < PF_RECORDS ? total : PF_RECORDS, n = 0, named = 0;
 
-    lkl_zero(dump.base_drops, sizeof(dump.base_drops));
+    lkl_host_memset(dump.base_drops, 0, sizeof(dump.base_drops));
     bank->prefix = 0;
     for (unsigned i = 0; i < limit; ++i) {
         if (__atomic_load_n(&bank->ready[i], __ATOMIC_ACQUIRE)) {
@@ -820,8 +832,7 @@ pf_dump(struct pf_bank *bank, struct pf_output *out)
             metadata -= path_parts[path_end];
         nthr = dump.ntids < metadata ? dump.ntids : metadata;
         nprint = pf_pack_plan(order, nrows, metadata - nthr + reserve, &nlines);
-        for (unsigned i = 0; i < PF_KIND_LIMIT; ++i)
-            dump.drops[i] = dump.base_drops[i];
+        lkl_host_memcpy(dump.drops, dump.base_drops, sizeof(dump.drops));
         for (unsigned i = nprint; i < nrows; ++i) {
             unsigned kind = pf_row_at(order[i])->kind;
 
@@ -862,8 +873,8 @@ pf_open(struct pf_bank *bank, uint64_t w)
      * clock between windows, so calibration error can't accumulate across
      * a long session or shift sampling relative to gpud/comp. */
     __atomic_store_n(&pf.tsc_adjust, calibrated ? ns - calibrated : 0, __ATOMIC_RELAXED);
-    lkl_zero(bank->ready, sizeof(bank->ready));
-    lkl_zero(bank->overflow, sizeof(bank->overflow));
+    lkl_host_memset(bank->ready, 0, sizeof(bank->ready));
+    lkl_host_memset(bank->overflow, 0, sizeof(bank->overflow));
     for (unsigned i = 0; i < PF_PATHS; ++i) {
         bank->path[i].hash = 0;
         bank->path[i].len = 0;
@@ -990,9 +1001,10 @@ pf_coordinator(void *unused)
 static void
 pf_printer(void *unused)
 {
-    struct pf_output out = {0};
+    struct pf_output out;
 
     (void)unused;
+    lkl_host_memset(&out, 0, sizeof(out));
     ps5_pf_background();
     while (!__atomic_load_n(&pf.stop, __ATOMIC_ACQUIRE)) {
         unsigned wake = __atomic_load_n(&pf.wake, __ATOMIC_ACQUIRE);

@@ -155,7 +155,11 @@ lkl_proc_pf_sample(uint64_t tick)
             if (td == NULL || ep->magic != LKL_EP_MAGIC ||
                 (u32)lkl_host_thread_runstate(td) != running)
                 continue;
-            targets[n++] = ep->kt.native;
+            targets[n].td = ep->kt.native.td;
+            targets[n].tid = ep->kt.native.tid;
+            targets[n].pid = ep->kt.native.pid;
+            targets[n].cookie = ep->kt.native.cookie;
+            n++;
         }
     proc_unlock();
 

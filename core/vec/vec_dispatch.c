@@ -495,6 +495,9 @@ vec_pf_begin(struct vec_pf_call *p, struct lkl_ktask *kt, void *td,
 {
     struct kt_slot *slot;
 
+    p->enter = 0;
+    p->ext_end = 0;
+    p->done = 0;
     p->tid = kt->linux_tid;
     p->nr = nr;
     p->flags = flags;
@@ -1169,7 +1172,7 @@ vec_ia32(void *td, struct lkl_ktask *kt, void *tf, u64 gate, u32 cs32)
     u64 native_rsp = 0;
     int left;
 #if defined(LKL_PF) && LKL_PF
-    struct vec_pf_call pf = { 0 };
+    struct vec_pf_call pf;
     u64 pf_enter = lkl_pf_now_ns();
 #endif
     if (!gate)
@@ -1270,7 +1273,7 @@ lkl_dispatch(void *td, void *uap)
     void *tf = TD_FRAME(td);
     u64 t_trace = 0, nr_trace = 0;
 #if defined(LKL_PF) && LKL_PF
-    struct vec_pf_call pf = { 0 };
+    struct vec_pf_call pf;
     u64 pf_enter = lkl_pf_now_ns();
 #endif
 

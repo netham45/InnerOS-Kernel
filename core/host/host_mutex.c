@@ -177,7 +177,10 @@ host_op_mutex_lock(struct lkl_mutex *m)
     if (!h_cas32(&m->state, &c, 1)) {
         struct host_rec *r;
 #if defined(LKL_PF) && LKL_PF
-        struct pf_mutex_wait pf = { 0 };
+        struct pf_mutex_wait pf;
+
+        pf.start = 0;
+        pf.owner = 0;
 #endif
 
 #ifdef LKL_SMP
