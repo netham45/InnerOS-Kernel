@@ -135,6 +135,7 @@ LKL_ENTRY_POINTS += lkl_cpu_dead_release lkl_thread_borrowed_schedule_refusals \
 LKL_ENTRY_POINTS += lkl_cpu_token_acct_snapshot lkl_cpu_wait_kind_snapshot
 LKL_ENTRY_POINTS += lkl_cpu_acct_bind_snapshot
 LKL_ENTRY_POINTS += lkl_host_control_acct_snapshot lkl_sched_load_snapshot
+LKL_ENTRY_POINTS += lkl_cpu_carrier_passes
 endif
 ifneq ($(findstring -DLKL_PS5_TOKEN_SAMPLER=1,$(KCFLAGS)),)
 LKL_ENTRY_POINTS += lkl_cpu_sample_request_cpu lkl_cpu_sample_missed_cpu lkl_cpu_samples_snapshot_cpu
