@@ -127,6 +127,22 @@ def expanded_counts(records, header):
         counts[record.kind] += sample_weight(record, header, calls)
     return dict(counts)
 
+def virgl_window_summaries(records):
+    """Window totals are not intervals and must never be attributed to frames."""
+    locks = defaultdict(lambda: dict(acquisitions=0, wait_ns=0, hold_ns=0))
+    commands = defaultdict(lambda: dict(commands=0, duration_ns=0))
+    for r in records:
+        if r.kind == 'VIRGL_LOCK_SUMMARY':
+            key = f'{r.a >> 32}:{r.a & U32}'
+            locks[key]['acquisitions'] += r.tid
+            locks[key]['wait_ns'] += r.b
+            locks[key]['hold_ns'] += r.c
+        elif r.kind == 'VIRGL_RING_CMD_SUMMARY':
+            key = f'{r.a:#x}'
+            commands[key]['commands'] += r.b
+            commands[key]['duration_ns'] += r.c
+    return dict(locks=dict(locks), ring_commands=dict(commands))
+
 
 @dataclass
 class Window:
@@ -163,7 +179,9 @@ class Window:
                             stretched=h.get('stretched', 0),
                             estimated_kind_counts=expanded_counts(
                                 (r for r in self.records if r.layer == layer), h),
-                            drops_by_kind=dict(self.drops[layer]))
+                            drops_by_kind=dict(self.drops[layer]),
+                            virgl_summaries=virgl_window_summaries(
+                                r for r in self.records if r.layer == layer) if layer == 'gpud' else None)
                 for layer, h in sorted(self.layer_headers.items())}
 
     @property
@@ -510,6 +528,8 @@ def read_frametimes(path, input_unit):
     Time is a frame-end timestamp. Without Time, accumulate durations from zero.
     Headers may give units, e.g. Frame,Time (s),FrameTime (ms). Bare durations
     default to ms, so never infer units from game performance.
+    A zero-duration row at timestamp zero is the capture origin, not a frame.
+    Trailing NUL padding in benchmark exports is ignored.
     """
     default = dict(ns=1, us=NS_US, ms=NS_MS, s=NS_S)[input_unit]
     frames = []
@@ -524,7 +544,7 @@ def read_frametimes(path, input_unit):
 
     with path.open(encoding='utf-8-sig') as src:
         for lineno, line in enumerate(src, 1):
-            line = line.strip()
+            line = line.strip(' \t\r\n\x00')
             if not line or line.startswith(('#', '//')):
                 continue
             if not frames and pending is None:
@@ -553,6 +573,10 @@ def read_frametimes(path, input_unit):
                 end = (int(Decimal(row[time_col]) * tscale) if time_col is not None else
                        (frames[-1].end if frames else 0) + d)
                 idx = int(row[id_col]) if id_col is not None else len(frames) + 1
+                # Benchmark CSVs may include frame #1 as the zero-time origin.
+                # It is not an elapsed frame and must not enter alignment.
+                if not frames and time_col is not None and d == 0 and end == 0:
+                    continue
                 if d <= 0 or (frames and (end <= frames[-1].end or idx <= frames[-1].id)):
                     raise ValueError('non-positive duration or non-increasing timestamp/frame')
             except (IndexError, ValueError, InvalidOperation, OverflowError) as exc:
@@ -803,17 +827,73 @@ def text_symbols(path):
 
 def image_symbols(path):
     data = path.read_bytes()
-    if data[:2] == b'MZ':
+    if data[:2] == b'MZ' and len(data) >= 0x40:
         pe, = struct.unpack_from('<I', data, 0x3c)
-        if data[pe:pe + 4] != b'PE\0\0':
+        if pe + 24 > len(data) or data[pe:pe + 4] != b'PE\0\0':
             return Symbols([], [])
-        _, count, _, _, _, opts, _ = struct.unpack_from('<HHIIIHH', data, pe + 4)
+        machine, count, _, _, _, opts, _ = struct.unpack_from('<HHIIIHH', data, pe + 4)
+        optional = pe + 24
+        if optional + opts > len(data) or opts < 120 or count > (len(data) - optional - opts) // 40:
+            return Symbols([], [])
+        magic, = struct.unpack_from('<H', data, optional)
+        if magic not in (0x10b, 0x20b):
+            return Symbols([], [])
+        directories = optional + (112 if magic == 0x20b else 96)
+        if directories + 32 > optional + opts:
+            return Symbols([], [])
+        export_rva, export_size = struct.unpack_from('<II', data, directories)
+        pdata_rva, pdata_size = struct.unpack_from('<II', data, directories + 3 * 8)
         sections = []
         for i in range(count):
-            _, rva, size, offset = struct.unpack_from('<4I', data, pe + 32 + opts + 40 * i)
-            if size:
-                sections.append((offset, size, rva))
-        return Symbols(sections, [])
+            _, virtual_size, rva, raw_size, offset = struct.unpack_from(
+                '<8s4I', data, optional + opts + 40 * i)
+            if raw_size:
+                sections.append((offset, raw_size, rva))
+
+        def raw(rva, size):
+            for offset, length, start in sections:
+                if start <= rva and rva + size <= start + length:
+                    pos = offset + rva - start
+                    if pos + size <= len(data):
+                        return pos
+            return None
+
+        def name_at(rva):
+            pos = raw(rva, 1)
+            if pos is None:
+                return None
+            end = data.find(b'\0', pos, min(len(data), pos + 4096))
+            return data[pos:end].decode(errors='replace') if end > pos else None
+
+        exports = {}
+        pos = raw(export_rva, 40) if export_rva and export_size else None
+        if pos is not None:
+            (_, _, _, _, _, base, nfuncs, nnames, functions, names, ordinals) = struct.unpack_from(
+                '<IIHHIIIIIII', data, pos)
+            funcs = raw(functions, 4 * nfuncs) if nfuncs < 1_000_000 else None
+            refs = raw(names, 4 * nnames) if nnames < 1_000_000 else None
+            ords = raw(ordinals, 2 * nnames) if nnames < 1_000_000 else None
+            if funcs is not None and refs is not None and ords is not None:
+                for i in range(nnames):
+                    ordinal, = struct.unpack_from('<H', data, ords + 2 * i)
+                    if ordinal >= nfuncs:
+                        continue
+                    address, = struct.unpack_from('<I', data, funcs + 4 * ordinal)
+                    name_rva, = struct.unpack_from('<I', data, refs + 4 * i)
+                    if address and not export_rva <= address < export_rva + export_size:
+                        label = name_at(name_rva)
+                        if label:
+                            exports[address] = label
+        entries = []
+        # x64 IMAGE_RUNTIME_FUNCTION_ENTRY: begin/end RVA and unwind RVA.
+        pos = raw(pdata_rva, pdata_size) if machine == 0x8664 and pdata_size else None
+        if pos is not None:
+            for i in range(pdata_size // 12):
+                start, end, _ = struct.unpack_from('<III', data, pos + i * 12)
+                if start < end and raw(start, 1) is not None:
+                    entries.append((start, end - start, exports.pop(start, f'sub_{start:x}')))
+        entries.extend((address, 0, name) for address, name in exports.items())
+        return Symbols(sections, entries)
     if data[:4] != b'\x7fELF' or len(data) < 16 or data[4] not in (1, 2) or data[5] not in (1, 2):
         return Symbols([], [])
     wide = data[4] == 2
@@ -2087,7 +2167,8 @@ def frontend_spans(records, source, base_rank=20):
         elif r.kind == 'RADV_GPU_LATE':
             add_span(spans, 'radv.gpu', r.b, r.c, source, base_rank + 4)
         elif r.kind not in ('VIRGL_RING_NESTED_CMD', 'VIRGL_INLINE_NESTED_CMD',
-                            'VIRGL_FENCE_WAIT'):
+                            'VIRGL_FENCE_WAIT', 'VIRGL_LOCK_SUMMARY',
+                            'VIRGL_RING_CMD_SUMMARY'):
             # WaitForFences wall is inclusive of GPU execution; retain it in
             # the timeline, but don't call it CPU service on the path.
             add_span(spans, label, r.t, r.end, source, base_rank)
@@ -2444,7 +2525,8 @@ def critical_path(frame, spans):
 def clipped_frontend(gpu, frame):
     index = gpu.index
     rows = [r for k, records in index.kind.items() if k.startswith(('GPUD_', 'VIRGL_', 'RADV_'))
-            for r in records if overlaps(r, frame) and k != 'RADV_GPU_LATE']
+            for r in records if overlaps(r, frame) and k not in
+            ('RADV_GPU_LATE', 'VIRGL_LOCK_SUMMARY', 'VIRGL_RING_CMD_SUMMARY')]
     for r in index.kind['RADV_GPU_LATE']:
         if r.b < frame.end and r.c > frame.start:
             rows.append(r)
@@ -2468,7 +2550,8 @@ def clipped_frontend(gpu, frame):
     return dict(counts=counts, venus_opcodes=dict(opcodes), venus_ring_bytes=dict(ring_bytes),
                 cpu_ms={k: milliseconds(v) for k, v in cpu.items()}, stages_ms=span_ms(spans, frame),
                 note='Timed by overlap with this scanout interval, not application-frame ownership. '
-                     'Stage wall spans overlap and must not be added.'), spans
+                     'Window-wide VIRGL lock and short ring-command summaries appear in quality, '
+                     'not frame counts or stages. Stage wall spans overlap and must not be added.'), spans
 
 
 def guest_queues(gpu, frame):

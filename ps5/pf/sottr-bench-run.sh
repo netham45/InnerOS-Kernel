@@ -1270,6 +1270,73 @@ PRELAUNCH
     # end of the benchmark to print. This is outside the measured interval.
     host_stage native-pf-drain
     sleep 4
+    # PF path metadata names guest filesystem paths, not kvmhost binaries.
+    # Preserve each mapped regular file at its original guest path.
+    if [[ -s "$out/pf.log" ]]; then
+        host_stage fetch-symbols
+        python3 - "$out/pf.log" > "$out/symbol-paths.txt" <<'PY'
+import re
+import sys
+from urllib.parse import unquote
+
+paths = set()
+parts = {}
+with open(sys.argv[1], errors="replace") as source:
+    for line in source:
+        if "pf core path " not in line or " path=" not in line:
+            continue
+        path = line.split(" path=", 1)[1].strip()
+        header = line.split(" path=", 1)[0]
+        chunk = re.search(r"\bw=(\d+)\s+hash=(\d+)\s+part=(\d+)/(\d+)", header)
+        if chunk:
+            window, key, index, count = map(int, chunk.groups())
+            parts.setdefault((window, key, count), {})[index] = path
+        elif path.startswith("/"):
+            paths.add(unquote(path))
+for (_, _, count), chunks in parts.items():
+    if len(chunks) == count:
+        path = unquote("".join(chunks[i] for i in range(1, count + 1)))
+        if path.startswith("/"):
+            paths.add(path)
+for path in sorted(paths):
+    print(re.sub(r" \(deleted\)$", "", path))
+PY
+        local copy_symbols
+        copy_symbols=$(cat <<'PY'
+import pathlib
+import stat
+import sys
+import tarfile
+
+with tarfile.open(fileobj=sys.stdout.buffer, mode="w|gz") as archive:
+    for line in sys.stdin:
+        path = pathlib.Path(line.rstrip("\n"))
+        if not path.is_absolute() or ".." in path.parts:
+            continue
+        try:
+            # A VMA may name a device; never attempt to stream one.
+            if not stat.S_ISREG(path.stat().st_mode):
+                continue
+            # Follow symlinks, including DXVK's prefix links to Proton files.
+            with path.open("rb") as image:
+                info = tarfile.TarInfo(str(path).lstrip("/"))
+                info.size = image.seek(0, 2)
+                image.seek(0)
+                archive.addfile(info, image)
+        except OSError as exc:
+            print(f"symbol image unavailable: {path}: {exc}", file=sys.stderr)
+PY
+)
+        if ! transport ssh -p "$port" "${ssh_opts[@]}" "$target" \
+            "python3 -c $(printf '%q' "$copy_symbols")" < "$out/symbol-paths.txt" \
+            > "$out/guest-symbols.tar.gz" 2> "$out/symbol-fetch.log"; then
+            log 'Guest symbols unavailable; see symbol-fetch.log'
+        else
+            mkdir -- "$out/symbols"
+            tar -xzf "$out/guest-symbols.tar.gz" -C "$out/symbols" ||
+                log 'Guest symbols archive incomplete; see symbol-fetch.log'
+        fi
+    fi
     if (( poweroff )); then poweroff_guest; fi
     monoclock
     log "DONE $step duration=$((tick - step_start))s"
