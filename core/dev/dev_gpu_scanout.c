@@ -1761,8 +1761,10 @@ do_set_scanout(struct gpu_dev *g, struct gpu_job *j)
     if (r == NULL) {
         const struct gpu_res *bad = gpu_res_find(g, c.resource_id);
         const char *check = bad == NULL ? "resource-id" :
-                            bad->kind == GRK_3D && !gpu_virgl_scanout_fmt(bad->fmt) ?
-                            "unsupported-format" : "resource-kind-or-owner";
+                            bad->kind != GRK_3D ? "resource-kind" :
+                            !gpu_virgl_scanout_fmt(bad->fmt) ? "unsupported-format" :
+                            g->virgl_anchor.fd < 0 ? "missing-renderer-anchor" :
+                            "stale-renderer-generation";
 
         sc_log_set_reject(g, &c, bad, check, 0);
         gpu_trace_sc_bind(g, GPU_SC_KIND_REJECTED, c.resource_id, 0, c.r.w, c.r.h, GPU_SC_BIND_RESOURCE);

@@ -938,7 +938,8 @@ static void test_scanout_large_rect(void)
     __atomic_store_n(&S.scanout_support, 1, __ATOMIC_SEQ_CST);
     CHECK(gpu_up(&gc) == 0);
     CHECK(c_ctx_create(11, 2) == VR_OK);
-    CHECK(virgl_create_flags(210, SF_XRGB, 4128, 2176, 0) == VR_OK);
+    CHECK(virgl_create_flags(210, SF_XRGB, 4128, 2176, 0) == VR_OK &&
+          c_res(VC_ATTACH, 11, 210) == VR_OK);
     copied = gs().sc_copy_bytes;
     CHECK(sc_set_scanout(0, 210, crop) == VR_OK);
     CHECK(srv_count(-1, 0x10B) == 1 && __atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 1);
