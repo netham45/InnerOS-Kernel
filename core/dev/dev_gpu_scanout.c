@@ -926,17 +926,26 @@ void
 gpu_sc_zc_anchor_lost(struct gpu_dev *g)
 {
     struct gpu_scanout *sc = &g->sc;
+    struct gpu_job *j;
+    u32 i;
 
-    if (sc->pres != NULL) {
-        /* Losing a zero-copy dumb view invalidates the binding, not the
-         * backing. Do not let the same-resource fast path claim a live
-         * scanout, or fall through to a CPU copy with the view gone. */
-        struct gpu_res *bound = sc->zc ? gpu_res_find(g, sc->bound) : NULL;
-
-        if (bound != NULL && bound->kind == GRK_2D)
-            sc_unbind(g);
-        sc_zc_flush_all(g, 0);
+    if (sc->pres == NULL)
+        return;
+    /* Venus blob tickets belong to their originating context, not the
+     * VirGL anchor. Its loss must leave their image, pending flip and guest
+     * flushes intact. Dumb and 3D tickets belong to the lost anchor. */
+    if (sc->zc && sc->img_cur >= 0 &&
+        sc->zc_ent[sc->img_cur].used &&
+        sc->zc_ent[sc->img_cur].blob_fmt == 0) {
+        for (j = sc->infl_head; j != NULL; j = j->snext)
+            j->resp_type = VGPU_RESP_ERR_UNSPEC;
+        for (j = sc->wait_head; j != NULL; j = j->snext)
+            j->resp_type = VGPU_RESP_ERR_UNSPEC;
+        sc_unbind(g); /* answers the dropped image's in-flight flush */
     }
+    for (i = 0; i < GPU_ZC_CACHE; i++)
+        if (sc->zc_ent[i].used && sc->zc_ent[i].blob_fmt == 0)
+            sc_zc_ent_drop(g, (int)i, 0);
 }
 
 void
