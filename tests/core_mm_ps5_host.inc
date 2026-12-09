@@ -1583,6 +1583,7 @@ static void test_console_selftest(void)
     struct { char pad[0x20]; void *vmspace; } proc;
     struct ps5_raw pr = { st_alloc, st_unwire, st_free, st_zero, st_qenter, st_qremove, st_sleep };
     ps5_u32 res;
+    int freed_before = st_freed;
 
     bind_arena(vm);
     ps5_adapt_bind(&pr);
@@ -1594,7 +1595,7 @@ static void test_console_selftest(void)
     allow_scratch = 0;
     CHECK((res & 0xff) == PS5_MEMSELF_OK && (res >> 16) > 25);
     CHECK(vm->pmap.resident == 0 && v_leak == 0 && VIOLATIONS() == 0);
-    CHECK(st_freed == 2);                                          /* the self-test's descriptor and the scratch template page went back exactly once each */
+    CHECK(st_freed == freed_before + 1);                       /* MAP_SLOTS (2e3989e) primes the scratch template before st_free is bound; only this descriptor is freed here */
     /* a VA that already has a leaf path is never touched */
     CHECK(ps5_mm_enter(&vm->pmap, 0x00003f0000000000ull, &descs[40], R, 0) == 0);
     res = ps5_mm_selftest(&td, offsetof(__typeof__(proc), vmspace), offsetof(struct mvm, pmap));
@@ -1657,8 +1658,7 @@ static void test_console_g0probe(void)
                          offsetof(struct mvm, pmap), 0);
     CHECK((res & 0xff) == PS5_MEMSELF_CHECK && vm->pmap.resident == 0);
     st_no_large = 0;
-    CHECK(v_leak > leaks);
-    v_leak = leaks;
+    CHECK(v_leak == leaks);                                    /* 72d5081 supplies a fallback source when the large allocation fails; cleanup must leave no dark groups */
     free_vm(vm);
 }
 
