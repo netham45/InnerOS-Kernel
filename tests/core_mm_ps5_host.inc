@@ -2076,6 +2076,9 @@ static void test_map_slots(void)
                                                       27ull * 4096, hole };
     const unsigned long long changed[4] = { 8ull * 4096, 31ull * 4096,
                                              hole, hole };
+    const unsigned long long changed_again[4] = { 8ull * 4096,
+                                                   39ull * 4096,
+                                                   27ull * 4096, hole };
     const unsigned long long four[4] = { 9ull * 4096, 30ull * 4096,
                                           51ull * 4096, 67ull * 4096 };
     const unsigned char four_access[4] = { R, R | W, R | X, R };
@@ -2118,6 +2121,16 @@ static void test_map_slots(void)
           hw_access(pm, SV(3, 1)) == (R | W));
     CHECK(m_read_user(pm, SV(3, 1), &value) == 0 &&
           value == RAM_PA + changed[1]);
+    /* Removing a partly accessible quartet is valid: an inaccessible
+     * neighbour and a revoked first slot do not make pmap_remove fail. */
+    CHECK(mm_revoke(mm, LKL_MM_PROJECT_UNMAP, SV(3, 0), 4096, 0) == 0);
+    removed = n_remove;
+    CHECK(mm_map_slots(mm, 0, GV(3), changed_again,
+                       NIB(R, R | W, 0, 0)) == 0);
+    CHECK(n_remove == removed + 1 && pm->resident == 1 &&
+          hw_access(pm, SV(3, 0)) == R &&
+          hw_access(pm, SV(3, 2)) == 0 &&
+          hw_pa(pm, SV(3, 1)) == RAM_PA + changed_again[1]);
     CHECK(mm_revoke(mm, LKL_MM_PROJECT_UNMAP,
                     SV(3, 0), 4096, 0) == 0);
     CHECK(ps5_pte_read(pm, GV(3), pte, NULL) == 0 &&

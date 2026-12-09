@@ -601,6 +601,44 @@ granule_enter_slots(void *pmap, lkl_u64 va, void *desc,
     return e;
 }
 
+enum {
+    SLOTS_BAD_HEADER = 1, SLOTS_BAD_ACCESS, SLOTS_NO_ACCESS,
+    SLOTS_NO_FRAME, SLOTS_RELEASED, SLOTS_SHORTAGE,
+    SLOTS_REMOVE, SLOTS_SCAFFOLD, SLOTS_PTPOOL,
+    SLOTS_ENTER, SLOTS_SET_FRAMES, SLOTS_BAD_DISPATCH,
+};
+static lkl_u32 slots_refusal_n[SLOTS_BAD_DISPATCH + 1];
+static const char *const slots_reason[SLOTS_BAD_DISPATCH + 1] = {
+    [SLOTS_BAD_HEADER] = "header", [SLOTS_BAD_ACCESS] = "access-or-offset",
+    [SLOTS_NO_ACCESS] = "empty-access", [SLOTS_NO_FRAME] = "window-frame",
+    [SLOTS_RELEASED] = "released", [SLOTS_SHORTAGE] = "shortage-injected",
+    [SLOTS_REMOVE] = "remove", [SLOTS_SCAFFOLD] = "scratch-descriptor",
+    [SLOTS_PTPOOL] = "page-table-pool", [SLOTS_ENTER] = "enter",
+    [SLOTS_SET_FRAMES] = "set-frames", [SLOTS_BAD_DISPATCH] = "mm-id-or-prot",
+};
+
+/* Fault-service failures are reported only here, never on a successful MAP.
+ * Include the complete wire operation so a bad nibble, offset or prior
+ * native mapping can be distinguished from another source of -EINVAL. */
+static int
+slots_refused(unsigned why, int error, const struct lkl_mm_projection_slots *group,
+              unsigned slot, int remove_rc)
+{
+    const struct lkl_mm_projection *o = &group->op;
+    const lkl_u32 n = __atomic_add_fetch(&slots_refusal_n[why], 1, __ATOMIC_RELAXED);
+
+    if (n <= 6 || (n & (n - 1)) == 0)
+        lkl_printf("ps5: MAP_SLOTS refused check=%s why=%u #%u error=%d addr=%llx len=%llx prot=%x access=%x slot=%u offsets=%llx,%llx,%llx,%llx remove_rc=%d\n",
+                   slots_reason[why], why, n, error, (unsigned long long)o->address,
+                   (unsigned long long)o->length, (unsigned)o->prot,
+                   (unsigned)o->reserved, slot,
+                   (unsigned long long)group->offsets[0],
+                   (unsigned long long)group->offsets[1],
+                   (unsigned long long)group->offsets[2],
+                   (unsigned long long)group->offsets[3], remove_rc);
+    return error;
+}
+
 static int
 granule_map_slots(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
 {
@@ -618,14 +656,14 @@ granule_map_slots(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
 
     if ((va & G_MASK) || o->length != G_BYTES ||
         va + G_BYTES > USER_MAX || o->reserved == 0)
-        return -E_INVAL;
+        return slots_refused(SLOTS_BAD_HEADER, -E_INVAL, slots, 4, -1);
     for (i = 0; i < 4; i++) {
         const unsigned n = (o->reserved >> (4 * i)) & 0xfu;
         const lkl_u64 off = slots->offsets[i];
 
         if ((n & ~7u) || (n && !(n & LKL_MM_PROT_READ)) ||
             (n && (off == ~(lkl_u64)0 || (off & (PAGE_SZ - 1)))))
-            return -E_INVAL;
+            return slots_refused(SLOTS_BAD_ACCESS, -E_INVAL, slots, i, -1);
         acc[i] = (unsigned char)n;
         any_w |= n & LKL_MM_PROT_WRITE;
         if (!n)
@@ -633,23 +671,23 @@ granule_map_slots(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
         if (lkl_ram_frame && off / PAGE_SZ < lkl_ram_nframes)
             pa[i] = lkl_ram_frame[off / PAGE_SZ].pa;
         else if (lkl_win_pa(lkl_host_ram_base() + off, n, &pa[i]))
-            return -E_RANGE;
+            return slots_refused(SLOTS_NO_FRAME, -E_RANGE, slots, i, -1);
         if (first == 4)
             first = i;
     }
     if (first == 4)
-        return -E_INVAL;
+        return slots_refused(SLOTS_NO_ACCESS, -E_INVAL, slots, 4, -1);
     scaffold = pa[first] & ~G_MASK;
     for (i = 0; i < 4; i++)
         if (!acc[i])
             pa[i] = scaffold + (lkl_u64)i * PAGE_SZ;
     if (vp->state == ST_RELEASED) {
         STAT_ADD(stale_ops, 1);
-        return -E_NODEV;
+        return slots_refused(SLOTS_RELEASED, -E_NODEV, slots, 4, -1);
     }
     if (shortage_injected()) {
         shortage_note();
-        return -E_AGAIN;
+        return slots_refused(SLOTS_SHORTAGE, -E_AGAIN, slots, 4, -1);
     }
     if (ps5_pte_read(vp->pmap, va, old, NULL) == 0) {
         const ps5_u64 managed = ps5_fw(PS5_FW_PS5_CONST_PTE_MANAGED);
@@ -659,8 +697,12 @@ granule_map_slots(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
             if ((old[i] & PS5_PTE_FRAME) != pa[i] ||
                 (old[i] & managed)) /* no PV may describe independent frames */
                 same = 0;
-        if (!same && ps5_mm_remove(vp->pmap, va, va + G_BYTES))
-            return -E_INVAL;
+        if (!same) {
+            const int remove_rc = ps5_mm_remove(vp->pmap, va, va + G_BYTES);
+
+            if (remove_rc)
+                return slots_refused(SLOTS_REMOVE, -E_INVAL, slots, 4, remove_rc);
+        }
     } else {
         drop_leaf_at(vp, va & ~(LEAF_BYTES - 1));
     }
@@ -668,7 +710,7 @@ granule_map_slots(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
         char desc[PS5_DESC_BYTES] __attribute__((aligned(8)));
 
         if (ps5_ram_scratch_desc(desc, scaffold))
-            return -E_NOMEM;
+            return slots_refused(SLOTS_SCAFFOLD, -E_NOMEM, slots, 4, -1);
         pt = ps5_pt_need_split(vp->pmap, va, G_BYTES, 0, &upper);
         pool0 = pt + upper;
 #ifdef LKL_SMP
@@ -679,7 +721,7 @@ granule_map_slots(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
         if (ps5_ptpool_claim(pool0)) {
             ps5_ptres_drop(private_pt);
             shortage_note();
-            return -E_AGAIN;
+            return slots_refused(SLOTS_PTPOOL, -E_AGAIN, slots, 4, -1);
         }
         if (private_pt)
             ptx_set_domain(vp->pmap, PS5_PT_EXT_DOMAIN);
@@ -698,15 +740,15 @@ granule_map_slots(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
         }
         if (ps5_ptpool_allow(pool0)) {
             shortage_note();
-            return -E_AGAIN;
+            return slots_refused(SLOTS_PTPOOL, -E_AGAIN, slots, 4, -1);
         }
         e = granule_enter_slots(vp->pmap, va, desc, pa, acc);
 #endif
         if (e)
-            return -E_NOMEM;
+            return slots_refused(SLOTS_ENTER, -E_NOMEM, slots, 4, -1);
     }
     if (same && ps5_pte_set_frames(vp->pmap, va, pa, acc) < 0)
-        return -E_NOMEM;
+        return slots_refused(SLOTS_SET_FRAMES, -E_NOMEM, slots, 4, -1);
     if (any_w)
         STAT_ADD(map_rw, 1);
     else
@@ -800,10 +842,11 @@ granule_protect(struct lkl_vmproj *vp, lkl_u64 address, lkl_u64 length, lkl_u32 
 static int
 granule_op(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
 {
-    if (o->mm_id != vp->mm_id)
-        return -E_INVAL;
-    if ((o->prot & ~7u) != 0)
-        return -E_INVAL;
+    if (o->mm_id != vp->mm_id || (o->prot & ~7u) != 0)
+        return o->kind == LKL_MM_PROJECT_MAP_SLOTS
+            ? slots_refused(SLOTS_BAD_DISPATCH, -E_INVAL,
+                            (const struct lkl_mm_projection_slots *)o, 4, -1)
+            : -E_INVAL;
     switch (o->kind) {
     case LKL_MM_PROJECT_MAP:
         return granule_map(vp, o);
