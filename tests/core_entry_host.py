@@ -21,8 +21,14 @@ VEC_SOURCES = ['vec_regs.c', 'vec_syscall.c', 'vec_build.c', 'vec_dispatch.c', '
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--smp', action='store_true', help='compile SMP entry and exercise the multi-CPU lease watchdog')
+    parser.add_argument('--pf-lease', action='store_true', help='exercise PS5 PF long-hold telemetry with host mocks (requires --smp)')
+    parser.add_argument('--pf-stacks', action='store_true', help='also enable the legacy profiling stack requester')
     parser.add_argument('output', nargs='?', type=Path)
     args = parser.parse_args()
+    if args.pf_lease and not args.smp:
+        parser.error('--pf-lease requires --smp')
+    if args.pf_stacks and not args.pf_lease:
+        parser.error('--pf-stacks requires --pf-lease')
     cc = os.environ.get('CORE_CC', 'gcc')
     with tempfile.TemporaryDirectory(prefix='core-entry-host-') as tmp:
         exe = str(Path(tmp) / 'core_entry_host')
@@ -35,6 +41,19 @@ def main():
                *[str(ROOT / 'core/vec' / s) for s in VEC_SOURCES],
                str(ROOT / 'core/host/host_ft.c'), str(ROOT / 'core/host/host_mw.c'),
                str(ROOT / 'tests/core_entry_host.c'), str(ROOT / 'tests/core_entry_k1_host.c'), '-pthread', '-o', exe]
+        if args.pf_lease:
+            cmd = [cc, '-O1', '-g', '-std=gnu11', '-fno-builtin', '-fvisibility=hidden',
+                   '-DLKL_CORE_TEST=1', '-DLKL_SMP=1', '-DLKL_PF=1',
+                   '-DLKL_TARGET_PS5=1', '-ffunction-sections', '-fdata-sections',
+                   '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
+                   '-Wno-missing-field-initializers',
+                   '-I', str(ROOT / 'core/include'), '-I', str(ROOT / 'core/entry'),
+                   '-I', str(ROOT / 'core/target/ps5'), '-I', str(ROOT / 'core/host'),
+                   '-I', str(ROOT / 'kernel/arch/lkl/include'),
+                   str(ROOT / 'tests/core_lease_pf_host.c'), '-Wl,--gc-sections',
+                   '-o', exe]
+            if args.pf_stacks:
+                cmd.insert(8, '-DLKL_PROF_GROUPS=32')
         build = subprocess.run(cmd, capture_output=True, text=True)
         record = {'test': 'core_entry_host', 'smp': args.smp, 'build_exit': build.returncode, 'build_output': build.stderr}
         if build.returncode == 0:

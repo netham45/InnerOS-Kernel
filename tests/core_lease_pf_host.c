@@ -1,0 +1,193 @@
+/* Focused host exercise of the real PF/SMP lease diagnostic. */
+#include <stdio.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+
+#include "../core/entry/lease.c"
+
+static lkl_u64 now_ns, passes;
+static int native_state = 4, snapshot_busy, request_busy, pending_request;
+static unsigned requests, cancellations, scans;
+static struct k_lease_stack_ring sample_ring;
+static char output[16384];
+static size_t output_len;
+static unsigned checks;
+
+#define CHECK(x) do { checks++; if (!(x)) { fprintf(stderr, "check failed: %s:%d: %s\n%s", __FILE__, __LINE__, #x, output); exit(1); } } while (0)
+
+struct lkl_host_operations lkl_core_host_ops;
+char __core_text_start[128], __core_code_end[1];
+
+static lkl_u64 test_time(void) { return now_ns; }
+int lkl_printf(const char *fmt, ...)
+{
+    int n;
+    va_list ap;
+
+    va_start(ap, fmt);
+    n = vsnprintf(output + output_len, sizeof(output) - output_len, fmt, ap);
+    va_end(ap);
+    if (n > 0 && (size_t)n < sizeof(output) - output_len)
+        output_len += (size_t)n;
+    return n;
+}
+ps5_u64 ps5_fw(enum ps5_fw_id id)
+{
+    switch (id) {
+    case PS5_FW_HELPERS_THREAD_RUNNING_STATE: return 4;
+    case PS5_FW_PS5_CONST_RUNSTATE_INHIB: return 1;
+    case PS5_FW_PS5_CONST_RUNSTATE_CAN_RUN: return 2;
+    case PS5_FW_PS5_CONST_RUNSTATE_RUNQ: return 3;
+    default: return 0;
+    }
+}
+lkl_u64 lkl_cpu_carrier_passes(unsigned int cpu) { (void)cpu; return passes; }
+int lkl_host_thread_runstate(void *td) { (void)td; return native_state; }
+void lkl_cpu_sample_configure(unsigned long lo, unsigned long hi) { (void)lo; (void)hi; }
+_Bool lkl_cpu_sample_request_cpu(unsigned int cpu, unsigned long owner)
+{
+    (void)cpu; (void)owner;
+    if (request_busy || pending_request)
+        return 0;
+    pending_request = 1;
+    requests++;
+    return 1;
+}
+void lkl_cpu_sample_missed_cpu(unsigned int cpu)
+{
+    (void)cpu;
+    cancellations++;
+    pending_request = 0;
+}
+int lkl_cpu_samples_snapshot_cpu(unsigned int cpu, lkl_u64 seen,
+                                  struct k_lease_stack_ring *out)
+{
+    (void)cpu;
+    if (snapshot_busy || pending_request)
+        return -11;
+    out->wr = sample_ring.wr;
+    if (sample_ring.wr > seen)
+        out->ring[(sample_ring.wr - 1) % LEASE_STACK_RING] =
+            sample_ring.ring[(sample_ring.wr - 1) % LEASE_STACK_RING];
+    return 0;
+}
+unsigned lkl_host_thread_stack_scan(void *td, lkl_u64 lo, lkl_u64 hi,
+                                     lkl_u64 *out, unsigned max)
+{
+    (void)td; (void)hi;
+    scans++;
+    if (max < 2)
+        return 0;
+    out[0] = lo + 16;
+    out[1] = lo + 32;
+    return 2;
+}
+
+static unsigned occurrences(const char *needle)
+{
+    unsigned n = 0;
+    const char *at = output;
+
+    while ((at = strstr(at, needle)) != NULL) {
+        n++;
+        at += strlen(needle);
+    }
+    return n;
+}
+static struct k_peek holder(lkl_u64 owner, lkl_u64 age)
+{
+    struct k_peek p = { .owner = owner, .held_ms = age, .cur_pid = 37 };
+
+    memcpy(p.cur_comm, "idle_host/3", 12);
+    return p;
+}
+static void reset(void)
+{
+    memset(lease_diag, 0, sizeof(lease_diag));
+    memset(&sample_ring, 0, sizeof(sample_ring));
+    memset(output, 0, sizeof(output));
+    output_len = 0;
+    now_ns = 1000000000ull;
+    passes = 5;
+    native_state = 4;
+    snapshot_busy = request_busy = pending_request = 0;
+    requests = cancellations = scans = 0;
+}
+static void sample(struct k_peek p, lkl_u64 delta_ns)
+{
+    now_ns += delta_ns;
+    lease_diag_sample(3, &p);
+}
+int main(void)
+{
+    struct k_peek p;
+
+    lkl_core_host_ops.time = test_time;
+    reset();
+    sample(holder(0x55, 100), 0);
+    sample(holder(0x55, 240), 10000000);
+    CHECK(output_len == 0);
+    passes = 12;
+    snapshot_busy = 1; /* a profiler request transiently owns the sample slot */
+    sample(holder(0x55, 300), 10000000);
+    CHECK(occurrences("ps5: lease-long cpu=") == 1);
+    CHECK(strstr(output, "held_ms=300 pass=7 st=4") != NULL);
+    CHECK(strstr(output, "on_ms=20 desched_ms=0 blocked_ms=0") != NULL);
+    CHECK(occurrences("lease-long-stack") == 0);
+    snapshot_busy = 0;
+    sample(holder(0x55, 310), 10000000);
+    CHECK(requests == 1 && cancellations == 0);
+    pending_request = 0; /* holder polled and published its guest stack */
+    sample_ring.ring[0].n = 2;
+    sample_ring.ring[0].pc[0] = (lkl_u64)(unsigned long)__core_text_start + 16;
+    sample_ring.ring[0].pc[1] = (lkl_u64)(unsigned long)__core_text_start + 32;
+    sample_ring.wr = 1;
+    sample(holder(0x55, 320), 10000000);
+    CHECK(occurrences("lease-long-stack") == 1);
+    CHECK(strstr(output, "pcs=10,20,0,0,0") != NULL);
+    sample(holder(0x55, 350), 10000000);
+    CHECK(occurrences("ps5: lease-long cpu=") == 1);
+    sample(holder(0x55, 1300), 1000000000);
+    CHECK(occurrences("ps5: lease-long cpu=") == 2);
+    CHECK(occurrences("lease-long-stack") == 1);
+    p = holder(0, 0);
+    sample(p, 10000000);
+    CHECK(occurrences("unavailable") == 0);
+
+    reset();
+    native_state = 3; /* firmware RUNQ */
+    sample(holder(0x66, 100), 0);
+    sample(holder(0x66, 4900), 10000000);
+    CHECK(strstr(output, "desched_ms=10 blocked_ms=0") != NULL);
+    CHECK(scans == 1 && strstr(output, "pcs=10,20,0,0,0") != NULL);
+    CHECK(requests == 0);
+
+    reset();
+    native_state = 1; /* firmware INHIBITED */
+    sample(holder(0x77, 100), 0);
+    sample(holder(0x77, 300), 10000000);
+    CHECK(strstr(output, "on_ms=0 desched_ms=0 blocked_ms=10") != NULL);
+
+    reset();
+    sample(holder(0x88, 100), 0);
+    sample(holder(0x88, 300), 10000000);
+    CHECK(requests == 1);
+    sample(holder(0x88, 5000), 110000000);
+    CHECK(occurrences("lease-long-stack") == 1);
+    CHECK(strstr(output, "unavailable") != NULL);
+    CHECK(cancellations == (LKL_TARGET_PROF_STACKS ? 0u : 1u));
+    CHECK(occurrences("ps5: lease-long cpu=") == 1);
+
+    reset();
+    request_busy = 1; /* the legacy profiler has an outstanding request */
+    sample(holder(0x99, 100), 0);
+    sample(holder(0x99, 300), 10000000);
+    sample(holder(0x99, 5000), 110000000);
+    CHECK(requests == 0 && cancellations == 0);
+    CHECK(occurrences("lease-long-stack") == 1);
+    CHECK(strstr(output, "unavailable") != NULL);
+    printf("core_lease_pf_host: %u checks, 0 failures\n", checks);
+    return 0;
+}
