@@ -641,6 +641,8 @@ struct lkl_ctl_wait_args {
     lkl_u64 reserved[2];
 };
 
+/* Select the independent PF bulk ring; zero reads the ordinary text ring. */
+#define LKL_LOG_READ_PF 0x1u
 /* --- LOG_READ ------------------------------------------------------ */
 struct lkl_ctl_log_read_args {
     lkl_u32 size;

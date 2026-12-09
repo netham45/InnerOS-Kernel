@@ -1397,6 +1397,37 @@ static void test_log(void)
     (void)total;
 }
 
+#if LKL_TARGET_PF
+static void test_pf_log_isolation(void)
+{
+    char pf_line[960], buf[16384];
+    lkl_u64 text_cursor = 0, pf_cursor = 0;
+    lkl_u32 lost = 0, n;
+
+    memset(pf_line, 'p', sizeof(pf_line));
+    pf_line[0] = '\n';
+    memcpy(pf_line + 1, "pfb core ", 9);
+    pf_line[sizeof(pf_line) - 1] = '\n';
+    lkl_host_log_write("gpu ctx create\n", 15);
+    for (unsigned i = 0; i < 3000; ++i)
+        lkl_host_pf_log_write(pf_line, sizeof(pf_line));
+    n = lkl_host_log_read(&text_cursor, buf, sizeof(buf), &lost);
+    CHECK(n == 15 && memcmp(buf, "gpu ctx create\n", 15) == 0 && lost == 0);
+    n = lkl_host_pf_log_read(&pf_cursor, buf, sizeof(buf), &lost);
+    CHECK(n != 0 && lost > 0); /* PF overflow never overwrites text. */
+
+    /* An ordinary 50 ms follower can keep pace with a bounded PF burst. */
+    for (unsigned cycle = 0; cycle < 20; ++cycle) {
+        for (unsigned i = 0; i < 10; ++i)
+            lkl_host_pf_log_write(pf_line, sizeof(pf_line));
+        do {
+            n = lkl_host_pf_log_read(&pf_cursor, buf, sizeof(buf), &lost);
+            CHECK(lost == 0);
+        } while (n != 0);
+    }
+}
+#endif
+
 /* --- memory --- */
 void *host_kmalloc_at(unsigned long size, int zero, unsigned kind, void *caller);   /* core/host/host.c (audit build) */
 static void test_mem(void)
@@ -3053,6 +3084,11 @@ int main(void)
     pthread_t wd;
     int rc;
     long live_before;
+#ifdef LKL_TEST_PF_LOG_ONLY
+    test_pf_log_isolation();
+    printf("{\"test\":\"pf_log_isolation\",\"checks\":%d,\"failures\":%d}\n", g_checks, g_fail);
+    return g_fail ? 1 : 0;
+#endif
 #if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5
     CHECK(ps5_fw_bind_golden() == 0);
 #endif

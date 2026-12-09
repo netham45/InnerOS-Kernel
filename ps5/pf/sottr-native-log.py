@@ -231,9 +231,11 @@ def main():
     samples.mkdir(exist_ok=True)
     pf_path = args.output / "pf.log"
     try:
-        # Buffer writes to the PC; no per-line fsync, rotation, or truncation.
-        with (args.output / "manager-ws.log").open("x", encoding="utf-8", buffering=262144) as out, \
-                pf_path.open("x", encoding="utf-8", buffering=262144) as pf:
+        # Each completed WebSocket event reaches the PC page cache before its
+        # sequence is acknowledged. A console crash never waits for 256 KiB
+        # of future events or for a graceful collector shutdown.
+        with (args.output / "manager-ws.log").open("x", encoding="utf-8", buffering=1) as out, \
+                pf_path.open("x", encoding="utf-8", buffering=1) as pf:
             while not capture.stopping:
                 cookies = args.cookie.read_text()
                 cookie = re.search(r"\binneros\s+(\S+)", cookies) or re.search(r"\binneros=([^;\s]+)", cookies)
@@ -271,8 +273,8 @@ def main():
                             delivery.line(text)
                         if profiling or not SECRET.search(text):
                             out.write(json.dumps(event, separators=(",", ":")) + "\n")
-                        # Advance only after storing both representations. Disk
-                        # errors are fatal instead of silently skipping a sequence.
+                        # Line-buffered writes are visible to the PC collector
+                        # immediately, including the last event before a reset.
                         seq = number + 1
                         if profiling:
                             continue

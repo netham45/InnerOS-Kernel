@@ -1891,6 +1891,12 @@ int lkl_core_log_read(void *arg, unsigned cf)
     e = c_in_buf(cf, &a, arg, sizeof(a));
     if (e)
         return e;
+    if (a.flags & ~LKL_LOG_READ_PF)
+        return LKL_EINVAL;
+#if !LKL_TARGET_PF
+    if (a.flags & LKL_LOG_READ_PF)
+        return LKL_EINVAL;
+#endif
     if (a.buf_len != 0 && a.buf_len < LOG_CHUNK)
         return LKL_EINVAL;     /* a drain chunk is one 512-byte block of whole entries */
     if (a.buf_len && !a.buf)
@@ -1901,7 +1907,13 @@ int lkl_core_log_read(void *arg, unsigned cf)
     while (a.buf_len - total >= LOG_CHUNK) {
         lkl_u32 lost = 0, nbytes;
 
+#if LKL_TARGET_PF
+        nbytes = a.flags & LKL_LOG_READ_PF ?
+            lkl_host_pf_log_read(&cursor, log_chunk, LOG_CHUNK, &lost) :
+            lkl_host_log_read(&cursor, log_chunk, LOG_CHUNK, &lost);
+#else
         nbytes = lkl_host_log_read(&cursor, log_chunk, LOG_CHUNK, &lost);
+#endif
         lost_total += lost;
         if (nbytes == 0)
             break;

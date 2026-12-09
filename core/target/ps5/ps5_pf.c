@@ -703,7 +703,7 @@ pf_line(struct pf_output *out, unsigned n)
             HK(critical_enter)();
         wrote = pf_running() && pf_can_log(pf_tsc());
         if (wrote)
-            lkl_host_log_write(dump.line, (int)n);
+            lkl_host_pf_log_write(dump.line, (int)n);
         if (critical)
             HK(critical_exit)();
         if (wrote) {
@@ -720,8 +720,7 @@ pf_print(struct pf_output *out, const char *fmt, ...)
     va_list ap;
     int n;
 
-    /* LOG_READ has no message boundaries; terminate any ordinary partial
-     * line before each PF line, in the same ring reservation. */
+    /* The PF channel carries only complete PF lines. */
     dump.line[0] = '\n';
     va_start(ap, fmt);
     n = host_vsnprintf(dump.line + 1, sizeof(dump.line) - 1, fmt, ap);

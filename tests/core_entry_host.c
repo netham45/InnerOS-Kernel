@@ -735,11 +735,15 @@ static void test_lifecycle(void)
 void *k1_td(void) { return &ftd; }
 void k1_fresh(void) { fresh(); if (init_ok() != 0) { failures++; printf("FAIL k1_fresh INIT\n"); } }
 void k1_run(void);
+void k1_log_only(void);
 void k1_mocks_init(void);
 
 int main(void)
 {
     k1_mocks_init();
+#ifdef LKL_TEST_LOG_ONLY
+    k1_log_only();
+#else
     test_relocator();
     test_reset_image();
     test_gate();
@@ -750,6 +754,7 @@ int main(void)
     test_state_machine();
     test_lifecycle();
     k1_run();
+#endif
     printf("core_entry_host: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

@@ -26,27 +26,30 @@
 
 /* ELF symbol read by the packer (header.log_off/log_size); lives in .bss. */
 struct lkl_log_ring lkl_core_log;
+#if LKL_TARGET_PF
+static struct lkl_pf_log_ring pf_log;
+#endif
 
-void
-lkl_host_log_write(const char *s, int len)
+static void
+log_write(u64 *head, struct lkl_log_entry *entries, u32 capacity,
+          const char *s, int len)
 {
 #if LKL_TARGET_PF
-    /* A PF line can span entries; reserve the whole line before publishing
-     * the first fragment so an ordinary log writer cannot split it. */
+    /* Reserve every fragment together: neither another PF writer nor a
+     * text writer can split one long line across reservations. */
     u64 idx;
-
     if (len <= 0)
         return;
-    idx = __atomic_fetch_add(&lkl_core_log.head,
+    idx = __atomic_fetch_add(head,
                              ((u32)len + LKL_LOG_PAYLOAD - 1) / LKL_LOG_PAYLOAD,
                              __ATOMIC_RELAXED);
 #endif
     while (len > 0) {
         u32 n = (u32)len > LKL_LOG_PAYLOAD ? LKL_LOG_PAYLOAD : (u32)len;
 #if !LKL_TARGET_PF
-        u64 idx = __atomic_fetch_add(&lkl_core_log.head, 1, __ATOMIC_RELAXED);
+        u64 idx = __atomic_fetch_add(head, 1, __ATOMIC_RELAXED);
 #endif
-        struct lkl_log_entry *e = &lkl_core_log.e[idx % LKL_LOG_ENTRIES];
+        struct lkl_log_entry *e = &entries[idx % capacity];
         u32 i;
 
         __atomic_store_n(&e->seq, 0, __ATOMIC_RELAXED);
@@ -63,6 +66,20 @@ lkl_host_log_write(const char *s, int len)
     }
 }
 
+void
+lkl_host_log_write(const char *s, int len)
+{
+    log_write(&lkl_core_log.head, lkl_core_log.e, LKL_LOG_ENTRIES, s, len);
+}
+
+#if LKL_TARGET_PF
+void
+lkl_host_pf_log_write(const char *s, int len)
+{
+    log_write(&pf_log.head, pf_log.e, LKL_PF_LOG_ENTRIES, s, len);
+}
+#endif
+
 #ifdef LKL_HOST_TEST
 void
 host_test_log_lose_slot(void)           /* tests: a producer that reserved a slot and never publishes it */
@@ -71,23 +88,23 @@ host_test_log_lose_slot(void)           /* tests: a producer that reserved a slo
 }
 #endif
 
-lkl_u32
-lkl_host_log_read(lkl_u64 *cursor, void *buf, lkl_u32 buf_len, lkl_u32 *lost_bytes)
+static lkl_u32
+log_read(u64 *head_ptr, struct lkl_log_entry *entries, u32 capacity,
+         lkl_u64 *cursor, void *buf, lkl_u32 buf_len, lkl_u32 *lost_bytes)
 {
-    u64 head = __atomic_load_n(&lkl_core_log.head, __ATOMIC_ACQUIRE);
+    u64 head = __atomic_load_n(head_ptr, __ATOMIC_ACQUIRE);
     u64 cur = *cursor;
     u64 lost = 0;
     u32 out = 0;
     char *dst = buf;
-
     if (cur > head)
         cur = head;
-    if (head - cur > LKL_LOG_ENTRIES) {
-        lost += head - LKL_LOG_ENTRIES - cur;
-        cur = head - LKL_LOG_ENTRIES;
+    if (head - cur > capacity) {
+        lost += head - capacity - cur;
+        cur = head - capacity;
     }
     while (cur < head) {
-        struct lkl_log_entry *e = &lkl_core_log.e[cur % LKL_LOG_ENTRIES];
+        struct lkl_log_entry *e = &entries[cur % capacity];
         u64 s1 = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
         char tmp[LKL_LOG_PAYLOAD];
         u32 len, i;
@@ -131,6 +148,22 @@ lkl_host_log_read(lkl_u64 *cursor, void *buf, lkl_u32 buf_len, lkl_u32 *lost_byt
         *lost_bytes = (u32)(lost * LKL_LOG_PAYLOAD);
     return out;
 }
+
+lkl_u32
+lkl_host_log_read(lkl_u64 *cursor, void *buf, lkl_u32 buf_len, lkl_u32 *lost_bytes)
+{
+    return log_read(&lkl_core_log.head, lkl_core_log.e, LKL_LOG_ENTRIES,
+                    cursor, buf, buf_len, lost_bytes);
+}
+
+#if LKL_TARGET_PF
+lkl_u32
+lkl_host_pf_log_read(lkl_u64 *cursor, void *buf, lkl_u32 buf_len, lkl_u32 *lost_bytes)
+{
+    return log_read(&pf_log.head, pf_log.e, LKL_PF_LOG_ENTRIES,
+                    cursor, buf, buf_len, lost_bytes);
+}
+#endif
 
 u64
 host_log_dropped(void)

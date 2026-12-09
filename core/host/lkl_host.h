@@ -304,6 +304,10 @@ extern unsigned long long (*lkl_host_born_hook)(int path, void *creator_td, void
  * *lost_bytes = upper bound of bytes overwritten before they were read. */
 lkl_u32 lkl_host_log_read(lkl_u64 *cursor, void *buf, lkl_u32 buf_len, lkl_u32 *lost_bytes);
 void lkl_host_log_write(const char *s, int len);     /* any context, wait-free */
+#if LKL_TARGET_PF
+void lkl_host_pf_log_write(const char *s, int len);
+lkl_u32 lkl_host_pf_log_read(lkl_u64 *cursor, void *buf, lkl_u32 buf_len, lkl_u32 *lost_bytes);
+#endif
 
 /* ---- counters (LIFECYCLE / SNAPSHOT) ---------------------------------------------- */
 

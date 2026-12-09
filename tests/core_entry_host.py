@@ -23,17 +23,21 @@ def main():
     parser.add_argument('--smp', action='store_true', help='compile SMP entry and exercise the multi-CPU lease watchdog')
     parser.add_argument('--pf-lease', action='store_true', help='exercise PS5 PF long-hold telemetry with host mocks (requires --smp)')
     parser.add_argument('--pf-stacks', action='store_true', help='also enable the legacy profiling stack requester')
+    parser.add_argument('--log-only', action='store_true', help='exercise LOG_READ control validation only')
     parser.add_argument('output', nargs='?', type=Path)
     args = parser.parse_args()
     if args.pf_lease and not args.smp:
         parser.error('--pf-lease requires --smp')
     if args.pf_stacks and not args.pf_lease:
         parser.error('--pf-stacks requires --pf-lease')
+    if args.log_only and (args.smp or args.pf_lease):
+        parser.error('--log-only cannot be combined with SMP/PF lease')
     cc = os.environ.get('CORE_CC', 'gcc')
     with tempfile.TemporaryDirectory(prefix='core-entry-host-') as tmp:
         exe = str(Path(tmp) / 'core_entry_host')
         cmd = [cc, '-O1', '-g', '-std=gnu11', '-fno-builtin', '-fvisibility=hidden', '-DLKL_CORE_TEST=1',
                *(['-DLKL_SMP=1'] if args.smp else []),
+               *(['-DLKL_TEST_LOG_ONLY=1', '-Wno-unused-function'] if args.log_only else []),
                '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-missing-field-initializers',
                '-I', str(ROOT / 'core/include'), '-I', str(ROOT / 'core/entry'),
                '-I', str(ROOT / 'core/host'), '-I', str(ROOT / 'core/vec'), '-I', str(ROOT / 'core/mm'), '-I', str(ROOT / 'core/net'), '-I', str(ROOT / 'core/proc'), '-I', str(ROOT / 'core/console'), '-I', str(ROOT / 'core/frame'), '-I', str(ROOT / 'core/bridge'), '-I', str(ROOT / 'core/dev'), '-I', str(ROOT / 'kernel/arch/lkl/include'),

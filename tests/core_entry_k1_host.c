@@ -2926,6 +2926,11 @@ static void test_sync_dead_and_log(void)
     memset(&a, 0, sizeof(a)); a.size = sizeof(a); a.buf = buf; a.buf_len = 300;
     CHECK_EQ(ctlk(LKL_CTL_LOG_READ, &a), LKL_EINVAL);            /* < one chunk */
     a.buf_len = 1100;                       /* 512-byte chunks of whole 130-byte entries: 3 + 2, then < 512 left */
+    a.flags = 2;
+    CHECK_EQ(ctlk(LKL_CTL_LOG_READ, &a), LKL_EINVAL);
+    a.flags = LKL_LOG_READ_PF;
+    CHECK_EQ(ctlk(LKL_CTL_LOG_READ, &a), LKL_EINVAL);
+    a.flags = 0;
     CHECK_EQ(ctlk(LKL_CTL_LOG_READ, &a), 0);
     CHECK_EQ(a.out_len, 650);
     CHECK_EQ(a.out_lost_bytes, 7);
@@ -3169,6 +3174,11 @@ static void test_teardown_refusals(void)
     CHECK_EQ(ctlk(LKL_CTL_HALT, &h), 0);                         /* the proc layer stops: now the leak is provable and HALT completes */
     CHECK_EQ(m_stack_abandoned, 1);
     CHECK_EQ(ctlk(LKL_CTL_RESET, &r), 0);
+}
+
+void k1_log_only(void)
+{
+    test_sync_dead_and_log();
 }
 
 void k1_run(void)
