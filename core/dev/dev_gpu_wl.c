@@ -3,16 +3,16 @@
  * guest's scanout as ONE fullscreen xdg toplevel of the outer compositor and feeds the compositor's keyboard and pointer to the virtio-input devices.  It is not a proxy: the connection
  * (connectat on lkl_gpu_cfg.wl_dirfd + wl_name) belongs to this client alone.  Everything runs on the lkl-gpu worker; socket readiness comes through the GPU kqueue (cookie GPU_CK_WL).
  *
- * WIRE.  AF_UNIX SOCK_STREAM; messages are host-endian words: object id, size << 16 | opcode, arguments (u32, strings = u32 length incl. NUL + bytes padded to 4, new ids).  Descriptors
- * travel as SCM_RIGHTS with the first byte of the message that carries them (wl_shm.create_pool out, wl_keyboard.keymap in).  A message longer than WL_MSG_MAX, shorter than 8 bytes or
+ * WIRE. AF_UNIX SOCK_STREAM; messages are host-endian words. Only the cursor's wl_shm pool and the keyboard keymap carry descriptors (SCM_RIGHTS);
+ * scanout frames use the fd-less ps5_zc_scanout image protocol. A message longer than WL_MSG_MAX, shorter than 8 bytes or
  * with a size that is not a multiple of 4, wl_display.error, a delete_id out of range, or arguments that do not fit the message end the connection; an event for an id the client does not
  * know is ignored (the events of a destroyed object may still be in flight until the server's delete_id).
  *
  * INTERFACES (client side requests marked ->, events <-):
  *   wl_display        -> sync, get_registry                    <- error (the connection ends), delete_id
- *   wl_registry       -> bind (wl_compositor <= 4, wl_shm 1, xdg_wm_base <= 3, wl_seat <= 5, wl_output <= 3: the first global of each)  <- global, global_remove (ignored)
- *   wl_compositor     -> create_surface;  wl_surface -> attach, damage_buffer, frame, commit, set_buffer_scale  <- enter/leave (ignored)
- *   wl_shm            -> create_pool;  <- format (ignored: XRGB8888 and ARGB8888 are mandatory);  wl_shm_pool -> create_buffer, destroy;  wl_buffer <- release
+ *   wl_registry       -> bind (wl_compositor <= 4, wl_shm 1, xdg_wm_base <= 3, wl_seat <= 5, wl_output <= 3, ps5_zc_scanout: first global of each)  <- global, global_remove
+ *   wl_compositor     -> create_surface;  wl_surface -> commit, set_buffer_scale  <- enter/leave (ignored)
+ *   wl_shm            -> create_pool for the pointer cursor only; wl_shm_pool -> create_buffer, destroy; wl_buffer <- release
  *   xdg_wm_base       -> get_xdg_surface, pong  <- ping;  xdg_surface -> get_toplevel, ack_configure  <- configure;  xdg_toplevel -> set_title, set_app_id, set_fullscreen(NULL)
  *                     <- configure (width, height), close (the connection is dropped and re-made: the window was closed)
  *   wl_seat           <- capabilities: get_pointer / get_keyboard once;  wl_output <- mode (current), done, scale (recorded only)
@@ -23,10 +23,11 @@
  * mode change (same call).  Any failure, EOF, protocol error or a closed window: everything is torn down, gpu_sc_connection(0) (the guest sees the connector go away, held flushes
  * complete) and the connection is retried after 0.5 s, doubling up to 5 s (kqueue-less timers on the worker's idle wait).  A handshake that takes longer than 5 s counts as a failure.
  *
- * FRAMES.  The core copies pixels into the three buffers of ONE shared-memory pool (created locally, shm_create + kern_ftruncate + shm_map; the same object is sent to the compositor with
- * wl_shm.create_pool and mapped there: zero copy beyond the core's one).  present(idx) = attach(buffer idx), damage_buffer(damage), frame(callback), commit.  wl_callback.done = the frame
- * callback (gpu_sc_frame_done); wl_buffer.release = gpu_sc_buf_release.  A compositor that does not answer a frame within 200 ms (a hidden or throttled surface) gets the frame completed
- * anyway so the guest keeps running; its late callback is ignored.  Linux pixels are never visible to the compositor except through these copies.
+ * FRAMES. The core exports a pinned gpud image (3D, dumb, or Venus blob) and
+ * presents its handle via ps5_zc_scanout. This presenter has no fullscreen
+ * wl_shm buffers and cannot upload a copied scanout. A failed import refuses
+ * the guest flush; done is reported only after the compositor's GPU render
+ * and VideoOut flip have completed.
  *
  * INPUT.  Keys: wl_keyboard.key (evdev codes already) -> EV_KEY + SYN_REPORT on the virtio keyboard; leaving the surface releases every key still down.  Pointer: motion -> EV_ABS X / Y scaled
  * from the surface size to 0 .. LKL_INPUT_ABS_MAX, button -> EV_KEY (evdev button codes), scroll -> REL_WHEEL / REL_HWHEEL (axis_discrete steps; continuous axes accumulate 10 px per step),
@@ -50,14 +51,12 @@ static u32 wl_trace_left = WL_TRACE_MAX;
 #define WL_RX_CAP           65536u
 #define WL_MSG_MAX          4096u
 #define WL_TX_CAP           4096u
-#define WL_FRAME_TIMEOUT_MS 200u
 #define WL_ZC_TIMEOUT_MS    2000u   /* a present the compositor never answers: terminal (the scanout is unbound, the flushes fail); never completed without a real flip */
 #define WL_BACKOFF_MIN_MS   500u
 #define WL_BACKOFF_MAX_MS   5000u
 #define WL_HANDSHAKE_MS     5000u
 #define WL_SENDBUF          (256 * 1024)
 #define WL_FMT_ARGB8888     0u
-#define WL_FMT_XRGB8888     1u
 #define WL_M_WAITOK         0x0002
 #define WL_MT_CONTROL       14
 #define WL_ABS_MAX          32767
@@ -67,7 +66,7 @@ typedef lkl_s64 s64;
 
 /* object kinds (the interface behind an id) */
 enum { WK_NONE = 0, WK_DISPLAY, WK_REGISTRY, WK_SYNC, WK_COMPOSITOR, WK_SHM, WK_WM_BASE, WK_SEAT, WK_OUTPUT, WK_SURFACE, WK_XDG_SURFACE, WK_TOPLEVEL, WK_POINTER, WK_KEYBOARD,
-       WK_POOL, WK_BUFFER, WK_FRAME, WK_CSURFACE, WK_CBUFFER, WK_CPOOL, WK_VPTR_MGR, WK_VPTR, WK_ZC_MGR, WK_ZC_IMG, WK_DEAD };   /* WK_DEAD: destroyed, the id is reused only after the server's delete_id */
+       WK_CSURFACE, WK_CBUFFER, WK_CPOOL, WK_VPTR_MGR, WK_VPTR, WK_ZC_MGR, WK_ZC_IMG, WK_DEAD }; /* WK_DEAD: id reusable only after delete_id */
 enum { WS_DOWN = 0, WS_REGISTRY = 1, WS_CONFIGURE = 2, WS_READY = 3 };
 
 /* request opcodes */
@@ -76,13 +75,11 @@ enum { WS_DOWN = 0, WS_REGISTRY = 1, WS_CONFIGURE = 2, WS_READY = 3 };
 #define WLR_BIND            0
 #define WLC_CREATE_SURFACE  0
 #define WLS_ATTACH          1
-#define WLS_FRAME           3
 #define WLS_COMMIT          6
 #define WLS_DAMAGE_BUFFER   9
 #define WLSHM_CREATE_POOL   0
 #define WLP_CREATE_BUFFER   0
 #define WLP_DESTROY         1
-#define WLB_DESTROY         0
 #define XWM_GET_XDG_SURFACE 2
 #define XWM_PONG            3
 #define XSF_GET_TOPLEVEL    1
@@ -158,12 +155,6 @@ struct wl_pres {
     u32 seat_caps;
     u32 mode_w, mode_h;             /* the mode reported through gpu_sc_connection */
     int bound_once;
-    /* pixels */
-    struct wl_pool pool;            /* local, w * h * 4 * GPU_SC_NBUF bytes, persistent across reconnects */
-    u32 bw, bh;
-    u32 pool_id, buf_id[GPU_SC_NBUF];   /* wl objects of the current connection, 0 = none */
-    u32 frame_id;                   /* the frame callback in flight, 0 = none */
-    u64 frame_deadline;
     /* cursor */
     struct wl_pool cpool;
     u32 cpool_id, cbuf_id, csurf_id;
@@ -613,84 +604,6 @@ wl_setup(struct gpu_dev *g, struct wl_pres *w)
     return e;
 }
 
-/* The wl objects for the current pool (after the toplevel is configured, and after every resize): wl_shm_pool + one wl_buffer per presenter buffer. */
-static void
-wl_destroy_buffers(struct gpu_dev *g, struct wl_pres *w, struct wl_tx *t)
-{
-    u32 i;
-
-    (void)g;
-    for (i = 0; i < GPU_SC_NBUF; i++)
-        if (w->buf_id[i] != 0) {
-            tx_begin(t, w->buf_id[i], WLB_DESTROY);
-            tx_end(t);
-            w->kind[w->buf_id[i]] = WK_DEAD;        /* the id stays reserved until delete_id */
-            w->buf_id[i] = 0;
-        }
-    if (w->pool_id != 0) {
-        tx_begin(t, w->pool_id, WLP_DESTROY);
-        tx_end(t);
-        w->kind[w->pool_id] = WK_DEAD;
-        w->pool_id = 0;
-    }
-}
-
-static int
-wl_make_buffers(struct gpu_dev *g, struct wl_pres *w)
-{
-    struct wl_tx *t;
-    u32 i, stride = w->bw * 4u;
-    int e;
-
-    if (w->pool.map == NULL || w->state != WS_READY)
-        return 0;
-    t = dev_alloc(sizeof(*t));
-    if (t == NULL)
-        return GB_ENOMEM;
-    wl_destroy_buffers(g, w, t);
-    e = wl_flush(g, w, t);
-    if (e != 0) {
-        dev_free(t);
-        return e;
-    }
-    w->pool_id = wl_new(w, WK_POOL, 0);
-    if (w->pool_id == 0) {
-        dev_free(t);
-        return GB_ENOMEM;
-    }
-    tx_begin(t, w->id_shm, WLSHM_CREATE_POOL);
-    tx_put(t, w->pool_id);
-    tx_put(t, (u32)w->pool.size);                   /* the descriptor itself rides as ancillary data of this message */
-    tx_end(t);
-    if (t->err) {
-        dev_free(t);
-        return GB_EPROTO;
-    }
-    e = wl_send_raw(g, w, t->b, t->len, w->pool.fd);
-    t->len = 0;
-    if (e != 0) {
-        dev_free(t);
-        return e;
-    }
-    for (i = 0; i < GPU_SC_NBUF; i++) {
-        w->buf_id[i] = wl_new(w, WK_BUFFER, (u8)i);
-        if (w->buf_id[i] == 0) {
-            dev_free(t);
-            return GB_ENOMEM;
-        }
-        tx_begin(t, w->pool_id, WLP_CREATE_BUFFER);
-        tx_put(t, w->buf_id[i]);
-        tx_put(t, i * stride * w->bh);
-        tx_put(t, w->bw);
-        tx_put(t, w->bh);
-        tx_put(t, stride);
-        tx_put(t, WL_FMT_XRGB8888);
-        tx_end(t);
-    }
-    e = wl_flush(g, w, t);
-    dev_free(t);
-    return e;
-}
 
 /* ---- connection lifecycle ------------------------------------------------------------------------------------------------------------------------------------------ */
 
@@ -718,11 +631,9 @@ wl_forget_objects(struct wl_pres *w)
     w->id_vptr_mgr = w->id_vptr = 0;
     w->id_zc_mgr = 0;
     dev_memset(w->zc, 0, sizeof(w->zc));
-    w->pool_id = w->cpool_id = w->cbuf_id = w->csurf_id = 0;
-    dev_memset(w->buf_id, 0, sizeof(w->buf_id));
+    w->cpool_id = w->cbuf_id = w->csurf_id = 0;
     dev_memset(w->gname, 0, sizeof(w->gname));
     dev_memset(w->gver, 0, sizeof(w->gver));
-    w->frame_id = 0;
     w->conf_w = w->conf_h = w->out_w = w->out_h = 0;
     w->seat_caps = 0;
     w->ptr_inside = 0;
@@ -1044,8 +955,6 @@ wl_event(struct gpu_dev *g, struct wl_pres *w, u32 obj, u32 op, struct wl_rd *r)
             if (r->err || id < 2 || id >= WL_OBJ_MAX)
                 return GB_EPROTO;
             w->kind[id] = WK_NONE;
-            if (id == w->frame_id)
-                w->frame_id = 0;
             return 0;
         }
         return GB_EPROTO;
@@ -1120,11 +1029,8 @@ wl_event(struct gpu_dev *g, struct wl_pres *w, u32 obj, u32 op, struct wl_rd *r)
                 w->backoff = 0;                     /* a working connection resets the reconnect delay */
                 set_state(w, WS_READY);
                 set_mode(g, w);
-                if (w->pool.map != NULL)
-                    e = wl_make_buffers(g, w);
-                if (e == 0)
-                    gpu_sc_zc_presenter_reset(g);                      /* a reconnect: the compositor's copies of the exported images are gone, the server still holds them: imported again when used */
-                return e;
+                gpu_sc_zc_presenter_reset(g); /* reimport images retained across reconnect */
+                return 0;
             }
             if (w->conf_w != 0 && w->conf_h != 0 && (w->conf_w != w->mode_w || w->conf_h != w->mode_h))
                 set_mode(g, w);                     /* the compositor resized the window: a new mode */
@@ -1322,16 +1228,6 @@ wl_event(struct gpu_dev *g, struct wl_pres *w, u32 obj, u32 op, struct wl_rd *r)
         default:                                    /* enter, modifiers, repeat_info */
             return 0;
         }
-    case WK_FRAME:
-        if (op != 0)
-            return GB_EPROTO;
-        if (obj == w->frame_id) {                   /* done: the frame was shown */
-            WL_TRACE("gpu-wl: frame done cb=%u t=%llu\n", obj, (unsigned long long)gpu_now_ms());
-            w->frame_id = 0;
-            gpu_sc_frame_done(g);
-        }
-        w->kind[obj] = WK_DEAD;
-        return 0;
     case WK_ZC_MGR:
         return 0;
     case WK_ZC_IMG: {
@@ -1378,17 +1274,10 @@ wl_event(struct gpu_dev *g, struct wl_pres *w, u32 obj, u32 op, struct wl_rd *r)
         }
         return GB_EPROTO;
     }
-    case WK_BUFFER:
-        if (op == 0) {                              /* release */
-            WL_TRACE("gpu-wl: release idx=%u t=%llu\n", (unsigned)w->arg[obj], (unsigned long long)gpu_now_ms());
-            gpu_sc_buf_release(g, w->arg[obj]);
-        }
-        return 0;
     case WK_SURFACE:
     case WK_CSURFACE:
     case WK_SHM:
     case WK_COMPOSITOR:
-    case WK_POOL:
     case WK_CPOOL:
     case WK_CBUFFER:
         return 0;                                   /* enter / leave / format: not used */
@@ -1471,90 +1360,13 @@ wp(struct gpu_scanout *sc)
     return sc->pres_ctx;
 }
 
+/* The Wayland presenter exposes only imported GPU images. In particular,
+ * resize never creates a wl_shm_pool or scanout wl_buffer. */
 static int
 wlp_resize(struct gpu_scanout *sc, u32 w_px, u32 h_px)
 {
-    struct gpu_dev *g = sc->g;
-    struct wl_pres *w = wp(sc);
-    u64 size = (u64)w_px * 4u * h_px * GPU_SC_NBUF;
-    int e;
-
-    if (w->state == WS_READY) {
-        struct wl_tx *t = dev_alloc(sizeof(*t));
-
-        if (t != NULL) {
-            wl_destroy_buffers(g, w, t);
-            (void)wl_flush(g, w, t);
-            dev_free(t);
-        }
-    }
-    e = pool_make(g, &w->pool, size);
-    if (e != 0)
-        return e;
-    w->bw = w_px;
-    w->bh = h_px;
-    w->frame_id = 0;
-    e = wl_make_buffers(g, w);
-    if (e != 0)
-        wl_down(g, w);
-    return 0;                                       /* the pool exists; a failed wl side is a lost connection, handled like any other */
-}
-
-static u8 *
-wlp_buf(struct gpu_scanout *sc, u32 idx)
-{
-    struct wl_pres *w = wp(sc);
-
-    return w->pool.map + (u64)idx * w->bw * 4u * w->bh;
-}
-
-static int
-wlp_present(struct gpu_scanout *sc, u32 idx, const struct vgpu_rect *dmg)
-{
-    struct gpu_dev *g = sc->g;
-    struct wl_pres *w = wp(sc);
-    struct wl_tx *t;
-    u32 cb;
-    int e;
-
-    if (w->state != WS_READY || w->buf_id[idx] == 0 || w->frame_id != 0)
-        return GB_EINVAL;
-    t = dev_alloc(sizeof(*t));
-    if (t == NULL)
-        return GB_ENOMEM;
-    cb = wl_new(w, WK_FRAME, 0);
-    if (cb == 0) {
-        dev_free(t);
-        return GB_ENOMEM;
-    }
-    tx_begin(t, w->id_surface, WLS_ATTACH);
-    tx_put(t, w->buf_id[idx]);
-    tx_put(t, 0);
-    tx_put(t, 0);
-    tx_end(t);
-    tx_begin(t, w->id_surface, WLS_DAMAGE_BUFFER);
-    tx_put(t, dmg->x);
-    tx_put(t, dmg->y);
-    tx_put(t, dmg->w);
-    tx_put(t, dmg->h);
-    tx_end(t);
-    tx_begin(t, w->id_surface, WLS_FRAME);
-    tx_put(t, cb);
-    tx_end(t);
-    tx_begin(t, w->id_surface, WLS_COMMIT);
-    tx_end(t);
-    GPU_PF_VAR(pf_t, gpu_pf_stamp());
-    e = wl_flush(g, w, t);
-    dev_free(t);
-    if (e != 0) {
-        wl_down(g, w);                              /* the frame is lost with the connection (held flushes completed there) */
-        return e;
-    }
-    GPU_PF_SPAN(GPU_FRAME_WL, pf_t, sc->pf_frame, w->id_surface, cb);
-    w->frame_id = cb;
-    w->frame_deadline = gpu_now_ms() + WL_FRAME_TIMEOUT_MS;
-    WL_TRACE("gpu-wl: present idx=%u cb=%u damage=%ux%u t=%llu\n", (unsigned)idx, (unsigned)cb, (unsigned)dmg->w, (unsigned)dmg->h, (unsigned long long)gpu_now_ms());
-    return 0;
+    (void)sc;
+    return w_px && h_px ? 0 : GB_EINVAL; /* image dimensions travel with image_import */
 }
 
 /* ---- zero-copy presentation (docs/PS5_ZERO_COPY_PRESENT.md): the core is the client of the compositor's private ps5_zc_scanout global ------------------------------------------------ */
@@ -1822,8 +1634,6 @@ wlp_deadline(struct gpu_scanout *sc)
         d = w->retry_at;
     else if (w->state != WS_READY)
         d = w->state_since_ms + WL_HANDSHAKE_MS;
-    if (w->frame_id != 0 && (d == 0 || w->frame_deadline < d))
-        d = w->frame_deadline;
     {
         u32 i;
 
@@ -1856,14 +1666,6 @@ wlp_tick(struct gpu_scanout *sc, u64 now)
         return;
     }
     wl_zc_tick(g, w, now);
-    if (w->frame_id != 0 && now >= w->frame_deadline) {
-        WL_TRACE("gpu-wl: frame TIMEOUT cb=%u t=%llu\n", (unsigned)w->frame_id, (unsigned long long)now);
-        GPU_PF_POINT(GPU_FRAME_STAGE, sc->pf_frame, GPF_FRAME_TIMEOUT, w->frame_id);
-        GPU_PF_DO(sc->pf_frame = 0);                 /* synthetic retirement, not a callback */
-        w->frame_id = 0;                            /* the callback id stays reserved until the compositor's delete_id; a late done is ignored */
-        GPIPE_NOTE(GPN_FRAME_TIMEOUT);
-        gpu_sc_frame_done(g);
-    }
 }
 
 static void
@@ -1878,7 +1680,6 @@ wlp_close(struct gpu_scanout *sc)
         gpu_kq_unwatch(g, w->c.fd);
     w->watch_armed = 0;
     vt_close(g, &w->c);
-    pool_free(g, &w->pool);
     pool_free(g, &w->cpool);
     dev_free(w->rx);
     dev_free(w);
@@ -1887,8 +1688,7 @@ wlp_close(struct gpu_scanout *sc)
 
 const struct gpu_pres_ops wl_pres_ops = {
     .resize = wlp_resize,
-    .buf = wlp_buf,
-    .present = wlp_present,
+    .img_only = 1,
     .img_import = wlp_img_import,
     .img_ready = wlp_img_ready,
     .img_release = wlp_img_release,
@@ -1930,7 +1730,6 @@ wl_attach(struct gpu_dev *g)
     }
     w->g = g;
     w->c.fd = -1;
-    w->pool.fd = -1;
     w->cpool.fd = -1;
     wl_forget_objects(w);
     set_state(w, WS_DOWN);

@@ -13,8 +13,7 @@
  *                                 rewrites the backing between its transfer and its flush shows the newer pixels: stock drivers wait for the flip event first.)
  *   SET_SCANOUT                   scanout_id 0; resource 0 unbinds; otherwise the rect (inside the resource, w * h <= GPU_SC_MAX_PIXELS) becomes the surface size; a size change resizes
  *                                 the presenter's buffers (every held flush completes first).
- *   SET_SCANOUT_BLOB              scanout 0; a host-3D blob (any pitch / offset, a sub-rectangle of its width x height framebuffer, XRGB / ARGB 8888 plane 0) becomes the source: its shared-memory
- *                                 object is mapped here and flushes copy out of the mapping (do_set_scanout_blob).
+ *   SET_SCANOUT_BLOB              scanout 0; a host Venus SHM blob is exported as a pinned sampled image; any failed export refuses the bind, and no path copies blob rows.
  *   RESOURCE_FLUSH                a flush of the bound resource that intersects the scanout rect queues behind the frame in flight: all queued flushes merge into ONE frame (damage = their
  *                                 union) that is presented when the previous frame's callback arrived and a buffer is free; every merged flush completes at that frame's callback (fenced
  *                                 flushes: the fence signals then; the driver's page-flip event follows, kernel patch L4).  A flush of another resource, or one that misses the scanout, completes
@@ -590,6 +589,7 @@ sc_readback_main(void *arg)
     struct gpu_scanout *sc = &g->sc;
 
     for (;;) {
+        GPU_PF_DO(lkl_pf_thread_cpu_tick(LKL_PF_NATIVE_GPU_READBACK));
         u32 seen = __atomic_load_n(&sc->rb_kick, __ATOMIC_ACQUIRE);
 
         if (__atomic_load_n(&sc->rb_stop, __ATOMIC_ACQUIRE))
@@ -840,15 +840,27 @@ sc_readback_done(struct gpu_dev *g)
 
 /* ---- zero-copy route (gpu_zc_present; docs/PS5_ZERO_COPY_PRESENT.md) ------------------------------------------------------------------------------------ */
 
-/* The cache entry of (resource, size), or -1. */
+/* A cached blob view is valid only for its backing generation and exact plane
+ * layout/crop, even if the guest rebinds the same resource at the same size. */
 static int
-sc_zc_find(struct gpu_scanout *sc, u32 res, u32 w, u32 h)
+sc_zc_find(struct gpu_scanout *sc, const struct gpu_res *r)
 {
     u32 i;
 
-    for (i = 0; i < GPU_ZC_CACHE; i++)
-        if (sc->zc_ent[i].used && sc->zc_ent[i].res == res && sc->zc_ent[i].w == w && sc->zc_ent[i].h == h)
+    for (i = 0; i < GPU_ZC_CACHE; i++) {
+        const struct gpu_zc_ent *e = &sc->zc_ent[i];
+        if (!e->used || e->res != r->id || e->w != sc->w || e->h != sc->h)
+            continue;
+        if (r->kind != GRK_BLOB)
             return (int)i;
+        if (e->ctx_gen == r->ctx_gen && e->ctx_slot == r->ctx_slot &&
+            e->blob_stride == sc->blob_stride && e->blob_off == sc->blob_off &&
+            e->blob_fmt == sc->blob_fmt && e->src_w == sc->src_w &&
+            e->src_h == sc->src_h && e->crop.x == sc->r.x &&
+            e->crop.y == sc->r.y && e->crop.w == sc->r.w &&
+            e->crop.h == sc->r.h)
+            return (int)i;
+    }
     return -1;
 }
 
@@ -872,14 +884,20 @@ sc_zc_ent_drop(struct gpu_dev *g, int idx, int tell_server)
     struct gpu_scanout *sc = &g->sc;
     struct gpu_zc_ent *e = &sc->zc_ent[idx];
     u64 h = e->handle;
+    u32 slot = e->ctx_slot, gen = e->ctx_gen;
+    int blob = e->blob_fmt != 0;
 
     if (!e->used)
         return;
     if (sc->img_cur == idx)
         sc_zc_unbind_cur(sc);
     dev_memset(e, 0, sizeof(*e));
-    if (tell_server)
-        gpu_virgl_scanout_release(g, h);
+    if (tell_server || blob) {
+        if (blob)
+            gpu_virgl_scanout_release_blob(g, slot, gen, h);
+        else
+            gpu_virgl_scanout_release(g, h);
+    }
     if (sc->pres != NULL && sc->pres->img_release != NULL)
         sc->pres->img_release(sc, h);
 }
@@ -966,7 +984,7 @@ sc_zc_bind(struct gpu_dev *g, struct gpu_res *r)
         return GB_EINVAL;
     if (lim < 1u || lim > GPU_ZC_CACHE)
         lim = GPU_ZC_CACHE;
-    idx = sc_zc_find(sc, r->id, sc->w, sc->h);
+    idx = sc_zc_find(sc, r);
     if (idx < 0) {
         u32 used = 0;
 
@@ -994,7 +1012,9 @@ sc_zc_bind(struct gpu_dev *g, struct gpu_res *r)
         idx = (int)i;
         e = &sc->zc_ent[idx];
         dev_memset(e, 0, sizeof(*e));
-        err = r->kind == GRK_2D ? gpu_virgl_scanout_export_dumb(g, r, e->desc, &n) : gpu_virgl_scanout_export(g, r, e->desc, &n);
+        err = r->kind == GRK_2D ? gpu_virgl_scanout_export_dumb(g, r, e->desc, &n) :
+              r->kind == GRK_BLOB ? gpu_virgl_scanout_export_blob(g, r, sc, e->desc, &n) :
+              gpu_virgl_scanout_export(g, r, e->desc, &n);
         if (err != 0)
             return err;
         e->used = 1;
@@ -1003,6 +1023,16 @@ sc_zc_bind(struct gpu_dev *g, struct gpu_res *r)
         e->h = sc->h;
         e->n = n;
         e->handle = (u64)e->desc[0] | (u64)e->desc[1] << 32;
+        if (r->kind == GRK_BLOB) {
+            e->ctx_slot = r->ctx_slot;
+            e->ctx_gen = r->ctx_gen;
+            e->blob_stride = sc->blob_stride;
+            e->blob_off = sc->blob_off;
+            e->blob_fmt = sc->blob_fmt;
+            e->src_w = sc->src_w;
+            e->src_h = sc->src_h;
+            e->crop = sc->r;
+        }
     }
     e = &sc->zc_ent[idx];
     e->stamp = ++sc->zc_clock;
@@ -1057,9 +1087,11 @@ sc_zc_pump(struct gpu_dev *g, struct gpu_res *r, int src_ok)
     if (sc->img_seq == 0)
         sc->img_seq++;
     GTL(GTL_START, 0);                                 /* the writers' fences retired: this flush batch is the frame in the pipeline (wait = first arrival -> here) */
-    GPU_PF_DO(sc_pf_launch(sc, r->kind == GRK_2D ? GPR_ZCDUMB : GPR_ZC3D, sc->img_seq));
+    GPU_PF_DO(sc_pf_launch(sc, r->kind == GRK_BLOB ? GPR_ZCBLOB :
+                 r->kind == GRK_2D ? GPR_ZCDUMB : GPR_ZC3D, sc->img_seq));
     GPU_PF_VAR(pf_frame, sc->pf_frame);
-    GPIPE_LAUNCH(g, r->kind == GRK_2D ? GPR_ZCDUMB : GPR_ZC3D, sc->img_seq);
+    GPIPE_LAUNCH(g, r->kind == GRK_BLOB ? GPR_ZCBLOB :
+                    r->kind == GRK_2D ? GPR_ZCDUMB : GPR_ZC3D, sc->img_seq);
     GTL(GTL_PR0, 0);
     GPIPE_EV(GPE_PR0);
     GPU_PF_POINT(GPU_FRAME_STAGE, pf_frame, GPF_FRAME_PRESENT_BEGIN, 0);
@@ -1170,6 +1202,29 @@ sc_pump(struct gpu_dev *g)
         GPU_PF_DO(sc_pf_gates(sc, sc->wait_head != NULL ? GPB_WRIT : 0));
         return;                                     /* doorbell retirement re-enters the pump */
     }
+    r = sc->src_blob ? sc_blob_res(g, sc->bound) : sc_res(g, sc->bound);
+    if (r == NULL && !sc->src_blob) {
+        r = gpu_res_find(g, sc->bound);
+        if (r != NULL && r->kind != GRK_3D)
+            r = NULL;
+    }
+    src_ok = sc->src_blob ?
+        (r != NULL && r->ctx_slot < GPU_CTX_TABLE &&
+         g->ctx[r->ctx_slot].state == GC_LIVE &&
+         g->ctx[r->ctx_slot].gen == r->ctx_gen) :
+        (r != NULL && (r->kind == GRK_3D ?
+         (g->virgl_anchor.fd >= 0 && r->ctx_gen == g->virgl_anchor_gen) :
+         (r->nents != 0 || (g->virgl_anchor.fd >= 0 &&
+          r->ctx_gen == g->virgl_anchor_gen))));
+    if (sc->zc) {
+        sc_zc_pump(g, r, src_ok); /* no readback, copy or presenter buffer */
+        return;
+    }
+    if (sc->src_blob || (sc->pres != NULL && sc->pres->img_only)) {
+        lkl_printf("ps5: gpu scanout res=%u has no exported image: frame refused (never copied)\n", sc->bound);
+        sc_zc_fail(g);
+        return;
+    }
     for (i = 0; i < GPU_SC_NBUF; i++)
         if (!sc->busy[i]) {
             idx = (int)i;
@@ -1179,22 +1234,7 @@ sc_pump(struct gpu_dev *g)
         GTL(GTL_BLOCK, 8);
         GPIPE_BLOCK(GPB_NOBUF);
         GPU_PF_DO(sc_pf_gates(sc, GPB_NOBUF));
-        return;                                     /* every buffer is on screen or committed: backpressure, the release event pumps again */
-    }
-    r = sc->src_blob ? NULL : sc_res(g, sc->bound);
-    if (r == NULL && !sc->src_blob) {
-        r = gpu_res_find(g, sc->bound);
-        if (r != NULL && r->kind != GRK_3D)
-            r = NULL;
-    }
-    src_ok = sc->src_blob ? sc->blob_map != NULL :
-             (r != NULL && (r->kind == GRK_3D ?
-              (g->virgl_anchor.fd >= 0 && r->ctx_gen == g->virgl_anchor_gen) :
-              (r->nents != 0 || (g->virgl_anchor.fd >= 0 &&
-               r->ctx_gen == g->virgl_anchor_gen))));
-    if (sc->zc) {
-        sc_zc_pump(g, r, src_ok);                    /* no readback, no copy, no presenter buffer */
-        return;
+        return; /* presenter SHM buffers are only used by legacy non-blob resources */
     }
     full.x = full.y = 0;
     full.w = sc->w;
@@ -1219,16 +1259,7 @@ sc_pump(struct gpu_dev *g)
     GTL(GTL_START, 0);
     ft0 = lkl_ft_tsc();
     dst = sc->pres->buf(sc, (u32)idx);
-    if (sc->src_blob) {
-        GPIPE_LAUNCH(g, GPR_BLOB, 0);
-        GPU_PF_DO(sc_pf_launch(sc, GPR_BLOB, 0));
-        GPU_PF_POINT(GPU_FRAME_STAGE, sc->pf_frame, GPF_FRAME_COPY_BEGIN, 0);
-        for (row = 0; row < copy.h; row++) {
-            u64 off = (u64)sc->blob_off + (u64)(sc->r.y + copy.y + row) * sc->blob_stride + 4ull * (sc->r.x + copy.x);
-
-            dev_memcpy(dst + ((u64)(copy.y + row) * sc->w + copy.x) * 4, sc->blob_map + off, 4ul * copy.w);       /* validated at SET_SCANOUT_BLOB: inside the mapping */
-        }
-    } else {
+    if (r != NULL) {
         int from_renderer = !sc->guest_fallback && (r->kind == GRK_3D ||
             (g->virgl_anchor.fd >= 0 && r->ctx_gen == g->virgl_anchor_gen));
         if (from_renderer) {
@@ -1428,20 +1459,15 @@ reply(struct gpu_dev *g, struct gpu_job *j, u32 type)
     job_resp(g, j, type, NULL, 0);
 }
 
-/* Drop the mapping of a blob scanout source. */
+/* A blob has no kernel mapping; gpud's image ticket alone pins the SHM. */
 static void
 sc_blob_release(struct gpu_dev *g)
 {
     struct gpu_scanout *sc = &g->sc;
 
-    if (sc->blob_map != NULL)
-        (void)DK(shm_unmap)(sc->blob_fp, sc->blob_map, (lki_ulong)sc->blob_size);
-    if (sc->blob_fp != NULL)
-        (void)DK(fdrop)(sc->blob_fp, dev_curthread());
-    sc->blob_map = NULL;
-    sc->blob_fp = NULL;
-    sc->blob_size = 0;
     sc->src_blob = 0;
+    sc->blob_fmt = sc->blob_stride = sc->blob_off = 0;
+    sc->src_w = sc->src_h = 0;
 }
 
 /* The scanout shows nothing any more: held flushes complete, the source is forgotten. */
@@ -1689,6 +1715,13 @@ do_set_scanout(struct gpu_dev *g, struct gpu_job *j)
         reply(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
         return;
     }
+    if (sc->pres != NULL && sc->pres->img_only &&
+        !__atomic_load_n(&gpu_zc_present, __ATOMIC_RELAXED)) {
+        lkl_printf("ps5: gpu scanout res=%u refused: zero-copy presenter disabled (never copied)\n", r->id);
+        GPU_IO_ERR(g);
+        reply(g, j, VGPU_RESP_ERR_UNSPEC);
+        return;
+    }
     if (sc->bound == r->id && !sc->src_blob && sc->r.x == c.r.x && sc->r.y == c.r.y && sc->r.w == c.r.w && sc->r.h == c.r.h) {
         reply(g, j, VGPU_RESP_OK_NODATA);
         return;
@@ -1706,12 +1739,13 @@ do_set_scanout(struct gpu_dev *g, struct gpu_job *j)
                       r->id, r->fmt, c.r.w, c.r.h, GPU_SC_BIND_OK);
     sc->r = c.r;
     sc->last_src = 0;                               /* a new source: the next frame copies everything */
-    if (__atomic_load_n(&gpu_zc_present, __ATOMIC_RELAXED)) {          /* 3D image or the 2D resource's guest pages: both without a copy; a failing export is an error, no readback / row copy */
+    if (__atomic_load_n(&gpu_zc_present, __ATOMIC_RELAXED)) {
         e = sc_zc_bind(g, r);
         if (e != 0) {
-            gpu_trace_sc_bind(g, GPU_SC_KIND_3D, r->id, r->fmt, c.r.w, c.r.h, GPU_SC_BIND_RESOURCE);
-            sc->bound = 0;
-            reply(g, j, VGPU_RESP_ERR_UNSPEC);          /* no readback fallback */
+            gpu_trace_sc_bind(g, r->kind == GRK_3D ? GPU_SC_KIND_3D : GPU_SC_KIND_2D,
+                              r->id, r->fmt, c.r.w, c.r.h, GPU_SC_BIND_RESOURCE);
+            sc_unbind(g);
+            reply(g, j, VGPU_RESP_ERR_UNSPEC);
             return;
         }
     }
@@ -1741,18 +1775,16 @@ sc_prepare_size(struct gpu_dev *g, u32 w, u32 h)
     return 0;
 }
 
-/* SET_SCANOUT_BLOB: a host-3D blob (a Venus / GBM framebuffer) becomes the scanout.  Its shared-memory object is mapped here (the core never exposes LKL pages, and the blob's pages are the
- * server's) and flushes copy the damaged rectangle out of the mapping, so the frame the compositor shows is whatever the renderer had written when the guest flushed (the guest
- * orders its flush after its own fences).  XRGB / ARGB 8888 plane 0 only; the rect is the shown area of the (width x height) framebuffer. */
+/* SET_SCANOUT_BLOB: validate the guest's plane and crop, then obtain a
+ * generation-bound gpud ticket. The core neither maps nor reads blob pages.
+ * A refused image is an error, never a SHM-upload fallback. */
 static void
 do_set_scanout_blob(struct gpu_dev *g, struct gpu_job *j)
 {
     struct gpu_scanout *sc = &g->sc;
     struct vgpu_set_scanout_blob c;
     struct gpu_res *r;
-    void *td = dev_curthread(), *fp = NULL, *mem = NULL;
-    u64 osize = 0, need;
-    u32 oflags = 0;
+    u64 need;
     int e;
 
     if (jr(j, 0, &c, sizeof(c)) < sizeof(c)) {
@@ -1779,26 +1811,29 @@ do_set_scanout_blob(struct gpu_dev *g, struct gpu_job *j)
         return;
     }
     need = (u64)c.offsets[0] + (u64)(c.height - 1) * c.strides[0] + 4ull * c.width;
-    if (need > r->size || r->fd < 0) {
+    if (need > r->size) {
         gpu_trace_sc_bind(g, GPU_SC_KIND_BLOB, r->id, c.format, c.r.w, c.r.h, GPU_SC_BIND_RECT);
         reply(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
         return;
     }
-    if (sc->bound == r->id && sc->src_blob && sc->blob_stride == c.strides[0] && sc->blob_off == c.offsets[0] && sc->r.x == c.r.x && sc->r.y == c.r.y && sc->r.w == c.r.w && sc->r.h == c.r.h) {
+    if (r->fd < 0) {
+        lkl_printf("ps5: gpu Venus blob scanout res=%u refused: no shareable fd backing (never copied)\n", r->id);
+        gpu_trace_sc_bind(g, GPU_SC_KIND_BLOB, r->id, c.format, c.r.w, c.r.h, GPU_SC_BIND_IO);
+        GPU_IO_ERR(g);
+        reply(g, j, VGPU_RESP_ERR_UNSPEC);
+        return;
+    }
+    if (sc->bound == r->id && sc->src_blob && sc->zc &&
+        sc->blob_stride == c.strides[0] && sc->blob_off == c.offsets[0] &&
+        sc->blob_fmt == c.format && sc->src_w == c.width && sc->src_h == c.height &&
+        sc->r.x == c.r.x && sc->r.y == c.r.y &&
+        sc->r.w == c.r.w && sc->r.h == c.r.h) {
         reply(g, j, VGPU_RESP_OK_NODATA);
         return;
     }
-    e = DK(fget)(td, r->fd, NULL, &fp);
-    if (e == 0)
-        e = DK(shm_file_info)(fp, &osize, &oflags);
-    if (e == 0 && osize < need)
-        e = GB_EINVAL;
-    if (e == 0)
-        e = DK(shm_map)(fp, (lki_ulong)((r->size + GPU_PAGE - 1) & ~(GPU_PAGE - 1)), 0, &mem);
-    if (e != 0) {
+    if (!__atomic_load_n(&gpu_zc_present, __ATOMIC_RELAXED)) {
+        lkl_printf("ps5: gpu blob scanout res=%u refused: zero-copy presenter disabled (never copied)\n", r->id);
         gpu_trace_sc_bind(g, GPU_SC_KIND_BLOB, r->id, c.format, c.r.w, c.r.h, GPU_SC_BIND_IO);
-        if (fp != NULL)
-            (void)DK(fdrop)(fp, td);
         GPU_IO_ERR(g);
         reply(g, j, VGPU_RESP_ERR_UNSPEC);
         return;
@@ -1807,14 +1842,10 @@ do_set_scanout_blob(struct gpu_dev *g, struct gpu_job *j)
     e = sc_prepare_size(g, c.r.w, c.r.h);
     if (e != 0) {
         gpu_trace_sc_bind(g, GPU_SC_KIND_BLOB, r->id, c.format, c.r.w, c.r.h, GPU_SC_BIND_MEMORY);
-        (void)DK(shm_unmap)(fp, mem, (lki_ulong)((r->size + GPU_PAGE - 1) & ~(GPU_PAGE - 1)));
-        (void)DK(fdrop)(fp, td);
         reply(g, j, VGPU_RESP_ERR_OUT_OF_MEMORY);
         return;
     }
-    sc->blob_fp = fp;
-    sc->blob_map = mem;
-    sc->blob_size = (r->size + GPU_PAGE - 1) & ~(GPU_PAGE - 1);
+    sc->blob_fmt = c.format;
     sc->blob_stride = c.strides[0];
     sc->blob_off = c.offsets[0];
     sc->src_w = c.width;
@@ -1823,6 +1854,15 @@ do_set_scanout_blob(struct gpu_dev *g, struct gpu_job *j)
     sc->bound = r->id;
     sc->r = c.r;
     sc->last_src = 0;
+    e = sc_zc_bind(g, r);
+    if (e != 0) {
+        lkl_printf("ps5: gpu Venus blob scanout export refused res=%u server=%u err=%d (never copied)\n",
+                   r->id, r->srv_id, e);
+        gpu_trace_sc_bind(g, GPU_SC_KIND_BLOB, r->id, c.format, c.r.w, c.r.h, GPU_SC_BIND_IO);
+        sc_unbind(g);
+        reply(g, j, VGPU_RESP_ERR_UNSPEC);
+        return;
+    }
     gpu_trace_sc_bind(g, GPU_SC_KIND_BLOB, r->id, c.format, c.r.w, c.r.h, GPU_SC_BIND_OK);
     GST_ADD(g, sc_blob_binds, 1);
     reply(g, j, VGPU_RESP_OK_NODATA);
@@ -1929,7 +1969,7 @@ do_flush(struct gpu_dev *g, struct gpu_job *j)
         sc->wait_head = j;
     sc->wait_tail = j;
     rect_union(&sc->wait_dmg, &dmg);
-    if (r->kind == GRK_3D ||
+    if (r->kind == GRK_BLOB || r->kind == GRK_3D ||
         (r->kind == GRK_2D && g->virgl_anchor.fd >= 0 &&
          r->ctx_gen == g->virgl_anchor_gen)) {
         u32 slot;
@@ -1941,8 +1981,11 @@ do_flush(struct gpu_dev *g, struct gpu_job *j)
             struct gpu_ring *ring;
             u64 seq;
 
-            if (writer->state != GC_LIVE || writer->capset_id == GPU_CAPSET_ID ||
-                writer->rings == NULL || !res_has_import(r, slot))
+            if (writer->state != GC_LIVE || writer->rings == NULL ||
+                (r->kind == GRK_BLOB ?
+                 (writer->capset_id != GPU_CAPSET_ID ||
+                  (slot != r->ctx_slot && !res_has_import(r, slot))) :
+                 (writer->capset_id == GPU_CAPSET_ID || !res_has_import(r, slot))))
                 continue;
             ring = &writer->rings[0];
             seq = ring->tail != NULL ? ring->tail->seq : 0;

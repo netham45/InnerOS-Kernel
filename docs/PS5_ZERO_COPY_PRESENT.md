@@ -1,11 +1,28 @@
 # Zero-copy presentation (PS5): gpud image -> compositor -> VideoOut, no readback, no row copy, no wl_shm upload
 
-Status: DESIGN (core protocol proposal; frozen only after WineVenus' RADV import oracle proves a gpud-rendered image can be imported by ps5wl: `compositor/tests/scanout-oracle.c`).
+Status: stage B cutover implemented for Venus HOST3D SHM blob scanouts; native GPU import and VideoOut acceptance still require console qualification.
 Rule (user, binding): ZERO copies between the app and the display; the readback route (TRANSFER_GET from gpud, `sc_pump` row copy into a presenter buffer, compositor upload) is REMOVED as the PS5
 route (clean cutover; it stays only for the FreeBSD tier / the 2D-mirror test presenter). Baseline: docs/PS5_PRESENTATION_PATH.md option (b).
+The PS5 Wayland presenter no longer allocates a scanout `wl_shm_pool` or
+offers a `present` buffer upload. Both `SET_SCANOUT` and
+`SET_SCANOUT_BLOB` require an exported image; refusal returns an error and
+logs it, never reads/copies the pixels. Headless test presenters retain their
+independent buffer implementation.
+
+Venus blobs use `SCANOUT_BLOB_EXPORT (0x111)` on the owning Venus context
+socket: `[server_resource_id, framebuffer width, height, stride, offset,
+virtio_format, crop x, y, width, height]`. gpud verifies the live context
+generation, resource serial, fd backing and view bounds; its 23-word image
+descriptor carries the original stride and crop offset. A duplicated backing
+fd and the mapped SHM stay pinned by the core and compositor ticket references
+until the last imported GPU image/render completes. The compositor imports
+this pinned host window as a linear sampled Vulkan image; a nonzero crop
+offset uses an explicit linear DRM modifier layout and is refused if RADV
+cannot import that exact layout. No staging upload or CPU repacking is allowed.
+
 
 ## Objects and lifetime
-* **Scanout image** = the gpud-side GPU image of a guest virgl resource that the guest bound with SET_SCANOUT (3D resource). gpud keeps it pinned for as long as an export of it is outstanding.
+* **Scanout image** = a pinned gpud GPU image (VirGL), guest backing window (dumb), or Venus host-allocated SHM blob view. The core holds a generation-bound ticket, never a CPU pixel mapping.
 * **Export** (`SCANOUT_EXPORT`, core -> gpud, on the anchor connection, once per (resource, generation)): gpud answers an opaque 64-bit `handle` (generation << 16 | slot) plus the image description the importer
   needs, in this order (u32 words unless noted): `errno, handle lo, hi, phys_addr lo, hi` (the direct-memory physical address of the image memory), `extent lo, hi` (bytes of the allocation), `alignment`
   (64 KiB for the measured tiled B8G8R8A8 image), `width, height, depth, mip_levels, array_layers, samples, vk_format, vk_usage, vk_flags` (the exact VkImageCreateInfo: ALIAS bit, scanout
@@ -25,27 +42,29 @@ route (clean cutover; it stays only for the FreeBSD tier / the 2D-mirror test pr
   the image COMPLETED on VideoOut: the guest cannot start the next frame into a buffer still scanned out (natural backpressure; a guest with several buffers (page flipping) simply alternates exports).
 * No copy: `sc_pump` on this route does no readback, no `rb_pixels`, no row copy; damage rectangles are forwarded as hints only.
 
-## Presenter (core <-> ps5wl compositor) private protocol (replaces the shm buffer route)
-The core already is a client of the compositor's socket; the zero-copy route uses a private object next to the existing buffer path:
-* `image_import(handle, <the export blob>)` when a handle is first used; `image_release_ack(handle)` when the compositor dropped its import (after the core's SCANOUT_RELEASE).
-* `frame_ready(handle, seq, damage[])` (core -> compositor); `frame_done(handle, seq)` (compositor -> core) on VideoOut completion; `image_lost(handle)` (compositor -> core) if the import failed
-  (the core then fails the guest's flush with an error and logs `gpu scanout import refused`; it never falls back to readback).
-The wire encoding (wayland `ps5_direct_buffer` object vs a private fd-less side channel) is WineVenus' decision; the core side is a presenter ops table (`import/ready/release`), host-tested with a fake
-presenter.
+## Presenter (core <-> ps5wl compositor)
+The existing Wayland socket carries `ps5_zc_scanout.create_image`, `present`,
+`done`, `failed`, and image destruction. `image_import/image_ready/img_release`
+on the core presenter hand the opaque gpud descriptor through unchanged.
+The compositor validates every descriptor word against gpud's live ticket,
+imports direct image memory or a pinned host window into Vulkan, and samples
+it on the GPU. A successful render/flip completion sends `done`; only then
+does the core retire the queued flush and its guest fence. A failed import
+marks the image lost and fails its pending flushes. Neither a failure nor a
+reconnect can select a SHM presenter buffer.
 
 ## Core state machine (dev_gpu_scanout.c)
-sc source kind `image`: SET_SCANOUT of a 3D resource on the zero-copy target -> `SCANOUT_EXPORT` (if the server answers non-OK: the SET_SCANOUT fails with ERR_UNSPEC, no readback fallback) ->
-`image_import`; RESOURCE_FLUSH -> wait for the context's pending submits to retire -> `frame_ready` -> `frame_done` -> answer the flush. Replacement/loss: `frame_done` never arrives -> on
-presenter disconnect or image_lost the flush is completed with an error; the resource's export is released. The 2D-mirror (dumb) resources have no GPU image: on this target they are exported the
-same way (gpud mirrors them into an image once per flush; that mirror upload is the guest's own write, not a presentation copy) [OPEN: WineVenus to confirm it supports this].
+SET_SCANOUT (VirGL/2D) uses the anchor export; SET_SCANOUT_BLOB (Venus)
+uses its owning context's `SCANOUT_BLOB_EXPORT` and remembers the exact
+layout/crop and context generation in the image cache. Both bind via
+`sc_zc_bind`; when gpud or the presenter refuses, the guest bind fails.
+RESOURCE_FLUSH snapshots prior writer fences and waits for their GPU
+completion before `image_ready`, then holds the flush through the
+compositor's `done`. Unref and cache eviction release the core ticket;
+the compositor's ticket independently pins the image until its in-flight
+GPU render is complete. The PS5 Wayland presenter is image-only; the
+separate headless test presenter may still use its private framebuffer.
 
-## Core implementation status (host-tested, inert until enabled)
-`LKL_TARGET_GPU_ZC_PRESENT` (0 everywhere today; runtime `gpu_zc_present`): SET_SCANOUT of a virgl 3D resource exports it (`vt_scanout_export`, `sc_zc_bind`), a failing export or a presenter without the
-`img_import/img_ready/img_release` ops fails the BIND (ERR_UNSPEC; never a readback); `sc_pump` presents through `sc_zc_pump` AFTER `sc_wait_writers` (the guest writers' ring-0 timeline retired = GPU fence completion:
-that is the render-complete proof, so no SCANOUT_FENCE command is sent; 0x10D stays reserved), calls `img_ready(handle, seq, damage)`, and the flushes complete in `gpu_sc_img_done(handle, seq)`; unbind/UNREF/rebind
-release the image (`SCANOUT_RELEASE`, `img_release`); an anchor loss drops it with the scanout. Server numbers: GET_PARAM 0x10A4, commands 0x10B/0x10C (0x10A3 is DMEM_BLOB, 0x10A2 SUBMIT_STATUS). Host tests:
-`test_zc_present` (fake gpud + test presenter: three fenced frames, no TRANSFER_GET, no pixel copy, refused export / refused import fail the bind and leave nothing live, UNREF releases, anchor loss). The wl
-presenter's `img_*` encoding is the compositor's wire (WineVenus) and is NOT implemented yet: enabling the macro before it exists makes SET_SCANOUT fail, so the PS5 default flips to 1 only together with it.
 **2D (dumb) scanouts (fbcon, early boot, SDDM/KWin software compositing) are zero-copy too.** The guest's pixels are written by its CPU into guest RAM; the core exports the BO's backing runs to the server
 (`SCANOUT_DUMB_BEGIN/RUNS`, GET_PARAM 0x10A4 value 2) which maps them back to back through RAMMAP (whole 16 KiB groups) and shows them as an image; `RESOURCE_FLUSH` = present(seq, damage), TRANSFER_TO_HOST_2D is a
 no-op. That requires the runs to be 16 KiB aligned (all but the last a multiple of 16 KiB), which Linux's scattered 4 KiB shmem pages are NOT: the core REFUSES such a bind (`ps5: gpu scanout: dumb resource N cannot be shown

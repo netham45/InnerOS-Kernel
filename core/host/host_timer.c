@@ -18,6 +18,7 @@
 #include "host_ops_decl.h"
 #include "lkl_mw.h"
 #include "lkl_ft.h"
+#include "lkl_pf.h"
 
 #define IRQ_STOP_BIT (1ull << 63)
 #define IRQ_NSLOTS   63u
@@ -192,6 +193,7 @@ host_irq_main(void *unused)
     (void)unused;
     host_op_thread_detach();            /* never lingers for a join: fini waits on the counter */
     for (;;) {
+        lkl_pf_thread_cpu_tick(LKL_PF_NATIVE_IRQ_PUMP);
         u64 w = H_XCHG(&irq_pending, 0);
         int stop = (w & IRQ_STOP_BIT) != 0;
 
@@ -282,6 +284,9 @@ timer_callout_cb(void *arg)                  /* callout softclock context */
 {
     struct host_timer *t = arg;
     u32 one = 1;
+    /* This is FreeBSD's shared softclock thread, not an LKL-owned worker.
+     * Its per-thread CPU sample can include unrelated native callouts. */
+    lkl_pf_thread_cpu_tick(LKL_PF_NATIVE_TIMER_SOFTCLOCK);
 
     H_ADD(&g_tm_cb, 1);
     /* `armed` only keeps the outstanding-callout count honest; it must NOT gate the delivery.  set_oneshot can re-arm while this callout

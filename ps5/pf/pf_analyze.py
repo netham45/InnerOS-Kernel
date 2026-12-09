@@ -48,6 +48,21 @@ PFB_BODY = re.compile(r'w=(\d+) n=(\d+) ([A-Za-z0-9+/=]+)')
 PF_FIELD = re.compile(r'(?:^|\s)([a-z][a-z_0-9]*)=')
 KIND_LINE = re.compile(
     r'\bPF_KIND\s*\(\s*(\w+)\s*,\s*(0x[\da-fA-F]+|\d+)\s*,\s*"([^"\n]*)"\s*\)')
+THREAD_ROLES = {
+    1: 'comp-main', 2: 'videoout', 3: 'render-wait', 4: 'flip',
+    5: 'vtest-client', 6: 'vtest-worker', 7: 'context-worker',
+    8: 'ring-worker', 9: 'fence-watcher', 10: 'radv-kick',
+    11: 'ring-monitor', 12: 'queue-sync', 13: 'gpud-accept',
+    14: 'gpud-watchdog', 15: 'gpud-scanout', 16: 'gpud-proof',
+    18: 'gpud-render-server', 19: 'pf-printer',
+    256: 'guest-endpoint',
+}
+THREAD_ROLES.update({257: 'core-gpu-worker', 258: 'core-gpu-bell',
+                     259: 'core-gpu-readback', 260: 'core-irq-pump',
+                     261: 'core-pf-coordinator', 262: 'core-pf-printer',
+                     263: 'shared-softclock'})
+THREAD_ROLES.update({20: 'comp-sampler', 21: 'comp-input',
+                     22: 'comp-watchdog'})
 
 
 def read_kinds(kernel, frontend):
@@ -131,6 +146,7 @@ def virgl_window_summaries(records):
     """Window totals are not intervals and must never be attributed to frames."""
     locks = defaultdict(lambda: dict(acquisitions=0, wait_ns=0, hold_ns=0))
     commands = defaultdict(lambda: dict(commands=0, duration_ns=0))
+    nested = defaultdict(lambda: dict(commands=0, duration_ns=0, inclusive_of_parent=True))
     for r in records:
         if r.kind == 'VIRGL_LOCK_SUMMARY':
             key = f'{r.a >> 32}:{r.a & U32}'
@@ -141,7 +157,12 @@ def virgl_window_summaries(records):
             key = f'{r.a:#x}'
             commands[key]['commands'] += r.b
             commands[key]['duration_ns'] += r.c
-    return dict(locks=dict(locks), ring_commands=dict(commands))
+        elif r.kind == 'VIRGL_RING_NESTED_CMD_SUMMARY':
+            key = f'{r.a:#x}'
+            nested[key]['commands'] += r.b
+            nested[key]['duration_ns'] += r.c
+    return dict(locks=dict(locks), ring_commands=dict(commands),
+                nested_ring_commands=dict(nested))
 
 
 @dataclass
@@ -491,6 +512,27 @@ def normalize_windows(windows, warnings):
         for layer, h in headers.items():
             start, end = h['aligned_t0'], h['aligned_t1']
             h['retained_t1'] = min(end, max(start, frontier.get(layer, start))) if h['dropped'] else end
+
+def reanchor_radv_calibration(windows, warnings):
+    """Recover pre-start-anchor RADV captures whose GPU clock used CPU bracket midpoints."""
+    for window in windows:
+        half_bracket = {r.layer: r.c // 2 for r in window.records if r.kind == 'RADV_CALIBRATE'}
+        corrected = []
+        for r in window.records:
+            if r.kind not in ('RADV_GPU', 'RADV_GPU_LATE'):
+                corrected.append(r)
+                continue
+            shift = half_bracket.get(r.layer)
+            if shift is None:
+                warnings[f'{r.layer} RADV GPU interval lacks calibration for midpoint correction'] += 1
+                corrected.append(r)
+            elif r.kind == 'RADV_GPU':
+                corrected.append(replace(r, t=r.t + shift, end=r.end + shift))
+                warnings['RADV GPU intervals re-anchored to calibration bracket start'] += 1
+            else:
+                corrected.append(replace(r, b=r.b + shift, c=r.c + shift))
+                warnings['RADV GPU intervals re-anchored to calibration bracket start'] += 1
+        window.records = sorted(corrected, key=lambda r: (r.t, r.end))
 
 
 def geometry_mismatch(quality):
@@ -1579,11 +1621,31 @@ def host_frame(frame, index, host, tokens):
         if runtime_ns:
             process_rows[pid] = dict(name=process_names.get(pid), runtime_ms=milliseconds(runtime_ns),
                                      basis='process ki_runtime; not additive with per-thread on_cpu_ms')
-    return dict(threads=rows, processes=process_rows,
+    # Unlike HCPU_PROCESS, these clocks belong to individual BSD threads.
+    # Their deltas cover only adjacent calls within a PF window; prorate
+    # intervals crossing a scanout boundary, never extrapolate missing ticks.
+    reported = defaultdict(lambda: dict(cpu_ns=0, observed_ns=0, samples=0, role=None))
+    for r in index.kind['THR_CPU']:
+        lo, hi = clipped(r.t, r.end, frame)
+        if not r.tid or hi <= lo or r.end <= r.t or r.b == U64:
+            continue
+        row = reported[f'{r.layer}:{r.tid}']
+        row['cpu_ns'] += r.b * (hi - lo) // (r.end - r.t)
+        row['observed_ns'] += hi - lo
+        row['samples'] += 1
+        row['role'] = THREAD_ROLES.get(r.a, f'role-{r.a}')
+    reported_rows = {key: dict(role=row['role'], cpu_ms=milliseconds(row['cpu_ns']),
+                               observed_ms=milliseconds(row['observed_ns']),
+                               samples=row['samples'],
+                               basis='CPU delta exact per sample; frame-edge prorating estimated')
+                     for key, row in sorted(reported.items())}
+    return dict(threads=rows, processes=process_rows, reported_threads=reported_rows,
                 runtime_by_last_or_observed_cpu_ms=cpu_rows,
-                note='Runtime deltas prorated at frame boundaries; process ki_runtime is separate '
-                     'from sampled thread CPU. CPU and blocked/runnable states sampled, not '
-                     'resident for the entire delta. Shared-CPU occupancy is not proof of a preemptor.')
+                note='Runtime deltas prorated at frame boundaries. THR_CPU is native '
+                     'per-thread CPU sampled inside PF windows; intervals are not '
+                     'extrapolated and guest endpoints can overlap HCPU thread samples; '
+                     'the shared softclock thread can run unrelated callouts. '
+                     'Process ki_runtime and HCPU are separate, not additive.')
 
 
 NATIVE_WAIT_KINDS = ('HOST_MUTEX_WAIT', 'HOST_WORD_WAIT', 'HOST_SLEEP', 'HOST_BSD_MUTEX')
@@ -2188,7 +2250,7 @@ def frontend_spans(records, source, base_rank=20):
             add_span(spans, 'radv.gpu', r.b, r.c, source, base_rank + 4)
         elif r.kind not in ('VIRGL_RING_NESTED_CMD', 'VIRGL_INLINE_NESTED_CMD',
                             'VIRGL_FENCE_WAIT', 'VIRGL_LOCK_SUMMARY',
-                            'VIRGL_RING_CMD_SUMMARY'):
+                            'VIRGL_RING_CMD_SUMMARY', 'VIRGL_RING_NESTED_CMD_SUMMARY'):
             # WaitForFences wall is inclusive of GPU execution; retain it in
             # the timeline, but don't call it CPU service on the path.
             add_span(spans, label, r.t, r.end, source, base_rank)
@@ -2546,7 +2608,8 @@ def clipped_frontend(gpu, frame):
     index = gpu.index
     rows = [r for k, records in index.kind.items() if k.startswith(('GPUD_', 'VIRGL_', 'RADV_'))
             for r in records if overlaps(r, frame) and k not in
-            ('RADV_GPU_LATE', 'VIRGL_LOCK_SUMMARY', 'VIRGL_RING_CMD_SUMMARY')]
+            ('RADV_GPU_LATE', 'VIRGL_LOCK_SUMMARY', 'VIRGL_RING_CMD_SUMMARY',
+             'VIRGL_RING_NESTED_CMD_SUMMARY')]
     for r in index.kind['RADV_GPU_LATE']:
         if r.b < frame.end and r.c > frame.start:
             rows.append(r)
@@ -2625,6 +2688,12 @@ def host_telemetry(records):
                 num_threads=last.b, runtime_us=last.a,
                 runtime_delta_us=last.a - first.a if len(track) > 1 and last.a >= first.a else None,
                 samples=len(track))
+    if coverage := next((r for r in records if r.kind == 'THR_CPU_COVERAGE'), None):
+        report['endpoint_thread_cpu_coverage'] = dict(
+            start_total=coverage.a, end_total=coverage.b,
+            start_truncated=coverage.c >> 32, end_truncated=coverage.c & U32,
+            missing_start_baseline=sum(r.kind == 'THR_CPU' and r.layer == 'core' and
+                                       r.a == 256 and r.b == U64 for r in records))
     return report
 
 
@@ -2697,6 +2766,9 @@ def per_frame(index, gpu, host_data, waits, tokens, frame, game, symbolizer):
     if host['threads']:
         for k in ('on_cpu_ms', 'sampled_runqueue_ms', 'sampled_blocked_ms'):
             metrics[f'host.max_thread.{k}'] = max(row[k] for row in host['threads'].values())
+    if host['reported_threads']:
+        metrics['host.max_thread.reported_cpu_ms'] = max(
+            row['cpu_ms'] for row in host['reported_threads'].values())
     for key in ('user_statclock_ms', 'syscall_handler_running_ms'):
         values = [row[key] for row in guest.values() if row.get(key) is not None]
         if values:
@@ -2911,6 +2983,8 @@ def main():
                         help='soft error scale for interval-sequence matching')
     parser.add_argument('--target-ms', type=float, default=13.3)
     parser.add_argument('--json', action='store_true', help='emit structured report with full window timelines')
+    parser.add_argument('--radv-calibration-start', action='store_true',
+                        help='recover legacy RADV GPU timestamps calibrated at the CPU bracket midpoint')
     args = parser.parse_args()
     for key in ('game_delay_ms', 'match_tolerance_ms', 'target_ms'):
         value = getattr(args, key)
@@ -2924,6 +2998,8 @@ def main():
             raise ValueError('--game-clock requires a timestamp column (or use relative)')
         ordered = [windows[k] for k in sorted(windows)]
         normalize_windows(ordered, warnings)
+        if args.radv_calibration_start:
+            reanchor_radv_calibration(ordered, warnings)
         qualities = [win.quality() for win in ordered]
         incomplete = [any(layer['mismatch'] for layer in quality.values()) for quality in qualities]
         geometry = [geometry_mismatch(quality) for quality in qualities]

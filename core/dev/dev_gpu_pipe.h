@@ -21,7 +21,7 @@ struct gpu_job;
 struct gpu_ctx;
 
 /* routes of a frame */
-enum { GPR_NONE = 0, GPR_COPY2D = 1, GPR_BLOB = 2, GPR_RB3D = 3, GPR_ZC3D = 4, GPR_ZCDUMB = 5, GPR_N = 6 };
+enum { GPR_NONE = 0, GPR_COPY2D = 1, GPR_BLOB = 2, GPR_RB3D = 3, GPR_ZC3D = 4, GPR_ZCDUMB = 5, GPR_ZCBLOB = 6, GPR_N = 7 };
 /* why the pump could not present (the GTL_BLOCK masks, plus 16 = the compositor still holds this image) */
 #define GPB_RB     1u
 #define GPB_INFL   2u

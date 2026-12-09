@@ -475,7 +475,7 @@ gpu_pipe_cursor_sent(struct gpu_job *j)
 static const char *const pp_st_name[GPS_N] = {
     "fl_queue", "fl_total", "hold", "gate_free", "gate_rb", "gate_infl", "gate_writ", "gate_nobuf", "gate_img", "rb_wake", "rb_xfer", "rb_pick", "copy", "present", "answer", "frame_iv", "guest_gap", "cur_send"
 };
-static const char *const pp_route_name[GPR_N] = { "none", "copy2d", "blob", "rb3d", "zc3d", "zcdumb" };
+static const char *const pp_route_name[GPR_N] = { "none", "copy2d", "blob", "rb3d", "zc3d", "zcdumb", "zcblob" };
 
 /* d = c - p (a counter that went backwards means the state was reset: take c) */
 static void
@@ -570,8 +570,10 @@ lkl_dev_gpu_pipe_dump(lkl_u64 tsc_khz)
                    (unsigned long long)win, (unsigned long long)tot_fr, (unsigned long long)dn, (unsigned long long)(busy * 100 / wk), (unsigned long long)(d[GPW_JOB] * 100 / wk),
                    (unsigned long long)(d[GPW_EVENT] * 100 / wk), (unsigned long long)(d[GPW_RB] * 100 / wk), (unsigned long long)(d[GPW_TICK] * 100 / wk), (unsigned long long)(di * 100 / wk),
                    (unsigned long long)dj, (unsigned long long)de, (unsigned long long)(il.n != 0 ? il.sum * 10 / il.n : 0), (unsigned long long)c->inq.max);
-        lkl_printf("ps5: gpipe frames copy2d=%llu blob=%llu rb3d=%llu zc3d=%llu zcdumb=%llu merged_x100=%llu\n", (unsigned long long)fr[GPR_COPY2D], (unsigned long long)fr[GPR_BLOB],
-                   (unsigned long long)fr[GPR_RB3D], (unsigned long long)fr[GPR_ZC3D], (unsigned long long)fr[GPR_ZCDUMB],
+        lkl_printf("ps5: gpipe frames copy2d=%llu blob=%llu rb3d=%llu zc3d=%llu zcdumb=%llu zcblob=%llu merged_x100=%llu\n",
+                   (unsigned long long)fr[GPR_COPY2D], (unsigned long long)fr[GPR_BLOB],
+                   (unsigned long long)fr[GPR_RB3D], (unsigned long long)fr[GPR_ZC3D],
+                   (unsigned long long)fr[GPR_ZCDUMB], (unsigned long long)fr[GPR_ZCBLOB],
                    (unsigned long long)(c->arr.n > p->arr.n && c->arr.sum >= p->arr.sum ? (c->arr.sum - p->arr.sum) * 100 / (c->arr.n - p->arr.n) : 0));
         lkl_printf("ps5: gpipe pump refused rb=%llu infl=%llu writ=%llu nobuf=%llu img=%llu | frame_timeout=%llu zc_timeout=%llu rb_fail=%llu dropped=%llu\n",
                    (unsigned long long)(c->blk[0] - p->blk[0]), (unsigned long long)(c->blk[1] - p->blk[1]), (unsigned long long)(c->blk[2] - p->blk[2]), (unsigned long long)(c->blk[3] - p->blk[3]),

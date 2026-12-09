@@ -51,7 +51,13 @@ virgl_anchor_drop(struct gpu_dev *g)
                 g->virgl_anchor.trace_phase != NULL ? g->virgl_anchor.trace_phase : "no-wire-error",
                 g->virgl_anchor.trace_error, (unsigned long long)GST_GET(g, ctx_live));
     retire_connection_lost(g, NULL);
-    g->nscanout_releases = 0;
+    /* Anchor loss disowns only VirGL tickets; Venus context-owned releases
+     * still need their own sockets after this connection disappears. */
+    u32 pending = 0;
+    for (u32 j = 0; j < g->nscanout_releases; j++)
+        if (g->scanout_releases[j].slot < GPU_CTX_TABLE)
+            g->scanout_releases[pending++] = g->scanout_releases[j];
+    g->nscanout_releases = pending;
     virgl_anchor_pause(g);
     sc_rb_retire(g);                                    /* the readback connection belongs to this server's generation */
     vt_close(g, &g->virgl_anchor);
@@ -1510,6 +1516,74 @@ gpu_virgl_scanout_export(struct gpu_dev *g, struct gpu_res *r, u32 *desc, u32 *n
     return 0;
 }
 
+/* A blob image belongs to the Venus context generation that created it.
+ * The owning socket, not the VirGL anchor, authorizes export and release. */
+int
+gpu_virgl_scanout_export_blob(struct gpu_dev *g, struct gpu_res *r,
+                             const struct gpu_scanout *sc, u32 *desc, u32 *n)
+{
+    struct gpu_ctx *c;
+    u32 st = 0;
+    int e;
+
+    if (r->ctx_slot >= GPU_CTX_TABLE || r->virgl_blob)
+        return GB_EINVAL;
+    c = &g->ctx[r->ctx_slot];
+    if (c->state != GC_LIVE || c->gen != r->ctx_gen || c->c.fd < 0 ||
+        vt_fixed_active(&c->c))
+        return GB_EINVAL;
+    u32 req[10] = { r->srv_id, sc->src_w, sc->src_h, sc->blob_stride,
+                    sc->blob_off, sc->blob_fmt, sc->r.x, sc->r.y,
+                    sc->r.w, sc->r.h };
+    watch_pause(g, c);
+    e = vt_scanout_blob_export(g, &c->c, req, desc, n, &st);
+    if (e == 0)
+        e = watch_arm(g, c);
+    if (e != 0) {
+        ctx_lose(g, c);
+        return e;
+    }
+    if (st != 0) {
+        GPU_IO_ERR(g);
+        return st == GB_ENOMEM ? GB_ENOMEM : GB_EINVAL;
+    }
+    return 0;
+}
+
+void
+gpu_virgl_scanout_release_blob(struct gpu_dev *g, u32 slot, u32 gen, u64 handle)
+{
+    struct gpu_ctx *c;
+    u32 st = 0;
+    int e;
+
+    if (slot >= GPU_CTX_TABLE)
+        return;
+    c = &g->ctx[slot];
+    if (c->state != GC_LIVE || c->gen != gen || c->c.fd < 0)
+        return; /* gpud disowns the ticket when this connection closes */
+    if (vt_fixed_active(&c->c)) {
+        if (g->nscanout_releases < GPU_ZC_CACHE) {
+            u32 at = g->nscanout_releases++;
+            g->scanout_releases[at].handle = handle;
+            g->scanout_releases[at].slot = slot;
+            g->scanout_releases[at].gen = gen;
+        } else {
+            /* Never discard a pinned image silently: closing this owner
+             * connection disowns all its tickets on the gpud side. */
+            GPU_CTX_LOG(g, "ps5: gpu Venus scanout release queue full; losing ctx=%u\n", c->id);
+            ctx_lose(g, c);
+        }
+        return;
+    }
+    watch_pause(g, c);
+    e = vt_scanout_release(g, &c->c, handle, &st);
+    if (e == 0)
+        e = watch_arm(g, c);
+    if (e != 0)
+        ctx_lose(g, c);
+}
+
 int
 gpu_virgl_scanout_export_dumb(struct gpu_dev *g, struct gpu_res *r, u32 *desc, u32 *n)
 {
@@ -1569,8 +1643,15 @@ gpu_virgl_scanout_release(struct gpu_dev *g, u64 handle)
         return;
     if (vt_fixed_active(&g->virgl_anchor)) {
         /* No new cache entry can be exported while its wire is occupied. */
-        if (g->nscanout_releases < GPU_ZC_CACHE)
-            g->scanout_releases[g->nscanout_releases++] = handle;
+        if (g->nscanout_releases < GPU_ZC_CACHE) {
+            u32 at = g->nscanout_releases++;
+            g->scanout_releases[at].handle = handle;
+            g->scanout_releases[at].slot = GPU_CTX_TABLE;
+            g->scanout_releases[at].gen = 0;
+        } else {
+            GPU_CTX_LOG(g, "ps5: gpu VirGL scanout release queue full; losing anchor\n");
+            virgl_anchor_drop(g); /* gpud disowns all this connection's tickets */
+        }
         return;
     }
     virgl_anchor_pause(g);

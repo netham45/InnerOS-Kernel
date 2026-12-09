@@ -91,11 +91,23 @@ struct lkl_pf_record {
 _Static_assert(sizeof(struct lkl_pf_record) == 48, "PF record layout");
 
 struct lkl_ktask;
+enum lkl_pf_role {
+    LKL_PF_ROLE_GUEST_ENDPOINT = 256,
+    LKL_PF_NATIVE_GPU_WORKER = 257,
+    LKL_PF_NATIVE_GPU_BELL,
+    LKL_PF_NATIVE_GPU_READBACK,
+    LKL_PF_NATIVE_IRQ_PUMP,
+    LKL_PF_NATIVE_COORDINATOR,
+    LKL_PF_NATIVE_PRINTER,
+    LKL_PF_NATIVE_TIMER_SOFTCLOCK,
+};
 
 #if defined(LKL_PF) && LKL_PF
 uint64_t lkl_pf_now_ns(void);
 uint64_t lkl_pf_tsc_ns(uint64_t tsc);
 uint32_t lkl_pf_btid(void);
+/* Samples the current FreeBSD thread's CPU clock at most once per active ms. */
+void lkl_pf_thread_cpu_tick(unsigned role);
 /* The caller must pin td, or otherwise know that it is still live. */
 uint32_t lkl_pf_td_tid(unsigned long td);
 /* Current raw-TSC gate; use before taking a fresh nanosecond stamp. */
@@ -130,6 +142,7 @@ static inline uint64_t lkl_pf_now_ns(void) { return 0; }
 static inline uint64_t lkl_pf_tsc_ns(uint64_t tsc) { return 0; }
 static inline uint32_t lkl_pf_btid(void) { return 0; }
 static inline uint32_t lkl_pf_td_tid(unsigned long td) { return 0; }
+static inline void lkl_pf_thread_cpu_tick(unsigned role) { (void)role; }
 static inline int lkl_pf_active(void) { return 0; }
 static inline int lkl_pf_on(uint64_t t) { return 0; }
 static inline uint64_t lkl_pf_window(uint64_t t) { return 0; }

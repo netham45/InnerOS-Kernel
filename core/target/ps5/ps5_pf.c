@@ -28,6 +28,7 @@
 #define PF_DROP_FIRST (PF_LINE_BARE - 512u) /* room for sampling/overrun metadata */
 #define PF_DROP_NEXT (PF_LINE_BARE - 56u)
 #define NS_PER_MS 1000000ULL
+#define PF_CLOCK_THREAD_CPUTIME_ID 14 /* FreeBSD sys/sys/_clock_id.h */
 #define LU(x) ((unsigned long long)(x))
 
 _Static_assert(PF_WINDOW_TSC > 0 && PF_WINDOW_TSC < PF_PERIOD_TSC, "PF window geometry");
@@ -83,6 +84,11 @@ struct pf_path {
     char bytes[PF_PATH_MAX];
 };
 
+struct pf_cpu_stamp {
+    uint64_t ns;
+    uint32_t tid;
+};
+
 enum {
     PF_BANK_FREE, PF_BANK_OPEN, PF_BANK_READY, PF_BANK_DRAINING, PF_BANK_PRINTED,
 };
@@ -100,6 +106,10 @@ struct pf_bank {
     uint64_t sampled_at;
     unsigned thinned;
     unsigned phase, total, path_total, prefix;
+    /* Endpoint CPU samples are native-TID keyed, not process ki_runtime. */
+    struct pf_cpu_stamp cpu_start[2 * PF_TASKS], cpu_end[PF_TASKS];
+    uint64_t cpu_start_ns, cpu_end_ns;
+    unsigned cpu_end_count, cpu_start_total, cpu_end_total;
 };
 
 static struct {
@@ -130,6 +140,8 @@ static struct {
     unsigned char packed[PF_PACK_RAW];
     char line[PF_LINE_SIZE];
 } dump;
+/* Only the coordinator uses this scratch; never allocate on a kernel stack. */
+static struct lkl_snap_task cpu_snapshot[PF_TASKS];
 
 static uint64_t
 pf_tsc(void)
@@ -193,6 +205,64 @@ uint32_t
 lkl_pf_btid(void)
 {
     return host_cold() ? 0 : lkl_pf_td_tid((unsigned long)host_curthread());
+}
+/* A native PF thread owns its slot after the initial TID claim. Kernel code
+ * has no portable C TLS; this fixed table avoids allocation in hot loops. */
+#define PF_NATIVE_SLOTS 8192u
+static struct pf_native_sample {
+    uint64_t last_tsc, last_ns, last_cpu, window;
+    uint32_t tid;
+    void *td; /* distinguish a BSD TID reused by a new native thread */
+} native_cpu[PF_NATIVE_SLOTS];
+
+void
+lkl_pf_thread_cpu_tick(unsigned role)
+{
+    struct { int64_t sec, nsec; } stamp;
+    struct pf_native_sample *sample = NULL;
+    uint64_t tsc, w, cpu, now;
+    uint32_t tid;
+    void *td;
+
+    if (!lkl_pf_active() || !HK(kern_clock_gettime))
+        return;
+    td = host_curthread();
+    tid = lkl_pf_td_tid((unsigned long)td);
+    if (!tid)
+        return;
+    tsc = pf_tsc();
+    w = tsc / PF_PERIOD_TSC;
+    unsigned slot = (tid * 2654435761u) & (PF_NATIVE_SLOTS - 1);
+    for (unsigned n = 0; n < PF_NATIVE_SLOTS; ++n) {
+        sample = &native_cpu[slot];
+        uint32_t found = __atomic_load_n(&sample->tid, __ATOMIC_ACQUIRE);
+        if (found == tid)
+            break;
+        if (!found && __atomic_compare_exchange_n(&sample->tid, &found, tid, 0,
+                                                   __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            break;
+        sample = NULL;
+        slot = (slot + 1) & (PF_NATIVE_SLOTS - 1);
+    }
+    if (!sample || (sample->td == td && sample->window == w &&
+                    tsc - sample->last_tsc < PF_TSC_KHZ))
+        return;
+    /* The loader pins kern_clock_gettime; unavailable firmware clocks simply
+     * leave a sample absent rather than fabricating wall-time CPU. */
+    if (HK(kern_clock_gettime)(td, PF_CLOCK_THREAD_CPUTIME_ID, &stamp) != 0 ||
+        stamp.sec < 0 || stamp.nsec < 0 || stamp.nsec >= 1000000000)
+        return;
+    cpu = (uint64_t)stamp.sec * 1000000000ULL + (uint64_t)stamp.nsec;
+    now = lkl_pf_tsc_ns(tsc);
+    if (sample->td == td && sample->window == w &&
+        now >= sample->last_ns && cpu >= sample->last_cpu)
+        lkl_pf_rec(PF_ID_THR_CPU, tid, sample->last_ns, now,
+                   role, cpu - sample->last_cpu, cpu);
+    sample->last_tsc = tsc;
+    sample->last_ns = now;
+    sample->last_cpu = cpu;
+    sample->window = w;
+    sample->td = td;
 }
 
 int
@@ -983,6 +1053,70 @@ pf_collect(struct pf_bank *bank)
 }
 
 static void
+pf_cpu_capture(struct pf_bank *bank, int ending)
+{
+    unsigned n;
+    const uint64_t before = lkl_pf_now_ns();
+
+    if (!ending)
+        lkl_host_memset(bank->cpu_start, 0, sizeof(bank->cpu_start));
+    n = lkl_proc_snapshot_tasks(cpu_snapshot, PF_TASKS);
+    const uint64_t after = lkl_pf_now_ns();
+    const uint64_t midpoint = before + (after - before) / 2;
+    if (ending) {
+        bank->cpu_end_ns = midpoint;
+        bank->cpu_end_total = n;
+    } else {
+        bank->cpu_start_ns = midpoint;
+        bank->cpu_start_total = n;
+    }
+    if (n > PF_TASKS)
+        n = PF_TASKS;
+    if (ending)
+        bank->cpu_end_count = 0;
+    for (unsigned i = 0; i < n; ++i) {
+        const struct lkl_snap_task *task = &cpu_snapshot[i];
+        if (!task->bsd_tid)
+            continue;
+        const uint64_t ns = task->utime_ns + task->stime_ns;
+        if (ending) {
+            bank->cpu_end[bank->cpu_end_count++] =
+                (struct pf_cpu_stamp){ .ns = ns, .tid = task->bsd_tid };
+        } else {
+            unsigned slot = (task->bsd_tid * 2654435761u) & (2 * PF_TASKS - 1);
+            while (bank->cpu_start[slot].tid &&
+                   bank->cpu_start[slot].tid != task->bsd_tid)
+                slot = (slot + 1) & (2 * PF_TASKS - 1);
+            bank->cpu_start[slot] =
+                (struct pf_cpu_stamp){ .ns = ns, .tid = task->bsd_tid };
+        }
+    }
+}
+
+static void
+pf_cpu_closed(struct pf_bank *bank)
+{
+    lkl_pf_closed_rec(PF_ID_THR_CPU_COVERAGE, 0, bank->cpu_start_ns,
+                      bank->cpu_end_ns, bank->cpu_start_total, bank->cpu_end_total,
+                      ((uint64_t)(bank->cpu_start_total > PF_TASKS ?
+                                  bank->cpu_start_total - PF_TASKS : 0) << 32) |
+                      (bank->cpu_end_total > PF_TASKS ?
+                       bank->cpu_end_total - PF_TASKS : 0));
+    for (unsigned i = 0; i < bank->cpu_end_count; ++i) {
+        const struct pf_cpu_stamp *end = &bank->cpu_end[i];
+        unsigned slot = (end->tid * 2654435761u) & (2 * PF_TASKS - 1);
+        while (bank->cpu_start[slot].tid &&
+               bank->cpu_start[slot].tid != end->tid)
+            slot = (slot + 1) & (2 * PF_TASKS - 1);
+        const struct pf_cpu_stamp *start = &bank->cpu_start[slot];
+        const uint64_t delta = start->tid && end->ns >= start->ns ?
+            end->ns - start->ns : UINT64_MAX;
+        lkl_pf_closed_rec(PF_ID_THR_CPU, end->tid, bank->cpu_start_ns,
+                          bank->cpu_end_ns, LKL_PF_ROLE_GUEST_ENDPOINT, delta, end->ns);
+    }
+}
+
+static void
 pf_dump(struct pf_bank *bank, struct pf_output *out)
 {
     unsigned path_len[PF_PATHS], path_parts[PF_PATHS];
@@ -1001,6 +1135,7 @@ pf_dump(struct pf_bank *bank, struct pf_output *out)
     dump.path_safe = __atomic_load_n(&bank->paths.finished, __ATOMIC_ACQUIRE) == bank->path_total;
     if (__atomic_load_n(&pf.stop, __ATOMIC_ACQUIRE))
         return;
+    pf_cpu_closed(bank);
     lkl_pf_cpu_closed(bank->w, bank->row, bank->prefix, &pf.stop);
     for (unsigned i = 0; i < dump.n; ++i)
         dump.order[0][nrows++] = PF_RECORDS + i;
@@ -1183,6 +1318,7 @@ pf_coordinator(void *unused)
     now = pf_tsc();
     w = now / PF_PERIOD_TSC + (now % PF_PERIOD_TSC >= PF_WINDOW_TSC);
     while (pf_running()) {
+        lkl_pf_thread_cpu_tick(LKL_PF_NATIVE_COORDINATOR);
         struct pf_bank *bank;
         uint64_t actual = pf_tsc() / PF_PERIOD_TSC, start, end;
 
@@ -1207,11 +1343,14 @@ pf_coordinator(void *unused)
         pf_open(bank, w);
         if (!pf_wait_until(start) || !pf_running())
             return;
+        lkl_pf_thread_cpu_tick(LKL_PF_NATIVE_COORDINATOR);
         now = pf_tsc();
+        pf_cpu_capture(bank, 0);
         if (now < end)
             lkl_pf_mem_window(lkl_pf_btid());
         if (!pf_wait_until(end) || !pf_running())
             return;
+        pf_cpu_capture(bank, 1);
         pf_close(bank);
         ++w;
     }
@@ -1227,6 +1366,7 @@ pf_printer(void *unused)
     if (!ps5_pf_priority("printer", 767))
         return;
     while (!__atomic_load_n(&pf.stop, __ATOMIC_ACQUIRE)) {
+        lkl_pf_thread_cpu_tick(LKL_PF_NATIVE_PRINTER);
         unsigned wake = __atomic_load_n(&pf.wake, __ATOMIC_ACQUIRE);
         struct pf_bank *next = NULL;
 

@@ -352,6 +352,10 @@ _Static_assert(sizeof(struct vgpu_hdr) == 24 && sizeof(struct vgpu_ctx_create) =
  * SCANOUT_RELEASE frees it as for a 3D image.  Offered with GET_PARAM(VT_PARAM_SCANOUT) = 2 (3D + dumb); value 1 = 3D only. */
 #define VT_CMD_SCANOUT_DUMB_BEGIN 0x10Eu
 #define VT_CMD_SCANOUT_DUMB_RUNS  0x10Fu
+/* Venus host-allocated SHM blobs export on the owning context socket, not
+ * the VirGL anchor: [server id, full width/height, stride, offset, format,
+ * crop x/y/w/h] -> [errno, N, handle lo/hi, 23 descriptor words]. */
+#define VT_CMD_SCANOUT_BLOB_EXPORT 0x111u
 /* Matched VirGL peers: GET_PARAM(0x10A5) must return [1, 1].
  * RESOURCE_RETIRE [kind, id, nonce_lo, nonce_hi] returns
  * [proof, kind, id, nonce_lo, nonce_hi]. PENDING is not an acknowledgment. */
@@ -518,6 +522,7 @@ int  vt_virgl_xfer(struct gpu_dev *g, struct vt_conn *c, const struct vgpu_xfer_
 int  vt_probe_runs(struct gpu_dev *g, struct vt_conn *c, int *supported);   /* GET_PARAM(GUEST_RAM_RUNS): *supported = 1 only when the server says valid=1 value=1 */
 int  vt_probe_scanout(struct gpu_dev *g, struct vt_conn *c, int *supported);    /* *supported = the GET_PARAM value (0 none, 1 = 3D, 2 = 3D + dumb) */                     /* GET_PARAM(VT_PARAM_SCANOUT) */
 int  vt_scanout_export(struct gpu_dev *g, struct vt_conn *c, u32 id, u32 *desc, u32 *ndesc, u32 *status);   /* *desc = VT_SCANOUT_DESC_MAX words, *ndesc = N; *status = the server's errno */
+int  vt_scanout_blob_export(struct gpu_dev *g, struct vt_conn *c, const u32 req[10], u32 *desc, u32 *ndesc, u32 *status);
 int  vt_scanout_dumb(struct gpu_dev *g, struct vt_conn *c, u32 id, u32 w, u32 h, u32 stride, u32 fmt, const struct vgpu_mem_entry *ents, u32 n, u64 ram_base, u32 *desc, u32 *ndesc, u32 *status);
 int  vt_scanout_release(struct gpu_dev *g, struct vt_conn *c, u64 handle, u32 *status);
 int  vt_virgl_backing_runs(struct gpu_dev *g, struct vt_conn *c, u32 id, const struct vgpu_mem_entry *ents, u32 n, u64 ram_base, u32 *status);
@@ -841,6 +846,7 @@ struct gpu_pres_ops {
     int  (*img_import)(struct gpu_scanout *sc, u64 handle, const u32 *desc, u32 n, u32 w, u32 h);   /* register the exported image (desc = the server's opaque words); 0 or a FreeBSD errno */
     int  (*img_ready)(struct gpu_scanout *sc, u64 handle, u32 seq, const struct vgpu_rect *damage); /* the image holds the final frame `seq`: show it; the presenter answers gpu_sc_img_done(handle, seq) when the flip completed */
     void (*img_release)(struct gpu_scanout *sc, u64 handle);                  /* forget the image (the core has released it at the server) */
+    int img_only; /* this presenter has no SHM scanout buffers or upload route */
 };
 
 struct gpu_scanout {
@@ -851,13 +857,10 @@ struct gpu_scanout {
     u32 bound;                      /* resource id bound by SET_SCANOUT, 0 = none */
     struct vgpu_rect r;             /* its rect inside the resource */
     u32 w, h;                       /* the buffers' size (== r.w, r.h while bound) */
-    u32 last_src;                   /* the resource the newest frame was copied from (a change forces a full copy) */
-    int src_blob;                   /* the bound resource is a host-3D blob (SET_SCANOUT_BLOB), read through blob_map, not a guest backing */
-    u8 *blob_map;                   /* kernel mapping (shm_map) of the blob's shared-memory object */
-    void *blob_fp;                  /* fget() reference behind blob_map */
-    u64 blob_size;
-    u32 src_w, src_h;               /* the framebuffer's size (the blob's width x height) */
-    u32 blob_stride, blob_off;      /* plane 0 of the framebuffer: bytes per row, byte offset of its first row */
+    u32 last_src;                   /* the newest frame's source (a change forces full damage) */
+    int src_blob;                   /* bound Venus blob: exported SHM image only; never CPU-mapped */
+    u32 src_w, src_h;               /* framebuffer dimensions */
+    u32 blob_stride, blob_off, blob_fmt; /* validated plane 0 layout */
     u8 *virgl_tmp;                  /* reusable damaged-rectangle readback buffer */
     u32 virgl_tmp_bytes;
     int zc;                         /* the bound resource is presented as the server's image (zero-copy route) */
@@ -871,7 +874,10 @@ struct gpu_scanout {
     int img_cur;                    /* index into zc_ent of the bound resource's image, -1 none */
     /* The export cache (docs/PS5_ZERO_COPY_PRESENT.md): up to gpu_zc_cache_max exported + imported scanout images stay alive across SET_SCANOUT rebinds (a guest page-flips between 2-3 framebuffers:
      * one export + one compositor import per flip was ~22 per second), released on the resource's UNREF / DETACH, an anchor loss, a presenter that failed the image, and LRU eviction. */
-    struct gpu_zc_ent { u32 res, w, h, n, stamp; int used, imported; u64 handle; u32 desc[VT_SCANOUT_DESC_MAX]; } zc_ent[GPU_ZC_CACHE];
+    struct gpu_zc_ent { u32 res, w, h, n, stamp; int used, imported; u64 handle; u32 desc[VT_SCANOUT_DESC_MAX];
+        u32 ctx_slot, ctx_gen, blob_stride, blob_off, blob_fmt, src_w, src_h;
+        struct vgpu_rect crop;
+    } zc_ent[GPU_ZC_CACHE];
     u32 zc_clock;
     const struct gpu_pres_ops *pres;
     void *pres_ctx;
@@ -971,7 +977,7 @@ struct gpu_dev {
     struct gpu_job *anchor_head, *anchor_tail;  /* jobs waiting for the in-flight fixed anchor wire slot */
     u64 retire_due, retire_nonce;
     struct gpu_retire_lane anchor_retire;
-    u64 scanout_releases[GPU_ZC_CACHE];        /* image releases generated by events while the anchor wire is busy */
+    struct { u64 handle; u32 slot, gen; } scanout_releases[GPU_ZC_CACHE]; /* queued until owning wire is idle */
     u32 nscanout_releases;
     struct gpu_evt *evq;
     u32 evq_head, evq_tail, evq_cap;    /* indices count up; entries = tail - head */
@@ -1070,6 +1076,8 @@ int bk_write(struct bk_cur *c, u64 off, const u8 *src, u64 len);
 int sc_backing_copy(const struct gpu_res *r, u64 off, void *data, u32 bytes, int write_guest);
 int gpu_virgl_scanout_export_dumb(struct gpu_dev *g, struct gpu_res *r, u32 *desc, u32 *n);   /* zero-copy: the 2D resource's backing pages exported as an image (SCANOUT_DUMB_BEGIN/RUNS) */
 int gpu_virgl_scanout_export(struct gpu_dev *g, struct gpu_res *r, u32 *desc, u32 *n);          /* zero-copy: SCANOUT_EXPORT of the resource on the anchor (0 or a FreeBSD errno) */
+int gpu_virgl_scanout_export_blob(struct gpu_dev *g, struct gpu_res *r, const struct gpu_scanout *sc, u32 *desc, u32 *n);
+void gpu_virgl_scanout_release_blob(struct gpu_dev *g, u32 slot, u32 gen, u64 handle);
 void gpu_virgl_scanout_release(struct gpu_dev *g, u64 handle);                                  /* zero-copy: SCANOUT_RELEASE (a lost anchor needs none) */
 int gpu_virgl_readback_check(struct gpu_dev *g, const struct gpu_res *r);                        /* anchor generation + readable format */
 int gpu_virgl_readback_connect(struct gpu_dev *g, struct vt_conn *c);                            /* connect + handshake + capset check + CONTEXT_INIT */

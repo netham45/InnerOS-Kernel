@@ -1061,6 +1061,33 @@ vt_scanout_export(struct gpu_dev *g, struct vt_conn *c, u32 id, u32 *desc, u32 *
 }
 
 int
+vt_scanout_blob_export(struct gpu_dev *g, struct vt_conn *c, const u32 req[10],
+                       u32 *desc, u32 *ndesc, u32 *status)
+{
+    u32 words = 0, r[2 + VT_SCANOUT_DESC_MAX];
+    int e = vt_send_cmd(g, c, VT_CMD_SCANOUT_BLOB_EXPORT, req, 10);
+
+    *status = 0;
+    *ndesc = 0;
+    if (e == 0)
+        e = vt_reply(g, c, VT_CMD_SCANOUT_BLOB_EXPORT, 2 + VT_SCANOUT_DESC_MAX, &words);
+    if (e == 0 && words < 1)
+        e = GB_EPROTO;
+    if (e == 0)
+        e = vt_recv(g, c, r, words * 4u);
+    if (e != 0)
+        return e;
+    *status = r[0];
+    if (*status != 0)
+        return words == 2 && r[1] == 0 ? 0 : GB_EPROTO;
+    if (words != 27 || r[1] != 25 || (r[2] == 0 && r[3] == 0))
+        return GB_EPROTO;
+    *ndesc = r[1];
+    dev_memcpy(desc, r + 2, r[1] * 4u);
+    return 0;
+}
+
+int
 vt_scanout_dumb(struct gpu_dev *g, struct vt_conn *c, u32 id, u32 w, u32 h, u32 stride, u32 fmt, const struct vgpu_mem_entry *ents, u32 n, u64 ram_base, u32 *desc, u32 *ndesc, u32 *status)
 {
     u32 req[6] = { w, h, stride, fmt, n, id }, words = 0, r[3], start = 0, handle[2];

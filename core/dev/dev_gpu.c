@@ -3921,6 +3921,7 @@ gpu_bell_main(void *arg)
     void *td = dev_curthread();
 
     for (;;) {
+        GPU_PF_DO(lkl_pf_thread_cpu_tick(LKL_PF_NATIVE_GPU_BELL));
         int n = DK(kq_op)(td, LKL_KQ_WAIT, g->kq, -1, NULL, ev, 16, -1), i;
         u64 bell_tsc = 0;
 
@@ -4091,6 +4092,7 @@ gpu_worker(void *arg)
 
     __atomic_store_n(&g->worker_td, dev_curthread(), __ATOMIC_RELEASE);
     for (;;) {
+        GPU_PF_DO(lkl_pf_thread_cpu_tick(LKL_PF_NATIVE_GPU_WORKER));
         u32 seen = __atomic_load_n(&g->kick, __ATOMIC_SEQ_CST);
         struct gpu_evt ev;
         struct gpu_job *j;
@@ -4116,9 +4118,28 @@ gpu_worker(void *arg)
         if (!lkl_host_is_dead()) {
             gpu_trace_window(g);
             vs_deadline_scan(g);
-            if (g->nscanout_releases != 0 && !vt_fixed_active(&g->virgl_anchor))
-                GPU_PF_WORK(GPF_WORK_RELEASE, 0,
-                    gpu_virgl_scanout_release(g, g->scanout_releases[--g->nscanout_releases]));
+            /* A busy owner's wire must not block releases for other owners.
+             * Tickets are independent, so ready entries may be swapped out
+             * without changing the present/write ordering on any wire. */
+            for (u32 at = g->nscanout_releases; at != 0;) {
+                --at;
+                const u32 slot = g->scanout_releases[at].slot;
+                if (slot < GPU_CTX_TABLE ?
+                    vt_fixed_active(&g->ctx[slot].c) :
+                    vt_fixed_active(&g->virgl_anchor))
+                    continue;
+                const u64 handle = g->scanout_releases[at].handle;
+                const u32 gen = g->scanout_releases[at].gen;
+                g->scanout_releases[at] =
+                    g->scanout_releases[--g->nscanout_releases];
+                if (slot < GPU_CTX_TABLE)
+                    GPU_PF_WORK(GPF_WORK_RELEASE, 0,
+                        gpu_virgl_scanout_release_blob(g, slot, gen, handle));
+                else
+                    GPU_PF_WORK(GPF_WORK_RELEASE, 0,
+                        gpu_virgl_scanout_release(g, handle));
+                break;
+            }
 #if LKL_PF
             if (__atomic_load_n(&g->sc.rb_state, __ATOMIC_ACQUIRE) == 2)
                 GPU_PF_BUSY(GPW_RB, GPF_WORK_RB, g->sc.pf_rb_frame, sc_readback_done(g));
