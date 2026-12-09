@@ -1702,12 +1702,13 @@ do_transfer(struct gpu_dev *g, struct gpu_job *j)
  * gets a fresh window even if an earlier guest issued bad modesets. */
 static void
 sc_log_set_reject(struct gpu_dev *g, const struct vgpu_set_scanout *c,
-                  const struct gpu_res *r, const char *check, int detail)
+                  const struct gpu_res *r, const char *check, u32 response,
+                  int detail)
 {
     if (g->sc.reject_log_count++ >= 32u)
         return;
-    lkl_printf("ps5: gpu SET_SCANOUT rejected check=%s detail=%d scanout=%u resource=%u resource_size=%ux%u format=%u rect=%u,%u+%ux%u\n",
-               check, detail, c->scanout_id, c->resource_id,
+    lkl_printf("ps5: gpu SET_SCANOUT rejected check=%s response=0x%x detail=%d scanout=%u resource=%u resource_size=%ux%u format=%u rect=%u,%u+%ux%u\n",
+               check, response, detail, c->scanout_id, c->resource_id,
                r != NULL ? r->w : 0, r != NULL ? r->h : 0,
                r != NULL ? r->fmt : 0, c->r.x, c->r.y, c->r.w, c->r.h);
 }
@@ -1725,14 +1726,14 @@ do_set_scanout(struct gpu_dev *g, struct gpu_job *j)
     if (got < sizeof(c)) {
         dev_memset(&c, 0, sizeof(c));
         (void)jr(j, 0, &c, got);
-        sc_log_set_reject(g, &c, NULL, "short-request", (int)got);
+        sc_log_set_reject(g, &c, NULL, "short-request", VGPU_RESP_ERR_INVALID_PARAMETER, (int)got);
         gpu_trace_sc_bind(g, GPU_SC_KIND_REJECTED, j->hdr.ctx_id, 0, 0, 0, GPU_SC_BIND_RECT);
         GST_ADD(g, malformed, 1);
         reply(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
         return;
     }
     if (c.scanout_id != 0 || sc->cfg_w == 0) {
-        sc_log_set_reject(g, &c, gpu_res_find(g, c.resource_id), "scanout-id", 0);
+        sc_log_set_reject(g, &c, gpu_res_find(g, c.resource_id), "scanout-id", VGPU_RESP_ERR_INVALID_SCANOUT_ID, 0);
         gpu_trace_sc_bind(g, GPU_SC_KIND_REJECTED, c.resource_id, 0, c.r.w, c.r.h, GPU_SC_BIND_SCANOUT);
         reply(g, j, VGPU_RESP_ERR_INVALID_SCANOUT_ID);
         return;
@@ -1766,13 +1767,14 @@ do_set_scanout(struct gpu_dev *g, struct gpu_job *j)
                             g->virgl_anchor.fd < 0 ? "missing-renderer-anchor" :
                             "stale-renderer-generation";
 
-        sc_log_set_reject(g, &c, bad, check, 0);
+        sc_log_set_reject(g, &c, bad, check, VGPU_RESP_ERR_INVALID_RESOURCE_ID, 0);
         gpu_trace_sc_bind(g, GPU_SC_KIND_REJECTED, c.resource_id, 0, c.r.w, c.r.h, GPU_SC_BIND_RESOURCE);
         reply(g, j, VGPU_RESP_ERR_INVALID_RESOURCE_ID);
         return;
     }
     if (!rect_inside(&c.r, r->w, r->h)) {
-        sc_log_set_reject(g, &c, r, rect_empty(&c.r) ? "empty-rectangle" : "rect-outside-resource", 0);
+        sc_log_set_reject(g, &c, r, rect_empty(&c.r) ? "empty-rectangle" : "rect-outside-resource",
+                          VGPU_RESP_ERR_INVALID_PARAMETER, 0);
         gpu_trace_sc_bind(g, r->kind == GRK_3D ? GPU_SC_KIND_3D : GPU_SC_KIND_2D,
                           r->id, r->fmt, c.r.w, c.r.h, GPU_SC_BIND_RECT);
         reply(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
@@ -1780,7 +1782,7 @@ do_set_scanout(struct gpu_dev *g, struct gpu_job *j)
     }
     if (sc->pres != NULL && sc->pres->img_only &&
         !__atomic_load_n(&gpu_zc_present, __ATOMIC_RELAXED)) {
-        sc_log_set_reject(g, &c, r, "zero-copy-disabled", 0);
+        sc_log_set_reject(g, &c, r, "zero-copy-disabled", VGPU_RESP_ERR_UNSPEC, 0);
         lkl_printf("ps5: gpu scanout res=%u refused: zero-copy presenter disabled (never copied)\n", r->id);
         GPU_IO_ERR(g);
         reply(g, j, VGPU_RESP_ERR_UNSPEC);
@@ -1793,7 +1795,7 @@ do_set_scanout(struct gpu_dev *g, struct gpu_job *j)
     sc_unbind(g);
     e = sc_prepare_size(g, c.r.w, c.r.h);
     if (e != 0) {
-        sc_log_set_reject(g, &c, r, "presenter-resize", e);
+        sc_log_set_reject(g, &c, r, "presenter-resize", VGPU_RESP_ERR_OUT_OF_MEMORY, e);
         gpu_trace_sc_bind(g, r->kind == GRK_3D ? GPU_SC_KIND_3D : GPU_SC_KIND_2D,
                           r->id, r->fmt, c.r.w, c.r.h, GPU_SC_BIND_MEMORY);
         reply(g, j, VGPU_RESP_ERR_OUT_OF_MEMORY);
@@ -1807,7 +1809,7 @@ do_set_scanout(struct gpu_dev *g, struct gpu_job *j)
     if (__atomic_load_n(&gpu_zc_present, __ATOMIC_RELAXED)) {
         e = sc_zc_bind(g, r);
         if (e != 0) {
-            sc_log_set_reject(g, &c, r, "image-export-or-import", e);
+            sc_log_set_reject(g, &c, r, "image-export-or-import", VGPU_RESP_ERR_UNSPEC, e);
             gpu_trace_sc_bind(g, r->kind == GRK_3D ? GPU_SC_KIND_3D : GPU_SC_KIND_2D,
                               r->id, r->fmt, c.r.w, c.r.h, GPU_SC_BIND_RESOURCE);
             sc_unbind(g);
@@ -2150,7 +2152,7 @@ sc_handle(struct gpu_dev *g, struct gpu_job *j)
             dev_memset(&c, 0, sizeof(c));
             got = jr(j, 0, &c, sizeof(c));
             sc_log_set_reject(g, &c, gpu_res_find(g, c.resource_id),
-                              "no-scanout", (int)got);
+                              "no-scanout", VGPU_RESP_ERR_UNSPEC, (int)got);
         }
         reply(g, j, VGPU_RESP_ERR_UNSPEC);
         return 1;
