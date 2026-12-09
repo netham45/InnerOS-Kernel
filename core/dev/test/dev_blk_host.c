@@ -289,6 +289,7 @@ static _Atomic int g_read_delay_all_us;                 /* continuous short-read
 static _Atomic int g_write_gate_strict, g_write_gate_entered;
 static _Atomic long g_write_gate_off, g_read_gate_off;     /* hold a host call at this offset; -2 holds all, -1 disables */
 static _Atomic int g_read_gate_min_bytes;                /* optional: block only bulk host reads */
+static _Atomic long g_burst_observe_off, g_burst_reads_at_write;
 static _Atomic int g_log_events;
 static pthread_mutex_t g_inj_m = PTHREAD_MUTEX_INITIALIZER;
 
@@ -329,6 +330,8 @@ static int mock_io(void *td, int fd, struct mock_uio *u, off_t off, int is_write
     } else {
         atomic_fetch_add(&g_read_calls, 1);
     }
+    if (is_write && off == atomic_load(&g_burst_observe_off))
+        atomic_store(&g_burst_reads_at_write, atomic_load(&g_read_calls));
     if (f == NULL) return 9;                               /* EBADF */
     if (u->uio_segflg != 1) atomic_fetch_add(&g_segflg_bad, 1);
     if (err) return err;
@@ -622,6 +625,8 @@ static void reset_mocks(void)
     atomic_store(&g_read_delay_all_us, 0);
     atomic_store(&g_write_gate_off, -1);
     atomic_store(&g_read_gate_off, -1);
+    atomic_store(&g_burst_observe_off, -1);
+    atomic_store(&g_burst_reads_at_write, -1);
     atomic_store(&g_event_seq, 0); atomic_store(&g_ev_n_write, 0); atomic_store(&g_ev_n_fsync, 0); atomic_store(&g_trigger_count, 0);
     g_fget_err = g_finstall_err = 0; g_fail_thread_create = 0;
     memset(g_kproc_table, 0, sizeof(g_kproc_table));
@@ -2879,7 +2884,7 @@ static void t_wide_stripes_preserve_short_read(void)
         .fd = 4, .flags = LKL_BOOT_F_DISK_STRIPED,
         .size = 8u << 20, .stripe_sets = sets, .stripe_set_count = 4,
     };
-    struct blkreq writes[3], read;
+    struct blkreq writes[3], read, guard, next, burst_reads[64];
     char path[] = "/tmp/lkl-stripe-priority-XXXXXX";
     uint32_t lengths[3] = { 2u << 20, 2u << 20, 1u << 20 }, small = 4096;
     uint8_t *payload, *returned;
@@ -2930,7 +2935,46 @@ static void t_wide_stripes_preserve_short_read(void)
     CHECK_EQ(returned[0], 0);
     CHECK(*writes[0].status == 0xaa || *writes[1].status == 0xaa ||
           *writes[2].status == 0xaa);
-    CHECK(drv_wait_used(&d, 0, 4, 5000));
+    /* A same-part guard parks an eligible write while short reads build up
+     * the original eight-read burst; release it while fanouts still run. */
+    atomic_store(&g_write_gate_entered, 0);
+    atomic_store(&g_write_gate_strict, 1);
+    atomic_store(&g_write_gate_off, 131072 + 8192);
+    data = payload;
+    guard = blk_submit(&d, 1, ((7u << 20) + 8192) / 512, 1, &data, &small, 0);
+    drv_notify(&d, 0);
+    until = now_ms() + 1500;
+    while (atomic_load(&g_write_gate_entered) == 0 && now_ms() < until)
+        usleep(1000);
+    CHECK_EQ(g_write_gate_entered, 1);
+    long before_reads = atomic_load(&g_read_calls);
+    atomic_store(&g_burst_observe_off, 131072 + 16384);
+    data = payload;
+    next = blk_submit(&d, 1, ((7u << 20) + 16384) / 512, 1, &data, &small, 0);
+    atomic_store(&g_read_delay_all_us, 5000);
+    for (int i = 0; i < 64; ++i) {
+        data = arena_alloc(small);
+        burst_reads[i] = blk_submit(&d, 0, ((7u << 20) + 65536) / 512,
+                                    1, &data, &small, 1);
+    }
+    drv_notify(&d, 0);
+    until = now_ms() + 1500;
+    while (atomic_load(&g_read_calls) < before_reads + 8 && now_ms() < until)
+        usleep(1000);
+    CHECK(atomic_load(&g_read_calls) >= before_reads + 8);
+    atomic_store(&g_write_gate_off, -1);
+    atomic_store(&g_write_gate_strict, 0);
+    until = now_ms() + 1500;
+    while (atomic_load(&g_burst_reads_at_write) < 0 && now_ms() < until)
+        usleep(1000);
+    CHECK(atomic_load(&g_burst_reads_at_write) >= before_reads + 8);
+    CHECK(atomic_load(&g_burst_reads_at_write) < before_reads + 64);
+    CHECK(drv_wait_used(&d, 0, 70, 5000));
+    CHECK_EQ(*guard.status, 0);
+    CHECK_EQ(*next.status, 0);
+    for (int i = 0; i < 64; ++i)
+        CHECK_EQ(*burst_reads[i].status, 0);
+    atomic_store(&g_read_delay_all_us, 0);
     for (int i = 0; i < 3; ++i)
         CHECK_EQ(*writes[i].status, 0);
     atomic_store(&g_write_delay_all_us, 0);
