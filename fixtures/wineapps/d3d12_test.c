@@ -57,6 +57,71 @@ static D3D12_RESOURCE_BARRIER transition(ID3D12Resource *r, D3D12_RESOURCE_STATE
     return b;
 }
 
+static void print_caps(ID3D12Device *dev)
+{
+    static const D3D_FEATURE_LEVEL levels[] = {
+        D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_12_1, (D3D_FEATURE_LEVEL)0xc200
+    };
+    static const char *names[] = {"11_0", "11_1", "12_0", "12_1", "12_2"};
+    D3D12_FEATURE_DATA_FEATURE_LEVELS fl;
+    D3D12_FEATURE_DATA_SHADER_MODEL sm;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS opt;
+    HRESULT hr;
+    unsigned i, j;
+    /* No public vkd3d-proton version query is available through D3D12. */
+    printf("D3D12 vkd3d-proton version: unavailable (no public query)\n");
+    for (i = 0; i < sizeof(levels) / sizeof(levels[0]); i++) {
+        ID3D12Device *probe = NULL;
+        hr = D3D12CreateDevice(NULL, levels[i], &IID_ID3D12Device, (void **)&probe);
+        printf("D3D12CreateDevice feature_level=%s hr=0x%08lx\n", names[i], (unsigned long)hr);
+        if (probe) ID3D12Device_Release(probe);
+    }
+    if (!dev) {
+        puts("D3D12 caps unavailable: D3D12CreateDevice(11_0) failed");
+        fflush(stdout);
+        return;
+    }
+    fl.NumFeatureLevels = sizeof(levels) / sizeof(levels[0]);
+    fl.pFeatureLevelsRequested = levels;
+    hr = ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_FEATURE_LEVELS, &fl, sizeof(fl));
+    printf("D3D12 max_feature_level=0x%04x hr=0x%08lx\n",
+           SUCCEEDED(hr) ? fl.MaxSupportedFeatureLevel : 0, (unsigned long)hr);
+    for (i = 0x68; i >= 0x50; i--) {
+        sm.HighestShaderModel = (D3D_SHADER_MODEL)i;
+        hr = ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm));
+        if (SUCCEEDED(hr)) break;
+    }
+    printf("D3D12 highest_shader_model=0x%02x hr=0x%08lx\n",
+           SUCCEEDED(hr) ? sm.HighestShaderModel : 0, (unsigned long)hr);
+    memset(&opt, 0, sizeof(opt));
+    hr = ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_D3D12_OPTIONS, &opt, sizeof(opt));
+    printf("D3D12 tiled_resources_tier=%u resource_binding_tier=%u options_hr=0x%08lx\n",
+           SUCCEEDED(hr) ? opt.TiledResourcesTier : 0,
+           SUCCEEDED(hr) ? opt.ResourceBindingTier : 0, (unsigned long)hr);
+    for (i = 0; i <= 5; i++) {
+        /* This MinGW SDK defines OPTIONS structures through OPTIONS5. Print all
+         * fields as numbered 32-bit words to retain the remaining caps. */
+        static const D3D12_FEATURE feature[] = {
+            D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_D3D12_OPTIONS1,
+            D3D12_FEATURE_D3D12_OPTIONS2, D3D12_FEATURE_D3D12_OPTIONS3,
+            D3D12_FEATURE_D3D12_OPTIONS4, D3D12_FEATURE_D3D12_OPTIONS5
+        };
+        static const unsigned sizes[] = {
+            sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS), sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS1),
+            sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS2), sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS3),
+            sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS4), sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS5)
+        };
+        UINT words[sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS) / sizeof(UINT)] = {0};
+        hr = ID3D12Device_CheckFeatureSupport(dev, feature[i], words, sizes[i]);
+        printf("D3D12_OPTIONS%u hr=0x%08lx", i, (unsigned long)hr);
+        if (SUCCEEDED(hr))
+            for (j = 0; j < sizes[i] / sizeof(UINT); j++) printf(" field%u=0x%08x", j, words[j]);
+        putchar('\n');
+    }
+    fflush(stdout);
+}
+
 int main(void)
 {
     ID3D12Device *dev = NULL;
@@ -96,7 +161,11 @@ int main(void)
         printf("D3D12 adapter: %ls vendor=0x%04x device=0x%04x flags=0x%x\n", adesc.Description, adesc.VendorId, adesc.DeviceId, (unsigned)adesc.Flags);
     } else
         puts("D3D12 adapter: (DXGI enumeration failed)");
-    CHECK(D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void **)&dev), "D3D12CreateDevice");
+    {
+        HRESULT create_hr = D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void **)&dev);
+        print_caps(dev);
+        if (FAILED(create_hr)) DIE("D3D12CreateDevice hr=0x%08lx", (unsigned long)create_hr);
+    }
     if (ad) { dluid = ID3D12Device_GetAdapterLuid(dev); luid_match = dluid.LowPart == adesc.AdapterLuid.LowPart && dluid.HighPart == adesc.AdapterLuid.HighPart; }
     printf("D3D12 device created, device luid matches DXGI adapter 0: %d\n", luid_match);
     fflush(stdout);

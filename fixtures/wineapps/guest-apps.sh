@@ -1,7 +1,6 @@
 #!/bin/bash
 # fixtures/wineapps/guest-apps.sh TARGET... - Windows-app stress targets under STOCK Wine 11 (WoW64 tarball /tmp/wine-wow64.tgz, stock Ubuntu packages), run INSIDE the
-# guest (native Linux control VM and the LKL guest use the identical script).  Targets: d3d9 d3d11 (wined3d on llvmpipe, x64 and x86 builds), dxvk11 (D3D11 through
-# DXVK on lavapipe), 7zip (7-Zip x86 installer + CLI + file manager), npp (Notepad++ x86 installer + app).  Env: OUT (default /tmp/apps-out), SKIP_APT=1.
+# guest (native Linux control VM and the LKL guest use the identical script). Targets: d3d9 d3d11 d3d12 dxvk11 7zip npp. Env: OUT (default /tmp/apps-out), SKIP_APT=1.
 # Each target prints "APPS_RESULT <target> PASS|FAIL|SKIP detail" lines; exit 0 when no FAIL.
 set -u
 OUT=${OUT:-/tmp/apps-out}; mkdir -p "$OUT"; exec > >(tee -a "$OUT/apps.log") 2>&1
@@ -57,6 +56,16 @@ for t in $TARGETS; do
         [ -f $n-$a.exe ] || { res "$t-$a" FAIL "build failed"; continue; }
         if run_exe $n-$a.exe $t-$a && grep -q "_RESULT PASS" "$OUT/$t-$a.out"; then res "$t-$a" PASS "$(grep -E 'adapter' "$OUT/$t-$a.out" | head -1)"; else res "$t-$a" FAIL "$(tail -2 "$OUT/$t-$a.out" | tr '\n' ' ' | cut -c1-200)"; fi
       done ;;
+    d3d12)
+      vulkaninfo --json > "$OUT/vulkaninfo.json" 2> "$OUT/vulkaninfo-json.err"; echo "vulkaninfo --json rc=$?"
+      n=d3d12_test
+      x86_64-w64-mingw32-gcc -O2 "$n.c" -o "$n-x64.exe" -ld3d12 -ldxgi -ldxguid > "$OUT/d3d12-build.out" 2>&1
+      if [ ! -f "$n-x64.exe" ]; then res d3d12 FAIL "build failed: $(tail -3 "$OUT/d3d12-build.out" | tr '\n' ' ' | cut -c1-200)"; continue; fi
+      if run_exe "$n-x64.exe" d3d12-x64 && grep -q "D3D12_RESULT PASS" "$OUT/d3d12-x64.out"; then
+        res d3d12 PASS "$(grep -E 'D3D12 adapter:' "$OUT/d3d12-x64.out" | head -1)"
+      else
+        res d3d12 FAIL "$(tail -2 "$OUT/d3d12-x64.out" | tr '\n' ' ' | cut -c1-200)"
+      fi ;;
     dxvk11)
       dir=/opt/dxvk-2.5.3/x64; dir32=/opt/dxvk-2.5.3/x32
       if [ ! -f "$dir/d3d11.dll" ]; then res dxvk11 SKIP "dxvk 2.5.3 tarball unavailable"; continue; fi
