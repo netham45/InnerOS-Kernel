@@ -33,11 +33,13 @@
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_simple_kms_helper.h>
 #include <drm/drm_vblank.h>
+#include <drm/drm_file.h>
 #include <linux/hrtimer.h>
-#include <linux/moduleparam.h>
+#include <linux/virtio_config.h>
 
 #include "virtgpu_drv.h"
 #include "virtgpu_pf.h"
+#include "virtgpu_vblank_phase.h"
 
 #if defined(LKL_PF) && LKL_PF
 #include <linux/hash.h>
@@ -55,46 +57,120 @@
 #define drm_connector_to_virtio_gpu_output(x) \
 	container_of(x, struct virtio_gpu_output, conn)
 
-/*
- * LKL software vblank (boot parameter virtio_gpu.vblank=1, default OFF).  Stock virtio-gpu has no vblank: DRM_IOCTL_WAIT_VBLANK fails, so Xorg's Present, Mesa's swap interval
- * and KWin's frame clock have nothing to wait for and every client renders flat out (glxgears 220-450 FPS with vblank_mode=1).  With the parameter the crtc has a vblank
- * source: an hrtimer at the mode's refresh period (drm_calc_timestamping_constants), started only while somebody holds a vblank reference (the DRM core disables it again
- * after its idle delay) and re-phased by every page-flip completion (virtio_gpu_flip_done: a completed flip IS a vblank, and the flip completes when the outer compositor
- * showed the frame, i.e. on the presenter's timeline).  Page-flip events keep their fence-paced delivery; a commit without a fenced flush arms its event for the next vblank.
- */
-static bool virtio_gpu_vblank;
-module_param_named(vblank, virtio_gpu_vblank, bool, 0444);
-MODULE_PARM_DESC(vblank, "software vblank paced by an hrtimer and by page-flip completions (default off)");
+/* Software vblank follows the PS5 VideoOut CLOCK_MONOTONIC grid. The private
+ * config ABI at offsets 16/24 carries its latest real flip-completion time
+ * (translated to guest monotonic by the compositor). A flip's render fence
+ * still releases KWin immediately, but its presentation timestamp is the
+ * latest actual point on that grid rather than the flush-answer time. */
 
 static enum hrtimer_restart virtio_gpu_vblank_simulate(struct hrtimer *timer)
 {
 	struct virtio_gpu_output *output = container_of(timer, struct virtio_gpu_output, vblank_timer);
+	unsigned long flags;
+	u64 first, latest, period;
+	bool deliver;
 
-	hrtimer_forward_now(timer, output->vblank_period);	/* before the vblank core reads the timestamp (see virtio_gpu_get_vblank_timestamp) */
-	drm_crtc_handle_vblank(&output->crtc);
-	return HRTIMER_RESTART;
+	spin_lock_irqsave(&output->vblank_delivery_lock, flags);
+	spin_lock(&output->vblank_phase_lock);
+	if (!READ_ONCE(output->vblank_timer_on)) {
+		spin_unlock(&output->vblank_phase_lock);
+		spin_unlock_irqrestore(&output->vblank_delivery_lock, flags);
+		return HRTIMER_NORESTART;
+	}
+	period = ktime_to_ns(output->vblank_period);
+	first = virtio_gpu_vblank_armed_phase(ktime_to_ns(hrtimer_get_expires(timer)),
+					     ktime_get_ns(), period);
+	hrtimer_forward_now(timer, output->vblank_period);
+	latest = ktime_to_ns(hrtimer_get_expires(timer)) - period;
+	/* No hardware counter: pinned drm_update_vblank_count() derives all
+	 * elapsed slots from this precise time and framedur_ns in one IRQ. */
+	deliver = first <= latest &&
+		  virtio_gpu_vblank_should_count(latest, output->vblank_counted_ns,
+						 period);
+	if (deliver) {
+		output->vblank_counted_ns = latest;
+		WRITE_ONCE(output->vblank_irq_time, ns_to_ktime(latest));
+	}
+	spin_unlock(&output->vblank_phase_lock);
+	if (deliver)
+		drm_crtc_handle_vblank(&output->crtc);
+	spin_unlock_irqrestore(&output->vblank_delivery_lock, flags);
+	return READ_ONCE(output->vblank_timer_on) ? HRTIMER_RESTART : HRTIMER_NORESTART;
 }
 
 static int virtio_gpu_enable_vblank(struct drm_crtc *crtc)
 {
 	struct virtio_gpu_output *output = drm_crtc_to_virtio_gpu_output(crtc);
 	struct drm_vblank_crtc *vblank = drm_crtc_vblank_crtc(crtc);
+	struct virtio_gpu_device *vgdev = crtc->dev->dev_private;
+	unsigned long flags;
+	u64 now_ns, period, phase;
 
 	drm_calc_timestamping_constants(crtc, &crtc->mode);
-	output->vblank_period = ns_to_ktime(vblank->framedur_ns ? vblank->framedur_ns : 16666667);
-	hrtimer_init(&output->vblank_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-	output->vblank_timer.function = virtio_gpu_vblank_simulate;
+	period = vblank->framedur_ns ? vblank->framedur_ns : 16666667;
+	now_ns = ktime_get_ns();
+	phase = virtio_gpu_vblank_last(atomic64_read(&vgdev->vblank_phase_ns), now_ns, period);
+	spin_lock_irqsave(&output->vblank_phase_lock, flags);
+	output->vblank_period = ns_to_ktime(period);
+	output->vblank_counted_ns = phase ? phase : now_ns;
+	output->vblank_irq_time = ns_to_ktime(phase ? phase : now_ns);
+	/* Initialized once in output_init: disable may race a running callback. */
 	WRITE_ONCE(output->vblank_timer_on, true);
-	hrtimer_start(&output->vblank_timer, output->vblank_period, HRTIMER_MODE_REL);
+	hrtimer_start(&output->vblank_timer, ns_to_ktime((phase ? phase : now_ns) + period), HRTIMER_MODE_ABS);
+	spin_unlock_irqrestore(&output->vblank_phase_lock, flags);
 	return 0;
 }
 
 static void virtio_gpu_disable_vblank(struct drm_crtc *crtc)
 {
 	struct virtio_gpu_output *output = drm_crtc_to_virtio_gpu_output(crtc);
+	unsigned long flags;
 
+	spin_lock_irqsave(&output->vblank_phase_lock, flags);
 	WRITE_ONCE(output->vblank_timer_on, false);
-	hrtimer_cancel(&output->vblank_timer);
+	spin_unlock_irqrestore(&output->vblank_phase_lock, flags);
+	/* DRM invokes this under event_lock, so cancellation cannot wait for
+	 * drm_crtc_handle_vblank(). If a running callback has already chosen
+	 * RESTART, its next invocation observes timer_on=false and stops
+	 * without issuing a vblank; teardown cancels synchronously. */
+	hrtimer_try_to_cancel(&output->vblank_timer);
+}
+
+void virtio_gpu_vblank_phase_update(struct virtio_gpu_device *vgdev, u64 stamp)
+{
+	u64 now_ns = ktime_get_ns();
+	int i;
+
+	atomic64_set(&vgdev->vblank_phase_ns, stamp);
+	for (i = 0; i < vgdev->num_scanouts; i++) {
+		struct virtio_gpu_output *output = &vgdev->outputs[i];
+		unsigned long flags;
+		u64 period, phase;
+
+		spin_lock_irqsave(&output->vblank_phase_lock, flags);
+		if (!READ_ONCE(output->vblank_timer_on)) {
+			spin_unlock_irqrestore(&output->vblank_phase_lock, flags);
+			continue;
+		}
+		period = ktime_to_ns(output->vblank_period);
+		phase = virtio_gpu_vblank_last(stamp, now_ns, period);
+		if (!phase) {
+			spin_unlock_irqrestore(&output->vblank_phase_lock, flags);
+			continue;
+		}
+#if defined(LKL_PF) && LKL_PF
+		{
+			u64 predicted = ktime_to_ns(hrtimer_get_expires(&output->vblank_timer));
+			s64 error = predicted > period ? (s64)(predicted - period) - (s64)phase : 0;
+
+			pf_drm_mark(LKL_PF_DRM_VBLANK_PHASE, (u64)error, stamp, phase);
+		}
+#endif
+		hrtimer_start(&output->vblank_timer,
+			      ns_to_ktime(virtio_gpu_vblank_rearm(phase,
+			      output->vblank_counted_ns, period)), HRTIMER_MODE_ABS);
+		spin_unlock_irqrestore(&output->vblank_phase_lock, flags);
+	}
 }
 
 static bool virtio_gpu_get_vblank_timestamp(struct drm_crtc *crtc, int *max_error, ktime_t *vblank_time, bool in_vblank_irq)
@@ -106,8 +182,9 @@ static bool virtio_gpu_get_vblank_timestamp(struct drm_crtc *crtc, int *max_erro
 		*vblank_time = ktime_get();
 		return true;
 	}
-	/* the timer was rolled forward before this call (virtio_gpu_vblank_simulate / virtio_gpu_flip_done): this vblank happened one period before its expiry */
-	*vblank_time = ktime_sub(READ_ONCE(output->vblank_timer.node.expires), output->vblank_period);
+	/* Stable across phase re-arms: only the timer callback publishes this
+	 * timestamp before it advances the matching DRM vblank count. */
+	*vblank_time = READ_ONCE(output->vblank_irq_time);
 	return true;
 }
 
@@ -119,7 +196,7 @@ static const struct drm_crtc_funcs virtio_gpu_crtc_funcs = {
 	.reset                  = drm_atomic_helper_crtc_reset,
 	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
 	.atomic_destroy_state   = drm_atomic_helper_crtc_destroy_state,
-	.enable_vblank          = virtio_gpu_enable_vblank,		/* only called when drm_vblank_init ran (virtio_gpu.vblank=1) */
+	.enable_vblank          = virtio_gpu_enable_vblank,
 	.disable_vblank         = virtio_gpu_disable_vblank,
 	.get_vblank_timestamp   = virtio_gpu_get_vblank_timestamp,
 };
@@ -190,8 +267,7 @@ static void virtio_gpu_crtc_mode_set_nofb(struct drm_crtc *crtc)
 static void virtio_gpu_crtc_atomic_enable(struct drm_crtc *crtc,
 					  struct drm_atomic_state *state)
 {
-	if (virtio_gpu_vblank)
-		drm_crtc_vblank_on(crtc);
+	drm_crtc_vblank_on(crtc);
 }
 
 static void virtio_gpu_crtc_atomic_disable(struct drm_crtc *crtc,
@@ -201,8 +277,7 @@ static void virtio_gpu_crtc_atomic_disable(struct drm_crtc *crtc,
 	struct virtio_gpu_device *vgdev = dev->dev_private;
 	struct virtio_gpu_output *output = drm_crtc_to_virtio_gpu_output(crtc);
 
-	if (virtio_gpu_vblank)
-		drm_crtc_vblank_off(crtc);
+	drm_crtc_vblank_off(crtc);
 	virtio_gpu_cmd_set_scanout(vgdev, output->index, 0, 0, 0, 0, 0);
 	virtio_gpu_notify(vgdev);
 }
@@ -222,19 +297,46 @@ static void virtio_gpu_flip_done(struct dma_fence *fence, struct dma_fence_cb *c
 	struct virtio_gpu_output *output = container_of(cb, struct virtio_gpu_output, flip_cb);
 	struct drm_crtc *crtc = &output->crtc;
 	struct drm_pending_vblank_event *event;
+	u64 now_ns = ktime_get_ns();
+	u64 period = ktime_to_ns(output->vblank_period);
+	struct virtio_gpu_device *vgdev = crtc->dev->dev_private;
+	u64 stamp = atomic64_read(&vgdev->vblank_phase_ns);
+	u64 phase = virtio_gpu_vblank_last(stamp, now_ns, period);
 	unsigned long flags;
 
 	spin_lock_irqsave(&crtc->dev->event_lock, flags);
 	event = output->flip_event;
 	output->flip_event = NULL;
-	if (event)
-		drm_crtc_send_vblank_event(crtc, event);
-	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
-	/* a completed flip is a vblank: re-phase the software vblank timer to it and count it (event_lock is not held: drm_crtc_handle_vblank takes it) */
-	if (READ_ONCE(output->vblank_timer_on)) {
-		hrtimer_start(&output->vblank_timer, output->vblank_period, HRTIMER_MODE_REL);
-		drm_crtc_handle_vblank(crtc);
+	if (event) {
+		ktime_t counted_time;
+		u64 count = drm_crtc_vblank_count_and_time(crtc, &counted_time);
+
+		phase = virtio_gpu_vblank_event_phase(phase,
+				ktime_to_ns(counted_time) > 0 ?
+				ktime_to_ns(counted_time) : 0, period);
+		if (phase) {
+			/* The counted DRM sequence and time belong to the same
+			 * grid slot, including when the fence beats the timer. */
+			event->pipe = drm_crtc_index(crtc);
+			if (event->event.base.type == DRM_EVENT_CRTC_SEQUENCE) {
+				event->event.seq.sequence = count;
+				event->event.seq.time_ns = phase;
+			} else {
+				event->event.vbl.sequence = count;
+				event->event.vbl.tv_sec = phase / NSEC_PER_SEC;
+				event->event.vbl.tv_usec = (phase % NSEC_PER_SEC) / NSEC_PER_USEC;
+			}
+			drm_send_event_timestamp_locked(crtc->dev, &event->base, ns_to_ktime(phase));
+		} else {
+			drm_crtc_send_vblank_event(crtc, event);
+		}
 	}
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+#if defined(LKL_PF) && LKL_PF
+	if (event && phase)
+		pf_drm_mark(LKL_PF_DRM_FLIP_EVENT_LATENCY, ktime_get_ns() - phase,
+			    virtio_gpu_pf_fence_id(fence), phase);
+#endif
 	dma_fence_put(fence);
 }
 
@@ -275,10 +377,10 @@ static void virtio_gpu_crtc_atomic_flush(struct drm_crtc *crtc,
 	}
 
 	/*
-	 * With a vblank source (virtio_gpu.vblank=1) the atomic helper no longer sends the event of a commit that issued no fenced flush at commit time (no_vblank is
-	 * false): arm it for the next vblank (the software timer), or send it at once when no vblank reference can be taken.
+	 * With the software vblank source, a commit without a fenced flush
+	 * arms its event for the next timer vblank or sends it if unavailable.
 	 */
-	if (virtio_gpu_vblank && crtc_state->event) {
+	if (crtc_state->event) {
 		spin_lock_irq(&crtc->dev->event_lock);
 		if (drm_crtc_vblank_get(crtc) != 0)
 			drm_crtc_send_vblank_event(crtc, crtc_state->event);
@@ -414,6 +516,11 @@ static int vgdev_output_init(struct virtio_gpu_device *vgdev, int index)
 
 	output->index = index;
 	output->flip_fence_ctx = dma_fence_context_alloc(1);
+	spin_lock_init(&output->vblank_phase_lock);
+	spin_lock_init(&output->vblank_delivery_lock);
+	output->vblank_period = ns_to_ktime(16666667);
+	hrtimer_init(&output->vblank_timer, CLOCK_MONOTONIC, HRTIMER_MODE_ABS);
+	output->vblank_timer.function = virtio_gpu_vblank_simulate;
 	if (index == 0) {
 		output->info.enabled = cpu_to_le32(true);
 		output->info.r.width = cpu_to_le32(XRES_DEF);
@@ -576,11 +683,9 @@ int virtio_gpu_modeset_init(struct virtio_gpu_device *vgdev)
 		vgdev_output_init(vgdev, i);
 
 	drm_mode_config_reset(vgdev->ddev);
-	if (virtio_gpu_vblank) {
-		ret = drm_vblank_init(vgdev->ddev, vgdev->num_scanouts);
-		if (ret)
-			return ret;
-	}
+	ret = drm_vblank_init(vgdev->ddev, vgdev->num_scanouts);
+	if (ret)
+		return ret;
 	return 0;
 }
 
@@ -591,6 +696,9 @@ void virtio_gpu_modeset_fini(struct virtio_gpu_device *vgdev)
 	if (!vgdev->num_scanouts)
 		return;
 
-	for (i = 0 ; i < vgdev->num_scanouts; ++i)
+	for (i = 0 ; i < vgdev->num_scanouts; ++i) {
+		/* Teardown runs after DRM shutdown, outside event_lock. */
+		hrtimer_cancel(&vgdev->outputs[i].vblank_timer);
 		drm_edid_free(vgdev->outputs[i].drm_edid);
+	}
 }

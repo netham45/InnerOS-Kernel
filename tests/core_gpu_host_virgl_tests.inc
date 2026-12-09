@@ -948,7 +948,7 @@ static void test_wl_zc(void)
     gc.sc_w = 640; gc.sc_h = 480;
     CHECK(wl_up(&gc) == 0);
     CHECK(WM_WAIT(wl_connected(W, H), 5000));
-    CHECK(wm_get(WMK_REGISTRY, 0, 5, &r) && !strcmp(r.str, "ps5_zc_scanout") && r.a[1] == 1);    /* bound at version 1 */
+    CHECK(wm_get(WMK_REGISTRY, 0, 5, &r) && !strcmp(r.str, "ps5_zc_scanout") && r.a[1] == 2);    /* vblank-capable manager v2 */
     CHECK(c_ctx_create(11, 2) == VR_OK);
     CHECK(virgl_create_flags(210, SF_XRGB, W, H, 0) == VR_OK && c_res(VC_ATTACH, 11, 210) == VR_OK);
     CHECK(sc_set_scanout(0, 210, full) == VR_OK);
@@ -959,25 +959,27 @@ static void test_wl_zc(void)
     CHECK(sc_wait(&q, &h, &t1, 4000) == VR_OK && h.fence == 9);
     CHECK(t1 - t0 >= 20ll * 1000000ll);                                            /* answered on the compositor's done(), not before */
     CHECK(wm_count(WMK_ZCIMG, 0) == 1 && wm_get(WMK_ZCIMG, 0, 0, &r) && r.a[0] == 1 && r.a[3] == W && r.a[4] == H);   /* present(seq 1, damage = the whole rect) */
-    CHECK(wm_count(WMK_SURFACE, 6) == 2);                                          /* the initial commit + the present's commit */
+    CHECK(wm_count(WMK_SURFACE, 6) == 1);                                          /* image.present does not commit the surface */
     CHECK(wm_count(WMK_SURFACE, 1) == 0);                                          /* no wl_surface.attach: no buffer of pixels reached the compositor */
     q = sc_flush_post(210, full, VF_FENCE, 10);
     CHECK(sc_wait(&q, &h, NULL, 4000) == VR_OK && h.fence == 10);
     CHECK(wm_get(WMK_ZCIMG, 0, 1, &r) && r.a[0] == 2);                             /* seq 2 */
-    /* a compositor that never answers a present: NO completion without a real flip: after the watchdog the image is lost, the scanout unbound and the flush FAILS; a rebind works again */
+    /* A missing done fails the held flush after the watchdog without unbinding
+     * or releasing the server image; the next flush reimports and succeeds. */
     io0 = (int)gs().io_errors;
     pthread_mutex_lock(&WM.mu);
     WM.zc_swallow = 1;
     pthread_mutex_unlock(&WM.mu);
     q = sc_flush_post(210, full, VF_FENCE, 11);
     CHECK(sc_wait(&q, &h, &t1, 6000) != VR_OK && (int)gs().io_errors >= io0 + 1);
-    CHECK(WM_WAIT(wm_count(WMK_ZCIMG, 1) == 1, 2000) && __atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 0);
+    CHECK(WM_WAIT(wm_count(WMK_ZCIMG, 1) == 1, 2000) && __atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 1);
     pthread_mutex_lock(&WM.mu);
     WM.zc_swallow = 0;
     pthread_mutex_unlock(&WM.mu);
-    CHECK(sc_set_scanout(0, 210, full) == VR_OK && WM_WAIT(wm_count(WMK_ZCMGR, 0) == 2, 2000));
+    CHECK(wm_count(WMK_ZCMGR, 0) == 1);                                            /* no guest rebind and no server re-export */
     q = sc_flush_post(210, full, VF_FENCE, 12);
     CHECK(sc_wait(&q, &h, NULL, 4000) == VR_OK && h.fence == 12);
+    CHECK(wm_count(WMK_ZCMGR, 0) == 2 && __atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 1);
     /* UNREF of the bound resource: the image is destroyed at the compositor and released at the server */
     CHECK(c_res(VC_UNREF, 0, 210) == VR_OK);
     CHECK(WM_WAIT(wm_count(WMK_ZCIMG, 1) == 2, 2000) && __atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 0);
@@ -996,8 +998,8 @@ static void test_wl_zc(void)
     check_baseline("wl-zc");
 }
 
-/* The export cache (F1): a guest that page-flips between a few framebuffers costs ONE export + ONE import per framebuffer, not one per flip; at most gpu_zc_cache_max images live (LRU eviction releases the
- * oldest); UNREF / anchor loss release; gpu_zc_cache_max = 1 is the old drop-on-rebind behaviour. */
+/* A rotating guest framebuffer set is exported and imported once per image,
+ * with at least eight cached entries and adaptive growth past that floor. */
 static void test_zc_cache(void)
 {
     enum { W = 64, H = 48 };
@@ -1017,7 +1019,7 @@ static void test_zc_cache(void)
     __atomic_store_n(&S.scanout_support, 1, __ATOMIC_SEQ_CST);
     CHECK(gpu_up(&gc) == 0);
     CHECK(c_ctx_create(11, 2) == VR_OK);
-    for (id = 300; id < 306; id++)
+    for (id = 300; id < 310; id++)
         CHECK(virgl_create_flags(id, SF_XRGB, W, H, 0) == VR_OK && c_res(VC_ATTACH, 11, id) == VR_OK);
     /* A, B, A, B, A, B: two exports, two imports, 30 page flips; both images stay live */
     for (i = 0; i < 6; i++) {
@@ -1056,22 +1058,19 @@ static void test_zc_cache(void)
         CHECK(sc_wait(&qa, &h, NULL, 4000) == VR_OK && h.fence == 702);
         CHECK(srv_count(-1, 0x10C) == r0 && __atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 2);
     }
-    /* LRU: C, D fill the cache (4 live), E evicts the oldest (A or B): live stays 4, one release */
-    CHECK(sc_set_scanout(0, 302, full) == VR_OK && sc_set_scanout(0, 303, full) == VR_OK);
-    CHECK(__atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 4 && srv_count(-1, 0x10C) == 0);
-    CHECK(sc_set_scanout(0, 304, full) == VR_OK);
-    CHECK(__atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 4 && srv_count(-1, 0x10C) == 1);
+    /* Eight distinct framebuffers remain cached; the ninth grows the cache
+     * rather than evicting an image that the guest may rotate back to. */
+    for (id = 302; id < 309; id++)
+        CHECK(sc_set_scanout(0, id, full) == VR_OK);
+    CHECK(__atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 9 && srv_count(-1, 0x10C) == 0);
     ex = srv_count(-1, 0x10B);
-    CHECK(sc_set_scanout(0, 303, full) == VR_OK && srv_count(-1, 0x10B) == ex);   /* still cached */
-    /* a resource's UNREF releases its image whether or not it is bound */
+    for (i = 0; i < 3; i++)
+        for (id = 300; id < 309; id++)
+            CHECK(sc_set_scanout(0, id, full) == VR_OK);
+    CHECK(srv_count(-1, 0x10B) == ex && srv_count(-1, 0x10C) == 0);
     CHECK(c_res(VC_UNREF, 0, 302) == VR_OK);
-    CHECK(__atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 3);
-    /* cache size 1 = the old behaviour: every rebind exports again */
-    __atomic_store_n(&gpu_zc_cache_max, 1, __ATOMIC_SEQ_CST);
-    ex = srv_count(-1, 0x10B);
-    CHECK(sc_set_scanout(0, 305, full) == VR_OK && sc_set_scanout(0, 303, full) == VR_OK);
-    CHECK(srv_count(-1, 0x10B) == ex + 2 && __atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 1);
-    __atomic_store_n(&gpu_zc_cache_max, GPU_ZC_CACHE, __ATOMIC_SEQ_CST);
+    CHECK(__atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 8);
+    __atomic_store_n(&gpu_zc_cache_max, 8u, __ATOMIC_SEQ_CST);
     /* the bound resource is UNREFed with its frame in flight (its image goes before the unbind): the next image still presents */
     {
         struct vreq qa;
@@ -1201,6 +1200,7 @@ static void test_wl_zc_cache(void)
     struct vreq q;
     struct vh h;
     u32 i, id;
+    int initial_commits;
 
     srv_reset();
     __atomic_store_n(&gpu_zc_present, 1, __ATOMIC_SEQ_CST);
@@ -1218,6 +1218,7 @@ static void test_wl_zc_cache(void)
     CHECK(c_ctx_create(11, 2) == VR_OK);
     for (id = 400; id < 403; id++)
         CHECK(virgl_create_flags(id, SF_XRGB, W, H, 0) == VR_OK && c_res(VC_ATTACH, 11, id) == VR_OK);
+    initial_commits = wm_count(WMK_SURFACE, 6);
     /* 12 page flips between A and B: two create_image, twelve presents */
     for (i = 0; i < 12; i++) {
         id = 400 + (i & 1);
@@ -1228,6 +1229,7 @@ static void test_wl_zc_cache(void)
     CHECK(wm_count(WMK_ZCMGR, 0) == 2 && wm_count(WMK_ZCIMG, 0) == 12);
     CHECK(wm_count(WMK_ZCIMG, 1) == 0 && WM.zc_bad_present == 0);          /* nothing destroyed by the rebinds; never a second present on a busy image */
     CHECK(wm_count(WMK_SURFACE, 1) == 0);                                  /* still no wl_surface.attach */
+    CHECK(wm_count(WMK_SURFACE, 6) == initial_commits);          /* image.present needs no surface.commit */
     /* a rebind with a present in flight (the compositor answers a few tens of ms later): the old image's flush completes with the rebind, the new image's flush presents and completes, nothing is queued for good */
     pthread_mutex_lock(&WM.mu);
     WM.zc_delay_ms = 60;
@@ -1905,71 +1907,55 @@ static void test_res_trace_dump(void)
 }
 #endif
 
-/* A 3D readback and a missing compositor frame callback cannot strand an
- * earlier display fence or the later ring-less virgl submission fence. */
+/* A missing zero-copy done fails the held guest flush without blocking
+ * independent VirGL submissions; later page flips reuse the cached images. */
 static void test_virgl_scanout_silent_frame(void)
 {
     struct gcfg gc = GC_DEFAULT;
-    struct srect full = {0, 0, 1024, 768};
-    struct virgl_box box = {0, 0, 0, 1024, 768, 1};
+    const struct srect full = {0, 0, 1024, 768};
     struct vreq flush, submit;
     struct vh h;
-    u32 words[4] = {0x00000001, 0x00000002, 0x00000003, 0x00000004};
-    u8 *img;
-    long long t0, t1;
-    int i;
+    u32 words[4] = {1, 2, 3, 4};
+    int exports;
 
     gc.flags = LKL_GPU_F_VIRGL;
     gc.sc_w = 640; gc.sc_h = 480;
     srv_reset();
+    __atomic_store_n(&gpu_zc_present, 1, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.scanout_support, 1, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.fence_auto, 1, __ATOMIC_SEQ_CST);
     CHECK(wm_start() == 0);
+    wm_set(&WM.zc_global, 1);
     CHECK(wl_up(&gc) == 0);
     CHECK(WM_WAIT(wl_connected(1024, 768), 5000));
     CHECK(c_ctx_create(50, 2) == VR_OK);
-    CHECK(virgl_create(500, SF_XRGB, 1024, 768) == VR_OK);
-    CHECK(virgl_create(501, SF_XRGB, 1024, 768) == VR_OK);
-    CHECK(c_res(VC_ATTACH, 50, 500) == VR_OK);
-    img = ram_alloc(1024u * 768u * 4u, 4096);
-    sc_pixels(img, 1024, full, 37);
-    CHECK(sc_attach(500, img, 1024u * 768u * 4u, NULL, 0) == VR_OK);
-    CHECK(virgl_xfer(VC_PUT_3D, 50, 500, box, 0, 1024u * 4u, 0) == VR_OK);
+    for (u32 id = 500; id < 502; id++) {
+        CHECK(virgl_create_flags(id, SF_XRGB, 1024, 768, 0) == VR_OK);
+        CHECK(c_res(VC_ATTACH, 50, id) == VR_OK);
+    }
     CHECK(sc_set_scanout(0, 500, full) == VR_OK);
-    wm_set(&WM.swallow_frames, 1);
-    t0 = now_ns();
+    wm_set(&WM.zc_swallow, 1);
     flush = sc_flush_post(500, full, VF_FENCE, 51);
     submit = c_submit_post(50, 0, VF_FENCE, 52, words, sizeof(words), sizeof(words), 5);
     CHECK(flush.head >= 0 && submit.head >= 0);
-    sleep_ms(30);
-    CHECK(!vq_done(0, flush.head) && !vq_done(0, submit.head));
-    CHECK(sc_wait(&flush, &h, &t1, 4000) == VR_OK && h.fence == 51);
-    CHECK(t1 - t0 >= 180ll * 1000000ll && t1 - t0 < 3500ll * 1000000ll);
     CHECK(sc_wait(&submit, &h, NULL, 4000) == VR_OK && h.fence == 52);
+    CHECK(sc_wait(&flush, &h, NULL, 6000) == VR_UNSPEC && h.fence == 51);
     CHECK(gs().fences_pending == 0);
-    wm_late_done();                  /* a stale callback cannot complete either fence twice */
-    wm_set(&WM.swallow_frames, 0);
-    /* Stock Xorg flips among three same-size 3D resources.  Rebinding while
-     * the previous frame callback is still pending cancels that guest flush,
-     * NOT the presenter's ownership of the buffer.  Six cancellations must
-     * not exhaust the three slots and strand the next fenced flush. */
-    for (i = 0; i < 6; i++) {
-        u32 old_id = (i & 1) ? 500u : 501u;
-        u32 new_id = (i & 1) ? 501u : 500u;
+    wm_set(&WM.zc_swallow, 0);
+    CHECK(sc_set_scanout(0, 501, full) == VR_OK);
+    exports = srv_count(-1, 0x10B);
+    for (u32 i = 0; i < 6; i++) {
+        u32 id = 500u + (i & 1u);
 
-        CHECK(sc_set_scanout(0, old_id, full) == VR_OK);
-        flush = sc_flush_post(old_id, full, VF_FENCE, 100u + 2u * (u32)i);
-        CHECK(sc_set_scanout(0, new_id, full) == VR_OK);
-        CHECK(sc_wait(&flush, &h, NULL, 4000) == VR_OK);
-        flush = sc_flush_post(new_id, full, VF_FENCE, 101u + 2u * (u32)i);
-        CHECK(sc_wait(&flush, &h, NULL, 4000) == VR_OK);
+        CHECK(sc_set_scanout(0, id, full) == VR_OK);
+        flush = sc_flush_post(id, full, VF_FENCE, 100u + i);
+        CHECK(sc_wait(&flush, &h, NULL, 4000) == VR_OK && h.fence == 100u + i);
     }
-    CHECK(sc_set_scanout(0, 500, full) == VR_OK);
-    srv_misbehave(MB_DIE, 4, 1);    /* server disappears during 3D scanout TRANSFER_GET */
-    flush = sc_flush_post(500, full, VF_FENCE, 53);
-    CHECK(sc_wait(&flush, &h, NULL, 4000) == VR_UNSPEC && h.fence == 53);
-    CHECK(c_res(VC_UNREF, 0, 501) == VR_OK && c_res(VC_UNREF, 0, 500) == VR_OK &&
-          c_ctx_destroy(50) == VR_OK);
+    CHECK(srv_count(-1, 0x10B) == exports && wm_count(WMK_ZCIMG, 0) == 7);
+    CHECK(c_res(VC_UNREF, 0, 501) == VR_OK && c_res(VC_UNREF, 0, 500) == VR_OK);
+    CHECK(c_ctx_destroy(50) == VR_OK);
     wl_down_all();
     wm_stop();
     check_baseline("virgl-scanout-silent-frame");

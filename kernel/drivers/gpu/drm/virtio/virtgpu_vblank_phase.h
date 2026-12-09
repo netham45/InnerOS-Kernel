@@ -1,0 +1,45 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef VIRTGPU_VBLANK_PHASE_H
+#define VIRTGPU_VBLANK_PHASE_H
+
+/* Most recent point on the VideoOut grid, never a timestamp in the future.
+ * A missing anchor returns zero so the caller can use its local timer. */
+static inline u64 virtio_gpu_vblank_last(u64 anchor, u64 now, u64 period)
+{
+	if (!anchor || !period || anchor > now)
+		return 0;
+	return anchor + (now - anchor) / period * period;
+}
+/* The real flip and software timer can report the same vblank with sub-ms
+ * jitter. Count it once, but still accept a genuinely later grid slot. */
+static inline int virtio_gpu_vblank_should_count(u64 phase, u64 last_counted, u64 period)
+{
+	return phase > last_counted && phase - last_counted > period / 2;
+}
+/* If a real flip arrives before its timer IRQ, queue that very slot for
+ * immediate timer delivery instead of skipping straight to the next one. */
+static inline u64 virtio_gpu_vblank_rearm(u64 phase, u64 last_counted, u64 period)
+{
+	return phase + (virtio_gpu_vblank_should_count(phase, last_counted, period) ?
+			0 : period);
+}
+
+/* Capture the armed slot before hrtimer_forward_now() skips overdue slots.
+ * A worker can also have rearmed the next (future) expiry while the old
+ * callback is running; that callback still owns the preceding slot. */
+static inline u64 virtio_gpu_vblank_armed_phase(u64 expiry, u64 now, u64 period)
+{
+	return expiry > now && expiry >= period ? expiry - period : expiry;
+}
+
+/* The page-flip event cannot claim a grid slot not yet accounted for by DRM.
+ * A slightly late timer timestamp is still the same VideoOut grid slot. */
+static inline u64 virtio_gpu_vblank_event_phase(u64 projected, u64 counted, u64 period)
+{
+	if (!projected || !counted || !period || counted > projected + period / 2)
+		return 0;
+	return counted;
+}
+
+
+#endif

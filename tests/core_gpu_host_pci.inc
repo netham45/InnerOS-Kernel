@@ -293,19 +293,24 @@ static void test_pci_virtio(void)
     CHECK(bar_rc(PCI_NOTIFY, &w16, 2, 0) == 0 && w16 == 0 && bar_rc(PCI_NOTIFY, &w16, 8, 0) != 0);
     /* the device config: any in-range access of 1/2/4/8 bytes; reads agree with each other */
     {
-        u8 c[16];
+        u8 c[32];
 
-        for (i = 0; i < 16; i++)
+        for (i = 0; i < 32; i++)
             CHECK(bar_rc(PCI_DEVCFG + i, &c[i], 1, 0) == 0);
-        for (i = 0; i + 4 <= 16; i++) {
+        for (i = 0; i + 4 <= 32; i++) {
             CHECK(bar_rc(PCI_DEVCFG + i, &v, 4, 0) == 0 && v == le32(c + i));
         }
         CHECK(bar_rc(PCI_DEVCFG, &q64, 8, 0) == 0 && q64 == (le32(c) | (u64)le32(c + 4) << 32));
         CHECK(bar_rc(PCI_DEVCFG + 12, &v, 4, 0) == 0 && v == 1);                     /* num_capsets */
-        CHECK(bar_rc(PCI_DEVCFG + 13, &v, 4, 0) != 0 && bar_rc(PCI_DEVCFG + 16, &b, 1, 0) != 0 && bar_rc(PCI_DEVCFG + 0xfff, &b, 1, 0) != 0);
-        CHECK(bar_rc(PCI_DEVCFG + 9, &q64, 8, 0) != 0);
+        CHECK(bar_rc(PCI_DEVCFG + 13, &v, 4, 0) == 0 && v == le32(c + 13));
+        CHECK(bar_rc(PCI_DEVCFG + 16, &b, 1, 0) == 0 && b == 1);
+        CHECK(bar_rc(PCI_DEVCFG + 32, &b, 1, 0) != 0 && bar_rc(PCI_DEVCFG + 0xfff, &b, 1, 0) != 0);
+        CHECK(bar_rc(PCI_DEVCFG + 9, &q64, 8, 0) == 0 && q64 == ((u64)le32(c + 9) | (u64)le32(c + 13) << 32));
+        CHECK(bar_rc(PCI_DEVCFG + 25, &q64, 8, 0) != 0);
         v = 0xffffffffu; CHECK(bar_rc(PCI_DEVCFG + 4, &v, 4, 1) == 0);               /* events_clear */
         v = 0; CHECK(bar_rc(PCI_DEVCFG + 13, &v, 4, 1) != 0 && bar_rc(PCI_DEVCFG + 16, &v, 1, 1) != 0);
+        CHECK(bar_rc(PCI_DEVCFG + 16, &b, 1, 0) == 0 && b == 1);                    /* private ABI remains read-only */
+        CHECK(bar_rc(PCI_DEVCFG + 24, &q64, 8, 0) == 0 && q64 == 0);                 /* no phase yet */
     }
     /* reset (device_status = 0): every queue is disabled again and the device negotiates anew */
     mmio_w(R_STATUS, 0);

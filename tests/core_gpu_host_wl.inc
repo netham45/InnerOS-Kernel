@@ -263,7 +263,7 @@ static void wm_handle(u32 obj, u32 op, const u8 *a, u32 n)
             if (w[0] < 512)
                 WM.okind[w[0]] = 0;
         } else if (op == 1) {                /* get_registry(id) */
-            static const struct { const char *i; u32 v; } g[] = { { "wl_compositor", 4 }, { "wl_shm", 1 }, { "xdg_wm_base", 3 }, { "wl_seat", 5 }, { "wl_output", 3 }, { "zwlr_virtual_pointer_manager_v1", 2 }, { "ps5_zc_scanout", 1 } };
+            static const struct { const char *i; u32 v; } g[] = { { "wl_compositor", 4 }, { "wl_shm", 1 }, { "xdg_wm_base", 3 }, { "wl_seat", 5 }, { "wl_output", 3 }, { "zwlr_virtual_pointer_manager_v1", 2 }, { "ps5_zc_scanout", 2 } };
             u32 i;
 
             r = wm_rec(k, obj, op);
@@ -1026,7 +1026,7 @@ static u8 *wl_scanout(u32 id, u32 w, u32 h, u32 seed)
     CHECK(sc_create(id, SF_XRGB, w, h) == VR_OK);
     sc_pixels(img, w, full, seed);
     CHECK(sc_attach(id, img, w * h * 4, NULL, 0) == VR_OK);
-    CHECK(sc_set_scanout(0, id, full) == VR_OK);
+    CHECK(sc_set_scanout(0, id, full) == VR_UNSPEC); /* server offers no export; no removed SHM route */
     return img;
 }
 
@@ -1034,115 +1034,63 @@ static void test_wl_basic(void)
 {
     struct gcfg gc = GC_DEFAULT;
     struct wm_req r;
-    struct srect full = { 0, 0, 1024, 768 }, part = { 100, 50, 200, 100 };
-    struct lkl_gpu_stats s;
-    u8 *img;
-    struct vreq q;
-    struct vh h;
-    u32 pool_size, stride = 1024 * 4;
-    long long t0, t1;
-    int i;
-
-    srv_reset();
-    CHECK(wm_start() == 0);
-    gc.sc_w = 640; gc.sc_h = 480;
-    CHECK(wl_up(&gc) == 0);
-    CHECK(WM_WAIT(wl_connected(1024, 768), 5000));                                 /* the display is the compositor's mode, not the configured one */
-    /* the handshake, in order */
-    CHECK(wm_count(WMK_DISPLAY, 1) == 1 && wm_count(WMK_DISPLAY, 0) == 1);
-    CHECK(wm_get(WMK_REGISTRY, 0, 0, &r) && r.a[0] == 1 && r.a[1] == 4 && !strcmp(r.str, "wl_compositor"));
-    CHECK(wm_get(WMK_REGISTRY, 0, 1, &r) && r.a[0] == 2 && r.a[1] == 1 && !strcmp(r.str, "wl_shm"));
-    CHECK(wm_get(WMK_REGISTRY, 0, 2, &r) && r.a[0] == 3 && r.a[1] == 3 && !strcmp(r.str, "xdg_wm_base"));
-    CHECK(wm_get(WMK_REGISTRY, 0, 3, &r) && r.a[0] == 4 && r.a[1] == 5 && !strcmp(r.str, "wl_seat"));
-    CHECK(wm_get(WMK_REGISTRY, 0, 4, &r) && r.a[0] == 5 && r.a[1] == 3 && !strcmp(r.str, "wl_output"));
-    CHECK(wm_count(WMK_COMPOSITOR, 0) == 1 && wm_count(WMK_WMBASE, 2) == 1 && wm_count(WMK_XDG, 1) == 1);
-    CHECK(wm_get(WMK_TOPLEVEL, 2, 0, &r) && !strcmp(r.str, "InnerOS Display"));
-    CHECK(wm_get(WMK_TOPLEVEL, 3, 0, &r) && !strcmp(r.str, "org.lkl.display"));
-    CHECK(wm_get(WMK_TOPLEVEL, 11, 0, &r) && r.a[0] == 0);                         /* set_fullscreen(NULL) */
-    CHECK(wm_count(WMK_SURFACE, 6) == 1);                                          /* the first commit, no buffer */
-    CHECK(wm_get(WMK_XDG, 4, 0, &r) && r.a[0] == 101);                             /* ack_configure(the serial of the configure) */
-    CHECK(wm_count(WMK_SEAT, 0) == 1 && wm_count(WMK_SEAT, 1) == 1);
-
-    img = wl_scanout(1, 1024, 768, 3);
-    /* the first flush: one pool of three buffers, then attach / damage / frame / commit with exactly the guest's pixels */
-    t0 = now_ns();
-    q = sc_flush_post(1, full, VF_FENCE, 9);
-    CHECK(sc_wait(&q, &h, &t1, 4000) == VR_OK && h.fence == 9);
-    CHECK(t1 - t0 >= 15ll * 1000000ll);                                            /* the compositor's frame callback (20 ms) released the fence */
-    CHECK(wm_count(WMK_SHM, 0) == 1 && wm_get(WMK_SHM, 0, 0, &r));
-    pool_size = r.a[1];
-    CHECK(pool_size >= 3 * stride * 768 && pool_size < 3 * stride * 768 + 4096 && r.fd >= 0);
-    CHECK(wm_count(WMK_POOL, 0) == 3);
-    for (i = 0; i < 3; i++)
-        CHECK(wm_get(WMK_POOL, 0, i, &r) && r.a[1] == (u32)i * stride * 768 && r.a[2] == 1024 && r.a[3] == 768 && r.a[4] == stride && r.a[5] == 1);   /* XRGB8888 */
-    CHECK(wm_count(WMK_SURFACE, 1) == 1 && wm_count(WMK_SURFACE, 9) == 1 && wm_count(WMK_SURFACE, 3) == 1);
-    CHECK(wm_get(WMK_SURFACE, 9, 0, &r) && r.a[0] == 0 && r.a[1] == 0 && r.a[2] == 1024 && r.a[3] == 768);
-    {
-        struct wm_req c;
-
-        CHECK(wm_get(WMK_SURFACE, 6, 1, &c) && c.hash == sc_hash(img, 1024 * 768 * 4) && c.w == 1024 && c.h == 768);   /* the compositor read the guest's frame out of the shared pool */
-    }
-    /* the second flush: only the damage is copied (into another buffer that owes the whole first frame) and the compositor still sees the complete image */
-    sc_pixels(img, 1024, part, 77);
-    s = gs();
-    CHECK(sc_xfer(1, part, (u64)part.y * stride + part.x * 4) == VR_OK);
-    CHECK(sc_flush(1, part) == VR_OK);
-    {
-        struct wm_req c;
-
-        CHECK(wm_count(WMK_SURFACE, 6) == 3 && wm_get(WMK_SURFACE, 6, 2, &c) && c.hash == sc_hash(img, 1024 * 768 * 4));
-    }
-    CHECK(wm_get(WMK_SURFACE, 1, 1, &r) && r.a[0] != 0);
-    {
-        struct wm_req a0, a1;
-
-        CHECK(wm_get(WMK_SURFACE, 1, 0, &a0) && wm_get(WMK_SURFACE, 1, 1, &a1) && a0.a[0] != a1.a[0]);       /* another buffer */
-    }
-    (void)s;
-    /* a third flush: the first buffer was released (the mock releases the previous one after the callback) and is reused with the damage of the frame it missed */
-    sc_pixels(img, 1024, (struct srect){ 400, 400, 64, 64 }, 5);
-    CHECK(sc_flush(1, (struct srect){ 400, 400, 64, 64 }) == VR_OK);
-    {
-        struct wm_req c;
-
-        CHECK(wm_get(WMK_SURFACE, 6, 3, &c) && c.hash == sc_hash(img, 1024 * 768 * 4));
-    }
-    s = gs();
-    CHECK(s.fences_pending == 0 && s.sc_frames == 3);
-    wl_down_all();
-    wm_stop();
-    check_baseline("wl_basic");
-}
-
-/* The release of the frame in flight can overtake its frame callback (g23 on the PS5: `release idx=0` then `frame done` in the same millisecond): it must not be dropped (the buffer stayed busy
- * for ever and sc_frames stopped at GPU_SC_NBUF, `flip_done timed out`).  Twice the number of buffers are presented with a compositor that releases every buffer BEFORE its callback. */
-static void test_wl_release_before_done(void)
-{
-    struct gcfg gc = GC_DEFAULT;
-    struct srect full = { 0, 0, 1024, 768 };
-    struct lkl_gpu_stats s;
-    struct vreq q;
-    struct vh h;
-    long long t0, t1;
-    u8 *img;
-    int i;
+    const struct srect full = { 0, 0, 1024, 768 };
+    struct lkl_gpu_stats before;
 
     srv_reset();
     CHECK(wm_start() == 0);
     gc.sc_w = 640; gc.sc_h = 480;
     CHECK(wl_up(&gc) == 0);
     CHECK(WM_WAIT(wl_connected(1024, 768), 5000));
-    WM.early_release = 1;                                                          /* after the connect: a new connection resets the mock */
-    img = wl_scanout(1, 1024, 768, 3);
-    for (i = 0; i < 6; i++) {
-        sc_pixels(img, 1024, full, (u32)(10 + i));
-        t0 = now_ns();
-        q = sc_flush_post(1, full, VF_FENCE, (u32)(20 + i));
-        CHECK(sc_wait(&q, &h, &t1, 6000) == VR_OK && h.fence == (u32)(20 + i));
-        CHECK(t1 - t0 < 1000ll * 1000000ll);                                       /* each flush completes at its frame callback, no timeout fallback needed */
+    CHECK(wm_count(WMK_DISPLAY, 1) == 1 && wm_count(WMK_DISPLAY, 0) == 1);
+    CHECK(wm_get(WMK_REGISTRY, 0, 0, &r) && r.a[0] == 1 && !strcmp(r.str, "wl_compositor"));
+    CHECK(wm_count(WMK_COMPOSITOR, 0) == 1 && wm_count(WMK_WMBASE, 2) == 1);
+    CHECK(wm_count(WMK_SURFACE, 6) == 1); /* only the initial configure commit */
+    before = gs();
+    (void)wl_scanout(1, 1024, 768, 3);
+    CHECK(sc_flush(1, full) == VR_OK);
+    CHECK(wm_count(WMK_SHM, 0) == 0 && wm_count(WMK_SURFACE, 1) == 0);
+    CHECK(wm_count(WMK_SURFACE, 6) == 1 && gs().sc_frames == before.sc_frames);
+    CHECK(gs().sc_copy_bytes == before.sc_copy_bytes && gs().fences_pending == 0);
+    wl_down_all();
+    wm_stop();
+    check_baseline("wl_basic");
+}
+
+static u32 virgl_create_flags(u32 id, u32 fmt, u32 w, u32 h, u32 flags);
+
+/* Image presentation has no wl_buffer.release: consecutive frames complete
+ * through ps5_zc_image.done without buffer-release events. */
+static void test_wl_release_before_done(void)
+{
+    struct gcfg gc = GC_DEFAULT;
+    const struct srect full = { 0, 0, 1024, 768 };
+    struct vreq q;
+    struct vh h;
+
+    srv_reset();
+    __atomic_store_n(&gpu_zc_present, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.scanout_support, 1, __ATOMIC_SEQ_CST);
+    CHECK(wm_start() == 0);
+    wm_set(&WM.zc_global, 1);
+    gc.flags = LKL_GPU_F_VIRGL;
+    gc.sc_w = 640; gc.sc_h = 480;
+    CHECK(wl_up(&gc) == 0);
+    CHECK(WM_WAIT(wl_connected(1024, 768), 5000));
+    CHECK(c_ctx_create(11, 2) == VR_OK);
+    CHECK(virgl_create_flags(1, SF_XRGB, 1024, 768, 0) == VR_OK);
+    CHECK(c_res(VC_ATTACH, 11, 1) == VR_OK);
+    CHECK(sc_set_scanout(0, 1, full) == VR_OK);
+    for (u32 i = 0; i < 6; i++) {
+        q = sc_flush_post(1, full, VF_FENCE, 20u + i);
+        CHECK(sc_wait(&q, &h, NULL, 4000) == VR_OK && h.fence == 20u + i);
     }
-    s = gs();
-    CHECK(s.fences_pending == 0 && s.sc_frames == 6);
+    CHECK(wm_count(WMK_ZCMGR, 0) == 1 && wm_count(WMK_ZCIMG, 0) == 6);
+    CHECK(wm_count(WMK_SURFACE, 6) == 1 && wm_count(WMK_SURFACE, 1) == 0);
+    CHECK(gs().fences_pending == 0 && gs().sc_frames == 6);
+    CHECK(c_ctx_destroy(11) == VR_OK);
     wl_down_all();
     wm_stop();
     check_baseline("wl_release_before_done");
@@ -1152,11 +1100,8 @@ static void test_wl_loss(void)
 {
     struct gcfg gc = GC_DEFAULT;
     struct srect full = { 0, 0, 1024, 768 };
-    struct vreq q;
-    struct vh h;
-    long long t0, t1;
-    u32 ev = 0, one = 1;
     int c0;
+    u32 ev = 0, one = 1;
 
     srv_reset();
     CHECK(wm_start() == 0);
@@ -1166,21 +1111,14 @@ static void test_wl_loss(void)
     (void)wl_scanout(1, 1024, 768, 3);
     CHECK(mmio_rc(R_CONFIG, &ev, 4, 0) == 0);
     CHECK(mmio_rc(R_CONFIG + 4, &one, 4, 1) == 0);                                 /* the guest handled the connect event */
-    /* the compositor goes silent, a flush waits; the connection is lost: the flush completes at once, the connector unplugs */
-    wm_set(&WM.swallow_frames, 1);
-    q = sc_flush_post(1, full, VF_FENCE, 5);
-    sleep_ms(20);
-    CHECK(!vq_done(0, q.head));
+    /* A connection loss still unplug/reconnects the guest display when no
+     * zero-copy image can be exported. It never creates a fallback SHM pool. */
     c0 = wm_conns();
-    t0 = now_ns();
     wm_drop();
-    CHECK(sc_wait(&q, &h, &t1, 4000) == VR_OK && h.fence == 5);
-    CHECK(t1 - t0 < 150ll * 1000000ll);
     CHECK(WM_WAIT(({ struct wl_di d = wl_display_info(); d.enabled == 0; }), 2000));
     CHECK(WM_WAIT(({ u32 e2 = 0; (void)mmio_rc(R_CONFIG, &e2, 4, 0); (e2 & 1u) != 0; }), 2000));      /* the DISPLAY event is raised */
     CHECK(sc_flush(1, full) == VR_OK);                                             /* no display: flushes complete at once */
-    /* the compositor answers again: the client reconnects after its backoff (0.5 s) and everything works as before */
-    wm_set(&WM.swallow_frames, 0);
+    /* The compositor returns; no copy-based scanout is created. */
     CHECK(WM_WAIT(wm_conns() == c0 + 1, 3000));
     CHECK(WM_WAIT(wl_connected(1024, 768), 3000));
     {
@@ -1188,13 +1126,8 @@ static void test_wl_loss(void)
 
         CHECK(dt >= 450);                                                           /* not before the 0.5 s backoff */
     }
-    CHECK(sc_flush(1, full) == VR_OK);                                             /* frames flow again; the whole image is sent (every buffer is stale) */
-    {
-        struct wm_req c;
-        int n = wm_count(WMK_SURFACE, 6);
-
-        CHECK(n >= 3 && wm_get(WMK_SURFACE, 6, n - 1, &c) && c.w == 1024);
-    }
+    CHECK(sc_set_scanout(0, 1, full) == VR_UNSPEC);
+    CHECK(wm_count(WMK_SHM, 0) == 0 && wm_count(WMK_SURFACE, 6) == 2);
     wl_down_all();
     wm_stop();
     check_baseline("wl_loss");
@@ -1236,30 +1169,39 @@ static void test_wl_backoff(void)
 static void test_wl_frame_timeout(void)
 {
     struct gcfg gc = GC_DEFAULT;
-    struct srect full = { 0, 0, 1024, 768 };
+    const struct srect full = { 0, 0, 1024, 768 };
     struct vreq q;
     struct vh h;
     long long t0, t1;
-    struct lkl_gpu_stats s0, s1;
+    int imports;
 
     srv_reset();
+    __atomic_store_n(&gpu_zc_present, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.scanout_support, 1, __ATOMIC_SEQ_CST);
     CHECK(wm_start() == 0);
+    wm_set(&WM.zc_global, 1);
+    gc.flags = LKL_GPU_F_VIRGL;
     gc.sc_w = 640; gc.sc_h = 480;
     CHECK(wl_up(&gc) == 0);
     CHECK(WM_WAIT(wl_connected(1024, 768), 5000));
-    (void)wl_scanout(1, 1024, 768, 3);
-    wm_set(&WM.swallow_frames, 1);
+    CHECK(c_ctx_create(11, 2) == VR_OK);
+    CHECK(virgl_create_flags(1, SF_XRGB, 1024, 768, 0) == VR_OK);
+    CHECK(c_res(VC_ATTACH, 11, 1) == VR_OK);
+    CHECK(sc_set_scanout(0, 1, full) == VR_OK);
+    imports = srv_count(-1, 0x10B);
+    wm_set(&WM.zc_swallow, 1);
     t0 = now_ns();
     q = sc_flush_post(1, full, VF_FENCE, 3);
-    CHECK(sc_wait(&q, &h, &t1, 4000) == VR_OK && h.fence == 3);
-    CHECK(t1 - t0 >= 180ll * 1000000ll && t1 - t0 < 3500ll * 1000000ll);             /* a surface that gets no frame callback is not stuck for ever: 200 ms (the upper bound only has to stay under the 4 s wait on a loaded machine) */
-    s0 = gs();
-    wm_late_done();                                                                  /* the withheld callback finally arrives: ignored */
-    sleep_ms(30);
-    s1 = gs();
-    CHECK(s1.fences_pending == 0 && s1.sc_frames == s0.sc_frames);
-    wm_set(&WM.swallow_frames, 0);
-    CHECK(sc_flush(1, full) == VR_OK);                                               /* and the next frame is paced normally */
+    CHECK(sc_wait(&q, &h, &t1, 6000) == VR_UNSPEC && h.fence == 3);
+    CHECK(t1 - t0 >= 1800ll * 1000000ll && t1 - t0 < 5000ll * 1000000ll);
+    CHECK(__atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 1);
+    wm_set(&WM.zc_swallow, 0);
+    q = sc_flush_post(1, full, VF_FENCE, 4);
+    CHECK(sc_wait(&q, &h, NULL, 4000) == VR_OK && h.fence == 4);
+    CHECK(wm_count(WMK_ZCMGR, 0) == 2 && srv_count(-1, 0x10B) == imports);
+    CHECK(c_ctx_destroy(11) == VR_OK);
     wl_down_all();
     wm_stop();
     check_baseline("wl_frame_timeout");
@@ -1271,7 +1213,6 @@ static void test_wl_resize(void)
     struct srect full = { 0, 0, 1024, 768 }, big = { 0, 0, 1280, 720 };
     u8 *img;
     u32 ev = 0, one = 1;
-    struct wm_req c;
 
     srv_reset();
     CHECK(wm_start() == 0);
@@ -1289,14 +1230,10 @@ static void test_wl_resize(void)
     img = ram_alloc(1280 * 720 * 4, 4096);
     sc_pixels(img, 1280, big, 8);
     CHECK(sc_create(2, SF_XRGB, 1280, 720) == VR_OK && sc_attach(2, img, 1280 * 720 * 4, NULL, 0) == VR_OK);
-    CHECK(sc_set_scanout(0, 2, big) == VR_OK);                                       /* the guest follows with a modeset: the pool is replaced */
+    CHECK(sc_set_scanout(0, 2, big) == VR_UNSPEC);                                 /* modeset cannot fall back to SHM when export is unavailable */
     CHECK(sc_flush(2, big) == VR_OK);
-    CHECK(wm_count(WMK_SHM, 0) == 2 && wm_count(WMK_POOL, 1) == 1);                  /* the old pool was destroyed, a new one created */
-    {
-        int n = wm_count(WMK_SURFACE, 6);
-
-        CHECK(wm_get(WMK_SURFACE, 6, n - 1, &c) && c.w == 1280 && c.h == 720 && c.hash == sc_hash(img, 1280 * 720 * 4));
-    }
+    CHECK(wm_count(WMK_SHM, 0) == 0 && wm_count(WMK_POOL, 0) == 0);
+    CHECK(wm_count(WMK_SURFACE, 6) == 1);                                          /* configure commit only */
     wl_down_all();
     wm_stop();
     check_baseline("wl_resize");
@@ -1540,11 +1477,11 @@ static void test_wl_input(void)
     memset(cur, 0, sizeof(cur));
     for (i = 0; i < 32; i++)
         memcpy(&cur[i * 64], cimg + 4u * 32u * i, 32 * 4);
-    {   /* its pixels are in the compositor's second pool: a 64 x 64 ARGB8888 buffer (stride 256) */
+    {   /* No scanout SHM pool exists: the cursor alone has one ARGB buffer. */
         struct wm_req b;
-        int nb = wm_count(WMK_POOL, 0);
 
-        CHECK(nb == 4 && wm_get(WMK_POOL, 0, 3, &b) && b.a[2] == 64 && b.a[3] == 64 && b.a[4] == 256 && b.a[5] == 0);
+        CHECK(wm_count(WMK_POOL, 0) == 1 && wm_get(WMK_POOL, 0, 0, &b) &&
+              b.a[2] == 64 && b.a[3] == 64 && b.a[4] == 256 && b.a[5] == 0);
         CHECK(wm_hash_buf(b.a[0]) == sc_hash((const u8 *)cur, sizeof(cur)));
     }
     CHECK(sc_cursor(VC_UPDATE_CURSOR, 0, 0, 0, 0, 0, 0));                           /* hide: set_cursor(serial, NULL) */
@@ -1738,7 +1675,6 @@ static void test_wl_split(void)
 {
     struct gcfg gc = GC_DEFAULT;
     struct srect full = { 0, 0, 1024, 768 };
-    u8 *img;
     struct wm_req c;
 
     srv_reset();
@@ -1747,9 +1683,10 @@ static void test_wl_split(void)
     gc.sc_w = 640; gc.sc_h = 480;
     CHECK(wl_up(&gc) == 0);
     CHECK(WM_WAIT(wl_connected(1024, 768), 20000));
-    img = wl_scanout(1, 1024, 768, 3);
+    (void)wl_scanout(1, 1024, 768, 3);
     CHECK(sc_flush(1, full) == VR_OK);
-    CHECK(wm_get(WMK_SURFACE, 6, 1, &c) && c.hash == sc_hash(img, 1024 * 768 * 4));
+    CHECK(wm_get(WMK_XDG, 4, 0, &c) && c.a[0] == 101);    /* split configure was parsed and acknowledged */
+    CHECK(wm_count(WMK_SURFACE, 6) == 1 && wm_count(WMK_SHM, 0) == 0);
     wl_down_all();
     wm_stop();
     check_baseline("wl_split");

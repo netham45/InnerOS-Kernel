@@ -12,6 +12,8 @@ PF_KIND(DRM_ATOMIC_PLANE, 0x50a, "a=atomic state cookie; b=DRM plane ID; c=old r
 PF_KIND(DRM_ATOMIC_TAIL, 0x50b, "a=atomic state cookie; b=0; c=0")
 PF_KIND(DRM_RESOURCE_FLUSH, 0x50c, "a=virtio resource ID; b=control queue sequence; c=wire fence ID or 0")
 PF_KIND(DRM_SCANOUT, 0x50d, "a=virtio resource ID; b=control queue sequence; c=scanout index")
+PF_KIND(DRM_VBLANK_PHASE, 0x50e, "a=signed timer phase error ns; b=last real VideoOut flip guest ns; c=grid vblank guest ns")
+PF_KIND(DRM_FLIP_EVENT_LATENCY, 0x50f, "a=event delivery minus grid vblank ns; b=wire fence ID; c=grid vblank guest ns")
 PF_KIND(DRM_FENCE_SIGNAL, 0x510, "a=wire fence ID or 0; b=dma-fence context; c=dma-fence sequence")
 PF_KIND(DRM_FENCE_WAIT_BEGIN, 0x511, "a=wire fence ID or 0; b=dma-fence context; c=dma-fence sequence")
 PF_KIND(DRM_FENCE_WAKE, 0x512, "a=wire fence ID or 0; b=dma-fence context; c=dma-fence sequence (tid is the waiter)")

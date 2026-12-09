@@ -615,7 +615,7 @@ static int pci_probe(void)
     CHECK(ttl != 0);
     CHECK(g_cap_common[3] && g_cap_common[0] == 0 && g_cap_common[1] == PCI_COMMON && g_cap_common[2] >= 56);
     CHECK(g_cap_isr[3] && g_cap_isr[0] == 0 && g_cap_isr[1] == PCI_ISR && g_cap_isr[2] >= 1);
-    CHECK(g_cap_dev[3] && g_cap_dev[0] == 0 && g_cap_dev[1] == PCI_DEVCFG && g_cap_dev[2] == 16);
+    CHECK(g_cap_dev[3] && g_cap_dev[0] == 0 && g_cap_dev[1] == PCI_DEVCFG && g_cap_dev[2] == 32);
     CHECK(g_cap_notify[3] && g_cap_notify[0] == 0 && g_cap_notify[1] == PCI_NOTIFY && g_notify_mult == 4 && notify_len >= 4 * 2);
     CHECK(g_shm_found && g_shm_off == 0 && g_shm_len > 0 && g_bar2_size >= g_shm_len && (g_bar2_size & (g_bar2_size - 1)) == 0);
     {

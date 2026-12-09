@@ -825,7 +825,7 @@ struct gpu_res {
 
 /* ---- scanout (dev_gpu_scanout.c; plan 3.20) ----------------------------------------------------------------------------------------------------------- */
 #define GPU_SC_NBUF       3u
-#define GPU_ZC_CACHE      4u       /* scanout images kept exported + imported (the guest cycles 2-3 framebuffers) */
+#define GPU_ZC_CACHE      32u      /* maximum distinct scanout images retained; active rotation grows from eight */
 #define GPU_SC_MAX_PIXELS (3840ull * 2160ull)
 #define GPU_SC_CURSOR_DIM 64u
 #define GPU_BACKING_MAX   32768u       /* entries of one RESOURCE_ATTACH_BACKING */
@@ -872,12 +872,14 @@ struct gpu_scanout {
     u32 pf_gates, pf_gate_resource;
 #endif
     int img_cur;                    /* index into zc_ent of the bound resource's image, -1 none */
-    /* The export cache (docs/PS5_ZERO_COPY_PRESENT.md): up to gpu_zc_cache_max exported + imported scanout images stay alive across SET_SCANOUT rebinds (a guest page-flips between 2-3 framebuffers:
-     * one export + one compositor import per flip was ~22 per second), released on the resource's UNREF / DETACH, an anchor loss, a presenter that failed the image, and LRU eviction. */
+    /* Exported/imported scanout images stay alive across SET_SCANOUT rebinds. The
+     * cache grows with distinct images in the guest's rotation, at least eight;
+     * UNREF/DETACH, anchor loss and LRU eviction release stale entries. */
     struct gpu_zc_ent { u32 res, w, h, n, stamp; int used, imported; u64 handle; u32 desc[VT_SCANOUT_DESC_MAX];
         u32 ctx_slot, ctx_gen, blob_stride, blob_off, blob_fmt, src_w, src_h;
         struct vgpu_rect crop;
     } zc_ent[GPU_ZC_CACHE];
+    u32 zc_limit;                   /* adaptive cache occupancy target, initially eight */
     u32 zc_clock;
     const struct gpu_pres_ops *pres;
     void *pres_ctx;
@@ -941,7 +943,7 @@ struct gpu_scanout {
 
 struct gpu_dev {
     struct dev_vdev dev;            /* first member: dev_virtio's release frees the container */
-    u8 config[16] __attribute__((aligned(8)));   /* struct virtio_gpu_config: events_read, events_clear, num_scanouts, num_capsets */
+    u8 config[32] __attribute__((aligned(8)));   /* virtio_gpu_config (16), private ABI v1 at 16, phase sequence at 20, vblank ns at 24 */
     struct lkl_gpu_cfg cfg;         /* validated copy: max_contexts, region_bytes and io_timeout_ms filled in */
     void *lock;                     /* lkl_host_hlock: inbox, free list, event queue and the flags below; every section is a few instructions */
     u32 kick, done;                 /* bumped (then lkl_host_wake) for every change the worker must look at / when the open request finished */
@@ -1087,6 +1089,7 @@ void sc_readback_done(struct gpu_dev *g);                       /* worker consum
 void sc_tick(struct gpu_dev *g);                                    /* run due timers */
 /* presenter -> core (worker thread only) */
 void gpu_sc_img_done(struct gpu_dev *g, u64 handle, u32 seq);        /* zero-copy: the flip of frame `seq` of image `handle` completed on the display */
+void gpu_sc_img_timeout(struct gpu_dev *g, u64 handle, u32 seq);    /* fail an unanswered flush without unbinding the cached image */
 void gpu_sc_img_idle(struct gpu_dev *g);                             /* zero-copy: an image's pending present was answered / retried: a held flush may be presented now */
 void gpu_sc_zc_presenter_reset(struct gpu_dev *g);                   /* the presenter's connection was re-made: every cached image must be imported again (lazily; the bound one now) */
 int  gpu_sc_zc_desc(struct gpu_dev *g, u64 handle, const u32 **desc, u32 *n, u32 *w, u32 *h);   /* the cached image's description (the presenter's retry of a transient import refusal) */

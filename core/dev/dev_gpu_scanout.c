@@ -993,6 +993,10 @@ sc_zc_bind(struct gpu_dev *g, struct gpu_res *r)
         return GB_EINVAL;
     if (lim < 1u || lim > GPU_ZC_CACHE)
         lim = GPU_ZC_CACHE;
+    if (sc->zc_limit < 8u)
+        sc->zc_limit = 8u;
+    if (lim > sc->zc_limit)
+        sc->zc_limit = lim;
     idx = sc_zc_find(sc, r);
     if (idx < 0) {
         u32 used = 0;
@@ -1003,6 +1007,9 @@ sc_zc_bind(struct gpu_dev *g, struct gpu_res *r)
         for (i = 0; i < GPU_ZC_CACHE; i++)
             if (sc->zc_ent[i].used)
                 used++;
+        if (used >= sc->zc_limit && sc->zc_limit < GPU_ZC_CACHE)
+            sc->zc_limit++;                          /* new distinct image: grow before evicting a rotating guest framebuffer */
+        lim = sc->zc_limit;
         while (used >= lim) {                                   /* LRU: the least recently bound image goes */
             int victim = -1;
 
@@ -1077,8 +1084,8 @@ sc_zc_fail(struct gpu_dev *g)
     dev_memset(&sc->wait_dmg, 0, sizeof(sc->wait_dmg));
 }
 
-/* Show the merged waiting flushes as one frame of the exported image: the writers' fences retired already (sc_wait_writers), so the image holds the final frame.  The flushes are answered when
- * the presenter reports the flip complete (gpu_sc_img_done); infl_idx = 0 only marks "a frame is in flight" (no presenter buffer is used). */
+/* Show merged flushes as one exported frame after its writers' fences retire.
+ * The presenter answers after its render releases the image, before VideoOut flips. */
 static void
 sc_zc_pump(struct gpu_dev *g, struct gpu_res *r, int src_ok)
 {
@@ -1118,7 +1125,7 @@ sc_zc_pump(struct gpu_dev *g, struct gpu_res *r, int src_ok)
         sc_zc_fail(g);
         return;
     }
-    GTL(GTL_PR1, 0);                                   /* present sent: fd = present -> the compositor's done(seq) = the VideoOut flip latency */
+    GTL(GTL_PR1, 0);                                   /* present sent; done(seq) measures render-release latency, not VideoOut flip latency */
     GPIPE_PRESENTED();
     GST_ADD(g, sc_frames, 1);
     sc->last_src = sc->bound;
@@ -1139,6 +1146,23 @@ gpu_sc_img_done(struct gpu_dev *g, u64 handle, u32 seq)
     GTL(GTL_FRAME_DONE, 0);
     GPU_PF_DO(sc_pf_end(sc, GPF_FRAME_CALLBACK));
     GPIPE_DONE(g);
+    sc->infl_idx = -1;
+    list_complete(g, &sc->infl_head, &sc->infl_tail);
+    sc_pump(g);
+}
+
+void
+gpu_sc_img_timeout(struct gpu_dev *g, u64 handle, u32 seq)
+{
+    struct gpu_scanout *sc = &g->sc;
+    struct gpu_job *j;
+
+    if (!sc->zc || handle != sc->img_handle || seq != sc->img_seq || sc->infl_idx < 0)
+        return;
+    GPU_PF_DO(sc_pf_end(sc, GPF_FRAME_DROP));
+    GPIPE_NOTE(GPN_DROPPED);
+    for (j = sc->infl_head; j != NULL; j = j->snext)
+        j->resp_type = VGPU_RESP_ERR_UNSPEC;
     sc->infl_idx = -1;
     list_complete(g, &sc->infl_head, &sc->infl_tail);
     sc_pump(g);

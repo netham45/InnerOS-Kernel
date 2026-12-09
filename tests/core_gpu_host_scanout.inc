@@ -630,8 +630,8 @@ static u64 blob_frame_hash(u64 blob_id, u32 stride, u32 offset, struct srect r, 
 static void test_scanout_blob(void)
 {
     struct gcfg gc = GC_DEFAULT;
-    struct srect full = { 0, 0, 64, 48 }, sub = { 8, 4, 32, 24 };
-    struct lkl_gpu_stats s0, s1;
+    struct srect full = { 0, 0, 64, 48 };
+    struct lkl_gpu_stats s0;
     u64 id1 = 0x00c0ffee12345678ull;
 
     gc.flags = LKL_GPU_F_SCANOUT_CRC;
@@ -660,59 +660,15 @@ static void test_scanout_blob(void)
     }
     s0 = gs();
     CHECK(s0.sc_blob_binds == 0);
-    /* a blob framebuffer, tightly packed */
-    CHECK(sc_set_blob(20, full, 64, 48, 2, 256, 0) == VR_OK);
-    CHECK(sc_flush(20, full) == VR_OK);
-    s1 = gs();
-    CHECK(s1.sc_blob_binds == 1 && s1.sc_frames == s0.sc_frames + 1 && s1.sc_crc == blob_frame_hash(id1, 256, 0, full, 64));
-    CHECK(sc_flush(20, (struct srect){ 0, 0, 65, 48 }) == VR_BAD_PARAM);          /* a flush outside the framebuffer */
+    /* This server does not offer scanout exports. A validated blob bind must
+     * fail rather than reverting to CPU copying or reporting a shown frame. */
+    CHECK(sc_set_blob(20, full, 64, 48, 2, 256, 0) == VR_UNSPEC);
+    CHECK(gs().sc_blob_binds == s0.sc_blob_binds && gs().sc_frames == s0.sc_frames);
+    CHECK(gs().sc_copy_bytes == s0.sc_copy_bytes);
+    CHECK(sc_flush(20, full) == VR_OK);                                          /* no bound image */
     CHECK(sc_flush(99, full) == VR_BAD_RES);
-    /* a wider pitch, a start offset, a sub-rectangle of the framebuffer: the shown size changes (new presenter buffers) */
-    CHECK(sc_set_blob(20, sub, 64, 48, 1, 320, 128) == VR_OK);                    /* ARGB: the pixels are shown as they are */
-    CHECK(sc_flush(20, sub) == VR_OK);
-    s1 = gs();
-    CHECK(s1.sc_blob_binds == 2 && s1.sc_crc == blob_frame_hash(id1, 320, 128, sub, 64));
-    CHECK(s1.sc_copy_bytes - s0.sc_copy_bytes >= 4ull * 64 * 48 + 4ull * 32 * 24);
-    {   /* a partial flush copies only the damage once every buffer holds the frame */
-        struct srect part = { 4, 4, 8, 8 };
-
-        s0 = gs();
-        CHECK(sc_flush(20, part) == VR_OK);                                       /* the buffer that never held a frame gets all of it ... */
-        CHECK(sc_flush(20, part) == VR_OK && sc_flush(20, part) == VR_OK && sc_flush(20, part) == VR_OK);   /* ... then only the damage, clipped to the shown area (x 8..12) */
-        s1 = gs();
-        CHECK(s1.sc_copy_bytes - s0.sc_copy_bytes == 4ull * 32 * 24 + 3 * 4ull * 4 * 8);
-        CHECK(s1.sc_crc == blob_frame_hash(id1, 320, 128, sub, 64));
-    }
-    /* the same binding again is a no-op; another flush of a blob that is not bound completes at once */
-    s0 = gs();
-    CHECK(sc_set_blob(20, sub, 64, 48, 1, 320, 128) == VR_OK && gs().sc_blob_binds == s0.sc_blob_binds);
-    CHECK(c_blob(1, 21, 2, 3, id1 + 1, 64 * 48 * 4, 0) == VR_OK);
-    CHECK(sc_flush(21, full) == VR_OK);
-    /* the bound blob goes away: the scanout is unbound, nothing leaks, held flushes complete */
-    {
-        struct vh hd;
-        struct { struct vh hd; u32 id, pad; } u;
-        u32 st;
-
-        (void)hd;
-        mkh(&u.hd, VC_UNREF, 0, 0, 0, 0);
-        u.id = 20; u.pad = 0;
-        st = vg_sync(&u, sizeof(u), NULL, 0, NULL, NULL);
-        CHECK(st == VR_OK);
-    }
-    s0 = gs();
-    CHECK(sc_flush(20, sub) == VR_BAD_RES);
-    CHECK(sc_set_scanout(0, 0, full) == VR_OK);                                   /* unbind (nothing bound any more) */
-    /* rebinding a 2D resource after a blob works and shows the 2D pixels */
-    {
-        u8 *img = ram_alloc(8 * 8 * 4, 4096);
-        struct srect r8 = { 0, 0, 8, 8 };
-
-        sc_pixels(img, 8, r8, 6);
-        CHECK(sc_attach(1, img, 8 * 8 * 4, NULL, 0) == VR_OK && sc_set_scanout(0, 1, r8) == VR_OK && sc_flush(1, r8) == VR_OK);
-        CHECK(gs().sc_crc == sc_hash(img, 8 * 8 * 4));
-    }
-    CHECK(c_simple(VC_UNREF, 0, 1, 0) == VR_OK && c_simple(VC_UNREF, 0, 21, 0) == VR_OK);
+    CHECK(c_simple(VC_UNREF, 0, 20, 0) == VR_OK);
+    CHECK(c_simple(VC_UNREF, 0, 1, 0) == VR_OK);
     CHECK(gs().fences_pending == 0);
     gpu_down();
     check_baseline("scanout_blob");

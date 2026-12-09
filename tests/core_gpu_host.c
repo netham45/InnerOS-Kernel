@@ -106,7 +106,7 @@ static void run(const char *name, void (*fn)(void))
     __atomic_store_n(&gpu_staging, LKL_GPU_STAGING, __ATOMIC_SEQ_CST);
     __atomic_store_n(&gpu_zc_present, LKL_GPU_ZC_PRESENT, __ATOMIC_SEQ_CST);
     __atomic_store_n(&gpu_virgl_gate_ms, GPU_VIRGL_GATE_MS, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&gpu_zc_cache_max, GPU_ZC_CACHE, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gpu_zc_cache_max, 8u, __ATOMIC_SEQ_CST);
     fprintf(stderr, "[%s] %s %.2fs\n", __atomic_load_n(&g_fail, __ATOMIC_RELAXED) == f0 ? " ok " : "FAIL", name, (double)(now_ns() - t0) / 1e9);
 }
 

@@ -514,11 +514,9 @@ bar0_write_unlocked(void *data, int offset, void *res, int size)
 
         if (dev->config_len <= 0 || rel + size > dev->config_len)
             return -LKL_EINVAL;
-#ifdef LKL_SMP
         if (dev->device_id == DEV_VIRTIO_ID_GPU &&
             (rel < 4 || rel + size > 8))
             return -LKL_EINVAL;
-#endif
 #ifdef LKL_SMP
         for (i = 0; i < size; i++)
             __atomic_store_n((u8 *)dev->config_data + rel + i, ((u8 *)res)[i], __ATOMIC_RELAXED);

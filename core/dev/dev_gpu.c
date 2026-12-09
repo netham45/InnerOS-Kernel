@@ -1900,7 +1900,7 @@ u32 gpu_staging = LKL_GPU_STAGING;
 u32 gpu_zc_present = LKL_GPU_ZC_PRESENT;
 u32 gpu_skipped_transfers;
 #ifndef LKL_GPU_ZC_CACHE_MAX
-#define LKL_GPU_ZC_CACHE_MAX GPU_ZC_CACHE      /* -DLKL_GPU_ZC_CACHE_MAX=1: every SET_SCANOUT rebind exports and imports again (the hwgl13x behaviour): an A/B knob for the console */
+#define LKL_GPU_ZC_CACHE_MAX 8u             /* minimum cache occupancy; grows when the guest binds more distinct images */
 #endif
 u32 gpu_zc_cache_max = LKL_GPU_ZC_CACHE_MAX;
 u32 gpu_virgl_gate_ms = GPU_VIRGL_GATE_MS;
@@ -4509,6 +4509,7 @@ lkl_dev_gpu_add(const struct lkl_gpu_cfg *cfg, int *id_out)
     sc_init(g);
     g->config[8] = g->sc.cfg_w != 0 ? 1 : 0;        /* num_scanouts (plan 3.20: one, opt-in) */
     g->config[12] = 1;                              /* num_capsets = 1 */
+    g->config[16] = 1;                              /* LKL private vblank config ABI v1 */
     g->dev.device_id = DEV_VIRTIO_ID_GPU;
     g->dev.device_features = (1ull << VGPU_F_VIRGL) | (1ull << VGPU_F_RESOURCE_BLOB) | (1ull << VGPU_F_CONTEXT_INIT);
     if (gpu_edid_enable != 0 && g->sc.cfg_w != 0)

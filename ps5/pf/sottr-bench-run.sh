@@ -2,14 +2,19 @@
 # Run from this checkout; the runner and all captures run on kvmhost.
 # Native PF capture is mandatory: use manager/frontend/core with PF enabled.
 # On kvmhost use --on-kvmhost to run directly in this checkout.
-# Usage: sottr-bench-run.sh [--detach] [--dry-run|--at-display] [--managed ELF SHA256|--poweroff] [--trace] [--guestpc] [--require-high-donation]
+# Usage: sottr-bench-run.sh [--detach] [--dry-run|--at-display] [--managed ELF SHA256|--poweroff] [--trace] [--guestpc] [--require-high-donation] [--manual-game]
 # --at-display           Resume on Display & Graphics without menu navigation.
 # --managed ELF SHA256   Verify the ELF on kvmhost, launch, boot, then shut down.
-# --poweroff             Quit, power off and confirm manager idle after a score.
+# --poweroff             Power off and confirm manager idle after a score or manual stop.
 # --trace                Use the checked-in continuous scheduler tracer and analyzer.
 # --detach               Return immediately; the kvmhost job writes result.json.
 # --guestpc              Wait up to 30s at the menu for a native sample matching SOTTR.exe.
 # --require-high-donation  Managed only: validate three high 1 GiB extents and capture read-only prelaunch state.
+# --manual-game          Managed high-donation capture without Steam/game input; the user plays.
+#                        Stop via `touch "$OUT/manual-stop"` on kvmhost to fetch symbols and power off.
+# --capture-session      Managed manual capture: no game automation; stop with manual-stop,
+#                        then request the manager's clean /api/shutdown.
+#                        GUEST_INSTALL and GUEST_USER select the installed guest (default kubuntu).
 # OUT=/absolute/path     New capture directory on kvmhost (default: state/sottr/runs).
 # BOOT_TIMEOUT=120       Seconds allowed for Kubuntu Plasma to become reachable.
 # START_TIMEOUT=180      Seconds allowed from Steam launch to benchmark start.
@@ -764,10 +769,10 @@ host_main() {
     local config=${XDG_CONFIG_HOME:-$HOME/.config}/sottr state=${XDG_STATE_HOME:-$HOME/.local/state}/sottr
     local askpass=${GUEST_ASKPASS:-$config/guest-askpass.sh} cookie=${MANAGER_COOKIE:-$config/manager.cookies}
     local login=${MANAGER_LOGIN:-$config/manager-login.json}
-    local target=kubuntu@${PS5_HOST:-192.168.3.211} port=${SSHPORT:-22}
+    local target=${GUEST_USER:-kubuntu}@${PS5_HOST:-192.168.3.211} port=${SSHPORT:-22}
     local manager=http://${PS5_HOST:-192.168.3.211}:9640
     local step=host-preflight out remote='' rc=0 fetch_rc=0 at_display=0 poweroff=0 use_trace=0 guestpc_gate=0
-    local native_pid='' gate_pid=''
+    local native_pid='' gate_pid='' manual_game=0 capture_session=0
     local require_high_donation=0
     local bundle='' digest='' console old pid='' actual name code status until uid
     local runner_dir tick host_start step_start boot_start=-1
@@ -793,6 +798,8 @@ host_main() {
             --trace) use_trace=1 ;;
             --guestpc) guestpc_gate=1 ;;
             --require-high-donation) require_high_donation=1 ;;
+            --manual-game) manual_game=1 ;;
+            --capture-session) capture_session=1; manual_game=1 ;;
             --managed)
                 [[ $# -ge 3 ]] || { log 'FAILED usage: --managed requires ELF and SHA256'; return 2; }
                 bundle=$2; digest=$3; poweroff=1; shift 2 ;;
@@ -824,6 +831,15 @@ host_main() {
         [[ -n "$bundle" ]] || { log 'FAILED host-preflight: --require-high-donation requires --managed'; return 2; }
         [[ -z "$trace_script" ]] && (( ! guestpc_gate )) ||
             { log 'FAILED host-preflight: high-donation run cannot enable trace or guestpc sampling'; return 2; }
+    fi
+    if (( manual_game )); then
+        if (( capture_session )); then
+            [[ -n "$bundle" && -z "$capture_cmd" && -z "$capture_ready_file" && "$at_display" == 0 ]] ||
+                { log 'FAILED host-preflight: capture-session needs managed launch without game capture or display resume'; return 2; }
+        else
+            (( require_high_donation )) && [[ -z "$capture_cmd" && -z "$capture_ready_file" && "$at_display" == 0 ]] ||
+                { log 'FAILED host-preflight: --manual-game needs managed high donation, without game capture or display resume'; return 2; }
+        fi
     fi
     if [[ -n "$trace_script" ]]; then
         [[ -r "$trace_script" && -z "$capture_cmd" && -z "$capture_ready_file" ]] ||
@@ -980,9 +996,22 @@ print("TRACEFS_SNAPSHOT " + json.dumps(data), flush=True)
 PY
     }
     poweroff_guest() {
+        if (( capture_session )); then
+            local code
+            code=$(manager_api -X POST -d '{}' -o "$out/shutdown-response.json" -w '%{http_code}' "$manager/api/shutdown") ||
+                { log 'Manager clean shutdown request failed'; return 1; }
+            [[ "$code" == 200 || "$code" == 202 ]] ||
+                { log "Manager clean shutdown rejected (HTTP $code)"; return 1; }
+            log "MANAGER_CLEAN_SHUTDOWN_ACCEPTED http=$code"
+        else
         host_stage quit-and-poweroff
-        guest_command 15 'p=$(pgrep -u "$UID" -x SOTTR.exe || :); if [ -n "$p" ]; then kill -TERM $p; fi; sudo -A systemctl poweroff' ||
+        local shutdown='sudo -A systemctl poweroff'
+        if (( ! manual_game )); then
+            shutdown='p=$(pgrep -u "$UID" -x SOTTR.exe || :); if [ -n "$p" ]; then kill -TERM $p; fi; sudo -A systemctl poweroff'
+        fi
+        guest_command 15 "$shutdown" ||
             log 'Poweroff SSH closed; checking manager state'
+        fi
         host_stage confirm-dashboard
         local status until
         monoclock; until=$((tick + 75))
@@ -1171,7 +1200,7 @@ PY
         host_stage boot-post
         monoclock; boot_start=$tick
         code=$(manager_api -H 'Content-Type: application/json' -X POST -d '{}' -o "$out/boot-response.json" \
-            -w '%{http_code}' "$manager/api/run/kubuntu")
+            -w '%{http_code}' "$manager/api/run/${GUEST_INSTALL:-kubuntu}")
         [[ "$code" == 202 ]] || { log "Expected boot HTTP 202, got $code"; exit 1; }
         log "BOOT_ACCEPTED manager_pid=$pid http=$code"
     fi
@@ -1202,12 +1231,15 @@ PY
     }
     {
         printf 'set -e; umask 077; export TZ=UTC LC_ALL=C; root=%q; mkdir -- "$root" "$root/artifacts"\n' "$remote"
-        declare -f stage_helpers
-        printf 'stage_helpers %q\n' "$remote"
-        printf 'cat > %q <<\x27RUNNER\x27\n' "$remote/runner.sh"
-        printf 'export TZ=UTC LC_ALL=C.UTF-8\n'
-        declare -f log monoclock guest_main
-        printf 'guest_main %q %q %q %q %q %q %q\nRUNNER\n' "$remote" "$start_timeout" "$score_timeout" "$capture_cmd" "$capture_ready_file" "$at_display" "$guestpc_gate"
+        printf 'manual_game=%d\n' "$manual_game"
+        if (( ! manual_game )); then
+            declare -f stage_helpers
+            printf 'stage_helpers %q\n' "$remote"
+            printf 'cat > %q <<\x27RUNNER\x27\n' "$remote/runner.sh"
+            printf 'export TZ=UTC LC_ALL=C.UTF-8\n'
+            declare -f log monoclock guest_main
+            printf 'guest_main %q %q %q %q %q %q %q\nRUNNER\n' "$remote" "$start_timeout" "$score_timeout" "$capture_cmd" "$capture_ready_file" "$at_display" "$guestpc_gate"
+        fi
         # Stage credentials privately through SSH stdin, never in arguments.
         printf 'cat > %q <<\x27ASKPASS\x27\n' "$remote/askpass"
         cat -- "$askpass"
@@ -1227,13 +1259,15 @@ snapshot=$root/prelaunch
 mkdir -- "$snapshot"
 sudo -A find /etc -xdev -newermt '2026-12-08 03:00' -printf '%TY-%Tm-%Td %TT %p\n' > "$snapshot/etc-since-0300.txt"
 sudo -A find /etc -xdev -printf '%T@ %p\n' > "$snapshot/etc-all-mtimes.txt"
-python3 "$root/steam-state.py" > "$snapshot/steam-state.json"
 sudo -A python3 "$root/steam-state.py" --trace-state > "$snapshot/tracefs-state.json"
-steamapps=$HOME/.local/share/Steam/steamapps
-for dir in "$steamapps/shadercache/750920" "$steamapps/compatdata/750920"; do
-    printf '=== %s ===\n' "$dir"
-    ls -la --time-style=full-iso -- "$dir" 2>&1 || :
-done > "$snapshot/steam-cache-metadata.txt"
+if (( ! manual_game )); then
+    python3 "$root/steam-state.py" > "$snapshot/steam-state.json"
+    steamapps=$HOME/.local/share/Steam/steamapps
+    for dir in "$steamapps/shadercache/750920" "$steamapps/compatdata/750920"; do
+        printf '=== %s ===\n' "$dir"
+        ls -la --time-style=full-iso -- "$dir" 2>&1 || :
+    done > "$snapshot/steam-cache-metadata.txt"
+fi
 tar -C "$snapshot" -czf - .
 PRELAUNCH
         fi
@@ -1245,34 +1279,41 @@ PRELAUNCH
         exit 3
     fi
 
-    host_stage guest-run
-    if (( guestpc_gate )); then publish_guestpc 9>&- & gate_pid=$!; fi
-    plasma_command 0 "bash '$remote/runner.sh'" 2>&1 | tee "$out/run.log" || rc=$?
-    host_stage fetch-artifacts
-    transport scp -r -P "$port" "${ssh_opts[@]}" "$target:$remote/artifacts" "$out/" </dev/null || fetch_rc=$?
-    if [[ -n "$trace_script" ]] && grep -Fq 'Capture PID ' "$out/run.log"; then
-        host_stage fetch-trace
-        if ! guest_command 55 "sudo -A tar -C '/var/tmp/${remote##*/}-capture' -czf - ." > "$out/ftrace.tar.gz"; then
-            log "Capture remains on the guest disk at /var/tmp/${remote##*/}-capture"
-            if (( rc == 0 )); then exit 1; fi
-        else
-            mkdir -- "$out/ftrace"
-            tar -xzf "$out/ftrace.tar.gz" -C "$out/ftrace"
-            if [[ -n "$trace_analyzer" ]]; then
-                host_stage analyze-trace
-                python3 "$trace_analyzer" "$out/ftrace" > "$out/offcpu-analysis.txt"
+    if (( manual_game )); then
+        host_stage manual-game-wait
+        log "MANUAL_GAME_READY stop_file=$out/manual-stop"
+        until [[ -e "$out/manual-stop" ]]; do sleep 1; done
+    else
+        host_stage guest-run
+        if (( guestpc_gate )); then publish_guestpc 9>&- & gate_pid=$!; fi
+        plasma_command 0 "bash '$remote/runner.sh'" 2>&1 | tee "$out/run.log" || rc=$?
+        host_stage fetch-artifacts
+        transport scp -r -P "$port" "${ssh_opts[@]}" "$target:$remote/artifacts" "$out/" </dev/null || fetch_rc=$?
+        if [[ -n "$trace_script" ]] && grep -Fq 'Capture PID ' "$out/run.log"; then
+            host_stage fetch-trace
+            if ! guest_command 55 "sudo -A tar -C '/var/tmp/${remote##*/}-capture' -czf - ." > "$out/ftrace.tar.gz"; then
+                log "Capture remains on the guest disk at /var/tmp/${remote##*/}-capture"
+                if (( rc == 0 )); then exit 1; fi
+            else
+                mkdir -- "$out/ftrace"
+                tar -xzf "$out/ftrace.tar.gz" -C "$out/ftrace"
+                if [[ -n "$trace_analyzer" ]]; then
+                    host_stage analyze-trace
+                    python3 "$trace_analyzer" "$out/ftrace" > "$out/offcpu-analysis.txt"
+                fi
             fi
         fi
+        if (( rc != 0 )); then step=guest-run; exit "$rc"; fi
+        (( fetch_rc == 0 )) || exit "$fetch_rc"
     fi
-    if (( rc != 0 )); then step=guest-run; exit "$rc"; fi
-    (( fetch_rc == 0 )) || exit "$fetch_rc"
-    # Keep the native session/collector alive for the window containing the
-    # end of the benchmark to print. This is outside the measured interval.
-    host_stage native-pf-drain
-    sleep 4
-    # PF path metadata names guest filesystem paths, not kvmhost binaries.
-    # Preserve each mapped regular file at its original guest path.
-    if [[ -s "$out/pf.log" ]]; then
+    # Keep the native collector attached through the final PF print window
+    # before fetching guest symbols; this is outside any measured interval.
+    if (( ! capture_session )); then
+        host_stage native-pf-drain
+        sleep 4
+        # PF path metadata names guest filesystem paths, not kvmhost binaries.
+        # Preserve each mapped regular file at its original guest path.
+        if [[ -s "$out/pf.log" ]]; then
         host_stage fetch-symbols
         python3 - "$out/pf.log" > "$out/symbol-paths.txt" <<'PY'
 import re
@@ -1336,6 +1377,7 @@ PY
             tar -xzf "$out/guest-symbols.tar.gz" -C "$out/symbols" ||
                 log 'Guest symbols archive incomplete; see symbol-fetch.log'
         fi
+    fi
     fi
     if (( poweroff )); then poweroff_guest; fi
     monoclock

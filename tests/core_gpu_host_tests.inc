@@ -82,8 +82,11 @@ static void test_identity(void)
     for (i = 0; i < 4; i++)
         CHECK(mmio_rc(R_CONFIG + 4u * (u32)i, &cfgw[i], 4, 0) == 0);
     CHECK(cfgw[0] == 0 && cfgw[1] == 0 && cfgw[2] == 0 && cfgw[3] == 1);          /* events_read, events_clear, num_scanouts = 0, num_capsets = 1 */
-    v = 0;
-    CHECK(mmio_rc(R_CONFIG + 16, &v, 4, 0) != 0);
+    CHECK(mmio_rc(R_CONFIG + 16, &v, 4, 0) == 0 && v == 1);                       /* private vblank ABI v1 */
+    CHECK(mmio_rc(R_CONFIG + 20, &v, 4, 0) == 0 && v == 0);                       /* publication sequence */
+    CHECK(mmio_rc(R_CONFIG + 24, &v, 4, 0) == 0 && v == 0);                       /* no VideoOut phase yet */
+    CHECK(mmio_rc(R_CONFIG + 28, &v, 4, 0) == 0 && v == 0);
+    CHECK(mmio_rc(R_CONFIG + 32, &v, 4, 0) != 0);
     CHECK(mmio_rc(R_CONFIG + 4, &v, 4, 1) == 0);                                    /* events_clear */
     /* the shared memory regions: id 1 = the host-visible blob window, everything else absent (length ~0) */
     mmio_w(R_SHM_SEL, 1);

@@ -30,6 +30,7 @@
 #include <linux/pci.h>
 #include <linux/poll.h>
 #include <linux/wait.h>
+#include <linux/virtio_config.h>
 
 #include <drm/drm.h>
 #include <drm/drm_aperture.h>
@@ -67,6 +68,51 @@ static int virtio_gpu_pci_quirk(struct drm_device *dev)
 	return 0;
 }
 
+struct virtio_gpu_vblank_config {
+	struct virtio_gpu_config gpu;
+	__le32 abi;
+	__le32 sequence;
+	__le64 timestamp_ns;
+};
+
+static void virtio_gpu_vblank_phase_work(struct work_struct *work)
+{
+	struct virtio_gpu_device *vgdev =
+		container_of(work, struct virtio_gpu_device, vblank_phase_work);
+	u32 abi, before, after;
+	__le64 stamp;
+	int retry;
+
+	virtio_cread_le(vgdev->vdev, struct virtio_gpu_vblank_config, abi, &abi);
+	if (abi != 1) {
+		virtio_gpu_vblank_phase_update(vgdev, 0);
+		return;
+	}
+	for (retry = 0; retry < 4; retry++) {
+		virtio_cread_le(vgdev->vdev, struct virtio_gpu_vblank_config,
+				sequence, &before);
+		if (before & 1)
+			continue;
+		virtio_cread_bytes(vgdev->vdev, 24, &stamp, sizeof(stamp));
+		virtio_cread_le(vgdev->vdev, struct virtio_gpu_vblank_config,
+				sequence, &after);
+		if (before == after && !(after & 1)) {
+			virtio_gpu_vblank_phase_update(vgdev, le64_to_cpu(stamp));
+			return;
+		}
+	}
+}
+
+static void virtio_gpu_vblank_phase_stop(struct virtio_gpu_device *vgdev)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&vgdev->vblank_phase_work_lock, flags);
+	WRITE_ONCE(vgdev->vblank_phase_work_ready, false);
+	spin_unlock_irqrestore(&vgdev->vblank_phase_work_lock, flags);
+	cancel_work_sync(&vgdev->vblank_phase_work);
+}
+
 static int virtio_gpu_probe(struct virtio_device *vdev)
 {
 	struct drm_device *dev;
@@ -99,6 +145,15 @@ static int virtio_gpu_probe(struct virtio_device *vdev)
 	ret = virtio_gpu_init(vdev, dev);
 	if (ret)
 		goto err_free;
+	{
+		struct virtio_gpu_device *vgdev = dev->dev_private;
+
+		atomic64_set(&vgdev->vblank_phase_ns, 0);
+		INIT_WORK(&vgdev->vblank_phase_work, virtio_gpu_vblank_phase_work);
+		spin_lock_init(&vgdev->vblank_phase_work_lock);
+		WRITE_ONCE(vgdev->vblank_phase_work_ready, true);
+		schedule_work(&vgdev->vblank_phase_work);
+	}
 
 	ret = drm_dev_register(dev, 0);
 	if (ret)
@@ -108,6 +163,7 @@ static int virtio_gpu_probe(struct virtio_device *vdev)
 	return 0;
 
 err_deinit:
+	virtio_gpu_vblank_phase_stop(dev->dev_private);
 	virtio_gpu_deinit(dev);
 err_free:
 	drm_dev_put(dev);
@@ -120,6 +176,7 @@ static void virtio_gpu_remove(struct virtio_device *vdev)
 
 	drm_dev_unplug(dev);
 	drm_atomic_helper_shutdown(dev);
+	virtio_gpu_vblank_phase_stop(dev->dev_private);
 	virtio_gpu_deinit(dev);
 	drm_dev_put(dev);
 }
@@ -130,6 +187,14 @@ static void virtio_gpu_config_changed(struct virtio_device *vdev)
 	struct virtio_gpu_device *vgdev = dev->dev_private;
 
 	schedule_work(&vgdev->config_changed_work);
+	if (READ_ONCE(vgdev->vblank_phase_work_ready)) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&vgdev->vblank_phase_work_lock, flags);
+		if (vgdev->vblank_phase_work_ready)
+			schedule_work(&vgdev->vblank_phase_work);
+		spin_unlock_irqrestore(&vgdev->vblank_phase_work_lock, flags);
+	}
 }
 
 static struct virtio_device_id id_table[] = {

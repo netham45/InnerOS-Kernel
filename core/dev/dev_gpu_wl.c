@@ -26,8 +26,8 @@
  * FRAMES. The core exports a pinned gpud image (3D, dumb, or Venus blob) and
  * presents its handle via ps5_zc_scanout. This presenter has no fullscreen
  * wl_shm buffers and cannot upload a copied scanout. A failed import refuses
- * the guest flush; done is reported only after the compositor's GPU render
- * and VideoOut flip have completed.
+ * the guest flush; done is reported when the compositor's GPU render stops
+ * reading the image; VideoOut's actual flip is reported independently.
  *
  * INPUT.  Keys: wl_keyboard.key (evdev codes already) -> EV_KEY + SYN_REPORT on the virtio keyboard; leaving the surface releases every key still down.  Pointer: motion -> EV_ABS X / Y scaled
  * from the surface size to 0 .. LKL_INPUT_ABS_MAX, button -> EV_KEY (evdev button codes), scroll -> REL_WHEEL / REL_HWHEEL (axis_discrete steps; continuous axes accumulate 10 px per step),
@@ -51,7 +51,7 @@ static u32 wl_trace_left = WL_TRACE_MAX;
 #define WL_RX_CAP           65536u
 #define WL_MSG_MAX          4096u
 #define WL_TX_CAP           4096u
-#define WL_ZC_TIMEOUT_MS    2000u   /* a present the compositor never answers: terminal (the scanout is unbound, the flushes fail); never completed without a real flip */
+#define WL_ZC_TIMEOUT_MS    2000u   /* retire an unanswered present and retry its cached image on the next flush */
 #define WL_BACKOFF_MIN_MS   500u
 #define WL_BACKOFF_MAX_MS   5000u
 #define WL_HANDSHAKE_MS     5000u
@@ -96,9 +96,9 @@ enum { WS_DOWN = 0, WS_REGISTRY = 1, WS_CONFIGURE = 2, WS_READY = 3 };
 #define WLPTR_RELEASE       1
 #define WLKBD_RELEASE       0
 #define WLZC_CREATE_IMAGE   0       /* ps5_zc_scanout.create_image(new_id, handle_lo, handle_hi, width, height, array<u32> desc) (docs/PS5_ZERO_COPY_PRESENT.md) */
-#define WLZI_PRESENT        0       /* ps5_zc_image.present(seq, x, y, w, h); the core's next wl_surface.commit shows it */
+#define WLZI_PRESENT        0       /* ps5_zc_image.present(seq, x, y, w, h) schedules the output directly */
 #define WLZI_DESTROY        1
-#define WLZI_EV_DONE        0       /* done(seq): the flip of frame seq (or a later one) completed on the display */
+#define WLZI_EV_DONE        0       /* done(seq): rendering has released frame seq (or a later one) */
 #define WLZI_EV_FAILED      1       /* failed(reason): the import was refused / the image is lost (terminal) */
 enum { GL_COMPOSITOR = 0, GL_SHM, GL_WM_BASE, GL_SEAT, GL_OUTPUT, GL_VPTR, GL_ZC, GL_N };
 
@@ -131,6 +131,7 @@ struct wl_pres {
     u32 watch_gen;
     u8 *rx;
     u32 rxlen;
+    struct wl_tx *present_tx;        /* worker-owned reusable message buffer */
     u8 kind[WL_OBJ_MAX], arg[WL_OBJ_MAX];
     u32 hint;                       /* id allocation cursor */
     u32 id_registry, id_compositor, id_shm, id_wm_base, id_seat, id_output, id_surface, id_xdg, id_toplevel, id_pointer, id_keyboard;
@@ -546,8 +547,10 @@ wl_setup(struct gpu_dev *g, struct wl_pres *w)
         e = wl_bind(w, t, w->gname[GL_SEAT], "wl_seat", min_u32(w->gver[GL_SEAT], 5), WK_SEAT, &w->id_seat);
     if (e == 0 && w->gname[GL_OUTPUT] != 0)
         e = wl_bind(w, t, w->gname[GL_OUTPUT], "wl_output", min_u32(w->gver[GL_OUTPUT], 3), WK_OUTPUT, &w->id_output);
-    if (e == 0 && w->gname[GL_ZC] != 0 && __atomic_load_n(&gpu_zc_present, __ATOMIC_RELAXED))
-        e = wl_bind(w, t, w->gname[GL_ZC], "ps5_zc_scanout", 1, WK_ZC_MGR, &w->id_zc_mgr);   /* absent: SET_SCANOUT of a virgl resource fails (no shm fallback) */
+    if (e == 0 && w->gname[GL_ZC] != 0 && __atomic_load_n(&gpu_zc_present, __ATOMIC_RELAXED)) {
+        if (w->gver[GL_ZC] < 2) e = GB_EPROTO;     /* the vblank clock is mandatory for this presenter */
+        else e = wl_bind(w, t, w->gname[GL_ZC], "ps5_zc_scanout", 2, WK_ZC_MGR, &w->id_zc_mgr);
+    }
     if (e == 0 && LKL_TARGET_GUEST_POINTER && w->gname[GL_VPTR] != 0) {
         /* optional: without the manager the guest cursor's position simply stays unforwarded (the image still goes through wl_pointer.set_cursor) */
         e = wl_bind(w, t, w->gname[GL_VPTR], "zwlr_virtual_pointer_manager_v1", 1, WK_VPTR_MGR, &w->id_vptr_mgr);
@@ -668,6 +671,18 @@ release_keys(struct gpu_dev *g, struct wl_pres *w)
     dev_memset(w->keys_down, 0, sizeof(w->keys_down));
 }
 
+/* Config ABI v1: the transport may read a 64-bit field in pieces. Publish an
+ * odd/even sequence around it so the guest work item rejects torn samples. */
+static void
+wl_vblank_publish(struct gpu_dev *g, u64 stamp)
+{
+    u32 *seq = (u32 *)&g->config[20];
+
+    __atomic_add_fetch(seq, 1, __ATOMIC_ACQ_REL);
+    __atomic_store_n((u64 *)&g->config[24], stamp, __ATOMIC_RELEASE);
+    __atomic_add_fetch(seq, 1, __ATOMIC_RELEASE);
+}
+
 static void
 wl_down(struct gpu_dev *g, struct wl_pres *w)
 {
@@ -682,6 +697,10 @@ wl_down(struct gpu_dev *g, struct wl_pres *w)
     release_keys(g, w);
     pool_free(g, &w->cpool);
     wl_forget_objects(w);
+    if (__atomic_load_n((u64 *)&g->config[24], __ATOMIC_RELAXED)) {
+        wl_vblank_publish(g, 0);
+        gpu_cfg_event(g, 0);
+    }
     set_state(w, WS_DOWN);
     if (w->backoff == 0)
         w->backoff = WL_BACKOFF_MIN_MS;
@@ -1229,7 +1248,17 @@ wl_event(struct gpu_dev *g, struct wl_pres *w, u32 obj, u32 op, struct wl_rd *r)
             return 0;
         }
     case WK_ZC_MGR:
-        return 0;
+        if (op == 0) {                              /* vblank(time_lo, time_hi): guest CLOCK_MONOTONIC ns */
+            u64 stamp = rd32(r);
+            stamp |= (u64)rd32(r) << 32;
+            if (r->err) return GB_EPROTO;
+            if (stamp && stamp > __atomic_load_n((u64 *)&g->config[24], __ATOMIC_RELAXED)) {
+                wl_vblank_publish(g, stamp);
+                gpu_cfg_event(g, 0);                /* phase changed, not a display hotplug */
+            }
+            return 0;
+        }
+        return GB_EPROTO;
     case WK_ZC_IMG: {
         struct wl_zc_slot *z = w->arg[obj] < GPU_ZC_CACHE ? &w->zc[w->arg[obj]] : NULL;
 
@@ -1242,7 +1271,7 @@ wl_event(struct gpu_dev *g, struct wl_pres *w, u32 obj, u32 op, struct wl_rd *r)
 
             if (r->err)
                 return GB_EPROTO;
-            if (z->seq != 0 && seq >= z->seq) {     /* the flip of the presented frame (or a later one): the core answers the guest's flushes */
+            if (z->seq != 0 && seq >= z->seq) {     /* render released the presented image: answer its waiting flushes */
                 u32 sq = z->seq;
 
                 z->seq = 0;
@@ -1316,7 +1345,8 @@ wl_parse(struct gpu_dev *g, struct wl_pres *w)
     if (e != 0)
         return e;
     if (off != 0) {
-        dev_memcpy(w->rx, w->rx + off, w->rxlen - off);
+        for (u32 i = 0; i < w->rxlen - off; i++)
+            w->rx[i] = w->rx[off + i];             /* overlap-safe forward move */
         w->rxlen -= off;
     }
     return 0;
@@ -1424,11 +1454,10 @@ wl_zc_send_create(struct gpu_dev *g, struct wl_pres *w, struct wl_zc_slot *z, co
 static int
 wl_zc_send_present(struct gpu_dev *g, struct wl_pres *w, struct wl_zc_slot *z)
 {
-    struct wl_tx *t = dev_alloc(sizeof(*t));
+    struct wl_tx *t = w->present_tx;
     int e;
 
-    if (t == NULL)
-        return GB_ENOMEM;
+    t->len = t->err = 0;
     tx_begin(t, z->id, WLZI_PRESENT);
     tx_put(t, z->seq);
     tx_put(t, z->dmg.x);
@@ -1436,11 +1465,8 @@ wl_zc_send_present(struct gpu_dev *g, struct wl_pres *w, struct wl_zc_slot *z)
     tx_put(t, z->dmg.w);
     tx_put(t, z->dmg.h);
     tx_end(t);
-    tx_begin(t, w->id_surface, WLS_COMMIT);
-    tx_end(t);
     GPU_PF_VAR(pf_t, gpu_pf_stamp());
     e = wl_flush(g, w, t);
-    dev_free(t);
     if (e != 0)
         wl_down(g, w);
     GPU_PF_DO(if (e == 0)
@@ -1486,9 +1512,18 @@ wlp_img_ready(struct gpu_scanout *sc, u64 handle, u32 seq, const struct vgpu_rec
     z->dmg = *dmg;
     z->tries = 0;
     z->deadline = gpu_now_ms() + WL_ZC_TIMEOUT_MS;
-    if (z->id == 0) {                               /* a retry of the image is pending: the present goes out with it */
-        z->retry_at = gpu_now_ms();
-        return 0;
+    if (z->id == 0) {                               /* timed-out image: old object was destroyed; reimport the cached export */
+        const u32 *desc;
+        u32 n, wd, ht;
+
+        z->retry_at = 0;
+        e = gpu_sc_zc_desc(g, handle, &desc, &n, &wd, &ht);
+        if (e == 0)
+            e = wl_zc_send_create(g, w, z, desc, n, wd, ht);
+        if (e != 0) {
+            z->seq = 0;
+            return e;
+        }
     }
     e = wl_zc_send_present(g, w, z);
     if (e != 0)
@@ -1536,15 +1571,29 @@ wl_zc_tick(struct gpu_dev *g, struct wl_pres *w, u64 now)
 
         if (z->handle == 0)
             continue;
-        if (z->seq != 0 && now >= z->deadline) {    /* no VideoOut completion for the presented frame: a flush is NEVER completed without a real flip; the image is declared lost */
-            u64 h = z->handle;
+        if (z->seq != 0 && now >= z->deadline) {
+            u32 seq = z->seq;
 
-            lkl_printf("ps5: gpu scanout: the compositor did not complete frame %u within %u ms: scanout image lost\n", z->seq, (unsigned)WL_ZC_TIMEOUT_MS);
+            lkl_printf("ps5: gpu scanout: compositor did not complete frame %u within %u ms; retrying on next flush\n", seq, (unsigned)WL_ZC_TIMEOUT_MS);
             GPU_IO_ERR(g);
             GPIPE_NOTE(GPN_ZC_TIMEOUT);
-            GPU_PF_POINT(GPU_FRAME_STAGE, z->pf_frame, GPF_FRAME_TIMEOUT, z->seq);
+            GPU_PF_POINT(GPU_FRAME_STAGE, z->pf_frame, GPF_FRAME_TIMEOUT, seq);
             z->seq = 0;
-            gpu_sc_img_lost(g, h);
+            z->retry_at = 0;
+            if (z->id != 0) {
+                struct wl_tx *t = w->present_tx;
+
+                t->len = t->err = 0;
+                tx_begin(t, z->id, WLZI_DESTROY);
+                tx_end(t);
+                w->kind[z->id] = WK_DEAD;
+                z->id = 0;
+                if (wl_flush(g, w, t) != 0) {
+                    wl_down(g, w);
+                    return;
+                }
+            }
+            gpu_sc_img_timeout(g, z->handle, seq);
             continue;
         }
         if (z->id == 0 && z->retry_at != 0 && now >= z->retry_at) {
@@ -1682,6 +1731,7 @@ wlp_close(struct gpu_scanout *sc)
     vt_close(g, &w->c);
     pool_free(g, &w->cpool);
     dev_free(w->rx);
+    dev_free(w->present_tx);
     dev_free(w);
     sc->pres_ctx = NULL;
 }
@@ -1725,6 +1775,12 @@ wl_attach(struct gpu_dev *g)
         return GB_ENOMEM;
     w->rx = dev_alloc(WL_RX_CAP);
     if (w->rx == NULL) {
+        dev_free(w);
+        return GB_ENOMEM;
+    }
+    w->present_tx = dev_alloc(sizeof(*w->present_tx));
+    if (w->present_tx == NULL) {
+        dev_free(w->rx);
         dev_free(w);
         return GB_ENOMEM;
     }

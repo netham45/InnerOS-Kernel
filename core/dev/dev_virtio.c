@@ -24,9 +24,7 @@
 #ifndef LKL_PF
 #define LKL_PF 0
 #endif
-#if LKL_PF
 #include "dev_gpu.h"
-#endif
 
 int  lkl_get_free_irq(const char *user);
 void lkl_put_irq(int irq, const char *user);
@@ -840,13 +838,11 @@ virtio_write_unlocked(void *data, int offset, void *res, int size)
         offset -= MMIO_CONFIG;
         if (offset + size >= dev->config_len)
             return -LKL_EINVAL;
-#ifdef LKL_SMP
         /* virtio-gpu exposes only events_clear as driver-writable.  Its
          * num_capsets byte is updated by the renderer worker. */
         if (dev->device_id == DEV_VIRTIO_ID_GPU &&
             (offset < 4 || offset + size > 8))
             return -LKL_EINVAL;
-#endif
 #ifdef LKL_SMP
         for (i = 0; i < size; i++)
             __atomic_store_n((u8 *)dev->config_data + offset + i, ((u8 *)res)[i], __ATOMIC_RELAXED);

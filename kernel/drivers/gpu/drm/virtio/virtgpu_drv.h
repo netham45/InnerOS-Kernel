@@ -187,18 +187,21 @@ struct virtio_gpu_output {
 	int cur_x;
 	int cur_y;
 	bool needs_modeset;
-	/*
-	 * LKL L4 (paced page flips, plan 3.20): the flush this commit issued for the primary plane (virtgpu_plane.c) and, once the crtc flush saw it, the page-flip
-	 * event that is sent when the device completes that flush (virtgpu_display.c).  Stock virtio-gpu has no vblank: the atomic helper sends the event at commit time.
-	 */
+	/* The render-flush fence signals early to release the compositor's
+	 * framebuffer. Its event carries VideoOut's true vblank-grid timestamp. */
 	struct virtio_gpu_fence *flip_fence;
 	/* LKL: the dma-fence context of this output's flush (flip) fences, separate from the device-wide context every render / transfer / create fence uses (virtgpu_plane.c, docs/PS5_FENCE_TIMELINES.md) */
 	uint64_t flip_fence_ctx;
 	struct drm_pending_vblank_event *flip_event;
 	struct dma_fence_cb flip_cb;
-	/* LKL (virtio_gpu.vblank=1, default off): software vblank = an hrtimer at the mode's refresh period, re-phased by every flip completion (virtgpu_display.c) */
+	/* VideoOut phase supplied through private virtio config ABI v1; the timer
+	 * counts real-grid vblanks independently of render/flush completion. */
 	struct hrtimer vblank_timer;
 	ktime_t vblank_period;
+	spinlock_t vblank_phase_lock; /* serialize timer rephase with disable/cancel */
+	spinlock_t vblank_delivery_lock; /* serialize timer callbacks through DRM */
+	u64 vblank_counted_ns; /* under vblank_phase_lock: deduplicate rephased timer IRQs */
+	ktime_t vblank_irq_time; /* time of the vblank currently being delivered */
 	bool vblank_timer_on;
 };
 #define drm_crtc_to_virtio_gpu_output(x) \
@@ -270,6 +273,12 @@ struct virtio_gpu_device {
 	struct drm_mm host_visible_mm;
 
 	struct work_struct config_changed_work;
+	/* Private config ABI v1: refreshed in process context on each VideoOut
+	 * config-change notification; fence callbacks consume only the cache. */
+	struct work_struct vblank_phase_work;
+	atomic64_t vblank_phase_ns;
+	spinlock_t vblank_phase_work_lock; /* serialize config IRQ enqueue with stop */
+	bool vblank_phase_work_ready;
 
 	struct work_struct obj_free_work;
 	spinlock_t obj_free_lock;
@@ -454,6 +463,7 @@ virtio_gpu_cmd_set_scanout_blob(struct virtio_gpu_device *vgdev,
 /* virtgpu_display.c */
 int virtio_gpu_modeset_init(struct virtio_gpu_device *vgdev);
 void virtio_gpu_modeset_fini(struct virtio_gpu_device *vgdev);
+void virtio_gpu_vblank_phase_update(struct virtio_gpu_device *vgdev, u64 stamp);
 
 /* virtgpu_plane.c */
 uint32_t virtio_gpu_translate_format(uint32_t drm_fourcc);
